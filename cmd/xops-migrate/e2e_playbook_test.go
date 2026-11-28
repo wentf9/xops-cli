@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -75,19 +77,75 @@ func TestE2E4_LegacyPlaybooks_BlockExpandAndRealV2Validate(t *testing.T) {
 	}
 	verifyConvertedPlaybookFile(t, xopsBin, outClean, 3)
 
-	// 4. 不提供 --output 仅输出只读规划报告（零写盘）。
-	var planOnlyOut, planOnlyErr bytes.Buffer
-	planOnlyCode := runCLI(context.Background(), []string{
-		"playbook", "-i", filepath.Join(pbDir, "clean_v1.yaml"), "--json",
-	}, cliDeps{
-		Stdout: &planOnlyOut, Stderr: &planOnlyErr, Env: newTestEnv(t, nil),
-	})
-	if planOnlyCode != exitOK {
-		t.Fatalf("playbook 仅规划模式失败: code=%d out=%s err=%s", planOnlyCode, planOnlyOut.String(), planOnlyErr.String())
+	// 4. --json 且不提供 --output（及显式 -o -）保持纯 JSON 报告至 stdout 且绝不写名为 "-" 的文件。
+	assertPlaybookJSONWithoutFile(t, pbDir)
+
+	// 5. 非 --json 模式下缺省 --output 与显式 -o - 均向 stdout 输出合法 v2 Playbook YAML、摘要路由至 stderr、绝不创建 "-" 文件。
+	assertPlaybookStdoutYAMLAndNoDashFile(t, xopsBin, pbDir)
+}
+
+func assertPlaybookJSONWithoutFile(t *testing.T, pbDir string) {
+	t.Helper()
+	workDir := t.TempDir()
+	wd := mustParseLocalDir(t, workDir)
+	for _, extraArgs := range [][]string{{"--json"}, {"-o", "-", "--json"}} {
+		var planOnlyOut, planOnlyErr bytes.Buffer
+		args := append([]string{"playbook", "-i", filepath.Join(pbDir, "clean_v1.yaml")}, extraArgs...)
+		planOnlyCode := runCLI(context.Background(), args, cliDeps{
+			Stdout: &planOnlyOut, Stderr: &planOnlyErr, WorkDir: wd, Env: newTestEnv(t, nil),
+		})
+		if planOnlyCode != exitOK {
+			t.Fatalf("playbook %v 失败: code=%d out=%s err=%s", extraArgs, planOnlyCode, planOnlyOut.String(), planOnlyErr.String())
+		}
+		var planOnlyRep wizard.PlaybookReportJSON
+		if err := jsonv2.Unmarshal(planOnlyOut.Bytes(), &planOnlyRep); err != nil || !planOnlyRep.OK || planOnlyRep.StepsCount != 3 {
+			t.Fatalf("playbook JSON 规划报告异常: err=%v rep=%+v", err, planOnlyRep)
+		}
+		assertNoDashFileCreated(t, workDir)
 	}
-	var planOnlyRep wizard.PlaybookReportJSON
-	if err := jsonv2.Unmarshal(planOnlyOut.Bytes(), &planOnlyRep); err != nil || !planOnlyRep.OK || planOnlyRep.StepsCount != 3 {
-		t.Fatalf("playbook 规划报告异常: err=%v rep=%+v", err, planOnlyRep)
+}
+
+func assertPlaybookStdoutYAMLAndNoDashFile(t *testing.T, xopsBin, pbDir string) {
+	t.Helper()
+	workDir := t.TempDir()
+	wd := mustParseLocalDir(t, workDir)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"default_stdout", []string{"playbook", filepath.Join(pbDir, "clean_v1.yaml")}},
+		{"dash_short_flag", []string{"playbook", filepath.Join(pbDir, "clean_v1.yaml"), "-o", "-"}},
+		{"dash_long_flag", []string{"playbook", filepath.Join(pbDir, "clean_v1.yaml"), "--output=-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runCLI(context.Background(), tc.args, cliDeps{
+				Stdout: &stdout, Stderr: &stderr, WorkDir: wd, Env: newTestEnv(t, nil),
+			})
+			if code != exitOK {
+				t.Fatalf("%s 失败: code=%d stdout=%s stderr=%s", tc.name, code, stdout.String(), stderr.String())
+			}
+			pb := decodeV2PlaybookStrict(t, stdout.Bytes())
+			if pb.Steps().Len() != 3 {
+				t.Fatalf("%s stdout v2 Playbook 步骤数异常: got=%d want=3", tc.name, pb.Steps().Len())
+			}
+			if !strings.Contains(stderr.String(), "playbook migrated:") || !strings.Contains(stderr.String(), "stdout") {
+				t.Fatalf("%s 人类摘要应路由至 stderr: stderr=%q", tc.name, stderr.String())
+			}
+			tmpPB := filepath.Join(t.TempDir(), tc.name+".yaml")
+			if err := os.WriteFile(tmpPB, stdout.Bytes(), 0o600); err != nil {
+				t.Fatalf("写临时校验 Playbook 失败: %v", err)
+			}
+			verifyConvertedPlaybookFile(t, xopsBin, tmpPB, 3)
+			assertNoDashFileCreated(t, workDir)
+		})
+	}
+}
+
+func assertNoDashFileCreated(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(dir, "-")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("严禁在工作目录 %q 创建名为 '-' 的文件: statErr=%v", dir, err)
 	}
 }
 

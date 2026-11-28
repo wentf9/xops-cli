@@ -44,6 +44,7 @@ func newHomeAwareEnv(base ports.EnvPort) *homeAwareEnv {
 	return &homeAwareEnv{base: base, valid: true}
 }
 
+// LookupEnv 按键查询底层注入 EnvPort 中的环境变量（零值或 nil 接收者严格失败关闭）。
 func (e *homeAwareEnv) LookupEnv(key string) (string, bool) {
 	if e == nil || !e.valid {
 		return "", false
@@ -51,6 +52,7 @@ func (e *homeAwareEnv) LookupEnv(key string) (string, bool) {
 	return e.base.LookupEnv(key)
 }
 
+// Environ 返回底层注入 EnvPort 的全部环境变量副本（零值或 nil 接收者返回 nil）。
 func (e *homeAwareEnv) Environ() map[string]string {
 	if e == nil || !e.valid {
 		return nil
@@ -58,6 +60,7 @@ func (e *homeAwareEnv) Environ() map[string]string {
 	return e.base.Environ()
 }
 
+// LookupLocalIdentity 查询本机用户身份信息，并应用 HOME/USERPROFILE 环境变量覆盖其 HomeDir。
 func (e *homeAwareEnv) LookupLocalIdentity() (ports.LocalIdentityInfo, error) {
 	if e == nil || !e.valid {
 		return zeroVal[ports.LocalIdentityInfo](), i18n.EF(ports.ErrInvalidArgument, i18n.KeyCmdEnvNotInitialized)
@@ -124,7 +127,7 @@ func (rt *cliRuntime) resolveWorkDir() (pathalg.LocalDir, error) {
 	return pathalg.ParseLocalDir(abs)
 }
 
-func (rt *cliRuntime) resolveHostDirs() (homeDir, defaultStateDir pathalg.LocalDir, err error) {
+func (rt *cliRuntime) resolveHostDirs(workDir pathalg.LocalDir) (homeDir, defaultStateDir pathalg.LocalDir, err error) {
 	id, idErr := rt.env.LookupLocalIdentity()
 	if idErr != nil {
 		return homeDir, defaultStateDir, i18n.Wrap(idErr, i18n.KeyCmdResolveDirFailed, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetLocalIdentity)))
@@ -134,8 +137,7 @@ func (rt *cliRuntime) resolveHostDirs() (homeDir, defaultStateDir pathalg.LocalD
 		return homeDir, defaultStateDir, i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetHomeDir)), i18n.BoundStr("path", id.HomeDir()))
 	}
 	if rawHome, ok := rt.env.LookupEnv(envXopsHome); ok && strings.TrimSpace(rawHome) != "" {
-		expanded := expandTildePrefix(strings.TrimSpace(rawHome), homeDir)
-		defaultStateDir, err = pathalg.ParseLocalDir(expanded)
+		defaultStateDir, err = resolveDirPath(rawHome, workDir, homeDir)
 		if err != nil {
 			return homeDir, defaultStateDir, i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Str("target", envXopsHome), i18n.BoundStr("path", rawHome))
 		}
@@ -148,48 +150,21 @@ func (rt *cliRuntime) resolveHostDirs() (homeDir, defaultStateDir pathalg.LocalD
 	return homeDir, defaultStateDir, nil
 }
 
+// resolveDirPath 统一委托 apply.ResolvePathUnderBase 将目录参数锚定并规范化为严格绝对的 LocalDir。
 func resolveDirPath(raw string, baseDir, homeDir pathalg.LocalDir) (pathalg.LocalDir, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return zeroVal[pathalg.LocalDir](), pathalg.ErrInvalidLocalDir
+	absPath, err := apply.ResolvePathUnderBase(raw, baseDir, homeDir)
+	if err != nil {
+		return zeroVal[pathalg.LocalDir](), err
 	}
-	expanded := expandTildePrefix(trimmed, homeDir)
-	if filepath.IsAbs(expanded) {
-		return pathalg.ParseLocalDir(expanded)
-	}
-	if rel, err := pathalg.ParseLocalRootedDest(expanded); err == nil && baseDir.IsValid() {
-		return joinLocalDirSegments(baseDir, rel.Segments())
-	}
-	if baseDir.IsValid() {
-		cleaned := filepath.Clean(filepath.Join(baseDir.String(), expanded))
-		return pathalg.ParseLocalDir(cleaned)
-	}
-	return pathalg.ParseLocalDir(expanded)
+	return pathalg.ParseLocalDir(absPath)
 }
 
-func joinLocalDirSegments(base pathalg.LocalDir, segs []string) (pathalg.LocalDir, error) {
-	cur := base
-	for _, seg := range segs {
-		var err error
-		cur, err = cur.JoinComponent(seg)
-		if err != nil {
-			return zeroVal[pathalg.LocalDir](), err
-		}
+// buildSourcePathResolver 构造面向 transform.ConfigTransformOptions 的只读路径锚定回调，
+// 将相对旧配置目录（sourceDir）的本地路径确定性规范为绝对路径（零写副作用）。
+func buildSourcePathResolver(sourceDir, homeDir pathalg.LocalDir) func(rawPath string) (string, error) {
+	return func(rawPath string) (string, error) {
+		return apply.ResolvePathUnderBase(rawPath, sourceDir, homeDir)
 	}
-	return cur, nil
-}
-
-func expandTildePrefix(raw string, homeDir pathalg.LocalDir) string {
-	if !homeDir.IsValid() {
-		return raw
-	}
-	if raw == "~" {
-		return homeDir.String()
-	}
-	if strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`) {
-		return strings.TrimRight(homeDir.String(), `/\`) + "/" + raw[2:]
-	}
-	return raw
 }
 
 func joinLocalDirDest(dir pathalg.LocalDir, dest pathalg.LocalRootedDest) string {

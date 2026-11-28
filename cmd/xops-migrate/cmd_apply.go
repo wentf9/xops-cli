@@ -66,8 +66,8 @@ func (rt *cliRuntime) buildApplyRequest(
 	flags configCmdFlags,
 	interactive bool,
 ) apply.ApplyRequest {
-	legacyPass := rt.buildPassphraseProvider(rt.deps.LegacyPassphraseProvider, sess.interaction, interactive)
-	targetPass := rt.buildPassphraseProvider(rt.deps.TargetPassphraseProvider, sess.interaction, interactive)
+	legacyPass := rt.buildLegacyPassphraseProvider(rt.deps.LegacyPassphraseProvider, sess.interaction, interactive)
+	targetPass := rt.buildTargetPassphraseProvider(rt.deps.TargetPassphraseProvider, sess.interaction, interactive)
 	var onProgress func(phase, detail string)
 	if !sess.jsonOut {
 		onProgress = rt.makeProgressReporter(sess.outcome.Plan)

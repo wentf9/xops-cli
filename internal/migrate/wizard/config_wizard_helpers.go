@@ -10,10 +10,11 @@ import (
 )
 
 type legacyStoreChoice struct {
-	label      string
-	rehomeTo   string
-	keepHelper bool
-	abort      bool
+	label         string
+	rehomeTo      string
+	setKeepHelper bool
+	keepHelperVal bool
+	abort         bool
 }
 
 type legacyStoreSummary struct {
@@ -78,7 +79,7 @@ func collectRehomeTargets(legacy legacyschema.LegacyConfig, plan transform.Confi
 	if plan.Document.Vault != nil {
 		for _, name := range slices.Sorted(maps.Keys(plan.Document.Vault.Stores)) {
 			dto := plan.Document.Vault.Stores[name]
-			if dto.Kind != "" && dto.Kind != "none" {
+			if dto.Kind != "" && dto.Kind != "none" && dto.Kind != "external_helper" && !dto.ReadOnly {
 				targets = append(targets, name)
 			}
 		}
@@ -106,18 +107,55 @@ func storeNameOccupied(name string, legacy legacyschema.LegacyConfig, plan trans
 	return false
 }
 
+// buildLegacyStoreChoices 构造按编号选择且无前缀歧义的旧版存储处置选项列表：
+//   - 同时存在 pass 与可保留的 helper v1 时，先提供「保留 helper 为 external_helper + 将 pass 重入目标库」组合策略，
+//     再提供「全部重入目标库」，最后提供「取消」；
+//   - 仅存在可保留的 helper v1 时，提供逐目标重入库、保留为 external_helper 与取消；
+//   - 仅存在 pass（或缺少 command 的 helper）时，仅提供逐目标重入库与取消，且保留调用方既有 KeepHelpersAsV2 状态。
 func buildLegacyStoreChoices(candidates []string, summary legacyStoreSummary, alreadyKeeping bool) []legacyStoreChoice {
+	canKeepHelper := summary.hasHelper && summary.allHelpersHaveCmd && !alreadyKeeping
+	if summary.hasPass && canKeepHelper {
+		return buildMixedLegacyStoreChoices(candidates)
+	}
 	choices := make([]legacyStoreChoice, 0, len(candidates)+2)
 	for _, target := range candidates {
 		choices = append(choices, legacyStoreChoice{
-			label:    "rehome -> " + target,
-			rehomeTo: target,
+			label:         "rehome -> " + target,
+			rehomeTo:      target,
+			setKeepHelper: summary.hasHelper,
+			keepHelperVal: false,
 		})
 	}
-	if !summary.hasPass && summary.hasHelper && summary.allHelpersHaveCmd && !alreadyKeeping {
+	if !summary.hasPass && canKeepHelper {
 		choices = append(choices, legacyStoreChoice{
-			label:      "keep -> external_helper",
-			keepHelper: true,
+			label:         "keep -> external_helper",
+			setKeepHelper: true,
+			keepHelperVal: true,
+		})
+	}
+	choices = append(choices, legacyStoreChoice{
+		label: "abort",
+		abort: true,
+	})
+	return choices
+}
+
+func buildMixedLegacyStoreChoices(candidates []string) []legacyStoreChoice {
+	choices := make([]legacyStoreChoice, 0, len(candidates)*2+1)
+	for _, target := range candidates {
+		choices = append(choices, legacyStoreChoice{
+			label:         "keep helper as external_helper + rehome pass -> " + target,
+			rehomeTo:      target,
+			setKeepHelper: true,
+			keepHelperVal: true,
+		})
+	}
+	for _, target := range candidates {
+		choices = append(choices, legacyStoreChoice{
+			label:         "rehome all -> " + target,
+			rehomeTo:      target,
+			setKeepHelper: true,
+			keepHelperVal: false,
 		})
 	}
 	choices = append(choices, legacyStoreChoice{
@@ -143,17 +181,27 @@ func applyLegacyStoreChoice(choices []legacyStoreChoice, idx int, opts *transfor
 	if picked.abort {
 		return false, ErrCanceled
 	}
-	if picked.keepHelper {
+	changed := applyRehomeSelection(picked, opts)
+	if picked.setKeepHelper && opts.KeepHelpersAsV2 != picked.keepHelperVal {
+		opts.KeepHelpersAsV2 = picked.keepHelperVal
+		changed = true
+	}
+	return changed, nil
+}
+
+func applyRehomeSelection(picked legacyStoreChoice, opts *transform.ConfigTransformOptions) bool {
+	if picked.rehomeTo != "" {
+		if opts.RehomeLegacyStoresTarget == picked.rehomeTo {
+			return false
+		}
+		opts.RehomeLegacyStoresTarget = picked.rehomeTo
+		return true
+	}
+	if picked.setKeepHelper && picked.keepHelperVal && opts.RehomeLegacyStoresTarget != "" {
 		opts.RehomeLegacyStoresTarget = ""
-		opts.KeepHelpersAsV2 = true
-		return true, nil
+		return true
 	}
-	if opts.RehomeLegacyStoresTarget == picked.rehomeTo {
-		return false, nil
-	}
-	opts.RehomeLegacyStoresTarget = picked.rehomeTo
-	opts.KeepHelpersAsV2 = false
-	return true, nil
+	return false
 }
 
 func collectMissingFingerprintIdentities(rep transform.MigrationReport) []string {

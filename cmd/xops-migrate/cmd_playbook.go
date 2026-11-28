@@ -40,7 +40,7 @@ func (rt *cliRuntime) runPlaybook(ctx context.Context, args []string) int {
 	if err != nil {
 		return rt.fail(exitGeneral, jsonOut, err)
 	}
-	homeDir, _, err := rt.resolveHostDirs()
+	homeDir, _, err := rt.resolveHostDirs(workDir)
 	if err != nil {
 		return rt.fail(exitGeneral, jsonOut, err)
 	}
@@ -97,7 +97,7 @@ func (rt *cliRuntime) handlePlaybookResolveError(
 	resolveErr error,
 ) int {
 	if errors.Is(resolveErr, wizard.ErrNonInteractiveBlocked) && outcome.Plan.Report.HasBlocking() {
-		if rErr := rt.renderPlaybookReport(inDisplay, outPath, jsonOut, outcome.Plan); rErr != nil {
+		if rErr := rt.renderPlaybookReport(rt.stdout, inDisplay, outPath, jsonOut, outcome.Plan); rErr != nil {
 			return rt.fail(exitGeneral, false, rErr)
 		}
 		return exitGeneral
@@ -113,39 +113,68 @@ func (rt *cliRuntime) finishPlaybookOutput(
 	jsonOut bool,
 	outcome wizard.PlaybookWizardOutcome,
 ) int {
-	destDisplay := ""
-	if strings.TrimSpace(flags.outputPath) != "" {
-		outDir, outFile, _, err := splitDisplayPath(flags.outputPath, workDir, homeDir, "--output")
-		if err != nil {
-			return rt.fail(exitUsage, jsonOut, err)
-		}
-		res, err := apply.ApplyPlaybook(ctx, apply.PlaybookApplyRequest{
-			Plan:       outcome.Plan,
-			OutputDir:  outDir,
-			OutputFile: outFile,
-			ScopedFS:   rt.scopedFS(),
-			Overwrite:  flags.overwrite,
-		})
-		if err != nil {
-			return rt.fail(exitGeneral, jsonOut, err)
-		}
-		destDisplay = res.OutputPath
+	outPath := strings.TrimSpace(flags.outputPath)
+	if outPath == "" || outPath == "-" {
+		return rt.finishPlaybookStdout(inDisplay, jsonOut, outcome)
 	}
-	if err := rt.renderPlaybookReport(inDisplay, destDisplay, jsonOut, outcome.Plan); err != nil {
+	outDir, outFile, _, err := splitDisplayPath(outPath, workDir, homeDir, "--output")
+	if err != nil {
+		return rt.fail(exitUsage, jsonOut, err)
+	}
+	res, err := apply.ApplyPlaybook(ctx, apply.PlaybookApplyRequest{
+		Plan:       outcome.Plan,
+		OutputDir:  outDir,
+		OutputFile: outFile,
+		ScopedFS:   rt.scopedFS(),
+		Overwrite:  flags.overwrite,
+	})
+	if err != nil {
+		return rt.fail(exitGeneral, jsonOut, err)
+	}
+	if err := rt.renderPlaybookReport(rt.stdout, inDisplay, res.OutputPath, jsonOut, outcome.Plan); err != nil {
+		return rt.fail(exitGeneral, false, err)
+	}
+	return exitOK
+}
+
+// finishPlaybookStdout 处理缺省 --output 与显式 -o -：
+//   - --json 模式维持向 stdout 写出纯规范 JSON 报告（零磁盘文件）；
+//   - 默认人类模式先执行与 apply.ApplyPlaybook 同源的编码与 v2 AST 回读校验，
+//     再将 v2 Playbook YAML 写出至 stdout、人类摘要与告警路由至 stderr，严禁创建名为 "-" 的文件。
+func (rt *cliRuntime) finishPlaybookStdout(
+	inDisplay string,
+	jsonOut bool,
+	outcome wizard.PlaybookWizardOutcome,
+) int {
+	if jsonOut {
+		if err := rt.renderPlaybookReport(rt.stdout, inDisplay, "-", true, outcome.Plan); err != nil {
+			return rt.fail(exitGeneral, false, err)
+		}
+		return exitOK
+	}
+	encoded, _, err := wizard.EncodeAndVerifyPlaybookYAML(outcome.Plan)
+	if err != nil {
+		return rt.fail(exitGeneral, false, i18n.WrapS(apply.ErrDryLoadFailed, err, i18n.KeyMigrateApplyDryLoadFailed))
+	}
+	if _, err := rt.stdout.Write(encoded); err != nil {
+		return rt.fail(exitGeneral, false, err)
+	}
+	if err := rt.renderPlaybookReport(rt.stderr, inDisplay, "stdout", false, outcome.Plan); err != nil {
 		return rt.fail(exitGeneral, false, err)
 	}
 	return exitOK
 }
 
 func (rt *cliRuntime) renderPlaybookReport(
+	w io.Writer,
 	source, dest string,
 	jsonOut bool,
 	plan transform.PlaybookMigrationPlan,
 ) error {
 	if jsonOut {
-		return wizard.RenderPlaybookReportJSON(rt.stdout, plan)
+		return wizard.RenderPlaybookReportJSON(w, plan)
 	}
-	return wizard.RenderPlaybookReportTextWithPaths(rt.stdout, rt.loc, source, dest, plan)
+	return wizard.RenderPlaybookReportTextWithPaths(w, rt.loc, source, dest, plan)
 }
 
 // loadOptionalPlaybookConfigContext 从 --config 读取旧版 xops_config.yaml 或 v2 config.yaml，
@@ -168,7 +197,10 @@ func (rt *cliRuntime) loadOptionalPlaybookConfigContext(
 	}
 	legacyCfg, decErr := legacyschema.DecodeLegacyConfigYAML(raw)
 	if decErr == nil {
-		plan, tErr := transform.TransformConfig(ctx, legacyCfg, transform.ConfigTransformOptions{AllowLossy: true})
+		plan, tErr := transform.TransformConfig(ctx, legacyCfg, transform.ConfigTransformOptions{
+			AllowLossy:         true,
+			SourcePathResolver: buildSourcePathResolver(cfgDir, homeDir),
+		})
 		if tErr != nil {
 			return playbookConfigContext{}, tErr
 		}

@@ -208,7 +208,6 @@ func promptLegacyStoreAction(
 		i18n.KeyMigrateWizardPromptStoreAction,
 		i18n.BoundStr("store", strings.Join(summary.names, ",")),
 		i18n.BoundStr("kind", strings.Join(summary.kinds, "/")),
-		i18n.BoundStr("target", candidates[0]),
 	)
 	idx, err := prompter.Choose(ctx, prompt, legacyStoreOptionLabels(choices))
 	if err != nil {

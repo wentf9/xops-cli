@@ -362,7 +362,7 @@ func TestE2E3_ComplexSchemaV2_CIFailClosed_Flags_AndTTY(t *testing.T) {
 		t.Fatalf("显式参数放行报告异常: err=%v rep=%+v", err, okRep)
 	}
 
-	// 3. TTY 交互向导顺序回答（guardrail->y, canonicalize->y, legacy store rehome->1, missing fp->strip, id remap->y）走通！
+	// 3. TTY 交互向导顺序回答（guardrail->y, canonicalize->y, legacy store combo->1, missing fp->strip, id remap->y）走通！
 	isTTY := true
 	ttyInput := strings.NewReader("y\ny\n1\nstrip\ny\n")
 	var ttyOut, ttyErr bytes.Buffer
@@ -374,6 +374,17 @@ func TestE2E3_ComplexSchemaV2_CIFailClosed_Flags_AndTTY(t *testing.T) {
 	}
 
 	// 4. 独立验证 --keep-helpers-as-v2 可放行纯 helper v1 存储并转换为 v2 external_helper。
+	assertHelperOnlyPlanPasses(t)
+
+	// 5. 跨目录完整 apply（pass 重入库 + helper 保留 v2 + 相对 key_path 锚定 + guardrail.audit_log 忽略 +
+	// keyboard-interactive login_password_ref 迁移）+ 真实 cmd/xops doctor --check-vault --json 0 错误闭环！
+	t.Run("cross_dir_apply_and_real_doctor", func(t *testing.T) {
+		runE2E3ComplexApplyAndRealDoctor(t)
+	})
+}
+
+func assertHelperOnlyPlanPasses(t *testing.T) {
+	t.Helper()
 	helperDir := t.TempDir()
 	const helperOnlyYAML = `
 schema_version: 2

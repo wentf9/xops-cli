@@ -323,9 +323,6 @@ func validateConfigCmdFlags(f configCmdFlags) error {
 		strings.TrimSpace(f.sourcePath) != strings.TrimSpace(f.configPath) {
 		return i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMutuallyExclusive, i18n.Str("flag_a", "--source"), i18n.Str("flag_b", "--config"))
 	}
-	if strings.TrimSpace(f.rehomeLegacyStores) != "" && f.keepHelpersAsV2 {
-		return i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMutuallyExclusive, i18n.Str("flag_a", "--rehome-legacy-stores"), i18n.Str("flag_b", "--keep-helpers-as-v2"))
-	}
 	return nil
 }
 

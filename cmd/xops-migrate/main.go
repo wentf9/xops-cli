@@ -243,7 +243,7 @@ func classifyCLIErrorCode(err error) string {
 		return "invalid_legacy_playbook"
 	case errors.Is(err, wizard.ErrNonInteractiveBlocked):
 		return "migration_blocked"
-	case errors.Is(err, wizard.ErrCanceled):
+	case errors.Is(err, wizard.ErrCanceled), errors.Is(err, ports.ErrInteractionCanceled):
 		return "migration_canceled"
 	case errors.Is(err, apply.ErrTargetExists):
 		return "target_exists"

@@ -60,7 +60,7 @@ func (rt *cliRuntime) loadAndResolveConfig(
 	if err != nil {
 		return sess, err
 	}
-	homeDir, defaultStateDir, err := rt.resolveHostDirs()
+	homeDir, defaultStateDir, err := rt.resolveHostDirs(workDir)
 	if err != nil {
 		return sess, err
 	}
@@ -102,18 +102,23 @@ func (rt *cliRuntime) loadAndResolveConfig(
 	interactive := !flags.nonInteractive && isTTY && !jsonOut
 	sess.prompter = rt.buildPrompter(interactive)
 
-	passProvider := rt.buildPassphraseProvider(rt.deps.LegacyPassphraseProvider, ui, interactive)
+	resolveCtx, cancelResolve := context.WithCancelCause(ctx)
+	defer cancelResolve(nil)
+
+	passProvider := rt.buildLegacyPassphraseProvider(rt.deps.LegacyPassphraseProvider, ui, interactive)
 	baseOpts := transform.ConfigTransformOptions{
+		TargetDir:                       targetDir.String(),
 		TargetOfflineVaultDir:           apply.DefaultVaultDirName,
 		TargetVaultKeyPath:              apply.DefaultVaultKeyFileName,
 		AllowLossy:                      flags.allowLossy,
 		RehomeLegacyStoresTarget:        flags.rehomeLegacyStores,
 		KeepHelpersAsV2:                 flags.keepHelpersAsV2,
+		SourcePathResolver:              buildSourcePathResolver(sourceDir, homeDir),
 		PubKeyReader:                    buildPubKeyReader(scopedFS, sourceDir, homeDir),
-		EncryptedKeyFingerprintResolver: rt.buildEncryptedKeyFingerprintResolver(legacyCfg, scopedFS, sourceDir, homeDir, passProvider, flags.includeExpired),
+		EncryptedKeyFingerprintResolver: rt.buildEncryptedKeyFingerprintResolver(legacyCfg, scopedFS, sourceDir, homeDir, passProvider, flags.includeExpired, cancelResolve),
 	}
 
-	outcome, wErr := wizard.ResolveConfigPlan(ctx, wizard.ConfigWizardRequest{
+	outcome, wErr := wizard.ResolveConfigPlan(resolveCtx, wizard.ConfigWizardRequest{
 		Legacy:      legacyCfg,
 		BaseOptions: baseOpts,
 		Interactive: interactive,
@@ -124,6 +129,11 @@ func (rt *cliRuntime) loadAndResolveConfig(
 		Env:         rt.env,
 	})
 	sess.outcome = outcome
+	if wErr != nil && ctx.Err() == nil && errors.Is(wErr, context.Canceled) {
+		if cause := context.Cause(resolveCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return sess, cause
+		}
+	}
 	return sess, wErr
 }
 

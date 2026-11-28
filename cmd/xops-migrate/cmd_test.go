@@ -31,7 +31,6 @@ func TestCLI_FlagErrorsAndMutualExclusion(t *testing.T) {
 		{"unknown_flag_plan", []string{"plan", "--nope"}, exitUsage, "usage_error"},
 		{"invalid_lang", []string{"version", "--json", "--lang", "fr"}, exitUsage, "usage_error"},
 		{"missing_lang_val", []string{"version", "--json", "--lang"}, exitUsage, "usage_error"},
-		{"mutually_exclusive_stores", []string{"plan", "--json", "--rehome-legacy-stores", "local", "--keep-helpers-as-v2"}, exitUsage, "usage_error"},
 		{"mutually_exclusive_source_cfg", []string{"plan", "--json", "--source", "a.yaml", "--config", "b.yaml"}, exitUsage, "usage_error"},
 		{"playbook_missing_input", []string{"playbook", "--json"}, exitUsage, "usage_error"},
 		{"plan_forbids_overwrite", []string{"plan", "--json", "--overwrite"}, exitUsage, "usage_error"},
@@ -204,6 +203,119 @@ func TestCLI_CanonicalEnglishErrorParity(t *testing.T) {
 		if got := enLoc.RenderError(e); got != e.Error() {
 			t.Fatalf("enLoc.RenderError != err.Error(): got=%q want=%q", got, e.Error())
 		}
+	}
+}
+
+func TestCLI_RehomeAndKeepHelpersCombined(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	srcDir := t.TempDir()
+	const mixedYAML = `
+schema_version: 2
+credential:
+  default_store: local
+  stores:
+    local:
+      type: encrypted-file
+      path: credentials
+      unlock: prompt
+    pstore:
+      type: pass
+      prefix: xops
+    hstore:
+      type: helper
+      command: /usr/local/bin/xops-helper
+hosts:
+  h1:
+    address: 192.0.2.10
+identities:
+  id_pass:
+    user: ops
+    auth_type: password
+    login_password_ref: { store_id: pstore, item_id: pass_pw }
+  id_helper:
+    user: ops
+    auth_type: password
+    login_password_ref: { store_id: hstore, item_id: helper_pw }
+nodes:
+  n1:
+    host_ref: h1
+    identity_ref: id_pass
+  n2:
+    host_ref: h1
+    identity_ref: id_helper
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "xops_config.yaml"), []byte(mixedYAML), 0o600); err != nil {
+		t.Fatalf("写测试配置失败: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"plan", "--source-dir", srcDir,
+		"--rehome-legacy-stores", "local", "--keep-helpers-as-v2",
+		"--non-interactive", "--json",
+	}, cliDeps{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Env:    newTestEnv(t, nil),
+	})
+	if code != exitOK {
+		t.Fatalf("组合 --rehome-legacy-stores 与 --keep-helpers-as-v2 应通过: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
+	}
+	var rep wizard.ConfigReportJSON
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &rep); err != nil || !rep.OK || rep.HasBlocking || rep.SecretMigrationsCount != 2 {
+		t.Fatalf("组合策略报告异常: err=%v rep=%+v", err, rep)
+	}
+}
+
+func TestCLI_RelativePathsAnchoredToWorkDir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	root := t.TempDir()
+	workSub := filepath.Join(root, "work")
+	oldSub := filepath.Join(root, "old")
+	if err := os.MkdirAll(workSub, 0o700); err != nil {
+		t.Fatalf("MkdirAll(work): %v", err)
+	}
+	if err := os.MkdirAll(oldSub, 0o700); err != nil {
+		t.Fatalf("MkdirAll(old): %v", err)
+	}
+	const cfgYAML = "schema_version: 2\nhosts:\n  h1:\n    address: 192.0.2.10\nidentities:\n  i1:\n    user: ops\n    auth_type: agent\nnodes:\n  n1:\n    host_ref: h1\n    identity_ref: i1\n"
+	if err := os.WriteFile(filepath.Join(workSub, "xops_config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write ./xops_config.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(oldSub, "xops_config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write ../old/xops_config.yaml: %v", err)
+	}
+	const pbYAML = "name: rel-pb\ntargets:\n  nodes: [n1]\nsteps:\n  - name: s1\n    shell: \"echo ok\"\n"
+	if err := os.WriteFile(filepath.Join(workSub, "deploy.yaml"), []byte(pbYAML), 0o600); err != nil {
+		t.Fatalf("write ./deploy.yaml: %v", err)
+	}
+
+	wd := mustParseLocalDir(t, workSub)
+	for _, srcArg := range []string{"./xops_config.yaml", "../old/xops_config.yaml"} {
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), []string{"plan", "--source", srcArg, "--target-dir", "./v2-out", "--json"}, cliDeps{
+			Stdout: &out, Stderr: &errBuf, WorkDir: wd, Env: newTestEnv(t, nil),
+		})
+		if code != exitOK {
+			t.Fatalf("相对路径 %q 失败: code=%d out=%s err=%s", srcArg, code, out.String(), errBuf.String())
+		}
+	}
+
+	var pbOut, pbErr bytes.Buffer
+	pbCode := runCLI(context.Background(), []string{"playbook", "./deploy.yaml", "-o", "./out.yaml"}, cliDeps{
+		Stdout: &pbOut, Stderr: &pbErr, WorkDir: wd, Env: newTestEnv(t, nil),
+	})
+	if pbCode != exitOK {
+		t.Fatalf("playbook 相对路径失败: code=%d out=%s err=%s", pbCode, pbOut.String(), pbErr.String())
+	}
+	rawOut, err := os.ReadFile(filepath.Join(workSub, "out.yaml"))
+	if err != nil {
+		t.Fatalf("未在 WorkDir 下写出 ./out.yaml: %v", err)
+	}
+	if pb := decodeV2PlaybookStrict(t, rawOut); pb.Steps().Len() != 1 {
+		t.Fatalf("相对路径写出 Playbook 校验异常: steps=%d", pb.Steps().Len())
 	}
 }
 
