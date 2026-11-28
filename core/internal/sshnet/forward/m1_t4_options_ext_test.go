@@ -85,6 +85,40 @@ func TestForwarder_GatewayPortsModesAndZeroOptionsFailClosed(t *testing.T) {
 	_ = hWild.Close()
 }
 
+// TestForwarder_AllowGatewayPortsFallbackAndExplicitNoOverride 验证 ForwardBindOptions 三字段对称覆写：
+//   - Config{AllowGatewayPorts: true} 收到 DefaultForwardBindOptions()（GatewayPortsUnset）时回退为 GatewayPortsYes，放行非回环绑定；
+//   - 同一 Forwarder 收到显式 GatewayPortsNo 时严格覆写拦截非回环绑定并返回 ports.ErrPermissionDenied。
+func TestForwarder_AllowGatewayPortsFallbackAndExplicitNoOverride(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	tr := newMemTunnelTransport()
+	fwdAllow := forward.NewForwarder(forward.Config{AllowGatewayPorts: true})
+	defOpts := ports.DefaultForwardBindOptions()
+
+	for _, addr := range []string{"0.0.0.0:0", "*:0", ":0"} {
+		spec, err := ports.NewForwardSpec(ports.ForwardLocal, addr, "10.0.0.1:80")
+		if err != nil {
+			t.Fatalf("NewForwardSpec(%q): %v", addr, err)
+		}
+		h, sErr := fwdAllow.StartForward(ctx, tr, spec, defOpts)
+		if sErr != nil {
+			t.Fatalf("AllowGatewayPorts=true + DefaultForwardBindOptions 绑定 %q 应回退放行，实际=%v", addr, sErr)
+		}
+		_ = h.Close()
+	}
+
+	explicitNo, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsNo})
+	if err != nil {
+		t.Fatalf("NewForwardBindOptions(no): %v", err)
+	}
+	for _, addr := range []string{"0.0.0.0:0", "*:0", ":0"} {
+		spec, _ := ports.NewForwardSpec(ports.ForwardLocal, addr, "10.0.0.1:80")
+		if _, sErr := fwdAllow.StartForward(ctx, tr, spec, explicitNo); !errors.Is(sErr, ports.ErrPermissionDenied) {
+			t.Fatalf("显式 GatewayPortsNo 覆写 AllowGatewayPorts=true 对 %q 须返回 ErrPermissionDenied，实际=%v", addr, sErr)
+		}
+	}
+}
+
 func TestForwarder_StreamLocalBindUnlinkAndMask(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()

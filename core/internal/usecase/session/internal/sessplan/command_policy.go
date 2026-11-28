@@ -109,23 +109,36 @@ func MergeSessionEnv(sendEnv, setEnv map[string]string) map[string]string {
 	return out
 }
 
-// ValidatePrivilegeOuterDialect 校验远端提权外层登录壳方言，对 Windows 方言（PowerShell/Cmd）立即失败关闭返回 ports.ErrUnsupported。
+// ValidatePrivilegeOuterDialect 校验远端提权外层登录壳方言，对非 Unix 提权受支持方言
+// （PowerShell / Cmd / Raw）立即失败关闭返回 ports.ErrUnsupported。
 func ValidatePrivilegeOuterDialect(dialect execution.LaunchDialect) error {
-	if dialect == execution.DialectPowerShell || dialect == execution.DialectCmd {
+	if dialect == execution.DialectPowerShell || dialect == execution.DialectCmd || dialect == execution.DialectRaw {
 		return domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_dialect"))
 	}
 	return nil
 }
 
+// ReprojectPrivilegeOuterDialect 在命令原外层方言为 DialectUnknown 且已探测到合法外层方言时执行重投影。
+func ReprojectPrivilegeOuterDialect(cmd execution.CommandPlan, probed execution.LaunchDialect) (execution.CommandPlan, error) {
+	if cmd.Profile().Dialect() != execution.DialectUnknown || probed == execution.DialectUnknown {
+		return cmd, nil
+	}
+	reproj, err := cmd.WithOuterDialect(probed)
+	if err != nil {
+		return ZeroVal[execution.CommandPlan](), domi18n.WrapSentinel(ErrInvalidRequest, err)
+	}
+	return reproj, nil
+}
+
 // BuildPrivilegeAutoProbePlan 构造面向 method=auto 的跨壳统一只读提权工具探测计划（优先级 sudo > doas > su）；
-// 对 PowerShell/Cmd 或未知非法方言严格失败关闭。
+// 对 PowerShell/Cmd/Raw 或未知非法方言严格失败关闭。
 func BuildPrivilegeAutoProbePlan(dialect execution.LaunchDialect) (execution.CommandPlan, error) {
 	var dialectOpt algebraic.Option[execution.LaunchDialect]
 	switch dialect {
-	case execution.DialectUnknown, execution.DialectRaw:
+	case execution.DialectUnknown:
 	case execution.DialectPOSIX, execution.DialectFish, execution.DialectCsh:
 		dialectOpt = algebraic.Some(dialect)
-	case execution.DialectPowerShell, execution.DialectCmd:
+	case execution.DialectPowerShell, execution.DialectCmd, execution.DialectRaw:
 		return ZeroVal[execution.CommandPlan](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_auto_dialect"))
 	default:
 		return ZeroVal[execution.CommandPlan](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_auto_dialect"))

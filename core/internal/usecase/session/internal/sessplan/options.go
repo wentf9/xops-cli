@@ -167,10 +167,15 @@ func ResolvePlanTargetAndNode(connPlan plan.SealedConnectionPlan, explicitNodeID
 }
 
 // BuildForwardBindingParams 为隧道转发门控绑定生成规范化的只读参数映射，
-// 强制纳入 ForwardBindOptions（gateway_ports / stream_local_bind_unlink / stream_local_bind_mask）锁定两步审批防篡改。
+// 强制纳入 ForwardBindOptions（gateway_ports / stream_local_bind_unlink / stream_local_bind_mask；
+// 三字段未覆写时均输出 "default"，与显式覆写值区分）锁定两步审批防篡改。
 func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec, bindOpts ports.ForwardBindOptions) map[string]string {
 	if !bindOpts.IsValid() {
 		bindOpts = ports.DefaultForwardBindOptions()
+	}
+	gwVal := "default"
+	if bindOpts.GatewayPorts().IsSet() {
+		gwVal = bindOpts.GatewayPorts().String()
 	}
 	unlinkVal := "default"
 	if u, ok := bindOpts.StreamLocalBindUnlink().Get(); ok {
@@ -182,21 +187,33 @@ func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec, b
 	}
 	params := map[string]string{
 		"user":                     targetHop.Username().String(),
-		"direction":                spec.Direction().String(),
-		"bind_addr":                spec.BindAddr(),
-		"gateway_ports":            bindOpts.GatewayPorts().String(),
+		"gateway_ports":            gwVal,
 		"stream_local_bind_unlink": unlinkVal,
 		"stream_local_bind_mask":   maskVal,
 	}
-	for k, v := range map[string]string{"bind_kind": spec.BindKind().String(), "target_kind": spec.TargetKind().String(), "target_addr": spec.TargetAddr()} {
-		if v != "" && v != "unset" {
-			params[k] = v
-		}
+	AppendForwardSpecBindingParams(params, spec, "direction", "local_unit", "remote_unit")
+	return params
+}
+
+// AppendForwardSpecBindingParams 将 ForwardSpec 的全维度端点与 TUN 拓扑字段写入门控绑定参数映射，
+// 供 StartForward 与 ControlMux(-O forward/cancel) 共享复用，防止两步审批 Round-2 替换转发目标端或 TUN 单元。
+func AppendForwardSpecBindingParams(params map[string]string, spec ports.ForwardSpec, dirKey, tunLocalKey, tunRemoteKey string) {
+	params[dirKey] = spec.Direction().String()
+	params["bind_addr"] = spec.BindAddr()
+	if spec.BindKind().IsValid() {
+		params["bind_kind"] = spec.BindKind().String()
+	}
+	if spec.TargetKind().IsValid() {
+		params["target_kind"] = spec.TargetKind().String()
+	}
+	if spec.TargetAddr() != "" {
+		params["target_addr"] = spec.TargetAddr()
 	}
 	if ts, ok := spec.TUN().Get(); ok && ts.IsValid() {
-		params["tun_mode"], params["local_unit"], params["remote_unit"] = ts.Mode().String(), strconv.FormatUint(uint64(ts.LocalUnit()), 10), strconv.FormatUint(uint64(ts.RemoteUnit()), 10)
+		params["tun_mode"] = ts.Mode().String()
+		params[tunLocalKey] = strconv.FormatUint(uint64(ts.LocalUnit()), 10)
+		params[tunRemoteKey] = strconv.FormatUint(uint64(ts.RemoteUnit()), 10)
 	}
-	return params
 }
 
 // DefaultForwardRisk 返回转发方向与绑定策略的默认风险等级：

@@ -225,31 +225,20 @@ func (s *Service) activateForwardsLoop(
 	return SSHForwardsActivationResult{started: started, failed: failed, valid: true}, nil
 }
 
-// isHardForwardActivationError 严格区分不可恢复的安全/门控/审计/参数/取消硬错误与运行期绑定失败；
-// 硬错误在任何 ExitOnForwardFailure 设置下均严禁被吞并或继续后续转发。
+// isHardForwardActivationError 严格区分不可恢复的门控/审批/审计/熔断/参数/取消硬错误与运行期绑定失败；
+// 门控与审计类硬错误单一委托 gate.IsGateError，确保在任何 ExitOnForwardFailure 设置下均立即 LIFO 回滚绝不吞并。
 func isHardForwardActivationError(err error) bool {
-	if _, isCh := errors.AsType[*gate.ApprovalChallengeError](err); isCh {
+	if gate.IsGateError(err) {
 		return true
 	}
-	hardSentinels := [...]error{
+	for _, target := range [...]error{
 		context.Canceled,
 		context.DeadlineExceeded,
+		ports.ErrNilContext,
+		ErrNilContext,
 		ErrInvalidRequest,
 		ErrServiceNotInitialized,
-		ErrNilContext,
-		gate.ErrGateHalted,
-		gate.ErrAuthorizationDenied,
-		gate.ErrApprovalRequired,
-		gate.ErrApprovalRejected,
-		gate.ErrScopeEscalated,
-		gate.ErrAuditStageFailed,
-		gate.ErrAuditPreWriteFailed,
-		gate.ErrAuditUnstageFailed,
-		ports.ErrAuditWriteFailed,
-		ports.ErrAuditPostWrite,
-		ports.ErrAuditHalted,
-	}
-	for _, target := range hardSentinels {
+	} {
 		if errors.Is(err, target) {
 			return true
 		}
@@ -261,6 +250,9 @@ func (s *Service) rollbackStartedForwards(ctx context.Context, started []Forward
 	cleanCtx := context.WithoutCancel(ctx)
 	for i := len(started) - 1; i >= 0; i-- {
 		_ = s.StopForward(cleanCtx, started[i].Handle())
+		if done := started[i].Done(); done != nil {
+			<-done
+		}
 	}
 }
 

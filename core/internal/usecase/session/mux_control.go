@@ -48,7 +48,8 @@ func (s *Service) ProbeMux(ctx context.Context, req MuxRequest) (ports.MuxContro
 	})
 }
 
-// ControlMux 向活跃 ControlMaster 发送 -O 控制命令（check/forward/cancel/exit/stop）。
+// ControlMux 向活跃 ControlMaster 发送 -O 控制命令（check/forward/cancel/exit/stop）；
+// 对 forward/cancel 强制将完整 ForwardSpec 拓扑字段纳入 CapTunnel 审批绑定参数，防两步审批 Round-2 替换转发目标端或 TUN 单元。
 func (s *Service) ControlMux(ctx context.Context, req MuxControlRequest) (ports.MuxControlResponse, error) {
 	defer sessplan.CloseStream(req.Target.OperationStream)
 	if err := s.validateServiceAndCtx(ctx); err != nil {
@@ -70,7 +71,7 @@ func (s *Service) ControlMux(ctx context.Context, req MuxControlRequest) (ports.
 	}
 	defaultRisk := security.RiskModerate
 	if fwd, hasFwd := req.Forward.Get(); hasFwd {
-		extra["forward_direction"], extra["bind_addr"] = fwd.Direction().String(), fwd.BindAddr()
+		sessplan.AppendForwardSpecBindingParams(extra, fwd, "forward_direction", "tun_local", "tun_remote")
 		if req.Action == ports.MuxActionForward {
 			defaultRisk = sessplan.DefaultForwardRisk(fwd, ports.DefaultForwardBindOptions())
 		}

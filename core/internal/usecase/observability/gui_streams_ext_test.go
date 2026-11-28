@@ -690,11 +690,14 @@ func TestGUISessionX11VNCLifecycleAndGateHaltedRevocation(t *testing.T) {
 		t.Fatalf("expected non-loopback opt-in to require approval, got %v", err)
 	}
 
-	// 正常开启本机回环 X11 Unix 套接字会话并检查状态。
+	// 正常开启本机回环 X11 Unix 套接字会话并检查状态（回环会话须透传 DefaultForwardBindOptions 即 GatewayPortsUnset）。
 	info, err := rig.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
 		Plan: rig.plan, Spec: observability.GUISessionSpec{Kind: observability.GUISessionX11, DisplayNum: 2, UseUnixSocket: true},
 	})
 	mustNoErr(t, err, "OpenGUISession X11 unix")
+	if gotOpts := rig.forwarder.LastBindOptions(); !gotOpts.Equal(ports.DefaultForwardBindOptions()) || gotOpts.GatewayPorts() != option.GatewayPortsUnset {
+		t.Fatalf("回环 GUI 会话须传入 DefaultForwardBindOptions(GatewayPortsUnset)，实际=%+v", gotOpts)
+	}
 	if info.RemoteTarget() != "/tmp/.X11-unix/X2" {
 		t.Fatalf("unexpected remote target %q", info.RemoteTarget())
 	}
@@ -717,7 +720,12 @@ func TestGUISessionX11VNCLifecycleAndGateHaltedRevocation(t *testing.T) {
 	}
 	_ = rig.svc.CloseGUISession(context.Background(), info.Handle())
 
-	// VNC + UseUnixSocket 必须失败关闭拒绝；且 LocalBindPort 篡改必须触发审批校验拒绝。
+	// VNC + UseUnixSocket 必须失败关闭拒绝；且 LocalBindPort 篡改与已批准非回环绑定策略均须正确生效。
+	assertGUISessionVNCValidationAndNonLoopbackBindOpts(t)
+}
+
+func assertGUISessionVNCValidationAndNonLoopbackBindOpts(t *testing.T) {
+	t.Helper()
 	rig2 := newObsRig(t, obsRigOpts{profile: gate.PolicyProfileStrictAgent, fallback: gate.NoElicitFallbackChallenge})
 	defer rig2.close()
 	if _, err := rig2.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
@@ -727,7 +735,7 @@ func TestGUISessionX11VNCLifecycleAndGateHaltedRevocation(t *testing.T) {
 	} else if id, ok := domi18n.ErrorID(err); !ok || id != domi18n.KeyUCObsVNCUnixSocketUnsup {
 		t.Fatalf("expected VNC+UseUnixSocket key %s, got (%q, %v) err=%q", domi18n.KeyUCObsVNCUnixSocketUnsup, id, ok, err.Error())
 	}
-	_, err = rig2.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
+	_, err := rig2.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
 		Plan: rig2.plan, Spec: observability.GUISessionSpec{Kind: observability.GUISessionVNC, DisplayNum: 1, LocalBindHost: "0.0.0.0", LocalBindPort: 15901, AllowNonLoopbackBind: true},
 	})
 	var chalSess *gate.ApprovalChallengeError
@@ -740,6 +748,28 @@ func TestGUISessionX11VNCLifecycleAndGateHaltedRevocation(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected tampered LocalBindPort rejected in Round 2")
 	}
+
+	// 已批准非回环 GUI 会话须显式向 Forwarder 传入 GatewayPortsClientSpecified，回环会话则传 GatewayPortsUnset。
+	_, err = rig2.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
+		Plan: rig2.plan, Spec: observability.GUISessionSpec{Kind: observability.GUISessionVNC, DisplayNum: 1, LocalBindHost: "0.0.0.0", LocalBindPort: 15901, AllowNonLoopbackBind: true},
+	})
+	var chalNonLoop *gate.ApprovalChallengeError
+	if !errors.Is(err, gate.ErrApprovalRequired) || !errors.As(err, &chalNonLoop) {
+		t.Fatalf("expected fresh non-loopback approval challenge, got %v", err)
+	}
+	nlInfo, err := rig2.svc.OpenGUISession(context.Background(), observability.OpenGUISessionRequest{
+		Plan:     rig2.plan,
+		Spec:     observability.GUISessionSpec{Kind: observability.GUISessionVNC, DisplayNum: 1, LocalBindHost: "0.0.0.0", LocalBindPort: 15901, AllowNonLoopbackBind: true},
+		Approval: algebraic.Some(makeApprovalForChal(t, chalNonLoop)),
+	})
+	mustNoErr(t, err, "OpenGUISession approved non-loopback Round 2")
+	wantCS, bErr := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsClientSpecified})
+	mustNoErr(t, bErr, "NewForwardBindOptions(clientspecified)")
+	if gotOpts := rig2.forwarder.LastBindOptions(); !gotOpts.Equal(wantCS) || gotOpts.GatewayPorts() != option.GatewayPortsClientSpecified {
+		_ = rig2.svc.CloseGUISession(context.Background(), nlInfo.Handle())
+		t.Fatalf("已审批非回环 GUI 会话须传入 GatewayPortsClientSpecified，实际=%+v", gotOpts)
+	}
+	mustNoErr(t, rig2.svc.CloseGUISession(context.Background(), nlInfo.Handle()), "CloseGUISession non-loopback")
 }
 
 func TestStreamMetricsRealShellStreamingAndLogFollowStop(t *testing.T) {

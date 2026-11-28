@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -47,7 +48,7 @@ func (s *Service) OpenGUISession(ctx context.Context, req OpenGUISessionRequest)
 			err := s.pool.WithLease(authCtx, req.Plan, func(leaseCtx context.Context, lease *pool.Lease) error {
 				var rErr error
 				handle, rErr = pool.RegisterLeaseHandleWith[plan.KindTunnel](s.pool, lease, authBind, func(revokeCtx context.Context, conn ports.TransportConn) (*managedGUITunnel, error) {
-					mt, sErr := startManagedGUITunnel(leaseCtx, revokeCtx, s.forwarder, conn, prep.fwdSpec, req.Spec.Kind, req.Spec.DisplayNum, prep.remoteDesc)
+					mt, sErr := startManagedGUITunnel(leaseCtx, revokeCtx, s.forwarder, conn, prep.fwdSpec, prep.nonLoopback, req.Spec.Kind, req.Spec.DisplayNum, prep.remoteDesc)
 					if sErr == nil {
 						boundAddr = mt.boundAddr
 					}
@@ -177,11 +178,18 @@ type managedGUITunnel struct {
 	err                   error
 }
 
-func startManagedGUITunnel(leaseCtx, revokeCtx context.Context, fwd ports.ForwarderPort, conn ports.TransportConn, spec ports.ForwardSpec, kind GUISessionKind, display int, remoteDesc string) (*managedGUITunnel, error) {
+func startManagedGUITunnel(leaseCtx, revokeCtx context.Context, fwd ports.ForwarderPort, conn ports.TransportConn, spec ports.ForwardSpec, nonLoopback bool, kind GUISessionKind, display int, remoteDesc string) (*managedGUITunnel, error) {
 	if err := leaseCtx.Err(); err != nil {
 		return nil, err
 	}
-	fh, err := fwd.StartForward(revokeCtx, conn, spec, ports.DefaultForwardBindOptions())
+	bindOpts := ports.DefaultForwardBindOptions()
+	if nonLoopback {
+		var bErr error
+		if bindOpts, bErr = ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsClientSpecified}); bErr != nil {
+			return nil, bErr
+		}
+	}
+	fh, err := fwd.StartForward(revokeCtx, conn, spec, bindOpts)
 	if err != nil {
 		return nil, err
 	}

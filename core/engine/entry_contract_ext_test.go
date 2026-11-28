@@ -154,7 +154,8 @@ func assertEntryForwardAndMuxConstructors(t *testing.T) {
 	tun := requireEntryValid(t, "NewTUNSpec", func() (engine.TUNSpec, error) { return engine.NewTUNSpec(tm, engine.TUNUnitAny, 0) })
 	requireEntryValid(t, "NewForwardTUNSpec", func() (engine.ForwardSpec, error) { return engine.NewForwardTUNSpec(tun) })
 	defBindOpts := engine.DefaultForwardBindOptions()
-	if !defBindOpts.IsValid() || defBindOpts.GatewayPorts() != option.GatewayPortsNo {
+	if !defBindOpts.IsValid() || defBindOpts.GatewayPorts() != option.GatewayPortsUnset ||
+		defBindOpts.StreamLocalBindUnlink().IsSome() || defBindOpts.StreamLocalBindMask().IsSome() {
 		t.Fatalf("DefaultForwardBindOptions 失配: %+v", defBindOpts)
 	}
 	requireEntryValid(t, "NewForwardBindOptions", func() (engine.ForwardBindOptions, error) {

@@ -68,6 +68,7 @@ type resolvedPrivilegePlan struct {
 	cmd            execution.CommandPlan
 	targetUser     algebraic.Option[option.Username]
 	timeout        algebraic.Option[algebraic.Duration]
+	promptPattern  algebraic.Option[string]
 	nonInteractive bool
 }
 
@@ -88,6 +89,7 @@ func (s *Service) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) 
 	gateReq, err := sessplan.BuildPrivilegeGateRequest(sessplan.PrivilegeGateInput{
 		Policy: s.cfg.Gate.Policy(), Plan: req.Plan, Privilege: resolved.concrete.OrElse(sessplan.ZeroVal[ports.PrivilegeRequest]()),
 		MethodLabel: resolved.methodLabel, Command: resolved.cmd, TargetUser: resolved.targetUser, NonInteractive: resolved.nonInteractive,
+		PasswordRef: req.PasswordRef, PromptPassword: req.PromptPassword, PromptPattern: resolved.promptPattern, PrivilegeTimeout: resolved.timeout,
 		TargetHop: targetHop, NodeID: nodeID, Paths: req.Paths, RecursivePaths: req.RecursivePaths,
 		LexicalScope: req.LexicalScope, Risk: req.Risk, Canonicalize: req.Canonicalize, Approval: req.Approval, Stream: req.OperationStream,
 	})
@@ -117,6 +119,9 @@ func (s *Service) resolvePrivilegeCall(ctx context.Context, req PrivilegeExecReq
 	}
 	resolved, err := s.buildResolvedPrivilegePlan(req)
 	if err != nil {
+		return resolvedPrivilegePlan{}, err
+	}
+	if err := sessplan.ValidatePrivilegeOuterDialect(resolved.cmd.Profile().Dialect()); err != nil {
 		return resolvedPrivilegePlan{}, err
 	}
 	if err := sessplan.ValidateScriptTTY(resolved.cmd, sessplan.TTYMode(req.RequestTTY)); err != nil {
@@ -167,7 +172,7 @@ func (s *Service) resolveExplicitPrivilege(req PrivilegeExecRequest) (resolvedPr
 	}
 	return resolvedPrivilegePlan{
 		concrete: algebraic.Some(priv), methodLabel: priv.Method().String(), cmd: effCmd,
-		targetUser: priv.TargetUser(), timeout: priv.Timeout(), nonInteractive: priv.NonInteractive(),
+		targetUser: priv.TargetUser(), timeout: priv.Timeout(), promptPattern: priv.PromptPattern(), nonInteractive: priv.NonInteractive(),
 	}, nil
 }
 
@@ -199,7 +204,7 @@ func (s *Service) resolvePolicyPrivilege(req PrivilegeExecRequest, pol inventory
 	case inventory.PrivilegePolicyAuto:
 		return resolvedPrivilegePlan{
 			isAuto: true, methodLabel: "auto", cmd: effCmd, targetUser: req.TargetUser,
-			timeout: req.Timeout, nonInteractive: pol.NonInteractive(),
+			timeout: req.Timeout, promptPattern: pol.PromptPattern(), nonInteractive: pol.NonInteractive(),
 		}, nil
 	default:
 		return resolvedPrivilegePlan{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePolicy"))
@@ -213,7 +218,7 @@ func (s *Service) resolvePolicyPrivilege(req PrivilegeExecRequest, pol inventory
 	}
 	return resolvedPrivilegePlan{
 		concrete: algebraic.Some(priv), methodLabel: method.String(), cmd: effCmd,
-		targetUser: req.TargetUser, timeout: req.Timeout, nonInteractive: pol.NonInteractive(),
+		targetUser: req.TargetUser, timeout: req.Timeout, promptPattern: priv.PromptPattern(), nonInteractive: pol.NonInteractive(),
 	}, nil
 }
 
@@ -285,7 +290,7 @@ func (s *Service) materializePrivilegeRequest(ctx context.Context, lease *pool.L
 	if err != nil {
 		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
-	cmd, err := reprojectOuterDialect(resolved.cmd, probedDialect)
+	cmd, err := sessplan.ReprojectPrivilegeOuterDialect(resolved.cmd, probedDialect)
 	if err != nil {
 		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
@@ -308,7 +313,7 @@ func (s *Service) materializeStaticPrivilegeRequest(
 	if err != nil {
 		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
-	reproj, err := reprojectOuterDialect(cmd, probedDialect)
+	reproj, err := sessplan.ReprojectPrivilegeOuterDialect(cmd, probedDialect)
 	if err != nil {
 		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
@@ -316,17 +321,6 @@ func (s *Service) materializeStaticPrivilegeRequest(
 		Method: priv.Method(), Command: reproj, TargetUser: priv.TargetUser(),
 		NonInteractive: priv.NonInteractive(), Timeout: priv.Timeout(), PromptPattern: priv.PromptPattern(),
 	})
-}
-
-func reprojectOuterDialect(cmd execution.CommandPlan, probed execution.LaunchDialect) (execution.CommandPlan, error) {
-	if cmd.Profile().Dialect() != execution.DialectUnknown || probed == execution.DialectUnknown {
-		return cmd, nil
-	}
-	reproj, err := cmd.WithOuterDialect(probed)
-	if err != nil {
-		return sessplan.ZeroVal[execution.CommandPlan](), domi18n.WrapSentinel(ErrInvalidRequest, err)
-	}
-	return reproj, nil
 }
 
 func (s *Service) probePrivilegeOuterDialect(ctx context.Context, lease *pool.Lease) (execution.LaunchDialect, error) {

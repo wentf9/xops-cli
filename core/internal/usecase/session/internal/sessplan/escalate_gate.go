@@ -1,6 +1,8 @@
 package sessplan
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -80,35 +83,40 @@ type EscalationEval struct {
 }
 
 // PrivilegeGateInput 封装构造提权执行 gate.GateRequest[security.CapExecute] 所需的只读输入；
-// 支持具体三态 PrivilegeRequest 与 method=auto 待探测策略两类输入（均经 CommandTexts 黑名单与 RiskDangerous 下限门控）。
+// 支持具体三态 PrivilegeRequest 与 method=auto 待探测策略两类输入（均经 CommandTexts 黑名单与 RiskDangerous 下限门控），
+// 并将脱敏口令引用、交互口令开关、自定义提示正则摘要与外层提权超时完整纳入 OperationBinding.Parameters 防 Round-2 篡改。
 type PrivilegeGateInput struct {
-	Policy         gate.GuardrailPolicy
-	Plan           plan.SealedConnectionPlan
-	Privilege      ports.PrivilegeRequest
-	MethodLabel    string
-	Command        execution.CommandPlan
-	TargetUser     algebraic.Option[option.Username]
-	NonInteractive bool
-	TargetHop      plan.HopSpec
-	NodeID         string
-	Paths          []string
-	RecursivePaths []string
-	LexicalScope   algebraic.Option[security.ScopeSnapshot]
-	Risk           algebraic.Option[security.RiskLevel]
-	Canonicalize   gate.CanonicalizeFunc
-	Approval       algebraic.Option[gate.ApprovalSubmission]
-	Stream         *events.OperationStream
+	Policy           gate.GuardrailPolicy
+	Plan             plan.SealedConnectionPlan
+	Privilege        ports.PrivilegeRequest
+	MethodLabel      string
+	Command          execution.CommandPlan
+	TargetUser       algebraic.Option[option.Username]
+	NonInteractive   bool
+	PasswordRef      algebraic.Option[secret.Ref]
+	PromptPassword   bool
+	PromptPattern    algebraic.Option[string]
+	PrivilegeTimeout algebraic.Option[algebraic.Duration]
+	TargetHop        plan.HopSpec
+	NodeID           string
+	Paths            []string
+	RecursivePaths   []string
+	LexicalScope     algebraic.Option[security.ScopeSnapshot]
+	Risk             algebraic.Option[security.RiskLevel]
+	Canonicalize     gate.CanonicalizeFunc
+	Approval         algebraic.Option[gate.ApprovalSubmission]
+	Stream           *events.OperationStream
 }
 
 // BuildPrivilegeGateRequest 计算命令摘要、提取内存期 CommandTexts、折叠提权作用域并构造 CapExecute 门控请求。
 func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security.CapExecute], error) {
-	cmd, methodLabel, targetUserOpt, nonInteractive := extractPrivilegeGateMeta(in)
-	cmdDig, err := cmd.Digest()
+	meta := extractPrivilegeGateMeta(in)
+	cmdDig, err := meta.cmd.Digest()
 	if err != nil {
 		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	paths := slices.Clone(in.Paths)
-	if wd, ok := cmd.WorkDir().Get(); ok && wd.IsValid() && !slices.Contains(paths, wd.String()) {
+	if wd, ok := meta.cmd.WorkDir().Get(); ok && wd.IsValid() && !slices.Contains(paths, wd.String()) {
 		paths = append(paths, wd.String())
 	}
 	eval, err := EvaluatePrivilegeEscalationScope(in.Policy, in.Risk, in.LexicalScope, in.TargetHop, in.NodeID, paths, in.RecursivePaths)
@@ -116,27 +124,79 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	targetUser := "root"
-	if u, ok := targetUserOpt.Get(); ok && u.IsValid() {
+	if u, ok := meta.targetUser.Get(); ok && u.IsValid() {
 		targetUser = u.String()
 	}
 	return BuildGateReq[security.CapExecute](GateReqInput{
 		Plan: in.Plan, TargetHop: in.TargetHop, NodeID: in.NodeID, Action: "exec_privileged",
-		Summary: fmt.Sprintf("%s: %s", methodLabel, cmd.RedactedSummary()),
+		Summary: fmt.Sprintf("%s: %s", meta.methodLabel, meta.cmd.RedactedSummary()),
 		Risk:    eval.Risk, Verdict: eval.Verdict, CmdDigest: algebraic.Some(cmdDig), Paths: paths, RecursivePaths: in.RecursivePaths,
-		CommandTexts: cmdtexts.FromCommandPlan(cmd),
+		CommandTexts: cmdtexts.FromCommandPlan(meta.cmd),
 		Params: map[string]string{
-			"user": in.TargetHop.Username().String(), "privilege_method": methodLabel, "target_user": targetUser,
-			"non_interactive": strconv.FormatBool(nonInteractive), "scope_escalated": strconv.FormatBool(eval.Escalated),
+			"user":                   in.TargetHop.Username().String(),
+			"privilege_method":       meta.methodLabel,
+			"target_user":            targetUser,
+			"non_interactive":        strconv.FormatBool(meta.nonInteractive),
+			"scope_escalated":        strconv.FormatBool(eval.Escalated),
+			"privilege_password_ref": formatPrivilegePasswordRef(in.PasswordRef),
+			"prompt_password":        strconv.FormatBool(in.PromptPassword),
+			"prompt_pattern":         formatPrivilegePromptPattern(meta.promptPattern),
+			"privilege_timeout":      formatPrivilegeTimeout(meta.timeout),
 		},
 		DecisionFloor: eval.Floor, Canonicalize: in.Canonicalize, Approval: in.Approval, Stream: in.Stream,
 	})
 }
 
-func extractPrivilegeGateMeta(in PrivilegeGateInput) (execution.CommandPlan, string, algebraic.Option[option.Username], bool) {
+type privilegeGateMeta struct {
+	cmd            execution.CommandPlan
+	methodLabel    string
+	targetUser     algebraic.Option[option.Username]
+	nonInteractive bool
+	promptPattern  algebraic.Option[string]
+	timeout        algebraic.Option[algebraic.Duration]
+}
+
+func extractPrivilegeGateMeta(in PrivilegeGateInput) privilegeGateMeta {
 	if in.Privilege.IsValid() {
-		return in.Privilege.Command(), in.Privilege.Method().String(), in.Privilege.TargetUser(), in.Privilege.NonInteractive()
+		return privilegeGateMeta{
+			cmd:            in.Privilege.Command(),
+			methodLabel:    in.Privilege.Method().String(),
+			targetUser:     in.Privilege.TargetUser(),
+			nonInteractive: in.Privilege.NonInteractive(),
+			promptPattern:  in.Privilege.PromptPattern(),
+			timeout:        in.Privilege.Timeout(),
+		}
 	}
-	return in.Command, in.MethodLabel, in.TargetUser, in.NonInteractive
+	return privilegeGateMeta{
+		cmd:            in.Command,
+		methodLabel:    in.MethodLabel,
+		targetUser:     in.TargetUser,
+		nonInteractive: in.NonInteractive,
+		promptPattern:  in.PromptPattern,
+		timeout:        in.PrivilegeTimeout,
+	}
+}
+
+func formatPrivilegePasswordRef(refOpt algebraic.Option[secret.Ref]) string {
+	if ref, ok := refOpt.Get(); ok && ref.IsValid() {
+		return "ref:" + ref.String()
+	}
+	return "none"
+}
+
+func formatPrivilegePromptPattern(patOpt algebraic.Option[string]) string {
+	if pat, ok := patOpt.Get(); ok && pat != "" {
+		sum := sha256.Sum256([]byte(pat))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return "default"
+}
+
+func formatPrivilegeTimeout(durOpt algebraic.Option[algebraic.Duration]) string {
+	if d, ok := durOpt.Get(); ok && d.IsPositive() {
+		return d.String()
+	}
+	return "default"
 }
 
 // EvaluatePrivilegeEscalationScope 经 Gate.Policy().MatchScopedPaths 注入真实受保护分区并按有界安全格

@@ -111,6 +111,41 @@ func TestResolveEffectiveOptions_PeerPolicyAndFallback(t *testing.T) {
 			wantPerm:   0o600,
 			wantPolicy: osfs.SocketPeerOwnerOnly,
 		},
+		{
+			name: "AllowGatewayPortsTrueFallbackWhenOptUnset",
+			fwd: NewForwarder(Config{
+				AllowGatewayPorts: true,
+			}),
+			optsSpec:   ports.ForwardBindOptionsSpec{},
+			wantGW:     option.GatewayPortsYes,
+			wantUnlink: false,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+		{
+			name: "ExplicitGatewayPortsNoOverridesAllowGatewayPortsTrue",
+			fwd: NewForwarder(Config{
+				AllowGatewayPorts: true,
+			}),
+			optsSpec: ports.ForwardBindOptionsSpec{
+				GatewayPorts: option.GatewayPortsNo,
+			},
+			wantGW:     option.GatewayPortsNo,
+			wantUnlink: false,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+		{
+			name: "ConfigGatewayPortsClientSpecifiedFallbackWhenOptUnset",
+			fwd: NewForwarder(Config{
+				GatewayPorts: option.GatewayPortsClientSpecified,
+			}),
+			optsSpec:   ports.ForwardBindOptionsSpec{},
+			wantGW:     option.GatewayPortsClientSpecified,
+			wantUnlink: false,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
 	}
 
 	for _, tc := range cases {
