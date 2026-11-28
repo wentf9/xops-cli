@@ -61,7 +61,7 @@ type AuthMethod interface {
 //xops:opaque
 //xops:failclosed
 type AuthPassword struct {
-	passwordRef secret.Ref
+	passwordRef algebraic.Option[secret.Ref]
 	valid       bool
 }
 
@@ -101,12 +101,17 @@ func (*AuthAgent) sealedAuthMethod()               {}
 func (*AuthKeyboardInteractive) sealedAuthMethod() {}
 func (*AuthComposite) sealedAuthMethod()           {}
 
-// NewAuthPassword、NewAuthPrivateKey、NewAuthAgent、NewAuthKeyboardInteractive 与 NewAuthComposite 构造不可变认证方式。
+// NewAuthPassword、NewAuthPasswordPrompt、NewAuthPrivateKey、NewAuthAgent、NewAuthKeyboardInteractive 与 NewAuthComposite 构造不可变认证方式。
 func NewAuthPassword(ref secret.Ref) (*AuthPassword, error) {
 	if !ref.IsValid() {
 		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
 	}
-	return &AuthPassword{ref, true}, nil
+	return &AuthPassword{passwordRef: algebraic.Some(ref), valid: true}, nil
+}
+
+// NewAuthPasswordPrompt 构造不绑定持久化凭据引用的交互式密码认证变体（运行期按需触发惰性 PasswordCallback）。
+func NewAuthPasswordPrompt() *AuthPassword {
+	return &AuthPassword{passwordRef: algebraic.None[secret.Ref](), valid: true}
 }
 func NewAuthPrivateKey(keyPaths algebraic.NonEmpty[KeyPathSpec], passphrase algebraic.Option[KeyPassphraseBinding], certPaths []CertPathSpec) (*AuthPrivateKey, error) {
 	pb, hasPB := passphrase.Get()
@@ -172,10 +177,16 @@ func validateAuthMethodDepth(m AuthMethod, depth int, visiting map[*AuthComposit
 }
 
 // 五类认证变体的零值与 nil 安全只读访问器（切片返回防御性副本）。
-func (a *AuthPassword) IsValid() bool        { return a != nil && a.valid && a.passwordRef.IsValid() }
+func (a *AuthPassword) IsValid() bool {
+	if a == nil || !a.valid {
+		return false
+	}
+	ref, ok := a.passwordRef.Get()
+	return !ok || ref.IsValid()
+}
 func (a *AuthPassword) Kind() AuthMethodKind { return kindIf(a.IsValid(), AuthMethodKindPassword) }
-func (a *AuthPassword) PasswordRef() secret.Ref {
-	return getValid(a, func(v *AuthPassword) secret.Ref { return v.passwordRef })
+func (a *AuthPassword) PasswordRef() algebraic.Option[secret.Ref] {
+	return getValid(a, func(v *AuthPassword) algebraic.Option[secret.Ref] { return v.passwordRef })
 }
 func (a *AuthPrivateKey) IsValid() bool        { return a != nil && a.valid && a.keyPaths.IsValid() }
 func (a *AuthPrivateKey) Kind() AuthMethodKind { return kindIf(a.IsValid(), AuthMethodKindPrivateKey) }
@@ -214,7 +225,7 @@ func EqualAuthMethod(a, b AuthMethod) bool {
 	switch va := a.(type) {
 	case *AuthPassword:
 		vb, ok := b.(*AuthPassword)
-		return ok && vb.IsValid() && va.passwordRef.Equal(vb.passwordRef)
+		return ok && vb.IsValid() && equalOptionFunc(va.passwordRef, vb.passwordRef, secret.Ref.Equal)
 	case *AuthPrivateKey:
 		vb, ok := b.(*AuthPrivateKey)
 		return ok && vb.IsValid() && slices.EqualFunc(va.keyPaths.Slice(), vb.keyPaths.Slice(), KeyPathSpec.Equal) &&
@@ -254,7 +265,11 @@ func writeAuthMethodNode(enc *invgraph.CanonicalEncoder, m AuthMethod) error {
 	enc.WriteUint8(uint8(m.Kind()))
 	switch v := m.(type) {
 	case *AuthPassword:
-		enc.WriteString(v.passwordRef.String())
+		ref, ok := v.passwordRef.Get()
+		enc.WriteUint8(pickIf[uint8](ok, 1, 0))
+		if ok {
+			enc.WriteString(ref.String())
+		}
 	case *AuthPrivateKey:
 		writePrivateKeyCanonical(enc, v)
 	case *AuthAgent:

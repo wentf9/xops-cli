@@ -178,7 +178,7 @@ func assertNilVariantAccessorsSafe(t *testing.T) {
 		nAdH  *OriginAdHoc
 	)
 	if nTOTP.Name() != "" || nTOTP.TOTPSecretRef().IsValid() || nCmd.Command() != "" || len(nCmd.Args()) != 0 ||
-		nPW.PasswordRef().IsValid() || nKey.KeyPaths().IsValid() || nKey.Passphrase().IsSome() || len(nKey.CertPaths()) != 0 ||
+		nPW.PasswordRef().IsSome() || nKey.KeyPaths().IsValid() || nKey.Passphrase().IsSome() || len(nKey.CertPaths()) != 0 ||
 		len(nComp.Methods()) != 0 || nVirt.HostPattern() != "" || nDer.BaseAlias() != "" || nAdH.ParentNode().IsSome() {
 		t.Fatal("nil 具体变体指针访问器必须零 panic 且返回失败关闭零值")
 	}
@@ -288,8 +288,12 @@ func assertEntityRoundTripsAndRejects(t *testing.T) {
 			t.Fatalf("非法 Node JSON %s 期望拒绝", bad)
 		}
 	}
-	if _, err := UnmarshalAuthMethodFrom(jsontext.NewDecoder(strings.NewReader(`{"kind":"password"}`))); err == nil {
-		t.Fatal("缺失 password_ref 的 AuthPassword 必须拒绝")
+	promptAuth, err := UnmarshalAuthMethodFrom(jsontext.NewDecoder(strings.NewReader(`{"kind":"password"}`)))
+	if err != nil || !EqualAuthMethod(promptAuth, NewAuthPasswordPrompt()) {
+		t.Fatalf("省略 password_ref 的 AuthPassword 应解码为交互提示变体: err=%v got=%#v", err, promptAuth)
+	}
+	if _, err := UnmarshalAuthMethodFrom(jsontext.NewDecoder(strings.NewReader(`{"kind":"password","password_ref":"invalid"}`))); err == nil {
+		t.Fatal("非法 password_ref 的 AuthPassword 必须拒绝")
 	}
 }
 

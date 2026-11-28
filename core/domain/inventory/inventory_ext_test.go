@@ -51,8 +51,15 @@ func TestExternalInterfaceContracts(t *testing.T) {
 		arl inventory.AssetRefLocation
 		srl inventory.SecretRefLocation
 		iak inventory.ImportActionKind
+		ppk inventory.PrivilegePolicyKind
+		pp  inventory.PrivilegePolicy
 	)
 	var (
+		_ encoding.TextAppender    = ppk
+		_ encoding.TextMarshaler   = ppk
+		_ encoding.TextUnmarshaler = &ppk
+		_ jsonv2.MarshalerTo       = pp
+		_ jsonv2.UnmarshalerFrom   = &pp
 		_ encoding.TextAppender    = tk
 		_ encoding.TextMarshaler   = tk
 		_ encoding.TextUnmarshaler = &tk

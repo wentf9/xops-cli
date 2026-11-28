@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 )
 
@@ -18,13 +19,13 @@ const (
 	stepEnsureDomainTag   = "xops.playbook.step_ensure.v2"
 )
 
-// NewStepShell 校验命令文本、可选执行配置与环境变量并构造 *StepShell；
+// NewStepShell 校验命令文本、可选执行配置、提权策略与环境变量并构造 *StepShell；
 // 当显式指定 Profile 时同步委托 execution.NewCommandPlan 验证方言/引用/命令行长度等全部不变量。
 func NewStepShell(spec StepShellSpec) (*StepShell, error) {
 	if spec.Command == "" || len(spec.Command) > maxCommandBytes || hasForbiddenCommandText(spec.Command) || !hasVisibleText(spec.Command) {
 		return nil, domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "shell.command"))
 	}
-	if err := validateExecOptions(spec.Profile, spec.WorkDir, spec.Timeout, false); err != nil {
+	if err := validateExecOptions(spec.Profile, spec.WorkDir, spec.Timeout, spec.Privilege, false); err != nil {
 		return nil, err
 	}
 	env, err := canonicalizeKVMap(spec.Env, maxEnvCount, maxEnvValBytes, isValidEnvKey, false)
@@ -34,16 +35,16 @@ func NewStepShell(spec StepShellSpec) (*StepShell, error) {
 	if err := validateShellPlan(spec); err != nil {
 		return nil, err
 	}
-	return &StepShell{command: spec.Command, profile: spec.Profile, workDir: spec.WorkDir, env: env, timeout: spec.Timeout, valid: true}, nil
+	return &StepShell{command: spec.Command, profile: spec.Profile, workDir: spec.WorkDir, env: env, timeout: spec.Timeout, privilege: spec.Privilege, valid: true}, nil
 }
 
-// NewStepScript 校验本地源路径、软链策略、参数、可选执行配置与环境变量并构造 *StepScript；
+// NewStepScript 校验本地源路径、软链策略、参数、可选执行配置、提权策略与环境变量并构造 *StepScript；
 // 当显式指定 Profile 时同步委托 execution.NewCommandPlan 与对应方言参数引用规则校验全量组合合法性。
 func NewStepScript(spec StepScriptSpec) (*StepScript, error) {
 	if !spec.Source.IsValid() || !spec.SymlinkPolicy.IsValid() {
 		return nil, domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "script.source/symlink_policy"))
 	}
-	if err := validateExecOptions(spec.Profile, spec.WorkDir, spec.Timeout, true); err != nil {
+	if err := validateExecOptions(spec.Profile, spec.WorkDir, spec.Timeout, spec.Privilege, true); err != nil {
 		return nil, err
 	}
 	args, err := validateArgs(spec.Args)
@@ -57,7 +58,7 @@ func NewStepScript(spec StepScriptSpec) (*StepScript, error) {
 	if err := validateScriptPlan(spec, args); err != nil {
 		return nil, err
 	}
-	return &StepScript{source: spec.Source, symlinkPolicy: spec.SymlinkPolicy, args: args, profile: spec.Profile, workDir: spec.WorkDir, env: env, timeout: spec.Timeout, valid: true}, nil
+	return &StepScript{source: spec.Source, symlinkPolicy: spec.SymlinkPolicy, args: args, profile: spec.Profile, workDir: spec.WorkDir, env: env, timeout: spec.Timeout, privilege: spec.Privilege, valid: true}, nil
 }
 
 // NewStepCopy 校验本地源、软链策略、远端目标与可选权限位并构造 *StepCopy。
@@ -119,7 +120,7 @@ func validateEnsureBranch(a StepAction, checkOnly bool) (StepAction, error) {
 func (s *StepShell) WriteCanonical(w io.Writer) error {
 	return writeActionWithEnc(w, s != nil && s.valid && s.IsValid(), stepShellDomainTag, func(enc *canonicalEncoder) {
 		enc.writeString(s.command)
-		writeCanonicalExecOptions(enc, s.profile, s.workDir, s.env, s.timeout)
+		writeCanonicalExecOptions(enc, s.profile, s.workDir, s.env, s.timeout, s.privilege)
 	})
 }
 func (s *StepScript) WriteCanonical(w io.Writer) error {
@@ -127,7 +128,7 @@ func (s *StepScript) WriteCanonical(w io.Writer) error {
 		enc.writeString(s.source.String())
 		enc.writeUint8(uint8(s.symlinkPolicy))
 		enc.writeStrings(s.args)
-		writeCanonicalExecOptions(enc, s.profile, s.workDir, s.env, s.timeout)
+		writeCanonicalExecOptions(enc, s.profile, s.workDir, s.env, s.timeout, s.privilege)
 	})
 }
 func (s *StepCopy) WriteCanonical(w io.Writer) error {
@@ -193,11 +194,13 @@ func EqualStepAction(a, b StepAction) bool {
 	switch va := a.(type) {
 	case *StepShell:
 		vb, ok := b.(*StepShell)
-		return ok && vb.IsValid() && va.command == vb.command && equalExecOpts(va.profile, vb.profile, va.workDir, vb.workDir, va.env, vb.env, va.timeout, vb.timeout)
+		return ok && vb.IsValid() && va.command == vb.command &&
+			equalExecOpts(va.profile, vb.profile, va.workDir, vb.workDir, va.env, vb.env, va.timeout, vb.timeout, va.privilege, vb.privilege)
 	case *StepScript:
 		vb, ok := b.(*StepScript)
 		return ok && vb.IsValid() && va.source.Equal(vb.source) && va.symlinkPolicy == vb.symlinkPolicy &&
-			slices.Equal(va.args, vb.args) && equalExecOpts(va.profile, vb.profile, va.workDir, vb.workDir, va.env, vb.env, va.timeout, vb.timeout)
+			slices.Equal(va.args, vb.args) &&
+			equalExecOpts(va.profile, vb.profile, va.workDir, vb.workDir, va.env, vb.env, va.timeout, vb.timeout, va.privilege, vb.privilege)
 	case *StepCopy:
 		vb, ok := b.(*StepCopy)
 		return ok && vb.IsValid() && equalTransferOpts(va.source, vb.source, va.symlinkPolicy, vb.symlinkPolicy, va.dest, vb.dest, va.mode, vb.mode, va.overwrite, vb.overwrite, va.atomic, vb.atomic)
@@ -213,9 +216,16 @@ func EqualStepAction(a, b StepAction) bool {
 	}
 }
 
-func equalExecOpts(pA, pB algebraic.Option[execution.LaunchProfile], wA, wB algebraic.Option[pathalg.RemotePath], eA, eB []kvEntry, tA, tB algebraic.Option[algebraic.Duration]) bool {
+func equalExecOpts(
+	pA, pB algebraic.Option[execution.LaunchProfile],
+	wA, wB algebraic.Option[pathalg.RemotePath],
+	eA, eB []kvEntry,
+	tA, tB algebraic.Option[algebraic.Duration],
+	prA, prB algebraic.Option[inventory.PrivilegePolicy],
+) bool {
 	return equalOptionFunc(pA, pB, execution.LaunchProfile.Equal) && equalOptionFunc(wA, wB, pathalg.RemotePath.Equal) &&
-		slices.Equal(eA, eB) && equalOptionFunc(tA, tB, algebraic.Duration.Equal)
+		slices.Equal(eA, eB) && equalOptionFunc(tA, tB, algebraic.Duration.Equal) &&
+		equalOptionFunc(prA, prB, inventory.PrivilegePolicy.Equal)
 }
 
 func equalTransferOpts(sA, sB pathalg.LocalSourcePath, spA, spB pathalg.SymlinkPolicy, dA, dB pathalg.RemotePath, mA, mB algebraic.Option[FileMode], ovA, ovB, atA, atB bool) bool {
@@ -232,9 +242,9 @@ func cloneStepAction(a StepAction) (StepAction, error) {
 func mustCloneValidAction(a StepAction) StepAction {
 	switch v := a.(type) {
 	case *StepShell:
-		return &StepShell{command: v.command, profile: v.profile, workDir: v.workDir, env: slices.Clone(v.env), timeout: v.timeout, valid: true}
+		return &StepShell{command: v.command, profile: v.profile, workDir: v.workDir, env: slices.Clone(v.env), timeout: v.timeout, privilege: v.privilege, valid: true}
 	case *StepScript:
-		return &StepScript{source: v.source, symlinkPolicy: v.symlinkPolicy, args: slices.Clone(v.args), profile: v.profile, workDir: v.workDir, env: slices.Clone(v.env), timeout: v.timeout, valid: true}
+		return &StepScript{source: v.source, symlinkPolicy: v.symlinkPolicy, args: slices.Clone(v.args), profile: v.profile, workDir: v.workDir, env: slices.Clone(v.env), timeout: v.timeout, privilege: v.privilege, valid: true}
 	case *StepCopy:
 		return &StepCopy{source: v.source, symlinkPolicy: v.symlinkPolicy, dest: v.dest, mode: v.mode, overwrite: v.overwrite, atomic: v.atomic, valid: true}
 	case *StepTemplate:
@@ -246,7 +256,13 @@ func mustCloneValidAction(a StepAction) StepAction {
 	}
 }
 
-func validateExecOptions(prof algebraic.Option[execution.LaunchProfile], wd algebraic.Option[pathalg.RemotePath], to algebraic.Option[algebraic.Duration], isScript bool) error {
+func validateExecOptions(
+	prof algebraic.Option[execution.LaunchProfile],
+	wd algebraic.Option[pathalg.RemotePath],
+	to algebraic.Option[algebraic.Duration],
+	priv algebraic.Option[inventory.PrivilegePolicy],
+	isScript bool,
+) error {
 	if p, ok := prof.Get(); ok {
 		if !p.IsValid() {
 			return domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "profile"))
@@ -260,6 +276,9 @@ func validateExecOptions(prof algebraic.Option[execution.LaunchProfile], wd alge
 	}
 	if d, ok := to.Get(); ok && !d.IsPositive() {
 		return domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "timeout"))
+	}
+	if pr, ok := priv.Get(); ok && !pr.IsValid() {
+		return domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege"))
 	}
 	return nil
 }
@@ -318,26 +337,23 @@ func validateTransferTargets(src pathalg.LocalSourcePath, policy pathalg.Symlink
 	return nil
 }
 
-func writeCanonicalExecOptions(enc *canonicalEncoder, prof algebraic.Option[execution.LaunchProfile], wd algebraic.Option[pathalg.RemotePath], env []kvEntry, to algebraic.Option[algebraic.Duration]) {
-	if p, ok := prof.Get(); ok {
-		enc.writeUint8(1)
-		if enc.err == nil {
-			enc.fail(p.WriteCanonical(enc.w))
-		}
-	} else {
-		enc.writeUint8(0)
-	}
+func writeCanonicalExecOptions(
+	enc *canonicalEncoder,
+	prof algebraic.Option[execution.LaunchProfile],
+	wd algebraic.Option[pathalg.RemotePath],
+	env []kvEntry,
+	to algebraic.Option[algebraic.Duration],
+	priv algebraic.Option[inventory.PrivilegePolicy],
+) {
+	writeOptLaunchProfile(enc, prof)
 	w, hasW := wd.Get()
 	enc.writeBool(hasW)
 	if hasW {
 		enc.writeString(w.String())
 	}
 	enc.writeKVs(env)
-	d, hasD := to.Get()
-	enc.writeBool(hasD)
-	if hasD {
-		enc.writeInt64(int64(d.Std()))
-	}
+	writeOptDuration(enc, to)
+	writeOptPrivilegePolicy(enc, priv)
 }
 
 func writeCanonicalTransferFields(enc *canonicalEncoder, src pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy, dest pathalg.RemotePath, mode algebraic.Option[FileMode], overwrite, atomic bool) {

@@ -87,7 +87,7 @@ func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
 	if err != nil {
 		return ImportBundle{}, err
 	}
-	hosts, _, err := validateUniqueHosts(spec.Hosts)
+	hosts, _, _, err := validateUniqueHosts(spec.Hosts)
 	if err != nil {
 		return ImportBundle{}, domi18n.WrapSentinel(ErrInvalidImportBundle, err)
 	}
@@ -107,7 +107,7 @@ func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
 }
 
 func validateBundleNodes(raw []Node) ([]Node, error) {
-	out, _, err := invgraph.IndexUniqueWithAliases(
+	out, _, _, err := invgraph.IndexUniqueWithAliases(
 		raw, Node.IsValid, Node.ID, NodeID.String, NodeID.Compare,
 		func(n Node) []string { return aliasStrings(n.aliases) },
 		"alias", ErrInvalidNode, ErrDuplicateAssetID,
@@ -184,7 +184,7 @@ type (
 func (r ImportReport) HasConflicts() bool { return r.ConflictCount > 0 }
 
 // PlanImport 对现有资产图 existing 与导入包 bundle 执行纯函数确定性冲突与合并预检：
-// 逐项分类 Host（含 Host.Alias 冲突）/Identity/Node，校验跨集合引用、别名碰撞、合并 ProxyJump DAG 与 KnownStores。
+// 逐项分类 Host（含 Host.Aliases 跨条目冲突）/Identity/Node，校验跨集合引用、别名碰撞、合并 ProxyJump DAG 与 KnownStores。
 func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {
 	if !existing.IsValid() {
 		return ImportReport{}, ErrInvalidGraph
@@ -196,7 +196,11 @@ func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {
 	emit := func(d invgraph.ImportEntryData) {
 		appendImportEntry(&report, ImportEntry{d.AssetKind, d.AssetID, ImportActionKind(d.Action), d.Reason})
 	}
-	availHosts := invgraph.ClassifyHostImport(existing.hosts, bundle.hosts, Host.ID, HostID.String, hostAliasString, Host.Equal, emit)
+	availHosts := invgraph.ClassifyHostImport(
+		existing.hosts, bundle.hosts, Host.ID, HostID.String,
+		func(h Host) []string { return aliasStrings(h.aliases) },
+		Host.Equal, emit,
+	)
 	availIdents := invgraph.ClassifyAssetSlice("identity", existing.identities, bundle.identities, Identity.ID, IdentityID.String, Identity.Equal, emit)
 	mergedNodes := invgraph.ClassifyNodeImport(
 		existing.nodes, bundle.nodes, Node.ID, NodeID.String,
@@ -209,14 +213,6 @@ func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {
 	}
 	checkImportSecretStores(existing.knownStores, bundle, &report)
 	return report, nil
-}
-
-func hostAliasString(h Host) (string, bool) {
-	a, ok := h.alias.Get()
-	if !ok {
-		return "", false
-	}
-	return a.String(), true
 }
 
 func checkImportSecretStores(knownStores []string, bundle ImportBundle, report *ImportReport) {

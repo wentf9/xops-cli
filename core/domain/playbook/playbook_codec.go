@@ -50,41 +50,45 @@ type (
 		ExcludeTags  []inventory.Tag    `json:"exclude_tags,omitzero"`
 	}
 	stepActionWire struct {
-		Kind          algebraic.Option[StepActionKind]          `json:"kind"`
-		Command       string                                    `json:"command,omitzero"`
-		Source        algebraic.Option[pathalg.LocalSourcePath] `json:"source,omitzero"`
-		SymlinkPolicy algebraic.Option[pathalg.SymlinkPolicy]   `json:"symlink_policy,omitzero"`
-		Dest          algebraic.Option[pathalg.RemotePath]      `json:"dest,omitzero"`
-		Args          []string                                  `json:"args,omitzero"`
-		Profile       algebraic.Option[execution.LaunchProfile] `json:"profile,omitzero"`
-		WorkDir       algebraic.Option[pathalg.RemotePath]      `json:"work_dir,omitzero"`
-		Env           map[string]string                         `json:"env,omitzero"`
-		Timeout       algebraic.Option[algebraic.Duration]      `json:"timeout,omitzero"`
-		Vars          map[string]string                         `json:"vars,omitzero"`
-		Mode          algebraic.Option[FileMode]                `json:"mode,omitzero"`
-		Overwrite     algebraic.Option[bool]                    `json:"overwrite,omitzero"`
-		Atomic        algebraic.Option[bool]                    `json:"atomic,omitzero"`
-		Check         optActionWire                             `json:"check,omitzero"`
-		Action        optActionWire                             `json:"action,omitzero"`
-		MaxRetries    algebraic.Option[uint8]                   `json:"max_retries,omitzero"`
+		Kind          algebraic.Option[StepActionKind]            `json:"kind"`
+		Command       string                                      `json:"command,omitzero"`
+		Source        algebraic.Option[pathalg.LocalSourcePath]   `json:"source,omitzero"`
+		SymlinkPolicy algebraic.Option[pathalg.SymlinkPolicy]     `json:"symlink_policy,omitzero"`
+		Dest          algebraic.Option[pathalg.RemotePath]        `json:"dest,omitzero"`
+		Args          []string                                    `json:"args,omitzero"`
+		Profile       algebraic.Option[execution.LaunchProfile]   `json:"profile,omitzero"`
+		WorkDir       algebraic.Option[pathalg.RemotePath]        `json:"work_dir,omitzero"`
+		Env           map[string]string                           `json:"env,omitzero"`
+		Timeout       algebraic.Option[algebraic.Duration]        `json:"timeout,omitzero"`
+		Privilege     algebraic.Option[inventory.PrivilegePolicy] `json:"privilege,omitzero"`
+		Vars          map[string]string                           `json:"vars,omitzero"`
+		Mode          algebraic.Option[FileMode]                  `json:"mode,omitzero"`
+		Overwrite     algebraic.Option[bool]                      `json:"overwrite,omitzero"`
+		Atomic        algebraic.Option[bool]                      `json:"atomic,omitzero"`
+		Check         optActionWire                               `json:"check,omitzero"`
+		Action        optActionWire                               `json:"action,omitzero"`
+		MaxRetries    algebraic.Option[uint8]                     `json:"max_retries,omitzero"`
 	}
 	stepWire struct {
-		ID       algebraic.Option[StepID]        `json:"id"`
-		Name     string                          `json:"name,omitzero"`
-		Action   optActionWire                   `json:"action"`
-		OnError  algebraic.Option[OnErrorPolicy] `json:"on_error,omitzero"`
-		WhenTags []inventory.Tag                 `json:"when_tags,omitzero"`
+		ID         algebraic.Option[StepID]             `json:"id"`
+		Name       string                               `json:"name,omitzero"`
+		Action     optActionWire                        `json:"action"`
+		OnError    algebraic.Option[OnErrorPolicy]      `json:"on_error,omitzero"`
+		WhenTags   []inventory.Tag                      `json:"when_tags,omitzero"`
+		Retries    algebraic.Option[uint8]              `json:"retries,omitzero"`
+		RetryDelay algebraic.Option[algebraic.Duration] `json:"retry_delay,omitzero"`
 	}
 	playbookWire struct {
-		Version     algebraic.Option[uint32]          `json:"version"`
-		ID          algebraic.Option[PlaybookID]      `json:"id"`
-		Name        algebraic.Option[string]          `json:"name"`
-		Description string                            `json:"description,omitzero"`
-		OnError     algebraic.Option[OnErrorPolicy]   `json:"on_error"`
-		Target      algebraic.Option[TargetSelector]  `json:"target"`
-		Vars        map[string]string                 `json:"vars,omitzero"`
-		Steps       []Step                            `json:"steps"`
-		Digest      algebraic.Option[security.Digest] `json:"digest,omitzero"`
+		Version     algebraic.Option[uint32]           `json:"version"`
+		ID          algebraic.Option[PlaybookID]       `json:"id"`
+		Name        algebraic.Option[string]           `json:"name"`
+		Description string                             `json:"description,omitzero"`
+		OnError     algebraic.Option[OnErrorPolicy]    `json:"on_error"`
+		Target      algebraic.Option[TargetSelector]   `json:"target"`
+		Settings    algebraic.Option[PlaybookSettings] `json:"settings,omitzero"`
+		Vars        map[string]string                  `json:"vars,omitzero"`
+		Steps       []Step                             `json:"steps"`
+		Digest      algebraic.Option[security.Digest]  `json:"digest,omitzero"`
 	}
 )
 
@@ -146,9 +150,9 @@ func encodeStepActionWire(a StepAction, depth int) (stepActionWire, error) {
 	}
 	switch v := a.(type) {
 	case *StepShell:
-		return stepActionWire{Kind: algebraic.Some(StepActionKindShell), Command: v.command, Profile: v.profile, WorkDir: v.workDir, Env: kvSliceToMap(v.env), Timeout: v.timeout}, nil
+		return stepActionWire{Kind: algebraic.Some(StepActionKindShell), Command: v.command, Profile: v.profile, WorkDir: v.workDir, Env: kvSliceToMap(v.env), Timeout: v.timeout, Privilege: v.privilege}, nil
 	case *StepScript:
-		return stepActionWire{Kind: algebraic.Some(StepActionKindScript), Source: algebraic.Some(v.source), SymlinkPolicy: algebraic.Some(v.symlinkPolicy), Args: v.args, Profile: v.profile, WorkDir: v.workDir, Env: kvSliceToMap(v.env), Timeout: v.timeout}, nil
+		return stepActionWire{Kind: algebraic.Some(StepActionKindScript), Source: algebraic.Some(v.source), SymlinkPolicy: algebraic.Some(v.symlinkPolicy), Args: v.args, Profile: v.profile, WorkDir: v.workDir, Env: kvSliceToMap(v.env), Timeout: v.timeout, Privilege: v.privilege}, nil
 	case *StepCopy:
 		return stepActionWire{Kind: algebraic.Some(StepActionKindCopy), Source: algebraic.Some(v.source), SymlinkPolicy: algebraic.Some(v.symlinkPolicy), Dest: algebraic.Some(v.dest), Mode: v.mode, Overwrite: optTrue(v.overwrite), Atomic: optTrue(v.atomic)}, nil
 	case *StepTemplate:
@@ -205,11 +209,11 @@ func optTrue(v bool) algebraic.Option[bool] {
 	return pickIf(v, algebraic.Some(true), algebraic.None[bool]())
 }
 
-// stepActionFieldMask 按语义组编码已填写字段位掩码，精确阻断跨变体串用字段（含显式零值如 false/[]/{}）。
+// stepActionFieldMask 按语义组编码已填写字段位掩码，精确阻断跨变体串用字段（含显式零值如 false/[]/{}，及 copy/template 携带 privilege）。
 func stepActionFieldMask(w stepActionWire) uint16 {
 	return maskFlags(
 		w.Command != "", w.Source.IsSome(), w.SymlinkPolicy.IsSome(), w.Dest.IsSome(), w.Args != nil,
-		w.Profile.IsSome() || w.WorkDir.IsSome() || w.Env != nil || w.Timeout.IsSome(),
+		w.Profile.IsSome() || w.WorkDir.IsSome() || w.Env != nil || w.Timeout.IsSome() || w.Privilege.IsSome(),
 		w.Vars != nil, w.Mode.IsSome() || w.Overwrite.IsSome() || w.Atomic.IsSome(),
 		w.Check.set || w.Action.set || w.MaxRetries.IsSome(),
 	)
@@ -220,7 +224,9 @@ func decodeShellWire(w stepActionWire, mask uint16) (StepAction, error) {
 	if mask&^allowed != 0 || w.Command == "" {
 		return nil, domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", "shell"))
 	}
-	return NewStepShell(StepShellSpec{w.Command, w.Profile, w.WorkDir, w.Env, w.Timeout})
+	return NewStepShell(StepShellSpec{
+		Command: w.Command, Profile: w.Profile, WorkDir: w.WorkDir, Env: w.Env, Timeout: w.Timeout, Privilege: w.Privilege,
+	})
 }
 
 func decodeScriptWire(w stepActionWire, mask uint16) (StepAction, error) {
@@ -229,7 +235,10 @@ func decodeScriptWire(w stepActionWire, mask uint16) (StepAction, error) {
 	if mask&^allowed != 0 || !hasSrc {
 		return nil, domi18n.EF(ErrInvalidStepAction, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", "script"))
 	}
-	return NewStepScript(StepScriptSpec{src, w.SymlinkPolicy.OrElse(pathalg.SymlinkReject), w.Args, w.Profile, w.WorkDir, w.Env, w.Timeout})
+	return NewStepScript(StepScriptSpec{
+		Source: src, SymlinkPolicy: w.SymlinkPolicy.OrElse(pathalg.SymlinkReject),
+		Args: w.Args, Profile: w.Profile, WorkDir: w.WorkDir, Env: w.Env, Timeout: w.Timeout, Privilege: w.Privilege,
+	})
 }
 
 func decodeCopyWire(w stepActionWire, mask uint16) (StepAction, error) {
@@ -279,7 +288,14 @@ func (s Step) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if err != nil {
 		return err
 	}
-	return jsonv2.MarshalEncode(enc, stepWire{algebraic.Some(s.id), s.name, optActionWire{val: &aw, set: true}, s.onError, s.whenTags})
+	w := stepWire{
+		ID: algebraic.Some(s.id), Name: s.name, Action: optActionWire{val: &aw, set: true},
+		OnError: s.onError, WhenTags: s.whenTags, RetryDelay: s.retryDelay,
+	}
+	if s.retries > 0 {
+		w.Retries = algebraic.Some(s.retries)
+	}
+	return jsonv2.MarshalEncode(enc, w)
 }
 
 // UnmarshalJSONFrom 为 Step 提供失败关闭 json/v2 解码。
@@ -293,7 +309,10 @@ func (s *Step) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		if err != nil {
 			return Step{}, domi18n.WrapSentinel(ErrInvalidStep, err)
 		}
-		return NewStep(StepSpec{id, w.Name, action, w.OnError, w.WhenTags})
+		return NewStep(StepSpec{
+			ID: id, Name: w.Name, Action: action, OnError: w.OnError, WhenTags: w.WhenTags,
+			Retries: w.Retries.OrElse(0), RetryDelay: w.RetryDelay,
+		})
 	})
 }
 
@@ -302,7 +321,11 @@ func (p Playbook) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if !p.IsValid() {
 		return ErrInvalidPlaybook
 	}
-	return jsonv2.MarshalEncode(enc, playbookWire{algebraic.Some(p.version), algebraic.Some(p.id), algebraic.Some(p.name), p.description, algebraic.Some(p.onError), algebraic.Some(p.target), p.Vars(), p.steps.Slice(), algebraic.Some(p.snapshotDigest)})
+	return jsonv2.MarshalEncode(enc, playbookWire{
+		Version: algebraic.Some(p.version), ID: algebraic.Some(p.id), Name: algebraic.Some(p.name),
+		Description: p.description, OnError: algebraic.Some(p.onError), Target: algebraic.Some(p.target),
+		Settings: p.settings, Vars: p.Vars(), Steps: p.steps.Slice(), Digest: algebraic.Some(p.snapshotDigest),
+	})
 }
 
 // UnmarshalJSONFrom 为 Playbook 提供严格失败关闭解码，拒绝 null、未知字段、非 v2 版本及篡改摘要。
@@ -323,7 +346,10 @@ func buildPlaybookFromWire(w playbookWire) (Playbook, error) {
 	if err != nil {
 		return Playbook{}, domi18n.WrapSentinel(ErrInvalidPlaybook, err)
 	}
-	pb, err := NewPlaybook(PlaybookSpec{ver, id, name, w.Description, onErr, target, w.Vars, steps})
+	pb, err := NewPlaybook(PlaybookSpec{
+		Version: ver, ID: id, Name: name, Description: w.Description,
+		OnError: onErr, Target: target, Settings: w.Settings, Vars: w.Vars, Steps: steps,
+	})
 	if err != nil {
 		return Playbook{}, err
 	}

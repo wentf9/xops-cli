@@ -35,6 +35,10 @@ const (
 	VersionV2 uint32 = 2
 	// MaxEnsureRetries 表示 StepEnsure 针对可证明未启动（OutcomeNotStarted）的最大允许重试次数上限。
 	MaxEnsureRetries uint8 = 10
+	// MaxStepRetries 表示普通步骤（非 StepEnsure）针对确定失败结果（!OutcomeUnknown）的最大允许重试次数上限。
+	MaxStepRetries uint8 = 10
+	// MaxPlaybookConcurrency 表示 PlaybookSettings.Concurrency 允许声明的最大并发节点数上限（与自动化用例一致）。
+	MaxPlaybookConcurrency uint32 = 64
 
 	maxIDLen, maxNameBytes, maxDescriptionBytes = 128, 256, 1024
 	maxCommandBytes, maxArgsCount, maxArgBytes  = 1 << 20, 1024, 64 << 10

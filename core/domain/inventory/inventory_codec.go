@@ -42,11 +42,11 @@ type (
 		ParentNode  algebraic.Option[NodeID] `json:"parent_node,omitzero"`
 	}
 	hostWire struct {
-		ID          HostID                  `json:"id"`
-		Endpoint    netaddr.Endpoint        `json:"endpoint"`
-		Alias       algebraic.Option[Alias] `json:"alias,omitzero"`
-		Description string                  `json:"description,omitzero"`
-		Tags        []Tag                   `json:"tags,omitzero"`
+		ID          HostID           `json:"id"`
+		Endpoint    netaddr.Endpoint `json:"endpoint"`
+		Aliases     []Alias          `json:"aliases,omitzero"`
+		Description string           `json:"description,omitzero"`
+		Tags        []Tag            `json:"tags,omitzero"`
 	}
 	identityWire struct {
 		ID          IdentityID      `json:"id"`
@@ -64,6 +64,7 @@ type (
 		Proxy                proxyRouteField                           `json:"proxy,omitzero"`
 		Execution            algebraic.Option[execution.LaunchProfile] `json:"execution,omitzero"`
 		Options              option.OptionLayer                        `json:"options,omitzero"`
+		Privilege            algebraic.Option[PrivilegePolicy]         `json:"privilege,omitzero"`
 		PrivilegePasswordRef algebraic.Option[secret.Ref]              `json:"privilege_password_ref,omitzero"`
 		Origin               nodeOriginWire                            `json:"origin"`
 		Description          string                                    `json:"description,omitzero"`
@@ -188,7 +189,7 @@ func encodeAuthMethodWire(m AuthMethod, depth int) (authMethodWire, error) {
 	}
 	switch v := m.(type) {
 	case *AuthPassword:
-		return authMethodWire{Kind: AuthMethodKindPassword, PasswordRef: algebraic.Some(v.passwordRef)}, nil
+		return authMethodWire{Kind: AuthMethodKindPassword, PasswordRef: v.passwordRef}, nil
 	case *AuthPrivateKey:
 		return authMethodWire{Kind: AuthMethodKindPrivateKey, KeyPaths: v.keyPaths.Slice(), Passphrase: v.passphrase, CertPaths: v.certPaths}, nil
 	case *AuthAgent:
@@ -210,9 +211,7 @@ func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
 	mask := invgraph.MaskFlags(w.PasswordRef.IsSome(), len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0, w.AgentSpec.IsSome(), len(w.Rules) > 0, len(w.Methods) > 0)
 	switch w.Kind {
 	case AuthMethodKindPassword:
-		if ref, ok := w.PasswordRef.Get(); ok && mask == 1 {
-			return NewAuthPassword(ref)
-		}
+		return decodePasswordWire(w, mask)
 	case AuthMethodKindPrivateKey:
 		if ne, err := algebraic.NonEmptyFromSlice(w.KeyPaths); err == nil && mask == 2 {
 			return NewAuthPrivateKey(ne, w.Passphrase, w.CertPaths)
@@ -230,6 +229,15 @@ func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
 		return decodeAuthList(mask == 16, w.Methods, func(sub authMethodWire) (AuthMethod, error) { return decodeAuthMethodWire(sub, depth+1) }, NewAuthComposite)
 	}
 	return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+}
+func decodePasswordWire(w authMethodWire, mask uint8) (AuthMethod, error) {
+	if mask&^1 != 0 {
+		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+	}
+	if ref, ok := w.PasswordRef.Get(); ok {
+		return NewAuthPassword(ref)
+	}
+	return NewAuthPasswordPrompt(), nil
 }
 func decodeAuthList[W, T any, R AuthMethod](maskOK bool, raw []W, decFn func(W) (T, error), build func(algebraic.NonEmpty[T]) (R, error)) (AuthMethod, error) {
 	if !maskOK {
@@ -287,7 +295,9 @@ func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
 
 // Host、Identity、Node、ImportWarning 与 ImportBundle 的 Go 1.27 JSON/v2 确定性编解码方法。
 func (h Host) MarshalJSONTo(e *jsontext.Encoder) error {
-	return invgraph.MarshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{h.id, h.endpoint, h.alias, h.description, h.tags})
+	return invgraph.MarshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{
+		ID: h.id, Endpoint: h.endpoint, Aliases: h.aliases, Description: h.description, Tags: h.tags,
+	})
 }
 func (h *Host) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(h, d, ErrInvalidHost, func(w hostWire) (Host, error) { return NewHost(HostSpec(w)) })
@@ -313,7 +323,11 @@ func (n Node) MarshalJSONTo(e *jsontext.Encoder) error {
 		return ErrInvalidNode
 	}
 	ow, err := encodeNodeOriginWire(n.origin)
-	return invgraph.MarshalValidWire(e, err == nil, err, nodeWire{n.id, n.hostRef, n.identityRef, n.aliases, n.tags, proxyRouteField{n.proxy}, n.execution, n.options, n.privilegePasswordRef, ow, n.description})
+	return invgraph.MarshalValidWire(e, err == nil, err, nodeWire{
+		ID: n.id, HostRef: n.hostRef, IdentityRef: n.identityRef, Aliases: n.aliases, Tags: n.tags,
+		Proxy: proxyRouteField{n.proxy}, Execution: n.execution, Options: n.options,
+		Privilege: n.privilege, PrivilegePasswordRef: n.privilegePasswordRef, Origin: ow, Description: n.description,
+	})
 }
 func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(n, d, ErrInvalidNode, func(w nodeWire) (Node, error) {
@@ -321,7 +335,11 @@ func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 		if err != nil {
 			return Node{}, domi18n.WrapSentinel(ErrInvalidNode, err)
 		}
-		return NewNode(NodeSpec{w.ID, w.HostRef, w.IdentityRef, w.Aliases, w.Tags, w.Proxy.route, w.Execution, w.Options, w.PrivilegePasswordRef, origin, w.Description})
+		return NewNode(NodeSpec{
+			ID: w.ID, HostRef: w.HostRef, IdentityRef: w.IdentityRef, Aliases: w.Aliases, Tags: w.Tags,
+			Proxy: w.Proxy.route, Execution: w.Execution, Options: w.Options,
+			Privilege: w.Privilege, PrivilegePasswordRef: w.PrivilegePasswordRef, Origin: origin, Description: w.Description,
+		})
 	})
 }
 func (w ImportWarning) MarshalJSONTo(e *jsontext.Encoder) error {

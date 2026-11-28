@@ -3,12 +3,14 @@ package inventory
 import (
 	"bytes"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"strings"
 	"testing"
 )
 
 // FuzzAuthMethodJSON 对多态 AuthMethod JSON/v2 解码、嵌套深度与二次往返执行模糊测试。
 func FuzzAuthMethodJSON(f *testing.F) {
+	f.Add(`{"kind":"password"}`)
 	f.Add(`{"kind":"password","password_ref":"local/pw1"}`)
 	f.Add(`{"kind":"agent"}`)
 	f.Add(`{"kind":"private_key","key_paths":["~/.ssh/id_ed25519"]}`)
@@ -67,4 +69,52 @@ func FuzzParseKeyFingerprintAndID(f *testing.F) {
 			}
 		}
 	})
+}
+
+// FuzzPrivilegePolicyJSON 对持久化提权策略 JSON/v2 解码、约束校验与规范摘要稳定性执行模糊测试。
+func FuzzPrivilegePolicyJSON(f *testing.F) {
+	f.Add([]byte(`{"method":"none"}`))
+	f.Add([]byte(`{"method":"sudo","non_interactive":true}`))
+	f.Add([]byte(`{"method":"su","prompt_pattern":"(?i)password:"}`))
+	f.Add([]byte(`{"method":"doas","non_interactive":true,"prompt_pattern":"^doas:"}`))
+	f.Add([]byte(`{"method":"auto"}`))
+	f.Add([]byte(`{"method":"none","non_interactive":true}`))
+	f.Add([]byte(`{"method":"sudo","prompt_pattern":"^pw:"}`))
+	f.Add([]byte(`null`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		verifyFuzzPrivilegePolicy(t, data)
+	})
+}
+
+func verifyFuzzPrivilegePolicy(t *testing.T, data []byte) {
+	t.Helper()
+	// 1. 直接验证 UnmarshalJSONFrom 失败时必须将接收者重置为零值无效
+	var streamed PrivilegePolicy
+	if err := streamed.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(data))); err != nil && streamed.IsValid() {
+		t.Fatal("UnmarshalJSONFrom 失败后 PrivilegePolicy 必须保持零值无效")
+	}
+	// 2. 验证完整顶层 JSON（无尾随非法 token）解码成功后满足全部不变量、往返相等与摘要稳定
+	var p PrivilegePolicy
+	if err := jsonv2.Unmarshal(data, &p); err != nil {
+		return
+	}
+	if !p.IsValid() {
+		t.Fatal("成功解码的 PrivilegePolicy 必须有效")
+	}
+	raw, err := jsonv2.Marshal(p, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("重编码 PrivilegePolicy 失败: %v", err)
+	}
+	var rt PrivilegePolicy
+	if err := jsonv2.Unmarshal(raw, &rt); err != nil || !p.Equal(rt) {
+		t.Fatalf("PrivilegePolicy JSON 往返不一致: err=%v", err)
+	}
+	var c1, c2 bytes.Buffer
+	if err := p.WriteCanonical(&c1); err != nil {
+		t.Fatalf("WriteCanonical(p) 失败: %v", err)
+	}
+	if err := rt.WriteCanonical(&c2); err != nil || !bytes.Equal(c1.Bytes(), c2.Bytes()) {
+		t.Fatalf("PrivilegePolicy 规范摘要漂移: err=%v", err)
+	}
 }

@@ -337,18 +337,18 @@ func assertHostAliasAndSecretStoreImportGuards(t *testing.T) {
 	hID2, _ := ParseHostID("db-2")
 	alSelf, _ := ParseAlias("db-1")
 	alShared, _ := ParseAlias("primary")
-	if _, err := NewHost(HostSpec{ID: hID1, Endpoint: ep, Alias: algebraic.Some(alSelf)}); !errors.Is(err, ErrInvalidHost) {
-		t.Fatalf("Host.Alias 与自身 HostID 重名期望 ErrInvalidHost，实际=%v", err)
+	if _, err := NewHost(HostSpec{ID: hID1, Endpoint: ep, Aliases: []Alias{alSelf}}); !errors.Is(err, ErrInvalidHost) {
+		t.Fatalf("Host.Aliases 与自身 HostID 重名期望 ErrInvalidHost，实际=%v", err)
 	}
-	h1, _ := NewHost(HostSpec{ID: hID1, Endpoint: ep, Alias: algebraic.Some(alShared)})
-	h2DupAlias, _ := NewHost(HostSpec{ID: hID2, Endpoint: ep, Alias: algebraic.Some(alShared)})
+	h1, _ := NewHost(HostSpec{ID: hID1, Endpoint: ep, Aliases: []Alias{alShared}})
+	h2DupAlias, _ := NewHost(HostSpec{ID: hID2, Endpoint: ep, Aliases: []Alias{alShared}})
 	if _, err := NewGraph(GraphSpec{Hosts: []Host{h1, h2DupAlias}}); !errors.Is(err, ErrDuplicateAssetID) {
-		t.Fatalf("重复 Host.Alias 在 NewGraph 期望 ErrDuplicateAssetID，实际=%v", err)
+		t.Fatalf("重复 Host.Aliases 在 NewGraph 期望 ErrDuplicateAssetID，实际=%v", err)
 	}
 	if _, err := NewImportBundle(ImportBundleSpec{SourceFormat: "csv", Hosts: []Host{h1, h2DupAlias}}); !errors.Is(err, ErrDuplicateAssetID) {
-		t.Fatalf("重复 Host.Alias 在 NewImportBundle 期望 ErrDuplicateAssetID，实际=%v", err)
+		t.Fatalf("重复 Host.Aliases 在 NewImportBundle 期望 ErrDuplicateAssetID，实际=%v", err)
 	}
-	// PlanImport 检验跨集合 Host.Alias 冲突与 KnownStores 校验
+	// PlanImport 检验跨集合 Host.Aliases 冲突与 KnownStores 校验
 	existing, err := NewGraph(GraphSpec{Hosts: []Host{h1}, KnownStores: []string{"vault-main"}})
 	if err != nil {
 		t.Fatalf("NewGraph(KnownStores) 失败: %v", err)
@@ -363,6 +363,6 @@ func assertHostAliasAndSecretStoreImportGuards(t *testing.T) {
 	}
 	rep, err := PlanImport(existing, bBad)
 	if err != nil || !rep.HasConflicts() || rep.ConflictCount < 2 {
-		t.Fatalf("PlanImport 期望检出 Host.Alias 冲突与未知 secret store，实际 err=%v rep=%+v", err, rep)
+		t.Fatalf("PlanImport 期望检出 Host.Aliases 冲突与未知 secret store，实际 err=%v rep=%+v", err, rep)
 	}
 }

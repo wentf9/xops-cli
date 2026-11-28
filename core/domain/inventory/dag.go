@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"cmp"
+	"slices"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
@@ -105,6 +106,66 @@ func NewOpenSSHJumpNode(alias string, proxy option.ProxyRoute) (OpenSSHJumpNode,
 func (n OpenSSHJumpNode) IsValid() bool            { return n.valid && n.alias != "" }
 func (n OpenSSHJumpNode) Alias() string            { return n.alias }
 func (n OpenSSHJumpNode) Proxy() option.ProxyRoute { return option.ComposeProxyRoute(n.proxy, nil) }
+
+// HostIndex 提供基于主机 ID 与全部 Host.Aliases() 的不可变 O(1) 主机查找索引；
+// 构造期强制校验所有主机合法、HostID 唯一且全部主机别名不与主机 ID 或其他主机别名碰撞；零值恒无效并失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type HostIndex struct {
+	hosts  []Host
+	lookup map[string]int
+	valid  bool
+}
+
+// NewHostIndex 校验主机集合唯一性与多别名无碰撞并构造不可变 HostIndex（与 Node 命名空间严格隔离）。
+func NewHostIndex(hosts []Host) (HostIndex, error) {
+	sorted, _, lookup, err := validateUniqueHosts(hosts)
+	if err != nil {
+		return HostIndex{}, err
+	}
+	return HostIndex{hosts: sorted, lookup: lookup, valid: true}, nil
+}
+
+func (idx HostIndex) IsValid() bool { return idx.valid }
+func (idx HostIndex) IsZero() bool  { return !idx.valid }
+func (idx HostIndex) Hosts() []Host { return pickIf(idx.valid, slices.Clone(idx.hosts), nil) }
+
+// Lookup 按 Host.ID() 或任意 Host.Aliases() 在 O(1) 内查找目标主机；零值索引或未命中返回 (Host{}, false)。
+func (idx HostIndex) Lookup(idOrAlias string) (Host, bool) {
+	if !idx.valid || idOrAlias == "" {
+		return Host{}, false
+	}
+	pos, ok := idx.lookup[idOrAlias]
+	if !ok || pos < 0 || pos >= len(idx.hosts) {
+		return Host{}, false
+	}
+	return idx.hosts[pos], true
+}
+
+// LookupByID 仅按强类型 HostID 精确查找主机（排除仅命中别名的情况）。
+func (idx HostIndex) LookupByID(id HostID) (Host, bool) {
+	if !id.IsValid() {
+		return Host{}, false
+	}
+	h, ok := idx.Lookup(id.String())
+	if !ok || !h.id.Equal(id) {
+		return Host{}, false
+	}
+	return h, true
+}
+
+// LookupByAlias 仅按强类型 Alias 查找声明该别名的主机（排除仅命中主键 ID 的情况）。
+func (idx HostIndex) LookupByAlias(alias Alias) (Host, bool) {
+	if !alias.IsValid() {
+		return Host{}, false
+	}
+	h, ok := idx.Lookup(alias.String())
+	if !ok || !h.HasAlias(alias) {
+		return Host{}, false
+	}
+	return h, true
+}
 
 // DAGCycle 与 DAGReport 分别表示 Tarjan SCC 检测到的强连通环路与跨命名空间 ProxyJump 校验报告。
 type (

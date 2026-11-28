@@ -5,6 +5,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 )
 
@@ -58,11 +59,12 @@ type StepAction interface {
 // 5 类封闭步骤动作的显式入参规格。
 type (
 	StepShellSpec struct {
-		Command string
-		Profile algebraic.Option[execution.LaunchProfile]
-		WorkDir algebraic.Option[pathalg.RemotePath]
-		Env     map[string]string
-		Timeout algebraic.Option[algebraic.Duration]
+		Command   string
+		Profile   algebraic.Option[execution.LaunchProfile]
+		WorkDir   algebraic.Option[pathalg.RemotePath]
+		Env       map[string]string
+		Timeout   algebraic.Option[algebraic.Duration]
+		Privilege algebraic.Option[inventory.PrivilegePolicy]
 	}
 	StepScriptSpec struct {
 		Source        pathalg.LocalSourcePath
@@ -72,6 +74,7 @@ type (
 		WorkDir       algebraic.Option[pathalg.RemotePath]
 		Env           map[string]string
 		Timeout       algebraic.Option[algebraic.Duration]
+		Privilege     algebraic.Option[inventory.PrivilegePolicy]
 	}
 	StepCopySpec struct {
 		Source        pathalg.LocalSourcePath
@@ -111,6 +114,7 @@ type (
 		workDir               algebraic.Option[pathalg.RemotePath]
 		env                   []kvEntry
 		timeout               algebraic.Option[algebraic.Duration]
+		privilege             algebraic.Option[inventory.PrivilegePolicy]
 		valid                 bool
 	}
 	// StepScript 表示本地只读脚本经 OperatorReadFS 读取后投递至远端执行的步骤。
@@ -127,6 +131,7 @@ type (
 		workDir               algebraic.Option[pathalg.RemotePath]
 		env                   []kvEntry
 		timeout               algebraic.Option[algebraic.Duration]
+		privilege             algebraic.Option[inventory.PrivilegePolicy]
 		valid                 bool
 	}
 	// StepCopy 表示本地只读文件上传至远端 POSIX 路径的步骤。
@@ -175,7 +180,9 @@ type (
 )
 
 // 5 类封闭步骤动作变体的零值/nil 安全只读访问器（经 val() 值拷贝守卫 typed-nil 指针，切片与映射均返回防御性拷贝）。
-func (s *StepShell) IsValid() bool        { return s != nil && s.valid && s.command != "" }
+func (s *StepShell) IsValid() bool {
+	return s != nil && s.valid && s.command != "" && isOptPrivilegeValid(s.privilege)
+}
 func (s *StepShell) Kind() StepActionKind { return ak(s.IsValid(), StepActionKindShell) }
 func (s *StepShell) val() StepShell {
 	if !s.IsValid() {
@@ -188,9 +195,12 @@ func (s *StepShell) Profile() algebraic.Option[execution.LaunchProfile] { return
 func (s *StepShell) WorkDir() algebraic.Option[pathalg.RemotePath]      { return s.val().workDir }
 func (s *StepShell) Env() map[string]string                             { return kvSliceToMap(s.val().env) }
 func (s *StepShell) Timeout() algebraic.Option[algebraic.Duration]      { return s.val().timeout }
+func (s *StepShell) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
+	return s.val().privilege
+}
 
 func (s *StepScript) IsValid() bool {
-	return s != nil && s.valid && s.source.IsValid() && s.symlinkPolicy.IsValid()
+	return s != nil && s.valid && s.source.IsValid() && s.symlinkPolicy.IsValid() && isOptPrivilegeValid(s.privilege)
 }
 func (s *StepScript) Kind() StepActionKind { return ak(s.IsValid(), StepActionKindScript) }
 func (s *StepScript) val() StepScript {
@@ -206,6 +216,9 @@ func (s *StepScript) Profile() algebraic.Option[execution.LaunchProfile] { retur
 func (s *StepScript) WorkDir() algebraic.Option[pathalg.RemotePath]      { return s.val().workDir }
 func (s *StepScript) Env() map[string]string                             { return kvSliceToMap(s.val().env) }
 func (s *StepScript) Timeout() algebraic.Option[algebraic.Duration]      { return s.val().timeout }
+func (s *StepScript) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
+	return s.val().privilege
+}
 
 func (s *StepCopy) IsValid() bool {
 	return s != nil && s.valid && s.source.IsValid() && s.symlinkPolicy.IsValid() && s.dest.IsValid()
@@ -257,3 +270,8 @@ func (s *StepEnsure) Action() StepAction { return mustCloneValidAction(s.val().a
 func (s *StepEnsure) MaxRetries() uint8  { return s.val().maxRetries }
 
 func ak(ok bool, k StepActionKind) StepActionKind { return pickIf(ok, k, StepActionKindInvalid) }
+
+func isOptPrivilegeValid(priv algebraic.Option[inventory.PrivilegePolicy]) bool {
+	pr, ok := priv.Get()
+	return !ok || pr.IsValid()
+}

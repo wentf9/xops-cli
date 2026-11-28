@@ -146,7 +146,7 @@ type (
 	HostSpec struct {
 		ID          HostID
 		Endpoint    netaddr.Endpoint
-		Alias       algebraic.Option[Alias]
+		Aliases     []Alias
 		Description string
 		Tags        []Tag
 	}
@@ -166,6 +166,7 @@ type (
 		Proxy                option.ProxyRoute
 		Execution            algebraic.Option[execution.LaunchProfile]
 		Options              option.OptionLayer
+		Privilege            algebraic.Option[PrivilegePolicy]
 		PrivilegePasswordRef algebraic.Option[secret.Ref]
 		Origin               NodeOrigin
 		Description          string
@@ -179,7 +180,7 @@ type (
 type Host struct {
 	id          HostID
 	endpoint    netaddr.Endpoint
-	alias       algebraic.Option[Alias]
+	aliases     []Alias
 	description string
 	tags        []Tag
 	valid       bool
@@ -207,25 +208,27 @@ type Node struct {
 	proxy                option.ProxyRoute
 	execution            algebraic.Option[execution.LaunchProfile]
 	options              option.OptionLayer
+	privilege            algebraic.Option[PrivilegePolicy]
 	privilegePasswordRef algebraic.Option[secret.Ref]
 	origin               NodeOrigin
 	description          string
 	valid                bool
 }
 
-// NewHost 校验主机标识、端点、可选别名（不得与自身 HostID 同名）、描述与标签并构造不可变 Host。
+// NewHost 校验主机标识、端点、规范排序去重别名（上限约束且不得与自身 HostID 同名）、描述与标签并构造不可变 Host。
 func NewHost(spec HostSpec) (Host, error) {
 	if !spec.ID.IsValid() || !spec.Endpoint.IsValid() {
 		return Host{}, domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "id/endpoint"))
 	}
-	if a, ok := spec.Alias.Get(); ok && (!a.IsValid() || a.String() == spec.ID.String()) {
-		return Host{}, domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "host.alias"))
+	aliases, err := canonicalizeAliases(spec.Aliases, spec.ID.String())
+	if err != nil {
+		return Host{}, domi18n.WrapSentinel(ErrInvalidHost, err)
 	}
 	desc, tags, err := sanitizeDescAndTags(spec.Description, spec.Tags, ErrInvalidHost)
 	if err != nil {
 		return Host{}, err
 	}
-	return Host{spec.ID, spec.Endpoint, spec.Alias, desc, tags, true}, nil
+	return Host{id: spec.ID, endpoint: spec.Endpoint, aliases: aliases, description: desc, tags: tags, valid: true}, nil
 }
 
 // NewIdentity 校验身份标识、用户名、不可变认证方式与标签并构造不可变 Identity。
@@ -243,12 +246,12 @@ func NewIdentity(spec IdentitySpec) (Identity, error) {
 	return Identity{spec.ID, spec.User, spec.Auth, desc, tags, true}, nil
 }
 
-// NewNode 校验节点关联标识、别名/标签、代理路由、执行配置、选项层、提权凭据与来源，构造不可变 Node。
+// NewNode 校验节点关联标识、别名/标签、代理路由、执行配置、选项层、持久化提权策略、提权凭据与来源，构造不可变 Node。
 func NewNode(spec NodeSpec) (Node, error) {
 	if err := validateNodeHeader(spec); err != nil {
 		return Node{}, err
 	}
-	aliases, err := canonicalizeAliases(spec.Aliases, spec.ID)
+	aliases, err := canonicalizeAliases(spec.Aliases, spec.ID.String())
 	if err != nil {
 		return Node{}, domi18n.WrapSentinel(ErrInvalidNode, err)
 	}
@@ -258,20 +261,33 @@ func NewNode(spec NodeSpec) (Node, error) {
 	}
 	proxy := pickIf(spec.Proxy != nil, spec.Proxy, option.ProxyRoute(option.NewProxyUnset()))
 	return Node{
-		spec.ID, spec.HostRef, spec.IdentityRef, aliases, tags,
-		option.ComposeProxyRoute(proxy, nil), spec.Execution,
-		spec.Options.Compose(option.UnsetOptionLayer()), spec.PrivilegePasswordRef, spec.Origin, desc, true,
+		id:                   spec.ID,
+		hostRef:              spec.HostRef,
+		identityRef:          spec.IdentityRef,
+		aliases:              aliases,
+		tags:                 tags,
+		proxy:                option.ComposeProxyRoute(proxy, nil),
+		execution:            spec.Execution,
+		options:              spec.Options.Compose(option.UnsetOptionLayer()),
+		privilege:            spec.Privilege,
+		privilegePasswordRef: spec.PrivilegePasswordRef,
+		origin:               spec.Origin,
+		description:          desc,
+		valid:                true,
 	}, nil
 }
 
 func validateNodeHeader(spec NodeSpec) error {
 	prof, hasProf := spec.Execution.Get()
+	priv, hasPriv := spec.Privilege.Get()
 	ref, hasRef := spec.PrivilegePasswordRef.Get()
 	switch {
 	case !spec.ID.IsValid() || !spec.HostRef.IsValid() || !spec.IdentityRef.IsValid():
 		return domi18n.EF(ErrInvalidNode, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "id/host_ref/identity_ref"))
 	case spec.Origin == nil || !spec.Origin.IsValid():
 		return domi18n.WrapSentinel(ErrInvalidNode, ErrInvalidNodeOrigin)
+	case hasPriv && !priv.IsValid():
+		return domi18n.EF(ErrInvalidNode, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege"))
 	case option.ValidateProxyRoute(spec.Proxy) != nil || spec.Options.Validate() != nil || (hasProf && !prof.IsValid()) || (hasRef && !ref.IsValid()):
 		return domi18n.EF(ErrInvalidNode, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "node_options"))
 	}
@@ -282,21 +298,24 @@ func sanitizeDescAndTags(rawDesc string, rawTags []Tag, baseErr error) (string, 
 	return invgraph.SanitizeDescAndSortedTags(rawDesc, rawTags, Tag.IsZero, Tag.Compare, Tag.Equal, baseErr)
 }
 
-func canonicalizeAliases(raw []Alias, selfID NodeID) ([]Alias, error) {
-	return invgraph.CanonicalizeAliases(raw, selfID.String(), Alias.IsValid, Alias.String, Alias.Compare, Alias.Equal)
+func canonicalizeAliases(raw []Alias, selfID string) ([]Alias, error) {
+	return invgraph.CanonicalizeAliases(raw, selfID, Alias.IsValid, Alias.String, Alias.Compare, Alias.Equal)
 }
 
 // Host、Identity 与 Node 只读访问器与值等价判定。
-func (h Host) IsValid() bool                  { return h.valid && h.id.IsValid() && h.endpoint.IsValid() }
-func (h Host) IsZero() bool                   { return !h.IsValid() }
-func (h Host) ID() HostID                     { return h.id }
-func (h Host) Endpoint() netaddr.Endpoint     { return h.endpoint }
-func (h Host) Alias() algebraic.Option[Alias] { return h.alias }
-func (h Host) Description() string            { return h.description }
-func (h Host) Tags() []Tag                    { return slices.Clone(h.tags) }
+func (h Host) IsValid() bool              { return h.valid && h.id.IsValid() && h.endpoint.IsValid() }
+func (h Host) IsZero() bool               { return !h.IsValid() }
+func (h Host) ID() HostID                 { return h.id }
+func (h Host) Endpoint() netaddr.Endpoint { return h.endpoint }
+func (h Host) Aliases() []Alias           { return slices.Clone(h.aliases) }
+func (h Host) HasAlias(alias Alias) bool {
+	return h.IsValid() && alias.IsValid() && slices.ContainsFunc(h.aliases, alias.Equal)
+}
+func (h Host) Description() string { return h.description }
+func (h Host) Tags() []Tag         { return slices.Clone(h.tags) }
 func (h Host) Equal(o Host) bool {
 	return h.IsValid() && o.IsValid() && h.id.Equal(o.id) && h.endpoint.Equal(o.endpoint) &&
-		algebraic.EqualOption(h.alias, o.alias) && h.description == o.description && slices.EqualFunc(h.tags, o.tags, Tag.Equal)
+		slices.EqualFunc(h.aliases, o.aliases, Alias.Equal) && h.description == o.description && slices.EqualFunc(h.tags, o.tags, Tag.Equal)
 }
 func (id Identity) IsValid() bool {
 	return id.valid && id.id.IsValid() && id.user.IsValid() && id.auth != nil && id.auth.IsValid()
@@ -312,7 +331,11 @@ func (id Identity) Equal(o Identity) bool {
 		EqualAuthMethod(id.auth, o.auth) && id.description == o.description && slices.EqualFunc(id.tags, o.tags, Tag.Equal)
 }
 func (n Node) IsValid() bool {
-	return n.valid && n.id.IsValid() && n.hostRef.IsValid() && n.identityRef.IsValid() && n.origin != nil && n.origin.IsValid()
+	if !n.valid || !n.id.IsValid() || !n.hostRef.IsValid() || !n.identityRef.IsValid() || n.origin == nil || !n.origin.IsValid() {
+		return false
+	}
+	priv, hasPriv := n.privilege.Get()
+	return !hasPriv || priv.IsValid()
 }
 func (n Node) IsZero() bool                                         { return !n.IsValid() }
 func (n Node) ID() NodeID                                           { return n.id }
@@ -322,9 +345,12 @@ func (n Node) Aliases() []Alias                                     { return sli
 func (n Node) Tags() []Tag                                          { return slices.Clone(n.tags) }
 func (n Node) Execution() algebraic.Option[execution.LaunchProfile] { return n.execution }
 func (n Node) Options() option.OptionLayer                          { return n.options.Compose(option.UnsetOptionLayer()) }
-func (n Node) PrivilegePasswordRef() algebraic.Option[secret.Ref]   { return n.privilegePasswordRef }
-func (n Node) Description() string                                  { return n.description }
-func (n Node) Origin() NodeOrigin                                   { return pickIf(n.IsValid(), n.origin, nil) }
+func (n Node) Privilege() algebraic.Option[PrivilegePolicy] {
+	return pickIf(n.IsValid(), n.privilege, algebraic.None[PrivilegePolicy]())
+}
+func (n Node) PrivilegePasswordRef() algebraic.Option[secret.Ref] { return n.privilegePasswordRef }
+func (n Node) Description() string                                { return n.description }
+func (n Node) Origin() NodeOrigin                                 { return pickIf(n.IsValid(), n.origin, nil) }
 func (n Node) OriginKind() option.OriginKind {
 	return pickIf(n.IsValid(), ToOptionOriginKind(n.origin), option.OriginInvalid)
 }
@@ -338,6 +364,7 @@ func (n Node) Equal(o Node) bool {
 	return n.IsValid() && o.IsValid() && n.id.Equal(o.id) && n.hostRef.Equal(o.hostRef) && n.identityRef.Equal(o.identityRef) &&
 		slices.EqualFunc(n.aliases, o.aliases, Alias.Equal) && slices.EqualFunc(n.tags, o.tags, Tag.Equal) &&
 		option.EqualProxyRoute(n.proxy, o.proxy) && equalOptionFunc(n.execution, o.execution, execution.LaunchProfile.Equal) &&
-		n.options.Equal(o.options) && equalOptionFunc(n.privilegePasswordRef, o.privilegePasswordRef, secret.Ref.Equal) &&
+		n.options.Equal(o.options) && equalOptionFunc(n.privilege, o.privilege, PrivilegePolicy.Equal) &&
+		equalOptionFunc(n.privilegePasswordRef, o.privilegePasswordRef, secret.Ref.Equal) &&
 		EqualNodeOrigin(n.origin, o.origin) && n.description == o.description
 }

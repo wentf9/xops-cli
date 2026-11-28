@@ -22,6 +22,7 @@ func TestExternalInterfaceContracts(t *testing.T) {
 		stSt  playbook.StepStatus
 		ndSt  playbook.NodeStatus
 		sel   playbook.TargetSelector
+		set   playbook.PlaybookSettings
 		step  playbook.Step
 		pb    playbook.Playbook
 		sh    playbook.StepShell
@@ -58,6 +59,8 @@ func TestExternalInterfaceContracts(t *testing.T) {
 
 		_ jsonv2.MarshalerTo     = sel
 		_ jsonv2.UnmarshalerFrom = &sel
+		_ jsonv2.MarshalerTo     = set
+		_ jsonv2.UnmarshalerFrom = &set
 		_ jsonv2.MarshalerTo     = step
 		_ jsonv2.UnmarshalerFrom = &step
 		_ jsonv2.MarshalerTo     = pb

@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -103,6 +104,7 @@ type (
 //xops:failclosed
 type Graph struct {
 	hosts        []Host
+	hostIndex    map[string]int
 	identities   []Identity
 	nodes        []Node
 	openSSHNodes []OpenSSHJumpNode
@@ -113,13 +115,13 @@ type Graph struct {
 // EmptyGraph 返回合法的空资产图快照。
 func EmptyGraph() Graph { return Graph{valid: true} }
 
-// NewGraph 校验全图唯一性（含 Host.Alias 冲突）、引用完整性、跨命名空间 Tarjan DAG 与可选凭据存储表，构造不可变 Graph。
+// NewGraph 校验全图唯一性（含 Host.Aliases 跨条目冲突与索引）、引用完整性、跨命名空间 Tarjan DAG 与可选凭据存储表，构造不可变 Graph。
 // 仅 spec.MaxJumpDepth == 0 时采用 DefaultMaxJumpDepth，负数严格失败关闭。
 func NewGraph(spec GraphSpec) (Graph, error) {
 	if spec.MaxJumpDepth < 0 {
 		return Graph{}, domi18n.EF(ErrInvalidGraph, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "max_jump_depth"))
 	}
-	hosts, hostSet, err := validateUniqueHosts(spec.Hosts)
+	hosts, hostSet, hostLookup, err := validateUniqueHosts(spec.Hosts)
 	if err != nil {
 		return Graph{}, err
 	}
@@ -139,7 +141,15 @@ func NewGraph(spec GraphSpec) (Graph, error) {
 	if err != nil {
 		return Graph{}, err
 	}
-	g := Graph{hosts, idents, nodes, slices.Clone(spec.OpenSSHNodes), stores, true}
+	g := Graph{
+		hosts:        hosts,
+		hostIndex:    hostLookup,
+		identities:   idents,
+		nodes:        nodes,
+		openSSHNodes: slices.Clone(spec.OpenSSHNodes),
+		knownStores:  stores,
+		valid:        true,
+	}
 	if len(stores) > 0 {
 		if err := g.ValidateSecretStores(stores); err != nil {
 			return Graph{}, err
@@ -148,17 +158,13 @@ func NewGraph(spec GraphSpec) (Graph, error) {
 	return g, nil
 }
 
-// validateUniqueHosts 校验全部 Host 合法、HostID 唯一且 Host.Alias 不与任何 HostID 或其他 Host.Alias 碰撞（INV-D4）。
-func validateUniqueHosts(raw []Host) ([]Host, map[HostID]bool, error) {
+// validateUniqueHosts 校验全部 Host 合法、HostID 唯一且 Host.Aliases 不与任何 HostID 或其他 Host.Aliases 碰撞（INV-D4），
+// 并返回覆盖主机 ID 与全部别名的 O(1) 查找索引。
+func validateUniqueHosts(raw []Host) ([]Host, map[HostID]bool, map[string]int, error) {
 	return invgraph.IndexUniqueWithAliases(
 		raw, Host.IsValid, Host.ID, HostID.String, HostID.Compare,
-		func(h Host) []string {
-			if a, ok := h.alias.Get(); ok {
-				return []string{a.String()}
-			}
-			return nil
-		},
-		"host.alias", ErrInvalidHost, ErrDuplicateAssetID,
+		func(h Host) []string { return aliasStrings(h.aliases) },
+		"host.aliases", ErrInvalidHost, ErrDuplicateAssetID,
 	)
 }
 func validateAndSortNodes(raw []Node, hosts map[HostID]bool, idents map[IdentityID]bool) ([]Node, error) {
@@ -177,6 +183,26 @@ func (g Graph) Identities() []Identity          { return slices.Clone(g.identiti
 func (g Graph) Nodes() []Node                   { return slices.Clone(g.nodes) }
 func (g Graph) KnownStores() []string           { return slices.Clone(g.knownStores) }
 func (g Graph) OpenSSHNodes() []OpenSSHJumpNode { return slices.Clone(g.openSSHNodes) }
+
+// LookupHost 按 Host.ID() 或任意 Host.Aliases() 在全图主机索引中执行 O(1) 查找；零值图或未命中返回 (Host{}, false)。
+func (g Graph) LookupHost(idOrAlias string) (Host, bool) {
+	if !g.valid || idOrAlias == "" {
+		return Host{}, false
+	}
+	pos, ok := g.hostIndex[idOrAlias]
+	if !ok || pos < 0 || pos >= len(g.hosts) {
+		return Host{}, false
+	}
+	return g.hosts[pos], true
+}
+
+// HostIndex 返回全图主机的不可变 O(1) 查找索引防御性副本；零值图返回无效零值 HostIndex。
+func (g Graph) HostIndex() HostIndex {
+	if !g.valid {
+		return HostIndex{}
+	}
+	return HostIndex{hosts: slices.Clone(g.hosts), lookup: maps.Clone(g.hostIndex), valid: true}
+}
 
 // FindHostReferences、FindIdentityReferences 与 FindNodeReferences 执行纯资产图反向引用查询。
 func (g Graph) FindHostReferences(id HostID) []AssetReference {
@@ -313,7 +339,9 @@ func collectAuthSecretRefs(ownerID string, auth AuthMethod, out *[]SecretReferen
 	}
 	switch v := auth.(type) {
 	case *AuthPassword:
-		*out = append(*out, SecretReference{SecretLocAuthPassword, ownerID, "", v.passwordRef})
+		if ref, ok := v.passwordRef.Get(); ok && ref.IsValid() {
+			*out = append(*out, SecretReference{SecretLocAuthPassword, ownerID, "", ref})
+		}
 		return true
 	case *AuthPrivateKey:
 		if pb, ok := v.passphrase.Get(); ok && pb.IsValid() {

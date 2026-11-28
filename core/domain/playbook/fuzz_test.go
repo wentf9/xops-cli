@@ -9,6 +9,7 @@ import (
 
 func FuzzPlaybookJSON(f *testing.F) {
 	f.Add([]byte(`{"version":2,"id":"p1","name":"demo","on_error":"fail_fast","target":{"all":true},"steps":[{"id":"s1","action":{"kind":"shell","command":"echo hi"}}]}`))
+	f.Add([]byte(`{"version":2,"id":"p2","name":"demo","on_error":"fail_fast","target":{"all":true},"settings":{"concurrency":4,"timeout":"30s","privilege":{"method":"sudo","non_interactive":true}},"steps":[{"id":"s1","retries":2,"retry_delay":"1s","action":{"kind":"shell","command":"echo hi","privilege":{"method":"su","prompt_pattern":"^Password:"}}}]}`))
 	f.Add([]byte(`{"version":1,"id":"p1","name":"demo","on_error":"fail_fast","target":{"all":true},"steps":[{"id":"s1","action":{"kind":"shell","command":"echo hi"}}]}`))
 	f.Add([]byte(`null`))
 	f.Add([]byte(`{"version":2,"id":"p1","name":"demo","on_error":"abort","target":{"all":true},"steps":[{"id":"s1","action":{"kind":"ensure","check":{"kind":"shell","command":"ls"},"action":{"kind":"ensure","check":{"kind":"shell","command":"ls"},"action":{"kind":"shell","command":"ls"}}}}]}`))
@@ -47,10 +48,12 @@ func verifyFuzzPlaybook(t *testing.T, data []byte) {
 }
 
 func FuzzStepActionJSON(f *testing.F) {
-	f.Add([]byte(`{"kind":"shell","command":"id"}`))
-	f.Add([]byte(`{"kind":"script","source":"run.sh","symlink_policy":"reject"}`))
+	f.Add([]byte(`{"kind":"shell","command":"id","privilege":{"method":"sudo"}}`))
+	f.Add([]byte(`{"kind":"script","source":"run.sh","symlink_policy":"reject","privilege":{"method":"doas","prompt_pattern":"^doas:"}}`))
 	f.Add([]byte(`{"kind":"copy","source":"a.txt","dest":"/tmp/a.txt","mode":"0644","atomic":true}`))
+	f.Add([]byte(`{"kind":"copy","source":"a.txt","dest":"/tmp/a.txt","privilege":{"method":"sudo"}}`))
 	f.Add([]byte(`{"kind":"template","source":"a.tmpl","dest":"/tmp/b.txt","vars":{"k":"v"}}`))
+	f.Add([]byte(`{"kind":"template","source":"a.tmpl","dest":"/tmp/b.txt","privilege":{"method":"none"}}`))
 	f.Add([]byte(`{"kind":"ensure","check":{"kind":"shell","command":"test -f /x"},"action":{"kind":"shell","command":"touch /x"},"max_retries":2}`))
 	f.Add([]byte(`null`))
 

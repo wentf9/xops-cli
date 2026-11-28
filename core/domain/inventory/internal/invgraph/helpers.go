@@ -246,7 +246,8 @@ func MapSlice[A, B any](in []A, fn func(A) B) []B {
 	return out
 }
 
-// IndexUniqueWithAliases 在 IndexUnique 基础上同步校验实体别名不与任何主键或其他别名碰撞。
+// IndexUniqueWithAliases 在 IndexUnique 基础上同步校验实体全部别名不与任何主键或其他别名碰撞，
+// 并返回覆盖主键与全部别名的 O(1) 确定性查找索引（映射至排序后切片下标）。
 func IndexUniqueWithAliases[T any, K comparable](
 	raw []T,
 	valid func(T) bool,
@@ -256,21 +257,31 @@ func IndexUniqueWithAliases[T any, K comparable](
 	aliasesOf func(T) []string,
 	aliasKind string,
 	badErr, dupErr error,
-) ([]T, map[K]bool, error) {
+) ([]T, map[K]bool, map[string]int, error) {
 	items, keySet, err := IndexUnique(raw, valid, keyOf, cmpKey, badErr, dupErr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	idSet := make(map[string]bool, len(items))
-	var aliases []string
-	for _, item := range items {
-		idSet[strOf(keyOf(item))] = true
-		aliases = append(aliases, aliasesOf(item)...)
+	lookup := make(map[string]int, len(items))
+	for i, item := range items {
+		lookup[strOf(keyOf(item))] = i
 	}
-	if err := CheckAliasCollisions(idSet, aliases, aliasKind, dupErr); err != nil {
-		return nil, nil, err
+	for i, item := range items {
+		if err := registerUniqueAliases(lookup, i, aliasesOf(item), aliasKind, dupErr); err != nil {
+			return nil, nil, nil, err
+		}
 	}
-	return items, keySet, nil
+	return items, keySet, lookup, nil
+}
+
+func registerUniqueAliases(lookup map[string]int, idx int, aliases []string, aliasKind string, dupErr error) error {
+	for _, a := range aliases {
+		if _, taken := lookup[a]; taken {
+			return domi18n.EF(dupErr, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", aliasKind), domi18n.BoundStr("value", a))
+		}
+		lookup[a] = idx
+	}
+	return nil
 }
 
 // CloneAndSortValid 校验切片全部元素有效后克隆并按比较函数确定性排序。

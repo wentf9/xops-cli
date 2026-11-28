@@ -81,12 +81,12 @@ func ClassifyAssetSlice[T any, K comparable](
 	return avail
 }
 
-// ClassifyHostImport 对主机实体执行含 Host.Alias 双向碰撞检测的无状态导入分类，返回合并后可用主机键集。
+// ClassifyHostImport 对主机实体执行含 Host.Aliases 双向碰撞检测的无状态导入分类，返回合并后可用主机键集。
 func ClassifyHostImport[T any, K comparable](
 	existing, incoming []T,
 	keyOf func(T) K,
 	strOf func(K) string,
-	aliasOf func(T) (string, bool),
+	aliasesOf func(T) []string,
 	eq func(T, T) bool,
 	emit func(ImportEntryData),
 ) map[K]bool {
@@ -97,22 +97,34 @@ func ClassifyHostImport[T any, K comparable](
 		k := keyOf(h)
 		s := strOf(k)
 		hostMap[k], idStrSet[s], avail[k] = h, true, true
-		if a, ok := aliasOf(h); ok {
+		for _, a := range aliasesOf(h) {
 			aliasOwner[a] = s
 		}
 	}
 	for _, h := range incoming {
-		avail[keyOf(h)] = true
-		emit(classifyOneHost(h, keyOf, strOf, aliasOf, eq, hostMap, idStrSet, aliasOwner))
+		k := keyOf(h)
+		avail[k] = true
+		entry := classifyOneHost(h, keyOf, strOf, aliasesOf, eq, hostMap, idStrSet, aliasOwner)
+		emit(entry)
+		if entry.Action == ActionAdd {
+			registerEntityAliases(strOf(k), aliasesOf(h), idStrSet, aliasOwner)
+		}
 	}
 	return avail
+}
+
+func registerEntityAliases(id string, aliases []string, idStrSet map[string]bool, aliasOwner map[string]string) {
+	idStrSet[id] = true
+	for _, a := range aliases {
+		aliasOwner[a] = id
+	}
 }
 
 func classifyOneHost[T any, K comparable](
 	h T,
 	keyOf func(T) K,
 	strOf func(K) string,
-	aliasOf func(T) (string, bool),
+	aliasesOf func(T) []string,
 	eq func(T, T) bool,
 	hostMap map[K]T,
 	idStrSet map[string]bool,
@@ -129,7 +141,7 @@ func classifyOneHost[T any, K comparable](
 	if owner, taken := aliasOwner[id]; taken {
 		return ImportEntryData{"host", id, ActionConflict, "host_id_collides_with_alias:" + owner}
 	}
-	if a, ok := aliasOf(h); ok {
+	for _, a := range aliasesOf(h) {
 		if idStrSet[a] {
 			return ImportEntryData{"host", id, ActionConflict, "host_alias_collides_with_host_id:" + a}
 		}
@@ -165,6 +177,7 @@ func ClassifyNodeImport[T any, K comparable](
 		entry := classifyOneNode(n, keyOf, strOf, aliasesOf, refsAvail, eq, nodeMap, idStrSet, aliasOwner)
 		emit(entry)
 		if entry.Action == ActionAdd {
+			registerEntityAliases(strOf(keyOf(n)), aliasesOf(n), idStrSet, aliasOwner)
 			merged = append(merged, n)
 		}
 	}

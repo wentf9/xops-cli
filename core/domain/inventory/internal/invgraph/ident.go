@@ -38,6 +38,8 @@ const (
 	MaxCommandArgs = 64
 	// MaxPatternBytes 表示质询应答正则表达式的最大字节长度。
 	MaxPatternBytes = 512
+	// MaxPrivilegePromptPatternBytes 表示持久化提权策略自定义口令提示正则的最大字节长度。
+	MaxPrivilegePromptPatternBytes = 256
 	// MaxAuthCompositeDepth 表示 AuthComposite 最大允许嵌套深度。
 	MaxAuthCompositeDepth = 4
 	// MaxCertPaths 表示单私钥认证允许绑定的最大证书路径数量。
@@ -169,15 +171,20 @@ func CanonicalizeStores(raw []string, baseErr error) ([]string, error) {
 	return slices.Compact(out), nil
 }
 
-// CompileBoundedRegex 校验长度与字符集并编译有界 Go RE2 正则表达式。
+// CompileBoundedRegex 校验默认长度上限（MaxPatternBytes）与字符集并编译有界 Go RE2 正则表达式。
 func CompileBoundedRegex(pat string, required bool, baseErr error) (*regexp.Regexp, error) {
+	return CompileBoundedRegexMax(pat, required, MaxPatternBytes, baseErr)
+}
+
+// CompileBoundedRegexMax 按指定最大字节数上限校验长度与字符集并编译有界 Go RE2 正则表达式。
+func CompileBoundedRegexMax(pat string, required bool, maxBytes int, baseErr error) (*regexp.Regexp, error) {
 	if pat == "" {
 		if required {
 			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "pattern"))
 		}
 		return nil, nil
 	}
-	if len(pat) > MaxPatternBytes || HasForbiddenText(pat) {
+	if maxBytes <= 0 || len(pat) > maxBytes || HasForbiddenText(pat) {
 		return nil, domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "pattern"))
 	}
 	re, err := regexp.Compile(pat)
@@ -265,6 +272,15 @@ func UnmarshalText[T any](dst *T, text []byte, nilErr error, parse func(string) 
 
 // UnmarshalJSON 执行失败关闭的 JSON/v2 反序列化（拒绝顶层 null，失败保持零值）。
 func UnmarshalJSON[T, W any](dst *T, dec *jsontext.Decoder, nilErr, baseErr error, build func(W) (T, error)) error {
+	return unmarshalJSONWithOpts(dst, dec, nilErr, baseErr, build)
+}
+
+// UnmarshalJSONStrict 执行严格失败关闭的 JSON/v2 反序列化（拒绝顶层 null 与未知字段，失败保持零值）。
+func UnmarshalJSONStrict[T, W any](dst *T, dec *jsontext.Decoder, nilErr, baseErr error, build func(W) (T, error)) error {
+	return unmarshalJSONWithOpts(dst, dec, nilErr, baseErr, build, jsonv2.RejectUnknownMembers(true))
+}
+
+func unmarshalJSONWithOpts[T, W any](dst *T, dec *jsontext.Decoder, nilErr, baseErr error, build func(W) (T, error), opts ...jsonv2.Options) error {
 	if dst == nil || dec == nil {
 		return nilErr
 	}
@@ -277,7 +293,7 @@ func UnmarshalJSON[T, W any](dst *T, dec *jsontext.Decoder, nilErr, baseErr erro
 		return domi18n.EF(baseErr, domi18n.KeyCommonJSONNullForbidden)
 	}
 	var wire W
-	if err := jsonv2.UnmarshalDecode(dec, &wire); err != nil {
+	if err := jsonv2.UnmarshalDecode(dec, &wire, opts...); err != nil {
 		return err
 	}
 	parsed, err := build(wire)

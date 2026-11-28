@@ -75,6 +75,9 @@ func unmarshalText[T any](dst *T, text []byte, parse func(string) (T, error)) er
 func unmarshalJSON[T, W any](dst *T, dec *jsontext.Decoder, baseErr error, build func(W) (T, error)) error {
 	return invgraph.UnmarshalJSON(dst, dec, ErrNilReceiver, baseErr, build)
 }
+func unmarshalJSONStrict[T, W any](dst *T, dec *jsontext.Decoder, baseErr error, build func(W) (T, error)) error {
+	return invgraph.UnmarshalJSONStrict(dst, dec, ErrNilReceiver, baseErr, build)
+}
 func unmarshalJSONVal[T, W any](dec *jsontext.Decoder, baseErr error, build func(W) (T, error)) (T, error) {
 	return invgraph.UnmarshalJSONVal(dec, ErrNilReceiver, baseErr, build)
 }
