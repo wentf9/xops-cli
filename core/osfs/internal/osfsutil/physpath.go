@@ -64,9 +64,89 @@ func IsRawPathWithinRoot(targetPath, rootPath string, absFn func(string) (string
 	return IsPhysicalPathContained(physTarget, physRoot, caseInsensitive), nil
 }
 
-// IsUnmappableWin32LinkTarget 报告剥离 NT/Win32 前缀后的重解析目标是否为空或无法词法映射的 Volume{GUID} 目标。
-func IsUnmappableWin32LinkTarget(cleaned string) bool {
-	return cleaned == "" || (len(cleaned) >= 7 && strings.EqualFold(cleaned[:7], "volume{"))
+// JoinAbsPhysicalRaw 在不执行词法 Clean 的前提下将原始路径归一为绝对路径（保留符号链接后的 "." / ".." 交由逐段展开处理）：
+// 绝对路径（含 Windows 扩展/设备前缀 \\?\ / \??\ / \\.\、盘符根路径与 UNC 路径）原样返回；
+// Windows 单分隔符根相对路径（如 \a\..\b）拼接至 cwd 卷前缀；其余相对路径直接以原生分隔符拼接至 cwd。
+func JoinAbsPhysicalRaw(raw string, cwdFn func() (string, error), isWindows bool) (string, error) {
+	if !isWindows {
+		return joinAbsUnixRaw(raw, cwdFn)
+	}
+	return joinAbsWinRaw(raw, cwdFn)
+}
+
+func joinAbsUnixRaw(raw string, cwdFn func() (string, error)) (string, error) {
+	if strings.HasPrefix(raw, "/") {
+		return raw, nil
+	}
+	cwd, err := resolvePhysicalCWD(cwdFn)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(cwd, "/") {
+		return cwd + raw, nil
+	}
+	return cwd + "/" + raw, nil
+}
+
+func joinAbsWinRaw(raw string, cwdFn func() (string, error)) (string, error) {
+	if IsExtendedOrDeviceWindowsPath(raw) || isAbsWinPath(raw) {
+		return raw, nil
+	}
+	cwd, err := resolvePhysicalCWD(cwdFn)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > 0 && IsWin32Sep(raw[0]) {
+		vol := extractWinVolume(cwd)
+		if vol == "" {
+			return "", ErrField(ports.ErrInvalidArgument, "path")
+		}
+		return vol + raw, nil
+	}
+	if len(cwd) > 0 && IsWin32Sep(cwd[len(cwd)-1]) {
+		return cwd + raw, nil
+	}
+	return cwd + `\` + raw, nil
+}
+
+func resolvePhysicalCWD(cwdFn func() (string, error)) (string, error) {
+	if cwdFn == nil {
+		return "", ErrFieldNil(ports.ErrInvalidArgument, "cwd")
+	}
+	cwd, err := cwdFn()
+	if err != nil {
+		return "", MapOSError(err)
+	}
+	return cwd, nil
+}
+
+func extractWinVolume(cwd string) string {
+	p := StripWin32ExtendedPrefix(cwd)
+	if len(p) >= 3 && IsASCIIAlphaByte(p[0]) && p[1] == ':' && IsWin32Sep(p[2]) {
+		return strings.ToUpper(p[:1]) + ":"
+	}
+	if len(p) >= 2 && IsWin32Sep(p[0]) && IsWin32Sep(p[1]) {
+		parts := splitWinSegments(p[2:])
+		if len(parts) >= 2 && parts[0] != "." && parts[0] != ".." && parts[1] != "." && parts[1] != ".." {
+			return `\\` + parts[0] + `\` + parts[1]
+		}
+	}
+	return ""
+}
+
+// IsUnmappableWin32LinkTarget 报告剥离 \\?\ / \??\ 前缀并小写化后的 Windows 重解析目标
+// 是否为空或无法词法映射的 NT 对象命名空间目标（Volume{GUID}、GLOBALROOT\、\Device\、Device\、\\.\ 等）。
+func IsUnmappableWin32LinkTarget(raw string) bool {
+	cleaned := StripWin32ExtendedPrefix(raw)
+	if cleaned == "" {
+		return true
+	}
+	norm := strings.ToLower(strings.ReplaceAll(cleaned, "/", `\`))
+	return strings.HasPrefix(norm, "volume{") ||
+		strings.HasPrefix(norm, `globalroot\`) || norm == "globalroot" ||
+		strings.HasPrefix(norm, `\device\`) || norm == `\device` ||
+		strings.HasPrefix(norm, `device\`) ||
+		strings.HasPrefix(norm, `\\.\`)
 }
 
 // ResolvePhysicalPathWith 自根向叶逐分量推进并展开所有已存在及悬空符号链接/重解析点（上限 MaxSymlinkHops=40 跳），
@@ -208,7 +288,7 @@ func expandWinLinkTarget(
 	tail []string,
 ) (string, []string, []string, error) {
 	target := StripWin32ExtendedPrefix(rawTarget)
-	if isDriveRelativeWinPath(target) {
+	if IsUnmappableWin32LinkTarget(target) || isDriveRelativeWinPath(target) {
 		return "", nil, nil, domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", linkPath))
 	}
 	if isAbsWinPath(target) {

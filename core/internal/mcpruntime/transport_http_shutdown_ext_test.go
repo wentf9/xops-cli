@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,6 +94,132 @@ func TestMCPRuntime_ServeHTTPListener_ForcedCloseDrainsHangingConnsAndSSE(t *tes
 
 	// LIFO 安全断言：Close() 返回后立即 Wipe() 绝不得与任何残留 handler/conn 发生数据竞争。
 	verifier.Wipe()
+}
+
+// TestMCPRuntime_ServeHTTPListener_ConcurrentHandlerEnterAndForcedDrainRace 在 -race 下反复并发冲击
+// 正常请求、慢请求与强制超时 Close()/Drain()，验证无 WaitGroup panic、无 DATA RACE，
+// 且 ServeHTTPListener 排空返回后绝不再调用 TokenVerifier（保障 LIFO Wipe 内存安全与 0 goleak）。
+func TestMCPRuntime_ServeHTTPListener_ConcurrentHandlerEnterAndForcedDrainRace(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	for range 6 {
+		runForcedDrainStressRound(t, ctx)
+	}
+}
+
+func runForcedDrainStressRound(t *testing.T, ctx context.Context) {
+	t.Helper()
+	const tok = "drain-race-stress-token-99"
+	verifier := newSecretVerifier(t, tok)
+	var (
+		wiped          atomic.Bool
+		verifyAfterEnd atomic.Bool
+	)
+	srv, cleanupBase := newShortShutdownHTTPServer(t, 5*time.Millisecond, func(_ context.Context, presented []byte) (bool, error) {
+		if wiped.Load() {
+			verifyAfterEnd.Store(true)
+		}
+		return verifier.VerifyBytes(presented), nil
+	})
+	defer cleanupBase()
+
+	addr, serveDone, closeNursery := startStressHTTPServer(t, ctx, srv)
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	_ = mustInitHTTPSession(t, ctx, client, "http://"+addr+"/mcp", tok)
+
+	rawConn := dialPartialHangingPost(ctx, addr, tok)
+	runConcurrentTrafficAndClose(t, ctx, client, "http://"+addr+"/mcp", tok, srv)
+	if rawConn != nil {
+		_ = rawConn.Close()
+	}
+	<-serveDone
+	closeNursery()
+
+	// 停机排空完成后立即置位 wiped 并清零 Verifier，严禁任何迟到处理器继续进入 baseHandler/TokenVerifier。
+	wiped.Store(true)
+	verifier.Wipe()
+	if verifyAfterEnd.Load() {
+		t.Fatal("ServeHTTPListener 排空返回后仍发生 TokenVerifier 调用")
+	}
+}
+
+func startStressHTTPServer(t *testing.T, ctx context.Context, srv *mcpruntime.Server) (string, <-chan struct{}, func()) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	requireNoErr(t, err, "Listen")
+	addr := ln.Addr().String()
+
+	serveDone := make(chan struct{})
+	n, err := conc.NewNursery(ctx)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("NewNursery: %v", err)
+	}
+	if gErr := n.Go(func(runCtx context.Context) error {
+		defer close(serveDone)
+		_ = srv.ServeHTTPListener(runCtx, ln)
+		return nil
+	}); gErr != nil {
+		_ = ln.Close()
+		_ = n.Close()
+		t.Fatalf("Nursery.Go(Serve): %v", gErr)
+	}
+	return addr, serveDone, func() { requireNoErr(t, n.Close(), "Nursery.Close") }
+}
+
+func dialPartialHangingPost(ctx context.Context, addr, tok string) net.Conn {
+	var d net.Dialer
+	rawConn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil
+	}
+	_, _ = io.WriteString(rawConn, "POST /mcp HTTP/1.1\r\nHost: "+addr+"\r\nContent-Type: application/json\r\nAuthorization: Bearer "+tok+"\r\nContent-Length: 4096\r\n\r\n{\"jsonrpc\":\"2.0\"")
+	return rawConn
+}
+
+func runConcurrentTrafficAndClose(t *testing.T, ctx context.Context, client *http.Client, url, tok string, srv *mcpruntime.Server) {
+	t.Helper()
+	reqCtx, cancelReqs := context.WithCancel(ctx)
+	defer cancelReqs()
+	err := conc.RunWait(ctx, func(_ context.Context, storm *conc.Nursery) error {
+		for range 8 {
+			if gErr := storm.Go(func(context.Context) error {
+				blastInitRequests(reqCtx, client, url, tok)
+				return nil
+			}); gErr != nil {
+				return gErr
+			}
+		}
+		return storm.Go(func(c context.Context) error {
+			_ = srv.Close(c)
+			cancelReqs()
+			return nil
+		})
+	})
+	requireNoErr(t, err, "concurrent traffic and close")
+}
+
+func blastInitRequests(ctx context.Context, client *http.Client, url, tok string) {
+	const body = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`
+	for range 12 {
+		if ctx.Err() != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}
 }
 
 func newShortShutdownHTTPServer(

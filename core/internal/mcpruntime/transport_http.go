@@ -15,17 +15,37 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 )
 
-// httpConnTracker 通过 http.Server.ConnState 追踪全部活跃客户端连接，
-// 确保停机时（含 Shutdown 超时回退 Close）同步等待全部 net/http.(*conn).serve 协程完全退出（0 goleak）。
+// httpConnTracker 通过 http.Server.ConnState 与互斥门控的 handlerWG 协同追踪全部活跃客户端连接与在途请求处理器：
+// 停机时在 t.mu 下置位 draining 再依次等待 handlerWG 与连接协程退出，确立全部 EnterHandler -> handlerWG.Add(1)
+// 严格 happens-before Drain -> handlerWG.Wait()，彻底根除 WaitGroup Add/Wait 并发竞态与 panic，
+// 并确保停机返回后零残留处理器与连接协程（0 goleak）。
 type httpConnTracker struct {
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-	wg    sync.WaitGroup
+	mu        sync.Mutex
+	draining  bool
+	conns     map[net.Conn]struct{}
+	handlerWG sync.WaitGroup
+	wg        sync.WaitGroup
 }
 
 func newHTTPConnTracker() *httpConnTracker {
 	return &httpConnTracker{conns: make(map[net.Conn]struct{})}
 }
+
+// EnterHandler 在未进入停机排空阶段时登记一条在途请求处理器并返回 true；
+// 一旦 Drain 置位 draining，立即拒绝进入 baseHandler（绝不触碰 tokenVerifier）且不再调用 handlerWG.Add(1)。
+func (t *httpConnTracker) EnterHandler() bool {
+	t.mu.Lock()
+	if t.draining {
+		t.mu.Unlock()
+		return false
+	}
+	t.handlerWG.Add(1)
+	t.mu.Unlock()
+	return true
+}
+
+// LeaveHandler 结束一条已通过 EnterHandler 登记的在途请求处理器计数。
+func (t *httpConnTracker) LeaveHandler() { t.handlerWG.Done() }
 
 func (t *httpConnTracker) OnState(c net.Conn, st http.ConnState) {
 	if c == nil {
@@ -49,7 +69,25 @@ func (t *httpConnTracker) OnState(c net.Conn, st http.ConnState) {
 	}
 }
 
-func (t *httpConnTracker) Wait() { t.wg.Wait() }
+// Drain 原子关闭新处理器入口并同步等待全部已登记处理器与活跃连接协程完全退出（多停机路径幂等可重入）。
+func (t *httpConnTracker) Drain() {
+	t.mu.Lock()
+	t.draining = true
+	t.mu.Unlock()
+	t.handlerWG.Wait()
+	t.wg.Wait()
+}
+
+func wrapDrainingHTTPHandler(conns *httpConnTracker, base http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !conns.EnterHandler() {
+			writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
+			return
+		}
+		defer conns.LeaveHandler()
+		base.ServeHTTP(w, r)
+	})
+}
 
 const (
 	headerMCPSessionID  = "Mcp-Session-Id"
@@ -126,27 +164,20 @@ func (s *Server) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
 		_ = ln.Close()
 		return err
 	}
-	var handlerWG sync.WaitGroup
-	baseHandler := s.Handler()
 	conns := newHTTPConnTracker()
 	httpSrv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			handlerWG.Add(1)
-			defer handlerWG.Done()
-			baseHandler.ServeHTTP(w, r)
-		}),
+		Handler:           wrapDrainingHTTPHandler(conns, s.Handler()),
 		ConnState:         conns.OnState,
 		ReadHeaderTimeout: s.httpReadHeaderTimeout,
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 	}
-	return s.serveHTTPManaged(runCtx, ln, httpSrv, &handlerWG, conns)
+	return s.serveHTTPManaged(runCtx, ln, httpSrv, conns)
 }
 
 func (s *Server) serveHTTPManaged(
 	runCtx context.Context,
 	ln net.Listener,
 	httpSrv *http.Server,
-	handlerWG *sync.WaitGroup,
 	conns *httpConnTracker,
 ) error {
 	return conc.RunScoped(runCtx, func(_ context.Context, n *conc.Nursery) error {
@@ -157,8 +188,7 @@ func (s *Server) serveHTTPManaged(
 			if shutErr := httpSrv.Shutdown(shutCtx); shutErr != nil {
 				_ = httpSrv.Close()
 			}
-			handlerWG.Wait()
-			conns.Wait()
+			conns.Drain()
 			return nil
 		}); gErr != nil {
 			_ = ln.Close()
@@ -167,8 +197,7 @@ func (s *Server) serveHTTPManaged(
 		serveErr := httpSrv.Serve(ln)
 		if !errors.Is(serveErr, http.ErrServerClosed) {
 			_ = httpSrv.Close()
-			handlerWG.Wait()
-			conns.Wait()
+			conns.Drain()
 			return serveErr
 		}
 		if runCtx.Err() != nil && !errors.Is(context.Cause(runCtx), ErrServerClosed) {

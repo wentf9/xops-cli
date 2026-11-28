@@ -83,7 +83,7 @@ type Config struct {
 	KnownStores               []string
 	DefaultEnrollTTL          algebraic.Option[algebraic.Duration]
 	DefaultExecution          algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
-	LegacyConfigDetectedPath  string                                    // 可选：由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，引擎不触旧文件）
+	LegacyConfigDetectedPath  string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（无论 config.yaml 是否存在均注入供 Doctor 共存诊断；纯数据，引擎不触旧文件）
 	PrivilegeEscalation       ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
 	ShellProbe                ports.ShellProbePort                      // 为 nil 时默认装配真实 sshnet/probe.NewProber
 	Forwarder                 ports.ForwarderPort                       // 为 nil 时默认装配真实 sshnet/forward.NewForwarder

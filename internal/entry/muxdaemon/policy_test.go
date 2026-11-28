@@ -182,7 +182,116 @@ func TestRunWithBackend_ResolvePolicyErrorAndClearAllWithoutMasterFailClosed(t *
 	}, bNoFallback); !errors.Is(err, engine.ErrControlMasterDisabled) {
 		t.Fatalf("全部转发被清空后遇到 ErrControlMasterDisabled 应 fail-closed，实际=%v", err)
 	}
-	if bNoFallback.startedFwds.Load() != 0 {
-		t.Fatalf("ClearAllForwardings=yes 清空后不得启动端口转发: started=%d", bNoFallback.startedFwds.Load())
+	if bNoFallback.masterStartCalls.Load() != 0 || bNoFallback.startedFwds.Load() != 0 {
+		t.Fatalf("ClearAllForwardings=yes 清空且策略禁用主控时不得拨号启动主控或转发: master=%d started=%d",
+			bNoFallback.masterStartCalls.Load(), bNoFallback.startedFwds.Load())
+	}
+}
+
+// TestRunWithBackend_ClearAllForwardingsRespectsControlMasterNoAndFailsClosed 回归验证：
+// -f -N -L 8080:127.0.0.1:80 -o ControlMaster=no -o ClearAllForwardings=yes（含 ControlPath=none 与无解析器回退路径）
+// 在 ClearAllForwardings=yes 清空转发后绝不覆写 ControlMaster=no 去启动主控，且在拨号前 fail-closed 返回错误；
+// 若同时携带 -w TUN 转发，则保留 TUN 并继续跳过 StartMaster。
+func TestRunWithBackend_ClearAllForwardingsRespectsControlMasterNoAndFailsClosed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	localSpec := mustLocalFwdSpec(t, "127.0.0.1:8080", "10.0.0.1:80")
+	masterNoClearCLI := option.UnsetOptionLayer().
+		WithControlPolicy(option.UnsetControlPolicy().WithMaster(option.ControlMasterNo)).
+		WithClearAllForwardings(true)
+	pathNoneClearCLI := option.UnsetOptionLayer().
+		WithControlPolicy(option.UnsetControlPolicy().WithPath(option.DisabledControlPath())).
+		WithClearAllForwardings(true)
+	polClear := mustPolicyFromTier2(t, option.UnsetOptionLayer().WithClearAllForwardings(true))
+
+	// 1. 带策略解析器（即便 fakeBackend.master 可成功也绝不可调用 StartMaster）。
+	bWithPol := &policyFakeBackend{
+		fakeBackend: fakeBackend{master: newFakeMaster("/tmp/cm-must-not-start.sock", false, option.IndefiniteControlPersist())},
+		resolveFn: func(context.Context, engine.ResolveTargetRequest) (res engine.ResolvedTarget, _ option.EffectivePolicy, _ error) {
+			return res, polClear, nil
+		},
+	}
+	assertClearAllMuxDisabledFailClosed(t, "with_policy_resolver", masterNoClearCLI, localSpec, bWithPol, &bWithPol.fakeBackend)
+
+	// 2. 无 backendPolicyResolver 回退路径（ControlMaster=no 与 ControlPath=none）。
+	for name, cliOpts := range map[string]option.OptionLayer{
+		"control_master_no": masterNoClearCLI,
+		"control_path_none": pathNoneClearCLI,
+	} {
+		bPlain := &fakeBackend{master: newFakeMaster("/tmp/cm-plain-must-not-start.sock", false, option.IndefiniteControlPersist())}
+		assertClearAllMuxDisabledFailClosed(t, name, cliOpts, localSpec, bPlain, bPlain)
+	}
+
+	// 3. 携带 -w TUN：保留 TUN 并继续严格跳过 StartMaster。
+	assertClearAllControlMasterNoPreservesTUN(t, masterNoClearCLI, polClear, localSpec)
+}
+
+func assertClearAllMuxDisabledFailClosed(
+	t *testing.T,
+	label string,
+	cliOpts option.OptionLayer,
+	localSpec engine.ForwardSpec,
+	backend daemonBackend,
+	counters *fakeBackend,
+) {
+	t.Helper()
+	err := runWithBackend(context.Background(), Config{
+		TargetSpec: "deploy@nomux-clear.internal",
+		CLIOptions: cliOpts,
+		Forwards:   []engine.ForwardSpec{localSpec},
+	}, backend)
+	if !errors.Is(err, engine.ErrControlMasterDisabled) {
+		t.Fatalf("%s: 期望前置 fail-closed ErrControlMasterDisabled，实际=%v", label, err)
+	}
+	if counters.masterStartCalls.Load() != 0 || counters.startedFwds.Load() != 0 {
+		t.Fatalf("%s: 严禁调用 StartMaster 或 StartForward: master=%d fwds=%d",
+			label, counters.masterStartCalls.Load(), counters.startedFwds.Load())
+	}
+}
+
+func assertClearAllControlMasterNoPreservesTUN(
+	t *testing.T,
+	cliOpts option.OptionLayer,
+	polClear option.EffectivePolicy,
+	localSpec engine.ForwardSpec,
+) {
+	t.Helper()
+	tunSpec := mustTUNSpec(t)
+	tunFwd := newFakeForward(tunSpec, "tun0")
+	bTUN := &policyFakeBackend{
+		fakeBackend: fakeBackend{
+			master:   newFakeMaster("/tmp/cm-tun-must-not-start.sock", false, option.IndefiniteControlPersist()),
+			forwards: []*fakeForward{tunFwd},
+		},
+		resolveFn: func(context.Context, engine.ResolveTargetRequest) (res engine.ResolvedTarget, _ option.EffectivePolicy, _ error) {
+			return res, polClear, nil
+		},
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan ReadyInfo, 1)
+	var runErr error
+	outerErr := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			runErr = runWithBackend(runCtx, Config{
+				TargetSpec: "deploy@tun-only.internal",
+				CLIOptions: cliOpts,
+				Forwards:   []engine.ForwardSpec{localSpec, tunSpec},
+				OnReady:    func(info ReadyInfo) { readyCh <- info },
+			}, bTUN)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		ready := <-readyCh
+		cancel()
+		if ready.SocketPath != "" || len(ready.Forwards) != 1 || ready.Forwards[0].Spec.Direction() != engine.ForwardTUN {
+			return errors.New("expected pure TUN forward without master")
+		}
+		return nil
+	})
+	if outerErr != nil || runErr != nil {
+		t.Fatalf("ControlMaster=no + ClearAllForwardings=yes + TUN 运行失败: outer=%v run=%v", outerErr, runErr)
+	}
+	if bTUN.masterStartCalls.Load() != 0 || bTUN.startedFwds.Load() != 1 {
+		t.Fatalf("应跳过 StartMaster 且仅启动 TUN: master=%d fwds=%d", bTUN.masterStartCalls.Load(), bTUN.startedFwds.Load())
 	}
 }

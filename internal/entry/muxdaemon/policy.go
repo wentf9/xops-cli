@@ -10,7 +10,8 @@ import (
 )
 
 // applyDaemonPolicy 在启动 ControlMaster 与转发前解析目标四层策略（若 cfg.Target 尚未携带有效策略且后端支持），
-// 按 ClearAllForwardings 过滤非 TUN 转发（保留 -w TUN）并构造覆盖 Tier-1..4 的 ForwardBindOptions。
+// 按 ClearAllForwardings 过滤非 TUN 转发（保留 -w TUN）并构造覆盖 Tier-1..4 的 ForwardBindOptions；
+// 同步保留显式 ControlMaster=no / ControlPath=none 约束，当过滤后既无剩余转发也无可用主控时在拨号前 fail-closed。
 func applyDaemonPolicy(ctx context.Context, backend daemonBackend, cfg Config, plan *muxStartPlan) error {
 	pol, err := resolveDaemonPolicy(ctx, backend, cfg, plan)
 	if err != nil {
@@ -20,9 +21,23 @@ func applyDaemonPolicy(ctx context.Context, backend daemonBackend, cfg Config, p
 		return err
 	}
 	hasForwards := len(plan.forwards) > 0
-	plan.skipMaster = hasForwards && plan.explicitMuxDisabled
+	// ClearAllForwardings=yes 清空转发后绝不可将 skipMaster 翻回 false，必须严守显式 ControlMaster=no / ControlPath=none。
+	plan.skipMaster = plan.skipMaster || plan.explicitMuxDisabled
 	plan.allowFwdOnlyFB = hasForwards && !plan.explicitMuxRequested
+	if daemonHasNoWork(*plan, pol) {
+		return engine.ErrControlMasterDisabled
+	}
 	return nil
+}
+
+func daemonHasNoWork(plan muxStartPlan, pol option.EffectivePolicy) bool {
+	if len(plan.forwards) > 0 {
+		return false
+	}
+	if plan.skipMaster {
+		return true
+	}
+	return pol.IsValid() && pol.Control().EffectiveMaster() == option.ControlMasterNo
 }
 
 func resolveDaemonPolicy(

@@ -108,6 +108,75 @@ func TestResolvePhysicalPathWith_WindowsReparseSubstAndCaseFold(t *testing.T) {
 	}
 }
 
+func TestIsUnmappableWin32LinkTarget_RejectsNTDeviceAndGlobalRoot(t *testing.T) {
+	unmappable := []string{
+		"",
+		`Volume{12345678-1234-1234-1234-1234567890ab}\`,
+		`\??\Volume{12345678-1234-1234-1234-1234567890ab}\vault.key`,
+		`\??\GLOBALROOT\Device\HarddiskVolume1\Users\ops\vault.key`,
+		`\\?\GLOBALROOT\Device\HarddiskVolume1\vault.key`,
+		`GLOBALROOT\Device\HarddiskVolume1\vault.key`,
+		`\Device\HarddiskVolume1\Users\ops\vault.key`,
+		`\??\Device\HarddiskVolume1\vault.key`,
+		`Device\HarddiskVolume1\vault.key`,
+		`\\.\PhysicalDrive0`,
+	}
+	for _, target := range unmappable {
+		if !osfsutil.IsUnmappableWin32LinkTarget(target) {
+			t.Fatalf("重解析目标 %q 必须被判定为不可映射", target)
+		}
+		nodes := map[string]osfsutil.PhysicalNodeProbe{
+			`C:\`:         {Exists: true, Canonical: `C:\`},
+			`C:\out`:      {Exists: true, Canonical: `C:\out`},
+			`C:\out\link`: {Exists: true, IsLink: true, LinkTarget: target},
+		}
+		ops := osfsutil.PhysicalPathOps{
+			IsWindows: true,
+			Probe:     func(cand string) (osfsutil.PhysicalNodeProbe, error) { return nodes[cand], nil },
+		}
+		if _, err := osfsutil.ResolvePhysicalPathWith(`C:\out\link\secret`, ops); !errors.Is(err, ports.ErrSymlinkRejected) {
+			t.Fatalf("不可映射重解析目标 %q 期望 ports.ErrSymlinkRejected，实际=%v", target, err)
+		}
+	}
+	mappable := []string{
+		`\??\C:\Sandbox\Pending`,
+		`\\?\UNC\srv\share\sub`,
+		`..\sandbox\sub`,
+		`\Sandbox\sub`,
+	}
+	for _, target := range mappable {
+		if osfsutil.IsUnmappableWin32LinkTarget(target) {
+			t.Fatalf("合法重解析目标 %q 不应被误判为不可映射", target)
+		}
+	}
+}
+
+func TestJoinAbsPhysicalRaw_PreservesParentSegmentsWithoutClean(t *testing.T) {
+	unixCWD := func() (string, error) { return "/work/outside", nil }
+	if got, err := osfsutil.JoinAbsPhysicalRaw("/outside/link/../vault.key", unixCWD, false); err != nil || got != "/outside/link/../vault.key" {
+		t.Fatalf("Unix 绝对路径严禁预 Clean: got=%q err=%v", got, err)
+	}
+	if got, err := osfsutil.JoinAbsPhysicalRaw("link/../vault.key", unixCWD, false); err != nil || got != "/work/outside/link/../vault.key" {
+		t.Fatalf("Unix 相对路径拼接严禁预 Clean: got=%q err=%v", got, err)
+	}
+
+	winCWD := func() (string, error) { return `C:\work\outside`, nil }
+	for _, tc := range []struct {
+		raw, want string
+	}{
+		{`C:\outside\link\..\vault.key`, `C:\outside\link\..\vault.key`},
+		{`\\?\C:\outside\link\..\vault.key`, `\\?\C:\outside\link\..\vault.key`},
+		{`\??\C:\outside\link\..\vault.key`, `\??\C:\outside\link\..\vault.key`},
+		{`\\srv\share\link\..\vault.key`, `\\srv\share\link\..\vault.key`},
+		{`\outside\link\..\vault.key`, `C:\outside\link\..\vault.key`},
+		{`link\..\vault.key`, `C:\work\outside\link\..\vault.key`},
+	} {
+		if got, err := osfsutil.JoinAbsPhysicalRaw(tc.raw, winCWD, true); err != nil || got != tc.want {
+			t.Fatalf("Windows JoinAbsPhysicalRaw(%q) = (%q, %v), want %q", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
 func TestIsPhysicalPathContained_CrossPlatformMatrix(t *testing.T) {
 	cases := []struct {
 		name            string

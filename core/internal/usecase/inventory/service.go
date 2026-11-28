@@ -28,7 +28,7 @@ type ServiceConfig struct {
 	Env                      ports.EnvPort
 	GlobalOptions            option.OptionLayer
 	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选全局默认执行启动配置（6 级执行继承链 Global 层）
-	LegacyConfigDetectedPath string                                    // 可选由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，本包禁触旧文件）
+	LegacyConfigDetectedPath string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（无论 config.yaml 是否存在均注入供 Doctor 共存诊断；纯数据，本包禁触旧文件）
 	MaxJumpDepth             int
 	Store                    ports.InventoryStore
 	Gate                     gate.Authorizer

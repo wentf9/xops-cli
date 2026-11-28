@@ -68,6 +68,45 @@ func assertSymlinkContainmentCases(t *testing.T, sandbox, outside string) {
 	if _, err := osfs.IsPathWithinRoot(filepath.Join(loopA, "vault.key"), sandbox); !errors.Is(err, ports.ErrSymlinkRejected) {
 		t.Fatalf("软链死循环期望 ports.ErrSymlinkRejected，实际=%v", err)
 	}
+
+	assertSymlinkFollowedByDotDotCases(t, sandbox, outside)
+}
+
+// assertSymlinkFollowedByDotDotCases 回归验证 ResolvePhysicalPath / IsPathWithinRoot 严禁先调 filepath.Clean：
+// 对 "/outside/link_into_sandbox/../vault.key"（link_into_sandbox -> sandbox/sub）必须先展开软链再处理 ".."，
+// 正确落回 sandbox/vault.key 且命中沙箱包含校验（覆盖绝对路径、相对路径及悬空目标子目录）。
+func assertSymlinkFollowedByDotDotCases(t *testing.T, sandbox, outside string) {
+	t.Helper()
+	subDir := filepath.Join(sandbox, "sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(sub): %v", err)
+	}
+	linkIntoSandbox := filepath.Join(outside, "link_into_sandbox")
+	mustSymlink(t, subDir, linkIntoSandbox)
+
+	resolvedSandbox, err := osfs.ResolvePhysicalPath(sandbox)
+	if err != nil {
+		t.Fatalf("ResolvePhysicalPath(sandbox): %v", err)
+	}
+	wantVaultKey := filepath.Join(resolvedSandbox, "vault.key")
+
+	// 刻意采用原生分隔符拼接，避免 filepath.Join 内部预调 filepath.Clean 消去 link_into_sandbox/..。
+	sep := string(filepath.Separator)
+	rawAbs := linkIntoSandbox + sep + ".." + sep + "vault.key"
+	gotAbs, err := osfs.ResolvePhysicalPath(rawAbs)
+	if err != nil || gotAbs != wantVaultKey {
+		t.Fatalf("绝对路径软链+.. 展开失配: raw=%q got=%q want=%q err=%v", rawAbs, gotAbs, wantVaultKey, err)
+	}
+	mustContain(t, rawAbs, sandbox, true, "绝对路径软链后跟 .. 应落入沙箱")
+
+	// 同步验证相对路径走 makeAbsWithoutClean 同样不提前折叠 ..。
+	t.Chdir(outside)
+	rawRel := "link_into_sandbox" + sep + ".." + sep + "vault.key"
+	gotRel, err := osfs.ResolvePhysicalPath(rawRel)
+	if err != nil || gotRel != wantVaultKey {
+		t.Fatalf("相对路径软链+.. 展开失配: raw=%q got=%q want=%q err=%v", rawRel, gotRel, wantVaultKey, err)
+	}
+	mustContain(t, rawRel, sandbox, true, "相对路径软链后跟 .. 应落入沙箱")
 }
 
 func mustSymlink(t *testing.T, oldname, newname string) {

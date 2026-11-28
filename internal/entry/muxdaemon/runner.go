@@ -94,6 +94,9 @@ func runWithBackend(ctx context.Context, cfg Config, backend daemonBackend) (ret
 
 func startOptionalMaster(ctx context.Context, backend daemonBackend, plan muxStartPlan) (masterLease, error) {
 	if plan.skipMaster {
+		if len(plan.forwards) == 0 {
+			return nil, engine.ErrControlMasterDisabled
+		}
 		return nil, nil
 	}
 	master, err := backend.StartMaster(ctx, plan.rc)
@@ -146,7 +149,7 @@ func prepareStartPlan(cfg Config) (muxStartPlan, error) {
 		shutTimeout:          shutTimeout,
 		explicitMuxRequested: explicitMuxRequested,
 		explicitMuxDisabled:  explicitMuxDisabled,
-		skipMaster:           hasForwards && explicitMuxDisabled,
+		skipMaster:           explicitMuxDisabled,
 		allowFwdOnlyFB:       hasForwards && !explicitMuxRequested,
 	}, nil
 }
