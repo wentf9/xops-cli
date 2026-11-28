@@ -3,16 +3,15 @@ package cmdasset
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"strings"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -47,7 +46,7 @@ func RunConfig(ctx context.Context, rt *clikit.Runtime, args []string) int {
 }
 
 func runConfigFormats(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := parseCommonOnly("formats", args)
+	common, err := assetfmt.ParseCommonOnly(args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("config", args)), err)
 	}
@@ -58,25 +57,11 @@ func runConfigFormats(ctx context.Context, rt *clikit.Runtime, args []string) in
 	jsonOut := rt.EffectiveJSON(common.JSON)
 	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		formats := client.SupportedImportFormats()
-		type view struct {
-			OK      bool     `json:"ok"`
-			Formats []string `json:"formats"`
-		}
-		loc := rt.Loc()
-		return rt.WriteResult(jsonOut, view{OK: true, Formats: formats}, func(w io.Writer) {
-			if len(formats) == 0 {
-				_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIConfigNoFormats))
-				return
-			}
-			for _, f := range formats {
-				_, _ = fmt.Fprintf(w, "%s\n", f)
-			}
-		})
+		return assetfmt.RenderImportFormats(rt, client.SupportedImportFormats(), jsonOut)
 	})
 }
 
@@ -90,7 +75,7 @@ func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
-	expRev, err := parseOptionalRevision(parsed.expRevRaw)
+	expRev, err := assetfmt.ParseOptionalRevision(parsed.expRevRaw)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
@@ -104,7 +89,7 @@ func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -116,85 +101,33 @@ func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int
 			DryRun:           parsed.dryRun,
 		}
 		if parsed.planOnly {
-			return executePlanImport(ctx, rt, client, req, jsonOut)
+			preview, err := client.PlanImport(ctx, req)
+			if err != nil {
+				return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+			}
+			return assetfmt.RenderImportPlan(rt, preview, jsonOut)
 		}
-		return executeApplyImport(ctx, rt, client, req, jsonOut)
-	})
-}
-
-func executePlanImport(ctx context.Context, rt *clikit.Runtime, client clikit.InventoryClient, req engine.ImportRequest, jsonOut bool) int {
-	preview, err := client.PlanImport(ctx, req)
-	if err != nil {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-	}
-	rep := preview.Report()
-	type view struct {
-		OK           bool                   `json:"ok"`
-		BaseRevision engine.Revision        `json:"base_revision"`
-		Report       inventory.ImportReport `json:"report"`
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, BaseRevision: preview.BaseRevision(), Report: rep}, func(w io.Writer) {
-		renderImportReportText(loc, w, i18n.KeyCLIConfigImportLabelPlan, preview.BaseRevision(), false, rep)
-	})
-}
-
-func executeApplyImport(ctx context.Context, rt *clikit.Runtime, client clikit.InventoryClient, req engine.ImportRequest, jsonOut bool) int {
-	res, err := client.ApplyImport(ctx, req)
-	if err != nil {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-	}
-	rep := res.Report()
-	type view struct {
-		OK         bool                                       `json:"ok"`
-		Applied    bool                                       `json:"applied"`
-		Revision   engine.Revision                            `json:"revision"`
-		Durability algebraic.Option[engine.DurabilityOutcome] `json:"durability,omitzero"`
-		Report     inventory.ImportReport                     `json:"report"`
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{
-		OK: true, Applied: res.Applied(), Revision: res.Revision(), Durability: res.Durability(), Report: rep,
-	}, func(w io.Writer) {
-		renderImportReportText(loc, w, i18n.KeyCLIConfigImportLabelImport, res.Revision(), res.Applied(), rep)
+		res, err := client.ApplyImport(ctx, req)
+		if err != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+		return assetfmt.RenderImportApply(rt, res, jsonOut)
 	})
 }
 
 func renderImportReportText(loc *i18n.Localizer, w io.Writer, labelKey domi18n.MessageID, rev engine.Revision, applied bool, rep inventory.ImportReport) {
-	eff := clikit.EnsureLocalizer(loc)
-	_, _ = fmt.Fprintln(w, eff.T(
-		i18n.KeyCLIConfigImportSummary,
-		i18n.BoundStr("label", eff.T(labelKey)),
-		i18n.BoundStr("format", rep.SourceFormat),
-		i18n.BoundStr("revision", rev.String()),
-		i18n.Bool("applied", applied),
-		i18n.Int("add", rep.AddCount),
-		i18n.Int("unchanged", rep.UnchangedCount),
-		i18n.Int("conflict", rep.ConflictCount),
-		i18n.Int("warnings", len(rep.Warnings)),
-	))
-	for _, entry := range rep.Entries {
-		_, _ = fmt.Fprintf(w, "  [%s] %s/%s %s\n", entry.Action, entry.AssetKind, entry.AssetID, entry.Reason)
-	}
-	for _, warn := range rep.Warnings {
-		msgText := warn.Message()
-		if msg, ok := warn.LocalizedMessage().Get(); ok && msg.IsValid() {
-			msgText = eff.Render(msg)
-		}
-		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIConfigImportWarnLine, i18n.BoundStr("code", warn.Code()), i18n.BoundStr("subject", warn.Subject()), i18n.BoundStr("message", msgText)))
-	}
+	assetfmt.RenderImportReportText(loc, w, labelKey, rev, applied, rep)
 }
 
 func parseImportArgs(args []string) (importArgs, error) {
 	out := importArgs{symlinkPolicy: pathalg.SymlinkReject}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseImportToken(cur, &out); err != nil {
-			return importArgs{}, err
-		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
+	if err := assetfmt.ParseLongFlags(args, &out.common, func(cur *clikit.FlagCursor, tok string) error {
+		return parseImportToken(cur, tok, &out)
+	}); err != nil {
+		return importArgs{}, err
+	}
+	if out.common.ShowHelp {
+		return out, nil
 	}
 	if strings.TrimSpace(out.format) == "" {
 		return importArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIMissingRequiredFlag, i18n.Str("cmd", "config import"), i18n.Str("flag", "--format"))
@@ -202,15 +135,7 @@ func parseImportArgs(args []string) (importArgs, error) {
 	return out, nil
 }
 
-func parseImportToken(cur *clikit.FlagCursor, out *importArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		out.common.ShowHelp = true
-		return nil
-	}
+func parseImportToken(cur *clikit.FlagCursor, tok string, out *importArgs) error {
 	if strings.HasPrefix(tok, "-F") {
 		val, err := cur.ConsumeShortArg('F', tok[2:])
 		if err != nil {

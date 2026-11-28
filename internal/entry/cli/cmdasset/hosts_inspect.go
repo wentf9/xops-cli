@@ -2,16 +2,14 @@ package cmdasset
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -36,7 +34,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -44,7 +42,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return renderResolvedTarget(rt, res, jsonOut)
+		return assetfmt.RenderResolvedTarget(rt, res, jsonOut)
 	})
 }
 
@@ -98,39 +96,8 @@ func parseResolveShortCluster(cur *clikit.FlagCursor, cluster string, layer *opt
 	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 }
 
-func renderResolvedTarget(rt *clikit.Runtime, res engine.ResolvedTarget, jsonOut bool) int {
-	targetHop, _ := res.Plan().Target()
-	type view struct {
-		OK         bool   `json:"ok"`
-		NodeID     string `json:"node_id"`
-		Origin     string `json:"origin"`
-		Endpoint   string `json:"endpoint"`
-		HopCount   int    `json:"hop_count"`
-		PlanDigest string `json:"plan_digest"`
-	}
-	v := view{
-		OK:         true,
-		NodeID:     res.NodeID(),
-		Origin:     res.OriginKind().String(),
-		Endpoint:   targetHop.Endpoint().String(),
-		HopCount:   res.Plan().Len(),
-		PlanDigest: res.Plan().PlanDigest().String(),
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
-		_, _ = fmt.Fprintln(w, loc.T(
-			i18n.KeyCLIHostsResolved,
-			i18n.BoundStr("node", v.NodeID),
-			i18n.Str("origin", v.Origin),
-			i18n.BoundStr("endpoint", v.Endpoint),
-			i18n.Int("hops", v.HopCount),
-			i18n.Str("digest", v.PlanDigest),
-		))
-	})
-}
-
 func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := parseCommonOnly("validate-dag", args)
+	common, err := assetfmt.ParseCommonOnly(args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
 	}
@@ -141,7 +108,7 @@ func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string)
 	jsonOut := rt.EffectiveJSON(common.JSON)
 	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -149,15 +116,7 @@ func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		loc := rt.Loc()
-		return rt.WriteResult(jsonOut, rep, func(w io.Writer) {
-			_, _ = fmt.Fprintln(w, loc.T(
-				i18n.KeyCLIHostsDAGValid,
-				i18n.Int("max_depth", rep.MaxObservedDepth),
-				i18n.Int("nodes", len(rep.TopoOrder)),
-				i18n.Int("cycles", len(rep.Cycles)),
-			))
-		})
+		return assetfmt.RenderDAGReport(rt, rep, jsonOut)
 	})
 }
 
@@ -177,13 +136,13 @@ func runHostsCheckSecretRefs(ctx context.Context, rt *clikit.Runtime, args []str
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	req, err := buildSecretRefCheckReq(f.refRaw, f.storeID)
+	req, err := assetfmt.BuildSecretRefCheckReq(f.refRaw, f.storeID)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -191,76 +150,22 @@ func runHostsCheckSecretRefs(ctx context.Context, rt *clikit.Runtime, args []str
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		type view struct {
-			OK         bool                        `json:"ok"`
-			References []inventory.SecretReference `json:"references"`
-		}
-		loc := rt.Loc()
-		return rt.WriteResult(jsonOut, view{OK: true, References: refs}, func(w io.Writer) {
-			_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIHostsFoundRefs, i18n.Int("count", len(refs))))
-			for _, r := range refs {
-				_, _ = fmt.Fprintf(w, "  %s owner=%s ref=%s\n", r.Location, r.OwnerID, r.Ref)
-			}
-		})
+		return assetfmt.RenderSecretRefCheck(rt, refs, jsonOut)
 	})
 }
 
 func parseSecretRefCheckFlags(args []string) (secretRefCheckFlags, error) {
 	var f secretRefCheckFlags
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseSecretRefCheckToken(cur, &f); err != nil {
-			return f, err
+	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
+		switch name {
+		case "ref":
+			f.refRaw = val
+		case "store":
+			f.storeID = val
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
 		}
-		if f.common.ShowHelp {
-			return f, nil
-		}
-	}
-	return f, nil
-}
-
-func parseSecretRefCheckToken(cur *clikit.FlagCursor, f *secretRefCheckFlags) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		f.common.ShowHelp = true
 		return nil
-	}
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	switch name {
-	case "ref":
-		f.refRaw = val
-	case "store":
-		f.storeID = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	return nil
-}
-
-func buildSecretRefCheckReq(refRaw, storeID string) (engine.SecretRefCheckRequest, error) {
-	hasRef, hasStore := strings.TrimSpace(refRaw) != "", strings.TrimSpace(storeID) != ""
-	if hasRef == hasStore {
-		return engine.SecretRefCheckRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExactlyOneFlagRequired, i18n.Str("flag_a", "--ref"), i18n.Str("flag_b", "--store"))
-	}
-	var req engine.SecretRefCheckRequest
-	if hasRef {
-		ref, err := secret.ParseRef(refRaw)
-		if err != nil {
-			return engine.SecretRefCheckRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--ref"), i18n.BoundStr("value", refRaw))
-		}
-		req.Ref = ref
-	} else {
-		req.StoreID = strings.TrimSpace(storeID)
-	}
-	return req, nil
+	})
+	return f, err
 }

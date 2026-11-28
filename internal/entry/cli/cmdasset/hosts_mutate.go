@@ -2,7 +2,6 @@ package cmdasset
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 
@@ -14,37 +13,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
-
-type mutationView struct {
-	OK              bool                     `json:"ok"`
-	Action          string                   `json:"action"`
-	Revision        engine.Revision          `json:"revision"`
-	Durability      engine.DurabilityOutcome `json:"durability"`
-	DeletedSecrets  []secret.Ref             `json:"deleted_secrets,omitzero"`
-	RetainedSecrets []engine.RetainedSecret  `json:"retained_secrets,omitzero"`
-}
-
-func renderMutationResult(rt *clikit.Runtime, action string, res engine.MutationResult, jsonOut bool) int {
-	v := mutationView{
-		OK:              true,
-		Action:          action,
-		Revision:        res.Revision(),
-		Durability:      res.Durability(),
-		DeletedSecrets:  res.DeletedSecrets(),
-		RetainedSecrets: res.RetainedSecrets(),
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
-		_, _ = fmt.Fprintln(w, loc.T(
-			i18n.KeyCLIHostsMutationOK,
-			i18n.Str("action", action),
-			i18n.BoundStr("revision", res.Revision().String()),
-			i18n.Str("durability", res.Durability().Status().String()),
-		))
-	})
-}
 
 type hostUpsertFlags struct {
 	common    clikit.CommonFlags
@@ -72,7 +43,7 @@ func runHostUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -87,38 +58,16 @@ func runHostUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return renderMutationResult(rt, action, res, jsonOut)
+		return assetfmt.RenderMutationResult(rt, action, res, jsonOut)
 	})
 }
 
 func parseHostUpsertFlags(args []string) (hostUpsertFlags, error) {
 	var f hostUpsertFlags
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-			if err != nil {
-				return f, err
-			}
-			continue
-		}
-		tok := cur.Next()
-		if tok == "-h" {
-			f.common.ShowHelp = true
-			return f, nil
-		}
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if !isLong {
-			return f, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return f, err
-		}
-		if err := applyHostFlagValue(name, val, tok, &f); err != nil {
-			return f, err
-		}
-	}
-	return f, nil
+	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
+		return applyHostFlagValue(name, val, rawTok, &f)
+	})
+	return f, err
 }
 
 func applyHostFlagValue(name, val, rawTok string, f *hostUpsertFlags) error {
@@ -132,7 +81,7 @@ func applyHostFlagValue(name, val, rawTok string, f *hostUpsertFlags) error {
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
-		return parseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV(val, &f.tags)
 	case "expected-revision":
 		f.expRevRaw = val
 	default:
@@ -158,7 +107,7 @@ func buildHostMutationReq(f hostUpsertFlags) (engine.HostMutationRequest, error)
 		}
 		aliasOpt = algebraic.Some(a)
 	}
-	expRev, err := parseOptionalRevision(f.expRevRaw)
+	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
 		return engine.HostMutationRequest{}, err
 	}
@@ -202,7 +151,7 @@ func runIdentityUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, a
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireInventoryClient(runner)
+		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -217,47 +166,16 @@ func runIdentityUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, a
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return renderMutationResult(rt, action, res, jsonOut)
+		return assetfmt.RenderMutationResult(rt, action, res, jsonOut)
 	})
 }
 
 func parseIdentityUpsertFlags(args []string) (identityUpsertFlags, error) {
 	f := identityUpsertFlags{authKind: "agent"}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseIdentityToken(cur, &f); err != nil {
-			return f, err
-		}
-		if f.common.ShowHelp {
-			return f, nil
-		}
-	}
-	return f, nil
-}
-
-func parseIdentityToken(cur *clikit.FlagCursor, f *identityUpsertFlags) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		f.common.ShowHelp = true
-		return nil
-	}
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	if name == "gc-old-secrets" {
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.gcOld = v
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyIdentityFlagValue(name, val, tok, f)
+	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "gc-old-secrets", &f.gcOld, func(name, val, rawTok string) error {
+		return applyIdentityFlagValue(name, val, rawTok, &f)
+	})
+	return f, err
 }
 
 func applyIdentityFlagValue(name, val, rawTok string, f *identityUpsertFlags) error {
@@ -283,7 +201,7 @@ func applyIdentityFlagValue(name, val, rawTok string, f *identityUpsertFlags) er
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
-		return parseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV(val, &f.tags)
 	case "expected-revision":
 		f.expRevRaw = val
 	default:
@@ -305,7 +223,7 @@ func buildIdentityMutationReq(f identityUpsertFlags) (engine.IdentityMutationReq
 	if err != nil {
 		return engine.IdentityMutationRequest{}, err
 	}
-	expRev, err := parseOptionalRevision(f.expRevRaw)
+	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
 		return engine.IdentityMutationRequest{}, err
 	}
@@ -342,51 +260,17 @@ func buildAuthMethod(f identityUpsertFlags) (inventory.AuthMethod, error) {
 }
 
 func buildPrivateKeyAuth(f identityUpsertFlags) (inventory.AuthMethod, error) {
-	if len(f.keyPaths) == 0 {
-		return nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIMissingRequiredFlag, i18n.Str("cmd", "private_key"), i18n.Str("flag", "--key-path"))
-	}
-	var keys []inventory.KeyPathSpec
-	for _, raw := range f.keyPaths {
-		k, err := inventory.ParseKeyPathSpec(raw)
-		if err != nil {
-			return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--key-path"), i18n.BoundStr("value", raw))
-		}
-		keys = append(keys, k)
-	}
-	neKeys, err := algebraic.NonEmptyFromSlice(keys)
+	neKeys, err := assetfmt.ParseKeyPaths(f.keyPaths)
 	if err != nil {
-		return nil, domi18n.WrapSentinel(clikit.ErrUsage, err)
+		return nil, err
 	}
-	var certs []inventory.CertPathSpec
-	for _, raw := range f.certPaths {
-		c, err := inventory.ParseCertPathSpec(raw)
-		if err != nil {
-			return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--cert-path"), i18n.BoundStr("value", raw))
-		}
-		certs = append(certs, c)
+	certs, err := assetfmt.ParseCertPaths(f.certPaths)
+	if err != nil {
+		return nil, err
 	}
-	pbOpt, err := buildPassphraseBinding(f.passphrase, f.keyFP)
+	pbOpt, err := assetfmt.BuildPassphraseBinding(f.passphrase, f.keyFP)
 	if err != nil {
 		return nil, err
 	}
 	return inventory.NewAuthPrivateKey(neKeys, pbOpt, certs)
-}
-
-func buildPassphraseBinding(passphraseRaw, keyFPRaw string) (algebraic.Option[inventory.KeyPassphraseBinding], error) {
-	if strings.TrimSpace(passphraseRaw) == "" && strings.TrimSpace(keyFPRaw) == "" {
-		return algebraic.None[inventory.KeyPassphraseBinding](), nil
-	}
-	ref, err := secret.ParseRef(passphraseRaw)
-	if err != nil {
-		return algebraic.None[inventory.KeyPassphraseBinding](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--passphrase-ref"), i18n.BoundStr("value", passphraseRaw))
-	}
-	fp, err := inventory.ParseKeyFingerprint(keyFPRaw)
-	if err != nil {
-		return algebraic.None[inventory.KeyPassphraseBinding](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--key-fingerprint"), i18n.BoundStr("value", keyFPRaw))
-	}
-	pb, err := inventory.NewKeyPassphraseBinding(ref, fp)
-	if err != nil {
-		return algebraic.None[inventory.KeyPassphraseBinding](), domi18n.WrapSentinel(clikit.ErrUsage, err)
-	}
-	return algebraic.Some(pb), nil
 }

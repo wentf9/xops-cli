@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -42,52 +43,21 @@ func runVaultEnrollPassword(ctx context.Context, rt *clikit.Runtime, args []stri
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireVaultClient(runner)
+		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		res, err := client.ExecuteVaultSagaInteractive(ctx, req)
-		return renderSagaResult(rt, "enroll_password", res, err, jsonOut)
+		return assetfmt.RenderSagaResult(rt, "enroll_password", res, err, jsonOut)
 	})
 }
 
 func parseEnrollPasswordFlags(args []string) (enrollPasswordFlags, error) {
 	var f enrollPasswordFlags
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseEnrollPasswordToken(cur, &f); err != nil {
-			return f, err
-		}
-		if f.common.ShowHelp {
-			return f, nil
-		}
-	}
-	return f, nil
-}
-
-func parseEnrollPasswordToken(cur *clikit.FlagCursor, f *enrollPasswordFlags) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		f.common.ShowHelp = true
-		return nil
-	}
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	if name == "replace" {
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.replace = v
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyEnrollPasswordFlag(name, val, tok, f)
+	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "replace", &f.replace, func(name, val, rawTok string) error {
+		return applyEnrollPasswordFlag(name, val, rawTok, &f)
+	})
+	return f, err
 }
 
 func applyEnrollPasswordFlag(name, val, rawTok string, f *enrollPasswordFlags) error {
@@ -103,7 +73,7 @@ func applyEnrollPasswordFlag(name, val, rawTok string, f *enrollPasswordFlags) e
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
-		return parseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV(val, &f.tags)
 	case "expected-revision":
 		f.expRevRaw = val
 	default:
@@ -121,15 +91,15 @@ func buildEnrollPasswordSagaReq(f enrollPasswordFlags) (engine.InteractiveVaultS
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--user"), i18n.BoundStr("value", f.userRaw))
 	}
-	newRef, store, err := parseTargetRefOrStore(f.refRaw, f.store)
+	newRef, store, err := assetfmt.ParseTargetRefOrStore(f.refRaw, f.store)
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
-	expRev, err := parseOptionalRevision(f.expRevRaw)
+	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
-	prompt, err := newVaultSecretPrompt(i18n.KeyInteractVaultEnrollPassTitle, i18n.KeyInteractVaultEnrollPassPrompt, id.String())
+	prompt, err := assetfmt.NewVaultSecretPrompt(i18n.KeyInteractVaultEnrollPassTitle, i18n.KeyInteractVaultEnrollPassPrompt, id.String())
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
@@ -214,59 +184,33 @@ func runVaultSetNodePrivilege(ctx context.Context, rt *clikit.Runtime, args []st
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := requireVaultClient(runner)
+		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		res, err := client.ExecuteVaultSagaInteractive(ctx, req)
-		return renderSagaResult(rt, "set_node_privilege", res, err, jsonOut)
+		return assetfmt.RenderSagaResult(rt, "set_node_privilege", res, err, jsonOut)
 	})
 }
 
 func parseSetNodePrivFlags(args []string) (setNodePrivFlags, error) {
 	var f setNodePrivFlags
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseSetNodePrivToken(cur, &f); err != nil {
-			return f, err
+	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
+		switch name {
+		case "node", "node-id":
+			f.nodeRaw = val
+		case "ref":
+			f.refRaw = val
+		case "store":
+			f.store = val
+		case "expected-revision":
+			f.expRevRaw = val
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
 		}
-		if f.common.ShowHelp {
-			return f, nil
-		}
-	}
-	return f, nil
-}
-
-func parseSetNodePrivToken(cur *clikit.FlagCursor, f *setNodePrivFlags) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		f.common.ShowHelp = true
 		return nil
-	}
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	switch name {
-	case "node", "node-id":
-		f.nodeRaw = val
-	case "ref":
-		f.refRaw = val
-	case "store":
-		f.store = val
-	case "expected-revision":
-		f.expRevRaw = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	return nil
+	})
+	return f, err
 }
 
 func buildSetNodePrivSagaReq(f setNodePrivFlags) (engine.InteractiveVaultSagaRequest, error) {
@@ -274,15 +218,15 @@ func buildSetNodePrivSagaReq(f setNodePrivFlags) (engine.InteractiveVaultSagaReq
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--node"), i18n.BoundStr("value", f.nodeRaw))
 	}
-	newRef, store, err := parseTargetRefOrStore(f.refRaw, f.store)
+	newRef, store, err := assetfmt.ParseTargetRefOrStore(f.refRaw, f.store)
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
-	expRev, err := parseOptionalRevision(f.expRevRaw)
+	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
-	prompt, err := newVaultSecretPrompt(i18n.KeyInteractVaultNodePrivTitle, i18n.KeyInteractVaultNodePrivPrompt, nodeID.String())
+	prompt, err := assetfmt.NewVaultSecretPrompt(i18n.KeyInteractVaultNodePrivTitle, i18n.KeyInteractVaultNodePrivPrompt, nodeID.String())
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
 	}
