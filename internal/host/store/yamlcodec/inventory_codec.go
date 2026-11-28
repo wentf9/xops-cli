@@ -13,13 +13,14 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// HostDTO、LaunchProfileDTO、NodeOriginDTO 与 NodeDTO 定义 YAML vNext 资产图实体（主机、执行环境、节点来源与节点）的强判别式 DTO。
+// HostDTO、LaunchProfileDTO、PrivilegePolicyDTO、NodeOriginDTO 与 NodeDTO
+// 定义 YAML vNext 资产图实体（主机、执行环境、持久化提权策略、节点来源与节点）的强判别式 DTO。
 type (
 	//xops:dto
 	HostDTO struct {
 		Address     string   `yaml:"address"`
 		Port        *uint16  `yaml:"port,omitempty"`
-		Alias       string   `yaml:"alias,omitempty"`
+		Aliases     []string `yaml:"aliases,omitempty"`
 		Description string   `yaml:"description,omitempty"`
 		Tags        []string `yaml:"tags,omitempty"`
 	}
@@ -28,6 +29,12 @@ type (
 		LaunchDialect string `yaml:"launch_dialect,omitempty"`
 		Interpreter   string `yaml:"interpreter"`
 		Login         string `yaml:"login"`
+	}
+	//xops:dto
+	PrivilegePolicyDTO struct {
+		Method         string `yaml:"method"`
+		NonInteractive bool   `yaml:"non_interactive,omitempty"`
+		PromptPattern  string `yaml:"prompt_pattern,omitempty"`
 	}
 	//xops:dto
 	NodeOriginDTO struct {
@@ -39,16 +46,17 @@ type (
 	}
 	//xops:dto
 	NodeDTO struct {
-		Host                 string            `yaml:"host"`
-		Identity             string            `yaml:"identity"`
-		Aliases              []string          `yaml:"aliases,omitempty"`
-		Tags                 []string          `yaml:"tags,omitempty"`
-		Proxy                *ProxyRouteDTO    `yaml:"proxy,omitempty"`
-		Execution            *LaunchProfileDTO `yaml:"execution,omitempty"`
-		Options              *OptionLayerDTO   `yaml:"options,omitempty"`
-		PrivilegePasswordRef *SecretRefDTO     `yaml:"privilege_password_ref,omitempty"`
-		Origin               *NodeOriginDTO    `yaml:"origin,omitempty"`
-		Description          string            `yaml:"description,omitempty"`
+		Host                 string              `yaml:"host"`
+		Identity             string              `yaml:"identity"`
+		Aliases              []string            `yaml:"aliases,omitempty"`
+		Tags                 []string            `yaml:"tags,omitempty"`
+		Proxy                *ProxyRouteDTO      `yaml:"proxy,omitempty"`
+		Execution            *LaunchProfileDTO   `yaml:"execution,omitempty"`
+		Options              *OptionLayerDTO     `yaml:"options,omitempty"`
+		Privilege            *PrivilegePolicyDTO `yaml:"privilege,omitempty"`
+		PrivilegePasswordRef *SecretRefDTO       `yaml:"privilege_password_ref,omitempty"`
+		Origin               *NodeOriginDTO      `yaml:"origin,omitempty"`
+		Description          string              `yaml:"description,omitempty"`
 	}
 )
 
@@ -88,7 +96,7 @@ func encodeHostDTO(h inventory.Host) HostDTO {
 	ep := h.Endpoint()
 	return HostDTO{
 		Address: ep.Host().String(), Port: ptrOf(ep.Port()),
-		Alias: optStr(h.Alias()), Description: h.Description(), Tags: toStrings(h.Tags()),
+		Aliases: toStrings(h.Aliases()), Description: h.Description(), Tags: toStrings(h.Tags()),
 	}
 }
 
@@ -112,7 +120,7 @@ func decodeHostDTO(rawID string, dto HostDTO) (z inventory.Host, err error) {
 	if err != nil {
 		return z, err
 	}
-	aliasOpt, err := parseOptional(dto.Alias, inventory.ParseAlias)
+	aliases, err := mapSliceErr(dto.Aliases, inventory.ParseAlias)
 	if err != nil {
 		return z, err
 	}
@@ -120,7 +128,7 @@ func decodeHostDTO(rawID string, dto HostDTO) (z inventory.Host, err error) {
 	if err != nil {
 		return z, err
 	}
-	return inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep, Alias: aliasOpt, Description: dto.Description, Tags: tags})
+	return inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep, Aliases: aliases, Description: dto.Description, Tags: tags})
 }
 
 func encodeNodeDTO(n inventory.Node) (NodeDTO, error) {
@@ -139,8 +147,9 @@ func encodeNodeDTO(n inventory.Node) (NodeDTO, error) {
 	dto := NodeDTO{
 		Host: n.HostRef().String(), Identity: n.IdentityRef().String(),
 		Aliases: toStrings(n.Aliases()), Tags: toStrings(n.Tags()),
-		Proxy: proxyDTO, Execution: encodeLaunchProfileDTO(n.Execution()),
-		Options: optDTO, Origin: originDTO, Description: n.Description(),
+		Proxy: proxyDTO, Execution: EncodeLaunchProfileDTO(n.Execution()),
+		Options: optDTO, Privilege: EncodePrivilegePolicyDTO(n.Privilege()),
+		Origin: originDTO, Description: n.Description(),
 	}
 	if ref, ok := n.PrivilegePasswordRef().Get(); ok {
 		dto.PrivilegePasswordRef = encodeSecretRefDTO(ref)
@@ -177,11 +186,15 @@ func buildDecodedNode(nid inventory.NodeID, hid inventory.HostID, iid inventory.
 	if err != nil {
 		return z, err
 	}
-	execOpt, err := decodeLaunchProfileDTO(dto.Execution)
+	execOpt, err := DecodeLaunchProfileDTO(dto.Execution)
 	if err != nil {
 		return z, err
 	}
 	opts, err := DecodeOptionLayerDTO(dto.Options)
+	if err != nil {
+		return z, err
+	}
+	privPolOpt, err := DecodePrivilegePolicyDTO(dto.Privilege)
 	if err != nil {
 		return z, err
 	}
@@ -195,12 +208,13 @@ func buildDecodedNode(nid inventory.NodeID, hid inventory.HostID, iid inventory.
 	}
 	return inventory.NewNode(inventory.NodeSpec{
 		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: aliases, Tags: tags,
-		Proxy: proxy, Execution: execOpt, Options: opts, PrivilegePasswordRef: privOpt,
+		Proxy: proxy, Execution: execOpt, Options: opts, Privilege: privPolOpt, PrivilegePasswordRef: privOpt,
 		Origin: origin, Description: dto.Description,
 	})
 }
 
-func encodeLaunchProfileDTO(opt algebraic.Option[execution.LaunchProfile]) *LaunchProfileDTO {
+// EncodeLaunchProfileDTO 将可选不可变 execution.LaunchProfile 无损编码为 YAML DTO（None 返回 nil）。
+func EncodeLaunchProfileDTO(opt algebraic.Option[execution.LaunchProfile]) *LaunchProfileDTO {
 	lp, ok := opt.Get()
 	if !ok {
 		return nil
@@ -212,7 +226,8 @@ func encodeLaunchProfileDTO(opt algebraic.Option[execution.LaunchProfile]) *Laun
 	}
 }
 
-func decodeLaunchProfileDTO(dto *LaunchProfileDTO) (algebraic.Option[execution.LaunchProfile], error) {
+// DecodeLaunchProfileDTO 严格解码并校验 YAML LaunchProfileDTO（支持 posix/fish/csh/tcsh/powershell/pwsh/cmd/raw）。
+func DecodeLaunchProfileDTO(dto *LaunchProfileDTO) (algebraic.Option[execution.LaunchProfile], error) {
 	if dto == nil {
 		return algebraic.None[execution.LaunchProfile](), nil
 	}
@@ -233,6 +248,44 @@ func decodeLaunchProfileDTO(dto *LaunchProfileDTO) (algebraic.Option[execution.L
 		return algebraic.None[execution.LaunchProfile](), err
 	}
 	return algebraic.Some(lp), nil
+}
+
+// EncodePrivilegePolicyDTO 将可选不可变 inventory.PrivilegePolicy 无损编码为 YAML DTO（None 返回 nil）。
+func EncodePrivilegePolicyDTO(opt algebraic.Option[inventory.PrivilegePolicy]) *PrivilegePolicyDTO {
+	p, ok := opt.Get()
+	if !ok {
+		return nil
+	}
+	return &PrivilegePolicyDTO{
+		Method:         p.Method().String(),
+		NonInteractive: p.NonInteractive(),
+		PromptPattern:  p.PromptPattern().OrElse(""),
+	}
+}
+
+// DecodePrivilegePolicyDTO 严格解码并透传 inventory.NewPrivilegePolicy 校验持久化提权策略
+// （仅 su/doas 允许配置 prompt_pattern，sudo/none/auto 配置 prompt_pattern 严格失败关闭）。
+func DecodePrivilegePolicyDTO(dto *PrivilegePolicyDTO) (algebraic.Option[inventory.PrivilegePolicy], error) {
+	if dto == nil {
+		return algebraic.None[inventory.PrivilegePolicy](), nil
+	}
+	method, err := inventory.ParsePrivilegePolicyKind(dto.Method)
+	if err != nil {
+		return algebraic.None[inventory.PrivilegePolicy](), err
+	}
+	var promptOpt algebraic.Option[string]
+	if dto.PromptPattern != "" {
+		promptOpt = algebraic.Some(dto.PromptPattern)
+	}
+	pol, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method:         method,
+		NonInteractive: dto.NonInteractive,
+		PromptPattern:  promptOpt,
+	})
+	if err != nil {
+		return algebraic.None[inventory.PrivilegePolicy](), err
+	}
+	return algebraic.Some(pol), nil
 }
 
 func encodeNodeOriginDTO(origin inventory.NodeOrigin) (*NodeOriginDTO, error) {

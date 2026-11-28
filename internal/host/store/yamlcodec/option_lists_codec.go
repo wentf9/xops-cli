@@ -3,12 +3,13 @@ package yamlcodec
 import (
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// AlgoPolicyDTO、PathListDTO、KnownHostsListDTO 与 EnvFilterDTO
-// 为 YAML vNext version: 2 持久化 OpenSSH 算法列表、路径列表、已知主机列表与环境变量过滤策略的强判别式 DTO。
+// AlgoPolicyDTO、PathListDTO、KnownHostsListDTO、EnvFilterDTO 与 EnvAssignmentDTO
+// 为 YAML vNext version: 2 持久化 OpenSSH 算法列表、路径列表、已知主机列表与环境变量策略的强判别式 DTO。
 type (
 	//xops:dto
 	AlgoPolicyDTO struct {
@@ -30,6 +31,11 @@ type (
 	EnvFilterDTO struct {
 		Clear []string `yaml:"clear,omitempty"`
 		Added []string `yaml:"added,omitempty"`
+	}
+	//xops:dto
+	EnvAssignmentDTO struct {
+		Name  string `yaml:"name"`
+		Value string `yaml:"value"`
 	}
 )
 
@@ -176,4 +182,44 @@ func decodeEnvFilterDTO(dto *EnvFilterDTO) (option.EnvFilter, error) {
 		tokens = append(tokens, a)
 	}
 	return option.ParseEnvFilterTokens(tokens)
+}
+
+func encodePreferredAuthsDTO(opt algebraic.Option[option.PreferredAuthList]) []string {
+	pa, ok := opt.Get()
+	if !ok {
+		return nil
+	}
+	return pa.Methods()
+}
+
+func encodeEnvSetDTO(es option.EnvSet) []EnvAssignmentDTO {
+	if es.IsUnset() {
+		return nil
+	}
+	items := es.Items()
+	out := make([]EnvAssignmentDTO, len(items))
+	for i, it := range items {
+		out[i] = EnvAssignmentDTO{Name: it.Name(), Value: it.Value()}
+	}
+	return out
+}
+
+func decodeEnvSetDTO(in []EnvAssignmentDTO) (option.EnvSet, error) {
+	if len(in) == 0 {
+		return option.UnsetEnvSet(), nil
+	}
+	seen := make(map[string]bool, len(in))
+	items := make([]option.EnvAssignment, 0, len(in))
+	for _, entry := range in {
+		if seen[entry.Name] {
+			return option.UnsetEnvSet(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLDuplicateField, i18n.Str("section", "options.set_env"), i18n.BoundStr("field", entry.Name))
+		}
+		a, err := option.NewEnvAssignment(entry.Name, entry.Value)
+		if err != nil {
+			return option.UnsetEnvSet(), err
+		}
+		seen[entry.Name] = true
+		items = append(items, a)
+	}
+	return option.NewEnvSet(items...)
 }

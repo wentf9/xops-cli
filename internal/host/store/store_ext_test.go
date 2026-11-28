@@ -149,16 +149,16 @@ inventory: {}
 
 func buildRichInventoryGraph(t *testing.T) inventory.Graph {
 	t.Helper()
-	h1 := mustRichHost(t, "bastion-host", "198.51.100.1", 22, "bh1", "bastion", []string{"edge", "prod"})
-	h2 := mustRichHost(t, "app-host", "2001:db8::10", 2222, "", "app server", []string{"app"})
-	h3 := mustRichHost(t, "win-host", "app.corp.example", 2200, "wh1", "", nil)
+	h1 := mustRichHost(t, "bastion-host", "198.51.100.1", 22, []string{"bh1", "bh-primary"}, "bastion", []string{"edge", "prod"})
+	h2 := mustRichHost(t, "app-host", "2001:db8::10", 2222, nil, "app server", []string{"app"})
+	h3 := mustRichHost(t, "win-host", "app.corp.example", 2200, []string{"wh1"}, "", nil)
 
-	id1, id2, id3, id4, id5 := buildRichIdentities(t)
-	nodes := buildRichNodes(t, h1.ID(), h2.ID(), h3.ID(), id1.ID(), id2.ID(), id3.ID(), id4.ID(), id5.ID())
+	id1, id2, id3, id4, id5, id6 := buildRichIdentities(t)
+	nodes := buildRichNodes(t, h1.ID(), h2.ID(), h3.ID(), id1.ID(), id2.ID(), id3.ID(), id4.ID(), id5.ID(), id6.ID())
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts:       []inventory.Host{h1, h2, h3},
-		Identities:  []inventory.Identity{id1, id2, id3, id4, id5},
+		Identities:  []inventory.Identity{id1, id2, id3, id4, id5, id6},
 		Nodes:       nodes,
 		KnownStores: []string{"local-offline", "os-kc"},
 	})
@@ -168,19 +168,19 @@ func buildRichInventoryGraph(t *testing.T) inventory.Graph {
 	return g
 }
 
-func mustRichHost(t *testing.T, idRaw, addr string, port uint16, aliasRaw, desc string, tagStrs []string) inventory.Host {
+func mustRichHost(t *testing.T, idRaw, addr string, port uint16, aliasStrs []string, desc string, tagStrs []string) inventory.Host {
 	t.Helper()
 	hid, err := inventory.ParseHostID(idRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var aliasOpt algebraic.Option[inventory.Alias]
-	if aliasRaw != "" {
-		a, aErr := inventory.ParseAlias(aliasRaw)
+	var aliases []inventory.Alias
+	for _, s := range aliasStrs {
+		a, aErr := inventory.ParseAlias(s)
 		if aErr != nil {
 			t.Fatal(aErr)
 		}
-		aliasOpt = algebraic.Some(a)
+		aliases = append(aliases, a)
 	}
 	var tags []inventory.Tag
 	for _, s := range tagStrs {
@@ -191,7 +191,7 @@ func mustRichHost(t *testing.T, idRaw, addr string, port uint16, aliasRaw, desc 
 		tags = append(tags, tg)
 	}
 	h, err := inventory.NewHost(inventory.HostSpec{
-		ID: hid, Endpoint: tck.MustEndpoint(t, addr, port), Alias: aliasOpt, Description: desc, Tags: tags,
+		ID: hid, Endpoint: tck.MustEndpoint(t, addr, port), Aliases: aliases, Description: desc, Tags: tags,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -199,13 +199,14 @@ func mustRichHost(t *testing.T, idRaw, addr string, port uint16, aliasRaw, desc 
 	return h
 }
 
-func buildRichIdentities(t *testing.T) (inventory.Identity, inventory.Identity, inventory.Identity, inventory.Identity, inventory.Identity) {
+func buildRichIdentities(t *testing.T) (inventory.Identity, inventory.Identity, inventory.Identity, inventory.Identity, inventory.Identity, inventory.Identity) {
 	t.Helper()
 	uOps, _ := option.ParseUsername("deploy")
 	authPwd, err := inventory.NewAuthPassword(tck.MustRef(t, "local-offline", "pwd-1"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	authPwdPrompt := inventory.NewAuthPasswordPrompt()
 	kp1, _ := inventory.ParseKeyPathSpec("~/.ssh/id_ed25519")
 	kp2, _ := inventory.ParseKeyPathSpec("~/.ssh/id_rsa")
 	cp1, _ := inventory.ParseCertPathSpec("~/.ssh/id_ed25519-cert.pub")
@@ -233,7 +234,8 @@ func buildRichIdentities(t *testing.T) (inventory.Identity, inventory.Identity, 
 		mustIdentity(t, "id-key", uOps, authKey),
 		mustIdentity(t, "id-agent", uOps, authAgent),
 		mustIdentity(t, "id-ki", uOps, authKI),
-		mustIdentity(t, "id-comp", uOps, authComp)
+		mustIdentity(t, "id-comp", uOps, authComp),
+		mustIdentity(t, "id-pwd-prompt", uOps, authPwdPrompt)
 }
 
 func buildRichKeyboardInteractive(t *testing.T) *inventory.AuthKeyboardInteractive {
@@ -272,13 +274,14 @@ func mustIdentity(t *testing.T, idRaw string, u option.Username, auth inventory.
 	return id
 }
 
-func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id4, id5 inventory.IdentityID) []inventory.Node {
+func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id4, id5, id6 inventory.IdentityID) []inventory.Node {
 	t.Helper()
 	nidBastion, _ := inventory.ParseNodeID("bastion-01")
 	nidApp, _ := inventory.ParseNodeID("app-01")
 	nidCmd, _ := inventory.ParseNodeID("cmd-01")
 	nidOff, _ := inventory.ParseNodeID("off-01")
 	nidAdHoc, _ := inventory.ParseNodeID("adhoc-01")
+	nidBSD, _ := inventory.ParseNodeID("bsd-01")
 
 	lpPOSIX, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeDisabled)
 	if err != nil {
@@ -286,6 +289,30 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 	}
 	lpPwsh, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
 		Dialect: algebraic.Some(execution.DialectPowerShell), Interpreter: execution.InterpreterPwsh, Login: execution.LoginModeInherit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lpFish, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect: algebraic.Some(execution.DialectFish), Interpreter: execution.InterpreterFish, Login: execution.LoginModeLogin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lpTcsh, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect: algebraic.Some(execution.DialectCsh), Interpreter: execution.InterpreterTcsh, Login: execution.LoginModeDisabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	privSudo, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method: inventory.PrivilegePolicySudo, NonInteractive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	privSu, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method: inventory.PrivilegePolicySu, PromptPattern: algebraic.Some("(?i)password:"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -306,6 +333,7 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 	n1 := mustNode(t, inventory.NodeSpec{
 		ID: nidBastion, HostRef: h1, IdentityRef: id1, Aliases: []inventory.Alias{a1}, Tags: []inventory.Tag{tg1},
 		Proxy: option.NewProxyUnset(), Execution: algebraic.Some(lpPOSIX), Options: option.UnsetOptionLayer(),
+		Privilege:            algebraic.Some(privSudo),
 		PrivilegePasswordRef: algebraic.Some(tck.MustRef(t, "local-offline", "sudo-1")),
 		Origin:               inventory.NewOriginManaged(), Description: "jump host",
 	})
@@ -314,7 +342,8 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 		Execution: algebraic.Some(lpPwsh), Options: fullOpts, Origin: origVirt,
 	})
 	n3 := mustNode(t, inventory.NodeSpec{
-		ID: nidCmd, HostRef: h3, IdentityRef: id3, Proxy: pc, Options: option.UnsetOptionLayer(), Origin: origDer,
+		ID: nidCmd, HostRef: h3, IdentityRef: id3, Proxy: pc,
+		Execution: algebraic.Some(lpFish), Options: option.UnsetOptionLayer(), Origin: origDer,
 	})
 	n4 := mustNode(t, inventory.NodeSpec{
 		ID: nidOff, HostRef: h3, IdentityRef: id4, Proxy: option.NewProxyJumpDisabled(),
@@ -324,7 +353,12 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 		ID: nidAdHoc, HostRef: h1, IdentityRef: id5, Proxy: option.NewProxyDisabled(),
 		Options: option.UnsetOptionLayer(), Origin: origAdHoc,
 	})
-	return []inventory.Node{n1, n2, n3, n4, n5}
+	n6 := mustNode(t, inventory.NodeSpec{
+		ID: nidBSD, HostRef: h2, IdentityRef: id6, Proxy: option.NewProxyUnset(),
+		Execution: algebraic.Some(lpTcsh), Options: option.UnsetOptionLayer(),
+		Privilege: algebraic.Some(privSu), Origin: inventory.NewOriginManaged(),
+	})
+	return []inventory.Node{n1, n2, n3, n4, n5, n6}
 }
 
 func buildFullOptionLayer(t *testing.T) option.OptionLayer {
@@ -336,9 +370,11 @@ func buildFullOptionLayer(t *testing.T) option.OptionLayer {
 		"ControlMaster autoask",
 		"ControlPath ~/.xops/cm-%C",
 		"ControlPersist 10m",
+		"AddressFamily inet6",
 		"ConnectTimeout 15",
 		"ServerAliveInterval 30",
 		"ServerAliveCountMax 4",
+		"TCPKeepAlive no",
 		"Ciphers +aes256-ctr",
 		"MACs -*sha1*",
 		"KexAlgorithms ^curve25519-sha256",
@@ -346,13 +382,40 @@ func buildFullOptionLayer(t *testing.T) option.OptionLayer {
 		"IdentityFile ~/.ssh/id_a",
 		"IdentityFile none",
 		"CertificateFile ~/.ssh/cert_a",
+		"IdentityAgent ~/.ssh/agent.sock",
+		"PubkeyAuthentication no",
+		"PasswordAuthentication no",
+		"KbdInteractiveAuthentication no",
 		"IdentitiesOnly yes",
+		"PreferredAuthentications publickey,keyboard-interactive,password",
 		"BatchMode yes",
 		"StrictHostKeyChecking accept-new",
 		"UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2",
+		"GlobalKnownHostsFile /etc/ssh/gkh1 /etc/ssh/gkh2",
+		"HashKnownHosts yes",
+		"VerifyHostKeyDNS ask",
 		"ForwardAgent yes",
+		"LocalForward 8080 127.0.0.1:80",
+		`LocalForward "/tmp/my local.sock" /var/run/app.sock`,
+		"RemoteForward 9000 127.0.0.1:9000",
+		"RemoteForward 127.0.0.1:1080",
+		"DynamicForward *:1080",
+		"GatewayPorts clientspecified",
+		"ExitOnForwardFailure yes",
+		"ClearAllForwardings no",
+		"StreamLocalBindUnlink yes",
+		"StreamLocalBindMask 0077",
+		"Tunnel point-to-point",
+		"TunnelDevice 1:2",
+		"RequestTTY force",
 		"SendEnv LANG LC_* FOO",
 		"SendEnv -LC_TIME -FOO BAR",
+		`SetEnv Z_LAST=9 A_FIRST="hello world"`,
+		"RemoteCommand tmux attach -t %h",
+		"EscapeChar ^a",
+		"SessionType subsystem",
+		"StdinNull yes",
+		"ForkAfterAuthentication yes",
 		"PermitLocalCommand yes",
 		"LocalCommand echo ok-%h",
 	)

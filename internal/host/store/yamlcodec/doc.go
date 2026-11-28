@@ -13,6 +13,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -123,4 +125,31 @@ func fieldMask(flags ...bool) uint8 {
 		}
 	}
 	return m
+}
+
+func hasForbiddenControl(raw string) bool {
+	if !utf8.ValidString(raw) {
+		return true
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidEnvVarName(raw string) bool {
+	if len(raw) == 0 || len(raw) > 128 {
+		return false
+	}
+	for i := range len(raw) {
+		c := raw[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if (i == 0 && !isAlpha) || (i > 0 && !isAlpha && !isDigit) {
+			return false
+		}
+	}
+	return true
 }

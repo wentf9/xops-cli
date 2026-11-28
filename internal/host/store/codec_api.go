@@ -3,6 +3,8 @@ package store
 import (
 	"errors"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
@@ -19,10 +21,13 @@ type (
 	PolicyConfigDTO    = yamlcodec.PolicyConfigDTO
 	NodeOverrideDTO    = yamlcodec.NodeOverrideDTO
 	GuardrailConfigDTO = yamlcodec.GuardrailConfigDTO
+	MCPConfigDTO       = yamlcodec.MCPConfigDTO
+	MCPAuthDTO         = yamlcodec.MCPAuthDTO
 	InventoryConfigDTO = yamlcodec.InventoryConfigDTO
 	SecretRefDTO       = yamlcodec.SecretRefDTO
 	HostDTO            = yamlcodec.HostDTO
 	LaunchProfileDTO   = yamlcodec.LaunchProfileDTO
+	PrivilegePolicyDTO = yamlcodec.PrivilegePolicyDTO
 	NodeOriginDTO      = yamlcodec.NodeOriginDTO
 	NodeDTO            = yamlcodec.NodeDTO
 	IdentityDTO        = yamlcodec.IdentityDTO
@@ -34,6 +39,7 @@ type (
 	PathListDTO        = yamlcodec.PathListDTO
 	KnownHostsListDTO  = yamlcodec.KnownHostsListDTO
 	EnvFilterDTO       = yamlcodec.EnvFilterDTO
+	EnvAssignmentDTO   = yamlcodec.EnvAssignmentDTO
 	OptionLayerDTO     = yamlcodec.OptionLayerDTO
 )
 
@@ -78,4 +84,24 @@ func DecodeNodeOverridesDTO(entries map[string]NodeOverrideDTO) (security.NodeOv
 // EncodeNodeOverridesDTO 将不可变 security.NodeOverrides 无损编码为 YAML DTO 映射。
 func EncodeNodeOverridesDTO(ov security.NodeOverrides) (map[string]NodeOverrideDTO, error) {
 	return yamlcodec.EncodeNodeOverridesDTO(ov)
+}
+
+// DecodeLaunchProfileDTO 将 YAML LaunchProfileDTO 解码为可选不可变 execution.LaunchProfile（供顶层 execution 装配）。
+func DecodeLaunchProfileDTO(dto *LaunchProfileDTO) (algebraic.Option[execution.LaunchProfile], error) {
+	return yamlcodec.DecodeLaunchProfileDTO(dto)
+}
+
+// EncodeLaunchProfileDTO 将可选不可变 execution.LaunchProfile 无损编码为 YAML DTO。
+func EncodeLaunchProfileDTO(opt algebraic.Option[execution.LaunchProfile]) *LaunchProfileDTO {
+	return yamlcodec.EncodeLaunchProfileDTO(opt)
+}
+
+// DecodePrivilegePolicyDTO 将 YAML PrivilegePolicyDTO 解码为可选不可变 inventory.PrivilegePolicy。
+func DecodePrivilegePolicyDTO(dto *PrivilegePolicyDTO) (algebraic.Option[inventory.PrivilegePolicy], error) {
+	return yamlcodec.DecodePrivilegePolicyDTO(dto)
+}
+
+// EncodePrivilegePolicyDTO 将可选不可变 inventory.PrivilegePolicy 无损编码为 YAML DTO。
+func EncodePrivilegePolicyDTO(opt algebraic.Option[inventory.PrivilegePolicy]) *PrivilegePolicyDTO {
+	return yamlcodec.EncodePrivilegePolicyDTO(opt)
 }

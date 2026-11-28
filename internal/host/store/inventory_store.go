@@ -69,7 +69,34 @@ func (s *YAMLInventoryStore) Load(ctx context.Context) (ports.InventorySnapshot,
 	return snap, err
 }
 
-// LoadDocument 在旁路共享锁 <config>.lock 保护下加载完整 YAML vNext ConfigDocument（含 Vault/Policy/Options）
+// StatConfig 经 ScopedRootFS 以零副作用只读方式探测配置文件（默认 config.yaml）是否存在：
+//   - 根目录、父目录或目标配置文件不存在时返回 (false, nil)，绝不创建目录、文件或锁文件；
+//   - 目标配置文件为常规文件时返回 (true, nil)；
+//   - 遇到未初始化、上下文取消、符号链接、非常规对象或其他非 ErrNotFound 故障时如实失败关闭返回 (false, err)。
+func (s *YAMLInventoryStore) StatConfig(ctx context.Context) (bool, error) {
+	if err := checkCtxReady(ctx, s != nil && s.valid, "YAMLInventoryStore"); err != nil {
+		return false, err
+	}
+	var exists bool
+	err := s.fs.WithRoot(s.rootDir, func(root ports.RootHandle) error {
+		ancestorsOK, aErr := checkLstatAncestors(root, s.configDest)
+		if aErr != nil || !ancestorsOK {
+			return aErr
+		}
+		var fErr error
+		exists, fErr = checkLstatRegular(root, s.configDest)
+		return fErr
+	})
+	if errors.Is(err, ports.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+// LoadDocument 在旁路共享锁 <config>.lock 保护下加载完整 YAML vNext ConfigDocument（含 Vault/Policy/Options/Execution/MCP）
 // 及对应 ports.InventorySnapshot；若根目录或配置文件尚未创建，返回默认空 ConfigDocument{Version: SchemaVersionV2} 与空快照（零副作用）。
 func (s *YAMLInventoryStore) LoadDocument(ctx context.Context) (ConfigDocument, ports.InventorySnapshot, error) {
 	if err := checkCtxReady(ctx, s != nil && s.valid, "YAMLInventoryStore"); err != nil {
@@ -89,7 +116,7 @@ func (s *YAMLInventoryStore) LoadDocument(ctx context.Context) (ConfigDocument, 
 	return doc, snap, err
 }
 
-// CommitCAS 在旁路独占锁 <config>.lock 下比对期望 Revision，保留现有文档的 vault/policy/options 顶层段，
+// CommitCAS 在旁路独占锁 <config>.lock 下比对期望 Revision，完整保留现有文档的 vault/policy/options/execution/mcp 顶层段，
 // 递增修订号并以原子临时文件替换落盘；若落盘出现异常则精确返回 INV-F3 DurabilityOutcome。
 func (s *YAMLInventoryStore) CommitCAS(ctx context.Context, expected ports.Revision, next inventory.Graph) (ports.DurabilityOutcome, error) {
 	if err := checkCtxReady(ctx, s != nil && s.valid, "YAMLInventoryStore"); err != nil {
@@ -183,6 +210,8 @@ func (s *YAMLInventoryStore) commitLocked(root ports.RootHandle, expected ports.
 		Vault:     st.doc.Vault,
 		Policy:    st.doc.Policy,
 		Options:   st.doc.Options,
+		Execution: st.doc.Execution,
+		MCP:       st.doc.MCP,
 		Inventory: nextInvDTO,
 	}
 	encoded, err := EncodeConfigDocumentYAML(nextDoc)

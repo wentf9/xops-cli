@@ -19,6 +19,18 @@ vault:
     offline:
       kind: offline_aead
       path: ~/.xops/vault
+      unlock: passphrase          # passphrase（默认）| key_file
+      unlock_idle_ttl: 15m        # 空闲自动锁库 TTL（须为正时长）
+      prompt_timeout: 2m
+      unlock_timeout: 30s
+    offline_ci:
+      kind: offline_aead
+      path: ~/.xops/vault-ci
+      unlock: key_file            # 无头/自动化密钥文件解锁（HKDF-SHA-256）
+      key_file: ~/.xops/vault.key # 仅 unlock: key_file 时允许且必填
+      read_only: true             # 只读保护：阻断 PutAndVerify / Delete
+      non_interactive: true
+      unlock_idle_ttl: 5m
     os_keychain:
       kind: os_keychain
     corp_helper:
@@ -26,6 +38,7 @@ vault:
       command: /usr/local/bin/xops-secret-helper
       args: ["--env", "prod"]
       timeout: 15s
+      read_only: false
     # none:
     #   kind: none
 
@@ -36,7 +49,7 @@ policy:
   cli_default: direct_operator    # direct_operator | strict | strict_operator | strict_agent
   mcp_default: strict_agent
   guardrail:
-    approval_threshold: moderate  # safe | moderate | dangerous | critical
+    approval_threshold: moderate  # safe | moderate | dangerous
     no_elicit_fallback: challenge # deny | challenge
     audit_log: ~/.xops/audit.jsonl
     approval_ttl: 5m              # 有效范围 (0, 24h]
@@ -44,6 +57,10 @@ policy:
       - "/etc/**"
       - "/root/**"
       - "C:/Windows/**"
+    blocked_patterns:             # OS 无关 UTF-8 Glob 命令黑名单（全配置档命中即拒绝）
+      - "rm -rf /*"
+      - "*mkfs.*"
+      - "curl* | sh"
     node_overrides:
       "prod-*":
         approval_threshold: safe
@@ -51,20 +68,95 @@ policy:
       "staging-*": moderate           # 标量简写，等价于仅设置 approval_threshold
 
 # =============================================================================
-# options — Tier-3 XOps 全局 OpenSSH 选项层
+# execution — 顶层全局默认执行环境（6 级继承链 Global 槽位）
+# 优先级: CLI > Playbook step > Playbook settings > Node > Global > server
+# =============================================================================
+execution:
+  launch_dialect: posix           # posix | fish | csh | powershell | cmd | raw
+  interpreter: bash               # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+  login: disabled                 # disabled | login | inherit
+
+# =============================================================================
+# mcp — 持久化 MCP Server 运行与 HTTP Bearer Token 鉴权配置
+# 优先级: CLI flags > config.yaml mcp > 默认值
+# 严禁明文 token 字段；auth 仅允许 token_ref / token_file / token_env 严格三选一。
+# =============================================================================
+mcp:
+  transport: http                 # stdio | http
+  listen: 127.0.0.1:8080
+  # public_url: https://mcp.example.com
+  transfer_root: ~/.xops/transfers
+  artifact_root: ~/.xops/artifacts
+  allow_non_loopback: false
+  allowed_origins:
+    - "http://127.0.0.1:8080"
+  allowed_hosts:
+    - "127.0.0.1:8080"
+  header_timeout: 10s
+  shutdown_timeout: 5s
+  max_sessions: 64
+  max_tracked_handles: 256
+  max_auth_concurrency: 64
+  max_message_bytes: 4194304
+  http_chunk_size: 1048576
+  prune_superseded_journals: true
+  fail_on_corrupt_journal: false
+  auth:
+    token_ref:                    # 推荐：引用 Vault 条目（与 token_file / token_env 严格互斥）
+      store: offline
+      item: mcp-bearer-token
+    # token_file: ~/.xops/mcp.token   # 备选：句柄级 Owner-Only 权限校验文件（禁落 transfer_root/artifact_root 内）
+    # token_env: XOPS_MCP_TOKEN       # 备选：从进程环境变量读取
+
+# =============================================================================
+# options — Tier-3 XOps 全局 OpenSSH 选项层（支持完整 52 项 OpenSSH 选项）
 # 四层代数折叠优先级: CLI > 托管节点 > XOps 全局 > ~/.ssh/config
 # =============================================================================
 options:
+  address_family: any             # any | inet | inet6
   connect_timeout: 15s
   server_alive_interval: 30s
   server_alive_count_max: 3
+  tcp_keep_alive: true
   strict_host_key_checking: ask   # yes | ask | accept-new | no
+  hash_known_hosts: false
+  verify_host_key_dns: no         # no | yes | ask
+  pubkey_authentication: true
+  password_authentication: true
+  kbd_interactive_authentication: true
   identities_only: false
+  preferred_authentications:
+    - publickey
+    - keyboard-interactive
+    - password
   forward_agent: false
+  gateway_ports: no               # no | yes | clientspecified
+  exit_on_forward_failure: false
+  clear_all_forwardings: false
+  stream_local_bind_unlink: false
+  stream_local_bind_mask: "0177"
+  request_tty: auto               # no | yes | force | auto
+  escape_char: "~"
+  session_type: default           # default | none | subsystem
+  stdin_null: false
+  fork_after_authentication: false
+  set_env:
+    - name: XOPS_ENV
+      value: production
   control:
     master: auto                  # no | yes | auto | ask | autoask
     path: "~/.xops/mux-%C"
     persist: "10m"
+  # global_known_hosts_files:
+  #   state: set
+  #   items: ["/etc/ssh/ssh_known_hosts"]
+  # identity_agent: SSH_AUTH_SOCK # none | SSH_AUTH_SOCK | $ENV | /path/to/agent.sock
+  # local_forwards: ["127.0.0.1:8080 127.0.0.1:80"]
+  # remote_forwards: ["127.0.0.1:9000 127.0.0.1:9000"]
+  # dynamic_forwards: ["127.0.0.1:1080"]
+  # tunnel: no                    # no | point-to-point | ethernet | yes
+  # tunnel_device: "any:any"
+  # remote_command: "none"
 
 # =============================================================================
 # inventory — 结构化资产图（Host / Identity / Node 三实体解耦）
@@ -72,6 +164,7 @@ options:
 inventory:
   known_stores:
     - offline
+    - offline_ci
     - os_keychain
     - corp_helper
 
@@ -85,7 +178,7 @@ inventory:
     h-web1:
       address: 192.0.2.10
       port: 22
-      alias: web1-ip
+      aliases: [web1-ip, web1-primary]
       tags: [prod, web]
       description: "Production web 1"
 
@@ -102,7 +195,7 @@ inventory:
       auth:
         kind: agent
 
-    # 2. 私钥认证（若带口令，passphrase_ref 与 key_fingerprint 必须成对提供）
+    # 2. 私钥认证（若带口令，passphrase_ref 与 key_fingerprint 必须成对提供，INV-F1）
     id-key:
       user: deploy
       auth:
@@ -114,7 +207,7 @@ inventory:
           item: deploy-key-pass
         key_fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
 
-    # 3. 密码认证（仅引用 Vault 条目，零明文密码）
+    # 3. 密码认证（引用 Vault 条目，零明文密码）
     id-pass:
       user: app
       auth:
@@ -123,7 +216,13 @@ inventory:
           store: offline
           item: app-login-pass
 
-    # 4. 组合多因素认证（Agent + Keyboard-Interactive TOTP）
+    # 4. 交互式密码认证（省略 password_ref，仅在交互终端惰性触发口令输入）
+    id-pass-prompt:
+      user: operator
+      auth:
+        kind: password
+
+    # 5. 组合多因素认证（Agent + Keyboard-Interactive TOTP）
     id-mfa:
       user: ops
       auth:
@@ -155,9 +254,12 @@ inventory:
         kind: jump
         hops: [bastion]
       execution:
-        launch_dialect: posix     # posix | powershell | cmd | raw
-        interpreter: bash         # server | sh | bash | zsh | powershell | pwsh | cmd
+        launch_dialect: posix     # posix | fish | csh | powershell | cmd | raw
+        interpreter: bash         # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
         login: disabled           # disabled | login | inherit
+      privilege:
+        method: sudo              # none | sudo | su | doas | auto
+        non_interactive: false
       privilege_password_ref:
         store: offline
         item: web01-sudo
@@ -174,4 +276,8 @@ inventory:
         launch_dialect: posix
         interpreter: sh
         login: disabled
+      privilege:
+        method: su
+        non_interactive: false
+        prompt_pattern: "(?i)password:" # 仅 su / doas 允许配置自定义提示正则
       description: "Primary database node"

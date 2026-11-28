@@ -23,7 +23,9 @@ type (
 		Revision  uint64             `yaml:"revision,omitempty"`
 		Vault     *VaultConfigDTO    `yaml:"vault,omitempty"`
 		Policy    *PolicyConfigDTO   `yaml:"policy,omitempty"`
-		Options   *OptionLayerDTO    `yaml:"options,omitempty"` // Tier-3 XOpsGlobal OpenSSH 选项层
+		Options   *OptionLayerDTO    `yaml:"options,omitempty"`   // Tier-3 XOpsGlobal OpenSSH 选项层
+		Execution *LaunchProfileDTO  `yaml:"execution,omitempty"` // 顶层全局默认执行配置（6 级继承链 Global 槽位）
+		MCP       *MCPConfigDTO      `yaml:"mcp,omitempty"`       // 持久化 MCP Server 运行与 Bearer 鉴权配置
 		Inventory InventoryConfigDTO `yaml:"inventory"`
 	}
 	//xops:dto
@@ -57,7 +59,7 @@ func DecodeConfigDocumentYAML(raw []byte) (doc ConfigDocument, graph inventory.G
 	if doc.Version != SchemaVersionV2 {
 		return ConfigDocument{}, graph, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrUnsupportedSchemaVersion, i18n.KeyHostYAMLInvalidVersion, i18n.Int("version", doc.Version)))
 	}
-	if err = validateTopSections(doc.Vault, doc.Policy, doc.Options); err != nil {
+	if err = validateTopSections(doc.Vault, doc.Policy, doc.Options, doc.Execution, doc.MCP); err != nil {
 		return ConfigDocument{}, graph, domi18n.WrapSentinel(ports.ErrCorruptData, err)
 	}
 	if graph, err = decodeInventoryGraph(doc.Inventory, doc.Vault); err != nil {
@@ -81,7 +83,7 @@ func EncodeConfigDocumentYAML(doc ConfigDocument) ([]byte, error) {
 	if doc.Version != SchemaVersionV2 {
 		return nil, i18n.EF(ErrUnsupportedSchemaVersion, i18n.KeyHostYAMLInvalidVersion, i18n.Int("version", doc.Version))
 	}
-	if err := validateTopSections(doc.Vault, doc.Policy, doc.Options); err != nil {
+	if err := validateTopSections(doc.Vault, doc.Policy, doc.Options, doc.Execution, doc.MCP); err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
@@ -117,12 +119,15 @@ func EncodeInventoryGraphDTO(g inventory.Graph) (InventoryConfigDTO, error) {
 	return dto, nil
 }
 
-func validateTopSections(v *VaultConfigDTO, p *PolicyConfigDTO, opts *OptionLayerDTO) error {
-	var optErr error
+func validateTopSections(v *VaultConfigDTO, p *PolicyConfigDTO, opts *OptionLayerDTO, exec *LaunchProfileDTO, mcp *MCPConfigDTO) error {
+	var optErr, execErr error
 	if opts != nil {
 		_, optErr = DecodeOptionLayerDTO(opts)
 	}
-	return errors.Join(validateVaultConfigDTO(v), validatePolicyConfigDTO(p), optErr)
+	if exec != nil {
+		_, execErr = DecodeLaunchProfileDTO(exec)
+	}
+	return errors.Join(validateVaultConfigDTO(v), validatePolicyConfigDTO(p), optErr, execErr, validateMCPConfigDTO(mcp))
 }
 
 func encodeSecretRefDTO(ref secret.Ref) *SecretRefDTO {

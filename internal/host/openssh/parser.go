@@ -238,7 +238,7 @@ func stripUnquotedInlineComment(val string) string {
 }
 
 func advanceInsideQuote(val string, i int, quote byte) (int, byte) {
-	if quote == '"' && val[i] == '\\' && i+1 < len(val) {
+	if quote == '"' && val[i] == '\\' && i+1 < len(val) && (val[i+1] == '"' || val[i+1] == '\\') {
 		return i + 1, quote
 	}
 	if val[i] == quote {

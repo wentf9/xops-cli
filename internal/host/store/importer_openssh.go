@@ -141,6 +141,9 @@ func buildOpenSSHImportAuth(spec *inventory.ImportBundleSpec, alias string, laye
 		if len(certs) > 0 {
 			appendLocalizedImportWarning(spec, "cert_without_key_skipped", alias, i18n.NewMessage(i18n.KeyHostStoreImportWarnCertNoKey))
 		}
+		if prefersInteractivePasswordAuth(layer) {
+			return inventory.NewAuthPasswordPrompt(), nil
+		}
 		return inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
 	}
 	neKeys, err := algebraic.NonEmptyFromSlice(keys)
@@ -148,6 +151,21 @@ func buildOpenSSHImportAuth(spec *inventory.ImportBundleSpec, alias string, laye
 		return nil, err
 	}
 	return inventory.NewAuthPrivateKey(neKeys, algebraic.None[inventory.KeyPassphraseBinding](), certs)
+}
+
+// prefersInteractivePasswordAuth 在无字面量私钥且 OpenSSH 配置显式禁用公钥或 Agent 且未禁用口令认证时，
+// 生成无持久化凭据引用的交互式 AuthPassword（AuthPassword.PasswordRef() 为 None），避免退化为不可用的 AuthAgent。
+func prefersInteractivePasswordAuth(layer option.OptionLayer) bool {
+	if !layer.PasswordAuthentication().OrElse(true) {
+		return false
+	}
+	if pk, hasPK := layer.PubkeyAuthentication().Get(); hasPK && !pk {
+		return true
+	}
+	if ag, hasAG := layer.IdentityAgent().Get(); hasAG && ag.IsDisabled() {
+		return true
+	}
+	return false
 }
 
 func collectLiteralSpecs[T any](

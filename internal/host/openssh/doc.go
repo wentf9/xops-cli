@@ -5,8 +5,11 @@
 //     glob 目录枚举仅通过可选 ports.ScopedRootFS 执行，全包零裸 os.Open / os.ReadDir 与零 nolint 抑制指令；
 //   - 递归 Include 强制执行祖先路径环路检测、最大嵌套深度上限、最大文件数上限与单文件字节上限；
 //   - 单份配置（含递归 Include）中全部命中的 Host / Match 块指令严格按遭遇序自上而下经
-//     option.OptionLayer.ApplyParsedOption 折叠进同一个 t4 OptionLayer，绝不按块构造再
-//     FoldOptionLayers，确保 SendEnv / -PATTERN 与 IdentityFile 封口序与 ssh -G 完全一致；
+//     option.OptionLayer.ApplyParsedOption 折叠进同一个 t4 OptionLayer（完整覆盖 52 项已注册
+//     OpenSSH 选项，含传输/主机信任/认证/转发隧道/会话终端 27 项扩展指令；刻意跳过 canonicalize_* 5 项），
+//     绝不按块构造再 FoldOptionLayers，确保 SendEnv / -PATTERN、IdentityFile none 封口、
+//     LocalForward/RemoteForward/DynamicForward 去重追加、SetEnv 首现胜出及 ClearAllForwardings
+//     四层求值语义与 ssh -G 完全一致；
 //   - Match exec 与未知 Match 条件严格失败关闭（永不执行外部命令、永不静默放行）。
 package openssh
 

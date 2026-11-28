@@ -23,11 +23,18 @@ type (
 	}
 	//xops:dto
 	VaultStoreDTO struct {
-		Kind    string              `yaml:"kind"`
-		Path    string              `yaml:"path,omitempty"`
-		Command string              `yaml:"command,omitempty"`
-		Args    []string            `yaml:"args,omitempty"`
-		Timeout *algebraic.Duration `yaml:"timeout,omitempty"`
+		Kind           string              `yaml:"kind"`
+		Path           string              `yaml:"path,omitempty"`
+		Unlock         string              `yaml:"unlock,omitempty"`
+		KeyFile        string              `yaml:"key_file,omitempty"`
+		Command        string              `yaml:"command,omitempty"`
+		Args           []string            `yaml:"args,omitempty"`
+		Timeout        *algebraic.Duration `yaml:"timeout,omitempty"`
+		ReadOnly       bool                `yaml:"read_only,omitempty"`
+		NonInteractive bool                `yaml:"non_interactive,omitempty"`
+		UnlockIdleTTL  *algebraic.Duration `yaml:"unlock_idle_ttl,omitempty"`
+		PromptTimeout  *algebraic.Duration `yaml:"prompt_timeout,omitempty"`
+		UnlockTimeout  *algebraic.Duration `yaml:"unlock_timeout,omitempty"`
 	}
 	//xops:dto
 	PolicyConfigDTO struct {
@@ -47,6 +54,7 @@ type (
 		NoElicitFallback  string                     `yaml:"no_elicit_fallback,omitempty"`
 		AuditLog          string                     `yaml:"audit_log,omitempty"`
 		ProtectedPaths    []string                   `yaml:"protected_paths,omitempty"`
+		BlockedPatterns   []string                   `yaml:"blocked_patterns,omitempty"`
 		NodeOverrides     map[string]NodeOverrideDTO `yaml:"node_overrides,omitempty"`
 		ApprovalTTL       *algebraic.Duration        `yaml:"approval_ttl,omitempty"`
 	}
@@ -152,15 +160,12 @@ func validateVaultConfigDTO(v *VaultConfigDTO) error {
 	if v == nil {
 		return nil
 	}
-	if !isEmptyOrIn(v.RememberPrompted, "always", "ask", "never") {
+	if !isEmptyOrIn(v.RememberPrompted, "always", "ask", "never") || hasForbiddenControl(v.RememberPrompted) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "vault.remember_prompted"), i18n.BoundStr("value", v.RememberPrompted))
 	}
-	for name, st := range v.Stores {
-		if strings.TrimSpace(name) == "" || !isIn(st.Kind, "offline_aead", "os_keychain", "external_helper", "none") {
-			return i18n.E(i18n.KeyHostYAMLVaultStoreInvalid, i18n.BoundStr("name", name), i18n.BoundStr("kind", st.Kind))
-		}
-		if st.Timeout != nil && !st.Timeout.IsPositive() {
-			return i18n.E(i18n.KeyHostDurationMustBePositive, i18n.BoundStr("field", "vault.stores."+name+".timeout"))
+	for _, name := range slices.Sorted(maps.Keys(v.Stores)) {
+		if err := validateVaultStoreDTO(name, v.Stores[name]); err != nil {
+			return err
 		}
 	}
 	if v.DefaultStore != "" && len(v.Stores) > 0 {
@@ -169,6 +174,65 @@ func validateVaultConfigDTO(v *VaultConfigDTO) error {
 		}
 	}
 	return nil
+}
+
+func validateVaultStoreDTO(name string, st VaultStoreDTO) error {
+	kind := strings.ToLower(strings.TrimSpace(st.Kind))
+	if strings.TrimSpace(name) == "" || hasForbiddenControl(name) || !isIn(kind, "offline_aead", "os_keychain", "external_helper", "none") {
+		return i18n.E(i18n.KeyHostYAMLVaultStoreInvalid, i18n.BoundStr("name", name), i18n.BoundStr("kind", st.Kind))
+	}
+	if err := validateVaultStoreDurations(name, st); err != nil {
+		return err
+	}
+	return validateVaultStoreUnlock(name, kind, st)
+}
+
+func validateVaultStoreDurations(name string, st VaultStoreDTO) error {
+	prefix := "vault.stores." + name + "."
+	for _, item := range [4]struct {
+		suffix string
+		dur    *algebraic.Duration
+	}{
+		{"timeout", st.Timeout},
+		{"unlock_idle_ttl", st.UnlockIdleTTL},
+		{"prompt_timeout", st.PromptTimeout},
+		{"unlock_timeout", st.UnlockTimeout},
+	} {
+		if err := validatePositiveDurationPtr(prefix+item.suffix, item.dur); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateVaultStoreUnlock(name, kind string, st VaultStoreDTO) error {
+	hasKeyFile := st.KeyFile != ""
+	if hasKeyFile && (strings.TrimSpace(st.KeyFile) == "" || hasForbiddenControl(st.KeyFile)) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".key_file"), i18n.BoundStr("value", st.KeyFile))
+	}
+	if hasForbiddenControl(st.Unlock) || (st.Unlock != "" && strings.TrimSpace(st.Unlock) == "") {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".unlock"), i18n.BoundStr("value", st.Unlock))
+	}
+	if kind != "offline_aead" {
+		if st.Unlock != "" || hasKeyFile {
+			return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.BoundStr("kind", kind))
+		}
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(st.Unlock)) {
+	case "", "passphrase":
+		if hasKeyFile {
+			return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "vault.unlock.passphrase"))
+		}
+		return nil
+	case "key_file":
+		if !hasKeyFile {
+			return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "vault.unlock.key_file"))
+		}
+		return nil
+	default:
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".unlock"), i18n.BoundStr("value", st.Unlock))
+	}
 }
 
 func validatePolicyConfigDTO(p *PolicyConfigDTO) error {
@@ -180,16 +244,27 @@ func validatePolicyConfigDTO(p *PolicyConfigDTO) error {
 		return i18n.E(i18n.KeyHostInvalidField, i18n.Str("field", "policy"))
 	}
 	if g := p.Guardrail; g != nil {
-		if !isEmptyOrIn(g.ApprovalThreshold, "safe", "moderate", "dangerous", "critical") ||
-			!isEmptyOrIn(g.NoElicitFallback, "deny", "challenge") {
-			return i18n.E(i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail"))
+		return validateGuardrailConfigDTO(g)
+	}
+	return nil
+}
+
+func validateGuardrailConfigDTO(g *GuardrailConfigDTO) error {
+	// 与 core/domain/security/risk.go 精确三态（safe | moderate | dangerous）对齐，失败关闭拒绝非法 "critical"。
+	if !isEmptyOrIn(g.ApprovalThreshold, "safe", "moderate", "dangerous") || hasForbiddenControl(g.ApprovalThreshold) ||
+		!isEmptyOrIn(g.NoElicitFallback, "deny", "challenge") || hasForbiddenControl(g.NoElicitFallback) {
+		return i18n.E(i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail"))
+	}
+	if err := validatePositiveDurationPtr("policy.guardrail.approval_ttl", g.ApprovalTTL); err != nil {
+		return err
+	}
+	if len(g.BlockedPatterns) > 0 {
+		if _, err := security.NewBlockedCommandMatcher(g.BlockedPatterns); err != nil {
+			return i18n.Wrap(err, i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail.blocked_patterns"))
 		}
-		if g.ApprovalTTL != nil && !g.ApprovalTTL.IsPositive() {
-			return i18n.E(i18n.KeyHostDurationMustBePositive, i18n.Str("field", "policy.guardrail.approval_ttl"))
-		}
-		if _, err := DecodeNodeOverridesDTO(g.NodeOverrides); err != nil {
-			return i18n.Wrap(err, i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail.node_overrides"))
-		}
+	}
+	if _, err := DecodeNodeOverridesDTO(g.NodeOverrides); err != nil {
+		return i18n.Wrap(err, i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail.node_overrides"))
 	}
 	return nil
 }

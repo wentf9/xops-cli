@@ -78,7 +78,11 @@ func encodeAuthMethodDTO(auth inventory.AuthMethod) (AuthMethodDTO, error) {
 	}
 	switch v := auth.(type) {
 	case *inventory.AuthPassword:
-		return AuthMethodDTO{Kind: v.Kind().String(), PasswordRef: encodeSecretRefDTO(v.PasswordRef())}, nil
+		dto := AuthMethodDTO{Kind: v.Kind().String()}
+		if ref, ok := v.PasswordRef().Get(); ok {
+			dto.PasswordRef = encodeSecretRefDTO(ref)
+		}
+		return dto, nil
 	case *inventory.AuthPrivateKey:
 		dto := AuthMethodDTO{Kind: v.Kind().String(), KeyPaths: toStrings(v.KeyPaths().Slice()), CertPaths: toStrings(v.CertPaths())}
 		if pb, ok := v.Passphrase().Get(); ok {
@@ -131,8 +135,11 @@ func decodeAuthMethodDTO(dto AuthMethodDTO) (inventory.AuthMethod, error) {
 }
 
 func decodeAuthPasswordDTO(dto AuthMethodDTO, mask uint8) (inventory.AuthMethod, error) {
-	if mask != 1 || dto.PasswordRef == nil {
+	if mask&^1 != 0 {
 		return nil, i18n.EF(inventory.ErrInvalidAuthMethod, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "password"))
+	}
+	if dto.PasswordRef == nil {
+		return inventory.NewAuthPasswordPrompt(), nil
 	}
 	ref, err := decodeSecretRefDTO(dto.PasswordRef)
 	if err != nil {
