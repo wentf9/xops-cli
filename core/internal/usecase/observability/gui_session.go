@@ -181,7 +181,7 @@ func startManagedGUITunnel(leaseCtx, revokeCtx context.Context, fwd ports.Forwar
 	if err := leaseCtx.Err(); err != nil {
 		return nil, err
 	}
-	fh, err := fwd.StartForward(revokeCtx, conn, spec)
+	fh, err := fwd.StartForward(revokeCtx, conn, spec, ports.DefaultForwardBindOptions())
 	if err != nil {
 		return nil, err
 	}

@@ -18,6 +18,7 @@ type SSHPolicyPlanData struct {
 	RemoteCommand        algebraic.Option[string]
 	RequestTTY           TTYMode
 	SessionType          option.SessionTypeMode
+	EscapeChar           option.EscapeCharSpec
 	SetEnv               map[string]string
 	StdinNull            bool
 	ExitOnForwardFailure bool
@@ -25,7 +26,8 @@ type SSHPolicyPlanData struct {
 
 // BuildSSHPolicyPlan 将持久化 option.EffectivePolicy 投影为显式 CLI ssh 激活规划：
 //   - 对 ForkAfterAuthentication==true 一律按 Go 多协程运行时边界严格失败关闭（ErrInvalidRequest + ports.ErrUnsupported）；
-//   - 投影 LocalForward/RemoteForward/DynamicForward/Tunnel+TunnelDevice 为强类型 []ports.ForwardSpec（遵守 ClearAllForwardings 与 GatewayPorts）；
+//   - 投影 LocalForward/RemoteForward/DynamicForward/Tunnel+TunnelDevice 为强类型 []ports.ForwardSpec
+//     （遵守 ClearAllForwardings；本地 GatewayPorts 仅作用于 -L/-D，绝不改写 -R 远端绑定）；
 //   - 仅当未提供显式 CLI 命令且 SessionType!=none 时投影持久化 RemoteCommand（必要时按 targetHop+env 展开 % 令牌）。
 func BuildSSHPolicyPlan(
 	policy option.EffectivePolicy,
@@ -56,6 +58,7 @@ func BuildSSHPolicyPlan(
 		RemoteCommand:        rcOpt,
 		RequestTTY:           ttyMode,
 		SessionType:          policy.SessionType(),
+		EscapeChar:           policy.EscapeChar(),
 		SetEnv:               policy.SetEnv().Map(),
 		StdinNull:            policy.StdinNull(),
 		ExitOnForwardFailure: policy.ExitOnForwardFailure(),
@@ -73,7 +76,7 @@ func projectPolicyForwards(policy option.EffectivePolicy) ([]ports.ForwardSpec, 
 		out = append(out, fs)
 	}
 	for _, rf := range policy.RemoteForwards().Items() {
-		fs, err := projectDirectedForward(ports.ForwardRemote, rf, gw)
+		fs, err := projectDirectedForward(ports.ForwardRemote, rf, option.GatewayPortsUnset)
 		if err != nil {
 			return nil, err
 		}
@@ -101,8 +104,14 @@ func projectDirectedForward(dir ports.ForwardDirection, spec option.ForwardSpec,
 	if spec.IsDynamic() {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "reverse_dynamic_forward"))
 	}
-	bindKind, bindAddr := projectForwardEndpoint(spec.Bind(), true, gw)
-	destKind, destAddr := projectForwardEndpoint(spec.Dest(), false, gw)
+	var bindKind ports.ForwardEndpointKind
+	var bindAddr string
+	if dir == ports.ForwardRemote {
+		bindKind, bindAddr = projectRemoteBindEndpoint(spec.Bind())
+	} else {
+		bindKind, bindAddr = projectLocalBindEndpoint(spec.Bind(), gw)
+	}
+	destKind, destAddr := projectDestEndpoint(spec.Dest())
 	fs, err := ports.NewTypedForwardSpec(dir, bindKind, bindAddr, destKind, destAddr)
 	if err != nil {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(ErrInvalidRequest, err)
@@ -117,7 +126,7 @@ func projectDynamicForward(ep option.ForwardEndpoint, gw option.GatewayPortsMode
 	if ep.IsUnix() {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "dynamic_unix_forward"))
 	}
-	_, bindAddr := projectForwardEndpoint(ep, true, gw)
+	_, bindAddr := projectLocalBindEndpoint(ep, gw)
 	fs, err := ports.NewForwardSpec(ports.ForwardDynamic, bindAddr, "")
 	if err != nil {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(ErrInvalidRequest, err)
@@ -125,14 +134,19 @@ func projectDynamicForward(ep option.ForwardEndpoint, gw option.GatewayPortsMode
 	return fs, nil
 }
 
-func projectForwardEndpoint(ep option.ForwardEndpoint, isBind bool, gw option.GatewayPortsMode) (ports.ForwardEndpointKind, string) {
+func projectDestEndpoint(ep option.ForwardEndpoint) (ports.ForwardEndpointKind, string) {
+	if ep.IsUnix() {
+		return ports.ForwardEndpointUnix, ep.SocketPath()
+	}
+	return ports.ForwardEndpointTCP, net.JoinHostPort(ep.Host(), strconv.Itoa(int(ep.Port())))
+}
+
+// projectLocalBindEndpoint 仅用于客户端本地监听（-L / -D），按客户端 GatewayPorts 策略投影回环或通配地址。
+func projectLocalBindEndpoint(ep option.ForwardEndpoint, gw option.GatewayPortsMode) (ports.ForwardEndpointKind, string) {
 	if ep.IsUnix() {
 		return ports.ForwardEndpointUnix, ep.SocketPath()
 	}
 	portStr := strconv.Itoa(int(ep.Port()))
-	if !isBind {
-		return ports.ForwardEndpointTCP, net.JoinHostPort(ep.Host(), portStr)
-	}
 	host := ep.Host()
 	switch {
 	case !ep.HasHost():
@@ -149,6 +163,23 @@ func projectForwardEndpoint(ep option.ForwardEndpoint, isBind bool, gw option.Ga
 		}
 	}
 	return ports.ForwardEndpointTCP, net.JoinHostPort(host, portStr)
+}
+
+// projectRemoteBindEndpoint 专用于远端监听（-R ForwardRemote），绝不读取客户端本地 GatewayPorts：
+// 无主机默认绑定远端回环 127.0.0.1，通配符投影为 ":port"（RFC 4254 空主机通配请求），显式主机原样保留。
+func projectRemoteBindEndpoint(ep option.ForwardEndpoint) (ports.ForwardEndpointKind, string) {
+	if ep.IsUnix() {
+		return ports.ForwardEndpointUnix, ep.SocketPath()
+	}
+	portStr := strconv.Itoa(int(ep.Port()))
+	switch {
+	case !ep.HasHost():
+		return ports.ForwardEndpointTCP, "127.0.0.1:" + portStr
+	case ep.IsWildcard():
+		return ports.ForwardEndpointTCP, ":" + portStr
+	default:
+		return ports.ForwardEndpointTCP, net.JoinHostPort(ep.Host(), portStr)
+	}
 }
 
 func projectTunnelForward(mode option.TunnelMode, dev option.TunnelDeviceSpec) (algebraic.Option[ports.ForwardSpec], error) {

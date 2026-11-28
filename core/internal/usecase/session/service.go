@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -293,7 +294,7 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 		if dErr != nil {
 			return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", dErr), dErr
 		}
-		cmdDigOpt, timeoutOpt, cmdTexts = algebraic.Some(dig), cmd.Timeout(), sessplan.ExtractCommandTexts(cmd)
+		cmdDigOpt, timeoutOpt, cmdTexts = algebraic.Some(dig), cmd.Timeout(), cmdtexts.FromCommandPlan(cmd)
 	}
 	gateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
 		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary, Risk: spec.risk.OrElse(security.RiskModerate),

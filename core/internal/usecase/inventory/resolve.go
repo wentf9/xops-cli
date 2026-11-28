@@ -16,39 +16,6 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ResolveTargetRequest 描述一次目标解析请求（兼容 Phase 2.5 只读切片并支持托管资产与显式来源覆盖）。
-type ResolveTargetRequest struct {
-	Target         string
-	CLIOptions     option.OptionLayer
-	ExplicitOrigin algebraic.Option[option.OriginKind]
-	ExplicitAuth   inventory.AuthMethod
-}
-
-// ResolveStagedTargetRequest 描述基于内存叠加图索引解析尚未落盘首连暂存资产目标的请求（不写入 InventoryStore）。
-type ResolveStagedTargetRequest struct {
-	Host         algebraic.Option[inventory.Host]
-	Identity     algebraic.Option[inventory.Identity]
-	Node         inventory.Node
-	CLIOptions   option.OptionLayer
-	ExplicitAuth inventory.AuthMethod
-}
-
-// ResolvedTarget 封装目标解析产出的不可变目标标识、来源、托管元数据快照、生效策略与多跳 Merkle 连接计划；零值恒无效。
-//
-//xops:opaque
-//xops:failclosed
-type ResolvedTarget struct {
-	nodeID               string
-	origin               inventory.NodeOrigin
-	tags                 []inventory.Tag
-	defaultProfile       algebraic.Option[execution.LaunchProfile]
-	privilege            algebraic.Option[inventory.PrivilegePolicy]
-	privilegePasswordRef algebraic.Option[secret.Ref]
-	policy               option.EffectivePolicy
-	plan                 plan.SealedConnectionPlan
-	valid                bool
-}
-
 type (
 	managedGraphIndex struct {
 		hosts         map[inventory.HostID]inventory.Host
@@ -67,52 +34,14 @@ type (
 		nodeLabel            string
 		origin               inventory.NodeOrigin
 		tags                 []inventory.Tag
-		defaultProfile       algebraic.Option[execution.LaunchProfile]
+		nodeExecution        algebraic.Option[execution.LaunchProfile]
 		privilege            algebraic.Option[inventory.PrivilegePolicy]
 		privilegePasswordRef algebraic.Option[secret.Ref]
 		defaultPort          uint16
 		t1, t2, t4           option.OptionLayer
 		auth                 inventory.AuthMethod
 	}
-	resolvedLeafMeta struct {
-		nodeLabel            string
-		origin               inventory.NodeOrigin
-		tags                 []inventory.Tag
-		defaultProfile       algebraic.Option[execution.LaunchProfile]
-		privilege            algebraic.Option[inventory.PrivilegePolicy]
-		privilegePasswordRef algebraic.Option[secret.Ref]
-		policy               option.EffectivePolicy
-	}
 )
-
-// ResolvedTarget 零值安全只读访问器（无效零值恒返回零值/OriginInvalid/nil）。
-func (r ResolvedTarget) IsValid() bool {
-	return r.valid && r.nodeID != "" && r.origin != nil && r.origin.IsValid() && r.policy.IsValid() && r.plan.IsValid()
-}
-func (r ResolvedTarget) IsZero() bool                    { return !r.IsValid() }
-func (r ResolvedTarget) NodeID() string                  { return r.nodeID }
-func (r ResolvedTarget) Origin() inventory.NodeOrigin    { return r.origin }
-func (r ResolvedTarget) Policy() option.EffectivePolicy  { return r.policy }
-func (r ResolvedTarget) Plan() plan.SealedConnectionPlan { return r.plan }
-func (r ResolvedTarget) Tags() []inventory.Tag           { return pickIf(r.IsValid(), slices.Clone(r.tags), nil) }
-func (r ResolvedTarget) DefaultProfile() algebraic.Option[execution.LaunchProfile] {
-	return pickIf(r.IsValid(), r.defaultProfile, algebraic.None[execution.LaunchProfile]())
-}
-func (r ResolvedTarget) EffectiveDefaultProfile() execution.LaunchProfile {
-	return pickIf(r.IsValid(), r.defaultProfile.OrElse(execution.DefaultServerLaunchProfile()), zeroVal[execution.LaunchProfile]())
-}
-func (r ResolvedTarget) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
-	return pickIf(r.IsValid(), r.privilege, algebraic.None[inventory.PrivilegePolicy]())
-}
-func (r ResolvedTarget) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
-	return pickIf(r.IsValid(), r.privilegePasswordRef, algebraic.None[secret.Ref]())
-}
-func (r ResolvedTarget) OriginKind() option.OriginKind {
-	if !r.IsValid() {
-		return option.OriginInvalid
-	}
-	return r.origin.Kind()
-}
 
 // ResolveTarget 将目标规格、CLI 选项层、可选托管资产图与可选 OpenSSH 只读配置解析为不可变
 // ResolvedTarget 与多跳 Merkle plan.SealedConnectionPlan（带环路检测与跳板深度上限护栏）。
@@ -187,7 +116,8 @@ func (s *Service) finishResolve(ctx context.Context, parsed targetparse.ParsedTa
 		return ResolvedTarget{}, err
 	}
 	return ResolvedTarget{
-		nodeID: meta.nodeLabel, origin: meta.origin, tags: slices.Clone(meta.tags), defaultProfile: meta.defaultProfile,
+		nodeID: meta.nodeLabel, origin: meta.origin, tags: slices.Clone(meta.tags),
+		nodeExecution: meta.nodeExecution, globalExecution: s.defaultExecution,
 		privilege: meta.privilege, privilegePasswordRef: meta.privilegePasswordRef, policy: meta.policy, plan: sealed, valid: true,
 	}, nil
 }
@@ -314,7 +244,7 @@ func (s *Service) resolveHopRecursive(ctx context.Context, st *resolveState, pt 
 		return z, err
 	}
 	return resolvedLeafMeta{
-		nodeLabel: hopIn.nodeLabel, origin: hopIn.origin, tags: hopIn.tags, defaultProfile: hopIn.defaultProfile,
+		nodeLabel: hopIn.nodeLabel, origin: hopIn.origin, tags: hopIn.tags, nodeExecution: hopIn.nodeExecution,
 		privilege: hopIn.privilege, privilegePasswordRef: hopIn.privilegePasswordRef, policy: policy,
 	}, nil
 }
@@ -340,7 +270,7 @@ func (s *Service) resolveHopInputs(ctx context.Context, st *resolveState, pt tar
 		return resolvedHopInputs{}, err
 	}
 	return resolvedHopInputs{
-		nodeLabel: pt.OrigHost.String(), origin: nodeOrigin, defaultProfile: s.defaultExecution, defaultPort: netaddr.DefaultSSHPort,
+		nodeLabel: pt.OrigHost.String(), origin: nodeOrigin, nodeExecution: algebraic.None[execution.LaunchProfile](), defaultPort: netaddr.DefaultSSHPort,
 		t1: buildHopTier1(pt, cliOpts, st.cliJumpPolicy, st.cliJumpAuthFallback, originKind, depth), t2: option.UnsetOptionLayer(), t4: t4, auth: explicitAuth,
 	}, nil
 }
@@ -379,9 +309,8 @@ func (s *Service) buildManagedHopInputs(ctx context.Context, st *resolveState, p
 	if auth == nil && (depth > 0 || (!cliOpts.IdentityFiles().IsSet() && !cliOpts.IdentityFiles().IsDisabled())) {
 		auth = ident.Auth()
 	}
-	defProf := pickIf(node.Execution().IsSome(), node.Execution(), s.defaultExecution)
 	return resolvedHopInputs{
-		nodeLabel: node.ID().String(), origin: origin, tags: node.Tags(), defaultProfile: defProf,
+		nodeLabel: node.ID().String(), origin: origin, tags: node.Tags(), nodeExecution: node.Execution(),
 		privilege: node.Privilege(), privilegePasswordRef: node.PrivilegePasswordRef(),
 		defaultPort: host.Endpoint().Port(), t1: t1, t2: t2, t4: t4, auth: auth,
 	}, true, nil

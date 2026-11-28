@@ -3,6 +3,8 @@ package sessplan
 import (
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -164,9 +166,28 @@ func ResolvePlanTargetAndNode(connPlan plan.SealedConnectionPlan, explicitNodeID
 	return targetHop, explicitNodeID, nil
 }
 
-// BuildForwardBindingParams 为隧道转发门控绑定生成规范化的只读参数映射。
-func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec) map[string]string {
-	params := map[string]string{"user": targetHop.Username().String(), "direction": spec.Direction().String(), "bind_addr": spec.BindAddr()}
+// BuildForwardBindingParams 为隧道转发门控绑定生成规范化的只读参数映射，
+// 强制纳入 ForwardBindOptions（gateway_ports / stream_local_bind_unlink / stream_local_bind_mask）锁定两步审批防篡改。
+func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec, bindOpts ports.ForwardBindOptions) map[string]string {
+	if !bindOpts.IsValid() {
+		bindOpts = ports.DefaultForwardBindOptions()
+	}
+	unlinkVal := "default"
+	if u, ok := bindOpts.StreamLocalBindUnlink().Get(); ok {
+		unlinkVal = strconv.FormatBool(u)
+	}
+	maskVal := "default"
+	if m, ok := bindOpts.StreamLocalBindMask().Get(); ok && m.IsValid() {
+		maskVal = m.String()
+	}
+	params := map[string]string{
+		"user":                     targetHop.Username().String(),
+		"direction":                spec.Direction().String(),
+		"bind_addr":                spec.BindAddr(),
+		"gateway_ports":            bindOpts.GatewayPorts().String(),
+		"stream_local_bind_unlink": unlinkVal,
+		"stream_local_bind_mask":   maskVal,
+	}
 	for k, v := range map[string]string{"bind_kind": spec.BindKind().String(), "target_kind": spec.TargetKind().String(), "target_addr": spec.TargetAddr()} {
 		if v != "" && v != "unset" {
 			params[k] = v
@@ -178,12 +199,44 @@ func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec) m
 	return params
 }
 
-// DefaultForwardRisk 返回转发方向的默认风险等级（本地转发为中等，其余远端/动态/TUN 转发为高危）。
-func DefaultForwardRisk(spec ports.ForwardSpec) security.RiskLevel {
-	if spec.Direction() == ports.ForwardLocal {
+// DefaultForwardRisk 返回转发方向与绑定策略的默认风险等级：
+// 远端/动态/TUN 转发恒为高危；本地转发仅在回环 TCP 绑定或仅属主 Unix 掩码下保持中等风险，
+// 凡启用非回环 TCP 绑定或放宽 Unix 非属主权限位（filePerm&0o077 != 0）均单调升至 security.RiskDangerous。
+func DefaultForwardRisk(spec ports.ForwardSpec, bindOpts ports.ForwardBindOptions) security.RiskLevel {
+	if spec.Direction() != ports.ForwardLocal {
+		return security.RiskDangerous
+	}
+	switch spec.BindKind() {
+	case ports.ForwardEndpointUnix:
+		if m, ok := bindOpts.StreamLocalBindMask().Get(); ok && m.IsValid() {
+			if (^m.Value() & 0o077) != 0 {
+				return security.RiskDangerous
+			}
+		}
+		return security.RiskModerate
+	case ports.ForwardEndpointTCP:
+		return classifyLocalTCPBindRisk(spec.BindAddr(), bindOpts.GatewayPorts())
+	default:
+		return security.RiskDangerous
+	}
+}
+
+func classifyLocalTCPBindRisk(raw string, gw option.GatewayPortsMode) security.RiskLevel {
+	if gw == option.GatewayPortsYes {
+		return security.RiskDangerous
+	}
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		return security.RiskDangerous
+	}
+	if strings.EqualFold(host, "localhost") {
 		return security.RiskModerate
 	}
-	return security.RiskDangerous
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.IsLoopback() {
+		return security.RiskDangerous
+	}
+	return security.RiskModerate
 }
 
 // NormalizeShellProbeResult 对 2 阶段远端 Shell 探针原始结果执行二次失败关闭校验并重构造规范快照。

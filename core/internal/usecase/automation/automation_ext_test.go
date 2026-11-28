@@ -281,6 +281,7 @@ type autoRigOpts struct {
 	fallback         gate.NoElicitFallback
 	blockedPatterns  []string
 	defaultExecution algebraic.Option[execution.LaunchProfile]
+	shellProbe       ports.ShellProbePort
 	escalator        ports.PrivilegeEscalationPort
 	vault            ports.SecretVault
 	interaction      ports.InteractionPort
@@ -348,6 +349,7 @@ func newAutoRig(t *testing.T, opts autoRigOpts) *autoRig {
 		Gate: g, Pool: p, Clock: clk, Entropy: rng, SystemBus: bus,
 		Env:              sim.NewSimEnvPort(map[string]string{"LC_ALL": "C"}, zeroID),
 		DefaultExecution: opts.defaultExecution,
+		ShellProbe:       opts.shellProbe,
 		Escalator:        opts.escalator,
 		Vault:            opts.vault,
 		Interaction:      opts.interaction,

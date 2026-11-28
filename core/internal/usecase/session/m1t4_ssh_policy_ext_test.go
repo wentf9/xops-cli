@@ -27,12 +27,12 @@ type countingForwarder struct {
 	calls     atomic.Int32
 }
 
-func (f *countingForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
+func (f *countingForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts ports.ForwardBindOptions) (ports.ForwardHandle, error) {
 	n := f.calls.Add(1)
 	if f.failOnHit > 0 && n == f.failOnHit {
 		return nil, ports.ErrDialFailed
 	}
-	return f.inner.StartForward(ctx, transport, spec)
+	return f.inner.StartForward(ctx, transport, spec, opts)
 }
 
 func mustPolicyFromLayer(t *testing.T, layer option.OptionLayer) option.EffectivePolicy {
@@ -173,14 +173,15 @@ func TestSession_ExplicitCLIForwardsGatedAndRollback(t *testing.T) {
 	// 1. 显式 CLI 激活全部 5 条规则（2 Local + 1 Remote + 1 Dynamic + 1 TUN）并校验种类与回环默认地址。
 	rig := newFullSessionRig(t, fullRigOptions{profile: gate.PolicyProfileDirectOperator})
 	defer rig.close()
-	started, err := rig.svc.ActivateSSHPolicyForwards(ctx, ucsess.ActivateSSHForwardsRequest{
+	actRes, err := rig.svc.ActivateSSHPolicyForwards(ctx, ucsess.ActivateSSHForwardsRequest{
 		ExplicitCLI: true, Plan: pl, Policy: richPol,
 	})
 	if err != nil {
 		t.Fatalf("ActivateSSHPolicyForwards: %v", err)
 	}
-	if len(started) != 5 {
-		t.Fatalf("期望启动 5 条转发/TUN，实际=%d", len(started))
+	started := actRes.Started()
+	if !actRes.IsValid() || len(started) != 5 || len(actRes.Failed()) != 0 {
+		t.Fatalf("期望启动 5 条转发/TUN 且 0 失败，实际 valid=%v started=%d failed=%d", actRes.IsValid(), len(started), len(actRes.Failed()))
 	}
 	if started[0].Spec().Direction() != ports.ForwardLocal || started[1].Spec().BindKind() != ports.ForwardEndpointUnix ||
 		started[2].Spec().Direction() != ports.ForwardRemote || started[3].Spec().Direction() != ports.ForwardDynamic ||

@@ -313,9 +313,9 @@ func TestPlaybookPrivilegeInheritanceAutoProbeAndCopyNeverEscalates(t *testing.T
 
 	var autoProbes atomic.Int32
 	rig.dialer.onCmd = func(_ context.Context, _ string, cmd execution.CommandPlan, _ []byte, stdout, _ io.Writer) (execution.ExecutionOutcome, error) {
-		if strings.Contains(cmd.Command(), "command -v") {
+		if strings.Contains(cmd.Command(), "XOPS_PRIV=") {
 			autoProbes.Add(1)
-			_, _ = io.WriteString(stdout, "doas\n")
+			_, _ = io.WriteString(stdout, "XOPS_PRIV=doas\n")
 		}
 		return execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
 	}

@@ -17,6 +17,15 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+// probedNodePrivilege 按 NodeID 缓存单次 Playbook 运行期探测得到的外层登录壳方言与 auto 提权方法，
+// 避免同节点多步骤重复探测同时保障 dialect 与 autoMethod 互不覆盖。
+type probedNodePrivilege struct {
+	dialect       execution.LaunchDialect
+	dialectProbed bool
+	autoMethod    ports.PrivilegeMethod
+	hasAutoMethod bool
+}
+
 // validatePlaybookPrivilegePorts 在门控前校验需要提权执行的 Playbook 所需出站端口是否齐备（Fail-Closed）。
 func (s *Service) validatePlaybookPrivilegePorts(req PlaybookRequest, hasPrivilege bool) error {
 	if !hasPrivilege {
@@ -35,7 +44,7 @@ func (s *Service) validatePlaybookPrivilegePorts(req PlaybookRequest, hasPrivile
 }
 
 // execPrivilegedCommandWithLease 在 pool.WithLease 外完成提权口令作用域借用（防 LeaseScope 泄漏），
-// 并在租约内执行 WorkDir TOCTOU 复核、auto 提权探测与 ports.PrivilegeEscalationPort.RunPrivileged 调用。
+// 并在租约内执行 WorkDir TOCTOU 复核、外层方言探测重投影、auto 提权探测与 RunPrivileged 调用。
 func (rc *playbookRunContext) execPrivilegedCommandWithLease(
 	ctx context.Context,
 	target TargetNode,
@@ -110,6 +119,10 @@ func (rc *playbookRunContext) runPrivilegedInLease(
 	if err := verifyCommandWorkDirInLease(ctx, lease, authBinding, verifyWorkDir, cmd.WorkDir()); err != nil {
 		return autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, err
 	}
+	cmd, err := rc.reprojectPrivilegeCommandInLease(ctx, lease, nodeID, cmd)
+	if err != nil {
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_dialect_failed", err), false, err
+	}
 	method, err := rc.resolvePrivilegeMethodInLease(ctx, lease, nodeID, policy)
 	if err != nil {
 		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_method_failed", err), false, err
@@ -132,6 +145,67 @@ func (rc *playbookRunContext) runPrivilegedInLease(
 	}
 	out, runErr := rc.svc.escalator.RunPrivileged(ctx, lease, privReq, passBox, streams)
 	return autoplan.ClassifyPrivilegeOutcome(ctx, out, runErr), true, runErr
+}
+
+// reprojectPrivilegeCommandInLease 对未知外层方言且注入 ShellProbe 的节点按 NodeID 缓存探测一次外层方言，
+// 对 Windows 方言（PowerShell/Cmd）立即失败关闭返回 ports.ErrUnsupported，其余合法 Unix 方言重投影至 CommandPlan。
+func (rc *playbookRunContext) reprojectPrivilegeCommandInLease(
+	ctx context.Context,
+	lease *pool.Lease,
+	nodeID inventory.NodeID,
+	cmd execution.CommandPlan,
+) (execution.CommandPlan, error) {
+	if autoplan.IsUnsupportedPrivilegeDialect(cmd.Profile().Dialect()) {
+		return autoplan.ZeroVal[execution.CommandPlan](), domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_dialect"))
+	}
+	if cmd.Profile().Dialect() != execution.DialectUnknown || rc.svc.shellProbe == nil {
+		return cmd, nil
+	}
+	dialect, err := rc.resolveOuterDialectInLease(ctx, lease, nodeID)
+	if err != nil {
+		return autoplan.ZeroVal[execution.CommandPlan](), err
+	}
+	if dialect == execution.DialectUnknown {
+		return cmd, nil
+	}
+	reproj, err := cmd.WithOuterDialect(dialect)
+	if err != nil {
+		return autoplan.ZeroVal[execution.CommandPlan](), domi18n.WrapSentinel(ErrInvalidRequest, err)
+	}
+	return reproj, nil
+}
+
+func (rc *playbookRunContext) resolveOuterDialectInLease(
+	ctx context.Context,
+	lease *pool.Lease,
+	nodeID inventory.NodeID,
+) (execution.LaunchDialect, error) {
+	rc.probedPrivMu.Lock()
+	entry := rc.probedPriv[nodeID]
+	rc.probedPrivMu.Unlock()
+	if entry.dialectProbed {
+		if autoplan.IsUnsupportedPrivilegeDialect(entry.dialect) {
+			return entry.dialect, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_dialect"))
+		}
+		return entry.dialect, nil
+	}
+	res, err := rc.svc.shellProbe.ProbeShell(ctx, lease)
+	if err != nil {
+		return execution.DialectUnknown, err
+	}
+	if !res.IsValid() || !res.Dialect().IsValid() || res.Dialect() == execution.DialectUnknown {
+		return execution.DialectUnknown, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "shell_probe_result"))
+	}
+	dialect := res.Dialect()
+	rc.probedPrivMu.Lock()
+	cur := rc.probedPriv[nodeID]
+	cur.dialect, cur.dialectProbed = dialect, true
+	rc.probedPriv[nodeID] = cur
+	rc.probedPrivMu.Unlock()
+	if autoplan.IsUnsupportedPrivilegeDialect(dialect) {
+		return dialect, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_dialect"))
+	}
+	return dialect, nil
 }
 
 func (rc *playbookRunContext) resolvePrivilegePasswordRef(target TargetNode) algebraic.Option[secret.Ref] {
@@ -180,7 +254,7 @@ func (rc *playbookRunContext) withPrivilegePassword(
 }
 
 // resolvePrivilegeMethodInLease 将持久化 PrivilegePolicy 解析为具体三态 ports.PrivilegeMethod（sudo/su/doas）；
-// method==auto 时在当前租约内执行只读确定性探测（sudo > doas > su）并按节点缓存成功结果。
+// method==auto 时在当前租约内执行跨壳统一只读探测（sudo > doas > su）并按节点缓存成功结果。
 func (rc *playbookRunContext) resolvePrivilegeMethodInLease(
 	ctx context.Context,
 	lease *pool.Lease,
@@ -194,22 +268,24 @@ func (rc *playbookRunContext) resolvePrivilegeMethodInLease(
 		return ports.PrivilegeMethodInvalid, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege.method"))
 	}
 	rc.probedPrivMu.Lock()
-	cached, found := rc.probedPriv[nodeID]
+	cached := rc.probedPriv[nodeID]
 	rc.probedPrivMu.Unlock()
-	if found && cached.IsValid() {
-		return cached, nil
+	if cached.hasAutoMethod && cached.autoMethod.IsValid() {
+		return cached.autoMethod, nil
 	}
-	probed, err := probeAutoPrivilegeMethod(ctx, lease)
+	probed, err := probePlaybookAutoPrivilege(ctx, lease)
 	if err != nil {
 		return ports.PrivilegeMethodInvalid, err
 	}
 	rc.probedPrivMu.Lock()
-	rc.probedPriv[nodeID] = probed
+	cur := rc.probedPriv[nodeID]
+	cur.autoMethod, cur.hasAutoMethod = probed, true
+	rc.probedPriv[nodeID] = cur
 	rc.probedPrivMu.Unlock()
 	return probed, nil
 }
 
-func probeAutoPrivilegeMethod(ctx context.Context, lease *pool.Lease) (ports.PrivilegeMethod, error) {
+func probePlaybookAutoPrivilege(ctx context.Context, lease *pool.Lease) (ports.PrivilegeMethod, error) {
 	probePlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
 		Kind:           execution.PlanKindCommand,
 		Profile:        execution.DefaultServerLaunchProfile(),

@@ -22,6 +22,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -122,7 +123,7 @@ func (s *Service) buildBatchGateRequest(req BatchExecRequest, targets []TargetNo
 	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
 		Binding: binding, Risk: req.Risk.OrElse(security.RiskModerate),
 		ScopeSummary: fmt.Sprintf("batch exec (%d nodes): %s", len(targets), req.Command.RedactedSummary()),
-		Paths:        paths, CommandTexts: autoplan.ExtractCommandPlanTexts(req.Command),
+		Paths:        paths, CommandTexts: cmdtexts.FromCommandPlan(req.Command),
 		Canonicalize: canonFn, Approval: req.Approval, OperationStream: req.OperationStream,
 	})
 }

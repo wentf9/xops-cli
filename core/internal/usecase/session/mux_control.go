@@ -72,7 +72,7 @@ func (s *Service) ControlMux(ctx context.Context, req MuxControlRequest) (ports.
 	if fwd, hasFwd := req.Forward.Get(); hasFwd {
 		extra["forward_direction"], extra["bind_addr"] = fwd.Direction().String(), fwd.BindAddr()
 		if req.Action == ports.MuxActionForward {
-			defaultRisk = sessplan.DefaultForwardRisk(fwd)
+			defaultRisk = sessplan.DefaultForwardRisk(fwd, ports.DefaultForwardBindOptions())
 		}
 	}
 	return runMuxControl[security.CapTunnel](ctx, s, req.Target, "mux_"+req.Action.String(), defaultRisk, extra, call)

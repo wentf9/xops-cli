@@ -193,9 +193,14 @@ func (r *Registry) resolveTargetNodes(ctx context.Context, targets []string) ([]
 		if nErr != nil {
 			return nil, domi18n.WrapS(protocol.ErrInvalidParams, nErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "node_id"), domi18n.BoundStr("value", resolved.NodeID()))
 		}
-		tn, tErr := ucauto.NewTargetNode(ucauto.TargetNodeSpec{
-			NodeID: nid, Plan: resolved.Plan(), Tags: resolved.Tags(), DefaultProfile: resolved.DefaultProfile(),
-		})
+		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: resolved.Plan()}
+		if kind := resolved.OriginKind(); kind == option.OriginManaged || kind == option.OriginOpenSSHDerived {
+			spec.Tags = resolved.Tags()
+			spec.DefaultProfile = resolved.NodeExecution()
+			spec.Privilege = resolved.Privilege()
+			spec.PrivilegePasswordRef = resolved.PrivilegePasswordRef()
+		}
+		tn, tErr := ucauto.NewTargetNode(spec)
 		if tErr != nil {
 			return nil, domi18n.WrapSentinel(protocol.ErrInvalidParams, tErr)
 		}

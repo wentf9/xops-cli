@@ -23,6 +23,7 @@ import (
 type StartForwardRequest struct {
 	Plan            plan.SealedConnectionPlan
 	Spec            ports.ForwardSpec
+	BindOptions     algebraic.Option[ports.ForwardBindOptions]
 	NodeID          string
 	Risk            algebraic.Option[security.RiskLevel]
 	Approval        algebraic.Option[gate.ApprovalSubmission]
@@ -133,14 +134,14 @@ type managedForward struct {
 	err                              sessplan.FirstErr
 }
 
-func (s *Service) startManagedForward(leaseCtx, revokeCtx context.Context, conn ports.TransportConn, spec ports.ForwardSpec) (*managedForward, error) {
+func (s *Service) startManagedForward(leaseCtx, revokeCtx context.Context, conn ports.TransportConn, spec ports.ForwardSpec, bindOpts ports.ForwardBindOptions) (*managedForward, error) {
 	if err := leaseCtx.Err(); err != nil {
 		return nil, err
 	}
 	if spec.Direction() == ports.ForwardTUN && s.cfg.TUNDevice != nil {
 		return startDirectTUNBridge(leaseCtx, revokeCtx, conn, s.cfg.TUNDevice, spec)
 	}
-	fh, err := s.cfg.Forwarder.StartForward(revokeCtx, conn, spec)
+	fh, err := s.cfg.Forwarder.StartForward(revokeCtx, conn, spec, bindOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -301,10 +302,12 @@ func (f *managedForward) Close() error {
 }
 
 // StartForward 启动一条受管长驻 SSH 转发（支持 -L/-R/-D、TCP↔Unix StreamLocal 双向/混合与 TUN）：
-// 严格遵循 gate.WithAuthorized[security.CapTunnel] 包裹 pool.WithLease 与 pool.RegisterLeaseHandleWith。
+// 严格遵循 gate.WithAuthorized[security.CapTunnel] 包裹 pool.WithLease 与 pool.RegisterLeaseHandleWith，
+// 并将 ForwardBindOptions 纳入两步审批绑定参数与风险定级，防 Round-1/Round-2 绑定策略篡改。
 func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
 	defer sessplan.CloseStream(req.OperationStream)
-	if err := s.validateStartForwardCall(ctx, req); err != nil {
+	bindOpts, err := s.validateStartForwardCall(ctx, req)
+	if err != nil {
 		return ForwardInfo{}, err
 	}
 	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
@@ -314,7 +317,7 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 	gateReq, err := sessplan.BuildGateReq[security.CapTunnel](sessplan.GateReqInput{
 		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "forward_start",
 		Summary: "forward " + req.Spec.Direction().String() + " " + req.Spec.BindAddr() + " -> " + req.Spec.TargetAddr() + " on " + nodeID,
-		Risk:    req.Risk.OrElse(sessplan.DefaultForwardRisk(req.Spec)), Params: sessplan.BuildForwardBindingParams(req.Spec, targetHop),
+		Risk:    req.Risk.OrElse(sessplan.DefaultForwardRisk(req.Spec, bindOpts)), Params: sessplan.BuildForwardBindingParams(req.Spec, targetHop, bindOpts),
 		Approval: req.Approval, Stream: req.OperationStream,
 	})
 	if err != nil {
@@ -323,7 +326,7 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 	var mfRef *managedForward
 	h, err := registerAuthorizedHandle[security.CapTunnel, plan.KindTunnel](ctx, s, req.Plan, nodeID, "forward_start", gateReq, req.OperationStream,
 		func(leaseCtx, revokeCtx context.Context, conn ports.TransportConn) (*managedForward, error) {
-			mf, sErr := s.startManagedForward(leaseCtx, revokeCtx, conn, req.Spec)
+			mf, sErr := s.startManagedForward(leaseCtx, revokeCtx, conn, req.Spec, bindOpts)
 			if sErr == nil {
 				mfRef = mf
 			}
@@ -335,20 +338,28 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 	return ForwardInfo{handle: h, spec: req.Spec, boundAddr: mfRef.boundAddr, doneCh: mfRef.doneCh, waitErr: mfRef.Err, valid: true}, nil
 }
 
-func (s *Service) validateStartForwardCall(ctx context.Context, req StartForwardRequest) error {
+func (s *Service) validateStartForwardCall(ctx context.Context, req StartForwardRequest) (ports.ForwardBindOptions, error) {
+	var zero ports.ForwardBindOptions
 	if err := s.validateBaseCall(ctx, req.Plan, RequestTTYUnset, req.Risk); err != nil {
-		return err
+		return zero, err
 	}
 	if !req.Spec.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardSpec"))
+		return zero, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardSpec"))
+	}
+	bindOpts := ports.DefaultForwardBindOptions()
+	if opt, hasOpt := req.BindOptions.Get(); hasOpt {
+		if !opt.IsValid() {
+			return zero, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "BindOptions"))
+		}
+		bindOpts = opt
 	}
 	if req.Spec.Direction() == ports.ForwardTUN && s.cfg.TUNDevice != nil {
-		return nil
+		return bindOpts, nil
 	}
 	if s.cfg.Forwarder == nil {
-		return domi18n.EF(ErrPortUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ForwarderPort"))
+		return zero, domi18n.EF(ErrPortUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ForwarderPort"))
 	}
-	return nil
+	return bindOpts, nil
 }
 
 // InspectForward / WithForwardHandle / StopForward 提供受管隧道句柄的状态查询、同步借用与显式释放。

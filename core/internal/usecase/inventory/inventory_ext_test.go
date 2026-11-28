@@ -360,16 +360,7 @@ func TestResolveTarget_AuthMatrixAndFailClosedGuards(t *testing.T) {
 		t.Fatalf("期望单一 *AuthAgent，实际=%T", targetHop.Auth())
 	}
 
-	// 默认组合认证（Agent + Default PrivateKey + Interactive KI）。
-	resDef, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "alice@198.51.100.1"})
-	if err != nil {
-		t.Fatalf("ResolveTarget(default): %v", err)
-	}
-	defHop, _ := resDef.Plan().Target()
-	comp, ok := defHop.Auth().(*inventory.AuthComposite)
-	if !ok || len(comp.Methods()) != 3 {
-		t.Fatalf("默认认证期望 3 项 AuthComposite，实际=%T", defHop.Auth())
-	}
+	assertDefaultAndRestrictedAuthChains(t, ctx, svc)
 
 	// 无效目标规格与缺失用户名均失败关闭。
 	for _, bad := range []string{"", "   ", "a@b@c", "host:0", "host:022", "host:70000", "bad host", "[::1]extra", "user@"} {
@@ -383,5 +374,42 @@ func TestResolveTarget_AuthMatrixAndFailClosedGuards(t *testing.T) {
 	}
 	if _, err := noEnvSvc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "198.51.100.1"}); !errors.Is(err, ucinv.ErrMissingUsername) {
 		t.Fatalf("缺失用户名期望 ErrMissingUsername，实际=%v", err)
+	}
+}
+
+func assertDefaultAndRestrictedAuthChains(t *testing.T, ctx context.Context, svc *ucinv.Service) {
+	t.Helper()
+	// 默认组合认证（Agent + Default PrivateKey + Interactive KI + 尾部惰性 Password(None)）。
+	resDef, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "alice@198.51.100.1"})
+	if err != nil {
+		t.Fatalf("ResolveTarget(default): %v", err)
+	}
+	defHop, _ := resDef.Plan().Target()
+	comp, ok := defHop.Auth().(*inventory.AuthComposite)
+	if !ok || len(comp.Methods()) != 4 {
+		t.Fatalf("默认认证期望 4 项 AuthComposite，实际=%T (%#v)", defHop.Auth(), defHop.Auth())
+	}
+	methods := comp.Methods()
+	_, okA := methods[0].(*inventory.AuthAgent)
+	_, okK := methods[1].(*inventory.AuthPrivateKey)
+	_, okKI := methods[2].(*inventory.AuthKeyboardInteractive)
+	pw, okPW := methods[3].(*inventory.AuthPassword)
+	if !okA || !okK || !okKI || !okPW || pw.PasswordRef().IsSome() {
+		t.Fatalf("默认认证顺序失配，期望 [Agent, PrivateKey, KI, Password(None)]，实际=%#v", methods)
+	}
+	// PasswordAuthentication=no 仅编入 3 项（无尾部 Password）；BatchMode=yes 仅编入 2 项（无 KI 与 Password）。
+	assertAuthMethodCount(t, ctx, svc, option.UnsetOptionLayer().WithPasswordAuthentication(false), 3, "PasswordAuthentication=no")
+	assertAuthMethodCount(t, ctx, svc, option.UnsetOptionLayer().WithBatchMode(true), 2, "BatchMode=yes")
+}
+
+func assertAuthMethodCount(t *testing.T, ctx context.Context, svc *ucinv.Service, cliOpts option.OptionLayer, want int, label string) {
+	t.Helper()
+	res, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "alice@198.51.100.1", CLIOptions: cliOpts})
+	if err != nil {
+		t.Fatalf("ResolveTarget(%s): %v", label, err)
+	}
+	hop, _ := res.Plan().Target()
+	if c, ok := hop.Auth().(*inventory.AuthComposite); !ok || len(c.Methods()) != want {
+		t.Fatalf("%s 期望 %d 项 AuthComposite，实际=%#v", label, want, hop.Auth())
 	}
 }

@@ -34,6 +34,7 @@ type Service struct {
 	scopedFS           ports.ScopedRootFS
 	operatorReadFS     ports.OperatorReadFS
 	inventory          *ucinv.Service
+	shellProbe         ports.ShellProbePort
 	escalator          ports.PrivilegeEscalationPort
 	vault              ports.SecretVault
 	interaction        ports.InteractionPort
@@ -70,7 +71,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		gate: cfg.Gate, pool: cfg.Pool, clock: cfg.Clock, entropy: cfg.Entropy,
 		env: cfg.Env, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS,
-		inventory: cfg.Inventory, escalator: cfg.Escalator, vault: cfg.Vault,
+		inventory: cfg.Inventory, shellProbe: cfg.ShellProbe, escalator: cfg.Escalator, vault: cfg.Vault,
 		interaction: cfg.Interaction, bus: cfg.SystemBus, defaultExecution: cfg.DefaultExecution,
 		defaultConcurrency: conc, maxScriptBytes: maxScript,
 		maxTemplateBytes: maxTmpl, maxCopyBytes: maxCopy, valid: true,
@@ -105,7 +106,13 @@ func (s *Service) resolveConcurrency(requested int) (int, error) {
 func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 	metas := make([]autoplan.TargetMeta, len(targets))
 	for i, t := range targets {
-		metas[i] = autoplan.TargetMeta{NodeID: t.nodeID, Plan: t.plan, Tags: t.tags, Privilege: t.privilege}
+		metas[i] = autoplan.TargetMeta{
+			NodeID:               t.nodeID,
+			Plan:                 t.plan,
+			Tags:                 t.tags,
+			Privilege:            t.privilege,
+			PrivilegePasswordRef: t.privilegePasswordRef,
+		}
 	}
 	return metas
 }

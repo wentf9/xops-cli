@@ -82,6 +82,7 @@ type ServiceConfig struct {
 	ScopedFS           ports.ScopedRootFS                        // 可选：沙箱本地文件系统端口（--out-dir 与沙箱源文件）
 	OperatorReadFS     ports.OperatorReadFS                      // 可选：操作员只读本地源端口（MCP 路径留 nil）
 	Inventory          *ucinv.Service                            // 可选：资产与目标解析服务（按 TargetSelector 动态解析节点）
+	ShellProbe         ports.ShellProbePort                      // 可选：2 阶段远端 Shell 方言探测端口（提权前重投影未知外层方言）
 	Escalator          ports.PrivilegeEscalationPort             // 可选：远端提权执行端口（Playbook StepShell/StepScript 提权）
 	Vault              ports.SecretVault                         // 可选：全作用域凭据库端口（借用提权口令，0 明文消费）
 	Interaction        ports.InteractionPort                     // 可选：人工交互端口（交互式提权口令提示，MCP 留 nil）

@@ -14,7 +14,8 @@ import (
 //   - 若显式传入 explicit 认证方式，则直接使用；
 //   - 严格遵守 IdentityFile=none（禁止回退默认 ~/.ssh/id_*，INV-D1）；
 //   - 严格遵守 IdentitiesOnly=yes（禁用未限定 SSH Agent 枚举）；
-//   - 严格遵守 BatchMode=yes（禁用交互式 Keyboard-Interactive 质询回退）；
+//   - 严格遵守 BatchMode=yes（禁用交互式 Keyboard-Interactive 与惰性口令回退）；
+//   - 在 !BatchMode && PasswordAuthentication 下始终于尾部追加惰性 AuthPassword(None)，仅在前序方式全部失败时触发口令提示；
 //   - 自动展开 IdentityFile / CertificateFile 中的 OpenSSH % 占位符与 ${ENV} 引用。
 func compileHopAuth(policy option.EffectivePolicy, user option.Username, env ports.EnvPort, explicit inventory.AuthMethod) (inventory.AuthMethod, error) {
 	if explicit != nil {
@@ -25,7 +26,7 @@ func compileHopAuth(policy option.EffectivePolicy, user option.Username, env por
 	}
 	tc := buildTokenContext(policy, user, env)
 	certs, err := expandOptionPaths(policy.CertificateFiles(), "CertificateFile", tc, env, inventory.ParseCertPathSpec)
-	var privKey, agentAuth, kiAuth inventory.AuthMethod
+	var privKey, agentAuth, kiAuth, pwAuth inventory.AuthMethod
 	if err == nil && policy.PubkeyAuthentication() {
 		privKey, err = compilePrivateKeyAuth(policy.IdentityFiles(), certs, tc, env)
 	}
@@ -39,20 +40,23 @@ func compileHopAuth(policy option.EffectivePolicy, user option.Username, env por
 	if err == nil && !policy.BatchMode() && policy.KbdInteractiveAuthentication() {
 		kiAuth, err = buildInteractiveFallbackAuth()
 	}
+	if err == nil && !policy.BatchMode() && policy.PasswordAuthentication() {
+		// 非批处理且允许口令认证时，在尾部追加惰性 AuthPassword(None) 供前序公钥/Agent/质询失败后回退。
+		pwAuth = inventory.NewAuthPasswordPrompt()
+	}
 	if err != nil {
 		return nil, err
 	}
-	if privKey == nil && agentAuth == nil && kiAuth == nil && !policy.BatchMode() && policy.PasswordAuthentication() {
-		// 公钥与 Keyboard-Interactive 均禁用但允许非批处理口令认证时，回退至可选无 Vault 引用的交互口令认证。
-		return inventory.NewAuthPasswordPrompt(), nil
-	}
-	return assembleOrderedAuth(policy.IdentityFiles().IsSet(), privKey, agentAuth, kiAuth)
+	return assembleOrderedAuth(policy.IdentityFiles().IsSet(), privKey, agentAuth, kiAuth, pwAuth)
 }
 
-func assembleOrderedAuth(explicitKeys bool, privKey, agentAuth, kiAuth inventory.AuthMethod) (inventory.AuthMethod, error) {
-	// 显式指定 IdentityFile 时私钥优先，否则按 OpenSSH 默认顺序 Agent -> 私钥 -> 质询。
-	raw := pickIf(explicitKeys, [3]inventory.AuthMethod{privKey, agentAuth, kiAuth}, [3]inventory.AuthMethod{agentAuth, privKey, kiAuth})
-	methods := make([]inventory.AuthMethod, 0, 3)
+func assembleOrderedAuth(explicitKeys bool, privKey, agentAuth, kiAuth, pwAuth inventory.AuthMethod) (inventory.AuthMethod, error) {
+	// 显式指定 IdentityFile 时私钥优先，否则按 OpenSSH 默认顺序 Agent -> 私钥 -> 质询 -> 惰性口令。
+	raw := pickIf(explicitKeys,
+		[4]inventory.AuthMethod{privKey, agentAuth, kiAuth, pwAuth},
+		[4]inventory.AuthMethod{agentAuth, privKey, kiAuth, pwAuth},
+	)
+	methods := make([]inventory.AuthMethod, 0, 4)
 	for _, m := range raw {
 		if m != nil && m.IsValid() {
 			methods = append(methods, m)

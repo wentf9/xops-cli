@@ -23,6 +23,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -141,7 +142,7 @@ func (s *Service) buildLogGateRequest(req LogStreamRequest, hop plan.HopSpec, no
 	if s.enforceStrictPaths() && req.Target.Kind() == LogTargetFile {
 		canonFn = s.makeLogFileCanonicalizer(req.Plan, bindSpec, req.Target.FilePath())
 	}
-	return newObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, extractObsCommandTexts(cmd), canonFn, req.Approval, req.OperationStream)
+	return newObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, cmdtexts.FromRawScript(cmd), canonFn, req.Approval, req.OperationStream)
 }
 
 func (s *Service) makeLogFileCanonicalizer(connPlan plan.SealedConnectionPlan, baseSpec security.OperationBindingSpec, target pathalg.RemotePath) gate.CanonicalizeFunc {
@@ -255,7 +256,7 @@ func buildMetricsGateRequest(req MetricsStreamRequest, hop plan.HopSpec, nodeID 
 		Capability: security.CapabilityInspect, Tool: toolObservability, Action: "stream_metrics",
 		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
 		Parameters: map[string]string{"interval": p.interval.String(), "max_samples": strconv.Itoa(p.maxSamples), "top_processes": strconv.Itoa(p.topN), "sort_by": p.sortBy.String()},
-	}, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream metrics (%d samples) on %s", p.maxSamples, nodeID), nil, extractObsCommandTexts(p.script), nil, req.Approval, req.OperationStream)
+	}, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream metrics (%d samples) on %s", p.maxSamples, nodeID), nil, cmdtexts.FromRawScript(p.script), nil, req.Approval, req.OperationStream)
 }
 
 // formatMetricsProbeScript 构造纯 POSIX Bourne + awk 的 NDJSON 主机指标采集脚本，

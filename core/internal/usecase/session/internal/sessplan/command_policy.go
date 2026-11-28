@@ -2,7 +2,6 @@ package sessplan
 
 import (
 	"maps"
-	"slices"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -15,9 +14,9 @@ const (
 	// MaxAutoPrivilegeProbeBytes 限制 method=auto 远端提权探测输出字节上限，防止恶意输出耗尽内存。
 	MaxAutoPrivilegeProbeBytes = 4096
 
-	posixAutoPrivProbeCmd = "if command -v sudo >/dev/null 2>&1; then printf 'XOPS_PRIV=sudo\\n'; elif command -v doas >/dev/null 2>&1; then printf 'XOPS_PRIV=doas\\n'; elif command -v su >/dev/null 2>&1; then printf 'XOPS_PRIV=su\\n'; else printf 'XOPS_PRIV=none\\n'; fi"
-	fishAutoPrivProbeCmd  = "if type -q sudo; printf 'XOPS_PRIV=sudo\\n'; else if type -q doas; printf 'XOPS_PRIV=doas\\n'; else if type -q su; printf 'XOPS_PRIV=su\\n'; else; printf 'XOPS_PRIV=none\\n'; end"
-	cshAutoPrivProbeCmd   = `sh -c 'if command -v sudo >/dev/null 2>&1; then printf "XOPS_PRIV=sudo\n"; elif command -v doas >/dev/null 2>&1; then printf "XOPS_PRIV=doas\n"; elif command -v su >/dev/null 2>&1; then printf "XOPS_PRIV=su\n"; else printf "XOPS_PRIV=none\n"; fi'`
+	// UnifiedAutoPrivProbeCmd 是跨 POSIX/fish/csh/tcsh 登录壳统一执行的只读提权工具探针
+	// （优先级 sudo > doas > su；内层经 /bin/sh -c 隔离词法并以 XOPS_PRIV= 前缀防 MOTD 污染）。
+	UnifiedAutoPrivProbeCmd = `/bin/sh -c 'for c in sudo doas su; do command -v "$c" >/dev/null 2>&1 && { printf "XOPS_PRIV=%s\n" "$c"; exit 0; }; done; printf "XOPS_PRIV=none\n"'`
 )
 
 // ExecutionInheritanceSpec 描述 6 级执行启动配置继承链的各层可选输入；
@@ -28,36 +27,6 @@ type ExecutionInheritanceSpec struct {
 	PlaybookSettings algebraic.Option[execution.LaunchProfile]
 	Node             algebraic.Option[execution.LaunchProfile]
 	Global           algebraic.Option[execution.LaunchProfile]
-}
-
-// ExtractCommandTexts 提取供 gate.GateRequestSpec.CommandTexts 内存期黑名单 Glob 匹配使用的命令文本切片：
-// 覆盖原始命令/脚本文本、多行脚本逐行正文、Argv 规范拼接串及各独立参数项，去重保序；
-// 返回值仅供评估期内存借用，严禁写入 OperationBinding、审计、事件流或展示摘要。
-func ExtractCommandTexts(cmd execution.CommandPlan) []string {
-	if !cmd.IsValid() {
-		return nil
-	}
-	var out []string
-	appendUnique := func(s string) {
-		if s != "" && !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	if raw := cmd.Command(); raw != "" {
-		appendUnique(raw)
-		if strings.ContainsAny(raw, "\r\n") {
-			for line := range strings.SplitSeq(raw, "\n") {
-				appendUnique(strings.TrimSpace(line))
-			}
-		}
-	}
-	if argv := cmd.Argv(); len(argv) > 0 {
-		appendUnique(strings.Join(argv, " "))
-		for _, arg := range argv {
-			appendUnique(arg)
-		}
-	}
-	return out
 }
 
 // ResolveLaunchProfile 按 6 级继承链（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）
@@ -140,20 +109,22 @@ func MergeSessionEnv(sendEnv, setEnv map[string]string) map[string]string {
 	return out
 }
 
-// BuildPrivilegeAutoProbePlan 构造面向 method=auto 的方言感知只读提权工具探测计划（优先级 sudo > doas > su）；
+// ValidatePrivilegeOuterDialect 校验远端提权外层登录壳方言，对 Windows 方言（PowerShell/Cmd）立即失败关闭返回 ports.ErrUnsupported。
+func ValidatePrivilegeOuterDialect(dialect execution.LaunchDialect) error {
+	if dialect == execution.DialectPowerShell || dialect == execution.DialectCmd {
+		return domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_dialect"))
+	}
+	return nil
+}
+
+// BuildPrivilegeAutoProbePlan 构造面向 method=auto 的跨壳统一只读提权工具探测计划（优先级 sudo > doas > su）；
 // 对 PowerShell/Cmd 或未知非法方言严格失败关闭。
 func BuildPrivilegeAutoProbePlan(dialect execution.LaunchDialect) (execution.CommandPlan, error) {
-	var rawCmd string
 	var dialectOpt algebraic.Option[execution.LaunchDialect]
 	switch dialect {
 	case execution.DialectUnknown, execution.DialectRaw:
-		rawCmd = posixAutoPrivProbeCmd
-	case execution.DialectPOSIX:
-		rawCmd, dialectOpt = posixAutoPrivProbeCmd, algebraic.Some(execution.DialectPOSIX)
-	case execution.DialectFish:
-		rawCmd, dialectOpt = fishAutoPrivProbeCmd, algebraic.Some(execution.DialectFish)
-	case execution.DialectCsh:
-		rawCmd, dialectOpt = cshAutoPrivProbeCmd, algebraic.Some(execution.DialectCsh)
+	case execution.DialectPOSIX, execution.DialectFish, execution.DialectCsh:
+		dialectOpt = algebraic.Some(dialect)
 	case execution.DialectPowerShell, execution.DialectCmd:
 		return ZeroVal[execution.CommandPlan](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_auto_dialect"))
 	default:
@@ -166,7 +137,7 @@ func BuildPrivilegeAutoProbePlan(dialect execution.LaunchDialect) (execution.Com
 		return ZeroVal[execution.CommandPlan](), err
 	}
 	return execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind: execution.PlanKindCommand, Profile: prof, Command: rawCmd,
+		Kind: execution.PlanKindCommand, Profile: prof, Command: UnifiedAutoPrivProbeCmd,
 		MaxOutputBytes: algebraic.Some(uint64(MaxAutoPrivilegeProbeBytes)),
 	})
 }

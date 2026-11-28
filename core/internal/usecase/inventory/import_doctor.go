@@ -84,6 +84,7 @@ type (
 		Healthy            bool                                `json:"healthy"`
 		Revision           algebraic.Option[ports.Revision]    `json:"revision,omitzero"`
 		VaultStatus        algebraic.Option[ports.VaultStatus] `json:"vault_status,omitzero"`
+		StoreStatuses      map[string]ports.VaultStatus        `json:"store_statuses,omitzero"`
 		HostCount          int                                 `json:"host_count"`
 		IdentityCount      int                                 `json:"identity_count"`
 		NodeCount          int                                 `json:"node_count"`
@@ -280,13 +281,8 @@ func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, 
 func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []inventory.PendingSecretRef) DoctorReport {
 	rep := DoctorReport{Healthy: true, ActivePendingCount: len(pending)}
 	if legacyPath := pickIf(strings.TrimSpace(req.LegacyConfigDetectedPath) != "", strings.TrimSpace(req.LegacyConfigDetectedPath), s.legacyConfigDetectedPath); legacyPath != "" {
-		// 仅消费上层组合根经文件名级只读 Stat 注入的纯数据提示，严禁本用例层自行访问旧版文件。
-		appendDoctorFinding(&rep, DoctorFinding{
-			Severity: DoctorSeverityWarn,
-			Code:     "legacy_config_detected",
-			Subject:  security.SanitizePromptText(legacyPath),
-			Message:  "legacy configuration file detected; run xops-migrate to migrate to v2",
-		})
+		// 仅消费上层组合根经文件名级只读 Stat 注入的纯数据提示，严禁本用例层自行访问旧版文件，并以结构化双轨消息输出。
+		addFinding(&rep, DoctorSeverityWarn, "legacy_config_detected", security.SanitizePromptText(legacyPath), domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected), nil)
 	}
 	for _, p := range pending {
 		addFinding(&rep, DoctorSeverityInfo, "active_pending_secret_pin", p.Ref.String(), domi18n.NewMessage(domi18n.KeyUCDoctorPendingSecretPin, domi18n.BoundStr("owner", p.OwnerID)), nil)
@@ -306,10 +302,11 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []in
 	}
 	rep.SecretRefCount = len(allRefs)
 	vRes := credential.InspectVaultAndSecrets(ctx, credential.VaultSecretCheckSpec{
-		Vault: s.vault, VaultControl: s.vaultControl, AllRefs: allRefs,
+		Vault: s.vault, VaultControl: s.vaultControl, VaultControlRouter: s.vaultControlRouter, AllRefs: allRefs,
 		GraphKnownStores: graphStores, ExtraKnownStores: s.knownStores, ProbeSecrets: req.CheckVaultSecrets,
 	})
 	rep.VaultStatus = vRes.VaultStatus
+	rep.StoreStatuses = vRes.StoreStatuses
 	for _, f := range vRes.Findings {
 		appendDoctorFinding(&rep, f)
 	}

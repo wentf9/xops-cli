@@ -20,16 +20,18 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // TargetMeta 是供纯规划/摘要/路径收集函数使用的轻量只读节点投影，与父包 TargetNode 解耦。
 type TargetMeta struct {
-	NodeID    inventory.NodeID
-	Plan      plan.SealedConnectionPlan
-	Tags      []inventory.Tag
-	Privilege algebraic.Option[inventory.PrivilegePolicy]
+	NodeID               inventory.NodeID
+	Plan                 plan.SealedConnectionPlan
+	Tags                 []inventory.Tag
+	Privilege            algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegePasswordRef algebraic.Option[secret.Ref]
 }
 
 // MergeStringMaps 合并基础变量表与覆盖变量表，返回新映射（双空返回 nil）。

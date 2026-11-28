@@ -8,24 +8,27 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-func TestExtractCommandPlanTextsAndMultilineSplitting(t *testing.T) {
+func TestExtractCommandPlanTextsAndPlaybookScriptBypassGuard(t *testing.T) {
 	shProf, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeInherit)
 	if err != nil {
 		t.Fatalf("POSIXLaunchProfile: %v", err)
 	}
 	cmdArgv, err := execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind: execution.PlanKindCommand, Profile: shProf, Argv: []string{"curl", "https://example.invalid"},
+		Kind: execution.PlanKindCommand, Profile: shProf, Argv: []string{"sh", "deploy.sh", "--force"},
 	})
 	if err != nil {
 		t.Fatalf("NewCommandPlan argv: %v", err)
 	}
-	if got := autoplan.ExtractCommandPlanTexts(cmdArgv); !slices.Equal(got, []string{"curl https://example.invalid"}) {
-		t.Fatalf("unexpected argv texts: %v", got)
+	wantArgv := []string{"sh deploy.sh --force", "sh", "deploy.sh", "--force"}
+	if got := cmdtexts.FromCommandPlan(cmdArgv); !slices.Equal(got, wantArgv) {
+		t.Fatalf("unexpected argv texts: got=%v want=%v", got, wantArgv)
 	}
 	cmdMulti, err := execution.NewCommandPlan(execution.CommandPlanSpec{
 		Kind: execution.PlanKindCommand, Profile: shProf, Command: "echo a\r\n  curl https://x  \n\necho a",
@@ -33,10 +36,47 @@ func TestExtractCommandPlanTextsAndMultilineSplitting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCommandPlan multiline: %v", err)
 	}
-	gotMulti := autoplan.ExtractCommandPlanTexts(cmdMulti)
+	gotMulti := cmdtexts.FromCommandPlan(cmdMulti)
 	wantMulti := []string{"echo a\r\n  curl https://x  \n\necho a", "echo a", "curl https://x"}
 	if !slices.Equal(gotMulti, wantMulti) {
 		t.Fatalf("unexpected multiline texts: got=%v want=%v", gotMulti, wantMulti)
+	}
+
+	// 验证 StepScript 同时提取 Source 完整路径、基名、脚本正文及多参独立参数（杜绝路径/基名/多参绕过黑名单）。
+	scSrc, err := pathalg.ParseLocalSourcePath("/ops/scripts/drop_prod.sh")
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath: %v", err)
+	}
+	scAct, err := playbook.NewStepScript(playbook.StepScriptSpec{
+		Source: scSrc, SymlinkPolicy: pathalg.SymlinkReject, Args: []string{"--env", "danger.sh", "--ok"},
+	})
+	if err != nil {
+		t.Fatalf("NewStepScript: %v", err)
+	}
+	sid, _ := playbook.ParseStepID("s1")
+	st, err := playbook.NewStep(playbook.StepSpec{ID: sid, Name: "run", Action: scAct})
+	if err != nil {
+		t.Fatalf("NewStep: %v", err)
+	}
+	pbID, _ := playbook.ParsePlaybookID("pb-sc-texts")
+	sel, _ := playbook.NewTargetSelector(playbook.TargetSelectorSpec{All: true})
+	pb, err := playbook.NewPlaybook(playbook.PlaybookSpec{
+		Version: playbook.VersionV2, ID: pbID, Name: "script texts", OnError: playbook.OnErrorFailFast,
+		Target: sel, Steps: algebraic.NewNonEmpty(st),
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybook: %v", err)
+	}
+	nid, _ := inventory.ParseNodeID("n1")
+	srcs := map[string][]byte{autoplan.SourceCacheKey(scSrc, pathalg.SymlinkReject): []byte("echo safe\n")}
+	gotPB, err := autoplan.CollectPlaybookCommandTexts(pb, []autoplan.TargetMeta{{NodeID: nid}}, srcs)
+	if err != nil {
+		t.Fatalf("CollectPlaybookCommandTexts: %v", err)
+	}
+	for _, want := range []string{"/ops/scripts/drop_prod.sh", "drop_prod.sh", "echo safe", "--env danger.sh --ok", "danger.sh"} {
+		if !slices.Contains(gotPB, want) {
+			t.Fatalf("CollectPlaybookCommandTexts 缺失 %q，实际=%v", want, gotPB)
+		}
 	}
 }
 
@@ -88,11 +128,14 @@ func TestSixLevelExecutionAndPrivilegePrecedence(t *testing.T) {
 	if autoplan.HasActivePrivilege(eff) {
 		t.Fatalf("step explicit none must override lower sudo/doas")
 	}
-	if m, ok := autoplan.ParseAutoProbePrivilegeMethod("  doas \n"); !ok || m != ports.PrivilegeMethodDoas {
-		t.Fatalf("expected doas probe parse, got (%v, %v)", m, ok)
+	if m, ok := autoplan.ParseAutoProbePrivilegeMethod("Welcome MOTD\n  XOPS_PRIV=doas \n"); !ok || m != ports.PrivilegeMethodDoas {
+		t.Fatalf("expected doas probe parse with MOTD tolerance, got (%v, %v)", m, ok)
 	}
-	if _, ok := autoplan.ParseAutoProbePrivilegeMethod("unknown"); ok {
-		t.Fatalf("unknown probe output must fail closed")
+	if _, ok := autoplan.ParseAutoProbePrivilegeMethod("XOPS_PRIV=none\n"); ok {
+		t.Fatalf("XOPS_PRIV=none must fail closed")
+	}
+	if _, ok := autoplan.ParseAutoProbePrivilegeMethod("doas\n"); ok {
+		t.Fatalf("bare MOTD word without XOPS_PRIV= prefix must fail closed")
 	}
 }
 

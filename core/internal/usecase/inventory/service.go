@@ -34,6 +34,7 @@ type ServiceConfig struct {
 	Gate                     gate.Authorizer
 	Vault                    ports.SecretVault
 	VaultControl             ports.VaultControlPort
+	VaultControlRouter       ports.VaultControlRouter
 	KeySigner                ports.KeySignerPort
 	Interaction              ports.InteractionPort
 	Credential               *credential.Service
@@ -60,6 +61,7 @@ type Service struct {
 	gate                     gate.Authorizer
 	vault                    ports.SecretVault
 	vaultControl             ports.VaultControlPort
+	vaultControlRouter       ports.VaultControlRouter
 	keySigner                ports.KeySignerPort
 	interaction              ports.InteractionPort
 	credSvc                  *credential.Service
@@ -100,14 +102,15 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		openSSH: cfg.OpenSSH, env: cfg.Env, globalOptions: cfg.GlobalOptions.Compose(option.UnsetOptionLayer()),
 		defaultExecution: cfg.DefaultExecution, legacyConfigDetectedPath: strings.TrimSpace(cfg.LegacyConfigDetectedPath),
 		maxJumpDepth: maxDepth, store: cfg.Store, gate: cfg.Gate, vault: cfg.Vault, vaultControl: cfg.VaultControl,
-		keySigner: cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
+		vaultControlRouter: cfg.VaultControlRouter,
+		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores,
 		defaultEnrollTTL: pickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
 		activePins:       make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
 	}
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
 		if svc.credSvc, err = credential.NewService(credential.ServiceConfig{
-			Gate: svc.gate, Vault: svc.vault, VaultControl: svc.vaultControl, Store: svc.store,
+			Gate: svc.gate, Vault: svc.vault, VaultControl: svc.vaultControl, VaultControlRouter: svc.vaultControlRouter, Store: svc.store,
 			Interaction: svc.interaction, Clock: svc.clock, Entropy: svc.entropy, PendingRefs: svc,
 		}); err != nil {
 			return nil, domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyUCInvInitCredSvcFailed)
@@ -238,21 +241,58 @@ func virtualHostsToJumpNodes(vhs []ports.OpenSSHVirtualHost) ([]inventory.OpenSS
 	return out, nil
 }
 
-// resolveAuthoritativeKnownStores 查询实时权威凭据存储白名单：
-// 若配置了 VaultControlPort 且 Status 失败则严格失败关闭报错；仅无实时存储源时才回退 base.KnownStores()。
+// resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
+// 任一单库或路由存储控制器的 ControlFor/Status 失败或返回 nil 均在写路径严格失败关闭报错，
+// 仅当三源均未配置时才回退 base.KnownStores()。
 func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inventory.Graph) ([]string, error) {
-	var vaultStores []string
+	if len(s.knownStores) == 0 && s.vaultControl == nil && s.vaultControlRouter == nil {
+		return base.KnownStores(), nil
+	}
+	vaultStores, err := s.collectLiveVaultKnownStores(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return credential.MergeSortedUniqueStrings(s.knownStores, vaultStores), nil
+}
+
+func (s *Service) collectLiveVaultKnownStores(ctx context.Context) ([]string, error) {
+	var out []string
 	if s.vaultControl != nil {
 		st, err := s.vaultControl.Status(ctx)
 		if err != nil {
 			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
 		}
-		vaultStores = st.KnownStores()
+		out = append(out, st.KnownStores()...)
 	}
-	if live := credential.MergeSortedUniqueStrings(s.knownStores, vaultStores); len(live) > 0 {
-		return live, nil
+	if s.vaultControlRouter != nil {
+		routed, err := collectRoutedVaultKnownStores(ctx, s.vaultControlRouter)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, routed...)
 	}
-	return base.KnownStores(), nil
+	return out, nil
+}
+
+func collectRoutedVaultKnownStores(ctx context.Context, router ports.VaultControlRouter) ([]string, error) {
+	stores := credential.MergeSortedUniqueStrings(router.ControlledStores(), nil)
+	var out []string
+	for _, storeName := range stores {
+		out = append(out, storeName)
+		ctrl, err := router.ControlFor(storeName)
+		if err != nil {
+			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
+		}
+		if ctrl == nil {
+			return nil, domi18n.Wrap(credential.ErrVaultControlUnavailable, domi18n.KeyUCInvQueryStoresFailed)
+		}
+		st, err := ctrl.Status(ctx)
+		if err != nil {
+			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
+		}
+		out = append(out, st.KnownStores()...)
+	}
+	return out, nil
 }
 func (s *Service) buildValidatedGraph(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) (inventory.Graph, error) {
 	openSSH, err := s.collectOpenSSHJumpNodes(ctx)

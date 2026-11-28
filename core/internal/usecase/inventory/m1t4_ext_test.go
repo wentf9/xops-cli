@@ -12,6 +12,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
@@ -342,7 +343,7 @@ func assertOpenSSHPasswordFallbackAndZeroRT(t *testing.T, svc *ucinv.Service) {
 		t.Fatalf("全部认证禁用期望 ErrNoAuthMethod，实际=%v", err)
 	}
 	var zeroRT ucinv.ResolvedTarget
-	if zeroRT.Privilege().IsSome() || zeroRT.PrivilegePasswordRef().IsSome() || zeroRT.EffectiveDefaultProfile().IsValid() {
+	if zeroRT.NodeExecution().IsSome() || zeroRT.Privilege().IsSome() || zeroRT.PrivilegePasswordRef().IsSome() || zeroRT.EffectiveDefaultProfile().IsValid() {
 		t.Fatalf("零值 ResolvedTarget 访问器必须失败关闭")
 	}
 }
@@ -393,34 +394,38 @@ func TestInventory_DefaultExecutionGlobalLayerAndDoctorLegacyHint(t *testing.T) 
 
 func assertGlobalExecutionInheritance(t *testing.T, svcGlobal, svcPlain *ucinv.Service, fishProf, cshProf execution.LaunchProfile) {
 	t.Helper()
-	ctx := context.Background()
-	rtInherit, err := svcGlobal.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "node-inherit"})
+	noneProf := algebraic.None[execution.LaunchProfile]()
+	assertResolvedExecutionTriple(t, svcGlobal, "node-inherit", noneProf, algebraic.Some(fishProf), fishProf)
+	assertResolvedExecutionTriple(t, svcGlobal, "node-csh", algebraic.Some(cshProf), algebraic.Some(cshProf), cshProf)
+	assertResolvedExecutionTriple(t, svcGlobal, "dev@10.30.0.99", noneProf, algebraic.Some(fishProf), fishProf)
+	assertResolvedExecutionTriple(t, svcPlain, "node-inherit", noneProf, noneProf, execution.DefaultServerLaunchProfile())
+}
+
+func assertResolvedExecutionTriple(
+	t *testing.T,
+	svc *ucinv.Service,
+	target string,
+	wantNode, wantDef algebraic.Option[execution.LaunchProfile],
+	wantEff execution.LaunchProfile,
+) {
+	t.Helper()
+	rt, err := svc.ResolveTarget(context.Background(), ucinv.ResolveTargetRequest{Target: target})
 	if err != nil {
-		t.Fatalf("ResolveTarget(node-inherit): %v", err)
+		t.Fatalf("ResolveTarget(%s): %v", target, err)
 	}
-	if p, ok := rtInherit.DefaultProfile().Get(); !ok || !p.Equal(fishProf) || !rtInherit.EffectiveDefaultProfile().Equal(fishProf) {
-		t.Fatalf("无节点 Execution 时应继承 Global(fish): got=%+v ok=%v", p, ok)
+	assertOptLaunchProfile(t, target+".NodeExecution", rt.NodeExecution(), wantNode)
+	assertOptLaunchProfile(t, target+".DefaultProfile", rt.DefaultProfile(), wantDef)
+	if !rt.EffectiveDefaultProfile().Equal(wantEff) {
+		t.Fatalf("%s.EffectiveDefaultProfile 失配: got=%+v want=%+v", target, rt.EffectiveDefaultProfile(), wantEff)
 	}
-	rtOverride, err := svcGlobal.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "node-csh"})
-	if err != nil {
-		t.Fatalf("ResolveTarget(node-csh): %v", err)
-	}
-	if p, ok := rtOverride.DefaultProfile().Get(); !ok || !p.Equal(cshProf) {
-		t.Fatalf("节点 Execution(csh) 应覆盖 Global(fish): got=%+v ok=%v", p, ok)
-	}
-	rtAdHoc, err := svcGlobal.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "dev@10.30.0.99"})
-	if err != nil {
-		t.Fatalf("ResolveTarget(adhoc): %v", err)
-	}
-	if p, ok := rtAdHoc.DefaultProfile().Get(); !ok || !p.Equal(fishProf) {
-		t.Fatalf("AdHoc 目标应继承 Global(fish): got=%+v ok=%v", p, ok)
-	}
-	rtNoGlobal, err := svcPlain.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "node-inherit"})
-	if err != nil {
-		t.Fatalf("ResolveTarget(no global): %v", err)
-	}
-	if rtNoGlobal.DefaultProfile().IsSome() || !rtNoGlobal.EffectiveDefaultProfile().Equal(execution.DefaultServerLaunchProfile()) {
-		t.Fatalf("未设 Node/Global 时应回退 server: %+v", rtNoGlobal.EffectiveDefaultProfile())
+}
+
+func assertOptLaunchProfile(t *testing.T, label string, got, want algebraic.Option[execution.LaunchProfile]) {
+	t.Helper()
+	wp, wOK := want.Get()
+	gp, gOK := got.Get()
+	if gOK != wOK || (wOK && !gp.Equal(wp)) {
+		t.Fatalf("%s 失配: got=(%+v,%v) want=(%+v,%v)", label, gp, gOK, wp, wOK)
 	}
 }
 
@@ -468,6 +473,10 @@ func assertHasLegacyFinding(t *testing.T, rep ucinv.DoctorReport, wantPath strin
 	f := rep.Findings[idx]
 	if f.Severity != ucinv.DoctorSeverityWarn || f.Subject != wantPath || !strings.Contains(f.Message, "xops-migrate") {
 		t.Fatalf("legacy_config_detected 告警内容失配: %+v", f)
+	}
+	locMsg, hasLoc := f.Localized.Get()
+	if !hasLoc || locMsg.ID() != domi18n.KeyUCDoctorLegacyConfigDetected || locMsg.Canonical() != f.Message {
+		t.Fatalf("legacy_config_detected 缺失双轨结构化 Localized: loc=%+v has=%v msg=%q", locMsg, hasLoc, f.Message)
 	}
 	raw, err := jsonv2.Marshal(rep)
 	if err != nil {

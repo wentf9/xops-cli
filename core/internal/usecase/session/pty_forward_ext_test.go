@@ -776,8 +776,8 @@ type cancelingForwarder struct {
 	lastHandle ports.ForwardHandle
 }
 
-func (f *cancelingForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
-	h, err := f.inner.StartForward(ctx, transport, spec)
+func (f *cancelingForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts ports.ForwardBindOptions) (ports.ForwardHandle, error) {
+	h, err := f.inner.StartForward(ctx, transport, spec, opts)
 	f.lastHandle = h
 	if f.onStart != nil {
 		f.onStart()
@@ -827,7 +827,7 @@ type failingForwarder struct {
 	last *failingForwardHandle
 }
 
-func (f *failingForwarder) StartForward(_ context.Context, _ ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
+func (f *failingForwarder) StartForward(_ context.Context, _ ports.TunnelTransport, spec ports.ForwardSpec, _ ports.ForwardBindOptions) (ports.ForwardHandle, error) {
 	h := &failingForwardHandle{spec: spec, boundAddr: spec.BindAddr(), doneCh: make(chan struct{})}
 	f.last = h
 	return h, nil

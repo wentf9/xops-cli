@@ -15,6 +15,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -122,7 +123,7 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 		Plan: in.Plan, TargetHop: in.TargetHop, NodeID: in.NodeID, Action: "exec_privileged",
 		Summary: fmt.Sprintf("%s: %s", methodLabel, cmd.RedactedSummary()),
 		Risk:    eval.Risk, Verdict: eval.Verdict, CmdDigest: algebraic.Some(cmdDig), Paths: paths, RecursivePaths: in.RecursivePaths,
-		CommandTexts: ExtractCommandTexts(cmd),
+		CommandTexts: cmdtexts.FromCommandPlan(cmd),
 		Params: map[string]string{
 			"user": in.TargetHop.Username().String(), "privilege_method": methodLabel, "target_user": targetUser,
 			"non_interactive": strconv.FormatBool(nonInteractive), "scope_escalated": strconv.FormatBool(eval.Escalated),

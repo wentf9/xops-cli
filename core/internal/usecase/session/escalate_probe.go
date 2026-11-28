@@ -275,49 +275,102 @@ func (s *Service) runAuthorizedPrivilege(ctx context.Context, req PrivilegeExecR
 }
 
 func (s *Service) materializePrivilegeRequest(ctx context.Context, lease *pool.Lease, resolved resolvedPrivilegePlan) (ports.PrivilegeRequest, error) {
-	if priv, ok := resolved.concrete.Get(); ok {
-		return priv, nil
+	if err := sessplan.ValidatePrivilegeOuterDialect(resolved.cmd.Profile().Dialect()); err != nil {
+		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
-	method, err := s.probeAutoPrivilegeOnLease(ctx, lease, resolved.cmd.Profile().Dialect())
+	if priv, ok := resolved.concrete.Get(); ok {
+		return s.materializeStaticPrivilegeRequest(ctx, lease, resolved.cmd, priv)
+	}
+	method, probedDialect, err := s.probeAutoPrivilegeOnLease(ctx, lease, resolved.cmd.Profile().Dialect())
+	if err != nil {
+		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
+	}
+	cmd, err := reprojectOuterDialect(resolved.cmd, probedDialect)
 	if err != nil {
 		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
 	}
 	return ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
-		Method: method, Command: resolved.cmd, TargetUser: resolved.targetUser,
+		Method: method, Command: cmd, TargetUser: resolved.targetUser,
 		NonInteractive: resolved.nonInteractive, Timeout: resolved.timeout,
 	})
 }
 
-func (s *Service) probeAutoPrivilegeOnLease(ctx context.Context, lease *pool.Lease, hintDialect execution.LaunchDialect) (ports.PrivilegeMethod, error) {
+func (s *Service) materializeStaticPrivilegeRequest(
+	ctx context.Context,
+	lease *pool.Lease,
+	cmd execution.CommandPlan,
+	priv ports.PrivilegeRequest,
+) (ports.PrivilegeRequest, error) {
+	if cmd.Profile().Dialect() != execution.DialectUnknown || s.cfg.ShellProbe == nil {
+		return priv, nil
+	}
+	probedDialect, err := s.probePrivilegeOuterDialect(ctx, lease)
+	if err != nil {
+		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
+	}
+	reproj, err := reprojectOuterDialect(cmd, probedDialect)
+	if err != nil {
+		return sessplan.ZeroVal[ports.PrivilegeRequest](), err
+	}
+	return ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+		Method: priv.Method(), Command: reproj, TargetUser: priv.TargetUser(),
+		NonInteractive: priv.NonInteractive(), Timeout: priv.Timeout(), PromptPattern: priv.PromptPattern(),
+	})
+}
+
+func reprojectOuterDialect(cmd execution.CommandPlan, probed execution.LaunchDialect) (execution.CommandPlan, error) {
+	if cmd.Profile().Dialect() != execution.DialectUnknown || probed == execution.DialectUnknown {
+		return cmd, nil
+	}
+	reproj, err := cmd.WithOuterDialect(probed)
+	if err != nil {
+		return sessplan.ZeroVal[execution.CommandPlan](), domi18n.WrapSentinel(ErrInvalidRequest, err)
+	}
+	return reproj, nil
+}
+
+func (s *Service) probePrivilegeOuterDialect(ctx context.Context, lease *pool.Lease) (execution.LaunchDialect, error) {
+	raw, err := s.cfg.ShellProbe.ProbeShell(ctx, lease)
+	if err != nil {
+		return execution.DialectUnknown, err
+	}
+	norm, err := sessplan.NormalizeShellProbeResult(raw)
+	if err != nil {
+		return execution.DialectUnknown, err
+	}
+	if err := sessplan.ValidatePrivilegeOuterDialect(norm.Dialect()); err != nil {
+		return norm.Dialect(), err
+	}
+	return norm.Dialect(), nil
+}
+
+func (s *Service) probeAutoPrivilegeOnLease(ctx context.Context, lease *pool.Lease, hintDialect execution.LaunchDialect) (ports.PrivilegeMethod, execution.LaunchDialect, error) {
 	dialect := hintDialect
 	if dialect == execution.DialectUnknown && s.cfg.ShellProbe != nil {
-		raw, err := s.cfg.ShellProbe.ProbeShell(ctx, lease)
+		probed, err := s.probePrivilegeOuterDialect(ctx, lease)
 		if err != nil {
-			return ports.PrivilegeMethodInvalid, err
+			return ports.PrivilegeMethodInvalid, execution.DialectUnknown, err
 		}
-		norm, err := sessplan.NormalizeShellProbeResult(raw)
-		if err != nil {
-			return ports.PrivilegeMethodInvalid, err
-		}
-		dialect = norm.Dialect()
+		dialect = probed
 	}
 	probePlan, err := sessplan.BuildPrivilegeAutoProbePlan(dialect)
 	if err != nil {
-		return ports.PrivilegeMethodInvalid, err
+		return ports.PrivilegeMethodInvalid, dialect, err
 	}
 	sess, err := lease.OpenSession(ctx)
 	if err != nil {
-		return ports.PrivilegeMethodInvalid, err
+		return ports.PrivilegeMethodInvalid, dialect, err
 	}
 	defer func() { _ = sess.Close() }()
 	outBuf := sessplan.NewBoundedBuffer(sessplan.MaxAutoPrivilegeProbeBytes)
 	if err := sess.Start(ctx, probePlan, ports.ExecStreams{Stdout: outBuf, Stderr: io.Discard}); err != nil {
-		return ports.PrivilegeMethodInvalid, err
+		return ports.PrivilegeMethodInvalid, dialect, err
 	}
 	if _, err := sess.Wait(ctx); err != nil {
-		return ports.PrivilegeMethodInvalid, err
+		return ports.PrivilegeMethodInvalid, dialect, err
 	}
-	return sessplan.ParsePrivilegeAutoProbeOutput(outBuf.String())
+	method, err := sessplan.ParsePrivilegeAutoProbeOutput(outBuf.String())
+	return method, dialect, err
 }
 
 func (s *Service) buildPrivilegeStreams(ctx context.Context, req PrivilegeExecRequest, cmd execution.CommandPlan, targetHop plan.HopSpec, emitter *sessplan.OperationEmitter) (ports.ExecStreams, error) {
@@ -383,7 +436,7 @@ func (s *Service) ProbePrivilegeMethod(ctx context.Context, req ProbeShellReques
 			defer cancel()
 			return nil, s.cfg.Pool.WithLease(runCtx, req.Plan, func(leaseCtx context.Context, lease *pool.Lease) error {
 				var pErr error
-				method, pErr = s.probeAutoPrivilegeOnLease(leaseCtx, lease, execution.DialectUnknown)
+				method, _, pErr = s.probeAutoPrivilegeOnLease(leaseCtx, lease, execution.DialectUnknown)
 				return pErr
 			})
 		}); gateErr != nil {

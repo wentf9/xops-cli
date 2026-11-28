@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,16 +14,26 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
+	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// PrivilegeAutoProbeCommand 是在远端会话中按固定确定性优先序（sudo > doas > su）探测可用提权工具的只读命令；
-// 外层使用无换行、无嵌套单引号的 /bin/sh -c 包装，兼容 POSIX / fish / csh / tcsh 默认登录壳。
-const PrivilegeAutoProbeCommand = `/bin/sh -c 'for c in sudo doas su; do command -v "$c" >/dev/null 2>&1 && { printf "%s\n" "$c"; exit 0; }; done; exit 1'`
+// PrivilegeAutoProbeCommand 是在远端会话中按固定确定性优先序（sudo > doas > su）探测可用提权工具的跨壳统一只读命令；
+// 外层采用无换行、无嵌套单引号的 /bin/sh -c 包装（兼容 POSIX / fish / csh / tcsh），输出 XOPS_PRIV= 前缀防 MOTD 污染。
+const PrivilegeAutoProbeCommand = `/bin/sh -c 'for c in sudo doas su; do command -v "$c" >/dev/null 2>&1 && { printf "XOPS_PRIV=%s\n" "$c"; exit 0; }; done; printf "XOPS_PRIV=none\n"'`
 
-// MaxPrivilegeProbeOutputBytes 限制提权自动探测捕获的远端标准输出上限（仅需单行工具名）。
-const MaxPrivilegeProbeOutputBytes uint64 = 256
+// MaxPrivilegeProbeOutputBytes 限制提权自动探测捕获的远端标准输出上限（兼容前置 MOTD 且防 OOM）。
+const MaxPrivilegeProbeOutputBytes uint64 = 4096
+
+const nodePrivilegeDigestDomainTag = "xops.automation.node_privilege.v1"
+
+// IsUnsupportedPrivilegeDialect 报告给定外层方言是否为不支持 POSIX 提权的 Windows 方言（PowerShell/Cmd）。
+func IsUnsupportedPrivilegeDialect(d execution.LaunchDialect) bool {
+	return d == execution.DialectPowerShell || d == execution.DialectCmd
+}
 
 // ResolveEffectivePrivilege 按严格优先序（CLI > Playbook step > Playbook settings > Node > None）求解生效提权策略；
 // 任意高优先级显式声明 PrivilegePolicyNone 将覆盖低优先级提权设置并关闭提权。
@@ -58,18 +69,22 @@ func MapConcretePrivilegeMethod(kind inventory.PrivilegePolicyKind) (ports.Privi
 	}
 }
 
-// ParseAutoProbePrivilegeMethod 解析自动提权探针标准输出为具体三态 ports.PrivilegeMethod；未识别一律失败关闭。
+// ParseAutoProbePrivilegeMethod 逐行解析统一自动提权探针标准输出（XOPS_PRIV=sudo/doas/su）为具体三态 ports.PrivilegeMethod；
+// 命中 XOPS_PRIV=none 或缺失合法标记时严格失败关闭，防 MOTD 文本误匹配。
 func ParseAutoProbePrivilegeMethod(stdout string) (ports.PrivilegeMethod, bool) {
-	switch strings.TrimSpace(stdout) {
-	case "sudo":
-		return ports.PrivilegeMethodSudo, true
-	case "doas":
-		return ports.PrivilegeMethodDoas, true
-	case "su":
-		return ports.PrivilegeMethodSu, true
-	default:
-		return ports.PrivilegeMethodInvalid, false
+	for line := range strings.SplitSeq(stdout, "\n") {
+		switch strings.TrimSpace(line) {
+		case "XOPS_PRIV=sudo":
+			return ports.PrivilegeMethodSudo, true
+		case "XOPS_PRIV=doas":
+			return ports.PrivilegeMethodDoas, true
+		case "XOPS_PRIV=su":
+			return ports.PrivilegeMethodSu, true
+		case "XOPS_PRIV=none":
+			return ports.PrivilegeMethodInvalid, false
+		}
 	}
+	return ports.PrivilegeMethodInvalid, false
 }
 
 // FormatPrivilegePolicy 将持久化提权策略格式化为确定性绑定参数串（对自定义正则仅记录 SHA-256 前缀避免原文泄漏）。
@@ -83,6 +98,134 @@ func FormatPrivilegePolicy(p inventory.PrivilegePolicy) string {
 		s += "/prompt=" + hex.EncodeToString(sum[:8])
 	}
 	return s
+}
+
+// PlaybookPrivilegeBindingSpec 描述 Playbook 两步审批全维度提权绑定所需的只读元数据（0 明文）。
+type PlaybookPrivilegeBindingSpec struct {
+	Playbook          playbook.Playbook
+	Targets           []TargetMeta
+	CLIPrivilege      algebraic.Option[inventory.PrivilegePolicy]
+	SettingsPrivilege algebraic.Option[inventory.PrivilegePolicy]
+	TargetUser        algebraic.Option[option.Username]
+	PasswordRef       algebraic.Option[secret.Ref]
+	PromptPassword    bool
+}
+
+// AppendPlaybookPrivilegeBindingParams 将 Playbook 提权目标用户、脱敏口令引用、交互提示位与
+// 按 NodeID 升序计算的节点/步骤提权策略摘要写入 OperationBinding.Parameters，防 Round-1/Round-2 审批篡改。
+func AppendPlaybookPrivilegeBindingParams(params map[string]string, spec PlaybookPrivilegeBindingSpec) error {
+	digest, err := DigestNodePrivilegePolicies(
+		spec.Playbook, spec.Targets, spec.CLIPrivilege, spec.SettingsPrivilege,
+	)
+	if err != nil {
+		return err
+	}
+	targetUser := "default:root"
+	if u, ok := spec.TargetUser.Get(); ok && u.IsValid() {
+		targetUser = u.String()
+	}
+	passRef := "none"
+	if ref, ok := spec.PasswordRef.Get(); ok && ref.IsValid() {
+		passRef = "ref:" + ref.String()
+	}
+	params["privilege_target_user"] = targetUser
+	params["privilege_password_ref"] = passRef
+	params["prompt_privilege_password"] = strconv.FormatBool(spec.PromptPassword)
+	params["node_privilege_digest"] = digest.String()
+	return nil
+}
+
+// DigestNodePrivilegePolicies 按 NodeID 升序对每个目标节点的节点级提权策略、脱敏口令引用及
+// 命中该节点的全部步骤生效提权策略做长度前缀 SHA-256 摘要，保证任意节点/步骤提权参数变化必致摘要失配；
+// 遇未知/非法步骤动作类型一律 fail-closed 返回 ErrUnsupportedAction。
+func DigestNodePrivilegePolicies(
+	pb playbook.Playbook,
+	targets []TargetMeta,
+	cliPriv, settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+) (security.Digest, error) {
+	sorted := slices.Clone(targets)
+	slices.SortFunc(sorted, func(a, b TargetMeta) int { return a.NodeID.Compare(b.NodeID) })
+	h := sha256.New()
+	writeLenPrefixed(h, nodePrivilegeDigestDomainTag)
+	writeUint64BE(h, uint64(len(sorted)))
+	steps := pb.StepSlice()
+	for _, t := range sorted {
+		if err := writeNodePrivilegeHash(h, t, steps, cliPriv, settingsPriv); err != nil {
+			var zero security.Digest
+			return zero, err
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return security.DigestFromSHA256(sum), nil
+}
+
+func writeNodePrivilegeHash(
+	w io.Writer,
+	target TargetMeta,
+	steps []playbook.Step,
+	cliPriv, settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+) error {
+	writeLenPrefixed(w, target.NodeID.String())
+	if p, ok := target.Privilege.Get(); ok && p.IsValid() {
+		writeLenPrefixed(w, FormatPrivilegePolicy(p))
+	} else {
+		writeLenPrefixed(w, "none")
+	}
+	if ref, ok := target.PrivilegePasswordRef.Get(); ok && ref.IsValid() {
+		writeLenPrefixed(w, "ref:"+ref.String())
+	} else {
+		writeLenPrefixed(w, "none")
+	}
+	for _, st := range steps {
+		if !st.MatchesTags(target.Tags) {
+			continue
+		}
+		writeLenPrefixed(w, st.ID().String())
+		if err := writeActionPrivilegeHash(w, st.Action(), cliPriv, settingsPriv, target.Privilege); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeActionPrivilegeHash(
+	w io.Writer,
+	act playbook.StepAction,
+	cliPriv, settingsPriv, nodePriv algebraic.Option[inventory.PrivilegePolicy],
+) error {
+	switch v := act.(type) {
+	case *playbook.StepShell:
+		writeLenPrefixed(w, "shell")
+		writeEffectivePrivilegeTag(w, ResolveEffectivePrivilege(cliPriv, v.Privilege(), settingsPriv, nodePriv))
+		return nil
+	case *playbook.StepScript:
+		writeLenPrefixed(w, "script")
+		writeEffectivePrivilegeTag(w, ResolveEffectivePrivilege(cliPriv, v.Privilege(), settingsPriv, nodePriv))
+		return nil
+	case *playbook.StepCopy:
+		writeLenPrefixed(w, "copy:none")
+		return nil
+	case *playbook.StepTemplate:
+		writeLenPrefixed(w, "template:none")
+		return nil
+	case *playbook.StepEnsure:
+		writeLenPrefixed(w, "ensure")
+		if err := writeActionPrivilegeHash(w, v.Check(), cliPriv, settingsPriv, nodePriv); err != nil {
+			return err
+		}
+		return writeActionPrivilegeHash(w, v.Action(), cliPriv, settingsPriv, nodePriv)
+	default:
+		return ErrUnsupportedAction
+	}
+}
+
+func writeEffectivePrivilegeTag(w io.Writer, eff algebraic.Option[inventory.PrivilegePolicy]) {
+	if p, ok := eff.Get(); ok && p.IsValid() {
+		writeLenPrefixed(w, FormatPrivilegePolicy(p))
+		return
+	}
+	writeLenPrefixed(w, "unset")
 }
 
 // PlaybookUsesPrivilege 判定 Playbook 在匹配的目标节点集上是否存在任意需提权执行的 StepShell/StepScript
