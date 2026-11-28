@@ -268,7 +268,7 @@ func testNonPOSIXAndNonInteractiveSudo(t *testing.T) {
 		}
 	}
 
-	// 2. NonInteractive sudo 渲染为 "LC_ALL=C sudo -n -- ..."（省略 -S -p）。
+	// 2. NonInteractive sudo 渲染为 "/usr/bin/env LC_ALL=C sudo -n -- ..."（省略 -S -p）。
 	sessNI := newScriptedSession(0, func(cmd string, closedCh <-chan struct{}) (io.Reader, io.Reader) {
 		readyTok := extractBracketToken(cmd, `[xops-priv-ready-`)
 		return &gatedStepReader{closedCh: closedCh, steps: []readStep{{data: []byte("ok\n")}, {err: io.EOF}}},
@@ -282,8 +282,8 @@ func testNonPOSIXAndNonInteractiveSudo(t *testing.T) {
 	if _, err := esc.RunPrivileged(context.Background(), &scriptedOpener{session: sessNI}, reqNI, nil, ports.ExecStreams{}); err != nil {
 		t.Fatalf("NonInteractive sudo 失败: %v", err)
 	}
-	if !strings.HasPrefix(sessNI.seenRendered, "LC_ALL=C sudo -n -- ") || strings.Contains(sessNI.seenRendered, " -S ") || strings.Contains(sessNI.seenRendered, " -p ") {
-		t.Fatalf("NonInteractive sudo 应省略 -S -p，实际命令: %q", sessNI.seenRendered)
+	if !strings.HasPrefix(sessNI.seenRendered, "/usr/bin/env LC_ALL=C sudo -n -- ") || strings.Contains(sessNI.seenRendered, " -S ") || strings.Contains(sessNI.seenRendered, " -p ") {
+		t.Fatalf("NonInteractive sudo 应省略 -S -p 并携带 /usr/bin/env LC_ALL=C 前缀，实际命令: %q", sessNI.seenRendered)
 	}
 }
 

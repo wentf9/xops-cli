@@ -95,6 +95,10 @@ func (e *Escalator) executeEscalation(
 	runCtx, cancel := applyOptionalRequestTimeout(ctx, req)
 	defer cancel()
 
+	customPromptRE, err := compileCustomPromptPattern(req)
+	if err != nil {
+		return nil, err
+	}
 	tokens, err := generateHandshakeTokens(e.entropy)
 	if err != nil {
 		return nil, err
@@ -129,7 +133,7 @@ func (e *Escalator) executeEscalation(
 		return nil, err
 	}
 
-	state := newSharedHandshakeState(req.Method(), tokens, req.Command().MaxOutputBytes())
+	state := newSharedHandshakeState(req.Method(), tokens, req.Command().MaxOutputBytes(), customPromptRE)
 	postStdin := buildPostReadyStdin(scriptBody, hasScript, streams.Stdin)
 	writeSecret := func() error {
 		if secondary == nil {

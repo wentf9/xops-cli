@@ -31,16 +31,20 @@ func generateHandshakeTokens(entropy ports.Entropy) (handshakeTokens, error) {
 	}, nil
 }
 
-// buildEscalationPlan 按 sudo / su / doas 协议规则包装不可变 CommandPlan，
-// 拒绝显式非 POSIX 启动方言（cmd / powershell / raw），并在提权壳内部先输出随机就绪帧 readyToken
-// 至 stderr 再执行目标命令，实现认证阶段与命令载荷的严格隔离。
+// buildEscalationPlan 按 sudo / su / doas 协议规则包装不可变 CommandPlan：
+//   - 支持 POSIX / Fish / C-shell（csh/tcsh）及未知服务端外层方言，严格拒绝 cmd / powershell / raw；
+//   - 外层环境前缀统一使用 /usr/bin/env LC_ALL=C ... 并按外层 LaunchDialect 转义参数（POSIX/Fish/Csh），
+//     杜绝 csh/tcsh 下 "LC_ALL=C: Command not found"、感叹号历史展开与多行单引号崩溃；
+//   - 内层 /bin/sh -c 载荷恒按 POSIX 方言渲染与 QuotePOSIX 转义，并在执行目标命令前向 stderr
+//     输出随机就绪帧 readyToken，实现认证阶段与命令载荷的严格隔离。
 func buildEscalationPlan(req ports.PrivilegeRequest, tokens handshakeTokens) (execution.CommandPlan, string, bool, error) {
 	var zero execution.CommandPlan
 	cmd := req.Command()
-	if dialect := cmd.Profile().Dialect(); dialect != execution.DialectUnknown && dialect != execution.DialectPOSIX {
-		return zero, "", false, domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivDialectPOSIXOnly, domi18n.Str("dialect", dialect.String()))
+	outerDialect := cmd.Profile().Dialect()
+	if !isSupportedPrivDialect(outerDialect) {
+		return zero, "", false, domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivDialectPOSIXOnly, domi18n.Str("dialect", outerDialect.String()))
 	}
-	innerCmd, err := cmd.RenderCommand()
+	innerCmd, err := renderInnerPOSIXCommand(cmd)
 	if err != nil {
 		return zero, "", false, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivBuildCmdFailed)
 	}
@@ -51,12 +55,8 @@ func buildEscalationPlan(req ports.PrivilegeRequest, tokens handshakeTokens) (ex
 		return zero, "", false, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
 	elevBody := "printf '%s' " + qReady + " >&2; " + innerCmd
-	qElevBody, err := execution.QuotePOSIX(elevBody)
-	if err != nil {
-		return zero, "", false, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
-	}
 
-	wrapped, err := formatPrivilegeWrapper(req, tokens.prompt, qElevBody)
+	wrapped, err := formatPrivilegeWrapper(req, outerDialect, tokens.prompt, elevBody)
 	if err != nil {
 		return zero, "", false, err
 	}
@@ -74,67 +74,129 @@ func buildEscalationPlan(req ports.PrivilegeRequest, tokens handshakeTokens) (ex
 	return plan, scriptBody, hasScript, nil
 }
 
-func formatPrivilegeWrapper(req ports.PrivilegeRequest, promptToken, qElevBody string) (string, error) {
+func isSupportedPrivDialect(d execution.LaunchDialect) bool {
+	return d == execution.DialectUnknown || d == execution.DialectPOSIX || d == execution.DialectFish || d == execution.DialectCsh
+}
+
+// renderInnerPOSIXCommand 将待提权命令渲染为可在内层 /bin/sh -c 中执行的 POSIX 命令串：
+// 当外层启动方言为 Fish 或 C-shell 时，重投影至 DialectPOSIX（完整保留 Interpreter/LoginMode/WorkDir/Env/Argv），
+// 确保内层 /bin/sh -c 解析器绝不遭遇 Fish/Csh 外层转义语法或前言语句。
+func renderInnerPOSIXCommand(cmd execution.CommandPlan) (string, error) {
+	d := cmd.Profile().Dialect()
+	if d != execution.DialectFish && d != execution.DialectCsh {
+		return cmd.RenderCommand()
+	}
+	innerProf, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect:     algebraic.Some(execution.DialectPOSIX),
+		Interpreter: cmd.Profile().Interpreter(),
+		Login:       cmd.Profile().LoginMode(),
+	})
+	if err != nil {
+		return "", err
+	}
+	innerPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:           cmd.Kind(),
+		Profile:        innerProf,
+		Command:        cmd.Command(),
+		Argv:           cmd.Argv(),
+		WorkDir:        cmd.WorkDir(),
+		Env:            cmd.Env(),
+		Timeout:        cmd.Timeout(),
+		MaxOutputBytes: algebraic.Some(cmd.MaxOutputBytes()),
+		PTY:            cmd.PTY(),
+	})
+	if err != nil {
+		return "", err
+	}
+	return innerPlan.RenderCommand()
+}
+
+func outerQuoteFunc(d execution.LaunchDialect) func(string) (string, error) {
+	switch d {
+	case execution.DialectFish:
+		return execution.QuoteFish
+	case execution.DialectCsh:
+		return execution.QuoteCsh
+	default:
+		return execution.QuotePOSIX
+	}
+}
+
+func formatPrivilegeWrapper(req ports.PrivilegeRequest, outerDialect execution.LaunchDialect, promptToken, elevBody string) (string, error) {
+	outerQuote := outerQuoteFunc(outerDialect)
 	switch req.Method() {
 	case ports.PrivilegeMethodSudo:
-		return formatSudoWrapper(req, promptToken, qElevBody)
+		return formatSudoWrapper(req, promptToken, elevBody, outerQuote)
 	case ports.PrivilegeMethodSu:
-		return formatSuWrapper(req, qElevBody)
+		return formatSuWrapper(req, elevBody, outerQuote)
 	case ports.PrivilegeMethodDoas:
-		return formatDoasWrapper(req, qElevBody)
+		return formatDoasWrapper(req, elevBody, outerQuote)
 	default:
 		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivMethodUnsupported, domi18n.Str("method", req.Method().String()))
 	}
 }
 
-func formatSudoWrapper(req ports.PrivilegeRequest, promptToken, qElevBody string) (string, error) {
+func formatSudoWrapper(req ports.PrivilegeRequest, promptToken, elevBody string, outerQuote func(string) (string, error)) (string, error) {
 	var prefix string
 	if req.NonInteractive() {
-		prefix = "LC_ALL=C sudo -n"
+		prefix = "/usr/bin/env LC_ALL=C sudo -n"
 	} else {
-		qPrompt, err := execution.QuotePOSIX(promptToken)
+		qPrompt, err := outerQuote(promptToken)
 		if err != nil {
 			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 		}
-		prefix = "LC_ALL=C sudo -S -p " + qPrompt
+		prefix = "/usr/bin/env LC_ALL=C sudo -S -p " + qPrompt
 	}
 	if u, hasUser := req.TargetUser().Get(); hasUser {
-		qUser, uErr := execution.QuotePOSIX(u.String())
+		qUser, uErr := outerQuote(u.String())
 		if uErr != nil {
 			return "", domi18n.WrapS(ports.ErrInvalidArgument, uErr, domi18n.KeyPrivQuoteArgFailed)
 		}
 		prefix += " -u " + qUser
 	}
+	qElevBody, err := outerQuote(elevBody)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+	}
 	return prefix + " -- /bin/sh -c " + qElevBody, nil
 }
 
-func formatSuWrapper(req ports.PrivilegeRequest, qElevBody string) (string, error) {
+func formatSuWrapper(req ports.PrivilegeRequest, elevBody string, outerQuote func(string) (string, error)) (string, error) {
 	targetUser := "root"
 	if u, hasUser := req.TargetUser().Get(); hasUser {
 		targetUser = u.String()
 	}
-	qUser, err := execution.QuotePOSIX(targetUser)
+	qUser, err := outerQuote(targetUser)
 	if err != nil {
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
-	qInner, err := execution.QuotePOSIX("exec /bin/sh -c " + qElevBody)
+	// 内层 /bin/sh -c 参数严格保持 QuotePOSIX，再整体按外层启动方言转义给 su -c。
+	qElevBodyPOSIX, err := execution.QuotePOSIX(elevBody)
 	if err != nil {
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
-	return "LC_ALL=C su " + qUser + " -c " + qInner, nil
+	qInner, err := outerQuote("exec /bin/sh -c " + qElevBodyPOSIX)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+	}
+	return "/usr/bin/env LC_ALL=C su " + qUser + " -c " + qInner, nil
 }
 
-func formatDoasWrapper(req ports.PrivilegeRequest, qElevBody string) (string, error) {
-	prefix := "LC_ALL=C doas"
+func formatDoasWrapper(req ports.PrivilegeRequest, elevBody string, outerQuote func(string) (string, error)) (string, error) {
+	prefix := "/usr/bin/env LC_ALL=C doas"
 	if req.NonInteractive() {
 		prefix += " -n"
 	}
 	if u, hasUser := req.TargetUser().Get(); hasUser {
-		qUser, err := execution.QuotePOSIX(u.String())
+		qUser, err := outerQuote(u.String())
 		if err != nil {
 			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 		}
 		prefix += " -u " + qUser
+	}
+	qElevBody, err := outerQuote(elevBody)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
 	return prefix + " -- /bin/sh -c " + qElevBody, nil
 }

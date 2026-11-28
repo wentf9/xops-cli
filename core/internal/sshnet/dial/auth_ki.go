@@ -324,7 +324,7 @@ func findLoginPasswordRef(m inventory.AuthMethod) algebraic.Option[secret.Ref] {
 	}
 	switch v := m.(type) {
 	case *inventory.AuthPassword:
-		return algebraic.Some(v.PasswordRef())
+		return v.PasswordRef()
 	case *inventory.AuthComposite:
 		for _, sub := range v.Methods() {
 			if ref := findLoginPasswordRef(sub); ref.IsSome() {

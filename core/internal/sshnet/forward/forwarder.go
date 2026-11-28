@@ -9,6 +9,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/conc"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
 	"github.com/wentf9/xops-cli/core/osfs"
@@ -117,6 +118,11 @@ func (h *Handle) triggerStop() {
 // StartForward 校验规格与安全绑定边界，启动受管长生命周期隧道转发并返回 ports.ForwardHandle。
 // 参数 ctx 仅约束本次同步建链/绑定阶段，返回后 Handle 独立运行，并随上游 transport 断连或 Close() 收敛退出。
 func (f *Forwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
+	return f.StartForwardWithOptions(ctx, transport, spec, StartOptions{})
+}
+
+// StartForwardWithOptions 在单次转发启动时应用可选 OpenSSH 转发策略覆盖（GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）。
+func (f *Forwarder) StartForwardWithOptions(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts StartOptions) (ports.ForwardHandle, error) {
 	if ctx == nil {
 		return nil, ports.ErrNilContext
 	}
@@ -132,13 +138,17 @@ func (f *Forwarder) StartForward(ctx context.Context, transport ports.TunnelTran
 	if ac, ok := transport.(aliveChecker); ok && !ac.IsAlive() {
 		return nil, ports.ErrClosed
 	}
+	eff, err := f.resolveEffectiveOptions(opts)
+	if err != nil {
+		return nil, err
+	}
 	switch spec.Direction() {
 	case ports.ForwardLocal:
-		return f.startLocalForward(ctx, transport, spec)
+		return f.startLocalForward(ctx, transport, spec, eff)
 	case ports.ForwardRemote:
 		return f.startRemoteForward(ctx, transport, spec)
 	case ports.ForwardDynamic:
-		return f.startDynamicForward(ctx, transport, spec)
+		return f.startDynamicForward(ctx, transport, spec, eff)
 	case ports.ForwardTUN:
 		return f.startTUNForward(ctx, transport, spec)
 	default:
@@ -146,15 +156,15 @@ func (f *Forwarder) StartForward(ctx context.Context, transport ports.TunnelTran
 	}
 }
 
-func (f *Forwarder) startLocalForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (*Handle, error) {
+func (f *Forwarder) startLocalForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, eff effectiveForwardOptions) (*Handle, error) {
 	remoteDial, err := buildRemoteTargetDialer(transport, spec)
 	if err != nil {
 		return nil, err
 	}
 	if spec.BindKind() == ports.ForwardEndpointUnix {
-		return f.startLocalUnixForward(ctx, transport, spec, remoteDial)
+		return f.startLocalUnixForward(ctx, transport, spec, remoteDial, eff)
 	}
-	ln, err := f.listenLocalTCP(ctx, spec.BindAddr(), domi18n.KeyForwardListenTCPFailed)
+	ln, err := f.listenLocalTCP(ctx, spec.BindAddr(), eff.gatewayPorts, domi18n.KeyForwardListenTCPFailed)
 	if err != nil {
 		return nil, err
 	}
@@ -163,8 +173,8 @@ func (f *Forwarder) startLocalForward(ctx context.Context, transport ports.Tunne
 	})
 }
 
-func (f *Forwarder) listenLocalTCP(ctx context.Context, bindAddr string, errID domi18n.MessageID) (net.Listener, error) {
-	listenAddr, err := validateLocalTCPBind(bindAddr, f.allowGatewayPorts)
+func (f *Forwarder) listenLocalTCP(ctx context.Context, bindAddr string, mode option.GatewayPortsMode, errID domi18n.MessageID) (net.Listener, error) {
+	listenAddr, requireLoopback, err := validateLocalTCPBindWithMode(bindAddr, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +183,7 @@ func (f *Forwarder) listenLocalTCP(ctx context.Context, bindAddr string, errID d
 	if err != nil {
 		return nil, domi18n.WrapS(ports.ErrDialFailed, err, errID, domi18n.BoundStr("addr", listenAddr))
 	}
-	if !f.allowGatewayPorts {
+	if requireLoopback {
 		if err := verifyBoundLoopback(ln); err != nil {
 			_ = ln.Close()
 			return nil, err
@@ -182,7 +192,7 @@ func (f *Forwarder) listenLocalTCP(ctx context.Context, bindAddr string, errID d
 	return ln, nil
 }
 
-func (f *Forwarder) startLocalUnixForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, remoteDial connDialFunc) (*Handle, error) {
+func (f *Forwarder) startLocalUnixForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, remoteDial connDialFunc, eff effectiveForwardOptions) (*Handle, error) {
 	sockPath, err := osfs.ValidateControlSocketPath(spec.BindAddr())
 	if err != nil {
 		return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_unix_path"))
@@ -194,12 +204,16 @@ func (f *Forwarder) startLocalUnixForward(ctx context.Context, transport ports.T
 	h := &Handle{spec: spec, nursery: n, doneCh: make(chan struct{}), valid: true}
 	readyCh := make(chan string, 1)
 	startErrCh := make(chan error, 1)
+	slotOpts := osfs.SocketSlotOptions{
+		ReplaceStale: eff.streamLocalBindUnlink,
+		FilePerm:     eff.streamLocalFilePerm,
+	}
 	if err := n.Go(func(runCtx context.Context) error {
 		defer close(h.doneCh)
 		defer h.closed.Store(true)
 		bound := false
 		wErr := runWithUpstreamWatch(runCtx, transport, h, func(wCtx context.Context) error {
-			return osfs.WithSocketSlot(wCtx, sockPath, osfs.SocketSlotOptions{ReplaceStale: f.replaceStaleUnix}, func(slot *osfs.SocketSlot) error {
+			return osfs.WithSocketSlot(wCtx, sockPath, slotOpts, func(slot *osfs.SocketSlot) error {
 				bound = true
 				readyCh <- slot.Path().NativePath()
 				return serveBorrowedListener(wCtx, slot.Listener(), func(cCtx context.Context, c net.Conn) error {
@@ -267,8 +281,8 @@ func openRemoteListener(ctx context.Context, transport ports.TunnelTransport, sp
 	return transport.ListenTCP(ctx, spec.BindAddr())
 }
 
-func (f *Forwarder) startDynamicForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (*Handle, error) {
-	ln, err := f.listenLocalTCP(ctx, spec.BindAddr(), domi18n.KeyForwardListenSOCKS5Failed)
+func (f *Forwarder) startDynamicForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, eff effectiveForwardOptions) (*Handle, error) {
+	ln, err := f.listenLocalTCP(ctx, spec.BindAddr(), eff.gatewayPorts, domi18n.KeyForwardListenSOCKS5Failed)
 	if err != nil {
 		return nil, err
 	}

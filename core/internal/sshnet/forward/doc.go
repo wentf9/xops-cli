@@ -19,6 +19,8 @@ import (
 	"net"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -34,10 +36,20 @@ type DialLocalFunc func(ctx context.Context, network, addr string) (net.Conn, er
 type Config struct {
 	// TUNDevice 可选注入本机 TUN/TAP 虚拟网卡端口；未配置时 ForwardTUN 返回 ports.ErrUnsupported。
 	TUNDevice ports.TUNDevicePort
+	// GatewayPorts 指定本地 -L/-D TCP 转发的 OpenSSH GatewayPorts 策略（no / yes / clientspecified）；
+	// 未设置（Unset）时回退兼容 AllowGatewayPorts（true 等价 yes，false 等价 no）。
+	GatewayPorts option.GatewayPortsMode
 	// AllowGatewayPorts 允许本地 -L/-D TCP 转发绑定非回环或通配地址（默认 false，遵循 OpenSSH GatewayPorts=no）。
 	AllowGatewayPorts bool
-	// ReplaceStaleUnix 允许本地 -L Unix StreamLocal 监听在目录锁确证过期套接字后安全接管（绝不抢占活套接字）。
+	// StreamLocalBindUnlink 允许本地 -L Unix StreamLocal 监听在目录锁确证过期套接字后安全接管（绝不抢占活套接字）；
+	// 与兼容字段 ReplaceStaleUnix 取逻辑或生效。
+	StreamLocalBindUnlink bool
+	// ReplaceStaleUnix 为 StreamLocalBindUnlink 的向后兼容开关。
 	ReplaceStaleUnix bool
+	// StreamLocalBindMask 可选指定本地 -L Unix StreamLocal 套接字八进制掩码（0000..0777）；
+	// 在 Unix 上按 0o777 &^ mask 经 osfs.SocketSlotOptions.FilePerm 施加（严禁调用进程全局 syscall.Umask）；
+	// 未设置时默认 0o600（等价 0177），Windows 维持 Owner-Only DACL。
+	StreamLocalBindMask algebraic.Option[option.StreamLocalBindMask]
 	// LocalDialer 可选覆盖反向转发（-R）的本机目标拨号器。
 	LocalDialer DialLocalFunc
 	// SOCKSHandshakeTimeout 限制单条 -D SOCKS5 客户端握手超时（默认 10s），防御慢速连接耗尽协程。
@@ -51,13 +63,14 @@ type Config struct {
 //xops:opaque
 //xops:failclosed
 type Forwarder struct {
-	tunDevice            ports.TUNDevicePort
-	allowGatewayPorts    bool
-	replaceStaleUnix     bool
-	localDialer          DialLocalFunc
-	hasCustomLocalDialer bool
-	socksTimeout         time.Duration
-	valid                bool
+	tunDevice             ports.TUNDevicePort
+	gatewayPorts          option.GatewayPortsMode
+	streamLocalBindUnlink bool
+	streamLocalBindMask   algebraic.Option[option.StreamLocalBindMask]
+	localDialer           DialLocalFunc
+	hasCustomLocalDialer  bool
+	socksTimeout          time.Duration
+	valid                 bool
 }
 
 // NewForwarder 构造不可变 Forwarder 适配器。
@@ -71,14 +84,23 @@ func NewForwarder(cfg Config) *Forwarder {
 	if timeout <= 0 {
 		timeout = defaultSOCKSHandshakeTimeout
 	}
+	gw := cfg.GatewayPorts
+	if gw == option.GatewayPortsUnset {
+		if cfg.AllowGatewayPorts {
+			gw = option.GatewayPortsYes
+		} else {
+			gw = option.GatewayPortsNo
+		}
+	}
 	return &Forwarder{
-		tunDevice:            cfg.TUNDevice,
-		allowGatewayPorts:    cfg.AllowGatewayPorts,
-		replaceStaleUnix:     cfg.ReplaceStaleUnix,
-		localDialer:          dialer,
-		hasCustomLocalDialer: hasCustom,
-		socksTimeout:         timeout,
-		valid:                true,
+		tunDevice:             cfg.TUNDevice,
+		gatewayPorts:          gw,
+		streamLocalBindUnlink: cfg.StreamLocalBindUnlink || cfg.ReplaceStaleUnix,
+		streamLocalBindMask:   cfg.StreamLocalBindMask,
+		localDialer:           dialer,
+		hasCustomLocalDialer:  hasCustom,
+		socksTimeout:          timeout,
+		valid:                 true,
 	}
 }
 

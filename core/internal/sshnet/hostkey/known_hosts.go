@@ -22,72 +22,23 @@ type knownHostsTarget struct {
 	dest pathalg.LocalRootedDest
 }
 
-// PreferredAlgorithms 在共享旁路锁与 O_NOFOLLOW 约束下读取 known_hosts 快照，
+// PreferredAlgorithms 在共享旁路锁与 O_NOFOLLOW 约束下读取 known_hosts 快照（含默认只读全局清单），
 // 返回指定端点已记录的主机密钥算法去重顺序列表，供 SSH 握手优先协商。
 func (db *KnownHostsDB) PreferredAlgorithms(ctx context.Context, endpoint netaddr.Endpoint, knownHosts option.KnownHostsList) ([]string, error) {
-	if err := db.checkCall(ctx, endpoint.IsValid()); err != nil {
-		return nil, err
-	}
-	entries, err := db.loadAllSnapshots(ctx, endpoint, knownHosts)
-	if err != nil {
-		return nil, err
-	}
-	return collectPreferredAlgorithms(entries, endpoint), nil
+	return db.PreferredAlgorithmsWithGlobal(ctx, endpoint, knownHosts, option.UnsetKnownHostsList())
 }
 
 // VerifyHostKey 在单次共享旁路锁与 O_NOFOLLOW 约束下读取 known_hosts 快照并核验远端呈递公钥（INV-C5 / INV-E2）。
 // 核验严格遵循安全优先级：@revoked > @cert-authority/已信任匹配 > 已知端点冲突（Mismatch）> 已认证 DNSSEC SSHFP > 未知（Unknown）。
 func (db *KnownHostsDB) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (ports.HostTrustCheck, error) {
-	var zero ports.HostTrustCheck
-	if err := db.checkCall(ctx, req.IsValid()); err != nil {
-		return zero, err
-	}
-	entries, err := db.loadAllSnapshots(ctx, req.Endpoint(), req.KnownHosts())
-	if err != nil {
-		return zero, err
-	}
-	spec := db.evaluateHostTrust(req, entries)
-	if spec.Status == ports.HostTrustUnknown && !isHostCertificateAlgorithm(req.Presented().Algorithm()) && db.sshfpLookup != nil {
-		verdict, sErr := db.verifyViaSSHFP(ctx, req.Endpoint().Host(), req.Presented())
-		if sErr != nil {
-			return zero, sErr
-		}
-		switch verdict {
-		case sshfpMatched:
-			spec.Status = ports.HostTrustTrusted
-			spec.Reason = "verified via DNSSEC-authenticated SSHFP"
-		case sshfpMismatch:
-			spec.Status = ports.HostTrustMismatch
-			spec.Reason = "presented host key conflicts with DNSSEC-authenticated SSHFP"
-		}
-	}
-	return ports.NewHostTrustCheck(spec)
+	return db.VerifyHostKeyWithPolicy(ctx, req, option.UnsetKnownHostsList(), option.VerifyHostKeyDNSYes)
 }
 
 // RecordHostKey 在独占旁路锁 <name>.lock 保护下读取并合并首个可写 known_hosts 文件，
 // 随后以同目录临时文件原子替换落盘（绝不对数据文件本身加锁后 Rename，兼容 Windows）。
 // 严格拒绝以 TOFU 方式记录原始 SSH 主机证书（*-cert-v01@openssh.com）。
 func (db *KnownHostsDB) RecordHostKey(ctx context.Context, endpoint netaddr.Endpoint, key ports.PublicKeyInfo, knownHosts option.KnownHostsList) error {
-	if err := db.checkCall(ctx, endpoint.IsValid() && key.IsValid()); err != nil {
-		return err
-	}
-	if isHostCertificateAlgorithm(key.Algorithm()) {
-		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyHostKeyCertTOFU, domi18n.BoundStr("key", key.Algorithm()))
-	}
-	targets, err := db.resolveTargets(endpoint, knownHosts)
-	if err != nil {
-		return err
-	}
-	if len(targets) == 0 {
-		return nil
-	}
-	target := targets[0]
-	if err := db.ensureTargetDir(target.dir); err != nil {
-		return err
-	}
-	return db.rootFS.WithRoot(target.dir, func(root ports.RootHandle) error {
-		return db.recordInRoot(ctx, root, target.dest, endpoint, key)
-	})
+	return db.RecordHostKeyWithHash(ctx, endpoint, key, knownHosts, false)
 }
 
 // ensureTargetDir 对默认私有目录强制 0700 Owner-Only DACL；对操作员显式外部 UserKnownHostsFile
@@ -134,7 +85,7 @@ func (db *KnownHostsDB) CleanupSidecarLock(ctx context.Context, endpoint netaddr
 	return removed, err
 }
 
-func (db *KnownHostsDB) recordInRoot(ctx context.Context, root ports.RootHandle, dest pathalg.LocalRootedDest, endpoint netaddr.Endpoint, key ports.PublicKeyInfo) error {
+func (db *KnownHostsDB) recordInRoot(ctx context.Context, root ports.RootHandle, dest pathalg.LocalRootedDest, endpoint netaddr.Endpoint, key ports.PublicKeyInfo, hashHost bool) error {
 	if parent, ok := dest.Parent(); ok {
 		if err := root.MkdirAll(parent, knownHostsDirPerm); err != nil {
 			return err
@@ -148,7 +99,7 @@ func (db *KnownHostsDB) recordInRoot(ctx context.Context, root ports.RootHandle,
 		if hasActiveMatchingEntry(parseKnownHostsSnapshot(existing), endpoint, key) {
 			return nil
 		}
-		hostField, fErr := formatHostField(endpoint, db.hashHostnames, db.entropy)
+		hostField, fErr := formatHostField(endpoint, hashHost, db.hashEntropy())
 		if fErr != nil {
 			return fErr
 		}

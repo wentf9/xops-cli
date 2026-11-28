@@ -228,14 +228,19 @@ func runEndToEndSSHFPWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDialer: %v", err)
 	}
-	layerYesBatch := option.UnsetOptionLayer().WithStrictHostKeyChecking(option.StrictHostKeyCheckingYes).WithBatchMode(true)
+	layerYesBatch := option.UnsetOptionLayer().
+		WithStrictHostKeyChecking(option.StrictHostKeyCheckingYes).
+		WithVerifyHostKeyDNS(option.VerifyHostKeyDNSYes).
+		WithBatchMode(true)
 	assertDialSucceeds(t, ctx, d, ep, mustAgentAuth(t), layerYesBatch)
 
 	// DNSSEC SSHFP 不匹配时即使 accept-new 也必须阻断建连。
 	badSum := sha256.Sum256([]byte("other-host-key"))
 	badRec, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 4, FingerprintType: 2, Digest: badSum[:], Authenticated: true})
 	sshfp.SetRecords(ep.Host(), badRec)
-	hopAcc, digAcc := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithStrictHostKeyChecking(option.StrictHostKeyCheckingAcceptNew))
+	hopAcc, digAcc := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().
+		WithStrictHostKeyChecking(option.StrictHostKeyCheckingAcceptNew).
+		WithVerifyHostKeyDNS(option.VerifyHostKeyDNSYes))
 	if _, err := d.DialHop(ctx, hopAcc, digAcc, nil); !errors.Is(err, ports.ErrHostKeyMismatch) {
 		t.Fatalf("DNSSEC SSHFP 冲突在 accept-new 下须返回 ErrHostKeyMismatch，实际 %v", err)
 	}

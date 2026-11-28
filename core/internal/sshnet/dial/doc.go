@@ -55,6 +55,8 @@ func NewKeySigner(cfg KeySignerConfig) (*KeySigner, error) {
 type Config struct {
 	// HostTrust 是必填的主机密钥信任库端口（严禁缺省或降级为不校验模式）。
 	HostTrust ports.HostTrustPort
+	// SSHFPLookup 可选注入 DNS SSHFP 查询端口，当 HostTrust 未内建 SSHFP 核验且策略开启 VerifyHostKeyDNS 时作为兜底核验源。
+	SSHFPLookup ports.SSHFPLookupPort
 	// Vault 可选注入凭据库，用于 Password、加密私钥口令及 Keyboard-Interactive 凭据/TOTP 消费。
 	Vault ports.SecretVault
 	// KeySigner 可选注入外部公钥签名器端口。
@@ -84,19 +86,21 @@ type Config struct {
 //xops:opaque
 //xops:failclosed
 type Dialer struct {
-	hostTrust     ports.HostTrustPort
-	vault         ports.SecretVault
-	keySigner     ports.KeySignerPort
-	agent         ports.SSHAgentPort
-	readFS        ports.OperatorReadFS
-	process       ports.ProcessPort
-	interaction   ports.InteractionPort
-	clock         ports.Clock
-	env           ports.EnvPort
-	dialContext   DialContextFunc
-	openRemoteFS  RemoteFSFactory
-	clientVersion string
-	valid         bool
+	hostTrust       ports.HostTrustPort
+	sshfpLookup     ports.SSHFPLookupPort
+	vault           ports.SecretVault
+	keySigner       ports.KeySignerPort
+	agent           ports.SSHAgentPort
+	readFS          ports.OperatorReadFS
+	process         ports.ProcessPort
+	interaction     ports.InteractionPort
+	clock           ports.Clock
+	env             ports.EnvPort
+	dialContext     DialContextFunc
+	hasCustomDialer bool
+	openRemoteFS    RemoteFSFactory
+	clientVersion   string
+	valid           bool
 }
 
 // NewDialer 校验必填 HostTrustPort 与可选客户端版本标识并构造不可变 Dialer。
@@ -111,23 +115,21 @@ func NewDialer(cfg Config) (*Dialer, error) {
 	if !strings.HasPrefix(clientVer, "SSH-2.0-") || strings.ContainsAny(clientVer, "\r\n") {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "ClientVersion"), domi18n.BoundStr("value", clientVer))
 	}
-	dialFn := cfg.DialContext
-	if dialFn == nil {
-		dialFn = (&net.Dialer{}).DialContext
-	}
 	return &Dialer{
-		hostTrust:     cfg.HostTrust,
-		vault:         cfg.Vault,
-		keySigner:     cfg.KeySigner,
-		agent:         cfg.Agent,
-		readFS:        cfg.ReadFS,
-		process:       cfg.Process,
-		interaction:   cfg.Interaction,
-		clock:         cfg.Clock,
-		env:           cfg.Env,
-		dialContext:   dialFn,
-		openRemoteFS:  cfg.OpenRemoteFS,
-		clientVersion: clientVer,
-		valid:         true,
+		hostTrust:       cfg.HostTrust,
+		sshfpLookup:     cfg.SSHFPLookup,
+		vault:           cfg.Vault,
+		keySigner:       cfg.KeySigner,
+		agent:           cfg.Agent,
+		readFS:          cfg.ReadFS,
+		process:         cfg.Process,
+		interaction:     cfg.Interaction,
+		clock:           cfg.Clock,
+		env:             cfg.Env,
+		dialContext:     cfg.DialContext,
+		hasCustomDialer: cfg.DialContext != nil,
+		openRemoteFS:    cfg.OpenRemoteFS,
+		clientVersion:   clientVer,
+		valid:           true,
 	}, nil
 }

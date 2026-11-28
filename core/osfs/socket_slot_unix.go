@@ -65,14 +65,14 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 	defer func() { _ = unlockFileOS(dirFile) }()
 	return fn()
 }
-func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.UnixListener, socketFileID, error) {
+func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, filePerm fs.FileMode) (*net.UnixListener, socketFileID, error) {
 	target := path.NativePath()
 	tok, err := osfsutil.RandomHexToken(4)
 	if err != nil {
 		return nil, nil, err
 	}
 	if tmpPath := target + "." + tok; len(tmpPath) <= maxUnixSocketPathBytesOS() {
-		uln, origID, err := bindUnixDirect(ctx, tmpPath)
+		uln, origID, err := bindUnixDirect(ctx, tmpPath, filePerm)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -82,14 +82,14 @@ func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.Uni
 		_ = os.Remove(tmpPath)
 		return uln, origID, nil
 	}
-	return bindUnixDirect(ctx, target)
+	return bindUnixDirect(ctx, target, filePerm)
 }
-func bindUnixDirect(ctx context.Context, addr string) (*net.UnixListener, socketFileID, error) {
+func bindUnixDirect(ctx context.Context, addr string, filePerm fs.FileMode) (*net.UnixListener, socketFileID, error) {
 	uln, err := listenUnixNoAutoUnlink(ctx, addr)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := os.Chmod(addr, defaultFilePerm); err != nil {
+	if err := os.Chmod(addr, filePerm); err != nil {
 		return nil, nil, cleanupSocketBind(uln, addr, osfsutil.MapOSError(err))
 	}
 	origID, err := os.Lstat(addr)

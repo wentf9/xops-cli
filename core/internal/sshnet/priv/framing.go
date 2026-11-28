@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"regexp"
 	"sync"
 	"sync/atomic"
 
@@ -20,11 +21,12 @@ const (
 )
 
 type sharedHandshakeState struct {
-	method    ports.PrivilegeMethod
-	tokens    handshakeTokens
-	maxBytes  uint64
-	usedBytes atomic.Uint64
-	truncated atomic.Bool
+	method         ports.PrivilegeMethod
+	tokens         handshakeTokens
+	customPromptRE *regexp.Regexp
+	maxBytes       uint64
+	usedBytes      atomic.Uint64
+	truncated      atomic.Bool
 
 	readyFlag       atomic.Bool
 	readyOnce       sync.Once
@@ -37,14 +39,15 @@ type sharedHandshakeState struct {
 	diagBuf bytes.Buffer
 }
 
-func newSharedHandshakeState(method ports.PrivilegeMethod, tokens handshakeTokens, maxBytes uint64) *sharedHandshakeState {
+func newSharedHandshakeState(method ports.PrivilegeMethod, tokens handshakeTokens, maxBytes uint64, customPromptRE *regexp.Regexp) *sharedHandshakeState {
 	return &sharedHandshakeState{
-		method:      method,
-		tokens:      tokens,
-		maxBytes:    maxBytes,
-		readyCh:     make(chan struct{}),
-		controlDone: make(chan struct{}),
-		promptCh:    make(chan struct{}, maxPromptSignals),
+		method:         method,
+		tokens:         tokens,
+		customPromptRE: customPromptRE,
+		maxBytes:       maxBytes,
+		readyCh:        make(chan struct{}),
+		controlDone:    make(chan struct{}),
+		promptCh:       make(chan struct{}, maxPromptSignals),
 	}
 }
 
@@ -80,12 +83,14 @@ func (s *sharedHandshakeState) diagText() string {
 }
 
 type streamScanner struct {
-	state     *sharedHandshakeState
-	dst       io.Writer
-	isControl bool
-	pending   []byte
-	feedback  sudoPromptFeedback
-	writeErr  error
+	state                 *sharedHandshakeState
+	dst                   io.Writer
+	isControl             bool
+	pending               []byte
+	feedback              sudoPromptFeedback
+	authHeaderConsumed    int
+	customWindowExhausted bool
+	writeErr              error
 
 	// 以下字段仅用于次流（isControl == false）的就绪前暂存与就绪时即时刷出：
 	//   - preMu 仅保护纯内存状态（preDone / preBuf），绝不在持锁期间执行 dst.Write 阻塞 I/O；
@@ -322,9 +327,11 @@ func (sc *streamScanner) waitPreReadyFlushed(ctx context.Context) error {
 func (sc *streamScanner) scanControlPending() error {
 	readyBytes := []byte(sc.state.tokens.ready)
 	for !sc.state.readyFlag.Load() {
+		prevLen := len(sc.pending)
 		sc.pending = sc.feedback.consume(sc.pending)
+		sc.authHeaderConsumed += prevLen - len(sc.pending)
 		readyIdx := bytes.Index(sc.pending, readyBytes)
-		pStart, pEnd, foundPrompt, needMore := matchPrivilegePrompt(sc.state.method, sc.state.tokens.prompt, sc.pending)
+		pStart, pEnd, foundPrompt, needMore := sc.matchPendingPrompt()
 		if readyIdx >= 0 && (!foundPrompt || readyIdx < pStart) {
 			sc.state.recordDiag(sc.pending[:readyIdx])
 			sc.pending = sc.pending[readyIdx+len(readyBytes):]
@@ -347,10 +354,30 @@ func (sc *streamScanner) scanControlPending() error {
 	return nil
 }
 
+func (sc *streamScanner) matchPendingPrompt() (start, end int, found, needMore bool) {
+	if sc.state.customPromptRE == nil {
+		return matchPrivilegePrompt(sc.state.method, sc.state.tokens.prompt, sc.pending)
+	}
+	if sc.customWindowExhausted {
+		return 0, 0, false, false
+	}
+	remaining := maxCustomPromptWindowBytes - sc.authHeaderConsumed
+	if remaining <= 0 {
+		sc.customWindowExhausted = true
+		return 0, 0, false, false
+	}
+	start, end, found, needMore = matchCustomPrompt(sc.state.customPromptRE, sc.pending, remaining)
+	if !found && !needMore {
+		sc.customWindowExhausted = true
+	}
+	return start, end, found, needMore
+}
+
 func (sc *streamScanner) handleMatchedPrompt(pStart, pEnd int) error {
 	sc.state.recordDiag(sc.pending[:pStart])
 	isSudoRS := sc.state.method == ports.PrivilegeMethodSudo && bytes.HasPrefix(sc.pending[pStart:pEnd], []byte(sudoRSPromptPrefix))
 	sc.feedback = sudoPromptFeedback(isSudoRS)
+	sc.authHeaderConsumed += pEnd
 	sc.pending = sc.pending[pEnd:]
 	select {
 	case sc.state.promptCh <- struct{}{}:
@@ -367,6 +394,7 @@ func (sc *streamScanner) trimSafeDiagPrefix() {
 	}
 	cut := len(sc.pending) - keep
 	sc.state.recordDiag(sc.pending[:cut])
+	sc.authHeaderConsumed += cut
 	sc.pending = sc.pending[cut:]
 }
 

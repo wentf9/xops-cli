@@ -3,11 +3,14 @@ package osfs
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -79,9 +82,10 @@ func runPeerCredControl(conn *net.UnixConn, op func(fd uintptr) (PeerCred, error
 	return cred, opErr
 }
 
-// SocketSlotOptions 控制 WithSocketSlot 绑定本地 AF_UNIX 套接字时的冲突处置策略。
+// SocketSlotOptions 控制 WithSocketSlot 绑定本地 AF_UNIX 套接字时的冲突处置与权限策略。
 type SocketSlotOptions struct {
-	ReplaceStale bool // 在目录锁内确证为 SocketProbeStale 后允许清理接管
+	ReplaceStale bool        // 在目录锁内确证为 SocketProbeStale 后允许清理接管
+	FilePerm     fs.FileMode // 可选 Unix 套接字权限位（零值默认 0o600；仅允许低 9 位 <= 0o777，拒绝特殊模式位；Windows 维持 Owner-Only DACL）
 }
 
 // SocketSlot 表示 WithSocketSlot 在同步作用域内借出的独占本地 AF_UNIX 监听槽位（INV-A3）。
@@ -140,12 +144,16 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return err
 	}
+	filePerm, err := resolveSocketFilePerm(opts.FilePerm)
+	if err != nil {
+		return err
+	}
 	var slot *SocketSlot
 	if err := withSocketDirLockOS(ctx, path.Dir(), true, func() error {
 		if err := prepareSocketSlotLocked(ctx, path, opts.ReplaceStale); err != nil {
 			return err
 		}
-		ln, origID, err := listenSocketLockedOS(ctx, path)
+		ln, origID, err := listenSocketLockedOS(ctx, path, filePerm)
 		if err == nil {
 			slot = &SocketSlot{path: path, ln: ln, origID: origID}
 		}
@@ -160,6 +168,17 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 	}()
 	return fn(slot)
 }
+func resolveSocketFilePerm(perm fs.FileMode) (fs.FileMode, error) {
+	if perm == 0 {
+		return defaultFilePerm, nil
+	}
+	if perm&^fs.ModePerm != 0 {
+		return 0, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPermInvalid,
+			domi18n.Str("perm", "0"+strconv.FormatUint(uint64(perm), 8)))
+	}
+	return perm, nil
+}
+
 func releaseSocketSlot(path ControlSocketPath, origID socketFileID, uln *net.UnixListener) error {
 	return osfsutil.ReleaseSocketSlot(
 		withSocketDirLockOS,

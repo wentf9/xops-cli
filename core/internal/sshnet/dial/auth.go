@@ -17,10 +17,20 @@ import (
 )
 
 // buildAuthMethods 将不可变封闭 inventory.AuthMethod 转换为 golang.org/x/crypto/ssh.AuthMethod 列表。
-// 全部明文机密仅经 SecretVault.WithSecret + box.Use 或 secret.WithBytes 在同步闭包内消费（零 nolint 豁免）。
+// 在编译前先按 PubkeyAuthentication / PasswordAuthentication / KbdInteractiveAuthentication /
+// IdentityAgent=none / PreferredAuthentications 过滤与稳定排序（避免禁用方法触发 Vault/Agent/交互访问）；
+// 全部明文机密仅经 SecretVault.WithSecret + box.Use、secret.WithBytes 或受控惰性 ssh.PasswordCallback 消费（零 nolint 豁免）。
 func (d *Dialer) buildAuthMethods(ctx context.Context, hop plan.HopSpec) ([]ssh.AuthMethod, error) {
 	loginPassRef := findLoginPasswordRef(hop.Auth())
-	methods, err := d.compileAuthMethod(ctx, hop, hop.Auth(), loginPassRef)
+	var leaves []inventory.AuthMethod
+	if err := flattenAuthLeaves(hop.Auth(), &leaves); err != nil {
+		return nil, err
+	}
+	ordered := filterAndOrderAuthLeaves(leaves, hop.Transport())
+	if len(ordered) == 0 {
+		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyDialNoAuthMethods)
+	}
+	methods, err := d.compileOrderedLeaves(ctx, hop, ordered, loginPassRef)
 	if err != nil {
 		return nil, err
 	}
@@ -30,37 +40,19 @@ func (d *Dialer) buildAuthMethods(ctx context.Context, hop plan.HopSpec) ([]ssh.
 	return methods, nil
 }
 
-func (d *Dialer) compileAuthMethod(ctx context.Context, hop plan.HopSpec, auth inventory.AuthMethod, loginPassRef algebraic.Option[secret.Ref]) ([]ssh.AuthMethod, error) {
-	if auth == nil || !auth.IsValid() {
-		return nil, domi18n.WrapSentinel(ports.ErrAuthFailed, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "AuthMethod")))
-	}
-	switch v := auth.(type) {
-	case *inventory.AuthPassword:
-		m, err := d.buildPasswordAuth(ctx, v.PasswordRef())
-		if err != nil {
-			return nil, err
-		}
-		return []ssh.AuthMethod{m}, nil
-	case *inventory.AuthPrivateKey:
-		return d.buildPrivateKeyAuth(ctx, hop, v)
-	case *inventory.AuthAgent:
-		return d.buildAgentAuth(ctx, v.Spec())
-	case *inventory.AuthKeyboardInteractive:
-		return []ssh.AuthMethod{d.buildKeyboardInteractiveAuth(ctx, hop, v, loginPassRef)}, nil
-	case *inventory.AuthComposite:
-		return d.buildCompositeAuth(ctx, hop, v, loginPassRef)
-	default:
-		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyCommonUnsupportedVariant, domi18n.Str("type", "AuthMethod"))
-	}
-}
-
-// buildCompositeAuth 编译组合认证链路：当单个子认证仅因签名源不可用（ErrSignerUnavailable）跳过时继续尝试后续方法；
+// compileOrderedLeaves 依次编译经策略过滤与排序后的叶认证方式：
+// 单个叶方式因签名源/交互不可用（ErrSignerUnavailable）跳过时继续尝试后续方式；
 // 凡安全/凭据硬错误（INV-F1 指纹失配、Vault 锁定、软链拒绝、坏 PEM/错口令）或上下文取消均立即失败关闭。
-func (d *Dialer) buildCompositeAuth(ctx context.Context, hop plan.HopSpec, comp *inventory.AuthComposite, loginPassRef algebraic.Option[secret.Ref]) ([]ssh.AuthMethod, error) {
+func (d *Dialer) compileOrderedLeaves(
+	ctx context.Context,
+	hop plan.HopSpec,
+	leaves []inventory.AuthMethod,
+	loginPassRef algebraic.Option[secret.Ref],
+) ([]ssh.AuthMethod, error) {
 	var all []ssh.AuthMethod
 	var lastUnavailable error
-	for _, sub := range comp.Methods() {
-		ms, err := d.compileAuthMethod(ctx, hop, sub, loginPassRef)
+	for _, leaf := range leaves {
+		ms, err := d.compileAuthLeaf(ctx, hop, leaf, loginPassRef)
 		if err != nil {
 			if ctx.Err() == nil && errors.Is(err, ports.ErrSignerUnavailable) {
 				lastUnavailable = err
@@ -76,7 +68,48 @@ func (d *Dialer) buildCompositeAuth(ctx context.Context, hop plan.HopSpec, comp 
 	return all, nil
 }
 
-func (d *Dialer) buildPasswordAuth(ctx context.Context, ref secret.Ref) (ssh.AuthMethod, error) {
+func (d *Dialer) compileAuthLeaf(ctx context.Context, hop plan.HopSpec, auth inventory.AuthMethod, loginPassRef algebraic.Option[secret.Ref]) ([]ssh.AuthMethod, error) {
+	if auth == nil || !auth.IsValid() {
+		return nil, domi18n.WrapSentinel(ports.ErrAuthFailed, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "AuthMethod")))
+	}
+	switch v := auth.(type) {
+	case *inventory.AuthPassword:
+		m, err := d.buildPasswordAuth(ctx, hop, v.PasswordRef())
+		if err != nil {
+			return nil, err
+		}
+		return []ssh.AuthMethod{m}, nil
+	case *inventory.AuthPrivateKey:
+		return d.buildPrivateKeyAuth(ctx, hop, v)
+	case *inventory.AuthAgent:
+		return d.buildAgentAuth(ctx, hop, v.Spec())
+	case *inventory.AuthKeyboardInteractive:
+		return []ssh.AuthMethod{d.buildKeyboardInteractiveAuth(ctx, hop, v, loginPassRef)}, nil
+	case *inventory.AuthComposite:
+		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyCommonUnsupportedVariant, domi18n.Str("type", "AuthMethod"))
+	default:
+		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyCommonUnsupportedVariant, domi18n.Str("type", "AuthMethod"))
+	}
+}
+
+func (d *Dialer) buildPasswordAuth(ctx context.Context, hop plan.HopSpec, refOpt algebraic.Option[secret.Ref]) (ssh.AuthMethod, error) {
+	if ref, hasRef := refOpt.Get(); hasRef {
+		return d.buildVaultPasswordAuth(ctx, ref)
+	}
+	// 无预存凭据引用时采用惰性 ssh.PasswordCallback：仅当服务端实际请求 password 认证时才弹窗，
+	// 杜绝 AuthComposite 中公钥/Agent 先行成功前误弹窗；BatchMode 或不可交互时返回同时包装
+	// ErrAuthFailed 与 ErrSignerUnavailable 的错误（组合链中跳过，单独使用时 fail-closed）。
+	if hop.Transport().BatchMode() || d.interaction == nil || !d.interaction.CanInteract() {
+		return nil, domi18n.WrapS(ports.ErrAuthFailed, ports.ErrSignerUnavailable, domi18n.KeyDialLoginPasswordUnavail)
+	}
+	promptReq, err := newLoginPasswordPrompt(hop)
+	if err != nil {
+		return nil, domi18n.WrapSentinel(ports.ErrAuthFailed, err)
+	}
+	return d.buildLazyPasswordCallback(ctx, promptReq), nil
+}
+
+func (d *Dialer) buildVaultPasswordAuth(ctx context.Context, ref secret.Ref) (ssh.AuthMethod, error) {
 	if d.vault == nil {
 		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
 	}
@@ -93,11 +126,52 @@ func (d *Dialer) buildPasswordAuth(ctx context.Context, ref secret.Ref) (ssh.Aut
 	return method, nil
 }
 
-func (d *Dialer) buildAgentAuth(ctx context.Context, spec algebraic.Option[inventory.AgentSpec]) ([]ssh.AuthMethod, error) {
+// buildLazyPasswordCallback 通过 xopsvet 受控窄模式（secrettaint/linearlease 槽 0 放行，0 nolint）
+// 构造按需现场采集口令的惰性 ssh.PasswordCallback。
+func (d *Dialer) buildLazyPasswordCallback(ctx context.Context, promptReq ports.SecretPromptRequest) ssh.AuthMethod {
+	return ssh.PasswordCallback(func() (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		var pw string
+		if err := d.interaction.PromptSecret(ctx, promptReq, func(box *secret.SecretBox) error {
+			return box.Use(func(plain []byte) error {
+				pw = string(plain)
+				return nil
+			})
+		}); err != nil {
+			return "", domi18n.WrapS(ports.ErrAuthFailed, err, domi18n.KeyDialReadPasswordFailed)
+		}
+		return pw, nil
+	})
+}
+
+func newLoginPasswordPrompt(hop plan.HopSpec) (ports.SecretPromptRequest, error) {
+	titleMsg := domi18n.NewMessage(domi18n.KeyInteractSSHChallengeTitle)
+	bodyMsg := domi18n.NewMessage(domi18n.KeyInteractChallengeResponse)
+	return ports.NewSecretPromptRequest(ports.SecretPromptRequestSpec{
+		Title:        titleMsg.Canonical(),
+		Prompt:       bodyMsg.Canonical(),
+		Subject:      hop.Username().String() + "@" + hop.Endpoint().String(),
+		AllowEmpty:   true,
+		TitleMessage: algebraic.Some(titleMsg),
+		BodyMessage:  algebraic.Some(bodyMsg),
+	})
+}
+
+func (d *Dialer) buildAgentAuth(ctx context.Context, hop plan.HopSpec, spec algebraic.Option[inventory.AgentSpec]) ([]ssh.AuthMethod, error) {
+	effectiveSpec, disabled, err := d.resolveEffectiveAgentSpec(hop, spec)
+	if err != nil {
+		return nil, err
+	}
+	if disabled {
+		return nil, domi18n.EF(ports.ErrSignerUnavailable, domi18n.KeyCommonStateForbidden,
+			domi18n.Str("action", "agent_auth"), domi18n.Str("state", "identity_agent_none"))
+	}
 	if d.agent == nil {
 		return nil, domi18n.EF(ports.ErrSignerUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SSHAgentPort"))
 	}
-	keys, err := d.agent.ListAgentKeys(ctx, spec)
+	keys, err := d.agent.ListAgentKeys(ctx, effectiveSpec)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
@@ -105,7 +179,7 @@ func (d *Dialer) buildAgentAuth(ctx context.Context, spec algebraic.Option[inven
 		return nil, domi18n.WrapSentinel(ports.ErrSignerUnavailable, err)
 	}
 	signers, err := keysigner.WrapPortSigners(keys, func(fp inventory.KeyFingerprint, algo string, data []byte) (ports.Signature, error) {
-		return d.agent.SignWithAgent(ctx, spec, fp, algo, data)
+		return d.agent.SignWithAgent(ctx, effectiveSpec, fp, algo, data)
 	})
 	if err != nil {
 		return nil, err

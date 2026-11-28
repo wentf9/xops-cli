@@ -16,6 +16,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -49,6 +50,8 @@ type Config struct {
 	Entropy ports.Entropy
 	// Clock 可选注入时钟端口，用于校验 @cert-authority SSH 主机证书有效期；为 nil 时回退真实 UTC 时钟。
 	Clock ports.Clock
+	// GlobalKnownHosts 可选提供默认的只读全局 known_hosts 文件清单（调用方单次传入非 Unset 时覆盖）。
+	GlobalKnownHosts option.KnownHostsList
 }
 
 // KnownHostsDB 是基于单旁路锁 O_NOFOLLOW known_hosts 快照的 ports.HostTrustPort 生产实现。
@@ -57,16 +60,17 @@ type Config struct {
 //xops:opaque
 //xops:failclosed
 type KnownHostsDB struct {
-	rootFS        ports.ScopedRootFS
-	defaultDir    pathalg.LocalDir
-	defaultDest   pathalg.LocalRootedDest
-	homeDir       algebraic.Option[pathalg.LocalDir]
-	readLimits    ports.ReadLimits
-	sshfpLookup   ports.SSHFPLookupPort
-	hashHostnames bool
-	entropy       ports.Entropy
-	clock         ports.Clock
-	valid         bool
+	rootFS           ports.ScopedRootFS
+	defaultDir       pathalg.LocalDir
+	defaultDest      pathalg.LocalRootedDest
+	homeDir          algebraic.Option[pathalg.LocalDir]
+	readLimits       ports.ReadLimits
+	sshfpLookup      ports.SSHFPLookupPort
+	hashHostnames    bool
+	entropy          ports.Entropy
+	clock            ports.Clock
+	globalKnownHosts option.KnownHostsList
+	valid            bool
 }
 
 // NewKnownHostsDB 校验配置依赖、默认目录/文件名、读取上限及可选哈希熵源并构造不可变 KnownHostsDB。
@@ -100,15 +104,16 @@ func NewKnownHostsDB(cfg Config) (*KnownHostsDB, error) {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonMissingDep, domi18n.Str("component", "Entropy"))
 	}
 	return &KnownHostsDB{
-		rootFS:        cfg.RootFS,
-		defaultDir:    cfg.DefaultDir,
-		defaultDest:   defaultDest,
-		homeDir:       cfg.HomeDir,
-		readLimits:    limits,
-		sshfpLookup:   cfg.SSHFPLookup,
-		hashHostnames: cfg.HashHostnames,
-		entropy:       cfg.Entropy,
-		clock:         cfg.Clock,
-		valid:         true,
+		rootFS:           cfg.RootFS,
+		defaultDir:       cfg.DefaultDir,
+		defaultDest:      defaultDest,
+		homeDir:          cfg.HomeDir,
+		readLimits:       limits,
+		sshfpLookup:      cfg.SSHFPLookup,
+		hashHostnames:    cfg.HashHostnames,
+		entropy:          cfg.Entropy,
+		clock:            cfg.Clock,
+		globalKnownHosts: cfg.GlobalKnownHosts,
+		valid:            true,
 	}, nil
 }

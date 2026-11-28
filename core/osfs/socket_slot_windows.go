@@ -5,6 +5,7 @@ package osfs
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -76,7 +77,7 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 	defer func() { _ = unlockFileOS(f) }()
 	return fn()
 }
-func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.UnixListener, socketFileID, error) {
+func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, _ fs.FileMode) (*net.UnixListener, socketFileID, error) {
 	addr := path.NativePath()
 	uln, err := listenUnixNoAutoUnlink(ctx, addr)
 	if err != nil {

@@ -78,7 +78,7 @@ func (d *Dialer) buildClientConfig(ctx context.Context, hop plan.HopSpec) (*ssh.
 	if err != nil {
 		return nil, err
 	}
-	preferred, err := d.hostTrust.PreferredAlgorithms(ctx, hop.Endpoint(), tp.UserKnownHostsFiles())
+	preferred, err := d.preferredHostKeyAlgos(ctx, hop.Endpoint(), tp)
 	if err != nil {
 		return nil, err
 	}
@@ -156,13 +156,46 @@ func (d *Dialer) dialUnderlyingConn(ctx context.Context, hop plan.HopSpec, paren
 	}
 }
 
+type tcpKeepAliveSetter interface{ SetKeepAlive(bool) error }
+
+func dialTCPNetwork(af option.AddressFamily) (string, error) {
+	switch af {
+	case option.AddressFamilyAny:
+		return "tcp", nil
+	case option.AddressFamilyInet:
+		return "tcp4", nil
+	case option.AddressFamilyInet6:
+		return "tcp6", nil
+	default:
+		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
+			domi18n.Str("field", "address_family"), domi18n.Str("value", af.String()))
+	}
+}
+
 func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn, error) {
-	conn, err := d.dialContext(ctx, "tcp", hop.Endpoint().String())
+	tp := hop.Transport()
+	network, err := dialTCPNetwork(tp.AddressFamily())
+	if err != nil {
+		return nil, err
+	}
+	var conn net.Conn
+	if d.hasCustomDialer {
+		conn, err = d.dialContext(ctx, network, hop.Endpoint().String())
+	} else {
+		var nd net.Dialer
+		if !tp.TCPKeepAlive() {
+			nd.KeepAlive = -1
+		}
+		conn, err = nd.DialContext(ctx, network, hop.Endpoint().String())
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, domi18n.WrapS(ports.ErrDialFailed, err, domi18n.KeyDialTCPFailed, domi18n.BoundStr("addr", hop.Endpoint().String()))
+	}
+	if ka, ok := conn.(tcpKeepAliveSetter); ok {
+		_ = ka.SetKeepAlive(tp.TCPKeepAlive())
 	}
 	return conn, nil
 }

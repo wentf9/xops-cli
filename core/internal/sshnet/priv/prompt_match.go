@@ -2,15 +2,73 @@ package priv
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 const (
-	sudoRSPromptPrefix   = "[sudo: "
-	maxSudoRSSuffixBytes = 64
+	sudoRSPromptPrefix         = "[sudo: "
+	maxSudoRSSuffixBytes       = 64
+	maxCustomPromptWindowBytes = 4096 // 自定义 RE2 提权口令提示匹配严格限定在认证头前 4 KiB 有界窗口内
 )
+
+// compileCustomPromptPattern 对 ports.PrivilegeRequest.PromptPattern 执行纵深防御校验与 RE2 预编译：
+// 仅 su/doas 允许非空 RE2 正则，sudo 携带非空正则一律 fail-closed 报错。
+func compileCustomPromptPattern(req ports.PrivilegeRequest) (*regexp.Regexp, error) {
+	pat, hasPattern := req.PromptPattern().Get()
+	if !hasPattern {
+		return nil, nil
+	}
+	if req.Method() == ports.PrivilegeMethodSudo {
+		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "sudo_prompt_pattern"))
+	}
+	if pat == "" {
+		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "prompt_pattern"))
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyCommonFieldInvalid,
+			domi18n.Str("field", "prompt_pattern"), domi18n.BoundStr("value", pat))
+	}
+	return re, nil
+}
+
+// matchCustomPrompt 在剩余认证头有界窗口（remainingWindow <= 4 KiB）内执行 RE2 匹配：
+//   - 忽略零宽匹配，防止空匹配死循环或无输入误触发送口令；
+//   - 窗口内尚未凑满 remainingWindow 且未命中时返回 needMore=true 保留前缀供跨分片匹配；
+//   - 一旦 data 长度达到 remainingWindow 仍未命中，返回 needMore=false 封口窗口并恢复安全裁剪，
+//     彻底杜绝 4 KiB 之后输出伪造匹配或无界缓冲。
+func matchCustomPrompt(re *regexp.Regexp, data []byte, remainingWindow int) (start, end int, found, needMore bool) {
+	if re == nil || remainingWindow <= 0 {
+		return 0, 0, false, false
+	}
+	winLen := min(len(data), remainingWindow)
+	if s, e, ok := findNonEmptyRegexIndex(re, data[:winLen]); ok {
+		return s, e, true, false
+	}
+	if len(data) < remainingWindow {
+		return 0, 0, false, true
+	}
+	return 0, 0, false, false
+}
+
+func findNonEmptyRegexIndex(re *regexp.Regexp, win []byte) (int, int, bool) {
+	if len(win) == 0 {
+		return 0, 0, false
+	}
+	if loc := re.FindIndex(win); loc != nil && loc[1] > loc[0] {
+		return loc[0], loc[1], true
+	}
+	for _, loc := range re.FindAllIndex(win, -1) {
+		if loc[1] > loc[0] {
+			return loc[0], loc[1], true
+		}
+	}
+	return 0, 0, false
+}
 
 // sudoPromptFeedback 在识别到 sudo-rs 封套提示后抑制紧随其后的回显掩码字节（* / \b / 空格 / \r），
 // 遇换行符或首个非掩码诊断字节即停止吞噬，确保后续诊断信息完整透出。

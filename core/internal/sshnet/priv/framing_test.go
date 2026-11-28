@@ -20,7 +20,7 @@ func TestSecondaryReadyFlusher_SimultaneousReadyAndCancelFlushesPrefix(t *testin
 		state := newSharedHandshakeState(ports.PrivilegeMethodSudo, handshakeTokens{
 			prompt: "[xops-priv-prompt-test]",
 			ready:  "[xops-priv-ready-test]",
-		}, 0)
+		}, 0, nil)
 		var dst bytes.Buffer
 		sec := newStreamScanner(state, &dst, false)
 		if err := sec.feed(bg, []byte("chunk-1\n")); err != nil {
@@ -59,7 +59,7 @@ func TestSecondaryReadyFlusher_PostDiscardNeverProducesFIFOGap(t *testing.T) {
 	state := newSharedHandshakeState(ports.PrivilegeMethodSudo, handshakeTokens{
 		prompt: "[xops-priv-prompt-test]",
 		ready:  "[xops-priv-ready-test]",
-	}, 0)
+	}, 0, nil)
 	var dst bytes.Buffer
 	sec := newStreamScanner(state, &dst, false)
 	if err := sec.feed(bg, []byte("chunk-1\n")); err != nil {
