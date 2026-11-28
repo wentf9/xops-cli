@@ -1,8 +1,9 @@
 package security
 
 import (
-	"cmp"
 	"slices"
+
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 // EscalationReason 表示 CanonicalScopeEscalated 触发重提示或拒绝的结构化升级原因枚举；零值恒为 EscalationUnknown。
@@ -34,7 +35,7 @@ func (r EscalationReason) IsValid() bool {
 
 // String 返回升级原因的规范小写标识。
 func (r EscalationReason) String() string {
-	return enumName(uint8(r), "unknown",
+	return secutil.EnumName(uint8(r), "unknown",
 		"unknown", "invalid_input", "capability_drift", "target_node_drift", "endpoint_drift",
 		"verdict_tightened", "risk_increased", "decision_tightened", "decision_risk_increased",
 		"protected_transition", "protected_redirect", "recursive_expanded", "path_presence_drift",
@@ -43,12 +44,12 @@ func (r EscalationReason) String() string {
 
 // ParseEscalationReason 解析规范小写升级原因标识。
 func ParseEscalationReason(raw string) (EscalationReason, error) {
-	return parseEnumByName(raw, EscalationInvalidInput, EscalationPathPresenceDrift, EscalationUnknown, EscalationReason.String, ErrInvalidScopeSnapshot)
+	return secutil.ParseEnumByName(raw, EscalationInvalidInput, EscalationPathPresenceDrift, EscalationUnknown, EscalationReason.String, ErrInvalidScopeSnapshot)
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对零值 EscalationUnknown 失败关闭。
 func (r EscalationReason) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, r.IsValid(), r.String(), ErrInvalidScopeSnapshot, uint8(r))
+	return secutil.AppendValidText(b, r.IsValid(), r.String(), ErrInvalidScopeSnapshot, uint8(r))
 }
 
 // MarshalText 实现 encoding.TextMarshaler（值接收者）。
@@ -122,39 +123,28 @@ func InspectScopeEscalation(lexical, canonical ScopeSnapshot) ScopeEscalationRes
 	if !lexical.IsValid() || !canonical.IsValid() {
 		return ScopeEscalationResult{escalated: true, reasons: []EscalationReason{EscalationInvalidInput}, valid: true}
 	}
-	reasons := appendIdentityDriftReasons(nil, lexical, canonical)
-	reasons = appendLatticeEscalationReasons(reasons, lexical, canonical)
-	reasons, addedProtected := appendPathEscalationReasons(reasons, lexical, canonical)
+	lexIn := secutil.ScopeCompareInput{
+		Capability: uint8(lexical.capability), TargetNode: lexical.targetNode,
+		EndpointEqual:      equalOpt(lexical.endpoint, canonical.endpoint),
+		VerdictCompare:     canonical.verdict.Compare(lexical.verdict),
+		RiskCompare:        canonical.risk.CompareSeverity(lexical.risk),
+		DecisionCompare:    canonical.decision.Kind().CompareStrictness(lexical.decision.Kind()),
+		ApprovalRiskHigher: decisionApprovalRiskIncreased(lexical.decision, canonical.decision),
+		HasProtected:       lexical.HasProtectedPath(), Paths: toPathRecords(lexical.paths),
+	}
+	canIn := secutil.ScopeCompareInput{
+		Capability: uint8(canonical.capability), TargetNode: canonical.targetNode,
+		HasProtected: canonical.HasProtectedPath(), Paths: toPathRecords(canonical.paths),
+	}
+	codes, addedProtected := secutil.InspectScopeDiff(lexIn, canIn)
+	var reasons []EscalationReason
+	if len(codes) > 0 {
+		reasons = make([]EscalationReason, len(codes))
+		for i, c := range codes {
+			reasons[i] = EscalationReason(c)
+		}
+	}
 	return ScopeEscalationResult{escalated: len(reasons) > 0, reasons: reasons, addedProtectedPaths: addedProtected, valid: true}
-}
-
-func appendIdentityDriftReasons(reasons []EscalationReason, lexical, canonical ScopeSnapshot) []EscalationReason {
-	if lexical.capability != canonical.capability {
-		reasons = append(reasons, EscalationCapabilityDrift)
-	}
-	if lexical.targetNode != canonical.targetNode {
-		reasons = append(reasons, EscalationTargetNodeDrift)
-	}
-	if !equalOpt(lexical.endpoint, canonical.endpoint) {
-		reasons = append(reasons, EscalationEndpointDrift)
-	}
-	return reasons
-}
-
-func appendLatticeEscalationReasons(reasons []EscalationReason, lexical, canonical ScopeSnapshot) []EscalationReason {
-	if canonical.verdict.Compare(lexical.verdict) < 0 {
-		reasons = append(reasons, EscalationVerdictTightened)
-	}
-	if canonical.risk.CompareSeverity(lexical.risk) > 0 {
-		reasons = append(reasons, EscalationRiskIncreased)
-	}
-	if canonical.decision.Kind().CompareStrictness(lexical.decision.Kind()) > 0 {
-		reasons = append(reasons, EscalationDecisionTightened)
-	}
-	if decisionApprovalRiskIncreased(lexical.decision, canonical.decision) {
-		reasons = append(reasons, EscalationDecisionRiskIncreased)
-	}
-	return reasons
 }
 
 func decisionApprovalRiskIncreased(lexical, canonical GuardrailDecision) bool {
@@ -163,80 +153,10 @@ func decisionApprovalRiskIncreased(lexical, canonical GuardrailDecision) bool {
 	return okL && okC && lexNA.IsValid() && canNA.IsValid() && canNA.risk.CompareSeverity(lexNA.risk) > 0
 }
 
-func appendPathEscalationReasons(reasons []EscalationReason, lexical, canonical ScopeSnapshot) ([]EscalationReason, []string) {
-	if (len(lexical.paths) == 0) != (len(canonical.paths) == 0) {
-		reasons = append(reasons, EscalationPathPresenceDrift)
+func toPathRecords(paths []ScopedPath) []secutil.PathRecord {
+	out := make([]secutil.PathRecord, len(paths))
+	for i, p := range paths {
+		out[i] = secutil.PathRecord{Path: p.path, Recursive: p.recursive, ProtectedZones: p.protectedZones}
 	}
-	if !lexical.HasProtectedPath() && canonical.HasProtectedPath() {
-		reasons = append(reasons, EscalationProtectedTransition)
-	}
-	addedProtected, recursiveExpanded := diffScopedPaths(lexical.paths, canonical.paths)
-	if len(addedProtected) > 0 {
-		reasons = append(reasons, EscalationProtectedRedirect)
-	}
-	if recursiveExpanded {
-		reasons = append(reasons, EscalationRecursiveExpanded)
-	}
-	return reasons, addedProtected
-}
-
-// diffScopedPaths 对比排序后的词法与规范路径集，检测两类升级：
-//  1. 未被词法快照完全覆盖的规范受保护路径或新增受保护分区（捕获 Protected-A -> Protected-B）；
-//  2. 同路径由非递归翻转为递归，或未匹配规范递归根数量严格大于已消失词法递归根数量（防止多路径/额外递归根掩盖）。
-func diffScopedPaths(lexical, canonical []ScopedPath) (addedProtected []string, recursiveExpanded bool) {
-	unmatchedCanRec := 0
-	for _, cp := range canonical {
-		isAddedProt, samePathFlip, unmatchedRec := classifyCanonicalPath(lexical, cp)
-		if isAddedProt {
-			addedProtected = append(addedProtected, cp.path)
-		}
-		recursiveExpanded = recursiveExpanded || samePathFlip
-		if unmatchedRec {
-			unmatchedCanRec++
-		}
-	}
-	return addedProtected, recursiveExpanded || unmatchedCanRec > countDisappearedRecursive(lexical, canonical)
-}
-
-func classifyCanonicalPath(lexical []ScopedPath, cp ScopedPath) (addedProtected, samePathFlip, unmatchedRec bool) {
-	lp, matched := findScopedPath(lexical, cp.path)
-	if !matched {
-		return cp.IsProtected(), false, cp.recursive
-	}
-	return cp.IsProtected() && !isSubsetSortedStrings(cp.protectedZones, lp.protectedZones), cp.recursive && !lp.recursive, false
-}
-
-func countDisappearedRecursive(lexical, canonical []ScopedPath) int {
-	count := 0
-	for _, lp := range lexical {
-		if _, exists := findScopedPath(canonical, lp.path); lp.recursive && !exists {
-			count++
-		}
-	}
-	return count
-}
-
-func findScopedPath(sorted []ScopedPath, target string) (ScopedPath, bool) {
-	idx, found := slices.BinarySearchFunc(sorted, target, func(item ScopedPath, key string) int {
-		return cmp.Compare(item.path, key)
-	})
-	if !found {
-		return ScopedPath{}, false
-	}
-	return sorted[idx], true
-}
-
-func isSubsetSortedStrings(sub, sup []string) bool {
-	i, j := 0, 0
-	for i < len(sub) && j < len(sup) {
-		switch cmp.Compare(sub[i], sup[j]) {
-		case 0:
-			i, j = i+1, j+1
-		case 1:
-			j++
-		default:
-			return false
-		}
-	}
-	return i == len(sub)
+	return out
 }

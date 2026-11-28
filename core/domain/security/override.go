@@ -8,6 +8,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 // NodeOverrideRule 表示单条经过语法与阈值校验的不可变节点护栏覆盖规则；零值恒无效并严格失败关闭。
@@ -134,7 +135,7 @@ func NewNodeOverrides(rules ...NodeOverrideRule) (NodeOverrides, error) {
 		}
 		cloned[i] = rule
 	}
-	return NodeOverrides{rules: sortAndMergeByKey(cloned, NodeOverrideRule.Pattern, NodeOverrideRule.CombineSamePattern), valid: true}, nil
+	return NodeOverrides{rules: secutil.SortAndMergeByKey(cloned, NodeOverrideRule.Pattern, NodeOverrideRule.CombineSamePattern), valid: true}, nil
 }
 
 // NewNodeOverridesFromMap 将配置中的 map[pattern]RiskLevel 按确定性键序规范化为顺序无关的 NodeOverrides。
@@ -183,25 +184,20 @@ func (o NodeOverrides) Join(other NodeOverrides) NodeOverrides {
 		return NodeOverrides{}
 	}
 	merged := append(slices.Clone(o.rules), other.rules...)
-	return NodeOverrides{rules: sortAndMergeByKey(merged, NodeOverrideRule.Pattern, NodeOverrideRule.CombineSamePattern), valid: true}
+	return NodeOverrides{rules: secutil.SortAndMergeByKey(merged, NodeOverrideRule.Pattern, NodeOverrideRule.CombineSamePattern), valid: true}
+}
+
+func (o NodeOverrides) ruleEntries() []secutil.OverrideRuleEntry {
+	out := make([]secutil.OverrideRuleEntry, len(o.rules))
+	for i, rule := range o.rules {
+		out[i] = secutil.OverrideRuleEntry{Pattern: rule.pattern, ApprovalThreshold: uint8(rule.approvalThreshold), DecisionFloor: uint8(rule.decisionFloor)}
+	}
+	return out
 }
 
 func (o NodeOverrides) matchRules(nodeID string) (matchedAny bool, threshold RiskLevel, floor DecisionKind, err error) {
-	// 即使 o 为 EmptyNodeOverrides()（len(rules)==0），仍须前置校验 nodeID 防止非法 UTF-8/控制字符绕过失败关闭。
-	if !isValidNodeID(nodeID) {
-		return false, RiskUnknown, DecisionKindDeny, domi18n.EF(ErrInvalidNodeOverride, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "node_id"), domi18n.BoundStr("value", nodeID))
-	}
-	threshold, floor = RiskDangerous, DecisionKindAllow
-	for _, rule := range o.rules {
-		matched, matchErr := MatchGlob(rule.pattern, nodeID)
-		if matchErr != nil {
-			return false, RiskUnknown, DecisionKindDeny, domi18n.WrapSentinel(ErrInvalidNodeOverride, matchErr)
-		}
-		if matched {
-			threshold, floor, matchedAny = threshold.StrictestThreshold(rule.approvalThreshold), floor.Join(rule.decisionFloor), true
-		}
-	}
-	return matchedAny, threshold, floor, nil
+	m, th, fl, err := secutil.MatchOverrideRules(o.ruleEntries(), nodeID, ErrInvalidNodeOverride, ErrInvalidGlob)
+	return m, RiskLevel(th), DecisionKind(fl), err
 }
 
 // ResolveThreshold 计算单节点 nodeID 的有效审批阈值（INV-E3）：空 nodeID 走全局 baseThreshold，
@@ -210,34 +206,18 @@ func (o NodeOverrides) ResolveThreshold(baseThreshold RiskLevel, nodeID string) 
 	if !o.IsValid() {
 		return RiskUnknown, ErrInvalidNodeOverride
 	}
-	if !baseThreshold.IsValid() {
-		return RiskUnknown, ErrInvalidRiskLevel
-	}
-	if nodeID == "" {
-		return baseThreshold, nil
-	}
-	matchedAny, strictest, _, err := o.matchRules(nodeID)
-	if err != nil {
-		return RiskUnknown, err
-	}
-	return pickIf(matchedAny, strictest, baseThreshold), nil
+	th, err := secutil.ResolveThresholdForNode(o.ruleEntries(), uint8(baseThreshold), nodeID, ErrInvalidNodeOverride, ErrInvalidRiskLevel, ErrInvalidGlob)
+	return RiskLevel(th), err
 }
 
 // ResolveBatchThreshold 对批量目标节点执行单调严苛阈值折叠（INV-E3）：
 // 始终以全局 baseThreshold 初始化折叠，确保批量操作绝不因单个宽松节点覆盖而弱化全局策略。
 func (o NodeOverrides) ResolveBatchThreshold(baseThreshold RiskLevel, nodeIDs ...string) (RiskLevel, error) {
-	acc, err := o.ResolveThreshold(baseThreshold, "")
-	if err != nil {
-		return RiskUnknown, err
+	if !o.IsValid() {
+		return RiskUnknown, ErrInvalidNodeOverride
 	}
-	for _, nodeID := range nodeIDs {
-		resolved, err := o.ResolveThreshold(baseThreshold, nodeID)
-		if err != nil {
-			return RiskUnknown, err
-		}
-		acc = acc.StrictestThreshold(resolved)
-	}
-	return acc, nil
+	th, err := secutil.ResolveBatchThresholdForNodes(o.ruleEntries(), uint8(baseThreshold), nodeIDs, ErrInvalidNodeOverride, ErrInvalidRiskLevel, ErrInvalidGlob)
+	return RiskLevel(th), err
 }
 
 // EvaluateNode 在基准阈值与操作风险下对单个目标节点求值（空 nodeID 走全局基准阈值，非法 nodeID 失败关闭为 Deny）。

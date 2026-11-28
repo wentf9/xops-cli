@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
 
 // AlgoOp 表示单条 OpenSSH 算法指令的列表算子类型；零值 AlgoOpUnset 代表幺半群单位元（未设置）。
@@ -13,17 +13,17 @@ import (
 type AlgoOp uint8
 
 const (
-	AlgoOpUnset   AlgoOp = iota // 未设置（FirstWins 单位元，回退默认列表）
-	AlgoOpExact                 // 精确替换默认列表
-	AlgoOpAppend                // 追加至默认列表末尾（+）
-	AlgoOpRemove                // 从默认列表移除匹配项，独占支持 */? 通配符（-）
-	AlgoOpPrepend               // 前置至默认列表头部（^）
+	AlgoOpUnset   AlgoOp = AlgoOp(optparse.AlgoOpUnset)   // 未设置（FirstWins 单位元，回退默认列表）
+	AlgoOpExact   AlgoOp = AlgoOp(optparse.AlgoOpExact)   // 精确替换默认列表
+	AlgoOpAppend  AlgoOp = AlgoOp(optparse.AlgoOpAppend)  // 追加至默认列表末尾（+）
+	AlgoOpRemove  AlgoOp = AlgoOp(optparse.AlgoOpRemove)  // 从默认列表移除匹配项，独占支持 */? 通配符（-）
+	AlgoOpPrepend AlgoOp = AlgoOp(optparse.AlgoOpPrepend) // 前置至默认列表头部（^）
 )
 
 // IsSet 与 String 返回 AlgoOp 状态与规范名称。
 func (o AlgoOp) IsSet() bool { return o >= AlgoOpExact && o <= AlgoOpPrepend }
 func (o AlgoOp) String() string {
-	return enumNameOr(uint8(o)+1, "invalid", "unset", "exact", "append", "remove", "prepend")
+	return optparse.EnumNameOr(uint8(o)+1, "invalid", "unset", "exact", "append", "remove", "prepend")
 }
 
 // AlgoPolicy 表示校准后的 OpenSSH 算法列表策略：
@@ -44,40 +44,11 @@ func IdentityAlgoPolicy() AlgoPolicy { return AlgoPolicy{} }
 // ParseAlgoPolicy 解析单条 OpenSSH 算法策略（"a,b"、"+a,b"、"-a,*-cbc"、"^a,b"）。
 // 仅当算子为 AlgoOpRemove（'-'）时允许 ASCII '*' 与 '?' 通配符；Exact/Append/Prepend 严格禁止通配符。
 func ParseAlgoPolicy(raw string) (AlgoPolicy, error) {
-	t := strings.TrimSpace(raw)
-	if hasForbiddenControlChar(raw) || t == "" {
-		return AlgoPolicy{}, domi18n.EF(ErrInvalidAlgoPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "algo_policy"), domi18n.BoundStr("value", raw))
+	op, tokens, err := optparse.ParseAlgoRaw(raw, ErrInvalidAlgoPolicy)
+	if err != nil {
+		return AlgoPolicy{}, err
 	}
-	op, body := AlgoOpExact, t
-	if idx := strings.IndexByte("+-^", t[0]); idx >= 0 {
-		op, body = [3]AlgoOp{AlgoOpAppend, AlgoOpRemove, AlgoOpPrepend}[idx], t[1:]
-		if strings.TrimSpace(body) == "" {
-			return AlgoPolicy{}, domi18n.EF(ErrInvalidAlgoPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "algo_modifier"), domi18n.BoundStr("value", t[:1]))
-		}
-	}
-	var tokens []string
-	for part := range strings.SplitSeq(body, ",") {
-		tok := strings.TrimSpace(part)
-		if !isValidAlgoEntry(tok, op == AlgoOpRemove) {
-			return AlgoPolicy{}, domi18n.EF(ErrInvalidAlgoPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "algorithm"), domi18n.BoundStr("value", tok))
-		}
-		tokens = appendUniqueStrings(tokens, []string{tok})
-	}
-	return AlgoPolicy{op: op, tokens: tokens}, nil
-}
-
-func isValidAlgoEntry(tok string, allowWildcard bool) bool {
-	if len(tok) == 0 || len(tok) > maxAlgoNameLen ||
-		(!isASCIIAlphaNum(tok[0]) && (!allowWildcard || (tok[0] != '*' && tok[0] != '?'))) {
-		return false
-	}
-	return strings.IndexFunc(tok[1:], func(r rune) bool {
-		if r > 127 {
-			return true
-		}
-		b := byte(r)
-		return !isASCIIAlphaNum(b) && b != '-' && b != '_' && b != '.' && b != '@' && (!allowWildcard || (b != '*' && b != '?'))
-	}) < 0
+	return AlgoPolicy{op: AlgoOp(op), tokens: tokens}, nil
 }
 
 // AlgoPolicy 只读访问器、FirstWins 复合、折叠、单次求解与字符串表示。
@@ -90,7 +61,7 @@ func (p AlgoPolicy) IsExact() bool           { return p.op == AlgoOpExact }
 func (p AlgoPolicy) clone() AlgoPolicy       { return AlgoPolicy{p.op, slices.Clone(p.tokens)} }
 func (p AlgoPolicy) Equal(o AlgoPolicy) bool { return p.op == o.op && slices.Equal(p.tokens, o.tokens) }
 func FoldAlgoPolicies(layers ...AlgoPolicy) AlgoPolicy {
-	return foldMonoid(UnsetAlgoPolicy(), AlgoPolicy.Compose, layers)
+	return optparse.FoldMonoid(UnsetAlgoPolicy(), AlgoPolicy.Compose, layers)
 }
 func (p AlgoPolicy) Compose(lower AlgoPolicy) AlgoPolicy {
 	if p.op == AlgoOpUnset {
@@ -99,26 +70,7 @@ func (p AlgoPolicy) Compose(lower AlgoPolicy) AlgoPolicy {
 	return p.clone()
 }
 func (p AlgoPolicy) Transform(defaults []string) []string {
-	switch p.op {
-	case AlgoOpUnset:
-		return appendUniqueStrings(nil, defaults)
-	case AlgoOpExact:
-		return slices.Clone(p.tokens)
-	case AlgoOpAppend:
-		return appendUniqueStrings(appendUniqueStrings(nil, defaults), p.tokens)
-	case AlgoOpRemove:
-		var out []string
-		for _, tok := range defaults {
-			if tok != "" && !matchesAnyWildcard(tok, p.tokens) && !slices.Contains(out, tok) {
-				out = append(out, tok)
-			}
-		}
-		return out
-	case AlgoOpPrepend:
-		return appendUniqueStrings(slices.Clone(p.tokens), defaults)
-	default:
-		return nil
-	}
+	return optparse.TransformAlgo(uint8(p.op), p.tokens, defaults)
 }
 func (p AlgoPolicy) Apply(defaults []string) ([]string, error) {
 	if resolved := p.Transform(defaults); len(resolved) > 0 {
@@ -131,34 +83,4 @@ func (p AlgoPolicy) String() string {
 		return [5]string{"", "", "+", "-", "^"}[p.op] + strings.Join(p.tokens, ",")
 	}
 	return ""
-}
-
-func validateAlgoSlice(in []string, allowWildcard bool) ([]string, error) {
-	var out []string
-	for _, tok := range in {
-		if !isValidAlgoEntry(tok, allowWildcard) {
-			return nil, domi18n.EF(ErrInvalidAlgoPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "algorithm"), domi18n.BoundStr("value", tok))
-		}
-		out = appendUniqueStrings(out, []string{tok})
-	}
-	return out, nil
-}
-func appendUniqueStrings(dst, src []string) []string {
-	for _, s := range src {
-		if s != "" && !slices.Contains(dst, s) {
-			dst = append(dst, s)
-		}
-	}
-	return dst
-}
-func unionSortedStrings(a, b []string) []string {
-	out := appendUniqueStrings(slices.Clone(a), b)
-	slices.Sort(out)
-	return out
-}
-func nilIfEmpty(s []string) []string {
-	if len(s) == 0 {
-		return nil
-	}
-	return s
 }

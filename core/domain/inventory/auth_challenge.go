@@ -3,14 +3,12 @@ package inventory
 import (
 	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
-
-const forbiddenCmdShellMeta = ";|&$`\r\n"
 
 // ChallengeRuleKind 标识 keyboard-interactive 质询应答规则类别；零值 ChallengeRuleKindInvalid 失败关闭。
 //
@@ -28,17 +26,17 @@ const (
 
 // ParseChallengeRuleKind 严格解析质询规则类别文本（totp/secret_ref/command/login_password）。
 func ParseChallengeRuleKind(raw string) (ChallengeRuleKind, error) {
-	return parseEnumByName(raw, ChallengeRuleKindTOTP, ChallengeRuleKindLoginPassword, ChallengeRuleKindInvalid, ChallengeRuleKind.String, ErrInvalidChallengeRule)
+	return invgraph.ParseEnumByName(raw, ChallengeRuleKindTOTP, ChallengeRuleKindLoginPassword, ChallengeRuleKindInvalid, ChallengeRuleKind.String, ErrInvalidChallengeRule)
 }
 func (k ChallengeRuleKind) IsValid() bool {
 	return k >= ChallengeRuleKindTOTP && k <= ChallengeRuleKindLoginPassword
 }
 func (k ChallengeRuleKind) IsZero() bool { return k == ChallengeRuleKindInvalid }
 func (k ChallengeRuleKind) String() string {
-	return enumName(uint8(k), "invalid", "invalid", "totp", "secret_ref", "command", "login_password")
+	return invgraph.EnumName(uint8(k), "invalid", "invalid", "totp", "secret_ref", "command", "login_password")
 }
 func (k ChallengeRuleKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, k.IsValid(), k.String(), ErrInvalidChallengeRule)
+	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidChallengeRule)
 }
 func (k ChallengeRuleKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
 func (k *ChallengeRuleKind) UnmarshalText(b []byte) error {
@@ -68,32 +66,11 @@ type ruleMeta struct {
 }
 
 func compileRuleMeta(meta ChallengeRuleMeta, requireName bool) (ruleMeta, error) {
-	name := strings.TrimSpace(meta.Name)
-	if (requireName && name == "") || (name != "" && validateAssetIdent(name, false) != nil) {
-		return ruleMeta{}, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "name"), domi18n.BoundStr("value", meta.Name))
-	}
-	pr, err := compileBoundedRegex(meta.PromptPattern, true)
-	if err != nil {
-		return ruleMeta{}, err
-	}
-	ir, err := compileBoundedRegex(meta.InstructionPattern, false)
+	name, pr, ir, err := invgraph.CompileRuleMeta(meta.Name, meta.PromptPattern, meta.InstructionPattern, requireName, ErrInvalidID, ErrInvalidChallengeRule)
 	if err != nil {
 		return ruleMeta{}, err
 	}
 	return ruleMeta{name, meta.PromptPattern, meta.InstructionPattern, pr, ir}, nil
-}
-func compileBoundedRegex(pat string, required bool) (*regexp.Regexp, error) {
-	if pat == "" {
-		return nil, pickIf[error](required, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "pattern")), nil)
-	}
-	if len(pat) > maxPatternBytes || hasForbiddenText(pat) {
-		return nil, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "pattern"))
-	}
-	re, err := regexp.Compile(pat)
-	if err != nil {
-		return nil, domi18n.WrapS(ErrInvalidChallengeRule, err, domi18n.KeyInventoryRegexCompileFailed)
-	}
-	return re, nil
 }
 func (m ruleMeta) matches(inst, prompt string) bool {
 	return m.promptRegex != nil && m.promptRegex.MatchString(prompt) && (m.instrRegex == nil || m.instrRegex.MatchString(inst))
@@ -158,15 +135,14 @@ func NewRuleCommand(meta ChallengeRuleMeta, command string, args []string, timeo
 	if err != nil {
 		return nil, err
 	}
-	cmd := strings.TrimSpace(command)
-	if cmd == "" || len(cmd) > maxCommandBytes || hasForbiddenText(command) || strings.ContainsAny(cmd, forbiddenCmdShellMeta) || len(args) > maxCommandArgs ||
-		slices.ContainsFunc(args, func(a string) bool { return len(a) > maxCommandBytes || hasForbiddenText(a) }) {
-		return nil, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "command/args"))
+	cmd, clonedArgs, err := invgraph.ValidateChallengeCommand(command, args, ErrInvalidChallengeRule)
+	if err != nil {
+		return nil, err
 	}
 	if d, ok := timeout.Get(); ok && !d.IsPositive() {
 		return nil, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "timeout"))
 	}
-	return &RuleCommand{cm, cmd, slices.Clone(args), timeout, true}, nil
+	return &RuleCommand{cm, cmd, clonedArgs, timeout, true}, nil
 }
 func NewRuleLoginPassword(meta ChallengeRuleMeta) (*RuleLoginPassword, error) {
 	cm, err := compileRuleMeta(meta, false)
@@ -257,33 +233,33 @@ func EqualChallengeRule(a, b ChallengeRule) bool {
 	}
 }
 
-func writeChallengeRuleCanonical(enc *canonicalEncoder, r ChallengeRule) error {
+func writeChallengeRuleCanonical(enc *invgraph.CanonicalEncoder, r ChallengeRule) error {
 	if r == nil || !r.IsValid() {
 		return ErrInvalidChallengeRule
 	}
-	enc.writeUint8(uint8(r.Kind()))
-	enc.writeString(r.Name())
-	enc.writeString(r.PromptPattern())
-	enc.writeString(r.InstructionPattern())
+	enc.WriteUint8(uint8(r.Kind()))
+	enc.WriteString(r.Name())
+	enc.WriteString(r.PromptPattern())
+	enc.WriteString(r.InstructionPattern())
 	switch v := r.(type) {
 	case *RuleTOTP:
-		enc.writeString(v.totpSecretRef.String())
+		enc.WriteString(v.totpSecretRef.String())
 	case *RuleSecretRef:
-		enc.writeString(v.secretRef.String())
+		enc.WriteString(v.secretRef.String())
 	case *RuleCommand:
-		enc.writeString(v.command)
-		enc.writeUint64(uint64(len(v.args)))
+		enc.WriteString(v.command)
+		enc.WriteUint64(uint64(len(v.args)))
 		for _, a := range v.args {
-			enc.writeString(a)
+			enc.WriteString(a)
 		}
 		d, ok := v.timeout.Get()
-		enc.writeUint8(pickIf[uint8](ok, 1, 0))
+		enc.WriteUint8(pickIf[uint8](ok, 1, 0))
 		if ok {
-			enc.writeUint64(uint64(d.Std()))
+			enc.WriteUint64(uint64(d.Std()))
 		}
 	case *RuleLoginPassword:
 	default:
 		return ErrInvalidChallengeRule
 	}
-	return enc.err
+	return enc.Err()
 }

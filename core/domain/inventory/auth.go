@@ -6,6 +6,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
 
@@ -28,17 +29,17 @@ const (
 
 // ParseAuthMethodKind 严格解析认证方式类别文本。
 func ParseAuthMethodKind(raw string) (AuthMethodKind, error) {
-	return parseEnumByName(raw, AuthMethodKindPassword, AuthMethodKindComposite, AuthMethodKindInvalid, AuthMethodKind.String, ErrInvalidAuthMethod)
+	return invgraph.ParseEnumByName(raw, AuthMethodKindPassword, AuthMethodKindComposite, AuthMethodKindInvalid, AuthMethodKind.String, ErrInvalidAuthMethod)
 }
 func (k AuthMethodKind) IsValid() bool {
 	return k >= AuthMethodKindPassword && k <= AuthMethodKindComposite
 }
 func (k AuthMethodKind) IsZero() bool { return k == AuthMethodKindInvalid }
 func (k AuthMethodKind) String() string {
-	return enumName(uint8(k), "invalid", "invalid", "password", "private_key", "agent", "keyboard_interactive", "composite")
+	return invgraph.EnumName(uint8(k), "invalid", "invalid", "password", "private_key", "agent", "keyboard_interactive", "composite")
 }
 func (k AuthMethodKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, k.IsValid(), k.String(), ErrInvalidAuthMethod)
+	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidAuthMethod)
 }
 func (k AuthMethodKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
 func (k *AuthMethodKind) UnmarshalText(text []byte) error {
@@ -110,7 +111,7 @@ func NewAuthPassword(ref secret.Ref) (*AuthPassword, error) {
 func NewAuthPrivateKey(keyPaths algebraic.NonEmpty[KeyPathSpec], passphrase algebraic.Option[KeyPassphraseBinding], certPaths []CertPathSpec) (*AuthPrivateKey, error) {
 	pb, hasPB := passphrase.Get()
 	if !keyPaths.IsValid() || slices.ContainsFunc(keyPaths.Slice(), KeyPathSpec.IsZero) ||
-		(hasPB && !pb.IsValid()) || len(certPaths) > maxCertPaths || slices.ContainsFunc(certPaths, CertPathSpec.IsZero) {
+		(hasPB && !pb.IsValid()) || len(certPaths) > invgraph.MaxCertPaths || slices.ContainsFunc(certPaths, CertPathSpec.IsZero) {
 		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "private_key"))
 	}
 	return &AuthPrivateKey{keyPaths, passphrase, slices.Clone(certPaths), true}, nil
@@ -125,17 +126,8 @@ func NewAuthKeyboardInteractive(rules algebraic.NonEmpty[ChallengeRule]) (*AuthK
 	if !rules.IsValid() {
 		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "rules"))
 	}
-	seen := make(map[string]bool, rules.Len())
-	for i, r := range rules.Slice() {
-		if r == nil || !r.IsValid() {
-			return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "rules"), domi18n.Int("index", i))
-		}
-		if name := r.Name(); name != "" {
-			if seen[name] {
-				return nil, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "challenge_rule"), domi18n.BoundStr("value", name))
-			}
-			seen[name] = true
-		}
+	if err := invgraph.ValidateUniqueRuleNames(rules.Slice(), func(r ChallengeRule) bool { return r != nil && r.IsValid() }, ChallengeRule.Name, ErrInvalidAuthMethod, ErrInvalidChallengeRule); err != nil {
+		return nil, err
 	}
 	return &AuthKeyboardInteractive{rules, true}, nil
 }
@@ -247,29 +239,29 @@ func WriteAuthMethodCanonical(w io.Writer, m AuthMethod) error {
 	if w == nil {
 		return ErrNilWriter
 	}
-	enc := &canonicalEncoder{w: w}
-	enc.writeString(authCanonicalDomainTag)
+	enc := invgraph.NewCanonicalEncoder(w)
+	enc.WriteString(authCanonicalDomainTag)
 	if err := writeAuthMethodNode(enc, m); err != nil {
 		return err
 	}
-	return enc.err
+	return enc.Err()
 }
 
-func writeAuthMethodNode(enc *canonicalEncoder, m AuthMethod) error {
+func writeAuthMethodNode(enc *invgraph.CanonicalEncoder, m AuthMethod) error {
 	if m == nil || !m.IsValid() {
 		return ErrInvalidAuthMethod
 	}
-	enc.writeUint8(uint8(m.Kind()))
+	enc.WriteUint8(uint8(m.Kind()))
 	switch v := m.(type) {
 	case *AuthPassword:
-		enc.writeString(v.passwordRef.String())
+		enc.WriteString(v.passwordRef.String())
 	case *AuthPrivateKey:
 		writePrivateKeyCanonical(enc, v)
 	case *AuthAgent:
 		sp, ok := v.spec.Get()
-		enc.writeUint8(pickIf[uint8](ok, 1, 0))
+		enc.WriteUint8(pickIf[uint8](ok, 1, 0))
 		if ok {
-			enc.writeString(sp.String())
+			enc.WriteString(sp.String())
 		}
 	case *AuthKeyboardInteractive:
 		return writeCanonicalList(enc, v.rules.Slice(), writeChallengeRuleCanonical)
@@ -278,26 +270,26 @@ func writeAuthMethodNode(enc *canonicalEncoder, m AuthMethod) error {
 	default:
 		return ErrInvalidAuthMethod
 	}
-	return enc.err
+	return enc.Err()
 }
 
-func writePrivateKeyCanonical(enc *canonicalEncoder, v *AuthPrivateKey) {
-	writeCanonicalStringers(enc, v.keyPaths.Slice())
+func writePrivateKeyCanonical(enc *invgraph.CanonicalEncoder, v *AuthPrivateKey) {
+	invgraph.WriteStringers(enc, v.keyPaths.Slice())
 	pb, ok := v.passphrase.Get()
-	enc.writeUint8(pickIf[uint8](ok, 1, 0))
+	enc.WriteUint8(pickIf[uint8](ok, 1, 0))
 	if ok {
-		enc.writeString(pb.passphraseRef.String())
-		enc.writeString(pb.keyFingerprint.String())
+		enc.WriteString(pb.passphraseRef.String())
+		enc.WriteString(pb.keyFingerprint.String())
 	}
-	writeCanonicalStringers(enc, v.certPaths)
+	invgraph.WriteStringers(enc, v.certPaths)
 }
 
-func writeCanonicalList[T any](enc *canonicalEncoder, items []T, fn func(*canonicalEncoder, T) error) error {
-	enc.writeUint64(uint64(len(items)))
+func writeCanonicalList[T any](enc *invgraph.CanonicalEncoder, items []T, fn func(*invgraph.CanonicalEncoder, T) error) error {
+	enc.WriteUint64(uint64(len(items)))
 	for _, item := range items {
 		if err := fn(enc, item); err != nil {
 			return err
 		}
 	}
-	return enc.err
+	return enc.Err()
 }

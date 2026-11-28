@@ -2,12 +2,10 @@ package option
 
 import (
 	"slices"
-	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
-
-const allowedPathPercentTokens = "%CdhijLlnpru"
 
 // PathEntryKind 与 PathListState 分别为路径项形态与路径集合状态枚举；零值代表无效或未设置单位元。
 //
@@ -23,15 +21,17 @@ const (
 	PathEntryTemplate                      // 含 OpenSSH % 或 ${VAR} 的模板路径
 )
 const (
-	PathListUnset    PathListState = iota // 未设置（单位元，允许默认路径回退）
-	PathListDisabled                      // 显式 "none" 禁用（吸收低优先级右操作数）
-	PathListSet                           // 含至少一个有序去重路径项
+	PathListUnset    PathListState = PathListState(optparse.PathListUnset)    // 未设置（单位元，允许默认路径回退）
+	PathListDisabled PathListState = PathListState(optparse.PathListDisabled) // 显式 "none" 禁用（吸收低优先级右操作数）
+	PathListSet      PathListState = PathListState(optparse.PathListSet)      // 含至少一个有序去重路径项
 )
 
 // String 返回 PathEntryKind 与 PathListState 的可读名称。
-func (k PathEntryKind) String() string { return enumNameOr(uint8(k), "invalid", "literal", "template") }
+func (k PathEntryKind) String() string {
+	return optparse.EnumNameOr(uint8(k), "invalid", "literal", "template")
+}
 func (s PathListState) String() string {
-	return enumNameOr(uint8(s)+1, "invalid", "unset", "disabled", "set")
+	return optparse.EnumNameOr(uint8(s)+1, "invalid", "unset", "disabled", "set")
 }
 
 // PathEntry 表示经校验的单个 OpenSSH 路径配置项；零值恒无效。
@@ -45,18 +45,18 @@ type PathEntry struct {
 
 // ParsePathEntry 严格校验并构造 PathEntry；拒绝空串、控制字符、非法占位符与保留字 "none"。
 func ParsePathEntry(raw string) (PathEntry, error) {
-	t := strings.TrimSpace(raw)
-	if hasForbiddenControlChar(raw) || t == "" || len(t) > maxTokenLen || isNoneKeyword(t) {
-		return PathEntry{}, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "path"), domi18n.BoundStr("value", raw))
+	tok, err := optparse.ParsePathEntryRaw(raw, ErrInvalidPathList, ErrInvalidPercentInput)
+	if err != nil {
+		return PathEntry{}, err
 	}
-	if err := validateTemplateTokens(t, allowedPathPercentTokens, true); err != nil {
-		return PathEntry{}, domi18n.WrapS(ErrInvalidPathList, err, domi18n.KeyOptionTemplateInvalid, domi18n.Str("option", "PathEntry"))
+	return pathEntryFromToken(tok), nil
+}
+
+func pathEntryFromToken(tok optparse.PathToken) PathEntry {
+	if tok.IsTemplate {
+		return PathEntry{tok.Raw, PathEntryTemplate}
 	}
-	kind := PathEntryLiteral
-	if strings.ContainsRune(t, '%') || strings.Contains(t, "${") {
-		kind = PathEntryTemplate
-	}
-	return PathEntry{t, kind}, nil
+	return PathEntry{tok.Raw, PathEntryLiteral}
 }
 
 // PathEntry 只读访问器与文本编解码方法。
@@ -69,7 +69,7 @@ func (e PathEntry) Equal(o PathEntry) bool {
 	return e.IsValid() && o.IsValid() && e.kind == o.kind && e.raw == o.raw
 }
 func (e PathEntry) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, e.raw, e.IsValid(), ErrInvalidPathList)
+	return optparse.AppendValidText(b, e.raw, e.IsValid(), ErrInvalidPathList)
 }
 func (e PathEntry) MarshalText() ([]byte, error) { return e.AppendText(nil) }
 func (e *PathEntry) UnmarshalText(text []byte) error {
@@ -93,43 +93,21 @@ func rawPathItems(items []PathEntry) []string {
 	for i, item := range items {
 		out[i] = item.raw
 	}
-	return nilIfEmpty(out)
+	return optparse.NilIfEmpty(out)
 }
 func parsePathTokens(rawItems []string, allowMixedNone bool) (PathListState, []PathEntry, bool, error) {
+	st, toks, term, err := optparse.ParsePathTokensRaw(rawItems, allowMixedNone, ErrInvalidPathList, ErrInvalidPercentInput)
+	if err != nil {
+		return PathListUnset, nil, false, err
+	}
 	var items []PathEntry
-	terminated := false
-	for _, raw := range rawItems {
-		entry, isNone, err := parseOnePathToken(raw, allowMixedNone, len(rawItems))
-		if err != nil {
-			return PathListUnset, nil, false, err
-		}
-		if isNone {
-			terminated = true
-		} else if !terminated && !slices.Contains(items, entry) {
-			items = append(items, entry)
+	if len(toks) > 0 {
+		items = make([]PathEntry, len(toks))
+		for i, tok := range toks {
+			items[i] = pathEntryFromToken(tok)
 		}
 	}
-	if len(items) > 0 {
-		return PathListSet, items, terminated, nil
-	}
-	if terminated {
-		return PathListDisabled, nil, true, nil
-	}
-	return PathListUnset, nil, false, nil
-}
-func parseOnePathToken(raw string, allowMixedNone bool, total int) (PathEntry, bool, error) {
-	t := strings.TrimSpace(raw)
-	if hasForbiddenControlChar(raw) || t == "" {
-		return PathEntry{}, false, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "path"), domi18n.BoundStr("value", raw))
-	}
-	if isNoneKeyword(t) {
-		if !allowMixedNone && total > 1 {
-			return PathEntry{}, false, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "path"), domi18n.Str("value", "none"))
-		}
-		return PathEntry{}, true, nil
-	}
-	entry, err := ParsePathEntry(t)
-	return entry, false, err
+	return PathListState(st), items, term, nil
 }
 func buildPathState(entries []PathEntry) (PathListState, []PathEntry, error) {
 	if len(entries) == 0 {
@@ -188,7 +166,7 @@ func (p PathList) Equal(o PathList) bool {
 	return p.state == o.state && p.Terminated() == o.Terminated() && slices.Equal(p.items, o.items)
 }
 func FoldPathLists(layers ...PathList) PathList {
-	return foldMonoid(UnsetPathList(), PathList.Compose, layers)
+	return optparse.FoldMonoid(UnsetPathList(), PathList.Compose, layers)
 }
 func (p PathList) Compose(lower PathList) PathList {
 	if p.state == PathListUnset {
@@ -238,7 +216,7 @@ func (k KnownHostsList) Equal(o KnownHostsList) bool {
 	return k.state == o.state && slices.Equal(k.items, o.items)
 }
 func FoldKnownHostsLists(layers ...KnownHostsList) KnownHostsList {
-	return foldMonoid(UnsetKnownHostsList(), KnownHostsList.Compose, layers)
+	return optparse.FoldMonoid(UnsetKnownHostsList(), KnownHostsList.Compose, layers)
 }
 func (k KnownHostsList) Compose(lower KnownHostsList) KnownHostsList {
 	if k.state == PathListUnset {

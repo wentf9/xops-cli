@@ -6,20 +6,14 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"io"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
-const (
-	approvalEnvelopeDomainTag = "xops.security.approval_envelope.v1"
-	approvalNonceBytes        = 16
-	approvalNonceHexLen       = approvalNonceBytes * 2
-)
+const approvalEnvelopeDomainTag = "xops.security.approval_envelope.v1"
 
 // ApprovalEnvelopeSpec 是构造不可变 ApprovalEnvelope 的显式入参规格；
 // IssuedAt 与 IssuedAt+TTL 均须落在 RFC 3339 合法年份 [1, 9999] 且无溢出，TTL 统一使用 algebraic.Duration，
@@ -32,7 +26,7 @@ type ApprovalEnvelopeSpec struct {
 	ScopeSummary string
 	IssuedAt     time.Time
 	TTL          algebraic.Duration
-	Nonce        [approvalNonceBytes]byte
+	Nonce        [secutil.ApprovalNonceBytes]byte
 	PolicyDigest algebraic.Option[Digest]
 }
 
@@ -51,21 +45,14 @@ type ApprovalEnvelope struct {
 	scopeSummary string
 	issuedAt     time.Time
 	ttl          algebraic.Duration
-	nonce        [approvalNonceBytes]byte
+	nonce        [secutil.ApprovalNonceBytes]byte
 	policyDigest algebraic.Option[Digest]
 	valid        bool
 }
 
 // NewApprovalNonceFrom 从显式注入熵源读取 16 字节非全零审批防重放 Nonce（零隐式 crypto/rand）。
-func NewApprovalNonceFrom(entropy io.Reader) ([approvalNonceBytes]byte, error) {
-	raw, err := readExact16Bytes(entropy)
-	if err != nil {
-		return [approvalNonceBytes]byte{}, domi18n.WrapSentinel(ErrInvalidApprovalEnvelope, err)
-	}
-	if isAllZero16(raw) {
-		return [approvalNonceBytes]byte{}, domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonZeroEntropy)
-	}
-	return raw, nil
+func NewApprovalNonceFrom(entropy io.Reader) ([secutil.ApprovalNonceBytes]byte, error) {
+	return secutil.NewApprovalNonceFrom(entropy, ErrInvalidApprovalEnvelope, ErrNilEntropy)
 }
 
 // NewApprovalEnvelope 校验全部安全字段、RFC 3339 时间窗口与决策风险一致性并构造不可变 ApprovalEnvelope。
@@ -93,9 +80,9 @@ func validateApprovalSpec(spec ApprovalEnvelopeSpec) error {
 		return domi18n.WrapSentinel(ErrInvalidApprovalEnvelope, ErrInvalidDecision)
 	case !decisionMatchesEnvelopeRisk(spec.Decision, spec.Risk):
 		return domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "risk"))
-	case !hasVisibleSummary(spec.ScopeSummary):
+	case !secutil.HasVisibleSummary(spec.ScopeSummary):
 		return domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "scope_summary"))
-	case !isValidApprovalWindow(spec.IssuedAt.UTC().Round(0), spec.TTL) || isAllZero16(spec.Nonce):
+	case !secutil.IsValidApprovalWindow(spec.IssuedAt.UTC().Round(0), spec.TTL) || secutil.IsAllZero16(spec.Nonce):
 		return domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "issued_at/ttl/nonce"))
 	case optInvalid(spec.PolicyDigest):
 		return domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "policy_digest"))
@@ -108,29 +95,11 @@ func decisionMatchesEnvelopeRisk(d GuardrailDecision, risk RiskLevel) bool {
 	return !ok || na.Risk() == risk
 }
 
-func isValidRFC3339Time(t time.Time) bool {
-	return !t.IsZero() && t.UTC().Year() >= 1 && t.UTC().Year() <= 9999
-}
-
-func isValidApprovalWindow(issuedUTC time.Time, ttl algebraic.Duration) bool {
-	if !isValidRFC3339Time(issuedUTC) || !ttl.IsPositive() {
-		return false
-	}
-	exp := issuedUTC.Add(ttl.Std())
-	return exp.After(issuedUTC) && isValidRFC3339Time(exp)
-}
-
-func hasVisibleSummary(raw string) bool {
-	return utf8.ValidString(raw) && strings.ContainsFunc(raw, func(r rune) bool {
-		return !unicode.IsSpace(r) && !isForbiddenFormatOrControl(r)
-	})
-}
-
 // IsValid 报告审批信封是否经构造器完整校验且所有不变量成立。
 func (e ApprovalEnvelope) IsValid() bool {
 	return e.valid && e.operationID.IsValid() && e.binding.IsValid() && e.risk.IsValid() &&
 		e.decision != nil && e.decision.IsValid() && decisionMatchesEnvelopeRisk(e.decision, e.risk) &&
-		e.scopeSummary != "" && isValidApprovalWindow(e.issuedAt, e.ttl) && !isAllZero16(e.nonce)
+		e.scopeSummary != "" && secutil.IsValidApprovalWindow(e.issuedAt, e.ttl) && !secutil.IsAllZero16(e.nonce)
 }
 
 // IsZero 报告审批信封是否为无效零值。
@@ -171,8 +140,8 @@ func (e ApprovalEnvelope) ExpiresAt() (time.Time, bool) {
 }
 
 // Nonce 返回 16 字节防重放 Nonce 副本与有效性标志。
-func (e ApprovalEnvelope) Nonce() ([approvalNonceBytes]byte, bool) {
-	return pickIf(e.IsValid(), e.nonce, [approvalNonceBytes]byte{}), e.IsValid()
+func (e ApprovalEnvelope) Nonce() ([secutil.ApprovalNonceBytes]byte, bool) {
+	return pickIf(e.IsValid(), e.nonce, [secutil.ApprovalNonceBytes]byte{}), e.IsValid()
 }
 
 // NonceHex 返回 32 位小写十六进制防重放 Nonce；无效零值返回空串。
@@ -228,22 +197,22 @@ func (e ApprovalEnvelope) WriteCanonical(w io.Writer) error {
 	if !e.valid || !e.IsValid() {
 		return ErrInvalidApprovalEnvelope
 	}
-	enc := &canonicalEncoder{w: w}
-	enc.writeString(approvalEnvelopeDomainTag)
-	enc.writeString(e.operationID.String())
-	if enc.err == nil {
-		enc.fail(e.binding.WriteCanonical(w))
+	enc := newCanonicalEncoder(w)
+	enc.WriteString(approvalEnvelopeDomainTag)
+	enc.WriteString(e.operationID.String())
+	if enc.Err() == nil {
+		enc.Fail(e.binding.WriteCanonical(w))
 	}
-	enc.writeUint8(uint8(e.risk))
-	enc.fail(enc.writeDecision(e.decision))
-	enc.writeString(e.scopeSummary)
+	enc.WriteUint8(uint8(e.risk))
+	enc.Fail(enc.writeDecision(e.decision))
+	enc.WriteString(e.scopeSummary)
 	utc := e.issuedAt.UTC()
-	enc.writeInt64(utc.Unix())
-	enc.writeInt64(int64(utc.Nanosecond()))
-	enc.writeInt64(int64(e.ttl.Std()))
-	enc.writeBytes(e.nonce[:])
+	enc.WriteInt64(utc.Unix())
+	enc.WriteInt64(int64(utc.Nanosecond()))
+	enc.WriteInt64(int64(e.ttl.Std()))
+	enc.WriteBytes(e.nonce[:])
 	enc.writeOptDigest(e.policyDigest)
-	return enc.err
+	return enc.Err()
 }
 
 // Digest 计算并返回 ApprovalEnvelope 的确定性 SHA-256 规范摘要。
@@ -322,20 +291,9 @@ func decodeApprovalEnvelopeWire(w approvalEnvelopeWire) (ApprovalEnvelopeSpec, e
 	if err != nil {
 		return ApprovalEnvelopeSpec{}, domi18n.WrapSentinel(ErrInvalidApprovalEnvelope, err)
 	}
-	nonce, err := parseApprovalNonceHex(nonceHex)
+	nonce, err := secutil.ParseApprovalNonceHex(nonceHex, ErrInvalidApprovalEnvelope)
 	if err != nil {
 		return ApprovalEnvelopeSpec{}, err
 	}
 	return ApprovalEnvelopeSpec{opID, binding, risk, decision, summary, issuedAt, ttl, nonce, w.PolicyDigest}, nil
 }
-
-func parseApprovalNonceHex(raw string) ([approvalNonceBytes]byte, error) {
-	var out [approvalNonceBytes]byte
-	if len(raw) != approvalNonceHexLen || !isLowerHexString(raw) {
-		return out, domi18n.EF(ErrInvalidApprovalEnvelope, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "nonce"), domi18n.BoundStr("value", raw))
-	}
-	_, err := hex.Decode(out[:], []byte(raw))
-	return out, err
-}
-
-func isAllZero16(b [16]byte) bool { return b == ([16]byte{}) }

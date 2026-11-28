@@ -6,6 +6,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 // ScopedPath 表示单条进入安全作用域判定的不可变路径条目及其受保护分区集合；
@@ -22,10 +23,10 @@ type ScopedPath struct {
 
 // NewScopedPath 校验路径与受保护分区标签并构造不可变 ScopedPath。
 func NewScopedPath(path string, recursive bool, protectedZones ...string) (ScopedPath, error) {
-	if path == "" || hasInvalidUTF8OrControl(path) {
+	if path == "" || secutil.HasInvalidUTF8OrControl(path) {
 		return ScopedPath{}, domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "path"))
 	}
-	zones, err := canonicalizeUniqueStrings(protectedZones, "protected_zones", ErrInvalidScopeSnapshot)
+	zones, err := secutil.CanonicalizeUniqueStrings(protectedZones, "protected_zones", ErrInvalidScopeSnapshot)
 	if err != nil {
 		return ScopedPath{}, err
 	}
@@ -63,7 +64,7 @@ func (p ScopedPath) JoinSamePath(other ScopedPath) ScopedPath {
 	}
 	return ScopedPath{
 		path: p.path, recursive: p.recursive || other.recursive,
-		protectedZones: mergeSortedUniqueStrings(p.protectedZones, other.protectedZones), valid: true,
+		protectedZones: secutil.MergeSortedUniqueStrings(p.protectedZones, other.protectedZones), valid: true,
 	}
 }
 
@@ -114,7 +115,7 @@ func validateScopeSnapshotSpec(spec ScopeSnapshotSpec) error {
 	switch {
 	case !spec.Capability.IsValid():
 		return domi18n.WrapSentinel(ErrInvalidScopeSnapshot, ErrInvalidCapability)
-	case spec.TargetNode != "" && !isValidNodeID(spec.TargetNode):
+	case spec.TargetNode != "" && !secutil.IsValidNodeID(spec.TargetNode):
 		return domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "target_node"), domi18n.BoundStr("value", spec.TargetNode))
 	case !spec.Verdict.IsValid() || !spec.Risk.IsValid() || spec.Decision == nil || !spec.Decision.IsValid():
 		return domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "verdict/risk/decision"))
@@ -135,7 +136,7 @@ func canonicalizeScopedPaths(raw []ScopedPath) ([]ScopedPath, error) {
 		}
 		cloned[i] = cloneScopedPath(sp)
 	}
-	return sortAndMergeByKey(cloned, ScopedPath.Path, ScopedPath.JoinSamePath), nil
+	return secutil.SortAndMergeByKey(cloned, ScopedPath.Path, ScopedPath.JoinSamePath), nil
 }
 
 func cloneScopedPath(sp ScopedPath) ScopedPath {
@@ -210,7 +211,7 @@ func (s ScopeSnapshot) Join(other ScopeSnapshot) ScopeSnapshot {
 		capability: s.capability, targetNode: s.targetNode, endpoint: s.endpoint,
 		verdict: s.verdict.Meet(other.verdict), risk: s.risk.Join(other.risk),
 		decision: JoinDecisions(s.decision, other.decision),
-		paths:    sortAndMergeByKey(append(s.Paths(), other.Paths()...), ScopedPath.Path, ScopedPath.JoinSamePath), valid: true,
+		paths:    secutil.SortAndMergeByKey(append(s.Paths(), other.Paths()...), ScopedPath.Path, ScopedPath.JoinSamePath), valid: true,
 	}
 }
 
@@ -226,10 +227,4 @@ func FoldScopeSnapshots(snaps ...ScopeSnapshot) ScopeSnapshot {
 		}
 	}
 	return acc
-}
-
-func mergeSortedUniqueStrings(a, b []string) []string {
-	merged := append(slices.Clone(a), b...)
-	slices.Sort(merged)
-	return slices.Compact(merged)
 }

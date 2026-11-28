@@ -1,6 +1,10 @@
 package security
 
-import "cmp"
+import (
+	"cmp"
+
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
+)
 
 // Verdict 表示失败关闭的二值安全判定交半格（INV-E1 / RFC §3.6）：
 // 零值恒为 VerdictDeny（0，吸收底元）；仅显式 VerdictAllow（1）代表放行（单位顶元）；越界值一律视为拒绝。
@@ -16,7 +20,7 @@ const (
 
 // ParseVerdict 严格解析规范小写判定文本（"deny" 或 "allow"）；其余输入一律失败关闭。
 func ParseVerdict(raw string) (Verdict, error) {
-	return parseEnumByName(raw, VerdictDeny, VerdictAllow, VerdictDeny, Verdict.String, ErrInvalidVerdict)
+	return secutil.ParseEnumByName(raw, VerdictDeny, VerdictAllow, VerdictDeny, Verdict.String, ErrInvalidVerdict)
 }
 
 // IsValid 报告 v 是否为已定义的合法 Verdict。
@@ -43,11 +47,13 @@ func (v Verdict) Meet(other Verdict) Verdict {
 func (v Verdict) Compare(other Verdict) int { return cmp.Compare(v.Normalize(), other.Normalize()) }
 
 // String 返回规范小写文本（"deny"、"allow"）；非法越界值返回 "deny(invalid)"。
-func (v Verdict) String() string { return enumName(uint8(v), "deny(invalid)", "deny", "allow") }
+func (v Verdict) String() string {
+	return secutil.EnumName(uint8(v), "deny(invalid)", "deny", "allow")
+}
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对非法越界值失败关闭。
 func (v Verdict) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, v.IsValid(), v.String(), ErrInvalidVerdict, uint8(v))
+	return secutil.AppendValidText(b, v.IsValid(), v.String(), ErrInvalidVerdict, uint8(v))
 }
 
 // MarshalText 实现 encoding.TextMarshaler（值接收者）。

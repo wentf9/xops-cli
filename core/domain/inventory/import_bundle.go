@@ -3,10 +3,10 @@ package inventory
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 )
 
 // ImportWarning 描述格式导入过程中产生的非致命诊断告警（已校验单行纯文本）；
@@ -22,16 +22,9 @@ type ImportWarning struct {
 
 // NewImportWarning 校验告警码、主题与消息并构造不可变 ImportWarning。
 func NewImportWarning(code, subject, message string) (ImportWarning, error) {
-	if err := validateAssetIdent(code, false); err != nil {
-		return ImportWarning{}, domi18n.EF(ErrInvalidImportBundle, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "warning_code"), domi18n.BoundStr("value", code))
-	}
-	subj, err := sanitizeSingleLine(strings.TrimSpace(subject), maxIDLen)
+	subj, msg, err := invgraph.ValidateImportWarningRaw(code, subject, message, ErrInvalidID, ErrInvalidImportBundle)
 	if err != nil {
-		return ImportWarning{}, domi18n.WrapS(ErrInvalidImportBundle, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "subject"))
-	}
-	msg, err := sanitizeSingleLine(strings.TrimSpace(message), maxWarningMsgBytes)
-	if err != nil || msg == "" {
-		return ImportWarning{}, domi18n.EF(ErrInvalidImportBundle, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "message"))
+		return ImportWarning{}, err
 	}
 	return ImportWarning{code: code, subject: subj, message: msg, valid: true}, nil
 }
@@ -90,9 +83,9 @@ type ImportBundle struct {
 
 // NewImportBundle 校验格式标识、资产集合唯一性与告警并构造不可变 ImportBundle。
 func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
-	fmtName := strings.ToLower(strings.TrimSpace(spec.SourceFormat))
-	if fmtName == "" || len(fmtName) > maxFormatNameLen || validateAssetIdent(fmtName, false) != nil {
-		return ImportBundle{}, domi18n.EF(ErrInvalidImportBundle, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "source_format"), domi18n.BoundStr("value", spec.SourceFormat))
+	fmtName, err := invgraph.ValidateSourceFormat(spec.SourceFormat, ErrInvalidID, ErrInvalidImportBundle)
+	if err != nil {
+		return ImportBundle{}, err
 	}
 	hosts, _, err := validateUniqueHosts(spec.Hosts)
 	if err != nil {
@@ -114,35 +107,18 @@ func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
 }
 
 func validateBundleNodes(raw []Node) ([]Node, error) {
-	out, seenID, err := indexUnique(raw, Node.IsValid, Node.ID, NodeID.Compare, ErrInvalidNode)
-	if err != nil {
-		return nil, err
-	}
-	seenAlias := make(map[string]bool, len(out))
-	for _, n := range out {
-		for _, a := range n.aliases {
-			s := a.String()
-			if seenID[NodeID{assetIDToken{s}}] || seenAlias[s] {
-				return nil, domi18n.EF(ErrDuplicateAssetID, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "alias"), domi18n.BoundStr("value", s))
-			}
-			seenAlias[s] = true
-		}
-	}
-	return out, nil
+	out, _, err := invgraph.IndexUniqueWithAliases(
+		raw, Node.IsValid, Node.ID, NodeID.String, NodeID.Compare,
+		func(n Node) []string { return aliasStrings(n.aliases) },
+		"alias", ErrInvalidNode, ErrDuplicateAssetID,
+	)
+	return out, err
 }
 
 func cloneAndSortWarnings(raw []ImportWarning) ([]ImportWarning, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := slices.Clone(raw)
-	if slices.ContainsFunc(out, func(w ImportWarning) bool { return !w.IsValid() }) {
-		return nil, domi18n.EF(ErrInvalidImportBundle, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "warnings"))
-	}
-	slices.SortFunc(out, func(a, b ImportWarning) int {
+	return invgraph.CloneAndSortValid(raw, ImportWarning.IsValid, func(a, b ImportWarning) int {
 		return cmp.Or(cmp.Compare(a.code, b.code), cmp.Compare(a.subject, b.subject), cmp.Compare(a.message, b.message))
-	})
-	return out, nil
+	}, "warnings", ErrInvalidImportBundle)
 }
 
 func (b ImportBundle) IsValid() bool             { return b.valid && b.sourceFormat != "" }
@@ -165,23 +141,23 @@ func (b ImportBundle) Equal(o ImportBundle) bool {
 type ImportActionKind uint8
 
 const (
-	ImportActionInvalid   ImportActionKind = iota // 无效决策（零值失败关闭）
-	ImportActionAdd                               // 新增资产
-	ImportActionUnchanged                         // 与现有资产完全一致（幂等跳过）
-	ImportActionConflict                          // 存在标识/别名/引用或合并环路冲突
+	ImportActionInvalid   ImportActionKind = ImportActionKind(invgraph.ActionInvalid)   // 无效决策（零值失败关闭）
+	ImportActionAdd       ImportActionKind = ImportActionKind(invgraph.ActionAdd)       // 新增资产
+	ImportActionUnchanged ImportActionKind = ImportActionKind(invgraph.ActionUnchanged) // 与现有资产完全一致（幂等跳过）
+	ImportActionConflict  ImportActionKind = ImportActionKind(invgraph.ActionConflict)  // 存在标识/别名/引用或合并环路冲突
 )
 
 // ParseImportActionKind 严格解析规范小写导入预检决策（"add"、"unchanged"、"conflict"）。
 func ParseImportActionKind(raw string) (ImportActionKind, error) {
-	return parseEnumByName(raw, ImportActionAdd, ImportActionConflict, ImportActionInvalid, ImportActionKind.String, ErrInvalidImportBundle)
+	return invgraph.ParseEnumByName(raw, ImportActionAdd, ImportActionConflict, ImportActionInvalid, ImportActionKind.String, ErrInvalidImportBundle)
 }
 func (k ImportActionKind) IsValid() bool { return k >= ImportActionAdd && k <= ImportActionConflict }
 func (k ImportActionKind) IsZero() bool  { return k == ImportActionInvalid }
 func (k ImportActionKind) String() string {
-	return enumName(uint8(k), "invalid", "invalid", "add", "unchanged", "conflict")
+	return invgraph.EnumName(uint8(k), "invalid", "invalid", "add", "unchanged", "conflict")
 }
 func (k ImportActionKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, k.IsValid(), k.String(), ErrInvalidImportBundle)
+	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidImportBundle)
 }
 func (k ImportActionKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
 func (k *ImportActionKind) UnmarshalText(b []byte) error {
@@ -219,135 +195,46 @@ func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {
 		return ImportReport{}, ErrInvalidImportBundle
 	}
 	report := ImportReport{SourceFormat: bundle.sourceFormat, Warnings: bundle.Warnings()}
-	availHosts := classifyImportHosts(existing.hosts, bundle.hosts, &report)
-	availIdents := classifyAssetSlice("identity", existing.identities, bundle.identities, Identity.ID, func(k IdentityID) string { return k.String() }, Identity.Equal, &report)
-	classifyNodesAndCheckMerge(existing, bundle, availHosts, availIdents, &report)
+	emit := func(d invgraph.ImportEntryData) {
+		appendImportEntry(&report, ImportEntry{d.AssetKind, d.AssetID, ImportActionKind(d.Action), d.Reason})
+	}
+	availHosts := invgraph.ClassifyHostImport(existing.hosts, bundle.hosts, Host.ID, HostID.String, hostAliasString, Host.Equal, emit)
+	availIdents := invgraph.ClassifyAssetSlice("identity", existing.identities, bundle.identities, Identity.ID, IdentityID.String, Identity.Equal, emit)
+	mergedNodes := invgraph.ClassifyNodeImport(
+		existing.nodes, bundle.nodes, Node.ID, NodeID.String,
+		func(n Node) []string { return aliasStrings(n.aliases) },
+		func(n Node) bool { return availHosts[n.hostRef] && availIdents[n.identityRef] },
+		Node.Equal, emit,
+	)
+	if _, err := ValidateProxyDAG(mergedNodes, existing.openSSHNodes, DefaultMaxJumpDepth); err != nil {
+		appendImportEntry(&report, ImportEntry{"graph", "proxy_dag", ImportActionConflict, err.Error()})
+	}
 	checkImportSecretStores(existing.knownStores, bundle, &report)
 	return report, nil
 }
 
-func classifyImportHosts(existing, incoming []Host, report *ImportReport) map[HostID]bool {
-	hostMap, aliasOwner := make(map[HostID]Host, len(existing)), make(map[string]HostID, len(existing))
-	avail := make(map[HostID]bool, len(existing)+len(incoming))
-	for _, h := range existing {
-		hostMap[h.id], avail[h.id] = h, true
-		if a, ok := h.alias.Get(); ok {
-			aliasOwner[a.String()] = h.id
-		}
+func hostAliasString(h Host) (string, bool) {
+	a, ok := h.alias.Get()
+	if !ok {
+		return "", false
 	}
-	for _, h := range incoming {
-		avail[h.id] = true
-		appendImportEntry(report, classifySingleImportHost(h, hostMap, aliasOwner))
-	}
-	return avail
-}
-
-func classifySingleImportHost(h Host, hostMap map[HostID]Host, aliasOwner map[string]HostID) ImportEntry {
-	id := h.id.String()
-	if prev, exists := hostMap[h.id]; exists {
-		return ImportEntry{"host", id, pickIf(prev.Equal(h), ImportActionUnchanged, ImportActionConflict), pickIf(prev.Equal(h), "", "asset_id_mismatch")}
-	}
-	if owner, taken := aliasOwner[id]; taken {
-		return ImportEntry{"host", id, ImportActionConflict, "host_id_collides_with_alias:" + owner.String()}
-	}
-	if a, ok := h.alias.Get(); ok {
-		s := a.String()
-		if _, idTaken := hostMap[HostID{assetIDToken{s}}]; idTaken {
-			return ImportEntry{"host", id, ImportActionConflict, "host_alias_collides_with_host_id:" + s}
-		}
-		if owner, taken := aliasOwner[s]; taken {
-			return ImportEntry{"host", id, ImportActionConflict, "host_alias_collision:" + owner.String()}
-		}
-	}
-	return ImportEntry{"host", id, ImportActionAdd, ""}
+	return a.String(), true
 }
 
 func checkImportSecretStores(knownStores []string, bundle ImportBundle, report *ImportReport) {
 	if len(knownStores) == 0 {
 		return
 	}
-	var refs []SecretReference
-	for _, id := range bundle.identities {
-		if !collectAuthSecretRefs(id.id.String(), id.auth, &refs) {
-			appendImportEntry(report, ImportEntry{"secret_store", id.id.String(), ImportActionConflict, "invalid_auth_method"})
-			return
-		}
-	}
-	for _, n := range bundle.nodes {
-		if ref, ok := n.privilegePasswordRef.Get(); ok && ref.IsValid() {
-			refs = append(refs, SecretReference{SecretLocNodePrivilege, n.id.String(), "", ref})
-		}
+	refs, badOwner, ok := collectEntitySecretRefs(bundle.identities, bundle.nodes)
+	if !ok {
+		appendImportEntry(report, ImportEntry{"secret_store", badOwner, ImportActionConflict, "invalid_auth_method"})
+		return
 	}
 	for _, sr := range refs {
 		if !slices.Contains(knownStores, sr.Ref.Store()) {
 			appendImportEntry(report, ImportEntry{"secret_store", sr.OwnerID, ImportActionConflict, "unknown_secret_store:" + sr.Ref.Store()})
 		}
 	}
-}
-
-func classifyAssetSlice[T any, K comparable](kind string, existing, incoming []T, keyOf func(T) K, strOf func(K) string, eq func(T, T) bool, report *ImportReport) map[K]bool {
-	byID, avail := make(map[K]T, len(existing)), make(map[K]bool, len(existing)+len(incoming))
-	for _, item := range existing {
-		k := keyOf(item)
-		byID[k], avail[k] = item, true
-	}
-	for _, item := range incoming {
-		k := keyOf(item)
-		avail[k] = true
-		prev, exists := byID[k]
-		switch {
-		case !exists:
-			appendImportEntry(report, ImportEntry{kind, strOf(k), ImportActionAdd, ""})
-		case eq(prev, item):
-			appendImportEntry(report, ImportEntry{kind, strOf(k), ImportActionUnchanged, ""})
-		default:
-			appendImportEntry(report, ImportEntry{kind, strOf(k), ImportActionConflict, "asset_id_mismatch"})
-		}
-	}
-	return avail
-}
-
-func classifyNodesAndCheckMerge(existing Graph, bundle ImportBundle, availHosts map[HostID]bool, availIdents map[IdentityID]bool, report *ImportReport) {
-	nodeMap, aliasOwner := make(map[NodeID]Node, len(existing.nodes)), make(map[string]NodeID, len(existing.nodes))
-	for _, n := range existing.nodes {
-		nodeMap[n.id] = n
-		for _, a := range n.aliases {
-			aliasOwner[a.String()] = n.id
-		}
-	}
-	mergedNodes := slices.Clone(existing.nodes)
-	for _, n := range bundle.nodes {
-		entry := classifySingleImportNode(n, nodeMap, aliasOwner, availHosts, availIdents)
-		appendImportEntry(report, entry)
-		if entry.Action == ImportActionAdd {
-			mergedNodes = append(mergedNodes, n)
-		}
-	}
-	if _, err := ValidateProxyDAG(mergedNodes, existing.openSSHNodes, DefaultMaxJumpDepth); err != nil {
-		appendImportEntry(report, ImportEntry{"graph", "proxy_dag", ImportActionConflict, err.Error()})
-	}
-}
-
-func classifySingleImportNode(n Node, nodeMap map[NodeID]Node, aliasOwner map[string]NodeID, availHosts map[HostID]bool, availIdents map[IdentityID]bool) ImportEntry {
-	id := n.id.String()
-	if !availHosts[n.hostRef] || !availIdents[n.identityRef] {
-		return ImportEntry{"node", id, ImportActionConflict, "dangling_host_or_identity_ref"}
-	}
-	if prev, exists := nodeMap[n.id]; exists {
-		return ImportEntry{"node", id, pickIf(prev.Equal(n), ImportActionUnchanged, ImportActionConflict), pickIf(prev.Equal(n), "", "node_id_mismatch")}
-	}
-	if owner, occupied := aliasOwner[id]; occupied {
-		return ImportEntry{"node", id, ImportActionConflict, "node_id_collides_with_alias:" + owner.String()}
-	}
-	for _, a := range n.aliases {
-		if _, idTaken := nodeMap[NodeID{assetIDToken{a.String()}}]; idTaken {
-			return ImportEntry{"node", id, ImportActionConflict, "alias_collides_with_node_id:" + a.String()}
-		}
-		if owner, taken := aliasOwner[a.String()]; taken {
-			return ImportEntry{"node", id, ImportActionConflict, "alias_collision:" + owner.String()}
-		}
-	}
-	return ImportEntry{"node", id, ImportActionAdd, ""}
 }
 
 func appendImportEntry(report *ImportReport, e ImportEntry) {

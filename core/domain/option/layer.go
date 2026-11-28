@@ -3,6 +3,7 @@ package option
 import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
 
 // OptionLayer 表示四层 OpenSSH 选项总幺半群 (OptionLayer, Compose, Unset) 的不可变层值对象。
@@ -176,7 +177,7 @@ func (l OptionLayer) Validate() error {
 	if l.hasInvalidScalar() {
 		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "option_layer"))
 	}
-	if cmd, ok := l.localCommand.Get(); ok && (!cmd.IsValid() || !hasValidTemplateTokens(cmd.raw, allowedPathPercentTokens, false)) {
+	if cmd, ok := l.localCommand.Get(); ok && (!cmd.IsValid() || !optparse.HasValidTemplateTokens(cmd.raw, optparse.AllowedPathPercentTokens, false)) {
 		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_command"))
 	}
 	return nil
@@ -211,7 +212,7 @@ func (l OptionLayer) Compose(lower OptionLayer) OptionLayer {
 
 // FoldOptionLayers 按从高优先级到低优先级顺序折叠多个 OptionLayer。
 func FoldOptionLayers(layers ...OptionLayer) OptionLayer {
-	return foldMonoid(UnsetOptionLayer(), OptionLayer.Compose, layers)
+	return optparse.FoldMonoid(UnsetOptionLayer(), OptionLayer.Compose, layers)
 }
 
 // FilterForNonOpenSSHOrigin 按 INV-D2 对非 OpenSSH 来源节点的 t4（~/.ssh/config 层）执行安全裁剪：

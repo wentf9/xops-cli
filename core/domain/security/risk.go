@@ -1,6 +1,10 @@
 package security
 
-import "cmp"
+import (
+	"cmp"
+
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
+)
 
 // RiskLevel 表示操作风险等级与审批阈值使用的有界安全格（RFC §3.6）：
 // 零值恒为 RiskUnknown（0），在操作风险并半格 Join 与阈值严苛度并半格 StrictestThreshold 中均充当最高吸收顶元，
@@ -19,7 +23,7 @@ const (
 
 // ParseRiskLevel 严格解析规范小写风险等级文本（"safe"、"moderate"、"dangerous"）。
 func ParseRiskLevel(raw string) (RiskLevel, error) {
-	return parseEnumByName(raw, RiskSafe, RiskDangerous, RiskUnknown, RiskLevel.String, ErrInvalidRiskLevel)
+	return secutil.ParseEnumByName(raw, RiskSafe, RiskDangerous, RiskUnknown, RiskLevel.String, ErrInvalidRiskLevel)
 }
 
 // IsValid 报告 r 是否为明确有效的业务风险等级（RiskSafe / RiskModerate / RiskDangerous）。
@@ -59,12 +63,12 @@ func (r RiskLevel) StrictestThreshold(other RiskLevel) RiskLevel {
 
 // String 返回规范小写文本（"safe"、"moderate"、"dangerous" 或 "unknown"）。
 func (r RiskLevel) String() string {
-	return enumName(uint8(r), "unknown", "unknown", "safe", "moderate", "dangerous")
+	return secutil.EnumName(uint8(r), "unknown", "unknown", "safe", "moderate", "dangerous")
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对 RiskUnknown 及越界值失败关闭。
 func (r RiskLevel) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, r.IsValid(), r.String(), ErrInvalidRiskLevel, uint8(r))
+	return secutil.AppendValidText(b, r.IsValid(), r.String(), ErrInvalidRiskLevel, uint8(r))
 }
 
 // MarshalText 实现 encoding.TextMarshaler（值接收者）。

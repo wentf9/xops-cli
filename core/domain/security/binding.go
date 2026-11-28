@@ -1,23 +1,18 @@
 package security
 
 import (
-	"cmp"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"io"
-	"maps"
 	"slices"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 const operationBindingDomainTag = "xops.security.operation_binding.v1"
-
-type bindingParam struct{ key, value string }
 
 // OperationBindingSpec 是构造不可变 OperationBinding 的显式入参规格。
 type OperationBindingSpec struct {
@@ -51,7 +46,7 @@ type OperationBinding struct {
 	recursivePaths []string
 	commandDigest  algebraic.Option[Digest]
 	planDigest     algebraic.Option[Digest]
-	parameters     []bindingParam
+	parameters     []secutil.BindingParam
 	valid          bool
 }
 
@@ -60,19 +55,19 @@ func NewOperationBinding(spec OperationBindingSpec) (OperationBinding, error) {
 	if err := validateBindingSpec(spec); err != nil {
 		return OperationBinding{}, err
 	}
-	nodeIDs, err := canonicalizeUniqueFiltered(spec.NodeIDs, "node_ids", ErrInvalidOperationBinding, isValidNodeID)
+	nodeIDs, err := secutil.CanonicalizeUniqueFiltered(spec.NodeIDs, "node_ids", ErrInvalidOperationBinding, secutil.IsValidNodeID)
 	if err != nil {
 		return OperationBinding{}, err
 	}
-	canonicalPaths, err := canonicalizeUniqueStrings(spec.CanonicalPaths, "canonical_paths", ErrInvalidOperationBinding)
+	canonicalPaths, err := secutil.CanonicalizeUniqueStrings(spec.CanonicalPaths, "canonical_paths", ErrInvalidOperationBinding)
 	if err != nil {
 		return OperationBinding{}, err
 	}
-	recursivePaths, err := canonicalizeUniqueStrings(spec.RecursivePaths, "recursive_paths", ErrInvalidOperationBinding)
+	recursivePaths, err := secutil.CanonicalizeUniqueStrings(spec.RecursivePaths, "recursive_paths", ErrInvalidOperationBinding)
 	if err != nil {
 		return OperationBinding{}, err
 	}
-	params, err := canonicalizeBindingParams(spec.Parameters)
+	params, err := secutil.CanonicalizeBindingParams(spec.Parameters, ErrInvalidOperationBinding)
 	if err != nil {
 		return OperationBinding{}, err
 	}
@@ -89,53 +84,14 @@ func validateBindingSpec(spec OperationBindingSpec) error {
 	switch {
 	case !spec.Capability.IsValid():
 		return domi18n.WrapSentinel(ErrInvalidOperationBinding, ErrInvalidCapability)
-	case !isValidASCIIToken(spec.Tool, maxOperationIDLen) || !isValidASCIIToken(spec.Action, maxOperationIDLen):
+	case !secutil.IsValidASCIIToken(spec.Tool, maxOperationIDLen) || !secutil.IsValidASCIIToken(spec.Action, maxOperationIDLen):
 		return domi18n.EF(ErrInvalidOperationBinding, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "tool/action"))
-	case spec.NodeID != "" && !isValidNodeID(spec.NodeID):
+	case spec.NodeID != "" && !secutil.IsValidNodeID(spec.NodeID):
 		return domi18n.EF(ErrInvalidOperationBinding, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "node_id"), domi18n.BoundStr("value", spec.NodeID))
 	case optInvalid(spec.Endpoint) || optInvalid(spec.CommandDigest) || optInvalid(spec.PlanDigest):
 		return domi18n.EF(ErrInvalidOperationBinding, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "endpoint/digest"))
 	}
 	return nil
-}
-
-func canonicalizeUniqueStrings(items []string, field string, baseErr error) ([]string, error) {
-	return canonicalizeUniqueFiltered(items, field, baseErr, func(s string) bool {
-		return s != "" && !hasInvalidUTF8OrControl(s)
-	})
-}
-
-func canonicalizeUniqueFiltered(items []string, field string, baseErr error, valid func(string) bool) ([]string, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-	out := make([]string, len(items))
-	for i, item := range items {
-		if !valid(item) {
-			return nil, domi18n.EF(baseErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", field), domi18n.Int("index", i))
-		}
-		out[i] = item
-	}
-	slices.Sort(out)
-	return slices.Compact(out), nil
-}
-
-func canonicalizeBindingParams(raw map[string]string) ([]bindingParam, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := make([]bindingParam, 0, len(raw))
-	for _, k := range slices.Sorted(maps.Keys(raw)) {
-		v := raw[k]
-		if k == "" || hasInvalidUTF8OrControl(k) {
-			return nil, domi18n.EF(ErrInvalidOperationBinding, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "parameter"), domi18n.BoundStr("value", k))
-		}
-		if !utf8.ValidString(v) || strings.IndexByte(v, 0) >= 0 {
-			return nil, domi18n.EF(ErrInvalidOperationBinding, domi18n.KeyCommonInvalidTextChars, domi18n.BoundStr("field", k))
-		}
-		out = append(out, bindingParam{key: k, value: v})
-	}
-	return out, nil
 }
 
 // IsValid 报告 OperationBinding 是否经构造器有效初始化。
@@ -180,28 +136,18 @@ func (b OperationBinding) PlanDigest() algebraic.Option[Digest] { return b.planD
 
 // Parameters 返回规范参数映射的全新拷贝，隔离外部修改。
 func (b OperationBinding) Parameters() map[string]string {
-	if !b.IsValid() || len(b.parameters) == 0 {
+	if !b.IsValid() {
 		return nil
 	}
-	out := make(map[string]string, len(b.parameters))
-	for _, kv := range b.parameters {
-		out[kv.key] = kv.value
-	}
-	return out
+	return secutil.BindingParamsToMap(b.parameters)
 }
 
 // Param 按键查询单个绑定参数；无效绑定或键不存在返回 ("", false)。
 func (b OperationBinding) Param(key string) (string, bool) {
-	if !b.IsValid() || len(b.parameters) == 0 {
+	if !b.IsValid() {
 		return "", false
 	}
-	idx, found := slices.BinarySearchFunc(b.parameters, key, func(item bindingParam, target string) int {
-		return cmp.Compare(item.key, target)
-	})
-	if !found {
-		return "", false
-	}
-	return b.parameters[idx].value, true
+	return secutil.LookupBindingParam(b.parameters, key)
 }
 
 // WriteCanonical 以零反射、长度前缀与域分离方式将 OperationBinding 全部字段写入 w（受 digestcover 校验）。
@@ -212,20 +158,20 @@ func (b OperationBinding) WriteCanonical(w io.Writer) error {
 	if !b.valid || !b.IsValid() {
 		return ErrInvalidOperationBinding
 	}
-	enc := &canonicalEncoder{w: w}
-	enc.writeString(operationBindingDomainTag)
-	enc.writeUint8(uint8(b.capability))
-	enc.writeString(b.tool)
-	enc.writeString(b.action)
-	enc.writeString(b.nodeID)
-	enc.writeStrings(b.nodeIDs)
+	enc := newCanonicalEncoder(w)
+	enc.WriteString(operationBindingDomainTag)
+	enc.WriteUint8(uint8(b.capability))
+	enc.WriteString(b.tool)
+	enc.WriteString(b.action)
+	enc.WriteString(b.nodeID)
+	enc.WriteStrings(b.nodeIDs)
 	enc.writeOptEndpoint(b.endpoint)
-	enc.writeStrings(b.canonicalPaths)
-	enc.writeStrings(b.recursivePaths)
+	enc.WriteStrings(b.canonicalPaths)
+	enc.WriteStrings(b.recursivePaths)
 	enc.writeOptDigest(b.commandDigest)
 	enc.writeOptDigest(b.planDigest)
-	enc.writeParams(b.parameters)
-	return enc.err
+	enc.WriteParams(b.parameters)
+	return enc.Err()
 }
 
 // Digest 计算并返回 OperationBinding 的确定性 SHA-256 规范摘要。

@@ -7,6 +7,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 // DecisionKind 表示 GuardrailDecision 的三态判别枚举，零值恒为 DecisionKindDeny（限制支配吸收元）。
@@ -23,7 +24,7 @@ const (
 
 // ParseDecisionKind 严格解析规范小写决策类别（"deny"、"need_approval"、"allow"）。
 func ParseDecisionKind(raw string) (DecisionKind, error) {
-	return parseEnumByName(raw, DecisionKindDeny, DecisionKindAllow, DecisionKindDeny, DecisionKind.String, ErrInvalidDecision)
+	return secutil.ParseEnumByName(raw, DecisionKindDeny, DecisionKindAllow, DecisionKindDeny, DecisionKind.String, ErrInvalidDecision)
 }
 
 // IsValid 报告 k 是否为合法的 DecisionKind。
@@ -52,12 +53,12 @@ func (k DecisionKind) ToVerdict() Verdict {
 
 // String 返回规范小写文本；非法值返回 "deny(invalid)"。
 func (k DecisionKind) String() string {
-	return enumName(uint8(k), "deny(invalid)", "deny", "need_approval", "allow")
+	return secutil.EnumName(uint8(k), "deny(invalid)", "deny", "need_approval", "allow")
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对非法越界值失败关闭。
 func (k DecisionKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, k.IsValid(), k.String(), ErrInvalidDecision, uint8(k))
+	return secutil.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidDecision, uint8(k))
 }
 
 // MarshalText 实现 encoding.TextMarshaler（值接收者）。
@@ -260,7 +261,7 @@ func joinSameKindDecisions(a, b GuardrailDecision) GuardrailDecision {
 	switch va := a.(type) {
 	case *DecisionDeny:
 		if vb, ok := b.(*DecisionDeny); ok && vb.IsValid() {
-			code, reason := pickCanonicalDenyMeta(va.code, va.reason, vb.code, vb.reason)
+			code, reason := secutil.PickCanonicalDenyMeta(va.code, va.reason, vb.code, vb.reason)
 			return &DecisionDeny{code: code, reason: reason}
 		}
 	case *DecisionNeedApproval:
@@ -269,7 +270,7 @@ func joinSameKindDecisions(a, b GuardrailDecision) GuardrailDecision {
 		}
 	case *DecisionAllow:
 		if vb, ok := b.(*DecisionAllow); ok && vb.IsValid() {
-			return &DecisionAllow{reason: pickCanonicalText(va.reason, vb.reason), valid: true}
+			return &DecisionAllow{reason: secutil.PickCanonicalText(va.reason, vb.reason), valid: true}
 		}
 	default:
 		return invalidDecisionDeny()
@@ -282,7 +283,7 @@ func joinNeedApproval(va, vb *DecisionNeedApproval) *DecisionNeedApproval {
 		win := pickIf(c > 0, va, vb)
 		return &DecisionNeedApproval{risk: win.risk, reason: win.reason, valid: true}
 	}
-	return &DecisionNeedApproval{risk: va.risk, reason: pickCanonicalText(va.reason, vb.reason), valid: true}
+	return &DecisionNeedApproval{risk: va.risk, reason: secutil.PickCanonicalText(va.reason, vb.reason), valid: true}
 }
 
 // FoldDecisions 对一组护栏决策执行顺序无关的限制支配并半格折叠；空输入严格失败关闭返回 *DecisionDeny。
@@ -315,22 +316,6 @@ func EqualDecision(a, b GuardrailDecision) bool {
 	default:
 		return false
 	}
-}
-
-func pickCanonicalText(a, b string) string { return pickIf(compareNonEmptyFirst(a, b) <= 0, a, b) }
-
-func pickCanonicalDenyMeta(cA, rA, cB, rB string) (string, string) {
-	if c := compareNonEmptyFirst(cA, cB); c > 0 || (c == 0 && compareNonEmptyFirst(rA, rB) > 0) {
-		return cB, rB
-	}
-	return cA, rA
-}
-
-func compareNonEmptyFirst(a, b string) int {
-	if a == b {
-		return 0
-	}
-	return pickIf(a == "", 1, pickIf(b == "", -1, cmp.Compare(a, b)))
 }
 
 type decisionWire struct {

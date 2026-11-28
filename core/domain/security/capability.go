@@ -1,6 +1,10 @@
 package security
 
-import "cmp"
+import (
+	"cmp"
+
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
+)
 
 // Capability 是 XOps v2 编译期幻影能力封闭类型集（RFC §3.1），仅用于 core/internal/gate.Authorized[C]
 // 等泛型能力证明的类型约束，100% 纯数学且零同步原语。
@@ -98,7 +102,7 @@ func capabilityKindFromValue(c Capability) CapabilityKind {
 
 // ParseCapabilityKind 严格解析规范小写能力类别文本。
 func ParseCapabilityKind(raw string) (CapabilityKind, error) {
-	return parseEnumByName(raw, CapabilityInspect, CapabilityMutate, CapabilityInvalid, CapabilityKind.String, ErrInvalidCapability)
+	return secutil.ParseEnumByName(raw, CapabilityInspect, CapabilityMutate, CapabilityInvalid, CapabilityKind.String, ErrInvalidCapability)
 }
 
 // IsValid 报告 k 是否为 7 种合法能力类别之一。
@@ -114,12 +118,12 @@ func (k CapabilityKind) Compare(other CapabilityKind) int {
 
 // String 返回能力类别的规范小写文本；无效值返回 "invalid"。
 func (k CapabilityKind) String() string {
-	return enumName(uint8(k), "invalid", "invalid", "inspect", "execute", "file_read", "file_mut", "transfer", "tunnel", "mutate")
+	return secutil.EnumName(uint8(k), "invalid", "invalid", "inspect", "execute", "file_read", "file_mut", "transfer", "tunnel", "mutate")
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对无效值严格失败关闭。
 func (k CapabilityKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, k.IsValid(), k.String(), ErrInvalidCapability, uint8(k))
+	return secutil.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidCapability, uint8(k))
 }
 
 // MarshalText 实现 encoding.TextMarshaler（值接收者）。

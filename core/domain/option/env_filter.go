@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
 
 // EnvFilter 表示 OpenSSH SendEnv 模式列表及 -PATTERN 减法语义的结合律幺半群。
@@ -22,7 +23,7 @@ func UnsetEnvFilter() EnvFilter { return EnvFilter{} }
 // ParseEnvFilter 解析空白分隔的一条或多条 SendEnv 模式（支持 PATTERN 与 -PATTERN）。
 func ParseEnvFilter(raw string) (EnvFilter, error) {
 	fields := strings.Fields(raw)
-	if hasForbiddenControlChar(raw) || len(fields) == 0 {
+	if optparse.HasForbiddenControlChar(raw) || len(fields) == 0 {
 		return EnvFilter{}, domi18n.EF(ErrInvalidEnvFilter, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "send_env"))
 	}
 	return ParseEnvFilterTokens(fields)
@@ -30,31 +31,11 @@ func ParseEnvFilter(raw string) (EnvFilter, error) {
 
 // ParseEnvFilterTokens 按序应用 SendEnv 令牌序列构造规范 EnvFilter。
 func ParseEnvFilterTokens(tokens []string) (EnvFilter, error) {
-	var clearSet, added []string
-	for _, tok := range tokens {
-		if hasAnySpaceOrControl(tok) || tok == "" {
-			return EnvFilter{}, domi18n.EF(ErrInvalidEnvFilter, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
-		}
-		if pat, isSub := strings.CutPrefix(tok, "-"); isSub {
-			if !isValidEnvPattern(pat) {
-				return EnvFilter{}, domi18n.EF(ErrInvalidEnvFilter, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
-			}
-			clearSet, added = appendUniqueStrings(clearSet, []string{pat}), filterOutMatchedPatterns(added, []string{pat})
-			continue
-		}
-		if !isValidEnvPattern(tok) {
-			return EnvFilter{}, domi18n.EF(ErrInvalidEnvFilter, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
-		}
-		added = appendUniqueStrings(added, []string{tok})
+	clearSet, added, err := optparse.ParseEnvFilterTokensRaw(tokens, ErrInvalidEnvFilter)
+	if err != nil {
+		return EnvFilter{}, err
 	}
-	slices.Sort(clearSet)
-	return EnvFilter{nilIfEmpty(clearSet), nilIfEmpty(added)}, nil
-}
-
-func isValidEnvPattern(pat string) bool {
-	return len(pat) > 0 && len(pat) <= maxTokenLen && strings.IndexFunc(pat, func(r rune) bool {
-		return r > 127 || (!isASCIIAlphaNum(byte(r)) && r != '_' && r != '*' && r != '?')
-	}) < 0
+	return EnvFilter{clearSet, added}, nil
 }
 
 // EnvFilter 只读访问器、折叠、匹配与筛选方法。
@@ -67,13 +48,13 @@ func (f EnvFilter) Equal(o EnvFilter) bool {
 }
 func (f EnvFilter) clone() EnvFilter { return EnvFilter{slices.Clone(f.clear), slices.Clone(f.added)} }
 func FoldEnvFilters(layers ...EnvFilter) EnvFilter {
-	return foldMonoid(UnsetEnvFilter(), EnvFilter.Compose, layers)
+	return optparse.FoldMonoid(UnsetEnvFilter(), EnvFilter.Compose, layers)
 }
 func (f EnvFilter) Match(envName string) bool {
-	return isValidEnvName(envName) && len(f.added) > 0 && matchesAnyWildcard(envName, f.added)
+	return optparse.IsValidEnvName(envName) && len(f.added) > 0 && optparse.MatchesAnyWildcard(envName, f.added)
 }
 func (f EnvFilter) FilterNames(names []string) []string {
-	return nilIfEmpty(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !f.Match(n) }))
+	return optparse.NilIfEmpty(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !f.Match(n) }))
 }
 func (f EnvFilter) FilterSorted(env map[string]string) []string {
 	var keys []string
@@ -106,42 +87,7 @@ func (f EnvFilter) Compose(lower EnvFilter) EnvFilter {
 		return f.clone()
 	}
 	return EnvFilter{
-		nilIfEmpty(unionSortedStrings(lower.clear, f.clear)),
-		nilIfEmpty(appendUniqueStrings(filterOutMatchedPatterns(lower.added, f.clear), f.added)),
+		optparse.NilIfEmpty(optparse.UnionSortedStrings(lower.clear, f.clear)),
+		optparse.NilIfEmpty(optparse.AppendUniqueStrings(optparse.FilterOutMatchedPatterns(lower.added, f.clear), f.added)),
 	}
-}
-
-func filterOutMatchedPatterns(patterns, clearSet []string) []string {
-	if len(patterns) == 0 || len(clearSet) == 0 {
-		return slices.Clone(patterns)
-	}
-	return nilIfEmpty(slices.DeleteFunc(slices.Clone(patterns), func(p string) bool { return matchesAnyWildcard(p, clearSet) }))
-}
-
-func matchesAnyWildcard(text string, patterns []string) bool {
-	return slices.ContainsFunc(patterns, func(pat string) bool { return matchASCIIWildcard(text, pat) })
-}
-
-func matchASCIIWildcard(text, pattern string) bool {
-	ti, pi, starIdx, matchIdx := 0, 0, -1, 0
-	for ti < len(text) {
-		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
-			ti, pi = ti+1, pi+1
-			continue
-		}
-		if pi < len(pattern) && pattern[pi] == '*' {
-			starIdx, matchIdx, pi = pi, ti, pi+1
-			continue
-		}
-		if starIdx >= 0 {
-			pi, matchIdx = starIdx+1, matchIdx+1
-			ti = matchIdx
-			continue
-		}
-		return false
-	}
-	for pi < len(pattern) && pattern[pi] == '*' {
-		pi++
-	}
-	return pi == len(pattern)
 }

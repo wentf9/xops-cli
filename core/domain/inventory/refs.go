@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
@@ -38,18 +39,18 @@ const (
 
 // ParseAssetRefLocation 与 ParseSecretRefLocation 严格解析规范小写引用位置文本。
 func ParseAssetRefLocation(raw string) (AssetRefLocation, error) {
-	return parseEnumByName(raw, AssetRefNodeHost, AssetRefNodeProxyJump, AssetRefLocationInvalid, AssetRefLocation.String, ErrInvalidGraph)
+	return invgraph.ParseEnumByName(raw, AssetRefNodeHost, AssetRefNodeProxyJump, AssetRefLocationInvalid, AssetRefLocation.String, ErrInvalidGraph)
 }
 func ParseSecretRefLocation(raw string) (SecretRefLocation, error) {
-	return parseEnumByName(raw, SecretLocAuthPassword, SecretLocPending, SecretLocInvalid, SecretRefLocation.String, ErrInvalidGraph)
+	return invgraph.ParseEnumByName(raw, SecretLocAuthPassword, SecretLocPending, SecretLocInvalid, SecretRefLocation.String, ErrInvalidGraph)
 }
 func (l AssetRefLocation) IsValid() bool { return l >= AssetRefNodeHost && l <= AssetRefNodeProxyJump }
 func (l AssetRefLocation) IsZero() bool  { return l == AssetRefLocationInvalid }
 func (l AssetRefLocation) String() string {
-	return enumName(uint8(l), "invalid", "invalid", "node_host", "node_identity", "node_proxy_jump")
+	return invgraph.EnumName(uint8(l), "invalid", "invalid", "node_host", "node_identity", "node_proxy_jump")
 }
 func (l AssetRefLocation) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, l.IsValid(), l.String(), ErrInvalidGraph)
+	return invgraph.AppendValidText(b, l.IsValid(), l.String(), ErrInvalidGraph)
 }
 func (l AssetRefLocation) MarshalText() ([]byte, error) { return l.AppendText(nil) }
 func (l *AssetRefLocation) UnmarshalText(b []byte) error {
@@ -58,10 +59,10 @@ func (l *AssetRefLocation) UnmarshalText(b []byte) error {
 func (l SecretRefLocation) IsValid() bool { return l >= SecretLocAuthPassword && l <= SecretLocPending }
 func (l SecretRefLocation) IsZero() bool  { return l == SecretLocInvalid }
 func (l SecretRefLocation) String() string {
-	return enumName(uint8(l), "invalid", "invalid", "auth_password", "private_key_passphrase", "challenge_totp", "challenge_secret", "node_privilege", "pending")
+	return invgraph.EnumName(uint8(l), "invalid", "invalid", "auth_password", "private_key_passphrase", "challenge_totp", "challenge_secret", "node_privilege", "pending")
 }
 func (l SecretRefLocation) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, l.IsValid(), l.String(), ErrInvalidGraph)
+	return invgraph.AppendValidText(b, l.IsValid(), l.String(), ErrInvalidGraph)
 }
 func (l SecretRefLocation) MarshalText() ([]byte, error) { return l.AppendText(nil) }
 func (l *SecretRefLocation) UnmarshalText(b []byte) error {
@@ -134,7 +135,7 @@ func NewGraph(spec GraphSpec) (Graph, error) {
 	if _, err := ValidateProxyDAG(nodes, spec.OpenSSHNodes, maxDepth); err != nil {
 		return Graph{}, err
 	}
-	stores, err := canonicalizeStores(spec.KnownStores)
+	stores, err := invgraph.CanonicalizeStores(spec.KnownStores, ErrInvalidGraph)
 	if err != nil {
 		return Graph{}, err
 	}
@@ -149,47 +150,24 @@ func NewGraph(spec GraphSpec) (Graph, error) {
 
 // validateUniqueHosts 校验全部 Host 合法、HostID 唯一且 Host.Alias 不与任何 HostID 或其他 Host.Alias 碰撞（INV-D4）。
 func validateUniqueHosts(raw []Host) ([]Host, map[HostID]bool, error) {
-	hosts, hostSet, err := indexUnique(raw, Host.IsValid, Host.ID, HostID.Compare, ErrInvalidHost)
-	if err != nil {
-		return nil, nil, err
-	}
-	seenAlias := make(map[string]bool, len(hosts))
-	for _, h := range hosts {
-		a, ok := h.alias.Get()
-		if !ok {
-			continue
-		}
-		s := a.String()
-		if hostSet[HostID{assetIDToken{s}}] || seenAlias[s] {
-			return nil, nil, domi18n.EF(ErrDuplicateAssetID, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "host.alias"), domi18n.BoundStr("value", s))
-		}
-		seenAlias[s] = true
-	}
-	return hosts, hostSet, nil
+	return invgraph.IndexUniqueWithAliases(
+		raw, Host.IsValid, Host.ID, HostID.String, HostID.Compare,
+		func(h Host) []string {
+			if a, ok := h.alias.Get(); ok {
+				return []string{a.String()}
+			}
+			return nil
+		},
+		"host.alias", ErrInvalidHost, ErrDuplicateAssetID,
+	)
 }
 func validateAndSortNodes(raw []Node, hosts map[HostID]bool, idents map[IdentityID]bool) ([]Node, error) {
-	for i, n := range raw {
-		if !n.IsValid() {
-			return nil, domi18n.EF(ErrInvalidNode, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "nodes"), domi18n.Int("index", i))
-		}
-		if !hosts[n.hostRef] || !idents[n.identityRef] {
-			return nil, domi18n.EF(ErrMissingAssetRef, domi18n.KeyInvNodeMissingAssetRef, domi18n.BoundStr("node", n.id.String()))
-		}
-	}
-	out := slices.Clone(raw)
-	slices.SortFunc(out, func(a, b Node) int { return a.id.Compare(b.id) })
-	return out, nil
-}
-func canonicalizeStores(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	if slices.ContainsFunc(raw, func(s string) bool { return s == "" || len(s) > maxIDLen || hasSpaceOrForbidden(s) }) {
-		return nil, domi18n.EF(ErrInvalidGraph, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "known_stores"))
-	}
-	out := slices.Clone(raw)
-	slices.Sort(out)
-	return slices.Compact(out), nil
+	return invgraph.ValidateAndSortNodes(
+		raw, hosts, idents, Node.IsValid, Node.HostRef, Node.IdentityRef,
+		func(n Node) string { return n.id.String() },
+		func(a, b Node) int { return a.id.Compare(b.id) },
+		ErrInvalidNode, ErrMissingAssetRef,
+	)
 }
 
 // Graph 只读访问器（全部返回防御性拷贝）。
@@ -270,12 +248,8 @@ func (g Graph) ValidateSecretStores(knownStores []string, extraPending ...Pendin
 	if !ok {
 		return ErrInvalidGraph
 	}
-	for _, sr := range all {
-		if !slices.Contains(knownStores, sr.Ref.Store()) {
-			return domi18n.EF(ErrUnknownSecretStore, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "secret_store"), domi18n.BoundStr("value", sr.Ref.Store()))
-		}
-	}
-	return nil
+	stores := invgraph.MapSlice(all, func(sr SecretReference) string { return sr.Ref.Store() })
+	return invgraph.ValidateKnownStores(knownStores, stores, ErrUnknownSecretStore)
 }
 
 // CanDeleteHost、CanDeleteIdentity、CanDeleteNode 与 CanGCSecret 为安全删除与 Vault 回收提供失败关闭谓词。
@@ -304,16 +278,9 @@ func (g Graph) collectAllSecretReferences(extraPending ...PendingSecretRef) ([]S
 	if !g.valid {
 		return nil, false
 	}
-	var out []SecretReference
-	for _, id := range g.identities {
-		if !collectAuthSecretRefs(id.id.String(), id.auth, &out) {
-			return nil, false
-		}
-	}
-	for _, n := range g.nodes {
-		if ref, ok := n.privilegePasswordRef.Get(); ok && ref.IsValid() {
-			out = append(out, SecretReference{SecretLocNodePrivilege, n.id.String(), "", ref})
-		}
+	out, _, ok := collectEntitySecretRefs(g.identities, g.nodes)
+	if !ok {
+		return nil, false
 	}
 	for _, p := range extraPending {
 		if !p.Ref.IsValid() {
@@ -325,6 +292,20 @@ func (g Graph) collectAllSecretReferences(extraPending ...PendingSecretRef) ([]S
 		return cmp.Or(cmp.Compare(a.Location, b.Location), cmp.Compare(a.OwnerID, b.OwnerID), cmp.Compare(a.RuleName, b.RuleName), a.Ref.Compare(b.Ref))
 	})
 	return out, true
+}
+func collectEntitySecretRefs(identities []Identity, nodes []Node) ([]SecretReference, string, bool) {
+	var out []SecretReference
+	for _, id := range identities {
+		if !collectAuthSecretRefs(id.id.String(), id.auth, &out) {
+			return nil, id.id.String(), false
+		}
+	}
+	for _, n := range nodes {
+		if ref, ok := n.privilegePasswordRef.Get(); ok && ref.IsValid() {
+			out = append(out, SecretReference{SecretLocNodePrivilege, n.id.String(), "", ref})
+		}
+	}
+	return out, "", true
 }
 func collectAuthSecretRefs(ownerID string, auth AuthMethod, out *[]SecretReference) bool {
 	if auth == nil || !auth.IsValid() {
@@ -342,9 +323,9 @@ func collectAuthSecretRefs(ownerID string, auth AuthMethod, out *[]SecretReferen
 	case *AuthAgent:
 		return true
 	case *AuthKeyboardInteractive:
-		return allMatch(v.rules.Slice(), func(r ChallengeRule) bool { return collectChallengeSecretRefs(ownerID, r, out) })
+		return invgraph.AllMatch(v.rules.Slice(), func(r ChallengeRule) bool { return collectChallengeSecretRefs(ownerID, r, out) })
 	case *AuthComposite:
-		return allMatch(v.methods.Slice(), func(sub AuthMethod) bool { return collectAuthSecretRefs(ownerID, sub, out) })
+		return invgraph.AllMatch(v.methods.Slice(), func(sub AuthMethod) bool { return collectAuthSecretRefs(ownerID, sub, out) })
 	default:
 		return false
 	}

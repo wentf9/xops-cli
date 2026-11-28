@@ -2,11 +2,11 @@ package inventory
 
 import (
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -97,35 +97,22 @@ func (p *proxyRouteField) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 
 // MarshalChallengeRuleTo..UnmarshalNodeOriginFrom 为全部封闭和类型提供多态 JSON/v2 确定性编解码。
 func MarshalChallengeRuleTo(e *jsontext.Encoder, r ChallengeRule) error {
-	return marshalWire(e, r, encodeChallengeRuleWire)
+	return invgraph.MarshalWire(e, r, ErrNilWriter, encodeChallengeRuleWire)
 }
 func UnmarshalChallengeRuleFrom(d *jsontext.Decoder) (ChallengeRule, error) {
 	return unmarshalJSONVal(d, ErrInvalidChallengeRule, decodeChallengeRuleWire)
 }
 func MarshalAuthMethodTo(e *jsontext.Encoder, a AuthMethod) error {
-	return marshalWire(e, a, func(m AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(m, 1) })
+	return invgraph.MarshalWire(e, a, ErrNilWriter, func(m AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(m, 1) })
 }
 func UnmarshalAuthMethodFrom(d *jsontext.Decoder) (AuthMethod, error) {
 	return unmarshalJSONVal(d, ErrInvalidAuthMethod, func(w authMethodWire) (AuthMethod, error) { return decodeAuthMethodWire(w, 1) })
 }
 func MarshalNodeOriginTo(e *jsontext.Encoder, o NodeOrigin) error {
-	return marshalWire(e, o, encodeNodeOriginWire)
+	return invgraph.MarshalWire(e, o, ErrNilWriter, encodeNodeOriginWire)
 }
 func UnmarshalNodeOriginFrom(d *jsontext.Decoder) (NodeOrigin, error) {
 	return unmarshalJSONVal(d, ErrInvalidNodeOrigin, decodeNodeOriginWire)
-}
-func marshalWire[T, W any](enc *jsontext.Encoder, v T, build func(T) (W, error)) error {
-	if enc == nil {
-		return ErrNilWriter
-	}
-	w, err := build(v)
-	return marshalValidWire(enc, err == nil, err, w)
-}
-func marshalValidWire[W any](enc *jsontext.Encoder, valid bool, invalidErr error, wire W) error {
-	if !valid {
-		return invalidErr
-	}
-	return jsonv2.MarshalEncode(enc, wire)
 }
 
 // MarshalJSONTo 为全部封闭变体提供值接收者 json/v2 编码（零值失败关闭）。
@@ -171,7 +158,7 @@ func encodeChallengeRuleWire(r ChallengeRule) (challengeRuleWire, error) {
 }
 func decodeChallengeRuleWire(w challengeRuleWire) (ChallengeRule, error) {
 	meta := ChallengeRuleMeta{w.Name, w.PromptPattern, w.InstructionPattern}
-	mask := maskFlags(w.TOTPSecretRef.IsSome(), w.SecretRef.IsSome(), w.Command != "" || len(w.Args) > 0 || w.Timeout.IsSome())
+	mask := invgraph.MaskFlags(w.TOTPSecretRef.IsSome(), w.SecretRef.IsSome(), w.Command != "" || len(w.Args) > 0 || w.Timeout.IsSome())
 	switch w.Kind {
 	case ChallengeRuleKindTOTP:
 		if ref, ok := w.TOTPSecretRef.Get(); ok && mask == 1 {
@@ -207,10 +194,10 @@ func encodeAuthMethodWire(m AuthMethod, depth int) (authMethodWire, error) {
 	case *AuthAgent:
 		return authMethodWire{Kind: AuthMethodKindAgent, AgentSpec: v.spec}, nil
 	case *AuthKeyboardInteractive:
-		rules, err := mapSliceErr(v.rules.Slice(), encodeChallengeRuleWire)
+		rules, err := invgraph.MapSliceErr(v.rules.Slice(), encodeChallengeRuleWire)
 		return authMethodWire{Kind: AuthMethodKindKeyboardInteractive, Rules: rules}, err
 	case *AuthComposite:
-		ms, err := mapSliceErr(v.methods.Slice(), func(sub AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(sub, depth+1) })
+		ms, err := invgraph.MapSliceErr(v.methods.Slice(), func(sub AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(sub, depth+1) })
 		return authMethodWire{Kind: AuthMethodKindComposite, Methods: ms}, err
 	default:
 		return authMethodWire{}, ErrInvalidAuthMethod
@@ -220,7 +207,7 @@ func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
 	if depth > maxAuthCompositeDepth+1 {
 		return nil, ErrAuthCompositeTooDeep
 	}
-	mask := maskFlags(w.PasswordRef.IsSome(), len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0, w.AgentSpec.IsSome(), len(w.Rules) > 0, len(w.Methods) > 0)
+	mask := invgraph.MaskFlags(w.PasswordRef.IsSome(), len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0, w.AgentSpec.IsSome(), len(w.Rules) > 0, len(w.Methods) > 0)
 	switch w.Kind {
 	case AuthMethodKindPassword:
 		if ref, ok := w.PasswordRef.Get(); ok && mask == 1 {
@@ -248,7 +235,7 @@ func decodeAuthList[W, T any, R AuthMethod](maskOK bool, raw []W, decFn func(W) 
 	if !maskOK {
 		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", "composite"))
 	}
-	items, err := mapSliceErr(raw, decFn)
+	items, err := invgraph.MapSliceErr(raw, decFn)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +263,7 @@ func encodeNodeOriginWire(origin NodeOrigin) (nodeOriginWire, error) {
 	}
 }
 func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
-	mask := maskFlags(w.HostPattern != "", w.BaseAlias != "", w.SourceFile != "", w.ParentNode.IsSome())
+	mask := invgraph.MaskFlags(w.HostPattern != "", w.BaseAlias != "", w.SourceFile != "", w.ParentNode.IsSome())
 	switch w.Kind {
 	case option.OriginManaged:
 		if mask == 0 {
@@ -300,7 +287,7 @@ func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
 
 // Host、Identity、Node、ImportWarning 与 ImportBundle 的 Go 1.27 JSON/v2 确定性编解码方法。
 func (h Host) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{h.id, h.endpoint, h.alias, h.description, h.tags})
+	return invgraph.MarshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{h.id, h.endpoint, h.alias, h.description, h.tags})
 }
 func (h *Host) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(h, d, ErrInvalidHost, func(w hostWire) (Host, error) { return NewHost(HostSpec(w)) })
@@ -310,7 +297,7 @@ func (id Identity) MarshalJSONTo(e *jsontext.Encoder) error {
 		return ErrInvalidIdentity
 	}
 	aw, err := encodeAuthMethodWire(id.auth, 1)
-	return marshalValidWire(e, err == nil, err, identityWire{id.id, id.user, aw, id.description, id.tags})
+	return invgraph.MarshalValidWire(e, err == nil, err, identityWire{id.id, id.user, aw, id.description, id.tags})
 }
 func (id *Identity) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(id, d, ErrInvalidIdentity, func(w identityWire) (Identity, error) {
@@ -326,7 +313,7 @@ func (n Node) MarshalJSONTo(e *jsontext.Encoder) error {
 		return ErrInvalidNode
 	}
 	ow, err := encodeNodeOriginWire(n.origin)
-	return marshalValidWire(e, err == nil, err, nodeWire{n.id, n.hostRef, n.identityRef, n.aliases, n.tags, proxyRouteField{n.proxy}, n.execution, n.options, n.privilegePasswordRef, ow, n.description})
+	return invgraph.MarshalValidWire(e, err == nil, err, nodeWire{n.id, n.hostRef, n.identityRef, n.aliases, n.tags, proxyRouteField{n.proxy}, n.execution, n.options, n.privilegePasswordRef, ow, n.description})
 }
 func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(n, d, ErrInvalidNode, func(w nodeWire) (Node, error) {
@@ -338,7 +325,7 @@ func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	})
 }
 func (w ImportWarning) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalValidWire(e, w.IsValid(), ErrInvalidImportBundle, importWarningWire{w.code, w.subject, w.message})
+	return invgraph.MarshalValidWire(e, w.IsValid(), ErrInvalidImportBundle, importWarningWire{w.code, w.subject, w.message})
 }
 func (w *ImportWarning) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(w, d, ErrInvalidImportBundle, func(wire importWarningWire) (ImportWarning, error) {
@@ -346,7 +333,7 @@ func (w *ImportWarning) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	})
 }
 func (b ImportBundle) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalValidWire(e, b.IsValid(), ErrInvalidImportBundle, importBundleWire{b.sourceFormat, b.hosts, b.identities, b.nodes, b.warnings})
+	return invgraph.MarshalValidWire(e, b.IsValid(), ErrInvalidImportBundle, importBundleWire{b.sourceFormat, b.hosts, b.identities, b.nodes, b.warnings})
 }
 func (b *ImportBundle) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(b, d, ErrInvalidImportBundle, func(w importBundleWire) (ImportBundle, error) { return NewImportBundle(ImportBundleSpec(w)) })

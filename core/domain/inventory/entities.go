@@ -2,11 +2,11 @@ package inventory
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -53,11 +53,11 @@ type OriginAdHoc struct {
 // NewOriginManaged、NewOriginOpenSSHVirtual、NewOriginOpenSSHDerived 与 NewOriginAdHoc 构造节点来源。
 func NewOriginManaged() *OriginManaged { return &OriginManaged{true} }
 func NewOriginOpenSSHVirtual(hostPattern, sourceFile string) (*OriginOpenSSHVirtual, error) {
-	pat, src, err := validateOpenSSHOriginMeta(hostPattern, sourceFile)
+	pat, src, err := invgraph.ValidateOpenSSHOriginMeta(hostPattern, sourceFile, ErrInvalidNodeOrigin)
 	return pickIf(err == nil, &OriginOpenSSHVirtual{pat, src, true}, nil), err
 }
 func NewOriginOpenSSHDerived(baseAlias, sourceFile string) (*OriginOpenSSHDerived, error) {
-	alias, src, err := validateOpenSSHOriginMeta(baseAlias, sourceFile)
+	alias, src, err := invgraph.ValidateOpenSSHOriginMeta(baseAlias, sourceFile, ErrInvalidNodeOrigin)
 	return pickIf(err == nil, &OriginOpenSSHDerived{alias, src, true}, nil), err
 }
 func NewOriginAdHoc(parentNode algebraic.Option[NodeID]) (*OriginAdHoc, error) {
@@ -65,17 +65,6 @@ func NewOriginAdHoc(parentNode algebraic.Option[NodeID]) (*OriginAdHoc, error) {
 		return nil, domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "parent_node"))
 	}
 	return &OriginAdHoc{parentNode, true}, nil
-}
-func validateOpenSSHOriginMeta(token, sourceFile string) (string, string, error) {
-	t := strings.TrimSpace(token)
-	if t == "" || len(t) > maxIDLen || hasSpaceOrForbidden(t) {
-		return "", "", domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "openssh_origin"), domi18n.BoundStr("value", token))
-	}
-	src, err := sanitizeSingleLine(strings.TrimSpace(sourceFile), maxKeyPathBytes)
-	if err != nil {
-		return "", "", domi18n.WrapS(ErrInvalidNodeOrigin, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "source_file"))
-	}
-	return t, src, nil
 }
 
 func (*OriginManaged) sealedNodeOrigin()        {}
@@ -290,31 +279,11 @@ func validateNodeHeader(spec NodeSpec) error {
 }
 
 func sanitizeDescAndTags(rawDesc string, rawTags []Tag, baseErr error) (string, []Tag, error) {
-	desc, err := sanitizeSingleLine(rawDesc, maxDescriptionBytes)
-	if err != nil {
-		return "", nil, domi18n.WrapS(baseErr, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "description"))
-	}
-	if len(rawTags) == 0 {
-		return desc, nil, nil
-	}
-	if len(rawTags) > maxTagsOrAliases || slices.ContainsFunc(rawTags, Tag.IsZero) {
-		return "", nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "tags"))
-	}
-	tags := slices.Clone(rawTags)
-	slices.SortFunc(tags, Tag.Compare)
-	return desc, slices.CompactFunc(tags, Tag.Equal), nil
+	return invgraph.SanitizeDescAndSortedTags(rawDesc, rawTags, Tag.IsZero, Tag.Compare, Tag.Equal, baseErr)
 }
 
 func canonicalizeAliases(raw []Alias, selfID NodeID) ([]Alias, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	if len(raw) > maxTagsOrAliases || slices.ContainsFunc(raw, func(a Alias) bool { return !a.IsValid() || a.String() == selfID.String() }) {
-		return nil, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "aliases"))
-	}
-	out := slices.Clone(raw)
-	slices.SortFunc(out, Alias.Compare)
-	return slices.CompactFunc(out, Alias.Equal), nil
+	return invgraph.CanonicalizeAliases(raw, selfID.String(), Alias.IsValid, Alias.String, Alias.Compare, Alias.Equal)
 }
 
 // Host、Identity 与 Node 只读访问器与值等价判定。

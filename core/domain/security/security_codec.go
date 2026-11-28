@@ -3,11 +3,11 @@ package security
 import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
-	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/security/internal/secutil"
 )
 
 type (
@@ -94,25 +94,20 @@ func decodeScopeEscalationWire(w scopeEscalationResultWire) (ScopeEscalationResu
 	if !ok {
 		return ScopeEscalationResult{}, domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeyCommonJSONMissingField, domi18n.Str("field", "escalated"))
 	}
-	if !escalated {
-		if len(w.Reasons) > 0 || len(w.AddedProtectedPaths) > 0 {
-			return ScopeEscalationResult{}, domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeySecurityEscalationReasons)
-		}
-		return ScopeEscalationResult{valid: true}, nil
+	rawCodes := make([]uint8, len(w.Reasons))
+	for i, r := range w.Reasons {
+		rawCodes[i] = uint8(r)
 	}
-	if len(w.Reasons) == 0 {
-		return ScopeEscalationResult{}, domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeySecurityEscalationReasons)
-	}
-	reasons := make([]EscalationReason, 0, len(w.Reasons))
-	for _, reason := range w.Reasons {
-		if !reason.IsValid() || slices.Contains(reasons, reason) {
-			return ScopeEscalationResult{}, domi18n.EF(ErrInvalidScopeSnapshot, domi18n.KeySecurityEscalationReasons)
-		}
-		reasons = append(reasons, reason)
-	}
-	added, err := canonicalizeUniqueStrings(w.AddedProtectedPaths, "added_protected_paths", ErrInvalidScopeSnapshot)
+	codes, added, err := secutil.ValidateEscalationWire(escalated, rawCodes, w.AddedProtectedPaths, ErrInvalidScopeSnapshot)
 	if err != nil {
 		return ScopeEscalationResult{}, err
+	}
+	if !escalated {
+		return ScopeEscalationResult{valid: true}, nil
+	}
+	reasons := make([]EscalationReason, len(codes))
+	for i, c := range codes {
+		reasons[i] = EscalationReason(c)
 	}
 	return ScopeEscalationResult{escalated: true, reasons: reasons, addedProtectedPaths: added, valid: true}, nil
 }

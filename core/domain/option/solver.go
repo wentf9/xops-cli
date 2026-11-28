@@ -2,11 +2,11 @@ package option
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
 
 // OriginKind 标识目标连接的来源分类（与 inventory.NodeOrigin 语义同构而零循环依赖）；零值 OriginInvalid 失败关闭。
@@ -15,34 +15,27 @@ import (
 type OriginKind uint8
 
 const (
-	OriginInvalid        OriginKind = iota // 未初始化/非法来源（零值失败关闭）
-	OriginManaged                          // XOps 托管资产节点（按 INV-D2 仅对 t4 执行安全裁剪）
-	OriginOpenSSHVirtual                   // ~/.ssh/config 只读虚拟节点（完整应用 t4）
-	OriginOpenSSHDerived                   // 纯 OpenSSH Host 派生节点（完整应用 t4）
-	OriginAdHoc                            // 临时 user@host 或未持久化派生会话（按 INV-D2 仅对 t4 执行安全裁剪）
+	OriginInvalid        OriginKind = OriginKind(optparse.OriginInvalid)        // 未初始化/非法来源（零值失败关闭）
+	OriginManaged        OriginKind = OriginKind(optparse.OriginManaged)        // XOps 托管资产节点（按 INV-D2 仅对 t4 执行安全裁剪）
+	OriginOpenSSHVirtual OriginKind = OriginKind(optparse.OriginOpenSSHVirtual) // ~/.ssh/config 只读虚拟节点（完整应用 t4）
+	OriginOpenSSHDerived OriginKind = OriginKind(optparse.OriginOpenSSHDerived) // 纯 OpenSSH Host 派生节点（完整应用 t4）
+	OriginAdHoc          OriginKind = OriginKind(optparse.OriginAdHoc)          // 临时 user@host 或未持久化派生会话（按 INV-D2 仅对 t4 执行安全裁剪）
 )
 
 // ParseOriginKind 解析规范策略来源分类文本，严格拒绝控制与格式字符。
 func ParseOriginKind(raw string) (OriginKind, error) {
-	if !hasForbiddenControlChar(raw) {
-		if v, ok := map[string]OriginKind{
-			"managed": OriginManaged, "openssh_virtual": OriginOpenSSHVirtual,
-			"openssh_derived": OriginOpenSSHDerived, "ad_hoc": OriginAdHoc,
-		}[strings.ToLower(strings.TrimSpace(raw))]; ok {
-			return v, nil
-		}
-	}
-	return OriginInvalid, domi18n.EF(ErrInvalidOrigin, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "origin"), domi18n.BoundStr("value", raw))
+	code, err := optparse.ParseOriginKindCode(raw, ErrInvalidOrigin)
+	return OriginKind(code), err
 }
 func (o OriginKind) IsValid() bool { return o >= OriginManaged && o <= OriginAdHoc }
 func (o OriginKind) AllowsFullOpenSSHConfig() bool {
 	return o == OriginOpenSSHVirtual || o == OriginOpenSSHDerived
 }
 func (o OriginKind) String() string {
-	return enumName(uint8(o), "managed", "openssh_virtual", "openssh_derived", "ad_hoc")
+	return optparse.EnumName(uint8(o), "managed", "openssh_virtual", "openssh_derived", "ad_hoc")
 }
 func (o OriginKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, o.String(), o.IsValid(), ErrInvalidOrigin)
+	return optparse.AppendValidText(b, o.String(), o.IsValid(), ErrInvalidOrigin)
 }
 func (o OriginKind) MarshalText() ([]byte, error) { return o.AppendText(nil) }
 func (o *OriginKind) UnmarshalText(text []byte) error {

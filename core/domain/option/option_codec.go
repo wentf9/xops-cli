@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
-	"slices"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
 )
 
 type (
@@ -53,7 +53,7 @@ type (
 )
 
 func marshalPathStateJSON(enc *jsontext.Encoder, st PathListState, items []PathEntry, term bool) error {
-	return marshalNullOrWire(enc, st == PathListUnset, st == PathListDisabled || st == PathListSet, ErrInvalidPathList,
+	return optparse.MarshalNullOrWire(enc, st == PathListUnset, st == PathListDisabled || st == PathListSet, ErrInvalidPathList,
 		pathListJSON{map[bool]string{true: "disabled", false: "set"}[st == PathListDisabled], items, term})
 }
 func decodePathStateWire(w pathListJSON, allowTerminated bool) (PathListState, []PathEntry, error) {
@@ -94,71 +94,47 @@ func decodeKnownHostsWire(w pathListJSON) (KnownHostsList, error) {
 	return KnownHostsList{pathSetBase{st, items}}, err
 }
 func (p AlgoPolicy) MarshalJSONTo(enc *jsontext.Encoder) error {
-	return marshalNullOrWire(enc, p.op == AlgoOpUnset, p.op.IsSet(), ErrInvalidAlgoPolicy, algoPolicyJSON{p.op.String(), p.tokens})
+	return optparse.MarshalNullOrWire(enc, p.op == AlgoOpUnset, p.op.IsSet(), ErrInvalidAlgoPolicy, algoPolicyJSON{p.op.String(), p.tokens})
 }
 func (p *AlgoPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalNullableJSON(p, d, UnsetAlgoPolicy, decodeAlgoPolicyWire)
 }
 func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalNullOrWire(e, f.IsUnset(), true, ErrInvalidEnvFilter, envFilterJSON{f.clear, f.added})
+	return optparse.MarshalNullOrWire(e, f.IsUnset(), true, ErrInvalidEnvFilter, envFilterJSON{f.clear, f.added})
 }
 func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalNullableJSON(f, d, UnsetEnvFilter, decodeEnvFilterWire)
 }
 func (c ControlPolicy) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalNullOrWire(e, c.IsUnset(), true, ErrInvalidControlPolicy, controlPolicyJSON{c.Master().String(), c.path.String(), c.path.IsLiteral(), c.persist.String()})
+	return optparse.MarshalNullOrWire(e, c.IsUnset(), true, ErrInvalidControlPolicy, controlPolicyJSON{c.Master().String(), c.path.String(), c.path.IsLiteral(), c.persist.String()})
 }
 func (c *ControlPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalNullableJSON(c, d, UnsetControlPolicy, decodeControlPolicyWire)
 }
-func marshalNullOrWire[W any](enc *jsontext.Encoder, isNull, valid bool, badErr error, wire W) error {
-	if isNull {
-		return enc.WriteToken(jsontext.Null)
-	}
-	if !valid {
-		return badErr
-	}
-	return jsonv2.MarshalEncode(enc, wire)
-}
 
 func decodeAlgoPolicyWire(w algoPolicyJSON) (AlgoPolicy, error) {
-	if w.Op == "unset" && len(w.Tokens) == 0 {
-		return UnsetAlgoPolicy(), nil
+	opCode, err := optparse.DecodeAlgoOpCode(w.Op, len(w.Tokens), ErrInvalidAlgoPolicy)
+	if err != nil || opCode == optparse.AlgoOpUnset {
+		return UnsetAlgoPolicy(), err
 	}
-	op, ok := map[string]AlgoOp{"exact": AlgoOpExact, "append": AlgoOpAppend, "remove": AlgoOpRemove, "prepend": AlgoOpPrepend}[w.Op]
-	if !ok || len(w.Tokens) == 0 {
-		return UnsetAlgoPolicy(), domi18n.EF(ErrInvalidAlgoPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "op"), domi18n.BoundStr("value", w.Op))
-	}
-	tokens, err := validateAlgoSlice(w.Tokens, op == AlgoOpRemove)
-	return AlgoPolicy{op: op, tokens: tokens}, err
+	tokens, err := optparse.ValidateAlgoSlice(w.Tokens, opCode == optparse.AlgoOpRemove, ErrInvalidAlgoPolicy)
+	return AlgoPolicy{op: AlgoOp(opCode), tokens: tokens}, err
 }
 func decodeEnvFilterWire(w envFilterJSON) (EnvFilter, error) {
-	var out [2][]string
-	for i, src := range [2][]string{w.Clear, w.Added} {
-		for _, pat := range src {
-			if !isValidEnvPattern(pat) {
-				return UnsetEnvFilter(), domi18n.EF(ErrInvalidEnvFilter, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", pat))
-			}
-			out[i] = appendUniqueStrings(out[i], []string{pat})
-		}
+	clearSet, added, err := optparse.DecodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
+	if err != nil {
+		return UnsetEnvFilter(), err
 	}
-	slices.Sort(out[0])
-	return EnvFilter{nilIfEmpty(out[0]), nilIfEmpty(out[1])}, nil
+	return EnvFilter{clearSet, added}, nil
 }
 func decodeControlPolicyWire(w controlPolicyJSON) (ControlPolicy, error) {
-	if w.LiteralPath && (w.Path == "" || isNoneKeyword(strings.TrimSpace(w.Path))) {
+	if w.LiteralPath && (w.Path == "" || optparse.IsNoneKeyword(strings.TrimSpace(w.Path))) {
 		return UnsetControlPolicy(), domi18n.EF(ErrInvalidControlPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "literal_path"))
 	}
-	m, errM := decodeOpt(w.Master, ParseControlMasterMode)
-	p, errP := decodeOpt(w.Path, func(s string) (ControlPathSpec, error) { return parseControlPathInternal(s, w.LiteralPath) })
-	per, errPer := decodeOpt(w.Persist, ParseControlPersist)
+	m, errM := optparse.DecodeOpt(w.Master, ParseControlMasterMode)
+	p, errP := optparse.DecodeOpt(w.Path, func(s string) (ControlPathSpec, error) { return parseControlPathInternal(s, w.LiteralPath) })
+	per, errPer := optparse.DecodeOpt(w.Persist, ParseControlPersist)
 	return UnsetControlPolicy().WithMaster(m).WithPath(p).WithPersist(per), cmp.Or(errM, errP, errPer)
-}
-func decodeOpt[T any](raw string, parse func(string) (T, error)) (z T, err error) {
-	if raw != "" {
-		return parse(raw)
-	}
-	return z, nil
 }
 
 // MarshalProxyRouteTo 与 UnmarshalProxyRouteFrom 为封闭接口 ProxyRoute 提供多态 json/v2 确定性编解码（失败严格返回 (nil, err)）。
@@ -321,16 +297,9 @@ func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	case w.Options.Validate() != nil:
 		return EffectivePolicy{}, w.Options.Validate()
 	}
-	var sets [4][]string
-	for i, s := range [4][]string{w.Ciphers, w.MACs, w.KexAlgorithms, w.HostKeyAlgorithms} {
-		list, err := validateAlgoSlice(s, false)
-		if err != nil {
-			return EffectivePolicy{}, err
-		}
-		if len(list) == 0 {
-			return EffectivePolicy{}, ErrEmptyAlgorithmList
-		}
-		sets[i] = list
+	sets, err := optparse.ValidateAlgoSets([4][]string{w.Ciphers, w.MACs, w.KexAlgorithms, w.HostKeyAlgorithms}, ErrInvalidAlgoPolicy, ErrEmptyAlgorithmList)
+	if err != nil {
+		return EffectivePolicy{}, err
 	}
 	opts := w.Options.clone()
 	if !opts.permitLocalCommand.OrElse(false) {

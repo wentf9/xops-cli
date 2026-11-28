@@ -4,41 +4,12 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json/jsontext"
-	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
-
-const (
-	forbiddenIDChars     = "@:/\\,;|&$`<>(){}!'\"*?[]"
-	sha256FingerprintTag = "SHA256:"
-	sha256FingerprintB64 = 43
-	maxAgentSpecBytes    = 512
-)
-
-func validateAssetIdent(raw string, forbidOpenSSH bool) error {
-	if raw == "" || len(raw) > maxIDLen || hasSpaceOrForbidden(raw) || raw == "." || raw == ".." ||
-		raw[0] == '-' || strings.EqualFold(raw, "none") || strings.ContainsAny(raw, forbiddenIDChars) {
-		return domi18n.EF(ErrInvalidID, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
-	}
-	if forbidOpenSSH && len(raw) >= 8 && strings.EqualFold(raw[:8], "openssh:") {
-		return domi18n.EF(ErrInvalidID, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "asset_id"), domi18n.BoundStr("value", raw))
-	}
-	return nil
-}
-
-func validateKeyFileSpec(raw string) (string, error) {
-	t := strings.TrimSpace(raw)
-	if t == "" || len(t) > maxKeyPathBytes || hasForbiddenText(raw) || strings.EqualFold(t, "none") ||
-		strings.ContainsRune(t, '%') || strings.Contains(t, "${") ||
-		(strings.HasPrefix(t, "~") && t != "~" && !strings.HasPrefix(t, "~/") && !strings.HasPrefix(t, `~\`)) {
-		return "", domi18n.EF(ErrInvalidKeySpec, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "key_path"), domi18n.BoundStr("value", raw))
-	}
-	return t, nil
-}
 
 type assetIDToken struct{ value string }
 
@@ -46,7 +17,7 @@ func (t assetIDToken) IsValid() bool  { return t.value != "" }
 func (t assetIDToken) IsZero() bool   { return t.value == "" }
 func (t assetIDToken) String() string { return t.value }
 func (t assetIDToken) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, t.value != "", t.value, ErrInvalidID)
+	return invgraph.AppendValidText(b, t.value != "", t.value, ErrInvalidID)
 }
 func (t assetIDToken) MarshalText() ([]byte, error) { return t.AppendText(nil) }
 
@@ -56,12 +27,12 @@ func (t keyFileToken) IsValid() bool  { return t.raw != "" }
 func (t keyFileToken) IsZero() bool   { return t.raw == "" }
 func (t keyFileToken) String() string { return t.raw }
 func (t keyFileToken) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, t.raw != "", t.raw, ErrInvalidKeySpec)
+	return invgraph.AppendValidText(b, t.raw != "", t.raw, ErrInvalidKeySpec)
 }
 func (t keyFileToken) MarshalText() ([]byte, error) { return t.AppendText(nil) }
 
 func parseIdent[T ~struct{ assetIDToken }](raw string, forbidOpenSSH bool) (T, error) {
-	if err := validateAssetIdent(raw, forbidOpenSSH); err != nil {
+	if err := invgraph.ValidateAssetIdent(raw, forbidOpenSSH, ErrInvalidID); err != nil {
 		var zero T
 		return zero, err
 	}
@@ -69,7 +40,7 @@ func parseIdent[T ~struct{ assetIDToken }](raw string, forbidOpenSSH bool) (T, e
 }
 
 func parseKeyFile[T ~struct{ keyFileToken }](raw string) (T, error) {
-	c, err := validateKeyFileSpec(raw)
+	c, err := invgraph.ValidateKeyFileSpec(raw, ErrInvalidKeySpec)
 	if err != nil {
 		var zero T
 		return zero, err
@@ -120,9 +91,9 @@ func ParseTag(raw string) (Tag, error)                   { return parseIdent[Tag
 func ParseKeyPathSpec(raw string) (KeyPathSpec, error)   { return parseKeyFile[KeyPathSpec](raw) }
 func ParseCertPathSpec(raw string) (CertPathSpec, error) { return parseKeyFile[CertPathSpec](raw) }
 func ParseAgentSpec(raw string) (AgentSpec, error) {
-	t := strings.TrimSpace(raw)
-	if t == "" || len(t) > maxAgentSpecBytes || hasForbiddenText(raw) {
-		return AgentSpec{}, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "agent_spec"), domi18n.BoundStr("value", raw))
+	t, err := invgraph.ValidateAgentSpec(raw, ErrInvalidAuthMethod)
+	if err != nil {
+		return AgentSpec{}, err
 	}
 	return AgentSpec{t}, nil
 }
@@ -156,7 +127,7 @@ func (a AgentSpec) IsZero() bool                     { return a.raw == "" }
 func (a AgentSpec) String() string                   { return a.raw }
 func (a AgentSpec) Equal(o AgentSpec) bool           { return a.IsValid() && o.IsValid() && a.raw == o.raw }
 func (a AgentSpec) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, a.raw != "", a.raw, ErrInvalidAuthMethod)
+	return invgraph.AppendValidText(b, a.raw != "", a.raw, ErrInvalidAuthMethod)
 }
 func (a AgentSpec) MarshalText() ([]byte, error)  { return a.AppendText(nil) }
 func (a *AgentSpec) UnmarshalText(b []byte) error { return unmarshalText(a, b, ParseAgentSpec) }
@@ -173,20 +144,14 @@ type KeyFingerprint struct {
 
 // KeyFingerprintFromSHA256 与 ParseKeyFingerprint 构造或解析规范 OpenSSH 公钥指纹。
 func KeyFingerprintFromSHA256(sum [sha256.Size]byte) KeyFingerprint {
-	return KeyFingerprint{sum, sha256FingerprintTag + base64.RawStdEncoding.EncodeToString(sum[:]), true}
+	return KeyFingerprint{sum, invgraph.FormatKeyFingerprint(sum), true}
 }
 func ParseKeyFingerprint(raw string) (KeyFingerprint, error) {
-	b64, ok := strings.CutPrefix(raw, sha256FingerprintTag)
-	if !ok || hasSpaceOrForbidden(raw) || len(b64) != sha256FingerprintB64 {
-		return KeyFingerprint{}, domi18n.EF(ErrInvalidKeySpec, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "fingerprint"), domi18n.BoundStr("value", raw))
+	sum, canon, err := invgraph.ParseKeyFingerprint(raw, ErrInvalidKeySpec)
+	if err != nil {
+		return KeyFingerprint{}, err
 	}
-	decoded, err := base64.RawStdEncoding.Strict().DecodeString(b64)
-	if err != nil || len(decoded) != sha256.Size {
-		return KeyFingerprint{}, domi18n.EF(ErrInvalidKeySpec, domi18n.KeyCommonBase64DecodeFailed)
-	}
-	var sum [sha256.Size]byte
-	copy(sum[:], decoded)
-	return KeyFingerprintFromSHA256(sum), nil
+	return KeyFingerprint{sum, canon, true}, nil
 }
 func (f KeyFingerprint) IsValid() bool  { return f.valid && f.raw != "" }
 func (f KeyFingerprint) IsZero() bool   { return !f.IsValid() }
@@ -195,7 +160,7 @@ func (f KeyFingerprint) Equal(o KeyFingerprint) bool {
 	return f.IsValid() && o.IsValid() && subtle.ConstantTimeCompare(f.sum[:], o.sum[:]) == 1
 }
 func (f KeyFingerprint) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, f.IsValid(), f.raw, ErrInvalidKeySpec)
+	return invgraph.AppendValidText(b, f.IsValid(), f.raw, ErrInvalidKeySpec)
 }
 func (f KeyFingerprint) MarshalText() ([]byte, error) { return f.AppendText(nil) }
 func (f *KeyFingerprint) UnmarshalText(b []byte) error {
@@ -235,7 +200,7 @@ type passphraseBindingWire struct {
 }
 
 func (b KeyPassphraseBinding) MarshalJSONTo(enc *jsontext.Encoder) error {
-	return marshalValidWire(enc, b.IsValid(), ErrInvalidKeySpec, passphraseBindingWire{b.passphraseRef, b.keyFingerprint})
+	return invgraph.MarshalValidWire(enc, b.IsValid(), ErrInvalidKeySpec, passphraseBindingWire{b.passphraseRef, b.keyFingerprint})
 }
 func (b *KeyPassphraseBinding) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return unmarshalJSON(b, dec, ErrInvalidKeySpec, func(w passphraseBindingWire) (KeyPassphraseBinding, error) {
