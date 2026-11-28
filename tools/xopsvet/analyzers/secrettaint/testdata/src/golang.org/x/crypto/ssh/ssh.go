@@ -26,6 +26,10 @@ func Password(secret string) AuthMethod {
 	return passwordAuth{}
 }
 
+func PasswordCallback(prompt func() (secret string, err error)) AuthMethod {
+	return passwordAuth{}
+}
+
 func ParsePrivateKey(pemBytes []byte) (Signer, error) {
 	return nil, nil
 }

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	whitelistViolationMsg = "secretbox: 禁止在白名单（core/domain/secret、internal/host/vault、core/internal/sshnet/dial、core/internal/sshnet/priv、core/internal/sim）外调用或引用 SecretBox.Use / //xops:secretuse"
+	whitelistViolationMsg = "secretbox: 禁止在白名单（core/domain/secret、internal/host/vault、core/internal/sshnet/dial、core/internal/sshnet/priv、core/internal/sim、internal/migrate/legacyvault）外调用或引用 SecretBox.Use / //xops:secretuse"
 	restrictedStoreMsg    = "secretbox: 禁止将 secret.SecretBox 存入 Event/Audit/Plan/Error/序列化结构体字段"
 )
 
@@ -187,7 +187,7 @@ func markSingleRefMIHandled(v ssa.Value, owner ssa.Instruction, handledMI map[*s
 	}
 }
 
-// checkSecretUseWhitelist 强制规则 3：仅 5 个明文消费白名单包（不含外置 _test）可调用或引用 SecretBox.Use / //xops:secretuse。
+// checkSecretUseWhitelist 强制规则 3：仅 6 个明文消费白名单包（不含外置 _test）可调用或引用 SecretBox.Use / //xops:secretuse。
 func checkSecretUseWhitelist(pass *analysis.Pass, s *buildssa.SSA, pkgInfo vetutil.PkgInfo, facts *secretfact.Result) {
 	if vetutil.AllowSecretPlaintext(pkgInfo) || facts == nil {
 		return

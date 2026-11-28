@@ -13,3 +13,7 @@ type KeyboardInteractiveChallenge func(name, instruction string, questions []str
 func KeyboardInteractive(challenge KeyboardInteractiveChallenge) AuthMethod {
 	return kiAuth{}
 }
+
+func PasswordCallback(prompt func() (secret string, err error)) AuthMethod {
+	return kiAuth{}
+}

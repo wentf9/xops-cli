@@ -39,6 +39,9 @@ const (
 	LayerHostOther
 	LayerEntry
 	LayerCmdXops
+	LayerMigrateVault
+	LayerMigrate
+	LayerCmdMigrate
 	LayerToolsXopsvet
 )
 
@@ -129,6 +132,9 @@ func classifyRelPath(rel string) Layer {
 		{"internal/host/vault", LayerHostVault},
 		{"internal/host", LayerHostOther},
 		{"internal/entry", LayerEntry},
+		{"internal/migrate/legacyvault", LayerMigrateVault},
+		{"internal/migrate", LayerMigrate},
+		{"cmd/xops-migrate", LayerCmdMigrate},
 		{"cmd/xops", LayerCmdXops},
 		{"tools/xopsvet", LayerToolsXopsvet},
 	}
@@ -172,21 +178,25 @@ func AllowSysExecEnv(info PkgInfo) bool { return !info.IsExternalTest && info.La
 // AllowBareGo 判断包是否位于裸 go 语句白名单内（全仓唯一：core/conc，不含外置 _test）。
 func AllowBareGo(info PkgInfo) bool { return !info.IsExternalTest && info.Layer == LayerCoreConc }
 
-// AllowSecretPlaintext 判断包是否位于 5 个明文机密 []byte 消费白名单包集合内（不含外置 _test）。
+// AllowSecretPlaintext 判断包是否位于 6 个明文机密 []byte 消费白名单包集合内（不含外置 _test）：
+// 生产 4 包（core/domain/secret、internal/host/vault、core/internal/sshnet/{dial,priv}）、
+// 仿真包（core/internal/sim）与独立迁移离线解密叶包（internal/migrate/legacyvault）。
 func AllowSecretPlaintext(info PkgInfo) bool {
 	if info.IsExternalTest {
 		return false
 	}
 	return info.Layer == LayerHostVault || info.Layer == LayerCoreSSHNetDial || info.Layer == LayerCoreSSHNetPriv ||
-		info.Layer == LayerCoreSim || (info.Layer == LayerCoreDomain && matchPkgPrefix(info.BasePath, ModulePrefix+"/core/domain/secret"))
+		info.Layer == LayerCoreSim || info.Layer == LayerMigrateVault ||
+		(info.Layer == LayerCoreDomain && matchPkgPrefix(info.BasePath, ModulePrefix+"/core/domain/secret"))
 }
 
-// AllowNolint 判断包层级是否位于 8 个生产特权白名单包集合内（外置 _test 禁止；单文件白盒测试由 AllowNolintInFile 进一步封禁）。
+// AllowNolint 判断包层级是否位于 8 个生产特权白名单包集合内（外置 _test 禁止；单文件白盒测试由 AllowNolintInFile 进一步封禁；
+// 显式排除 core/internal/sim 与全部迁移层 LayerMigrateVault / LayerMigrate / LayerCmdMigrate，杜绝借明文白名单隐蔽提权）。
 func AllowNolint(info PkgInfo) bool {
 	if info.IsExternalTest {
 		return false
 	}
-	return (AllowSecretPlaintext(info) && info.Layer != LayerCoreSim) ||
+	return (AllowSecretPlaintext(info) && info.Layer != LayerCoreSim && info.Layer != LayerMigrateVault) ||
 		info.Layer == LayerCoreOSFS || info.Layer == LayerCoreConc ||
 		info.Layer == LayerCoreFoundationTrace || info.Layer == LayerHostSys
 }

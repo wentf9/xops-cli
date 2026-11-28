@@ -19,17 +19,18 @@
 1. **`tools/xopsvet/`**（[tools/xopsvet/go.mod](tools/xopsvet/go.mod)）：独立静态分析器模块（隔离 `golang.org/x/tools`），含 **10 大正交分析器**（含第 10 分析器 `i18nguard`）。
 2. **`core/`**（[core/go.mod](core/go.mod)）：无宿主假设六边形核心。仅公开 6 包：`core/domain/...`（其中 `core/domain/i18n` 为绝对叶包，纯数据延迟本地化，无环内部叶包 `internal/{textalg,errchain,corecatalog/{common,domain,ports,runtime,usecase}}` 零仓内依赖且 `corecatalog/**` 生产仅导 `"slices"`）、`core/ports`（含 `ScopedRootFS`/`OperatorReadFS`/`FormatImporter`/`tck`）、`core/events`、`core/osfs`、`core/conc`（`Nursery`+`CtxMutex`，维持零仓内依赖不动摇）、`core/engine`；其余 100% 封锁于 `core/internal/`（`foundation/{actor,trace}`、`pool`、`gate`（含 `internal/reasonmsg`）、`usecase/*`、`mcpruntime/{protocol,tools}`、`sshnet/*`、`sim`）。
 3. **根 CLI 模块**（[go.mod](go.mod)）：
-   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog`（零仓内依赖，生产仅导 `"slices"`）与 `locales/{en,zh}/*.yaml`（11 对镜像共 1,506 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 单向引用。
+   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog`（零仓内依赖，生产仅导 `"slices"`）与 `locales/{en,zh}/*.yaml`（11 对镜像共 1,506 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 及独立迁移层（`internal/migrate/**`、`cmd/xops-migrate`）单向引用。
    - `internal/host/{store,openssh,vault,sys,audit}`：实现 `core/ports`。`vault` 隔离 `{offline,wincred,keychain,secretservice,helper}`，`sys` 隔离 `{agent,interact,sshfp,tun}`（含 `locale*.go` 跨平台语种探测）；`CGO_ENABLED=0` 仅批 `purego`（macOS）与 `godbus/dbus/v5`（Linux），句柄存结构体字段（0 `init()`、0 包级 `var`）。
    - `internal/entry/`：极薄入站驱动，零业务逻辑——6 子包 CLI（`cli`、`cli/clikit`、`cli/cmdssh`、`cli/cmdtransfer`、`cli/cmdasset`、`cli/cmdops`）+ 4 独立入口（`tui`、`sftpshell`、`mcpcmd`、`muxdaemon`）。
-   - `cmd/xops`：唯一组合根，0 `init()`、0 全局单例；`-X 'main.buildVersion/buildCommit/buildTime'` 经六重门控 `//xops:buildvar` 转 `cli.BuildInfo`；MCP 强制 `OperatorReadFS/Interaction/Terminal == nil`；退出按 LIFO 逆序关闭：`Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay`。
+   - `cmd/xops`：主 CLI 唯一组合根，0 `init()`、0 全局单例；`-X 'main.buildVersion/buildCommit/buildTime'` 经六重门控 `//xops:buildvar` 转 `cli.BuildInfo`；MCP 强制 `OperatorReadFS/Interaction/Terminal == nil`；退出按 LIFO 逆序关闭：`Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay`。
+   - **独立迁移隔离层（ADR-018，静态护栏已于 `M0-T2` 生效；`internal/migrate/**` 与 `cmd/xops-migrate` 业务代码将于 Phase M3 落地）**：`internal/migrate/legacyvault`（`LayerMigrateVault`，仅旧离线库解密、0 `//nolint:`）、`internal/migrate/**`（`LayerMigrate`）与独立第二二进制 `cmd/xops-migrate`（`LayerCmdMigrate`，享与 `cmd/xops` 同等六重门控 `//xops:buildvar`），对全仓其他层实施严格只出不进编译期隔离。
 
 ### 单向依赖边界速查表（`xopsvet/archbound` 强制；`base` = `core/{domain,ports,events,conc}` + `foundation/{actor,trace}`）
 
 | 架构层 / 包 | 允许依赖 | 绝对禁止 |
 | :--- | :--- | :--- |
 | `core/domain/i18n`（及 `internal/**`） | 绝对叶包：主包仅导自身与 `internal/{textalg,errchain,corecatalog}`；`corecatalog` 路由仅导 `corecatalog/*`；叶包零仓内依赖（`corecatalog/**` 生产仅导 `"slices"`） | 同层其余 `core/domain/*`（含 `algebraic`）、任何非自身仓内包、外部三方包与非白名单 stdlib（叶包外置测试亦禁反向导入其他仓内包） |
-| `core/domain/**` | 仅自身；29 纯 stdlib + `x/text/unicode/norm`（`option` 放 `crypto/sha1`，`secret` 放 `runtime/secret`） | `context`/`os`/`net`/`os/exec`/`syscall`/`sync`/`sync/atomic`/`reflect`/`time.Now`/`math/rand` 及非 `domain` 包；**测试同禁 I/O/`sync`/`conc`/`sim`/`goleak`** |
+| `core/domain/**` | 仅自身；29 纯 stdlib + `x/text/unicode/norm`（`option` 放 `crypto/sha1`，`secret` 放 `runtime/secret` 与 `crypto/hmac`） | `context`/`os`/`net`/`os/exec`/`syscall`/`sync`/`sync/atomic`/`reflect`/`time.Now`/`math/rand` 及非 `domain` 包；**测试同禁 I/O/`sync`/`conc`/`sim`/`goleak`** |
 | `core/ports/**`（非 `tck`） | `core/domain/**` | `core/internal/**`/`osfs`/`conc`/`os/exec`/`syscall`/`unsafe`/实现库；`tck` 为测试夹具（许 `conc`/`goleak`，0 生产可达） |
 | `core/events` | `core/domain/**` | `os`/`net`/`syscall`/`unsafe`/`crypto/tls`/外部库 |
 | `core/osfs` | `core/{domain,ports}`、`x/sys/{unix,windows}`；受控 `"net"`（本地 `AF_UNIX` `SocketSlot`/`DialUnixVerified` + `DialWindowsNamedPipeVerified`） | `net/*`/`os/exec`/`crypto/tls`/`log/syslog`/`reflect`；`"net"` 须过四道 fail-closed 符号防线 |
@@ -39,10 +40,13 @@
 | `core/internal/usecase/**` | `base`、`pool`、`gate` | `core/osfs`、`core/internal/sshnet/**`、`mcpruntime` |
 | `core/internal/mcpruntime/**` | `base`、`gate`、`usecase/**` | **物理禁引 `ports.OperatorReadFS`**（仅用 `ScopedRootFS`），禁 `osfs`/`sshnet`/`pool` |
 | `core/engine` | 已登记 `core/**`（装配 `sshnet`） | **生产禁导 `core/ports/tck` 与 `core/internal/sim`**（仿真走 `*_test.go`） |
-| `internal/i18n`（及 `internal/rootcatalog`） | `LayerInternalI18n`：`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染）、自身、17 纯内存 stdlib（含只读 `embed`）与 `go.yaml.in/yaml/v3`（生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与无环叶包 `internal/rootcatalog`）；`internal/rootcatalog` 零仓内依赖（生产仅导 `"slices"`） | `os`/`net`/`os/exec`/非确定性 `time` 符号（`Now`/`Sleep`/`Local` 等）、`host/**`/`entry/**`/`cmd/xops`/`core/{ports,events,osfs,engine,internal/**}`、`tools/**` |
-| `internal/host/**` | `core/{domain,ports,osfs,conc}`、`internal/i18n`、`internal/host/**` | `core/engine`、`internal/entry/**` |
-| `internal/entry/**` | `core/{domain,events,engine,conc}`、`internal/i18n`、`internal/entry/**` | `internal/host/**`、`core/osfs`、`core/ports` |
-| `cmd/xops` | `internal/{i18n,host,entry}` + `core` 公开 6 包 | 业务逻辑 |
+| `internal/i18n`（及 `internal/rootcatalog`） | `LayerInternalI18n`：`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染）、自身、17 纯内存 stdlib（含只读 `embed`）与 `go.yaml.in/yaml/v3`（生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与无环叶包 `internal/rootcatalog`）；`internal/rootcatalog` 零仓内依赖（生产仅导 `"slices"`） | `os`/`net`/`os/exec`/非确定性 `time` 符号（`Now`/`Sleep`/`Local` 等）、`host/**`/`entry/**`/`cmd/xops`/`internal/migrate/**`/`cmd/xops-migrate`/`core/{ports,events,osfs,engine,internal/**}`、`tools/**` |
+| `internal/host/**` | `core/{domain,ports,osfs,conc}`、`internal/i18n`、`internal/host/**` | `core/engine`、`internal/entry/**`、`internal/migrate/**`、`cmd/xops-migrate` |
+| `internal/entry/**` | `core/{domain,events,engine,conc}`、`internal/i18n`、`internal/entry/**` | `internal/host/**`、`core/osfs`、`core/ports`、`internal/migrate/**`、`cmd/xops-migrate` |
+| `cmd/xops` | `internal/{i18n,host,entry}` + `core` 公开 6 包 | 业务逻辑、`internal/migrate/**`、`cmd/xops-migrate` |
+| `internal/migrate/legacyvault`（`LayerMigrateVault`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/legacyvault/**` | `internal/migrate` 其他子包、`cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck}`、`internal/entry/**`、`cmd/xops`、`tools/**`；**全仓非迁移层一律禁导** |
+| `internal/migrate/**`（`LayerMigrate`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`） | `cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck}`、`internal/entry/**`、`cmd/xops`、`tools/**`；**全仓非迁移层一律禁导** |
+| `cmd/xops-migrate`（`LayerCmdMigrate`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`）、`cmd/xops-migrate/**` | `core/{events,engine,internal/**,ports/tck}`、`internal/entry/**`、`cmd/xops`、`tools/**`；**全仓其余层一律禁导** |
 
 ## 3. 编码规范与核心不变量
 
@@ -75,14 +79,14 @@
 
 | 分析器 | 核心职责 |
 | :--- | :--- |
-| `archbound` | 强制 §2 依赖矩阵、`domain` 纯数学、`core/domain/i18n` 绝对叶包、`LayerInternalI18n` 及 `i18n` 内部叶包无环防回流（含非确定性 `time` 封禁、`corecatalog`/`rootcatalog` 生产仅 `"slices"`）、`conc`/`foundation` 纯非 I/O、`osfs` 本地 `net` 防线、`mcpruntime` 禁引 `OperatorReadFS` |
+| `archbound` | 强制 §2 依赖矩阵、`domain` 纯数学（`core/domain/secret` 独占放行 `runtime/secret` 与 `crypto/hmac`）、`core/domain/i18n` 绝对叶包、`LayerInternalI18n` 及 `i18n` 内部叶包无环防回流（含非确定性 `time` 封禁、`corecatalog`/`rootcatalog` 生产仅 `"slices"`）、`conc`/`foundation` 纯非 I/O、`osfs` 本地 `net` 防线、`mcpruntime` 禁引 `OperatorReadFS`、ADR-018 迁移隔离层（`LayerMigrateVault`/`LayerMigrate`/`LayerCmdMigrate`）只出不进矩阵 |
 | `sumexhaust` | 封闭和类型 `type switch` 穷尽与安全决策 fail-closed `default` |
-| `linearlease` | `core/conc` 唯一裸 `go`；校验 `//xops:syncclosure`/`borrowed`/`secretuse` 不逃逸 |
+| `linearlease` | `core/conc` 唯一裸 `go`；校验 `//xops:syncclosure`/`borrowed`/`secretuse` 不逃逸（含 `sshnet/dial` `ssh.KeyboardInteractive` 及生产文件 `ssh.PasswordCallback` 槽 0 窄钩子对称复用） |
 | `failclosed` | 零白名单；禁吞局部 `error` 返裸 `bool`（豁免纯 `errors.Is`/`AsType`）；门控零值最严（含 `atomic.Bool`） |
-| `secretbox` | 禁 `SecretBox` 越权存储/匿名嵌入/接口与 `any` 擦除；强制 5 包明文白名单 |
-| `secrettaint` | SSA 明文污点追踪；出参 Fail-Closed；联动 `secretfact` 封死 `i18n` 全部 49 处 `SinkError` 汇点、汇点与 `//xops:syncclosure` 强互斥及闭包 `retMask != 0` 拦截（含局部捕获型 IIFE）；仅放行精确密码学与窄子包受控钩子（`vault/*`、`sshnet/{dial,priv}`），0 `//nolint:` |
+| `secretbox` | 禁 `SecretBox` 越权存储/匿名嵌入/接口与 `any` 擦除；强制 6 包明文白名单（含独立迁移离线解密叶包 `internal/migrate/legacyvault`） |
+| `secrettaint` | SSA 明文污点追踪；出参 Fail-Closed；联动 `secretfact` 封死 `i18n` 全部 49 处 `SinkError` 汇点、汇点与 `//xops:syncclosure` 强互斥及闭包 `retMask != 0` 拦截（含局部捕获型 IIFE）；`taintsOnlyFirstResult` 放行 `crypto/hkdf.{Extract,Expand,Key}`/`crypto/pbkdf2.Key`/`scrypt.Key` 槽 1 `error` 防假阳性；仅放行精确密码学与窄子包受控钩子（`vault/*` 零向迁移层扩张、`sshnet/priv`、`sshnet/dial` `KeyboardInteractive` 与非外置测试生产文件 `ssh.PasswordCallback` 槽 0 钩子），0 `//nolint:` |
 | `osboundary` | 生产禁白名单外 OS/env/exec/Unix Listen 与句柄原语（`osfs` 外禁 `windows.CreateFile`/`GetSecurityInfo`/`os.NewFile`/`unix.Fstat`；`host/sys/**` 仅放行下表窄常量 `unix.Open` 含 `O_CLOEXEC` 无 `O_CREAT`）；全仓含测试禁 `filepath.*` 处理 `RemotePath` |
-| `noimplicit` | 禁 `init()`、可变包级 `var`（仅豁免接口断言、不可变哨兵含 `i18n.Sentinel` 与跨包只读重导出、`cmd/xops` 六重门控 `//xops:buildvar`、`internal/i18n` 六重门控只读 `//go:embed embed.FS`）、`trace` 外 `context.WithValue`/`Value`、匿名接口断言、白名单外 `//nolint:`、序列化 DTO 裸 `time.Duration` |
+| `noimplicit` | 禁 `init()`、可变包级 `var`（仅豁免接口断言、不可变哨兵含 `i18n.Sentinel` 与跨包只读重导出、`cmd/xops` 及 `cmd/xops-migrate` 六重门控 `//xops:buildvar`、`internal/i18n` 六重门控只读 `//go:embed embed.FS`）、`trace` 外 `context.WithValue`/`Value`、匿名接口断言、白名单外 `//nolint:`（`AllowNolint` 显式排除全部 `LayerMigrate*`）、序列化 DTO 裸 `time.Duration` |
 | `digestcover` | 编译期校验 `WriteCanonical` 字段完整性，零 `reflect` |
 | `i18nguard` | 规则 1（`MessageID` 强类型/属主/`*WithFallback` 门控、禁 `MessageIDInvalid` 与跨域错配）；规则 2（全仓禁裸 `errors.New`/`fmt.Errorf` 与底层 `string` 自定义错误，自定义 `error` 强制实现 `LocalizableNode`，永久白名单 `{core/domain/i18n, core/conc, core/internal/sim, core/ports/tck, tools/xopsvet}`）；规则 3（生产禁 `unicode.Han` 及 `U+3000..U+303F`/`U+FF00..U+FFEF` 全角标点）；规则 4（`WrapSentinelDetail`/`DynamicDetailError` 禁非空常量、`EF`/`WrapS` 禁 `common.detail` 及安全红线/具名业务哨兵禁泛化弱模板）；规则 5（`reason`/`detail`/`op` 禁非空常量，`field`/`kind`/`component`/`feature`/`expected`/`action` 禁空白字符散文） |
 
@@ -96,11 +100,12 @@
 | `Getenv`/`exec`/PTY/Relay/`unix.Open`（`"/dev/net/tun"`、`"/dev/tty"`） | `internal/host/sys`（含 4 子包） | 允许 | **禁** | `core/ports` 注入 |
 | 明文 `[]byte` 消费（生产 4 包） | `core/domain/secret`、`internal/host/vault`（含 5 子包）、`core/internal/sshnet/{dial,priv}` | 允许 | **禁** | 传 `SecretRef`/借 `*SecretBox` |
 | 明文 `[]byte` 消费（仿真第 5 包） | `core/internal/sim`（0 生产可达，过规则 1/2） | **禁** | **禁** | 禁生产导入 |
-| 链接期只读构建变量（`//xops:buildvar`） | `cmd/xops`（六重门控：`package main` 非测试未导出 `string`） | **禁** | **禁** | 转 `cli.BuildInfo` |
+| 明文 `[]byte` 消费（迁移离线解密第 6 包，Phase M3 落地） | `internal/migrate/legacyvault`（仅旧离线库解密，0 `sinks_narrow_vault` 扩张，过规则 1/2） | **禁** | **禁** | 写入 v2 走 `SecretVault.PutAndVerify` |
+| 链接期只读构建变量（`//xops:buildvar`） | `cmd/xops`、`cmd/xops-migrate`（Phase M3 落地）（六重门控：`package main` 非测试未导出 `string`） | **禁** | **禁** | 转 `cli.BuildInfo` |
 | 只读嵌入词库（`//go:embed embed.FS`） | `internal/i18n`（六重门控：非测试未导出单 `embed.FS`、至多 1 个、禁改禁取址） | **禁** | **禁** | 经 `i18n.LoadCatalog()` 注入 |
 | 裸 `errors.New`/`fmt.Errorf`（`i18nguard` 规则 2） | `core/domain/i18n`（主包）、`core/conc`（及非生产 `sim`/`tck`/`xopsvet`） | 仅 `core/conc` 允许 | **禁** | `i18n.{Sentinel,E,EF,Wrap,WrapS,WrapSentinel*}` |
 
-> 仅上表标「允许」的 **8 个特权包生产源码**允许 `//nolint:`；**全仓所有测试文件（含特权包白盒 `*_test.go` 与外置 `*_test`）及所有其余包（含 `cmd/xops`、`internal/i18n`、`core/domain/i18n`、`core/internal/sim`、`foundation/actor`、`tools/xopsvet`）100% 禁 `//nolint:`**。
+> 仅上表标「允许」的 **8 个特权包生产源码**允许 `//nolint:`；**全仓所有测试文件（含特权包白盒 `*_test.go` 与外置 `*_test`）及所有其余包（含 `cmd/xops`、`cmd/xops-migrate`、`internal/migrate/**` 含 `legacyvault`、`internal/i18n`、`core/domain/i18n`、`core/internal/sim`、`foundation/actor`、`tools/xopsvet`）100% 禁 `//nolint:`**。
 
 ## 5. 常见维护变更指南
 

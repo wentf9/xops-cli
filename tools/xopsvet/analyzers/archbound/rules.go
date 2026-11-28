@@ -134,12 +134,13 @@ func isPureMemoryStdlibBanned(impPath string) bool {
 		slices.Contains([]string{"reflect", "math/rand", "crypto/rand", "path/filepath", "io/ioutil", "log", "log/syslog", "flag", "mime", "plugin", "embed"}, impPath)
 }
 
-// isDomainAllowedStdlib 精确匹配 RFC v2.3.3 §2.3 的 29 个纯函数标准库白名单及 option/secret 子包独占例外。
+// isDomainAllowedStdlib 精确匹配 RFC v2.3.3 §2.3 的 29 个纯函数标准库白名单及 option/secret 子包独占例外
+// （core/domain/option 独占放行 crypto/sha1；core/domain/secret 独占放行 runtime/secret 与 crypto/hmac）。
 func isDomainAllowedStdlib(basePath, impPath string) bool {
 	if impPath == "crypto/sha1" {
 		return matchBasePrefix(basePath, vetutil.ModulePrefix+"/core/domain/option")
 	}
-	if impPath == "runtime/secret" {
+	if impPath == "runtime/secret" || impPath == "crypto/hmac" {
 		return matchBasePrefix(basePath, vetutil.ModulePrefix+"/core/domain/secret")
 	}
 	return slices.Contains([]string{
@@ -305,11 +306,24 @@ func isHostOrEntryLayerAllowed(src, dst vetutil.Layer) bool {
 			vetutil.LayerCoreOSFS, vetutil.LayerCoreConc, vetutil.LayerCoreEngine,
 			vetutil.LayerEntry, vetutil.LayerInternalI18n, vetutil.LayerCmdXops,
 		}, dst)
+	case vetutil.LayerMigrateVault:
+		return isMigrateBaseAllowed(dst) || dst == vetutil.LayerMigrateVault
+	case vetutil.LayerMigrate:
+		return isMigrateBaseAllowed(dst) || dst == vetutil.LayerMigrate || dst == vetutil.LayerMigrateVault
+	case vetutil.LayerCmdMigrate:
+		return isMigrateBaseAllowed(dst) || dst == vetutil.LayerMigrate || dst == vetutil.LayerMigrateVault || dst == vetutil.LayerCmdMigrate
 	case vetutil.LayerToolsXopsvet:
 		return dst == vetutil.LayerToolsXopsvet
 	default:
 		return false
 	}
+}
+
+// isMigrateBaseAllowed 返回 ADR-018 独立迁移层（只出不进）共享允许单向依赖的基础层集合。
+func isMigrateBaseAllowed(dst vetutil.Layer) bool {
+	return isHostLayer(dst) || slices.Contains([]vetutil.Layer{
+		vetutil.LayerCoreDomain, vetutil.LayerCorePorts, vetutil.LayerCoreOSFS, vetutil.LayerCoreConc, vetutil.LayerInternalI18n,
+	}, dst)
 }
 
 func isCommonCoreBase(dst vetutil.Layer) bool {

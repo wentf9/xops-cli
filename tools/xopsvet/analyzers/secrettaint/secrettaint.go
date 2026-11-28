@@ -44,6 +44,8 @@ func run(pass *analysis.Pass, sf *analysis.Analyzer) (any, error) {
 		pass: pass, ssaInfo: s, pkgInfo: pkgInfo, facts: facts,
 		tracker: vetssa.NewAuditTracker(), kiClosures: vetssa.CollectDialKIClosures(pkgInfo, s),
 		kiTaintedRoots: map[*ssa.Function][]ssa.Value{},
+		pwClosures:     vetssa.CollectDialPasswordClosures(pass, pkgInfo, s),
+		pwTaintedRoots: map[*ssa.Function][]ssa.Value{},
 		safeVaultAEAD:  collectSafeVaultAEADFields(pkgInfo, s),
 	}
 	for _, fn := range vetssa.AllFuncs(s) {
@@ -52,6 +54,9 @@ func run(pass *analysis.Pass, sf *analysis.Analyzer) (any, error) {
 	}
 	for kiFn, roots := range eng.kiTaintedRoots {
 		eng.auditDialKIFunc(kiFn, roots)
+	}
+	for pwFn, roots := range eng.pwTaintedRoots {
+		eng.auditDialPasswordFunc(pwFn, roots)
 	}
 	vetutil.ReportSortedDedup(pass, eng.diags, false)
 	return nil, nil

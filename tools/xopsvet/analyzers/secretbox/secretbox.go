@@ -4,7 +4,7 @@
 //   - 规则 1（值持有类型与汇点封禁）：使用 vetutil.ContainsValueType（绝不进入 Interface.Methods 与 Signature），
 //     禁止 SecretBox 进入受限/序列化/error 类型或匿名嵌入结构体，并禁止流入日志/错误/序列化/事件审计汇点；
 //   - 防擦除守卫：接入 vetssa.CheckNoErasure 并精确联合豁免 core/domain/secret 白盒 *_test.go json/v2.Marshal*；
-//   - 规则 3（明文消费白名单）：依托 secretfact 将 SecretBox.Use 与 //xops:secretuse 封锁于 5 个合法白名单包。
+//   - 规则 3（明文消费白名单）：依托 secretfact 将 SecretBox.Use 与 //xops:secretuse 封锁于 6 个合法白名单包（含独立迁移离线解密叶包 internal/migrate/legacyvault）。
 package secretbox
 
 import (

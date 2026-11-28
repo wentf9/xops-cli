@@ -147,13 +147,17 @@ func isAppendToDstFunc(fn *types.Func) bool {
 	}
 }
 
-// taintsOnlyFirstResult 识别仅在槽 0 返回明文或原始密钥且槽 1 error 绝不含明文字节的解码/解析函数
-// （base32/base64 的 CorruptInputError 仅含字节偏移，ssh.ParseRawPrivateKey* 仅返回结构/口令错误；
+// taintsOnlyFirstResult 识别仅在槽 0 返回明文或派生密钥且槽 1 error 绝不含明文字节的解码/解析与 KDF 函数
+// （base32/base64 的 CorruptInputError 仅含字节偏移，ssh.ParseRawPrivateKey* 仅返回结构/口令错误，
+// crypto/hkdf.{Extract,Expand,Key}、crypto/pbkdf2.Key 与 scrypt.Key 仅在参数/长度非法时返回静态结构错误；
 // hex.InvalidByteError 与 strconv.NumError 仍保持全槽位染毒）。
 func taintsOnlyFirstResult(fn *types.Func) bool {
 	return vetutil.IsPkgSymbol(fn, "encoding/base32", "DecodeString", "AppendDecode") ||
 		vetutil.IsPkgSymbol(fn, "encoding/base64", "DecodeString", "AppendDecode") ||
-		vetutil.IsPkgSymbol(fn, sshCryptoPkgPath, "ParseRawPrivateKey", "ParseRawPrivateKeyWithPassphrase")
+		vetutil.IsPkgSymbol(fn, sshCryptoPkgPath, "ParseRawPrivateKey", "ParseRawPrivateKeyWithPassphrase") ||
+		vetutil.IsPkgSymbol(fn, "crypto/hkdf", "Extract", "Expand", "Key") ||
+		vetutil.IsPkgSymbol(fn, "crypto/pbkdf2", "Key") ||
+		vetutil.IsPkgSymbol(fn, "golang.org/x/crypto/scrypt", "Key")
 }
 
 func isFmtSprintFunc(fn *types.Func) bool {

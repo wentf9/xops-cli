@@ -16,6 +16,8 @@ func TestArchBound(t *testing.T) {
 		"github.com/wentf9/xops-cli/core/domain/algebraic",
 		"github.com/wentf9/xops-cli/core/domain/good",
 		"github.com/wentf9/xops-cli/core/domain/option",
+		"github.com/wentf9/xops-cli/core/domain/secret",
+		"github.com/wentf9/xops-cli/core/domain/badhmac",
 		"github.com/wentf9/xops-cli/core/domain/badstdlib",
 		"github.com/wentf9/xops-cli/core/domain/badtime",
 		"github.com/wentf9/xops-cli/core/ports",
@@ -51,6 +53,12 @@ func TestArchBound(t *testing.T) {
 		"github.com/wentf9/xops-cli/internal/host/badhost",
 		"github.com/wentf9/xops-cli/internal/entry/cli",
 		"github.com/wentf9/xops-cli/internal/entry/badentry",
+		"github.com/wentf9/xops-cli/internal/migrate/legacyvault",
+		"github.com/wentf9/xops-cli/internal/migrate/legacyvault/badrev",
+		"github.com/wentf9/xops-cli/internal/migrate/transform",
+		"github.com/wentf9/xops-cli/internal/migrate/badmig",
 		"github.com/wentf9/xops-cli/cmd/xops",
+		"github.com/wentf9/xops-cli/cmd/xops/badmigrate",
+		"github.com/wentf9/xops-cli/cmd/xops-migrate",
 	)
 }

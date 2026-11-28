@@ -46,7 +46,9 @@ CROSS_PLATFORM_PREFIXES = (
     "tools/xopsvet/",
     "internal/host/",
     "internal/entry/",
+    "internal/migrate/",
     "cmd/xops/",
+    "cmd/xops-migrate/",
 )
 
 CROSS_PLATFORM_EXACT = {

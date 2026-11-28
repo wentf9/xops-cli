@@ -68,6 +68,16 @@ linters:
               desc: "internal/i18n/** must not depend on core/internal/**"
             - pkg: "github.com/wentf9/xops-cli/tools"
               desc: "internal/i18n/** must not depend on tools/**"
+        migrate-isolation:
+          files:
+            - "$all"
+            - "!**/internal/migrate/**/*.go"
+            - "!**/cmd/xops-migrate/**/*.go"
+          deny:
+            - pkg: "github.com/wentf9/xops-cli/internal/migrate"
+              desc: "non-migration packages must not depend on internal/migrate/**"
+            - pkg: "github.com/wentf9/xops-cli/cmd/xops-migrate"
+              desc: "non-migration packages must not depend on cmd/xops-migrate/**"
   exclusions:
     rules:
       - path: "_test\\.go"

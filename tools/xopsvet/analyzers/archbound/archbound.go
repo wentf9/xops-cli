@@ -2,7 +2,8 @@
 //
 // 本分析器按单个 AST 源码文件粒度检查导入路径（区分生产文件与测试文件，
 // 并跳过 go test 合成的 .test 入口包），同时在 go/types 与 go/ssa 层强制执行：
-//   - core/domain/** 仅允许 29 个纯函数 stdlib、golang.org/x/text/unicode/norm 及子包专属白名单，
+//   - core/domain/** 仅允许 29 个纯函数 stdlib、golang.org/x/text/unicode/norm 及子包专属白名单
+//     （core/domain/option 独占 crypto/sha1；core/domain/secret 独占 runtime/secret 与 crypto/hmac），
 //     并禁用 time 非确定性时钟符号；
 //   - core/osfs 仅允许本地 AF_UNIX 相关 net 符号（18 包级符号 + 3 含 ctx 方法 + 3 包级直接绑定 + 四道防线）；
 //   - core/conc 与 core/internal/foundation/{actor,trace} 零例外共享纯内存非 I/O stdlib 约束，
@@ -11,7 +12,9 @@
 //   - internal/i18n 纯内存词库叶层仅允许 embed 与纯内存标准库、go.yaml.in/yaml/v3 及 core/{domain,conc}；
 //   - i18n 内部叶包（core/domain/i18n/internal/{textalg,errchain,corecatalog/*} 与
 //     internal/i18n/internal/rootcatalog/**，含外置 *_test）严禁反向导入任何 XOps 仓内包或第三方库，
-//     corecatalog 路由包仅允许导入 corecatalog/*，且 corecatalog/** 与 rootcatalog/** 生产代码仅允许导入 "slices"。
+//     corecatalog 路由包仅允许导入 corecatalog/*，且 corecatalog/** 与 rootcatalog/** 生产代码仅允许导入 "slices"；
+//   - ADR-018 迁移隔离层（LayerCmdMigrate / LayerMigrate / LayerMigrateVault）严格只出不进：
+//     仅允许单向依赖 core/{domain,ports,osfs,conc}、internal/{i18n,host/**} 与受控同族层，全仓其余层一律禁止导入任意迁移层。
 package archbound
 
 import (

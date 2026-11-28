@@ -26,6 +26,8 @@ type leaseEngine struct {
 	tracker         *vetssa.AuditTracker
 	kiClosures      map[*ssa.Function]bool
 	kiBorrowedRoots map[*ssa.Function][]ssa.Value
+	pwClosures      map[*ssa.Function]bool
+	pwBorrowedRoots map[*ssa.Function][]ssa.Value
 	diags           []vetutil.Diag
 }
 
@@ -38,13 +40,14 @@ type leaseScope struct {
 	callerParams     map[ssa.Value]bool
 	outerShared      map[ssa.Value]vetssa.ScopeRange
 	kiFn             *ssa.Function
+	pwFn             *ssa.Function
 	reportedAppends  map[*ssa.Call]bool
 	namedResAllocs   map[*ssa.Alloc]bool
 	auditedIterCalls map[ssa.CallInstruction]bool
 }
 
 // analyzePackageLeases 在全包 SSA 上扫描全部 //xops:borrowed 入口并执行零逃逸分析；
-// 若命中 core/internal/sshnet/dial 的 P4-T1 挑战闭包窄钩子，同步对登记的 kiFn 根切片执行对称复审。
+// 若命中 core/internal/sshnet/dial 的 P4-T1 挑战闭包或 M0-T2 PasswordCallback 窄钩子，同步对登记的根执行对称复审。
 func analyzePackageLeases(pass *analysis.Pass, pkgInfo vetutil.PkgInfo, s *buildssa.SSA, facts *factIndex, secretFacts *secretfact.Result) {
 	if s == nil {
 		return
@@ -53,6 +56,8 @@ func analyzePackageLeases(pass *analysis.Pass, pkgInfo vetutil.PkgInfo, s *build
 		pass: pass, ssaInfo: s, pkgInfo: pkgInfo, facts: facts, secretFacts: secretFacts,
 		tracker: vetssa.NewAuditTracker(), kiClosures: vetssa.CollectDialKIClosures(pkgInfo, s),
 		kiBorrowedRoots: map[*ssa.Function][]ssa.Value{},
+		pwClosures:      vetssa.CollectDialPasswordClosures(pass, pkgInfo, s),
+		pwBorrowedRoots: map[*ssa.Function][]ssa.Value{},
 	}
 	for _, fn := range vetssa.AllFuncs(s) {
 		eng.auditDirectEntryFunc(fn)
@@ -60,6 +65,9 @@ func analyzePackageLeases(pass *analysis.Pass, pkgInfo vetutil.PkgInfo, s *build
 	}
 	for kiFn, roots := range eng.kiBorrowedRoots {
 		eng.auditDialKIFunc(kiFn, roots)
+	}
+	for pwFn, roots := range eng.pwBorrowedRoots {
+		eng.auditDialPasswordFunc(pwFn, roots)
 	}
 	vetutil.ReportSortedDedup(pass, eng.diags, false)
 }
@@ -217,6 +225,7 @@ func (e *leaseEngine) runScopeAudit(fn *ssa.Function, borrowed map[ssa.Value]vet
 		eng: e, fn: fn, depth: depth, ownScope: ownScope,
 		borrowed: borrowed, callerParams: callerParams, outerShared: outerShared,
 		kiFn:            vetssa.EnclosingKIFunc(fn, e.kiClosures),
+		pwFn:            vetssa.EnclosingPasswordFunc(fn, e.pwClosures),
 		reportedAppends: map[*ssa.Call]bool{}, namedResAllocs: namedRes, auditedIterCalls: map[ssa.CallInstruction]bool{},
 	}
 	vetssa.RunScopedFixpoint(fn, ls.borrowed, outerShared, ls.propagateInst, ls.auditNestedInst)
@@ -239,6 +248,26 @@ func (e *leaseEngine) recordKIBorrowedRoots(kiFn *ssa.Function, roots []ssa.Valu
 	for _, r := range roots {
 		if !slices.Contains(e.kiBorrowedRoots[kiFn], r) {
 			e.kiBorrowedRoots[kiFn] = append(e.kiBorrowedRoots[kiFn], r)
+		}
+	}
+}
+
+// auditDialPasswordFunc 在主扫描结束后对登记了 M0-T2 窄写入的 ssh.PasswordCallback 闭包执行独立对称复审，
+// 仅放行槽 0 返回 string 口令，严查外层变量/全局/channel/非同步闭包与槽 1 error 逃逸。
+func (e *leaseEngine) auditDialPasswordFunc(pwFn *ssa.Function, roots []ssa.Value) {
+	pwScope := vetssa.ScopeRangeOfFunc(pwFn)
+	borrowed := make(map[ssa.Value]vetssa.ScopeRange, len(roots))
+	for _, r := range roots {
+		borrowed[r] = pwScope
+	}
+	_, callerParams := vetssa.SeedScopeParams(pwFn, nil, nil, nil, pwScope)
+	e.runScopeAudit(pwFn, borrowed, callerParams, pwScope, 0, nil, collectNamedResultAllocs(pwFn, true))
+}
+
+func (e *leaseEngine) recordPWBorrowedRoots(pwFn *ssa.Function, roots []ssa.Value) {
+	for _, r := range roots {
+		if !slices.Contains(e.pwBorrowedRoots[pwFn], r) {
+			e.pwBorrowedRoots[pwFn] = append(e.pwBorrowedRoots[pwFn], r)
 		}
 	}
 }
@@ -284,6 +313,9 @@ func (ls *leaseScope) propagateInst(inst ssa.Instruction) bool {
 			return false
 		}
 		if _, allowed := ls.matchDialKIAnswersStore(ins, sc); allowed {
+			return false
+		}
+		if _, allowed := ls.matchDialPasswordStore(ins, sc); allowed {
 			return false
 		}
 		return vetssa.MarkRootsBackward(ins.Addr, sc, ls.borrowed, ls.outerShared)

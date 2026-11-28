@@ -22,6 +22,8 @@ type taintEngine struct {
 	tracker        *vetssa.AuditTracker
 	kiClosures     map[*ssa.Function]bool
 	kiTaintedRoots map[*ssa.Function][]ssa.Value
+	pwClosures     map[*ssa.Function]bool
+	pwTaintedRoots map[*ssa.Function][]ssa.Value
 	safeVaultAEAD  map[structFieldKey]bool
 	diags          []vetutil.Diag
 }
@@ -35,6 +37,7 @@ type taintScope struct {
 	callerParams map[ssa.Value]bool
 	outerShared  map[ssa.Value]vetssa.ScopeRange
 	kiFn         *ssa.Function
+	pwFn         *ssa.Function
 	auditedCalls map[ssa.CallInstruction]bool
 }
 
@@ -58,7 +61,8 @@ func (e *taintEngine) runScopeAudit(key vetssa.AuditKey, fn *ssa.Function, taint
 	ts := &taintScope{
 		eng: e, fn: fn, depth: depth, ownScope: ownScope,
 		tainted: tainted, callerParams: callerParams, outerShared: outerShared,
-		kiFn: kiFn, auditedCalls: map[ssa.CallInstruction]bool{},
+		kiFn: kiFn, pwFn: vetssa.EnclosingPasswordFunc(fn, e.pwClosures),
+		auditedCalls: map[ssa.CallInstruction]bool{},
 	}
 	vetssa.RunScopedFixpoint(fn, ts.tainted, outerShared, ts.propagateInst, ts.auditNestedInst)
 	retMask := ts.computeReturnMask()
@@ -106,10 +110,13 @@ func (ts *taintScope) propagateInst(inst ssa.Instruction) bool {
 		if !ok {
 			return false
 		}
-		// P4-T1 挑战闭包内合法写入局部 answers[i] = string(plain) 时，将反向标记作用域提升为 kiScope
-		// （而非内层 box.Use 子区间），避免双分支 WithSecret/PromptSecret 交叉回冲将 answers 收紧为空区间。
+		// P4-T1 挑战闭包内合法写入局部 answers[i] = string(plain) 或 M0-T2 PasswordCallback 闭包内写入局部 pw = string(plain) 时，
+		// 将反向标记作用域提升为外层回调闭包区间，避免双分支 WithSecret/PromptSecret 交叉回冲将变量收紧为空区间。
 		if _, kiScope, allowed := vetssa.IsDialKIAnswersStore(ts.eng.pkgInfo, ts.kiFn, ins); allowed {
 			return vetssa.MarkRootsBackward(ins.Addr, kiScope, ts.tainted, ts.outerShared)
+		}
+		if _, pwScope, allowed := vetssa.IsDialPasswordStore(ts.eng.pass, ts.eng.pkgInfo, ts.pwFn, ins); allowed {
+			return vetssa.MarkRootsBackward(ins.Addr, pwScope, ts.tainted, ts.outerShared)
 		}
 		return vetssa.MarkRootsBackward(ins.Addr, sc, ts.tainted, ts.outerShared)
 	case *ssa.MapUpdate:

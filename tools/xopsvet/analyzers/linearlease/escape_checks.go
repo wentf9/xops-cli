@@ -43,6 +43,12 @@ func (ls *leaseScope) checkReturn(ins *ssa.Return) {
 		}
 		return
 	}
+	if ls.pwFn == ls.fn && vetssa.IsDialPasswordReturn(ls.eng.pass, ls.eng.pkgInfo, ls.fn, ins) {
+		if _, ok := ls.borrowed[ins.Results[1]]; ok {
+			ls.report(ins, "linearlease: 禁止通过 return 返回 //xops:borrowed 借用变量")
+		}
+		return
+	}
 	for _, r := range ins.Results {
 		if _, ok := ls.borrowed[r]; ok && !ls.isNamedResultLoad(r) {
 			ls.report(ins, "linearlease: 禁止通过 return 返回 //xops:borrowed 借用变量")
@@ -80,6 +86,10 @@ func (ls *leaseScope) checkStore(ins *ssa.Store) {
 		ls.eng.recordKIBorrowedRoots(ls.kiFn, auditRoots)
 		return
 	}
+	if auditRoots, allowed := ls.matchDialPasswordStore(ins, sc); allowed {
+		ls.eng.recordPWBorrowedRoots(ls.pwFn, auditRoots)
+		return
+	}
 	if isCompositeSliceStore(ins.Addr) {
 		ls.report(ins, "linearlease: 禁止将 //xops:borrowed 借用变量存入复合字面量")
 	} else if ls.storesToNamedResult(ins.Addr) || !vetssa.AllRootsOwnedInScope(ins.Addr, sc, ls.callerParams) {
@@ -102,6 +112,20 @@ func (ls *leaseScope) matchDialKIAnswersStore(ins *ssa.Store, sc vetssa.ScopeRan
 	}
 	ia, isIA := ins.Addr.(*ssa.IndexAddr)
 	if !isIA || vetssa.AllRootsOwnedInScope(ia.X, sc, ls.callerParams) {
+		return nil, false
+	}
+	return auditRoots, true
+}
+
+// matchDialPasswordStore 在 core/internal/sshnet/dial 生产文件中镜像 M0-T2 ssh.PasswordCallback 受控窄模式：
+// 仅放行严格源自 (*secret.SecretBox).Use / //xops:secretuse（sc.SecretOnly == true）且位于唯一流向
+// ssh.PasswordCallback 闭包内的内层回调，将本作用域派生的精确内置 string 写入直接归属 pwFn 的局部 string 变量。
+func (ls *leaseScope) matchDialPasswordStore(ins *ssa.Store, sc vetssa.ScopeRange) ([]ssa.Value, bool) {
+	if ls.pwFn == nil || ls.fn == ls.pwFn || !sc.SecretOnly {
+		return nil, false
+	}
+	auditRoots, pwScope, ok := vetssa.IsDialPasswordStore(ls.eng.pass, ls.eng.pkgInfo, ls.pwFn, ins)
+	if !ok || !sc.Valid() || sc.Start < pwScope.Start || sc.End > pwScope.End {
 		return nil, false
 	}
 	return auditRoots, true

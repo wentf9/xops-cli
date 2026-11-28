@@ -31,6 +31,37 @@ func TestCheckImportAllowedDomainSubpackageStdlibAndNorm(t *testing.T) {
 			wantOK:  true,
 		},
 		{
+			name:    "domain_secret_allows_crypto_hmac_prod",
+			pkgPath: vetutil.ModulePrefix + "/core/domain/secret",
+			impPath: "crypto/hmac",
+			wantOK:  true,
+		},
+		{
+			name:    "domain_secret_allows_crypto_hmac_test",
+			pkgPath: vetutil.ModulePrefix + "/core/domain/secret_test",
+			isTest:  true,
+			impPath: "crypto/hmac",
+			wantOK:  true,
+		},
+		{
+			name:    "domain_option_denies_crypto_hmac",
+			pkgPath: vetutil.ModulePrefix + "/core/domain/option",
+			impPath: "crypto/hmac",
+			wantOK:  false,
+		},
+		{
+			name:    "domain_other_denies_crypto_hmac",
+			pkgPath: vetutil.ModulePrefix + "/core/domain/algebraic",
+			impPath: "crypto/hmac",
+			wantOK:  false,
+		},
+		{
+			name:    "domain_i18n_denies_crypto_hmac",
+			pkgPath: vetutil.ModulePrefix + "/core/domain/i18n",
+			impPath: "crypto/hmac",
+			wantOK:  false,
+		},
+		{
 			name:    "domain_secret_denies_crypto_sha1",
 			pkgPath: vetutil.ModulePrefix + "/core/domain/secret",
 			impPath: "crypto/sha1",
@@ -455,5 +486,87 @@ func TestCheckRestrictedNetCompositeLitRejectsUnkeyed(t *testing.T) {
 	})
 	if len(got) != 1 || !strings.Contains(got[0], "无键位置字面量") {
 		t.Fatalf("expected unkeyed composite lit diagnostic, got %v", got)
+	}
+}
+
+func TestCheckImportAllowedMigrationIsolationMatrix(t *testing.T) {
+	mod := vetutil.ModulePrefix
+	tests := []struct {
+		name    string
+		pkgPath string
+		isTest  bool
+		impPath string
+		wantOK  bool
+	}{
+		// LayerCmdMigrate 允许单向依赖
+		{name: "cmd_migrate_allows_domain", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/domain/inventory", wantOK: true},
+		{name: "cmd_migrate_allows_ports", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/ports", wantOK: true},
+		{name: "cmd_migrate_allows_osfs", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/osfs", wantOK: true},
+		{name: "cmd_migrate_allows_conc", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/conc", wantOK: true},
+		{name: "cmd_migrate_allows_i18n", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/i18n", wantOK: true},
+		{name: "cmd_migrate_allows_host_store", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/host/store", wantOK: true},
+		{name: "cmd_migrate_allows_host_vault", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/host/vault/offline", wantOK: true},
+		{name: "cmd_migrate_allows_host_sys", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/host/sys", wantOK: true},
+		{name: "cmd_migrate_allows_migrate", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/migrate/wizard", wantOK: true},
+		{name: "cmd_migrate_allows_legacyvault", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/migrate/legacyvault", wantOK: true},
+		{name: "cmd_migrate_allows_self_sub", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/cmd/xops-migrate/sub", wantOK: true},
+		// LayerCmdMigrate 禁止依赖
+		{name: "cmd_migrate_denies_engine", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/engine", wantOK: false},
+		{name: "cmd_migrate_denies_events", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/events", wantOK: false},
+		{name: "cmd_migrate_denies_entry", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/internal/entry/cli", wantOK: false},
+		{name: "cmd_migrate_denies_cmd_xops", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/cmd/xops", wantOK: false},
+		{name: "cmd_migrate_denies_tck", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/core/ports/tck", wantOK: false},
+		{name: "cmd_migrate_denies_tools", pkgPath: mod + "/cmd/xops-migrate", impPath: mod + "/tools/xopsvet", wantOK: false},
+		// LayerMigrate 允许与禁止
+		{name: "migrate_allows_domain", pkgPath: mod + "/internal/migrate/transform", impPath: mod + "/core/domain/secret", wantOK: true},
+		{name: "migrate_allows_ports", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/core/ports", wantOK: true},
+		{name: "migrate_allows_osfs", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/core/osfs", wantOK: true},
+		{name: "migrate_allows_conc", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/core/conc", wantOK: true},
+		{name: "migrate_allows_i18n", pkgPath: mod + "/internal/migrate/wizard", impPath: mod + "/internal/i18n", wantOK: true},
+		{name: "migrate_allows_host_vault", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/internal/host/vault", wantOK: true},
+		{name: "migrate_allows_sibling_migrate", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/internal/migrate/transform", wantOK: true},
+		{name: "migrate_allows_legacyvault", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/internal/migrate/legacyvault", wantOK: true},
+		{name: "migrate_denies_cmd_migrate", pkgPath: mod + "/internal/migrate/wizard", impPath: mod + "/cmd/xops-migrate", wantOK: false},
+		{name: "migrate_denies_engine", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/core/engine", wantOK: false},
+		{name: "migrate_denies_events", pkgPath: mod + "/internal/migrate/apply", impPath: mod + "/core/events", wantOK: false},
+		{name: "migrate_denies_entry", pkgPath: mod + "/internal/migrate/wizard", impPath: mod + "/internal/entry/cli", wantOK: false},
+		{name: "migrate_denies_cmd_xops", pkgPath: mod + "/internal/migrate/wizard", impPath: mod + "/cmd/xops", wantOK: false},
+		// LayerMigrateVault 允许与禁止
+		{name: "legacyvault_allows_domain", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/core/domain/secret", wantOK: true},
+		{name: "legacyvault_allows_ports", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/core/ports", wantOK: true},
+		{name: "legacyvault_allows_osfs", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/core/osfs", wantOK: true},
+		{name: "legacyvault_allows_conc", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/core/conc", wantOK: true},
+		{name: "legacyvault_allows_i18n", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/internal/i18n", wantOK: true},
+		{name: "legacyvault_allows_host_vault", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/internal/host/vault/wincred", wantOK: true},
+		{name: "legacyvault_allows_self_sub", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/internal/migrate/legacyvault/format", wantOK: true},
+		{name: "legacyvault_denies_migrate", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/internal/migrate/legacyschema", wantOK: false},
+		{name: "legacyvault_denies_cmd_migrate", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/cmd/xops-migrate", wantOK: false},
+		{name: "legacyvault_denies_engine", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/core/engine", wantOK: false},
+		{name: "legacyvault_denies_entry", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/internal/entry/cli", wantOK: false},
+		{name: "legacyvault_denies_cmd_xops", pkgPath: mod + "/internal/migrate/legacyvault", impPath: mod + "/cmd/xops", wantOK: false},
+		// 非迁移层一律禁导任意 LayerMigrate*
+		{name: "cmd_xops_denies_migrate", pkgPath: mod + "/cmd/xops", impPath: mod + "/internal/migrate/transform", wantOK: false},
+		{name: "cmd_xops_denies_legacyvault", pkgPath: mod + "/cmd/xops", impPath: mod + "/internal/migrate/legacyvault", wantOK: false},
+		{name: "cmd_xops_denies_cmd_migrate", pkgPath: mod + "/cmd/xops", impPath: mod + "/cmd/xops-migrate", wantOK: false},
+		{name: "entry_denies_migrate", pkgPath: mod + "/internal/entry/cli", impPath: mod + "/internal/migrate/transform", wantOK: false},
+		{name: "entry_denies_legacyvault", pkgPath: mod + "/internal/entry/cli", impPath: mod + "/internal/migrate/legacyvault", wantOK: false},
+		{name: "host_store_denies_migrate", pkgPath: mod + "/internal/host/store", impPath: mod + "/internal/migrate/legacyschema", wantOK: false},
+		{name: "host_vault_denies_legacyvault", pkgPath: mod + "/internal/host/vault/offline", impPath: mod + "/internal/migrate/legacyvault", wantOK: false},
+		{name: "host_sys_denies_migrate", pkgPath: mod + "/internal/host/sys", impPath: mod + "/internal/migrate", wantOK: false},
+		{name: "i18n_denies_migrate", pkgPath: mod + "/internal/i18n", impPath: mod + "/internal/migrate", wantOK: false},
+		{name: "core_engine_denies_migrate", pkgPath: mod + "/core/engine", impPath: mod + "/internal/migrate", wantOK: false},
+		{name: "core_domain_denies_legacyvault", pkgPath: mod + "/core/domain/secret", impPath: mod + "/internal/migrate/legacyvault", wantOK: false},
+		{name: "tools_denies_migrate", pkgPath: mod + "/tools/xopsvet", impPath: mod + "/internal/migrate", wantOK: false},
+		{name: "cmd_xops_test_denies_migrate", pkgPath: mod + "/cmd/xops", isTest: true, impPath: mod + "/internal/migrate/transform", wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			src := vetutil.ClassifyPackage(tc.pkgPath)
+			reason, ok := checkImportAllowed(src, tc.isTest, tc.impPath)
+			if ok != tc.wantOK {
+				t.Fatalf("checkImportAllowed(%s, test=%v, %s) = (%q, %v), want %v", tc.pkgPath, tc.isTest, tc.impPath, reason, ok, tc.wantOK)
+			}
+		})
 	}
 }

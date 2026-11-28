@@ -20,6 +20,9 @@ func TestSecretBox(t *testing.T) {
 		"github.com/wentf9/xops-cli/core/events",
 		"github.com/wentf9/xops-cli/core/domain/plan",
 		"github.com/wentf9/xops-cli/internal/host/vault",
+		"github.com/wentf9/xops-cli/internal/migrate/legacyvault",
+		"github.com/wentf9/xops-cli/internal/migrate/legacyvault_test",
+		"github.com/wentf9/xops-cli/internal/migrate/transform",
 		"github.com/wentf9/xops-cli/core/internal/usecase/credential",
 	)
 }

@@ -7,7 +7,7 @@ import (
 
 // checkNolintComments 按单个源码文件强制 RFC v2.3.3 §5 规定的行内 //nolint 禁令：
 // 仅 8 个特权包的生产源码文件允许 //nolint:；其余全部包及全仓所有测试文件
-// （含 8 个特权包的白盒 *_test.go、外置 *_test、cmd/xops、core/internal/sim）均 100% 禁止。
+// （含 8 个特权包的白盒 *_test.go、外置 *_test、cmd/xops、core/internal/sim 与全部迁移层 internal/migrate/** / cmd/xops-migrate）均 100% 禁止。
 func checkNolintComments(pass *analysis.Pass, pkgInfo vetutil.PkgInfo) {
 	for _, file := range pass.Files {
 		if vetutil.AllowNolintInFile(pass, file, pkgInfo) {

@@ -3,7 +3,7 @@
 // 本分析器在生产与测试文件中统一执行以下静态约束（仅跳过合成 .test 入口包）：
 //   - 禁止定义 func init()；
 //   - 禁止可变包级 var（仅豁免编译期零副作用接口断言、不可变哨兵错误含 i18n.Sentinel 与跨包只读重导出、
-//     cmd/xops 只读 //xops:buildvar 及 internal/i18n 六重门控只读 //go:embed embed.FS，
+//     cmd/xops 与 cmd/xops-migrate 只读 //xops:buildvar 及 internal/i18n 六重门控只读 //go:embed embed.FS，
 //     并覆盖 Go 1.27 new(expr) 与非结构体复合字面量 Key 纯度校验、全包级只读变量不可变保护）；
 //   - 禁止 core/internal/foundation/trace 之外使用 context.WithValue / ctx.Value，
 //     并基于 vetssa 封堵 Value(any) any 窄接口声明、擦除（含 ChangeType/TypeAssert）与 IsInvoke 调用；

@@ -14,14 +14,16 @@ import (
 
 const portsPkgPath = vetutil.ModulePrefix + "/core/ports"
 
-// 本文件实现 Phase 4 受控窄消费器模式钩子（B-4 / ST-7 / ST-10 / Phase2-Readiness）：
-//   1. P4-T1（core/internal/sshnet/dial）：仅放行唯一流向 ssh.KeyboardInteractive 的挑战闭包内，
-//      通过 box.Use 写入局部 answers []string 并在槽 0 返回（槽 1 error 禁染毒，闭包体全量复审）；
+// 本文件实现 Phase 4 及 ADR-018 M0-T2 受控窄消费器模式钩子（B-4 / ST-7 / ST-10 / Phase2-Readiness）：
+//   1. P4-T1 & M0-T2（core/internal/sshnet/dial）：
+//      - 仅放行唯一流向 ssh.KeyboardInteractive 的挑战闭包内，通过 box.Use 写入局部 answers []string 并在槽 0 返回；
+//      - 仅在非外置测试生产文件放行唯一流向 ssh.PasswordCallback 的回调闭包内，通过 box.Use 写入直属局部 string 变量并在槽 0 返回；
+//      两者均严禁槽 1 error 染毒，并对整个闭包体执行全量汇点复审；
 //   2. P4-T1（core/internal/sshnet/priv）：仅在 LayerCoreSSHNetPriv 内按严格正向白名单放行向已验证的 SSH
 //      会话/通道写入器（(*ssh.Session).StdinPipe、(ports.RemoteSession).StdinPipe、(*ssh.Client).OpenChannel、
 //      (ssh.Conn).OpenChannel、(ssh.NewChannel).Accept 及显式 ssh.Channel 形参）写入提权明文字节（拒绝通用
 //      io.Writer/io.WriteCloser 形参、自定义接口 StdinPipe、io.Pipe/*io.PipeWriter、结构体字段、全局变量与一切未授权外部写入器）；
-//   3. P4-T4（LayerHostVault 子包级精确门控，详见 sinks_narrow_vault.go）：
+//   3. P4-T4（LayerHostVault 子包级精确门控，详见 sinks_narrow_vault.go，零向迁移层扩张）：
 //      - vault/wincred（含 vault Phase 0 夹具）：Windows CREDENTIALW 本作用域局部结构体写入 + LazyProc.Call；
 //      - vault/keychain：macOS Security.framework purego.SyscallN（首参 fn 符号未染毒）；
 //      - vault/secretservice：DH AES-128-CBC（NewCBCEncrypter + CryptBlocks）及 plain 回退 dbusSecret.Value + CreateItem/SetSecret；
@@ -49,6 +51,32 @@ func (e *taintEngine) auditDialKIFunc(kiFn *ssa.Function, roots []ssa.Value) {
 	}
 	_, callerParams := vetssa.SeedScopeParams(kiFn, nil, nil, nil, kiScope)
 	e.runScopeAudit(vetssa.AuditKey{}, kiFn, tainted, callerParams, kiScope, 0, nil, kiFn)
+}
+
+// checkDialPasswordStore 放行 M0-T2 ssh.PasswordCallback 闭包内 box.Use 向局部 string 变量写入并登记 pwFn 根集合复审。
+func (ts *taintScope) checkDialPasswordStore(ins *ssa.Store) bool {
+	pwRoots, _, ok := vetssa.IsDialPasswordStore(ts.eng.pass, ts.eng.pkgInfo, ts.pwFn, ins)
+	if !ok {
+		return false
+	}
+	for _, r := range pwRoots {
+		if !slices.Contains(ts.eng.pwTaintedRoots[ts.pwFn], r) {
+			ts.eng.pwTaintedRoots[ts.pwFn] = append(ts.eng.pwTaintedRoots[ts.pwFn], r)
+		}
+	}
+	return true
+}
+
+// auditDialPasswordFunc 对登记了局部口令写入的 ssh.PasswordCallback 闭包执行全量汇点复审
+// （仅放行槽 0 string 返回，严查槽 1 error、日志/错误汇点、全局/外层逃逸、channel 与非同步闭包捕获）。
+func (e *taintEngine) auditDialPasswordFunc(pwFn *ssa.Function, roots []ssa.Value) {
+	pwScope := vetssa.ScopeRangeOfFunc(pwFn)
+	tainted := make(map[ssa.Value]vetssa.ScopeRange, len(roots))
+	for _, r := range roots {
+		tainted[r] = pwScope
+	}
+	_, callerParams := vetssa.SeedScopeParams(pwFn, nil, nil, nil, pwScope)
+	e.runScopeAudit(vetssa.AuditKey{}, pwFn, tainted, callerParams, pwScope, 0, nil, nil)
 }
 
 func (ts *taintScope) isAllowedNarrowConsumerCall(callInst ssa.CallInstruction, rc vetssa.ResolvedCall, inSc vetssa.ScopeRange) bool {

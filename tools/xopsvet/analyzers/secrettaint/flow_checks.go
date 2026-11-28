@@ -57,6 +57,12 @@ func (ts *taintScope) checkReturn(ins *ssa.Return) {
 		}
 		return
 	}
+	if ts.pwFn == ts.fn && vetssa.IsDialPasswordReturn(ts.eng.pass, ts.eng.pkgInfo, ts.fn, ins) {
+		if _, errT := ts.tainted[ins.Results[1]]; errT {
+			ts.report(ins, "secrettaint: 禁止通过 return 返回明文机密")
+		}
+		return
+	}
 	if _, ok := vetssa.CombinedScope(ts.tainted, ins.Results...); ok {
 		ts.report(ins, "secrettaint: 禁止通过 return 返回明文机密")
 	}
@@ -73,7 +79,7 @@ func (ts *taintScope) checkStore(ins *ssa.Store) {
 		}
 		return
 	}
-	if ts.checkDialKIAnswersStore(ins) {
+	if ts.checkDialKIAnswersStore(ins) || ts.checkDialPasswordStore(ins) {
 		return
 	}
 	if isNonByteContainerStore(ins.Addr) {

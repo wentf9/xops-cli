@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	cmdXopsPkgPath      = vetutil.ModulePrefix + "/cmd/xops"
-	coreDomainI18nPath  = vetutil.ModulePrefix + "/core/domain/i18n"
-	internalI18nPkgPath = vetutil.ModulePrefix + "/internal/i18n"
+	cmdXopsPkgPath        = vetutil.ModulePrefix + "/cmd/xops"
+	cmdXopsMigratePkgPath = vetutil.ModulePrefix + "/cmd/xops-migrate"
+	coreDomainI18nPath    = vetutil.ModulePrefix + "/core/domain/i18n"
+	internalI18nPkgPath   = vetutil.ModulePrefix + "/internal/i18n"
 )
 
 // collectSentinelVars 预收集本包中所有具备哨兵错误签名（Err*/err* 且类型为内置 error）的包级变量。
@@ -36,11 +37,11 @@ func collectSentinelVars(pass *analysis.Pass) map[*types.Var]bool {
 	return sentinels
 }
 
-// collectBuildVars 独立收集 cmd/xops package main 非测试文件中满足 6 重硬约束的 //xops:buildvar 变量。
+// collectBuildVars 独立收集 cmd/xops 与 cmd/xops-migrate package main 非测试文件中满足 6 重硬约束的 //xops:buildvar 变量。
 func collectBuildVars(pass *analysis.Pass, pkgInfo vetutil.PkgInfo) map[*types.Var]bool {
 	buildVars := make(map[*types.Var]bool)
 	if pass == nil || pass.TypesInfo == nil || pass.Pkg == nil ||
-		pkgInfo.IsExternalTest || pkgInfo.BasePath != cmdXopsPkgPath || pass.Pkg.Name() != "main" {
+		pkgInfo.IsExternalTest || !isBuildVarAllowedPkg(pkgInfo.BasePath) || pass.Pkg.Name() != "main" {
 		return buildVars
 	}
 	vetutil.ForEachPkgVarSpec(pass, true, func(gen *ast.GenDecl, vs *ast.ValueSpec) {
@@ -49,6 +50,10 @@ func collectBuildVars(pass *analysis.Pass, pkgInfo vetutil.PkgInfo) map[*types.V
 		}
 	})
 	return buildVars
+}
+
+func isBuildVarAllowedPkg(basePath string) bool {
+	return basePath == cmdXopsPkgPath || basePath == cmdXopsMigratePkgPath
 }
 
 func validBuildVar(info *types.Info, gen *ast.GenDecl, vs *ast.ValueSpec) *types.Var {
@@ -143,7 +148,7 @@ func checkPkgVarDecl(pass *analysis.Pass, gen *ast.GenDecl, sentinels, buildVars
 			isRecordedVarSpec(pass.TypesInfo, vs, embedVars) {
 			continue
 		}
-		pass.ReportRangef(vs, "noimplicit: 禁止声明可变包级 var（仅允许编译期接口断言 var _ I = (*T)(nil)、不可变哨兵错误、cmd/xops 只读 //xops:buildvar 及 internal/i18n 只读 //go:embed embed.FS）")
+		pass.ReportRangef(vs, "noimplicit: 禁止声明可变包级 var（仅允许编译期接口断言 var _ I = (*T)(nil)、不可变哨兵错误、cmd/xops 与 cmd/xops-migrate 只读 //xops:buildvar 及 internal/i18n 只读 //go:embed embed.FS）")
 	}
 }
 

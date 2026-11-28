@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetssa"
+	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetutil"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
@@ -442,5 +443,111 @@ func run(xs []string) {
 	})
 	if !ok || len(targets) != 1 || sc != bot {
 		t.Fatalf("ResolveDirectStdlibIterCallback with Bot = (len=%d, sc=%+v, ok=%v), want (1, %+v, true)", len(targets), sc, ok, bot)
+	}
+}
+
+func findInnermostStringStore(fn *ssa.Function) *ssa.Store {
+	var found *ssa.Store
+	var walk func(*ssa.Function)
+	walk = func(cur *ssa.Function) {
+		for _, anon := range cur.AnonFuncs {
+			walk(anon)
+		}
+		if found != nil {
+			return
+		}
+		vetssa.ForEachInst(cur, func(inst ssa.Instruction) {
+			if st, ok := inst.(*ssa.Store); ok && vetssa.IsExactBasicString(st.Val.Type()) {
+				found = st
+			}
+		})
+	}
+	walk(fn)
+	return found
+}
+
+func TestDialPasswordCallbackSignatureAndStoreOwnership(t *testing.T) {
+	errType := types.Universe.Lookup("error").Type()
+	strType := types.Typ[types.String]
+	pkg := types.NewPackage("example.com/pw", "pw")
+	customStr := types.NewNamed(types.NewTypeName(token.NoPos, pkg, "CustomStr", nil), strType, nil)
+
+	goodSig := types.NewSignatureType(nil, nil, nil, nil, types.NewTuple(
+		types.NewVar(token.NoPos, nil, "", strType),
+		types.NewVar(token.NoPos, nil, "", errType),
+	), false)
+	if !vetssa.HasPasswordCallbackSignature(goodSig) {
+		t.Fatal("expected func() (string, error) to match HasPasswordCallbackSignature")
+	}
+	badParamSig := types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewVar(token.NoPos, nil, "p", strType)), goodSig.Results(), false)
+	if vetssa.HasPasswordCallbackSignature(badParamSig) {
+		t.Fatal("expected non-zero-param signature to be rejected")
+	}
+	badCustomSig := types.NewSignatureType(nil, nil, nil, nil, types.NewTuple(
+		types.NewVar(token.NoPos, nil, "", customStr),
+		types.NewVar(token.NoPos, nil, "", errType),
+	), false)
+	if vetssa.HasPasswordCallbackSignature(badCustomSig) {
+		t.Fatal("expected custom named string return to be rejected")
+	}
+
+	const src = `package sample
+
+var escapedStrPtr *string
+func run(fn func()) { fn() }
+func sinkPtr(p *string) { escapedStrPtr = p }
+
+func okLocalPW() (string, error) {
+	var pw string
+	run(func() {
+		run(func() {
+			pw = "secret"
+		})
+	})
+	return pw, nil
+}
+
+func badEscapedPWPtr() (string, error) {
+	var pw string
+	sinkPtr(&pw)
+	run(func() {
+		pw = "secret"
+	})
+	return pw, nil
+}
+
+func badMiddleClosurePW() (string, error) {
+	run(func() {
+		var leaked string
+		run(func() {
+			leaked = "secret"
+		})
+		_ = leaked
+	})
+	return "", nil
+}
+`
+	ssaPkg := buildTestSSAPkg(t, src)
+	dialInfo := vetutil.ClassifyPackage(vetssa.DialPkgPath)
+	for _, tc := range []struct {
+		name   string
+		wantOK bool
+	}{
+		{"okLocalPW", true},
+		{"badEscapedPWPtr", false},
+		{"badMiddleClosurePW", false},
+	} {
+		fn := ssaPkg.Func(tc.name)
+		if fn == nil {
+			t.Fatalf("missing func %s", tc.name)
+		}
+		st := findInnermostStringStore(fn)
+		if st == nil {
+			t.Fatalf("%s: missing string store", tc.name)
+		}
+		roots, _, ok := vetssa.IsDialPasswordStore(nil, dialInfo, fn, st)
+		if ok != tc.wantOK || (tc.wantOK && len(roots) != 1) {
+			t.Errorf("%s: IsDialPasswordStore=(roots=%d, ok=%v), want ok=%v", tc.name, len(roots), ok, tc.wantOK)
+		}
 	}
 }
