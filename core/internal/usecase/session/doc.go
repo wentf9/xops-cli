@@ -14,32 +14,24 @@
 package session
 
 import (
-	"strings"
-
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 )
 
-const (
-	defaultTTYTerm            = "xterm-256color"
-	defaultTTYCols     uint16 = 80
-	defaultTTYRows     uint16 = 24
-	outputChunkMaxSize        = 32 * 1024
-)
-
-// 本包导出的规范化哨兵错误，供 core/engine 与上层测试以 errors.Is 精确区分故障类别。
+// 本包导出的规范化哨兵错误（只读重导出自内部叶包 sessplan），供 core/engine 与上层测试以 errors.Is 精确区分故障类别。
 var (
-	ErrNilContext             = domi18n.Sentinel(domi18n.KeyUCSessNilContext)
-	ErrInvalidConfig          = domi18n.Sentinel(domi18n.KeyUCSessInvalidConfig)
-	ErrServiceNotInitialized  = domi18n.Sentinel(domi18n.KeyUCSessNotInitialized)
-	ErrInvalidRequest         = domi18n.Sentinel(domi18n.KeyUCSessInvalidRequest)
-	ErrInvalidRequestTTY      = domi18n.Sentinel(domi18n.KeyUCSessInvalidReqTTY)
-	ErrPortUnavailable        = domi18n.Sentinel(domi18n.KeyUCSessPortUnavailable)
-	ErrInvalidProbeResult     = domi18n.Sentinel(domi18n.KeyUCSessInvalidProbe)
-	ErrEscalationScopeChanged = domi18n.Sentinel(domi18n.KeyUCSessEscScopeChanged)
-	ErrPTYClosed              = domi18n.Sentinel(domi18n.KeyUCSessPTYClosed)
-	ErrControlMasterDisabled  = domi18n.Sentinel(domi18n.KeyUCSessMuxDisabled)
-	ErrMuxMasterUnavailable   = domi18n.Sentinel(domi18n.KeyUCSessMuxUnavailable)
-	ErrMuxPersistExpired      = domi18n.Sentinel(domi18n.KeyUCSessMuxPersistExp)
+	ErrNilContext             = sessplan.ErrNilContext
+	ErrInvalidConfig          = sessplan.ErrInvalidConfig
+	ErrServiceNotInitialized  = sessplan.ErrServiceNotInitialized
+	ErrInvalidRequest         = sessplan.ErrInvalidRequest
+	ErrInvalidRequestTTY      = sessplan.ErrInvalidRequestTTY
+	ErrPortUnavailable        = sessplan.ErrPortUnavailable
+	ErrInvalidProbeResult     = sessplan.ErrInvalidProbeResult
+	ErrEscalationScopeChanged = sessplan.ErrEscalationScopeChanged
+	ErrPTYClosed              = sessplan.ErrPTYClosed
+	ErrControlMasterDisabled  = sessplan.ErrControlMasterDisabled
+	ErrMuxMasterUnavailable   = sessplan.ErrMuxMasterUnavailable
+	ErrMuxPersistExpired      = sessplan.ErrMuxPersistExpired
 )
 
 // RequestTTYMode 标识 SSH 伪终端分配策略（对应 OpenSSH RequestTTY auto/yes/no/force 与 -t/-tt/-T）；
@@ -59,29 +51,14 @@ const (
 
 // ParseRequestTTYMode 严格解析 RequestTTY 文本（auto/yes/no/force）。
 func ParseRequestTTYMode(raw string) (RequestTTYMode, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "auto":
-		return RequestTTYAuto, nil
-	case "yes", "true":
-		return RequestTTYYes, nil
-	case "no", "false":
-		return RequestTTYNo, nil
-	case "force":
-		return RequestTTYForce, nil
-	}
-	return RequestTTYUnset, domi18n.EF(ErrInvalidRequestTTY, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
+	m, err := sessplan.ParseTTYMode(raw)
+	return RequestTTYMode(m), err
 }
 
 // IsValid / IsZero / String / TextAppender / TextMarshaler / TextUnmarshaler 实现 RequestTTYMode 值语义。
-func (m RequestTTYMode) IsValid() bool { return m >= RequestTTYAuto && m <= RequestTTYForce }
-func (m RequestTTYMode) IsZero() bool  { return m == RequestTTYUnset }
-func (m RequestTTYMode) String() string {
-	names := [...]string{"unset", "auto", "yes", "no", "force"}
-	if int(m) < len(names) {
-		return names[m]
-	}
-	return "unset"
-}
+func (m RequestTTYMode) IsValid() bool  { return m >= RequestTTYAuto && m <= RequestTTYForce }
+func (m RequestTTYMode) IsZero() bool   { return m == RequestTTYUnset }
+func (m RequestTTYMode) String() string { return sessplan.TTYModeString(sessplan.TTYMode(m)) }
 func (m RequestTTYMode) AppendText(b []byte) ([]byte, error) {
 	if !m.IsValid() {
 		return nil, domi18n.EF(ErrInvalidRequestTTY, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "RequestTTYMode"), domi18n.Uint64("value", uint64(m)))

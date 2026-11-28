@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json/jsontext"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -14,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
 )
 
@@ -52,11 +52,11 @@ func (r *Registry) callGUI(ctx context.Context, rawArgs jsontext.Value) (protoco
 	if r.observability == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ObservabilityService"))
 	}
-	args, err := decodeToolArgs[guiArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[guiArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	risk, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	risk, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -70,35 +70,6 @@ func (r *Registry) callGUI(ctx context.Context, rawArgs jsontext.Value) (protoco
 	default:
 		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyMCPUnknownToolAction, domi18n.Str("tool", protocol.ToolNameGUI), domi18n.BoundStr("action", args.Action))
 	}
-}
-
-func (r *Registry) resolveGUIArtifact(artifactFile string) (algebraic.Option[ucobs.GUIArtifactDest], error) {
-	if strings.TrimSpace(artifactFile) == "" {
-		return algebraic.None[ucobs.GUIArtifactDest](), nil
-	}
-	rootDir, okRoot := r.artifactRoot.Get()
-	if !okRoot {
-		rootDir, okRoot = r.transferRoot.Get()
-	}
-	if !okRoot || !rootDir.IsValid() {
-		return algebraic.None[ucobs.GUIArtifactDest](), domi18n.EF(ucobs.ErrScopedFSUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ArtifactRoot/TransferRoot"))
-	}
-	dest, err := pathalg.ParseLocalRootedDest(artifactFile)
-	if err != nil {
-		return algebraic.None[ucobs.GUIArtifactDest](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "artifact_file"))
-	}
-	return algebraic.Some(ucobs.GUIArtifactDest{RootDir: rootDir, File: dest}), nil
-}
-
-func parseOptionalScrollDir(raw string) (ucobs.ScrollDirection, error) {
-	if raw == "" {
-		return ucobs.ScrollDirectionInvalid, nil
-	}
-	dir, err := ucobs.ParseScrollDirection(raw)
-	if err != nil {
-		return ucobs.ScrollDirectionInvalid, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "direction"))
-	}
-	return dir, nil
 }
 
 func (r *Registry) guiExec(
@@ -115,11 +86,11 @@ func (r *Registry) guiExec(
 	if err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "gui_action"))
 	}
-	scrollDir, err := parseOptionalScrollDir(args.Direction)
+	scrollDir, err := toolutil.ParseOptionalScrollDir(args.Direction)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	artOpt, err := r.resolveGUIArtifact(args.ArtifactFile)
+	artOpt, err := toolutil.ResolveGUIArtifact(args.ArtifactFile, r.artifactRoot, r.transferRoot)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -156,7 +127,7 @@ func (r *Registry) guiExec(
 	}
 	return protocol.NewToolSuccessResult(struct {
 		Action     ucobs.GUIActionKind                         `json:"gui_action"`
-		Outcome    outcomeJSON                                 `json:"outcome"`
+		Outcome    toolutil.OutcomeJSON                        `json:"outcome"`
 		Stdout     string                                      `json:"stdout,omitzero"`
 		Stderr     string                                      `json:"stderr,omitzero"`
 		Duration   algebraic.Duration                          `json:"duration"`
@@ -164,7 +135,7 @@ func (r *Registry) guiExec(
 		Screenshot algebraic.Option[ucobs.ProcessedScreenshot] `json:"screenshot,omitzero"`
 	}{
 		Action:     res.Action(),
-		Outcome:    outcomeJSON{outcome: res.Outcome()},
+		Outcome:    toolutil.OutcomeJSON{Outcome: res.Outcome()},
 		Stdout:     res.Stdout(),
 		Stderr:     res.Stderr(),
 		Duration:   res.Duration(),
@@ -205,7 +176,7 @@ func (r *Registry) guiOpenSession(
 		return protocol.CallToolResult{}, err
 	}
 	r.mu.Lock()
-	tok := storeHandleMap(r.guiHandles, r.maxHandles, info.Handle())
+	tok := toolutil.StoreHandleMap(r.guiHandles, r.maxHandles, info.Handle())
 	r.mu.Unlock()
 	return protocol.NewToolSuccessResult(struct {
 		Handle       plan.ManagedHandle[plan.KindTunnel] `json:"handle"`
@@ -218,7 +189,7 @@ func (r *Registry) guiOpenSession(
 }
 
 func (r *Registry) guiManageSession(ctx context.Context, args guiArgs) (protocol.CallToolResult, error) {
-	h, err := resolveHandleArg(&r.mu, r.guiHandles, args.Handle, args.HandleToken)
+	h, err := toolutil.ResolveHandleArg(&r.mu, r.guiHandles, args.Handle, args.HandleToken, ErrHandleNotFound)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}

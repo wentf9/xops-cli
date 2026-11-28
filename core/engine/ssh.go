@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
@@ -65,7 +66,7 @@ func (e *Engine) Exec(ctx context.Context, req ExecRequest) (execution.Execution
 		return out, err
 	}
 	defer cleanup()
-	cmdPlan, err := compileExecCommandPlan(req.CommandPlan, req.Command, req.CommandArgs, req.CommandTimeout)
+	cmdPlan, err := engineutil.CompileExecCommandPlan(req.CommandPlan, req.Command, req.CommandArgs, req.CommandTimeout)
 	if err != nil {
 		return notStartedOutcome(execution.StartPhaseValidate, "invalid_command", err), err
 	}
@@ -132,36 +133,6 @@ func (e *Engine) resolveTargetForSession(ctx context.Context, preResolved Resolv
 	}
 	return e.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: targetSpec, CLIOptions: cliOpts, ExplicitOrigin: explicitOrigin, ExplicitAuth: explicitAuth})
 }
-func compileExecCommandPlan(planOpt algebraic.Option[execution.CommandPlan], rawCmd string, args []string, timeout algebraic.Option[algebraic.Duration]) (execution.CommandPlan, error) {
-	zeroCP, sources := zeroVal[execution.CommandPlan](), 0
-	for _, ok := range [3]bool{planOpt.IsSome(), rawCmd != "", len(args) > 0} {
-		if ok {
-			sources++
-		}
-	}
-	if sources != 1 {
-		return zeroCP, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "CommandPlan, Command, CommandArgs"))
-	}
-	if cp, ok := planOpt.Get(); ok {
-		if !cp.IsValid() {
-			return zeroCP, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CommandPlan"))
-		}
-		return cp, nil
-	}
-	if len(args) > 0 {
-		rawCmd = strings.Join(args, " ")
-	}
-	cp, err := execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: execution.DefaultServerLaunchProfile(), Command: rawCmd, Timeout: timeout})
-	if err != nil {
-		return zeroCP, domi18n.WrapSentinel(ErrInvalidRequest, err)
-	}
-	return cp, nil
-}
 func notStartedOutcome(phase execution.StartPhase, code string, err error) execution.ExecutionOutcome {
-	msg := ""
-	if err != nil {
-		msg = err.Error()
-	}
-	out, _ := execution.NewOutcomeNotStarted(phase, code, msg)
-	return out
+	return engineutil.NotStartedOutcome(phase, code, err)
 }

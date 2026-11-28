@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -39,18 +40,18 @@ func (r *Registry) callTerminalSession(ctx context.Context, rawArgs jsontext.Val
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	args, err := decodeToolArgs[terminalSessionArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[terminalSessionArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	risk, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	risk, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	if args.Action == "open" {
 		return r.ptyOpen(ctx, args, risk, approval)
 	}
-	h, err := resolveHandleArg(&r.mu, r.ptyHandles, args.Handle, args.HandleToken)
+	h, err := toolutil.ResolveHandleArg(&r.mu, r.ptyHandles, args.Handle, args.HandleToken, ErrHandleNotFound)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -121,7 +122,7 @@ func (r *Registry) ptyOpen(
 		return protocol.CallToolResult{}, err
 	}
 	r.mu.Lock()
-	tok := storeHandleMap(r.ptyHandles, r.maxHandles, h)
+	tok := toolutil.StoreHandleMap(r.ptyHandles, r.maxHandles, h)
 	r.mu.Unlock()
 	return protocol.NewToolSuccessResult(struct {
 		Handle      plan.ManagedHandle[plan.KindPTY] `json:"handle"`
@@ -158,7 +159,7 @@ func (r *Registry) ptyRead(ctx context.Context, h plan.ManagedHandle[plan.KindPT
 }
 
 func (r *Registry) ptyWrite(ctx context.Context, h plan.ManagedHandle[plan.KindPTY], args terminalSessionArgs) (protocol.CallToolResult, error) {
-	payload, err := decodeTextOrBase64(args.Data, args.DataB64)
+	payload, err := toolutil.DecodeTextOrBase64(args.Data, args.DataB64)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}

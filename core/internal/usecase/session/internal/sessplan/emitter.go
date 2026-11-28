@@ -1,4 +1,4 @@
-package session
+package sessplan
 
 import (
 	"context"
@@ -21,9 +21,16 @@ import (
 // 脱离已取消的父 ctx 确保终态事件不被静默丢弃，同时有界防止无人读取的满缓冲阻塞停机。
 const terminalEventEmitTimeout = 50 * time.Millisecond
 
-// operationEmitter 封装单次受权会话向可选 OperationStream 发射强类型事件的全部状态；
+// CloseStream 在流非空时关闭 OperationStream 以保证确定性 EOF。
+func CloseStream(stream *events.OperationStream) {
+	if stream != nil {
+		stream.Close()
+	}
+}
+
+// OperationEmitter 封装单次受权会话向可选 OperationStream 发射强类型事件的全部状态；
 // 当 stream 为 nil 时全部方法静默空转，绝不阻断核心执行路径。
-type operationEmitter struct {
+type OperationEmitter struct {
 	stream                    *events.OperationStream
 	clock                     ports.Clock
 	traceID                   security.TraceID
@@ -33,7 +40,8 @@ type operationEmitter struct {
 	seq, stdoutSeq, stderrSeq atomic.Uint64
 }
 
-func newOperationEmitterFor(stream *events.OperationStream, clock ports.Clock, traceID security.TraceID, opID security.OperationID, nodeLabel string, capKind security.CapabilityKind) *operationEmitter {
+// NewOperationEmitterFor 在提供非 nil OperationStream 时创建对应会话事件发射器。
+func NewOperationEmitterFor(stream *events.OperationStream, clock ports.Clock, traceID security.TraceID, opID security.OperationID, nodeLabel string, capKind security.CapabilityKind) *OperationEmitter {
 	if stream == nil {
 		return nil
 	}
@@ -44,51 +52,59 @@ func newOperationEmitterFor(stream *events.OperationStream, clock ports.Clock, t
 	if !capKind.IsValid() {
 		capKind = security.CapabilityExecute
 	}
-	return &operationEmitter{stream: stream, clock: clock, traceID: traceID, opID: opID, nodeID: nodeOpt, capability: capKind}
+	return &OperationEmitter{stream: stream, clock: clock, traceID: traceID, opID: opID, nodeID: nodeOpt, capability: capKind}
 }
 
-func (e *operationEmitter) active() bool { return e != nil && e.stream != nil && !e.stream.IsClosed() }
-func (e *operationEmitter) nextMeta() (events.EventMeta, error) {
-	if !e.active() {
-		return zeroVal[events.EventMeta](), ports.ErrClosed
+// Active 返回发射器是否绑定了尚未关闭的 OperationStream。
+func (e *OperationEmitter) Active() bool { return e != nil && e.stream != nil && !e.stream.IsClosed() }
+
+func (e *OperationEmitter) nextMeta() (events.EventMeta, error) {
+	if !e.Active() {
+		return ZeroVal[events.EventMeta](), ports.ErrClosed
 	}
 	return events.NewEventMeta(events.EventMetaSpec{
 		TraceID: e.traceID, OperationID: algebraic.Some(e.opID),
 		OccurredAt: e.clock.Now().UTC().Round(0), Seq: e.seq.Add(1), NodeID: e.nodeID,
 	})
 }
-func (e *operationEmitter) emitStarted(ctx context.Context, action string, planDigest plan.PlanDigest, summary string) {
+
+// EmitStarted 发射操作启动事件。
+func (e *OperationEmitter) EmitStarted(ctx context.Context, action string, planDigest plan.PlanDigest, summary string) {
 	if meta, err := e.nextMeta(); err == nil {
 		if ev, err := events.NewOperationStartedEvent(events.OperationStartedSpec{Meta: meta, Capability: e.capability, Tool: "ssh", Action: action, PlanDigest: algebraic.Some(planDigest), Summary: summary}); err == nil {
 			_ = e.stream.Emit(ctx, ev)
 		}
 	}
 }
-func (e *operationEmitter) emitOutputChunk(ctx context.Context, kind events.OutputStreamKind, data []byte) {
-	if len(data) == 0 || !e.active() {
+
+// EmitOutputChunk 按上限切分并流式发射 stdout/stderr 输出块事件。
+func (e *OperationEmitter) EmitOutputChunk(ctx context.Context, kind events.OutputStreamKind, data []byte) {
+	if len(data) == 0 || !e.Active() {
 		return
 	}
 	counter := &e.stdoutSeq
 	if kind == events.OutputStreamStderr {
 		counter = &e.stderrSeq
 	}
-	for off := 0; off < len(data); off += outputChunkMaxSize {
+	for off := 0; off < len(data); off += OutputChunkMaxSize {
 		meta, err := e.nextMeta()
 		if err != nil {
 			return
 		}
-		ev, err := events.NewOutputChunkEvent(events.OutputChunkSpec{Meta: meta, Stream: kind, ChunkIndex: counter.Add(1) - 1, Data: data[off:min(off+outputChunkMaxSize, len(data))]})
+		ev, err := events.NewOutputChunkEvent(events.OutputChunkSpec{Meta: meta, Stream: kind, ChunkIndex: counter.Add(1) - 1, Data: data[off:min(off+OutputChunkMaxSize, len(data))]})
 		if err != nil || e.stream.Emit(ctx, ev) != nil {
 			return
 		}
 	}
 }
-func (e *operationEmitter) emitCompleted(ctx context.Context, startedAt time.Time, outcome execution.ExecutionOutcome, finalErr error) {
+
+// EmitCompleted 在脱离父取消信号的有界宽限内发射操作终态完成事件。
+func (e *OperationEmitter) EmitCompleted(ctx context.Context, startedAt time.Time, outcome execution.ExecutionOutcome, finalErr error) {
 	meta, err := e.nextMeta()
 	if err != nil {
 		return
 	}
-	outOpt, succeeded, code, msg := classifyCompletedEventFields(outcome, finalErr)
+	outOpt, succeeded, code, msg := ClassifyCompletedEventFields(outcome, finalErr)
 	if ev, err := events.NewOperationCompletedEvent(events.OperationCompletedSpec{Meta: meta, Capability: e.capability, Duration: algebraic.FromStdDuration(max(e.clock.Since(startedAt), 0)), Outcome: outOpt, Succeeded: succeeded, Code: code, Message: msg}); err == nil {
 		emitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalEventEmitTimeout)
 		defer cancel()
@@ -96,10 +112,10 @@ func (e *operationEmitter) emitCompleted(ctx context.Context, startedAt time.Tim
 	}
 }
 
-// classifyCompletedEventFields 穷尽投影 (ExecutionOutcome, finalErr) 至 OperationCompletedEvent 字段，
+// ClassifyCompletedEventFields 穷尽投影 (ExecutionOutcome, finalErr) 至 OperationCompletedEvent 字段，
 // 严格维持与 events.completedOutcomeConsistent 的跨字段不变量：
 // 若远端命令返回退出码 0 但门控终态审计/熔断报错（finalErr != nil），必须发射 Succeeded=false 且 Outcome=None。
-func classifyCompletedEventFields(outcome execution.ExecutionOutcome, finalErr error) (algebraic.Option[execution.ExecutionOutcome], bool, string, string) {
+func ClassifyCompletedEventFields(outcome execution.ExecutionOutcome, finalErr error) (algebraic.Option[execution.ExecutionOutcome], bool, string, string) {
 	if outcome != nil && outcome.IsValid() {
 		switch v := outcome.(type) {
 		case *execution.OutcomeCompleted:
@@ -133,6 +149,7 @@ func classifyFinalErrorCode(err error) string {
 	}
 	return "session_error"
 }
+
 func sanitizeEventCode(raw, fallback string) string {
 	if raw == "" || len(raw) > 64 {
 		return fallback
@@ -148,16 +165,18 @@ func sanitizeEventCode(raw, fallback string) string {
 type chunkTeeWriter struct {
 	ctx     context.Context
 	dst     io.Writer
-	emitter *operationEmitter
+	emitter *OperationEmitter
 	kind    events.OutputStreamKind
 }
 
-func wrapOutputWriter(ctx context.Context, dst io.Writer, emitter *operationEmitter, kind events.OutputStreamKind) io.Writer {
-	if !emitter.active() {
+// WrapOutputWriter 在发射器活跃时为底层 io.Writer 挂载分块事件旁路写入器。
+func WrapOutputWriter(ctx context.Context, dst io.Writer, emitter *OperationEmitter, kind events.OutputStreamKind) io.Writer {
+	if !emitter.Active() {
 		return dst
 	}
 	return &chunkTeeWriter{ctx: ctx, dst: dst, emitter: emitter, kind: kind}
 }
+
 func (w *chunkTeeWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -167,7 +186,7 @@ func (w *chunkTeeWriter) Write(p []byte) (int, error) {
 		n, writeErr = w.dst.Write(p)
 	}
 	if n > 0 {
-		w.emitter.emitOutputChunk(w.ctx, w.kind, p[:n])
+		w.emitter.EmitOutputChunk(w.ctx, w.kind, p[:n])
 	}
 	return n, writeErr
 }

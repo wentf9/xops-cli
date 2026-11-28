@@ -2,25 +2,15 @@ package engine
 
 import (
 	"errors"
-	"io"
-	"io/fs"
 	"slices"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/execution"
-	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/plan"
-	"github.com/wentf9/xops-cli/core/domain/playbook"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/mcpruntime"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
@@ -156,77 +146,73 @@ type (
 	GUIExecResult              = ucobs.GUIExecResult
 	GUISessionInfo             = ucobs.GUISessionInfo
 	GUISessionStatus           = ucobs.GUISessionStatus
-	TransferRecSummary         = mcpruntime.TransferRecoverySummary
-	MCPStartupReport           = mcpruntime.StartupReport
 )
 
 // 公开端口与用例枚举常量别名（零 core/ports 与 core/internal 导入即可穷尽 switch）。
 const (
-	VaultStateInvalid       = ports.VaultStateInvalid
-	VaultStateUninitialized = ports.VaultStateUninitialized
-	VaultStateLocked        = ports.VaultStateLocked
-	VaultStateUnlocked      = ports.VaultStateUnlocked
-	PrivilegeMethodInvalid  = ports.PrivilegeMethodInvalid
-	PrivilegeMethodSudo     = ports.PrivilegeMethodSudo
-	PrivilegeMethodSu       = ports.PrivilegeMethodSu
-	PrivilegeMethodDoas     = ports.PrivilegeMethodDoas
-	ForwardDirectionInvalid = ports.ForwardDirectionInvalid
-	ForwardLocal            = ports.ForwardLocal
-	ForwardRemote           = ports.ForwardRemote
-	ForwardDynamic          = ports.ForwardDynamic
-	ForwardTUN              = ports.ForwardTUN
-	ForwardEndpointInvalid  = ports.ForwardEndpointInvalid
-	ForwardEndpointTCP      = ports.ForwardEndpointTCP
-	ForwardEndpointUnix     = ports.ForwardEndpointUnix
-	TUNModeInvalid          = ports.TUNModeInvalid
-	TUNModePointToPoint     = ports.TUNModePointToPoint
-	TUNModeEthernet         = ports.TUNModeEthernet
-	TUNUnitAny              = ports.TUNUnitAny
-	MuxActionInvalid        = ports.MuxActionInvalid
-	MuxActionCheck          = ports.MuxActionCheck
-	MuxActionForward        = ports.MuxActionForward
-	MuxActionCancel         = ports.MuxActionCancel
-	MuxActionExit           = ports.MuxActionExit
-	MuxActionStop           = ports.MuxActionStop
-	MuxActionProxy          = ports.MuxActionProxy
-	RemoteFileTypeInvalid   = ports.RemoteFileTypeInvalid
-	RemoteFileRegular       = ports.RemoteFileRegular
-	RemoteFileDir           = ports.RemoteFileDir
-	RemoteFileSymlink       = ports.RemoteFileSymlink
-	RemoteFileOther         = ports.RemoteFileOther
-	DoctorSeverityInvalid   = uccred.DoctorSeverityInvalid
-	DoctorSeverityInfo      = uccred.DoctorSeverityInfo
-	DoctorSeverityWarn      = uccred.DoctorSeverityWarn
-	DoctorSeverityError     = uccred.DoctorSeverityError
-
+	VaultStateInvalid         = ports.VaultStateInvalid
+	VaultStateUninitialized   = ports.VaultStateUninitialized
+	VaultStateLocked          = ports.VaultStateLocked
+	VaultStateUnlocked        = ports.VaultStateUnlocked
+	PrivilegeMethodInvalid    = ports.PrivilegeMethodInvalid
+	PrivilegeMethodSudo       = ports.PrivilegeMethodSudo
+	PrivilegeMethodSu         = ports.PrivilegeMethodSu
+	PrivilegeMethodDoas       = ports.PrivilegeMethodDoas
+	ForwardDirectionInvalid   = ports.ForwardDirectionInvalid
+	ForwardLocal              = ports.ForwardLocal
+	ForwardRemote             = ports.ForwardRemote
+	ForwardDynamic            = ports.ForwardDynamic
+	ForwardTUN                = ports.ForwardTUN
+	ForwardEndpointInvalid    = ports.ForwardEndpointInvalid
+	ForwardEndpointTCP        = ports.ForwardEndpointTCP
+	ForwardEndpointUnix       = ports.ForwardEndpointUnix
+	TUNModeInvalid            = ports.TUNModeInvalid
+	TUNModePointToPoint       = ports.TUNModePointToPoint
+	TUNModeEthernet           = ports.TUNModeEthernet
+	TUNUnitAny                = ports.TUNUnitAny
+	MuxActionInvalid          = ports.MuxActionInvalid
+	MuxActionCheck            = ports.MuxActionCheck
+	MuxActionForward          = ports.MuxActionForward
+	MuxActionCancel           = ports.MuxActionCancel
+	MuxActionExit             = ports.MuxActionExit
+	MuxActionStop             = ports.MuxActionStop
+	MuxActionProxy            = ports.MuxActionProxy
+	RemoteFileTypeInvalid     = ports.RemoteFileTypeInvalid
+	RemoteFileRegular         = ports.RemoteFileRegular
+	RemoteFileDir             = ports.RemoteFileDir
+	RemoteFileSymlink         = ports.RemoteFileSymlink
+	RemoteFileOther           = ports.RemoteFileOther
+	DoctorSeverityInvalid     = uccred.DoctorSeverityInvalid
+	DoctorSeverityInfo        = uccred.DoctorSeverityInfo
+	DoctorSeverityWarn        = uccred.DoctorSeverityWarn
+	DoctorSeverityError       = uccred.DoctorSeverityError
 	LocalUploadSourceInvalid  = uctrans.LocalUploadSourceInvalid
 	LocalUploadSourceOperator = uctrans.LocalUploadSourceOperator
 	LocalUploadSourceScoped   = uctrans.LocalUploadSourceScoped
-
-	LogTargetInvalid       = ucobs.LogTargetInvalid
-	LogTargetFile          = ucobs.LogTargetFile
-	LogTargetDocker        = ucobs.LogTargetDocker
-	ProcessSortInvalid     = ucobs.ProcessSortInvalid
-	ProcessSortCPU         = ucobs.ProcessSortCPU
-	ProcessSortMem         = ucobs.ProcessSortMem
-	GUIActionInvalid       = ucobs.GUIActionInvalid
-	GUIActionScreenshot    = ucobs.GUIActionScreenshot
-	GUIActionClick         = ucobs.GUIActionClick
-	GUIActionDoubleClick   = ucobs.GUIActionDoubleClick
-	GUIActionRightClick    = ucobs.GUIActionRightClick
-	GUIActionMove          = ucobs.GUIActionMove
-	GUIActionDrag          = ucobs.GUIActionDrag
-	GUIActionScroll        = ucobs.GUIActionScroll
-	GUIActionType          = ucobs.GUIActionType
-	GUIActionKey           = ucobs.GUIActionKey
-	ScrollDirectionInvalid = ucobs.ScrollDirectionInvalid
-	ScrollUp               = ucobs.ScrollUp
-	ScrollDown             = ucobs.ScrollDown
-	ScrollLeft             = ucobs.ScrollLeft
-	ScrollRight            = ucobs.ScrollRight
-	GUISessionInvalid      = ucobs.GUISessionInvalid
-	GUISessionX11          = ucobs.GUISessionX11
-	GUISessionVNC          = ucobs.GUISessionVNC
+	LogTargetInvalid          = ucobs.LogTargetInvalid
+	LogTargetFile             = ucobs.LogTargetFile
+	LogTargetDocker           = ucobs.LogTargetDocker
+	ProcessSortInvalid        = ucobs.ProcessSortInvalid
+	ProcessSortCPU            = ucobs.ProcessSortCPU
+	ProcessSortMem            = ucobs.ProcessSortMem
+	GUIActionInvalid          = ucobs.GUIActionInvalid
+	GUIActionScreenshot       = ucobs.GUIActionScreenshot
+	GUIActionClick            = ucobs.GUIActionClick
+	GUIActionDoubleClick      = ucobs.GUIActionDoubleClick
+	GUIActionRightClick       = ucobs.GUIActionRightClick
+	GUIActionMove             = ucobs.GUIActionMove
+	GUIActionDrag             = ucobs.GUIActionDrag
+	GUIActionScroll           = ucobs.GUIActionScroll
+	GUIActionType             = ucobs.GUIActionType
+	GUIActionKey              = ucobs.GUIActionKey
+	ScrollDirectionInvalid    = ucobs.ScrollDirectionInvalid
+	ScrollUp                  = ucobs.ScrollUp
+	ScrollDown                = ucobs.ScrollDown
+	ScrollLeft                = ucobs.ScrollLeft
+	ScrollRight               = ucobs.ScrollRight
+	GUISessionInvalid         = ucobs.GUISessionInvalid
+	GUISessionX11             = ucobs.GUISessionX11
+	GUISessionVNC             = ucobs.GUISessionVNC
 )
 
 // 不透明值类型公开构造器与解析器薄转发函数（严禁 var NewX = ... 以满足 xopsvet/noimplicit）。
@@ -331,312 +317,65 @@ func (c ApprovalChallenge) Reason() string                      { return c.reaso
 
 // ReasonMessage / ReasonParam 暴露结构化审批原因（封闭原因按语种渲染，无效零值失败关闭至默认审批原因）。
 func (c ApprovalChallenge) ReasonMessage() algebraic.Option[domi18n.Message] {
-	return validOrZero(c.IsValid(), c.reasonMsg)
+	return engineutil.ValidOrZero(c.IsValid(), c.reasonMsg)
 }
 func (c ApprovalChallenge) ReasonParam(key string) domi18n.Param {
-	if c.IsValid() {
-		if msg, ok := c.reasonMsg.Get(); ok && msg.IsValid() {
-			return domi18n.Msg(key, msg)
-		}
-		if c.reason != "" {
-			return domi18n.BoundStr(key, c.reason)
-		}
-	}
-	return domi18n.Msg(key, domi18n.NewMessage(domi18n.KeyGateReasonApprovalRequired))
+	return engineutil.ChallengeReasonParam(c.IsValid(), c.reasonMsg, c.reason, key)
 }
-
-// 公共入参复用结构体及面向目标解析/跨用例门面扩展的公开请求 DTO（零明文、零裸 time.Duration）。
-type (
-	RemoteCall struct {
-		TargetInput
-		CallOptions
-	}
-	TargetInput struct {
-		Target     ResolvedTarget
-		TargetSpec string
-		CLIOptions option.OptionLayer
-	}
-	CallOptions struct {
-		Risk            algebraic.Option[security.RiskLevel]
-		Approval        algebraic.Option[ApprovalSubmission]
-		OperationStream *events.OperationStream
-	}
-	DeleteAssetRequest struct {
-		CallOptions
-		ID, ScopeSummary                                string
-		ExpectedRevision                                algebraic.Option[Revision]
-		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
-		ExtraPending                                    []inventory.PendingSecretRef
-	}
-	ImportRequest struct {
-		CallOptions
-		Format, SourceName, ScopeSummary string
-		Reader                           io.Reader
-		Bundle                           algebraic.Option[inventory.ImportBundle]
-		ExpectedRevision                 algebraic.Option[Revision]
-		DryRun                           bool
-	}
-	ProbePendingEnrollmentRequest struct {
-		CallOptions
-		CLIOptions option.OptionLayer
-	}
-	PrivilegeExecRequest struct {
-		RemoteCall
-		Privilege             PrivilegeRequest
-		PasswordRef           algebraic.Option[secret.Ref]
-		PromptPassword        bool
-		Paths, RecursivePaths []string
-		Stdin                 io.Reader
-		Stdout, Stderr        io.Writer
-		RequestTTY            RequestTTYMode
-		Term                  string
-	}
-	ProbeShellRequest struct {
-		RemoteCall
-		Timeout algebraic.Option[algebraic.Duration]
-	}
-	OpenPTYRequest struct {
-		RemoteCall
-		Term           string
-		Size           algebraic.Option[TerminalSize]
-		MaxBufferBytes int
-	}
-	StartForwardRequest struct {
-		RemoteCall
-		Spec ForwardSpec
-	}
-	ControlMasterRequest struct{ RemoteCall }
-	MuxControlRequest    struct {
-		RemoteCall
-		SocketPath algebraic.Option[pathalg.LocalSourcePath]
-		Action     MuxControlAction
-		Forward    algebraic.Option[ForwardSpec]
-	}
-	SCPUploadRequest struct {
-		RemoteCall
-		Source                                                                   LocalUploadSource
-		RemoteDest                                                               pathalg.RemotePath
-		Recursive, ExpandIntoDir, NoClobber, Resume, PreserveMode, PreserveTimes bool
-		SymlinkPolicy                                                            pathalg.SymlinkPolicy
-		Perm                                                                     algebraic.Option[fs.FileMode]
-		ModTime                                                                  algebraic.Option[time.Time]
-		ChunkSize                                                                int64
-		Concurrency, MaxFiles                                                    int
-		MaxTotalBytes                                                            uint64
-		ExpectedDigest                                                           algebraic.Option[security.Digest]
-	}
-	SCPDownloadRequest struct {
-		RemoteCall
-		RemoteSource                                pathalg.RemotePath
-		LocalRoot                                   pathalg.LocalDir
-		LocalDest                                   pathalg.LocalRootedDest
-		Recursive, NoClobber, Resume, PreserveTimes bool
-		SymlinkPolicy                               pathalg.SymlinkPolicy
-		ChunkSize                                   int64
-		Concurrency, MaxFiles                       int
-		MaxTotalBytes                               uint64
-		ExpectedDigest                              algebraic.Option[security.Digest]
-	}
-	RemoteFileReadRequest struct {
-		RemoteCall
-		Path     pathalg.RemotePath
-		MaxBytes int64
-	}
-	RemoteFileWriteRequest struct {
-		RemoteCall
-		Path                     pathalg.RemotePath
-		Content                  []byte
-		Perm                     algebraic.Option[fs.FileMode]
-		NoClobber, CreateParents bool
-		ExpectedAnchor           algebraic.Option[RemoteFileAnchor]
-	}
-	RemoteFilePatchRequest struct {
-		RemoteCall
-		Path           pathalg.RemotePath
-		Edits          []TextEdit
-		ExpectedAnchor algebraic.Option[RemoteFileAnchor]
-		ExpectedDigest algebraic.Option[security.Digest]
-		MaxBytes       int64
-	}
-	RemoteStatRequest struct {
-		RemoteCall
-		Path           pathalg.RemotePath
-		FollowSymlinks bool
-	}
-	RemoteRenameRequest struct {
-		RemoteCall
-		OldPath, NewPath pathalg.RemotePath
-		NoClobber        bool
-		ExpectedAnchor   algebraic.Option[RemoteFileAnchor]
-	}
-	RemotePathOpRequest struct {
-		RemoteCall
-		Path         pathalg.RemotePath
-		Perm         algebraic.Option[fs.FileMode]
-		Atime, Mtime time.Time
-	}
-	StartTransferRequest struct {
-		RemoteCall
-		TransferSessionOptions
-		TransferID     algebraic.Option[security.OperationID]
-		Dest           fsm.TransferDest
-		TotalBytes     uint64
-		ExpectedDigest algebraic.Option[security.Digest]
-	}
-	WriteTransferChunkRequest struct {
-		RemoteCall
-		Handle plan.ManagedHandle[plan.KindTransfer]
-		Offset uint64
-		Data   []byte
-	}
-	PullTransferChunkRequest struct {
-		RemoteCall
-		Handle        plan.ManagedHandle[plan.KindTransfer]
-		MaxChunkBytes uint64
-	}
-	TransferHandleOpRequest struct {
-		RemoteCall
-		Handle plan.ManagedHandle[plan.KindTransfer]
-		Reason string
-	}
-	ResumeTransferRequest struct {
-		RemoteCall
-		TransferSessionOptions
-		TransferID   security.OperationID
-		StartNextGen bool
-	}
-	RecoverTransferRequest struct {
-		RemoteCall
-		TransferID        security.OperationID
-		PruneSuperseded   bool
-		LocalRootForClean algebraic.Option[pathalg.LocalDir]
-	}
-	InspectTransferRequest struct {
-		RemoteCall
-		TransferID security.OperationID
-		Handle     algebraic.Option[plan.ManagedHandle[plan.KindTransfer]]
-	}
-	BatchExecRequest struct {
-		CallOptions
-		Targets           []ResolvedTarget
-		Selector          algebraic.Option[playbook.TargetSelector]
-		CLIOptions        option.OptionLayer
-		ExcludeNodes      []inventory.NodeID
-		ExcludeTags       []inventory.Tag
-		Command           execution.CommandPlan
-		Concurrency       int
-		MaxOutputBytes    uint64
-		OutputDir         algebraic.Option[pathalg.LocalDir]
-		FailFast          bool
-		NodeStreams       map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory NodeStreamFactory
-	}
-	PlaybookRequest struct {
-		CallOptions
-		Playbook          playbook.Playbook
-		Targets           []ResolvedTarget
-		CLIOptions        option.OptionLayer
-		DefaultProfile    algebraic.Option[execution.LaunchProfile]
-		ScopedSourceRoot  algebraic.Option[pathalg.LocalDir]
-		Concurrency       int
-		Timeout           algebraic.Option[algebraic.Duration]
-		ExtraVars         map[string]string
-		NodeStreams       map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory NodeStreamFactory
-	}
-	MetricsStreamRequest struct {
-		RemoteCall
-		Profile                  algebraic.Option[execution.LaunchProfile]
-		Interval, Timeout        algebraic.Option[algebraic.Duration]
-		MaxSamples, TopProcesses int
-		SortBy                   algebraic.Option[ProcessSortBy]
-		OnFrame                  func(HostMetricsFrame)
-	}
-	LogStreamRequest struct {
-		RemoteCall
-		Profile   algebraic.Option[execution.LaunchProfile]
-		Target    LogTarget
-		TailLines int
-		Follow    bool
-		MaxBytes  uint64
-		Timeout   algebraic.Option[algebraic.Duration]
-		Output    io.Writer
-	}
-	GUIExecRequest struct {
-		RemoteCall
-		Profile  algebraic.Option[execution.LaunchProfile]
-		Spec     GUIActionSpec
-		Artifact algebraic.Option[GUIArtifactDest]
-		Timeout  algebraic.Option[algebraic.Duration]
-	}
-	OpenGUISessionRequest struct {
-		RemoteCall
-		Spec GUISessionSpec
-	}
-	// MCPConfig 定义从 Engine 派生 MCPServer 时的安全传输与沙箱参数（物理零 OperatorReadFS）。
-	MCPConfig struct {
-		ServerName, ServerVersion, Instructions                                                      string
-		TransferRoot, ArtifactRoot                                                                   algebraic.Option[pathalg.LocalDir]
-		MaxMessageBytes, HTTPChunkSize                                                               int64
-		MaxTrackedHandles, MaxHTTPSessions                                                           int
-		AllowNonLoopbackHTTP, PruneSupersededJournals, FailOnCorruptJournal, AllowOptionalReconciler bool
-		HTTPAllowedOrigins, HTTPAllowedHosts                                                         []string
-		HTTPReadHeaderTimeout, HTTPShutdownTimeout                                                   algebraic.Option[algebraic.Duration]
-	}
-)
 
 // 本包导出的不可变规范哨兵错误，供组合根与受 archbound 约束的 internal/entry/** 通过 errors.Is 精确区分运行期故障类别。
 var (
-	ErrNilContext               = domi18n.Sentinel(domi18n.KeyEngineNilContext)
-	ErrInvalidConfig            = domi18n.Sentinel(domi18n.KeyEngineInvalidConfig)
-	ErrEngineNotInitialized     = domi18n.Sentinel(domi18n.KeyEngineNotInitialized)
-	ErrEngineClosed             = domi18n.Sentinel(domi18n.KeyEngineClosed)
-	ErrEngineHalted             = domi18n.Sentinel(domi18n.KeyEngineHalted)
-	ErrInvalidRequest           = domi18n.Sentinel(domi18n.KeyEngineInvalidRequest)
-	ErrInvalidProfile           = domi18n.Sentinel(domi18n.KeyEngineInvalidProfile)
-	ErrInvalidFallback          = domi18n.Sentinel(domi18n.KeyEngineInvalidFallback)
-	ErrInvalidRequestTTY        = domi18n.Sentinel(domi18n.KeyEngineInvalidReqTTY)
-	ErrReconcilerUnavailable    = domi18n.Sentinel(domi18n.KeyEngineReconcilerUnav)
-	ErrVaultUnavailable         = domi18n.Sentinel(domi18n.KeyEngineVaultUnavail)
-	ErrMCPServerNotInitialized  = domi18n.Sentinel(domi18n.KeyEngineMCPNotInit)
-	ErrProjectionNotInitialized = domi18n.Sentinel(domi18n.KeyEngineProjNotInit)
-	ErrApprovalRequired         = domi18n.Sentinel(domi18n.KeyEngineApprovalReq)
-	ErrApprovalRejected         = domi18n.Sentinel(domi18n.KeyEngineApprovalReject)
-	ErrAuthorizationDenied      = domi18n.Sentinel(domi18n.KeyEngineAuthDenied)
-	ErrScopeEscalated           = domi18n.Sentinel(domi18n.KeyEngineScopeEscalated)
-	ErrNotFound                 = domi18n.Sentinel(domi18n.KeyEngineNotFound)
-	ErrAlreadyExists            = domi18n.Sentinel(domi18n.KeyEngineAlreadyExists)
-	ErrRevisionConflict         = domi18n.Sentinel(domi18n.KeyEngineRevisionConf)
-	ErrStillReferenced          = domi18n.Sentinel(domi18n.KeyEngineStillReferenced)
-	ErrImportConflict           = domi18n.Sentinel(domi18n.KeyEngineImportConflict)
-	ErrUncertainDurability      = domi18n.Sentinel(domi18n.KeyEngineUncertainDur)
-	ErrOutcomeUnknown           = domi18n.Sentinel(domi18n.KeyEngineOutcomeUnknown)
-	ErrVaultLocked              = domi18n.Sentinel(domi18n.KeyEngineVaultLocked)
-	ErrSecretNotFound           = domi18n.Sentinel(domi18n.KeyEngineSecretNotFound)
-	ErrAuthFailed               = domi18n.Sentinel(domi18n.KeyEngineAuthFailed)
-	ErrHostKeyUnknown           = domi18n.Sentinel(domi18n.KeyEngineHostKeyUnknown)
-	ErrHostKeyMismatch          = domi18n.Sentinel(domi18n.KeyEngineHostKeyMismatch)
-	ErrHostKeyRevoked           = domi18n.Sentinel(domi18n.KeyEngineHostKeyRevoked)
-	ErrDialFailed               = domi18n.Sentinel(domi18n.KeyEngineDialFailed)
-	ErrControlMasterDisabled    = domi18n.Sentinel(domi18n.KeyEngineMuxDisabled)
-	ErrMuxUnavailable           = domi18n.Sentinel(domi18n.KeyEngineMuxUnavailable)
-	ErrHandleNotFound           = domi18n.Sentinel(domi18n.KeyEngineHandleNotFound)
-	ErrHandleRevoked            = domi18n.Sentinel(domi18n.KeyEngineHandleRevoked)
-	ErrInteractionUnavailable   = domi18n.Sentinel(domi18n.KeyEngineInteractUnav)
-	ErrInteractionCanceled      = domi18n.Sentinel(domi18n.KeyEngineInteractCancel)
-	ErrRemoteAnchorMismatch     = domi18n.Sentinel(domi18n.KeyEngineAnchorMismatch)
-	ErrRemoteIsDir              = domi18n.Sentinel(domi18n.KeyEngineRemoteIsDir)
-	ErrNotRegularFile           = domi18n.Sentinel(domi18n.KeyEngineNotRegularFile)
-	ErrPatchConflict            = domi18n.Sentinel(domi18n.KeyEnginePatchConflict)
-	ErrDigestMismatch           = domi18n.Sentinel(domi18n.KeyEngineDigestMismatch)
-	ErrSymlinkRejected          = domi18n.Sentinel(domi18n.KeyEngineSymlinkReject)
-	ErrCorruptData              = domi18n.Sentinel(domi18n.KeyEngineCorruptData)
-	ErrLimitExceeded            = domi18n.Sentinel(domi18n.KeyEngineLimitExceeded)
-	ErrUnsupported              = domi18n.Sentinel(domi18n.KeyEngineUnsupported)
+	ErrNilContext               = engineutil.ErrNilContext
+	ErrInvalidConfig            = engineutil.ErrInvalidConfig
+	ErrEngineNotInitialized     = engineutil.ErrEngineNotInitialized
+	ErrEngineClosed             = engineutil.ErrEngineClosed
+	ErrEngineHalted             = engineutil.ErrEngineHalted
+	ErrInvalidRequest           = engineutil.ErrInvalidRequest
+	ErrInvalidProfile           = engineutil.ErrInvalidProfile
+	ErrInvalidFallback          = engineutil.ErrInvalidFallback
+	ErrInvalidRequestTTY        = engineutil.ErrInvalidRequestTTY
+	ErrReconcilerUnavailable    = engineutil.ErrReconcilerUnavailable
+	ErrVaultUnavailable         = engineutil.ErrVaultUnavailable
+	ErrMCPServerNotInitialized  = engineutil.ErrMCPServerNotInitialized
+	ErrProjectionNotInitialized = engineutil.ErrProjectionNotInitialized
+	ErrApprovalRequired         = engineutil.ErrApprovalRequired
+	ErrApprovalRejected         = engineutil.ErrApprovalRejected
+	ErrAuthorizationDenied      = engineutil.ErrAuthorizationDenied
+	ErrScopeEscalated           = engineutil.ErrScopeEscalated
+	ErrNotFound                 = engineutil.ErrNotFound
+	ErrAlreadyExists            = engineutil.ErrAlreadyExists
+	ErrRevisionConflict         = engineutil.ErrRevisionConflict
+	ErrStillReferenced          = engineutil.ErrStillReferenced
+	ErrImportConflict           = engineutil.ErrImportConflict
+	ErrUncertainDurability      = engineutil.ErrUncertainDurability
+	ErrOutcomeUnknown           = engineutil.ErrOutcomeUnknown
+	ErrVaultLocked              = engineutil.ErrVaultLocked
+	ErrSecretNotFound           = engineutil.ErrSecretNotFound
+	ErrAuthFailed               = engineutil.ErrAuthFailed
+	ErrHostKeyUnknown           = engineutil.ErrHostKeyUnknown
+	ErrHostKeyMismatch          = engineutil.ErrHostKeyMismatch
+	ErrHostKeyRevoked           = engineutil.ErrHostKeyRevoked
+	ErrDialFailed               = engineutil.ErrDialFailed
+	ErrControlMasterDisabled    = engineutil.ErrControlMasterDisabled
+	ErrMuxUnavailable           = engineutil.ErrMuxUnavailable
+	ErrHandleNotFound           = engineutil.ErrHandleNotFound
+	ErrHandleRevoked            = engineutil.ErrHandleRevoked
+	ErrInteractionUnavailable   = engineutil.ErrInteractionUnavailable
+	ErrInteractionCanceled      = engineutil.ErrInteractionCanceled
+	ErrRemoteAnchorMismatch     = engineutil.ErrRemoteAnchorMismatch
+	ErrRemoteIsDir              = engineutil.ErrRemoteIsDir
+	ErrNotRegularFile           = engineutil.ErrNotRegularFile
+	ErrPatchConflict            = engineutil.ErrPatchConflict
+	ErrDigestMismatch           = engineutil.ErrDigestMismatch
+	ErrSymlinkRejected          = engineutil.ErrSymlinkRejected
+	ErrCorruptData              = engineutil.ErrCorruptData
+	ErrLimitExceeded            = engineutil.ErrLimitExceeded
+	ErrUnsupported              = engineutil.ErrUnsupported
 )
 
-func zeroVal[T any]() (z T)                   { return z }
-func mapRes[T any](v T, err error) (T, error) { return v, mapEngineError(err) }
+func zeroVal[T any]() T                       { return engineutil.ZeroVal[T]() }
+func mapRes[T any](v T, err error) (T, error) { return engineutil.MapRes(v, err) }
+func mapEngineError(err error) error          { return engineutil.MapEngineError(err) }
 
 // ReferenceConflict 封装因仍被其他资产反向引用或 5 位置/Pending 凭据占用而拒绝删除的只读结构化冲突详情（零明文）；零值恒无效。
 //
@@ -651,14 +390,11 @@ type ReferenceConflict struct {
 
 // ExtractReferenceConflict 从任意 Engine 返回的 error 链中提取资产反向引用或 5 位置/Pending 凭据引用冲突详情。
 func ExtractReferenceConflict(err error) (ReferenceConflict, bool) {
-	if ae, ok := errors.AsType[*ucinv.AssetReferencedError](err); ok && ae.IsValid() {
-		return ReferenceConflict{assetKind: ae.AssetKind(), subject: ae.AssetID(), assetRefs: ae.References(), valid: true}, true
-	}
-	if se, ok := errors.AsType[*ucinv.SecretReferencedError](err); ok && se.IsValid() {
-		return ReferenceConflict{assetKind: "secret", subject: se.Subject(), secretRefs: se.References(), valid: true}, true
-	}
-	if ce, ok := errors.AsType[*uccred.SecretReferencedError](err); ok && ce.IsValid() {
-		return ReferenceConflict{assetKind: "secret", subject: ce.Ref().String(), secretRefs: ce.References(), valid: true}, true
+	if data, ok := engineutil.ExtractRefConflictData(err); ok {
+		return ReferenceConflict{
+			assetKind: data.AssetKind, subject: data.Subject,
+			assetRefs: data.AssetRefs, secretRefs: data.SecretRefs, valid: true,
+		}, true
 	}
 	return ReferenceConflict{}, false
 }
@@ -667,89 +403,14 @@ func ExtractReferenceConflict(err error) (ReferenceConflict, bool) {
 func (c ReferenceConflict) IsValid() bool {
 	return c.valid && c.subject != "" && (len(c.assetRefs) > 0 || len(c.secretRefs) > 0)
 }
-func (c ReferenceConflict) IsZero() bool      { return !c.IsValid() }
-func (c ReferenceConflict) AssetKind() string { return validOrZero(c.IsValid(), c.assetKind) }
-func (c ReferenceConflict) Subject() string   { return validOrZero(c.IsValid(), c.subject) }
+func (c ReferenceConflict) IsZero() bool { return !c.IsValid() }
+func (c ReferenceConflict) AssetKind() string {
+	return engineutil.ValidOrZero(c.IsValid(), c.assetKind)
+}
+func (c ReferenceConflict) Subject() string { return engineutil.ValidOrZero(c.IsValid(), c.subject) }
 func (c ReferenceConflict) AssetReferences() []inventory.AssetReference {
-	return validOrZero(c.IsValid(), slices.Clone(c.assetRefs))
+	return engineutil.ValidOrZero(c.IsValid(), slices.Clone(c.assetRefs))
 }
 func (c ReferenceConflict) SecretReferences() []inventory.SecretReference {
-	return validOrZero(c.IsValid(), slices.Clone(c.secretRefs))
-}
-
-type engineErrRule struct{ src, pub error }
-
-func engineErrorRules() []engineErrRule {
-	return []engineErrRule{
-		{gate.ErrGateHalted, ErrEngineHalted}, {pool.ErrGateHalted, ErrEngineHalted}, {ports.ErrAuditHalted, ErrEngineHalted},
-		{gate.ErrReconcilerUnavailable, ErrReconcilerUnavailable},
-		{gate.ErrApprovalRequired, ErrApprovalRequired}, {gate.ErrApprovalRejected, ErrApprovalRejected},
-		{gate.ErrAuthorizationDenied, ErrAuthorizationDenied}, {ports.ErrPermissionDenied, ErrAuthorizationDenied},
-		{gate.ErrScopeEscalated, ErrScopeEscalated}, {ucsess.ErrEscalationScopeChanged, ErrScopeEscalated},
-		{ports.ErrVaultLocked, ErrVaultLocked}, {ports.ErrSecretNotFound, ErrSecretNotFound},
-		{ucinv.ErrVaultUnavailable, ErrVaultUnavailable}, {uccred.ErrVaultControlUnavailable, ErrVaultUnavailable},
-		{ports.ErrRevisionConflict, ErrRevisionConflict}, {ucinv.ErrImportConflict, ErrImportConflict},
-		{ucinv.ErrAssetStillReferenced, ErrStillReferenced}, {ucinv.ErrSecretStillReferenced, ErrStillReferenced}, {uccred.ErrSecretStillReferenced, ErrStillReferenced},
-		{ucinv.ErrUncertainDurability, ErrUncertainDurability}, {uccred.ErrUncertainDurability, ErrUncertainDurability}, {ucauto.ErrUncertainDurability, ErrUncertainDurability},
-		{ucinv.ErrCommitOutcomeUnknown, ErrOutcomeUnknown}, {ucinv.ErrEnrollmentUncertain, ErrOutcomeUnknown}, {uccred.ErrSagaUncertain, ErrOutcomeUnknown},
-		{uctrans.ErrUncertainCommit, ErrOutcomeUnknown}, {ucauto.ErrUncertainOutcome, ErrOutcomeUnknown}, {ucobs.ErrUncertainOutcome, ErrOutcomeUnknown},
-		{ports.ErrNotFound, ErrNotFound}, {ucinv.ErrAssetNotFound, ErrNotFound}, {uctrans.ErrTransferNotFound, ErrNotFound},
-		{ports.ErrAlreadyExists, ErrAlreadyExists}, {ucinv.ErrAssetAlreadyExists, ErrAlreadyExists},
-		{ports.ErrAuthFailed, ErrAuthFailed}, {ports.ErrHostKeyUnknown, ErrHostKeyUnknown}, {ports.ErrHostKeyMismatch, ErrHostKeyMismatch},
-		{ports.ErrHostKeyRevoked, ErrHostKeyRevoked}, {ports.ErrDialFailed, ErrDialFailed},
-		{ports.ErrRemoteAnchorMismatch, ErrRemoteAnchorMismatch}, {ports.ErrRemoteIsDir, ErrRemoteIsDir}, {ports.ErrNotRegularFile, ErrNotRegularFile},
-		{uctrans.ErrPatchConflict, ErrPatchConflict}, {uctrans.ErrDigestMismatch, ErrDigestMismatch},
-		{ports.ErrSymlinkRejected, ErrSymlinkRejected}, {uctrans.ErrSymlinkPolicyDenied, ErrSymlinkRejected}, {ucauto.ErrSymlinkPolicyDenied, ErrSymlinkRejected}, {ucobs.ErrSymlinkPolicyDenied, ErrSymlinkRejected},
-		{ucsess.ErrControlMasterDisabled, ErrControlMasterDisabled}, {ports.ErrMuxUnavailable, ErrMuxUnavailable}, {ucsess.ErrMuxMasterUnavailable, ErrMuxUnavailable},
-		{pool.ErrHandleNotFound, ErrHandleNotFound}, {pool.ErrHandleRevoked, ErrHandleRevoked}, {pool.ErrLeaseRevoked, ErrHandleRevoked},
-		{ports.ErrInteractionUnavailable, ErrInteractionUnavailable}, {ucinv.ErrInteractionUnavailable, ErrInteractionUnavailable}, {uccred.ErrInteractionUnavailable, ErrInteractionUnavailable},
-		{ports.ErrInteractionCanceled, ErrInteractionCanceled},
-		{ports.ErrCorruptData, ErrCorruptData}, {uctrans.ErrCorruptJournal, ErrCorruptData}, {ports.ErrLimitExceeded, ErrLimitExceeded},
-		{ports.ErrUnsupported, ErrUnsupported}, {ucsess.ErrPortUnavailable, ErrUnsupported}, {uctrans.ErrOperatorReadUnavailable, ErrUnsupported},
-		{uctrans.ErrScopedFSUnavailable, ErrUnsupported}, {uctrans.ErrJournalStoreUnavailable, ErrUnsupported}, {ucauto.ErrOperatorReadUnavailable, ErrUnsupported},
-		{ucauto.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrForwarderUnavailable, ErrUnsupported},
-		{ports.ErrInvalidArgument, ErrInvalidRequest}, {ports.ErrInvalidRevision, ErrInvalidRequest}, {ports.ErrInvalidTTYSize, ErrInvalidRequest},
-		{ucinv.ErrInvalidRequest, ErrInvalidRequest}, {ucinv.ErrInvalidTarget, ErrInvalidRequest}, {uccred.ErrInvalidRequest, ErrInvalidRequest},
-		{ucsess.ErrInvalidRequest, ErrInvalidRequest}, {uctrans.ErrInvalidRequest, ErrInvalidRequest}, {ucauto.ErrInvalidRequest, ErrInvalidRequest},
-		{ucobs.ErrInvalidRequest, ErrInvalidRequest}, {ucobs.ErrInvalidGUIInput, ErrInvalidRequest}, {ucobs.ErrInvalidLogTarget, ErrInvalidRequest},
-	}
-}
-
-type engineErrGroup struct {
-	pub  error
-	srcs []error
-}
-
-func addEngineErrGroup(groups []engineErrGroup, pub, src error) []engineErrGroup {
-	for i := range groups {
-		if errors.Is(groups[i].pub, pub) {
-			if !slices.ContainsFunc(groups[i].srcs, func(s error) bool { return errors.Is(s, src) && errors.Is(src, s) }) {
-				groups[i].srcs = append(groups[i].srcs, src)
-			}
-			return groups
-		}
-	}
-	return append(groups, engineErrGroup{pub: pub, srcs: []error{src}})
-}
-
-// mapEngineError 按目标门面哨兵分组收集全部命中的底层源哨兵（保首次命中序），
-// 并逆序经 domi18n.WrapSentinel 封装以完整保留错误链与结构化无损折叠渲染。
-func mapEngineError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var groups []engineErrGroup
-	if ch, isCh := errors.AsType[*gate.ApprovalChallengeError](err); isCh && ch != nil && ch.IsValid() && !errors.Is(err, ErrApprovalRequired) {
-		groups = addEngineErrGroup(groups, ErrApprovalRequired, gate.ErrApprovalRequired)
-	}
-	for _, r := range engineErrorRules() {
-		if errors.Is(err, r.src) && !errors.Is(err, r.pub) {
-			groups = addEngineErrGroup(groups, r.pub, r.src)
-		}
-	}
-	out := err
-	for i := len(groups) - 1; i >= 0; i-- {
-		out = domi18n.WrapSentinel(groups[i].pub, out, groups[i].srcs...)
-	}
-	return out
+	return engineutil.ValidOrZero(c.IsValid(), slices.Clone(c.secretRefs))
 }

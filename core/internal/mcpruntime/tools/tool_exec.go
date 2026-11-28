@@ -4,19 +4,17 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"errors"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -51,12 +49,19 @@ type terminalExecArgs struct {
 	Approval        algebraic.Option[protocol.ApprovalSubmissionDTO] `json:"approval,omitzero"`
 }
 
+func (a terminalExecArgs) commandInput() toolutil.CommandPlanInput {
+	return toolutil.CommandPlanInput{
+		Command: a.Command, WorkDir: a.WorkDir, Env: a.Env,
+		Timeout: a.Timeout, MaxOutputBytes: a.MaxOutputBytes, PTY: a.PTY,
+	}
+}
+
 func (r *Registry) callTerminalExec(ctx context.Context, rawArgs jsontext.Value) (protocol.CallToolResult, error) {
-	args, err := decodeToolArgs[terminalExecArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[terminalExecArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	risk, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	risk, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -76,38 +81,6 @@ func (r *Registry) callTerminalExec(ctx context.Context, rawArgs jsontext.Value)
 	}
 }
 
-func compileMCPCommandPlan(args terminalExecArgs) (execution.CommandPlan, error) {
-	if strings.TrimSpace(args.Command) == "" {
-		return zeroVal[execution.CommandPlan](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "command"))
-	}
-	var wdOpt algebraic.Option[pathalg.RemotePath]
-	if args.WorkDir != "" {
-		wd, err := parseRemotePathParam("work_dir", args.WorkDir)
-		if err != nil {
-			return zeroVal[execution.CommandPlan](), err
-		}
-		wdOpt = algebraic.Some(wd)
-	}
-	var maxOutOpt algebraic.Option[uint64]
-	if args.MaxOutputBytes > 0 {
-		maxOutOpt = algebraic.Some(args.MaxOutputBytes)
-	}
-	cp, err := execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind:           execution.PlanKindCommand,
-		Profile:        execution.DefaultServerLaunchProfile(),
-		Command:        args.Command,
-		WorkDir:        wdOpt,
-		Env:            args.Env,
-		Timeout:        args.Timeout,
-		MaxOutputBytes: maxOutOpt,
-		PTY:            args.PTY,
-	})
-	if err != nil {
-		return zeroVal[execution.CommandPlan](), domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
-	}
-	return cp, nil
-}
-
 func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (protocol.CallToolResult, error) {
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
@@ -116,35 +89,25 @@ func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk a
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	cp, err := compileMCPCommandPlan(args)
+	cp, err := toolutil.CompileCommandPlan(args.commandInput())
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	limit := clampOutputLimit(args.MaxOutputBytes)
-	stdout, stderr := newBoundedBuffer(limit), newBoundedBuffer(limit)
+	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
+	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
 	ttyMode := ucsess.RequestTTYNo
 	if args.PTY {
 		ttyMode = ucsess.RequestTTYForce
 	}
 	out, execErr := r.session.Exec(ctx, ucsess.ExecRequest{
 		Plan: resolved.Plan(), Command: cp, NodeID: resolved.NodeID(), Term: args.Term,
-		Stdin: optionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr,
+		Stdin: toolutil.OptionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr,
 		RequestTTY: ttyMode, Risk: risk, Approval: approval,
 	})
 	if err := r.checkExecOutcomeError(out, execErr); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return encodeExecResult(resolved.NodeID(), out, stdout, stderr)
-}
-
-func encodeExecResult(nodeID string, out execution.ExecutionOutcome, stdout, stderr *boundedBuffer) (protocol.CallToolResult, error) {
-	return protocol.NewToolSuccessResult(struct {
-		NodeID    string      `json:"node_id"`
-		Outcome   outcomeJSON `json:"outcome"`
-		Stdout    string      `json:"stdout"`
-		Stderr    string      `json:"stderr"`
-		Truncated bool        `json:"truncated"`
-	}{nodeID, outcomeJSON{outcome: out}, stdout.String(), stderr.String(), stdout.Truncated() || stderr.Truncated()})
+	return toolutil.EncodeExecResult(resolved.NodeID(), out, stdout, stderr)
 }
 
 // checkExecOutcomeError 维护 ADR-008 / ADR-016 优先级：Halted 熔断（-32001）最高优先，
@@ -176,56 +139,24 @@ func (r *Registry) execPrivileged(ctx context.Context, args terminalExecArgs, ri
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	privReq, pwRef, err := buildPrivilegeReq(args)
+	privReq, pwRef, err := toolutil.BuildPrivilegeReq(toolutil.PrivilegeInput{
+		Command: args.commandInput(), PrivilegeMethod: args.PrivilegeMethod,
+		TargetUser: args.TargetUser, NonInteractive: args.NonInteractive, PasswordRef: args.PasswordRef,
+	})
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	limit := clampOutputLimit(args.MaxOutputBytes)
-	stdout, stderr := newBoundedBuffer(limit), newBoundedBuffer(limit)
+	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
+	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
 	out, execErr := r.session.ExecPrivileged(ctx, ucsess.PrivilegeExecRequest{
 		Plan: resolved.Plan(), Privilege: privReq, NodeID: resolved.NodeID(), Term: args.Term,
 		PasswordRef: pwRef, Paths: args.Paths, RecursivePaths: args.RecursivePaths,
-		Stdin: optionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr, Risk: risk, Approval: approval,
+		Stdin: toolutil.OptionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr, Risk: risk, Approval: approval,
 	})
 	if err := r.checkExecOutcomeError(out, execErr); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return encodeExecResult(resolved.NodeID(), out, stdout, stderr)
-}
-
-func buildPrivilegeReq(args terminalExecArgs) (ports.PrivilegeRequest, algebraic.Option[secret.Ref], error) {
-	zeroReq, zeroRef := zeroVal[ports.PrivilegeRequest](), algebraic.None[secret.Ref]()
-	method, ok := args.PrivilegeMethod.Get()
-	if !ok || !method.IsValid() {
-		return zeroReq, zeroRef, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "privilege_method"))
-	}
-	cp, err := compileMCPCommandPlan(args)
-	if err != nil {
-		return zeroReq, zeroRef, err
-	}
-	var targetUser algebraic.Option[option.Username]
-	if args.TargetUser != "" {
-		u, uErr := option.ParseUsername(args.TargetUser)
-		if uErr != nil {
-			return zeroReq, zeroRef, domi18n.WrapS(protocol.ErrInvalidParams, uErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_user"))
-		}
-		targetUser = algebraic.Some(u)
-	}
-	var pwRef algebraic.Option[secret.Ref]
-	if args.PasswordRef != "" {
-		ref, rErr := secret.ParseRef(args.PasswordRef)
-		if rErr != nil {
-			return zeroReq, zeroRef, domi18n.WrapS(protocol.ErrInvalidParams, rErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
-		}
-		pwRef = algebraic.Some(ref)
-	}
-	privReq, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
-		Method: method, Command: cp, TargetUser: targetUser, NonInteractive: args.NonInteractive, Timeout: args.Timeout,
-	})
-	if err != nil {
-		return zeroReq, zeroRef, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
-	}
-	return privReq, pwRef, nil
+	return toolutil.EncodeExecResult(resolved.NodeID(), out, stdout, stderr)
 }
 
 func (r *Registry) execProbeShell(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (protocol.CallToolResult, error) {
@@ -280,7 +211,7 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 	if args.Stdin != "" {
 		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyMCPBatchExecStdinUnsup)
 	}
-	cp, err := compileMCPCommandPlan(args)
+	cp, err := toolutil.CompileCommandPlan(args.commandInput())
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}

@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
-	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
@@ -21,11 +18,6 @@ import (
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
-)
-
-const (
-	defaultSystemBusBuffer       = 64
-	defaultOperationStreamBuffer = 64
 )
 
 // Engine 是 XOps v2 六边形核心的唯一公开业务编排与运行期门面（ADR-001 / ADR-008 / ADR-009）；
@@ -40,7 +32,7 @@ type Engine struct {
 	entropy                       ports.Entropy
 	scopedFS                      ports.ScopedRootFS
 	bus                           *events.SystemBus
-	hostTrustObs                  *hostTrustObserver
+	hostTrustObs                  *engineutil.HostTrustObserver
 	muxActivity                   *muxActivityHub
 	pool                          *pool.Pool
 	gate                          *gate.Gate
@@ -61,38 +53,6 @@ type Engine struct {
 	closeErr                      error
 }
 
-type pendingRefBridge struct{ inv atomic.Pointer[ucinv.Service] }
-
-func (b *pendingRefBridge) ActivePendingSecretRefs() []inventory.PendingSecretRef {
-	if inv := b.inv.Load(); inv != nil {
-		return inv.ActivePendingSecretRefs()
-	}
-	return nil
-}
-func wrapInitErr(component string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyEngineInitCompFailed, domi18n.Str("component", component))
-}
-func wrapCfgFieldErr(field string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", field))
-}
-func rollbackNew(opCancel context.CancelCauseFunc, p *pool.Pool, ownsBus bool, bus *events.SystemBus, cause error) {
-	if opCancel != nil {
-		opCancel(cause)
-	}
-	if p != nil {
-		_ = p.Close()
-	}
-	if ownsBus && bus != nil {
-		bus.Close()
-	}
-}
-
 // New 校验配置与出站依赖，装配拨号器（含透明 ControlMaster 复用与主机信任观测器）、连接池、安全门控与全部 6 大用例服务。
 // 任意步骤失败均同步回滚已建后台资源，保证零 goroutine 泄漏。
 func New(cfg Config) (eng *Engine, err error) {
@@ -101,15 +61,16 @@ func New(cfg Config) (eng *Engine, err error) {
 		return nil, err
 	}
 	muxActivity := newMuxActivityHub()
-	rp, err := resolveDefaultPorts(cfg, muxActivity)
+	portsIn := toPortsWireInput(cfg, muxActivity)
+	rp, err := engineutil.ResolveDefaultPorts(portsIn)
 	if err != nil {
 		return nil, err
 	}
-	dialer, hostTrustObs, err := buildDialerPort(cfg, rp)
+	dialer, hostTrustObs, err := engineutil.BuildDialerPort(portsIn, rp)
 	if err != nil {
 		return nil, err
 	}
-	bus, ownsBus, err := resolveSystemBus(cfg)
+	bus, ownsBus, err := engineutil.ResolveSystemBus(cfg.SystemBus, cfg.SystemBusBuffer)
 	if err != nil {
 		return nil, err
 	}
@@ -118,13 +79,13 @@ func New(cfg Config) (eng *Engine, err error) {
 	var opCancel context.CancelCauseFunc
 	defer func() {
 		if err != nil {
-			rollbackNew(opCancel, p, ownsBus, bus, err)
+			engineutil.RollbackNew(opCancel, p, ownsBus, bus, err)
 		}
 	}()
-	if pCfg, pErr := buildPoolConfig(cfg, dialer, bus); pErr != nil {
+	if pCfg, pErr := engineutil.BuildPoolConfig(toPoolConfigInput(cfg, dialer, bus)); pErr != nil {
 		return nil, pErr
 	} else if p, err = pool.NewPool(context.Background(), pCfg); err != nil {
-		return nil, wrapInitErr("pool", err)
+		return nil, engineutil.WrapInitErr("pool", err)
 	}
 	if g, err = buildEngineGate(cfg, profile, policy, bus, p); err != nil {
 		return nil, err
@@ -136,18 +97,17 @@ func New(cfg Config) (eng *Engine, err error) {
 		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, pool: p, gate: g, opCtx: opCtx, opCancel: opCancel,
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{},
 	}
-	return eng, eng.initServices(cfg, rp)
-}
-func resolveSystemBus(cfg Config) (*events.SystemBus, bool, error) {
-	if cfg.SystemBus != nil {
-		return cfg.SystemBus, false, nil
+	svcs, err := engineutil.AssembleServices(toServicesWireInput(cfg, eng, rp))
+	if err != nil {
+		return nil, err
 	}
-	if cfg.SystemBusBuffer == 0 {
-		cfg.SystemBusBuffer = defaultSystemBusBuffer
-	}
-	bus, err := events.NewSystemBus(events.SystemBusConfig{DefaultSubscriberBuffer: cfg.SystemBusBuffer})
-	return bus, err == nil, wrapInitErr("SystemBus", err)
+	eng.inventory, eng.credential, eng.session = svcs.Inventory, svcs.Credential, svcs.Session
+	eng.transfer, eng.mcpTransfer = svcs.Transfer, svcs.MCPTransfer
+	eng.automation, eng.mcpAutomation, eng.observability = svcs.Automation, svcs.MCPAutomation, svcs.Observability
+	eng.muxActivity.bind(eng.session)
+	return eng, nil
 }
+
 func buildEngineGate(cfg Config, profile gate.PolicyProfileKind, policy gate.GuardrailPolicy, bus *events.SystemBus, p *pool.Pool) (*gate.Gate, error) {
 	userOnHalt := cfg.OnHalt
 	g, err := gate.NewGate(gate.GateConfig{
@@ -161,68 +121,7 @@ func buildEngineGate(cfg Config, profile gate.PolicyProfileKind, policy gate.Gua
 			}
 		},
 	})
-	return g, wrapInitErr("gate", err)
-}
-func (e *Engine) initServices(cfg Config, rp resolvedPorts) (err error) {
-	bridge := &pendingRefBridge{}
-	if cfg.Vault != nil {
-		if e.credential, err = uccred.NewService(uccred.ServiceConfig{
-			Gate: e.gate, Vault: cfg.Vault, VaultControl: cfg.VaultControl, Store: cfg.InventoryStore,
-			Interaction: cfg.Interaction, Clock: cfg.Clock, Entropy: cfg.Entropy, PendingRefs: bridge,
-		}); err != nil {
-			return wrapInitErr("credential service", err)
-		}
-	}
-	if e.inventory, err = ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: cfg.OpenSSH, Env: cfg.Env, GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,
-		Store: cfg.InventoryStore, Gate: e.gate, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
-		KeySigner: rp.keySigner, Interaction: cfg.Interaction, Credential: e.credential,
-		Clock: cfg.Clock, Entropy: cfg.Entropy, Importers: cfg.Importers, KnownStores: cfg.KnownStores,
-		DefaultEnrollTTL: cfg.DefaultEnrollTTL.OrElse(zeroVal[algebraic.Duration]()),
-	}); err != nil {
-		return wrapInitErr("inventory service", err)
-	}
-	bridge.inv.Store(e.inventory)
-	if e.session, err = ucsess.NewService(ucsess.ServiceConfig{
-		Gate: e.gate, Pool: e.pool, Clock: cfg.Clock, Env: cfg.Env, Terminal: cfg.Terminal,
-		Escalator: rp.escalator, Vault: cfg.Vault, Interaction: cfg.Interaction,
-		ShellProbe: rp.shellProbe, Forwarder: rp.forwarder, TUNDevice: cfg.TUNDevice, MuxSocket: rp.muxSocket,
-	}); err != nil {
-		return wrapInitErr("session service", err)
-	}
-	e.muxActivity.bind(e.session)
-	return e.initTransferAutoObsServices(cfg, rp)
-}
-func (e *Engine) initTransferAutoObsServices(cfg Config, rp resolvedPorts) (err error) {
-	if e.transfer, err = uctrans.NewService(uctrans.ServiceConfig{
-		Gate: e.gate, Pool: e.pool, Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS,
-		OperatorReadFS: cfg.OperatorReadFS, Journals: cfg.JournalStore, SystemBus: e.bus,
-		DefaultChunkSize: cfg.TransferDefaultChunkSize, DefaultMaxReadBytes: cfg.TransferDefaultMaxReadBytes, DefaultConcurrency: cfg.TransferDefaultConcurrency,
-	}); err != nil {
-		return wrapInitErr("transfer service", err)
-	}
-	// 派生共享活跃句柄表但物理 0 OperatorReadFS 的 MCP 沙箱传输视图，消除同进程 InspectTransfer 视角分裂。
-	e.mcpTransfer = e.transfer.WithoutOperatorReadFS()
-	aCfg := ucauto.ServiceConfig{
-		Gate: e.gate, Pool: e.pool, Clock: cfg.Clock, Entropy: cfg.Entropy, Env: cfg.Env, ScopedFS: cfg.ScopedFS,
-		OperatorReadFS: cfg.OperatorReadFS, Inventory: e.inventory, SystemBus: e.bus, DefaultConcurrency: cfg.AutomationDefaultConcurrency,
-		MaxScriptBytes: cfg.AutomationMaxScriptBytes, MaxTemplateBytes: cfg.AutomationMaxTemplateBytes, MaxCopyBytes: cfg.AutomationMaxCopyBytes,
-	}
-	if e.automation, err = ucauto.NewService(aCfg); err != nil {
-		return wrapInitErr("automation service", err)
-	}
-	e.mcpAutomation = e.automation
-	if cfg.OperatorReadFS != nil {
-		aCfg.OperatorReadFS = nil
-		if e.mcpAutomation, err = ucauto.NewService(aCfg); err != nil {
-			return wrapInitErr("MCP sandbox automation service", err)
-		}
-	}
-	e.observability, err = ucobs.NewService(ucobs.ServiceConfig{
-		Gate: e.gate, Pool: e.pool, Clock: cfg.Clock, Entropy: cfg.Entropy, Env: cfg.Env,
-		ScopedFS: cfg.ScopedFS, Forwarder: rp.forwarder, ShellProbe: rp.shellProbe, SystemBus: e.bus,
-	})
-	return wrapInitErr("observability service", err)
+	return g, engineutil.WrapInitErr("gate", err)
 }
 
 // ReconcileCrashedAudits 执行启动期 O(1) 跨进程崩溃审计对账（ADR-008 / RFC §3.4）。
@@ -233,18 +132,7 @@ func (e *Engine) ReconcileCrashedAudits(ctx context.Context) (ReconcileReport, e
 // NewOperationStream 从显式熵源分配唯一 TraceID/OperationID，构造单次操作隔离事件流（确定性 EOF）。
 func (e *Engine) NewOperationStream(ctx context.Context, buffer int) (*events.OperationStream, error) {
 	return runOp(e, ctx, func(context.Context) (*events.OperationStream, error) {
-		if buffer < 0 {
-			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "operation_stream_buffer"))
-		}
-		if buffer == 0 {
-			buffer = defaultOperationStreamBuffer
-		}
-		tid, e1 := trace.NewTraceIDFrom(e.entropy)
-		oid, e2 := trace.NewOpIDFrom(e.entropy)
-		if err := errors.Join(e1, e2); err != nil {
-			return nil, domi18n.Wrap(err, domi18n.KeyCommonIDGenFailed, domi18n.Str("kind", "TraceID/OperationID"))
-		}
-		return events.NewOperationStream(events.OperationStreamConfig{TraceID: tid, OperationID: oid, OperationBuffer: buffer})
+		return engineutil.NewOperationStream(e.entropy, buffer)
 	})
 }
 
@@ -284,18 +172,11 @@ func (e *Engine) Close(ctx context.Context) error {
 	e.closeOnce.Do(func() { e.closeErr = e.shutdownReverseOrder(ctx) })
 	return e.closeErr
 }
-func takeMapKeys[K comparable](m map[K]struct{}) []K {
-	out := make([]K, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	clear(m)
-	return out
-}
+
 func (e *Engine) shutdownReverseOrder(ctx context.Context) error {
 	e.opMu.Lock()
 	e.closing = true
-	servers, projs := takeMapKeys(e.mcpServers), takeMapKeys(e.projections)
+	servers, projs := engineutil.TakeMapKeys(e.mcpServers), engineutil.TakeMapKeys(e.projections)
 	var waitCh chan struct{}
 	if e.inflight > 0 {
 		if e.drainCh == nil {
@@ -326,17 +207,8 @@ func (e *Engine) shutdownReverseOrder(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
-func closeStreamIfNonNil(s *events.OperationStream) {
-	if s != nil {
-		s.Close()
-	}
-}
-func closeOpStreams(main *events.OperationStream, extras map[inventory.NodeID]*events.OperationStream) {
-	closeStreamIfNonNil(main)
-	for _, s := range extras {
-		closeStreamIfNonNil(s)
-	}
-}
+
+func closeStreamIfNonNil(s *events.OperationStream) { engineutil.CloseStreamIfNonNil(s) }
 
 //xops:syncclosure
 func runOpStream[T any](e *Engine, ctx context.Context, stream *events.OperationStream, fn func(context.Context) (T, error)) (T, error) {
@@ -370,6 +242,7 @@ func runTargetOp[T any](e *Engine, ctx context.Context, rc RemoteCall, fn func(c
 		return fn(c, resolved)
 	})
 }
+
 func (e *Engine) beginOp(ctx context.Context) (context.Context, func(), error) {
 	switch {
 	case e == nil || !e.initialized:
@@ -403,6 +276,7 @@ func (e *Engine) beginOp(ctx context.Context) (context.Context, func(), error) {
 		e.opMu.Unlock()
 	}, nil
 }
+
 func (e *Engine) resolveTargetRef(ctx context.Context, pre ResolvedTarget, spec string, cliOpts option.OptionLayer) (ResolvedTarget, error) {
 	return e.resolveTargetForSession(ctx, pre, spec, cliOpts, algebraic.None[option.OriginKind](), nil)
 }

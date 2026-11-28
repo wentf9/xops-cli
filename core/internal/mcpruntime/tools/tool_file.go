@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -45,7 +46,7 @@ func (r *Registry) callFile(ctx context.Context, rawArgs jsontext.Value) (protoc
 	if r.transfer == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "TransferService"))
 	}
-	args, err := decodeToolArgs[fileArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[fileArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -72,7 +73,7 @@ func (r *Registry) callFile(ctx context.Context, rawArgs jsontext.Value) (protoc
 }
 
 func (r *Registry) fileRead(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	rp, err := parseRemotePathParam("path", args.Path)
+	rp, err := toolutil.ParseRemotePathParam("path", args.Path)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -104,15 +105,15 @@ func (r *Registry) fileRead(ctx context.Context, base uctrans.CallBase, args fil
 }
 
 func (r *Registry) fileWrite(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	rp, err := parseRemotePathParam("path", args.Path)
+	rp, err := toolutil.ParseRemotePathParam("path", args.Path)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	data, err := decodeTextOrBase64(args.Content, args.ContentB64)
+	data, err := toolutil.DecodeTextOrBase64(args.Content, args.ContentB64)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	permOpt, err := parseOptionalPerm(args.Perm)
+	permOpt, err := toolutil.ParseOptionalPerm(args.Perm)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -136,7 +137,7 @@ func (r *Registry) fileWrite(ctx context.Context, base uctrans.CallBase, args fi
 }
 
 func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	rp, err := parseRemotePathParam("path", args.Path)
+	rp, err := toolutil.ParseRemotePathParam("path", args.Path)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -151,7 +152,7 @@ func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fi
 		}
 		edits = append(edits, te)
 	}
-	expDigest, err := parseOptionalDigest(args.ExpectedDigest)
+	expDigest, err := toolutil.ParseOptionalDigest(args.ExpectedDigest)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -179,7 +180,7 @@ func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fi
 }
 
 func (r *Registry) fileStat(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	rp, err := parseRemotePathParam("path", args.Path)
+	rp, err := toolutil.ParseRemotePathParam("path", args.Path)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -197,11 +198,11 @@ func (r *Registry) fileStat(ctx context.Context, base uctrans.CallBase, args fil
 }
 
 func (r *Registry) fileRename(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	oldP, err := parseRemotePathParam("old_path", args.OldPath)
+	oldP, err := toolutil.ParseRemotePathParam("old_path", args.OldPath)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	newP, err := parseRemotePathParam("new_path", args.NewPath)
+	newP, err := toolutil.ParseRemotePathParam("new_path", args.NewPath)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -222,7 +223,7 @@ func (r *Registry) fileRename(ctx context.Context, base uctrans.CallBase, args f
 }
 
 func (r *Registry) fileWorkspaceOp(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {
-	rp, err := parseRemotePathParam("path", args.Path)
+	rp, err := toolutil.ParseRemotePathParam("path", args.Path)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -237,7 +238,7 @@ func (r *Registry) fileWorkspaceOp(ctx context.Context, base uctrans.CallBase, a
 			Entries []ports.RemoteDirEntry `json:"entries"`
 		}{res.Path, res.Entries})
 	case "mkdir":
-		permOpt, err := parseOptionalPerm(args.Perm)
+		permOpt, err := toolutil.ParseOptionalPerm(args.Perm)
 		if err != nil {
 			return protocol.CallToolResult{}, err
 		}

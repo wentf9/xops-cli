@@ -1,12 +1,11 @@
 package engine
 
 import (
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 )
@@ -49,39 +48,27 @@ const (
 	RequestTTYForce                       // 强制分配远端 PTY（-tt）
 )
 
-type enumPair[T any] struct {
-	k string
-	v T
-}
-
-func parseEnumPairs[T any](raw string, zero T, baseErr error, pairs ...enumPair[T]) (T, error) {
-	norm := strings.ToLower(strings.TrimSpace(raw))
-	for _, p := range pairs {
-		if p.k == norm {
-			return p.v, nil
-		}
-	}
-	return zero, domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
-}
-
 // ParsePolicyProfile / ParseNoElicitFallback / ParseRequestTTYMode 严格解析公开枚举文本（零堆分配）。
 func ParsePolicyProfile(raw string) (PolicyProfile, error) {
-	return parseEnumPairs(raw, PolicyProfileInvalid, ErrInvalidProfile,
-		enumPair[PolicyProfile]{"direct_operator", PolicyProfileDirectOperator},
-		enumPair[PolicyProfile]{"strict", PolicyProfileStrictOperator},
-		enumPair[PolicyProfile]{"strict_operator", PolicyProfileStrictOperator},
-		enumPair[PolicyProfile]{"strict_agent", PolicyProfileStrictAgent})
+	return engineutil.ParseEnumPairs(raw, PolicyProfileInvalid, ErrInvalidProfile,
+		engineutil.EnumPair[PolicyProfile]{Key: "direct_operator", Val: PolicyProfileDirectOperator},
+		engineutil.EnumPair[PolicyProfile]{Key: "strict", Val: PolicyProfileStrictOperator},
+		engineutil.EnumPair[PolicyProfile]{Key: "strict_operator", Val: PolicyProfileStrictOperator},
+		engineutil.EnumPair[PolicyProfile]{Key: "strict_agent", Val: PolicyProfileStrictAgent})
 }
 func ParseNoElicitFallback(raw string) (NoElicitFallback, error) {
-	return parseEnumPairs(raw, NoElicitFallbackDeny, ErrInvalidFallback,
-		enumPair[NoElicitFallback]{"deny", NoElicitFallbackDeny},
-		enumPair[NoElicitFallback]{"challenge", NoElicitFallbackChallenge})
+	return engineutil.ParseEnumPairs(raw, NoElicitFallbackDeny, ErrInvalidFallback,
+		engineutil.EnumPair[NoElicitFallback]{Key: "deny", Val: NoElicitFallbackDeny},
+		engineutil.EnumPair[NoElicitFallback]{Key: "challenge", Val: NoElicitFallbackChallenge})
 }
 func ParseRequestTTYMode(raw string) (RequestTTYMode, error) {
-	return parseEnumPairs(raw, RequestTTYUnset, ErrInvalidRequestTTY,
-		enumPair[RequestTTYMode]{"auto", RequestTTYAuto}, enumPair[RequestTTYMode]{"yes", RequestTTYYes},
-		enumPair[RequestTTYMode]{"true", RequestTTYYes}, enumPair[RequestTTYMode]{"no", RequestTTYNo},
-		enumPair[RequestTTYMode]{"false", RequestTTYNo}, enumPair[RequestTTYMode]{"force", RequestTTYForce})
+	return engineutil.ParseEnumPairs(raw, RequestTTYUnset, ErrInvalidRequestTTY,
+		engineutil.EnumPair[RequestTTYMode]{Key: "auto", Val: RequestTTYAuto},
+		engineutil.EnumPair[RequestTTYMode]{Key: "yes", Val: RequestTTYYes},
+		engineutil.EnumPair[RequestTTYMode]{Key: "true", Val: RequestTTYYes},
+		engineutil.EnumPair[RequestTTYMode]{Key: "no", Val: RequestTTYNo},
+		engineutil.EnumPair[RequestTTYMode]{Key: "false", Val: RequestTTYNo},
+		engineutil.EnumPair[RequestTTYMode]{Key: "force", Val: RequestTTYForce})
 }
 
 // PolicyProfile / NoElicitFallback / RequestTTYMode 只读校验、文本序列化与内部映射方法。
@@ -90,47 +77,47 @@ func (p PolicyProfile) IsValid() bool {
 }
 func (p PolicyProfile) IsZero() bool { return p == PolicyProfileInvalid }
 func (p PolicyProfile) String() string {
-	return lookupEnumName(uint8(p), "invalid", "invalid", "direct_operator", "strict_operator", "strict_agent")
+	return engineutil.LookupEnumName(uint8(p), "invalid", "invalid", "direct_operator", "strict_operator", "strict_agent")
 }
 func (p PolicyProfile) AppendText(b []byte) ([]byte, error) {
-	return appendValidEnumText(b, p.IsValid(), p.String(), ErrInvalidProfile, uint8(p))
+	return engineutil.AppendValidEnumText(b, p.IsValid(), p.String(), ErrInvalidProfile, uint8(p))
 }
 func (p PolicyProfile) MarshalText() ([]byte, error) { return p.AppendText(nil) }
 func (p *PolicyProfile) UnmarshalText(t []byte) error {
-	return unmarshalEnumText(p, PolicyProfileInvalid, t, ErrInvalidProfile, ParsePolicyProfile)
+	return engineutil.UnmarshalEnumText(p, PolicyProfileInvalid, t, ErrInvalidProfile, ParsePolicyProfile)
 }
 func (p PolicyProfile) toGateProfile() (gate.PolicyProfileKind, error) {
-	return mapEnum(p, p.IsValid(), ErrInvalidProfile, gate.PolicyProfileInvalid, gate.PolicyProfileDirectOperator, gate.PolicyProfileStrictOperator, gate.PolicyProfileStrictAgent)
+	return engineutil.MapEnum(p, p.IsValid(), ErrInvalidProfile, gate.PolicyProfileInvalid, gate.PolicyProfileDirectOperator, gate.PolicyProfileStrictOperator, gate.PolicyProfileStrictAgent)
 }
 func (f NoElicitFallback) IsValid() bool { return f <= NoElicitFallbackChallenge }
 func (f NoElicitFallback) IsZero() bool  { return f == NoElicitFallbackDeny }
 func (f NoElicitFallback) String() string {
-	return lookupEnumName(uint8(f), "deny(invalid)", "deny", "challenge")
+	return engineutil.LookupEnumName(uint8(f), "deny(invalid)", "deny", "challenge")
 }
 func (f NoElicitFallback) AppendText(b []byte) ([]byte, error) {
-	return appendValidEnumText(b, f.IsValid(), f.String(), ErrInvalidFallback, uint8(f))
+	return engineutil.AppendValidEnumText(b, f.IsValid(), f.String(), ErrInvalidFallback, uint8(f))
 }
 func (f NoElicitFallback) MarshalText() ([]byte, error) { return f.AppendText(nil) }
 func (f *NoElicitFallback) UnmarshalText(t []byte) error {
-	return unmarshalEnumText(f, NoElicitFallbackDeny, t, ErrInvalidFallback, ParseNoElicitFallback)
+	return engineutil.UnmarshalEnumText(f, NoElicitFallbackDeny, t, ErrInvalidFallback, ParseNoElicitFallback)
 }
 func (f NoElicitFallback) toGateFallback() (gate.NoElicitFallback, error) {
-	return mapEnum(f, f.IsValid(), ErrInvalidFallback, gate.NoElicitFallbackDeny, gate.NoElicitFallbackChallenge)
+	return engineutil.MapEnum(f, f.IsValid(), ErrInvalidFallback, gate.NoElicitFallbackDeny, gate.NoElicitFallbackChallenge)
 }
 func (m RequestTTYMode) IsValid() bool { return m >= RequestTTYAuto && m <= RequestTTYForce }
 func (m RequestTTYMode) IsZero() bool  { return m == RequestTTYUnset }
 func (m RequestTTYMode) String() string {
-	return lookupEnumName(uint8(m), "unset", "unset", "auto", "yes", "no", "force")
+	return engineutil.LookupEnumName(uint8(m), "unset", "unset", "auto", "yes", "no", "force")
 }
 func (m RequestTTYMode) AppendText(b []byte) ([]byte, error) {
-	return appendValidEnumText(b, m.IsValid(), m.String(), ErrInvalidRequestTTY, uint8(m))
+	return engineutil.AppendValidEnumText(b, m.IsValid(), m.String(), ErrInvalidRequestTTY, uint8(m))
 }
 func (m RequestTTYMode) MarshalText() ([]byte, error) { return m.AppendText(nil) }
 func (m *RequestTTYMode) UnmarshalText(t []byte) error {
-	return unmarshalEnumText(m, RequestTTYUnset, t, ErrInvalidRequestTTY, ParseRequestTTYMode)
+	return engineutil.UnmarshalEnumText(m, RequestTTYUnset, t, ErrInvalidRequestTTY, ParseRequestTTYMode)
 }
 func (m RequestTTYMode) toSessionTTYMode() (ucsess.RequestTTYMode, error) {
-	return mapEnum(m, m <= RequestTTYForce, ErrInvalidRequestTTY, ucsess.RequestTTYUnset, ucsess.RequestTTYAuto, ucsess.RequestTTYYes, ucsess.RequestTTYNo, ucsess.RequestTTYForce)
+	return engineutil.MapEnum(m, m <= RequestTTYForce, ErrInvalidRequestTTY, ucsess.RequestTTYUnset, ucsess.RequestTTYAuto, ucsess.RequestTTYYes, ucsess.RequestTTYNo, ucsess.RequestTTYForce)
 }
 
 // HaltInfo 描述 Engine 底层安全门控首次进入不可逆 Halted 熔断态时的只读诊断快照（ADR-008）；零值恒无效并失败关闭。
@@ -153,49 +140,16 @@ func haltInfoFromGate(info gate.HaltInfo) HaltInfo {
 }
 
 // HaltInfo 零值安全只读访问器。
-func (h HaltInfo) IsValid() bool       { return h.valid && h.inner.IsValid() }
-func (h HaltInfo) IsZero() bool        { return !h.IsValid() }
-func (h HaltInfo) ProcessID() string   { return validOrZero(h.IsValid(), h.inner.ProcessID().String()) }
-func (h HaltInfo) Reason() string      { return validOrZero(h.IsValid(), h.inner.Reason()) }
-func (h HaltInfo) Cause() error        { return validOrZero(h.IsValid(), h.inner.Cause()) }
-func (h HaltInfo) HaltedAt() time.Time { return validOrZero(h.IsValid(), h.inner.HaltedAt()) }
+func (h HaltInfo) IsValid() bool { return h.valid && h.inner.IsValid() }
+func (h HaltInfo) IsZero() bool  { return !h.IsValid() }
+func (h HaltInfo) ProcessID() string {
+	return engineutil.ValidOrZero(h.IsValid(), h.inner.ProcessID().String())
+}
+func (h HaltInfo) Reason() string { return engineutil.ValidOrZero(h.IsValid(), h.inner.Reason()) }
+func (h HaltInfo) Cause() error   { return engineutil.ValidOrZero(h.IsValid(), h.inner.Cause()) }
+func (h HaltInfo) HaltedAt() time.Time {
+	return engineutil.ValidOrZero(h.IsValid(), h.inner.HaltedAt())
+}
 func (h HaltInfo) OperationID() algebraic.Option[security.OperationID] {
-	return validOrZero(h.IsValid(), h.inner.OperationID())
-}
-
-func validOrZero[T any](valid bool, v T) T {
-	if !valid {
-		return zeroVal[T]()
-	}
-	return v
-}
-func mapEnum[F ~uint8, T any](v F, ok bool, baseErr error, table ...T) (T, error) {
-	if ok && int(v) < len(table) {
-		return table[v], nil
-	}
-	return zeroVal[T](), domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.Int("value", int(v)))
-}
-func lookupEnumName(idx uint8, fallback string, names ...string) string {
-	if int(idx) < len(names) {
-		return names[idx]
-	}
-	return fallback
-}
-func appendValidEnumText(b []byte, valid bool, name string, baseErr error, raw uint8) ([]byte, error) {
-	if !valid {
-		return nil, domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.Int("value", int(raw)))
-	}
-	return append(b, name...), nil
-}
-func unmarshalEnumText[T any](dst *T, zero T, text []byte, nilErr error, parse func(string) (T, error)) error {
-	if dst == nil {
-		return nilErr
-	}
-	parsed, err := parse(string(text))
-	if err != nil {
-		*dst = zero
-		return err
-	}
-	*dst = parsed
-	return nil
+	return engineutil.ValidOrZero(h.IsValid(), h.inner.OperationID())
 }

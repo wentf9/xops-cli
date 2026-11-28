@@ -3,10 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/mux"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
@@ -100,13 +100,4 @@ func (h *muxActivityHub) notify(ctx context.Context, socketAddr string, kind mux
 		h.mu.Unlock()
 	}
 }
-func normalizeMuxSocketKey(raw string) string {
-	s := strings.ReplaceAll(strings.TrimPrefix(strings.TrimSpace(raw), `\\?\`), `\`, "/")
-	for strings.HasPrefix(s, "./") {
-		s = strings.TrimPrefix(s, "./")
-	}
-	if len(s) >= 2 && s[1] == ':' && s[0] >= 'A' && s[0] <= 'Z' {
-		s = strings.ToLower(s[:1]) + s[1:]
-	}
-	return s
-}
+func normalizeMuxSocketKey(raw string) string { return engineutil.NormalizeMuxSocketKey(raw) }

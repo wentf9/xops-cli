@@ -19,6 +19,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -156,7 +157,7 @@ type managedMuxMaster struct {
 	doneCh, relReady                        chan struct{}
 	closed                                  atomic.Bool
 	connCloseOnce, workCloseOnce, closeOnce sync.Once
-	serveErr                                firstErr
+	serveErr                                sessplan.FirstErr
 	relMu                                   sync.Mutex
 	releaseFn                               func()
 }
@@ -192,6 +193,7 @@ func (s *Service) startManagedMuxMaster(leaseCtx, revokeCtx context.Context, con
 	_ = mm.Close()
 	return nil, err
 }
+
 func (m *managedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forwarder ports.ForwarderPort, clk ports.Clock, readyCh chan struct{}, startErrCh chan error) error {
 	if err := m.reaperNursery.Go(m.runAutoRelease); err != nil {
 		return err
@@ -210,11 +212,11 @@ func (m *managedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forward
 			return muxPort.Serve(serveCtx, ln, m.conn, forwarder)
 		})
 		if !bound {
-			startErrCh <- firstNonNilErr(err, ErrMuxMasterUnavailable)
+			startErrCh <- sessplan.FirstNonNilErr(err, ErrMuxMasterUnavailable)
 			return err
 		}
 		if err != nil && !errors.Is(err, context.Canceled) {
-			m.serveErr.record(err)
+			m.serveErr.Record(err)
 		}
 		return nil
 	}); err != nil {
@@ -225,6 +227,7 @@ func (m *managedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forward
 	}
 	return nil
 }
+
 func (m *managedMuxMaster) runPersistTimer(ctx context.Context, clk ports.Clock, idle time.Duration) error {
 	tm := clk.NewTimer(idle)
 	defer tm.Stop()
@@ -247,12 +250,13 @@ func (m *managedMuxMaster) runPersistTimer(ctx context.Context, clk ports.Clock,
 			}
 			close(req.ack)
 		case <-fireCh:
-			m.serveErr.record(ErrMuxPersistExpired)
+			m.serveErr.Record(ErrMuxPersistExpired)
 			m.workNursery.Cancel(ErrMuxPersistExpired)
 			return nil
 		}
 	}
 }
+
 func (m *managedMuxMaster) runAutoRelease(rCtx context.Context) error {
 	select {
 	case <-rCtx.Done():
@@ -274,6 +278,7 @@ func (m *managedMuxMaster) runAutoRelease(rCtx context.Context) error {
 	}
 	return nil
 }
+
 func (m *managedMuxMaster) bindAutoRelease(fn func()) {
 	m.relMu.Lock()
 	if !m.relClosed {
@@ -282,6 +287,7 @@ func (m *managedMuxMaster) bindAutoRelease(fn func()) {
 	}
 	m.relMu.Unlock()
 }
+
 func (m *managedMuxMaster) touchDelta(ctx context.Context, delta int) {
 	if m == nil || !m.valid || m.closed.Load() {
 		return
@@ -303,33 +309,39 @@ func (m *managedMuxMaster) touchDelta(ctx context.Context, delta int) {
 	case <-ctx.Done():
 	}
 }
+
 func (m *managedMuxMaster) closeConnOnce() error {
 	var err error
-	m.connCloseOnce.Do(func() { err = closeClosers(m.conn) })
+	m.connCloseOnce.Do(func() { err = sessplan.CloseClosers(m.conn) })
 	return err
 }
+
 func (m *managedMuxMaster) closeWork(cause error) {
 	m.workCloseOnce.Do(func() {
 		m.closed.Store(true)
 		m.workNursery.Cancel(cause)
-		m.serveErr.record(errors.Join(m.workNursery.Close(), m.closeConnOnce()))
+		m.serveErr.Record(errors.Join(m.workNursery.Close(), m.closeConnOnce()))
 	})
 }
+
 func (m *managedMuxMaster) IsValid() bool {
 	return m != nil && m.valid && !m.closed.Load() && m.conn != nil && m.conn.IsAlive()
 }
+
 func (m *managedMuxMaster) waitErr() error {
 	if m == nil || !m.valid {
 		return ports.ErrClosed
 	}
-	if err := m.serveErr.get(); err != nil && !errors.Is(err, ErrMuxPersistExpired) {
+	if err := m.serveErr.Get(); err != nil && !errors.Is(err, ErrMuxPersistExpired) {
 		return err
 	}
 	return nil
 }
+
 func (m *managedMuxMaster) snapshot(hs pool.HandleStatus) ControlMasterStatus {
-	return ControlMasterStatus{handleStatus: hs, socketPath: m.socketPath, effectiveMaster: m.effectiveMaster, effectivePersist: m.effectivePersist, active: hs.Active() && m.IsValid(), err: m.serveErr.get(), valid: true}
+	return ControlMasterStatus{handleStatus: hs, socketPath: m.socketPath, effectiveMaster: m.effectiveMaster, effectivePersist: m.effectivePersist, active: hs.Active() && m.IsValid(), err: m.serveErr.Get(), valid: true}
 }
+
 func (m *managedMuxMaster) Close() error {
 	if m == nil || !m.valid {
 		return nil
@@ -342,17 +354,17 @@ func (m *managedMuxMaster) Close() error {
 		m.reaperNursery.Cancel(ports.ErrClosed)
 		_ = m.reaperNursery.Close()
 	})
-	return m.serveErr.get()
+	return m.serveErr.Get()
 }
 
 // StartControlMaster 启动受管 ControlMaster（-M / ControlPersist）或在 auto/autoask 模式下复用活跃主进程：
 // 严格消费 ControlPolicy.EffectiveMaster() 与 EffectivePersist() 失败关闭投影，绝不绕过 Path 禁用校验。
 func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterRequest) (ControlMasterInfo, error) {
-	defer closeStream(req.OperationStream)
+	defer sessplan.CloseStream(req.OperationStream)
 	if err := s.validateMuxBaseCall(ctx, req.Plan, req.Risk); err != nil {
 		return ControlMasterInfo{}, err
 	}
-	targetHop, nodeID, err := resolvePlanTargetAndNode(req.Plan, req.NodeID)
+	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
 	if err != nil {
 		return ControlMasterInfo{}, err
 	}
@@ -361,17 +373,17 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	if effMaster == option.ControlMasterNo || effMaster == option.ControlMasterUnset {
 		return ControlMasterInfo{}, domi18n.EF(ErrControlMasterDisabled, domi18n.KeyUCSessMuxDisabledInfo, domi18n.Str("mode", effMaster.String()))
 	}
-	sockPath, err := expandControlPath(targetHop, cp.Path(), s.cfg.Env)
+	sockPath, err := sessplan.ExpandControlPath(targetHop, cp.Path(), s.cfg.Env)
 	if err != nil {
 		return ControlMasterInfo{}, err
 	}
-	gateReq, err := buildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, req.Risk.OrElse(security.RiskModerate), nil, req.Approval, req.OperationStream)
+	gateReq, err := sessplan.BuildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, req.Risk.OrElse(security.RiskModerate), nil, req.Approval, req.OperationStream)
 	if err != nil {
 		return ControlMasterInfo{}, err
 	}
 	var info ControlMasterInfo
 	if _, _, gateErr := runAuthorized[security.CapTunnel](ctx, s, req.Plan.PlanDigest(), nodeID, "mux_master_start", gateReq, req.OperationStream, false,
-		func(authCtx context.Context, binding security.OperationBinding, _ *operationEmitter) (execution.ExecutionOutcome, error) {
+		func(authCtx context.Context, binding security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
 			return nil, s.execStartControlMaster(authCtx, req.Plan, nodeID, binding, sockPath, effMaster, effPersist, &info)
 		}); gateErr != nil {
 		if h, ok := info.handle.Get(); ok && h.IsValid() {
@@ -381,13 +393,14 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	}
 	return info, nil
 }
+
 func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.SealedConnectionPlan, nodeID string, binding security.OperationBinding, sockPath pathalg.LocalSourcePath, effMaster option.ControlMasterMode, effPersist option.ControlPersistSpec, outInfo *ControlMasterInfo) error {
 	if reused, rInfo, rErr := s.tryReuseControlMaster(authCtx, nodeID, sockPath, effMaster, effPersist); rErr != nil || reused {
 		*outInfo = rInfo
 		return rErr
 	}
 	if effMaster == option.ControlMasterAsk || effMaster == option.ControlMasterAutoAsk {
-		if err := confirmMuxMasterWith(authCtx, s.cfg.Interaction, nodeID, domi18n.NewMessage(domi18n.KeyInteractMuxStartBody)); err != nil {
+		if err := sessplan.ConfirmMuxMaster(authCtx, s.cfg.Interaction, nodeID, domi18n.NewMessage(domi18n.KeyInteractMuxStartBody)); err != nil {
 			return err
 		}
 	}
@@ -410,6 +423,7 @@ func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.
 		return nil
 	})
 }
+
 func (s *Service) tryReuseControlMaster(ctx context.Context, nodeID string, sockPath pathalg.LocalSourcePath, effMaster option.ControlMasterMode, effPersist option.ControlPersistSpec) (bool, ControlMasterInfo, error) {
 	if effMaster != option.ControlMasterAuto && effMaster != option.ControlMasterAutoAsk {
 		return false, ControlMasterInfo{}, nil
@@ -422,29 +436,13 @@ func (s *Service) tryReuseControlMaster(ctx context.Context, nodeID string, sock
 		return false, ControlMasterInfo{}, err
 	}
 	if effMaster == option.ControlMasterAutoAsk {
-		if err := confirmMuxMasterWith(ctx, s.cfg.Interaction, nodeID, domi18n.NewMessage(domi18n.KeyInteractMuxReuseBody)); err != nil {
+		if err := sessplan.ConfirmMuxMaster(ctx, s.cfg.Interaction, nodeID, domi18n.NewMessage(domi18n.KeyInteractMuxReuseBody)); err != nil {
 			return false, ControlMasterInfo{}, err
 		}
 	}
 	closedCh := make(chan struct{})
 	close(closedCh)
 	return true, ControlMasterInfo{socketPath: sockPath, reusedExisting: true, masterPID: resp.MasterPID(), effectiveMaster: effMaster, effectivePersist: effPersist, doneCh: closedCh, valid: true}, nil
-}
-func confirmMuxMasterWith(ctx context.Context, interaction ports.InteractionPort, nodeID string, bodyMsg domi18n.Message) error {
-	if interaction == nil || !interaction.CanInteract() {
-		return domi18n.WrapS(ErrMuxMasterUnavailable, ports.ErrInteractionUnavailable, domi18n.KeyUCSessMuxAskNeedsTTY)
-	}
-	tMsg := domi18n.NewMessage(domi18n.KeyInteractMuxConfirmTitle)
-	cReq, err := ports.NewConfirmRequest(ports.ConfirmRequestSpec{Title: tMsg.Canonical(), Message: bodyMsg.Canonical(), Subject: nodeID, Risk: security.RiskModerate, TitleMessage: algebraic.Some(tMsg), BodyMessage: algebraic.Some(bodyMsg)})
-	if err != nil {
-		return err
-	}
-	if verdict, err := interaction.Confirm(ctx, cReq); err != nil {
-		return domi18n.WrapSentinel(ErrMuxMasterUnavailable, err)
-	} else if !verdict.Allowed() {
-		return domi18n.EF(ErrMuxMasterUnavailable, domi18n.KeyUCSessMuxRejected)
-	}
-	return nil
 }
 
 // InspectControlMaster / TouchControlMaster / StopControlMaster 提供受管 ControlMaster 句柄的状态快照、活跃续期与有序停机。

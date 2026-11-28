@@ -17,13 +17,8 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
-)
-
-const (
-	defaultPTYBufferBytes = 1 << 20  // 单个持久 PTY 默认输出缓冲上限 1 MiB
-	maxPTYBufferBytes     = 16 << 20 // 单个持久 PTY 最大输出缓冲上限 16 MiB
-	defaultPTYReadBytes   = 64 << 10 // 单次 ReadPTY 默认最大读取 64 KiB
 )
 
 // OpenPTYRequest 描述在连接池世代 SlotMap 上创建跨请求持久 PTY 会话的强类型输入（ADR-009 / P3-T2）。
@@ -120,19 +115,19 @@ func startManagedPTY(leaseCtx, revokeCtx context.Context, conn ports.TransportCo
 	if err := leaseCtx.Err(); err != nil {
 		return nil, err
 	}
-	hsCtx, cleanupHS := deriveHandshakeContext(leaseCtx, revokeCtx)
+	hsCtx, cleanupHS := sessplan.DeriveHandshakeContext(leaseCtx, revokeCtx)
 	defer cleanupHS()
 	sess, err := conn.OpenSession(hsCtx)
 	if err != nil {
 		return nil, err
 	}
-	inPipe, outPipe, errPipe, err := claimSessionPipes(sess)
+	inPipe, outPipe, errPipe, err := sessplan.ClaimSessionPipes(sess)
 	if err == nil {
 		// StartShell 持留 revokeCtx 驱动会话生命周期，同时挂接 leaseCtx 同步中止钩子确保建链期及时响应调用方取消。
-		stopStartAbort := registerSyncAbort(leaseCtx, func() { _ = sess.Close() })
+		stopStartAbort := sessplan.RegisterSyncAbort(leaseCtx, func() { _ = sess.Close() })
 		err = sess.StartShell(revokeCtx, ports.ExecStreams{PTY: algebraic.Some(ptyReq), Env: sendEnv})
 		stopStartAbort()
-		err = firstNonNilErr(err, leaseCtx.Err())
+		err = sessplan.FirstNonNilErr(err, leaseCtx.Err())
 	}
 	var n *conc.Nursery
 	if err == nil {
@@ -155,6 +150,7 @@ func startManagedPTY(leaseCtx, revokeCtx context.Context, conn ports.TransportCo
 	}
 	return mp, nil
 }
+
 func (p *managedPTY) pumpReader(r io.Reader) {
 	defer func() {
 		p.mu.Lock()
@@ -184,14 +180,17 @@ func (p *managedPTY) pumpReader(r io.Reader) {
 		}
 	}
 }
+
 func (p *managedPTY) broadcastLocked() { close(p.readNotify); p.readNotify = make(chan struct{}) }
 func (p *managedPTY) IsValid() bool    { return p != nil && p.valid && !p.closed.Load() }
+
 func (p *managedPTY) revokedErr(ctx context.Context) error {
 	if p.closed.Load() || p.revokeCtx.Err() != nil || ctx.Err() != nil {
-		return firstNonNilErr(context.Cause(p.revokeCtx), context.Cause(ctx), ctx.Err(), ErrPTYClosed)
+		return sessplan.FirstNonNilErr(context.Cause(p.revokeCtx), context.Cause(ctx), ctx.Err(), ErrPTYClosed)
 	}
 	return nil
 }
+
 func (p *managedPTY) closeResources() error {
 	var err error
 	p.resCloseOnce.Do(func() {
@@ -199,10 +198,11 @@ func (p *managedPTY) closeResources() error {
 		p.mu.Lock()
 		p.broadcastLocked()
 		p.mu.Unlock()
-		err = closeClosers(p.inPipe, p.sess, p.conn)
+		err = sessplan.CloseClosers(p.inPipe, p.sess, p.conn)
 	})
 	return err
 }
+
 func (p *managedPTY) Close() error {
 	if p == nil || !p.valid {
 		return nil
@@ -213,6 +213,7 @@ func (p *managedPTY) Close() error {
 	})
 	return p.closeErr
 }
+
 func (p *managedPTY) read(ctx context.Context, maxBytes int, wait bool) (PTYReadResult, error) {
 	for {
 		p.mu.Lock()
@@ -236,12 +237,13 @@ func (p *managedPTY) read(ctx context.Context, maxBytes int, wait bool) (PTYRead
 		select {
 		case <-ch:
 		case <-p.revokeCtx.Done():
-			return PTYReadResult{}, firstNonNilErr(context.Cause(p.revokeCtx), context.Cause(ctx), ErrPTYClosed)
+			return PTYReadResult{}, sessplan.FirstNonNilErr(context.Cause(p.revokeCtx), context.Cause(ctx), ErrPTYClosed)
 		case <-ctx.Done():
-			return PTYReadResult{}, firstNonNilErr(context.Cause(ctx), ctx.Err(), ErrPTYClosed)
+			return PTYReadResult{}, sessplan.FirstNonNilErr(context.Cause(ctx), ctx.Err(), ErrPTYClosed)
 		}
 	}
 }
+
 func (p *managedPTY) withWriteLock(ctx context.Context, fn func() error) error {
 	return p.writeMu.WithLock(ctx, func() error {
 		if err := p.revokedErr(ctx); err != nil {
@@ -253,6 +255,7 @@ func (p *managedPTY) withWriteLock(ctx context.Context, fn func() error) error {
 		return fn()
 	})
 }
+
 func (p *managedPTY) write(ctx context.Context, data []byte) (int, error) {
 	var n int
 	return n, p.withWriteLock(ctx, func() error {
@@ -264,6 +267,7 @@ func (p *managedPTY) write(ctx context.Context, data []byte) (int, error) {
 		return err
 	})
 }
+
 func (p *managedPTY) resize(ctx context.Context, sz ports.TerminalSize) error {
 	return p.withWriteLock(ctx, func() error {
 		if err := p.sess.ResizePTY(ctx, sz); err != nil {
@@ -275,9 +279,11 @@ func (p *managedPTY) resize(ctx context.Context, sz ports.TerminalSize) error {
 		return nil
 	})
 }
+
 func (p *managedPTY) signal(ctx context.Context, sig string) error {
 	return p.withWriteLock(ctx, func() error { return p.sess.Signal(ctx, sig) })
 }
+
 func (p *managedPTY) snapshot(hs pool.HandleStatus) PTYStatus {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -287,47 +293,48 @@ func (p *managedPTY) snapshot(hs pool.HandleStatus) PTYStatus {
 // OpenPTY 在连接池世代 SlotMap 上创建跨请求持久 PTY 会话并返回强类型 ManagedHandle[plan.KindPTY]：
 // 严格遵循 gate.WithAuthorized[security.CapExecute] 包裹 pool.WithLease 与 pool.RegisterLeaseHandleWith。
 func (s *Service) OpenPTY(ctx context.Context, req OpenPTYRequest) (plan.ManagedHandle[plan.KindPTY], error) {
-	defer closeStream(req.OperationStream)
+	defer sessplan.CloseStream(req.OperationStream)
 	targetHop, nodeID, ptyReq, maxBuf, err := s.prepareOpenPTY(ctx, req)
 	if err != nil {
-		return zeroVal[plan.ManagedHandle[plan.KindPTY]](), err
+		return sessplan.ZeroVal[plan.ManagedHandle[plan.KindPTY]](), err
 	}
-	gateReq, err := buildGateReq[security.CapExecute](gateReqInput{
-		plan: req.Plan, targetHop: targetHop, nodeID: nodeID, action: "pty_open",
-		summary:  "open persistent PTY on " + nodeID + " (" + ptyReq.Term() + ")",
-		risk:     req.Risk.OrElse(security.RiskModerate),
-		params:   map[string]string{"user": targetHop.Username().String(), "term": ptyReq.Term(), "cols": strconv.FormatUint(uint64(ptyReq.Size().Cols()), 10), "rows": strconv.FormatUint(uint64(ptyReq.Size().Rows()), 10)},
-		approval: req.Approval, stream: req.OperationStream,
+	gateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
+		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "pty_open",
+		Summary:  "open persistent PTY on " + nodeID + " (" + ptyReq.Term() + ")",
+		Risk:     req.Risk.OrElse(security.RiskModerate),
+		Params:   map[string]string{"user": targetHop.Username().String(), "term": ptyReq.Term(), "cols": strconv.FormatUint(uint64(ptyReq.Size().Cols()), 10), "rows": strconv.FormatUint(uint64(ptyReq.Size().Rows()), 10)},
+		Approval: req.Approval, Stream: req.OperationStream,
 	})
 	if err != nil {
-		return zeroVal[plan.ManagedHandle[plan.KindPTY]](), err
+		return sessplan.ZeroVal[plan.ManagedHandle[plan.KindPTY]](), err
 	}
-	sendEnv := s.filterSendEnv(targetHop)
+	sendEnv := sessplan.FilterSendEnv(targetHop, s.cfg.Env)
 	return registerAuthorizedHandle[security.CapExecute, plan.KindPTY](ctx, s, req.Plan, nodeID, "pty_open", gateReq, req.OperationStream,
 		func(leaseCtx, revokeCtx context.Context, conn ports.TransportConn) (*managedPTY, error) {
 			return startManagedPTY(leaseCtx, revokeCtx, conn, ptyReq, sendEnv, maxBuf)
 		})
 }
+
 func (s *Service) prepareOpenPTY(ctx context.Context, req OpenPTYRequest) (plan.HopSpec, string, ports.PTYRequest, int, error) {
-	zh, zp := zeroVal[plan.HopSpec](), zeroVal[ports.PTYRequest]()
+	zh, zp := sessplan.ZeroVal[plan.HopSpec](), sessplan.ZeroVal[ports.PTYRequest]()
 	if err := s.validateBaseCall(ctx, req.Plan, RequestTTYUnset, req.Risk); err != nil {
 		return zh, "", zp, 0, err
 	}
-	if req.MaxBufferBytes < 0 || req.MaxBufferBytes > maxPTYBufferBytes {
-		return zh, "", zp, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRange, domi18n.Str("field", "MaxBufferBytes"), domi18n.Int("value", req.MaxBufferBytes), domi18n.Int("min", 0), domi18n.Int("max", maxPTYBufferBytes))
+	if req.MaxBufferBytes < 0 || req.MaxBufferBytes > sessplan.MaxPTYBufferBytes {
+		return zh, "", zp, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRange, domi18n.Str("field", "MaxBufferBytes"), domi18n.Int("value", req.MaxBufferBytes), domi18n.Int("min", 0), domi18n.Int("max", sessplan.MaxPTYBufferBytes))
 	}
 	if req.MaxBufferBytes == 0 {
-		req.MaxBufferBytes = defaultPTYBufferBytes
+		req.MaxBufferBytes = sessplan.DefaultPTYBufferBytes
 	}
 	sz, hasSz := req.Size.Get()
 	if hasSz && !sz.IsValid() {
 		return zh, "", zp, 0, domi18n.WrapSentinel(ErrInvalidRequest, ports.ErrInvalidTTYSize)
 	}
-	ptyReq, err := buildPTYRequest(resolvePTYTerm(req.Term, s.cfg.Env), sz)
+	ptyReq, err := sessplan.BuildPTYRequest(sessplan.ResolvePTYTerm(req.Term, s.cfg.Env), sz)
 	if err != nil {
 		return zh, "", zp, 0, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
-	targetHop, nodeID, err := resolvePlanTargetAndNode(req.Plan, req.NodeID)
+	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
 	return targetHop, nodeID, ptyReq, req.MaxBufferBytes, err
 }
 
@@ -340,13 +347,14 @@ func (s *Service) ReadPTY(ctx context.Context, req PTYReadRequest) (res PTYReadR
 		return res, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "MaxBytes"))
 	}
 	if req.MaxBytes == 0 {
-		req.MaxBytes = defaultPTYReadBytes
+		req.MaxBytes = sessplan.DefaultPTYReadBytes
 	}
 	return res, pool.WithManagedHandle[plan.KindPTY, ptyResource](ctx, s.cfg.Pool, req.Handle, func(hCtx context.Context, pty ptyResource) error {
 		res, err = pty.read(hCtx, req.MaxBytes, req.Wait)
 		return err
 	})
 }
+
 func (s *Service) WritePTY(ctx context.Context, handle plan.ManagedHandle[plan.KindPTY], data []byte) (n int, err error) {
 	if err = s.validateActiveHandleOp(ctx, handle.IsValid()); err != nil {
 		return 0, err
@@ -356,6 +364,7 @@ func (s *Service) WritePTY(ctx context.Context, handle plan.ManagedHandle[plan.K
 		return err
 	})
 }
+
 func (s *Service) ResizePTY(ctx context.Context, handle plan.ManagedHandle[plan.KindPTY], size ports.TerminalSize) error {
 	if err := s.validateActiveHandleOp(ctx, handle.IsValid()); err != nil {
 		return err
@@ -365,6 +374,7 @@ func (s *Service) ResizePTY(ctx context.Context, handle plan.ManagedHandle[plan.
 	}
 	return pool.WithManagedHandle[plan.KindPTY, ptyResource](ctx, s.cfg.Pool, handle, func(hCtx context.Context, pty ptyResource) error { return pty.resize(hCtx, size) })
 }
+
 func (s *Service) SignalPTY(ctx context.Context, handle plan.ManagedHandle[plan.KindPTY], sig string) error {
 	if err := s.validateActiveHandleOp(ctx, handle.IsValid()); err != nil {
 		return err
@@ -374,9 +384,11 @@ func (s *Service) SignalPTY(ctx context.Context, handle plan.ManagedHandle[plan.
 	}
 	return pool.WithManagedHandle[plan.KindPTY, ptyResource](ctx, s.cfg.Pool, handle, func(hCtx context.Context, pty ptyResource) error { return pty.signal(hCtx, sig) })
 }
+
 func (s *Service) InspectPTY(ctx context.Context, handle plan.ManagedHandle[plan.KindPTY]) (PTYStatus, error) {
 	return inspectManagedHandle[plan.KindPTY, PTYStatus](ctx, s, handle)
 }
+
 func (s *Service) ClosePTY(ctx context.Context, handle plan.ManagedHandle[plan.KindPTY]) error {
 	return releaseManagedHandle[plan.KindPTY](ctx, s, handle)
 }

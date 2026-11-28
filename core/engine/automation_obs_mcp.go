@@ -6,49 +6,19 @@ import (
 	"net"
 	"net/http"
 
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime"
-	mcptools "github.com/wentf9/xops-cli/core/internal/mcpruntime/tools"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
 )
 
-// toAutoTargetNodes 将公开 ResolvedTarget 切片直接转换为 automation.TargetNode：
-// 托管目标直接消费解析期快照的不可变 Tags 与 DefaultProfile，严禁隐式二次 ListNodes 门控与幽灵审计。
-func toAutoTargetNodes(targets []ResolvedTarget) ([]ucauto.TargetNode, error) {
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	out := make([]ucauto.TargetNode, 0, len(targets))
-	for i, t := range targets {
-		if !t.IsValid() {
-			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
-		}
-		nid, err := mcptools.SynthesizeTargetNodeID(t.NodeID(), t.OriginKind(), t.Plan())
-		if err != nil {
-			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", t.NodeID()))
-		}
-		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: t.Plan()}
-		if t.OriginKind() == option.OriginManaged {
-			spec.Tags, spec.DefaultProfile = t.Tags(), t.DefaultProfile()
-		}
-		tn, err := ucauto.NewTargetNode(spec)
-		if err != nil {
-			return nil, domi18n.WrapSentinel(ErrInvalidRequest, err)
-		}
-		out = append(out, tn)
-	}
-	return out, nil
-}
-
 // BatchExec / RunPlaybook 执行受 Nursery 监督的跨节点批量命令与 Playbook 编排，并在全路径确保事件流确定性 EOF。
 func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExecReport, error) {
-	defer closeOpStreams(req.OperationStream, req.NodeStreams)
+	defer engineutil.CloseOpStreams(req.OperationStream, req.NodeStreams)
 	return runOp(e, ctx, func(c context.Context) (BatchExecReport, error) {
-		nodes, err := toAutoTargetNodes(req.Targets)
+		nodes, err := engineutil.ToAutoTargetNodes(req.Targets)
 		if err != nil {
 			return zeroVal[BatchExecReport](), err
 		}
@@ -60,9 +30,9 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 	})
 }
 func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (PlaybookRunResult, error) {
-	defer closeOpStreams(req.OperationStream, req.NodeStreams)
+	defer engineutil.CloseOpStreams(req.OperationStream, req.NodeStreams)
 	return runOp(e, ctx, func(c context.Context) (PlaybookRunResult, error) {
-		nodes, err := toAutoTargetNodes(req.Targets)
+		nodes, err := engineutil.ToAutoTargetNodes(req.Targets)
 		if err != nil {
 			return zeroVal[PlaybookRunResult](), err
 		}

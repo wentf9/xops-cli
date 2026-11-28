@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -43,11 +44,11 @@ func (r *Registry) callNodes(ctx context.Context, rawArgs jsontext.Value) (proto
 	if r.inventory == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InventoryService"))
 	}
-	args, err := decodeToolArgs[nodesArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[nodesArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	risk, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	risk, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -155,7 +156,7 @@ func (r *Registry) nodesQueryNode(ctx context.Context, args nodesArgs, qReq ucin
 }
 
 func (r *Registry) nodesMutate(ctx context.Context, args nodesArgs, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (protocol.CallToolResult, error) {
-	expRev, err := parseOptionalRevision(args.ExpectedRevision)
+	expRev, err := toolutil.ParseOptionalRevision(args.ExpectedRevision)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -180,7 +181,7 @@ func (r *Registry) nodesMutate(ctx context.Context, args nodesArgs, risk algebra
 }
 
 func (r *Registry) nodesMutateHost(ctx context.Context, args nodesArgs, expRev algebraic.Option[ports.Revision], risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (ucinv.MutationResult, error) {
-	zeroRes := zeroVal[ucinv.MutationResult]()
+	zeroRes := toolutil.ZeroVal[ucinv.MutationResult]()
 	if args.Action == "delete_host" {
 		id, err := inventory.ParseHostID(args.ID)
 		if err != nil {
@@ -202,7 +203,7 @@ func (r *Registry) nodesMutateHost(ctx context.Context, args nodesArgs, expRev a
 }
 
 func (r *Registry) nodesMutateIdentity(ctx context.Context, args nodesArgs, expRev algebraic.Option[ports.Revision], risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (ucinv.MutationResult, error) {
-	zeroRes := zeroVal[ucinv.MutationResult]()
+	zeroRes := toolutil.ZeroVal[ucinv.MutationResult]()
 	if args.Action == "delete_identity" {
 		id, err := inventory.ParseIdentityID(args.ID)
 		if err != nil {
@@ -228,7 +229,7 @@ func (r *Registry) nodesMutateIdentity(ctx context.Context, args nodesArgs, expR
 }
 
 func (r *Registry) nodesMutateNode(ctx context.Context, args nodesArgs, expRev algebraic.Option[ports.Revision], risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (ucinv.MutationResult, error) {
-	zeroRes := zeroVal[ucinv.MutationResult]()
+	zeroRes := toolutil.ZeroVal[ucinv.MutationResult]()
 	if args.Action == "delete_node" {
 		id, err := inventory.ParseNodeID(args.ID)
 		if err != nil {
@@ -355,7 +356,7 @@ func (r *Registry) nodesImport(
 			Report       inventory.ImportReport `json:"report"`
 		}{prev.BaseRevision(), prev.Report()})
 	}
-	expRev, err := parseOptionalRevision(args.ExpectedRevision)
+	expRev, err := toolutil.ParseOptionalRevision(args.ExpectedRevision)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}

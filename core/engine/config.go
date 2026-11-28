@@ -2,31 +2,15 @@ package engine
 
 import (
 	"context"
-	"errors"
-	"io"
 	"net"
-	"sync"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/dial"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/forward"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/hostkey"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/mux"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/priv"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/probe"
-	"github.com/wentf9/xops-cli/core/internal/sshnet/sftp"
-	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -50,7 +34,7 @@ func DefaultGuardrailConfig() GuardrailConfig {
 
 // DialContextFunc 与 RemoteFSFunc 定义底层网络拨号与外置自定义/仿真传输的远端文件系统工厂签名。
 // 注意：RemoteFSFunc 仅接收协议无关的 ports.TransportConn（不可访问未导出 *ssh.Client），专用于自定义或仿真 Dialer 覆写；
-// 真实 sshnet/sftp 已在 buildRealDialer 中直接经 dial.Config.OpenRemoteFS 注入 sftp.Open。
+// 真实 sshnet/sftp 已在 engineutil.BuildDialerPort 中直接经 dial.Config.OpenRemoteFS 注入 sftp.Open。
 type (
 	DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 	RemoteFSFunc    func(ctx context.Context, conn ports.TransportConn) (ports.RemoteFSPort, error)
@@ -98,7 +82,7 @@ type Config struct {
 	TUNDevice           ports.TUNDevicePort
 	MuxSocket           ports.MuxSocketPort // 为 nil 时默认装配真实 sshnet/mux.NewMuxSocket
 	Dialer              ports.DialerPort    // 为 nil 时默认装配真实 sshnet/dial（含 sftp.Open）+ sshnet/hostkey
-	RemoteFS            RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 buildRealDialer 注入 sftp.Open
+	RemoteFS            RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 BuildDialerPort 注入 sftp.Open
 
 	// 拨号、全局选项、跳板深度、转发安全开关、限流分片、事件总线与连接池调优参数（全可选，0/false/None 取安全失败关闭默认值）。
 	DialContext                                                                  DialContextFunc
@@ -114,299 +98,66 @@ type Config struct {
 	OnHalt                                                                       OnHaltFunc // 熔断后触发至多一次（位于 pool.GateHalted 之后）
 }
 
-func compileGuardrailPolicy(cfg GuardrailConfig) (gate.GuardrailPolicy, error) {
-	fb, err := cfg.NoElicitFallback.toGateFallback()
-	if err != nil {
-		return zeroVal[gate.GuardrailPolicy](), wrapCfgFieldErr("NoElicitFallback", err)
-	}
-	rules := append(make([]pathalg.ProtectedRule, 0, len(cfg.ProtectedRules)+len(cfg.ProtectedPatterns)), cfg.ProtectedRules...)
-	for _, pat := range cfg.ProtectedPatterns {
-		r, pErr := pathalg.ParseProtectedRule(pat)
-		if pErr != nil {
-			return zeroVal[gate.GuardrailPolicy](), domi18n.WrapS(ErrInvalidConfig, pErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "ProtectedPatterns"), domi18n.BoundStr("value", pat))
-		}
-		rules = append(rules, r)
-	}
-	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
-		ApprovalThreshold: cfg.ApprovalThreshold, NoElicitFallback: fb, NodeOverrides: cfg.NodeOverrides,
-		ProtectedRules: rules, ProtectedPathRisk: cfg.ProtectedPathRisk, ApprovalTTL: cfg.ApprovalTTL,
-		MaxPendingChallenges: cfg.MaxPendingChallenges, MaxReplayHistory: cfg.MaxReplayHistory,
-	})
-	return pol, wrapCfgFieldErr("GuardrailPolicy", err)
-}
 func validateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolicy, error) {
 	zeroPol := zeroVal[gate.GuardrailPolicy]()
 	prof, err := cfg.Profile.toGateProfile()
 	if err != nil {
-		return gate.PolicyProfileInvalid, zeroPol, wrapCfgFieldErr("PolicyProfile", err)
+		return gate.PolicyProfileInvalid, zeroPol, engineutil.WrapCfgFieldErr("PolicyProfile", err)
 	}
-	pol, err := compileGuardrailPolicy(cfg.Guardrail)
+	fb, err := cfg.Guardrail.NoElicitFallback.toGateFallback()
+	if err != nil {
+		return gate.PolicyProfileInvalid, zeroPol, engineutil.WrapCfgFieldErr("NoElicitFallback", err)
+	}
+	pol, err := engineutil.CompileGuardrailPolicy(engineutil.GuardrailInput{
+		ApprovalThreshold: cfg.Guardrail.ApprovalThreshold, NoElicitFallback: fb,
+		NodeOverrides: cfg.Guardrail.NodeOverrides, ProtectedRules: cfg.Guardrail.ProtectedRules,
+		ProtectedPatterns: cfg.Guardrail.ProtectedPatterns, ProtectedPathRisk: cfg.Guardrail.ProtectedPathRisk,
+		ApprovalTTL: cfg.Guardrail.ApprovalTTL, MaxPendingChallenges: cfg.Guardrail.MaxPendingChallenges,
+		MaxReplayHistory: cfg.Guardrail.MaxReplayHistory,
+	})
 	if err != nil {
 		return gate.PolicyProfileInvalid, zeroPol, err
 	}
-	if cfg.Clock == nil || cfg.Entropy == nil || cfg.AuditSink == nil {
-		return gate.PolicyProfileInvalid, zeroPol, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonMissingDep, domi18n.Str("component", "Clock/Entropy/AuditSink"))
-	}
-	if (cfg.SystemBus != nil && cfg.SystemBus.IsClosed()) || cfg.SystemBusBuffer < 0 {
-		return gate.PolicyProfileInvalid, zeroPol, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SystemBus/SystemBusBuffer"))
+	if err = engineutil.ValidateBaseDeps(cfg.Clock, cfg.Entropy, cfg.AuditSink, cfg.SystemBus, cfg.SystemBusBuffer); err != nil {
+		return gate.PolicyProfileInvalid, zeroPol, err
 	}
 	return prof, pol, nil
 }
 
-// hostTrustObserver 在 ports.HostTrustPort 外层只读记录最近经校验通过或合法登记的 (Endpoint -> KeyFingerprint)，
-// 遇冲突或吊销立即驱逐旧记录，支撑 INV-F2 首连暂存探测返回真实服务端指纹（零伪造）。
-type hostTrustObserver struct {
-	inner ports.HostTrustPort
-	mu    sync.Mutex
-	byEP  map[string]inventory.KeyFingerprint
+func toPortsWireInput(cfg Config, activity *muxActivityHub) engineutil.PortsWireInput {
+	return engineutil.PortsWireInput{
+		Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS,
+		HostTrust: cfg.HostTrust, KnownHostsDir: cfg.KnownHostsDir, HomeDir: cfg.HomeDir,
+		KnownHostsFileName: cfg.KnownHostsFileName, KnownHostsMaxBytes: cfg.KnownHostsMaxBytes,
+		HashKnownHosts: cfg.HashKnownHosts, SSHFPLookup: cfg.SSHFPLookup, Env: cfg.Env, Process: cfg.Process,
+		Interaction: cfg.Interaction, Vault: cfg.Vault, KeySigner: cfg.KeySigner, Agent: cfg.Agent,
+		PrivilegeEscalation: cfg.PrivilegeEscalation, ShellProbe: cfg.ShellProbe, Forwarder: cfg.Forwarder,
+		TUNDevice: cfg.TUNDevice, MuxSocket: cfg.MuxSocket, Dialer: cfg.Dialer,
+		RemoteFS: engineutil.RemoteFSFunc(cfg.RemoteFS), DialContext: engineutil.DialContextFunc(cfg.DialContext),
+		ClientVersion: cfg.ClientVersion, ForwardAllowGatewayPorts: cfg.ForwardAllowGatewayPorts,
+		ForwardReplaceStaleUnix: cfg.ForwardReplaceStaleUnix, OnMuxSocketActivity: activity.notify,
+	}
 }
 
-func newHostTrustObserver(inner ports.HostTrustPort) *hostTrustObserver {
-	return &hostTrustObserver{inner: inner, byEP: map[string]inventory.KeyFingerprint{}}
-}
-func (o *hostTrustObserver) PreferredAlgorithms(ctx context.Context, ep netaddr.Endpoint, kh option.KnownHostsList) ([]string, error) {
-	return o.inner.PreferredAlgorithms(ctx, ep, kh)
-}
-func (o *hostTrustObserver) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (ports.HostTrustCheck, error) {
-	chk, err := o.inner.VerifyHostKey(ctx, req)
-	if err == nil && chk.Endpoint().IsValid() {
-		switch chk.Status() {
-		case ports.HostTrustTrusted:
-			o.set(chk.Endpoint(), chk.Presented().Fingerprint(), chk.Presented().IsValid())
-		case ports.HostTrustMismatch, ports.HostTrustRevoked:
-			o.set(chk.Endpoint(), zeroVal[inventory.KeyFingerprint](), false)
-		}
-	}
-	return chk, err
-}
-func (o *hostTrustObserver) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, kh option.KnownHostsList) error {
-	err := o.inner.RecordHostKey(ctx, ep, key, kh)
-	if err == nil && ep.IsValid() && key.IsValid() {
-		o.set(ep, key.Fingerprint(), true)
-	}
-	return err
-}
-func (o *hostTrustObserver) set(ep netaddr.Endpoint, fp inventory.KeyFingerprint, keep bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if keep {
-		o.byEP[ep.String()] = fp
-		return
-	}
-	delete(o.byEP, ep.String())
-}
-func (o *hostTrustObserver) lookup(ep netaddr.Endpoint) (inventory.KeyFingerprint, bool) {
-	if o == nil || !ep.IsValid() {
-		return zeroVal[inventory.KeyFingerprint](), false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	fp, ok := o.byEP[ep.String()]
-	return fp, ok && fp.IsValid()
-}
-func buildHostTrustPort(cfg Config) (*hostTrustObserver, error) {
-	if cfg.HostTrust != nil {
-		return newHostTrustObserver(cfg.HostTrust), nil
-	}
-	if cfg.ScopedFS == nil {
-		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ScopedFS"))
-	}
-	homeOpt, khDir, err := resolveHostTrustDirs(cfg)
-	if err != nil {
-		return nil, err
-	}
-	db, err := hostkey.NewKnownHostsDB(hostkey.Config{
-		RootFS: cfg.ScopedFS, DefaultDir: khDir, DefaultFileName: cfg.KnownHostsFileName, HomeDir: homeOpt,
-		MaxFileBytes: cfg.KnownHostsMaxBytes, SSHFPLookup: cfg.SSHFPLookup, HashHostnames: cfg.HashKnownHosts,
-		Entropy: cfg.Entropy, Clock: cfg.Clock,
-	})
-	return validOrZero(err == nil, newHostTrustObserver(db)), wrapInitErr("KnownHostsDB", err)
-}
-func resolveHostTrustDirs(cfg Config) (homeOpt algebraic.Option[pathalg.LocalDir], khDir pathalg.LocalDir, err error) {
-	if home, ok := cfg.HomeDir.Get(); ok {
-		if !home.IsValid() {
-			return homeOpt, khDir, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "HomeDir"))
-		}
-		homeOpt = algebraic.Some(home)
-	} else if cfg.Env != nil {
-		if id, lErr := cfg.Env.LookupLocalIdentity(); lErr == nil && id.IsValid() && id.HomeDir() != "" {
-			parsed, pErr := pathalg.ParseLocalDir(id.HomeDir())
-			if pErr != nil {
-				return homeOpt, khDir, wrapCfgFieldErr("Env.LookupLocalIdentity.HomeDir", pErr)
-			}
-			homeOpt = algebraic.Some(parsed)
-		}
-	}
-	if dir, ok := cfg.KnownHostsDir.Get(); ok {
-		return homeOpt, dir, validOrZero(!dir.IsValid(), domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "KnownHostsDir")))
-	}
-	home, ok := homeOpt.Get()
-	if !ok {
-		return homeOpt, khDir, domi18n.EF(ErrInvalidConfig, domi18n.KeyEngineKHDirMissing)
-	}
-	sshDir, jErr := home.JoinComponent(".ssh")
-	return homeOpt, sshDir, wrapCfgFieldErr("~/.ssh", jErr)
-}
-
-type resolvedPorts struct {
-	keySigner  ports.KeySignerPort
-	escalator  ports.PrivilegeEscalationPort
-	shellProbe ports.ShellProbePort
-	forwarder  ports.ForwarderPort
-	muxSocket  ports.MuxSocketPort
-}
-
-func resolveDefaultKeySigner(cfg Config) (ports.KeySignerPort, error) {
-	if cfg.KeySigner != nil || (cfg.OperatorReadFS == nil && cfg.Agent == nil) {
-		return cfg.KeySigner, nil
-	}
-	ks, err := dial.NewKeySigner(dial.KeySignerConfig{
-		ReadFS: cfg.OperatorReadFS, Vault: cfg.Vault, Agent: cfg.Agent, Env: cfg.Env, Entropy: cfg.Entropy,
-	})
-	return ks, wrapInitErr("sshnet/dial/keysigner", err)
-}
-
-// resolveDefaultPorts 为未显式注入的可选协议端口装配真实 sshnet/* 生产默认实现；
-// 凡调用方显式注入的端口槽位均原样保留，确保仿真测试与上层宿主覆写 100% 兼容。
-func resolveDefaultPorts(cfg Config, activity *muxActivityHub) (rp resolvedPorts, err error) {
-	if rp.keySigner, err = resolveDefaultKeySigner(cfg); err != nil {
-		return resolvedPorts{}, err
-	}
-	rp.escalator = cfg.PrivilegeEscalation
-	if rp.escalator == nil {
-		if rp.escalator, err = priv.NewEscalator(priv.Config{Entropy: cfg.Entropy, Clock: cfg.Clock}); err != nil {
-			return resolvedPorts{}, wrapInitErr("sshnet/priv", err)
-		}
-	}
-	rp.shellProbe = cfg.ShellProbe
-	if rp.shellProbe == nil {
-		if rp.shellProbe, err = probe.NewProber(probe.Config{}); err != nil {
-			return resolvedPorts{}, wrapInitErr("sshnet/probe", err)
-		}
-	}
-	rp.forwarder = cfg.Forwarder
-	if rp.forwarder == nil {
-		rp.forwarder = forward.NewForwarder(forward.Config{
-			TUNDevice: cfg.TUNDevice, AllowGatewayPorts: cfg.ForwardAllowGatewayPorts,
-			ReplaceStaleUnix: cfg.ForwardReplaceStaleUnix, Clock: cfg.Clock,
-		})
-	}
-	rp.muxSocket = cfg.MuxSocket
-	if rp.muxSocket == nil {
-		var onSocketActivity func(context.Context, string, mux.SocketActivityKind)
-		if activity != nil {
-			onSocketActivity = activity.notify
-		}
-		rp.muxSocket = mux.NewMuxSocket(mux.Config{Clock: cfg.Clock, OnSocketActivity: onSocketActivity})
-	}
-	return rp, nil
-}
-func buildDialerPort(cfg Config, rp resolvedPorts) (ports.DialerPort, *hostTrustObserver, error) {
-	base := cfg.Dialer
-	var obs *hostTrustObserver
-	if base == nil {
-		var err error
-		if obs, err = buildHostTrustPort(cfg); err == nil {
-			base, err = buildRealDialer(cfg, obs, rp.keySigner)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	// 透明客户端 ControlMaster 复用适配器：位于真实/仿真拨号器外层、RemoteFS 覆写内层，确保 Exec 与 SFTP 统一复用活跃主进程。
-	if rp.muxSocket != nil {
-		base = &muxClientDialer{inner: base, mux: rp.muxSocket, env: cfg.Env, interaction: cfg.Interaction}
-	}
-	if cfg.RemoteFS != nil {
-		base = &remoteFSDialer{inner: base, openFS: cfg.RemoteFS}
-	}
-	return base, obs, nil
-}
-
-type (
-	muxClientDialer struct {
-		inner       ports.DialerPort
-		mux         ports.MuxSocketPort
-		env         ports.EnvPort
-		interaction ports.InteractionPort
-	}
-	remoteFSDialer struct {
-		inner  ports.DialerPort
-		openFS RemoteFSFunc
-	}
-	remoteFSConn struct {
-		ports.TransportConn
-		openFS RemoteFSFunc
-	}
-)
-
-func (d *muxClientDialer) DialHop(ctx context.Context, hop plan.HopSpec, dig plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
-	if conn, used, err := ucsess.TryDialMuxClient(ctx, d.mux, d.env, d.interaction, hop, dig); err != nil || used {
-		return conn, err
-	}
-	return d.inner.DialHop(ctx, hop, dig, parent)
-}
-func (d *remoteFSDialer) DialHop(ctx context.Context, hop plan.HopSpec, dig plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
-	if wrapped, ok := parent.(*remoteFSConn); ok {
-		parent = wrapped.TransportConn
-	}
-	conn, err := d.inner.DialHop(ctx, hop, dig, parent)
-	if err != nil {
-		return nil, err
-	}
-	return &remoteFSConn{TransportConn: conn, openFS: d.openFS}, nil
-}
-
-type (
-	waitDoneProvider      interface{ WaitDone() <-chan struct{} }
-	subsystemStreamOpener interface {
-		OpenSubsystemStream(ctx context.Context, subsystem string) (io.ReadWriteCloser, error)
-	}
-)
-
-func (c *remoteFSConn) OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort, error) {
-	return c.openFS(ctx, c.TransportConn)
-}
-func (c *remoteFSConn) WaitDone() <-chan struct{} {
-	if wp, ok := c.TransportConn.(waitDoneProvider); ok {
-		return wp.WaitDone()
-	}
-	return nil
-}
-func (c *remoteFSConn) OpenSubsystemStream(ctx context.Context, subsystem string) (io.ReadWriteCloser, error) {
-	if sso, ok := c.TransportConn.(subsystemStreamOpener); ok {
-		return sso.OpenSubsystemStream(ctx, subsystem)
-	}
-	return nil, ports.ErrUnsupported
-}
-func buildRealDialer(cfg Config, hostTrust ports.HostTrustPort, keySigner ports.KeySignerPort) (*dial.Dialer, error) {
-	d, err := dial.NewDialer(dial.Config{
-		HostTrust: hostTrust, Vault: cfg.Vault, KeySigner: keySigner, Agent: cfg.Agent,
-		ReadFS: cfg.OperatorReadFS, Process: cfg.Process, Interaction: cfg.Interaction,
-		Clock: cfg.Clock, Env: cfg.Env, DialContext: dial.DialContextFunc(cfg.DialContext),
-		OpenRemoteFS: sftp.Open, ClientVersion: cfg.ClientVersion,
-	})
-	return d, wrapInitErr("sshnet/dial", err)
-}
-func optPosStdDuration(opt algebraic.Option[algebraic.Duration], name string) (time.Duration, error) {
-	if d, ok := opt.Get(); ok {
-		if !d.IsPositive() {
-			return 0, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldPositive, domi18n.Str("field", name))
-		}
-		return d.Std(), nil
-	}
-	return 0, nil
-}
-func buildPoolConfig(cfg Config, d ports.DialerPort, bus *events.SystemBus) (pool.PoolConfig, error) {
-	td, e1 := optPosStdDuration(cfg.PoolTeardownGrace, "PoolTeardownGrace")
-	idle, e2 := optPosStdDuration(cfg.PoolIdleTTL, "PoolIdleTTL")
-	ka, e3 := optPosStdDuration(cfg.PoolKeepaliveInterval, "PoolKeepaliveInterval")
-	if err := errors.Join(e1, e2, e3); err != nil {
-		return pool.PoolConfig{}, err
-	}
-	return pool.PoolConfig{
+func toPoolConfigInput(cfg Config, d ports.DialerPort, bus *events.SystemBus) engineutil.PoolConfigInput {
+	return engineutil.PoolConfigInput{
 		Dialer: d, Clock: cfg.Clock, Entropy: cfg.Entropy, Bus: bus,
 		AcquireBuffer: cfg.PoolAcquireBuffer, MaxConns: cfg.PoolMaxConns, MaxHandles: cfg.PoolMaxHandles,
-		TeardownGrace: td, IdleTTL: idle, DefaultKeepaliveInterval: ka,
-	}, nil
+		TeardownGrace: cfg.PoolTeardownGrace, IdleTTL: cfg.PoolIdleTTL, KeepaliveInterval: cfg.PoolKeepaliveInterval,
+	}
+}
+
+func toServicesWireInput(cfg Config, e *Engine, rp engineutil.ResolvedPorts) engineutil.ServicesWireInput {
+	return engineutil.ServicesWireInput{
+		Gate: e.gate, Pool: e.pool, Bus: e.bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
+		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
+		OpenSSH: cfg.OpenSSH, Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
+		InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore, Importers: cfg.Importers,
+		KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL, TUNDevice: cfg.TUNDevice,
+		GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,
+		TransferDefaultConcurrency: cfg.TransferDefaultConcurrency, TransferDefaultChunkSize: cfg.TransferDefaultChunkSize,
+		TransferDefaultMaxReadBytes: cfg.TransferDefaultMaxReadBytes, AutomationDefaultConcurrency: cfg.AutomationDefaultConcurrency,
+		AutomationMaxScriptBytes: cfg.AutomationMaxScriptBytes, AutomationMaxTemplateBytes: cfg.AutomationMaxTemplateBytes,
+		AutomationMaxCopyBytes: cfg.AutomationMaxCopyBytes, Ports: rp,
+	}
 }

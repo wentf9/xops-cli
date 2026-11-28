@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -48,7 +49,7 @@ func (r *Registry) callTransfer(ctx context.Context, rawArgs jsontext.Value) (pr
 	if r.transfer == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "TransferService"))
 	}
-	args, err := decodeToolArgs[transferArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[transferArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -86,15 +87,18 @@ func (r *Registry) transferStart(ctx context.Context, base uctrans.CallBase, arg
 	if err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "direction"))
 	}
-	dest, sessOpts, err := r.buildTransferDestAndOpts(dir, args)
+	dest, sessOpts, err := toolutil.BuildTransferDestAndOpts(toolutil.TransferDestInput{
+		Direction: dir, RemotePath: args.RemotePath, LocalDest: args.LocalDest, Perm: args.Perm,
+		NoClobber: args.NoClobber, PreserveTimes: args.PreserveTimes, ExpectedAnchor: args.ExpectedAnchor, TransferRoot: r.transferRoot,
+	})
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	tidOpt, err := parseOptionalOpID(args.TransferID)
+	tidOpt, err := toolutil.ParseOptionalOpID(args.TransferID)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	expDig, err := parseOptionalDigest(args.ExpectedDigest)
+	expDig, err := toolutil.ParseOptionalDigest(args.ExpectedDigest)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -106,39 +110,6 @@ func (r *Registry) transferStart(ctx context.Context, base uctrans.CallBase, arg
 		return protocol.CallToolResult{}, err
 	}
 	return r.recordAndEncodeTransferHandle(base, info, sessOpts.LocalRoot)
-}
-
-func (r *Registry) buildTransferDestAndOpts(dir fsm.TransferDirection, args transferArgs) (fsm.TransferDest, uctrans.TransferSessionOptions, error) {
-	zeroDest := zeroVal[fsm.TransferDest]()
-	permOpt, err := parseOptionalPerm(args.Perm)
-	if err != nil {
-		return zeroDest, uctrans.TransferSessionOptions{}, err
-	}
-	rp, err := parseRemotePathParam("remote_path", args.RemotePath)
-	if err != nil {
-		return zeroDest, uctrans.TransferSessionOptions{}, err
-	}
-	opts := uctrans.TransferSessionOptions{
-		NoClobber: args.NoClobber, PreserveTimes: args.PreserveTimes, ExpectedAnchor: args.ExpectedAnchor, Perm: permOpt,
-	}
-	if dir == fsm.TransferDirectionUpload {
-		dest, dErr := fsm.NewUploadDest(rp)
-		return dest, opts, dErr
-	}
-	localRoot, okRoot := r.transferRoot.Get()
-	if !okRoot || !localRoot.IsValid() {
-		return zeroDest, uctrans.TransferSessionOptions{}, domi18n.EF(uctrans.ErrScopedFSUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "TransferRoot"))
-	}
-	localDest, lErr := pathalg.ParseLocalRootedDest(args.LocalDest)
-	if lErr != nil {
-		return zeroDest, uctrans.TransferSessionOptions{}, domi18n.WrapS(protocol.ErrInvalidParams, lErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_dest"))
-	}
-	dest, dErr := fsm.NewDownloadDest(localDest)
-	if dErr != nil {
-		return zeroDest, uctrans.TransferSessionOptions{}, dErr
-	}
-	opts.LocalRoot, opts.RemoteSource = algebraic.Some(localRoot), algebraic.Some(rp)
-	return dest, opts, nil
 }
 
 func (r *Registry) recordAndEncodeTransferHandle(base uctrans.CallBase, info uctrans.TransferHandleInfo, localRoot algebraic.Option[pathalg.LocalDir]) (protocol.CallToolResult, error) {
@@ -174,7 +145,7 @@ func (r *Registry) recordAndEncodeTransferHandle(base uctrans.CallBase, info uct
 func (r *Registry) resolveTransferHandle(args transferArgs) (plan.ManagedHandle[plan.KindTransfer], error) {
 	if h, ok := args.Handle.Get(); ok {
 		if !h.IsValid() {
-			return zeroVal[plan.ManagedHandle[plan.KindTransfer]](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "handle"))
+			return toolutil.ZeroVal[plan.ManagedHandle[plan.KindTransfer]](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "handle"))
 		}
 		return h, nil
 	}
@@ -192,7 +163,7 @@ func (r *Registry) resolveTransferHandle(args transferArgs) (plan.ManagedHandle[
 			}
 		}
 	}
-	return zeroVal[plan.ManagedHandle[plan.KindTransfer]](), ErrHandleNotFound
+	return toolutil.ZeroVal[plan.ManagedHandle[plan.KindTransfer]](), ErrHandleNotFound
 }
 
 func (r *Registry) transferChunk(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
@@ -200,7 +171,7 @@ func (r *Registry) transferChunk(ctx context.Context, base uctrans.CallBase, arg
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	data, err := decodeBase64Strict(args.DataB64)
+	data, err := toolutil.DecodeBase64Strict(args.DataB64)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -287,13 +258,13 @@ func (r *Registry) transferResume(ctx context.Context, base uctrans.CallBase, ar
 	if err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "transfer_id"))
 	}
-	permOpt, err := parseOptionalPerm(args.Perm)
+	permOpt, err := toolutil.ParseOptionalPerm(args.Perm)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	var remoteSrc algebraic.Option[pathalg.RemotePath]
 	if args.RemotePath != "" {
-		rp, pErr := parseRemotePathParam("remote_path", args.RemotePath)
+		rp, pErr := toolutil.ParseRemotePathParam("remote_path", args.RemotePath)
 		if pErr != nil {
 			return protocol.CallToolResult{}, pErr
 		}
@@ -323,13 +294,13 @@ func (r *Registry) transferRecoverOne(ctx context.Context, base uctrans.CallBase
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(transferRecoveryDTO(res))
+	return protocol.NewToolSuccessResult(toolutil.TransferRecoveryDTO(res))
 }
 
 // transferRecoverAll 将 MCP 暴露的全量日志恢复/裁剪收口进 gate.WithAuthorized[CapTransfer] 与审计闭环（ADR-008）：
 // 只读扫描基准风险为 RiskSafe，开启 prune_superseded 裁剪旧世代日志时基准风险升至 RiskModerate（与调用方 risk 取格并）。
 func (r *Registry) transferRecoverAll(ctx context.Context, args transferArgs) (protocol.CallToolResult, error) {
-	riskOpt, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	riskOpt, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -365,35 +336,7 @@ func (r *Registry) transferRecoverAll(ctx context.Context, args transferArgs) (p
 	}); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return encodeRecoverAllResult(res)
-}
-
-func encodeRecoverAllResult(res uctrans.RecoverAllResult) (protocol.CallToolResult, error) {
-	type entryDTO struct {
-		TransferID        security.OperationID  `json:"transfer_id"`
-		StateKind         fsm.TransferStateKind `json:"state_kind,omitzero"`
-		SelectedGen       uint64                `json:"selected_gen"`
-		PrunedGenerations []uint64              `json:"pruned_generations,omitzero"`
-		UncertainCommit   bool                  `json:"uncertain_commit,omitzero"`
-		Error             string                `json:"error,omitzero"`
-	}
-	items := make([]entryDTO, 0, len(res.Entries))
-	for _, e := range res.Entries {
-		item := entryDTO{
-			TransferID: e.TransferID, SelectedGen: e.Result.SelectedGen,
-			PrunedGenerations: e.Result.PrunedGenerations, UncertainCommit: e.Result.UncertainCommit,
-		}
-		if e.Result.State != nil && e.Result.State.IsValid() {
-			item.StateKind = e.Result.State.Kind()
-		}
-		if e.Err != nil {
-			item.Error = security.SanitizePromptText(e.Err.Error())
-		}
-		items = append(items, item)
-	}
-	return protocol.NewToolSuccessResult(struct {
-		Entries []entryDTO `json:"entries"`
-	}{items})
+	return toolutil.EncodeRecoverAllResult(res)
 }
 
 func (r *Registry) transferInspect(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
@@ -449,18 +392,4 @@ func (r *Registry) resolveTransferInspectID(args transferArgs) (security.Operati
 		}
 	}
 	return zeroID, algebraic.None[plan.ManagedHandle[plan.KindTransfer]](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "transfer_id, handle_token"))
-}
-
-func transferRecoveryDTO(res uctrans.TransferRecoveryResult) any {
-	kind := fsm.TransferKindInvalid
-	if res.State != nil && res.State.IsValid() {
-		kind = res.State.Kind()
-	}
-	return struct {
-		TransferID        security.OperationID  `json:"transfer_id"`
-		StateKind         fsm.TransferStateKind `json:"state_kind,omitzero"`
-		SelectedGen       uint64                `json:"selected_gen"`
-		PrunedGenerations []uint64              `json:"pruned_generations,omitzero"`
-		UncertainCommit   bool                  `json:"uncertain_commit,omitzero"`
-	}{res.TransferID, kind, res.SelectedGen, res.PrunedGenerations, res.UncertainCommit}
 }

@@ -1,0 +1,204 @@
+package sessplan
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+// GateReqInput 描述构造强类型 gate.GateRequest[C] 所需的全部只读规划参数。
+type GateReqInput struct {
+	Plan                    plan.SealedConnectionPlan
+	TargetHop               plan.HopSpec
+	NodeID, Action, Summary string
+	Risk                    security.RiskLevel
+	Verdict                 algebraic.Option[security.Verdict]
+	CmdDigest               algebraic.Option[security.Digest]
+	Paths, RecursivePaths   []string
+	Params                  map[string]string
+	DecisionFloor           algebraic.Option[security.GuardrailDecision]
+	Canonicalize            gate.CanonicalizeFunc
+	Approval                algebraic.Option[gate.ApprovalSubmission]
+	Stream                  *events.OperationStream
+}
+
+// BuildGateReq 基于规划参数构造 OperationBinding 与对应能力的 gate.GateRequest[C]。
+func BuildGateReq[C security.Capability](in GateReqInput) (gate.GateRequest[C], error) {
+	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
+		Capability: security.CapabilityKindOf[C](), Tool: "ssh", Action: in.Action, NodeID: in.NodeID, Endpoint: algebraic.Some(in.TargetHop.Endpoint()),
+		CanonicalPaths: in.Paths, RecursivePaths: in.RecursivePaths, CommandDigest: in.CmdDigest, PlanDigest: algebraic.Some(in.Plan.PlanDigest().SecurityDigest()), Parameters: in.Params,
+	})
+	if err != nil {
+		return ZeroVal[gate.GateRequest[C]](), err
+	}
+	return gate.NewGateRequest[C](gate.GateRequestSpec[C]{
+		Binding: binding, Risk: in.Risk, Verdict: in.Verdict, DecisionFloor: in.DecisionFloor, ScopeSummary: in.Summary,
+		Paths: in.Paths, RecursivePaths: in.RecursivePaths, Canonicalize: in.Canonicalize, Approval: in.Approval, OperationStream: in.Stream,
+	})
+}
+
+// BuildMuxGateReq 构造 ControlMaster 启停/控制面操作的 gate.GateRequest[C]。
+func BuildMuxGateReq[C security.Capability](
+	connPlan plan.SealedConnectionPlan,
+	targetHop plan.HopSpec,
+	nodeID, action string,
+	sockPath pathalg.LocalSourcePath,
+	effMaster option.ControlMasterMode,
+	risk security.RiskLevel,
+	extra map[string]string,
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+) (gate.GateRequest[C], error) {
+	params := map[string]string{"socket_path": sockPath.String(), "effective_master": effMaster.String(), "effective_persist": targetHop.Transport().ControlPolicy().EffectivePersist().String()}
+	maps.Copy(params, extra)
+	return BuildGateReq[C](GateReqInput{
+		Plan: connPlan, TargetHop: targetHop, NodeID: nodeID, Action: action, Summary: action + " on " + nodeID + " (" + sockPath.String() + ")",
+		Risk: risk, Params: params, Approval: approval, Stream: stream,
+	})
+}
+
+// EscalationEval 封装提权执行的作用域单调折叠评估结果。
+type EscalationEval struct {
+	Risk      security.RiskLevel
+	Verdict   algebraic.Option[security.Verdict]
+	Floor     algebraic.Option[security.GuardrailDecision]
+	Escalated bool
+}
+
+// PrivilegeGateInput 封装构造提权执行 gate.GateRequest[security.CapExecute] 所需的只读输入。
+type PrivilegeGateInput struct {
+	Policy         gate.GuardrailPolicy
+	Plan           plan.SealedConnectionPlan
+	Privilege      ports.PrivilegeRequest
+	TargetHop      plan.HopSpec
+	NodeID         string
+	Paths          []string
+	RecursivePaths []string
+	LexicalScope   algebraic.Option[security.ScopeSnapshot]
+	Risk           algebraic.Option[security.RiskLevel]
+	Canonicalize   gate.CanonicalizeFunc
+	Approval       algebraic.Option[gate.ApprovalSubmission]
+	Stream         *events.OperationStream
+}
+
+// BuildPrivilegeGateRequest 计算命令摘要、折叠提权作用域并构造 CapExecute 门控请求。
+func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security.CapExecute], error) {
+	cmd := in.Privilege.Command()
+	cmdDig, err := cmd.Digest()
+	if err != nil {
+		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
+	}
+	paths := slices.Clone(in.Paths)
+	if wd, ok := cmd.WorkDir().Get(); ok && wd.IsValid() && !slices.Contains(paths, wd.String()) {
+		paths = append(paths, wd.String())
+	}
+	eval, err := EvaluatePrivilegeEscalationScope(in.Policy, in.Risk, in.LexicalScope, in.TargetHop, in.NodeID, paths, in.RecursivePaths)
+	if err != nil {
+		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
+	}
+	targetUser := "root"
+	if u, ok := in.Privilege.TargetUser().Get(); ok && u.IsValid() {
+		targetUser = u.String()
+	}
+	return BuildGateReq[security.CapExecute](GateReqInput{
+		Plan: in.Plan, TargetHop: in.TargetHop, NodeID: in.NodeID, Action: "exec_privileged",
+		Summary: fmt.Sprintf("%s: %s", in.Privilege.Method().String(), cmd.RedactedSummary()),
+		Risk:    eval.Risk, Verdict: eval.Verdict, CmdDigest: algebraic.Some(cmdDig), Paths: paths, RecursivePaths: in.RecursivePaths,
+		Params: map[string]string{
+			"user": in.TargetHop.Username().String(), "privilege_method": in.Privilege.Method().String(), "target_user": targetUser,
+			"non_interactive": strconv.FormatBool(in.Privilege.NonInteractive()), "scope_escalated": strconv.FormatBool(eval.Escalated),
+		},
+		DecisionFloor: eval.Floor, Canonicalize: in.Canonicalize, Approval: in.Approval, Stream: in.Stream,
+	})
+}
+
+// EvaluatePrivilegeEscalationScope 经 Gate.Policy().MatchScopedPaths 注入真实受保护分区并按有界安全格
+// 单调折叠 Verdict(Meet)/Risk(Join)/Decision(Join)，绝不放松前置 LexicalScope 的 Deny 或更高风险，
+// 同时经 security.InspectScopeEscalation 与路径覆盖校验拦截身份漂移、受保护重定向与跨路径替换。
+func EvaluatePrivilegeEscalationScope(
+	pol gate.GuardrailPolicy,
+	reqRisk algebraic.Option[security.RiskLevel],
+	lexOpt algebraic.Option[security.ScopeSnapshot],
+	targetHop plan.HopSpec,
+	nodeID string,
+	paths, recursivePaths []string,
+) (EscalationEval, error) {
+	scopedPaths, anyProt, err := pol.MatchScopedPaths(paths, recursivePaths)
+	if err != nil {
+		return EscalationEval{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
+	}
+	effRisk := security.RiskDangerous.Join(reqRisk.OrElse(security.RiskSafe))
+	if anyProt {
+		effRisk = effRisk.Join(pol.ProtectedPathRisk())
+	}
+	mkSnap := func(verdict security.Verdict, risk security.RiskLevel, dec security.GuardrailDecision) (security.ScopeSnapshot, error) {
+		return security.NewScopeSnapshot(security.ScopeSnapshotSpec{
+			Capability: security.CapabilityExecute, TargetNode: nodeID, Endpoint: algebraic.Some(targetHop.Endpoint()),
+			Verdict: verdict, Risk: risk, Decision: dec, Paths: scopedPaths,
+		})
+	}
+	if lex, hasLex := lexOpt.Get(); hasLex {
+		return evaluateWithLexicalScope(lex, effRisk, mkSnap)
+	}
+	needApp, e1 := security.NewDecisionNeedApproval(effRisk, "privilege escalation requires approval")
+	canSnap, e2 := mkSnap(security.VerdictAllow, effRisk, needApp)
+	baseSnap, e3 := mkSnap(security.VerdictAllow, reqRisk.OrElse(security.RiskModerate), security.NewDecisionAllow("pre-escalation baseline"))
+	if err := FirstNonNilErr(e1, e2, e3); err != nil {
+		return EscalationEval{}, err
+	}
+	return EscalationEval{Risk: effRisk, Escalated: security.CanonicalScopeEscalated(baseSnap, canSnap)}, nil
+}
+
+func evaluateWithLexicalScope(lex security.ScopeSnapshot, effRisk security.RiskLevel, mkSnap func(security.Verdict, security.RiskLevel, security.GuardrailDecision) (security.ScopeSnapshot, error)) (EscalationEval, error) {
+	if lex.Verdict().Denied() || lex.Decision().Kind() == security.DecisionKindDeny {
+		return EscalationEval{}, domi18n.EF(ErrEscalationScopeChanged, domi18n.KeyUCSessEscalationDrift, domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyUCSessReasonLexDenied)))
+	}
+	effRisk = effRisk.Join(lex.Risk())
+	if lexNA, ok := lex.Decision().(*security.DecisionNeedApproval); ok && lexNA.IsValid() {
+		effRisk = effRisk.Join(lexNA.Risk())
+	}
+	needApp, e1 := security.NewDecisionNeedApproval(effRisk, "privilege escalation requires approval")
+	canDec := security.JoinDecisions(lex.Decision(), needApp)
+	canSnap, e2 := mkSnap(lex.Verdict().Meet(security.VerdictAllow), effRisk, canDec)
+	if err := FirstNonNilErr(e1, e2); err != nil {
+		return EscalationEval{}, err
+	}
+	escRes := security.InspectScopeEscalation(lex, canSnap)
+	if hasScopeDriftOrTighten(escRes) {
+		return EscalationEval{}, domi18n.EF(ErrEscalationScopeChanged, domi18n.KeyUCSessEscalationDrift, domi18n.BoundStr("reason", fmt.Sprintf("%v", escRes.Reasons())))
+	}
+	out := EscalationEval{Risk: effRisk, Verdict: algebraic.Some(lex.Verdict())}
+	if escRes.Escalated() || hasUncoveredCanonicalPath(lex.Paths(), canSnap.Paths()) {
+		out.Floor, out.Escalated = algebraic.Some(canDec), true
+		return out, nil
+	}
+	if lex.Decision().Kind() != security.DecisionKindAllow {
+		out.Floor = algebraic.Some(lex.Decision())
+	}
+	return out, nil
+}
+
+func hasUncoveredCanonicalPath(lexical, canonical []security.ScopedPath) bool {
+	return slices.ContainsFunc(canonical, func(cp security.ScopedPath) bool {
+		return !slices.ContainsFunc(lexical, func(lp security.ScopedPath) bool {
+			return lp.Path() == cp.Path() && (!cp.IsRecursive() || lp.IsRecursive())
+		})
+	})
+}
+
+func hasScopeDriftOrTighten(r security.ScopeEscalationResult) bool {
+	return r.HasReason(security.EscalationInvalidInput) || r.HasReason(security.EscalationCapabilityDrift) ||
+		r.HasReason(security.EscalationTargetNodeDrift) || r.HasReason(security.EscalationEndpointDrift) ||
+		r.HasReason(security.EscalationVerdictTightened)
+}

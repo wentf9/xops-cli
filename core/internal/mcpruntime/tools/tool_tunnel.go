@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json/jsontext"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -13,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -38,15 +38,23 @@ type tunnelArgs struct {
 	Approval       algebraic.Option[protocol.ApprovalSubmissionDTO] `json:"approval,omitzero"`
 }
 
+func (a tunnelArgs) forwardInput() toolutil.ForwardSpecInput {
+	return toolutil.ForwardSpecInput{
+		Direction: a.Direction, BindKind: a.BindKind, BindAddr: a.BindAddr,
+		TargetKind: a.TargetKind, TargetAddr: a.TargetAddr,
+		TUNMode: a.TUNMode, TUNLocalUnit: a.TUNLocalUnit, TUNRemoteUnit: a.TUNRemoteUnit,
+	}
+}
+
 func (r *Registry) callTunnel(ctx context.Context, rawArgs jsontext.Value) (protocol.CallToolResult, error) {
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	args, err := decodeToolArgs[tunnelArgs](rawArgs)
+	args, err := toolutil.DecodeToolArgs[tunnelArgs](rawArgs)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	risk, approval, err := validateApprovalAndRisk(args.Risk, args.Approval)
+	risk, approval, err := toolutil.ValidateApprovalAndRisk(args.Risk, args.Approval)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -66,43 +74,6 @@ func (r *Registry) callTunnel(ctx context.Context, rawArgs jsontext.Value) (prot
 	}
 }
 
-func parseForwardSpecArgs(args tunnelArgs) (ports.ForwardSpec, error) {
-	dir, err := ports.ParseForwardDirection(args.Direction)
-	if err != nil {
-		return zeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "direction"))
-	}
-	if dir == ports.ForwardTUN {
-		mode, mErr := ports.ParseTUNMode(args.TUNMode)
-		if mErr != nil {
-			return zeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, mErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "tun_mode"))
-		}
-		tunSpec, tErr := ports.NewTUNSpec(mode, args.TUNLocalUnit.OrElse(ports.TUNUnitAny), args.TUNRemoteUnit.OrElse(ports.TUNUnitAny))
-		if tErr != nil {
-			return zeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(protocol.ErrInvalidParams, tErr)
-		}
-		return ports.NewForwardTUNSpec(tunSpec)
-	}
-	bindKind := ports.ForwardEndpointTCP
-	if args.BindKind != "" {
-		if bindKind, err = ports.ParseForwardEndpointKind(args.BindKind); err != nil {
-			return zeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "bind_kind"))
-		}
-	}
-	targetKind := ports.ForwardEndpointTCP
-	if dir == ports.ForwardDynamic {
-		targetKind = ports.ForwardEndpointInvalid
-	} else if args.TargetKind != "" {
-		if targetKind, err = ports.ParseForwardEndpointKind(args.TargetKind); err != nil {
-			return zeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_kind"))
-		}
-	}
-	spec, err := ports.NewTypedForwardSpec(dir, bindKind, args.BindAddr, targetKind, args.TargetAddr)
-	if err != nil {
-		return zeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
-	}
-	return spec, nil
-}
-
 func (r *Registry) tunnelStartForward(
 	ctx context.Context,
 	args tunnelArgs,
@@ -113,7 +84,7 @@ func (r *Registry) tunnelStartForward(
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	spec, err := parseForwardSpecArgs(args)
+	spec, err := toolutil.ParseForwardSpec(args.forwardInput())
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -128,7 +99,7 @@ func (r *Registry) tunnelStartForward(
 		return protocol.CallToolResult{}, err
 	}
 	r.mu.Lock()
-	tok := storeHandleMap(r.tunnelHandles, r.maxHandles, info.Handle())
+	tok := toolutil.StoreHandleMap(r.tunnelHandles, r.maxHandles, info.Handle())
 	r.mu.Unlock()
 	return protocol.NewToolSuccessResult(struct {
 		Handle      plan.ManagedHandle[plan.KindTunnel] `json:"handle"`
@@ -139,11 +110,11 @@ func (r *Registry) tunnelStartForward(
 }
 
 func (r *Registry) tunnelManageForward(ctx context.Context, args tunnelArgs) (protocol.CallToolResult, error) {
-	explicit, err := decodeOptionalHandle[plan.KindTunnel](args.Handle)
+	explicit, err := toolutil.DecodeOptionalHandle[plan.KindTunnel](args.Handle)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	h, err := resolveHandleArg(&r.mu, r.tunnelHandles, explicit, args.HandleToken)
+	h, err := toolutil.ResolveHandleArg(&r.mu, r.tunnelHandles, explicit, args.HandleToken, ErrHandleNotFound)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -182,23 +153,9 @@ func (r *Registry) tunnelStartMux(
 	risk algebraic.Option[security.RiskLevel],
 	approval algebraic.Option[gate.ApprovalSubmission],
 ) (protocol.CallToolResult, error) {
-	var directives []string
-	if args.SocketPath != "" {
-		directives = append(directives, "ControlPath="+args.SocketPath)
-	}
-	if args.ControlMaster != "" {
-		directives = append(directives, "ControlMaster="+args.ControlMaster)
-	}
-	if args.ControlPersist != "" {
-		directives = append(directives, "ControlPersist="+args.ControlPersist)
-	}
-	cliOpts := option.UnsetOptionLayer()
-	if len(directives) > 0 {
-		var err error
-		cliOpts, err = option.ParseOptionLayer(directives...)
-		if err != nil {
-			return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "control_master_options"))
-		}
+	cliOpts, err := toolutil.ParseControlMasterOptions(args.SocketPath, args.ControlMaster, args.ControlPersist)
+	if err != nil {
+		return protocol.CallToolResult{}, err
 	}
 	resolved, err := r.resolveTarget(ctx, args.Target, cliOpts)
 	if err != nil {
@@ -216,7 +173,7 @@ func (r *Registry) tunnelStartMux(
 	var tok string
 	if h, ok := info.Handle().Get(); ok {
 		r.mu.Lock()
-		tok = storeHandleMap(r.muxHandles, r.maxHandles, h)
+		tok = toolutil.StoreHandleMap(r.muxHandles, r.maxHandles, h)
 		r.mu.Unlock()
 	}
 	return protocol.NewToolSuccessResult(struct {
@@ -231,11 +188,11 @@ func (r *Registry) tunnelStartMux(
 }
 
 func (r *Registry) tunnelManageMux(ctx context.Context, args tunnelArgs) (protocol.CallToolResult, error) {
-	explicit, err := decodeOptionalHandle[plan.KindMux](args.Handle)
+	explicit, err := toolutil.DecodeOptionalHandle[plan.KindMux](args.Handle)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	h, err := resolveHandleArg(&r.mu, r.muxHandles, explicit, args.HandleToken)
+	h, err := toolutil.ResolveHandleArg(&r.mu, r.muxHandles, explicit, args.HandleToken, ErrHandleNotFound)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -274,13 +231,9 @@ func (r *Registry) tunnelProbeOrControlMux(
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	var sockOpt algebraic.Option[pathalg.LocalSourcePath]
-	if strings.TrimSpace(args.SocketPath) != "" {
-		sp, sErr := pathalg.ParseLocalSourcePath(args.SocketPath)
-		if sErr != nil {
-			return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, sErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "socket_path"))
-		}
-		sockOpt = algebraic.Some(sp)
+	sockOpt, err := toolutil.ParseOptionalSocketPath(args.SocketPath)
+	if err != nil {
+		return protocol.CallToolResult{}, err
 	}
 	muxReq := ucsess.MuxRequest{
 		Plan:       resolved.Plan(),
@@ -302,7 +255,7 @@ func (r *Registry) tunnelProbeOrControlMux(
 	}
 	var fwdOpt algebraic.Option[ports.ForwardSpec]
 	if muxAct == ports.MuxActionForward || muxAct == ports.MuxActionCancel {
-		fwd, fErr := parseForwardSpecArgs(args)
+		fwd, fErr := toolutil.ParseForwardSpec(args.forwardInput())
 		if fErr != nil {
 			return protocol.CallToolResult{}, fErr
 		}
@@ -317,15 +270,4 @@ func (r *Registry) tunnelProbeOrControlMux(
 		return protocol.CallToolResult{}, err
 	}
 	return protocol.NewToolSuccessResult(resp)
-}
-
-func decodeOptionalHandle[K plan.HandleKind](raw jsontext.Value) (algebraic.Option[plan.ManagedHandle[K]], error) {
-	if len(raw) == 0 {
-		return algebraic.None[plan.ManagedHandle[K]](), nil
-	}
-	var h plan.ManagedHandle[K]
-	if err := protocol.UnmarshalStrict([]byte(raw), &h); err != nil {
-		return algebraic.None[plan.ManagedHandle[K]](), err
-	}
-	return algebraic.Some(h), nil
 }

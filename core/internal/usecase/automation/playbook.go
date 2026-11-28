@@ -2,7 +2,6 @@ package automation
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,21 +19,15 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 )
-
-type playbookPathInventory struct {
-	lexicalPaths []string
-	nodePaths    map[inventory.NodeID][]pathalg.RemotePath
-	hasProbePath bool
-	hasFileWrite bool
-}
 
 type playbookPrepared struct {
 	targets          []TargetNode
 	concurrency      int
 	vars             map[string]string
 	varsDigest       security.Digest
-	paths            playbookPathInventory
+	paths            autoplan.PlaybookPathInventory
 	defProfile       execution.LaunchProfile
 	scopedSourceRoot algebraic.Option[pathalg.LocalDir]
 	timeout          algebraic.Option[algebraic.Duration]
@@ -47,7 +40,7 @@ type playbookPrepared struct {
 //   - 按双模态本地 FS 隔离原则加载 script/copy/template 源内容（MCP 缺席 OperatorReadFS 即 Fail-Closed）；
 //   - 穷尽执行 5 类封闭 StepAction、驱动 EnsureFSM 状态机并经 playbook.FoldPlaybookReport 产出确定性不可变报表。
 func (s *Service) RunPlaybook(ctx context.Context, req PlaybookRequest) (PlaybookRunResult, error) {
-	defer closeAllStreams(req.OperationStream, req.NodeStreams)
+	defer autoplan.CloseAllStreams(req.OperationStream, req.NodeStreams)
 	prep, err := s.validateAndPreparePlaybook(ctx, req)
 	if err != nil {
 		return PlaybookRunResult{}, err
@@ -80,8 +73,8 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 	if err != nil {
 		return playbookPrepared{}, err
 	}
-	vars := mergeStringMaps(req.Playbook.Vars(), req.ExtraVars)
-	paths, err := collectPlaybookRemotePaths(req.Playbook, targets)
+	vars := autoplan.MergeStringMaps(req.Playbook.Vars(), req.ExtraVars)
+	paths, err := autoplan.CollectPlaybookRemotePaths(req.Playbook, toTargetMetas(targets))
 	if err != nil {
 		return playbookPrepared{}, err
 	}
@@ -89,7 +82,7 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 		targets:          targets,
 		concurrency:      concurrency,
 		vars:             vars,
-		varsDigest:       digestStringMap(varsDigestDomainTag, vars),
+		varsDigest:       autoplan.DigestStringMap(autoplan.VarsDigestDomainTag, vars),
 		paths:            paths,
 		defProfile:       req.DefaultProfile.OrElse(execution.DefaultServerLaunchProfile()),
 		scopedSourceRoot: req.ScopedSourceRoot,
@@ -113,30 +106,20 @@ func validatePlaybookOptionals(req PlaybookRequest) error {
 	return nil
 }
 
-func mergeStringMaps(base, extra map[string]string) map[string]string {
-	if len(base) == 0 && len(extra) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(base)+len(extra))
-	maps.Copy(out, base)
-	maps.Copy(out, extra)
-	return out
-}
-
 func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPrepared) (gate.GateRequest[security.CapExecute], error) {
-	binding, err := buildPlaybookBinding(req.Playbook, prep, prep.paths.lexicalPaths)
+	binding, err := buildPlaybookBinding(req.Playbook, prep, prep.paths.LexicalPaths)
 	if err != nil {
-		return zeroVal[gate.GateRequest[security.CapExecute]](), err
+		return autoplan.ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	var canonFn gate.CanonicalizeFunc
-	if s.enforceStrictPaths() && prep.paths.hasProbePath {
+	if s.enforceStrictPaths() && prep.paths.HasProbePath {
 		canonFn = s.makePlaybookCanonicalizer(req.Playbook, prep)
 	}
 	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
 		Binding:         binding,
 		Risk:            req.Risk.OrElse(security.RiskModerate),
 		ScopeSummary:    fmt.Sprintf("playbook %s (%d steps, %d nodes)", req.Playbook.ID(), req.Playbook.Steps().Len(), len(prep.targets)),
-		Paths:           prep.paths.lexicalPaths,
+		Paths:           prep.paths.LexicalPaths,
 		Canonicalize:    canonFn,
 		Approval:        req.Approval,
 		OperationStream: req.OperationStream,
@@ -144,17 +127,18 @@ func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPre
 }
 
 func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []string) (security.OperationBinding, error) {
-	nodeIDs := extractNodeIDStrings(prep.targets)
-	singleNode, singleEP := singleTargetMeta(prep.targets, nodeIDs)
+	metas := toTargetMetas(prep.targets)
+	nodeIDs := autoplan.ExtractNodeIDStrings(metas)
+	singleNode, singleEP := autoplan.SingleTargetMeta(metas, nodeIDs)
 	params := map[string]string{
 		"playbook_id":        pb.ID().String(),
 		"playbook_digest":    pb.Digest().String(),
 		"on_error":           pb.OnError().String(),
 		"vars_digest":        prep.varsDigest.String(),
 		"step_count":         strconv.Itoa(pb.Steps().Len()),
-		"has_file_write":     strconv.FormatBool(prep.paths.hasFileWrite),
+		"has_file_write":     strconv.FormatBool(prep.paths.HasFileWrite),
 		"concurrency":        strconv.Itoa(prep.concurrency),
-		"default_profile":    formatLaunchProfile(prep.defProfile),
+		"default_profile":    autoplan.FormatLaunchProfile(prep.defProfile),
 		"scoped_source_mode": "operator",
 	}
 	if root, ok := prep.scopedSourceRoot.Get(); ok {
@@ -165,9 +149,9 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 		params["timeout"] = d.String()
 	}
 	return security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityExecute, Tool: toolAutomation, Action: "playbook",
+		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "playbook",
 		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(pb.Digest()), PlanDigest: algebraic.Some(digestTargetPlans(prep.targets)),
+		CommandDigest: algebraic.Some(pb.Digest()), PlanDigest: algebraic.Some(autoplan.DigestTargetPlans(metas)),
 		Parameters: params,
 	})
 }
@@ -176,12 +160,12 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 // 仅探测各节点实际匹配的远端路径并取单调并集，避免跨标签误探同时杜绝受保护路径软链绕过。
 func (s *Service) makePlaybookCanonicalizer(pb playbook.Playbook, prep playbookPrepared) gate.CanonicalizeFunc {
 	return func(ctx context.Context) (gate.CanonicalizeResult, error) {
-		pathSet := make(map[string]struct{}, len(prep.paths.lexicalPaths))
-		for _, p := range prep.paths.lexicalPaths {
+		pathSet := make(map[string]struct{}, len(prep.paths.LexicalPaths))
+		for _, p := range prep.paths.LexicalPaths {
 			pathSet[p] = struct{}{}
 		}
 		for _, target := range prep.targets {
-			if err := s.canonicalizeNodeRemotePaths(ctx, target.plan, prep.paths.nodePaths[target.nodeID], pathSet); err != nil {
+			if err := s.canonicalizeNodeRemotePaths(ctx, target.plan, prep.paths.NodePaths[target.nodeID], pathSet); err != nil {
 				return gate.CanonicalizeResult{}, err
 			}
 		}
@@ -201,22 +185,22 @@ func (s *Service) executeAuthorizedPlaybook(
 	gateReq gate.GateRequest[security.CapExecute],
 ) (PlaybookRunResult, error) {
 	var result PlaybookRunResult
-	var emitter *streamEmitter
+	var emitter *autoplan.StreamEmitter
 	var firstUnknown execution.ExecutionOutcome
 	var gateErr error
 	startedAt, entered, panicked := s.clock.Now().UTC().Round(0), false, true
 	defer func() {
 		if entered {
-			out, ok, code, msg := playbookCompletedFields(result, firstUnknown, gateErr, panicked)
-			emitter.emitCompleted(ctx, startedAt, out, ok, code, msg)
+			out, ok, code, msg := autoplan.PlaybookCompletedFields(result.IsValid(), result.report.Status(), firstUnknown, gateErr, panicked)
+			emitter.EmitCompleted(ctx, startedAt, out, ok, code, msg)
 		}
 	}()
 	gateErr = gate.WithAuthorized[security.CapExecute](ctx, s.gate, gateReq, func(authCtx context.Context, auth gate.Authorized[security.CapExecute]) error {
 		entered, startedAt = true, s.clock.Now().UTC().Round(0)
-		emitter = newStreamEmitter(req.OperationStream, s.clock, auth.TraceID(), auth.OperationID(), algebraic.None[inventory.NodeID](), security.CapabilityExecute)
-		emitter.emitStarted(authCtx, "playbook", algebraic.None[plan.PlanDigest](), gateReq.ScopeSummary())
+		emitter = autoplan.NewStreamEmitter(req.OperationStream, s.clock, auth.TraceID(), auth.OperationID(), algebraic.None[inventory.NodeID](), security.CapabilityExecute)
+		emitter.EmitStarted(authCtx, "playbook", algebraic.None[plan.PlanDigest](), gateReq.ScopeSummary())
 
-		runCtx, cancelTimeout := applyOptionalTimeout(authCtx, req.Timeout)
+		runCtx, cancelTimeout := autoplan.ApplyOptionalTimeout(authCtx, req.Timeout)
 		defer cancelTimeout()
 
 		// 授权通过后再读取本地源文件快照，杜绝未授权/熔断路径触碰任何本地文件系统。
@@ -232,17 +216,17 @@ func (s *Service) executeAuthorizedPlaybook(
 		records, aborted, runErr := rc.runAllNodes(runCtx)
 		rep, foldErr := playbook.FoldPlaybookReport(req.Playbook, records)
 		if foldErr != nil {
-			return firstErr(runErr, foldErr)
+			return autoplan.FirstErr(runErr, foldErr)
 		}
 		result = PlaybookRunResult{
 			report: rep, aborted: aborted, hasUnknownOutcome: rep.HasUnknownOutcome(),
 			duration: algebraic.FromStdDuration(max(s.clock.Since(startedAt), 0)), valid: true,
 		}
-		firstUnknown = findFirstUnknownPlaybookOutcome(records)
+		firstUnknown = autoplan.FindFirstUnknownPlaybookOutcome(records)
 		if firstUnknown != nil {
 			_ = auth.ReportOutcome(firstUnknown)
 		}
-		return classifyPlaybookRunError(result, firstUnknown, runErr, s.gate.IsHalted())
+		return autoplan.ClassifyPlaybookRunError(result.report.Status(), result.aborted, firstUnknown, runErr, s.gate.IsHalted())
 	})
 	panicked = false
 	return result, gateErr
@@ -259,7 +243,7 @@ type playbookRunContext struct {
 	authBinding  security.OperationBinding
 	traceID      security.TraceID
 	opID         security.OperationID
-	batchEmitter *streamEmitter
+	batchEmitter *autoplan.StreamEmitter
 	aborted      atomic.Bool
 	valid        bool
 }
@@ -268,7 +252,7 @@ func (rc *playbookRunContext) runAllNodes(ctx context.Context) ([]playbook.StepE
 	jobs, factoryStreams, err := prepareBatchJobs(rc.prep.targets, rc.req.NodeStreams, rc.req.NodeStreamFactory, rc.traceID, rc.opID)
 	defer func() {
 		for _, st := range factoryStreams {
-			closeStream(st)
+			autoplan.CloseStream(st)
 		}
 	}()
 	if err != nil {
@@ -307,33 +291,33 @@ func (rc *playbookRunContext) runAllNodes(ctx context.Context) ([]playbook.StepE
 }
 
 func (rc *playbookRunContext) backfillMissingNodeRecords(ctx context.Context, records []playbook.StepExecutionRecord, completed map[inventory.NodeID]bool, steps []playbook.Step, runErr error) []playbook.StepExecutionRecord {
-	reason := abortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), firstErr(runErr, context.Cause(ctx), ctx.Err()))
+	reason := autoplan.AbortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), autoplan.FirstErr(runErr, context.Cause(ctx), ctx.Err()))
 	for _, target := range rc.prep.targets {
 		if completed[target.nodeID] {
 			continue
 		}
 		for _, st := range steps {
-			records = append(records, buildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason))
+			records = append(records, autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason))
 		}
 	}
 	return records
 }
 
 func (rc *playbookRunContext) runPlaybookNode(ctx context.Context, job batchJob, steps []playbook.Step, cancelRun context.CancelCauseFunc) []playbook.StepExecutionRecord {
-	defer closeStream(job.stream)
+	defer autoplan.CloseStream(job.stream)
 	startedAt := rc.svc.clock.Now().UTC().Round(0)
-	nodeEmitter := newStreamEmitter(job.stream, rc.svc.clock, rc.traceID, rc.opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
-	nodeEmitter.emitStarted(ctx, "playbook_node", algebraic.Some(job.target.plan.PlanDigest()), rc.req.Playbook.Name())
+	nodeEmitter := autoplan.NewStreamEmitter(job.stream, rc.svc.clock, rc.traceID, rc.opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
+	nodeEmitter.EmitStarted(ctx, "playbook_node", algebraic.Some(job.target.plan.PlanDigest()), rc.req.Playbook.Name())
 
 	var records []playbook.StepExecutionRecord
 	panicked := true
 	defer func() {
 		if panicked {
-			nodeEmitter.emitCompleted(ctx, startedAt, nil, false, "operation_panicked", "playbook node execution panicked")
+			nodeEmitter.EmitCompleted(ctx, startedAt, nil, false, "operation_panicked", "playbook node execution panicked")
 			return
 		}
-		out, ok, code, msg := summarizeNodePlaybookTerminal(records)
-		nodeEmitter.emitCompleted(ctx, startedAt, out, ok, code, msg)
+		out, ok, code, msg := autoplan.SummarizeNodePlaybookTerminal(records)
+		nodeEmitter.EmitCompleted(ctx, startedAt, out, ok, code, msg)
 	}()
 
 	records = rc.executeNodeSteps(ctx, job.target, steps, nodeEmitter, cancelRun)
@@ -341,19 +325,19 @@ func (rc *playbookRunContext) runPlaybookNode(ctx context.Context, job batchJob,
 	return records
 }
 
-func (rc *playbookRunContext) executeNodeSteps(ctx context.Context, target TargetNode, steps []playbook.Step, nodeEmitter *streamEmitter, cancelRun context.CancelCauseFunc) []playbook.StepExecutionRecord {
+func (rc *playbookRunContext) executeNodeSteps(ctx context.Context, target TargetNode, steps []playbook.Step, nodeEmitter *autoplan.StreamEmitter, cancelRun context.CancelCauseFunc) []playbook.StepExecutionRecord {
 	records := make([]playbook.StepExecutionRecord, 0, len(steps))
 	nodeStopped, stopReason := false, ""
 	for _, st := range steps {
 		if nodeStopped || rc.aborted.Load() || rc.svc.gate.IsHalted() || ctx.Err() != nil {
-			reason := pickIf(stopReason != "", stopReason, abortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), ctx.Err()))
-			rec := buildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason)
+			reason := autoplan.PickIf(stopReason != "", stopReason, autoplan.AbortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), ctx.Err()))
+			rec := autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason)
 			records = append(records, rec)
 			rc.emitStepToBoth(ctx, nodeEmitter, rec)
 			continue
 		}
 		if !st.MatchesTags(target.tags) {
-			rec := buildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusSkipped, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), "step tags not matched")
+			rec := autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusSkipped, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), "step tags not matched")
 			records = append(records, rec)
 			rc.emitStepToBoth(ctx, nodeEmitter, rec)
 			continue
@@ -396,90 +380,8 @@ func (rc *playbookRunContext) applyOnErrorPolicy(pol playbook.OnErrorPolicy, ste
 	}
 }
 
-func (rc *playbookRunContext) emitStepToBoth(ctx context.Context, nodeEmitter *streamEmitter, rec playbook.StepExecutionRecord) {
+func (rc *playbookRunContext) emitStepToBoth(ctx context.Context, nodeEmitter *autoplan.StreamEmitter, rec playbook.StepExecutionRecord) {
 	pbID := rc.req.Playbook.ID()
-	nodeEmitter.emitStep(ctx, pbID, rec)
-	rc.batchEmitter.emitStep(ctx, pbID, rec)
-}
-
-func findFirstUnknownPlaybookOutcome(records []playbook.StepExecutionRecord) execution.ExecutionOutcome {
-	for _, rec := range records {
-		if out, ok := rec.Outcome().Get(); ok && out != nil && out.Kind() == execution.OutcomeKindUnknown {
-			return out
-		}
-	}
-	return nil
-}
-
-func classifyPlaybookRunError(res PlaybookRunResult, firstUnknown execution.ExecutionOutcome, runErr error, halted bool) error {
-	if firstUnknown != nil {
-		cause := ErrUncertainOutcome
-		if halted {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, gate.ErrGateHalted)
-		} else if runErr != nil && !errors.Is(runErr, ErrUncertainOutcome) {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, runErr)
-		}
-		if wrapped, err := gate.WrapOutcomeError(firstUnknown, cause); err == nil {
-			return wrapped
-		}
-		return cause
-	}
-	if halted && !errors.Is(runErr, gate.ErrGateHalted) {
-		return pickIf[error](runErr != nil, domi18n.WrapSentinel(gate.ErrGateHalted, runErr), gate.ErrGateHalted)
-	}
-	if runErr != nil {
-		return runErr
-	}
-	switch res.report.Status() {
-	case playbook.NodeStatusSucceeded, playbook.NodeStatusChanged:
-		return nil
-	case playbook.NodeStatusAborted:
-		return ErrPlaybookAborted
-	case playbook.NodeStatusOutcomeUnknown:
-		return ErrUncertainOutcome
-	default:
-		return pickIf[error](res.aborted, domi18n.WrapSentinel(ErrPlaybookAborted, ErrPlaybookFailed), ErrPlaybookFailed)
-	}
-}
-
-func playbookCompletedFields(res PlaybookRunResult, firstUnknown execution.ExecutionOutcome, gateErr error, panicked bool) (execution.ExecutionOutcome, bool, string, string) {
-	if panicked {
-		return nil, false, "operation_panicked", "playbook panicked"
-	}
-	if firstUnknown != nil {
-		return firstUnknown, false, "outcome_unknown", "playbook contains unknown step outcome"
-	}
-	if gateErr != nil {
-		return nil, false, pickIf(errors.Is(gateErr, gate.ErrGateHalted), "gate_halted", "playbook_failed"), gateErr.Error()
-	}
-	ok := res.IsValid() && (res.report.Status() == playbook.NodeStatusSucceeded || res.report.Status() == playbook.NodeStatusChanged)
-	return nil, ok, "", "completed"
-}
-
-func summarizeNodePlaybookTerminal(records []playbook.StepExecutionRecord) (execution.ExecutionOutcome, bool, string, string) {
-	for _, rec := range records {
-		if rec.IsOutcomeUnknown() {
-			out, _ := rec.Outcome().Get()
-			return out, false, "outcome_unknown", rec.Message()
-		}
-	}
-	for _, rec := range records {
-		if rec.Status() == playbook.StepStatusFailed || rec.Status() == playbook.StepStatusAborted {
-			return nil, false, "playbook_node_failed", rec.Message()
-		}
-	}
-	return nil, true, "", "completed"
-}
-
-func abortReasonForContext(halted, aborted bool, ctxErr error) string {
-	switch {
-	case halted:
-		return "aborted: gate halted"
-	case aborted:
-		return "aborted: playbook on_error=abort triggered"
-	case ctxErr != nil:
-		return "aborted: " + ctxErr.Error()
-	default:
-		return "aborted"
-	}
+	nodeEmitter.EmitStep(ctx, pbID, rec)
+	rc.batchEmitter.EmitStep(ctx, pbID, rec)
 }

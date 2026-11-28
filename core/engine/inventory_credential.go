@@ -7,10 +7,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
-	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 )
@@ -197,42 +195,8 @@ func (e *Engine) probePendingEnrollment(ctx context.Context,
 	//xops:borrowed
 	lease *PendingEnrollmentLease,
 	req ProbePendingEnrollmentRequest,
-) (zeroFP inventory.KeyFingerprint, err error) {
-	if r, ok := req.Risk.Get(); ok && !r.IsValid() {
-		return zeroFP, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Risk"))
-	}
-	if e.hostTrustObs == nil {
-		return zeroFP, domi18n.EF(ErrUnsupported, domi18n.KeyEngineHostKeyObserverUnsup)
-	}
-	res, err := e.inventory.ResolvePendingEnrollmentTarget(ctx, lease, req.CLIOptions)
-	if err != nil {
-		return zeroFP, err
-	}
-	targetHop, ok := res.Plan().Target()
-	if !ok {
-		return zeroFP, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "pending_connection_plan"))
-	}
-	ep := targetHop.Endpoint()
-	gateReq, err := uccred.BuildGateRequest[security.CapInspect](
-		security.CapabilityInspect, "inventory", "probe_pending_enrollment", res.NodeID(),
-		map[string]string{"endpoint": ep.String(), "plan_digest": res.Plan().PlanDigest().String()},
-		req.Risk.OrElse(security.RiskSafe), "probe pending enrollment "+res.NodeID(), req.Approval, req.OperationStream,
-	)
-	if err != nil {
-		return zeroFP, domi18n.WrapSentinel(ErrInvalidRequest, err)
-	}
-	var verified inventory.KeyFingerprint
-	err = gate.WithAuthorized[security.CapInspect](ctx, e.gate, gateReq, func(authCtx context.Context, _ gate.Authorized[security.CapInspect]) error {
-		return e.pool.WithLease(authCtx, res.Plan(), func(context.Context, *pool.Lease) error {
-			fp, found := e.hostTrustObs.lookup(ep)
-			if !found {
-				return domi18n.EF(ErrHostKeyUnknown, domi18n.KeyEngineHostKeyUnobs, domi18n.BoundStr("endpoint", ep.String()))
-			}
-			verified = fp
-			return nil
-		})
-	})
-	return verified, err
+) (inventory.KeyFingerprint, error) {
+	return engineutil.ProbePendingEnrollment(ctx, e.gate, e.pool, e.inventory, e.hostTrustObs, lease, req.CLIOptions, req.Risk, req.Approval, req.OperationStream)
 }
 
 // EnrollEncryptedPrivateKeyIdentity / FromBytes / WithSecret 驱动加密私钥身份的原子 VaultSagaFSM 登记。

@@ -15,13 +15,13 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -38,7 +38,7 @@ type batchJob struct {
 //   - 支持单节点独立隔离 OperationStream（确定性 EOF + panic defer 终态事件）与 ScopedRootFS --out-dir 原子落盘；
 //   - 严分 OutcomeNotStarted 与 OutcomeUnknown，任一节点出现 OutcomeUnknown 时绝不重试并忠实上报 AuditOutcomeUnknown。
 func (s *Service) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExecReport, error) {
-	defer closeAllStreams(req.OperationStream, req.NodeStreams)
+	defer autoplan.CloseAllStreams(req.OperationStream, req.NodeStreams)
 	targets, concurrency, maxOut, err := s.validateAndPrepareBatch(ctx, req)
 	if err != nil {
 		return BatchExecReport{}, err
@@ -72,7 +72,7 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	maxOut := pickIf(req.MaxOutputBytes == 0, req.Command.MaxOutputBytes(), req.MaxOutputBytes)
+	maxOut := autoplan.PickIf(req.MaxOutputBytes == 0, req.Command.MaxOutputBytes(), req.MaxOutputBytes)
 	if maxOut == 0 || maxOut > execution.MaxAllowedOutputBytes {
 		return nil, 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRange, domi18n.Str("field", "max_output_bytes"), domi18n.Uint64("value", maxOut), domi18n.Uint64("min", 1), domi18n.Uint64("max", execution.MaxAllowedOutputBytes))
 	}
@@ -83,19 +83,10 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	return targets, concurrency, maxOut, nil
 }
 
-func singleTargetMeta(targets []TargetNode, nodeIDs []string) (string, algebraic.Option[netaddr.Endpoint]) {
-	if len(targets) != 1 {
-		return "", algebraic.None[netaddr.Endpoint]()
-	}
-	if hop, ok := targets[0].plan.Target(); ok {
-		return nodeIDs[0], algebraic.Some(hop.Endpoint())
-	}
-	return nodeIDs[0], algebraic.None[netaddr.Endpoint]()
-}
-
 func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency int, cmdDigest security.Digest, paths []string) (security.OperationBinding, error) {
-	nodeIDs := extractNodeIDStrings(targets)
-	singleNode, singleEP := singleTargetMeta(targets, nodeIDs)
+	metas := toTargetMetas(targets)
+	nodeIDs := autoplan.ExtractNodeIDStrings(metas)
+	singleNode, singleEP := autoplan.SingleTargetMeta(metas, nodeIDs)
 	params := map[string]string{
 		"concurrency": strconv.Itoa(concurrency),
 		"fail_fast":   strconv.FormatBool(req.FailFast),
@@ -105,16 +96,16 @@ func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency i
 		params["out_dir"] = outDir.String()
 	}
 	return security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityExecute, Tool: toolAutomation, Action: "batch_exec",
+		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "batch_exec",
 		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(cmdDigest), PlanDigest: algebraic.Some(digestTargetPlans(targets)), Parameters: params,
+		CommandDigest: algebraic.Some(cmdDigest), PlanDigest: algebraic.Some(autoplan.DigestTargetPlans(metas)), Parameters: params,
 	})
 }
 
 func (s *Service) buildBatchGateRequest(req BatchExecRequest, targets []TargetNode, concurrency int) (gate.GateRequest[security.CapExecute], error) {
 	cmdDigest, err := req.Command.Digest()
 	if err != nil {
-		return zeroVal[gate.GateRequest[security.CapExecute]](), err
+		return autoplan.ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	var paths []string
 	var canonFn gate.CanonicalizeFunc
@@ -126,7 +117,7 @@ func (s *Service) buildBatchGateRequest(req BatchExecRequest, targets []TargetNo
 	}
 	binding, err := buildBatchBinding(req, targets, concurrency, cmdDigest, paths)
 	if err != nil {
-		return zeroVal[gate.GateRequest[security.CapExecute]](), err
+		return autoplan.ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
 		Binding: binding, Risk: req.Risk.OrElse(security.RiskModerate),
@@ -155,20 +146,20 @@ func (s *Service) makeBatchWorkDirCanonicalizer(req BatchExecRequest, targets []
 
 func (s *Service) executeAuthorizedBatch(ctx context.Context, req BatchExecRequest, gateReq gate.GateRequest[security.CapExecute], targets []TargetNode, concurrency int, maxOut uint64) (BatchExecReport, error) {
 	var report BatchExecReport
-	var emitter *streamEmitter
+	var emitter *autoplan.StreamEmitter
 	var firstUnknown execution.ExecutionOutcome
 	var gateErr error
 	startedAt, entered, panicked := s.clock.Now().UTC().Round(0), false, true
 	defer func() {
 		if entered {
 			out, ok, code, msg := batchCompletedFields(report, firstUnknown, gateErr, panicked)
-			emitter.emitCompleted(ctx, startedAt, out, ok, code, msg)
+			emitter.EmitCompleted(ctx, startedAt, out, ok, code, msg)
 		}
 	}()
 	gateErr = gate.WithAuthorized[security.CapExecute](ctx, s.gate, gateReq, func(authCtx context.Context, auth gate.Authorized[security.CapExecute]) error {
 		entered, startedAt = true, s.clock.Now().UTC().Round(0)
-		emitter = newStreamEmitter(req.OperationStream, s.clock, auth.TraceID(), auth.OperationID(), algebraic.None[inventory.NodeID](), security.CapabilityExecute)
-		emitter.emitStarted(authCtx, "batch_exec", algebraic.None[plan.PlanDigest](), gateReq.ScopeSummary())
+		emitter = autoplan.NewStreamEmitter(req.OperationStream, s.clock, auth.TraceID(), auth.OperationID(), algebraic.None[inventory.NodeID](), security.CapabilityExecute)
+		emitter.EmitStarted(authCtx, "batch_exec", algebraic.None[plan.PlanDigest](), gateReq.ScopeSummary())
 		if outDir, hasOut := req.OutputDir.Get(); hasOut {
 			if eErr := s.scopedFS.EnsureRoot(outDir, defaultOutDirPerm); eErr != nil {
 				return eErr
@@ -190,7 +181,7 @@ func (s *Service) runBatchWorkers(ctx context.Context, req BatchExecRequest, tar
 	jobs, factoryStreams, err := prepareBatchJobs(targets, req.NodeStreams, req.NodeStreamFactory, traceID, opID)
 	defer func() {
 		for _, st := range factoryStreams {
-			closeStream(st)
+			autoplan.CloseStream(st)
 		}
 	}()
 	if err != nil {
@@ -244,28 +235,28 @@ func (s *Service) consumeBatchJobs(ctx context.Context, req BatchExecRequest, jo
 		if s.gate.IsHalted() {
 			cancelRun(gate.ErrGateHalted)
 		} else if req.FailFast && !res.Succeeded() {
-			cancelRun(firstErr(res.err, ErrBatchFailed))
+			cancelRun(autoplan.FirstErr(res.err, ErrBatchFailed))
 		}
 	}
 	return nil
 }
 
 func (s *Service) execBatchNode(ctx context.Context, req BatchExecRequest, job batchJob, maxOut uint64, authBinding security.OperationBinding, traceID security.TraceID, opID security.OperationID) BatchNodeResult {
-	// LIFO 顺序：先注册 closeStream，再注册 emitCompleted，确保节点回调 panic 时仍先发射终态事件再确定性 EOF。
-	defer closeStream(job.stream)
+	// LIFO 顺序：先注册 CloseStream，再注册 EmitCompleted，确保节点回调 panic 时仍先发射终态事件再确定性 EOF。
+	defer autoplan.CloseStream(job.stream)
 	startedAt := s.clock.Now().UTC().Round(0)
-	emitter := newStreamEmitter(job.stream, s.clock, traceID, opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
-	emitter.emitStarted(ctx, "batch_exec_node", algebraic.Some(job.target.plan.PlanDigest()), req.Command.RedactedSummary())
+	emitter := autoplan.NewStreamEmitter(job.stream, s.clock, traceID, opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
+	emitter.EmitStarted(ctx, "batch_exec_node", algebraic.Some(job.target.plan.PlanDigest()), req.Command.RedactedSummary())
 
 	var res BatchNodeResult
 	panicked := true
 	defer func() {
 		if panicked {
-			emitter.emitCompleted(ctx, startedAt, nil, false, "operation_panicked", "batch node execution panicked")
+			emitter.EmitCompleted(ctx, startedAt, nil, false, "operation_panicked", "batch node execution panicked")
 			return
 		}
 		code, msg := classifyNodeCompletedMeta(res)
-		emitter.emitCompleted(ctx, startedAt, res.outcome, res.Succeeded(), code, msg)
+		emitter.EmitCompleted(ctx, startedAt, res.outcome, res.Succeeded(), code, msg)
 	}()
 
 	res = s.runSingleNodeCommand(ctx, req, job.target, maxOut, authBinding, emitter, startedAt)
@@ -273,47 +264,32 @@ func (s *Service) execBatchNode(ctx context.Context, req BatchExecRequest, job b
 	return res
 }
 
-func effectiveBatchCommand(base execution.CommandPlan, target TargetNode) (execution.CommandPlan, error) {
-	if !base.Profile().Equal(execution.DefaultServerLaunchProfile()) {
-		return base, nil
-	}
-	prof, ok := target.defaultProfile.Get()
-	if !ok || !prof.IsValid() || prof.Equal(base.Profile()) {
-		return base, nil
-	}
-	return execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind: base.Kind(), Profile: prof, Command: base.Command(), Argv: base.Argv(),
-		WorkDir: base.WorkDir(), Env: base.Env(), Timeout: base.Timeout(),
-		MaxOutputBytes: algebraic.Some(base.MaxOutputBytes()), PTY: base.PTY(),
-	})
-}
-
-func (s *Service) runSingleNodeCommand(ctx context.Context, req BatchExecRequest, target TargetNode, maxOut uint64, authBinding security.OperationBinding, emitter *streamEmitter, startedAt time.Time) BatchNodeResult {
+func (s *Service) runSingleNodeCommand(ctx context.Context, req BatchExecRequest, target TargetNode, maxOut uint64, authBinding security.OperationBinding, emitter *autoplan.StreamEmitter, startedAt time.Time) BatchNodeResult {
 	if s.gate.IsHalted() {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted, s.clock.Since(startedAt))
 	}
 	if err := ctx.Err(); err != nil {
-		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", firstErr(context.Cause(ctx), err), s.clock.Since(startedAt))
+		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", autoplan.FirstErr(context.Cause(ctx), err), s.clock.Since(startedAt))
 	}
-	cmdPlan, err := effectiveBatchCommand(req.Command, target)
+	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, target.defaultProfile)
 	if err != nil {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "invalid_node_profile", err, s.clock.Since(startedAt))
 	}
-	execCtx, cancel := applyOptionalTimeout(ctx, cmdPlan.Timeout())
+	execCtx, cancel := autoplan.ApplyOptionalTimeout(ctx, cmdPlan.Timeout())
 	defer cancel()
-	outW := newBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStdout, maxOut)
-	errW := newBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStderr, maxOut)
+	outW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStdout, maxOut)
+	errW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStderr, maxOut)
 	outcome, execErr := s.execCommandWithLease(execCtx, target.plan, cmdPlan, authBinding, s.enforceStrictPaths(), outW, errW)
-	stdout, outTrunc := outW.snapshot()
-	stderr, errTrunc := errW.snapshot()
+	stdout, outTrunc := outW.Snapshot()
+	stderr, errTrunc := errW.Snapshot()
 	stdoutFile, stderrFile, writeErr := s.writeNodeOutputsIfConfigured(req.OutputDir, target.nodeID, stdout, stderr)
-	finalErr := firstErr(execErr, writeErr)
+	finalErr := autoplan.FirstErr(execErr, writeErr)
 	return BatchNodeResult{
 		nodeID: target.nodeID, outcome: outcome, stdout: stdout, stderr: stderr,
-		truncated:  outTrunc || errTrunc || outcomeTruncated(outcome),
+		truncated:  outTrunc || errTrunc || autoplan.OutcomeTruncated(outcome),
 		duration:   algebraic.FromStdDuration(max(s.clock.Since(startedAt), 0)),
 		stdoutFile: stdoutFile, stderrFile: stderrFile,
-		errMsg: errString(finalErr, ""), err: finalErr, valid: true,
+		errMsg: autoplan.ErrString(finalErr, ""), err: finalErr, valid: true,
 	}
 }
 
@@ -323,7 +299,7 @@ func (s *Service) execCommandWithLease(ctx context.Context, connPlan plan.Sealed
 	targetHop, ok := connPlan.Target()
 	if !ok {
 		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "target_hop"))
-		return makeNotStartedOutcome(execution.StartPhaseValidate, "invalid_plan", err), err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_plan", err), err
 	}
 	var outcome execution.ExecutionOutcome
 	var enteredLease, started bool
@@ -334,35 +310,35 @@ func (s *Service) execCommandWithLease(ctx context.Context, connPlan plan.Sealed
 		return err
 	})
 	if !enteredLease {
-		return makeNotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), leaseErr
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), leaseErr
 	}
 	if outcome == nil || !outcome.IsValid() {
 		if started {
-			return classifyPostStartOutcome(ctx, nil, leaseErr), leaseErr
+			return autoplan.ClassifyPostStartOutcome(ctx, nil, leaseErr), leaseErr
 		}
-		return makeNotStartedOutcome(execution.StartPhaseSessionOpen, "prestart_failed", leaseErr), leaseErr
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "prestart_failed", leaseErr), leaseErr
 	}
 	return outcome, leaseErr
 }
 
 func (s *Service) runCommandInLease(ctx context.Context, lease *pool.Lease, targetHop plan.HopSpec, cmd execution.CommandPlan, authBinding security.OperationBinding, verifyWorkDir bool, stdout, stderr io.Writer) (execution.ExecutionOutcome, bool, error) {
 	if err := verifyCommandWorkDirInLease(ctx, lease, authBinding, verifyWorkDir, cmd.WorkDir()); err != nil {
-		return makeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, err
 	}
 	sess, err := lease.OpenSession(ctx)
 	if err != nil {
-		return makeNotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), false, err
 	}
 	defer func() { _ = sess.Close() }()
 	var stdin io.Reader
 	if payload, hasStdin := cmd.StdinPayload(); hasStdin {
 		stdin = strings.NewReader(payload)
 	}
-	if err := sess.Start(ctx, cmd, ports.ExecStreams{Stdin: stdin, Stdout: stdout, Stderr: stderr, Env: s.filterSendEnv(targetHop)}); err != nil {
-		return makeNotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), false, err
+	if err := sess.Start(ctx, cmd, ports.ExecStreams{Stdin: stdin, Stdout: stdout, Stderr: stderr, Env: autoplan.FilterSendEnv(targetHop, s.env)}); err != nil {
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), false, err
 	}
 	waitOut, waitErr := sess.Wait(ctx)
-	return classifyPostStartOutcome(ctx, waitOut, waitErr), true, waitErr
+	return autoplan.ClassifyPostStartOutcome(ctx, waitOut, waitErr), true, waitErr
 }
 
 func verifyCommandWorkDirInLease(ctx context.Context, lease *pool.Lease, binding security.OperationBinding, enforce bool, wdOpt algebraic.Option[pathalg.RemotePath]) error {
@@ -375,7 +351,7 @@ func verifyCommandWorkDirInLease(ctx context.Context, lease *pool.Lease, binding
 		return err
 	}
 	defer func() { _ = rfs.Close() }()
-	return verifyRemotePathAuthorized(ctx, true, rfs, binding, wd)
+	return autoplan.VerifyRemotePathAuthorized(ctx, true, rfs, binding, wd)
 }
 
 func (s *Service) writeNodeOutputsIfConfigured(
@@ -391,7 +367,7 @@ func (s *Service) writeNodeOutputsIfConfigured(
 	// 加固定非保留前缀 "node-"，防止合法 NodeID（如 con/nul/aux/com1）触发 Windows 保留设备名拒绝。
 	outDest, e1 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stdout.log")
 	errDest, e2 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stderr.log")
-	if err := firstErr(e1, e2); err != nil {
+	if err := autoplan.FirstErr(e1, e2); err != nil {
 		return noneDest, noneDest, err
 	}
 	writeBytes := func(w io.Writer, data []byte) error {

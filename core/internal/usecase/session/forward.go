@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -51,7 +51,7 @@ func (i ForwardInfo) Spec() ports.ForwardSpec { return i.spec }
 func (i ForwardInfo) BoundAddr() string       { return i.boundAddr }
 func (i ForwardInfo) Handle() plan.ManagedHandle[plan.KindTunnel] {
 	if !i.IsValid() {
-		return zeroVal[plan.ManagedHandle[plan.KindTunnel]]()
+		return sessplan.ZeroVal[plan.ManagedHandle[plan.KindTunnel]]()
 	}
 	return i.handle
 }
@@ -130,7 +130,7 @@ type managedForward struct {
 	closed                           atomic.Bool
 	remaining                        atomic.Int32
 	ioCloseOnce, doneOnce, closeOnce sync.Once
-	err                              firstErr
+	err                              sessplan.FirstErr
 }
 
 func (s *Service) startManagedForward(leaseCtx, revokeCtx context.Context, conn ports.TransportConn, spec ports.ForwardSpec) (*managedForward, error) {
@@ -145,14 +145,15 @@ func (s *Service) startManagedForward(leaseCtx, revokeCtx context.Context, conn 
 		return nil, err
 	}
 	if leaseCtx.Err() != nil || fh == nil || !fh.IsValid() || fh.BoundAddr() == "" {
-		_ = closeClosers(fh)
-		return nil, firstNonNilErr(leaseCtx.Err(), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardHandle")))
+		_ = sessplan.CloseClosers(fh)
+		return nil, sessplan.FirstNonNilErr(leaseCtx.Err(), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardHandle")))
 	}
 	mf := &managedForward{valid: true, spec: spec, boundAddr: fh.BoundAddr(), handle: fh, conn: conn, doneCh: make(chan struct{})}
 	return finishManagedForward(revokeCtx, mf, func(wCtx context.Context) error {
 		return mf.watchHandle(wCtx, fh)
 	})
 }
+
 func (f *managedForward) watchHandle(wCtx context.Context, fh ports.ForwardHandle) error {
 	defer func() { _ = f.closeIO() }()
 	if wCtx.Err() != nil {
@@ -164,27 +165,28 @@ func (f *managedForward) watchHandle(wCtx context.Context, fh ports.ForwardHandl
 		// 仅在非主动撤销/关闭路径下记录底层转发故障或上游断连，避免与 StopForward 竞争误报 ErrClosed。
 		if wCtx.Err() == nil && !f.closed.Load() {
 			if fErr := fh.Err(); fErr != nil {
-				f.err.record(fErr)
+				f.err.Record(fErr)
 			} else if !f.conn.IsAlive() {
-				f.err.record(ports.ErrClosed)
+				f.err.Record(ports.ErrClosed)
 			}
 		}
 	}
 	return nil
 }
+
 func startDirectTUNBridge(leaseCtx, revokeCtx context.Context, conn ports.TransportConn, tunPort ports.TUNDevicePort, spec ports.ForwardSpec) (*managedForward, error) {
 	tunSpec, ok := spec.TUN().Get()
 	if !ok || !tunSpec.IsValid() {
 		return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "TUNSpec"))
 	}
-	hsCtx, cleanupHS := deriveHandshakeContext(leaseCtx, revokeCtx)
+	hsCtx, cleanupHS := sessplan.DeriveHandshakeContext(leaseCtx, revokeCtx)
 	defer cleanupHS()
 	localDev, ifaceName, err := tunPort.OpenLocalTUN(hsCtx, tunSpec)
 	if err != nil {
 		return nil, err
 	}
 	if localDev == nil || ifaceName == "" {
-		_ = closeClosers(localDev)
+		_ = sessplan.CloseClosers(localDev)
 		return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TUNDevice"))
 	}
 	remoteTUN, err := conn.OpenTUN(hsCtx, tunSpec)
@@ -197,14 +199,15 @@ func startDirectTUNBridge(leaseCtx, revokeCtx context.Context, conn ports.Transp
 		return func(wCtx context.Context) error {
 			// 任一方向流终止（含正常 EOF 或关闭错）即代表隧道结束，立即关闭双端并取消看门狗避免僵尸隧道。
 			defer func() { _ = mf.closeIO(); mf.nursery.Cancel(ports.ErrClosed) }()
-			if _, err := io.Copy(dst, src); err != nil && !isRemotePipeClosedErr(err) && wCtx.Err() == nil && !mf.closed.Load() {
-				mf.err.record(err)
+			if _, err := io.Copy(dst, src); err != nil && !sessplan.IsRemotePipeClosedErr(err) && wCtx.Err() == nil && !mf.closed.Load() {
+				mf.err.Record(err)
 			}
 			return nil
 		}
 	}
 	return finishManagedForward(revokeCtx, mf, pump(remoteTUN, localDev), pump(localDev, remoteTUN), func(wCtx context.Context) error { <-wCtx.Done(); _ = mf.closeIO(); return nil })
 }
+
 func finishManagedForward(revokeCtx context.Context, mf *managedForward, workers ...func(context.Context) error) (*managedForward, error) {
 	n, err := conc.NewNursery(revokeCtx)
 	if err != nil {
@@ -213,7 +216,7 @@ func finishManagedForward(revokeCtx context.Context, mf *managedForward, workers
 		return nil, err
 	}
 	mf.nursery = n
-	// 仅在全部受监督协程退出且 I/O 已关闭后关闭 doneCh，建立所有 mf.err.record -> <-info.Done() 的严格 happens-before 边。
+	// 仅在全部受监督协程退出且 I/O 已关闭后关闭 doneCh，建立所有 mf.err.Record -> <-info.Done() 的严格 happens-before 边。
 	mf.remaining.Store(int32(len(workers)))
 	for _, w := range workers {
 		worker := w
@@ -249,9 +252,9 @@ func (f *managedForward) Err() error {
 		return ports.ErrClosed
 	}
 	if f.handle != nil {
-		return firstNonNilErr(f.handle.Err(), f.err.get())
+		return sessplan.FirstNonNilErr(f.handle.Err(), f.err.Get())
 	}
-	return f.err.get()
+	return f.err.Get()
 }
 func (f *managedForward) snapshot(hs pool.HandleStatus) ForwardStatus {
 	return ForwardStatus{handleStatus: hs, spec: f.spec, boundAddr: f.boundAddr, active: hs.Active() && f.isActive(), err: f.Err(), val: true}
@@ -271,12 +274,13 @@ func (h directTUNHandle) BoundAddr() string       { return h.f.boundAddr }
 func (h directTUNHandle) Done() <-chan struct{}   { return h.f.doneCh }
 func (h directTUNHandle) Err() error              { return h.f.Err() }
 func (h directTUNHandle) Close() error            { return h.f.Close() }
+
 func (f *managedForward) closeIO() error {
 	var err error
 	f.ioCloseOnce.Do(func() {
 		f.closed.Store(true)
-		err = closeClosers(f.handle, f.localTUN, f.remoteTUN, f.conn)
-		f.err.record(err)
+		err = sessplan.CloseClosers(f.handle, f.localTUN, f.remoteTUN, f.conn)
+		f.err.Record(err)
 	})
 	return err
 }
@@ -290,7 +294,7 @@ func (f *managedForward) Close() error {
 	f.closeOnce.Do(func() {
 		f.closed.Store(true)
 		f.nursery.Cancel(ports.ErrClosed)
-		f.err.record(errors.Join(f.closeIO(), f.nursery.Close()))
+		f.err.Record(errors.Join(f.closeIO(), f.nursery.Close()))
 		f.markDone()
 	})
 	return f.Err()
@@ -299,19 +303,19 @@ func (f *managedForward) Close() error {
 // StartForward 启动一条受管长驻 SSH 转发（支持 -L/-R/-D、TCP↔Unix StreamLocal 双向/混合与 TUN）：
 // 严格遵循 gate.WithAuthorized[security.CapTunnel] 包裹 pool.WithLease 与 pool.RegisterLeaseHandleWith。
 func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
-	defer closeStream(req.OperationStream)
+	defer sessplan.CloseStream(req.OperationStream)
 	if err := s.validateStartForwardCall(ctx, req); err != nil {
 		return ForwardInfo{}, err
 	}
-	targetHop, nodeID, err := resolvePlanTargetAndNode(req.Plan, req.NodeID)
+	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
 	if err != nil {
 		return ForwardInfo{}, err
 	}
-	gateReq, err := buildGateReq[security.CapTunnel](gateReqInput{
-		plan: req.Plan, targetHop: targetHop, nodeID: nodeID, action: "forward_start",
-		summary: "forward " + req.Spec.Direction().String() + " " + req.Spec.BindAddr() + " -> " + req.Spec.TargetAddr() + " on " + nodeID,
-		risk:    req.Risk.OrElse(defaultForwardRisk(req.Spec)), params: buildForwardBindingParams(req.Spec, targetHop),
-		approval: req.Approval, stream: req.OperationStream,
+	gateReq, err := sessplan.BuildGateReq[security.CapTunnel](sessplan.GateReqInput{
+		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "forward_start",
+		Summary: "forward " + req.Spec.Direction().String() + " " + req.Spec.BindAddr() + " -> " + req.Spec.TargetAddr() + " on " + nodeID,
+		Risk:    req.Risk.OrElse(sessplan.DefaultForwardRisk(req.Spec)), Params: sessplan.BuildForwardBindingParams(req.Spec, targetHop),
+		Approval: req.Approval, Stream: req.OperationStream,
 	})
 	if err != nil {
 		return ForwardInfo{}, err
@@ -330,6 +334,7 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 	}
 	return ForwardInfo{handle: h, spec: req.Spec, boundAddr: mfRef.boundAddr, doneCh: mfRef.doneCh, waitErr: mfRef.Err, valid: true}, nil
 }
+
 func (s *Service) validateStartForwardCall(ctx context.Context, req StartForwardRequest) error {
 	if err := s.validateBaseCall(ctx, req.Plan, RequestTTYUnset, req.Risk); err != nil {
 		return err
@@ -344,24 +349,6 @@ func (s *Service) validateStartForwardCall(ctx context.Context, req StartForward
 		return domi18n.EF(ErrPortUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ForwarderPort"))
 	}
 	return nil
-}
-func buildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec) map[string]string {
-	params := map[string]string{"user": targetHop.Username().String(), "direction": spec.Direction().String(), "bind_addr": spec.BindAddr()}
-	for k, v := range map[string]string{"bind_kind": spec.BindKind().String(), "target_kind": spec.TargetKind().String(), "target_addr": spec.TargetAddr()} {
-		if v != "" && v != "unset" {
-			params[k] = v
-		}
-	}
-	if ts, ok := spec.TUN().Get(); ok && ts.IsValid() {
-		params["tun_mode"], params["local_unit"], params["remote_unit"] = ts.Mode().String(), strconv.FormatUint(uint64(ts.LocalUnit()), 10), strconv.FormatUint(uint64(ts.RemoteUnit()), 10)
-	}
-	return params
-}
-func defaultForwardRisk(spec ports.ForwardSpec) security.RiskLevel {
-	if spec.Direction() == ports.ForwardLocal {
-		return security.RiskModerate
-	}
-	return security.RiskDangerous
 }
 
 // InspectForward / WithForwardHandle / StopForward 提供受管隧道句柄的状态查询、同步借用与显式释放。

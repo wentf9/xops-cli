@@ -43,11 +43,7 @@ var (
 	ErrHandleNotFound = domi18n.Sentinel(domi18n.KeyMCPToolsHandleNotFnd)
 )
 
-const (
-	defaultMaxTrackedHandles = 256
-	defaultMaxExecOutBytes   = 1 << 20 // 1 MiB MCP 响应单次命令输出上限
-	maxExecOutBytesCap       = 8 << 20 // 8 MiB 单次响应硬上限
-)
+const defaultMaxTrackedHandles = 256
 
 // TransferBinding 记录活跃 10 GiB 流式传输在 MCP 控制面与 HTTP 数据面之间的不可变路由绑定；零值恒无效。
 //

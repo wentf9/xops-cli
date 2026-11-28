@@ -16,7 +16,6 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"slices"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -30,12 +29,12 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 const (
-	toolAutomation               = "automation"
 	defaultConcurrency           = 8
 	maxConcurrency               = 64
 	defaultMaxScriptBytes  int64 = 4 << 20
@@ -44,32 +43,28 @@ const (
 	maxAllowedTemplateSize int64 = 16 << 20
 	defaultMaxCopyBytes    int64 = 64 << 20
 	maxAllowedCopyBytes    int64 = 64 << 20
-	outputChunkMaxSize           = 32 << 10
-	maxRemoteCanonicalHops       = 128
-	defaultRemoteFilePerm        = 0o644
 	defaultOutDirPerm            = 0o700
 	defaultOutFilePerm           = 0o600
-	terminalEventTimeout         = 50 * time.Millisecond
 )
 
-// 本包导出的不可变哨兵错误，供 core/engine、CLI/MCP 与测试经 errors.Is 精确区分故障类别。
+// 本包导出的不可变哨兵错误（只读重导出自内部叶包 autoplan），供 core/engine、CLI/MCP 与测试经 errors.Is 精确区分故障类别。
 var (
-	ErrNilContext              = domi18n.Sentinel(domi18n.KeyUCAutoNilContext)
-	ErrInvalidConfig           = domi18n.Sentinel(domi18n.KeyUCAutoInvalidConfig)
-	ErrServiceNotInitialized   = domi18n.Sentinel(domi18n.KeyUCAutoNotInitialized)
-	ErrInvalidRequest          = domi18n.Sentinel(domi18n.KeyUCAutoInvalidRequest)
-	ErrNoTargets               = domi18n.Sentinel(domi18n.KeyUCAutoNoTargets)
-	ErrOperatorReadUnavailable = domi18n.Sentinel(domi18n.KeyUCAutoOpReadUnavail)
-	ErrScopedFSUnavailable     = domi18n.Sentinel(domi18n.KeyUCAutoScopedFSUnavail)
-	ErrInventoryUnavailable    = domi18n.Sentinel(domi18n.KeyUCAutoInvUnavail)
-	ErrTemplateRender          = domi18n.Sentinel(domi18n.KeyUCAutoTemplateRender)
-	ErrBatchFailed             = domi18n.Sentinel(domi18n.KeyUCAutoBatchFailed)
-	ErrPlaybookFailed          = domi18n.Sentinel(domi18n.KeyUCAutoPlaybookFailed)
-	ErrPlaybookAborted         = domi18n.Sentinel(domi18n.KeyUCAutoPlaybookAborted)
-	ErrUncertainOutcome        = domi18n.Sentinel(domi18n.KeyUCAutoUncertainOutcome)
-	ErrUncertainDurability     = domi18n.Sentinel(domi18n.KeyUCAutoUncertainDurable)
-	ErrUnsupportedAction       = domi18n.Sentinel(domi18n.KeyUCAutoUnsupportedAction)
-	ErrSymlinkPolicyDenied     = domi18n.Sentinel(domi18n.KeyUCAutoSymlinkDenied)
+	ErrNilContext              = autoplan.ErrNilContext
+	ErrInvalidConfig           = autoplan.ErrInvalidConfig
+	ErrServiceNotInitialized   = autoplan.ErrServiceNotInitialized
+	ErrInvalidRequest          = autoplan.ErrInvalidRequest
+	ErrNoTargets               = autoplan.ErrNoTargets
+	ErrOperatorReadUnavailable = autoplan.ErrOperatorReadUnavailable
+	ErrScopedFSUnavailable     = autoplan.ErrScopedFSUnavailable
+	ErrInventoryUnavailable    = autoplan.ErrInventoryUnavailable
+	ErrTemplateRender          = autoplan.ErrTemplateRender
+	ErrBatchFailed             = autoplan.ErrBatchFailed
+	ErrPlaybookFailed          = autoplan.ErrPlaybookFailed
+	ErrPlaybookAborted         = autoplan.ErrPlaybookAborted
+	ErrUncertainOutcome        = autoplan.ErrUncertainOutcome
+	ErrUncertainDurability     = autoplan.ErrUncertainDurability
+	ErrUnsupportedAction       = autoplan.ErrUnsupportedAction
+	ErrSymlinkPolicyDenied     = autoplan.ErrSymlinkPolicyDenied
 )
 
 // ServiceConfig 定义自动化用例服务 Service 的显式出站依赖配置；
@@ -122,7 +117,7 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if prof, ok := spec.DefaultProfile.Get(); ok && !prof.IsValid() {
 		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.DefaultProfile"))
 	}
-	tags, err := canonicalizeTags(spec.Tags)
+	tags, err := autoplan.CanonicalizeTags(spec.Tags)
 	if err != nil {
 		return TargetNode{}, err
 	}
