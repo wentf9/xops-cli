@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -38,13 +40,19 @@ func requireAutomationClient(runner clikit.SessionRunner) (clikit.AutomationClie
 	return c, nil
 }
 
-// startForwards 依次启动全部请求的转发规则；任一规则失败时立即按逆序停止已启动句柄，防止资源泄漏。
+// startForwards 依次启动全部请求的转发规则并透传 CLI -o 绑定策略（GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）；
+// 任一规则失败时立即按逆序停止已启动句柄，防止资源泄漏。
 func startForwards(ctx context.Context, client clikit.SSHClient, rc engine.RemoteCall, specs []engine.ForwardSpec) ([]engine.ForwardInfo, error) {
+	bindOpts, err := buildCLIForwardBindOptions(rc.CLIOptions)
+	if err != nil {
+		return nil, err
+	}
 	infos := make([]engine.ForwardInfo, 0, len(specs))
 	for _, spec := range specs {
 		info, err := client.StartForward(ctx, engine.StartForwardRequest{
-			RemoteCall: rc,
-			Spec:       spec,
+			RemoteCall:  rc,
+			Spec:        spec,
+			BindOptions: bindOpts,
 		})
 		if err != nil {
 			_ = stopForwards(ctx, client, infos)
@@ -53,6 +61,24 @@ func startForwards(ctx context.Context, client clikit.SSHClient, rc engine.Remot
 		infos = append(infos, info)
 	}
 	return infos, nil
+}
+
+func buildCLIForwardBindOptions(layer option.OptionLayer) (algebraic.Option[engine.ForwardBindOptions], error) {
+	gp, hasGP := layer.GatewayPorts().Get()
+	unlinkOpt := layer.StreamLocalBindUnlink()
+	maskOpt := layer.StreamLocalBindMask()
+	if !hasGP && unlinkOpt.IsNone() && maskOpt.IsNone() {
+		return algebraic.None[engine.ForwardBindOptions](), nil
+	}
+	opts, err := engine.NewForwardBindOptions(engine.ForwardBindOptionsSpec{
+		GatewayPorts:          gp,
+		StreamLocalBindUnlink: unlinkOpt,
+		StreamLocalBindMask:   maskOpt,
+	})
+	if err != nil {
+		return algebraic.None[engine.ForwardBindOptions](), err
+	}
+	return algebraic.Some(opts), nil
 }
 
 // stopForwards 使用剥离取消但带有限超时的上下文按逆序停止已启动转发句柄。

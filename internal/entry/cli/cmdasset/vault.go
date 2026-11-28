@@ -3,6 +3,7 @@ package cmdasset
 import (
 	"context"
 	"io"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -49,7 +50,7 @@ func RunVault(ctx context.Context, rt *clikit.Runtime, args []string) int {
 }
 
 func runVaultStatus(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := assetfmt.ParseCommonOnly(args)
+	common, store, err := parseVaultStoreFlag(args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
 	}
@@ -64,11 +65,11 @@ func runVaultStatus(ctx context.Context, rt *clikit.Runtime, args []string) int 
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		st, err := client.VaultStatus(ctx, engine.VaultOpRequest{})
+		st, err := client.VaultStatus(ctx, engine.VaultOpRequest{Store: store})
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return assetfmt.RenderVaultStatus(rt, st, jsonOut)
+		return assetfmt.RenderVaultStatus(rt, store, st, jsonOut)
 	})
 }
 
@@ -77,7 +78,7 @@ func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, 
 	if isInit {
 		sub = "init"
 	}
-	common, err := assetfmt.ParseCommonOnly(args)
+	common, store, err := parseVaultStoreFlag(args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
 	}
@@ -86,7 +87,7 @@ func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	req, err := buildInteractiveVaultReq(sub, isInit)
+	req, err := buildInteractiveVaultReq(sub, store, isInit)
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
@@ -104,22 +105,28 @@ func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, 
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return assetfmt.RenderVaultActionOK(rt, sub, jsonOut)
+		return assetfmt.RenderVaultActionOK(rt, sub, store, jsonOut)
 	})
 }
 
-func buildInteractiveVaultReq(sub string, isInit bool) (engine.InteractiveVaultOpRequest, error) {
+func buildInteractiveVaultReq(sub, store string, isInit bool) (engine.InteractiveVaultOpRequest, error) {
 	titleID := i18n.KeyInteractVaultUnlockTitle
 	if isInit {
 		titleID = i18n.KeyInteractVaultInitTitle
 	}
-	prompt, err := assetfmt.NewVaultSecretPrompt(titleID, i18n.KeyInteractVaultMasterPrompt, "vault")
+	subject := "vault"
+	summary := "vault " + sub
+	if store != "" {
+		subject = store
+		summary = "vault " + sub + " store=" + store
+	}
+	prompt, err := assetfmt.NewVaultSecretPrompt(titleID, i18n.KeyInteractVaultMasterPrompt, subject)
 	if err != nil {
 		return engine.InteractiveVaultOpRequest{}, err
 	}
-	req := engine.InteractiveVaultOpRequest{Prompt: prompt, ScopeSummary: "vault " + sub}
+	req := engine.InteractiveVaultOpRequest{Store: store, Prompt: prompt, ScopeSummary: summary}
 	if isInit {
-		confirm, cErr := assetfmt.NewVaultSecretPrompt(i18n.KeyInteractVaultConfirmTitle, i18n.KeyInteractVaultConfirmPrompt, "vault")
+		confirm, cErr := assetfmt.NewVaultSecretPrompt(i18n.KeyInteractVaultConfirmTitle, i18n.KeyInteractVaultConfirmPrompt, subject)
 		if cErr != nil {
 			return engine.InteractiveVaultOpRequest{}, cErr
 		}
@@ -129,7 +136,7 @@ func buildInteractiveVaultReq(sub string, isInit bool) (engine.InteractiveVaultO
 }
 
 func runVaultLock(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := assetfmt.ParseCommonOnly(args)
+	common, store, err := parseVaultStoreFlag(args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
 	}
@@ -144,11 +151,32 @@ func runVaultLock(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		if err := client.VaultLock(ctx, engine.VaultOpRequest{ScopeSummary: "vault lock"}); err != nil {
+		summary := "vault lock"
+		if store != "" {
+			summary = "vault lock store=" + store
+		}
+		if err := client.VaultLock(ctx, engine.VaultOpRequest{Store: store, ScopeSummary: summary}); err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return assetfmt.RenderVaultLocked(rt, jsonOut)
+		return assetfmt.RenderVaultLocked(rt, store, jsonOut)
 	})
+}
+
+func parseVaultStoreFlag(args []string) (clikit.CommonFlags, string, error) {
+	var common clikit.CommonFlags
+	var store string
+	err := assetfmt.ParseValueLongFlags(args, &common, func(name, val, rawTok string) error {
+		if name == "store" {
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--store"), i18n.BoundStr("value", val))
+			}
+			store = trimmed
+			return nil
+		}
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+	})
+	return common, store, err
 }
 
 func runVaultDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {

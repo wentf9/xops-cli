@@ -111,6 +111,7 @@ gate.reason.gate_halted: "gate halted"
 gate.reason.privilege_escalation: "privilege escalation requires approval"
 gate.reason.pre_escalation_baseline: "pre-escalation baseline"
 gate.reason.invalid_audit_event: "audit event is invalid"
+gate.reason.blocked_command: "command matched blocked pattern"
 
 # ---- SSH Transport, KeySigner, Forward, HostKey, Mux, Priv, Probe & SFTP (core/internal/sshnet/**) ----
 sshnet.priv.handshake_ended_before_ready: "sshnet/priv: remote stream ended before privilege ready frame arrived"

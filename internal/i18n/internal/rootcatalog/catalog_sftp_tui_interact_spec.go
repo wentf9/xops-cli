@@ -115,6 +115,10 @@ func lookupSFTPTUIInteract(id string) string {
 		return "stdio transport does not allow an HTTP Listener"
 	case "mcpcmd.err.http_missing_endpoint":
 		return "http transport requires ListenAddr or Listener"
+	case "mcpcmd.err.token_sources_exclusive":
+		return "MCP bearer token sources (token_ref, token_file, token_env) are mutually exclusive"
+	case "mcpcmd.err.invalid_field":
+		return "invalid MCP configuration field {field}"
 	case "muxdaemon.err.nil_context":
 		return "muxdaemon: context must not be nil"
 	case "muxdaemon.err.invalid_config":
@@ -300,6 +304,8 @@ func errorKeysSFTPTUIInteract() []string {
 		"mcpcmd.err.stdio_nil_streams",
 		"mcpcmd.err.stdio_forbids_listener",
 		"mcpcmd.err.http_missing_endpoint",
+		"mcpcmd.err.token_sources_exclusive",
+		"mcpcmd.err.invalid_field",
 		"muxdaemon.err.nil_context",
 		"muxdaemon.err.invalid_config",
 		"muxdaemon.err.nil_client",

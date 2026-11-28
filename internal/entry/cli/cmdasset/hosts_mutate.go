@@ -21,7 +21,7 @@ type hostUpsertFlags struct {
 	common    clikit.CommonFlags
 	idRaw     string
 	addrRaw   string
-	aliasRaw  string
+	aliases   []inventory.Alias
 	desc      string
 	tags      []inventory.Tag
 	expRevRaw string
@@ -76,8 +76,8 @@ func applyHostFlagValue(name, val, rawTok string, f *hostUpsertFlags) error {
 		f.idRaw = val
 	case "address", "endpoint":
 		f.addrRaw = val
-	case "alias":
-		f.aliasRaw = val
+	case "alias", "aliases":
+		return assetfmt.ParseAliasesCSV(val, &f.aliases)
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
@@ -99,19 +99,11 @@ func buildHostMutationReq(f hostUpsertFlags) (engine.HostMutationRequest, error)
 	if err != nil {
 		return engine.HostMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--address"), i18n.BoundStr("value", f.addrRaw))
 	}
-	var aliasOpt algebraic.Option[inventory.Alias]
-	if strings.TrimSpace(f.aliasRaw) != "" {
-		a, err := inventory.ParseAlias(f.aliasRaw)
-		if err != nil {
-			return engine.HostMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--alias"), i18n.BoundStr("value", f.aliasRaw))
-		}
-		aliasOpt = algebraic.Some(a)
-	}
 	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
 		return engine.HostMutationRequest{}, err
 	}
-	host, err := inventory.NewHost(inventory.HostSpec{ID: id, Endpoint: ep, Alias: aliasOpt, Description: f.desc, Tags: f.tags})
+	host, err := inventory.NewHost(inventory.HostSpec{ID: id, Endpoint: ep, Aliases: f.aliases, Description: f.desc, Tags: f.tags})
 	if err != nil {
 		return engine.HostMutationRequest{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
 	}
@@ -247,6 +239,9 @@ func buildAuthMethod(f identityUpsertFlags) (inventory.AuthMethod, error) {
 		}
 		return inventory.NewAuthAgent(specOpt)
 	case "password":
+		if strings.TrimSpace(f.passRefRaw) == "" {
+			return inventory.NewAuthPasswordPrompt(), nil
+		}
 		ref, err := secret.ParseRef(f.passRefRaw)
 		if err != nil {
 			return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--password-ref"), i18n.BoundStr("value", f.passRefRaw))

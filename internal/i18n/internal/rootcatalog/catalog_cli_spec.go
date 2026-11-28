@@ -153,6 +153,8 @@ func lookupCLI(id string) string {
 		return "exec requires a remote command"
 	case "cli.err.exec_batch_priv_unsupported":
 		return "batch exec does not support interactive --sudo/--su/--doas; use single target or playbook"
+	case "cli.err.exec_privilege_conflict":
+		return "--privilege cannot be combined with --sudo/--su/--doas"
 	case "cli.err.exec_plan_failed":
 		return "failed to build command plan"
 	case "cli.err.exec_selector_invalid":
@@ -187,6 +189,8 @@ func lookupCLI(id string) string {
 		return "playbook YAML contains duplicate key {key}"
 	case "cli.err.playbook_yaml_no_alias":
 		return "playbook YAML aliases are not allowed"
+	case "cli.err.mcp_token_sources_exclusive":
+		return "--token-ref, --token-file, and --token-env are mutually exclusive"
 	default:
 		return ""
 	}
@@ -269,6 +273,7 @@ func errorKeysCLI() []string {
 		"cli.err.exec_missing_target",
 		"cli.err.exec_missing_command",
 		"cli.err.exec_batch_priv_unsupported",
+		"cli.err.exec_privilege_conflict",
 		"cli.err.exec_plan_failed",
 		"cli.err.exec_selector_invalid",
 		"cli.err.scp_endpoint_mismatch",
@@ -286,6 +291,7 @@ func errorKeysCLI() []string {
 		"cli.err.playbook_yaml_failed",
 		"cli.err.playbook_yaml_dup_key",
 		"cli.err.playbook_yaml_no_alias",
+		"cli.err.mcp_token_sources_exclusive",
 	}
 }
 
@@ -315,9 +321,11 @@ func displayKeysCLI() []string {
 		"cli.msg.approval_required",
 		"cli.msg.ref_asset",
 		"cli.msg.ref_secret",
+		"cli.msg.legacy_config_hint",
 		"cli.exit.join_diag",
 		"cli.ssh.master_active",
 		"cli.ssh.forward_listening",
+		"cli.ssh.forward_failed",
 		"cli.exec.batch_summary",
 		"cli.exec.batch_node_header",
 		"cli.exec.status.ok",
@@ -351,8 +359,12 @@ func displayKeysCLI() []string {
 		"cli.hosts.all_summary",
 		"cli.vault.status",
 		"cli.vault.status_detail",
+		"cli.vault.store_status",
+		"cli.vault.store_status_detail",
 		"cli.vault.action_ok",
+		"cli.vault.action_store_ok",
 		"cli.vault.locked",
+		"cli.vault.locked_store",
 		"cli.vault.doctor_summary",
 		"cli.vault.saga_result",
 		"cli.vault.saga_uncertain",
@@ -368,6 +380,8 @@ func displayKeysCLI() []string {
 		"cli.doctor.inventory",
 		"cli.doctor.vault",
 		"cli.doctor.vault_note",
+		"cli.doctor.store_line",
+		"cli.doctor.store_line_detail",
 		"cli.doctor.sev.info",
 		"cli.doctor.sev.warn",
 		"cli.doctor.sev.error",

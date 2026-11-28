@@ -453,3 +453,20 @@ func TestModel_StandaloneHostTargetAndStreamSeqOrdering(t *testing.T) {
 		t.Fatalf("陈旧序号 Seq=1 的 idle 消息不应覆盖 Seq=2 的活跃状态")
 	}
 }
+
+func TestModel_StandaloneHostMultiAliasesFilter(t *testing.T) {
+	hid := mustOK(t, "ParseHostID", func() (inventory.HostID, error) { return inventory.ParseHostID("edge-host") })
+	ep := mustOK(t, "ParseEndpoint", func() (netaddr.Endpoint, error) { return netaddr.ParseEndpoint("10.10.0.5:22") })
+	a1 := mustOK(t, "ParseAlias1", func() (inventory.Alias, error) { return inventory.ParseAlias("web-primary") })
+	a2 := mustOK(t, "ParseAlias2", func() (inventory.Alias, error) { return inventory.ParseAlias("edge-hk") })
+	h := mustOK(t, "NewHost", func() (inventory.Host, error) {
+		return inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep, Aliases: []inventory.Alias{a1, a2}})
+	})
+	items := tui.BuildHostItemsFromEntities([]inventory.Host{h}, nil, nil)
+	if len(items) != 1 || len(items[0].Aliases) != 2 {
+		t.Fatalf("多别名 HostItem 投影异常: %+v", items)
+	}
+	if !items[0].MatchesFilter("web-primary") || !items[0].MatchesFilter("edge-hk") {
+		t.Fatalf("HostItem.MatchesFilter 必须命中所有 Host 别名: %+v", items[0].Aliases)
+	}
+}

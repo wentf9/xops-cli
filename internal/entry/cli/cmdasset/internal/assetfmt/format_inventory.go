@@ -3,6 +3,7 @@ package assetfmt
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -113,7 +114,7 @@ func RenderNodesList(rt *clikit.Runtime, rev engine.Revision, nodes []inventory.
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Nodes: nodes}, func(w io.Writer) {
 		for _, n := range nodes {
-			_, _ = fmt.Fprintf(w, "%-20s host=%-18s identity=%-18s origin=%s\n", n.ID(), n.HostRef(), n.IdentityRef(), n.OriginKind())
+			_, _ = fmt.Fprintf(w, "%-20s host=%-18s identity=%-18s origin=%s%s\n", n.ID(), n.HostRef(), n.IdentityRef(), n.OriginKind(), formatNodePrivSuffix(n))
 		}
 	})
 }
@@ -127,7 +128,7 @@ func RenderHostsList(rt *clikit.Runtime, rev engine.Revision, hosts []inventory.
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Hosts: hosts}, func(w io.Writer) {
 		for _, h := range hosts {
-			_, _ = fmt.Fprintf(w, "%-20s endpoint=%s\n", h.ID(), h.Endpoint())
+			_, _ = fmt.Fprintf(w, "%-20s endpoint=%s%s\n", h.ID(), h.Endpoint(), formatHostAliasesSuffix(h))
 		}
 	})
 }
@@ -141,7 +142,7 @@ func RenderIdentitiesList(rt *clikit.Runtime, rev engine.Revision, idents []inve
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Identities: idents}, func(w io.Writer) {
 		for _, id := range idents {
-			_, _ = fmt.Fprintf(w, "%-20s user=%-14s auth=%s\n", id.ID(), id.User(), id.Auth().Kind())
+			_, _ = fmt.Fprintf(w, "%-20s user=%-14s auth=%s\n", id.ID(), id.User(), formatAuthSummary(id.Auth()))
 		}
 	})
 }
@@ -176,7 +177,7 @@ func RenderGetNode(rt *clikit.Runtime, rev engine.Revision, item inventory.Node,
 		Node     inventory.Node  `json:"node"`
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Node: item}, func(w io.Writer) {
-		_, _ = fmt.Fprintf(w, "node=%s host=%s identity=%s origin=%s revision=%s\n", item.ID(), item.HostRef(), item.IdentityRef(), item.OriginKind(), rev)
+		_, _ = fmt.Fprintf(w, "node=%s host=%s identity=%s origin=%s%s revision=%s\n", item.ID(), item.HostRef(), item.IdentityRef(), item.OriginKind(), formatNodePrivSuffix(item), rev)
 	})
 }
 
@@ -188,7 +189,7 @@ func RenderGetHost(rt *clikit.Runtime, rev engine.Revision, item inventory.Host,
 		Host     inventory.Host  `json:"host"`
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Host: item}, func(w io.Writer) {
-		_, _ = fmt.Fprintf(w, "host=%s endpoint=%s revision=%s\n", item.ID(), item.Endpoint(), rev)
+		_, _ = fmt.Fprintf(w, "host=%s endpoint=%s%s revision=%s\n", item.ID(), item.Endpoint(), formatHostAliasesSuffix(item), rev)
 	})
 }
 
@@ -200,8 +201,48 @@ func RenderGetIdentity(rt *clikit.Runtime, rev engine.Revision, item inventory.I
 		Identity inventory.Identity `json:"identity"`
 	}
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Identity: item}, func(w io.Writer) {
-		_, _ = fmt.Fprintf(w, "identity=%s user=%s auth=%s revision=%s\n", item.ID(), item.User(), item.Auth().Kind(), rev)
+		_, _ = fmt.Fprintf(w, "identity=%s user=%s auth=%s revision=%s\n", item.ID(), item.User(), formatAuthSummary(item.Auth()), rev)
 	})
+}
+
+func formatHostAliasesSuffix(h inventory.Host) string {
+	aliases := h.Aliases()
+	if len(aliases) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(aliases))
+	for _, a := range aliases {
+		parts = append(parts, a.String())
+	}
+	return " aliases=" + strings.Join(parts, ",")
+}
+
+func formatNodePrivSuffix(n inventory.Node) string {
+	p, ok := n.Privilege().Get()
+	if !ok {
+		return ""
+	}
+	return " privilege=" + p.Method().String()
+}
+
+func formatAuthSummary(auth inventory.AuthMethod) string {
+	switch v := auth.(type) {
+	case *inventory.AuthPassword:
+		if v.PasswordRef().IsNone() {
+			return "password(prompt)"
+		}
+		return v.Kind().String()
+	case *inventory.AuthPrivateKey:
+		return v.Kind().String()
+	case *inventory.AuthAgent:
+		return v.Kind().String()
+	case *inventory.AuthKeyboardInteractive:
+		return v.Kind().String()
+	case *inventory.AuthComposite:
+		return v.Kind().String()
+	default:
+		return inventory.AuthMethodKindInvalid.String()
+	}
 }
 
 // RenderImportFormats 输出 `config formats` 支持的导入格式清单。

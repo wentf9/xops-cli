@@ -34,6 +34,10 @@ func assertDomainLayerBilingualErrors(t *testing.T, enLoc, zhLoc *Localizer) {
 	_, dialectErr := execution.ParseLaunchDialect("bogus-dialect")
 	_, fsmErr := fsm.ParseApprovalPhase("bogus-phase")
 	_, hostIDErr := inventory.ParseHostID("bad/host")
+	_, privPolicyErr := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method:         inventory.PrivilegePolicyNone,
+		NonInteractive: true,
+	})
 	_, hostPortErr := netaddr.ParseHostPort("missing-port-host")
 	_, originErr := option.ParseOriginKind("bogus-origin")
 	_, remotePathErr := pathalg.ParseRemotePath("rel/bad\x00path")
@@ -47,6 +51,7 @@ func assertDomainLayerBilingualErrors(t *testing.T, enLoc, zhLoc *Localizer) {
 		{name: "domain/execution", err: dialectErr, wantZh: []string{"launch_dialect 无效", "bogus-dialect"}, forbidZh: []string{"execution:", "invalid launch_dialect"}},
 		{name: "domain/fsm", err: fsmErr, wantZh: []string{"无效", "bogus-phase"}, forbidZh: []string{"fsm:", "invalid approval_phase"}},
 		{name: "domain/inventory", err: hostIDErr, wantZh: []string{"无效", "bad/host"}, forbidZh: []string{"inventory:", "invalid host_id"}},
+		{name: "domain/inventory/privilege", err: privPolicyErr, wantZh: []string{"互斥", "privilege.none", "non_interactive"}, forbidZh: []string{"inventory:", "mutually exclusive"}},
 		{name: "domain/netaddr", err: hostPortErr, wantZh: []string{"地址 missing-port-host 必须符合"}, forbidZh: []string{"netaddr:", "must be in"}},
 		{name: "domain/option", err: originErr, wantZh: []string{"未知的 origin", "bogus-origin"}, forbidZh: []string{"option:", "unknown origin"}},
 		{name: "domain/pathalg", err: remotePathErr, wantZh: []string{"控制字符"}, forbidZh: []string{"pathalg:", "control characters"}},
@@ -95,6 +100,8 @@ func assertGateCustomNodeBilingualTemplates(t *testing.T, enLoc, zhLoc *Localize
 	}
 	invalidOutcomeNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyGateInvalidOutcome)}
 	invalidPanicNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyGateOperationPanicked)}
+	blockedCmdNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyGateReasonBlockedCommand)}
+	legacyConfigNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected)}
 
 	cases := []crossLayerCase{
 		{
@@ -126,6 +133,18 @@ func assertGateCustomNodeBilingualTemplates(t *testing.T, enLoc, zhLoc *Localize
 			err:      invalidPanicNode,
 			wantZh:   []string{"授权回调发生 panic"},
 			forbidZh: []string{"gate:", "authorized callback panicked"},
+		},
+		{
+			name:     "gate/reason-blocked-command",
+			err:      blockedCmdNode,
+			wantZh:   []string{"禁用模式"},
+			forbidZh: []string{"command matched blocked pattern"},
+		},
+		{
+			name:     "doctor/legacy-config-detected",
+			err:      legacyConfigNode,
+			wantZh:   []string{"旧版配置文件", "xops-migrate"},
+			forbidZh: []string{"legacy configuration file detected"},
 		},
 	}
 	for _, tc := range cases {

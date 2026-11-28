@@ -120,6 +120,8 @@ mcpcmd.err.shutdown_timeout_positive: "ShutdownTimeout must be positive"
 mcpcmd.err.stdio_nil_streams: "stdio transport requires non-nil Stdin and Stdout"
 mcpcmd.err.stdio_forbids_listener: "stdio transport does not allow an HTTP Listener"
 mcpcmd.err.http_missing_endpoint: "http transport requires ListenAddr or Listener"
+mcpcmd.err.token_sources_exclusive: "MCP bearer token sources (token_ref, token_file, token_env) are mutually exclusive"
+mcpcmd.err.invalid_field: "invalid MCP configuration field {field}"
 
 # ---- ControlMaster Mux Daemon Entry Errors ----
 muxdaemon.err.nil_context: "muxdaemon: context must not be nil"

@@ -34,9 +34,11 @@ const (
 	KeyCLIApprovalRequired            domi18n.MessageID = "cli.msg.approval_required"           // 两步审批挑战文本摘要
 	KeyCLIRefAsset                    domi18n.MessageID = "cli.msg.ref_asset"                   // 资产反向引用冲突明细行
 	KeyCLIRefSecret                   domi18n.MessageID = "cli.msg.ref_secret"                  // 凭据引用冲突明细行
+	KeyCLILegacyConfigHint            domi18n.MessageID = "cli.msg.legacy_config_hint"          // 检测到旧版配置时的迁移引导提示
 	KeyCLIExitJoinDiag                domi18n.MessageID = "cli.exit.join_diag"                  // 多条退出诊断文本连接模板
 	KeyCLISSHMasterActive             domi18n.MessageID = "cli.ssh.master_active"               // ControlMaster 活跃就绪行
 	KeyCLISSHForwardListening         domi18n.MessageID = "cli.ssh.forward_listening"           // 端口/套接字转发监听就绪行
+	KeyCLISSHForwardFailed            domi18n.MessageID = "cli.ssh.forward_failed"              // 持久化转发非致命启动失败警告行
 	KeyCLIExecBatchSummary            domi18n.MessageID = "cli.exec.batch_summary"              // 批量执行汇总统计行
 	KeyCLIExecBatchNodeHeader         domi18n.MessageID = "cli.exec.batch_node_header"          // 批量执行单节点标题行
 	KeyCLIExecStatusOK                domi18n.MessageID = "cli.exec.status.ok"                  // 批量执行节点状态：成功
@@ -70,8 +72,12 @@ const (
 	KeyCLIHostsAllSummary             domi18n.MessageID = "cli.hosts.all_summary"               // hosts list --kind all 汇总行
 	KeyCLIVaultStatus                 domi18n.MessageID = "cli.vault.status"                    // 凭据库状态摘要行
 	KeyCLIVaultStatusDetail           domi18n.MessageID = "cli.vault.status_detail"             // 凭据库状态含详情摘要行
+	KeyCLIVaultStoreStatus            domi18n.MessageID = "cli.vault.store_status"              // 指定凭据存储状态摘要行
+	KeyCLIVaultStoreStatusDetail      domi18n.MessageID = "cli.vault.store_status_detail"       // 指定凭据存储状态含详情摘要行
 	KeyCLIVaultActionOK               domi18n.MessageID = "cli.vault.action_ok"                 // 凭据库初始化/解锁成功行
+	KeyCLIVaultActionStoreOK          domi18n.MessageID = "cli.vault.action_store_ok"           // 指定凭据存储初始化/解锁成功行
 	KeyCLIVaultLocked                 domi18n.MessageID = "cli.vault.locked"                    // 凭据库锁定成功行
+	KeyCLIVaultLockedStore            domi18n.MessageID = "cli.vault.locked_store"              // 指定凭据存储锁定成功行
 	KeyCLIVaultDoctorSummary          domi18n.MessageID = "cli.vault.doctor_summary"            // 凭据库健康诊断汇总行
 	KeyCLIVaultSagaResult             domi18n.MessageID = "cli.vault.saga_result"               // 凭据库 Saga 终态摘要行
 	KeyCLIVaultSagaUncertain          domi18n.MessageID = "cli.vault.saga_uncertain"            // 凭据库 Saga 不确定持久性警告
@@ -87,6 +93,8 @@ const (
 	KeyCLIDoctorInventory             domi18n.MessageID = "cli.doctor.inventory"                // 资产诊断分节汇总行
 	KeyCLIDoctorVault                 domi18n.MessageID = "cli.doctor.vault"                    // 凭据库诊断分节汇总行
 	KeyCLIDoctorVaultNote             domi18n.MessageID = "cli.doctor.vault_note"               // 凭据库诊断附加说明行
+	KeyCLIDoctorStoreLine             domi18n.MessageID = "cli.doctor.store_line"               // 多凭据库单存储状态行
+	KeyCLIDoctorStoreLineDetail       domi18n.MessageID = "cli.doctor.store_line_detail"        // 多凭据库单存储状态含详情行
 	KeyCLIDoctorSevInfo               domi18n.MessageID = "cli.doctor.sev.info"                 // 诊断严重度标签：提示
 	KeyCLIDoctorSevWarn               domi18n.MessageID = "cli.doctor.sev.warn"                 // 诊断严重度标签：警告
 	KeyCLIDoctorSevError              domi18n.MessageID = "cli.doctor.sev.error"                // 诊断严重度标签：错误
@@ -178,6 +186,7 @@ const (
 	KeyCLIExecMissingTarget         domi18n.MessageID = "cli.err.exec_missing_target"          // exec 缺少目标主机或选择器
 	KeyCLIExecMissingCommand        domi18n.MessageID = "cli.err.exec_missing_command"         // exec 缺少待执行远端命令
 	KeyCLIExecBatchPrivUnsupported  domi18n.MessageID = "cli.err.exec_batch_priv_unsupported"  // 批量 exec 不支持交互提权
+	KeyCLIExecPrivilegeConflict     domi18n.MessageID = "cli.err.exec_privilege_conflict"      // --privilege 与 --sudo/--su/--doas 冲突
 	KeyCLIExecPlanFailed            domi18n.MessageID = "cli.err.exec_plan_failed"             // 构造 CommandPlan 失败
 	KeyCLIExecSelectorInvalid       domi18n.MessageID = "cli.err.exec_selector_invalid"        // 目标选择器非法
 	KeyCLISCPEndpointMismatch       domi18n.MessageID = "cli.err.scp_endpoint_mismatch"        // scp 源与目标须一端本地一端远端
@@ -195,6 +204,7 @@ const (
 	KeyCLIPlaybookYAMLFailed        domi18n.MessageID = "cli.err.playbook_yaml_failed"         // Playbook YAML 解码失败
 	KeyCLIPlaybookYAMLDupKey        domi18n.MessageID = "cli.err.playbook_yaml_dup_key"        // Playbook YAML 存在重复键
 	KeyCLIPlaybookYAMLNoAlias       domi18n.MessageID = "cli.err.playbook_yaml_no_alias"       // Playbook YAML 禁止使用别名
+	KeyCLIMCPTokenSourcesExclusive  domi18n.MessageID = "cli.err.mcp_token_sources_exclusive"  // MCP Bearer Token CLI 来源互斥
 
 	// 组合根 cmd/xops 配置、宿主装配与钩子错误键。
 	KeyCmdConfigDecodeFailed      domi18n.MessageID = "cmd.err.config_decode_failed"      // 配置字段解码失败

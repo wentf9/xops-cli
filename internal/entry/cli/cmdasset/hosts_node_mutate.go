@@ -16,21 +16,24 @@ import (
 )
 
 type nodeUpsertFlags struct {
-	common      clikit.CommonFlags
-	idRaw       string
-	hostRaw     string
-	identRaw    string
-	aliases     []inventory.Alias
-	tags        []inventory.Tag
-	jumpRaw     string
-	proxyCmdRaw string
-	dialectRaw  string
-	interpRaw   string
-	loginRaw    string
-	privRefRaw  string
-	desc        string
-	expRevRaw   string
-	gcOld       bool
+	common           clikit.CommonFlags
+	idRaw            string
+	hostRaw          string
+	identRaw         string
+	aliases          []inventory.Alias
+	tags             []inventory.Tag
+	jumpRaw          string
+	proxyCmdRaw      string
+	dialectRaw       string
+	interpRaw        string
+	loginRaw         string
+	privMethodRaw    string
+	privNonInteract  bool
+	privPromptPatRaw string
+	privRefRaw       string
+	desc             string
+	expRevRaw        string
+	gcOld            bool
 }
 
 func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string) int {
@@ -70,10 +73,32 @@ func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 
 func parseNodeUpsertFlags(args []string) (nodeUpsertFlags, error) {
 	var f nodeUpsertFlags
-	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "gc-old-secrets", &f.gcOld, func(name, val, rawTok string) error {
-		return applyNodeFlagValue(name, val, rawTok, &f)
+	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
+		return applyNodeLongFlag(cur, tok, &f)
 	})
 	return f, err
+}
+
+func applyNodeLongFlag(cur *clikit.FlagCursor, tok string, f *nodeUpsertFlags) error {
+	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
+	if !isLong {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+	}
+	switch name {
+	case "gc-old-secrets":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.gcOld = v
+		return err
+	case "privilege-non-interactive":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.privNonInteract = v
+		return err
+	}
+	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
+	if err != nil {
+		return err
+	}
+	return applyNodeFlagValue(name, val, tok, f)
 }
 
 func applyNodeFlagValue(name, val, rawTok string, f *nodeUpsertFlags) error {
@@ -98,6 +123,10 @@ func applyNodeFlagValue(name, val, rawTok string, f *nodeUpsertFlags) error {
 		f.interpRaw = val
 	case "login":
 		f.loginRaw = val
+	case "privilege":
+		f.privMethodRaw = val
+	case "privilege-prompt-pattern":
+		f.privPromptPatRaw = val
 	case "priv-password-ref":
 		f.privRefRaw = val
 	case "desc", "description":
@@ -131,6 +160,10 @@ func buildNodeMutationReq(f nodeUpsertFlags) (engine.NodeMutationRequest, error)
 	if err != nil {
 		return engine.NodeMutationRequest{}, err
 	}
+	privPolicyOpt, err := clikit.BuildOptionalPrivilegePolicy(f.privMethodRaw, f.privNonInteract, f.privPromptPatRaw)
+	if err != nil {
+		return engine.NodeMutationRequest{}, err
+	}
 	var privOpt algebraic.Option[secret.Ref]
 	if strings.TrimSpace(f.privRefRaw) != "" {
 		ref, err := secret.ParseRef(f.privRefRaw)
@@ -145,7 +178,7 @@ func buildNodeMutationReq(f nodeUpsertFlags) (engine.NodeMutationRequest, error)
 	}
 	node, err := inventory.NewNode(inventory.NodeSpec{
 		ID: id, HostRef: hostID, IdentityRef: identID, Aliases: f.aliases, Tags: f.tags,
-		Proxy: proxy, Execution: profOpt, PrivilegePasswordRef: privOpt,
+		Proxy: proxy, Execution: profOpt, Privilege: privPolicyOpt, PrivilegePasswordRef: privOpt,
 		Origin: inventory.NewOriginManaged(), Description: f.desc,
 	})
 	if err != nil {

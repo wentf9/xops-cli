@@ -70,7 +70,7 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	if err != nil {
 		return i18n.Wrap(err, i18n.KeyMCPPrepareFailed)
 	}
-	writePreparedSummary(cfg.Stderr, cfg.Transport, cfg.ListenAddr, cfg.Listener, report)
+	writePreparedSummary(cfg.Stderr, cfg.Transport, cfg.ListenAddr, cfg.Listener, cfg.ServerConfig.PublicURL, report)
 	if cfg.OnPrepared != nil {
 		cfg.OnPrepared(report)
 	}
@@ -193,7 +193,7 @@ func closeIfCloser(r io.Reader) {
 	}
 }
 
-func writePreparedSummary(stderr io.Writer, transport TransportKind, listenAddr string, ln net.Listener, report engine.MCPStartupReport) {
+func writePreparedSummary(stderr io.Writer, transport TransportKind, listenAddr string, ln net.Listener, publicURL string, report engine.MCPStartupReport) {
 	if stderr == nil {
 		return
 	}
@@ -209,10 +209,17 @@ func writePreparedSummary(stderr io.Writer, transport TransportKind, listenAddr 
 	if ar, ok := report.AuditReport().Get(); ok {
 		scannedLocks = ar.ScannedLocks()
 	}
+	extra := ""
+	if transport == TransportHTTP {
+		if pu := strings.TrimSpace(publicURL); pu != "" {
+			extra = fmt.Sprintf(" public_url=%s", pu)
+		}
+	}
 	_, _ = fmt.Fprintf(
 		stderr,
-		"xops-mcp: ready transport=%s scanned_locks=%d recovered_transfers=%d\n",
+		"xops-mcp: ready transport=%s%s scanned_locks=%d recovered_transfers=%d\n",
 		endpoint,
+		extra,
 		scannedLocks,
 		len(report.RecoveredTransfers()),
 	)

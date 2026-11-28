@@ -8,7 +8,7 @@ import (
 )
 
 // TestAllRootKeyConstantsBijection 镜像 core/domain/i18n/keys_bijection_test.go，
-// 严格在 LayerInternalI18n 纯内存无 I/O 边界内校验本包声明的全部 617 个 Key* 常量与
+// 严格在 LayerInternalI18n 纯内存无 I/O 边界内校验本包声明的全部 Key* 常量与
 // RootKeys() / RootErrorKeys() / rootcatalog 保持 100% 双向双射（零孤儿、零缺失、零重复、零影子兜底）。
 func TestAllRootKeyConstantsBijection(t *testing.T) {
 	declared := allDeclaredRootKeys()
@@ -99,7 +99,8 @@ func allDeclaredRootKeys() []domi18n.MessageID {
 		KeyCLIHelpDoctor, KeyCLIHelpAudit, KeyCLIHelpMCP, KeyCLIHelpTUI,
 		KeyCLIVersionOutput, KeyCLIShutdownFailed, KeyCLIMarshalJSONFailed, KeyCLICleanupFailed,
 		KeyCLICommandFailed, KeyCLIApprovalRequired, KeyCLIRefAsset, KeyCLIRefSecret,
-		KeyCLIExitJoinDiag, KeyCLISSHMasterActive, KeyCLISSHForwardListening, KeyCLIExecBatchSummary,
+		KeyCLILegacyConfigHint,
+		KeyCLIExitJoinDiag, KeyCLISSHMasterActive, KeyCLISSHForwardListening, KeyCLISSHForwardFailed, KeyCLIExecBatchSummary,
 		KeyCLIExecBatchNodeHeader, KeyCLIExecStatusOK, KeyCLIExecStatusFailed, KeyCLIExecStatusNotStarted,
 		KeyCLIExecStatusCompleted, KeyCLIExecStatusUnknown, KeyCLISCPUploaded, KeyCLISCPDownloaded,
 		KeyCLISFTPStat, KeyCLISFTPWrote, KeyCLISFTPPatch, KeyCLISFTPActionOK,
@@ -108,11 +109,12 @@ func allDeclaredRootKeys() []domi18n.MessageID {
 		KeyCLIConfigNoFormats, KeyCLIConfigImportSummary, KeyCLIConfigImportLabelPlan, KeyCLIConfigImportLabelImport,
 		KeyCLIConfigImportWarnLine, KeyCLIHostsResolved, KeyCLIHostsDAGValid, KeyCLIHostsFoundRefs,
 		KeyCLIHostsMutationOK, KeyCLIHostsAllSummary, KeyCLIVaultStatus, KeyCLIVaultStatusDetail,
-		KeyCLIVaultActionOK, KeyCLIVaultLocked, KeyCLIVaultDoctorSummary, KeyCLIVaultSagaResult,
+		KeyCLIVaultStoreStatus, KeyCLIVaultStoreStatusDetail,
+		KeyCLIVaultActionOK, KeyCLIVaultActionStoreOK, KeyCLIVaultLocked, KeyCLIVaultLockedStore, KeyCLIVaultDoctorSummary, KeyCLIVaultSagaResult,
 		KeyCLIVaultSagaUncertain, KeyCLIVaultRefsSummary, KeyCLIVaultDeleted, KeyCLIVaultGCComplete,
 		KeyCLIVaultEnrolled, KeyCLIAuditReconcileSummary, KeyCLIAuditEntriesSummary, KeyCLIDoctorVaultNoCap,
 		KeyCLIDoctorVaultNotConfigured, KeyCLIDoctorSummary, KeyCLIDoctorInventory, KeyCLIDoctorVault,
-		KeyCLIDoctorVaultNote, KeyCLIDoctorSevInfo, KeyCLIDoctorSevWarn, KeyCLIDoctorSevError,
+		KeyCLIDoctorVaultNote, KeyCLIDoctorStoreLine, KeyCLIDoctorStoreLineDetail, KeyCLIDoctorSevInfo, KeyCLIDoctorSevWarn, KeyCLIDoctorSevError,
 		KeyCLIDoctorFindingLine, KeyCLIDoctorFindingLineSubj, KeyCLIPlaybookValid, KeyCLIPlaybookSummary,
 		KeyCLIPlaybookUnknownWarning,
 		KeyCLIInvalidConfig, KeyCLIAppNotInitialized, KeyCLIUsage, KeyCLINotConfigured,
@@ -133,11 +135,12 @@ func allDeclaredRootKeys() []domi18n.MessageID {
 		KeyCLIForwardInvalidSpec, KeyCLIForwardInvalidPort, KeyCLITUNEmpty, KeyCLITUNInvalidUnit,
 		KeyCLISSHMissingTarget, KeyCLISSHFlagConflictCmd, KeyCLISSHControlConflictBg, KeyCLISSHBgRequiresForward,
 		KeyCLISSHNoCmdRequiresForward, KeyCLISSHStdioFwdUnsupported, KeyCLIMuxRequiresSingleForward, KeyCLITunnelRequiresForward,
-		KeyCLIExecMissingTarget, KeyCLIExecMissingCommand, KeyCLIExecBatchPrivUnsupported, KeyCLIExecPlanFailed,
+		KeyCLIExecMissingTarget, KeyCLIExecMissingCommand, KeyCLIExecBatchPrivUnsupported, KeyCLIExecPrivilegeConflict, KeyCLIExecPlanFailed,
 		KeyCLIExecSelectorInvalid, KeyCLISCPEndpointMismatch, KeyCLISCPDownloadSymlinkPolicy, KeyCLISCPRecursiveSymlinkPolicy,
 		KeyCLISCPLocalRootRelative, KeyCLISCPRecursiveDotAbs, KeyCLISCPNoRemoteBase, KeyCLISFTPRecoverUsage,
 		KeyCLIVaultIdentityExists, KeyCLIVaultNodeNotFound, KeyCLIPlaybookDecodeFailed, KeyCLIPlaybookEmpty,
 		KeyCLIPlaybookMustBeObject, KeyCLIPlaybookYAMLFailed, KeyCLIPlaybookYAMLDupKey, KeyCLIPlaybookYAMLNoAlias,
+		KeyCLIMCPTokenSourcesExclusive,
 		KeyCmdConfigDecodeFailed, KeyCmdConfigInvalidValue, KeyCmdAuditLogInHomeDir, KeyCmdEnvNotInitialized,
 		KeyCmdResolveDirFailed, KeyCmdInvalidDirPath, KeyCmdOpenSSHConfigUnreadable, KeyCmdTakeoverInvalidOutcome,
 		KeyCmdTakeoverNotStarted, KeyCmdTakeoverOutcomeUnknown, KeyCmdAuditReadFailed, KeyCmdAuditLineInvalid,
@@ -225,7 +228,7 @@ func allDeclaredRootKeys() []domi18n.MessageID {
 		KeySFTPHelpGeneric, KeyMCPNilContext, KeyMCPInvalidConfig, KeyMCPInvalidTransport,
 		KeyMCPInvalidTransportValue, KeyMCPCreateServerFailed, KeyMCPNilServer, KeyMCPPrepareFailed,
 		KeyMCPNoEngineOrFactory, KeyMCPShutdownTimeoutPositive, KeyMCPStdioNilStreams, KeyMCPStdioForbidsListener,
-		KeyMCPHTTPMissingEndpoint, KeyMuxDaemonNilContext, KeyMuxDaemonInvalidConfig, KeyMuxDaemonNilClient,
+		KeyMCPHTTPMissingEndpoint, KeyMCPTokenSourcesExclusive, KeyMCPInvalidField, KeyMuxDaemonNilContext, KeyMuxDaemonInvalidConfig, KeyMuxDaemonNilClient,
 		KeyMuxDaemonNilBackend, KeyMuxDaemonMissingTarget, KeyMuxDaemonInvalidForward, KeyMuxDaemonShutdownTimeoutPositive,
 		KeyMuxDaemonInvalidSocketPath, KeyMuxDaemonInvalidControlPath, KeyMuxDaemonInvalidCLIOpts, KeyMuxDaemonNilDoneChan,
 		KeyMuxDaemonStopForwardFailed, KeyMuxDaemonStopMasterFailed, KeyTUINilContext, KeyTUIInvalidConfig,

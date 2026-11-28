@@ -260,6 +260,7 @@ func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref se
 			Proxy:                existing.Proxy(),
 			Execution:            existing.Execution(),
 			Options:              existing.Options(),
+			Privilege:            existing.Privilege(),
 			PrivilegePasswordRef: algebraic.Some(ref),
 			Origin:               existing.Origin(),
 			Description:          existing.Description(),

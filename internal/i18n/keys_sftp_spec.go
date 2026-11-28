@@ -87,6 +87,8 @@ const (
 	KeyMCPStdioNilStreams         domi18n.MessageID = "mcpcmd.err.stdio_nil_streams"         // stdio 传输缺少 Stdin/Stdout
 	KeyMCPStdioForbidsListener    domi18n.MessageID = "mcpcmd.err.stdio_forbids_listener"    // stdio 传输禁止传 HTTP Listener
 	KeyMCPHTTPMissingEndpoint     domi18n.MessageID = "mcpcmd.err.http_missing_endpoint"     // http 传输缺少 ListenAddr/Listener
+	KeyMCPTokenSourcesExclusive   domi18n.MessageID = "mcpcmd.err.token_sources_exclusive"   // MCP Bearer Token 来源互斥
+	KeyMCPInvalidField            domi18n.MessageID = "mcpcmd.err.invalid_field"             // MCP 配置字段无效
 
 	// ControlMaster 守护进程入口（internal/entry/muxdaemon）哨兵与运行期错误键。
 	KeyMuxDaemonNilContext              domi18n.MessageID = "muxdaemon.err.nil_context"               // 上下文为 nil（哨兵）

@@ -6,15 +6,10 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
-	"strings"
-	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -23,22 +18,6 @@ import (
 )
 
 const maxPlaybookFileBytes int64 = 4 << 20
-
-type playbookArgs struct {
-	sub           string
-	common        clikit.CommonFlags
-	cliOpts       option.OptionLayer
-	filePath      string
-	symlinkPolicy pathalg.SymlinkPolicy
-	targets       []string
-	concurrency   int
-	timeout       algebraic.Option[algebraic.Duration]
-	extraVars     map[string]string
-	scopedRoot    algebraic.Option[pathalg.LocalDir]
-	dialect       algebraic.Option[execution.LaunchDialect]
-	interpreter   execution.Interpreter
-	loginMode     execution.LoginMode
-}
 
 // RunPlaybook 执行 `xops playbook`（别名 `play`）：支持 `validate`（纯离线 AST 校验，零引擎初始化）与 `run`。
 func RunPlaybook(ctx context.Context, rt *clikit.Runtime, args []string) int {
@@ -101,6 +80,10 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
+	privOpt, privUserOpt, err := buildPlaybookPrivilegeOptions(parsed)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, err)
+	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := requireAutomationClient(runner)
@@ -112,14 +95,18 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 		}
 		res, runErr := client.RunPlaybook(ctx, engine.PlaybookRequest{
-			Playbook:         pb,
-			Targets:          targets,
-			CLIOptions:       parsed.cliOpts,
-			DefaultProfile:   profOpt,
-			ScopedSourceRoot: parsed.scopedRoot,
-			Concurrency:      parsed.concurrency,
-			Timeout:          parsed.timeout,
-			ExtraVars:        parsed.extraVars,
+			Playbook:                pb,
+			Targets:                 targets,
+			CLIOptions:              parsed.cliOpts,
+			DefaultProfile:          profOpt,
+			Privilege:               privOpt,
+			PrivilegePasswordRef:    parsed.privPassRef,
+			PrivilegeTargetUser:     privUserOpt,
+			PromptPrivilegePassword: parsed.promptPrivPass,
+			ScopedSourceRoot:        parsed.scopedRoot,
+			Concurrency:             parsed.concurrency,
+			Timeout:                 parsed.timeout,
+			ExtraVars:               parsed.extraVars,
 		})
 		return renderPlaybookRunResult(rt, res, runErr, jsonOut)
 	})
@@ -289,151 +276,4 @@ func yamlMappingToMap(n *yaml.Node) (map[string]any, error) {
 		out[key] = val
 	}
 	return out, nil
-}
-
-func parsePlaybookArgs(sub string, args []string) (playbookArgs, error) {
-	out := playbookArgs{
-		sub:           sub,
-		cliOpts:       option.UnsetOptionLayer(),
-		symlinkPolicy: pathalg.SymlinkReject,
-		extraVars:     map[string]string{},
-	}
-	if out.sub != "run" && out.sub != "validate" {
-		return playbookArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "playbook"), i18n.BoundStr("sub", out.sub))
-	}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parsePlaybookToken(cur, &out); err != nil {
-			return playbookArgs{}, err
-		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
-	}
-	if err := out.cliOpts.Validate(); err != nil {
-		return playbookArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
-	}
-	return out, nil
-}
-
-func parsePlaybookToken(cur *clikit.FlagCursor, out *playbookArgs) error {
-	tok := cur.Peek()
-	if tok == "-h" || tok == "--help" {
-		out.common.ShowHelp = true
-		return nil
-	}
-	if !strings.HasPrefix(tok, "-") || tok == "-" {
-		if out.filePath == "" {
-			out.filePath = cur.Next()
-			return nil
-		}
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", tok))
-	}
-	return parsePlaybookFlag(cur, out)
-}
-
-func parsePlaybookFlag(cur *clikit.FlagCursor, out *playbookArgs) error {
-	if strings.HasPrefix(cur.Peek(), "--") {
-		return parsePlaybookLongFlag(cur, out)
-	}
-	tok := cur.Next()
-	cluster := tok[1:]
-	if cluster == "" {
-		return nil
-	}
-	ch := cluster[0]
-	if ch == 'h' {
-		if len(cluster) > 1 {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
-		}
-		out.common.ShowHelp = true
-		return nil
-	}
-	if ok, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[1:], &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
-		return err
-	}
-	r, _ := utf8.DecodeRuneInString(cluster)
-	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
-}
-
-func parsePlaybookLongFlag(cur *clikit.FlagCursor, out *playbookArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if name == "stdin" {
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil && v {
-			out.filePath = "-"
-		}
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyPlaybookLongValue(name, val, tok, out)
-}
-
-func applyPlaybookLongValue(name, val, rawTok string, out *playbookArgs) error {
-	switch name {
-	case "file":
-		out.filePath = val
-	case "target", "targets":
-		out.targets = append(out.targets, clikit.SplitCSV(val)...)
-	case "concurrency":
-		v, err := clikit.ParsePositiveInt("--concurrency", val)
-		out.concurrency = v
-		return err
-	case "timeout":
-		d, err := clikit.ParsePositiveDuration("--timeout", val)
-		if err == nil {
-			out.timeout = algebraic.Some(d)
-		}
-		return err
-	case "var":
-		k, v, err := clikit.ParseKeyValue("--var", val)
-		if err == nil {
-			out.extraVars[k] = v
-		}
-		return err
-	case "scoped-root":
-		d, err := pathalg.ParseLocalDir(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--scoped-root"), i18n.BoundStr("value", val))
-		}
-		out.scopedRoot = algebraic.Some(d)
-	case "symlink-policy":
-		p, err := pathalg.ParseSymlinkPolicy(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--symlink-policy"), i18n.BoundStr("value", val))
-		}
-		out.symlinkPolicy = p
-	case "dialect":
-		d, err := execution.ParseLaunchDialect(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--dialect"), i18n.BoundStr("value", val))
-		}
-		out.dialect = algebraic.Some(d)
-	case "interpreter":
-		interp, err := execution.ParseInterpreter(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--interpreter"), i18n.BoundStr("value", val))
-		}
-		out.interpreter = interp
-	case "login":
-		lm, err := execution.ParseLoginMode(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--login"), i18n.BoundStr("value", val))
-		}
-		out.loginMode = lm
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-	}
-	return nil
-}
-
-func buildPlaybookDefaultProfile(parsed playbookArgs) (algebraic.Option[execution.LaunchProfile], error) {
-	return clikit.BuildOptionalLaunchProfile(parsed.dialect, parsed.interpreter, parsed.loginMode)
 }

@@ -76,6 +76,7 @@ uc.doctor.key_signer_unavailable: "KeySignerPort is not configured; skipping pri
 uc.doctor.unknown_auth_method: "identity uses an unknown or invalid authentication method"
 uc.doctor.private_key_inspect_failed: "failed to verify private key ({path})"
 uc.doctor.private_key_fp_mismatch: "encrypted private key fingerprint does not match configured binding"
+uc.doctor.legacy_config_detected: "legacy configuration file detected; run xops-migrate to migrate to v2"
 
 # ---- Inventory Usecase (core/internal/usecase/inventory) ----
 uc.inventory.nil_context: "usecase/inventory: context must not be nil"

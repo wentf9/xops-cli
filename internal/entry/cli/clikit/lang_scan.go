@@ -344,6 +344,7 @@ func isExecValueLongFlag(name string) bool {
 	case "nodes", "tags", "target", "targets", "exclude-nodes", "exclude-tags",
 		"concurrency", "out-dir", "max-output-bytes", "timeout",
 		"dialect", "interpreter", "login", "workdir", "env",
+		"privilege", "privilege-prompt-pattern",
 		"privilege-user", "sudo-user", "password-ref":
 		return true
 	default:
@@ -377,7 +378,8 @@ func isHostsValueLongFlag(name string) bool {
 		"user", "auth-kind", "password-ref", "key-path", "cert-path",
 		"passphrase-ref", "key-fingerprint", "agent-spec",
 		"host", "identity", "jump", "proxy-jump", "proxy-command",
-		"dialect", "interpreter", "login", "priv-password-ref":
+		"dialect", "interpreter", "login", "priv-password-ref",
+		"privilege", "privilege-prompt-pattern":
 		return true
 	default:
 		return false
@@ -406,9 +408,21 @@ func isOpsOrConfigValueLongFlag(cmd, name string) bool {
 	case "audit":
 		return name == "limit" || name == "phase" || name == "outcome" || name == "node" || name == "op-id" || name == "trace-id"
 	case "mcp":
-		return name == "transport" || name == "listen" || name == "transfer-root" || name == "artifact-root" || name == "allowed-origin" || name == "allowed-host"
+		return isMCPValueLongFlag(name)
 	case "tui":
 		return name == "node" || name == "refresh"
+	default:
+		return false
+	}
+}
+
+func isMCPValueLongFlag(name string) bool {
+	switch name {
+	case "transport", "listen", "public-url", "token-ref", "token-file", "token-env",
+		"transfer-root", "artifact-root", "allowed-origin", "allowed-host",
+		"header-timeout", "shutdown-timeout", "max-sessions", "max-tracked-handles",
+		"max-message-bytes", "http-chunk-size", "max-auth-concurrency":
+		return true
 	default:
 		return false
 	}
@@ -417,7 +431,8 @@ func isOpsOrConfigValueLongFlag(cmd, name string) bool {
 func isPlaybookValueLongFlag(name string) bool {
 	switch name {
 	case "file", "target", "targets", "concurrency", "timeout", "var",
-		"scoped-root", "symlink-policy", "dialect", "interpreter", "login":
+		"scoped-root", "symlink-policy", "dialect", "interpreter", "login",
+		"privilege", "privilege-prompt-pattern", "privilege-user", "privilege-password-ref":
 		return true
 	default:
 		return false

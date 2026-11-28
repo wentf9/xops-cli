@@ -38,6 +38,8 @@ type AppConfig struct {
 	Catalog *i18n.Catalog
 	// DefaultLocale 为宿主探测的默认界面语言（零值或非法时回退 LocaleEn）。
 	DefaultLocale domi18n.Locale
+	// LegacyConfigHintPath 为组合根在缺失 config.yaml 但探测到旧版 xops_config.yaml 时注入的纯数据提示路径（零触盘）。
+	LegacyConfigHintPath string
 
 	// RunTUI 为可选注入的 Bubble Tea v2 交互式终端工作台启动回调（供 `xops tui` 调用）。
 	RunTUI TUIRunner
@@ -61,16 +63,17 @@ type AppConfig struct {
 //xops:opaque
 //xops:failclosed
 type App struct {
-	buildInfo       BuildInfo
-	engineFactory   EngineFactory
-	stdin           io.Reader
-	stdout          io.Writer
-	stderr          io.Writer
-	shutdownTimeout time.Duration
-	catalog         *i18n.Catalog
-	defaultLocale   domi18n.Locale
-	hooks           clikit.SubEntryHooks
-	valid           bool
+	buildInfo            BuildInfo
+	engineFactory        EngineFactory
+	stdin                io.Reader
+	stdout               io.Writer
+	stderr               io.Writer
+	shutdownTimeout      time.Duration
+	catalog              *i18n.Catalog
+	defaultLocale        domi18n.Locale
+	legacyConfigHintPath string
+	hooks                clikit.SubEntryHooks
+	valid                bool
 }
 
 // NewApp 校验必填流与引擎工厂并构造不可变 CLI App 实例。
@@ -98,14 +101,15 @@ func NewApp(cfg AppConfig) (*App, error) {
 		stdin = strings.NewReader("")
 	}
 	return &App{
-		buildInfo:       cfg.BuildInfo.Normalized(),
-		engineFactory:   cfg.EngineFactory,
-		stdin:           stdin,
-		stdout:          cfg.Stdout,
-		stderr:          cfg.Stderr,
-		shutdownTimeout: timeout,
-		catalog:         cat,
-		defaultLocale:   defLocale,
+		buildInfo:            cfg.BuildInfo.Normalized(),
+		engineFactory:        cfg.EngineFactory,
+		stdin:                stdin,
+		stdout:               cfg.Stdout,
+		stderr:               cfg.Stderr,
+		shutdownTimeout:      timeout,
+		catalog:              cat,
+		defaultLocale:        defLocale,
+		legacyConfigHintPath: strings.TrimSpace(cfg.LegacyConfigHintPath),
 		hooks: clikit.SubEntryHooks{
 			RunTUI:           cfg.RunTUI,
 			RunSFTPShell:     cfg.RunSFTPShell,
@@ -187,15 +191,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 func (a *App) newRuntime(global clikit.CommonFlags, locale domi18n.Locale) *clikit.Runtime {
 	return &clikit.Runtime{
-		Stdin:           a.stdin,
-		Stdout:          a.stdout,
-		Stderr:          a.stderr,
-		EngineFactory:   a.engineFactory,
-		ShutdownTimeout: a.shutdownTimeout,
-		Hooks:           a.hooks,
-		Global:          global,
-		Catalog:         a.catalog,
-		Localizer:       a.catalog.For(locale),
+		Stdin:                a.stdin,
+		Stdout:               a.stdout,
+		Stderr:               a.stderr,
+		EngineFactory:        a.engineFactory,
+		ShutdownTimeout:      a.shutdownTimeout,
+		Hooks:                a.hooks,
+		Global:               global,
+		Catalog:              a.catalog,
+		Localizer:            a.catalog.For(locale),
+		LegacyConfigHintPath: a.legacyConfigHintPath,
 	}
 }
 

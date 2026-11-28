@@ -76,6 +76,7 @@ uc.doctor.key_signer_unavailable: "未配置密钥签名器（KeySignerPort）�
 uc.doctor.unknown_auth_method: "身份使用了未知或无效的认证方式"
 uc.doctor.private_key_inspect_failed: "校验私钥（{path}）失败"
 uc.doctor.private_key_fp_mismatch: "加密私钥指纹与已配置的绑定信息不匹配"
+uc.doctor.legacy_config_detected: "检测到旧版配置文件，请运行 xops-migrate 迁移至 v2 格式"
 
 # ---- 资产管理用例（core/internal/usecase/inventory） ----
 uc.inventory.nil_context: "资产服务上下文不能为空"

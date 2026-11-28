@@ -9,7 +9,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -36,131 +35,12 @@ type EngineHandle struct {
 	Runner SessionRunner
 	// Close 为组合根提供的完整逆序停机回调；为 nil 时回退调用 Runner.Close。
 	Close func(ctx context.Context) error
+	// LegacyConfigHintPath 为组合根在缺失 config.yaml 但探测到旧版 xops_config.yaml 时注入的纯数据提示路径（零触盘）。
+	LegacyConfigHintPath string
 }
 
 // EngineFactory 按需为需要运行期核心的命令构造 EngineHandle（`version`/`help`/`playbook validate` 严禁触发）。
 type EngineFactory func(ctx context.Context, opts EngineInitOptions) (EngineHandle, error)
-
-// TUIStartRequest 描述通过回调启动 Bubble Tea v2 终端工作台的强类型参数。
-type TUIStartRequest struct {
-	InitOptions     EngineInitOptions
-	Locale          domi18n.Locale
-	InitialNode     string
-	RefreshInterval algebraic.Option[algebraic.Duration]
-	NoAltScreen     bool
-	Stdin           io.Reader
-	Stdout          io.Writer
-	Stderr          io.Writer
-}
-
-// TUIRunner 为由组合根注入的交互式 TUI 子入口启动回调。
-type TUIRunner func(ctx context.Context, req TUIStartRequest) error
-
-// SFTPShellStartRequest 描述通过回调启动交互式 SFTP Shell 的强类型参数。
-type SFTPShellStartRequest struct {
-	InitOptions EngineInitOptions
-	Locale      domi18n.Locale
-	TargetSpec  string
-	CLIOptions  option.OptionLayer
-	InitialDir  string
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
-}
-
-// SFTPShellRunner 为由组合根注入的交互式 SFTP Shell 子入口启动回调。
-type SFTPShellRunner func(ctx context.Context, req SFTPShellStartRequest) error
-
-// MCPStartRequest 描述通过回调启动 MCP 服务器（stdio / Streamable HTTP）的强类型参数。
-type MCPStartRequest struct {
-	InitOptions          EngineInitOptions
-	Locale               domi18n.Locale
-	Transport            string // "stdio" | "http"
-	ListenAddr           string
-	TransferRoot         algebraic.Option[pathalg.LocalDir]
-	ArtifactRoot         algebraic.Option[pathalg.LocalDir]
-	AllowNonLoopbackHTTP bool
-	HTTPAllowedOrigins   []string
-	HTTPAllowedHosts     []string
-	Stdin                io.Reader
-	Stdout               io.Writer
-	Stderr               io.Writer
-}
-
-// MCPRunner 为由组合根注入的 MCP 服务子入口启动回调。
-type MCPRunner func(ctx context.Context, req MCPStartRequest) error
-
-// MuxDaemonStartRequest 描述通过回调启动 ControlMaster/ControlPersist 后台守护进程的强类型参数。
-type MuxDaemonStartRequest struct {
-	InitOptions EngineInitOptions
-	Locale      domi18n.Locale
-	TargetSpec  string
-	CLIOptions  option.OptionLayer
-	Forwards    []engine.ForwardSpec
-	SocketPath  algebraic.Option[pathalg.LocalSourcePath]
-	Stdout      io.Writer
-	Stderr      io.Writer
-}
-
-// MuxDaemonRunner 为由组合根注入的多路复用守护进程子入口启动回调。
-type MuxDaemonRunner func(ctx context.Context, req MuxDaemonStartRequest) error
-
-// AuditQueryRequest 描述向宿主只读审计查询钩子发起过滤检索的强类型请求。
-type AuditQueryRequest struct {
-	Limit       int
-	Tail        bool
-	Phase       string
-	Outcome     string
-	OperationID algebraic.Option[security.OperationID]
-	TraceID     algebraic.Option[security.TraceID]
-	NodeID      string
-}
-
-// AuditRecordView 描述单条脱敏审计日志记录的规范 JSON/v2 只读视图（零裸 time.Duration、零 SecretBox）。
-type AuditRecordView struct {
-	ProcessID   string                               `json:"process_id"`
-	TraceID     security.TraceID                     `json:"trace_id"`
-	OperationID security.OperationID                 `json:"operation_id"`
-	Phase       string                               `json:"phase"`
-	Outcome     string                               `json:"outcome"`
-	Risk        security.RiskLevel                   `json:"risk"`
-	Decision    security.DecisionKind                `json:"decision"`
-	Capability  security.CapabilityKind              `json:"capability"`
-	Tool        string                               `json:"tool"`
-	Action      string                               `json:"action"`
-	NodeID      string                               `json:"node_id,omitzero"`
-	Timestamp   time.Time                            `json:"timestamp"`
-	Duration    algebraic.Option[algebraic.Duration] `json:"duration,omitzero"`
-	ErrorCode   string                               `json:"error_code,omitzero"`
-	Reason      string                               `json:"reason,omitzero"`
-}
-
-// AuditQueryResult 封装宿主审计日志只读查询钩子的分页与截断统计结果。
-type AuditQueryResult struct {
-	TotalMatched int               `json:"total_matched"`
-	Truncated    bool              `json:"truncated,omitzero"`
-	Entries      []AuditRecordView `json:"entries"`
-}
-
-// AuditLogReader 为由组合根注入的本地审计日志只读查询钩子（底层经 ScopedRootFS 读取 audit.jsonl）。
-type AuditLogReader func(ctx context.Context, req AuditQueryRequest) (AuditQueryResult, error)
-
-// OperatorFileReader 为由组合根注入的受控操作员只读文件钩子（底层经 OperatorReadFS 读取并限流）。
-type OperatorFileReader func(ctx context.Context, path pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy, maxBytes int64) ([]byte, error)
-
-// WorkDirResolver 为由组合根注入的当前工作目录解析钩子，避免入口层直接调用 os.Getwd。
-type WorkDirResolver func() (pathalg.LocalDir, error)
-
-// SubEntryHooks 汇总由组合根显式注入的可选子入口启动器与宿主只读钩子（nil 一律失败关闭）。
-type SubEntryHooks struct {
-	RunTUI           TUIRunner
-	RunSFTPShell     SFTPShellRunner
-	RunMCP           MCPRunner
-	RunMuxDaemon     MuxDaemonRunner
-	ReadAuditLog     AuditLogReader
-	ReadOperatorFile OperatorFileReader
-	ResolveWorkDir   WorkDirResolver
-}
 
 // Runtime 聚合单次命令分发期间只读的 I/O 流、全局标志、引擎按需工厂、国际化词库与注入钩子。
 type Runtime struct {
@@ -173,6 +53,10 @@ type Runtime struct {
 	Global          CommonFlags
 	Catalog         *i18n.Catalog
 	Localizer       *i18n.Localizer
+	// LegacyConfigHintPath 为组合根注入的只读旧版配置文件路径提示（缺失 config.yaml 且存在 xops_config.yaml 时非空）。
+	LegacyConfigHintPath string
+	// SuppressLegacyHint 为 true 时抑制 WithEngine 向 stderr 输出旧版配置提示（例如 doctor 以结构化 finding 展示）。
+	SuppressLegacyHint bool
 	// PreScannedJSON 保存由 App.Run（或 PrepareSubcommand 直接回退路径）通过命令感知词法预扫描算出的
 	// 全命令行末次生效 `--json` 开关；为 Some 时跨全局/中置/子命令强制服从末次覆盖语义，
 	// 为 None 时回退为 Global.JSON || localJSON 以兼容直接构造 Runtime 的单元测试。
@@ -336,7 +220,19 @@ func (r *Runtime) WithEngine(ctx context.Context, opts EngineInitOptions, failCo
 			}
 		}
 	}()
+	if !jsonOut && !r.SuppressLegacyHint {
+		if hint := r.effectiveLegacyConfigHint(handle); hint != "" {
+			r.WriteErr(r.Loc().T(i18n.KeyCLILegacyConfigHint, i18n.BoundStr("path", security.SanitizePromptText(hint))))
+		}
+	}
 	return fn(handle.Runner)
+}
+
+func (r *Runtime) effectiveLegacyConfigHint(handle EngineHandle) string {
+	if h := strings.TrimSpace(handle.LegacyConfigHintPath); h != "" {
+		return h
+	}
+	return strings.TrimSpace(r.LegacyConfigHintPath)
 }
 
 func (r *Runtime) closeHandle(ctx context.Context, handle EngineHandle) error {

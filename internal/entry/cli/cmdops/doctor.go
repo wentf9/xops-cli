@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -44,8 +46,10 @@ func RunDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		return executeDoctor(ctx, rt, runner, parsed, jsonOut)
+	docRT := *rt
+	docRT.SuppressLegacyHint = true
+	return docRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		return executeDoctor(ctx, &docRT, runner, parsed, jsonOut)
 	})
 }
 
@@ -57,8 +61,9 @@ func executeDoctor(ctx context.Context, rt *clikit.Runtime, runner clikit.Sessio
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		rep, err := invClient.InventoryDoctor(ctx, engine.InventoryDoctorRequest{
-			CheckVaultSecrets: parsed.checkVault,
-			CheckPrivateKeys:  parsed.checkKeys,
+			CheckVaultSecrets:        parsed.checkVault,
+			CheckPrivateKeys:         parsed.checkKeys,
+			LegacyConfigDetectedPath: strings.TrimSpace(rt.LegacyConfigHintPath),
 		})
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -133,6 +138,9 @@ func renderDoctorText(loc *i18n.Localizer, w io.Writer, view doctorAggregateView
 			i18n.Int("errors", inv.ErrorCount),
 			i18n.Int("warns", inv.WarnCount),
 		))
+		if view.Vault == nil {
+			renderDoctorStoreStatuses(eff, w, inv.StoreStatuses)
+		}
 		for _, f := range inv.Findings {
 			renderDoctorFindingLine(eff, w, f)
 		}
@@ -145,6 +153,7 @@ func renderDoctorText(loc *i18n.Localizer, w io.Writer, view doctorAggregateView
 			i18n.Int("distinct", v.DistinctRefCount),
 			i18n.Int("findings", len(v.Findings)),
 		))
+		renderDoctorStoreStatuses(eff, w, v.StoreStatuses)
 		for _, f := range v.Findings {
 			renderDoctorFindingLine(eff, w, f)
 		}
@@ -152,6 +161,24 @@ func renderDoctorText(loc *i18n.Localizer, w io.Writer, view doctorAggregateView
 		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorVaultNote, i18n.BoundStr("note", eff.T(view.vaultNoteKey))))
 	} else if view.VaultNote != "" {
 		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorVaultNote, i18n.BoundStr("note", view.VaultNote)))
+	}
+}
+
+func renderDoctorStoreStatuses(eff *i18n.Localizer, w io.Writer, statuses map[string]engine.VaultStatus) {
+	for _, name := range slices.Sorted(maps.Keys(statuses)) {
+		st := statuses[name]
+		if detail := strings.TrimSpace(st.Detail()); detail != "" {
+			_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorStoreLineDetail,
+				i18n.BoundStr("store", name),
+				i18n.Str("state", st.State().String()),
+				i18n.BoundStr("detail", security.SanitizePromptText(detail)),
+			))
+			continue
+		}
+		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorStoreLine,
+			i18n.BoundStr("store", name),
+			i18n.Str("state", st.State().String()),
+		))
 	}
 }
 

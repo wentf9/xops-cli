@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
@@ -118,9 +119,85 @@ func runSSHMuxControl(ctx context.Context, rt *clikit.Runtime, runner clikit.Ses
 }
 
 func runSSHNoCommand(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, parsed SSHCommandArgs, jsonOut bool) (exitCode int) {
-	if len(parsed.Forwards) == 0 && parsed.MasterCount == 0 {
+	client, err := requireSSHClient(runner)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	policyForwards, err := activateOptionalPolicyForwards(ctx, rt, runner, parsed)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	if len(policyForwards) > 0 {
+		defer func() { reportCleanupError(rt, stopForwards(ctx, client, policyForwards), &exitCode) }()
+	}
+	if len(parsed.Forwards) == 0 && parsed.MasterCount == 0 && len(policyForwards) == 0 {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHNoCmdRequiresForward))
 	}
+	rc := engine.RemoteCall{
+		TargetInput: engine.TargetInput{TargetSpec: parsed.TargetSpec, CLIOptions: parsed.CLIOptions},
+	}
+	var masterPtr *engine.ControlMasterInfo
+	if parsed.MasterCount > 0 {
+		cm, mErr := client.StartControlMaster(ctx, engine.ControlMasterRequest{RemoteCall: rc})
+		if mErr != nil {
+			return rt.Fail(clikit.ExitSSHError, jsonOut, mErr)
+		}
+		masterPtr = &cm
+		defer func() { reportCleanupError(rt, stopControlMaster(ctx, client, cm), &exitCode) }()
+	}
+	cliForwards, err := startForwards(ctx, client, rc, parsed.Forwards)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	defer func() { reportCleanupError(rt, stopForwards(ctx, client, cliForwards), &exitCode) }()
+	allForwards := append(append([]engine.ForwardInfo(nil), policyForwards...), cliForwards...)
+	announceActiveSession(rt, jsonOut, parsed.TargetSpec, allForwards, masterPtr)
+	if err := waitForwards(ctx, allForwards, masterPtr); err != nil {
+		return failAfterAnnounce(rt, jsonOut, err)
+	}
+	return clikit.ExitOK
+}
+
+func activateOptionalPolicyForwards(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	parsed SSHCommandArgs,
+) ([]engine.ForwardInfo, error) {
+	policyClient, ok := runner.(clikit.SSHPolicyClient)
+	if !ok {
+		return nil, nil
+	}
+	resolved, err := policyClient.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target:     parsed.TargetSpec,
+		CLIOptions: parsed.CLIOptions,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resolved.IsValid() {
+		return nil, nil
+	}
+	sshPlan, err := engine.PlanSSHPolicyActivation(resolved.Policy(), false)
+	if err != nil {
+		return nil, err
+	}
+	if len(sshPlan.Forwards()) == 0 {
+		return nil, nil
+	}
+	actRes, err := policyClient.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
+		RemoteCall:  engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}},
+		ExplicitCLI: true,
+		Policy:      algebraic.Some(resolved.Policy()),
+	})
+	if err != nil {
+		return nil, err
+	}
+	reportPolicyForwardFailures(rt, actRes.Failed())
+	return actRes.Started(), nil
+}
+
+func runSSHWithSessionExtensions(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, parsed SSHCommandArgs, jsonOut bool) (exitCode int) {
 	client, err := requireSSHClient(runner)
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
@@ -142,37 +219,34 @@ func runSSHNoCommand(ctx context.Context, rt *clikit.Runtime, runner clikit.Sess
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
 	defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
-	announceActiveSession(rt, jsonOut, parsed.TargetSpec, infos, masterPtr)
-	if err := waitForwards(ctx, infos, masterPtr); err != nil {
-		return failAfterAnnounce(rt, jsonOut, err)
-	}
-	return clikit.ExitOK
-}
-
-func runSSHWithSessionExtensions(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, parsed SSHCommandArgs, jsonOut bool) (exitCode int) {
-	client, err := requireSSHClient(runner)
-	if err != nil {
-		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-	}
-	rc := engine.RemoteCall{
-		TargetInput: engine.TargetInput{TargetSpec: parsed.TargetSpec, CLIOptions: parsed.CLIOptions},
-	}
-	if parsed.MasterCount > 0 {
-		cm, mErr := client.StartControlMaster(ctx, engine.ControlMasterRequest{RemoteCall: rc})
-		if mErr != nil {
-			return rt.Fail(clikit.ExitSSHError, jsonOut, mErr)
-		}
-		defer func() { reportCleanupError(rt, stopControlMaster(ctx, client, cm), &exitCode) }()
-	}
-	infos, err := startForwards(ctx, client, rc, parsed.Forwards)
-	if err != nil {
-		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-	}
-	defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
-	return runPlainSSHSession(ctx, rt, runner, parsed, jsonOut)
+	return runPlainSSHSessionWithExt(ctx, rt, runner, parsed, jsonOut, infos, masterPtr)
 }
 
 func runPlainSSHSession(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, parsed SSHCommandArgs, jsonOut bool) int {
+	return runPlainSSHSessionWithExt(ctx, rt, runner, parsed, jsonOut, nil, nil)
+}
+
+func runPlainSSHSessionWithExt(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	parsed SSHCommandArgs,
+	jsonOut bool,
+	cliForwards []engine.ForwardInfo,
+	masterPtr *engine.ControlMasterInfo,
+) int {
+	if policyClient, ok := runner.(clikit.SSHPolicyClient); ok {
+		resolved, err := policyClient.ResolveTarget(ctx, engine.ResolveTargetRequest{
+			Target:     parsed.TargetSpec,
+			CLIOptions: parsed.CLIOptions,
+		})
+		if err != nil {
+			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+		}
+		if resolved.IsValid() {
+			return runPolicyActivatedSSHSession(ctx, rt, policyClient, resolved, parsed, jsonOut, cliForwards, masterPtr)
+		}
+	}
 	if jsonOut && len(parsed.CommandArgs) == 0 {
 		return rt.Fail(clikit.ExitUsage, true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh")))
 	}
@@ -190,20 +264,86 @@ func runPlainSSHSession(ctx context.Context, rt *clikit.Runtime, runner clikit.S
 		Stderr:      stderr,
 		RequestTTY:  parsed.RequestTTY,
 	})
-	loc := rt.Loc()
-	if jsonOut {
-		view, code, _ := clikit.BuildExecOutcomeViewLocalized(loc, outcome, runErr, outBuf.String(), errBuf.String())
-		if mErr := clikit.WriteJSON(rt.Stdout, view); mErr != nil {
-			rt.WriteErr(loc.T(i18n.KeyCLIMarshalJSONFailed, i18n.BoundStr("err", loc.RenderError(mErr))))
-			return clikit.ExitGeneral
+	return finishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
+}
+
+func runPolicyActivatedSSHSession(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	client clikit.SSHPolicyClient,
+	resolved engine.ResolvedTarget,
+	parsed SSHCommandArgs,
+	jsonOut bool,
+	cliForwards []engine.ForwardInfo,
+	masterPtr *engine.ControlMasterInfo,
+) (exitCode int) {
+	sshPlan, err := engine.PlanSSHPolicyActivation(resolved.Policy(), len(parsed.CommandArgs) > 0)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	// 读取 EscapeChar 校验持久化转义字符策略已被显式投影（交由交互终端/会话层生效）。
+	_ = sshPlan.EscapeChar()
+	if jsonOut && len(parsed.CommandArgs) == 0 && sshPlan.RemoteCommand().IsNone() && sshPlan.SessionType() != option.SessionTypeNone {
+		return rt.Fail(clikit.ExitUsage, true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh")))
+	}
+	var started []engine.ForwardInfo
+	if len(sshPlan.Forwards()) > 0 {
+		actRes, actErr := client.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
+			RemoteCall:  engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}},
+			ExplicitCLI: true,
+			Policy:      algebraic.Some(resolved.Policy()),
+		})
+		if actErr != nil {
+			return rt.Fail(clikit.ExitSSHError, jsonOut, actErr)
 		}
-		return code
+		started = actRes.Started()
+		defer func() { reportCleanupError(rt, stopForwards(ctx, client, started), &exitCode) }()
+		reportPolicyForwardFailures(rt, actRes.Failed())
 	}
-	code, diag, _ := clikit.MapOutcomeToExitLocalized(loc, outcome, runErr)
-	if diag != "" {
-		rt.WriteErr(diag)
+	if sshPlan.SessionType() == option.SessionTypeNone && len(parsed.CommandArgs) == 0 {
+		allForwards := append(append([]engine.ForwardInfo(nil), started...), cliForwards...)
+		if len(allForwards) > 0 || masterPtr != nil {
+			announceActiveSession(rt, jsonOut, parsed.TargetSpec, allForwards, masterPtr)
+			if err := waitForwards(ctx, allForwards, masterPtr); err != nil {
+				return failAfterAnnounce(rt, jsonOut, err)
+			}
+			return clikit.ExitOK
+		}
 	}
-	return code
+	var outBuf, errBuf bytes.Buffer
+	stdout, stderr := rt.Stdout, rt.Stderr
+	if jsonOut {
+		stdout, stderr = &outBuf, &errBuf
+	}
+	outcome, runErr := client.RunExplicitSSHSession(ctx, engine.ExplicitSSHSessionRequest{
+		ExplicitCLI: true,
+		Target:      resolved,
+		Policy:      algebraic.Some(resolved.Policy()),
+		CommandArgs: parsed.CommandArgs,
+		Stdin:       rt.Stdin,
+		Stdout:      stdout,
+		Stderr:      stderr,
+		RequestTTY:  parsed.RequestTTY,
+	})
+	return finishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
+}
+
+func reportPolicyForwardFailures(rt *clikit.Runtime, failures []engine.ForwardActivationFailure) {
+	if len(failures) == 0 {
+		return
+	}
+	loc := rt.Loc()
+	for _, f := range failures {
+		if !f.IsValid() {
+			continue
+		}
+		rt.WriteErr(loc.T(
+			i18n.KeyCLISSHForwardFailed,
+			i18n.Str("direction", f.Spec().Direction().String()),
+			i18n.BoundStr("bind", f.Spec().BindAddr()),
+			i18n.BoundStr("err", loc.RenderError(f.Err())),
+		))
+	}
 }
 
 func parseOptionalControlSocket(raw string) (algebraic.Option[pathalg.LocalSourcePath], error) {

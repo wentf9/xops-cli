@@ -131,8 +131,8 @@ func hostItemFromStandaloneHost(h inventory.Host) HostItem {
 		Origin:      "host",
 		Description: h.Description(),
 	}
-	if a, ok := h.Alias().Get(); ok {
-		item.Aliases = []string{a.String()}
+	for _, a := range h.Aliases() {
+		item.Aliases = append(item.Aliases, a.String())
 	}
 	for _, t := range h.Tags() {
 		item.Tags = append(item.Tags, t.String())

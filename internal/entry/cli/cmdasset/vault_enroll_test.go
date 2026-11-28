@@ -24,8 +24,16 @@ func buildSampleGraph(t *testing.T) (inventory.Graph, inventory.IdentityID, inve
 	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
 	id, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth})
 	nid, _ := inventory.ParseNodeID("web-1")
+	privPol, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method:         inventory.PrivilegePolicySudo,
+		NonInteractive: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPrivilegePolicy 失败: %v", err)
+	}
 	n, _ := inventory.NewNode(inventory.NodeSpec{
 		ID: nid, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged(),
+		Privilege: algebraic.Some(privPol),
 	})
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{h}, Identities: []inventory.Identity{id}, Nodes: []inventory.Node{n}, KnownStores: []string{"offline"},
@@ -68,6 +76,9 @@ func TestVaultSagaGraphMutators_UpsertAndBindPrivilege(t *testing.T) {
 	gotRef, hasPriv := g3.Nodes()[0].PrivilegePasswordRef().Get()
 	if !hasPriv || !gotRef.Equal(ref2) {
 		t.Fatalf("节点提权密码引用未绑定: has=%v ref=%s", hasPriv, gotRef)
+	}
+	if gotPol, ok := g3.Nodes()[0].Privilege().Get(); !ok || gotPol.Method() != inventory.PrivilegePolicySudo || !gotPol.NonInteractive() {
+		t.Fatalf("bindNodePrivilegeInGraph 不得丢失节点既有 Privilege 策略: ok=%v pol=%v", ok, gotPol)
 	}
 	missingNode, _ := inventory.ParseNodeID("ghost-node")
 	if _, err := bindNodePrivilegeInGraph(g2, missingNode, ref2); !errors.Is(err, engine.ErrNotFound) {

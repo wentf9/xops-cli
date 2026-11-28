@@ -72,6 +72,13 @@ type SSHClient interface {
 	RunMuxProxy(ctx context.Context, req engine.MuxControlRequest, stdin io.ReadCloser, stdout io.Writer) error
 }
 
+// SSHPolicyClient 聚合显式 CLI ssh 路径下的持久化策略转发激活与策略会话执行能力（*engine.Engine 原生实现）。
+type SSHPolicyClient interface {
+	SSHClient
+	ActivateSSHPolicyForwards(ctx context.Context, req engine.ActivateSSHForwardsRequest) (engine.SSHForwardsActivationResult, error)
+	RunExplicitSSHSession(ctx context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
+}
+
 // AutomationClient 聚合批量命令执行与声明式 Playbook 编排能力。
 type AutomationClient interface {
 	SessionRunner
@@ -158,6 +165,7 @@ type ReconcileClient interface {
 var (
 	_ SessionRunner    = (*engine.Engine)(nil)
 	_ SSHClient        = (*engine.Engine)(nil)
+	_ SSHPolicyClient  = (*engine.Engine)(nil)
 	_ AutomationClient = (*engine.Engine)(nil)
 	_ TransferClient   = (*engine.Engine)(nil)
 	_ InventoryClient  = (*engine.Engine)(nil)

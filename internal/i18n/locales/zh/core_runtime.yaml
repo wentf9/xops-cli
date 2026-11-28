@@ -111,6 +111,7 @@ gate.reason.gate_halted: "安全门控已熔断"
 gate.reason.privilege_escalation: "特权升级操作需要人工审批"
 gate.reason.pre_escalation_baseline: "提权前安全基线"
 gate.reason.invalid_audit_event: "审计事件无效"
+gate.reason.blocked_command: "命令命中安全护栏禁用模式"
 
 # ---- SSH 传输、签名、转发、主机密钥、多路复用、提权、探测与 SFTP（core/internal/sshnet/**） ----
 sshnet.priv.handshake_ended_before_ready: "提权就绪帧到达前远端流已结束"

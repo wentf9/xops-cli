@@ -318,6 +318,15 @@ func ParsePositiveInt(flagName, raw string) (int, error) {
 	return v, nil
 }
 
+// ParsePositiveInt64 解析严格正 64 位整数参数。
+func ParsePositiveInt64(flagName, raw string) (int64, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return 0, i18n.EF(ErrUsage, i18n.KeyCLIInvalidPositiveInt, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", raw))
+	}
+	return v, nil
+}
+
 // ParseNonNegInt64 解析非负 64 位整数参数。
 func ParseNonNegInt64(flagName, raw string) (int64, error) {
 	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
