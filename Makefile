@@ -2,12 +2,34 @@
 # 变量定义
 # ==============================================================================
 
-# 项目名称
+# 项目主程序与独立迁移工具名称
 BINARY_NAME=xops
+MIGRATE_BINARY_NAME=xops-migrate
 # 模块名称
 MODULE=github.com/wentf9/xops-cli
-# 输出目录（与 .github/workflows/release.yml 上传路径 bin/* 对齐）
+# 本地开发构建与 xopsvet 护栏工具输出目录
 BIN_DIR=bin
+# 跨平台发布产物隔离目录（与 .github/workflows/release.yml 上传路径 dist/* 对齐，隔离 bin/xopsvet）
+DIST_DIR=dist
+
+# 发布产物固定清单（8 平台 × 双二进制，按字典序排列，供 checksums.txt 生成与卫生校验复用）
+RELEASE_BINARIES := \
+	$(BINARY_NAME).exe \
+	$(BINARY_NAME)-arm64.exe \
+	$(BINARY_NAME)-darwin-amd64 \
+	$(BINARY_NAME)-darwin-arm64 \
+	$(BINARY_NAME)-freebsd-amd64 \
+	$(BINARY_NAME)-freebsd-arm64 \
+	$(BINARY_NAME)-linux-aarch64 \
+	$(BINARY_NAME)-linux-amd64 \
+	$(MIGRATE_BINARY_NAME).exe \
+	$(MIGRATE_BINARY_NAME)-arm64.exe \
+	$(MIGRATE_BINARY_NAME)-darwin-amd64 \
+	$(MIGRATE_BINARY_NAME)-darwin-arm64 \
+	$(MIGRATE_BINARY_NAME)-freebsd-amd64 \
+	$(MIGRATE_BINARY_NAME)-freebsd-arm64 \
+	$(MIGRATE_BINARY_NAME)-linux-aarch64 \
+	$(MIGRATE_BINARY_NAME)-linux-amd64
 
 # ==============================================================================
 # 跨平台环境与 Shell 适配 (Windows 原生 cmd.exe / Git Bash / Linux / macOS / FreeBSD)
@@ -49,7 +71,21 @@ ifeq ($(OS),Windows_NT)
         VERSION ?= $(shell git describe --tags --always --dirty 2>$(DEVNULL) || echo unknown)
         COMMIT  ?= $(shell git rev-parse --short HEAD 2>$(DEVNULL) || echo unknown)
         DATE    ?= $(shell date +%Y-%m-%dT%H:%M:%S%z 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
-        RM_CMD  := rm -rf $(BIN_DIR) coverage.out
+        RM_CMD  := rm -rf $(BIN_DIR) $(DIST_DIR) coverage.out
+        CHECKSUMS_CMD = set -e; \
+            if find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' | grep -q .; then \
+                echo "ERROR: xopsvet artifact detected in $(DIST_DIR)/" >&2; exit 1; \
+            fi; \
+            cd "$(DIST_DIR)" && rm -f checksums.txt; \
+            if command -v sha256sum >/dev/null 2>&1; then \
+                sha256sum $(RELEASE_BINARIES) > checksums.txt; \
+            elif command -v shasum >/dev/null 2>&1; then \
+                shasum -a 256 $(RELEASE_BINARIES) > checksums.txt; \
+            elif command -v sha256 >/dev/null 2>&1; then \
+                for f in $(RELEASE_BINARIES); do printf '%s  %s\n' "$$(sha256 -q "$$f")" "$$f"; done > checksums.txt; \
+            else \
+                echo "ERROR: no SHA-256 tool found (sha256sum/shasum/sha256)" >&2; exit 1; \
+            fi
         SKILL_DEST := $(HOME)/.gemini/skills/xops-agent
         INSTALL_SKILL_CMD := mkdir -p "$(SKILL_DEST)" && cp -r skills/xops-agent/* "$(SKILL_DEST)/"
         ECHO_BLANK := echo ""
@@ -66,7 +102,8 @@ ifeq ($(OS),Windows_NT)
         VERSION ?= $(shell git describe --tags --always --dirty 2>$(DEVNULL) || echo unknown)
         COMMIT  ?= $(shell git rev-parse --short HEAD 2>$(DEVNULL) || echo unknown)
         DATE    ?= $(shell powershell -NoProfile -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz'" 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
-        RM_CMD  := if exist $(subst /,\,$(BIN_DIR)) ( rmdir /s /q $(subst /,\,$(BIN_DIR)) ) & if exist coverage.out ( del /f /q coverage.out )
+        RM_CMD  := if exist $(subst /,\,$(BIN_DIR)) ( rmdir /s /q $(subst /,\,$(BIN_DIR)) ) & if exist $(subst /,\,$(DIST_DIR)) ( rmdir /s /q $(subst /,\,$(DIST_DIR)) ) & if exist coverage.out ( del /f /q coverage.out )
+        CHECKSUMS_CMD = powershell -NoProfile -Command "$$ErrorActionPreference='Stop'; $$dist='$(DIST_DIR)'; if (Get-ChildItem -LiteralPath $$dist -Filter '*xopsvet*' -ErrorAction SilentlyContinue) { throw 'xopsvet artifact detected in dist/' }; Set-Location -LiteralPath $$dist; $$files = '$(RELEASE_BINARIES)'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries); $$lines = foreach ($$f in $$files) { if (-not (Test-Path -LiteralPath $$f -PathType Leaf)) { throw ('missing artifact: ' + $$f) }; $$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $$f).Hash.ToLowerInvariant(); \"$$h  $$f\" }; [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'checksums.txt'), (($$lines -join \"`n\") + \"`n\"), [System.Text.UTF8Encoding]::new($$false))"
         INSTALL_SKILL_CMD := powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path (Join-Path $$HOME '.gemini/skills/xops-agent') | Out-Null; Copy-Item -Recurse -Force 'skills/xops-agent/*' (Join-Path $$HOME '.gemini/skills/xops-agent')"
         ECHO_BLANK := echo.
     endif
@@ -85,7 +122,21 @@ else
     VERSION ?= $(shell git describe --tags --always --dirty 2>$(DEVNULL) || echo unknown)
     COMMIT  ?= $(shell git rev-parse --short HEAD 2>$(DEVNULL) || echo unknown)
     DATE    ?= $(shell date +%Y-%m-%dT%H:%M:%S%z 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
-    RM_CMD  := rm -rf $(BIN_DIR) coverage.out
+    RM_CMD  := rm -rf $(BIN_DIR) $(DIST_DIR) coverage.out
+    CHECKSUMS_CMD = set -e; \
+        if find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' | grep -q .; then \
+            echo "ERROR: xopsvet artifact detected in $(DIST_DIR)/" >&2; exit 1; \
+        fi; \
+        cd "$(DIST_DIR)" && rm -f checksums.txt; \
+        if command -v sha256sum >/dev/null 2>&1; then \
+            sha256sum $(RELEASE_BINARIES) > checksums.txt; \
+        elif command -v shasum >/dev/null 2>&1; then \
+            shasum -a 256 $(RELEASE_BINARIES) > checksums.txt; \
+        elif command -v sha256 >/dev/null 2>&1; then \
+            for f in $(RELEASE_BINARIES); do printf '%s  %s\n' "$$(sha256 -q "$$f")" "$$f"; done > checksums.txt; \
+        else \
+            echo "ERROR: no SHA-256 tool found (sha256sum/shasum/sha256)" >&2; exit 1; \
+        fi
     SKILL_DEST := $(HOME)/.gemini/skills/xops-agent
     INSTALL_SKILL_CMD := mkdir -p "$(SKILL_DEST)" && cp -r skills/xops-agent/* "$(SKILL_DEST)/"
     ECHO_BLANK := echo ""
@@ -99,7 +150,7 @@ DATE    := $(strip $(DATE))
 # 四端统一验证单一事实源入口（外层不设 GOWORK=off，兼容无 sh.exe 的 Windows 原生 Make）
 VERIFY_CMD := $(RUN_TOOL) go run ./scripts/ci/verify.go
 
-# 注入 LDFLAGS（Go 1.27 对 package main 使用 -p main，须绑定 main.<var> 并配合 cmd/xops //xops:buildvar）
+# 注入 LDFLAGS（Go 1.27 对 package main 使用 -p main，须绑定 main.<var> 并配合 cmd/xops 与 cmd/xops-migrate //xops:buildvar）
 LDFLAGS := -s -w \
            -X 'main.buildVersion=$(VERSION)' \
            -X 'main.buildCommit=$(COMMIT)' \
@@ -112,7 +163,7 @@ BUILD_FLAGS := -trimpath -ldflags "$(LDFLAGS)"
 # 编译与多平台发布目标（绝不自动执行 git tag / git push）
 # ==============================================================================
 
-.PHONY: default all clean help build build-cli build-all release install-skill
+.PHONY: default all clean help build build-cli build-migrate build-all release install-skill
 .PHONY: windows windows-arm64 linux linux-arm64 darwin darwin-amd64 darwin-arm64 freebsd freebsd-amd64 freebsd-arm64
 .PHONY: xopsvet core cross dst vet lint test test-race test-cover verify verify-cross verify-dst verify-release docs-check ci
 
@@ -120,16 +171,21 @@ default: all
 
 all: clean build
 
-# 默认编译当前系统版本
-build: build-cli
+# 默认编译当前系统双二进制（xops 主程序 + xops-migrate 独立迁移工具）
+build: build-cli build-migrate
 
 build-cli: export CGO_ENABLED := 0
 build-cli:
-	@echo "Building CLI ($(VERSION)) for current OS..."
+	@echo "Building xops CLI ($(VERSION)) for current OS..."
 	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)$(SHELL_EXT) ./cmd/xops
 
+build-migrate: export CGO_ENABLED := 0
+build-migrate:
+	@echo "Building xops-migrate ($(VERSION)) for current OS..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(MIGRATE_BINARY_NAME)$(SHELL_EXT) ./cmd/xops-migrate
+
 # ==============================================================================
-# 交叉编译矩阵 (Windows / Linux / macOS / FreeBSD, CGO_ENABLED=0)
+# 交叉编译矩阵 (Windows / Linux / macOS / FreeBSD, CGO_ENABLED=0 -> $(DIST_DIR)/)
 # ==============================================================================
 
 # 编译 Windows 版本 (amd64)
@@ -137,32 +193,36 @@ windows: export GOOS := windows
 windows: export GOARCH := amd64
 windows: export CGO_ENABLED := 0
 windows:
-	@echo "Compiling for Windows (amd64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME).exe ./cmd/xops
+	@echo "Compiling xops & xops-migrate for Windows (amd64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME).exe ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME).exe ./cmd/xops-migrate
 
 # 编译 Windows 版本 (arm64)
 windows-arm64: export GOOS := windows
 windows-arm64: export GOARCH := arm64
 windows-arm64: export CGO_ENABLED := 0
 windows-arm64:
-	@echo "Compiling for Windows (arm64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-arm64.exe ./cmd/xops
+	@echo "Compiling xops & xops-migrate for Windows (arm64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-arm64.exe ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-arm64.exe ./cmd/xops-migrate
 
 # 编译 Linux 版本 (amd64)
 linux: export GOOS := linux
 linux: export GOARCH := amd64
 linux: export CGO_ENABLED := 0
 linux:
-	@echo "Compiling for Linux (amd64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-linux-amd64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for Linux (amd64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-linux-amd64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-linux-amd64 ./cmd/xops-migrate
 
 # 编译 Linux 版本 (arm64 / aarch64)
 linux-arm64: export GOOS := linux
 linux-arm64: export GOARCH := arm64
 linux-arm64: export CGO_ENABLED := 0
 linux-arm64:
-	@echo "Compiling for Linux (arm64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-linux-aarch64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for Linux (arm64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-linux-aarch64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-linux-aarch64 ./cmd/xops-migrate
 
 # 编译 macOS 版本 (Intel & Apple Silicon)
 darwin: darwin-amd64 darwin-arm64
@@ -171,15 +231,17 @@ darwin-amd64: export GOOS := darwin
 darwin-amd64: export GOARCH := amd64
 darwin-amd64: export CGO_ENABLED := 0
 darwin-amd64:
-	@echo "Compiling for macOS (amd64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-darwin-amd64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for macOS (amd64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-darwin-amd64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-darwin-amd64 ./cmd/xops-migrate
 
 darwin-arm64: export GOOS := darwin
 darwin-arm64: export GOARCH := arm64
 darwin-arm64: export CGO_ENABLED := 0
 darwin-arm64:
-	@echo "Compiling for macOS (arm64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-darwin-arm64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for macOS (arm64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-darwin-arm64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-darwin-arm64 ./cmd/xops-migrate
 
 # 编译 FreeBSD 版本 (amd64 & arm64)
 freebsd: freebsd-amd64 freebsd-arm64
@@ -188,18 +250,22 @@ freebsd-amd64: export GOOS := freebsd
 freebsd-amd64: export GOARCH := amd64
 freebsd-amd64: export CGO_ENABLED := 0
 freebsd-amd64:
-	@echo "Compiling for FreeBSD (amd64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-freebsd-amd64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for FreeBSD (amd64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-freebsd-amd64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-freebsd-amd64 ./cmd/xops-migrate
 
 freebsd-arm64: export GOOS := freebsd
 freebsd-arm64: export GOARCH := arm64
 freebsd-arm64: export CGO_ENABLED := 0
 freebsd-arm64:
-	@echo "Compiling for FreeBSD (arm64)..."
-	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(BIN_DIR)/$(BINARY_NAME)-freebsd-arm64 ./cmd/xops
+	@echo "Compiling xops & xops-migrate for FreeBSD (arm64)..."
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(BINARY_NAME)-freebsd-arm64 ./cmd/xops
+	$(RUN_TOOL) go build $(BUILD_FLAGS) -o $(DIST_DIR)/$(MIGRATE_BINARY_NAME)-freebsd-arm64 ./cmd/xops-migrate
 
-# 编译全平台发布产物（写入 bin/）
+# 编译全平台双二进制发布产物并生成 SHA-256 校验清单（隔离输出至 dist/，不含 bin/xopsvet）
 release: windows windows-arm64 linux linux-arm64 darwin freebsd
+	@echo "Generating $(DIST_DIR)/checksums.txt..."
+	@$(CHECKSUMS_CMD)
 
 build-all: release
 
@@ -271,23 +337,27 @@ ci: verify verify-cross docs-check
 help:
 	@echo "使用方法: make [target]"
 	@$(ECHO_BLANK)
-	@echo "Build & Release Targets (CGO_ENABLED=0 -> $(BIN_DIR)/):"
-	@echo "  all             默认目标，清理并编译当前系统版本"
-	@echo "  build           编译当前系统版本 (./cmd/xops，含 buildVersion/Commit/Time)"
-	@echo "  release         交叉编译全部支持平台 (Windows/Linux/macOS/FreeBSD)"
+	@echo "Build Targets (CGO_ENABLED=0 -> $(BIN_DIR)/):"
+	@echo "  all             默认目标，清理并编译当前系统双二进制 (xops + xops-migrate)"
+	@echo "  build           编译当前系统双二进制 (build-cli + build-migrate)"
+	@echo "  build-cli       编译当前系统主程序 (./cmd/xops，含 buildVersion/Commit/Time)"
+	@echo "  build-migrate   编译当前系统独立迁移工具 (./cmd/xops-migrate，含 buildVersion/Commit/Time)"
+	@$(ECHO_BLANK)
+	@echo "Release & Cross-Platform Targets (CGO_ENABLED=0 -> $(DIST_DIR)/, xops + xops-migrate):"
+	@echo "  release         交叉编译全部支持平台双二进制并生成 $(DIST_DIR)/checksums.txt（不含 xopsvet）"
 	@echo "  build-all       同 release"
-	@echo "  windows         交叉编译 Windows (amd64) 版本 (.exe)"
-	@echo "  windows-arm64   交叉编译 Windows (arm64) 版本 (.exe)"
-	@echo "  linux           交叉编译 Linux (amd64) 版本"
-	@echo "  linux-arm64     交叉编译 Linux (arm64/aarch64) 版本"
-	@echo "  darwin          交叉编译 macOS (amd64 & arm64) 版本"
-	@echo "  darwin-amd64    交叉编译 macOS (amd64) 版本"
-	@echo "  darwin-arm64    交叉编译 macOS (arm64) 版本"
-	@echo "  freebsd         交叉编译 FreeBSD (amd64 & arm64) 版本"
-	@echo "  freebsd-amd64   交叉编译 FreeBSD (amd64) 版本"
-	@echo "  freebsd-arm64   交叉编译 FreeBSD (arm64) 版本"
+	@echo "  windows         交叉编译 Windows (amd64) 双二进制 (xops.exe + xops-migrate.exe)"
+	@echo "  windows-arm64   交叉编译 Windows (arm64) 双二进制 (.exe)"
+	@echo "  linux           交叉编译 Linux (amd64) 双二进制"
+	@echo "  linux-arm64     交叉编译 Linux (arm64/aarch64) 双二进制"
+	@echo "  darwin          交叉编译 macOS (amd64 & arm64) 双二进制"
+	@echo "  darwin-amd64    交叉编译 macOS (amd64) 双二进制"
+	@echo "  darwin-arm64    交叉编译 macOS (arm64) 双二进制"
+	@echo "  freebsd         交叉编译 FreeBSD (amd64 & arm64) 双二进制"
+	@echo "  freebsd-amd64   交叉编译 FreeBSD (amd64) 双二进制"
+	@echo "  freebsd-arm64   交叉编译 FreeBSD (arm64) 双二进制"
 	@echo "  install-skill   安装 Gemini CLI 技能 (skills/xops-agent)"
-	@echo "  clean           清理 $(BIN_DIR)/ 与 coverage.out 及 Go 构建缓存产物"
+	@echo "  clean           清理 $(BIN_DIR)/、$(DIST_DIR)/ 与 coverage.out 及 Go 构建缓存产物"
 	@$(ECHO_BLANK)
 	@echo "Verification & Guardrails (via scripts/ci/verify.go):"
 	@echo "  verify          运行提交前全量三模块构建、xopsvet、golangci-lint 与竞态测试"

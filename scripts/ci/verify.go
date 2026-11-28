@@ -109,8 +109,7 @@ func parseOptions(args []string) (options, error) {
 }
 
 func validateStage(stage string) error {
-	valid := []string{"xopsvet", "core", "root", "cross", "dst", "all"}
-	if !slices.Contains(valid, stage) {
+	if valid := []string{"xopsvet", "core", "root", "cross", "dst", "all"}; !slices.Contains(valid, stage) {
 		return fmt.Errorf("未知 --stage=%q，合法值: %s", stage, strings.Join(valid, "|"))
 	}
 	return nil
@@ -216,11 +215,10 @@ func resolveAllStagePkgs(repoRoot, pkg string) (corePkg, rootPkg string, err err
 }
 
 func pkgDirRel(pkg string) string {
-	s := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(pkg, "/..."), "..."), "./")
-	if s == "." {
-		return ""
+	if s := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSuffix(pkg, "/..."), "..."), "./"); s != "." {
+		return filepath.FromSlash(s)
 	}
-	return filepath.FromSlash(s)
+	return ""
 }
 
 func (r *verifyRunner) runXopsvetStage() error {
@@ -272,7 +270,7 @@ func (r *verifyRunner) ensureVettool() (string, bool, error) {
 
 func (r *verifyRunner) runCoreStage(pkg string) error {
 	dir := filepath.Join(r.repoRoot, "core")
-	return r.runModuleStage(dir, "core (GOWORK=off)", pkg, true, hasGoFiles(dir), "core/ 尚无 Go 源码")
+	return r.runModuleStage(dir, "core (GOWORK=off)", pkg, true, hasGoFiles(dir), "core/ 尚无 Go 源码", nil)
 }
 
 func (r *verifyRunner) runRootStage(pkg string) error {
@@ -280,10 +278,10 @@ func (r *verifyRunner) runRootStage(pkg string) error {
 	if r.opts.goworkOff {
 		label = "root (GOWORK=off)"
 	}
-	return r.runModuleStage(r.repoRoot, label, pkg, r.opts.goworkOff, hasRootGoFiles(r.repoRoot), "根 CLI 模块（cmd/xops 与 internal/）尚无 Go 源码")
+	return r.runModuleStage(r.repoRoot, label, pkg, r.opts.goworkOff, hasRootGoFiles(r.repoRoot), "根 CLI 模块（cmd/xops、cmd/xops-migrate 与 internal/）尚无 Go 源码", rootBinaryTargets(r.repoRoot))
 }
 
-func (r *verifyRunner) runModuleStage(modDir, label, pkg string, goworkOff, present bool, skipMsg string) error {
+func (r *verifyRunner) runModuleStage(modDir, label, pkg string, goworkOff, present bool, skipMsg string, binTargets []string) error {
 	if !present {
 		fmt.Println("[verify] skip:", skipMsg)
 		return nil
@@ -293,14 +291,10 @@ func (r *verifyRunner) runModuleStage(modDir, label, pkg string, goworkOff, pres
 		return err
 	}
 	fmt.Printf("[verify] === Stage: %s, pkg=%s ===\n", label, pkg)
-	steps := []cmdStep{{"go", []string{"build", "./..."}}}
-	if hasVet {
-		steps = append(steps, cmdStep{"go", []string{"vet", "-vettool=" + vettool, "./..."}})
-	}
-	if !r.opts.skipLint {
-		steps = append(steps, cmdStep{"golangci-lint", golangciLintArgs})
-	}
-	return runSteps(modDir, buildEnv(goworkOff), append(steps, cmdStep{"go", goTestArgs(r.opts.verbose, pkg)}))
+	return withTempDir("xops-verify-bin-*", func(tmpDir string) error {
+		steps := append(crossTargetSteps(vettool, hasVet, !r.opts.skipLint, binaryBuildSteps(tmpDir, runtime.GOOS, binTargets)), cmdStep{"go", goTestArgs(r.opts.verbose, pkg)})
+		return runSteps(modDir, buildEnv(goworkOff), steps)
+	})
 }
 
 func (r *verifyRunner) runCrossStage() error {
@@ -309,33 +303,36 @@ func (r *verifyRunner) runCrossStage() error {
 	if err != nil {
 		return err
 	}
+	rootTargets := rootBinaryTargets(r.repoRoot)
 	fmt.Println("[verify] === Stage: cross (Windows & macOS cross-build, cross-vet & cross-lint, CGO_ENABLED=0) ===")
-	for _, goos := range []string{"windows", "darwin"} {
-		extra := []string{"GOOS=" + goos, "GOARCH=amd64", "CGO_ENABLED=0"}
-		offEnv := buildEnv(true, extra...)
-		for _, t := range []struct {
-			on, vet, lint bool
-			dir           string
-			env           []string
-		}{
-			{hasGoFiles(filepath.Join(xopsDir, "cmd", "xopsvet")), false, false, xopsDir, offEnv},
-			{hasGoFiles(coreDir), hasVet, !r.opts.skipLint, coreDir, offEnv},
-			{hasRootGoFiles(r.repoRoot), hasVet, !r.opts.skipLint, r.repoRoot, buildEnv(r.opts.goworkOff, extra...)},
-		} {
-			if !t.on {
-				continue
-			}
-			if err := runSteps(t.dir, t.env, crossTargetSteps(vettool, t.vet, t.lint)); err != nil {
-				return err
+	return withTempDir("xops-verify-cross-*", func(tmpDir string) error {
+		for _, goos := range []string{"windows", "darwin"} {
+			extra := []string{"GOOS=" + goos, "GOARCH=amd64", "CGO_ENABLED=0"}
+			offEnv := buildEnv(true, extra...)
+			for _, t := range []struct {
+				on, vet, lint bool
+				dir           string
+				env           []string
+				extraBuilds   []cmdStep
+			}{
+				{hasGoFiles(filepath.Join(xopsDir, "cmd", "xopsvet")), false, false, xopsDir, offEnv, nil},
+				{hasGoFiles(coreDir), hasVet, !r.opts.skipLint, coreDir, offEnv, nil},
+				{hasRootGoFiles(r.repoRoot), hasVet, !r.opts.skipLint, r.repoRoot, buildEnv(r.opts.goworkOff, extra...), binaryBuildSteps(filepath.Join(tmpDir, goos), goos, rootTargets)},
+			} {
+				if t.on {
+					if err := runSteps(t.dir, t.env, crossTargetSteps(vettool, t.vet, t.lint, t.extraBuilds)); err != nil {
+						return err
+					}
+				}
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
-// crossTargetSteps 构造跨平台目标模块的校验步骤：必跑编译，按需追加宿主机 xopsvet 跨平台静态检查与 golangci-lint。
-func crossTargetSteps(vettool string, runVet, runLint bool) []cmdStep {
-	steps := []cmdStep{{"go", []string{"build", "./..."}}}
+// crossTargetSteps 构造跨平台目标模块的校验步骤：必跑编译与显式入口二进制链接，按需追加跨平台 xopsvet 与 golangci-lint。
+func crossTargetSteps(vettool string, runVet, runLint bool, extraBuilds []cmdStep) []cmdStep {
+	steps := append([]cmdStep{{"go", []string{"build", "./..."}}}, extraBuilds...)
 	if runVet && vettool != "" {
 		steps = append(steps, cmdStep{"go", []string{"vet", "-vettool=" + vettool, "./..."}})
 	}
@@ -363,10 +360,23 @@ func goTestArgs(verbose bool, pkg string) []string {
 }
 
 func vettoolPath(repoRoot string) string {
-	if runtime.GOOS == "windows" {
-		return filepath.Join(repoRoot, "bin", "xopsvet.exe")
+	return filepath.Join(repoRoot, "bin", exeName(runtime.GOOS, "xopsvet"))
+}
+
+func exeName(goos, base string) string {
+	if goos == "windows" {
+		return base + ".exe"
 	}
-	return filepath.Join(repoRoot, "bin", "xopsvet")
+	return base
+}
+
+func withTempDir(pattern string, fn func(string) error) error {
+	dir, err := os.MkdirTemp("", pattern)
+	if err != nil {
+		return fmt.Errorf("创建临时输出目录失败: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	return fn(dir)
 }
 
 func buildEnv(goworkOff bool, extra ...string) []string {
@@ -414,8 +424,31 @@ func captureCmd(dir string, env []string, name string, args ...string) (string, 
 	return stdout.String(), nil
 }
 
+// rootBinaryTargets 返回根模块中存在 Go 源码的入口二进制包（主程序与独立迁移工具）。
+func rootBinaryTargets(root string) []string {
+	var targets []string
+	for _, pkg := range []string{"./cmd/xops", "./cmd/xops-migrate"} {
+		if hasGoFiles(filepath.Join(root, pkgDirRel(pkg))) {
+			targets = append(targets, pkg)
+		}
+	}
+	return targets
+}
+
+// binaryBuildSteps 为指定入口二进制包构造显式链接校验步骤，产物输出至临时目录避免污染工作区。
+func binaryBuildSteps(outDir, goos string, targets []string) []cmdStep {
+	if outDir == "" {
+		return nil
+	}
+	steps := make([]cmdStep, 0, len(targets))
+	for _, pkg := range targets {
+		steps = append(steps, cmdStep{"go", []string{"build", "-o", filepath.Join(outDir, exeName(goos, filepath.Base(pkgDirRel(pkg)))), pkg}})
+	}
+	return steps
+}
+
 func hasRootGoFiles(root string) bool {
-	return hasGoFiles(filepath.Join(root, "cmd", "xops")) || hasGoFiles(filepath.Join(root, "internal"))
+	return len(rootBinaryTargets(root)) > 0 || hasGoFiles(filepath.Join(root, "internal"))
 }
 func hasGoFiles(dir string) bool { return hasMatchingFiles(dir, ".go") }
 func pathExists(p string) bool   { _, err := os.Stat(p); return err == nil }
@@ -443,16 +476,18 @@ func runInternalSelfTest(repoRoot string) error {
 	_, _, trErr := resolveAllStagePkgs(repoRoot, "../outside")
 	c1, r1, e1 := resolveAllStagePkgs(repoRoot, "./core/conc/...")
 	c2, r2, e2 := resolveAllStagePkgs(repoRoot, "conc")
-	xsFull := crossTargetSteps("/tmp/xopsvet", true, true)
-	xsNoLint := crossTargetSteps("/tmp/xopsvet", true, false)
-	xsBuildOnly := crossTargetSteps("/tmp/xopsvet", false, false)
+	c3, r3, e3 := resolveAllStagePkgs(repoRoot, "./cmd/xops-migrate")
+	winBins := binaryBuildSteps("/tmp/out", "windows", []string{"./cmd/xops", "./cmd/xops-migrate"})
+	xsFull, xsNoLint, xsBuildOnly := crossTargetSteps("/tmp/xopsvet", true, true, winBins), crossTargetSteps("/tmp/xopsvet", true, false, nil), crossTargetSteps("/tmp/xopsvet", false, false, nil)
 	for i, ok := range []bool{
 		!hasReplaceDirective([]byte("module m\n// replace a => b\n")) && hasReplaceDirective([]byte("module m\nreplace a => ./a\n")) && hasReplaceDirective([]byte("module m\n\treplace (\n\t\ta => ./a\n\t)\n")),
 		!slices.ContainsFunc(rEnv, func(kv string) bool { k, _, _ := strings.Cut(kv, "="); return strings.EqualFold(k, "GOWORK") }),
 		slices.Contains(cEnv, "GOWORK=off") && slices.Contains(cEnv, "CGO_ENABLED=0"),
 		exErr != nil, emErr == nil && emOpt.dstSeeds == "10000", trErr != nil,
 		e1 == nil && c1 == "./conc/..." && r1 == "", e2 == nil && c2 == "./conc" && r2 == "",
-		len(xsFull) == 3 && slices.Equal(xsFull[1].args, []string{"vet", "-vettool=/tmp/xopsvet", "./..."}) && xsFull[2].name == "golangci-lint",
+		e3 == nil && c3 == "" && r3 == "./cmd/xops-migrate" && slices.Equal(rootBinaryTargets(repoRoot), []string{"./cmd/xops", "./cmd/xops-migrate"}),
+		len(winBins) == 2 && slices.Equal(winBins[0].args, []string{"build", "-o", filepath.Join("/tmp/out", "xops.exe"), "./cmd/xops"}) && slices.Equal(winBins[1].args, []string{"build", "-o", filepath.Join("/tmp/out", "xops-migrate.exe"), "./cmd/xops-migrate"}),
+		len(xsFull) == 5 && slices.Equal(xsFull[3].args, []string{"vet", "-vettool=/tmp/xopsvet", "./..."}) && xsFull[4].name == "golangci-lint",
 		len(xsNoLint) == 2 && slices.Equal(xsNoLint[1].args, []string{"vet", "-vettool=/tmp/xopsvet", "./..."}),
 		len(xsBuildOnly) == 1 && slices.Equal(xsBuildOnly[0].args, []string{"build", "./..."}),
 	} {

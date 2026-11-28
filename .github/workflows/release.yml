@@ -23,7 +23,48 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Build all platforms
-        run: make release
+        run: make clean release
+
+      - name: Verify release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find dist -maxdepth 1 -name '*xopsvet*' | grep -q .; then
+            echo "ERROR: unexpected xopsvet artifact found in dist/" >&2
+            exit 1
+          fi
+          expected=(
+            xops.exe
+            xops-arm64.exe
+            xops-darwin-amd64
+            xops-darwin-arm64
+            xops-freebsd-amd64
+            xops-freebsd-arm64
+            xops-linux-aarch64
+            xops-linux-amd64
+            xops-migrate.exe
+            xops-migrate-arm64.exe
+            xops-migrate-darwin-amd64
+            xops-migrate-darwin-arm64
+            xops-migrate-freebsd-amd64
+            xops-migrate-freebsd-arm64
+            xops-migrate-linux-aarch64
+            xops-migrate-linux-amd64
+            checksums.txt
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "ERROR: missing or empty release artifact: dist/$f" >&2
+              exit 1
+            fi
+          done
+          actual_count=$(find dist -maxdepth 1 -mindepth 1 | wc -l | tr -d '[:space:]')
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "ERROR: unexpected file count in dist/ (got $actual_count, want ${#expected[@]})" >&2
+            ls -la dist
+            exit 1
+          fi
+          (cd dist && sha256sum -c checksums.txt)
 
       - name: Extract Release Notes
         id: extract_notes
@@ -38,7 +79,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: bin/*
+          files: dist/*
           body: ${{ steps.extract_notes.outputs.notes }}
           generate_release_notes: true
         env:
