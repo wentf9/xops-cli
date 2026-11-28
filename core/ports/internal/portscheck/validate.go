@@ -392,24 +392,27 @@ func ValidatePrivilegeRequestFields(
 	return nil
 }
 
-// ValidateForwardBindOptions 校验并归一化本地隧道转发绑定策略：
-// GatewayPortsUnset 归一为 GatewayPortsNo，拒绝未知枚举值、无效掩码或 0777（0000 全零不可访问套接字）。
+// IsValidForwardBindGatewayPorts 报告 GatewayPortsMode 是否为合法覆写值：
+// 允许 GatewayPortsUnset（不覆写，继承 Forwarder 构造默认）及显式 No/Yes/ClientSpecified，拒绝未知枚举值。
+func IsValidForwardBindGatewayPorts(gw option.GatewayPortsMode) bool {
+	return gw == option.GatewayPortsUnset || gw.IsSet()
+}
+
+// ValidateForwardBindOptions 校验本地隧道转发绑定策略三字段合法性：
+// 保留 GatewayPortsUnset（继承适配器默认）及显式 No/Yes/ClientSpecified，
+// 拒绝未知枚举值、无效掩码或 0777（0000 全零不可访问套接字）。
 func ValidateForwardBindOptions(
 	gw option.GatewayPortsMode,
 	mask algebraic.Option[option.StreamLocalBindMask],
 	baseErr error,
-) (option.GatewayPortsMode, error) {
-	switch gw {
-	case option.GatewayPortsUnset:
-		gw = option.GatewayPortsNo
-	case option.GatewayPortsNo, option.GatewayPortsYes, option.GatewayPortsClientSpecified:
-	default:
-		return option.GatewayPortsUnset, FieldErr(baseErr, "gateway_ports")
+) error {
+	if !IsValidForwardBindGatewayPorts(gw) {
+		return FieldErr(baseErr, "gateway_ports")
 	}
 	if !IsValidForwardBindMask(mask) {
-		return option.GatewayPortsUnset, FieldErr(baseErr, "stream_local_bind_mask")
+		return FieldErr(baseErr, "stream_local_bind_mask")
 	}
-	return gw, nil
+	return nil
 }
 
 // IsValidForwardBindMask 报告可选 StreamLocalBindMask 是否合法且不产出 0000 全零套接字权限位。

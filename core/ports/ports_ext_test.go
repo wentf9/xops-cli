@@ -32,49 +32,50 @@ type singleUnwrapper interface {
 // TestCompileTimeInterfaceContracts 验证 core/ports 全部导出接口与编解码值对象在外部包视角满足预期契约。
 func TestCompileTimeInterfaceContracts(t *testing.T) {
 	var (
-		rev   ports.Revision
-		dur   ports.DurabilityOutcome
-		vh    ports.OpenSSHVirtualHost
-		lm    ports.LockMode
-		lim   ports.ReadLimits
-		pk    ports.PublicKeyInfo
-		hts   ports.HostTrustStatus
-		htc   ports.HostTrustCheck
-		pty   ports.PTYRequest
-		fdir  ports.ForwardDirection
-		fend  ports.ForwardEndpointKind
-		fspec ports.ForwardSpec
-		mact  ports.MuxControlAction
-		mresp ports.MuxControlResponse
-		rft   ports.RemoteFileType
-		ranc  ports.RemoteFileAnchor
-		rstat ports.RemoteFileStat
-		rde   ports.RemoteDirEntry
-		rwsp  ports.RemoteWriteSpec
-		rrsp  ports.RemoteRenameSpec
-		jgs   ports.JournalGenerationSnapshot
-		pid   ports.ProcessInstanceID
-		aph   ports.AuditPhase
-		aout  ports.AuditOutcome
-		aent  ports.AuditEntry
-		crep  ports.CrashReconcileReport
-		pspec ports.ProcessSpec
-		tsize ports.TerminalSize
-		sreq  ports.SecretPromptRequest
-		creq  ports.ConfirmRequest
-		treq  ports.TextPromptRequest
-		aresp ports.ApprovalDecisionResponse
-		vst   ports.VaultState
-		vstat ports.VaultStatus
-		sshfp ports.SSHFPRecord
-		lid   ports.LocalIdentityInfo
-		tmode ports.TUNMode
-		tspec ports.TUNSpec
-		pmeth ports.PrivilegeMethod
-		preq  ports.PrivilegeRequest
-		sprob ports.ShellProbeResult
-		ent   ports.Entropy
-		apwe  *ports.AuditPostWriteError
+		rev    ports.Revision
+		dur    ports.DurabilityOutcome
+		vh     ports.OpenSSHVirtualHost
+		lm     ports.LockMode
+		lim    ports.ReadLimits
+		pk     ports.PublicKeyInfo
+		hts    ports.HostTrustStatus
+		htc    ports.HostTrustCheck
+		pty    ports.PTYRequest
+		fdir   ports.ForwardDirection
+		fend   ports.ForwardEndpointKind
+		fspec  ports.ForwardSpec
+		mact   ports.MuxControlAction
+		mresp  ports.MuxControlResponse
+		rft    ports.RemoteFileType
+		ranc   ports.RemoteFileAnchor
+		rstat  ports.RemoteFileStat
+		rde    ports.RemoteDirEntry
+		rwsp   ports.RemoteWriteSpec
+		rrsp   ports.RemoteRenameSpec
+		jgs    ports.JournalGenerationSnapshot
+		pid    ports.ProcessInstanceID
+		aph    ports.AuditPhase
+		aout   ports.AuditOutcome
+		aent   ports.AuditEntry
+		crep   ports.CrashReconcileReport
+		pspec  ports.ProcessSpec
+		tsize  ports.TerminalSize
+		sreq   ports.SecretPromptRequest
+		creq   ports.ConfirmRequest
+		treq   ports.TextPromptRequest
+		aresp  ports.ApprovalDecisionResponse
+		vst    ports.VaultState
+		vstat  ports.VaultStatus
+		sshfp  ports.SSHFPRecord
+		lid    ports.LocalIdentityInfo
+		tmode  ports.TUNMode
+		tspec  ports.TUNSpec
+		fbopts ports.ForwardBindOptions
+		pmeth  ports.PrivilegeMethod
+		preq   ports.PrivilegeRequest
+		sprob  ports.ShellProbeResult
+		ent    ports.Entropy
+		apwe   *ports.AuditPostWriteError
 	)
 	var (
 		_ io.Reader                = ent
@@ -169,6 +170,8 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 		_ jsonv2.UnmarshalerFrom   = &lid
 		_ jsonv2.MarshalerTo       = tspec
 		_ jsonv2.UnmarshalerFrom   = &tspec
+		_ jsonv2.MarshalerTo       = fbopts
+		_ jsonv2.UnmarshalerFrom   = &fbopts
 		_ jsonv2.MarshalerTo       = preq
 		_ jsonv2.UnmarshalerFrom   = &preq
 		_ jsonv2.MarshalerTo       = sprob
@@ -195,54 +198,55 @@ func assertZeroEqFalse[T interface {
 
 func TestZeroValuesFailClosed(t *testing.T) {
 	var (
-		rev   ports.Revision
-		snap  ports.InventorySnapshot
-		dur   ports.DurabilityOutcome
-		vh    ports.OpenSSHVirtualHost
-		lm    ports.LockMode
-		lim   ports.ReadLimits
-		fi    ports.LocalFileInfo
-		de    ports.LocalDirEntry
-		pk    ports.PublicKeyInfo
-		sig   ports.Signature
-		hts   ports.HostTrustStatus
-		htr   ports.HostTrustRequest
-		htc   ports.HostTrustCheck
-		pty   ports.PTYRequest
-		fdir  ports.ForwardDirection
-		fend  ports.ForwardEndpointKind
-		fspec ports.ForwardSpec
-		mact  ports.MuxControlAction
-		mreq  ports.MuxControlRequest
-		mresp ports.MuxControlResponse
-		rft   ports.RemoteFileType
-		ranc  ports.RemoteFileAnchor
-		rstat ports.RemoteFileStat
-		rde   ports.RemoteDirEntry
-		rwsp  ports.RemoteWriteSpec
-		rrsp  ports.RemoteRenameSpec
-		jgs   ports.JournalGenerationSnapshot
-		pid   ports.ProcessInstanceID
-		aph   ports.AuditPhase
-		aout  ports.AuditOutcome
-		aent  ports.AuditEntry
-		crep  ports.CrashReconcileReport
-		pspec ports.ProcessSpec
-		pres  ports.ProcessResult
-		tsize ports.TerminalSize
-		sreq  ports.SecretPromptRequest
-		creq  ports.ConfirmRequest
-		treq  ports.TextPromptRequest
-		aresp ports.ApprovalDecisionResponse
-		vst   ports.VaultState
-		vstat ports.VaultStatus
-		sshfp ports.SSHFPRecord
-		lid   ports.LocalIdentityInfo
-		tmode ports.TUNMode
-		tspec ports.TUNSpec
-		pmeth ports.PrivilegeMethod
-		preq  ports.PrivilegeRequest
-		sprob ports.ShellProbeResult
+		rev    ports.Revision
+		snap   ports.InventorySnapshot
+		dur    ports.DurabilityOutcome
+		vh     ports.OpenSSHVirtualHost
+		lm     ports.LockMode
+		lim    ports.ReadLimits
+		fi     ports.LocalFileInfo
+		de     ports.LocalDirEntry
+		pk     ports.PublicKeyInfo
+		sig    ports.Signature
+		hts    ports.HostTrustStatus
+		htr    ports.HostTrustRequest
+		htc    ports.HostTrustCheck
+		pty    ports.PTYRequest
+		fdir   ports.ForwardDirection
+		fend   ports.ForwardEndpointKind
+		fspec  ports.ForwardSpec
+		mact   ports.MuxControlAction
+		mreq   ports.MuxControlRequest
+		mresp  ports.MuxControlResponse
+		rft    ports.RemoteFileType
+		ranc   ports.RemoteFileAnchor
+		rstat  ports.RemoteFileStat
+		rde    ports.RemoteDirEntry
+		rwsp   ports.RemoteWriteSpec
+		rrsp   ports.RemoteRenameSpec
+		jgs    ports.JournalGenerationSnapshot
+		pid    ports.ProcessInstanceID
+		aph    ports.AuditPhase
+		aout   ports.AuditOutcome
+		aent   ports.AuditEntry
+		crep   ports.CrashReconcileReport
+		pspec  ports.ProcessSpec
+		pres   ports.ProcessResult
+		tsize  ports.TerminalSize
+		sreq   ports.SecretPromptRequest
+		creq   ports.ConfirmRequest
+		treq   ports.TextPromptRequest
+		aresp  ports.ApprovalDecisionResponse
+		vst    ports.VaultState
+		vstat  ports.VaultStatus
+		sshfp  ports.SSHFPRecord
+		lid    ports.LocalIdentityInfo
+		tmode  ports.TUNMode
+		tspec  ports.TUNSpec
+		fbopts ports.ForwardBindOptions
+		pmeth  ports.PrivilegeMethod
+		preq   ports.PrivilegeRequest
+		sprob  ports.ShellProbeResult
 	)
 	assertZeroEqFalse(t, "Revision", rev)
 	assertZeroInvalid(t, "InventorySnapshot", snap)
@@ -289,6 +293,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	assertZeroEqFalse(t, "LocalIdentityInfo", lid)
 	assertZeroInvalid(t, "TUNMode", tmode)
 	assertZeroEqFalse(t, "TUNSpec", tspec)
+	assertZeroEqFalse(t, "ForwardBindOptions", fbopts)
 	assertZeroInvalid(t, "PrivilegeMethod", pmeth)
 	assertZeroEqFalse(t, "PrivilegeRequest", preq)
 	assertZeroEqFalse(t, "ShellProbeResult", sprob)

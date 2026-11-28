@@ -239,6 +239,114 @@ func TestCustomErrorsLocalizableNodeContract(t *testing.T) {
 	extRequireTrue(t, ok && pView.Message.ID() == domi18n.KeyGateOperationPanicked && nilPanic.Error() == domi18n.CanonicalError(nilPanic), "typed-nil OperationPanicError LocalizableView 异常")
 }
 
+// TestIsGateErrorClassification 验证 gate.IsGateError 作为全仓门控/审批/审计/熔断/吊销硬错误唯一权威判定源的完备性与零误杀。
+func TestIsGateErrorClassification(t *testing.T) {
+	allGateSentinels := []error{
+		gate.ErrNilContext,
+		gate.ErrNilAuthorizer,
+		gate.ErrNilCallback,
+		gate.ErrInvalidConfig,
+		gate.ErrInvalidPolicy,
+		gate.ErrInvalidProfile,
+		gate.ErrInvalidFallback,
+		gate.ErrInvalidRequest,
+		gate.ErrInvalidOutcome,
+		gate.ErrCapabilityMismatch,
+		gate.ErrGateNotInitialized,
+		gate.ErrGateHalted,
+		gate.ErrInvalidPermit,
+		gate.ErrPermitRevoked,
+		gate.ErrAuthorizationDenied,
+		gate.ErrApprovalRequired,
+		gate.ErrApprovalRejected,
+		gate.ErrApprovalExpired,
+		gate.ErrApprovalReplayed,
+		gate.ErrApprovalMismatch,
+		gate.ErrApprovalInvalidated,
+		gate.ErrPendingLimitExceeded,
+		gate.ErrScopeEscalated,
+		gate.ErrAuditStageFailed,
+		gate.ErrAuditPreWriteFailed,
+		gate.ErrAuditUnstageFailed,
+		gate.ErrReconcilerUnavailable,
+		gate.ErrOperationPanicked,
+		gate.ErrOperationAborted,
+		ports.ErrAuditWriteFailed,
+		ports.ErrAuditPostWrite,
+		ports.ErrAuditHalted,
+		ports.ErrInvalidAuditEntry,
+	}
+	for _, s := range allGateSentinels {
+		extRequireTrue(t, gate.IsGateError(s), "门控/审计哨兵必须判定为 true: "+s.Error())
+		wrapped := domi18n.WrapSentinel(ports.ErrClosed, s)
+		extRequireTrue(t, gate.IsGateError(wrapped), "包装后的门控/审计哨兵必须判定为 true: "+s.Error())
+		joined := errors.Join(ports.ErrDialFailed, s)
+		extRequireTrue(t, gate.IsGateError(joined), "errors.Join 合并的门控/审计哨兵必须判定为 true: "+s.Error())
+	}
+
+	// 验证真实 *gate.ApprovalChallengeError 与 *ports.AuditPostWriteError 均判定为 true。
+	pid, err := ports.ParseProcessInstanceID("ext-isgate-01")
+	extRequireNoErr(t, err, "ParseProcessInstanceID")
+	pol, err := gate.NewGuardrailPolicyFromPatterns(security.RiskModerate, gate.NoElicitFallbackChallenge, nil)
+	extRequireNoErr(t, err, "NewGuardrailPolicyFromPatterns")
+	g, err := gate.NewGate(gate.GateConfig{
+		Profile: gate.PolicyProfileStrictAgent, Policy: pol,
+		AuditSink: extStubAuditSink{id: pid, allowOK: true}, Clock: extStubClock{}, Entropy: &extStubEntropy{seed: 23},
+	})
+	extRequireNoErr(t, err, "NewGate")
+	bind, err := security.NewOperationBinding(security.OperationBindingSpec{
+		Capability: security.CapabilityInspect, Tool: "nodes", Action: "inspect", NodeID: "n1",
+	})
+	extRequireNoErr(t, err, "NewOperationBinding")
+	highReq, err := gate.NewGateRequest(gate.GateRequestSpec[security.CapInspect]{Binding: bind, Risk: security.RiskDangerous})
+	extRequireNoErr(t, err, "NewGateRequest(dangerous)")
+	chErr := gate.WithAuthorized(context.Background(), g, highReq, func(context.Context, gate.Authorized[security.CapInspect]) error { return nil })
+	extRequireTrue(t, gate.IsGateError(chErr), "ApprovalChallengeError 必须判定为 true")
+	extRequireTrue(t, gate.IsGateError(domi18n.WrapSentinel(ports.ErrClosed, chErr)), "包装后的 ApprovalChallengeError 必须判定为 true")
+
+	opID, err := security.ParseOperationID("op-isgate-audit-1")
+	extRequireNoErr(t, err, "ParseOperationID")
+	pwErr, err := ports.NewAuditPostWriteError(opID, ports.ErrClosed)
+	extRequireNoErr(t, err, "NewAuditPostWriteError")
+	extRequireTrue(t, gate.IsGateError(pwErr), "*ports.AuditPostWriteError 必须判定为 true")
+	extRequireTrue(t, gate.IsGateError(domi18n.WrapSentinel(ports.ErrDialFailed, pwErr)), "包装后的 *ports.AuditPostWriteError 必须判定为 true")
+	var (
+		zeroAuditPW ports.AuditPostWriteError
+		zeroChErr   gate.ApprovalChallengeError
+		zeroPanic   gate.OperationPanicError
+	)
+	extRequireTrue(t, gate.IsGateError(&zeroAuditPW), "零值 *ports.AuditPostWriteError 必须 fail-closed 判定为 true")
+	extRequireTrue(t, gate.IsGateError(&zeroChErr), "零值 *gate.ApprovalChallengeError 必须 fail-closed 判定为 true")
+	extRequireTrue(t, gate.IsGateError(&zeroPanic), "零值 *gate.OperationPanicError 必须 fail-closed 判定为 true")
+
+	// *gate.OutcomeError 仅在包裹门控/审计错误时返回 true，包裹普通运行期错误时返回 false。
+	unk, err := execution.NewOutcomeUnknown(execution.ExecPhaseRunning, "drop", "lost")
+	extRequireNoErr(t, err, "NewOutcomeUnknown")
+	gateOutErr, err := gate.WrapOutcomeError(unk, gate.ErrGateHalted)
+	extRequireNoErr(t, err, "WrapOutcomeError(gate)")
+	extRequireTrue(t, gate.IsGateError(gateOutErr), "包裹 ErrGateHalted 的 *OutcomeError 必须判定为 true")
+	netOutErr, err := gate.WrapOutcomeError(unk, ports.ErrDialFailed)
+	extRequireNoErr(t, err, "WrapOutcomeError(net)")
+	extRequireTrue(t, !gate.IsGateError(netOutErr), "包裹普通网络错误的 *OutcomeError 必须判定为 false")
+
+	// 普通运行期网络/文件/取消错误与 nil 必须判定为 false。
+	nonGateErrors := []error{
+		nil,
+		ports.ErrDialFailed,
+		ports.ErrAlreadyExists,
+		ports.ErrPermissionDenied,
+		ports.ErrClosed,
+		ports.ErrUnsupported,
+		ports.ErrNotFound,
+		ports.ErrAuthFailed,
+		context.Canceled,
+		context.DeadlineExceeded,
+	}
+	for _, errCase := range nonGateErrors {
+		extRequireTrue(t, !gate.IsGateError(errCase), "非门控错误或 nil 必须判定为 false")
+	}
+}
+
 type extStubAuditSink struct {
 	id      ports.ProcessInstanceID
 	allowOK bool

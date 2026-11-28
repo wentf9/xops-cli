@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -326,6 +327,13 @@ func RunForwarderSuite(t *testing.T, fx ForwarderFixture) {
 		ctx := context.Background()
 		fwd, tr := fx.NewForwarder(t)
 		defOpts := ports.DefaultForwardBindOptions()
+		requireTrue(t, defOpts.IsValid() && defOpts.GatewayPorts() == option.GatewayPortsUnset &&
+			defOpts.StreamLocalBindUnlink().IsNone() && defOpts.StreamLocalBindMask().IsNone(),
+			"DefaultForwardBindOptions 须为全维度不覆写的有效实例(GatewayPortsUnset/None/None)")
+		explicitNo, nErr := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsNo})
+		requireNoErr(t, nErr, "NewForwardBindOptions(no)")
+		requireTrue(t, explicitNo.IsValid() && explicitNo.GatewayPorts() == option.GatewayPortsNo && !explicitNo.Equal(defOpts),
+			"显式 GatewayPortsNo 须区分于默认 GatewayPortsUnset")
 		var nilCtx context.Context
 		var zeroSpec ports.ForwardSpec
 		var zeroOpts ports.ForwardBindOptions

@@ -19,8 +19,11 @@
 package gate
 
 import (
+	"errors"
+
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // 本包导出的不可变哨兵错误，供用例服务、MCP 运行时、仿真器与测试通过 errors.Is 精确匹配。
@@ -55,6 +58,65 @@ var (
 	ErrOperationPanicked     = domi18n.Sentinel(domi18n.KeyGateOperationPanicked)
 	ErrOperationAborted      = domi18n.Sentinel(domi18n.KeyGateOperationAborted)
 )
+
+// IsGateError 是全仓门控、审批、审计、熔断与能力吊销硬错误的唯一权威判定源。
+// 覆盖本包全部导出 Err* 哨兵、*ApprovalChallengeError、*OperationPanicError
+// 以及 ports 审计失败哨兵（ErrAuditWriteFailed / ErrAuditPostWrite / ErrAuditHalted / ErrInvalidAuditEntry）与 *ports.AuditPostWriteError；
+// 任何调用方（如 ActivateSSHPolicyForwards）严禁吞并本函数返回 true 的硬错误。
+func IsGateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := errors.AsType[*ApprovalChallengeError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*OperationPanicError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*ports.AuditPostWriteError](err); ok {
+		return true
+	}
+	for _, target := range [...]error{
+		ErrNilContext,
+		ErrNilAuthorizer,
+		ErrNilCallback,
+		ErrInvalidConfig,
+		ErrInvalidPolicy,
+		ErrInvalidProfile,
+		ErrInvalidFallback,
+		ErrInvalidRequest,
+		ErrInvalidOutcome,
+		ErrCapabilityMismatch,
+		ErrGateNotInitialized,
+		ErrGateHalted,
+		ErrInvalidPermit,
+		ErrPermitRevoked,
+		ErrAuthorizationDenied,
+		ErrApprovalRequired,
+		ErrApprovalRejected,
+		ErrApprovalExpired,
+		ErrApprovalReplayed,
+		ErrApprovalMismatch,
+		ErrApprovalInvalidated,
+		ErrPendingLimitExceeded,
+		ErrScopeEscalated,
+		ErrAuditStageFailed,
+		ErrAuditPreWriteFailed,
+		ErrAuditUnstageFailed,
+		ErrReconcilerUnavailable,
+		ErrOperationPanicked,
+		ErrOperationAborted,
+		ports.ErrAuditWriteFailed,
+		ports.ErrAuditPostWrite,
+		ports.ErrAuditHalted,
+		ports.ErrInvalidAuditEntry,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
 
 func gateAbortSentinels() policyeval.AbortSentinels {
 	return policyeval.AbortSentinels{

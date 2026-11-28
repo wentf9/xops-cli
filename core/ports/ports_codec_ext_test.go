@@ -483,6 +483,26 @@ func TestDownstreamPortJSONCodecs(t *testing.T) {
 	verifyForwardBindOptionsContract(t)
 }
 
+func assertForwardBindOptionsRoundTrip(t *testing.T, name string, val ports.ForwardBindOptions) []byte {
+	t.Helper()
+	raw1, err := jsonv2.Marshal(val, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("%s Marshal 失败: %v", name, err)
+	}
+	raw2, err := jsonv2.Marshal(val, jsonv2.Deterministic(true))
+	if err != nil || string(raw1) != string(raw2) {
+		t.Fatalf("%s Deterministic(true) 编码非确定性: %s vs %s", name, raw1, raw2)
+	}
+	var got ports.ForwardBindOptions
+	if err := jsonv2.Unmarshal(raw1, &got); err != nil {
+		t.Fatalf("%s Unmarshal 失败 (raw=%s): %v", name, raw1, err)
+	}
+	if !got.IsValid() || !got.Equal(val) {
+		t.Fatalf("%s 往返结果不一致: got=%+v want=%+v (raw=%s)", name, got, val, raw1)
+	}
+	return raw1
+}
+
 func verifyForwardBindOptionsContract(t *testing.T) {
 	t.Helper()
 	var zeroOpts ports.ForwardBindOptions
@@ -490,14 +510,34 @@ func verifyForwardBindOptionsContract(t *testing.T) {
 		zeroOpts.StreamLocalBindUnlink().IsSome() || zeroOpts.StreamLocalBindMask().IsSome() {
 		t.Fatalf("零值 ForwardBindOptions 必须 fail-closed 无效: %+v", zeroOpts)
 	}
-	defOpts := ports.DefaultForwardBindOptions()
-	if !defOpts.IsValid() || defOpts.IsZero() || defOpts.GatewayPorts() != option.GatewayPortsNo ||
-		defOpts.StreamLocalBindUnlink().IsSome() || defOpts.StreamLocalBindMask().IsSome() {
-		t.Fatalf("DefaultForwardBindOptions 异常: %+v", defOpts)
+	if _, err := jsonv2.Marshal(zeroOpts, jsonv2.Deterministic(true)); err == nil {
+		t.Fatal("零值 ForwardBindOptions Marshal 必须失败关闭")
 	}
-	normUnset, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{})
-	if err != nil || !normUnset.Equal(defOpts) {
-		t.Fatalf("GatewayPortsUnset 须归一为 GatewayPortsNo: (%+v, %v)", normUnset, err)
+	defOpts := ports.DefaultForwardBindOptions()
+	if !defOpts.IsValid() || defOpts.IsZero() || defOpts.GatewayPorts() != option.GatewayPortsUnset ||
+		defOpts.StreamLocalBindUnlink().IsSome() || defOpts.StreamLocalBindMask().IsSome() {
+		t.Fatalf("DefaultForwardBindOptions 须保持全维度不覆写(GatewayPortsUnset/None/None): %+v", defOpts)
+	}
+	unsetOpts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{})
+	if err != nil || !unsetOpts.Equal(defOpts) || unsetOpts.GatewayPorts() != option.GatewayPortsUnset {
+		t.Fatalf("NewForwardBindOptions(空规格) 须保留 GatewayPortsUnset 并等价默认: (%+v, %v)", unsetOpts, err)
+	}
+	verifyForwardBindOptionsOverridesAndJSON(t, defOpts)
+}
+
+func verifyForwardBindOptionsOverridesAndJSON(t *testing.T, defOpts ports.ForwardBindOptions) {
+	t.Helper()
+	explicitNo, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsNo})
+	if err != nil || !explicitNo.IsValid() || explicitNo.GatewayPorts() != option.GatewayPortsNo || explicitNo.Equal(defOpts) {
+		t.Fatalf("显式 GatewayPortsNo 须有效且区分于默认 Unset: (%+v, %v)", explicitNo, err)
+	}
+	explicitYes, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsYes})
+	if err != nil || !explicitYes.IsValid() || explicitYes.GatewayPorts() != option.GatewayPortsYes {
+		t.Fatalf("显式 GatewayPortsYes 失败: (%+v, %v)", explicitYes, err)
+	}
+	unlinkOnly, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{StreamLocalBindUnlink: algebraic.Some(true)})
+	if err != nil || !unlinkOnly.IsValid() || unlinkOnly.GatewayPorts() != option.GatewayPortsUnset || !unlinkOnly.StreamLocalBindUnlink().OrElse(false) {
+		t.Fatalf("仅覆写 StreamLocalBindUnlink 须保留 GatewayPortsUnset: (%+v, %v)", unlinkOnly, err)
 	}
 	mask0117, err := option.NewStreamLocalBindMask(0o117)
 	if err != nil {
@@ -513,16 +553,37 @@ func verifyForwardBindOptionsContract(t *testing.T) {
 		!customOpts.StreamLocalBindUnlink().OrElse(false) || !customOpts.StreamLocalBindMask().OrElse(zeroMask).Equal(mask0117) {
 		t.Fatalf("NewForwardBindOptions(custom) 失败: (%+v, %v)", customOpts, err)
 	}
-	assertJSONRoundTrip(t, "ForwardBindOptions(default)", defOpts,
+	if rawDef := assertForwardBindOptionsRoundTrip(t, "ForwardBindOptions(default/unset)", defOpts); string(rawDef) != `{}` {
+		t.Fatalf("DefaultForwardBindOptions JSON 应省略三未设字段为 {}，实际: %s", rawDef)
+	}
+	assertForwardBindOptionsRoundTrip(t, "ForwardBindOptions(no)", explicitNo)
+	assertForwardBindOptionsRoundTrip(t, "ForwardBindOptions(yes)", explicitYes)
+	assertForwardBindOptionsRoundTrip(t, "ForwardBindOptions(unlink_only)", unlinkOnly)
+	assertForwardBindOptionsRoundTrip(t, "ForwardBindOptions(custom)", customOpts)
+	verifyForwardBindOptionsRejections(t)
+}
+
+func verifyForwardBindOptionsRejections(t *testing.T) {
+	t.Helper()
+	for _, raw := range []string{
+		`null`,
 		`{"gateway_ports":"bogus"}`,
+		`{"gateway_ports":""}`,
+		`{"gateway_ports":"unset"}`,
+		`{"gateway_ports":1}`,
 		`{"stream_local_bind_mask":"0777"}`,
 		`{"gateway_ports":"no","extra":1}`,
-	)
-	assertJSONRoundTrip(t, "ForwardBindOptions(custom)", customOpts)
+	} {
+		var dst ports.ForwardBindOptions
+		if uErr := jsonv2.Unmarshal([]byte(raw), &dst); uErr == nil || dst.IsValid() {
+			t.Fatalf("ForwardBindOptions 应拒绝非法 JSON %s，实际 err=%v valid=%v", raw, uErr, dst.IsValid())
+		}
+	}
 	mask0777, err := option.NewStreamLocalBindMask(0o777)
 	if err != nil {
 		t.Fatalf("NewStreamLocalBindMask(0777): %v", err)
 	}
+	var zeroMask option.StreamLocalBindMask
 	badSpecs := []ports.ForwardBindOptionsSpec{
 		{GatewayPorts: option.GatewayPortsMode(99)},
 		{StreamLocalBindMask: algebraic.Some(zeroMask)},

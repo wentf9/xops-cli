@@ -217,14 +217,12 @@ func (s *TUNSpec) UnmarshalJSONFrom(c jDec) error {
 		return NewTUNSpec(w.Mode, pc.UnwrapOpt(w.LocalUnit), pc.UnwrapOpt(w.RemoteUnit))
 	})
 }
-func (o ForwardBindOptions) MarshalJSONTo(e jEnc) error { return enc(e, o.IsValid(), o.s) }
-func (o *ForwardBindOptions) UnmarshalJSONFrom(c jDec) error {
-	return decReq(o, c, ErrInvalidArgument, "gateway_ports", func(w ForwardBindOptionsSpec) bool { return w.GatewayPorts.IsSet() }, NewForwardBindOptions)
-}
-func (r PrivilegeRequest) MarshalJSONTo(e jEnc) error      { return enc(e, r.IsValid(), r.s) }
-func (r *PrivilegeRequest) UnmarshalJSONFrom(c jDec) error { return dec(r, c, NewPrivilegeRequest) }
-func (r ShellProbeResult) MarshalJSONTo(e jEnc) error      { return enc(e, r.IsValid(), r.s) }
-func (r *ShellProbeResult) UnmarshalJSONFrom(c jDec) error { return dec(r, c, NewShellProbeResult) }
+func (o ForwardBindOptions) MarshalJSONTo(e jEnc) error      { return enc(e, o.IsValid(), o.s) }
+func (o *ForwardBindOptions) UnmarshalJSONFrom(c jDec) error { return dec(o, c, NewForwardBindOptions) }
+func (r PrivilegeRequest) MarshalJSONTo(e jEnc) error        { return enc(e, r.IsValid(), r.s) }
+func (r *PrivilegeRequest) UnmarshalJSONFrom(c jDec) error   { return dec(r, c, NewPrivilegeRequest) }
+func (r ShellProbeResult) MarshalJSONTo(e jEnc) error        { return enc(e, r.IsValid(), r.s) }
+func (r *ShellProbeResult) UnmarshalJSONFrom(c jDec) error   { return dec(r, c, NewShellProbeResult) }
 func (r MuxControlResponse) MarshalJSONTo(e jEnc) error {
 	return enc(e, r.IsValid(), pc.MuxRespWire{Alive: pc.SomeOpt(r.alive), MasterPID: r.masterPID, Detail: r.detail})
 }

@@ -72,8 +72,8 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 	return fn()
 }
 
-// listenSocketLockedOS 在目录排他锁内以「同目录 0o700 私有暂存目录 -> 预 fchmod 绑定 -> os.Chmod -> 原子 os.Link」
-// 消除 Unix bind->chmod 权限暴露窗口（0 syscall.Umask、0 fchdir）；超长路径仅在属主 0o700 私有父目录内允许回退直绑，
+// listenSocketLockedOS 在目录排他锁内以「同目录 0o700 私有暂存目录（openat+fchmod+fstat 句柄级加固） -> 预 fchmod 绑定 -> os.Chmod -> 原子 os.Link」
+// 消除 Unix bind->chmod 权限暴露窗口与路径级 TOCTOU（0 syscall.Umask、0 fchdir）；超长路径仅在属主 0o700 私有父目录内允许回退直绑，
 // 共享父目录下严格 fail-closed 返回 ErrControlPathTooLong。
 func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, opts resolvedSocketSlotOptions) (*net.UnixListener, socketFileID, error) {
 	dir, target := path.Dir(), path.NativePath()
@@ -122,24 +122,48 @@ func listenUnixStagedOS(ctx context.Context, dir, stageName, stageDir, stageSock
 	return uln, origID, nil
 }
 
+// createPrivateStageDirUnix 通过 dirFD 原子创建并打开 0o700 私有暂存目录句柄，
+// 在同一 stageFD 上完成属主核验、unix.Fchmod(0o700) 与 unix.Fstat 二次复核后关闭句柄，
+// 彻底消除非 sticky 共享父目录上的路径级 os.Chmod TOCTOU。
 func createPrivateStageDirUnix(dirFile *os.File, stageName, stageDir string) error {
-	if err := unix.Mkdirat(int(dirFile.Fd()), stageName, uint32(defaultDirPerm)); err != nil {
-		runtime.KeepAlive(dirFile)
+	defer runtime.KeepAlive(dirFile)
+	dirFD := int(dirFile.Fd())
+	if err := unix.Mkdirat(dirFD, stageName, uint32(defaultDirPerm)); err != nil {
 		return osfsutil.MapOSError(err)
 	}
-	if err := os.Chmod(stageDir, defaultDirPerm); err != nil {
-		_ = os.Remove(stageDir)
-		return osfsutil.MapOSError(err)
-	}
-	var st unix.Stat_t
-	err := unix.Fstatat(int(dirFile.Fd()), stageName, &st, unix.AT_SYMLINK_NOFOLLOW)
-	runtime.KeepAlive(dirFile)
+	stageFD, err := openatNoFollow(dirFD, stageName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		_ = os.Remove(stageDir)
+		_ = unix.Unlinkat(dirFD, stageName, unix.AT_REMOVEDIR)
+		return mapUnixDirOpenError(dirFD, stageName, err)
+	}
+	if err := hardenStageDirFDUnix(stageFD, stageDir); err != nil {
+		_ = unix.Close(stageFD)
+		_ = unix.Unlinkat(dirFD, stageName, unix.AT_REMOVEDIR)
+		return err
+	}
+	if err := unix.Close(stageFD); err != nil {
+		_ = unix.Unlinkat(dirFD, stageName, unix.AT_REMOVEDIR)
+		return osfsutil.MapOSError(err)
+	}
+	return nil
+}
+
+func hardenStageDirFDUnix(stageFD int, stageDir string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(stageFD, &st); err != nil {
+		return osfsutil.MapOSError(err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || !isOwnedByCurrentUserUnix(st.Uid) {
+		return domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions,
+			domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", stageDir))
+	}
+	if err := unix.Fchmod(stageFD, uint32(defaultDirPerm)); err != nil {
+		return osfsutil.MapOSError(err)
+	}
+	if err := unix.Fstat(stageFD, &st); err != nil {
 		return osfsutil.MapOSError(err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || !isOwnedPrivateModeUnix(st.Uid, fs.FileMode(st.Mode)) {
-		_ = os.Remove(stageDir)
 		return domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions,
 			domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", stageDir))
 	}
@@ -165,9 +189,13 @@ func listenUnixLongPathDirectOS(ctx context.Context, dir, target string, stageLe
 	return bindUnixDirect(ctx, target, filePerm)
 }
 
-func isOwnedPrivateModeUnix(uid uint32, mode fs.FileMode) bool {
+func isOwnedByCurrentUserUnix(uid uint32) bool {
 	euid := os.Geteuid()
-	return euid >= 0 && uint64(uid) == uint64(euid) && (mode&0o077) == 0
+	return euid >= 0 && uint64(uid) == uint64(euid)
+}
+
+func isOwnedPrivateModeUnix(uid uint32, mode fs.FileMode) bool {
+	return isOwnedByCurrentUserUnix(uid) && (mode&0o077) == 0
 }
 
 func bindUnixDirect(ctx context.Context, addr string, filePerm fs.FileMode) (*net.UnixListener, socketFileID, error) {
