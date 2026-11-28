@@ -11,12 +11,16 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 )
 
-// FuzzShellQuote 对 POSIX、PowerShell 与 cmd 引用/编码器执行模糊测试，验证无 panic 且控制/NUL 绝不逃逸。
+// FuzzShellQuote 对 POSIX、Fish、Csh、PowerShell 与 cmd 引用/编码器执行模糊测试，
+// 验证无 panic、控制/NUL 绝不逃逸以及单引号编码满足无损双射还原不变量。
 func FuzzShellQuote(f *testing.F) {
 	f.Add("")
 	f.Add("hello world")
 	f.Add("it's a $HOME `test` $(id)")
 	f.Add("line1\nline2")
+	f.Add(`back\slash\`)
+	f.Add("bang! !! !$ \\!a'\n!b")
+	f.Add("cr\r\nline")
 	f.Add("nul\x00byte")
 	f.Add("bidi\u202ereverse")
 	f.Add("smart\u2019quote")
@@ -29,17 +33,40 @@ func FuzzShellQuote(f *testing.F) {
 
 func assertShellQuoteInvariants(t *testing.T, input string) {
 	t.Helper()
-	if q, err := QuotePOSIX(input); err == nil {
-		if len(q) < 2 || q[0] != '\'' || q[len(q)-1] != '\'' || strings.IndexByte(q, 0) >= 0 {
-			t.Fatalf("QuotePOSIX 输出不变量被破坏: %q", q)
-		}
-	}
+	assertPOSIXQuoteInvariants(t, input)
+	assertFishCshQuoteInvariants(t, input)
 	if q, err := QuotePowerShell(input); err == nil {
 		if len(q) < 2 || q[0] != '\'' || q[len(q)-1] != '\'' {
 			t.Fatalf("QuotePowerShell 输出未以单引号包裹: %q", q)
 		}
 	}
 	assertCmdQuoteAndPSBase64Invariants(t, input)
+}
+
+func assertPOSIXQuoteInvariants(t *testing.T, input string) {
+	t.Helper()
+	q, err := QuotePOSIX(input)
+	if err != nil {
+		return
+	}
+	if len(q) < 2 || q[0] != '\'' || q[len(q)-1] != '\'' || strings.IndexByte(q, 0) >= 0 {
+		t.Fatalf("QuotePOSIX 输出不变量被破坏: %q", q)
+	}
+	if dec, uErr := unquotePOSIXForTest(q); uErr != nil || dec != input {
+		t.Fatalf("QuotePOSIX 双射还原失败: in=%q q=%q dec=%q err=%v", input, q, dec, uErr)
+	}
+}
+
+func assertFishCshQuoteInvariants(t *testing.T, input string) {
+	t.Helper()
+	if q, err := QuoteFish(input); err == nil {
+		if dec, uErr := unquoteFishForTest(q); uErr != nil || dec != input || strings.IndexByte(q, 0) >= 0 {
+			t.Fatalf("QuoteFish 不变量或还原失败: in=%q q=%q dec=%q err=%v", input, q, dec, uErr)
+		}
+	}
+	if q, err := QuoteCsh(input); err == nil {
+		assertCshQuotedSafety(t, input, q)
+	}
 }
 
 func assertCmdQuoteAndPSBase64Invariants(t *testing.T, input string) {
@@ -57,10 +84,13 @@ func assertCmdQuoteAndPSBase64Invariants(t *testing.T, input string) {
 	}
 }
 
-// FuzzCommandPlan 对 CommandPlan 构造、渲染（含带位置参数脚本）、摘要确定性、脱敏与 JSON/v2 往返执行模糊测试。
+// FuzzCommandPlan 对 CommandPlan 构造、渲染（含带位置参数脚本与 fish/csh/tcsh 方言）、摘要确定性、脱敏与 JSON/v2 往返执行模糊测试。
 func FuzzCommandPlan(f *testing.F) {
 	f.Add("uname -a", "/tmp", "APP_ENV", "prod", "", uint8(1), uint8(2), uint8(1))
 	f.Add("echo 'hi' && pwd", "/var/log", "TOKEN", "secret123", "--flag", uint8(1|0x80), uint8(3), uint8(2))
+	f.Add("echo $argv[1]", "/tmp", "APP", `a\b`, `it's\ok`, uint8(5|0x80), uint8(8), uint8(2))
+	f.Add("echo ok!\npwd", "/tmp", "KEY", "val!", "", uint8(6), uint8(9), uint8(1))
+	f.Add("echo ok", "/tmp", "KEY", "val!", "blocked-arg", uint8(6|0x80), uint8(10), uint8(1))
 	f.Add("Get-Process", "/srv", "KEY", "val", "it's arg", uint8(2|0x80), uint8(6), uint8(1))
 	f.Add("password=mysecretval echo ok", "", "DB_PASS", "p@ss", "", uint8(4), uint8(1), uint8(3))
 
@@ -74,12 +104,12 @@ func FuzzCommandPlan(f *testing.F) {
 }
 
 func buildFuzzCommandPlan(cmd, wdRaw, envKey, envVal, scriptArg string, dRaw, iRaw, lRaw uint8) (CommandPlan, error) {
-	dialect := LaunchDialect(dRaw % 5)
+	dialect := LaunchDialect((dRaw & 0x7f) % 7)
 	dOpt := algebraic.None[LaunchDialect]()
 	if dialect != DialectUnknown {
 		dOpt = algebraic.Some(dialect)
 	}
-	prof, err := NewLaunchProfile(LaunchProfileSpec{Dialect: dOpt, Interpreter: Interpreter(iRaw % 8), Login: LoginMode(lRaw % 4)})
+	prof, err := NewLaunchProfile(LaunchProfileSpec{Dialect: dOpt, Interpreter: Interpreter(iRaw % 11), Login: LoginMode(lRaw % 4)})
 	if err != nil {
 		return CommandPlan{}, err
 	}
@@ -110,6 +140,14 @@ func buildFuzzCommandPlan(cmd, wdRaw, envKey, envVal, scriptArg string, dRaw, iR
 
 func assertFuzzCommandPlanInvariants(t *testing.T, plan CommandPlan) {
 	t.Helper()
+	if plan.Kind() == PlanKindScript && plan.Profile().Interpreter().IsCshFamily() && len(plan.Argv()) > 0 {
+		t.Fatal("csh/tcsh 带参脚本必须被构造期失败关闭拦截")
+	}
+	wantPOSIX := plan.Profile().Dialect() == DialectPOSIX &&
+		(plan.Profile().Interpreter() == InterpreterServer || plan.Profile().Interpreter().IsPOSIXShell())
+	if plan.Profile().IsPOSIXBourne() != wantPOSIX {
+		t.Fatalf("INV-E4 不变量违例: dialect=%s interp=%s", plan.Profile().Dialect(), plan.Profile().Interpreter())
+	}
 	if _, err := plan.RenderCommand(); err != nil {
 		t.Fatalf("已构造有效 CommandPlan 渲染失败: %v", err)
 	}

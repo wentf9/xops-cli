@@ -456,7 +456,7 @@ func TestProber_FailClosedCases(t *testing.T) {
 		t.Fatalf("超大 MaxOutputBytes 须拒绝，实际 %v", err)
 	}
 
-	// 1. 未知/非受支持外层壳（如受限设备 CLI 或 fish/csh）均须 Fail-Closed。
+	// 1. 未知/非受支持外层壳（如受限设备 CLI 或交互菜单）均须 Fail-Closed。
 	_, connUnknown := newProbeSSHConn(t, func(string) probeReply {
 		return probeReply{stdout: "unsupported router banner\n", exitCode: 127}
 	})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -36,6 +37,96 @@ func quotePOSIXTrusted(arg string) string {
 	}
 	b.WriteByte('\'')
 	return b.String()
+}
+
+// QuoteFish 使用 Fish 单引号规则对单个参数执行无 OS 依赖的安全引用。
+// Fish 单引号内仅解释 \' 与 \\ 两个转义序列，其余字符均保持字面语义（零变量展开与命令替换）；
+// 拒绝 NUL、非法 UTF-8、控制字符（允许 \n/\r/\t）及 Unicode Cf/Bidi 字符；空串编码为 ””。
+func QuoteFish(arg string) (string, error) {
+	if hasForbiddenCommandText(arg) {
+		return "", domi18n.EF(ErrInvalidShellQuote, domi18n.KeyExecutionQuoteForbiddenChar, domi18n.Str("field", "fish_arg"))
+	}
+	return quoteFishTrusted(arg), nil
+}
+
+func quoteFishTrusted(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	var b strings.Builder
+	b.Grow(len(arg) + 2)
+	b.WriteByte('\'')
+	for i := range len(arg) {
+		switch arg[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\'':
+			b.WriteString(`\'`)
+		default:
+			b.WriteByte(arg[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// QuoteCsh 使用 C-shell（csh/tcsh）单引号规则对单个参数执行无 OS 依赖的安全引用。
+// 在 csh/tcsh 单引号内，单引号通过 '\” 逃逸，感叹号 ! 转义为 \! 抑制历史展开，
+// 换行符 \n 转义为 \\\n（杜绝裸换行导致 Unmatched quote）；同时严格拒绝 \r（CR）、
+// NUL、非法 UTF-8、其余控制字符及 Unicode Cf/Bidi 字符；空串编码为 ””。
+func QuoteCsh(arg string) (string, error) {
+	if hasForbiddenCshText(arg) {
+		return "", domi18n.EF(ErrInvalidShellQuote, domi18n.KeyExecutionQuoteForbiddenChar, domi18n.Str("field", "csh_arg"))
+	}
+	return quoteCshTrusted(arg), nil
+}
+
+func isForbiddenCshRune(r rune) bool {
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	return isForbiddenStrictRune(r)
+}
+
+func hasForbiddenCshText(s string) bool {
+	return !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 || strings.ContainsFunc(s, isForbiddenCshRune)
+}
+
+func quoteCshTrusted(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	var b strings.Builder
+	b.Grow(len(arg) + 8)
+	b.WriteByte('\'')
+	for i := range len(arg) {
+		switch arg[i] {
+		case '\'':
+			b.WriteString(`'\''`)
+		case '!':
+			b.WriteString(`\!`)
+		case '\n':
+			b.WriteString("\\\n")
+		default:
+			b.WriteByte(arg[i])
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// quoteForUnixDialect 按 Unix 外层启动方言（posix/fish/csh）引用单个参数；未知或非 Unix 方言失败关闭。
+func quoteForUnixDialect(dialect LaunchDialect, arg string) (string, error) {
+	switch dialect {
+	case DialectPOSIX:
+		return QuotePOSIX(arg)
+	case DialectFish:
+		return QuoteFish(arg)
+	case DialectCsh:
+		return QuoteCsh(arg)
+	default:
+		return "", ErrUnsupportedExecutionCombination
+	}
 }
 
 // QuotePowerShell 使用 PowerShell 单引号字面量规则对参数安全引用。

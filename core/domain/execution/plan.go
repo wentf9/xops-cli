@@ -69,7 +69,8 @@ func (k *PlanKind) UnmarshalText(text []byte) error {
 type envEntry struct{ key, value string }
 
 // CommandPlanSpec 是构造不可变 CommandPlan 的显式入参规格。
-// PlanKindCommand 要求 Command 与 Argv 二选一且互斥；PlanKindScript 要求非空脚本文本 Command，并允许附带可选位置参数 Argv；
+// PlanKindCommand 要求 Command 与 Argv 二选一且互斥；PlanKindScript 要求非空脚本文本 Command，
+// 并允许 POSIX/Fish/PowerShell 解释器附带可选位置参数 Argv（csh/tcsh 脚本携带非空 Argv 失败关闭）；
 // MaxOutputBytes 未设置时取 DefaultMaxOutputBytes，显式 Some(0) 失败关闭。
 type CommandPlanSpec struct {
 	Kind           PlanKind
@@ -141,6 +142,8 @@ func validateCommandPlanHeader(spec CommandPlanSpec) error {
 		return domi18n.WrapSentinel(ErrInvalidCommandPlan, ErrInvalidLaunchProfile)
 	case spec.Kind == PlanKindScript && (spec.Profile.Interpreter() == InterpreterServer || spec.Profile.Interpreter() == InterpreterCmd):
 		return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionScriptInterpreter)
+	case spec.Kind == PlanKindScript && spec.Profile.Interpreter().IsCshFamily() && len(spec.Argv) > 0:
+		return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionProfileMismatch, domi18n.Str("dialect", spec.Profile.Dialect().String()), domi18n.Str("interpreter", spec.Profile.Interpreter().String()))
 	case spec.Kind == PlanKindScript && spec.PTY:
 		return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionScriptPTYForbidden)
 	}
@@ -242,7 +245,8 @@ func resolveMaxOutputBytes(opt algebraic.Option[uint64]) (uint64, error) {
 // IsValid 报告 CommandPlan 是否经构造器合法初始化。
 func (p CommandPlan) IsValid() bool {
 	payloadOK := pickIf(p.kind == PlanKindScript, p.command != "", (p.command != "") != (len(p.argv) > 0))
-	return p.valid && p.kind.IsValid() && p.profile.IsValid() && p.maxOutputBytes > 0 && payloadOK
+	cshArgsOK := p.kind != PlanKindScript || !p.profile.Interpreter().IsCshFamily() || len(p.argv) == 0
+	return p.valid && p.kind.IsValid() && p.profile.IsValid() && p.maxOutputBytes > 0 && payloadOK && cshArgsOK
 }
 
 // IsZero 报告 CommandPlan 是否为无效零值。

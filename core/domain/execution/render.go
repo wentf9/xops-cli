@@ -11,7 +11,9 @@ import (
 
 // RenderCommand 按启动方言、解释器、登录模式、工作目录与环境变量确定性渲染远端执行命令行（零 OS 调用）。
 // 对于 PlanKindScript，RenderCommand 输出目标解释器标准输入消费命令：
-//   - POSIX：无位置参数时为 "<interp> [-l] -s"，携带位置参数 Argv 时为 "<interp> [-l] -s -- <QuotePOSIX(arg)...>"；
+//   - POSIX：无位置参数时为 "<interp> [-l] -s"，携带位置参数 Argv 时为 "<interp> [-l] -s -- <outerQuote(arg)...>"；
+//   - Fish：无位置参数时为 "fish [-l]"，携带位置参数 Argv 时为 "fish [-l] -c <outerQuote("source - <fishQuote(arg)...>")>"；
+//   - C-shell（csh/tcsh）：仅支持零参数脚本 "<interp> -s"，携带非空 Argv 失败关闭；
 //   - PowerShell：恒为 "<exe> -NoProfile -NonInteractive -Command -"，前言、脚本正文与位置参数均经 StdinPayload() 投递。
 func (p CommandPlan) RenderCommand() (string, error) {
 	if !p.IsValid() {
@@ -22,6 +24,10 @@ func (p CommandPlan) RenderCommand() (string, error) {
 		return p.renderServerCommand()
 	case InterpreterSH, InterpreterBash, InterpreterZsh:
 		return p.renderPOSIXInterpreter()
+	case InterpreterFish:
+		return p.renderFishInterpreter()
+	case InterpreterCsh, InterpreterTcsh:
+		return p.renderCshInterpreter()
 	case InterpreterPowerShell, InterpreterPwsh:
 		return p.renderPowerShellInterpreter()
 	case InterpreterCmd:
@@ -45,6 +51,10 @@ func (p CommandPlan) StdinPayload() (string, bool) {
 			return p.command, true
 		}
 		return strings.TrimRight(prefix, " ") + "\n" + p.command, true
+	case InterpreterFish:
+		return p.fishStdinPayload(), true
+	case InterpreterCsh, InterpreterTcsh:
+		return p.cshStdinPayload(), true
 	case InterpreterPowerShell, InterpreterPwsh:
 		body := p.command
 		if len(p.argv) > 0 {
@@ -60,7 +70,7 @@ func (p CommandPlan) StdinPayload() (string, bool) {
 	}
 }
 
-// validateScriptStdin 在构造期校验脚本模式经 stdin 投递时涉及的 WorkDir/Env 前言与 PowerShell 位置参数均可安全引用。
+// validateScriptStdin 在构造期校验脚本模式经 stdin 投递时涉及的 WorkDir/Env 前言与参数均可安全引用。
 func (p CommandPlan) validateScriptStdin() error {
 	if p.kind != PlanKindScript {
 		return nil
@@ -69,6 +79,10 @@ func (p CommandPlan) validateScriptStdin() error {
 	case InterpreterSH, InterpreterBash, InterpreterZsh:
 		_, err := buildPOSIXPrefix(p.workDir, p.env)
 		return err
+	case InterpreterFish:
+		return p.validateFishScriptStdin()
+	case InterpreterCsh, InterpreterTcsh:
+		return p.validateCshScriptStdin()
 	case InterpreterPowerShell, InterpreterPwsh:
 		if _, err := buildPowerShellPrologue(p.workDir, p.env); err != nil {
 			return err
@@ -97,6 +111,10 @@ func (p CommandPlan) renderServerCommand() (string, error) {
 	switch dialect {
 	case DialectPOSIX:
 		return p.renderPOSIXBody()
+	case DialectFish:
+		return p.renderFishBody()
+	case DialectCsh:
+		return p.renderCshBody()
 	case DialectPowerShell:
 		return p.renderPowerShellBody()
 	case DialectCmd:
@@ -124,12 +142,13 @@ func (p CommandPlan) renderPOSIXBody() (string, error) {
 func (p CommandPlan) renderPOSIXInterpreter() (string, error) {
 	interp := p.profile.Interpreter().String()
 	loginFlag := pickIf(p.profile.LoginMode() == LoginModeLogin, " -l", "")
+	outerQuote := func(s string) (string, error) { return quoteForUnixDialect(p.profile.Dialect(), s) }
 	if p.kind == PlanKindScript {
 		base := interp + loginFlag + " -s"
 		if len(p.argv) == 0 {
 			return base, nil
 		}
-		quoted, err := joinQuoted(p.argv, QuotePOSIX)
+		quoted, err := joinQuoted(p.argv, outerQuote)
 		if err != nil {
 			return "", err
 		}
@@ -139,7 +158,7 @@ func (p CommandPlan) renderPOSIXInterpreter() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	quoted, err := QuotePOSIX(inner)
+	quoted, err := outerQuote(inner)
 	if err != nil {
 		return "", err
 	}

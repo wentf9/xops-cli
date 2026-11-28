@@ -11,7 +11,7 @@ import (
 )
 
 // ProbeShell 通过借用的 opener 执行规范化两阶段远端 Shell 探测，实现 ports.ShellProbePort：
-//   - 阶段 1 按序探测合法启动方言（posix / cmd / powershell），遇传输/取消/截断立即失败关闭；
+//   - 阶段 1 按序探测合法启动方言（posix / cmd / powershell / fish / csh），遇传输/取消/截断立即失败关闭；
 //   - 阶段 2 在阶段 1 确认的方言上枚举并校验可用解释器，产出一律经 execution.LaunchProfile 校验的不可变快照。
 func (p *Prober) ProbeShell(
 	ctx context.Context,

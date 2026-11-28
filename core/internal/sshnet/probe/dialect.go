@@ -10,17 +10,25 @@ import (
 )
 
 const (
-	// 阶段 1 合法方言探针：POSIX 使用 if/then 语法，防止 Unix PowerShell 7 误解析 printf 与 $() 命令替换。
+	// 阶段 1 合法方言探针：各探针使用目标方言专属互斥语法，杜绝跨壳误解析与语法误判。
 	stage1ProbePOSIX      = `if :; then printf '__XOPS_DIALECT_POSIX__:%s:%s\n' "$(uname -s 2>/dev/null || echo UNAME_FAIL)" "$SHELL"; fi`
 	stage1ProbeCmd        = `echo __XOPS_DIALECT_CMD__:%COMSPEC%`
 	stage1ProbePowerShell = `Write-Output ('__XOPS_DIALECT_POWERSHELL__:' + $PSVersionTable.PSVersion.ToString()); Write-Output ('__XOPS_PLATFORM__:' + [Environment]::OSVersion.Platform)`
+	stage1ProbeFish       = `if set -q FISH_VERSION; printf '__XOPS_DIALECT_FISH__:%s\n' "$FISH_VERSION"; printf '__XOPS_FISH_OS__:%s\n' (uname -s 2>/dev/null; or echo UNAME_FAIL); printf '__XOPS_FISH_SHELL__:%s\n' "$SHELL"; end`
+	stage1ProbeCsh        = "if ($?shell) echo \"__XOPS_DIALECT_CSH__:`uname -s || echo UNAME_FAIL`:$shell\""
 
-	// 阶段 2 解释器枚举探针：严格限定为 v2 领域层支持的 6 种具名解释器，并以显式结束帧收口防半包误判。
-	stage2EnumPOSIX      = `sh -c 'for i in bash sh zsh powershell pwsh cmd; do if command -v "$i" >/dev/null 2>&1; then printf "__XOPS_INTERP__:%s\n" "$i"; fi; done; printf "__XOPS_INTERP_END__\n"'`
-	stage2EnumCmd        = `cmd.exe /d /s /c "where bash.exe >nul 2>&1 && (echo __XOPS_INTERP__:bash) & where sh.exe >nul 2>&1 && (echo __XOPS_INTERP__:sh) & where zsh.exe >nul 2>&1 && (echo __XOPS_INTERP__:zsh) & where powershell.exe >nul 2>&1 && (echo __XOPS_INTERP__:powershell) & where pwsh.exe >nul 2>&1 && (echo __XOPS_INTERP__:pwsh) & (echo __XOPS_INTERP__:cmd) & (echo __XOPS_INTERP_END__) & exit /b 0"`
-	stage2EnumPowerShell = `& { $previous = $global:PSModuleAutoLoadingPreference; try { $global:PSModuleAutoLoadingPreference = 'None'; foreach ($i in @('bash','sh','zsh','powershell','pwsh','cmd')) { if (Get-Command $i -CommandType Application -ListImported -ErrorAction SilentlyContinue) { [Console]::WriteLine('__XOPS_INTERP__:' + $i) } }; [Console]::WriteLine('__XOPS_INTERP_END__') } finally { $global:PSModuleAutoLoadingPreference = $previous } }`
+	// 阶段 2 解释器枚举探针：严格限定为 v2 领域层支持的 9 种具名解释器，并以显式结束帧收口防半包误判。
+	stage2EnumPOSIX      = `sh -c 'for i in bash sh zsh fish csh tcsh powershell pwsh cmd; do if command -v "$i" >/dev/null 2>&1; then printf "__XOPS_INTERP__:%s\n" "$i"; fi; done; printf "__XOPS_INTERP_END__\n"'`
+	stage2EnumFish       = `for i in bash sh zsh fish csh tcsh powershell pwsh cmd; if command -q $i; printf '__XOPS_INTERP__:%s\n' $i; end; end; printf '__XOPS_INTERP_END__\n'`
+	stage2EnumCsh        = "foreach i (bash sh zsh fish csh tcsh powershell pwsh cmd)\nforeach d ($path:q)\nif (-x \"$d/$i\" && ! -d \"$d/$i\") then\necho \"__XOPS_INTERP__:$i\"\nbreak\nendif\nend\nend\necho \"__XOPS_INTERP_END__\""
+	stage2EnumCmd        = `cmd.exe /d /s /c "where bash.exe >nul 2>&1 && (echo __XOPS_INTERP__:bash) & where sh.exe >nul 2>&1 && (echo __XOPS_INTERP__:sh) & where zsh.exe >nul 2>&1 && (echo __XOPS_INTERP__:zsh) & where fish.exe >nul 2>&1 && (echo __XOPS_INTERP__:fish) & where csh.exe >nul 2>&1 && (echo __XOPS_INTERP__:csh) & where tcsh.exe >nul 2>&1 && (echo __XOPS_INTERP__:tcsh) & where powershell.exe >nul 2>&1 && (echo __XOPS_INTERP__:powershell) & where pwsh.exe >nul 2>&1 && (echo __XOPS_INTERP__:pwsh) & (echo __XOPS_INTERP__:cmd) & (echo __XOPS_INTERP_END__) & exit /b 0"`
+	stage2EnumPowerShell = `& { $previous = $global:PSModuleAutoLoadingPreference; try { $global:PSModuleAutoLoadingPreference = 'None'; foreach ($i in @('bash','sh','zsh','fish','csh','tcsh','powershell','pwsh','cmd')) { if (Get-Command $i -CommandType Application -ListImported -ErrorAction SilentlyContinue) { [Console]::WriteLine('__XOPS_INTERP__:' + $i) } }; [Console]::WriteLine('__XOPS_INTERP_END__') } finally { $global:PSModuleAutoLoadingPreference = $previous } }`
 
 	framePrefixPOSIX      = "__XOPS_DIALECT_POSIX__:"
+	framePrefixFish       = "__XOPS_DIALECT_FISH__:"
+	framePrefixFishOS     = "__XOPS_FISH_OS__:"
+	framePrefixFishShell  = "__XOPS_FISH_SHELL__:"
+	framePrefixCsh        = "__XOPS_DIALECT_CSH__:"
 	framePrefixCmd        = "__XOPS_DIALECT_CMD__:"
 	framePrefixPowerShell = "__XOPS_DIALECT_POWERSHELL__:"
 	framePrefixPlatform   = "__XOPS_PLATFORM__:"
@@ -44,16 +52,22 @@ func stage1ProbeSequence(preferWindows bool) []stage1ProbeSpec {
 	posix := stage1ProbeSpec{dialect: execution.DialectPOSIX, command: stage1ProbePOSIX}
 	cmd := stage1ProbeSpec{dialect: execution.DialectCmd, command: stage1ProbeCmd}
 	ps := stage1ProbeSpec{dialect: execution.DialectPowerShell, command: stage1ProbePowerShell}
+	fish := stage1ProbeSpec{dialect: execution.DialectFish, command: stage1ProbeFish}
+	csh := stage1ProbeSpec{dialect: execution.DialectCsh, command: stage1ProbeCsh}
 	if preferWindows {
-		return []stage1ProbeSpec{cmd, ps, posix}
+		return []stage1ProbeSpec{cmd, ps, posix, fish, csh}
 	}
-	return []stage1ProbeSpec{posix, cmd, ps}
+	return []stage1ProbeSpec{posix, cmd, ps, fish, csh}
 }
 
 func stage2EnumCommand(dialect execution.LaunchDialect) (string, error) {
 	switch dialect {
 	case execution.DialectPOSIX:
 		return stage2EnumPOSIX, nil
+	case execution.DialectFish:
+		return stage2EnumFish, nil
+	case execution.DialectCsh:
+		return stage2EnumCsh, nil
 	case execution.DialectCmd:
 		return stage2EnumCmd, nil
 	case execution.DialectPowerShell:
@@ -84,7 +98,11 @@ func extractSingleFrame(output, prefix string) (string, bool) {
 func parseStage1Output(dialect execution.LaunchDialect, output string) (stage1Hit, bool) {
 	switch dialect {
 	case execution.DialectPOSIX:
-		return parsePOSIXStage1(output)
+		return parseUnixColonStage1(output, framePrefixPOSIX, execution.DialectPOSIX, "posix")
+	case execution.DialectFish:
+		return parseFishStage1(output)
+	case execution.DialectCsh:
+		return parseUnixColonStage1(output, framePrefixCsh, execution.DialectCsh, "csh")
 	case execution.DialectCmd:
 		return parseCmdStage1(output)
 	case execution.DialectPowerShell:
@@ -94,8 +112,8 @@ func parseStage1Output(dialect execution.LaunchDialect, output string) (stage1Hi
 	}
 }
 
-func parsePOSIXStage1(output string) (stage1Hit, bool) {
-	frame, ok := extractSingleFrame(output, framePrefixPOSIX)
+func parseUnixColonStage1(output, prefix string, dialect execution.LaunchDialect, bannerPrefix string) (stage1Hit, bool) {
+	frame, ok := extractSingleFrame(output, prefix)
 	if !ok {
 		return stage1Hit{}, false
 	}
@@ -103,15 +121,33 @@ func parsePOSIXStage1(output string) (stage1Hit, bool) {
 	if !hasColon || rawOS == "" || (shellPath != "" && !strings.HasPrefix(shellPath, "/")) {
 		return stage1Hit{}, false
 	}
-	banner := "posix"
+	banner := bannerPrefix
 	if shellPath != "" {
-		banner = "posix:" + shellPath
+		banner = bannerPrefix + ":" + shellPath
 	}
 	return stage1Hit{
-		dialect:   execution.DialectPOSIX,
+		dialect:   dialect,
 		osFamily:  normalizeOSFamily(rawOS),
 		shellPath: shellPath,
 		rawBanner: banner,
+	}, true
+}
+
+func parseFishStage1(output string) (stage1Hit, bool) {
+	ver, verOK := extractSingleFrame(output, framePrefixFish)
+	rawOS, osOK := extractSingleFrame(output, framePrefixFishOS)
+	shellPath, shellOK := extractSingleFrame(output, framePrefixFishShell)
+	if !verOK || !isValidDottedVersion(ver) || !osOK || rawOS == "" || !shellOK {
+		return stage1Hit{}, false
+	}
+	if shellPath != "" && !strings.HasPrefix(shellPath, "/") {
+		return stage1Hit{}, false
+	}
+	return stage1Hit{
+		dialect:   execution.DialectFish,
+		osFamily:  normalizeOSFamily(rawOS),
+		shellPath: shellPath,
+		rawBanner: "fish:" + ver,
 	}, true
 }
 
@@ -243,8 +279,8 @@ func parseAllowedProbeInterpreter(raw string) (execution.Interpreter, error) {
 
 func selectRecommendedInterpreter(hit stage1Hit, available []execution.Interpreter) (execution.Interpreter, bool) {
 	switch hit.dialect {
-	case execution.DialectPOSIX:
-		return selectPOSIXInterpreter(hit.shellPath, available)
+	case execution.DialectPOSIX, execution.DialectFish, execution.DialectCsh:
+		return selectUnixInterpreter(hit, available)
 	case execution.DialectCmd:
 		return firstAvailableInterpreter(available, execution.InterpreterCmd, execution.InterpreterPowerShell, execution.InterpreterPwsh)
 	case execution.DialectPowerShell:
@@ -257,17 +293,39 @@ func selectRecommendedInterpreter(hit stage1Hit, available []execution.Interpret
 	}
 }
 
-func selectPOSIXInterpreter(remoteShellPath string, available []execution.Interpreter) (execution.Interpreter, bool) {
-	if pref, ok := allowlistedPOSIXShellBase(remoteShellPath); ok && slices.Contains(available, pref) {
+func selectUnixInterpreter(hit stage1Hit, available []execution.Interpreter) (execution.Interpreter, bool) {
+	if pref, ok := preferredUnixInterpreter(hit.dialect, hit.shellPath); ok && slices.Contains(available, pref) {
 		return pref, true
 	}
-	return firstAvailableInterpreter(available, execution.InterpreterBash, execution.InterpreterSH, execution.InterpreterZsh)
+	return firstAvailableInterpreter(
+		available,
+		execution.InterpreterBash,
+		execution.InterpreterSH,
+		execution.InterpreterZsh,
+		execution.InterpreterFish,
+		execution.InterpreterTcsh,
+		execution.InterpreterCsh,
+	)
 }
 
-func allowlistedPOSIXShellBase(remoteShellPath string) (execution.Interpreter, bool) {
-	if remoteShellPath == "" {
-		return execution.InterpreterInvalid, false
+// preferredUnixInterpreter 仅将远端报告的 Shell 路径映射到白名单解释器标识，绝不拼接远端元数据。
+// 当阶段 1 确认外层实际运行 Fish 时优先采用 fish，避免继承自父进程的过时 $SHELL 误导推荐。
+func preferredUnixInterpreter(dialect execution.LaunchDialect, remoteShellPath string) (execution.Interpreter, bool) {
+	if dialect == execution.DialectFish {
+		return execution.InterpreterFish, true
 	}
+	if remoteShellPath != "" {
+		if interp, ok := allowlistedUnixShellBase(remoteShellPath); ok {
+			return interp, true
+		}
+	}
+	if dialect == execution.DialectCsh {
+		return execution.InterpreterCsh, true
+	}
+	return execution.InterpreterInvalid, false
+}
+
+func allowlistedUnixShellBase(remoteShellPath string) (execution.Interpreter, bool) {
 	switch path.Base(remoteShellPath) {
 	case "bash":
 		return execution.InterpreterBash, true
@@ -275,6 +333,12 @@ func allowlistedPOSIXShellBase(remoteShellPath string) (execution.Interpreter, b
 		return execution.InterpreterSH, true
 	case "zsh":
 		return execution.InterpreterZsh, true
+	case "fish":
+		return execution.InterpreterFish, true
+	case "csh":
+		return execution.InterpreterCsh, true
+	case "tcsh":
+		return execution.InterpreterTcsh, true
 	default:
 		return execution.InterpreterInvalid, false
 	}

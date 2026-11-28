@@ -2,7 +2,8 @@
 //
 // 本包恪守 100% 纯数学与零副作用铁律（零 os、零 net、零 context、零 sync/sync/atomic、零反射）：
 //   - LaunchProfile / LaunchDialect / Interpreter / LoginMode：显式区分服务端直通（server）与
-//     受控解释器（sh/bash/zsh/powershell/pwsh/cmd），以及登录模式与 POSIX Bourne 强校验（INV-E4）；
+//     受控解释器（sh/bash/zsh/fish/csh/tcsh/powershell/pwsh/cmd）、外层启动方言
+//     （posix/fish/csh/powershell/cmd/raw），以及登录模式与 POSIX Bourne 强校验（INV-E4）；
 //   - CommandPlan：不可变命令/脚本执行计划，承载工作目录（pathalg.RemotePath）、环境变量校验、
 //     algebraic.Duration 超时、输出上限、零反射 //xops:canonicalhash 规范摘要、多方言无 OS 引用渲染与脱敏摘要；
 //   - ExecutionOutcome 与 ExitStatus：封闭代数和类型（RFC §3.6），严格保证仅有效 *OutcomeNotStarted

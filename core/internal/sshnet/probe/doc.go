@@ -2,10 +2,11 @@
 //
 // 核心安全与协议不变量：
 //   - 本包不进入明文机密白名单，全包零行内 nolint 豁免、0 裸 go 语句与 0 path/filepath 导入；
-//   - 阶段 1 探测远端外层合法启动方言（posix / cmd / powershell）与规范 OS 族；
-//   - 阶段 2 在已确认的合法启动方言上枚举并校验可用解释器集合（bash / sh / zsh / powershell / pwsh / cmd），
+//   - 阶段 1 探测远端外层合法启动方言（posix / cmd / powershell / fish / csh）与规范 OS 族；
+//   - 阶段 2 在已确认的合法启动方言上枚举并校验可用解释器集合
+//     （bash / sh / zsh / fish / csh / tcsh / powershell / pwsh / cmd），
 //     产出经 execution.LaunchProfile 兼容性矩阵验证的不可变 ports.ShellProbeResult；
-//   - 严格失败关闭（Fail-Closed）：未知/不支持的外层 Shell（如 fish/csh/受限菜单）、输出截断、
+//   - 严格失败关闭（Fail-Closed）：未知/不支持的外层 Shell（如受限设备 CLI 或交互菜单）、输出截断、
 //     重复或畸形帧、缺失结束帧、传输错误或上下文取消均立即返回错误，绝不盲猜回退。
 package probe
 

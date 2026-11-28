@@ -24,14 +24,20 @@ const (
 	DialectPowerShell                      // Windows/跨平台 PowerShell 启动方言
 	DialectCmd                             // Windows cmd.exe 启动方言
 	DialectRaw                             // 原始直通方言（不执行任何外层壳引用或包装）
+	DialectFish                            // Fish 启动方言（fish）
+	DialectCsh                             // C-shell 启动方言（csh/tcsh）
 )
 
-// ParseLaunchDialect 严格解析规范小写启动方言名称（"posix"、"powershell"、"cmd"、"raw"）。
+// ParseLaunchDialect 严格解析规范小写启动方言名称（"posix"、"fish"、"csh"、"powershell"、"cmd"、"raw"）。
 func ParseLaunchDialect(raw string) (LaunchDialect, error) {
 	if !hasForbiddenStrictText(raw) {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "posix":
 			return DialectPOSIX, nil
+		case "fish":
+			return DialectFish, nil
+		case "csh":
+			return DialectCsh, nil
 		case "powershell":
 			return DialectPowerShell, nil
 		case "cmd":
@@ -44,14 +50,19 @@ func ParseLaunchDialect(raw string) (LaunchDialect, error) {
 }
 
 // IsValid 报告 d 是否为已明确声明的合法启动方言（不含零值 DialectUnknown）。
-func (d LaunchDialect) IsValid() bool { return d >= DialectPOSIX && d <= DialectRaw }
+func (d LaunchDialect) IsValid() bool { return d >= DialectPOSIX && d <= DialectCsh }
 
 // IsZero 报告 d 是否处于未知零值状态。
 func (d LaunchDialect) IsZero() bool { return d == DialectUnknown }
 
+// IsUnixShell 报告 d 是否属于 Unix 类外层壳方言（posix/fish/csh）；注意这不等价于 INV-E4 的 POSIX Bourne。
+func (d LaunchDialect) IsUnixShell() bool {
+	return d == DialectPOSIX || d == DialectFish || d == DialectCsh
+}
+
 // String 返回启动方言的规范小写文本；零值返回 "unknown"。
 func (d LaunchDialect) String() string {
-	return enumName(uint8(d), "unknown", "unknown", "posix", "powershell", "cmd", "raw")
+	return enumName(uint8(d), "unknown", "unknown", "posix", "powershell", "cmd", "raw", "fish", "csh")
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对零值/非法值失败关闭。
@@ -82,9 +93,12 @@ const (
 	InterpreterPowerShell                    // Windows powershell.exe
 	InterpreterPwsh                          // 跨平台 PowerShell Core (pwsh)
 	InterpreterCmd                           // Windows cmd.exe
+	InterpreterFish                          // Fish 解释器
+	InterpreterCsh                           // C-shell (csh) 解释器
+	InterpreterTcsh                          // TENEX C-shell (tcsh) 解释器
 )
 
-// ParseInterpreter 严格解析规范解释器标识（server/sh/bash/zsh/powershell/pwsh/cmd）。
+// ParseInterpreter 严格解析规范解释器标识（server/sh/bash/zsh/fish/csh/tcsh/powershell/pwsh/cmd）。
 func ParseInterpreter(raw string) (Interpreter, error) {
 	if !hasForbiddenStrictText(raw) {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -96,6 +110,12 @@ func ParseInterpreter(raw string) (Interpreter, error) {
 			return InterpreterBash, nil
 		case "zsh":
 			return InterpreterZsh, nil
+		case "fish":
+			return InterpreterFish, nil
+		case "csh":
+			return InterpreterCsh, nil
+		case "tcsh":
+			return InterpreterTcsh, nil
 		case "powershell":
 			return InterpreterPowerShell, nil
 		case "pwsh":
@@ -108,14 +128,24 @@ func ParseInterpreter(raw string) (Interpreter, error) {
 }
 
 // IsValid 报告 i 是否为受支持的合法解释器。
-func (i Interpreter) IsValid() bool { return i >= InterpreterServer && i <= InterpreterCmd }
+func (i Interpreter) IsValid() bool { return i >= InterpreterServer && i <= InterpreterTcsh }
 
 // IsZero 报告 i 是否为无效零值。
 func (i Interpreter) IsZero() bool { return i == InterpreterInvalid }
 
-// IsPOSIXShell 报告解释器本身是否属于 POSIX Bourne 族（sh/bash/zsh）。
+// IsPOSIXShell 报告解释器本身是否属于 POSIX Bourne 族（仅 sh/bash/zsh，严格排除 fish/csh/tcsh 以守 INV-E4）。
 func (i Interpreter) IsPOSIXShell() bool {
 	return i == InterpreterSH || i == InterpreterBash || i == InterpreterZsh
+}
+
+// IsCshFamily 报告解释器是否属于 C-shell 族（csh 或 tcsh）。
+func (i Interpreter) IsCshFamily() bool {
+	return i == InterpreterCsh || i == InterpreterTcsh
+}
+
+// IsUnixShell 报告解释器是否属于 Unix Shell 族（sh/bash/zsh/fish/csh/tcsh）。
+func (i Interpreter) IsUnixShell() bool {
+	return i.IsPOSIXShell() || i == InterpreterFish || i.IsCshFamily()
 }
 
 // IsPowerShell 报告解释器是否为 powershell 或 pwsh。
@@ -125,7 +155,7 @@ func (i Interpreter) IsPowerShell() bool {
 
 // String 返回解释器规范小写标识；非法值返回 "invalid"。
 func (i Interpreter) String() string {
-	return enumName(uint8(i), "invalid", "invalid", "server", "sh", "bash", "zsh", "powershell", "pwsh", "cmd")
+	return enumName(uint8(i), "invalid", "invalid", "server", "sh", "bash", "zsh", "powershell", "pwsh", "cmd", "fish", "csh", "tcsh")
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对非法值失败关闭。
@@ -262,8 +292,8 @@ func validateProfileCombination(dialect LaunchDialect, hasDialect bool, interp I
 			return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionLoginUnsupported, domi18n.Str("interpreter", interp.String()), domi18n.Str("mode", login.String()))
 		}
 		return nil
-	case InterpreterSH, InterpreterBash, InterpreterZsh:
-		return validatePOSIXProfile(dialect, hasDialect, interp, login)
+	case InterpreterSH, InterpreterBash, InterpreterZsh, InterpreterFish, InterpreterCsh, InterpreterTcsh:
+		return validateUnixShellProfile(dialect, hasDialect, interp, login)
 	case InterpreterPowerShell, InterpreterPwsh:
 		return validatePowerShellProfile(dialect, hasDialect, interp, login)
 	case InterpreterCmd:
@@ -273,11 +303,11 @@ func validateProfileCombination(dialect LaunchDialect, hasDialect bool, interp I
 	}
 }
 
-func validatePOSIXProfile(dialect LaunchDialect, hasDialect bool, interp Interpreter, login LoginMode) error {
-	if !hasDialect || dialect != DialectPOSIX {
+func validateUnixShellProfile(dialect LaunchDialect, hasDialect bool, interp Interpreter, login LoginMode) error {
+	if !hasDialect || !dialect.IsUnixShell() {
 		return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionProfileMismatch, domi18n.Str("dialect", dialect.String()), domi18n.Str("interpreter", interp.String()))
 	}
-	if interp == InterpreterSH && login == LoginModeLogin {
+	if login == LoginModeLogin && (interp == InterpreterSH || interp.IsCshFamily()) {
 		return domi18n.EF(ErrUnsupportedExecutionCombination, domi18n.KeyExecutionLoginUnsupported, domi18n.Str("interpreter", interp.String()), domi18n.Str("mode", login.String()))
 	}
 	return nil
@@ -337,8 +367,9 @@ func (p LaunchProfile) LoginMode() LoginMode {
 	return pickIf(p.IsValid(), p.login, LoginModeUnset)
 }
 
-// IsPOSIXBourne 报告当前启动配置是否满足 INV-E4 的 POSIX Bourne 解释器要求
-// （即 server+DialectPOSIX，或已知 POSIX 方言下的 sh/bash/zsh）。
+// IsPOSIXBourne 报告当前启动配置是否满足 INV-E4 的 POSIX Bourne 解释器要求：
+// 严格仅当 Dialect == DialectPOSIX 且解释器为 server 或 sh/bash/zsh 时返回 true；
+// fish/csh/tcsh（无论作外层方言抑或解释器）恒返回 false。
 func (p LaunchProfile) IsPOSIXBourne() bool {
 	if !p.IsValid() {
 		return false
