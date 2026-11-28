@@ -20,6 +20,8 @@ func TestNoImplicit(t *testing.T) {
 		"github.com/wentf9/xops-cli/core/internal/sshnet/priv",
 		"github.com/wentf9/xops-cli/core/internal/sim",
 		"github.com/wentf9/xops-cli/core/osfs",
+		"github.com/wentf9/xops-cli/core/osfs/internal/winpipe",
+		"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil",
 		"github.com/wentf9/xops-cli/core/events",
 		"github.com/wentf9/xops-cli/core/internal/mcpruntime",
 		"github.com/wentf9/xops-cli/internal/i18n",

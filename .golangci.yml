@@ -71,13 +71,106 @@ linters:
         migrate-isolation:
           files:
             - "$all"
+            - "!**/internal/migrate/*.go"
             - "!**/internal/migrate/**/*.go"
+            - "!**/cmd/xops-migrate/*.go"
             - "!**/cmd/xops-migrate/**/*.go"
           deny:
             - pkg: "github.com/wentf9/xops-cli/internal/migrate"
               desc: "non-migration packages must not depend on internal/migrate/**"
             - pkg: "github.com/wentf9/xops-cli/cmd/xops-migrate"
               desc: "non-migration packages must not depend on cmd/xops-migrate/**"
+        migrate-decoupling:
+          files:
+            - "**/internal/migrate/*.go"
+            - "**/internal/migrate/**/*.go"
+            - "**/cmd/xops-migrate/*.go"
+            - "**/cmd/xops-migrate/**/*.go"
+          deny:
+            - pkg: "github.com/wentf9/xops-cli/core/engine"
+              desc: "migration packages must not depend on core/engine"
+            - pkg: "github.com/wentf9/xops-cli/core/events"
+              desc: "migration packages must not depend on core/events"
+            - pkg: "github.com/wentf9/xops-cli/core/internal"
+              desc: "migration packages must not depend on core/internal/**"
+            - pkg: "github.com/wentf9/xops-cli/core/ports/tck"
+              desc: "migration packages must not depend on core/ports/tck"
+            - pkg: "github.com/wentf9/xops-cli/internal/entry"
+              desc: "migration packages must not depend on internal/entry/**"
+            - pkg: "github.com/wentf9/xops-cli/cmd/xops"
+              desc: "migration packages must not depend on cmd/xops"
+            - pkg: "github.com/wentf9/xops-cli/tools"
+              desc: "migration packages must not depend on tools/**"
+            - pkg: "github.com/ebitengine/purego"
+              desc: "migration packages must not depend directly on purego"
+            - pkg: "github.com/godbus/dbus/v5"
+              desc: "migration packages must not depend directly on godbus/dbus"
+            - pkg: "golang.org/x/sys"
+              desc: "migration packages must not depend directly on golang.org/x/sys/**"
+            - pkg: "charm.land/bubbletea/v2"
+              desc: "migration packages must not depend on bubbletea"
+            - pkg: "charm.land/lipgloss/v2"
+              desc: "migration packages must not depend on lipgloss"
+            - pkg: "golang.org/x/crypto/scrypt"
+              desc: "migration packages must not depend on scrypt"
+        migrate-sublayer-decoupling:
+          files:
+            - "**/internal/migrate/*.go"
+            - "**/internal/migrate/**/*.go"
+          deny:
+            - pkg: "github.com/wentf9/xops-cli/cmd/xops-migrate"
+              desc: "internal/migrate/** must not depend on cmd/xops-migrate"
+        migrate-legacyvault-decoupling:
+          files:
+            - "**/internal/migrate/legacyvault/*.go"
+            - "**/internal/migrate/legacyvault/**/*.go"
+          deny:
+            - pkg: "github.com/wentf9/xops-cli/internal/migrate/legacyschema"
+              desc: "internal/migrate/legacyvault must not depend on sibling migrate packages"
+            - pkg: "github.com/wentf9/xops-cli/internal/migrate/transform"
+              desc: "internal/migrate/legacyvault must not depend on sibling migrate packages"
+            - pkg: "github.com/wentf9/xops-cli/internal/migrate/apply"
+              desc: "internal/migrate/legacyvault must not depend on sibling migrate packages"
+            - pkg: "github.com/wentf9/xops-cli/internal/migrate/wizard"
+              desc: "internal/migrate/legacyvault must not depend on sibling migrate packages"
+            - pkg: "go.yaml.in/yaml/v3"
+              desc: "internal/migrate/legacyvault must not depend on yaml/v3"
+        osfs-internal-decoupling:
+          files:
+            - "**/core/osfs/internal/*.go"
+            - "**/core/osfs/internal/**/*.go"
+            - "!**/core/osfs/internal/winpipe/*.go"
+            - "!**/core/osfs/internal/winpipe/**/*.go"
+          deny:
+            - pkg: "os"
+              desc: "core/osfs/internal/** pure helpers must not depend on os"
+            - pkg: "net"
+              desc: "core/osfs/internal/** pure helpers must not depend on net"
+            - pkg: "syscall"
+              desc: "core/osfs/internal/** pure helpers must not depend on syscall"
+            - pkg: "unsafe"
+              desc: "core/osfs/internal/** pure helpers must not depend on unsafe"
+            - pkg: "path/filepath"
+              desc: "core/osfs/internal/** pure helpers must not depend on path/filepath"
+            - pkg: "golang.org/x/sys"
+              desc: "core/osfs/internal/** pure helpers must not depend on golang.org/x/sys/**"
+            - pkg: "github.com/wentf9/xops-cli/core/osfs/internal/winpipe"
+              desc: "core/osfs/internal/** pure helpers must not depend on core/osfs/internal/winpipe"
+        osfs-winpipe-decoupling:
+          files:
+            - "**/core/osfs/internal/winpipe/*.go"
+            - "**/core/osfs/internal/winpipe/**/*.go"
+          deny:
+            - pkg: "golang.org/x/sys/unix"
+              desc: "core/osfs/internal/winpipe must not depend on golang.org/x/sys/unix"
+            - pkg: "syscall"
+              desc: "core/osfs/internal/winpipe must not depend on syscall"
+            - pkg: "unsafe"
+              desc: "core/osfs/internal/winpipe must not depend on unsafe"
+            - pkg: "path/filepath"
+              desc: "core/osfs/internal/winpipe must not depend on path/filepath"
+            - pkg: "github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+              desc: "core/osfs/internal/winpipe must not depend on core/osfs/internal/osfsutil"
   exclusions:
     rules:
       - path: "_test\\.go"

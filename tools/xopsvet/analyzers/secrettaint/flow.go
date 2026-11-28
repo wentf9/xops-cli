@@ -146,20 +146,22 @@ func (ts *taintScope) propagateCall(call *ssa.Call) bool {
 		return false
 	}
 	if isAppendToDstFunc(rc.FuncObj) {
-		changed := ts.markTransformReturn(call, rc.FuncObj, inSc)
+		changed := ts.markTransformReturn(call, rc, inSc)
 		if len(rc.UserArgs) > 0 && !vetssa.IsNilConst(rc.UserArgs[0]) {
 			changed = vetssa.MarkRootsBackward(rc.UserArgs[0], inSc, ts.tainted, ts.outerShared) || changed
 		}
 		return changed
 	}
-	if isTaintPreservingTransform(rc.FuncObj) || isFmtSprintFunc(rc.FuncObj) || vetssa.IsStdlibSyncIter(rc.FuncObj) {
-		return ts.markTransformReturn(call, rc.FuncObj, inSc)
+	// 对不安全的高阶 KDF 纵深保底：即便 isSafeHashCallbackKDF(rc) 为假（调用点将触发报错），
+	// 仍通过 markTransformReturn 将槽 0 与槽 1 全量染毒，防止下游外泄或错误返回逃逸。
+	if isTaintPreservingTransform(rc) || isHashCallbackKDFSymbol(rc.FuncObj) || isFmtSprintFunc(rc.FuncObj) || vetssa.IsStdlibSyncIter(rc.FuncObj) {
+		return ts.markTransformReturn(call, rc, inSc)
 	}
 	return false
 }
 
-func (ts *taintScope) markTransformReturn(call *ssa.Call, fn *types.Func, sc vetssa.ScopeRange) bool {
-	if taintsOnlyFirstResult(fn) {
+func (ts *taintScope) markTransformReturn(call *ssa.Call, rc vetssa.ResolvedCall, sc vetssa.ScopeRange) bool {
+	if taintsOnlyFirstResult(rc) {
 		return ts.markCallReturns(call, 1, sc)
 	}
 	return vetssa.MarkValueScope(ts.tainted, call, sc)
@@ -271,7 +273,7 @@ func (ts *taintScope) allTaintedArgsCoveredBySecretUse(rc vetssa.ResolvedCall) b
 
 func isHandledNonHelperCall(rc vetssa.ResolvedCall) bool {
 	return rc.Kind == vetssa.CallBuiltin || isAppendToDstFunc(rc.FuncObj) || isFmtSprintFunc(rc.FuncObj) ||
-		isSafePredicate(rc.FuncObj) || isTaintPreservingTransform(rc.FuncObj) || isIOCopyFunc(rc.FuncObj)
+		isSafePredicate(rc.FuncObj) || isTaintPreservingTransform(rc) || isIOCopyFunc(rc.FuncObj)
 }
 
 func (ts *taintScope) markCallReturns(callInst ssa.CallInstruction, retMask uint64, sc vetssa.ScopeRange) bool {

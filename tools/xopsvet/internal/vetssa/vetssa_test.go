@@ -10,6 +10,7 @@ import (
 
 	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetssa"
 	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetutil"
+	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
@@ -82,17 +83,23 @@ func TestAuditTrackerTopLevelAndDepthExceeded(t *testing.T) {
 
 func buildTestSSAPkg(t *testing.T, src string) *ssa.Package {
 	t.Helper()
+	pkg, _ := buildTestSSAPkgWithPass(t, "sample.go", src)
+	return pkg
+}
+
+func buildTestSSAPkgWithPass(t *testing.T, filename, src string) (*ssa.Package, *analysis.Pass) {
+	t.Helper()
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "sample.go", src, 0)
+	file, err := parser.ParseFile(fset, filename, src, 0)
 	if err != nil {
-		t.Fatalf("parse sample failed: %v", err)
+		t.Fatalf("parse %s failed: %v", filename, err)
 	}
 	conf := types.Config{Importer: importer.Default()}
 	pkg, _, err := ssautil.BuildPackage(&conf, fset, types.NewPackage("example.com/sample", "sample"), []*ast.File{file}, ssa.SanityCheckFunctions)
 	if err != nil {
 		t.Fatalf("build ssa failed: %v", err)
 	}
-	return pkg
+	return pkg, &analysis.Pass{Fset: fset, Files: []*ast.File{file}}
 }
 
 func findInnermostIndexAddrSlice(fn *ssa.Function) ssa.Value {
@@ -527,7 +534,7 @@ func badMiddleClosurePW() (string, error) {
 	return "", nil
 }
 `
-	ssaPkg := buildTestSSAPkg(t, src)
+	ssaPkg, prodPass := buildTestSSAPkgWithPass(t, "auth.go", src)
 	dialInfo := vetutil.ClassifyPackage(vetssa.DialPkgPath)
 	for _, tc := range []struct {
 		name   string
@@ -545,9 +552,50 @@ func badMiddleClosurePW() (string, error) {
 		if st == nil {
 			t.Fatalf("%s: missing string store", tc.name)
 		}
-		roots, _, ok := vetssa.IsDialPasswordStore(nil, dialInfo, fn, st)
+		roots, _, ok := vetssa.IsDialPasswordStore(prodPass, dialInfo, fn, st)
 		if ok != tc.wantOK || (tc.wantOK && len(roots) != 1) {
 			t.Errorf("%s: IsDialPasswordStore=(roots=%d, ok=%v), want ok=%v", tc.name, len(roots), ok, tc.wantOK)
 		}
+	}
+}
+
+func TestIsDialProdFailClosed(t *testing.T) {
+	const src = `package sample
+
+func okFunc() string {
+	s := "x"
+	return s
+}
+`
+	prodPkg, prodPass := buildTestSSAPkgWithPass(t, "dial.go", src)
+	testPkg, testPass := buildTestSSAPkgWithPass(t, "dial_test.go", src)
+	prodFn := prodPkg.Func("okFunc")
+	testFn := testPkg.Func("okFunc")
+	dialInfo := vetutil.ClassifyPackage(vetssa.DialPkgPath)
+	dialExtTestInfo := vetutil.ClassifyPackage(vetssa.DialPkgPath + "_test")
+	otherInfo := vetutil.ClassifyPackage(vetutil.ModulePrefix + "/core/osfs")
+
+	tests := []struct {
+		name string
+		pass *analysis.Pass
+		info vetutil.PkgInfo
+		fn   *ssa.Function
+		want bool
+	}{
+		{name: "valid_prod_dial_file", pass: prodPass, info: dialInfo, fn: prodFn, want: true},
+		{name: "nil_pass_fail_closed", pass: nil, info: dialInfo, fn: prodFn, want: false},
+		{name: "nil_fset_fail_closed", pass: &analysis.Pass{}, info: dialInfo, fn: prodFn, want: false},
+		{name: "empty_fset_unmapped_pos_fail_closed", pass: &analysis.Pass{Fset: token.NewFileSet()}, info: dialInfo, fn: prodFn, want: false},
+		{name: "invalid_nopos_fail_closed", pass: &analysis.Pass{Fset: token.NewFileSet()}, info: dialInfo, fn: nil, want: false},
+		{name: "whitebox_test_file_denied", pass: testPass, info: dialInfo, fn: testFn, want: false},
+		{name: "external_test_pkg_denied", pass: prodPass, info: dialExtTestInfo, fn: prodFn, want: false},
+		{name: "non_dial_pkg_denied", pass: prodPass, info: otherInfo, fn: prodFn, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := vetssa.IsDialProd(tc.pass, tc.info, tc.fn, nil); got != tc.want {
+				t.Fatalf("IsDialProd(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
 	}
 }

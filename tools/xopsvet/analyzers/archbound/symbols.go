@@ -19,7 +19,7 @@ func checkSymbolBoundaries(pass *analysis.Pass, pkgInfo vetutil.PkgInfo) {
 		checkDomainTimeSymbols(pass, "core/domain/**")
 	case vetutil.LayerInternalI18n:
 		checkDomainTimeSymbols(pass, "internal/i18n")
-	case vetutil.LayerCoreOSFS:
+	case vetutil.LayerCoreOSFS, vetutil.LayerCoreOSFSWinPipe:
 		checkOSFSNetSymbols(pass)
 	case vetutil.LayerCoreMCPRuntime:
 		checkMCPOperatorReadFS(pass)

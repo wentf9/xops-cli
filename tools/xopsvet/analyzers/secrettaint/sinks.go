@@ -94,8 +94,22 @@ func isSafePredicate(fn *types.Func) bool {
 	}
 }
 
-// isTaintPreservingTransform 放行无用户回调的局部变换、UTF-16 转换及 KDF/PEM 派生函数（ST-4 / ST-9 / ST-12）。
-func isTaintPreservingTransform(fn *types.Func) bool {
+// isHashCallbackKDFSymbol 识别接收高阶哈希构造器回调（h func() H）的标准库 KDF 函数。
+func isHashCallbackKDFSymbol(fn *types.Func) bool {
+	return vetutil.IsPkgSymbol(fn, "crypto/hkdf", "Extract", "Expand", "Key") ||
+		vetutil.IsPkgSymbol(fn, "crypto/pbkdf2", "Key")
+}
+
+// isSafeHashCallbackKDF 强制高阶 KDF 必须为直接静态包函数调用，且首参哈希构造器 h
+// 唯一静态溯源至标准库 SHA-256 / SHA-512 构造器（严禁 SHA-1、自定义类型、闭包、形参及混合 Phi）。
+func isSafeHashCallbackKDF(rc vetssa.ResolvedCall) bool {
+	return rc.Kind == vetssa.CallStaticPkg && isHashCallbackKDFSymbol(rc.FuncObj) &&
+		len(rc.UserArgs) >= 1 && tracesOnlyToStdlibHashFuncVal(rc.UserArgs[0], false)
+}
+
+// isTaintPreservingTransform 放行无用户回调的局部变换、UTF-16 转换及经闭合校验的 KDF/PEM 派生函数（ST-4 / ST-9 / ST-12）。
+func isTaintPreservingTransform(rc vetssa.ResolvedCall) bool {
+	fn := rc.FuncObj
 	if fn == nil || strings.HasSuffix(fn.Name(), "Func") || strings.HasSuffix(fn.Name(), "FuncSeq") {
 		return false
 	}
@@ -125,9 +139,8 @@ func isTaintPreservingTransform(fn *types.Func) bool {
 			vetutil.IsPkgSymbol(fn, "crypto/x509", "DecryptPEMBlock") ||
 			vetutil.IsPkgSymbol(fn, sshCryptoPkgPath, "ParseRawPrivateKey", "ParseRawPrivateKeyWithPassphrase") ||
 			vetutil.IsPkgSymbol(fn, "golang.org/x/crypto/argon2", "IDKey", "Key") ||
-			vetutil.IsPkgSymbol(fn, "crypto/pbkdf2", "Key") ||
 			vetutil.IsPkgSymbol(fn, "golang.org/x/crypto/scrypt", "Key") ||
-			vetutil.IsPkgSymbol(fn, "crypto/hkdf", "Extract", "Expand", "Key")
+			isSafeHashCallbackKDF(rc)
 	}
 }
 
@@ -147,16 +160,16 @@ func isAppendToDstFunc(fn *types.Func) bool {
 	}
 }
 
-// taintsOnlyFirstResult 识别仅在槽 0 返回明文或派生密钥且槽 1 error 绝不含明文字节的解码/解析与 KDF 函数
+// taintsOnlyFirstResult 识别仅在槽 0 返回明文或派生密钥且槽 1 error 绝不含明文字节的解码/解析与闭合 KDF 函数
 // （base32/base64 的 CorruptInputError 仅含字节偏移，ssh.ParseRawPrivateKey* 仅返回结构/口令错误，
-// crypto/hkdf.{Extract,Expand,Key}、crypto/pbkdf2.Key 与 scrypt.Key 仅在参数/长度非法时返回静态结构错误；
-// hex.InvalidByteError 与 strconv.NumError 仍保持全槽位染毒）。
-func taintsOnlyFirstResult(fn *types.Func) bool {
+// 闭合校验通过的 crypto/hkdf.* / crypto/pbkdf2.Key 与 scrypt.Key 仅在参数/长度非法时返回静态结构错误；
+// 未闭合的高阶 KDF、hex.InvalidByteError 与 strconv.NumError 仍保持全槽位染毒）。
+func taintsOnlyFirstResult(rc vetssa.ResolvedCall) bool {
+	fn := rc.FuncObj
 	return vetutil.IsPkgSymbol(fn, "encoding/base32", "DecodeString", "AppendDecode") ||
 		vetutil.IsPkgSymbol(fn, "encoding/base64", "DecodeString", "AppendDecode") ||
 		vetutil.IsPkgSymbol(fn, sshCryptoPkgPath, "ParseRawPrivateKey", "ParseRawPrivateKeyWithPassphrase") ||
-		vetutil.IsPkgSymbol(fn, "crypto/hkdf", "Extract", "Expand", "Key") ||
-		vetutil.IsPkgSymbol(fn, "crypto/pbkdf2", "Key") ||
+		isSafeHashCallbackKDF(rc) ||
 		vetutil.IsPkgSymbol(fn, "golang.org/x/crypto/scrypt", "Key")
 }
 
@@ -221,7 +234,7 @@ func (ts *taintScope) isExactCryptoSanitizer(rc vetssa.ResolvedCall, inSc vetssa
 	case "crypto/sha512":
 		return slices.Contains([]string{"Sum512", "Sum384", "Sum512_224", "Sum512_256", "New", "New384", "New512_224", "New512_256"}, name)
 	case "crypto/hmac":
-		return name == "New" && len(rc.UserArgs) >= 1 && tracesOnlyToStdlibHashFuncVal(rc.UserArgs[0])
+		return name == "New" && len(rc.UserArgs) >= 1 && tracesOnlyToStdlibHashFuncVal(rc.UserArgs[0], true)
 	case "golang.org/x/crypto/chacha20poly1305":
 		return name == "New" || name == "NewX"
 	case "crypto/aes":
@@ -316,7 +329,7 @@ func isStdlibHashCtorCall(call *ssa.Call) bool {
 		vetutil.IsPkgSymbol(obj, "crypto/sha512", "New", "New384", "New512_224", "New512_256") {
 		return true
 	}
-	return vetutil.IsPkgSymbol(obj, "crypto/hmac", "New") && len(call.Call.Args) >= 1 && tracesOnlyToStdlibHashFuncVal(call.Call.Args[0])
+	return vetutil.IsPkgSymbol(obj, "crypto/hmac", "New") && len(call.Call.Args) >= 1 && tracesOnlyToStdlibHashFuncVal(call.Call.Args[0], true)
 }
 
 // tracesOnlyToStdlibHashCtor 沿 Extract/Phi/FreeVar/Alloc/UnOp 追溯 hash.Hash 接收者是否全部源于标准库安全哈希构造器。
@@ -347,16 +360,22 @@ func tracesOnlyToStdlibHashCtor(v ssa.Value, visiting map[ssa.Value]bool) bool {
 	}
 }
 
-// tracesOnlyToStdlibHashFuncVal 验证传入 crypto/hmac.New 的哈希构造器函数值是否仅源于标准库 HMAC 允许集合
-// （含 RFC 6238 TOTP 必需的 crypto/sha1.New，仅限 hmac.New 内加密钥场景使用）。
-func tracesOnlyToStdlibHashFuncVal(v ssa.Value) bool {
+// tracesOnlyToStdlibHashFuncVal 验证传入标准库密码学原语（hmac.New / hkdf.* / pbkdf2.Key）的哈希构造器函数值
+// 是否仅源于标准库允许集合：hmac.New 传 allowSHA1=true（保 RFC 6238 TOTP）；
+// 高阶 KDF 路径传 allowSHA1=false（严格限定 SHA-256 / SHA-512 系列，禁 SHA-1 与任意自定义/动态回调）。
+func tracesOnlyToStdlibHashFuncVal(v ssa.Value, allowSHA1 bool) bool {
 	targets, allKnown := vetssa.ResolveFuncValues(v)
 	return allKnown && len(targets) > 0 && !slices.ContainsFunc(targets, func(tgt ssa.Value) bool {
 		fn, ok := tgt.(*ssa.Function)
+		if !ok {
+			return true
+		}
 		obj := vetssa.OriginFuncObj(fn)
-		return !ok || (!vetutil.IsPkgSymbol(obj, "crypto/sha1", "New") &&
-			!vetutil.IsPkgSymbol(obj, "crypto/sha256", "New", "New224") &&
-			!vetutil.IsPkgSymbol(obj, "crypto/sha512", "New", "New384", "New512_224", "New512_256"))
+		if allowSHA1 && vetutil.IsPkgSymbol(obj, "crypto/sha1", "New") {
+			return false
+		}
+		return !vetutil.IsPkgSymbol(obj, "crypto/sha256", "New", "New224") &&
+			!vetutil.IsPkgSymbol(obj, "crypto/sha512", "New", "New384", "New512_224", "New512_256")
 	})
 }
 

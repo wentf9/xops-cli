@@ -3,6 +3,7 @@ package vetssa
 import (
 	"go/token"
 	"go/types"
+	"strings"
 
 	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetutil"
 	"golang.org/x/tools/go/analysis"
@@ -10,15 +11,18 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// IsDialProd 判断当前位置是否位于 core/internal/sshnet/dial 的非外置测试生产源码文件中。
+// IsDialProd 判断当前位置是否位于 core/internal/sshnet/dial 的非外置测试生产源码文件中（正向 Fail-Closed：
+// pass、Fset、源码位置或所在文件任一缺失时一律返回 false，杜绝空位置穿透）。
 func IsDialProd(pass *analysis.Pass, pkgInfo vetutil.PkgInfo, fn *ssa.Function, inst ssa.Instruction) bool {
-	if !IsDialProdOrWhitebox(pkgInfo) {
+	if pass == nil || pass.Fset == nil || !IsDialProdOrWhitebox(pkgInfo) {
 		return false
 	}
-	if pass != nil && IsInstInTestFile(pass, fn, inst) {
+	pos := ResolvePos(pass, fn, inst)
+	if !pos.IsValid() {
 		return false
 	}
-	return true
+	tf := pass.Fset.File(pos)
+	return tf != nil && !strings.HasSuffix(tf.Name(), "_test.go")
 }
 
 // CollectDialPasswordClosures 在 core/internal/sshnet/dial 的非外置测试生产源码文件中收集唯一流向

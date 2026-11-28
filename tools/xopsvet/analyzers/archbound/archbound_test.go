@@ -25,6 +25,8 @@ func TestArchBound(t *testing.T) {
 		"github.com/wentf9/xops-cli/core/events",
 		"github.com/wentf9/xops-cli/core/events/badevents",
 		"github.com/wentf9/xops-cli/core/osfs",
+		"github.com/wentf9/xops-cli/core/osfs/internal/winpipe",
+		"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil",
 		"github.com/wentf9/xops-cli/core/osfs/badosfs",
 		"github.com/wentf9/xops-cli/core/osfs/badnet",
 		"github.com/wentf9/xops-cli/core/conc",

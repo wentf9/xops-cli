@@ -82,30 +82,44 @@ flowchart LR
 
 ### 2.2 `tools/xopsvet`、Linter 与 CI 精确护栏演进（归入 `M0-T2`）
 
-经逐文件核验 `tools/xopsvet` 源码，须在 Phase M0 完成以下 6 处精准修订（并在同一提交内同步 `AGENTS.md` §2/§4）：
+经逐文件核验 `tools/xopsvet` 源码，在 Phase M0 完成以下 6 处精准护栏演进（并在同一提交内同步 `AGENTS.md` §2/§4）：
 
-1. **层级与白名单隔离（`tools/xopsvet/internal/vetutil/pkgclass.go:106-192`）**：
-   - 在 `classifyRelPath` 增设 3 个精确层级（长前缀优先）：
+1. **OSFS 三层最小特权 TCB 解耦与迁移层级隔离（`tools/xopsvet/internal/vetutil/pkgclass.go`）**：
+   - **OSFS 三层最小特权模型**（彻底解耦「包路径归属」与「内核原语 / `//nolint:` 特权」，长前缀优先，保持 `IsCoreLayer` 区间连续）：
+     - `"core/osfs/internal/winpipe"` → `LayerCoreOSFSWinPipe`：`AllowOSFSPrimitives=false`（实查 0 调用 `isOSFSBannedSymbol`，仅引用 `os.ErrDeadlineExceeded`）、`AllowNolint=false`（0 `//nolint:`）；外部库仅允许 `golang.org/x/sys/windows`；`"net"` 同受 `checkOSFSNetSymbols` 四道防线约束；仓内仅允许依赖自身（0 外部仓内依赖）。
+     - `"core/osfs/internal"` → `LayerCoreOSFSInternal`（覆盖 `osfsutil` 及未来任意 `core/osfs/internal/**` 纯辅助包）：默认零特权（`AllowOSFSPrimitives=false`、`AllowNolint=false`）、0 外部库，严禁导入 `"net"`/`"net/*"`/`"os"`/`"os/*"`/`"syscall"`/`"unsafe"`/`"reflect"`/`"crypto/tls"`/`"log/syslog"`/`"plugin"`/`"embed"`/`"path/filepath"`，仓内仅允许导入 `Domain`/`Ports`/`OSFSInternal`（严禁反向导入 `OSFS`/`OSFSWinPipe`）。
+     - `"core/osfs"` → `LayerCoreOSFS`：唯一享有 `AllowOSFSPrimitives`；且 `AllowNolint` 严格锁定精确主包路径 `info.BasePath == ModulePrefix+"/core/osfs"`（确保 `winpipe` 与 `osfsutil` 100% 禁 `//nolint:`，同时兼容 `archbound/testdata` 中 `core/osfs/{badosfs,badnet}` 夹具）。
+   - **ADR-018 迁移隔离三层**（长前缀优先）：
      - `"internal/migrate/legacyvault"` → `LayerMigrateVault`
      - `"internal/migrate"` → `LayerMigrate`
      - `"cmd/xops-migrate"` → `LayerCmdMigrate`
-   - `AllowSecretPlaintext`（第 176–182 行）仅追加 `info.Layer == LayerMigrateVault`（不含外置 `_test`），用于旧离线 AES-256-GCM 容器解密。
-   - **`AllowNolint`（第 185–192 行）显式排除 `LayerMigrateVault`（及所有 `LayerMigrate*`）**：将判定条件严格写为 `(AllowSecretPlaintext(info) && info.Layer != LayerCoreSim && info.Layer != LayerMigrateVault) || ...`，彻底堵死因接入明文白名单而隐蔽获得 `//nolint:` 特权的漏洞。
-2. **单向依赖与 `crypto/hmac` 精准放行（`tools/xopsvet/analyzers/archbound/rules.go:138-313`）**：
-   - `isHostOrEntryLayerAllowed` 为 `LayerMigrate`、`LayerMigrateVault`、`LayerCmdMigrate` 放行单向导入 `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}` 及受控同族层（`LayerCmdMigrate` → `LayerMigrate`/`LayerMigrateVault`；`LayerMigrate` → `LayerMigrateVault`），**绝对禁止 `core/**`、`internal/{i18n,host/**,entry/**}`、`cmd/xops` 反向导入任何 `LayerMigrate*`**。
-   - `isDomainAllowedStdlib`（第 138–151 行）为 `core/domain/secret` 独占放行纯函数标准库 `"crypto/hmac"`（与既有的 `"runtime/secret"` 同级），支撑 `secret.Verifier` 直接使用 `crypto/hmac` + `crypto/sha256`（天然匹配 `secrettaint/sinks.go:219` 精确净化器）。
-3. **修复 `hkdf` 二元组 `error` 槽过度染毒（`tools/xopsvet/analyzers/secrettaint/sinks.go:150-157`）**：
-   - `isTaintPreservingTransform` 已纳入 `crypto/hkdf.{Extract,Expand,Key}`，但 `taintsOnlyFirstResult` 漏掉了这些返回 `([]byte, error)` 的函数（及 `crypto/pbkdf2.Key`、`golang.org/x/crypto/scrypt.Key`），导致在 `SecretBox.Use` 闭包内调用 `hkdf.Key` 后槽 1 `err` 被染毒并在 `return err` 处触发 `flow_checks.go:61` 假阳性报错。
-   - 修订 `taintsOnlyFirstResult` 显式放行上述函数的槽 1 `error`（只染毒槽 0 派生密钥切片），彻底打通 `M2-T1`（v2 `key_file` HKDF 解锁）与 `M3-T1`（旧离线库 HKDF 解密）。
+   - `AllowSecretPlaintext` 仅追加 `info.Layer == LayerMigrateVault`（不含外置 `_test`），专供旧离线 AES-256-GCM 容器解密与 `INV-F1` 加密私钥内存解密补算指纹。
+   - **`AllowNolint` 显式排除 `LayerCoreSim`、全部 `LayerMigrate*` 及全部 `core/osfs/internal/**`**，彻底堵死因接入明文白名单或内部拆包而隐蔽提权的漏洞。
+2. **`archbound` 全量 Fail-Closed 外部库 / 高危 stdlib 矩阵与单向依赖边界（`tools/xopsvet/analyzers/archbound/{rules*.go,symbols.go}`）**：
+   - **仓内单向依赖**：`LayerMigrate`、`LayerMigrateVault`、`LayerCmdMigrate` 仅放行单向导入 `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}` 及受控同族层（`LayerCmdMigrate` → `LayerMigrate`/`LayerMigrateVault`；`LayerMigrate` → `LayerMigrateVault`），**绝对禁止 `core/**`、`internal/{i18n,host/**,entry/**}`、`cmd/xops`、`tools/**` 反向导入任何 `LayerMigrate*`**；`core/osfs` 外部层（含 `core/engine`、`sshnet`、`host`、`cmd`、`migrate`）仅允许导入 `LayerCoreOSFS`，绝不可导入 `LayerCoreOSFSWinPipe`/`LayerCoreOSFSInternal`；`isDomainAllowedStdlib` 为 `core/domain/secret` 独占放行纯函数标准库 `"crypto/hmac"`（与 `"runtime/secret"` 同级），支撑 `secret.Verifier` 直接命中 `secrettaint` 精确净化器。
+   - **`checkExternalImport(src, isTest, impPath)` 全量 Fail-Closed（彻底废除 `default: return "", true`，全仓全部架构层显式白名单 + `default: false`）**：
+     - **`LayerMigrateVault`**：仅允许 **`golang.org/x/crypto/argon2`**（旧离线库 `WrapPassword=1` 解密）与 **`golang.org/x/crypto/ssh`**（`INV-F1` 加密私钥内存解密补算公钥指纹）；**0 `scrypt` / `purego` / `godbus/dbus/v5` / `golang.org/x/sys/*` / `go.yaml.in/yaml/v3` / `bubbletea`**；
+     - **`LayerMigrate`**：仅允许 **`go.yaml.in/yaml/v3`**（旧配置/Playbook 解码）与 **`golang.org/x/crypto/ssh`**（免口令 `.pub` 公钥解析算 `SHA256:` 指纹）；
+     - **`LayerCmdMigrate`**：生产 **0 外部库**（与 `LayerCmdXops` 对称）；测试仅放行 `go.yaml.in/yaml/v3` 与 `golang.org/x/crypto/ssh`；
+     - **其余各层按子包最小权限锁死**：`LayerHostVault` 按子包锁死（`offline`: `argon2`/`chacha20poly1305`、`helper`: `argon2`、`keychain`: `purego`、`secretservice`: `dbus/v5`、`wincred`: `x/sys/windows`、根 `vault`: 0）；`LayerCoreSSHNetOther` 仅 `sshnet/mux` 额外放行 `x/sys/windows`；`LayerHostOther` 仅 `store/yamlcodec` 放行 `yaml/v3`；`LayerEntry` 仅 `tui` 放行 `bubbletea/v2`/`lipgloss/v2`、`cli/cmdops` 放行 `yaml/v3`；`LayerCoreOSFSWinPipe` 仅 `x/sys/windows`；`LayerCoreOSFSInternal` / `LayerCoreEngine`（生产）/ `LayerCmdXops`（生产）及纯内核运行层均 **0 外部库**。
+   - **`checkStdlibImport(src, isTest, impPath)` 全量 Fail-Closed（全域黑名单 + 最小授权表 + 全层显式分支 + `default: false`）**：
+     - **全域零例外黑名单**：禁导 `"plugin"`、`"runtime/cgo"`、`"io/ioutil"`、`"log/syslog"`、`"net/rpc"`、`"net/http/cgi"`、`"net/http/fcgi"`；除 `LayerToolsXopsvet` 外全仓（含测试）禁导 `"reflect"`；
+     - **高危 stdlib 最小授权**：`"unsafe"` 仅允许 `LayerCoreOSFS`、`LayerHostSys` 与 `internal/host/vault/{keychain,wincred}`；`"os/exec"` 生产仅允许 `LayerHostSys`（测试仅授权层，且 `LayerMigrateVault`/`LayerMigrate` 含测试全禁）；`"syscall"` 仅允许 `LayerCoreOSFS`、`core/internal/sshnet/mux`、`LayerHostSys`、`LayerCmdXops`、`LayerCmdMigrate`；
+     - **迁移层与 OSFS 内部层专属封锁**：`LayerMigrateVault` 生产禁 `os`/`os/*`/`net`/`net/*`/`crypto/tls`/`log`/`log/*`/`embed`/`path/filepath`（测试同禁 `net`/`net/*`/`crypto/tls`/`os/exec`）；`LayerMigrate` 生产禁 `os/exec`/`net`/`net/*`/`crypto/tls`/`embed`；`LayerCmdMigrate` 与 `LayerCmdXops` 对称，生产禁 `os/exec`/`net`/`net/*`/`crypto/tls`/`embed`；`archbound/symbols.go` 对 `LayerCoreOSFS` 与 `LayerCoreOSFSWinPipe` 同步执行 `checkOSFSNetSymbols` 四道防线。
+3. **`secrettaint` 高阶 KDF 回调闭合校验与 `hkdf`/`pbkdf2` 槽 1 `error` 安全放行（`tools/xopsvet/analyzers/secrettaint/{sinks.go,flow.go,flow_checks.go}`）**：
+   - 将 `tracesOnlyToStdlibHashFuncVal(v ssa.Value, allowSHA1 bool)` 参数化：`crypto/hmac.New` 传 `allowSHA1=true`（保 RFC 6238 TOTP）；高阶 KDF 传 `allowSHA1=false`（严格限定标准库 SHA-256 / SHA-512 构造器，**禁止 SHA-1** 及任何自定义/闭包/形参/混合 `Phi` 哈希构造器）。
+   - 新增 `isHashCallbackKDFSymbol` 与闭合谓词 `isSafeHashCallbackKDF(rc vetssa.ResolvedCall)`：强制要求 `rc.Kind == vetssa.CallStaticPkg`、`len(rc.UserArgs) >= 1` 且 `tracesOnlyToStdlibHashFuncVal(rc.UserArgs[0], false)`。
+   - 将 `isTaintPreservingTransform(rc)`、`taintsOnlyFirstResult(rc)` 与 `markTransformReturn(call, rc, sc)` 统一升级为接收 `vetssa.ResolvedCall`：仅当 `isSafeHashCallbackKDF(rc)` 为真时放行调用并豁免 `crypto/hkdf.{Extract,Expand,Key}` / `crypto/pbkdf2.Key` 槽 1 `error`（`golang.org/x/crypto/scrypt.Key` 无函数参数维持原校验），打通 `M2-T1` 与 `M3-T1`；不安全 KDF 调用实施纵深双防线——既在调用点按 Fail-Closed 报错，又在 `propagateCall` 中继续调用 `markTransformReturn` 保持全部返回值槽位染毒。
 4. **保持 `secrettaint/sinks_narrow_vault.go` 零向迁移层扩张**：
-   - `sinks_narrow_vault.go:35-43`（`isProdVaultSubpkg`）专供 OS 钥匙串/Helper **写入**明文的窄钩子。迁移工具写入 v2 统一经 `secret.WithBytes` + `SecretVault.PutAndVerify`（无需写入窄钩子）；三平台旧钥匙串的只读读取直接作为窄只读方法内建于 `internal/host/vault/{wincred,keychain,secretservice}`（仍归 `LayerHostVault`，复用既有的 Windows FFI、`purego` 及 Linux `osfs.DialUnixVerified` D-Bus 安全通道）；`LayerMigrateVault` 仅使用已在全局 `sinks.go` 放行的 `argon2.IDKey`/`hkdf`/`aes.NewCipher`/`cipher.NewGCM`。
-5. **增补 `ssh.PasswordCallback` 窄消费钩子（`tools/xopsvet/analyzers/secrettaint/sinks_narrow.go:17-52`）**：
+   - `sinks_narrow_vault.go:35-43`（`isProdVaultSubpkg`）专供 OS 钥匙串/Helper **写入**明文的窄钩子。迁移工具写入 v2 统一经 `secret.WithBytes` + `SecretVault.PutAndVerify`（无需写入窄钩子）；三平台旧钥匙串的只读读取直接作为窄只读方法内建于 `internal/host/vault/{wincred,keychain,secretservice}`（仍归 `LayerHostVault`，复用既有的 Windows FFI、`purego` 及 Linux `osfs.DialUnixVerified` D-Bus 安全通道）；`LayerMigrateVault` 仅使用已在全局 `sinks.go` 放行的 `argon2.IDKey`/`hkdf`/`aes.NewCipher`/`cipher.NewGCM` 及 `ssh.ParsePrivateKeyWithPassphrase`。
+5. **增补 `ssh.PasswordCallback` 窄消费钩子与 `IsDialProd` 正向 Fail-Closed 校验（`tools/xopsvet/analyzers/secrettaint/sinks_narrow.go`、`tools/xopsvet/internal/vetssa/dial_pw.go`）**：
    - 在 `LayerCoreSSHNetDial`（非外置测试生产文件）增补 `ssh.PasswordCallback` 窄消费审计（与现有 `ssh.KeyboardInteractive` 对称：校验闭包唯一流向 `golang.org/x/crypto/ssh.PasswordCallback`，允许槽 0 `string` 返回染毒口令、严格禁止槽 1 `error` 染毒，并对闭包体做全量汇点复审）。
-6. **`//xops:buildvar`、`osboundary`、`depguard` 与跨平台 CI 前置联动**：
-   - `tools/xopsvet/analyzers/noimplicit/pkgvars.go:40-52`：`collectBuildVars` 除 `cmd/xops` 外，以同等六重硬约束放行 `cmd/xops-migrate`（`package main` 非测试未导出单内置 `string`），兼容 `Makefile` 统一 `-X 'main.build*'` 注入。
-   - `osboundary`：**零新增豁免**（迁移工具全部文件 IO 走 `core/osfs`，可选调用旧 `pass`/`helper v1` 走 `internal/host/sys` `ports.ProcessPort`）。
-   - `.golangci.yml:23-70`：`depguard` 同步声明禁止主程序与核心层导入 `internal/migrate/**`。
-   - `scripts/ci_changes.py:37-50`：`CROSS_PLATFORM_PREFIXES` 提前纳入 `"internal/migrate/"` 与 `"cmd/xops-migrate/"`（同步补 `scripts/test_ci_changes.py` 用例），确保整个 Phase M3 的 PR 自动触发 Windows/macOS 跨平台 CI。
+   - `vetssa/dial_pw.go:IsDialProd` 采用正向 Fail-Closed 判定：显式要求 `pass != nil && pass.Fset != nil && pos.IsValid()` 且 `tf := pass.Fset.File(pos); tf != nil && !strings.HasSuffix(tf.Name(), "_test.go")`，彻底堵死空 `pass`/空 `FileSet`/无位置合成指令穿透路径。
+6. **`//xops:buildvar`、`osboundary`、`depguard` 对称规则与跨平台 CI 前置联动**：
+   - `tools/xopsvet/analyzers/noimplicit/pkgvars.go`：`collectBuildVars` 除 `cmd/xops` 外，以同等六重硬约束放行 `cmd/xops-migrate`（`package main` 非测试未导出单内置 `string`），兼容 `Makefile` 统一 `-X 'main.build*'` 注入。
+   - `osboundary`：**零新增豁免**（`AllowOSFSPrimitives` 严格收窄至精确 `LayerCoreOSFS`；迁移工具全部文件 IO 走 `core/osfs`，可选调用旧 `pass`/`helper v1` 走 `internal/host/sys` `ports.ProcessPort`）。
+   - `.golangci.yml` `depguard` 对称规则：修正 `migrate-isolation` 顶层文件排除 glob（同时覆盖 `*.go` 与 `**/*.go`），并补齐对称出站与子层隔离规则组 `migrate-decoupling`、`migrate-sublayer-decoupling`（含 `migrate-legacyvault-decoupling`）与 `osfs-internal-decoupling`（含 `osfs-winpipe-decoupling`）。
+   - `scripts/ci_changes.py`：`CROSS_PLATFORM_PREFIXES` 提前纳入 `"internal/migrate/"` 与 `"cmd/xops-migrate/"`（同步补 `scripts/test_ci_changes.py` 用例），确保整个 Phase M3 的 PR 自动触发 Windows/macOS 跨平台 CI。
 
 ---
 
@@ -200,22 +214,28 @@ flowchart LR
 
 ### 3.7 全量满载包与临界单文件预拆解方案（`M0-T1`）
 
-经源码全量统计，以下 **9 个主拆包**、**2 个高压观察包** 及 **10 个临界单文件** 必须在引入新能力前完成零语义变更预拆解：
+经源码全量统计，以下 **9 个主拆包**、**2 个高压观察包** 及 **10 个临界单文件** 必须在引入新能力前完成零语义变更预拆解，并严格遵循**「拆包三铁律」**：
 
-| 包 / 文件路径 | 实测当前 LOC | 上限 | 预拆解策略（严守 `sealed*()` 与 `//xops:canonicalhash` 同包双铁律） | 目标 LOC 预算 |
+1. **封闭和类型同包铁律**：含未导出 `sealed*()` 的封闭接口及其全部变体必须留在父包内（守 `sumexhaust`）。
+2. **规范哈希同包铁律**：标 `//xops:canonicalhash` 的类型及其 `WriteCanonical` 必须留在父包内（守 `digestcover`）。
+3. **跨父子包枚举零双事实源铁律**：凡父包与 `internal/*` 子包共享判别语义的枚举，严禁两侧各自维护独立 `iota` 或手写裸整数字面量镜像（更禁跳号子集）。统一优先由 `internal/*` 子包以完整连续 `iota` 定义唯一底层编码常量、显式有效上下界（如 `*MinValidCode`/`*MaxValidCode`）与 keyed 名称表，父包强类型枚举直接通过 `const X = ParentType(sub.XCode)` 编译期单源派生（原生兼容 `//xops:failclosed` 零值校验）；跨独立架构层的公开枚举则经显式 `switch`/全射查表映射，确需跨包数值恒等时必附编译期零开销双向无符号差值常量断言。
+
+> **单文件体量预算说明**：下表「单逻辑文件 ≤ 420 / 声明文件 ≤ 650」为 `M0-T1` 预拆解阶段为 M1–M3 留足增量的**软目标**；全仓强门禁硬红线仍遵循 `AGENTS.md` §3（逻辑单文件 `<= 500 LOC`、声明式 `*_spec.go`/`*_variants.go`/`*_codec.go` `<= 800 LOC`、单包生产 `<= 3,000 LOC`、`gocognit <= 15`）。
+
+| 包 / 文件路径 | 实测当前 LOC | 上限 | 预拆解策略（严守「拆包三铁律」） | 目标 LOC 预算 |
 | :--- | :---: | :---: | :--- | :---: |
-| `core/osfs` | **2,999** | 3,000 | 下沉平台无关辅助校验与字节编码至 `core/osfs/internal/osfsutil`（或按平台安全校验独立内部包，保持裸 OS/ACL 原语留在 `core/osfs` 白名单内） | ≤ 2,500 |
-| `core/engine` | **2,986** | 3,000 | 拆出无状态错误映射/配置归一化/DTO 转换至 `core/engine/internal/engineutil` | ≤ 2,400 |
-| `core/ports` | **2,973** | 3,000 | 拆出纯编解码辅助表与边界校验至 `core/ports/internal/portscheck`（不移动导出接口与 `//xops:canonicalhash` 类型）；同步拆分 `core/ports/tck/system.go`（**500/500**）为 `system.go` + `system_priv.go` | ≤ 2,450 |
-| `core/internal/usecase/session` | **2,971** | 3,000 | 拆出提权策略求解、选项激活与转发拼装纯函数至 `core/internal/usecase/session/internal/sessplan` | ≤ 2,350 |
-| `core/internal/gate` | **2,958** | 3,000 | 扩展既有 `core/internal/gate/internal/`（与 `reasonmsg` 并列新增 `policyeval`），承接无状态策略摘要计算与黑名单 Glob 匹配辅助 | ≤ 2,450 |
+| `core/osfs` | **2,999** | 3,000 | 下沉平台无关辅助校验与字节编码至零特权纯辅助叶包 `core/osfs/internal/osfsutil`（归 `LayerCoreOSFSInternal`），裸 OS/ACL 原语与 `//nolint:` 特权严格留在精确 `core/osfs` 主包 | ≤ 2,500 |
+| `core/engine` | **2,986** | 3,000 | 拆出双子包正交分层：`core/engine/internal/assembly` 专责 `Engine.New` 构造期有状态端口/服务装配（0 `gate.WithAuthorized`），`core/engine/internal/engineutil` 保持 100% 无状态纯配置归一化/错误映射辅助；运行期能力门控编排（含 `ProbePendingEnrollment` 的 `gate.WithAuthorized` + `pool.WithLease`）留归 `core/engine` | ≤ 2,450 |
+| `core/ports` | **2,973** | 3,000 | 拆出纯编解码辅助表、单源枚举常量与边界校验至 `core/ports/internal/portscheck`（不移动导出接口与 `//xops:canonicalhash` 类型）；同步拆分 `core/ports/tck/system.go`（**500/500**）为 `system.go` + `system_interactive.go`（承载 `TerminalFixture`/`InteractionFixture`） | ≤ 2,450 |
+| `core/internal/usecase/session` | **2,971** | 3,000 | 拆出提权策略求解、选项激活与转发拼装纯函数至 `core/internal/usecase/session/internal/sessplan`（单源派生 `RequestTTYMode`） | ≤ 2,350 |
+| `core/internal/gate` | **2,958** | 3,000 | 扩展既有 `core/internal/gate/internal/`（与 `reasonmsg` 并列新增无锁纯函数包 `policyeval`，承接单源策略枚举、无状态策略摘要、黑名单 Glob 匹配与审批挑战绑定一致性校验；带锁 `OutcomeRecorder` 留归 `core/internal/gate`） | ≤ 2,450 |
 | `core/domain/option` | **2,945** | 3,000 | 拆出 OpenSSH 选项表元数据、词法分词、转发/环境解析叶包至 `core/domain/option/internal/optparse`（`archbound` 已放行 `core/domain/option/**` 含 `crypto/sha1`），`ProxyRoute` `sealed*()` 变体与 `OptionLayer` 留主包 | ≤ 2,200 |
-| `core/domain/security` | **2,937** | 3,000 | 拆出无状态 Glob/受保护规则匹配与风险辅助至 `core/domain/security/internal/secutil`，`Verdict`/`Decision` `sealed*()` 与 `ApprovalEnvelope` `//xops:canonicalhash` 留主包 | ≤ 2,400 |
-| `core/domain/inventory` | **2,925** | 3,000 | 拆出标识符/字符集归一化与 Tarjan DAG 纯图算子至 `core/domain/inventory/internal/invgraph`，`AuthMethod`/`NodeOrigin` `sealed*()` 变体留主包 | ≤ 2,350 |
+| `core/domain/security` | **2,937** | 3,000 | 拆出无状态 Glob/受保护规则匹配与单源风险/决策/升级枚举常量至 `core/domain/security/internal/secutil`，`Verdict`/`Decision` `sealed*()` 与 `ApprovalEnvelope` `//xops:canonicalhash` 留主包 | ≤ 2,400 |
+| `core/domain/inventory` | **2,925** | 3,000 | 拆出标识符/字符集归一化、Tarjan DAG 纯图算子与单源枚举编码/名称表至 `core/domain/inventory/internal/invgraph`，`AuthMethod`/`NodeOrigin` `sealed*()` 变体留主包 | ≤ 2,350 |
 | `internal/entry/cli/cmdasset` | **2,918** | 3,000 | 按子命令族内聚拆出共享渲染/解析辅助至 `internal/entry/cli/cmdasset/internal/assetfmt` 或独立子包 | ≤ 2,400 |
 | `core/internal/mcpruntime/tools`（观察） | **2,817** | 3,000 | 按需拆出公共参数规范化至 `core/internal/mcpruntime/tools/internal/toolutil` | ≤ 2,500 |
-| `core/internal/usecase/automation`（观察） | **2,783** | 3,000 | 拆分近限单文件 `playbook.go`（485）、`playbook_steps.go`（481）、`service.go`（465）并按需下沉重试/变量合并纯函数至 `internal/autoplan` | ≤ 2,400 |
-| 其余临界单文件（6 个） | 462–755 | 500 / 800 | 同包拆分为内聚逻辑文件：`mcpruntime/transport_http.go`（487→加 `transport_http_auth.go`）、`mcpruntime/server.go`（480）、`sshnet/priv/escalator.go`（462）、`engine/facade_spec.go`（755→拆分 `facade_mcp_spec.go`）、`yamlcodec/config_codec.go`（611→拆分 `mcp_exec_codec.go`）、`yamlcodec/option_codec.go`（559→拆分 `option_forward_codec.go`） | 单逻辑文件 ≤ 420 / 声明文件 ≤ 650 |
+| `core/internal/usecase/automation`（观察） | **2,783** | 3,000 | 拆分近限单文件 `playbook.go`（485）、`playbook_steps.go`（481）、`service.go`（465）并按需下沉重试/变量合并/终态归类纯函数至 `internal/autoplan`（保持 `autoplan` 单文件内聚拆分） | ≤ 2,400 |
+| 其余临界单文件（6 个） | 462–755 | 500 / 800 | 同包拆分为内聚逻辑文件：`mcpruntime/transport_http.go`（487→加 `transport_http_auth.go`）、`mcpruntime/server.go`（480）、`sshnet/priv/escalator.go`（462）、`engine/facade_spec.go`（755→拆分 `facade_spec.go` 416 + `facade_mcp_spec.go` 263）、`yamlcodec/config_codec.go`（611→拆分 `mcp_exec_codec.go`）、`yamlcodec/option_codec.go`（559→拆分 `option_forward_codec.go`） | 单逻辑文件 ≤ 420 / 声明文件 ≤ 650（软目标） |
 
 ---
 
@@ -239,8 +259,8 @@ flowchart LR
 | 包路径 | 架构层 | 职责边界 |
 | :--- | :---: | :--- |
 | `internal/migrate/legacyschema` | `LayerMigrate` | 旧 Schema v2（`xops_config.yaml`）与旧 Playbook YAML 只读 DTO 解析器；识别旧 Schema v1 及 `secret.key`/`xops_passwords.json` 并返回明确升级指引哨兵错误。 |
-| `internal/migrate/legacyvault` | `LayerMigrateVault` | **极窄只读解密叶包（0 `//nolint:`）**：专责旧离线库 `~/.xops/credentials` 无写副作用验签快照解码（`CURRENT`/`XOPSCURR` → `MetaHash` → `revisions/<rev>/vault.meta` `XOPSMETA` → 分块 `XOPSMANF` → `revisions/<rev>/items/<sha256(itemID)>.enc`，**严禁调 `osfs.WithSidecarLock`**；默认跳过已过期 `ExpiresAt` 条目入报告，支持 `--include-expired`）。三平台旧钥匙串读取通过调用 `internal/host/vault/{wincred,keychain,secretservice}` 受控只读入口完成；显式授权的旧 `pass`/`helper v1` 通过 `ports.ProcessPort` 只读拉取。 |
-| `internal/migrate/transform` | `LayerMigrate` | 纯函数无副作用转换引擎：构造 v2 `ConfigDocument`、`MigrationPlan`、`MigrationReport` 与 v2 Playbook AST（含字符集重映射、指纹补算、6 态 `SudoMode` 映射、Playbook 模板静态扫描）。 |
+| `internal/migrate/legacyvault` | `LayerMigrateVault` | **极窄只读解密叶包（0 `//nolint:`；外部库仅 `x/crypto/{argon2,ssh}`）**：专责旧离线库 `~/.xops/credentials` 无写副作用验签快照解码（`CURRENT`/`XOPSCURR` → `MetaHash` → `revisions/<rev>/vault.meta` `XOPSMETA` → 分块 `XOPSMANF` → `revisions/<rev>/items/<sha256(itemID)>.enc`，**严禁调 `osfs.WithSidecarLock`**；默认跳过已过期 `ExpiresAt` 条目入报告，支持 `--include-expired`），并承接 `INV-F1` 加密私钥口令解密补算公钥指纹的极窄无状态辅助函数（`ssh.ParsePrivateKeyWithPassphrase`，确保 `LayerMigrate` 零明文白名单扩张）。三平台旧钥匙串读取通过调用 `internal/host/vault/{wincred,keychain,secretservice}` 受控只读入口完成；显式授权的旧 `pass`/`helper v1` 通过 `ports.ProcessPort` 只读拉取。 |
+| `internal/migrate/transform` | `LayerMigrate` | 纯函数无副作用转换引擎：构造 v2 `ConfigDocument`、`MigrationPlan`、`MigrationReport` 与 v2 Playbook AST（含字符集重映射、免口令 `.pub` 指纹补算与委派 `legacyvault` 加密私钥指纹补算、6 态 `SudoMode` 映射、Playbook 模板静态扫描）。 |
 | `internal/migrate/apply` | `LayerMigrate` | 两阶段原子落盘执行器：阶段 1 写新离线库/OS 钥匙串并常量时间回读校验；阶段 2 原子写出 `config.yaml` 与新随机 32B `~/.xops/vault.key`、可选只读拷入 `known_hosts`，随后执行**同源引擎级 Dry-Load 自检**。 |
 | `internal/migrate/wizard` | `LayerMigrate` | TTY 交互向导与非交互/CI 分层 Fail-Closed 决策器；检测并提示迁移 `XOPS_CONFIG_DIR` 等旧环境变量；全量走 `internal/i18n` 双语输出与 `--json` 结构化报告。 |
 | `cmd/xops-migrate` | `LayerCmdMigrate` | 极薄 CLI 组合根（`plan`、`apply`、`playbook`、`version` 子命令 + 六重门控 `//xops:buildvar`）。 |
@@ -250,7 +270,7 @@ flowchart LR
 1. **标识符与 `secret.Ref` 字符集收窄重映射**：
    - 检测不符合 v2 严格 ASCII 规范的旧 `HostID`/`IdentityID`/`NodeID`/`StoreID`/`ItemID`，生成确定性规范化映射表（冲突自动消歧后缀），联动重写全图引用（`HostRef`、`IdentityRef`、`ProxyJump`、各类 `*Ref`、Playbook `targets` 与迁移凭据目标槽位）；TTY 模式展示映射对照表供确认，非交互模式默认 fail-closed（传 `--allow-lossy` 或显式映射文件放行）。
 2. **`INV-F1` 本地密钥指纹补算优先级**：
-   - 遇到有 `passphrase_ref` 但缺失 `key_fingerprint` 的旧 `Identity` 时，**优先读取同路径 `<key_path>.pub` 公钥文件**计算 `SHA256:...`（免口令、非交互友好）；若 `.pub` 缺失或指纹失配，再使用已迁出/输入的私钥口令在内存解密私钥推导公钥指纹；两者皆失败则进入残余不兼容决策。
+   - 遇到有 `passphrase_ref` 但缺失 `key_fingerprint` 的旧 `Identity` 时，**优先读取同路径 `<key_path>.pub` 公钥文件**计算 `SHA256:...`（免口令、非交互友好，由 `internal/migrate/transform` 使用 `golang.org/x/crypto/ssh` 完成）；若 `.pub` 缺失或指纹失配，再委派给唯一持有明文白名单的 **`internal/migrate/legacyvault`**，在 `SecretBox.Use` 内经 `golang.org/x/crypto/ssh.ParsePrivateKeyWithPassphrase`（`secrettaint` 精确净化器）内存解密私钥推导公钥指纹（确保 `LayerMigrate` 零明文白名单扩张）；两者皆失败则进入残余不兼容决策。
 3. **三平台 OS 钥匙串迁移契约**：
    - **Linux**：从 `secretservice` 只读旧键（`xops-store`, `xops-item`）→ 经 `secret.WithBytes` 写入新键（`application=xops`, `xops_store`, `xops_item`）并常量时间回读校验 → **保留旧条目不删**。
    - **Windows**：从 `wincred` 只读旧 `TargetName`（`xops:<store>/<item>`）→ 写入新 `TargetName`（`xops:<store>:<item>`）并常量时间回读校验 → **保留旧条目不删**。

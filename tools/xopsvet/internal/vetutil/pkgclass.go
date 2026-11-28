@@ -19,6 +19,8 @@ const (
 	LayerCorePortsTCK
 	LayerCoreEvents
 	LayerCoreOSFS
+	LayerCoreOSFSWinPipe
+	LayerCoreOSFSInternal
 	LayerCoreConc
 	LayerCoreEngine
 	LayerCoreFoundationActor
@@ -123,6 +125,8 @@ func classifyRelPath(rel string) Layer {
 		{"core/ports/tck", LayerCorePortsTCK},
 		{"core/ports", LayerCorePorts},
 		{"core/events", LayerCoreEvents},
+		{"core/osfs/internal/winpipe", LayerCoreOSFSWinPipe},
+		{"core/osfs/internal", LayerCoreOSFSInternal},
 		{"core/osfs", LayerCoreOSFS},
 		{"core/conc", LayerCoreConc},
 		{"core/engine", LayerCoreEngine},
@@ -167,7 +171,8 @@ func AllowContextValue(info PkgInfo) bool {
 	return !info.IsExternalTest && info.Layer == LayerCoreFoundationTrace
 }
 
-// AllowOSFSPrimitives 判断包是否位于裸 OS 文件/锁/ACL/os.Root/SocketSlot 白名单内（仅 core/osfs）。
+// AllowOSFSPrimitives 判断包是否位于裸 OS 文件/锁/ACL/os.Root/SocketSlot 白名单内
+// （仅精确 LayerCoreOSFS，不含 core/osfs/internal/{winpipe,osfsutil,...} 及外置 _test）。
 func AllowOSFSPrimitives(info PkgInfo) bool {
 	return !info.IsExternalTest && info.Layer == LayerCoreOSFS
 }
@@ -191,12 +196,13 @@ func AllowSecretPlaintext(info PkgInfo) bool {
 }
 
 // AllowNolint 判断包层级是否位于 8 个生产特权白名单包集合内（外置 _test 禁止；单文件白盒测试由 AllowNolintInFile 进一步封禁；
-// 显式排除 core/internal/sim 与全部迁移层 LayerMigrateVault / LayerMigrate / LayerCmdMigrate，杜绝借明文白名单隐蔽提权）。
+// OSFS 域严格锁定精确 core/osfs 主包路径，排除 core/osfs/internal/** 含 winpipe/osfsutil；
+// 并显式排除 core/internal/sim 与全部迁移层 LayerMigrateVault / LayerMigrate / LayerCmdMigrate，杜绝借拆包或明文白名单隐蔽提权）。
 func AllowNolint(info PkgInfo) bool {
 	if info.IsExternalTest {
 		return false
 	}
 	return (AllowSecretPlaintext(info) && info.Layer != LayerCoreSim && info.Layer != LayerMigrateVault) ||
-		info.Layer == LayerCoreOSFS || info.Layer == LayerCoreConc ||
+		info.BasePath == ModulePrefix+"/core/osfs" || info.Layer == LayerCoreConc ||
 		info.Layer == LayerCoreFoundationTrace || info.Layer == LayerHostSys
 }

@@ -2,7 +2,7 @@
 //
 // 本分析器按生产/测试双层契约执行以下静态约束（跳过合成 .test 入口包）：
 //   - 生产源码（跳过 *_test.go 与测试契约夹具层 core/ports/tck，pkg.init 精确按指令位置判测试）：
-//     1. core/osfs 之外禁止直接调用裸 OS 文件、文件锁、ACL、os.Root 及 Unix Socket 监听 API
+//     1. 精确 core/osfs 主包之外（含 core/osfs/internal/** 如 winpipe/osfsutil）禁止直接调用裸 OS 文件、文件锁、ACL、os.Root 及 Unix Socket 监听 API
 //     （SSA 级统一覆盖 net.Listen/ListenPacket、(*net.ListenConfig).Listen/ListenPacket
 //     及 $thunk/$bound 方法表达式与方法值）；
 //     2. internal/host/sys 之外禁止调用环境变量读写与外部进程执行 API

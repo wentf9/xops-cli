@@ -277,7 +277,7 @@ func (ts *taintScope) checkTaintedNonWriteCall(callInst ssa.CallInstruction, rc 
 		}
 		return
 	}
-	if isSafePredicate(rc.FuncObj) || isTaintPreservingTransform(rc.FuncObj) || vetssa.IsStdlibSyncIter(rc.FuncObj) ||
+	if isSafePredicate(rc.FuncObj) || isTaintPreservingTransform(rc) || vetssa.IsStdlibSyncIter(rc.FuncObj) ||
 		ts.isExactCryptoSanitizer(rc, inSc) || ts.isAllowedNarrowConsumerCall(callInst, rc, inSc) {
 		return
 	}
