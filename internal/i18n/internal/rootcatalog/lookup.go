@@ -20,6 +20,9 @@ func Lookup(id string) string {
 	if text := lookupHost(id); text != "" {
 		return text
 	}
+	if text := lookupMigrate(id); text != "" {
+		return text
+	}
 	return lookupSFTPTUIInteract(id)
 }
 
@@ -31,11 +34,12 @@ func ErrorKeys() []string {
 		errorKeysCLI(),
 		errorKeysCmdAndLabels(),
 		errorKeysHost(),
+		errorKeysMigrate(),
 		errorKeysSFTPTUIInteract(),
 	)
 }
 
-// AllKeys 返回根模块注册的全部消息键（含错误/提示键与全部纯 UI/帮助/TUI/SFTP/交互展示键，
+// AllKeys 返回根模块注册的全部消息键（含错误/提示键与全部纯 UI/帮助/TUI/SFTP/交互/迁移展示键，
 // 严格按字典序升序排列、去重，且每次返回独立切片副本）。
 func AllKeys() []string {
 	return sortAndCompactCopy(
@@ -43,8 +47,10 @@ func AllKeys() []string {
 		errorKeysCLI(),
 		errorKeysCmdAndLabels(),
 		errorKeysHost(),
+		errorKeysMigrate(),
 		errorKeysSFTPTUIInteract(),
 		displayKeysCLI(),
+		displayKeysMigrate(),
 		displayKeysSFTPTUIInteract(),
 	)
 }
