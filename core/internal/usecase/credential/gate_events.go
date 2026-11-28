@@ -21,11 +21,18 @@ import (
 func (s *Service) runVaultControlMutation(
 	ctx context.Context,
 	action string,
+	resolvedStore string,
 	req VaultControlRequest,
 	run func(authCtx context.Context) error,
 ) (gateErr error) {
-	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, action)
-	gateReq, err := buildMutateGateRequest(action, "", nil, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
+	var params map[string]string
+	defaultSummary := action
+	if resolvedStore != "" {
+		params = map[string]string{"store": resolvedStore}
+		defaultSummary = action + " " + resolvedStore
+	}
+	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, defaultSummary)
+	gateReq, err := buildMutateGateRequest(action, "", params, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
@@ -61,14 +68,11 @@ func (s *Service) validateBaseCall(ctx context.Context, risk algebraic.Option[se
 	return nil
 }
 
-func (s *Service) validateControlCall(ctx context.Context, risk algebraic.Option[security.RiskLevel]) error {
+func (s *Service) validateControlCall(ctx context.Context, store string, risk algebraic.Option[security.RiskLevel]) (ports.VaultControlPort, string, error) {
 	if err := s.validateBaseCall(ctx, risk); err != nil {
-		return err
+		return nil, "", err
 	}
-	if s.vaultControl == nil {
-		return ErrVaultControlUnavailable
-	}
-	return nil
+	return s.resolveVaultControl(store)
 }
 
 func (s *Service) validateInteractionCall(ctx context.Context, prompt ports.SecretPromptRequest) error {
@@ -90,25 +94,26 @@ func (s *Service) validateInteractionCall(ctx context.Context, prompt ports.Secr
 	return nil
 }
 
-func (s *Service) validateInteractiveControlCall(ctx context.Context, req InteractiveVaultControlRequest, allowConfirm bool) error {
-	if err := s.validateControlCall(ctx, req.Risk); err != nil {
-		return err
+func (s *Service) validateInteractiveControlCall(ctx context.Context, req InteractiveVaultControlRequest, allowConfirm bool) (ports.VaultControlPort, string, error) {
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
+		return nil, "", err
 	}
 	if !req.Prompt.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Prompt"))
+		return nil, "", domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Prompt"))
 	}
 	if cp, ok := req.ConfirmPrompt.Get(); ok {
 		if !allowConfirm {
-			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "ConfirmPrompt"))
+			return nil, "", domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "ConfirmPrompt"))
 		}
 		if !cp.IsValid() {
-			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ConfirmPrompt"))
+			return nil, "", domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ConfirmPrompt"))
 		}
 	}
 	if s.interaction == nil || !s.interaction.CanInteract() {
-		return domi18n.WrapSentinel(ErrInteractionUnavailable, ports.ErrInteractionUnavailable)
+		return nil, "", domi18n.WrapSentinel(ErrInteractionUnavailable, ports.ErrInteractionUnavailable)
 	}
-	return nil
+	return ctrl, resolvedStore, nil
 }
 
 // BuildGateRequest 构造强类型 GateRequest[C]，供 credential 与 inventory 用例共享统一能力绑定与门控装配。

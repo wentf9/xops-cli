@@ -21,8 +21,11 @@ type ServiceConfig struct {
 	Gate gate.Authorizer
 	// Vault 是必填的全作用域凭据存储端口。
 	Vault ports.SecretVault
-	// VaultControl 可选注入凭据库初始化/解锁/锁定/状态控制端口。
+	// VaultControl 可选注入默认单库凭据初始化/解锁/锁定/状态控制端口（保持向后兼容）。
 	VaultControl ports.VaultControlPort
+	// VaultControlRouter 可选注入按存储名路由的多离线凭据库控制面路由器（ADR-018）；
+	// 与 VaultControl 可同时注入：显式指定请求 Store 时经路由器按 store 名路由，未指定时回退默认 VaultControl。
+	VaultControlRouter ports.VaultControlRouter
 	// Store 可选注入资产配置存储端口（执行 VaultSagaFSM、5 位置引用检查与安全删除时必填）。
 	Store ports.InventoryStore
 	// Interaction 可选注入交互式输入端口（执行 *Interactive 方法时必填）。
@@ -41,15 +44,16 @@ type ServiceConfig struct {
 //xops:opaque
 //xops:failclosed
 type Service struct {
-	gate         gate.Authorizer
-	vault        ports.SecretVault
-	vaultControl ports.VaultControlPort
-	store        ports.InventoryStore
-	interaction  ports.InteractionPort
-	clock        ports.Clock
-	entropy      ports.Entropy
-	pendingRefs  PendingSecretRefProvider
-	valid        bool
+	gate               gate.Authorizer
+	vault              ports.SecretVault
+	vaultControl       ports.VaultControlPort
+	vaultControlRouter ports.VaultControlRouter
+	store              ports.InventoryStore
+	interaction        ports.InteractionPort
+	clock              ports.Clock
+	entropy            ports.Entropy
+	pendingRefs        PendingSecretRefProvider
+	valid              bool
 }
 
 // NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）并构造凭据用例服务 Service。
@@ -65,20 +69,23 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Entropy"))
 	}
 	return &Service{
-		gate:         cfg.Gate,
-		vault:        cfg.Vault,
-		vaultControl: cfg.VaultControl,
-		store:        cfg.Store,
-		interaction:  cfg.Interaction,
-		clock:        cfg.Clock,
-		entropy:      cfg.Entropy,
-		pendingRefs:  cfg.PendingRefs,
-		valid:        true,
+		gate:               cfg.Gate,
+		vault:              cfg.Vault,
+		vaultControl:       cfg.VaultControl,
+		vaultControlRouter: cfg.VaultControlRouter,
+		store:              cfg.Store,
+		interaction:        cfg.Interaction,
+		clock:              cfg.Clock,
+		entropy:            cfg.Entropy,
+		pendingRefs:        cfg.PendingRefs,
+		valid:              true,
 	}, nil
 }
 
 // StatusRequest 描述查询凭据库状态的只读授权请求。
 type StatusRequest struct {
+	// Store 可选指定目标凭据存储名（经 VaultControlRouter 路由）；为空时兼容回退默认 VaultControl。
+	Store           string
 	Risk            algebraic.Option[security.RiskLevel]
 	Approval        algebraic.Option[gate.ApprovalSubmission]
 	OperationStream *events.OperationStream
@@ -86,6 +93,8 @@ type StatusRequest struct {
 
 // VaultControlRequest 描述凭据库初始化、解锁或锁定操作的授权请求（绝不含明文）。
 type VaultControlRequest struct {
+	// Store 可选指定目标凭据存储名（经 VaultControlRouter 路由）；为空时兼容回退默认 VaultControl。
+	Store           string
 	ScopeSummary    string
 	Risk            algebraic.Option[security.RiskLevel]
 	Approval        algebraic.Option[gate.ApprovalSubmission]
@@ -94,6 +103,8 @@ type VaultControlRequest struct {
 
 // InteractiveVaultControlRequest 描述经 InteractionPort.PromptSecret 采集主口令的凭据库控制请求。
 type InteractiveVaultControlRequest struct {
+	// Store 可选指定目标凭据存储名（经 VaultControlRouter 路由）；为空时兼容回退默认 VaultControl。
+	Store string
 	// Prompt 是首次主口令输入提示规格。
 	Prompt ports.SecretPromptRequest
 	// ConfirmPrompt 可选二次确认提示规格（仅 InitInteractive 使用，非零值时执行常量时间 Equal 核验）。
@@ -120,16 +131,23 @@ func (s *Service) Status(ctx context.Context, req StatusRequest) (ports.VaultSta
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateControlCall(ctx, req.Risk); err != nil {
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
 		return zeroVal[ports.VaultStatus](), err
 	}
-	gateReq, err := buildInspectGateRequest("vault_status", "", nil, req.Risk.OrElse(security.RiskSafe), "inspect vault status", req.Approval, req.OperationStream)
+	var params map[string]string
+	summary := "inspect vault status"
+	if resolvedStore != "" {
+		params = map[string]string{"store": resolvedStore}
+		summary = "inspect vault status " + resolvedStore
+	}
+	gateReq, err := buildInspectGateRequest("vault_status", "", params, req.Risk.OrElse(security.RiskSafe), summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return zeroVal[ports.VaultStatus](), domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
 	var out ports.VaultStatus
 	err = gate.WithAuthorized[security.CapInspect](ctx, s.gate, gateReq, func(authCtx context.Context, _ gate.Authorized[security.CapInspect]) error {
-		st, stErr := s.vaultControl.Status(authCtx)
+		st, stErr := ctrl.Status(authCtx)
 		if stErr != nil {
 			return stErr
 		}
@@ -152,14 +170,15 @@ func (s *Service) Init(
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateControlCall(ctx, req.Risk); err != nil {
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
 		return err
 	}
 	if !pass.IsValid() {
 		return ErrInvalidSecretBox
 	}
-	return s.runVaultControlMutation(ctx, "vault_init", req, func(authCtx context.Context) error {
-		return s.vaultControl.Init(authCtx, pass)
+	return s.runVaultControlMutation(ctx, "vault_init", resolvedStore, req, func(authCtx context.Context) error {
+		return ctrl.Init(authCtx, pass)
 	})
 }
 
@@ -175,27 +194,30 @@ func (s *Service) InitInteractive(ctx context.Context, req InteractiveVaultContr
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateInteractiveControlCall(ctx, req, true); err != nil {
+	ctrl, resolvedStore, err := s.validateInteractiveControlCall(ctx, req, true)
+	if err != nil {
 		return err
 	}
 	ctrlReq := VaultControlRequest{
+		Store:           req.Store,
 		ScopeSummary:    req.ScopeSummary,
 		Risk:            req.Risk,
 		Approval:        req.Approval,
 		OperationStream: req.OperationStream,
 	}
-	return s.runVaultControlMutation(ctx, "vault_init", ctrlReq, func(authCtx context.Context) error {
+	return s.runVaultControlMutation(ctx, "vault_init", resolvedStore, ctrlReq, func(authCtx context.Context) error {
 		return s.interaction.PromptSecret(authCtx, req.Prompt, func(first *secret.SecretBox) error {
 			if confirmReq, hasConfirm := req.ConfirmPrompt.Get(); hasConfirm {
-				return s.confirmAndInitVault(authCtx, confirmReq, first)
+				return s.confirmAndInitVault(authCtx, ctrl, confirmReq, first)
 			}
-			return s.vaultControl.Init(authCtx, first)
+			return ctrl.Init(authCtx, first)
 		})
 	})
 }
 
 func (s *Service) confirmAndInitVault(
 	ctx context.Context,
+	ctrl ports.VaultControlPort,
 	confirmReq ports.SecretPromptRequest,
 	//xops:borrowed
 	first *secret.SecretBox,
@@ -204,7 +226,7 @@ func (s *Service) confirmAndInitVault(
 		if !first.Equal(second) {
 			return ErrPassphraseConfirmMismatch
 		}
-		return s.vaultControl.Init(ctx, first)
+		return ctrl.Init(ctx, first)
 	})
 }
 
@@ -218,14 +240,15 @@ func (s *Service) Unlock(
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateControlCall(ctx, req.Risk); err != nil {
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
 		return err
 	}
 	if !pass.IsValid() {
 		return ErrInvalidSecretBox
 	}
-	return s.runVaultControlMutation(ctx, "vault_unlock", req, func(authCtx context.Context) error {
-		return s.vaultControl.Unlock(authCtx, pass)
+	return s.runVaultControlMutation(ctx, "vault_unlock", resolvedStore, req, func(authCtx context.Context) error {
+		return ctrl.Unlock(authCtx, pass)
 	})
 }
 
@@ -241,18 +264,20 @@ func (s *Service) UnlockInteractive(ctx context.Context, req InteractiveVaultCon
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateInteractiveControlCall(ctx, req, false); err != nil {
+	ctrl, resolvedStore, err := s.validateInteractiveControlCall(ctx, req, false)
+	if err != nil {
 		return err
 	}
 	ctrlReq := VaultControlRequest{
+		Store:           req.Store,
 		ScopeSummary:    req.ScopeSummary,
 		Risk:            req.Risk,
 		Approval:        req.Approval,
 		OperationStream: req.OperationStream,
 	}
-	return s.runVaultControlMutation(ctx, "vault_unlock", ctrlReq, func(authCtx context.Context) error {
+	return s.runVaultControlMutation(ctx, "vault_unlock", resolvedStore, ctrlReq, func(authCtx context.Context) error {
 		return s.interaction.PromptSecret(authCtx, req.Prompt, func(pass *secret.SecretBox) error {
-			return s.vaultControl.Unlock(authCtx, pass)
+			return ctrl.Unlock(authCtx, pass)
 		})
 	})
 }
@@ -262,11 +287,12 @@ func (s *Service) Lock(ctx context.Context, req VaultControlRequest) error {
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
 	}
-	if err := s.validateControlCall(ctx, req.Risk); err != nil {
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
 		return err
 	}
-	return s.runVaultControlMutation(ctx, "vault_lock", req, func(authCtx context.Context) error {
-		return s.vaultControl.Lock(authCtx)
+	return s.runVaultControlMutation(ctx, "vault_lock", resolvedStore, req, func(authCtx context.Context) error {
+		return ctrl.Lock(authCtx)
 	})
 }
 

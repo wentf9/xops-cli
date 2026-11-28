@@ -299,7 +299,8 @@ func replaceSecretInIdentities(idents []inventory.Identity, oldRef, newRef secre
 func replaceSecretInAuth(auth inventory.AuthMethod, oldRef, newRef secret.Ref) (inventory.AuthMethod, int, error) {
 	switch v := auth.(type) {
 	case *inventory.AuthPassword:
-		if !v.PasswordRef().Equal(oldRef) {
+		ref, ok := v.PasswordRef().Get()
+		if !ok || !ref.Equal(oldRef) {
 			return v, 0, nil
 		}
 		next, err := inventory.NewAuthPassword(newRef)
@@ -412,7 +413,7 @@ func replaceSecretInNodes(nodes []inventory.Node, oldRef, newRef secret.Ref) ([]
 		updated, err := inventory.NewNode(inventory.NodeSpec{
 			ID: n.ID(), HostRef: n.HostRef(), IdentityRef: n.IdentityRef(),
 			Aliases: n.Aliases(), Tags: n.Tags(), Proxy: n.Proxy(), Execution: n.Execution(),
-			Options: n.Options(), PrivilegePasswordRef: algebraic.Some(newRef),
+			Options: n.Options(), Privilege: n.Privilege(), PrivilegePasswordRef: algebraic.Some(newRef),
 			Origin: n.Origin(), Description: n.Description(),
 		})
 		if err != nil {

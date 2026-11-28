@@ -147,6 +147,7 @@ type DoctorRequest struct {
 type DoctorReport struct {
 	Healthy            bool                                `json:"healthy"`
 	VaultStatus        algebraic.Option[ports.VaultStatus] `json:"vault_status,omitzero"`
+	StoreStatuses      map[string]ports.VaultStatus        `json:"store_statuses,omitzero"`
 	ReferencedCount    int                                 `json:"referenced_count"`
 	DistinctRefCount   int                                 `json:"distinct_ref_count"`
 	ActivePendingCount int                                 `json:"active_pending_count"`
@@ -154,8 +155,10 @@ type DoctorReport struct {
 }
 
 type vaultDoctorState struct {
-	knownStores []string
-	unlocked    bool
+	knownStores   []string
+	unlocked      bool
+	lockedStores  map[string]bool
+	storeStatuses map[string]ports.VaultStatus
 }
 
 // Doctor 经 CapInspect 鉴权执行严格只读凭据系统诊断（不修改存储、不调用 box.Use、不泄露明文）。
@@ -181,26 +184,33 @@ func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, 
 
 // VaultSecretCheckSpec 定义共享只读 Vault 状态、存储注册表与凭据探活检查的入参规格（供 credential 与 inventory 复用）。
 type VaultSecretCheckSpec struct {
-	Vault            ports.SecretVault
-	VaultControl     ports.VaultControlPort
-	AllRefs          []inventory.SecretReference
-	GraphKnownStores []string
-	ExtraKnownStores []string
-	ProbeSecrets     bool
+	Vault              ports.SecretVault
+	VaultControl       ports.VaultControlPort
+	VaultControlRouter ports.VaultControlRouter
+	AllRefs            []inventory.SecretReference
+	GraphKnownStores   []string
+	ExtraKnownStores   []string
+	ProbeSecrets       bool
 }
 
 // VaultSecretCheckResult 封装共享只读 Vault 与凭据诊断结果（零明文、零副作用）。
 type VaultSecretCheckResult struct {
-	VaultStatus algebraic.Option[ports.VaultStatus]
-	Findings    []DoctorFinding
+	VaultStatus   algebraic.Option[ports.VaultStatus]
+	StoreStatuses map[string]ports.VaultStatus
+	Findings      []DoctorFinding
 }
 
 // InspectVaultAndSecrets 执行只读 Vault 生命周期检查、权威存储注册表核验与可选 SecretVault.WithSecret 零明文探活。
-// 权威 KnownStores 基线优先取实时 VaultStatus 与 ExtraKnownStores；绝不将陈旧 GraphKnownStores 并入实时基线，
+// 权威 KnownStores 基线优先取实时 VaultStatus / VaultControlRouter 与 ExtraKnownStores；绝不将陈旧 GraphKnownStores 并入实时基线，
 // 仅在不存在实时存储源时才回退使用 GraphKnownStores，确保已下线存储的 unknown_secret_store 告警可达。
 func InspectVaultAndSecrets(ctx context.Context, spec VaultSecretCheckSpec) VaultSecretCheckResult {
 	var res VaultSecretCheckResult
-	vState := checkVaultControlStatus(ctx, spec.VaultControl, spec.Vault != nil, &res)
+	var vState vaultDoctorState
+	if spec.VaultControlRouter != nil {
+		vState = inspectRoutedVaultControls(ctx, spec.VaultControlRouter, spec.VaultControl, spec.Vault != nil, &res)
+	} else {
+		vState = checkVaultControlStatus(ctx, spec.VaultControl, spec.Vault != nil, &res)
+	}
 	authoritativeStores := MergeSortedUniqueStrings(spec.ExtraKnownStores, vState.knownStores)
 	if len(authoritativeStores) == 0 {
 		authoritativeStores = MergeSortedUniqueStrings(spec.GraphKnownStores, nil)
@@ -214,9 +224,22 @@ func InspectVaultAndSecrets(ctx context.Context, spec VaultSecretCheckSpec) Vaul
 		return res
 	}
 	if vState.unlocked {
-		probeDistinctSecrets(ctx, spec.Vault, collectDistinctRefs(spec.AllRefs), &res)
+		probeDistinctSecrets(ctx, spec.Vault, filterUnlockedSecretRefs(collectDistinctRefs(spec.AllRefs), vState.lockedStores), &res)
 	}
 	return res
+}
+
+func filterUnlockedSecretRefs(refs []secret.Ref, lockedStores map[string]bool) []secret.Ref {
+	if len(lockedStores) == 0 || len(refs) == 0 {
+		return refs
+	}
+	out := make([]secret.Ref, 0, len(refs))
+	for _, ref := range refs {
+		if !lockedStores[ref.Store()] {
+			out = append(out, ref)
+		}
+	}
+	return out
 }
 
 func (s *Service) runDoctor(ctx context.Context, req DoctorRequest) (DoctorReport, error) {
@@ -231,13 +254,15 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest) (DoctorRepor
 	rep.DistinctRefCount = len(collectDistinctRefs(allRefs))
 
 	checkRes := InspectVaultAndSecrets(ctx, VaultSecretCheckSpec{
-		Vault:            s.vault,
-		VaultControl:     s.vaultControl,
-		AllRefs:          allRefs,
-		GraphKnownStores: graphStores,
-		ProbeSecrets:     !req.SkipSecretProbe,
+		Vault:              s.vault,
+		VaultControl:       s.vaultControl,
+		VaultControlRouter: s.vaultControlRouter,
+		AllRefs:            allRefs,
+		GraphKnownStores:   graphStores,
+		ProbeSecrets:       !req.SkipSecretProbe,
 	})
 	rep.VaultStatus = checkRes.VaultStatus
+	rep.StoreStatuses = checkRes.StoreStatuses
 	for _, f := range checkRes.Findings {
 		rep.Findings = append(rep.Findings, f)
 		if f.Severity == DoctorSeverityError {

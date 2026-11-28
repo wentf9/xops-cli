@@ -24,11 +24,14 @@ const (
 )
 
 // Handler 返回完整的 Streamable HTTP MCP 与 10 GiB 流式传输 http.Handler；
-// 供 ServeHTTPListener / ListenAndServeHTTP 及本地回环集成测试直接挂载，全部端点均受 Host/Origin/Session/Halted 保护。
+// 供 ServeHTTPListener / ListenAndServeHTTP 及本地回环集成测试直接挂载：
+//   - 全部端点均受 Host / Origin（DNS 重绑定与 CSRF）保护；
+//   - 配置 TokenVerifier 时，/mcp 与 /transfers/* 强制执行独立并发槽保护的 Bearer Token 鉴权；
+//   - /healthz 保持最小无敏感信息健康探针（免鉴权且不受鉴权并发槽阻塞）。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp", s.handleMCPHTTP)
-	mux.HandleFunc("/transfers/", s.handleTransferHTTP)
+	mux.HandleFunc("/mcp", s.requireHTTPBearerAuth(s.handleMCPHTTP))
+	mux.HandleFunc("/transfers/", s.requireHTTPBearerAuth(s.handleTransferHTTP))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s == nil || !s.valid {
@@ -43,9 +46,13 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// ListenAndServeHTTP 校验本地回环绑定地址（默认物理禁止非回环绑定），启动 Streamable HTTP 与 10 GiB 流式传输服务。
+// ListenAndServeHTTP 校验监听地址安全策略（默认物理禁止非回环监听；非回环监听强制要求配置 TokenVerifier），
+// 并启动 Streamable HTTP 与 10 GiB 流式传输服务。
 func (s *Server) ListenAndServeHTTP(ctx context.Context, addr string) error {
-	if err := validateHTTPBindAddr(addr, s.allowNonLoopbackHTTP); err != nil {
+	if s == nil || !s.valid {
+		return ErrServerNotInitialized
+	}
+	if err := validateHTTPBindPolicy(addr, s.allowNonLoopbackHTTP, s.tokenVerifier != nil); err != nil {
 		return err
 	}
 	var lc net.ListenConfig
@@ -57,10 +64,19 @@ func (s *Server) ListenAndServeHTTP(ctx context.Context, addr string) error {
 }
 
 // ServeHTTPListener 在调用方传入的 TCP 监听器上运行受 core/conc.Nursery 监督的 Streamable HTTP 服务：
-// 启动前自动执行 Prepare（O(1) 崩溃审计对账 + RecoverJournals），取消或 Close 时同步优雅排空（0 goleak）。
+// 启动前强制核验监听地址的非回环与 TokenVerifier 门槛并执行 Prepare（O(1) 崩溃审计对账 + RecoverJournals），
+// 取消或 Close 时同步优雅排空（0 goleak）。
 func (s *Server) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
 	if ln == nil {
 		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "net.Listener"))
+	}
+	if s == nil || !s.valid {
+		_ = ln.Close()
+		return ErrServerNotInitialized
+	}
+	if err := validateHTTPListenerPolicy(ln, s.allowNonLoopbackHTTP, s.tokenVerifier != nil); err != nil {
+		_ = ln.Close()
+		return err
 	}
 	runCtx, cleanup, err := s.beginTransport(ctx)
 	if err != nil {

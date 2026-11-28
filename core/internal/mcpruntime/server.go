@@ -32,6 +32,9 @@ const (
 	defaultHTTPChunkSize      = 1 << 20  // 1 MiB 10 GiB HTTP 流式分片大小
 	minHTTPChunkSize          = 4 << 10  // 4 KiB 最小 HTTP 分片
 	defaultMaxHTTPSessions    = 64
+	defaultMaxAuthConcurrency = 64   // 默认独立 HTTP Bearer 鉴权并发槽上限
+	maxAllowedAuthConcurrency = 4096 // HTTP Bearer 鉴权并发槽硬上限
+	maxBearerTokenBytes       = 4096 // 单次 HTTP Bearer 令牌核验最大字节上限
 	defaultHTTPReadHeaderTime = 10 * time.Second
 	defaultHTTPShutdownTime   = 5 * time.Second
 )
@@ -83,6 +86,16 @@ type ServerConfig struct {
 	HTTPShutdownTimeout     algebraic.Option[algebraic.Duration]
 	PruneSupersededJournals bool
 	FailOnCorruptJournal    bool
+
+	// TokenVerifier 为可选并发安全只读 HTTP Bearer 令牌核验回调（零常驻 SecretBox、零明文白名单扩张）；
+	// 启用后对 /mcp 与 /transfers/* 强制鉴权（/healthz 保持无敏免鉴权）；
+	// 当 AllowNonLoopbackHTTP == true 或监听地址非回环时必填，否则启动期 fail-closed 拒绝。
+	TokenVerifier func(ctx context.Context, token []byte) (bool, error)
+	// PublicURL 为可选对外公开访问基址（显式 http/https origin，用于反代与非回环部署）；
+	// 配置后自动将其规范 Host 与 Origin 并入 HTTP 校验白名单。
+	PublicURL string
+	// MaxAuthConcurrency 指定独立于 SSE 长连接的 HTTP Bearer 鉴权并发槽上限（默认 64，上限 4096）。
+	MaxAuthConcurrency int
 }
 
 // TransferRecoverySummary 记录单条传输任务在启动期恢复扫描中的脱敏摘要（零副作用）。
@@ -159,6 +172,9 @@ type Server struct {
 	allowNonLoopbackHTTP  bool
 	allowedOrigins        []string
 	allowedHosts          []string
+	publicURL             string
+	tokenVerifier         func(ctx context.Context, token []byte) (bool, error)
+	authSlots             chan struct{}
 	httpReadHeaderTimeout time.Duration
 	httpShutdownTimeout   time.Duration
 	pruneSuperseded       bool
@@ -215,7 +231,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, domi18n.WrapSentinel(ErrInvalidConfig, err)
 	}
-	maxMsg, chunkSize, maxSess, readHdr, shutDur := resolveServerDefaults(cfg)
+	publicOrigin, publicHost, err := parseCanonicalPublicURL(cfg.PublicURL)
+	if err != nil {
+		return nil, err
+	}
+	maxMsg, chunkSize, maxSess, maxAuth, readHdr, shutDur := resolveServerDefaults(cfg)
 	lifeCtx, lifeCancel := context.WithCancelCause(context.Background())
 	return &Server{
 		gate:                    cfg.Gate,
@@ -234,8 +254,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		httpChunkSize:           chunkSize,
 		maxHTTPSessions:         maxSess,
 		allowNonLoopbackHTTP:    cfg.AllowNonLoopbackHTTP,
-		allowedOrigins:          append([]string(nil), cfg.HTTPAllowedOrigins...),
-		allowedHosts:            append([]string(nil), cfg.HTTPAllowedHosts...),
+		allowedOrigins:          appendUniqueCaseFold(cfg.HTTPAllowedOrigins, publicOrigin),
+		allowedHosts:            appendUniqueCaseFold(cfg.HTTPAllowedHosts, publicHost),
+		publicURL:               publicOrigin,
+		tokenVerifier:           cfg.TokenVerifier,
+		authSlots:               make(chan struct{}, maxAuth),
 		httpReadHeaderTimeout:   readHdr,
 		httpShutdownTimeout:     shutDur,
 		pruneSuperseded:         cfg.PruneSupersededJournals,
@@ -259,17 +282,28 @@ func validateServerConfig(cfg ServerConfig) error {
 		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldRange, domi18n.Str("field", "HTTPChunkSize"), domi18n.Int64("value", cfg.HTTPChunkSize), domi18n.Int64("min", minHTTPChunkSize), domi18n.Uint64("max", fsm.MaxTransferChunkBytes))
 	case cfg.MaxHTTPSessions < 0:
 		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "MaxHTTPSessions"))
+	case cfg.MaxAuthConcurrency < 0 || cfg.MaxAuthConcurrency > maxAllowedAuthConcurrency:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldRange, domi18n.Str("field", "MaxAuthConcurrency"), domi18n.Int("value", cfg.MaxAuthConcurrency), domi18n.Int("min", 0), domi18n.Int("max", maxAllowedAuthConcurrency))
+	case cfg.AllowNonLoopbackHTTP && cfg.TokenVerifier == nil:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "TokenVerifier"))
 	}
+	return validateServerTimeoutsAndURL(cfg)
+}
+
+func validateServerTimeoutsAndURL(cfg ServerConfig) error {
 	if d, ok := cfg.HTTPReadHeaderTimeout.Get(); ok && !d.IsPositive() {
 		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "HTTPReadHeaderTimeout"))
 	}
 	if d, ok := cfg.HTTPShutdownTimeout.Get(); ok && !d.IsPositive() {
 		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "HTTPShutdownTimeout"))
 	}
+	if _, _, err := parseCanonicalPublicURL(cfg.PublicURL); err != nil {
+		return err
+	}
 	return nil
 }
 
-func resolveServerDefaults(cfg ServerConfig) (maxMsg, chunkSize int64, maxSess int, readHdr, shutDur time.Duration) {
+func resolveServerDefaults(cfg ServerConfig) (maxMsg, chunkSize int64, maxSess, maxAuth int, readHdr, shutDur time.Duration) {
 	maxMsg = cfg.MaxMessageBytes
 	if maxMsg == 0 {
 		maxMsg = defaultMaxMessageBytes
@@ -282,6 +316,10 @@ func resolveServerDefaults(cfg ServerConfig) (maxMsg, chunkSize int64, maxSess i
 	if maxSess == 0 {
 		maxSess = defaultMaxHTTPSessions
 	}
+	maxAuth = cfg.MaxAuthConcurrency
+	if maxAuth == 0 {
+		maxAuth = defaultMaxAuthConcurrency
+	}
 	readHdr = defaultHTTPReadHeaderTime
 	if d, ok := cfg.HTTPReadHeaderTimeout.Get(); ok {
 		readHdr = d.Std()
@@ -290,7 +328,15 @@ func resolveServerDefaults(cfg ServerConfig) (maxMsg, chunkSize int64, maxSess i
 	if d, ok := cfg.HTTPShutdownTimeout.Get(); ok {
 		shutDur = d.Std()
 	}
-	return maxMsg, chunkSize, maxSess, readHdr, shutDur
+	return maxMsg, chunkSize, maxSess, maxAuth, readHdr, shutDur
+}
+
+// PublicURL 返回规范化后的对外公开访问基址（未配置或 Server 未初始化时返回空串）。
+func (s *Server) PublicURL() string {
+	if s == nil || !s.valid {
+		return ""
+	}
+	return s.publicURL
 }
 
 func orString(v, fallback string) string {
