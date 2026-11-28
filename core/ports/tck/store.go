@@ -11,8 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/core/ports/tck/internal/tckutil"
 	"io"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -163,118 +163,16 @@ func RunJournalStoreSuite(t *testing.T, fx JournalStoreFixture) {
 		requireErrIs(t, store.Delete(context.Background(), missingID), ports.ErrNotFound, "Delete(missing)")
 	})
 	t.Run("AppendLoadRecoverAndDelete", func(t *testing.T) {
-		verifyJournalSingleGen(t, fx.NewStore(t))
+		tckutil.VerifyJournalSingleGen(t, fx.NewStore(t))
 	})
 	t.Run("DualGenerationRecoveryAndPrune", func(t *testing.T) {
-		verifyJournalDualGenAndPrune(t, fx.NewStore(t))
+		tckutil.VerifyJournalDualGenAndPrune(t, fx.NewStore(t))
 	})
 	if fx.CorruptGeneration != nil {
 		t.Run("SingleSideCorruptionIsolation", func(t *testing.T) {
-			verifyJournalCorruptionIsolation(t, fx.NewStore(t), fx.CorruptGeneration)
+			tckutil.VerifyJournalCorruptionIsolation(t, fx.NewStore(t), fx.CorruptGeneration)
 		})
 	}
-}
-func verifyJournalSingleGen(t *testing.T, store ports.JournalStore) {
-	t.Helper()
-	ctx := context.Background()
-	ent := NewDeterministicEntropy(21)
-	idA, err := security.NewOperationIDFrom(ent)
-	requireNoErr(t, err, "opA")
-	idB, err := security.NewOperationIDFrom(ent)
-	requireNoErr(t, err, "opB")
-	chainA := MustV2JournalChain(t, idA)
-	for _, rec := range chainA {
-		requireNoErr(t, store.Append(ctx, rec), "Append(chainA)")
-	}
-	chainB := MustV2JournalChain(t, idB)
-	requireNoErr(t, store.Append(ctx, chainB[0]), "Append(chainB[0])")
-	loaded, err := store.Load(ctx, idA)
-	requireNoErr(t, err, "Load(idA)")
-	requireTrue(t, slices.EqualFunc(loaded, chainA, fsm.TransferJournalRecord.Equal), "加载序列须与写入记录逐条一致")
-	state, _, _, err := fsm.RecoverTransferFromJournal(loaded)
-	requireNoErr(t, err, "RecoverTransferFromJournal")
-	requireTrue(t, state.Kind() == fsm.TransferKindCommitted, "完整 V2 链必须恢复为 Committed 态")
-	active, err := store.ListActive(ctx)
-	requireNoErr(t, err, "ListActive")
-	requireTrue(t, len(active) == 2 && active[0].Compare(active[1]) < 0, "ListActive 须确定性排序返回活跃传输 ID")
-	requireNoErr(t, store.Delete(ctx, idA), "Delete(idA)")
-	_, err = store.Load(ctx, idA)
-	requireErrIs(t, err, ports.ErrNotFound, "删除后 Load 须返回 ErrNotFound")
-	requireErrIs(t, store.Delete(ctx, idA), ports.ErrNotFound, "重复删除须返回 ErrNotFound")
-}
-func verifyJournalDualGenAndPrune(t *testing.T, store ports.JournalStore) {
-	t.Helper()
-	ctx := context.Background()
-	id, err := security.NewOperationIDFrom(NewDeterministicEntropy(61))
-	requireNoErr(t, err, "NewOperationIDFrom")
-	gen1 := MustV2JournalChainGen(t, id, 1)[:2]
-	gen2 := MustV2JournalChainGen(t, id, 2)
-	// 故意先写高世代再交错写低世代，验证 Load 按 (Generation, Seq) 确定性排序。
-	for _, rec := range gen2 {
-		requireNoErr(t, store.Append(ctx, rec), "Append(gen2)")
-	}
-	for _, rec := range gen1 {
-		requireNoErr(t, store.Append(ctx, rec), "Append(gen1)")
-	}
-	wantAll := append(slices.Clone(gen1), gen2...)
-	loaded, err := store.Load(ctx, id)
-	requireNoErr(t, err, "Load(dual)")
-	requireTrue(t, slices.EqualFunc(loaded, wantAll, fsm.TransferJournalRecord.Equal), "Load 须按 (Generation 升序, Seq 升序) 稳定返回")
-	snaps, err := store.LoadGenerations(ctx, id)
-	requireNoErr(t, err, "LoadGenerations")
-	requireTrue(t, len(snaps) == 2 && snaps[0].Generation() == 1 && snaps[1].Generation() == 2, "LoadGenerations 须按世代升序返回 [1, 2]")
-	requireTrue(t, !snaps[0].Corrupt() && !snaps[1].Corrupt(), "健康双代快照 Corrupt 须为 false")
-	st, _, _, err := fsm.RecoverTransferFromDualJournal(snaps[0].Records(), snaps[1].Records())
-	requireNoErr(t, err, "RecoverTransferFromDualJournal(dual)")
-	requireTrue(t, st.Kind() == fsm.TransferKindCommitted && fsm.TransferMetaOf(st).Generation() == 2, "双代恢复须采纳更高世代 Committed 态")
-	requireNoErr(t, store.PruneGeneration(ctx, id, 1), "PruneGeneration(1)")
-	requireErrIs(t, store.PruneGeneration(ctx, id, 1), ports.ErrNotFound, "重复 PruneGeneration(1) 须返回 ErrNotFound")
-	snaps2, err := store.LoadGenerations(ctx, id)
-	requireNoErr(t, err, "LoadGenerations(after prune 1)")
-	requireTrue(t, len(snaps2) == 1 && snaps2[0].Generation() == 2, "清理 Gen 1 后仅保留 Gen 2")
-	requireNoErr(t, store.PruneGeneration(ctx, id, 2), "PruneGeneration(2)")
-	active, err := store.ListActive(ctx)
-	requireNoErr(t, err, "ListActive(empty)")
-	requireTrue(t, len(active) == 0, "清空全部世代后 ListActive 须为空")
-}
-func verifyJournalCorruptionIsolation(t *testing.T, store ports.JournalStore, corrupt func(t *testing.T, s ports.JournalStore, id security.OperationID, gen uint64)) {
-	t.Helper()
-	ctx := context.Background()
-	ent := NewDeterministicEntropy(73)
-	// (a) 损坏高世代（Gen 2）：合并 Load 必须失败关闭，LoadGenerations 独立隔离 Gen 2（Records()==nil）且不污染 Gen 1，
-	// 绝不允许盲目丢弃损坏高世代并回退至更低世代。
-	idHi, err := security.NewOperationIDFrom(ent)
-	requireNoErr(t, err, "NewOperationIDFrom(idHi)")
-	gen1Hi := MustV2JournalChainGen(t, idHi, 1)[:2]
-	gen2Hi := MustV2JournalChainGen(t, idHi, 2)[:2]
-	for _, rec := range append(slices.Clone(gen1Hi), gen2Hi...) {
-		requireNoErr(t, store.Append(ctx, rec), "Append(idHi)")
-	}
-	corrupt(t, store, idHi, 2)
-	_, err = store.Load(ctx, idHi)
-	requireErrIs(t, err, ports.ErrCorruptData, "存在高世代损坏时合并 Load 须失败关闭并返回 ErrCorruptData")
-	snapsHi, err := store.LoadGenerations(ctx, idHi)
-	requireNoErr(t, err, "LoadGenerations(high-gen corrupt)")
-	requireTrue(t, len(snapsHi) == 2 && snapsHi[0].Generation() == 1 && !snapsHi[0].Corrupt() && snapsHi[0].Err() == nil && snapsHi[0].PartialRecords() == nil && slices.EqualFunc(snapsHi[0].Records(), gen1Hi, fsm.TransferJournalRecord.Equal), "健康 Gen 1 快照须完整保留且不受 Gen 2 损坏影响")
-	requireTrue(t, snapsHi[1].Generation() == 2 && snapsHi[1].Corrupt() && snapsHi[1].Err() != nil && snapsHi[1].Records() == nil, "损坏 Gen 2 快照须显式隔离且 Records() 为 nil")
-	// (b) 损坏低世代（Gen 1）而高世代（Gen 2 Committed）健康：隔离 Gen 1 损坏且前向恢复 Gen 2（零回退）。
-	idLo, err := security.NewOperationIDFrom(ent)
-	requireNoErr(t, err, "NewOperationIDFrom(idLo)")
-	gen1Lo := MustV2JournalChainGen(t, idLo, 1)[:2]
-	gen2Lo := MustV2JournalChainGen(t, idLo, 2)
-	for _, rec := range append(slices.Clone(gen1Lo), gen2Lo...) {
-		requireNoErr(t, store.Append(ctx, rec), "Append(idLo)")
-	}
-	corrupt(t, store, idLo, 1)
-	_, err = store.Load(ctx, idLo)
-	requireErrIs(t, err, ports.ErrCorruptData, "存在低世代损坏时合并 Load 须失败关闭并返回 ErrCorruptData")
-	snapsLo, err := store.LoadGenerations(ctx, idLo)
-	requireNoErr(t, err, "LoadGenerations(low-gen corrupt)")
-	requireTrue(t, len(snapsLo) == 2 && snapsLo[0].Generation() == 1 && snapsLo[0].Corrupt() && snapsLo[0].Err() != nil && snapsLo[0].Records() == nil, "损坏 Gen 1 快照须显式隔离报告")
-	requireTrue(t, snapsLo[1].Generation() == 2 && !snapsLo[1].Corrupt() && snapsLo[1].Err() == nil && slices.EqualFunc(snapsLo[1].Records(), gen2Lo, fsm.TransferJournalRecord.Equal), "健康高世代 Gen 2 不得被低世代 Gen 1 损坏毒化")
-	st, _, _, err := fsm.RecoverTransferFromJournal(snapsLo[1].Records())
-	requireNoErr(t, err, "RecoverTransferFromJournal(healthy higher Gen 2)")
-	requireTrue(t, st.Kind() == fsm.TransferKindCommitted && fsm.TransferMetaOf(st).Generation() == 2, "低世代损坏隔离后应可前向恢复健康高世代 Gen 2（Committed）")
 }
 
 // RunFormatImporterSuite 验证任意 FormatImporter 实现的格式命名规范、参数拒绝与有效 ImportBundle 产出契约。
@@ -338,9 +236,4 @@ func RunOpenSSHConfigSourceSuite(t *testing.T, fx OpenSSHConfigFixture) {
 		requireNoErr(t, layer.Validate(), "ResolveTier4(Some) 产出的 OptionLayer 须通过 Validate")
 	})
 }
-func graphsEqual(a, b inventory.Graph) bool {
-	return a.IsValid() && b.IsValid() &&
-		slices.EqualFunc(a.Hosts(), b.Hosts(), inventory.Host.Equal) &&
-		slices.EqualFunc(a.Identities(), b.Identities(), inventory.Identity.Equal) &&
-		slices.EqualFunc(a.Nodes(), b.Nodes(), inventory.Node.Equal)
-}
+func graphsEqual(a, b inventory.Graph) bool { return tckutil.GraphsEqual(a, b) }

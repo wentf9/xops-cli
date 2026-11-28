@@ -70,10 +70,64 @@ type ForwardHandle interface {
 	Close() error
 }
 
+// ForwardBindOptionsSpec 是构造不可变 ForwardBindOptions 的显式入参规格。
+type ForwardBindOptionsSpec struct {
+	GatewayPorts          option.GatewayPortsMode                      `json:"gateway_ports"`
+	StreamLocalBindUnlink algebraic.Option[bool]                       `json:"stream_local_bind_unlink,omitzero"`
+	StreamLocalBindMask   algebraic.Option[option.StreamLocalBindMask] `json:"stream_local_bind_mask,omitzero"`
+}
+
+// ForwardBindOptions 封装经校验的本地隧道转发绑定策略（GatewayPorts 与 StreamLocal 掩码/摘除策略）；零值恒无效（fail-closed）。
+//
+//xops:opaque
+//xops:failclosed
+type ForwardBindOptions struct {
+	s     ForwardBindOptionsSpec
+	valid bool
+}
+
+// DefaultForwardBindOptions 返回最严默认本地绑定策略（GatewayPortsNo，不覆盖 StreamLocalBindUnlink/Mask）。
+func DefaultForwardBindOptions() ForwardBindOptions {
+	return ForwardBindOptions{
+		s:     ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsNo},
+		valid: true,
+	}
+}
+
+// NewForwardBindOptions 校验并构造不可变 ForwardBindOptions：GatewayPortsUnset 归一为 GatewayPortsNo，
+// 拒绝未知枚举值、无效 StreamLocalBindMask 或产出 0000 全零不可访问套接字的 0777 掩码。
+func NewForwardBindOptions(spec ForwardBindOptionsSpec) (ForwardBindOptions, error) {
+	gw, err := pc.ValidateForwardBindOptions(spec.GatewayPorts, spec.StreamLocalBindMask, ErrInvalidArgument)
+	if err != nil {
+		return ForwardBindOptions{}, err
+	}
+	spec.GatewayPorts = gw
+	return ForwardBindOptions{s: spec, valid: true}, nil
+}
+func (o ForwardBindOptions) IsValid() bool {
+	return o.valid && o.s.GatewayPorts.IsSet() && pc.IsValidForwardBindMask(o.s.StreamLocalBindMask)
+}
+func (o ForwardBindOptions) IsZero() bool { return !o.IsValid() }
+func (o ForwardBindOptions) GatewayPorts() option.GatewayPortsMode {
+	return pc.OrZero(o.IsValid(), o.s.GatewayPorts)
+}
+func (o ForwardBindOptions) StreamLocalBindUnlink() algebraic.Option[bool] {
+	return pc.OrZero(o.IsValid(), o.s.StreamLocalBindUnlink)
+}
+func (o ForwardBindOptions) StreamLocalBindMask() algebraic.Option[option.StreamLocalBindMask] {
+	return pc.OrZero(o.IsValid(), o.s.StreamLocalBindMask)
+}
+func (o ForwardBindOptions) Equal(other ForwardBindOptions) bool {
+	return o.IsValid() && other.IsValid() && o.s.GatewayPorts == other.s.GatewayPorts &&
+		pc.OptEqualFunc(o.s.StreamLocalBindUnlink, other.s.StreamLocalBindUnlink, func(a, b bool) bool { return a == b }) &&
+		pc.OptEqualFunc(o.s.StreamLocalBindMask, other.s.StreamLocalBindMask, option.StreamLocalBindMask.Equal)
+}
+
 // ForwarderPort 定义 SSH 端口转发（-L/-R/-D）、StreamLocal 与 TUN 启动出站端口（P3-T2 <-> P4-T2 sshnet/forward）。
 type ForwarderPort interface {
-	// StartForward 启动受管隧道转发；transport 持留至 ForwardHandle.Close()（非 //xops:borrowed），须由 pool.RegisterLeaseHandleWith 传入池钉选视图。
-	StartForward(ctx context.Context, transport TunnelTransport, spec ForwardSpec) (ForwardHandle, error)
+	// StartForward 按 opts 绑定策略启动受管隧道转发；transport 持留至 ForwardHandle.Close()（非 //xops:borrowed），
+	// 须由 pool.RegisterLeaseHandleWith 传入池钉选视图；零值或无效 opts 须 fail-closed 返回 ErrInvalidArgument。
+	StartForward(ctx context.Context, transport TunnelTransport, spec ForwardSpec, opts ForwardBindOptions) (ForwardHandle, error)
 }
 
 // PrivilegeMethod 标识远端提权执行协议类别（sudo/su/doas）；零值 PrivilegeMethodInvalid 失败关闭。

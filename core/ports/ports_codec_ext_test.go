@@ -479,6 +479,60 @@ func TestDownstreamPortJSONCodecs(t *testing.T) {
 		`{"dialect":"posix","interpreter":"cmd","probe_stage":1}`,
 		`{"dialect":"posix","interpreter":"bash","probe_stage":3}`,
 	)
+
+	verifyForwardBindOptionsContract(t)
+}
+
+func verifyForwardBindOptionsContract(t *testing.T) {
+	t.Helper()
+	var zeroOpts ports.ForwardBindOptions
+	if zeroOpts.IsValid() || !zeroOpts.IsZero() || zeroOpts.GatewayPorts() != option.GatewayPortsUnset ||
+		zeroOpts.StreamLocalBindUnlink().IsSome() || zeroOpts.StreamLocalBindMask().IsSome() {
+		t.Fatalf("零值 ForwardBindOptions 必须 fail-closed 无效: %+v", zeroOpts)
+	}
+	defOpts := ports.DefaultForwardBindOptions()
+	if !defOpts.IsValid() || defOpts.IsZero() || defOpts.GatewayPorts() != option.GatewayPortsNo ||
+		defOpts.StreamLocalBindUnlink().IsSome() || defOpts.StreamLocalBindMask().IsSome() {
+		t.Fatalf("DefaultForwardBindOptions 异常: %+v", defOpts)
+	}
+	normUnset, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{})
+	if err != nil || !normUnset.Equal(defOpts) {
+		t.Fatalf("GatewayPortsUnset 须归一为 GatewayPortsNo: (%+v, %v)", normUnset, err)
+	}
+	mask0117, err := option.NewStreamLocalBindMask(0o117)
+	if err != nil {
+		t.Fatalf("NewStreamLocalBindMask(0117): %v", err)
+	}
+	customOpts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
+		GatewayPorts:          option.GatewayPortsClientSpecified,
+		StreamLocalBindUnlink: algebraic.Some(true),
+		StreamLocalBindMask:   algebraic.Some(mask0117),
+	})
+	var zeroMask option.StreamLocalBindMask
+	if err != nil || !customOpts.IsValid() || customOpts.GatewayPorts() != option.GatewayPortsClientSpecified ||
+		!customOpts.StreamLocalBindUnlink().OrElse(false) || !customOpts.StreamLocalBindMask().OrElse(zeroMask).Equal(mask0117) {
+		t.Fatalf("NewForwardBindOptions(custom) 失败: (%+v, %v)", customOpts, err)
+	}
+	assertJSONRoundTrip(t, "ForwardBindOptions(default)", defOpts,
+		`{"gateway_ports":"bogus"}`,
+		`{"stream_local_bind_mask":"0777"}`,
+		`{"gateway_ports":"no","extra":1}`,
+	)
+	assertJSONRoundTrip(t, "ForwardBindOptions(custom)", customOpts)
+	mask0777, err := option.NewStreamLocalBindMask(0o777)
+	if err != nil {
+		t.Fatalf("NewStreamLocalBindMask(0777): %v", err)
+	}
+	badSpecs := []ports.ForwardBindOptionsSpec{
+		{GatewayPorts: option.GatewayPortsMode(99)},
+		{StreamLocalBindMask: algebraic.Some(zeroMask)},
+		{StreamLocalBindMask: algebraic.Some(mask0777)},
+	}
+	for i, sp := range badSpecs {
+		if _, bErr := ports.NewForwardBindOptions(sp); !errors.Is(bErr, ports.ErrInvalidArgument) {
+			t.Fatalf("非法 ForwardBindOptionsSpec #%d 须返回 ErrInvalidArgument，实际 %v", i, bErr)
+		}
+	}
 }
 
 func verifyPrivilegeRequestPromptPatternCodecs(t *testing.T, cmd execution.CommandPlan, baseSudo ports.PrivilegeRequest) {

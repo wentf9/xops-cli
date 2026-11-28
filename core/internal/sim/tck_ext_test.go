@@ -567,6 +567,7 @@ func runDownstreamPortsTCK(t *testing.T) {
 			return h.(*sim.SimForwardHandle).OpenChannel(ctx)
 		},
 	})
+	verifySimForwarderLastBindOptions(t, openSimConn(t), fLocalUnix)
 	tck.RunTUNDeviceSuite(t, tck.TUNDeviceFixture{
 		NewDevice: func(*testing.T) ports.TUNDevicePort { return sim.NewSimTUNDevicePort() },
 		NewUnavailableDevice: func(*testing.T) ports.TUNDevicePort {
@@ -709,5 +710,30 @@ func TestSim_ClockOrderAndRandReplay(t *testing.T) {
 		if rA.Uint64() != rB.Uint64() {
 			t.Fatalf("SeededRand must be bit-for-bit deterministic")
 		}
+	}
+}
+
+func verifySimForwarderLastBindOptions(t *testing.T, tr ports.TunnelTransport, sp ports.ForwardSpec) {
+	t.Helper()
+	fwd := sim.NewSimForwarder()
+	mask, err := option.NewStreamLocalBindMask(0o117)
+	if err != nil {
+		t.Fatalf("NewStreamLocalBindMask: %v", err)
+	}
+	opts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
+		GatewayPorts:          option.GatewayPortsYes,
+		StreamLocalBindUnlink: algebraic.Some(true),
+		StreamLocalBindMask:   algebraic.Some(mask),
+	})
+	if err != nil {
+		t.Fatalf("NewForwardBindOptions: %v", err)
+	}
+	h, err := fwd.StartForward(context.Background(), tr, sp, opts)
+	if err != nil {
+		t.Fatalf("StartForward(custom opts): %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	if got := fwd.LastBindOptions(); !got.Equal(opts) {
+		t.Fatalf("LastBindOptions = %+v, 期望 %+v", got, opts)
 	}
 }

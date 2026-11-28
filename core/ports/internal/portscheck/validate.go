@@ -391,3 +391,29 @@ func ValidatePrivilegeRequestFields(
 	}
 	return nil
 }
+
+// ValidateForwardBindOptions 校验并归一化本地隧道转发绑定策略：
+// GatewayPortsUnset 归一为 GatewayPortsNo，拒绝未知枚举值、无效掩码或 0777（0000 全零不可访问套接字）。
+func ValidateForwardBindOptions(
+	gw option.GatewayPortsMode,
+	mask algebraic.Option[option.StreamLocalBindMask],
+	baseErr error,
+) (option.GatewayPortsMode, error) {
+	switch gw {
+	case option.GatewayPortsUnset:
+		gw = option.GatewayPortsNo
+	case option.GatewayPortsNo, option.GatewayPortsYes, option.GatewayPortsClientSpecified:
+	default:
+		return option.GatewayPortsUnset, FieldErr(baseErr, "gateway_ports")
+	}
+	if !IsValidForwardBindMask(mask) {
+		return option.GatewayPortsUnset, FieldErr(baseErr, "stream_local_bind_mask")
+	}
+	return gw, nil
+}
+
+// IsValidForwardBindMask 报告可选 StreamLocalBindMask 是否合法且不产出 0000 全零套接字权限位。
+func IsValidForwardBindMask(mask algebraic.Option[option.StreamLocalBindMask]) bool {
+	m, ok := mask.Get()
+	return !ok || (m.IsValid() && (^m.Value()&0o777) != 0)
+}

@@ -317,7 +317,7 @@ func RunShellProbeSuite(t *testing.T, fx ShellProbeFixture) {
 	})
 }
 
-// RunForwarderSuite 验证 ForwarderPort 启动与 ForwardHandle（IsValid/Done/幂等 Close）生命周期契约。
+// RunForwarderSuite 验证 ForwarderPort 启动、ForwardBindOptions 失败关闭守卫与 ForwardHandle（IsValid/Done/幂等 Close）生命周期契约。
 func RunForwarderSuite(t *testing.T, fx ForwarderFixture) {
 	t.Helper()
 	requireTrue(t, fx.NewForwarder != nil && len(fx.Specs) > 0, "ForwarderFixture 缺少必需字段")
@@ -325,24 +325,28 @@ func RunForwarderSuite(t *testing.T, fx ForwarderFixture) {
 		defer VerifyNoLeaks(t)
 		ctx := context.Background()
 		fwd, tr := fx.NewForwarder(t)
+		defOpts := ports.DefaultForwardBindOptions()
 		var nilCtx context.Context
 		var zeroSpec ports.ForwardSpec
-		_, err := fwd.StartForward(nilCtx, tr, fx.Specs[0])
+		var zeroOpts ports.ForwardBindOptions
+		_, err := fwd.StartForward(nilCtx, tr, fx.Specs[0], defOpts)
 		requireErrIs(t, err, ports.ErrNilContext, "StartForward(nil ctx)")
-		_, err = fwd.StartForward(ctx, nil, fx.Specs[0])
+		_, err = fwd.StartForward(ctx, nil, fx.Specs[0], defOpts)
 		requireErr(t, err, "StartForward(nil transport)")
-		_, err = fwd.StartForward(ctx, tr, zeroSpec)
+		_, err = fwd.StartForward(ctx, tr, zeroSpec, defOpts)
 		requireErr(t, err, "StartForward(zero spec)")
+		_, err = fwd.StartForward(ctx, tr, fx.Specs[0], zeroOpts)
+		requireErrIs(t, err, ports.ErrInvalidArgument, "StartForward(zero bind opts)")
 		_, err = ports.NewForwardSpec(ports.ForwardTUN, "tun0", "tun1")
 		requireErr(t, err, "NewForwardSpec(ForwardTUN) 必须拒绝，强制使用 NewForwardTUNSpec")
 		for _, sp := range fx.Specs {
-			verifySingleForwardHandle(t, ctx, fwd, tr, sp, fx.ExerciseHandle)
+			verifySingleForwardHandle(t, ctx, fwd, tr, sp, defOpts, fx.ExerciseHandle)
 		}
 	})
 }
-func verifySingleForwardHandle(t *testing.T, ctx context.Context, fwd ports.ForwarderPort, tr ports.TunnelTransport, sp ports.ForwardSpec, exercise func(context.Context, ports.ForwardHandle) error) {
+func verifySingleForwardHandle(t *testing.T, ctx context.Context, fwd ports.ForwarderPort, tr ports.TunnelTransport, sp ports.ForwardSpec, opts ports.ForwardBindOptions, exercise func(context.Context, ports.ForwardHandle) error) {
 	t.Helper()
-	h, sErr := fwd.StartForward(ctx, tr, sp)
+	h, sErr := fwd.StartForward(ctx, tr, sp, opts)
 	requireNoErr(t, sErr, "StartForward("+sp.Direction().String()+")")
 	requireTrue(t, h != nil && h.IsValid() && h.Spec().Equal(sp) && h.BoundAddr() != "", "ForwardHandle 元信息须有效")
 	if sp.Direction() == ports.ForwardTUN {

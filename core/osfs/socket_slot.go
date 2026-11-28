@@ -6,11 +6,9 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -82,10 +80,74 @@ func runPeerCredControl(conn *net.UnixConn, op func(fd uintptr) (PeerCred, error
 	return cred, opErr
 }
 
-// SocketSlotOptions 控制 WithSocketSlot 绑定本地 AF_UNIX 套接字时的冲突处置与权限策略。
+// SocketPeerPolicy 声明本地 AF_UNIX 套接字监听器的跨用户对端接入策略。
+// 零值 SocketPeerPolicyUnset 强制归一为最严 SocketPeerOwnerOnly（同 UID/同 SID，INV-A3）。
+//
+//xops:opaque
+//xops:failclosed
+type SocketPeerPolicy uint8
+
+const (
+	// SocketPeerPolicyUnset 为零值默认策略，强制归一为最严 SocketPeerOwnerOnly（INV-A3）。
+	SocketPeerPolicyUnset SocketPeerPolicy = SocketPeerPolicy(osfsutil.SocketPeerPolicyUnsetCode)
+	// SocketPeerOwnerOnly 强制每次 Accept 执行内核级同 UID（Unix）或同 SID（Windows）对端校验，
+	// 且要求套接字文件权限禁止任何非属主位（filePerm & 0o077 == 0）。
+	SocketPeerOwnerOnly SocketPeerPolicy = SocketPeerPolicy(osfsutil.SocketPeerOwnerOnlyCode)
+	// SocketPeerFilesystemPerm 显式授权在 Unix StreamLocal 本地转发放宽掩码时委托内核 VFS 文件权限裁决；
+	// ControlMaster 管理面与 SocketSlot.AcceptVerified 严禁受其影响，Windows 平台恒拒绝本策略。
+	SocketPeerFilesystemPerm SocketPeerPolicy = SocketPeerPolicy(osfsutil.SocketPeerFilesystemPermCode)
+)
+
+// String 返回 SocketPeerPolicy 的规范小写名称。
+func (p SocketPeerPolicy) String() string { return osfsutil.SocketPeerPolicyString(uint8(p)) }
+
+// IsValid 报告 p 是否为已登记的合法策略值（含零值 SocketPeerPolicyUnset）。
+func (p SocketPeerPolicy) IsValid() bool { return uint8(p) <= osfsutil.SocketPeerPolicyMaxKnownCode }
+
+// Effective 返回归一后的有效对端策略：零值与未知非法值一律 fail-closed 收敛为 SocketPeerOwnerOnly。
+func (p SocketPeerPolicy) Effective() SocketPeerPolicy {
+	if p == SocketPeerFilesystemPerm {
+		return SocketPeerFilesystemPerm
+	}
+	return SocketPeerOwnerOnly
+}
+
+// SocketSlotOptions 控制 WithSocketSlot 绑定本地 AF_UNIX 套接字时的冲突处置、权限位与对端接入策略。
+// 零值最严：ReplaceStale=false、FilePerm 归一为 0o600、PeerPolicy 归一为 SocketPeerOwnerOnly（INV-A3）。
 type SocketSlotOptions struct {
-	ReplaceStale bool        // 在目录锁内确证为 SocketProbeStale 后允许清理接管
-	FilePerm     fs.FileMode // 可选 Unix 套接字权限位（零值默认 0o600；仅允许低 9 位 <= 0o777，拒绝特殊模式位；Windows 维持 Owner-Only DACL）
+	ReplaceStale bool             // 在目录锁内确证为 SocketProbeStale 后允许清理接管
+	FilePerm     fs.FileMode      // 可选 Unix 套接字权限位（零值默认 0o600；仅允许低 9 位 <= 0o777，拒绝特殊模式位；非属主位须显式配 SocketPeerFilesystemPerm）
+	PeerPolicy   SocketPeerPolicy // 本地对端身份校验策略（零值 SocketPeerPolicyUnset 归一为 SocketPeerOwnerOnly）
+}
+
+// DefaultSocketSlotOptions 返回最严默认本地套接字槽位选项（0o600 + SocketPeerOwnerOnly + ReplaceStale=false）。
+func DefaultSocketSlotOptions() SocketSlotOptions {
+	return SocketSlotOptions{
+		FilePerm:   defaultFilePerm,
+		PeerPolicy: SocketPeerOwnerOnly,
+	}
+}
+
+// EffectiveFilePerm 返回归一后的有效套接字权限位（零值返回 0o600，含非法特殊权限位返回 0）。
+func (o SocketSlotOptions) EffectiveFilePerm() fs.FileMode {
+	if o.FilePerm == 0 {
+		return defaultFilePerm
+	}
+	if o.FilePerm&^fs.ModePerm != 0 {
+		return 0
+	}
+	return o.FilePerm
+}
+
+// EffectivePeerPolicy 返回归一后的有效对端接入策略（零值与未知值一律 fail-closed 收敛为 SocketPeerOwnerOnly）。
+func (o SocketSlotOptions) EffectivePeerPolicy() SocketPeerPolicy {
+	return o.PeerPolicy.Effective()
+}
+
+type resolvedSocketSlotOptions struct {
+	replaceStale bool
+	filePerm     fs.FileMode
+	peerPolicy   SocketPeerPolicy
 }
 
 // SocketSlot 表示 WithSocketSlot 在同步作用域内借出的独占本地 AF_UNIX 监听槽位（INV-A3）。
@@ -93,10 +155,11 @@ type SocketSlotOptions struct {
 //xops:opaque
 //xops:failclosed
 type SocketSlot struct {
-	path   ControlSocketPath
-	ln     *net.UnixListener
-	origID socketFileID
-	active atomic.Bool
+	path       ControlSocketPath
+	ln         *net.UnixListener
+	origID     socketFileID
+	peerPolicy SocketPeerPolicy
+	active     atomic.Bool
 }
 
 func (s *SocketSlot) IsActive() bool { return s != nil && s.active.Load() && s.ln != nil }
@@ -110,10 +173,15 @@ func (s *SocketSlot) Listener() net.Listener {
 	if s == nil {
 		return &borrowedUnixListener{}
 	}
-	return &borrowedUnixListener{ln: s.ln, active: &s.active}
+	return &borrowedUnixListener{
+		ln:         s.ln,
+		active:     &s.active,
+		peerPolicy: s.peerPolicy,
+		targetAddr: &net.UnixAddr{Net: "unix", Name: s.path.NativePath()},
+	}
 }
 
-// AcceptVerified 接受本地 AF_UNIX 连接并强制核验对端用户身份（失败立即关连并返回 ErrUnauthorizedPeer）。
+// AcceptVerified 接受本地 AF_UNIX 连接并强制核验对端用户身份（无视 PeerPolicy，失败立即关连并返回 ErrUnauthorizedPeer）。
 func (s *SocketSlot) AcceptVerified() (*net.UnixConn, PeerCred, error) {
 	if !s.IsActive() {
 		return nil, PeerCred{}, ports.ErrHandleExpired
@@ -144,18 +212,23 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return err
 	}
-	filePerm, err := resolveSocketFilePerm(opts.FilePerm)
+	filePerm, effPolicyCode, err := osfsutil.ResolveSocketSlotOptions(opts.FilePerm, uint8(opts.PeerPolicy), ErrInsecurePermissions)
 	if err != nil {
 		return err
 	}
+	resolved := resolvedSocketSlotOptions{
+		replaceStale: opts.ReplaceStale,
+		filePerm:     filePerm,
+		peerPolicy:   SocketPeerPolicy(effPolicyCode),
+	}
 	var slot *SocketSlot
 	if err := withSocketDirLockOS(ctx, path.Dir(), true, func() error {
-		if err := prepareSocketSlotLocked(ctx, path, opts.ReplaceStale); err != nil {
+		if err := prepareSocketSlotLocked(ctx, path, resolved.replaceStale); err != nil {
 			return err
 		}
-		ln, origID, err := listenSocketLockedOS(ctx, path, filePerm)
+		ln, origID, err := listenSocketLockedOS(ctx, path, resolved)
 		if err == nil {
-			slot = &SocketSlot{path: path, ln: ln, origID: origID}
+			slot = &SocketSlot{path: path, ln: ln, origID: origID, peerPolicy: resolved.peerPolicy}
 		}
 		return err
 	}); err != nil {
@@ -167,16 +240,6 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 		retErr = errors.Join(retErr, releaseSocketSlot(slot.path, slot.origID, slot.ln))
 	}()
 	return fn(slot)
-}
-func resolveSocketFilePerm(perm fs.FileMode) (fs.FileMode, error) {
-	if perm == 0 {
-		return defaultFilePerm, nil
-	}
-	if perm&^fs.ModePerm != 0 {
-		return 0, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPermInvalid,
-			domi18n.Str("perm", "0"+strconv.FormatUint(uint64(perm), 8)))
-	}
-	return perm, nil
 }
 
 func releaseSocketSlot(path ControlSocketPath, origID socketFileID, uln *net.UnixListener) error {
@@ -252,8 +315,7 @@ func prepareSocketSlotLocked(ctx context.Context, path ControlSocketPath, replac
 	}
 	return unlinkSameSocket(path.NativePath(), origID)
 }
-func listenUnixNoAutoUnlink(ctx context.Context, addr string) (*net.UnixListener, error) {
-	var lc net.ListenConfig
+func listenUnixWithConfig(ctx context.Context, addr string, lc net.ListenConfig) (*net.UnixListener, error) {
 	ln, err := lc.Listen(ctx, "unix", addr)
 	if err != nil {
 		return nil, osfsutil.PickIf(isAddrInUseOS(err) || errors.Is(err, os.ErrExist), osfsutil.WrapS(ErrSlotOccupied, err), osfsutil.MapOSError(err))
@@ -263,7 +325,7 @@ func listenUnixNoAutoUnlink(ctx context.Context, addr string) (*net.UnixListener
 		_ = ln.Close()
 		return nil, osfsutil.ErrField(ErrNotSocket, "unix_listener")
 	}
-	uln.SetUnlinkOnClose(false)
+	disableUnixListenerAutoUnlinkOS(uln)
 	return uln, nil
 }
 func unlinkSameSocket(target string, origID socketFileID) error {
@@ -290,8 +352,10 @@ func closeUnixListenerSafe(uln *net.UnixListener) error {
 }
 
 type borrowedUnixListener struct {
-	ln     *net.UnixListener
-	active *atomic.Bool
+	ln         *net.UnixListener
+	active     *atomic.Bool
+	peerPolicy SocketPeerPolicy
+	targetAddr *net.UnixAddr
 }
 
 func (b *borrowedUnixListener) isActive() bool {
@@ -301,7 +365,14 @@ func (b *borrowedUnixListener) Accept() (net.Conn, error) {
 	if !b.isActive() {
 		return nil, ports.ErrHandleExpired
 	}
-	// 与 AcceptVerified 同源 fail-closed 核验对端用户凭证，确保 net.Listener 视图绝无未授权接入旁路。
+	if b.peerPolicy == SocketPeerFilesystemPerm {
+		conn, err := b.ln.AcceptUnix()
+		if err != nil {
+			return nil, osfsutil.MapOSError(err)
+		}
+		return conn, nil
+	}
+	// 与 AcceptVerified 同源 fail-closed 核验对端用户凭证，确保未显式放权时绝无未授权接入旁路。
 	conn, _, err := verifyUnixConnPeer(b.ln.AcceptUnix())
 	if err != nil {
 		return nil, err
@@ -315,6 +386,9 @@ func (b *borrowedUnixListener) Close() error {
 	return b.ln.Close()
 }
 func (b *borrowedUnixListener) Addr() net.Addr {
+	if b != nil && b.targetAddr != nil {
+		return b.targetAddr
+	}
 	if b == nil || b.ln == nil {
 		return &net.UnixAddr{Net: "unix"}
 	}

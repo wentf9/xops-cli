@@ -229,16 +229,25 @@ func (p *SimShellProbe) ProbeShell(
 //
 //xops:opaque
 //xops:failclosed
-type SimForwarder struct{ simBase }
+type SimForwarder struct {
+	simBase
+	lastBindOpts ports.ForwardBindOptions
+}
 
 // NewSimForwarder 创建纯内存 SSH 隧道转发仿真器。
 func NewSimForwarder() *SimForwarder { return &SimForwarder{simBase: newSimBase(nil)} }
 
+// LastBindOptions 返回最近一次通过参数校验的 StartForward 绑定选项快照（供单测断言策略透传闭环）。
+func (f *SimForwarder) LastBindOptions() (out ports.ForwardBindOptions) {
+	return withLockRet(&f.simBase, out, func() ports.ForwardBindOptions { return f.lastBindOpts })
+}
+
 // StartForward 启动单条受管隧道转发并持留非借用 transport 直至 ForwardHandle.Close()（支持启动后持续打开新通道）。
-func (f *SimForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
-	if err := f.check(ctx, "forward.start", transport != nil, spec.IsValid()); err != nil {
+func (f *SimForwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts ports.ForwardBindOptions) (ports.ForwardHandle, error) {
+	if err := f.check(ctx, "forward.start", transport != nil, spec.IsValid(), opts.IsValid()); err != nil {
 		return nil, err
 	}
+	f.withLock(func() { f.lastBindOpts = opts })
 	bound, closer, err := memtree.OpenSimForwardChannel(ctx, transport, spec)
 	if err != nil {
 		return nil, err

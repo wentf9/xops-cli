@@ -5,7 +5,6 @@ package osfs
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -43,6 +42,7 @@ func isAddrInUseOS(err error) bool   { return errors.Is(err, windows.WSAEADDRINU
 func isSocketUnlinkRetryableOS(err error) bool {
 	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
+func disableUnixListenerAutoUnlinkOS(uln *net.UnixListener) { uln.SetUnlinkOnClose(false) }
 func inspectSocketEntryOS(nativePath string) (socketFileID, SocketProbeStatus, error) {
 	handle, info, openErr := openObjectHandleInfoNoFollow(nativePath, windows.READ_CONTROL)
 	if openErr != nil {
@@ -77,9 +77,13 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 	defer func() { _ = unlockFileOS(f) }()
 	return fn()
 }
-func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, _ fs.FileMode) (*net.UnixListener, socketFileID, error) {
+func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, opts resolvedSocketSlotOptions) (*net.UnixListener, socketFileID, error) {
+	// Windows AF_UNIX 仅支持 Owner-Only DACL 与同 SID 校验，严禁静默忽略非属主权限位或放权策略。
+	if opts.peerPolicy != SocketPeerOwnerOnly || opts.filePerm&0o077 != 0 {
+		return nil, socketFileID{}, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "windows_streamlocal_non_owner_mask"))
+	}
 	addr := path.NativePath()
-	uln, err := listenUnixNoAutoUnlink(ctx, addr)
+	uln, err := listenUnixWithConfig(ctx, addr, net.ListenConfig{})
 	if err != nil {
 		return nil, socketFileID{}, err
 	}

@@ -50,7 +50,8 @@ func isSocketUnlinkRetryableOS(error) bool        { return false }
 func withSocketDirLockOS(context.Context, string, bool, func() error) error {
 	return ports.ErrUnsupported
 }
-func listenSocketLockedOS(context.Context, ControlSocketPath) (*net.UnixListener, socketFileID, error) {
+func disableUnixListenerAutoUnlinkOS(*net.UnixListener) {}
+func listenSocketLockedOS(context.Context, ControlSocketPath, resolvedSocketSlotOptions) (*net.UnixListener, socketFileID, error) {
 	return nil, socketFileID{}, ports.ErrUnsupported
 }
 func queryPeerCredFD(uintptr) (PeerCred, error)         { return errUnsupportedPeer() }

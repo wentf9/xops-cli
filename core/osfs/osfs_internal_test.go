@@ -2,8 +2,10 @@ package osfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -139,5 +141,25 @@ func TestNormalizeWin32LongPathDeterministic(t *testing.T) {
 	surrogatePath := `C:\` + strings.Repeat("\U0001F512", 123) // 3 + 246 = 249 UTF-16 码元
 	if got := normalizeWin32LongPathWithResolver(surrogatePath, fullResolver, wd); got != `\\?\`+surrogatePath {
 		t.Fatalf("UTF-16 代理对超长路径 = %q", got)
+	}
+}
+
+// TestUnknownSocketPeerPolicyFailsClosed 在白盒包内验证未知枚举值 SocketPeerPolicy(99) 严格失败关闭。
+func TestUnknownSocketPeerPolicyFailsClosed(t *testing.T) {
+	badPolicy := SocketPeerPolicy(99)
+	if badPolicy.IsValid() || badPolicy.String() != "invalid" || badPolicy.Effective() != SocketPeerOwnerOnly {
+		t.Fatalf("未知 SocketPeerPolicy 必须 fail-closed: valid=%v str=%q eff=%v", badPolicy.IsValid(), badPolicy.String(), badPolicy.Effective())
+	}
+	sockPath, err := ValidateControlSocketPath(filepath.Join(t.TempDir(), "u.sock"))
+	if err != nil {
+		// 若宿主 $TMPDIR 超过 sun_path 上限则改用纯校验路径验证入口拦截。
+		sockPath = ControlSocketPath{dir: ".", name: "u.sock", native: "u.sock", valid: true}
+	}
+	called := false
+	if err := WithSocketSlot(context.Background(), sockPath, SocketSlotOptions{PeerPolicy: badPolicy}, func(*SocketSlot) error {
+		called = true
+		return nil
+	}); !errors.Is(err, ports.ErrInvalidArgument) || called {
+		t.Fatalf("未知 PeerPolicy 须返回 ErrInvalidArgument 且禁执行回调: err=%v called=%v", err, called)
 	}
 }

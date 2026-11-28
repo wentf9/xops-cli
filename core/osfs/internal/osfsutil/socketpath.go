@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -162,6 +163,56 @@ func SocketProbeStatusString(status uint8) string {
 		return names[status]
 	}
 	return names[SocketProbeUnknownCode]
+}
+
+// SocketPeerPolicy 底层连续编码与有效边界常量，由父包 osfs.SocketPeerPolicy 单源派生。
+const (
+	SocketPeerPolicyUnsetCode    uint8 = iota // 零值默认，强制归一为最严 SocketPeerOwnerOnly
+	SocketPeerOwnerOnlyCode                   // 强制内核级同 UID（Unix）/ 同 SID（Windows）对端校验
+	SocketPeerFilesystemPermCode              // 显式放权：委托内核 VFS 文件权限（仅 Unix 非属主掩码 StreamLocal）
+
+	SocketPeerPolicyMaxKnownCode = SocketPeerFilesystemPermCode
+)
+
+// SocketPeerPolicyString 将本地套接字对端策略底层码转换为规范小写名称。
+func SocketPeerPolicyString(policy uint8) string {
+	names := [SocketPeerPolicyMaxKnownCode + 1]string{
+		SocketPeerPolicyUnsetCode:    "unset",
+		SocketPeerOwnerOnlyCode:      "owner_only",
+		SocketPeerFilesystemPermCode: "filesystem_perm",
+	}
+	if int(policy) < len(names) {
+		return names[policy]
+	}
+	return "invalid"
+}
+
+// ResolveSocketSlotOptions 校验并归一化本地 AF_UNIX 套接字权限位与对端接入策略：
+//   - 零值 perm 归一为 DefaultFilePerm（0o600）；含高位特殊权限位一律拒绝；
+//   - 零值 policy 归一为 SocketPeerOwnerOnlyCode；未知枚举值一律拒绝；
+//   - 当有效策略为 SocketPeerOwnerOnlyCode 且 filePerm&0o077 != 0 时，fail-closed 返回以
+//     ports.ErrInvalidArgument 包装 errInsecure 的结构化错误，消除权限开放却按同 UID 拦截的矛盾。
+func ResolveSocketSlotOptions(perm fs.FileMode, policy uint8, errInsecure error) (fs.FileMode, uint8, error) {
+	filePerm := perm
+	if filePerm == 0 {
+		filePerm = DefaultFilePerm
+	}
+	if filePerm&^fs.ModePerm != 0 {
+		return 0, SocketPeerPolicyUnsetCode, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPermInvalid,
+			domi18n.Str("perm", "0"+strconv.FormatUint(uint64(filePerm), 8)))
+	}
+	if policy > SocketPeerPolicyMaxKnownCode {
+		return 0, SocketPeerPolicyUnsetCode, ErrField(ports.ErrInvalidArgument, "socket_peer_policy")
+	}
+	eff := policy
+	if eff == SocketPeerPolicyUnsetCode {
+		eff = SocketPeerOwnerOnlyCode
+	}
+	if eff == SocketPeerOwnerOnlyCode && filePerm&0o077 != 0 {
+		return 0, SocketPeerPolicyUnsetCode, domi18n.WrapS(ports.ErrInvalidArgument, errInsecure,
+			domi18n.KeyCommonPermInvalid, domi18n.Str("perm", "0"+strconv.FormatUint(uint64(filePerm), 8)))
+	}
+	return filePerm, eff, nil
 }
 
 // ValidateSocketCtxPath 校验套接字操作的上下文与路径有效性。

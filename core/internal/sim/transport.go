@@ -305,7 +305,7 @@ func (m *SimMuxSocket) Control(ctx context.Context, req ports.MuxControlRequest)
 	}
 	if req.Action() == ports.MuxActionForward && up != nil && fwd != nil {
 		if fs, has := req.Forward().Get(); has {
-			h, fErr := fwd.StartForward(ctx, up, fs)
+			h, fErr := fwd.StartForward(ctx, up, fs, ports.DefaultForwardBindOptions())
 			if fErr != nil {
 				return out, fErr
 			}
