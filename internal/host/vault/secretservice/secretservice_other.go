@@ -46,6 +46,29 @@ func (s *Store) WithSecret(ctx context.Context, ref secret.Ref, fn func(box *sec
 	return ports.ErrUnsupported
 }
 
+// WithLegacySecret 在非 Linux 平台上返回 ports.ErrUnsupported。
+//
+//xops:syncclosure
+//xops:borrowed
+func (s *Store) WithLegacySecret(ctx context.Context, store, item string, fn func(box *secret.SecretBox) error) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s == nil || !s.valid {
+		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostNotInitialized, i18n.Str("component", "secretservice.Store"))
+	}
+	if !isValidLegacyKey(store, item) {
+		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidSecretRef)
+	}
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	return ports.ErrUnsupported
+}
+
 // PutAndVerify 在非 Linux 平台上返回 ports.ErrUnsupported。
 func (s *Store) PutAndVerify(ctx context.Context, ref secret.Ref, box *secret.SecretBox) error {
 	if err := s.checkArgs(ctx, ref); err != nil {

@@ -3,7 +3,9 @@ package wincred_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -125,5 +127,94 @@ func TestWinCred_PutAndVerifyWrapsReadbackError(t *testing.T) {
 	})
 	if !errors.Is(err, ports.ErrSecretVerifyFailed) {
 		t.Fatalf("回读失败 PutAndVerify = %v, 期望 ErrSecretVerifyFailed", err)
+	}
+}
+
+type legacySpyWinCredBackend struct {
+	mem         *memWinCredBackend
+	writeCalls  atomic.Int32
+	deleteCalls atomic.Int32
+}
+
+func (b *legacySpyWinCredBackend) Read(target string) ([]byte, error) { return b.mem.Read(target) }
+func (b *legacySpyWinCredBackend) Write(target, user string, box *secret.SecretBox) error {
+	b.writeCalls.Add(1)
+	return b.mem.Write(target, user, box)
+}
+func (b *legacySpyWinCredBackend) Delete(target string) error {
+	b.deleteCalls.Add(1)
+	return b.mem.Delete(target)
+}
+
+func TestWinCred_LegacyTargetName(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	if got := wincred.LegacyTargetName("prod", "db-pass"); got != "xops:prod/db-pass" {
+		t.Fatalf("LegacyTargetName = %q, 期望 xops:prod/db-pass", got)
+	}
+	for _, tc := range [][2]string{{"", "i"}, {"s", ""}, {"s\x00x", "i"}, {"s", "i\x00x"}} {
+		if got := wincred.LegacyTargetName(tc[0], tc[1]); got != "" {
+			t.Fatalf("LegacyTargetName(%q, %q) = %q, 期望空串", tc[0], tc[1], got)
+		}
+	}
+}
+
+func TestWinCred_WithLegacySecretReadOnly(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	mem := newMemWinCredBackend(false)
+	mem.items["xops:legacy store/my:item"] = []byte("win-legacy-secret")
+	spy := &legacySpyWinCredBackend{mem: mem}
+	st, err := wincred.NewStoreWithBackend(spy)
+	if err != nil {
+		t.Fatalf("NewStoreWithBackend: %v", err)
+	}
+
+	if err := secret.WithBytes([]byte("win-legacy-secret"), func(want *secret.SecretBox) error {
+		return st.WithLegacySecret(ctx, "legacy store", "my:item", func(got *secret.SecretBox) error {
+			if !got.IsValid() || !got.Equal(want) {
+				t.Fatal("WithLegacySecret 返回明文不匹配")
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("WithLegacySecret 失败: %v", err)
+	}
+	if spy.writeCalls.Load() != 0 || spy.deleteCalls.Load() != 0 {
+		t.Fatalf("WithLegacySecret 严禁修改或删除旧条目: writes=%d deletes=%d", spy.writeCalls.Load(), spy.deleteCalls.Load())
+	}
+
+	missErr := st.WithLegacySecret(ctx, "legacy store", "missing", func(*secret.SecretBox) error { return nil })
+	if !errors.Is(missErr, ports.ErrNotFound) || !errors.Is(missErr, ports.ErrSecretNotFound) {
+		t.Fatalf("缺失旧条目 = %v, 期望匹配 ErrNotFound/ErrSecretNotFound", missErr)
+	}
+	assertWinCredLegacyGuards(t, st)
+}
+
+func assertWinCredLegacyGuards(t *testing.T, st *wincred.Store) {
+	t.Helper()
+	ctx := context.Background()
+	lockedSt, _ := wincred.NewStoreWithBackend(newMemWinCredBackend(true))
+	if err := lockedSt.WithLegacySecret(ctx, "s", "i", func(*secret.SecretBox) error { return nil }); !errors.Is(err, ports.ErrVaultLocked) {
+		t.Fatalf("锁定态 WithLegacySecret = %v, 期望 ErrVaultLocked", err)
+	}
+	var nilCtx context.Context
+	var zero wincred.Store
+	if err := st.WithLegacySecret(nilCtx, "s", "i", func(*secret.SecretBox) error { return nil }); !errors.Is(err, ports.ErrNilContext) {
+		t.Fatalf("nil ctx = %v, 期望 ErrNilContext", err)
+	}
+	if err := st.WithLegacySecret(ctx, "s", "i", nil); !errors.Is(err, ports.ErrNilCallback) {
+		t.Fatalf("nil fn = %v, 期望 ErrNilCallback", err)
+	}
+	if err := st.WithLegacySecret(ctx, "", "i", func(*secret.SecretBox) error { return nil }); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("空 store = %v, 期望 ErrInvalidArgument", err)
+	}
+	if err := zero.WithLegacySecret(ctx, "s", "i", func(*secret.SecretBox) error { return nil }); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 Store = %v, 期望 ErrInvalidArgument", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := wincred.NewStore().WithLegacySecret(ctx, "prod", "k1", func(*secret.SecretBox) error { return nil }); !errors.Is(err, ports.ErrUnsupported) {
+			t.Fatalf("非 Windows 默认后端 WithLegacySecret = %v, 期望 ErrUnsupported", err)
+		}
 	}
 }

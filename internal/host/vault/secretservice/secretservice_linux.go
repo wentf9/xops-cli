@@ -176,12 +176,16 @@ func (s *Store) Delete(ctx context.Context, ref secret.Ref) error {
 }
 
 func (s *Store) readRaw(ctx context.Context, ref secret.Ref) ([]byte, error) {
+	return s.readRawByAttrs(ctx, itemAttrs(ref))
+}
+
+func (s *Store) readRawByAttrs(ctx context.Context, attrs map[string]string) ([]byte, error) {
 	sess, err := s.openSession(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer sess.close(ctx)
-	itemPath, err := findUnlockedItem(ctx, sess.conn, ref)
+	itemPath, err := findUnlockedItemByAttrs(ctx, sess.conn, attrs)
 	if err != nil {
 		return nil, err
 	}
@@ -363,6 +367,10 @@ func (s *Store) tryOpenDHSession(ctx context.Context, conn *dbus.Conn, svc dbus.
 }
 
 func searchMatchingItems(ctx context.Context, conn *dbus.Conn, ref secret.Ref) (unlocked, locked []dbus.ObjectPath, err error) {
+	return searchMatchingItemsByAttrs(ctx, conn, itemAttrs(ref))
+}
+
+func searchMatchingItemsByAttrs(ctx context.Context, conn *dbus.Conn, attrs map[string]string) (unlocked, locked []dbus.ObjectPath, err error) {
 	coll := conn.Object(dbusServiceName, dbus.ObjectPath(dbusDefaultCollection))
 	if isLocked, lErr := isCollectionLocked(ctx, coll); lErr != nil {
 		return nil, nil, lErr
@@ -370,14 +378,14 @@ func searchMatchingItems(ctx context.Context, conn *dbus.Conn, ref secret.Ref) (
 		return nil, nil, ports.ErrVaultLocked
 	}
 	svc := conn.Object(dbusServiceName, dbus.ObjectPath(dbusServicePath))
-	if err := svc.CallWithContext(ctx, dbusIfaceService+".SearchItems", 0, itemAttrs(ref)).Store(&unlocked, &locked); err != nil {
+	if err := svc.CallWithContext(ctx, dbusIfaceService+".SearchItems", 0, attrs).Store(&unlocked, &locked); err != nil {
 		return nil, nil, mapDBusError(err)
 	}
 	return unlocked, locked, nil
 }
 
-func findUnlockedItem(ctx context.Context, conn *dbus.Conn, ref secret.Ref) (dbus.ObjectPath, error) {
-	unlocked, locked, err := searchMatchingItems(ctx, conn, ref)
+func findUnlockedItemByAttrs(ctx context.Context, conn *dbus.Conn, attrs map[string]string) (dbus.ObjectPath, error) {
+	unlocked, locked, err := searchMatchingItemsByAttrs(ctx, conn, attrs)
 	if err != nil {
 		return "", err
 	}

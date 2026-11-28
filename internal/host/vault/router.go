@@ -24,6 +24,10 @@ type RouterSpec struct {
 	Stores map[string]ports.SecretVault
 	// DefaultStore 可选默认后端：当 ref.Store() 未显式登记于 Stores 时回退使用；为空则严格失败关闭。
 	DefaultStore ports.SecretVault
+	// ReadOnlyStores 可选按存储名标记只读的集合；命中时自动以 ReadOnlyVault 包装（未知存储名失败关闭）。
+	ReadOnlyStores map[string]bool
+	// ReadOnly 为 true 时将路由器内全部后端（含 DefaultStore）统一以 ReadOnlyVault 包装为只读。
+	ReadOnly bool
 }
 
 // RouterVault 实现 ports.SecretVault，按 ref.Store() 将凭据请求确定性路由至对应后端；零值恒无效并失败关闭。
@@ -39,23 +43,51 @@ type RouterVault struct {
 	valid        bool
 }
 
-// NewRouterVault 校验注册表并构造不可变 RouterVault（深拷贝注册表防止外部并发篡改）。
+// NewRouterVault 校验注册表并构造不可变 RouterVault（深拷贝注册表防止外部并发篡改，并按策略包装只读装饰器）。
 func NewRouterVault(spec RouterSpec) (*RouterVault, error) {
 	if len(spec.Stores) == 0 && spec.DefaultStore == nil {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultRouterEmpty)
+	}
+	copied, err := buildRouterStores(spec)
+	if err != nil {
+		return nil, err
+	}
+	defStore, err := maybeWrapReadOnly(spec.DefaultStore, spec.ReadOnly)
+	if err != nil {
+		return nil, err
+	}
+	return &RouterVault{
+		stores:       copied,
+		defaultStore: defStore,
+		valid:        true,
+	}, nil
+}
+
+func buildRouterStores(spec RouterSpec) (map[string]ports.SecretVault, error) {
+	for k := range spec.ReadOnlyStores {
+		if _, exists := spec.Stores[k]; !exists {
+			return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultRouterInvalidStore, i18n.BoundStr("name", k))
+		}
 	}
 	copied := make(map[string]ports.SecretVault, len(spec.Stores))
 	for k, v := range spec.Stores {
 		if k == "" || v == nil {
 			return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultRouterInvalidStore, i18n.BoundStr("name", k))
 		}
-		copied[k] = v
+		wrapped, err := maybeWrapReadOnly(v, spec.ReadOnly || spec.ReadOnlyStores[k])
+		if err != nil {
+			return nil, err
+		}
+		copied[k] = wrapped
 	}
-	return &RouterVault{
-		stores:       copied,
-		defaultStore: spec.DefaultStore,
-		valid:        true,
-	}, nil
+	return copied, nil
+}
+
+func maybeWrapReadOnly(v ports.SecretVault, readOnly bool) (ports.SecretVault, error) {
+	if v == nil || !readOnly {
+		return v, nil
+	}
+	return NewReadOnlyVault(v)
 }
 
 // KnownStores 返回当前路由器显式登记的全部存储名称（按字典序排序）。
@@ -129,6 +161,7 @@ func (r *RouterVault) Close() error {
 }
 
 func appendCloseBackend(errs []error, seen map[ports.SecretVault]struct{}, b ports.SecretVault) []error {
+	b = unwrapVaultBackend(b)
 	if b == nil {
 		return errs
 	}
@@ -147,6 +180,17 @@ func appendCloseBackend(errs []error, seen map[ports.SecretVault]struct{}, b por
 		}
 	}
 	return errs
+}
+
+func unwrapVaultBackend(b ports.SecretVault) ports.SecretVault {
+	for u, ok := b.(vaultUnwrapper); ok; u, ok = b.(vaultUnwrapper) {
+		next := u.unwrapVault()
+		if next == nil || next == b {
+			break
+		}
+		b = next
+	}
+	return b
 }
 
 func (r *RouterVault) resolve(ctx context.Context, ref secret.Ref) (ports.SecretVault, error) {

@@ -37,3 +37,16 @@ func TestParseSessionBusUnixSocket(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyAttributes(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	attrs := secretservice.LegacyAttributes("legacy store", "db/pass")
+	if len(attrs) != 2 || attrs["xops-store"] != "legacy store" || attrs["xops-item"] != "db/pass" {
+		t.Fatalf("LegacyAttributes = %v, 期望 xops-store/xops-item 精确映射", attrs)
+	}
+	for _, tc := range [][2]string{{"", "a"}, {"a", ""}, {"a\x00b", "c"}, {"a", "b\x00c"}} {
+		if got := secretservice.LegacyAttributes(tc[0], tc[1]); got != nil {
+			t.Fatalf("LegacyAttributes(%q, %q) = %v, 期望 nil", tc[0], tc[1], got)
+		}
+	}
+}

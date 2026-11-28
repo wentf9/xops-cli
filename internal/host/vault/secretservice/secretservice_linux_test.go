@@ -38,11 +38,12 @@ import (
 )
 
 const (
-	helperSockEnv   = "XOPS_SS_MOCK_SOCK"
-	helperDHEnv     = "XOPS_SS_MOCK_DH"
-	helperLockedEnv = "XOPS_SS_MOCK_LOCKED"
-	helperDenyEnv   = "XOPS_SS_MOCK_DENY"
-	helperDupEnv    = "XOPS_SS_MOCK_DUP"
+	helperSockEnv       = "XOPS_SS_MOCK_SOCK"
+	helperDHEnv         = "XOPS_SS_MOCK_DH"
+	helperLockedEnv     = "XOPS_SS_MOCK_LOCKED"
+	helperDenyEnv       = "XOPS_SS_MOCK_DENY"
+	helperDupEnv        = "XOPS_SS_MOCK_DUP"
+	helperLegacySeedEnv = "XOPS_SS_MOCK_LEGACY_SEED"
 )
 
 const testDHPrimeHex = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1" +
@@ -108,6 +109,17 @@ func TestSecretServiceHelperProcess(t *testing.T) {
 		dupOnPut:  os.Getenv(helperDupEnv) == "1",
 		sessions:  make(map[dbus.ObjectPath][]byte),
 		items:     make(map[dbus.ObjectPath]*mockSSItem),
+	}
+	if seed := os.Getenv(helperLegacySeedEnv); seed != "" {
+		parts := strings.SplitN(seed, "|", 3)
+		if len(parts) == 3 {
+			itemPath := dbus.ObjectPath("/org/freedesktop/secrets/collection/default/legacy1")
+			srv.items[itemPath] = &mockSSItem{
+				path:  itemPath,
+				attrs: map[string]string{"xops-store": parts[0], "xops-item": parts[1]},
+				value: []byte(parts[2]),
+			}
+		}
 	}
 	if err := n.Go(func(context.Context) error {
 		return srv.acceptLoop()

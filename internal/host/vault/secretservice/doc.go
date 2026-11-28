@@ -59,3 +59,20 @@ func applyDBusUnixField(cur, key, val string) (string, error) {
 		return "", i18n.E(i18n.KeyHostVaultSSDBusUnknownParam, i18n.BoundStr("param", key))
 	}
 }
+
+// LegacyAttributes 返回旧版 XOps 在 Linux FreeDesktop Secret Service 中使用的属性映射（xops-store / xops-item）；
+// 若 store 或 item 为空或含 NUL 字节则返回 nil。
+func LegacyAttributes(store, item string) map[string]string {
+	if !isValidLegacyKey(store, item) {
+		return nil
+	}
+	return map[string]string{
+		"xops-store": store,
+		"xops-item":  item,
+	}
+}
+
+func isValidLegacyKey(store, item string) bool {
+	return store != "" && item != "" &&
+		!strings.ContainsRune(store, 0) && !strings.ContainsRune(item, 0)
+}

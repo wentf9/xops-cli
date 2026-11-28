@@ -16,12 +16,6 @@ import (
 const (
 	securityFrameworkPath       = "/System/Library/Frameworks/Security.framework/Security"
 	coreFoundationFrameworkPath = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-
-	errSecSuccess               int32 = 0
-	errSecAuthFailed            int32 = -25293
-	errSecDuplicateItem         int32 = -25299
-	errSecItemNotFound          int32 = -25300
-	errSecInteractionNotAllowed int32 = -25308
 )
 
 type darwinSecurityBackend struct {
@@ -78,15 +72,53 @@ func (b *darwinSecurityBackend) resolveSymbols(secLib, cfLib uintptr) error {
 		}
 		*t.dst = sym
 	}
-	// 无头环境下禁用系统钥匙串 GUI 弹窗，确保锁定态严格失败关闭返回 ErrVaultLocked。
+	// 无头环境下禁用系统钥匙串 GUI 弹窗，确保锁定态或 ACL/CDHash 变更严格失败关闭。
 	_, _, _ = purego.SyscallN(b.symSetUI, 0)
 	return nil
+}
+
+func (b *darwinSecurityBackend) ProbeReadOnly(service, account string) error {
+	if err := b.ensureLoaded(); err != nil {
+		return err
+	}
+	_, _, _ = purego.SyscallN(b.symSetUI, 0)
+	svcBytes := []byte(service)
+	acctBytes := []byte(account)
+	var pwdLen uint32
+	var pwdPtr unsafe.Pointer
+	var itemRef uintptr
+	r1, _, _ := purego.SyscallN(
+		b.symFind,
+		0,
+		uintptr(len(svcBytes)),
+		uintptr(sliceUnsafePtr(svcBytes)),
+		uintptr(len(acctBytes)),
+		uintptr(sliceUnsafePtr(acctBytes)),
+		uintptr(unsafe.Pointer(&pwdLen)),
+		uintptr(unsafe.Pointer(&pwdPtr)),
+		uintptr(unsafe.Pointer(&itemRef)),
+	)
+	runtime.KeepAlive(svcBytes)
+	runtime.KeepAlive(acctBytes)
+	if itemRef != 0 {
+		defer func() { _, _, _ = purego.SyscallN(b.symCFRel, itemRef) }()
+	}
+	if pwdPtr != nil {
+		defer func() {
+			if pwdLen > 0 {
+				clear(unsafe.Slice((*byte)(pwdPtr), pwdLen))
+			}
+			_, _, _ = purego.SyscallN(b.symFree, 0, uintptr(pwdPtr))
+		}()
+	}
+	return MapOSStatus(int32(r1))
 }
 
 func (b *darwinSecurityBackend) Read(service, account string) ([]byte, error) {
 	if err := b.ensureLoaded(); err != nil {
 		return nil, err
 	}
+	_, _, _ = purego.SyscallN(b.symSetUI, 0)
 	svcBytes := []byte(service)
 	acctBytes := []byte(account)
 	var pwdLen uint32
@@ -111,8 +143,8 @@ func (b *darwinSecurityBackend) Read(service, account string) ([]byte, error) {
 	if pwdPtr != nil {
 		defer func() { _, _, _ = purego.SyscallN(b.symFree, 0, uintptr(pwdPtr)) }()
 	}
-	if status := int32(r1); status != errSecSuccess {
-		return nil, mapDarwinSecStatus(status)
+	if status := int32(r1); status != ErrSecSuccess {
+		return nil, MapOSStatus(status)
 	}
 	if pwdLen == 0 || pwdPtr == nil {
 		return []byte{}, nil
@@ -152,11 +184,11 @@ func (b *darwinSecurityBackend) Write(service, account string, box *secret.Secre
 		runtime.KeepAlive(plain)
 		runtime.KeepAlive(&emptyByte)
 		status := int32(r1)
-		if status == errSecSuccess {
+		if status == ErrSecSuccess {
 			return nil
 		}
-		if status != errSecDuplicateItem {
-			return mapDarwinSecStatus(status)
+		if status != ErrSecDuplicateItem {
+			return MapOSStatus(status)
 		}
 		return b.modifyExisting(svcBytes, acctBytes, plain)
 	})
@@ -177,8 +209,8 @@ func (b *darwinSecurityBackend) modifyExisting(svcBytes, acctBytes, plain []byte
 	r1, _, _ := purego.SyscallN(b.symModify, itemRef, 0, uintptr(len(plain)), uintptr(dataPtr))
 	runtime.KeepAlive(plain)
 	runtime.KeepAlive(&emptyByte)
-	if status := int32(r1); status != errSecSuccess {
-		return mapDarwinSecStatus(status)
+	if status := int32(r1); status != ErrSecSuccess {
+		return MapOSStatus(status)
 	}
 	return nil
 }
@@ -193,8 +225,8 @@ func (b *darwinSecurityBackend) Delete(service, account string) error {
 	}
 	defer func() { _, _, _ = purego.SyscallN(b.symCFRel, itemRef) }()
 	r1, _, _ := purego.SyscallN(b.symDelete, itemRef)
-	if status := int32(r1); status != errSecSuccess {
-		return mapDarwinSecStatus(status)
+	if status := int32(r1); status != ErrSecSuccess {
+		return MapOSStatus(status)
 	}
 	return nil
 }
@@ -214,8 +246,8 @@ func (b *darwinSecurityBackend) findItemRef(svcBytes, acctBytes []byte) (uintptr
 	)
 	runtime.KeepAlive(svcBytes)
 	runtime.KeepAlive(acctBytes)
-	if status := int32(r1); status != errSecSuccess {
-		return 0, mapDarwinSecStatus(status)
+	if status := int32(r1); status != ErrSecSuccess {
+		return 0, MapOSStatus(status)
 	}
 	if itemRef == 0 {
 		return 0, ports.ErrSecretNotFound
@@ -228,15 +260,4 @@ func sliceUnsafePtr(b []byte) unsafe.Pointer {
 		return nil
 	}
 	return unsafe.Pointer(&b[0])
-}
-
-func mapDarwinSecStatus(status int32) error {
-	switch status {
-	case errSecItemNotFound:
-		return ports.ErrSecretNotFound
-	case errSecInteractionNotAllowed, errSecAuthFailed:
-		return ports.ErrVaultLocked
-	default:
-		return i18n.EF(ports.ErrUnsupported, i18n.KeyHostVaultKeychainOSStatus, i18n.Int("status", int(status)))
-	}
 }

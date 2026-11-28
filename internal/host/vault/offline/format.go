@@ -18,9 +18,9 @@ import (
 type vaultMetaWire struct {
 	FormatVersion int      `json:"format_version"`
 	KDF           string   `json:"kdf"`
-	KDFTime       uint32   `json:"kdf_time"`
-	KDFMemoryKiB  uint32   `json:"kdf_memory_kib"`
-	KDFThreads    uint8    `json:"kdf_threads"`
+	KDFTime       uint32   `json:"kdf_time,omitzero"`
+	KDFMemoryKiB  uint32   `json:"kdf_memory_kib,omitzero"`
+	KDFThreads    uint8    `json:"kdf_threads,omitzero"`
 	SaltB64       string   `json:"salt_b64"`
 	WrapNonceB64  string   `json:"wrap_nonce_b64"`
 	WrappedDEKB64 string   `json:"wrapped_dek_b64"`
@@ -28,8 +28,9 @@ type vaultMetaWire struct {
 }
 
 type parsedVaultMeta struct {
+	kdf        string
 	params     helper.Argon2idParams
-	salt       [vaultSaltBytes]byte
+	salt       []byte
 	wrapNonce  []byte
 	wrappedDEK []byte
 	stores     []string
@@ -50,14 +51,26 @@ type parsedVaultItem struct {
 func encodeVaultMeta(m parsedVaultMeta) ([]byte, error) {
 	wire := vaultMetaWire{
 		FormatVersion: vaultFormatVersion,
-		KDF:           "argon2id",
-		KDFTime:       m.params.TimeCost(),
-		KDFMemoryKiB:  m.params.MemoryKiB(),
-		KDFThreads:    m.params.Threads(),
-		SaltB64:       base64.StdEncoding.EncodeToString(m.salt[:]),
+		KDF:           m.kdf,
+		SaltB64:       base64.StdEncoding.EncodeToString(m.salt),
 		WrapNonceB64:  base64.StdEncoding.EncodeToString(m.wrapNonce),
 		WrappedDEKB64: base64.StdEncoding.EncodeToString(m.wrappedDEK),
 		Stores:        slices.Clone(m.stores),
+	}
+	switch m.kdf {
+	case kdfArgon2id:
+		if len(m.salt) != vaultSaltBytes || !m.params.IsValid() {
+			return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "kdf"))
+		}
+		wire.KDFTime = m.params.TimeCost()
+		wire.KDFMemoryKiB = m.params.MemoryKiB()
+		wire.KDFThreads = m.params.Threads()
+	case kdfHKDFSHA256:
+		if len(m.salt) != hkdfSaltBytes {
+			return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "salt"))
+		}
+	default:
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultOfflineUnsupportedFmt)
 	}
 	return jsonv2.Marshal(wire, jsonv2.Deterministic(true))
 }
@@ -67,15 +80,15 @@ func decodeVaultMeta(raw []byte) (parsedVaultMeta, error) {
 	if err := jsonv2.Unmarshal(raw, &wire, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return parsedVaultMeta{}, i18n.WrapS(ports.ErrCorruptData, err, i18n.KeyHostVaultOfflineMetaDecode)
 	}
-	if wire.FormatVersion != vaultFormatVersion || wire.KDF != "argon2id" {
+	if wire.FormatVersion != vaultFormatVersion {
 		return parsedVaultMeta{}, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineUnsupportedFmt)
 	}
-	params, err := helper.NewArgon2idParams(wire.KDFTime, wire.KDFMemoryKiB, wire.KDFThreads)
+	params, wantSaltLen, err := decodeMetaKDFParams(wire)
 	if err != nil {
-		return parsedVaultMeta{}, domi18n.WrapSentinel(ports.ErrCorruptData, err)
+		return parsedVaultMeta{}, err
 	}
 	saltSlice, err := base64.StdEncoding.DecodeString(wire.SaltB64)
-	if err != nil || len(saltSlice) != vaultSaltBytes {
+	if err != nil || len(saltSlice) != wantSaltLen {
 		return parsedVaultMeta{}, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "salt"))
 	}
 	nonce, err := base64.StdEncoding.DecodeString(wire.WrapNonceB64)
@@ -86,19 +99,37 @@ func decodeVaultMeta(raw []byte) (parsedVaultMeta, error) {
 	if err != nil || len(wrapped) < vaultDEKBytes+16 {
 		return parsedVaultMeta{}, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "wrapped_dek"))
 	}
-	var salt [vaultSaltBytes]byte
-	copy(salt[:], saltSlice)
 	stores := slices.Clone(wire.Stores)
 	if len(stores) == 0 {
 		stores = []string{defaultStoreName}
 	}
 	return parsedVaultMeta{
+		kdf:        wire.KDF,
 		params:     params,
-		salt:       salt,
+		salt:       saltSlice,
 		wrapNonce:  nonce,
 		wrappedDEK: wrapped,
 		stores:     stores,
 	}, nil
+}
+
+func decodeMetaKDFParams(wire vaultMetaWire) (helper.Argon2idParams, int, error) {
+	var zeroParams helper.Argon2idParams
+	switch wire.KDF {
+	case kdfArgon2id:
+		params, err := helper.NewArgon2idParams(wire.KDFTime, wire.KDFMemoryKiB, wire.KDFThreads)
+		if err != nil {
+			return zeroParams, 0, domi18n.WrapSentinel(ports.ErrCorruptData, err)
+		}
+		return params, vaultSaltBytes, nil
+	case kdfHKDFSHA256:
+		if wire.KDFTime != 0 || wire.KDFMemoryKiB != 0 || wire.KDFThreads != 0 {
+			return zeroParams, 0, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "kdf_params"))
+		}
+		return zeroParams, hkdfSaltBytes, nil
+	default:
+		return zeroParams, 0, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineUnsupportedFmt)
+	}
 }
 
 func encodeVaultItem(ref secret.Ref, nonce, ciphertext []byte) ([]byte, error) {
