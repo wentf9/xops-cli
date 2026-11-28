@@ -97,3 +97,53 @@ func DecodeAlgoOpCode(op string, tokenCount int, baseErr error) (uint8, error) {
 	}
 	return code, nil
 }
+
+// DecodePathStateCode 校验路径集合 JSON wire 状态字段，返回规范 PathList* 状态码。
+func DecodePathStateCode(state string, itemCount int, terminated, allowTerminated bool, baseErr error) (uint8, error) {
+	if !allowTerminated && terminated {
+		return PathListUnset, domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "terminated"))
+	}
+	switch {
+	case state == "unset" && itemCount == 0 && !terminated:
+		return PathListUnset, nil
+	case state == "disabled" && itemCount == 0:
+		return PathListDisabled, nil
+	case state == "set" && itemCount > 0:
+		return PathListSet, nil
+	}
+	return PathListUnset, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "state"), domi18n.BoundStr("value", state))
+}
+
+// ValidateOctalMask 校验 StreamLocalBindMask 八进制值域（0000..0777）。
+func ValidateOctalMask(mask uint32, baseErr error) error {
+	if mask > 0o777 {
+		return domi18n.EF(baseErr, domi18n.KeyCommonFieldRange, domi18n.Str("field", "stream_local_bind_mask"), domi18n.Uint64("value", uint64(mask)), domi18n.Int("min", 0), domi18n.Int("max", 0o777))
+	}
+	return nil
+}
+
+// ValidateTunnelUnits 校验 TunnelDevice 的本地与远端隧道单元号范围（0..TunnelIDAny）。
+func ValidateTunnelUnits(localUnit, remoteUnit uint32, baseErr error) error {
+	if localUnit > TunnelIDAny || remoteUnit > TunnelIDAny {
+		return domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "tunnel_device"))
+	}
+	return nil
+}
+
+// AlgoPolicyWire、EnvFilterWire 与 ControlPolicyWire 为对应选项值对象的 JSON/v2 wire 结构。
+type (
+	AlgoPolicyWire struct {
+		Op     string   `json:"op"`
+		Tokens []string `json:"tokens,omitzero"`
+	}
+	EnvFilterWire struct {
+		Clear []string `json:"clear,omitzero"`
+		Added []string `json:"added,omitzero"`
+	}
+	ControlPolicyWire struct {
+		Master      string `json:"master,omitzero"`
+		Path        string `json:"path,omitzero"`
+		LiteralPath bool   `json:"literal_path,omitzero"`
+		Persist     string `json:"persist,omitzero"`
+	}
+)

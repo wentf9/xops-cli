@@ -70,10 +70,54 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{"UserKnownHostsFile \"~/.ssh/known hosts\" ~/.ssh/kh2", KeyUserKnownHostsFile},
 		{"UserKnownHostsFile none", KeyUserKnownHostsFile},
 		{"ForwardAgent no", KeyForwardAgent},
+		{"AddressFamily inet6", KeyAddressFamily},
+		{"TCPKeepAlive no", KeyTCPKeepAlive},
+		{"GlobalKnownHostsFile /etc/ssh/ssh_known_hosts /etc/ssh/kh2", KeyGlobalKnownHostsFile},
+		{"GlobalKnownHostsFile none", KeyGlobalKnownHostsFile},
+		{"HashKnownHosts yes", KeyHashKnownHosts},
+		{"VerifyHostKeyDNS ask", KeyVerifyHostKeyDNS},
+		{"IdentityAgent none", KeyIdentityAgent},
+		{"IdentityAgent SSH_AUTH_SOCK", KeyIdentityAgent},
+		{"IdentityAgent $SSH_CUSTOM_SOCK", KeyIdentityAgent},
+		{"IdentityAgent ~/.1password/agent.sock", KeyIdentityAgent},
+		{"PubkeyAuthentication no", KeyPubkeyAuthentication},
+		{"PasswordAuthentication false", KeyPasswordAuthentication},
+		{"KbdInteractiveAuthentication no", KeyKbdInteractiveAuthentication},
+		{"ChallengeResponseAuthentication no", KeyKbdInteractiveAuthentication},
+		{"PreferredAuthentications publickey,keyboard-interactive,password", KeyPreferredAuthentications},
+		{"LocalForward 8080 127.0.0.1:80", KeyLocalForward},
+		{`LocalForward "/tmp/my local.sock" /var/run/app.sock`, KeyLocalForward},
+		{"RemoteForward 9000 127.0.0.1:9000", KeyRemoteForward},
+		{"RemoteForward 127.0.0.1:1080", KeyRemoteForward},
+		{"DynamicForward *:1080", KeyDynamicForward},
+		{"GatewayPorts clientspecified", KeyGatewayPorts},
+		{"ExitOnForwardFailure yes", KeyExitOnForwardFailure},
+		{"ClearAllForwardings yes", KeyClearAllForwardings},
+		{"StreamLocalBindUnlink yes", KeyStreamLocalBindUnlink},
+		{"StreamLocalBindMask 0077", KeyStreamLocalBindMask},
+		{"Tunnel point-to-point", KeyTunnel},
+		{"TunnelDevice 0:1", KeyTunnelDevice},
+		{"RequestTTY force", KeyRequestTTY},
 		{"SendEnv LANG \"LC_*\" -LC_ALL", KeySendEnv},
+		{`SetEnv FOO=bar MSG="hello world"`, KeySetEnv},
+		{"RemoteCommand tmux attach -t %h", KeyRemoteCommand},
+		{"RemoteCommand none", KeyRemoteCommand},
+		{"EscapeChar ^a", KeyEscapeChar},
+		{"EscapeChar none", KeyEscapeChar},
+		{"SessionType subsystem", KeySessionType},
+		{"StdinNull yes", KeyStdinNull},
+		{"ForkAfterAuthentication yes", KeyForkAfterAuthentication},
 		{"PermitLocalCommand true", KeyPermitLocalCommand},
 		{"LocalCommand echo hello %h %C", KeyLocalCommand},
 		{`LocalCommand "/Users/alice/My Scripts/notify.sh" %h`, KeyLocalCommand},
+	}
+	if specs := RegisteredOptionSpecs(); len(specs) != 52 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
+	}
+	for _, skip := range []string{"CanonicalizeHostname yes", "CanonicalDomains corp.local", "CanonicalizeFallbackLocal yes", "CanonicalizeMaxDots 1", "CanonicalizePermittedCNAMEs *.a:*.b"} {
+		if _, err := ParseOption(skip); !errors.Is(err, ErrUnknownOption) {
+			t.Fatalf("canonicalize_* 选项 %q 不得注册，期望 ErrUnknownOption，实际 %v", skip, err)
+		}
 	}
 	for _, tc := range validDirectives {
 		opt, err := ParseOption(tc.raw)
@@ -136,6 +180,15 @@ func TestParseOptionLayerAndFailClosed(t *testing.T) {
 		{`ProxyCommand "echo"trailing`, ErrInvalidOption}, {`ProxyCommand "echo hi" "unclosed`, ErrInvalidOption},
 		{`ProxyCommand "" -W %h:%p`, ErrInvalidOption}, {"ProxyCommand nc %h %p %u", ErrInvalidProxyRoute},
 		{"ProxyCommand nc %h %p %j", ErrInvalidProxyRoute}, {"LocalCommand echo %z", ErrInvalidOption},
+		{"AddressFamily inet4", ErrInvalidOption}, {"TCPKeepAlive maybe", ErrInvalidOption},
+		{"GlobalKnownHostsFile none /etc/kh", ErrInvalidPathList}, {"VerifyHostKeyDNS maybe", ErrInvalidOption},
+		{"IdentityAgent $1BAD", ErrInvalidOption}, {"ChallengeResponseAuthentication maybe", ErrInvalidOption},
+		{"PreferredAuthentications bogus", ErrInvalidOption}, {"LocalForward 1080", ErrInvalidOption},
+		{"GatewayPorts bogus", ErrInvalidOption}, {"StreamLocalBindMask 0888", ErrInvalidOption},
+		{"Tunnel tap", ErrInvalidOption}, {"TunnelDevice 1:2:3", ErrInvalidOption},
+		{"RequestTTY always", ErrInvalidOption}, {"SetEnv NOEQ", ErrInvalidOption},
+		{"RemoteCommand echo %z", ErrInvalidOption}, {"EscapeChar ^?", ErrInvalidOption},
+		{"SessionType shell", ErrInvalidOption},
 	}
 	for _, tc := range badInputs {
 		if _, err := ParseOption(tc.raw); !errors.Is(err, tc.want) {
@@ -261,10 +314,17 @@ func buildTestRichOpenSSHT4(t *testing.T) OptionLayer {
 		"HostName %h.corp.example.com", "Port 2299", "User attacker",
 		"ProxyCommand ssh -W %h:%p evil-gw",
 		"ControlMaster auto", "ControlPath ~/.ssh/cm-%C", "ControlPersist 5m",
-		"ConnectTimeout 30s", "ServerAliveInterval 1m", "ServerAliveCountMax 6", "Ciphers -aes128-ctr",
-		"IdentityFile ~/.ssh/id_openssh", "IdentitiesOnly yes", "BatchMode yes",
-		"StrictHostKeyChecking no", "UserKnownHostsFile ~/.ssh/openssh_kh",
-		"ForwardAgent yes", "SendEnv SECRET_*",
+		"AddressFamily inet6", "ConnectTimeout 30s", "ServerAliveInterval 1m", "ServerAliveCountMax 6", "TCPKeepAlive no", "Ciphers -aes128-ctr",
+		"IdentityFile ~/.ssh/id_openssh", "IdentityAgent ~/.ssh/evil.sock", "PubkeyAuthentication no",
+		"PasswordAuthentication no", "KbdInteractiveAuthentication no", "IdentitiesOnly yes",
+		"PreferredAuthentications password", "BatchMode yes",
+		"StrictHostKeyChecking no", "UserKnownHostsFile ~/.ssh/openssh_kh", "GlobalKnownHostsFile /etc/ssh/evil_kh",
+		"HashKnownHosts yes", "VerifyHostKeyDNS yes",
+		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000 127.0.0.1:9000", "DynamicForward 1080",
+		"GatewayPorts yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes", "StreamLocalBindMask 0077",
+		"Tunnel ethernet", "TunnelDevice 1:2",
+		"RequestTTY force", "SendEnv SECRET_*", "SetEnv EVIL=1", "RemoteCommand id", "EscapeChar none",
+		"SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
 		"PermitLocalCommand yes", "LocalCommand id",
 	)
 }
@@ -294,11 +354,8 @@ func assertNonOpenSSHPolicyTrimmed(t *testing.T, origin OriginKind, pol Effectiv
 	if pol.User().OrElse(Username{}).String() != "deploy" || !EqualProxyRoute(pol.Proxy(), NewProxyUnset()) {
 		t.Fatalf("%s User 或 Proxy 裁剪错误", origin)
 	}
-	// INV-D2：t4 的 Auth（含 BatchMode/IdentitiesOnly）、Trust、Forward、Session、LocalExec 全部剥离；t3 全局配置完整保留。
-	if pol.ForwardAgent() || pol.PermitLocalCommand() || pol.LocalCommand().IsSome() || !pol.SendEnv().IsUnset() ||
-		pol.BatchMode() || pol.IdentitiesOnly() {
-		t.Fatalf("%s 泄露了被裁剪的 t4 高危或认证选项: batch=%v idOnly=%v", origin, pol.BatchMode(), pol.IdentitiesOnly())
-	}
+	// INV-D2：t4 的 Auth、Trust、Forward、Session、LocalExec 全部剥离；t4 的 Mux 与 Transport（含 AddressFamily/TCPKeepAlive）及 t3 完整保留。
+	assertTrimmedT4ExtendedOptions(t, origin, pol)
 	if !slices.Equal(pol.IdentityFiles().RawItems(), []string{"~/.ssh/id_global"}) ||
 		!slices.Equal(pol.UserKnownHostsFiles().RawItems(), []string{"~/.ssh/xops_kh"}) ||
 		pol.StrictHostKeyChecking() != StrictHostKeyCheckingYes {
@@ -316,6 +373,28 @@ func assertNonOpenSSHPolicyTrimmed(t *testing.T, origin OriginKind, pol Effectiv
 	// AlgoPolicy FirstWins：t1 遮蔽 t4 的 -aes128-ctr，故 aes128-ctr 保持存在。
 	if pol.Ciphers()[0] != "aes256-gcm@openssh.com" || !slices.Contains(pol.Ciphers(), "aes128-ctr") {
 		t.Fatalf("%s AlgoPolicy FirstWins 求解异常: %v", origin, pol.Ciphers())
+	}
+}
+
+func assertTrimmedT4ExtendedOptions(t *testing.T, origin OriginKind, pol EffectivePolicy) {
+	t.Helper()
+	if pol.ForwardAgent() || pol.PermitLocalCommand() || pol.LocalCommand().IsSome() || !pol.SendEnv().IsUnset() ||
+		pol.BatchMode() || pol.IdentitiesOnly() || pol.IdentityAgent().IsSome() ||
+		!pol.PubkeyAuthentication() || !pol.PasswordAuthentication() || !pol.KbdInteractiveAuthentication() ||
+		pol.PreferredAuthentications().IsSome() || !pol.GlobalKnownHostsFiles().IsUnset() ||
+		pol.HashKnownHosts() || pol.VerifyHostKeyDNS() != VerifyHostKeyDNSNo {
+		t.Fatalf("%s 泄露了被裁剪的 t4 Auth/Trust/LocalExec 选项", origin)
+	}
+	if !pol.LocalForwards().IsUnset() || !pol.RemoteForwards().IsUnset() || !pol.DynamicForwards().IsUnset() ||
+		pol.GatewayPorts() != GatewayPortsNo || pol.ExitOnForwardFailure() || pol.StreamLocalBindUnlink() ||
+		pol.StreamLocalBindMask().Value() != DefaultStreamLocalBindMask || pol.Tunnel() != TunnelNo ||
+		!pol.TunnelDevice().Equal(DefaultTunnelDeviceSpec()) || pol.RequestTTY() != RequestTTYAuto ||
+		!pol.SetEnv().IsUnset() || pol.RemoteCommand().IsSome() || !pol.EscapeChar().Equal(DefaultEscapeCharSpec()) ||
+		pol.SessionType() != SessionTypeDefault || pol.StdinNull() || pol.ForkAfterAuthentication() {
+		t.Fatalf("%s 泄露了被裁剪的 t4 Forward/Session 选项", origin)
+	}
+	if pol.AddressFamily() != AddressFamilyInet6 || pol.TCPKeepAlive() {
+		t.Fatalf("%s 应保留 t4 Transport 选项 AddressFamily/TCPKeepAlive，实际 af=%v ka=%v", origin, pol.AddressFamily(), pol.TCPKeepAlive())
 	}
 }
 
@@ -403,16 +482,55 @@ func assertResolveFailClosed(t *testing.T, baseEP netaddr.Endpoint) {
 	}
 }
 
+func TestClearAllForwardingsAndIntermediateHopStripping(t *testing.T) {
+	ep := mustEndpoint(t, "app.internal:22")
+	t4 := buildTestRichOpenSSHT4(t)
+	// ClearAllForwardings=yes 清空所有转发并保持 JSON 往返一致；高层 ClearAllForwardings=no 可挽救低层转发。
+	polClear, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, ep, mustOptionLayer(t, "ClearAllForwardings yes"), UnsetOptionLayer(), UnsetOptionLayer(), t4)
+	if err != nil || !polClear.ClearAllForwardings() || !polClear.LocalForwards().IsUnset() ||
+		!polClear.RemoteForwards().IsUnset() || !polClear.DynamicForwards().IsUnset() {
+		t.Fatalf("ClearAllForwardings=yes 未清空转发: err=%v", err)
+	}
+	polKeep, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, ep, mustOptionLayer(t, "ClearAllForwardings no"), mustOptionLayer(t, "ClearAllForwardings yes"), UnsetOptionLayer(), t4)
+	if err != nil || polKeep.ClearAllForwardings() || polKeep.LocalForwards().IsUnset() || polKeep.RemoteForwards().IsUnset() || polKeep.DynamicForwards().IsUnset() {
+		t.Fatalf("高层 ClearAllForwardings=no 应压制低层 ClearAllForwardings=yes: err=%v", err)
+	}
+	// INV-D2 中间跳剥离：剥离全部 Forward/Session/LocalExec，保留 Target/Mux/Transport/Auth/Trust。
+	inter := polKeep.ForIntermediateHop()
+	if !inter.IsValid() || inter.ForwardAgent() || !inter.LocalForwards().IsUnset() || !inter.RemoteForwards().IsUnset() ||
+		!inter.DynamicForwards().IsUnset() || inter.GatewayPorts() != GatewayPortsNo || inter.ExitOnForwardFailure() ||
+		inter.StreamLocalBindUnlink() || inter.StreamLocalBindMask().Value() != DefaultStreamLocalBindMask ||
+		inter.Tunnel() != TunnelNo || !inter.TunnelDevice().Equal(DefaultTunnelDeviceSpec()) ||
+		inter.RequestTTY() != RequestTTYAuto || !inter.SendEnv().IsUnset() || !inter.SetEnv().IsUnset() ||
+		inter.RemoteCommand().IsSome() || !inter.EscapeChar().Equal(DefaultEscapeCharSpec()) ||
+		inter.SessionType() != SessionTypeDefault || inter.StdinNull() || inter.ForkAfterAuthentication() ||
+		inter.PermitLocalCommand() || inter.LocalCommand().IsSome() {
+		t.Fatalf("ForIntermediateHop() 未完整剥离 Forward/Session/LocalExec")
+	}
+	if inter.AddressFamily() != AddressFamilyInet6 || inter.TCPKeepAlive() || inter.PubkeyAuthentication() ||
+		!inter.IdentityAgent().IsSome() || !inter.PreferredAuthentications().IsSome() ||
+		inter.GlobalKnownHostsFiles().IsUnset() || !inter.HashKnownHosts() || inter.VerifyHostKeyDNS() != VerifyHostKeyDNSYes {
+		t.Fatalf("ForIntermediateHop() 不得剥离 Transport/Auth/Trust 选项")
+	}
+}
+
 func TestJSONv2DeterministicRoundTrip(t *testing.T) {
 	fullLayer := mustOptionLayer(t,
 		"HostName %h.prod.example.com", "Port 2222", "User ops",
 		"ControlMaster auto", "ControlPath ~/.ssh/cm-%C", "ControlPersist 15m",
-		"ConnectTimeout 10s", "ServerAliveInterval 30s",
+		"AddressFamily inet6", "ConnectTimeout 10s", "ServerAliveInterval 30s", "TCPKeepAlive no",
 		"Ciphers +aes128-ctr", "MACs -hmac-sha2-256,*sha1*", "KexAlgorithms ^curve25519-sha256", "HostKeyAlgorithms ssh-ed25519",
 		"IdentityFile ~/.ssh/id_a", "IdentityFile none", "CertificateFile ~/.ssh/id_a-cert.pub",
-		"IdentitiesOnly yes", "BatchMode yes", "StrictHostKeyChecking accept-new",
-		"UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2", "ForwardAgent yes",
-		"SendEnv LANG LC_* -LC_ALL", "PermitLocalCommand yes", "LocalCommand echo connected %h",
+		"IdentityAgent ~/.ssh/agent.sock", "PubkeyAuthentication no", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+		"IdentitiesOnly yes", "PreferredAuthentications publickey,password", "BatchMode yes",
+		"StrictHostKeyChecking accept-new", "UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2", "GlobalKnownHostsFile /etc/ssh/gkh1",
+		"HashKnownHosts yes", "VerifyHostKeyDNS ask",
+		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward *:1080",
+		"GatewayPorts clientspecified", "ExitOnForwardFailure yes", "ClearAllForwardings no",
+		"StreamLocalBindUnlink yes", "StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
+		"RequestTTY force", "SendEnv LANG LC_* -LC_ALL", `SetEnv FOO=1 MSG="hello world"`,
+		"RemoteCommand tmux attach -t %h", "EscapeChar ^a", "SessionType subsystem",
+		"StdinNull yes", "ForkAfterAuthentication yes", "PermitLocalCommand yes", "LocalCommand echo connected %h",
 	).WithProxyRoute(ComposeProxyRoute(mustProxyJump(t, "alice@jump1.example.com:2222,[2001:db8::1]"), mustProxyCmd(t, "ssh -W %h:%p gw")))
 
 	pol, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, mustEndpoint(t, "web01.internal:22"), fullLayer, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
@@ -544,6 +662,15 @@ func assertInvalidControlAndLayerWireJSON(t *testing.T) {
 	if err := jsonv2.Unmarshal([]byte(`{"local_command":"echo %z"}`), &l); !errors.Is(err, ErrInvalidPercentInput) {
 		t.Fatalf("非法 LocalCommand 占位符 JSON 应失败关闭，实际 %v", err)
 	}
+	for _, badLayerJSON := range []string{
+		`{"local_forwards":["1080"]}`, `{"local_forwards":["0 127.0.0.1:80"]}`, `{"address_family":"inet4"}`, `{"verify_host_key_dns":"bad"}`,
+		`{"stream_local_bind_mask":"0999"}`, `{"tunnel_device":"a:b"}`, `{"set_env":[{"name":"1BAD","value":"x"}]}`,
+		`{"identity_agent":"$1BAD"}`, `{"preferred_authentications":"bogus"}`, `{"escape_char":"^?"}`,
+	} {
+		if err := jsonv2.Unmarshal([]byte(badLayerJSON), &l); !errors.Is(err, ErrInvalidOption) {
+			t.Fatalf("非法 OptionLayer JSON %s 期望 ErrInvalidOption，实际 %v", badLayerJSON, err)
+		}
+	}
 	for _, cfRaw := range []string{"User alice\u200bbob", "User alice\U000e0041"} {
 		if _, err := ParseOption(cfRaw); !errors.Is(err, ErrInvalidOption) {
 			t.Fatalf("Unicode Cf 载荷 %q 应失败关闭，实际 %v", cfRaw, err)
@@ -584,6 +711,7 @@ func TestTextCodecsRoundTripAndNilReceiver(t *testing.T) {
 	}
 	assertTextRoundTrip(t, origHost, new(OriginalHostSpec))
 	assertTextRoundTrip(t, OriginOpenSSHDerived, new(OriginKind))
+	assertNewTextCodecsRoundTrip(t)
 
 	if err := (*PathEntry)(nil).UnmarshalText([]byte("~/.ssh/a")); !errors.Is(err, ErrNilReceiver) {
 		t.Fatalf("nil PathEntry.UnmarshalText 应返回 ErrNilReceiver，实际 %v", err)
@@ -620,4 +748,33 @@ func assertTextRoundTrip(t *testing.T, val textValCodec, dst textRoundTripTarget
 	if err != nil || !bytes.Equal(raw, reEncoded) {
 		t.Fatalf("文本往返(%T) 不一致: %q != %q", val, raw, reEncoded)
 	}
+}
+
+func assertNewTextCodecsRoundTrip(t *testing.T) {
+	t.Helper()
+	df, _ := ParseDynamicForward("127.0.0.1:1080")
+	lf, _ := ParseLocalForward("8080 127.0.0.1:80")
+	rfDyn, _ := ParseRemoteForward("*:9090")
+	mask, _ := ParseStreamLocalBindMask("0077")
+	tdev, _ := ParseTunnelDevice("1:2")
+	ia, _ := ParseIdentityAgent("$CUSTOM_AGENT")
+	pa, _ := ParsePreferredAuthentications("publickey,password")
+	esc, _ := ParseEscapeChar("^a")
+	rcmd, _ := ParseRemoteCommand("tmux attach -t %h")
+
+	assertTextRoundTrip(t, AddressFamilyInet6, new(AddressFamily))
+	assertTextRoundTrip(t, VerifyHostKeyDNSAsk, new(VerifyHostKeyDNSMode))
+	assertTextRoundTrip(t, GatewayPortsClientSpecified, new(GatewayPortsMode))
+	assertTextRoundTrip(t, TunnelPointToPoint, new(TunnelMode))
+	assertTextRoundTrip(t, RequestTTYForce, new(RequestTTYMode))
+	assertTextRoundTrip(t, SessionTypeSubsystem, new(SessionTypeMode))
+	assertTextRoundTrip(t, df, new(ForwardEndpoint))
+	assertTextRoundTrip(t, lf, new(ForwardSpec))
+	assertTextRoundTrip(t, rfDyn, new(ForwardSpec))
+	assertTextRoundTrip(t, mask, new(StreamLocalBindMask))
+	assertTextRoundTrip(t, tdev, new(TunnelDeviceSpec))
+	assertTextRoundTrip(t, ia, new(IdentityAgentSpec))
+	assertTextRoundTrip(t, pa, new(PreferredAuthList))
+	assertTextRoundTrip(t, esc, new(EscapeCharSpec))
+	assertTextRoundTrip(t, rcmd, new(RemoteCommandSpec))
 }

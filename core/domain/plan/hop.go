@@ -93,6 +93,24 @@ func NewHopSpecFromAuth(hopIndex uint32, nodeID string, user option.Username, au
 	})
 }
 
+// NewIntermediateHopSpecFromAuth 按 INV-D2 剥离全部 Forward/Session/LocalExec 选项后构造中间跳不可变 HopSpec。
+func NewIntermediateHopSpecFromAuth(hopIndex uint32, nodeID string, user option.Username, auth inventory.AuthMethod, policy option.EffectivePolicy) (HopSpec, error) {
+	if !policy.IsValid() {
+		return HopSpec{}, domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "effective_policy"))
+	}
+	return NewHopSpecFromAuth(hopIndex, nodeID, user, auth, policy.ForIntermediateHop())
+}
+
+// StripForIntermediateHop 返回按 INV-D2 剥离全部 Forward/Session/LocalExec 策略后的中间跳 HopSpec 副本。
+func (h HopSpec) StripForIntermediateHop() HopSpec {
+	if !h.IsValid() {
+		return HopSpec{}
+	}
+	out := h
+	out.transport = h.transport.StripForIntermediateHop()
+	return out
+}
+
 func validateHopSpecInput(in HopSpecInput) error {
 	switch {
 	case !isValidNodeLabel(in.NodeID):

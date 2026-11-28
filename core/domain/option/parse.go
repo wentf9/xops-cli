@@ -76,69 +76,110 @@ func parseOptionWithRawValue(rawKey, rawVal string) (ParsedOption, error) {
 	return ParsedOption{spec.Key, spec, rawOut, l, true}, nil
 }
 
-func applyWith[A, T any](l *OptionLayer, arg A, parse func(A) (T, error), set func(OptionLayer, T) OptionLayer) error {
-	v, err := parse(arg)
-	if err == nil {
-		*l = set(*l, v)
+func bindStr[T any](parse func(string) (T, error), set func(OptionLayer, T) OptionLayer) func(*OptionLayer, string) error {
+	return func(l *OptionLayer, val string) error {
+		v, err := parse(val)
+		if err == nil {
+			*l = set(*l, v)
+		}
+		return err
 	}
-	return err
 }
+func bindTokens[T any](parse func([]string) (T, error), set func(OptionLayer, T) OptionLayer) func(*OptionLayer, []string) error {
+	return func(l *OptionLayer, toks []string) error {
+		v, err := parse(toks)
+		if err == nil {
+			*l = set(*l, v)
+		}
+		return err
+	}
+}
+func bindCtrl[T any](parse func(string) (T, error), with func(ControlPolicy, T) ControlPolicy) func(*OptionLayer, string) error {
+	return func(l *OptionLayer, val string) error {
+		v, err := parse(val)
+		if err == nil {
+			*l = l.WithControlPolicy(with(UnsetControlPolicy(), v))
+		}
+		return err
+	}
+}
+func bindBool(set func(OptionLayer, bool) OptionLayer) func(*OptionLayer, string) error {
+	return bindStr(func(s string) (bool, error) { return optparse.ParseSSHBool(s, ErrInvalidOption) }, set)
+}
+
 func applyOptionField(l *OptionLayer, key OptionKey, tokens []string, val string) error {
-	switch key {
-	case KeyHostName:
-		return applyWith(l, val, ParseHostNameSpec, OptionLayer.WithHostName)
-	case KeyPort:
-		return applyWith(l, val, func(s string) (uint16, error) { return optparse.ParseStrictPortNumber(s, ErrInvalidOption) }, OptionLayer.WithPort)
-	case KeyUser:
-		return applyWith(l, val, ParseUsername, OptionLayer.WithUser)
-	case KeyProxyJump:
-		return applyWith(l, val, ParseProxyJump, OptionLayer.WithProxyRoute)
-	case KeyProxyCommand:
-		return applyWith(l, val, ParseProxyCommand, OptionLayer.WithProxyRoute)
-	case KeyControlMaster:
-		return applyControl(l, val, ParseControlMasterMode, ControlPolicy.WithMaster)
-	case KeyControlPath:
-		return applyControl(l, val, ParseControlPath, ControlPolicy.WithPath)
-	case KeyControlPersist:
-		return applyControl(l, val, ParseControlPersist, ControlPolicy.WithPersist)
-	case KeyConnectTimeout, KeyServerAliveInterval:
-		allowNone := key == KeyConnectTimeout
-		set := map[OptionKey]func(OptionLayer, algebraic.Duration) OptionLayer{KeyConnectTimeout: OptionLayer.WithConnectTimeout, KeyServerAliveInterval: OptionLayer.WithServerAliveInterval}[key]
-		return applyWith(l, val, func(s string) (algebraic.Duration, error) {
-			return optparse.ParseNonNegativeOpenSSHDuration(s, allowNone, ErrInvalidOption)
-		}, set)
-	case KeyServerAliveCountMax:
-		return applyWith(l, val, func(s string) (uint32, error) { return optparse.ParseNonNegativeUint32(s, ErrInvalidOption) }, OptionLayer.WithServerAliveCountMax)
-	case KeyCiphers, KeyMACs, KeyKexAlgorithms, KeyHostKeyAlgorithms:
-		return applyWith(l, val, ParseAlgoPolicy, map[OptionKey]func(OptionLayer, AlgoPolicy) OptionLayer{
-			KeyCiphers: OptionLayer.WithCiphers, KeyMACs: OptionLayer.WithMACs,
-			KeyKexAlgorithms: OptionLayer.WithKexAlgorithms, KeyHostKeyAlgorithms: OptionLayer.WithHostKeyAlgorithms,
-		}[key])
-	case KeyIdentityFile, KeyCertificateFile:
-		return applyWith(l, tokens, ParsePathListEntries, map[OptionKey]func(OptionLayer, PathList) OptionLayer{
-			KeyIdentityFile: OptionLayer.WithIdentityFiles, KeyCertificateFile: OptionLayer.WithCertificateFiles,
-		}[key])
-	case KeyUserKnownHostsFile:
-		return applyWith(l, tokens, ParseKnownHostsList, OptionLayer.WithUserKnownHostsFiles)
-	case KeyStrictHostKeyChecking:
-		return applyWith(l, val, ParseStrictHostKeyChecking, OptionLayer.WithStrictHostKeyChecking)
-	case KeySendEnv:
-		return applyWith(l, tokens, ParseEnvFilterTokens, OptionLayer.WithSendEnv)
-	case KeyLocalCommand:
-		return applyWith(l, val, NewLocalSanitizedCmd, OptionLayer.WithLocalCommand)
-	case KeyIdentitiesOnly, KeyBatchMode, KeyForwardAgent, KeyPermitLocalCommand:
-		return applyWith(l, val, func(s string) (bool, error) { return optparse.ParseSSHBool(s, ErrInvalidOption) }, map[OptionKey]func(OptionLayer, bool) OptionLayer{
-			KeyIdentitiesOnly: OptionLayer.WithIdentitiesOnly, KeyBatchMode: OptionLayer.WithBatchMode,
-			KeyForwardAgent: OptionLayer.WithForwardAgent, KeyPermitLocalCommand: OptionLayer.WithPermitLocalCommand,
-		}[key])
-	default:
-		return domi18n.EF(ErrUnknownOption, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "option"), domi18n.BoundStr("value", string(key)))
+	if fn, ok := tokenOptionDispatch()[key]; ok {
+		return fn(l, tokens)
+	}
+	if fn, ok := scalarOptionDispatch()[key]; ok {
+		return fn(l, val)
+	}
+	return domi18n.EF(ErrUnknownOption, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "option"), domi18n.BoundStr("value", string(key)))
+}
+
+func tokenOptionDispatch() map[OptionKey]func(*OptionLayer, []string) error {
+	return map[OptionKey]func(*OptionLayer, []string) error{
+		KeyIdentityFile:         bindTokens(ParsePathListEntries, OptionLayer.WithIdentityFiles),
+		KeyCertificateFile:      bindTokens(ParsePathListEntries, OptionLayer.WithCertificateFiles),
+		KeyUserKnownHostsFile:   bindTokens(ParseKnownHostsList, OptionLayer.WithUserKnownHostsFiles),
+		KeyGlobalKnownHostsFile: bindTokens(ParseKnownHostsList, OptionLayer.WithGlobalKnownHostsFiles),
+		KeyLocalForward:         bindTokens(ParseLocalForwardList, OptionLayer.WithLocalForwards),
+		KeyRemoteForward:        bindTokens(ParseRemoteForwardList, OptionLayer.WithRemoteForwards),
+		KeyDynamicForward:       bindTokens(ParseDynamicForwardList, OptionLayer.WithDynamicForwards),
+		KeySendEnv:              bindTokens(ParseEnvFilterTokens, OptionLayer.WithSendEnv),
+		KeySetEnv:               bindTokens(ParseEnvSetTokens, OptionLayer.WithSetEnv),
 	}
 }
-func applyControl[T any](l *OptionLayer, val string, parse func(string) (T, error), with func(ControlPolicy, T) ControlPolicy) error {
-	v, err := parse(val)
-	if err == nil {
-		*l = l.WithControlPolicy(with(UnsetControlPolicy(), v))
+
+func scalarOptionDispatch() map[OptionKey]func(*OptionLayer, string) error {
+	parseDur := func(allowNone bool) func(string) (algebraic.Duration, error) {
+		return func(s string) (algebraic.Duration, error) {
+			return optparse.ParseNonNegativeOpenSSHDuration(s, allowNone, ErrInvalidOption)
+		}
 	}
-	return err
+	return map[OptionKey]func(*OptionLayer, string) error{
+		KeyHostName:                     bindStr(ParseHostNameSpec, OptionLayer.WithHostName),
+		KeyPort:                         bindStr(func(s string) (uint16, error) { return optparse.ParseStrictPortNumber(s, ErrInvalidOption) }, OptionLayer.WithPort),
+		KeyUser:                         bindStr(ParseUsername, OptionLayer.WithUser),
+		KeyProxyJump:                    bindStr(ParseProxyJump, OptionLayer.WithProxyRoute),
+		KeyProxyCommand:                 bindStr(ParseProxyCommand, OptionLayer.WithProxyRoute),
+		KeyControlMaster:                bindCtrl(ParseControlMasterMode, ControlPolicy.WithMaster),
+		KeyControlPath:                  bindCtrl(ParseControlPath, ControlPolicy.WithPath),
+		KeyControlPersist:               bindCtrl(ParseControlPersist, ControlPolicy.WithPersist),
+		KeyAddressFamily:                bindStr(ParseAddressFamily, OptionLayer.WithAddressFamily),
+		KeyConnectTimeout:               bindStr(parseDur(true), OptionLayer.WithConnectTimeout),
+		KeyServerAliveInterval:          bindStr(parseDur(false), OptionLayer.WithServerAliveInterval),
+		KeyServerAliveCountMax:          bindStr(func(s string) (uint32, error) { return optparse.ParseNonNegativeUint32(s, ErrInvalidOption) }, OptionLayer.WithServerAliveCountMax),
+		KeyTCPKeepAlive:                 bindBool(OptionLayer.WithTCPKeepAlive),
+		KeyCiphers:                      bindStr(ParseAlgoPolicy, OptionLayer.WithCiphers),
+		KeyMACs:                         bindStr(ParseAlgoPolicy, OptionLayer.WithMACs),
+		KeyKexAlgorithms:                bindStr(ParseAlgoPolicy, OptionLayer.WithKexAlgorithms),
+		KeyHostKeyAlgorithms:            bindStr(ParseAlgoPolicy, OptionLayer.WithHostKeyAlgorithms),
+		KeyIdentityAgent:                bindStr(ParseIdentityAgent, OptionLayer.WithIdentityAgent),
+		KeyPubkeyAuthentication:         bindBool(OptionLayer.WithPubkeyAuthentication),
+		KeyPasswordAuthentication:       bindBool(OptionLayer.WithPasswordAuthentication),
+		KeyKbdInteractiveAuthentication: bindBool(OptionLayer.WithKbdInteractiveAuthentication),
+		KeyIdentitiesOnly:               bindBool(OptionLayer.WithIdentitiesOnly),
+		KeyPreferredAuthentications:     bindStr(ParsePreferredAuthentications, OptionLayer.WithPreferredAuthentications),
+		KeyBatchMode:                    bindBool(OptionLayer.WithBatchMode),
+		KeyStrictHostKeyChecking:        bindStr(ParseStrictHostKeyChecking, OptionLayer.WithStrictHostKeyChecking),
+		KeyHashKnownHosts:               bindBool(OptionLayer.WithHashKnownHosts),
+		KeyVerifyHostKeyDNS:             bindStr(ParseVerifyHostKeyDNS, OptionLayer.WithVerifyHostKeyDNS),
+		KeyForwardAgent:                 bindBool(OptionLayer.WithForwardAgent),
+		KeyGatewayPorts:                 bindStr(ParseGatewayPorts, OptionLayer.WithGatewayPorts),
+		KeyExitOnForwardFailure:         bindBool(OptionLayer.WithExitOnForwardFailure),
+		KeyClearAllForwardings:          bindBool(OptionLayer.WithClearAllForwardings),
+		KeyStreamLocalBindUnlink:        bindBool(OptionLayer.WithStreamLocalBindUnlink),
+		KeyStreamLocalBindMask:          bindStr(ParseStreamLocalBindMask, OptionLayer.WithStreamLocalBindMask),
+		KeyTunnel:                       bindStr(ParseTunnelMode, OptionLayer.WithTunnel),
+		KeyTunnelDevice:                 bindStr(ParseTunnelDevice, OptionLayer.WithTunnelDevice),
+		KeyRequestTTY:                   bindStr(ParseRequestTTYMode, OptionLayer.WithRequestTTY),
+		KeyRemoteCommand:                bindStr(ParseRemoteCommand, OptionLayer.WithRemoteCommand),
+		KeyEscapeChar:                   bindStr(ParseEscapeChar, OptionLayer.WithEscapeChar),
+		KeySessionType:                  bindStr(ParseSessionTypeMode, OptionLayer.WithSessionType),
+		KeyStdinNull:                    bindBool(OptionLayer.WithStdinNull),
+		KeyForkAfterAuthentication:      bindBool(OptionLayer.WithForkAfterAuthentication),
+		KeyPermitLocalCommand:           bindBool(OptionLayer.WithPermitLocalCommand),
+		KeyLocalCommand:                 bindStr(NewLocalSanitizedCmd, OptionLayer.WithLocalCommand),
+	}
 }

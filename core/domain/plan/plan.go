@@ -44,7 +44,8 @@ func SealConnectionPlan(hops ...HopSpec) (SealedConnectionPlan, error) {
 	return NewSealedConnectionPlan(ne)
 }
 
-// NewSealedConnectionPlan 校验全部跳板规格及其连续索引 [0..n-1]，计算 Merkle 跳板摘要链与顶层 PlanDigest。
+// NewSealedConnectionPlan 校验全部跳板规格及其连续索引 [0..n-1]，按 INV-D2 对全部中间跳剥离 Forward/Session/LocalExec，
+// 并计算 Merkle 跳板摘要链与顶层 PlanDigest。
 func NewSealedConnectionPlan(hops algebraic.NonEmpty[HopSpec]) (SealedConnectionPlan, error) {
 	if !hops.IsValid() {
 		return SealedConnectionPlan{}, domi18n.EF(ErrInvalidConnectionPlan, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "hops"))
@@ -53,6 +54,7 @@ func NewSealedConnectionPlan(hops algebraic.NonEmpty[HopSpec]) (SealedConnection
 	if len(src) > maxPlanHops {
 		return SealedConnectionPlan{}, domi18n.EF(ErrInvalidConnectionPlan, domi18n.KeyCommonCountLimit, domi18n.Str("kind", "hops"), domi18n.Int("count", len(src)), domi18n.Int("limit", maxPlanHops))
 	}
+	normHops := make([]HopSpec, len(src))
 	digests := make([]HopDigest, len(src))
 	var prev HopDigest
 	for i, hop := range src {
@@ -62,6 +64,10 @@ func NewSealedConnectionPlan(hops algebraic.NonEmpty[HopSpec]) (SealedConnection
 		if hop.hopIndex != uint32(i) {
 			return SealedConnectionPlan{}, domi18n.EF(ErrInvalidConnectionPlan, domi18n.KeyPlanHopIndexDiscontinuous, domi18n.Int("index", i), domi18n.Uint64("actual", uint64(hop.hopIndex)))
 		}
+		if i < len(src)-1 {
+			hop = hop.StripForIntermediateHop()
+		}
+		normHops[i] = hop
 		hd, err := computeMerkleHopDigest(prev, hop)
 		if err != nil {
 			return SealedConnectionPlan{}, err
@@ -69,15 +75,19 @@ func NewSealedConnectionPlan(hops algebraic.NonEmpty[HopSpec]) (SealedConnection
 		digests[i] = hd
 		prev = hd
 	}
+	neHops, err := algebraic.NonEmptyFromSlice(normHops)
+	if err != nil {
+		return SealedConnectionPlan{}, domi18n.WrapSentinel(ErrInvalidConnectionPlan, err)
+	}
 	neDigests, err := algebraic.NonEmptyFromSlice(digests)
 	if err != nil {
 		return SealedConnectionPlan{}, domi18n.WrapSentinel(ErrInvalidConnectionPlan, err)
 	}
-	pd, err := computePlanDigest(uint64(len(src)), prev)
+	pd, err := computePlanDigest(uint64(len(normHops)), prev)
 	if err != nil {
 		return SealedConnectionPlan{}, err
 	}
-	return SealedConnectionPlan{hops: hops, hopDigests: neDigests, planDigest: pd, valid: true}, nil
+	return SealedConnectionPlan{hops: neHops, hopDigests: neDigests, planDigest: pd, valid: true}, nil
 }
 
 func computeMerkleHopDigest(parent HopDigest, hop HopSpec) (HopDigest, error) {
@@ -265,6 +275,9 @@ func (p *SealedConnectionPlan) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		rebuilt, err := NewSealedConnectionPlan(neHops)
 		if err != nil {
 			return SealedConnectionPlan{}, err
+		}
+		if !slices.EqualFunc(w.Hops, rebuilt.hops.Slice(), HopSpec.Equal) {
+			return SealedConnectionPlan{}, domi18n.EF(ErrTamperedPlanDigest, domi18n.KeyPlanDigestVerifyFailed, domi18n.Str("field", "hops"))
 		}
 		if !slices.EqualFunc(w.HopDigests, rebuilt.hopDigests.Slice(), HopDigest.Equal) {
 			return SealedConnectionPlan{}, domi18n.EF(ErrTamperedPlanDigest, domi18n.KeyPlanDigestVerifyFailed, domi18n.Str("field", "hop_digests"))

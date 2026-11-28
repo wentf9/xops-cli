@@ -500,16 +500,101 @@ func TestEnvFilterMonoidAndSubtractionLaws(t *testing.T) {
 	}
 }
 
+func TestForwardAndEnvSetMonoidLaws(t *testing.T) {
+	lf1, err := ParseLocalForwardList([]string{"8080 127.0.0.1:80"})
+	lf2, err2 := ParseLocalForwardList([]string{"127.0.0.1:9090:10.0.0.1:90", "8080 127.0.0.1:80"})
+	lf3, err3 := ParseLocalForwardList([]string{"/tmp/local.sock /var/run/remote.sock"})
+	if err != nil || err2 != nil || err3 != nil {
+		t.Fatalf("ParseLocalForwardList 失败: %v / %v / %v", err, err2, err3)
+	}
+	assertMonoidLaws(t, "ForwardList(Local)", UnsetForwardList(), []ForwardList{UnsetForwardList(), lf1, lf2, lf3}, ForwardList.Compose, ForwardList.Equal)
+	foldedLF := FoldForwardLists(lf1, lf2, lf3)
+	if len(foldedLF.Items()) != 3 || foldedLF.Items()[0].Bind().Port() != 8080 || !foldedLF.Items()[2].Bind().IsUnix() {
+		t.Fatalf("ForwardList 保序去重复合错误: %v", foldedLF.RawItems())
+	}
+
+	rf1, err := ParseRemoteForwardList([]string{"1080", "127.0.0.1:0"})
+	rf2, err2 := ParseRemoteForwardList([]string{"0 127.0.0.1:8080", "*:9000 [2001:db8::1]:9000"})
+	if err != nil || err2 != nil || !rf1.Items()[0].IsDynamic() || !rf1.Items()[1].IsDynamic() {
+		t.Fatalf("ParseRemoteForwardList 失败: %v / %v", err, err2)
+	}
+	assertMonoidLaws(t, "ForwardList(Remote)", UnsetForwardList(), []ForwardList{UnsetForwardList(), rf1, rf2}, ForwardList.Compose, ForwardList.Equal)
+
+	df1, err := ParseDynamicForwardList([]string{"1080"})
+	df2, err2 := ParseDynamicForwardList([]string{"127.0.0.1:1080", "1080"})
+	df3, err3 := ParseDynamicForwardList([]string{"*:1081", "/tmp/socks.sock"})
+	if err != nil || err2 != nil || err3 != nil {
+		t.Fatalf("ParseDynamicForwardList 失败: %v / %v / %v", err, err2, err3)
+	}
+	assertMonoidLaws(t, "DynamicForwardList", UnsetDynamicForwardList(), []DynamicForwardList{UnsetDynamicForwardList(), df1, df2, df3}, DynamicForwardList.Compose, DynamicForwardList.Equal)
+
+	es1, err := ParseEnvSet(`FOO=1 BAR="hello world" FOO=2`)
+	es2, err2 := ParseEnvSet(`FOO=9 BAZ=ok`)
+	if err != nil || err2 != nil || es1.Map()["FOO"] != "1" || es1.Map()["BAR"] != "hello world" {
+		t.Fatalf("ParseEnvSet 失败: %v / %v map=%v", err, err2, es1.Map())
+	}
+	assertMonoidLaws(t, "EnvSet", UnsetEnvSet(), []EnvSet{UnsetEnvSet(), es1, es2}, EnvSet.Compose, EnvSet.Equal)
+	if !es1.Compose(es2).Equal(es1) || !FoldEnvSets(UnsetEnvSet(), es1, es2).Equal(es1) {
+		t.Fatalf("EnvSet 应满足 FirstWins 语义（对齐 ssh -G）")
+	}
+	assertNewValueTypesFailClosed(t)
+}
+
+func assertRejectAll[T any](t *testing.T, name string, parse func(string) (T, error), bads ...string) {
+	t.Helper()
+	for _, bad := range bads {
+		if _, err := parse(bad); !errors.Is(err, ErrInvalidOption) {
+			t.Fatalf("%s(%q) 应失败关闭，实际 %v", name, bad, err)
+		}
+	}
+}
+
+func assertNewValueTypesFailClosed(t *testing.T) {
+	t.Helper()
+	assertRejectAll(t, "ParseAddressFamily", ParseAddressFamily, "", "inet4", "any\n")
+	assertRejectAll(t, "ParseVerifyHostKeyDNS", ParseVerifyHostKeyDNS, "", "maybe", "yes\n")
+	assertRejectAll(t, "ParseGatewayPorts", ParseGatewayPorts, "", "maybe", "client")
+	assertRejectAll(t, "ParseTunnelMode", ParseTunnelMode, "", "tap", "tun")
+	assertRejectAll(t, "ParseRequestTTYMode", ParseRequestTTYMode, "", "always", "never")
+	assertRejectAll(t, "ParseSessionTypeMode", ParseSessionTypeMode, "", "shell", "exec")
+	assertRejectAll(t, "ParseIdentityAgent", ParseIdentityAgent, "", "$1BAD", "${UNCLOSED", "/tmp/%z", "a\nb")
+	assertRejectAll(t, "ParsePreferredAuthentications", ParsePreferredAuthentications, "", "unknown", "publickey,,password", "publickey\n")
+	assertRejectAll(t, "ParseLocalForward", ParseLocalForward, "", "1080", "8080 127.0.0.1:0", "8080 bad:70000", "/tmp/%z 127.0.0.1:80", "8080 127.0.0.1:80 extra")
+	assertRejectAll(t, "ParseRemoteForward", ParseRemoteForward, "", "127.0.0.1:65536", "127.0.0.1:022", "127.0.0.1:8080 127.0.0.1:0", "a b c")
+	assertRejectAll(t, "ParseDynamicForward", ParseDynamicForward, "", "0", "127.0.0.1:0", "65536", "/tmp/%z")
+	assertRejectAll(t, "ParseStreamLocalBindMask", ParseStreamLocalBindMask, "", "0800", "01000", "-0177", "abc")
+	assertRejectAll(t, "ParseTunnelDevice", ParseTunnelDevice, "", "1:2:3", "-1", "a:b", "any:")
+	assertRejectAll(t, "ParseEscapeChar", ParseEscapeChar, "", "ab", "^?", "^1", " ", "~\n")
+	assertRejectAll(t, "ParseRemoteCommand", ParseRemoteCommand, "", "echo %z", "echo\nid")
+	assertRejectAll(t, "ParseEnvSet", ParseEnvSet, "", "NOEQ", "1BAD=x", "=val", "A=1\n")
+	if _, err := NewStreamLocalBindMask(0o1000); !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("NewStreamLocalBindMask(01000) 应失败关闭，实际 %v", err)
+	}
+	if _, err := NewTunnelDeviceSpec(TunnelIDAny+1, 0); !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("NewTunnelDeviceSpec 越界应失败关闭，实际 %v", err)
+	}
+}
+
 func TestOptionLayerMonoidLaws(t *testing.T) {
 	l1 := mustOptionLayer(t, "HostName %h.prod.example.com", "Port 2222", "User alice", "ProxyJump bastion1.example.com",
-		"ControlMaster auto", "Ciphers +aes128-ctr", "IdentityFile ~/.ssh/id_a", "UserKnownHostsFile ~/.ssh/kh1",
-		"SendEnv LANG LC_*", "PermitLocalCommand yes", "LocalCommand echo ok")
+		"ControlMaster auto", "AddressFamily inet", "TCPKeepAlive no", "Ciphers +aes128-ctr",
+		"IdentityFile ~/.ssh/id_a", "IdentityAgent ~/.ssh/agent.sock", "PubkeyAuthentication no",
+		"PreferredAuthentications publickey,password", "UserKnownHostsFile ~/.ssh/kh1", "GlobalKnownHostsFile /etc/ssh/kh1",
+		"HashKnownHosts yes", "VerifyHostKeyDNS ask", "LocalForward 8080 127.0.0.1:80", "ClearAllForwardings no",
+		"GatewayPorts clientspecified", "StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
+		"RequestTTY force", "SendEnv LANG LC_*", "SetEnv FOO=1 BAR=2", "RemoteCommand tmux attach",
+		"EscapeChar ^a", "SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
+		"PermitLocalCommand yes", "LocalCommand echo ok")
 	l2 := mustOptionLayer(t, "Port 2200", "ProxyCommand ssh -W %h:%p gw.example.com", "ControlPath ~/.ssh/cm-%C",
-		"ControlPersist 10m", "Ciphers -aes256-ctr", "IdentityFile none", "UserKnownHostsFile none",
-		"SendEnv -LC_* TERM", "ForwardAgent yes")
+		"ControlPersist 10m", "AddressFamily inet6", "Ciphers -aes256-ctr", "IdentityFile none",
+		"PasswordAuthentication no", "KbdInteractiveAuthentication no", "UserKnownHostsFile none",
+		"GlobalKnownHostsFile none", "RemoteForward 9000 127.0.0.1:9000", "DynamicForward 1080",
+		"ClearAllForwardings yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes",
+		"SendEnv -LC_* TERM", "SetEnv FOO=9", "RemoteCommand none", "EscapeChar none", "ForwardAgent yes")
 	l3 := mustOptionLayer(t, "ProxyJump none", "Ciphers chacha20-poly1305@openssh.com", "IdentityFile ~/.ssh/id_b",
-		"UserKnownHostsFile ~/.ssh/kh2 ~/.ssh/kh3", "SendEnv -* APP_*", "BatchMode yes", "IdentitiesOnly yes",
-		"StrictHostKeyChecking accept-new")
+		"IdentityAgent SSH_AUTH_SOCK", "UserKnownHostsFile ~/.ssh/kh2 ~/.ssh/kh3",
+		"LocalForward 8081 127.0.0.1:81", "RemoteForward 1081", "DynamicForward *:1082",
+		"SendEnv -* APP_*", "BatchMode yes", "IdentitiesOnly yes", "StrictHostKeyChecking accept-new")
 	universe := []OptionLayer{UnsetOptionLayer(), l1, l2, l3, DefaultOptionLayer()}
 	assertMonoidLaws(t, "OptionLayer", UnsetOptionLayer(), universe, OptionLayer.Compose, OptionLayer.Equal)
 }

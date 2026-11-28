@@ -3,11 +3,8 @@ package plan
 import (
 	"bytes"
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"io"
 	"slices"
-	"strings"
-	"unicode"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -17,33 +14,43 @@ import (
 const transportPolicyDomainTag = "xops.plan.transport_policy.v1"
 
 // TransportPolicySpec 是从 option.EffectivePolicy 完整提取的不可变连接传输与安全策略投影；
-// 100% 覆盖算法协商、主机密钥信任、身份/证书路径、多路复用、代理与会话选项，
+// 100% 覆盖算法协商、地址族、TCP 保活、主机密钥与 DNS 信任、认证控制、多路复用、代理与末跳会话选项，
 // 并经 //xops:canonicalhash 由 xopsvet/digestcover 在编译期静态验证 WriteCanonical 全字段覆盖。
 //
 //xops:opaque
 //xops:failclosed
 //xops:canonicalhash
 type TransportPolicySpec struct {
-	ciphers               []string
-	macs                  []string
-	kexAlgorithms         []string
-	hostKeyAlgorithms     []string
-	strictHostKeyChecking option.StrictHostKeyCheckingMode
-	userKnownHostsFiles   option.KnownHostsList
-	identityFiles         option.PathList
-	certificateFiles      option.PathList
-	identitiesOnly        bool
-	batchMode             bool
-	forwardAgent          bool
-	connectTimeout        algebraic.Option[algebraic.Duration]
-	serverAliveInterval   algebraic.Duration
-	serverAliveCountMax   uint32
-	proxyRoute            option.ProxyRoute
-	controlPolicy         option.ControlPolicy
-	sendEnv               option.EnvFilter
-	permitLocalCommand    bool
-	localCommand          algebraic.Option[option.SanitizedCmd]
-	valid                 bool
+	ciphers                      []string
+	macs                         []string
+	kexAlgorithms                []string
+	hostKeyAlgorithms            []string
+	addressFamily                option.AddressFamily
+	tcpKeepAlive                 bool
+	strictHostKeyChecking        option.StrictHostKeyCheckingMode
+	userKnownHostsFiles          option.KnownHostsList
+	globalKnownHostsFiles        option.KnownHostsList
+	hashKnownHosts               bool
+	verifyHostKeyDNS             option.VerifyHostKeyDNSMode
+	identityFiles                option.PathList
+	certificateFiles             option.PathList
+	identityAgent                algebraic.Option[option.IdentityAgentSpec]
+	pubkeyAuthentication         bool
+	passwordAuthentication       bool
+	kbdInteractiveAuthentication bool
+	identitiesOnly               bool
+	preferredAuthentications     algebraic.Option[option.PreferredAuthList]
+	batchMode                    bool
+	forwardAgent                 bool
+	connectTimeout               algebraic.Option[algebraic.Duration]
+	serverAliveInterval          algebraic.Duration
+	serverAliveCountMax          uint32
+	proxyRoute                   option.ProxyRoute
+	controlPolicy                option.ControlPolicy
+	sendEnv                      option.EnvFilter
+	permitLocalCommand           bool
+	localCommand                 algebraic.Option[option.SanitizedCmd]
+	valid                        bool
 }
 
 // TransportPolicyFromEffective 从已求解的有效策略提取不可变 TransportPolicySpec。
@@ -55,49 +62,117 @@ func TransportPolicyFromEffective(ep option.EffectivePolicy) (TransportPolicySpe
 	if len(ciphers) == 0 || len(macs) == 0 || len(kex) == 0 || len(hk) == 0 {
 		return TransportPolicySpec{}, domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "algorithms"))
 	}
+	if !ep.AddressFamily().IsSet() || !ep.StrictHostKeyChecking().IsSet() || !ep.VerifyHostKeyDNS().IsSet() {
+		return TransportPolicySpec{}, domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "transport_policy"))
+	}
 	if err := option.ValidateProxyRoute(ep.Proxy()); err != nil {
 		return TransportPolicySpec{}, domi18n.WrapSentinel(ErrInvalidTransportPolicy, err)
 	}
 	return TransportPolicySpec{
 		ciphers: ciphers, macs: macs, kexAlgorithms: kex, hostKeyAlgorithms: hk,
-		strictHostKeyChecking: ep.StrictHostKeyChecking(),
-		userKnownHostsFiles:   ep.UserKnownHostsFiles(),
-		identityFiles:         ep.IdentityFiles(),
-		certificateFiles:      ep.CertificateFiles(),
-		identitiesOnly:        ep.IdentitiesOnly(),
-		batchMode:             ep.BatchMode(),
-		forwardAgent:          ep.ForwardAgent(),
-		connectTimeout:        ep.ConnectTimeout(),
-		serverAliveInterval:   ep.ServerAliveInterval(),
-		serverAliveCountMax:   ep.ServerAliveCountMax(),
-		proxyRoute:            ep.Proxy(),
-		controlPolicy:         ep.Control(),
-		sendEnv:               ep.SendEnv(),
-		permitLocalCommand:    ep.PermitLocalCommand(),
-		localCommand:          ep.LocalCommand(),
-		valid:                 true,
+		addressFamily:                ep.AddressFamily(),
+		tcpKeepAlive:                 ep.TCPKeepAlive(),
+		strictHostKeyChecking:        ep.StrictHostKeyChecking(),
+		userKnownHostsFiles:          ep.UserKnownHostsFiles(),
+		globalKnownHostsFiles:        ep.GlobalKnownHostsFiles(),
+		hashKnownHosts:               ep.HashKnownHosts(),
+		verifyHostKeyDNS:             ep.VerifyHostKeyDNS(),
+		identityFiles:                ep.IdentityFiles(),
+		certificateFiles:             ep.CertificateFiles(),
+		identityAgent:                ep.IdentityAgent(),
+		pubkeyAuthentication:         ep.PubkeyAuthentication(),
+		passwordAuthentication:       ep.PasswordAuthentication(),
+		kbdInteractiveAuthentication: ep.KbdInteractiveAuthentication(),
+		identitiesOnly:               ep.IdentitiesOnly(),
+		preferredAuthentications:     ep.PreferredAuthentications(),
+		batchMode:                    ep.BatchMode(),
+		forwardAgent:                 ep.ForwardAgent(),
+		connectTimeout:               ep.ConnectTimeout(),
+		serverAliveInterval:          ep.ServerAliveInterval(),
+		serverAliveCountMax:          ep.ServerAliveCountMax(),
+		proxyRoute:                   ep.Proxy(),
+		controlPolicy:                ep.Control(),
+		sendEnv:                      ep.SendEnv(),
+		permitLocalCommand:           ep.PermitLocalCommand(),
+		localCommand:                 ep.LocalCommand(),
+		valid:                        true,
 	}, nil
 }
 
+// StripForIntermediateHop 按 INV-D2 剥离中间跳板禁止生效的全部 Forward、Session 与 LocalExec 策略，
+// 完整保留 Transport、Trust、Auth、Target 与 Mux 字段以确保连接池摘要隔离与安全前缀复用。
+func (t TransportPolicySpec) StripForIntermediateHop() TransportPolicySpec {
+	if !t.IsValid() {
+		return TransportPolicySpec{}
+	}
+	out := t
+	out.ciphers = slices.Clone(t.ciphers)
+	out.macs = slices.Clone(t.macs)
+	out.kexAlgorithms = slices.Clone(t.kexAlgorithms)
+	out.hostKeyAlgorithms = slices.Clone(t.hostKeyAlgorithms)
+	out.proxyRoute = option.ComposeProxyRoute(t.proxyRoute, nil)
+	out.forwardAgent = false
+	out.sendEnv = option.UnsetEnvFilter()
+	out.permitLocalCommand = false
+	out.localCommand = algebraic.None[option.SanitizedCmd]()
+	return out
+}
+
 func (t TransportPolicySpec) IsValid() bool {
-	return t.valid && len(t.ciphers) > 0 && len(t.macs) > 0 && len(t.kexAlgorithms) > 0 && len(t.hostKeyAlgorithms) > 0
+	if !t.valid || len(t.ciphers) == 0 || len(t.macs) == 0 || len(t.kexAlgorithms) == 0 || len(t.hostKeyAlgorithms) == 0 {
+		return false
+	}
+	if !t.addressFamily.IsSet() || !t.strictHostKeyChecking.IsSet() || !t.verifyHostKeyDNS.IsSet() {
+		return false
+	}
+	if ia, ok := t.identityAgent.Get(); ok && !ia.IsValid() {
+		return false
+	}
+	if pa, ok := t.preferredAuthentications.Get(); ok && !pa.IsValid() {
+		return false
+	}
+	return true
 }
 func (t TransportPolicySpec) IsZero() bool            { return !t.IsValid() }
 func (t TransportPolicySpec) Ciphers() []string       { return slices.Clone(t.ciphers) }
 func (t TransportPolicySpec) MACs() []string          { return slices.Clone(t.macs) }
 func (t TransportPolicySpec) KexAlgorithms() []string { return slices.Clone(t.kexAlgorithms) }
 func (t TransportPolicySpec) HostKeyAlgos() []string  { return slices.Clone(t.hostKeyAlgorithms) }
+func (t TransportPolicySpec) AddressFamily() option.AddressFamily {
+	return pickIf(t.valid, t.addressFamily, option.AddressFamilyUnset)
+}
+func (t TransportPolicySpec) TCPKeepAlive() bool { return t.valid && t.tcpKeepAlive }
 func (t TransportPolicySpec) StrictHostKeyChecking() option.StrictHostKeyCheckingMode {
 	return t.strictHostKeyChecking
 }
 func (t TransportPolicySpec) UserKnownHostsFiles() option.KnownHostsList {
 	return t.userKnownHostsFiles
 }
+func (t TransportPolicySpec) GlobalKnownHostsFiles() option.KnownHostsList {
+	return t.globalKnownHostsFiles
+}
+func (t TransportPolicySpec) HashKnownHosts() bool { return t.valid && t.hashKnownHosts }
+func (t TransportPolicySpec) VerifyHostKeyDNS() option.VerifyHostKeyDNSMode {
+	return pickIf(t.valid, t.verifyHostKeyDNS, option.VerifyHostKeyDNSUnset)
+}
 func (t TransportPolicySpec) IdentityFiles() option.PathList    { return t.identityFiles }
 func (t TransportPolicySpec) CertificateFiles() option.PathList { return t.certificateFiles }
-func (t TransportPolicySpec) IdentitiesOnly() bool              { return t.valid && t.identitiesOnly }
-func (t TransportPolicySpec) BatchMode() bool                   { return t.valid && t.batchMode }
-func (t TransportPolicySpec) ForwardAgent() bool                { return t.valid && t.forwardAgent }
+func (t TransportPolicySpec) IdentityAgent() algebraic.Option[option.IdentityAgentSpec] {
+	return pickIf(t.valid, t.identityAgent, algebraic.None[option.IdentityAgentSpec]())
+}
+func (t TransportPolicySpec) PubkeyAuthentication() bool { return t.valid && t.pubkeyAuthentication }
+func (t TransportPolicySpec) PasswordAuthentication() bool {
+	return t.valid && t.passwordAuthentication
+}
+func (t TransportPolicySpec) KbdInteractiveAuthentication() bool {
+	return t.valid && t.kbdInteractiveAuthentication
+}
+func (t TransportPolicySpec) IdentitiesOnly() bool { return t.valid && t.identitiesOnly }
+func (t TransportPolicySpec) PreferredAuthentications() algebraic.Option[option.PreferredAuthList] {
+	return pickIf(t.valid, t.preferredAuthentications, algebraic.None[option.PreferredAuthList]())
+}
+func (t TransportPolicySpec) BatchMode() bool    { return t.valid && t.batchMode }
+func (t TransportPolicySpec) ForwardAgent() bool { return t.valid && t.forwardAgent }
 func (t TransportPolicySpec) ConnectTimeout() algebraic.Option[algebraic.Duration] {
 	return t.connectTimeout
 }
@@ -120,22 +195,39 @@ func (t TransportPolicySpec) LocalCommand() algebraic.Option[option.SanitizedCmd
 
 // Equal 严格比对两份 TransportPolicySpec 是否均有效且全部字段完全一致。
 func (t TransportPolicySpec) Equal(o TransportPolicySpec) bool {
-	if !t.IsValid() || !o.IsValid() {
-		return false
-	}
+	return t.IsValid() && o.IsValid() && t.equalTransportTrust(o) && t.equalAuthSession(o)
+}
+
+func (t TransportPolicySpec) equalTransportTrust(o TransportPolicySpec) bool {
 	ctA, okCA := t.connectTimeout.Get()
 	ctB, okCB := o.connectTimeout.Get()
-	lcA, okLA := t.localCommand.Get()
-	lcB, okLB := o.localCommand.Get()
 	return slices.Equal(t.ciphers, o.ciphers) && slices.Equal(t.macs, o.macs) &&
 		slices.Equal(t.kexAlgorithms, o.kexAlgorithms) && slices.Equal(t.hostKeyAlgorithms, o.hostKeyAlgorithms) &&
+		t.addressFamily == o.addressFamily && t.tcpKeepAlive == o.tcpKeepAlive &&
 		t.strictHostKeyChecking == o.strictHostKeyChecking &&
 		t.userKnownHostsFiles.Equal(o.userKnownHostsFiles) &&
-		t.identityFiles.Equal(o.identityFiles) && t.certificateFiles.Equal(o.certificateFiles) &&
-		t.identitiesOnly == o.identitiesOnly && t.batchMode == o.batchMode && t.forwardAgent == o.forwardAgent &&
+		t.globalKnownHostsFiles.Equal(o.globalKnownHostsFiles) &&
+		t.hashKnownHosts == o.hashKnownHosts && t.verifyHostKeyDNS == o.verifyHostKeyDNS &&
 		okCA == okCB && (!okCA || ctA.Equal(ctB)) &&
 		t.serverAliveInterval.Equal(o.serverAliveInterval) &&
-		t.serverAliveCountMax == o.serverAliveCountMax &&
+		t.serverAliveCountMax == o.serverAliveCountMax
+}
+
+func (t TransportPolicySpec) equalAuthSession(o TransportPolicySpec) bool {
+	iaA, okIA := t.identityAgent.Get()
+	iaB, okIB := o.identityAgent.Get()
+	paA, okPA := t.preferredAuthentications.Get()
+	paB, okPB := o.preferredAuthentications.Get()
+	lcA, okLA := t.localCommand.Get()
+	lcB, okLB := o.localCommand.Get()
+	return t.identityFiles.Equal(o.identityFiles) && t.certificateFiles.Equal(o.certificateFiles) &&
+		okIA == okIB && (!okIA || iaA.Equal(iaB)) &&
+		t.pubkeyAuthentication == o.pubkeyAuthentication &&
+		t.passwordAuthentication == o.passwordAuthentication &&
+		t.kbdInteractiveAuthentication == o.kbdInteractiveAuthentication &&
+		t.identitiesOnly == o.identitiesOnly &&
+		okPA == okPB && (!okPA || paA.Equal(paB)) &&
+		t.batchMode == o.batchMode && t.forwardAgent == o.forwardAgent &&
 		option.EqualProxyRoute(t.proxyRoute, o.proxyRoute) &&
 		t.controlPolicy.Equal(o.controlPolicy) && t.sendEnv.Equal(o.sendEnv) &&
 		t.permitLocalCommand == o.permitLocalCommand &&
@@ -156,11 +248,21 @@ func (t TransportPolicySpec) WriteCanonical(w io.Writer) error {
 	enc.writeStrings(t.macs)
 	enc.writeStrings(t.kexAlgorithms)
 	enc.writeStrings(t.hostKeyAlgorithms)
+	enc.writeUint8(uint8(t.addressFamily))
+	enc.writeBool(t.tcpKeepAlive)
 	enc.writeUint8(uint8(t.strictHostKeyChecking))
 	writeKnownHostsCanonical(enc, t.userKnownHostsFiles)
+	writeKnownHostsCanonical(enc, t.globalKnownHostsFiles)
+	enc.writeBool(t.hashKnownHosts)
+	enc.writeUint8(uint8(t.verifyHostKeyDNS))
 	writePathListCanonical(enc, t.identityFiles)
 	writePathListCanonical(enc, t.certificateFiles)
+	writeOptIdentityAgentCanonical(enc, t.identityAgent)
+	enc.writeBool(t.pubkeyAuthentication)
+	enc.writeBool(t.passwordAuthentication)
+	enc.writeBool(t.kbdInteractiveAuthentication)
 	enc.writeBool(t.identitiesOnly)
+	writeOptPreferredAuthCanonical(enc, t.preferredAuthentications)
 	enc.writeBool(t.batchMode)
 	enc.writeBool(t.forwardAgent)
 	writeOptDurationCanonical(enc, t.connectTimeout)
@@ -170,12 +272,7 @@ func (t TransportPolicySpec) WriteCanonical(w io.Writer) error {
 	writeControlPolicyCanonical(enc, t.controlPolicy)
 	writeEnvFilterCanonical(enc, t.sendEnv)
 	enc.writeBool(t.permitLocalCommand)
-	if lc, ok := t.localCommand.Get(); ok {
-		enc.writeUint8(1)
-		enc.writeString(lc.String())
-	} else {
-		enc.writeUint8(0)
-	}
+	writeOptLocalCmdCanonical(enc, t.localCommand)
 	return enc.err
 }
 
@@ -194,6 +291,34 @@ func writeOptDurationCanonical(enc *canonicalEncoder, opt algebraic.Option[algeb
 	if d, ok := opt.Get(); ok {
 		enc.writeUint8(1)
 		enc.writeInt64(int64(d.Std()))
+	} else {
+		enc.writeUint8(0)
+	}
+}
+
+func writeOptIdentityAgentCanonical(enc *canonicalEncoder, opt algebraic.Option[option.IdentityAgentSpec]) {
+	if ia, ok := opt.Get(); ok {
+		enc.writeUint8(1)
+		enc.writeUint8(uint8(ia.Kind()))
+		enc.writeString(ia.String())
+	} else {
+		enc.writeUint8(0)
+	}
+}
+
+func writeOptPreferredAuthCanonical(enc *canonicalEncoder, opt algebraic.Option[option.PreferredAuthList]) {
+	if pa, ok := opt.Get(); ok {
+		enc.writeUint8(1)
+		enc.writeStrings(pa.Methods())
+	} else {
+		enc.writeUint8(0)
+	}
+}
+
+func writeOptLocalCmdCanonical(enc *canonicalEncoder, opt algebraic.Option[option.SanitizedCmd]) {
+	if lc, ok := opt.Get(); ok {
+		enc.writeUint8(1)
+		enc.writeString(lc.String())
 	} else {
 		enc.writeUint8(0)
 	}
@@ -234,132 +359,4 @@ func writeControlPolicyCanonical(enc *canonicalEncoder, cp option.ControlPolicy)
 func writeEnvFilterCanonical(enc *canonicalEncoder, ef option.EnvFilter) {
 	enc.writeStrings(ef.ClearPatterns())
 	enc.writeStrings(ef.Patterns())
-}
-
-type proxyRouteWire struct{ route option.ProxyRoute }
-
-func (p proxyRouteWire) IsZero() bool {
-	return p.route == nil || option.EqualProxyRoute(p.route, option.NewProxyUnset())
-}
-func (p proxyRouteWire) MarshalJSONTo(enc *jsontext.Encoder) error {
-	return option.MarshalProxyRouteTo(enc, p.route)
-}
-func (p *proxyRouteWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	r, err := option.UnmarshalProxyRouteFrom(dec)
-	if err != nil {
-		p.route = nil
-		return err
-	}
-	p.route = r
-	return nil
-}
-
-type transportPolicyWire struct {
-	Ciphers               []string                                           `json:"ciphers"`
-	MACs                  []string                                           `json:"macs"`
-	KexAlgorithms         []string                                           `json:"kex_algorithms"`
-	HostKeyAlgorithms     []string                                           `json:"host_key_algorithms"`
-	StrictHostKeyChecking algebraic.Option[option.StrictHostKeyCheckingMode] `json:"strict_host_key_checking"`
-	UserKnownHostsFiles   option.KnownHostsList                              `json:"user_known_hosts_files,omitzero"`
-	IdentityFiles         option.PathList                                    `json:"identity_files,omitzero"`
-	CertificateFiles      option.PathList                                    `json:"certificate_files,omitzero"`
-	IdentitiesOnly        bool                                               `json:"identities_only,omitzero"`
-	BatchMode             bool                                               `json:"batch_mode,omitzero"`
-	ForwardAgent          bool                                               `json:"forward_agent,omitzero"`
-	ConnectTimeout        algebraic.Option[algebraic.Duration]               `json:"connect_timeout,omitzero"`
-	ServerAliveInterval   algebraic.Option[algebraic.Duration]               `json:"server_alive_interval"`
-	ServerAliveCountMax   algebraic.Option[uint32]                           `json:"server_alive_count_max"`
-	ProxyRoute            proxyRouteWire                                     `json:"proxy_route,omitzero"`
-	ControlPolicy         option.ControlPolicy                               `json:"control_policy,omitzero"`
-	SendEnv               option.EnvFilter                                   `json:"send_env,omitzero"`
-	PermitLocalCommand    bool                                               `json:"permit_local_command,omitzero"`
-	LocalCommand          algebraic.Option[option.SanitizedCmd]              `json:"local_command,omitzero"`
-}
-
-// MarshalJSONTo 实现 TransportPolicySpec 的 json/v2 确定性编码。
-func (t TransportPolicySpec) MarshalJSONTo(enc *jsontext.Encoder) error {
-	if !t.IsValid() {
-		return ErrInvalidTransportPolicy
-	}
-	return jsonv2.MarshalEncode(enc, transportPolicyWire{
-		Ciphers: t.ciphers, MACs: t.macs, KexAlgorithms: t.kexAlgorithms, HostKeyAlgorithms: t.hostKeyAlgorithms,
-		StrictHostKeyChecking: algebraic.Some(t.strictHostKeyChecking), UserKnownHostsFiles: t.userKnownHostsFiles,
-		IdentityFiles: t.identityFiles, CertificateFiles: t.certificateFiles,
-		IdentitiesOnly: t.identitiesOnly, BatchMode: t.batchMode, ForwardAgent: t.forwardAgent,
-		ConnectTimeout: t.connectTimeout, ServerAliveInterval: algebraic.Some(t.serverAliveInterval),
-		ServerAliveCountMax: algebraic.Some(t.serverAliveCountMax),
-		ProxyRoute:          proxyRouteWire{t.proxyRoute}, ControlPolicy: t.controlPolicy, SendEnv: t.sendEnv,
-		PermitLocalCommand: t.permitLocalCommand, LocalCommand: t.localCommand,
-	})
-}
-
-// UnmarshalJSONFrom 实现 TransportPolicySpec 的失败关闭 json/v2 解码。
-func (t *TransportPolicySpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	return unmarshalJSONWithNullReject(t, dec, ErrInvalidTransportPolicy, decodeTransportPolicyWire)
-}
-
-func decodeTransportPolicyWire(w transportPolicyWire) (TransportPolicySpec, error) {
-	shkc, okS := w.StrictHostKeyChecking.Get()
-	sal, okA := w.ServerAliveInterval.Get()
-	sacm, okC := w.ServerAliveCountMax.Get()
-	if !okS || !okA || !okC || len(w.Ciphers) == 0 || len(w.MACs) == 0 || len(w.KexAlgorithms) == 0 || len(w.HostKeyAlgorithms) == 0 {
-		return TransportPolicySpec{}, domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonJSONMissingField, domi18n.Str("field", "transport_policy"))
-	}
-	if sal.IsNegative() {
-		return TransportPolicySpec{}, domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "server_alive_interval"))
-	}
-	if ct, ok := w.ConnectTimeout.Get(); ok && ct.IsNegative() {
-		return TransportPolicySpec{}, domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "connect_timeout"))
-	}
-	if err := option.ValidateProxyRoute(w.ProxyRoute.route); err != nil {
-		return TransportPolicySpec{}, domi18n.WrapSentinel(ErrInvalidTransportPolicy, err)
-	}
-	lc, err := validateLocalCommandWire(w.PermitLocalCommand, w.LocalCommand)
-	if err != nil {
-		return TransportPolicySpec{}, err
-	}
-	for _, list := range [4][]string{w.Ciphers, w.MACs, w.KexAlgorithms, w.HostKeyAlgorithms} {
-		if err := validateExactAlgoList(list); err != nil {
-			return TransportPolicySpec{}, err
-		}
-	}
-	return TransportPolicySpec{
-		ciphers: slices.Clone(w.Ciphers), macs: slices.Clone(w.MACs),
-		kexAlgorithms: slices.Clone(w.KexAlgorithms), hostKeyAlgorithms: slices.Clone(w.HostKeyAlgorithms),
-		strictHostKeyChecking: shkc, userKnownHostsFiles: w.UserKnownHostsFiles,
-		identityFiles: w.IdentityFiles, certificateFiles: w.CertificateFiles,
-		identitiesOnly: w.IdentitiesOnly, batchMode: w.BatchMode, forwardAgent: w.ForwardAgent,
-		connectTimeout: w.ConnectTimeout, serverAliveInterval: sal, serverAliveCountMax: sacm,
-		proxyRoute:    option.ComposeProxyRoute(w.ProxyRoute.route, nil),
-		controlPolicy: w.ControlPolicy, sendEnv: w.SendEnv,
-		permitLocalCommand: w.PermitLocalCommand, localCommand: lc, valid: true,
-	}, nil
-}
-
-// validateExactAlgoList 复用 core/domain/option 的唯一规范算法解析器校验解码后的精确算法列表：
-// 拒绝空项、逗号、空白、通配符、增删前缀（+/-/^）、非 ASCII 与重复算法名。
-func validateExactAlgoList(list []string) error {
-	if len(list) == 0 {
-		return domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "algorithms"))
-	}
-	for _, item := range list {
-		if item == "" || strings.ContainsRune(item, ',') || strings.ContainsFunc(item, unicode.IsSpace) {
-			return domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "algorithm"), domi18n.BoundStr("value", item))
-		}
-	}
-	pol, err := option.ParseAlgoPolicy(strings.Join(list, ","))
-	if err != nil || !pol.IsExact() || !slices.Equal(pol.Tokens(), list) {
-		return domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "algorithms"))
-	}
-	return nil
-}
-
-func validateLocalCommandWire(permit bool, opt algebraic.Option[option.SanitizedCmd]) (algebraic.Option[option.SanitizedCmd], error) {
-	if !permit {
-		return algebraic.None[option.SanitizedCmd](), nil
-	}
-	if c, ok := opt.Get(); ok && !c.IsValid() {
-		return algebraic.None[option.SanitizedCmd](), domi18n.EF(ErrInvalidTransportPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_command"))
-	}
-	return opt, nil
 }

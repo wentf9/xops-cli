@@ -1,39 +1,58 @@
 package option
 
-import (
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
-)
+import "github.com/wentf9/xops-cli/core/domain/algebraic"
 
-// OptionLayer 表示四层 OpenSSH 选项总幺半群 (OptionLayer, Compose, Unset) 的不可变层值对象。
+// sessionFwdLayer 聚合全部 OptionClassForward、OptionClassSession 与 OptionClassLocalExec 字段，
+// 使中间跳 INV-D2 剥离可通过结构体零值重置 O(1) 一次性收口，杜绝漏剥。
+type sessionFwdLayer struct {
+	fa        algebraic.FirstWins[bool]
+	lf, rf    ForwardList
+	df        DynamicForwardList
+	gp        algebraic.FirstWins[GatewayPortsMode]
+	eoff, caf algebraic.FirstWins[bool]
+	slbu      algebraic.FirstWins[bool]
+	slbm      algebraic.FirstWins[StreamLocalBindMask]
+	tun       algebraic.FirstWins[TunnelMode]
+	tdev      algebraic.FirstWins[TunnelDeviceSpec]
+	tty       algebraic.FirstWins[RequestTTYMode]
+	send      EnvFilter
+	set       EnvSet
+	rcmd      algebraic.FirstWins[RemoteCommandSpec]
+	esc       algebraic.FirstWins[EscapeCharSpec]
+	st        algebraic.FirstWins[SessionTypeMode]
+	sn, faa   algebraic.FirstWins[bool]
+	plc       algebraic.FirstWins[bool]
+	lcmd      algebraic.FirstWins[SanitizedCmd]
+}
+
+// OptionLayer 表示四层 OpenSSH 选项总幺半群 (OptionLayer, Compose, Unset) 的不可变层值对象（覆盖 52 项选项）。
 // 零值代表单位元 UnsetOptionLayer；Compose 按正交分量复合，严格满足结合律与双侧单位元律。
 //
 //xops:opaque
 //xops:failclosed
 type OptionLayer struct {
-	hostName              algebraic.FirstWins[HostNameSpec]
-	port                  algebraic.FirstWins[uint16]
-	user                  algebraic.FirstWins[Username]
-	proxy                 ProxyRoute
-	control               ControlPolicy
-	connectTimeout        algebraic.FirstWins[algebraic.Duration]
-	serverAliveInterval   algebraic.FirstWins[algebraic.Duration]
-	serverAliveCountMax   algebraic.FirstWins[uint32]
-	ciphers               AlgoPolicy
-	macs                  AlgoPolicy
-	kexAlgorithms         AlgoPolicy
-	hostKeyAlgorithms     AlgoPolicy
-	identityFiles         PathList
-	certificateFiles      PathList
-	identitiesOnly        algebraic.FirstWins[bool]
-	batchMode             algebraic.FirstWins[bool]
-	strictHostKeyChecking algebraic.FirstWins[StrictHostKeyCheckingMode]
-	userKnownHostsFiles   KnownHostsList
-	forwardAgent          algebraic.FirstWins[bool]
-	sendEnv               EnvFilter
-	permitLocalCommand    algebraic.FirstWins[bool]
-	localCommand          algebraic.FirstWins[SanitizedCmd]
+	host       algebraic.FirstWins[HostNameSpec]
+	port       algebraic.FirstWins[uint16]
+	user       algebraic.FirstWins[Username]
+	proxy      ProxyRoute
+	ctrl       ControlPolicy
+	af         algebraic.FirstWins[AddressFamily]
+	ct, sai    algebraic.FirstWins[algebraic.Duration]
+	sacm       algebraic.FirstWins[uint32]
+	ka         algebraic.FirstWins[bool]
+	ciph, macs AlgoPolicy
+	kex, hka   AlgoPolicy
+	ids, certs PathList
+	ag         algebraic.FirstWins[IdentityAgentSpec]
+	pk, pw, ki algebraic.FirstWins[bool]
+	idOnly     algebraic.FirstWins[bool]
+	pref       algebraic.FirstWins[PreferredAuthList]
+	batch      algebraic.FirstWins[bool]
+	shk        algebraic.FirstWins[StrictHostKeyCheckingMode]
+	ukh, gkh   KnownHostsList
+	hkh        algebraic.FirstWins[bool]
+	dns        algebraic.FirstWins[VerifyHostKeyDNSMode]
+	sf         sessionFwdLayer
 }
 
 // UnsetOptionLayer 返回总幺半群单位元（全未设置零值）。
@@ -44,204 +63,154 @@ func setFW[T any](dst *algebraic.FirstWins[T], v T, ok bool) {
 		*dst = algebraic.NewFirstWins(v)
 	}
 }
+func fw[T any](l *OptionLayer, d *algebraic.FirstWins[T], v T, ok bool) OptionLayer {
+	setFW(d, v, ok)
+	return *l
+}
+func fb[T any](l *OptionLayer, d *algebraic.FirstWins[T], v T) OptionLayer {
+	*d = algebraic.NewFirstWins(v)
+	return *l
+}
+func fv[T interface{ IsValid() bool }](l *OptionLayer, d *algebraic.FirstWins[T], v T) OptionLayer {
+	return fw(l, d, v, v.IsValid())
+}
+func fe[T interface{ IsSet() bool }](l *OptionLayer, d *algebraic.FirstWins[T], v T) OptionLayer {
+	return fw(l, d, v, v.IsSet())
+}
+func fd(l *OptionLayer, d *algebraic.FirstWins[algebraic.Duration], v algebraic.Duration) OptionLayer {
+	return fw(l, d, v, !v.IsNegative())
+}
+func sc[T interface{ clone() T }](l *OptionLayer, d *T, v T) OptionLayer { *d = v.clone(); return *l }
 
 // OptionLayer 不可变构造器链：所有 With* 返回新副本，绝不修改接收者。
-func (l OptionLayer) WithHostName(h HostNameSpec) OptionLayer {
-	setFW(&l.hostName, h, h.IsValid())
-	return l
-}
-func (l OptionLayer) WithPort(p uint16) OptionLayer                 { setFW(&l.port, p, p != 0); return l }
-func (l OptionLayer) WithUser(u Username) OptionLayer               { setFW(&l.user, u, u.IsValid()); return l }
-func (l OptionLayer) WithProxyRoute(r ProxyRoute) OptionLayer       { l.proxy = r; return l }
-func (l OptionLayer) WithControlPolicy(c ControlPolicy) OptionLayer { l.control = c; return l }
-func (l OptionLayer) WithCiphers(p AlgoPolicy) OptionLayer          { l.ciphers = p.clone(); return l }
-func (l OptionLayer) WithMACs(p AlgoPolicy) OptionLayer             { l.macs = p.clone(); return l }
-func (l OptionLayer) WithKexAlgorithms(p AlgoPolicy) OptionLayer {
-	l.kexAlgorithms = p.clone()
-	return l
-}
-func (l OptionLayer) WithHostKeyAlgorithms(p AlgoPolicy) OptionLayer {
-	l.hostKeyAlgorithms = p.clone()
-	return l
-}
-func (l OptionLayer) WithIdentityFiles(p PathList) OptionLayer { l.identityFiles = p.clone(); return l }
-func (l OptionLayer) WithCertificateFiles(p PathList) OptionLayer {
-	l.certificateFiles = p.clone()
-	return l
-}
-func (l OptionLayer) WithUserKnownHostsFiles(p KnownHostsList) OptionLayer {
-	l.userKnownHostsFiles = p.clone()
-	return l
-}
-func (l OptionLayer) WithSendEnv(f EnvFilter) OptionLayer { l.sendEnv = f.clone(); return l }
-func (l OptionLayer) WithIdentitiesOnly(v bool) OptionLayer {
-	setFW(&l.identitiesOnly, v, true)
-	return l
-}
-func (l OptionLayer) WithBatchMode(v bool) OptionLayer    { setFW(&l.batchMode, v, true); return l }
-func (l OptionLayer) WithForwardAgent(v bool) OptionLayer { setFW(&l.forwardAgent, v, true); return l }
-func (l OptionLayer) WithPermitLocalCommand(v bool) OptionLayer {
-	setFW(&l.permitLocalCommand, v, true)
-	return l
-}
-func (l OptionLayer) WithConnectTimeout(d algebraic.Duration) OptionLayer {
-	setFW(&l.connectTimeout, d, !d.IsNegative())
-	return l
-}
+func (l OptionLayer) WithHostName(h HostNameSpec) OptionLayer             { return fv(&l, &l.host, h) }
+func (l OptionLayer) WithPort(p uint16) OptionLayer                       { return fw(&l, &l.port, p, p != 0) }
+func (l OptionLayer) WithUser(u Username) OptionLayer                     { return fv(&l, &l.user, u) }
+func (l OptionLayer) WithProxyRoute(r ProxyRoute) OptionLayer             { l.proxy = r; return l }
+func (l OptionLayer) WithControlPolicy(c ControlPolicy) OptionLayer       { l.ctrl = c; return l }
+func (l OptionLayer) WithAddressFamily(f AddressFamily) OptionLayer       { return fe(&l, &l.af, f) }
+func (l OptionLayer) WithConnectTimeout(d algebraic.Duration) OptionLayer { return fd(&l, &l.ct, d) }
 func (l OptionLayer) WithServerAliveInterval(d algebraic.Duration) OptionLayer {
-	setFW(&l.serverAliveInterval, d, !d.IsNegative())
-	return l
+	return fd(&l, &l.sai, d)
 }
-func (l OptionLayer) WithServerAliveCountMax(n uint32) OptionLayer {
-	setFW(&l.serverAliveCountMax, n, true)
-	return l
+func (l OptionLayer) WithServerAliveCountMax(n uint32) OptionLayer        { return fb(&l, &l.sacm, n) }
+func (l OptionLayer) WithTCPKeepAlive(v bool) OptionLayer                 { return fb(&l, &l.ka, v) }
+func (l OptionLayer) WithCiphers(p AlgoPolicy) OptionLayer                { return sc(&l, &l.ciph, p) }
+func (l OptionLayer) WithMACs(p AlgoPolicy) OptionLayer                   { return sc(&l, &l.macs, p) }
+func (l OptionLayer) WithKexAlgorithms(p AlgoPolicy) OptionLayer          { return sc(&l, &l.kex, p) }
+func (l OptionLayer) WithHostKeyAlgorithms(p AlgoPolicy) OptionLayer      { return sc(&l, &l.hka, p) }
+func (l OptionLayer) WithIdentityFiles(p PathList) OptionLayer            { return sc(&l, &l.ids, p) }
+func (l OptionLayer) WithCertificateFiles(p PathList) OptionLayer         { return sc(&l, &l.certs, p) }
+func (l OptionLayer) WithIdentityAgent(a IdentityAgentSpec) OptionLayer   { return fv(&l, &l.ag, a) }
+func (l OptionLayer) WithPubkeyAuthentication(v bool) OptionLayer         { return fb(&l, &l.pk, v) }
+func (l OptionLayer) WithPasswordAuthentication(v bool) OptionLayer       { return fb(&l, &l.pw, v) }
+func (l OptionLayer) WithKbdInteractiveAuthentication(v bool) OptionLayer { return fb(&l, &l.ki, v) }
+func (l OptionLayer) WithIdentitiesOnly(v bool) OptionLayer               { return fb(&l, &l.idOnly, v) }
+func (l OptionLayer) WithPreferredAuthentications(p PreferredAuthList) OptionLayer {
+	return fv(&l, &l.pref, p.clone())
 }
+func (l OptionLayer) WithBatchMode(v bool) OptionLayer { return fb(&l, &l.batch, v) }
 func (l OptionLayer) WithStrictHostKeyChecking(m StrictHostKeyCheckingMode) OptionLayer {
-	setFW(&l.strictHostKeyChecking, m, m.String() != "")
-	return l
+	return fe(&l, &l.shk, m)
 }
-func (l OptionLayer) WithLocalCommand(c SanitizedCmd) OptionLayer {
-	setFW(&l.localCommand, c, c.IsValid())
-	return l
+func (l OptionLayer) WithUserKnownHostsFiles(p KnownHostsList) OptionLayer { return sc(&l, &l.ukh, p) }
+func (l OptionLayer) WithGlobalKnownHostsFiles(p KnownHostsList) OptionLayer {
+	return sc(&l, &l.gkh, p)
 }
-
-// ApplyParsedOption 按同层自上而下 OpenSSH 语义将单条已解析选项合入当前层。
-func (l OptionLayer) ApplyParsedOption(opt ParsedOption) OptionLayer {
-	if !opt.valid {
-		return l
-	}
-	if opt.key == KeySendEnv {
-		out := l.clone()
-		out.sendEnv = opt.layer.sendEnv.Compose(out.sendEnv)
-		return out
-	}
-	return l.Compose(opt.layer)
+func (l OptionLayer) WithHashKnownHosts(v bool) OptionLayer { return fb(&l, &l.hkh, v) }
+func (l OptionLayer) WithVerifyHostKeyDNS(m VerifyHostKeyDNSMode) OptionLayer {
+	return fe(&l, &l.dns, m)
 }
+func (l OptionLayer) WithForwardAgent(v bool) OptionLayer          { return fb(&l, &l.sf.fa, v) }
+func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer  { return sc(&l, &l.sf.lf, f) }
+func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer { return sc(&l, &l.sf.rf, f) }
+func (l OptionLayer) WithDynamicForwards(f DynamicForwardList) OptionLayer {
+	return sc(&l, &l.sf.df, f)
+}
+func (l OptionLayer) WithGatewayPorts(m GatewayPortsMode) OptionLayer { return fe(&l, &l.sf.gp, m) }
+func (l OptionLayer) WithExitOnForwardFailure(v bool) OptionLayer     { return fb(&l, &l.sf.eoff, v) }
+func (l OptionLayer) WithClearAllForwardings(v bool) OptionLayer      { return fb(&l, &l.sf.caf, v) }
+func (l OptionLayer) WithStreamLocalBindUnlink(v bool) OptionLayer    { return fb(&l, &l.sf.slbu, v) }
+func (l OptionLayer) WithStreamLocalBindMask(m StreamLocalBindMask) OptionLayer {
+	return fv(&l, &l.sf.slbm, m)
+}
+func (l OptionLayer) WithTunnel(m TunnelMode) OptionLayer               { return fe(&l, &l.sf.tun, m) }
+func (l OptionLayer) WithTunnelDevice(d TunnelDeviceSpec) OptionLayer   { return fv(&l, &l.sf.tdev, d) }
+func (l OptionLayer) WithRequestTTY(m RequestTTYMode) OptionLayer       { return fe(&l, &l.sf.tty, m) }
+func (l OptionLayer) WithSendEnv(f EnvFilter) OptionLayer               { return sc(&l, &l.sf.send, f) }
+func (l OptionLayer) WithSetEnv(s EnvSet) OptionLayer                   { return sc(&l, &l.sf.set, s) }
+func (l OptionLayer) WithRemoteCommand(c RemoteCommandSpec) OptionLayer { return fv(&l, &l.sf.rcmd, c) }
+func (l OptionLayer) WithEscapeChar(e EscapeCharSpec) OptionLayer       { return fv(&l, &l.sf.esc, e) }
+func (l OptionLayer) WithSessionType(m SessionTypeMode) OptionLayer     { return fe(&l, &l.sf.st, m) }
+func (l OptionLayer) WithStdinNull(v bool) OptionLayer                  { return fb(&l, &l.sf.sn, v) }
+func (l OptionLayer) WithForkAfterAuthentication(v bool) OptionLayer    { return fb(&l, &l.sf.faa, v) }
+func (l OptionLayer) WithPermitLocalCommand(v bool) OptionLayer         { return fb(&l, &l.sf.plc, v) }
+func (l OptionLayer) WithLocalCommand(c SanitizedCmd) OptionLayer       { return fv(&l, &l.sf.lcmd, c) }
 
 // OptionLayer 只读访问器（容器字段返回防御性拷贝，Proxy 永不返回 nil）。
-func (l OptionLayer) HostName() algebraic.Option[HostNameSpec] { return l.hostName.ToOption() }
-func (l OptionLayer) Port() algebraic.Option[uint16]           { return l.port.ToOption() }
-func (l OptionLayer) User() algebraic.Option[Username]         { return l.user.ToOption() }
-func (l OptionLayer) Control() ControlPolicy                   { return l.control }
-func (l OptionLayer) ConnectTimeout() algebraic.Option[algebraic.Duration] {
-	return l.connectTimeout.ToOption()
-}
+func (l OptionLayer) HostName() algebraic.Option[HostNameSpec]             { return l.host.ToOption() }
+func (l OptionLayer) Port() algebraic.Option[uint16]                       { return l.port.ToOption() }
+func (l OptionLayer) User() algebraic.Option[Username]                     { return l.user.ToOption() }
+func (l OptionLayer) Control() ControlPolicy                               { return l.ctrl }
+func (l OptionLayer) AddressFamily() algebraic.Option[AddressFamily]       { return l.af.ToOption() }
+func (l OptionLayer) ConnectTimeout() algebraic.Option[algebraic.Duration] { return l.ct.ToOption() }
 func (l OptionLayer) ServerAliveInterval() algebraic.Option[algebraic.Duration] {
-	return l.serverAliveInterval.ToOption()
+	return l.sai.ToOption()
 }
-func (l OptionLayer) ServerAliveCountMax() algebraic.Option[uint32] {
-	return l.serverAliveCountMax.ToOption()
-}
-func (l OptionLayer) Ciphers() AlgoPolicy                    { return l.ciphers.clone() }
-func (l OptionLayer) MACs() AlgoPolicy                       { return l.macs.clone() }
-func (l OptionLayer) KexAlgorithms() AlgoPolicy              { return l.kexAlgorithms.clone() }
-func (l OptionLayer) HostKeyAlgorithms() AlgoPolicy          { return l.hostKeyAlgorithms.clone() }
-func (l OptionLayer) IdentityFiles() PathList                { return l.identityFiles.clone() }
-func (l OptionLayer) CertificateFiles() PathList             { return l.certificateFiles.clone() }
-func (l OptionLayer) IdentitiesOnly() algebraic.Option[bool] { return l.identitiesOnly.ToOption() }
-func (l OptionLayer) BatchMode() algebraic.Option[bool]      { return l.batchMode.ToOption() }
+func (l OptionLayer) ServerAliveCountMax() algebraic.Option[uint32]        { return l.sacm.ToOption() }
+func (l OptionLayer) TCPKeepAlive() algebraic.Option[bool]                 { return l.ka.ToOption() }
+func (l OptionLayer) Ciphers() AlgoPolicy                                  { return l.ciph.clone() }
+func (l OptionLayer) MACs() AlgoPolicy                                     { return l.macs.clone() }
+func (l OptionLayer) KexAlgorithms() AlgoPolicy                            { return l.kex.clone() }
+func (l OptionLayer) HostKeyAlgorithms() AlgoPolicy                        { return l.hka.clone() }
+func (l OptionLayer) IdentityFiles() PathList                              { return l.ids.clone() }
+func (l OptionLayer) CertificateFiles() PathList                           { return l.certs.clone() }
+func (l OptionLayer) IdentityAgent() algebraic.Option[IdentityAgentSpec]   { return l.ag.ToOption() }
+func (l OptionLayer) PubkeyAuthentication() algebraic.Option[bool]         { return l.pk.ToOption() }
+func (l OptionLayer) PasswordAuthentication() algebraic.Option[bool]       { return l.pw.ToOption() }
+func (l OptionLayer) KbdInteractiveAuthentication() algebraic.Option[bool] { return l.ki.ToOption() }
+func (l OptionLayer) IdentitiesOnly() algebraic.Option[bool]               { return l.idOnly.ToOption() }
+func (l OptionLayer) BatchMode() algebraic.Option[bool]                    { return l.batch.ToOption() }
 func (l OptionLayer) StrictHostKeyChecking() algebraic.Option[StrictHostKeyCheckingMode] {
-	return l.strictHostKeyChecking.ToOption()
+	return l.shk.ToOption()
 }
-func (l OptionLayer) UserKnownHostsFiles() KnownHostsList  { return l.userKnownHostsFiles.clone() }
-func (l OptionLayer) ForwardAgent() algebraic.Option[bool] { return l.forwardAgent.ToOption() }
-func (l OptionLayer) SendEnv() EnvFilter                   { return l.sendEnv.clone() }
-func (l OptionLayer) PermitLocalCommand() algebraic.Option[bool] {
-	return l.permitLocalCommand.ToOption()
+func (l OptionLayer) UserKnownHostsFiles() KnownHostsList    { return l.ukh.clone() }
+func (l OptionLayer) GlobalKnownHostsFiles() KnownHostsList  { return l.gkh.clone() }
+func (l OptionLayer) HashKnownHosts() algebraic.Option[bool] { return l.hkh.ToOption() }
+func (l OptionLayer) VerifyHostKeyDNS() algebraic.Option[VerifyHostKeyDNSMode] {
+	return l.dns.ToOption()
 }
-func (l OptionLayer) LocalCommand() algebraic.Option[SanitizedCmd] { return l.localCommand.ToOption() }
-func (l OptionLayer) IsUnset() bool                                { return l.Equal(UnsetOptionLayer()) }
-func (l OptionLayer) IsZero() bool                                 { return l.IsUnset() }
+func (l OptionLayer) ForwardAgent() algebraic.Option[bool]             { return l.sf.fa.ToOption() }
+func (l OptionLayer) LocalForwards() ForwardList                       { return l.sf.lf.clone() }
+func (l OptionLayer) RemoteForwards() ForwardList                      { return l.sf.rf.clone() }
+func (l OptionLayer) DynamicForwards() DynamicForwardList              { return l.sf.df.clone() }
+func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode] { return l.sf.gp.ToOption() }
+func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]     { return l.sf.eoff.ToOption() }
+func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]      { return l.sf.caf.ToOption() }
+func (l OptionLayer) StreamLocalBindUnlink() algebraic.Option[bool]    { return l.sf.slbu.ToOption() }
+func (l OptionLayer) StreamLocalBindMask() algebraic.Option[StreamLocalBindMask] {
+	return l.sf.slbm.ToOption()
+}
+func (l OptionLayer) Tunnel() algebraic.Option[TunnelMode]               { return l.sf.tun.ToOption() }
+func (l OptionLayer) TunnelDevice() algebraic.Option[TunnelDeviceSpec]   { return l.sf.tdev.ToOption() }
+func (l OptionLayer) RequestTTY() algebraic.Option[RequestTTYMode]       { return l.sf.tty.ToOption() }
+func (l OptionLayer) SendEnv() EnvFilter                                 { return l.sf.send.clone() }
+func (l OptionLayer) SetEnv() EnvSet                                     { return l.sf.set.clone() }
+func (l OptionLayer) RemoteCommand() algebraic.Option[RemoteCommandSpec] { return l.sf.rcmd.ToOption() }
+func (l OptionLayer) EscapeChar() algebraic.Option[EscapeCharSpec]       { return l.sf.esc.ToOption() }
+func (l OptionLayer) SessionType() algebraic.Option[SessionTypeMode]     { return l.sf.st.ToOption() }
+func (l OptionLayer) StdinNull() algebraic.Option[bool]                  { return l.sf.sn.ToOption() }
+func (l OptionLayer) ForkAfterAuthentication() algebraic.Option[bool]    { return l.sf.faa.ToOption() }
+func (l OptionLayer) PermitLocalCommand() algebraic.Option[bool]         { return l.sf.plc.ToOption() }
+func (l OptionLayer) LocalCommand() algebraic.Option[SanitizedCmd]       { return l.sf.lcmd.ToOption() }
+func (l OptionLayer) IsUnset() bool                                      { return l.Equal(UnsetOptionLayer()) }
+func (l OptionLayer) IsZero() bool                                       { return l.IsUnset() }
 func (l OptionLayer) Proxy() ProxyRoute {
-	if l.proxy == nil {
-		return NewProxyUnset()
+	return pickIf[ProxyRoute](l.proxy == nil, NewProxyUnset(), l.proxy)
+}
+func (l OptionLayer) PreferredAuthentications() algebraic.Option[PreferredAuthList] {
+	if v, ok := l.pref.Get(); ok {
+		return algebraic.Some(v.clone())
 	}
-	return l.proxy
-}
-
-func (l OptionLayer) clone() OptionLayer {
-	out := l
-	out.proxy = ComposeProxyRoute(l.proxy, nil)
-	out.ciphers, out.macs = l.ciphers.clone(), l.macs.clone()
-	out.kexAlgorithms, out.hostKeyAlgorithms = l.kexAlgorithms.clone(), l.hostKeyAlgorithms.clone()
-	out.identityFiles, out.certificateFiles = l.identityFiles.clone(), l.certificateFiles.clone()
-	out.userKnownHostsFiles, out.sendEnv = l.userKnownHostsFiles.clone(), l.sendEnv.clone()
-	return out
-}
-
-// Validate 校验当前层所有内部值对象的合法性。
-func (l OptionLayer) Validate() error {
-	if err := ValidateProxyRoute(l.proxy); err != nil {
-		return err
-	}
-	if l.hasInvalidScalar() {
-		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "option_layer"))
-	}
-	if cmd, ok := l.localCommand.Get(); ok && (!cmd.IsValid() || !optparse.HasValidTemplateTokens(cmd.raw, optparse.AllowedPathPercentTokens, false)) {
-		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_command"))
-	}
-	return nil
-}
-
-func (l OptionLayer) hasInvalidScalar() bool {
-	return (l.port.IsSet() && l.port.OrElse(0) == 0) ||
-		(l.hostName.IsSet() && !l.hostName.OrElse(HostNameSpec{}).IsValid()) ||
-		(l.user.IsSet() && !l.user.OrElse(Username{}).IsValid()) ||
-		(l.connectTimeout.IsSet() && l.connectTimeout.OrElse(algebraic.ZeroDuration()).IsNegative()) ||
-		(l.serverAliveInterval.IsSet() && l.serverAliveInterval.OrElse(algebraic.ZeroDuration()).IsNegative()) ||
-		(l.strictHostKeyChecking.IsSet() && l.strictHostKeyChecking.OrElse(StrictHostKeyCheckingUnset).String() == "")
-}
-
-// Compose 执行高优先级 l 覆合低优先级 lower 的总幺半群运算（l ⊕ lower）。
-func (l OptionLayer) Compose(lower OptionLayer) OptionLayer {
-	return OptionLayer{
-		l.hostName.Combine(lower.hostName), l.port.Combine(lower.port), l.user.Combine(lower.user),
-		ComposeProxyRoute(l.proxy, lower.proxy), l.control.Compose(lower.control),
-		l.connectTimeout.Combine(lower.connectTimeout), l.serverAliveInterval.Combine(lower.serverAliveInterval),
-		l.serverAliveCountMax.Combine(lower.serverAliveCountMax),
-		l.ciphers.Compose(lower.ciphers), l.macs.Compose(lower.macs),
-		l.kexAlgorithms.Compose(lower.kexAlgorithms), l.hostKeyAlgorithms.Compose(lower.hostKeyAlgorithms),
-		l.identityFiles.Compose(lower.identityFiles), l.certificateFiles.Compose(lower.certificateFiles),
-		l.identitiesOnly.Combine(lower.identitiesOnly), l.batchMode.Combine(lower.batchMode),
-		l.strictHostKeyChecking.Combine(lower.strictHostKeyChecking),
-		l.userKnownHostsFiles.Compose(lower.userKnownHostsFiles), l.forwardAgent.Combine(lower.forwardAgent),
-		l.sendEnv.Compose(lower.sendEnv), l.permitLocalCommand.Combine(lower.permitLocalCommand),
-		l.localCommand.Combine(lower.localCommand),
-	}
-}
-
-// FoldOptionLayers 按从高优先级到低优先级顺序折叠多个 OptionLayer。
-func FoldOptionLayers(layers ...OptionLayer) OptionLayer {
-	return optparse.FoldMonoid(UnsetOptionLayer(), OptionLayer.Compose, layers)
-}
-
-// FilterForNonOpenSSHOrigin 按 INV-D2 对非 OpenSSH 来源节点的 t4（~/.ssh/config 层）执行安全裁剪：
-// 严格仅保留 OptionClassMux ∪ OptionClassTransport（多路复用、超时/保活与算法协商），
-// 完整剥离 Target、Auth（含 BatchMode 与 IdentitiesOnly）、Trust、Forward、Session 与 LocalExec。
-func (l OptionLayer) FilterForNonOpenSSHOrigin() OptionLayer {
-	return OptionLayer{
-		control: l.control, connectTimeout: l.connectTimeout,
-		serverAliveInterval: l.serverAliveInterval, serverAliveCountMax: l.serverAliveCountMax,
-		ciphers: l.ciphers.clone(), macs: l.macs.clone(),
-		kexAlgorithms: l.kexAlgorithms.clone(), hostKeyAlgorithms: l.hostKeyAlgorithms.clone(),
-	}
-}
-
-// Equal 判断两个 OptionLayer 是否代表同一总幺半群元素。
-func (l OptionLayer) Equal(o OptionLayer) bool {
-	return algebraic.EqualFirstWins(l.hostName, o.hostName) && algebraic.EqualFirstWins(l.port, o.port) &&
-		algebraic.EqualFirstWins(l.user, o.user) && EqualProxyRoute(l.proxy, o.proxy) &&
-		l.control.Equal(o.control) && algebraic.EqualFirstWins(l.connectTimeout, o.connectTimeout) &&
-		algebraic.EqualFirstWins(l.serverAliveInterval, o.serverAliveInterval) &&
-		algebraic.EqualFirstWins(l.serverAliveCountMax, o.serverAliveCountMax) &&
-		l.ciphers.Equal(o.ciphers) && l.macs.Equal(o.macs) &&
-		l.kexAlgorithms.Equal(o.kexAlgorithms) && l.hostKeyAlgorithms.Equal(o.hostKeyAlgorithms) &&
-		l.identityFiles.Equal(o.identityFiles) && l.certificateFiles.Equal(o.certificateFiles) &&
-		algebraic.EqualFirstWins(l.identitiesOnly, o.identitiesOnly) &&
-		algebraic.EqualFirstWins(l.batchMode, o.batchMode) &&
-		algebraic.EqualFirstWins(l.strictHostKeyChecking, o.strictHostKeyChecking) &&
-		l.userKnownHostsFiles.Equal(o.userKnownHostsFiles) &&
-		algebraic.EqualFirstWins(l.forwardAgent, o.forwardAgent) && l.sendEnv.Equal(o.sendEnv) &&
-		algebraic.EqualFirstWins(l.permitLocalCommand, o.permitLocalCommand) &&
-		algebraic.EqualFirstWins(l.localCommand, o.localCommand)
+	return algebraic.None[PreferredAuthList]()
 }

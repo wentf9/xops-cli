@@ -3,13 +3,15 @@
 // 本包及无环内部叶包 internal/optparse 恪守 100% 纯数学与零副作用铁律（零 os、零 net、零 context、
 // 零 sync/sync/atomic、零反射），并经 archbound 独占获准导入标准库 crypto/sha1 专供 OpenSSH ssh_config(5) %C 连接哈希计算。
 //
-// 核心代数结构（严格对齐校准后 RFC §3.6）：
+// 核心代数结构（严格对齐校准后 RFC §3.6 与 ADR-018 §3.5，注册全部 52 项 OpenSSH 选项）：
 //   - (PathList, Compose, Unset)：专用于 IdentityFile/CertificateFile 单指令单路径多行累积的三态路径幺半群；
-//   - (KnownHostsList, Compose, Unset)：专用于 UserKnownHostsFile 的独立不透明 FirstWins 幺半群；
+//   - (KnownHostsList, Compose, Unset)：专用于 UserKnownHostsFile/GlobalKnownHostsFile 的独立不透明 FirstWins 幺半群；
 //   - (AlgoPolicy, Compose, Unset)：单指令算法算子（exact/+/-（独占通配）/^），跨指令与跨层按 FirstWins 合并；
 //   - (ProxyRoute, ComposeProxyRoute, ProxyUnset)：封闭和类型与双槽遮蔽代数（ProxyJump 与 ProxyCommand）；
 //   - (ControlPolicy, Compose, Unset)：三槽 FirstWins 直积幺半群（!Path().IsEnabled() 时运行期投影归零）；
 //   - (EnvFilter, Compose, Unset)：SendEnv 模式列表与 -PATTERN 通配减法幺半群；
+//   - (EnvSet, Compose, Unset)：SetEnv KEY=VALUE 首条指令胜出（FirstWins）幺半群；
+//   - (ForwardList/DynamicForwardList, Compose, Unset)：LocalForward/RemoteForward/DynamicForward 保序去重追加幺半群；
 //   - (OptionLayer, Compose, Unset) 与唯一纯求解入口 ResolveEffectivePolicy(origin, endpoint, t1, t2, t3, t4)。
 package option
 
@@ -38,10 +40,27 @@ var (
 	ErrNilReceiver          = domi18n.Sentinel(domi18n.KeyOptionNilReceiver)
 )
 
-func unmarshalTextVia[T any](dst *T, text []byte, parse func(string) (T, error)) error {
-	return optparse.UnmarshalTextVia(dst, text, ErrNilReceiver, parse)
+func um[T any](dst *T, t []byte, fn func(string) (T, error)) error {
+	return optparse.UnmarshalTextVia(dst, t, ErrNilReceiver, fn)
 }
-
-func unmarshalNullableJSON[T, W any](dst *T, dec *jsontext.Decoder, unset func() T, decode func(W) (T, error)) error {
+func unJSON[T, W any](dst *T, dec *jsontext.Decoder, unset func() T, decode func(W) (T, error)) error {
 	return optparse.UnmarshalNullableJSON(dst, dec, ErrNilReceiver, unset, decode)
+}
+func pickIf[T any](ok bool, yes, no T) T {
+	if ok {
+		return yes
+	}
+	return no
+}
+func appEnum[T interface {
+	IsSet() bool
+	String() string
+}](b []byte, v T) ([]byte, error) {
+	return optparse.AppendValidText(b, v.String(), v.IsSet(), ErrInvalidOption)
+}
+func appVal[T interface {
+	IsValid() bool
+	String() string
+}](b []byte, v T) ([]byte, error) {
+	return optparse.AppendValidText(b, v.String(), v.IsValid(), ErrInvalidOption)
 }

@@ -177,3 +177,70 @@ func DecodeOpt[T any](raw string, parse func(string) (T, error)) (z T, err error
 	}
 	return z, nil
 }
+
+// DedupItem 约束可保序去重追加的不可变值对象接口。
+type DedupItem[T any] interface {
+	IsValid() bool
+	Equal(T) bool
+	String() string
+}
+
+// BuildDedupSlice 校验并按首次出现顺序去重切片元素。
+func BuildDedupSlice[T DedupItem[T]](items []T, badErr error) ([]T, error) {
+	out := make([]T, 0, len(items))
+	for _, it := range items {
+		if !it.IsValid() {
+			return nil, badErr
+		}
+		if !containsDedup(out, it) {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+// ComposeDedupSlice 将低优先级切片按保序去重语义追加至高优先级切片末尾（严格满足结合律）。
+func ComposeDedupSlice[T DedupItem[T]](hi, lo []T) []T {
+	out := make([]T, len(hi), len(hi)+len(lo))
+	copy(out, hi)
+	for _, it := range lo {
+		if !containsDedup(out, it) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// ParseDedupSlice 批量解析并保序去重字符串列表。
+func ParseDedupSlice[T DedupItem[T]](raws []string, badErr error, parse func(string) (T, error)) ([]T, error) {
+	items := make([]T, len(raws))
+	for i, r := range raws {
+		v, err := parse(r)
+		if err != nil {
+			return nil, err
+		}
+		items[i] = v
+	}
+	return BuildDedupSlice(items, badErr)
+}
+
+// FormatDedupSlice 将有效元素切片格式化为规范字符串副本（空时返回 nil）。
+func FormatDedupSlice[T DedupItem[T]](items []T) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.String()
+	}
+	return out
+}
+
+func containsDedup[T DedupItem[T]](list []T, target T) bool {
+	for _, it := range list {
+		if it.Equal(target) {
+			return true
+		}
+	}
+	return false
+}

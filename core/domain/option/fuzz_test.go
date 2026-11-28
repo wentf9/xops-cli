@@ -19,6 +19,16 @@ func FuzzParseOption(f *testing.F) {
 		"IdentityFile /a /b", "UserKnownHostsFile \"~/.ssh/known hosts\" ~/.ssh/kh2",
 		"UserKnownHostsFile none ~/.ssh/kh2", "SendEnv LANG LC_* -LC_ALL",
 		"LocalCommand echo hi %h", "UnknownKey=val", "", "-oPort=22", "User alice\nPort 22",
+		"AddressFamily inet6", "TCPKeepAlive no", "GlobalKnownHostsFile /etc/ssh/kh1 /etc/ssh/kh2",
+		"HashKnownHosts yes", "VerifyHostKeyDNS ask", "IdentityAgent ~/.1password/agent.sock",
+		"IdentityAgent $SSH_AUTH_SOCK", "PubkeyAuthentication no", "PasswordAuthentication no",
+		"ChallengeResponseAuthentication no", "PreferredAuthentications publickey,password",
+		"LocalForward 127.0.0.1:8080 10.0.0.1:80", `LocalForward "/tmp/a b.sock" /var/run/c.sock`,
+		"RemoteForward 1080", "DynamicForward *:1080", "GatewayPorts clientspecified",
+		"ExitOnForwardFailure yes", "ClearAllForwardings yes", "StreamLocalBindUnlink yes",
+		"StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
+		"RequestTTY force", `SetEnv FOO=1 BAR="a b"`, "RemoteCommand tmux attach -t %h",
+		"EscapeChar ^a", "SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
 	} {
 		f.Add(s)
 	}
@@ -99,6 +109,7 @@ func FuzzResolveEffectivePolicy(f *testing.F) {
 	f.Add(uint8(OriginManaged), "web.example.com:22", "Port 2222", "User deploy", "StrictHostKeyChecking yes", "ProxyCommand ssh -W %h:%p gw")
 	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "Ciphers +aes128-ctr", "SendEnv LANG", "User globalops", "HostName %h.corp.example.com")
 	f.Add(uint8(OriginAdHoc), "[2001:db8::1]:2200", "ForwardAgent no", "IdentityFile none", "ControlMaster auto", "BatchMode yes")
+	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "ClearAllForwardings yes", "LocalForward 8080 127.0.0.1:80", "SetEnv A=1", "AddressFamily inet6")
 	f.Fuzz(func(t *testing.T, originRaw uint8, rawEP, d1, d2, d3, d4 string) {
 		verifyFuzzResolve(t, OriginKind(originRaw%5), rawEP, d1, d2, d3, d4)
 	})
@@ -117,8 +128,20 @@ func verifyFuzzResolve(t *testing.T, origin OriginKind, rawEP, d1, d2, d3, d4 st
 	if !origin.IsValid() || epErr != nil || !pol.IsValid() {
 		t.Fatalf("非法输入不应求解成功: origin=%v epErr=%v", origin, epErr)
 	}
+	verifyFuzzPolicyInvariants(t, pol)
+	verifyFuzzPolicyRoundTrip(t, pol)
+}
+
+func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy) {
+	t.Helper()
 	if !pol.PermitLocalCommand() && pol.LocalCommand().IsSome() {
 		t.Fatalf("LocalCommand 门控违例")
+	}
+	if pol.ClearAllForwardings() && (!pol.LocalForwards().IsUnset() || !pol.RemoteForwards().IsUnset() || !pol.DynamicForwards().IsUnset()) {
+		t.Fatalf("ClearAllForwardings 门控违例")
+	}
+	if inter := pol.ForIntermediateHop(); inter.ForwardAgent() || !inter.LocalForwards().IsUnset() || !inter.SetEnv().IsUnset() || inter.RemoteCommand().IsSome() {
+		t.Fatalf("ForIntermediateHop INV-D2 剥离违例")
 	}
 	if !pol.Control().IsEnabled() && (pol.Control().EffectiveMaster() != ControlMasterNo || pol.Control().EffectivePersist().IsEnabled()) {
 		t.Fatalf("ControlPolicy 运行期投影归零违例")
@@ -126,7 +149,6 @@ func verifyFuzzResolve(t *testing.T, origin OriginKind, rawEP, d1, d2, d3, d4 st
 	if len(pol.Ciphers()) == 0 || len(pol.MACs()) == 0 || len(pol.KexAlgorithms()) == 0 || len(pol.HostKeyAlgorithms()) == 0 {
 		t.Fatalf("求解结果含空算法列表")
 	}
-	verifyFuzzPolicyRoundTrip(t, pol)
 }
 
 func verifyFuzzPolicyRoundTrip(t *testing.T, pol EffectivePolicy) {

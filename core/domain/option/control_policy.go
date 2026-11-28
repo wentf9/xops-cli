@@ -26,14 +26,12 @@ const (
 	ControlMasterAsk     ControlMasterMode = ControlMasterMode(optparse.ControlMasterAsk)
 	ControlMasterAuto    ControlMasterMode = ControlMasterMode(optparse.ControlMasterAuto)
 	ControlMasterAutoAsk ControlMasterMode = ControlMasterMode(optparse.ControlMasterAutoAsk)
-)
-const (
+
 	ControlPathUnset    ControlPathKind = ControlPathKind(optparse.ControlPathUnset)
 	ControlPathDisabled ControlPathKind = ControlPathKind(optparse.ControlPathDisabled)
 	ControlPathTemplate ControlPathKind = ControlPathKind(optparse.ControlPathTemplate)
 	ControlPathLiteral  ControlPathKind = ControlPathKind(optparse.ControlPathLiteral)
-)
-const (
+
 	ControlPersistUnset      ControlPersistKind = ControlPersistKind(optparse.ControlPersistUnset)
 	ControlPersistNo         ControlPersistKind = ControlPersistKind(optparse.ControlPersistNo)
 	ControlPersistIndefinite ControlPersistKind = ControlPersistKind(optparse.ControlPersistIndefinite)
@@ -52,10 +50,8 @@ func (m ControlMasterMode) String() string {
 func (m ControlMasterMode) AppendText(b []byte) ([]byte, error) {
 	return optparse.AppendValidText(b, m.String(), m.IsSet(), ErrInvalidControlPolicy)
 }
-func (m ControlMasterMode) MarshalText() ([]byte, error) { return m.AppendText(nil) }
-func (m *ControlMasterMode) UnmarshalText(t []byte) error {
-	return unmarshalTextVia(m, t, ParseControlMasterMode)
-}
+func (m ControlMasterMode) MarshalText() ([]byte, error)  { return m.AppendText(nil) }
+func (m *ControlMasterMode) UnmarshalText(t []byte) error { return um(m, t, ParseControlMasterMode) }
 
 // ControlPathSpec 表示不可变的 ControlPath 规格值对象。
 //
@@ -67,13 +63,11 @@ type ControlPathSpec struct {
 }
 
 // UnsetControlPath、DisabledControlPath、ParseControlPath、NewLiteralControlPath 及只读访问器。
-func UnsetControlPath() ControlPathSpec    { return ControlPathSpec{} }
-func DisabledControlPath() ControlPathSpec { return ControlPathSpec{ControlPathDisabled, "none"} }
-func ParseControlPath(raw string) (ControlPathSpec, error) {
-	return parseControlPathInternal(raw, false)
-}
-func NewLiteralControlPath(raw string) (ControlPathSpec, error) {
-	return parseControlPathInternal(raw, true)
+func UnsetControlPath() ControlPathSpec                  { return ControlPathSpec{} }
+func DisabledControlPath() ControlPathSpec               { return ControlPathSpec{ControlPathDisabled, "none"} }
+func ParseControlPath(s string) (ControlPathSpec, error) { return parseControlPathInternal(s, false) }
+func NewLiteralControlPath(s string) (ControlPathSpec, error) {
+	return parseControlPathInternal(s, true)
 }
 func (s ControlPathSpec) Kind() ControlPathKind { return s.kind }
 func (s ControlPathSpec) IsUnset() bool         { return s.kind == ControlPathUnset }
@@ -87,10 +81,7 @@ func (s ControlPathSpec) Equal(o ControlPathSpec) bool { return s.kind == o.kind
 
 func parseControlPathInternal(raw string, literal bool) (ControlPathSpec, error) {
 	kind, val, err := optparse.ParseControlPathRaw(raw, literal, ErrInvalidControlPolicy, ErrInvalidPercentInput)
-	if err != nil {
-		return ControlPathSpec{}, err
-	}
-	return ControlPathSpec{ControlPathKind(kind), val}, nil
+	return pickIf(err == nil, ControlPathSpec{ControlPathKind(kind), val}, ControlPathSpec{}), err
 }
 
 // ControlPersistSpec 表示不可变的 ControlPersist 规格，严格使用 algebraic.Duration（零裸 time.Duration）。
@@ -116,10 +107,7 @@ func TimeoutControlPersist(d algebraic.Duration) (ControlPersistSpec, error) {
 }
 func ParseControlPersist(raw string) (ControlPersistSpec, error) {
 	kind, timeout, err := optparse.ParseControlPersistRaw(raw, ErrInvalidControlPolicy)
-	if err != nil {
-		return ControlPersistSpec{}, err
-	}
-	return ControlPersistSpec{ControlPersistKind(kind), timeout}, nil
+	return pickIf(err == nil, ControlPersistSpec{ControlPersistKind(kind), timeout}, ControlPersistSpec{}), err
 }
 
 // ControlPersistSpec 只读访问器与文本编解码方法。
@@ -138,10 +126,8 @@ func (p ControlPersistSpec) Equal(o ControlPersistSpec) bool {
 func (p ControlPersistSpec) AppendText(b []byte) ([]byte, error) {
 	return optparse.AppendValidText(b, p.String(), !p.IsUnset(), ErrInvalidControlPolicy)
 }
-func (p ControlPersistSpec) MarshalText() ([]byte, error) { return p.AppendText(nil) }
-func (p *ControlPersistSpec) UnmarshalText(text []byte) error {
-	return unmarshalTextVia(p, text, ParseControlPersist)
-}
+func (p ControlPersistSpec) MarshalText() ([]byte, error)  { return p.AppendText(nil) }
+func (p *ControlPersistSpec) UnmarshalText(t []byte) error { return um(p, t, ParseControlPersist) }
 func (p ControlPersistSpec) String() string {
 	if p.kind == ControlPersistTimeout {
 		return strconv.FormatInt(int64(p.timeout.Std()/time.Second), 10) + "s"
@@ -184,28 +170,19 @@ func (c ControlPolicy) IsDisabled() bool { return c.path.IsDisabled() }
 func (c ControlPolicy) Equal(o ControlPolicy) bool {
 	return algebraic.EqualFirstWins(c.master, o.master) && c.path.Equal(o.path) && c.persist.Equal(o.persist)
 }
-func FoldControlPolicies(layers ...ControlPolicy) ControlPolicy {
-	return optparse.FoldMonoid(UnsetControlPolicy(), ControlPolicy.Compose, layers)
+func FoldControlPolicies(ls ...ControlPolicy) ControlPolicy {
+	return optparse.FoldMonoid(UnsetControlPolicy(), ControlPolicy.Compose, ls)
 }
 func (c ControlPolicy) EffectiveMaster() ControlMasterMode {
-	if !c.IsEnabled() {
-		return ControlMasterNo
-	}
-	return c.master.OrElse(ControlMasterNo)
+	return pickIf(c.IsEnabled(), c.master.OrElse(ControlMasterNo), ControlMasterNo)
 }
 func (c ControlPolicy) EffectivePersist() ControlPersistSpec {
-	if !c.IsEnabled() || c.persist.IsUnset() {
-		return DisabledControlPersist()
-	}
-	return c.persist
+	return pickIf(c.IsEnabled() && !c.persist.IsUnset(), c.persist, DisabledControlPersist())
 }
 func (c ControlPolicy) Compose(lower ControlPolicy) ControlPolicy {
-	out := ControlPolicy{c.master.Combine(lower.master), c.path, c.persist}
-	if out.path.IsUnset() {
-		out.path = lower.path
+	return ControlPolicy{
+		c.master.Combine(lower.master),
+		pickIf(c.path.IsUnset(), lower.path, c.path),
+		pickIf(c.persist.IsUnset(), lower.persist, c.persist),
 	}
-	if out.persist.IsUnset() {
-		out.persist = lower.persist
-	}
-	return out
 }

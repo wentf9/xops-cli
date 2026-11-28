@@ -18,20 +18,6 @@ type (
 		Items      []PathEntry `json:"items,omitzero"`
 		Terminated bool        `json:"terminated,omitzero"`
 	}
-	algoPolicyJSON struct {
-		Op     string   `json:"op"`
-		Tokens []string `json:"tokens,omitzero"`
-	}
-	envFilterJSON struct {
-		Clear []string `json:"clear,omitzero"`
-		Added []string `json:"added,omitzero"`
-	}
-	controlPolicyJSON struct {
-		Master      string `json:"master,omitzero"`
-		Path        string `json:"path,omitzero"`
-		LiteralPath bool   `json:"literal_path,omitzero"`
-		Persist     string `json:"persist,omitzero"`
-	}
 	proxyRouteJSON struct {
 		Kind        string      `json:"kind"`
 		Scope       string      `json:"scope,omitzero"`
@@ -52,67 +38,84 @@ type (
 	}
 )
 
-func marshalPathStateJSON(enc *jsontext.Encoder, st PathListState, items []PathEntry, term bool) error {
-	return optparse.MarshalNullOrWire(enc, st == PathListUnset, st == PathListDisabled || st == PathListSet, ErrInvalidPathList,
-		pathListJSON{map[bool]string{true: "disabled", false: "set"}[st == PathListDisabled], items, term})
+func mNull(enc *jsontext.Encoder, unset, valid bool, badErr error, wire any) error {
+	return optparse.MarshalNullOrWire(enc, unset, valid, badErr, wire)
 }
-func decodePathStateWire(w pathListJSON, allowTerminated bool) (PathListState, []PathEntry, error) {
-	if !allowTerminated && w.Terminated {
-		return PathListUnset, nil, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "terminated"))
+func marshalPathJSON(enc *jsontext.Encoder, st PathListState, items []PathEntry, term bool) error {
+	return mNull(enc, st == PathListUnset, st == PathListDisabled || st == PathListSet, ErrInvalidPathList,
+		pathListJSON{pickIf(st == PathListDisabled, "disabled", "set"), items, term})
+}
+func decodePathWire(w pathListJSON, allowTerm bool) (PathListState, []PathEntry, error) {
+	code, err := optparse.DecodePathStateCode(w.State, len(w.Items), w.Terminated, allowTerm, ErrInvalidPathList)
+	if err != nil || code != optparse.PathListSet {
+		return PathListState(code), nil, err
 	}
-	switch {
-	case w.State == "unset" && len(w.Items) == 0 && !w.Terminated:
-		return PathListUnset, nil, nil
-	case w.State == "disabled" && len(w.Items) == 0:
-		return PathListDisabled, nil, nil
-	case w.State == "set" && len(w.Items) > 0:
-		dedup, err := dedupPathEntries(w.Items)
-		return PathListSet, dedup, err
-	}
-	return PathListUnset, nil, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "state"), domi18n.BoundStr("value", w.State))
+	dedup, err := dedupPathEntries(w.Items)
+	return PathListSet, dedup, err
 }
 
-// MarshalJSONTo 与 UnmarshalJSONFrom 实现 PathList、KnownHostsList、AlgoPolicy、EnvFilter 与 ControlPolicy 的 json/v2 确定性编解码。
+// MarshalJSONTo 与 UnmarshalJSONFrom 实现全部容器选项值对象的 json/v2 确定性编解码。
 func (p PathList) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalPathStateJSON(e, p.state, p.items, p.Terminated())
+	return marshalPathJSON(e, p.state, p.items, p.Terminated())
 }
 func (p *PathList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(p, d, UnsetPathList, decodePathListWire)
+	return unJSON(p, d, UnsetPathList, decPathList)
 }
-func decodePathListWire(w pathListJSON) (PathList, error) {
-	st, items, err := decodePathStateWire(w, true)
+func decPathList(w pathListJSON) (PathList, error) {
+	st, items, err := decodePathWire(w, true)
 	return PathList{pathSetBase{st, items}, st == PathListDisabled || w.Terminated}, err
 }
 func (k KnownHostsList) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalPathStateJSON(e, k.state, k.items, false)
+	return marshalPathJSON(e, k.state, k.items, false)
 }
 func (k *KnownHostsList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(k, d, UnsetKnownHostsList, decodeKnownHostsWire)
+	return unJSON(k, d, UnsetKnownHostsList, decKHList)
 }
-func decodeKnownHostsWire(w pathListJSON) (KnownHostsList, error) {
-	st, items, err := decodePathStateWire(w, false)
+func decKHList(w pathListJSON) (KnownHostsList, error) {
+	st, items, err := decodePathWire(w, false)
 	return KnownHostsList{pathSetBase{st, items}}, err
 }
-func (p AlgoPolicy) MarshalJSONTo(enc *jsontext.Encoder) error {
-	return optparse.MarshalNullOrWire(enc, p.op == AlgoOpUnset, p.op.IsSet(), ErrInvalidAlgoPolicy, algoPolicyJSON{p.op.String(), p.tokens})
+func (p AlgoPolicy) MarshalJSONTo(e *jsontext.Encoder) error {
+	return mNull(e, p.op == AlgoOpUnset, p.op.IsSet(), ErrInvalidAlgoPolicy, optparse.AlgoPolicyWire{Op: p.op.String(), Tokens: p.tokens})
 }
 func (p *AlgoPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(p, d, UnsetAlgoPolicy, decodeAlgoPolicyWire)
+	return unJSON(p, d, UnsetAlgoPolicy, decAlgoWire)
 }
 func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
-	return optparse.MarshalNullOrWire(e, f.IsUnset(), true, ErrInvalidEnvFilter, envFilterJSON{f.clear, f.added})
+	return mNull(e, f.IsUnset(), true, ErrInvalidEnvFilter, optparse.EnvFilterWire{Clear: f.clear, Added: f.added})
 }
 func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(f, d, UnsetEnvFilter, decodeEnvFilterWire)
+	return unJSON(f, d, UnsetEnvFilter, decEnvFilterWire)
 }
 func (c ControlPolicy) MarshalJSONTo(e *jsontext.Encoder) error {
-	return optparse.MarshalNullOrWire(e, c.IsUnset(), true, ErrInvalidControlPolicy, controlPolicyJSON{c.Master().String(), c.path.String(), c.path.IsLiteral(), c.persist.String()})
+	return mNull(e, c.IsUnset(), true, ErrInvalidControlPolicy, optparse.ControlPolicyWire{Master: c.Master().String(), Path: c.path.String(), LiteralPath: c.path.IsLiteral(), Persist: c.persist.String()})
 }
 func (c *ControlPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(c, d, UnsetControlPolicy, decodeControlPolicyWire)
+	return unJSON(c, d, UnsetControlPolicy, decCtrlWire)
 }
-
-func decodeAlgoPolicyWire(w algoPolicyJSON) (AlgoPolicy, error) {
+func (l ForwardList) MarshalJSONTo(e *jsontext.Encoder) error {
+	return mNull(e, l.IsUnset(), l.allValid(true), ErrInvalidOption, l.RawItems())
+}
+func (l *ForwardList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unJSON(l, d, UnsetForwardList, ParseRemoteForwardList)
+}
+func (l DynamicForwardList) MarshalJSONTo(e *jsontext.Encoder) error {
+	return mNull(e, l.IsUnset(), l.allValid(), ErrInvalidOption, l.RawItems())
+}
+func (l *DynamicForwardList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unJSON(l, d, UnsetDynamicForwardList, ParseDynamicForwardList)
+}
+func (s EnvSet) MarshalJSONTo(e *jsontext.Encoder) error {
+	return mNull(e, s.IsUnset(), s.allValid(), ErrInvalidOption, s.pairs)
+}
+func (s *EnvSet) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unJSON(s, d, UnsetEnvSet, decEnvSetWire)
+}
+func decEnvSetWire(w []optparse.EnvAssignmentData) (EnvSet, error) {
+	norm, err := optparse.ValidateEnvSetPairs(w, ErrInvalidOption)
+	return EnvSet{norm}, err
+}
+func decAlgoWire(w optparse.AlgoPolicyWire) (AlgoPolicy, error) {
 	opCode, err := optparse.DecodeAlgoOpCode(w.Op, len(w.Tokens), ErrInvalidAlgoPolicy)
 	if err != nil || opCode == optparse.AlgoOpUnset {
 		return UnsetAlgoPolicy(), err
@@ -120,14 +123,11 @@ func decodeAlgoPolicyWire(w algoPolicyJSON) (AlgoPolicy, error) {
 	tokens, err := optparse.ValidateAlgoSlice(w.Tokens, opCode == optparse.AlgoOpRemove, ErrInvalidAlgoPolicy)
 	return AlgoPolicy{op: AlgoOp(opCode), tokens: tokens}, err
 }
-func decodeEnvFilterWire(w envFilterJSON) (EnvFilter, error) {
+func decEnvFilterWire(w optparse.EnvFilterWire) (EnvFilter, error) {
 	clearSet, added, err := optparse.DecodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
-	if err != nil {
-		return UnsetEnvFilter(), err
-	}
-	return EnvFilter{clearSet, added}, nil
+	return pickIf(err == nil, EnvFilter{clearSet, added}, UnsetEnvFilter()), err
 }
-func decodeControlPolicyWire(w controlPolicyJSON) (ControlPolicy, error) {
+func decCtrlWire(w optparse.ControlPolicyWire) (ControlPolicy, error) {
 	if w.LiteralPath && (w.Path == "" || optparse.IsNoneKeyword(strings.TrimSpace(w.Path))) {
 		return UnsetControlPolicy(), domi18n.EF(ErrInvalidControlPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "literal_path"))
 	}
@@ -149,7 +149,7 @@ func MarshalProxyRouteTo(enc *jsontext.Encoder, route ProxyRoute) error {
 	if pair.jumpKind == proxyJumpSlotUnset {
 		return enc.WriteToken(jsontext.Null)
 	}
-	w := proxyRouteJSON{Kind: "disabled", Scope: map[bool]string{true: "jump_only", false: "all"}[pair.cmdSlot == proxyCmdSlotUnset]}
+	w := proxyRouteJSON{Kind: "disabled", Scope: pickIf(pair.cmdSlot == proxyCmdSlotUnset, "jump_only", "all")}
 	if pair.jumpKind == proxyJumpSlotActive {
 		w = proxyRouteJSON{Kind: "jump", Hops: pair.hops.Slice(), ShadowedCmd: pair.cmdVal.String(), ShadowedOff: pair.cmdSlot == proxyCmdSlotDisabled}
 	} else if pair.cmdSlot == proxyCmdSlotActive {
@@ -182,9 +182,9 @@ func (p proxyRouteField) MarshalJSONTo(e *jsontext.Encoder) error {
 	return MarshalProxyRouteTo(e, p.route)
 }
 func (p *proxyRouteField) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalNullableJSON(p, d, unsetPRField, decodeProxyRouteWire)
+	return unJSON(p, d, unsetPRField, decPRWire)
 }
-func decodeProxyRouteWire(w proxyRouteJSON) (proxyRouteField, error) {
+func decPRWire(w proxyRouteJSON) (proxyRouteField, error) {
 	hasJump := len(w.Hops) > 0 || w.ShadowedCmd != "" || w.ShadowedOff
 	switch {
 	case w.Kind == "unset" && !hasJump && w.Scope == "" && w.Command == "":
@@ -223,28 +223,55 @@ func decodeProxyJumpWire(w proxyRouteJSON) (ProxyRoute, error) {
 }
 
 type optionLayerJSON struct {
-	HostName              algebraic.FirstWins[HostNameSpec]              `json:"hostname,omitzero"`
-	Port                  algebraic.FirstWins[uint16]                    `json:"port,omitzero"`
-	User                  algebraic.FirstWins[Username]                  `json:"user,omitzero"`
-	Proxy                 proxyRouteField                                `json:"proxy,omitzero"`
-	Control               ControlPolicy                                  `json:"control,omitzero"`
-	ConnectTimeout        algebraic.FirstWins[algebraic.Duration]        `json:"connect_timeout,omitzero"`
-	ServerAliveInterval   algebraic.FirstWins[algebraic.Duration]        `json:"server_alive_interval,omitzero"`
-	ServerAliveCountMax   algebraic.FirstWins[uint32]                    `json:"server_alive_count_max,omitzero"`
-	Ciphers               AlgoPolicy                                     `json:"ciphers,omitzero"`
-	MACs                  AlgoPolicy                                     `json:"macs,omitzero"`
-	KexAlgorithms         AlgoPolicy                                     `json:"kex_algorithms,omitzero"`
-	HostKeyAlgorithms     AlgoPolicy                                     `json:"host_key_algorithms,omitzero"`
-	IdentityFiles         PathList                                       `json:"identity_files,omitzero"`
-	CertificateFiles      PathList                                       `json:"certificate_files,omitzero"`
-	IdentitiesOnly        algebraic.FirstWins[bool]                      `json:"identities_only,omitzero"`
-	BatchMode             algebraic.FirstWins[bool]                      `json:"batch_mode,omitzero"`
-	StrictHostKeyChecking algebraic.FirstWins[StrictHostKeyCheckingMode] `json:"strict_host_key_checking,omitzero"`
-	UserKnownHostsFiles   KnownHostsList                                 `json:"user_known_hosts_files,omitzero"`
-	ForwardAgent          algebraic.FirstWins[bool]                      `json:"forward_agent,omitzero"`
-	SendEnv               EnvFilter                                      `json:"send_env,omitzero"`
-	PermitLocalCommand    algebraic.FirstWins[bool]                      `json:"permit_local_command,omitzero"`
-	LocalCommand          algebraic.FirstWins[SanitizedCmd]              `json:"local_command,omitzero"`
+	HostName                     algebraic.FirstWins[HostNameSpec]              `json:"hostname,omitzero"`
+	Port                         algebraic.FirstWins[uint16]                    `json:"port,omitzero"`
+	User                         algebraic.FirstWins[Username]                  `json:"user,omitzero"`
+	Proxy                        proxyRouteField                                `json:"proxy,omitzero"`
+	Control                      ControlPolicy                                  `json:"control,omitzero"`
+	AddressFamily                algebraic.FirstWins[AddressFamily]             `json:"address_family,omitzero"`
+	ConnectTimeout               algebraic.FirstWins[algebraic.Duration]        `json:"connect_timeout,omitzero"`
+	ServerAliveInterval          algebraic.FirstWins[algebraic.Duration]        `json:"server_alive_interval,omitzero"`
+	ServerAliveCountMax          algebraic.FirstWins[uint32]                    `json:"server_alive_count_max,omitzero"`
+	TCPKeepAlive                 algebraic.FirstWins[bool]                      `json:"tcp_keep_alive,omitzero"`
+	Ciphers                      AlgoPolicy                                     `json:"ciphers,omitzero"`
+	MACs                         AlgoPolicy                                     `json:"macs,omitzero"`
+	KexAlgorithms                AlgoPolicy                                     `json:"kex_algorithms,omitzero"`
+	HostKeyAlgorithms            AlgoPolicy                                     `json:"host_key_algorithms,omitzero"`
+	IdentityFiles                PathList                                       `json:"identity_files,omitzero"`
+	CertificateFiles             PathList                                       `json:"certificate_files,omitzero"`
+	IdentityAgent                algebraic.FirstWins[IdentityAgentSpec]         `json:"identity_agent,omitzero"`
+	PubkeyAuthentication         algebraic.FirstWins[bool]                      `json:"pubkey_authentication,omitzero"`
+	PasswordAuthentication       algebraic.FirstWins[bool]                      `json:"password_authentication,omitzero"`
+	KbdInteractiveAuthentication algebraic.FirstWins[bool]                      `json:"kbd_interactive_authentication,omitzero"`
+	IdentitiesOnly               algebraic.FirstWins[bool]                      `json:"identities_only,omitzero"`
+	PreferredAuthentications     algebraic.FirstWins[PreferredAuthList]         `json:"preferred_authentications,omitzero"`
+	BatchMode                    algebraic.FirstWins[bool]                      `json:"batch_mode,omitzero"`
+	StrictHostKeyChecking        algebraic.FirstWins[StrictHostKeyCheckingMode] `json:"strict_host_key_checking,omitzero"`
+	UserKnownHostsFiles          KnownHostsList                                 `json:"user_known_hosts_files,omitzero"`
+	GlobalKnownHostsFiles        KnownHostsList                                 `json:"global_known_hosts_files,omitzero"`
+	HashKnownHosts               algebraic.FirstWins[bool]                      `json:"hash_known_hosts,omitzero"`
+	VerifyHostKeyDNS             algebraic.FirstWins[VerifyHostKeyDNSMode]      `json:"verify_host_key_dns,omitzero"`
+	ForwardAgent                 algebraic.FirstWins[bool]                      `json:"forward_agent,omitzero"`
+	LocalForwards                ForwardList                                    `json:"local_forwards,omitzero"`
+	RemoteForwards               ForwardList                                    `json:"remote_forwards,omitzero"`
+	DynamicForwards              DynamicForwardList                             `json:"dynamic_forwards,omitzero"`
+	GatewayPorts                 algebraic.FirstWins[GatewayPortsMode]          `json:"gateway_ports,omitzero"`
+	ExitOnForwardFailure         algebraic.FirstWins[bool]                      `json:"exit_on_forward_failure,omitzero"`
+	ClearAllForwardings          algebraic.FirstWins[bool]                      `json:"clear_all_forwardings,omitzero"`
+	StreamLocalBindUnlink        algebraic.FirstWins[bool]                      `json:"stream_local_bind_unlink,omitzero"`
+	StreamLocalBindMask          algebraic.FirstWins[StreamLocalBindMask]       `json:"stream_local_bind_mask,omitzero"`
+	Tunnel                       algebraic.FirstWins[TunnelMode]                `json:"tunnel,omitzero"`
+	TunnelDevice                 algebraic.FirstWins[TunnelDeviceSpec]          `json:"tunnel_device,omitzero"`
+	RequestTTY                   algebraic.FirstWins[RequestTTYMode]            `json:"request_tty,omitzero"`
+	SendEnv                      EnvFilter                                      `json:"send_env,omitzero"`
+	SetEnv                       EnvSet                                         `json:"set_env,omitzero"`
+	RemoteCommand                algebraic.FirstWins[RemoteCommandSpec]         `json:"remote_command,omitzero"`
+	EscapeChar                   algebraic.FirstWins[EscapeCharSpec]            `json:"escape_char,omitzero"`
+	SessionType                  algebraic.FirstWins[SessionTypeMode]           `json:"session_type,omitzero"`
+	StdinNull                    algebraic.FirstWins[bool]                      `json:"stdin_null,omitzero"`
+	ForkAfterAuthentication      algebraic.FirstWins[bool]                      `json:"fork_after_authentication,omitzero"`
+	PermitLocalCommand           algebraic.FirstWins[bool]                      `json:"permit_local_command,omitzero"`
+	LocalCommand                 algebraic.FirstWins[SanitizedCmd]              `json:"local_command,omitzero"`
 }
 
 // MarshalJSONTo 与 UnmarshalJSONFrom 实现 OptionLayer 与 EffectivePolicy 的 encoding/json/v2 确定性编解码。
@@ -253,30 +280,36 @@ func (l OptionLayer) MarshalJSONTo(enc *jsontext.Encoder) error {
 		return err
 	}
 	return jsonv2.MarshalEncode(enc, optionLayerJSON{
-		l.hostName, l.port, l.user, proxyRouteField{l.proxy}, l.control, l.connectTimeout,
-		l.serverAliveInterval, l.serverAliveCountMax, l.ciphers, l.macs, l.kexAlgorithms, l.hostKeyAlgorithms,
-		l.identityFiles, l.certificateFiles, l.identitiesOnly, l.batchMode,
-		l.strictHostKeyChecking, l.userKnownHostsFiles, l.forwardAgent, l.sendEnv,
-		l.permitLocalCommand, l.localCommand,
+		l.host, l.port, l.user, proxyRouteField{l.proxy}, l.ctrl, l.af, l.ct, l.sai, l.sacm, l.ka,
+		l.ciph, l.macs, l.kex, l.hka, l.ids, l.certs, l.ag, l.pk, l.pw, l.ki, l.idOnly, l.pref, l.batch,
+		l.shk, l.ukh, l.gkh, l.hkh, l.dns, l.sf.fa, l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
+		l.sf.slbu, l.sf.slbm, l.sf.tun, l.sf.tdev, l.sf.tty, l.sf.send, l.sf.set, l.sf.rcmd, l.sf.esc,
+		l.sf.st, l.sf.sn, l.sf.faa, l.sf.plc, l.sf.lcmd,
 	})
 }
 func (l *OptionLayer) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	return unmarshalNullableJSON(l, dec, UnsetOptionLayer, func(w optionLayerJSON) (OptionLayer, error) {
+	return unJSON(l, dec, UnsetOptionLayer, func(w optionLayerJSON) (OptionLayer, error) {
 		out := OptionLayer{
-			w.HostName, w.Port, w.User, w.Proxy.route, w.Control, w.ConnectTimeout,
-			w.ServerAliveInterval, w.ServerAliveCountMax, w.Ciphers, w.MACs, w.KexAlgorithms, w.HostKeyAlgorithms,
-			w.IdentityFiles, w.CertificateFiles, w.IdentitiesOnly, w.BatchMode,
-			w.StrictHostKeyChecking, w.UserKnownHostsFiles, w.ForwardAgent, w.SendEnv,
-			w.PermitLocalCommand, w.LocalCommand,
+			w.HostName, w.Port, w.User, w.Proxy.route, w.Control, w.AddressFamily, w.ConnectTimeout,
+			w.ServerAliveInterval, w.ServerAliveCountMax, w.TCPKeepAlive, w.Ciphers, w.MACs, w.KexAlgorithms, w.HostKeyAlgorithms,
+			w.IdentityFiles, w.CertificateFiles, w.IdentityAgent, w.PubkeyAuthentication, w.PasswordAuthentication, w.KbdInteractiveAuthentication,
+			w.IdentitiesOnly, w.PreferredAuthentications, w.BatchMode, w.StrictHostKeyChecking, w.UserKnownHostsFiles, w.GlobalKnownHostsFiles,
+			w.HashKnownHosts, w.VerifyHostKeyDNS,
+			sessionFwdLayer{
+				w.ForwardAgent, w.LocalForwards, w.RemoteForwards, w.DynamicForwards, w.GatewayPorts,
+				w.ExitOnForwardFailure, w.ClearAllForwardings, w.StreamLocalBindUnlink, w.StreamLocalBindMask,
+				w.Tunnel, w.TunnelDevice, w.RequestTTY, w.SendEnv, w.SetEnv, w.RemoteCommand, w.EscapeChar,
+				w.SessionType, w.StdinNull, w.ForkAfterAuthentication, w.PermitLocalCommand, w.LocalCommand,
+			},
 		}
 		return out, out.Validate()
 	})
 }
 func (p EffectivePolicy) MarshalJSONTo(enc *jsontext.Encoder) error {
-	if !p.valid {
+	if !p.v {
 		return ErrInvalidOrigin
 	}
-	return jsonv2.MarshalEncode(enc, effectivePolicyJSON{p.origin, p.endpoint, p.originalHost, p.opts, p.ciphers, p.macs, p.kexAlgorithms, p.hostKeyAlgos})
+	return jsonv2.MarshalEncode(enc, effectivePolicyJSON{p.origin, p.endpoint, p.originalHost, p.o, p.ciphers, p.macs, p.kexAlgorithms, p.hostKeyAlgos})
 }
 func (p *EffectivePolicy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if p != nil && dec != nil && dec.PeekKind() == 'n' {
@@ -286,7 +319,7 @@ func (p *EffectivePolicy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		}
 		return ErrInvalidOrigin
 	}
-	return unmarshalNullableJSON(p, dec, func() EffectivePolicy { return EffectivePolicy{} }, decodeEffectivePolicyWire)
+	return unJSON(p, dec, func() EffectivePolicy { return EffectivePolicy{} }, decodeEffectivePolicyWire)
 }
 func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	switch {
@@ -301,9 +334,6 @@ func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
-	opts := w.Options.clone()
-	if !opts.permitLocalCommand.OrElse(false) {
-		opts.localCommand = algebraic.UnsetFirstWins[SanitizedCmd]()
-	}
+	opts := applyEffectiveGates(w.Options.clone())
 	return EffectivePolicy{w.Origin, w.Endpoint, w.OriginalHost, opts, sets[0], sets[1], sets[2], sets[3], true}, nil
 }

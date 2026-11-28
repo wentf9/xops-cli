@@ -21,18 +21,11 @@ type HopTarget struct {
 
 // ParseHopTarget 校验并规范化单个 ProxyJump 跳板目标，复用 ParseUsername 校验用户段并强制 IPv6 方括号语法。
 func ParseHopTarget(raw string) (HopTarget, error) {
-	user, host, canon, port, err := optparse.ParseHopTargetRaw(raw, ErrInvalidProxyRoute, ErrInvalidOption)
-	if err != nil {
-		return HopTarget{}, err
-	}
-	return HopTarget{user, host, canon, port, true}, nil
+	u, h, c, p, err := optparse.ParseHopTargetRaw(raw, ErrInvalidProxyRoute, ErrInvalidOption)
+	return pickIf(err == nil, HopTarget{u, h, c, p, true}, HopTarget{}), err
 }
-
 func wrapProxyErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	return domi18n.WrapSentinel(ErrInvalidProxyRoute, err)
+	return pickIf[error](err == nil, nil, domi18n.WrapSentinel(ErrInvalidProxyRoute, err))
 }
 
 // HopTarget 只读访问器与文本编解码方法。
@@ -46,10 +39,8 @@ func (h HopTarget) Equal(o HopTarget) bool { return h.valid && o.valid && h.raw 
 func (h HopTarget) AppendText(b []byte) ([]byte, error) {
 	return optparse.AppendValidText(b, h.raw, h.valid, ErrInvalidProxyRoute)
 }
-func (h HopTarget) MarshalText() ([]byte, error) { return h.AppendText(nil) }
-func (h *HopTarget) UnmarshalText(text []byte) error {
-	return unmarshalTextVia(h, text, ParseHopTarget)
-}
+func (h HopTarget) MarshalText() ([]byte, error)  { return h.AppendText(nil) }
+func (h *HopTarget) UnmarshalText(t []byte) error { return um(h, t, ParseHopTarget) }
 
 // SanitizedCmd 表示经单行与安全字符校验的命令模板（ProxyCommand / LocalCommand）；零值恒无效。
 //
@@ -62,10 +53,7 @@ type SanitizedCmd struct{ textToken }
 // NewProxySanitizedCmd 进一步收紧为 ssh_config(5) ProxyCommand 占位符（%%/%h/%n/%p/%r）。
 func NewSanitizedCmd(raw string) (SanitizedCmd, error) {
 	t, err := optparse.ValidateSanitizedCmd(raw, ErrInvalidProxyRoute, ErrInvalidPercentInput)
-	if err != nil {
-		return SanitizedCmd{}, err
-	}
-	return SanitizedCmd{textToken{t, true}}, nil
+	return pickIf(err == nil, SanitizedCmd{textToken{t, true}}, SanitizedCmd{}), err
 }
 func NewProxySanitizedCmd(raw string) (SanitizedCmd, error) {
 	cmd, err := NewSanitizedCmd(raw)
@@ -76,22 +64,15 @@ func NewProxySanitizedCmd(raw string) (SanitizedCmd, error) {
 }
 func NewLocalSanitizedCmd(raw string) (SanitizedCmd, error) {
 	cmd, err := NewSanitizedCmd(raw)
-	if err != nil {
-		err = domi18n.WrapSentinel(ErrInvalidOption, err)
-	}
-	return cmd, err
+	return cmd, pickIf[error](err == nil, nil, domi18n.WrapSentinel(ErrInvalidOption, err))
 }
 func (c SanitizedCmd) isValidProxyCmd() bool {
 	return c.valid && optparse.HasValidTemplateTokens(c.raw, optparse.AllowedProxyCmdPercentTokens, false)
 }
-func (c SanitizedCmd) Equal(o SanitizedCmd) bool { return c.valid && o.valid && c.raw == o.raw }
-func (c SanitizedCmd) AppendText(b []byte) ([]byte, error) {
-	return optparse.AppendValidText(b, c.raw, c.valid, ErrInvalidProxyRoute)
-}
-func (c SanitizedCmd) MarshalText() ([]byte, error) { return c.AppendText(nil) }
-func (c *SanitizedCmd) UnmarshalText(text []byte) error {
-	return unmarshalTextVia(c, text, NewSanitizedCmd)
-}
+func (c SanitizedCmd) Equal(o SanitizedCmd) bool           { return c.valid && o.valid && c.raw == o.raw }
+func (c SanitizedCmd) AppendText(b []byte) ([]byte, error) { return c.app(b, ErrInvalidProxyRoute) }
+func (c SanitizedCmd) MarshalText() ([]byte, error)        { return c.AppendText(nil) }
+func (c *SanitizedCmd) UnmarshalText(t []byte) error       { return um(c, t, NewSanitizedCmd) }
 
 // ProxyRoute 表示 OpenSSH ProxyJump / ProxyCommand 路由配置的封闭和类型（Sealed Sum Type）。
 // 四变体：*ProxyUnset、*ProxyDisabled（全禁用或仅禁跳板）、*ProxyJumpChain（含遮蔽命令槽）、*ProxyCommandSpec。
@@ -154,17 +135,14 @@ func (d *ProxyDisabled) IsJumpOnly() bool    { return d != nil && d.scope == pro
 func (j *ProxyJumpChain) IsValid() bool      { return j != nil && j.hops.IsValid() }
 func (c *ProxyCommandSpec) IsValid() bool    { return c != nil && c.cmd.isValidProxyCmd() }
 func (j *ProxyJumpChain) Hops() algebraic.NonEmpty[HopTarget] {
-	if j != nil {
-		return j.hops
-	}
 	var zero algebraic.NonEmpty[HopTarget]
-	return zero
+	return pickIf(j != nil, j.hops, zero)
 }
 func (c *ProxyCommandSpec) Command() SanitizedCmd {
-	if c != nil {
-		return c.cmd
+	if c == nil {
+		return SanitizedCmd{}
 	}
-	return SanitizedCmd{}
+	return c.cmd
 }
 func NewProxyJumpChain(hops algebraic.NonEmpty[HopTarget]) (*ProxyJumpChain, error) {
 	if !hops.IsValid() || slices.ContainsFunc(hops.Slice(), func(h HopTarget) bool { return !h.IsValid() }) {
@@ -182,35 +160,23 @@ func NewProxyCommandSpec(cmd SanitizedCmd) (*ProxyCommandSpec, error) {
 // ParseProxyJump 与 ParseProxyCommand 解析 OpenSSH 代理路由指令。
 func ParseProxyJump(raw string) (ProxyRoute, error) {
 	isNone, parts, err := optparse.ParseProxyJumpDirective(raw, ErrInvalidProxyRoute, ErrInvalidOption)
-	if err != nil {
-		return nil, err
-	}
-	if isNone {
-		return NewProxyJumpDisabled(), nil
+	if err != nil || isNone {
+		return pickIf[ProxyRoute](isNone, NewProxyJumpDisabled(), nil), err
 	}
 	hops := make([]HopTarget, len(parts))
 	for i, p := range parts {
 		hops[i] = HopTarget{p.User, p.Host, p.Raw, p.Port, true}
 	}
 	ne, err := algebraic.NonEmptyFromSlice(hops)
-	if err != nil {
-		return nil, wrapProxyErr(err)
-	}
-	return &ProxyJumpChain{hops: ne}, nil
+	return pickIf[ProxyRoute](err == nil, &ProxyJumpChain{hops: ne}, nil), wrapProxyErr(err)
 }
 func ParseProxyCommand(raw string) (ProxyRoute, error) {
 	t, isNone, err := optparse.TrimProxyDirective(raw, "ProxyCommand", ErrInvalidProxyRoute)
-	if err != nil {
-		return nil, err
-	}
-	if isNone {
-		return NewProxyDisabled(), nil
+	if err != nil || isNone {
+		return pickIf[ProxyRoute](isNone, NewProxyDisabled(), nil), err
 	}
 	cmd, err := NewProxySanitizedCmd(t)
-	if err != nil {
-		return nil, err
-	}
-	return &ProxyCommandSpec{cmd}, nil
+	return pickIf[ProxyRoute](err == nil, &ProxyCommandSpec{cmd}, nil), err
 }
 
 // proxyPair 将 ProxyRoute 忠实嵌入直积幺半群 FirstWins[JumpSlot] × FirstWins[CmdSlot]，严格保证结合律。
@@ -230,10 +196,7 @@ func toProxyPair(route ProxyRoute) (proxyPair, bool) {
 		if v == nil || (v.scope != proxyDisableAll && v.scope != proxyDisableJumpOnly) {
 			return failClosed, false
 		}
-		if v.scope == proxyDisableJumpOnly {
-			return proxyPair{jumpKind: proxyJumpSlotBlocked}, true
-		}
-		return failClosed, true
+		return pickIf(v.scope == proxyDisableJumpOnly, proxyPair{jumpKind: proxyJumpSlotBlocked}, failClosed), true
 	case *ProxyJumpChain:
 		if !v.IsValid() || (v.cmdSlot == proxyCmdSlotActive && !v.cmdValue.isValidProxyCmd()) {
 			return failClosed, false

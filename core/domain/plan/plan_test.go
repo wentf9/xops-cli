@@ -93,7 +93,10 @@ func assertUpstreamMutationsCascade(t *testing.T, base SealedConnectionPlan, hop
 	hdA1, _ := base.HopDigestAt(1)
 	ciph, _ := option.ParseAlgoPolicy("aes256-gcm@openssh.com")
 	kh, _ := option.ParseKnownHostsList([]string{"/etc/ssh/custom_known_hosts"})
+	gkh, _ := option.ParseKnownHostsList([]string{"/etc/ssh/pinned_global_kh"})
 	cpPath, _ := option.ParseControlPath("~/.xops/mux-%C")
+	ia := option.DisabledIdentityAgent()
+	pa, _ := option.ParsePreferredAuthentications("publickey,password")
 	ef, _ := option.ParseEnvFilter("LANG LC_*")
 	lc, _ := option.NewLocalSanitizedCmd("echo %h")
 	mutations := []struct {
@@ -104,14 +107,21 @@ func assertUpstreamMutationsCascade(t *testing.T, base SealedConnectionPlan, hop
 		{"user", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "other", authA, option.UnsetOptionLayer())},
 		{"auth", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authB, option.UnsetOptionLayer())},
 		{"cipher", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithCiphers(ciph))},
+		{"address_family", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithAddressFamily(option.AddressFamilyInet6))},
+		{"tcp_keep_alive", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithTCPKeepAlive(false))},
 		{"strict_hk", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithStrictHostKeyChecking(option.StrictHostKeyCheckingYes))},
 		{"known_hosts", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithUserKnownHostsFiles(kh))},
-		{"forward_agent", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithForwardAgent(true))},
+		{"global_known_hosts", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithGlobalKnownHostsFiles(gkh))},
+		{"hash_known_hosts", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithHashKnownHosts(true))},
+		{"verify_host_key_dns", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithVerifyHostKeyDNS(option.VerifyHostKeyDNSYes))},
+		{"identity_agent", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithIdentityAgent(ia))},
+		{"pubkey_auth", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithPubkeyAuthentication(false))},
+		{"password_auth", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithPasswordAuthentication(false))},
+		{"kbd_interactive_auth", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithKbdInteractiveAuthentication(false))},
+		{"preferred_auths", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithPreferredAuthentications(pa))},
 		{"timeout", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithConnectTimeout(algebraic.FromStdDuration(10*time.Second)))},
 		{"alive_count_max", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithServerAliveCountMax(7))},
 		{"control", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithControlPolicy(option.UnsetControlPolicy().WithMaster(option.ControlMasterAuto).WithPath(cpPath)))},
-		{"send_env", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithSendEnv(ef))},
-		{"local_cmd", mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", authA, option.UnsetOptionLayer().WithPermitLocalCommand(true).WithLocalCommand(lc))},
 	}
 	for _, tc := range mutations {
 		mutPlan := mustSealPlan(t, tc.hop0, hop1A)
@@ -119,6 +129,24 @@ func assertUpstreamMutationsCascade(t *testing.T, base SealedConnectionPlan, hop
 		m1, _ := mutPlan.HopDigestAt(1)
 		if m0.Equal(hdA0) || m1.Equal(hdA1) || mutPlan.PlanDigest().Equal(base.PlanDigest()) {
 			t.Fatalf("%s: 上游跳板变更未级联刷新下游摘要", tc.name)
+		}
+	}
+	// 末跳（目标主机）上的 ForwardAgent / SendEnv / LocalCommand 变更必须刷新末跳摘要与 PlanDigest。
+	hop0Clean, _ := base.HopAt(0)
+	targetMutations := []struct {
+		name string
+		hop1 HopSpec
+	}{
+		{"target_forward_agent", mustHop(t, 1, "app-01", "192.0.2.10:22", "deploy", authB, option.UnsetOptionLayer().WithForwardAgent(true))},
+		{"target_send_env", mustHop(t, 1, "app-01", "192.0.2.10:22", "deploy", authB, option.UnsetOptionLayer().WithSendEnv(ef))},
+		{"target_local_cmd", mustHop(t, 1, "app-01", "192.0.2.10:22", "deploy", authB, option.UnsetOptionLayer().WithPermitLocalCommand(true).WithLocalCommand(lc))},
+	}
+	for _, tc := range targetMutations {
+		mutPlan := mustSealPlan(t, hop0Clean, tc.hop1)
+		m0, _ := mutPlan.HopDigestAt(0)
+		m1, _ := mutPlan.HopDigestAt(1)
+		if !m0.Equal(hdA0) || m1.Equal(hdA1) || mutPlan.PlanDigest().Equal(base.PlanDigest()) {
+			t.Fatalf("%s: 末跳策略变更应保持上游前缀一致并刷新末跳摘要", tc.name)
 		}
 	}
 }
@@ -322,5 +350,107 @@ func assertHandleCodecsAndKindIsolation(t *testing.T, h ManagedHandle[KindPTY], 
 	var buf bytes.Buffer
 	if err := h.WriteCanonical(&buf); err != nil || buf.Len() == 0 {
 		t.Fatalf("ManagedHandle.WriteCanonical 失败: err=%v", err)
+	}
+}
+
+func TestIntermediateHopINV_D2StrippingAndTransportPolicyCodecs(t *testing.T) {
+	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	transportTrustAuth, err := option.ParseOptionLayer(
+		"AddressFamily inet6", "TCPKeepAlive no",
+		"GlobalKnownHostsFile /etc/ssh/gkh", "HashKnownHosts yes", "VerifyHostKeyDNS ask",
+		"IdentityAgent ~/.ssh/agent.sock", "PubkeyAuthentication no", "PasswordAuthentication no",
+		"KbdInteractiveAuthentication no", "PreferredAuthentications publickey,password",
+	)
+	if err != nil {
+		t.Fatalf("ParseOptionLayer(transportTrustAuth) 失败: %v", err)
+	}
+	fwdSessionExec, err := option.ParseOptionLayer(
+		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward 1080",
+		"GatewayPorts yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes", "StreamLocalBindMask 0077",
+		"Tunnel ethernet", "TunnelDevice 1:2", "RequestTTY force", "SendEnv LANG LC_*", "SetEnv FOO=1",
+		"RemoteCommand uptime", "EscapeChar none", "SessionType subsystem", "StdinNull yes",
+		"ForkAfterAuthentication yes", "PermitLocalCommand yes", "LocalCommand echo hi",
+	)
+	if err != nil {
+		t.Fatalf("ParseOptionLayer(fwdSessionExec) 失败: %v", err)
+	}
+	combined := transportTrustAuth.Compose(fwdSessionExec)
+
+	hop0Dirty := mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", auth, combined)
+	hop0Clean := mustHop(t, 0, "bastion-01", "192.0.2.1:22", "jump", auth, transportTrustAuth)
+	hop1Target := mustHop(t, 1, "app-01", "192.0.2.10:22", "deploy", auth, combined)
+
+	ep0, _ := netaddr.ParseEndpoint("192.0.2.1:22")
+	pol0, _ := option.ResolveEffectivePolicy(option.OriginManaged, ep0, combined, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
+	user0, _ := option.ParseUsername("jump")
+	hop0Inter, err := NewIntermediateHopSpecFromAuth(0, "bastion-01", user0, auth, pol0)
+	if err != nil || !hop0Inter.Equal(hop0Clean) || !hop0Dirty.StripForIntermediateHop().Equal(hop0Clean) {
+		t.Fatalf("NewIntermediateHopSpecFromAuth / StripForIntermediateHop 剥离结果不一致: err=%v", err)
+	}
+
+	planDirty := mustSealPlan(t, hop0Dirty, hop1Target)
+	planClean := mustSealPlan(t, hop0Clean, hop1Target)
+	if !planDirty.Equal(planClean) {
+		t.Fatalf("多跳计划中间跳必须按 INV-D2 剥离 Forward/Session/LocalExec 以实现安全前缀复用")
+	}
+	interHop, _ := planDirty.HopAt(0)
+	targetHop, _ := planDirty.Target()
+	assertStrippedIntermediateAndIntactTarget(t, interHop.Transport(), targetHop.Transport())
+	assertIntermediateHopTamperAndMissingWireFields(t, planDirty, interHop.Transport())
+}
+
+func assertStrippedIntermediateAndIntactTarget(t *testing.T, inter, target TransportPolicySpec) {
+	t.Helper()
+	if inter.ForwardAgent() || !inter.SendEnv().IsUnset() || inter.PermitLocalCommand() || inter.LocalCommand().IsSome() {
+		t.Fatalf("中间跳未剥离 ForwardAgent/SendEnv/LocalCommand")
+	}
+	if inter.AddressFamily() != option.AddressFamilyInet6 || inter.TCPKeepAlive() ||
+		inter.GlobalKnownHostsFiles().IsUnset() || !inter.HashKnownHosts() ||
+		inter.VerifyHostKeyDNS() != option.VerifyHostKeyDNSAsk || !inter.IdentityAgent().IsSome() ||
+		inter.PubkeyAuthentication() || inter.PasswordAuthentication() || inter.KbdInteractiveAuthentication() ||
+		!inter.PreferredAuthentications().IsSome() {
+		t.Fatalf("中间跳不得丢失全部 10 项 Transport/Trust/Auth 策略字段")
+	}
+	if !target.ForwardAgent() || target.SendEnv().IsUnset() || !target.PermitLocalCommand() || !target.LocalCommand().IsSome() {
+		t.Fatalf("末跳应保留 ForwardAgent/SendEnv/LocalCommand")
+	}
+}
+
+func assertIntermediateHopTamperAndMissingWireFields(t *testing.T, pl SealedConnectionPlan, tp TransportPolicySpec) {
+	t.Helper()
+	rawPlan, err := pl.CanonicalJSON()
+	if err != nil {
+		t.Fatalf("CanonicalJSON 失败: %v", err)
+	}
+	var rtPlan SealedConnectionPlan
+	if err := jsonv2.Unmarshal(rawPlan, &rtPlan); err != nil || !rtPlan.Equal(pl) {
+		t.Fatalf("含全部 10 新字段的 SealedConnectionPlan JSON 往返失败: err=%v", err)
+	}
+	// 篡改 JSON 向中间跳（hops[0]）注入 forward_agent:true，即便签名未重算亦必须拒绝。
+	tampered := strings.Replace(string(rawPlan), `"address_family":"inet6"`, `"address_family":"inet6","forward_agent":true`, 1)
+	if err := jsonv2.Unmarshal([]byte(tampered), &rtPlan); !errors.Is(err, ErrTamperedPlanDigest) {
+		t.Fatalf("向中间跳注入 forward_agent 期望 ErrTamperedPlanDigest，实际=%v", err)
+	}
+
+	rawTP, err := jsonv2.Marshal(tp, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal TransportPolicySpec 失败: %v", err)
+	}
+	var rtTP TransportPolicySpec
+	if err := jsonv2.Unmarshal(rawTP, &rtTP); err != nil || !rtTP.Equal(tp) {
+		t.Fatalf("TransportPolicySpec JSON 往返失败: err=%v", err)
+	}
+	for _, fieldKV := range []string{
+		`"address_family":"inet6",`, `"tcp_keep_alive":false,`, `"verify_host_key_dns":"ask",`,
+		`"pubkey_authentication":false,`, `"password_authentication":false,`, `"kbd_interactive_authentication":false,`,
+	} {
+		stripped := strings.Replace(string(rawTP), fieldKV, "", 1)
+		if stripped == string(rawTP) {
+			t.Fatalf("测试夹具未找到预期必填字段 %s", fieldKV)
+		}
+		var badTP TransportPolicySpec
+		if err := jsonv2.Unmarshal([]byte(stripped), &badTP); !errors.Is(err, ErrInvalidTransportPolicy) || badTP.IsValid() {
+			t.Fatalf("缺失必填字段 %s 期望 ErrInvalidTransportPolicy，实际 err=%v valid=%v", fieldKV, err, badTP.IsValid())
+		}
 	}
 }

@@ -46,17 +46,10 @@ type PathEntry struct {
 // ParsePathEntry 严格校验并构造 PathEntry；拒绝空串、控制字符、非法占位符与保留字 "none"。
 func ParsePathEntry(raw string) (PathEntry, error) {
 	tok, err := optparse.ParsePathEntryRaw(raw, ErrInvalidPathList, ErrInvalidPercentInput)
-	if err != nil {
-		return PathEntry{}, err
-	}
-	return pathEntryFromToken(tok), nil
+	return pickIf(err == nil, pathEntryFromToken(tok), PathEntry{}), err
 }
-
-func pathEntryFromToken(tok optparse.PathToken) PathEntry {
-	if tok.IsTemplate {
-		return PathEntry{tok.Raw, PathEntryTemplate}
-	}
-	return PathEntry{tok.Raw, PathEntryLiteral}
+func pathEntryFromToken(t optparse.PathToken) PathEntry {
+	return PathEntry{t.Raw, pickIf(t.IsTemplate, PathEntryTemplate, PathEntryLiteral)}
 }
 
 // PathEntry 只读访问器与文本编解码方法。
@@ -71,29 +64,11 @@ func (e PathEntry) Equal(o PathEntry) bool {
 func (e PathEntry) AppendText(b []byte) ([]byte, error) {
 	return optparse.AppendValidText(b, e.raw, e.IsValid(), ErrInvalidPathList)
 }
-func (e PathEntry) MarshalText() ([]byte, error) { return e.AppendText(nil) }
-func (e *PathEntry) UnmarshalText(text []byte) error {
-	return unmarshalTextVia(e, text, ParsePathEntry)
-}
+func (e PathEntry) MarshalText() ([]byte, error)  { return e.AppendText(nil) }
+func (e *PathEntry) UnmarshalText(t []byte) error { return um(e, t, ParsePathEntry) }
 
 func dedupPathEntries(entries []PathEntry) ([]PathEntry, error) {
-	items := make([]PathEntry, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsValid() {
-			return nil, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "path_entry"))
-		}
-		if !slices.Contains(items, e) {
-			items = append(items, e)
-		}
-	}
-	return items, nil
-}
-func rawPathItems(items []PathEntry) []string {
-	out := make([]string, len(items))
-	for i, item := range items {
-		out[i] = item.raw
-	}
-	return optparse.NilIfEmpty(out)
+	return optparse.BuildDedupSlice(entries, domi18n.EF(ErrInvalidPathList, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "path_entry")))
 }
 func parsePathTokens(rawItems []string, allowMixedNone bool) (PathListState, []PathEntry, bool, error) {
 	st, toks, term, err := optparse.ParsePathTokensRaw(rawItems, allowMixedNone, ErrInvalidPathList, ErrInvalidPercentInput)
@@ -114,10 +89,7 @@ func buildPathState(entries []PathEntry) (PathListState, []PathEntry, error) {
 		return PathListUnset, nil, nil
 	}
 	items, err := dedupPathEntries(entries)
-	if err != nil {
-		return PathListUnset, nil, err
-	}
-	return PathListSet, items, nil
+	return pickIf(err == nil, PathListSet, PathListUnset), items, err
 }
 
 // pathSetBase 封装 PathList 与 KnownHostsList 共用的不可变状态与防御性只读访问器。
@@ -133,7 +105,7 @@ func (b pathSetBase) IsSet() bool           { return b.state == PathListSet }
 func (b pathSetBase) IsZero() bool          { return b.state == PathListUnset }
 func (b pathSetBase) DefaultsAllowed() bool { return b.state == PathListUnset }
 func (b pathSetBase) Items() []PathEntry    { return slices.Clone(b.items) }
-func (b pathSetBase) RawItems() []string    { return rawPathItems(b.items) }
+func (b pathSetBase) RawItems() []string    { return optparse.FormatDedupSlice(b.items) }
 
 // PathList 表示专用于 OpenSSH IdentityFile / CertificateFile 的三态累积路径幺半群 (PathList, Compose, Unset)。
 // Unset 为单位元，Disabled("none") 作为左零元吸收一切低优先级层，terminated 右封口位严格保证结合律。
@@ -165,8 +137,8 @@ func (p PathList) clone() PathList {
 func (p PathList) Equal(o PathList) bool {
 	return p.state == o.state && p.Terminated() == o.Terminated() && slices.Equal(p.items, o.items)
 }
-func FoldPathLists(layers ...PathList) PathList {
-	return optparse.FoldMonoid(UnsetPathList(), PathList.Compose, layers)
+func FoldPathLists(ls ...PathList) PathList {
+	return optparse.FoldMonoid(UnsetPathList(), PathList.Compose, ls)
 }
 func (p PathList) Compose(lower PathList) PathList {
 	if p.state == PathListUnset {
@@ -178,16 +150,10 @@ func (p PathList) Compose(lower PathList) PathList {
 	if lower.state == PathListDisabled {
 		return PathList{pathSetBase{PathListSet, slices.Clone(p.items)}, true}
 	}
-	merged := slices.Clone(p.items)
-	for _, item := range lower.items {
-		if !slices.Contains(merged, item) {
-			merged = append(merged, item)
-		}
-	}
-	return PathList{pathSetBase{PathListSet, merged}, lower.terminated}
+	return PathList{pathSetBase{PathListSet, optparse.ComposeDedupSlice(p.items, lower.items)}, lower.terminated}
 }
 
-// KnownHostsList 表示专用于 OpenSSH UserKnownHostsFile 的独立不透明 FirstWins 幺半群。
+// KnownHostsList 表示专用于 OpenSSH UserKnownHostsFile / GlobalKnownHostsFile 的独立不透明 FirstWins 幺半群。
 // 单条指令支持空白分隔多路径或独立 "none"（禁止混用）；跨指令与跨层严格 FirstWins，杜绝 HostKey 信任锚点跨层污染。
 //
 //xops:opaque
@@ -215,12 +181,9 @@ func (k KnownHostsList) clone() KnownHostsList {
 func (k KnownHostsList) Equal(o KnownHostsList) bool {
 	return k.state == o.state && slices.Equal(k.items, o.items)
 }
-func FoldKnownHostsLists(layers ...KnownHostsList) KnownHostsList {
-	return optparse.FoldMonoid(UnsetKnownHostsList(), KnownHostsList.Compose, layers)
+func FoldKnownHostsLists(ls ...KnownHostsList) KnownHostsList {
+	return optparse.FoldMonoid(UnsetKnownHostsList(), KnownHostsList.Compose, ls)
 }
-func (k KnownHostsList) Compose(lower KnownHostsList) KnownHostsList {
-	if k.state == PathListUnset {
-		return lower.clone()
-	}
-	return k.clone()
+func (k KnownHostsList) Compose(lo KnownHostsList) KnownHostsList {
+	return pickIf(k.state == PathListUnset, lo.clone(), k.clone())
 }

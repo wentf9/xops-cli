@@ -27,21 +27,28 @@ func SplitDirectiveKV(t string, baseErr error) (key, val string, err error) {
 	return key, val, nil
 }
 
-// ParseDirectiveValues 依据选项元数据对指令值执行整行命令、多令牌或单值去引号解析。
+// ParseDirectiveValues 依据选项元数据对指令值执行整行命令、转发原始串、多令牌或单值去引号解析。
 func ParseDirectiveValues(raw string, spec SpecEntry, baseErr error) ([]string, string, error) {
 	if spec.WholeLineCommand {
 		cmd, err := ParseWholeLineCommand(raw, spec.OpenSSHName, baseErr)
 		return []string{cmd}, cmd, err
 	}
-	if spec.Key == "send_env" || spec.Key == "user_known_hosts_file" {
+	switch spec.Key {
+	case "send_env", "set_env", "user_known_hosts_file", "global_known_hosts_file":
 		tokens, err := SplitQuotedTokens(raw, spec.OpenSSHName, baseErr)
 		if err != nil || len(tokens) == 0 {
-			return nil, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", spec.OpenSSHName))
+			return nil, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", spec.Key))
 		}
 		return tokens, strings.Join(tokens, " "), nil
+	case "local_forward", "remote_forward", "dynamic_forward":
+		if _, err := SplitQuotedTokens(raw, spec.OpenSSHName, baseErr); err != nil {
+			return nil, "", err
+		}
+		return []string{raw}, raw, nil
+	default:
+		v, err := UnquoteSingleValue(raw, spec.OpenSSHName, baseErr)
+		return []string{v}, v, err
 	}
-	v, err := UnquoteSingleValue(raw, spec.OpenSSHName, baseErr)
-	return []string{v}, v, err
 }
 
 // ParseWholeLineCommand 校验并提取整行命令指令值（如 ProxyCommand / LocalCommand），确保引号严格配对。
