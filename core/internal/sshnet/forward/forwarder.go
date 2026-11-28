@@ -2,6 +2,7 @@ package forward
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -115,14 +116,10 @@ func (h *Handle) triggerStop() {
 	})
 }
 
-// StartForward 校验规格与安全绑定边界，启动受管长生命周期隧道转发并返回 ports.ForwardHandle。
-// 参数 ctx 仅约束本次同步建链/绑定阶段，返回后 Handle 独立运行，并随上游 transport 断连或 Close() 收敛退出。
-func (f *Forwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
-	return f.StartForwardWithOptions(ctx, transport, spec, StartOptions{})
-}
-
-// StartForwardWithOptions 在单次转发启动时应用可选 OpenSSH 转发策略覆盖（GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）。
-func (f *Forwarder) StartForwardWithOptions(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts StartOptions) (ports.ForwardHandle, error) {
+// StartForward 按 opts 校验规格与安全绑定边界，启动受管长生命周期隧道转发并返回 ports.ForwardHandle。
+// 参数 ctx 仅约束本次同步建链/绑定阶段，返回后 Handle 独立运行，并随上游 transport 断连或 Close() 收敛退出；
+// 零值或无效 opts 立即 fail-closed 返回 ports.ErrInvalidArgument。
+func (f *Forwarder) StartForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, opts ports.ForwardBindOptions) (ports.ForwardHandle, error) {
 	if ctx == nil {
 		return nil, ports.ErrNilContext
 	}
@@ -134,6 +131,9 @@ func (f *Forwarder) StartForwardWithOptions(ctx context.Context, transport ports
 	}
 	if transport == nil || !spec.IsValid() {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "forward_spec"))
+	}
+	if !opts.IsValid() {
+		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "forward_bind_options"))
 	}
 	if ac, ok := transport.(aliveChecker); ok && !ac.IsAlive() {
 		return nil, ports.ErrClosed
@@ -207,6 +207,7 @@ func (f *Forwarder) startLocalUnixForward(ctx context.Context, transport ports.T
 	slotOpts := osfs.SocketSlotOptions{
 		ReplaceStale: eff.streamLocalBindUnlink,
 		FilePerm:     eff.streamLocalFilePerm,
+		PeerPolicy:   eff.streamLocalPeerPolicy,
 	}
 	if err := n.Go(func(runCtx context.Context) error {
 		defer close(h.doneCh)
@@ -275,10 +276,11 @@ func openRemoteListener(ctx context.Context, transport ports.TunnelTransport, sp
 		}
 		return transport.ListenStreamLocal(ctx, rp)
 	}
-	if err := validateRemoteTCPBind(spec.BindAddr()); err != nil {
+	listenAddr, err := validateRemoteTCPBind(spec.BindAddr())
+	if err != nil {
 		return nil, err
 	}
-	return transport.ListenTCP(ctx, spec.BindAddr())
+	return transport.ListenTCP(ctx, listenAddr)
 }
 
 func (f *Forwarder) startDynamicForward(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, eff effectiveForwardOptions) (*Handle, error) {
@@ -444,6 +446,10 @@ func acceptIntoNursery(
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			// 单条越权对端连接已由底层 SocketSlot 关闭，仅隔离丢弃并继续监听，杜绝 1 包本地 DoS 杀掉转发器。
+			if errors.Is(err, osfs.ErrUnauthorizedPeer) && ctx.Err() == nil {
+				continue
+			}
 			if ctx.Err() != nil || isBenignCloseErr(err) {
 				return nil
 			}

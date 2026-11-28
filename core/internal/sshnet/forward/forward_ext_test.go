@@ -441,20 +441,21 @@ func TestForwarder_SOCKS5SecurityAndIllegalBindRejection(t *testing.T) {
 	fwd := forward.NewForwarder(forward.Config{})
 
 	// 1. 默认 GatewayPorts=false 必须拒绝非回环与通配本地绑定（-L 与 -D）。
+	defOpts := ports.DefaultForwardBindOptions()
 	for _, badBind := range []string{"0.0.0.0:0", "[::]:0", ":0", "*:0", "192.0.2.10:0"} {
 		spL, _ := ports.NewForwardSpec(ports.ForwardLocal, badBind, "10.0.0.1:80")
-		if _, err := fwd.StartForward(ctx, tr, spL); !errors.Is(err, ports.ErrPermissionDenied) {
+		if _, err := fwd.StartForward(ctx, tr, spL, defOpts); !errors.Is(err, ports.ErrPermissionDenied) {
 			t.Fatalf("本地 -L 非回环绑定 %q = %v, 期望 ErrPermissionDenied", badBind, err)
 		}
 		spD, _ := ports.NewForwardSpec(ports.ForwardDynamic, badBind, "")
-		if _, err := fwd.StartForward(ctx, tr, spD); !errors.Is(err, ports.ErrPermissionDenied) {
+		if _, err := fwd.StartForward(ctx, tr, spD, defOpts); !errors.Is(err, ports.ErrPermissionDenied) {
 			t.Fatalf("本地 -D 非回环绑定 %q = %v, 期望 ErrPermissionDenied", badBind, err)
 		}
 	}
 
 	// 2. 启动合法回环 SOCKS5 并验证拒绝 UDP ASSOCIATE / BIND / 非法 ATYP / 非零 RSV / 端口 0 / 不支持认证。
 	dynSpec, _ := ports.NewForwardSpec(ports.ForwardDynamic, "127.0.0.1:0", "")
-	h, err := fwd.StartForward(ctx, tr, dynSpec)
+	h, err := fwd.StartForward(ctx, tr, dynSpec, defOpts)
 	if err != nil {
 		t.Fatalf("StartForward(dynamic): %v", err)
 	}
@@ -494,11 +495,11 @@ func TestForwarder_SOCKS5SecurityAndIllegalBindRejection(t *testing.T) {
 	// 3. 未配置 TUNDevice 时 ForwardTUN 失败关闭返回 ErrUnsupported；零值 Forwarder 返回 ErrClosed。
 	tunSpec, _ := ports.NewTUNSpec(ports.TUNModeEthernet, 1, 1)
 	tunFwd, _ := ports.NewForwardTUNSpec(tunSpec)
-	if _, err := fwd.StartForward(ctx, tr, tunFwd); !errors.Is(err, ports.ErrUnsupported) {
+	if _, err := fwd.StartForward(ctx, tr, tunFwd, defOpts); !errors.Is(err, ports.ErrUnsupported) {
 		t.Fatalf("无 TUNDevicePort 时期望 ErrUnsupported，实际 %v", err)
 	}
 	var zeroFwd forward.Forwarder
-	if _, err := zeroFwd.StartForward(ctx, tr, dynSpec); !errors.Is(err, ports.ErrClosed) {
+	if _, err := zeroFwd.StartForward(ctx, tr, dynSpec, defOpts); !errors.Is(err, ports.ErrClosed) {
 		t.Fatalf("零值 Forwarder 期望 ErrClosed，实际 %v", err)
 	}
 }
@@ -531,7 +532,7 @@ func TestForwarder_StalledSOCKS5ClientClosesInO1(t *testing.T) {
 	tr := newMemTunnelTransport()
 	fwd := forward.NewForwarder(forward.Config{SOCKSHandshakeTimeout: 30 * time.Second})
 	dynSpec, _ := ports.NewForwardSpec(ports.ForwardDynamic, "127.0.0.1:0", "")
-	h, err := fwd.StartForward(ctx, tr, dynSpec)
+	h, err := fwd.StartForward(ctx, tr, dynSpec, ports.DefaultForwardBindOptions())
 	if err != nil {
 		t.Fatalf("StartForward(dynamic): %v", err)
 	}

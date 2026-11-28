@@ -91,3 +91,40 @@ func TestSecondaryReadyFlusher_PostDiscardNeverProducesFIFOGap(t *testing.T) {
 		t.Fatalf("已丢弃路径全部字节应有序记入诊断缓冲，实际=%q", got)
 	}
 }
+
+// TestControlScanner_ReadyTokenDominatesPrecedingPasswordBanner 验证 readyToken 因果支配律：
+// 同一读片内前置 PAM 横幅包含 "password:" 或自定义正则提示且其后出现 128-bit readyToken（pStart < readyIdx）时，
+// 扫描器必须无条件优先切入就绪直通态，绝不向 promptCh 发送误触发信号。
+func TestControlScanner_ReadyTokenDominatesPrecedingPasswordBanner(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	for _, tc := range []struct {
+		name   string
+		method ports.PrivilegeMethod
+		banner string
+	}{
+		{"SuDefaultPasswordBanner", ports.PrivilegeMethodSu, "PAM notice: your password: expires in 3 days\n"},
+		{"DoasDefaultPasswordBanner", ports.PrivilegeMethodDoas, "MOTD reminder: do not share password: anywhere\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { verifyControlReadyDominatesBanner(t, tc.method, tc.banner) })
+	}
+}
+
+func verifyControlReadyDominatesBanner(t *testing.T, method ports.PrivilegeMethod, banner string) {
+	t.Helper()
+	const readyTok = "[xops-priv-ready-0123456789abcdef]"
+	state := newSharedHandshakeState(method, handshakeTokens{
+		prompt: "[xops-priv-prompt-0123456789abcdef]",
+		ready:  readyTok,
+	}, 0, nil)
+	var dst bytes.Buffer
+	ctrl := newStreamScanner(state, &dst, true)
+	if err := ctrl.feed(context.Background(), []byte(banner+readyTok+"real-stderr-line\n")); err != nil {
+		t.Fatalf("feed: %v", err)
+	}
+	if !state.readyFlag.Load() || len(state.promptCh) != 0 {
+		t.Fatalf("readyToken 必须无条件支配 prompt: ready=%v promptChLen=%d", state.readyFlag.Load(), len(state.promptCh))
+	}
+	if dst.String() != "real-stderr-line\n" || state.diagText() != banner {
+		t.Fatalf("就绪前后分流异常: dst=%q diag=%q", dst.String(), state.diagText())
+	}
+}

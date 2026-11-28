@@ -2,9 +2,6 @@ package dial
 
 import (
 	"context"
-	"crypto/sha1"
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"net"
 	"slices"
@@ -20,6 +17,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/keysigner"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/hostkey"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -71,15 +69,12 @@ func (d *Dialer) buildHostKeyCallback(ctx context.Context, hop plan.HopSpec) ssh
 }
 
 func (d *Dialer) verifyHostKey(ctx context.Context, req ports.HostTrustRequest, tp plan.TransportPolicySpec) (ports.HostTrustCheck, error) {
-	var (
-		chk ports.HostTrustCheck
-		err error
-	)
+	// 实现 policyHostTrustVerifier 的信任库（如 KnownHostsDB）已按 VerifyHostKeyDNS 完成策略级 SSHFP 核验，
+	// 此处直接返回结果，杜绝重复触发第二次 DNS SSHFP 查询。
 	if pv, ok := d.hostTrust.(policyHostTrustVerifier); ok {
-		chk, err = pv.VerifyHostKeyWithPolicy(ctx, req, tp.GlobalKnownHostsFiles(), tp.VerifyHostKeyDNS())
-	} else {
-		chk, err = d.hostTrust.VerifyHostKey(ctx, req)
+		return pv.VerifyHostKeyWithPolicy(ctx, req, tp.GlobalKnownHostsFiles(), tp.VerifyHostKeyDNS())
 	}
+	chk, err := d.hostTrust.VerifyHostKey(ctx, req)
 	if err != nil {
 		return chk, err
 	}
@@ -109,8 +104,8 @@ func (d *Dialer) applyFallbackSSHFP(
 		}
 		return chk, err
 	}
-	matched, conflict := matchDialSSHFPRecords(recs, req.Presented())
-	if conflict {
+	matched, _, mismatch := hostkey.EvaluateSSHFPRecords(req.Presented(), recs)
+	if mismatch {
 		return ports.NewHostTrustCheck(ports.HostTrustCheckSpec{
 			Endpoint:  req.Endpoint(),
 			Presented: req.Presented(),
@@ -127,60 +122,6 @@ func (d *Dialer) applyFallbackSSHFP(
 		})
 	}
 	return chk, nil
-}
-
-func matchDialSSHFPRecords(recs []ports.SSHFPRecord, key ports.PublicKeyInfo) (matched, conflict bool) {
-	var has256, has1 bool
-	for _, r := range recs {
-		if !r.IsValid() || !r.Authenticated() {
-			continue
-		}
-		if r.FingerprintType() == 2 {
-			has256 = true
-		} else if r.FingerprintType() == 1 {
-			has1 = true
-		}
-	}
-	if !has256 && !has1 {
-		return false, false
-	}
-	algoNum, ok := dialSSHFPAlgoNum(key.Algorithm())
-	if !ok {
-		return false, true
-	}
-	blob := key.WireBlob()
-	if has256 {
-		sum := sha256.Sum256(blob)
-		okMatch := hasAuthSSHFPMatch(recs, algoNum, 2, sum[:])
-		return okMatch, !okMatch
-	}
-	sum := sha1.Sum(blob)
-	okMatch := hasAuthSSHFPMatch(recs, algoNum, 1, sum[:])
-	return okMatch, !okMatch
-}
-
-func hasAuthSSHFPMatch(recs []ports.SSHFPRecord, algoNum, fpType uint8, want []byte) bool {
-	for _, r := range recs {
-		if r.IsValid() && r.Authenticated() && r.Algorithm() == algoNum && r.FingerprintType() == fpType && subtle.ConstantTimeCompare(r.Digest(), want) == 1 {
-			return true
-		}
-	}
-	return false
-}
-
-func dialSSHFPAlgoNum(algo string) (uint8, bool) {
-	switch algo {
-	case "ssh-rsa":
-		return 1, true
-	case "ssh-dss":
-		return 2, true
-	case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
-		return 3, true
-	case "ssh-ed25519":
-		return 4, true
-	default:
-		return 0, false
-	}
 }
 
 func (d *Dialer) recordHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo) error {

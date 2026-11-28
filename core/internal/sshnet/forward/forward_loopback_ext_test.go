@@ -71,8 +71,9 @@ func TestForwarder_RealSSHLoopbackIntegration(t *testing.T) {
 	fwd := forward.NewForwarder(forward.Config{})
 
 	// 1. -L 本地 TCP -> 远端 SSH direct-tcpip 回显。
+	defOpts := ports.DefaultForwardBindOptions()
 	lSpec, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:0", "10.9.0.1:8080")
-	lh, err := fwd.StartForward(ctx, conn, lSpec)
+	lh, err := fwd.StartForward(ctx, conn, lSpec, defOpts)
 	if err != nil {
 		t.Fatalf("StartForward(-L): %v", err)
 	}
@@ -86,7 +87,7 @@ func TestForwarder_RealSSHLoopbackIntegration(t *testing.T) {
 
 	// 2. -D 动态 SOCKS5（域名 .invalid 零本机 DNS 泄露）-> 远端 SSH direct-tcpip。
 	dSpec, _ := ports.NewForwardSpec(ports.ForwardDynamic, "127.0.0.1:0", "")
-	dh, err := fwd.StartForward(ctx, conn, dSpec)
+	dh, err := fwd.StartForward(ctx, conn, dSpec, defOpts)
 	if err != nil {
 		t.Fatalf("StartForward(-D): %v", err)
 	}
@@ -162,7 +163,7 @@ func verifyRealSSHReverseForward(
 			return gErr
 		}
 		rSpec, _ := ports.NewForwardSpec(ports.ForwardRemote, "127.0.0.1:0", localTargetLn.Addr().String())
-		rh, sErr := fwd.StartForward(wCtx, conn, rSpec)
+		rh, sErr := fwd.StartForward(wCtx, conn, rSpec, ports.DefaultForwardBindOptions())
 		if sErr != nil {
 			_ = localTargetLn.Close()
 			return sErr

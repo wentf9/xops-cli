@@ -91,8 +91,11 @@ func verifyFishDialectWrapping(t *testing.T, esc *priv.Escalator, wd pathalg.Rem
 		t.Fatalf("Fish sudo 内层 /bin/sh -c 须使用 POSIX 前言，实际: %q", fishSudo)
 	}
 	fishSu := captureRenderedPrivCmd(t, esc, ports.PrivilegeMethodSu, targetUser, fishPlan)
-	if !strings.HasPrefix(fishSu, "/usr/bin/env LC_ALL=C su 'ops' -c 'exec /bin/sh -c \\'") {
-		t.Fatalf("Fish su 外层须按 QuoteFish 包裹 QuotePOSIX 内层: %q", fishSu)
+	if !strings.HasPrefix(fishSu, `/usr/bin/env LC_ALL=C su 'ops' -c 'exec /bin/sh -c \'x=$(LC_ALL=C awk `) {
+		t.Fatalf("Fish su 外层须按 QuoteFish 包裹 hex+awk 不动点引导器: %q", fishSu)
+	}
+	if strings.Contains(fishSu, `a\\b`) {
+		t.Fatalf("Fish su 不得向未知目标壳暴露用户原始命令文本: %q", fishSu)
 	}
 }
 
@@ -124,8 +127,11 @@ func verifyCshDialectWrapping(t *testing.T, esc *priv.Escalator, wd pathalg.Remo
 		t.Fatalf("Csh doas 内层 /bin/sh -c 须使用 POSIX 前言，实际: %q", cshDoas)
 	}
 	cshSu := captureRenderedPrivCmd(t, esc, ports.PrivilegeMethodSu, targetUser, cshPlan)
-	if !strings.HasPrefix(cshSu, "/usr/bin/env LC_ALL=C su 'ops' -c 'exec /bin/sh -c '\\''") {
-		t.Fatalf("Csh su 外层须按 QuoteCsh 包裹 QuotePOSIX 内层: %q", cshSu)
+	if !strings.HasPrefix(cshSu, `/usr/bin/env LC_ALL=C su 'ops' -c 'exec /bin/sh -c '\''x=$(LC_ALL=C awk `) {
+		t.Fatalf("Csh su 外层须按 QuoteCsh 包裹 hex+awk 不动点引导器: %q", cshSu)
+	}
+	if strings.Contains(cshSu, `\!`) || strings.Contains(cshSu, "\\\n") {
+		t.Fatalf("Csh su 引导器与 hex 载荷中绝不可含感叹号或换行: %q", cshSu)
 	}
 }
 

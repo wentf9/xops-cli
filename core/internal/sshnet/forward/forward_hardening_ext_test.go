@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/wentf9/xops-cli/core/internal/sshnet/forward"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -89,9 +91,10 @@ func TestForwarder_StartupCtxDecoupledUpstreamAutoCloseAndNoZombieTUN(t *testing
 	// 1. StartForward 返回后立即取消启动 ctx：长生命周期 Handle 必须保持存活且正常转发数据。
 	tr := newWatchableTransport()
 	fwd := forward.NewForwarder(forward.Config{})
+	defOpts := ports.DefaultForwardBindOptions()
 	startCtx, cancelStart := context.WithTimeout(ctx, 5*time.Second)
 	lSpec, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:0", "10.0.0.2:80")
-	h, err := fwd.StartForward(startCtx, tr, lSpec)
+	h, err := fwd.StartForward(startCtx, tr, lSpec, defOpts)
 	if err != nil {
 		cancelStart()
 		t.Fatalf("StartForward(-L): %v", err)
@@ -122,7 +125,7 @@ func TestForwarder_StartupCtxDecoupledUpstreamAutoCloseAndNoZombieTUN(t *testing
 	}
 
 	// 3. 已断开的 transport 上发起 StartForward 必须立即失败关闭返回 ErrClosed。
-	if _, err := fwd.StartForward(ctx, tr, lSpec); !errors.Is(err, ports.ErrClosed) {
+	if _, err := fwd.StartForward(ctx, tr, lSpec, defOpts); !errors.Is(err, ports.ErrClosed) {
 		t.Fatalf("已断开 transport StartForward = %v, 期望 ErrClosed", err)
 	}
 
@@ -140,7 +143,7 @@ func verifyNoZombieTUNBridge(t *testing.T, ctx context.Context) {
 
 	tunSpec, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 0, 0)
 	fwdSpec, _ := ports.NewForwardTUNSpec(tunSpec)
-	h, err := fwd.StartForward(ctx, tr, fwdSpec)
+	h, err := fwd.StartForward(ctx, tr, fwdSpec, ports.DefaultForwardBindOptions())
 	if err != nil {
 		t.Fatalf("StartForward(TUN): %v", err)
 	}
@@ -163,3 +166,83 @@ type pipeRWC struct {
 func (p *pipeRWC) Read(b []byte) (int, error)  { return p.r.Read(b) }
 func (p *pipeRWC) Write(b []byte) (int, error) { return p.w.Write(b) }
 func (p *pipeRWC) Close() error                { _ = p.r.Close(); return p.w.Close() }
+
+// unauthFirstListener 先连续返回若干次 osfs.ErrUnauthorizedPeer，再恢复透传后续合法连接，
+// 用于验证 acceptIntoNursery 对单连接越权错误实施隔离且绝不杀掉整个转发监听器。
+type unauthFirstListener struct {
+	*pushListener
+	mu          sync.Mutex
+	rejectErrs  []error
+	allRejected chan struct{}
+	rejOnce     sync.Once
+}
+
+func (l *unauthFirstListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if len(l.rejectErrs) > 0 {
+		err := l.rejectErrs[0]
+		l.rejectErrs = l.rejectErrs[1:]
+		done := len(l.rejectErrs) == 0
+		l.mu.Unlock()
+		if done {
+			l.rejOnce.Do(func() { close(l.allRejected) })
+		}
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.pushListener.Accept()
+}
+
+type unauthTransport struct {
+	*memTunnelTransport
+	ln *unauthFirstListener
+}
+
+func (u *unauthTransport) ListenTCP(_ context.Context, _ string) (net.Listener, error) {
+	return u.ln, nil
+}
+
+// TestForwarder_UnauthorizedPeerIsolatedWithoutKillingListener 验证防 1 包本地 DoS：
+// 底层 Accept 返回单连接 osfs.ErrUnauthorizedPeer（含包装错误）后，转发监听器持续存活并正常中继后续合法连接。
+func TestForwarder_UnauthorizedPeerIsolatedWithoutKillingListener(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	pushLn := newPushListener("tcp", ":19100")
+	wrappedLn := &unauthFirstListener{
+		pushListener: pushLn,
+		rejectErrs: []error{
+			osfs.ErrUnauthorizedPeer,
+			errors.Join(osfs.ErrUnauthorizedPeer, errors.New("peer uid mismatch")),
+		},
+		allRejected: make(chan struct{}),
+	}
+	baseTr := newMemTunnelTransport()
+	baseTr.remoteLn = pushLn
+	tr := &unauthTransport{memTunnelTransport: baseTr, ln: wrappedLn}
+	fwd := forward.NewForwarder(forward.Config{
+		LocalDialer: func(_ context.Context, network, addr string) (net.Conn, error) {
+			return newEchoPipeConn(network+":"+addr, "LOCAL:"+addr+"|"), nil
+		},
+	})
+	spec, err := ports.NewForwardSpec(ports.ForwardRemote, ":19100", "127.0.0.1:8080")
+	if err != nil {
+		t.Fatalf("NewForwardSpec: %v", err)
+	}
+	h, err := fwd.StartForward(ctx, tr, spec, ports.DefaultForwardBindOptions())
+	if err != nil {
+		t.Fatalf("StartForward: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	select {
+	case <-wrappedLn.allRejected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 Accept 消费 ErrUnauthorizedPeer 超时")
+	}
+	if !h.IsValid() || h.Err() != nil {
+		t.Fatalf("单连接 ErrUnauthorizedPeer 绝不可终止监听器: valid=%v err=%v", h.IsValid(), h.Err())
+	}
+	if err := exerciseRemoteReverse(baseTr); err != nil {
+		t.Fatalf("经历 ErrUnauthorizedPeer 后后续合法连接中继失败: %v", err)
+	}
+}

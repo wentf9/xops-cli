@@ -330,15 +330,16 @@ func (sc *streamScanner) scanControlPending() error {
 		prevLen := len(sc.pending)
 		sc.pending = sc.feedback.consume(sc.pending)
 		sc.authHeaderConsumed += prevLen - len(sc.pending)
-		readyIdx := bytes.Index(sc.pending, readyBytes)
-		pStart, pEnd, foundPrompt, needMore := sc.matchPendingPrompt()
-		if readyIdx >= 0 && (!foundPrompt || readyIdx < pStart) {
+		// 128-bit 随机 readyToken 仅在认证通过且内层 /bin/sh 启动后发射，因果上严格支配任意前置 MOTD/PAM 文本；
+		// 只要缓冲区已出现 readyToken，必须无条件优先切换就绪直通态，绝不向前置 "password:" 横幅误注口令。
+		if readyIdx := bytes.Index(sc.pending, readyBytes); readyIdx >= 0 {
 			sc.state.recordDiag(sc.pending[:readyIdx])
 			sc.pending = sc.pending[readyIdx+len(readyBytes):]
 			sc.state.markReady()
 			sc.flushPendingToDst()
 			return nil
 		}
+		pStart, pEnd, foundPrompt, needMore := sc.matchPendingPrompt()
 		if foundPrompt {
 			if err := sc.handleMatchedPrompt(pStart, pEnd); err != nil {
 				return err

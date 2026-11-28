@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -408,7 +409,33 @@ func (s *privSSHStub) emitPrompt(ch ssh.Channel, cmd, promptTok string) {
 
 func extractBracketToken(cmd, prefix string) string {
 	re := regexp.MustCompile(regexp.QuoteMeta(prefix) + `[0-9a-f]+\]`)
-	return re.FindString(cmd)
+	if tok := re.FindString(cmd); tok != "" {
+		return tok
+	}
+	if decoded, err := decodeSuHexPayloadFromCmd(cmd); err == nil && decoded != "" {
+		return re.FindString(decoded)
+	}
+	return ""
+}
+
+// decodeSuHexPayloadFromCmd 从 formatSuWrapper 产出的纯 hex 分片引导命令中还原原始 POSIX 提权命令文本，
+// 供回环测试桩在不泄露明文至目标壳的前提下提取随机 readyToken。
+func decodeSuHexPayloadFromCmd(cmd string) (string, error) {
+	const marker = " _ "
+	idx := strings.LastIndex(cmd, marker)
+	if idx < 0 {
+		return "", nil
+	}
+	tail := strings.TrimSuffix(cmd[idx+len(marker):], "'")
+	var raw strings.Builder
+	for _, chunk := range strings.Fields(tail) {
+		b, err := hex.DecodeString(chunk)
+		if err != nil {
+			return "", err
+		}
+		raw.Write(b)
+	}
+	return raw.String(), nil
 }
 
 func writeExitStatus(ch ssh.Channel, code uint32) {

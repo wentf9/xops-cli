@@ -2,6 +2,7 @@ package hostkey_test
 
 import (
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -225,5 +226,75 @@ func TestKnownHostsDB_VerifyHostKeyDNSPolicyModes(t *testing.T) {
 	chkNoBad, err := db.VerifyHostKeyWithPolicy(ctx, req, option.UnsetKnownHostsList(), option.VerifyHostKeyDNSNo)
 	if err != nil || chkNoBad.Status() != ports.HostTrustUnknown {
 		t.Fatalf("VerifyHostKeyDNS=no 应跳过 SSHFP 返回 Unknown，实际 (%v, %v)", chkNoBad.Status(), err)
+	}
+}
+
+// TestEvaluateSSHFPRecords_PerAlgorithmAntiDowngrade 验证单源 EvaluateSSHFPRecords 的按算法粒度 SHA-256 防降级：
+//   - 跨算法共存（Ed25519 SHA-256 + RSA SHA-1）：验证 RSA 公钥绝不被其他算法的 SHA-256 误杀；
+//   - 同算法降级拦截（RSA 冲突 SHA-256 + RSA 匹配 SHA-1）：严格拒绝 SHA-1 降级返回 mismatch=true；
+//   - 未匹配但主机存在任意算法的已认证 SSHFP：严格返回 mismatch=true；
+//   - 仅有未认证记录：返回 (false, false, false)。
+func TestEvaluateSSHFPRecords_PerAlgorithmAntiDowngrade(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	edKey := makeRealBlobKey(t, "ssh-ed25519", []byte("ed25519-host-key-blob"), "")
+	rsaKey := makeRealBlobKey(t, "ssh-rsa", []byte("rsa-host-key-blob"), "")
+	otherRSA := makeRealBlobKey(t, "ssh-rsa", []byte("other-rsa-host-key-blob"), "")
+
+	edSum256 := sha256.Sum256(edKey.WireBlob())
+	rsaSum1 := sha1.Sum(rsaKey.WireBlob())
+	otherRSASum256 := sha256.Sum256(otherRSA.WireBlob())
+
+	edAuth256, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 4, FingerprintType: 2, Digest: edSum256[:], Authenticated: true})
+	rsaAuth1, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 1, FingerprintType: 1, Digest: rsaSum1[:], Authenticated: true})
+	rsaBadAuth256, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 1, FingerprintType: 2, Digest: otherRSASum256[:], Authenticated: true})
+	rsaBadUnauth256, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 1, FingerprintType: 2, Digest: otherRSASum256[:], Authenticated: false})
+	edUnauth256, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{Algorithm: 4, FingerprintType: 2, Digest: edSum256[:], Authenticated: false})
+
+	// 1. 跨算法共存：Ed25519 SHA-256 + RSA SHA-1 -> RSA 匹配成功。
+	matched, dnssec, mismatch := hostkey.EvaluateSSHFPRecords(rsaKey, []ports.SSHFPRecord{edAuth256, rsaAuth1})
+	if !matched || !dnssec || mismatch {
+		t.Fatalf("跨算法 Ed25519 SHA-256 + RSA SHA-1 期望 (true, true, false)，实际 (%v, %v, %v)", matched, dnssec, mismatch)
+	}
+
+	// 2. 同算法降级拦截：RSA 冲突 SHA-256 + RSA 匹配 SHA-1 -> 必须返回 mismatch=true。
+	matched, dnssec, mismatch = hostkey.EvaluateSSHFPRecords(rsaKey, []ports.SSHFPRecord{rsaBadAuth256, rsaAuth1})
+	if matched || !dnssec || !mismatch {
+		t.Fatalf("同算法 RSA SHA-256 冲突不得被 SHA-1 绕过，期望 (false, true, true)，实际 (%v, %v, %v)", matched, dnssec, mismatch)
+	}
+
+	// 3. 仅有 Ed25519 SHA-256 但呈递未知 RSA 公钥 -> 仍须返回 mismatch=true。
+	matched, dnssec, mismatch = hostkey.EvaluateSSHFPRecords(rsaKey, []ports.SSHFPRecord{edAuth256})
+	if matched || !dnssec || !mismatch {
+		t.Fatalf("主机存在任意算法已认证 SSHFP 且当前公钥未匹配时须返回 (false, true, true)，实际 (%v, %v, %v)", matched, dnssec, mismatch)
+	}
+
+	// 4. 未认证 SHA-256 不阻塞同算法已认证 SHA-1 匹配；仅未认证记录返回 (false, false, false)。
+	matched, dnssec, mismatch = hostkey.EvaluateSSHFPRecords(rsaKey, []ports.SSHFPRecord{rsaBadUnauth256, rsaAuth1})
+	if !matched || !dnssec || mismatch {
+		t.Fatalf("未认证 SHA-256 不应阻断已认证 SHA-1 匹配，实际 (%v, %v, %v)", matched, dnssec, mismatch)
+	}
+	matched, dnssec, mismatch = hostkey.EvaluateSSHFPRecords(edKey, []ports.SSHFPRecord{edUnauth256})
+	if matched || dnssec || mismatch {
+		t.Fatalf("仅未认证记录须返回 (false, false, false)，实际 (%v, %v, %v)", matched, dnssec, mismatch)
+	}
+
+	// 5. 端到端 KnownHostsDB.VerifyHostKeyWithPolicy 验证跨算法放行与同算法降级拦截。
+	sshfp := sim.NewSimSSHFPLookup()
+	db, _ := newTestDB(t, func(cfg *hostkey.Config) { cfg.SSHFPLookup = sshfp })
+	ep := tck.MustEndpoint(t, "multi-algo.example.test", 22)
+	reqRSA, _ := ports.NewHostTrustRequest(ports.HostTrustRequestSpec{
+		Endpoint: ep, Presented: rsaKey, Mode: option.StrictHostKeyCheckingYes,
+	})
+	sshfp.SetRecords(ep.Host(), edAuth256, rsaAuth1)
+	chkOK, err := db.VerifyHostKeyWithPolicy(ctx, reqRSA, option.UnsetKnownHostsList(), option.VerifyHostKeyDNSYes)
+	if err != nil || chkOK.Status() != ports.HostTrustTrusted {
+		t.Fatalf("KnownHostsDB 跨算法 Ed25519 SHA-256 + RSA SHA-1 应返回 Trusted，实际 (%v, %v)", chkOK.Status(), err)
+	}
+	sshfp.SetRecords(ep.Host(), rsaBadAuth256, rsaAuth1)
+	chkDowngrade, err := db.VerifyHostKeyWithPolicy(ctx, reqRSA, option.UnsetKnownHostsList(), option.VerifyHostKeyDNSYes)
+	if err != nil || chkDowngrade.Status() != ports.HostTrustMismatch {
+		t.Fatalf("KnownHostsDB 同算法 RSA SHA-256 + RSA SHA-1 降级须返回 Mismatch，实际 (%v, %v)", chkDowngrade.Status(), err)
 	}
 }

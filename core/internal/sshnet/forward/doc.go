@@ -3,10 +3,11 @@
 //
 // 核心安全、并发与边界不变量：
 //   - 全包 0 裸 go 语句，全部监听循环、连接中继与 TUN 桥接均受 core/conc.Nursery 监督，关闭零协程泄漏；
-//   - 本地 AF_UNIX StreamLocal 监听严格委托 core/osfs.WithSocketSlot，默认本机 Unix 目标拨号委托
-//     core/osfs.DialUnixVerified（含目录锁、对端用户凭证核验与 INV-A3 退出释放顺序）；
+//   - 本地 AF_UNIX StreamLocal 监听严格委托 core/osfs.WithSocketSlot，按有效掩码选择 osfs.SocketPeerPolicy
+//     （默认 0177->0600 守 SocketPeerOwnerOnly，显式放宽非属主位切 SocketPeerFilesystemPerm），并在 Accept 循环
+//     对单连接 osfs.ErrUnauthorizedPeer 实施故障隔离，杜绝单包本地 DoS 杀掉监听器；
 //   - 默认遵循 OpenSSH GatewayPorts=no 失败关闭策略，绑定前后双阶段核验仅允许回环地址，
-//     拒绝本地非回环或通配地址（0.0.0.0 / :: / *）绑定，仅在显式配置 AllowGatewayPorts=true 时放行；
+//     单次绑定策略经强类型 ports.ForwardBindOptions 传入（零值 fail-closed 拒绝），-R 通配 "*:port" 规范化为 ":port"；
 //   - StartForward 的 ctx 仅约束同步建链/绑定阶段，返回后的长生命周期 Handle 独立运行并在上游传输
 //     WaitDone 断开时自动收敛关闭；
 //   - 纯 Go RFC 1928 SOCKS5 服务端（-D）仅允许 CONNECT（拒绝 BIND 与 UDP ASSOCIATE 防旁路泄露），

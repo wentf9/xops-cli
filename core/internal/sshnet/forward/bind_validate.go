@@ -16,37 +16,38 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// StartOptions 允许在单次转发启动时按需覆盖 Forwarder 级默认 OpenSSH 转发策略（零值/None 表示继承默认配置）。
-type StartOptions struct {
-	GatewayPorts          option.GatewayPortsMode
-	StreamLocalBindUnlink algebraic.Option[bool]
-	StreamLocalBindMask   algebraic.Option[option.StreamLocalBindMask]
-}
+const defaultStreamLocalFilePerm fs.FileMode = 0o600 // 等价 OpenSSH 默认 StreamLocalBindMask 0177
 
 type effectiveForwardOptions struct {
 	gatewayPorts          option.GatewayPortsMode
 	streamLocalBindUnlink bool
 	streamLocalFilePerm   fs.FileMode
+	streamLocalPeerPolicy osfs.SocketPeerPolicy
 }
 
-func (f *Forwarder) resolveEffectiveOptions(opts StartOptions) (effectiveForwardOptions, error) {
+// resolveEffectiveOptions 按「单次 ports.ForwardBindOptions 优先、Forwarder 构造默认配置兜底」求得有效绑定策略，
+// 零值与非法入参一律失败关闭，且仅当 Unix 掩码显式放宽非属主权限位（filePerm & 0o077 != 0）时启用 SocketPeerFilesystemPerm。
+func (f *Forwarder) resolveEffectiveOptions(opts ports.ForwardBindOptions) (effectiveForwardOptions, error) {
+	if !opts.IsValid() {
+		return effectiveForwardOptions{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "forward_bind_options"))
+	}
 	gw := f.gatewayPorts
-	if opts.GatewayPorts != option.GatewayPortsUnset {
-		gw = opts.GatewayPorts
+	if opts.GatewayPorts().IsSet() {
+		gw = opts.GatewayPorts()
 	}
 	if !gw.IsSet() {
 		return effectiveForwardOptions{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
 			domi18n.Str("field", "gateway_ports"), domi18n.Str("value", gw.String()))
 	}
 	unlink := f.streamLocalBindUnlink
-	if override, ok := opts.StreamLocalBindUnlink.Get(); ok {
+	if override, ok := opts.StreamLocalBindUnlink().Get(); ok {
 		unlink = override
 	}
 	maskOpt := f.streamLocalBindMask
-	if opts.StreamLocalBindMask.IsSome() {
-		maskOpt = opts.StreamLocalBindMask
+	if opts.StreamLocalBindMask().IsSome() {
+		maskOpt = opts.StreamLocalBindMask()
 	}
-	filePerm, err := resolveStreamLocalPerm(maskOpt)
+	filePerm, peerPolicy, err := resolveStreamLocalBindPolicy(maskOpt)
 	if err != nil {
 		return effectiveForwardOptions{}, err
 	}
@@ -54,24 +55,30 @@ func (f *Forwarder) resolveEffectiveOptions(opts StartOptions) (effectiveForward
 		gatewayPorts:          gw,
 		streamLocalBindUnlink: unlink,
 		streamLocalFilePerm:   filePerm,
+		streamLocalPeerPolicy: peerPolicy,
 	}, nil
 }
 
-// resolveStreamLocalPerm 将 OpenSSH StreamLocalBindMask 八进制掩码（0000..0777）转换为受控 Unix 文件权限 0o777 &^ mask；
-// 严禁修改进程全局 umask；若显式掩码导致权限位为 0o000 则严格失败关闭，防止静默放宽回 0o600。
-func resolveStreamLocalPerm(maskOpt algebraic.Option[option.StreamLocalBindMask]) (fs.FileMode, error) {
+// resolveStreamLocalBindPolicy 将 OpenSSH StreamLocalBindMask 八进制掩码（0000..0777）转换为受控 Unix 文件权限
+// (^mask & 0o777) 与正交对端策略：未设掩码默认 0o600 + SocketPeerOwnerOnly；显式掩码产出 0o000 时严格失败关闭；
+// 仅当 filePerm & 0o077 != 0 时授权 osfs.SocketPeerFilesystemPerm，其余情况恒守 SocketPeerOwnerOnly 纵深防御。
+func resolveStreamLocalBindPolicy(maskOpt algebraic.Option[option.StreamLocalBindMask]) (fs.FileMode, osfs.SocketPeerPolicy, error) {
 	mask, hasMask := maskOpt.Get()
 	if !hasMask {
-		return 0, nil
+		return defaultStreamLocalFilePerm, osfs.SocketPeerOwnerOnly, nil
 	}
 	if !mask.IsValid() {
-		return 0, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "stream_local_bind_mask"))
+		return 0, osfs.SocketPeerPolicyUnset, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "stream_local_bind_mask"))
 	}
-	perm := fs.FileMode(0o777 &^ mask.Value())
+	perm := fs.FileMode((^mask.Value()) & 0o777)
 	if perm == 0 {
-		return 0, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPermInvalid, domi18n.Str("perm", "0000"))
+		return 0, osfs.SocketPeerPolicyUnset, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPermInvalid, domi18n.Str("perm", "0000"))
 	}
-	return perm, nil
+	peerPolicy := osfs.SocketPeerOwnerOnly
+	if perm&0o077 != 0 {
+		peerPolicy = osfs.SocketPeerFilesystemPerm
+	}
+	return perm, peerPolicy, nil
 }
 
 // validateLocalTCPBindWithMode 按 OpenSSH GatewayPorts（no / yes / clientspecified）校验并规范化本地 TCP 绑定地址：
@@ -123,20 +130,25 @@ func verifyBoundLoopback(ln net.Listener) error {
 	return nil
 }
 
-func validateRemoteTCPBind(raw string) error {
+// validateRemoteTCPBind 校验远端反向转发（-R）TCP 绑定地址，并将通配主机 "*" 规范化为空主机 ":port"，
+// 匹配 RFC 4254 tcpip-forward 线缆语义并避免 x/crypto/ssh Client.Listen("tcp", "*:port") 触发 DNS lookup "*" 失败。
+func validateRemoteTCPBind(raw string) (string, error) {
 	host, portStr, err := net.SplitHostPort(raw)
 	if err != nil {
-		return domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardBindAddrInvalid, domi18n.BoundStr("addr", raw))
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardBindAddrInvalid, domi18n.BoundStr("addr", raw))
 	}
 	if _, err := parseTCPBindPort(portStr); err != nil {
-		return domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardBindPortInvalid, domi18n.BoundStr("port", portStr))
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardBindPortInvalid, domi18n.BoundStr("port", portStr))
 	}
-	if host != "" && host != "*" {
+	if host == "*" {
+		host = ""
+	}
+	if host != "" {
 		if _, pErr := netaddr.ParseCanonicalHost(host); pErr != nil {
-			return domi18n.WrapS(ports.ErrInvalidArgument, pErr, domi18n.KeyForwardBindAddrInvalid, domi18n.BoundStr("addr", host))
+			return "", domi18n.WrapS(ports.ErrInvalidArgument, pErr, domi18n.KeyForwardBindAddrInvalid, domi18n.BoundStr("addr", host))
 		}
 	}
-	return nil
+	return net.JoinHostPort(host, portStr), nil
 }
 
 func parseTCPBindPort(raw string) (uint16, error) {

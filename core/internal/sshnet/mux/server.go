@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/mux/muxstream"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -183,6 +185,10 @@ func (st *muxServerState) acceptLoop(
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			// 单条越权对端连接已由底层 SocketSlot 关闭，仅隔离丢弃并继续监听，杜绝 1 包本地 DoS 杀掉 ControlMaster。
+			if errors.Is(err, osfs.ErrUnauthorizedPeer) && ctx.Err() == nil {
+				continue
+			}
 			if ctx.Err() != nil || muxstream.IsBenignIOErr(err) {
 				return nil
 			}
@@ -323,7 +329,7 @@ func (st *muxServerState) handleOpenFwd(ctx context.Context, conn net.Conn, body
 		_ = muxstream.WriteStatusReply(conn, muxstream.SFailure, reqID, "forward already exists")
 		return
 	}
-	handle, fErr := st.forwarder.StartForward(ctx, st.upstream, spec)
+	handle, fErr := st.forwarder.StartForward(ctx, st.upstream, spec, ports.DefaultForwardBindOptions())
 	if fErr != nil {
 		_ = muxstream.WriteStatusReply(conn, muxstream.SFailure, reqID, fErr.Error())
 		return

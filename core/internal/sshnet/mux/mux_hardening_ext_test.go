@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/sim"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/forward"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/mux"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/mux/muxstream"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/core/ports/tck"
 )
@@ -291,4 +294,105 @@ func waitSignalOrCancel(ctx context.Context, ch <-chan struct{}) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+type unauthInjectingMuxListener struct {
+	net.Listener
+	mu          sync.Mutex
+	rejectErrs  []error
+	allRejected chan struct{}
+	rejOnce     sync.Once
+}
+
+func newUnauthInjectingMuxListener(base net.Listener, rejectErrs ...error) *unauthInjectingMuxListener {
+	return &unauthInjectingMuxListener{
+		Listener:    base,
+		rejectErrs:  rejectErrs,
+		allRejected: make(chan struct{}),
+	}
+}
+
+func (l *unauthInjectingMuxListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if len(l.rejectErrs) > 0 {
+		err := l.rejectErrs[0]
+		l.rejectErrs = l.rejectErrs[1:]
+		done := len(l.rejectErrs) == 0
+		l.mu.Unlock()
+		if done {
+			l.rejOnce.Do(func() { close(l.allRejected) })
+		}
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+// TestMuxSocket_UnauthorizedPeerIsolatedWithoutKillingMaster 验证防 1 包本地 DoS：
+// ControlMaster 监听器的 Accept 返回 osfs.ErrUnauthorizedPeer（含包装错误）时仅隔离丢弃该单连接，
+// 主进程持续存活并正常服务后续合法客户端的 PROTOCOL.mux v4 探活与优雅退出请求。
+func TestMuxSocket_UnauthorizedPeerIsolatedWithoutKillingMaster(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	m := mux.NewMuxSocket(mux.Config{})
+
+	simDialer := sim.NewSimDialer(nil, nil)
+	singlePlan, _ := tck.MustHopAndPlan(t)
+	hop0, _ := singlePlan.HopAt(0)
+	dig0, _ := singlePlan.HopDigestAt(0)
+	up, err := simDialer.DialHop(ctx, hop0, dig0, nil)
+	if err != nil {
+		t.Fatalf("DialHop: %v", err)
+	}
+	defer func() { _ = up.Close() }()
+
+	var lc net.ListenConfig
+	rawLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen loopback: %v", err)
+	}
+	defer func() { _ = rawLn.Close() }()
+	ln := newUnauthInjectingMuxListener(
+		rawLn,
+		osfs.ErrUnauthorizedPeer,
+		errors.Join(osfs.ErrUnauthorizedPeer, errors.New("foreign uid")),
+	)
+	err = conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error { return m.Serve(c, ln, up, nil) }); gErr != nil {
+			return gErr
+		}
+		return n.Go(func(c context.Context) error { return runValidClientAfterUnauthRejections(c, ln) })
+	})
+	if err != nil {
+		t.Fatalf("Mux ErrUnauthorizedPeer 隔离回归验证失败: %v", err)
+	}
+}
+
+func runValidClientAfterUnauthRejections(ctx context.Context, ln *unauthInjectingMuxListener) error {
+	if err := waitSignalOrCancel(ctx, ln.allRejected); err != nil {
+		return err
+	}
+	cliConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = cliConn.Close() }()
+	if _, err := muxstream.ExchangeClientHello(cliConn); err != nil {
+		return err
+	}
+	if _, err := muxstream.SendAliveCheck(cliConn, 1); err != nil {
+		return err
+	}
+	if err := muxstream.WritePacket(cliConn, muxstream.CTerminate, muxstream.AppendU32(nil, 2)); err != nil {
+		return err
+	}
+	respType, _, err := muxstream.ReadPacket(cliConn)
+	if err != nil {
+		return err
+	}
+	if respType != muxstream.SOK {
+		return errors.New("CTerminate 期望返回 SOK")
+	}
+	return nil
 }

@@ -379,7 +379,7 @@ func TestDial_GlobalKnownHostsHashAndVerifyHostKeyDNS(t *testing.T) {
 		t.Fatalf("hash_known_hosts=true 应写入 |1| 哈希且不含明文主机名，实际: %q", string(khBytes))
 	}
 
-	// 3. VerifyHostKeyDNS（no / ask / yes）配合 Dialer.Config.SSHFPLookup 兜底联动。
+	// 3. VerifyHostKeyDNS（no / ask / yes）配合非 policyHostTrustVerifier 信任库与 Dialer.Config.SSHFPLookup 兜底联动。
 	sshfp := sim.NewSimSSHFPLookup()
 	epDNS := tck.MustEndpoint(t, "dns-dial.example.test", 22)
 	sum256 := sha256.Sum256(srvPub.WireBlob())
@@ -387,7 +387,7 @@ func TestDial_GlobalKnownHostsHashAndVerifyHostKeyDNS(t *testing.T) {
 	sshfp.SetRecords(epDNS.Host(), goodRec)
 	inter := &countingInteraction{canInteract: true, confirmOK: true}
 	dDNS, _ := dial.NewDialer(dial.Config{
-		HostTrust:   db,
+		HostTrust:   sim.NewSimHostTrust(),
 		SSHFPLookup: sshfp,
 		Agent:       &testSignerPort{signer: key, pub: pub},
 		Interaction: inter,

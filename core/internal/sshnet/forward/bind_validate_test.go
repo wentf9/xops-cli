@@ -1,0 +1,146 @@
+package forward
+
+import (
+	"errors"
+	"io/fs"
+	"testing"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/osfs"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+// TestResolveEffectiveOptions_PeerPolicyAndFallback 白盒验证 StreamLocal 掩码到 SocketPeerPolicy 的精确映射，
+// 以及单次 ForwardBindOptions 优先于 Forwarder 构造默认配置（零值最严）的合并语义。
+func TestResolveEffectiveOptions_PeerPolicyAndFallback(t *testing.T) {
+	mask0177, _ := option.NewStreamLocalBindMask(0o177)
+	mask0077, _ := option.NewStreamLocalBindMask(0o077)
+	mask0117, _ := option.NewStreamLocalBindMask(0o117)
+	mask0000, _ := option.NewStreamLocalBindMask(0o000)
+	mask0777, _ := option.NewStreamLocalBindMask(0o777)
+
+	fwdDefault := NewForwarder(Config{})
+
+	// 零值 ForwardBindOptions 必须 fail-closed 返回 ErrInvalidArgument。
+	var zeroOpts ports.ForwardBindOptions
+	if _, err := fwdDefault.resolveEffectiveOptions(zeroOpts); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 ForwardBindOptions 须返回 ErrInvalidArgument，实际 %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		fwd        *Forwarder
+		optsSpec   ports.ForwardBindOptionsSpec
+		wantGW     option.GatewayPortsMode
+		wantUnlink bool
+		wantPerm   fs.FileMode
+		wantPolicy osfs.SocketPeerPolicy
+	}{
+		{
+			name:       "DefaultStrictOwnerOnly0600",
+			fwd:        fwdDefault,
+			optsSpec:   ports.ForwardBindOptionsSpec{},
+			wantGW:     option.GatewayPortsNo,
+			wantUnlink: false,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+		{
+			name:       "Explicit0177KeepsOwnerOnly",
+			fwd:        fwdDefault,
+			optsSpec:   ports.ForwardBindOptionsSpec{StreamLocalBindMask: algebraic.Some(mask0177)},
+			wantGW:     option.GatewayPortsNo,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+		{
+			name:       "OwnerOnly0077KeepsOwnerOnly",
+			fwd:        fwdDefault,
+			optsSpec:   ports.ForwardBindOptionsSpec{StreamLocalBindMask: algebraic.Some(mask0077)},
+			wantGW:     option.GatewayPortsNo,
+			wantPerm:   0o700,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+		{
+			name: "Mask0117SwitchesToFilesystemPerm",
+			fwd:  fwdDefault,
+			optsSpec: ports.ForwardBindOptionsSpec{
+				GatewayPorts:          option.GatewayPortsClientSpecified,
+				StreamLocalBindUnlink: algebraic.Some(true),
+				StreamLocalBindMask:   algebraic.Some(mask0117),
+			},
+			wantGW:     option.GatewayPortsClientSpecified,
+			wantUnlink: true,
+			wantPerm:   0o660,
+			wantPolicy: osfs.SocketPeerFilesystemPerm,
+		},
+		{
+			name:       "Mask0000SwitchesToFilesystemPerm",
+			fwd:        fwdDefault,
+			optsSpec:   ports.ForwardBindOptionsSpec{StreamLocalBindMask: algebraic.Some(mask0000)},
+			wantGW:     option.GatewayPortsNo,
+			wantPerm:   0o777,
+			wantPolicy: osfs.SocketPeerFilesystemPerm,
+		},
+		{
+			name: "ConfigFallbackWhenOptNone",
+			fwd: NewForwarder(Config{
+				StreamLocalBindUnlink: true,
+				StreamLocalBindMask:   algebraic.Some(mask0117),
+			}),
+			optsSpec:   ports.ForwardBindOptionsSpec{},
+			wantGW:     option.GatewayPortsNo,
+			wantUnlink: true,
+			wantPerm:   0o660,
+			wantPolicy: osfs.SocketPeerFilesystemPerm,
+		},
+		{
+			name: "OptsOverridesConfigFallback",
+			fwd: NewForwarder(Config{
+				StreamLocalBindUnlink: true,
+				StreamLocalBindMask:   algebraic.Some(mask0117),
+			}),
+			optsSpec: ports.ForwardBindOptionsSpec{
+				GatewayPorts:          option.GatewayPortsYes,
+				StreamLocalBindUnlink: algebraic.Some(false),
+				StreamLocalBindMask:   algebraic.Some(mask0177),
+			},
+			wantGW:     option.GatewayPortsYes,
+			wantUnlink: false,
+			wantPerm:   0o600,
+			wantPolicy: osfs.SocketPeerOwnerOnly,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := ports.NewForwardBindOptions(tc.optsSpec)
+			if err != nil {
+				t.Fatalf("NewForwardBindOptions: %v", err)
+			}
+			eff, err := tc.fwd.resolveEffectiveOptions(opts)
+			if err != nil {
+				t.Fatalf("resolveEffectiveOptions: %v", err)
+			}
+			if eff.gatewayPorts != tc.wantGW || eff.streamLocalBindUnlink != tc.wantUnlink ||
+				eff.streamLocalFilePerm != tc.wantPerm || eff.streamLocalPeerPolicy != tc.wantPolicy {
+				t.Fatalf("结果不匹配: got=%+v want=(gw=%v unlink=%v perm=%04o policy=%v)",
+					eff, tc.wantGW, tc.wantUnlink, tc.wantPerm, tc.wantPolicy)
+			}
+		})
+	}
+
+	// Config 含非法 0777 掩码须在求解阶段 fail-closed。
+	fwd0777 := NewForwarder(Config{StreamLocalBindMask: algebraic.Some(mask0777)})
+	if _, err := fwd0777.resolveEffectiveOptions(ports.DefaultForwardBindOptions()); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("Config 0777 掩码须返回 ErrInvalidArgument，实际 %v", err)
+	}
+}
+
+func TestValidateRemoteTCPBind_NormalizesWildcard(t *testing.T) {
+	got, err := validateRemoteTCPBind("*:9090")
+	if err != nil || got != ":9090" {
+		t.Fatalf("validateRemoteTCPBind(*:9090) = (%q, %v), want (\":9090\", nil)", got, err)
+	}
+}
