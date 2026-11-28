@@ -8,6 +8,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
 // RemoteFileType 标识远端 SFTP 文件系统对象类型；零值 RemoteFileTypeInvalid 严格失败关闭。
@@ -37,16 +38,16 @@ type RemoteFileAnchor struct {
 // NewRemoteFileAnchor 校验文件类型与可选 (dev, ino) 并构造不可变 RemoteFileAnchor。
 func NewRemoteFileAnchor(fileType RemoteFileType, hasDevIno bool, dev, ino uint64) (RemoteFileAnchor, error) {
 	if !fileType.IsValid() || (!hasDevIno && (dev != 0 || ino != 0)) {
-		return RemoteFileAnchor{}, fieldErr(ErrInvalidArgument, "remote_file_anchor")
+		return RemoteFileAnchor{}, pc.FieldErr(ErrInvalidArgument, "remote_file_anchor")
 	}
 	return RemoteFileAnchor{fileType: fileType, hasDevIno: hasDevIno, dev: dev, ino: ino, valid: true}, nil
 }
 func (a RemoteFileAnchor) IsValid() bool            { return a.valid && a.fileType.IsValid() }
 func (a RemoteFileAnchor) IsZero() bool             { return !a.IsValid() }
-func (a RemoteFileAnchor) FileType() RemoteFileType { return orZero(a.IsValid(), a.fileType) }
+func (a RemoteFileAnchor) FileType() RemoteFileType { return pc.OrZero(a.IsValid(), a.fileType) }
 func (a RemoteFileAnchor) HasDevIno() bool          { return a.IsValid() && a.hasDevIno }
-func (a RemoteFileAnchor) Dev() uint64              { return orZero(a.HasDevIno(), a.dev) }
-func (a RemoteFileAnchor) Ino() uint64              { return orZero(a.HasDevIno(), a.ino) }
+func (a RemoteFileAnchor) Dev() uint64              { return pc.OrZero(a.HasDevIno(), a.dev) }
+func (a RemoteFileAnchor) Ino() uint64              { return pc.OrZero(a.HasDevIno(), a.ino) }
 func (a RemoteFileAnchor) Matches(o RemoteFileAnchor) bool {
 	return a.IsValid() && o.IsValid() && a.fileType == o.fileType && (!a.hasDevIno || (o.hasDevIno && a.dev == o.dev && a.ino == o.ino))
 }
@@ -74,21 +75,18 @@ type RemoteFileStat struct {
 
 // NewRemoteFileStat 校验远端路径、非负大小、时间戳与锚点并构造不可变 RemoteFileStat。
 func NewRemoteFileStat(spec RemoteFileStatSpec) (RemoteFileStat, error) {
-	if !spec.Path.IsValid() || !spec.Anchor.IsValid() || spec.Size < 0 {
-		return RemoteFileStat{}, fieldErr(ErrInvalidArgument, "remote_file_stat")
-	}
-	modUTC, err := normalizeOptionalModTime(spec.ModTime)
+	modUTC, err := pc.ValidateRemoteStatBase(spec.Path.IsValid(), spec.Anchor.IsValid(), spec.Size, spec.ModTime, "remote_file_stat", ErrInvalidArgument)
 	spec.ModTime = modUTC
-	return pickIf(err == nil, RemoteFileStat{s: spec, valid: true}, RemoteFileStat{}), err
+	return pc.PickIf(err == nil, RemoteFileStat{s: spec, valid: true}, RemoteFileStat{}), err
 }
 func (s RemoteFileStat) IsValid() bool {
 	return s.valid && s.s.Path.IsValid() && s.s.Size >= 0 && s.s.Anchor.IsValid()
 }
 func (s RemoteFileStat) IsZero() bool             { return !s.IsValid() }
 func (s RemoteFileStat) Path() pathalg.RemotePath { return s.s.Path }
-func (s RemoteFileStat) Size() int64              { return orZero(s.IsValid(), s.s.Size) }
-func (s RemoteFileStat) Mode() fs.FileMode        { return orZero(s.IsValid(), s.s.Mode) }
-func (s RemoteFileStat) Perm() fs.FileMode        { return orZero(s.IsValid(), s.s.Mode.Perm()) }
+func (s RemoteFileStat) Size() int64              { return pc.OrZero(s.IsValid(), s.s.Size) }
+func (s RemoteFileStat) Mode() fs.FileMode        { return pc.OrZero(s.IsValid(), s.s.Mode) }
+func (s RemoteFileStat) Perm() fs.FileMode        { return pc.OrZero(s.IsValid(), s.s.Mode.Perm()) }
 func (s RemoteFileStat) ModTime() time.Time       { return s.s.ModTime }
 func (s RemoteFileStat) Anchor() RemoteFileAnchor { return s.s.Anchor }
 func (s RemoteFileStat) FileType() RemoteFileType { return s.s.Anchor.FileType() }
@@ -119,22 +117,19 @@ type RemoteDirEntry struct {
 
 // NewRemoteDirEntry 校验远端目录项名、文件类型、非负大小与时间戳并构造不可变 RemoteDirEntry。
 func NewRemoteDirEntry(spec RemoteDirEntrySpec) (RemoteDirEntry, error) {
-	if !spec.Name.IsValid() || !spec.FileType.IsValid() || spec.Size < 0 {
-		return RemoteDirEntry{}, fieldErr(ErrInvalidArgument, "remote_dir_entry")
-	}
-	modUTC, err := normalizeOptionalModTime(spec.ModTime)
+	modUTC, err := pc.ValidateRemoteStatBase(spec.Name.IsValid(), spec.FileType.IsValid(), spec.Size, spec.ModTime, "remote_dir_entry", ErrInvalidArgument)
 	spec.ModTime = modUTC
-	return pickIf(err == nil, RemoteDirEntry{s: spec, valid: true}, RemoteDirEntry{}), err
+	return pc.PickIf(err == nil, RemoteDirEntry{s: spec, valid: true}, RemoteDirEntry{}), err
 }
 func (e RemoteDirEntry) IsValid() bool {
 	return e.valid && e.s.Name.IsValid() && e.s.FileType.IsValid() && e.s.Size >= 0
 }
 func (e RemoteDirEntry) IsZero() bool             { return !e.IsValid() }
 func (e RemoteDirEntry) Name() pathalg.RemoteName { return e.s.Name }
-func (e RemoteDirEntry) FileType() RemoteFileType { return orZero(e.IsValid(), e.s.FileType) }
-func (e RemoteDirEntry) Size() int64              { return orZero(e.IsValid(), e.s.Size) }
-func (e RemoteDirEntry) Mode() fs.FileMode        { return orZero(e.IsValid(), e.s.Mode) }
-func (e RemoteDirEntry) Perm() fs.FileMode        { return orZero(e.IsValid(), e.s.Mode.Perm()) }
+func (e RemoteDirEntry) FileType() RemoteFileType { return pc.OrZero(e.IsValid(), e.s.FileType) }
+func (e RemoteDirEntry) Size() int64              { return pc.OrZero(e.IsValid(), e.s.Size) }
+func (e RemoteDirEntry) Mode() fs.FileMode        { return pc.OrZero(e.IsValid(), e.s.Mode) }
+func (e RemoteDirEntry) Perm() fs.FileMode        { return pc.OrZero(e.IsValid(), e.s.Mode.Perm()) }
 func (e RemoteDirEntry) ModTime() time.Time       { return e.s.ModTime }
 func (e RemoteDirEntry) Equal(o RemoteDirEntry) bool {
 	return e.IsValid() && o.IsValid() && e.s.Name.Equal(o.s.Name) && e.s.FileType == o.s.FileType && e.s.Size == o.s.Size && e.s.Mode == o.s.Mode && e.s.ModTime.Equal(o.s.ModTime)
@@ -157,15 +152,10 @@ type RemoteWriteSpec struct {
 	valid bool
 }
 
-func validRemotePrecond(noClobber bool, anc algebraic.Option[RemoteFileAnchor]) bool {
-	a, ok := anc.Get()
-	return !ok || (a.IsValid() && !noClobber)
-}
-
 // NewRemoteWriteSpec 校验标准权限位（0o001..0o777）与可选 FSTAT 锚点并构造不可变 RemoteWriteSpec。
 func NewRemoteWriteSpec(in RemoteWriteSpecInput) (RemoteWriteSpec, error) {
-	if in.Perm == 0 || in.Perm != in.Perm.Perm() || !validRemotePrecond(in.NoClobber, in.ExpectedAnchor) {
-		return RemoteWriteSpec{}, fieldErr(ErrInvalidArgument, "remote_write_spec")
+	if in.Perm == 0 || in.Perm != in.Perm.Perm() || !pc.ValidateRemotePrecond(in.NoClobber, in.ExpectedAnchor) {
+		return RemoteWriteSpec{}, pc.FieldErr(ErrInvalidArgument, "remote_write_spec")
 	}
 	return RemoteWriteSpec{in: in, valid: true}, nil
 }
@@ -173,14 +163,14 @@ func (s RemoteWriteSpec) IsValid() bool {
 	return s.valid && s.in.Perm != 0 && s.in.Perm == s.in.Perm.Perm()
 }
 func (s RemoteWriteSpec) IsZero() bool       { return !s.IsValid() }
-func (s RemoteWriteSpec) Perm() fs.FileMode  { return orZero(s.IsValid(), s.in.Perm) }
+func (s RemoteWriteSpec) Perm() fs.FileMode  { return pc.OrZero(s.IsValid(), s.in.Perm) }
 func (s RemoteWriteSpec) NoClobber() bool    { return s.IsValid() && s.in.NoClobber }
 func (s RemoteWriteSpec) AtomicRename() bool { return s.IsValid() && s.in.AtomicRename }
 func (s RemoteWriteSpec) ExpectedAnchor() algebraic.Option[RemoteFileAnchor] {
 	return s.in.ExpectedAnchor
 }
 func (s RemoteWriteSpec) Equal(o RemoteWriteSpec) bool {
-	return s.IsValid() && o.IsValid() && s.in.Perm == o.in.Perm && s.in.NoClobber == o.in.NoClobber && s.in.AtomicRename == o.in.AtomicRename && optEqualFunc(s.in.ExpectedAnchor, o.in.ExpectedAnchor, RemoteFileAnchor.Equal)
+	return s.IsValid() && o.IsValid() && s.in.Perm == o.in.Perm && s.in.NoClobber == o.in.NoClobber && s.in.AtomicRename == o.in.AtomicRename && pc.OptEqualFunc(s.in.ExpectedAnchor, o.in.ExpectedAnchor, RemoteFileAnchor.Equal)
 }
 
 // RemoteRenameSpecInput 是构造不可变 RemoteRenameSpec 的显式入参规格。
@@ -200,13 +190,13 @@ type RemoteRenameSpec struct {
 
 // NewRemoteRenameSpec 校验互斥的 NoClobber 与可选 FSTAT ExpectedAnchor 并构造不可变 RemoteRenameSpec。
 func NewRemoteRenameSpec(in RemoteRenameSpecInput) (RemoteRenameSpec, error) {
-	if !validRemotePrecond(in.NoClobber, in.ExpectedAnchor) {
-		return RemoteRenameSpec{}, fieldErr(ErrInvalidArgument, "remote_rename_spec")
+	if !pc.ValidateRemotePrecond(in.NoClobber, in.ExpectedAnchor) {
+		return RemoteRenameSpec{}, pc.FieldErr(ErrInvalidArgument, "remote_rename_spec")
 	}
 	return RemoteRenameSpec{in: in, valid: true}, nil
 }
 func (s RemoteRenameSpec) IsValid() bool {
-	return s.valid && validRemotePrecond(s.in.NoClobber, s.in.ExpectedAnchor)
+	return s.valid && pc.ValidateRemotePrecond(s.in.NoClobber, s.in.ExpectedAnchor)
 }
 func (s RemoteRenameSpec) IsZero() bool    { return !s.IsValid() }
 func (s RemoteRenameSpec) NoClobber() bool { return s.IsValid() && s.in.NoClobber }
@@ -214,7 +204,7 @@ func (s RemoteRenameSpec) ExpectedAnchor() algebraic.Option[RemoteFileAnchor] {
 	return s.in.ExpectedAnchor
 }
 func (s RemoteRenameSpec) Equal(o RemoteRenameSpec) bool {
-	return s.IsValid() && o.IsValid() && s.in.NoClobber == o.in.NoClobber && optEqualFunc(s.in.ExpectedAnchor, o.in.ExpectedAnchor, RemoteFileAnchor.Equal)
+	return s.IsValid() && o.IsValid() && s.in.NoClobber == o.in.NoClobber && pc.OptEqualFunc(s.in.ExpectedAnchor, o.in.ExpectedAnchor, RemoteFileAnchor.Equal)
 }
 
 // RemoteFSPort 定义协议库无关的远端 SFTP v3 安全文件访问出站端口（ADR-008 / ADR-016，严禁裸客户端逃生口）。

@@ -19,23 +19,8 @@
 package gate
 
 import (
-	"strings"
-	"time"
-	"unicode/utf8"
-
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/security"
-)
-
-const (
-	maxReasonBytes          = 512
-	maxSummaryBytes         = 512
-	maxAuditErrorCodeLen    = 64
-	defaultPendingCapacity  = 256
-	defaultReplayHistoryCap = 4096
-	defaultApprovalTTL      = 5 * time.Minute
-	maxApprovalTTL          = 24 * time.Hour
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 )
 
 // 本包导出的不可变哨兵错误，供用例服务、MCP 运行时、仿真器与测试通过 errors.Is 精确匹配。
@@ -71,59 +56,11 @@ var (
 	ErrOperationAborted      = domi18n.Sentinel(domi18n.KeyGateOperationAborted)
 )
 
-func zeroVal[T any]() (z T) { return z }
-
-func isValidRFC3339Time(t time.Time) bool {
-	if t.IsZero() {
-		return false
+func gateAbortSentinels() policyeval.AbortSentinels {
+	return policyeval.AbortSentinels{
+		Panicked:       ErrOperationPanicked,
+		Aborted:        ErrOperationAborted,
+		Halted:         ErrGateHalted,
+		ScopeEscalated: ErrScopeEscalated,
 	}
-	y := t.UTC().Year()
-	return y >= 1 && y <= 9999
-}
-
-func optInvalid[T interface{ IsValid() bool }](opt algebraic.Option[T]) bool {
-	v, ok := opt.Get()
-	return ok && !v.IsValid()
-}
-
-func sanitizeReason(raw, fallback string) string {
-	cleaned := strings.TrimSpace(security.SanitizePromptText(raw))
-	if cleaned == "" {
-		return fallback
-	}
-	return truncateUTF8(cleaned, maxReasonBytes)
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
-
-// normalizeAuditErrorCode 将领域执行结果码规范化为满足 ports.NewAuditEntry 约束（可打印非空 ASCII 0x21..0x7E，
-// 最长 64 字节）的安全错误码，避免 128 字节合法领域 OutcomeUnknown.Code() 触发审计条目构造失败或误熔断。
-func normalizeAuditErrorCode(raw, fallback string) string {
-	if raw == "" {
-		return fallback
-	}
-	var buf [maxAuditErrorCodeLen]byte
-	n := 0
-	for i := 0; i < len(raw) && n < maxAuditErrorCodeLen; i++ {
-		if b := raw[i]; b >= 0x21 && b <= 0x7E {
-			buf[n] = b
-			n++
-		}
-	}
-	if n == 0 {
-		return fallback
-	}
-	return string(buf[:n])
 }

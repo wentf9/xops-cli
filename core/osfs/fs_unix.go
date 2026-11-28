@@ -4,16 +4,18 @@ package osfs
 
 import (
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/ports"
-	"golang.org/x/sys/unix"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"syscall"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
+	"golang.org/x/sys/unix"
 )
 
 func localPathToNativeOS(kind pathalg.LocalPathKind, raw string) (string, error) {
@@ -96,7 +98,7 @@ func ensureDirRawUnix(nativeDir string, mode fs.FileMode) error {
 		if oErr != nil {
 			return mapUnixDirOpenError(unix.AT_FDCWD, target, oErr)
 		}
-		return mapOSError(unix.Close(fd))
+		return osfsutil.MapOSError(unix.Close(fd))
 	}
 	baseF, err := os.OpenFile(base, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -107,19 +109,17 @@ func ensureDirRawUnix(nativeDir string, mode fs.FileMode) error {
 	return stepDirChainUnix(baseF, missing, mode, nil)
 }
 func walkExistingAncestorUnix(target string) (string, []string, error) {
-	var missing []string
-	for cur := target; ; {
-		if st, err := os.Stat(cur); err == nil {
+	return osfsutil.CollectMissingDirChain(target, func(cur string) (bool, error) {
+		st, err := os.Stat(cur)
+		if err == nil {
 			if !st.IsDir() {
-				return "", nil, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotDirectory, domi18n.BoundStr("path", cur))
+				return false, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotDirectory, domi18n.BoundStr("path", cur))
 			}
-			return cur, missing, nil
-		} else if parent := filepath.Dir(cur); !errors.Is(err, os.ErrNotExist) || parent == cur {
-			return "", nil, mapOSError(err)
-		} else {
-			missing, cur = append(missing, filepath.Base(cur)), parent
+			return true, nil
 		}
-	}
+		return false, osfsutil.PickIf[error](errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
+	}, func(cur string) (string, string) { return filepath.Dir(cur), filepath.Base(cur) },
+		func(cur string) error { return osfsutil.MapOSError(os.ErrNotExist) })
 }
 
 //xops:syncclosure
@@ -148,13 +148,13 @@ func openLeafInRootUnix(root *os.Root, dest pathalg.LocalRootedDest, flags int, 
 func verifyRegularFDUnix(fd int, rel string, clearNonblock bool) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
 	}
 	if clearNonblock {
-		return mapOSError(unix.SetNonblock(fd, false))
+		return osfsutil.MapOSError(unix.SetNonblock(fd, false))
 	}
 	return nil
 }
@@ -162,14 +162,11 @@ func mkdirSegmentInRootOS(root *os.Root, parentSegs []string, leaf string, mode 
 	return withParentDirFDUnix(root, parentSegs, func(parentFD int) error { return mapUnixOpenError(unix.Mkdirat(parentFD, leaf, uint32(mode.Perm()))) })
 }
 func openOperatorReadOS(nativePath string, policy pathalg.SymlinkPolicy) (*os.File, int64, error) {
-	flags := os.O_RDONLY | unix.O_NONBLOCK
-	switch policy {
-	case pathalg.SymlinkReject, pathalg.SymlinkContainedRelative:
-		flags |= unix.O_NOFOLLOW
-	case pathalg.SymlinkFollowOperatorSource:
-	default:
-		return nil, 0, errField(ports.ErrInvalidArgument, "symlink_policy")
+	rejectSymlink, err := osfsutil.ShouldRejectOperatorSymlink(policy)
+	if err != nil {
+		return nil, 0, err
 	}
+	flags := os.O_RDONLY | unix.O_NONBLOCK | osfsutil.PickIf(rejectSymlink, unix.O_NOFOLLOW, 0)
 	f, err := os.OpenFile(nativePath, flags, 0)
 	if err != nil {
 		return nil, 0, mapUnixOpenError(err)
@@ -177,14 +174,14 @@ func openOperatorReadOS(nativePath string, policy pathalg.SymlinkPolicy) (*os.Fi
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, 0, pickIf[error](err != nil, mapOSError(err), domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", nativePath)))
+		return nil, 0, osfsutil.PickIf[error](err != nil, osfsutil.MapOSError(err), domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", nativePath)))
 	}
 	return f, st.Size(), nil
 }
 func mapUnixDirOpenError(dirFD int, name string, err error) error {
 	var st unix.Stat_t
 	if errors.Is(err, unix.ENOTDIR) && unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		return wrapS(ports.ErrSymlinkRejected, err)
+		return osfsutil.WrapS(ports.ErrSymlinkRejected, err)
 	}
 	return mapUnixOpenError(err)
 }
@@ -193,11 +190,11 @@ func mapUnixOpenError(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.EMLINK), isBSDFileTypeErr(err):
-		return wrapS(ports.ErrSymlinkRejected, err)
+		return osfsutil.WrapS(ports.ErrSymlinkRejected, err)
 	case errors.Is(err, unix.EISDIR), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.ENXIO):
-		return wrapS(ports.ErrNotRegularFile, err)
+		return osfsutil.WrapS(ports.ErrNotRegularFile, err)
 	default:
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 }
 func flockFileUnix(f *os.File, how int) error {
@@ -218,11 +215,11 @@ func flockFileUnix(f *os.File, how int) error {
 	return lockErr
 }
 func tryLockFileOS(f *os.File, exclusive bool) error {
-	err := flockFileUnix(f, pickIf(exclusive, unix.LOCK_EX|unix.LOCK_NB, unix.LOCK_SH|unix.LOCK_NB))
+	err := flockFileUnix(f, osfsutil.PickIf(exclusive, unix.LOCK_EX|unix.LOCK_NB, unix.LOCK_SH|unix.LOCK_NB))
 	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-		return wrapS(ports.ErrLockBusy, err)
+		return osfsutil.WrapS(ports.ErrLockBusy, err)
 	}
-	return mapOSError(err)
+	return osfsutil.MapOSError(err)
 }
 func syncRootParentDirOS(root *os.Root, dest pathalg.LocalRootedDest) error {
 	parentRel := "."
@@ -231,11 +228,11 @@ func syncRootParentDirOS(root *os.Root, dest pathalg.LocalRootedDest) error {
 	}
 	dirFile, err := root.Open(parentRel)
 	if err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	syncErr := dirFile.Sync()
 	if errors.Is(syncErr, unix.EINVAL) || errors.Is(syncErr, unix.EROFS) || errors.Is(syncErr, unix.EBADF) || errors.Is(syncErr, unix.EOPNOTSUPP) {
 		syncErr = nil
 	}
-	return mapOSError(errors.Join(syncErr, dirFile.Close()))
+	return osfsutil.MapOSError(errors.Join(syncErr, dirFile.Close()))
 }

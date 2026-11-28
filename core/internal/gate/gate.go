@@ -12,6 +12,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -30,7 +31,7 @@ type HaltInfo struct {
 
 // HaltInfo 只读诊断访问器（零值恒无效并失败关闭）。
 func (h HaltInfo) IsValid() bool {
-	return h.valid && h.processID.IsValid() && h.reason != "" && isValidRFC3339Time(h.haltedAt)
+	return h.valid && h.processID.IsValid() && h.reason != "" && policyeval.IsValidRFC3339Time(h.haltedAt)
 }
 func (h HaltInfo) IsZero() bool                                        { return !h.IsValid() }
 func (h HaltInfo) ProcessID() ports.ProcessInstanceID                  { return h.processID }
@@ -189,7 +190,7 @@ func (g *Gate) Policy() GuardrailPolicy {
 // ProcessInstanceID 返回底层 AuditSink 绑定的进程实例标识；nil 或未初始化零值返回零值。
 func (g *Gate) ProcessInstanceID() ports.ProcessInstanceID {
 	if g == nil || !g.initialized {
-		return zeroVal[ports.ProcessInstanceID]()
+		return policyeval.Zero[ports.ProcessInstanceID]()
 	}
 	return g.procID
 }
@@ -235,7 +236,7 @@ func (g *Gate) triggerHalt(opID algebraic.Option[security.OperationID], reason s
 		return
 	}
 	now := g.clock.Now().UTC().Round(0)
-	cleanReason := sanitizeReason(reason, "gate_halted")
+	cleanReason := policyeval.SanitizeReason(reason, "gate_halted")
 
 	g.mu.Lock()
 	if !g.halted {
@@ -273,7 +274,7 @@ func (g *Gate) triggerHalt(opID algebraic.Option[security.OperationID], reason s
 // 委托显式注入的 ports.AuditReconciler 扫描 ~/.xops/run/*.lock，无死亡锁时零读取 audit.jsonl；
 // 若抢占到死亡进程锁并补写 AbortedByCrash，则向可选 SystemBus 发射脱敏告警诊断事件。
 func (g *Gate) ReconcileCrashedAudits(ctx context.Context) (ports.CrashReconcileReport, error) {
-	zRep := zeroVal[ports.CrashReconcileReport]()
+	zRep := policyeval.Zero[ports.CrashReconcileReport]()
 	if g == nil || !g.initialized {
 		return zRep, ErrGateNotInitialized
 	}
@@ -290,7 +291,7 @@ func (g *Gate) ReconcileCrashedAudits(ctx context.Context) (ports.CrashReconcile
 		return zRep, ErrReconcilerUnavailable
 	}
 	now := g.clock.Now().UTC().Round(0)
-	if !isValidRFC3339Time(now) {
+	if !policyeval.IsValidRFC3339Time(now) {
 		return zRep, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
 	report, err := g.reconciler.ReconcileCrashedAudits(ctx, now)

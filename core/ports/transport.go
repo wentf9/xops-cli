@@ -2,7 +2,6 @@ package ports
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
 // PTYRequest 描述远端伪终端分配请求（终端类型与窗口尺寸）；零值恒无效。
@@ -26,14 +26,8 @@ type PTYRequest struct {
 
 // NewPTYRequest 校验终端类型名称与窗口尺寸并构造不可变 PTYRequest。
 func NewPTYRequest(term string, size TerminalSize) (PTYRequest, error) {
-	switch {
-	case !isValidASCIIToken(term, maxPortTokenLen):
-		return PTYRequest{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "term"), domi18n.BoundStr("value", term))
-	case !size.IsValid():
-		return PTYRequest{}, domi18n.WrapSentinel(ErrInvalidArgument, ErrInvalidTTYSize)
-	default:
-		return PTYRequest{term: term, size: size, valid: true}, nil
-	}
+	err := pc.ValidatePTYFields(term, size.IsValid(), ErrInvalidArgument, ErrInvalidTTYSize)
+	return pc.PickIf(err == nil, PTYRequest{term: term, size: size, valid: true}, PTYRequest{}), err
 }
 func (p PTYRequest) IsValid() bool      { return p.valid && p.term != "" && p.size.IsValid() }
 func (p PTYRequest) IsZero() bool       { return !p.IsValid() }
@@ -84,17 +78,15 @@ type ForwardSpec struct {
 // NewForwardSpec 构造默认 TCP 端点的非 TUN 转发规则（ForwardLocal/ForwardRemote 为 TCP->TCP，
 // ForwardDynamic 为 TCP 无目标）；涉及 StreamLocal（Unix 套接字）请使用 NewTypedForwardSpec，ForwardTUN 须经 NewForwardTUNSpec。
 func NewForwardSpec(direction ForwardDirection, bindAddr, targetAddr string) (ForwardSpec, error) {
-	return NewTypedForwardSpec(direction, ForwardEndpointTCP, bindAddr, pickIf(direction == ForwardDynamic, ForwardEndpointInvalid, ForwardEndpointTCP), targetAddr)
+	return NewTypedForwardSpec(direction, ForwardEndpointTCP, bindAddr, pc.PickIf(direction == ForwardDynamic, ForwardEndpointInvalid, ForwardEndpointTCP), targetAddr)
 }
 
 // NewTypedForwardSpec 校验非 TUN 转发方向、显式监听/目标端点类型与地址组合并构造不可变 ForwardSpec，
 // 完整支持 -L/-R 下的 TCP↔TCP、Unix↔Unix、TCP↔Unix 四类组合而零字符串嗅探。
 func NewTypedForwardSpec(direction ForwardDirection, bindKind ForwardEndpointKind, bindAddr string, targetKind ForwardEndpointKind, targetAddr string) (ForwardSpec, error) {
-	bind, e1 := sanitizeBoundedText(bindAddr, maxPortDetailBytes, false, ErrInvalidArgument)
-	target, e2 := sanitizeBoundedText(targetAddr, maxPortDetailBytes, direction == ForwardDynamic, ErrInvalidArgument)
-	validKinds := pickIf(direction == ForwardDynamic, bindKind == ForwardEndpointTCP && targetKind == ForwardEndpointInvalid && target == "", bindKind.IsValid() && targetKind.IsValid() && target != "")
-	if !direction.IsValid() || direction == ForwardTUN || firstErr(e1, e2) != nil || !validKinds {
-		return ForwardSpec{}, fieldErr(ErrInvalidArgument, "forward_spec")
+	bind, target, err := pc.ValidateTypedForwardFields(uint8(direction), uint8(bindKind), uint8(targetKind), direction.IsValid(), bindKind.IsValid(), targetKind.IsValid(), bindAddr, targetAddr, ErrInvalidArgument)
+	if err != nil {
+		return ForwardSpec{}, err
 	}
 	return ForwardSpec{direction: direction, bindKind: bindKind, targetKind: targetKind, bindAddr: bind, targetAddr: target, valid: true}, nil
 }
@@ -104,35 +96,22 @@ func NewForwardTUNSpec(tun TUNSpec) (ForwardSpec, error) {
 	if !tun.IsValid() {
 		return ForwardSpec{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "tun"))
 	}
-	return ForwardSpec{direction: ForwardTUN, bindAddr: formatTUNUnitAddr(tun.Mode(), tun.LocalUnit()), targetAddr: formatTUNUnitAddr(tun.Mode(), tun.RemoteUnit()), tun: algebraic.Some(tun), valid: true}, nil
-}
-func formatTUNUnitAddr(mode TUNMode, unit uint32) string {
-	p := pickIf(mode == TUNModeEthernet, "tap", "tun")
-	return pickIf(unit == TUNUnitAny, p+"any", fmt.Sprintf("%s%d", p, unit))
+	isEth := tun.Mode() == TUNModeEthernet
+	return ForwardSpec{direction: ForwardTUN, bindAddr: pc.FormatTUNUnitAddr(isEth, tun.LocalUnit()), targetAddr: pc.FormatTUNUnitAddr(isEth, tun.RemoteUnit()), tun: algebraic.Some(tun), valid: true}, nil
 }
 func (f ForwardSpec) IsValid() bool {
-	if !f.valid || !f.direction.IsValid() || f.bindAddr == "" {
-		return false
-	}
 	t, hasT := f.tun.Get()
-	switch f.direction {
-	case ForwardTUN:
-		return hasT && t.IsValid() && f.targetAddr != "" && f.bindKind == ForwardEndpointInvalid && f.targetKind == ForwardEndpointInvalid
-	case ForwardDynamic:
-		return !hasT && f.bindKind == ForwardEndpointTCP && f.targetKind == ForwardEndpointInvalid && f.targetAddr == ""
-	default:
-		return !hasT && f.bindKind.IsValid() && f.targetKind.IsValid() && f.targetAddr != ""
-	}
+	return pc.IsValidForwardFields(f.valid, uint8(f.direction), uint8(f.bindKind), uint8(f.targetKind), f.direction.IsValid(), f.bindKind.IsValid(), f.targetKind.IsValid(), f.bindAddr, f.targetAddr, hasT, t.IsValid())
 }
 func (f ForwardSpec) IsZero() bool                    { return !f.IsValid() }
-func (f ForwardSpec) Direction() ForwardDirection     { return orZero(f.IsValid(), f.direction) }
-func (f ForwardSpec) BindKind() ForwardEndpointKind   { return orZero(f.IsValid(), f.bindKind) }
-func (f ForwardSpec) TargetKind() ForwardEndpointKind { return orZero(f.IsValid(), f.targetKind) }
+func (f ForwardSpec) Direction() ForwardDirection     { return pc.OrZero(f.IsValid(), f.direction) }
+func (f ForwardSpec) BindKind() ForwardEndpointKind   { return pc.OrZero(f.IsValid(), f.bindKind) }
+func (f ForwardSpec) TargetKind() ForwardEndpointKind { return pc.OrZero(f.IsValid(), f.targetKind) }
 func (f ForwardSpec) BindAddr() string                { return f.bindAddr }
 func (f ForwardSpec) TargetAddr() string              { return f.targetAddr }
 func (f ForwardSpec) TUN() algebraic.Option[TUNSpec]  { return f.tun }
 func (f ForwardSpec) Equal(o ForwardSpec) bool {
-	return f.IsValid() && o.IsValid() && f.direction == o.direction && f.bindKind == o.bindKind && f.targetKind == o.targetKind && f.bindAddr == o.bindAddr && f.targetAddr == o.targetAddr && optEqualFunc(f.tun, o.tun, TUNSpec.Equal)
+	return f.IsValid() && o.IsValid() && f.direction == o.direction && f.bindKind == o.bindKind && f.targetKind == o.targetKind && f.bindAddr == o.bindAddr && f.targetAddr == o.targetAddr && pc.OptEqualFunc(f.tun, o.tun, TUNSpec.Equal)
 }
 
 // ExecStreams 聚合单次远端会话执行的运行期数据面流、可选 PTY 与经 SendEnv 过滤后的环境变量（非持久化 DTO）。
@@ -220,17 +199,14 @@ type MuxControlRequest struct {
 // NewMuxControlRequest 校验控制动作、套接字路径与可选转发规格（forward/cancel 必填）并构造请求。
 func NewMuxControlRequest(action MuxControlAction, socketPath pathalg.LocalSourcePath, forward algebraic.Option[ForwardSpec]) (MuxControlRequest, error) {
 	fwd, hasFwd := forward.Get()
-	needsFwd := action == MuxActionForward || action == MuxActionCancel
-	if !action.IsValid() || !socketPath.IsValid() || (needsFwd && (!hasFwd || !fwd.IsValid())) || (!needsFwd && hasFwd) {
-		return MuxControlRequest{}, fieldErr(ErrInvalidArgument, "mux_control_request")
-	}
-	return MuxControlRequest{action: action, socketPath: socketPath, forward: forward, valid: true}, nil
+	err := pc.ValidateMuxControlReq(action.IsValid(), action == MuxActionForward || action == MuxActionCancel, socketPath.IsValid(), hasFwd, fwd.IsValid(), ErrInvalidArgument)
+	return pc.PickIf(err == nil, MuxControlRequest{action: action, socketPath: socketPath, forward: forward, valid: true}, MuxControlRequest{}), err
 }
 func (r MuxControlRequest) IsValid() bool {
 	return r.valid && r.action.IsValid() && r.socketPath.IsValid()
 }
 func (r MuxControlRequest) IsZero() bool                           { return !r.IsValid() }
-func (r MuxControlRequest) Action() MuxControlAction               { return orZero(r.IsValid(), r.action) }
+func (r MuxControlRequest) Action() MuxControlAction               { return pc.OrZero(r.IsValid(), r.action) }
 func (r MuxControlRequest) SocketPath() pathalg.LocalSourcePath    { return r.socketPath }
 func (r MuxControlRequest) Forward() algebraic.Option[ForwardSpec] { return r.forward }
 
@@ -247,15 +223,15 @@ type MuxControlResponse struct {
 // NewMuxControlResponse 校验主进程状态与诊断说明并构造不可变 MuxControlResponse。
 func NewMuxControlResponse(alive bool, masterPID uint32, detail string) (MuxControlResponse, error) {
 	if !alive && masterPID != 0 {
-		return MuxControlResponse{}, fieldErr(ErrInvalidArgument, "master_pid")
+		return MuxControlResponse{}, pc.FieldErr(ErrInvalidArgument, "master_pid")
 	}
-	clean, err := sanitizeBoundedText(detail, maxPortDetailBytes, true, ErrInvalidArgument)
-	return pickIf(err == nil, MuxControlResponse{alive: alive, masterPID: masterPID, detail: clean, valid: true}, MuxControlResponse{}), err
+	clean, err := pc.SanitizeBoundedText(detail, maxPortDetailBytes, true, ErrInvalidArgument)
+	return pc.PickIf(err == nil, MuxControlResponse{alive: alive, masterPID: masterPID, detail: clean, valid: true}, MuxControlResponse{}), err
 }
 func (r MuxControlResponse) IsValid() bool     { return r.valid }
 func (r MuxControlResponse) IsZero() bool      { return !r.IsValid() }
 func (r MuxControlResponse) Alive() bool       { return r.IsValid() && r.alive }
-func (r MuxControlResponse) MasterPID() uint32 { return pickIf(r.IsValid(), r.masterPID, 0) }
+func (r MuxControlResponse) MasterPID() uint32 { return pc.PickIf(r.IsValid(), r.masterPID, 0) }
 func (r MuxControlResponse) Detail() string    { return r.detail }
 func (r MuxControlResponse) Equal(o MuxControlResponse) bool {
 	return r.IsValid() && o.IsValid() && r.alive == o.alive && r.masterPID == o.masterPID && r.detail == o.detail

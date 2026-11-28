@@ -11,9 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
-
-const maxKeyAlgoBytes, maxWireBlobBytes, sshfpSHA1Bytes, sshfpSHA256Bytes = 128, 64 * 1024, 20, 32
 
 // SecretVault 定义 100% 作用域闭包化的凭据存储出站端口（ADR-011 / RFC §3.2）。
 type SecretVault interface {
@@ -56,18 +55,13 @@ type VaultStatus struct {
 
 // NewVaultStatus 校验状态与存储后端清单并构造规范排序去重的不可变 VaultStatus。
 func NewVaultStatus(spec VaultStatusSpec) (VaultStatus, error) {
-	detail, err := sanitizeBoundedText(spec.Detail, maxPortDetailBytes, true, ErrInvalidArgument)
-	if !spec.State.IsValid() || slices.ContainsFunc(spec.KnownStores, func(s string) bool { return !isValidASCIIToken(s, maxPortTokenLen) }) || err != nil {
-		return VaultStatus{}, firstErr(err, fieldErr(ErrInvalidArgument, "vault_status"))
-	}
-	stores := cloneSliceNilIfEmpty(spec.KnownStores)
-	slices.Sort(stores)
-	spec.KnownStores, spec.Detail = slices.Compact(stores), detail
-	return VaultStatus{s: spec, valid: true}, nil
+	stores, detail, err := pc.ValidateVaultStatusFields(spec.State.IsValid(), spec.KnownStores, spec.Detail, ErrInvalidArgument)
+	spec.KnownStores, spec.Detail = stores, detail
+	return pc.PickIf(err == nil, VaultStatus{s: spec, valid: true}, VaultStatus{}), err
 }
 func (s VaultStatus) IsValid() bool         { return s.valid && s.s.State.IsValid() }
 func (s VaultStatus) IsZero() bool          { return !s.IsValid() }
-func (s VaultStatus) State() VaultState     { return orZero(s.IsValid(), s.s.State) }
+func (s VaultStatus) State() VaultState     { return pc.OrZero(s.IsValid(), s.s.State) }
 func (s VaultStatus) IsUnlocked() bool      { return s.IsValid() && s.s.State == VaultStateUnlocked }
 func (s VaultStatus) KnownStores() []string { return slices.Clone(s.s.KnownStores) }
 func (s VaultStatus) Detail() string        { return s.s.Detail }
@@ -103,12 +97,9 @@ type PublicKeyInfo struct {
 
 // NewPublicKeyInfo 校验算法名、指纹与非空公钥线缆载荷并构造不可变 PublicKeyInfo。
 func NewPublicKeyInfo(spec PublicKeyInfoSpec) (PublicKeyInfo, error) {
-	if !isValidASCIIToken(spec.Algorithm, maxKeyAlgoBytes) || !spec.Fingerprint.IsValid() || len(spec.WireBlob) == 0 || len(spec.WireBlob) > maxWireBlobBytes {
-		return PublicKeyInfo{}, fieldErr(ErrInvalidArgument, "public_key_info")
-	}
-	comment, err := sanitizeBoundedText(spec.Comment, maxPortDetailBytes, true, ErrInvalidArgument)
-	spec.WireBlob, spec.Comment = bytes.Clone(spec.WireBlob), comment
-	return pickIf(err == nil, PublicKeyInfo{s: spec, valid: true}, PublicKeyInfo{}), err
+	blob, comment, err := pc.ValidatePublicKeyFields(spec.Algorithm, spec.Fingerprint.IsValid(), spec.WireBlob, spec.Comment, ErrInvalidArgument)
+	spec.WireBlob, spec.Comment = blob, comment
+	return pc.PickIf(err == nil, PublicKeyInfo{s: spec, valid: true}, PublicKeyInfo{}), err
 }
 func (k PublicKeyInfo) IsValid() bool {
 	return k.valid && k.s.Algorithm != "" && k.s.Fingerprint.IsValid() && len(k.s.WireBlob) > 0
@@ -134,10 +125,8 @@ type Signature struct {
 
 // NewSignature 校验签名算法格式与非空载荷并构造不可变 Signature。
 func NewSignature(format string, blob []byte) (Signature, error) {
-	if !isValidASCIIToken(format, maxKeyAlgoBytes) || len(blob) == 0 || len(blob) > maxWireBlobBytes {
-		return Signature{}, fieldErr(ErrInvalidArgument, "signature")
-	}
-	return Signature{format: format, blob: bytes.Clone(blob), valid: true}, nil
+	cloned, err := pc.ValidateSignatureFields(format, blob, ErrInvalidArgument)
+	return pc.PickIf(err == nil, Signature{format: format, blob: cloned, valid: true}, Signature{}), err
 }
 func (s Signature) IsValid() bool  { return s.valid && s.format != "" && len(s.blob) > 0 }
 func (s Signature) IsZero() bool   { return !s.IsValid() }
@@ -179,17 +168,14 @@ type SSHFPRecord struct {
 
 // NewSSHFPRecord 校验算法编号、摘要类型（1=SHA-1/20B, 2=SHA-256/32B）与长度并构造不可变记录。
 func NewSSHFPRecord(spec SSHFPRecordSpec) (SSHFPRecord, error) {
-	wantLen := pickIf(spec.FingerprintType == 1, sshfpSHA1Bytes, pickIf(spec.FingerprintType == 2, sshfpSHA256Bytes, 0))
-	if spec.Algorithm == 0 || wantLen == 0 || len(spec.Digest) != wantLen {
-		return SSHFPRecord{}, fieldErr(ErrInvalidArgument, "sshfp_record")
-	}
-	spec.Digest = bytes.Clone(spec.Digest)
-	return SSHFPRecord{s: spec, valid: true}, nil
+	dig, err := pc.ValidateSSHFPFields(spec.Algorithm, spec.FingerprintType, spec.Digest, ErrInvalidArgument)
+	spec.Digest = dig
+	return pc.PickIf(err == nil, SSHFPRecord{s: spec, valid: true}, SSHFPRecord{}), err
 }
 func (r SSHFPRecord) IsValid() bool          { return r.valid && r.s.Algorithm != 0 && len(r.s.Digest) > 0 }
 func (r SSHFPRecord) IsZero() bool           { return !r.IsValid() }
-func (r SSHFPRecord) Algorithm() uint8       { return orZero(r.IsValid(), r.s.Algorithm) }
-func (r SSHFPRecord) FingerprintType() uint8 { return orZero(r.IsValid(), r.s.FingerprintType) }
+func (r SSHFPRecord) Algorithm() uint8       { return pc.OrZero(r.IsValid(), r.s.Algorithm) }
+func (r SSHFPRecord) FingerprintType() uint8 { return pc.OrZero(r.IsValid(), r.s.FingerprintType) }
 func (r SSHFPRecord) Digest() []byte         { return bytes.Clone(r.s.Digest) }
 func (r SSHFPRecord) Authenticated() bool    { return r.IsValid() && r.s.Authenticated }
 func (r SSHFPRecord) Equal(o SSHFPRecord) bool {
@@ -235,7 +221,7 @@ type HostTrustRequest struct {
 // NewHostTrustRequest 校验端点、远端公钥与校验模式并构造不可变 HostTrustRequest。
 func NewHostTrustRequest(spec HostTrustRequestSpec) (HostTrustRequest, error) {
 	if !spec.Endpoint.IsValid() || !spec.Presented.IsValid() || spec.Mode.String() == "" {
-		return HostTrustRequest{}, fieldErr(ErrInvalidArgument, "host_trust_request")
+		return HostTrustRequest{}, pc.FieldErr(ErrInvalidArgument, "host_trust_request")
 	}
 	return HostTrustRequest{s: spec, valid: true}, nil
 }
@@ -269,17 +255,17 @@ type HostTrustCheck struct {
 // NewHostTrustCheck 校验核验状态、端点、呈递公钥与可选预期指纹列表并构造不可变 HostTrustCheck。
 func NewHostTrustCheck(spec HostTrustCheckSpec) (HostTrustCheck, error) {
 	if !spec.Status.IsValid() || !spec.Endpoint.IsValid() || !spec.Presented.IsValid() || slices.ContainsFunc(spec.ExpectedFingerprints, inventory.KeyFingerprint.IsZero) {
-		return HostTrustCheck{}, fieldErr(ErrInvalidArgument, "host_trust_check")
+		return HostTrustCheck{}, pc.FieldErr(ErrInvalidArgument, "host_trust_check")
 	}
-	reason, err := sanitizeBoundedText(spec.Reason, maxPortDetailBytes, true, ErrInvalidArgument)
-	spec.ExpectedFingerprints, spec.Reason = cloneSliceNilIfEmpty(spec.ExpectedFingerprints), reason
-	return pickIf(err == nil, HostTrustCheck{s: spec, valid: true}, HostTrustCheck{}), err
+	reason, err := pc.SanitizeBoundedText(spec.Reason, maxPortDetailBytes, true, ErrInvalidArgument)
+	spec.ExpectedFingerprints, spec.Reason = pc.CloneSliceNilIfEmpty(spec.ExpectedFingerprints), reason
+	return pc.PickIf(err == nil, HostTrustCheck{s: spec, valid: true}, HostTrustCheck{}), err
 }
 func (c HostTrustCheck) IsValid() bool {
 	return c.valid && c.s.Status.IsValid() && c.s.Endpoint.IsValid() && c.s.Presented.IsValid()
 }
 func (c HostTrustCheck) IsZero() bool               { return !c.IsValid() }
-func (c HostTrustCheck) Status() HostTrustStatus    { return orZero(c.IsValid(), c.s.Status) }
+func (c HostTrustCheck) Status() HostTrustStatus    { return pc.OrZero(c.IsValid(), c.s.Status) }
 func (c HostTrustCheck) IsTrusted() bool            { return c.IsValid() && c.s.Status == HostTrustTrusted }
 func (c HostTrustCheck) Endpoint() netaddr.Endpoint { return c.s.Endpoint }
 func (c HostTrustCheck) Presented() PublicKeyInfo   { return c.s.Presented }

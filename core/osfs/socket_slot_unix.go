@@ -5,12 +5,14 @@ package osfs
 import (
 	"context"
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"golang.org/x/sys/unix"
 	"io/fs"
 	"net"
 	"os"
 	"syscall"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"golang.org/x/sys/unix"
 )
 
 type socketFileID = os.FileInfo
@@ -28,9 +30,9 @@ func inspectSocketEntryOS(nativePath string) (socketFileID, SocketProbeStatus, e
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, SocketProbeMissing, nil
 		}
-		return nil, SocketProbeUnknown, mapOSError(err)
+		return nil, SocketProbeUnknown, osfsutil.MapOSError(err)
 	}
-	return fi, pickIf(fi.Mode()&fs.ModeSocket == 0, SocketProbeNotSocket, SocketProbeUnknown), nil
+	return fi, osfsutil.PickIf(fi.Mode()&fs.ModeSocket == 0, SocketProbeNotSocket, SocketProbeUnknown), nil
 }
 func verifySocketTargetBeforeDialOS(nativePath string) error {
 	_, status, err := inspectSocketEntryOS(nativePath)
@@ -38,7 +40,7 @@ func verifySocketTargetBeforeDialOS(nativePath string) error {
 	case err != nil:
 		return err
 	case status == SocketProbeMissing:
-		return mapOSError(os.ErrNotExist)
+		return osfsutil.MapOSError(os.ErrNotExist)
 	case status == SocketProbeNotSocket:
 		return domi18n.EF(ErrNotSocket, domi18n.KeyOSFSNotUnixSocket, domi18n.BoundStr("path", nativePath))
 	}
@@ -54,7 +56,7 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 	}
 	dirFile, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	defer func() { _ = dirFile.Close() }()
 	if err := lockFileWithContext(ctx, dirFile, true); err != nil {
@@ -65,7 +67,7 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 }
 func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.UnixListener, socketFileID, error) {
 	target := path.NativePath()
-	tok, err := randomHexToken(4)
+	tok, err := osfsutil.RandomHexToken(4)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -75,7 +77,7 @@ func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.Uni
 			return nil, nil, err
 		}
 		if lErr := os.Link(tmpPath, target); lErr != nil {
-			return nil, nil, cleanupSocketBind(uln, tmpPath, pickIf(errors.Is(lErr, os.ErrExist), domi18n.EF(ErrSlotOccupied, domi18n.KeyOSFSSlotOccupiedAt, domi18n.BoundStr("path", target)), mapOSError(lErr)))
+			return nil, nil, cleanupSocketBind(uln, tmpPath, osfsutil.PickIf(errors.Is(lErr, os.ErrExist), domi18n.EF(ErrSlotOccupied, domi18n.KeyOSFSSlotOccupiedAt, domi18n.BoundStr("path", target)), osfsutil.MapOSError(lErr)))
 		}
 		_ = os.Remove(tmpPath)
 		return uln, origID, nil
@@ -88,11 +90,11 @@ func bindUnixDirect(ctx context.Context, addr string) (*net.UnixListener, socket
 		return nil, nil, err
 	}
 	if err := os.Chmod(addr, defaultFilePerm); err != nil {
-		return nil, nil, cleanupSocketBind(uln, addr, mapOSError(err))
+		return nil, nil, cleanupSocketBind(uln, addr, osfsutil.MapOSError(err))
 	}
 	origID, err := os.Lstat(addr)
 	if err != nil {
-		return nil, nil, cleanupSocketBind(uln, addr, mapOSError(err))
+		return nil, nil, cleanupSocketBind(uln, addr, osfsutil.MapOSError(err))
 	}
 	return uln, origID, nil
 }
@@ -103,11 +105,8 @@ func verifyPeerCurrentUserFD(fd uintptr) (PeerCred, error) {
 	if err != nil {
 		return PeerCred{}, err
 	}
-	if !cred.IsValid() || !cred.hasUID {
-		return PeerCred{}, domi18n.EF(ErrUnauthorizedPeer, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "peer_uid"))
-	}
-	if wantUID := uint32(os.Geteuid()); cred.uid != wantUID {
-		return PeerCred{}, domi18n.EF(ErrUnauthorizedPeer, domi18n.KeyOSFSPeerUIDMismatch, domi18n.Uint64("actual", uint64(cred.uid)), domi18n.Uint64("expected", uint64(wantUID)))
+	if err := osfsutil.ValidateSocketPeerUID(cred.IsValid(), cred.hasUID, cred.uid, uint32(os.Geteuid()), ErrUnauthorizedPeer); err != nil {
+		return PeerCred{}, err
 	}
 	return cred, nil
 }

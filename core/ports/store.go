@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
@@ -14,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
 // Revision 表示资产存储快照的不透明 CAS 版本令牌；零值恒无效并失败关闭。
@@ -24,7 +24,7 @@ type Revision struct{ value string }
 
 // ParseRevision 校验并构造不可变 CAS 版本令牌（1..128 位可打印非空白 ASCII）。
 func ParseRevision(raw string) (Revision, error) {
-	if !isValidASCIIToken(raw, maxPortTokenLen) {
+	if !pc.IsValidASCIIToken(raw, maxPortTokenLen) {
 		return Revision{}, domi18n.EF(ErrInvalidRevision, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "revision"), domi18n.BoundStr("value", raw))
 	}
 	return Revision{value: raw}, nil
@@ -35,11 +35,11 @@ func (r Revision) String() string         { return r.value }
 func (r Revision) Equal(o Revision) bool  { return r.IsValid() && o.IsValid() && r.value == o.value }
 func (r Revision) Compare(o Revision) int { return cmp.Compare(r.value, o.value) }
 func (r Revision) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, r.IsValid(), r.value, ErrInvalidRevision)
+	return pc.AppendValidText(b, r.IsValid(), r.value, ErrInvalidRevision)
 }
 func (r Revision) MarshalText() ([]byte, error) { return r.AppendText(nil) }
 func (r *Revision) UnmarshalText(t []byte) error {
-	return unmarshalTextWithReset(r, Revision{}, t, ParseRevision)
+	return pc.UnmarshalTextWithReset(r, Revision{}, t, ErrNilReceiver, ParseRevision)
 }
 
 // InventorySnapshot 封装单次加载取得的不可变资产图快照与 CAS 版本令牌；零值恒无效。
@@ -97,7 +97,7 @@ func NewDurabilityNotApplied(detail string) (DurabilityOutcome, error) {
 // NewDurabilityAppliedNotDurable 构造已生效但未确认落盘（Applied && !Durable）的停机结果。
 func NewDurabilityAppliedNotDurable(revision algebraic.Option[Revision], detail string) (DurabilityOutcome, error) {
 	if rev, ok := revision.Get(); ok && !rev.IsValid() {
-		return DurabilityOutcome{}, fieldErr(ErrInvalidDurability, "revision")
+		return DurabilityOutcome{}, pc.FieldErr(ErrInvalidDurability, "revision")
 	}
 	return newDurDetail(fsm.DurabilityAppliedNotDurable, revision, detail, false)
 }
@@ -107,30 +107,21 @@ func NewDurabilityOutcomeUnknown(detail string) (DurabilityOutcome, error) {
 	return newDurDetail(fsm.DurabilityOutcomeUnknown, algebraic.None[Revision](), detail, false)
 }
 func newDurDetail(st fsm.DurabilityStatus, rev algebraic.Option[Revision], detail string, allowEmpty bool) (DurabilityOutcome, error) {
-	clean, err := sanitizeBoundedText(detail, maxPortDetailBytes, allowEmpty, ErrInvalidDurability)
-	return pickIf(err == nil, DurabilityOutcome{status: st, revision: rev, detail: clean, valid: true}, DurabilityOutcome{}), err
+	clean, err := pc.SanitizeBoundedText(detail, maxPortDetailBytes, allowEmpty, ErrInvalidDurability)
+	return pc.PickIf(err == nil, DurabilityOutcome{status: st, revision: rev, detail: clean, valid: true}, DurabilityOutcome{}), err
 }
 func (d DurabilityOutcome) IsValid() bool {
 	rev, ok := d.revision.Get()
-	switch d.status {
-	case fsm.DurabilityCommitted:
-		return d.valid && ok && rev.IsValid()
-	case fsm.DurabilityAppliedNotDurable:
-		return d.valid && d.detail != "" && (!ok || rev.IsValid())
-	case fsm.DurabilityNotApplied, fsm.DurabilityOutcomeUnknown:
-		return d.valid && !ok && (d.status == fsm.DurabilityNotApplied || d.detail != "")
-	default:
-		return false
-	}
+	return pc.IsValidDurabilityState(d.valid, d.status, ok, rev.IsValid(), d.detail)
 }
 func (d DurabilityOutcome) IsZero() bool                         { return !d.IsValid() }
-func (d DurabilityOutcome) Status() fsm.DurabilityStatus         { return orZero(d.IsValid(), d.status) }
+func (d DurabilityOutcome) Status() fsm.DurabilityStatus         { return pc.OrZero(d.IsValid(), d.status) }
 func (d DurabilityOutcome) Applied() bool                        { return d.IsValid() && d.status.Applied() }
 func (d DurabilityOutcome) Durable() bool                        { return d.IsValid() && d.status.Durable() }
 func (d DurabilityOutcome) Revision() algebraic.Option[Revision] { return d.revision }
 func (d DurabilityOutcome) Detail() string                       { return d.detail }
 func (d DurabilityOutcome) Equal(o DurabilityOutcome) bool {
-	return d.IsValid() && o.IsValid() && d.status == o.status && d.detail == o.detail && optEqualFunc(d.revision, o.revision, Revision.Equal)
+	return d.IsValid() && o.IsValid() && d.status == o.status && d.detail == o.detail && pc.OptEqualFunc(d.revision, o.revision, Revision.Equal)
 }
 
 // InventoryStore 定义本地资产配置的原子加载与 CAS 持久化出站端口（INV-F1 / INV-F3）。
@@ -154,34 +145,39 @@ type JournalGenerationSnapshot struct {
 
 // NewJournalGenerationSnapshot 校验世代号与非空同代记录列表并构造健康世代快照。
 func NewJournalGenerationSnapshot(generation uint64, records []fsm.TransferJournalRecord) (JournalGenerationSnapshot, error) {
-	if generation == 0 || len(records) == 0 || slices.ContainsFunc(records, func(r fsm.TransferJournalRecord) bool { return !r.IsValid() || r.Generation() != generation }) {
-		return JournalGenerationSnapshot{}, fieldErr(ErrInvalidArgument, "journal_generation_snapshot")
+	cloned, err := pc.ValidateJournalRecords(generation, records, true, "journal_generation_snapshot", ErrInvalidArgument)
+	if err != nil {
+		return JournalGenerationSnapshot{}, err
 	}
-	return JournalGenerationSnapshot{generation: generation, records: slices.Clone(records), valid: true}, nil
+	return JournalGenerationSnapshot{generation: generation, records: cloned, valid: true}, nil
 }
 
 // NewCorruptJournalGenerationSnapshot 构造显式标记损坏的世代快照，并可选保留损坏点前已校验的同代前缀记录。
 func NewCorruptJournalGenerationSnapshot(generation uint64, cause error, partialPrefix ...fsm.TransferJournalRecord) (JournalGenerationSnapshot, error) {
-	if generation == 0 || cause == nil || slices.ContainsFunc(partialPrefix, func(r fsm.TransferJournalRecord) bool { return !r.IsValid() || r.Generation() != generation }) {
-		return JournalGenerationSnapshot{}, fieldErr(ErrInvalidArgument, "corrupt_journal_generation_snapshot")
+	if cause == nil {
+		return JournalGenerationSnapshot{}, pc.FieldErr(ErrInvalidArgument, "corrupt_journal_generation_snapshot")
 	}
-	return JournalGenerationSnapshot{generation: generation, records: cloneSliceNilIfEmpty(partialPrefix), corrupt: true, err: cause, valid: true}, nil
+	cloned, err := pc.ValidateJournalRecords(generation, partialPrefix, false, "corrupt_journal_generation_snapshot", ErrInvalidArgument)
+	if err != nil {
+		return JournalGenerationSnapshot{}, err
+	}
+	return JournalGenerationSnapshot{generation: generation, records: cloned, corrupt: true, err: cause, valid: true}, nil
 }
 func (s JournalGenerationSnapshot) IsValid() bool {
 	return s.valid && s.generation > 0 && ((s.corrupt && s.err != nil) || (!s.corrupt && s.err == nil && len(s.records) > 0))
 }
 func (s JournalGenerationSnapshot) IsZero() bool       { return !s.IsValid() }
-func (s JournalGenerationSnapshot) Generation() uint64 { return orZero(s.IsValid(), s.generation) }
+func (s JournalGenerationSnapshot) Generation() uint64 { return pc.OrZero(s.IsValid(), s.generation) }
 func (s JournalGenerationSnapshot) Records() []fsm.TransferJournalRecord {
-	return pickIf(s.IsValid() && !s.corrupt, slices.Clone(s.records), nil)
+	return pc.PickIf(s.IsValid() && !s.corrupt, slices.Clone(s.records), nil)
 }
 
 // PartialRecords 返回损坏世代在损坏点前已解码校验的前缀记录副本；健康、无效或头部即损坏的快照返回 nil。
 func (s JournalGenerationSnapshot) PartialRecords() []fsm.TransferJournalRecord {
-	return pickIf(s.IsValid() && s.corrupt && len(s.records) > 0, slices.Clone(s.records), nil)
+	return pc.PickIf(s.IsValid() && s.corrupt && len(s.records) > 0, slices.Clone(s.records), nil)
 }
 func (s JournalGenerationSnapshot) Corrupt() bool { return !s.IsValid() || s.corrupt }
-func (s JournalGenerationSnapshot) Err() error    { return pickIf(s.IsValid(), s.err, ErrCorruptData) }
+func (s JournalGenerationSnapshot) Err() error    { return pc.PickIf(s.IsValid(), s.err, ErrCorruptData) }
 func (s JournalGenerationSnapshot) Equal(o JournalGenerationSnapshot) bool {
 	return s.IsValid() && o.IsValid() && s.generation == o.generation && s.corrupt == o.corrupt &&
 		slices.EqualFunc(s.records, o.records, fsm.TransferJournalRecord.Equal) &&
@@ -228,19 +224,11 @@ type OpenSSHVirtualHost struct {
 
 // NewOpenSSHVirtualHost 校验别名、来源路径、可选端点/用户名、代理路由与选项层并构造值对象。
 func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
-	alias := strings.TrimSpace(spec.Alias)
-	ep, hasEP := spec.Endpoint.Get()
-	u, hasU := spec.User.Get()
-	if !isValidASCIIToken(alias, maxPortTokenLen) || strings.EqualFold(alias, "none") || (hasEP && !ep.IsValid()) || (hasU && !u.IsValid()) {
-		return OpenSSHVirtualHost{}, fieldErr(ErrInvalidArgument, "openssh_virtual_host")
+	alias, src, proxy, layer, err := pc.ValidateOpenSSHVirtualHostFields(spec.Alias, spec.SourceFile, spec.Endpoint, spec.User, spec.Proxy, spec.Layer, ErrInvalidArgument)
+	if err != nil {
+		return OpenSSHVirtualHost{}, err
 	}
-	src, e1 := sanitizeBoundedText(spec.SourceFile, maxPortDetailBytes, true, ErrInvalidArgument)
-	if err := firstErr(e1, option.ValidateProxyRoute(spec.Proxy), spec.Layer.Validate()); err != nil {
-		return OpenSSHVirtualHost{}, domi18n.WrapSentinel(ErrInvalidArgument, err)
-	}
-	proxy := pickIf[option.ProxyRoute](spec.Proxy != nil, spec.Proxy, option.NewProxyUnset())
-	spec.Alias, spec.SourceFile = alias, src
-	spec.Proxy, spec.Layer = option.ComposeProxyRoute(proxy, nil), spec.Layer.Compose(option.UnsetOptionLayer())
+	spec.Alias, spec.SourceFile, spec.Proxy, spec.Layer = alias, src, proxy, layer
 	return OpenSSHVirtualHost{s: spec, valid: true}, nil
 }
 func (h OpenSSHVirtualHost) IsValid() bool                                { return h.valid && h.s.Alias != "" }
@@ -250,19 +238,19 @@ func (h OpenSSHVirtualHost) SourceFile() string                           { retu
 func (h OpenSSHVirtualHost) Endpoint() algebraic.Option[netaddr.Endpoint] { return h.s.Endpoint }
 func (h OpenSSHVirtualHost) User() algebraic.Option[option.Username]      { return h.s.User }
 func (h OpenSSHVirtualHost) Proxy() option.ProxyRoute {
-	return pickIf[option.ProxyRoute](h.IsValid(), option.ComposeProxyRoute(h.s.Proxy, nil), option.NewProxyUnset())
+	return pc.PickIf[option.ProxyRoute](h.IsValid(), option.ComposeProxyRoute(h.s.Proxy, nil), option.NewProxyUnset())
 }
 func (h OpenSSHVirtualHost) Layer() option.OptionLayer {
-	return pickIf(h.IsValid(), h.s.Layer.Compose(option.UnsetOptionLayer()), option.UnsetOptionLayer())
+	return pc.PickIf(h.IsValid(), h.s.Layer.Compose(option.UnsetOptionLayer()), option.UnsetOptionLayer())
 }
 func (h OpenSSHVirtualHost) JumpNode() (inventory.OpenSSHJumpNode, error) {
 	if !h.IsValid() {
-		return zeroVal[inventory.OpenSSHJumpNode](), ErrInvalidArgument
+		return pc.Zero[inventory.OpenSSHJumpNode](), ErrInvalidArgument
 	}
 	return inventory.NewOpenSSHJumpNode(h.s.Alias, h.s.Proxy)
 }
 func (h OpenSSHVirtualHost) Equal(o OpenSSHVirtualHost) bool {
-	return h.IsValid() && o.IsValid() && h.s.Alias == o.s.Alias && h.s.SourceFile == o.s.SourceFile && optEqualFunc(h.s.Endpoint, o.s.Endpoint, netaddr.Endpoint.Equal) && optEqualFunc(h.s.User, o.s.User, option.Username.Equal) && option.EqualProxyRoute(h.s.Proxy, o.s.Proxy) && h.s.Layer.Equal(o.s.Layer)
+	return h.IsValid() && o.IsValid() && h.s.Alias == o.s.Alias && h.s.SourceFile == o.s.SourceFile && pc.OptEqualFunc(h.s.Endpoint, o.s.Endpoint, netaddr.Endpoint.Equal) && pc.OptEqualFunc(h.s.User, o.s.User, option.Username.Equal) && option.EqualProxyRoute(h.s.Proxy, o.s.Proxy) && h.s.Layer.Equal(o.s.Layer)
 }
 
 // OpenSSHConfigSource 定义只读 ~/.ssh/config（含递归 Include）虚拟节点源与 Tier-4 选项折叠端口（ADR-004）。

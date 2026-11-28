@@ -4,17 +4,19 @@ package osfs
 
 import (
 	"context"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/ports"
 	"io/fs"
 	"net"
 	"os"
+
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type socketFileID struct{}
 
 func errUnsupportedPeer() (PeerCred, error) {
-	return PeerCred{}, wrapS(ErrUnauthorizedPeer, ErrUnsupportedPeerCred)
+	return PeerCred{}, osfsutil.WrapS(ErrUnauthorizedPeer, ErrUnsupportedPeerCred)
 }
 func sameSocketFileID(_, _ socketFileID) bool { return false }
 func localPathToNativeOS(pathalg.LocalPathKind, string) (string, error) {

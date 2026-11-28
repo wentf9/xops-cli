@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"maps"
 	"net"
 	"slices"
 	"time"
@@ -15,11 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
-)
-
-const (
-	defaultProcessMaxOutputBytes, maxProcessOutputBytes uint64 = 1 << 20, 64 << 20 // 默认 1 MiB / 上限 64 MiB
-	maxProcessArgs                                             = 256
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
 // Timer 表示由 Clock 创建的可取消单次定时器，支撑确定性仿真时钟与真实系统时钟一致抽象。
@@ -59,12 +54,8 @@ type LocalIdentityInfo struct {
 
 // NewLocalIdentityInfo 校验本机主机名、用户名、可选数值 UID 与主目录并构造不可变 LocalIdentityInfo。
 func NewLocalIdentityInfo(spec LocalIdentityInfoSpec) (LocalIdentityInfo, error) {
-	host, e1 := sanitizeBoundedText(spec.LocalHost, maxPortDetailBytes, false, ErrInvalidArgument)
-	user, e2 := sanitizeBoundedText(spec.LocalUser, maxPortTokenLen, false, ErrInvalidArgument)
-	uid, e3 := sanitizeBoundedText(spec.LocalUID, maxPortTokenLen, true, ErrInvalidArgument)
-	home, e4 := sanitizeBoundedText(spec.HomeDir, maxPortDetailBytes, false, ErrInvalidArgument)
-	err := firstErr(e1, e2, e3, e4)
-	return pickIf(err == nil, LocalIdentityInfo{LocalIdentityInfoSpec{host, user, uid, home}, true}, LocalIdentityInfo{}), err
+	host, user, uid, home, err := pc.ValidateLocalIdentityFields(spec.LocalHost, spec.LocalUser, spec.LocalUID, spec.HomeDir, ErrInvalidArgument)
+	return pc.PickIf(err == nil, LocalIdentityInfo{LocalIdentityInfoSpec{host, user, uid, home}, true}, LocalIdentityInfo{}), err
 }
 func (i LocalIdentityInfo) IsValid() bool {
 	return i.valid && i.s.LocalHost != "" && i.s.LocalUser != "" && i.s.HomeDir != ""
@@ -93,8 +84,6 @@ type EnvPort interface {
 	LookupLocalIdentity() (LocalIdentityInfo, error)
 }
 
-type processEnvEntry struct{ key, value string }
-
 // ProcessSpecInput 是构造不可变 ProcessSpec 的显式入参规格（超时统一使用 algebraic.Duration）。
 type ProcessSpecInput struct {
 	Command        string                               `json:"command"`
@@ -113,7 +102,7 @@ type ProcessSpec struct {
 	command        string
 	args           []string
 	workDir        algebraic.Option[pathalg.LocalDir]
-	env            []processEnvEntry
+	env            []pc.ProcessEnvEntry
 	timeout        algebraic.Option[algebraic.Duration]
 	maxOutputBytes uint64
 	valid          bool
@@ -121,42 +110,14 @@ type ProcessSpec struct {
 
 // NewProcessSpec 校验命令路径、参数向量、工作目录、环境变量、超时与输出上限并构造 ProcessSpec。
 func NewProcessSpec(in ProcessSpecInput) (ProcessSpec, error) {
-	cmd, e1 := sanitizeBoundedText(in.Command, maxPortDetailBytes, false, ErrInvalidArgument)
-	args, e2 := validateProcessArgs(in.Args)
-	maxOut, e3 := validateProcessOpts(in.WorkDir, in.Timeout, in.MaxOutputBytes)
-	env, e4 := canonicalizeProcessEnv(in.Env)
-	if err := firstErr(e1, e2, e3, e4); err != nil {
+	cmd, e1 := pc.SanitizeBoundedText(in.Command, maxPortDetailBytes, false, ErrInvalidArgument)
+	args, e2 := pc.ValidateProcessArgs(in.Args, ErrInvalidArgument)
+	maxOut, e3 := pc.ValidateProcessOpts(in.WorkDir, in.Timeout, in.MaxOutputBytes, ErrInvalidArgument)
+	env, e4 := pc.CanonicalizeProcessEnv(in.Env, ErrInvalidArgument)
+	if err := pc.FirstErr(e1, e2, e3, e4); err != nil {
 		return ProcessSpec{}, err
 	}
 	return ProcessSpec{command: cmd, args: args, workDir: in.WorkDir, env: env, timeout: in.Timeout, maxOutputBytes: maxOut, valid: true}, nil
-}
-func validateProcessArgs(raw []string) ([]string, error) {
-	if len(raw) > maxProcessArgs || slices.ContainsFunc(raw, func(a string) bool { return len(a) > maxPortEnvValBytes || hasForbiddenControl(a) }) {
-		return nil, fieldErr(ErrInvalidArgument, "args")
-	}
-	return cloneSliceNilIfEmpty(raw), nil
-}
-func validateProcessOpts(wd algebraic.Option[pathalg.LocalDir], to algebraic.Option[algebraic.Duration], mo algebraic.Option[uint64]) (uint64, error) {
-	d, hasD := wd.Get()
-	t, hasT := to.Get()
-	maxOut := mo.OrElse(defaultProcessMaxOutputBytes)
-	if (hasD && !d.IsValid()) || (hasT && !t.IsPositive()) || maxOut == 0 || maxOut > maxProcessOutputBytes {
-		return 0, fieldErr(ErrInvalidArgument, "process_spec")
-	}
-	return maxOut, nil
-}
-func canonicalizeProcessEnv(raw map[string]string) ([]processEnvEntry, error) {
-	if len(raw) > maxPortEnvCount {
-		return nil, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonCountLimit, domi18n.Str("kind", "env"), domi18n.Int("count", len(raw)), domi18n.Int("limit", maxPortEnvCount))
-	}
-	var out []processEnvEntry
-	for _, k := range slices.Sorted(maps.Keys(raw)) {
-		if v := raw[k]; !isValidASCIIToken(k, maxPortTokenLen) || slices.Contains([]byte(k), '=') || len(v) > maxPortEnvValBytes || hasForbiddenControl(v) {
-			return nil, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "env"), domi18n.BoundStr("value", k))
-		}
-		out = append(out, processEnvEntry{k, raw[k]})
-	}
-	return out, nil
 }
 func (p ProcessSpec) IsValid() bool                                 { return p.valid && p.command != "" && p.maxOutputBytes > 0 }
 func (p ProcessSpec) IsZero() bool                                  { return !p.IsValid() }
@@ -164,19 +125,15 @@ func (p ProcessSpec) Command() string                               { return p.c
 func (p ProcessSpec) Args() []string                                { return slices.Clone(p.args) }
 func (p ProcessSpec) WorkDir() algebraic.Option[pathalg.LocalDir]   { return p.workDir }
 func (p ProcessSpec) Timeout() algebraic.Option[algebraic.Duration] { return p.timeout }
-func (p ProcessSpec) MaxOutputBytes() uint64                        { return pickIf(p.IsValid(), p.maxOutputBytes, 0) }
+func (p ProcessSpec) MaxOutputBytes() uint64                        { return pc.PickIf(p.IsValid(), p.maxOutputBytes, 0) }
 func (p ProcessSpec) Env() map[string]string {
-	if !p.IsValid() || len(p.env) == 0 {
+	if !p.IsValid() {
 		return nil
 	}
-	out := make(map[string]string, len(p.env))
-	for _, kv := range p.env {
-		out[kv.key] = kv.value
-	}
-	return out
+	return pc.EnvEntriesToMap(p.env)
 }
 func (p ProcessSpec) Equal(o ProcessSpec) bool {
-	return p.IsValid() && o.IsValid() && p.command == o.command && slices.Equal(p.args, o.args) && optEqualFunc(p.workDir, o.workDir, pathalg.LocalDir.Equal) && slices.Equal(p.env, o.env) && optEqualFunc(p.timeout, o.timeout, algebraic.Duration.Equal) && p.maxOutputBytes == o.maxOutputBytes
+	return p.IsValid() && o.IsValid() && p.command == o.command && slices.Equal(p.args, o.args) && pc.OptEqualFunc(p.workDir, o.workDir, pathalg.LocalDir.Equal) && slices.Equal(p.env, o.env) && pc.OptEqualFunc(p.timeout, o.timeout, algebraic.Duration.Equal) && p.maxOutputBytes == o.maxOutputBytes
 }
 
 // ProcessResultSpec 是构造不可变 ProcessResult 的显式入参规格。
@@ -200,18 +157,20 @@ func NewProcessResult(spec ProcessResultSpec) (ProcessResult, error) {
 	if spec.ExitStatus == nil || !spec.ExitStatus.IsValid() {
 		return ProcessResult{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "exit_status"))
 	}
-	spec.Stdout, spec.Stderr = cloneSliceNilIfEmpty(spec.Stdout), cloneSliceNilIfEmpty(spec.Stderr)
+	spec.Stdout, spec.Stderr = pc.CloneSliceNilIfEmpty(spec.Stdout), pc.CloneSliceNilIfEmpty(spec.Stderr)
 	return ProcessResult{s: spec, valid: true}, nil
 }
 func (r ProcessResult) IsValid() bool {
 	return r.valid && r.s.ExitStatus != nil && r.s.ExitStatus.IsValid()
 }
-func (r ProcessResult) IsZero() bool                     { return !r.IsValid() }
-func (r ProcessResult) ExitStatus() execution.ExitStatus { return orZero(r.IsValid(), r.s.ExitStatus) }
-func (r ProcessResult) Succeeded() bool                  { return r.IsValid() && r.s.ExitStatus.IsSuccess() }
-func (r ProcessResult) Stdout() []byte                   { return bytes.Clone(r.s.Stdout) }
-func (r ProcessResult) Stderr() []byte                   { return bytes.Clone(r.s.Stderr) }
-func (r ProcessResult) Truncated() bool                  { return r.IsValid() && r.s.Truncated }
+func (r ProcessResult) IsZero() bool { return !r.IsValid() }
+func (r ProcessResult) ExitStatus() execution.ExitStatus {
+	return pc.OrZero(r.IsValid(), r.s.ExitStatus)
+}
+func (r ProcessResult) Succeeded() bool { return r.IsValid() && r.s.ExitStatus.IsSuccess() }
+func (r ProcessResult) Stdout() []byte  { return bytes.Clone(r.s.Stdout) }
+func (r ProcessResult) Stderr() []byte  { return bytes.Clone(r.s.Stderr) }
+func (r ProcessResult) Truncated() bool { return r.IsValid() && r.s.Truncated }
 func (r ProcessResult) Equal(o ProcessResult) bool {
 	return r.IsValid() && o.IsValid() && execution.EqualExitStatus(r.s.ExitStatus, o.s.ExitStatus) && bytes.Equal(r.s.Stdout, o.s.Stdout) && bytes.Equal(r.s.Stderr, o.s.Stderr) && r.s.Truncated == o.s.Truncated
 }
@@ -240,8 +199,8 @@ func NewTerminalSize(cols, rows uint16) (TerminalSize, error) {
 }
 func (s TerminalSize) IsValid() bool { return s.valid && s.cols > 0 && s.rows > 0 }
 func (s TerminalSize) IsZero() bool  { return !s.IsValid() }
-func (s TerminalSize) Cols() uint16  { return orZero(s.IsValid(), s.cols) }
-func (s TerminalSize) Rows() uint16  { return orZero(s.IsValid(), s.rows) }
+func (s TerminalSize) Cols() uint16  { return pc.OrZero(s.IsValid(), s.cols) }
+func (s TerminalSize) Rows() uint16  { return pc.OrZero(s.IsValid(), s.rows) }
 func (s TerminalSize) Equal(o TerminalSize) bool {
 	return s.IsValid() && o.IsValid() && s.cols == o.cols && s.rows == o.rows
 }

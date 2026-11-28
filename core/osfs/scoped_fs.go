@@ -1,21 +1,19 @@
 package osfs
 
 import (
-	"bytes"
-	"cmp"
 	"errors"
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/ports"
 	"io"
 	"io/fs"
-	"math"
 	"os"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // ScopedFS 是基于 Go *os.Root 的沙箱本地文件系统适配器，仅实现 ports.ScopedRootFS（零值失败关闭）。
@@ -44,7 +42,7 @@ func (s *ScopedFS) WithRoot(dir pathalg.LocalDir, fn func(root ports.RootHandle)
 		return ports.ErrNilCallback
 	}
 	if s == nil || !s.valid || !dir.IsValid() {
-		return errField(ports.ErrInvalidArgument, "root_dir")
+		return osfsutil.ErrField(ports.ErrInvalidArgument, "root_dir")
 	}
 	nativeDir, err := localPathToNativeOS(dir.Kind(), dir.String())
 	if err != nil {
@@ -52,14 +50,14 @@ func (s *ScopedFS) WithRoot(dir pathalg.LocalDir, fn func(root ports.RootHandle)
 	}
 	osRoot, err := os.OpenRoot(nativeDir)
 	if err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	handle := &rootHandle{root: osRoot}
 	handle.active.Store(true)
 	defer func() {
 		handle.active.Store(false)
 		if closeErr := osRoot.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
-			retErr = errors.Join(retErr, mapOSError(closeErr))
+			retErr = errors.Join(retErr, osfsutil.MapOSError(closeErr))
 		}
 	}()
 	return fn(handle)
@@ -71,13 +69,13 @@ type rootHandle struct {
 }
 
 func (h *rootHandle) checkActive() error {
-	return pickIf[error](h != nil && h.active.Load() && h.root != nil, nil, ports.ErrHandleExpired)
+	return osfsutil.PickIf[error](h != nil && h.active.Load() && h.root != nil, nil, ports.ErrHandleExpired)
 }
 func (h *rootHandle) checkActiveDest(dest pathalg.LocalRootedDest) error {
 	if err := h.checkActive(); err != nil {
 		return err
 	}
-	return pickIf[error](dest.IsValid(), nil, errField(ports.ErrInvalidArgument, "dest"))
+	return osfsutil.PickIf[error](dest.IsValid(), nil, osfsutil.ErrField(ports.ErrInvalidArgument, "dest"))
 }
 func (h *rootHandle) prepareDest(dest pathalg.LocalRootedDest) error {
 	if err := h.checkActiveDest(dest); err != nil {
@@ -96,12 +94,12 @@ func (h *rootHandle) prepareDest(dest pathalg.LocalRootedDest) error {
 func (h *rootHandle) ReadAllBounded(dest pathalg.LocalRootedDest, limits ports.ReadLimits) (data []byte, err error) {
 	err = h.WithReadRegular(dest, limits, func(r ports.BoundedReadHandle, _ int64) (rErr error) {
 		data, rErr = io.ReadAll(r)
-		return mapOSError(rErr)
+		return osfsutil.MapOSError(rErr)
 	})
 	return data, err
 }
 func (h *rootHandle) checkDestCB(d pathalg.LocalRootedDest, fnNil bool) error {
-	return pickIf[error](fnNil, ports.ErrNilCallback, h.checkActiveDest(d))
+	return osfsutil.PickIf[error](fnNil, ports.ErrNilCallback, h.checkActiveDest(d))
 }
 
 // WithReadRegular 以有界随机只读句柄在同步回调内借出沙箱常规文件（支持顺序读与并发安全 ReadAt），退出即失效关闭。
@@ -123,10 +121,10 @@ func (h *rootHandle) WithReadRegular(dest pathalg.LocalRootedDest, limits ports.
 	defer func() { active.Store(false); _ = f.Close() }()
 	st, err := f.Stat()
 	if err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
-	if st.Size() > limits.MaxBytes() {
-		return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyCommonSizeLimit, domi18n.BoundStr("kind", dest.String()), domi18n.Int64("size", st.Size()), domi18n.Int64("limit", limits.MaxBytes()))
+	if err := osfsutil.CheckReadSizeLimit(dest.String(), st.Size(), limits.MaxBytes()); err != nil {
+		return err
 	}
 	active.Store(true)
 	return fn(&borrowedReader{r: f, remaining: limits.MaxBytes(), maxBytes: limits.MaxBytes(), limited: true, active: &active}, st.Size())
@@ -140,11 +138,11 @@ func (h *rootHandle) CreateExclusive(dest pathalg.LocalRootedDest, perm fs.FileM
 	if err := h.checkDestCB(dest, fn == nil); err != nil {
 		return err
 	}
-	f, err := openLeafInRootOS(h.root, dest, leafOpCreateExcl, sanitizeFilePerm(perm, defaultFilePerm))
+	f, err := openLeafInRootOS(h.root, dest, leafOpCreateExcl, osfsutil.SanitizeFilePerm(perm, defaultFilePerm))
 	if err != nil {
 		return err
 	}
-	return h.writeScopedFile(f, dest, zeroVal[pathalg.LocalRootedDest](), fn)
+	return h.writeScopedFile(f, dest, osfsutil.Zero[pathalg.LocalRootedDest](), fn)
 }
 
 // AtomicReplace 在同目录下经随机临时文件刷盘后原子替换目标文件（绝不锁目标文件本身）。
@@ -161,11 +159,11 @@ func (h *rootHandle) AtomicReplace(dest pathalg.LocalRootedDest, perm fs.FileMod
 	if _, err := checkLstatKind(h.root, dest.String(), false, true); err != nil {
 		return err
 	}
-	tmpDest, err := makeTempDestInSameDir(dest)
+	tmpDest, err := osfsutil.MakeTempDestInSameDir(dest)
 	if err != nil {
 		return err
 	}
-	f, err := openLeafInRootOS(h.root, tmpDest, leafOpCreateExcl, sanitizeFilePerm(perm, defaultFilePerm))
+	f, err := openLeafInRootOS(h.root, tmpDest, leafOpCreateExcl, osfsutil.SanitizeFilePerm(perm, defaultFilePerm))
 	if err != nil {
 		return err
 	}
@@ -177,27 +175,14 @@ func (h *rootHandle) WriteChunk(dest pathalg.LocalRootedDest, offset int64, r io
 	if err := h.checkActiveDest(dest); err != nil {
 		return 0, err
 	}
-	if r == nil || offset < 0 || length < 0 || offset > math.MaxInt64-length || perm == 0 || perm != perm.Perm() {
-		return 0, errField(ports.ErrInvalidArgument, "write_chunk")
+	if err := osfsutil.ValidateWriteChunkArgs(r, offset, length, perm); err != nil {
+		return 0, err
 	}
 	f, err := openLeafInRootOS(h.root, dest, leafOpWriteChunk, perm)
 	if err != nil {
 		return 0, err
 	}
-	var written int64
-	if length > 0 {
-		if _, err = f.Seek(offset, io.SeekStart); err == nil {
-			written, err = io.CopyN(f, r, length)
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-		}
-	}
-	syncErr, closeErr := f.Sync(), f.Close()
-	if err != nil {
-		return written, mapOSError(err)
-	}
-	return written, mapOSError(errors.Join(syncErr, closeErr))
+	return osfsutil.WriteChunkSyncClose(f, offset, r, length)
 }
 
 // Rename 在沙箱根内原子重命名 oldDest -> newDest（非软链校验 + os.Root.Rename + 父目录同步）。
@@ -207,7 +192,7 @@ func (h *rootHandle) Rename(oldDest, newDest pathalg.LocalRootedDest) error {
 	}
 	srcInfo, err := h.root.Lstat(oldDest.String())
 	if err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	if srcInfo.Mode()&fs.ModeSymlink != 0 {
 		return domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", oldDest.String()))
@@ -216,11 +201,10 @@ func (h *rootHandle) Rename(oldDest, newDest pathalg.LocalRootedDest) error {
 		return err
 	}
 	if err := h.root.Rename(oldDest.String(), newDest.String()); err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	err = syncRootParentDirOS(h.root, newDest)
-	oldP, hasOld := oldDest.Parent()
-	if newP, hasNew := newDest.Parent(); hasOld != hasNew || (hasOld && !oldP.Equal(newP)) {
+	if osfsutil.NeedsDualParentSync(oldDest, newDest) {
 		err = errors.Join(err, syncRootParentDirOS(h.root, oldDest))
 	}
 	return err
@@ -247,12 +231,12 @@ func (h *rootHandle) writeScopedFile(f *os.File, writeDest, renameTarget pathalg
 	syncErr := f.Sync()
 	openFile = nil
 	if err := errors.Join(syncErr, f.Close()); err != nil {
-		return mapOSError(err)
+		return osfsutil.MapOSError(err)
 	}
 	syncDest := writeDest
 	if renameTarget.IsValid() {
 		if err := h.root.Rename(writeDest.String(), renameTarget.String()); err != nil {
-			return mapOSError(err)
+			return osfsutil.MapOSError(err)
 		}
 		syncDest = renameTarget
 	}
@@ -262,25 +246,18 @@ func (h *rootHandle) writeScopedFile(f *os.File, writeDest, renameTarget pathalg
 
 // AppendLine 以只追加语义向常规文件末尾单次写入 line + '\n'，严格拒绝内嵌 '\r' 或 '\n'。
 func (h *rootHandle) AppendLine(dest pathalg.LocalRootedDest, perm fs.FileMode, line []byte) error {
-	if bytes.ContainsAny(line, "\r\n") {
-		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyOSFSAppendNewline)
+	frame, err := osfsutil.BuildAppendFrame(line)
+	if err != nil {
+		return err
 	}
 	if err := h.checkActiveDest(dest); err != nil {
 		return err
 	}
-	f, err := openLeafInRootOS(h.root, dest, leafOpAppend, sanitizeFilePerm(perm, defaultFilePerm))
+	f, err := openLeafInRootOS(h.root, dest, leafOpAppend, osfsutil.SanitizeFilePerm(perm, defaultFilePerm))
 	if err != nil {
 		return err
 	}
-	frame := append(bytes.Clone(line), '\n')
-	if n, wErr := f.Write(frame); wErr != nil {
-		err = wErr
-	} else if n != len(frame) {
-		err = io.ErrShortWrite
-	} else {
-		err = f.Sync()
-	}
-	return mapOSError(errors.Join(err, f.Close()))
+	return osfsutil.WriteAndSyncClose(f, frame)
 }
 func (h *rootHandle) Stat(d pathalg.LocalRootedDest) (ports.LocalFileInfo, error) {
 	return h.statDest(d, false)
@@ -290,13 +267,13 @@ func (h *rootHandle) Lstat(d pathalg.LocalRootedDest) (ports.LocalFileInfo, erro
 }
 func (h *rootHandle) statDest(dest pathalg.LocalRootedDest, lstat bool) (ports.LocalFileInfo, error) {
 	if err := h.checkActiveDest(dest); err != nil {
-		return zeroVal[ports.LocalFileInfo](), err
+		return osfsutil.Zero[ports.LocalFileInfo](), err
 	}
-	fi, err := pickIf(lstat, h.root.Lstat, h.root.Stat)(dest.String())
+	fi, err := osfsutil.PickIf(lstat, h.root.Lstat, h.root.Stat)(dest.String())
 	if err != nil {
-		return zeroVal[ports.LocalFileInfo](), mapOSError(err)
+		return osfsutil.Zero[ports.LocalFileInfo](), osfsutil.MapOSError(err)
 	}
-	return fileInfoToLocalFileInfo(dest.Base(), fi)
+	return osfsutil.FileInfoToLocalFileInfo(dest.Base(), fi)
 }
 
 // ReadDir 按名称升序确定性列举沙箱目录内容；dir 为 None 时列举根目录自身，并发消失条目自动跳过。
@@ -316,33 +293,14 @@ func (h *rootHandle) ReadDir(dir algebraic.Option[pathalg.LocalRootedDest]) ([]p
 	}
 	f, err := h.root.Open(rel)
 	if err != nil {
-		return nil, mapOSError(err)
+		return nil, osfsutil.MapOSError(err)
 	}
 	defer func() { _ = f.Close() }()
 	raw, err := f.ReadDir(-1)
 	if err != nil {
-		return nil, mapOSError(err)
+		return nil, osfsutil.MapOSError(err)
 	}
-	return collectDirEntries(raw)
-}
-func collectDirEntries(raw []os.DirEntry) ([]ports.LocalDirEntry, error) {
-	out := make([]ports.LocalDirEntry, 0, len(raw))
-	for _, de := range raw {
-		info, iErr := de.Info()
-		if errors.Is(iErr, os.ErrNotExist) {
-			continue
-		}
-		if iErr != nil {
-			return nil, mapOSError(iErr)
-		}
-		entry, eErr := ports.NewLocalDirEntry(de.Name(), info.Mode(), info.Size())
-		if eErr != nil {
-			return nil, eErr
-		}
-		out = append(out, entry)
-	}
-	slices.SortFunc(out, func(a, b ports.LocalDirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
-	return out, nil
+	return osfsutil.CollectDirEntries(raw)
 }
 
 // MkdirAll 在沙箱根内逐段安全创建子目录树，拒绝穿透符号链接。
@@ -350,12 +308,12 @@ func (h *rootHandle) MkdirAll(dir pathalg.LocalRootedDest, perm fs.FileMode) err
 	if err := h.checkActiveDest(dir); err != nil {
 		return err
 	}
-	mode, segs := sanitizeFilePerm(perm, defaultDirPerm), dir.Segments()
+	mode, segs := osfsutil.SanitizeFilePerm(perm, defaultDirPerm), dir.Segments()
 	for i := range segs {
 		if err := mkdirSegmentInRootOS(h.root, segs[:i], segs[i], mode); err == nil {
 			continue
 		} else if !errors.Is(err, os.ErrExist) && !errors.Is(err, ports.ErrAlreadyExists) {
-			return mapOSError(err)
+			return osfsutil.MapOSError(err)
 		}
 		if _, err := checkLstatKind(h.root, strings.Join(segs[:i+1], "/"), true, false); err != nil {
 			return err
@@ -369,14 +327,10 @@ func (h *rootHandle) CreateSymlink(link pathalg.LocalRootedDest, target string) 
 	if err := h.prepareDest(link); err != nil {
 		return err
 	}
-	if err := pathalg.ValidateContainedSymlink(target, link.Depth()-1); err != nil {
-		return wrapS(ports.ErrInvalidArgument, err)
+	if err := osfsutil.ValidateCreateSymlinkTarget(link, target); err != nil {
+		return err
 	}
-	return mapOSError(h.root.Symlink(target, link.String()))
-}
-
-func isValidRFC3339Time(t time.Time) bool {
-	return !t.IsZero() && t.UTC().Year() >= 1 && t.UTC().Year() <= 9999
+	return osfsutil.MapOSError(h.root.Symlink(target, link.String()))
 }
 
 // Chtimes 修改沙箱内常规文件或目录的访问与修改时间（拒绝零值、越界年份与符号链接，支撑 scp -p）。
@@ -384,17 +338,17 @@ func (h *rootHandle) Chtimes(dest pathalg.LocalRootedDest, atime, mtime time.Tim
 	if err := h.prepareDest(dest); err != nil {
 		return err
 	}
-	if !isValidRFC3339Time(atime) || !isValidRFC3339Time(mtime) {
-		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPortsModTimeOutOfRange)
+	if err := osfsutil.ValidateChtimesArgs(atime, mtime); err != nil {
+		return err
 	}
-	if lst, err := h.root.Lstat(dest.String()); err != nil {
-		return mapOSError(err)
-	} else if lst.Mode()&fs.ModeSymlink != 0 {
-		return domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", dest.String()))
-	} else if !lst.Mode().IsRegular() && !lst.IsDir() {
-		return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", dest.String()))
+	lst, err := h.root.Lstat(dest.String())
+	if err != nil {
+		return osfsutil.MapOSError(err)
 	}
-	return mapOSError(h.root.Chtimes(dest.String(), atime, mtime))
+	if err := osfsutil.CheckChtimesLstatInfo(dest.String(), lst); err != nil {
+		return err
+	}
+	return osfsutil.MapOSError(h.root.Chtimes(dest.String(), atime, mtime))
 }
 
 // Remove 删除沙箱内单个文件或空目录；目标不存在时返回 ports.ErrNotFound。
@@ -402,25 +356,22 @@ func (h *rootHandle) Remove(dest pathalg.LocalRootedDest) error {
 	if err := h.prepareDest(dest); err != nil {
 		return err
 	}
-	return mapOSError(h.root.Remove(dest.String()))
+	return osfsutil.MapOSError(h.root.Remove(dest.String()))
 }
 func checkLstatKind(root *os.Root, rel string, wantDir, allowMissing bool) (os.FileInfo, error) {
 	lst, err := root.Lstat(rel)
 	if err != nil {
-		return nil, pickIf[error](allowMissing && errors.Is(err, os.ErrNotExist), nil, mapOSError(err))
+		return nil, osfsutil.PickIf[error](allowMissing && errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
 	}
-	if lst.Mode()&fs.ModeSymlink != 0 {
-		return nil, domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", rel))
-	}
-	if wantDir != lst.IsDir() || (!wantDir && !lst.Mode().IsRegular()) {
-		return nil, errWrongKind(rel, wantDir)
+	if err := osfsutil.CheckLstatInfo(rel, lst, wantDir); err != nil {
+		return nil, err
 	}
 	return lst, nil
 }
 func verifyRegularSameFile(root *os.Root, rel string, f *os.File, allowMissing bool) (bool, error) {
 	openSt, err := f.Stat()
 	if err != nil {
-		return false, mapOSError(err)
+		return false, osfsutil.MapOSError(err)
 	}
 	if !openSt.Mode().IsRegular() {
 		return false, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))

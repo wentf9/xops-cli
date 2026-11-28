@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
 // LockMode 定义句柄级本地文件锁的加锁模式（INV-A5）；零值 LockModeInvalid 严格失败关闭。
@@ -41,31 +42,9 @@ func NewReadLimits(maxBytes int64) (ReadLimits, error) {
 }
 func (l ReadLimits) IsValid() bool   { return l.valid && l.maxBytes > 0 }
 func (l ReadLimits) IsZero() bool    { return !l.IsValid() }
-func (l ReadLimits) MaxBytes() int64 { return orZero(l.IsValid(), l.maxBytes) }
+func (l ReadLimits) MaxBytes() int64 { return pc.OrZero(l.IsValid(), l.maxBytes) }
 func (l ReadLimits) Equal(o ReadLimits) bool {
 	return l.IsValid() && o.IsValid() && l.maxBytes == o.maxBytes
-}
-
-type localMeta struct {
-	name  string
-	size  int64
-	mode  fs.FileMode
-	valid bool
-}
-
-func (m localMeta) ok() bool            { return m.valid && m.name != "" && m.size >= 0 }
-func (m localMeta) eq(o localMeta) bool { return m.ok() && o.ok() && m == o }
-func validateLocalNameSize(name string, size int64) error {
-	if err := pathalg.ValidateLocalComponent(name); err != nil {
-		return domi18n.WrapS(ErrInvalidArgument, err, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "name"), domi18n.BoundStr("value", name))
-	}
-	return pickIf[error](size < 0, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "size")), nil)
-}
-func normalizeOptionalModTime(t time.Time) (time.Time, error) {
-	if !t.IsZero() && !isValidRFC3339Time(t) {
-		return time.Time{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyPortsModTimeOutOfRange)
-	}
-	return pickIf(t.IsZero(), time.Time{}, t.UTC().Round(0)), nil
 }
 
 // LocalFileInfoSpec 是构造不可变 LocalFileInfo 的显式入参规格。
@@ -81,50 +60,50 @@ type LocalFileInfoSpec struct {
 //xops:opaque
 //xops:failclosed
 type LocalFileInfo struct {
-	meta    localMeta
+	meta    pc.LocalMeta
 	modTime time.Time
 }
 
 // NewLocalFileInfo 校验名称分量、非负大小与合法时间戳并构造不可变 LocalFileInfo。
 func NewLocalFileInfo(spec LocalFileInfoSpec) (LocalFileInfo, error) {
-	modUTC, e2 := normalizeOptionalModTime(spec.ModTime)
-	err := firstErr(validateLocalNameSize(spec.Name, spec.Size), e2)
-	return pickIf(err == nil, LocalFileInfo{localMeta{spec.Name, spec.Size, spec.Mode, true}, modUTC}, LocalFileInfo{}), err
+	modUTC, e2 := pc.NormalizeOptionalModTime(spec.ModTime, ErrInvalidArgument)
+	err := pc.FirstErr(pc.ValidateLocalNameSize(spec.Name, spec.Size, ErrInvalidArgument), e2)
+	return pc.PickIf(err == nil, LocalFileInfo{pc.LocalMeta{Name: spec.Name, Size: spec.Size, Mode: spec.Mode, Valid: true}, modUTC}, LocalFileInfo{}), err
 }
-func (i LocalFileInfo) IsValid() bool      { return i.meta.ok() }
+func (i LocalFileInfo) IsValid() bool      { return i.meta.OK() }
 func (i LocalFileInfo) IsZero() bool       { return !i.IsValid() }
-func (i LocalFileInfo) Name() string       { return i.meta.name }
-func (i LocalFileInfo) Size() int64        { return orZero(i.IsValid(), i.meta.size) }
-func (i LocalFileInfo) Mode() fs.FileMode  { return orZero(i.IsValid(), i.meta.mode) }
-func (i LocalFileInfo) Perm() fs.FileMode  { return orZero(i.IsValid(), i.meta.mode.Perm()) }
+func (i LocalFileInfo) Name() string       { return i.meta.Name }
+func (i LocalFileInfo) Size() int64        { return pc.OrZero(i.IsValid(), i.meta.Size) }
+func (i LocalFileInfo) Mode() fs.FileMode  { return pc.OrZero(i.IsValid(), i.meta.Mode) }
+func (i LocalFileInfo) Perm() fs.FileMode  { return pc.OrZero(i.IsValid(), i.meta.Mode.Perm()) }
 func (i LocalFileInfo) ModTime() time.Time { return i.modTime }
-func (i LocalFileInfo) IsRegular() bool    { return i.IsValid() && i.meta.mode.IsRegular() }
-func (i LocalFileInfo) IsDir() bool        { return i.IsValid() && i.meta.mode.IsDir() }
-func (i LocalFileInfo) IsSymlink() bool    { return i.IsValid() && i.meta.mode&fs.ModeSymlink != 0 }
+func (i LocalFileInfo) IsRegular() bool    { return i.IsValid() && i.meta.Mode.IsRegular() }
+func (i LocalFileInfo) IsDir() bool        { return i.IsValid() && i.meta.Mode.IsDir() }
+func (i LocalFileInfo) IsSymlink() bool    { return i.IsValid() && i.meta.Mode&fs.ModeSymlink != 0 }
 func (i LocalFileInfo) Equal(o LocalFileInfo) bool {
-	return i.meta.eq(o.meta) && i.modTime.Equal(o.modTime)
+	return i.meta.Equal(o.meta) && i.modTime.Equal(o.modTime)
 }
 
 // LocalDirEntry 表示沙箱目录枚举返回的单个已校验目录项；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
-type LocalDirEntry struct{ meta localMeta }
+type LocalDirEntry struct{ meta pc.LocalMeta }
 
 // NewLocalDirEntry 校验目录项名称分量与非负大小并构造不可变 LocalDirEntry。
 func NewLocalDirEntry(name string, mode fs.FileMode, size int64) (LocalDirEntry, error) {
-	err := validateLocalNameSize(name, size)
-	return LocalDirEntry{meta: localMeta{name, size, mode, err == nil}}, err
+	err := pc.ValidateLocalNameSize(name, size, ErrInvalidArgument)
+	return LocalDirEntry{meta: pc.LocalMeta{Name: name, Size: size, Mode: mode, Valid: err == nil}}, err
 }
-func (e LocalDirEntry) IsValid() bool              { return e.meta.ok() }
+func (e LocalDirEntry) IsValid() bool              { return e.meta.OK() }
 func (e LocalDirEntry) IsZero() bool               { return !e.IsValid() }
-func (e LocalDirEntry) Name() string               { return e.meta.name }
-func (e LocalDirEntry) Mode() fs.FileMode          { return orZero(e.IsValid(), e.meta.mode) }
-func (e LocalDirEntry) Size() int64                { return orZero(e.IsValid(), e.meta.size) }
-func (e LocalDirEntry) IsRegular() bool            { return e.IsValid() && e.meta.mode.IsRegular() }
-func (e LocalDirEntry) IsDir() bool                { return e.IsValid() && e.meta.mode.IsDir() }
-func (e LocalDirEntry) IsSymlink() bool            { return e.IsValid() && e.meta.mode&fs.ModeSymlink != 0 }
-func (e LocalDirEntry) Equal(o LocalDirEntry) bool { return e.meta.eq(o.meta) }
+func (e LocalDirEntry) Name() string               { return e.meta.Name }
+func (e LocalDirEntry) Mode() fs.FileMode          { return pc.OrZero(e.IsValid(), e.meta.Mode) }
+func (e LocalDirEntry) Size() int64                { return pc.OrZero(e.IsValid(), e.meta.Size) }
+func (e LocalDirEntry) IsRegular() bool            { return e.IsValid() && e.meta.Mode.IsRegular() }
+func (e LocalDirEntry) IsDir() bool                { return e.IsValid() && e.meta.Mode.IsDir() }
+func (e LocalDirEntry) IsSymlink() bool            { return e.IsValid() && e.meta.Mode&fs.ModeSymlink != 0 }
+func (e LocalDirEntry) Equal(o LocalDirEntry) bool { return e.meta.Equal(o.meta) }
 
 // BoundedReadHandle 是同步闭包内借出的有界随机只读句柄（顺序 Reader + 并发安全 ReaderAt），退出后返回 ErrHandleExpired。
 type BoundedReadHandle interface {

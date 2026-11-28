@@ -6,13 +6,13 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
-// TUNUnitAny 表示由对端动态分配 TUN/TAP 单元号（对应 OpenSSH -w any:any）；maxTUNUnit 为显式单元号上限。
-const TUNUnitAny, maxTUNUnit uint32 = 0x7fffffff, 4096
+// TUNUnitAny 表示由对端动态分配 TUN/TAP 单元号（对应 OpenSSH -w any:any）。
+const TUNUnitAny uint32 = pc.TUNUnitAny
 
 // TUNMode 标识 OpenSSH tun@openssh.com 隧道工作模式（L3 点对点 / L2 以太网）；零值 TUNModeInvalid 失败关闭。
 //
@@ -38,19 +38,18 @@ type TUNSpec struct {
 
 // NewTUNSpec 校验 TUN 模式与合法单元号（0..4096 或 TUNUnitAny）并构造不可变 TUNSpec。
 func NewTUNSpec(mode TUNMode, localUnit, remoteUnit uint32) (TUNSpec, error) {
-	if !mode.IsValid() || !isValidTUNUnit(localUnit) || !isValidTUNUnit(remoteUnit) {
-		return TUNSpec{}, fieldErr(ErrInvalidArgument, "tun_spec")
+	if !mode.IsValid() || !pc.IsValidTUNUnit(localUnit) || !pc.IsValidTUNUnit(remoteUnit) {
+		return TUNSpec{}, pc.FieldErr(ErrInvalidArgument, "tun_spec")
 	}
 	return TUNSpec{mode: mode, localUnit: localUnit, remoteUnit: remoteUnit, valid: true}, nil
 }
-func isValidTUNUnit(u uint32) bool { return u <= maxTUNUnit || u == TUNUnitAny }
 func (s TUNSpec) IsValid() bool {
-	return s.valid && s.mode.IsValid() && isValidTUNUnit(s.localUnit) && isValidTUNUnit(s.remoteUnit)
+	return s.valid && s.mode.IsValid() && pc.IsValidTUNUnit(s.localUnit) && pc.IsValidTUNUnit(s.remoteUnit)
 }
 func (s TUNSpec) IsZero() bool       { return !s.IsValid() }
-func (s TUNSpec) Mode() TUNMode      { return orZero(s.IsValid(), s.mode) }
-func (s TUNSpec) LocalUnit() uint32  { return orZero(s.IsValid(), s.localUnit) }
-func (s TUNSpec) RemoteUnit() uint32 { return orZero(s.IsValid(), s.remoteUnit) }
+func (s TUNSpec) Mode() TUNMode      { return pc.OrZero(s.IsValid(), s.mode) }
+func (s TUNSpec) LocalUnit() uint32  { return pc.OrZero(s.IsValid(), s.localUnit) }
+func (s TUNSpec) RemoteUnit() uint32 { return pc.OrZero(s.IsValid(), s.remoteUnit) }
 func (s TUNSpec) Equal(o TUNSpec) bool {
 	return s.IsValid() && o.IsValid() && s.mode == o.mode && s.localUnit == o.localUnit && s.remoteUnit == o.remoteUnit
 }
@@ -114,7 +113,7 @@ func NewPrivilegeRequest(spec PrivilegeRequestSpec) (PrivilegeRequest, error) {
 	u, hasU := spec.TargetUser.Get()
 	d, hasD := spec.Timeout.Get()
 	if !spec.Method.IsValid() || !spec.Command.IsValid() || (hasU && !u.IsValid()) || (hasD && !d.IsPositive()) {
-		return PrivilegeRequest{}, fieldErr(ErrInvalidArgument, "privilege_request")
+		return PrivilegeRequest{}, pc.FieldErr(ErrInvalidArgument, "privilege_request")
 	}
 	return PrivilegeRequest{s: spec, valid: true}, nil
 }
@@ -122,13 +121,13 @@ func (r PrivilegeRequest) IsValid() bool {
 	return r.valid && r.s.Method.IsValid() && r.s.Command.IsValid()
 }
 func (r PrivilegeRequest) IsZero() bool                                  { return !r.IsValid() }
-func (r PrivilegeRequest) Method() PrivilegeMethod                       { return orZero(r.IsValid(), r.s.Method) }
+func (r PrivilegeRequest) Method() PrivilegeMethod                       { return pc.OrZero(r.IsValid(), r.s.Method) }
 func (r PrivilegeRequest) Command() execution.CommandPlan                { return r.s.Command }
 func (r PrivilegeRequest) TargetUser() algebraic.Option[option.Username] { return r.s.TargetUser }
 func (r PrivilegeRequest) NonInteractive() bool                          { return r.IsValid() && r.s.NonInteractive }
 func (r PrivilegeRequest) Timeout() algebraic.Option[algebraic.Duration] { return r.s.Timeout }
 func (r PrivilegeRequest) Equal(o PrivilegeRequest) bool {
-	return r.IsValid() && o.IsValid() && r.s.Method == o.s.Method && r.s.Command.Equal(o.s.Command) && optEqualFunc(r.s.TargetUser, o.s.TargetUser, option.Username.Equal) && r.s.NonInteractive == o.s.NonInteractive && optEqualFunc(r.s.Timeout, o.s.Timeout, algebraic.Duration.Equal)
+	return r.IsValid() && o.IsValid() && r.s.Method == o.s.Method && r.s.Command.Equal(o.s.Command) && pc.OptEqualFunc(r.s.TargetUser, o.s.TargetUser, option.Username.Equal) && r.s.NonInteractive == o.s.NonInteractive && pc.OptEqualFunc(r.s.Timeout, o.s.Timeout, algebraic.Duration.Equal)
 }
 
 // PrivilegeEscalationPort 定义远端提权执行（sudo/su/doas）出站端口（P3-T2 <-> P4-T1 sshnet/priv）。
@@ -160,14 +159,9 @@ type ShellProbeResult struct {
 
 // NewShellProbeResult 校验方言/解释器兼容性矩阵、探测阶段（1 或 2）与可选元信息并构造不可变结果。
 func NewShellProbeResult(spec ShellProbeResultSpec) (ShellProbeResult, error) {
-	if !spec.Dialect.IsValid() || !spec.Interpreter.IsValid() || (spec.ProbeStage != 1 && spec.ProbeStage != 2) ||
-		(spec.OSFamily != "" && !isValidASCIIToken(spec.OSFamily, maxPortTokenLen)) {
-		return ShellProbeResult{}, fieldErr(ErrInvalidArgument, "shell_probe_result")
-	}
-	profile, e1 := execution.NewLaunchProfile(execution.LaunchProfileSpec{Dialect: algebraic.Some(spec.Dialect), Interpreter: spec.Interpreter, Login: execution.LoginModeInherit})
-	banner, e2 := sanitizeBoundedText(spec.RawBanner, maxPortDetailBytes, true, ErrInvalidArgument)
-	if err := firstErr(e1, e2); err != nil {
-		return ShellProbeResult{}, domi18n.WrapSentinel(ErrInvalidArgument, err)
+	profile, banner, err := pc.ValidateShellProbeFields(spec.Dialect, spec.Interpreter, spec.OSFamily, spec.ProbeStage, spec.RawBanner, ErrInvalidArgument)
+	if err != nil {
+		return ShellProbeResult{}, err
 	}
 	spec.RawBanner = banner
 	return ShellProbeResult{s: spec, profile: profile, valid: true}, nil
@@ -175,16 +169,18 @@ func NewShellProbeResult(spec ShellProbeResultSpec) (ShellProbeResult, error) {
 func (r ShellProbeResult) IsValid() bool {
 	return r.valid && r.profile.IsValid() && r.s.Dialect.IsValid()
 }
-func (r ShellProbeResult) IsZero() bool                     { return !r.IsValid() }
-func (r ShellProbeResult) Dialect() execution.LaunchDialect { return orZero(r.IsValid(), r.s.Dialect) }
+func (r ShellProbeResult) IsZero() bool { return !r.IsValid() }
+func (r ShellProbeResult) Dialect() execution.LaunchDialect {
+	return pc.OrZero(r.IsValid(), r.s.Dialect)
+}
 func (r ShellProbeResult) Interpreter() execution.Interpreter {
-	return orZero(r.IsValid(), r.s.Interpreter)
+	return pc.OrZero(r.IsValid(), r.s.Interpreter)
 }
 func (r ShellProbeResult) LaunchProfile() execution.LaunchProfile {
-	return orZero(r.IsValid(), r.profile)
+	return pc.OrZero(r.IsValid(), r.profile)
 }
 func (r ShellProbeResult) OSFamily() string  { return r.s.OSFamily }
-func (r ShellProbeResult) ProbeStage() uint8 { return orZero(r.IsValid(), r.s.ProbeStage) }
+func (r ShellProbeResult) ProbeStage() uint8 { return pc.OrZero(r.IsValid(), r.s.ProbeStage) }
 func (r ShellProbeResult) RawBanner() string { return r.s.RawBanner }
 func (r ShellProbeResult) Equal(o ShellProbeResult) bool {
 	return r.IsValid() && o.IsValid() && r.profile.Equal(o.profile) && r.s == o.s

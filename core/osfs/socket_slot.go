@@ -3,12 +3,13 @@ package osfs
 import (
 	"context"
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/ports"
 	"net"
 	"os"
 	"sync/atomic"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 const defaultSocketProbeTimeout = 2 * time.Second
@@ -28,10 +29,7 @@ const (
 )
 
 // String 返回 SocketProbeStatus 的可读名称。
-func (s SocketProbeStatus) String() string {
-	names := [5]string{"unknown", "missing", "not_socket", "live", "stale"}
-	return pickIf(int(s) < len(names), names[min(int(s), len(names)-1)], "unknown")
-}
+func (s SocketProbeStatus) String() string { return osfsutil.SocketProbeStatusString(uint8(s)) }
 
 // IsValid 报告 s 是否为已判明的有效探测状态（零值 SocketProbeUnknown 返回 false）。
 func (s SocketProbeStatus) IsValid() bool { return s >= SocketProbeMissing && s <= SocketProbeStale }
@@ -45,7 +43,7 @@ type PeerCred struct {
 	hasUID, hasGID, hasPID, valid bool
 }
 
-func credUint32(ok bool, v uint32) (uint32, bool) { return pickIf(ok, v, 0), ok }
+func credUint32(ok bool, v uint32) (uint32, bool) { return osfsutil.PickIf(ok, v, 0), ok }
 func (c PeerCred) IsValid() bool                  { return c.valid }
 func (c PeerCred) IsZero() bool                   { return !c.valid }
 func (c PeerCred) HasUID() bool                   { return c.valid && c.hasUID }
@@ -67,16 +65,16 @@ func VerifyUnixPeerCurrentUser(c *net.UnixConn) (PeerCred, error) {
 //xops:syncclosure
 func runPeerCredControl(conn *net.UnixConn, op func(fd uintptr) (PeerCred, error)) (PeerCred, error) {
 	if conn == nil {
-		return PeerCred{}, errFieldNil(ports.ErrInvalidArgument, "unix_conn")
+		return PeerCred{}, osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "unix_conn")
 	}
 	rawConn, err := conn.SyscallConn()
 	if err != nil {
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, err, "SyscallConn")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "SyscallConn")
 	}
 	var cred PeerCred
 	var opErr error
 	if ctrlErr := rawConn.Control(func(fd uintptr) { cred, opErr = op(fd) }); ctrlErr != nil {
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, ctrlErr, "RawConn.Control")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, ctrlErr, "RawConn.Control")
 	}
 	return cred, opErr
 }
@@ -120,7 +118,7 @@ func (s *SocketSlot) AcceptVerified() (*net.UnixConn, PeerCred, error) {
 }
 func verifyUnixConnPeer(conn *net.UnixConn, err error) (*net.UnixConn, PeerCred, error) {
 	if err != nil {
-		return nil, PeerCred{}, mapOSError(err)
+		return nil, PeerCred{}, osfsutil.MapOSError(err)
 	}
 	cred, err := VerifyUnixPeerCurrentUser(conn)
 	if err != nil {
@@ -128,16 +126,6 @@ func verifyUnixConnPeer(conn *net.UnixConn, err error) (*net.UnixConn, PeerCred,
 		return nil, PeerCred{}, err
 	}
 	return conn, cred, nil
-}
-func validateSocketCtxPath(ctx context.Context, path ControlSocketPath) error {
-	switch {
-	case ctx == nil:
-		return ports.ErrNilContext
-	case !path.IsValid():
-		return errField(ErrInvalidControlPath, "control_socket_path")
-	default:
-		return ctx.Err()
-	}
 }
 
 // WithSocketSlot 在目录锁保护下独占绑定本地 AF_UNIX 套接字并在同步闭包内借出 SocketSlot；
@@ -149,7 +137,7 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
-	if err := validateSocketCtxPath(ctx, path); err != nil {
+	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return err
 	}
 	var slot *SocketSlot
@@ -173,79 +161,56 @@ func WithSocketSlot(ctx context.Context, path ControlSocketPath, opts SocketSlot
 	return fn(slot)
 }
 func releaseSocketSlot(path ControlSocketPath, origID socketFileID, uln *net.UnixListener) error {
-	var unlinkErr, closeErr error
-	closed := false
-	lockErr := withSocketDirLockOS(context.Background(), path.Dir(), false, func() error {
-		unlinkErr = unlinkSameSocket(path.NativePath(), origID)
-		closeErr, closed = closeUnixListenerSafe(uln), true
-		if unlinkErr != nil && isSocketUnlinkRetryableOS(unlinkErr) {
-			unlinkErr = unlinkSameSocket(path.NativePath(), origID)
-		}
-		return nil
-	})
-	if !closed {
-		closeErr = closeUnixListenerSafe(uln)
-	}
-	if errors.Is(lockErr, os.ErrNotExist) || errors.Is(lockErr, ports.ErrNotFound) {
-		lockErr = nil
-	}
-	return errors.Join(lockErr, unlinkErr, closeErr)
+	return osfsutil.ReleaseSocketSlot(
+		withSocketDirLockOS,
+		path.Dir(),
+		func() error { return unlinkSameSocket(path.NativePath(), origID) },
+		func() error { return closeUnixListenerSafe(uln) },
+		isSocketUnlinkRetryableOS,
+	)
 }
 
 // ProbeStaleUnixSocket 对本地 AF_UNIX 套接字执行 fail-closed 存活/陈旧探测。
 func ProbeStaleUnixSocket(ctx context.Context, path ControlSocketPath) (SocketProbeStatus, error) {
-	if err := validateSocketCtxPath(ctx, path); err != nil {
+	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return SocketProbeUnknown, err
 	}
-	origID, status, err := inspectSocketEntryOS(path.NativePath())
-	if err != nil || status != SocketProbeUnknown {
-		return status, err
-	}
-	probeCtx, cancel := ctx, func() {}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		probeCtx, cancel = context.WithTimeout(ctx, defaultSocketProbeTimeout)
-	}
-	defer cancel()
-	var dialer net.Dialer
-	conn, dialErr := dialer.DialUnix(probeCtx, "unix", nil, &net.UnixAddr{Net: "unix", Name: path.NativePath()})
-	switch {
-	case dialErr == nil:
-		_ = conn.Close()
-		return SocketProbeLive, nil
-	case errors.Is(dialErr, os.ErrNotExist):
-		return SocketProbeMissing, nil
-	case !isConnRefusedOS(dialErr):
-		return SocketProbeUnknown, dialErr
-	}
-	currID, status, err := inspectSocketEntryOS(path.NativePath())
-	if err != nil || status != SocketProbeUnknown {
-		return status, err
-	}
-	return pickIf(sameSocketFileID(origID, currID), SocketProbeStale, SocketProbeUnknown), nil
+	st, err := osfsutil.ProbeSocketState(ctx, defaultSocketProbeTimeout,
+		func() (socketFileID, uint8, error) {
+			id, s, iErr := inspectSocketEntryOS(path.NativePath())
+			return id, uint8(s), iErr
+		},
+		func(pCtx context.Context) error {
+			var dialer net.Dialer
+			conn, dErr := dialer.DialUnix(pCtx, "unix", nil, &net.UnixAddr{Net: "unix", Name: path.NativePath()})
+			if dErr == nil {
+				_ = conn.Close()
+			}
+			return dErr
+		},
+		isConnRefusedOS, sameSocketFileID)
+	return SocketProbeStatus(st), err
 }
 
 // PruneStaleUnixSocket 在目录锁内复核并安全清理已确证过期的本地 AF_UNIX 套接字；父目录缺失时零副作用返回 Missing。
 func PruneStaleUnixSocket(ctx context.Context, path ControlSocketPath) (SocketProbeStatus, error) {
-	if err := validateSocketCtxPath(ctx, path); err != nil {
+	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return SocketProbeUnknown, err
 	}
-	if _, preStatus, preErr := inspectSocketEntryOS(path.NativePath()); preErr == nil && preStatus == SocketProbeMissing {
-		return SocketProbeMissing, nil
-	}
-	status := SocketProbeUnknown
-	err := withSocketDirLockOS(ctx, path.Dir(), false, func() (pErr error) {
-		status, pErr = pruneLockedSocketEntry(ctx, path)
-		return pErr
-	})
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, ports.ErrNotFound) {
-		return SocketProbeMissing, nil
-	}
-	return status, err
+	st, err := osfsutil.PruneStaleSocketState(ctx, path.Dir(),
+		func() (socketFileID, uint8, error) {
+			id, s, iErr := inspectSocketEntryOS(path.NativePath())
+			return id, uint8(s), iErr
+		},
+		withSocketDirLockOS,
+		func() (uint8, error) { s, pErr := ProbeStaleUnixSocket(ctx, path); return uint8(s), pErr },
+		func(id socketFileID) error { return unlinkSameSocket(path.NativePath(), id) })
+	return SocketProbeStatus(st), err
 }
 
 // DialUnixVerified 连接至经安全核验的本地 AF_UNIX 控制套接字并强制核验对端用户身份（fail-closed）。
 func DialUnixVerified(ctx context.Context, path ControlSocketPath) (*net.UnixConn, PeerCred, error) {
-	if err := validateSocketCtxPath(ctx, path); err != nil {
+	if err := osfsutil.ValidateSocketCtxPath(ctx, path.IsValid(), ErrInvalidControlPath); err != nil {
 		return nil, PeerCred{}, err
 	}
 	if err := verifySocketTargetBeforeDialOS(path.NativePath()); err != nil {
@@ -259,18 +224,12 @@ func prepareSocketSlotLocked(ctx context.Context, path ControlSocketPath, replac
 	if err != nil || status == SocketProbeMissing {
 		return err
 	}
-	if status == SocketProbeNotSocket {
-		return domi18n.EF(ErrNotSocket, domi18n.KeyOSFSNotUnixSocket, domi18n.BoundStr("path", path.NativePath()))
-	}
-	if !replaceStale {
-		return domi18n.EF(ErrSlotOccupied, domi18n.KeyOSFSSlotOccupiedAt, domi18n.BoundStr("path", path.NativePath()))
+	if err := osfsutil.CheckPrepareSocketStatus(path.NativePath(), uint8(status), uint8(SocketProbeNotSocket), replaceStale, ErrNotSocket, ErrSlotOccupied); err != nil {
+		return err
 	}
 	probed, pErr := ProbeStaleUnixSocket(ctx, path)
-	if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
-		return pErr
-	}
-	if pErr != nil || probed != SocketProbeStale {
-		return domi18n.WrapS(ErrSlotOccupied, pErr, domi18n.KeyOSFSStaleProbeFailed, domi18n.BoundStr("path", path.NativePath()), domi18n.Str("status", probed.String()))
+	if err := osfsutil.CheckStaleProbeOutcome(path.NativePath(), uint8(probed), uint8(SocketProbeStale), pErr, ErrSlotOccupied); err != nil {
+		return err
 	}
 	return unlinkSameSocket(path.NativePath(), origID)
 }
@@ -278,25 +237,15 @@ func listenUnixNoAutoUnlink(ctx context.Context, addr string) (*net.UnixListener
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "unix", addr)
 	if err != nil {
-		return nil, pickIf(isAddrInUseOS(err) || errors.Is(err, os.ErrExist), wrapS(ErrSlotOccupied, err), mapOSError(err))
+		return nil, osfsutil.PickIf(isAddrInUseOS(err) || errors.Is(err, os.ErrExist), osfsutil.WrapS(ErrSlotOccupied, err), osfsutil.MapOSError(err))
 	}
 	uln, ok := ln.(*net.UnixListener)
 	if !ok {
 		_ = ln.Close()
-		return nil, errField(ErrNotSocket, "unix_listener")
+		return nil, osfsutil.ErrField(ErrNotSocket, "unix_listener")
 	}
 	uln.SetUnlinkOnClose(false)
 	return uln, nil
-}
-func pruneLockedSocketEntry(ctx context.Context, path ControlSocketPath) (SocketProbeStatus, error) {
-	if origID, st, err := inspectSocketEntryOS(path.NativePath()); err != nil || st != SocketProbeUnknown {
-		return st, err
-	} else if probed, pErr := ProbeStaleUnixSocket(ctx, path); pErr != nil || probed != SocketProbeStale {
-		return probed, pErr
-	} else if uErr := unlinkSameSocket(path.NativePath(), origID); uErr != nil {
-		return SocketProbeUnknown, uErr
-	}
-	return SocketProbeStale, nil
 }
 func unlinkSameSocket(target string, origID socketFileID) error {
 	if target == "" {
@@ -306,7 +255,7 @@ func unlinkSameSocket(target string, origID socketFileID) error {
 		return err
 	}
 	err := os.Remove(target)
-	return pickIf[error](err == nil || errors.Is(err, os.ErrNotExist), nil, mapOSError(err))
+	return osfsutil.PickIf[error](err == nil || errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
 }
 func cleanupSocketBind(uln *net.UnixListener, addr string, err error) error {
 	_ = uln.Close()
@@ -318,7 +267,7 @@ func closeUnixListenerSafe(uln *net.UnixListener) error {
 		return nil
 	}
 	err := uln.Close()
-	return pickIf[error](errors.Is(err, net.ErrClosed), nil, err)
+	return osfsutil.PickIf[error](errors.Is(err, net.ErrClosed), nil, err)
 }
 
 type borrowedUnixListener struct {

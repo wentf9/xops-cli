@@ -4,6 +4,8 @@ package osfs
 
 import (
 	"errors"
+
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,7 +16,7 @@ func isBSDFileTypeErr(err error) bool { return errors.Is(err, unix.EFTYPE) }
 func queryPeerCredFD(fd uintptr) (PeerCred, error) {
 	xucred, err := unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
 	if err != nil {
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, err, "getsockopt(LOCAL_PEERCRED)")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "getsockopt(LOCAL_PEERCRED)")
 	}
 	cred := PeerCred{uid: xucred.Uid, hasUID: true, valid: true}
 	if xucred.Ngroups > 0 {

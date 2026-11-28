@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/internal/gate/internal/reasonmsg"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -24,14 +25,19 @@ func (g *Gate) verifyApprovalSubmission(
 	dig := resp.EnvelopeDigest()
 	fallbackOp := g.fallbackOpID(req.operationID)
 
-	if err := validateSubmissionEnvelopeConsistency(req, sub, dig); err != nil {
+	if err := policyeval.ValidateSubmissionEnvelopeConsistency(req.capKind, req.operationID, sub.Envelope(), dig, ErrApprovalMismatch); err != nil {
 		return approvalOutcome{}, denyRejection(err, fallbackOp, req.binding, req.risk, "approval_mismatch")
 	}
 	pc, errCode, claimErr := g.claimPendingChallenge(dig, sub.Envelope())
 	if claimErr != nil {
 		return approvalOutcome{}, denyRejection(claimErr, fallbackOp, req.binding, req.risk, errCode)
 	}
-	if err := validateClaimedChallengeAgainstRequest(req, sub, pc); err != nil {
+	if err := policyeval.ValidateClaimedChallengeAgainstRequest(policyeval.ClaimedChallengeCheck{
+		ReqCapKind: req.capKind, ReqOpID: req.operationID, ReqBinding: req.binding, ReqHasCanon: req.canonicalize != nil,
+		SubEnvelope: sub.Envelope(), PendingCapKind: pc.capKind, PendingOpID: pc.opID, PendingEnv: pc.envelope,
+		PendingBinding: pc.binding, LexicalBinding: pc.fsmState.Context().LexicalBinding(), PendingCanon: pc.hadCanonical,
+		ErrMismatch: ErrApprovalMismatch, ErrInvalidated: ErrApprovalInvalidated,
+	}); err != nil {
 		return approvalOutcome{}, denyRejection(err, pc.opID, req.binding, pc.fsmState.EffectiveRisk(), "approval_mismatch")
 	}
 	now := g.clock.Now().UTC().Round(0)
@@ -43,24 +49,6 @@ func (g *Gate) verifyApprovalSubmission(
 		return approvalOutcome{}, rej
 	}
 	return g.verifyTokenWithFSM(ctx, traceID, pc.opID, req, st, pc.envelope, verifyBinding, resp, "approved_via_challenge")
-}
-
-func validateSubmissionEnvelopeConsistency(req rawGateRequest, sub ApprovalSubmission, dig security.Digest) error {
-	env, hasEnv := sub.Envelope().Get()
-	if !hasEnv {
-		return nil
-	}
-	matched, err := env.MatchesDigest(dig)
-	if err != nil || !matched {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyGateApprovalDigestMismatch)
-	}
-	if env.Binding().Capability() != req.capKind {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyCommonMismatch, domi18n.Str("field", "envelope.capability"), domi18n.Str("expected", req.capKind.String()), domi18n.Str("actual", env.Binding().Capability().String()))
-	}
-	if reqOp, ok := req.operationID.Get(); ok && !reqOp.Equal(env.OperationID()) {
-		return domi18n.WrapSentinel(ErrApprovalMismatch, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "envelope.operation_id")))
-	}
-	return nil
 }
 
 // claimPendingChallenge 在单一互斥锁下原子完成「防重放检测 -> 查找挂起挑战 -> 移除并记入已消费表」，
@@ -95,36 +83,13 @@ func (g *Gate) claimPendingChallenge(
 	return pc, "", nil
 }
 
-func validateClaimedChallengeAgainstRequest(req rawGateRequest, sub ApprovalSubmission, pc *pendingChallenge) error {
-	if pc.capKind != req.capKind {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyCommonMismatch, domi18n.Str("field", "challenge.capability"), domi18n.Str("expected", pc.capKind.String()), domi18n.Str("actual", req.capKind.String()))
-	}
-	if reqOp, ok := req.operationID.Get(); ok && !reqOp.Equal(pc.opID) {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyGateApprovalRound2Diff)
-	}
-	if env, ok := sub.Envelope().Get(); ok && !env.Equal(pc.envelope) {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyGateApprovalRound2Diff)
-	}
-	if pc.hadCanonical != (req.canonicalize != nil) {
-		return domi18n.WrapS(ErrApprovalInvalidated, ErrApprovalMismatch, domi18n.KeyGateApprovalRound2Diff)
-	}
-	// INV-E5：在发起任何 Round-2 远端探测之前先强制锚定路径与全部绑定字段，阻断跨路径令牌探测预言机。
-	if !pc.hadCanonical && !pc.binding.Equal(req.binding) {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyGateApprovalRound2Diff)
-	}
-	if pc.hadCanonical && !req.binding.Equal(pc.fsmState.Context().LexicalBinding()) && !req.binding.Equal(pc.binding) {
-		return domi18n.EF(ErrApprovalMismatch, domi18n.KeyGateApprovalRound2Diff)
-	}
-	return nil
-}
-
 func (g *Gate) reprobeClaimedChallenge(
 	ctx context.Context,
 	traceID security.TraceID,
 	req rawGateRequest,
 	pc *pendingChallenge,
 ) (fsm.ApprovalState, security.OperationBinding, *policyRejection) {
-	zSt, zBind := zeroVal[fsm.ApprovalState](), zeroVal[security.OperationBinding]()
+	zSt, zBind := policyeval.Zero[fsm.ApprovalState](), policyeval.Zero[security.OperationBinding]()
 	if pc.hadCanonical {
 		if req.canonicalize == nil {
 			err := domi18n.WrapS(ErrApprovalInvalidated, ErrApprovalMismatch, domi18n.KeyGateRound2CanonRequired)
@@ -145,7 +110,7 @@ func (g *Gate) verifyNonCanonicalScope(
 	req rawGateRequest,
 	pc *pendingChallenge,
 ) (fsm.ApprovalState, security.OperationBinding, *policyRejection) {
-	zSt, zBind := zeroVal[fsm.ApprovalState](), zeroVal[security.OperationBinding]()
+	zSt, zBind := policyeval.Zero[fsm.ApprovalState](), policyeval.Zero[security.OperationBinding]()
 	curSnap, err := g.policy.evaluateScopeSnapshot(
 		g.profile, req.binding, req.risk, req.verdict, req.decisionFloor, req.paths, req.recursivePaths,
 	)
@@ -172,7 +137,7 @@ func (g *Gate) runRound2Reprobe(
 	st fsm.ApprovalState,
 	activeBinding security.OperationBinding,
 ) (fsm.ApprovalState, security.OperationBinding, *policyRejection) {
-	zSt, zBind := zeroVal[fsm.ApprovalState](), zeroVal[security.OperationBinding]()
+	zSt, zBind := policyeval.Zero[fsm.ApprovalState](), policyeval.Zero[security.OperationBinding]()
 	canSnap, canBinding, err := g.runCanonicalizeProbe(ctx, req)
 	if err != nil {
 		prev := st.Phase()
@@ -242,7 +207,7 @@ func (g *Gate) verifyTokenWithFSM(
 }
 
 func (g *Gate) runCanonicalizeProbe(ctx context.Context, req rawGateRequest) (security.ScopeSnapshot, security.OperationBinding, error) {
-	zSnap, zBind := zeroVal[security.ScopeSnapshot](), zeroVal[security.OperationBinding]()
+	zSnap, zBind := policyeval.Zero[security.ScopeSnapshot](), policyeval.Zero[security.OperationBinding]()
 	res, err := req.canonicalize(ctx)
 	if err != nil {
 		return zSnap, zBind, err
@@ -258,31 +223,14 @@ func (g *Gate) runCanonicalizeProbe(ctx context.Context, req rawGateRequest) (se
 	if v, ok := res.Verdict.Get(); ok {
 		canVerdict = canVerdict.Meet(v)
 	}
-	canFloor := mergeDecisionFloor(req.decisionFloor, res.DecisionFloor)
-	paths := unionPaths(res.Binding.CanonicalPaths(), res.Paths)
-	recPaths := unionPaths(res.Binding.RecursivePaths(), res.RecursivePaths)
+	canFloor := policyeval.MergeDecisionFloor(req.decisionFloor, res.DecisionFloor)
+	paths := policyeval.UnionPaths(res.Binding.CanonicalPaths(), res.Paths)
+	recPaths := policyeval.UnionPaths(res.Binding.RecursivePaths(), res.RecursivePaths)
 	snap, err := g.policy.evaluateScopeSnapshot(g.profile, res.Binding, canRisk, canVerdict, canFloor, paths, recPaths)
 	if err != nil {
 		return zSnap, zBind, err
 	}
 	return snap, res.Binding, nil
-}
-
-func mergeDecisionFloor(
-	a, b algebraic.Option[security.GuardrailDecision],
-) algebraic.Option[security.GuardrailDecision] {
-	va, okA := a.Get()
-	vb, okB := b.Get()
-	switch {
-	case okA && okB:
-		return algebraic.Some(security.JoinDecisions(va, vb))
-	case okA:
-		return a
-	case okB:
-		return b
-	default:
-		return algebraic.None[security.GuardrailDecision]()
-	}
 }
 
 func (g *Gate) recordSingleUseEnvelope(dig security.Digest, env security.ApprovalEnvelope, invalidated bool) {

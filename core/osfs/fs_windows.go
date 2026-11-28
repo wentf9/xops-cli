@@ -4,16 +4,17 @@ package osfs
 
 import (
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/ports"
-	"golang.org/x/sys/windows"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"unsafe"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
+	"golang.org/x/sys/windows"
 )
 
 const winAppendAccess uint32 = (windows.FILE_GENERIC_WRITE &^ windows.FILE_WRITE_DATA) |
@@ -28,12 +29,12 @@ func localPathToNativeOS(kind pathalg.LocalPathKind, raw string) (string, error)
 
 // ntCreateAtHandle 相对已打开目录句柄原子打开/创建单个分量，主路径启用 OBJ_DONT_REPARSE，旧内核以 FILE_OPEN_REPARSE_POINT 回退。
 func ntCreateAtHandle(dirHandle windows.Handle, leaf string, access, disposition, options, fileAttrs uint32, sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
-	if dirHandle == 0 || dirHandle == windows.InvalidHandle || leaf == "" || leaf == ".." || strings.ContainsAny(leaf, `\/:`) {
+	if dirHandle == 0 || dirHandle == windows.InvalidHandle || !osfsutil.IsValidWindowsLeaf(leaf) {
 		return windows.InvalidHandle, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "leaf"), domi18n.BoundStr("value", leaf))
 	}
 	ntName, err := windows.NewNTUnicodeString(leaf)
 	if err != nil {
-		return windows.InvalidHandle, mapOSError(err)
+		return windows.InvalidHandle, osfsutil.MapOSError(err)
 	}
 	sqos := windows.SECURITY_QUALITY_OF_SERVICE{Length: uint32(unsafe.Sizeof(windows.SECURITY_QUALITY_OF_SERVICE{})), ImpersonationLevel: windows.SecurityAnonymous, ContextTrackingMode: windows.SECURITY_STATIC_TRACKING}
 	oa := windows.OBJECT_ATTRIBUTES{Length: uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})), RootDirectory: dirHandle, ObjectName: ntName, Attributes: windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE, SecurityDescriptor: sd, SecurityQoS: &sqos}
@@ -129,7 +130,7 @@ func mkdirSegmentInRootOS(root *os.Root, parentSegs []string, leaf string, mode 
 	if err != nil {
 		return err
 	}
-	return mapOSError(windows.CloseHandle(h))
+	return osfsutil.MapOSError(windows.CloseHandle(h))
 }
 func ensureDirOS(nativeDir string, mode fs.FileMode) error {
 	if mode.Perm()&0o077 == 0 {
@@ -142,17 +143,14 @@ func ensureDirOS(nativeDir string, mode fs.FileMode) error {
 	return createMissingDirsWin(toCreate, nil, nil, nil)
 }
 func openOperatorReadOS(nativePath string, policy pathalg.SymlinkPolicy) (*os.File, int64, error) {
-	flags, rejectReparse := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS), false
-	switch policy {
-	case pathalg.SymlinkReject, pathalg.SymlinkContainedRelative:
-		flags, rejectReparse = flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, true
-	case pathalg.SymlinkFollowOperatorSource:
-	default:
-		return nil, 0, errField(ports.ErrInvalidArgument, "symlink_policy")
+	rejectReparse, err := osfsutil.ShouldRejectOperatorSymlink(policy)
+	if err != nil {
+		return nil, 0, err
 	}
+	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS) | osfsutil.PickIf(rejectReparse, uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT), 0)
 	pathPtr, err := windows.UTF16PtrFromString(nativePath)
 	if err != nil {
-		return nil, 0, mapOSError(err)
+		return nil, 0, osfsutil.MapOSError(err)
 	}
 	handle, err := windows.CreateFile(pathPtr, windows.GENERIC_READ, winShareAll, nil, windows.OPEN_EXISTING, flags, 0)
 	if err != nil {
@@ -166,7 +164,7 @@ func wrapValidatedWindowsFile(handle windows.Handle, path string, rejectReparse 
 		if f := os.NewFile(uintptr(handle), path); f != nil {
 			return f, (int64(info.FileSizeHigh) << 32) | int64(info.FileSizeLow), nil
 		}
-		err = errFieldNil(ports.ErrInvalidArgument, "os.NewFile")
+		err = osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "os.NewFile")
 	}
 	_ = windows.CloseHandle(handle)
 	return nil, 0, err
@@ -174,44 +172,24 @@ func wrapValidatedWindowsFile(handle windows.Handle, path string, rejectReparse 
 func validateWindowsHandle(handle windows.Handle, path string, expectDir, rejectReparse bool) (windows.ByHandleFileInformation, error) {
 	var info windows.ByHandleFileInformation
 	if ft, err := windows.GetFileType(handle); err != nil {
-		return info, mapOSError(err)
+		return info, osfsutil.MapOSError(err)
 	} else if ft != windows.FILE_TYPE_DISK {
 		return info, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", path))
 	}
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return info, mapOSError(err)
+		return info, osfsutil.MapOSError(err)
 	}
-	if rejectReparse && info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return info, domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", path))
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DEVICE != 0 || (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != expectDir {
-		return info, errWrongKind(path, expectDir)
-	}
-	return info, nil
-}
-
-type winErrMap struct{ src, out error }
-
-func wrapTarget(s, c error, tgt string) error {
-	return domi18n.WrapSentinel(s, domi18n.Wrap(c, domi18n.KeyOSFSOpenFailed, domi18n.BoundStr("path", tgt)))
-}
-func mapWinErrTable(path string, err error, tbl []winErrMap) error {
-	for _, m := range tbl {
-		if errors.Is(err, m.src) {
-			return wrapTarget(m.out, err, path)
-		}
-	}
-	return nil
+	return info, osfsutil.CheckWin32HandleAttrs(path, info.FileAttributes, expectDir, rejectReparse)
 }
 func mapNTStatusError(path string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if mapped := mapWinErrTable(path, err, []winErrMap{
-		{windows.STATUS_REPARSE_POINT_ENCOUNTERED, ports.ErrSymlinkRejected}, {windows.STATUS_STOPPED_ON_SYMLINK, ports.ErrSymlinkRejected},
-		{windows.STATUS_OBJECT_NAME_COLLISION, ports.ErrAlreadyExists}, {windows.STATUS_OBJECT_NAME_NOT_FOUND, ports.ErrNotFound},
-		{windows.STATUS_OBJECT_PATH_NOT_FOUND, ports.ErrNotFound}, {windows.STATUS_FILE_IS_A_DIRECTORY, ports.ErrNotRegularFile},
-		{windows.STATUS_NOT_A_DIRECTORY, ports.ErrNotRegularFile}, {windows.STATUS_OBJECT_TYPE_MISMATCH, ports.ErrNotRegularFile},
+	if mapped := osfsutil.MapErrTable(path, err, []osfsutil.ErrMapPair{
+		{Src: windows.STATUS_REPARSE_POINT_ENCOUNTERED, Out: ports.ErrSymlinkRejected}, {Src: windows.STATUS_STOPPED_ON_SYMLINK, Out: ports.ErrSymlinkRejected},
+		{Src: windows.STATUS_OBJECT_NAME_COLLISION, Out: ports.ErrAlreadyExists}, {Src: windows.STATUS_OBJECT_NAME_NOT_FOUND, Out: ports.ErrNotFound},
+		{Src: windows.STATUS_OBJECT_PATH_NOT_FOUND, Out: ports.ErrNotFound}, {Src: windows.STATUS_FILE_IS_A_DIRECTORY, Out: ports.ErrNotRegularFile},
+		{Src: windows.STATUS_NOT_A_DIRECTORY, Out: ports.ErrNotRegularFile}, {Src: windows.STATUS_OBJECT_TYPE_MISMATCH, Out: ports.ErrNotRegularFile},
 	}); mapped != nil {
 		return mapped
 	}
@@ -224,23 +202,23 @@ func mapWindowsOpenError(path string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if mapped := mapWinErrTable(path, err, []winErrMap{
-		{windows.ERROR_FILE_NOT_FOUND, ports.ErrNotFound}, {windows.ERROR_PATH_NOT_FOUND, ports.ErrNotFound},
-		{windows.ERROR_FILE_EXISTS, ports.ErrAlreadyExists}, {windows.ERROR_ALREADY_EXISTS, ports.ErrAlreadyExists},
-		{windows.ERROR_ACCESS_DENIED, ports.ErrPermissionDenied}, {windows.ERROR_PIPE_BUSY, ports.ErrNotRegularFile},
-		{windows.ERROR_CANT_ACCESS_FILE, ports.ErrNotRegularFile},
+	if mapped := osfsutil.MapErrTable(path, err, []osfsutil.ErrMapPair{
+		{Src: windows.ERROR_FILE_NOT_FOUND, Out: ports.ErrNotFound}, {Src: windows.ERROR_PATH_NOT_FOUND, Out: ports.ErrNotFound},
+		{Src: windows.ERROR_FILE_EXISTS, Out: ports.ErrAlreadyExists}, {Src: windows.ERROR_ALREADY_EXISTS, Out: ports.ErrAlreadyExists},
+		{Src: windows.ERROR_ACCESS_DENIED, Out: ports.ErrPermissionDenied}, {Src: windows.ERROR_PIPE_BUSY, Out: ports.ErrNotRegularFile},
+		{Src: windows.ERROR_CANT_ACCESS_FILE, Out: ports.ErrNotRegularFile},
 	}); mapped != nil {
 		return mapped
 	}
-	return mapOSError(err)
+	return osfsutil.MapOSError(err)
 }
 func tryLockFileOS(f *os.File, exclusive bool) error {
-	flags := pickIf(exclusive, uint32(windows.LOCKFILE_FAIL_IMMEDIATELY|windows.LOCKFILE_EXCLUSIVE_LOCK), uint32(windows.LOCKFILE_FAIL_IMMEDIATELY))
+	flags := osfsutil.PickIf(exclusive, uint32(windows.LOCKFILE_FAIL_IMMEDIATELY|windows.LOCKFILE_EXCLUSIVE_LOCK), uint32(windows.LOCKFILE_FAIL_IMMEDIATELY))
 	var ol windows.Overlapped
 	err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, ^uint32(0), ^uint32(0), &ol)
 	runtime.KeepAlive(f)
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		return wrapS(ports.ErrLockBusy, err)
+		return osfsutil.WrapS(ports.ErrLockBusy, err)
 	}
 	return err
 }

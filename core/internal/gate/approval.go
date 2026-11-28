@@ -9,6 +9,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/internal/gate/internal/reasonmsg"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -218,9 +219,9 @@ func (g *Gate) mintAndIssueChallenge(
 	req rawGateRequest,
 	st fsm.ApprovalState,
 ) (security.ApprovalEnvelope, fsm.ApprovalState, security.Digest, error) {
-	zEnv, zSt, zDig := zeroVal[security.ApprovalEnvelope](), zeroVal[fsm.ApprovalState](), zeroVal[security.Digest]()
+	zEnv, zSt, zDig := policyeval.Zero[security.ApprovalEnvelope](), policyeval.Zero[fsm.ApprovalState](), policyeval.Zero[security.Digest]()
 	now := g.clock.Now().UTC().Round(0)
-	if !isValidRFC3339Time(now) {
+	if !policyeval.IsValidRFC3339Time(now) {
 		return zEnv, zSt, zDig, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
 	nonce, err := security.NewApprovalNonceFrom(g.entropy)
@@ -228,7 +229,7 @@ func (g *Gate) mintAndIssueChallenge(
 		return zEnv, zSt, zDig, domi18n.WrapSentinel(ErrApprovalRequired, err)
 	}
 	effRisk := st.EffectiveRisk()
-	needDec, err := security.NewDecisionNeedApproval(effRisk, sanitizeReason(st.Reason(), "approval required"))
+	needDec, err := security.NewDecisionNeedApproval(effRisk, policyeval.SanitizeReason(st.Reason(), "approval required"))
 	if err != nil {
 		return zEnv, zSt, zDig, err
 	}
@@ -344,7 +345,7 @@ func initApprovalFSM(
 		PolicyDigest:    algebraic.Some(policyDigest),
 	})
 	if err != nil {
-		return zeroVal[fsm.ApprovalState](), err
+		return policyeval.Zero[fsm.ApprovalState](), err
 	}
 	return fsm.NewApprovalState(appCtx)
 }
@@ -407,13 +408,13 @@ func (g *Gate) emitChallengeEvent(
 func denyRejection(err error, opID security.OperationID, b security.OperationBinding, risk security.RiskLevel, code string) *policyRejection {
 	return &policyRejection{
 		err: err, decision: security.DecisionKindDeny, risk: risk, binding: b,
-		opID: opID, errorCode: code, reason: sanitizeReason(err.Error(), "authorization denied"),
+		opID: opID, errorCode: code, reason: policyeval.SanitizeReason(err.Error(), "authorization denied"),
 	}
 }
 
 func needApprovalRejection(err error, opID security.OperationID, b security.OperationBinding, risk security.RiskLevel, code string) *policyRejection {
 	return &policyRejection{
 		err: err, decision: security.DecisionKindNeedApproval, risk: risk, binding: b,
-		opID: opID, errorCode: code, reason: sanitizeReason(err.Error(), "approval required"),
+		opID: opID, errorCode: code, reason: policyeval.SanitizeReason(err.Error(), "approval required"),
 	}
 }

@@ -4,15 +4,17 @@ package osfs
 
 import (
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/ports"
-	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"unsafe"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -72,7 +74,7 @@ func sidAccessEntry(sid *windows.SID, t windows.TRUSTEE_TYPE, inh uint32) window
 // NewOwnerOnlySecurityDescriptor 构造 GC 安全的自相对（self-relative）受保护 Owner-Only 安全描述符。
 func NewOwnerOnlySecurityDescriptor(ownerSID *windows.SID, inheritance uint32) (*windows.SECURITY_DESCRIPTOR, error) {
 	if ownerSID == nil || !ownerSID.IsValid() {
-		return nil, errField(ErrInsecurePermissions, "owner_sid")
+		return nil, osfsutil.ErrField(ErrInsecurePermissions, "owner_sid")
 	}
 	sysSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
@@ -102,11 +104,11 @@ func NewOwnerOnlySecurityDescriptor(ownerSID *windows.SID, inheritance uint32) (
 func currentOwnerOnlySD(inheritance uint32) (*windows.SECURITY_DESCRIPTOR, *windows.SID, error) {
 	currSID, err := CurrentProcessUserSID()
 	if err != nil {
-		return nil, nil, wrapOp(ErrInsecurePermissions, err, "CurrentProcessUserSID")
+		return nil, nil, osfsutil.WrapOp(ErrInsecurePermissions, err, "CurrentProcessUserSID")
 	}
 	sd, err := NewOwnerOnlySecurityDescriptor(currSID, inheritance)
 	if err != nil {
-		return nil, nil, wrapOp(ErrInsecurePermissions, err, "NewOwnerOnlySecurityDescriptor")
+		return nil, nil, osfsutil.WrapOp(ErrInsecurePermissions, err, "NewOwnerOnlySecurityDescriptor")
 	}
 	return sd, currSID, nil
 }
@@ -117,7 +119,7 @@ func createWindowsOwnerOnlyFile(fullPath string, disposition uint32) (*os.File, 
 	}
 	pathPtr, err := windows.UTF16PtrFromString(NormalizeWin32LongPath(fullPath))
 	if err != nil {
-		return nil, mapOSError(err)
+		return nil, osfsutil.MapOSError(err)
 	}
 	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
 	handle, err := windows.CreateFile(pathPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, winShareAll, sa, disposition, windows.FILE_ATTRIBUTE_NORMAL|winNoFollowFlags, 0)
@@ -151,7 +153,7 @@ func openObjectHandleInfoNoFollow(path string, desiredAccess uint32) (windows.Ha
 	if ft, fErr := windows.GetFileType(handle); fErr != nil {
 		err = fErr
 	} else if ft != windows.FILE_TYPE_DISK {
-		err = errField(ErrInsecurePermissions, "file_type")
+		err = osfsutil.ErrField(ErrInsecurePermissions, "file_type")
 	} else {
 		err = windows.GetFileInformationByHandle(handle, &info)
 	}
@@ -184,20 +186,14 @@ func checkDirAttrsNoFollowWin(p string) error {
 		return mapWindowsOpenError(p, err)
 	}
 	_ = windows.CloseHandle(h)
-	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return wrapS(ErrInsecurePermissions, domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", p)))
-	}
-	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		return wrapS(ErrInsecurePermissions, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotDirectory, domi18n.BoundStr("path", p)))
-	}
-	return nil
+	return osfsutil.CheckWin32DirAttrs(p, attrs, ErrInsecurePermissions)
 }
 func createMissingDirsWin(toCreate []string, sa *windows.SecurityAttributes, sd *windows.SECURITY_DESCRIPTOR, ownerSID *windows.SID) error {
 	for i := len(toCreate) - 1; i >= 0; i-- {
 		p := toCreate[i]
 		dirPtr, ptrErr := windows.UTF16PtrFromString(NormalizeWin32LongPath(p))
 		if ptrErr != nil {
-			return mapOSError(ptrErr)
+			return osfsutil.MapOSError(ptrErr)
 		}
 		createErr := windows.CreateDirectory(dirPtr, sa)
 		runtime.KeepAlive(sd)
@@ -205,7 +201,7 @@ func createMissingDirsWin(toCreate []string, sa *windows.SecurityAttributes, sd 
 		if createErr != nil && !errors.Is(createErr, windows.ERROR_ALREADY_EXISTS) {
 			return mapWindowsOpenError(p, createErr)
 		}
-		if err := pickIf(ownerSID != nil, func() error { return VerifyOwnerOnlyDirectoryByHandle(p, ownerSID) }, func() error { return checkDirAttrsNoFollowWin(p) })(); err != nil {
+		if err := osfsutil.PickIf(ownerSID != nil, func() error { return VerifyOwnerOnlyDirectoryByHandle(p, ownerSID) }, func() error { return checkDirAttrsNoFollowWin(p) })(); err != nil {
 			return err
 		}
 	}
@@ -216,19 +212,18 @@ func collectMissingDirs(dir string) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	var toCreate []string
-	for cur := absDir; ; {
+	_, toCreate, err := osfsutil.CollectMissingDirChain(absDir, func(cur string) (bool, error) {
 		if checkErr := checkDirAttrsNoFollowWin(cur); checkErr == nil {
-			return absDir, toCreate, nil
+			return true, nil
 		} else if !errors.Is(checkErr, ports.ErrNotFound) {
-			return "", nil, wrapS(ErrInsecurePermissions, checkErr)
+			return false, osfsutil.WrapS(ErrInsecurePermissions, checkErr)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", nil, domi18n.EF(ErrInsecurePermissions, domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", cur))
-		}
-		toCreate, cur = append(toCreate, cur), parent
-	}
+		return false, nil
+	}, func(cur string) (string, string) { return filepath.Dir(cur), cur },
+		func(cur string) error {
+			return domi18n.EF(ErrInsecurePermissions, domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", cur))
+		})
+	return absDir, toCreate, err
 }
 func openWinSecHandleChecked(path string, access uint32, expectDir, expectSocket bool) (windows.Handle, uint32, error) {
 	handle, attrs, err := OpenObjectHandleNoFollow(path, access)
@@ -237,7 +232,7 @@ func openWinSecHandleChecked(path string, access uint32, expectDir, expectSocket
 	}
 	if expectSocket {
 		err = verifyAFUnixReparseHandle(handle, path)
-	} else if !isSafeWin32ObjectAttrs(attrs, expectDir, false) {
+	} else if !osfsutil.IsSafeWin32ObjectAttrs(attrs, expectDir, false) {
 		err = domi18n.EF(ErrInsecurePermissions, domi18n.KeyOSFSDACLCheckFailed, domi18n.BoundStr("path", path))
 	}
 	if err != nil {
@@ -266,11 +261,11 @@ func hardenObjectOwnerOnlyByHandle(path string, expectDir, expectSocket bool, in
 	defer func() { _ = windows.CloseHandle(handle) }()
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
-		return errField(ErrInsecurePermissions, "dacl")
+		return osfsutil.ErrField(ErrInsecurePermissions, "dacl")
 	}
 	err = windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 	runtime.KeepAlive(sd)
-	return pickIf[error](err == nil, nil, wrapOp(ErrInsecurePermissions, err, "SetSecurityInfo"))
+	return osfsutil.PickIf[error](err == nil, nil, osfsutil.WrapOp(ErrInsecurePermissions, err, "SetSecurityInfo"))
 }
 
 // VerifyOwnerOnlyDirectoryByHandle / VerifyOwnerOnlyFileByHandle / VerifyOwnerOnlySocketByHandle 通过无跟随句柄校验 Owner-Only DACL。
@@ -287,7 +282,7 @@ func verifyOwnerOnlyPathByHandle(path string, expectDir, expectSocket bool, curr
 	if currSID == nil {
 		var err error
 		if currSID, err = CurrentProcessUserSID(); err != nil {
-			return wrapOp(ErrInsecurePermissions, err, "CurrentProcessUserSID")
+			return osfsutil.WrapOp(ErrInsecurePermissions, err, "CurrentProcessUserSID")
 		}
 	}
 	handle, attrs, err := openWinSecHandleChecked(path, windows.READ_CONTROL, expectDir, expectSocket)
@@ -297,31 +292,31 @@ func verifyOwnerOnlyPathByHandle(path string, expectDir, expectSocket bool, curr
 	defer func() { _ = windows.CloseHandle(handle) }()
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil || sd == nil {
-		return wrapOp(ErrInsecurePermissions, err, "GetSecurityInfo")
+		return osfsutil.WrapOp(ErrInsecurePermissions, err, "GetSecurityInfo")
 	}
+	return verifySecurityDescriptorACL(sd, currSID, WindowsACLOwnerOnly, attrs, expectDir, expectSocket, path, ErrInsecurePermissions)
+}
+func verifySecurityDescriptorACL(sd *windows.SECURITY_DESCRIPTOR, currSID *windows.SID, mode WindowsACLMode, attrs uint32, expectDir, allowReparse bool, path string, sentinel error) error {
 	owner, _, oErr := sd.Owner()
 	dacl, _, dErr := sd.DACL()
 	if oErr != nil || owner == nil || dErr != nil || dacl == nil {
-		return domi18n.EF(ErrInsecurePermissions, domi18n.KeyOSFSDACLCheckFailed, domi18n.BoundStr("path", path))
+		return domi18n.EF(sentinel, domi18n.KeyOSFSDACLCheckFailed, domi18n.BoundStr("path", path))
 	}
 	aces, err := parseWindowsACL(dacl, currSID)
 	if err != nil {
-		return err
+		return osfsutil.WrapWinACLError(sentinel, err, ErrInsecurePermissions, path)
 	}
-	if EvaluateWindowsObjectACL(WindowsACLInput{Mode: WindowsACLOwnerOnly, Attrs: attrs, ExpectDir: expectDir, AllowReparse: expectSocket, OwnerTrusted: IsTrustedPrincipalSID(owner, currSID), HasDACL: true, ACEs: aces}) != security.VerdictAllow {
-		return domi18n.EF(ErrInsecurePermissions, domi18n.KeyOSFSDACLCheckFailed, domi18n.BoundStr("path", path))
+	if EvaluateWindowsObjectACL(WindowsACLInput{Mode: mode, Attrs: attrs, ExpectDir: expectDir, AllowReparse: allowReparse, OwnerTrusted: IsTrustedPrincipalSID(owner, currSID), HasDACL: true, ACEs: aces}) != security.VerdictAllow {
+		return osfsutil.WrapWinACLError(sentinel, nil, ErrInsecurePermissions, path)
 	}
 	return nil
 }
 func verifyAFUnixReparseHandle(handle windows.Handle, path string) error {
 	var tag winFileAttributeTagInfo
 	if err := windows.GetFileInformationByHandleEx(handle, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
-		return wrapOp(ErrNotSocket, err, "GetFileInformationByHandleEx")
+		return osfsutil.WrapOp(ErrNotSocket, err, "GetFileInformationByHandleEx")
 	}
-	if tag.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || tag.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 || tag.ReparseTag != ioReparseTagAFUnix {
-		return domi18n.EF(ErrNotSocket, domi18n.KeyOSFSNotUnixSocket, domi18n.BoundStr("path", path))
-	}
-	return nil
+	return osfsutil.CheckAFUnixReparseAttrs(path, tag.FileAttributes, tag.ReparseTag, ioReparseTagAFUnix, ErrNotSocket)
 }
 func parseWindowsACL(dacl *windows.ACL, currSID *windows.SID) ([]ParsedWindowsACE, error) {
 	aces := make([]ParsedWindowsACE, 0, dacl.AceCount)
@@ -340,7 +335,7 @@ func parseWindowsACL(dacl *windows.ACL, currSID *windows.SID) ([]ParsedWindowsAC
 }
 func decodeSingleWindowsACE(ace *windows.ACCESS_ALLOWED_ACE, currSID *windows.SID) (ParsedWindowsACE, error) {
 	if uintptr(ace.Header.AceSize) < unsafe.Sizeof(windows.ACE_HEADER{}) {
-		return ParsedWindowsACE{}, errField(ErrInsecurePermissions, "ace_header")
+		return ParsedWindowsACE{}, osfsutil.ErrField(ErrInsecurePermissions, "ace_header")
 	}
 	parsed := ParsedWindowsACE{ACEType: ace.Header.AceType, ACEFlags: ace.Header.AceFlags}
 	if parsed.ACEType != WinACETypeAllow {
@@ -349,11 +344,11 @@ func decodeSingleWindowsACE(ace *windows.ACCESS_ALLOWED_ACE, currSID *windows.SI
 	const minSIDBytes = uintptr(8)
 	sidOffset := unsafe.Offsetof(ace.SidStart)
 	if uintptr(ace.Header.AceSize) < sidOffset+minSIDBytes {
-		return ParsedWindowsACE{}, errField(ErrInsecurePermissions, "ace_sid")
+		return ParsedWindowsACE{}, osfsutil.ErrField(ErrInsecurePermissions, "ace_sid")
 	}
 	aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 	if !aceSID.IsValid() || aceSID.Len() < int(minSIDBytes) || uintptr(ace.Header.AceSize) < sidOffset+uintptr(aceSID.Len()) {
-		return ParsedWindowsACE{}, errField(ErrInsecurePermissions, "ace_sid")
+		return ParsedWindowsACE{}, osfsutil.ErrField(ErrInsecurePermissions, "ace_sid")
 	}
 	parsed.Mask, parsed.SIDValid, parsed.SIDTrusted = uint32(ace.Mask), true, IsTrustedPrincipalSID(aceSID, currSID)
 	return parsed, nil

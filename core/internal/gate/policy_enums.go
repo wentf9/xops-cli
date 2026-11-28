@@ -1,10 +1,6 @@
 package gate
 
-import (
-	"strings"
-
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-)
+import "github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 
 // PolicyProfileKind 标识能力门控运行时的安全策略配置档（RFC §3.1 / §4.2 / ADR-008）；
 // 零值恒为 PolicyProfileInvalid 并严格失败关闭。
@@ -29,16 +25,8 @@ const (
 
 // ParsePolicyProfileKind 严格解析规范小写策略配置档文本（"direct_operator"、"strict"、"strict_operator"、"strict_agent"）。
 func ParsePolicyProfileKind(raw string) (PolicyProfileKind, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "direct_operator":
-		return PolicyProfileDirectOperator, nil
-	case "strict", "strict_operator":
-		return PolicyProfileStrictOperator, nil
-	case "strict_agent":
-		return PolicyProfileStrictAgent, nil
-	default:
-		return PolicyProfileInvalid, domi18n.EF(ErrInvalidProfile, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
-	}
+	v, err := policyeval.ParsePolicyProfileKind(raw, ErrInvalidProfile)
+	return PolicyProfileKind(v), err
 }
 
 // PolicyProfileKind 判定、文本编解码与严格失败关闭访问器。
@@ -56,24 +44,13 @@ func (p PolicyProfileKind) EnforcesGuardrailThresholds() bool {
 func (p PolicyProfileKind) HaltsOnAuditPostWriteError() bool {
 	return p == PolicyProfileStrictAgent || !p.IsValid()
 }
-func (p PolicyProfileKind) String() string {
-	switch p {
-	case PolicyProfileDirectOperator:
-		return "direct_operator"
-	case PolicyProfileStrictOperator:
-		return "strict_operator"
-	case PolicyProfileStrictAgent:
-		return "strict_agent"
-	default:
-		return "invalid"
-	}
-}
+func (p PolicyProfileKind) String() string { return policyeval.PolicyProfileKindString(uint8(p)) }
 func (p PolicyProfileKind) AppendText(b []byte) ([]byte, error) {
-	return appendValidEnumText(b, p.IsValid(), p.String(), ErrInvalidProfile, uint8(p))
+	return policyeval.AppendValidEnumText(b, p.IsValid(), p.String(), ErrInvalidProfile, uint8(p))
 }
 func (p PolicyProfileKind) MarshalText() ([]byte, error) { return p.AppendText(nil) }
 func (p *PolicyProfileKind) UnmarshalText(text []byte) error {
-	return unmarshalEnumText(p, PolicyProfileInvalid, text, ErrInvalidProfile, ParsePolicyProfileKind)
+	return policyeval.UnmarshalEnumText(p, PolicyProfileInvalid, text, ErrInvalidProfile, ParsePolicyProfileKind)
 }
 
 // NoElicitFallback 定义当护栏要求审批挑战但当前环境不可交互时的回退行为；
@@ -92,55 +69,20 @@ const (
 
 // ParseNoElicitFallback 严格解析不可交互回退策略（"deny"、"challenge"），拒绝任何放行别名。
 func ParseNoElicitFallback(raw string) (NoElicitFallback, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "deny":
-		return NoElicitFallbackDeny, nil
-	case "challenge":
-		return NoElicitFallbackChallenge, nil
-	default:
-		return NoElicitFallbackDeny, domi18n.EF(ErrInvalidFallback, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
-	}
+	v, err := policyeval.ParseNoElicitFallback(raw, ErrInvalidFallback)
+	return NoElicitFallback(v), err
 }
 
 // NoElicitFallback 判定与文本编解码访问器（越界非法值与解码失败均重置为 NoElicitFallbackDeny）。
 func (f NoElicitFallback) IsValid() bool {
 	return f == NoElicitFallbackDeny || f == NoElicitFallbackChallenge
 }
-func (f NoElicitFallback) IsZero() bool { return f == NoElicitFallbackDeny }
-func (f NoElicitFallback) String() string {
-	switch f {
-	case NoElicitFallbackDeny:
-		return "deny"
-	case NoElicitFallbackChallenge:
-		return "challenge"
-	default:
-		return "deny(invalid)"
-	}
-}
+func (f NoElicitFallback) IsZero() bool   { return f == NoElicitFallbackDeny }
+func (f NoElicitFallback) String() string { return policyeval.NoElicitFallbackString(uint8(f)) }
 func (f NoElicitFallback) AppendText(b []byte) ([]byte, error) {
-	return appendValidEnumText(b, f.IsValid(), f.String(), ErrInvalidFallback, uint8(f))
+	return policyeval.AppendValidEnumText(b, f.IsValid(), f.String(), ErrInvalidFallback, uint8(f))
 }
 func (f NoElicitFallback) MarshalText() ([]byte, error) { return f.AppendText(nil) }
 func (f *NoElicitFallback) UnmarshalText(text []byte) error {
-	return unmarshalEnumText(f, NoElicitFallbackDeny, text, ErrInvalidFallback, ParseNoElicitFallback)
-}
-
-func appendValidEnumText(b []byte, valid bool, name string, baseErr error, raw uint8) ([]byte, error) {
-	if !valid {
-		return nil, domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.Uint64("value", uint64(raw)))
-	}
-	return append(b, name...), nil
-}
-
-func unmarshalEnumText[T any](dst *T, zero T, text []byte, nilErr error, parse func(string) (T, error)) error {
-	if dst == nil {
-		return nilErr
-	}
-	parsed, err := parse(string(text))
-	if err != nil {
-		*dst = zero
-		return err
-	}
-	*dst = parsed
-	return nil
+	return policyeval.UnmarshalEnumText(f, NoElicitFallbackDeny, text, ErrInvalidFallback, ParseNoElicitFallback)
 }

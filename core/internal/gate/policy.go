@@ -1,21 +1,18 @@
 package gate
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
-	"slices"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 )
-
-const guardrailPolicyDigestTag = "xops.gate.guardrail_policy.v1"
 
 // StrictDefaultProtectedPatterns 返回 RFC §4.2 定义的默认高危受保护路径模式副本。
 func StrictDefaultProtectedPatterns() []string {
-	return []string{"/etc/**", "/root/**", "C:/Windows/**"}
+	return policyeval.StrictDefaultProtectedPatterns()
 }
 
 // GuardrailPolicySpec 是构造不可变 GuardrailPolicy 的显式规格（严禁使用裸 time.Duration）。
@@ -57,19 +54,19 @@ func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 	if !spec.NoElicitFallback.IsValid() {
 		return GuardrailPolicy{}, domi18n.WrapSentinel(ErrInvalidPolicy, ErrInvalidFallback)
 	}
-	overrides, err := resolvePolicyOverrides(spec.NodeOverrides)
+	overrides, err := policyeval.ResolveOverrides(spec.NodeOverrides, ErrInvalidPolicy)
 	if err != nil {
 		return GuardrailPolicy{}, err
 	}
-	protRisk, err := resolveProtectedRisk(spec.ProtectedPathRisk)
+	protRisk, err := policyeval.ResolveProtectedRisk(spec.ProtectedPathRisk, ErrInvalidPolicy)
 	if err != nil {
 		return GuardrailPolicy{}, err
 	}
-	ttl, err := resolveApprovalTTL(spec.ApprovalTTL)
+	ttl, err := policyeval.ResolveApprovalTTL(spec.ApprovalTTL, ErrInvalidPolicy)
 	if err != nil {
 		return GuardrailPolicy{}, err
 	}
-	maxPend, maxReplay, err := resolvePolicyLimits(spec.MaxPendingChallenges, spec.MaxReplayHistory)
+	maxPend, maxReplay, err := policyeval.ResolveLimits(spec.MaxPendingChallenges, spec.MaxReplayHistory, ErrInvalidPolicy)
 	if err != nil {
 		return GuardrailPolicy{}, err
 	}
@@ -77,7 +74,7 @@ func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 	if err != nil {
 		return GuardrailPolicy{}, domi18n.WrapSentinel(ErrInvalidPolicy, err)
 	}
-	dig := computePolicyDigest(spec.ApprovalThreshold, spec.NoElicitFallback, overrides, spec.ProtectedRules, protRisk, ttl)
+	dig := policyeval.ComputePolicyDigest(spec.ApprovalThreshold, uint8(spec.NoElicitFallback), overrides, spec.ProtectedRules, protRisk, ttl)
 	return GuardrailPolicy{
 		approvalThreshold: spec.ApprovalThreshold,
 		noElicitFallback:  spec.NoElicitFallback,
@@ -94,112 +91,15 @@ func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 
 // NewGuardrailPolicyFromPatterns 便捷编译一组受保护路径模式字符串并构造 GuardrailPolicy。
 func NewGuardrailPolicyFromPatterns(threshold security.RiskLevel, fallback NoElicitFallback, patterns []string) (GuardrailPolicy, error) {
-	rules := make([]pathalg.ProtectedRule, 0, len(patterns))
-	for _, pat := range patterns {
-		r, err := pathalg.ParseProtectedRule(pat)
-		if err != nil {
-			return GuardrailPolicy{}, domi18n.WrapSentinel(ErrInvalidPolicy, err)
-		}
-		rules = append(rules, r)
+	rules, err := policyeval.ParseProtectedRules(patterns, ErrInvalidPolicy)
+	if err != nil {
+		return GuardrailPolicy{}, err
 	}
 	return NewGuardrailPolicy(GuardrailPolicySpec{
 		ApprovalThreshold: threshold,
 		NoElicitFallback:  fallback,
 		ProtectedRules:    rules,
 	})
-}
-
-func resolvePolicyOverrides(opt algebraic.Option[security.NodeOverrides]) (security.NodeOverrides, error) {
-	ov, ok := opt.Get()
-	if !ok {
-		return security.EmptyNodeOverrides(), nil
-	}
-	if !ov.IsValid() {
-		return zeroVal[security.NodeOverrides](), domi18n.EF(ErrInvalidPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "node_overrides"))
-	}
-	return ov, nil
-}
-
-func resolveProtectedRisk(opt algebraic.Option[security.RiskLevel]) (security.RiskLevel, error) {
-	r, ok := opt.Get()
-	if !ok {
-		return security.RiskDangerous, nil
-	}
-	if !r.IsValid() {
-		return security.RiskUnknown, domi18n.EF(ErrInvalidPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "protected_path_risk"))
-	}
-	return r, nil
-}
-
-func resolveApprovalTTL(opt algebraic.Option[algebraic.Duration]) (algebraic.Duration, error) {
-	d, ok := opt.Get()
-	if !ok {
-		return algebraic.FromStdDuration(defaultApprovalTTL), nil
-	}
-	if !d.IsPositive() || d.Std() > maxApprovalTTL {
-		return algebraic.ZeroDuration(), domi18n.EF(ErrInvalidPolicy, domi18n.KeyCommonFieldRange, domi18n.Str("field", "approval_ttl"), domi18n.Dur("value", d.Std()), domi18n.Str("min", "1ns"), domi18n.Dur("max", maxApprovalTTL))
-	}
-	return d, nil
-}
-
-func resolvePolicyLimits(maxPending, maxReplay int) (int, int, error) {
-	if maxPending < 0 || maxReplay < 0 {
-		return 0, 0, domi18n.EF(ErrInvalidPolicy, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "capacity_limit"))
-	}
-	if maxPending == 0 {
-		maxPending = defaultPendingCapacity
-	}
-	if maxReplay == 0 {
-		maxReplay = defaultReplayHistoryCap
-	}
-	return maxPending, maxReplay, nil
-}
-
-// computePolicyDigest 对策略核心判定字段计算确定性 SHA-256 摘要，锚定至 ApprovalEnvelope.PolicyDigest。
-func computePolicyDigest(
-	threshold security.RiskLevel,
-	fallback NoElicitFallback,
-	overrides security.NodeOverrides,
-	rules []pathalg.ProtectedRule,
-	protRisk security.RiskLevel,
-	ttl algebraic.Duration,
-) security.Digest {
-	h := sha256.New()
-	writeLenStr := func(s string) {
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(len(s)))
-		_, _ = h.Write(buf[:])
-		_, _ = h.Write([]byte(s))
-	}
-	writeLenStr(guardrailPolicyDigestTag)
-	_, _ = h.Write([]byte{uint8(threshold), uint8(fallback), uint8(protRisk)})
-	var numBuf [8]byte
-	binary.BigEndian.PutUint64(numBuf[:], uint64(ttl.Std()))
-	_, _ = h.Write(numBuf[:])
-
-	ovRules := overrides.Rules()
-	binary.BigEndian.PutUint64(numBuf[:], uint64(len(ovRules)))
-	_, _ = h.Write(numBuf[:])
-	for _, r := range ovRules {
-		writeLenStr(r.Pattern())
-		_, _ = h.Write([]byte{uint8(r.ApprovalThreshold()), uint8(r.DecisionFloor())})
-	}
-
-	sortedRules := make([]string, 0, len(rules))
-	for _, r := range rules {
-		sortedRules = append(sortedRules, r.Class()+"\x00"+r.Canonical())
-	}
-	slices.Sort(sortedRules)
-	sortedRules = slices.Compact(sortedRules)
-	binary.BigEndian.PutUint64(numBuf[:], uint64(len(sortedRules)))
-	_, _ = h.Write(numBuf[:])
-	for _, item := range sortedRules {
-		writeLenStr(item)
-	}
-
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return security.DigestFromSHA256(sum)
 }
 
 // GuardrailPolicy 只读访问器（零值恒失败关闭）。
@@ -243,7 +143,7 @@ func (p GuardrailPolicy) MatchScopedPaths(paths, recursivePaths []string) ([]sec
 	if !p.IsValid() {
 		return nil, false, ErrInvalidPolicy
 	}
-	return p.matchScopedPaths(paths, recursivePaths)
+	return policyeval.MatchScopedPaths(p.protectedMatcher, paths, recursivePaths)
 }
 
 // evaluateScopeSnapshot 按有界安全格对单阶段绑定与路径集合求值，生成不可变 security.ScopeSnapshot。
@@ -255,130 +155,30 @@ func (p GuardrailPolicy) evaluateScopeSnapshot(
 	floor algebraic.Option[security.GuardrailDecision],
 	paths, recursivePaths []string,
 ) (security.ScopeSnapshot, error) {
-	if !p.IsValid() || !profile.IsValid() || !binding.IsValid() || !baseRisk.IsValid() {
-		return zeroVal[security.ScopeSnapshot](), domi18n.EF(ErrInvalidPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "policy_input"))
-	}
-	scopedPaths, anyProtected, pathErr := p.matchScopedPaths(paths, recursivePaths)
-	if pathErr != nil {
-		return zeroVal[security.ScopeSnapshot](), domi18n.WrapS(ErrAuthorizationDenied, pathErr, domi18n.KeyGateProtectedPathCheckFailed)
-	}
-	effRisk := baseRisk
-	if anyProtected {
-		effRisk = effRisk.Join(p.protectedPathRisk)
-	}
-	effVerdict := verdict.Normalize()
-	effDec := p.foldDecision(profile, binding, effRisk, effVerdict, floor, anyProtected)
-	return security.NewScopeSnapshot(security.ScopeSnapshotSpec{
-		Capability: binding.Capability(),
-		TargetNode: binding.NodeID(),
-		Endpoint:   binding.Endpoint(),
-		Verdict:    effVerdict,
-		Risk:       effRisk,
-		Decision:   effDec,
-		Paths:      scopedPaths,
+	return policyeval.EvaluateScopeSnapshot(policyeval.ScopeEvalInput{
+		PolicyValid:       p.IsValid(),
+		ProfileValid:      profile.IsValid(),
+		Profile:           uint8(profile),
+		ApprovalThreshold: p.approvalThreshold,
+		ProtectedPathRisk: p.protectedPathRisk,
+		NodeOverrides:     p.nodeOverrides,
+		ProtectedMatcher:  p.protectedMatcher,
+		Binding:           binding,
+		BaseRisk:          baseRisk,
+		Verdict:           verdict,
+		Floor:             floor,
+		Paths:             paths,
+		RecursivePaths:    recursivePaths,
+		ErrInvalidPolicy:  ErrInvalidPolicy,
+		ErrAuthDenied:     ErrAuthorizationDenied,
 	})
 }
 
-func (p GuardrailPolicy) matchScopedPaths(paths, recursivePaths []string) ([]security.ScopedPath, bool, error) {
-	out := make([]security.ScopedPath, 0, len(paths)+len(recursivePaths))
-	anyProtected := false
-	for _, raw := range paths {
-		sp, prot, err := p.matchSinglePath(raw, false)
-		if err != nil {
-			return nil, false, err
-		}
-		anyProtected = anyProtected || prot
-		out = append(out, sp)
-	}
-	for _, raw := range recursivePaths {
-		sp, prot, err := p.matchSinglePath(raw, true)
-		if err != nil {
-			return nil, false, err
-		}
-		anyProtected = anyProtected || prot
-		out = append(out, sp)
-	}
-	return out, anyProtected, nil
-}
+const defaultApprovalTTL = policyeval.DefaultApprovalTTL
 
-func (p GuardrailPolicy) matchSinglePath(raw string, recursive bool) (security.ScopedPath, bool, error) {
-	var m pathalg.ProtectedMatch
-	var err error
-	if recursive {
-		m, err = p.protectedMatcher.MatchRecursive(raw)
-	} else {
-		m, err = p.protectedMatcher.Match(raw)
-	}
-	if err != nil {
-		return zeroVal[security.ScopedPath](), false, err
-	}
-	sp, err := security.NewScopedPath(raw, recursive, m.Zones()...)
-	if err != nil {
-		return zeroVal[security.ScopedPath](), false, err
-	}
-	return sp, m.Matched(), nil
-}
-
-func (p GuardrailPolicy) foldDecision(
-	profile PolicyProfileKind,
-	binding security.OperationBinding,
-	effRisk security.RiskLevel,
-	verdict security.Verdict,
-	floor algebraic.Option[security.GuardrailDecision],
-	anyProtected bool,
-) security.GuardrailDecision {
-	ovDec := p.evaluateBindingOverrides(binding, effRisk)
-	var dec security.GuardrailDecision
-	switch profile {
-	case PolicyProfileDirectOperator:
-		dec = directOperatorBaseDecision(ovDec)
-	case PolicyProfileStrictOperator, PolicyProfileStrictAgent:
-		dec = strictBaseDecision(ovDec, effRisk, anyProtected)
-	default:
-		return security.NewDecisionDenyWithCode("invalid_profile", "invalid policy profile")
-	}
-	if fl, ok := floor.Get(); ok {
-		dec = security.JoinDecisions(dec, fl)
-	}
-	if verdict.Denied() {
-		dec = security.JoinDecisions(dec, security.NewDecisionDenyWithCode("verdict_denied", "security verdict denied"))
-	}
-	return dec
-}
-
-func (p GuardrailPolicy) evaluateBindingOverrides(binding security.OperationBinding, effRisk security.RiskLevel) security.GuardrailDecision {
-	nodes := binding.NodeIDs()
-	primary := binding.NodeID()
-	if len(nodes) == 0 {
-		return p.nodeOverrides.EvaluateNode(p.approvalThreshold, effRisk, primary)
-	}
-	all := make([]string, 0, len(nodes)+1)
-	if primary != "" {
-		all = append(all, primary)
-	}
-	all = append(all, nodes...)
-	return p.nodeOverrides.EvaluateBatch(p.approvalThreshold, effRisk, all...)
-}
+func zeroVal[T any]() (z T)               { return z }
+func isValidRFC3339Time(t time.Time) bool { return policyeval.IsValidRFC3339Time(t) }
 
 func directOperatorBaseDecision(ovDec security.GuardrailDecision) security.GuardrailDecision {
-	switch d := security.NormalizeDecision(ovDec).(type) {
-	case *security.DecisionDeny:
-		return d
-	case *security.DecisionNeedApproval, *security.DecisionAllow:
-		return security.NewDecisionAllow("direct operator profile allow")
-	default:
-		return security.NewDecisionDenyWithCode("invalid_decision", "unexpected guardrail decision")
-	}
-}
-
-func strictBaseDecision(ovDec security.GuardrailDecision, effRisk security.RiskLevel, anyProtected bool) security.GuardrailDecision {
-	dec := security.NormalizeDecision(ovDec)
-	if !anyProtected {
-		return dec
-	}
-	protDec, err := security.NewDecisionNeedApproval(effRisk, "operation touches protected path")
-	if err != nil {
-		return security.NewDecisionDenyWithCode("invalid_protected_risk", err.Error())
-	}
-	return security.JoinDecisions(dec, protDec)
+	return policyeval.DirectOperatorBaseDecision(ovDec)
 }

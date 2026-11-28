@@ -3,21 +3,17 @@ package ports
 import (
 	"cmp"
 	"context"
-	"encoding/hex"
 	jsonv2 "encoding/json/v2"
-	"errors"
 	"io"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
-
-const processInstanceEntropyBytes, maxProcessInstanceIDLen, maxAuditErrorCodeLen = 16, 64, 64
 
 // ProcessInstanceID 唯一标识单个运行期 Engine 实例，映射 ~/.xops/run/<ProcessInstanceID>.lock（ADR-008）。
 //
@@ -27,36 +23,19 @@ type ProcessInstanceID struct{ value string }
 
 // NewProcessInstanceIDFrom 从显式熵源读取 16 字节非全零随机数据并生成 32 位小写十六进制 ProcessInstanceID。
 func NewProcessInstanceIDFrom(entropy io.Reader) (ProcessInstanceID, error) {
-	if entropy == nil {
-		return ProcessInstanceID{}, domi18n.EF(ErrInvalidProcessInstanceID, domi18n.KeyCommonFieldNil, domi18n.Str("field", "entropy"))
+	val, err := pc.ReadRandomProcessID(entropy, ErrInvalidProcessInstanceID, ErrEntropyShortRead)
+	if err != nil {
+		return ProcessInstanceID{}, err
 	}
-	var raw [processInstanceEntropyBytes]byte
-	if _, err := io.ReadFull(entropy, raw[:]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			err = domi18n.WrapSentinel(ErrEntropyShortRead, err)
-		}
-		return ProcessInstanceID{}, domi18n.WrapSentinel(ErrInvalidProcessInstanceID, err)
-	}
-	if raw == ([processInstanceEntropyBytes]byte{}) {
-		return ProcessInstanceID{}, domi18n.EF(ErrInvalidProcessInstanceID, domi18n.KeyCommonZeroEntropy)
-	}
-	return ProcessInstanceID{value: hex.EncodeToString(raw[:])}, nil
+	return ProcessInstanceID{value: val}, nil
 }
 
 // ParseProcessInstanceID 校验并构造 ProcessInstanceID（1..64 位安全 ASCII 标识符，满足跨平台单文件名规则）。
 func ParseProcessInstanceID(raw string) (ProcessInstanceID, error) {
-	if len(raw) == 0 || len(raw) > maxProcessInstanceIDLen || !isSafeProcessIDChars(raw) {
-		return ProcessInstanceID{}, domi18n.EF(ErrInvalidProcessInstanceID, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "process_instance_id"), domi18n.BoundStr("value", raw))
-	}
-	if err := pathalg.ValidateLocalComponent(raw + ".lock"); err != nil {
-		return ProcessInstanceID{}, domi18n.WrapSentinel(ErrInvalidProcessInstanceID, err)
+	if err := pc.ValidateProcessInstanceID(raw, ErrInvalidProcessInstanceID); err != nil {
+		return ProcessInstanceID{}, err
 	}
 	return ProcessInstanceID{value: raw}, nil
-}
-func isSafeProcessIDChars(s string) bool {
-	return len(s) > 0 && s[0] != '-' && s[0] != '.' && s[len(s)-1] != '.' && !strings.ContainsFunc(s, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' && r != '-' && r != '.'
-	})
 }
 func (id ProcessInstanceID) IsValid() bool  { return id.value != "" }
 func (id ProcessInstanceID) IsZero() bool   { return id.value == "" }
@@ -67,16 +46,16 @@ func (id ProcessInstanceID) Equal(o ProcessInstanceID) bool {
 func (id ProcessInstanceID) Compare(o ProcessInstanceID) int { return cmp.Compare(id.value, o.value) }
 func (id ProcessInstanceID) LockFileName() (pathalg.LocalRootedDest, error) {
 	if !id.IsValid() {
-		return zeroVal[pathalg.LocalRootedDest](), ErrInvalidProcessInstanceID
+		return pc.Zero[pathalg.LocalRootedDest](), ErrInvalidProcessInstanceID
 	}
 	return pathalg.ParseLocalRootedDest(id.value + ".lock")
 }
 func (id ProcessInstanceID) AppendText(b []byte) ([]byte, error) {
-	return appendValidText(b, id.IsValid(), id.value, ErrInvalidProcessInstanceID)
+	return pc.AppendValidText(b, id.IsValid(), id.value, ErrInvalidProcessInstanceID)
 }
 func (id ProcessInstanceID) MarshalText() ([]byte, error) { return id.AppendText(nil) }
 func (id *ProcessInstanceID) UnmarshalText(t []byte) error {
-	return unmarshalTextWithReset(id, ProcessInstanceID{}, t, ParseProcessInstanceID)
+	return pc.UnmarshalTextWithReset(id, ProcessInstanceID{}, t, ErrNilReceiver, ParseProcessInstanceID)
 }
 
 // AuditPhase 标识单条审计记录所处的操作生命周期阶段（ADR-008）；零值 AuditPhaseInvalid 失败关闭。
@@ -136,38 +115,22 @@ type AuditEntry struct {
 
 // NewAuditEntry 校验标识、阶段/结果/决策配对、RFC 3339 时间戳与非负可选耗时并构造 AuditEntry。
 func NewAuditEntry(spec AuditEntrySpec) (AuditEntry, error) {
-	reason, e2 := sanitizeBoundedText(spec.Reason, maxPortDetailBytes, true, ErrInvalidAuditEntry)
-	if err := firstErr(validateAuditEntrySpec(spec), e2); err != nil {
-		return AuditEntry{}, err
-	}
-	spec.Timestamp, spec.Reason = spec.Timestamp.UTC().Round(0), reason
-	return AuditEntry{s: spec, valid: true}, nil
+	ts, reason, err := pc.ValidateAuditEntryInput(isValidAuditEntrySpec(spec), spec.Timestamp, spec.Reason, ErrInvalidAuditEntry)
+	spec.Timestamp, spec.Reason = ts, reason
+	return pc.PickIf(err == nil, AuditEntry{s: spec, valid: true}, AuditEntry{}), err
 }
 func isValidAuditEntrySpec(s AuditEntrySpec) bool {
-	dur, hasDur := s.Duration.Get()
-	return s.ProcessID.IsValid() && s.TraceID.IsValid() && s.OperationID.IsValid() && s.Risk.IsValid() && s.Binding.IsValid() && isValidRFC3339Time(s.Timestamp) && isValidAuditPhaseOutcome(s.Phase, s.Outcome) && isValidAuditPhaseDecision(s.Phase, s.Decision) && (!hasDur || !dur.IsNegative()) && (s.ErrorCode == "" || isValidASCIIToken(s.ErrorCode, maxAuditErrorCodeLen))
-}
-func validateAuditEntrySpec(s AuditEntrySpec) error {
-	if !isValidAuditEntrySpec(s) {
-		return fieldErr(ErrInvalidAuditEntry, "audit_entry")
-	}
-	return nil
-}
-func isValidAuditPhaseOutcome(p AuditPhase, o AuditOutcome) bool {
-	return (p == AuditPhaseAuthorized && o == AuditOutcomePending) || (p == AuditPhaseDenied && o == AuditOutcomeDenied) || (p == AuditPhaseFinalized && o >= AuditOutcomeSucceeded && o <= AuditOutcomeUnknown)
-}
-func isValidAuditPhaseDecision(p AuditPhase, d security.DecisionKind) bool {
-	return d.IsValid() && ((p == AuditPhaseDenied && d != security.DecisionKindAllow) || ((p == AuditPhaseAuthorized || p == AuditPhaseFinalized) && d != security.DecisionKindDeny))
+	return pc.IsValidAuditEntryFields(s.ProcessID.IsValid(), s.TraceID, s.OperationID, s.Risk, s.Binding, s.Timestamp, uint8(s.Phase), uint8(s.Outcome), s.Decision, s.Duration, s.ErrorCode)
 }
 func (e AuditEntry) IsValid() bool                                  { return e.valid && isValidAuditEntrySpec(e.s) }
 func (e AuditEntry) IsZero() bool                                   { return !e.IsValid() }
 func (e AuditEntry) ProcessID() ProcessInstanceID                   { return e.s.ProcessID }
 func (e AuditEntry) TraceID() security.TraceID                      { return e.s.TraceID }
 func (e AuditEntry) OperationID() security.OperationID              { return e.s.OperationID }
-func (e AuditEntry) Phase() AuditPhase                              { return orZero(e.IsValid(), e.s.Phase) }
-func (e AuditEntry) Outcome() AuditOutcome                          { return orZero(e.IsValid(), e.s.Outcome) }
-func (e AuditEntry) Risk() security.RiskLevel                       { return orZero(e.IsValid(), e.s.Risk) }
-func (e AuditEntry) Decision() security.DecisionKind                { return orZero(e.IsValid(), e.s.Decision) }
+func (e AuditEntry) Phase() AuditPhase                              { return pc.OrZero(e.IsValid(), e.s.Phase) }
+func (e AuditEntry) Outcome() AuditOutcome                          { return pc.OrZero(e.IsValid(), e.s.Outcome) }
+func (e AuditEntry) Risk() security.RiskLevel                       { return pc.OrZero(e.IsValid(), e.s.Risk) }
+func (e AuditEntry) Decision() security.DecisionKind                { return pc.OrZero(e.IsValid(), e.s.Decision) }
 func (e AuditEntry) Binding() security.OperationBinding             { return e.s.Binding }
 func (e AuditEntry) Timestamp() time.Time                           { return e.s.Timestamp }
 func (e AuditEntry) Duration() algebraic.Option[algebraic.Duration] { return e.s.Duration }
@@ -180,7 +143,7 @@ func (e AuditEntry) CanonicalJSON() ([]byte, error) {
 	return jsonv2.Marshal(e, jsonv2.Deterministic(true))
 }
 func (e AuditEntry) Equal(o AuditEntry) bool {
-	return e.IsValid() && o.IsValid() && e.s.ProcessID.Equal(o.s.ProcessID) && e.s.TraceID.Equal(o.s.TraceID) && e.s.OperationID.Equal(o.s.OperationID) && e.s.Phase == o.s.Phase && e.s.Outcome == o.s.Outcome && e.s.Risk == o.s.Risk && e.s.Decision == o.s.Decision && e.s.Binding.Equal(o.s.Binding) && e.s.Timestamp.Equal(o.s.Timestamp) && optEqualFunc(e.s.Duration, o.s.Duration, algebraic.Duration.Equal) && e.s.ErrorCode == o.s.ErrorCode && e.s.Reason == o.s.Reason
+	return e.IsValid() && o.IsValid() && e.s.ProcessID.Equal(o.s.ProcessID) && e.s.TraceID.Equal(o.s.TraceID) && e.s.OperationID.Equal(o.s.OperationID) && e.s.Phase == o.s.Phase && e.s.Outcome == o.s.Outcome && e.s.Risk == o.s.Risk && e.s.Decision == o.s.Decision && e.s.Binding.Equal(o.s.Binding) && e.s.Timestamp.Equal(o.s.Timestamp) && pc.OptEqualFunc(e.s.Duration, o.s.Duration, algebraic.Duration.Equal) && e.s.ErrorCode == o.s.ErrorCode && e.s.Reason == o.s.Reason
 }
 
 // AuditPostWriteError 表示副作用完成后写入终态审计失败的致命故障（ADR-008）；实现单值 Unwrap 与 Is(ErrAuditPostWrite)。
@@ -198,14 +161,14 @@ func NewAuditPostWriteError(opID security.OperationID, cause error) (*AuditPostW
 	if !opID.IsValid() {
 		return nil, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "operation_id"))
 	}
-	return &AuditPostWriteError{operationID: opID, cause: pickIf[error](cause != nil, cause, ErrAuditPostWrite), valid: true}, nil
+	return &AuditPostWriteError{operationID: opID, cause: pc.PickIf[error](cause != nil, cause, ErrAuditPostWrite), valid: true}, nil
 }
 func (e *AuditPostWriteError) IsValid() bool {
 	return e != nil && e.valid && e.operationID.IsValid() && e.cause != nil
 }
 func (e *AuditPostWriteError) OperationID() security.OperationID {
 	if !e.IsValid() {
-		return zeroVal[security.OperationID]()
+		return pc.Zero[security.OperationID]()
 	}
 	return e.operationID
 }
@@ -248,24 +211,21 @@ type CrashReconcileReport struct {
 
 // NewCrashReconcileReport 校验计数非负、一致性及全部补写 OperationID 有效后构造不可变报告。
 func NewCrashReconcileReport(spec CrashReconcileReportSpec) (CrashReconcileReport, error) {
-	if spec.ScannedLocks < 0 || spec.LiveLocksSkipped < 0 || spec.DeadLocksClaimed < 0 ||
-		spec.LiveLocksSkipped+spec.DeadLocksClaimed > spec.ScannedLocks ||
-		slices.ContainsFunc(spec.AbortedOperations, security.OperationID.IsZero) {
-		return CrashReconcileReport{}, fieldErr(ErrInvalidArgument, "crash_reconcile_report")
+	ops, err := pc.NormalizeCrashReconcileOps(spec.ScannedLocks, spec.LiveLocksSkipped, spec.DeadLocksClaimed, spec.AbortedOperations, ErrInvalidArgument)
+	if err != nil {
+		return CrashReconcileReport{}, err
 	}
-	ops := cloneSliceNilIfEmpty(spec.AbortedOperations)
-	slices.SortFunc(ops, security.OperationID.Compare)
-	spec.AbortedOperations = slices.CompactFunc(ops, security.OperationID.Equal)
+	spec.AbortedOperations = ops
 	return CrashReconcileReport{s: spec, valid: true}, nil
 }
 func (r CrashReconcileReport) IsValid() bool     { return r.valid && r.s.ScannedLocks >= 0 }
 func (r CrashReconcileReport) IsZero() bool      { return !r.IsValid() }
-func (r CrashReconcileReport) ScannedLocks() int { return orZero(r.IsValid(), r.s.ScannedLocks) }
+func (r CrashReconcileReport) ScannedLocks() int { return pc.OrZero(r.IsValid(), r.s.ScannedLocks) }
 func (r CrashReconcileReport) LiveLocksSkipped() int {
-	return orZero(r.IsValid(), r.s.LiveLocksSkipped)
+	return pc.OrZero(r.IsValid(), r.s.LiveLocksSkipped)
 }
 func (r CrashReconcileReport) DeadLocksClaimed() int {
-	return orZero(r.IsValid(), r.s.DeadLocksClaimed)
+	return pc.OrZero(r.IsValid(), r.s.DeadLocksClaimed)
 }
 func (r CrashReconcileReport) AbortedOperations() []security.OperationID {
 	return slices.Clone(r.s.AbortedOperations)

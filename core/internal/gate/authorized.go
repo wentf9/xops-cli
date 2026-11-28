@@ -11,6 +11,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/internal/gate/internal/reasonmsg"
 )
 
@@ -32,7 +33,7 @@ type Authorized[C security.Capability] struct {
 	binding  security.OperationBinding
 	profile  PolicyProfileKind
 	risk     security.RiskLevel
-	recorder *outcomeRecorder
+	recorder *policyeval.OutcomeRecorder
 	valid    bool         // 正向有效门控（零值恒无效，兼容 failclosed 对 atomic.Bool 检查）
 	revoked  *atomic.Bool // 退出回调或 Gate 进入 Halted 熔断态立即置 true
 }
@@ -75,15 +76,23 @@ func (a Authorized[C]) Capability() security.CapabilityKind {
 }
 
 // TraceID / OperationID / Binding 返回当前授权操作绑定的只读标识与规范快照；无效或已吊销时返回零值。
-func (a Authorized[C]) TraceID() security.TraceID         { return validOrZero(a.IsValid(), a.traceID) }
-func (a Authorized[C]) OperationID() security.OperationID { return validOrZero(a.IsValid(), a.opID) }
+func (a Authorized[C]) TraceID() security.TraceID {
+	return policyeval.ValidOrZero(a.IsValid(), a.traceID)
+}
+func (a Authorized[C]) OperationID() security.OperationID {
+	return policyeval.ValidOrZero(a.IsValid(), a.opID)
+}
 func (a Authorized[C]) Binding() security.OperationBinding {
-	return validOrZero(a.IsValid(), a.binding)
+	return policyeval.ValidOrZero(a.IsValid(), a.binding)
 }
 
 // Profile / Risk 返回签发本证明时的策略配置档与最终风险等级；无效或已吊销时返回失败关闭零值。
-func (a Authorized[C]) Profile() PolicyProfileKind { return validOrZero(a.IsValid(), a.profile) }
-func (a Authorized[C]) Risk() security.RiskLevel   { return validOrZero(a.IsValid(), a.risk) }
+func (a Authorized[C]) Profile() PolicyProfileKind {
+	return policyeval.ValidOrZero(a.IsValid(), a.profile)
+}
+func (a Authorized[C]) Risk() security.RiskLevel {
+	return policyeval.ValidOrZero(a.IsValid(), a.risk)
+}
 
 // ReportOutcome 允许受权回调向 WithAuthorized 上报强类型 execution.ExecutionOutcome，
 // 确保 *execution.OutcomeUnknown 在终态审计中严格映射为 ports.AuditOutcomeUnknown（严禁降级）。
@@ -91,7 +100,7 @@ func (a Authorized[C]) ReportOutcome(outcome execution.ExecutionOutcome) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	return a.recorder.record(outcome)
+	return a.recorder.Record(outcome, ErrInvalidOutcome)
 }
 
 // Authorizer 定义物理封闭于 core/internal/gate 的能力门控授权器抽象（RFC §3.1），
@@ -315,7 +324,7 @@ type ApprovalChallengeError struct {
 func newApprovalChallengeError(env security.ApprovalEnvelope, dig security.Digest, escalated bool, reason string) *ApprovalChallengeError {
 	return &ApprovalChallengeError{
 		envelope: env, digest: dig, escalated: escalated,
-		reason: sanitizeReason(reason, "approval required"), valid: env.IsValid() && dig.IsValid(),
+		reason: policyeval.SanitizeReason(reason, "approval required"), valid: env.IsValid() && dig.IsValid(),
 	}
 }
 
@@ -325,13 +334,13 @@ func (e *ApprovalChallengeError) IsValid() bool {
 }
 func (e *ApprovalChallengeError) Envelope() security.ApprovalEnvelope {
 	if !e.IsValid() {
-		return zeroVal[security.ApprovalEnvelope]()
+		return policyeval.Zero[security.ApprovalEnvelope]()
 	}
 	return e.envelope
 }
 func (e *ApprovalChallengeError) EnvelopeDigest() security.Digest {
 	if !e.IsValid() {
-		return zeroVal[security.Digest]()
+		return policyeval.Zero[security.Digest]()
 	}
 	return e.digest
 }
@@ -347,13 +356,6 @@ func (e *ApprovalChallengeError) Unwrap() error {
 		return nil
 	}
 	return ErrApprovalRequired
-}
-
-func validOrZero[T any](ok bool, v T) (z T) {
-	if ok {
-		return v
-	}
-	return z
 }
 
 // ReasonMessage 将封闭规范英文原因投影为结构化消息；无效态或未登记自由文本返回 None。

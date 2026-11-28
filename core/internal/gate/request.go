@@ -2,15 +2,14 @@ package gate
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -49,16 +48,10 @@ func NewApprovalSubmission(spec ApprovalSubmissionSpec) (ApprovalSubmission, err
 	if !spec.Response.IsValid() {
 		return ApprovalSubmission{}, domi18n.WrapSentinel(ErrApprovalMismatch, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ApprovalDecisionResponse")))
 	}
-	if env, ok := spec.Envelope.Get(); ok {
-		if !env.IsValid() {
-			return ApprovalSubmission{}, domi18n.WrapSentinel(ErrApprovalMismatch, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ApprovalEnvelope")))
-		}
+	if env, ok := spec.Envelope.Get(); ok && !env.IsValid() {
+		return ApprovalSubmission{}, domi18n.WrapSentinel(ErrApprovalMismatch, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ApprovalEnvelope")))
 	}
-	return ApprovalSubmission{
-		envelope: spec.Envelope,
-		response: spec.Response,
-		valid:    true,
-	}, nil
+	return ApprovalSubmission{envelope: spec.Envelope, response: spec.Response, valid: true}, nil
 }
 
 // IsValid 报告审批提交对象是否有效。
@@ -77,18 +70,12 @@ func (s ApprovalSubmission) IsZero() bool { return !s.IsValid() }
 
 // Envelope 返回可选审批信封快照。
 func (s ApprovalSubmission) Envelope() algebraic.Option[security.ApprovalEnvelope] {
-	if !s.IsValid() {
-		return algebraic.None[security.ApprovalEnvelope]()
-	}
-	return s.envelope
+	return policyeval.ValidOrZero(s.IsValid(), s.envelope)
 }
 
 // Response 返回绑定的审批决策回执。
 func (s ApprovalSubmission) Response() ports.ApprovalDecisionResponse {
-	if !s.IsValid() {
-		return zeroVal[ports.ApprovalDecisionResponse]()
-	}
-	return s.response
+	return policyeval.ValidOrZero(s.IsValid(), s.response)
 }
 
 // GateRequestSpec 是构造强类型不可变授权请求 GateRequest[C] 的显式入参规格。
@@ -155,11 +142,6 @@ func NewGateRequest[C security.Capability](spec GateRequestSpec[C]) (GateRequest
 	if err != nil {
 		return GateRequest[C]{}, err
 	}
-	verdict := spec.Verdict.OrElse(security.VerdictAllow)
-	paths := unionPaths(spec.Binding.CanonicalPaths(), spec.Paths)
-	recPaths := unionPaths(spec.Binding.RecursivePaths(), spec.RecursivePaths)
-	summary := buildScopeSummary(spec.ScopeSummary, spec.Binding)
-
 	return GateRequest[C]{
 		raw: rawGateRequest{
 			capKind:        capKind,
@@ -167,11 +149,11 @@ func NewGateRequest[C security.Capability](spec GateRequestSpec[C]) (GateRequest
 			operationID:    opID,
 			binding:        spec.Binding,
 			risk:           spec.Risk,
-			verdict:        verdict,
+			verdict:        spec.Verdict.OrElse(security.VerdictAllow),
 			decisionFloor:  spec.DecisionFloor,
-			scopeSummary:   summary,
-			paths:          paths,
-			recursivePaths: recPaths,
+			scopeSummary:   policyeval.BuildScopeSummary(spec.ScopeSummary, spec.Binding),
+			paths:          policyeval.UnionPaths(spec.Binding.CanonicalPaths(), spec.Paths),
+			recursivePaths: policyeval.UnionPaths(spec.Binding.RecursivePaths(), spec.RecursivePaths),
 			canonicalize:   spec.Canonicalize,
 			approval:       spec.Approval,
 			opStream:       spec.OperationStream,
@@ -192,7 +174,7 @@ func resolveGateRequestOptionals(
 	opStream *events.OperationStream,
 ) (algebraic.Option[security.TraceID], algebraic.Option[security.OperationID], error) {
 	noneT, noneO := algebraic.None[security.TraceID](), algebraic.None[security.OperationID]()
-	if optInvalid(tid) || optInvalid(opID) || optInvalid(verdict) || optInvalid(approval) {
+	if policyeval.OptInvalid(tid) || policyeval.OptInvalid(opID) || policyeval.OptInvalid(verdict) || policyeval.OptInvalid(approval) {
 		return noneT, noneO, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "request_option"))
 	}
 	if fl, ok := floor.Get(); ok && (fl == nil || !fl.IsValid()) {
@@ -201,68 +183,13 @@ func resolveGateRequestOptionals(
 	if opStream == nil {
 		return tid, opID, nil
 	}
-	return alignIDsWithOperationStream(tid, opID, approval, opStream)
-}
-
-func alignIDsWithOperationStream(
-	tid algebraic.Option[security.TraceID],
-	opID algebraic.Option[security.OperationID],
-	approval algebraic.Option[ApprovalSubmission],
-	opStream *events.OperationStream,
-) (algebraic.Option[security.TraceID], algebraic.Option[security.OperationID], error) {
-	noneT, noneO := algebraic.None[security.TraceID](), algebraic.None[security.OperationID]()
-	if opStream.IsClosed() {
-		return noneT, noneO, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonComponentClosed, domi18n.Str("component", "operation_stream"))
-	}
-	streamTID, streamOpID := opStream.TraceID(), opStream.OperationID()
-	if !streamTID.IsValid() || !streamOpID.IsValid() {
-		return noneT, noneO, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "operation_stream"))
-	}
-	if explicitT, ok := tid.Get(); ok && !explicitT.Equal(streamTID) {
-		return noneT, noneO, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMismatch, domi18n.Str("field", "trace_id"), domi18n.Str("expected", streamTID.String()), domi18n.Str("actual", explicitT.String()))
-	}
-	if explicitO, ok := opID.Get(); ok && !explicitO.Equal(streamOpID) {
-		return noneT, noneO, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMismatch, domi18n.Str("field", "operation_id"), domi18n.Str("expected", streamOpID.String()), domi18n.Str("actual", explicitO.String()))
-	}
+	var envOpID algebraic.Option[security.OperationID]
 	if sub, ok := approval.Get(); ok {
-		if env, hasEnv := sub.Envelope().Get(); hasEnv && !env.OperationID().Equal(streamOpID) {
-			return noneT, noneO, domi18n.WrapS(ErrInvalidRequest, ErrApprovalMismatch, domi18n.KeyCommonMismatch, domi18n.Str("field", "envelope.operation_id"), domi18n.Str("expected", streamOpID.String()), domi18n.Str("actual", env.OperationID().String()))
+		if env, hasEnv := sub.Envelope().Get(); hasEnv {
+			envOpID = algebraic.Some(env.OperationID())
 		}
 	}
-	return algebraic.Some(streamTID), algebraic.Some(streamOpID), nil
-}
-
-// unionPaths 执行单调去重路径并集（INV-E3 / ADR-014）：始终将 Binding 绑定路径与调用方附加路径一并纳入护栏求值，
-// 杜绝通过传入良性显式 Paths 掩盖 Binding 内受保护路径的裂脑绕过。
-func unionPaths(bound, explicit []string) []string {
-	total := len(bound) + len(explicit)
-	if total == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, total)
-	out := make([]string, 0, total)
-	for _, group := range [2][]string{bound, explicit} {
-		for _, p := range group {
-			if _, dup := seen[p]; dup {
-				continue
-			}
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func buildScopeSummary(raw string, b security.OperationBinding) string {
-	clean := sanitizeReason(raw, "")
-	if clean != "" {
-		return truncateUTF8(clean, maxSummaryBytes)
-	}
-	node := b.NodeID()
-	if node == "" {
-		node = "global"
-	}
-	return truncateUTF8(b.Tool()+"."+b.Action()+" capability="+b.Capability().String()+" node="+node, maxSummaryBytes)
+	return policyeval.AlignIDsWithOperationStream(tid, opID, envOpID, opStream, ErrInvalidRequest, ErrApprovalMismatch)
 }
 
 // IsValid 报告 GateRequest[C] 是否经合法构造且能力绑定一致。
@@ -277,56 +204,17 @@ func (r GateRequest[C]) IsZero() bool { return !r.IsValid() }
 
 // Binding 返回请求绑定的不可变 OperationBinding。
 func (r GateRequest[C]) Binding() security.OperationBinding {
-	if !r.IsValid() {
-		return zeroVal[security.OperationBinding]()
-	}
-	return r.raw.binding
+	return policyeval.ValidOrZero(r.IsValid(), r.raw.binding)
 }
 
 // Risk 返回请求声明的基准风险等级；无效零值返回 RiskUnknown。
 func (r GateRequest[C]) Risk() security.RiskLevel {
-	if !r.IsValid() {
-		return security.RiskUnknown
-	}
-	return r.raw.risk
+	return policyeval.ValidOrZero(r.IsValid(), r.raw.risk)
 }
 
 // ScopeSummary 返回脱敏后的审批与审计作用域摘要。
 func (r GateRequest[C]) ScopeSummary() string {
-	if !r.IsValid() {
-		return ""
-	}
-	return r.raw.scopeSummary
-}
-
-// outcomeRecorder 维护单次授权调用期内由回调显式上报的执行结果（支持并发只增不降：OutcomeUnknown 不可逆）。
-type outcomeRecorder struct {
-	mu      sync.Mutex
-	outcome execution.ExecutionOutcome
-}
-
-func (r *outcomeRecorder) record(out execution.ExecutionOutcome) error {
-	if r == nil || out == nil || !out.IsValid() {
-		return ErrInvalidOutcome
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	// 一旦记录了 OutcomeUnknown，严禁被后续任何结果降级覆盖（INV-C6 / ADR-016）。
-	if r.outcome != nil && r.outcome.Kind() == execution.OutcomeKindUnknown {
-		return nil
-	}
-	r.outcome = out
-	return nil
-}
-
-func (r *outcomeRecorder) load() execution.ExecutionOutcome {
-	if r == nil {
-		return nil
-	}
-	r.mu.Lock()
-	out := r.outcome
-	r.mu.Unlock()
-	return out
+	return policyeval.ValidOrZero(r.IsValid(), r.raw.scopeSummary)
 }
 
 // issuedPermit 保存 evaluateAndAudit 签发给 WithAuthorized 与 finalizeAudit 的内部授权凭证上下文。
@@ -340,7 +228,7 @@ type issuedPermit struct {
 	startedAt time.Time
 	handleSeq uint64
 	revoked   *atomic.Bool
-	recorder  *outcomeRecorder
+	recorder  *policyeval.OutcomeRecorder
 	opStream  *events.OperationStream
 	valid     bool
 }

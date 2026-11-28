@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -52,14 +53,14 @@ func (g *Gate) stageAndAuthorize(
 	approved approvalOutcome,
 ) (issuedPermit, error) {
 	startedAt := g.clock.Now().UTC().Round(0)
-	if !isValidRFC3339Time(startedAt) {
+	if !policyeval.IsValidRFC3339Time(startedAt) {
 		return issuedPermit{}, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
 	// 严格顺序第 1 步：只追加登记 +<opID>\n 至当前进程 .lock。
 	if err := g.sink.StageOperation(ctx, approved.opID); err != nil {
 		return issuedPermit{}, domi18n.WrapSentinel(ErrAuditStageFailed, err)
 	}
-	decision := approvalDecisionKind(approved.approvedViaChg)
+	decision := policyeval.ApprovalDecisionKind(approved.approvedViaChg)
 	authEntry, err := ports.NewAuditEntry(ports.AuditEntrySpec{
 		ProcessID:   g.procID,
 		TraceID:     traceID,
@@ -89,13 +90,6 @@ func (g *Gate) stageAndAuthorize(
 	return g.registerIssuedPermit(ctx, traceID, req, approved, decision, startedAt)
 }
 
-func approvalDecisionKind(viaChallenge bool) security.DecisionKind {
-	if viaChallenge {
-		return security.DecisionKindNeedApproval
-	}
-	return security.DecisionKindAllow
-}
-
 func (g *Gate) registerIssuedPermit(
 	ctx context.Context,
 	traceID security.TraceID,
@@ -114,7 +108,7 @@ func (g *Gate) registerIssuedPermit(
 		decision:  decision,
 		startedAt: startedAt,
 		revoked:   revoked,
-		recorder:  &outcomeRecorder{},
+		recorder:  &policyeval.OutcomeRecorder{},
 		opStream:  req.opStream,
 		valid:     true,
 	}
@@ -166,22 +160,22 @@ func (g *Gate) finalizeAudit(ctx context.Context, permit issuedPermit, runErr er
 		if errors.Is(unstageErr, ports.ErrAuditPostWrite) && g.profile.HaltsOnAuditPostWriteError() {
 			g.triggerHalt(algebraic.Some(permit.opID), "audit_unstage_post_write_failed", unstageErr)
 		}
-		return joinRunAndAuditErr(runErr, domi18n.WrapSentinel(ErrAuditUnstageFailed, unstageErr))
+		return policyeval.JoinRunAndAuditErr(runErr, domi18n.WrapSentinel(ErrAuditUnstageFailed, unstageErr))
 	}
 	return runErr
 }
 
 func (g *Gate) buildFinalizedAuditEntry(permit issuedPermit, runErr error) (ports.AuditEntry, error) {
 	now := g.clock.Now().UTC().Round(0)
-	if !isValidRFC3339Time(now) {
-		return zeroVal[ports.AuditEntry](), domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
+	if !policyeval.IsValidRFC3339Time(now) {
+		return policyeval.Zero[ports.AuditEntry](), domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
 	elapsed := g.clock.Since(permit.startedAt)
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	effOutcome := selectEffectiveOutcome(permit.recorder.load(), extractErrorOutcome(runErr))
-	auditOutcome, errCode, reason := classifyFinalAuditOutcome(effOutcome, runErr)
+	effOutcome := policyeval.SelectEffectiveOutcome(permit.recorder.Load(), extractErrorOutcome(runErr))
+	auditOutcome, errCode, reason := policyeval.ClassifyFinalAuditOutcome(effOutcome, runErr, gateAbortSentinels())
 	return ports.NewAuditEntry(ports.AuditEntrySpec{
 		ProcessID:   g.procID,
 		TraceID:     permit.traceID,
@@ -200,7 +194,7 @@ func (g *Gate) buildFinalizedAuditEntry(permit issuedPermit, runErr error) (port
 
 func (g *Gate) handlePostWriteFailure(opID security.OperationID, runErr, writeErr error) error {
 	g.postWriteErrorCount.Add(1)
-	postErr := ensureAuditPostWriteError(opID, writeErr)
+	postErr := policyeval.EnsureAuditPostWriteError(opID, writeErr)
 	if g.profile.HaltsOnAuditPostWriteError() {
 		g.triggerHalt(algebraic.Some(opID), "audit_post_write_failed", postErr)
 	} else {
@@ -209,18 +203,7 @@ func (g *Gate) handlePostWriteFailure(opID security.OperationID, runErr, writeEr
 			"halted":  "false",
 		})
 	}
-	return joinRunAndAuditErr(runErr, postErr)
-}
-
-func ensureAuditPostWriteError(opID security.OperationID, writeErr error) error {
-	if pw, ok := errors.AsType[*ports.AuditPostWriteError](writeErr); ok && pw.IsValid() {
-		return writeErr
-	}
-	pw, err := ports.NewAuditPostWriteError(opID, writeErr)
-	if err != nil {
-		return domi18n.WrapSentinel(ports.ErrAuditPostWrite, writeErr)
-	}
-	return pw
+	return policyeval.JoinRunAndAuditErr(runErr, postErr)
 }
 
 func (g *Gate) recordDeniedAudit(ctx context.Context, traceID security.TraceID, rej *policyRejection) error {
@@ -234,7 +217,7 @@ func (g *Gate) recordDeniedAudit(ctx context.Context, traceID security.TraceID, 
 		opID = genID
 	}
 	now := g.clock.Now().UTC().Round(0)
-	if !isValidRFC3339Time(now) || !rej.binding.IsValid() || !rej.risk.IsValid() {
+	if !policyeval.IsValidRFC3339Time(now) || !rej.binding.IsValid() || !rej.risk.IsValid() {
 		return errors.Join(rej.err, domi18n.WrapSentinel(ErrAuditPreWriteFailed, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "audit_meta"))))
 	}
 	entry, err := ports.NewAuditEntry(ports.AuditEntrySpec{
@@ -247,8 +230,8 @@ func (g *Gate) recordDeniedAudit(ctx context.Context, traceID security.TraceID, 
 		Decision:    rej.decision,
 		Binding:     rej.binding,
 		Timestamp:   now,
-		ErrorCode:   normalizeAuditErrorCode(rej.errorCode, "authorization_denied"),
-		Reason:      sanitizeReason(rej.reason, "authorization denied"),
+		ErrorCode:   policyeval.NormalizeAuditErrorCode(rej.errorCode, "authorization_denied"),
+		Reason:      policyeval.SanitizeReason(rej.reason, "authorization denied"),
 	})
 	if err != nil {
 		return errors.Join(rej.err, domi18n.WrapSentinel(ErrAuditPreWriteFailed, err))
@@ -283,7 +266,7 @@ func (g *Gate) fallbackOpID(explicit algebraic.Option[security.OperationID]) sec
 	if opID, ok := explicit.Get(); ok {
 		return opID
 	}
-	return zeroVal[security.OperationID]()
+	return policyeval.Zero[security.OperationID]()
 }
 
 func extractErrorOutcome(err error) execution.ExecutionOutcome {
@@ -294,99 +277,4 @@ func extractErrorOutcome(err error) execution.ExecutionOutcome {
 		return carrier.ExecutionOutcome()
 	}
 	return nil
-}
-
-// selectEffectiveOutcome 合并回调上报结果与错误链携带结果，保证 OutcomeUnknown 拥有最高不可逆优先级。
-func selectEffectiveOutcome(recorded, fromErr execution.ExecutionOutcome) execution.ExecutionOutcome {
-	if fromErr != nil && fromErr.IsValid() && fromErr.Kind() == execution.OutcomeKindUnknown {
-		return fromErr
-	}
-	if recorded != nil && recorded.IsValid() && recorded.Kind() == execution.OutcomeKindUnknown {
-		return recorded
-	}
-	if fromErr != nil && fromErr.IsValid() {
-		return fromErr
-	}
-	if recorded != nil && recorded.IsValid() {
-		return recorded
-	}
-	return nil
-}
-
-// classifyFinalAuditOutcome 通过穷尽 ExecutionOutcome 封闭和类型映射终态审计结果，
-// 严禁将 *execution.OutcomeUnknown 降级为 AuditOutcomeFailed（INV-C6 / ADR-016）。
-func classifyFinalAuditOutcome(out execution.ExecutionOutcome, runErr error) (ports.AuditOutcome, string, string) {
-	if out != nil {
-		return classifyTypedOutcome(out, runErr)
-	}
-	if runErr == nil {
-		return ports.AuditOutcomeSucceeded, "", "operation succeeded"
-	}
-	switch {
-	case errors.Is(runErr, ErrOperationPanicked):
-		return ports.AuditOutcomeFailed, "operation_panicked", sanitizeReason(runErr.Error(), "operation panicked")
-	case errors.Is(runErr, ErrOperationAborted):
-		return ports.AuditOutcomeCanceled, "operation_aborted", sanitizeReason(runErr.Error(), "operation aborted")
-	case errors.Is(runErr, ErrGateHalted):
-		return ports.AuditOutcomeCanceled, "gate_halted", sanitizeReason(runErr.Error(), "gate halted")
-	case errors.Is(runErr, ErrScopeEscalated):
-		return ports.AuditOutcomeEscalated, "scope_escalated", sanitizeReason(runErr.Error(), "scope escalated")
-	case errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded):
-		return ports.AuditOutcomeCanceled, "context_canceled", sanitizeReason(runErr.Error(), "context canceled")
-	default:
-		return ports.AuditOutcomeFailed, "operation_failed", sanitizeReason(runErr.Error(), "operation failed")
-	}
-}
-
-func classifyTypedOutcome(out execution.ExecutionOutcome, runErr error) (ports.AuditOutcome, string, string) {
-	switch v := out.(type) {
-	case *execution.OutcomeUnknown:
-		return classifyUnknownOutcome(v)
-	case *execution.OutcomeCompleted:
-		return classifyCompletedOutcome(v, runErr)
-	case *execution.OutcomeNotStarted:
-		return classifyNotStartedOutcome(v, runErr)
-	default:
-		return ports.AuditOutcomeFailed, "invalid_outcome", "unexpected execution outcome variant"
-	}
-}
-
-func classifyUnknownOutcome(v *execution.OutcomeUnknown) (ports.AuditOutcome, string, string) {
-	code := normalizeAuditErrorCode(v.Code(), "outcome_unknown")
-	return ports.AuditOutcomeUnknown, code, sanitizeReason(v.Reason(), "execution outcome unknown")
-}
-
-func classifyCompletedOutcome(v *execution.OutcomeCompleted, runErr error) (ports.AuditOutcome, string, string) {
-	if v.Succeeded() && runErr == nil {
-		return ports.AuditOutcomeSucceeded, "", "operation completed"
-	}
-	if isContextCancelErr(runErr) {
-		return ports.AuditOutcomeCanceled, "context_canceled", sanitizeReason(runErr.Error(), "context canceled")
-	}
-	if runErr != nil {
-		return ports.AuditOutcomeFailed, "operation_failed", sanitizeReason(runErr.Error(), "operation failed")
-	}
-	return ports.AuditOutcomeFailed, "non_zero_exit", "operation completed with non-zero status"
-}
-
-func classifyNotStartedOutcome(v *execution.OutcomeNotStarted, runErr error) (ports.AuditOutcome, string, string) {
-	code := normalizeAuditErrorCode(v.Code(), "not_started")
-	if isContextCancelErr(runErr) {
-		return ports.AuditOutcomeCanceled, code, sanitizeReason(v.Reason(), "operation not started (canceled)")
-	}
-	return ports.AuditOutcomeFailed, code, sanitizeReason(v.Reason(), "operation not started")
-}
-
-func isContextCancelErr(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
-func joinRunAndAuditErr(runErr, auditErr error) error {
-	if runErr == nil {
-		return auditErr
-	}
-	if auditErr == nil {
-		return runErr
-	}
-	return errors.Join(runErr, auditErr)
 }

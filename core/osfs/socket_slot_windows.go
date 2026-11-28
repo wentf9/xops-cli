@@ -5,13 +5,15 @@ package osfs
 import (
 	"context"
 	"errors"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/ports"
-	"golang.org/x/sys/windows"
 	"net"
 	"os"
 	"path/filepath"
 	"unsafe"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/ports"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -51,7 +53,7 @@ func inspectSocketEntryOS(nativePath string) (socketFileID, SocketProbeStatus, e
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
 	id := socketFileID{vol: info.VolumeSerialNumber, idxHi: info.FileIndexHigh, idxLo: info.FileIndexLow, valid: true}
-	return id, pickIf(verifyAFUnixReparseHandle(handle, nativePath) != nil, SocketProbeNotSocket, SocketProbeUnknown), nil
+	return id, osfsutil.PickIf(verifyAFUnixReparseHandle(handle, nativePath) != nil, SocketProbeNotSocket, SocketProbeUnknown), nil
 }
 
 //xops:syncclosure
@@ -85,7 +87,7 @@ func listenSocketLockedOS(ctx context.Context, path ControlSocketPath) (*net.Uni
 	}
 	origID, status, err := inspectSocketEntryOS(addr)
 	if err != nil || status != SocketProbeUnknown || !origID.valid {
-		return nil, socketFileID{}, cleanupSocketBind(uln, addr, pickIf[error](err != nil, err, ErrNotSocket))
+		return nil, socketFileID{}, cleanupSocketBind(uln, addr, osfsutil.PickIf[error](err != nil, err, ErrNotSocket))
 	}
 	return uln, origID, nil
 }
@@ -99,12 +101,12 @@ func queryPeerCredFD(fd uintptr) (PeerCred, error) {
 		(*byte)(unsafe.Pointer(&peerPID)), uint32(unsafe.Sizeof(peerPID)), &bytesReturned, nil, 0)
 	if err != nil {
 		if errors.Is(err, windows.WSAEOPNOTSUPP) || errors.Is(err, windows.WSAEINVAL) || errors.Is(err, windows.WSAENOPROTOOPT) {
-			return PeerCred{}, wrapS(ErrUnauthorizedPeer, wrapS(ErrUnsupportedPeerCred, err))
+			return PeerCred{}, osfsutil.WrapS(ErrUnauthorizedPeer, osfsutil.WrapS(ErrUnsupportedPeerCred, err))
 		}
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, err, "WSAIoctl(SIO_AF_UNIX_GETPEERPID)")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "WSAIoctl(SIO_AF_UNIX_GETPEERPID)")
 	}
 	if (bytesReturned != 0 && bytesReturned != uint32(unsafe.Sizeof(peerPID))) || peerPID == 0 {
-		return PeerCred{}, errField(ErrUnauthorizedPeer, "peer_pid")
+		return PeerCred{}, osfsutil.ErrField(ErrUnauthorizedPeer, "peer_pid")
 	}
 	return PeerCred{pid: peerPID, hasPID: true, valid: true}, nil
 }
@@ -117,11 +119,11 @@ func verifyPeerCurrentUserFD(fd uintptr) (PeerCred, error) {
 	}
 	currSID, err := CurrentProcessUserSID()
 	if err != nil {
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, err, "CurrentProcessUserSID")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "CurrentProcessUserSID")
 	}
 	peerSID, err := ProcessUserSID(cred.pid)
 	if err != nil {
-		return PeerCred{}, wrapOp(ErrUnauthorizedPeer, err, "ProcessUserSID")
+		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "ProcessUserSID")
 	}
 	if !peerSID.IsValid() || !currSID.IsValid() || !peerSID.Equals(currSID) {
 		return PeerCred{}, domi18n.EF(ErrUnauthorizedPeer, domi18n.KeyOSFSPeerSIDMismatch, domi18n.Uint64("pid", uint64(cred.pid)))
