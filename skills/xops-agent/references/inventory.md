@@ -82,7 +82,7 @@ cat ./hosts.csv | xops config import --format csv --stdin --json
 
 ## Vault Lifecycle & Zero-Plaintext Rules (`xops creds` / `xops vault`)
 
-Supported `vault.stores.<name>.kind` backends: `offline_aead` (XChaCha20-Poly1305 AEAD; supports `unlock: passphrase` [Argon2id] and headless `unlock: key_file` [HKDF-SHA-256 + 32B `0600`/Owner-Only `key_file`], plus `unlock_idle_ttl`, `prompt_timeout`, `unlock_timeout`, `read_only`, `non_interactive`), `os_keychain` (`read_only`, `non_interactive`), `external_helper` (`command`, `args`, `timeout`, `read_only`, `non_interactive`), and `none`.
+Supported `vault.stores.<name>.kind` backends: `offline_aead` (XChaCha20-Poly1305 AEAD; supports `path`, `unlock: passphrase` [Argon2id] and headless `unlock: key_file` [HKDF-SHA-256 + 32B `0600`/Owner-Only `key_file`], plus `unlock_idle_ttl`, `prompt_timeout`, `unlock_timeout`, `read_only`, and exclusive `non_interactive`), `os_keychain` (`read_only` only), `external_helper` (`command`, `args`, `timeout`, `read_only`), and `none` (no extra fields).
 
 ```bash
 xops creds status [--store <name>] --json  # includes multi-store store_statuses & unlock_mode

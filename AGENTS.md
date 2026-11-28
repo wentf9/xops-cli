@@ -23,7 +23,7 @@
    - `internal/host/{store,openssh,vault,sys,audit}`：实现 `core/ports`。`vault` 隔离 `{offline,wincred,keychain,secretservice,helper}`，`sys` 隔离 `{agent,interact,sshfp,tun}`（含 `locale*.go` 跨平台语种探测）；`CGO_ENABLED=0` 仅批 `purego`（macOS）与 `godbus/dbus/v5`（Linux），句柄存结构体字段（0 `init()`、0 包级 `var`）。
    - `internal/entry/`：极薄入站驱动，零业务逻辑——6 子包 CLI（`cli`、`cli/clikit`、`cli/cmdssh`、`cli/cmdtransfer`、`cli/cmdasset`、`cli/cmdops`）+ 4 独立入口（`tui`、`sftpshell`、`mcpcmd`、`muxdaemon`）。
    - `cmd/xops`：主 CLI 唯一组合根，0 `init()`、0 全局单例；`-X 'main.buildVersion/buildCommit/buildTime'` 经六重门控 `//xops:buildvar` 转 `cli.BuildInfo`；MCP 强制 `OperatorReadFS/Interaction/Terminal == nil`；退出按 LIFO 逆序关闭：`Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay`。
-   - **独立迁移隔离层（ADR-018，静态护栏已于 `M0-T2` 生效；`internal/migrate/**` 与 `cmd/xops-migrate` 业务代码将于 Phase M3 落地）**：`internal/migrate/legacyvault`（`LayerMigrateVault`，仅旧离线库解密、0 `//nolint:`）、`internal/migrate/**`（`LayerMigrate`）与独立第二二进制 `cmd/xops-migrate`（`LayerCmdMigrate`，享与 `cmd/xops` 同等六重门控 `//xops:buildvar`），对全仓其他层实施严格只出不进编译期隔离。
+   - **独立迁移隔离层（ADR-018，静态护栏与业务实现均已落地）**：`internal/migrate/legacyvault`（`LayerMigrateVault`，仅旧离线库解密、0 `//nolint:`）、`internal/migrate/**`（`LayerMigrate`）与独立第二二进制 `cmd/xops-migrate`（`LayerCmdMigrate`，享与 `cmd/xops` 同等六重门控 `//xops:buildvar`），对全仓其他层实施严格只出不进编译期隔离。
 
 ### 单向依赖边界速查表（`xopsvet/archbound` 强制；`base` = `core/{domain,ports,events,conc}` + `foundation/{actor,trace}`）
 
@@ -46,9 +46,9 @@
 | `internal/host/**` | `core/{domain,ports,osfs,conc}`、`internal/i18n`、`internal/host/**`（外部库按子包最小权限锁死：`vault/{offline,helper,keychain,secretservice,wincred}`、`store/yamlcodec`、`sys/**`） | `core/engine`、`internal/entry/**`、`internal/migrate/**`、`cmd/xops-migrate`、`core/osfs/internal/**` |
 | `internal/entry/**` | `core/{domain,events,engine,conc}`、`internal/i18n`、`internal/entry/**`（外部库仅 `tui` 放 `bubbletea/v2`+`lipgloss/v2`、`cli/cmdops` 放 `yaml/v3`） | `internal/host/**`、`core/osfs`、`core/ports`、`internal/migrate/**`、`cmd/xops-migrate` |
 | `cmd/xops` | `internal/{i18n,host,entry}` + `core` 公开 6 包（生产 **0 外部库**） | 业务逻辑、`internal/migrate/**`、`cmd/xops-migrate`、`core/osfs/internal/**` |
-| `internal/migrate/legacyvault`（`LayerMigrateVault`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/legacyvault/**`；外部库**仅 `x/crypto/{argon2,ssh}`**（旧离线库解密 + `INV-F1` 加密私钥指纹补算） | `internal/migrate` 其他子包、`cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；`scrypt`/`purego`/`dbus/v5`/`x/sys/*`/`yaml/v3`/`bubbletea`；生产禁 `os`/`os/*`/`net`/`net/*`/`crypto/tls`/`syscall`/`unsafe`/`reflect`/`log`/`embed`/`path/filepath`；**全仓非迁移层一律禁导** |
-| `internal/migrate/**`（`LayerMigrate`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`）；外部库**仅 `go.yaml.in/yaml/v3` + `x/crypto/ssh`** | `cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；`os/exec`（含测试）/`net`/`net/*`/`crypto/tls`/`syscall`/`unsafe`/`reflect`/`embed`；`purego`/`dbus/v5`/`x/sys/*`/`bubbletea`/`scrypt`；**全仓非迁移层一律禁导** |
-| `cmd/xops-migrate`（`LayerCmdMigrate`，Phase M3 落地） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`）、`cmd/xops-migrate/**`；**生产 0 外部库**（测试仅 `yaml/v3` + `x/crypto/ssh`） | `core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；生产禁 `os/exec`/`net`/`net/*`/`crypto/tls`/`unsafe`/`reflect`/`embed`；**全仓其余层一律禁导** |
+| `internal/migrate/legacyvault`（`LayerMigrateVault`） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/legacyvault/**`；外部库**仅 `x/crypto/{argon2,ssh}`**（旧离线库解密 + `INV-F1` 加密私钥指纹补算） | `internal/migrate` 其他子包、`cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；`scrypt`/`purego`/`dbus/v5`/`x/sys/*`/`yaml/v3`/`bubbletea`；生产禁 `os`/`os/*`/`net`/`net/*`/`crypto/tls`/`syscall`/`unsafe`/`reflect`/`log`/`embed`/`path/filepath`；**全仓非迁移层一律禁导** |
+| `internal/migrate/**`（`LayerMigrate`） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`）；外部库**仅 `go.yaml.in/yaml/v3` + `x/crypto/ssh`** | `cmd/xops-migrate`、`core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；`os/exec`（含测试）/`net`/`net/*`/`crypto/tls`/`syscall`/`unsafe`/`reflect`/`embed`；`purego`/`dbus/v5`/`x/sys/*`/`bubbletea`/`scrypt`；**全仓非迁移层一律禁导** |
+| `cmd/xops-migrate`（`LayerCmdMigrate`） | `core/{domain,ports,osfs,conc}`、`internal/{i18n,host/**}`、`internal/migrate/**`（含 `legacyvault`）、`cmd/xops-migrate/**`；**生产 0 外部库**（测试仅 `yaml/v3` + `x/crypto/ssh`） | `core/{events,engine,internal/**,ports/tck,osfs/internal/**}`、`internal/entry/**`、`cmd/xops`、`tools/**`；生产禁 `os/exec`/`net`/`net/*`/`crypto/tls`/`unsafe`/`reflect`/`embed`；**全仓其余层一律禁导** |
 
 ## 3. 编码规范与核心不变量
 
@@ -102,8 +102,8 @@
 | `Getenv`/`exec`/PTY/Relay/`unix.Open`（`"/dev/net/tun"`、`"/dev/tty"`） | `internal/host/sys`（含 4 子包） | 允许 | **禁** | `core/ports` 注入 |
 | 明文 `[]byte` 消费（生产 4 包） | `core/domain/secret`、`internal/host/vault`（含 5 子包）、`core/internal/sshnet/{dial,priv}` | 允许 | **禁** | 传 `SecretRef`/借 `*SecretBox` |
 | 明文 `[]byte` 消费（仿真第 5 包） | `core/internal/sim`（0 生产可达，过规则 1/2） | **禁** | **禁** | 禁生产导入 |
-| 明文 `[]byte` 消费（迁移离线解密第 6 包，Phase M3 落地） | `internal/migrate/legacyvault`（仅旧离线库解密与 `INV-F1` 加密私钥指纹补算，0 `sinks_narrow_vault` 扩张，过规则 1/2） | **禁** | **禁** | 写入 v2 走 `SecretVault.PutAndVerify` |
-| 链接期只读构建变量（`//xops:buildvar`） | `cmd/xops`、`cmd/xops-migrate`（Phase M3 落地）（六重门控：`package main` 非测试未导出 `string`） | **禁** | **禁** | 转 `cli.BuildInfo` |
+| 明文 `[]byte` 消费（迁移离线解密第 6 包） | `internal/migrate/legacyvault`（仅旧离线库解密与 `INV-F1` 加密私钥指纹补算，0 `sinks_narrow_vault` 扩张，过规则 1/2） | **禁** | **禁** | 写入 v2 走 `SecretVault.PutAndVerify` |
+| 链接期只读构建变量（`//xops:buildvar`） | `cmd/xops`、`cmd/xops-migrate`（六重门控：`package main` 非测试未导出 `string`） | **禁** | **禁** | 转 `cli.BuildInfo` |
 | 只读嵌入词库（`//go:embed embed.FS`） | `internal/i18n`（六重门控：非测试未导出单 `embed.FS`、至多 1 个、禁改禁取址） | **禁** | **禁** | 经 `i18n.LoadCatalog()` 注入 |
 | 裸 `errors.New`/`fmt.Errorf`（`i18nguard` 规则 2） | `core/domain/i18n`（主包）、`core/conc`（及非生产 `sim`/`tck`/`xopsvet`） | 仅 `core/conc` 允许 | **禁** | `i18n.{Sentinel,E,EF,Wrap,WrapS,WrapSentinel*}` |
 

@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/wentf9/xops-cli/master/install.ps1 | iex
 
 ### 方式二：从源码编译
 
-需要 **Go 1.27+**（仓库采用 Go Multi-Module Workspace，组合根位于 `./cmd/xops`）：
+需要 **Go 1.27+**（仓库采用 Go Multi-Module Workspace，主程序与独立迁移工具的组合根分别位于 `./cmd/xops` 与 `./cmd/xops-migrate`）：
 
 ```bash
 git clone https://github.com/wentf9/xops-cli.git
@@ -30,7 +30,7 @@ cd xops-cli
 make build
 ```
 
-编译产物位于 `bin/xops`（Windows 为 `bin/xops.exe`）。如需为其他平台交叉编译，可使用 `make linux`、`make linux-arm64`、`make darwin`、`make windows`、`make windows-arm64` 或 `make release`。如需从旧版（v1）升级配置与凭据，可单独构建独立迁移工具：`CGO_ENABLED=0 go build -o bin/xops-migrate ./cmd/xops-migrate`（详见 [从旧版升级至 v2](./migration)）。
+`make build` 默认同时编译当前系统的双二进制至 `bin/xops` 与 `bin/xops-migrate`（Windows 为 `bin/xops.exe` 与 `bin/xops-migrate.exe`；也可按需单独执行 `make build-cli` 或 `make build-migrate`）。如需为其他平台交叉编译，可使用 `make linux`、`make linux-arm64`、`make darwin`、`make windows`、`make windows-arm64`、`make freebsd` 或 `make release`，全部交叉编译双二进制产物及 `checksums.txt` 统一隔离输出至 `dist/` 目录（从旧版升级说明详见 [从旧版升级至 v2](./migration)）。
 
 ### 验证安装
 

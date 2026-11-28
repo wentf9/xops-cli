@@ -34,19 +34,17 @@ vault:
     keychain:
       kind: os_keychain
       read_only: false
-      non_interactive: false
     corp_kms:
       kind: external_helper
       command: /usr/local/bin/xops-kms-helper
       args: ["--profile", "prod"]
       timeout: 15s
       read_only: false
-      non_interactive: false
     disabled_slot:
       kind: none
 ```
 
-> Field ownership is enforced strictly per backend kind during YAML decode (for instance, `unlock`/`key_file`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` belong exclusively to `offline_aead`, while `command`/`args`/`timeout` belong exclusively to `external_helper`). To migrate legacy offline vaults or OS keychain entries from v1, see [Migrating from v1 to v2](./migration).
+> Field ownership is enforced strictly per backend kind during YAML decode (for instance, `path`/`unlock`/`key_file`/`non_interactive`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` belong exclusively to `offline_aead`, `command`/`args`/`timeout` belong exclusively to `external_helper`, and `read_only` applies to `offline_aead`/`os_keychain`/`external_helper` but is rejected on `none`). To migrate legacy offline vaults or OS keychain entries from v1, see [Migrating from v1 to v2](./migration).
 
 ## 2. `xops creds` / `xops vault` Lifecycle Commands
 

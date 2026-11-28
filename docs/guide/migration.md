@@ -7,7 +7,7 @@ XOps v2 主程序 `xops` 恪守零历史兼容设计，不会直接读取或解�
 ## 1. 前置条件与旧 Schema v1 拒载规则
 
 - **仅支持旧版 Schema v2（`schema_version: 2`）作为直接迁移输入**（即凭据已采用 `{ store_id, item_id }` 引用的旧版 `xops_config.yaml`）。
-- **旧版 Schema v1 显式失败关闭**：若配置文件省略 `schema_version`、`schema_version: 1`、包含内联明文机密字段，或在旧配置目录中检测到旧版 Schema v1 残留文件（`secret.key`、`xops_passwords.json`），`xops-migrate` 会立即以错误码 `legacy_schema_v1_unsupported` 拒绝迁移。请先使用旧版 `xops` 运行 `xops credential migrate` 升级至旧版 Schema v2，再执行 `xops-migrate`。
+- **旧版 Schema v1 与内联明文机密显式失败关闭**：若配置文件省略 `schema_version`、`schema_version < 2`（如 `schema_version: 1`），或在旧配置目录中检测到旧版 Schema v1 残留文件（`secret.key`、`xops_passwords.json`），`xops-migrate` 会立即以错误码 `legacy_schema_v1_unsupported` 拒绝迁移——请先使用旧版 `xops` 运行 `xops credential migrate` 升级至旧版 Schema v2，再执行 `xops-migrate`。若 `schema_version: 2` 文档仍包含内联明文机密字段，同样严格失败关闭并以错误码 `invalid_legacy_config` 拒绝。
 - **获取 `xops-migrate`**：从 [GitHub Releases](https://github.com/wentf9/xops-cli/releases) 下载对应平台的 `xops-migrate` 二进制（随 `xops` 同批发布），或在源码仓库执行 `make build` / `go build -o bin/xops-migrate ./cmd/xops-migrate`。
 
 ## 2. 快速迁移流程

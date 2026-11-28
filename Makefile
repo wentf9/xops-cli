@@ -73,7 +73,7 @@ ifeq ($(OS),Windows_NT)
         DATE    ?= $(shell date +%Y-%m-%dT%H:%M:%S%z 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
         RM_CMD  := rm -rf $(BIN_DIR) $(DIST_DIR) coverage.out
         CHECKSUMS_CMD = set -e; \
-            if find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' | grep -q .; then \
+            if [ -n "$$(find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' -print -quit)" ]; then \
                 echo "ERROR: xopsvet artifact detected in $(DIST_DIR)/" >&2; exit 1; \
             fi; \
             cd "$(DIST_DIR)" && rm -f checksums.txt; \
@@ -82,7 +82,12 @@ ifeq ($(OS),Windows_NT)
             elif command -v shasum >/dev/null 2>&1; then \
                 shasum -a 256 $(RELEASE_BINARIES) > checksums.txt; \
             elif command -v sha256 >/dev/null 2>&1; then \
-                for f in $(RELEASE_BINARIES); do printf '%s  %s\n' "$$(sha256 -q "$$f")" "$$f"; done > checksums.txt; \
+                for f in $(RELEASE_BINARIES); do \
+                    [ -f "$$f" ] || { echo "ERROR: missing artifact: $(DIST_DIR)/$$f" >&2; exit 1; }; \
+                    h=$$(sha256 -q "$$f"); \
+                    [ -n "$$h" ] || { echo "ERROR: empty sha256 for $(DIST_DIR)/$$f" >&2; exit 1; }; \
+                    printf '%s  %s\n' "$$h" "$$f"; \
+                done > checksums.txt; \
             else \
                 echo "ERROR: no SHA-256 tool found (sha256sum/shasum/sha256)" >&2; exit 1; \
             fi
@@ -103,7 +108,7 @@ ifeq ($(OS),Windows_NT)
         COMMIT  ?= $(shell git rev-parse --short HEAD 2>$(DEVNULL) || echo unknown)
         DATE    ?= $(shell powershell -NoProfile -Command "Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz'" 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
         RM_CMD  := if exist $(subst /,\,$(BIN_DIR)) ( rmdir /s /q $(subst /,\,$(BIN_DIR)) ) & if exist $(subst /,\,$(DIST_DIR)) ( rmdir /s /q $(subst /,\,$(DIST_DIR)) ) & if exist coverage.out ( del /f /q coverage.out )
-        CHECKSUMS_CMD = powershell -NoProfile -Command "$$ErrorActionPreference='Stop'; $$dist='$(DIST_DIR)'; if (Get-ChildItem -LiteralPath $$dist -Filter '*xopsvet*' -ErrorAction SilentlyContinue) { throw 'xopsvet artifact detected in dist/' }; Set-Location -LiteralPath $$dist; $$files = '$(RELEASE_BINARIES)'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries); $$lines = foreach ($$f in $$files) { if (-not (Test-Path -LiteralPath $$f -PathType Leaf)) { throw ('missing artifact: ' + $$f) }; $$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $$f).Hash.ToLowerInvariant(); \"$$h  $$f\" }; [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'checksums.txt'), (($$lines -join \"`n\") + \"`n\"), [System.Text.UTF8Encoding]::new($$false))"
+        CHECKSUMS_CMD = powershell -NoProfile -Command "$$ErrorActionPreference='Stop'; $$dist='$(DIST_DIR)'; if (Get-ChildItem -LiteralPath $$dist -Filter '*xopsvet*' -ErrorAction SilentlyContinue) { throw 'xopsvet artifact detected in dist/' }; $$out = Join-Path (Resolve-Path -LiteralPath $$dist).ProviderPath 'checksums.txt'; Remove-Item -LiteralPath $$out -ErrorAction SilentlyContinue; $$files = @('$(RELEASE_BINARIES)' -split '\s+' | Where-Object { $$_ }); $$lines = @(foreach ($$f in $$files) { $$p = Join-Path $$dist $$f; if (-not (Test-Path -LiteralPath $$p -PathType Leaf)) { throw ('missing artifact: ' + $$f) }; $$h = (Get-FileHash -Algorithm SHA256 -LiteralPath $$p).Hash.ToLowerInvariant(); ('{0}  {1}' -f $$h, $$f) }); [System.IO.File]::WriteAllText($$out, ($$lines -join [char]10) + [char]10, (New-Object System.Text.UTF8Encoding($$false)))"
         INSTALL_SKILL_CMD := powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path (Join-Path $$HOME '.gemini/skills/xops-agent') | Out-Null; Copy-Item -Recurse -Force 'skills/xops-agent/*' (Join-Path $$HOME '.gemini/skills/xops-agent')"
         ECHO_BLANK := echo.
     endif
@@ -124,7 +129,7 @@ else
     DATE    ?= $(shell date +%Y-%m-%dT%H:%M:%S%z 2>$(DEVNULL) || git log -1 --format=%cI 2>$(DEVNULL) || echo unknown)
     RM_CMD  := rm -rf $(BIN_DIR) $(DIST_DIR) coverage.out
     CHECKSUMS_CMD = set -e; \
-        if find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' | grep -q .; then \
+        if [ -n "$$(find "$(DIST_DIR)" -maxdepth 1 -name '*xopsvet*' -print -quit)" ]; then \
             echo "ERROR: xopsvet artifact detected in $(DIST_DIR)/" >&2; exit 1; \
         fi; \
         cd "$(DIST_DIR)" && rm -f checksums.txt; \
@@ -133,7 +138,12 @@ else
         elif command -v shasum >/dev/null 2>&1; then \
             shasum -a 256 $(RELEASE_BINARIES) > checksums.txt; \
         elif command -v sha256 >/dev/null 2>&1; then \
-            for f in $(RELEASE_BINARIES); do printf '%s  %s\n' "$$(sha256 -q "$$f")" "$$f"; done > checksums.txt; \
+            for f in $(RELEASE_BINARIES); do \
+                [ -f "$$f" ] || { echo "ERROR: missing artifact: $(DIST_DIR)/$$f" >&2; exit 1; }; \
+                h=$$(sha256 -q "$$f"); \
+                [ -n "$$h" ] || { echo "ERROR: empty sha256 for $(DIST_DIR)/$$f" >&2; exit 1; }; \
+                printf '%s  %s\n' "$$h" "$$f"; \
+            done > checksums.txt; \
         else \
             echo "ERROR: no SHA-256 tool found (sha256sum/shasum/sha256)" >&2; exit 1; \
         fi

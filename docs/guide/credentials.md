@@ -34,19 +34,17 @@ vault:
     keychain:
       kind: os_keychain
       read_only: false
-      non_interactive: false
     corp_kms:
       kind: external_helper
       command: /usr/local/bin/xops-kms-helper
       args: ["--profile", "prod"]
       timeout: 15s
       read_only: false
-      non_interactive: false
     disabled_slot:
       kind: none
 ```
 
-> 各字段按后端类型严格归属校验（例如 `unlock`/`key_file`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` 仅属 `offline_aead`，`command`/`args`/`timeout` 仅属 `external_helper`），越界声明将在配置解码阶段直接拒绝。如需迁移旧版离线库或三平台钥匙串条目，请参阅 [从旧版升级至 v2](./migration)。
+> 各字段按后端类型严格归属校验（例如 `path`/`unlock`/`key_file`/`non_interactive`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` 仅属 `offline_aead`，`command`/`args`/`timeout` 仅属 `external_helper`，`read_only` 适用于 `offline_aead`/`os_keychain`/`external_helper` 且禁用于 `none`），越界声明将在配置解码阶段直接拒绝。如需迁移旧版离线库或三平台钥匙串条目，请参阅 [从旧版升级至 v2](./migration)。
 
 ## 2. `xops creds` / `xops vault` 全生命周期命令
 

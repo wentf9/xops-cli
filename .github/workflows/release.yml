@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if find dist -maxdepth 1 -name '*xopsvet*' | grep -q .; then
+          if [ -n "$(find dist -maxdepth 1 -name '*xopsvet*' -print -quit)" ]; then
             echo "ERROR: unexpected xopsvet artifact found in dist/" >&2
             exit 1
           fi
@@ -53,7 +53,7 @@ jobs:
             checksums.txt
           )
           for f in "${expected[@]}"; do
-            if [ ! -s "dist/$f" ]; then
+            if [ ! -f "dist/$f" ] || [ ! -s "dist/$f" ]; then
               echo "ERROR: missing or empty release artifact: dist/$f" >&2
               exit 1
             fi
@@ -62,6 +62,11 @@ jobs:
           if [ "$actual_count" -ne "${#expected[@]}" ]; then
             echo "ERROR: unexpected file count in dist/ (got $actual_count, want ${#expected[@]})" >&2
             ls -la dist
+            exit 1
+          fi
+          checksum_lines=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
+          if [ "$checksum_lines" -ne 16 ]; then
+            echo "ERROR: unexpected checksums.txt line count (got $checksum_lines, want 16)" >&2
             exit 1
           fi
           (cd dist && sha256sum -c checksums.txt)

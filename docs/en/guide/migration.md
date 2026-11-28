@@ -7,7 +7,7 @@ The main XOps v2 binary (`xops`) enforces a strict zero-legacy-compatibility arc
 ## 1. Prerequisites and Legacy Schema v1 Rejection
 
 - **Legacy Schema v2 (`schema_version: 2`) only**: `xops-migrate` directly migrates legacy Schema v2 configurations (where secrets are already stored as `{ store_id, item_id }` references).
-- **Fail-Closed Rejection of Legacy Schema v1**: If the config omits `schema_version`, sets `schema_version: 1`, contains inline plaintext secret fields, or if legacy Schema v1 artifacts (`secret.key` or `xops_passwords.json`) are detected in the source directory, `xops-migrate` fails closed with `legacy_schema_v1_unsupported`. Upgrade to legacy Schema v2 using the older `xops` release (`xops credential migrate`) before running `xops-migrate`.
+- **Fail-Closed Rejection of Legacy Schema v1 & Inline Plaintext Secrets**: If the config omits `schema_version`, sets `schema_version < 2` (such as `schema_version: 1`), or if legacy Schema v1 artifacts (`secret.key` or `xops_passwords.json`) are detected in the source directory, `xops-migrate` fails closed with `legacy_schema_v1_unsupported`—upgrade to legacy Schema v2 using the older `xops` release (`xops credential migrate`) before running `xops-migrate`. If a `schema_version: 2` document contains inline plaintext secret fields, `xops-migrate` likewise fails closed with `invalid_legacy_config`.
 - **Obtaining `xops-migrate`**: Download the platform binary alongside `xops` from [GitHub Releases](https://github.com/wentf9/xops-cli/releases), or build from source with `make build` / `go build -o bin/xops-migrate ./cmd/xops-migrate`.
 
 ## 2. Quick Migration Workflow

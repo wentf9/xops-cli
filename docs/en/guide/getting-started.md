@@ -22,7 +22,7 @@ Prebuilt release archives are also available on [GitHub Releases](https://github
 
 ### Option B: Build from Source
 
-Requires **Go 1.27+** (the repository uses a Go Multi-Module Workspace with the binary entry point at `./cmd/xops`):
+Requires **Go 1.27+** (the repository uses a Go Multi-Module Workspace with entry points at `./cmd/xops` and `./cmd/xops-migrate`):
 
 ```bash
 git clone https://github.com/wentf9/xops-cli.git
@@ -30,7 +30,7 @@ cd xops-cli
 make build
 ```
 
-The compiled binary is placed at `bin/xops` (`bin/xops.exe` on Windows). Cross-compile with `make linux`, `make linux-arm64`, `make darwin`, `make windows`, `make windows-arm64`, or `make release`. If upgrading from legacy v1, build the standalone migration tool with `CGO_ENABLED=0 go build -o bin/xops-migrate ./cmd/xops-migrate` (see [Migrating from v1 to v2](./migration)).
+`make build` compiles both binaries for the current OS into `bin/xops` and `bin/xops-migrate` (`bin/xops.exe` and `bin/xops-migrate.exe` on Windows; build individually with `make build-cli` or `make build-migrate`). For cross-platform builds, use `make linux`, `make linux-arm64`, `make darwin`, `make windows`, `make windows-arm64`, `make freebsd`, or `make release`—all cross-compiled dual binaries and `checksums.txt` are isolated under `dist/` (for legacy upgrades, see [Migrating from v1 to v2](./migration)).
 
 ### Verify Installation
 

@@ -47,7 +47,7 @@ xops ssh --json web-01 uname -a
 
 ### 52 项 OpenSSH 选项与运行时诚实边界
 
-四层求解器完整支持 **52 项** OpenSSH 选项（含 `ClearAllForwardings`、`GatewayPorts`、`StreamLocalBindMask`、`StreamLocalBindUnlink`、`EscapeChar`、`ForkAfterAuthentication`、`CanonicalizeHostname` 等；完整键名见 [配置 Schema v2 参考](../reference/config)）。其中三项存在明确的运行时与平台边界：
+四层求解器完整支持 **52 项** OpenSSH 选项（含 `AddressFamily`、`VerifyHostKeyDNS`、`ClearAllForwardings`、`GatewayPorts`、`StreamLocalBindMask`、`StreamLocalBindUnlink`、`EscapeChar`、`ForkAfterAuthentication` 等；**明确不支持 `canonicalize_*` 5 项选项**；完整键名见 [配置 Schema v2 参考](../reference/config)）。其中三项存在明确的运行时与平台边界：
 
 - **`EscapeChar`**：已完成四层折叠并只读投影到生效 `SSHPolicyPlan`，但交互式 `TerminalPort.Relay` 按透明字节流直通，当前**不拦截**本地 `~.` 等转义序列。
 - **`ForkAfterAuthentication`**：因 Go 多线程运行时禁止进程内 `fork()`，当配置或 `-o ForkAfterAuthentication=yes` 生效时，`xops ssh` 会在建连与转发启动前明确失败关闭返回 `unsupported`。
