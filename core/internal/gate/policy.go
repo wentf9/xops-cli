@@ -17,14 +17,16 @@ func StrictDefaultProtectedPatterns() []string {
 
 // GuardrailPolicySpec 是构造不可变 GuardrailPolicy 的显式规格（严禁使用裸 time.Duration）。
 type GuardrailPolicySpec struct {
-	ApprovalThreshold    security.RiskLevel                       // 必填：全局基础审批风险阈值（如 RiskModerate）
-	NoElicitFallback     NoElicitFallback                         // 不可交互回退策略（零值为 NoElicitFallbackDeny）
-	NodeOverrides        algebraic.Option[security.NodeOverrides] // 可选：节点通配符覆写格（None 等价 EmptyNodeOverrides）
-	ProtectedRules       []pathalg.ProtectedRule                  // 可选：带显式分区标签的受保护路径规则集
-	ProtectedPathRisk    algebraic.Option[security.RiskLevel]     // 可选：命中受保护路径时提升的最低风险（默认 RiskDangerous）
-	ApprovalTTL          algebraic.Option[algebraic.Duration]     // 可选：审批信封有效期（默认 5m，范围 (0, 24h]）
-	MaxPendingChallenges int                                      // 可选：挂起待审批挑战容量上限（0 使用默认 256，负值拒绝）
-	MaxReplayHistory     int                                      // 可选：已消费/作废信封防重放记录上限（0 使用默认 4096，负值拒绝）
+	ApprovalThreshold    security.RiskLevel                               // 必填：全局基础审批风险阈值（如 RiskModerate）
+	NoElicitFallback     NoElicitFallback                                 // 不可交互回退策略（零值为 NoElicitFallbackDeny）
+	NodeOverrides        algebraic.Option[security.NodeOverrides]         // 可选：节点通配符覆写格（None 等价 EmptyNodeOverrides）
+	BlockedCommands      algebraic.Option[security.BlockedCommandMatcher] // 可选：UTF-8 Glob 命令黑名单匹配器（None 等价 EmptyBlockedCommandMatcher；Some(零值) 失败关闭）
+	BlockedPatterns      []string                                         // 可选：原始 UTF-8 Glob 命令黑名单模式切片（经 security.NewBlockedCommandMatcher 校验并与 BlockedCommands 并半格收紧合并）
+	ProtectedRules       []pathalg.ProtectedRule                          // 可选：带显式分区标签的受保护路径规则集
+	ProtectedPathRisk    algebraic.Option[security.RiskLevel]             // 可选：命中受保护路径时提升的最低风险（默认 RiskDangerous）
+	ApprovalTTL          algebraic.Option[algebraic.Duration]             // 可选：审批信封有效期（默认 5m，范围 (0, 24h]）
+	MaxPendingChallenges int                                              // 可选：挂起待审批挑战容量上限（0 使用默认 256，负值拒绝）
+	MaxReplayHistory     int                                              // 可选：已消费/作废信封防重放记录上限（0 使用默认 4096，负值拒绝）
 }
 
 // GuardrailPolicy 表示经过完整校验且带确定性密码学摘要的不可变安全护栏策略；
@@ -36,6 +38,7 @@ type GuardrailPolicy struct {
 	approvalThreshold security.RiskLevel
 	noElicitFallback  NoElicitFallback
 	nodeOverrides     security.NodeOverrides
+	blockedCommands   security.BlockedCommandMatcher
 	protectedMatcher  pathalg.ProtectedPathMatcher
 	protectedPathRisk security.RiskLevel
 	approvalTTL       algebraic.Duration
@@ -45,7 +48,7 @@ type GuardrailPolicy struct {
 	valid             bool
 }
 
-// NewGuardrailPolicy 校验全部阈值、节点覆盖格、受保护路径规则、审批 TTL 与容量上限，
+// NewGuardrailPolicy 校验全部阈值、节点覆盖格、命令黑名单、受保护路径规则、审批 TTL 与容量上限，
 // 并计算确定性策略摘要，构造不可变 GuardrailPolicy。
 func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 	if !spec.ApprovalThreshold.IsValid() {
@@ -55,6 +58,10 @@ func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 		return GuardrailPolicy{}, domi18n.WrapSentinel(ErrInvalidPolicy, ErrInvalidFallback)
 	}
 	overrides, err := policyeval.ResolveOverrides(spec.NodeOverrides, ErrInvalidPolicy)
+	if err != nil {
+		return GuardrailPolicy{}, err
+	}
+	blocked, err := policyeval.ResolveBlockedCommands(spec.BlockedCommands, spec.BlockedPatterns, ErrInvalidPolicy)
 	if err != nil {
 		return GuardrailPolicy{}, err
 	}
@@ -74,11 +81,15 @@ func NewGuardrailPolicy(spec GuardrailPolicySpec) (GuardrailPolicy, error) {
 	if err != nil {
 		return GuardrailPolicy{}, domi18n.WrapSentinel(ErrInvalidPolicy, err)
 	}
-	dig := policyeval.ComputePolicyDigest(spec.ApprovalThreshold, uint8(spec.NoElicitFallback), overrides, spec.ProtectedRules, protRisk, ttl)
+	dig, err := policyeval.ComputePolicyDigest(spec.ApprovalThreshold, uint8(spec.NoElicitFallback), overrides, blocked, spec.ProtectedRules, protRisk, ttl, ErrInvalidPolicy)
+	if err != nil {
+		return GuardrailPolicy{}, err
+	}
 	return GuardrailPolicy{
 		approvalThreshold: spec.ApprovalThreshold,
 		noElicitFallback:  spec.NoElicitFallback,
 		nodeOverrides:     overrides,
+		blockedCommands:   blocked,
 		protectedMatcher:  matcher,
 		protectedPathRisk: protRisk,
 		approvalTTL:       ttl,
@@ -105,7 +116,8 @@ func NewGuardrailPolicyFromPatterns(threshold security.RiskLevel, fallback NoEli
 // GuardrailPolicy 只读访问器（零值恒失败关闭）。
 func (p GuardrailPolicy) IsValid() bool {
 	return p.valid && p.approvalThreshold.IsValid() && p.noElicitFallback.IsValid() &&
-		p.nodeOverrides.IsValid() && p.protectedMatcher.IsValid() && p.protectedPathRisk.IsValid() &&
+		p.nodeOverrides.IsValid() && p.blockedCommands.IsValid() &&
+		p.protectedMatcher.IsValid() && p.protectedPathRisk.IsValid() &&
 		p.approvalTTL.IsPositive() && p.digest.IsValid()
 }
 func (p GuardrailPolicy) IsZero() bool { return !p.IsValid() }
@@ -122,6 +134,11 @@ func (p GuardrailPolicy) NoElicitFallback() NoElicitFallback {
 	return p.noElicitFallback
 }
 func (p GuardrailPolicy) NodeOverrides() security.NodeOverrides { return p.nodeOverrides }
+
+// BlockedCommands 返回策略绑定的不可变 UTF-8 Glob 命令黑名单匹配器；无效零值返回失败关闭零值。
+func (p GuardrailPolicy) BlockedCommands() security.BlockedCommandMatcher {
+	return policyeval.ValidOrZero(p.IsValid(), p.blockedCommands)
+}
 func (p GuardrailPolicy) ProtectedPathRisk() security.RiskLevel {
 	if !p.IsValid() {
 		return security.RiskUnknown
@@ -146,14 +163,14 @@ func (p GuardrailPolicy) MatchScopedPaths(paths, recursivePaths []string) ([]sec
 	return policyeval.MatchScopedPaths(p.protectedMatcher, paths, recursivePaths)
 }
 
-// evaluateScopeSnapshot 按有界安全格对单阶段绑定与路径集合求值，生成不可变 security.ScopeSnapshot。
+// evaluateScopeSnapshot 按有界安全格对单阶段绑定、路径集合与评估期内存借用命令文本求值，生成不可变 security.ScopeSnapshot。
 func (p GuardrailPolicy) evaluateScopeSnapshot(
 	profile PolicyProfileKind,
 	binding security.OperationBinding,
 	baseRisk security.RiskLevel,
 	verdict security.Verdict,
 	floor algebraic.Option[security.GuardrailDecision],
-	paths, recursivePaths []string,
+	paths, recursivePaths, commandTexts []string,
 ) (security.ScopeSnapshot, error) {
 	return policyeval.EvaluateScopeSnapshot(policyeval.ScopeEvalInput{
 		PolicyValid:       p.IsValid(),
@@ -162,6 +179,7 @@ func (p GuardrailPolicy) evaluateScopeSnapshot(
 		ApprovalThreshold: p.approvalThreshold,
 		ProtectedPathRisk: p.protectedPathRisk,
 		NodeOverrides:     p.nodeOverrides,
+		BlockedCommands:   p.blockedCommands,
 		ProtectedMatcher:  p.protectedMatcher,
 		Binding:           binding,
 		BaseRisk:          baseRisk,
@@ -169,6 +187,7 @@ func (p GuardrailPolicy) evaluateScopeSnapshot(
 		Floor:             floor,
 		Paths:             paths,
 		RecursivePaths:    recursivePaths,
+		CommandTexts:      commandTexts,
 		ErrInvalidPolicy:  ErrInvalidPolicy,
 		ErrAuthDenied:     ErrAuthorizationDenied,
 	})

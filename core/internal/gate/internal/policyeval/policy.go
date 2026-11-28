@@ -190,15 +190,18 @@ func ResolveLimits(maxPending, maxReplay int, errInvalidPolicy error) (int, int,
 	return maxPending, maxReplay, nil
 }
 
-// ComputePolicyDigest 对策略核心判定字段计算确定性 SHA-256 摘要，锚定至 ApprovalEnvelope.PolicyDigest。
+// ComputePolicyDigest 对策略核心判定字段（含规范排序去重后的命令黑名单匹配器）计算确定性 SHA-256 摘要，
+// 锚定至 ApprovalEnvelope.PolicyDigest，确保策略收紧后旧审批信封立即因摘要失配被拒绝。
 func ComputePolicyDigest(
 	threshold security.RiskLevel,
 	fallback uint8,
 	overrides security.NodeOverrides,
+	blocked security.BlockedCommandMatcher,
 	rules []pathalg.ProtectedRule,
 	protRisk security.RiskLevel,
 	ttl algebraic.Duration,
-) security.Digest {
+	errInvalidPolicy error,
+) (security.Digest, error) {
 	h := sha256.New()
 	writeLenStr := func(s string) {
 		var buf [8]byte
@@ -220,6 +223,10 @@ func ComputePolicyDigest(
 		_, _ = h.Write([]byte{uint8(r.ApprovalThreshold()), uint8(r.DecisionFloor())})
 	}
 
+	if err := blocked.WriteCanonical(h); err != nil {
+		return Zero[security.Digest](), domi18n.WrapSentinel(errInvalidPolicy, err)
+	}
+
 	sortedRules := make([]string, 0, len(rules))
 	for _, r := range rules {
 		sortedRules = append(sortedRules, r.Class()+"\x00"+r.Canonical())
@@ -234,7 +241,7 @@ func ComputePolicyDigest(
 
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
-	return security.DigestFromSHA256(sum)
+	return security.DigestFromSHA256(sum), nil
 }
 
 // ScopeEvalInput 封装无状态护栏快照求值所需的全部不可变输入。
@@ -245,6 +252,7 @@ type ScopeEvalInput struct {
 	ApprovalThreshold security.RiskLevel
 	ProtectedPathRisk security.RiskLevel
 	NodeOverrides     security.NodeOverrides
+	BlockedCommands   security.BlockedCommandMatcher
 	ProtectedMatcher  pathalg.ProtectedPathMatcher
 	Binding           security.OperationBinding
 	BaseRisk          security.RiskLevel
@@ -252,13 +260,15 @@ type ScopeEvalInput struct {
 	Floor             algebraic.Option[security.GuardrailDecision]
 	Paths             []string
 	RecursivePaths    []string
+	CommandTexts      []string
 	ErrInvalidPolicy  error
 	ErrAuthDenied     error
 }
 
-// EvaluateScopeSnapshot 按有界安全格对单阶段绑定与路径集合求值，生成不可变 security.ScopeSnapshot。
+// EvaluateScopeSnapshot 按有界安全格对单阶段绑定、路径集合与评估期命令文本求值，生成不可变 security.ScopeSnapshot。
+// CommandTexts 仅用于内存黑名单匹配，严禁写入返回的 ScopeSnapshot 或任何审计/事件通道。
 func EvaluateScopeSnapshot(in ScopeEvalInput) (security.ScopeSnapshot, error) {
-	if !in.PolicyValid || !in.ProfileValid || !in.Binding.IsValid() || !in.BaseRisk.IsValid() {
+	if !in.PolicyValid || !in.ProfileValid || !in.Binding.IsValid() || !in.BaseRisk.IsValid() || !in.BlockedCommands.IsValid() {
 		return Zero[security.ScopeSnapshot](), domi18n.EF(in.ErrInvalidPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "policy_input"))
 	}
 	scopedPaths, anyProtected, pathErr := MatchScopedPaths(in.ProtectedMatcher, in.Paths, in.RecursivePaths)
@@ -270,7 +280,8 @@ func EvaluateScopeSnapshot(in ScopeEvalInput) (security.ScopeSnapshot, error) {
 		effRisk = effRisk.Join(in.ProtectedPathRisk)
 	}
 	effVerdict := in.Verdict.Normalize()
-	effDec := FoldDecision(in.Profile, in.ApprovalThreshold, in.NodeOverrides, in.Binding, effRisk, effVerdict, in.Floor, anyProtected)
+	blockedHit := MatchesBlockedCommands(in.BlockedCommands, in.CommandTexts)
+	effDec := FoldDecision(in.Profile, in.ApprovalThreshold, in.NodeOverrides, in.Binding, effRisk, effVerdict, in.Floor, anyProtected, blockedHit)
 	return security.NewScopeSnapshot(security.ScopeSnapshotSpec{
 		Capability: in.Binding.Capability(),
 		TargetNode: in.Binding.NodeID(),
@@ -323,7 +334,8 @@ func matchSinglePath(matcher pathalg.ProtectedPathMatcher, raw string, recursive
 	return sp, m.Matched(), nil
 }
 
-// FoldDecision 按策略配置档、节点覆写格、受保护路径命中、决策下限与二值判定折叠最终 GuardrailDecision。
+// FoldDecision 按策略配置档、节点覆写格、受保护路径命中、命令黑名单命中、决策下限与二值判定折叠最终 GuardrailDecision。
+// 命中命令黑名单（blockedHit == true）在全部 PolicyProfile（包含 DirectOperator）下均折叠为不可审批的 *security.DecisionDeny。
 func FoldDecision(
 	profile uint8,
 	approvalThreshold security.RiskLevel,
@@ -333,6 +345,7 @@ func FoldDecision(
 	verdict security.Verdict,
 	floor algebraic.Option[security.GuardrailDecision],
 	anyProtected bool,
+	blockedHit bool,
 ) security.GuardrailDecision {
 	ovDec := evaluateBindingOverrides(approvalThreshold, nodeOverrides, binding, effRisk)
 	var dec security.GuardrailDecision
@@ -346,6 +359,9 @@ func FoldDecision(
 	}
 	if fl, ok := floor.Get(); ok {
 		dec = security.JoinDecisions(dec, fl)
+	}
+	if blockedHit {
+		dec = security.JoinDecisions(dec, BlockedCommandDecisionDeny())
 	}
 	if verdict.Denied() {
 		dec = security.JoinDecisions(dec, security.NewDecisionDenyWithCode("verdict_denied", "security verdict denied"))

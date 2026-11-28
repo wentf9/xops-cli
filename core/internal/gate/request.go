@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +90,7 @@ type GateRequestSpec[C security.Capability] struct {
 	ScopeSummary    string                                       // 可选：审批提示与审计摘要（为空时按 Binding 自动生成）
 	Paths           []string                                     // 可选：词法阶段附加直接目标路径（与 Binding.CanonicalPaths 单调去重并集求值）
 	RecursivePaths  []string                                     // 可选：词法阶段附加递归目录路径（与 Binding.RecursivePaths 单调去重并集求值）
+	CommandTexts    []string                                     // 可选：仅评估期内存借用的命令文本切片（用于黑名单 Glob 匹配，严禁写入 OperationBinding/审计/事件流/摘要）
 	Canonicalize    CanonicalizeFunc                             // 可选：Round-2 规范化回调（启用两阶段升级检测）
 	Approval        algebraic.Option[ApprovalSubmission]         // 可选：两步审批流程回传的审批回执
 	OperationStream *events.OperationStream                      // 可选：单操作隔离事件流（用于发射审批挑战与 FSM 转移事件，并自动对齐/继承 TraceID 与 OperationID）
@@ -115,6 +117,7 @@ type rawGateRequest struct {
 	scopeSummary   string
 	paths          []string
 	recursivePaths []string
+	commandTexts   []string
 	canonicalize   CanonicalizeFunc
 	approval       algebraic.Option[ApprovalSubmission]
 	opStream       *events.OperationStream
@@ -142,6 +145,10 @@ func NewGateRequest[C security.Capability](spec GateRequestSpec[C]) (GateRequest
 	if err != nil {
 		return GateRequest[C]{}, err
 	}
+	var cmdTexts []string
+	if len(spec.CommandTexts) > 0 {
+		cmdTexts = slices.Clone(spec.CommandTexts)
+	}
 	return GateRequest[C]{
 		raw: rawGateRequest{
 			capKind:        capKind,
@@ -154,6 +161,7 @@ func NewGateRequest[C security.Capability](spec GateRequestSpec[C]) (GateRequest
 			scopeSummary:   policyeval.BuildScopeSummary(spec.ScopeSummary, spec.Binding),
 			paths:          policyeval.UnionPaths(spec.Binding.CanonicalPaths(), spec.Paths),
 			recursivePaths: policyeval.UnionPaths(spec.Binding.RecursivePaths(), spec.RecursivePaths),
+			commandTexts:   cmdTexts,
 			canonicalize:   spec.Canonicalize,
 			approval:       spec.Approval,
 			opStream:       spec.OperationStream,
@@ -215,6 +223,15 @@ func (r GateRequest[C]) Risk() security.RiskLevel {
 // ScopeSummary 返回脱敏后的审批与审计作用域摘要。
 func (r GateRequest[C]) ScopeSummary() string {
 	return policyeval.ValidOrZero(r.IsValid(), r.raw.scopeSummary)
+}
+
+// CommandTexts 返回仅评估期内存借用的待匹配命令文本防御性拷贝；无效零值或未设置时返回 nil。
+// 严禁将返回值写入 OperationBinding、audit.jsonl、事件流或操作摘要。
+func (r GateRequest[C]) CommandTexts() []string {
+	if !r.IsValid() || len(r.raw.commandTexts) == 0 {
+		return nil
+	}
+	return slices.Clone(r.raw.commandTexts)
 }
 
 // issuedPermit 保存 evaluateAndAudit 签发给 WithAuthorized 与 finalizeAudit 的内部授权凭证上下文。

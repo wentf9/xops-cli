@@ -86,7 +86,7 @@ func (g *Gate) evaluateFreshRequest(
 		}
 	}
 	lexSnap, err := g.policy.evaluateScopeSnapshot(
-		g.profile, req.binding, req.risk, req.verdict, req.decisionFloor, req.paths, req.recursivePaths,
+		g.profile, req.binding, req.risk, req.verdict, req.decisionFloor, req.paths, req.recursivePaths, req.commandTexts,
 	)
 	if err != nil {
 		return approvalOutcome{}, denyRejection(err, opID, req.binding, req.risk, "policy_eval_failed")

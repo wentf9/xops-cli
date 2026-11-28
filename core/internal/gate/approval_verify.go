@@ -25,7 +25,7 @@ func (g *Gate) verifyApprovalSubmission(
 	dig := resp.EnvelopeDigest()
 	fallbackOp := g.fallbackOpID(req.operationID)
 
-	if err := policyeval.ValidateSubmissionEnvelopeConsistency(req.capKind, req.operationID, sub.Envelope(), dig, ErrApprovalMismatch); err != nil {
+	if err := policyeval.ValidateSubmissionEnvelopeConsistency(req.capKind, req.operationID, sub.Envelope(), dig, g.policy.Digest(), ErrApprovalMismatch); err != nil {
 		return approvalOutcome{}, denyRejection(err, fallbackOp, req.binding, req.risk, "approval_mismatch")
 	}
 	pc, errCode, claimErr := g.claimPendingChallenge(dig, sub.Envelope())
@@ -36,7 +36,7 @@ func (g *Gate) verifyApprovalSubmission(
 		ReqCapKind: req.capKind, ReqOpID: req.operationID, ReqBinding: req.binding, ReqHasCanon: req.canonicalize != nil,
 		SubEnvelope: sub.Envelope(), PendingCapKind: pc.capKind, PendingOpID: pc.opID, PendingEnv: pc.envelope,
 		PendingBinding: pc.binding, LexicalBinding: pc.fsmState.Context().LexicalBinding(), PendingCanon: pc.hadCanonical,
-		ErrMismatch: ErrApprovalMismatch, ErrInvalidated: ErrApprovalInvalidated,
+		ExpectedPolicyDigest: g.policy.Digest(), ErrMismatch: ErrApprovalMismatch, ErrInvalidated: ErrApprovalInvalidated,
 	}); err != nil {
 		return approvalOutcome{}, denyRejection(err, pc.opID, req.binding, pc.fsmState.EffectiveRisk(), "approval_mismatch")
 	}
@@ -112,7 +112,7 @@ func (g *Gate) verifyNonCanonicalScope(
 ) (fsm.ApprovalState, security.OperationBinding, *policyRejection) {
 	zSt, zBind := policyeval.Zero[fsm.ApprovalState](), policyeval.Zero[security.OperationBinding]()
 	curSnap, err := g.policy.evaluateScopeSnapshot(
-		g.profile, req.binding, req.risk, req.verdict, req.decisionFloor, req.paths, req.recursivePaths,
+		g.profile, req.binding, req.risk, req.verdict, req.decisionFloor, req.paths, req.recursivePaths, req.commandTexts,
 	)
 	if err != nil {
 		return zSt, zBind, denyRejection(domi18n.WrapSentinel(ErrAuthorizationDenied, err), pc.opID, req.binding, req.risk, "policy_eval_failed")
@@ -226,7 +226,7 @@ func (g *Gate) runCanonicalizeProbe(ctx context.Context, req rawGateRequest) (se
 	canFloor := policyeval.MergeDecisionFloor(req.decisionFloor, res.DecisionFloor)
 	paths := policyeval.UnionPaths(res.Binding.CanonicalPaths(), res.Paths)
 	recPaths := policyeval.UnionPaths(res.Binding.RecursivePaths(), res.RecursivePaths)
-	snap, err := g.policy.evaluateScopeSnapshot(g.profile, res.Binding, canRisk, canVerdict, canFloor, paths, recPaths)
+	snap, err := g.policy.evaluateScopeSnapshot(g.profile, res.Binding, canRisk, canVerdict, canFloor, paths, recPaths, req.commandTexts)
 	if err != nil {
 		return zSnap, zBind, err
 	}
