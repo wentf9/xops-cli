@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -22,15 +23,17 @@ const (
 )
 
 type resolvedPolicyConfig struct {
-	profile       engine.PolicyProfile
-	guardrail     engine.GuardrailConfig
-	globalOptions option.OptionLayer
-	auditRootDir  pathalg.LocalDir
-	auditFileOpt  algebraic.Option[pathalg.LocalRootedDest]
+	profile          engine.PolicyProfile
+	guardrail        engine.GuardrailConfig
+	globalOptions    option.OptionLayer
+	defaultExecution algebraic.Option[execution.LaunchProfile]
+	auditRootDir     pathalg.LocalDir
+	auditFileOpt     algebraic.Option[pathalg.LocalRootedDest]
 }
 
 // resolveDocumentConfig 将持久化 YAML vNext ConfigDocument 解码为运行期 Tier-3 GlobalOptions、
-// 生效 PolicyProfile（CLI --policy 覆写优先，缺省回落配置档默认值）、GuardrailConfig（含 NodeOverrides）
+// 顶层全局默认执行配置（6 级 execution 继承链 Global 层）、生效 PolicyProfile（CLI --policy 覆写优先，
+// 缺省回落配置档默认值）、GuardrailConfig（含 ProtectedPatterns、BlockedPatterns 与 NodeOverrides）
 // 与受控审计日志存储位置。
 func resolveDocumentConfig(
 	doc store.ConfigDocument,
@@ -39,6 +42,10 @@ func resolveDocumentConfig(
 	stateDir, homeDir pathalg.LocalDir,
 ) (resolvedPolicyConfig, error) {
 	globalOpts, err := decodeGlobalOptions(doc.Options)
+	if err != nil {
+		return resolvedPolicyConfig{}, err
+	}
+	defaultExec, err := decodeDefaultExecution(doc.Execution)
 	if err != nil {
 		return resolvedPolicyConfig{}, err
 	}
@@ -55,12 +62,24 @@ func resolveDocumentConfig(
 		return resolvedPolicyConfig{}, err
 	}
 	return resolvedPolicyConfig{
-		profile:       profile,
-		guardrail:     guardrail,
-		globalOptions: globalOpts,
-		auditRootDir:  auditRoot,
-		auditFileOpt:  auditFileOpt,
+		profile:          profile,
+		guardrail:        guardrail,
+		globalOptions:    globalOpts,
+		defaultExecution: defaultExec,
+		auditRootDir:     auditRoot,
+		auditFileOpt:     auditFileOpt,
 	}, nil
+}
+
+func decodeDefaultExecution(dto *store.LaunchProfileDTO) (algebraic.Option[execution.LaunchProfile], error) {
+	if dto == nil {
+		return algebraic.None[execution.LaunchProfile](), nil
+	}
+	prof, err := store.DecodeLaunchProfileDTO(dto)
+	if err != nil {
+		return algebraic.None[execution.LaunchProfile](), i18n.Wrap(err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "execution"))
+	}
+	return prof, nil
 }
 
 func decodeGlobalOptions(dto *store.OptionLayerDTO) (option.OptionLayer, error) {
@@ -112,6 +131,9 @@ func buildGuardrailFromPolicy(pol *store.PolicyConfigDTO) (engine.GuardrailConfi
 	}
 	if len(g.ProtectedPaths) > 0 {
 		cfg.ProtectedPatterns = slices.Clone(g.ProtectedPaths)
+	}
+	if len(g.BlockedPatterns) > 0 {
+		cfg.BlockedPatterns = slices.Clone(g.BlockedPatterns)
 	}
 	if len(g.NodeOverrides) > 0 {
 		ov, err := store.DecodeNodeOverridesDTO(g.NodeOverrides)
@@ -243,4 +265,56 @@ func joinRootedDestDir(base pathalg.LocalDir, rel pathalg.LocalRootedDest) (path
 		}
 	}
 	return cur, nil
+}
+
+// resolveLocalDirPath 将配置中的目录路径展开 "~/" 前缀并归一化为 pathalg.LocalDir；
+// 相对 LocalRootedDest 锚定于 stateDir（~/.xops），绝对路径直接解析。
+func resolveLocalDirPath(raw string, stateDir, homeDir pathalg.LocalDir) (pathalg.LocalDir, error) {
+	expanded := expandTildePrefix(strings.TrimSpace(raw), homeDir)
+	if rel, err := pathalg.ParseLocalRootedDest(expanded); err == nil {
+		return joinRootedDestDir(stateDir, rel)
+	}
+	return pathalg.ParseLocalDir(expanded)
+}
+
+// splitScopedFilePath 将本地文件路径（支持 "~/" 展开、相对 stateDir 的 LocalRootedDest 或绝对路径）
+// 拆解为 (parentDir pathalg.LocalDir, fileName pathalg.LocalRootedDest)，供 ScopedRootFS 无 OperatorReadFS 读取。
+func splitScopedFilePath(raw string, stateDir, homeDir pathalg.LocalDir) (pathalg.LocalDir, pathalg.LocalRootedDest, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return zeroVal[pathalg.LocalDir](), zeroVal[pathalg.LocalRootedDest](), pathalg.ErrInvalidLocalSource
+	}
+	expanded := expandTildePrefix(trimmed, homeDir)
+	if rel, err := pathalg.ParseLocalRootedDest(expanded); err == nil {
+		return stateDir, rel, nil
+	}
+	return splitAbsoluteFilePath(expanded)
+}
+
+func splitAbsoluteFilePath(raw string) (pathalg.LocalDir, pathalg.LocalRootedDest, error) {
+	norm := strings.ReplaceAll(raw, `\`, "/")
+	dirPart := path.Dir(norm)
+	basePart := path.Base(norm)
+	if dirPart == "." || dirPart == "" || basePart == "." || basePart == "/" || basePart == "" {
+		return zeroVal[pathalg.LocalDir](), zeroVal[pathalg.LocalRootedDest](), pathalg.ErrInvalidLocalSource
+	}
+	if len(dirPart) == 2 && dirPart[1] == ':' {
+		dirPart += "/"
+	}
+	rootDir, err := pathalg.ParseLocalDir(dirPart)
+	if err != nil {
+		return zeroVal[pathalg.LocalDir](), zeroVal[pathalg.LocalRootedDest](), err
+	}
+	fileDest, err := pathalg.ParseLocalRootedDest(basePart)
+	if err != nil {
+		return zeroVal[pathalg.LocalDir](), zeroVal[pathalg.LocalRootedDest](), err
+	}
+	return rootDir, fileDest, nil
+}
+
+func joinLocalDirDestString(dir pathalg.LocalDir, dest pathalg.LocalRootedDest) string {
+	if joined, err := dir.JoinDest(dest); err == nil {
+		return joined.String()
+	}
+	return strings.TrimRight(dir.String(), "/") + "/" + dest.String()
 }

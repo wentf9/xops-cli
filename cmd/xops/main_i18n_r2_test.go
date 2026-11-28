@@ -90,7 +90,7 @@ func assertCmdXopsTargetLabels(
 		entropy:  sys.NewCryptoEntropy(),
 		proc:     sys.NewSystemProcess(),
 	}
-	_, _, vDirErr := instantiateVaultStore("corp", store.VaultStoreDTO{Kind: "offline_aead", Path: "bad\x00dir"}, deps)
+	_, _, _, vDirErr := instantiateVaultStore("corp", store.VaultStoreDTO{Kind: "offline_aead", Path: "bad\x00dir"}, deps)
 	assertPureBilingual(t, "vault_store", vDirErr, enLoc, zhLoc, "vault store corp", "凭据库存储 corp")
 }
 
@@ -112,13 +112,13 @@ func assertCmdXopsComponentLabels(
 			return nil, errors.New("keychain unavailable")
 		},
 	}
-	_, _, helperErr := instantiateVaultStore("ext", store.VaultStoreDTO{Kind: "external_helper"}, deps)
+	_, _, _, helperErr := instantiateVaultStore("ext", store.VaultStoreDTO{Kind: "external_helper"}, deps)
 	assertPureBilingual(t, "external_helper_vault", helperErr, enLoc, zhLoc, "external_helper vault ext", "external_helper 凭据库 ext")
 
 	_, kcDefErr := buildDefaultVaultAdapters("", nil, deps)
 	assertPureBilingual(t, "platform_keychain_vault", kcDefErr, enLoc, zhLoc, "platform os_keychain vault", "平台 os_keychain 凭据库")
 
-	_, _, kcNamedErr := instantiateVaultStore("mac", store.VaultStoreDTO{Kind: "os_keychain"}, deps)
+	_, _, _, kcNamedErr := instantiateVaultStore("mac", store.VaultStoreDTO{Kind: "os_keychain"}, deps)
 	assertPureBilingual(t, "os_keychain_vault", kcNamedErr, enLoc, zhLoc, "os_keychain vault mac", "os_keychain 凭据库 mac")
 
 	// 2. wire.go: KeyCmdCompProcessInstanceID / KeyCmdCompInventoryStore / KeyCmdCompTerminalAdapter / KeyCmdTargetWorkingDir

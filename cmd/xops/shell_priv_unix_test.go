@@ -165,8 +165,8 @@ func TestRegress_NativeUnixShellsProbeRealSubprocess(t *testing.T) {
 	}
 
 	if fishBin, err := exec.LookPath("fish"); err == nil {
-		t.Run("probe-fish-fail-closed", func(t *testing.T) {
-			assertRealFishProbeFailClosed(t, ctx, rt.engine, clientKey.PublicKey(), cliOpts, fishBin)
+		t.Run("probe-fish", func(t *testing.T) {
+			assertRealFishProbe(t, ctx, rt.engine, clientKey.PublicKey(), cliOpts, fishBin)
 		})
 	}
 }
@@ -193,7 +193,7 @@ func assertRealPOSIXShellProbe(
 	}
 }
 
-func assertRealFishProbeFailClosed(
+func assertRealFishProbe(
 	t *testing.T,
 	ctx context.Context,
 	eng *engine.Engine,
@@ -205,8 +205,12 @@ func assertRealFishProbeFailClosed(
 	srv := startSPSSHServer(t, pub, newRealUnixShellHandler(t.TempDir(), fishBin, nil))
 	defer srv.Close()
 	rc := engine.RemoteCall{TargetInput: engine.TargetInput{TargetSpec: "deploy@127.0.0.1:" + srv.port, CLIOptions: cliOpts}}
-	if res, pErr := eng.ProbeShell(ctx, engine.ProbeShellRequest{RemoteCall: rc}); pErr == nil {
-		t.Fatalf("真实 fish 登录壳 ProbeShell 必须失败关闭，实际=%s/%s", res.Dialect(), res.Interpreter())
+	res, pErr := eng.ProbeShell(ctx, engine.ProbeShellRequest{RemoteCall: rc})
+	if pErr != nil {
+		t.Fatalf("真实 fish 登录壳 ProbeShell 失败: %v", pErr)
+	}
+	if res.Dialect() != execution.DialectFish || res.Interpreter() != execution.InterpreterFish || res.ProbeStage() != 2 {
+		t.Fatalf("真实 fish ProbeShell 失配: dialect=%s interp=%s stage=%d", res.Dialect(), res.Interpreter(), res.ProbeStage())
 	}
 }
 

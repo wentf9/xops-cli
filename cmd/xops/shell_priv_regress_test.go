@@ -367,9 +367,14 @@ func assertSudoExternalHelperSuccessAndNonceUniqueness(
 	if len(nonces) != 2 || nonces[0] == nonces[1] || !strings.HasPrefix(nonces[0], "[xops-priv-prompt-") {
 		t.Fatalf("sudo -p 随机提示令牌必须每次独立且符合格式: %v", nonces)
 	}
-	recs := srv.snapshotRecords()
-	if len(recs) != 2 || !strings.Contains(recs[0].Command, "-u 'opsadmin'") {
-		t.Fatalf("sudo 命令应包含 -u 'opsadmin': %+v", recs)
+	var sudoRecs []spExecRecord
+	for _, r := range srv.snapshotRecords() {
+		if strings.Contains(r.Command, "sudo ") {
+			sudoRecs = append(sudoRecs, r)
+		}
+	}
+	if len(sudoRecs) != 2 || !strings.Contains(sudoRecs[0].Command, "-u 'opsadmin'") {
+		t.Fatalf("sudo 命令应包含 -u 'opsadmin': %+v", sudoRecs)
 	}
 }
 

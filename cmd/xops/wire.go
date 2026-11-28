@@ -21,23 +21,30 @@ import (
 	"github.com/wentf9/xops-cli/internal/host/sys/interact"
 	"github.com/wentf9/xops-cli/internal/host/sys/sshfp"
 	"github.com/wentf9/xops-cli/internal/host/sys/tun"
+	"github.com/wentf9/xops-cli/internal/host/vault"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 const engineRollbackTimeout = 5 * time.Second
 
 type wiredRuntime struct {
-	engine      *engine.Engine
-	engineCfg   engine.Config
-	env         ports.EnvPort
-	scopedFS    ports.ScopedRootFS
-	readFS      ports.OperatorReadFS
-	interaction *interact.Interaction
-	stateDir    pathalg.LocalDir
-	auditRoot   pathalg.LocalDir
-	auditFile   algebraic.Option[pathalg.LocalRootedDest]
-	shutdown    *shutdownStack
-	reconciled  bool
+	engine               *engine.Engine
+	engineCfg            engine.Config
+	env                  ports.EnvPort
+	entropy              ports.Entropy
+	scopedFS             ports.ScopedRootFS
+	readFS               ports.OperatorReadFS
+	interaction          *interact.Interaction
+	vaultRouter          *vault.RouterVault
+	vaultKeyFiles        []string
+	mcpDoc               *store.MCPConfigDTO
+	legacyConfigHintPath string
+	homeDir              pathalg.LocalDir
+	stateDir             pathalg.LocalDir
+	auditRoot            pathalg.LocalDir
+	auditFile            algebraic.Option[pathalg.LocalRootedDest]
+	shutdown             *shutdownStack
+	reconciled           bool
 }
 
 func (r *wiredRuntime) Close(ctx context.Context) error {
@@ -48,27 +55,29 @@ func (r *wiredRuntime) Close(ctx context.Context) error {
 }
 
 type hostAdapters struct {
-	scopedFS     ports.ScopedRootFS
-	readFS       ports.OperatorReadFS
-	clock        ports.Clock
-	entropy      ports.Entropy
-	env          ports.EnvPort
-	proc         ports.ProcessPort
-	term         ports.TerminalPort
-	interaction  *interact.Interaction
-	sshAgent     ports.SSHAgentPort
-	tunDevice    ports.TUNDevicePort
-	sshfpLookup  ports.SSHFPLookupPort
-	openSSH      ports.OpenSSHConfigSource
-	invStore     *store.YAMLInventoryStore
-	journalStore *store.WALJournalStore
-	importers    []ports.FormatImporter
-	auditSink    *audit.FileSink
-	reconciler   *audit.FileReconciler
-	vault        wiredVault
-	homeDir      pathalg.LocalDir
-	stateDir     pathalg.LocalDir
-	policyCfg    resolvedPolicyConfig
+	scopedFS         ports.ScopedRootFS
+	readFS           ports.OperatorReadFS
+	clock            ports.Clock
+	entropy          ports.Entropy
+	env              ports.EnvPort
+	proc             ports.ProcessPort
+	term             ports.TerminalPort
+	interaction      *interact.Interaction
+	sshAgent         ports.SSHAgentPort
+	tunDevice        ports.TUNDevicePort
+	sshfpLookup      ports.SSHFPLookupPort
+	openSSH          ports.OpenSSHConfigSource
+	invStore         *store.YAMLInventoryStore
+	journalStore     *store.WALJournalStore
+	importers        []ports.FormatImporter
+	auditSink        *audit.FileSink
+	reconciler       *audit.FileReconciler
+	vault            wiredVault
+	homeDir          pathalg.LocalDir
+	stateDir         pathalg.LocalDir
+	policyCfg        resolvedPolicyConfig
+	mcpDoc           *store.MCPConfigDTO
+	legacyConfigPath string
 }
 
 // effectiveLocale 按请求语言 -> 宿主默认语言 -> 英文兜底确定生效界面语种。
@@ -105,8 +114,9 @@ func wireEngine(
 		return cli.EngineHandle{}, err
 	}
 	return cli.EngineHandle{
-		Runner: rt.engine,
-		Close:  rt.Close,
+		Runner:               rt.engine,
+		Close:                rt.Close,
+		LegacyConfigHintPath: rt.legacyConfigHintPath,
 	}, nil
 }
 
@@ -162,17 +172,23 @@ func wireRuntimeWithLocalizer(
 	}
 
 	return &wiredRuntime{
-		engine:      eng,
-		engineCfg:   engCfg,
-		env:         adapters.env,
-		scopedFS:    adapters.scopedFS,
-		readFS:      adapters.readFS,
-		interaction: adapters.interaction,
-		stateDir:    adapters.stateDir,
-		auditRoot:   adapters.policyCfg.auditRootDir,
-		auditFile:   adapters.policyCfg.auditFileOpt,
-		shutdown:    stack,
-		reconciled:  reconciled,
+		engine:               eng,
+		engineCfg:            engCfg,
+		env:                  adapters.env,
+		entropy:              adapters.entropy,
+		scopedFS:             adapters.scopedFS,
+		readFS:               adapters.readFS,
+		interaction:          adapters.interaction,
+		vaultRouter:          adapters.vault.router,
+		vaultKeyFiles:        adapters.vault.keyFilePaths,
+		mcpDoc:               adapters.mcpDoc,
+		legacyConfigHintPath: adapters.legacyConfigPath,
+		homeDir:              adapters.homeDir,
+		stateDir:             adapters.stateDir,
+		auditRoot:            adapters.policyCfg.auditRootDir,
+		auditFile:            adapters.policyCfg.auditFileOpt,
+		shutdown:             stack,
+		reconciled:           reconciled,
 	}, nil
 }
 
@@ -226,10 +242,18 @@ func initStoreAndPolicy(
 	}); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompInventoryStore)))
 	}
+	cfgExists, err := a.invStore.StatConfig(ctx)
+	if err != nil {
+		return i18n.Wrap(err, i18n.KeyCmdLoadConfigFailed)
+	}
+	if !cfgExists {
+		a.legacyConfigPath = detectLegacyConfigPath(a.scopedFS, a.env, a.stateDir, a.homeDir)
+	}
 	doc, _, err := a.invStore.LoadDocument(ctx)
 	if err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdLoadConfigFailed)
 	}
+	a.mcpDoc = doc.MCP
 	if a.policyCfg, err = resolveDocumentConfig(doc, opts.PolicyProfile, mode, a.stateDir, a.homeDir); err != nil {
 		return err
 	}
@@ -254,9 +278,11 @@ func initStoreAndPolicy(
 		scopedFS: a.scopedFS,
 		stateDir: a.stateDir,
 		homeDir:  a.homeDir,
+		clock:    a.clock,
 		env:      a.env,
 		entropy:  a.entropy,
 		proc:     a.proc,
+		mode:     mode,
 	})
 	if err != nil {
 		return err
@@ -308,26 +334,29 @@ func initModeSpecificAdapters(
 
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
-		Profile:        a.policyCfg.profile,
-		Guardrail:      a.policyCfg.guardrail,
-		Clock:          a.clock,
-		Entropy:        a.entropy,
-		AuditSink:      a.auditSink,
-		Reconciler:     a.reconciler,
-		ScopedFS:       a.scopedFS,
-		HomeDir:        algebraic.Some(a.homeDir),
-		Env:            a.env,
-		Process:        a.proc,
-		OpenSSH:        a.openSSH,
-		Vault:          a.vault.router,
-		VaultControl:   a.vault.control,
-		Agent:          a.sshAgent,
-		InventoryStore: a.invStore,
-		JournalStore:   a.journalStore,
-		Importers:      a.importers,
-		KnownStores:    a.vault.knownStores,
-		TUNDevice:      a.tunDevice,
-		GlobalOptions:  a.policyCfg.globalOptions,
+		Profile:                  a.policyCfg.profile,
+		Guardrail:                a.policyCfg.guardrail,
+		Clock:                    a.clock,
+		Entropy:                  a.entropy,
+		AuditSink:                a.auditSink,
+		Reconciler:               a.reconciler,
+		ScopedFS:                 a.scopedFS,
+		HomeDir:                  algebraic.Some(a.homeDir),
+		Env:                      a.env,
+		Process:                  a.proc,
+		OpenSSH:                  a.openSSH,
+		Vault:                    a.vault.router,
+		VaultControl:             a.vault.control,
+		VaultControlRouter:       a.vault.controlRouter,
+		Agent:                    a.sshAgent,
+		InventoryStore:           a.invStore,
+		JournalStore:             a.journalStore,
+		Importers:                a.importers,
+		KnownStores:              a.vault.knownStores,
+		DefaultExecution:         a.policyCfg.defaultExecution,
+		LegacyConfigDetectedPath: a.legacyConfigPath,
+		TUNDevice:                a.tunDevice,
+		GlobalOptions:            a.policyCfg.globalOptions,
 	}
 	if mode == runtimeModeCLI {
 		cfg.OperatorReadFS = a.readFS

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -324,9 +325,15 @@ func newSPPrivEmulationHandler(cfg *spPrivEmulationCfg) func(context.Context, ss
 			ctrlW = ch
 		}
 		switch {
-		case strings.HasPrefix(rec.Command, "LC_ALL=C sudo "):
+		case strings.Contains(rec.Command, "__XOPS_DIALECT_POSIX__"):
+			_, _ = io.WriteString(ch, "__XOPS_DIALECT_POSIX__:Linux:/bin/sh\n")
+			spSendExitStatus(ch, 0)
+		case strings.Contains(rec.Command, "__XOPS_INTERP_END__"):
+			_, _ = io.WriteString(ch, "__XOPS_INTERP__:sh\n__XOPS_INTERP_END__\n")
+			spSendExitStatus(ch, 0)
+		case strings.HasPrefix(rec.Command, "/usr/bin/env LC_ALL=C sudo "), strings.HasPrefix(rec.Command, "LC_ALL=C sudo "):
 			emulateSudoSession(ctx, cfg, ch, ctrlW, rec.Command)
-		case strings.HasPrefix(rec.Command, "LC_ALL=C su "):
+		case strings.HasPrefix(rec.Command, "/usr/bin/env LC_ALL=C su "), strings.HasPrefix(rec.Command, "LC_ALL=C su "):
 			emulateSuSession(ctx, cfg, ch, ctrlW, rec.Command)
 		default:
 			_, _ = io.WriteString(ch.Stderr(), "unexpected non-privilege command\n")
@@ -364,6 +371,9 @@ func emulateSudoSession(ctx context.Context, cfg *spPrivEmulationCfg, ch ssh.Cha
 func emulateSuSession(ctx context.Context, cfg *spPrivEmulationCfg, ch ssh.Channel, ctrlW io.Writer, cmd string) {
 	readyTok := extractBracketToken(cmd, "[xops-priv-ready-")
 	if readyTok == "" {
+		readyTok = extractSuHexReadyToken(cmd)
+	}
+	if readyTok == "" {
 		_, _ = io.WriteString(ch.Stderr(), "missing ready token\n")
 		spSendExitStatus(ch, 2)
 		return
@@ -376,6 +386,34 @@ func emulateSuSession(ctx context.Context, cfg *spPrivEmulationCfg, ch ssh.Chann
 		return
 	}
 	finishElevatedSession(ctx, cfg, ch, ctrlW, readyTok, "uid=0(root) method=su\n")
+}
+
+// extractSuHexReadyToken 解码 M1 su -c 跨登录壳十六进制引导命令中的就绪令牌（ADR-018 §3.4）。
+func extractSuHexReadyToken(cmd string) string {
+	const sep = " _ "
+	idx := strings.Index(cmd, sep)
+	if idx < 0 {
+		return ""
+	}
+	rest := cmd[idx+len(sep):]
+	var hexDigits strings.Builder
+	for i := range len(rest) {
+		c := rest[i]
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'):
+			hexDigits.WriteByte(c)
+		case c == ' ':
+			continue
+		default:
+			goto done
+		}
+	}
+done:
+	decoded, err := hex.DecodeString(hexDigits.String())
+	if err != nil {
+		return ""
+	}
+	return extractBracketToken(string(decoded), "[xops-priv-ready-")
 }
 
 func finishElevatedSession(

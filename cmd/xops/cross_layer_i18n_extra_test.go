@@ -249,7 +249,8 @@ func assertRunProcessDoctorBilingualAndJSON(t *testing.T) {
 			"资产清单：",
 			"[提示] unused_host（h-unused）：该主机资产未被任何节点引用",
 			"[提示] unused_identity（i-unused）：该身份资产未被任何节点引用",
-			"[警告] vault_uninitialized：凭据库尚未初始化",
+			"[警告] vault_uninitialized（offline）：凭据库尚未初始化",
+			"存储 offline：状态=uninitialized",
 			"凭据库：",
 		},
 		[]string{

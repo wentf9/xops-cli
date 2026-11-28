@@ -207,26 +207,31 @@ const (
 	KeyCLIMCPTokenSourcesExclusive  domi18n.MessageID = "cli.err.mcp_token_sources_exclusive"  // MCP Bearer Token CLI 来源互斥
 
 	// 组合根 cmd/xops 配置、宿主装配与钩子错误键。
-	KeyCmdConfigDecodeFailed      domi18n.MessageID = "cmd.err.config_decode_failed"      // 配置字段解码失败
-	KeyCmdConfigInvalidValue      domi18n.MessageID = "cmd.err.config_invalid_value"      // 配置字段取值非法
-	KeyCmdAuditLogInHomeDir       domi18n.MessageID = "cmd.err.audit_log_in_home_dir"     // 审计日志根路径禁止直放家目录
-	KeyCmdEnvNotInitialized       domi18n.MessageID = "cmd.err.env_not_initialized"       // 环境包装器未初始化
-	KeyCmdResolveDirFailed        domi18n.MessageID = "cmd.err.resolve_dir_failed"        // 解析宿主目录或本地身份失败
-	KeyCmdInvalidDirPath          domi18n.MessageID = "cmd.err.invalid_dir_path"          // 宿主目录或配置路径非法
-	KeyCmdOpenSSHConfigUnreadable domi18n.MessageID = "cmd.err.openssh_config_unreadable" // 显式 OpenSSH 配置文件不可读
-	KeyCmdTakeoverInvalidOutcome  domi18n.MessageID = "cmd.err.takeover_invalid_outcome"  // TUI 接管交互会话返回无效终态
-	KeyCmdTakeoverNotStarted      domi18n.MessageID = "cmd.err.takeover_not_started"      // TUI 接管交互会话启动前失败
-	KeyCmdTakeoverOutcomeUnknown  domi18n.MessageID = "cmd.err.takeover_outcome_unknown"  // TUI 接管交互会话终态未知
-	KeyCmdAuditReadFailed         domi18n.MessageID = "cmd.err.audit_read_failed"         // 读取本地审计日志失败
-	KeyCmdAuditLineInvalid        domi18n.MessageID = "cmd.err.audit_line_invalid"        // 本地审计日志行格式非法
-	KeyCmdFileTooLarge            domi18n.MessageID = "cmd.err.file_too_large"            // 操作员文件超出最大允许大小
-	KeyCmdFileSizeExceedsLimit    domi18n.MessageID = "cmd.err.file_size_exceeds_limit"   // 操作员文件声明体积超限
-	KeyCmdShutdownStageFailed     domi18n.MessageID = "cmd.err.shutdown_stage_failed"     // 逆序停机指定阶段失败
-	KeyCmdVaultUnknownDefault     domi18n.MessageID = "cmd.err.vault_unknown_default"     // vault.default_store 未知
-	KeyCmdVaultUnsupportedKind    domi18n.MessageID = "cmd.err.vault_unsupported_kind"    // 不支持的凭据库后端类型
-	KeyCmdInitComponentFailed     domi18n.MessageID = "cmd.err.init_component_failed"     // 宿主组件初始化失败
-	KeyCmdLoadConfigFailed        domi18n.MessageID = "cmd.err.load_config_failed"        // 加载 config.yaml 失败
-	KeyCmdReconcileFailed         domi18n.MessageID = "cmd.err.reconcile_failed"          // 启动期崩溃审计对账失败
+	KeyCmdConfigDecodeFailed         domi18n.MessageID = "cmd.err.config_decode_failed"           // 配置字段解码失败
+	KeyCmdConfigInvalidValue         domi18n.MessageID = "cmd.err.config_invalid_value"           // 配置字段取值非法
+	KeyCmdAuditLogInHomeDir          domi18n.MessageID = "cmd.err.audit_log_in_home_dir"          // 审计日志根路径禁止直放家目录
+	KeyCmdEnvNotInitialized          domi18n.MessageID = "cmd.err.env_not_initialized"            // 环境包装器未初始化
+	KeyCmdResolveDirFailed           domi18n.MessageID = "cmd.err.resolve_dir_failed"             // 解析宿主目录或本地身份失败
+	KeyCmdInvalidDirPath             domi18n.MessageID = "cmd.err.invalid_dir_path"               // 宿主目录或配置路径非法
+	KeyCmdOpenSSHConfigUnreadable    domi18n.MessageID = "cmd.err.openssh_config_unreadable"      // 显式 OpenSSH 配置文件不可读
+	KeyCmdTakeoverInvalidOutcome     domi18n.MessageID = "cmd.err.takeover_invalid_outcome"       // TUI 接管交互会话返回无效终态
+	KeyCmdTakeoverNotStarted         domi18n.MessageID = "cmd.err.takeover_not_started"           // TUI 接管交互会话启动前失败
+	KeyCmdTakeoverOutcomeUnknown     domi18n.MessageID = "cmd.err.takeover_outcome_unknown"       // TUI 接管交互会话终态未知
+	KeyCmdAuditReadFailed            domi18n.MessageID = "cmd.err.audit_read_failed"              // 读取本地审计日志失败
+	KeyCmdAuditLineInvalid           domi18n.MessageID = "cmd.err.audit_line_invalid"             // 本地审计日志行格式非法
+	KeyCmdFileTooLarge               domi18n.MessageID = "cmd.err.file_too_large"                 // 操作员文件超出最大允许大小
+	KeyCmdFileSizeExceedsLimit       domi18n.MessageID = "cmd.err.file_size_exceeds_limit"        // 操作员文件声明体积超限
+	KeyCmdShutdownStageFailed        domi18n.MessageID = "cmd.err.shutdown_stage_failed"          // 逆序停机指定阶段失败
+	KeyCmdVaultUnknownDefault        domi18n.MessageID = "cmd.err.vault_unknown_default"          // vault.default_store 未知
+	KeyCmdVaultUnsupportedKind       domi18n.MessageID = "cmd.err.vault_unsupported_kind"         // 不支持的凭据库后端类型
+	KeyCmdInitComponentFailed        domi18n.MessageID = "cmd.err.init_component_failed"          // 宿主组件初始化失败
+	KeyCmdLoadConfigFailed           domi18n.MessageID = "cmd.err.load_config_failed"             // 加载 config.yaml 失败
+	KeyCmdReconcileFailed            domi18n.MessageID = "cmd.err.reconcile_failed"               // 启动期崩溃审计对账失败
+	KeyCmdMCPSecretInSandbox         domi18n.MessageID = "cmd.err.mcp_secret_in_sandbox"          // MCP 敏感密钥或令牌文件落于沙箱目录内
+	KeyCmdMCPTokenFileReadFailed     domi18n.MessageID = "cmd.err.mcp_token_file_read_failed"     // 读取 MCP Bearer 令牌文件失败
+	KeyCmdMCPTokenEmpty              domi18n.MessageID = "cmd.err.mcp_token_empty"                // MCP Bearer 令牌为空
+	KeyCmdMCPTokenInvalidSyntax      domi18n.MessageID = "cmd.err.mcp_token_invalid_syntax"       // MCP Bearer 令牌含非法空白或控制字符
+	KeyCmdMCPTokenVerifierInitFailed domi18n.MessageID = "cmd.err.mcp_token_verifier_init_failed" // 初始化 MCP Bearer 令牌核验器失败
 
 	// CLI 参数字段嵌套标签键（用于 KeyCLIInvalidField 嵌套 i18n.Msg 参数，规范英文兜底登记于 internal/rootcatalog）。
 	KeyCLIFieldLocalFilePath     domi18n.MessageID = "cli.field.local_file_path"     // 字段标签：本地文件路径
@@ -260,6 +265,10 @@ const (
 	KeyCmdTargetWorkingDir       domi18n.MessageID = "cmd.target.working_dir"        // 目标标签：工作目录
 	KeyCmdTargetDefaultVaultDir  domi18n.MessageID = "cmd.target.default_vault_dir"  // 目标标签：默认凭据库目录
 	KeyCmdTargetVaultStore       domi18n.MessageID = "cmd.target.vault_store"        // 目标标签：命名凭据库存储（含 {name}）
+	KeyCmdTargetVaultKeyFile     domi18n.MessageID = "cmd.target.vault_key_file"     // 目标标签：命名凭据库密钥文件（含 {name}）
+	KeyCmdTargetMCPTokenFile     domi18n.MessageID = "cmd.target.mcp_token_file"     // 目标标签：MCP Bearer 令牌文件
+	KeyCmdTargetMCPTransferRoot  domi18n.MessageID = "cmd.target.mcp_transfer_root"  // 目标标签：MCP 传输沙箱根目录
+	KeyCmdTargetMCPArtifactRoot  domi18n.MessageID = "cmd.target.mcp_artifact_root"  // 目标标签：MCP 产物沙箱根目录
 
 	// 组合根 cmd/xops 宿主组件嵌套标签键（用于 KeyCmdInitComponentFailed）。
 	KeyCmdCompInventoryStore        domi18n.MessageID = "cmd.comp.inventory_store"         // 组件标签：资产存储
@@ -276,6 +285,7 @@ const (
 	KeyCmdCompPlatformKeychainVault domi18n.MessageID = "cmd.comp.platform_keychain_vault" // 组件标签：平台 os_keychain 凭据库
 	KeyCmdCompRouterVault           domi18n.MessageID = "cmd.comp.router_vault"            // 组件标签：路由凭据库
 	KeyCmdCompConfiguredRouterVault domi18n.MessageID = "cmd.comp.configured_router_vault" // 组件标签：已配置路由凭据库
+	KeyCmdCompVaultControlRouter    domi18n.MessageID = "cmd.comp.vault_control_router"    // 组件标签：多库凭据控制路由器
 	KeyCmdCompOfflineAEADVault      domi18n.MessageID = "cmd.comp.offline_aead_vault"      // 组件标签：offline_aead 凭据库（含 {name}）
 	KeyCmdCompOSKeychainVault       domi18n.MessageID = "cmd.comp.os_keychain_vault"       // 组件标签：os_keychain 凭据库（含 {name}）
 	KeyCmdCompExternalHelperVault   domi18n.MessageID = "cmd.comp.external_helper_vault"   // 组件标签：external_helper 凭据库（含 {name}）

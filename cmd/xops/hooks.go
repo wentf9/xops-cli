@@ -175,34 +175,37 @@ func runSFTPShellSubEntry(
 	})
 }
 
-// runMCPSubEntry 装配零 OperatorReadFS 的严格 MCP 运行期，委托 internal/entry/mcpcmd 启动服务并逆序收尾。
+// runMCPSubEntry 装配零 OperatorReadFS 且强制只读 Vault 的严格 MCP 运行期，
+// 按「CLI > config.yaml mcp > 默认值」合并启动选项、执行沙箱互斥校验与零白名单 Bearer Token 核验器装配，
+// 并严格保证 MCPServer.Close -> Engine.Close -> verifier.Wipe() -> Vault -> Store -> Audit -> Sys 逆序停机。
 func runMCPSubEntry(ctx context.Context, req cli.MCPStartRequest, buildInfo cli.BuildInfo) (retErr error) {
-	transport, err := mcpcmd.ParseTransportKind(req.Transport)
-	if err != nil {
-		return err
-	}
 	rt, err := wireRuntime(ctx, req.InitOptions, runtimeModeMCP, req.Stdin, req.Stdout)
 	if err != nil {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, rt.Close(ctx)) }()
 
+	launch, err := prepareMCPLaunch(rt, req, buildInfo)
+	if err != nil {
+		return err
+	}
+	if launch.verifier != nil {
+		v := launch.verifier
+		rt.shutdown.AddBefore("engine", "mcp_token_verifier", func(context.Context) error {
+			v.Wipe()
+			return nil
+		})
+	}
+
 	return mcpcmd.Run(ctx, mcpcmd.Config{
-		Engine: rt.engine,
-		ServerConfig: engine.MCPConfig{
-			ServerName:           "xops-mcp",
-			ServerVersion:        buildInfo.Normalized().Version,
-			TransferRoot:         req.TransferRoot,
-			ArtifactRoot:         req.ArtifactRoot,
-			AllowNonLoopbackHTTP: req.AllowNonLoopbackHTTP,
-			HTTPAllowedOrigins:   req.HTTPAllowedOrigins,
-			HTTPAllowedHosts:     req.HTTPAllowedHosts,
-		},
-		Transport:  transport,
-		ListenAddr: req.ListenAddr,
-		Stdin:      req.Stdin,
-		Stdout:     req.Stdout,
-		Stderr:     req.Stderr,
+		Engine:          rt.engine,
+		ServerConfig:    launch.serverCfg,
+		Transport:       launch.transport,
+		ListenAddr:      launch.listenAddr,
+		ShutdownTimeout: launch.shutTimeout,
+		Stdin:           req.Stdin,
+		Stdout:          req.Stdout,
+		Stderr:          req.Stderr,
 	})
 }
 

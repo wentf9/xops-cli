@@ -43,6 +43,16 @@ func lookupCmdAndLabels(id string) string {
 		return "failed to load config.yaml"
 	case "cmd.err.reconcile_failed":
 		return "startup crash audit reconciliation failed"
+	case "cmd.err.mcp_secret_in_sandbox":
+		return "MCP sensitive file {kind} ({path}) must not reside inside {sandbox} ({root})"
+	case "cmd.err.mcp_token_file_read_failed":
+		return "failed to read MCP bearer token file {path}"
+	case "cmd.err.mcp_token_empty":
+		return "MCP bearer token from {source} must not be empty"
+	case "cmd.err.mcp_token_invalid_syntax":
+		return "MCP bearer token from {source} contains invalid whitespace or control characters"
+	case "cmd.err.mcp_token_verifier_init_failed":
+		return "failed to initialize MCP bearer token verifier"
 	case "cli.field.local_file_path":
 		return "local file path"
 	case "cli.field.control_socket_path":
@@ -101,6 +111,14 @@ func lookupCmdAndLabels(id string) string {
 		return "default vault directory"
 	case "cmd.target.vault_store":
 		return "vault store {name}"
+	case "cmd.target.vault_key_file":
+		return "vault store {name} key_file"
+	case "cmd.target.mcp_token_file":
+		return "mcp.auth.token_file"
+	case "cmd.target.mcp_transfer_root":
+		return "mcp.transfer_root"
+	case "cmd.target.mcp_artifact_root":
+		return "mcp.artifact_root"
 	case "cmd.comp.inventory_store":
 		return "inventory store"
 	case "cmd.comp.wal_journal_store":
@@ -129,6 +147,8 @@ func lookupCmdAndLabels(id string) string {
 		return "router vault"
 	case "cmd.comp.configured_router_vault":
 		return "configured router vault"
+	case "cmd.comp.vault_control_router":
+		return "vault control router"
 	case "cmd.comp.offline_aead_vault":
 		return "offline_aead vault {name}"
 	case "cmd.comp.os_keychain_vault":
@@ -162,6 +182,11 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.err.init_component_failed",
 		"cmd.err.load_config_failed",
 		"cmd.err.reconcile_failed",
+		"cmd.err.mcp_secret_in_sandbox",
+		"cmd.err.mcp_token_file_read_failed",
+		"cmd.err.mcp_token_empty",
+		"cmd.err.mcp_token_invalid_syntax",
+		"cmd.err.mcp_token_verifier_init_failed",
 		"cli.field.local_file_path",
 		"cli.field.control_socket_path",
 		"cli.field.remote_dest_path",
@@ -191,6 +216,10 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.target.working_dir",
 		"cmd.target.default_vault_dir",
 		"cmd.target.vault_store",
+		"cmd.target.vault_key_file",
+		"cmd.target.mcp_token_file",
+		"cmd.target.mcp_transfer_root",
+		"cmd.target.mcp_artifact_root",
 		"cmd.comp.inventory_store",
 		"cmd.comp.wal_journal_store",
 		"cmd.comp.terminal_adapter",
@@ -205,6 +234,7 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.comp.platform_keychain_vault",
 		"cmd.comp.router_vault",
 		"cmd.comp.configured_router_vault",
+		"cmd.comp.vault_control_router",
 		"cmd.comp.offline_aead_vault",
 		"cmd.comp.os_keychain_vault",
 		"cmd.comp.external_helper_vault",

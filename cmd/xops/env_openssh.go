@@ -13,9 +13,11 @@ import (
 
 const (
 	xopsHomeEnvKey       = "XOPS_HOME"
+	xopsConfigDirEnvKey  = "XOPS_CONFIG_DIR"
 	defaultStateDirName  = ".xops"
 	defaultSSHDirName    = ".ssh"
 	defaultSSHConfigName = "config"
+	legacyConfigFileName = "xops_config.yaml"
 )
 
 // 编译期契约断言：确保组合根内的环境包装器完整满足 ports.EnvPort。
@@ -150,4 +152,58 @@ func resolveOpenSSHConfigPath(override string, homeDir pathalg.LocalDir) (pathal
 		return zeroVal[pathalg.LocalSourcePath](), i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetOpenSSHConfig)), i18n.BoundStr("path", override))
 	}
 	return p, nil
+}
+
+// detectLegacyConfigPath 在 config.yaml 缺失时，经 ScopedRootFS 仅对 XOPS_HOME（stateDir）与旧环境变量
+// XOPS_CONFIG_DIR（若设置且合法）下的 xops_config.yaml 执行文件名级只读 Stat 探测（ADR-018 §4）：
+// 绝不调用 Open、绝不读取任何字节、绝不解析旧 YAML、绝不创建目录或旁路锁文件。
+func detectLegacyConfigPath(
+	scopedFS ports.ScopedRootFS,
+	env ports.EnvPort,
+	stateDir, homeDir pathalg.LocalDir,
+) string {
+	if p, err := statLegacyConfigInDir(scopedFS, stateDir); err == nil && p != "" {
+		return p
+	}
+	if env == nil {
+		return ""
+	}
+	rawCfgDir, ok := env.LookupEnv(xopsConfigDirEnvKey)
+	if !ok || strings.TrimSpace(rawCfgDir) == "" {
+		return ""
+	}
+	cfgDir, err := pathalg.ParseLocalDir(expandTildePrefix(strings.TrimSpace(rawCfgDir), homeDir))
+	if err != nil || cfgDir.Equal(stateDir) {
+		return ""
+	}
+	if p, err := statLegacyConfigInDir(scopedFS, cfgDir); err == nil && p != "" {
+		return p
+	}
+	return ""
+}
+
+func statLegacyConfigInDir(scopedFS ports.ScopedRootFS, dir pathalg.LocalDir) (string, error) {
+	if scopedFS == nil || !dir.IsValid() {
+		return "", nil
+	}
+	legacyDest, err := pathalg.ParseLocalRootedDest(legacyConfigFileName)
+	if err != nil {
+		return "", err
+	}
+	found := false
+	statErr := scopedFS.WithRoot(dir, func(root ports.RootHandle) error {
+		info, sErr := root.Stat(legacyDest)
+		if sErr != nil {
+			return sErr
+		}
+		found = !info.IsDir()
+		return nil
+	})
+	if statErr != nil {
+		return "", statErr
+	}
+	if !found {
+		return "", nil
+	}
+	return joinLocalDirDestString(dir, legacyDest), nil
 }
