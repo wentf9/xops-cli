@@ -178,7 +178,7 @@ func ParseSecretRefField(raw string) (ref secret.Ref, err error) {
 	return parsed, nil
 }
 
-// ParseSecretRefList 解析非空机密引用参数切片。
+// ParseSecretRefList 解析机密引用参数切片。
 func ParseSecretRefList(raws []string) ([]secret.Ref, error) {
 	out := make([]secret.Ref, 0, len(raws))
 	for _, raw := range raws {

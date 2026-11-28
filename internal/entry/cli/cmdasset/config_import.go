@@ -6,8 +6,6 @@ import (
 	"io"
 	"strings"
 
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
@@ -113,10 +111,6 @@ func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int
 		}
 		return assetfmt.RenderImportApply(rt, res, jsonOut)
 	})
-}
-
-func renderImportReportText(loc *i18n.Localizer, w io.Writer, labelKey domi18n.MessageID, rev engine.Revision, applied bool, rep inventory.ImportReport) {
-	assetfmt.RenderImportReportText(loc, w, labelKey, rev, applied, rep)
 }
 
 func parseImportArgs(args []string) (importArgs, error) {

@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -42,9 +43,9 @@ func TestRenderImportReportText_BilingualLabelsAndWarnings(t *testing.T) {
 	zhLoc := cat.For(domi18n.LocaleZh)
 	enLoc := cat.For(domi18n.LocaleEn)
 
-	renderImportReportText(zhLoc, &zhPlanBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
-	renderImportReportText(zhLoc, &zhImportBuf, i18n.KeyCLIConfigImportLabelImport, rev, true, rep)
-	renderImportReportText(enLoc, &enPlanBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+	assetfmt.RenderImportReportText(zhLoc, &zhPlanBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+	assetfmt.RenderImportReportText(zhLoc, &zhImportBuf, i18n.KeyCLIConfigImportLabelImport, rev, true, rep)
+	assetfmt.RenderImportReportText(enLoc, &enPlanBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
 
 	zhPlan := zhPlanBuf.String()
 	if !strings.Contains(zhPlan, "预检计划") || !strings.Contains(zhPlan, "[警告]") {
@@ -110,9 +111,9 @@ func buildLocalizedImportTestReport(t *testing.T) inventory.ImportReport {
 func assertImportTextBilingual(t *testing.T, cat *i18n.Catalog, rev engine.Revision, rep inventory.ImportReport) {
 	t.Helper()
 	var zhBuf, enBuf, nilBuf bytes.Buffer
-	renderImportReportText(cat.For(domi18n.LocaleZh), &zhBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
-	renderImportReportText(cat.For(domi18n.LocaleEn), &enBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
-	renderImportReportText(nil, &nilBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+	assetfmt.RenderImportReportText(cat.For(domi18n.LocaleZh), &zhBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+	assetfmt.RenderImportReportText(cat.For(domi18n.LocaleEn), &enBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+	assetfmt.RenderImportReportText(nil, &nilBuf, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
 
 	zhOut := zhBuf.String()
 	assertContainsAll(t, "zh", zhOut, []string{
@@ -156,7 +157,7 @@ func assertImportJSONCanonical(t *testing.T, cat *i18n.Catalog, rev engine.Revis
 		Report       inventory.ImportReport `json:"report"`
 	}
 	code := rt.WriteResult(true, planView{OK: true, BaseRevision: rev, Report: rep}, func(w io.Writer) {
-		renderImportReportText(rt.Loc(), w, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
+		assetfmt.RenderImportReportText(rt.Loc(), w, i18n.KeyCLIConfigImportLabelPlan, rev, false, rep)
 	})
 	if code != clikit.ExitOK {
 		t.Fatalf("WriteResult(json=true) 返回非零退出码: %d", code)
