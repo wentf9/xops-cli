@@ -26,17 +26,25 @@ func compileHopAuth(policy option.EffectivePolicy, user option.Username, env por
 	tc := buildTokenContext(policy, user, env)
 	certs, err := expandOptionPaths(policy.CertificateFiles(), "CertificateFile", tc, env, inventory.ParseCertPathSpec)
 	var privKey, agentAuth, kiAuth inventory.AuthMethod
-	if err == nil {
+	if err == nil && policy.PubkeyAuthentication() {
 		privKey, err = compilePrivateKeyAuth(policy.IdentityFiles(), certs, tc, env)
 	}
-	if err == nil && !policy.IdentitiesOnly() {
+	agentDisabled := false
+	if ia, ok := policy.IdentityAgent().Get(); ok && ia.IsDisabled() {
+		agentDisabled = true
+	}
+	if err == nil && policy.PubkeyAuthentication() && !policy.IdentitiesOnly() && !agentDisabled {
 		agentAuth, err = inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
 	}
-	if err == nil && !policy.BatchMode() {
+	if err == nil && !policy.BatchMode() && policy.KbdInteractiveAuthentication() {
 		kiAuth, err = buildInteractiveFallbackAuth()
 	}
 	if err != nil {
 		return nil, err
+	}
+	if privKey == nil && agentAuth == nil && kiAuth == nil && !policy.BatchMode() && policy.PasswordAuthentication() {
+		// 公钥与 Keyboard-Interactive 均禁用但允许非批处理口令认证时，回退至可选无 Vault 引用的交互口令认证。
+		return inventory.NewAuthPasswordPrompt(), nil
 	}
 	return assembleOrderedAuth(policy.IdentityFiles().IsSet(), privKey, agentAuth, kiAuth)
 }

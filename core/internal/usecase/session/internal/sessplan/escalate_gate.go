@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -26,6 +27,7 @@ type GateReqInput struct {
 	Verdict                 algebraic.Option[security.Verdict]
 	CmdDigest               algebraic.Option[security.Digest]
 	Paths, RecursivePaths   []string
+	CommandTexts            []string // 仅评估期内存借用的黑名单匹配命令文本，严禁写入 OperationBinding/审计/事件流
 	Params                  map[string]string
 	DecisionFloor           algebraic.Option[security.GuardrailDecision]
 	Canonicalize            gate.CanonicalizeFunc
@@ -44,7 +46,7 @@ func BuildGateReq[C security.Capability](in GateReqInput) (gate.GateRequest[C], 
 	}
 	return gate.NewGateRequest[C](gate.GateRequestSpec[C]{
 		Binding: binding, Risk: in.Risk, Verdict: in.Verdict, DecisionFloor: in.DecisionFloor, ScopeSummary: in.Summary,
-		Paths: in.Paths, RecursivePaths: in.RecursivePaths, Canonicalize: in.Canonicalize, Approval: in.Approval, OperationStream: in.Stream,
+		Paths: in.Paths, RecursivePaths: in.RecursivePaths, CommandTexts: in.CommandTexts, Canonicalize: in.Canonicalize, Approval: in.Approval, OperationStream: in.Stream,
 	})
 }
 
@@ -76,11 +78,16 @@ type EscalationEval struct {
 	Escalated bool
 }
 
-// PrivilegeGateInput 封装构造提权执行 gate.GateRequest[security.CapExecute] 所需的只读输入。
+// PrivilegeGateInput 封装构造提权执行 gate.GateRequest[security.CapExecute] 所需的只读输入；
+// 支持具体三态 PrivilegeRequest 与 method=auto 待探测策略两类输入（均经 CommandTexts 黑名单与 RiskDangerous 下限门控）。
 type PrivilegeGateInput struct {
 	Policy         gate.GuardrailPolicy
 	Plan           plan.SealedConnectionPlan
 	Privilege      ports.PrivilegeRequest
+	MethodLabel    string
+	Command        execution.CommandPlan
+	TargetUser     algebraic.Option[option.Username]
+	NonInteractive bool
 	TargetHop      plan.HopSpec
 	NodeID         string
 	Paths          []string
@@ -92,9 +99,9 @@ type PrivilegeGateInput struct {
 	Stream         *events.OperationStream
 }
 
-// BuildPrivilegeGateRequest 计算命令摘要、折叠提权作用域并构造 CapExecute 门控请求。
+// BuildPrivilegeGateRequest 计算命令摘要、提取内存期 CommandTexts、折叠提权作用域并构造 CapExecute 门控请求。
 func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security.CapExecute], error) {
-	cmd := in.Privilege.Command()
+	cmd, methodLabel, targetUserOpt, nonInteractive := extractPrivilegeGateMeta(in)
 	cmdDig, err := cmd.Digest()
 	if err != nil {
 		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
@@ -108,19 +115,27 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
 	}
 	targetUser := "root"
-	if u, ok := in.Privilege.TargetUser().Get(); ok && u.IsValid() {
+	if u, ok := targetUserOpt.Get(); ok && u.IsValid() {
 		targetUser = u.String()
 	}
 	return BuildGateReq[security.CapExecute](GateReqInput{
 		Plan: in.Plan, TargetHop: in.TargetHop, NodeID: in.NodeID, Action: "exec_privileged",
-		Summary: fmt.Sprintf("%s: %s", in.Privilege.Method().String(), cmd.RedactedSummary()),
+		Summary: fmt.Sprintf("%s: %s", methodLabel, cmd.RedactedSummary()),
 		Risk:    eval.Risk, Verdict: eval.Verdict, CmdDigest: algebraic.Some(cmdDig), Paths: paths, RecursivePaths: in.RecursivePaths,
+		CommandTexts: ExtractCommandTexts(cmd),
 		Params: map[string]string{
-			"user": in.TargetHop.Username().String(), "privilege_method": in.Privilege.Method().String(), "target_user": targetUser,
-			"non_interactive": strconv.FormatBool(in.Privilege.NonInteractive()), "scope_escalated": strconv.FormatBool(eval.Escalated),
+			"user": in.TargetHop.Username().String(), "privilege_method": methodLabel, "target_user": targetUser,
+			"non_interactive": strconv.FormatBool(nonInteractive), "scope_escalated": strconv.FormatBool(eval.Escalated),
 		},
 		DecisionFloor: eval.Floor, Canonicalize: in.Canonicalize, Approval: in.Approval, Stream: in.Stream,
 	})
+}
+
+func extractPrivilegeGateMeta(in PrivilegeGateInput) (execution.CommandPlan, string, algebraic.Option[option.Username], bool) {
+	if in.Privilege.IsValid() {
+		return in.Privilege.Command(), in.Privilege.Method().String(), in.Privilege.TargetUser(), in.Privilege.NonInteractive()
+	}
+	return in.Command, in.MethodLabel, in.TargetUser, in.NonInteractive
 }
 
 // EvaluatePrivilegeEscalationScope 经 Gate.Policy().MatchScopedPaths 注入真实受保护分区并按有界安全格

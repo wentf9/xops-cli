@@ -179,15 +179,27 @@ func hasForbiddenTargetChars(s string) bool {
 }
 
 // ExtractCLIJumpPolicy 提取依 INV-D3 须对全部 ProxyJump 上游跳板（含虚拟与临时跳板）生效的
-// CLI 安全、非交互、信任库与传输算法覆写，绝不污染目标专用 HostName/Port/User/Proxy/SendEnv/LocalCommand。
+// CLI 安全、非交互、信任库与传输算法覆写，绝不污染目标专用 HostName/Port/User/Proxy/Forward/Session/LocalCommand。
 func ExtractCLIJumpPolicy(cli option.OptionLayer) option.OptionLayer {
-	out := option.UnsetOptionLayer().WithUserKnownHostsFiles(cli.UserKnownHostsFiles()).
+	out := option.UnsetOptionLayer().WithUserKnownHostsFiles(cli.UserKnownHostsFiles()).WithGlobalKnownHostsFiles(cli.GlobalKnownHostsFiles()).
 		WithCiphers(cli.Ciphers()).WithMACs(cli.MACs()).WithKexAlgorithms(cli.KexAlgorithms()).WithHostKeyAlgorithms(cli.HostKeyAlgorithms())
+	if v, ok := cli.AddressFamily().Get(); ok {
+		out = out.WithAddressFamily(v)
+	}
+	if v, ok := cli.TCPKeepAlive().Get(); ok {
+		out = out.WithTCPKeepAlive(v)
+	}
 	if v, ok := cli.BatchMode().Get(); ok {
 		out = out.WithBatchMode(v)
 	}
 	if v, ok := cli.StrictHostKeyChecking().Get(); ok {
 		out = out.WithStrictHostKeyChecking(v)
+	}
+	if v, ok := cli.HashKnownHosts().Get(); ok {
+		out = out.WithHashKnownHosts(v)
+	}
+	if v, ok := cli.VerifyHostKeyDNS().Get(); ok {
+		out = out.WithVerifyHostKeyDNS(v)
 	}
 	if v, ok := cli.ConnectTimeout().Get(); ok {
 		out = out.WithConnectTimeout(v)

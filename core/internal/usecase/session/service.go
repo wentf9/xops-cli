@@ -19,19 +19,23 @@ import (
 
 // ServiceConfig 定义会话执行用例服务 Service 的显式出站依赖配置。
 type ServiceConfig struct {
-	Gate        gate.Authorizer               // 必填：能力门控授权器（ADR-008：严禁 nil）
-	Pool        *pool.Pool                    // 必填：双通道纯内存 Actor 连接池（ADR-009）
-	Clock       ports.Clock                   // 必填：时钟端口（事件时间戳、ControlPersist 与耗时统计）
-	Env         ports.EnvPort                 // 可选：只读环境变量与本机身份端口
-	Terminal    ports.TerminalPort            // 可选：本机原始终端端口
-	Escalator   ports.PrivilegeEscalationPort // 可选：远端提权（sudo/su/doas）端口
-	Vault       ports.SecretVault             // 可选：全作用域凭据库端口
-	Interaction ports.InteractionPort         // 可选：人工交互端口
-	ShellProbe  ports.ShellProbePort          // 可选：2 阶段远端 Shell 探测端口
-	Forwarder   ports.ForwarderPort           // 可选：-L/-R/-D/StreamLocal/TUN 转发端口
-	TUNDevice   ports.TUNDevicePort           // 可选：本机 TUN/TAP 虚拟网卡端口
-	MuxSocket   ports.MuxSocketPort           // 可选：ControlMaster AF_UNIX 控制面端口
+	Gate             gate.Authorizer                           // 必填：能力门控授权器（ADR-008：严禁 nil）
+	Pool             *pool.Pool                                // 必填：双通道纯内存 Actor 连接池（ADR-009）
+	Clock            ports.Clock                               // 必填：时钟端口（事件时间戳、ControlPersist 与耗时统计）
+	DefaultExecution algebraic.Option[execution.LaunchProfile] // 可选：全局默认执行启动配置（6 级执行继承链 Global 层）
+	Env              ports.EnvPort                             // 可选：只读环境变量与本机身份端口
+	Terminal         ports.TerminalPort                        // 可选：本机原始终端端口
+	Escalator        ports.PrivilegeEscalationPort             // 可选：远端提权（sudo/su/doas）端口
+	Vault            ports.SecretVault                         // 可选：全作用域凭据库端口
+	Interaction      ports.InteractionPort                     // 可选：人工交互端口
+	ShellProbe       ports.ShellProbePort                      // 可选：2 阶段远端 Shell 探测端口
+	Forwarder        ports.ForwarderPort                       // 可选：-L/-R/-D/StreamLocal/TUN 转发端口
+	TUNDevice        ports.TUNDevicePort                       // 可选：本机 TUN/TAP 虚拟网卡端口
+	MuxSocket        ports.MuxSocketPort                       // 可选：ControlMaster AF_UNIX 控制面端口
 }
+
+// ExecutionInheritanceSpec 重导出 6 级启动配置继承链规格（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）。
+type ExecutionInheritanceSpec = sessplan.ExecutionInheritanceSpec
 
 // Service 是 XOps v2 全量会话、提权、探测、持久 PTY、隧道转发与多路复用控制面用例服务；
 // 零值恒未初始化并严格失败关闭。
@@ -43,12 +47,27 @@ type Service struct {
 	valid bool
 }
 
-// NewService 校验必填依赖（Gate、Pool、Clock）并构造会话执行 Service。
+// NewService 校验必填依赖（Gate、Pool、Clock）与可选 DefaultExecution 并构造会话执行 Service。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Gate == nil || cfg.Pool == nil || cfg.Pool.IsClosed() || cfg.Clock == nil {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonMissingDep, domi18n.Str("component", "Gate/Pool/Clock"))
 	}
+	if prof, ok := cfg.DefaultExecution.Get(); ok && !prof.IsValid() {
+		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultExecution"))
+	}
 	return &Service{cfg: cfg, valid: true}, nil
+}
+
+// ResolveExecutionProfile 按 6 级继承链（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）
+// 求解最终 execution.LaunchProfile；若调用方未显式传入 Global 层，则自动注入 ServiceConfig.DefaultExecution。
+func (s *Service) ResolveExecutionProfile(spec ExecutionInheritanceSpec) (execution.LaunchProfile, error) {
+	if s == nil || !s.valid {
+		return sessplan.ZeroVal[execution.LaunchProfile](), ErrServiceNotInitialized
+	}
+	if spec.Global.IsNone() {
+		spec.Global = s.cfg.DefaultExecution
+	}
+	return sessplan.ResolveLaunchProfile(spec)
 }
 
 // CanSuspendProcessGroup 委托 TerminalPort 执行 POSIX 孤儿进程组安全挂起判定（INV-E1）；
@@ -69,15 +88,17 @@ func (s *Service) CanSuspendProcessGroup() (security.Verdict, error) {
 
 // ExecRequest 描述单次远端命令执行用例的强类型输入。
 type ExecRequest struct {
-	Plan            plan.SealedConnectionPlan
-	Command         execution.CommandPlan
-	NodeID, Term    string
-	Stdin           io.Reader
-	Stdout, Stderr  io.Writer
-	RequestTTY      RequestTTYMode
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
+	Plan              plan.SealedConnectionPlan
+	Command           execution.CommandPlan
+	NodeExecution     algebraic.Option[execution.LaunchProfile] // 可选节点默认启动配置（6 级执行继承链 Node 层）
+	ExecutionOverride algebraic.Option[execution.LaunchProfile] // 可选显式 CLI/步骤启动配置覆盖（6 级执行继承链最高层）
+	NodeID, Term      string
+	Stdin             io.Reader
+	Stdout, Stderr    io.Writer
+	RequestTTY        RequestTTYMode
+	Risk              algebraic.Option[security.RiskLevel]
+	Approval          algebraic.Option[gate.ApprovalSubmission]
+	OperationStream   *events.OperationStream
 }
 
 // InteractiveRequest 描述交互式远端 Shell 会话用例的强类型输入。
@@ -97,6 +118,7 @@ type sessionRunSpec struct {
 	command              algebraic.Option[execution.CommandPlan]
 	action, nodeID, term string
 	summary              string
+	extraEnv             map[string]string
 	stdin                io.Reader
 	stdout, stderr       io.Writer
 	requestTTY           RequestTTYMode
@@ -106,20 +128,21 @@ type sessionRunSpec struct {
 }
 
 // Exec 执行单条远端命令（严格按 gate.WithAuthorized 包裹 pool.WithLease），
-// 过滤 SendEnv、按策略决定 PTY/流模式并向可选 OperationStream 发射完整事件序列与确定性 EOF。
+// 接入 6 级 execution 启动配置继承链、内存期 CommandTexts 黑名单校验、SendEnv 过滤、
+// 按策略决定 PTY/流模式并向可选 OperationStream 发射完整事件序列与确定性 EOF。
 func (s *Service) Exec(ctx context.Context, req ExecRequest) (execution.ExecutionOutcome, error) {
 	defer sessplan.CloseStream(req.OperationStream)
 	if err := s.validateBaseCall(ctx, req.Plan, req.RequestTTY, req.Risk); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_request", err), err
 	}
-	if !req.Command.IsValid() {
-		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CommandPlan"))
+	effCmd, err := sessplan.ResolveEffectiveCommand(req.Command, req.ExecutionOverride, req.NodeExecution, s.cfg.DefaultExecution)
+	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_command", err), err
 	}
-	if err := sessplan.ValidateScriptTTY(req.Command, sessplan.TTYMode(req.RequestTTY)); err != nil {
+	if err := sessplan.ValidateScriptTTY(effCmd, sessplan.TTYMode(req.RequestTTY)); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_script_tty", err), err
 	}
-	return s.executeSession(ctx, sessionRunSpec{plan: req.Plan, command: algebraic.Some(req.Command), action: "exec", nodeID: req.NodeID, term: req.Term, stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY, risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream, summary: req.Command.RedactedSummary()})
+	return s.executeSession(ctx, sessionRunSpec{plan: req.Plan, command: algebraic.Some(effCmd), action: "exec", nodeID: req.NodeID, term: req.Term, stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY, risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream, summary: effCmd.RedactedSummary()})
 }
 
 // Interactive 启动远端交互式 Shell 会话（严格按 gate.WithAuthorized 包裹 pool.WithLease），
@@ -264,16 +287,17 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	}
 	var cmdDigOpt algebraic.Option[security.Digest]
 	var timeoutOpt algebraic.Option[algebraic.Duration]
+	var cmdTexts []string
 	if cmd, hasCmd := spec.command.Get(); hasCmd {
 		dig, dErr := cmd.Digest()
 		if dErr != nil {
 			return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", dErr), dErr
 		}
-		cmdDigOpt, timeoutOpt = algebraic.Some(dig), cmd.Timeout()
+		cmdDigOpt, timeoutOpt, cmdTexts = algebraic.Some(dig), cmd.Timeout(), sessplan.ExtractCommandTexts(cmd)
 	}
 	gateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
 		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary, Risk: spec.risk.OrElse(security.RiskModerate),
-		CmdDigest: cmdDigOpt, Params: map[string]string{"user": targetHop.Username().String()}, Approval: spec.approval, Stream: spec.operationStream,
+		CmdDigest: cmdDigOpt, CommandTexts: cmdTexts, Params: map[string]string{"user": targetHop.Username().String()}, Approval: spec.approval, Stream: spec.operationStream,
 	})
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
@@ -301,7 +325,8 @@ func (s *Service) runLeasedSession(ctx context.Context, spec sessionRunSpec, tar
 			return err
 		}
 		defer func() { _ = sess.Close() }()
-		sendEnv, termName := sessplan.FilterSendEnv(targetHop, s.cfg.Env), sessplan.ResolvePTYTerm(spec.term, s.cfg.Env)
+		sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(targetHop, s.cfg.Env), spec.extraEnv)
+		termName := sessplan.ResolvePTYTerm(spec.term, s.cfg.Env)
 		cmd, hasCmd := spec.command.Get()
 		decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(spec.requestTTY), !hasCmd, hasCmd && cmd.PTY(), s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive())
 		starter := sess.StartShell

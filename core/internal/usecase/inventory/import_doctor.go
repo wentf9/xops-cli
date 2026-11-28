@@ -73,6 +73,7 @@ type (
 	// DoctorRequest 描述只读零泄露资产系统诊断请求。
 	DoctorRequest struct {
 		CheckVaultSecrets, CheckPrivateKeys bool
+		LegacyConfigDetectedPath            string // 可选纯数据只读旧版配置路径覆盖提示（非空时优先于 ServiceConfig 注入值，本包禁触盘）
 		ExtraPending                        []inventory.PendingSecretRef
 		Risk                                algebraic.Option[security.RiskLevel]
 		Approval                            algebraic.Option[gate.ApprovalSubmission]
@@ -278,6 +279,15 @@ func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, 
 }
 func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []inventory.PendingSecretRef) DoctorReport {
 	rep := DoctorReport{Healthy: true, ActivePendingCount: len(pending)}
+	if legacyPath := pickIf(strings.TrimSpace(req.LegacyConfigDetectedPath) != "", strings.TrimSpace(req.LegacyConfigDetectedPath), s.legacyConfigDetectedPath); legacyPath != "" {
+		// 仅消费上层组合根经文件名级只读 Stat 注入的纯数据提示，严禁本用例层自行访问旧版文件。
+		appendDoctorFinding(&rep, DoctorFinding{
+			Severity: DoctorSeverityWarn,
+			Code:     "legacy_config_detected",
+			Subject:  security.SanitizePromptText(legacyPath),
+			Message:  "legacy configuration file detected; run xops-migrate to migrate to v2",
+		})
+	}
 	for _, p := range pending {
 		addFinding(&rep, DoctorSeverityInfo, "active_pending_secret_pin", p.Ref.String(), domi18n.NewMessage(domi18n.KeyUCDoctorPendingSecretPin, domi18n.BoundStr("owner", p.OwnerID)), nil)
 	}

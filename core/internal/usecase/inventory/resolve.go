@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/targetparse"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -37,13 +38,15 @@ type ResolveStagedTargetRequest struct {
 //xops:opaque
 //xops:failclosed
 type ResolvedTarget struct {
-	nodeID         string
-	origin         inventory.NodeOrigin
-	tags           []inventory.Tag
-	defaultProfile algebraic.Option[execution.LaunchProfile]
-	policy         option.EffectivePolicy
-	plan           plan.SealedConnectionPlan
-	valid          bool
+	nodeID               string
+	origin               inventory.NodeOrigin
+	tags                 []inventory.Tag
+	defaultProfile       algebraic.Option[execution.LaunchProfile]
+	privilege            algebraic.Option[inventory.PrivilegePolicy]
+	privilegePasswordRef algebraic.Option[secret.Ref]
+	policy               option.EffectivePolicy
+	plan                 plan.SealedConnectionPlan
+	valid                bool
 }
 
 type (
@@ -61,20 +64,24 @@ type (
 		maxJumpDepth                       int
 	}
 	resolvedHopInputs struct {
-		nodeLabel      string
-		origin         inventory.NodeOrigin
-		tags           []inventory.Tag
-		defaultProfile algebraic.Option[execution.LaunchProfile]
-		defaultPort    uint16
-		t1, t2, t4     option.OptionLayer
-		auth           inventory.AuthMethod
+		nodeLabel            string
+		origin               inventory.NodeOrigin
+		tags                 []inventory.Tag
+		defaultProfile       algebraic.Option[execution.LaunchProfile]
+		privilege            algebraic.Option[inventory.PrivilegePolicy]
+		privilegePasswordRef algebraic.Option[secret.Ref]
+		defaultPort          uint16
+		t1, t2, t4           option.OptionLayer
+		auth                 inventory.AuthMethod
 	}
 	resolvedLeafMeta struct {
-		nodeLabel      string
-		origin         inventory.NodeOrigin
-		tags           []inventory.Tag
-		defaultProfile algebraic.Option[execution.LaunchProfile]
-		policy         option.EffectivePolicy
+		nodeLabel            string
+		origin               inventory.NodeOrigin
+		tags                 []inventory.Tag
+		defaultProfile       algebraic.Option[execution.LaunchProfile]
+		privilege            algebraic.Option[inventory.PrivilegePolicy]
+		privilegePasswordRef algebraic.Option[secret.Ref]
+		policy               option.EffectivePolicy
 	}
 )
 
@@ -90,6 +97,15 @@ func (r ResolvedTarget) Plan() plan.SealedConnectionPlan { return r.plan }
 func (r ResolvedTarget) Tags() []inventory.Tag           { return pickIf(r.IsValid(), slices.Clone(r.tags), nil) }
 func (r ResolvedTarget) DefaultProfile() algebraic.Option[execution.LaunchProfile] {
 	return pickIf(r.IsValid(), r.defaultProfile, algebraic.None[execution.LaunchProfile]())
+}
+func (r ResolvedTarget) EffectiveDefaultProfile() execution.LaunchProfile {
+	return pickIf(r.IsValid(), r.defaultProfile.OrElse(execution.DefaultServerLaunchProfile()), zeroVal[execution.LaunchProfile]())
+}
+func (r ResolvedTarget) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
+	return pickIf(r.IsValid(), r.privilege, algebraic.None[inventory.PrivilegePolicy]())
+}
+func (r ResolvedTarget) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
+	return pickIf(r.IsValid(), r.privilegePasswordRef, algebraic.None[secret.Ref]())
 }
 func (r ResolvedTarget) OriginKind() option.OriginKind {
 	if !r.IsValid() {
@@ -170,7 +186,10 @@ func (s *Service) finishResolve(ctx context.Context, parsed targetparse.ParsedTa
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
-	return ResolvedTarget{nodeID: meta.nodeLabel, origin: meta.origin, tags: slices.Clone(meta.tags), defaultProfile: meta.defaultProfile, policy: meta.policy, plan: sealed, valid: true}, nil
+	return ResolvedTarget{
+		nodeID: meta.nodeLabel, origin: meta.origin, tags: slices.Clone(meta.tags), defaultProfile: meta.defaultProfile,
+		privilege: meta.privilege, privilegePasswordRef: meta.privilegePasswordRef, policy: meta.policy, plan: sealed, valid: true,
+	}, nil
 }
 func overlayStagedEntities(idx *managedGraphIndex, stagedHost algebraic.Option[inventory.Host], stagedIdent algebraic.Option[inventory.Identity], stagedNode inventory.Node) *managedGraphIndex {
 	if idx == nil {
@@ -291,10 +310,13 @@ func (s *Service) resolveHopRecursive(ctx context.Context, st *resolveState, pt 
 	if err = s.expandUpstreamJumps(ctx, st, policy.Proxy(), depth, hopIn.origin.Kind() == option.OriginOpenSSHVirtual); err != nil {
 		return z, err
 	}
-	if err = s.appendResolvedHop(st, hopIn.nodeLabel, policy, hopIn.auth); err != nil {
+	if err = s.appendResolvedHop(st, hopIn.nodeLabel, policy, hopIn.auth, depth > 0); err != nil {
 		return z, err
 	}
-	return resolvedLeafMeta{nodeLabel: hopIn.nodeLabel, origin: hopIn.origin, tags: hopIn.tags, defaultProfile: hopIn.defaultProfile, policy: policy}, nil
+	return resolvedLeafMeta{
+		nodeLabel: hopIn.nodeLabel, origin: hopIn.origin, tags: hopIn.tags, defaultProfile: hopIn.defaultProfile,
+		privilege: hopIn.privilege, privilegePasswordRef: hopIn.privilegePasswordRef, policy: policy,
+	}, nil
 }
 func (s *Service) resolveHopInputs(ctx context.Context, st *resolveState, pt targetparse.ParsedTarget, cliOpts option.OptionLayer, explicitOrigin algebraic.Option[option.OriginKind], explicitAuth inventory.AuthMethod, depth int, preferOpenSSH bool) (resolvedHopInputs, error) {
 	vh, foundVH := st.virtualIndex[pt.OrigHost.String()]
@@ -318,7 +340,7 @@ func (s *Service) resolveHopInputs(ctx context.Context, st *resolveState, pt tar
 		return resolvedHopInputs{}, err
 	}
 	return resolvedHopInputs{
-		nodeLabel: pt.OrigHost.String(), origin: nodeOrigin, defaultPort: netaddr.DefaultSSHPort,
+		nodeLabel: pt.OrigHost.String(), origin: nodeOrigin, defaultProfile: s.defaultExecution, defaultPort: netaddr.DefaultSSHPort,
 		t1: buildHopTier1(pt, cliOpts, st.cliJumpPolicy, st.cliJumpAuthFallback, originKind, depth), t2: option.UnsetOptionLayer(), t4: t4, auth: explicitAuth,
 	}, nil
 }
@@ -357,7 +379,12 @@ func (s *Service) buildManagedHopInputs(ctx context.Context, st *resolveState, p
 	if auth == nil && (depth > 0 || (!cliOpts.IdentityFiles().IsSet() && !cliOpts.IdentityFiles().IsDisabled())) {
 		auth = ident.Auth()
 	}
-	return resolvedHopInputs{nodeLabel: node.ID().String(), origin: origin, tags: node.Tags(), defaultProfile: node.Execution(), defaultPort: host.Endpoint().Port(), t1: t1, t2: t2, t4: t4, auth: auth}, true, nil
+	defProf := pickIf(node.Execution().IsSome(), node.Execution(), s.defaultExecution)
+	return resolvedHopInputs{
+		nodeLabel: node.ID().String(), origin: origin, tags: node.Tags(), defaultProfile: defProf,
+		privilege: node.Privilege(), privilegePasswordRef: node.PrivilegePasswordRef(),
+		defaultPort: host.Endpoint().Port(), t1: t1, t2: t2, t4: t4, auth: auth,
+	}, true, nil
 }
 func buildHopTier1(pt targetparse.ParsedTarget, cliOpts, cliJumpPolicy, cliJumpAuthFallback option.OptionLayer, originKind option.OriginKind, depth int) option.OptionLayer {
 	if depth == 0 {
@@ -433,7 +460,7 @@ func buildPrefixJumpLayer(prefix []option.HopTarget) (option.OptionLayer, error)
 	}
 	return option.UnsetOptionLayer().WithProxyRoute(r), nil
 }
-func (s *Service) appendResolvedHop(st *resolveState, nodeLabel string, policy option.EffectivePolicy, explicitAuth inventory.AuthMethod) error {
+func (s *Service) appendResolvedHop(st *resolveState, nodeLabel string, policy option.EffectivePolicy, explicitAuth inventory.AuthMethod, isIntermediate bool) error {
 	if len(st.hops) >= maxPlanHops {
 		return domi18n.WrapS(ErrProxyJumpDepthExceeded, inventory.ErrProxyJumpDepthExceeded, domi18n.KeyUCInvPlanHopsLimit, domi18n.Int("count", len(st.hops)+1), domi18n.Int("limit", maxPlanHops))
 	}
@@ -445,7 +472,8 @@ func (s *Service) appendResolvedHop(st *resolveState, nodeLabel string, policy o
 	if err != nil {
 		return err
 	}
-	hopSpec, err := plan.NewHopSpecFromAuth(uint32(len(st.hops)), nodeLabel, user, auth, policy)
+	buildHop := pickIf(isIntermediate, plan.NewIntermediateHopSpecFromAuth, plan.NewHopSpecFromAuth)
+	hopSpec, err := buildHop(uint32(len(st.hops)), nodeLabel, user, auth, policy)
 	if err == nil {
 		st.hops = append(st.hops, hopSpec)
 	}

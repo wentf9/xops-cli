@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -23,22 +24,24 @@ import (
 // ServiceConfig 定义资产与目标解析用例服务 Service 的显式出站依赖配置；
 // Phase 3 扩展依赖均可选，以 100% 兼容 Phase 2.5 最小只读 ResolveTarget 装配。
 type ServiceConfig struct {
-	OpenSSH          ports.OpenSSHConfigSource
-	Env              ports.EnvPort
-	GlobalOptions    option.OptionLayer
-	MaxJumpDepth     int
-	Store            ports.InventoryStore
-	Gate             gate.Authorizer
-	Vault            ports.SecretVault
-	VaultControl     ports.VaultControlPort
-	KeySigner        ports.KeySignerPort
-	Interaction      ports.InteractionPort
-	Credential       *credential.Service
-	Clock            ports.Clock
-	Entropy          ports.Entropy
-	Importers        []ports.FormatImporter
-	KnownStores      []string
-	DefaultEnrollTTL algebraic.Duration
+	OpenSSH                  ports.OpenSSHConfigSource
+	Env                      ports.EnvPort
+	GlobalOptions            option.OptionLayer
+	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选全局默认执行启动配置（6 级执行继承链 Global 层）
+	LegacyConfigDetectedPath string                                    // 可选由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，本包禁触旧文件）
+	MaxJumpDepth             int
+	Store                    ports.InventoryStore
+	Gate                     gate.Authorizer
+	Vault                    ports.SecretVault
+	VaultControl             ports.VaultControlPort
+	KeySigner                ports.KeySignerPort
+	Interaction              ports.InteractionPort
+	Credential               *credential.Service
+	Clock                    ports.Clock
+	Entropy                  ports.Entropy
+	Importers                []ports.FormatImporter
+	KnownStores              []string
+	DefaultEnrollTTL         algebraic.Duration
 }
 
 // Service 是 XOps v2 全量资产管理、目标解析与首连登记用例服务；
@@ -47,31 +50,36 @@ type ServiceConfig struct {
 //xops:opaque
 //xops:failclosed
 type Service struct {
-	openSSH          ports.OpenSSHConfigSource
-	env              ports.EnvPort
-	globalOptions    option.OptionLayer
-	maxJumpDepth     int
-	store            ports.InventoryStore
-	gate             gate.Authorizer
-	vault            ports.SecretVault
-	vaultControl     ports.VaultControlPort
-	keySigner        ports.KeySignerPort
-	interaction      ports.InteractionPort
-	credSvc          *credential.Service
-	clock            ports.Clock
-	entropy          ports.Entropy
-	importers        map[string]ports.FormatImporter
-	knownStores      []string
-	defaultEnrollTTL algebraic.Duration
-	pendingMu        sync.Mutex
-	activePins       map[security.OperationID][]inventory.PendingSecretRef
-	valid            bool
+	openSSH                  ports.OpenSSHConfigSource
+	env                      ports.EnvPort
+	globalOptions            option.OptionLayer
+	defaultExecution         algebraic.Option[execution.LaunchProfile]
+	legacyConfigDetectedPath string
+	maxJumpDepth             int
+	store                    ports.InventoryStore
+	gate                     gate.Authorizer
+	vault                    ports.SecretVault
+	vaultControl             ports.VaultControlPort
+	keySigner                ports.KeySignerPort
+	interaction              ports.InteractionPort
+	credSvc                  *credential.Service
+	clock                    ports.Clock
+	entropy                  ports.Entropy
+	importers                map[string]ports.FormatImporter
+	knownStores              []string
+	defaultEnrollTTL         algebraic.Duration
+	pendingMu                sync.Mutex
+	activePins               map[security.OperationID][]inventory.PendingSecretRef
+	valid                    bool
 }
 
 // NewService 校验配置项并构造资产与目标解析 Service；仅提供 Phase 2.5 最小配置时完全兼容。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if err := cfg.GlobalOptions.Validate(); err != nil {
 		return nil, domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GlobalOptions"))
+	}
+	if prof, ok := cfg.DefaultExecution.Get(); ok && !prof.IsValid() {
+		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultExecution"))
 	}
 	maxDepth := pickIf(cfg.MaxJumpDepth == 0, defaultMaxJumpDepth, cfg.MaxJumpDepth)
 	if maxDepth < 0 || maxDepth > maxAllowedJumpDepth {
@@ -90,6 +98,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	svc := &Service{
 		openSSH: cfg.OpenSSH, env: cfg.Env, globalOptions: cfg.GlobalOptions.Compose(option.UnsetOptionLayer()),
+		defaultExecution: cfg.DefaultExecution, legacyConfigDetectedPath: strings.TrimSpace(cfg.LegacyConfigDetectedPath),
 		maxJumpDepth: maxDepth, store: cfg.Store, gate: cfg.Gate, vault: cfg.Vault, vaultControl: cfg.VaultControl,
 		keySigner: cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores,
@@ -105,6 +114,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		}
 	}
 	return svc, nil
+}
+
+// DefaultExecution 返回服务装配的全局默认执行启动配置（6 级执行继承链 Global 层）；未初始化时返回 None。
+func (s *Service) DefaultExecution() algebraic.Option[execution.LaunchProfile] {
+	if s == nil || !s.valid {
+		return algebraic.None[execution.LaunchProfile]()
+	}
+	return s.defaultExecution
 }
 
 // ActivePendingSecretRefs 返回当前全部活跃或 Uncertain 首连暂存租约钉住的凭据引用快照（实现 credential.PendingSecretRefProvider）。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -148,6 +149,23 @@ func listAssets[T any](ctx context.Context, s *Service, req QueryRequest, extrac
 }
 func (s *Service) GetHost(ctx context.Context, id inventory.HostID, req QueryRequest) (inventory.Host, ports.Revision, error) {
 	return getAssetByID(ctx, s, req, "host", id, id.IsValid(), inventory.Graph.Hosts, func(h inventory.Host) bool { return h.ID().Equal(id) })
+}
+
+// LookupHost 经 CapInspect 鉴权按主机 ID 或 Host.Aliases 唯一索引查询主机资产（ADR-018 Host 命名空间）。
+func (s *Service) LookupHost(ctx context.Context, idOrAlias string, req QueryRequest) (inventory.Host, ports.Revision, error) {
+	key := strings.TrimSpace(idOrAlias)
+	if key == "" {
+		closeIfNonNil(req.OperationStream)
+		return zeroVal[inventory.Host](), zeroVal[ports.Revision](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "host"))
+	}
+	snap, err := s.GetSnapshot(ctx, req)
+	if err != nil {
+		return zeroVal[inventory.Host](), zeroVal[ports.Revision](), err
+	}
+	if h, ok := snap.Graph().LookupHost(key); ok {
+		return h, snap.Revision(), nil
+	}
+	return zeroVal[inventory.Host](), zeroVal[ports.Revision](), domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "host "+key)
 }
 func (s *Service) GetIdentity(ctx context.Context, id inventory.IdentityID, req QueryRequest) (inventory.Identity, ports.Revision, error) {
 	return getAssetByID(ctx, s, req, "identity", id, id.IsValid(), inventory.Graph.Identities, func(i inventory.Identity) bool { return i.ID().Equal(id) })
