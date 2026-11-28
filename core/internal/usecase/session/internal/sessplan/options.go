@@ -28,7 +28,7 @@ const (
 	DefaultPTYReadBytes          = 64 << 10 // 单次 ReadPTY 默认最大读取 64 KiB
 )
 
-// TTYMode 为内部规划函数使用的无状态伪终端策略枚举值，与 session.RequestTTYMode 数值一一对应。
+// TTYMode 为内部规划函数使用的无状态伪终端策略枚举值，由父包 session.RequestTTYMode 单源派生。
 type TTYMode uint8
 
 const (
@@ -37,6 +37,9 @@ const (
 	TTYYes
 	TTYNo
 	TTYForce
+
+	TTYMinValid = TTYAuto
+	TTYMaxValid = TTYForce
 )
 
 // ParseTTYMode 严格解析 RequestTTY 文本（auto/yes/no/force）。
@@ -56,11 +59,17 @@ func ParseTTYMode(raw string) (TTYMode, error) {
 
 // TTYModeString 返回 TTYMode 的规范英文表示。
 func TTYModeString(m TTYMode) string {
-	names := [...]string{"unset", "auto", "yes", "no", "force"}
+	names := [TTYMaxValid + 1]string{
+		TTYUnset: "unset",
+		TTYAuto:  "auto",
+		TTYYes:   "yes",
+		TTYNo:    "no",
+		TTYForce: "force",
+	}
 	if int(m) < len(names) {
 		return names[m]
 	}
-	return "unset"
+	return names[TTYUnset]
 }
 
 // TTYDecision 表示会话是否需要申请远端 PTY 以及是否接管本机原始终端中继的纯计算结果。

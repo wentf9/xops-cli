@@ -21,7 +21,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -30,14 +29,6 @@ type TargetMeta struct {
 	NodeID inventory.NodeID
 	Plan   plan.SealedConnectionPlan
 	Tags   []inventory.Tag
-}
-
-// PlaybookPathInventory 记录 Playbook 在目标节点集上的词法远端路径并集与按节点映射的待探测路径。
-type PlaybookPathInventory struct {
-	LexicalPaths []string
-	NodePaths    map[inventory.NodeID][]pathalg.RemotePath
-	HasProbePath bool
-	HasFileWrite bool
 }
 
 // MergeStringMaps 合并基础变量表与覆盖变量表，返回新映射（双空返回 nil）。
@@ -210,86 +201,6 @@ func FilterSendEnv(targetHop plan.HopSpec, env ports.EnvPort) map[string]string 
 	return nil
 }
 
-// CollectPlaybookRemotePaths 收集 Playbook 各步骤匹配目标节点的远端写目标与工作目录集合。
-func CollectPlaybookRemotePaths(pb playbook.Playbook, targets []TargetMeta) (PlaybookPathInventory, error) {
-	lexSet := make(map[string]struct{})
-	nodeSets := make(map[inventory.NodeID]map[string]pathalg.RemotePath, len(targets))
-	hasWrite := false
-	for _, st := range pb.StepSlice() {
-		stepPaths, stepWrites, err := ExtractActionRemotePaths(st.Action())
-		if err != nil {
-			return PlaybookPathInventory{}, err
-		}
-		hasWrite = hasWrite || stepWrites
-		recordStepNodePaths(st, stepPaths, targets, lexSet, nodeSets)
-	}
-	nodePaths, hasProbe := sortNodeRemotePaths(nodeSets)
-	return PlaybookPathInventory{
-		LexicalPaths: slices.Sorted(maps.Keys(lexSet)), NodePaths: nodePaths,
-		HasProbePath: hasProbe, HasFileWrite: hasWrite,
-	}, nil
-}
-
-func recordStepNodePaths(st playbook.Step, stepPaths []pathalg.RemotePath, targets []TargetMeta, lexSet map[string]struct{}, nodeSets map[inventory.NodeID]map[string]pathalg.RemotePath) {
-	if len(stepPaths) == 0 {
-		return
-	}
-	for _, target := range targets {
-		if !st.MatchesTags(target.Tags) {
-			continue
-		}
-		m := nodeSets[target.NodeID]
-		if m == nil {
-			m = make(map[string]pathalg.RemotePath, len(stepPaths))
-			nodeSets[target.NodeID] = m
-		}
-		for _, p := range stepPaths {
-			lexSet[p.String()], m[p.String()] = struct{}{}, p
-		}
-	}
-}
-
-func sortNodeRemotePaths(nodeSets map[inventory.NodeID]map[string]pathalg.RemotePath) (map[inventory.NodeID][]pathalg.RemotePath, bool) {
-	nodePaths := make(map[inventory.NodeID][]pathalg.RemotePath, len(nodeSets))
-	hasProbe := false
-	for id, m := range nodeSets {
-		keys := slices.Sorted(maps.Keys(m))
-		list := make([]pathalg.RemotePath, 0, len(keys))
-		for _, k := range keys {
-			list = append(list, m[k])
-		}
-		hasProbe = hasProbe || len(list) > 0
-		nodePaths[id] = list
-	}
-	return nodePaths, hasProbe
-}
-
-// ExtractActionRemotePaths 穷尽提取封闭 StepAction 涉及的全部远端路径及是否包含文件写操作。
-func ExtractActionRemotePaths(act playbook.StepAction) ([]pathalg.RemotePath, bool, error) {
-	switch v := act.(type) {
-	case *playbook.StepShell:
-		if wd, ok := v.WorkDir().Get(); ok && wd.IsValid() {
-			return []pathalg.RemotePath{wd}, false, nil
-		}
-		return nil, false, nil
-	case *playbook.StepScript:
-		if wd, ok := v.WorkDir().Get(); ok && wd.IsValid() {
-			return []pathalg.RemotePath{wd}, false, nil
-		}
-		return nil, false, nil
-	case *playbook.StepCopy:
-		return []pathalg.RemotePath{v.Dest()}, true, nil
-	case *playbook.StepTemplate:
-		return []pathalg.RemotePath{v.Dest()}, true, nil
-	case *playbook.StepEnsure:
-		p1, w1, e1 := ExtractActionRemotePaths(v.Check())
-		p2, w2, e2 := ExtractActionRemotePaths(v.Action())
-		return append(p1, p2...), w1 || w2, FirstErr(e1, e2)
-	default:
-		return nil, false, ErrUnsupportedAction
-	}
-}
-
 // StepMatchesAnyTarget 判断步骤标签过滤是否至少命中目标集合中的一个节点。
 func StepMatchesAnyTarget(st playbook.Step, targets []TargetMeta) bool {
 	return slices.ContainsFunc(targets, func(t TargetMeta) bool { return st.MatchesTags(t.Tags) })
@@ -342,91 +253,4 @@ func ResolveStepFilePerm(modeOpt algebraic.Option[playbook.FileMode]) (fs.FileMo
 		return 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonPermInvalid, domi18n.Str("perm", "0"+strconv.FormatUint(uint64(m.Bits()), 8)))
 	}
 	return p, nil
-}
-
-// FindFirstUnknownPlaybookOutcome 查找步骤记录序列中首个 OutcomeKindUnknown 的结果。
-func FindFirstUnknownPlaybookOutcome(records []playbook.StepExecutionRecord) execution.ExecutionOutcome {
-	for _, rec := range records {
-		if out, ok := rec.Outcome().Get(); ok && out != nil && out.Kind() == execution.OutcomeKindUnknown {
-			return out
-		}
-	}
-	return nil
-}
-
-// ClassifyPlaybookRunError 按 OutcomeUnknown > GateHalted > runErr > 折叠报表状态的严格偏序归类 Playbook 终态错误。
-func ClassifyPlaybookRunError(status playbook.NodeStatus, aborted bool, firstUnknown execution.ExecutionOutcome, runErr error, halted bool) error {
-	if firstUnknown != nil {
-		cause := ErrUncertainOutcome
-		if halted {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, gate.ErrGateHalted)
-		} else if runErr != nil && !errors.Is(runErr, ErrUncertainOutcome) {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, runErr)
-		}
-		if wrapped, err := gate.WrapOutcomeError(firstUnknown, cause); err == nil {
-			return wrapped
-		}
-		return cause
-	}
-	if halted && !errors.Is(runErr, gate.ErrGateHalted) {
-		return PickIf[error](runErr != nil, domi18n.WrapSentinel(gate.ErrGateHalted, runErr), gate.ErrGateHalted)
-	}
-	if runErr != nil {
-		return runErr
-	}
-	switch status {
-	case playbook.NodeStatusSucceeded, playbook.NodeStatusChanged:
-		return nil
-	case playbook.NodeStatusAborted:
-		return ErrPlaybookAborted
-	case playbook.NodeStatusOutcomeUnknown:
-		return ErrUncertainOutcome
-	default:
-		return PickIf[error](aborted, domi18n.WrapSentinel(ErrPlaybookAborted, ErrPlaybookFailed), ErrPlaybookFailed)
-	}
-}
-
-// PlaybookCompletedFields 计算 Playbook 聚合终态事件所需的 (outcome, succeeded, code, msg) 四元组。
-func PlaybookCompletedFields(valid bool, status playbook.NodeStatus, firstUnknown execution.ExecutionOutcome, gateErr error, panicked bool) (execution.ExecutionOutcome, bool, string, string) {
-	if panicked {
-		return nil, false, "operation_panicked", "playbook panicked"
-	}
-	if firstUnknown != nil {
-		return firstUnknown, false, "outcome_unknown", "playbook contains unknown step outcome"
-	}
-	if gateErr != nil {
-		return nil, false, PickIf(errors.Is(gateErr, gate.ErrGateHalted), "gate_halted", "playbook_failed"), gateErr.Error()
-	}
-	ok := valid && (status == playbook.NodeStatusSucceeded || status == playbook.NodeStatusChanged)
-	return nil, ok, "", "completed"
-}
-
-// SummarizeNodePlaybookTerminal 汇总单节点全部步骤记录以发射节点级 OperationCompletedEvent。
-func SummarizeNodePlaybookTerminal(records []playbook.StepExecutionRecord) (execution.ExecutionOutcome, bool, string, string) {
-	for _, rec := range records {
-		if rec.IsOutcomeUnknown() {
-			out, _ := rec.Outcome().Get()
-			return out, false, "outcome_unknown", rec.Message()
-		}
-	}
-	for _, rec := range records {
-		if rec.Status() == playbook.StepStatusFailed || rec.Status() == playbook.StepStatusAborted {
-			return nil, false, "playbook_node_failed", rec.Message()
-		}
-	}
-	return nil, true, "", "completed"
-}
-
-// AbortReasonForContext 生成被中止步骤的规范英文原因文本。
-func AbortReasonForContext(halted, aborted bool, ctxErr error) string {
-	switch {
-	case halted:
-		return "aborted: gate halted"
-	case aborted:
-		return "aborted: playbook on_error=abort triggered"
-	case ctxErr != nil:
-		return "aborted: " + ctxErr.Error()
-	default:
-		return "aborted"
-	}
 }

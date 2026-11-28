@@ -17,9 +17,9 @@ import (
 type DecisionKind uint8
 
 const (
-	DecisionKindDeny         DecisionKind = iota // 零值失败关闭判定类别（最严，吸收 NeedApproval 与 Allow）
-	DecisionKindNeedApproval                     // 需用户显式审批挑战（次严，吸收 Allow）
-	DecisionKindAllow                            // 策略显式允许执行（最宽，限制支配并半格单位元）
+	DecisionKindDeny         DecisionKind = DecisionKind(secutil.DecisionDenyCode)         // 零值失败关闭判定类别（最严，吸收 NeedApproval 与 Allow）
+	DecisionKindNeedApproval DecisionKind = DecisionKind(secutil.DecisionNeedApprovalCode) // 需用户显式审批挑战（次严，吸收 Allow）
+	DecisionKindAllow        DecisionKind = DecisionKind(secutil.DecisionAllowCode)        // 策略显式允许执行（最宽，限制支配并半格单位元）
 )
 
 // ParseDecisionKind 严格解析规范小写决策类别（"deny"、"need_approval"、"allow"）。
@@ -53,7 +53,7 @@ func (k DecisionKind) ToVerdict() Verdict {
 
 // String 返回规范小写文本；非法值返回 "deny(invalid)"。
 func (k DecisionKind) String() string {
-	return secutil.EnumName(uint8(k), "deny(invalid)", "deny", "need_approval", "allow")
+	return secutil.DecisionKindName(uint8(k))
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对非法越界值失败关闭。

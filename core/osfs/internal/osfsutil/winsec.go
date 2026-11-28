@@ -26,10 +26,17 @@ const (
 	winMutatingMask uint32 = WinAccessWriteData | WinAccessAppendData | WinAccessWriteEA | WinAccessDeleteChild |
 		WinAccessWriteAttrs | WinAccessDelete | WinAccessWriteDAC | WinAccessWriteOwner | WinAccessGenericAll | WinAccessGenericWrite
 	winPipeUnsafeMask uint32 = WinAccessCreatePipeInstance | WinAccessWriteDAC | WinAccessWriteOwner | WinAccessGenericAll | WinAccessGenericWrite
+)
 
-	ACLModeOwnerOnly       uint8 = 1
-	ACLModeWriteRestricted uint8 = 2
-	ACLModePipeServerSafe  uint8 = 3
+// WindowsACLMode 底层连续编码与有效边界常量，由父包 osfs.WindowsACLMode 单源派生。
+const (
+	ACLModeInvalid uint8 = iota
+	ACLModeOwnerOnly
+	ACLModeWriteRestricted
+	ACLModePipeServerSafe
+
+	ACLModeMinValid = ACLModeOwnerOnly
+	ACLModeMaxValid = ACLModePipeServerSafe
 )
 
 // IsSafeWin32ObjectAttrs 校验 Windows 对象属性非设备、符合期望目录/文件类型及重解析点策略。
@@ -39,7 +46,7 @@ func IsSafeWin32ObjectAttrs(attrs uint32, expectDir, allowReparse bool) bool {
 
 // IsValidWindowsACLHeader 校验 Windows 对象 ACL 评估前置头条件（模式、属主、DACL 存在性与对象属性）。
 func IsValidWindowsACLHeader(mode uint8, attrs uint32, expectDir, allowReparse, ownerTrusted, hasDACL bool) bool {
-	return (mode == ACLModeOwnerOnly || mode == ACLModeWriteRestricted || mode == ACLModePipeServerSafe) &&
+	return mode >= ACLModeMinValid && mode <= ACLModeMaxValid &&
 		ownerTrusted && hasDACL && IsSafeWin32ObjectAttrs(attrs, expectDir, allowReparse)
 }
 

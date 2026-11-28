@@ -151,11 +151,9 @@ const (
 func ParseImportActionKind(raw string) (ImportActionKind, error) {
 	return invgraph.ParseEnumByName(raw, ImportActionAdd, ImportActionConflict, ImportActionInvalid, ImportActionKind.String, ErrInvalidImportBundle)
 }
-func (k ImportActionKind) IsValid() bool { return k >= ImportActionAdd && k <= ImportActionConflict }
-func (k ImportActionKind) IsZero() bool  { return k == ImportActionInvalid }
-func (k ImportActionKind) String() string {
-	return invgraph.EnumName(uint8(k), "invalid", "invalid", "add", "unchanged", "conflict")
-}
+func (k ImportActionKind) IsValid() bool  { return k >= ImportActionAdd && k <= ImportActionConflict }
+func (k ImportActionKind) IsZero() bool   { return k == ImportActionInvalid }
+func (k ImportActionKind) String() string { return invgraph.ImportActionName(uint8(k)) }
 func (k ImportActionKind) AppendText(b []byte) ([]byte, error) {
 	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidImportBundle)
 }

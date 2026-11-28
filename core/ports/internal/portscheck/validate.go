@@ -213,23 +213,6 @@ func ValidateShellProbeFields(dialect execution.LaunchDialect, interp execution.
 	return profile, banner, nil
 }
 
-// 审计阶段、结果与转发方向的稳定枚举编码，供边界校验复用。
-const (
-	AuditPhaseDeniedCode     uint8 = 1
-	AuditPhaseAuthorizedCode uint8 = 2
-	AuditPhaseFinalizedCode  uint8 = 3
-
-	AuditOutcomePendingCode   uint8 = 1
-	AuditOutcomeDeniedCode    uint8 = 2
-	AuditOutcomeSucceededCode uint8 = 3
-	AuditOutcomeUnknownCode   uint8 = 8
-
-	ForwardDirDynamicCode uint8 = 3
-	ForwardDirTUNCode     uint8 = 4
-	ForwardEndInvalidCode uint8 = 0
-	ForwardEndTCPCode     uint8 = 1
-)
-
 // IsValidAuditEntryFields 统一校验审计条目的核心标识、时间戳、阶段/结果/决策配对、可选耗时与错误码。
 func IsValidAuditEntryFields(
 	procValid bool,
@@ -246,7 +229,7 @@ func IsValidAuditEntryFields(
 	dur, hasDur := durOpt.Get()
 	phaseOutcomeOK := (phase == AuditPhaseAuthorizedCode && outcome == AuditOutcomePendingCode) ||
 		(phase == AuditPhaseDeniedCode && outcome == AuditOutcomeDeniedCode) ||
-		(phase == AuditPhaseFinalizedCode && outcome >= AuditOutcomeSucceededCode && outcome <= AuditOutcomeUnknownCode)
+		(phase == AuditPhaseFinalizedCode && outcome >= AuditOutcomeFirstFinalCode && outcome <= AuditOutcomeLastFinalCode)
 	phaseDecisionOK := decision.IsValid() &&
 		((phase == AuditPhaseDeniedCode && decision != security.DecisionKindAllow) ||
 			((phase == AuditPhaseAuthorizedCode || phase == AuditPhaseFinalizedCode) && decision != security.DecisionKindDeny))
@@ -319,7 +302,7 @@ func ValidateSignatureFields(format string, blob []byte, baseErr error) ([]byte,
 
 // ValidateSSHFPFields 校验 RFC 4255/6594 SSHFP 算法、摘要类型与长度并克隆摘要字节。
 func ValidateSSHFPFields(algo, fpType uint8, digest []byte, baseErr error) ([]byte, error) {
-	wantLen := PickIf(fpType == 1, SSHFPSHA1Bytes, PickIf(fpType == 2, SSHFPSHA256Bytes, 0))
+	wantLen := PickIf(fpType == SSHFPTypeSHA1Code, SSHFPSHA1Bytes, PickIf(fpType == SSHFPTypeSHA256Code, SSHFPSHA256Bytes, 0))
 	if algo == 0 || wantLen == 0 || len(digest) != wantLen {
 		return nil, FieldErr(baseErr, "sshfp_record")
 	}

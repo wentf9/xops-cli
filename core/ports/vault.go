@@ -31,10 +31,10 @@ type SecretVault interface {
 type VaultState uint8
 
 const (
-	VaultStateInvalid       VaultState = iota // 无效状态（零值失败关闭）
-	VaultStateUninitialized                   // 尚未初始化凭据库
-	VaultStateLocked                          // 已初始化但处于锁定状态
-	VaultStateUnlocked                        // 已解锁并可供读写
+	VaultStateInvalid       VaultState = VaultState(pc.VaultStateInvalidCode)       // 无效状态（零值失败关闭）
+	VaultStateUninitialized VaultState = VaultState(pc.VaultStateUninitializedCode) // 尚未初始化凭据库
+	VaultStateLocked        VaultState = VaultState(pc.VaultStateLockedCode)        // 已初始化但处于锁定状态
+	VaultStateUnlocked      VaultState = VaultState(pc.VaultStateUnlockedCode)      // 已解锁并可供读写
 )
 
 // VaultStatusSpec 是构造不可变 VaultStatus 的显式入参规格。
@@ -194,11 +194,11 @@ type SSHFPLookupPort interface {
 type HostTrustStatus uint8
 
 const (
-	HostTrustStatusInvalid HostTrustStatus = iota // 无效状态（零值失败关闭）
-	HostTrustTrusted                              // 与信任库匹配
-	HostTrustUnknown                              // 尚无端点信任记录
-	HostTrustMismatch                             // 与既有记录冲突（疑似 MITM）
-	HostTrustRevoked                              // 已被显式吊销（@revoked）
+	HostTrustStatusInvalid HostTrustStatus = HostTrustStatus(pc.HostTrustInvalidCode)  // 无效状态（零值失败关闭）
+	HostTrustTrusted       HostTrustStatus = HostTrustStatus(pc.HostTrustTrustedCode)  // 与信任库匹配
+	HostTrustUnknown       HostTrustStatus = HostTrustStatus(pc.HostTrustUnknownCode)  // 尚无端点信任记录
+	HostTrustMismatch      HostTrustStatus = HostTrustStatus(pc.HostTrustMismatchCode) // 与既有记录冲突（疑似 MITM）
+	HostTrustRevoked       HostTrustStatus = HostTrustStatus(pc.HostTrustRevokedCode)  // 已被显式吊销（@revoked）
 )
 
 // HostTrustRequestSpec 是构造不可变 HostTrustRequest 的显式入参规格。

@@ -21,11 +21,11 @@ const defaultSocketProbeTimeout = 2 * time.Second
 type SocketProbeStatus uint8
 
 const (
-	SocketProbeUnknown   SocketProbeStatus = iota // 探测未完成或异常（零值失败关闭）
-	SocketProbeMissing                            // 目标路径不存在
-	SocketProbeNotSocket                          // 存在但非本地 AF_UNIX 套接字
-	SocketProbeLive                               // 存在且活跃监听进程响应连接
-	SocketProbeStale                              // 确认为套接字且连接被明确拒绝（可安全清理）
+	SocketProbeUnknown   SocketProbeStatus = SocketProbeStatus(osfsutil.SocketProbeUnknownCode)   // 探测未完成或异常（零值失败关闭）
+	SocketProbeMissing   SocketProbeStatus = SocketProbeStatus(osfsutil.SocketProbeMissingCode)   // 目标路径不存在
+	SocketProbeNotSocket SocketProbeStatus = SocketProbeStatus(osfsutil.SocketProbeNotSocketCode) // 存在但非本地 AF_UNIX 套接字
+	SocketProbeLive      SocketProbeStatus = SocketProbeStatus(osfsutil.SocketProbeLiveCode)      // 存在且活跃监听进程响应连接
+	SocketProbeStale     SocketProbeStatus = SocketProbeStatus(osfsutil.SocketProbeStaleCode)     // 确认为套接字且连接被明确拒绝（可安全清理）
 )
 
 // String 返回 SocketProbeStatus 的可读名称。
@@ -224,11 +224,11 @@ func prepareSocketSlotLocked(ctx context.Context, path ControlSocketPath, replac
 	if err != nil || status == SocketProbeMissing {
 		return err
 	}
-	if err := osfsutil.CheckPrepareSocketStatus(path.NativePath(), uint8(status), uint8(SocketProbeNotSocket), replaceStale, ErrNotSocket, ErrSlotOccupied); err != nil {
+	if err := osfsutil.CheckPrepareSocketStatus(path.NativePath(), uint8(status), replaceStale, ErrNotSocket, ErrSlotOccupied); err != nil {
 		return err
 	}
 	probed, pErr := ProbeStaleUnixSocket(ctx, path)
-	if err := osfsutil.CheckStaleProbeOutcome(path.NativePath(), uint8(probed), uint8(SocketProbeStale), pErr, ErrSlotOccupied); err != nil {
+	if err := osfsutil.CheckStaleProbeOutcome(path.NativePath(), uint8(probed), pErr, ErrSlotOccupied); err != nil {
 		return err
 	}
 	return unlinkSameSocket(path.NativePath(), origID)

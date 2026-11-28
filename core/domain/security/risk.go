@@ -15,10 +15,10 @@ import (
 type RiskLevel uint8
 
 const (
-	RiskUnknown   RiskLevel = iota // 零值未设置/未知风险（全格吸收态，严禁视作低风险）
-	RiskSafe                       // 只读无副作用低风险（操作风险并半格单位底元）
-	RiskModerate                   // 可恢复写操作或受保护路径读取（中等风险）
-	RiskDangerous                  // 破坏性写、任意命令执行、盘符根或高危隧道（最高有效风险）
+	RiskUnknown   RiskLevel = RiskLevel(secutil.RiskUnknownCode)   // 零值未设置/未知风险（全格吸收态，严禁视作低风险）
+	RiskSafe      RiskLevel = RiskLevel(secutil.RiskSafeCode)      // 只读无副作用低风险（操作风险并半格单位底元）
+	RiskModerate  RiskLevel = RiskLevel(secutil.RiskModerateCode)  // 可恢复写操作或受保护路径读取（中等风险）
+	RiskDangerous RiskLevel = RiskLevel(secutil.RiskDangerousCode) // 破坏性写、任意命令执行、盘符根或高危隧道（最高有效风险）
 )
 
 // ParseRiskLevel 严格解析规范小写风险等级文本（"safe"、"moderate"、"dangerous"）。
@@ -63,7 +63,7 @@ func (r RiskLevel) StrictestThreshold(other RiskLevel) RiskLevel {
 
 // String 返回规范小写文本（"safe"、"moderate"、"dangerous" 或 "unknown"）。
 func (r RiskLevel) String() string {
-	return secutil.EnumName(uint8(r), "unknown", "unknown", "safe", "moderate", "dangerous")
+	return secutil.RiskLevelName(uint8(r))
 }
 
 // AppendText 实现 encoding.TextAppender（值接收者）；对 RiskUnknown 及越界值失败关闭。

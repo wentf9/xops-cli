@@ -228,7 +228,7 @@ type issuedPermit struct {
 	startedAt time.Time
 	handleSeq uint64
 	revoked   *atomic.Bool
-	recorder  *policyeval.OutcomeRecorder
+	recorder  *outcomeRecorder
 	opStream  *events.OperationStream
 	valid     bool
 }

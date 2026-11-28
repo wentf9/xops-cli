@@ -326,12 +326,15 @@ func AtomicReplaceWithSidecarLock(ctx context.Context, root ports.RootHandle, de
 	})
 }
 
-// WriteChunkSyncClose 执行定长分片写入、Sync 刷盘与关闭，并优先返回写入故障或合并的刷盘/关闭错误。
-func WriteChunkSyncClose(f interface {
+// SyncCloseWriteSeeker 抽象支持定位写入、刷盘与关闭的分片写入文件流。
+type SyncCloseWriteSeeker interface {
 	io.WriteSeeker
 	Sync() error
 	Close() error
-}, offset int64, r io.Reader, length int64) (int64, error) {
+}
+
+// WriteChunkSyncClose 执行定长分片写入、Sync 刷盘与关闭，并优先返回写入故障或合并的刷盘/关闭错误。
+func WriteChunkSyncClose(f SyncCloseWriteSeeker, offset int64, r io.Reader, length int64) (int64, error) {
 	written, err := CopyChunkAt(f, offset, r, length)
 	syncErr, closeErr := f.Sync(), f.Close()
 	if err != nil {

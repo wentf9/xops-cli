@@ -1,7 +1,8 @@
-// Package engineutil 提供 core/engine 的无状态错误分组映射、枚举文本归一化、配置/端口默认装配、
-// 主机密钥信任观测器与连接池/用例服务接线辅助函数。
+// Package engineutil 提供 core/engine 使用的 100% 无状态纯辅助函数：
+// 涵盖公开哨兵错误与分组映射、枚举文本编解码、配置字段归一化与事件流辅助。
 //
-// 本包属 LayerCoreEngine 无环内部子包，生产代码严禁导入 core/ports/tck 与 core/internal/sim。
+// 本包属 LayerCoreEngine 无环内部叶包（0 sshnet/*、0 sync、0 net、0 状态），
+// 构造期协议端口与服务装配归属 core/engine/internal/assembly，生产代码严禁导入 tck 与 sim。
 package engineutil
 
 import (

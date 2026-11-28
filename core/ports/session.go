@@ -21,9 +21,9 @@ const TUNUnitAny uint32 = pc.TUNUnitAny
 type TUNMode uint8
 
 const (
-	TUNModeInvalid      TUNMode = iota // 无效模式（零值失败关闭）
-	TUNModePointToPoint                // L3 点对点 IP 隧道（tun）
-	TUNModeEthernet                    // L2 以太网帧隧道（tap）
+	TUNModeInvalid      TUNMode = TUNMode(pc.TUNModeInvalidCode)      // 无效模式（零值失败关闭）
+	TUNModePointToPoint TUNMode = TUNMode(pc.TUNModePointToPointCode) // L3 点对点 IP 隧道（tun）
+	TUNModeEthernet     TUNMode = TUNMode(pc.TUNModeEthernetCode)     // L2 以太网帧隧道（tap）
 )
 
 // TUNSpec 描述 OpenSSH tun@openssh.com 通道规格（模式与本地/远端单元号）；零值恒无效。
@@ -83,10 +83,10 @@ type ForwarderPort interface {
 type PrivilegeMethod uint8
 
 const (
-	PrivilegeMethodInvalid PrivilegeMethod = iota // 无效提权方式（零值失败关闭）
-	PrivilegeMethodSudo                           // POSIX sudo 提权
-	PrivilegeMethodSu                             // POSIX su 提权
-	PrivilegeMethodDoas                           // OpenBSD/Linux doas 提权
+	PrivilegeMethodInvalid PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodInvalidCode) // 无效提权方式（零值失败关闭）
+	PrivilegeMethodSudo    PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodSudoCode)    // POSIX sudo 提权
+	PrivilegeMethodSu      PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodSuCode)      // POSIX su 提权
+	PrivilegeMethodDoas    PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodDoasCode)    // OpenBSD/Linux doas 提权
 )
 
 // PrivilegeRequestSpec 是构造不可变 PrivilegeRequest 的显式入参规格（严禁携带 SecretBox）。

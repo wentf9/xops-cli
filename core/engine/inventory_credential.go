@@ -5,9 +5,7 @@ import (
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
@@ -153,50 +151,6 @@ func (e *Engine) ApplyImport(ctx context.Context, req ImportRequest) (ImportResu
 }
 func toImportSourceReq(req ImportRequest) ucinv.ImportSourceRequest {
 	return ucinv.ImportSourceRequest{Format: req.Format, SourceName: req.SourceName, Reader: req.Reader, Bundle: req.Bundle, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream}
-}
-
-// WithPendingEnrollment 在同步借用闭包内驱动首连「先验证后入库」暂存租约（RFC §3.6.3 #5），退出后自动清理独占暂存凭据。
-//
-//xops:syncclosure
-//xops:borrowed
-func (e *Engine) WithPendingEnrollment(ctx context.Context, req PendingEnrollmentRequest, fn func(ctx context.Context, lease *PendingEnrollmentLease) error) (PendingEnrollmentResult, error) {
-	defer closeStreamIfNonNil(req.OperationStream)
-	if fn == nil {
-		return zeroVal[PendingEnrollmentResult](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonNilCallback)
-	}
-	return runOp(e, ctx, func(c context.Context) (PendingEnrollmentResult, error) {
-		return e.inventory.WithPendingEnrollment(c, req, func(lCtx context.Context, lease *PendingEnrollmentLease) error { return fn(lCtx, lease) })
-	})
-}
-
-// ResolvePendingEnrollmentTarget 基于活跃首连暂存租约的未落盘资产快照编译多跳连接计划（零写盘）。
-func (e *Engine) ResolvePendingEnrollmentTarget(ctx context.Context,
-	//xops:borrowed
-	lease *PendingEnrollmentLease,
-	cliOpts option.OptionLayer,
-) (ResolvedTarget, error) {
-	return runOp(e, ctx, func(c context.Context) (ResolvedTarget, error) {
-		return e.inventory.ResolvePendingEnrollmentTarget(c, lease, cliOpts)
-	})
-}
-
-// ProbePendingEnrollmentTarget 经 gate.WithAuthorized[CapInspect] 包裹 pool.WithLease 对未落盘暂存目标执行真实建连握手，
-// 并返回经 HostTrustPort 观测器核验的真实服务端主机密钥指纹（INV-F2 零伪造闭环）。
-func (e *Engine) ProbePendingEnrollmentTarget(ctx context.Context,
-	//xops:borrowed
-	lease *PendingEnrollmentLease,
-	req ProbePendingEnrollmentRequest,
-) (inventory.KeyFingerprint, error) {
-	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (inventory.KeyFingerprint, error) {
-		return e.probePendingEnrollment(c, lease, req)
-	})
-}
-func (e *Engine) probePendingEnrollment(ctx context.Context,
-	//xops:borrowed
-	lease *PendingEnrollmentLease,
-	req ProbePendingEnrollmentRequest,
-) (inventory.KeyFingerprint, error) {
-	return engineutil.ProbePendingEnrollment(ctx, e.gate, e.pool, e.inventory, e.hostTrustObs, lease, req.CLIOptions, req.Risk, req.Approval, req.OperationStream)
 }
 
 // EnrollEncryptedPrivateKeyIdentity / FromBytes / WithSecret 驱动加密私钥身份的原子 VaultSagaFSM 登记。

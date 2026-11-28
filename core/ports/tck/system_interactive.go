@@ -1,5 +1,8 @@
 package tck
 
+// 本文件承载交互式终端（TerminalPort / TerminalFixture）与操作员交互（InteractionPort / InteractionFixture）
+// 出站端口的 TCK 契约测试套件。
+
 import (
 	"bytes"
 	"context"

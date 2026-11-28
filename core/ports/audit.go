@@ -65,10 +65,10 @@ func (id *ProcessInstanceID) UnmarshalText(t []byte) error {
 type AuditPhase uint8
 
 const (
-	AuditPhaseInvalid    AuditPhase = iota // 无效阶段（零值失败关闭）
-	AuditPhaseDenied                       // 准入或审批阶段直接拒绝
-	AuditPhaseAuthorized                   // 能力证明签发前置落盘记录
-	AuditPhaseFinalized                    // 操作终态闭合记录
+	AuditPhaseInvalid    AuditPhase = AuditPhase(pc.AuditPhaseInvalidCode)    // 无效阶段（零值失败关闭）
+	AuditPhaseDenied     AuditPhase = AuditPhase(pc.AuditPhaseDeniedCode)     // 准入或审批阶段直接拒绝
+	AuditPhaseAuthorized AuditPhase = AuditPhase(pc.AuditPhaseAuthorizedCode) // 能力证明签发前置落盘记录
+	AuditPhaseFinalized  AuditPhase = AuditPhase(pc.AuditPhaseFinalizedCode)  // 操作终态闭合记录
 )
 
 // AuditOutcome 标识审计记录对应的结果语义；零值 AuditOutcomeInvalid 失败关闭。
@@ -78,15 +78,15 @@ const (
 type AuditOutcome uint8
 
 const (
-	AuditOutcomeInvalid        AuditOutcome = iota // 无效结果（零值失败关闭）
-	AuditOutcomePending                            // 已授权待执行闭合（仅配对 Authorized）
-	AuditOutcomeDenied                             // 策略或审批拒绝（仅配对 Denied）
-	AuditOutcomeSucceeded                          // 终态：执行成功
-	AuditOutcomeFailed                             // 终态：执行失败
-	AuditOutcomeCanceled                           // 终态：上下文取消或中断
-	AuditOutcomeEscalated                          // 终态：二阶段规范化作用域升级并撤销放行
-	AuditOutcomeAbortedByCrash                     // 终态：崩溃恢复对账补写
-	AuditOutcomeUnknown                            // 终态：副作用结果未知（严禁降级为 Failed）
+	AuditOutcomeInvalid        AuditOutcome = AuditOutcome(pc.AuditOutcomeInvalidCode)        // 无效结果（零值失败关闭）
+	AuditOutcomePending        AuditOutcome = AuditOutcome(pc.AuditOutcomePendingCode)        // 已授权待执行闭合（仅配对 Authorized）
+	AuditOutcomeDenied         AuditOutcome = AuditOutcome(pc.AuditOutcomeDeniedCode)         // 策略或审批拒绝（仅配对 Denied）
+	AuditOutcomeSucceeded      AuditOutcome = AuditOutcome(pc.AuditOutcomeSucceededCode)      // 终态：执行成功
+	AuditOutcomeFailed         AuditOutcome = AuditOutcome(pc.AuditOutcomeFailedCode)         // 终态：执行失败
+	AuditOutcomeCanceled       AuditOutcome = AuditOutcome(pc.AuditOutcomeCanceledCode)       // 终态：上下文取消或中断
+	AuditOutcomeEscalated      AuditOutcome = AuditOutcome(pc.AuditOutcomeEscalatedCode)      // 终态：二阶段规范化作用域升级并撤销放行
+	AuditOutcomeAbortedByCrash AuditOutcome = AuditOutcome(pc.AuditOutcomeAbortedByCrashCode) // 终态：崩溃恢复对账补写
+	AuditOutcomeUnknown        AuditOutcome = AuditOutcome(pc.AuditOutcomeUnknownCode)        // 终态：副作用结果未知（严禁降级为 Failed）
 )
 
 // AuditEntrySpec 是构造不可变 AuditEntry 的显式入参规格（严禁 SecretBox 或裸 time.Duration）。

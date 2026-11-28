@@ -42,11 +42,11 @@ var (
 type RequestTTYMode uint8
 
 const (
-	RequestTTYUnset RequestTTYMode = iota // 未显式设置（零值）
-	RequestTTYAuto                        // 自动：交互 Shell 且本机为 TTY 时分配 PTY
-	RequestTTYYes                         // 本机为 TTY 时分配 PTY（对应 -t）
-	RequestTTYNo                          // 禁止分配 PTY（对应 -T）
-	RequestTTYForce                       // 强制分配远端 PTY，即使本机非 TTY（对应 -tt）
+	RequestTTYUnset RequestTTYMode = RequestTTYMode(sessplan.TTYUnset) // 未显式设置（零值）
+	RequestTTYAuto  RequestTTYMode = RequestTTYMode(sessplan.TTYAuto)  // 自动：交互 Shell 且本机为 TTY 时分配 PTY
+	RequestTTYYes   RequestTTYMode = RequestTTYMode(sessplan.TTYYes)   // 本机为 TTY 时分配 PTY（对应 -t）
+	RequestTTYNo    RequestTTYMode = RequestTTYMode(sessplan.TTYNo)    // 禁止分配 PTY（对应 -T）
+	RequestTTYForce RequestTTYMode = RequestTTYMode(sessplan.TTYForce) // 强制分配远端 PTY，即使本机非 TTY（对应 -tt）
 )
 
 // ParseRequestTTYMode 严格解析 RequestTTY 文本（auto/yes/no/force）。

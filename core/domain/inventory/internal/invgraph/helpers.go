@@ -112,12 +112,11 @@ func ParseTargetKeyRaw(raw string, baseErr error) (uint8, string, error) {
 	if !ok {
 		return NSInvalid, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "target_key"), domi18n.BoundStr("value", raw))
 	}
-	nsName := func(k uint8) string { return EnumName(k, "invalid", "invalid", "managed", "openssh") }
-	ns, err := ParseEnumByName(nsRaw, NSManaged, NSOpenSSH, NSInvalid, nsName, baseErr)
+	ns, err := ParseEnumByName(nsRaw, NSMinValid, NSMaxValid, NSInvalid, NamespaceName, baseErr)
 	if err != nil {
 		return NSInvalid, "", err
 	}
-	t, err := ValidateTargetKeyParts(ns, nsName(ns), name, baseErr)
+	t, err := ValidateTargetKeyParts(ns, NamespaceName(ns), name, baseErr)
 	if err != nil {
 		return NSInvalid, "", err
 	}

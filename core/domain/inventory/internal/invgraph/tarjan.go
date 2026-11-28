@@ -8,12 +8,28 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// 跨命名空间代理图顶点命名空间编码，与 inventory.NamespaceKind 严格一一对应。
+// 跨命名空间代理图顶点命名空间编码与有效边界，由父包 inventory.NamespaceKind 单源派生。
 const (
 	NSInvalid uint8 = iota
 	NSManaged
 	NSOpenSSH
+
+	NSMinValid = NSManaged
+	NSMaxValid = NSOpenSSH
 )
+
+// NamespaceName 返回命名空间底层编码对应的规范小写文本；越界值回退 "invalid"。
+func NamespaceName(ns uint8) string {
+	names := [NSMaxValid + 1]string{
+		NSInvalid: "invalid",
+		NSManaged: "managed",
+		NSOpenSSH: "openssh",
+	}
+	if int(ns) < len(names) {
+		return names[ns]
+	}
+	return names[NSInvalid]
+}
 
 // VertexKey 表示跨命名空间纯图算子中的强类型顶点键（命名空间编码 + 规范名称）。
 type VertexKey struct {
@@ -28,14 +44,10 @@ func (k VertexKey) Compare(o VertexKey) int {
 
 // String 返回规范文本 "<namespace>:<name>"。
 func (k VertexKey) String() string {
-	switch k.NS {
-	case NSManaged:
-		return "managed:" + k.Name
-	case NSOpenSSH:
-		return "openssh:" + k.Name
-	default:
+	if k.NS < NSMinValid || k.NS > NSMaxValid {
 		return ""
 	}
+	return NamespaceName(k.NS) + ":" + k.Name
 }
 
 // GraphErrors 注入父包哨兵错误，确保纯图算子返回与父包完全一致的错误链与 errors.Is 语义。

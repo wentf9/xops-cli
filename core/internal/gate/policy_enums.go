@@ -11,16 +11,16 @@ type PolicyProfileKind uint8
 
 const (
 	// PolicyProfileInvalid 为零值无效配置档（失败关闭默认态）。
-	PolicyProfileInvalid PolicyProfileKind = iota
+	PolicyProfileInvalid PolicyProfileKind = PolicyProfileKind(policyeval.ProfileInvalid)
 	// PolicyProfileDirectOperator 表示 CLI / Playbook 直接人工操作员模式：
 	// 仍执行完整审计闭环与显式 Deny 拦截，不因风险阈值对人工直接操作重复弹窗。
-	PolicyProfileDirectOperator
+	PolicyProfileDirectOperator PolicyProfileKind = PolicyProfileKind(policyeval.ProfileDirectOperator)
 	// PolicyProfileStrictOperator 表示 CLI 严格护栏模式（--policy=strict）：
 	// 执行完整风险阈值、NodeOverrides、受保护路径与审批挑战，终态审计失败向调用方报错但不永久锁死短命 CLI。
-	PolicyProfileStrictOperator
+	PolicyProfileStrictOperator PolicyProfileKind = PolicyProfileKind(policyeval.ProfileStrictOperator)
 	// PolicyProfileStrictAgent 表示 MCP / AI Agent 严格熔断模式（ADR-008）：
 	// 执行全量护栏与审批校验，任何 AuditPostWriteError 或终态审计写失败均立即不可逆进入 Halted 熔断态。
-	PolicyProfileStrictAgent
+	PolicyProfileStrictAgent PolicyProfileKind = PolicyProfileKind(policyeval.ProfileStrictAgent)
 )
 
 // ParsePolicyProfileKind 严格解析规范小写策略配置档文本（"direct_operator"、"strict"、"strict_operator"、"strict_agent"）。
@@ -62,9 +62,9 @@ type NoElicitFallback uint8
 
 const (
 	// NoElicitFallbackDeny 为零值失败关闭策略：无法交互确认时直接拒绝并记录审计。
-	NoElicitFallbackDeny NoElicitFallback = iota
+	NoElicitFallbackDeny NoElicitFallback = NoElicitFallback(policyeval.FallbackDeny)
 	// NoElicitFallbackChallenge 表示两步挑战模式：签发绑定 ApprovalEnvelope 供外部客户端展示并二次提交核验。
-	NoElicitFallbackChallenge
+	NoElicitFallbackChallenge NoElicitFallback = NoElicitFallback(policyeval.FallbackChallenge)
 )
 
 // ParseNoElicitFallback 严格解析不可交互回退策略（"deny"、"challenge"），拒绝任何放行别名。

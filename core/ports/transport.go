@@ -44,11 +44,11 @@ func (p PTYRequest) Equal(o PTYRequest) bool {
 type ForwardDirection uint8
 
 const (
-	ForwardDirectionInvalid ForwardDirection = iota // 无效转发方向（零值失败关闭）
-	ForwardLocal                                    // 本地监听 -> 远端目标转发（-L，支持 TCP 与 StreamLocal 双向/混合）
-	ForwardRemote                                   // 远端监听 -> 本地目标转发（-R，支持 TCP 与 StreamLocal 双向/混合）
-	ForwardDynamic                                  // 本地动态 SOCKS5 转发（-D）
-	ForwardTUN                                      // L2/L3 隧道设备转发（-w）
+	ForwardDirectionInvalid ForwardDirection = ForwardDirection(pc.ForwardDirInvalidCode) // 无效转发方向（零值失败关闭）
+	ForwardLocal            ForwardDirection = ForwardDirection(pc.ForwardDirLocalCode)   // 本地监听 -> 远端目标转发（-L，支持 TCP 与 StreamLocal 双向/混合）
+	ForwardRemote           ForwardDirection = ForwardDirection(pc.ForwardDirRemoteCode)  // 远端监听 -> 本地目标转发（-R，支持 TCP 与 StreamLocal 双向/混合）
+	ForwardDynamic          ForwardDirection = ForwardDirection(pc.ForwardDirDynamicCode) // 本地动态 SOCKS5 转发（-D）
+	ForwardTUN              ForwardDirection = ForwardDirection(pc.ForwardDirTUNCode)     // L2/L3 隧道设备转发（-w）
 )
 
 // ForwardEndpointKind 标识隧道转发监听端或目标端的端点协议类别（TCP / Unix Domain Socket）；零值失败关闭。
@@ -58,9 +58,9 @@ const (
 type ForwardEndpointKind uint8
 
 const (
-	ForwardEndpointInvalid ForwardEndpointKind = iota // 无效端点类别（零值失败关闭）
-	ForwardEndpointTCP                                // TCP host:port 端点
-	ForwardEndpointUnix                               // Unix Domain Socket (StreamLocal) 端点
+	ForwardEndpointInvalid ForwardEndpointKind = ForwardEndpointKind(pc.ForwardEndInvalidCode) // 无效端点类别（零值失败关闭）
+	ForwardEndpointTCP     ForwardEndpointKind = ForwardEndpointKind(pc.ForwardEndTCPCode)     // TCP host:port 端点
+	ForwardEndpointUnix    ForwardEndpointKind = ForwardEndpointKind(pc.ForwardEndUnixCode)    // Unix Domain Socket (StreamLocal) 端点
 )
 
 // ForwardSpec 描述单条 SSH 隧道转发规则（显式区分方向、监听/目标端点类型与强类型 TUNSpec）；零值恒无效。
@@ -176,13 +176,13 @@ type DialerPort interface {
 type MuxControlAction uint8
 
 const (
-	MuxActionInvalid MuxControlAction = iota // 无效控制动作（零值失败关闭）
-	MuxActionCheck                           // 探测存活并查询 PID
-	MuxActionForward                         // 开启端口转发
-	MuxActionCancel                          // 取消端口转发
-	MuxActionExit                            // 优雅退出
-	MuxActionStop                            // 立即停止
-	MuxActionProxy                           // 代理透传模式
+	MuxActionInvalid MuxControlAction = MuxControlAction(pc.MuxActionInvalidCode) // 无效控制动作（零值失败关闭）
+	MuxActionCheck   MuxControlAction = MuxControlAction(pc.MuxActionCheckCode)   // 探测存活并查询 PID
+	MuxActionForward MuxControlAction = MuxControlAction(pc.MuxActionForwardCode) // 开启端口转发
+	MuxActionCancel  MuxControlAction = MuxControlAction(pc.MuxActionCancelCode)  // 取消端口转发
+	MuxActionExit    MuxControlAction = MuxControlAction(pc.MuxActionExitCode)    // 优雅退出
+	MuxActionStop    MuxControlAction = MuxControlAction(pc.MuxActionStopCode)    // 立即停止
+	MuxActionProxy   MuxControlAction = MuxControlAction(pc.MuxActionProxyCode)   // 代理透传模式
 )
 
 // MuxControlRequest 描述面向 MuxSocketPort.Control 的多路复用控制面请求；零值恒无效。

@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -34,7 +35,7 @@ func DefaultGuardrailConfig() GuardrailConfig {
 
 // DialContextFunc 与 RemoteFSFunc 定义底层网络拨号与外置自定义/仿真传输的远端文件系统工厂签名。
 // 注意：RemoteFSFunc 仅接收协议无关的 ports.TransportConn（不可访问未导出 *ssh.Client），专用于自定义或仿真 Dialer 覆写；
-// 真实 sshnet/sftp 已在 engineutil.BuildDialerPort 中直接经 dial.Config.OpenRemoteFS 注入 sftp.Open。
+// 真实 sshnet/sftp 已在 assembly.BuildDialerPort 中直接经 dial.Config.OpenRemoteFS 注入 sftp.Open。
 type (
 	DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 	RemoteFSFunc    func(ctx context.Context, conn ports.TransportConn) (ports.RemoteFSPort, error)
@@ -124,8 +125,8 @@ func validateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolic
 	return prof, pol, nil
 }
 
-func toPortsWireInput(cfg Config, activity *muxActivityHub) engineutil.PortsWireInput {
-	return engineutil.PortsWireInput{
+func toPortsWireInput(cfg Config, activity *muxActivityHub) assembly.PortsWireInput {
+	return assembly.PortsWireInput{
 		Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS,
 		HostTrust: cfg.HostTrust, KnownHostsDir: cfg.KnownHostsDir, HomeDir: cfg.HomeDir,
 		KnownHostsFileName: cfg.KnownHostsFileName, KnownHostsMaxBytes: cfg.KnownHostsMaxBytes,
@@ -133,7 +134,7 @@ func toPortsWireInput(cfg Config, activity *muxActivityHub) engineutil.PortsWire
 		Interaction: cfg.Interaction, Vault: cfg.Vault, KeySigner: cfg.KeySigner, Agent: cfg.Agent,
 		PrivilegeEscalation: cfg.PrivilegeEscalation, ShellProbe: cfg.ShellProbe, Forwarder: cfg.Forwarder,
 		TUNDevice: cfg.TUNDevice, MuxSocket: cfg.MuxSocket, Dialer: cfg.Dialer,
-		RemoteFS: engineutil.RemoteFSFunc(cfg.RemoteFS), DialContext: engineutil.DialContextFunc(cfg.DialContext),
+		RemoteFS: assembly.RemoteFSFunc(cfg.RemoteFS), DialContext: assembly.DialContextFunc(cfg.DialContext),
 		ClientVersion: cfg.ClientVersion, ForwardAllowGatewayPorts: cfg.ForwardAllowGatewayPorts,
 		ForwardReplaceStaleUnix: cfg.ForwardReplaceStaleUnix, OnMuxSocketActivity: activity.notify,
 	}
@@ -147,8 +148,8 @@ func toPoolConfigInput(cfg Config, d ports.DialerPort, bus *events.SystemBus) en
 	}
 }
 
-func toServicesWireInput(cfg Config, e *Engine, rp engineutil.ResolvedPorts) engineutil.ServicesWireInput {
-	return engineutil.ServicesWireInput{
+func toServicesWireInput(cfg Config, e *Engine, rp assembly.ResolvedPorts) assembly.ServicesWireInput {
+	return assembly.ServicesWireInput{
 		Gate: e.gate, Pool: e.pool, Bus: e.bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
 		OpenSSH: cfg.OpenSSH, Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,

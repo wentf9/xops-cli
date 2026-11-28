@@ -6,29 +6,96 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// 与父包 security 对齐的枚举编码常量，供无状态规则折叠与作用域升级对比使用。
+// RiskLevel 底层连续编码与有效边界常量，由父包 security.RiskLevel 单源派生。
 const (
-	RiskUnknownCode   uint8 = 0
-	RiskSafeCode      uint8 = 1
-	RiskDangerousCode uint8 = 3
+	RiskUnknownCode uint8 = iota
+	RiskSafeCode
+	RiskModerateCode
+	RiskDangerousCode
 
-	DecisionDenyCode         uint8 = 0
-	DecisionNeedApprovalCode uint8 = 1
-	DecisionAllowCode        uint8 = 2
-
-	EscalationInvalidInputCode        uint8 = 1
-	EscalationCapabilityDriftCode     uint8 = 2
-	EscalationTargetNodeDriftCode     uint8 = 3
-	EscalationEndpointDriftCode       uint8 = 4
-	EscalationVerdictTightenedCode    uint8 = 5
-	EscalationRiskIncreasedCode       uint8 = 6
-	EscalationDecisionTightenedCode   uint8 = 7
-	EscalationDecisionRiskIncrCode    uint8 = 8
-	EscalationProtectedTransitionCode uint8 = 9
-	EscalationProtectedRedirectCode   uint8 = 10
-	EscalationRecursiveExpandedCode   uint8 = 11
-	EscalationPathPresenceDriftCode   uint8 = 12
+	RiskMinValidCode = RiskSafeCode
+	RiskMaxValidCode = RiskDangerousCode
 )
+
+// DecisionKind 底层连续编码与有效边界常量，由父包 security.DecisionKind 单源派生。
+const (
+	DecisionDenyCode uint8 = iota
+	DecisionNeedApprovalCode
+	DecisionAllowCode
+
+	DecisionMinValidCode = DecisionDenyCode
+	DecisionMaxValidCode = DecisionAllowCode
+)
+
+// EscalationReason 底层连续编码与有效边界常量，由父包 security.EscalationReason 单源派生。
+const (
+	EscalationUnknownCode uint8 = iota
+	EscalationInvalidInputCode
+	EscalationCapabilityDriftCode
+	EscalationTargetNodeDriftCode
+	EscalationEndpointDriftCode
+	EscalationVerdictTightenedCode
+	EscalationRiskIncreasedCode
+	EscalationDecisionTightenedCode
+	EscalationDecisionRiskIncrCode
+	EscalationProtectedTransitionCode
+	EscalationProtectedRedirectCode
+	EscalationRecursiveExpandedCode
+	EscalationPathPresenceDriftCode
+
+	EscalationMinValidCode = EscalationInvalidInputCode
+	EscalationMaxValidCode = EscalationPathPresenceDriftCode
+)
+
+// RiskLevelName 返回 RiskLevel 底层编码对应的规范小写文本；越界值回退 "unknown"。
+func RiskLevelName(code uint8) string {
+	names := [RiskMaxValidCode + 1]string{
+		RiskUnknownCode:   "unknown",
+		RiskSafeCode:      "safe",
+		RiskModerateCode:  "moderate",
+		RiskDangerousCode: "dangerous",
+	}
+	if int(code) < len(names) {
+		return names[code]
+	}
+	return names[RiskUnknownCode]
+}
+
+// DecisionKindName 返回 DecisionKind 底层编码对应的规范小写文本；越界值回退 "deny(invalid)"。
+func DecisionKindName(code uint8) string {
+	names := [DecisionMaxValidCode + 1]string{
+		DecisionDenyCode:         "deny",
+		DecisionNeedApprovalCode: "need_approval",
+		DecisionAllowCode:        "allow",
+	}
+	if int(code) < len(names) {
+		return names[code]
+	}
+	return "deny(invalid)"
+}
+
+// EscalationReasonName 返回 EscalationReason 底层编码对应的规范小写文本；越界值回退 "unknown"。
+func EscalationReasonName(code uint8) string {
+	names := [EscalationMaxValidCode + 1]string{
+		EscalationUnknownCode:             "unknown",
+		EscalationInvalidInputCode:        "invalid_input",
+		EscalationCapabilityDriftCode:     "capability_drift",
+		EscalationTargetNodeDriftCode:     "target_node_drift",
+		EscalationEndpointDriftCode:       "endpoint_drift",
+		EscalationVerdictTightenedCode:    "verdict_tightened",
+		EscalationRiskIncreasedCode:       "risk_increased",
+		EscalationDecisionTightenedCode:   "decision_tightened",
+		EscalationDecisionRiskIncrCode:    "decision_risk_increased",
+		EscalationProtectedTransitionCode: "protected_transition",
+		EscalationProtectedRedirectCode:   "protected_redirect",
+		EscalationRecursiveExpandedCode:   "recursive_expanded",
+		EscalationPathPresenceDriftCode:   "path_presence_drift",
+	}
+	if int(code) < len(names) {
+		return names[code]
+	}
+	return names[EscalationUnknownCode]
+}
 
 // OverrideRuleEntry 表示供无状态规则匹配折叠使用的不可变规则投影。
 type OverrideRuleEntry struct {
@@ -42,7 +109,7 @@ func MatchOverrideRules(rules []OverrideRuleEntry, nodeID string, overrideErr, g
 	if !IsValidNodeID(nodeID) {
 		return false, RiskUnknownCode, DecisionDenyCode, domi18n.EF(overrideErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "node_id"), domi18n.BoundStr("value", nodeID))
 	}
-	threshold, floor = RiskDangerousCode, DecisionAllowCode
+	threshold, floor = RiskMaxValidCode, DecisionMaxValidCode
 	for _, rule := range rules {
 		matched, matchErr := MatchGlob(rule.Pattern, nodeID, globErr)
 		if matchErr != nil {
@@ -58,14 +125,14 @@ func MatchOverrideRules(rules []OverrideRuleEntry, nodeID string, overrideErr, g
 }
 
 func strictestThresholdCode(a, b uint8) uint8 {
-	if a >= RiskSafeCode && a <= RiskDangerousCode && b >= RiskSafeCode && b <= RiskDangerousCode {
+	if a >= RiskMinValidCode && a <= RiskMaxValidCode && b >= RiskMinValidCode && b <= RiskMaxValidCode {
 		return min(a, b)
 	}
 	return RiskUnknownCode
 }
 
 func joinDecisionKindCode(a, b uint8) uint8 {
-	if a <= DecisionAllowCode && b <= DecisionAllowCode {
+	if a <= DecisionMaxValidCode && b <= DecisionMaxValidCode {
 		return min(a, b)
 	}
 	return DecisionDenyCode
@@ -73,7 +140,7 @@ func joinDecisionKindCode(a, b uint8) uint8 {
 
 // ResolveThresholdForNode 计算单节点在规则集上的有效审批阈值编码；空 nodeID 走全局 baseThreshold。
 func ResolveThresholdForNode(rules []OverrideRuleEntry, baseThreshold uint8, nodeID string, overrideErr, riskErr, globErr error) (uint8, error) {
-	if baseThreshold < RiskSafeCode || baseThreshold > RiskDangerousCode {
+	if baseThreshold < RiskMinValidCode || baseThreshold > RiskMaxValidCode {
 		return RiskUnknownCode, riskErr
 	}
 	if nodeID == "" {
@@ -171,7 +238,7 @@ func ValidateEscalationWire(escalated bool, rawReasons []uint8, rawAdded []strin
 	}
 	reasons := make([]uint8, 0, len(rawReasons))
 	for _, r := range rawReasons {
-		if r < EscalationInvalidInputCode || r > EscalationPathPresenceDriftCode || slices.Contains(reasons, r) {
+		if r < EscalationMinValidCode || r > EscalationMaxValidCode || slices.Contains(reasons, r) {
 			return nil, nil, domi18n.EF(baseErr, domi18n.KeySecurityEscalationReasons)
 		}
 		reasons = append(reasons, r)

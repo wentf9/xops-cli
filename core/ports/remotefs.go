@@ -18,11 +18,11 @@ import (
 type RemoteFileType uint8
 
 const (
-	RemoteFileTypeInvalid RemoteFileType = iota // 无效类型（零值失败关闭）
-	RemoteFileRegular                           // 常规文件
-	RemoteFileDir                               // 目录
-	RemoteFileSymlink                           // 符号链接
-	RemoteFileOther                             // 非常规特殊对象（下载路径一律拒绝）
+	RemoteFileTypeInvalid RemoteFileType = RemoteFileType(pc.RemoteFileInvalidCode) // 无效类型（零值失败关闭）
+	RemoteFileRegular     RemoteFileType = RemoteFileType(pc.RemoteFileRegularCode) // 常规文件
+	RemoteFileDir         RemoteFileType = RemoteFileType(pc.RemoteFileDirCode)     // 目录
+	RemoteFileSymlink     RemoteFileType = RemoteFileType(pc.RemoteFileSymlinkCode) // 符号链接
+	RemoteFileOther       RemoteFileType = RemoteFileType(pc.RemoteFileOtherCode)   // 非常规特殊对象（下载路径一律拒绝）
 )
 
 // RemoteFileAnchor 表示 SFTP 写路径纵深防御所需的 SSH_FXP_FSTAT 类型与可选 (dev, ino) 锚点（ADR-016）。

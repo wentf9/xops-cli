@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -108,7 +109,7 @@ func (g *Gate) registerIssuedPermit(
 		decision:  decision,
 		startedAt: startedAt,
 		revoked:   revoked,
-		recorder:  &policyeval.OutcomeRecorder{},
+		recorder:  &outcomeRecorder{},
 		opStream:  req.opStream,
 		valid:     true,
 	}
@@ -174,7 +175,7 @@ func (g *Gate) buildFinalizedAuditEntry(permit issuedPermit, runErr error) (port
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	effOutcome := policyeval.SelectEffectiveOutcome(permit.recorder.Load(), extractErrorOutcome(runErr))
+	effOutcome := policyeval.SelectEffectiveOutcome(permit.recorder.load(), extractErrorOutcome(runErr))
 	auditOutcome, errCode, reason := policyeval.ClassifyFinalAuditOutcome(effOutcome, runErr, gateAbortSentinels())
 	return ports.NewAuditEntry(ports.AuditEntrySpec{
 		ProcessID:   g.procID,
@@ -277,4 +278,35 @@ func extractErrorOutcome(err error) execution.ExecutionOutcome {
 		return carrier.ExecutionOutcome()
 	}
 	return nil
+}
+
+// outcomeRecorder 维护单次授权调用期内由回调显式上报的执行结果（并发安全、只增不降：OutcomeUnknown 不可逆）。
+type outcomeRecorder struct {
+	mu      sync.Mutex
+	outcome execution.ExecutionOutcome
+}
+
+// record 记录合法执行结果；一旦已记录 OutcomeUnknown 则不可被后续结果降级覆盖（INV-C6 / ADR-016）。
+func (r *outcomeRecorder) record(out execution.ExecutionOutcome) error {
+	if r == nil || out == nil || !out.IsValid() {
+		return ErrInvalidOutcome
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.outcome != nil && r.outcome.Kind() == execution.OutcomeKindUnknown {
+		return nil
+	}
+	r.outcome = out
+	return nil
+}
+
+// load 读取已记录的执行结果快照。
+func (r *outcomeRecorder) load() execution.ExecutionOutcome {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	out := r.outcome
+	r.mu.Unlock()
+	return out
 }

@@ -43,85 +43,107 @@ func decReq[T, W any](d *T, c jDec, err error, field string, ok func(W) bool, fn
 }
 
 // 全部 11 个失败关闭端口枚举的 Parse / IsValid / IsZero / String 与 TextCodec 统一实现。
-func ParseLockMode(s string) (LockMode, error)                 { return epErr[LockMode](s, ErrInvalidLockMode) }
-func (m LockMode) IsValid() bool                               { return pc.EnumValid(uint8(m), pc.NmLockMode) }
-func (m LockMode) IsZero() bool                                { return m == LockModeInvalid }
-func (m LockMode) String() string                              { return pc.EnumString(uint8(m), pc.NmLockMode) }
-func (m LockMode) AppendText(b []byte) ([]byte, error)         { return eaErr(b, m, ErrInvalidLockMode) }
-func (m LockMode) MarshalText() ([]byte, error)                { return m.AppendText(nil) }
-func (m *LockMode) UnmarshalText(t []byte) error               { return euErr(m, t, ErrInvalidLockMode) }
-func ParseHostTrustStatus(s string) (HostTrustStatus, error)   { return ep[HostTrustStatus](s) }
-func (s HostTrustStatus) IsValid() bool                        { return pc.EnumValid(uint8(s), pc.NmHostTrust) }
+func ParseLockMode(s string) (LockMode, error) { return epErr[LockMode](s, ErrInvalidLockMode) }
+func (m LockMode) IsValid() bool {
+	return pc.InEnumRange(uint8(m), pc.LockModeMinValidCode, pc.LockModeMaxValidCode)
+}
+func (m LockMode) IsZero() bool                              { return m == LockModeInvalid }
+func (m LockMode) String() string                            { return pc.LockModeName(uint8(m)) }
+func (m LockMode) AppendText(b []byte) ([]byte, error)       { return eaErr(b, m, ErrInvalidLockMode) }
+func (m LockMode) MarshalText() ([]byte, error)              { return m.AppendText(nil) }
+func (m *LockMode) UnmarshalText(t []byte) error             { return euErr(m, t, ErrInvalidLockMode) }
+func ParseHostTrustStatus(s string) (HostTrustStatus, error) { return ep[HostTrustStatus](s) }
+func (s HostTrustStatus) IsValid() bool {
+	return pc.InEnumRange(uint8(s), pc.HostTrustMinValidCode, pc.HostTrustMaxValidCode)
+}
 func (s HostTrustStatus) IsZero() bool                         { return s == HostTrustStatusInvalid }
-func (s HostTrustStatus) String() string                       { return pc.EnumString(uint8(s), pc.NmHostTrust) }
+func (s HostTrustStatus) String() string                       { return pc.HostTrustStatusName(uint8(s)) }
 func (s HostTrustStatus) AppendText(b []byte) ([]byte, error)  { return ea(b, s) }
 func (s HostTrustStatus) MarshalText() ([]byte, error)         { return s.AppendText(nil) }
 func (s *HostTrustStatus) UnmarshalText(t []byte) error        { return eu(s, t) }
 func ParseForwardDirection(s string) (ForwardDirection, error) { return ep[ForwardDirection](s) }
-func (d ForwardDirection) IsValid() bool                       { return pc.EnumValid(uint8(d), pc.NmFwdDir) }
+func (d ForwardDirection) IsValid() bool {
+	return pc.InEnumRange(uint8(d), pc.ForwardDirMinValidCode, pc.ForwardDirMaxValidCode)
+}
 func (d ForwardDirection) IsZero() bool                        { return d == ForwardDirectionInvalid }
-func (d ForwardDirection) String() string                      { return pc.EnumString(uint8(d), pc.NmFwdDir) }
+func (d ForwardDirection) String() string                      { return pc.ForwardDirectionName(uint8(d)) }
 func (d ForwardDirection) AppendText(b []byte) ([]byte, error) { return ea(b, d) }
 func (d ForwardDirection) MarshalText() ([]byte, error)        { return d.AppendText(nil) }
 func (d *ForwardDirection) UnmarshalText(t []byte) error       { return eu(d, t) }
 func ParseForwardEndpointKind(s string) (ForwardEndpointKind, error) {
 	return ep[ForwardEndpointKind](s)
 }
-func (k ForwardEndpointKind) IsValid() bool                       { return pc.EnumValid(uint8(k), pc.NmFwdEnd) }
+func (k ForwardEndpointKind) IsValid() bool {
+	return pc.InEnumRange(uint8(k), pc.ForwardEndMinValidCode, pc.ForwardEndMaxValidCode)
+}
 func (k ForwardEndpointKind) IsZero() bool                        { return k == ForwardEndpointInvalid }
-func (k ForwardEndpointKind) String() string                      { return pc.EnumString(uint8(k), pc.NmFwdEnd) }
+func (k ForwardEndpointKind) String() string                      { return pc.ForwardEndpointKindName(uint8(k)) }
 func (k ForwardEndpointKind) AppendText(b []byte) ([]byte, error) { return ea(b, k) }
 func (k ForwardEndpointKind) MarshalText() ([]byte, error)        { return k.AppendText(nil) }
 func (k *ForwardEndpointKind) UnmarshalText(t []byte) error       { return eu(k, t) }
 func ParseMuxControlAction(s string) (MuxControlAction, error)    { return ep[MuxControlAction](s) }
-func (a MuxControlAction) IsValid() bool                          { return pc.EnumValid(uint8(a), pc.NmMuxAct) }
-func (a MuxControlAction) IsZero() bool                           { return a == MuxActionInvalid }
-func (a MuxControlAction) String() string                         { return pc.EnumString(uint8(a), pc.NmMuxAct) }
-func (a MuxControlAction) AppendText(b []byte) ([]byte, error)    { return ea(b, a) }
-func (a MuxControlAction) MarshalText() ([]byte, error)           { return a.AppendText(nil) }
-func (a *MuxControlAction) UnmarshalText(t []byte) error          { return eu(a, t) }
-func ParseRemoteFileType(s string) (RemoteFileType, error)        { return ep[RemoteFileType](s) }
-func (t RemoteFileType) IsValid() bool                            { return pc.EnumValid(uint8(t), pc.NmRemType) }
-func (t RemoteFileType) IsZero() bool                             { return t == RemoteFileTypeInvalid }
-func (t RemoteFileType) String() string                           { return pc.EnumString(uint8(t), pc.NmRemType) }
-func (t RemoteFileType) AppendText(b []byte) ([]byte, error)      { return ea(b, t) }
-func (t RemoteFileType) MarshalText() ([]byte, error)             { return t.AppendText(nil) }
-func (t *RemoteFileType) UnmarshalText(b []byte) error            { return eu(t, b) }
-func ParseAuditPhase(s string) (AuditPhase, error)                { return epA[AuditPhase](s) }
-func (p AuditPhase) IsValid() bool                                { return pc.EnumValid(uint8(p), pc.NmAudPhase) }
-func (p AuditPhase) IsZero() bool                                 { return p == AuditPhaseInvalid }
-func (p AuditPhase) String() string                               { return pc.EnumString(uint8(p), pc.NmAudPhase) }
-func (p AuditPhase) AppendText(b []byte) ([]byte, error)          { return eaErr(b, p, ErrInvalidAuditEntry) }
-func (p AuditPhase) MarshalText() ([]byte, error)                 { return p.AppendText(nil) }
-func (p *AuditPhase) UnmarshalText(t []byte) error                { return euErr(p, t, ErrInvalidAuditEntry) }
-func ParseAuditOutcome(s string) (AuditOutcome, error)            { return epA[AuditOutcome](s) }
-func (o AuditOutcome) IsValid() bool                              { return pc.EnumValid(uint8(o), pc.NmAudOut) }
-func (o AuditOutcome) IsZero() bool                               { return o == AuditOutcomeInvalid }
-func (o AuditOutcome) String() string                             { return pc.EnumString(uint8(o), pc.NmAudOut) }
-func (o AuditOutcome) AppendText(b []byte) ([]byte, error)        { return eaErr(b, o, ErrInvalidAuditEntry) }
-func (o AuditOutcome) MarshalText() ([]byte, error)               { return o.AppendText(nil) }
-func (o *AuditOutcome) UnmarshalText(t []byte) error              { return euErr(o, t, ErrInvalidAuditEntry) }
-func ParseVaultState(s string) (VaultState, error)                { return ep[VaultState](s) }
-func (s VaultState) IsValid() bool                                { return pc.EnumValid(uint8(s), pc.NmVaultState) }
-func (s VaultState) IsZero() bool                                 { return s == VaultStateInvalid }
-func (s VaultState) String() string                               { return pc.EnumString(uint8(s), pc.NmVaultState) }
-func (s VaultState) AppendText(b []byte) ([]byte, error)          { return ea(b, s) }
-func (s VaultState) MarshalText() ([]byte, error)                 { return s.AppendText(nil) }
-func (s *VaultState) UnmarshalText(t []byte) error                { return eu(s, t) }
-func ParseTUNMode(s string) (TUNMode, error)                      { return ep[TUNMode](s) }
-func (m TUNMode) IsValid() bool                                   { return pc.EnumValid(uint8(m), pc.NmTUNMode) }
-func (m TUNMode) IsZero() bool                                    { return m == TUNModeInvalid }
-func (m TUNMode) String() string                                  { return pc.EnumString(uint8(m), pc.NmTUNMode) }
-func (m TUNMode) AppendText(b []byte) ([]byte, error)             { return ea(b, m) }
-func (m TUNMode) MarshalText() ([]byte, error)                    { return m.AppendText(nil) }
-func (m *TUNMode) UnmarshalText(t []byte) error                   { return eu(m, t) }
-func ParsePrivilegeMethod(s string) (PrivilegeMethod, error)      { return ep[PrivilegeMethod](s) }
-func (m PrivilegeMethod) IsValid() bool                           { return pc.EnumValid(uint8(m), pc.NmPrivMethod) }
-func (m PrivilegeMethod) IsZero() bool                            { return m == PrivilegeMethodInvalid }
-func (m PrivilegeMethod) String() string                          { return pc.EnumString(uint8(m), pc.NmPrivMethod) }
-func (m PrivilegeMethod) AppendText(b []byte) ([]byte, error)     { return ea(b, m) }
-func (m PrivilegeMethod) MarshalText() ([]byte, error)            { return m.AppendText(nil) }
-func (m *PrivilegeMethod) UnmarshalText(t []byte) error           { return eu(m, t) }
+func (a MuxControlAction) IsValid() bool {
+	return pc.InEnumRange(uint8(a), pc.MuxActionMinValidCode, pc.MuxActionMaxValidCode)
+}
+func (a MuxControlAction) IsZero() bool                        { return a == MuxActionInvalid }
+func (a MuxControlAction) String() string                      { return pc.MuxControlActionName(uint8(a)) }
+func (a MuxControlAction) AppendText(b []byte) ([]byte, error) { return ea(b, a) }
+func (a MuxControlAction) MarshalText() ([]byte, error)        { return a.AppendText(nil) }
+func (a *MuxControlAction) UnmarshalText(t []byte) error       { return eu(a, t) }
+func ParseRemoteFileType(s string) (RemoteFileType, error)     { return ep[RemoteFileType](s) }
+func (t RemoteFileType) IsValid() bool {
+	return pc.InEnumRange(uint8(t), pc.RemoteFileMinValidCode, pc.RemoteFileMaxValidCode)
+}
+func (t RemoteFileType) IsZero() bool                        { return t == RemoteFileTypeInvalid }
+func (t RemoteFileType) String() string                      { return pc.RemoteFileTypeName(uint8(t)) }
+func (t RemoteFileType) AppendText(b []byte) ([]byte, error) { return ea(b, t) }
+func (t RemoteFileType) MarshalText() ([]byte, error)        { return t.AppendText(nil) }
+func (t *RemoteFileType) UnmarshalText(b []byte) error       { return eu(t, b) }
+func ParseAuditPhase(s string) (AuditPhase, error)           { return epA[AuditPhase](s) }
+func (p AuditPhase) IsValid() bool {
+	return pc.InEnumRange(uint8(p), pc.AuditPhaseMinValidCode, pc.AuditPhaseMaxValidCode)
+}
+func (p AuditPhase) IsZero() bool                        { return p == AuditPhaseInvalid }
+func (p AuditPhase) String() string                      { return pc.AuditPhaseName(uint8(p)) }
+func (p AuditPhase) AppendText(b []byte) ([]byte, error) { return eaErr(b, p, ErrInvalidAuditEntry) }
+func (p AuditPhase) MarshalText() ([]byte, error)        { return p.AppendText(nil) }
+func (p *AuditPhase) UnmarshalText(t []byte) error       { return euErr(p, t, ErrInvalidAuditEntry) }
+func ParseAuditOutcome(s string) (AuditOutcome, error)   { return epA[AuditOutcome](s) }
+func (o AuditOutcome) IsValid() bool {
+	return pc.InEnumRange(uint8(o), pc.AuditOutcomeMinValidCode, pc.AuditOutcomeMaxValidCode)
+}
+func (o AuditOutcome) IsZero() bool                        { return o == AuditOutcomeInvalid }
+func (o AuditOutcome) String() string                      { return pc.AuditOutcomeName(uint8(o)) }
+func (o AuditOutcome) AppendText(b []byte) ([]byte, error) { return eaErr(b, o, ErrInvalidAuditEntry) }
+func (o AuditOutcome) MarshalText() ([]byte, error)        { return o.AppendText(nil) }
+func (o *AuditOutcome) UnmarshalText(t []byte) error       { return euErr(o, t, ErrInvalidAuditEntry) }
+func ParseVaultState(s string) (VaultState, error)         { return ep[VaultState](s) }
+func (s VaultState) IsValid() bool {
+	return pc.InEnumRange(uint8(s), pc.VaultStateMinValidCode, pc.VaultStateMaxValidCode)
+}
+func (s VaultState) IsZero() bool                        { return s == VaultStateInvalid }
+func (s VaultState) String() string                      { return pc.VaultStateName(uint8(s)) }
+func (s VaultState) AppendText(b []byte) ([]byte, error) { return ea(b, s) }
+func (s VaultState) MarshalText() ([]byte, error)        { return s.AppendText(nil) }
+func (s *VaultState) UnmarshalText(t []byte) error       { return eu(s, t) }
+func ParseTUNMode(s string) (TUNMode, error)             { return ep[TUNMode](s) }
+func (m TUNMode) IsValid() bool {
+	return pc.InEnumRange(uint8(m), pc.TUNModeMinValidCode, pc.TUNModeMaxValidCode)
+}
+func (m TUNMode) IsZero() bool                               { return m == TUNModeInvalid }
+func (m TUNMode) String() string                             { return pc.TUNModeName(uint8(m)) }
+func (m TUNMode) AppendText(b []byte) ([]byte, error)        { return ea(b, m) }
+func (m TUNMode) MarshalText() ([]byte, error)               { return m.AppendText(nil) }
+func (m *TUNMode) UnmarshalText(t []byte) error              { return eu(m, t) }
+func ParsePrivilegeMethod(s string) (PrivilegeMethod, error) { return ep[PrivilegeMethod](s) }
+func (m PrivilegeMethod) IsValid() bool {
+	return pc.InEnumRange(uint8(m), pc.PrivilegeMethodMinValidCode, pc.PrivilegeMethodMaxValidCode)
+}
+func (m PrivilegeMethod) IsZero() bool                        { return m == PrivilegeMethodInvalid }
+func (m PrivilegeMethod) String() string                      { return pc.PrivilegeMethodName(uint8(m)) }
+func (m PrivilegeMethod) AppendText(b []byte) ([]byte, error) { return ea(b, m) }
+func (m PrivilegeMethod) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
+func (m *PrivilegeMethod) UnmarshalText(t []byte) error       { return eu(m, t) }
 
 func decodeDurWire(w pc.DurWire[Revision]) (DurabilityOutcome, error) {
 	return pc.DecodeDurabilityWire(w, ErrInvalidDurability, NewDurabilityCommitted, NewDurabilityNotApplied, NewDurabilityAppliedNotDurable, NewDurabilityOutcomeUnknown)

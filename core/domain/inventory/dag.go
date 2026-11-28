@@ -24,11 +24,9 @@ const (
 func ParseNamespaceKind(raw string) (NamespaceKind, error) {
 	return invgraph.ParseEnumByName(raw, NamespaceManaged, NamespaceOpenSSH, NamespaceInvalid, NamespaceKind.String, ErrInvalidID)
 }
-func (k NamespaceKind) IsValid() bool { return k == NamespaceManaged || k == NamespaceOpenSSH }
-func (k NamespaceKind) IsZero() bool  { return k == NamespaceInvalid }
-func (k NamespaceKind) String() string {
-	return invgraph.EnumName(uint8(k), "invalid", "invalid", "managed", "openssh")
-}
+func (k NamespaceKind) IsValid() bool  { return k == NamespaceManaged || k == NamespaceOpenSSH }
+func (k NamespaceKind) IsZero() bool   { return k == NamespaceInvalid }
+func (k NamespaceKind) String() string { return invgraph.NamespaceName(uint8(k)) }
 func (k NamespaceKind) AppendText(b []byte) ([]byte, error) {
 	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidID)
 }

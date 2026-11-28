@@ -33,7 +33,7 @@ type Authorized[C security.Capability] struct {
 	binding  security.OperationBinding
 	profile  PolicyProfileKind
 	risk     security.RiskLevel
-	recorder *policyeval.OutcomeRecorder
+	recorder *outcomeRecorder
 	valid    bool         // 正向有效门控（零值恒无效，兼容 failclosed 对 atomic.Bool 检查）
 	revoked  *atomic.Bool // 退出回调或 Gate 进入 Halted 熔断态立即置 true
 }
@@ -100,7 +100,7 @@ func (a Authorized[C]) ReportOutcome(outcome execution.ExecutionOutcome) error {
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	return a.recorder.Record(outcome, ErrInvalidOutcome)
+	return a.recorder.record(outcome)
 }
 
 // Authorizer 定义物理封闭于 core/internal/gate 的能力门控授权器抽象（RFC §3.1），

@@ -1,0 +1,218 @@
+package assembly
+
+import (
+	"context"
+	"io"
+	"net"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/dial"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/forward"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/hostkey"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/mux"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/priv"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/probe"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/sftp"
+	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+// DialContextFunc 与 RemoteFSFunc 与 core/engine 保持同构签名，用于构造底层拨号适配链。
+type (
+	DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+	RemoteFSFunc    func(ctx context.Context, conn ports.TransportConn) (ports.RemoteFSPort, error)
+)
+
+// ResolvedPorts 保存经默认补齐后的全部协议出站端口实例。
+type ResolvedPorts struct {
+	KeySigner  ports.KeySignerPort
+	Escalator  ports.PrivilegeEscalationPort
+	ShellProbe ports.ShellProbePort
+	Forwarder  ports.ForwarderPort
+	MuxSocket  ports.MuxSocketPort
+}
+
+// PortsWireInput 封装装配默认协议端口与真实拨号链所需的全量配置参数。
+type PortsWireInput struct {
+	Clock                    ports.Clock
+	Entropy                  ports.Entropy
+	ScopedFS                 ports.ScopedRootFS
+	OperatorReadFS           ports.OperatorReadFS
+	HostTrust                ports.HostTrustPort
+	KnownHostsDir            algebraic.Option[pathalg.LocalDir]
+	HomeDir                  algebraic.Option[pathalg.LocalDir]
+	KnownHostsFileName       string
+	KnownHostsMaxBytes       int64
+	HashKnownHosts           bool
+	SSHFPLookup              ports.SSHFPLookupPort
+	Env                      ports.EnvPort
+	Process                  ports.ProcessPort
+	Interaction              ports.InteractionPort
+	Vault                    ports.SecretVault
+	KeySigner                ports.KeySignerPort
+	Agent                    ports.SSHAgentPort
+	PrivilegeEscalation      ports.PrivilegeEscalationPort
+	ShellProbe               ports.ShellProbePort
+	Forwarder                ports.ForwarderPort
+	TUNDevice                ports.TUNDevicePort
+	MuxSocket                ports.MuxSocketPort
+	Dialer                   ports.DialerPort
+	RemoteFS                 RemoteFSFunc
+	DialContext              DialContextFunc
+	ClientVersion            string
+	ForwardAllowGatewayPorts bool
+	ForwardReplaceStaleUnix  bool
+	OnMuxSocketActivity      func(context.Context, string, mux.SocketActivityKind)
+}
+
+// ResolveDefaultPorts 为未显式注入的可选协议端口装配真实 sshnet/* 生产默认实现。
+func ResolveDefaultPorts(in PortsWireInput) (rp ResolvedPorts, err error) {
+	rp.KeySigner = in.KeySigner
+	if rp.KeySigner == nil && (in.OperatorReadFS != nil || in.Agent != nil) {
+		if rp.KeySigner, err = dial.NewKeySigner(dial.KeySignerConfig{
+			ReadFS: in.OperatorReadFS, Vault: in.Vault, Agent: in.Agent, Env: in.Env, Entropy: in.Entropy,
+		}); err != nil {
+			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/dial/keysigner", err)
+		}
+	}
+	rp.Escalator = in.PrivilegeEscalation
+	if rp.Escalator == nil {
+		if rp.Escalator, err = priv.NewEscalator(priv.Config{Entropy: in.Entropy, Clock: in.Clock}); err != nil {
+			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/priv", err)
+		}
+	}
+	rp.ShellProbe = in.ShellProbe
+	if rp.ShellProbe == nil {
+		if rp.ShellProbe, err = probe.NewProber(probe.Config{}); err != nil {
+			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/probe", err)
+		}
+	}
+	rp.Forwarder = in.Forwarder
+	if rp.Forwarder == nil {
+		rp.Forwarder = forward.NewForwarder(forward.Config{
+			TUNDevice: in.TUNDevice, AllowGatewayPorts: in.ForwardAllowGatewayPorts,
+			ReplaceStaleUnix: in.ForwardReplaceStaleUnix, Clock: in.Clock,
+		})
+	}
+	rp.MuxSocket = in.MuxSocket
+	if rp.MuxSocket == nil {
+		rp.MuxSocket = mux.NewMuxSocket(mux.Config{Clock: in.Clock, OnSocketActivity: in.OnMuxSocketActivity})
+	}
+	return rp, nil
+}
+
+// BuildDialerPort 构造完整拨号器链（含主机信任观测器、透明 ControlMaster 客户端复用与可选 RemoteFS 覆写）。
+func BuildDialerPort(in PortsWireInput, rp ResolvedPorts) (ports.DialerPort, *HostTrustObserver, error) {
+	base := in.Dialer
+	var obs *HostTrustObserver
+	if base == nil {
+		var err error
+		if obs, err = buildHostTrustPort(in); err == nil {
+			base, err = buildRealDialer(in, obs, rp.KeySigner)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	// 透明客户端 ControlMaster 复用适配器：位于真实/仿真拨号器外层、RemoteFS 覆写内层，确保 Exec 与 SFTP 统一复用活跃主进程。
+	if rp.MuxSocket != nil {
+		base = &muxClientDialer{inner: base, mux: rp.MuxSocket, env: in.Env, interaction: in.Interaction}
+	}
+	if in.RemoteFS != nil {
+		base = &remoteFSDialer{inner: base, openFS: in.RemoteFS}
+	}
+	return base, obs, nil
+}
+
+func buildHostTrustPort(in PortsWireInput) (*HostTrustObserver, error) {
+	if in.HostTrust != nil {
+		return NewHostTrustObserver(in.HostTrust), nil
+	}
+	if in.ScopedFS == nil {
+		return nil, domi18n.EF(engineutil.ErrInvalidConfig, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ScopedFS"))
+	}
+	homeOpt, khDir, err := engineutil.ResolveHostTrustDirs(in.HomeDir, in.KnownHostsDir, in.Env)
+	if err != nil {
+		return nil, err
+	}
+	db, err := hostkey.NewKnownHostsDB(hostkey.Config{
+		RootFS: in.ScopedFS, DefaultDir: khDir, DefaultFileName: in.KnownHostsFileName, HomeDir: homeOpt,
+		MaxFileBytes: in.KnownHostsMaxBytes, SSHFPLookup: in.SSHFPLookup, HashHostnames: in.HashKnownHosts,
+		Entropy: in.Entropy, Clock: in.Clock,
+	})
+	if err != nil {
+		return nil, engineutil.WrapInitErr("KnownHostsDB", err)
+	}
+	return NewHostTrustObserver(db), nil
+}
+
+func buildRealDialer(in PortsWireInput, hostTrust ports.HostTrustPort, keySigner ports.KeySignerPort) (*dial.Dialer, error) {
+	d, err := dial.NewDialer(dial.Config{
+		HostTrust: hostTrust, Vault: in.Vault, KeySigner: keySigner, Agent: in.Agent,
+		ReadFS: in.OperatorReadFS, Process: in.Process, Interaction: in.Interaction,
+		Clock: in.Clock, Env: in.Env, DialContext: dial.DialContextFunc(in.DialContext),
+		OpenRemoteFS: sftp.Open, ClientVersion: in.ClientVersion,
+	})
+	return d, engineutil.WrapInitErr("sshnet/dial", err)
+}
+
+type (
+	muxClientDialer struct {
+		inner       ports.DialerPort
+		mux         ports.MuxSocketPort
+		env         ports.EnvPort
+		interaction ports.InteractionPort
+	}
+	remoteFSDialer struct {
+		inner  ports.DialerPort
+		openFS RemoteFSFunc
+	}
+	remoteFSConn struct {
+		ports.TransportConn
+		openFS RemoteFSFunc
+	}
+	waitDoneProvider      interface{ WaitDone() <-chan struct{} }
+	subsystemStreamOpener interface {
+		OpenSubsystemStream(ctx context.Context, subsystem string) (io.ReadWriteCloser, error)
+	}
+)
+
+func (d *muxClientDialer) DialHop(ctx context.Context, hop plan.HopSpec, dig plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
+	if conn, used, err := ucsess.TryDialMuxClient(ctx, d.mux, d.env, d.interaction, hop, dig); err != nil || used {
+		return conn, err
+	}
+	return d.inner.DialHop(ctx, hop, dig, parent)
+}
+
+func (d *remoteFSDialer) DialHop(ctx context.Context, hop plan.HopSpec, dig plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
+	if wrapped, ok := parent.(*remoteFSConn); ok {
+		parent = wrapped.TransportConn
+	}
+	conn, err := d.inner.DialHop(ctx, hop, dig, parent)
+	if err != nil {
+		return nil, err
+	}
+	return &remoteFSConn{TransportConn: conn, openFS: d.openFS}, nil
+}
+
+func (c *remoteFSConn) OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort, error) {
+	return c.openFS(ctx, c.TransportConn)
+}
+
+func (c *remoteFSConn) WaitDone() <-chan struct{} {
+	if wp, ok := c.TransportConn.(waitDoneProvider); ok {
+		return wp.WaitDone()
+	}
+	return nil
+}
+
+func (c *remoteFSConn) OpenSubsystemStream(ctx context.Context, subsystem string) (io.ReadWriteCloser, error) {
+	if sso, ok := c.TransportConn.(subsystemStreamOpener); ok {
+		return sso.OpenSubsystemStream(ctx, subsystem)
+	}
+	return nil, ports.ErrUnsupported
+}

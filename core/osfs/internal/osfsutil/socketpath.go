@@ -137,10 +137,31 @@ func NormalizeWindowsNamedPipePath(raw string) (string, error) {
 	return winPipePrefix + rest, nil
 }
 
+// SocketProbeStatus 底层连续编码与有效边界常量，由父包 osfs.SocketProbeStatus 单源派生。
+const (
+	SocketProbeUnknownCode uint8 = iota
+	SocketProbeMissingCode
+	SocketProbeNotSocketCode
+	SocketProbeLiveCode
+	SocketProbeStaleCode
+
+	SocketProbeMinValidCode = SocketProbeMissingCode
+	SocketProbeMaxValidCode = SocketProbeStaleCode
+)
+
 // SocketProbeStatusString 将套接字探活状态枚举底层码转换为规范小写名称。
 func SocketProbeStatusString(status uint8) string {
-	names := [5]string{"unknown", "missing", "not_socket", "live", "stale"}
-	return PickIf(int(status) < len(names), names[min(int(status), len(names)-1)], "unknown")
+	names := [SocketProbeMaxValidCode + 1]string{
+		SocketProbeUnknownCode:   "unknown",
+		SocketProbeMissingCode:   "missing",
+		SocketProbeNotSocketCode: "not_socket",
+		SocketProbeLiveCode:      "live",
+		SocketProbeStaleCode:     "stale",
+	}
+	if int(status) < len(names) {
+		return names[status]
+	}
+	return names[SocketProbeUnknownCode]
 }
 
 // ValidateSocketCtxPath 校验套接字操作的上下文与路径有效性。
@@ -185,8 +206,8 @@ func ReleaseSocketSlot(
 }
 
 // CheckPrepareSocketStatus 判定已存在路径在绑定套接字槽位前的冲突处置状态。
-func CheckPrepareSocketStatus(nativePath string, status, notSocketStatus uint8, replaceStale bool, errNotSocket, errSlotOccupied error) error {
-	if status == notSocketStatus {
+func CheckPrepareSocketStatus(nativePath string, status uint8, replaceStale bool, errNotSocket, errSlotOccupied error) error {
+	if status == SocketProbeNotSocketCode {
 		return domi18n.EF(errNotSocket, domi18n.KeyOSFSNotUnixSocket, domi18n.BoundStr("path", nativePath))
 	}
 	if !replaceStale {
@@ -196,11 +217,11 @@ func CheckPrepareSocketStatus(nativePath string, status, notSocketStatus uint8, 
 }
 
 // CheckStaleProbeOutcome 核验陈旧套接字探活结论；上下文取消原样返回，非 Stale 失败关闭返回 ErrSlotOccupied。
-func CheckStaleProbeOutcome(nativePath string, probed, staleStatus uint8, pErr, errSlotOccupied error) error {
+func CheckStaleProbeOutcome(nativePath string, probed uint8, pErr, errSlotOccupied error) error {
 	if errors.Is(pErr, context.Canceled) || errors.Is(pErr, context.DeadlineExceeded) {
 		return pErr
 	}
-	if pErr != nil || probed != staleStatus {
+	if pErr != nil || probed != SocketProbeStaleCode {
 		return domi18n.WrapS(errSlotOccupied, pErr, domi18n.KeyOSFSStaleProbeFailed, domi18n.BoundStr("path", nativePath), domi18n.Str("status", SocketProbeStatusString(probed)))
 	}
 	return nil
@@ -235,14 +256,6 @@ func CheckAFUnixReparseAttrs(path string, attrs, reparseTag, expectedTag uint32,
 	}
 	return nil
 }
-
-// SocketProbeStatus 底层编码常量（与 osfs.SocketProbeStatus 严格一一对应）。
-const (
-	SocketProbeUnknownCode uint8 = 0
-	SocketProbeMissingCode uint8 = 1
-	SocketProbeLiveCode    uint8 = 3
-	SocketProbeStaleCode   uint8 = 4
-)
 
 // ProbeSocketState 编排本地 AF_UNIX 套接字 fail-closed 存活/陈旧探活状态机（前后身份复核防 TOCTOU）。
 //

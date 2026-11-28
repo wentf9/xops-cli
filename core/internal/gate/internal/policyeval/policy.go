@@ -1,6 +1,6 @@
-// Package policyeval 提供 core/internal/gate 使用的无状态护栏策略校验、摘要计算、作用域求值、
-// 文本/错误码归一化、终态结果分类与有界防重放缓存辅助。
-// 能力证明 Authorized[C]、作用域门控 WithAuthorized[C] 与 Gate 权威状态机仍独占保留在 core/internal/gate。
+// Package policyeval 提供 core/internal/gate 使用的零锁无状态纯函数辅助：
+// 涵盖护栏策略校验、摘要计算、作用域求值、两步挑战绑定一致性校验、文本/错误码归一化与终态审计分类。
+// 能力证明 Authorized[C]、作用域门控 WithAuthorized[C]、执行结果记录器与 Gate 权威状态机仍独占保留在 core/internal/gate。
 package policyeval
 
 import (
@@ -26,14 +26,26 @@ const (
 	DefaultReplayHistoryCap  = 4096
 	DefaultApprovalTTL       = 5 * time.Minute
 	MaxApprovalTTL           = 24 * time.Hour
+)
 
-	ProfileInvalid        uint8 = 0
-	ProfileDirectOperator uint8 = 1
-	ProfileStrictOperator uint8 = 2
-	ProfileStrictAgent    uint8 = 3
+// PolicyProfileKind 底层连续编码与有效边界常量，由父包 gate.PolicyProfileKind 单源派生。
+const (
+	ProfileInvalid uint8 = iota
+	ProfileDirectOperator
+	ProfileStrictOperator
+	ProfileStrictAgent
 
-	FallbackDeny      uint8 = 0
-	FallbackChallenge uint8 = 1
+	ProfileMinValid = ProfileDirectOperator
+	ProfileMaxValid = ProfileStrictAgent
+)
+
+// NoElicitFallback 底层连续编码与有效边界常量，由父包 gate.NoElicitFallback 单源派生。
+const (
+	FallbackDeny uint8 = iota
+	FallbackChallenge
+
+	FallbackMinValid = FallbackDeny
+	FallbackMaxValid = FallbackChallenge
 )
 
 // StrictDefaultProtectedPatterns 返回 RFC §4.2 定义的默认高危受保护路径模式副本。
@@ -57,16 +69,16 @@ func ParsePolicyProfileKind(raw string, errInvalid error) (uint8, error) {
 
 // PolicyProfileKindString 返回策略配置档底层枚举码的规范名称。
 func PolicyProfileKindString(p uint8) string {
-	switch p {
-	case ProfileDirectOperator:
-		return "direct_operator"
-	case ProfileStrictOperator:
-		return "strict_operator"
-	case ProfileStrictAgent:
-		return "strict_agent"
-	default:
-		return "invalid"
+	names := [ProfileMaxValid + 1]string{
+		ProfileInvalid:        "invalid",
+		ProfileDirectOperator: "direct_operator",
+		ProfileStrictOperator: "strict_operator",
+		ProfileStrictAgent:    "strict_agent",
 	}
+	if int(p) < len(names) {
+		return names[p]
+	}
+	return names[ProfileInvalid]
 }
 
 // ParseNoElicitFallback 严格解析不可交互回退策略（"deny"、"challenge"），拒绝任何放行别名。
@@ -83,14 +95,14 @@ func ParseNoElicitFallback(raw string, errInvalid error) (uint8, error) {
 
 // NoElicitFallbackString 返回不可交互回退策略底层枚举码的规范名称。
 func NoElicitFallbackString(f uint8) string {
-	switch f {
-	case FallbackDeny:
-		return "deny"
-	case FallbackChallenge:
-		return "challenge"
-	default:
-		return "deny(invalid)"
+	names := [FallbackMaxValid + 1]string{
+		FallbackDeny:      "deny",
+		FallbackChallenge: "challenge",
 	}
+	if int(f) < len(names) {
+		return names[f]
+	}
+	return "deny(invalid)"
 }
 
 // AppendValidEnumText 在枚举有效时追加规范名称，否则返回带原始码的结构化错误。

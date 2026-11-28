@@ -7,6 +7,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -32,7 +33,7 @@ type Engine struct {
 	entropy                       ports.Entropy
 	scopedFS                      ports.ScopedRootFS
 	bus                           *events.SystemBus
-	hostTrustObs                  *engineutil.HostTrustObserver
+	hostTrustObs                  *assembly.HostTrustObserver
 	muxActivity                   *muxActivityHub
 	pool                          *pool.Pool
 	gate                          *gate.Gate
@@ -62,11 +63,11 @@ func New(cfg Config) (eng *Engine, err error) {
 	}
 	muxActivity := newMuxActivityHub()
 	portsIn := toPortsWireInput(cfg, muxActivity)
-	rp, err := engineutil.ResolveDefaultPorts(portsIn)
+	rp, err := assembly.ResolveDefaultPorts(portsIn)
 	if err != nil {
 		return nil, err
 	}
-	dialer, hostTrustObs, err := engineutil.BuildDialerPort(portsIn, rp)
+	dialer, hostTrustObs, err := assembly.BuildDialerPort(portsIn, rp)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +98,7 @@ func New(cfg Config) (eng *Engine, err error) {
 		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, pool: p, gate: g, opCtx: opCtx, opCancel: opCancel,
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{},
 	}
-	svcs, err := engineutil.AssembleServices(toServicesWireInput(cfg, eng, rp))
+	svcs, err := assembly.AssembleServices(toServicesWireInput(cfg, eng, rp))
 	if err != nil {
 		return nil, err
 	}

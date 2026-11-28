@@ -13,19 +13,19 @@ import (
 type EscalationReason uint8
 
 const (
-	EscalationUnknown               EscalationReason = iota // 未知或未分类升级原因（零值失败关闭）
-	EscalationInvalidInput                                  // 词法或规范快照之一为零值/无效，失败关闭判定升级
-	EscalationCapabilityDrift                               // 操作能力类别发生跨界漂移
-	EscalationTargetNodeDrift                               // 目标节点身份发生漂移
-	EscalationEndpointDrift                                 // 目标 SSH 端点（主机或端口）发生漂移
-	EscalationVerdictTightened                              // 二值安全判定由 Allow 收紧为 Deny
-	EscalationRiskIncreased                                 // 操作风险等级升高
-	EscalationDecisionTightened                             // 护栏决策收紧
-	EscalationDecisionRiskIncreased                         // 同为 NeedApproval 决策但内部审批风险等级升高
-	EscalationProtectedTransition                           // 路径由非受保护区进入受保护区
-	EscalationProtectedRedirect                             // 受保护路径发生软链重定向或新增受保护分区（含 Protected-A -> Protected-B）
-	EscalationRecursiveExpanded                             // 同路径由非递归翻转为递归，或未匹配规范递归根数量净增
-	EscalationPathPresenceDrift                             // 路径集合在空集与非空集之间发生结构性漂移
+	EscalationUnknown               EscalationReason = EscalationReason(secutil.EscalationUnknownCode)             // 未知或未分类升级原因（零值失败关闭）
+	EscalationInvalidInput          EscalationReason = EscalationReason(secutil.EscalationInvalidInputCode)        // 词法或规范快照之一为零值/无效，失败关闭判定升级
+	EscalationCapabilityDrift       EscalationReason = EscalationReason(secutil.EscalationCapabilityDriftCode)     // 操作能力类别发生跨界漂移
+	EscalationTargetNodeDrift       EscalationReason = EscalationReason(secutil.EscalationTargetNodeDriftCode)     // 目标节点身份发生漂移
+	EscalationEndpointDrift         EscalationReason = EscalationReason(secutil.EscalationEndpointDriftCode)       // 目标 SSH 端点（主机或端口）发生漂移
+	EscalationVerdictTightened      EscalationReason = EscalationReason(secutil.EscalationVerdictTightenedCode)    // 二值安全判定由 Allow 收紧为 Deny
+	EscalationRiskIncreased         EscalationReason = EscalationReason(secutil.EscalationRiskIncreasedCode)       // 操作风险等级升高
+	EscalationDecisionTightened     EscalationReason = EscalationReason(secutil.EscalationDecisionTightenedCode)   // 护栏决策收紧
+	EscalationDecisionRiskIncreased EscalationReason = EscalationReason(secutil.EscalationDecisionRiskIncrCode)    // 同为 NeedApproval 决策但内部审批风险等级升高
+	EscalationProtectedTransition   EscalationReason = EscalationReason(secutil.EscalationProtectedTransitionCode) // 路径由非受保护区进入受保护区
+	EscalationProtectedRedirect     EscalationReason = EscalationReason(secutil.EscalationProtectedRedirectCode)   // 受保护路径发生软链重定向或新增受保护分区（含 Protected-A -> Protected-B）
+	EscalationRecursiveExpanded     EscalationReason = EscalationReason(secutil.EscalationRecursiveExpandedCode)   // 同路径由非递归翻转为递归，或未匹配规范递归根数量净增
+	EscalationPathPresenceDrift     EscalationReason = EscalationReason(secutil.EscalationPathPresenceDriftCode)   // 路径集合在空集与非空集之间发生结构性漂移
 )
 
 // IsValid 报告 r 是否为明确的已定义升级原因（不含零值 EscalationUnknown）。
@@ -35,11 +35,7 @@ func (r EscalationReason) IsValid() bool {
 
 // String 返回升级原因的规范小写标识。
 func (r EscalationReason) String() string {
-	return secutil.EnumName(uint8(r), "unknown",
-		"unknown", "invalid_input", "capability_drift", "target_node_drift", "endpoint_drift",
-		"verdict_tightened", "risk_increased", "decision_tightened", "decision_risk_increased",
-		"protected_transition", "protected_redirect", "recursive_expanded", "path_presence_drift",
-	)
+	return secutil.EscalationReasonName(uint8(r))
 }
 
 // ParseEscalationReason 解析规范小写升级原因标识。

@@ -6,13 +6,30 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// 导入预检决策编码，与 inventory.ImportActionKind 严格一一对应。
+// 导入预检决策编码与有效边界，由父包 inventory.ImportActionKind 单源派生。
 const (
 	ActionInvalid uint8 = iota
 	ActionAdd
 	ActionUnchanged
 	ActionConflict
+
+	ActionMinValid = ActionAdd
+	ActionMaxValid = ActionConflict
 )
+
+// ImportActionName 返回导入预检决策底层编码对应的规范小写文本；越界值回退 "invalid"。
+func ImportActionName(action uint8) string {
+	names := [ActionMaxValid + 1]string{
+		ActionInvalid:   "invalid",
+		ActionAdd:       "add",
+		ActionUnchanged: "unchanged",
+		ActionConflict:  "conflict",
+	}
+	if int(action) < len(names) {
+		return names[action]
+	}
+	return names[ActionInvalid]
+}
 
 // ImportEntryData 表示无状态导入分类算子产出的单条分类结果。
 type ImportEntryData struct {

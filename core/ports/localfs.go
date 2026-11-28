@@ -19,9 +19,9 @@ import (
 type LockMode uint8
 
 const (
-	LockModeInvalid LockMode = iota // 无效锁模式（零值失败关闭）
-	LockShared                      // 共享读锁
-	LockExclusive                   // 独占写锁
+	LockModeInvalid LockMode = LockMode(pc.LockModeInvalidCode) // 无效锁模式（零值失败关闭）
+	LockShared      LockMode = LockMode(pc.LockSharedCode)      // 共享读锁
+	LockExclusive   LockMode = LockMode(pc.LockExclusiveCode)   // 独占写锁
 )
 
 // ReadLimits 定义有界文件读取的字节上限值对象（INV-A5）；零值严格失败关闭。

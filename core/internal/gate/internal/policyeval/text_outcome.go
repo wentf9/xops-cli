@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -146,37 +145,6 @@ func AlignIDsWithOperationStream(
 		return noneT, noneO, domi18n.WrapS(errInvalidRequest, errApprovalMismatch, domi18n.KeyCommonMismatch, domi18n.Str("field", "envelope.operation_id"), domi18n.Str("expected", streamOpID.String()), domi18n.Str("actual", eOp.String()))
 	}
 	return algebraic.Some(streamTID), algebraic.Some(streamOpID), nil
-}
-
-// OutcomeRecorder 维护单次授权调用期内由回调显式上报的执行结果（支持并发只增不降：OutcomeUnknown 不可逆）。
-type OutcomeRecorder struct {
-	mu      sync.Mutex
-	outcome execution.ExecutionOutcome
-}
-
-// Record 记录合法执行结果；一旦已记录 OutcomeUnknown 则不可被后续结果降级覆盖（INV-C6 / ADR-016）。
-func (r *OutcomeRecorder) Record(out execution.ExecutionOutcome, errInvalid error) error {
-	if r == nil || out == nil || !out.IsValid() {
-		return errInvalid
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.outcome != nil && r.outcome.Kind() == execution.OutcomeKindUnknown {
-		return nil
-	}
-	r.outcome = out
-	return nil
-}
-
-// Load 读取已记录的执行结果快照。
-func (r *OutcomeRecorder) Load() execution.ExecutionOutcome {
-	if r == nil {
-		return nil
-	}
-	r.mu.Lock()
-	out := r.outcome
-	r.mu.Unlock()
-	return out
 }
 
 // AbortSentinels 携带门控层终态分类所需的不可变哨兵错误集合。

@@ -37,21 +37,6 @@ const (
 	MaxProcessArgs                      = 256
 )
 
-// 全部 11 个失败关闭端口枚举的规范名称表。
-const (
-	NmLockMode   = "invalid,shared,exclusive"
-	NmHostTrust  = "invalid,trusted,unknown,mismatch,revoked"
-	NmFwdDir     = "invalid,local,remote,dynamic,tun"
-	NmFwdEnd     = "invalid,tcp,unix"
-	NmMuxAct     = "invalid,check,forward,cancel,exit,stop,proxy"
-	NmRemType    = "invalid,regular,dir,symlink,other"
-	NmAudPhase   = "invalid,denied,authorized,finalized"
-	NmAudOut     = "invalid,pending,denied,succeeded,failed,canceled,escalated,aborted_by_crash,outcome_unknown"
-	NmVaultState = "invalid,uninitialized,locked,unlocked"
-	NmTUNMode    = "invalid,point_to_point,ethernet"
-	NmPrivMethod = "invalid,sudo,su,doas"
-)
-
 // PortEnum 约束基于 uint8 的失败关闭端口枚举类型。
 type PortEnum interface {
 	~uint8
@@ -120,15 +105,6 @@ func Need[T any](ok bool, err error, field string, fn func() (T, error)) (T, err
 		return Zero[T](), MissingField(err, field)
 	}
 	return fn()
-}
-
-// EnumValid 判断枚举底层码是否落在名称表 csv 的有效区间内。
-func EnumValid(i uint8, csv string) bool { return i >= 1 && int(i) <= strings.Count(csv, ",") }
-
-// EnumString 按名称表 csv 返回枚举规范名称，越界值安全回退至首项 "invalid"。
-func EnumString(i uint8, csv string) string {
-	p := strings.Split(csv, ",")
-	return PickIf(int(i) < len(p), p[min(int(i), len(p)-1)], p[0])
 }
 
 // ParseEnum 按规范文本反查失败关闭枚举值。

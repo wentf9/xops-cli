@@ -59,23 +59,8 @@ func findFirstUnknownBatchOutcome(results []BatchNodeResult) execution.Execution
 }
 
 func classifyBatchRunError(report BatchExecReport, firstUnknown execution.ExecutionOutcome, runErr error, halted bool) error {
-	if firstUnknown != nil {
-		cause := ErrUncertainOutcome
-		if halted {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, gate.ErrGateHalted)
-		} else if runErr != nil && !errors.Is(runErr, ErrUncertainOutcome) {
-			cause = domi18n.WrapSentinel(ErrUncertainOutcome, runErr)
-		}
-		if wrapped, err := gate.WrapOutcomeError(firstUnknown, cause); err == nil {
-			return wrapped
-		}
-		return cause
-	}
-	if halted && !errors.Is(runErr, gate.ErrGateHalted) {
-		return autoplan.PickIf[error](runErr != nil, domi18n.WrapSentinel(gate.ErrGateHalted, runErr), gate.ErrGateHalted)
-	}
-	if runErr != nil {
-		return runErr
+	if err, matched := autoplan.ClassifyPrecedenceError(firstUnknown, runErr, halted); matched {
+		return err
 	}
 	if report.failedCount > 0 {
 		return domi18n.EF(ErrBatchFailed, domi18n.KeyUCAutoBatchCounts, domi18n.Int("succeeded", report.succeededCount), domi18n.Int("failed", report.failedCount))
@@ -84,14 +69,11 @@ func classifyBatchRunError(report BatchExecReport, firstUnknown execution.Execut
 }
 
 func batchCompletedFields(report BatchExecReport, firstUnknown execution.ExecutionOutcome, gateErr error, panicked bool) (execution.ExecutionOutcome, bool, string, string) {
-	if panicked {
-		return nil, false, "operation_panicked", "batch exec panicked"
-	}
-	if firstUnknown != nil {
-		return firstUnknown, false, "outcome_unknown", "batch exec has unknown node outcome"
-	}
-	if gateErr != nil {
-		return nil, false, autoplan.PickIf(errors.Is(gateErr, gate.ErrGateHalted), "gate_halted", "batch_failed"), gateErr.Error()
+	if out, ok, code, msg, matched := autoplan.CompletedTerminalPrefix(
+		firstUnknown, gateErr, panicked,
+		"batch exec panicked", "batch exec has unknown node outcome", "batch_failed",
+	); matched {
+		return out, ok, code, msg
 	}
 	return nil, report.failedCount == 0, "", "completed"
 }

@@ -29,10 +29,10 @@ const (
 type WindowsACLMode uint8
 
 const (
-	WindowsACLInvalid         WindowsACLMode = iota // 无效评估模式（零值失败关闭）
-	WindowsACLOwnerOnly                             // 仅受信任所有者/系统主体可访问
-	WindowsACLWriteRestricted                       // 严禁非受信任主体具备写/删/改权位
-	WindowsACLPipeServerSafe                        // 命名管道服务端：阻断非受信任主体抢注实例/改权限，放行合法双工 FILE_WRITE_DATA
+	WindowsACLInvalid         WindowsACLMode = WindowsACLMode(osfsutil.ACLModeInvalid)         // 无效评估模式（零值失败关闭）
+	WindowsACLOwnerOnly       WindowsACLMode = WindowsACLMode(osfsutil.ACLModeOwnerOnly)       // 仅受信任所有者/系统主体可访问
+	WindowsACLWriteRestricted WindowsACLMode = WindowsACLMode(osfsutil.ACLModeWriteRestricted) // 严禁非受信任主体具备写/删/改权位
+	WindowsACLPipeServerSafe  WindowsACLMode = WindowsACLMode(osfsutil.ACLModePipeServerSafe)  // 命名管道服务端：阻断非受信任主体抢注实例/改权限，放行合法双工 FILE_WRITE_DATA
 )
 
 // ParsedWindowsACE 表示从 Windows DACL 解码出的单条 ACE 纯数学视图。
