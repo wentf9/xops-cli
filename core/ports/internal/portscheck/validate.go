@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -360,4 +361,33 @@ func ValidateAuditEntryInput(fieldsValid bool, ts time.Time, rawReason string, e
 		return time.Time{}, "", FirstErr(PickIf[error](fieldsValid, nil, FieldErr(errInvalid, "audit_entry")), e2)
 	}
 	return ts.UTC().Round(0), reason, nil
+}
+
+// ValidatePrivilegeRequestFields 校验远端提权请求参数及可选 RE2 口令提示正则（ADR-018）：
+// 仅 su/doas 允许配置非空合法 RE2 PromptPattern（长度 1..256B）；sudo 协议采用随机令牌封套，设置时一律 fail-closed 拒绝。
+func ValidatePrivilegeRequestFields(
+	methodCode uint8,
+	methodValid, cmdValid bool,
+	targetUser algebraic.Option[option.Username],
+	timeout algebraic.Option[algebraic.Duration],
+	promptPattern algebraic.Option[string],
+	baseErr error,
+) error {
+	u, hasU := targetUser.Get()
+	d, hasD := timeout.Get()
+	if !methodValid || !cmdValid || (hasU && !u.IsValid()) || (hasD && !d.IsPositive()) {
+		return FieldErr(baseErr, "privilege_request")
+	}
+	if pat, hasP := promptPattern.Get(); hasP {
+		if methodCode == PrivilegeMethodSudoCode {
+			return domi18n.EF(baseErr, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "sudo_prompt_pattern"))
+		}
+		if len(pat) == 0 || len(pat) > MaxPromptPatternBytes || HasForbiddenControl(pat) {
+			return domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "prompt_pattern"))
+		}
+		if _, err := regexp.Compile(pat); err != nil {
+			return domi18n.WrapS(baseErr, err, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "prompt_pattern"), domi18n.BoundStr("value", pat))
+		}
+	}
+	return nil
 }

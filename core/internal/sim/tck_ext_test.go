@@ -227,6 +227,22 @@ func TestSim_TCK_VaultAndTransport(t *testing.T) {
 		})
 	})
 
+	t.Run("VaultControlRouter", func(t *testing.T) {
+		tck.RunVaultControlRouterSuite(t, tck.VaultControlRouterFixture{
+			NewRouter: func(t *testing.T) ports.VaultControlRouter {
+				r, err := sim.NewSimVaultControlRouter(map[string]ports.VaultControlPort{
+					"beta":  sim.NewUninitializedSimVault(sim.NewSeededRand(104)),
+					"alpha": sim.NewSimVault(sim.NewSeededRand(105)),
+				})
+				if err != nil {
+					t.Fatalf("NewSimVaultControlRouter: %v", err)
+				}
+				return r
+			},
+			ExpectedStores: []string{"alpha", "beta"},
+		})
+	})
+
 	t.Run("KeySigner", runKeySignerTCK)
 
 	t.Run("HostTrust", func(t *testing.T) {

@@ -96,6 +96,7 @@ type PrivilegeRequestSpec struct {
 	TargetUser     algebraic.Option[option.Username]    `json:"target_user,omitzero"`
 	NonInteractive bool                                 `json:"non_interactive,omitzero"`
 	Timeout        algebraic.Option[algebraic.Duration] `json:"timeout,omitzero"`
+	PromptPattern  algebraic.Option[string]             `json:"prompt_pattern,omitzero"`
 }
 
 // PrivilegeRequest 描述不含明文凭据的不可变远端提权请求；零值恒无效。
@@ -108,17 +109,15 @@ type PrivilegeRequest struct {
 	valid bool
 }
 
-// NewPrivilegeRequest 校验提权方式、命令计划、可选目标用户与可选正时长超时并构造不可变 PrivilegeRequest。
+// NewPrivilegeRequest 校验提权方式、命令计划、可选目标用户、可选正时长超时及仅限 su/doas 的可选 RE2 提示正则并构造不可变 PrivilegeRequest。
 func NewPrivilegeRequest(spec PrivilegeRequestSpec) (PrivilegeRequest, error) {
-	u, hasU := spec.TargetUser.Get()
-	d, hasD := spec.Timeout.Get()
-	if !spec.Method.IsValid() || !spec.Command.IsValid() || (hasU && !u.IsValid()) || (hasD && !d.IsPositive()) {
-		return PrivilegeRequest{}, pc.FieldErr(ErrInvalidArgument, "privilege_request")
+	if err := pc.ValidatePrivilegeRequestFields(uint8(spec.Method), spec.Method.IsValid(), spec.Command.IsValid(), spec.TargetUser, spec.Timeout, spec.PromptPattern, ErrInvalidArgument); err != nil {
+		return PrivilegeRequest{}, err
 	}
 	return PrivilegeRequest{s: spec, valid: true}, nil
 }
 func (r PrivilegeRequest) IsValid() bool {
-	return r.valid && r.s.Method.IsValid() && r.s.Command.IsValid()
+	return r.valid && r.s.Method.IsValid() && r.s.Command.IsValid() && (!r.s.PromptPattern.IsSome() || r.s.Method != PrivilegeMethodSudo)
 }
 func (r PrivilegeRequest) IsZero() bool                                  { return !r.IsValid() }
 func (r PrivilegeRequest) Method() PrivilegeMethod                       { return pc.OrZero(r.IsValid(), r.s.Method) }
@@ -126,8 +125,15 @@ func (r PrivilegeRequest) Command() execution.CommandPlan                { retur
 func (r PrivilegeRequest) TargetUser() algebraic.Option[option.Username] { return r.s.TargetUser }
 func (r PrivilegeRequest) NonInteractive() bool                          { return r.IsValid() && r.s.NonInteractive }
 func (r PrivilegeRequest) Timeout() algebraic.Option[algebraic.Duration] { return r.s.Timeout }
+func (r PrivilegeRequest) PromptPattern() algebraic.Option[string] {
+	return pc.OrZero(r.IsValid(), r.s.PromptPattern)
+}
 func (r PrivilegeRequest) Equal(o PrivilegeRequest) bool {
-	return r.IsValid() && o.IsValid() && r.s.Method == o.s.Method && r.s.Command.Equal(o.s.Command) && pc.OptEqualFunc(r.s.TargetUser, o.s.TargetUser, option.Username.Equal) && r.s.NonInteractive == o.s.NonInteractive && pc.OptEqualFunc(r.s.Timeout, o.s.Timeout, algebraic.Duration.Equal)
+	return r.IsValid() && o.IsValid() && r.s.Method == o.s.Method && r.s.Command.Equal(o.s.Command) &&
+		pc.OptEqualFunc(r.s.TargetUser, o.s.TargetUser, option.Username.Equal) &&
+		r.s.NonInteractive == o.s.NonInteractive &&
+		pc.OptEqualFunc(r.s.Timeout, o.s.Timeout, algebraic.Duration.Equal) &&
+		pc.OptEqualFunc(r.s.PromptPattern, o.s.PromptPattern, func(a, b string) bool { return a == b })
 }
 
 // PrivilegeEscalationPort 定义远端提权执行（sudo/su/doas）出站端口（P3-T2 <-> P4-T1 sshnet/priv）。

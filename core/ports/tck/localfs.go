@@ -70,6 +70,7 @@ func RunScopedRootFSSuite(t *testing.T, fx ScopedRootFSFixture) {
 		fsPort, dir := fx.NewRoot(t)
 		err := fsPort.WithRoot(dir, func(root ports.RootHandle) error {
 			verifyRootFileLifecycle(t, root, fx.CheckSymlink)
+			verifyPrivateFileReaderContract(t, root, fx.CheckSymlink)
 			return nil
 		})
 		requireNoErr(t, err, "WithRoot(CreateReadReplaceAppendAndSymlinkOps)")

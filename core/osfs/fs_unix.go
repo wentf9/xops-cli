@@ -4,6 +4,7 @@ package osfs
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -157,6 +158,49 @@ func verifyRegularFDUnix(fd int, rel string, clearNonblock bool) error {
 		return osfsutil.MapOSError(unix.SetNonblock(fd, false))
 	}
 	return nil
+}
+
+// openVerifiedPrivateFileOS 在 *os.Root 内以 O_RDONLY|O_NOFOLLOW|O_CLOEXEC 原子打开常规文件，
+// 并对同一已打开 fd 执行 fstat 强校验常规文件、st_uid == os.Geteuid()、st_mode & 0o077 == 0 与体积上限（ADR-018）。
+func openVerifiedPrivateFileOS(root *os.Root, dest pathalg.LocalRootedDest, limits ports.ReadLimits) (*os.File, int64, error) {
+	segs, fd := dest.Segments(), -1
+	if err := withParentDirFDUnix(root, segs[:len(segs)-1], func(parentFD int) (oErr error) {
+		fd, oErr = openatNoFollow(parentFD, dest.Base(), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		return mapUnixOpenError(oErr)
+	}); err != nil {
+		return nil, 0, err
+	}
+	size, err := verifyPrivateFileFDUnix(fd, dest.String(), limits.MaxBytes())
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, 0, err
+	}
+	return os.NewFile(uintptr(fd), dest.String()), size, nil
+}
+
+func verifyPrivateFileFDUnix(fd int, rel string, maxBytes int64) (int64, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return 0, osfsutil.MapOSError(err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return 0, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
+	}
+	if euid := os.Geteuid(); euid < 0 || uint64(st.Uid) != uint64(euid) {
+		return 0, domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions, domi18n.KeyCommonMismatch,
+			domi18n.Str("field", "uid"), domi18n.Int("expected", euid), domi18n.Uint64("actual", uint64(st.Uid)))
+	}
+	if perm := fs.FileMode(st.Mode) & fs.ModePerm; perm&0o077 != 0 {
+		return 0, domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions, domi18n.KeyCommonPermInvalid,
+			domi18n.Str("perm", fmt.Sprintf("0%03o", perm)))
+	}
+	if err := osfsutil.CheckReadSizeLimit(rel, st.Size, maxBytes); err != nil {
+		return 0, err
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		return 0, osfsutil.MapOSError(err)
+	}
+	return st.Size, nil
 }
 func mkdirSegmentInRootOS(root *os.Root, parentSegs []string, leaf string, mode fs.FileMode) error {
 	return withParentDirFDUnix(root, parentSegs, func(parentFD int) error { return mapUnixOpenError(unix.Mkdirat(parentFD, leaf, uint32(mode.Perm()))) })

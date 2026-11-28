@@ -114,6 +114,36 @@ func openLeafInRootWin(root *os.Root, dest pathalg.LocalRootedDest, access, disp
 	}
 	return f, err
 }
+
+// openVerifiedPrivateFileOS 在 *os.Root 沙箱内无重解析点跟进打开常规文件句柄，
+// 并对同一已打开句柄执行 GetSecurityInfo Owner-Only DACL 强校验与体积上限核验（ADR-018，零 TOCTOU）。
+func openVerifiedPrivateFileOS(root *os.Root, dest pathalg.LocalRootedDest, limits ports.ReadLimits) (*os.File, int64, error) {
+	segs := dest.Segments()
+	h, err := ntCreateInRootWin(root, segs[:len(segs)-1], dest.Base(), windows.FILE_GENERIC_READ|windows.READ_CONTROL, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, windows.FILE_ATTRIBUTE_NORMAL, false, windows.NO_INHERITANCE)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := validateWindowsHandle(h, dest.String(), false, true)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, 0, err
+	}
+	if err := verifyOwnerOnlyFileHandleWin(h, info.FileAttributes, dest.String()); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, 0, err
+	}
+	size := (int64(info.FileSizeHigh) << 32) | int64(info.FileSizeLow)
+	if err := osfsutil.CheckReadSizeLimit(dest.String(), size, limits.MaxBytes()); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, 0, err
+	}
+	f := os.NewFile(uintptr(h), dest.String())
+	if f == nil {
+		_ = windows.CloseHandle(h)
+		return nil, 0, osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "os.NewFile")
+	}
+	return f, size, nil
+}
 func openLeafInRootOS(r *os.Root, d pathalg.LocalRootedDest, op rootLeafOp, perm fs.FileMode) (*os.File, error) {
 	const ro, rw = windows.FILE_GENERIC_READ, windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
 	specs := [7]struct {

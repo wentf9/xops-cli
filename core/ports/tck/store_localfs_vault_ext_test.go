@@ -278,6 +278,7 @@ type memLockState struct {
 type memScopedRootFS struct {
 	mu       sync.Mutex
 	files    map[string][]byte
+	perms    map[string]fs.FileMode
 	modTimes map[string]time.Time
 	symlinks map[string]string
 	dirs     map[string]bool
@@ -287,6 +288,7 @@ type memScopedRootFS struct {
 func newMemScopedRootFS() *memScopedRootFS {
 	return &memScopedRootFS{
 		files:    make(map[string][]byte),
+		perms:    make(map[string]fs.FileMode),
 		modTimes: make(map[string]time.Time),
 		symlinks: make(map[string]string),
 		dirs:     map[string]bool{".": true},
@@ -389,7 +391,50 @@ func (h *memRootHandle) Rename(oldRel, newRel pathalg.LocalRootedDest) error {
 	return nil
 }
 
-func (h *memRootHandle) AtomicReplace(rel pathalg.LocalRootedDest, _ fs.FileMode, fn func(w io.Writer) error) error {
+func (h *memRootHandle) ReadVerifiedPrivateFile(rel pathalg.LocalRootedDest, limits ports.ReadLimits, fn func(box *secret.SecretBox) error) error {
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	if !rel.IsValid() {
+		return ports.ErrInvalidArgument
+	}
+	if !limits.IsValid() {
+		return ports.ErrInvalidReadLimits
+	}
+	h.fs.mu.Lock()
+	key := rel.String()
+	if _, isSym := h.fs.symlinks[key]; isSym {
+		h.fs.mu.Unlock()
+		return ports.ErrSymlinkRejected
+	}
+	if h.fs.dirs[key] {
+		h.fs.mu.Unlock()
+		return ports.ErrNotRegularFile
+	}
+	data, ok := h.fs.files[key]
+	if !ok {
+		h.fs.mu.Unlock()
+		return ports.ErrNotFound
+	}
+	perm := h.fs.perms[key]
+	if perm == 0 {
+		perm = 0o600
+	}
+	if perm&0o077 != 0 {
+		h.fs.mu.Unlock()
+		return ports.ErrPermissionDenied
+	}
+	if int64(len(data)) > limits.MaxBytes() {
+		h.fs.mu.Unlock()
+		return ports.ErrLimitExceeded
+	}
+	raw := bytes.Clone(data)
+	h.fs.mu.Unlock()
+	defer clear(raw)
+	return secret.WithBytes(raw, func(box *secret.SecretBox) error { return fn(box) })
+}
+
+func (h *memRootHandle) AtomicReplace(rel pathalg.LocalRootedDest, perm fs.FileMode, fn func(w io.Writer) error) error {
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
@@ -402,11 +447,15 @@ func (h *memRootHandle) AtomicReplace(rel pathalg.LocalRootedDest, _ fs.FileMode
 	}
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	h.fs.files[rel.String()] = bytes.Clone(buf.Bytes())
+	key := rel.String()
+	h.fs.files[key] = bytes.Clone(buf.Bytes())
+	if perm != 0 {
+		h.fs.perms[key] = perm.Perm()
+	}
 	return nil
 }
 
-func (h *memRootHandle) CreateExclusive(rel pathalg.LocalRootedDest, _ fs.FileMode, fn func(w io.Writer) error) error {
+func (h *memRootHandle) CreateExclusive(rel pathalg.LocalRootedDest, perm fs.FileMode, fn func(w io.Writer) error) error {
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
@@ -419,10 +468,14 @@ func (h *memRootHandle) CreateExclusive(rel pathalg.LocalRootedDest, _ fs.FileMo
 	}
 	h.fs.mu.Lock()
 	defer h.fs.mu.Unlock()
-	if _, exists := h.fs.files[rel.String()]; exists {
+	key := rel.String()
+	if _, exists := h.fs.files[key]; exists {
 		return ports.ErrAlreadyExists
 	}
-	h.fs.files[rel.String()] = bytes.Clone(buf.Bytes())
+	h.fs.files[key] = bytes.Clone(buf.Bytes())
+	if perm != 0 {
+		h.fs.perms[key] = perm.Perm()
+	}
 	return nil
 }
 
@@ -519,8 +572,12 @@ func (h *memRootHandle) Stat(rel pathalg.LocalRootedDest) (ports.LocalFileInfo, 
 		mt = tck.BaseTime()
 	}
 	if data, ok := h.fs.files[key]; ok {
+		perm := h.fs.perms[key]
+		if perm == 0 {
+			perm = 0o600
+		}
 		return ports.NewLocalFileInfo(ports.LocalFileInfoSpec{
-			Name: baseNameSlash(key), Size: int64(len(data)), Mode: 0o600, ModTime: mt,
+			Name: baseNameSlash(key), Size: int64(len(data)), Mode: perm, ModTime: mt,
 		})
 	}
 	if h.fs.dirs[key] {
@@ -1049,4 +1106,49 @@ func TestTCKVaultSignerAndTrustSuites(t *testing.T) {
 	if errors.Is(ports.ErrSecretNotFound, ports.ErrVaultLocked) {
 		t.Fatal("哨兵错误不得相等")
 	}
+
+	tck.RunVaultControlRouterSuite(t, tck.VaultControlRouterFixture{
+		NewRouter: func(*testing.T) ports.VaultControlRouter {
+			return &memVaultControlRouter{
+				stores: map[string]ports.VaultControlPort{
+					"secondary": &memVaultControlStub{store: "secondary"},
+					"default":   &memVaultControlStub{store: "default"},
+				},
+			}
+		},
+		ExpectedStores: []string{"default", "secondary"},
+	})
+}
+
+type memVaultControlStub struct{ store string }
+
+func (s *memVaultControlStub) Status(ctx context.Context) (ports.VaultStatus, error) {
+	if ctx == nil {
+		return zero[ports.VaultStatus](), ports.ErrNilContext
+	}
+	return ports.NewVaultStatus(ports.VaultStatusSpec{State: ports.VaultStateLocked, KnownStores: []string{s.store}})
+}
+func (*memVaultControlStub) Init(context.Context, *secret.SecretBox) error   { return nil }
+func (*memVaultControlStub) Unlock(context.Context, *secret.SecretBox) error { return nil }
+func (*memVaultControlStub) Lock(context.Context) error                      { return nil }
+
+type memVaultControlRouter struct {
+	stores map[string]ports.VaultControlPort
+}
+
+func (r *memVaultControlRouter) ControlFor(store string) (ports.VaultControlPort, error) {
+	if strings.TrimSpace(store) == "" {
+		return nil, ports.ErrInvalidArgument
+	}
+	ctrl, ok := r.stores[store]
+	if !ok {
+		return nil, ports.ErrNotFound
+	}
+	return ctrl, nil
+}
+
+func (r *memVaultControlRouter) ControlledStores() []string {
+	out := slices.Collect(maps.Keys(r.stores))
+	slices.Sort(out)
+	return out
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -138,6 +139,29 @@ func (h *simRootHandle) WithReadRegular(dest pathalg.LocalRootedDest, limits por
 	r, expire := memtree.NewScopedReader(data, limits.MaxBytes())
 	defer expire()
 	return fn(r, int64(len(data)))
+}
+
+// ReadVerifiedPrivateFile 实现 ports.PrivateFileReader，在纯内存沙箱中原子校验无软链、常规文件、
+// 仅属主权限（mode&0o077==0）与体积上限后，经 secret.WithBytes 在同步闭包内借出 *secret.SecretBox。
+//
+//xops:syncclosure
+//xops:borrowed
+func (h *simRootHandle) ReadVerifiedPrivateFile(dest pathalg.LocalRootedDest, limits ports.ReadLimits, fn func(box *secret.SecretBox) error) error {
+	if err := h.checkHandleFn(fn != nil, dest.IsValid()); err != nil {
+		return err
+	}
+	if !limits.IsValid() {
+		return ports.ErrInvalidReadLimits
+	}
+	var raw []byte
+	if err := h.withTree("fs.read", true, func() (e error) {
+		raw, e = h.tree.ReadPrivateRegularLocked(memtree.NormPath(dest.String()), limits)
+		return e
+	}); err != nil {
+		return err
+	}
+	defer clear(raw)
+	return secret.WithBytes(raw, func(box *secret.SecretBox) error { return fn(box) })
 }
 
 // CreateExclusive 独占创建常规文件；进入回调前先核验父目录与 O_EXCL/O_NOFOLLOW 约束，回调失败零残留。

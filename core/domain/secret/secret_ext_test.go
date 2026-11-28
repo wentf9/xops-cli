@@ -76,3 +76,33 @@ func TestExternalNonEmptyForEachInBorrowedScope(t *testing.T) {
 		t.Fatalf("ForEach 跨包同步闭包验证失败: total=%d err=%v", total, err)
 	}
 }
+
+// TestExternalNonWhitelistVerifierContract 验证非明文白名单包（如 cmd/xops、mcpruntime）
+// 可在零 //nolint: 与零明文消费白名单扩张下，在 WithBytes 借用作用域内构造并调用 secret.Verifier。
+func TestExternalNonWhitelistVerifierContract(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	var verifier *secret.Verifier
+	if err := secret.WithBytes([]byte("external-bearer-token"), func(box *secret.SecretBox) error {
+		var err error
+		verifier, err = secret.NewVerifier(key, box)
+		if err != nil {
+			return err
+		}
+		if !verifier.VerifyBox(box) {
+			t.Fatal("外置包在借用作用域内调用 VerifyBox 应返回 true")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("外置包构造 Verifier 失败: %v", err)
+	}
+	if !verifier.IsValid() || !verifier.VerifyBytes([]byte("external-bearer-token")) || verifier.VerifyBytes([]byte("wrong")) {
+		t.Fatal("外置包调用 VerifyBytes 核验结果异常")
+	}
+	verifier.Wipe()
+	if verifier.IsValid() || verifier.VerifyBytes([]byte("external-bearer-token")) {
+		t.Fatal("外置包 Wipe 后 Verifier 必须失效")
+	}
+}

@@ -25,6 +25,9 @@ func localPathToNativeOS(pathalg.LocalPathKind, string) (string, error) {
 func openLeafInRootOS(*os.Root, pathalg.LocalRootedDest, rootLeafOp, fs.FileMode) (*os.File, error) {
 	return nil, ports.ErrUnsupported
 }
+func openVerifiedPrivateFileOS(*os.Root, pathalg.LocalRootedDest, ports.ReadLimits) (*os.File, int64, error) {
+	return nil, 0, ports.ErrUnsupported
+}
 func ensureDirOS(string, fs.FileMode) error { return ports.ErrUnsupported }
 func openOperatorReadOS(string, pathalg.SymlinkPolicy) (*os.File, int64, error) {
 	return nil, 0, ports.ErrUnsupported

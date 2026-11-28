@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -367,4 +368,50 @@ func CollectMissingDirChain(
 		}
 		missing, cur = append(missing, item), parent
 	}
+}
+
+// ReadAllBoundedZeroing 在 maxBytes 字节上限内读取私密流 r 的全部内容；
+// 在切片扩容、超限或发生任意读取错误时均对所有中间缓冲执行 clear() 零化，防止机密字节残余堆内存。
+func ReadAllBoundedZeroing(r io.Reader, sizeHint, maxBytes int64, dest string) ([]byte, error) {
+	if r == nil {
+		return nil, ErrFieldNil(ports.ErrInvalidArgument, "reader")
+	}
+	if maxBytes <= 0 {
+		return nil, ports.ErrInvalidReadLimits
+	}
+	const maxPrealloc int64 = 1 << 20
+	initCap := min(max(sizeHint, 0), maxBytes, maxPrealloc)
+	out := make([]byte, 0, int(initCap))
+	var chunk [4096]byte
+	defer clear(chunk[:])
+	for {
+		n, err := r.Read(chunk[:])
+		if n > 0 {
+			if int64(len(out)) > maxBytes-int64(n) {
+				clear(out)
+				over := PickIf(maxBytes < math.MaxInt64, maxBytes+1, math.MaxInt64)
+				return nil, domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyCommonSizeLimit, domi18n.BoundStr("kind", dest), domi18n.Int64("size", over), domi18n.Int64("limit", maxBytes))
+			}
+			out = appendZeroingOld(out, chunk[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if err != nil {
+			clear(out)
+			return nil, MapOSError(err)
+		}
+	}
+}
+
+func appendZeroingOld(dst, src []byte) []byte {
+	if len(dst)+len(src) <= cap(dst) {
+		return append(dst, src...)
+	}
+	nextCap := max(len(dst)+len(src), cap(dst)*2)
+	grown := make([]byte, len(dst)+len(src), nextCap)
+	copy(grown, dst)
+	copy(grown[len(dst):], src)
+	clear(dst)
+	return grown
 }

@@ -19,6 +19,7 @@ import (
 // 端口层边界校验上限与常量。
 const (
 	MaxTokenLen                 = 128
+	MaxPromptPatternBytes       = 256
 	MaxDetailBytes              = 512
 	MaxEnvCount                 = 256
 	MaxEnvValBytes              = 8192

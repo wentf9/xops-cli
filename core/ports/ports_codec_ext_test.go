@@ -463,10 +463,10 @@ func TestDownstreamPortJSONCodecs(t *testing.T) {
 		Method: ports.PrivilegeMethodSudo, Command: cmd, TargetUser: algebraic.Some(u),
 		NonInteractive: true, Timeout: algebraic.Some(algebraic.FromStdDuration(10 * time.Second)),
 	})
-	if err != nil || !preq.NonInteractive() {
+	if err != nil || !preq.NonInteractive() || !preq.PromptPattern().IsNone() {
 		t.Fatalf("NewPrivilegeRequest 失败: (%v, %v)", preq, err)
 	}
-	assertJSONRoundTrip(t, "PrivilegeRequest", preq, `{"method":"invalid"}`, `{"method":"sudo","extra":1}`)
+	verifyPrivilegeRequestPromptPatternCodecs(t, cmd, preq)
 
 	sprob, err := ports.NewShellProbeResult(ports.ShellProbeResultSpec{
 		Dialect: execution.DialectPOSIX, Interpreter: execution.InterpreterBash,
@@ -479,6 +479,42 @@ func TestDownstreamPortJSONCodecs(t *testing.T) {
 		`{"dialect":"posix","interpreter":"cmd","probe_stage":1}`,
 		`{"dialect":"posix","interpreter":"bash","probe_stage":3}`,
 	)
+}
+
+func verifyPrivilegeRequestPromptPatternCodecs(t *testing.T, cmd execution.CommandPlan, baseSudo ports.PrivilegeRequest) {
+	t.Helper()
+	rawSudo := assertJSONRoundTrip(t, "PrivilegeRequest(sudo)", baseSudo,
+		`{"method":"invalid"}`,
+		`{"method":"sudo","extra":1}`,
+		`{"method":"sudo","command":{"kind":"command","profile":{"interpreter":"server","login":"inherit"},"command":"id"},"prompt_pattern":"[Pp]assword:"}`,
+		`{"method":"su","command":{"kind":"command","profile":{"interpreter":"server","login":"inherit"},"command":"id"},"prompt_pattern":""}`,
+		`{"method":"su","command":{"kind":"command","profile":{"interpreter":"server","login":"inherit"},"command":"id"},"prompt_pattern":"[unclosed"}`,
+	)
+	if strings.Contains(string(rawSudo), "prompt_pattern") {
+		t.Fatalf("未设置 PromptPattern 时须经 omitzero 省略: %s", rawSudo)
+	}
+	for _, meth := range []ports.PrivilegeMethod{ports.PrivilegeMethodSu, ports.PrivilegeMethodDoas} {
+		preqPat, pErr := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+			Method: meth, Command: cmd, PromptPattern: algebraic.Some(`(?i)password:\s*$`),
+		})
+		if pErr != nil {
+			t.Fatalf("NewPrivilegeRequest(%s+prompt_pattern) 失败: %v", meth, pErr)
+		}
+		if pat, ok := preqPat.PromptPattern().Get(); !ok || pat != `(?i)password:\s*$` || preqPat.Equal(baseSudo) {
+			t.Fatalf("PromptPattern 构造或 Equal 异常: pat=%q ok=%v", pat, ok)
+		}
+		assertJSONRoundTrip(t, "PrivilegeRequest("+meth.String()+"+prompt_pattern)", preqPat)
+	}
+	badSpecs := []ports.PrivilegeRequestSpec{
+		{Method: ports.PrivilegeMethodSudo, Command: cmd, PromptPattern: algebraic.Some(`password:`)},
+		{Method: ports.PrivilegeMethodSu, Command: cmd, PromptPattern: algebraic.Some(strings.Repeat("a", 257))},
+		{Method: ports.PrivilegeMethodDoas, Command: cmd, PromptPattern: algebraic.Some("pass\nword:")},
+	}
+	for i, sp := range badSpecs {
+		if _, bErr := ports.NewPrivilegeRequest(sp); !errors.Is(bErr, ports.ErrInvalidArgument) {
+			t.Fatalf("bad PromptPattern spec #%d 必须返回 ErrInvalidArgument: %v", i, bErr)
+		}
+	}
 }
 
 func TestEmptySliceNilNormalization(t *testing.T) {

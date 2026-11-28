@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
@@ -159,6 +160,18 @@ type RootHandle interface {
 	// Chtimes 修改沙箱内常规文件或目录的访问与修改时间（拒绝符号链接、零值及超出 RFC 3339 年份 [1,9999] 的时间戳，支撑 scp -p）。
 	Chtimes(dest pathalg.LocalRootedDest, atime, mtime time.Time) error
 	Remove(dest pathalg.LocalRootedDest) error
+}
+
+// PrivateFileReader 定义句柄级原子私密文件校验读取的可选窄接口（ADR-018）：
+// 由具备宿主权限/DACL 核验能力的 RootHandle 实现（如 core/osfs 与 core/internal/sim），
+// 既支持零 TOCTOU 读取私密文件至借用 *secret.SecretBox，又保持既有最小化 RootHandle 故障桩零破坏。
+type PrivateFileReader interface {
+	// ReadVerifiedPrivateFile 以句柄级权限校验读取沙箱内常规私密文件并在同步闭包内借出 *secret.SecretBox；
+	// 严格拒绝符号链接/重解析点、非常规文件、宽权限/非当前用户所有（Unix fstat uid==euid 且 mode&0o077==0；
+	// Windows 同一句柄 GetSecurityInfo Owner-Only DACL）及超限体积，退出（含 panic）前无条件清零所有中间缓冲。
+	//xops:syncclosure
+	//xops:borrowed
+	ReadVerifiedPrivateFile(dest pathalg.LocalRootedDest, limits ReadLimits, fn func(box *secret.SecretBox) error) error
 }
 
 // ScopedRootFS 定义基于 Go *os.Root 的沙箱本地文件系统出站端口（ADR-007）。

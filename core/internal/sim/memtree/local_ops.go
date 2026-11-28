@@ -291,3 +291,21 @@ func (t *Tree) CreateSymlinkLocalLocked(link pathalg.LocalRootedDest, target str
 	t.Nodes[abs] = &Node{Kind: ports.RemoteFileSymlink, Mode: fs.ModeSymlink | 0o777, Target: target, ModTime: t.Now(), Ino: t.AllocIno()}
 	return nil
 }
+
+// ReadPrivateRegularLocked 在树锁保护下原子校验无软链、常规文件、仅属主权限（mode&0o077==0）与体积上限并返回数据副本。
+func (t *Tree) ReadPrivateRegularLocked(abs string, limits ports.ReadLimits) ([]byte, error) {
+	_, node, err := t.WalkPathLocked(abs, false, false, true)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case node.Kind != ports.RemoteFileRegular:
+		return nil, ports.ErrNotRegularFile
+	case node.Mode.Perm()&0o077 != 0:
+		return nil, ports.ErrPermissionDenied
+	case int64(len(node.Data)) > limits.MaxBytes():
+		return nil, ports.ErrLimitExceeded
+	default:
+		return bytes.Clone(node.Data), nil
+	}
+}

@@ -78,6 +78,14 @@ type VaultControlPort interface {
 	Status(ctx context.Context) (VaultStatus, error)
 }
 
+// VaultControlRouter 定义面向多离线凭据库实例的按存储名控制面路由出站端口（ADR-018）。
+// 保留既有 VaultControlPort 单库契约零破坏，支撑 M1-T4 / M2-T1 按配置 store 名路由至对应后端控制器；
+// 未登记或非法 store 名须失败关闭返回 ErrNotFound / ErrInvalidArgument，ControlledStores 须返回按字典序排序去重的防御性副本。
+type VaultControlRouter interface {
+	ControlFor(store string) (VaultControlPort, error)
+	ControlledStores() []string
+}
+
 // PublicKeyInfoSpec 是构造不可变 PublicKeyInfo 的显式入参规格。
 type PublicKeyInfoSpec struct {
 	Algorithm   string

@@ -296,11 +296,25 @@ func verifyOwnerOnlyPathByHandle(path string, expectDir, expectSocket bool, curr
 	}
 	return verifySecurityDescriptorACL(sd, currSID, WindowsACLOwnerOnly, attrs, expectDir, expectSocket, path, ErrInsecurePermissions)
 }
+
+// verifyOwnerOnlyFileHandleWin 对同一已打开的常规文件句柄直接调用 GetSecurityInfo 校验 Owner-Only DACL，
+// 失败时同时包装 ports.ErrPermissionDenied 与 ErrInsecurePermissions（零路径重开 TOCTOU）。
+func verifyOwnerOnlyFileHandleWin(handle windows.Handle, attrs uint32, path string) error {
+	currSID, err := CurrentProcessUserSID()
+	if err != nil {
+		return domi18n.WrapSentinel(ports.ErrPermissionDenied, osfsutil.WrapOp(ErrInsecurePermissions, err, "CurrentProcessUserSID"))
+	}
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return domi18n.WrapSentinel(ports.ErrPermissionDenied, osfsutil.WrapOp(ErrInsecurePermissions, err, "GetSecurityInfo"))
+	}
+	return verifySecurityDescriptorACL(sd, currSID, WindowsACLOwnerOnly, attrs, false, false, path, ports.ErrPermissionDenied)
+}
 func verifySecurityDescriptorACL(sd *windows.SECURITY_DESCRIPTOR, currSID *windows.SID, mode WindowsACLMode, attrs uint32, expectDir, allowReparse bool, path string, sentinel error) error {
 	owner, _, oErr := sd.Owner()
 	dacl, _, dErr := sd.DACL()
 	if oErr != nil || owner == nil || dErr != nil || dacl == nil {
-		return domi18n.EF(sentinel, domi18n.KeyOSFSDACLCheckFailed, domi18n.BoundStr("path", path))
+		return osfsutil.WrapWinACLError(sentinel, nil, ErrInsecurePermissions, path)
 	}
 	aces, err := parseWindowsACL(dacl, currSID)
 	if err != nil {

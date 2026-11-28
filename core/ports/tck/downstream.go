@@ -3,12 +3,14 @@ package tck
 import (
 	"bytes"
 	"context"
+	"slices"
+	"testing"
+
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
-	"testing"
 )
 
 // EnvFixture 描述 EnvPort 契约测试夹具。
@@ -37,6 +39,13 @@ type SSHAgentFixture struct {
 // VaultControlFixture 描述 VaultControlPort 生命周期契约测试夹具。
 type VaultControlFixture struct {
 	NewUninitialized func(t *testing.T) ports.VaultControlPort
+}
+
+// VaultControlRouterFixture 描述多库 VaultControlRouter 按存储名控制面路由契约测试夹具。
+type VaultControlRouterFixture struct {
+	NewRouter      func(t *testing.T) ports.VaultControlRouter
+	ExpectedStores []string // 期望 ControlledStores() 返回的规范有序存储名集合（至少 1 项）
+	MissingStore   string   // 未注册存储名（默认 "missing-vault-store"）
 }
 
 // PrivilegeEscalationFixture 描述 PrivilegeEscalationPort 契约测试夹具。
@@ -191,6 +200,41 @@ func RunVaultControlSuite(t *testing.T, fx VaultControlFixture) {
 	})
 }
 
+// RunVaultControlRouterSuite 验证多库 VaultControlRouter 的有序防御性清单、参数守卫与独立路由控制契约。
+func RunVaultControlRouterSuite(t *testing.T, fx VaultControlRouterFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewRouter != nil && len(fx.ExpectedStores) > 0, "VaultControlRouterFixture 缺少必需字段")
+	t.Run("RouteAndDefensiveStores", func(t *testing.T) {
+		router := fx.NewRouter(t)
+		want := slices.Clone(fx.ExpectedStores)
+		slices.Sort(want)
+		want = slices.Compact(want)
+		got := router.ControlledStores()
+		requireTrue(t, slices.Equal(got, want), "ControlledStores 须返回按字典序排序去重的存储清单")
+		got[0] = "mutated-outside"
+		requireTrue(t, slices.Equal(router.ControlledStores(), want), "修改 ControlledStores 返回切片不得污染路由器状态")
+
+		_, err := router.ControlFor("")
+		requireErr(t, err, "ControlFor(空存储名) 须失败关闭")
+		missing := fx.MissingStore
+		if missing == "" {
+			missing = "missing-vault-store"
+		}
+		_, err = router.ControlFor(missing)
+		requireErrIs(t, err, ports.ErrNotFound, "ControlFor(未注册存储) 须返回 ErrNotFound")
+
+		ctx := context.Background()
+		for _, store := range want {
+			ctrl, cErr := router.ControlFor(store)
+			requireNoErr(t, cErr, "ControlFor("+store+")")
+			requireTrue(t, ctrl != nil, "ControlFor 返回控制器不能为 nil")
+			st, sErr := ctrl.Status(ctx)
+			requireNoErr(t, sErr, "routed Status("+store+")")
+			requireTrue(t, st.IsValid(), "路由控制器 Status 必须有效")
+		}
+	})
+}
+
 // RunPrivilegeEscalationSuite 验证 PrivilegeEscalationPort 参数守卫、借用口令校验与执行结果契约（0 box.Use）。
 func RunPrivilegeEscalationSuite(t *testing.T, fx PrivilegeEscalationFixture) {
 	t.Helper()
@@ -204,6 +248,16 @@ func RunPrivilegeEscalationSuite(t *testing.T, fx PrivilegeEscalationFixture) {
 			Command: MustCommandPlan(t, "id"),
 		})
 		requireNoErr(t, err, "NewPrivilegeRequest")
+		// 验证 PromptPattern 构造契约：仅 su/doas 允许合法 RE2，sudo 或非法正则必须 fail-closed 拒绝。
+		_, sudoPatErr := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+			Method: ports.PrivilegeMethodSudo, Command: MustCommandPlan(t, "id"), PromptPattern: algebraic.Some(`password:`),
+		})
+		requireErrIs(t, sudoPatErr, ports.ErrInvalidArgument, "sudo 设置 PromptPattern 须返回 ErrInvalidArgument")
+		suPatReq, suPatErr := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+			Method: ports.PrivilegeMethodSu, Command: MustCommandPlan(t, "id"), PromptPattern: algebraic.Some(`(?i)password:`),
+		})
+		requireNoErr(t, suPatErr, "su 合法 PromptPattern")
+		requireTrue(t, suPatReq.IsValid() && suPatReq.PromptPattern().IsSome(), "su PromptPattern 应保留")
 		var nilCtx context.Context
 		var zeroReq ports.PrivilegeRequest
 		var zeroBox secret.SecretBox

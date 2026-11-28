@@ -100,9 +100,10 @@ func (a *SimSSHAgent) SignWithAgent(ctx context.Context, spec algebraic.Option[i
 //xops:failclosed
 type SimPrivilegeEscalator struct {
 	simBase
-	requirePass bool
-	passHash    [32]byte
-	outcome     execution.ExecutionOutcome
+	requirePass       bool
+	passHash          [32]byte
+	outcome           execution.ExecutionOutcome
+	lastPromptPattern algebraic.Option[string]
 }
 
 // NewSimPrivilegeEscalator 创建默认免密放行的远端提权仿真器。
@@ -124,6 +125,11 @@ func (p *SimPrivilegeEscalator) SetOutcome(out execution.ExecutionOutcome) {
 	p.withLock(func() { p.outcome = out })
 }
 
+// LastPromptPattern 返回最近一次 RunPrivileged 请求携带的可选 PromptPattern（供测试观测）。
+func (p *SimPrivilegeEscalator) LastPromptPattern() algebraic.Option[string] {
+	return withLockRet(&p.simBase, algebraic.None[string](), func() algebraic.Option[string] { return p.lastPromptPattern })
+}
+
 // RunPrivileged 通过借用的 opener 打开远端会话并校验可选提权口令（参数级 //xops:borrowed 静态审计零逃逸）。
 func (p *SimPrivilegeEscalator) RunPrivileged(
 	ctx context.Context,
@@ -141,7 +147,10 @@ func (p *SimPrivilegeEscalator) RunPrivileged(
 	var needPass bool
 	var wantHash [32]byte
 	var customOut execution.ExecutionOutcome
-	p.withLock(func() { needPass, wantHash, customOut = p.requirePass, p.passHash, p.outcome })
+	p.withLock(func() {
+		needPass, wantHash, customOut = p.requirePass, p.passHash, p.outcome
+		p.lastPromptPattern = req.PromptPattern()
+	})
 	if needPass {
 		if req.NonInteractive() || password == nil {
 			return nil, ports.ErrAuthFailed

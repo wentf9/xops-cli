@@ -17,6 +17,13 @@ const (
 	globClass
 )
 
+const (
+	globErrNone uint8 = iota
+	globErrInvalidChars
+	globErrUnclosedClass
+	globErrInvalidRange
+)
+
 type runeRange struct{ lo, hi rune }
 
 type globToken struct {
@@ -59,6 +66,16 @@ func MatchGlob(pattern, target string, baseErr error) (bool, error) {
 	return matchCompiledGlob(tokens, []rune(target)), nil
 }
 
+// MatchValidatedGlobRunes 对已校验 UTF-8 Glob 模式与目标码点切片执行无错误返回匹配（供黑名单匹配器复用）；
+// 若模式异常（按构造期不变量理论上不可达），严格按黑名单失败关闭语义返回 true。
+func MatchValidatedGlobRunes(pattern string, rs []rune) bool {
+	tokens, errKind, _, _ := compileGlobRaw(pattern)
+	if errKind != globErrNone {
+		return true
+	}
+	return matchCompiledGlob(tokens, rs)
+}
+
 func matchCompiledGlob(tokens []globToken, rs []rune) bool {
 	ti, si, starTi, starSi := 0, 0, -1, 0
 	for si < len(rs) {
@@ -81,40 +98,56 @@ func matchCompiledGlob(tokens []globToken, rs []rune) bool {
 }
 
 func compileGlob(pattern string, baseErr error) ([]globToken, error) {
-	if pattern == "" || HasInvalidUTF8OrControl(pattern) {
+	tokens, errKind, lo, hi := compileGlobRaw(pattern)
+	switch errKind {
+	case globErrNone:
+		return tokens, nil
+	case globErrInvalidChars:
 		return nil, domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "pattern"))
+	case globErrUnclosedClass:
+		return nil, domi18n.EF(baseErr, domi18n.KeyPathalgGlobUnclosed)
+	case globErrInvalidRange:
+		return nil, domi18n.EF(baseErr, domi18n.KeyPathalgGlobRangeInvalid, domi18n.BoundStr("lo", string(lo)), domi18n.BoundStr("hi", string(hi)))
+	default:
+		return nil, baseErr
+	}
+}
+
+func compileGlobRaw(pattern string) ([]globToken, uint8, rune, rune) {
+	if pattern == "" || HasInvalidUTF8OrControl(pattern) {
+		return nil, globErrInvalidChars, 0, 0
 	}
 	runes := []rune(pattern)
 	tokens := make([]globToken, 0, len(runes))
 	for i := 0; i < len(runes); {
-		tok, next, err := parseNextGlobToken(runes, i, baseErr)
-		if err != nil {
-			return nil, err
+		tok, next, errKind, lo, hi := parseNextGlobTokenRaw(runes, i)
+		if errKind != globErrNone {
+			return nil, errKind, lo, hi
 		}
 		if tok.kind != globStar || len(tokens) == 0 || tokens[len(tokens)-1].kind != globStar {
 			tokens = append(tokens, tok)
 		}
 		i = next
 	}
-	return tokens, nil
+	return tokens, globErrNone, 0, 0
 }
 
-func parseNextGlobToken(runes []rune, idx int, baseErr error) (globToken, int, error) {
+func parseNextGlobTokenRaw(runes []rune, idx int) (globToken, int, uint8, rune, rune) {
 	switch runes[idx] {
 	case '*':
-		return globToken{kind: globStar}, idx + 1, nil
+		return globToken{kind: globStar}, idx + 1, globErrNone, 0, 0
 	case '?':
-		return globToken{kind: globAny}, idx + 1, nil
+		return globToken{kind: globAny}, idx + 1, globErrNone, 0, 0
 	case '[':
-		return parseGlobCharClass(runes, idx+1, baseErr)
+		return parseGlobCharClassRaw(runes, idx+1)
 	default:
-		return globToken{kind: globLiteral, lit: runes[idx]}, idx + 1, nil
+		return globToken{kind: globLiteral, lit: runes[idx]}, idx + 1, globErrNone, 0, 0
 	}
 }
 
-func parseGlobCharClass(runes []rune, i int, baseErr error) (globToken, int, error) {
+func parseGlobCharClassRaw(runes []rune, i int) (globToken, int, uint8, rune, rune) {
 	if i >= len(runes) {
-		return globToken{}, 0, domi18n.EF(baseErr, domi18n.KeyPathalgGlobUnclosed)
+		return globToken{}, 0, globErrUnclosedClass, 0, 0
 	}
 	negated := runes[i] == '^' || runes[i] == '!'
 	if negated {
@@ -123,27 +156,27 @@ func parseGlobCharClass(runes []rune, i int, baseErr error) (globToken, int, err
 	var ranges []runeRange
 	for i < len(runes) {
 		if runes[i] == ']' && len(ranges) > 0 {
-			return globToken{kind: globClass, negated: negated, ranges: ranges}, i + 1, nil
+			return globToken{kind: globClass, negated: negated, ranges: ranges}, i + 1, globErrNone, 0, 0
 		}
-		rg, next, err := parseGlobRuneRange(runes, i, baseErr)
-		if err != nil {
-			return globToken{}, 0, err
+		rg, next, errKind := parseGlobRuneRangeRaw(runes, i)
+		if errKind != globErrNone {
+			return globToken{}, 0, errKind, rg.lo, rg.hi
 		}
 		ranges, i = append(ranges, rg), next
 	}
-	return globToken{}, 0, domi18n.EF(baseErr, domi18n.KeyPathalgGlobUnclosed)
+	return globToken{}, 0, globErrUnclosedClass, 0, 0
 }
 
-func parseGlobRuneRange(runes []rune, idx int, baseErr error) (runeRange, int, error) {
+func parseGlobRuneRangeRaw(runes []rune, idx int) (runeRange, int, uint8) {
 	lo := runes[idx]
 	if idx+2 < len(runes) && runes[idx+1] == '-' && runes[idx+2] != ']' {
 		hi := runes[idx+2]
 		if hi < lo {
-			return runeRange{}, 0, domi18n.EF(baseErr, domi18n.KeyPathalgGlobRangeInvalid, domi18n.BoundStr("lo", string(lo)), domi18n.BoundStr("hi", string(hi)))
+			return runeRange{lo: lo, hi: hi}, 0, globErrInvalidRange
 		}
-		return runeRange{lo: lo, hi: hi}, idx + 3, nil
+		return runeRange{lo: lo, hi: hi}, idx + 3, globErrNone
 	}
-	return runeRange{lo: lo, hi: lo}, idx + 1, nil
+	return runeRange{lo: lo, hi: lo}, idx + 1, globErrNone
 }
 
 // SanitizePromptText 将 C0/DEL/C1 控制字符、Unicode 行/段分隔符（U+2028/U+2029）、

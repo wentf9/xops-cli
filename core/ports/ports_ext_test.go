@@ -295,7 +295,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	if dur.Applied() || dur.Durable() || htc.IsTrusted() || mresp.Alive() ||
 		ranc.Matches(ranc) || pres.Succeeded() || creq.Risk() != security.RiskUnknown ||
 		aresp.Approved() || aresp.Verdict() != security.VerdictDeny ||
-		vstat.IsUnlocked() || sshfp.Authenticated() || preq.NonInteractive() ||
+		vstat.IsUnlocked() || sshfp.Authenticated() || preq.NonInteractive() || !preq.PromptPattern().IsNone() ||
 		sprob.LaunchProfile().IsValid() || !jgs.Corrupt() || jgs.Err() == nil || jgs.Generation() != 0 {
 		t.Fatal("零值安全谓词必须严格失败关闭")
 	}

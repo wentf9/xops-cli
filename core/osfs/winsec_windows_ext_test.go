@@ -13,6 +13,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"golang.org/x/sys/windows"
@@ -187,5 +188,80 @@ func TestWindowsScopedFSRootPinnedBlocksLiveRename(t *testing.T) {
 		if err := osfs.VerifyOwnerOnlyFileByHandle(filepath.Join(origDir, "nested", "sub", rel), currSID); err != nil {
 			t.Fatalf("Windows 根内文件 %s 未通过 Owner-Only DACL 校验: %v", rel, err)
 		}
+	}
+}
+
+// TestWindowsReadVerifiedPrivateFileACL 验证 Windows 句柄级 ReadVerifiedPrivateFile 对 Owner-Only 文件放行，
+// 并在 DACL 额外授予 Everyone (WinWorldSid) 读权限后同时返回 ErrPermissionDenied 与 ErrInsecurePermissions。
+func TestWindowsReadVerifiedPrivateFileACL(t *testing.T) {
+	base := t.TempDir()
+	rootDir := mustLocalDir(t, base)
+	fsPort := osfs.NewScopedRootFS()
+	dest := mustLocalDest(t, "priv.key")
+	lim, err := ports.NewReadLimits(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsPort.WithRoot(rootDir, func(root ports.RootHandle) error {
+		return root.CreateExclusive(dest, 0o600, func(w io.Writer) error {
+			_, wErr := w.Write([]byte("win-private-material"))
+			return wErr
+		})
+	}); err != nil {
+		t.Fatalf("CreateExclusive(priv.key) 失败: %v", err)
+	}
+
+	if err := osfs.ReadVerifiedPrivateFile(fsPort, rootDir, dest, lim, func(box *secret.SecretBox) error {
+		return secret.WithBytes([]byte("win-private-material"), func(want *secret.SecretBox) error {
+			if !box.Equal(want) {
+				t.Fatal("Windows ReadVerifiedPrivateFile 读取内容不匹配")
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("Windows Owner-Only ReadVerifiedPrivateFile 失败: %v", err)
+	}
+
+	// 将 priv.key 的 DACL 放宽为包含 WinWorldSid (Everyone) 读权限，验证句柄级 GetSecurityInfo 立即拦截。
+	grantWorldReadWin(t, filepath.Join(base, "priv.key"))
+	err = osfs.ReadVerifiedPrivateFile(fsPort, rootDir, dest, lim, func(*secret.SecretBox) error {
+		t.Fatal("宽 DACL 文件不得进入回调")
+		return nil
+	})
+	if !errors.Is(err, ports.ErrPermissionDenied) || !errors.Is(err, osfs.ErrInsecurePermissions) {
+		t.Fatalf("宽 DACL ReadVerifiedPrivateFile = %v, 期望同时命中 ErrPermissionDenied 与 ErrInsecurePermissions", err)
+	}
+}
+
+func grantWorldReadWin(t *testing.T, fullPath string) {
+	t.Helper()
+	currSID, err := osfs.CurrentProcessUserSID()
+	if err != nil {
+		t.Fatalf("CurrentProcessUserSID: %v", err)
+	}
+	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatalf("CreateWellKnownSid(WinWorldSid): %v", err)
+	}
+	dacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL, AccessMode: windows.SET_ACCESS, Inheritance: windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_USER, TrusteeValue: windows.TrusteeValueFromSID(currSID)},
+		},
+		{
+			AccessPermissions: windows.GENERIC_READ, AccessMode: windows.SET_ACCESS, Inheritance: windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_WELL_KNOWN_GROUP, TrusteeValue: windows.TrusteeValueFromSID(worldSID)},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ACLFromEntries: %v", err)
+	}
+	h, _, err := osfs.OpenObjectHandleNoFollow(fullPath, windows.READ_CONTROL|windows.WRITE_DAC)
+	if err != nil {
+		t.Fatalf("OpenObjectHandleNoFollow: %v", err)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatalf("SetSecurityInfo(world read): %v", err)
 	}
 }
