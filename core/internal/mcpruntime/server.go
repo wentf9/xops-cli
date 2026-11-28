@@ -34,7 +34,6 @@ const (
 	defaultMaxHTTPSessions    = 64
 	defaultMaxAuthConcurrency = 64   // 默认独立 HTTP Bearer 鉴权并发槽上限
 	maxAllowedAuthConcurrency = 4096 // HTTP Bearer 鉴权并发槽硬上限
-	maxBearerTokenBytes       = 4096 // 单次 HTTP Bearer 令牌核验最大字节上限
 	defaultHTTPReadHeaderTime = 10 * time.Second
 	defaultHTTPShutdownTime   = 5 * time.Second
 )

@@ -1,12 +1,38 @@
 package secret
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
+	"unicode/utf8"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
+
+// MaxBearerTokenBytes 定义 HTTP Bearer 令牌的合法最大字节长度（单源与 mcpruntime HTTP 鉴权对齐）。
+const MaxBearerTokenBytes = 4096
+
+// ErrEmptyBearerToken 表示 Bearer 令牌内容为空（含仅包含单个行尾换行符的 token_file）。
+var ErrEmptyBearerToken = domi18n.Sentinel(domi18n.KeySecretEmptyBearerToken)
+
+// ErrInvalidBearerToken 表示 Bearer 令牌超长、包含非法 UTF-8、空白或控制字符。
+var ErrInvalidBearerToken = domi18n.Sentinel(domi18n.KeySecretInvalidBearerToken)
+
+// IsValidBearerToken 校验原始字节是否满足可见、无空白、无控制字符的合法 UTF-8 Bearer 令牌语法
+// （非空、长度 <= MaxBearerTokenBytes、合法 UTF-8 且不含 <=0x20 或 0x7f 字节）。
+func IsValidBearerToken(raw []byte) bool {
+	if len(raw) == 0 || len(raw) > MaxBearerTokenBytes || !utf8.Valid(raw) {
+		return false
+	}
+	for _, b := range raw {
+		if b <= 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
 
 // Verifier 是并发安全（生命周期内只读、零 sync/atomic）、零明文驻留的常量时间机密核验器（ADR-018）。
 //
@@ -53,6 +79,81 @@ func NewVerifier(
 		return nil, err
 	}
 	return &Verifier{key: key, expectedMAC: expected, valid: true}, nil
+}
+
+// NewBearerTokenVerifier 严格原样校验借用 SecretBox 中的精确 Bearer 令牌（不剥离换行符）并构造 *Verifier；
+// 适用于 token_env 或已精确提取的令牌，空令牌返回包装 ErrSecretInvalid 与 ErrEmptyBearerToken 的错误，
+// 语法非法或超长返回包装 ErrSecretInvalid 与 ErrInvalidBearerToken 的错误（零明文驻留、零白名单扩张）。
+func NewBearerTokenVerifier(
+	key [sha256.Size]byte,
+	//xops:borrowed
+	box *SecretBox,
+) (*Verifier, error) {
+	return newBearerVerifierFromBox(key, box, false)
+}
+
+// NewBearerTokenFileVerifier 在 SecretBox.Use 作用域内剥离至多一个末尾 "\r\n" 或 "\n" 后，
+// 严格校验非空与 IsValidBearerToken 并单次计算 HMAC-SHA256 构造 *Verifier（专供 token_file 使用）；
+// 绝不吞并双换行或首尾空白，失败时返回包装 ErrSecretInvalid 与 ErrEmptyBearerToken / ErrInvalidBearerToken 的静态结构化错误。
+func NewBearerTokenFileVerifier(
+	key [sha256.Size]byte,
+	//xops:borrowed
+	box *SecretBox,
+) (*Verifier, error) {
+	return newBearerVerifierFromBox(key, box, true)
+}
+
+func newBearerVerifierFromBox(
+	key [sha256.Size]byte,
+	//xops:borrowed
+	box *SecretBox,
+	stripSingleEOL bool,
+) (*Verifier, error) {
+	if key == ([sha256.Size]byte{}) {
+		return nil, domi18n.EF(ErrSecretInvalid, domi18n.KeyCommonZeroEntropy)
+	}
+	if box == nil {
+		return nil, ErrSecretInvalid
+	}
+	var expected [sha256.Size]byte
+	err := box.Use(func(plain []byte) error {
+		tok := plain
+		if stripSingleEOL {
+			tok = tok[:len(tok)-trailingSingleEOLLen(tok)]
+		}
+		if len(tok) == 0 {
+			return ErrEmptyBearerToken
+		}
+		if !IsValidBearerToken(tok) {
+			return ErrInvalidBearerToken
+		}
+		mac := hmac.New(sha256.New, key[:])
+		_, _ = mac.Write(tok)
+		mac.Sum(expected[:0])
+		return nil
+	})
+	if err != nil {
+		clear(expected[:])
+		return nil, wrapBearerVerifierError(err)
+	}
+	return &Verifier{key: key, expectedMAC: expected, valid: true}, nil
+}
+
+func trailingSingleEOLLen(raw []byte) int {
+	if bytes.HasSuffix(raw, []byte("\r\n")) {
+		return 2
+	}
+	if bytes.HasSuffix(raw, []byte("\n")) {
+		return 1
+	}
+	return 0
+}
+
+func wrapBearerVerifierError(err error) error {
+	if errors.Is(err, ErrEmptyBearerToken) || errors.Is(err, ErrInvalidBearerToken) {
+		return domi18n.WrapSentinel(ErrSecretInvalid, err)
+	}
+	return err
 }
 
 // VerifyBytes 以 HMAC-SHA256 与常量时间比对核验候选用字节切片 candidate 是否与目标机密一致。

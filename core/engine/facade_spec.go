@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
@@ -30,6 +31,7 @@ type (
 	CrashReconcileReport    = ports.CrashReconcileReport
 	ReconcileReport         = ports.CrashReconcileReport
 	VaultState              = ports.VaultState
+	VaultUnlockMode         = ports.VaultUnlockMode
 	VaultStatus             = ports.VaultStatus
 	ForwardSpec             = ports.ForwardSpec
 	ForwardDirection        = ports.ForwardDirection
@@ -162,6 +164,9 @@ const (
 	VaultStateUninitialized   = ports.VaultStateUninitialized
 	VaultStateLocked          = ports.VaultStateLocked
 	VaultStateUnlocked        = ports.VaultStateUnlocked
+	VaultUnlockModeInvalid    = ports.VaultUnlockModeInvalid
+	VaultUnlockModePassphrase = ports.VaultUnlockModePassphrase
+	VaultUnlockModeKeyFile    = ports.VaultUnlockModeKeyFile
 	PrivilegeMethodInvalid    = ports.PrivilegeMethodInvalid
 	PrivilegeMethodSudo       = ports.PrivilegeMethodSudo
 	PrivilegeMethodSu         = ports.PrivilegeMethodSu
@@ -228,6 +233,9 @@ func NewSecretPromptRequest(s SecretPromptRequestSpec) (SecretPromptRequest, err
 	return mapRes(ports.NewSecretPromptRequest(s))
 }
 func ParseVaultState(raw string) (VaultState, error) { return mapRes(ports.ParseVaultState(raw)) }
+func ParseVaultUnlockMode(raw string) (VaultUnlockMode, error) {
+	return mapRes(ports.ParseVaultUnlockMode(raw))
+}
 func NewPrivilegeRequest(s PrivilegeRequestSpec) (PrivilegeRequest, error) {
 	return mapRes(ports.NewPrivilegeRequest(s))
 }
@@ -244,6 +252,19 @@ func NewForwardTUNSpec(tun TUNSpec) (ForwardSpec, error) { return mapRes(ports.N
 func DefaultForwardBindOptions() ForwardBindOptions      { return ports.DefaultForwardBindOptions() }
 func NewForwardBindOptions(s ForwardBindOptionsSpec) (ForwardBindOptions, error) {
 	return mapRes(ports.NewForwardBindOptions(s))
+}
+
+// ForwardBindOptionsFromPolicy 将已折叠四层 OpenSSH 策略投影为不可变 ForwardBindOptions，
+// 供 cmdssh 与 muxdaemon 单源复用（覆盖 GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）。
+func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ForwardBindOptions, error) {
+	if !pol.IsValid() {
+		return zeroVal[ForwardBindOptions](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "EffectivePolicy"))
+	}
+	return mapRes(ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
+		GatewayPorts:          pol.GatewayPorts(),
+		StreamLocalBindUnlink: algebraic.Some(pol.StreamLocalBindUnlink()),
+		StreamLocalBindMask:   algebraic.Some(pol.StreamLocalBindMask()),
+	}))
 }
 func NewTUNSpec(m TUNMode, l, r uint32) (TUNSpec, error) { return mapRes(ports.NewTUNSpec(m, l, r)) }
 func ParseForwardDirection(s string) (ForwardDirection, error) {

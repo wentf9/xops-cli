@@ -58,6 +58,9 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	if !req.Command.IsValid() {
 		return nil, 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CommandPlan"))
 	}
+	if prof, ok := req.ExecutionOverride.Get(); ok && !prof.IsValid() {
+		return nil, 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ExecutionOverride"))
+	}
 	if r, ok := req.Risk.Get(); ok && !r.IsValid() {
 		return nil, 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RiskLevel"))
 	}
@@ -95,6 +98,9 @@ func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency i
 	}
 	if outDir, ok := req.OutputDir.Get(); ok {
 		params["out_dir"] = outDir.String()
+	}
+	if prof, ok := req.ExecutionOverride.Get(); ok {
+		params["execution_override"] = autoplan.FormatLaunchProfile(prof)
 	}
 	planDigest, err := autoplan.DigestTargetPlans(metas)
 	if err != nil {
@@ -277,7 +283,7 @@ func (s *Service) runSingleNodeCommand(ctx context.Context, req BatchExecRequest
 	if err := ctx.Err(); err != nil {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", autoplan.FirstErr(context.Cause(ctx), err), s.clock.Since(startedAt))
 	}
-	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, target.defaultProfile, s.defaultExecution)
+	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, req.ExecutionOverride, target.defaultProfile, s.defaultExecution)
 	if err != nil {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "invalid_node_profile", err, s.clock.Since(startedAt))
 	}

@@ -12,9 +12,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -238,24 +238,12 @@ func extractBearerToken(header http.Header) ([]byte, error) {
 		return nil, domi18n.E(domi18n.KeyMCPHTTPHeaderReject, domi18n.Str("header", headerAuthorization), domi18n.Str("value", "scheme"))
 	}
 	tok := raw[len(bearerPrefix):]
-	if !isValidBearerTokenSyntax(tok) {
+	if !secret.IsValidBearerToken([]byte(tok)) {
 		return nil, domi18n.E(domi18n.KeyMCPHTTPHeaderReject, domi18n.Str("header", headerAuthorization), domi18n.Str("value", "token"))
 	}
 	buf := make([]byte, len(tok))
 	copy(buf, tok)
 	return buf, nil
-}
-
-func isValidBearerTokenSyntax(tok string) bool {
-	if len(tok) == 0 || len(tok) > maxBearerTokenBytes || !utf8.ValidString(tok) {
-		return false
-	}
-	for i := range len(tok) {
-		if tok[i] <= 0x20 || tok[i] == 0x7f {
-			return false
-		}
-	}
-	return true
 }
 
 func writeBearerUnauthorized(w http.ResponseWriter, msg string) {

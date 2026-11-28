@@ -324,11 +324,20 @@ func ValidateRemoteStatBase(keyValid, typeValid bool, size int64, modTime time.T
 	return NormalizeOptionalModTime(modTime, baseErr)
 }
 
-// ValidateVaultStatusFields 校验凭据库状态、存储后端清单与可选诊断说明。
-func ValidateVaultStatusFields(stateValid bool, rawStores []string, rawDetail string, baseErr error) ([]string, string, error) {
+// ValidateVaultStatusFields 校验凭据库状态、存储后端清单、可选诊断说明以及可选解锁模式与提示超时（必须严格正时长）。
+func ValidateVaultStatusFields(
+	stateValid bool,
+	rawStores []string,
+	rawDetail string,
+	unlockModeSet, unlockModeValid bool,
+	promptTimeout algebraic.Option[algebraic.Duration],
+	baseErr error,
+) ([]string, string, error) {
 	detail, e1 := SanitizeBoundedText(rawDetail, MaxDetailBytes, true, baseErr)
 	stores, e2 := NormalizeKnownStores(rawStores, baseErr)
-	if !stateValid || FirstErr(e1, e2) != nil {
+	pt, hasPT := promptTimeout.Get()
+	optBad := (unlockModeSet && !unlockModeValid) || (hasPT && !pt.IsPositive())
+	if !stateValid || optBad || FirstErr(e1, e2) != nil {
 		return nil, "", FirstErr(e1, e2, FieldErr(baseErr, "vault_status"))
 	}
 	return stores, detail, nil

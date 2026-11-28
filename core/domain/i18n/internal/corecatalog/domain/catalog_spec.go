@@ -361,6 +361,10 @@ func Lookup(id string) string {
 		return "secret: invalid secret Ref"
 	case "secret.nil_receiver":
 		return "secret: unmarshal receiver must not be nil"
+	case "secret.empty_bearer_token":
+		return "bearer token is empty"
+	case "secret.invalid_bearer_token":
+		return "bearer token contains whitespace, control characters, or exceeds max length"
 	case "secret.ref_format":
 		return "secret reference {value} must use <store>/<item> format"
 	case "security.invalid_verdict":
@@ -581,6 +585,8 @@ func AllKeys() []string {
 		"secret.nil_callback",
 		"secret.invalid_ref",
 		"secret.nil_receiver",
+		"secret.empty_bearer_token",
+		"secret.invalid_bearer_token",
 		"secret.ref_format",
 		"security.invalid_verdict",
 		"security.invalid_risk_level",

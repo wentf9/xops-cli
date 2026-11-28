@@ -42,7 +42,7 @@ func decReq[T, W any](d *T, c jDec, err error, field string, ok func(W) bool, fn
 	return pc.UnmarshalJSONReq(d, c, ErrNilReceiver, err, field, ok, fn)
 }
 
-// 全部 11 个失败关闭端口枚举的 Parse / IsValid / IsZero / String 与 TextCodec 统一实现。
+// 全部 12 个失败关闭端口枚举的 Parse / IsValid / IsZero / String 与 TextCodec 统一实现。
 func ParseLockMode(s string) (LockMode, error) { return epErr[LockMode](s, ErrInvalidLockMode) }
 func (m LockMode) IsValid() bool {
 	return pc.InEnumRange(uint8(m), pc.LockModeMinValidCode, pc.LockModeMaxValidCode)
@@ -121,12 +121,21 @@ func ParseVaultState(s string) (VaultState, error)         { return ep[VaultStat
 func (s VaultState) IsValid() bool {
 	return pc.InEnumRange(uint8(s), pc.VaultStateMinValidCode, pc.VaultStateMaxValidCode)
 }
-func (s VaultState) IsZero() bool                        { return s == VaultStateInvalid }
-func (s VaultState) String() string                      { return pc.VaultStateName(uint8(s)) }
-func (s VaultState) AppendText(b []byte) ([]byte, error) { return ea(b, s) }
-func (s VaultState) MarshalText() ([]byte, error)        { return s.AppendText(nil) }
-func (s *VaultState) UnmarshalText(t []byte) error       { return eu(s, t) }
-func ParseTUNMode(s string) (TUNMode, error)             { return ep[TUNMode](s) }
+func (s VaultState) IsZero() bool                            { return s == VaultStateInvalid }
+func (s VaultState) String() string                          { return pc.VaultStateName(uint8(s)) }
+func (s VaultState) AppendText(b []byte) ([]byte, error)     { return ea(b, s) }
+func (s VaultState) MarshalText() ([]byte, error)            { return s.AppendText(nil) }
+func (s *VaultState) UnmarshalText(t []byte) error           { return eu(s, t) }
+func ParseVaultUnlockMode(s string) (VaultUnlockMode, error) { return ep[VaultUnlockMode](s) }
+func (m VaultUnlockMode) IsValid() bool {
+	return pc.InEnumRange(uint8(m), pc.VaultUnlockModeMinValidCode, pc.VaultUnlockModeMaxValidCode)
+}
+func (m VaultUnlockMode) IsZero() bool                        { return m == VaultUnlockModeInvalid }
+func (m VaultUnlockMode) String() string                      { return pc.VaultUnlockModeName(uint8(m)) }
+func (m VaultUnlockMode) AppendText(b []byte) ([]byte, error) { return ea(b, m) }
+func (m VaultUnlockMode) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
+func (m *VaultUnlockMode) UnmarshalText(t []byte) error       { return eu(m, t) }
+func ParseTUNMode(s string) (TUNMode, error)                  { return ep[TUNMode](s) }
 func (m TUNMode) IsValid() bool {
 	return pc.InEnumRange(uint8(m), pc.TUNModeMinValidCode, pc.TUNModeMaxValidCode)
 }

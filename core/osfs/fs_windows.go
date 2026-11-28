@@ -259,3 +259,41 @@ func unlockFileOS(f *os.File) error {
 	return err
 }
 func syncRootParentDirOS(_ *os.Root, _ pathalg.LocalRootedDest) error { return nil }
+func probePhysicalNodeOS(candidate string) (osfsutil.PhysicalNodeProbe, error) {
+	h, attrs, err := OpenObjectHandleNoFollow(candidate, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		notExist := errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+		return osfsutil.PhysicalNodeProbe{}, osfsutil.PickIf[error](notExist, nil, mapWindowsOpenError(candidate, err))
+	}
+	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return readWindowsReparseTarget(candidate)
+	}
+	canon, cErr := finalPathByHandleWin(h)
+	_ = windows.CloseHandle(h)
+	return osfsutil.PickIf(cErr == nil, osfsutil.PhysicalNodeProbe{Exists: true, Canonical: osfsutil.StripWin32ExtendedPrefix(canon)}, osfsutil.PhysicalNodeProbe{}), osfsutil.MapOSError(cErr)
+}
+func readWindowsReparseTarget(candidate string) (osfsutil.PhysicalNodeProbe, error) {
+	target, err := os.Readlink(NormalizeWin32LongPath(candidate))
+	if err != nil {
+		return osfsutil.PhysicalNodeProbe{}, osfsutil.WrapS(ports.ErrSymlinkRejected, err)
+	}
+	if clean := osfsutil.StripWin32ExtendedPrefix(target); !osfsutil.IsUnmappableWin32LinkTarget(clean) {
+		return osfsutil.PhysicalNodeProbe{Exists: true, IsLink: true, LinkTarget: clean}, nil
+	}
+	return osfsutil.PhysicalNodeProbe{}, domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", candidate))
+}
+func finalPathByHandleWin(h windows.Handle) (string, error) {
+	for buf := make([]uint16, 260); len(buf) <= 32768; {
+		// flags=0 等价于 Win32 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS。
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil || n == 0 {
+			return "", osfsutil.PickIf[error](err != nil, err, windows.ERROR_INVALID_DATA)
+		}
+		if int(n) < len(buf) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n+1)
+	}
+	return "", windows.ERROR_INSUFFICIENT_BUFFER
+}

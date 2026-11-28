@@ -201,6 +201,9 @@ func (e *Engine) VaultInit(ctx context.Context, req VaultOpRequest,
 func (e *Engine) VaultInitFromBytes(ctx context.Context, req VaultOpRequest, rawPassphrase []byte) error {
 	return callCredBytesErr(e, ctx, req.OperationStream, (*uccred.Service).InitFromBytes, req, rawPassphrase)
 }
+func (e *Engine) VaultInitWithKeyFile(ctx context.Context, req VaultOpRequest) error {
+	return callCredErr(e, ctx, req.OperationStream, (*uccred.Service).InitWithKeyFile, req)
+}
 func (e *Engine) VaultInitInteractive(ctx context.Context, req InteractiveVaultOpRequest) error {
 	return callCredErr(e, ctx, req.OperationStream, (*uccred.Service).InitInteractive, req)
 }
@@ -212,6 +215,9 @@ func (e *Engine) VaultUnlock(ctx context.Context, req VaultOpRequest,
 }
 func (e *Engine) VaultUnlockFromBytes(ctx context.Context, req VaultOpRequest, rawPassphrase []byte) error {
 	return callCredBytesErr(e, ctx, req.OperationStream, (*uccred.Service).UnlockFromBytes, req, rawPassphrase)
+}
+func (e *Engine) VaultUnlockWithKeyFile(ctx context.Context, req VaultOpRequest) error {
+	return callCredErr(e, ctx, req.OperationStream, (*uccred.Service).UnlockWithKeyFile, req)
 }
 func (e *Engine) VaultUnlockInteractive(ctx context.Context, req InteractiveVaultOpRequest) error {
 	return callCredErr(e, ctx, req.OperationStream, (*uccred.Service).UnlockInteractive, req)

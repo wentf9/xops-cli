@@ -268,13 +268,16 @@ func assertMCPHTTPBearerEndToEnd(t *testing.T, ctx context.Context, mcpSrv *engi
 	}
 	defer func() { _ = mcpSrv.Close(ctx); _ = n.Close() }()
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 	// /healthz 免鉴权。
 	healthReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/healthz", nil)
 	healthResp, err := client.Do(healthReq)
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, healthResp.Body)
 	_ = healthResp.Body.Close()
 	if healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /healthz status=%d，期望 200", healthResp.StatusCode)

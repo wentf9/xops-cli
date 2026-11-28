@@ -227,6 +227,16 @@ func TestSim_TCK_VaultAndTransport(t *testing.T) {
 		})
 	})
 
+	t.Run("KeyFileVaultControl", func(t *testing.T) {
+		tck.RunKeyFileVaultControlSuite(t, tck.KeyFileVaultControlFixture{
+			NewUninitialized: func(*testing.T) ports.VaultControlPort {
+				v := sim.NewUninitializedSimVault(sim.NewSeededRand(106))
+				v.SetUnlockMode(ports.VaultUnlockModeKeyFile)
+				return v
+			},
+		})
+	})
+
 	t.Run("VaultControlRouter", func(t *testing.T) {
 		tck.RunVaultControlRouterSuite(t, tck.VaultControlRouterFixture{
 			NewRouter: func(t *testing.T) ports.VaultControlRouter {

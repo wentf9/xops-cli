@@ -6,13 +6,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
-	"crypto/subtle"
 	"fmt"
 	"io"
 	"maps"
 	"slices"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -86,6 +86,9 @@ func cloneVaultRecord(r vaultCipherRecord) vaultCipherRecord {
 type SimVault struct {
 	simBase
 	vaultInited, locked, verifyMismatch bool
+	unlockMode                          algebraic.Option[ports.VaultUnlockMode]
+	nonInteractive                      bool
+	promptTimeout                       algebraic.Option[algebraic.Duration]
 	masterHash, key                     [32]byte
 	rng                                 *SeededRand
 	entries                             map[secret.Ref]vaultCipherRecord
@@ -106,85 +109,6 @@ func NewUninitializedSimVault(rng *SeededRand) *SimVault {
 	var key [32]byte
 	_, _ = io.ReadFull(rng, key[:])
 	return &SimVault{simBase: newSimBase(rng), locked: true, key: key, rng: rng, entries: make(map[secret.Ref]vaultCipherRecord)}
-}
-
-// Init 使用借用的主口令 SecretBox 初始化凭据库（参数级 //xops:borrowed 审计零逃逸）；已初始化返回 ErrAlreadyExists。
-func (v *SimVault) Init(
-	ctx context.Context,
-	//xops:borrowed
-	pass *secret.SecretBox,
-) error {
-	if err := v.check(ctx, "vault.init", pass != nil && pass.IsValid()); err != nil {
-		return err
-	}
-	sum, err := hashSecretBox(pass)
-	if err != nil {
-		return err
-	}
-	return withLockRet(&v.simBase, ErrSimNotInitialized, func() error {
-		if v.vaultInited {
-			return ports.ErrAlreadyExists
-		}
-		v.vaultInited, v.locked, v.masterHash = true, false, sum
-		return nil
-	})
-}
-
-// Unlock 使用借用的主口令 SecretBox 解锁凭据库（参数级 //xops:borrowed 审计零逃逸）；未初始化返回 ErrNotFound，口令失配返回 ErrAuthFailed。
-func (v *SimVault) Unlock(
-	ctx context.Context,
-	//xops:borrowed
-	pass *secret.SecretBox,
-) error {
-	if err := v.check(ctx, "vault.unlock", pass != nil && pass.IsValid()); err != nil {
-		return err
-	}
-	sum, err := hashSecretBox(pass)
-	if err != nil {
-		return err
-	}
-	return withLockRet(&v.simBase, ErrSimNotInitialized, func() error {
-		if !v.vaultInited {
-			return ports.ErrNotFound
-		}
-		if subtle.ConstantTimeCompare(v.masterHash[:], sum[:]) != 1 {
-			return ports.ErrAuthFailed
-		}
-		v.locked = false
-		return nil
-	})
-}
-
-// Lock 锁定凭据库（实现 ports.VaultControlPort）；未初始化返回 ErrNotFound。
-func (v *SimVault) Lock(ctx context.Context) error {
-	if err := v.check(ctx, "vault.lock"); err != nil {
-		return err
-	}
-	return withLockRet(&v.simBase, ErrSimNotInitialized, func() error {
-		if !v.vaultInited {
-			return ports.ErrNotFound
-		}
-		v.locked = true
-		return nil
-	})
-}
-
-// Status 返回当前凭据库生命周期状态快照（实现 ports.VaultControlPort）。
-func (v *SimVault) Status(ctx context.Context) (out ports.VaultStatus, err error) {
-	if err = v.check(ctx, "vault.status"); err != nil {
-		return out, err
-	}
-	state := withLockRet(&v.simBase, ports.VaultStateInvalid, func() ports.VaultState {
-		switch {
-		case !v.vaultInited:
-			return ports.VaultStateUninitialized
-		case v.locked:
-			return ports.VaultStateLocked
-		default:
-			return ports.VaultStateUnlocked
-		}
-	})
-	return ports.NewVaultStatus(ports.VaultStatusSpec{State: state, KnownStores: []string{"sim-aes256gcm"}, Detail: "sim-vault"})
 }
 
 // SetVerifyMismatch / IsLocked / CiphertextFor / TamperCiphertext 控制测试故障与密文观测。

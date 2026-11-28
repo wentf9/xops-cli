@@ -2,10 +2,15 @@ package credential
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 
+	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -20,8 +25,8 @@ func (s *Service) ControlledStores() []string {
 
 // resolveVaultControl 按可选目标 store 名解析对应的 VaultControlPort（严格失败关闭）：
 //   - 指定非空 store 时，仅经 VaultControlRouter.ControlFor(store) 路由，绝不静默回退至默认单库控制器；
-//   - 未指定 store 时，优先向后兼容使用默认 VaultControl；若仅注入 VaultControlRouter 且存在唯一受管存储，
-//     则路由至该唯一存储；若存在多个受管存储则返回 ErrInvalidRequest 强制显式指定 Store。
+//   - 未指定 store 时，优先向后兼容使用默认 VaultControl；若 RequireExplicitVaultStore 为 true 则直接要求显式 Store；
+//   - 否则若仅注入 VaultControlRouter 且存在唯一受管存储，路由至该唯一存储；若存在多个受管存储则返回 ErrInvalidRequest 强制显式指定 Store。
 func (s *Service) resolveVaultControl(rawStore string) (ports.VaultControlPort, string, error) {
 	store := strings.TrimSpace(rawStore)
 	if store != "" {
@@ -29,6 +34,9 @@ func (s *Service) resolveVaultControl(rawStore string) (ports.VaultControlPort, 
 	}
 	if s.vaultControl != nil {
 		return s.vaultControl, "", nil
+	}
+	if s.requireExplicitVaultStore {
+		return nil, "", domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "Store"))
 	}
 	if s.vaultControlRouter == nil {
 		return nil, "", ErrVaultControlUnavailable
@@ -66,6 +74,213 @@ func (s *Service) resolveNamedVaultControl(store string) (ports.VaultControlPort
 		return nil, "", ErrVaultControlUnavailable
 	}
 	return ctrl, store, nil
+}
+
+func (s *Service) runKeyFileControl(ctx context.Context, action string, req VaultControlRequest, isInit bool) error {
+	if req.OperationStream != nil {
+		defer req.OperationStream.Close()
+	}
+	ctrl, resolvedStore, err := s.validateControlCall(ctx, req.Store, req.Risk)
+	if err != nil {
+		return err
+	}
+	return s.runVaultControlMutation(ctx, action, resolvedStore, req, func(authCtx context.Context) error {
+		st, stErr := ctrl.Status(authCtx)
+		if stErr != nil {
+			return stErr
+		}
+		if st.EffectiveUnlockMode() != ports.VaultUnlockModeKeyFile {
+			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden,
+				domi18n.Str("action", action), domi18n.Str("state", st.EffectiveUnlockMode().String()))
+		}
+		if isInit {
+			return ctrl.Init(authCtx, nil)
+		}
+		return ctrl.Unlock(authCtx, nil)
+	})
+}
+
+func (s *Service) runInteractiveVaultControl(ctx context.Context, action string, req InteractiveVaultControlRequest, isInit bool) error {
+	if req.OperationStream != nil {
+		defer req.OperationStream.Close()
+	}
+	ctrl, resolvedStore, err := s.validateInteractiveControlCall(ctx, req, isInit)
+	if err != nil {
+		return err
+	}
+	ctrlReq := VaultControlRequest{
+		Store:           req.Store,
+		ScopeSummary:    req.ScopeSummary,
+		Risk:            req.Risk,
+		Approval:        req.Approval,
+		OperationStream: req.OperationStream,
+	}
+	return s.runVaultControlMutation(ctx, action, resolvedStore, ctrlReq, func(authCtx context.Context) error {
+		st, stErr := ctrl.Status(authCtx)
+		if stErr != nil {
+			return stErr
+		}
+		switch st.EffectiveUnlockMode() {
+		case ports.VaultUnlockModeKeyFile:
+			if isInit {
+				return ctrl.Init(authCtx, nil)
+			}
+			return ctrl.Unlock(authCtx, nil)
+		case ports.VaultUnlockModePassphrase:
+			return s.runPassphraseInteractiveControl(authCtx, ctrl, st, req, isInit)
+		default:
+			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "UnlockMode"))
+		}
+	})
+}
+
+func (s *Service) runPassphraseInteractiveControl(
+	authCtx context.Context,
+	ctrl ports.VaultControlPort,
+	st ports.VaultStatus,
+	req InteractiveVaultControlRequest,
+	isInit bool,
+) error {
+	if isInit && st.State() != ports.VaultStateUninitialized {
+		return ports.ErrAlreadyExists
+	}
+	if !isInit && st.State() == ports.VaultStateUninitialized {
+		return ports.ErrNotFound
+	}
+	if st.NonInteractive() {
+		return domi18n.WrapS(ErrInteractionUnavailable, ports.ErrInteractionUnavailable, domi18n.KeyCommonStateForbidden,
+			domi18n.Str("action", "prompt_passphrase"), domi18n.Str("state", "non_interactive"))
+	}
+	if s.interaction == nil || !s.interaction.CanInteract() {
+		return domi18n.WrapSentinel(ErrInteractionUnavailable, ports.ErrInteractionUnavailable)
+	}
+	timeoutOpt := st.PromptTimeout()
+	if isInit {
+		return s.promptSecretBounded(authCtx, timeoutOpt, req.Prompt, func(first *secret.SecretBox) error {
+			if confirmReq, hasConfirm := req.ConfirmPrompt.Get(); hasConfirm {
+				return s.confirmAndInitVault(authCtx, ctrl, timeoutOpt, confirmReq, first)
+			}
+			return ctrl.Init(authCtx, first)
+		})
+	}
+	return s.promptSecretBounded(authCtx, timeoutOpt, req.Prompt, func(pass *secret.SecretBox) error {
+		return ctrl.Unlock(authCtx, pass)
+	})
+}
+
+func (s *Service) confirmAndInitVault(
+	authCtx context.Context,
+	ctrl ports.VaultControlPort,
+	timeoutOpt algebraic.Option[algebraic.Duration],
+	confirmReq ports.SecretPromptRequest,
+	//xops:borrowed
+	first *secret.SecretBox,
+) error {
+	return s.promptSecretBounded(authCtx, timeoutOpt, confirmReq, func(second *secret.SecretBox) error {
+		if !first.Equal(second) {
+			return ErrPassphraseConfirmMismatch
+		}
+		return ctrl.Init(authCtx, first)
+	})
+}
+
+// checkInteractiveSagaStorePolicy 在交互式 VaultSaga 弹窗前检查目标存储是否存在受管控制器；
+// 若目标存储声明 NonInteractive==true 则 fail-closed 拦截提示，否则返回其可选 PromptTimeout。
+func (s *Service) checkInteractiveSagaStorePolicy(authCtx context.Context, storeName string) (algebraic.Option[algebraic.Duration], error) {
+	ctrl, err := s.lookupOptionalStoreControl(storeName)
+	if err != nil || ctrl == nil {
+		return algebraic.None[algebraic.Duration](), err
+	}
+	st, stErr := ctrl.Status(authCtx)
+	if stErr != nil {
+		return algebraic.None[algebraic.Duration](), stErr
+	}
+	if st.NonInteractive() {
+		return algebraic.None[algebraic.Duration](), domi18n.WrapS(ErrInteractionUnavailable, ports.ErrInteractionUnavailable, domi18n.KeyCommonStateForbidden,
+			domi18n.Str("action", "prompt_secret"), domi18n.Str("state", "non_interactive"))
+	}
+	return st.PromptTimeout(), nil
+}
+
+func (s *Service) lookupOptionalStoreControl(storeName string) (ports.VaultControlPort, error) {
+	if s.vaultControlRouter != nil {
+		ctrl, err := s.vaultControlRouter.ControlFor(storeName)
+		if errors.Is(err, ports.ErrNotFound) {
+			return nil, nil
+		}
+		return ctrl, err
+	}
+	return s.vaultControl, nil
+}
+
+// promptSecretBounded 在可选 PromptTimeout 约束下调用 InteractionPort.PromptSecret 借出 *secret.SecretBox：
+// 仅对用户输入等待期施加基于可注入 Clock.NewTimer + conc.RunScoped 的有界超时（0 time.Sleep、0 裸 go）；
+// 一旦进入 fn(box) 立即停表并以未绑短超时的外层 ctx 执行后续 KDF / Unlock / Saga，绝不截断慢密码学运算。
+//
+//xops:syncclosure
+//xops:borrowed
+func (s *Service) promptSecretBounded(
+	ctx context.Context,
+	timeoutOpt algebraic.Option[algebraic.Duration],
+	prompt ports.SecretPromptRequest,
+	fn func(box *secret.SecretBox) error,
+) error {
+	d, hasTimeout := timeoutOpt.Get()
+	if !hasTimeout || !d.IsPositive() {
+		return s.interaction.PromptSecret(ctx, prompt, func(box *secret.SecretBox) error { return fn(box) })
+	}
+	promptCtx, cancelPrompt := context.WithCancelCause(ctx)
+	defer cancelPrompt(nil)
+	var enteredCB, timedOut atomic.Bool
+	inputDone := make(chan struct{})
+	var closeOnce sync.Once
+	markDone := func() { closeOnce.Do(func() { close(inputDone) }) }
+
+	var promptErr error
+	runErr := conc.RunScoped(ctx, func(_ context.Context, n *conc.Nursery) error {
+		// 先于 PromptSecret 同步注册 Clock.NewTimer，保证 SimClock.Advance 确定性无竞态触发。
+		tm := s.clock.NewTimer(d.Std())
+		if gErr := n.Go(func(tCtx context.Context) error {
+			return watchPromptTimer(tCtx, tm, inputDone, &enteredCB, &timedOut, cancelPrompt)
+		}); gErr != nil {
+			tm.Stop()
+			return gErr
+		}
+		promptErr = s.interaction.PromptSecret(promptCtx, prompt, func(box *secret.SecretBox) error {
+			enteredCB.Store(true)
+			markDone()
+			return fn(box)
+		})
+		markDone()
+		return nil
+	})
+	if !enteredCB.Load() && timedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	if promptErr != nil {
+		return promptErr
+	}
+	return runErr
+}
+
+func watchPromptTimer(
+	tCtx context.Context,
+	tm ports.Timer,
+	inputDone <-chan struct{},
+	enteredCB, timedOut *atomic.Bool,
+	cancelPrompt context.CancelCauseFunc,
+) error {
+	defer tm.Stop()
+	select {
+	case <-tm.C():
+		if !enteredCB.Load() {
+			timedOut.Store(true)
+			cancelPrompt(context.DeadlineExceeded)
+		}
+	case <-inputDone:
+	case <-tCtx.Done():
+	}
+	return nil
 }
 
 // inspectRoutedVaultControls 逐个检查多库 VaultControlRouter 下的受管凭据库状态，

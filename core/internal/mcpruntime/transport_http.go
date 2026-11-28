@@ -7,12 +7,49 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 )
+
+// httpConnTracker 通过 http.Server.ConnState 追踪全部活跃客户端连接，
+// 确保停机时（含 Shutdown 超时回退 Close）同步等待全部 net/http.(*conn).serve 协程完全退出（0 goleak）。
+type httpConnTracker struct {
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+	wg    sync.WaitGroup
+}
+
+func newHTTPConnTracker() *httpConnTracker {
+	return &httpConnTracker{conns: make(map[net.Conn]struct{})}
+}
+
+func (t *httpConnTracker) OnState(c net.Conn, st http.ConnState) {
+	if c == nil {
+		return
+	}
+	switch st {
+	case http.StateNew:
+		t.mu.Lock()
+		if _, exists := t.conns[c]; !exists {
+			t.conns[c] = struct{}{}
+			t.wg.Add(1)
+		}
+		t.mu.Unlock()
+	case http.StateClosed, http.StateHijacked:
+		t.mu.Lock()
+		if _, exists := t.conns[c]; exists {
+			delete(t.conns, c)
+			t.wg.Done()
+		}
+		t.mu.Unlock()
+	}
+}
+
+func (t *httpConnTracker) Wait() { t.wg.Wait() }
 
 const (
 	headerMCPSessionID  = "Mcp-Session-Id"
@@ -89,30 +126,55 @@ func (s *Server) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
 		_ = ln.Close()
 		return err
 	}
+	var handlerWG sync.WaitGroup
+	baseHandler := s.Handler()
+	conns := newHTTPConnTracker()
 	httpSrv := &http.Server{
-		Handler:           s.Handler(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlerWG.Add(1)
+			defer handlerWG.Done()
+			baseHandler.ServeHTTP(w, r)
+		}),
+		ConnState:         conns.OnState,
 		ReadHeaderTimeout: s.httpReadHeaderTimeout,
 		BaseContext:       func(net.Listener) context.Context { return runCtx },
 	}
-	return conc.RunScoped(runCtx, func(scopeCtx context.Context, n *conc.Nursery) error {
+	return s.serveHTTPManaged(runCtx, ln, httpSrv, &handlerWG, conns)
+}
+
+func (s *Server) serveHTTPManaged(
+	runCtx context.Context,
+	ln net.Listener,
+	httpSrv *http.Server,
+	handlerWG *sync.WaitGroup,
+	conns *httpConnTracker,
+) error {
+	return conc.RunScoped(runCtx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(wCtx context.Context) error {
 			<-wCtx.Done()
 			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(wCtx), s.httpShutdownTimeout)
 			defer cancel()
-			_ = httpSrv.Shutdown(shutCtx)
+			if shutErr := httpSrv.Shutdown(shutCtx); shutErr != nil {
+				_ = httpSrv.Close()
+			}
+			handlerWG.Wait()
+			conns.Wait()
 			return nil
 		}); gErr != nil {
 			_ = ln.Close()
 			return gErr
 		}
 		serveErr := httpSrv.Serve(ln)
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			if runCtx.Err() != nil && !errors.Is(context.Cause(runCtx), ErrServerClosed) {
-				return runCtx.Err()
-			}
-			return nil
+		if !errors.Is(serveErr, http.ErrServerClosed) {
+			_ = httpSrv.Close()
+			handlerWG.Wait()
+			conns.Wait()
+			return serveErr
 		}
-		return serveErr
+		if runCtx.Err() != nil && !errors.Is(context.Cause(runCtx), ErrServerClosed) {
+			return runCtx.Err()
+		}
+		return nil
 	})
 }
 

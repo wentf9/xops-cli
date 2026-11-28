@@ -66,30 +66,31 @@ type Config struct {
 	SSHFPLookup            ports.SSHFPLookupPort
 
 	// 可选本机/交互/凭据/资产/传输/隧道/复用与底层拨号端口（Phase 3/4 解耦注入槽位）。
-	Env                      ports.EnvPort
-	Terminal                 ports.TerminalPort
-	Process                  ports.ProcessPort
-	OpenSSH                  ports.OpenSSHConfigSource
-	Interaction              ports.InteractionPort
-	Vault                    ports.SecretVault
-	KeySigner                ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
-	Agent                    ports.SSHAgentPort
-	VaultControl             ports.VaultControlPort
-	VaultControlRouter       ports.VaultControlRouter // 可选：按存储名路由的多离线凭据库控制面路由器（与 VaultControl 向后兼容共存）
-	InventoryStore           ports.InventoryStore
-	JournalStore             ports.JournalStore
-	Importers                []ports.FormatImporter
-	KnownStores              []string
-	DefaultEnrollTTL         algebraic.Option[algebraic.Duration]
-	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
-	LegacyConfigDetectedPath string                                    // 可选：由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，引擎不触旧文件）
-	PrivilegeEscalation      ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
-	ShellProbe               ports.ShellProbePort                      // 为 nil 时默认装配真实 sshnet/probe.NewProber
-	Forwarder                ports.ForwarderPort                       // 为 nil 时默认装配真实 sshnet/forward.NewForwarder
-	TUNDevice                ports.TUNDevicePort
-	MuxSocket                ports.MuxSocketPort // 为 nil 时默认装配真实 sshnet/mux.NewMuxSocket
-	Dialer                   ports.DialerPort    // 为 nil 时默认装配真实 sshnet/dial（含 sftp.Open）+ sshnet/hostkey
-	RemoteFS                 RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 BuildDialerPort 注入 sftp.Open
+	Env                       ports.EnvPort
+	Terminal                  ports.TerminalPort
+	Process                   ports.ProcessPort
+	OpenSSH                   ports.OpenSSHConfigSource
+	Interaction               ports.InteractionPort
+	Vault                     ports.SecretVault
+	KeySigner                 ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
+	Agent                     ports.SSHAgentPort
+	VaultControl              ports.VaultControlPort
+	VaultControlRouter        ports.VaultControlRouter // 可选：按存储名路由的多离线凭据库控制面路由器（与 VaultControl 向后兼容共存）
+	RequireExplicitVaultStore bool                     // 可选：为 true 且 VaultControl==nil 时，缺省空 Store 强制返回 ErrInvalidRequest 要求显式 --store
+	InventoryStore            ports.InventoryStore
+	JournalStore              ports.JournalStore
+	Importers                 []ports.FormatImporter
+	KnownStores               []string
+	DefaultEnrollTTL          algebraic.Option[algebraic.Duration]
+	DefaultExecution          algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
+	LegacyConfigDetectedPath  string                                    // 可选：由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，引擎不触旧文件）
+	PrivilegeEscalation       ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
+	ShellProbe                ports.ShellProbePort                      // 为 nil 时默认装配真实 sshnet/probe.NewProber
+	Forwarder                 ports.ForwarderPort                       // 为 nil 时默认装配真实 sshnet/forward.NewForwarder
+	TUNDevice                 ports.TUNDevicePort
+	MuxSocket                 ports.MuxSocketPort // 为 nil 时默认装配真实 sshnet/mux.NewMuxSocket
+	Dialer                    ports.DialerPort    // 为 nil 时默认装配真实 sshnet/dial（含 sftp.Open）+ sshnet/hostkey
+	RemoteFS                  RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 BuildDialerPort 注入 sftp.Open
 
 	// 拨号、全局选项、跳板深度、转发安全开关、限流分片、事件总线与连接池调优参数（全可选，0/false/None 取安全失败关闭默认值）。
 	DialContext                                                                  DialContextFunc
@@ -160,7 +161,7 @@ func toServicesWireInput(cfg Config, e *Engine, rp assembly.ResolvedPorts) assem
 		Gate: e.gate, Pool: e.pool, Bus: e.bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
 		OpenSSH: cfg.OpenSSH, Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
-		VaultControlRouter: cfg.VaultControlRouter, InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
+		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore, InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
 		Importers: cfg.Importers, KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL,
 		DefaultExecution: cfg.DefaultExecution, LegacyConfigDetectedPath: cfg.LegacyConfigDetectedPath,
 		TUNDevice: cfg.TUNDevice, GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,

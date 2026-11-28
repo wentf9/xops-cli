@@ -56,3 +56,6 @@ func listenSocketLockedOS(context.Context, ControlSocketPath, resolvedSocketSlot
 }
 func queryPeerCredFD(uintptr) (PeerCred, error)         { return errUnsupportedPeer() }
 func verifyPeerCurrentUserFD(uintptr) (PeerCred, error) { return errUnsupportedPeer() }
+func probePhysicalNodeOS(string) (osfsutil.PhysicalNodeProbe, error) {
+	return osfsutil.PhysicalNodeProbe{}, ports.ErrUnsupported
+}

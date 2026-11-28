@@ -176,6 +176,7 @@ type BatchExecRequest struct {
 	ExcludeNodes      []inventory.NodeID
 	ExcludeTags       []inventory.Tag
 	Command           execution.CommandPlan
+	ExecutionOverride algebraic.Option[execution.LaunchProfile]
 	Concurrency       int
 	MaxOutputBytes    uint64
 	OutputDir         algebraic.Option[pathalg.LocalDir]

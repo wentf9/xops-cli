@@ -150,6 +150,60 @@ func verifyLockedVaultFailsClosed(t *testing.T, newLocked func(t *testing.T) por
 	requireNoErr(t, err, "锁定态 WithBytes")
 }
 
+// KeyFileVaultControlFixture 描述 key_file 无头解锁模式 VaultControlPort 契约测试夹具。
+type KeyFileVaultControlFixture struct {
+	// NewUninitialized 返回全新未初始化且配置为 VaultUnlockModeKeyFile 的 VaultControlPort 实例。
+	NewUninitialized func(t *testing.T) ports.VaultControlPort
+}
+
+// RunKeyFileVaultControlSuite 验证 key_file 模式下 VaultControlPort 的无头 Init(nil)/Lock/Unlock(nil)、
+// Status UnlockMode 投影以及拒绝混传非 nil 口令 SecretBox 的失败关闭契约。
+func RunKeyFileVaultControlSuite(t *testing.T, fx KeyFileVaultControlFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewUninitialized != nil, "KeyFileVaultControlFixture.NewUninitialized 不能为 nil")
+	t.Run("LifecycleAndMixRejection", func(t *testing.T) {
+		ctx := context.Background()
+		var nilCtx context.Context
+		ctrl := fx.NewUninitialized(t)
+		_, err := ctrl.Status(nilCtx)
+		requireErrIs(t, err, ports.ErrNilContext, "Status(nil ctx)")
+		requireErrIs(t, ctrl.Init(nilCtx, nil), ports.ErrNilContext, "Init(nil ctx)")
+		requireErrIs(t, ctrl.Unlock(nilCtx, nil), ports.ErrNilContext, "Unlock(nil ctx)")
+		requireErrIs(t, ctrl.Lock(nilCtx), ports.ErrNilContext, "Lock(nil ctx)")
+
+		st, err := ctrl.Status(ctx)
+		requireNoErr(t, err, "Status(uninitialized)")
+		requireTrue(t, st.IsValid() && st.State() == ports.VaultStateUninitialized &&
+			st.EffectiveUnlockMode() == ports.VaultUnlockModeKeyFile, "未初始化 key_file 须报告 Uninitialized + KeyFile")
+		requireErrIs(t, ctrl.Lock(ctx), ports.ErrNotFound, "未初始化 Lock 须返回 ErrNotFound")
+		requireErrIs(t, ctrl.Unlock(ctx, nil), ports.ErrNotFound, "未初始化 Unlock(nil) 须返回 ErrNotFound")
+		requireNoErr(t, secret.WithBytes([]byte(TestSecretTokenA), func(pass *secret.SecretBox) error {
+			requireErrIs(t, ctrl.Init(ctx, pass), ports.ErrInvalidArgument, "key_file 模式 Init 传非 nil 口令须返回 ErrInvalidArgument")
+			return nil
+		}), "Init(mix)")
+
+		requireNoErr(t, ctrl.Init(ctx, nil), "Init(nil)")
+		st, err = ctrl.Status(ctx)
+		requireNoErr(t, err, "Status(unlocked after init)")
+		requireTrue(t, st.State() == ports.VaultStateUnlocked && st.EffectiveUnlockMode() == ports.VaultUnlockModeKeyFile, "Init(nil) 后须进入 Unlocked")
+		requireErrIs(t, ctrl.Init(ctx, nil), ports.ErrAlreadyExists, "重复 Init(nil) 须返回 ErrAlreadyExists")
+
+		requireNoErr(t, ctrl.Lock(ctx), "Lock")
+		st, err = ctrl.Status(ctx)
+		requireNoErr(t, err, "Status(locked)")
+		requireTrue(t, st.State() == ports.VaultStateLocked, "Lock 后须进入 Locked")
+		requireNoErr(t, secret.WithBytes([]byte(TestSecretTokenA), func(pass *secret.SecretBox) error {
+			requireErrIs(t, ctrl.Unlock(ctx, pass), ports.ErrInvalidArgument, "key_file 模式 Unlock 传非 nil 口令须返回 ErrInvalidArgument")
+			return nil
+		}), "Unlock(mix)")
+
+		requireNoErr(t, ctrl.Unlock(ctx, nil), "Unlock(nil)")
+		st, err = ctrl.Status(ctx)
+		requireNoErr(t, err, "Status(re-unlocked)")
+		requireTrue(t, st.State() == ports.VaultStateUnlocked, "Unlock(nil) 后须恢复 Unlocked")
+	})
+}
+
 // RunKeySignerSuite 验证 KeySignerPort 的公钥列举、签名输出与私钥指纹核验契约。
 func RunKeySignerSuite(t *testing.T, fx KeySignerFixture) {
 	t.Helper()

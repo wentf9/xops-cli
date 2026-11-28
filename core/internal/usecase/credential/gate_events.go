@@ -110,9 +110,6 @@ func (s *Service) validateInteractiveControlCall(ctx context.Context, req Intera
 			return nil, "", domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ConfirmPrompt"))
 		}
 	}
-	if s.interaction == nil || !s.interaction.CanInteract() {
-		return nil, "", domi18n.WrapSentinel(ErrInteractionUnavailable, ports.ErrInteractionUnavailable)
-	}
 	return ctrl, resolvedStore, nil
 }
 

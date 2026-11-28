@@ -37,14 +37,29 @@ const (
 	VaultStateUnlocked      VaultState = VaultState(pc.VaultStateUnlockedCode)      // 已解锁并可供读写
 )
 
+// VaultUnlockMode 表示凭据库的解锁方式枚举；零值 VaultUnlockModeInvalid 严格失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type VaultUnlockMode uint8
+
+const (
+	VaultUnlockModeInvalid    VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModeInvalidCode)    // 无效解锁模式（零值失败关闭）
+	VaultUnlockModePassphrase VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModePassphraseCode) // 主口令解锁模式
+	VaultUnlockModeKeyFile    VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModeKeyFileCode)    // 密钥文件无头解锁模式
+)
+
 // VaultStatusSpec 是构造不可变 VaultStatus 的显式入参规格。
 type VaultStatusSpec struct {
-	State       VaultState `json:"state"`
-	KnownStores []string   `json:"known_stores,omitzero"`
-	Detail      string     `json:"detail,omitzero"`
+	State          VaultState                           `json:"state"`
+	KnownStores    []string                             `json:"known_stores,omitzero"`
+	Detail         string                               `json:"detail,omitzero"`
+	UnlockMode     algebraic.Option[VaultUnlockMode]    `json:"unlock_mode,omitzero"`
+	NonInteractive bool                                 `json:"non_interactive,omitzero"`
+	PromptTimeout  algebraic.Option[algebraic.Duration] `json:"prompt_timeout,omitzero"`
 }
 
-// VaultStatus 描述凭据库当前锁定状态、可用存储后端清单与诊断摘要；零值恒无效。
+// VaultStatus 描述凭据库当前锁定状态、可用存储后端清单、解锁/交互控制面策略与诊断摘要；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -53,20 +68,55 @@ type VaultStatus struct {
 	valid bool
 }
 
-// NewVaultStatus 校验状态与存储后端清单并构造规范排序去重的不可变 VaultStatus。
+// NewVaultStatus 校验状态、存储后端清单与可选解锁/超时策略，并构造规范排序去重的不可变 VaultStatus。
 func NewVaultStatus(spec VaultStatusSpec) (VaultStatus, error) {
-	stores, detail, err := pc.ValidateVaultStatusFields(spec.State.IsValid(), spec.KnownStores, spec.Detail, ErrInvalidArgument)
+	mode, hasMode := spec.UnlockMode.Get()
+	stores, detail, err := pc.ValidateVaultStatusFields(spec.State.IsValid(), spec.KnownStores, spec.Detail, hasMode, mode.IsValid(), spec.PromptTimeout, ErrInvalidArgument)
 	spec.KnownStores, spec.Detail = stores, detail
 	return pc.PickIf(err == nil, VaultStatus{s: spec, valid: true}, VaultStatus{}), err
 }
-func (s VaultStatus) IsValid() bool         { return s.valid && s.s.State.IsValid() }
+func (s VaultStatus) IsValid() bool {
+	if !s.valid || !s.s.State.IsValid() {
+		return false
+	}
+	if m, ok := s.s.UnlockMode.Get(); ok && !m.IsValid() {
+		return false
+	}
+	if pt, ok := s.s.PromptTimeout.Get(); ok && !pt.IsPositive() {
+		return false
+	}
+	return true
+}
 func (s VaultStatus) IsZero() bool          { return !s.IsValid() }
 func (s VaultStatus) State() VaultState     { return pc.OrZero(s.IsValid(), s.s.State) }
 func (s VaultStatus) IsUnlocked() bool      { return s.IsValid() && s.s.State == VaultStateUnlocked }
 func (s VaultStatus) KnownStores() []string { return slices.Clone(s.s.KnownStores) }
 func (s VaultStatus) Detail() string        { return s.s.Detail }
+func (s VaultStatus) UnlockMode() algebraic.Option[VaultUnlockMode] {
+	return pc.OrZero(s.IsValid(), s.s.UnlockMode)
+}
+
+// EffectiveUnlockMode 返回生效解锁模式：无效零值返回 VaultUnlockModeInvalid，有效且未显式设置时向后兼容默认 VaultUnlockModePassphrase。
+func (s VaultStatus) EffectiveUnlockMode() VaultUnlockMode {
+	if !s.IsValid() {
+		return VaultUnlockModeInvalid
+	}
+	return s.s.UnlockMode.OrElse(VaultUnlockModePassphrase)
+}
+
+// NonInteractive 报告目标凭据库是否禁止交互式口令提示；无效零值严格失败关闭返回 true。
+func (s VaultStatus) NonInteractive() bool { return !s.IsValid() || s.s.NonInteractive }
+func (s VaultStatus) PromptTimeout() algebraic.Option[algebraic.Duration] {
+	return pc.OrZero(s.IsValid(), s.s.PromptTimeout)
+}
 func (s VaultStatus) Equal(o VaultStatus) bool {
-	return s.IsValid() && o.IsValid() && s.s.State == o.s.State && slices.Equal(s.s.KnownStores, o.s.KnownStores) && s.s.Detail == o.s.Detail
+	return s.IsValid() && o.IsValid() &&
+		s.s.State == o.s.State &&
+		slices.Equal(s.s.KnownStores, o.s.KnownStores) &&
+		s.s.Detail == o.s.Detail &&
+		pc.OptEqualFunc(s.s.UnlockMode, o.s.UnlockMode, func(a, b VaultUnlockMode) bool { return a == b }) &&
+		s.s.NonInteractive == o.s.NonInteractive &&
+		pc.OptEqualFunc(s.s.PromptTimeout, o.s.PromptTimeout, algebraic.Duration.Equal)
 }
 
 // VaultControlPort 定义凭据库初始化、解锁、锁定与状态查询出站端口（P3-T1 <-> P4-T4）。

@@ -108,7 +108,11 @@ func (s *Service) runAuthorizedSagaBody(
 	}
 	var res SagaResult
 	if prompt, isInteractive := promptOpt.Get(); isInteractive {
-		err = s.interaction.PromptSecret(authCtx, prompt, func(box *secret.SecretBox) error {
+		timeoutOpt, pErr := s.checkInteractiveSagaStorePolicy(authCtx, newRef.Store())
+		if pErr != nil {
+			return SagaResult{}, pErr
+		}
+		err = s.promptSecretBounded(authCtx, timeoutOpt, prompt, func(box *secret.SecretBox) error {
 			var dErr error
 			res, dErr = s.driveVaultSaga(authCtx, auth, req, newRef, oldRef, box, emitter)
 			return dErr

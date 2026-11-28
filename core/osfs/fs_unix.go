@@ -280,3 +280,21 @@ func syncRootParentDirOS(root *os.Root, dest pathalg.LocalRootedDest) error {
 	}
 	return osfsutil.MapOSError(errors.Join(syncErr, dirFile.Close()))
 }
+func probePhysicalNodeOS(candidate string) (osfsutil.PhysicalNodeProbe, error) {
+	fi, err := os.Lstat(candidate)
+	if err != nil {
+		return osfsutil.PhysicalNodeProbe{}, osfsutil.PickIf[error](errors.Is(err, fs.ErrNotExist), nil, osfsutil.MapOSError(err))
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		target, rErr := os.Readlink(candidate)
+		if rErr != nil {
+			return osfsutil.PhysicalNodeProbe{}, osfsutil.WrapS(ports.ErrSymlinkRejected, rErr)
+		}
+		return osfsutil.PhysicalNodeProbe{Exists: true, IsLink: true, LinkTarget: target}, nil
+	}
+	var canon string
+	if runtime.GOOS == "darwin" {
+		canon, _ = filepath.EvalSymlinks(candidate)
+	}
+	return osfsutil.PhysicalNodeProbe{Exists: true, Canonical: canon}, nil
+}

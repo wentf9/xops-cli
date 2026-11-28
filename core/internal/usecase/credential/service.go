@@ -26,6 +26,9 @@ type ServiceConfig struct {
 	// VaultControlRouter 可选注入按存储名路由的多离线凭据库控制面路由器（ADR-018）；
 	// 与 VaultControl 可同时注入：显式指定请求 Store 时经路由器按 store 名路由，未指定时回退默认 VaultControl。
 	VaultControlRouter ports.VaultControlRouter
+	// RequireExplicitVaultStore 为 true 时，在未注入默认 VaultControl 且请求未指定 Store 的情况下
+	// 直接 fail-closed 返回 ErrInvalidRequest 要求显式指定 --store，防止显式非可控 default_store 隐式命中无关离线库。
+	RequireExplicitVaultStore bool
 	// Store 可选注入资产配置存储端口（执行 VaultSagaFSM、5 位置引用检查与安全删除时必填）。
 	Store ports.InventoryStore
 	// Interaction 可选注入交互式输入端口（执行 *Interactive 方法时必填）。
@@ -44,16 +47,17 @@ type ServiceConfig struct {
 //xops:opaque
 //xops:failclosed
 type Service struct {
-	gate               gate.Authorizer
-	vault              ports.SecretVault
-	vaultControl       ports.VaultControlPort
-	vaultControlRouter ports.VaultControlRouter
-	store              ports.InventoryStore
-	interaction        ports.InteractionPort
-	clock              ports.Clock
-	entropy            ports.Entropy
-	pendingRefs        PendingSecretRefProvider
-	valid              bool
+	gate                      gate.Authorizer
+	vault                     ports.SecretVault
+	vaultControl              ports.VaultControlPort
+	vaultControlRouter        ports.VaultControlRouter
+	requireExplicitVaultStore bool
+	store                     ports.InventoryStore
+	interaction               ports.InteractionPort
+	clock                     ports.Clock
+	entropy                   ports.Entropy
+	pendingRefs               PendingSecretRefProvider
+	valid                     bool
 }
 
 // NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）并构造凭据用例服务 Service。
@@ -69,16 +73,17 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Entropy"))
 	}
 	return &Service{
-		gate:               cfg.Gate,
-		vault:              cfg.Vault,
-		vaultControl:       cfg.VaultControl,
-		vaultControlRouter: cfg.VaultControlRouter,
-		store:              cfg.Store,
-		interaction:        cfg.Interaction,
-		clock:              cfg.Clock,
-		entropy:            cfg.Entropy,
-		pendingRefs:        cfg.PendingRefs,
-		valid:              true,
+		gate:                      cfg.Gate,
+		vault:                     cfg.Vault,
+		vaultControl:              cfg.VaultControl,
+		vaultControlRouter:        cfg.VaultControlRouter,
+		requireExplicitVaultStore: cfg.RequireExplicitVaultStore,
+		store:                     cfg.Store,
+		interaction:               cfg.Interaction,
+		clock:                     cfg.Clock,
+		entropy:                   cfg.Entropy,
+		pendingRefs:               cfg.PendingRefs,
+		valid:                     true,
 	}, nil
 }
 
@@ -189,45 +194,15 @@ func (s *Service) InitFromBytes(ctx context.Context, req VaultControlRequest, ra
 	})
 }
 
-// InitInteractive 通过 InteractionPort.PromptSecret 采集主口令（可选二次常量时间 Equal 确认）并初始化凭据库。
-func (s *Service) InitInteractive(ctx context.Context, req InteractiveVaultControlRequest) error {
-	if req.OperationStream != nil {
-		defer req.OperationStream.Close()
-	}
-	ctrl, resolvedStore, err := s.validateInteractiveControlCall(ctx, req, true)
-	if err != nil {
-		return err
-	}
-	ctrlReq := VaultControlRequest{
-		Store:           req.Store,
-		ScopeSummary:    req.ScopeSummary,
-		Risk:            req.Risk,
-		Approval:        req.Approval,
-		OperationStream: req.OperationStream,
-	}
-	return s.runVaultControlMutation(ctx, "vault_init", resolvedStore, ctrlReq, func(authCtx context.Context) error {
-		return s.interaction.PromptSecret(authCtx, req.Prompt, func(first *secret.SecretBox) error {
-			if confirmReq, hasConfirm := req.ConfirmPrompt.Get(); hasConfirm {
-				return s.confirmAndInitVault(authCtx, ctrl, confirmReq, first)
-			}
-			return ctrl.Init(authCtx, first)
-		})
-	})
+// InitWithKeyFile 经 CapMutate 门控并确认目标凭据库处于 VaultUnlockModeKeyFile 模式后，执行无头密钥文件初始化（零交互提示）。
+func (s *Service) InitWithKeyFile(ctx context.Context, req VaultControlRequest) error {
+	return s.runKeyFileControl(ctx, "vault_init", req, true)
 }
 
-func (s *Service) confirmAndInitVault(
-	ctx context.Context,
-	ctrl ports.VaultControlPort,
-	confirmReq ports.SecretPromptRequest,
-	//xops:borrowed
-	first *secret.SecretBox,
-) error {
-	return s.interaction.PromptSecret(ctx, confirmReq, func(second *secret.SecretBox) error {
-		if !first.Equal(second) {
-			return ErrPassphraseConfirmMismatch
-		}
-		return ctrl.Init(ctx, first)
-	})
+// InitInteractive 经 CapMutate 门控后按目标库解锁模式路由：
+// key_file 模式零交互无头初始化（不受 NonInteractive 阻断）；passphrase 模式执行态检、NonInteractive 拦截与有界 PromptTimeout 采密（可选二次常量时间确认）。
+func (s *Service) InitInteractive(ctx context.Context, req InteractiveVaultControlRequest) error {
+	return s.runInteractiveVaultControl(ctx, "vault_init", req, true)
 }
 
 // Unlock 经 CapMutate 鉴权并使用借用主口令 SecretBox 解锁凭据库（零逃逸、零明文消费）。
@@ -259,27 +234,15 @@ func (s *Service) UnlockFromBytes(ctx context.Context, req VaultControlRequest, 
 	})
 }
 
-// UnlockInteractive 通过 InteractionPort.PromptSecret 采集主口令并解锁凭据库（严禁传入 ConfirmPrompt）。
+// UnlockWithKeyFile 经 CapMutate 门控并确认目标凭据库处于 VaultUnlockModeKeyFile 模式后，执行无头密钥文件解锁（零交互提示）。
+func (s *Service) UnlockWithKeyFile(ctx context.Context, req VaultControlRequest) error {
+	return s.runKeyFileControl(ctx, "vault_unlock", req, false)
+}
+
+// UnlockInteractive 经 CapMutate 门控后按目标库解锁模式路由（严禁传入 ConfirmPrompt）：
+// key_file 模式零交互无头解锁（不受 NonInteractive 阻断）；passphrase 模式执行态检、NonInteractive 拦截与有界 PromptTimeout 采密。
 func (s *Service) UnlockInteractive(ctx context.Context, req InteractiveVaultControlRequest) error {
-	if req.OperationStream != nil {
-		defer req.OperationStream.Close()
-	}
-	ctrl, resolvedStore, err := s.validateInteractiveControlCall(ctx, req, false)
-	if err != nil {
-		return err
-	}
-	ctrlReq := VaultControlRequest{
-		Store:           req.Store,
-		ScopeSummary:    req.ScopeSummary,
-		Risk:            req.Risk,
-		Approval:        req.Approval,
-		OperationStream: req.OperationStream,
-	}
-	return s.runVaultControlMutation(ctx, "vault_unlock", resolvedStore, ctrlReq, func(authCtx context.Context) error {
-		return s.interaction.PromptSecret(authCtx, req.Prompt, func(pass *secret.SecretBox) error {
-			return ctrl.Unlock(authCtx, pass)
-		})
-	})
+	return s.runInteractiveVaultControl(ctx, "vault_unlock", req, false)
 }
 
 // Lock 经 CapMutate 鉴权锁定凭据库。

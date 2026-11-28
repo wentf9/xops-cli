@@ -210,3 +210,148 @@ func FuzzVerifier(f *testing.F) {
 		}
 	})
 }
+
+func TestIsValidBearerTokenAndBearerVerifiers(t *testing.T) {
+	key := testVerifierKey(41)
+	maxTok := bytes.Repeat([]byte("a"), MaxBearerTokenBytes)
+	overTok := bytes.Repeat([]byte("a"), MaxBearerTokenBytes+1)
+
+	if !IsValidBearerToken([]byte("xops_tok-123.+/=")) || !IsValidBearerToken(maxTok) || !IsValidBearerToken([]byte("tok-αβ")) {
+		t.Fatal("合法可见 UTF-8 Bearer 令牌应返回 true")
+	}
+	for _, bad := range [][]byte{
+		nil, {}, []byte(" "), []byte("\t"), []byte("\n"), []byte("\r\n"),
+		[]byte("tok "), []byte(" tok"), []byte("tok\n"), []byte("tok\r\n"),
+		[]byte("bad tok"), []byte("bad\x00tok"), []byte("bad\x1ftok"), []byte("bad\x7ftok"),
+		overTok, {0xff, 0xfe},
+	} {
+		if IsValidBearerToken(bad) {
+			t.Fatalf("IsValidBearerToken(%q) 应返回 false", bad)
+		}
+	}
+
+	// 零密钥、nil、零值与已 Wipe SecretBox 均失败关闭。
+	var zeroKey [sha256.Size]byte
+	var zeroBox SecretBox
+	if _, err := NewBearerTokenVerifier(key, nil); !errors.Is(err, ErrSecretInvalid) {
+		t.Fatalf("NewBearerTokenVerifier(nil) = %v", err)
+	}
+	if _, err := NewBearerTokenFileVerifier(key, &zeroBox); !errors.Is(err, ErrSecretInvalid) {
+		t.Fatalf("NewBearerTokenFileVerifier(zeroBox) = %v", err)
+	}
+	zeroBox.Wipe()
+	if _, err := NewBearerTokenFileVerifier(key, &zeroBox); !errors.Is(err, ErrSecretWiped) {
+		t.Fatalf("NewBearerTokenFileVerifier(wiped) = %v", err)
+	}
+	_ = WithBytes([]byte("tok"), func(box *SecretBox) error {
+		if _, err := NewBearerTokenVerifier(zeroKey, box); !errors.Is(err, ErrSecretInvalid) {
+			t.Fatalf("NewBearerTokenVerifier(zeroKey) = %v", err)
+		}
+		if _, err := NewBearerTokenFileVerifier(zeroKey, box); !errors.Is(err, ErrSecretInvalid) {
+			t.Fatalf("NewBearerTokenFileVerifier(zeroKey) = %v", err)
+		}
+		return nil
+	})
+
+	assertBearerTokenVerifierRejectCases(t, key, overTok)
+	assertBearerTokenVerifierAcceptCases(t, key, maxTok)
+}
+
+func assertBearerTokenVerifierRejectCases(t *testing.T, key [sha256.Size]byte, overTok []byte) {
+	t.Helper()
+	// 严格模式（不剥换行）与文件模式（至多剥单个 \r\n 或 \n）的精确错误分类。
+	strictCases := []struct {
+		name    string
+		raw     []byte
+		wantErr error
+	}{
+		{"strict_empty", []byte{}, ErrEmptyBearerToken},
+		{"strict_lf", []byte("\n"), ErrInvalidBearerToken},
+		{"strict_crlf", []byte("\r\n"), ErrInvalidBearerToken},
+		{"strict_tok_lf", []byte("tok\n"), ErrInvalidBearerToken},
+		{"strict_tok_crlf", []byte("tok\r\n"), ErrInvalidBearerToken},
+		{"strict_space_trail", []byte("tok "), ErrInvalidBearerToken},
+		{"strict_over_max", overTok, ErrInvalidBearerToken},
+		{"strict_invalid_utf8", []byte{0xff, 0xfe}, ErrInvalidBearerToken},
+		{"strict_ctrl_del", []byte("tok\x7f"), ErrInvalidBearerToken},
+	}
+	for _, tc := range strictCases {
+		_ = WithBytes(bytes.Clone(tc.raw), func(box *SecretBox) error {
+			if _, err := NewBearerTokenVerifier(key, box); !errors.Is(err, ErrSecretInvalid) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: err=%v, want ErrSecretInvalid + %v", tc.name, err, tc.wantErr)
+			}
+			return nil
+		})
+	}
+
+	fileCases := []struct {
+		name    string
+		raw     []byte
+		wantErr error
+	}{
+		{"file_empty", []byte{}, ErrEmptyBearerToken},
+		{"file_only_lf", []byte("\n"), ErrEmptyBearerToken},
+		{"file_only_crlf", []byte("\r\n"), ErrEmptyBearerToken},
+		{"file_only_cr", []byte("\r"), ErrInvalidBearerToken},
+		{"file_double_lf", []byte("\n\n"), ErrInvalidBearerToken},
+		{"file_double_crlf", []byte("\r\n\r\n"), ErrInvalidBearerToken},
+		{"file_spaces_tab_lf", []byte(" \t\n"), ErrInvalidBearerToken},
+		{"file_tok_space_lf", []byte("tok \n"), ErrInvalidBearerToken},
+		{"file_lead_space_lf", []byte(" tok\n"), ErrInvalidBearerToken},
+		{"file_tok_double_lf", []byte("tok\n\n"), ErrInvalidBearerToken},
+		{"file_over_max_lf", append(bytes.Clone(overTok), '\n'), ErrInvalidBearerToken},
+		{"file_invalid_utf8_lf", []byte{0xff, 0xfe, '\n'}, ErrInvalidBearerToken},
+		{"file_ctrl_char", []byte("tok\x07\n"), ErrInvalidBearerToken},
+	}
+	for _, tc := range fileCases {
+		_ = WithBytes(bytes.Clone(tc.raw), func(box *SecretBox) error {
+			if _, err := NewBearerTokenFileVerifier(key, box); !errors.Is(err, ErrSecretInvalid) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: err=%v, want ErrSecretInvalid + %v", tc.name, err, tc.wantErr)
+			}
+			return nil
+		})
+	}
+}
+
+func assertBearerTokenVerifierAcceptCases(t *testing.T, key [sha256.Size]byte, maxTok []byte) {
+	t.Helper()
+	var vExact, vLF, vCRLF, vMax *Verifier
+	if err := WithBytes([]byte("my-bearer-token-42"), func(box *SecretBox) error {
+		var err error
+		vExact, err = NewBearerTokenVerifier(key, box)
+		return err
+	}); err != nil {
+		t.Fatalf("NewBearerTokenVerifier(valid): %v", err)
+	}
+	if err := WithBytes([]byte("my-bearer-token-42\n"), func(box *SecretBox) error {
+		var err error
+		vLF, err = NewBearerTokenFileVerifier(key, box)
+		return err
+	}); err != nil {
+		t.Fatalf("NewBearerTokenFileVerifier(LF): %v", err)
+	}
+	if err := WithBytes([]byte("my-bearer-token-42\r\n"), func(box *SecretBox) error {
+		var err error
+		vCRLF, err = NewBearerTokenFileVerifier(key, box)
+		return err
+	}); err != nil {
+		t.Fatalf("NewBearerTokenFileVerifier(CRLF): %v", err)
+	}
+	if err := WithBytes(append(bytes.Clone(maxTok), '\r', '\n'), func(box *SecretBox) error {
+		var err error
+		vMax, err = NewBearerTokenFileVerifier(key, box)
+		return err
+	}); err != nil {
+		t.Fatalf("NewBearerTokenFileVerifier(4096B+CRLF): %v", err)
+	}
+	for _, v := range []*Verifier{vExact, vLF, vCRLF} {
+		if !v.VerifyBytes([]byte("my-bearer-token-42")) || v.VerifyBytes([]byte("my-bearer-token-42\n")) || v.VerifyBytes([]byte("wrong")) {
+			t.Fatal("Bearer Verifier 必须精确匹配规范令牌并拒绝带换行或错误候选")
+		}
+		v.Wipe()
+	}
+	if !vMax.VerifyBytes(maxTok) {
+		t.Fatal("4096B+CRLF 剥离后应精确匹配 4096B 令牌")
+	}
+	vMax.Wipe()
+}

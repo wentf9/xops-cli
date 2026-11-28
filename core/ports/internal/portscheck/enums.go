@@ -110,6 +110,16 @@ const (
 	VaultStateMaxValidCode = VaultStateUnlockedCode
 )
 
+// VaultUnlockMode 底层连续编码与有效边界常量，由父包 ports.VaultUnlockMode 单源派生。
+const (
+	VaultUnlockModeInvalidCode uint8 = iota
+	VaultUnlockModePassphraseCode
+	VaultUnlockModeKeyFileCode
+
+	VaultUnlockModeMinValidCode = VaultUnlockModePassphraseCode
+	VaultUnlockModeMaxValidCode = VaultUnlockModeKeyFileCode
+)
+
 // TUNMode 底层连续编码与有效边界常量，由父包 ports.TUNMode 单源派生。
 const (
 	TUNModeInvalidCode uint8 = iota
@@ -257,6 +267,16 @@ func VaultStateName(code uint8) string {
 		VaultStateUninitializedCode: "uninitialized",
 		VaultStateLockedCode:        "locked",
 		VaultStateUnlockedCode:      "unlocked",
+	}
+	return lookupKeyedName(code, names[:])
+}
+
+// VaultUnlockModeName 返回 VaultUnlockMode 底层编码对应的规范小写名称。
+func VaultUnlockModeName(code uint8) string {
+	names := [VaultUnlockModeMaxValidCode + 1]string{
+		VaultUnlockModeInvalidCode:    "invalid",
+		VaultUnlockModePassphraseCode: "passphrase",
+		VaultUnlockModeKeyFileCode:    "key_file",
 	}
 	return lookupKeyedName(code, names[:])
 }

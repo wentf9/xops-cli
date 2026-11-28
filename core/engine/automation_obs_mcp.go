@@ -26,7 +26,7 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 		}
 		return e.automation.BatchExec(c, ucauto.BatchExecRequest{
 			Targets: nodes, Selector: req.Selector, CLIOptions: req.CLIOptions, ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
-			Command: req.Command, Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
+			Command: req.Command, ExecutionOverride: req.ExecutionOverride, Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})
 	})

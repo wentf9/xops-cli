@@ -67,7 +67,9 @@ func (p SSHPolicyPlan) SessionType() option.SessionTypeMode {
 	return p.data.SessionType
 }
 
-// EscapeChar 返回会话转义字符策略；零值无效规划安全返回零值 EscapeCharSpec。
+// EscapeChar 返回经四层策略折叠后投影的会话转义字符策略；零值无效规划安全返回零值 EscapeCharSpec。
+// 边界说明：当前完成四层策略折叠、校验与只读投影，本机 TerminalPort.Relay 维持透明原始字节流转发，
+// 尚未在运行时拦截本地 "~" 转义序列。
 func (p SSHPolicyPlan) EscapeChar() option.EscapeCharSpec {
 	if !p.valid {
 		return sessplan.ZeroVal[option.EscapeCharSpec]()

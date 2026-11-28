@@ -248,13 +248,20 @@ func ResolvePlaybookTimeout(reqTimeout algebraic.Option[algebraic.Duration], set
 	return algebraic.None[algebraic.Duration]()
 }
 
-// EffectiveBatchCommand 在基础命令使用默认 server 启动配置时按 Node > Global > server 优先级派生节点级命令计划。
-func EffectiveBatchCommand(base execution.CommandPlan, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
-	if !base.Profile().Equal(execution.DefaultServerLaunchProfile()) {
-		return base, nil
+// EffectiveBatchCommand 按 ExecutionOverride > Node > Global > server 优先级派生节点级命令计划：
+// 若显式提供 ExecutionOverride，则无论其是否为默认 server 配置均强制生效（压过 Node 与 Global）；
+// 否则仅当 base 使用默认 server 配置时按 Node > Global > server 继承，非 server 显式 base 配置维持原样。
+func EffectiveBatchCommand(base execution.CommandPlan, overrideProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
+	var prof execution.LaunchProfile
+	if ov, hasOverride := overrideProf.Get(); hasOverride {
+		prof = ov
+	} else {
+		if !base.Profile().Equal(execution.DefaultServerLaunchProfile()) {
+			return base, nil
+		}
+		none := algebraic.None[execution.LaunchProfile]()
+		prof = ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
 	}
-	none := algebraic.None[execution.LaunchProfile]()
-	prof := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
 	if prof.Equal(base.Profile()) {
 		return base, nil
 	}
