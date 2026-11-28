@@ -58,6 +58,8 @@ func assertDomainLayerBilingualErrors(t *testing.T, enLoc, zhLoc *Localizer) {
 		{name: "domain/plan", err: digestErr, wantZh: []string{"无效", "not-a-digest"}, forbidZh: []string{"plan:", "invalid plan_digest"}},
 		{name: "domain/playbook", err: onErrPolicyErr, wantZh: []string{"无效", "bogus-policy"}, forbidZh: []string{"playbook:", "invalid on_error"}},
 		{name: "domain/secret", err: secretRefErr, wantZh: []string{"store 无效"}, forbidZh: []string{"secret:", "invalid store"}},
+		{name: "domain/secret/empty_bearer", err: secret.ErrEmptyBearerToken, wantZh: []string{"Bearer 令牌为空"}, forbidZh: []string{"bearer token is empty"}},
+		{name: "domain/secret/invalid_bearer", err: secret.ErrInvalidBearerToken, wantZh: []string{"Bearer 令牌包含空白、控制字符或超过最大长度"}, forbidZh: []string{"bearer token contains"}},
 		{name: "domain/security", err: riskErr, wantZh: []string{"无效", "bogus-risk"}, forbidZh: []string{"security:", "invalid risk_level"}},
 	}
 	for _, tc := range cases {

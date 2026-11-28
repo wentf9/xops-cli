@@ -137,7 +137,7 @@ func (b *fakeBackend) StartMaster(_ context.Context, rc engine.RemoteCall) (mast
 	return b.master, nil
 }
 
-func (b *fakeBackend) StartForward(_ context.Context, _ engine.RemoteCall, _ engine.ForwardSpec) (forwardLease, error) {
+func (b *fakeBackend) StartForward(_ context.Context, _ engine.RemoteCall, _ engine.ForwardSpec, _ algebraic.Option[engine.ForwardBindOptions]) (forwardLease, error) {
 	idx := int(b.startedFwds.Add(1)) - 1
 	if b.failFwdErr != nil && idx == b.failFwdAt {
 		return nil, b.failFwdErr

@@ -10,6 +10,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -21,10 +22,14 @@ func zeroVal[T any]() (z T) { return z }
 
 type stubDaemonClient struct {
 	startMasterErr error
+	startFwdErr    error
 	seenReq        engine.ControlMasterRequest
+	seenFwdReqs    []engine.StartForwardRequest
+	masterCalls    int
 }
 
 func (s *stubDaemonClient) StartControlMaster(_ context.Context, req engine.ControlMasterRequest) (engine.ControlMasterInfo, error) {
+	s.masterCalls++
 	s.seenReq = req
 	if s.startMasterErr != nil {
 		return zeroVal[engine.ControlMasterInfo](), s.startMasterErr
@@ -34,11 +39,26 @@ func (s *stubDaemonClient) StartControlMaster(_ context.Context, req engine.Cont
 func (s *stubDaemonClient) StopControlMaster(context.Context, plan.ManagedHandle[plan.KindMux]) error {
 	return nil
 }
-func (s *stubDaemonClient) StartForward(context.Context, engine.StartForwardRequest) (engine.ForwardInfo, error) {
+func (s *stubDaemonClient) StartForward(_ context.Context, req engine.StartForwardRequest) (engine.ForwardInfo, error) {
+	s.seenFwdReqs = append(s.seenFwdReqs, req)
+	if s.startFwdErr != nil {
+		return zeroVal[engine.ForwardInfo](), s.startFwdErr
+	}
 	return zeroVal[engine.ForwardInfo](), errors.New("unexpected")
 }
 func (s *stubDaemonClient) StopForward(context.Context, plan.ManagedHandle[plan.KindTunnel]) error {
 	return nil
+}
+
+type resolvingDaemonClient struct {
+	stubDaemonClient
+	resolveCalls int
+	resolveErr   error
+}
+
+func (r *resolvingDaemonClient) ResolveTarget(_ context.Context, _ engine.ResolveTargetRequest) (engine.ResolvedTarget, error) {
+	r.resolveCalls++
+	return zeroVal[engine.ResolvedTarget](), r.resolveErr
 }
 
 func TestRun_PublicValidationFailClosed(t *testing.T) {
@@ -147,5 +167,60 @@ func TestStructuredErrors_BilingualRender(t *testing.T) {
 				t.Fatalf("zh RenderError 缺少 %q: %q", tc.wantZH, zh)
 			}
 		})
+	}
+}
+
+func TestRun_PublicTargetResolverAndFallbackBindOptions(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	fwdSpec, err := engine.NewForwardSpec(engine.ForwardLocal, "127.0.0.1:8080", "10.0.0.1:80")
+	if err != nil {
+		t.Fatalf("NewForwardSpec: %v", err)
+	}
+
+	// 1. 客户端实现可选 ResolveTarget 且解析失败时，必须在拨号与启动主控/转发前失败关闭。
+	resolveBoom := errors.New("target resolution boom")
+	resStub := &resolvingDaemonClient{resolveErr: resolveBoom}
+	if err := muxdaemon.Run(ctx, muxdaemon.Config{
+		Client:     resStub,
+		TargetSpec: "deploy@example.internal",
+		Forwards:   []engine.ForwardSpec{fwdSpec},
+	}); !errors.Is(err, resolveBoom) {
+		t.Fatalf("ResolveTarget 失败应直接返回，实际=%v", err)
+	}
+	if resStub.resolveCalls != 1 || resStub.masterCalls != 0 || len(resStub.seenFwdReqs) != 0 {
+		t.Fatalf("ResolveTarget 失败后禁止启动主控或转发: resolve=%d master=%d fwds=%d",
+			resStub.resolveCalls, resStub.masterCalls, len(resStub.seenFwdReqs))
+	}
+
+	// 2. 客户端未返回有效策略时退化从 CLIOptions 构造 Tier-1 BindOptions 并透传至 StartForwardRequest。
+	mask, err := option.NewStreamLocalBindMask(0o177)
+	if err != nil {
+		t.Fatalf("NewStreamLocalBindMask: %v", err)
+	}
+	cliOpts := option.UnsetOptionLayer().
+		WithControlPolicy(option.UnsetControlPolicy().WithMaster(option.ControlMasterNo)).
+		WithGatewayPorts(option.GatewayPortsYes).
+		WithStreamLocalBindUnlink(true).
+		WithStreamLocalBindMask(mask)
+	fwdBoom := errors.New("bind failed")
+	fbStub := &stubDaemonClient{startFwdErr: fwdBoom}
+	if err := muxdaemon.Run(ctx, muxdaemon.Config{
+		Client:     fbStub,
+		TargetSpec: "deploy@example.internal",
+		CLIOptions: cliOpts,
+		Forwards:   []engine.ForwardSpec{fwdSpec},
+	}); !errors.Is(err, fwdBoom) {
+		t.Fatalf("期望透传 StartForward 错误，实际=%v", err)
+	}
+	if len(fbStub.seenFwdReqs) != 1 {
+		t.Fatalf("期望 1 次 StartForward 调用，实际=%d", len(fbStub.seenFwdReqs))
+	}
+	bo, hasBO := fbStub.seenFwdReqs[0].BindOptions.Get()
+	gotMask, hasMask := bo.StreamLocalBindMask().Get()
+	if !hasBO || bo.GatewayPorts() != option.GatewayPortsYes ||
+		!bo.StreamLocalBindUnlink().OrElse(false) || !hasMask || gotMask.Value() != 0o177 {
+		t.Fatalf("Tier-1 退化 BindOptions 未透传至 StartForwardRequest: has=%v bo=%+v", hasBO, bo)
 	}
 }

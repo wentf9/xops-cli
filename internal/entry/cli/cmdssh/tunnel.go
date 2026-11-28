@@ -42,25 +42,37 @@ func RunTunnel(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) (exitCode int) {
-		client, err := requireSSHClient(runner)
-		if err != nil {
-			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-		}
-		rc := engine.RemoteCall{
-			TargetInput: engine.TargetInput{TargetSpec: parsed.target, CLIOptions: parsed.cliOpts},
-		}
-		infos, err := startForwards(ctx, client, rc, parsed.forwards)
-		if err != nil {
-			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-		}
-		defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
-		announceActiveSession(rt, jsonOut, parsed.target, infos, nil)
-		if err := waitForwards(ctx, infos, nil); err != nil {
-			return failAfterAnnounce(rt, jsonOut, err)
-		}
-		return clikit.ExitOK
+	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) int {
+		return runTunnelWithRunner(ctx, rt, runner, parsed, jsonOut, nil)
 	})
+}
+
+func runTunnelWithRunner(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	parsed tunnelArgs,
+	jsonOut bool,
+	resolveFn targetPolicyResolver,
+) (exitCode int) {
+	client, err := requireSSHClient(runner)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	launch, failCode, err := prepareTunnelLaunchContext(ctx, client, parsed, resolveFn)
+	if err != nil {
+		return rt.Fail(failCode, jsonOut, err)
+	}
+	infos, err := startForwardsWithBindOptions(ctx, client, launch.rc, launch.forwards, launch.bindOpts)
+	if err != nil {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
+	announceActiveSession(rt, jsonOut, parsed.target, infos, nil)
+	if err := waitForwards(ctx, infos, nil); err != nil {
+		return failAfterAnnounce(rt, jsonOut, err)
+	}
+	return clikit.ExitOK
 }
 
 func parseTunnelArgs(args []string) (tunnelArgs, error) {

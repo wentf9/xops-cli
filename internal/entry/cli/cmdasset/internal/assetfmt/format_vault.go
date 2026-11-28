@@ -35,13 +35,14 @@ type SagaResultView struct {
 	ErrorCode           string                            `json:"error_code,omitzero"`
 }
 
-// RenderVaultStatus 输出 `vault status [--store <name>]` 状态摘要。
+// RenderVaultStatus 输出 `vault status [--store <name>]` 状态摘要（含可选解锁模式 unlock_mode）。
 func RenderVaultStatus(rt *clikit.Runtime, store string, st engine.VaultStatus, jsonOut bool) int {
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, st, func(w io.Writer) {
 		stores := strings.Join(st.KnownStores(), ",")
+		modeSuffix := formatUnlockModeSuffix(st)
 		if store != "" {
-			writeScopedVaultStatus(loc, w, store, st, stores)
+			writeScopedVaultStatus(loc, w, store, st, stores, modeSuffix)
 			return
 		}
 		if st.Detail() != "" {
@@ -50,14 +51,14 @@ func RenderVaultStatus(rt *clikit.Runtime, store string, st engine.VaultStatus, 
 				i18n.Str("state", st.State().String()),
 				i18n.BoundStr("stores", stores),
 				i18n.BoundStr("detail", st.Detail()),
-			))
+			)+modeSuffix)
 			return
 		}
-		_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIVaultStatus, i18n.Str("state", st.State().String()), i18n.BoundStr("stores", stores)))
+		_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIVaultStatus, i18n.Str("state", st.State().String()), i18n.BoundStr("stores", stores))+modeSuffix)
 	})
 }
 
-func writeScopedVaultStatus(loc *i18n.Localizer, w io.Writer, store string, st engine.VaultStatus, stores string) {
+func writeScopedVaultStatus(loc *i18n.Localizer, w io.Writer, store string, st engine.VaultStatus, stores, modeSuffix string) {
 	if st.Detail() != "" {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultStoreStatusDetail,
@@ -65,7 +66,7 @@ func writeScopedVaultStatus(loc *i18n.Localizer, w io.Writer, store string, st e
 			i18n.Str("state", st.State().String()),
 			i18n.BoundStr("stores", stores),
 			i18n.BoundStr("detail", st.Detail()),
-		))
+		)+modeSuffix)
 		return
 	}
 	_, _ = fmt.Fprintln(w, loc.T(
@@ -73,7 +74,14 @@ func writeScopedVaultStatus(loc *i18n.Localizer, w io.Writer, store string, st e
 		i18n.BoundStr("store", store),
 		i18n.Str("state", st.State().String()),
 		i18n.BoundStr("stores", stores),
-	))
+	)+modeSuffix)
+}
+
+func formatUnlockModeSuffix(st engine.VaultStatus) string {
+	if mode, ok := st.UnlockMode().Get(); ok && mode.IsValid() {
+		return " unlock_mode=" + mode.String()
+	}
+	return ""
 }
 
 // RenderVaultActionOK 输出 `vault init` / `vault unlock`（含可选 `--store`）成功结果。
@@ -137,20 +145,21 @@ func RenderVaultDoctor(rt *clikit.Runtime, rep engine.CredentialDoctorRep, jsonO
 func writeStoreStatuses(loc *i18n.Localizer, w io.Writer, statuses map[string]engine.VaultStatus) {
 	for _, name := range slices.Sorted(maps.Keys(statuses)) {
 		st := statuses[name]
+		modeSuffix := formatUnlockModeSuffix(st)
 		if detail := strings.TrimSpace(st.Detail()); detail != "" {
 			_, _ = fmt.Fprintln(w, loc.T(
 				i18n.KeyCLIDoctorStoreLineDetail,
 				i18n.BoundStr("store", name),
 				i18n.Str("state", st.State().String()),
 				i18n.BoundStr("detail", security.SanitizePromptText(detail)),
-			))
+			)+modeSuffix)
 			continue
 		}
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIDoctorStoreLine,
 			i18n.BoundStr("store", name),
 			i18n.Str("state", st.State().String()),
-		))
+		)+modeSuffix)
 	}
 }
 

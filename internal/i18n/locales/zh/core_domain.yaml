@@ -198,6 +198,8 @@ secret.wiped: "SecretBox 已被零化销毁"
 secret.nil_callback: "机密作用域回调函数不能为空"
 secret.invalid_ref: "无效的凭据引用（Ref）"
 secret.nil_receiver: "反序列化接收者不能为空"
+secret.empty_bearer_token: "Bearer 令牌为空"
+secret.invalid_bearer_token: "Bearer 令牌包含空白、控制字符或超过最大长度"
 secret.ref_format: "凭据引用 {value} 必须符合 <store>/<item> 格式"
 
 # ---- 安全半格与操作绑定（core/domain/security） ----

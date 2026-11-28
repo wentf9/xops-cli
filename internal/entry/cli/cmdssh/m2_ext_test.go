@@ -255,3 +255,63 @@ func assertSSHPolicyPlanProjection(t *testing.T) {
 		t.Fatalf("SSHPolicyPlan 投影异常: esc=%v fwds=%d", sshPlan.EscapeChar(), len(sshPlan.Forwards()))
 	}
 }
+
+func TestRunExec_M2ExecutionOverrideSinglePrivilegedAndBatch(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// 1. 未传 --dialect/--interpreter/--login 时，单机 / 提权 / 批量三路径 ExecutionOverride 均为 None。
+	stubDefault := &m2SSHStub{}
+	rtDef, _, errDef := newM2SSHRuntime(stubDefault, nil)
+	if code := cmdssh.RunExec(context.Background(), rtDef, []string{"web", "id"}); code != clikit.ExitOK {
+		t.Fatalf("默认单机 exec 失败: code=%d stderr=%q", code, errDef.String())
+	}
+	if stubDefault.lastExecReq.ExecutionOverride.IsSome() {
+		t.Fatalf("未传执行标志时 ExecRequest.ExecutionOverride 必须为 None: %+v", stubDefault.lastExecReq.ExecutionOverride)
+	}
+	if code := cmdssh.RunExec(context.Background(), rtDef, []string{"--sudo", "web", "id"}); code != clikit.ExitOK {
+		t.Fatalf("默认提权 exec 失败: code=%d stderr=%q", code, errDef.String())
+	}
+	if stubDefault.lastPrivReq.ExecutionOverride.IsSome() {
+		t.Fatalf("未传执行标志时 PrivilegeExecRequest.ExecutionOverride 必须为 None: %+v", stubDefault.lastPrivReq.ExecutionOverride)
+	}
+	_ = cmdssh.RunExec(context.Background(), rtDef, []string{"--nodes", "web-1", "--", "id"})
+	if stubDefault.lastBatchReq.ExecutionOverride.IsSome() {
+		t.Fatalf("未传执行标志时 BatchExecRequest.ExecutionOverride 必须为 None: %+v", stubDefault.lastBatchReq.ExecutionOverride)
+	}
+
+	// 2. 显式传入 --interpreter server / --login inherit 时，三路径均填充 ExecutionOverride.IsSome()==true。
+	for _, flagArgs := range [][]string{
+		{"--interpreter", "server"},
+		{"--login", "inherit"},
+	} {
+		assertExecOverrideServerOnAllPaths(t, flagArgs)
+	}
+}
+
+func assertExecOverrideServerOnAllPaths(t *testing.T, flagArgs []string) {
+	t.Helper()
+	stub := &m2SSHStub{}
+	rt, _, stderr := newM2SSHRuntime(stub, nil)
+
+	singleArgs := append(append([]string(nil), flagArgs...), "web", "id")
+	if code := cmdssh.RunExec(context.Background(), rt, singleArgs); code != clikit.ExitOK {
+		t.Fatalf("单机 exec(%v) 失败: code=%d stderr=%q", flagArgs, code, stderr.String())
+	}
+	if ov, ok := stub.lastExecReq.ExecutionOverride.Get(); !ok || ov.Interpreter() != execution.InterpreterServer || ov.LoginMode() != execution.LoginModeInherit {
+		t.Fatalf("单机 ExecRequest.ExecutionOverride 失配(%v): ok=%v ov=%+v", flagArgs, ok, ov)
+	}
+
+	privArgs := append(append([]string{"--sudo"}, flagArgs...), "web", "id")
+	if code := cmdssh.RunExec(context.Background(), rt, privArgs); code != clikit.ExitOK {
+		t.Fatalf("提权 exec(%v) 失败: code=%d stderr=%q", flagArgs, code, stderr.String())
+	}
+	if ov, ok := stub.lastPrivReq.ExecutionOverride.Get(); !ok || ov.Interpreter() != execution.InterpreterServer || ov.LoginMode() != execution.LoginModeInherit {
+		t.Fatalf("提权 PrivilegeExecRequest.ExecutionOverride 失配(%v): ok=%v ov=%+v", flagArgs, ok, ov)
+	}
+
+	batchArgs := append(append([]string{"--nodes", "web-1"}, flagArgs...), "--", "id")
+	_ = cmdssh.RunExec(context.Background(), rt, batchArgs)
+	if ov, ok := stub.lastBatchReq.ExecutionOverride.Get(); !ok || ov.Interpreter() != execution.InterpreterServer || ov.LoginMode() != execution.LoginModeInherit {
+		t.Fatalf("批量 BatchExecRequest.ExecutionOverride 失配(%v): ok=%v ov=%+v", flagArgs, ok, ov)
+	}
+}

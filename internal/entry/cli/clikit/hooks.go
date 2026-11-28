@@ -194,6 +194,8 @@ func (r *Runtime) EffectiveJSON(localJSON bool) bool {
 }
 
 // WithEngine 在同步作用域内按需构造核心 EngineHandle、执行 fn 并在退出时以剥离取消的有限超时上下文严格逆序关闭。
+// 调用 fn 前会将 EngineHandle 合并后的有效旧版配置提示路径作用域透传至 r.LegacyConfigHintPath 并在退出时恢复，
+// 确保回调内（如 doctor）读取的提示路径与 EngineHandle 一致且不污染跨次复用的 *Runtime；
 // 若业务成功但关闭阶段失败，强制失败关闭将退出码提升为非零。
 //
 //xops:syncclosure
@@ -220,11 +222,13 @@ func (r *Runtime) WithEngine(ctx context.Context, opts EngineInitOptions, failCo
 			}
 		}
 	}()
-	if !jsonOut && !r.SuppressLegacyHint {
-		if hint := r.effectiveLegacyConfigHint(handle); hint != "" {
-			r.WriteErr(r.Loc().T(i18n.KeyCLILegacyConfigHint, i18n.BoundStr("path", security.SanitizePromptText(hint))))
-		}
+	effHint := r.effectiveLegacyConfigHint(handle)
+	if !jsonOut && !r.SuppressLegacyHint && effHint != "" {
+		r.WriteErr(r.Loc().T(i18n.KeyCLILegacyConfigHint, i18n.BoundStr("path", security.SanitizePromptText(effHint))))
 	}
+	prevHint := r.LegacyConfigHintPath
+	r.LegacyConfigHintPath = effHint
+	defer func() { r.LegacyConfigHintPath = prevHint }()
 	return fn(handle.Runner)
 }
 

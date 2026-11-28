@@ -3,11 +3,21 @@ package muxdaemon
 import (
 	"context"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 )
 
-// masterLease / forwardLease / daemonBackend 为包内可测试窄缝，
+// targetResolver 为可选窄接口，用于在启动后台转发前折叠四层 OpenSSH 策略（ClearAllForwardings 与 ForwardBindOptions），
+// 保持公开 DaemonClient 零破坏以兼容既有单测桩。
+type targetResolver interface {
+	ResolveTarget(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, error)
+}
+
+// 编译期契约断言：确保 *engine.Engine 原生实现可选 targetResolver 契约。
+var _ targetResolver = (*engine.Engine)(nil)
+
+// masterLease / forwardLease / daemonBackend / backendPolicyResolver 为包内可测试窄缝，
 // 生产路径 100% 直接委托给 *engine.Engine、engine.ControlMasterInfo 与 engine.ForwardInfo。
 type (
 	masterLease interface {
@@ -28,12 +38,27 @@ type (
 	}
 	daemonBackend interface {
 		StartMaster(ctx context.Context, rc engine.RemoteCall) (masterLease, error)
-		StartForward(ctx context.Context, rc engine.RemoteCall, spec engine.ForwardSpec) (forwardLease, error)
+		StartForward(ctx context.Context, rc engine.RemoteCall, spec engine.ForwardSpec, bindOpts algebraic.Option[engine.ForwardBindOptions]) (forwardLease, error)
+	}
+	backendPolicyResolver interface {
+		ResolveTargetPolicy(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, option.EffectivePolicy, error)
 	}
 )
 
 type engineBackend struct {
 	client DaemonClient
+}
+
+func (b engineBackend) ResolveTargetPolicy(ctx context.Context, req engine.ResolveTargetRequest) (res engine.ResolvedTarget, pol option.EffectivePolicy, err error) {
+	resolver, ok := b.client.(targetResolver)
+	if !ok {
+		return res, pol, nil
+	}
+	resolved, err := resolver.ResolveTarget(ctx, req)
+	if err != nil {
+		return res, pol, err
+	}
+	return resolved, resolved.Policy(), nil
 }
 
 func (b engineBackend) StartMaster(ctx context.Context, rc engine.RemoteCall) (masterLease, error) {
@@ -44,8 +69,17 @@ func (b engineBackend) StartMaster(ctx context.Context, rc engine.RemoteCall) (m
 	return engineMasterLease{client: b.client, info: info}, nil
 }
 
-func (b engineBackend) StartForward(ctx context.Context, rc engine.RemoteCall, spec engine.ForwardSpec) (forwardLease, error) {
-	info, err := b.client.StartForward(ctx, engine.StartForwardRequest{RemoteCall: rc, Spec: spec})
+func (b engineBackend) StartForward(
+	ctx context.Context,
+	rc engine.RemoteCall,
+	spec engine.ForwardSpec,
+	bindOpts algebraic.Option[engine.ForwardBindOptions],
+) (forwardLease, error) {
+	info, err := b.client.StartForward(ctx, engine.StartForwardRequest{
+		RemoteCall:  rc,
+		Spec:        spec,
+		BindOptions: bindOpts,
+	})
 	if err != nil {
 		return nil, err
 	}

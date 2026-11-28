@@ -373,6 +373,37 @@ func TestRunDoctor_M2StoreStatusesLegacyConfigAndSuppressHint(t *testing.T) {
 	if !strings.Contains(outJSON, `"store_statuses"`) || !strings.Contains(outJSON, `"legacy_config_detected"`) {
 		t.Fatalf("doctor JSON 缺少 store_statuses 或 legacy_config_detected:\n%s", outJSON)
 	}
+
+	// 3) 通过 EngineHandle.LegacyConfigHintPath 动态透传（rt 初始为空）且展示 unlock_mode。
+	stKF := mustDecodeVaultStatus(t, `{"state":"unlocked","known_stores":["ci"],"unlock_mode":"key_file"}`)
+	dynStub := &m2DoctorStub{
+		invRep: engine.InventoryDoctorRep{Healthy: true},
+		vaultRep: engine.CredentialDoctorRep{
+			Healthy:       true,
+			StoreStatuses: map[string]engine.VaultStatus{"ci": stKF},
+		},
+	}
+	var dynOut, dynErr bytes.Buffer
+	dynRT := &clikit.Runtime{
+		Stdin:           strings.NewReader(""),
+		Stdout:          &dynOut,
+		Stderr:          &dynErr,
+		Localizer:       cat.For(domi18n.LocaleEn),
+		ShutdownTimeout: time.Second,
+		EngineFactory: func(context.Context, clikit.EngineInitOptions) (clikit.EngineHandle, error) {
+			return clikit.EngineHandle{Runner: dynStub, LegacyConfigHintPath: "/dyn/xops_config.yaml"}, nil
+		},
+	}
+	if code := cmdops.RunDoctor(context.Background(), dynRT, []string{"--scope", "all"}); code != clikit.ExitOK {
+		t.Fatalf("动态 LegacyConfigHintPath doctor 失败: code=%d stderr=%q", code, dynErr.String())
+	}
+	if dynStub.lastInvReq.LegacyConfigDetectedPath != "/dyn/xops_config.yaml" || dynErr.Len() != 0 || dynRT.LegacyConfigHintPath != "" {
+		t.Fatalf("doctor 动态提示路径透传/静默/复原异常: req=%q stderr=%q rtHint=%q",
+			dynStub.lastInvReq.LegacyConfigDetectedPath, dynErr.String(), dynRT.LegacyConfigHintPath)
+	}
+	if !strings.Contains(dynOut.String(), "store ci: state=unlocked unlock_mode=key_file") {
+		t.Fatalf("doctor 未展示 unlock_mode=key_file:\n%s", dynOut.String())
+	}
 }
 
 func assertNoHanInJSON(t *testing.T, outJSON string) {

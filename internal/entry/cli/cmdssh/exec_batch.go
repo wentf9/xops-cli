@@ -22,7 +22,15 @@ import (
 
 const defaultNodeStreamBuffer = 128
 
-func runBatchExec(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, parsed execArgs, cmdPlan execution.CommandPlan, jsonOut bool) int {
+func runBatchExec(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	parsed execArgs,
+	cmdPlan execution.CommandPlan,
+	execOverride algebraic.Option[execution.LaunchProfile],
+	jsonOut bool,
+) int {
 	client, err := requireAutomationClient(runner)
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -36,16 +44,17 @@ func runBatchExec(ctx context.Context, rt *clikit.Runtime, runner clikit.Session
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	req := engine.BatchExecRequest{
-		Targets:        resolvedTargets,
-		Selector:       selOpt,
-		CLIOptions:     parsed.cliOpts,
-		ExcludeNodes:   parsed.excludeNodes,
-		ExcludeTags:    parsed.excludeTags,
-		Command:        cmdPlan,
-		Concurrency:    parsed.concurrency,
-		MaxOutputBytes: parsed.maxOutputBytes.OrElse(0),
-		OutputDir:      parsed.outputDir,
-		FailFast:       parsed.failFast,
+		Targets:           resolvedTargets,
+		Selector:          selOpt,
+		CLIOptions:        parsed.cliOpts,
+		ExcludeNodes:      parsed.excludeNodes,
+		ExcludeTags:       parsed.excludeTags,
+		Command:           cmdPlan,
+		ExecutionOverride: execOverride,
+		Concurrency:       parsed.concurrency,
+		MaxOutputBytes:    parsed.maxOutputBytes.OrElse(0),
+		OutputDir:         parsed.outputDir,
+		FailFast:          parsed.failFast,
 	}
 	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.stream && !jsonOut)
 	return renderBatchExecResult(rt, rep, runErr, jsonOut, streamed)

@@ -73,6 +73,9 @@ func runVaultStatus(ctx context.Context, rt *clikit.Runtime, args []string) int 
 	})
 }
 
+// runVaultInitOrUnlock 执行 `vault init` / `vault unlock`（含可选 `--store`）：
+// 统一经单次 VaultInitInteractive / VaultUnlockInteractive 调用进入核心引擎 CapMutate 门控与单一审计闭环，
+// 原生兼容交互式 passphrase 口令模式（含二次确认与 PromptTimeout）及无头 key_file 初始化/解锁（门控内自动跳过终端交互）。
 func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, args []string) int {
 	sub := "unlock"
 	if isInit {

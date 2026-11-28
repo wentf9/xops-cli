@@ -218,6 +218,59 @@ func TestRunVault_M2MultiStoreAndDoctorStoreStatuses(t *testing.T) {
 
 	assertVaultStoreScopedOps(t, stub, cat.For(domi18n.LocaleZh))
 	assertVaultDoctorStoreStatuses(t, stub, cat.For(domi18n.LocaleEn), cat.For(domi18n.LocaleZh))
+	assertVaultUnlockModeDisplayAndKeyFileControl(t, cat.For(domi18n.LocaleEn), cat.For(domi18n.LocaleZh))
+}
+
+func assertVaultUnlockModeDisplayAndKeyFileControl(t *testing.T, enLoc, zhLoc *i18n.Localizer) {
+	t.Helper()
+	stKeyFile := mustDecodeStatus(t, `{"state":"unlocked","known_stores":["ci"],"detail":"ready","unlock_mode":"key_file","non_interactive":true}`)
+	stPass := mustDecodeStatus(t, `{"state":"locked","known_stores":["offline"],"unlock_mode":"passphrase"}`)
+	stub := &m2AssetStub{
+		vaultStatusResp: stKeyFile,
+		vaultDocResp: engine.CredentialDoctorRep{
+			Healthy:       true,
+			StoreStatuses: map[string]engine.VaultStatus{"ci": stKeyFile, "offline": stPass},
+		},
+	}
+	assertVaultUnlockModeTextEN(t, stub, enLoc)
+	assertVaultKeyFileHeadlessControlZH(t, stub, zhLoc)
+}
+
+func assertVaultUnlockModeTextEN(t *testing.T, stub *m2AssetStub, enLoc *i18n.Localizer) {
+	t.Helper()
+	rtEN, outEN, errEN := newM2AssetRuntime(stub, enLoc)
+	if code := cmdasset.RunVault(context.Background(), rtEN, []string{"status"}); code != clikit.ExitOK || !strings.Contains(outEN.String(), "unlock_mode=key_file") {
+		t.Fatalf("EN vault status 缺少 unlock_mode=key_file: code=%d out=%q stderr=%q", code, outEN.String(), errEN.String())
+	}
+	outEN.Reset()
+	if code := cmdasset.RunVault(context.Background(), rtEN, []string{"status", "--store", "ci"}); code != clikit.ExitOK ||
+		!strings.Contains(outEN.String(), "store=ci") || !strings.Contains(outEN.String(), "unlock_mode=key_file") {
+		t.Fatalf("EN vault status --store ci 缺少 unlock_mode=key_file: code=%d out=%q", code, outEN.String())
+	}
+	outEN.Reset()
+	if code := cmdasset.RunVault(context.Background(), rtEN, []string{"doctor"}); code != clikit.ExitOK ||
+		!strings.Contains(outEN.String(), "store ci: state=unlocked detail=ready unlock_mode=key_file") ||
+		!strings.Contains(outEN.String(), "store offline: state=locked unlock_mode=passphrase") {
+		t.Fatalf("EN vault doctor 缺少 unlock_mode 渲染: code=%d out=\n%s", code, outEN.String())
+	}
+}
+
+func assertVaultKeyFileHeadlessControlZH(t *testing.T, stub *m2AssetStub, zhLoc *i18n.Localizer) {
+	t.Helper()
+	rtZH, outZH, errZH := newM2AssetRuntime(stub, zhLoc)
+	if code := cmdasset.RunVault(context.Background(), rtZH, []string{"status", "--store", "ci"}); code != clikit.ExitOK || !strings.Contains(outZH.String(), "unlock_mode=key_file") {
+		t.Fatalf("ZH vault status 缺少 unlock_mode=key_file: code=%d out=%q stderr=%q", code, outZH.String(), errZH.String())
+	}
+	for _, sub := range []string{"init", "unlock"} {
+		outZH.Reset()
+		stub.lastVaultIntOp = engine.InteractiveVaultOpRequest{}
+		if code := cmdasset.RunVault(context.Background(), rtZH, []string{sub, "--store", "ci", "--json"}); code != clikit.ExitOK {
+			t.Fatalf("key_file 无头 vault %s --store ci 失败: code=%d stderr=%q", sub, code, errZH.String())
+		}
+		if stub.lastVaultIntOp.Store != "ci" || !strings.Contains(outZH.String(), `"store":"ci"`) {
+			t.Fatalf("key_file 无头 vault %s 请求或输出失配: req=%+v out=%q", sub, stub.lastVaultIntOp, outZH.String())
+		}
+	}
 }
 
 func assertVaultStoreScopedOps(t *testing.T, stub *m2AssetStub, zhLoc *i18n.Localizer) {

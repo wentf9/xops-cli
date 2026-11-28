@@ -167,18 +167,22 @@ func renderDoctorText(loc *i18n.Localizer, w io.Writer, view doctorAggregateView
 func renderDoctorStoreStatuses(eff *i18n.Localizer, w io.Writer, statuses map[string]engine.VaultStatus) {
 	for _, name := range slices.Sorted(maps.Keys(statuses)) {
 		st := statuses[name]
+		modeSuffix := ""
+		if mode, ok := st.UnlockMode().Get(); ok && mode.IsValid() {
+			modeSuffix = " unlock_mode=" + mode.String()
+		}
 		if detail := strings.TrimSpace(st.Detail()); detail != "" {
 			_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorStoreLineDetail,
 				i18n.BoundStr("store", name),
 				i18n.Str("state", st.State().String()),
 				i18n.BoundStr("detail", security.SanitizePromptText(detail)),
-			))
+			)+modeSuffix)
 			continue
 		}
 		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIDoctorStoreLine,
 			i18n.BoundStr("store", name),
 			i18n.Str("state", st.State().String()),
-		))
+		)+modeSuffix)
 	}
 }
 

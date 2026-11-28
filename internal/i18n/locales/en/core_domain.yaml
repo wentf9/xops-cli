@@ -198,6 +198,8 @@ secret.wiped: "secret: SecretBox has been wiped"
 secret.nil_callback: "secret: scoped callback must not be nil"
 secret.invalid_ref: "secret: invalid secret Ref"
 secret.nil_receiver: "secret: unmarshal receiver must not be nil"
+secret.empty_bearer_token: "bearer token is empty"
+secret.invalid_bearer_token: "bearer token contains whitespace, control characters, or exceeds max length"
 secret.ref_format: "secret reference {value} must use <store>/<item> format"
 
 # ---- Security Lattice & Bindings (core/domain/security) ----

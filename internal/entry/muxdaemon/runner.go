@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -19,10 +20,14 @@ import (
 const defaultShutdownTimeout = 5 * time.Second
 
 type muxStartPlan struct {
-	rc             engine.RemoteCall
-	shutTimeout    time.Duration
-	skipMaster     bool
-	allowFwdOnlyFB bool
+	rc                   engine.RemoteCall
+	forwards             []engine.ForwardSpec
+	bindOpts             algebraic.Option[engine.ForwardBindOptions]
+	shutTimeout          time.Duration
+	explicitMuxRequested bool
+	explicitMuxDisabled  bool
+	skipMaster           bool
+	allowFwdOnlyFB       bool
 }
 
 // Run 启动并监督 ControlMaster/ControlPersist 守护进程（或 `ssh -f -N -L` 纯后台转发）的完整生命周期：
@@ -54,6 +59,9 @@ func runWithBackend(ctx context.Context, cfg Config, backend daemonBackend) (ret
 	if err != nil {
 		return err
 	}
+	if err := applyDaemonPolicy(ctx, backend, cfg, &plan); err != nil {
+		return err
+	}
 
 	master, err := startOptionalMaster(ctx, backend, plan)
 	if err != nil {
@@ -68,7 +76,7 @@ func runWithBackend(ctx context.Context, cfg Config, backend daemonBackend) (ret
 		retErr = errors.Join(retErr, cleanErr)
 	}()
 
-	forwards, err = startForwards(ctx, backend, plan.rc, cfg.Forwards)
+	forwards, err = startForwards(ctx, backend, plan.rc, plan.forwards, plan.bindOpts)
 	if err != nil {
 		return err
 	}
@@ -134,9 +142,12 @@ func prepareStartPlan(cfg Config) (muxStartPlan, error) {
 				CLIOptions: opts,
 			},
 		},
-		shutTimeout:    shutTimeout,
-		skipMaster:     hasForwards && explicitMuxDisabled,
-		allowFwdOnlyFB: hasForwards && !explicitMuxRequested,
+		forwards:             slices.Clone(cfg.Forwards),
+		shutTimeout:          shutTimeout,
+		explicitMuxRequested: explicitMuxRequested,
+		explicitMuxDisabled:  explicitMuxDisabled,
+		skipMaster:           hasForwards && explicitMuxDisabled,
+		allowFwdOnlyFB:       hasForwards && !explicitMuxRequested,
 	}, nil
 }
 
@@ -165,13 +176,19 @@ func buildEffectiveCLIOptions(cfg Config, hasForwards, explicitMuxDisabled bool)
 	return opts, nil
 }
 
-func startForwards(ctx context.Context, backend daemonBackend, rc engine.RemoteCall, specs []engine.ForwardSpec) ([]forwardLease, error) {
+func startForwards(
+	ctx context.Context,
+	backend daemonBackend,
+	rc engine.RemoteCall,
+	specs []engine.ForwardSpec,
+	bindOpts algebraic.Option[engine.ForwardBindOptions],
+) ([]forwardLease, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
 	started := make([]forwardLease, 0, len(specs))
 	for _, spec := range specs {
-		fwd, err := backend.StartForward(ctx, rc, spec)
+		fwd, err := backend.StartForward(ctx, rc, spec, bindOpts)
 		if err != nil {
 			return started, err
 		}

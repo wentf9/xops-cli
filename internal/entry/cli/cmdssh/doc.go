@@ -40,12 +40,27 @@ func requireAutomationClient(runner clikit.SessionRunner) (clikit.AutomationClie
 	return c, nil
 }
 
-// startForwards 依次启动全部请求的转发规则并透传 CLI -o 绑定策略（GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）；
+// startForwards 依次启动全部请求的转发规则并从 rc.CLIOptions 推导 Tier-1 绑定策略；
 // 任一规则失败时立即按逆序停止已启动句柄，防止资源泄漏。
 func startForwards(ctx context.Context, client clikit.SSHClient, rc engine.RemoteCall, specs []engine.ForwardSpec) ([]engine.ForwardInfo, error) {
 	bindOpts, err := buildCLIForwardBindOptions(rc.CLIOptions)
 	if err != nil {
 		return nil, err
+	}
+	return startForwardsWithBindOptions(ctx, client, rc, specs, bindOpts)
+}
+
+// startForwardsWithBindOptions 依次启动全部请求的转发规则并透传预求解的四层绑定策略（GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）；
+// 任一规则失败时立即按逆序停止已启动句柄，防止资源泄漏。
+func startForwardsWithBindOptions(
+	ctx context.Context,
+	client clikit.SSHClient,
+	rc engine.RemoteCall,
+	specs []engine.ForwardSpec,
+	bindOpts algebraic.Option[engine.ForwardBindOptions],
+) ([]engine.ForwardInfo, error) {
+	if len(specs) == 0 {
+		return nil, nil
 	}
 	infos := make([]engine.ForwardInfo, 0, len(specs))
 	for _, spec := range specs {
