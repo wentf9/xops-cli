@@ -2,11 +2,11 @@
 
 This guide covers the most common operational errors in XOps v2 across configuration, vaults, guardrails, audit circuit breaking, MCP sandboxing, SFTP/SCP transfers, and ControlMaster multiplexing.
 
-## 1. Configuration Rejected (`version: 2`, Unknown Fields, or Permissions)
+## 1. Configuration Rejected (`version: 2`, Unknown Fields, or Permissions) or `legacy_config_detected`
 
-- **Symptom**: Errors mentioning unsupported schema version, unknown YAML fields, trailing documents, or unsafe directory permissions.
+- **Symptom**: Errors mentioning unsupported schema version, unknown YAML fields, trailing documents, unsafe directory permissions, or `legacy_config_detected` in `xops doctor`.
 - **Cause & Fix**:
-  1. XOps v2 reads `~/.xops/config.yaml` (override with `XOPS_HOME`) using strict **`version: 2`** and `KnownFields(true)`. Legacy v1 `xops_config.yaml` and plaintext password keys are never supported.
+  1. XOps v2 reads `~/.xops/config.yaml` (override with `XOPS_HOME`) using strict **`version: 2`** and `KnownFields(true)`. Legacy v1 `xops_config.yaml` and plaintext password keys are never supported. If upgrading from v1, use the standalone **`xops-migrate`** binary (`xops-migrate plan` then `apply`) and archive/remove the legacy `xops_config.yaml` once verified to clear `legacy_config_detected`; see [Migrating from v1 to v2](../guide/migration).
   2. Validate field names against the [Config Schema v2 Reference](../reference/config), or rebuild inventory via `xops config import --format openssh|csv`.
   3. Ensure `~/.xops` has owner-only permissions (`0700` on Unix, protected Owner-Only DACL on Windows), and never place `policy.guardrail.audit_log` directly in the bare `$HOME` directory.
 
@@ -18,19 +18,22 @@ This guide covers the most common operational errors in XOps v2 across configura
   1. Load your private key into **`ssh-agent`** (`ssh-add ~/.ssh/id_ed25519` on Unix with `SSH_AUTH_SOCK` exported to the MCP process; on Windows, start the `ssh-agent` service so `\\.\pipe\openssh-ssh-agent` is active and run `ssh-add`).
   2. Configure the node's Identity as `kind: agent` (or include `agent` in a `composite` auth chain).
 
-## 3. Vault Locked, Uninitialized, or Linux Secret Service Unavailable
+## 3. Vault Locked, Uninitialized, Multi-Store Doctor, or OS Keychain Issues
 
 - **Diagnose**:
 
   ```bash
   xops creds status --json
+  xops doctor --scope inventory --check-vault --json
   xops doctor --json
   ```
 
 - **Offline Vault (`offline_aead`)**:
-  - `Uninitialized`: Run `xops creds init` (**never delete `vault.meta.json` and re-init over existing `items/*.enc` files**).
-  - `Locked`: Offline vault unlock lives only in process memory; for unattended batch runs or MCP, use `os_keychain`, `external_helper`, or `ssh-agent`.
+  - `Uninitialized`: Run `xops creds init [--store <name>]` (**never delete `vault.meta.json` and re-init over existing `items/*.enc` files**).
+  - `Locked`: Offline vault unlock lives only in process memory; for unattended batch runs or read-only MCP servers, configure `unlock: key_file` (with a 32-byte `0600` / Owner-Only DACL `vault.key` stored outside MCP sandboxes), or use `os_keychain`, `external_helper`, or `ssh-agent`.
+- **Known Multi-Store `VaultDoctor` Boundary (`core/v1.2.0`)**: When `offline_aead` coexists with `os_keychain` or `external_helper`, `xops creds doctor` and `xops doctor --scope vault` can emit a false-positive `unknown_secret_store` for refs targeting the uncontrolled backend. Use **`xops doctor --scope inventory --check-vault`** (plus optional `--check-keys`) to validate all configured stores accurately.
 - **Linux `os_keychain`**: Requires an active D-Bus user session (`DBUS_SESSION_BUS_ADDRESS`) and a running Secret Service daemon (GNOME Keyring / KWallet). In headless SSH/container environments, switch to `offline_aead` or `external_helper`.
+- **macOS `os_keychain` (`-25293` / `-25308`)**: After upgrading binaries, macOS Keychain code-signature (CDHash) ACLs may block silent reads of existing items with `OSStatus -25293` (`errSecAuthFailed`) or `-25308` (`errSecInteractionNotAllowed`). Authorize the new binary via "Always Allow" in an interactive desktop session, update item ACLs in Keychain Access, or migrate secrets to `offline_aead` (see [Migrating from v1 to v2](../guide/migration)).
 
 ## 4. `outcome_unknown` (`do_not_retry: true`) or `uncertain_durability`
 
@@ -63,3 +66,9 @@ This guide covers the most common operational errors in XOps v2 across configura
 
 - Probe an existing control socket with `xops mux check -S <socket> <target>`; starting a new master via `xops mux start` automatically probes and cleans stale sockets left by crashed masters.
 - If `xops ssh -f` or `xops mux daemon` exits immediately, verify that neither `ControlMaster=ask/autoask` nor interactive password prompts are required—daemon mode has no interactive stdin and fails closed rather than hanging.
+- If `xops ssh` fails before dial with `unsupported`, verify you have not enabled `ForkAfterAuthentication=yes` (forbidden in Go's multi-threaded runtime) or set a non-owner permission bit in `StreamLocalBindMask` on Windows (Windows supports only default `"0177"` Owner-Only DACL).
+
+## 9. MCP HTTP Non-Loopback Failure, Bearer Token Conflict, or Sandbox Exclusion
+
+- **Non-loopback startup failure**: Running `--transport http --allow-non-loopback` requires exactly one Bearer token source (`--token-ref`, `--token-file`, or `--token-env`, or YAML `mcp.auth.*`); specifying multiple sources fails closed immediately.
+- **Sandbox exclusion error**: Neither `vault.*.key_file` nor `mcp.auth.token_file` may reside inside `transfer_root` or `artifact_root`. Keep key and token files in a private directory such as `~/.xops/` with `0600` / Owner-Only DACL permissions.

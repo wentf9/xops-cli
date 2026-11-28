@@ -11,8 +11,8 @@ XOps v2 provides two complementary ways to connect AI assistants to remote serve
 | --- | --- | --- |
 | Prerequisite | Run `xops mcp serve` (`stdio` or Streamable HTTP) | Only the `xops` binary and local config are needed |
 | Default policy profile | `strict_agent` (risk guardrails + irreversible `Halted` circuit break on audit post-write failure) | CLI defaults to `direct_operator`; AI workflows can enforce `--policy strict_agent` or `--policy strict` |
-| Local FS isolation | **Physically disables `OperatorReadFS`**; only `ScopedRootFS` (`--transfer-root` / `--artifact-root`) is accessible | Runs with the CLI process's file permissions (downloads and recursive uploads remain `ScopedRootFS`-sandboxed) |
-| Private-key auth | Because `OperatorReadFS == nil`, `AuthPrivateKey` identities require keys preloaded in **`ssh-agent`** (or `kind: agent` / unlocked Vault) | Can read local private keys directly or use `ssh-agent` / Vault |
+| Local FS isolation | **Physically disables `OperatorReadFS`**; only `ScopedRootFS` (`--transfer-root` / `--artifact-root`) is accessible; enforces `key_file`/`token_file` outside sandboxes | Runs with the CLI process's file permissions (downloads and recursive uploads remain `ScopedRootFS`-sandboxed) |
+| Keys & vaults | `AuthPrivateKey` requires keys preloaded in **`ssh-agent`**; all Vaults are forced `read_only: true` (supports `offline_aead` `unlock: key_file` with `5m` default TTL, `os_keychain`, or `external_helper`); HTTP supports built-in Bearer Token auth | Can read local private keys directly or use `ssh-agent` / Vault |
 | Long-lived sessions | Managed handles for persistent PTY (`terminal_session`), 10 GiB WAL streaming (`transfer`), tunnels/mux (`tunnel`), and GUI (`gui`) | One-shot `exec`/`scp`/`sftp`/`playbook` plus process-owned `tunnel`/`mux` |
 | Audit log | Synchronous `~/.xops/audit.jsonl` + O(1) startup crash reconciliation | Same capability-gated synchronous `~/.xops/audit.jsonl` logging |
 
@@ -51,8 +51,8 @@ skills/xops-agent/
 The v2 skill aligns AI agents with XOps v2's fail-closed contracts:
 
 1. **Prefer canonical `--json` and invariant English contracts**: Parse deterministic JSON/v2 responses, `error_code`, `do_not_retry`, and `approval_challenge` payloads instead of scraping human text. Regardless of `--lang <en|zh>` or `XOPS_LANG`, `--json` keys, `error_code`, `approval_challenge.reason`, `doctor --json` & `config import --json` diagnostics, and all 7 MCP tools' descriptions, JSON Schemas, JSON-RPC error payloads, and `OutcomeUnknown` automatic-retry-forbidden warnings remain **invariant canonical English machine contracts** (only human-facing CLI `--json` `error`/`diagnostic` text localizes).
-2. **Use explicit policy profiles**: Pass `--policy strict_agent` or `--policy strict` whenever guardrail enforcement or human approval gates are required.
-3. **Zero plaintext secrets**: Never pass passwords on CLI arguments or in YAML/CSV; manage secrets exclusively via `xops creds` and `<store>/<item>` references.
+2. **Use explicit policy profiles & respect `blocked_patterns`**: Pass `--policy strict_agent` or `--policy strict` whenever guardrail enforcement or human approval gates are required; `policy.guardrail.blocked_patterns` (UTF-8 Glob) denies matching commands across all profiles.
+3. **Zero plaintext secrets & safe v1 upgrade**: Never pass passwords on CLI arguments or in YAML/CSV; manage secrets exclusively via `xops creds` and `<store>/<item>` references. When encountering legacy `xops_config.yaml`, start with read-only `xops-migrate plan --json` and **never** pass unconfirmed `--allow-lossy` or `--overwrite`.
 4. **Never blindly retry uncertain outcomes**: When `outcome_unknown` (`do_not_retry: true`) or `uncertain_durability` (`Applied && !Durable`) occurs, inspect remote or local state before taking any corrective action, and never delete credentials prematurely.
 5. **Respect `engine_halted`**: Stop immediately on `engine_halted`, diagnose audit storage/permissions, and inspect via `xops audit reconcile` and `xops audit tail`.
 

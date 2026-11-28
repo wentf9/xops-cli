@@ -2,7 +2,7 @@
 
 XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-11-05`**），所有工具 Schema 均开启 `"additionalProperties": false`，返回同时包含文本块与规范 JSON `structuredContent`，且全部工具支持统一的 `risk` 声明与两步审批回执 `approval`。
 
-> **安全边界提示**：MCP 模式下 `OperatorReadFS == nil`（仅暴露基于 `os.Root` 的 `ScopedRootFS`），且默认启用 `strict_agent` 熔断档。私钥认证请通过 **`ssh-agent`** 提供（详见 [MCP 服务指南](../guide/mcp-http)）。
+> **安全边界提示**：MCP 模式下 `OperatorReadFS == nil`（仅暴露基于 `os.Root` 的 `ScopedRootFS`），所有 Vault 后端运行期强制包装为 `read_only=true`（`key_file` 离线库未设 `unlock_idle_ttl` 时默认注入 `5m` 有界自动锁库 TTL，且 `key_file`/`token_file` 严禁落于 `transfer_root`/`artifact_root` 沙箱内），默认启用 `strict_agent` 熔断档。私钥认证请通过 **`ssh-agent`** 提供（详见 [MCP 服务指南](../guide/mcp-http)）。
 
 ## 1. 7 大判别式工具一览
 
@@ -27,9 +27,9 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 ### `terminal_exec`
 
 - 目标与选择：`target`、`targets`、`selector`、`exclude_nodes`、`exclude_tags`
-- 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`
-- 提权：`privilege_method`（`sudo` \| `su` \| `doas`）、`target_user`、`non_interactive`、`password_ref`
-- 批处理与 Playbook：`concurrency`、`fail_fast`、`playbook`（Playbook v2 JSON 对象）、`extra_vars`、`paths`、`recursive_paths`
+- 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`（透传受管节点 `Node.execution` 与顶层 `execution:` 6 级执行继承链）
+- 提权：`privilege_method`（`sudo` \| `su` \| `doas` \| `auto`；省略时自动继承目标节点持久化 `Node.privilege` 含 `method=auto`/`non_interactive`/`prompt_pattern`）、`target_user`、`non_interactive`、`password_ref`（省略时继承节点 `privilege_password_ref`；MCP 边界恒保持 `PromptPassword=false` 并经 `strict_agent` `RiskDangerous` 门控审批）
+- 批处理与 Playbook：`concurrency`、`fail_fast`、`playbook`（Playbook v2 JSON 对象，支持 `settings`、步骤 `privilege` 与安全重试 `retries`/`retry_delay`）、`extra_vars`、`paths`、`recursive_paths`
 
 ### `terminal_session`
 

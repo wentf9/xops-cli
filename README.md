@@ -15,6 +15,7 @@
   <p>
     <a href="https://wentf9.github.io/xops-cli/"><b>📖 在线文档</b></a> ·
     <a href="docs/guide/getting-started.md"><b>🚀 快速开始</b></a> ·
+    <a href="docs/guide/migration.md"><b>🔄 v1 升级指南</b></a> ·
     <a href="docs/reference/index.md"><b>⌨️ CLI 参考</b></a> ·
     <a href="docs/reference/config.md"><b>🧩 配置 Schema v2</b></a> ·
     <a href="docs/reference/mcp.md"><b>🤖 MCP 参考</b></a> ·
@@ -25,12 +26,12 @@
 
 ---
 
-**XOps v2** 是基于全新零历史包袱架构重写的单二进制跨平台 SSH/SFTP 运维与 AI 自动化工具箱（Go 1.27+、`CGO_ENABLED=0`）：
+**XOps v2** 是基于全新零历史包袱架构重写的单二进制跨平台 SSH/SFTP 运维与 AI 自动化工具箱（Go 1.27+、`CGO_ENABLED=0`），并随附独立只读升级迁移工具 **`xops-migrate`**（ADR-018）：
 
-- **OpenSSH 原生体验与四层选项求解**：直接支持 `-p/-l/-i/-J/-L/-R/-D/-w/-o/-O/-M/-S/-F/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解；支持 ControlMaster/ControlPersist 多路复用守护（`xops mux`）与本地/远端/SOCKS5/StreamLocal/TUN 隧道（`xops tunnel`）。
-- **结构化资产图与安全凭据路由**：Host / Identity / Node 三实体解耦 + Tarjan 跳板 DAG 环路检测 + 乐观锁 CAS 落盘；配置采用严格 `version: 2` YAML（`~/.xops/config.yaml`，支持 `XOPS_HOME`），零明文密码字段，零明文密码 CLI 参数；内置 `offline_aead`（Argon2id + XChaCha20-Poly1305）、平台原生 `os_keychain`（Windows Credential Manager / macOS Keychain / Linux Secret Service）、`external_helper`（JSON v2 stdin/stdout）与 `none` 四类凭据存储。
-- **并发批量执行、SFTP 原子操作与 Playbook v2**：支持单机/多机并发执行、受控提权（`--sudo`/`--su`/`--doas`）、多方言启动配置（`posix`/`powershell`/`cmd`/`raw` × `server`/`sh`/`bash`/`zsh`/`powershell`/`pwsh`/`cmd`）、并行分片可续传 SCP、单步与交互式 SFTP Shell、以及声明式 Playbook v2（`shell`/`script`/`copy`/`template`/`ensure`）；全链路严格区分三态结果，面对 `OutcomeUnknown` 显式标记 `do_not_retry` 防止盲目重试。
-- **Fail-Closed 安全护栏、O(1) 审计对账与沙箱 MCP**：所有操作经能力门控签发、同步写入 `audit.jsonl`（含启动期 O(1) 进程锁崩溃对账）；内置 **7 个强类型判别式 MCP 工具**（`stdio` 与 Streamable HTTP 双传输 + 10 GiB 双代 WAL 流式端点），默认启用 `strict_agent` 熔断档并**物理禁用 `OperatorReadFS`**（仅暴露基于 `os.Root` 的 `ScopedRootFS` 沙箱）。
+- **OpenSSH 原生体验与四层 52 项选项求解**：直接支持 `-p/-l/-i/-J/-L/-R/-D/-w/-o/-O/-M/-S/-F/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解全部 **52 项** OpenSSH 选项；支持 ControlMaster/ControlPersist 多路复用守护（`xops mux`）与本地/远端/SOCKS5/StreamLocal/TUN 隧道（`xops tunnel`）。
+- **结构化资产图、安全凭据路由与独立 v1 迁移**：Host（支持多别名 `aliases`）/ Identity（`password` 支持省略 `password_ref` 惰性交互口令）/ Node（支持持久化 `privilege` 策略与 `execution`）三实体解耦 + Tarjan 跳板 DAG 环路检测 + 乐观锁 CAS 落盘；配置采用严格 `version: 2` YAML（`~/.xops/config.yaml`，支持 `XOPS_HOME`），零明文密码字段，零明文密码 CLI 参数；内置 `offline_aead`（支持 Argon2id 主口令与 HKDF-SHA-256 无头 `key_file` 双解锁、`unlock_idle_ttl`、`read_only`、`non_interactive`）、平台原生 `os_keychain`（Windows Credential Manager / macOS Keychain / Linux Secret Service）、`external_helper`（JSON v2 stdin/stdout）与 `none` 四类凭据存储；旧版用户可通过独立 [`xops-migrate`](docs/guide/migration.md) 无损迁移旧 Schema v2 配置、离线库、三平台钥匙串与 Playbook。
+- **并发批量执行、SFTP 原子操作与 Playbook v2**：支持单机/多机并发执行、受控提权（`--sudo`/`--su`/`--doas`/`--privilege auto` 与 `su`/`doas` `prompt_pattern`）、6 级多方言启动配置（含全局 `execution:` 与 `fish`/`csh`/`tcsh`）、并行分片可续传 SCP、单步与交互式 SFTP Shell、以及支持顶层 `settings`、动作级 `privilege` 与安全步骤重试（`retries`/`retry_delay`）的声明式 Playbook v2（`shell`/`script`/`copy`/`template`/`ensure`）；全链路严格区分三态结果，面对 `OutcomeUnknown` 显式标记 `do_not_retry` 严禁自动重试。
+- **Fail-Closed 安全护栏、O(1) 审计对账与沙箱 MCP**：所有操作经能力门控签发、强制执行全策略档 `policy.guardrail.blocked_patterns`（UTF-8 Glob 黑名单）并同步写入 `audit.jsonl`（含启动期 O(1) 进程锁崩溃对账）；支持顶层 `mcp:` 持久配置，内置 **7 个强类型判别式 MCP 工具**（`stdio` 与内置 Bearer Token 三选一鉴权的 Streamable HTTP 双传输 + 10 GiB 双代 WAL 流式端点），默认启用 `strict_agent` 熔断档、强制全 Vault `read_only: true`（`key_file` 默认 `5m` TTL）、校验密钥/令牌位于沙箱外并**物理禁用 `OperatorReadFS`**。
 - **原生中英双语国际化与规范英文机器契约**：内置纯内存 `embed.FS` 英文（`en`）与简体中文（`zh`）双语词库，通过全局 `--lang <en|zh>` 与 `XOPS_LANG` 无持久化零触盘切换；严格按 `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en` 探测（`LC_ALL=C`/`POSIX` 显式解析为 `en` 并阻断 `LANG`，Windows 读取 `GetUserDefaultLocaleName`）；TUI 工作台支持按大写 **`L`** 实时热切换中英文并同步接管交互提示；同时所有机器契约（`--json` 结构字段名与 `error_code`、`doctor`/`config import` 的 `--json` 诊断字段与 `approval_challenge.reason`、MCP 7 工具描述与响应、审计日志 `audit.jsonl`、OpenSSH `-O` / `mux` 控制输出）恒保持规范英文，不受界面语言影响。
 
 ---
@@ -62,10 +63,16 @@ git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
 xops config import --format openssh --file ~/.ssh/config --plan
 xops config import --format openssh --file ~/.ssh/config
 
-# 查看资产并执行只读健康诊断（校验 DAG 与凭据引用）
+# 查看资产并执行只读健康诊断（校验 DAG、凭据引用与旧版配置共存探测）
 xops hosts list
 xops doctor
+
+# 如需从旧版 v1 (schema_version: 2) 升级，请使用独立迁移工具 xops-migrate：
+xops-migrate plan --json
+xops-migrate apply
 ```
+
+- 升级迁移完整步骤参阅：[从旧版（v1）升级至 v2 迁移指南](docs/guide/migration.md)
 
 ### 3. 连接主机、并发执行与打开 TUI 工作台
 
@@ -225,11 +232,11 @@ xops audit reconcile --json
 # stdio 模式（默认 strict_agent 安全档，物理 0 OperatorReadFS）
 xops mcp serve --transfer-root ~/.xops/transfers
 
-# Streamable HTTP 模式（默认仅绑定 127.0.0.1:8080，含 DNS Rebinding/CSRF 防护与 10 GiB 流式端点）
-xops mcp serve --transport http --listen 127.0.0.1:8080 --transfer-root ~/.xops/transfers
+# Streamable HTTP 模式（默认仅绑定 127.0.0.1:8080；支持顶层 mcp: 配置、内置 Bearer Token 三选一鉴权与 10 GiB 流式端点）
+xops mcp serve --transport http --listen 127.0.0.1:8080 --token-ref offline/mcp-token --transfer-root ~/.xops/transfers
 ```
 
-> **安全边界提示**：MCP 模式出于最小权限隔离物理禁用了 `OperatorReadFS`（仅允许访问 `ScopedRootFS` 沙箱目录）。因此使用本地私钥文件（`AuthPrivateKey`）的节点在 MCP 模式下**请提前将密钥加载到 `ssh-agent`**（或使用 `kind: agent` / 已解锁的 Vault 凭据），不要期望 MCP 服务端直接读取宿主机任意磁盘路径上的私钥文件。
+> **安全边界提示**：MCP 模式出于最小权限隔离物理禁用了 `OperatorReadFS`（仅允许访问 `ScopedRootFS` 沙箱目录），同时强制全部 Vault 为 `read_only: true`（`offline_aead` `unlock: key_file` 默认注入 `5m` 空闲自动锁 TTL）并禁止 `key_file`/`token_file` 落入沙箱。使用本地私钥文件（`AuthPrivateKey`）的节点在 MCP 模式下**请提前将密钥加载到 `ssh-agent`**（或使用 `kind: agent` / `key_file` 只读 Vault / 系统钥匙串）。
 
 - 详见：[MCP 服务与 HTTP 流式传输](docs/guide/mcp-http.md) · [MCP 隧道与多路复用工具](docs/guide/mcp-tunnels.md) · [MCP 7 工具协议参考](docs/reference/mcp.md)
 

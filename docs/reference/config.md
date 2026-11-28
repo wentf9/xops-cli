@@ -2,9 +2,9 @@
 
 XOps v2 采用严格判别式 **YAML vNext（`version: 2`）** 配置文件，默认路径为 `~/.xops/config.yaml`（可通过环境变量 `XOPS_HOME` 覆写根目录）。
 
-- **零 v1 兼容**：仅接受 `version: 2`，任何缺失版本、非 2 版本、多份 YAML 文档或未知字段（`KnownFields(true)`）均失败关闭。
-- **零明文机密**：认证凭据仅通过 `{ store, item }` 引用，严禁出现明文密码。
-- **强时长语法**：所有时长字段（`timeout`、`approval_ttl`、`connect_timeout`、`server_alive_interval`）遵循 Go 标准时长串（如 `10s`、`5m`、`1h`）。
+- **零 v1 兼容**：`xops` 主程序仅接受 `version: 2`，任何缺失版本、非 2 版本、多份 YAML 文档或未知字段（`KnownFields(true)`）均失败关闭。若需从旧版 `xops_config.yaml` 升级，请使用独立迁移工具 [`xops-migrate`](../guide/migration)。
+- **零明文机密**：认证凭据与 MCP 令牌仅通过 `{ store, item }` 引用、受控私钥/令牌文件或环境变量间接提供，严禁在 YAML 中出现明文密码或明文 `token` 字段。
+- **强时长语法**：所有时长字段（`timeout`、`approval_ttl`、`unlock_idle_ttl`、`prompt_timeout`、`unlock_timeout`、`header_timeout`、`shutdown_timeout`、`connect_timeout`、`server_alive_interval`）遵循 Go 标准时长串（如 `10s`、`5m`、`1h`）。
 
 ## 1. 完整配置示例
 
@@ -14,11 +14,23 @@ revision: 1
 
 vault:
   default_store: offline
-  remember_prompted: ask # always | ask | never
+  remember_prompted: ask          # always | ask | never
   stores:
     offline:
       kind: offline_aead
       path: ~/.xops/vault
+      unlock: passphrase          # passphrase（默认）| key_file
+      unlock_idle_ttl: 15m        # 空闲自动锁库 TTL（须为正时长）
+      prompt_timeout: 2m
+      unlock_timeout: 30s
+    offline_ci:
+      kind: offline_aead
+      path: ~/.xops/vault-ci
+      unlock: key_file            # 无头密钥文件解锁（HKDF-SHA-256）
+      key_file: ~/.xops/vault.key # 仅 unlock: key_file 时允许且必填
+      read_only: true             # 只读保护：阻断写入与删除
+      non_interactive: true
+      unlock_idle_ttl: 5m
     os_keychain:
       kind: os_keychain
     corp_helper:
@@ -26,33 +38,96 @@ vault:
       command: /usr/local/bin/xops-secret-helper
       args: ["--env", "prod"]
       timeout: 15s
+      read_only: false
 
 policy:
   cli_default: direct_operator    # direct_operator | strict | strict_operator | strict_agent
   mcp_default: strict_agent
   guardrail:
-    approval_threshold: moderate  # safe | moderate | dangerous | critical
+    approval_threshold: moderate  # safe | moderate | dangerous
     no_elicit_fallback: challenge # deny | challenge
     audit_log: ~/.xops/audit.jsonl
-    approval_ttl: 5m              # (0, 24h]
+    approval_ttl: 5m              # 有效范围 (0, 24h]
     protected_paths:
       - "/etc/**"
       - "/root/**"
       - "C:/Windows/**"
+    blocked_patterns:             # OS 无关 UTF-8 Glob 命令黑名单（全配置档命中即拒绝）
+      - "rm -rf /*"
+      - "*mkfs.*"
+      - "curl* | sh"
     node_overrides:
       "prod-*":
         approval_threshold: safe
         decision_floor: need_approval # allow | need_approval | deny
       "staging-*": moderate
 
-# Tier-3 XOps 全局 OpenSSH 选项层
+# 顶层全局默认执行环境（6 级继承链 Global 槽位）
+execution:
+  launch_dialect: posix           # posix | fish | csh | powershell | cmd | raw
+  interpreter: bash               # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+  login: disabled                 # disabled | login | inherit
+
+# 持久化 MCP Server 运行与 HTTP Bearer Token 鉴权配置（CLI flags > config.yaml mcp > 默认值）
+mcp:
+  transport: http                 # stdio | http
+  listen: 127.0.0.1:8080
+  # public_url: https://mcp.example.com
+  transfer_root: ~/.xops/transfers
+  artifact_root: ~/.xops/artifacts
+  allow_non_loopback: false
+  allowed_origins:
+    - "http://127.0.0.1:8080"
+  allowed_hosts:
+    - "127.0.0.1:8080"
+  header_timeout: 10s
+  shutdown_timeout: 5s
+  max_sessions: 64
+  max_tracked_handles: 256
+  max_auth_concurrency: 64
+  max_message_bytes: 4194304
+  http_chunk_size: 1048576
+  prune_superseded_journals: true
+  fail_on_corrupt_journal: false
+  auth:
+    token_ref:                    # token_ref / token_file / token_env 严格三选一互斥
+      store: offline
+      item: mcp-bearer-token
+    # token_file: ~/.xops/mcp.token
+    # token_env: XOPS_MCP_TOKEN
+
+# Tier-3 XOps 全局 OpenSSH 选项层（支持完整 52 项 OpenSSH 选项）
 options:
+  address_family: any             # any | inet | inet6
   connect_timeout: 15s
   server_alive_interval: 30s
   server_alive_count_max: 3
+  tcp_keep_alive: true
   strict_host_key_checking: ask   # yes | ask | accept-new | no
+  hash_known_hosts: false
+  verify_host_key_dns: no         # no | yes | ask
+  pubkey_authentication: true
+  password_authentication: true
+  kbd_interactive_authentication: true
   identities_only: false
+  preferred_authentications:
+    - publickey
+    - keyboard-interactive
+    - password
   forward_agent: false
+  gateway_ports: no               # no | yes | clientspecified
+  exit_on_forward_failure: false
+  clear_all_forwardings: false
+  stream_local_bind_unlink: false
+  stream_local_bind_mask: "0177"
+  request_tty: auto               # no | yes | force | auto
+  escape_char: "~"
+  session_type: default           # default | none | subsystem
+  stdin_null: false
+  fork_after_authentication: false
+  set_env:
+    - name: XOPS_ENV
+      value: production
   control:
     master: auto                  # no | yes | auto | ask | autoask
     path: "~/.xops/mux-%C"
@@ -61,7 +136,9 @@ options:
 inventory:
   known_stores:
     - offline
+    - offline_ci
     - os_keychain
+    - corp_helper
   hosts:
     h-bastion:
       address: bastion.example.com
@@ -70,7 +147,7 @@ inventory:
     h-web1:
       address: 192.0.2.10
       port: 22
-      alias: web1-ip
+      aliases: [web1-ip, web1-primary]
       description: "Production web 1"
       tags: [prod, web]
   identities:
@@ -95,6 +172,10 @@ inventory:
         password_ref:
           store: offline
           item: app-login-pass
+    id-pass-prompt:
+      user: operator
+      auth:
+        kind: password            # 省略 password_ref：仅在交互终端惰性触发口令输入
     id-mfa:
       user: ops
       auth:
@@ -123,9 +204,12 @@ inventory:
         kind: jump
         hops: [bastion]
       execution:
-        launch_dialect: posix     # posix | powershell | cmd | raw
-        interpreter: bash         # server | sh | bash | zsh | powershell | pwsh | cmd
+        launch_dialect: posix     # posix | fish | csh | powershell | cmd | raw
+        interpreter: bash         # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
         login: disabled           # disabled | login | inherit
+      privilege:
+        method: sudo              # none | sudo | su | doas | auto
+        non_interactive: false
       privilege_password_ref:
         store: offline
         item: web01-sudo
@@ -140,36 +224,89 @@ inventory:
 | --- | --- | --- |
 | `default_store` | `string` | 默认存储名称（若配置了 `stores`，必须为其键之一） |
 | `remember_prompted` | `always` \| `ask` \| `never` | 交互输入凭据后的默认记忆策略 |
-| `stores.<name>.kind` | `offline_aead` \| `os_keychain` \| `external_helper` \| `none` | 凭据后端类型 |
+| `stores.<name>.kind` | `offline_aead` \| `os_keychain` \| `external_helper` \| `none` | 凭据后端类型（解码期严格按 `kind` 校验字段属主白名单，跨后端混填报错） |
 | `stores.<name>.path` | `string` | `offline_aead` 目录路径（默认 `~/.xops/vault`） |
-| `stores.<name>.command` / `args` / `timeout` | `string` / `[]string` / `Duration` | `external_helper` 可执行路径、参数与正时长超时 |
+| `stores.<name>.unlock` | `passphrase` \| `key_file` | 仅 `offline_aead`：解锁模式（默认 `passphrase`；`key_file` 使用 HKDF-SHA-256 无头解锁） |
+| `stores.<name>.key_file` | `string` | 仅 `offline_aead` 且 `unlock: key_file` 时允许且必填；须为 Owner-Only 权限的 32B 密钥文件且**禁落 MCP `transfer_root`/`artifact_root` 内** |
+| `stores.<name>.read_only` | `bool` | 适用于 `offline_aead`/`os_keychain`/`external_helper`（`none` 禁止）；开启后由路由器阻断全部写入与删除 |
+| `stores.<name>.non_interactive` | `bool` | 仅 `offline_aead`：开启后禁止 `passphrase` 交互弹窗（`key_file` 无头解锁不受其阻断） |
+| `stores.<name>.unlock_idle_ttl` | `Duration` | 仅 `offline_aead`：空闲自动锁库清零内存 AEAD 的正时长（MCP 下 `key_file` 库未设时默认注入 `5m`） |
+| `stores.<name>.prompt_timeout` / `unlock_timeout` | `Duration` | 仅 `offline_aead`：交互输入等待超时 / 解锁操作超时（须为正时长） |
+| `stores.<name>.command` / `args` / `timeout` | `string` / `[]string` / `Duration` | 仅 `external_helper`：可执行路径（必填）、参数与正时长超时 |
+
+> **安全红线**：v2 刻意不支持旧版 `cache_ttl` 内存凭据缓存字段，以坚守 `SecretBox` 零常驻明文边界。
 
 ### `policy`
 
 | 字段 | 类型 / 允许值 | 说明 |
 | --- | --- | --- |
 | `cli_default` / `mcp_default` | `direct_operator` \| `strict` \| `strict_operator` \| `strict_agent` | CLI 与 MCP 的默认策略配置档 |
-| `guardrail.approval_threshold` | `safe` \| `moderate` \| `dangerous` \| `critical` | 全局审批风险阈值（默认 `moderate`） |
+| `guardrail.approval_threshold` | `safe` \| `moderate` \| `dangerous` | 全局审批风险阈值（默认 `moderate`，严格三态） |
 | `guardrail.no_elicit_fallback` | `deny` \| `challenge` | 非交互环境回退策略（默认 `deny`） |
 | `guardrail.audit_log` | `string` | 审计日志路径（禁止直接放在裸 `$HOME` 根目录，建议放在 `$XOPS_HOME` 或独立私有目录） |
 | `guardrail.approval_ttl` | `Duration` | 两步审批信封有效期（默认 `5m`，范围 `(0, 24h]`） |
 | `guardrail.protected_paths` | `[]string` | 受保护路径模式列表（默认 `/etc/**`、`/root/**`、`C:/Windows/**`） |
+| `guardrail.blocked_patterns` | `[]string` | OS 无关 UTF-8 通配符 Glob 命令黑名单（如 `"*.sh"`、`"curl*"`）；**全配置档（含 `direct_operator`）命中即不可审批地拒绝**并纳入审批策略摘要防重放（交互式直连 PTY 原始按键流不经文本 Glob 拦截） |
 | `guardrail.node_overrides` | `map[pattern]NodeOverride` | 节点通配符护栏覆写（支持标量简写或 `{approval_threshold, decision_floor}`） |
 
-### `options`（OpenSSH `OptionLayerDTO`，适用于顶层 Tier-3 与节点 Tier-2）
+### `execution`（顶层全局默认执行配置）
 
-- 端点与连接：`hostname`、`port`、`user`、`connect_timeout`、`server_alive_interval`、`server_alive_count_max`
-- 代理与复用：`proxy`（`kind: unset|disabled|jump|command`）、`control`（`master`、`path`、`literal_path`、`persist`）
-- 加密算法策略：`ciphers`、`macs`、`kex_algorithms`、`host_key_algorithms`（格式 `{ op: exact|append|remove|prepend|unset, tokens: [...] }`）
-- 认证与信任：`identity_files` / `certificate_files`（`{ state: set|disabled|unset, items: [...], terminated?: bool }`）、`identities_only`、`batch_mode`、`strict_host_key_checking`、`user_known_hosts_files`（`{ state, items }`）、`forward_agent`
-- 环境与本地命令：`send_env`（`{ clear: [...], added: [...] }`）、`permit_local_command`、`local_command`
+| 字段 | 类型 / 允许值 | 说明 |
+| --- | --- | --- |
+| `launch_dialect` | `posix` \| `fish` \| `csh` \| `powershell` \| `cmd` \| `raw` | 远端登录壳启动方言 |
+| `interpreter` | `server` \| `sh` \| `bash` \| `zsh` \| `fish` \| `csh` \| `tcsh` \| `powershell` \| `pwsh` \| `cmd` | 目标脚本/命令解释器 |
+| `login` | `disabled` \| `login` \| `inherit` | 是否以登录 Shell 方式启动 |
 
-### `inventory.identities.<id>.auth`（封闭认证和类型）
+- 遵循严格 6 级确定性继承链：**`CLI > Playbook step > Playbook settings > Node > Global > server`**。
+- 边界说明：`csh` / `tcsh` 解释器支持零参数脚本与普通命令，但当脚本步骤携带非空 `args` 时会 fail-closed 返回不支持（因 `csh -s` 不支持 POSIX `--` 参数注入）。
+
+### `mcp`（持久化 MCP Server 配置）
+
+| 字段 | 类型 / 允许值 | 说明 |
+| --- | --- | --- |
+| `transport` | `stdio` \| `http` | MCP 传输模式（兼容 `streamable-http` / `streamable_http` 别名） |
+| `listen` | `host:port` | HTTP 监听地址（默认 `127.0.0.1:8080`） |
+| `public_url` | `http://...` \| `https://...` | 反代/对外访问基址（仅允许规范 origin，禁止凭据/子路径/查询串/通配符） |
+| `transfer_root` / `artifact_root` | `string` | `ScopedRootFS` 传输与 GUI 产物沙箱根目录 |
+| `allow_non_loopback` | `bool` | 允许非回环地址监听；**非回环监听且未配置有效 Bearer Token 时启动期直接 fail-closed 拒绝** |
+| `allowed_origins` / `allowed_hosts` | `[]string` | HTTP Origin / Host 白名单（DNS Rebinding / CSRF 防护） |
+| `header_timeout` / `shutdown_timeout` | `Duration` | HTTP 读请求头超时与优雅停机超时（须为正时长） |
+| `max_sessions` / `max_tracked_handles` / `max_auth_concurrency` | `int` | 最大并发会话、受管句柄上限与鉴权并发槽上限（`max_auth_concurrency` 范围 `1..4096`，防 SSE 饥饿） |
+| `max_message_bytes` / `http_chunk_size` | `int64` | 单 JSON-RPC 报文上限（`<= 32 MiB`）与 HTTP 流分片大小（`>= 4 KiB`） |
+| `prune_superseded_journals` / `fail_on_corrupt_journal` | `bool` | 启动期清理过期传输 WAL / 遇损坏 WAL 直接报错 |
+| `auth.token_ref` | `{ store, item }` | 推荐：从 Vault 引用读取 HTTP Bearer Token（常量时间 `SecretBox.Equal`） |
+| `auth.token_file` | `string` | 从句柄级 Owner-Only 权限校验文件读取 Bearer Token（启动期经 HMAC-SHA-256 `secret.Verifier` 零明文驻留校验；**禁落 `transfer_root`/`artifact_root` 内**） |
+| `auth.token_env` | `string` | 从进程环境变量名读取 Bearer Token（同经 `secret.Verifier` 零明文驻留校验） |
+
+- `mcp.auth` 严格要求 `token_ref`、`token_file`、`token_env` **三选一互斥**，严禁明文 `token` 字段；生效优先级为 **`CLI flags > config.yaml mcp > 默认值`**。
+
+### `options`（OpenSSH `OptionLayerDTO`，适用于顶层 Tier-3 与节点 Tier-2，共 52 项）
+
+- **端点与传输（8）**：`hostname`、`port`、`user`、`address_family`（`any|inet|inet6`）、`connect_timeout`、`server_alive_interval`、`server_alive_count_max`、`tcp_keep_alive`
+- **代理与复用（5）**：`proxy`（`kind: unset|disabled|jump|command`，对应 `ProxyJump`/`ProxyCommand`）、`control`（`master`、`path`、`literal_path`、`persist`，对应 `ControlMaster`/`ControlPath`/`ControlPersist`）
+- **加密算法策略（4）**：`ciphers`、`macs`、`kex_algorithms`、`host_key_algorithms`（格式 `{ op: exact|append|remove|prepend|unset, tokens: [...] }`）
+- **认证与主机信任（15）**：`identity_files`、`certificate_files`（`{ state: set|disabled|unset, items: [...], terminated?: bool }`）、`identity_agent`、`pubkey_authentication`、`password_authentication`、`kbd_interactive_authentication`、`identities_only`、`preferred_authentications`、`batch_mode`、`strict_host_key_checking`、`user_known_hosts_files`、`global_known_hosts_files`（`{ state, items }`）、`hash_known_hosts`、`verify_host_key_dns`（`no|yes|ask`）、`forward_agent`
+- **转发与隧道（10）**：`local_forwards`、`remote_forwards`、`dynamic_forwards`、`gateway_ports`（`no|yes|clientspecified`）、`exit_on_forward_failure`、`clear_all_forwardings`、`stream_local_bind_unlink`、`stream_local_bind_mask`（八进制如 `"0177"`）、`tunnel`（`no|point-to-point|ethernet|yes`）、`tunnel_device`（如 `"any:any"`）
+- **会话与终端（10）**：`request_tty`（`no|yes|force|auto`）、`send_env`（`{ clear: [...], added: [...] }`）、`set_env`（`[{ name, value }]`）、`remote_command`、`escape_char`、`session_type`（`default|none|subsystem`）、`stdin_null`、`fork_after_authentication`、`permit_local_command`、`local_command`
+
+> **诚实边界说明**：
+> - `canonicalize_*` 5 项 OpenSSH 选项暂不支持。
+> - `local_forwards`/`remote_forwards`/`dynamic_forwards`/`tunnel`/`remote_command` 仅在显式 CLI `ssh`/`tunnel`/`muxdaemon` 入口并取得对应 `gate` 能力令牌时激活，MCP/`ProbeShell`/SFTP/Playbook 绝不隐式触发。
+> - `escape_char` 已完成四层策略折叠与只读投影，当前 `TerminalPort.Relay` 为透明原始字节流转发、不拦截本地 `~` 转义序列。
+> - `fork_after_authentication: true` 在 `xops ssh` 启动边界先于任何拨号或转发直接 fail-closed 返回不支持（Go 多协程运行时禁 `fork()`）；后台复用请显式使用 `xops ssh -f` / `xops mux start --daemon`。
+> - Windows 下为 `stream_local_bind_mask` 指定非属主掩码（允许组/其他用户位）会诚实 fail-closed 返回 `ErrUnsupported`（默认 `"0177"` 维持 Owner-Only DACL + SID 校验）。
+
+### `inventory`（资产图关键字段）
+
+- **`inventory.hosts.<id>`**：`address`、`port`、`aliases`（字符串列表，支持多别名并参与全图唯一性校验）、`tags`、`description`。
+- **`inventory.identities.<id>.auth`**（封闭认证和类型）：
 
 | `kind` | 专属字段 | 约束 |
 | --- | --- | --- |
 | `agent` | 可选 `agent_spec` | 禁止携带其他认证字段 |
-| `password` | 必填 `password_ref: {store, item}` | 禁止携带其他认证字段 |
+| `password` | 可选 `password_ref: {store, item}` | 省略 `password_ref` 时仅在交互终端惰性触发口令输入（非交互/`BatchMode`/MCP 下复合认证跳过、单独使用 fail-closed）；禁止携带其他认证字段 |
 | `private_key` | 必填非空 `key_paths`；可选 `cert_paths`、成对 `passphrase_ref` + `key_fingerprint` | `passphrase_ref` 与 `key_fingerprint` 必须同时提供或同时省略（INV-F1） |
 | `keyboard_interactive` | 必填非空 `rules` | 规则 `kind` 支持 `totp`（`totp_secret_ref`）、`secret_ref`、`command`（`command`/`args`/`timeout`）、`login_password` |
 | `composite` | 必填非空 `methods` | 组合多段子认证方法按序尝试 |
+
+- **`inventory.nodes.<id>`**：`host`、`identity`、`aliases`、`tags`、`proxy`、`execution`、`options`、`privilege`（`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }`——`prompt_pattern` **仅 `su`/`doas` 允许配置**，上限 256 字节 RE2，运行期施加 4 KiB 认证头有界窗口；`sudo`/`none`/`auto` 配置 `prompt_pattern` 失败关闭）、`privilege_password_ref`、`origin`、`description`。

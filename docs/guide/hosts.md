@@ -6,9 +6,9 @@ XOps v2 将 SSH 资产建模为不可变强类型三实体资产图（**Host / I
 
 | 实体 | 职责 | 关键字段 |
 | --- | --- | --- |
-| **Host** | 网络端点与标签 | `address`、`port`（默认 `22`）、`alias`、`tags`、`description` |
-| **Identity** | 登录用户与认证方式（封闭和类型） | `user`、`auth`（`agent` / `password` / `private_key` / `keyboard_interactive` / `composite`）、`tags`、`description` |
-| **Node** | 绑定单个 Host 与 Identity 的连接目标 | `host`、`identity`、`aliases`、`tags`、`proxy`（`jump` / `command` / `disabled`）、`execution`、`options`、`privilege_password_ref`、`origin` |
+| **Host** | 网络端点与标签 | `address`、`port`（默认 `22`）、`aliases`（支持多别名）、`tags`、`description` |
+| **Identity** | 登录用户与认证方式（封闭和类型） | `user`、`auth`（`agent` / `password`（`password_ref` 可选，省略时连接期惰性交互提示）/ `private_key` / `keyboard_interactive` / `composite`）、`tags`、`description` |
+| **Node** | 绑定单个 Host 与 Identity 的连接目标 | `host`、`identity`、`aliases`、`tags`、`proxy`（`jump` / `command` / `disabled`）、`execution`、`privilege`（`method`/`non_interactive`/`prompt_pattern`）、`options`、`privilege_password_ref`、`origin` |
 
 解耦三实体后，同一台服务器地址（Host）可同时关联运维账号（`deploy`）与审计账号（`audit`），各自拥有独立的认证身份、提权凭据与 OpenSSH 选项，互不串扰。
 
@@ -55,8 +55,8 @@ xops hosts check-secret-refs --store offline
 所有写操作支持传入 `--expected-revision <rev>` 执行乐观并发控制（若磁盘配置在读后被并发修改或手工编辑，提交将失败关闭返回 `revision_conflict`）：
 
 ```bash
-# 创建与更新 Host
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --alias web1-ep --tag prod,web --desc "Primary web"
+# 创建与更新 Host（--alias / --aliases 支持逗号分隔多别名）
+xops hosts create-host --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --desc "Primary web"
 xops hosts update-host --id h-web1 --address 192.0.2.11:22 --expected-revision <rev>
 
 # 创建与更新 Identity（--auth-kind 支持 agent | password | private_key）
@@ -64,16 +64,20 @@ xops hosts create-identity --id id-agent --user deploy --auth-kind agent
 xops hosts create-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
 xops hosts create-identity --id id-pass --user app --auth-kind password --password-ref offline/app-login
+# 省略 --password-ref 时创建惰性交互口令身份（仅在交互建连时按需提示输入密码）
+xops hosts create-identity --id id-pass-prompt --user app --auth-kind password
 
 # 若私钥带口令，passphrase_ref 与 key_fingerprint 必须成对出现（推荐使用 xops creds enroll-key 自动计算指纹）
 xops hosts update-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
 
-# 创建与更新 Node（支持 --jump / --proxy-command、--dialect / --interpreter / --login、--priv-password-ref）
+# 创建与更新 Node（支持 --jump / --proxy-command、--dialect / --interpreter / --login、--privilege*、--priv-password-ref）
 xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
-  --dialect posix --interpreter bash --login disabled
-xops hosts update-node --id web-01 --host h-web1 --identity id-key --gc-old-secrets
+  --dialect posix --interpreter bash --login disabled \
+  --privilege auto --priv-password-ref offline/web01-sudo
+xops hosts update-node --id web-01 --host h-web1 --identity id-key \
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
 
 # 删除资产（自动执行引用完整性检查；若仍被其他 Node 引用将拒绝删除）
 xops hosts delete-node web-01 --delete-unused-secrets
@@ -85,7 +89,7 @@ xops hosts delete-host h-web1
 
 ## 4. 统一配置导入（`xops config import`）
 
-XOps v2 通过 `ports.FormatImporter` 扩展接口支持外部清单导入（100% 零 v1 兼容代码），内置 **`openssh`** 与 **`csv`** 两种格式：
+XOps v2 通过 `ports.FormatImporter` 扩展接口支持外部清单导入（100% 零 v1 兼容代码；如需从旧版 `xops_config.yaml` 升级请使用独立工具 [`xops-migrate`](./migration)），内置 **`openssh`** 与 **`csv`** 两种格式：
 
 ```bash
 # 列出可用格式
@@ -121,7 +125,7 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 
 ## 5. 四层 OpenSSH 选项优先级模型
 
-当执行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 或 `hosts resolve` 时，XOps v2 使用纯函数求解器按严格固定优先级折叠 OpenSSH 选项（FirstWins 幺半群）：
+当执行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 或 `hosts resolve` 时，XOps v2 使用纯函数求解器按严格固定优先级折叠全部 **52 项** OpenSSH 选项（FirstWins 幺半群；完整键名与语义见 [配置 Schema v2 参考](../reference/config)）：
 
 ```text
 Tier-1: CLI 命令行参数（-p / -l / -i / -J / -o / -M / -S）

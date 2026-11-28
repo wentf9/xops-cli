@@ -43,7 +43,15 @@ xops ssh --json web-01 uname -a
 | `--tun-mode <mode>` | `-w` 隧道模式：`point_to_point`（默认）\| `ethernet` |
 | `--lang <en\|zh>` | 显式覆盖界面语言（须置于目标主机与 `--` 之前；目标主机后的远端命令参数如 `xops ssh web mytool --lang=fr` 会原样透传，不被误拦截） |
 
-> **提权说明**：在 XOps v2 中，非交互与受控 `sudo`/`su`/`doas` 提权由 [`xops exec --sudo|--su|--doas`](./exec) 统一承载（支持从 Vault 引用 `--password-ref` 或 `--prompt-password` 交互采集，零明文参数）。
+> **提权说明**：在 XOps v2 中，非交互与受控 `sudo`/`su`/`doas`/`auto` 提权由 [`xops exec --sudo|--su|--doas|--privilege`](./exec) 及节点 `Node.privilege` 策略统一承载（支持从 Vault 引用 `--password-ref` 或 `--prompt-password` 交互采集，零明文参数）。
+
+### 52 项 OpenSSH 选项与运行时诚实边界
+
+四层求解器完整支持 **52 项** OpenSSH 选项（含 `ClearAllForwardings`、`GatewayPorts`、`StreamLocalBindMask`、`StreamLocalBindUnlink`、`EscapeChar`、`ForkAfterAuthentication`、`CanonicalizeHostname` 等；完整键名见 [配置 Schema v2 参考](../reference/config)）。其中三项存在明确的运行时与平台边界：
+
+- **`EscapeChar`**：已完成四层折叠并只读投影到生效 `SSHPolicyPlan`，但交互式 `TerminalPort.Relay` 按透明字节流直通，当前**不拦截**本地 `~.` 等转义序列。
+- **`ForkAfterAuthentication`**：因 Go 多线程运行时禁止进程内 `fork()`，当配置或 `-o ForkAfterAuthentication=yes` 生效时，`xops ssh` 会在建连与转发启动前明确失败关闭返回 `unsupported`。
+- **`StreamLocalBindMask`（Windows）**：默认值 `"0177"` 在 Windows 强制执行 Owner-Only DACL 与属主 SID 校验；若显式配置任何非属主权限位（`filePerm & 0o077 != 0`），Windows 会明确失败关闭返回 `unsupported`（`ErrUnsupported`）。
 
 ## 2. SSH 隧道与转发（`xops tunnel` / `xops forward`）
 

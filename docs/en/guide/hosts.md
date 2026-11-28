@@ -6,9 +6,9 @@ XOps v2 models SSH infrastructure as an immutable, strongly-typed 3-entity graph
 
 | Entity | Responsibility | Key Fields |
 | --- | --- | --- |
-| **Host** | Network endpoint and tags | `address`, `port` (default `22`), `alias`, `tags`, `description` |
-| **Identity** | Login user and closed-sum authentication method | `user`, `auth` (`agent` / `password` / `private_key` / `keyboard_interactive` / `composite`), `tags`, `description` |
-| **Node** | Connection target binding one Host and one Identity | `host`, `identity`, `aliases`, `tags`, `proxy` (`jump` / `command` / `disabled`), `execution`, `options`, `privilege_password_ref`, `origin` |
+| **Host** | Network endpoint and tags | `address`, `port` (default `22`), `aliases` (multi-alias list), `tags`, `description` |
+| **Identity** | Login user and closed-sum authentication method | `user`, `auth` (`agent` / `password` (optional `password_ref`; omitted prompts lazily on connect) / `private_key` / `keyboard_interactive` / `composite`), `tags`, `description` |
+| **Node** | Connection target binding one Host and one Identity | `host`, `identity`, `aliases`, `tags`, `proxy` (`jump` / `command` / `disabled`), `execution`, `privilege` (`method`/`non_interactive`/`prompt_pattern`), `options`, `privilege_password_ref`, `origin` |
 
 Decoupling these entities allows one server address (Host) to serve multiple accounts (such as `deploy` and `audit`) with isolated credentials, privilege settings, and OpenSSH option layers.
 
@@ -55,8 +55,8 @@ xops hosts check-secret-refs --store offline
 All write commands accept `--expected-revision <rev>` for optimistic concurrency control (if `config.yaml` changed concurrently or was edited externally, the commit fails closed with `revision_conflict`):
 
 ```bash
-# Create and update a Host
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --alias web1-ep --tag prod,web --desc "Primary web"
+# Create and update a Host (--alias / --aliases accept comma-separated aliases)
+xops hosts create-host --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --desc "Primary web"
 xops hosts update-host --id h-web1 --address 192.0.2.11:22 --expected-revision <rev>
 
 # Create and update an Identity (--auth-kind: agent | password | private_key)
@@ -64,16 +64,20 @@ xops hosts create-identity --id id-agent --user deploy --auth-kind agent
 xops hosts create-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
 xops hosts create-identity --id id-pass --user app --auth-kind password --password-ref offline/app-login
+# Omitting --password-ref creates a lazy interactive password identity (prompts only when connecting)
+xops hosts create-identity --id id-pass-prompt --user app --auth-kind password
 
 # Encrypted keys require paired --passphrase-ref and --key-fingerprint (or use 'xops creds enroll-key')
 xops hosts update-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
 
-# Create and update a Node (--jump / --proxy-command, --dialect / --interpreter / --login, --priv-password-ref)
+# Create and update a Node (--jump / --proxy-command, --dialect / --interpreter / --login, --privilege*, --priv-password-ref)
 xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
-  --dialect posix --interpreter bash --login disabled
-xops hosts update-node --id web-01 --host h-web1 --identity id-key --gc-old-secrets
+  --dialect posix --interpreter bash --login disabled \
+  --privilege auto --priv-password-ref offline/web01-sudo
+xops hosts update-node --id web-01 --host h-web1 --identity id-key \
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
 
 # Delete assets (referential integrity is enforced automatically)
 xops hosts delete-node web-01 --delete-unused-secrets
@@ -85,7 +89,7 @@ xops hosts delete-host h-web1
 
 ## 4. Unified Config Import (`xops config import`)
 
-XOps v2 imports external inventory definitions through `ports.FormatImporter` (100% zero v1 compatibility code), shipping built-in **`openssh`** and **`csv`** importers:
+XOps v2 imports external inventory definitions through `ports.FormatImporter` (100% zero v1 compatibility code; to upgrade legacy `xops_config.yaml`, use standalone [`xops-migrate`](./migration)), shipping built-in **`openssh`** and **`csv`** importers:
 
 ```bash
 # List registered formats
@@ -121,7 +125,7 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 
 ## 5. 4-Layer OpenSSH Option Precedence
 
-Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, XOps v2 solves effective SSH options through a single pure monoid solver (FirstWins semantics):
+Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, XOps v2 solves all **52 OpenSSH options** through a single pure monoid solver (FirstWins semantics; see [Config Schema v2 Reference](../reference/config) for the full option list and semantics):
 
 ```text
 Tier-1: CLI flags (-p / -l / -i / -J / -o / -M / -S)

@@ -12,6 +12,9 @@ hero:
       text: Quick start
       link: /en/guide/getting-started
     - theme: alt
+      text: Migrate from v1
+      link: /en/guide/migration
+    - theme: alt
       text: CLI reference
       link: /en/reference/
     - theme: alt
@@ -19,13 +22,13 @@ hero:
       link: /en/reference/config
 features:
   - title: OpenSSH Compatibility & Multiplexing
-    details: Deterministic 4-layer OpenSSH option resolution, Tarjan jump-DAG validation, ControlMaster/ControlPersist daemon, and -L/-R/-D/StreamLocal/TUN tunnels.
+    details: Deterministic 4-layer 52-option OpenSSH resolution, Tarjan jump-DAG validation, ControlMaster/ControlPersist daemon, and -L/-R/-D/StreamLocal/TUN tunnels.
   - title: Zero-Plaintext Encrypted Vault
-    details: Built-in Argon2id + XChaCha20-Poly1305 offline vault, native Windows/macOS/Linux keychains, and external JSON v2 credential helpers with zero plaintext config fields.
+    details: Built-in offline AEAD vault (Argon2id passphrase + HKDF-SHA-256 headless key_file unlock), native Windows/macOS/Linux keychains, and external JSON v2 helpers with zero plaintext config fields.
   - title: Batch Runs & Playbook v2
-    details: Concurrent multi-node exec, explicit launch dialects, atomic single-shot/interactive SFTP, resumable parallel SCP, and declarative Playbook v2 with idempotent ensure steps.
+    details: Concurrent multi-node exec, 6-level launch profiles (including fish/csh/tcsh), persisted node privilege, atomic SFTP, resumable SCP, and Playbook v2 with top-level settings, safe retries, and idempotent ensure.
   - title: Guardrails, Audit & Sandboxed MCP
-    details: Capability-gated authorization, O(1) crash-lock audit reconciliation, strict_agent circuit breaking, and 7 discriminated MCP tools over stdio & Streamable HTTP with zero OperatorReadFS.
+    details: Capability-gated authorization, blocked_patterns Glob denylist, O(1) crash-lock audit reconciliation, strict_agent circuit breaking, and 7 MCP tools over stdio & Bearer-authenticated Streamable HTTP.
 ---
 
-This documentation targets **XOps v2** (YAML schema `version: 2`, Go 1.27+). Always consult `xops <command> --help` for the exact flags of your installed binary.
+This documentation targets **XOps v2** (YAML schema `version: 2`, Go 1.27+); existing v1 users can upgrade cleanly with the standalone [`xops-migrate`](/en/guide/migration) binary. Always consult `xops <command> --help` for the exact flags of your installed binary.

@@ -23,14 +23,19 @@ xops exec --json web-01 -- hostname
 
 ## 2. 受控提权执行（单目标）
 
-单目标 `xops exec` 支持 `--sudo`、`--su` 与 `--doas` 三种提权方式：
+单目标 `xops exec` 支持快捷标志 `--sudo` / `--su` / `--doas`，以及完整策略标志 `--privilege <none|sudo|su|doas|auto>`、`--privilege-non-interactive` 与 `--privilege-prompt-pattern <re2>`（快捷标志不可与 `--privilege*` 策略标志混用）：
 
 ```bash
 # 使用 Vault 中的提权密码引用（推荐，支持无人值守）
 xops exec --sudo --password-ref offline/web01-sudo web-01 -- systemctl status nginx
 
-# 指定目标提权用户（默认 root）
+# 使用自动探测提权（auto）或自定义 su/doas 口令提示正则
+xops exec --privilege auto --password-ref offline/web01-sudo web-01 -- id
+xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --password-ref offline/root-pass web-01 -- id
+
+# 指定目标提权用户（默认 root）或以 --privilege none 临时覆写节点持久化提权策略
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo web-01 -- id
+xops exec --privilege none web-01 -- id
 
 # 交互式输入提权口令（零明文 CLI 标志）
 xops exec --sudo --prompt-password web-01 -- cat /etc/shadow
@@ -38,8 +43,9 @@ xops exec --su --prompt-password web-01 -- id
 xops exec --doas --prompt-password web-01 -- id
 ```
 
-- 如果目标节点已在配置中绑定 `privilege_password_ref`（可通过 `xops creds set-node-privilege --node <id> --store <store>` 设置），未传 `--password-ref` 时会自动解析使用该节点引用。
-- **批量模式限制**：`xops exec` 批量模式禁止直接使用 `--sudo`/`--su`/`--doas` 交互提权；跨多机执行运维编排请使用 [Playbook v2](./automation) 或逐节点调用。
+- **节点级持久化提权策略**：若目标节点已在 `config.yaml` 中配置 `privilege`（`method` / `non_interactive` / `prompt_pattern`）与/或 `privilege_password_ref`（可通过 `xops hosts create-node`/`update-node --privilege ...` 与 `xops creds set-node-privilege --node <id> --store <store>` 设置），未传 CLI 标志时会自动继承生效；传入 `--privilege none` 可显式禁用本次提权。
+- **`--privilege-prompt-pattern` 边界**：仅允许在 `su` 与 `doas` 下使用（`sudo`/`none`/`auto` 拒绝）；须为合法 RE2 正则（长度 `<= 256` 字节），仅在有界 **4 KiB** 认证首部窗口内匹配且受 `readyToken` 优先约束。
+- **批量模式限制**：`xops exec` 批量模式禁止直接使用 `--sudo`/`--su`/`--doas` 或启用态 `--privilege`；跨多机受控提权编排请使用 [Playbook v2](./automation)（支持 `settings.privilege`、步骤级 `privilege` 与 `xops playbook run --privilege ...`）或逐节点调用。
 
 ## 3. 多节点并发批量执行
 
@@ -74,27 +80,28 @@ xops exec --target web-01 --target deploy@192.0.2.20 --json -- hostname
 | `--stream` | 实时将各节点输出按节点前缀流式打印 |
 | `--out-dir <dir>` | 通过 `ScopedRootFS` 将每节点 stdout/stderr 落盘到指定目录 |
 
-## 4. 启动配置矩阵（`LaunchProfile`）
+## 4. 启动配置矩阵（`LaunchProfile`）与 6 级继承
 
-默认情况下，`xops exec` 使用 **`interpreter: server` + `login: inherit`** 直通模式，直接将命令载荷原样发给远端 SSH 默认 Shell，**不假设远端预装 Bash**（Alpine、macOS zsh、Windows OpenSSH 均可直接工作）。
+默认情况下，`xops exec` 使用 **`interpreter: server` + `login: inherit`** 直通模式，直接将命令载荷原样发给远端 SSH 默认 Shell，**不假设远端预装 Bash**（Alpine、macOS zsh、fish、csh/tcsh、Windows OpenSSH 均可直接工作）。
 
-当需要显式指定解释器、登录模式或跨平台方言引用时，可使用 `--dialect`、`--interpreter`、`--login`：
+全仓启动配置遵循统一 **6 级优先级**：`CLI 标志 > Playbook 步骤 > Playbook settings > 节点 Node.execution > 全局 config.yaml execution: > 内置默认（server）`。当需要显式指定解释器、登录模式或跨平台方言引用时，可使用 `--dialect`、`--interpreter`、`--login`：
 
-- `--dialect`：`posix` | `powershell` | `cmd` | `raw`
-- `--interpreter`：`server` | `sh` | `bash` | `zsh` | `powershell` | `pwsh` | `cmd`
+- `--dialect`：`posix` | `fish` | `csh` | `powershell` | `cmd` | `raw`
+- `--interpreter`：`server` | `sh` | `bash` | `zsh` | `fish` | `csh` | `tcsh` | `powershell` | `pwsh` | `cmd`
 - `--login`：`disabled` | `login` | `inherit`
 
 ```bash
-# 显式使用 POSIX bash（非登录 / 登录模式）
+# 显式使用 POSIX bash 或 fish / csh / tcsh
 xops exec --dialect posix --interpreter bash --login disabled web-01 -- 'echo "$PATH"'
-xops exec --dialect posix --interpreter bash --login login web-01 -- 'env'
+xops exec --dialect fish --interpreter fish web-01 -- 'status is-login; echo $PATH'
+xops exec --dialect csh --interpreter tcsh bsd-01 -- 'echo $path'
 
 # 在 Windows OpenSSH 节点上显式调用 PowerShell / pwsh / cmd
 xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Service | Select-Object -First 5'
 xops exec --dialect cmd --interpreter cmd win-01 -- 'ver'
 ```
 
-> 若仅提供其中部分参数，CLI 会依据兼容性矩阵自动推导其余默认值（如仅传 `--interpreter bash` 自动补全 `dialect=posix, login=disabled`）；对不合法组合（如 `sh` + `login=login` 或 `raw` + 非 `server`）立即返回退出码 `2`（`usage_error`）。
+> 若仅提供其中部分参数，CLI 会依据兼容性矩阵自动推导其余默认值（如仅传 `--interpreter bash` 自动补全 `dialect=posix, login=disabled`）；对不合法组合（如 `sh` + `login=login` 或 `raw` + 非 `server`）立即返回退出码 `2`（`usage_error`）。此外，Playbook `script` 动作使用 `csh` / `tcsh` 且携带非空 `args` 时会明确失败关闭（`ErrUnsupportedExecutionCombination`）。
 
 ## 5. 三态执行结果与退出码规范
 

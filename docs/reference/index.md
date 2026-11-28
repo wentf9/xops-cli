@@ -60,9 +60,12 @@ xops exec [flags] <target> [--] <command [args...]>
 xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
   批量控制: --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
   执行计划: --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
-            --dialect posix|powershell|cmd|raw  --interpreter server|sh|bash|zsh|powershell|pwsh|cmd
+            --dialect posix|fish|csh|powershell|cmd|raw
+            --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
             --login disabled|login|inherit
-  单机提权: --sudo | --su | --doas  --privilege-user <user>  --password-ref <s/i>  --prompt-password
+  单机提权: --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
+            --privilege-non-interactive  --privilege-prompt-pattern <regex>
+            --privilege-user <user>  --password-ref <s/i>  --prompt-password
 ```
 
 ### `scp` 与 `sftp`
@@ -87,11 +90,17 @@ xops hosts get [--kind node|host|identity] <id>
 xops hosts resolve [ssh-flags] <target>
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
-xops hosts create-host|update-host|delete-host ...
-xops hosts create-identity|update-identity|delete-identity ...
-xops hosts create-node|update-node|delete-node ...
+xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+xops hosts delete-host [--expected-revision <rev>] <id>
+xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
+xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+xops hosts create-node|update-node --id <id> --host <h> --identity <i> [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
+                                   [--dialect <d>] [--interpreter <i>] [--login <m>]
+                                   [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
-xops creds status|init|unlock|lock|doctor [--skip-probe]
+xops creds status|init|unlock|lock [--store <store>]
+xops creds doctor [--skip-probe]
 xops creds refs|delete <store>/<item>
 xops creds gc <store>/<item> [...]
 xops creds enroll-key --id <id> --user <u> --key-path <path> --store <store> [--cert-path <p>] [--fingerprint <fp>] [--replace]
@@ -110,19 +119,34 @@ xops playbook validate (<file> | --file <file> | --stdin) [--json]
 xops playbook run [flags] (<file> | --file <file> | --stdin)
   --target <spec,...>  --concurrency <n>  --timeout <dur>  --var <K=V>  --scoped-root <dir>
   --symlink-policy <p>  --dialect <d>  --interpreter <i>  --login <m>
+  --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
+  --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
 xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
+  # 共存探测旧版 xops_config.yaml（legacy_config_detected）并展示多库 store_statuses；
+  # core/v1.2.0 混合 offline_aead + os_keychain/external_helper 时请使用 --scope inventory --check-vault
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]
 xops audit inspect <operation_id> [--json]
 
-xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--transfer-root <dir>] [--artifact-root <dir>]
+xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--public-url <url>]
+                 [--token-ref <store/item> | --token-file <path> | --token-env <var>]
+                 [--transfer-root <dir>] [--artifact-root <dir>]
                  [--allow-non-loopback] [--allowed-origin <o>] [--allowed-host <h>]
+                 [--header-timeout <dur>] [--shutdown-timeout <dur>]
+                 [--max-sessions <n>] [--max-tracked-handles <n>] [--max-auth-concurrency <n>]
+                 [--max-message-bytes <n>] [--http-chunk-size <n>]
+                 [--prune-superseded-journals] [--fail-on-corrupt-journal]
+  # 优先级：CLI flags > config.yaml mcp > 默认值
 
 xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
   # 交互式工作台拒绝 --json；按大写 L 实时热切中英文并同步 Enter SSH 接管提示（与小写 l 日志流区分，过滤模式 / 下不误触）
 ```
+
+### 独立迁移二进制（`xops-migrate`）
+
+从旧版 `xops_config.yaml`（旧 Schema v2）升级至 XOps v2 时，请使用独立发布的 **`xops-migrate`** 二进制（`plan`、`apply`、`playbook`、`version`、`help`），完整标志与安全边界请参阅 [从旧版（v1）升级至 v2 迁移指南](../guide/migration)。
 
 ## 退出码规范
 

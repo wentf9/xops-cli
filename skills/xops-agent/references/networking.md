@@ -33,6 +33,7 @@ xops ssh -J bastion deploy@10.0.0.10 uname -a
 - Remember "local" is the host/container running `xops`. Verify end-to-end application reachability (e.g. HTTP or DB probe), not merely TCP port acceptance.
 - Stop temporary tunnels by signaling only the exact owned process (`SIGINT`/`SIGTERM` triggers clean reverse-order teardown) and verify the listener is closed.
 - For `xops ssh`, place `--lang <en|zh>` and `--json` before the target host or `--`; remote arguments after `<target>` (such as `xops ssh web-01 mytool --lang=fr`) pass through untouched.
+- **52 OpenSSH options & runtime/platform boundaries**: `ClearAllForwardings` and `GatewayPorts` fold across all 4 layers; `StreamLocalBindMask` defaults to `"0177"` Owner-Only DACL on Windows and fails closed with `unsupported` (`ErrUnsupported`) if any non-owner permission bit is configured; `EscapeChar` folds and projects read-only (`TerminalPort.Relay` streams raw bytes without local `~.` interception); `ForkAfterAuthentication=yes` fails closed at `xops ssh` startup before dial (`unsupported`).
 
 ## ControlMaster Multiplexing (`xops mux` & `xops ssh -M/-S/-O/-f`)
 

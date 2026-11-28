@@ -23,14 +23,19 @@ xops exec --json web-01 -- hostname
 
 ## 2. Privilege Escalation (Single Target)
 
-Single-target `xops exec` supports `--sudo`, `--su`, and `--doas`:
+Single-target `xops exec` supports shortcut flags `--sudo` / `--su` / `--doas` as well as full policy flags `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (shortcut flags cannot be mixed with `--privilege*` policy flags):
 
 ```bash
 # Non-interactive escalation using a Vault secret reference (recommended)
 xops exec --sudo --password-ref offline/web01-sudo web-01 -- systemctl status nginx
 
-# Escalate to a specific target user (defaults to root)
+# Auto-detected escalation (auto) or custom su/doas password prompt regex
+xops exec --privilege auto --password-ref offline/web01-sudo web-01 -- id
+xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --password-ref offline/root-pass web-01 -- id
+
+# Escalate to a specific target user (defaults to root) or disable node escalation for one run
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo web-01 -- id
+xops exec --privilege none web-01 -- id
 
 # Prompt interactively for the privilege password (zero plaintext CLI flags)
 xops exec --sudo --prompt-password web-01 -- cat /etc/shadow
@@ -38,8 +43,9 @@ xops exec --su --prompt-password web-01 -- id
 xops exec --doas --prompt-password web-01 -- id
 ```
 
-- When a managed node already has `privilege_password_ref` configured (via `xops creds set-node-privilege --node <id> --store <store>`), omitting `--password-ref` automatically uses the node's binding.
-- **Batch Mode Restriction**: Batch `xops exec` forbids `--sudo`/`--su`/`--doas` interactive escalation; use single-target invocations or [Playbook v2](./automation) for multi-host orchestration.
+- **Persisted Node Privilege Policy**: When a managed node configures `privilege` (`method` / `non_interactive` / `prompt_pattern`) and/or `privilege_password_ref` in `config.yaml` (via `xops hosts create-node`/`update-node --privilege ...` and `xops creds set-node-privilege --node <id> --store <store>`), `xops exec` inherits them automatically unless overridden; pass `--privilege none` to explicitly opt out for a single invocation.
+- **`--privilege-prompt-pattern` Boundary**: Allowed **only** for `su` and `doas` (rejected on `sudo`/`none`/`auto`); must be a valid RE2 pattern (`<= 256` bytes), evaluated strictly within a bounded **4 KiB** auth-header window where `readyToken` takes precedence.
+- **Batch Mode Restriction**: Batch `xops exec` forbids `--sudo`/`--su`/`--doas` and active `--privilege` flags; use single-target invocations or [Playbook v2](./automation) (`settings.privilege`, step-level `privilege`, or `xops playbook run --privilege ...`) for multi-host orchestration.
 
 ## 3. Concurrent Batch Execution
 
@@ -74,27 +80,28 @@ xops exec --target web-01 --target deploy@192.0.2.20 --json -- hostname
 | `--stream` | Stream live node-prefixed stdout/stderr lines |
 | `--out-dir <dir>` | Write per-node stdout/stderr logs inside a `ScopedRootFS` directory |
 
-## 4. Launch Profile Matrix (`LaunchProfile`)
+## 4. Launch Profile Matrix (`LaunchProfile`) & 6-Level Inheritance
 
-By default, `xops exec` runs in **`interpreter: server` + `login: inherit`** passthrough mode, sending the command directly to the remote SSH shell with **zero Bash prerequisite** (works cleanly on Alpine, zsh, and Windows OpenSSH).
+By default, `xops exec` runs in **`interpreter: server` + `login: inherit`** passthrough mode, sending the command directly to the remote SSH shell with **zero Bash prerequisite** (works cleanly on Alpine, zsh, fish, csh/tcsh, and Windows OpenSSH).
 
-Override the profile explicitly with `--dialect`, `--interpreter`, and `--login`:
+Launch profiles resolve across a uniform **6-level hierarchy**: `CLI flags > Playbook step > Playbook settings > Node.execution > Global config.yaml execution: > built-in default (server)`. Override explicitly with `--dialect`, `--interpreter`, and `--login`:
 
-- `--dialect`: `posix` | `powershell` | `cmd` | `raw`
-- `--interpreter`: `server` | `sh` | `bash` | `zsh` | `powershell` | `pwsh` | `cmd`
+- `--dialect`: `posix` | `fish` | `csh` | `powershell` | `cmd` | `raw`
+- `--interpreter`: `server` | `sh` | `bash` | `zsh` | `fish` | `csh` | `tcsh` | `powershell` | `pwsh` | `cmd`
 - `--login`: `disabled` | `login` | `inherit`
 
 ```bash
-# Explicit POSIX bash (non-login vs. login)
+# Explicit POSIX bash, fish, or csh/tcsh
 xops exec --dialect posix --interpreter bash --login disabled web-01 -- 'echo "$PATH"'
-xops exec --dialect posix --interpreter bash --login login web-01 -- 'env'
+xops exec --dialect fish --interpreter fish web-01 -- 'status is-login; echo $PATH'
+xops exec --dialect csh --interpreter tcsh bsd-01 -- 'echo $path'
 
 # Explicit PowerShell / pwsh / cmd on Windows OpenSSH targets
 xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Service | Select-Object -First 5'
 xops exec --dialect cmd --interpreter cmd win-01 -- 'ver'
 ```
 
-> Partially specified profiles are completed deterministically (e.g. `--interpreter bash` implies `dialect=posix, login=disabled`). Invalid combinations (such as `sh` with `login=login`, or `raw` with a non-`server` interpreter) fail closed with exit code `2` (`usage_error`).
+> Partially specified profiles are completed deterministically (e.g. `--interpreter bash` implies `dialect=posix, login=disabled`). Invalid combinations (such as `sh` with `login=login`, or `raw` with a non-`server` interpreter) fail closed with exit code `2` (`usage_error`). In Playbook `script` actions, `csh` / `tcsh` with non-empty `args` fails closed (`ErrUnsupportedExecutionCombination`).
 
 ## 5. Three-State Execution Outcomes & Exit Codes
 

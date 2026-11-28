@@ -2,11 +2,11 @@
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [XOps v2 架构实施计划](./v2-implementation-plan.md) · [本规范配套分阶段实施计划](./v2-migration-implementation-plan.md)  
 > **对比基线**：旧版分支 `feat/openssh-compatibility`（旧 Schema v2 `schema_version: 2`）→ 当前分支 `refactor/v2-architecture`（XOps v2 `version: 2`）  
-> **文档状态**：**演进态设计定稿（经双路独立源码对抗评审校准），待按 Phase M0–M4 分阶段实施**
+> **文档状态**：**Phase M0–M3 已完成实施并锁定 `core/v1.2.0`（含独立迁移二进制 `cmd/xops-migrate` 与旧基线 E2E 回归），当前进入 Phase M4 发布卫生与双语用户文档/Skill 收口阶段**
 
 > [!IMPORTANT]
-> **演进态规范与现行宪法边界声明**
-> 本文记录已定稿的 **ADR-018** 架构演进、6 大块 v2 能力回补及独立迁移工具 `cmd/xops-migrate` 详细设计。在对应实施阶段合闸之前，仓库当前生效的单向依赖矩阵、特权白名单与 `tools/xopsvet` 规则仍以 [AGENTS.md](../../AGENTS.md) 第 2 节与第 4 节为准；待 `M0-T2` 合入 `LayerMigrate*` 护栏代码时，须在**同一提交**内同步更新 `AGENTS.md` 第 2/4 节。
+> **规范生效状态与现行宪法边界声明**
+> 本文记录的 **ADR-018** 三层迁移隔离护栏（`LayerMigrateVault` / `LayerMigrate` / `LayerCmdMigrate`）、六大块 v2 能力回补（`core/v1.2.0`）以及独立迁移工具 `internal/migrate/**` + `cmd/xops-migrate` 均已于 Phase M0–M3 落地并同步登记至 [AGENTS.md](../../AGENTS.md) 第 2/4 节与 [Architecture RFC](./v2-architecture-rfc.md) ADR-018 索引。全仓依赖矩阵、特权白名单与 `tools/xopsvet` 规则以 [AGENTS.md](../../AGENTS.md) 为最高事实源。
 
 ---
 

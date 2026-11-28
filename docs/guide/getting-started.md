@@ -30,7 +30,7 @@ cd xops-cli
 make build
 ```
 
-编译产物位于 `bin/xops`（Windows 为 `bin/xops.exe`）。如需为其他平台交叉编译，可使用 `make linux`、`make linux-arm64`、`make darwin`、`make windows`、`make windows-arm64` 或 `make release`。
+编译产物位于 `bin/xops`（Windows 为 `bin/xops.exe`）。如需为其他平台交叉编译，可使用 `make linux`、`make linux-arm64`、`make darwin`、`make windows`、`make windows-arm64` 或 `make release`。如需从旧版（v1）升级配置与凭据，可单独构建独立迁移工具：`CGO_ENABLED=0 go build -o bin/xops-migrate ./cmd/xops-migrate`（详见 [从旧版升级至 v2](./migration)）。
 
 ### 验证安装
 
@@ -47,8 +47,9 @@ XOps v2 默认使用 `~/.xops/` 作为私有状态根目录，可通过环境变
 
 | 路径 | 用途 |
 | --- | --- |
-| `~/.xops/config.yaml` | YAML vNext（`version: 2`）主配置文件：凭据存储、护栏策略、全局 OpenSSH 选项与 Host/Identity/Node 资产图 |
+| `~/.xops/config.yaml` | YAML vNext（`version: 2`）主配置文件：凭据存储、护栏策略、全局 `execution:`/`mcp:`/OpenSSH 选项与 Host/Identity/Node 资产图 |
 | `~/.xops/vault/` | 默认离线加密凭据库目录（`vault.meta.json` + `items/<sha256>.enc`） |
+| `~/.xops/vault.key` | 可选 32 字节 Owner-Only 密钥文件（当 `offline_aead` 启用 `unlock: key_file` 时使用，须位于 MCP 沙箱外） |
 | `~/.xops/audit.jsonl` | 同步 Fail-Closed JSONL 审计日志（路径可在 `policy.guardrail.audit_log` 覆写） |
 | `~/.xops/run/<process_id>.lock` | 进程生命周期活跃操作锁，用于启动期 O(1) 崩溃对账 |
 | `~/.xops/journals/` | 最高 10 GiB 可恢复传输的双代 CRC32 WAL 日志目录 |
@@ -56,6 +57,8 @@ XOps v2 默认使用 `~/.xops/` 作为私有状态根目录，可通过环境变
 首次运行时如果 `~/.xops/config.yaml` 尚不存在，只读命令会自动加载空资产图（零副作用）；执行写操作或导入时会自动以 `0700`/`0600` 权限（Windows 为受保护 Owner-Only DACL）创建目录与文件。
 
 > XOps v2 **仅接受 `version: 2` 配置 Schema**，解码时强制启用 `KnownFields(true)`，拒绝未知字段、多文档尾随内容以及任何明文密码字段。详细 Schema 请参阅 [配置 Schema v2 参考](../reference/config)。
+>
+> **从旧版（v1）升级？** `xops` 主程序不直接读取旧版 `xops_config.yaml`（但会在缺失 `config.yaml` 或运行 `xops doctor` 时通过只读 `Lstat` 探测并提示 `legacy_config_detected`）。请使用独立迁移工具 **`xops-migrate`** 零损升级，详见 [从旧版升级至 v2](./migration)。
 
 ## 3. 导入已有主机资产
 
@@ -185,7 +188,8 @@ xops exec --lang zh web-01 -- echo --lang=fr
 
 ## 下一步
 
-- [主机资产与配置导入](./hosts) — 深入了解 Host/Identity/Node 三实体图、Tarjan 跳板 DAG 校验与四层 OpenSSH 优先级。
+- [从旧版升级至 v2](./migration) — 使用独立 `xops-migrate` 二进制迁移旧版 `xops_config.yaml`、离线库、系统钥匙串与 Playbook。
+- [主机资产与配置导入](./hosts) — 深入了解 Host/Identity/Node 三实体图、Tarjan 跳板 DAG 校验与四层 52 项 OpenSSH 优先级。
 - [SSH、隧道与多路复用](./ssh) — 使用跳板机、端口转发、SOCKS5、TUN 与 ControlMaster 守护进程。
 - [Playbook v2、护栏与审计](./automation) — 编排声明式多节点部署与安全审批审计。
 - [MCP 服务与 HTTP 流式传输](./mcp-http) 或 [Agent Skill 概览](./agent-skill) — 将 XOps 接入 AI 助手。

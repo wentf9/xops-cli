@@ -15,6 +15,7 @@
   <p>
     <a href="https://wentf9.github.io/xops-cli/en/"><b>📖 Documentation</b></a> ·
     <a href="docs/en/guide/getting-started.md"><b>🚀 Quick Start</b></a> ·
+    <a href="docs/en/guide/migration.md"><b>🔄 v1 Migration</b></a> ·
     <a href="docs/en/reference/index.md"><b>⌨️ CLI Reference</b></a> ·
     <a href="docs/en/reference/config.md"><b>🧩 Config Schema v2</b></a> ·
     <a href="docs/en/reference/mcp.md"><b>🤖 MCP Reference</b></a> ·
@@ -25,12 +26,12 @@
 
 ---
 
-**XOps v2** is a clean-room rewritten, single-binary cross-platform SSH/SFTP operations and AI automation platform built with Go 1.27+ (`CGO_ENABLED=0`):
+**XOps v2** is a clean-room rewritten, single-binary cross-platform SSH/SFTP operations and AI automation platform built with Go 1.27+ (`CGO_ENABLED=0`), accompanied by the standalone read-only upgrade binary **`xops-migrate`** (ADR-018):
 
-- **OpenSSH-Native CLI & 4-Layer Option Precedence**: Supports standard flags (`-p/-l/-i/-J/-L/-R/-D/-w/-o/-O/-M/-S/-F/-t/-tt/-T/-N/-f`), deterministic 4-layer policy resolution (`CLI > Managed Node > XOps Global > ~/.ssh/config`), ControlMaster/ControlPersist multiplexing (`xops mux`), and local/remote/SOCKS5/StreamLocal/TUN tunnels (`xops tunnel`).
-- **Graph Inventory & Multi-Backend Encrypted Vault**: Decouples **Host**, **Identity**, and **Node** with Tarjan jump-DAG cycle detection and CAS persistence in strict `version: 2` YAML (`~/.xops/config.yaml`, overridable via `XOPS_HOME`). Plaintext secrets are forbidden in both YAML and CLI flags; supports `offline_aead` (Argon2id + XChaCha20-Poly1305), native `os_keychain` (Windows Credential Manager / macOS Keychain / Linux Secret Service), `external_helper` (JSON v2 stdin/stdout), and `none`.
-- **Batch Execution, Atomic SFTP & Declarative Playbook v2**: Single/batch concurrent command execution, privilege escalation (`--sudo`/`--su`/`--doas`), explicit launch profiles (`posix`/`powershell`/`cmd`/`raw` × `server`/`sh`/`bash`/`zsh`/`powershell`/`pwsh`/`cmd`), parallel resumable SCP, single-shot and interactive SFTP Shell, and declarative Playbook v2 (`shell`/`script`/`copy`/`template`/`ensure`). Strict 3-state execution outcomes flag uncertain network failures with `OutcomeUnknown` / `do_not_retry`.
-- **Fail-Closed Guardrails, O(1) Audit Reconciliation & Sandboxed MCP**: Capability-gated execution with synchronous `audit.jsonl` logging and O(1) startup crash-lock reconciliation; built-in **7 strongly-typed discriminated MCP tools** over `stdio` and Streamable HTTP (plus a 10 GiB dual-generation WAL streaming endpoint), defaulting to `strict_agent` with fail-closed `Halted` circuit breaking and **zero `OperatorReadFS`** (`ScopedRootFS`-only sandboxing).
+- **OpenSSH-Native CLI & 4-Layer 52-Option Resolution**: Supports standard flags (`-p/-l/-i/-J/-L/-R/-D/-w/-o/-O/-M/-S/-F/-t/-tt/-T/-N/-f`), deterministic 4-layer policy resolution (`CLI > Managed Node > XOps Global > ~/.ssh/config`) across all **52 OpenSSH options**, ControlMaster/ControlPersist multiplexing (`xops mux`), and local/remote/SOCKS5/StreamLocal/TUN tunnels (`xops tunnel`).
+- **Graph Inventory, Multi-Backend Vault & Standalone v1 Migration**: Decouples **Host** (multi-alias `aliases`), **Identity** (optional `password_ref` for lazy interactive password prompts), and **Node** (persisted `privilege` policy & `execution`) with Tarjan jump-DAG cycle detection and CAS persistence in strict `version: 2` YAML (`~/.xops/config.yaml`, overridable via `XOPS_HOME`). Plaintext secrets are forbidden in both YAML and CLI flags; supports `offline_aead` (Argon2id passphrase + HKDF-SHA-256 headless `key_file` unlock, `unlock_idle_ttl`, `read_only`, `non_interactive`), native `os_keychain` (Windows Credential Manager / macOS Keychain / Linux Secret Service), `external_helper` (JSON v2 stdin/stdout), and `none`. Existing v1 users can upgrade safely with standalone [`xops-migrate`](docs/en/guide/migration.md).
+- **Batch Execution, Atomic SFTP & Declarative Playbook v2**: Single/batch concurrent command execution, privilege escalation (`--sudo`/`--su`/`--doas`/`--privilege auto` & `su`/`doas` `prompt_pattern`), 6-level explicit launch profiles (including global `execution:` and `fish`/`csh`/`tcsh`), parallel resumable SCP, single-shot and interactive SFTP Shell, and declarative Playbook v2 (`shell`/`script`/`copy`/`template`/`ensure` with top-level `settings`, step `privilege`, and safe `retries`/`retry_delay`). Strict 3-state execution outcomes flag uncertain failures with `OutcomeUnknown` / `do_not_retry` and never auto-retry them.
+- **Fail-Closed Guardrails, O(1) Audit Reconciliation & Sandboxed MCP**: Capability-gated execution with all-profile `policy.guardrail.blocked_patterns` (UTF-8 Glob denylist), synchronous `audit.jsonl` logging, and O(1) startup crash-lock reconciliation; supports persistent top-level `mcp:` config and **7 strongly-typed discriminated MCP tools** over `stdio` and Streamable HTTP with built-in 1-of-3 Bearer Token auth (plus a 10 GiB dual-generation WAL streaming endpoint), defaulting to `strict_agent` with `Halted` circuit breaking, forced read-only Vaults (`5m` default `unlock_idle_ttl` for `key_file`), sandbox-excluded key/token files, and **zero `OperatorReadFS`**.
 - **Native Bilingual Localization & Canonical English Machine Contracts**: Embedded in-memory English (`en`) and Simplified Chinese (`zh`) catalogs with zero persistence and zero disk touch on `--help`/`version`; supports global `--lang <en|zh>` and `XOPS_LANG` with deterministic precedence (`--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`, where `LC_ALL=C`/`POSIX` explicitly resolves to `en` and blocks `LANG`, and Windows queries `GetUserDefaultLocaleName`); live TUI hot-switching via uppercase **`L`** (synced with SSH takeover prompts); and invariant canonical English for all machine contracts (`--json` field names & `error_code`, `doctor`/`config import` `--json` diagnostics & `approval_challenge.reason`, all 7 MCP tools & responses, `audit.jsonl`, and OpenSSH `-O` / `mux` control output).
 
 ---
@@ -62,10 +63,16 @@ git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
 xops config import --format openssh --file ~/.ssh/config --plan
 xops config import --format openssh --file ~/.ssh/config
 
-# List managed nodes and run read-only inventory/vault diagnostics
+# List managed nodes and run read-only diagnostics (DAG, vault refs, legacy coexistence probe)
 xops hosts list
 xops doctor
+
+# Upgrading from legacy v1 (schema_version: 2)? Use the standalone xops-migrate binary:
+xops-migrate plan --json
+xops-migrate apply
 ```
+
+- Full upgrade walkthrough: [Migrating from Legacy (v1) to v2](docs/en/guide/migration.md)
 
 ### 3. Connect, Run Batch Commands & Launch TUI Workbench
 
@@ -225,11 +232,11 @@ xops audit reconcile --json
 # stdio transport (defaults to strict_agent profile with zero OperatorReadFS)
 xops mcp serve --transfer-root ~/.xops/transfers
 
-# Streamable HTTP transport (loopback-only 127.0.0.1:8080 by default, DNS Rebinding/CSRF guard + 10 GiB streaming)
-xops mcp serve --transport http --listen 127.0.0.1:8080 --transfer-root ~/.xops/transfers
+# Streamable HTTP transport (loopback-only 127.0.0.1:8080 by default; supports top-level mcp: config, built-in 1-of-3 Bearer Token auth, and 10 GiB streaming)
+xops mcp serve --transport http --listen 127.0.0.1:8080 --token-ref offline/mcp-token --transfer-root ~/.xops/transfers
 ```
 
-> **Security Boundary Note**: MCP mode physically sets `OperatorReadFS == nil` and exposes only `ScopedRootFS` sandbox directories. Consequently, nodes configured with host private-key file paths (`AuthPrivateKey`) cannot read arbitrary files from host disk in MCP mode—**load your keys into `ssh-agent`** (or use `kind: agent` / an unlocked Vault backend) when connecting via MCP.
+> **Security Boundary Note**: MCP mode physically sets `OperatorReadFS == nil`, exposes only `ScopedRootFS` sandboxes, forces all Vaults `read_only: true` (with a `5m` default `unlock_idle_ttl` for `offline_aead` `unlock: key_file`), and forbids `key_file`/`token_file` inside sandboxes. For `AuthPrivateKey` nodes under MCP, **load your keys into `ssh-agent`** (or use `kind: agent`, a `key_file` read-only offline vault, or an OS keychain).
 
 - See: [MCP Server & HTTP Streaming](docs/en/guide/mcp-http.md) · [MCP Tunnel & Mux Tools](docs/en/guide/mcp-tunnels.md) · [MCP 7-Tool Protocol Reference](docs/en/reference/mcp.md)
 

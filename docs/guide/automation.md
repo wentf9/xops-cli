@@ -14,6 +14,16 @@ id: deploy-web
 name: "Deploy Web Application"
 description: "Install nginx, render config, and reload service"
 on_error: fail_fast # fail_fast | continue | abort
+settings:
+  concurrency: 4
+  timeout: 10m
+  execution:
+    launch_dialect: posix
+    interpreter: sh
+    login: disabled
+  privilege:
+    method: sudo           # none | sudo | su | doas | auto
+    non_interactive: true
 target:
   tags: [web]
   exclude_nodes: [web-maint-01]
@@ -60,24 +70,36 @@ steps:
   - id: verify-script
     name: "Run post-deploy check script"
     on_error: continue
+    retries: 2               # 安全步骤重试（0..255）；遇 OutcomeUnknown 绝不重试
+    retry_delay: 3s          # 基于注入时钟的可取消等待（零 time.Sleep）
     action:
       kind: script
       source: "./scripts/verify.sh"
       args: ["--strict"]
+      privilege:
+        method: none         # 覆盖 settings.privilege，以普通用户执行校验脚本
       work_dir: "/srv/www"
       env:
         APP_ENV: "prod"
       timeout: 30s
 ```
 
+### 顶层 `settings` 与步骤级安全重试
+
+- **顶层 `settings`**：统一声明 Playbook 级默认 `concurrency`、`timeout`、`execution`（参与 6 级 `LaunchProfile` 继承：`CLI > 步骤 > settings > Node > 全局 execution: > server`）与 `privilege`（`method: none|sudo|su|doas|auto`、`non_interactive`、以及仅限 `su`/`doas` 的 `prompt_pattern`）。
+- **步骤级安全重试（`retries` / `retry_delay`）**：
+  - `retries`（`0..255`）与 `retry_delay`（默认 `0s`，使用时钟可取消退避）仅在确认可安全重放的失败（如 `not_started` 或非零退出）下触发；**一旦进入 `OutcomeUnknown`（不确定远端是否已执行），系统立即中止重试并标记 `do_not_retry`**。
+  - `ensure` 步骤遵循幂等状态机（`EnsureFSM`），每次收敛循环受 `max_retries` 约束且遇 `OutcomeUnknown` 立刻停机。
+- **动作级 `privilege` 边界**：仅 `shell` 与 `script` 动作支持内联 `privilege` 覆写；纯 SFTP 动作 `copy` 与 `template` 若声明 `privilege` 会在解码校验期直接拒绝。
+
 ### 5 类封闭步骤动作（`action.kind`）
 
 | `kind` | 必填字段 | 可选字段 | 说明 |
 | --- | --- | --- | --- |
-| `shell` | `command` | `profile`、`work_dir`、`env`、`timeout` | 在远端执行单条命令 |
-| `script` | `source` | `symlink_policy`、`args`、`profile`、`work_dir`、`env`、`timeout` | 读取本地脚本并按启动配置在远端执行 |
-| `copy` | `source`、`dest` | `symlink_policy`、`mode`（3/4 位八进制串如 `"0644"`）、`overwrite`、`atomic` | 将本地文件上传至远端目标路径 |
-| `template` | `source`、`dest` | `symlink_policy`、`vars`、`mode`、`overwrite`、`atomic` | 渲染本地模板并上传至远端 |
+| `shell` | `command` | `profile`、`privilege`、`work_dir`、`env`、`timeout` | 在远端执行单条命令 |
+| `script` | `source` | `symlink_policy`、`args`、`profile`、`privilege`、`work_dir`、`env`、`timeout` | 读取本地脚本并按启动配置在远端执行（`csh`/`tcsh` 禁止非空 `args`） |
+| `copy` | `source`、`dest` | `symlink_policy`、`mode`（3/4 位八进制串如 `"0644"`）、`overwrite`、`atomic` | 将本地文件上传至远端目标路径（**拒绝 `privilege`**） |
+| `template` | `source`、`dest` | `symlink_policy`、`vars`、`mode`、`overwrite`、`atomic` | 渲染本地模板并上传至远端（**拒绝 `privilege`**） |
 | `ensure` | `check`、`action` | `max_retries` | 幂等状态收敛：`check` 失败时执行 `action` 并复查（禁止嵌套 `ensure`） |
 
 ### 错误策略（`on_error`）
@@ -93,16 +115,17 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. 运行 Playbook（支持 --var、--target 覆写选择器、--concurrency、--timeout、--scoped-root）
+# 2. 运行 Playbook（支持 --var、--target、--concurrency、--timeout、--scoped-root、--dialect/--interpreter/--login 及 --privilege* 覆写）
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
-xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle --json
+xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle \
+  --privilege auto --privilege-password-ref offline/web01-sudo --json
 
 # 3. 从标准输入读取 Playbook（--stdin 或 -）
 cat deploy.yaml | xops playbook validate --stdin --json
 cat deploy.yaml | xops playbook run --stdin --policy strict
 ```
 
-> 若 Playbook 运行报告中包含 `OutcomeUnknown` 步骤，CLI 将返回非零退出码并明确警示检查远端状态后再决定后续操作，严禁自动重试不确定变更。
+> 若 Playbook 运行报告中包含 `OutcomeUnknown` 步骤，CLI 将返回非零退出码并明确警示检查远端状态后再决定后续操作，严禁自动重试不确定变更。如需将旧版 Playbook 转换为 v2 YAML，请使用 `xops-migrate playbook`（详见 [从旧版升级至 v2](./migration)）。
 
 ## 2. 安全护栏策略（`PolicyProfile` & `policy.guardrail`）
 
@@ -122,10 +145,13 @@ policy:
   cli_default: direct_operator
   mcp_default: strict_agent
   guardrail:
-    approval_threshold: moderate    # safe | moderate | dangerous | critical
+    approval_threshold: moderate    # safe | moderate | dangerous（三态）
     no_elicit_fallback: challenge   # deny（零值默认）| challenge（两步审批信封）
     audit_log: ~/.xops/audit.jsonl
     approval_ttl: 5m                # 范围 (0, 24h]
+    blocked_patterns:               # 与操作系统无关的 UTF-8 Glob 命令黑名单（非正则）
+      - "*rm -rf /*"
+      - "*mkfs.*"
     protected_paths:
       - "/etc/**"
       - "/root/**"
@@ -137,6 +163,7 @@ policy:
       "staging-*": moderate         # 标量简写，等价于仅设置 approval_threshold
 ```
 
+- **`blocked_patterns` 强制拒绝**：按与操作系统无关的 UTF-8 Glob 语法（`?`/`*`/`[...]`，不解析正则）匹配远端命令文本；一旦命中，在**全部策略档（包括 `direct_operator`、`strict_operator`、`strict_agent`）**下均直接 `Deny` 拒绝，并被编码进 `PolicyDigest` 摘要（修改规则将使未过期的旧审批信封立即失效）。
 - 命中 `protected_paths` 时风险级别至少提升至 `dangerous`。
 - 节点通配符匹配规则遵循并半格折叠（多重命中自动取最严判定，与声明顺序无关）。
 - `no_elicit_fallback: deny` 在非交互环境中遇到需审批操作直接拒绝；`challenge` 则签发带加密摘要（`envelope_digest`）与有效期（`approval_ttl`）的 `ApprovalEnvelope` 供客户端展示并二次提交核验（防重放、防目标篡改）。

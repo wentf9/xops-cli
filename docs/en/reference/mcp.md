@@ -2,7 +2,7 @@
 
 The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`2024-11-05`** fallback). Every tool schema enforces `"additionalProperties": false`, returns both text blocks and canonical JSON `structuredContent`, and supports uniform `risk` hints and two-step `approval` submissions.
 
-> **Security Boundary Reminder**: MCP mode physically enforces `OperatorReadFS == nil` (`ScopedRootFS` only) and defaults to the `strict_agent` circuit-breaking profile. Use **`ssh-agent`** for private-key authentication (see [MCP Server Guide](../guide/mcp-http)).
+> **Security Boundary Reminder**: MCP mode physically enforces `OperatorReadFS == nil` (`ScopedRootFS` only), wraps all Vault stores as `read_only=true` at runtime (injecting a `5m` default `unlock_idle_ttl` for `key_file` offline vaults when unset, while forbidding `key_file`/`token_file` inside `transfer_root`/`artifact_root`), and defaults to the `strict_agent` circuit-breaking profile. Use **`ssh-agent`** for private-key authentication (see [MCP Server Guide](../guide/mcp-http)).
 
 ## 1. Seven Discriminated Tools
 
@@ -27,9 +27,9 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 ### `terminal_exec`
 
 - Targets: `target`, `targets`, `selector`, `exclude_nodes`, `exclude_tags`
-- Execution: `command`, `work_dir`, `env`, `stdin`, `timeout`, `max_output_bytes`, `pty`, `term`
-- Escalation: `privilege_method` (`sudo` \| `su` \| `doas`), `target_user`, `non_interactive`, `password_ref`
-- Batch & Playbook: `concurrency`, `fail_fast`, `playbook` (Playbook v2 JSON object), `extra_vars`, `paths`, `recursive_paths`
+- Execution: `command`, `work_dir`, `env`, `stdin`, `timeout`, `max_output_bytes`, `pty`, `term` (propagates managed node `Node.execution` and top-level `execution:` across the 6-level inheritance chain)
+- Escalation: `privilege_method` (`sudo` \| `su` \| `doas` \| `auto`; omitting it inherits the target node's persisted `Node.privilege`, including `auto`/`non_interactive`/`prompt_pattern`), `target_user`, `non_interactive`, `password_ref` (omitting it inherits `Node.privilege_password_ref`; MCP always enforces `PromptPassword=false` and `strict_agent` `RiskDangerous` gating)
+- Batch & Playbook: `concurrency`, `fail_fast`, `playbook` (Playbook v2 JSON object supporting `settings`, step `privilege`, and safe `retries`/`retry_delay`), `extra_vars`, `paths`, `recursive_paths`
 
 ### `terminal_session`
 

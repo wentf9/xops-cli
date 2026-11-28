@@ -7,23 +7,28 @@
 xops exec --json web-01 -- uname -a
 xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes 1048576 --json web-01 -- ./check.sh
 
-# Explicit LaunchProfile matrix:
-# --dialect:     posix | powershell | cmd | raw
-# --interpreter: server | sh | bash | zsh | powershell | pwsh | cmd
+# Explicit LaunchProfile matrix (6-level precedence: CLI > Playbook step > Playbook settings > Node > Global config.yaml execution: > server):
+# --dialect:     posix | fish | csh | powershell | cmd | raw
+# --interpreter: server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
 # --login:       disabled | login | inherit
 xops exec --dialect posix --interpreter bash --login disabled --json web-01 -- 'printf "%s\n" "$PATH"'
+xops exec --dialect fish --interpreter fish --json web-01 -- 'echo $PATH'
+xops exec --dialect csh --interpreter tcsh --json bsd-01 -- 'echo $path'
 xops exec --dialect powershell --interpreter pwsh --json win-01 -- 'Get-Service | Select-Object -First 5'
 xops exec --dialect cmd --interpreter cmd --json win-01 -- 'ver'
 ```
 
-Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB.
+Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` script actions with non-empty `args` fail closed (`ErrUnsupportedExecutionCombination`).
 
 ### Single-Target Privilege Escalation
 
 ```bash
-# Non-interactive with Vault secret reference (or node's configured privilege_password_ref)
+# Non-interactive with Vault secret reference (or inherited Node.privilege / Node.privilege_password_ref)
 xops exec --sudo --password-ref offline/web01-sudo --json web-01 -- systemctl status nginx
+xops exec --privilege auto --password-ref offline/web01-sudo --json web-01 -- id
+xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --password-ref offline/root-pass --json web-01 -- id
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo --json web-01 -- id
+xops exec --privilege none --json web-01 -- id   # explicitly disables node-persisted privilege
 
 # Interactive prompt (only when a human TTY is attached)
 xops exec --sudo --prompt-password web-01 -- id
@@ -31,7 +36,8 @@ xops exec --su --prompt-password web-01 -- id
 xops exec --doas --prompt-password web-01 -- id
 ```
 
-Batch `xops exec` rejects `--sudo`/`--su`/`--doas`; use single-target invocations or Playbook v2 for multi-host orchestration.
+- `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`, evaluated within bounded 4 KiB auth-header window) cannot be mixed with shortcut flags `--sudo`/`--su`/`--doas`.
+- Batch `xops exec` rejects `--sudo`/`--su`/`--doas` and active `--privilege` flags; use single-target invocations or Playbook v2 (`settings.privilege`, step `privilege`, or `xops playbook run --privilege ...`) for multi-host orchestration.
 
 ## Concurrent Batch Execution (`xops exec`)
 
@@ -63,6 +69,11 @@ version: 2
 id: deploy-web
 name: "Deploy Web"
 on_error: fail_fast # fail_fast | continue | abort
+settings:
+  concurrency: 4
+  timeout: 10m
+  execution: { launch_dialect: posix, interpreter: sh, login: disabled }
+  privilege: { method: sudo, non_interactive: true }
 target:
   tags: [web]
   exclude_nodes: [web-maint-01]
@@ -84,25 +95,29 @@ steps:
       overwrite: true
       atomic: true
   - id: reload
+    retries: 2         # uint8 safe retry; NEVER retries OutcomeUnknown
+    retry_delay: 3s    # cancellable clock wait (zero time.Sleep)
     action:
       kind: shell
       command: "systemctl reload nginx"
+      privilege: { method: auto } # allowed on shell/script ONLY; rejected on copy/template
 ```
 
-Step action kinds: `shell`, `script`, `copy`, `template`, `ensure` (no nested `ensure`).
+Step action kinds: `shell`, `script`, `copy`, `template`, `ensure` (no nested `ensure`; action `privilege` is allowed only on `shell`/`script` and rejected on `copy`/`template`; `csh`/`tcsh` script actions reject non-empty `args`).
 
 ```bash
 # Offline AST/schema validation (zero Engine init, zero network)
 xops playbook validate deploy.yaml --json
 
-# Run playbook (supports --target override, --var KEY=VALUE, --concurrency, --timeout, --scoped-root, --symlink-policy, --policy)
-xops playbook run deploy.yaml --var app_port=8081 --concurrency 2 --json
+# Run playbook (supports --target, --var, --concurrency, --timeout, --scoped-root, --symlink-policy, --dialect/--interpreter/--login, --privilege*, --privilege-user, --privilege-password-ref, --prompt-privilege-password, --policy)
+xops playbook run deploy.yaml --var app_port=8081 --concurrency 2 --privilege auto --privilege-password-ref offline/web01-sudo --json
 cat deploy.yaml | xops playbook run --stdin --policy strict --json
 ```
 
 ## Policy Profiles, Guardrails, and Audit (`xops audit`)
 
 - `--policy direct_operator` (CLI default) | `strict` / `strict_operator` | `strict_agent` (MCP default; irreversible `Halted` circuit break on audit post-write failure).
+- `policy.guardrail`: 3-state `approval_threshold` (`safe` | `moderate` | `dangerous`), `protected_paths`, `node_overrides`, and `blocked_patterns` (OS-independent UTF-8 Glob command denylist enforced across **all** profiles including `direct_operator` and bound into `PolicyDigest`).
 - Query and reconcile `~/.xops/audit.jsonl` (always canonical English JSON/v2, unaffected by `--lang`/`XOPS_LANG`) and `~/.xops/run/*.lock`:
 
 ```bash
@@ -116,7 +131,7 @@ xops audit inspect <operation_id> --json
 
 - Interactive CLI tools (human terminal only, reject `--json`): `xops ssh <target>` and `xops tui [--node <id>] [--refresh 2s] [--no-alt-screen] [--lang <en|zh>]` (inside TUI, uppercase `L` live-toggles English/Chinese without triggering in `/` filter mode and syncs SSH takeover prompts; lowercase `l` starts log streaming).
 - **MCP tools** (all tool descriptions, JSON Schemas, `approval_challenge` fields, JSON-RPC errors, and `OutcomeUnknown` automatic-retry-forbidden responses remain invariant canonical English regardless of `--lang`/`XOPS_LANG`):
-  - `terminal_exec`: `exec`, `exec_privileged`, `probe_shell`, `batch_exec`, `run_playbook`.
+  - `terminal_exec`: `exec`, `exec_privileged` (supports `privilege_method`: `sudo|su|doas|auto`; when `privilege_method` or `password_ref` are omitted, inherits persisted `Node.privilege`, `Node.privilege_password_ref`, `Node.execution`, and top-level `execution:`; always `PromptPassword=false` and `RiskDangerous` gated under `strict_agent`), `probe_shell`, `batch_exec`, `run_playbook`.
   - `terminal_session`: managed persistent PTY (`open`, `read`, `write`, `resize`, `signal`, `inspect`, `close`).
   - `gui`: POSIX-validated remote GUI actions (`exec`, `open_session`, `inspect_session`, `close_session`; screenshots written inside `--artifact-root`).
-  - Start MCP server (when explicitly requested): `xops mcp serve [--transport stdio|http] [--listen 127.0.0.1:8080] [--transfer-root <dir>] [--artifact-root <dir>]`. Remember MCP sets `OperatorReadFS == nil` (use `ssh-agent` for SSH keys).
+  - Start MCP server (when explicitly requested; reads top-level `config.yaml mcp:` with `CLI > YAML > defaults` precedence): `xops mcp serve [--transport stdio|http] [--listen 127.0.0.1:8080] [--public-url <url>] [--token-ref <ref>|--token-file <path>|--token-env <VAR>] [--allow-non-loopback] [--allowed-host <h>] [--allowed-origin <o>] [--max-auth-concurrency <n>] [--transfer-root <dir>] [--artifact-root <dir>]`. Remember MCP sets `OperatorReadFS == nil` (use `ssh-agent` for `AuthPrivateKey`), forces all Vaults `read_only: true` (`5m` default `unlock_idle_ttl` for `key_file`), forbids `key_file`/`token_file` inside sandboxes, and requires a Bearer token whenever `--allow-non-loopback` is set.

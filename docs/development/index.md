@@ -2,7 +2,7 @@
 
 XOps v2 采用 **Go 1.27+**（`CGO_ENABLED=0`）与三模块 Go Workspace（[`go.work`](../../go.work)）：
 
-- 根 CLI 模块（[`go.mod`](../../go.mod)）：纯叶层国际化词库 `internal/i18n`、本机宿主适配器 `internal/host/**`、入站入口 `internal/entry/**` 与唯一组合根 `cmd/xops`；
+- 根 CLI 模块（[`go.mod`](../../go.mod)）：纯叶层国际化词库 `internal/i18n`、本机宿主适配器 `internal/host/**`、入站入口 `internal/entry/**`、主组合根 `cmd/xops` 以及 ADR-018 只出不进迁移隔离层 `internal/migrate/**` 与独立迁移二进制 `cmd/xops-migrate`；
 - 六边形核心模块（[`core/go.mod`](../../core/go.mod)）：无宿主假设的核心契约、运行期与领域模型（含纯数据延迟本地化绝对叶包 `core/domain/i18n`）；
 - 自建静态分析器模块（[`tools/xopsvet/go.mod`](../../tools/xopsvet/go.mod)）：10 大正交架构/安全/并发/国际化编译器护栏。
 

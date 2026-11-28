@@ -14,6 +14,16 @@ id: deploy-web
 name: "Deploy Web Application"
 description: "Install nginx, render config, and reload service"
 on_error: fail_fast # fail_fast | continue | abort
+settings:
+  concurrency: 4
+  timeout: 10m
+  execution:
+    launch_dialect: posix
+    interpreter: sh
+    login: disabled
+  privilege:
+    method: sudo           # none | sudo | su | doas | auto
+    non_interactive: true
 target:
   tags: [web]
   exclude_nodes: [web-maint-01]
@@ -60,24 +70,36 @@ steps:
   - id: verify-script
     name: "Run post-deploy check script"
     on_error: continue
+    retries: 2               # safe step retries (0..255); OutcomeUnknown is NEVER retried
+    retry_delay: 3s          # cancellable clock-based backoff (zero time.Sleep)
     action:
       kind: script
       source: "./scripts/verify.sh"
       args: ["--strict"]
+      privilege:
+        method: none         # override settings.privilege to run unprivileged
       work_dir: "/srv/www"
       env:
         APP_ENV: "prod"
       timeout: 30s
 ```
 
+### Top-Level `settings` & Safe Step Retries
+
+- **Top-level `settings`**: Declares playbook-wide defaults for `concurrency`, `timeout`, `execution` (participating in the 6-level `LaunchProfile` precedence: `CLI > step > settings > Node > Global execution: > server`), and `privilege` (`method: none|sudo|su|doas|auto`, `non_interactive`, and `su`/`doas`-only `prompt_pattern`).
+- **Safe step retries (`retries` / `retry_delay`)**:
+  - `retries` (`0..255`) and `retry_delay` (default `0s`, cancellable clock-based backoff) retry only deterministic failures (`not_started` or non-zero exit); **`OutcomeUnknown` is never retried** and immediately halts with `do_not_retry`.
+  - `ensure` steps follow the idempotent `EnsureFSM` loop bounded by `max_retries` and halt immediately on `OutcomeUnknown`.
+- **Action-level `privilege` boundary**: Supported on `shell` and `script` actions only; declaring `privilege` on pure-SFTP `copy` or `template` actions fails closed during validation.
+
 ### Five Sealed Step Actions (`action.kind`)
 
 | `kind` | Required Fields | Optional Fields | Purpose |
 | --- | --- | --- | --- |
-| `shell` | `command` | `profile`, `work_dir`, `env`, `timeout` | Run a remote command |
-| `script` | `source` | `symlink_policy`, `args`, `profile`, `work_dir`, `env`, `timeout` | Read a local script and run it remotely |
-| `copy` | `source`, `dest` | `symlink_policy`, `mode` (3/4-digit octal e.g. `"0644"`), `overwrite`, `atomic` | Upload a local file to a remote path |
-| `template` | `source`, `dest` | `symlink_policy`, `vars`, `mode`, `overwrite`, `atomic` | Render a local template and upload it remotely |
+| `shell` | `command` | `profile`, `privilege`, `work_dir`, `env`, `timeout` | Run a remote command |
+| `script` | `source` | `symlink_policy`, `args`, `profile`, `privilege`, `work_dir`, `env`, `timeout` | Read a local script and run it remotely (`csh`/`tcsh` forbids non-empty `args`) |
+| `copy` | `source`, `dest` | `symlink_policy`, `mode` (3/4-digit octal e.g. `"0644"`), `overwrite`, `atomic` | Upload a local file to a remote path (**rejects `privilege`**) |
+| `template` | `source`, `dest` | `symlink_policy`, `vars`, `mode`, `overwrite`, `atomic` | Render a local template and upload it remotely (**rejects `privilege`**) |
 | `ensure` | `check`, `action` | `max_retries` | Idempotent convergence: run `action` and re-verify only when `check` fails (nested `ensure` is forbidden) |
 
 ### Error Policies (`on_error`)
@@ -93,16 +115,17 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. Execute playbook (--var overrides, --target selector override, --concurrency, --timeout, --scoped-root)
+# 2. Execute playbook (--var, --target, --concurrency, --timeout, --scoped-root, --dialect/--interpreter/--login, --privilege*)
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
-xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle --json
+xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle \
+  --privilege auto --privilege-password-ref offline/web01-sudo --json
 
 # 3. Read playbook from stdin (--stdin or -)
 cat deploy.yaml | xops playbook validate --stdin --json
 cat deploy.yaml | xops playbook run --stdin --policy strict
 ```
 
-> If any step enters `OutcomeUnknown`, the CLI exits non-zero and warns you to inspect actual remote state rather than blindly retrying.
+> If any step enters `OutcomeUnknown`, the CLI exits non-zero and warns you to inspect actual remote state rather than blindly retrying. To convert legacy v1 playbooks into v2 YAML, run `xops-migrate playbook` (see [Migrating from v1 to v2](./migration)).
 
 ## 2. Security Guardrails (`PolicyProfile` & `policy.guardrail`)
 
@@ -122,10 +145,13 @@ policy:
   cli_default: direct_operator
   mcp_default: strict_agent
   guardrail:
-    approval_threshold: moderate    # safe | moderate | dangerous | critical
+    approval_threshold: moderate    # safe | moderate | dangerous (3-state)
     no_elicit_fallback: challenge   # deny (zero-value default) | challenge (two-step approval envelope)
     audit_log: ~/.xops/audit.jsonl
     approval_ttl: 5m                # range (0, 24h]
+    blocked_patterns:               # OS-independent UTF-8 Glob command blacklist (not regex)
+      - "*rm -rf /*"
+      - "*mkfs.*"
     protected_paths:
       - "/etc/**"
       - "/root/**"
@@ -137,6 +163,7 @@ policy:
       "staging-*": moderate         # scalar shorthand sets approval_threshold
 ```
 
+- **`blocked_patterns` hard deny**: Uses OS-independent UTF-8 Glob syntax (`?`, `*`, `[...]`, not regex). Any matching remote command is denied across **all policy profiles** (including `direct_operator`, `strict_operator`, and `strict_agent`) and is hashed into `PolicyDigest` (changing the list invalidates existing approval envelopes).
 - Matching `protected_paths` elevates operation risk to at least `dangerous`.
 - Multiple matching `node_overrides` fold via a join-semilattice (strictest rule always wins regardless of ordering).
 - `no_elicit_fallback: deny` rejects approval-required operations in non-interactive sessions; `challenge` issues a replay-protected, TTL-bound `ApprovalEnvelope` (`envelope_digest`) for human review and two-step resubmission.

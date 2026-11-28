@@ -24,33 +24,49 @@ vault:
     offline:
       kind: offline_aead
       path: ~/.xops/vault
+      unlock: passphrase       # passphrase（默认）| key_file（无头 32B 密钥文件）
+      # key_file: ~/.xops/vault.key # 仅 unlock: key_file 必填，须 0600/Owner-Only 且位于 MCP 沙箱外
+      read_only: false         # true 时禁止一切写入/轮换/删除（MCP 模式运行时强制只读）
+      non_interactive: false   # true 时遇到需交互口令提示立即失败关闭
+      unlock_idle_ttl: 15m     # 空闲自动锁定周期（MCP 对 key_file 缺省注入 5m）
+      prompt_timeout: 2m       # 口令交互提示超时
+      unlock_timeout: 30s      # 解锁操作超时
     keychain:
       kind: os_keychain
+      read_only: false
+      non_interactive: false
     corp_kms:
       kind: external_helper
       command: /usr/local/bin/xops-kms-helper
       args: ["--profile", "prod"]
       timeout: 15s
+      read_only: false
+      non_interactive: false
     disabled_slot:
       kind: none
 ```
 
+> 各字段按后端类型严格归属校验（例如 `unlock`/`key_file`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` 仅属 `offline_aead`，`command`/`args`/`timeout` 仅属 `external_helper`），越界声明将在配置解码阶段直接拒绝。如需迁移旧版离线库或三平台钥匙串条目，请参阅 [从旧版升级至 v2](./migration)。
+
 ## 2. `xops creds` / `xops vault` 全生命周期命令
 
-命令主名为 `xops creds`（别名 `cred`、`vault`），全部支持 `--json` 与 `--policy`：
+命令主名为 `xops creds`（别名 `cred`、`vault`），全部支持 `--json` 与 `--policy`；`status`、`init`、`unlock`、`lock` 均支持可选 **`--store <name>`** 以精确操作命名存储槽位：
 
 ```bash
-# 查看凭据库生命周期状态（Uninitialized / Locked / Unlocked）与已知存储列表
+# 查看凭据库生命周期状态（含多存储 store_statuses 与 unlock_mode）
 xops creds status --json
+xops creds status --store offline --json
 
-# 交互式初始化、解锁与锁定离线凭据库
-xops creds init
-xops creds unlock
-xops creds lock
+# 初始化、解锁与锁定指定离线凭据库（key_file 模式免终端交互）
+xops creds init --store offline
+xops creds unlock --store offline
+xops creds lock --store offline
 
 # 只读健康诊断（校验资产图中全部引用；加 --skip-probe 仅检查元数据不逐条探活）
 xops creds doctor
 xops creds doctor --skip-probe --json
+# 混合多存储（offline_aead + os_keychain/external_helper）推荐运行全量资产+凭据验收：
+xops doctor --scope inventory --check-vault --json
 
 # 查询某条凭据在资产图中的全部引用位置（5 类位置：密码/私钥口令/提权密码/TOTP/质询规则）
 xops creds refs offline/web01-pass
@@ -61,6 +77,8 @@ xops creds delete offline/unused-item
 # 批量安全垃圾回收候选凭据（自动保留仍有引用的条目，报告 deleted / retained / missing）
 xops creds gc offline/cand-1 offline/cand-2 --json
 ```
+
+> **已知多存储诊断边界（`core/v1.2.0`）**：当 `offline_aead` 与非受控后端（`os_keychain` 或 `external_helper`）共存时，`xops creds doctor` 与 `xops doctor --scope vault`（及 `xops doctor` 中的 `vault` 分段）在当前冻结的 `core/v1.2.0` 中未注入非受控 `ExtraKnownStores`，可能对指向 `os_keychain`/`external_helper` 的引用误报 `unknown_secret_store`。此类多存储环境请以 **`xops doctor --scope inventory --check-vault`**（可附加 `--check-keys`）为准，该路径覆盖全部已配置存储后端。
 
 ### 交互式录入与原子轮换（零明文 CLI 标志）
 

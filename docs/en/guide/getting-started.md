@@ -30,7 +30,7 @@ cd xops-cli
 make build
 ```
 
-The compiled binary is placed at `bin/xops` (`bin/xops.exe` on Windows). Cross-compile with `make linux`, `make linux-arm64`, `make darwin`, `make windows`, `make windows-arm64`, or `make release`.
+The compiled binary is placed at `bin/xops` (`bin/xops.exe` on Windows). Cross-compile with `make linux`, `make linux-arm64`, `make darwin`, `make windows`, `make windows-arm64`, or `make release`. If upgrading from legacy v1, build the standalone migration tool with `CGO_ENABLED=0 go build -o bin/xops-migrate ./cmd/xops-migrate` (see [Migrating from v1 to v2](./migration)).
 
 ### Verify Installation
 
@@ -47,8 +47,9 @@ XOps v2 stores private state under `~/.xops/` by default. Override this location
 
 | Path | Purpose |
 | --- | --- |
-| `~/.xops/config.yaml` | YAML vNext (`version: 2`) configuration: vault stores, guardrail policy, global OpenSSH options, and Host/Identity/Node inventory graph |
+| `~/.xops/config.yaml` | YAML vNext (`version: 2`) configuration: vault stores, guardrail policy, global `execution:`/`mcp:`/OpenSSH options, and Host/Identity/Node inventory graph |
 | `~/.xops/vault/` | Default offline AEAD vault directory (`vault.meta.json` + `items/<sha256>.enc`) |
+| `~/.xops/vault.key` | Optional 32-byte Owner-Only key file used when an `offline_aead` store enables `unlock: key_file` (must sit outside MCP sandboxes) |
 | `~/.xops/audit.jsonl` | Synchronous fail-closed JSONL audit log (configurable via `policy.guardrail.audit_log`) |
 | `~/.xops/run/<process_id>.lock` | Process-lifetime active operation lock for O(1) startup crash reconciliation |
 | `~/.xops/journals/` | Dual-generation CRC32 WAL directory for resumable transfers up to 10 GiB |
@@ -56,6 +57,8 @@ XOps v2 stores private state under `~/.xops/` by default. Override this location
 When `~/.xops/config.yaml` does not exist yet, read-only commands load an empty inventory graph with zero side effects. Mutating commands create private directories and files with `0700`/`0600` permissions (or a protected Owner-Only DACL on Windows).
 
 > XOps v2 **accepts only `version: 2` YAML**, decodes with strict `KnownFields(true)`, and rejects unknown keys, trailing multi-document YAML, and any plaintext password fields. See [Config Schema v2 Reference](../reference/config).
+>
+> **Upgrading from v1?** The main `xops` binary never parses legacy `xops_config.yaml`, though read-only `Lstat` coexistence probing emits a migration hint when `config.yaml` is absent and reports `legacy_config_detected` in `xops doctor`. Use the standalone **`xops-migrate`** binary—see [Migrating from v1 to v2](./migration).
 
 ## 3. Import Existing Inventory
 
@@ -185,7 +188,8 @@ To guarantee stable parsing for scripts, CI pipelines, and AI agents, the follow
 
 ## Next Steps
 
-- [Hosts, Inventory, and Imports](./hosts) — Learn the Host/Identity/Node graph model, Tarjan jump-DAG validation, and 4-layer OpenSSH precedence.
+- [Migrating from v1 to v2](./migration) — Upgrade legacy `xops_config.yaml`, offline vaults, OS keychains, and playbooks with standalone `xops-migrate`.
+- [Hosts, Inventory, and Imports](./hosts) — Learn the Host/Identity/Node graph model, Tarjan jump-DAG validation, and 4-layer 52-option OpenSSH precedence.
 - [SSH, Tunnels, and Multiplexing](./ssh) — Configure ProxyJump, port/SOCKS5/TUN tunnels, and ControlMaster daemons.
 - [Playbooks v2, Guardrails, and Audit](./automation) — Run declarative Playbook v2 deployments with audit logging.
 - [MCP Server and HTTP Streaming](./mcp-http) or [Agent Skill Overview](./agent-skill) — Integrate XOps with AI assistants.

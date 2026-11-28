@@ -2,11 +2,11 @@
 
 本页汇总 XOps v2 在配置解析、凭据库、安全护栏、审计熔断、MCP 沙箱认证、SFTP/SCP 传输与多路复用中的常见故障与处置流程。
 
-## 1. 配置文件被拒绝（`version: 2` / 未知字段 / 权限错误）
+## 1. 配置文件被拒绝（`version: 2` / 未知字段 / 权限错误）或检出 `legacy_config_detected`
 
-- **症状**：报错提示 `unsupported schema version`、未知 YAML 字段、禁止多文档或 `config.yaml` 权限不安全。
+- **症状**：报错提示 `unsupported schema version`、未知 YAML 字段、禁止多文档、`config.yaml` 权限不安全，或 `xops doctor` 报 `legacy_config_detected`。
 - **原因与处置**：
-  1. XOps v2 仅支持 `~/.xops/config.yaml`（`XOPS_HOME` 可覆写），强制 **`version: 2`** 与 `KnownFields(true)`，100% 不读取 v1 `xops_config.yaml` 或明文密码字段。
+  1. XOps v2 仅支持 `~/.xops/config.yaml`（`XOPS_HOME` 可覆写），强制 **`version: 2`** 与 `KnownFields(true)`，100% 不读取 v1 `xops_config.yaml` 或明文密码字段。若你正在从旧版升级，请使用独立迁移工具 **`xops-migrate`**（先跑 `xops-migrate plan` 审查再执行 `apply`），并在验收后归档移走旧 `xops_config.yaml` 以消除 `legacy_config_detected` 告警，详见 [从旧版升级至 v2](../guide/migration)。
   2. 请对照 [配置 Schema v2 参考](../reference/config) 修正字段名，或使用 `xops config import --format openssh|csv` 重新生成规范资产。
   3. 确保 `~/.xops` 目录权限为仅当前用户可访问（Unix `0700`，Windows 为受保护 Owner-Only DACL），且不要将 `policy.guardrail.audit_log` 直接放在裸 `$HOME` 根目录。
 
@@ -18,19 +18,22 @@
   1. 将私钥加载到本机 **`ssh-agent`**（Unix 执行 `ssh-add ~/.ssh/id_ed25519` 并确认 `SSH_AUTH_SOCK` 已传入 MCP 进程环境；Windows 启动 `ssh-agent` 服务使 `\\.\pipe\openssh-ssh-agent` 就绪并执行 `ssh-add`）。
   2. 将该节点的 Identity 设为 `kind: agent`（或在 `composite` 认证链中加入 `agent`）。
 
-## 3. 凭据库锁定、未初始化或 Linux Secret Service 不可用
+## 3. 凭据库锁定、未初始化、多存储诊断或平台钥匙串异常
 
 - **排查命令**：
 
   ```bash
   xops creds status --json
+  xops doctor --scope inventory --check-vault --json
   xops doctor --json
   ```
 
 - **离线凭据库（`offline_aead`）**：
-  - `Uninitialized`：请执行 `xops creds init` 初始化（**切勿在已有 `items/*.enc` 的目录删掉 `vault.meta.json` 重新初始化**）。
-  - `Locked`：离线库解锁态仅保存在当前进程内存中；无人值守批处理或 MCP 服务请改用 `os_keychain`、`external_helper` 或 `ssh-agent`。
+  - `Uninitialized`：请执行 `xops creds init [--store <name>]` 初始化（**切勿在已有 `items/*.enc` 的目录删掉 `vault.meta.json` 重新初始化**）。
+  - `Locked`：离线库解锁态仅保存在当前进程内存中；无人值守批处理或只读 MCP 服务可配置 `unlock: key_file`（配合 32B Owner-Only `vault.key`，须 `0600` / Windows Owner-Only DACL 且位于 MCP 沙箱外），或改用 `os_keychain`、`external_helper`、`ssh-agent`。
+- **已知多存储 `VaultDoctor` 边界（`core/v1.2.0`）**：若配置同时包含 `offline_aead` 与 `os_keychain`/`external_helper`，`xops creds doctor` 与 `xops doctor --scope vault` 可能对非受控后端引用误报 `unknown_secret_store`；请改用 **`xops doctor --scope inventory --check-vault`**（可选 `--check-keys`）获得全部存储后端的准确验收结果。
 - **Linux `os_keychain`**：需要用户 D-Bus 会话总线（`DBUS_SESSION_BUS_ADDRESS`）与运行中的 Secret Service（如 GNOME Keyring / KWallet）。在无桌面 SSH/容器环境中，请改用 `offline_aead` 或 `external_helper`。
+- **macOS `os_keychain`（`-25293` / `-25308`）**：升级后新二进制的代码签名（CDHash）发生变化时，macOS Keychain 访问控制列表（ACL）可能拒绝静默读取旧条目并报错 `-25293`（`errSecAuthFailed`）或 `-25308`（`errSecInteractionNotAllowed`）。请在桌面会话中于系统弹窗点击“始终允许”，或在“钥匙串访问”调整条目访问控制，或迁移至 `offline_aead`（详见 [从旧版升级至 v2](../guide/migration)）。
 
 ## 4. 收到 `outcome_unknown`（`do_not_retry: true`）或 `uncertain_durability`
 
@@ -63,3 +66,9 @@
 
 - 若旧 `ControlMaster` 异常崩溃，可运行 `xops mux check -S <socket> <target>` 探测存活状态；重新 `xops mux start` 会自动探测并安全回收死套接字。
 - 若使用 `xops ssh -f` / `xops mux daemon` 立即报错退出，检查是否配置了需要人工交互的 `ControlMaster=ask/autoask` 或需交互输入主口令的凭据——守护模式无交互终端，须改用 `ControlMaster=yes` 与非交互认证方式。
+- 若 `xops ssh` 启前报 `unsupported`，请检查是否启用了 `ForkAfterAuthentication=yes`（Go 多线程运行时禁止 `fork()`），或在 Windows 上将 `StreamLocalBindMask` 设为了含非属主权限位的值（Windows 仅支持默认 `"0177"` Owner-Only DACL）。
+
+## 9. MCP HTTP 非回环启动失败、Bearer Token 冲突或沙箱互斥报错
+
+- **非回环拒绝启动**：使用 `--transport http --allow-non-loopback` 监听非回环地址时，必须同时配置 `--token-ref` / `--token-file` / `--token-env`（或 `config.yaml` 中 `mcp.auth.*`）三者之一；若同时传入多个令牌来源会立即报互斥错误。
+- **沙箱互斥拒绝**：`vault.*.key_file` 与 `mcp.auth.token_file` 绝不可位于 `transfer_root` 或 `artifact_root` 目录之内；请将密钥与令牌文件存放在 `~/.xops/` 等独立私有位置并保持 `0600` / Owner-Only DACL 权限。

@@ -60,9 +60,12 @@ xops exec [flags] <target> [--] <command [args...]>
 xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
   Batch:     --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
   Plan:      --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
-             --dialect posix|powershell|cmd|raw  --interpreter server|sh|bash|zsh|powershell|pwsh|cmd
+             --dialect posix|fish|csh|powershell|cmd|raw
+             --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
              --login disabled|login|inherit
-  Escalate:  --sudo | --su | --doas  --privilege-user <user>  --password-ref <s/i>  --prompt-password
+  Escalate:  --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
+             --privilege-non-interactive  --privilege-prompt-pattern <regex>
+             --privilege-user <user>  --password-ref <s/i>  --prompt-password
 ```
 
 ### `scp` and `sftp`
@@ -87,11 +90,17 @@ xops hosts get [--kind node|host|identity] <id>
 xops hosts resolve [ssh-flags] <target>
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
-xops hosts create-host|update-host|delete-host ...
-xops hosts create-identity|update-identity|delete-identity ...
-xops hosts create-node|update-node|delete-node ...
+xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+xops hosts delete-host [--expected-revision <rev>] <id>
+xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
+xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+xops hosts create-node|update-node --id <id> --host <h> --identity <i> [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
+                                   [--dialect <d>] [--interpreter <i>] [--login <m>]
+                                   [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
-xops creds status|init|unlock|lock|doctor [--skip-probe]
+xops creds status|init|unlock|lock [--store <store>]
+xops creds doctor [--skip-probe]
 xops creds refs|delete <store>/<item>
 xops creds gc <store>/<item> [...]
 xops creds enroll-key --id <id> --user <u> --key-path <path> --store <store> [--cert-path <p>] [--fingerprint <fp>] [--replace]
@@ -110,19 +119,34 @@ xops playbook validate (<file> | --file <file> | --stdin) [--json]
 xops playbook run [flags] (<file> | --file <file> | --stdin)
   --target <spec,...>  --concurrency <n>  --timeout <dur>  --var <K=V>  --scoped-root <dir>
   --symlink-policy <p>  --dialect <d>  --interpreter <i>  --login <m>
+  --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
+  --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
 xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
+  # Probes legacy xops_config.yaml coexistence (legacy_config_detected) and reports per-store store_statuses;
+  # in core/v1.2.0 when mixing offline_aead with os_keychain/external_helper, run --scope inventory --check-vault
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]
 xops audit inspect <operation_id> [--json]
 
-xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--transfer-root <dir>] [--artifact-root <dir>]
+xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--public-url <url>]
+                 [--token-ref <store/item> | --token-file <path> | --token-env <var>]
+                 [--transfer-root <dir>] [--artifact-root <dir>]
                  [--allow-non-loopback] [--allowed-origin <o>] [--allowed-host <h>]
+                 [--header-timeout <dur>] [--shutdown-timeout <dur>]
+                 [--max-sessions <n>] [--max-tracked-handles <n>] [--max-auth-concurrency <n>]
+                 [--max-message-bytes <n>] [--http-chunk-size <n>]
+                 [--prune-superseded-journals] [--fail-on-corrupt-journal]
+  # Precedence: CLI flags > config.yaml mcp > defaults
 
 xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
   # Interactive workbench rejects --json; press uppercase L to hot-switch EN/ZH and sync Enter SSH takeover prompts (distinct from lowercase l logs; safe in / filter mode)
 ```
+
+### Standalone Migration Binary (`xops-migrate`)
+
+To upgrade from legacy `xops_config.yaml` (legacy Schema v2) to XOps v2, use the standalone **`xops-migrate`** binary (`plan`, `apply`, `playbook`, `version`, `help`). See [Migrating from Legacy (v1) to XOps v2](../guide/migration) for complete flags and safety invariants.
 
 ## Exit Codes
 

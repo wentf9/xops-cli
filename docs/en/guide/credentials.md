@@ -24,33 +24,49 @@ vault:
     offline:
       kind: offline_aead
       path: ~/.xops/vault
+      unlock: passphrase       # passphrase (default) | key_file (headless 32-byte key file)
+      # key_file: ~/.xops/vault.key # required for key_file; 0600/Owner-Only, outside MCP sandboxes
+      read_only: false         # blocks all writes/rotations/deletes (forced true in MCP mode)
+      non_interactive: false   # fails closed instead of prompting for passphrases
+      unlock_idle_ttl: 15m     # auto-lock idle duration (MCP injects 5m default for key_file)
+      prompt_timeout: 2m       # interactive prompt timeout
+      unlock_timeout: 30s      # unlock operation timeout
     keychain:
       kind: os_keychain
+      read_only: false
+      non_interactive: false
     corp_kms:
       kind: external_helper
       command: /usr/local/bin/xops-kms-helper
       args: ["--profile", "prod"]
       timeout: 15s
+      read_only: false
+      non_interactive: false
     disabled_slot:
       kind: none
 ```
 
+> Field ownership is enforced strictly per backend kind during YAML decode (for instance, `unlock`/`key_file`/`unlock_idle_ttl`/`prompt_timeout`/`unlock_timeout` belong exclusively to `offline_aead`, while `command`/`args`/`timeout` belong exclusively to `external_helper`). To migrate legacy offline vaults or OS keychain entries from v1, see [Migrating from v1 to v2](./migration).
+
 ## 2. `xops creds` / `xops vault` Lifecycle Commands
 
-Primary command: `xops creds` (aliases: `cred`, `vault`). All subcommands support `--json` and `--policy`:
+Primary command: `xops creds` (aliases: `cred`, `vault`). All subcommands support `--json` and `--policy`; `status`, `init`, `unlock`, and `lock` accept optional **`--store <name>`** to target a specific configured store:
 
 ```bash
-# Inspect vault lifecycle state (Uninitialized / Locked / Unlocked) and known stores
+# Inspect vault lifecycle state (including per-store store_statuses and unlock_mode)
 xops creds status --json
+xops creds status --store offline --json
 
-# Interactively initialize, unlock, and lock the offline vault
-xops creds init
-xops creds unlock
-xops creds lock
+# Initialize, unlock, and lock a target offline vault (key_file mode runs headlessly)
+xops creds init --store offline
+xops creds unlock --store offline
+xops creds lock --store offline
 
 # Read-only health check across all inventory references (--skip-probe checks metadata only)
 xops creds doctor
 xops creds doctor --skip-probe --json
+# For mixed multi-store setups (offline_aead + os_keychain/external_helper), use:
+xops doctor --scope inventory --check-vault --json
 
 # Find every inventory location referencing a secret (password, passphrase, privilege, TOTP, challenge)
 xops creds refs offline/web01-pass
@@ -61,6 +77,8 @@ xops creds delete offline/unused-item
 # Safe garbage collection for candidate refs (retains referenced entries; reports deleted/retained/missing)
 xops creds gc offline/cand-1 offline/cand-2 --json
 ```
+
+> **Known Multi-Store Doctor Boundary (`core/v1.2.0`)**: When an `offline_aead` store coexists with an uncontrolled backend (`os_keychain` or `external_helper`), `xops creds doctor` and `xops doctor --scope vault` (as well as the `vault` section of `xops doctor`) do not pass `ExtraKnownStores` in frozen `core/v1.2.0` and may report a false-positive `unknown_secret_store` for refs targeting the uncontrolled backend. For mixed multi-store setups, rely on **`xops doctor --scope inventory --check-vault`** (optionally with `--check-keys`), which validates every configured store accurately.
 
 ### Interactive Enrollment and Atomic Rotation (Zero Plaintext Flags)
 

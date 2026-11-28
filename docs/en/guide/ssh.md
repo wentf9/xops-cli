@@ -43,7 +43,15 @@ xops ssh --json web-01 uname -a
 | `--tun-mode <mode>` | `-w` tunnel mode: `point_to_point` (default) \| `ethernet` |
 | `--lang <en\|zh>` | Override display language (place before the target host and `--`; remote command arguments after the target host such as `xops ssh web mytool --lang=fr` pass through untouched) |
 
-> **Privilege Escalation**: Controlled `sudo`, `su`, and `doas` execution is handled by [`xops exec --sudo|--su|--doas`](./exec) using Vault references (`--password-ref`) or interactive prompts (`--prompt-password`), never plaintext CLI flags.
+> **Privilege Escalation**: Controlled `sudo`, `su`, `doas`, and `auto` execution is handled by [`xops exec --sudo|--su|--doas|--privilege`](./exec) and persisted `Node.privilege` policies using Vault references (`--password-ref`) or interactive prompts (`--prompt-password`), never plaintext CLI flags.
+
+### 52 OpenSSH Options & Honest Runtime/Platform Boundaries
+
+The 4-layer solver folds all **52 OpenSSH options** (including `ClearAllForwardings`, `GatewayPorts`, `StreamLocalBindMask`, `StreamLocalBindUnlink`, `EscapeChar`, `ForkAfterAuthentication`, and `CanonicalizeHostname`; see [Config Schema v2 Reference](../reference/config)). Three options carry explicit fail-closed or projection boundaries:
+
+- **`EscapeChar`**: Folded across all 4 layers and projected read-only onto `SSHPolicyPlan`, while interactive `TerminalPort.Relay` streams raw bytes transparently without intercepting local `~.` escape sequences.
+- **`ForkAfterAuthentication`**: Because Go's multi-threaded runtime forbids in-process `fork()`, enabling `fork_after_authentication: true` or `-o ForkAfterAuthentication=yes` fails closed at `xops ssh` startup before dial or forwarding (`unsupported`).
+- **`StreamLocalBindMask` (Windows)**: Default `"0177"` enforces an Owner-Only DACL + SID check on Windows; configuring any non-owner permission bit (`filePerm & 0o077 != 0`) on Windows fails closed with `unsupported` (`ErrUnsupported`).
 
 ## 2. SSH Tunnels and Port Forwarding (`xops tunnel` / `xops forward`)
 

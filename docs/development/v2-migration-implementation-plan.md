@@ -2,7 +2,7 @@
 
 > **关联设计规范**：[XOps v2 能力回补与旧版配置迁移设计规范（ADR-018）](./v2-migration-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [v2 主实施计划](./v2-implementation-plan.md) · [多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **计划状态**：**规划定稿（经双路独立源码对抗评审校准），待按 Phase M0 → M4 顺序分阶段实施**
+> **计划状态**：**Phase M0–M3 已完成实施并锁定 `core/v1.2.0`（Gate GM0–GM3 落地），当前执行 Phase M4 双二进制打包卫生、规范回填与双语文档/Skill 收口**
 
 > [!IMPORTANT]
 > **执行铁律与演进边界**

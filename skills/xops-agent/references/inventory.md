@@ -18,13 +18,16 @@ xops doctor --scope inventory --check-vault --check-keys --json
 
 All `hosts` queries support aliases `host` and `inventory`, plus `--lang <en|zh>` (before or after the subcommand, before `--`). Listing and resolving do not open remote SSH connections. Diagnostic fields in `xops doctor --json` (`inventory.findings[].message`, `vault.findings[].message`, `vault_note`), `xops creds doctor --json` (top-level `findings[].message`), and `xops config import --json` (`report.warnings[].message`) always remain canonical English regardless of `--lang` or `XOPS_LANG`.
 
+- **Legacy coexistence finding**: `xops doctor` probes for legacy `xops_config.yaml` via read-only filename `Lstat` and reports `legacy_config_detected` until the old file is archived or removed.
+- **Known multi-store `VaultDoctor` boundary (`core/v1.2.0`)**: When `offline_aead` coexists with `os_keychain` or `external_helper`, `xops creds doctor` and `xops doctor --scope vault` (and the `vault` section of `xops doctor`) can emit a false-positive `unknown_secret_store` for refs targeting uncontrolled stores. Always use **`xops doctor --scope inventory --check-vault [--check-keys] --json`** as the authoritative multi-store check.
+
 ## Declarative CAS CRUD (`xops hosts`)
 
 Always pass `--expected-revision <rev>` from a prior `list`/`get` when avoiding concurrent overwrite races (`revision_conflict` on mismatch):
 
 ```bash
-# Host
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --alias web1-ep --tag prod,web --json
+# Host (--alias / --aliases accept comma-separated multi-alias lists -> Host.aliases)
+xops hosts create-host --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --json
 xops hosts update-host --id h-web1 --address 192.0.2.11:22 --expected-revision <rev> --json
 xops hosts delete-host h-web1 --expected-revision <rev> --json
 
@@ -33,18 +36,23 @@ xops hosts create-identity --id id-agent --user deploy --auth-kind agent --json
 xops hosts create-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub --json
 xops hosts create-identity --id id-pass --user app --auth-kind password --password-ref offline/app-pass --json
+# Omitting --password-ref creates a lazy interactive password identity (prompts on connect)
+xops hosts create-identity --id id-pass-prompt --user app --auth-kind password --json
 xops hosts update-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --passphrase-ref offline/kp --key-fingerprint SHA256:... --gc-old-secrets --json
 xops hosts delete-identity id-key --delete-unused-secrets --require-unreferenced --json
 
-# Node
+# Node (supports Node.execution incl. fish/csh/tcsh and persisted Node.privilege)
 xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
-  --dialect posix --interpreter bash --login disabled --json
-xops hosts update-node --id web-01 --host h-web1 --identity id-key --gc-old-secrets --json
+  --dialect posix --interpreter bash --login disabled \
+  --privilege auto --priv-password-ref offline/web01-sudo --json
+xops hosts update-node --id web-01 --host h-web1 --identity id-key \
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets --json
 xops hosts delete-node web-01 --delete-unused-secrets --json
 ```
 
+- `Node.privilege` flags: `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`; rejected on `sudo`/`none`/`auto`).
 - Encrypted private keys require **paired** `--passphrase-ref` and `--key-fingerprint` (INV-F1). Prefer `xops creds enroll-key` so XOps verifies decryption and computes the fingerprint automatically.
 - Deletions enforce referential integrity and fail closed with `still_referenced` (including `reference_conflict` details in JSON) if another entity still depends on the target.
 
@@ -67,37 +75,59 @@ cat ./hosts.csv | xops config import --format csv --stdin --json
 - **OpenSSH**: Pure in-memory parse; does not open remote connections or follow `Include` files on disk (emits structured `ImportWarning`s); produces `openssh_derived` nodes.
 - **CSV**: Allowed headers: `name`/`alias`/`id`/`node`/`node_id`, `host`/`address`/`hostname`, `port`, `user`/`username`, `key_path`/`key_paths`/`identity_file`, `cert_path`/`cert_paths`/`certificate_file`, `proxy_jump`/`jump`, `aliases`, `tags`, `description`/`desc` (`;` separates multi-value cells). **Any plaintext secret column** (`password`, `passwd`, `pass`, `passphrase`, `secret`, `token`, `private_key`, `key_content`, `totp_secret`, `sudo_password`, `privilege_password`) fails closed immediately.
 
-## Four-Layer OpenSSH Option Precedence
+## Four-Layer OpenSSH Option Precedence (52 Options)
 
-`Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults.
+`Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults, folding all **52 supported OpenSSH options**.
 - `managed` and `ad_hoc` nodes inherit only transport & mux options from Tier-4 (INV-D2); `openssh_virtual` and `openssh_derived` nodes inherit full Tier-4 options. Pass `-F none` to disable Tier-4.
 
 ## Vault Lifecycle & Zero-Plaintext Rules (`xops creds` / `xops vault`)
 
-Supported `vault.stores.<name>.kind` backends: `offline_aead` (Argon2id + XChaCha20-Poly1305 AEAD, default at `~/.xops/vault`), `os_keychain` (Windows Credential Manager / macOS `Security.framework` / Linux D-Bus Secret Service), `external_helper` (stdin/stdout JSON v2 protocol), and `none`.
+Supported `vault.stores.<name>.kind` backends: `offline_aead` (XChaCha20-Poly1305 AEAD; supports `unlock: passphrase` [Argon2id] and headless `unlock: key_file` [HKDF-SHA-256 + 32B `0600`/Owner-Only `key_file`], plus `unlock_idle_ttl`, `prompt_timeout`, `unlock_timeout`, `read_only`, `non_interactive`), `os_keychain` (`read_only`, `non_interactive`), `external_helper` (`command`, `args`, `timeout`, `read_only`, `non_interactive`), and `none`.
 
 ```bash
-xops creds status --json
-xops creds doctor --json                   # add --skip-probe to skip per-secret reads
+xops creds status [--store <name>] --json  # includes multi-store store_statuses & unlock_mode
+xops creds doctor --json                   # add --skip-probe; for mixed stores prefer 'xops doctor --scope inventory --check-vault --json'
 xops creds refs offline/web-pass --json
 xops creds delete offline/unused --json
 xops creds gc offline/cand1 offline/cand2 --json
 ```
 
-Interactive commands (require a TTY / interaction port; zero plaintext CLI flags exist):
+Lifecycle & enrollment commands (`init`/`unlock`/`lock` support `--store <name>`; `key_file` stores initialize/unlock headlessly, whereas `passphrase` and enrollment commands require an interactive TTY):
 
 ```bash
-xops creds init
-xops creds unlock
-xops creds lock
+xops creds init [--store <name>]
+xops creds unlock [--store <name>]
+xops creds lock [--store <name>]
 xops creds enroll-password --id id-app --user app --store offline
 xops creds enroll-key --id id-key --user deploy --key-path ~/.ssh/id_ed25519 --store offline
 xops creds set-node-privilege --node web-01 --store offline
 xops creds rotate offline/old-item --store offline
 ```
 
-- **Process-scoped offline unlock**: `offline_aead` keeps the unwrapped DEK only in process memory. Unattended batch jobs and MCP servers should use `os_keychain`, `external_helper`, or `ssh-agent`.
+- **Process-scoped offline unlock**: `offline_aead` keeps the unwrapped DEK only in process memory (until `unlock_idle_ttl`, `lock`, or process exit). Unattended batch jobs and read-only MCP servers can use **`offline_aead` (`unlock: key_file`, with `key_file` outside MCP sandboxes; MCP injects a `5m` default `unlock_idle_ttl` and forces `read_only: true`)**, `os_keychain`, `external_helper`, or `ssh-agent`.
 - **Uncertain durability rule**: If `enroll-*`, `set-node-privilege`, or `rotate` returns `"uncertain_durability": true` (`do_not_retry: true`), **do not retry and do not delete credentials**; inspect disk state with `xops creds doctor --json` and `xops hosts list --json` first.
+
+## Standalone v1 Migration (`xops-migrate`, Read-Only First)
+
+XOps ships a separate binary `xops-migrate` for upgrading legacy Schema v2 (`schema_version: 2`, `xops_config.yaml`) assets and playbooks without modifying legacy files:
+
+```bash
+# 1. Read-only migration plan (zero writes; reports blocking & lossy findings)
+xops-migrate plan --json
+xops-migrate plan --source ~/.xops/xops_config.yaml --target-dir ~/.xops --json
+
+# 2. Preview legacy playbook conversion to v2 YAML on stdout (summary on stderr)
+xops-migrate playbook --config ~/.xops/xops_config.yaml ./legacy-deploy.yaml
+
+# 3. Apply ONLY after explicit human confirmation of findings & target flags
+#    (--rehome-legacy-stores <store> and --keep-helpers-as-v2 are composable for pass+helper configs)
+xops-migrate apply --non-interactive --yes --json
+
+# 4. Post-migration verification (authoritative for mixed multi-store setups)
+xops doctor --scope inventory --check-vault --json
+```
+
+- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`).
 
 ## MCP Equivalent (`nodes` tool)
 
