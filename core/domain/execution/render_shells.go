@@ -144,7 +144,7 @@ func (p CommandPlan) renderCshInterpreter() (string, error) {
 // buildCshPrefix 发射失败即退出的 C-shell 前言（cd 与 setenv 任一失败立即 exit $status，并以换行收尾）。
 func buildCshPrefix(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) (string, error) {
 	if wd, ok := wdOpt.Get(); ok {
-		if _, err := QuoteCsh(wd.String()); err != nil {
+		if _, err := QuoteCsh(safeCshWorkDir(wd.String())); err != nil {
 			return "", err
 		}
 	}
@@ -156,11 +156,20 @@ func buildCshPrefix(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) 
 	return buildCshPrefixTrusted(wdOpt, env), nil
 }
 
+// safeCshWorkDir 规避经典 4.4BSD csh 内置 cd 不支持 "--" 选项终止符的限制：
+// 对前导 "-" 的相对工作目录补齐 "./" 前缀，防止被误解为选项（绝对路径以 "/" 开头天然安全）。
+func safeCshWorkDir(wdPath string) string {
+	if strings.HasPrefix(wdPath, "-") {
+		return "./" + wdPath
+	}
+	return wdPath
+}
+
 func buildCshPrefixTrusted(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) string {
 	var b strings.Builder
 	if wd, ok := wdOpt.Get(); ok {
-		b.WriteString("cd -- ")
-		b.WriteString(quoteCshTrusted(wd.String()))
+		b.WriteString("cd ")
+		b.WriteString(quoteCshTrusted(safeCshWorkDir(wd.String())))
 		b.WriteString(" || exit $status\n")
 	}
 	for _, kv := range env {

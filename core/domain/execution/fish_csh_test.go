@@ -315,7 +315,7 @@ func assertSingleCshInterpreterRendering(t *testing.T, interp Interpreter, wd pa
 	if err != nil || !strings.HasPrefix(out, prefix) {
 		t.Fatalf("%s command 渲染异常: out=%q err=%v", interp, out, err)
 	}
-	wantInner := "cd -- '/var/tmp/dir'\\''bang\\!' || exit $status\nsetenv K 'val\\!' || exit $status\necho ok!\npwd"
+	wantInner := "cd '/var/tmp/dir'\\''bang\\!' || exit $status\nsetenv K 'val\\!' || exit $status\necho ok!\npwd"
 	assertCshQuotedSafety(t, wantInner, strings.TrimPrefix(out, prefix))
 
 	// 零参数脚本正常支持
@@ -327,7 +327,7 @@ func assertSingleCshInterpreterRendering(t *testing.T, interp Interpreter, wd pa
 		t.Fatalf("%s 零参脚本 RenderCommand 异常: out=%q err=%v", interp, sOut, err)
 	}
 	stdin, ok := pScript0.StdinPayload()
-	wantStdin := "cd -- '/var/tmp/dir'\\''bang\\!' || exit $status\nsetenv A 'b\\!' || exit $status\necho ok"
+	wantStdin := "cd '/var/tmp/dir'\\''bang\\!' || exit $status\nsetenv A 'b\\!' || exit $status\necho ok"
 	if !ok || stdin != wantStdin {
 		t.Fatalf("%s 脚本 StdinPayload 异常:\ngot:  %q\nwant: %q", interp, stdin, wantStdin)
 	}

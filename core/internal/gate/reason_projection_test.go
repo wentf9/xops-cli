@@ -15,6 +15,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate/internal/policyeval"
 	"github.com/wentf9/xops-cli/core/internal/gate/internal/reasonmsg"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -67,10 +68,11 @@ func allGateReasonCases() []reasonProjectionCase {
 		{"privilege escalation requires approval", domi18n.KeyGateReasonPrivEscApproval},
 		{"pre-escalation baseline", domi18n.KeyGateReasonPreEscBaseline},
 		{"audit event is invalid", domi18n.KeyGateReasonInvalidAuditEvent},
+		{policyeval.BlockedCommandDenyReason, domi18n.KeyGateReasonBlockedCommand},
 	}
 }
 
-// TestKeyGateReasonBijectionAndCanonicalVerbatim 锁定全部 41 条 KeyGateReason* 与规范英文原因 100% 逐字同构，
+// TestKeyGateReasonBijectionAndCanonicalVerbatim 锁定全部 42 条 KeyGateReason* 与规范英文原因 100% 逐字同构，
 // 且均可经 reasonmsg 投影为结构化 Message 而不退化为英文字符串兜底。
 func TestKeyGateReasonBijectionAndCanonicalVerbatim(t *testing.T) {
 	cases := allGateReasonCases()
@@ -150,6 +152,7 @@ func TestLiveProducersMatchProjectedReasons(t *testing.T) {
 		{ov.EvaluateNode(security.RiskDangerous, security.RiskSafe, "deny-1").Reason(), domi18n.KeyGateReasonNodeOverrideDeny},
 		{zeroAuditEv.Decision().Reason(), domi18n.KeyGateReasonInvalidAuditEvent},
 		{directOperatorBaseDecision(security.NewDecisionAllow("")).Reason(), domi18n.KeyGateReasonDirectOperatorAllow},
+		{policyeval.BlockedCommandDecisionDeny().Reason(), domi18n.KeyGateReasonBlockedCommand},
 	}
 	for _, tc := range liveCases {
 		assertSingleReasonProjection(t, tc)

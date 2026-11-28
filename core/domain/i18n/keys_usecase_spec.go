@@ -54,29 +54,30 @@ const (
 	KeyUCCredSagaEffectCount   MessageID = "uc.credential.saga_effect_count"           // Saga 副作用数量不匹配
 	KeyUCCredGenItemFailed     MessageID = "uc.credential.gen_item_failed"             // 生成随机凭据条目标识失败
 
-	// 只读诊断 DoctorFinding 共享结构化消息标识（credential/doctor.go 与 inventory/import_doctor.go，22 项）。
-	KeyUCDoctorVaultUnavailable   MessageID = "uc.doctor.vault_unavailable"          // 未配置凭据库跳过探活
-	KeyUCDoctorVaultStatusFailed  MessageID = "uc.doctor.vault_status_failed"        // 查询凭据库状态失败
-	KeyUCDoctorVaultLockedSkip    MessageID = "uc.doctor.vault_locked_skip"          // 凭据库锁定跳过探活
-	KeyUCDoctorVaultUninit        MessageID = "uc.doctor.vault_uninitialized"        // 凭据库未初始化
-	KeyUCDoctorVaultStateInvalid  MessageID = "uc.doctor.vault_state_invalid"        // 凭据库返回无效状态
-	KeyUCDoctorStoreLoadGraph     MessageID = "uc.doctor.store_load_graph_failed"    // 加载资产拓扑图失败
-	KeyUCDoctorUnknownStore       MessageID = "uc.doctor.unknown_secret_store"       // 引用未注册凭据存储
-	KeyUCDoctorSecretNotFound     MessageID = "uc.doctor.secret_not_found"           // 凭据条目不存在
-	KeyUCDoctorVaultLockedProbe   MessageID = "uc.doctor.vault_locked_probe"         // 凭据库锁定无法探活单条凭据
-	KeyUCDoctorSecretProbeFailed  MessageID = "uc.doctor.secret_probe_failed"        // 只读凭据探活失败
-	KeyUCDoctorPendingSecretPin   MessageID = "uc.doctor.pending_secret_pin"         // 待录入租约锚定凭据防回收
-	KeyUCDoctorStoreLoadSnap      MessageID = "uc.doctor.store_load_snapshot_failed" // 加载资产存储快照失败
-	KeyUCDoctorProxyDAGInvalid    MessageID = "uc.doctor.proxy_dag_invalid"          // 跨命名空间 ProxyJump DAG 校验失败
-	KeyUCDoctorUnusedHost         MessageID = "uc.doctor.unused_host"                // 主机资产未被任何节点引用
-	KeyUCDoctorUnusedIdentity     MessageID = "uc.doctor.unused_identity"            // 身份资产未被任何节点引用
-	KeyUCDoctorOpenSSHReadFailed  MessageID = "uc.doctor.openssh_read_failed"        // 读取 OpenSSH 只读配置失败
-	KeyUCDoctorOpenSSHAliasShadow MessageID = "uc.doctor.openssh_alias_shadowed"     // 托管节点遮蔽 OpenSSH 别名
-	KeyUCDoctorOpenSSHJumpInvalid MessageID = "uc.doctor.openssh_jump_invalid"       // OpenSSH 虚拟主机跳板配置无效
-	KeyUCDoctorKeySignerUnavail   MessageID = "uc.doctor.key_signer_unavailable"     // 未配置密钥签名器跳过私钥校验
-	KeyUCDoctorUnknownAuthMethod  MessageID = "uc.doctor.unknown_auth_method"        // 身份认证方式未知或无效
-	KeyUCDoctorPrivKeyInspectFail MessageID = "uc.doctor.private_key_inspect_failed" // 私钥校验失败
-	KeyUCDoctorPrivKeyFPMismatch  MessageID = "uc.doctor.private_key_fp_mismatch"    // 加密私钥指纹与绑定失配
+	// 只读诊断 DoctorFinding 共享结构化消息标识（credential/doctor.go 与 inventory/import_doctor.go，23 项）。
+	KeyUCDoctorVaultUnavailable     MessageID = "uc.doctor.vault_unavailable"          // 未配置凭据库跳过探活
+	KeyUCDoctorVaultStatusFailed    MessageID = "uc.doctor.vault_status_failed"        // 查询凭据库状态失败
+	KeyUCDoctorVaultLockedSkip      MessageID = "uc.doctor.vault_locked_skip"          // 凭据库锁定跳过探活
+	KeyUCDoctorVaultUninit          MessageID = "uc.doctor.vault_uninitialized"        // 凭据库未初始化
+	KeyUCDoctorVaultStateInvalid    MessageID = "uc.doctor.vault_state_invalid"        // 凭据库返回无效状态
+	KeyUCDoctorStoreLoadGraph       MessageID = "uc.doctor.store_load_graph_failed"    // 加载资产拓扑图失败
+	KeyUCDoctorUnknownStore         MessageID = "uc.doctor.unknown_secret_store"       // 引用未注册凭据存储
+	KeyUCDoctorSecretNotFound       MessageID = "uc.doctor.secret_not_found"           // 凭据条目不存在
+	KeyUCDoctorVaultLockedProbe     MessageID = "uc.doctor.vault_locked_probe"         // 凭据库锁定无法探活单条凭据
+	KeyUCDoctorSecretProbeFailed    MessageID = "uc.doctor.secret_probe_failed"        // 只读凭据探活失败
+	KeyUCDoctorPendingSecretPin     MessageID = "uc.doctor.pending_secret_pin"         // 待录入租约锚定凭据防回收
+	KeyUCDoctorStoreLoadSnap        MessageID = "uc.doctor.store_load_snapshot_failed" // 加载资产存储快照失败
+	KeyUCDoctorProxyDAGInvalid      MessageID = "uc.doctor.proxy_dag_invalid"          // 跨命名空间 ProxyJump DAG 校验失败
+	KeyUCDoctorUnusedHost           MessageID = "uc.doctor.unused_host"                // 主机资产未被任何节点引用
+	KeyUCDoctorUnusedIdentity       MessageID = "uc.doctor.unused_identity"            // 身份资产未被任何节点引用
+	KeyUCDoctorOpenSSHReadFailed    MessageID = "uc.doctor.openssh_read_failed"        // 读取 OpenSSH 只读配置失败
+	KeyUCDoctorOpenSSHAliasShadow   MessageID = "uc.doctor.openssh_alias_shadowed"     // 托管节点遮蔽 OpenSSH 别名
+	KeyUCDoctorOpenSSHJumpInvalid   MessageID = "uc.doctor.openssh_jump_invalid"       // OpenSSH 虚拟主机跳板配置无效
+	KeyUCDoctorKeySignerUnavail     MessageID = "uc.doctor.key_signer_unavailable"     // 未配置密钥签名器跳过私钥校验
+	KeyUCDoctorUnknownAuthMethod    MessageID = "uc.doctor.unknown_auth_method"        // 身份认证方式未知或无效
+	KeyUCDoctorPrivKeyInspectFail   MessageID = "uc.doctor.private_key_inspect_failed" // 私钥校验失败
+	KeyUCDoctorPrivKeyFPMismatch    MessageID = "uc.doctor.private_key_fp_mismatch"    // 加密私钥指纹与绑定失配
+	KeyUCDoctorLegacyConfigDetected MessageID = "uc.doctor.legacy_config_detected"     // 检测到旧版配置文件提示执行迁移
 
 	// core/internal/usecase/inventory 哨兵、2 类自定义结构与上下文错误标识（30 哨兵 + 31 上下文）。
 	KeyUCInvNilContext              MessageID = "uc.inventory.nil_context"                      // context 为 nil

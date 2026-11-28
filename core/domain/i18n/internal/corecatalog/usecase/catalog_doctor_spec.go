@@ -47,6 +47,8 @@ func lookupDoctor(id string) string {
 		return "failed to verify private key ({path})"
 	case "uc.doctor.private_key_fp_mismatch":
 		return "encrypted private key fingerprint does not match configured binding"
+	case "uc.doctor.legacy_config_detected":
+		return "legacy configuration file detected; run xops-migrate to migrate to v2"
 	default:
 		return ""
 	}
@@ -76,5 +78,6 @@ func keysDoctor() []string {
 		"uc.doctor.unknown_auth_method",
 		"uc.doctor.private_key_inspect_failed",
 		"uc.doctor.private_key_fp_mismatch",
+		"uc.doctor.legacy_config_detected",
 	}
 }

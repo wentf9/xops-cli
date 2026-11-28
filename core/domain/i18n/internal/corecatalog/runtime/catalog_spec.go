@@ -217,6 +217,8 @@ func lookupPoolGate(id string) string {
 		return "pre-escalation baseline"
 	case "gate.reason.invalid_audit_event":
 		return "audit event is invalid"
+	case "gate.reason.blocked_command":
+		return "command matched blocked pattern"
 	default:
 		return ""
 	}
@@ -331,5 +333,6 @@ func keysPoolGate() []string {
 		"gate.reason.privilege_escalation",
 		"gate.reason.pre_escalation_baseline",
 		"gate.reason.invalid_audit_event",
+		"gate.reason.blocked_command",
 	}
 }

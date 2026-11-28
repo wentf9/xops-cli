@@ -302,6 +302,37 @@ func (p CommandPlan) EnvValue(key string) (string, bool) {
 	return p.env[idx].value, true
 }
 
+// WithOuterDialect 使用指定合法外层启动方言重投影 CommandPlan，完整复用 LaunchProfile 与 CommandPlan 构造不变量校验。
+// 除 Profile.Dialect 外，100% 保留 Interpreter/LoginMode/Kind/Command/Argv/WorkDir/Env/Timeout/MaxOutputBytes/PTY；
+// 无效计划、非法方言或不兼容组合（如非 Unix 方言配 Unix 解释器、csh/tcsh 脚本带 Argv、raw 携带 WorkDir/Env/Argv 等）一律失败关闭。
+func (p CommandPlan) WithOuterDialect(d LaunchDialect) (CommandPlan, error) {
+	if !p.IsValid() {
+		return CommandPlan{}, ErrInvalidCommandPlan
+	}
+	if !d.IsValid() {
+		return CommandPlan{}, domi18n.WrapSentinel(ErrInvalidCommandPlan, ErrInvalidLaunchDialect)
+	}
+	prof, err := NewLaunchProfile(LaunchProfileSpec{
+		Dialect:     algebraic.Some(d),
+		Interpreter: p.profile.Interpreter(),
+		Login:       p.profile.LoginMode(),
+	})
+	if err != nil {
+		return CommandPlan{}, err
+	}
+	return NewCommandPlan(CommandPlanSpec{
+		Kind:           p.kind,
+		Profile:        prof,
+		Command:        p.command,
+		Argv:           p.Argv(),
+		WorkDir:        p.workDir,
+		Env:            p.Env(),
+		Timeout:        p.timeout,
+		MaxOutputBytes: algebraic.Some(p.maxOutputBytes),
+		PTY:            p.pty,
+	})
+}
+
 // RedactedSummary 返回单行脱敏展示摘要（绝不暴露环境变量值与内联凭据）。
 func (p CommandPlan) RedactedSummary() string { return redactCommandSummary(p) }
 

@@ -141,6 +141,7 @@ flowchart LR
    - `VaultStoreDTO` 新增 `unlock: passphrase | key_file`（省略默认 `passphrase`，向后兼容已有 v2 配置）与 `key_file: <path>`（仅 `unlock: key_file` 必填，与 `passphrase` 混配 fail-closed）。
    - `internal/host/vault/offline/format.go`：`meta.json` 新增 `kdf: "hkdf-sha256"` 分支（`salt_b64` 32B 随机盐，`info = "xops.vault.offline.v2.key_file.kek"`，用 32B 原始密钥文件经 `crypto/hkdf.Key(sha256.New, ...)` 派生 32B KEK，以 XChaCha20-Poly1305 解包 DEK；数据条目格式不变）。
    - `offline.Spec` 显式注入 `Clock ports.Clock`（严禁裸 `time.Now`，保证 `unlock_idle_ttl` 确定性可测）、`ReadOnly bool`、`NonInteractive bool`、`KeyFile` 配置；`cmd/xops/vault_wire.go` 将单一 `wiredVault.control` 升级为按 `store` 名路由的多库 `VaultControlPort`。
+   - **多凭据仓 `VaultControlRouter` 聚合与 Doctor 状态暴露**：`core/internal/usecase/inventory`（`ServiceConfig`/`Service` 及 `core/engine/internal/assembly/services.go` 装配）接入 `ports.VaultControlRouter`（同步透传至回退创建的 `credential.Service`）：写路径 `resolveAuthoritativeKnownStores` 聚合 `knownStores`、`vaultControl` 与 `vaultControlRouter`（遍历 `ControlledStores()` 逐仓校验 `ControlFor` 与 `Status(ctx)`，任一失败立即 fail-closed 返回错误，绝不降级回退快照）；`inventory.Doctor` 透传 `VaultControlRouter` 至 `credential.InspectVaultAndSecrets`，并在 `DoctorReport` 新增 `StoreStatuses map[string]ports.VaultStatus`（`json:"store_statuses,omitzero"`）。
    - **MCP 运行期加固**：MCP 模式下强制将全部已装配 Vault Store 包装为运行期 `read_only=true`，并对 `key_file` 离线库默认开启有界 `unlock_idle_ttl`（超时自动 `Lock()` 清零内存 AEAD）；`strict_agent` 下提权操作继续强制 `effRisk >= RiskDangerous` 经 `gate` 审批拦截。
 
 ### 3.2 安全护栏黑名单、`Node.privilege` 与 Playbook 提权/安全重试
@@ -148,15 +149,20 @@ flowchart LR
 1. **`policy.guardrail.blocked_patterns`（UTF-8 Glob + Gate 评估通道）**：
    - **语法与旧版 100% 兼容**：经核验旧版 `feat/openssh-compatibility:core/mcp/guardrail/policy.go:43-94` 与 `glob.go:55-63` 使用 OS 无关 UTF-8 通配符 Glob（如 `"*.sh"`、`"curl*"`）。v2 严格复用既有 `core/domain/security/glob.go:44-57` 的 `ValidateGlob` / `MatchGlob`（**绝不使用 Go RE2**，避免 `"*.sh"` 编译报错及 `"curl*"` 退化匹配 `"cur"` 造成高危漏拦）。
    - **顺带修复配置校验不一致**：将 `internal/host/store/yamlcodec/config_codec.go:333` 中误放行的 `"critical"` 对齐为 `core/domain/security/risk.go:26` 的精确三态 `safe | moderate | dangerous`。
-   - **评估期明文通道（零审计泄漏）**：在 `core/internal/gate/request.go:95-108` 的 `GateRequestSpec` 新增可选 `CommandTexts []string`（仅在 `gate` 内存评估期匹配，**严禁写入 `security.OperationBinding`、`audit.jsonl`、事件流或摘要**），覆盖 `session.Exec` / `ExecPrivileged`（命令文本与 `Argv` 规范串）、`automation.BatchExec`、`automation.RunPlaybook`（`StepShell`、`StepScript` 脚本文本、`StepEnsure`）及 MCP 受控执行入口。
-   - **策略摘要绑定与 Profile 语义**：规范排序去重后的 `blocked_patterns` 必须写入 `core/internal/gate/policy.go:159` 的 `computePolicyDigest`（防止策略收紧后旧 `ApprovalEnvelope` 跨策略重放）；命中黑名单在**全部 `PolicyProfile`（含 `direct_operator`）**均返回不可审批的 `DecisionDeny`；诚实声明边界：交互式直连 PTY 原始按键流不经 Glob 文本拦截。
-2. **`Node.privilege` 持久化提权策略与 4 KiB 流式安全窗口**：
+   - **评估期明文通道（零审计泄漏）与单源 `CommandTexts` 提取代数**：在 `core/internal/gate/request.go:95-108` 的 `GateRequestSpec` 新增可选 `CommandTexts []string`（仅在 `gate` 内存评估期匹配，**严禁写入 `security.OperationBinding`、`audit.jsonl`、事件流或摘要**）。新增无状态纯函数内部叶包 `core/internal/usecase/internal/cmdtexts`（仅依赖 `"strings"`、`core/domain/execution`、`core/domain/playbook`，零反向依赖），作为 `session`、`automation` 与 `observability` 的唯一单源命令文本提取实现：
+     - `AppendRawCommandText`：先保留原文，含 `\r`/`\n` 时将 `\r\n`/`\r` 归一为 `\n` 拆行并 `TrimSpace` 非空行去重保序；
+     - `AppendArgvTexts`：对非空 `Argv` 同时提取 `strings.Join(argv, " ")` 与每个独立参数（含单参内嵌多行展开），彻底封死多参/多行拆分绕过；
+     - `FromCommandPlan` / `FromRawScript` / `FromPlaybook`（穷尽 `playbook.StepAction` 含 fail-closed `default`，`*playbook.StepScript` 完整提取 `Source().String()`、`Source().Base()`、已冻结脚本正文与 `Args()`，`*playbook.StepEnsure` 递归提取 `Check()` 与 `Action()`），统一覆盖 `session.Exec` / `ExecPrivileged`、`automation.BatchExec` / `RunPlaybook`、`observability` 及 MCP 受控执行入口。
+   - **策略摘要绑定、双轨本地化与 Profile 语义**：规范排序去重后的 `blocked_patterns` 必须写入 `core/internal/gate/policy.go:159` 的 `computePolicyDigest`（防止策略收紧后旧 `ApprovalEnvelope` 跨策略重放）；命中黑名单在**全部 `PolicyProfile`（含 `direct_operator`）**均返回不可审批的 `DecisionDeny`（规范英文原因 `BlockedCommandDenyReason = "command matched blocked pattern"` 经 `core/internal/gate/internal/reasonmsg` 精确投影至 `domi18n.KeyGateReasonBlockedCommand`）；诚实声明边界：交互式直连 PTY 原始按键流不经 Glob 文本拦截。
+2. **`Node.privilege` 持久化提权策略、4 KiB 流式安全窗口、`readyToken` 因果支配与 `auto` 方言传播**：
    - 在 `core/domain/inventory` 新增不可变值对象 `PrivilegePolicy`（`method: none | sudo | su | doas | auto`、`non_interactive: bool`、可选 `prompt_pattern: string`）：
      - 构造期强约束：仅 `su` / `doas` 允许配置非空 RE2 `prompt_pattern`；当 `method` 为 `sudo`（v2 已用随机 `-p <token>` 封套）或 `none` 时配置非空 `prompt_pattern` 直接 fail-closed 报错。
-     - 保持 `core/ports/session.go:84-91` 的 `ports.PrivilegeMethod` 三态封闭集（`sudo | su | doas`）不变；`method: auto` 在 `core/internal/usecase/session` 探测求解为具体三态后再构造 `ports.PrivilegeRequest` 调用 `Escalator`。
-   - `ports.PrivilegeRequest` 增补可选 `PromptPattern` 字段（同步更新 `core/ports/tck` 与 `core/internal/sim`）；`core/internal/sshnet/priv/prompt_match.go` 对自定义 RE2 `prompt_pattern` 施加认证头**有界匹配窗口（4 KiB）**，防止超长远端输出触发伪造匹配或内存膨胀。
-3. **Playbook 提权、确定性安全重试与 YAML `settings`**：
+     - 保持 `core/ports/session.go:84-91` 的 `ports.PrivilegeMethod` 三态封闭集（`sudo | su | doas`）不变；`method: auto` 在 `core/internal/usecase/session` 与 `automation` 经跨 POSIX/`fish`/`csh` 统一探针（带 `XOPS_PRIV=` 帧前缀防 MOTD 污染）探测求解为具体三态后再构造 `ports.PrivilegeRequest` 调用 `Escalator`。
+   - **外层方言探测与 `CommandPlan.WithOuterDialect` 重投影**：`session` 与 `automation`（新增可选 `ShellProbe ports.ShellProbePort`，由 `core/engine/internal/assembly/services.go` 同步注入常规与 MCP 自动化服务）在目标 `CommandPlan` 外层方言为 `DialectUnknown` 时探测并按节点缓存源跳登录壳方言（Windows 方言 fail-closed 返回 `ports.ErrUnsupported`），通过 `CommandPlan.WithOuterDialect` 重投影后再构造 `ports.PrivilegeRequest`。
+   - **`framing.go` `readyToken` 无条件因果支配与 4 KiB 安全窗口**：`ports.PrivilegeRequest` 增补可选 `PromptPattern` 字段（同步更新 `core/ports/tck` 与 `core/internal/sim`）；`core/internal/sshnet/priv/prompt_match.go` 对自定义 RE2 `prompt_pattern` 施加认证头**有界匹配窗口（4 KiB）**，防止超长远端输出触发伪造匹配或内存膨胀；`core/internal/sshnet/priv/framing.go` 的 `scanControlPending` 确立 **`readyToken` 无条件因果支配律**——128-bit 随机 `readyToken` 仅在认证通过且内层 `/bin/sh` 启动后产出，只要缓冲区命中 `readyToken` 即优先于 `PromptPattern` 无条件切入直通态并刷出后续载荷，彻底阻断前置 MOTD/PAM 横幅诱发口令误注入或握手死锁。
+3. **Playbook 提权、全维度审批绑定、确定性安全重试与 YAML `settings`**：
    - `core/domain/playbook` 在 `Playbook` 顶层新增可选 `settings: { concurrency, timeout, execution, privilege }`，在 `StepShell`/`StepScript` 新增步骤级可选 `privilege`（继承并可覆盖 `settings.privilege` 与 `Node.privilege`；`StepCopy`/`StepTemplate` 走纯 SFTP，明确拒绝 `privilege`）。
+   - **`buildPlaybookBinding` 全维度提权审批绑定**：`core/internal/usecase/automation` 将 `privilege_target_user`、`privilege_password_ref`（仅脱敏引用标识，零明文）、`prompt_privilege_password` 与按 `NodeID` 字典序规范哈希的 `node_privilege_digest`（覆盖各目标节点生效提权策略及口令引用）完整绑定至 `OperationBinding.Parameters`（Round-1/Round-2 100% 同源），杜绝两步审批期间篡改提权目标用户、口令引用或节点提权配置。
    - 普通步骤（`StepShell`/`StepScript`/`StepCopy`/`StepTemplate`）新增可选 `retries: uint8` 与 `retry_delay: algebraic.Duration`：
      - **数学强制不变量**：仅对明确失败结果（`!OutcomeUnknown`）触发退避重试；**`OutcomeUnknown` 永不自动重试**；
      - **`StepEnsure` 幂等边界**：`EnsureFSM` 中一旦收敛 `action` 已触发执行，严禁整步盲目重跑；
@@ -167,7 +173,7 @@ flowchart LR
 1. **`AuthPassword` 可选引用（惰性 `PasswordCallback`）与规范哈希防碰撞**：
    - `core/domain/inventory/auth.go`：`AuthPassword.passwordRef` 升级为 `algebraic.Option[secret.Ref]`（零值 `AuthPassword{}` 仍 `valid=false` 失败关闭）；新增 `NewAuthPasswordPrompt()` 构造无引用交互密码变体。
    - **规范摘要防碰撞**：`writeAuthMethodNode`（`core/domain/inventory/auth.go:264-265`）为 `*AuthPassword` 写入 1 字节存在标志位（`0`/`1`），再按需写 `passwordRef.String()`，彻底消除 `None` 与空/其他变体碰撞风险。
-   - **惰性交互拨号**：更新 `core/internal/sshnet/dial/auth.go`（`findLoginPasswordRef` 与 `buildPasswordAuth`）：当 `passwordRef` 为 `None` 时构造惰性 `ssh.PasswordCallback`（经 `M0-T2` 窄消费钩子过 `secrettaint`），在 `AuthComposite` 中仅当高优先级公钥/Agent 认证均失败且存在交互终端时才弹出输入（并遵从 `vault.remember_prompted`）；在 MCP / `BatchMode` / 无 `InteractionPort` 环境下，复合认证中按 `ErrSignerUnavailable` 跳过，单独使用时直接 fail-closed 返回认证失败。
+   - **惰性交互拨号与默认 4 项组合认证编译**：更新 `core/internal/sshnet/dial/auth.go`（`findLoginPasswordRef` 与 `buildPasswordAuth`）：当 `passwordRef` 为 `None` 时构造惰性 `ssh.PasswordCallback`（经 `M0-T2` 窄消费钩子过 `secrettaint`），在 `AuthComposite` 中仅当高优先级公钥/Agent 认证均失败且存在交互终端时才弹出输入（并遵从 `vault.remember_prompted`）；在 MCP / `BatchMode` / 无 `InteractionPort` 环境下，复合认证中按 `ErrSignerUnavailable` 跳过，单独使用时直接 fail-closed 返回认证失败。`core/internal/usecase/inventory/auth_compile.go`（`compileHopAuth`）在 `!BatchMode && PasswordAuthentication` 下恒将惰性 `AuthPassword(None)` 编入 `assembleOrderedAuth` 尾部（位于公钥/Agent 与 `KeyboardInteractive` 之后，形成默认 4 项 `AuthComposite`），确保公钥/Agent 先行成功时零弹窗、失败时可无缝回退交互口令。
    - **坚守 `INV-F1`**：继续强制 `AuthPrivateKey` 的 `passphrase_ref` 与 `key_fingerprint` 成对校验，绝不放宽。
 2. **`Host.aliases` 多别名与预发版 `HostDTO` 变更**：
    - `core/domain/inventory/entities.go` 将 `Host.alias algebraic.Option[Alias]` 升级为规范有序去重切片 `Host.aliases []Alias`（校验规则与 `Node.aliases` 完全对齐）。
@@ -182,12 +188,15 @@ flowchart LR
 1. **`core/domain/execution` 方言与解释器补齐**：
    - `LaunchDialect` 增补 `DialectFish`（`"fish"`）、`DialectCsh`（`"csh"`）；`Interpreter` 增补 `InterpreterFish`（`"fish"`）、`InterpreterCsh`（`"csh"`）、`InterpreterTcsh`（`"tcsh"`）。
    - **严守 `INV-E4`**：`LaunchProfile.IsPOSIXBourne()` 严格维持仅 `DialectPOSIX`（`server` 或 `sh|bash|zsh`）返回 `true`，`fish`/`csh`/`tcsh` 恒返回 `false`。
-   - **锁定 `csh`/`tcsh` 脚本参数边界**：鉴于 `csh -s` 不支持 POSIX `--` 位置参数注入，在 `core/domain/execution/plan.go:142` 锁定确定性契约——`InterpreterCsh`/`InterpreterTcsh` 在 `PlanKindScript` 携带非空 `Argv` 时 fail-closed 返回 `ErrUnsupportedExecutionCombination`（零参数脚本正常支持），并配属性测试与 Fuzz 覆盖。
-2. **`sshnet/probe` 与 `sshnet/priv` 语法闭环**：
+   - **锁定 `csh`/`tcsh` 脚本参数边界与经典 BSD `csh` `cd` 兼容**：鉴于 `csh -s` 不支持 POSIX `--` 位置参数注入，在 `core/domain/execution/plan.go:142` 锁定确定性契约——`InterpreterCsh`/`InterpreterTcsh` 在 `PlanKindScript` 携带非空 `Argv` 时 fail-closed 返回 `ErrUnsupportedExecutionCombination`（零参数脚本正常支持），并配属性测试与 Fuzz 覆盖；经典 4.4BSD `csh` 内置 `cd` 不支持 `--`，`core/domain/execution/render_shells.go`（`buildCshPrefix`/`buildCshPrefixTrusted`）移除 `cd --`，对前导 `-` 的相对路径补齐 `./` 前缀后输出 `cd <quoted> || exit $status\n`（保留 `fish` 的 `cd --` 不变）。
+   - **无损外层方言重投影 `CommandPlan.WithOuterDialect`**：在 `core/domain/execution/plan.go` 新增 `(p CommandPlan) WithOuterDialect(d LaunchDialect) (CommandPlan, error)`，校验 `p.IsValid()` 与 `d.IsValid()`，仅替换 `LaunchProfile.Dialect` 并完整复跑 `NewLaunchProfile` + `NewCommandPlan` 不变量校验（确保 `csh`/`tcsh` 脚本禁 `Argv` 与不兼容组合持续 fail-closed），100% 保留其余执行字段。
+2. **`sshnet/probe` 与 `sshnet/priv` 语法闭环（含 `su -c` 跨未知目标登录壳无注入协议）**：
    - `core/internal/sshnet/probe/dialect.go` 增补 `stage1ProbeFish` 与 `stage1ProbeCsh`（避免 POSIX `if :; then ... $() ... 2>/dev/null; fi` 在 `fish`/`csh` 默认登录壳上 100% 语法崩溃），并补齐 Stage-2 解释器枚举与推荐策略。
    - `core/internal/sshnet/priv/command.go:37-135` 解除仅允许 `DialectPOSIX` 的硬限制：外层环境变量前缀统一改为 `/usr/bin/env LC_ALL=C ...` 并按外层 `LaunchDialect` 转义（解决 `csh`/`tcsh` 下 `LC_ALL=C: Command not found` 与单引号换行非法问题），内层 `/bin/sh -c` 继续维持 `QuotePOSIX`。
-3. **顶层全局 `execution:` 与 6 级继承链**：
+   - **`su <user> -c <inner>` 跨未知目标登录壳无注入协议**：鉴于 macOS/FreeBSD `su` 无 `-s` 且 `<user>` 前 `-c` 具 login class 歧义、且不可抢占 `stdin`，`formatSuWrapper` 统一以 `/usr/bin/env LC_ALL=C su <outerQuote(user)> -c <outerQuote(inner)>` 发射；`inner` 对目标脚本正文采用**纯十六进制 `[0-9a-f]`（单块 `<= 512` 字符避开 4.4BSD `csh` 1024 字节词长上限）+ 零反斜杠/零单引号/零 `!`/零换行 `LC_ALL=C awk` 引导器**（内层重设 `LC_ALL=C` 免疫 `pam_env` 恢复 UTF-8，尾哨兵 `.` 配 `${x%.}` 无损保活尾换行与退出码，零外部非 POSIX 扩展且不触碰 `stdin`），对 `sh`/`bash`/`zsh`/`fish`/`csh` 及启用 `set backslash_quote` 的 `tcsh` 100% 免疫引号/反斜杠/历史展开/换行注入。
+3. **顶层全局 `execution:`、6 级继承链与 `ResolvedTarget.NodeExecution()` 严格分离**：
    - `ConfigDocument` 顶层新增可选 `Execution *LaunchProfileDTO`，形成严格确定性合并律：`CLI > Playbook step > Playbook settings > Node > Global > server`。
+   - `core/internal/usecase/inventory` 的 `ResolvedTarget` 严格分离纯节点级 `NodeExecution()`（AdHoc/OpenSSHVirtual 为 `None`）与已折叠全局默认的 `EffectiveDefaultProfile()`（保留 `DefaultProfile()` 兼容）；`core/engine`（`ssh.go`/`session_transfer.go`/`engineutil`）与 `mcpruntime/tools/tool_exec.go` 注入 6 级继承链 `Node` 槽位时一律读取 `resolved.NodeExecution()`，彻底杜绝未显式配置节点的 `Global` 层反向覆盖 `Playbook settings`。
 
 ### 3.5 OpenSSH 选项补齐（27 项，总计 52/57）与摘要/门控防线
 
@@ -203,6 +212,23 @@ flowchart LR
 
 > **连接池与审批摘要铁律**：上述 10 项传输/信任/认证选项必须全部纳入 `core/domain/plan/hop.go:TransportPolicySpec` 及 `WriteCanonical`（同步过 `digestcover`），确保任意一项变化即产出不同 `PlanDigest`，杜绝连接池串租与 `ApprovalEnvelope.Digest()` 碰撞。
 
+#### 3.5.1 StreamLocal、`osfs.SocketPeerPolicy` 零值最严裁决与 `ports.ForwardBindOptions` 端到端契约
+
+1. **`osfs.SocketPeerPolicy` 零值最严裁决与跨平台零暴露建槽**：
+   - 在 `core/osfs` 引入不透明枚举 `SocketPeerPolicy`（`//xops:opaque` + `//xops:failclosed`），保持 `core/v1.1.1` 冻结签名 `WithSocketSlot(ctx, path ControlSocketPath, opts SocketSlotOptions, fn)` 兼容并在 `SocketSlotOptions{ReplaceStale, FilePerm, PeerPolicy}` 中新增 `PeerPolicy` 字段（零值归一 `0o600 + SocketPeerOwnerOnly`，配 `DefaultSocketSlotOptions()` / `EffectiveFilePerm()` / `EffectivePeerPolicy()`）：
+     - `SocketPeerPolicyUnset = 0`（零值最严默认）强制归一为 `SocketPeerOwnerOnly = 1`：Unix 强制 `SO_PEERCRED`/`LOCAL_PEERCRED` 同 UID、Windows 强制同 SID；`WithSocketSlot` 入口严格 fail-closed 校验——未知 `PeerPolicy`、`FilePerm & ^0o777 != 0` 以及 `EffectivePeerPolicy == SocketPeerOwnerOnly && EffectiveFilePerm & 0o077 != 0` 立即拒绝返回 `ErrInsecurePermissions`（包装 `ports.ErrInvalidArgument`）；
+     - `SocketPeerFilesystemPerm = 2`（显式放权）：仅在 Unix StreamLocal `-L` 显式配置非属主掩码（`filePerm & 0o077 != 0`）时启用，委托内核 VFS 文件权限裁决；`ControlMaster`（`core/internal/sshnet/mux`）与 `(*SocketSlot).AcceptVerified()` 永久锁死同 UID/SID（`INV-A3` 不可绕过）。
+   - **Unix 零暴露窗口建槽（0 `syscall.Umask`）**：在目录排他锁内于目标同目录创建 `0o700` 暂存子目录 + `net.ListenConfig.Control` 预绑定 `fchmod` + `os.Chmod` 精确赋权 + 原子 `os.Link` 发布至目标路径并清理暂存目录（`borrowedUnixListener.Addr()` 恒返回目标路径）；当暂存路径超 `sun_path` 上限时，仅当父目录归属 `euid` 且 `perm & 0o077 == 0`（或 Linux 预绑定 `fchmod` 已生效）允许直绑，共享可遍历目录无法建暂存子目录且无预 `fchmod` 时严格 fail-closed 返回 `ErrControlPathTooLong`。
+   - **Windows 与跨平台（`fs_other.go`）诚实边界**：Windows 遇 `SocketPeerFilesystemPerm` 或 `filePerm & 0o077 != 0` 严禁静默忽略，立即 fail-closed 返回包装 `ports.ErrUnsupported` 的结构化错误（默认 `0177` 维持 Owner-Only DACL + SID 校验）；同步更新 `core/osfs/fs_other.go` 3 参 `listenSocketLockedOS` 签名并将 `SetUnlinkOnClose(false)` 隔离至平台 helper `disableUnixListenerAutoUnlinkOS`，保障全平台编译。
+   - **单连接 `osfs.ErrUnauthorizedPeer` 隔离（防 1 包本地 DoS）**：`core/internal/sshnet/forward`（`acceptIntoNursery`）与 `core/internal/sshnet/mux`（`acceptLoop`）捕获 `osfs.ErrUnauthorizedPeer`（底层已关闭越权连接）时仅丢弃该单连接并 `continue`（若 `ctx.Err() != nil` 则退出），杜绝单次越权探测击穿监听器。
+2. **`ports.ForwardBindOptions`、两步审批防篡改、`ActivateSSHPolicyForwards` 与 `-R` 独立投影**：
+   - 在 `core/ports/session.go` 定义不可变 `ForwardBindOptions` / `ForwardBindOptionsSpec`（`//xops:opaque` + `//xops:failclosed`，校验 `GatewayPorts` 合法性并拒 `0777 -> 0000` 全零权限掩码），将 `ports.ForwarderPort.StartForward` 统一升级为接收 `opts ForwardBindOptions` 的单一入口（同步覆盖 `session`/`engine`/`forward`/`sim`/`tck`）。
+   - **两步审批参数绑定与风险提升**：`sessplan.BuildForwardBindingParams` 强制写入 `gateway_ports`、`stream_local_bind_unlink` 与 `stream_local_bind_mask` 锁定 Round-1/Round-2 摘要防篡改；`DefaultForwardRisk` 对非回环本地绑定或非属主 Unix 掩码单调提升默认风险至 `security.RiskDangerous`。
+   - **`ActivateSSHPolicyForwards` 精确语义**：从 `req.Policy` 构造 `ForwardBindOptions` 透传并返回结构化 `SSHForwardsActivationResult`（含已启动与失败列表）；`ExitOnForwardFailure == true` 时任一失败立即 LIFO 回滚报错；`ExitOnForwardFailure == false` 仅跳过单条运行期绑定/监听/不支持失败并记入结果，**绝不吞掉**取消、非法请求、门控（`Halted`/`AuthorizationDenied`/`ApprovalRequired`/`ApprovalRejected`/`ScopeEscalated`）或审计错误（均立即 LIFO 回滚并返回错误）。
+   - **`-R`（`ForwardRemote`）独立投影与 `SSHPolicyPlan.EscapeChar()`**：拆分本地（`-L`/`-D`）与远端（`-R`）端点投影，`-R` 绝不受本地客户端 `GatewayPorts` 影响且将通配绑定规范化为 `":port"`（同步在 `forward` 校验层将直调 `"*:port"` 规范化为 `":port"`）；在 `sessplan`/`session`/`engine` 的 `SSHPolicyPlan` 暴露只读 `EscapeChar() option.EscapeCharSpec`。
+3. **`SSHFPLookup` 单次查询去重与按同算法防降级**：
+   - `core/internal/sshnet/dial/hostkey_cb.go` 仅在 `hostTrust` 未实现 `policyHostTrustVerifier` 时回退执行 SSHFP 查询，彻底消除与 `KnownHostsDB.VerifyHostKeyWithPolicy` 的重复 DNS 查询；SSHFP 记录评估收敛为单源算法并将 SHA-256 优先防降级粒度严格限定为**同公钥算法 `algoNum`**（同算法存在已认证 SHA-256 时拒 SHA-1 降级，不误杀跨算法记录；存在任意已认证 SSHFP 但不匹配时仍返回 `Mismatch`）。
+
 ### 3.6 持久化 `mcp:` 配置段与零白名单 HTTP Bearer Token 鉴权
 
 1. **`ConfigDocument.MCP` DTO**：覆盖 `core/engine/facade_spec.go:577-585` 的 `engine.MCPConfig` 全部字段（`transport`、`listen`、`public_url`、`transfer_root`、`artifact_root`、`allow_non_loopback`、`allowed_origins`、`allowed_hosts`、`header_timeout`、`shutdown_timeout`、`max_sessions`、`max_tracked_handles`、`max_message_bytes`、`http_chunk_size`、`prune_superseded_journals`、`fail_on_corrupt_journal`）与 `auth` 子段，全部时长使用 `*algebraic.Duration`，优先级严格遵循 `CLI flags > config.yaml mcp > 默认值`。
@@ -211,6 +237,8 @@ flowchart LR
      - `token_ref: { store, item }`（推荐）：`cmd/xops` 装配 `mcpruntime` 的 `TokenVerifier` 回调，每次请求通过 `vault.WithSecret(ctx, ref, ...)` + `SecretBox.Equal`（`core/domain/secret/box.go:91`，非 `//xops:secretuse`，无需明文白名单）执行常量时间比对；
      - `token_file: <path>`（经 `osfs.ReadVerifiedPrivateFile` 句柄校验读入并校验不在 `TransferRoot`/`ArtifactRoot` 内）与 `token_env: <VAR>`（经 `ports.EnvPort` 读入）：在 `core/domain/secret` 新增并发安全、零明文驻留的值对象 **`secret.Verifier`**——启动装配期由 `cmd/xops` 从 `ports.Entropy` 生成 32B 每进程随机密钥，在 `secret.WithBytes` 内计算 `HMAC-SHA256(key, token)` 标签并立即 `clear()` 明文；每次请求计算 `HMAC-SHA256(key, reqToken)` 并以 `subtle.ConstantTimeCompare` 比对（零常驻明文、无长度侧信道、不触发 `secretbox/typeban.go`、零新增明文白名单包）。
    - **端点范围、非回环硬约束与防 SSE 饥饿**：`/mcp` 与 `/transfers/*` 强制鉴权；`/healthz` 保持最小无敏感状态探针；监听地址为非 loopback（非 `127.0.0.1` / `::1` / `localhost`）且未配置有效 Bearer Token 时，**启动期直接 fail-closed 拒绝监听**；继承旧版 HTTP 鉴权并发槽机制防止 SSE 长连接占满造成鉴权饥饿。
+3. **MCP `tool_exec` 显式目标节点提权与执行配置透传**：
+   - `core/internal/mcpruntime/tools/tool_exec.go` 在解析托管与 OpenSSH 衍生目标节点构造 `TargetNodeSpec` 时，完整透传 `Privilege: resolved.Privilege()`、`PrivilegePasswordRef: resolved.PrivilegePasswordRef()` 与 `DefaultProfile: resolved.NodeExecution()`，确保受管节点的持久化提权配置在 MCP `strict_agent` 下准确进入 `RiskDangerous` 门控审批与 6 级执行继承链，与 CLI/Engine 边界完全一致。
 
 ### 3.7 全量满载包与临界单文件预拆解方案（`M0-T1`）
 
@@ -226,7 +254,7 @@ flowchart LR
 | :--- | :---: | :---: | :--- | :---: |
 | `core/osfs` | **2,999** | 3,000 | 下沉平台无关辅助校验与字节编码至零特权纯辅助叶包 `core/osfs/internal/osfsutil`（归 `LayerCoreOSFSInternal`），裸 OS/ACL 原语与 `//nolint:` 特权严格留在精确 `core/osfs` 主包 | ≤ 2,500 |
 | `core/engine` | **2,986** | 3,000 | 拆出双子包正交分层：`core/engine/internal/assembly` 专责 `Engine.New` 构造期有状态端口/服务装配（0 `gate.WithAuthorized`），`core/engine/internal/engineutil` 保持 100% 无状态纯配置归一化/错误映射辅助；运行期能力门控编排（含 `ProbePendingEnrollment` 的 `gate.WithAuthorized` + `pool.WithLease`）留归 `core/engine` | ≤ 2,450 |
-| `core/ports` | **2,973** | 3,000 | 拆出纯编解码辅助表、单源枚举常量与边界校验至 `core/ports/internal/portscheck`（不移动导出接口与 `//xops:canonicalhash` 类型）；同步拆分 `core/ports/tck/system.go`（**500/500**）为 `system.go` + `system_interactive.go`（承载 `TerminalFixture`/`InteractionFixture`） | ≤ 2,450 |
+| `core/ports` | **2,973** | 3,000 | 拆出纯编解码辅助表、单源枚举常量与边界校验至 `core/ports/internal/portscheck`（不移动导出接口与 `//xops:canonicalhash` 类型）；同步拆分 `core/ports/tck/system.go`（**500/500**）为 `system.go` + `system_interactive.go`，并将 `core/ports/tck` 无状态夹具/断言（`DeterministicEntropy`、`Must*`、`Require*`）下沉至无环内部子包 `core/ports/tck/internal/tckutil`（归属 `LayerCorePortsTCK`，`tck/doc.go` 保留一行式薄转发，压降 `core/ports/tck` 主包至 ≤ 2,500 LOC） | ≤ 2,450 |
 | `core/internal/usecase/session` | **2,971** | 3,000 | 拆出提权策略求解、选项激活与转发拼装纯函数至 `core/internal/usecase/session/internal/sessplan`（单源派生 `RequestTTYMode`） | ≤ 2,350 |
 | `core/internal/gate` | **2,958** | 3,000 | 扩展既有 `core/internal/gate/internal/`（与 `reasonmsg` 并列新增无锁纯函数包 `policyeval`，承接单源策略枚举、无状态策略摘要、黑名单 Glob 匹配与审批挑战绑定一致性校验；带锁 `OutcomeRecorder` 留归 `core/internal/gate`） | ≤ 2,450 |
 | `core/domain/option` | **2,945** | 3,000 | 拆出 OpenSSH 选项表元数据、词法分词、转发/环境解析叶包至 `core/domain/option/internal/optparse`（`archbound` 已放行 `core/domain/option/**` 含 `crypto/sha1`），`ProxyRoute` `sealed*()` 变体与 `OptionLayer` 留主包 | ≤ 2,200 |
@@ -248,7 +276,7 @@ flowchart LR
    - 鉴于 `YAMLInventoryStore.LoadDocument`（`inventory_store.go:85-88,136-147`）在文件缺失时捕获 `ports.ErrNotFound` 并返回空文档与 `nil` 错误，且 `internal/entry/cli/cmdops/doctor.go` 属 `LayerEntry`（被 `archbound/rules.go:298-301` 禁止导入 `core/osfs`/`core/ports`），采用以下合规装配链路：
      - `YAMLInventoryStore` 显式提供 `StatConfig(ctx)` 返回 `config.yaml` 是否存在；
      - 组合根 `cmd/xops` 在 `config.yaml` 缺失时（及 `xops doctor` 装配期），经 `ScopedRootFS` 仅对 `XOPS_HOME`（`stateDir`）及旧环境变量 `XOPS_CONFIG_DIR`（若设置且可读）下的 **`xops_config.yaml` 执行文件名级只读 `Stat`**（绝不 `Open`、绝不读取字节、绝不解析 YAML）；
-     - 将布尔探测结果（及检测到的旧文件路径字符串）作为纯数据诊断上下文注入 `engine.InventoryDoctor` 与 CLI 提示钩子，由 `internal/i18n` 渲染双语迁移指引（提示运行 `xops-migrate plan` / `apply`），保持既有 JSON 错误码与退出码契约完全不变。
+     - 将布尔探测结果（及检测到的旧文件路径字符串）作为纯数据诊断上下文注入 `engine.InventoryDoctor` 与 CLI 提示钩子（`inventory.Doctor` 产出 `legacy_config_detected` 诊断项时同步填充结构化双轨 `Localized` 消息 `domi18n.KeyUCDoctorLegacyConfigDetected`），由 `internal/i18n` 渲染双语迁移指引（提示运行 `xops-migrate plan` / `apply`），保持既有 JSON 错误码与退出码契约完全不变。
 
 ---
 
@@ -305,7 +333,9 @@ flowchart LR
 
 ## 6. 双语国际化（i18n）与零返工锁版边界
 
-1. **`CoreKeys` 冻结纪律**：`M1` 在 `core/domain/i18n` 新增的全部 `CoreKeys` 与 `internal/i18n/locales/{en,zh}/*.yaml` 必须在 `Gate GM2` 锁定 `core/v1.2.0` Tag 前一次性冻结并保持 100% 双射。
+1. **`CoreKeys` 与 `core/v1.2.0` 接口冻结纪律**：
+   - `M1` 在 `core/domain/i18n` 新增的全部 `CoreKeys` 含 `KeyGateReasonBlockedCommand`（`gate.reason.blocked_command`，规范英文 `"command matched blocked pattern"`）与 `KeyUCDoctorLegacyConfigDetected`（`uc.doctor.legacy_config_detected`，规范英文 `"legacy configuration file detected; run xops-migrate to migrate to v2"`），须于 **Phase M2-T3** 同步写入 `internal/i18n/locales/{en,zh}/{runtime,usecase}.yaml`，并在 `Gate GM2` 锁定 `core/v1.2.0` Tag 前一次性冻结并保持 100% 双射。
+   - **随 `core/v1.2.0` 冻结的核心接口与包结构**：`osfs.SocketPeerPolicy` / `osfs.SocketSlotOptions{ReplaceStale, FilePerm, PeerPolicy}`（兼容既有 `osfs.WithSocketSlot(ctx, path ControlSocketPath, opts SocketSlotOptions, fn)`）、`ports.ForwardBindOptions` / `ports.ForwarderPort.StartForward(..., opts)`、`execution.CommandPlan.WithOuterDialect`、`inventory.ResolvedTarget.NodeExecution` / `EffectiveDefaultProfile`、`engine.SSHPolicyPlan.EscapeChar` / `engine.SSHForwardsActivationResult`、`inventory.DoctorReport.StoreStatuses`、`core/internal/usecase/internal/cmdtexts` 单源命令提取叶包与 `core/ports/tck/internal/tckutil` 体量下沉结构。
 2. **迁移工具零新增 `CoreKeys`**：`M3`（`internal/migrate/**` 与 `cmd/xops-migrate`）100% 复用根模块 `internal/i18n`，在 `internal/i18n/internal/rootcatalog` 新增 `migrate.*` 域及配套双语 YAML 镜像，**绝不触碰 `core/domain/i18n`**，彻底避免锁 `core/v1.2.0` 后为迁移文案重发 `core/v1.2.1`。
 3. **全仓 `i18nguard` 零违例**：`internal/migrate/**` 与 `cmd/xops-migrate` 严格遵守规则 1–5（零硬编码汉字/全角标点、零裸 `errors.New`/`fmt.Errorf`、`enLoc.RenderError(err) == err.Error()`）。
 

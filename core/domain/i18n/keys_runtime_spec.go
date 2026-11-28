@@ -29,7 +29,7 @@ const (
 	KeyPoolHandleLimitExceeded  MessageID = "pool.handle_limit_exceeded"      // 托管句柄数量达上限
 	KeyPoolFastPathMiss         MessageID = "pool.fast_path_miss"             // 整链快路径未命中
 
-	// core/internal/gate 哨兵、3 类自定义结构、上下文错误与规范原因封闭集（29 哨兵 + 12 上下文 + 41 规范原因）。
+	// core/internal/gate 哨兵、3 类自定义结构、上下文错误与规范原因封闭集（29 哨兵 + 12 上下文 + 42 规范原因）。
 	KeyGateNilContext                 MessageID = "gate.nil_context"                       // context 为 nil
 	KeyGateNilAuthorizer              MessageID = "gate.nil_authorizer"                    // Authorizer 为 nil
 	KeyGateNilCallback                MessageID = "gate.nil_callback"                      // 授权回调为 nil
@@ -112,6 +112,7 @@ const (
 	KeyGateReasonPrivEscApproval      MessageID = "gate.reason.privilege_escalation"       // 规范原因：特权升级需要人工审批
 	KeyGateReasonPreEscBaseline       MessageID = "gate.reason.pre_escalation_baseline"    // 规范原因：提权前安全基线
 	KeyGateReasonInvalidAuditEvent    MessageID = "gate.reason.invalid_audit_event"        // 规范原因：审计事件无效
+	KeyGateReasonBlockedCommand       MessageID = "gate.reason.blocked_command"            // 规范原因：命令命中黑名单模式
 
 	// core/internal/sshnet/** 哨兵、sftpStatusError 与协议上下文错误标识（2 哨兵 + 92 上下文）。
 	KeyPrivHandshakeEnded         MessageID = "sshnet.priv.handshake_ended_before_ready" // 提权就绪帧到达前远端结束输出

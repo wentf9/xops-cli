@@ -146,6 +146,8 @@ func lookupReasonID(raw string) (domi18n.MessageID, bool) {
 		return domi18n.KeyGateReasonPreEscBaseline, true
 	case "audit event is invalid":
 		return domi18n.KeyGateReasonInvalidAuditEvent, true
+	case "command matched blocked pattern":
+		return domi18n.KeyGateReasonBlockedCommand, true
 	default:
 		return domi18n.MessageIDInvalid, false
 	}
