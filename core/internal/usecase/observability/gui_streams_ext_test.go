@@ -210,10 +210,11 @@ func (r *obsRemoteFS) RemoveDir(ctx context.Context, dir pathalg.RemotePath) err
 func (r *obsRemoteFS) Close() error { return nil }
 
 type obsRigOpts struct {
-	profile      gate.PolicyProfileKind
-	fallback     gate.NoElicitFallback
-	omitScopedFS bool
-	probeResult  ports.ShellProbeResult
+	profile         gate.PolicyProfileKind
+	fallback        gate.NoElicitFallback
+	blockedPatterns []string
+	omitScopedFS    bool
+	probeResult     ports.ShellProbeResult
 }
 
 type obsRig struct {
@@ -262,7 +263,7 @@ func newObsRig(t *testing.T, opts obsRigOpts) *obsRig {
 		rules = append(rules, r)
 	}
 	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
-		ApprovalThreshold: security.RiskDangerous, NoElicitFallback: fb, ProtectedRules: rules,
+		ApprovalThreshold: security.RiskDangerous, NoElicitFallback: fb, BlockedPatterns: opts.blockedPatterns, ProtectedRules: rules,
 	})
 	mustNoErr(t, err, "NewGuardrailPolicy")
 	g, err := gate.NewGate(gate.GateConfig{

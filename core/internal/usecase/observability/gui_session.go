@@ -78,7 +78,7 @@ func buildGUISessionGateRequest(req OpenGUISessionRequest, hop plan.HopSpec, nod
 		},
 	}, req.Risk.OrElse(pickIf(nonLoopback, security.RiskDangerous, security.RiskModerate)),
 		fmt.Sprintf("open %s GUI session :%d on %s (%s -> %s)", req.Spec.Kind, req.Spec.DisplayNum, nodeID, bindAddr, remoteDesc),
-		nil, nil, req.Approval, req.OperationStream)
+		nil, nil, nil, req.Approval, req.OperationStream)
 }
 
 type guiTunnelSnapshotter interface {

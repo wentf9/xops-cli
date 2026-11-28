@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
@@ -33,7 +34,11 @@ type Service struct {
 	scopedFS           ports.ScopedRootFS
 	operatorReadFS     ports.OperatorReadFS
 	inventory          *ucinv.Service
+	escalator          ports.PrivilegeEscalationPort
+	vault              ports.SecretVault
+	interaction        ports.InteractionPort
 	bus                *events.SystemBus
+	defaultExecution   algebraic.Option[execution.LaunchProfile]
 	defaultConcurrency int
 	maxScriptBytes     int64
 	maxTemplateBytes   int64
@@ -41,13 +46,16 @@ type Service struct {
 	valid              bool
 }
 
-// NewService 严格校验必填出站依赖与容量上下界，构造不可绕过能力门控的 automation.Service。
+// NewService 严格校验必填出站依赖、可选全局执行配置与容量上下界，构造不可绕过能力门控的 automation.Service。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.Gate == nil || cfg.Pool == nil || cfg.Pool.IsClosed() || cfg.Clock == nil || cfg.Entropy == nil {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonMissingDep, domi18n.Str("component", "Gate/Pool/Clock/Entropy"))
 	}
 	if cfg.SystemBus != nil && cfg.SystemBus.IsClosed() {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonComponentClosed, domi18n.Str("component", "SystemBus"))
+	}
+	if prof, ok := cfg.DefaultExecution.Get(); ok && !prof.IsValid() {
+		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultExecution"))
 	}
 	conc := autoplan.PickIf(cfg.DefaultConcurrency == 0, defaultConcurrency, cfg.DefaultConcurrency)
 	maxScript := autoplan.PickIf(cfg.MaxScriptBytes == 0, defaultMaxScriptBytes, cfg.MaxScriptBytes)
@@ -62,7 +70,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{
 		gate: cfg.Gate, pool: cfg.Pool, clock: cfg.Clock, entropy: cfg.Entropy,
 		env: cfg.Env, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS,
-		inventory: cfg.Inventory, bus: cfg.SystemBus,
+		inventory: cfg.Inventory, escalator: cfg.Escalator, vault: cfg.Vault,
+		interaction: cfg.Interaction, bus: cfg.SystemBus, defaultExecution: cfg.DefaultExecution,
 		defaultConcurrency: conc, maxScriptBytes: maxScript,
 		maxTemplateBytes: maxTmpl, maxCopyBytes: maxCopy, valid: true,
 	}, nil
@@ -96,7 +105,7 @@ func (s *Service) resolveConcurrency(requested int) (int, error) {
 func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 	metas := make([]autoplan.TargetMeta, len(targets))
 	for i, t := range targets {
-		metas[i] = autoplan.TargetMeta{NodeID: t.nodeID, Plan: t.plan, Tags: t.tags}
+		metas[i] = autoplan.TargetMeta{NodeID: t.nodeID, Plan: t.plan, Tags: t.tags, Privilege: t.privilege}
 	}
 	return metas
 }
@@ -155,7 +164,7 @@ func (s *Service) resolveTargetsFromInventory(ctx context.Context, sel playbook.
 		if !sel.Matches(n.ID(), n.Tags()) || autoplan.IsNodeExcluded(n.ID(), n.Tags(), exNodes, exTags) {
 			continue
 		}
-		tn, err := s.resolveSingleTargetNode(ctx, n.ID(), n.Tags(), n.Execution(), cliOpts)
+		tn, err := s.resolveSingleTargetNode(ctx, n.ID(), n.Tags(), n.Execution(), n.Privilege(), n.PrivilegePasswordRef(), cliOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -174,7 +183,7 @@ func (s *Service) appendVirtualSelectorNodes(ctx context.Context, sel playbook.T
 		if foundIDs[id] || autoplan.IsNodeExcluded(id, nil, exNodes, exTags) {
 			continue
 		}
-		tn, err := s.resolveSingleTargetNode(ctx, id, nil, algebraic.None[execution.LaunchProfile](), cliOpts)
+		tn, err := s.resolveSingleTargetNode(ctx, id, nil, algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), cliOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -183,12 +192,27 @@ func (s *Service) appendVirtualSelectorNodes(ctx context.Context, sel playbook.T
 	return matched, nil
 }
 
-func (s *Service) resolveSingleTargetNode(ctx context.Context, id inventory.NodeID, tags []inventory.Tag, execProf algebraic.Option[execution.LaunchProfile], cliOpts option.OptionLayer) (TargetNode, error) {
+func (s *Service) resolveSingleTargetNode(
+	ctx context.Context,
+	id inventory.NodeID,
+	tags []inventory.Tag,
+	execProf algebraic.Option[execution.LaunchProfile],
+	priv algebraic.Option[inventory.PrivilegePolicy],
+	privPassRef algebraic.Option[secret.Ref],
+	cliOpts option.OptionLayer,
+) (TargetNode, error) {
 	resolved, err := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: id.String(), CLIOptions: cliOpts})
 	if err != nil {
 		return TargetNode{}, domi18n.Wrap(err, domi18n.KeyUCAutoResolveTargetFailed, domi18n.BoundStr("target", id.String()))
 	}
-	return NewTargetNode(TargetNodeSpec{NodeID: id, Plan: resolved.Plan(), Tags: tags, DefaultProfile: execProf})
+	return NewTargetNode(TargetNodeSpec{
+		NodeID:               id,
+		Plan:                 resolved.Plan(),
+		Tags:                 tags,
+		DefaultProfile:       execProf,
+		Privilege:            priv,
+		PrivilegePasswordRef: privPassRef,
+	})
 }
 
 func (s *Service) canonicalizeNodeRemotePaths(ctx context.Context, connPlan plan.SealedConnectionPlan, paths []pathalg.RemotePath, out map[string]struct{}) error {

@@ -122,7 +122,8 @@ func (s *Service) buildBatchGateRequest(req BatchExecRequest, targets []TargetNo
 	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
 		Binding: binding, Risk: req.Risk.OrElse(security.RiskModerate),
 		ScopeSummary: fmt.Sprintf("batch exec (%d nodes): %s", len(targets), req.Command.RedactedSummary()),
-		Paths:        paths, Canonicalize: canonFn, Approval: req.Approval, OperationStream: req.OperationStream,
+		Paths:        paths, CommandTexts: autoplan.ExtractCommandPlanTexts(req.Command),
+		Canonicalize: canonFn, Approval: req.Approval, OperationStream: req.OperationStream,
 	})
 }
 
@@ -271,7 +272,7 @@ func (s *Service) runSingleNodeCommand(ctx context.Context, req BatchExecRequest
 	if err := ctx.Err(); err != nil {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", autoplan.FirstErr(context.Cause(ctx), err), s.clock.Since(startedAt))
 	}
-	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, target.defaultProfile)
+	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, target.defaultProfile, s.defaultExecution)
 	if err != nil {
 		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "invalid_node_profile", err, s.clock.Since(startedAt))
 	}

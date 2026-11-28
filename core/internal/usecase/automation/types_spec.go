@@ -2,10 +2,13 @@
 //
 // 核心交付范围与安全不变量：
 //   - 并行批量 exec（BatchExec）：受 core/conc.Nursery（RunWait）有界并发监督（0 裸 go），支持节点与标签排除过滤、
-//     单节点独立隔离 OperationStream（确定性 EOF + panic defer 终态事件）、ScopedRootFS 沙箱输出目录（--out-dir）
-//     及确定性排序聚合报告；严格遵循 gate.WithAuthorized 包裹 pool.WithLease、严分 OutcomeNotStarted 与 OutcomeUnknown
-//     （绝不重试并忠实上报 AuditOutcomeUnknown）并在 Gate Halted 熔断态立即拒绝执行；
+//     单节点独立隔离 OperationStream（确定性 EOF + panic defer 终态事件）、ScopedRootFS 沙箱输出目录（--out-dir）、
+//     评估期内存借用 CommandTexts 护栏黑名单通道与确定性排序聚合报告；严格遵循 gate.WithAuthorized 包裹 pool.WithLease、
+//     严分 OutcomeNotStarted 与 OutcomeUnknown（绝不重试并忠实上报 AuditOutcomeUnknown）并在 Gate Halted 熔断态立即拒绝执行；
 //   - Playbook vNext 判别式 AST 执行器（RunPlaybook）：穷尽分派 shell / script / copy / template / ensure 五类封闭动作，
+//     支持顶层 settings（concurrency / timeout / execution / privilege）、6 级 execution 继承链
+//     （CLI > Playbook step > Playbook settings > Node > Global > server）、StepShell/StepScript 提权与 auto 探测、
+//     普通步骤确定性安全重试（OutcomeUnknown 永不重试、EnsureFSM 幂等边界、0 time.Sleep）与 CommandTexts 黑名单校验；
 //     严格驱动纯函数 EnsureFSM 状态机与 FoldPlaybookReport 确定性折叠；两步审批绑定 100% 由显式入参确定、零门控前抽熵漂移；
 //     copy / template / script 严守双模态本地 FS 隔离（MCP 路径缺席 OperatorReadFS 即 Fail-Closed，沙箱源与输出经 ScopedRootFS），
 //     远端路径全程 0 path/filepath 并在非 DirectOperator 配置档下执行 Round-2 软链规范化与受保护路径复核。
@@ -25,6 +28,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -70,19 +74,23 @@ var (
 // ServiceConfig 定义自动化用例服务 Service 的显式出站依赖配置；
 // MCP 路径物理不注入 OperatorReadFS，使需读取操作员任意路径的 Playbook 步骤自动 Fail-Closed。
 type ServiceConfig struct {
-	Gate               gate.Authorizer      // 必填：能力门控授权器（ADR-008）
-	Pool               *pool.Pool           // 必填：双通道纯内存 Actor 连接池（ADR-009）
-	Clock              ports.Clock          // 必填：确定性时钟端口
-	Entropy            ports.Entropy        // 必填：显式熵源端口
-	Env                ports.EnvPort        // 可选：SendEnv 环境变量过滤端口
-	ScopedFS           ports.ScopedRootFS   // 可选：沙箱本地文件系统端口（--out-dir 与沙箱源文件）
-	OperatorReadFS     ports.OperatorReadFS // 可选：操作员只读本地源端口（MCP 路径留 nil）
-	Inventory          *ucinv.Service       // 可选：资产与目标解析服务（按 TargetSelector 动态解析节点）
-	SystemBus          *events.SystemBus    // 可选：非阻塞诊断总线
-	DefaultConcurrency int                  // 可选：默认并发度（0 默认 8，上限 64）
-	MaxScriptBytes     int64                // 可选：脚本文件字节上限（0 默认 4 MiB，上限 16 MiB）
-	MaxTemplateBytes   int64                // 可选：模板文件字节上限（0 默认 4 MiB，上限 16 MiB）
-	MaxCopyBytes       int64                // 可选：copy 文件字节上限（0 默认 64 MiB，上限 64 MiB）
+	Gate               gate.Authorizer                           // 必填：能力门控授权器（ADR-008）
+	Pool               *pool.Pool                                // 必填：双通道纯内存 Actor 连接池（ADR-009）
+	Clock              ports.Clock                               // 必填：确定性时钟与可取消定时器端口（0 time.Sleep）
+	Entropy            ports.Entropy                             // 必填：显式熵源端口
+	Env                ports.EnvPort                             // 可选：SendEnv 环境变量过滤端口
+	ScopedFS           ports.ScopedRootFS                        // 可选：沙箱本地文件系统端口（--out-dir 与沙箱源文件）
+	OperatorReadFS     ports.OperatorReadFS                      // 可选：操作员只读本地源端口（MCP 路径留 nil）
+	Inventory          *ucinv.Service                            // 可选：资产与目标解析服务（按 TargetSelector 动态解析节点）
+	Escalator          ports.PrivilegeEscalationPort             // 可选：远端提权执行端口（Playbook StepShell/StepScript 提权）
+	Vault              ports.SecretVault                         // 可选：全作用域凭据库端口（借用提权口令，0 明文消费）
+	Interaction        ports.InteractionPort                     // 可选：人工交互端口（交互式提权口令提示，MCP 留 nil）
+	SystemBus          *events.SystemBus                         // 可选：非阻塞诊断总线
+	DefaultExecution   algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级继承链 Global 层）
+	DefaultConcurrency int                                       // 可选：默认并发度（0 默认 8，上限 64）
+	MaxScriptBytes     int64                                     // 可选：脚本文件字节上限（0 默认 4 MiB，上限 16 MiB）
+	MaxTemplateBytes   int64                                     // 可选：模板文件字节上限（0 默认 4 MiB，上限 16 MiB）
+	MaxCopyBytes       int64                                     // 可选：copy 文件字节上限（0 默认 64 MiB，上限 64 MiB）
 }
 
 // NodeStreamFactory 按需为动态解析的单个节点构造独立隔离的 OperationStream；
@@ -91,25 +99,29 @@ type NodeStreamFactory func(nodeID inventory.NodeID, traceID security.TraceID, o
 
 // TargetNodeSpec 是构造不可变目标节点快照 TargetNode 的显式入参规格。
 type TargetNodeSpec struct {
-	NodeID         inventory.NodeID
-	Plan           plan.SealedConnectionPlan
-	Tags           []inventory.Tag
-	DefaultProfile algebraic.Option[execution.LaunchProfile]
+	NodeID               inventory.NodeID
+	Plan                 plan.SealedConnectionPlan
+	Tags                 []inventory.Tag
+	DefaultProfile       algebraic.Option[execution.LaunchProfile]
+	Privilege            algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegePasswordRef algebraic.Option[secret.Ref]
 }
 
-// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、标签与可选节点默认启动配置）；零值恒无效。
+// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、标签、节点默认启动配置与提权策略）；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
 type TargetNode struct {
-	nodeID         inventory.NodeID
-	plan           plan.SealedConnectionPlan
-	tags           []inventory.Tag
-	defaultProfile algebraic.Option[execution.LaunchProfile]
-	valid          bool
+	nodeID               inventory.NodeID
+	plan                 plan.SealedConnectionPlan
+	tags                 []inventory.Tag
+	defaultProfile       algebraic.Option[execution.LaunchProfile]
+	privilege            algebraic.Option[inventory.PrivilegePolicy]
+	privilegePasswordRef algebraic.Option[secret.Ref]
+	valid                bool
 }
 
-// NewTargetNode 校验节点标识、Merkle 连接计划、标签与可选启动配置并构造不可变 TargetNode。
+// NewTargetNode 校验节点标识、Merkle 连接计划、标签、可选启动配置与提权策略并构造不可变 TargetNode。
 func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if !spec.NodeID.IsValid() || !spec.Plan.IsValid() {
 		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.NodeID/Plan"))
@@ -117,11 +129,25 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if prof, ok := spec.DefaultProfile.Get(); ok && !prof.IsValid() {
 		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.DefaultProfile"))
 	}
+	if priv, ok := spec.Privilege.Get(); ok && !priv.IsValid() {
+		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.Privilege"))
+	}
+	if ref, ok := spec.PrivilegePasswordRef.Get(); ok && !ref.IsValid() {
+		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.PrivilegePasswordRef"))
+	}
 	tags, err := autoplan.CanonicalizeTags(spec.Tags)
 	if err != nil {
 		return TargetNode{}, err
 	}
-	return TargetNode{nodeID: spec.NodeID, plan: spec.Plan, tags: tags, defaultProfile: spec.DefaultProfile, valid: true}, nil
+	return TargetNode{
+		nodeID:               spec.NodeID,
+		plan:                 spec.Plan,
+		tags:                 tags,
+		defaultProfile:       spec.DefaultProfile,
+		privilege:            spec.Privilege,
+		privilegePasswordRef: spec.PrivilegePasswordRef,
+		valid:                true,
+	}, nil
 }
 
 // IsValid / IsZero / 只读访问器（零值恒无效并失败关闭）。
@@ -131,7 +157,13 @@ func (t TargetNode) NodeID() inventory.NodeID        { return t.nodeID }
 func (t TargetNode) Plan() plan.SealedConnectionPlan { return t.plan }
 func (t TargetNode) Tags() []inventory.Tag           { return slices.Clone(t.tags) }
 func (t TargetNode) DefaultProfile() algebraic.Option[execution.LaunchProfile] {
-	return t.defaultProfile
+	return autoplan.PickIf(t.IsValid(), t.defaultProfile, algebraic.None[execution.LaunchProfile]())
+}
+func (t TargetNode) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
+	return autoplan.PickIf(t.IsValid(), t.privilege, algebraic.None[inventory.PrivilegePolicy]())
+}
+func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
+	return autoplan.PickIf(t.IsValid(), t.privilegePasswordRef, algebraic.None[secret.Ref]())
 }
 
 // BatchExecRequest 描述并发批量 exec 用例的强类型输入（P3-T4）。
@@ -294,21 +326,26 @@ func (r BatchExecReport) CanonicalJSON() ([]byte, error) {
 	return jsonv2.Marshal(r, jsonv2.Deterministic(true))
 }
 
-// PlaybookRequest 描述 Playbook vNext 判别式 AST 执行用例的强类型输入（P3-T4）。
+// PlaybookRequest 描述 Playbook vNext 判别式 AST 执行用例的强类型输入（P3-T4 / M1-T4）。
+// 请求级 DefaultProfile、Concurrency、Timeout 与 Privilege 作为 CLI 覆写层，严格高于 Playbook settings / step / Node / Global。
 type PlaybookRequest struct {
-	Playbook          playbook.Playbook
-	Targets           []TargetNode
-	CLIOptions        option.OptionLayer
-	DefaultProfile    algebraic.Option[execution.LaunchProfile]
-	ScopedSourceRoot  algebraic.Option[pathalg.LocalDir]
-	Concurrency       int
-	Timeout           algebraic.Option[algebraic.Duration]
-	ExtraVars         map[string]string
-	Risk              algebraic.Option[security.RiskLevel]
-	Approval          algebraic.Option[gate.ApprovalSubmission]
-	OperationStream   *events.OperationStream
-	NodeStreams       map[inventory.NodeID]*events.OperationStream
-	NodeStreamFactory NodeStreamFactory
+	Playbook                playbook.Playbook
+	Targets                 []TargetNode
+	CLIOptions              option.OptionLayer
+	DefaultProfile          algebraic.Option[execution.LaunchProfile]
+	Privilege               algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegePasswordRef    algebraic.Option[secret.Ref]
+	PrivilegeTargetUser     algebraic.Option[option.Username]
+	PromptPrivilegePassword bool
+	ScopedSourceRoot        algebraic.Option[pathalg.LocalDir]
+	Concurrency             int
+	Timeout                 algebraic.Option[algebraic.Duration]
+	ExtraVars               map[string]string
+	Risk                    algebraic.Option[security.RiskLevel]
+	Approval                algebraic.Option[gate.ApprovalSubmission]
+	OperationStream         *events.OperationStream
+	NodeStreams             map[inventory.NodeID]*events.OperationStream
+	NodeStreamFactory       NodeStreamFactory
 }
 
 // PlaybookRunResult 封装 Playbook 执行的不可变折叠报表与元状态；零值恒无效。

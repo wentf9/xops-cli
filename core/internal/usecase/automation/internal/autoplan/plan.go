@@ -26,9 +26,10 @@ import (
 
 // TargetMeta 是供纯规划/摘要/路径收集函数使用的轻量只读节点投影，与父包 TargetNode 解耦。
 type TargetMeta struct {
-	NodeID inventory.NodeID
-	Plan   plan.SealedConnectionPlan
-	Tags   []inventory.Tag
+	NodeID    inventory.NodeID
+	Plan      plan.SealedConnectionPlan
+	Tags      []inventory.Tag
+	Privilege algebraic.Option[inventory.PrivilegePolicy]
 }
 
 // MergeStringMaps 合并基础变量表与覆盖变量表，返回新映射（双空返回 nil）。
@@ -155,35 +156,83 @@ func FormatLaunchProfile(p execution.LaunchProfile) string {
 	return d + "/" + p.Interpreter().String() + "/" + p.LoginMode().String()
 }
 
-// ResolveEffectiveProfile 按步骤配置 > 节点默认配置 > Playbook 默认配置的优先级求解启动配置。
-func ResolveEffectiveProfile(stepProf, nodeProf algebraic.Option[execution.LaunchProfile], defaultProf execution.LaunchProfile) execution.LaunchProfile {
-	if p, ok := stepProf.Get(); ok && p.IsValid() {
-		return p
+// ResolvePlaybookProfile 按 6 级严格确定性合并律（CLI > Playbook step > Playbook settings > Node > Global > server）
+// 求解 Playbook 命令步骤生效的远端启动配置。
+func ResolvePlaybookProfile(
+	cliProf, stepProf, settingsProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile],
+) execution.LaunchProfile {
+	for _, cand := range [...]algebraic.Option[execution.LaunchProfile]{cliProf, stepProf, settingsProf, nodeProf, globalProf} {
+		if p, ok := cand.Get(); ok && p.IsValid() {
+			return p
+		}
 	}
-	if p, ok := nodeProf.Get(); ok && p.IsValid() {
-		return p
-	}
-	return defaultProf
+	return execution.DefaultServerLaunchProfile()
 }
 
-// ResolveScriptProfile 求解脚本步骤的有效启动配置：若仍为 server 解释器则回退 POSIX sh。
-func ResolveScriptProfile(stepProf, nodeProf algebraic.Option[execution.LaunchProfile], defaultProf execution.LaunchProfile) execution.LaunchProfile {
-	prof := ResolveEffectiveProfile(stepProf, nodeProf, defaultProf)
-	if prof.Interpreter() == execution.InterpreterServer {
-		if posixSH, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeInherit); err == nil {
-			return posixSH
+// ResolveScriptProfile 按 6 级合并律求解脚本步骤的有效启动配置：
+// 若最终命中 server 解释器，则按外层方言确定性升格为可执行脚本的显式解释器（默认 POSIX sh）。
+func ResolveScriptProfile(
+	cliProf, stepProf, settingsProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile],
+) execution.LaunchProfile {
+	prof := ResolvePlaybookProfile(cliProf, stepProf, settingsProf, nodeProf, globalProf)
+	if prof.Interpreter() != execution.InterpreterServer {
+		return prof
+	}
+	switch prof.Dialect() {
+	case execution.DialectFish:
+		if p, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{Dialect: algebraic.Some(execution.DialectFish), Interpreter: execution.InterpreterFish, Login: execution.LoginModeInherit}); err == nil {
+			return p
 		}
+	case execution.DialectCsh:
+		if p, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{Dialect: algebraic.Some(execution.DialectCsh), Interpreter: execution.InterpreterCsh, Login: execution.LoginModeInherit}); err == nil {
+			return p
+		}
+	case execution.DialectPowerShell:
+		if p, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{Dialect: algebraic.Some(execution.DialectPowerShell), Interpreter: execution.InterpreterPwsh, Login: execution.LoginModeInherit}); err == nil {
+			return p
+		}
+	case execution.DialectCmd:
+		return prof
+	}
+	if posixSH, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeInherit); err == nil {
+		return posixSH
 	}
 	return prof
 }
 
-// EffectiveBatchCommand 在基础命令使用默认 server 启动配置且节点定义了有效默认配置时派生节点级命令计划。
-func EffectiveBatchCommand(base execution.CommandPlan, nodeProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
+// ResolvePlaybookConcurrency 按 CLI > Playbook settings > 服务默认值的优先级解析并发度；
+// 若请求为负值则原样保留以由上层校验拒绝。
+func ResolvePlaybookConcurrency(reqConc int, settings algebraic.Option[playbook.PlaybookSettings], svcDefault int) int {
+	if reqConc != 0 {
+		return reqConc
+	}
+	if st, ok := settings.Get(); ok {
+		if c, hasC := st.Concurrency().Get(); hasC {
+			return int(c)
+		}
+	}
+	return svcDefault
+}
+
+// ResolvePlaybookTimeout 按 CLI > Playbook settings > None 的优先级解析 Playbook 级超时配置。
+func ResolvePlaybookTimeout(reqTimeout algebraic.Option[algebraic.Duration], settings algebraic.Option[playbook.PlaybookSettings]) algebraic.Option[algebraic.Duration] {
+	if reqTimeout.IsSome() {
+		return reqTimeout
+	}
+	if st, ok := settings.Get(); ok {
+		return st.Timeout()
+	}
+	return algebraic.None[algebraic.Duration]()
+}
+
+// EffectiveBatchCommand 在基础命令使用默认 server 启动配置时按 Node > Global > server 优先级派生节点级命令计划。
+func EffectiveBatchCommand(base execution.CommandPlan, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
 	if !base.Profile().Equal(execution.DefaultServerLaunchProfile()) {
 		return base, nil
 	}
-	prof, ok := nodeProf.Get()
-	if !ok || !prof.IsValid() || prof.Equal(base.Profile()) {
+	none := algebraic.None[execution.LaunchProfile]()
+	prof := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
+	if prof.Equal(base.Profile()) {
 		return base, nil
 	}
 	return execution.NewCommandPlan(execution.CommandPlanSpec{

@@ -37,8 +37,9 @@ func (rc *playbookRunContext) runEnsureAction(
 	rc.emitEnsureEvents(ctx, nodeEmitter, target.nodeID, prevPhase, state, evs)
 
 	var lastOutcome execution.ExecutionOutcome
+	applyTriggered := false
 	for !state.IsTerminal() {
-		nextState, nextEffects, nextLast, failStatus, stepErr := rc.stepEnsureEffects(ctx, target, act, state, effects, nodeEmitter)
+		nextState, nextEffects, nextLast, failStatus, stepErr := rc.stepEnsureEffects(ctx, target, act, state, effects, &applyTriggered, nodeEmitter)
 		lastOutcome = nextLast
 		if stepErr != nil {
 			return failStatus, lastOutcome, stepErr.Error()
@@ -54,6 +55,7 @@ func (rc *playbookRunContext) stepEnsureEffects(
 	act *playbook.StepEnsure,
 	state fsm.EnsureState,
 	effects []fsm.EnsureEffect,
+	applyTriggered *bool,
 	nodeEmitter *autoplan.StreamEmitter,
 ) (fsm.EnsureState, []fsm.EnsureEffect, execution.ExecutionOutcome, playbook.StepStatus, error) {
 	var nextEffects []fsm.EnsureEffect
@@ -63,7 +65,15 @@ func (rc *playbookRunContext) stepEnsureEffects(
 			out := autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted)
 			return state, nil, out, playbook.StepStatusFailed, gate.ErrGateHalted
 		}
+		// 铁律 2（纵深防御）：EnsureFSM 一旦收敛 action 已实际触发执行，绝禁止重复触发 action。
+		if eff.Kind() == fsm.EnsureEffectRunApply && *applyTriggered {
+			out := autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "ensure_apply_already_triggered", ErrPlaybookAborted)
+			return state, nil, out, playbook.StepStatusFailed, ErrPlaybookAborted
+		}
 		effOutcome := rc.executeEnsureEffect(ctx, target, act, eff, nodeEmitter)
+		if eff.Kind() == fsm.EnsureEffectRunApply && effOutcome != nil && effOutcome.Kind() != execution.OutcomeKindNotStarted {
+			*applyTriggered = true
+		}
 		lastOutcome = effOutcome
 		in, iErr := fsm.EnsureInputOutcome(effOutcome)
 		if iErr != nil {

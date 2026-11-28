@@ -382,7 +382,7 @@ func buildGUIGateRequest(req GUIExecRequest, hop plan.HopSpec, nodeID, script st
 		Capability: security.CapabilityExecute, Tool: toolObservability, Action: "gui_" + req.Spec.Action.String(),
 		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), CommandDigest: algebraic.Some(cmdDigest),
 		PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()), Parameters: buildGUIBindingParams(req),
-	}, req.Risk.OrElse(defaultGUIRisk(req.Spec)), buildGUIScopeSummary(req, nodeID), nil, nil, req.Approval, req.OperationStream)
+	}, req.Risk.OrElse(defaultGUIRisk(req.Spec)), buildGUIScopeSummary(req, nodeID), nil, extractObsCommandTexts(script), nil, req.Approval, req.OperationStream)
 }
 func buildGUIBindingParams(req GUIExecRequest) map[string]string {
 	params := map[string]string{"action": req.Spec.Action.String(), "display": pickIf(req.Spec.Display != "", req.Spec.Display, ":0"), "include_shot": strconv.FormatBool(req.Spec.IncludeShot)}

@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -65,11 +68,51 @@ func (s *Service) validateSingleLocalSource(src pathalg.LocalSourcePath, policy 
 	return nil
 }
 
-// preloadPlaybookSources 在门控授权通过后冻结本轮 Playbook 所需的本地脚本、文件与模板不可变字节快照，
-// 保证并发多节点读取完全一致且零本地文件句柄逃逸至后台协程。
-func (s *Service) preloadPlaybookSources(ctx context.Context, pb playbook.Playbook, targets []TargetNode, scopedRoot algebraic.Option[pathalg.LocalDir]) (map[string][]byte, error) {
-	metas := toTargetMetas(targets)
+// preloadPlaybookScriptSources 在门控评估前仅冻结命中目标的 StepScript 不可变字节快照（含 StepEnsure 内嵌脚本），
+// 供 GateRequestSpec.CommandTexts 黑名单匹配并在授权后直接复用，杜绝评估期与执行期脚本 TOCTOU。
+func (s *Service) preloadPlaybookScriptSources(
+	ctx context.Context,
+	pb playbook.Playbook,
+	targets []autoplan.TargetMeta,
+	scopedRoot algebraic.Option[pathalg.LocalDir],
+) (map[string][]byte, error) {
 	sources := make(map[string][]byte)
+	for _, st := range pb.StepSlice() {
+		if !autoplan.StepMatchesAnyTarget(st, targets) {
+			continue
+		}
+		if err := s.preloadActionScriptSources(ctx, st.Action(), scopedRoot, sources); err != nil {
+			return nil, err
+		}
+	}
+	return sources, nil
+}
+
+func (s *Service) preloadActionScriptSources(ctx context.Context, act playbook.StepAction, scopedRoot algebraic.Option[pathalg.LocalDir], cache map[string][]byte) error {
+	switch v := act.(type) {
+	case *playbook.StepScript:
+		return s.loadLocalSourceInto(ctx, v.Source(), v.SymlinkPolicy(), s.maxScriptBytes, scopedRoot, cache)
+	case *playbook.StepEnsure:
+		return autoplan.FirstErr(s.preloadActionScriptSources(ctx, v.Check(), scopedRoot, cache), s.preloadActionScriptSources(ctx, v.Action(), scopedRoot, cache))
+	case *playbook.StepShell, *playbook.StepCopy, *playbook.StepTemplate:
+		return nil
+	default:
+		return ErrUnsupportedAction
+	}
+}
+
+// preloadPlaybookSources 在门控授权通过后冻结本轮 Playbook 所需的本地文件与模板不可变字节快照，
+// 并复用门控前已冻结的 StepScript 字节快照，保证并发多节点读取一致且零脚本 TOCTOU。
+func (s *Service) preloadPlaybookSources(
+	ctx context.Context,
+	pb playbook.Playbook,
+	targets []TargetNode,
+	scopedRoot algebraic.Option[pathalg.LocalDir],
+	scriptSeed map[string][]byte,
+) (map[string][]byte, error) {
+	metas := toTargetMetas(targets)
+	sources := make(map[string][]byte, len(scriptSeed))
+	maps.Copy(sources, scriptSeed)
 	for _, st := range pb.StepSlice() {
 		if !autoplan.StepMatchesAnyTarget(st, metas) {
 			continue
@@ -153,16 +196,61 @@ func (s *Service) readLocalSourceBounded(ctx context.Context, src pathalg.LocalS
 	return data, err
 }
 
-// executeSingleStep 穷尽分派 5 类封闭 playbook.StepAction（含 fail-closed default），产出校验后的 StepExecutionRecord。
+// executeSingleStep 穷尽分派 5 类封闭 playbook.StepAction（含 fail-closed default），
+// 并为普通步骤执行确定性安全重试：OutcomeUnknown 永不重试、StepEnsure 严禁整步盲目重跑、退避 100% 走 ports.Clock（0 time.Sleep）。
 func (rc *playbookRunContext) executeSingleStep(ctx context.Context, target TargetNode, step playbook.Step, nodeEmitter *autoplan.StreamEmitter) playbook.StepExecutionRecord {
 	startedAt := rc.svc.clock.Now().UTC().Round(0)
-	status, outcome, msg := rc.dispatchStepAction(ctx, target, step, nodeEmitter)
+	maxRetries := int(step.Retries())
+	if step.Action().Kind() == playbook.StepActionKindEnsure {
+		maxRetries = 0
+	}
+	status, outcome, msg := rc.executeStepWithSafeRetries(ctx, target, step, nodeEmitter, maxRetries)
 	dur := algebraic.FromStdDuration(max(rc.svc.clock.Since(startedAt), 0))
 	outOpt := algebraic.None[execution.ExecutionOutcome]()
 	if outcome != nil && outcome.IsValid() {
 		outOpt = algebraic.Some(outcome)
 	}
 	return autoplan.BuildSimpleStepRecord(target.nodeID, step.ID(), status, outOpt, dur, msg)
+}
+
+func (rc *playbookRunContext) executeStepWithSafeRetries(
+	ctx context.Context,
+	target TargetNode,
+	step playbook.Step,
+	nodeEmitter *autoplan.StreamEmitter,
+	maxRetries int,
+) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+	var status playbook.StepStatus
+	var outcome execution.ExecutionOutcome
+	var msg string
+	for attempt := 0; ; attempt++ {
+		status, outcome, msg = rc.dispatchStepAction(ctx, target, step, nodeEmitter)
+		if !autoplan.ShouldRetryStep(status, outcome, attempt, maxRetries) {
+			return status, outcome, msg
+		}
+		if rc.retryStopErr(ctx) != nil || rc.waitRetryDelay(ctx, step.RetryDelay()) != nil || rc.retryStopErr(ctx) != nil {
+			return status, outcome, msg
+		}
+	}
+}
+
+func (rc *playbookRunContext) retryStopErr(ctx context.Context) error {
+	if rc.svc.gate.IsHalted() {
+		return gate.ErrGateHalted
+	}
+	if rc.aborted.Load() {
+		return ErrPlaybookAborted
+	}
+	return ctx.Err()
+}
+
+// waitRetryDelay 通过可注入 ports.Clock.Sleep 执行可取消退避等待（严禁 time.Sleep，确保 DST 零真实休眠与 ctx 取消即时中断）。
+func (rc *playbookRunContext) waitRetryDelay(ctx context.Context, delayOpt algebraic.Option[algebraic.Duration]) error {
+	d, ok := delayOpt.Get()
+	if !ok || !d.IsPositive() {
+		return ctx.Err()
+	}
+	return rc.svc.clock.Sleep(ctx, d.Std())
 }
 
 func (rc *playbookRunContext) dispatchStepAction(ctx context.Context, target TargetNode, step playbook.Step, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
@@ -183,14 +271,16 @@ func (rc *playbookRunContext) dispatchStepAction(ctx context.Context, target Tar
 }
 
 func (rc *playbookRunContext) runShellAction(ctx context.Context, target TargetNode, act *playbook.StepShell, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+	prof := autoplan.ResolvePlaybookProfile(rc.prep.cliProfile, act.Profile(), rc.prep.settingsProfile, target.defaultProfile, rc.prep.globalProfile)
 	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind: execution.PlanKindCommand, Profile: autoplan.ResolveEffectiveProfile(act.Profile(), target.defaultProfile, rc.prep.defProfile),
+		Kind: execution.PlanKindCommand, Profile: prof,
 		Command: act.Command(), WorkDir: act.WorkDir(), Env: act.Env(), Timeout: act.Timeout(),
 	})
 	if err != nil {
 		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_shell_plan", err), err.Error()
 	}
-	return rc.runCommandPlanForStep(ctx, target, cmdPlan, nodeEmitter, playbook.StepStatusChanged)
+	privOpt := autoplan.ResolveEffectivePrivilege(rc.prep.cliPrivilege, act.Privilege(), rc.prep.settingsPrivilege, target.privilege)
+	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter, playbook.StepStatusChanged)
 }
 
 func (rc *playbookRunContext) runScriptAction(ctx context.Context, target TargetNode, act *playbook.StepScript, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
@@ -199,7 +289,7 @@ func (rc *playbookRunContext) runScriptAction(ctx context.Context, target Target
 		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoSnapshotMissing, domi18n.Str("kind", "script"), domi18n.BoundStr("source", act.Source().String()))
 		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_script", err), err.Error()
 	}
-	prof := autoplan.ResolveScriptProfile(act.Profile(), target.defaultProfile, rc.prep.defProfile)
+	prof := autoplan.ResolveScriptProfile(rc.prep.cliProfile, act.Profile(), rc.prep.settingsProfile, target.defaultProfile, rc.prep.globalProfile)
 	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
 		Kind: execution.PlanKindScript, Profile: prof, Command: string(raw),
 		Argv: act.Args(), WorkDir: act.WorkDir(), Env: act.Env(), Timeout: act.Timeout(),
@@ -207,15 +297,29 @@ func (rc *playbookRunContext) runScriptAction(ctx context.Context, target Target
 	if err != nil {
 		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_script_plan", err), err.Error()
 	}
-	return rc.runCommandPlanForStep(ctx, target, cmdPlan, nodeEmitter, playbook.StepStatusChanged)
+	privOpt := autoplan.ResolveEffectivePrivilege(rc.prep.cliPrivilege, act.Privilege(), rc.prep.settingsPrivilege, target.privilege)
+	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter, playbook.StepStatusChanged)
 }
 
-func (rc *playbookRunContext) runCommandPlanForStep(ctx context.Context, target TargetNode, cmdPlan execution.CommandPlan, nodeEmitter *autoplan.StreamEmitter, successStatus playbook.StepStatus) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) runCommandPlanForStep(
+	ctx context.Context,
+	target TargetNode,
+	cmdPlan execution.CommandPlan,
+	privOpt algebraic.Option[inventory.PrivilegePolicy],
+	nodeEmitter *autoplan.StreamEmitter,
+	successStatus playbook.StepStatus,
+) (playbook.StepStatus, execution.ExecutionOutcome, string) {
 	execCtx, cancel := autoplan.ApplyOptionalTimeout(ctx, cmdPlan.Timeout())
 	defer cancel()
 	outW := autoplan.NewBoundedCaptureWriter(execCtx, nodeEmitter, events.OutputStreamStdout, cmdPlan.MaxOutputBytes())
 	errW := autoplan.NewBoundedCaptureWriter(execCtx, nodeEmitter, events.OutputStreamStderr, cmdPlan.MaxOutputBytes())
-	outcome, execErr := rc.svc.execCommandWithLease(execCtx, target.plan, cmdPlan, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
+	var outcome execution.ExecutionOutcome
+	var execErr error
+	if priv, ok := privOpt.Get(); ok && autoplan.HasActivePrivilege(privOpt) {
+		outcome, execErr = rc.execPrivilegedCommandWithLease(execCtx, target, cmdPlan, priv, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
+	} else {
+		outcome, execErr = rc.svc.execCommandWithLease(execCtx, target.plan, cmdPlan, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
+	}
 	return autoplan.MapOutcomeToStepStatus(outcome, execErr, successStatus)
 }
 

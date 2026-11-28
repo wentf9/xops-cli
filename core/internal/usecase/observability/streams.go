@@ -50,6 +50,7 @@ type logReqPrepared struct {
 	posixCallBase
 	tailN    int
 	maxBytes uint64
+	cmd      string
 }
 
 func (s *Service) StreamLogs(ctx context.Context, req LogStreamRequest) (LogStreamResult, error) {
@@ -59,7 +60,7 @@ func (s *Service) StreamLogs(ctx context.Context, req LogStreamRequest) (LogStre
 		return LogStreamResult{}, err
 	}
 	nodeID := resolveNodeID(prep.hop, req.NodeID)
-	gateReq, err := s.buildLogGateRequest(req, prep.hop, nodeID, prep.tailN)
+	gateReq, err := s.buildLogGateRequest(req, prep.hop, nodeID, prep.tailN, prep.cmd)
 	if err != nil {
 		return LogStreamResult{}, err
 	}
@@ -86,7 +87,7 @@ func (s *Service) StreamLogs(ctx context.Context, req LogStreamRequest) (LogStre
 				}
 			}
 			buildCmd := func(prof execution.LaunchProfile) (execution.CommandPlan, error) {
-				return buildLogCommandPlan(prof, req.Target, prep.tailN, req.Follow, prep.maxBytes)
+				return execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: prof, Command: prep.cmd, MaxOutputBytes: algebraic.Some(prep.maxBytes)})
 			}
 			execOut, execErr := s.execPOSIXInLease(streamCtx, req.Plan, prep.hop, prep.prof, prep.hasProf, preCheck, buildCmd, tee, errTee)
 			captured, truncated = tee.snapshot()
@@ -116,10 +117,14 @@ func (s *Service) validateLogRequest(ctx context.Context, req LogStreamRequest) 
 	if tailN < 1 || tailN > maxLogTailLines || maxBytes > maxAllowedLogBytes {
 		return logReqPrepared{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "tail_lines/max_bytes"))
 	}
-	return logReqPrepared{posixCallBase: base, tailN: tailN, maxBytes: maxBytes}, nil
+	cmd, err := formatLogCommand(req.Target, tailN, req.Follow)
+	if err != nil {
+		return logReqPrepared{}, err
+	}
+	return logReqPrepared{posixCallBase: base, tailN: tailN, maxBytes: maxBytes, cmd: cmd}, nil
 }
 
-func (s *Service) buildLogGateRequest(req LogStreamRequest, hop plan.HopSpec, nodeID string, tailN int) (gate.GateRequest[security.CapInspect], error) {
+func (s *Service) buildLogGateRequest(req LogStreamRequest, hop plan.HopSpec, nodeID string, tailN int, cmd string) (gate.GateRequest[security.CapInspect], error) {
 	var paths []string
 	targetDesc := req.Target.Container()
 	if req.Target.Kind() == LogTargetFile {
@@ -136,7 +141,7 @@ func (s *Service) buildLogGateRequest(req LogStreamRequest, hop plan.HopSpec, no
 	if s.enforceStrictPaths() && req.Target.Kind() == LogTargetFile {
 		canonFn = s.makeLogFileCanonicalizer(req.Plan, bindSpec, req.Target.FilePath())
 	}
-	return newObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, canonFn, req.Approval, req.OperationStream)
+	return newObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, extractObsCommandTexts(cmd), canonFn, req.Approval, req.OperationStream)
 }
 
 func (s *Service) makeLogFileCanonicalizer(connPlan plan.SealedConnectionPlan, baseSpec security.OperationBindingSpec, target pathalg.RemotePath) gate.CanonicalizeFunc {
@@ -167,25 +172,23 @@ func (s *Service) makeLogFileCanonicalizer(connPlan plan.SealedConnectionPlan, b
 	}
 }
 
-func buildLogCommandPlan(prof execution.LaunchProfile, target LogTarget, tailN int, follow bool, maxBytes uint64) (execution.CommandPlan, error) {
-	var cmd string
+func formatLogCommand(target LogTarget, tailN int, follow bool) (string, error) {
 	switch target.Kind() {
 	case LogTargetFile:
 		q, err := execution.QuotePOSIX(target.FilePath().String())
 		if err != nil {
-			return zeroVal[execution.CommandPlan](), err
+			return "", err
 		}
-		cmd = fmt.Sprintf("tail -n %d %s-- %s", tailN, pickIf(follow, "-f ", ""), q)
+		return fmt.Sprintf("tail -n %d %s-- %s", tailN, pickIf(follow, "-f ", ""), q), nil
 	case LogTargetDocker:
 		q, err := execution.QuotePOSIX(target.Container())
 		if err != nil {
-			return zeroVal[execution.CommandPlan](), err
+			return "", err
 		}
-		cmd = fmt.Sprintf("docker logs --tail %d %s-- %s", tailN, pickIf(follow, "-f ", ""), q)
+		return fmt.Sprintf("docker logs --tail %d %s-- %s", tailN, pickIf(follow, "-f ", ""), q), nil
 	default:
-		return zeroVal[execution.CommandPlan](), ErrInvalidLogTarget
+		return "", ErrInvalidLogTarget
 	}
-	return execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: prof, Command: cmd, MaxOutputBytes: algebraic.Some(maxBytes)})
 }
 
 type metricsReqPrepared struct {
@@ -193,6 +196,7 @@ type metricsReqPrepared struct {
 	interval         algebraic.Duration
 	maxSamples, topN int
 	sortBy           ProcessSortBy
+	script           string
 }
 
 // StreamMetrics 在严格 POSIX Bourne 校验与 CapInspect 门控下流式采集远端 /proc NDJSON 主机指标，
@@ -216,7 +220,8 @@ func (s *Service) StreamMetrics(ctx context.Context, req MetricsStreamRequest) (
 			defer cancel()
 			streamW := &metricsStreamWriter{ctx: runCtx, nodeID: nodeID, clock: s.clock, interval: prep.interval, maxSamples: prep.maxSamples, topN: prep.topN, sortBy: prep.sortBy, onFrame: req.OnFrame, emitter: emitter}
 			buildCmd := func(prof execution.LaunchProfile) (execution.CommandPlan, error) {
-				return buildMetricsProbePlan(prof, prep)
+				maxOut := min(max(uint64(prep.maxSamples)*65536, uint64(defaultLogMaxBytes)), execution.MaxAllowedOutputBytes)
+				return execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: prof, Command: prep.script, MaxOutputBytes: algebraic.Some(maxOut)})
 			}
 			execOut, execErr := s.execPOSIXInLease(runCtx, req.Plan, prep.hop, prep.prof, prep.hasProf, nil, buildCmd, streamW, nil)
 			streamW.flush()
@@ -240,7 +245,9 @@ func (s *Service) validateMetricsRequest(ctx context.Context, req MetricsStreamR
 		maxSamples < 1 || maxSamples > maxMetricsSamples || topN < 0 || topN > maxMetricsTopProcs || !sortBy.IsValid() {
 		return metricsReqPrepared{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "metrics_params"))
 	}
-	return metricsReqPrepared{posixCallBase: base, interval: interval, maxSamples: maxSamples, topN: topN, sortBy: sortBy}, nil
+	p := metricsReqPrepared{posixCallBase: base, interval: interval, maxSamples: maxSamples, topN: topN, sortBy: sortBy}
+	p.script = formatMetricsProbeScript(p)
+	return p, nil
 }
 
 func buildMetricsGateRequest(req MetricsStreamRequest, hop plan.HopSpec, nodeID string, p metricsReqPrepared) (gate.GateRequest[security.CapInspect], error) {
@@ -248,19 +255,19 @@ func buildMetricsGateRequest(req MetricsStreamRequest, hop plan.HopSpec, nodeID 
 		Capability: security.CapabilityInspect, Tool: toolObservability, Action: "stream_metrics",
 		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
 		Parameters: map[string]string{"interval": p.interval.String(), "max_samples": strconv.Itoa(p.maxSamples), "top_processes": strconv.Itoa(p.topN), "sort_by": p.sortBy.String()},
-	}, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream metrics (%d samples) on %s", p.maxSamples, nodeID), nil, nil, req.Approval, req.OperationStream)
+	}, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream metrics (%d samples) on %s", p.maxSamples, nodeID), nil, extractObsCommandTexts(p.script), nil, req.Approval, req.OperationStream)
 }
 
-// buildMetricsProbePlan 构造纯 POSIX Bourne + awk 的 NDJSON 主机指标采集脚本，
+// formatMetricsProbeScript 构造纯 POSIX Bourne + awk 的 NDJSON 主机指标采集脚本，
 // 使用 LC_ALL=C 保证小数点格式与 JSON 合法性，无 /proc 节点自动退化输出 0 值字段。
-func buildMetricsProbePlan(prof execution.LaunchProfile, p metricsReqPrepared) (execution.CommandPlan, error) {
+func formatMetricsProbeScript(p metricsReqPrepared) string {
 	sortCol := pickIf(p.sortBy == ProcessSortMem, 4, 3)
 	procSnippet := `PROCS=""`
 	if p.topN > 0 {
 		procSnippet = fmt.Sprintf(`PROCS=$(ps -eo pid=,user=,pcpu=,pmem=,comm= 2>/dev/null | sort -rn -k%d,%d 2>/dev/null | head -n %d | awk 'NF>=5&&$1+0>0{u=$2;c=$5;for(i=6;i<=NF;i++)c=c" "$i;gsub(/[[:cntrl:]]/,"",u);gsub(/\\/,"\\\\",u);gsub(/"/,"\\\"",u);gsub(/[[:cntrl:]]/,"",c);gsub(/\\/,"\\\\",c);gsub(/"/,"\\\"",c);printf "%%s{\"pid\":%%d,\"user\":\"%%s\",\"cpu_percent\":%%.2f,\"mem_percent\":%%.2f,\"command\":\"%%s\"}",(n++?",":""),$1+0,u,$3+0,$4+0,c}')`, sortCol, sortCol, p.topN)
 	}
 	sleepSec, fallbackSec := fmt.Sprintf("%.3f", p.interval.Std().Seconds()), max(int((p.interval.Std()+time.Second-1)/time.Second), 1)
-	script := fmt.Sprintf(`LC_ALL=C; export LC_ALL
+	return fmt.Sprintf(`LC_ALL=C; export LC_ALL
 xops_sample() {
   H=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'unknown')
   CPU=$(awk '/^cpu /{t=0;for(i=2;i<=NF;i++)t+=$i;printf "%%.0f %%.0f",t,($5+0)+($6+0);exit}' /proc/stat 2>/dev/null || printf '0 0')
@@ -273,8 +280,6 @@ xops_sample() {
 }
 i=0; while [ "$i" -lt %d ]; do xops_sample; i=$((i+1)); if [ "$i" -lt %d ]; then sleep %s 2>/dev/null || sleep %d; fi; done`,
 		procSnippet, p.maxSamples, p.maxSamples, sleepSec, fallbackSec)
-	maxOut := min(max(uint64(p.maxSamples)*65536, uint64(defaultLogMaxBytes)), execution.MaxAllowedOutputBytes)
-	return execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: prof, Command: script, MaxOutputBytes: algebraic.Some(maxOut)})
 }
 
 type rawMetricsSample struct {

@@ -20,25 +20,35 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type playbookPrepared struct {
-	targets          []TargetNode
-	concurrency      int
-	vars             map[string]string
-	varsDigest       security.Digest
-	paths            autoplan.PlaybookPathInventory
-	defProfile       execution.LaunchProfile
-	scopedSourceRoot algebraic.Option[pathalg.LocalDir]
-	timeout          algebraic.Option[algebraic.Duration]
+	targets           []TargetNode
+	concurrency       int
+	vars              map[string]string
+	varsDigest        security.Digest
+	paths             autoplan.PlaybookPathInventory
+	cliProfile        algebraic.Option[execution.LaunchProfile]
+	settingsProfile   algebraic.Option[execution.LaunchProfile]
+	globalProfile     algebraic.Option[execution.LaunchProfile]
+	cliPrivilege      algebraic.Option[inventory.PrivilegePolicy]
+	settingsPrivilege algebraic.Option[inventory.PrivilegePolicy]
+	hasPrivilege      bool
+	scriptSources     map[string][]byte
+	commandTexts      []string
+	scopedSourceRoot  algebraic.Option[pathalg.LocalDir]
+	timeout           algebraic.Option[algebraic.Duration]
 }
 
-// RunPlaybook 执行声明式 Playbook vNext 不可变 AST（P3-T4）：
+// RunPlaybook 执行声明式 Playbook vNext 不可变 AST（P3-T4 / M1-T4）：
 //   - 全程遵守 gate.WithAuthorized[security.CapExecute] 外包 pool.WithLease；
+//   - 合并 Playbook settings（concurrency/timeout/execution/privilege）与请求级 CLI 覆写；
+//   - 提取 StepShell/StepScript/StepEnsure 命令与脚本文本经 GateRequestSpec.CommandTexts 执行黑名单拦截（0 审计泄漏）；
 //   - 两步审批绑定 100% 由显式 Playbook 规范摘要、排序目标集合、合并变量摘要与远端路径集合确定（零门控前抽熵漂移）；
 //   - 非 DirectOperator 配置档下对全部 copy/template 远端写目标（含 ensure.action 内嵌写步骤）执行 Round-2 软链规范化探测；
 //   - 按双模态本地 FS 隔离原则加载 script/copy/template 源内容（MCP 缺席 OperatorReadFS 即 Fail-Closed）；
-//   - 穷尽执行 5 类封闭 StepAction、驱动 EnsureFSM 状态机并经 playbook.FoldPlaybookReport 产出确定性不可变报表。
+//   - 穷尽执行 5 类封闭 StepAction、支持 StepShell/StepScript 提权与普通步骤确定性安全重试、驱动 EnsureFSM 并经 FoldPlaybookReport 折叠报表。
 func (s *Service) RunPlaybook(ctx context.Context, req PlaybookRequest) (PlaybookRunResult, error) {
 	defer autoplan.CloseAllStreams(req.OperationStream, req.NodeStreams)
 	prep, err := s.validateAndPreparePlaybook(ctx, req)
@@ -62,7 +72,8 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 	if err := validatePlaybookOptionals(req); err != nil {
 		return playbookPrepared{}, err
 	}
-	concurrency, err := s.resolveConcurrency(req.Concurrency)
+	settingsOpt := req.Playbook.Settings()
+	concurrency, err := s.resolveConcurrency(autoplan.ResolvePlaybookConcurrency(req.Concurrency, settingsOpt, s.defaultConcurrency))
 	if err != nil {
 		return playbookPrepared{}, err
 	}
@@ -73,20 +84,55 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 	if err != nil {
 		return playbookPrepared{}, err
 	}
+	return s.buildPlaybookPrepared(ctx, req, settingsOpt, targets, concurrency)
+}
+
+func (s *Service) buildPlaybookPrepared(
+	ctx context.Context,
+	req PlaybookRequest,
+	settingsOpt algebraic.Option[playbook.PlaybookSettings],
+	targets []TargetNode,
+	concurrency int,
+) (playbookPrepared, error) {
+	var settingsExec algebraic.Option[execution.LaunchProfile]
+	var settingsPriv algebraic.Option[inventory.PrivilegePolicy]
+	if st, ok := settingsOpt.Get(); ok {
+		settingsExec, settingsPriv = st.Execution(), st.Privilege()
+	}
+	metas := toTargetMetas(targets)
+	hasPriv := autoplan.PlaybookUsesPrivilege(req.Playbook, metas, req.Privilege, settingsPriv)
+	if err := s.validatePlaybookPrivilegePorts(req, hasPriv); err != nil {
+		return playbookPrepared{}, err
+	}
+	scriptSources, err := s.preloadPlaybookScriptSources(ctx, req.Playbook, metas, req.ScopedSourceRoot)
+	if err != nil {
+		return playbookPrepared{}, err
+	}
+	cmdTexts, err := autoplan.CollectPlaybookCommandTexts(req.Playbook, metas, scriptSources)
+	if err != nil {
+		return playbookPrepared{}, err
+	}
 	vars := autoplan.MergeStringMaps(req.Playbook.Vars(), req.ExtraVars)
-	paths, err := autoplan.CollectPlaybookRemotePaths(req.Playbook, toTargetMetas(targets))
+	paths, err := autoplan.CollectPlaybookRemotePaths(req.Playbook, metas)
 	if err != nil {
 		return playbookPrepared{}, err
 	}
 	return playbookPrepared{
-		targets:          targets,
-		concurrency:      concurrency,
-		vars:             vars,
-		varsDigest:       autoplan.DigestStringMap(autoplan.VarsDigestDomainTag, vars),
-		paths:            paths,
-		defProfile:       req.DefaultProfile.OrElse(execution.DefaultServerLaunchProfile()),
-		scopedSourceRoot: req.ScopedSourceRoot,
-		timeout:          req.Timeout,
+		targets:           targets,
+		concurrency:       concurrency,
+		vars:              vars,
+		varsDigest:        autoplan.DigestStringMap(autoplan.VarsDigestDomainTag, vars),
+		paths:             paths,
+		cliProfile:        req.DefaultProfile,
+		settingsProfile:   settingsExec,
+		globalProfile:     s.defaultExecution,
+		cliPrivilege:      req.Privilege,
+		settingsPrivilege: settingsPriv,
+		hasPrivilege:      hasPriv,
+		scriptSources:     scriptSources,
+		commandTexts:      cmdTexts,
+		scopedSourceRoot:  req.ScopedSourceRoot,
+		timeout:           autoplan.ResolvePlaybookTimeout(req.Timeout, settingsOpt),
 	}, nil
 }
 
@@ -103,6 +149,23 @@ func validatePlaybookOptionals(req PlaybookRequest) error {
 	if root, ok := req.ScopedSourceRoot.Get(); ok && !root.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ScopedSourceRoot"))
 	}
+	return validatePlaybookPrivilegeOptionals(req)
+}
+
+func validatePlaybookPrivilegeOptionals(req PlaybookRequest) error {
+	priv, hasPriv := req.Privilege.Get()
+	if hasPriv && !priv.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Privilege"))
+	}
+	if ref, ok := req.PrivilegePasswordRef.Get(); ok && !ref.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePasswordRef"))
+	}
+	if user, ok := req.PrivilegeTargetUser.Get(); ok && !user.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegeTargetUser"))
+	}
+	if req.PromptPrivilegePassword && (req.PrivilegePasswordRef.IsSome() || (hasPriv && priv.NonInteractive())) {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_password_source"))
+	}
 	return nil
 }
 
@@ -115,11 +178,16 @@ func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPre
 	if s.enforceStrictPaths() && prep.paths.HasProbePath {
 		canonFn = s.makePlaybookCanonicalizer(req.Playbook, prep)
 	}
+	effRisk := req.Risk.OrElse(security.RiskModerate)
+	if prep.hasPrivilege {
+		effRisk = security.RiskDangerous.Join(effRisk)
+	}
 	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
 		Binding:         binding,
-		Risk:            req.Risk.OrElse(security.RiskModerate),
+		Risk:            effRisk,
 		ScopeSummary:    fmt.Sprintf("playbook %s (%d steps, %d nodes)", req.Playbook.ID(), req.Playbook.Steps().Len(), len(prep.targets)),
 		Paths:           prep.paths.LexicalPaths,
+		CommandTexts:    prep.commandTexts,
 		Canonicalize:    canonFn,
 		Approval:        req.Approval,
 		OperationStream: req.OperationStream,
@@ -130,6 +198,8 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 	metas := toTargetMetas(prep.targets)
 	nodeIDs := autoplan.ExtractNodeIDStrings(metas)
 	singleNode, singleEP := autoplan.SingleTargetMeta(metas, nodeIDs)
+	noneProf := algebraic.None[execution.LaunchProfile]()
+	effDefProf := autoplan.ResolvePlaybookProfile(prep.cliProfile, noneProf, prep.settingsProfile, noneProf, prep.globalProfile)
 	params := map[string]string{
 		"playbook_id":        pb.ID().String(),
 		"playbook_digest":    pb.Digest().String(),
@@ -137,9 +207,16 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 		"vars_digest":        prep.varsDigest.String(),
 		"step_count":         strconv.Itoa(pb.Steps().Len()),
 		"has_file_write":     strconv.FormatBool(prep.paths.HasFileWrite),
+		"has_privilege":      strconv.FormatBool(prep.hasPrivilege),
 		"concurrency":        strconv.Itoa(prep.concurrency),
-		"default_profile":    autoplan.FormatLaunchProfile(prep.defProfile),
+		"default_profile":    autoplan.FormatLaunchProfile(effDefProf),
 		"scoped_source_mode": "operator",
+	}
+	if cp, ok := prep.cliProfile.Get(); ok {
+		params["cli_profile"] = autoplan.FormatLaunchProfile(cp)
+	}
+	if cp, ok := prep.cliPrivilege.Get(); ok {
+		params["cli_privilege"] = autoplan.FormatPrivilegePolicy(cp)
 	}
 	if root, ok := prep.scopedSourceRoot.Get(); ok {
 		params["scoped_source_mode"] = "scoped"
@@ -200,18 +277,18 @@ func (s *Service) executeAuthorizedPlaybook(
 		emitter = autoplan.NewStreamEmitter(req.OperationStream, s.clock, auth.TraceID(), auth.OperationID(), algebraic.None[inventory.NodeID](), security.CapabilityExecute)
 		emitter.EmitStarted(authCtx, "playbook", algebraic.None[plan.PlanDigest](), gateReq.ScopeSummary())
 
-		runCtx, cancelTimeout := autoplan.ApplyOptionalTimeout(authCtx, req.Timeout)
+		runCtx, cancelTimeout := autoplan.ApplyOptionalTimeout(authCtx, prep.timeout)
 		defer cancelTimeout()
 
-		// 授权通过后再读取本地源文件快照，杜绝未授权/熔断路径触碰任何本地文件系统。
-		sources, err := s.preloadPlaybookSources(runCtx, req.Playbook, prep.targets, req.ScopedSourceRoot)
+		// 授权通过后再加载剩余 copy/template 本地源文件并复用已冻结的脚本快照（杜绝脚本 TOCTOU）。
+		sources, err := s.preloadPlaybookSources(runCtx, req.Playbook, prep.targets, req.ScopedSourceRoot, prep.scriptSources)
 		if err != nil {
 			return err
 		}
 		rc := &playbookRunContext{
 			svc: s, req: req, prep: prep, sources: sources,
 			authBinding: auth.Binding(), traceID: auth.TraceID(), opID: auth.OperationID(),
-			batchEmitter: emitter, valid: true,
+			batchEmitter: emitter, probedPriv: make(map[inventory.NodeID]ports.PrivilegeMethod), valid: true,
 		}
 		records, aborted, runErr := rc.runAllNodes(runCtx)
 		rep, foldErr := playbook.FoldPlaybookReport(req.Playbook, records)
@@ -244,6 +321,8 @@ type playbookRunContext struct {
 	traceID      security.TraceID
 	opID         security.OperationID
 	batchEmitter *autoplan.StreamEmitter
+	probedPrivMu sync.Mutex
+	probedPriv   map[inventory.NodeID]ports.PrivilegeMethod
 	aborted      atomic.Bool
 	valid        bool
 }

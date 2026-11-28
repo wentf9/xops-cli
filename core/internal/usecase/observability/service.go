@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -136,13 +137,35 @@ func (s *Service) validatePOSIXCall(ctx context.Context, connPlan plan.SealedCon
 	return posixCallBase{hop: hop, prof: prof, hasProf: hasProf}, nil
 }
 
-func newObsGateReq[C security.Capability](spec security.OperationBindingSpec, risk security.RiskLevel, summary string, paths []string, canon gate.CanonicalizeFunc, appr algebraic.Option[gate.ApprovalSubmission], st *events.OperationStream) (gate.GateRequest[C], error) {
+// extractObsCommandTexts 将远端日志/指标/GUI 命令文本及其拆分后的非空裁剪行确定性去重提取，
+// 专供 GateRequestSpec.CommandTexts 评估期黑名单匹配（严禁落入 OperationBinding 或审计日志）。
+func extractObsCommandTexts(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	out := []string{raw}
+	if !strings.ContainsAny(raw, "\r\n") {
+		return out
+	}
+	seen := map[string]struct{}{raw: {}}
+	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			if _, dup := seen[trimmed]; !dup {
+				seen[trimmed] = struct{}{}
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func newObsGateReq[C security.Capability](spec security.OperationBindingSpec, risk security.RiskLevel, summary string, paths, cmdTexts []string, canon gate.CanonicalizeFunc, appr algebraic.Option[gate.ApprovalSubmission], st *events.OperationStream) (gate.GateRequest[C], error) {
 	binding, err := security.NewOperationBinding(spec)
 	if err != nil {
 		return zeroVal[gate.GateRequest[C]](), err
 	}
 	return gate.NewGateRequest[C](gate.GateRequestSpec[C]{
-		Binding: binding, Risk: risk, ScopeSummary: summary, Paths: paths, Canonicalize: canon, Approval: appr, OperationStream: st,
+		Binding: binding, Risk: risk, ScopeSummary: summary, Paths: paths, CommandTexts: cmdTexts, Canonicalize: canon, Approval: appr, OperationStream: st,
 	})
 }
 

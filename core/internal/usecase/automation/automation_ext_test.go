@@ -279,6 +279,11 @@ type autoRigOpts struct {
 	profile          gate.PolicyProfileKind
 	approvalThresh   security.RiskLevel
 	fallback         gate.NoElicitFallback
+	blockedPatterns  []string
+	defaultExecution algebraic.Option[execution.LaunchProfile]
+	escalator        ports.PrivilegeEscalationPort
+	vault            ports.SecretVault
+	interaction      ports.InteractionPort
 	omitScopedFS     bool
 	omitOperatorRead bool
 	withInventory    bool
@@ -327,7 +332,7 @@ func newAutoRig(t *testing.T, opts autoRigOpts) *autoRig {
 	}
 	rules := mustProtectedRules(t, gate.StrictDefaultProtectedPatterns())
 	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
-		ApprovalThreshold: thresh, NoElicitFallback: fb, ProtectedRules: rules,
+		ApprovalThreshold: thresh, NoElicitFallback: fb, BlockedPatterns: opts.blockedPatterns, ProtectedRules: rules,
 	})
 	mustOK(t, err, "NewGuardrailPolicy")
 	g, err := gate.NewGate(gate.GateConfig{
@@ -341,7 +346,11 @@ func newAutoRig(t *testing.T, opts autoRigOpts) *autoRig {
 	var zeroID ports.LocalIdentityInfo
 	cfg := automation.ServiceConfig{
 		Gate: g, Pool: p, Clock: clk, Entropy: rng, SystemBus: bus,
-		Env: sim.NewSimEnvPort(map[string]string{"LC_ALL": "C"}, zeroID),
+		Env:              sim.NewSimEnvPort(map[string]string{"LC_ALL": "C"}, zeroID),
+		DefaultExecution: opts.defaultExecution,
+		Escalator:        opts.escalator,
+		Vault:            opts.vault,
+		Interaction:      opts.interaction,
 	}
 	if !opts.omitScopedFS {
 		cfg.ScopedFS = scoped
