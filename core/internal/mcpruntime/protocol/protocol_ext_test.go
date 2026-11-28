@@ -159,6 +159,25 @@ func assertToolSchemaValid(t *testing.T, d protocol.ToolDescriptor, wantName str
 	if _, hasApproval := props["approval"]; !hasApproval {
 		t.Fatalf("工具 %q 缺少统一 approval 字段", d.Name)
 	}
+	if d.Name == protocol.ToolNameTerminalExec {
+		assertTerminalExecPrivilegeEnum(t, props)
+	}
+}
+
+func assertTerminalExecPrivilegeEnum(t *testing.T, props map[string]any) {
+	t.Helper()
+	privProp, _ := props["privilege_method"].(map[string]any)
+	rawEnum, _ := privProp["enum"].([]any)
+	gotEnum := make([]string, 0, len(rawEnum))
+	for _, v := range rawEnum {
+		if s, ok := v.(string); ok {
+			gotEnum = append(gotEnum, s)
+		}
+	}
+	wantEnum := []string{"sudo", "su", "doas", "auto"}
+	if fmt.Sprint(gotEnum) != fmt.Sprint(wantEnum) {
+		t.Fatalf("terminal_exec privilege_method.enum 失配: got=%v want=%v", gotEnum, wantEnum)
+	}
 }
 
 func TestApprovalDecodeAndClassifyError(t *testing.T) {

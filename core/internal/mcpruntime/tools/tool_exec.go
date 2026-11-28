@@ -35,9 +35,9 @@ type terminalExecArgs struct {
 	MaxOutputBytes  uint64                                           `json:"max_output_bytes,omitzero"`
 	PTY             bool                                             `json:"pty,omitzero"`
 	Term            string                                           `json:"term,omitzero"`
-	PrivilegeMethod algebraic.Option[ports.PrivilegeMethod]          `json:"privilege_method,omitzero"`
+	PrivilegeMethod algebraic.Option[string]                         `json:"privilege_method,omitzero"`
 	TargetUser      string                                           `json:"target_user,omitzero"`
-	NonInteractive  bool                                             `json:"non_interactive,omitzero"`
+	NonInteractive  algebraic.Option[bool]                           `json:"non_interactive,omitzero"`
 	PasswordRef     string                                           `json:"password_ref,omitzero"`
 	Paths           []string                                         `json:"paths,omitzero"`
 	RecursivePaths  []string                                         `json:"recursive_paths,omitzero"`
@@ -85,29 +85,44 @@ func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk a
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
+	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
+	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
+	execReq, err := r.buildExecSingleRequest(ctx, args, risk, approval, stdout, stderr)
 	if err != nil {
 		return protocol.CallToolResult{}, err
+	}
+	out, execErr := r.session.Exec(ctx, execReq)
+	if err := r.checkExecOutcomeError(out, execErr); err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	return toolutil.EncodeExecResult(execReq.NodeID, out, stdout, stderr)
+}
+
+// buildExecSingleRequest 解析目标并构造单目标 ucsess.ExecRequest，透传节点级 NodeExecution 维持 6 级执行继承链完整。
+func (r *Registry) buildExecSingleRequest(
+	ctx context.Context,
+	args terminalExecArgs,
+	risk algebraic.Option[security.RiskLevel],
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stdout, stderr *toolutil.BoundedBuffer,
+) (ucsess.ExecRequest, error) {
+	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
+	if err != nil {
+		return ucsess.ExecRequest{}, err
 	}
 	cp, err := toolutil.CompileCommandPlan(args.commandInput())
 	if err != nil {
-		return protocol.CallToolResult{}, err
+		return ucsess.ExecRequest{}, err
 	}
-	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
-	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
 	ttyMode := ucsess.RequestTTYNo
 	if args.PTY {
 		ttyMode = ucsess.RequestTTYForce
 	}
-	out, execErr := r.session.Exec(ctx, ucsess.ExecRequest{
-		Plan: resolved.Plan(), Command: cp, NodeID: resolved.NodeID(), Term: args.Term,
+	return ucsess.ExecRequest{
+		Plan: resolved.Plan(), Command: cp, NodeExecution: resolved.NodeExecution(), NodeID: resolved.NodeID(), Term: args.Term,
 		Stdin: toolutil.OptionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr,
 		RequestTTY: ttyMode, Risk: risk, Approval: approval,
-	})
-	if err := r.checkExecOutcomeError(out, execErr); err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	return toolutil.EncodeExecResult(resolved.NodeID(), out, stdout, stderr)
+	}, nil
 }
 
 // checkExecOutcomeError 维护 ADR-008 / ADR-016 优先级：Halted 熔断（-32001）最高优先，
@@ -135,28 +150,65 @@ func (r *Registry) execPrivileged(ctx context.Context, args terminalExecArgs, ri
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	privReq, pwRef, err := toolutil.BuildPrivilegeReq(toolutil.PrivilegeInput{
-		Command: args.commandInput(), PrivilegeMethod: args.PrivilegeMethod,
-		TargetUser: args.TargetUser, NonInteractive: args.NonInteractive, PasswordRef: args.PasswordRef,
-	})
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
 	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
 	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
-	out, execErr := r.session.ExecPrivileged(ctx, ucsess.PrivilegeExecRequest{
-		Plan: resolved.Plan(), Privilege: privReq, NodeID: resolved.NodeID(), Term: args.Term,
-		PasswordRef: pwRef, Paths: args.Paths, RecursivePaths: args.RecursivePaths,
-		Stdin: toolutil.OptionalStringReader(args.Stdin), Stdout: stdout, Stderr: stderr, Risk: risk, Approval: approval,
-	})
+	privExecReq, err := r.buildExecPrivilegedRequest(ctx, args, risk, approval, stdout, stderr)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	out, execErr := r.session.ExecPrivileged(ctx, privExecReq)
 	if err := r.checkExecOutcomeError(out, execErr); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return toolutil.EncodeExecResult(resolved.NodeID(), out, stdout, stderr)
+	return toolutil.EncodeExecResult(privExecReq.NodeID, out, stdout, stderr)
+}
+
+// buildExecPrivilegedRequest 解析目标并与 Engine.ExecPrivileged 对齐构造提权执行请求：
+// 透传节点级 NodeExecution，缺省时继承节点持久化 Privilege（含 method=auto/non_interactive/prompt_pattern）与 PrivilegePasswordRef，
+// 同时严格保持 PromptPassword=false（MCP 无 InteractionPort 且恒经 strict_agent RiskDangerous 门控审批）。
+func (r *Registry) buildExecPrivilegedRequest(
+	ctx context.Context,
+	args terminalExecArgs,
+	risk algebraic.Option[security.RiskLevel],
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stdout, stderr *toolutil.BoundedBuffer,
+) (ucsess.PrivilegeExecRequest, error) {
+	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
+	if err != nil {
+		return ucsess.PrivilegeExecRequest{}, err
+	}
+	spec, err := toolutil.BuildPrivilegeReq(toolutil.PrivilegeInput{
+		Command:                  args.commandInput(),
+		PrivilegeMethod:          args.PrivilegeMethod,
+		TargetUser:               args.TargetUser,
+		NonInteractive:           args.NonInteractive,
+		PasswordRef:              args.PasswordRef,
+		NodePrivilege:            resolved.Privilege(),
+		NodePrivilegePasswordRef: resolved.PrivilegePasswordRef(),
+	})
+	if err != nil {
+		return ucsess.PrivilegeExecRequest{}, err
+	}
+	return ucsess.PrivilegeExecRequest{
+		Plan:           resolved.Plan(),
+		Privilege:      spec.Privilege,
+		Policy:         spec.Policy,
+		Command:        spec.Command,
+		TargetUser:     spec.TargetUser,
+		Timeout:        spec.Timeout,
+		NodeExecution:  resolved.NodeExecution(),
+		NodeID:         resolved.NodeID(),
+		Term:           args.Term,
+		PasswordRef:    spec.PasswordRef,
+		PromptPassword: false, // MCP 边界恒禁止交互式口令提示
+		Paths:          args.Paths,
+		RecursivePaths: args.RecursivePaths,
+		Stdin:          toolutil.OptionalStringReader(args.Stdin),
+		Stdout:         stdout,
+		Stderr:         stderr,
+		Risk:           risk,
+		Approval:       approval,
+	}, nil
 }
 
 func (r *Registry) execProbeShell(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (protocol.CallToolResult, error) {

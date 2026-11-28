@@ -79,7 +79,7 @@ const schemaTerminalExec = `{
     "max_output_bytes": {"type": "integer", "minimum": 1},
     "pty": {"type": "boolean"},
     "term": {"type": "string"},
-    "privilege_method": {"type": "string", "enum": ["sudo", "su", "doas"]},
+    "privilege_method": {"type": "string", "enum": ["sudo", "su", "doas", "auto"]},
     "target_user": {"type": "string"},
     "non_interactive": {"type": "boolean"},
     "password_ref": {"type": "string"},

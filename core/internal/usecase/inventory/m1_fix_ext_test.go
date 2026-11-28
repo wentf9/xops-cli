@@ -194,3 +194,93 @@ func TestInventory_OpenSSHVirtualNodeExecutionIsNone(t *testing.T) {
 		t.Fatalf("KeyUCDoctorLegacyConfigDetected 规范文本异常: %q", msg.Canonical())
 	}
 }
+
+// TestInventory_EmptyAuthoritativeVaultSourceRejectsUnknownSecretStores 验证空权威凭据源（空 VaultControlRouter
+// 或返回空存储表的 VaultControl）下强制执行 ValidateSecretStores(nil)：
+//   - 无凭据引用的普通 Host / Agent Identity / Node 仍可正常写入；
+//   - 携带任意未登记凭据仓引用（如 SecretRef("missing/pw")）的节点或身份均严格 fail-closed 拒绝并返回 ErrUnknownSecretStore。
+func TestInventory_EmptyAuthoritativeVaultSourceRejectsUnknownSecretStores(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cases := []struct {
+		name      string
+		buildConf func(h *invTestHarness) ucinv.ServiceConfig
+	}{
+		{
+			name: "empty_vault_control_router",
+			buildConf: func(h *invTestHarness) ucinv.ServiceConfig {
+				return ucinv.ServiceConfig{
+					Env: mustLocalEnv(t, nil), Store: h.store, Gate: h.gate, Vault: h.vault,
+					VaultControlRouter: &stubVaultRouter{}, Clock: h.clock, Entropy: h.rng.Fork(),
+				}
+			},
+		},
+		{
+			name: "empty_vault_control_known_stores",
+			buildConf: func(h *invTestHarness) ucinv.ServiceConfig {
+				emptyCtrl := &stubVaultControl{status: mustVaultStatus(t, ports.VaultStateUnlocked)}
+				return ucinv.ServiceConfig{
+					Env: mustLocalEnv(t, nil), Store: h.store, Gate: h.gate, Vault: h.vault,
+					VaultControl: emptyCtrl, Clock: h.clock, Entropy: h.rng.Fork(),
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInvHarness(t, nil)
+			svc, err := ucinv.NewService(tc.buildConf(h))
+			if err != nil {
+				t.Fatalf("NewService(%s): %v", tc.name, err)
+			}
+			assertEmptyAuthoritativeStoreBehavior(t, svc)
+		})
+	}
+}
+
+func assertEmptyAuthoritativeStoreBehavior(t *testing.T, svc *ucinv.Service) {
+	t.Helper()
+	ctx := context.Background()
+
+	// 1. 无凭据引用的普通 Host / Identity(Agent) / Node 仍可正常写入。
+	host := mustHostWithAliases(t, "h-plain", "10.32.0.1", 22)
+	if _, err := svc.CreateHost(ctx, ucinv.HostMutationRequest{Host: host}); err != nil {
+		t.Fatalf("CreateHost(plain): %v", err)
+	}
+	agentAuth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	agentID := mustParseIdentity(t, "id-plain", "ops", agentAuth)
+	mustCreateIdentity(t, svc, agentID)
+
+	nidPlain, _ := inventory.ParseNodeID("node-plain")
+	plainNode, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nidPlain, HostRef: host.ID(), IdentityRef: agentID.ID(), Origin: inventory.NewOriginManaged(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode(plain): %v", err)
+	}
+	if _, err := svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: plainNode}); err != nil {
+		t.Fatalf("无凭据引用节点写入应成功，实际=%v", err)
+	}
+
+	// 2. 携带未登记凭据仓引用 missing/pw 的节点必须 fail-closed 拒绝。
+	missingRef := mustParseSecretRef(t, "missing/pw")
+	nidSecret, _ := inventory.ParseNodeID("node-missing-secret")
+	secretNode, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nidSecret, HostRef: host.ID(), IdentityRef: agentID.ID(),
+		PrivilegePasswordRef: algebraic.Some(missingRef), Origin: inventory.NewOriginManaged(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode(secret): %v", err)
+	}
+	if _, err := svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: secretNode}); !errors.Is(err, inventory.ErrUnknownSecretStore) {
+		t.Fatalf("空权威源下写入带 missing/pw 的节点期望 ErrUnknownSecretStore，实际=%v", err)
+	}
+
+	// 3. 携带未登记凭据仓引用 missing/pw 的身份同样必须 fail-closed 拒绝。
+	pwAuth, _ := inventory.NewAuthPassword(missingRef)
+	if _, err := svc.CreateIdentity(ctx, ucinv.IdentityMutationRequest{
+		Identity: mustParseIdentity(t, "id-missing-secret", "ops", pwAuth),
+	}); !errors.Is(err, inventory.ErrUnknownSecretStore) {
+		t.Fatalf("空权威源下写入带 missing/pw 的身份期望 ErrUnknownSecretStore，实际=%v", err)
+	}
+}

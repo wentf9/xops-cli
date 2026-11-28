@@ -96,10 +96,14 @@ func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency i
 	if outDir, ok := req.OutputDir.Get(); ok {
 		params["out_dir"] = outDir.String()
 	}
+	planDigest, err := autoplan.DigestTargetPlans(metas)
+	if err != nil {
+		return autoplan.ZeroVal[security.OperationBinding](), err
+	}
 	return security.NewOperationBinding(security.OperationBindingSpec{
 		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "batch_exec",
 		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(cmdDigest), PlanDigest: algebraic.Some(autoplan.DigestTargetPlans(metas)), Parameters: params,
+		CommandDigest: algebraic.Some(cmdDigest), PlanDigest: algebraic.Some(planDigest), Parameters: params,
 	})
 }
 

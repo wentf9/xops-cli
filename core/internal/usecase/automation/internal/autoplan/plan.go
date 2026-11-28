@@ -30,6 +30,7 @@ type TargetMeta struct {
 	NodeID               inventory.NodeID
 	Plan                 plan.SealedConnectionPlan
 	Tags                 []inventory.Tag
+	DefaultProfile       algebraic.Option[execution.LaunchProfile]
 	Privilege            algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegePasswordRef algebraic.Option[secret.Ref]
 }
@@ -89,18 +90,38 @@ func IsNodeExcluded(id inventory.NodeID, tags []inventory.Tag, exNodes []invento
 }
 
 // DigestTargetPlans 对已按 NodeID 排序的目标集合计算确定性 Merkle 摘要，
-// 使两步审批信封锚定精确的目标主机列表与每跳连接计划（零门控前抽熵漂移）。
-func DigestTargetPlans(targets []TargetMeta) security.Digest {
+// 使两步审批信封锚定精确的目标主机列表、每跳连接计划及节点级 DefaultProfile（零门控前抽熵漂移）。
+func DigestTargetPlans(targets []TargetMeta) (security.Digest, error) {
 	h := sha256.New()
 	writeLenPrefixed(h, BatchPlansDigestDomainTag)
 	writeUint64BE(h, uint64(len(targets)))
 	for _, t := range targets {
 		writeLenPrefixed(h, t.NodeID.String())
 		writeLenPrefixed(h, t.Plan.PlanDigest().String())
+		if err := writeOptionalLaunchProfile(h, t.DefaultProfile); err != nil {
+			var zero security.Digest
+			return zero, err
+		}
 	}
 	var sum [sha256.Size]byte
 	h.Sum(sum[:0])
-	return security.DigestFromSHA256(sum)
+	return security.DigestFromSHA256(sum), nil
+}
+
+func writeOptionalLaunchProfile(w io.Writer, opt algebraic.Option[execution.LaunchProfile]) error {
+	p, ok := opt.Get()
+	if !ok {
+		writeLenPrefixed(w, "none")
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := p.WriteCanonical(&buf); err != nil {
+		return domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.DefaultProfile"))
+	}
+	writeLenPrefixed(w, "some")
+	writeUint64BE(w, uint64(buf.Len()))
+	_, _ = w.Write(buf.Bytes())
+	return nil
 }
 
 // DigestStringMap 按字典序对字符串映射计算带域分隔符的确定性 SHA-256 摘要。

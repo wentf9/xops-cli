@@ -239,10 +239,15 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 	if d, ok := prep.timeout.Get(); ok {
 		params["timeout"] = d.String()
 	}
+	planDigest, err := autoplan.DigestTargetPlans(metas)
+	if err != nil {
+		var zero security.OperationBinding
+		return zero, err
+	}
 	return security.NewOperationBinding(security.OperationBindingSpec{
 		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "playbook",
 		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(pb.Digest()), PlanDigest: algebraic.Some(autoplan.DigestTargetPlans(metas)),
+		CommandDigest: algebraic.Some(pb.Digest()), PlanDigest: algebraic.Some(planDigest),
 		Parameters: params,
 	})
 }

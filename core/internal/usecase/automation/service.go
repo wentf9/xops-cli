@@ -110,6 +110,7 @@ func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 			NodeID:               t.nodeID,
 			Plan:                 t.plan,
 			Tags:                 t.tags,
+			DefaultProfile:       t.defaultProfile,
 			Privilege:            t.privilege,
 			PrivilegePasswordRef: t.privilegePasswordRef,
 		}

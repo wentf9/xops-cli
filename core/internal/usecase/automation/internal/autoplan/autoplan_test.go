@@ -1,14 +1,21 @@
 package autoplan_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
@@ -185,5 +192,130 @@ func TestShouldRetryStepAndPlaybookSettingsResolvers(t *testing.T) {
 	}
 	if to, ok := autoplan.ResolvePlaybookTimeout(algebraic.None[algebraic.Duration](), algebraic.Some(st)).Get(); !ok || to.Std() != 30*time.Second {
 		t.Fatalf("expected settings timeout 30s, got (%v, %v)", to, ok)
+	}
+}
+
+func TestPrivilegeDialectRawPromptHashAndTargetDefaultProfileDigest(t *testing.T) {
+	// 1. DialectPowerShell / DialectCmd / DialectRaw 均须前置判定为不支持提权方言，Unix 方言放行。
+	for _, d := range []execution.LaunchDialect{execution.DialectPowerShell, execution.DialectCmd, execution.DialectRaw} {
+		if !autoplan.IsUnsupportedPrivilegeDialect(d) {
+			t.Fatalf("期望 IsUnsupportedPrivilegeDialect(%v) == true", d)
+		}
+	}
+	for _, d := range []execution.LaunchDialect{execution.DialectPOSIX, execution.DialectFish, execution.DialectCsh, execution.DialectUnknown} {
+		if autoplan.IsUnsupportedPrivilegeDialect(d) {
+			t.Fatalf("期望 IsUnsupportedPrivilegeDialect(%v) == false", d)
+		}
+	}
+
+	// 2. FormatPrivilegePolicy 对自定义 PromptPattern 必须输出完整 32 字节（64 位十六进制）SHA-256 摘要。
+	const pat = `(?i)custom-pass:\s*$`
+	suPol, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method: inventory.PrivilegePolicySu, PromptPattern: algebraic.Some(pat),
+	})
+	if err != nil {
+		t.Fatalf("NewPrivilegePolicy: %v", err)
+	}
+	wantSum := sha256.Sum256([]byte(pat))
+	wantTag := "su/non_interactive=false/prompt=" + hex.EncodeToString(wantSum[:])
+	if got := autoplan.FormatPrivilegePolicy(suPol); got != wantTag || len(strings.TrimPrefix(got, "su/non_interactive=false/prompt=")) != 64 {
+		t.Fatalf("FormatPrivilegePolicy 期望完整 64 字符 SHA-256 hex %q，实际=%q", wantTag, got)
+	}
+
+	// 3. DigestTargetPlans 必须绑定节点级 DefaultProfile，不同配置产出的摘要不可碰撞，无效配置须失败关闭。
+	connPlan := mustBuildAutoplanTestPlan(t)
+	assertTargetDefaultProfileDigest(t, connPlan)
+
+	// 4. DigestNodePrivilegePolicies 对节点匹配步骤数量编码边界敏感（增减匹配步骤或替换 PromptPattern 均致摘要失配）。
+	assertNodePrivilegeDigestStepBoundary(t, connPlan, suPol)
+}
+
+func mustBuildAutoplanTestPlan(t *testing.T) plan.SealedConnectionPlan {
+	t.Helper()
+	ch, _ := netaddr.ParseCanonicalHost("10.50.0.1")
+	ep, _ := netaddr.NewEndpoint(ch, 22)
+	u, _ := option.ParseUsername("ops")
+	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	unset := option.UnsetOptionLayer()
+	eff, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset, unset, unset, unset)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy: %v", err)
+	}
+	hop, err := plan.NewHopSpecFromAuth(0, "n-prof", u, auth, eff)
+	if err != nil {
+		t.Fatalf("NewHopSpecFromAuth: %v", err)
+	}
+	connPlan, err := plan.SealConnectionPlan(hop)
+	if err != nil {
+		t.Fatalf("SealConnectionPlan: %v", err)
+	}
+	return connPlan
+}
+
+func assertTargetDefaultProfileDigest(t *testing.T, connPlan plan.SealedConnectionPlan) {
+	t.Helper()
+	nid, _ := inventory.ParseNodeID("n-prof")
+	shProf, _ := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeInherit)
+	fishProf, _ := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect: algebraic.Some(execution.DialectFish), Interpreter: execution.InterpreterFish, Login: execution.LoginModeInherit,
+	})
+	dNone, err := autoplan.DigestTargetPlans([]autoplan.TargetMeta{{NodeID: nid, Plan: connPlan}})
+	if err != nil {
+		t.Fatalf("DigestTargetPlans(none): %v", err)
+	}
+	dSH, err := autoplan.DigestTargetPlans([]autoplan.TargetMeta{{NodeID: nid, Plan: connPlan, DefaultProfile: algebraic.Some(shProf)}})
+	if err != nil {
+		t.Fatalf("DigestTargetPlans(sh): %v", err)
+	}
+	dFish, err := autoplan.DigestTargetPlans([]autoplan.TargetMeta{{NodeID: nid, Plan: connPlan, DefaultProfile: algebraic.Some(fishProf)}})
+	if err != nil {
+		t.Fatalf("DigestTargetPlans(fish): %v", err)
+	}
+	if dNone.Equal(dSH) || dNone.Equal(dFish) || dSH.Equal(dFish) {
+		t.Fatalf("不同 TargetNode.DefaultProfile 必须产出不同 DigestTargetPlans: none=%s sh=%s fish=%s", dNone, dSH, dFish)
+	}
+	var zeroProf execution.LaunchProfile
+	if _, err := autoplan.DigestTargetPlans([]autoplan.TargetMeta{{NodeID: nid, Plan: connPlan, DefaultProfile: algebraic.Some(zeroProf)}}); !errors.Is(err, autoplan.ErrInvalidRequest) {
+		t.Fatalf("无效 DefaultProfile 期望 ErrInvalidRequest，实际=%v", err)
+	}
+}
+
+func assertNodePrivilegeDigestStepBoundary(t *testing.T, connPlan plan.SealedConnectionPlan, suPol inventory.PrivilegePolicy) {
+	t.Helper()
+	tagA, _ := inventory.ParseTag("role-a")
+	tagB, _ := inventory.ParseTag("role-b")
+	sh, _ := playbook.NewStepShell(playbook.StepShellSpec{Command: "id"})
+	sid1, _ := playbook.ParseStepID("s1")
+	sid2, _ := playbook.ParseStepID("s2")
+	st1, _ := playbook.NewStep(playbook.StepSpec{ID: sid1, Name: "s1", Action: sh, WhenTags: []inventory.Tag{tagA}})
+	st2, _ := playbook.NewStep(playbook.StepSpec{ID: sid2, Name: "s2", Action: sh, WhenTags: []inventory.Tag{tagB}})
+	pbID, _ := playbook.ParsePlaybookID("pb-priv-bound")
+	sel, _ := playbook.NewTargetSelector(playbook.TargetSelectorSpec{All: true})
+	pb, err := playbook.NewPlaybook(playbook.PlaybookSpec{
+		Version: playbook.VersionV2, ID: pbID, Name: "priv boundary", OnError: playbook.OnErrorFailFast,
+		Target: sel, Steps: algebraic.NewNonEmpty(st1, st2),
+	})
+	if err != nil {
+		t.Fatalf("NewPlaybook: %v", err)
+	}
+	n1, _ := inventory.ParseNodeID("n1")
+	n2, _ := inventory.ParseNodeID("n2")
+	noneP := algebraic.None[inventory.PrivilegePolicy]()
+	d1, err := autoplan.DigestNodePrivilegePolicies(pb, []autoplan.TargetMeta{
+		{NodeID: n1, Plan: connPlan, Tags: []inventory.Tag{tagA, tagB}, Privilege: algebraic.Some(suPol)},
+		{NodeID: n2, Plan: connPlan, Privilege: algebraic.Some(suPol)},
+	}, noneP, noneP)
+	if err != nil {
+		t.Fatalf("DigestNodePrivilegePolicies(2,0): %v", err)
+	}
+	d2, err := autoplan.DigestNodePrivilegePolicies(pb, []autoplan.TargetMeta{
+		{NodeID: n1, Plan: connPlan, Tags: []inventory.Tag{tagA}, Privilege: algebraic.Some(suPol)},
+		{NodeID: n2, Plan: connPlan, Tags: []inventory.Tag{tagB}, Privilege: algebraic.Some(suPol)},
+	}, noneP, noneP)
+	if err != nil {
+		t.Fatalf("DigestNodePrivilegePolicies(1,1): %v", err)
+	}
+	if d1.Equal(d2) {
+		t.Fatalf("不同节点匹配步骤分布（2+0 vs 1+1）必须产出不同摘要: %s", d1)
 	}
 }

@@ -30,9 +30,9 @@ const MaxPrivilegeProbeOutputBytes uint64 = 4096
 
 const nodePrivilegeDigestDomainTag = "xops.automation.node_privilege.v1"
 
-// IsUnsupportedPrivilegeDialect 报告给定外层方言是否为不支持 POSIX 提权的 Windows 方言（PowerShell/Cmd）。
+// IsUnsupportedPrivilegeDialect 报告给定外层方言是否为不支持 POSIX 提权的非 Unix/原始方言（PowerShell/Cmd/Raw）。
 func IsUnsupportedPrivilegeDialect(d execution.LaunchDialect) bool {
-	return d == execution.DialectPowerShell || d == execution.DialectCmd
+	return d == execution.DialectPowerShell || d == execution.DialectCmd || d == execution.DialectRaw
 }
 
 // ResolveEffectivePrivilege 按严格优先序（CLI > Playbook step > Playbook settings > Node > None）求解生效提权策略；
@@ -87,7 +87,7 @@ func ParseAutoProbePrivilegeMethod(stdout string) (ports.PrivilegeMethod, bool) 
 	return ports.PrivilegeMethodInvalid, false
 }
 
-// FormatPrivilegePolicy 将持久化提权策略格式化为确定性绑定参数串（对自定义正则仅记录 SHA-256 前缀避免原文泄漏）。
+// FormatPrivilegePolicy 将持久化提权策略格式化为确定性绑定参数串（对自定义正则仅记录完整 32 字节 SHA-256 十六进制摘要避免原文泄漏）。
 func FormatPrivilegePolicy(p inventory.PrivilegePolicy) string {
 	if !p.IsValid() {
 		return "invalid"
@@ -95,7 +95,7 @@ func FormatPrivilegePolicy(p inventory.PrivilegePolicy) string {
 	s := p.Method().String() + "/non_interactive=" + strconv.FormatBool(p.NonInteractive())
 	if pat, ok := p.PromptPattern().Get(); ok {
 		sum := sha256.Sum256([]byte(pat))
-		s += "/prompt=" + hex.EncodeToString(sum[:8])
+		s += "/prompt=" + hex.EncodeToString(sum[:])
 	}
 	return s
 }
@@ -177,10 +177,14 @@ func writeNodePrivilegeHash(
 	} else {
 		writeLenPrefixed(w, "none")
 	}
+	matched := make([]playbook.Step, 0, len(steps))
 	for _, st := range steps {
-		if !st.MatchesTags(target.Tags) {
-			continue
+		if st.MatchesTags(target.Tags) {
+			matched = append(matched, st)
 		}
+	}
+	writeUint64BE(w, uint64(len(matched)))
+	for _, st := range matched {
 		writeLenPrefixed(w, st.ID().String())
 		if err := writeActionPrivilegeHash(w, st.Action(), cliPriv, settingsPriv, target.Privilege); err != nil {
 			return err

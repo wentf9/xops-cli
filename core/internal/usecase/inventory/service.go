@@ -242,17 +242,20 @@ func virtualHostsToJumpNodes(vhs []ports.OpenSSHVirtualHost) ([]inventory.OpenSS
 }
 
 // resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
-// 任一单库或路由存储控制器的 ControlFor/Status 失败或返回 nil 均在写路径严格失败关闭报错，
-// 仅当三源均未配置时才回退 base.KnownStores()。
-func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inventory.Graph) ([]string, error) {
+// 任一单库或路由存储控制器的 ControlFor/Status 失败或返回 nil 均在写路径严格失败关闭报错；
+// 只要配置了 knownStores / vaultControl / vaultControlRouter 任一权威源，authoritative 恒为 true
+// （即使其返回空列表也须强制执行 ValidateSecretStores(nil) 拒绝未知凭据仓引用）；
+// 仅三源均未配置时才回退 base.KnownStores()（若非空视作 authoritative=true）。
+func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inventory.Graph) ([]string, bool, error) {
 	if len(s.knownStores) == 0 && s.vaultControl == nil && s.vaultControlRouter == nil {
-		return base.KnownStores(), nil
+		fallback := base.KnownStores()
+		return fallback, len(fallback) > 0, nil
 	}
 	vaultStores, err := s.collectLiveVaultKnownStores(ctx)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
-	return credential.MergeSortedUniqueStrings(s.knownStores, vaultStores), nil
+	return credential.MergeSortedUniqueStrings(s.knownStores, vaultStores), true, nil
 }
 
 func (s *Service) collectLiveVaultKnownStores(ctx context.Context) ([]string, error) {
@@ -302,14 +305,23 @@ func (s *Service) buildValidatedGraph(ctx context.Context, base inventory.Graph,
 	return s.buildValidatedGraphWithOpenSSH(ctx, base, hosts, idents, nodes, openSSH)
 }
 func (s *Service) buildValidatedGraphWithOpenSSH(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node, openSSH []inventory.OpenSSHJumpNode) (inventory.Graph, error) {
-	knownStores, err := s.resolveAuthoritativeKnownStores(ctx, base)
+	knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(ctx, base)
 	if err != nil {
 		return zeroVal[inventory.Graph](), err
 	}
-	return inventory.NewGraph(inventory.GraphSpec{
+	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: hosts, Identities: idents, Nodes: nodes,
 		OpenSSHNodes: filterReachableOpenSSHNodes(nodes, openSSH), KnownStores: knownStores, MaxJumpDepth: s.maxJumpDepth,
 	})
+	if err != nil {
+		return zeroVal[inventory.Graph](), err
+	}
+	if authoritative && len(knownStores) == 0 {
+		if err := g.ValidateSecretStores(nil); err != nil {
+			return zeroVal[inventory.Graph](), err
+		}
+	}
+	return g, nil
 }
 
 // filterReachableOpenSSHNodes 提取从托管节点 ProxyJump 边按跨命名空间规则可达的 OpenSSH 节点闭包：

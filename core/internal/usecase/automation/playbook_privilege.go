@@ -148,7 +148,7 @@ func (rc *playbookRunContext) runPrivilegedInLease(
 }
 
 // reprojectPrivilegeCommandInLease 对未知外层方言且注入 ShellProbe 的节点按 NodeID 缓存探测一次外层方言，
-// 对 Windows 方言（PowerShell/Cmd）立即失败关闭返回 ports.ErrUnsupported，其余合法 Unix 方言重投影至 CommandPlan。
+// 对不支持提权的外层方言（PowerShell/Cmd/Raw）立即失败关闭返回 ports.ErrUnsupported，其余合法 Unix 方言重投影至 CommandPlan。
 func (rc *playbookRunContext) reprojectPrivilegeCommandInLease(
 	ctx context.Context,
 	lease *pool.Lease,

@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -60,49 +61,149 @@ func CompileCommandPlan(in CommandPlanInput) (execution.CommandPlan, error) {
 	return cp, nil
 }
 
-// PrivilegeInput 描述编译 MCP 提权执行请求所需的无状态参数。
+// PrivilegeInput 描述编译 MCP 提权执行请求所需的无状态参数与节点持久化回退元数据。
 type PrivilegeInput struct {
-	Command         CommandPlanInput
-	PrivilegeMethod algebraic.Option[ports.PrivilegeMethod]
-	TargetUser      string
-	NonInteractive  bool
-	PasswordRef     string
+	Command                  CommandPlanInput
+	PrivilegeMethod          algebraic.Option[string]
+	TargetUser               string
+	NonInteractive           algebraic.Option[bool]
+	PasswordRef              string
+	NodePrivilege            algebraic.Option[inventory.PrivilegePolicy]
+	NodePrivilegePasswordRef algebraic.Option[secret.Ref]
 }
 
-// BuildPrivilegeReq 解析提权方式、目标用户、可选凭据引用与命令计划，返回规范 ports.PrivilegeRequest。
-func BuildPrivilegeReq(in PrivilegeInput) (ports.PrivilegeRequest, algebraic.Option[secret.Ref], error) {
-	zeroReq, zeroRef := ZeroVal[ports.PrivilegeRequest](), algebraic.None[secret.Ref]()
-	method, ok := in.PrivilegeMethod.Get()
-	if !ok || !method.IsValid() {
-		return zeroReq, zeroRef, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "privilege_method"))
-	}
+// CompiledPrivilegeSpec 封装 MCP exec_privileged 编译后的规范提权参数：
+// 显式具体提权方式（sudo/su/doas）填充 Privilege，节点策略回退或 method=auto 填充 Policy + Command（两者互斥）。
+type CompiledPrivilegeSpec struct {
+	Privilege   ports.PrivilegeRequest
+	Policy      algebraic.Option[inventory.PrivilegePolicy]
+	Command     algebraic.Option[execution.CommandPlan]
+	TargetUser  algebraic.Option[option.Username]
+	Timeout     algebraic.Option[algebraic.Duration]
+	PasswordRef algebraic.Option[secret.Ref]
+}
+
+// BuildPrivilegeReq 解析提权方式（支持显式 sudo/su/doas/auto 与节点持久化 PrivilegePolicy 回退）、
+// 目标用户、可选凭据引用（支持节点 PrivilegePasswordRef 回退）与命令计划，返回规范 CompiledPrivilegeSpec。
+func BuildPrivilegeReq(in PrivilegeInput) (CompiledPrivilegeSpec, error) {
 	cp, err := CompileCommandPlan(in.Command)
 	if err != nil {
-		return zeroReq, zeroRef, err
+		return CompiledPrivilegeSpec{}, err
 	}
-	var targetUser algebraic.Option[option.Username]
-	if in.TargetUser != "" {
-		u, uErr := option.ParseUsername(in.TargetUser)
-		if uErr != nil {
-			return zeroReq, zeroRef, domi18n.WrapS(protocol.ErrInvalidParams, uErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_user"))
+	targetUser, err := parseOptionalTargetUser(in.TargetUser)
+	if err != nil {
+		return CompiledPrivilegeSpec{}, err
+	}
+	pwRef, err := resolvePrivilegePasswordRef(in.PasswordRef, in.NodePrivilegePasswordRef)
+	if err != nil {
+		return CompiledPrivilegeSpec{}, err
+	}
+	rawMethod, hasMethod := in.PrivilegeMethod.Get()
+	if !hasMethod {
+		return compileInheritedPrivilegePolicy(cp, targetUser, in.Command.Timeout, pwRef, in.NonInteractive, in.NodePrivilege)
+	}
+	if rawMethod == "auto" {
+		return compileAutoPrivilegePolicy(cp, targetUser, in.Command.Timeout, pwRef, in.NonInteractive, in.NodePrivilege)
+	}
+	return compileConcretePrivilegeSpec(rawMethod, cp, targetUser, in.Command.Timeout, pwRef, in.NonInteractive)
+}
+
+func parseOptionalTargetUser(raw string) (algebraic.Option[option.Username], error) {
+	if raw == "" {
+		return algebraic.None[option.Username](), nil
+	}
+	u, err := option.ParseUsername(raw)
+	if err != nil {
+		return algebraic.None[option.Username](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_user"))
+	}
+	return algebraic.Some(u), nil
+}
+
+func resolvePrivilegePasswordRef(explicit string, nodeFallback algebraic.Option[secret.Ref]) (algebraic.Option[secret.Ref], error) {
+	if explicit == "" {
+		return nodeFallback, nil
+	}
+	ref, err := secret.ParseRef(explicit)
+	if err != nil {
+		return algebraic.None[secret.Ref](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
+	}
+	return algebraic.Some(ref), nil
+}
+
+func compileInheritedPrivilegePolicy(
+	cp execution.CommandPlan,
+	targetUser algebraic.Option[option.Username],
+	timeout algebraic.Option[algebraic.Duration],
+	pwRef algebraic.Option[secret.Ref],
+	nonInteractiveOpt algebraic.Option[bool],
+	nodePrivOpt algebraic.Option[inventory.PrivilegePolicy],
+) (CompiledPrivilegeSpec, error) {
+	nodePol, hasNodePol := nodePrivOpt.Get()
+	if !hasNodePol || !nodePol.IsValid() {
+		return CompiledPrivilegeSpec{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "privilege_method"))
+	}
+	effPol := nodePol
+	if nonInt, hasNonInt := nonInteractiveOpt.Get(); hasNonInt && nonInt != nodePol.NonInteractive() {
+		var err error
+		effPol, err = inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+			Method: nodePol.Method(), NonInteractive: nonInt, PromptPattern: nodePol.PromptPattern(),
+		})
+		if err != nil {
+			return CompiledPrivilegeSpec{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 		}
-		targetUser = algebraic.Some(u)
 	}
-	var pwRef algebraic.Option[secret.Ref]
-	if in.PasswordRef != "" {
-		ref, rErr := secret.ParseRef(in.PasswordRef)
-		if rErr != nil {
-			return zeroReq, zeroRef, domi18n.WrapS(protocol.ErrInvalidParams, rErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
-		}
-		pwRef = algebraic.Some(ref)
+	return CompiledPrivilegeSpec{
+		Policy: algebraic.Some(effPol), Command: algebraic.Some(cp),
+		TargetUser: targetUser, Timeout: timeout, PasswordRef: pwRef,
+	}, nil
+}
+
+func compileAutoPrivilegePolicy(
+	cp execution.CommandPlan,
+	targetUser algebraic.Option[option.Username],
+	timeout algebraic.Option[algebraic.Duration],
+	pwRef algebraic.Option[secret.Ref],
+	nonInteractiveOpt algebraic.Option[bool],
+	nodePrivOpt algebraic.Option[inventory.PrivilegePolicy],
+) (CompiledPrivilegeSpec, error) {
+	nonInteractive := false
+	if v, ok := nonInteractiveOpt.Get(); ok {
+		nonInteractive = v
+	} else if np, ok := nodePrivOpt.Get(); ok && np.IsValid() && np.Method() == inventory.PrivilegePolicyAuto {
+		nonInteractive = np.NonInteractive()
 	}
-	privReq, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
-		Method: method, Command: cp, TargetUser: targetUser, NonInteractive: in.NonInteractive, Timeout: in.Command.Timeout,
+	pol, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{
+		Method: inventory.PrivilegePolicyAuto, NonInteractive: nonInteractive,
 	})
 	if err != nil {
-		return zeroReq, zeroRef, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+		return CompiledPrivilegeSpec{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 	}
-	return privReq, pwRef, nil
+	return CompiledPrivilegeSpec{
+		Policy: algebraic.Some(pol), Command: algebraic.Some(cp),
+		TargetUser: targetUser, Timeout: timeout, PasswordRef: pwRef,
+	}, nil
+}
+
+func compileConcretePrivilegeSpec(
+	rawMethod string,
+	cp execution.CommandPlan,
+	targetUser algebraic.Option[option.Username],
+	timeout algebraic.Option[algebraic.Duration],
+	pwRef algebraic.Option[secret.Ref],
+	nonInteractiveOpt algebraic.Option[bool],
+) (CompiledPrivilegeSpec, error) {
+	method, err := ports.ParsePrivilegeMethod(rawMethod)
+	if err != nil {
+		return CompiledPrivilegeSpec{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_method"))
+	}
+	privReq, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+		Method: method, Command: cp, TargetUser: targetUser,
+		NonInteractive: nonInteractiveOpt.OrElse(false), Timeout: timeout,
+	})
+	if err != nil {
+		return CompiledPrivilegeSpec{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+	}
+	return CompiledPrivilegeSpec{Privilege: privReq, PasswordRef: pwRef}, nil
 }
 
 // EncodeExecResult 将单命令或提权执行输出编码为规范 MCP CallToolResult。
