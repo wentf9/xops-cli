@@ -1,0 +1,245 @@
+package transform
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"strings"
+
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
+	"github.com/wentf9/xops-cli/internal/i18n"
+	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
+	"github.com/wentf9/xops-cli/internal/migrate/transform/internal/xformutil"
+)
+
+// TransformConfig 执行纯函数无副作用配置转换，将旧版 Schema v2（LegacyConfig）转换为 XOps v2 ConfigMigrationPlan：
+//   - 确定性重映射不合规的旧资产/存储/凭据标识符并级联更新全图引用；
+//   - 按 INV-F1 优先级补算私钥公钥指纹（Manual -> .pub -> 委派解密 -> Blocking/剥离）；
+//   - 映射全部 5 种凭据库、6 种认证方式、6 态 SudoMode 与 prompt_pattern 下推、52+5 OpenSSH 选项、护栏、执行环境与 MCP；
+//   - 所有残余不兼容项与忽略告警均结构化汇总至 Plan.Report（不直接中断规划，供向导确认或 CI 阻断裁决）。
+func TransformConfig(
+	ctx context.Context,
+	legacy legacyschema.LegacyConfig,
+	opts ConfigTransformOptions,
+) (ConfigMigrationPlan, error) {
+	if ctx == nil {
+		return ConfigMigrationPlan{}, i18n.EF(ErrTransformFailed, i18n.KeyMigrateSchemaNilContext)
+	}
+	if err := ctx.Err(); err != nil {
+		return ConfigMigrationPlan{}, err
+	}
+
+	rep := &reportBuilder{}
+	recordUnknownFields(legacy.UnknownFields, rep)
+
+	remapper, err := buildRemapState(legacy, opts, rep)
+	if err != nil {
+		return ConfigMigrationPlan{}, err
+	}
+	vaultState := transformVault(legacy.Credential, opts, remapper, rep)
+
+	hostsDTO := transformHosts(legacy.Hosts, remapper, rep)
+	identsDTO, err := transformIdentities(ctx, legacy.Identities, opts, remapper, vaultState, rep)
+	if err != nil {
+		return ConfigMigrationPlan{}, err
+	}
+	nodesDTO, hostToNodes, err := transformNodes(legacy, opts, remapper, vaultState, rep)
+	if err != nil {
+		return ConfigMigrationPlan{}, err
+	}
+
+	globalOptsDTO, err := transformSSHOptions("ssh_options", legacy.SSHOptions, opts, remapper.remapProxyJumpHost, rep)
+	if err != nil {
+		return ConfigMigrationPlan{}, err
+	}
+	globalExecDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("execution", legacy.Execution, rep))
+	policyDTO := transformGuardrail(legacy.Guardrail, opts, remapper, rep)
+	mcpDTO := transformMCP(legacy.MCP, rep)
+
+	doc := yamlcodec.ConfigDocument{
+		Version:   yamlcodec.SchemaVersionV2,
+		Vault:     vaultState.vaultDTO,
+		Policy:    policyDTO,
+		Options:   globalOptsDTO,
+		Execution: globalExecDTO,
+		MCP:       mcpDTO,
+		Inventory: yamlcodec.InventoryConfigDTO{
+			KnownStores: vaultState.knownStores,
+			Hosts:       hostsDTO,
+			Identities:  identsDTO,
+			Nodes:       nodesDTO,
+		},
+	}
+
+	return ConfigMigrationPlan{
+		Document:         doc,
+		SecretMigrations: vaultState.sortedDedupTasks(),
+		Remaps:           remapper.sortedRemaps(),
+		HostToNodeIDs:    hostToNodes,
+		NodeIDRemaps:     xformutil.BuildNodeRemapLookup(remapper.nodeMap, remapper.nodeAliasOwner),
+		TagRemaps:        xformutil.BuildDiffMap(remapper.tagMap),
+		Report:           rep.build(),
+	}, nil
+}
+
+func transformHosts(
+	legacyHosts map[string]legacyschema.LegacyHost,
+	remapper *remapState,
+	rep *reportBuilder,
+) map[string]yamlcodec.HostDTO {
+	if len(legacyHosts) == 0 {
+		return nil
+	}
+	out := make(map[string]yamlcodec.HostDTO, len(legacyHosts))
+	for _, oldID := range slices.Sorted(maps.Keys(legacyHosts)) {
+		h := legacyHosts[oldID]
+		newID := remapper.hostMap[oldID]
+		if _, err := netaddr.ParseCanonicalHost(h.Address); err != nil {
+			rep.add(SeverityBlocking, IncompatInvalidReference, "hosts."+oldID+".address", i18n.NewMessage(
+				i18n.KeyMigrateSchemaInvalidFieldValue,
+				i18n.BoundStr("value", h.Address),
+				i18n.Str("field", "address"),
+				i18n.BoundStr("section", "hosts."+oldID),
+			))
+		}
+		dto := yamlcodec.HostDTO{
+			Address: h.Address,
+			Aliases: xformutil.CollectMappedAliases(h.Alias, newID, remapper.hostAliasMap),
+		}
+		if h.HasPort && h.Port > 0 {
+			p := h.Port
+			dto.Port = &p
+		}
+		out[newID] = dto
+	}
+	return out
+}
+
+func transformNodes(
+	legacy legacyschema.LegacyConfig,
+	opts ConfigTransformOptions,
+	remapper *remapState,
+	vaultState *vaultTransformState,
+	rep *reportBuilder,
+) (map[string]yamlcodec.NodeDTO, map[string][]string, error) {
+	if len(legacy.Nodes) == 0 {
+		return nil, nil, nil
+	}
+	out := make(map[string]yamlcodec.NodeDTO, len(legacy.Nodes))
+	hostToNodes := make(map[string][]string)
+	anySuInherited := false
+	anyNonSuEscalation := false
+
+	for _, oldID := range slices.Sorted(maps.Keys(legacy.Nodes)) {
+		node := legacy.Nodes[oldID]
+		newID := remapper.nodeMap[oldID]
+		hostID, oldHostID := resolveNodeHostRef(oldID, node.HostRef, remapper, rep)
+		identID := resolveNodeIdentityRef(oldID, node.IdentityRef, remapper, rep)
+
+		privRes := applyNodePrivilege(oldID, node, legacy.PasswordPromptPattern, rep)
+		anySuInherited = anySuInherited || privRes.UsedGlobal
+		anyNonSuEscalation = anyNonSuEscalation || privRes.NonSuEscalation
+
+		privRef, err := vaultState.resolveSecretRef(node.PrivilegePasswordRef, SecretPurposeNodePrivilege, "nodes."+oldID+".privilege_password_ref")
+		if err != nil {
+			return nil, nil, err
+		}
+		proxyDTO, proxyErr := xformutil.BuildNodeProxyDTO(node.ProxyJump, remapper.remapProxyJumpHost)
+		if proxyErr != nil {
+			rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldID+".proxy_jump", i18n.NewMessage(
+				i18n.KeyMigrateSchemaInvalidFieldValue,
+				i18n.BoundStr("value", node.ProxyJump),
+				i18n.Str("field", "proxy_jump"),
+				i18n.BoundStr("section", "nodes."+oldID),
+			))
+		}
+		optsDTO, err := transformSSHOptions("nodes."+oldID+".ssh_options", node.SSHOptions, opts, remapper.remapProxyJumpHost, rep)
+		if err != nil {
+			return nil, nil, err
+		}
+		execDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("nodes."+oldID+".execution", node.Execution, rep))
+
+		out[newID] = yamlcodec.NodeDTO{
+			Host:                 hostID,
+			Identity:             identID,
+			Aliases:              xformutil.CollectMappedAliases(node.Alias, newID, remapper.nodeAliasMap),
+			Tags:                 xformutil.CollectMappedTags(node.Tags, remapper.tagMap),
+			Proxy:                proxyDTO,
+			Execution:            execDTO,
+			Options:              optsDTO,
+			Privilege:            privRes.DTO,
+			PrivilegePasswordRef: privRef,
+		}
+		xformutil.IndexHostToNode(hostToNodes, oldHostID, hostID, newID, legacy.Hosts, remapper.hostAliasMap)
+	}
+
+	if strings.TrimSpace(legacy.PasswordPromptPattern) != "" && (!anySuInherited || anyNonSuEscalation) {
+		rep.add(SeverityWarning, IncompatIgnoredField, "password_prompt_pattern", i18n.NewMessage(
+			domi18n.KeyCommonMutuallyExclusive,
+			i18n.Str("first", "sudo"),
+			i18n.Str("second", "password_prompt_pattern"),
+		))
+	}
+
+	xformutil.FinalizeHostToNodes(hostToNodes)
+	if len(hostToNodes) == 0 {
+		hostToNodes = nil
+	}
+	return out, hostToNodes, nil
+}
+
+func applyNodePrivilege(oldNodeID string, node legacyschema.LegacyNode, globalPat string, rep *reportBuilder) xformutil.NodePrivilegeOutcome {
+	res := xformutil.BuildNodePrivilegeDTO(node, globalPat)
+	if res.DroppedModeLabel != "" {
+		rep.add(SeverityWarning, IncompatIgnoredField, "nodes."+oldNodeID+".password_prompt_pattern", i18n.NewMessage(
+			domi18n.KeyCommonMutuallyExclusive,
+			i18n.BoundStr("first", res.DroppedModeLabel),
+			i18n.Str("second", "password_prompt_pattern"),
+		))
+	}
+	if res.InvalidPromptPattern != "" {
+		rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldNodeID+".password_prompt_pattern", i18n.NewMessage(
+			i18n.KeyMigrateSchemaInvalidFieldValue,
+			i18n.BoundStr("value", res.InvalidPromptPattern),
+			i18n.Str("field", "password_prompt_pattern"),
+			i18n.BoundStr("section", "nodes."+oldNodeID),
+		))
+	}
+	return res
+}
+
+func resolveNodeHostRef(oldNodeID, rawHostRef string, remapper *remapState, rep *reportBuilder) (newHostID, oldHostID string) {
+	if mapped, ok := remapper.hostMap[rawHostRef]; ok {
+		return mapped, rawHostRef
+	}
+	if byAlias, ok := remapper.hostAliasToID[rawHostRef]; ok {
+		for k, v := range remapper.hostMap {
+			if v == byAlias {
+				return byAlias, k
+			}
+		}
+		return byAlias, ""
+	}
+	rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldNodeID+".host_ref", i18n.NewMessage(
+		i18n.KeyMigrateTransformInvalidRef,
+		i18n.BoundStr("entity", "nodes."+oldNodeID),
+		i18n.Str("kind", "host"),
+		i18n.BoundStr("target", rawHostRef),
+	))
+	return rawHostRef, ""
+}
+
+func resolveNodeIdentityRef(oldNodeID, rawIdentRef string, remapper *remapState, rep *reportBuilder) string {
+	if mapped, ok := remapper.identMap[rawIdentRef]; ok {
+		return mapped
+	}
+	rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldNodeID+".identity_ref", i18n.NewMessage(
+		i18n.KeyMigrateTransformInvalidRef,
+		i18n.BoundStr("entity", "nodes."+oldNodeID),
+		i18n.Str("kind", "identity"),
+		i18n.BoundStr("target", rawIdentRef),
+	))
+	return rawIdentRef
+}
