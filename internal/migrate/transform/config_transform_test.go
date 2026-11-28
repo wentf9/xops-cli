@@ -116,6 +116,7 @@ identities:
   kbd_id:
     user: multi
     auth_type: keyboard-interactive
+    login_password_ref: { store_id: local, item_id: kbd_login_pw }
     otp:
       command: /usr/local/bin/otp-gen
       args: ["--totp"]
@@ -277,6 +278,9 @@ func assertVaultAndPolicyRoundTrip(t *testing.T, doc yamlcodec.ConfigDocument) {
 	if doc.Policy == nil || doc.Policy.Guardrail == nil || doc.Policy.Guardrail.ApprovalThreshold != "dangerous" {
 		t.Fatalf("critical 未归一化为 dangerous: %+v", doc.Policy)
 	}
+	if doc.Policy.Guardrail.AuditLog != "" {
+		t.Fatalf("ADR-018 §1.1 严禁拷贝旧 guardrail.audit_log 至 v2: %q", doc.Policy.Guardrail.AuditLog)
+	}
 	if doc.MCP == nil || doc.MCP.TransferRoot != "~/.xops/mcp-transfers" || doc.MCP.Auth == nil ||
 		doc.MCP.Auth.TokenFile != "~/.xops/mcp.token" || doc.MCP.Auth.TokenEnv != "" {
 		t.Fatalf("MCP 映射异常: %+v", doc.MCP)
@@ -302,7 +306,7 @@ func assertNodesAndAuthRoundTrip(t *testing.T, doc yamlcodec.ConfigDocument, gra
 	if len(plan.HostToNodeIDs["10.0.1.10"]) != 6 || len(plan.HostToNodeIDs["app-primary"]) != 6 {
 		t.Fatalf("HostToNodeIDs 反向索引缺失: %+v", plan.HostToNodeIDs)
 	}
-	if len(plan.SecretMigrations) != 6 {
+	if len(plan.SecretMigrations) != 7 {
 		t.Fatalf("SecretMigrations 数量异常: got=%d tasks=%+v", len(plan.SecretMigrations), plan.SecretMigrations)
 	}
 }
@@ -317,6 +321,12 @@ func assertIdentitiesAuthDTO(t *testing.T, idents map[string]yamlcodec.IdentityD
 	}
 	if idents["otp_id"].Auth.Kind != "keyboard_interactive" || len(idents["otp_id"].Auth.Rules) != 1 {
 		t.Fatalf("otp -> keyboard_interactive 映射异常: %+v", idents["otp_id"].Auth)
+	}
+	kbd := idents["kbd_id"].Auth
+	if kbd.Kind != "keyboard_interactive" || len(kbd.Rules) != 4 ||
+		kbd.Rules[0].Kind != "secret_ref" || kbd.Rules[0].SecretRef == nil ||
+		kbd.Rules[0].SecretRef.Store != "local" || kbd.Rules[0].SecretRef.Item != "kbd_login_pw" {
+		t.Fatalf("keyboard-interactive login_password_ref 投影异常: %+v", kbd)
 	}
 }
 

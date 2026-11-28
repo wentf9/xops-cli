@@ -5,7 +5,6 @@ import (
 	"encoding"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
@@ -77,14 +76,23 @@ func (c IncompatCategory) IsValid() bool {
 	}
 }
 
-func (c IncompatCategory) IsZero() bool   { return !c.IsValid() }
-func (c IncompatCategory) String() string { return enumString(c) }
+// IsZero 报告分类是否为无效零值。
+func (c IncompatCategory) IsZero() bool { return !c.IsValid() }
+
+// String 返回分类的规范小写文本，无效值返回 "invalid"。
+func (c IncompatCategory) String() string { return xformutil.EnumString(c) }
+
+// AppendText 实现 encoding.TextAppender，非法零值失败关闭。
 func (c IncompatCategory) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, c, "incompat_category")
+	return xformutil.AppendEnumText(b, c, "incompat_category")
 }
+
+// MarshalText 实现 encoding.TextMarshaler，非法零值失败关闭。
 func (c IncompatCategory) MarshalText() ([]byte, error) { return c.AppendText(nil) }
+
+// UnmarshalText 实现 encoding.TextUnmarshaler，非法值重置为零值并报错。
 func (c *IncompatCategory) UnmarshalText(t []byte) error {
-	return unmarshalEnumText(c, t, "incompat_category")
+	return xformutil.UnmarshalEnumText(c, t, "incompat_category")
 }
 
 // Severity 标识单条迁移诊断条目的严重等级；零值 SeverityInvalid 失败关闭。
@@ -93,14 +101,10 @@ func (c *IncompatCategory) UnmarshalText(t []byte) error {
 type Severity string
 
 const (
-	// SeverityInvalid 表示未初始化的无效严重等级（失败关闭零值）。
-	SeverityInvalid Severity = ""
-	// SeverityBlocking 表示阻断迁移落盘的未决不兼容项（须经向导确认、显式参数放行或人工修复）。
-	SeverityBlocking Severity = "blocking"
-	// SeverityWarning 表示非阻断告警（如已忽略的 cache_ttl/旧 mcp 超时、未知字段或已同意的收紧/重映射）。
-	SeverityWarning Severity = "warning"
-	// SeverityInfo 表示纯信息提示（如本地成功补算公钥指纹、用户显式覆盖的标识符重映射）。
-	SeverityInfo Severity = "info"
+	SeverityInvalid  Severity = ""         // 未初始化的无效严重等级（失败关闭零值）
+	SeverityBlocking Severity = "blocking" // 阻断迁移落盘的未决不兼容项（须经向导确认、显式参数放行或人工修复）
+	SeverityWarning  Severity = "warning"  // 非阻断告警（已忽略字段或已同意的收紧/重映射）
+	SeverityInfo     Severity = "info"     // 纯信息提示（本地补算指纹或显式覆盖重映射）
 )
 
 // IsValid 报告严重等级是否有效（零值返回 false）。
@@ -108,11 +112,24 @@ func (s Severity) IsValid() bool {
 	return s == SeverityBlocking || s == SeverityWarning || s == SeverityInfo
 }
 
-func (s Severity) IsZero() bool                        { return !s.IsValid() }
-func (s Severity) String() string                      { return enumString(s) }
-func (s Severity) AppendText(b []byte) ([]byte, error) { return appendEnumText(b, s, "severity") }
-func (s Severity) MarshalText() ([]byte, error)        { return s.AppendText(nil) }
-func (s *Severity) UnmarshalText(t []byte) error       { return unmarshalEnumText(s, t, "severity") }
+// IsZero 报告严重等级是否为无效零值。
+func (s Severity) IsZero() bool { return !s.IsValid() }
+
+// String 返回严重等级规范小写文本，无效值返回 "invalid"。
+func (s Severity) String() string { return xformutil.EnumString(s) }
+
+// AppendText 实现 encoding.TextAppender，非法零值失败关闭。
+func (s Severity) AppendText(b []byte) ([]byte, error) {
+	return xformutil.AppendEnumText(b, s, "severity")
+}
+
+// MarshalText 实现 encoding.TextMarshaler，非法零值失败关闭。
+func (s Severity) MarshalText() ([]byte, error) { return s.AppendText(nil) }
+
+// UnmarshalText 实现 encoding.TextUnmarshaler，非法值重置为零值并报错。
+func (s *Severity) UnmarshalText(t []byte) error {
+	return xformutil.UnmarshalEnumText(s, t, "severity")
+}
 
 // RemapKind 标识被确定性重映射的旧标识符所属实体类别；零值 RemapKindInvalid 失败关闭。
 //
@@ -120,16 +137,16 @@ func (s *Severity) UnmarshalText(t []byte) error       { return unmarshalEnumTex
 type RemapKind string
 
 const (
-	RemapKindInvalid    RemapKind = ""
-	RemapKindHost       RemapKind = "host"
-	RemapKindHostAlias  RemapKind = "host_alias"
-	RemapKindIdentity   RemapKind = "identity"
-	RemapKindNode       RemapKind = "node"
-	RemapKindNodeAlias  RemapKind = "node_alias"
-	RemapKindTag        RemapKind = "tag"
-	RemapKindStore      RemapKind = "store"
-	RemapKindSecretItem RemapKind = "secret_item"
-	RemapKindRuleName   RemapKind = "rule_name"
+	RemapKindInvalid    RemapKind = ""            // 未初始化的重映射实体类别（失败关闭零值）
+	RemapKindHost       RemapKind = "host"        // 主机 ID 重映射
+	RemapKindHostAlias  RemapKind = "host_alias"  // 主机别名重映射
+	RemapKindIdentity   RemapKind = "identity"    // 认证身份 ID 重映射
+	RemapKindNode       RemapKind = "node"        // 托管节点 ID 重映射
+	RemapKindNodeAlias  RemapKind = "node_alias"  // 托管节点别名重映射
+	RemapKindTag        RemapKind = "tag"         // 节点标签重映射
+	RemapKindStore      RemapKind = "store"       // 凭据库存储名重映射
+	RemapKindSecretItem RemapKind = "secret_item" // 凭据库条目名重映射
+	RemapKindRuleName   RemapKind = "rule_name"   // keyboard-interactive 质询规则名重映射
 )
 
 // IsValid 报告重映射实体类别是否有效。
@@ -143,11 +160,24 @@ func (k RemapKind) IsValid() bool {
 	}
 }
 
-func (k RemapKind) IsZero() bool                        { return !k.IsValid() }
-func (k RemapKind) String() string                      { return enumString(k) }
-func (k RemapKind) AppendText(b []byte) ([]byte, error) { return appendEnumText(b, k, "remap_kind") }
-func (k RemapKind) MarshalText() ([]byte, error)        { return k.AppendText(nil) }
-func (k *RemapKind) UnmarshalText(t []byte) error       { return unmarshalEnumText(k, t, "remap_kind") }
+// IsZero 报告重映射实体类别是否为无效零值。
+func (k RemapKind) IsZero() bool { return !k.IsValid() }
+
+// String 返回重映射实体类别规范小写文本，无效值返回 "invalid"。
+func (k RemapKind) String() string { return xformutil.EnumString(k) }
+
+// AppendText 实现 encoding.TextAppender，非法零值失败关闭。
+func (k RemapKind) AppendText(b []byte) ([]byte, error) {
+	return xformutil.AppendEnumText(b, k, "remap_kind")
+}
+
+// MarshalText 实现 encoding.TextMarshaler，非法零值失败关闭。
+func (k RemapKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
+
+// UnmarshalText 实现 encoding.TextUnmarshaler，非法值重置为零值并报错。
+func (k *RemapKind) UnmarshalText(t []byte) error {
+	return xformutil.UnmarshalEnumText(k, t, "remap_kind")
+}
 
 // SecretPurpose 标识待迁移凭据在 XOps 配置中的语义用途；零值 SecretPurposeInvalid 失败关闭。
 //
@@ -155,13 +185,13 @@ func (k *RemapKind) UnmarshalText(t []byte) error       { return unmarshalEnumTe
 type SecretPurpose string
 
 const (
-	SecretPurposeInvalid         SecretPurpose = ""
-	SecretPurposeLoginPassword   SecretPurpose = "login_password"
-	SecretPurposeKeyPassphrase   SecretPurpose = "key_passphrase"
-	SecretPurposeTOTP            SecretPurpose = "totp_secret"
-	SecretPurposeChallengeSecret SecretPurpose = "challenge_secret"
-	SecretPurposeNodePrivilege   SecretPurpose = "privilege_password"
-	SecretPurposeMCPToken        SecretPurpose = "mcp_token"
+	SecretPurposeInvalid         SecretPurpose = ""                   // 未初始化的凭据用途（失败关闭零值）
+	SecretPurposeLoginPassword   SecretPurpose = "login_password"     // SSH 登录密码凭据
+	SecretPurposeKeyPassphrase   SecretPurpose = "key_passphrase"     // SSH 私钥解密口令凭据
+	SecretPurposeTOTP            SecretPurpose = "totp_secret"        // TOTP 二次验证种子凭据
+	SecretPurposeChallengeSecret SecretPurpose = "challenge_secret"   // keyboard-interactive 静态质询应答凭据
+	SecretPurposeNodePrivilege   SecretPurpose = "privilege_password" // 节点 sudo/su 提权密码凭据
+	SecretPurposeMCPToken        SecretPurpose = "mcp_token"          // MCP Bearer 认证令牌凭据
 )
 
 // IsValid 报告凭据用途是否有效。
@@ -175,51 +205,29 @@ func (p SecretPurpose) IsValid() bool {
 	}
 }
 
-func (p SecretPurpose) IsZero() bool   { return !p.IsValid() }
-func (p SecretPurpose) String() string { return enumString(p) }
+// IsZero 报告凭据用途是否为无效零值。
+func (p SecretPurpose) IsZero() bool { return !p.IsValid() }
+
+// String 返回凭据用途规范小写文本，无效值返回 "invalid"。
+func (p SecretPurpose) String() string { return xformutil.EnumString(p) }
+
+// AppendText 实现 encoding.TextAppender，非法零值失败关闭。
 func (p SecretPurpose) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, p, "secret_purpose")
+	return xformutil.AppendEnumText(b, p, "secret_purpose")
 }
+
+// MarshalText 实现 encoding.TextMarshaler，非法零值失败关闭。
 func (p SecretPurpose) MarshalText() ([]byte, error) { return p.AppendText(nil) }
+
+// UnmarshalText 实现 encoding.TextUnmarshaler，非法值重置为零值并报错。
 func (p *SecretPurpose) UnmarshalText(t []byte) error {
-	return unmarshalEnumText(p, t, "secret_purpose")
-}
-
-type validStringEnum interface {
-	~string
-	IsValid() bool
-}
-
-func enumString[T validStringEnum](v T) string {
-	if !v.IsValid() {
-		return "invalid"
-	}
-	return string(v)
-}
-
-func appendEnumText[T validStringEnum](b []byte, v T, kind string) ([]byte, error) {
-	if !v.IsValid() {
-		return nil, domi18n.EF(domi18n.ErrInvalidParam, domi18n.KeyCommonUnknownValue, domi18n.BoundStr("kind", kind), domi18n.BoundStr("value", string(v)))
-	}
-	return append(b, v...), nil
-}
-
-func unmarshalEnumText[T validStringEnum](dst *T, text []byte, kind string) error {
-	if dst == nil {
-		return domi18n.ErrNilReceiver
-	}
-	v := T(text)
-	if !v.IsValid() {
-		var zero T
-		*dst = zero
-		return domi18n.EF(domi18n.ErrInvalidParam, domi18n.KeyCommonUnknownValue, domi18n.BoundStr("kind", kind), domi18n.BoundStr("value", string(text)))
-	}
-	*dst = v
-	return nil
+	return xformutil.UnmarshalEnumText(p, t, "secret_purpose")
 }
 
 // ConfigTransformOptions 控制旧版 xops_config.yaml 纯函数转换的目标路径、放行策略、分项同意与只读回调。
 type ConfigTransformOptions struct {
+	// TargetDir 指定目标 v2 状态目录（如 <targetDir>），用于将相对 mcp.transfer_root 等目录规范化，消除相对 CWD 歧义。
+	TargetDir string
 	// TargetVaultKeyPath 指定 v2 offline_aead (unlock: key_file) 的新目标密钥文件路径（如 <targetDir>/vault.key），
 	// 严禁复用旧版 credentials.key。
 	TargetVaultKeyPath string
@@ -228,18 +236,26 @@ type ConfigTransformOptions struct {
 	// AllowLossy 为非交互/CI 放行开关：放行安全收紧、canonicalize_* 忽略、标识符重映射与无法补算指纹时剥离 passphrase_ref。
 	// 注意：不放行 pass/helper v1 存储（须显式指定 RehomeLegacyStoresTarget 或 KeepHelpersAsV2）。
 	AllowLossy bool
-	// 分项同意标志（供 TTY 向导逐类确认后重跑无副作用转换）。
-	AcceptGuardrailTighten       bool
-	IgnoreCanonicalize           bool
-	AcceptIDRemap                bool
+	// AcceptGuardrailTighten 分项同意将 guardrail.disabled/no_elicit_fallback 收紧为 fail-closed。
+	AcceptGuardrailTighten bool
+	// IgnoreCanonicalize 分项同意忽略 v2 暂不支持的 5 项 canonicalize_* OpenSSH 选项。
+	IgnoreCanonicalize bool
+	// AcceptIDRemap 分项同意将非法或冲突的旧标识符确定性重映射为合规 ASCII 标识。
+	AcceptIDRemap bool
+	// StripUnresolvedPassphraseRef 分项同意在无法补算 key_fingerprint 时剥离 passphrase_ref 并保留 key_path。
 	StripUnresolvedPassphraseRef bool
-	RehomeLegacyStoresTarget     string
-	KeepHelpersAsV2              bool
+	// RehomeLegacyStoresTarget 指定旧 pass/helper 存储凭据重入库的目标 v2 存储名；可与 KeepHelpersAsV2 组合使用（pass 重入库，helper 保留为 v2）。
+	RehomeLegacyStoresTarget string
+	// KeepHelpersAsV2 将旧 helper v1 存储转换为 v2 external_helper 声明；可与 RehomeLegacyStoresTarget 组合使用。
+	KeepHelpersAsV2 bool
 	// IDOverrides 允许显式覆盖特定旧标识符的目标 v2 名称。
-	// 优先匹配 "<kind>:<old>"（如 "host:旧主机"、"store:my/store"、"secret_item:my/store/item"），其次回退匹配 "<old>"。
+	// 优先匹配 "<kind>:<owner>/<old>" 或 "<kind>:<old>"（如 "host:旧主机"、"host_alias:h2/shared"、"secret_item:my/store/item"），其次回退匹配 "<old>"。
 	IDOverrides map[string]string
 	// ManualFingerprints 允许按旧或新 IdentityID 手工指定缺失的 SSH 公钥指纹（满足 INV-F1）。
 	ManualFingerprints map[string]inventory.KeyFingerprint
+	// SourcePathResolver 为可选纯只读路径锚定回调（零写副作用），将相对旧配置目录（SourceDir）的非模板
+	// Identity.key_path 与 mcp.token_file 锚定为规范绝对路径，确保跨目录迁移后 xops doctor/mcp 可直接定位。
+	SourcePathResolver func(rawPath string) (string, error)
 	// PubKeyReader 为可选只读回调（零写副作用），按 key_path 读取对应 "<key_path>.pub" 公钥内容。
 	PubKeyReader func(ctx context.Context, keyPath string) ([]byte, error)
 	// EncryptedKeyFingerprintResolver 为可选只读回调（零写副作用），由调用方结合

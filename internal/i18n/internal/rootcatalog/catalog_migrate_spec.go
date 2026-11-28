@@ -128,10 +128,14 @@ func lookupMigrate(id string) string {
 		return "legacy mcp setting {field} is ignored in v2"
 	case "migrate.transform.ignored_unknown_field":
 		return "unknown legacy field {field} in {section} will not be carried over to v2"
+	case "migrate.transform.ignored_audit_log":
+		return "legacy guardrail.audit_log={path} is kept in place and omitted in v2 to keep the new audit hash chain isolated"
 	case "migrate.transform.fingerprint_derived":
 		return "derived key_fingerprint {fingerprint} for identity {identity} from {source}"
 	case "migrate.transform.invalid_ref":
 		return "entity {entity} references undefined {kind} {target}"
+	case "migrate.transform.ambiguous_ref":
+		return "entity {entity} references ambiguous {kind} {target} shared by multiple legacy definitions"
 	case "migrate.apply.failed":
 		return "migration apply failed"
 	case "migrate.apply.target_exists":
@@ -160,6 +164,14 @@ func lookupMigrate(id string) string {
 		return "detected legacy environment variable {env}; v2 uses XOPS_HOME instead"
 	case "migrate.wizard.invalid_choice":
 		return "invalid selection {value}; please choose one of {allowed}"
+	case "migrate.wizard.prompt_passphrase":
+		return "Enter master passphrase to unlock legacy offline vault store {store}: "
+	case "migrate.wizard.prompt_new_passphrase":
+		return "Enter master passphrase for new v2 offline vault store {store}: "
+	case "migrate.wizard.confirm_new_passphrase":
+		return "Confirm master passphrase for new v2 offline vault store {store}: "
+	case "migrate.wizard.passphrase_mismatch":
+		return "master passphrase confirmation does not match"
 	case "migrate.cli.err.usage":
 		return "xops-migrate: invalid command-line arguments"
 	case "migrate.cli.err.unknown_command":
@@ -247,8 +259,10 @@ func errorKeysMigrate() []string {
 		"migrate.transform.ignored_cache_ttl",
 		"migrate.transform.ignored_mcp_field",
 		"migrate.transform.ignored_unknown_field",
+		"migrate.transform.ignored_audit_log",
 		"migrate.transform.fingerprint_derived",
 		"migrate.transform.invalid_ref",
+		"migrate.transform.ambiguous_ref",
 		"migrate.apply.failed",
 		"migrate.apply.target_exists",
 		"migrate.apply.phase1_failed",
@@ -263,6 +277,10 @@ func errorKeysMigrate() []string {
 		"migrate.wizard.canceled",
 		"migrate.wizard.legacy_env_hint",
 		"migrate.wizard.invalid_choice",
+		"migrate.wizard.prompt_passphrase",
+		"migrate.wizard.prompt_new_passphrase",
+		"migrate.wizard.confirm_new_passphrase",
+		"migrate.wizard.passphrase_mismatch",
 		"migrate.cli.err.usage",
 		"migrate.cli.err.unknown_command",
 		"migrate.cli.err.unknown_flag",
@@ -285,7 +303,6 @@ func displayKeysMigrate() []string {
 		"migrate.wizard.remap_row",
 		"migrate.wizard.prompt_store_action",
 		"migrate.wizard.prompt_fingerprint",
-		"migrate.wizard.prompt_passphrase",
 		"migrate.wizard.prompt_playbook_vars",
 		"migrate.wizard.progress_phase1",
 		"migrate.wizard.progress_phase2",

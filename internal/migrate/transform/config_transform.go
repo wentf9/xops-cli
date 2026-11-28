@@ -39,6 +39,9 @@ func TransformConfig(
 		return ConfigMigrationPlan{}, err
 	}
 	vaultState := transformVault(legacy.Credential, opts, remapper, rep)
+	if err := remapper.preallocateSecretItems(legacy, vaultState); err != nil {
+		return ConfigMigrationPlan{}, err
+	}
 
 	hostsDTO := transformHosts(legacy.Hosts, remapper, rep)
 	identsDTO, err := transformIdentities(ctx, legacy.Identities, opts, remapper, vaultState, rep)
@@ -56,7 +59,7 @@ func TransformConfig(
 	}
 	globalExecDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("execution", legacy.Execution, rep))
 	policyDTO := transformGuardrail(legacy.Guardrail, opts, remapper, rep)
-	mcpDTO := transformMCP(legacy.MCP, rep)
+	mcpDTO := transformMCP(legacy.MCP, opts, vaultState, rep)
 
 	doc := yamlcodec.ConfigDocument{
 		Version:   yamlcodec.SchemaVersionV2,
@@ -78,7 +81,7 @@ func TransformConfig(
 		SecretMigrations: vaultState.sortedDedupTasks(),
 		Remaps:           remapper.sortedRemaps(),
 		HostToNodeIDs:    hostToNodes,
-		NodeIDRemaps:     xformutil.BuildNodeRemapLookup(remapper.nodeMap, remapper.nodeAliasOwner),
+		NodeIDRemaps:     xformutil.BuildNodeRemapLookup(remapper.nodeMap, remapper.nodeAliasOwners),
 		TagRemaps:        xformutil.BuildDiffMap(remapper.tagMap),
 		Report:           rep.build(),
 	}, nil
@@ -106,7 +109,7 @@ func transformHosts(
 		}
 		dto := yamlcodec.HostDTO{
 			Address: h.Address,
-			Aliases: xformutil.CollectMappedAliases(h.Alias, newID, remapper.hostAliasMap),
+			Aliases: xformutil.CollectMappedAliases(oldID, h.Alias, newID, remapper.hostAliasMap),
 		}
 		if h.HasPort && h.Port > 0 {
 			p := h.Port
@@ -164,7 +167,7 @@ func transformNodes(
 		out[newID] = yamlcodec.NodeDTO{
 			Host:                 hostID,
 			Identity:             identID,
-			Aliases:              xformutil.CollectMappedAliases(node.Alias, newID, remapper.nodeAliasMap),
+			Aliases:              xformutil.CollectMappedAliases(oldID, node.Alias, newID, remapper.nodeAliasMap),
 			Tags:                 xformutil.CollectMappedTags(node.Tags, remapper.tagMap),
 			Proxy:                proxyDTO,
 			Execution:            execDTO,
@@ -214,13 +217,18 @@ func resolveNodeHostRef(oldNodeID, rawHostRef string, remapper *remapState, rep 
 	if mapped, ok := remapper.hostMap[rawHostRef]; ok {
 		return mapped, rawHostRef
 	}
-	if byAlias, ok := remapper.hostAliasToID[rawHostRef]; ok {
-		for k, v := range remapper.hostMap {
-			if v == byAlias {
-				return byAlias, k
-			}
-		}
-		return byAlias, ""
+	owners := remapper.hostAliasOwners[rawHostRef]
+	if len(owners) == 1 {
+		return remapper.hostMap[owners[0]], owners[0]
+	}
+	if len(owners) > 1 {
+		rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldNodeID+".host_ref", i18n.NewMessage(
+			i18n.KeyMigrateTransformAmbiguousRef,
+			i18n.BoundStr("entity", "nodes."+oldNodeID),
+			i18n.Str("kind", "host_alias"),
+			i18n.BoundStr("target", rawHostRef),
+		))
+		return rawHostRef, ""
 	}
 	rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldNodeID+".host_ref", i18n.NewMessage(
 		i18n.KeyMigrateTransformInvalidRef,

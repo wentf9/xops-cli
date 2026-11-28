@@ -20,6 +20,7 @@ type vaultTransformState struct {
 	legacyStoreType map[string]legacyschema.LegacyStoreType
 	targetStoreKind map[string]string
 	blockedStores   map[string]bool
+	rehomedStores   map[string]bool
 	remapper        *remapState
 	rep             *reportBuilder
 	tasks           []SecretMigrationTask
@@ -38,6 +39,7 @@ func transformVault(
 		legacyStoreType: make(map[string]legacyschema.LegacyStoreType, len(legacy.Stores)),
 		targetStoreKind: make(map[string]string, len(legacy.Stores)),
 		blockedStores:   make(map[string]bool),
+		rehomedStores:   make(map[string]bool),
 		remapper:        remapper,
 		rep:             rep,
 	}
@@ -68,7 +70,8 @@ func transformVault(
 			storesDTO[newName] = yamlcodec.VaultStoreDTO{Kind: "none"}
 			st.registerStoreMapping(oldName, newName, "none")
 		case legacyschema.StoreTypeHelper:
-			if opts.RehomeLegacyStoresTarget == "" && opts.KeepHelpersAsV2 {
+			// 支持同时组合 RehomeLegacyStoresTarget 与 KeepHelpersAsV2：helper 保留为 v2 external_helper，pass 迁入目标库。
+			if opts.KeepHelpersAsV2 {
 				st.convertKeptHelperStore(oldName, sc, storesDTO)
 			} else {
 				pendingLegacy = append(pendingLegacy, oldName)
@@ -181,7 +184,22 @@ func (s *vaultTransformState) handleRehomeOrBlockStore(
 		return
 	}
 	s.legacyToTarget[oldName] = targetName
+	s.rehomedStores[oldName] = true
 	s.addLegacyStoreFinding(SeverityWarning, path, oldName, sc.Type)
+}
+
+func (s *vaultTransformState) resolvePreallocTargetStore(legacyStore string) (targetStore string, nativeSame, ok bool) {
+	if target, mapped := s.legacyToTarget[legacyStore]; mapped {
+		return target, !s.rehomedStores[legacyStore], true
+	}
+	if s.blockedStores[legacyStore] {
+		fallback := s.remapper.storeMap[legacyStore]
+		if fallback == "" {
+			fallback = legacyStore
+		}
+		return fallback, true, true
+	}
+	return "", false, false
 }
 
 func (s *vaultTransformState) addLegacyStoreFinding(sev Severity, path, storeName string, kind legacyschema.LegacyStoreType) {

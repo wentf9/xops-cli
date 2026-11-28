@@ -2,7 +2,7 @@ package transform
 
 import (
 	"strconv"
-	"strings"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -75,6 +75,9 @@ func applyStepRetries(idx int, step legacyschema.LegacyPlaybookStep, spec *playb
 		spec.Retries = uint8(step.Retries)
 		if d, ok := step.RetryDelay.Get(); ok && d.IsPositive() {
 			spec.RetryDelay = algebraic.Some(d)
+		} else {
+			// 旧版 Playbook 在 retries > 0 且省略（或非正）retry_delay 时默认退避 1s，v2 None 为零等待，须显式补齐保真。
+			spec.RetryDelay = algebraic.Some(algebraic.FromStdDuration(time.Second))
 		}
 	}
 }
@@ -185,10 +188,11 @@ func buildScriptStepAction(
 }
 
 func buildScriptLaunchProfile(idx int, legacy *legacyschema.LegacyExecutionConfig, rep *reportBuilder) algebraic.Option[execution.LaunchProfile] {
-	if legacy == nil || strings.TrimSpace(legacy.Interpreter) == "" {
+	resolved, ok := xformutil.InferScriptExecution(legacy)
+	if !ok {
 		return algebraic.None[execution.LaunchProfile]()
 	}
-	return buildLaunchProfile("steps["+strconv.Itoa(idx)+"].execution", legacy, rep)
+	return buildLaunchProfile("steps["+strconv.Itoa(idx)+"].execution", resolved, rep)
 }
 
 func buildCopyOrTemplateStepAction(

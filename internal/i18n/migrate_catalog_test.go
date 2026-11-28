@@ -71,11 +71,17 @@ func assertMigrateSampleErrorsRender(t *testing.T, enLoc, zhLoc *Localizer) {
 		EF(vaultSent, KeyMigrateVaultMacOSCDHashDenied, Str("store", "system"), Str("item", "prod-pw"), Int("status", -25293)),
 		E(KeyMigrateVaultExpiredSkipped, Str("store", "file"), Str("item", "old-pw"), Str("expired_at", "2025-01-01T00:00:00Z")),
 		E(KeyMigrateTransformCanonicalizeIgnored, Str("option", "canonicalize_hostname"), Str("scope", "ssh_options")),
+		E(KeyMigrateTransformIgnoredAuditLog, BoundStr("path", "~/.xops/audit.jsonl")),
+		E(KeyMigrateTransformAmbiguousRef, BoundStr("entity", "nodes.n1"), Str("kind", "host_alias"), BoundStr("target", "shared")),
 		E(KeyMigrateTransformIDRemapped, Str("kind", "node"), BoundStr("old_id", "prod/web 1"), Str("new_id", "prod_web_1")),
 		E(KeyMigrateTransformPlaybookTemplate, Int("index", 1), BoundStr("step", "deploy"), Str("field", "shell")),
 		EF(applySent, KeyMigrateApplyTargetExists, BoundStr("path", "/home/alice/.xops/config.yaml")),
 		EF(applySent, KeyMigrateApplyPhase1Failed, Str("store", "file"), Str("item", "admin-key")),
 		E(KeyMigrateWizardLegacyEnvHint, Str("env", "XOPS_CONFIG_DIR")),
+		E(KeyMigrateWizardPromptPassphrase, BoundStr("store", "local")),
+		E(KeyMigrateWizardPromptNewPassphrase, BoundStr("store", "local")),
+		E(KeyMigrateWizardConfirmNewPassphrase, BoundStr("store", "local")),
+		E(KeyMigrateWizardPassphraseMismatch),
 		EF(Sentinel(KeyMigrateCLIUsage), KeyMigrateCLIUnknownCommand, BoundStr("cmd", "bogus")),
 	}
 	for _, sample := range samples {
@@ -109,5 +115,12 @@ func assertMigrateHelpAndDisplayContracts(t *testing.T, enLoc, zhLoc *Localizer)
 	verZh := zhLoc.T(KeyMigrateCLIVersionOutput, Str("version", "2.0.0"), Str("commit", "abc1234"), Str("built", "2026-01-01"), Str("go", "go1.27"))
 	if !strings.Contains(verEn, "xops-migrate version 2.0.0") || !strings.Contains(verZh, "xops-migrate 版本 2.0.0") {
 		t.Errorf("版本输出渲染异常: en=%q zh=%q", verEn, verZh)
+	}
+	storePromptEn := enLoc.T(KeyMigrateWizardPromptStoreAction, BoundStr("store", "pstore"), BoundStr("kind", "pass"))
+	storePromptZh := zhLoc.T(KeyMigrateWizardPromptStoreAction, BoundStr("store", "pstore"), BoundStr("kind", "pass"))
+	if strings.Contains(storePromptEn, "[r]ehome") || strings.Contains(storePromptEn, "[k]eep") ||
+		strings.Contains(storePromptZh, "[r]") || strings.Contains(storePromptZh, "[k]") ||
+		strings.ContainsAny(storePromptEn, "{}") || strings.ContainsAny(storePromptZh, "{}") {
+		t.Errorf("旧存储选择提示不应含前缀歧义缩写或占位符残留: en=%q zh=%q", storePromptEn, storePromptZh)
 	}
 }

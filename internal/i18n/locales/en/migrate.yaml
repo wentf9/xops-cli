@@ -68,8 +68,10 @@ migrate.transform.playbook_host_unmatched: "playbook targets.hosts entry {host} 
 migrate.transform.ignored_cache_ttl: "store {store} cache_ttl={value} is ignored in v2 to preserve zero-resident-plaintext security"
 migrate.transform.ignored_mcp_field: "legacy mcp setting {field} is ignored in v2"
 migrate.transform.ignored_unknown_field: "unknown legacy field {field} in {section} will not be carried over to v2"
+migrate.transform.ignored_audit_log: "legacy guardrail.audit_log={path} is kept in place and omitted in v2 to keep the new audit hash chain isolated"
 migrate.transform.fingerprint_derived: "derived key_fingerprint {fingerprint} for identity {identity} from {source}"
 migrate.transform.invalid_ref: "entity {entity} references undefined {kind} {target}"
+migrate.transform.ambiguous_ref: "entity {entity} references ambiguous {kind} {target} shared by multiple legacy definitions"
 
 # ---- Two-Phase Atomic Apply & Post-Write Dry-Load Self-Check ----
 migrate.apply.failed: "migration apply failed"
@@ -88,6 +90,10 @@ migrate.wizard.non_interactive_blocked: "non-interactive migration blocked by un
 migrate.wizard.canceled: "migration canceled by user"
 migrate.wizard.legacy_env_hint: "detected legacy environment variable {env}; v2 uses XOPS_HOME instead"
 migrate.wizard.invalid_choice: "invalid selection {value}; please choose one of {allowed}"
+migrate.wizard.prompt_passphrase: "Enter master passphrase to unlock legacy offline vault store {store}: "
+migrate.wizard.prompt_new_passphrase: "Enter master passphrase for new v2 offline vault store {store}: "
+migrate.wizard.confirm_new_passphrase: "Confirm master passphrase for new v2 offline vault store {store}: "
+migrate.wizard.passphrase_mismatch: "master passphrase confirmation does not match"
 
 # ---- CLI Errors ----
 migrate.cli.err.usage: "xops-migrate: invalid command-line arguments"
@@ -107,9 +113,8 @@ migrate.wizard.confirm_lossy: "Accept security tightening and omitted legacy opt
 migrate.wizard.confirm_remap: "Approve deterministic identifier remappings above? [y/N]: "
 migrate.wizard.remap_header: "Identifier remappings ({count}):"
 migrate.wizard.remap_row: "  [{kind}] {old_id} -> {new_id}"
-migrate.wizard.prompt_store_action: "Legacy store {store} ({kind}): choose [r]ehome to {target}, [k]eep as external_helper v2, or [a]bort: "
+migrate.wizard.prompt_store_action: "Legacy store {store} ({kind}): select an option by number from the list above: "
 migrate.wizard.prompt_fingerprint: "Identity {identity} is missing key_fingerprint; enter SHA256:... fingerprint, 'strip' to drop passphrase_ref, or 'abort': "
-migrate.wizard.prompt_passphrase: "Enter master passphrase to unlock legacy offline vault store {store}: "
 migrate.wizard.prompt_playbook_vars: "Pre-expand static playbook vars for {count} legacy template occurrence(s)? [y/N]: "
 migrate.wizard.progress_phase1: "[phase 1/3] migrating {count} credential(s) across {stores} store(s)..."
 migrate.wizard.progress_phase2: "[phase 2/3] writing v2 config.yaml to {path}..."

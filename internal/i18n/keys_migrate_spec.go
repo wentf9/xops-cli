@@ -73,8 +73,10 @@ const (
 	KeyMigrateTransformIgnoredCacheTTL       domi18n.MessageID = "migrate.transform.ignored_cache_ttl"          // 忽略 cache_ttl 警告
 	KeyMigrateTransformIgnoredMCPField       domi18n.MessageID = "migrate.transform.ignored_mcp_field"          // 忽略旧版 mcp 细粒度超时警告
 	KeyMigrateTransformIgnoredUnknownField   domi18n.MessageID = "migrate.transform.ignored_unknown_field"      // 忽略旧版未知字段警告
+	KeyMigrateTransformIgnoredAuditLog       domi18n.MessageID = "migrate.transform.ignored_audit_log"          // 旧 guardrail.audit_log 原位保留不带入 v2 警告
 	KeyMigrateTransformFingerprintDerived    domi18n.MessageID = "migrate.transform.fingerprint_derived"        // 本地成功补算公钥指纹提示
 	KeyMigrateTransformInvalidRef            domi18n.MessageID = "migrate.transform.invalid_ref"                // 实体引用了未定义资产或存储
+	KeyMigrateTransformAmbiguousRef          domi18n.MessageID = "migrate.transform.ambiguous_ref"              // 实体引用了跨旧定义共享的歧义别名
 
 	// apply 两阶段原子落盘、防覆盖保护与 Dry-Load 自检错误/诊断键。
 	KeyMigrateApplyFailed               domi18n.MessageID = "migrate.apply.failed"                  // 迁移落盘失败（哨兵）
@@ -88,11 +90,15 @@ const (
 	KeyMigrateApplyDryLoadSecretMissing domi18n.MessageID = "migrate.apply.dry_load_secret_missing" // Dry-Load 自检未能验证凭据存在性
 	KeyMigrateApplyMacOSVerifyOnly      domi18n.MessageID = "migrate.apply.macos_verify_only"       // macOS 同槽位只读核验未覆盖提示
 
-	// wizard 交互决策、非交互 CI 阻断与旧环境变量提示错误/诊断键。
+	// wizard 交互决策、非交互 CI 阻断、新旧离线库口令提示与旧环境变量提示错误/诊断键。
 	KeyMigrateWizardNonInteractiveBlocked domi18n.MessageID = "migrate.wizard.non_interactive_blocked" // 非交互 CI 存在未解决不兼容项阻断
 	KeyMigrateWizardCanceled              domi18n.MessageID = "migrate.wizard.canceled"                // 用户取消迁移（哨兵）
 	KeyMigrateWizardLegacyEnvHint         domi18n.MessageID = "migrate.wizard.legacy_env_hint"         // 检测到 XOPS_CONFIG_DIR 等旧环境变量提示
 	KeyMigrateWizardInvalidChoice         domi18n.MessageID = "migrate.wizard.invalid_choice"          // 交互选择输入无效
+	KeyMigrateWizardPromptPassphrase      domi18n.MessageID = "migrate.wizard.prompt_passphrase"       // 旧离线库主口令提示
+	KeyMigrateWizardPromptNewPassphrase   domi18n.MessageID = "migrate.wizard.prompt_new_passphrase"   // 新版 v2 离线库设置主口令提示
+	KeyMigrateWizardConfirmNewPassphrase  domi18n.MessageID = "migrate.wizard.confirm_new_passphrase"  // 新版 v2 离线库二次确认主口令提示
+	KeyMigrateWizardPassphraseMismatch    domi18n.MessageID = "migrate.wizard.passphrase_mismatch"     // 新版 v2 离线库两次输入主口令不一致
 
 	// cmd/xops-migrate 参数解析与文件边界错误键。
 	KeyMigrateCLIUsage             domi18n.MessageID = "migrate.cli.err.usage"              // 命令行参数无效（哨兵）
@@ -114,7 +120,6 @@ const (
 	KeyMigrateWizardRemapRow           domi18n.MessageID = "migrate.wizard.remap_row"            // 标识符重映射单行记录
 	KeyMigrateWizardPromptStoreAction  domi18n.MessageID = "migrate.wizard.prompt_store_action"  // 旧 pass/helper 存储处置选择提示
 	KeyMigrateWizardPromptFingerprint  domi18n.MessageID = "migrate.wizard.prompt_fingerprint"   // 缺失公钥指纹交互输入或剥离提示
-	KeyMigrateWizardPromptPassphrase   domi18n.MessageID = "migrate.wizard.prompt_passphrase"    // 旧离线库主口令提示
 	KeyMigrateWizardPromptPlaybookVars domi18n.MessageID = "migrate.wizard.prompt_playbook_vars" // Playbook 静态变量展开确认提示
 	KeyMigrateWizardProgressPhase1     domi18n.MessageID = "migrate.wizard.progress_phase1"      // 阶段 1 凭据迁移进度行
 	KeyMigrateWizardProgressPhase2     domi18n.MessageID = "migrate.wizard.progress_phase2"      // 阶段 2 配置落盘进度行

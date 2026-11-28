@@ -100,8 +100,15 @@ func IsEmptyMCPDTO(d *yamlcodec.MCPConfigDTO) bool {
 		d.FailOnCorruptJournal == nil && d.Auth == nil)
 }
 
-// CollectMappedAliases 映射并规范排序去重实体别名列表，同时剔除与实体自身 ID 冲突的条目。
-func CollectMappedAliases(raw []string, selfID string, aliasMap map[string]string) []string {
+// ScopedAliasKey 以 (旧实体 ID, 旧原始别名) 复合键严格隔离不同实体的别名重映射记录，
+// 防止跨实体同名旧别名或与实体自身同名的冗余别名互相污染。
+type ScopedAliasKey struct {
+	OwnerID  string
+	RawAlias string
+}
+
+// CollectMappedAliases 按实体作用域映射并规范排序去重别名列表，同时剔除与实体自身新 ID 冲突的条目。
+func CollectMappedAliases(ownerOldID string, raw []string, selfNewID string, aliasMap map[ScopedAliasKey]string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -110,8 +117,8 @@ func CollectMappedAliases(raw []string, selfID string, aliasMap map[string]strin
 		if a == "" {
 			continue
 		}
-		mapped := aliasMap[a]
-		if mapped == "" || mapped == selfID {
+		mapped := aliasMap[ScopedAliasKey{OwnerID: ownerOldID, RawAlias: a}]
+		if mapped == "" || mapped == selfNewID {
 			continue
 		}
 		out = append(out, mapped)
@@ -149,7 +156,7 @@ func IndexHostToNode(
 	idx map[string][]string,
 	oldHostID, newHostID, newNodeID string,
 	legacyHosts map[string]legacyschema.LegacyHost,
-	hostAliasMap map[string]string,
+	hostAliasMap map[ScopedAliasKey]string,
 ) {
 	if newHostID == "" {
 		return
@@ -165,7 +172,7 @@ func IndexHostToNode(
 		add(h.Address)
 		for _, a := range h.Alias {
 			add(a)
-			if mapped := hostAliasMap[a]; mapped != "" {
+			if mapped := hostAliasMap[ScopedAliasKey{OwnerID: oldHostID, RawAlias: a}]; mapped != "" {
 				add(mapped)
 			}
 		}

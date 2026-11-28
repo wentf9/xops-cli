@@ -68,8 +68,10 @@ migrate.transform.playbook_host_unmatched: "Playbook 的 targets.hosts 条目 {h
 migrate.transform.ignored_cache_ttl: "存储 {store} 的 cache_ttl={value} 在 v2 中将被忽略，以坚守零常驻明文安全边界"
 migrate.transform.ignored_mcp_field: "旧版 mcp 配置项 {field} 在 v2 中将被忽略"
 migrate.transform.ignored_unknown_field: "分节 {section} 中的未知旧版字段 {field} 不会带入 v2"
+migrate.transform.ignored_audit_log: "旧版 guardrail.audit_log={path} 将原位保留且不带入 v2，以确保新版审计日志哈希链独立完整"
 migrate.transform.fingerprint_derived: "已从 {source} 为身份 {identity} 补算公钥指纹 {fingerprint}"
 migrate.transform.invalid_ref: "实体 {entity} 引用了未定义的 {kind} {target}"
+migrate.transform.ambiguous_ref: "实体 {entity} 引用的 {kind} {target} 在旧配置中被多个定义共享且存在歧义"
 
 # ---- 两阶段原子落盘与 Dry-Load 自检 ----
 migrate.apply.failed: "迁移落盘执行失败"
@@ -88,6 +90,10 @@ migrate.wizard.non_interactive_blocked: "非交互模式因存在未解决的不
 migrate.wizard.canceled: "用户已取消迁移"
 migrate.wizard.legacy_env_hint: "检测到旧版环境变量 {env}；XOps v2 已统一切换为 XOPS_HOME"
 migrate.wizard.invalid_choice: "无效选项 {value}；请从 {allowed} 中选择"
+migrate.wizard.prompt_passphrase: "请输入解锁旧版离线凭据库存储 {store} 的主口令："
+migrate.wizard.prompt_new_passphrase: "请为新版 v2 离线凭据库存储 {store} 设置主口令："
+migrate.wizard.confirm_new_passphrase: "请再次输入新版 v2 离线凭据库存储 {store} 的主口令以确认："
+migrate.wizard.passphrase_mismatch: "两次输入的新版离线凭据库主口令不一致"
 
 # ---- CLI 错误 ----
 migrate.cli.err.usage: "xops-migrate：命令行参数无效"
@@ -107,9 +113,8 @@ migrate.wizard.confirm_lossy: "确认接受以上安全收紧与忽略项？[y/N
 migrate.wizard.confirm_remap: "确认接受以上确定性标识符重映射？[y/N]："
 migrate.wizard.remap_header: "标识符重映射对照表（共 {count} 项）："
 migrate.wizard.remap_row: "  [{kind}] {old_id} -> {new_id}"
-migrate.wizard.prompt_store_action: "旧版存储 {store}（{kind}）：请选择 [r] 迁入 {target}、[k] 保留为 external_helper v2 或 [a] 中止："
+migrate.wizard.prompt_store_action: "旧版存储 {store}（{kind}）：请按上方编号输入选项序号："
 migrate.wizard.prompt_fingerprint: "身份 {identity} 缺少 key_fingerprint；请输入 SHA256:... 指纹、输入 'strip' 剥离 passphrase_ref 或输入 'abort' 中止："
-migrate.wizard.prompt_passphrase: "请输入解锁旧版离线凭据库存储 {store} 的主口令："
 migrate.wizard.prompt_playbook_vars: "是否为 {count} 处旧版 Playbook 模板语法执行静态变量预展开？[y/N]："
 migrate.wizard.progress_phase1: "[阶段 1/3] 正在跨 {stores} 个存储迁移 {count} 条凭据..."
 migrate.wizard.progress_phase2: "[阶段 2/3] 正在原子写出 v2 配置文件 {path}..."

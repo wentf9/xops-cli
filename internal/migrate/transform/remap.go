@@ -12,201 +12,128 @@ import (
 	"github.com/wentf9/xops-cli/internal/migrate/transform/internal/xformutil"
 )
 
-// remapState 维护一次配置转换中全部实体的确定性两阶段重映射表（保留已合法原名、冲突自动消歧并联动更新引用）。
+// remapState 维护一次配置转换中全部实体的确定性两阶段重映射表（保留已合法原名、按实体作用域隔离别名并联动更新引用）。
 type remapState struct {
 	opts ConfigTransformOptions
 	rep  *reportBuilder
 
-	storeMap       map[string]string
-	hostMap        map[string]string
-	identMap       map[string]string
-	nodeMap        map[string]string
-	tagMap         map[string]string
-	hostUsed       map[string]bool
-	nodeUsed       map[string]bool
-	storeUsed      map[string]bool
-	hostAliasToID  map[string]string
-	hostAliasMap   map[string]string
-	nodeAliasMap   map[string]string
-	nodeAliasOwner map[string]string
-	itemUsed       map[string]map[string]bool
-	itemRemap      map[string]string
-	remaps         []IDRemapRecord
+	storeMap        map[string]string
+	hostMap         map[string]string
+	identMap        map[string]string
+	nodeMap         map[string]string
+	tagMap          map[string]string
+	hostUsed        map[string]bool
+	nodeUsed        map[string]bool
+	storeUsed       map[string]bool
+	hostAliasOwners map[string][]string
+	hostAliasMap    map[xformutil.ScopedAliasKey]string
+	nodeAliasOwners map[string][]string
+	nodeAliasMap    map[xformutil.ScopedAliasKey]string
+	itemUsed        map[string]map[string]bool
+	itemRemap       map[string]xformutil.PreallocatedSecretItem
+	itemRecorded    map[string]bool
+	remaps          []IDRemapRecord
 }
 
 func buildRemapState(legacy legacyschema.LegacyConfig, opts ConfigTransformOptions, rep *reportBuilder) (*remapState, error) {
 	st := &remapState{
-		opts:           opts,
-		rep:            rep,
-		storeMap:       make(map[string]string, len(legacy.Credential.Stores)),
-		hostMap:        make(map[string]string, len(legacy.Hosts)),
-		identMap:       make(map[string]string, len(legacy.Identities)),
-		nodeMap:        make(map[string]string, len(legacy.Nodes)),
-		tagMap:         make(map[string]string),
-		hostUsed:       make(map[string]bool),
-		nodeUsed:       make(map[string]bool),
-		storeUsed:      make(map[string]bool),
-		hostAliasToID:  make(map[string]string),
-		hostAliasMap:   make(map[string]string),
-		nodeAliasMap:   make(map[string]string),
-		nodeAliasOwner: make(map[string]string),
-		itemUsed:       make(map[string]map[string]bool),
-		itemRemap:      make(map[string]string),
+		opts:         opts,
+		rep:          rep,
+		hostUsed:     make(map[string]bool),
+		nodeUsed:     make(map[string]bool),
+		storeUsed:    make(map[string]bool),
+		itemUsed:     make(map[string]map[string]bool),
+		itemRemap:    make(map[string]xformutil.PreallocatedSecretItem),
+		itemRecorded: make(map[string]bool),
 	}
-	if err := st.allocateNamespace(RemapKindStore, "credential.stores", "store", true,
-		slices.Sorted(maps.Keys(legacy.Credential.Stores)), xformutil.ValidateSecretSegment, st.storeUsed, st.storeMap); err != nil {
+	var err error
+	st.storeMap, err = st.allocNS(RemapKindStore, "credential.stores", "store", true,
+		slices.Sorted(maps.Keys(legacy.Credential.Stores)), xformutil.ValidateSecretSegment, st.storeUsed)
+	if err != nil {
 		return nil, err
 	}
 	if err := st.allocateHosts(legacy.Hosts); err != nil {
 		return nil, err
 	}
 	identKeys := slices.Sorted(maps.Keys(legacy.Identities))
-	if err := st.allocateNamespace(RemapKindIdentity, "identities", "id", false,
-		identKeys, xformutil.ValidateIdentityID, make(map[string]bool, len(identKeys)), st.identMap); err != nil {
+	st.identMap, err = st.allocNS(RemapKindIdentity, "identities", "id", false,
+		identKeys, xformutil.ValidateIdentityID, make(map[string]bool, len(identKeys)))
+	if err != nil {
 		return nil, err
 	}
 	if err := st.allocateNodes(legacy.Nodes); err != nil {
 		return nil, err
 	}
 	allTags := xformutil.CollectUniqueSortedTags(legacy.Nodes)
-	if err := st.allocateNamespace(RemapKindTag, "nodes.tags", "tag", false,
-		allTags, xformutil.ValidateTag, make(map[string]bool, len(allTags)), st.tagMap); err != nil {
+	st.tagMap, err = st.allocNS(RemapKindTag, "nodes.tags", "tag", false,
+		allTags, xformutil.ValidateTag, make(map[string]bool, len(allTags)))
+	if err != nil {
 		return nil, err
 	}
 	return st, nil
 }
 
-func (s *remapState) allocateHosts(hosts map[string]legacyschema.LegacyHost) error {
-	keys := slices.Sorted(maps.Keys(hosts))
-	if err := s.allocateNamespace(RemapKindHost, "hosts", "host", false, keys, xformutil.ValidateHostID, s.hostUsed, s.hostMap); err != nil {
-		return err
-	}
-	for _, oldID := range keys {
-		newHostID := s.hostMap[oldID]
-		for _, rawAlias := range hosts[oldID].Alias {
-			if rawAlias == "" {
-				continue
-			}
-			if _, exists := s.hostAliasToID[rawAlias]; !exists {
-				s.hostAliasToID[rawAlias] = newHostID
-			}
-			if err := s.allocateAlias(RemapKindHostAlias, "hosts."+oldID+".alias", "alias", rawAlias, newHostID, s.hostUsed, s.hostAliasMap); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *remapState) allocateNodes(nodes map[string]legacyschema.LegacyNode) error {
-	keys := slices.Sorted(maps.Keys(nodes))
-	if err := s.allocateNamespace(RemapKindNode, "nodes", "node", false, keys, xformutil.ValidateNodeID, s.nodeUsed, s.nodeMap); err != nil {
-		return err
-	}
-	for _, oldID := range keys {
-		newNodeID := s.nodeMap[oldID]
-		for _, rawAlias := range nodes[oldID].Alias {
-			if rawAlias == "" {
-				continue
-			}
-			if _, exists := s.nodeAliasOwner[rawAlias]; !exists {
-				s.nodeAliasOwner[rawAlias] = newNodeID
-			}
-			if err := s.allocateAlias(RemapKindNodeAlias, "nodes."+oldID+".alias", "alias", rawAlias, newNodeID, s.nodeUsed, s.nodeAliasMap); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// allocateNamespace 采用两阶段确定性分配：阶段 1 预留全部显式覆盖与已合法原名，阶段 2 对非法旧名生成 ASCII 规范名并消歧。
-func (s *remapState) allocateNamespace(
+func (s *remapState) allocNS(
 	kind RemapKind,
 	pathPrefix, fallbackPrefix string,
 	forSecretRef bool,
 	sortedOld []string,
 	validate func(string) error,
 	used map[string]bool,
-	dst map[string]string,
-) error {
-	pending := make([]string, 0)
-	for _, oldVal := range sortedOld {
-		if ov, hasOv := xformutil.LookupOverride(s.opts.IDOverrides, string(kind), oldVal); hasOv {
-			if err := s.applyOverride(kind, pathPrefix+"."+oldVal, oldVal, ov, validate, used, dst); err != nil {
-				return err
-			}
-			continue
-		}
-		if validate(oldVal) == nil && !used[oldVal] {
-			used[oldVal] = true
-			dst[oldVal] = oldVal
-			continue
-		}
-		pending = append(pending, oldVal)
-	}
-	for _, oldVal := range pending {
-		newVal, err := xformutil.AllocateUniqueIdent(oldVal, fallbackPrefix, forSecretRef, validate, used)
-		if err != nil {
-			return domi18n.WrapSentinel(ErrTransformFailed, err)
-		}
-		dst[oldVal] = newVal
-		s.recordRemap(kind, pathPrefix+"."+oldVal, oldVal, newVal, false)
-	}
-	return nil
-}
-
-func (s *remapState) allocateAlias(
-	kind RemapKind,
-	path, fallbackPrefix, rawAlias, ownerID string,
-	used map[string]bool,
-	dst map[string]string,
-) error {
-	if _, done := dst[rawAlias]; done {
-		return nil
-	}
-	if rawAlias == ownerID {
-		dst[rawAlias] = ""
-		return nil
-	}
-	if ov, hasOv := xformutil.LookupOverride(s.opts.IDOverrides, string(kind), rawAlias); hasOv {
-		return s.applyOverride(kind, path, rawAlias, ov, xformutil.ValidateAlias, used, dst)
-	}
-	if xformutil.ValidateAlias(rawAlias) == nil && !used[rawAlias] {
-		used[rawAlias] = true
-		dst[rawAlias] = rawAlias
-		return nil
-	}
-	newAlias, err := xformutil.AllocateUniqueIdent(rawAlias, fallbackPrefix, false, xformutil.ValidateAlias, used)
+) (map[string]string, error) {
+	mapped, events, err := xformutil.AllocateNamespaceTable(
+		ErrTransformFailed, string(kind), pathPrefix, fallbackPrefix, forSecretRef,
+		sortedOld, s.opts.IDOverrides, validate, used,
+	)
 	if err != nil {
-		return domi18n.WrapSentinel(ErrTransformFailed, err)
+		return nil, err
 	}
-	dst[rawAlias] = newAlias
-	s.recordRemap(kind, path, rawAlias, newAlias, false)
+	s.recordEvents(kind, events)
+	return mapped, nil
+}
+
+func (s *remapState) allocateHosts(hosts map[string]legacyschema.LegacyHost) error {
+	keys := slices.Sorted(maps.Keys(hosts))
+	var err error
+	s.hostMap, err = s.allocNS(RemapKindHost, "hosts", "host", false, keys, xformutil.ValidateHostID, s.hostUsed)
+	if err != nil {
+		return err
+	}
+	owners, mapped, events, err := xformutil.AllocateScopedAliasTable(
+		ErrTransformFailed, string(RemapKindHostAlias), "hosts", keys, s.hostMap, s.opts.IDOverrides, s.hostUsed,
+		func(oldID string) []string { return hosts[oldID].Alias },
+	)
+	if err != nil {
+		return err
+	}
+	s.hostAliasOwners, s.hostAliasMap = owners, mapped
+	s.recordEvents(RemapKindHostAlias, events)
 	return nil
 }
 
-func (s *remapState) applyOverride(
-	kind RemapKind,
-	path, oldVal, override string,
-	validate func(string) error,
-	used map[string]bool,
-	dst map[string]string,
-) error {
-	if err := validate(override); err != nil {
-		return i18n.WrapS(ErrTransformFailed, err, i18n.KeyMigrateSchemaInvalidFieldValue,
-			i18n.BoundStr("value", override), i18n.Str("field", "id_override"), i18n.BoundStr("section", path))
+func (s *remapState) allocateNodes(nodes map[string]legacyschema.LegacyNode) error {
+	keys := slices.Sorted(maps.Keys(nodes))
+	var err error
+	s.nodeMap, err = s.allocNS(RemapKindNode, "nodes", "node", false, keys, xformutil.ValidateNodeID, s.nodeUsed)
+	if err != nil {
+		return err
 	}
-	if used[override] {
-		return i18n.EF(ErrTransformFailed, domi18n.KeyCommonDuplicateItem,
-			i18n.Str("kind", string(kind)), i18n.BoundStr("value", override))
+	owners, mapped, events, err := xformutil.AllocateScopedAliasTable(
+		ErrTransformFailed, string(RemapKindNodeAlias), "nodes", keys, s.nodeMap, s.opts.IDOverrides, s.nodeUsed,
+		func(oldID string) []string { return nodes[oldID].Alias },
+	)
+	if err != nil {
+		return err
 	}
-	used[override] = true
-	dst[oldVal] = override
-	if override != oldVal {
-		s.recordRemap(kind, path, oldVal, override, true)
-	}
+	s.nodeAliasOwners, s.nodeAliasMap = owners, mapped
+	s.recordEvents(RemapKindNodeAlias, events)
 	return nil
+}
+
+func (s *remapState) recordEvents(kind RemapKind, events []xformutil.RemapEvent) {
+	for _, ev := range events {
+		s.recordRemap(kind, ev.Path, ev.OldValue, ev.NewValue, ev.ExplicitOverride)
+	}
 }
 
 func (s *remapState) recordRemap(kind RemapKind, path, oldVal, newVal string, explicitOverride bool) {
@@ -223,48 +150,55 @@ func (s *remapState) recordRemap(kind RemapKind, path, oldVal, newVal string, ex
 	))
 }
 
-// remapSecretItem 为目标凭据库内的条目名执行确定性 ASCII 规范化与跨源重入库冲突消歧。
-func (s *remapState) remapSecretItem(legacyStore, legacyItem, targetStore, ownerPath string) (string, error) {
-	cacheKey := legacyStore + "\x00" + legacyItem + "\x00" + targetStore
-	if mapped, ok := s.itemRemap[cacheKey]; ok {
-		return mapped, nil
+// preallocateSecretItems 在凭据引用解析前按目标仓完成两阶段确定性预留（保障原生合规条目与 macOS 同槽位绝不被挤占）。
+func (s *remapState) preallocateSecretItems(legacy legacyschema.LegacyConfig, vaultState *vaultTransformState) error {
+	rawRefs := xformutil.CollectActiveLegacySecretRefs(legacy)
+	if len(rawRefs) == 0 {
+		return nil
 	}
-	used := s.itemUsed[targetStore]
-	if used == nil {
-		used = make(map[string]bool)
-		s.itemUsed[targetStore] = used
-	}
-
-	overrideKey := legacyStore + "/" + legacyItem
-	if ov, hasOv := xformutil.LookupOverride(s.opts.IDOverrides, string(RemapKindSecretItem), overrideKey); hasOv {
-		if err := xformutil.ValidateSecretSegment(ov); err != nil {
-			return "", i18n.WrapS(ErrTransformFailed, err, i18n.KeyMigrateSchemaInvalidFieldValue,
-				i18n.BoundStr("value", ov), i18n.Str("field", "id_override"), i18n.BoundStr("section", ownerPath))
+	cands := make([]xformutil.SecretItemCandidate, 0, len(rawRefs))
+	for _, r := range rawRefs {
+		targetStore, nativeSame, ok := vaultState.resolvePreallocTargetStore(r.StoreID)
+		if !ok {
+			continue
 		}
-		if used[ov] {
-			return "", i18n.EF(ErrTransformFailed, domi18n.KeyCommonDuplicateItem,
-				i18n.Str("kind", string(RemapKindSecretItem)), i18n.BoundStr("value", ov))
-		}
-		used[ov] = true
-		s.itemRemap[cacheKey] = ov
-		if ov != legacyItem {
-			s.recordSecretItemRemap(ownerPath, overrideKey, targetStore+"/"+ov, true)
-		}
-		return ov, nil
+		cands = append(cands, xformutil.SecretItemCandidate{
+			LegacyStore: r.StoreID,
+			LegacyItem:  r.ItemID,
+			TargetStore: targetStore,
+			NativeSame:  nativeSame,
+			OwnerPath:   r.OwnerPath,
+			CacheKey:    xformutil.SecretItemCacheKey(r.StoreID, r.ItemID, targetStore),
+		})
 	}
-
-	if xformutil.ValidateSecretSegment(legacyItem) == nil && !used[legacyItem] {
-		used[legacyItem] = true
-		s.itemRemap[cacheKey] = legacyItem
-		return legacyItem, nil
-	}
-	newItem, err := xformutil.AllocateUniqueIdent(legacyItem, "item", true, xformutil.ValidateSecretSegment, used)
+	preMap, err := xformutil.PreallocateSecretItems(ErrTransformFailed, string(RemapKindSecretItem), cands, s.opts.IDOverrides, s.itemUsed)
 	if err != nil {
-		return "", domi18n.WrapSentinel(ErrTransformFailed, err)
+		return err
 	}
-	s.itemRemap[cacheKey] = newItem
-	s.recordSecretItemRemap(ownerPath, overrideKey, targetStore+"/"+newItem, false)
-	return newItem, nil
+	s.itemRemap = preMap
+	return nil
+}
+
+// remapSecretItem 返回两阶段预留的确定性目标凭据条目名，并在发生改名时向报告发射一次重映射诊断。
+func (s *remapState) remapSecretItem(legacyStore, legacyItem, targetStore, ownerPath string) (string, error) {
+	cacheKey := xformutil.SecretItemCacheKey(legacyStore, legacyItem, targetStore)
+	pre, ok := s.itemRemap[cacheKey]
+	if !ok {
+		var err error
+		pre, err = xformutil.AllocateFallbackSecretItem(
+			ErrTransformFailed, string(RemapKindSecretItem), legacyStore, legacyItem, targetStore, ownerPath,
+			s.opts.IDOverrides, s.itemUsed,
+		)
+		if err != nil {
+			return "", err
+		}
+		s.itemRemap[cacheKey] = pre
+	}
+	if pre.TargetItem != legacyItem && !s.itemRecorded[cacheKey] {
+		s.itemRecorded[cacheKey] = true
+		s.recordSecretItemRemap(ownerPath, legacyStore+"/"+legacyItem, targetStore+"/"+pre.TargetItem, pre.ExplicitOverride)
+	}
+	return pre.TargetItem, nil
 }
 
 func (s *remapState) recordSecretItemRemap(path, oldRef, newRef string, explicitOverride bool) {
@@ -298,8 +232,24 @@ func (s *remapState) remapRuleName(identityPath, rawName string, used map[string
 	return newName, nil
 }
 
+// resolveGuardrailNodeAlias 解析非通配符 guardrail.nodes 键对旧节点别名的引用（多节点共享别名时标记 ambiguous=true）。
+func (s *remapState) resolveGuardrailNodeAlias(raw string) (target string, ambiguous bool) {
+	owners := s.nodeAliasOwners[raw]
+	if len(owners) > 1 {
+		return "", true
+	}
+	if len(owners) == 0 {
+		return "", false
+	}
+	oldOwner := owners[0]
+	if mapped := s.nodeAliasMap[xformutil.ScopedAliasKey{OwnerID: oldOwner, RawAlias: raw}]; mapped != "" {
+		return mapped, false
+	}
+	return s.nodeMap[oldOwner], false
+}
+
 func (s *remapState) remapProxyJumpHost(host string) string {
-	return xformutil.RemapProxyJumpHost(host, s.nodeMap, s.nodeAliasMap, s.nodeAliasOwner)
+	return xformutil.RemapProxyJumpHost(host, s.nodeMap, s.nodeAliasMap, s.nodeAliasOwners)
 }
 
 func (s *remapState) sortedRemaps() []IDRemapRecord {

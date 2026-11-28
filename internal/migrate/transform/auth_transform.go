@@ -113,6 +113,19 @@ func buildPrivateKeyAuthDTO(
 		))
 		return yamlcodec.AuthMethodDTO{Kind: "private_key"}, nil
 	}
+	if opts.SourcePathResolver != nil && xformutil.IsRelativeKeyPath(keyPath) {
+		resolved, rErr := opts.SourcePathResolver(keyPath)
+		if rErr != nil {
+			rep.add(SeverityBlocking, IncompatInvalidReference, "identities."+oldID+".key_path", i18n.NewMessage(
+				i18n.KeyMigrateSchemaInvalidFieldValue,
+				i18n.BoundStr("value", keyPath),
+				i18n.Str("field", "key_path"),
+				i18n.BoundStr("section", "identities."+oldID),
+			))
+		} else if strings.TrimSpace(resolved) != "" {
+			keyPath = strings.TrimSpace(resolved)
+		}
+	}
 	dto := yamlcodec.AuthMethodDTO{Kind: "private_key", KeyPaths: []string{keyPath}}
 	if id.PassphraseRef == nil || id.PassphraseRef.IsEmpty() {
 		// v2 禁止无 passphrase_ref 时单独携带 key_fingerprint（INV-F1 成对不变量）。
@@ -212,10 +225,19 @@ func buildKbdInteractiveAuthDTO(
 		))
 		return yamlcodec.AuthMethodDTO{Kind: "keyboard_interactive"}, nil
 	}
+	hasRawLoginPass := id.LoginPasswordRef != nil && !id.LoginPasswordRef.IsEmpty()
+	var loginPassRef *yamlcodec.SecretRefDTO
+	if hasRawLoginPass {
+		var err error
+		loginPassRef, err = vaultState.resolveSecretRef(id.LoginPasswordRef, SecretPurposeLoginPassword, "identities."+oldID+".login_password_ref")
+		if err != nil {
+			return yamlcodec.AuthMethodDTO{}, err
+		}
+	}
 	usedNames := make(map[string]bool, len(id.KeyboardInteractive.Rules))
 	rules := make([]yamlcodec.ChallengeRuleDTO, 0, len(id.KeyboardInteractive.Rules))
 	for i, r := range id.KeyboardInteractive.Rules {
-		dto, ok, err := convertChallengeRule(oldID, i, r, id.OTP, usedNames, remapper, vaultState, rep)
+		dto, ok, err := convertChallengeRule(oldID, i, r, id.OTP, loginPassRef, hasRawLoginPass, usedNames, remapper, vaultState, rep)
 		if err != nil {
 			return yamlcodec.AuthMethodDTO{}, err
 		}
@@ -223,18 +245,19 @@ func buildKbdInteractiveAuthDTO(
 			rules = append(rules, dto)
 		}
 	}
+	if len(rules) == 0 {
+		rep.add(SeverityBlocking, IncompatInvalidReference, "identities."+oldID+".keyboard_interactive.rules", i18n.NewMessage(
+			domi18n.KeyCommonFieldEmpty,
+			i18n.Str("field", "rules"),
+		))
+	}
 	return yamlcodec.AuthMethodDTO{Kind: "keyboard_interactive", Rules: rules}, nil
 }
 
 func convertChallengeRule(
-	oldID string,
-	idx int,
-	r legacyschema.LegacyChallengeRule,
-	otp *legacyschema.LegacyOTPConfig,
-	usedNames map[string]bool,
-	remapper *remapState,
-	vaultState *vaultTransformState,
-	rep *reportBuilder,
+	oldID string, idx int, r legacyschema.LegacyChallengeRule, otp *legacyschema.LegacyOTPConfig,
+	loginPassRef *yamlcodec.SecretRefDTO, hasRawLoginPass bool, usedNames map[string]bool,
+	remapper *remapState, vaultState *vaultTransformState, rep *reportBuilder,
 ) (yamlcodec.ChallengeRuleDTO, bool, error) {
 	path := "identities." + oldID + ".keyboard_interactive.rules[" + strconv.Itoa(idx) + "]"
 	name, err := remapper.remapRuleName(path+".name", r.Name, usedNames)
@@ -247,39 +270,77 @@ func convertChallengeRule(
 	}
 	switch r.Source {
 	case legacyschema.ChallengeSourceLoginPassword:
-		return yamlcodec.ChallengeRuleDTO{
-			Kind: "login_password", Name: name, PromptPattern: pat, InstructionPattern: r.InstructionPattern,
-		}, true, nil
+		return convertLoginPasswordChallengeRule(path, idx, name, pat, r.InstructionPattern, loginPassRef, hasRawLoginPass, usedNames, remapper, rep)
 	case legacyschema.ChallengeSourceSecret:
-		if name == "" {
-			name, err = remapper.remapRuleName(path+".name", "rule-"+strconv.Itoa(idx+1), usedNames)
-			if err != nil {
-				return yamlcodec.ChallengeRuleDTO{}, false, err
-			}
-		}
-		ref, rErr := vaultState.resolveSecretRef(r.SecretRef, SecretPurposeChallengeSecret, path+".secret_ref")
-		if rErr != nil {
-			return yamlcodec.ChallengeRuleDTO{}, false, rErr
-		}
-		return yamlcodec.ChallengeRuleDTO{
-			Kind: "secret_ref", Name: name, PromptPattern: pat, InstructionPattern: r.InstructionPattern, SecretRef: ref,
-		}, ref != nil, nil
+		return convertSecretChallengeRule(path, idx, name, pat, r, usedNames, remapper, vaultState, rep)
 	case legacyschema.ChallengeSourceCommand:
+		if strings.TrimSpace(r.Command) == "" {
+			rep.add(SeverityBlocking, IncompatInvalidReference, path+".command", i18n.NewMessage(domi18n.KeyCommonFieldRequired, i18n.Str("field", "command")))
+			return yamlcodec.ChallengeRuleDTO{}, false, nil
+		}
 		return yamlcodec.ChallengeRuleDTO{
 			Kind: "command", Name: name, PromptPattern: pat, InstructionPattern: r.InstructionPattern,
 			Command: r.Command, Args: slices.Clone(r.Args), Timeout: xformutil.PositiveDurationPtr(r.Timeout),
-		}, strings.TrimSpace(r.Command) != "", nil
+		}, true, nil
 	case legacyschema.ChallengeSourceOTP:
 		return buildOTPChallengeRule(oldID, name, pat, r.InstructionPattern, otp, vaultState, rep)
 	default:
 		rep.add(SeverityBlocking, IncompatInvalidReference, path+".source", i18n.NewMessage(
 			i18n.KeyMigrateSchemaInvalidFieldValue,
-			i18n.BoundStr("value", string(r.Source)),
-			i18n.Str("field", "source"),
-			i18n.BoundStr("section", path),
+			i18n.BoundStr("value", string(r.Source)), i18n.Str("field", "source"), i18n.BoundStr("section", path),
 		))
 		return yamlcodec.ChallengeRuleDTO{}, false, nil
 	}
+}
+
+func convertLoginPasswordChallengeRule(
+	path string, idx int, name, pat, instrPat string,
+	loginPassRef *yamlcodec.SecretRefDTO, hasRawLoginPass bool,
+	usedNames map[string]bool, remapper *remapState, rep *reportBuilder,
+) (yamlcodec.ChallengeRuleDTO, bool, error) {
+	if loginPassRef == nil {
+		if !hasRawLoginPass {
+			rep.add(SeverityBlocking, IncompatInvalidReference, path+".source", i18n.NewMessage(domi18n.KeyCommonFieldRequired, i18n.Str("field", "login_password_ref")))
+		}
+		return yamlcodec.ChallengeRuleDTO{}, false, nil
+	}
+	name, err := ensureRequiredRuleName(path, idx, name, usedNames, remapper)
+	if err != nil {
+		return yamlcodec.ChallengeRuleDTO{}, false, err
+	}
+	// v2 纯 keyboard_interactive 不会携带外部 AuthPassword，直接投影为 secret_ref 绑定已解析登录口令，不放宽成 composite。
+	return yamlcodec.ChallengeRuleDTO{
+		Kind: "secret_ref", Name: name, PromptPattern: pat, InstructionPattern: instrPat,
+		SecretRef: &yamlcodec.SecretRefDTO{Store: loginPassRef.Store, Item: loginPassRef.Item},
+	}, true, nil
+}
+
+func convertSecretChallengeRule(
+	path string, idx int, name, pat string, r legacyschema.LegacyChallengeRule,
+	usedNames map[string]bool, remapper *remapState, vaultState *vaultTransformState, rep *reportBuilder,
+) (yamlcodec.ChallengeRuleDTO, bool, error) {
+	if r.SecretRef == nil || r.SecretRef.IsEmpty() {
+		rep.add(SeverityBlocking, IncompatInvalidReference, path+".secret_ref", i18n.NewMessage(domi18n.KeyCommonFieldRequired, i18n.Str("field", "secret_ref")))
+		return yamlcodec.ChallengeRuleDTO{}, false, nil
+	}
+	name, err := ensureRequiredRuleName(path, idx, name, usedNames, remapper)
+	if err != nil {
+		return yamlcodec.ChallengeRuleDTO{}, false, err
+	}
+	ref, rErr := vaultState.resolveSecretRef(r.SecretRef, SecretPurposeChallengeSecret, path+".secret_ref")
+	if rErr != nil || ref == nil {
+		return yamlcodec.ChallengeRuleDTO{}, false, rErr
+	}
+	return yamlcodec.ChallengeRuleDTO{
+		Kind: "secret_ref", Name: name, PromptPattern: pat, InstructionPattern: r.InstructionPattern, SecretRef: ref,
+	}, true, nil
+}
+
+func ensureRequiredRuleName(path string, idx int, name string, usedNames map[string]bool, remapper *remapState) (string, error) {
+	if name != "" {
+		return name, nil
+	}
+	return remapper.remapRuleName(path+".name", "rule-"+strconv.Itoa(idx+1), usedNames)
 }
 
 func buildAutoCompositeAuthDTO(
