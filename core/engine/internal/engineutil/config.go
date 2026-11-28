@@ -267,7 +267,8 @@ func CompileOptionalExecCommandPlan(planOpt algebraic.Option[execution.CommandPl
 }
 
 // ToAutoTargetNodes 将公开 ResolvedTarget 切片直接转换为 automation.TargetNode：
-// 托管及 OpenSSH 派生目标直接消费解析期快照的不可变 Tags、DefaultProfile、Privilege 与 PrivilegePasswordRef，严禁隐式二次 ListNodes 门控与幽灵审计。
+// 托管及 OpenSSH 派生目标直接消费解析期快照的不可变 Tags、NodeExecution（不含 Global 兜底，避免反向遮蔽 PlaybookSettings）、
+// Privilege 与 PrivilegePasswordRef，严禁隐式二次 ListNodes 门控与幽灵审计。
 func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -283,7 +284,7 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 		}
 		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: t.Plan()}
 		if kind := t.OriginKind(); kind == option.OriginManaged || kind == option.OriginOpenSSHDerived {
-			spec.Tags, spec.DefaultProfile = t.Tags(), t.DefaultProfile()
+			spec.Tags, spec.DefaultProfile = t.Tags(), t.NodeExecution()
 			spec.Privilege, spec.PrivilegePasswordRef = t.Privilege(), t.PrivilegePasswordRef()
 		}
 		tn, err := ucauto.NewTargetNode(spec)

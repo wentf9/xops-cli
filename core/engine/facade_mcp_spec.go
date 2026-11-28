@@ -92,7 +92,8 @@ type (
 	}
 	StartForwardRequest struct {
 		RemoteCall
-		Spec ForwardSpec
+		Spec        ForwardSpec
+		BindOptions algebraic.Option[ForwardBindOptions]
 	}
 	ControlMasterRequest struct{ RemoteCall }
 	MuxControlRequest    struct {

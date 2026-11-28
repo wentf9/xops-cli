@@ -47,7 +47,7 @@ type entryEngineContract interface {
 	ExecPrivileged(context.Context, engine.PrivilegeExecRequest) (execution.ExecutionOutcome, error)
 	ProbePrivilegeMethod(context.Context, engine.ProbeShellRequest) (engine.PrivilegeMethod, error)
 	PlanSSHPolicyActivation(option.EffectivePolicy, bool) (engine.SSHPolicyPlan, error)
-	ActivateSSHPolicyForwards(context.Context, engine.ActivateSSHForwardsRequest) ([]engine.ForwardInfo, error)
+	ActivateSSHPolicyForwards(context.Context, engine.ActivateSSHForwardsRequest) (engine.SSHForwardsActivationResult, error)
 	RunExplicitSSHSession(context.Context, engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
 	StartForward(context.Context, engine.StartForwardRequest) (engine.ForwardInfo, error)
 	StartControlMaster(context.Context, engine.ControlMasterRequest) (engine.ControlMasterInfo, error)
@@ -153,6 +153,16 @@ func assertEntryForwardAndMuxConstructors(t *testing.T) {
 	requireEntryEq(t, "ParseTUNMode", tm, err, engine.TUNModePointToPoint)
 	tun := requireEntryValid(t, "NewTUNSpec", func() (engine.TUNSpec, error) { return engine.NewTUNSpec(tm, engine.TUNUnitAny, 0) })
 	requireEntryValid(t, "NewForwardTUNSpec", func() (engine.ForwardSpec, error) { return engine.NewForwardTUNSpec(tun) })
+	defBindOpts := engine.DefaultForwardBindOptions()
+	if !defBindOpts.IsValid() || defBindOpts.GatewayPorts() != option.GatewayPortsNo {
+		t.Fatalf("DefaultForwardBindOptions 失配: %+v", defBindOpts)
+	}
+	requireEntryValid(t, "NewForwardBindOptions", func() (engine.ForwardBindOptions, error) {
+		return engine.NewForwardBindOptions(engine.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsYes})
+	})
+	if _, err := engine.NewForwardBindOptions(engine.ForwardBindOptionsSpec{GatewayPorts: option.GatewayPortsMode(99)}); !errors.Is(err, engine.ErrInvalidRequest) {
+		t.Fatalf("非法 ForwardBindOptions 期望 ErrInvalidRequest，实际=%v", err)
+	}
 	act, err := engine.ParseMuxControlAction("check")
 	requireEntryEq(t, "ParseMuxControlAction", act, err, engine.MuxActionCheck)
 }
@@ -254,6 +264,10 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		_ engine.PTYStatus
 		_ engine.ForwardInfo
 		_ engine.ForwardStatus
+		_ engine.ForwardBindOptionsSpec
+		_ engine.ForwardBindOptions
+		_ engine.ForwardActivationFailure
+		_ engine.SSHForwardsActivationResult
 		_ engine.ControlMasterInfo
 		_ engine.ControlMasterStatus
 		_ engine.TransferSessionOptions
@@ -333,16 +347,26 @@ func assertEntryM1T4Contracts(t *testing.T) {
 		_ engine.TargetNode
 		_ engine.ActivateSSHForwardsRequest
 		_ engine.ExplicitSSHSessionRequest
+		_ = engine.StartForwardRequest{BindOptions: algebraic.Some(engine.DefaultForwardBindOptions())}
 		_ = engine.InventoryDoctorRequest{LegacyConfigDetectedPath: "/tmp/xops_config.yaml"}
 		_ = engine.VaultOpRequest{Store: "alpha"}
 	)
+	var invDoc engine.InventoryDoctorRep
+	if invDoc.StoreStatuses != nil {
+		t.Fatalf("零值 InventoryDoctorRep.StoreStatuses 期望 nil")
+	}
 	var zeroPlan engine.SSHPolicyPlan
 	zeroTTY := zeroPlan.RequestTTY()
-	if zeroPlan.IsValid() || !zeroPlan.IsZero() || zeroTTY != engine.RequestTTYUnset || zeroPlan.SessionType() != option.SessionTypeUnset {
+	if zeroPlan.IsValid() || !zeroPlan.IsZero() || zeroTTY != engine.RequestTTYUnset || zeroPlan.SessionType() != option.SessionTypeUnset || zeroPlan.EscapeChar().IsValid() {
 		t.Fatalf("零值 SSHPolicyPlan 必须失败关闭: plan=%+v tty=%v", zeroPlan, zeroTTY)
 	}
+	var zeroAct engine.SSHForwardsActivationResult
+	var zeroFail engine.ForwardActivationFailure
+	if zeroAct.IsValid() || !zeroAct.IsZero() || zeroAct.Started() != nil || zeroAct.Failed() != nil || zeroFail.IsValid() || !zeroFail.IsZero() || zeroFail.Err() != nil {
+		t.Fatalf("零值 SSHForwardsActivationResult/ForwardActivationFailure 必须失败关闭")
+	}
 	var zeroTarget engine.ResolvedTarget
-	if zeroTarget.Privilege().IsSome() || zeroTarget.PrivilegePasswordRef().IsSome() || zeroTarget.EffectiveDefaultProfile().IsValid() {
+	if zeroTarget.NodeExecution().IsSome() || zeroTarget.Privilege().IsSome() || zeroTarget.PrivilegePasswordRef().IsSome() || zeroTarget.EffectiveDefaultProfile().IsValid() {
 		t.Fatalf("零值 ResolvedTarget M1-T4 访问器必须失败关闭")
 	}
 	var nilMCP *engine.MCPServer

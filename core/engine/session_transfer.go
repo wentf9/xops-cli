@@ -86,7 +86,7 @@ func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (
 			passRef = resolved.PrivilegePasswordRef()
 		}
 		if nodeExec.IsNone() {
-			nodeExec = resolved.DefaultProfile()
+			nodeExec = resolved.NodeExecution()
 		}
 		return e.session.ExecPrivileged(c, ucsess.PrivilegeExecRequest{
 			Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
@@ -142,20 +142,25 @@ func (e *Engine) ClosePTY(ctx context.Context, handle plan.ManagedHandle[plan.Ki
 // StartForward / ActivateSSHPolicyForwards / InspectForward / StopForward / StartControlMaster / InspectControlMaster / TouchControlMaster / StopControlMaster / ProbeMux / ControlMux / RunMuxProxy。
 func (e *Engine) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
 	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ForwardInfo, error) {
-		return e.session.StartForward(c, ucsess.StartForwardRequest{Plan: r.Plan(), Spec: req.Spec, NodeID: r.NodeID(), Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
+		return e.session.StartForward(c, ucsess.StartForwardRequest{
+			Plan: r.Plan(), Spec: req.Spec, BindOptions: req.BindOptions,
+			NodeID: r.NodeID(), Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		})
 	})
 }
 
 // ActivateSSHPolicyForwards 在显式 CLI ssh 边界按 EffectivePolicy 门控激活持久化转发与 TUN：
-// 必须显式设置 ExplicitCLI=true（零值零拨号失败关闭），逐条获取 CapTunnel 并在任一失败时原子回滚已建转发。
-func (e *Engine) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSHForwardsRequest) ([]ForwardInfo, error) {
-	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) ([]ForwardInfo, error) {
+// 必须显式设置 ExplicitCLI=true（零值零拨号失败关闭），逐条透传绑定策略并获取 CapTunnel；
+// 安全/门控/审计/取消硬错误或 ExitOnForwardFailure==true 任一失败立即原子回滚，
+// 仅 ExitOnForwardFailure==false 下的运行期绑定失败记录于返回结果的 Failed() 而不静默吞错。
+func (e *Engine) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSHForwardsRequest) (SSHForwardsActivationResult, error) {
+	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (SSHForwardsActivationResult, error) {
 		if !req.ExplicitCLI {
-			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "activate_policy_forwards"), domi18n.Str("state", "non_cli_path"))
+			return zeroVal[SSHForwardsActivationResult](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "activate_policy_forwards"), domi18n.Str("state", "non_cli_path"))
 		}
 		resolved, err := e.resolveTargetRef(c, req.Target, req.TargetSpec, req.CLIOptions)
 		if err != nil {
-			return nil, err
+			return zeroVal[SSHForwardsActivationResult](), err
 		}
 		pol := req.Policy.OrElse(resolved.Policy())
 		return e.session.ActivateSSHPolicyForwards(c, ucsess.ActivateSSHForwardsRequest{

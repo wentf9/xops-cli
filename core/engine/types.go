@@ -173,6 +173,12 @@ func (p SSHPolicyPlan) SessionType() option.SessionTypeMode {
 	}
 	return p.inner.SessionType()
 }
+func (p SSHPolicyPlan) EscapeChar() option.EscapeCharSpec {
+	if !p.IsValid() {
+		return zeroVal[option.EscapeCharSpec]()
+	}
+	return p.inner.EscapeChar()
+}
 func (p SSHPolicyPlan) SetEnv() map[string]string {
 	return engineutil.ValidOrZero(p.IsValid(), p.inner.SetEnv())
 }

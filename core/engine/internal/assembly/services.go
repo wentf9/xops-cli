@@ -94,7 +94,8 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		OpenSSH: in.OpenSSH, Env: in.Env, GlobalOptions: in.GlobalOptions, DefaultExecution: in.DefaultExecution,
 		LegacyConfigDetectedPath: in.LegacyConfigDetectedPath, MaxJumpDepth: in.MaxJumpDepth,
 		Store: in.InventoryStore, Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl,
-		KeySigner: in.Ports.KeySigner, Interaction: in.Interaction, Credential: out.Credential,
+		VaultControlRouter: in.VaultControlRouter,
+		KeySigner:          in.Ports.KeySigner, Interaction: in.Interaction, Credential: out.Credential,
 		Clock: in.Clock, Entropy: in.Entropy, Importers: in.Importers, KnownStores: in.KnownStores,
 		DefaultEnrollTTL: in.DefaultEnrollTTL.OrElse(engineutil.ZeroVal[algebraic.Duration]()),
 	}); err != nil {
@@ -127,7 +128,7 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 	out.MCPTransfer = out.Transfer.WithoutOperatorReadFS()
 	aCfg := ucauto.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Entropy: in.Entropy, Env: in.Env, ScopedFS: in.ScopedFS,
-		OperatorReadFS: in.OperatorReadFS, Inventory: out.Inventory, Escalator: in.Ports.Escalator,
+		OperatorReadFS: in.OperatorReadFS, Inventory: out.Inventory, ShellProbe: in.Ports.ShellProbe, Escalator: in.Ports.Escalator,
 		Vault: in.Vault, Interaction: in.Interaction, SystemBus: in.Bus, DefaultExecution: in.DefaultExecution,
 		DefaultConcurrency: in.AutomationDefaultConcurrency, MaxScriptBytes: in.AutomationMaxScriptBytes,
 		MaxTemplateBytes: in.AutomationMaxTemplateBytes, MaxCopyBytes: in.AutomationMaxCopyBytes,

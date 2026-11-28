@@ -115,7 +115,7 @@ func (e *Engine) Exec(ctx context.Context, req ExecRequest) (execution.Execution
 	}
 	nodeExec := req.NodeExecution
 	if nodeExec.IsNone() {
-		nodeExec = resolved.DefaultProfile()
+		nodeExec = resolved.NodeExecution()
 	}
 	return mapRes(e.session.Exec(runCtx, ucsess.ExecRequest{
 		Plan: resolved.Plan(), Command: cmdPlan, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
@@ -149,7 +149,7 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 	}
 	nodeExec := req.NodeExecution
 	if nodeExec.IsNone() {
-		nodeExec = resolved.DefaultProfile()
+		nodeExec = resolved.NodeExecution()
 	}
 	pol := req.Policy.OrElse(resolved.Policy())
 	return mapRes(e.session.RunExplicitSSHSession(runCtx, ucsess.ExplicitSSHSessionRequest{

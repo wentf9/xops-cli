@@ -27,11 +27,11 @@ type failNthForwarder struct {
 	calls   atomic.Int32
 }
 
-func (f *failNthForwarder) StartForward(ctx context.Context, tr ports.TunnelTransport, spec ports.ForwardSpec) (ports.ForwardHandle, error) {
+func (f *failNthForwarder) StartForward(ctx context.Context, tr ports.TunnelTransport, spec ports.ForwardSpec, opts ports.ForwardBindOptions) (ports.ForwardHandle, error) {
 	if n := f.calls.Add(1); f.failHit > 0 && n == f.failHit {
 		return nil, ports.ErrDialFailed
 	}
-	return f.inner.StartForward(ctx, tr, spec)
+	return f.inner.StartForward(ctx, tr, spec, opts)
 }
 
 // TestEngine_M1T4_ExplicitCLISSHPolicyAndSSHFPLookup 验证显式 CLI SSH 转发/remote_command 门控边界
@@ -74,14 +74,15 @@ func assertExplicitCLISSHPolicyEndToEnd(t *testing.T, ctx context.Context) {
 
 	lfs, _ := option.ParseLocalForwardList([]string{"127.0.0.1:8080 10.0.0.5:80", "127.0.0.1:8081 10.0.0.6:80"})
 	rcOK, _ := option.ParseRemoteCommand("echo hello-%h")
-	cliOpts := option.UnsetOptionLayer().WithLocalForwards(lfs).WithRemoteCommand(rcOK).WithRequestTTY(option.RequestTTYNo)
+	escChar, _ := option.ParseEscapeChar("^a")
+	cliOpts := option.UnsetOptionLayer().WithLocalForwards(lfs).WithRemoteCommand(rcOK).WithRequestTTY(option.RequestTTYNo).WithEscapeChar(escChar)
 	resolved, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: "ops@10.62.0.10:22", CLIOptions: cliOpts})
 	if err != nil {
 		t.Fatalf("ResolveTarget: %v", err)
 	}
 
-	assertSSHPolicyPlanAndNonCLIReject(t, ctx, eng, resolved, cliOpts, fwd)
-	assertSSHPolicyForwardsAndRemoteCommand(t, ctx, eng, resolved, fwd, &lastCmd)
+	assertSSHPolicyPlanAndNonCLIReject(t, ctx, eng, resolved, cliOpts, escChar, fwd)
+	assertSSHPolicyForwardsAndRemoteCommand(t, ctx, eng, resolved, cliOpts, fwd, &lastCmd)
 }
 
 func assertSSHPolicyPlanAndNonCLIReject(
@@ -90,12 +91,13 @@ func assertSSHPolicyPlanAndNonCLIReject(
 	eng *engine.Engine,
 	resolved engine.ResolvedTarget,
 	cliOpts option.OptionLayer,
+	escChar option.EscapeCharSpec,
 	fwd *failNthForwarder,
 ) {
 	t.Helper()
 	planSSH, err := eng.PlanSSHPolicyActivation(resolved.Policy(), false)
-	if err != nil || !planSSH.IsValid() || len(planSSH.Forwards()) != 2 || planSSH.RequestTTY() != engine.RequestTTYNo {
-		t.Fatalf("PlanSSHPolicyActivation 失配: plan=%+v err=%v", planSSH, err)
+	if err != nil || !planSSH.IsValid() || len(planSSH.Forwards()) != 2 || planSSH.RequestTTY() != engine.RequestTTYNo || !planSSH.EscapeChar().Equal(escChar) {
+		t.Fatalf("PlanSSHPolicyActivation 失配: plan=%+v esc=%v err=%v", planSSH, planSSH.EscapeChar(), err)
 	}
 	forkRes, _ := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
 		Target: "ops@10.62.0.10:22", CLIOptions: cliOpts.WithForkAfterAuthentication(true),
@@ -130,24 +132,45 @@ func assertSSHPolicyForwardsAndRemoteCommand(
 	ctx context.Context,
 	eng *engine.Engine,
 	resolved engine.ResolvedTarget,
+	cliOpts option.OptionLayer,
 	fwd *failNthForwarder,
 	lastCmd *string,
 ) {
 	t.Helper()
+	exitFailRes, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target: "ops@10.62.0.10:22", CLIOptions: cliOpts.WithExitOnForwardFailure(true),
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(ExitOnForwardFailure=true): %v", err)
+	}
+	fwd.calls.Store(0)
 	fwd.failHit = 2
 	if _, err := eng.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
-		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}}, ExplicitCLI: true,
+		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{Target: exitFailRes}}, ExplicitCLI: true,
 	}); !errors.Is(err, engine.ErrDialFailed) {
-		t.Fatalf("部分转发失败期望 ErrDialFailed，实际=%v", err)
+		t.Fatalf("ExitOnForwardFailure=true 部分转发失败期望 ErrDialFailed，实际=%v", err)
 	}
-	fwd.failHit = 0
-	infos, err := eng.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
+	fwd.calls.Store(0)
+	fwd.failHit = 2
+	partRes, err := eng.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
 		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}}, ExplicitCLI: true,
 	})
-	if err != nil || len(infos) != 2 {
-		t.Fatalf("ActivateSSHPolicyForwards 期望 2 条转发，实际 len=%d err=%v", len(infos), err)
+	if err != nil || !partRes.IsValid() || len(partRes.Started()) != 1 || len(partRes.Failed()) != 1 || !errors.Is(partRes.Failed()[0].Err(), ports.ErrDialFailed) {
+		t.Fatalf("ExitOnForwardFailure=false 期望 1 成功 + 1 失败，实际 started=%d failed=%d err=%v", len(partRes.Started()), len(partRes.Failed()), err)
 	}
-	for _, info := range infos {
+	for _, info := range partRes.Started() {
+		if err := eng.StopForward(ctx, info.Handle()); err != nil {
+			t.Fatalf("StopForward(partial): %v", err)
+		}
+	}
+	fwd.failHit = 0
+	actRes, err := eng.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
+		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}}, ExplicitCLI: true,
+	})
+	if err != nil || !actRes.IsValid() || len(actRes.Started()) != 2 || len(actRes.Failed()) != 0 {
+		t.Fatalf("ActivateSSHPolicyForwards 期望 2 条转发 0 失败，实际 started=%d failed=%d err=%v", len(actRes.Started()), len(actRes.Failed()), err)
+	}
+	for _, info := range actRes.Started() {
 		if err := eng.StopForward(ctx, info.Handle()); err != nil {
 			t.Fatalf("StopForward: %v", err)
 		}

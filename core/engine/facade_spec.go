@@ -34,6 +34,8 @@ type (
 	ForwardSpec             = ports.ForwardSpec
 	ForwardDirection        = ports.ForwardDirection
 	ForwardEndpointKind     = ports.ForwardEndpointKind
+	ForwardBindOptionsSpec  = ports.ForwardBindOptionsSpec
+	ForwardBindOptions      = ports.ForwardBindOptions
 	TUNSpec                 = ports.TUNSpec
 	TUNMode                 = ports.TUNMode
 	MuxControlAction        = ports.MuxControlAction
@@ -92,64 +94,66 @@ type (
 	OldSecretRefsResolver          = uccred.OldSecretRefsResolver
 	NewSecretVerifier              = uccred.NewSecretVerifier
 
-	ExecutionInheritanceSpec   = ucsess.ExecutionInheritanceSpec
-	PTYReadRequest             = ucsess.PTYReadRequest
-	PTYReadResult              = ucsess.PTYReadResult
-	PTYStatus                  = ucsess.PTYStatus
-	ForwardInfo                = ucsess.ForwardInfo
-	ForwardStatus              = ucsess.ForwardStatus
-	ControlMasterInfo          = ucsess.ControlMasterInfo
-	ControlMasterStatus        = ucsess.ControlMasterStatus
-	TextEdit                   = uctrans.TextEdit
-	LocalUploadSourceKind      = uctrans.LocalUploadSourceKind
-	LocalUploadSource          = uctrans.LocalUploadSource
-	TransferSessionOptions     = uctrans.TransferSessionOptions
-	RecoverAllTransfersRequest = uctrans.RecoverAllAuthorizedRequest
-	SCPUploadResult            = uctrans.SCPUploadResult
-	SCPDownloadResult          = uctrans.SCPDownloadResult
-	ReadFileResult             = uctrans.ReadFileResult
-	WriteFileResult            = uctrans.WriteFileResult
-	PatchFileResult            = uctrans.PatchFileResult
-	ListDirResult              = uctrans.ListDirResult
-	TransferHandleInfo         = uctrans.TransferHandleInfo
-	WriteTransferChunkRes      = uctrans.WriteTransferChunkResult
-	PullTransferChunkResult    = uctrans.PullTransferChunkResult
-	CommitTransferResult       = uctrans.CommitTransferResult
-	TransferRecoveryResult     = uctrans.TransferRecoveryResult
-	TransferRecoveryEntry      = uctrans.TransferRecoveryEntry
-	RecoverAllResult           = uctrans.RecoverAllResult
-	TransferStatusSnapshot     = uctrans.TransferStatusSnapshot
-	TargetNodeSpec             = ucauto.TargetNodeSpec
-	TargetNode                 = ucauto.TargetNode
-	NodeStreamFactory          = ucauto.NodeStreamFactory
-	BatchNodeResult            = ucauto.BatchNodeResult
-	BatchExecReport            = ucauto.BatchExecReport
-	PlaybookRunResult          = ucauto.PlaybookRunResult
-	DiskMetric                 = ucobs.DiskMetric
-	ProcessMetric              = ucobs.ProcessMetric
-	HostMetricsFrame           = ucobs.HostMetricsFrame
-	GUIActionKind              = ucobs.GUIActionKind
-	GUISessionKind             = ucobs.GUISessionKind
-	ScrollDirection            = ucobs.ScrollDirection
-	GUIActionSpec              = ucobs.GUIActionSpec
-	GUIArtifactDest            = ucobs.GUIArtifactDest
-	GUISessionSpec             = ucobs.GUISessionSpec
-	ProcessedScreenshot        = ucobs.ProcessedScreenshot
-	LogTargetKind              = ucobs.LogTargetKind
-	LogTarget                  = ucobs.LogTarget
-	ProcessSortBy              = ucobs.ProcessSortBy
-	ProjectionConfig           = ucobs.ProjectionConfig
-	OperationView              = ucobs.OperationView
-	MetricPoint                = ucobs.MetricPoint
-	LogEntry                   = ucobs.LogEntry
-	DiagnosticRecord           = ucobs.DiagnosticRecord
-	PoolRecord                 = ucobs.PoolRecord
-	ProjectionSnapshot         = ucobs.ProjectionSnapshot
-	MetricsStreamResult        = ucobs.MetricsStreamResult
-	LogStreamResult            = ucobs.LogStreamResult
-	GUIExecResult              = ucobs.GUIExecResult
-	GUISessionInfo             = ucobs.GUISessionInfo
-	GUISessionStatus           = ucobs.GUISessionStatus
+	ExecutionInheritanceSpec    = ucsess.ExecutionInheritanceSpec
+	PTYReadRequest              = ucsess.PTYReadRequest
+	PTYReadResult               = ucsess.PTYReadResult
+	PTYStatus                   = ucsess.PTYStatus
+	ForwardInfo                 = ucsess.ForwardInfo
+	ForwardStatus               = ucsess.ForwardStatus
+	ForwardActivationFailure    = ucsess.ForwardActivationFailure
+	SSHForwardsActivationResult = ucsess.SSHForwardsActivationResult
+	ControlMasterInfo           = ucsess.ControlMasterInfo
+	ControlMasterStatus         = ucsess.ControlMasterStatus
+	TextEdit                    = uctrans.TextEdit
+	LocalUploadSourceKind       = uctrans.LocalUploadSourceKind
+	LocalUploadSource           = uctrans.LocalUploadSource
+	TransferSessionOptions      = uctrans.TransferSessionOptions
+	RecoverAllTransfersRequest  = uctrans.RecoverAllAuthorizedRequest
+	SCPUploadResult             = uctrans.SCPUploadResult
+	SCPDownloadResult           = uctrans.SCPDownloadResult
+	ReadFileResult              = uctrans.ReadFileResult
+	WriteFileResult             = uctrans.WriteFileResult
+	PatchFileResult             = uctrans.PatchFileResult
+	ListDirResult               = uctrans.ListDirResult
+	TransferHandleInfo          = uctrans.TransferHandleInfo
+	WriteTransferChunkRes       = uctrans.WriteTransferChunkResult
+	PullTransferChunkResult     = uctrans.PullTransferChunkResult
+	CommitTransferResult        = uctrans.CommitTransferResult
+	TransferRecoveryResult      = uctrans.TransferRecoveryResult
+	TransferRecoveryEntry       = uctrans.TransferRecoveryEntry
+	RecoverAllResult            = uctrans.RecoverAllResult
+	TransferStatusSnapshot      = uctrans.TransferStatusSnapshot
+	TargetNodeSpec              = ucauto.TargetNodeSpec
+	TargetNode                  = ucauto.TargetNode
+	NodeStreamFactory           = ucauto.NodeStreamFactory
+	BatchNodeResult             = ucauto.BatchNodeResult
+	BatchExecReport             = ucauto.BatchExecReport
+	PlaybookRunResult           = ucauto.PlaybookRunResult
+	DiskMetric                  = ucobs.DiskMetric
+	ProcessMetric               = ucobs.ProcessMetric
+	HostMetricsFrame            = ucobs.HostMetricsFrame
+	GUIActionKind               = ucobs.GUIActionKind
+	GUISessionKind              = ucobs.GUISessionKind
+	ScrollDirection             = ucobs.ScrollDirection
+	GUIActionSpec               = ucobs.GUIActionSpec
+	GUIArtifactDest             = ucobs.GUIArtifactDest
+	GUISessionSpec              = ucobs.GUISessionSpec
+	ProcessedScreenshot         = ucobs.ProcessedScreenshot
+	LogTargetKind               = ucobs.LogTargetKind
+	LogTarget                   = ucobs.LogTarget
+	ProcessSortBy               = ucobs.ProcessSortBy
+	ProjectionConfig            = ucobs.ProjectionConfig
+	OperationView               = ucobs.OperationView
+	MetricPoint                 = ucobs.MetricPoint
+	LogEntry                    = ucobs.LogEntry
+	DiagnosticRecord            = ucobs.DiagnosticRecord
+	PoolRecord                  = ucobs.PoolRecord
+	ProjectionSnapshot          = ucobs.ProjectionSnapshot
+	MetricsStreamResult         = ucobs.MetricsStreamResult
+	LogStreamResult             = ucobs.LogStreamResult
+	GUIExecResult               = ucobs.GUIExecResult
+	GUISessionInfo              = ucobs.GUISessionInfo
+	GUISessionStatus            = ucobs.GUISessionStatus
 )
 
 // 公开端口与用例枚举常量别名（零 core/ports 与 core/internal 导入即可穷尽 switch）。
@@ -237,6 +241,10 @@ func NewTypedForwardSpec(d ForwardDirection, bk ForwardEndpointKind, b string, t
 	return mapRes(ports.NewTypedForwardSpec(d, bk, b, tk, t))
 }
 func NewForwardTUNSpec(tun TUNSpec) (ForwardSpec, error) { return mapRes(ports.NewForwardTUNSpec(tun)) }
+func DefaultForwardBindOptions() ForwardBindOptions      { return ports.DefaultForwardBindOptions() }
+func NewForwardBindOptions(s ForwardBindOptionsSpec) (ForwardBindOptions, error) {
+	return mapRes(ports.NewForwardBindOptions(s))
+}
 func NewTUNSpec(m TUNMode, l, r uint32) (TUNSpec, error) { return mapRes(ports.NewTUNSpec(m, l, r)) }
 func ParseForwardDirection(s string) (ForwardDirection, error) {
 	return mapRes(ports.ParseForwardDirection(s))
