@@ -1,7 +1,7 @@
 # XOps v2 AI 协作与工程维护指南（AGENTS.md）
 
 > **定位**：XOps v2 生产开发与持续维护工程规范。  
-> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
+> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
 > **历史归档**：[docs/development/archive/README.md](docs/development/archive/README.md)（只读历史参考，禁回流旧架构）。
 
 ## 1. 最高工作准则
@@ -144,7 +144,7 @@ python3 -m unittest discover -s scripts -p test_ci_changes.py -v
 
 ## 7. 文档规范、Git 纪律、远端安全与汇报格式
 
-- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-local-multiplatform-ci.md` 5 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
+- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-migration-design.md`/`v2-migration-implementation-plan.md`/`v2-local-multiplatform-ci.md` 7 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
 - **Git 纪律**：Conventional Commits（`feat:`/`fix:`/`refactor:`/`test:`/`docs:`/`chore:`/`ci:`）；**严禁未授权 `git push`、合并主干、强推、修改 CI 权限或绕过门禁**。
 - **远端安全红线**：开发维护**不代表授权连接或操作任何真实用户主机/服务器**；SSH/SFTP/Playbook/MCP 测试须用 `core/internal/sim`、TCK 或本地沙盒桩。
 - **固定汇报格式**：① 修改摘要；② 目标模块/包与受影响契约；③ 实际运行命令与真实结果；④ 未运行项及原因；⑤ 剩余风险与中文注释同步核对结果。

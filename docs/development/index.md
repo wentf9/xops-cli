@@ -39,6 +39,8 @@ npm run docs:check
 - [工程宪法与 AI 协作规范（AGENTS.md）](../../AGENTS.md)
 - [XOps v2 全新架构定稿规范（Architecture RFC）](./v2-architecture-rfc.md)
 - [XOps v2 全新架构分阶段实施计划（Implementation Plan）](./v2-implementation-plan.md)
+- [XOps v2 能力回补与旧版配置迁移设计规范（ADR-018）](./v2-migration-design.md)
+- [XOps v2 能力回补与旧版配置迁移分阶段实施计划](./v2-migration-implementation-plan.md)
 - [XOps v2 本地多平台测试与私有 CI 搭建指南](./v2-local-multiplatform-ci.md)
 - [文档维护指南](./docs.md)
 
