@@ -154,8 +154,8 @@ func resolveOpenSSHConfigPath(override string, homeDir pathalg.LocalDir) (pathal
 	return p, nil
 }
 
-// detectLegacyConfigPath 在 config.yaml 缺失时，经 ScopedRootFS 仅对 XOPS_HOME（stateDir）与旧环境变量
-// XOPS_CONFIG_DIR（若设置且合法）下的 xops_config.yaml 执行文件名级只读 Stat 探测（ADR-018 §4）：
+// detectLegacyConfigPath 经 ScopedRootFS 对 XOPS_HOME（stateDir）与旧环境变量 XOPS_CONFIG_DIR（若设置且合法）
+// 下的 xops_config.yaml 执行文件名级只读 Lstat 探测（ADR-018 §4，仅接受常规文件，拒绝目录与符号链接）：
 // 绝不调用 Open、绝不读取任何字节、绝不解析旧 YAML、绝不创建目录或旁路锁文件。
 func detectLegacyConfigPath(
 	scopedFS ports.ScopedRootFS,
@@ -192,11 +192,11 @@ func statLegacyConfigInDir(scopedFS ports.ScopedRootFS, dir pathalg.LocalDir) (s
 	}
 	found := false
 	statErr := scopedFS.WithRoot(dir, func(root ports.RootHandle) error {
-		info, sErr := root.Stat(legacyDest)
+		info, sErr := root.Lstat(legacyDest)
 		if sErr != nil {
 			return sErr
 		}
-		found = !info.IsDir()
+		found = info.IsValid() && info.Mode().IsRegular()
 		return nil
 	})
 	if statErr != nil {

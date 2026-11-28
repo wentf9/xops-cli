@@ -55,29 +55,30 @@ func (r *wiredRuntime) Close(ctx context.Context) error {
 }
 
 type hostAdapters struct {
-	scopedFS         ports.ScopedRootFS
-	readFS           ports.OperatorReadFS
-	clock            ports.Clock
-	entropy          ports.Entropy
-	env              ports.EnvPort
-	proc             ports.ProcessPort
-	term             ports.TerminalPort
-	interaction      *interact.Interaction
-	sshAgent         ports.SSHAgentPort
-	tunDevice        ports.TUNDevicePort
-	sshfpLookup      ports.SSHFPLookupPort
-	openSSH          ports.OpenSSHConfigSource
-	invStore         *store.YAMLInventoryStore
-	journalStore     *store.WALJournalStore
-	importers        []ports.FormatImporter
-	auditSink        *audit.FileSink
-	reconciler       *audit.FileReconciler
-	vault            wiredVault
-	homeDir          pathalg.LocalDir
-	stateDir         pathalg.LocalDir
-	policyCfg        resolvedPolicyConfig
-	mcpDoc           *store.MCPConfigDTO
-	legacyConfigPath string
+	scopedFS                 ports.ScopedRootFS
+	readFS                   ports.OperatorReadFS
+	clock                    ports.Clock
+	entropy                  ports.Entropy
+	env                      ports.EnvPort
+	proc                     ports.ProcessPort
+	term                     ports.TerminalPort
+	interaction              *interact.Interaction
+	sshAgent                 ports.SSHAgentPort
+	tunDevice                ports.TUNDevicePort
+	sshfpLookup              ports.SSHFPLookupPort
+	openSSH                  ports.OpenSSHConfigSource
+	invStore                 *store.YAMLInventoryStore
+	journalStore             *store.WALJournalStore
+	importers                []ports.FormatImporter
+	auditSink                *audit.FileSink
+	reconciler               *audit.FileReconciler
+	vault                    wiredVault
+	homeDir                  pathalg.LocalDir
+	stateDir                 pathalg.LocalDir
+	policyCfg                resolvedPolicyConfig
+	mcpDoc                   *store.MCPConfigDTO
+	legacyConfigDetectedPath string
+	legacyConfigHintPath     string
 }
 
 // effectiveLocale 按请求语言 -> 宿主默认语言 -> 英文兜底确定生效界面语种。
@@ -182,7 +183,7 @@ func wireRuntimeWithLocalizer(
 		vaultRouter:          adapters.vault.router,
 		vaultKeyFiles:        adapters.vault.keyFilePaths,
 		mcpDoc:               adapters.mcpDoc,
-		legacyConfigHintPath: adapters.legacyConfigPath,
+		legacyConfigHintPath: adapters.legacyConfigHintPath,
 		homeDir:              adapters.homeDir,
 		stateDir:             adapters.stateDir,
 		auditRoot:            adapters.policyCfg.auditRootDir,
@@ -246,8 +247,12 @@ func initStoreAndPolicy(
 	if err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdLoadConfigFailed)
 	}
+	// 无条件只读 Lstat 探测旧版 xops_config.yaml：共存诊断通道始终送入 engine.Config 供 xops doctor 报告，
+	// 而 CLI stderr 迁移提示通道仅在 config.yaml 尚未建立时开启，避免共存态普通命令噪音（ADR-018 §4）。
+	detectedLegacy := detectLegacyConfigPath(a.scopedFS, a.env, a.stateDir, a.homeDir)
+	a.legacyConfigDetectedPath = detectedLegacy
 	if !cfgExists {
-		a.legacyConfigPath = detectLegacyConfigPath(a.scopedFS, a.env, a.stateDir, a.homeDir)
+		a.legacyConfigHintPath = detectedLegacy
 	}
 	doc, _, err := a.invStore.LoadDocument(ctx)
 	if err != nil {
@@ -334,29 +339,30 @@ func initModeSpecificAdapters(
 
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
-		Profile:                  a.policyCfg.profile,
-		Guardrail:                a.policyCfg.guardrail,
-		Clock:                    a.clock,
-		Entropy:                  a.entropy,
-		AuditSink:                a.auditSink,
-		Reconciler:               a.reconciler,
-		ScopedFS:                 a.scopedFS,
-		HomeDir:                  algebraic.Some(a.homeDir),
-		Env:                      a.env,
-		Process:                  a.proc,
-		OpenSSH:                  a.openSSH,
-		Vault:                    a.vault.router,
-		VaultControl:             a.vault.control,
-		VaultControlRouter:       a.vault.controlRouter,
-		Agent:                    a.sshAgent,
-		InventoryStore:           a.invStore,
-		JournalStore:             a.journalStore,
-		Importers:                a.importers,
-		KnownStores:              a.vault.knownStores,
-		DefaultExecution:         a.policyCfg.defaultExecution,
-		LegacyConfigDetectedPath: a.legacyConfigPath,
-		TUNDevice:                a.tunDevice,
-		GlobalOptions:            a.policyCfg.globalOptions,
+		Profile:                   a.policyCfg.profile,
+		Guardrail:                 a.policyCfg.guardrail,
+		Clock:                     a.clock,
+		Entropy:                   a.entropy,
+		AuditSink:                 a.auditSink,
+		Reconciler:                a.reconciler,
+		ScopedFS:                  a.scopedFS,
+		HomeDir:                   algebraic.Some(a.homeDir),
+		Env:                       a.env,
+		Process:                   a.proc,
+		OpenSSH:                   a.openSSH,
+		Vault:                     a.vault.router,
+		VaultControl:              a.vault.control,
+		VaultControlRouter:        a.vault.controlRouter,
+		RequireExplicitVaultStore: a.vault.requireExplicitStore,
+		Agent:                     a.sshAgent,
+		InventoryStore:            a.invStore,
+		JournalStore:              a.journalStore,
+		Importers:                 a.importers,
+		KnownStores:               a.vault.knownStores,
+		DefaultExecution:          a.policyCfg.defaultExecution,
+		LegacyConfigDetectedPath:  a.legacyConfigDetectedPath,
+		TUNDevice:                 a.tunDevice,
+		GlobalOptions:             a.policyCfg.globalOptions,
 	}
 	if mode == runtimeModeCLI {
 		cfg.OperatorReadFS = a.readFS

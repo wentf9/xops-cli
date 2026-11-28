@@ -114,8 +114,10 @@ func TestOfflineVault_KeyFileHKDF_InitUnlockAutoUnlockAndTCK(t *testing.T) {
 		t.Fatalf("错误密钥文件 UnlockWithKeyFile = %v, 期望 ErrAuthFailed", err)
 	}
 
-	// key_file 离线库完整通过 SecretVault TCK。
+	// key_file 离线库完整通过 SecretVault TCK 与 KeyFileVaultControl TCK。
 	runKeyFileSecretVaultTCK(t)
+	runKeyFileVaultControlTCK(t)
+	assertVaultStatusControlProjection(t)
 }
 
 func assertKeyFileMetaFormat(t *testing.T, vaultDir string) {
@@ -185,6 +187,106 @@ func runKeyFileSecretVaultTCK(t *testing.T) {
 			},
 		})
 	})
+}
+
+func runKeyFileVaultControlTCK(t *testing.T) {
+	t.Helper()
+	t.Run("KeyFileVaultControlTCK", func(t *testing.T) {
+		tck.RunKeyFileVaultControlSuite(t, tck.KeyFileVaultControlFixture{
+			NewUninitialized: func(t *testing.T) ports.VaultControlPort {
+				kd, kn, _ := writeKeyFileInSandbox(t, bytes.Repeat([]byte{0x66}, offline.KeyFileBytes))
+				return newKeyFileVault(t, newFreshVaultDir(t), kd, kn, nil, 0, false)
+			},
+		})
+	})
+}
+
+func assertVaultStatusFields(
+	t *testing.T,
+	label string,
+	v *offline.Vault,
+	wantState ports.VaultState,
+	wantMode ports.VaultUnlockMode,
+	wantNonInter bool,
+	wantTimeout time.Duration,
+) {
+	t.Helper()
+	st, sErr := v.Status(context.Background())
+	if sErr != nil {
+		t.Fatalf("%s Status: %v", label, sErr)
+	}
+	if st.State() != wantState || st.EffectiveUnlockMode() != wantMode || st.NonInteractive() != wantNonInter {
+		t.Fatalf("%s Status 投影失配: state=%v mode=%v nonInter=%v", label, st.State(), st.EffectiveUnlockMode(), st.NonInteractive())
+	}
+	gotPT, hasPT := st.PromptTimeout().Get()
+	if wantTimeout > 0 && (!hasPT || gotPT.Std() != wantTimeout) {
+		t.Fatalf("%s PromptTimeout 失配: has=%v got=%v want=%v", label, hasPT, gotPT, wantTimeout)
+	}
+	if wantTimeout == 0 && hasPT {
+		t.Fatalf("%s PromptTimeout 期望 None，实际=%v", label, gotPT)
+	}
+}
+
+func assertVaultStatusControlProjection(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	kd, kn, _ := writeKeyFileInSandbox(t, bytes.Repeat([]byte{0x7A}, offline.KeyFileBytes))
+	kfRoot, err := pathalg.ParseLocalDir(newFreshVaultDir(t))
+	if err != nil {
+		t.Fatalf("ParseLocalDir(kfRoot): %v", err)
+	}
+	vKF, err := offline.NewVault(offline.Spec{
+		ScopedFS:       osfs.NewScopedRootFS(),
+		RootDir:        kfRoot,
+		Entropy:        sys.NewCryptoEntropy(),
+		UnlockMode:     offline.UnlockModeKeyFile,
+		KeyFile:        offline.KeyFileSpec{RootDir: kd, FileName: kn},
+		NonInteractive: true,
+		PromptTimeout:  15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewVault(key_file projection): %v", err)
+	}
+	assertVaultStatusFields(t, "kf_uninit", vKF, ports.VaultStateUninitialized, ports.VaultUnlockModeKeyFile, true, 15*time.Second)
+	if err := vKF.Init(ctx, nil); err != nil {
+		t.Fatalf("key_file Init(ctx, nil): %v", err)
+	}
+	assertVaultStatusFields(t, "kf_unlocked", vKF, ports.VaultStateUnlocked, ports.VaultUnlockModeKeyFile, true, 15*time.Second)
+	if err := vKF.Lock(ctx); err != nil {
+		t.Fatalf("key_file Lock: %v", err)
+	}
+	assertVaultStatusFields(t, "kf_locked", vKF, ports.VaultStateLocked, ports.VaultUnlockModeKeyFile, true, 15*time.Second)
+
+	// 只读 key_file 实例通过 Init(ctx, nil) 也须返回 ErrPermissionDenied。
+	vKFRO := newKeyFileVault(t, newFreshVaultDir(t), kd, kn, nil, 0, true)
+	if err := vKFRO.Init(ctx, nil); !errors.Is(err, ports.ErrPermissionDenied) {
+		t.Fatalf("只读 key_file Init(ctx, nil) = %v, 期望 ErrPermissionDenied", err)
+	}
+
+	// passphrase 模式覆盖 PromptTimeout 为正与为 0 两种路径。
+	ppRoot, _ := pathalg.ParseLocalDir(newFreshVaultDir(t))
+	params, _ := helper.NewArgon2idParams(1, 1024, 1)
+	vPP, err := offline.NewVault(offline.Spec{
+		ScopedFS:       osfs.NewScopedRootFS(),
+		RootDir:        ppRoot,
+		Entropy:        sys.NewCryptoEntropy(),
+		KDFParams:      params,
+		NonInteractive: false,
+		PromptTimeout:  20 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewVault(passphrase projection): %v", err)
+	}
+	assertVaultStatusFields(t, "pp_uninit", vPP, ports.VaultStateUninitialized, ports.VaultUnlockModePassphrase, false, 20*time.Second)
+	mustInitVault(t, vPP, "proj-pass")
+	assertVaultStatusFields(t, "pp_unlocked", vPP, ports.VaultStateUnlocked, ports.VaultUnlockModePassphrase, false, 20*time.Second)
+	if err := vPP.Lock(ctx); err != nil {
+		t.Fatalf("pp Lock: %v", err)
+	}
+	assertVaultStatusFields(t, "pp_locked", vPP, ports.VaultStateLocked, ports.VaultUnlockModePassphrase, false, 20*time.Second)
+
+	vPPNoPT := newTestOfflineVault(t, newFreshVaultDir(t), false)
+	assertVaultStatusFields(t, "pp_zero_timeout", vPPNoPT, ports.VaultStateUninitialized, ports.VaultUnlockModePassphrase, false, 0)
 }
 
 func TestOfflineVault_KeyFileValidationAndMixingRejection(t *testing.T) {

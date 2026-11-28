@@ -265,12 +265,13 @@ func assertLegacyConfigEndToEnd(t *testing.T, xopsHome, legacyDir pathalg.LocalD
 		t.Fatalf("不得对 xops_config.yaml 创建旁路锁文件: statErr=%v", lErr)
 	}
 
-	// 当 config.yaml 存在时，普通命令不再输出缺失迁移提示。
+	// 当 config.yaml 与 xops_config.yaml 共存时，普通命令保持静默，但 xops doctor 仍必须报告 legacy_config_detected。
 	writeConfigYAML(t, xopsHome, "version: 2\ninventory: {}\n")
 	var postOut, postErr bytes.Buffer
 	if code := runProcessWithContext(context.Background(), []string{"--lang", "en", "hosts", "list"}, strings.NewReader(""), &postOut, &postErr); code != 0 || postErr.Len() != 0 {
 		t.Fatalf("config.yaml 存在后不得再提示旧配置: code=%d stderr=%q", code, postErr.String())
 	}
+	assertDoctorLegacyJSONFinding(t, wantHintPath)
 	assertZeroRemainingLocks(t, xopsHome)
 }
 

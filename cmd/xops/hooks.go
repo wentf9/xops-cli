@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"maps"
@@ -23,6 +21,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/entry/muxdaemon"
 	"github.com/wentf9/xops-cli/internal/entry/sftpshell"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
+	"github.com/wentf9/xops-cli/internal/host/audit"
 	"github.com/wentf9/xops-cli/internal/host/store"
 	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/host/sys/interact"
@@ -229,7 +228,8 @@ func runMuxDaemonSubEntry(ctx context.Context, req cli.MuxDaemonStartRequest) (r
 	})
 }
 
-// readAuditLogHook 经 ScopedRootFS + 共享旁路锁只读检索本地 audit.jsonl，支持条件过滤与分页/尾部裁剪。
+// readAuditLogHook 经 internal/host/audit.QueryFile 在共享旁路锁保护下只读检索本地 audit.jsonl，
+// 并将返回的 ports.AuditEntry 极薄投影为 cli.AuditRecordView。
 func readAuditLogHook(ctx context.Context, req cli.AuditQueryRequest) (cli.AuditQueryResult, error) {
 	if ctx == nil {
 		return cli.AuditQueryResult{}, ports.ErrNilContext
@@ -247,7 +247,33 @@ func readAuditLogHook(ctx context.Context, req cli.AuditQueryRequest) (cli.Audit
 	if err != nil {
 		return cli.AuditQueryResult{}, err
 	}
-	return readAndFilterAuditLog(ctx, scopedFS, auditRoot, auditDest, req)
+	res, err := audit.QueryFile(ctx, audit.QuerySpec{
+		ScopedFS: scopedFS,
+		RootDir:  auditRoot,
+		FileName: auditDest,
+		MaxBytes: defaultAuditReadMaxBytes,
+		Filter: audit.QueryFilter{
+			Phase:       req.Phase,
+			Outcome:     req.Outcome,
+			NodeID:      req.NodeID,
+			OperationID: req.OperationID,
+			TraceID:     req.TraceID,
+			Limit:       req.Limit,
+			Tail:        req.Tail,
+		},
+	})
+	if err != nil {
+		return cli.AuditQueryResult{}, i18n.Wrap(err, i18n.KeyCmdAuditReadFailed)
+	}
+	entries := make([]cli.AuditRecordView, 0, len(res.Entries))
+	for _, entry := range res.Entries {
+		entries = append(entries, auditEntryToView(entry))
+	}
+	return cli.AuditQueryResult{
+		TotalMatched: res.TotalMatched,
+		Truncated:    res.Truncated,
+		Entries:      entries,
+	}, nil
 }
 
 func resolveAuditReadTarget(
@@ -275,90 +301,6 @@ func resolveAuditReadTarget(
 	}
 	defDest, err := pathalg.ParseLocalRootedDest(auditFileNameDefault)
 	return auditRoot, defDest, err
-}
-
-func readAndFilterAuditLog(
-	ctx context.Context,
-	scopedFS ports.ScopedRootFS,
-	auditRoot pathalg.LocalDir,
-	auditDest pathalg.LocalRootedDest,
-	req cli.AuditQueryRequest,
-) (cli.AuditQueryResult, error) {
-	limits, err := ports.NewReadLimits(defaultAuditReadMaxBytes)
-	if err != nil {
-		return cli.AuditQueryResult{}, err
-	}
-	var raw []byte
-	readErr := scopedFS.WithRoot(auditRoot, func(root ports.RootHandle) error {
-		if _, stErr := root.Lstat(auditDest); stErr != nil {
-			return stErr
-		}
-		return osfs.WithSidecarLock(ctx, root, auditDest, ports.LockShared, 0o600, func(ports.LockedFile) error {
-			var rErr error
-			raw, rErr = root.ReadAllBounded(auditDest, limits)
-			return rErr
-		})
-	})
-	if errors.Is(readErr, ports.ErrNotFound) {
-		return cli.AuditQueryResult{}, nil
-	}
-	if readErr != nil {
-		return cli.AuditQueryResult{}, i18n.Wrap(readErr, i18n.KeyCmdAuditReadFailed)
-	}
-	return filterAuditRecords(raw, req)
-}
-
-func filterAuditRecords(raw []byte, req cli.AuditQueryRequest) (cli.AuditQueryResult, error) {
-	var matched []cli.AuditRecordView
-	lineNo := 0
-	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		lineNo++
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		var entry ports.AuditEntry
-		if err := jsonv2.Unmarshal(trimmed, &entry); err != nil {
-			return cli.AuditQueryResult{}, i18n.Wrap(err, i18n.KeyCmdAuditLineInvalid, i18n.Int("line", lineNo))
-		}
-		if matchesAuditFilter(entry, req) {
-			matched = append(matched, auditEntryToView(entry))
-		}
-	}
-	total := len(matched)
-	truncated := false
-	if req.Limit > 0 && len(matched) > req.Limit {
-		truncated = true
-		if req.Tail {
-			matched = matched[len(matched)-req.Limit:]
-		} else {
-			matched = matched[:req.Limit]
-		}
-	}
-	return cli.AuditQueryResult{
-		TotalMatched: total,
-		Truncated:    truncated,
-		Entries:      matched,
-	}, nil
-}
-
-func matchesAuditFilter(entry ports.AuditEntry, req cli.AuditQueryRequest) bool {
-	if p := strings.TrimSpace(req.Phase); p != "" && !strings.EqualFold(entry.Phase().String(), p) {
-		return false
-	}
-	if o := strings.TrimSpace(req.Outcome); o != "" && !strings.EqualFold(entry.Outcome().String(), o) {
-		return false
-	}
-	if opID, ok := req.OperationID.Get(); ok && !entry.OperationID().Equal(opID) {
-		return false
-	}
-	if traceID, ok := req.TraceID.Get(); ok && !entry.TraceID().Equal(traceID) {
-		return false
-	}
-	if node := strings.TrimSpace(req.NodeID); node != "" && !strings.EqualFold(entry.Binding().NodeID(), node) {
-		return false
-	}
-	return true
 }
 
 func auditEntryToView(entry ports.AuditEntry) cli.AuditRecordView {

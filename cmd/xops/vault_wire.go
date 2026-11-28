@@ -9,7 +9,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store"
 	"github.com/wentf9/xops-cli/internal/host/sys"
@@ -29,11 +28,12 @@ const (
 )
 
 type wiredVault struct {
-	router        *vault.RouterVault
-	control       ports.VaultControlPort
-	controlRouter ports.VaultControlRouter
-	knownStores   []string
-	keyFilePaths  []string
+	router               *vault.RouterVault
+	control              ports.VaultControlPort
+	controlRouter        ports.VaultControlRouter
+	requireExplicitStore bool
+	knownStores          []string
+	keyFilePaths         []string
 }
 
 type vaultWireDeps struct {
@@ -62,56 +62,11 @@ func createOSKeychainVault(deps vaultWireDeps) (ports.SecretVault, error) {
 	return vault.NewPlatformOSKeychain(deps.env, deps.entropy)
 }
 
-// disabledVault 对应 YAML vNext vault.stores.<name>.kind="none" 的显式禁用存储槽位，
-// 零副作用且全部读写操作严格失败关闭返回 ports.ErrUnsupported。
-type disabledVault struct{}
-
-var _ ports.SecretVault = disabledVault{}
-
-//xops:syncclosure
-//xops:borrowed
-func (disabledVault) WithSecret(ctx context.Context, ref secret.Ref, fn func(box *secret.SecretBox) error) error {
-	if ctx == nil {
-		return ports.ErrNilContext
-	}
-	if fn == nil {
-		return ports.ErrNilCallback
-	}
-	if !ref.IsValid() {
-		return ports.ErrInvalidArgument
-	}
-	return ports.ErrUnsupported
-}
-
-func (disabledVault) PutAndVerify(
-	ctx context.Context,
-	ref secret.Ref,
-	//xops:borrowed
-	box *secret.SecretBox,
-) error {
-	if ctx == nil {
-		return ports.ErrNilContext
-	}
-	if !ref.IsValid() || !box.IsValid() {
-		return ports.ErrInvalidArgument
-	}
-	return ports.ErrUnsupported
-}
-
-func (disabledVault) Delete(ctx context.Context, ref secret.Ref) error {
-	if ctx == nil {
-		return ports.ErrNilContext
-	}
-	if !ref.IsValid() {
-		return ports.ErrInvalidArgument
-	}
-	return ports.ErrUnsupported
-}
-
 // buildVaultAdapters 依据 ConfigDocument.Vault 装配多后端 RouterVault（offline_aead、os_keychain、
 // external_helper、none）、按存储名隔离的 VaultControlRouter 与主 VaultControlPort：
+//   - 统一经 RouterSpec.DefaultStoreName 指定默认存储，天然继承 ReadOnlyStores 与全局 ReadOnly 装饰；
 //   - 未配置 stores 时自动装配默认 offline + 平台原生 os_keychain，并严格校验显式 vault.default_store；
-//   - 对 offline_aead 透传 Clock、UnlockMode、经 ScopedRootFS 拆解的 KeyFileSpec、ReadOnly、NonInteractive 与三类时长参数；
+//   - 绝不隐式兜底至首个离线控制器：显式默认指向非受控库且存在旁挂离线库时标记 requireExplicitStore=true；
 //   - MCP 模式下强制启用路由器全局只读（RouterSpec.ReadOnly=true），并对未设 unlock_idle_ttl 的 key_file 离线库注入 5 分钟有界 TTL。
 func buildVaultAdapters(
 	cfg *store.VaultConfigDTO,
@@ -155,19 +110,18 @@ func buildDefaultVaultAdapters(defaultName string, invKnownStores []string, deps
 		defaultOfflineStoreName:    offVault,
 		defaultOSKeychainStoreName: osKeychain,
 	}
-	defaultBackend := ports.SecretVault(offVault)
+	resolvedDefault := defaultOfflineStoreName
 	if defaultName != "" {
-		selected, ok := stores[defaultName]
-		if !ok {
+		if _, ok := stores[defaultName]; !ok {
 			closeBuiltVaults(stores)
 			return wiredVault{}, i18n.E(i18n.KeyCmdVaultUnknownDefault, i18n.BoundStr("store", defaultName))
 		}
-		defaultBackend = selected
+		resolvedDefault = defaultName
 	}
 	router, err := vault.NewRouterVault(vault.RouterSpec{
-		Stores:       stores,
-		DefaultStore: defaultBackend,
-		ReadOnly:     isMCP,
+		Stores:           stores,
+		DefaultStoreName: resolvedDefault,
+		ReadOnly:         isMCP,
 	})
 	if err != nil {
 		closeBuiltVaults(stores)
@@ -180,11 +134,18 @@ func buildDefaultVaultAdapters(defaultName string, invKnownStores []string, deps
 		_ = router.Close()
 		return wiredVault{}, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompVaultControlRouter)))
 	}
+	var primaryCtrl ports.VaultControlPort = offVault
+	requireExplicit := false
+	if resolvedDefault == defaultOSKeychainStoreName {
+		primaryCtrl = nil
+		requireExplicit = true
+	}
 	return wiredVault{
-		router:        router,
-		control:       offVault,
-		controlRouter: ctrlRouter,
-		knownStores:   mergeStoreNames(router.KnownStores(), invKnownStores),
+		router:               router,
+		control:              primaryCtrl,
+		controlRouter:        ctrlRouter,
+		requireExplicitStore: requireExplicit,
+		knownStores:          mergeStoreNames(router.KnownStores(), invKnownStores),
 	}, nil
 }
 
@@ -197,7 +158,6 @@ func buildConfiguredVaultAdapters(
 	readOnlyStores := make(map[string]bool)
 	controls := make(map[string]ports.VaultControlPort)
 	var keyFilePaths []string
-	var firstControl ports.VaultControlPort
 
 	for _, name := range slices.Sorted(maps.Keys(cfg.Stores)) {
 		dto := cfg.Stores[name]
@@ -212,25 +172,22 @@ func buildConfiguredVaultAdapters(
 		}
 		if ctrl != nil {
 			controls[name] = ctrl
-			if firstControl == nil {
-				firstControl = ctrl
-			}
 		}
 		if keyFilePath != "" {
 			keyFilePaths = append(keyFilePaths, keyFilePath)
 		}
 	}
 
-	defaultBackend, selectedCtrl, err := selectDefaultVaultBackendChecked(cfg.DefaultStore, stores, firstControl)
+	defaultStoreName, selectedCtrl, requireExplicit, err := selectConfiguredVaultDefaults(cfg.DefaultStore, stores, controls)
 	if err != nil {
 		closeBuiltVaults(stores)
 		return wiredVault{}, err
 	}
 	router, err := vault.NewRouterVault(vault.RouterSpec{
-		Stores:         stores,
-		DefaultStore:   defaultBackend,
-		ReadOnlyStores: readOnlyStores,
-		ReadOnly:       deps.mode == runtimeModeMCP,
+		Stores:           stores,
+		DefaultStoreName: defaultStoreName,
+		ReadOnlyStores:   readOnlyStores,
+		ReadOnly:         deps.mode == runtimeModeMCP,
 	})
 	if err != nil {
 		closeBuiltVaults(stores)
@@ -242,11 +199,12 @@ func buildConfiguredVaultAdapters(
 		return wiredVault{}, err
 	}
 	return wiredVault{
-		router:        router,
-		control:       selectedCtrl,
-		controlRouter: ctrlRouter,
-		knownStores:   mergeStoreNames(router.KnownStores(), invKnownStores),
-		keyFilePaths:  keyFilePaths,
+		router:               router,
+		control:              selectedCtrl,
+		controlRouter:        ctrlRouter,
+		requireExplicitStore: requireExplicit,
+		knownStores:          mergeStoreNames(router.KnownStores(), invKnownStores),
+		keyFilePaths:         keyFilePaths,
 	}, nil
 }
 
@@ -291,7 +249,7 @@ func instantiateVaultStore(
 		}
 		return v, nil, "", nil
 	case "none":
-		return disabledVault{}, nil, "", nil
+		return vault.NewDisabledVault(), nil, "", nil
 	default:
 		return nil, nil, "", i18n.E(i18n.KeyCmdVaultUnsupportedKind, i18n.BoundStr("name", name), i18n.BoundStr("kind", dto.Kind))
 	}
@@ -380,32 +338,31 @@ func optionalDurationStd(d *algebraic.Duration) time.Duration {
 	return d.Std()
 }
 
-func selectDefaultVaultBackendChecked(
-	defaultName string,
+// selectConfiguredVaultDefaults 依据显式配置解析 RouterSpec.DefaultStoreName、主控制器与显式 --store 要求：
+//   - 显式指定 cfg.DefaultStore：须在 stores 中存在；若对应后端非受控库但存在其他离线库，标记 requireExplicit=true；
+//   - 未指定 cfg.DefaultStore：单库取唯一存储及其控制器；多库时不指定主控制器（由 Engine 在多受控库时强制 --store），
+//     若存在名为 "offline" 的后端则作为默认路由存储名，否则留空。
+func selectConfiguredVaultDefaults(
+	rawDefault string,
 	stores map[string]ports.SecretVault,
-	fallbackCtrl ports.VaultControlPort,
-) (ports.SecretVault, ports.VaultControlPort, error) {
-	var def ports.SecretVault
-	if trimmed := strings.TrimSpace(defaultName); trimmed != "" {
-		selected, ok := stores[trimmed]
-		if !ok {
-			return nil, nil, i18n.E(i18n.KeyCmdVaultUnknownDefault, i18n.BoundStr("store", trimmed))
+	controls map[string]ports.VaultControlPort,
+) (string, ports.VaultControlPort, bool, error) {
+	if trimmed := strings.TrimSpace(rawDefault); trimmed != "" {
+		if _, ok := stores[trimmed]; !ok {
+			return "", nil, false, i18n.E(i18n.KeyCmdVaultUnknownDefault, i18n.BoundStr("store", trimmed))
 		}
-		def = selected
-	} else if off, ok := stores[defaultOfflineStoreName]; ok {
-		def = off
-	} else if len(stores) == 1 {
-		for _, b := range stores {
-			def = b
+		ctrl := controls[trimmed]
+		return trimmed, ctrl, ctrl == nil && len(controls) > 0, nil
+	}
+	if len(stores) == 1 {
+		for onlyName := range stores {
+			return onlyName, controls[onlyName], false, nil
 		}
 	}
-	ctrl := fallbackCtrl
-	if def != nil {
-		if c, ok := def.(ports.VaultControlPort); ok {
-			ctrl = c
-		}
+	if _, ok := stores[defaultOfflineStoreName]; ok {
+		return defaultOfflineStoreName, nil, false, nil
 	}
-	return def, ctrl, nil
+	return "", nil, false, nil
 }
 
 func resolveVaultDir(raw string, stateDir, homeDir pathalg.LocalDir) (pathalg.LocalDir, error) {

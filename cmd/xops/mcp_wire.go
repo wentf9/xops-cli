@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
-	"io/fs"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -13,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/entry/mcpcmd"
 	"github.com/wentf9/xops-cli/internal/host/store"
@@ -198,22 +196,22 @@ func resolveMCPTokenFile(raw string, fromCLI bool, stateDir, homeDir pathalg.Loc
 	return resolvedTokenFile{raw: raw, rootDir: dir, fileName: dest, fullPath: joinLocalDirDestString(dir, dest)}, nil
 }
 
-type sandboxRootCheck struct {
+type sandboxRoot struct {
 	name string
 	raw  string
-	phys string
 }
 
-// validateMCPSandboxExclusion 在启动期对所有离线 Vault key_file 与 MCP token_file 执行规范物理路径
-// containment 校验（解析存在父目录软链并按平台大小写规则归一化），严禁敏感文件落于 TransferRoot 或 ArtifactRoot 内。
+// validateMCPSandboxExclusion 在启动期经 osfs.IsPathWithinRoot 对所有离线 Vault key_file 与 MCP token_file
+// 执行抗悬空符号链接的逐分量物理路径包含性校验（含软链死循环与不透明重解析点失败关闭），
+// 严禁任何敏感文件落于 TransferRoot 或 ArtifactRoot 内。
 func validateMCPSandboxExclusion(
 	vaultKeyFiles []string,
 	tokenFilePath string,
 	transferRoot, artifactRoot algebraic.Option[pathalg.LocalDir],
 ) error {
-	roots, err := collectCanonicalSandboxRoots(transferRoot, artifactRoot)
-	if err != nil || len(roots) == 0 {
-		return err
+	roots := collectSandboxRoots(transferRoot, artifactRoot)
+	if len(roots) == 0 {
+		return nil
 	}
 	for _, kf := range vaultKeyFiles {
 		if err := ensureOutsideSandboxRoots("vault_key_file", kf, roots); err != nil {
@@ -226,32 +224,24 @@ func validateMCPSandboxExclusion(
 	return nil
 }
 
-func collectCanonicalSandboxRoots(transferRoot, artifactRoot algebraic.Option[pathalg.LocalDir]) ([]sandboxRootCheck, error) {
-	var roots []sandboxRootCheck
-	for _, item := range [2]struct {
-		name string
-		opt  algebraic.Option[pathalg.LocalDir]
-	}{{"transfer_root", transferRoot}, {"artifact_root", artifactRoot}} {
-		dir, ok := item.opt.Get()
-		if !ok {
-			continue
-		}
-		phys, err := canonicalizePhysicalPath(dir.String())
-		if err != nil {
-			return nil, i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdInvalidDirPath, i18n.Str("target", item.name), i18n.BoundStr("path", dir.String()))
-		}
-		roots = append(roots, sandboxRootCheck{name: item.name, raw: dir.String(), phys: phys})
+func collectSandboxRoots(transferRoot, artifactRoot algebraic.Option[pathalg.LocalDir]) []sandboxRoot {
+	var roots []sandboxRoot
+	if dir, ok := transferRoot.Get(); ok {
+		roots = append(roots, sandboxRoot{name: "transfer_root", raw: dir.String()})
 	}
-	return roots, nil
+	if dir, ok := artifactRoot.Get(); ok {
+		roots = append(roots, sandboxRoot{name: "artifact_root", raw: dir.String()})
+	}
+	return roots
 }
 
-func ensureOutsideSandboxRoots(kind, targetPath string, roots []sandboxRootCheck) error {
-	physTarget, err := canonicalizePhysicalPath(targetPath)
-	if err != nil {
-		return i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdInvalidDirPath, i18n.Str("target", kind), i18n.BoundStr("path", targetPath))
-	}
+func ensureOutsideSandboxRoots(kind, targetPath string, roots []sandboxRoot) error {
 	for _, r := range roots {
-		if isPathContainedInRoot(physTarget, r.phys) {
+		inside, err := osfs.IsPathWithinRoot(targetPath, r.raw)
+		if err != nil {
+			return i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdInvalidDirPath, i18n.Str("target", kind), i18n.BoundStr("path", targetPath))
+		}
+		if inside {
 			return i18n.EF(
 				engine.ErrInvalidConfig,
 				i18n.KeyCmdMCPSecretInSandbox,
@@ -263,63 +253,4 @@ func ensureOutsideSandboxRoots(kind, targetPath string, roots []sandboxRootCheck
 		}
 	}
 	return nil
-}
-
-// canonicalizePhysicalPath 逐级向上寻找最深已存在祖先路径并执行 filepath.EvalSymlinks，
-// 再拼回尚未创建的尾段并经 filepath.Clean 归一化，彻底封堵子目录或父目录符号链接绕过。
-func canonicalizePhysicalPath(raw string) (string, error) {
-	cleaned := filepath.Clean(filepath.FromSlash(raw))
-	if !filepath.IsAbs(cleaned) {
-		abs, err := filepath.Abs(cleaned)
-		if err != nil {
-			return "", err
-		}
-		cleaned = filepath.Clean(abs)
-	}
-	cur := cleaned
-	var tail []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			slices.Reverse(tail)
-			parts := append([]string{filepath.Clean(resolved)}, tail...)
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleaned, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
-}
-
-func isPathContainedInRoot(physTarget, physRoot string) bool {
-	target := normalizePathForContainment(physTarget)
-	root := normalizePathForContainment(physRoot)
-	if root == "" || target == "" {
-		return false
-	}
-	if strings.HasSuffix(root, "/") {
-		return strings.HasPrefix(target, root)
-	}
-	return target == root || strings.HasPrefix(target, root+"/")
-}
-
-func normalizePathForContainment(phys string) string {
-	slash := filepath.ToSlash(filepath.Clean(phys))
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		slash = strings.ToLower(slash)
-	}
-	if len(slash) > 1 && !isWindowsDriveRoot(slash) {
-		slash = strings.TrimRight(slash, "/")
-	}
-	return slash
-}
-
-func isWindowsDriveRoot(slash string) bool {
-	return len(slash) == 3 && slash[1] == ':' && slash[2] == '/'
 }

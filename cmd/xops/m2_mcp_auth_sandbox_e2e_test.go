@@ -231,6 +231,15 @@ func testMCPCLITokenEnvOverridesYAML(t *testing.T) {
 	assertZeroRemainingLocks(t, xopsHome)
 }
 
+func assertMCPStartupFailsWith(t *testing.T, label string, args []string, wantSub string) {
+	t.Helper()
+	var outBuf, errBuf bytes.Buffer
+	code := runProcessWithContext(context.Background(), args, strings.NewReader(""), &outBuf, &errBuf)
+	if code == 0 || (wantSub != "" && !strings.Contains(errBuf.String(), wantSub)) {
+		t.Fatalf("%s 必须启动失败(期望含 %q): code=%d stderr=%q", label, wantSub, code, errBuf.String())
+	}
+}
+
 func testMCPStartupFailClosedCases(t *testing.T) {
 	_, xopsHome := setupIsolatedRootEnv(t)
 	transferRaw := filepath.Join(t.TempDir(), "sandbox-t")
@@ -241,39 +250,17 @@ func testMCPStartupFailClosedCases(t *testing.T) {
 
 	// 1. token_file 位于 transfer_root 内 -> 启动 fail-closed。
 	inSandboxTok := writeOwnerOnlySecretFile(t, transferDir, "inside.token", []byte("secret-tok\n"))
-	var out1, err1 bytes.Buffer
-	code1 := runProcessWithContext(
-		context.Background(),
-		[]string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--transfer-root", transferRaw, "--token-file", inSandboxTok},
-		strings.NewReader(""), &out1, &err1,
-	)
-	if code1 == 0 || !strings.Contains(err1.String(), "must not reside inside") {
-		t.Fatalf("沙箱内 token_file 必须启动失败: code=%d stderr=%q", code1, err1.String())
-	}
+	assertMCPStartupFailsWith(t, "沙箱内 token_file", []string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--transfer-root", transferRaw, "--token-file", inSandboxTok}, "must not reside inside")
 
-	// 2. 纯空白 token_file -> 启动 fail-closed。
-	blankTok := writeOwnerOnlySecretFile(t, xopsHome, "blank.token", []byte("   \r\n"))
-	var out2, err2 bytes.Buffer
-	code2 := runProcessWithContext(
-		context.Background(),
-		[]string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-file", blankTok},
-		strings.NewReader(""), &out2, &err2,
-	)
-	if code2 == 0 || !strings.Contains(err2.String(), "must not be empty") {
-		t.Fatalf("空白 token_file 必须启动失败: code=%d stderr=%q", code2, err2.String())
-	}
+	// 2. 空 token_file（仅单尾换行）与含空白/双换行 token_file 均启动 fail-closed。
+	emptyTok := writeOwnerOnlySecretFile(t, xopsHome, "empty.token", []byte("\r\n"))
+	assertMCPStartupFailsWith(t, "空 token_file", []string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-file", emptyTok}, "must not be empty")
+	badSyntaxTok := writeOwnerOnlySecretFile(t, xopsHome, "bad_syntax.token", []byte("tok \n"))
+	assertMCPStartupFailsWith(t, "含空白 token_file", []string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-file", badSyntaxTok}, "invalid whitespace or control characters")
 
 	// 3. 空环境变量 token_env -> 启动 fail-closed。
 	t.Setenv("XOPS_E2E_EMPTY_TOKEN", "  \n")
-	var out3, err3 bytes.Buffer
-	code3 := runProcessWithContext(
-		context.Background(),
-		[]string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-env", "XOPS_E2E_EMPTY_TOKEN"},
-		strings.NewReader(""), &out3, &err3,
-	)
-	if code3 == 0 || !strings.Contains(err3.String(), "must not be empty") {
-		t.Fatalf("空 token_env 必须启动失败: code=%d stderr=%q", code3, err3.String())
-	}
+	assertMCPStartupFailsWith(t, "空 token_env", []string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-env", "XOPS_E2E_EMPTY_TOKEN"}, "must not be empty")
 
 	// 4. Unix 宽权限 0644 token_file -> ReadVerifiedPrivateFile 句柄级拒绝。
 	if runtime.GOOS != "windows" {
@@ -284,15 +271,7 @@ func testMCPStartupFailClosedCases(t *testing.T) {
 		if err := os.Chmod(wideTok, 0o644); err != nil {
 			t.Fatalf("Chmod(0644): %v", err)
 		}
-		var out4, err4 bytes.Buffer
-		code4 := runProcessWithContext(
-			context.Background(),
-			[]string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-file", wideTok},
-			strings.NewReader(""), &out4, &err4,
-		)
-		if code4 == 0 {
-			t.Fatalf("宽权限 0644 token_file 必须启动失败: code=%d stderr=%q", code4, err4.String())
-		}
+		assertMCPStartupFailsWith(t, "宽权限 0644 token_file", []string{"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-file", wideTok}, "")
 	}
 	assertZeroRemainingLocks(t, xopsHome)
 }

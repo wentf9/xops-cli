@@ -3,8 +3,10 @@ package offline
 import (
 	"context"
 	"io"
+	"slices"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -129,6 +131,38 @@ func (v *Vault) UnlockTimeout() time.Duration {
 		return 0
 	}
 	return v.unlockTimeout
+}
+
+func (v *Vault) snapshotStoreNames() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return slices.Clone(v.storeNames)
+}
+
+func (v *Vault) buildVaultStatus(state ports.VaultState, stores []string) (ports.VaultStatus, error) {
+	var promptTimeout algebraic.Option[algebraic.Duration]
+	if v.promptTimeout > 0 {
+		promptTimeout = algebraic.Some(algebraic.FromStdDuration(v.promptTimeout))
+	}
+	return ports.NewVaultStatus(ports.VaultStatusSpec{
+		State:          state,
+		KnownStores:    stores,
+		Detail:         "offline-xchacha20poly1305",
+		UnlockMode:     algebraic.Some(v.portUnlockMode()),
+		NonInteractive: v.nonInteractive,
+		PromptTimeout:  promptTimeout,
+	})
+}
+
+func (v *Vault) portUnlockMode() ports.VaultUnlockMode {
+	switch v.unlockMode {
+	case UnlockModePassphrase:
+		return ports.VaultUnlockModePassphrase
+	case UnlockModeKeyFile:
+		return ports.VaultUnlockModeKeyFile
+	default:
+		return ports.VaultUnlockModeInvalid
+	}
 }
 
 func (v *Vault) fillRandom(bufs ...[]byte) error {

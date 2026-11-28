@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -17,12 +16,8 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-const (
-	// maxMCPTokenFileBytes 限制 MCP Bearer 令牌文件读取字节上限（4096B 规范上限 + 尾换行冗余）。
-	maxMCPTokenFileBytes int64 = 4096 + 64
-	// maxBlankTokenCheckBytes 为启动期零明文空白令牌文件自检的最大长度上限。
-	maxBlankTokenCheckBytes = 64
-)
+// maxMCPTokenFileBytes 限制 MCP Bearer 令牌文件读取字节上限（4096B 规范上限 + 尾换行冗余）。
+const maxMCPTokenFileBytes int64 = 4096 + 64
 
 func buildMCPTokenVerifier(
 	rt *wiredRuntime,
@@ -76,7 +71,8 @@ func buildVaultRefTokenVerifier(
 }
 
 // buildTokenFileVerifier 经 ScopedRootFS + osfs.ReadVerifiedPrivateFile 句柄级原子校验并读入令牌文件
-// （拒绝软链、目录、宽权限与超限文件），使用每进程 32B 随机密钥构造零明文驻留的 *secret.Verifier。
+// （拒绝软链、目录、宽权限与超限文件），在领域层通过 secret.NewBearerTokenFileVerifier 完成单尾换行剥离、
+// 非空与合法 Bearer 语法校验并构造零明文驻留的 *secret.Verifier（运行期仅需单次 VerifyBytes）。
 func buildTokenFileVerifier(
 	scopedFS ports.ScopedRootFS,
 	entropy ports.Entropy,
@@ -93,16 +89,12 @@ func buildTokenFileVerifier(
 	defer clear(hmacKey[:])
 
 	var verifier *secret.Verifier
-	var tokenLen int
 	readErr := osfs.ReadVerifiedPrivateFile(scopedFS, tf.rootDir, tf.fileName, limits, func(box *secret.SecretBox) error {
-		if !box.IsValid() || box.Len() == 0 {
-			return i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenEmpty, i18n.Str("source", "token_file"))
-		}
-		v, vErr := secret.NewVerifier(hmacKey, box)
+		v, vErr := secret.NewBearerTokenFileVerifier(hmacKey, box)
 		if vErr != nil {
-			return i18n.WrapS(engine.ErrInvalidConfig, vErr, i18n.KeyCmdMCPTokenVerifierInitFailed)
+			return mapBearerVerifierError(vErr, "token_file")
 		}
-		verifier, tokenLen = v, box.Len()
+		verifier = v
 		return nil
 	})
 	if readErr != nil {
@@ -114,17 +106,13 @@ func buildTokenFileVerifier(
 		}
 		return nil, nil, i18n.WrapS(engine.ErrInvalidConfig, readErr, i18n.KeyCmdMCPTokenFileReadFailed, i18n.BoundStr("path", tf.raw))
 	}
-	if isBlankTokenFileVerifier(verifier, tokenLen) {
-		verifier.Wipe()
-		return nil, nil, i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenEmpty, i18n.Str("source", "token_file"))
-	}
 	return func(_ context.Context, presented []byte) (bool, error) {
-		return verifyTokenFileBytes(verifier, presented), nil
+		return verifier.VerifyBytes(presented), nil
 	}, verifier, nil
 }
 
-// buildTokenEnvVerifier 经 ports.EnvPort 读取环境变量令牌，去除首尾空白并校验非空与合法字符集后，
-// 在 secret.WithBytes 作用域内构造 *secret.Verifier 并立即 clear() 局部明文切片。
+// buildTokenEnvVerifier 经 ports.EnvPort 读取环境变量令牌，去除首尾空白后在 secret.WithBytes 作用域内
+// 调用 secret.NewBearerTokenVerifier 校验合法语法并构造 *secret.Verifier，退出前立即 clear() 局部明文切片。
 func buildTokenEnvVerifier(
 	env ports.EnvPort,
 	entropy ports.Entropy,
@@ -138,9 +126,6 @@ func buildTokenEnvVerifier(
 	if !ok || trimmed == "" {
 		return nil, nil, i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenEmpty, i18n.Str("source", "token_env"))
 	}
-	if !isValidBearerSecretValue(trimmed) {
-		return nil, nil, i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenInvalidSyntax, i18n.Str("source", "token_env"))
-	}
 	hmacKey, err := generateVerifierKey(entropy)
 	if err != nil {
 		return nil, nil, err
@@ -151,9 +136,9 @@ func buildTokenEnvVerifier(
 	defer clear(buf)
 	var verifier *secret.Verifier
 	if err := secret.WithBytes(buf, func(box *secret.SecretBox) error {
-		v, vErr := secret.NewVerifier(hmacKey, box)
+		v, vErr := secret.NewBearerTokenVerifier(hmacKey, box)
 		if vErr != nil {
-			return i18n.WrapS(engine.ErrInvalidConfig, vErr, i18n.KeyCmdMCPTokenVerifierInitFailed)
+			return mapBearerVerifierError(vErr, "token_env")
 		}
 		verifier = v
 		return nil
@@ -163,6 +148,16 @@ func buildTokenEnvVerifier(
 	return func(_ context.Context, presented []byte) (bool, error) {
 		return verifier.VerifyBytes(presented), nil
 	}, verifier, nil
+}
+
+func mapBearerVerifierError(err error, source string) error {
+	if errors.Is(err, secret.ErrEmptyBearerToken) {
+		return i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenEmpty, i18n.Str("source", source))
+	}
+	if errors.Is(err, secret.ErrInvalidBearerToken) {
+		return i18n.EF(engine.ErrInvalidConfig, i18n.KeyCmdMCPTokenInvalidSyntax, i18n.Str("source", source))
+	}
+	return i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdMCPTokenVerifierInitFailed)
 }
 
 func generateVerifierKey(entropy ports.Entropy) ([sha256.Size]byte, error) {
@@ -175,73 +170,4 @@ func generateVerifierKey(entropy ports.Entropy) ([sha256.Size]byte, error) {
 		return [sha256.Size]byte{}, i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdMCPTokenVerifierInitFailed)
 	}
 	return key, nil
-}
-
-// verifyTokenFileBytes 恒定求值精确匹配、Unix LF 尾缀与 Windows CRLF 尾缀三项常量时间 HMAC 校验，
-// 零短路防尾缀侧信道，并在退出前无条件清零临时缓冲。
-func verifyTokenFileBytes(v *secret.Verifier, presented []byte) bool {
-	if len(presented) == 0 || !v.IsValid() {
-		return false
-	}
-	buf := make([]byte, len(presented)+2)
-	defer clear(buf)
-	copy(buf, presented)
-	mExact := v.VerifyBytes(buf[:len(presented)])
-	buf[len(presented)] = '\n'
-	mLF := v.VerifyBytes(buf[:len(presented)+1])
-	buf[len(presented)] = '\r'
-	buf[len(presented)+1] = '\n'
-	mCRLF := v.VerifyBytes(buf[:len(presented)+2])
-	return mExact || mLF || mCRLF
-}
-
-func isBlankTokenFileVerifier(v *secret.Verifier, n int) bool {
-	if n <= 0 || !v.IsValid() {
-		return true
-	}
-	if v.VerifyBytes([]byte("\n")) || v.VerifyBytes([]byte("\r\n")) || v.VerifyBytes([]byte("\r")) {
-		return true
-	}
-	if n > maxBlankTokenCheckBytes {
-		return false
-	}
-	for _, ch := range [2]byte{' ', '\t'} {
-		if matchesRepeatedWhitespace(v, ch, n) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesRepeatedWhitespace(v *secret.Verifier, ch byte, n int) bool {
-	buf := bytes.Repeat([]byte{ch}, n)
-	if v.VerifyBytes(buf) {
-		return true
-	}
-	if n >= 1 {
-		buf[n-1] = '\n'
-		if v.VerifyBytes(buf) {
-			return true
-		}
-	}
-	if n >= 2 {
-		buf[n-2] = '\r'
-		buf[n-1] = '\n'
-		if v.VerifyBytes(buf) {
-			return true
-		}
-	}
-	return false
-}
-
-func isValidBearerSecretValue(tok string) bool {
-	if len(tok) == 0 || !utf8.ValidString(tok) {
-		return false
-	}
-	for i := range len(tok) {
-		if tok[i] <= 0x20 || tok[i] == 0x7f {
-			return false
-		}
-	}
-	return true
 }

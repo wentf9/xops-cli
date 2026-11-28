@@ -104,13 +104,17 @@ func NewVault(spec Spec) (*Vault, error) {
 	}, nil
 }
 
-// Init 使用借用的主口令初始化离线凭据库并立即进入已解锁态；若凭据库已存在则返回 ports.ErrAlreadyExists。
-// 若实例配置为 UnlockModeKeyFile 则拒绝混配（请使用 InitWithKeyFile）；只读实例返回 ports.ErrPermissionDenied。
+// Init 初始化离线凭据库并立即进入已解锁态；若凭据库已存在则返回 ports.ErrAlreadyExists，只读实例返回 ports.ErrPermissionDenied：
+//   - passphrase 模式强制要求有效借用主口令 pass；
+//   - key_file 模式仅接受 pass==nil 并自动委派 InitWithKeyFile（传入非空口令拒绝混配）。
 func (v *Vault) Init(
 	ctx context.Context,
 	//xops:borrowed
 	pass *secret.SecretBox,
 ) error {
+	if v != nil && v.valid && v.unlockMode == UnlockModeKeyFile {
+		return v.initViaKeyFile(ctx, pass)
+	}
 	if err := v.checkControlArgs(ctx, pass, true); err != nil {
 		return err
 	}
@@ -147,7 +151,7 @@ func (v *Vault) Init(
 		salt:       salt[:],
 		wrapNonce:  wrapNonce,
 		wrappedDEK: wrappedDEK,
-		stores:     v.storeNames,
+		stores:     v.snapshotStoreNames(),
 	})
 	if err != nil {
 		return err
@@ -161,6 +165,23 @@ func (v *Vault) Init(
 	v.touchActivityLocked()
 	v.mu.Unlock()
 	return nil
+}
+
+func (v *Vault) initViaKeyFile(
+	ctx context.Context,
+	//xops:borrowed
+	pass *secret.SecretBox,
+) error {
+	if err := v.checkControlArgs(ctx, nil, false); err != nil {
+		return err
+	}
+	if pass != nil {
+		return errPassphraseKeyFileMix()
+	}
+	if v.readOnly {
+		return errReadOnlyAction("init")
+	}
+	return v.InitWithKeyFile(ctx)
 }
 
 // Unlock 读取元数据并解锁离线凭据库：
@@ -180,7 +201,8 @@ func (v *Vault) Unlock(
 		if pass != nil {
 			return errPassphraseKeyFileMix()
 		}
-		return v.unlockKeyFile(ctx, true)
+		_, err := v.unlockKeyFile(ctx, true)
+		return err
 	}
 	if err := v.checkControlArgs(ctx, pass, true); err != nil {
 		return err
@@ -238,7 +260,8 @@ func (v *Vault) Lock(ctx context.Context) error {
 	return nil
 }
 
-// Status 查询离线凭据库当前生命周期状态（Uninitialized / Locked / Unlocked）与已知存储清单；
+// Status 查询离线凭据库当前生命周期状态（Uninitialized / Locked / Unlocked）、已知存储清单及
+// 解锁/交互控制面策略（UnlockMode / NonInteractive / PromptTimeout）；
 // 若已超过 UnlockIdleTTL 则先确定性清空内存 AEAD 并报告 VaultStateLocked。
 func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 	var zero ports.VaultStatus
@@ -254,28 +277,16 @@ func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 	stores := slices.Clone(v.storeNames)
 	v.mu.Unlock()
 	if unlocked {
-		return ports.NewVaultStatus(ports.VaultStatusSpec{
-			State:       ports.VaultStateUnlocked,
-			KnownStores: stores,
-			Detail:      "offline-xchacha20poly1305",
-		})
+		return v.buildVaultStatus(ports.VaultStateUnlocked, stores)
 	}
 	meta, err := v.loadMeta(ctx)
 	if errors.Is(err, ports.ErrNotFound) {
-		return ports.NewVaultStatus(ports.VaultStatusSpec{
-			State:       ports.VaultStateUninitialized,
-			KnownStores: stores,
-			Detail:      "offline-xchacha20poly1305",
-		})
+		return v.buildVaultStatus(ports.VaultStateUninitialized, stores)
 	}
 	if err != nil {
 		return zero, err
 	}
-	return ports.NewVaultStatus(ports.VaultStatusSpec{
-		State:       ports.VaultStateLocked,
-		KnownStores: meta.stores,
-		Detail:      "offline-xchacha20poly1305",
-	})
+	return v.buildVaultStatus(ports.VaultStateLocked, meta.stores)
 }
 
 // WithSecret 解密指定凭据条目并在同步闭包内借出 *secret.SecretBox，退出前无条件清零底层明文。
@@ -417,16 +428,12 @@ func (v *Vault) currentAEAD(ctx context.Context) (cipher.AEAD, error) {
 	if !shouldAutoUnlock {
 		return nil, ports.ErrVaultLocked
 	}
-	if err := v.unlockKeyFile(ctx, false); err != nil {
+	aead, err := v.unlockKeyFile(ctx, false)
+	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
 			return nil, domi18n.WrapSentinel(ports.ErrVaultLocked, err)
 		}
 		return nil, err
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.aead == nil {
-		return nil, ports.ErrVaultLocked
-	}
-	return v.aead, nil
+	return aead, nil
 }
