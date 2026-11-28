@@ -38,11 +38,11 @@ type applyState struct {
 }
 
 // Apply 执行两阶段原子迁移与落盘后同源引擎级 Dry-Load 自检：
-//   - 入口严格检查 !Plan.Report.HasBlocking()、路径物理隔离与防覆盖保护；
-//   - 阶段 1 初始化目标 v2 凭据仓（为 key_file 模式生成全新 32B vault.key）并逐条迁移与常量时间回读校验；
+//   - 入口严格检查 !Plan.Report.HasBlocking()、路径物理隔离、MCP 沙箱互斥预检与防覆盖保护；
+//   - 阶段 1 初始化目标 v2 凭据仓（key_file 模式生成全新 32B vault.key；passphrase 模式空仓亦强制 Init）并逐条迁移与常量时间回读校验；
 //     阶段 1 任意失败立即中止并清零已打开 Vault 句柄，绝不进入阶段 2，绝不写出 config.yaml；
 //   - 阶段 2 原子写出 config.yaml（0o600）与可选只读拷贝 known_hosts（拒软链）；
-//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、52 项选项、Guardrail Glob、ValidateSecretStores 与全量凭据可读性核验。
+//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、52 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验。
 func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error) {
 	if err := validateApplyBase(ctx, req); err != nil {
 		return ApplyResult{}, err
@@ -53,6 +53,9 @@ func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error
 	}
 	env := buildResolvedApplyEnv(req)
 	if err := validatePathIsolation(env); err != nil {
+		return ApplyResult{}, err
+	}
+	if err := validateMCPSandboxExclusion(env.req.Plan.Document, env.req.TargetDir, env.homeDir, nil); err != nil {
 		return ApplyResult{}, err
 	}
 	if !req.Overwrite {
@@ -105,10 +108,10 @@ func validateApplyBase(ctx context.Context, req ApplyRequest) error {
 	if req.ScopedFS == nil {
 		return i18n.WrapS(ErrApplyFailed, i18n.EF(ports.ErrInvalidArgument, i18n.KeyMigrateSchemaNilFS), i18n.KeyMigrateApplyFailed)
 	}
-	if !req.SourceDir.IsValid() {
+	if !req.SourceDir.IsValid() || !req.SourceDir.IsAbs() {
 		return i18n.WrapS(ErrApplyFailed, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "SourceDir")), i18n.KeyMigrateApplyFailed)
 	}
-	if !req.TargetDir.IsValid() {
+	if !req.TargetDir.IsValid() || !req.TargetDir.IsAbs() {
 		return i18n.WrapS(ErrApplyFailed, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "TargetDir")), i18n.KeyMigrateApplyFailed)
 	}
 	return nil

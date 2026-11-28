@@ -271,6 +271,7 @@ func (m *memoryTargetVault) Close() error {
 type stubLegacyKeychain struct {
 	mu      sync.Mutex
 	items   map[string]string
+	errs    map[string]error
 	reads   []string
 	deleted bool
 }
@@ -281,8 +282,12 @@ func (s *stubLegacyKeychain) WithLegacySecret(_ context.Context, store, item str
 	s.mu.Lock()
 	k := store + "/" + item
 	s.reads = append(s.reads, k)
+	injectedErr := s.errs[k]
 	val, ok := s.items[k]
 	s.mu.Unlock()
+	if injectedErr != nil {
+		return injectedErr
+	}
 	if !ok {
 		return ports.ErrSecretNotFound
 	}

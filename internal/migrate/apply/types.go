@@ -83,7 +83,7 @@ type ApplyRequest struct {
 	Clock ports.Clock
 	// Env 可选只读环境变量端口（用于 Linux secretservice D-Bus 探测与主目录解析）。
 	Env ports.EnvPort
-	// Process 可选子进程执行端口（仅在显式授权 Rehome 旧 pass/helper v1 或 Dry-Load 保留 external_helper 时使用）。
+	// Process 可选子进程执行端口（仅在显式授权 Rehome 旧 pass/helper v1 时使用；保留 external_helper 时 Dry-Load 仅校配置不触发运行期探活）。
 	Process ports.ProcessPort
 	// Overwrite 控制是否允许覆盖目标目录已存在的 config.yaml、vault/ 与 vault.key；默认 false（遇已存在即返 ErrTargetExists）。
 	Overwrite bool

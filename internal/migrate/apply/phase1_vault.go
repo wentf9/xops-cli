@@ -34,34 +34,22 @@ func (s *applyState) prepareTargetOfflineVaults(ctx context.Context) error {
 	if vaultCfg == nil || len(vaultCfg.Stores) == 0 {
 		return nil
 	}
-	neededStores := s.collectTargetSecretStores()
 	for _, storeName := range slices.Sorted(maps.Keys(vaultCfg.Stores)) {
 		dto := vaultCfg.Stores[storeName]
 		if !isOfflineStoreKind(dto.Kind) {
 			continue
 		}
-		if err := s.prepareSingleOfflineVault(ctx, storeName, dto, neededStores[storeName]); err != nil {
+		if err := s.prepareSingleOfflineVault(ctx, storeName, dto); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *applyState) collectTargetSecretStores() map[string]bool {
-	out := make(map[string]bool)
-	for _, task := range s.env.req.Plan.SecretMigrations {
-		if task.TargetStore != "" {
-			out[task.TargetStore] = true
-		}
-	}
-	return out
-}
-
 func (s *applyState) prepareSingleOfflineVault(
 	ctx context.Context,
 	storeName string,
 	dto yamlcodec.VaultStoreDTO,
-	hasSecretTasks bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return phase1StoreErr(storeName, DefaultVaultDirName, err)
@@ -78,7 +66,7 @@ func (s *applyState) prepareSingleOfflineVault(
 	if isKeyFileUnlock(dto.Unlock) {
 		return s.initOfflineKeyFileVault(ctx, storeName, dto)
 	}
-	return s.initOfflinePassphraseVault(ctx, storeName, dto, hasSecretTasks)
+	return s.initOfflinePassphraseVault(ctx, storeName, dto)
 }
 
 func (s *applyState) initOfflineKeyFileVault(ctx context.Context, storeName string, dto yamlcodec.VaultStoreDTO) error {
@@ -110,16 +98,15 @@ func (s *applyState) initOfflineKeyFileVault(ctx context.Context, storeName stri
 	return nil
 }
 
+// initOfflinePassphraseVault 始终初始化配置声明的 offline_aead(unlock: passphrase) 目标仓（与 key_file 模式对齐）：
+// 即便本次迁移零凭据条目，亦须生成完整 vault.meta.json 以防产出半成品仓导致 xops doctor --check-vault 失败；
+// 缺失 TargetPassphraseProvider 时在阶段 1 立即 fail-closed 报错，绝不写出 config.yaml。
 func (s *applyState) initOfflinePassphraseVault(
 	ctx context.Context,
 	storeName string,
 	dto yamlcodec.VaultStoreDTO,
-	hasSecretTasks bool,
 ) error {
 	if s.env.req.TargetPassphraseProvider == nil {
-		if !hasSecretTasks {
-			return nil
-		}
 		return phase1StoreErr(storeName, DefaultVaultDirName, i18n.EF(ports.ErrVaultLocked, i18n.KeyMigrateVaultPassphraseRequired, i18n.BoundStr("store", storeName)))
 	}
 	handle, err := s.openTargetStore(ctx, storeName, dto, true)

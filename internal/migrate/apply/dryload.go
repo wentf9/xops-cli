@@ -21,9 +21,11 @@ import (
 //  1. 经 ScopedRootFS 从磁盘回读刚写出的 config.yaml；
 //  2. 调用 internal/host/store.DecodeConfigDocumentYAML 校验全图拓扑、DAG 无环、Host/Node 别名冲突、
 //     52 项 OptionLayer、Guardrail Glob 与顶层执行/MCP 段；
-//  3. 联合校验 Inventory 5 位置与 MCP token_ref 全部 secret.Ref 的 ValidateSecretStores；
-//  4. 逐条在目标 v2 Vault（key_file 离线库冷启动重读 vault.key 验签解密，macOS 同槽位校验已核验集合）
-//     核验每条凭据真实存在且可读，任何缺失立即 fail-closed 返回 ErrDryLoadFailed。
+//  3. 复核 MCP TransferRoot/ArtifactRoot 与目标 vault.key / mcp.auth.token_file 沙箱互斥边界；
+//  4. 联合校验 Inventory 5 位置与 MCP token_ref 全部 secret.Ref 的 ValidateSecretStores；
+//  5. 逐条核验目标 v2 Vault 凭据可读性（key_file 离线库冷启动重读 vault.key 验签解密；macOS 同槽位校验已核验集合；
+//     对 --keep-helpers-as-v2 保留的 external_helper 仅校配置与引用合法性、跳过 v2 运行期探活并输出显式诊断告警）；
+//  6. 对非模板具体 private_key 路径经 ScopedRootFS 只读 Lstat 核验常规文件、非符号链接与安全权限。
 func (s *applyState) runDryLoadSelfCheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return dryLoadWrap(err)
@@ -39,6 +41,9 @@ func (s *applyState) runDryLoadSelfCheck(ctx context.Context) error {
 	if err := validateDecodedDocumentSections(doc); err != nil {
 		return dryLoadWrap(err)
 	}
+	if err := validateMCPSandboxExclusion(doc, s.env.req.TargetDir, s.env.homeDir, s.result.VaultKeyPaths); err != nil {
+		return err
+	}
 	refs, pendingMCP, err := collectDocumentSecretRefs(doc, graph)
 	if err != nil {
 		return dryLoadWrap(err)
@@ -51,6 +56,9 @@ func (s *applyState) runDryLoadSelfCheck(ctx context.Context) error {
 	}
 	checked, err := s.verifyAllDryLoadSecrets(ctx, doc, refs)
 	if err != nil {
+		return err
+	}
+	if err := s.verifyPrivateKeyPaths(doc); err != nil {
 		return err
 	}
 	s.result.DryLoadNodes = len(graph.Nodes())
@@ -168,26 +176,45 @@ func (s *applyState) verifyAllDryLoadSecrets(
 		if err := ctx.Err(); err != nil {
 			return checked, dryLoadWrap(err)
 		}
-		if s.verifiedSameSlot[secretRefKey(ref.Store(), ref.Item())] {
-			checked++
-			continue
-		}
-		v, err := s.resolveDryLoadVault(ctx, doc, ref.Store(), freshVaults)
+		ok, err := s.verifySingleDryLoadSecret(ctx, doc, ref, freshVaults)
 		if err != nil {
-			return checked, dryLoadSecretMissingErr(ref, err)
+			return checked, err
 		}
-		checkErr := v.WithSecret(ctx, ref, func(box *secret.SecretBox) error {
-			if !box.IsValid() {
-				return ErrDryLoadFailed
-			}
-			return nil
-		})
-		if checkErr != nil {
-			return checked, dryLoadSecretMissingErr(ref, checkErr)
+		if ok {
+			checked++
 		}
-		checked++
 	}
 	return checked, nil
+}
+
+func (s *applyState) verifySingleDryLoadSecret(
+	ctx context.Context,
+	doc yamlcodec.ConfigDocument,
+	ref secret.Ref,
+	freshVaults map[string]TargetVaultHandle,
+) (bool, error) {
+	if s.verifiedSameSlot[secretRefKey(ref.Store(), ref.Item())] {
+		return true, nil
+	}
+	if skipped, skipErr := s.trySkipExternalHelperDryLoad(doc, ref); skipErr != nil {
+		return false, dryLoadSecretMissingErr(ref, skipErr)
+	} else if skipped {
+		return false, nil
+	}
+	v, err := s.resolveDryLoadVault(ctx, doc, ref.Store(), freshVaults)
+	if err != nil {
+		return false, dryLoadSecretMissingErr(ref, err)
+	}
+	checkErr := v.WithSecret(ctx, ref, func(box *secret.SecretBox) error {
+		if !box.IsValid() {
+			return ErrDryLoadFailed
+		}
+		return nil
+	})
+	if checkErr != nil {
+		return false, dryLoadSecretMissingErr(ref, checkErr)
+	}
+	return true, nil
 }
 
 func (s *applyState) resolveDryLoadVault(

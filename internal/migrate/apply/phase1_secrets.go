@@ -11,6 +11,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/host/vault/keychain"
 	"github.com/wentf9/xops-cli/internal/i18n"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyvault"
@@ -218,6 +219,9 @@ func (s *applyState) migrateLegacySystemTask(ctx context.Context, task transform
 		if errors.Is(err, ErrPhase1Failed) {
 			return err
 		}
+		if osStatus, isCDHash := classifyMacOSCDHashError(err, isMacOSMode); isCDHash {
+			return s.recordMacOSCDHashDenied(task, osStatus, err)
+		}
 		return phase1StoreErr(task.LegacyStore, task.LegacyItem, i18n.Wrap(err, i18n.KeyMigrateVaultKeychainReadFailed, i18n.BoundStr("store", task.LegacyStore), i18n.BoundStr("item", task.LegacyItem)))
 	}
 	return nil
@@ -254,28 +258,7 @@ func (s *applyState) verifyMacOSSameSlot(ctx context.Context, task transform.Sec
 		})
 		return nil
 	case legacyvault.MacOSLegacySlotAuthFailed, legacyvault.MacOSLegacySlotInteractionNotAllowed:
-		msg := i18n.NewMessage(
-			i18n.KeyMigrateVaultMacOSCDHashDenied,
-			i18n.BoundStr("store", task.LegacyStore),
-			i18n.BoundStr("item", task.LegacyItem),
-			i18n.Int("status", int(slotRes.OSStatus)),
-		)
-		s.result.Diagnostics = append(s.result.Diagnostics, ApplyDiagnostic{
-			Phase:    "phase1",
-			Code:     string(i18n.KeyMigrateVaultMacOSCDHashDenied),
-			Store:    task.LegacyStore,
-			Item:     task.LegacyItem,
-			OSStatus: slotRes.OSStatus,
-			Message:  msg,
-		})
-		cause := i18n.EF(
-			ports.ErrPermissionDenied,
-			i18n.KeyMigrateVaultMacOSCDHashDenied,
-			i18n.BoundStr("store", task.LegacyStore),
-			i18n.BoundStr("item", task.LegacyItem),
-			i18n.Int("status", int(slotRes.OSStatus)),
-		)
-		return phase1StoreErr(task.LegacyStore, task.LegacyItem, cause)
+		return s.recordMacOSCDHashDenied(task, slotRes.OSStatus, nil)
 	case legacyvault.MacOSLegacySlotNotFound:
 		cause := i18n.EF(
 			ports.ErrSecretNotFound,
@@ -287,6 +270,59 @@ func (s *applyState) verifyMacOSSameSlot(ctx context.Context, task transform.Sec
 	default:
 		return phase1StoreErr(task.LegacyStore, task.LegacyItem, i18n.EF(ports.ErrUnsupported, i18n.KeyMigrateVaultKeychainReadFailed, i18n.BoundStr("store", task.LegacyStore), i18n.BoundStr("item", task.LegacyItem)))
 	}
+}
+
+// classifyMacOSCDHashError 识别 macOS 钥匙串跨槽位读取返回的 -25293（errSecAuthFailed）与
+// -25308（errSecInteractionNotAllowed）签名/CDHash ACL 拒绝错误并还原精确 OSStatus。
+func classifyMacOSCDHashError(err error, isMacOSMode bool) (int32, bool) {
+	if !isMacOSMode && !errors.Is(err, ports.ErrVaultLocked) {
+		return 0, false
+	}
+	switch {
+	case errors.Is(err, ports.ErrAuthFailed):
+		return keychain.ErrSecAuthFailed, true
+	case errors.Is(err, ports.ErrInteractionUnavailable):
+		return keychain.ErrSecInteractionNotAllowed, true
+	default:
+		return 0, false
+	}
+}
+
+func (s *applyState) recordMacOSCDHashDenied(task transform.SecretMigrationTask, osStatus int32, origErr error) error {
+	msg := i18n.NewMessage(
+		i18n.KeyMigrateVaultMacOSCDHashDenied,
+		i18n.BoundStr("store", task.LegacyStore),
+		i18n.BoundStr("item", task.LegacyItem),
+		i18n.Int("status", int(osStatus)),
+	)
+	s.result.Diagnostics = append(s.result.Diagnostics, ApplyDiagnostic{
+		Phase:    "phase1",
+		Code:     string(i18n.KeyMigrateVaultMacOSCDHashDenied),
+		Store:    task.LegacyStore,
+		Item:     task.LegacyItem,
+		OSStatus: osStatus,
+		Message:  msg,
+	})
+	var cause error
+	if origErr != nil {
+		cause = i18n.WrapS(
+			ports.ErrPermissionDenied,
+			origErr,
+			i18n.KeyMigrateVaultMacOSCDHashDenied,
+			i18n.BoundStr("store", task.LegacyStore),
+			i18n.BoundStr("item", task.LegacyItem),
+			i18n.Int("status", int(osStatus)),
+		)
+	} else {
+		cause = i18n.EF(
+			ports.ErrPermissionDenied,
+			i18n.KeyMigrateVaultMacOSCDHashDenied,
+			i18n.BoundStr("store", task.LegacyStore),
+			i18n.BoundStr("item", task.LegacyItem),
+			i18n.Int("status", int(osStatus)),
+		)
+	}
+	return phase1StoreErr(task.LegacyStore, task.LegacyItem, cause)
 }
 
 func (s *applyState) resolveLegacyKeychainReader() (legacyvault.LegacyKeychainReader, error) {
