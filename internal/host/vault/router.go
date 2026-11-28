@@ -22,11 +22,17 @@ type vaultLocker interface {
 type RouterSpec struct {
 	// Stores 按 secret.Ref.Store() 名称映射对应的 SecretVault 后端。
 	Stores map[string]ports.SecretVault
-	// DefaultStore 可选默认后端：当 ref.Store() 未显式登记于 Stores 时回退使用；为空则严格失败关闭。
+	// DefaultStoreName 可选按名称指定的默认存储（与 DefaultStore 互斥）：
+	// 必须存在于 Stores 中，直接复用已完成 ReadOnly/ReadOnlyStores 包装的实例；未知名称严格失败关闭。
+	DefaultStoreName string
+	// DefaultStore 可选直接指定的默认后端（与 DefaultStoreName 互斥）：
+	// 当 ref.Store() 未显式登记于 Stores 时回退使用；为空则严格失败关闭。
 	DefaultStore ports.SecretVault
+	// ReadOnlyDefault 为 true 时强制以 ReadOnlyVault 包装默认回退后端（无论通过 DefaultStore 还是 DefaultStoreName 指定）。
+	ReadOnlyDefault bool
 	// ReadOnlyStores 可选按存储名标记只读的集合；命中时自动以 ReadOnlyVault 包装（未知存储名失败关闭）。
 	ReadOnlyStores map[string]bool
-	// ReadOnly 为 true 时将路由器内全部后端（含 DefaultStore）统一以 ReadOnlyVault 包装为只读。
+	// ReadOnly 为 true 时将路由器内全部后端（含默认回退后端）统一以 ReadOnlyVault 包装为只读。
 	ReadOnly bool
 }
 
@@ -44,7 +50,13 @@ type RouterVault struct {
 }
 
 // NewRouterVault 校验注册表并构造不可变 RouterVault（深拷贝注册表防止外部并发篡改，并按策略包装只读装饰器）。
+// 默认回退后端若经 DefaultStoreName 指定则直接继承对应存储的只读包装；
+// 若经历史字段 DefaultStore 直接传入，除 ReadOnly/ReadOnlyDefault 外还会校验其是否与任一 ReadOnlyStores 同实例并自动补包，
+// 彻底阻断默认回退路径绕过单库 read_only 约束。
 func NewRouterVault(spec RouterSpec) (*RouterVault, error) {
+	if spec.DefaultStoreName != "" && spec.DefaultStore != nil {
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "DefaultStoreName/DefaultStore"))
+	}
 	if len(spec.Stores) == 0 && spec.DefaultStore == nil {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultRouterEmpty)
 	}
@@ -52,7 +64,7 @@ func NewRouterVault(spec RouterSpec) (*RouterVault, error) {
 	if err != nil {
 		return nil, err
 	}
-	defStore, err := maybeWrapReadOnly(spec.DefaultStore, spec.ReadOnly)
+	defStore, err := resolveDefaultStore(spec, copied)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +73,37 @@ func NewRouterVault(spec RouterSpec) (*RouterVault, error) {
 		defaultStore: defStore,
 		valid:        true,
 	}, nil
+}
+
+func resolveDefaultStore(spec RouterSpec, copied map[string]ports.SecretVault) (ports.SecretVault, error) {
+	if spec.DefaultStoreName != "" {
+		def, ok := copied[spec.DefaultStoreName]
+		if !ok {
+			return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultRouterInvalidStore, i18n.BoundStr("name", spec.DefaultStoreName))
+		}
+		return maybeWrapReadOnly(def, spec.ReadOnlyDefault)
+	}
+	if spec.DefaultStore == nil {
+		return nil, nil
+	}
+	readOnly := spec.ReadOnly || spec.ReadOnlyDefault || isDefaultMarkedReadOnly(spec)
+	return maybeWrapReadOnly(spec.DefaultStore, readOnly)
+}
+
+func isDefaultMarkedReadOnly(spec RouterSpec) bool {
+	target := unwrapVaultBackend(spec.DefaultStore)
+	if target == nil {
+		return false
+	}
+	for k, ro := range spec.ReadOnlyStores {
+		if !ro {
+			continue
+		}
+		if v, ok := spec.Stores[k]; ok && unwrapVaultBackend(v) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func buildRouterStores(spec RouterSpec) (map[string]ports.SecretVault, error) {

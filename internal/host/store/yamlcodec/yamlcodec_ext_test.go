@@ -96,6 +96,7 @@ func TestM2SchemaExtensionsValidationAndFailClosed(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	assertM2ValidRichDocument(t)
 	assertM2FailClosedPolicyVaultAndMCP(t)
+	assertM2FailClosedVaultKindFieldOwnership(t)
 	assertM2FailClosedInventoryAndOptions(t)
 }
 
@@ -322,6 +323,80 @@ func assertM2FailClosedPolicyVaultAndMCP(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, _, err := yamlcodec.DecodeConfigDocumentYAML([]byte(tc.raw)); !errors.Is(err, ports.ErrCorruptData) {
+				t.Fatalf("%s 返回 %v, 期望 ErrCorruptData", tc.name, err)
+			}
+		})
+	}
+}
+
+// assertM2FailClosedVaultKindFieldOwnership 表驱动全覆盖验证 4 类 vault kind 的合法配置与跨后端非法字段拒载矩阵。
+func assertM2FailClosedVaultKindFieldOwnership(t *testing.T) {
+	t.Helper()
+	validStores := []struct {
+		name  string
+		block string
+	}{
+		{"valid_os_keychain_ro", "      kind: os_keychain\n      read_only: true\n"},
+		{"valid_external_helper_full", "      kind: external_helper\n      command: /usr/bin/xops-helper\n      args: ['--prod']\n      timeout: 5s\n      read_only: true\n"},
+		{"valid_none_minimal", "      kind: none\n"},
+	}
+	for _, tc := range validStores {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "version: 2\nvault:\n  stores:\n    s1:\n" + tc.block + "inventory: {}\n"
+			if _, _, err := yamlcodec.DecodeConfigDocumentYAML([]byte(raw)); err != nil {
+				t.Fatalf("%s 期望合法解码，实际返回 %v", tc.name, err)
+			}
+		})
+	}
+
+	rejectCases := []struct {
+		name  string
+		block string
+	}{
+		// offline_aead 拒绝 helper 专有字段。
+		{"offline_reject_command", "      kind: offline_aead\n      command: /bin/true\n"},
+		{"offline_reject_args", "      kind: offline_aead\n      args: ['--x']\n"},
+		{"offline_reject_empty_args", "      kind: offline_aead\n      args: []\n"},
+		{"offline_reject_timeout", "      kind: offline_aead\n      timeout: 5s\n"},
+		// os_keychain 仅允许 kind/read_only，拒绝其余全部 10 字段。
+		{"keychain_reject_path", "      kind: os_keychain\n      path: ~/.xops/v\n"},
+		{"keychain_reject_unlock", "      kind: os_keychain\n      unlock: passphrase\n"},
+		{"keychain_reject_key_file", "      kind: os_keychain\n      key_file: ~/.xops/k\n"},
+		{"keychain_reject_command", "      kind: os_keychain\n      command: /bin/true\n"},
+		{"keychain_reject_args", "      kind: os_keychain\n      args: ['--a']\n"},
+		{"keychain_reject_timeout", "      kind: os_keychain\n      timeout: 5s\n"},
+		{"keychain_reject_non_interactive", "      kind: os_keychain\n      non_interactive: true\n"},
+		{"keychain_reject_unlock_idle_ttl", "      kind: os_keychain\n      unlock_idle_ttl: 5m\n"},
+		{"keychain_reject_prompt_timeout", "      kind: os_keychain\n      prompt_timeout: 5s\n"},
+		{"keychain_reject_unlock_timeout", "      kind: os_keychain\n      unlock_timeout: 5s\n"},
+		// external_helper 要求 command 必填，且拒绝全部 7 个离线字段。
+		{"helper_reject_missing_command", "      kind: external_helper\n      timeout: 5s\n"},
+		{"helper_reject_blank_command", "      kind: external_helper\n      command: '   '\n"},
+		{"helper_reject_zero_timeout", "      kind: external_helper\n      command: /bin/true\n      timeout: 0s\n"},
+		{"helper_reject_path", "      kind: external_helper\n      command: /bin/true\n      path: ~/.xops/v\n"},
+		{"helper_reject_unlock", "      kind: external_helper\n      command: /bin/true\n      unlock: passphrase\n"},
+		{"helper_reject_key_file", "      kind: external_helper\n      command: /bin/true\n      key_file: ~/.xops/k\n"},
+		{"helper_reject_non_interactive", "      kind: external_helper\n      command: /bin/true\n      non_interactive: true\n"},
+		{"helper_reject_unlock_idle_ttl", "      kind: external_helper\n      command: /bin/true\n      unlock_idle_ttl: 5m\n"},
+		{"helper_reject_prompt_timeout", "      kind: external_helper\n      command: /bin/true\n      prompt_timeout: 5s\n"},
+		{"helper_reject_unlock_timeout", "      kind: external_helper\n      command: /bin/true\n      unlock_timeout: 5s\n"},
+		// none 仅允许 kind，拒绝全部 11 个可选字段（含 read_only）。
+		{"none_reject_read_only", "      kind: none\n      read_only: true\n"},
+		{"none_reject_path", "      kind: none\n      path: ~/.xops/v\n"},
+		{"none_reject_unlock", "      kind: none\n      unlock: passphrase\n"},
+		{"none_reject_key_file", "      kind: none\n      key_file: ~/.xops/k\n"},
+		{"none_reject_command", "      kind: none\n      command: /bin/true\n"},
+		{"none_reject_args", "      kind: none\n      args: ['--a']\n"},
+		{"none_reject_timeout", "      kind: none\n      timeout: 5s\n"},
+		{"none_reject_non_interactive", "      kind: none\n      non_interactive: true\n"},
+		{"none_reject_unlock_idle_ttl", "      kind: none\n      unlock_idle_ttl: 5m\n"},
+		{"none_reject_prompt_timeout", "      kind: none\n      prompt_timeout: 5s\n"},
+		{"none_reject_unlock_timeout", "      kind: none\n      unlock_timeout: 5s\n"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "version: 2\nvault:\n  stores:\n    s1:\n" + tc.block + "inventory: {}\n"
+			if _, _, err := yamlcodec.DecodeConfigDocumentYAML([]byte(raw)); !errors.Is(err, ports.ErrCorruptData) {
 				t.Fatalf("%s 返回 %v, 期望 ErrCorruptData", tc.name, err)
 			}
 		})

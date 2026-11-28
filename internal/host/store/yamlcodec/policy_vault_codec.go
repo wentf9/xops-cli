@@ -177,23 +177,55 @@ func validateVaultConfigDTO(v *VaultConfigDTO) error {
 }
 
 func validateVaultStoreDTO(name string, st VaultStoreDTO) error {
-	kind := strings.ToLower(strings.TrimSpace(st.Kind))
-	if strings.TrimSpace(name) == "" || hasForbiddenControl(name) || !isIn(kind, "offline_aead", "os_keychain", "external_helper", "none") {
+	if strings.TrimSpace(name) == "" || hasForbiddenControl(name) || hasForbiddenControl(st.Kind) {
 		return i18n.E(i18n.KeyHostYAMLVaultStoreInvalid, i18n.BoundStr("name", name), i18n.BoundStr("kind", st.Kind))
 	}
-	if err := validateVaultStoreDurations(name, st); err != nil {
-		return err
+	switch strings.ToLower(strings.TrimSpace(st.Kind)) {
+	case "offline_aead":
+		return validateOfflineAEADVaultStore(name, st)
+	case "os_keychain":
+		return validateOSKeychainVaultStore(st)
+	case "external_helper":
+		return validateExternalHelperVaultStore(name, st)
+	case "none":
+		return validateNoneVaultStore(st)
+	default:
+		return i18n.E(i18n.KeyHostYAMLVaultStoreInvalid, i18n.BoundStr("name", name), i18n.BoundStr("kind", st.Kind))
 	}
-	return validateVaultStoreUnlock(name, kind, st)
 }
 
-func validateVaultStoreDurations(name string, st VaultStoreDTO) error {
+func hasVaultOfflineFields(st VaultStoreDTO) bool {
+	return st.Path != "" || st.Unlock != "" || st.KeyFile != "" ||
+		st.NonInteractive || st.UnlockIdleTTL != nil || st.PromptTimeout != nil || st.UnlockTimeout != nil
+}
+
+func hasVaultHelperFields(st VaultStoreDTO) bool {
+	return st.Command != "" || st.Args != nil || st.Timeout != nil
+}
+
+func isBlankOrControl(raw string) bool {
+	return raw != "" && (strings.TrimSpace(raw) == "" || hasForbiddenControl(raw))
+}
+
+func validateOfflineAEADVaultStore(name string, st VaultStoreDTO) error {
+	if hasVaultHelperFields(st) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "offline_aead"))
+	}
+	if isBlankOrControl(st.Path) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".path"), i18n.BoundStr("value", st.Path))
+	}
+	if err := validateOfflineVaultDurations(name, st); err != nil {
+		return err
+	}
+	return validateOfflineVaultUnlock(name, st)
+}
+
+func validateOfflineVaultDurations(name string, st VaultStoreDTO) error {
 	prefix := "vault.stores." + name + "."
-	for _, item := range [4]struct {
+	for _, item := range [3]struct {
 		suffix string
 		dur    *algebraic.Duration
 	}{
-		{"timeout", st.Timeout},
 		{"unlock_idle_ttl", st.UnlockIdleTTL},
 		{"prompt_timeout", st.PromptTimeout},
 		{"unlock_timeout", st.UnlockTimeout},
@@ -205,20 +237,14 @@ func validateVaultStoreDurations(name string, st VaultStoreDTO) error {
 	return nil
 }
 
-func validateVaultStoreUnlock(name, kind string, st VaultStoreDTO) error {
-	hasKeyFile := st.KeyFile != ""
-	if hasKeyFile && (strings.TrimSpace(st.KeyFile) == "" || hasForbiddenControl(st.KeyFile)) {
+func validateOfflineVaultUnlock(name string, st VaultStoreDTO) error {
+	if isBlankOrControl(st.KeyFile) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".key_file"), i18n.BoundStr("value", st.KeyFile))
 	}
-	if hasForbiddenControl(st.Unlock) || (st.Unlock != "" && strings.TrimSpace(st.Unlock) == "") {
+	if isBlankOrControl(st.Unlock) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".unlock"), i18n.BoundStr("value", st.Unlock))
 	}
-	if kind != "offline_aead" {
-		if st.Unlock != "" || hasKeyFile {
-			return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.BoundStr("kind", kind))
-		}
-		return nil
-	}
+	hasKeyFile := st.KeyFile != ""
 	switch strings.ToLower(strings.TrimSpace(st.Unlock)) {
 	case "", "passphrase":
 		if hasKeyFile {
@@ -233,6 +259,35 @@ func validateVaultStoreUnlock(name, kind string, st VaultStoreDTO) error {
 	default:
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".unlock"), i18n.BoundStr("value", st.Unlock))
 	}
+}
+
+func validateOSKeychainVaultStore(st VaultStoreDTO) error {
+	if hasVaultOfflineFields(st) || hasVaultHelperFields(st) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "os_keychain"))
+	}
+	return nil
+}
+
+func validateExternalHelperVaultStore(name string, st VaultStoreDTO) error {
+	if hasVaultOfflineFields(st) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "external_helper"))
+	}
+	if strings.TrimSpace(st.Command) == "" || hasForbiddenControl(st.Command) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".command"), i18n.BoundStr("value", st.Command))
+	}
+	for _, arg := range st.Args {
+		if hasForbiddenControl(arg) {
+			return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".args"), i18n.BoundStr("value", arg))
+		}
+	}
+	return validatePositiveDurationPtr("vault.stores."+name+".timeout", st.Timeout)
+}
+
+func validateNoneVaultStore(st VaultStoreDTO) error {
+	if st.ReadOnly || hasVaultOfflineFields(st) || hasVaultHelperFields(st) {
+		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "none"))
+	}
+	return nil
 }
 
 func validatePolicyConfigDTO(p *PolicyConfigDTO) error {

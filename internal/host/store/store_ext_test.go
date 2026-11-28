@@ -82,7 +82,7 @@ vault:
     local-offline:
       kind: offline_aead
       path: ~/.xops/vault
-      timeout: 5s
+      unlock_timeout: 5s
     os-kc:
       kind: os_keychain
 policy:
