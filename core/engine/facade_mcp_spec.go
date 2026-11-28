@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"io"
 	"io/fs"
 	"time"
@@ -60,6 +61,12 @@ type (
 	PrivilegeExecRequest struct {
 		RemoteCall
 		Privilege             PrivilegeRequest
+		Policy                algebraic.Option[inventory.PrivilegePolicy]
+		Command               algebraic.Option[execution.CommandPlan]
+		TargetUser            algebraic.Option[option.Username]
+		Timeout               algebraic.Option[algebraic.Duration]
+		NodeExecution         algebraic.Option[execution.LaunchProfile]
+		ExecutionOverride     algebraic.Option[execution.LaunchProfile]
 		PasswordRef           algebraic.Option[secret.Ref]
 		PromptPassword        bool
 		Paths, RecursivePaths []string
@@ -67,6 +74,11 @@ type (
 		Stdout, Stderr        io.Writer
 		RequestTTY            RequestTTYMode
 		Term                  string
+	}
+	ActivateSSHForwardsRequest struct {
+		RemoteCall
+		ExplicitCLI bool
+		Policy      algebraic.Option[option.EffectivePolicy]
 	}
 	ProbeShellRequest struct {
 		RemoteCall
@@ -210,16 +222,20 @@ type (
 	}
 	PlaybookRequest struct {
 		CallOptions
-		Playbook          playbook.Playbook
-		Targets           []ResolvedTarget
-		CLIOptions        option.OptionLayer
-		DefaultProfile    algebraic.Option[execution.LaunchProfile]
-		ScopedSourceRoot  algebraic.Option[pathalg.LocalDir]
-		Concurrency       int
-		Timeout           algebraic.Option[algebraic.Duration]
-		ExtraVars         map[string]string
-		NodeStreams       map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory NodeStreamFactory
+		Playbook                playbook.Playbook
+		Targets                 []ResolvedTarget
+		CLIOptions              option.OptionLayer
+		DefaultProfile          algebraic.Option[execution.LaunchProfile]
+		Privilege               algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegePasswordRef    algebraic.Option[secret.Ref]
+		PrivilegeTargetUser     algebraic.Option[option.Username]
+		PromptPrivilegePassword bool
+		ScopedSourceRoot        algebraic.Option[pathalg.LocalDir]
+		Concurrency             int
+		Timeout                 algebraic.Option[algebraic.Duration]
+		ExtraVars               map[string]string
+		NodeStreams             map[inventory.NodeID]*events.OperationStream
+		NodeStreamFactory       NodeStreamFactory
 	}
 	MetricsStreamRequest struct {
 		RemoteCall
@@ -255,8 +271,10 @@ type (
 		ServerName, ServerVersion, Instructions                                                      string
 		TransferRoot, ArtifactRoot                                                                   algebraic.Option[pathalg.LocalDir]
 		MaxMessageBytes, HTTPChunkSize                                                               int64
-		MaxTrackedHandles, MaxHTTPSessions                                                           int
+		MaxTrackedHandles, MaxHTTPSessions, MaxAuthConcurrency                                       int
 		AllowNonLoopbackHTTP, PruneSupersededJournals, FailOnCorruptJournal, AllowOptionalReconciler bool
+		PublicURL                                                                                    string
+		TokenVerifier                                                                                func(ctx context.Context, token []byte) (bool, error)
 		HTTPAllowedOrigins, HTTPAllowedHosts                                                         []string
 		HTTPReadHeaderTimeout, HTTPShutdownTimeout                                                   algebraic.Option[algebraic.Duration]
 	}

@@ -152,7 +152,7 @@ func buildHostTrustPort(in PortsWireInput) (*HostTrustObserver, error) {
 
 func buildRealDialer(in PortsWireInput, hostTrust ports.HostTrustPort, keySigner ports.KeySignerPort) (*dial.Dialer, error) {
 	d, err := dial.NewDialer(dial.Config{
-		HostTrust: hostTrust, Vault: in.Vault, KeySigner: keySigner, Agent: in.Agent,
+		HostTrust: hostTrust, SSHFPLookup: in.SSHFPLookup, Vault: in.Vault, KeySigner: keySigner, Agent: in.Agent,
 		ReadFS: in.OperatorReadFS, Process: in.Process, Interaction: in.Interaction,
 		Clock: in.Clock, Env: in.Env, DialContext: dial.DialContextFunc(in.DialContext),
 		OpenRemoteFS: sftp.Open, ClientVersion: in.ClientVersion,

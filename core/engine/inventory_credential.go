@@ -58,12 +58,17 @@ func runCredOpErr(e *Engine, ctx context.Context, stream *events.OperationStream
 	return err
 }
 
-// GetInventorySnapshot / GetHost / GetIdentity / GetNode / ListHosts / ListIdentities / ListNodes 暴露资产只读快照、单项与列表查询。
+// GetInventorySnapshot / GetHost / LookupHost / GetIdentity / GetNode / ListHosts / ListIdentities / ListNodes 暴露资产只读快照、单项与列表查询。
 func (e *Engine) GetInventorySnapshot(ctx context.Context, req InventoryQueryRequest) (InventorySnapshot, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).GetSnapshot, req)
 }
 func (e *Engine) GetHost(ctx context.Context, id inventory.HostID, req InventoryQueryRequest) (inventory.Host, Revision, error) {
 	return callInvByID(e, ctx, (*ucinv.Service).GetHost, id, req)
+}
+
+// LookupHost 经 CapInspect 鉴权按主机 ID 或 Host.Aliases 唯一索引查询主机资产。
+func (e *Engine) LookupHost(ctx context.Context, idOrAlias string, req InventoryQueryRequest) (inventory.Host, Revision, error) {
+	return callInvByID(e, ctx, (*ucinv.Service).LookupHost, idOrAlias, req)
 }
 func (e *Engine) GetIdentity(ctx context.Context, id inventory.IdentityID, req InventoryQueryRequest) (inventory.Identity, Revision, error) {
 	return callInvByID(e, ctx, (*ucinv.Service).GetIdentity, id, req)
@@ -173,10 +178,19 @@ func (e *Engine) EnrollEncryptedPrivateKeyIdentityWithSecret(ctx context.Context
 	})
 }
 
+// ControlledStores 返回已注入 VaultControlRouter 注册的受管凭据存储名列表（有序去重防御性副本）；
+// 未初始化、已关闭或未配置凭据路由器时返回 nil。
+func (e *Engine) ControlledStores() []string {
+	if e == nil || !e.initialized || e.credential == nil || e.IsClosed() {
+		return nil
+	}
+	return e.credential.ControlledStores()
+}
+
 // VaultStatus / VaultInit* / VaultUnlock* / VaultLock / VaultDoctor / FindSecretReferences / WithSecret / WithPromptedSecret / DeleteSecret / GC / VaultSaga / RotateSecret。
 // 注意：交互式 CLI/TUI 入口应优先使用 *Interactive 与 WithPromptedSecret；*FromBytes 仅限非交互脚本/自动化桥接路径。
 func (e *Engine) VaultStatus(ctx context.Context, req VaultOpRequest) (VaultStatus, error) {
-	return callCred(e, ctx, req.OperationStream, (*uccred.Service).Status, uccred.StatusRequest{Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
+	return callCred(e, ctx, req.OperationStream, (*uccred.Service).Status, uccred.StatusRequest{Store: req.Store, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
 }
 func (e *Engine) VaultInit(ctx context.Context, req VaultOpRequest,
 	//xops:borrowed

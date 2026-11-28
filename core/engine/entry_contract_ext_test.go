@@ -28,6 +28,9 @@ import (
 
 type entryEngineContract interface {
 	ResolveTarget(context.Context, engine.ResolveTargetRequest) (engine.ResolvedTarget, error)
+	LookupHost(context.Context, string, engine.InventoryQueryRequest) (inventory.Host, engine.Revision, error)
+	ControlledStores() []string
+	ResolveExecutionProfile(engine.ExecutionInheritanceSpec) (execution.LaunchProfile, error)
 	ResolvePendingEnrollmentTarget(context.Context, *engine.PendingEnrollmentLease, option.OptionLayer) (engine.ResolvedTarget, error)
 	ProbePendingEnrollmentTarget(context.Context, *engine.PendingEnrollmentLease, engine.ProbePendingEnrollmentRequest) (inventory.KeyFingerprint, error)
 	CheckSecretReferences(context.Context, engine.SecretRefCheckRequest) ([]inventory.SecretReference, error)
@@ -42,6 +45,10 @@ type entryEngineContract interface {
 	SCPDownload(context.Context, engine.SCPDownloadRequest) (engine.SCPDownloadResult, error)
 	Exec(context.Context, engine.ExecRequest) (execution.ExecutionOutcome, error)
 	ExecPrivileged(context.Context, engine.PrivilegeExecRequest) (execution.ExecutionOutcome, error)
+	ProbePrivilegeMethod(context.Context, engine.ProbeShellRequest) (engine.PrivilegeMethod, error)
+	PlanSSHPolicyActivation(option.EffectivePolicy, bool) (engine.SSHPolicyPlan, error)
+	ActivateSSHPolicyForwards(context.Context, engine.ActivateSSHForwardsRequest) ([]engine.ForwardInfo, error)
+	RunExplicitSSHSession(context.Context, engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
 	StartForward(context.Context, engine.StartForwardRequest) (engine.ForwardInfo, error)
 	StartControlMaster(context.Context, engine.ControlMasterRequest) (engine.ControlMasterInfo, error)
 	ControlMux(context.Context, engine.MuxControlRequest) (engine.MuxControlResponse, error)
@@ -313,5 +320,40 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 	}
 	if rc, ok := engine.ExtractReferenceConflict(nil); ok || rc.IsValid() {
 		t.Fatalf("ExtractReferenceConflict(nil) 必须失败关闭")
+	}
+	assertEntryM1T4Contracts(t)
+}
+
+func assertEntryM1T4Contracts(t *testing.T) {
+	t.Helper()
+	var (
+		_ engine.InteractiveVaultControlRequest
+		_ engine.ExecutionInheritanceSpec
+		_ engine.TargetNodeSpec
+		_ engine.TargetNode
+		_ engine.ActivateSSHForwardsRequest
+		_ engine.ExplicitSSHSessionRequest
+		_ = engine.InventoryDoctorRequest{LegacyConfigDetectedPath: "/tmp/xops_config.yaml"}
+		_ = engine.VaultOpRequest{Store: "alpha"}
+	)
+	var zeroPlan engine.SSHPolicyPlan
+	zeroTTY := zeroPlan.RequestTTY()
+	if zeroPlan.IsValid() || !zeroPlan.IsZero() || zeroTTY != engine.RequestTTYUnset || zeroPlan.SessionType() != option.SessionTypeUnset {
+		t.Fatalf("零值 SSHPolicyPlan 必须失败关闭: plan=%+v tty=%v", zeroPlan, zeroTTY)
+	}
+	var zeroTarget engine.ResolvedTarget
+	if zeroTarget.Privilege().IsSome() || zeroTarget.PrivilegePasswordRef().IsSome() || zeroTarget.EffectiveDefaultProfile().IsValid() {
+		t.Fatalf("零值 ResolvedTarget M1-T4 访问器必须失败关闭")
+	}
+	var nilMCP *engine.MCPServer
+	if nilMCP.PublicURL() != "" {
+		t.Fatalf("nil MCPServer.PublicURL 必须返回空串")
+	}
+	var zeroPol option.EffectivePolicy
+	if _, err := engine.PlanSSHPolicyActivation(zeroPol, false); !errors.Is(err, engine.ErrInvalidRequest) {
+		t.Fatalf("零值 EffectivePolicy PlanSSHPolicyActivation 期望 ErrInvalidRequest，实际=%v", err)
+	}
+	if _, err := engine.NewTargetNode(engine.TargetNodeSpec{}); !errors.Is(err, engine.ErrInvalidRequest) {
+		t.Fatalf("零值 NewTargetNode 期望 ErrInvalidRequest，实际=%v", err)
 	}
 }

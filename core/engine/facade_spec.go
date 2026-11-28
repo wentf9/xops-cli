@@ -72,6 +72,7 @@ type (
 
 	VaultOpRequest                 = uccred.VaultControlRequest
 	InteractiveVaultOpRequest      = uccred.InteractiveVaultControlRequest
+	InteractiveVaultControlRequest = uccred.InteractiveVaultControlRequest
 	VaultDoctorRequest             = uccred.DoctorRequest
 	FindSecretReferencesRequest    = uccred.FindReferencesRequest
 	WithSecretRequest              = uccred.WithSecretRequest
@@ -91,6 +92,7 @@ type (
 	OldSecretRefsResolver          = uccred.OldSecretRefsResolver
 	NewSecretVerifier              = uccred.NewSecretVerifier
 
+	ExecutionInheritanceSpec   = ucsess.ExecutionInheritanceSpec
 	PTYReadRequest             = ucsess.PTYReadRequest
 	PTYReadResult              = ucsess.PTYReadResult
 	PTYStatus                  = ucsess.PTYStatus
@@ -117,6 +119,8 @@ type (
 	TransferRecoveryEntry      = uctrans.TransferRecoveryEntry
 	RecoverAllResult           = uctrans.RecoverAllResult
 	TransferStatusSnapshot     = uctrans.TransferStatusSnapshot
+	TargetNodeSpec             = ucauto.TargetNodeSpec
+	TargetNode                 = ucauto.TargetNode
 	NodeStreamFactory          = ucauto.NodeStreamFactory
 	BatchNodeResult            = ucauto.BatchNodeResult
 	BatchExecReport            = ucauto.BatchExecReport
@@ -264,6 +268,7 @@ func NewOperatorUploadSource(s pathalg.LocalSourcePath, p pathalg.SymlinkPolicy)
 func NewScopedUploadSource(r pathalg.LocalDir, d pathalg.LocalRootedDest) (LocalUploadSource, error) {
 	return mapRes(uctrans.NewScopedUploadSource(r, d))
 }
+func NewTargetNode(s TargetNodeSpec) (TargetNode, error) { return mapRes(ucauto.NewTargetNode(s)) }
 func ParseLogTargetKind(s string) (LogTargetKind, error) { return mapRes(ucobs.ParseLogTargetKind(s)) }
 func ParseGUIActionKind(s string) (GUIActionKind, error) { return mapRes(ucobs.ParseGUIActionKind(s)) }
 func ParseGUISessionKind(s string) (GUISessionKind, error) {

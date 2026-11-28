@@ -5,6 +5,7 @@ import (
 	"net"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -18,14 +19,16 @@ import (
 // GuardrailConfig 描述 Engine 内部能力门控（gate.GuardrailPolicy）的公开构造规格；
 // 所有时长字段统一使用 algebraic.Duration，零值默认触发失败关闭校验。
 type GuardrailConfig struct {
-	ApprovalThreshold                      security.RiskLevel                       // 必填：全局基础审批风险阈值（如 RiskModerate）
-	NoElicitFallback                       NoElicitFallback                         // 不可交互审批回退策略（零值为 Deny）
-	NodeOverrides                          algebraic.Option[security.NodeOverrides] // 可选：节点通配符覆写格
-	ProtectedRules                         []pathalg.ProtectedRule                  // 可选：已编译受保护路径规则
-	ProtectedPatterns                      []string                                 // 可选：原始受保护路径模式串
-	ProtectedPathRisk                      algebraic.Option[security.RiskLevel]     // 可选：命中受保护路径最低风险（默认 RiskDangerous）
-	ApprovalTTL                            algebraic.Option[algebraic.Duration]     // 可选：审批信封有效期（默认 5m）
-	MaxPendingChallenges, MaxReplayHistory int                                      // 可选：挂起审批挑战与防重放容量
+	ApprovalThreshold                      security.RiskLevel                               // 必填：全局基础审批风险阈值（如 RiskModerate）
+	NoElicitFallback                       NoElicitFallback                                 // 不可交互审批回退策略（零值为 Deny）
+	NodeOverrides                          algebraic.Option[security.NodeOverrides]         // 可选：节点通配符覆写格
+	BlockedCommands                        algebraic.Option[security.BlockedCommandMatcher] // 可选：已编译 UTF-8 Glob 命令黑名单匹配器（Some(零值) 失败关闭）
+	BlockedPatterns                        []string                                         // 可选：原始 UTF-8 Glob 命令黑名单模式串（与 BlockedCommands 并半格收紧合并）
+	ProtectedRules                         []pathalg.ProtectedRule                          // 可选：已编译受保护路径规则
+	ProtectedPatterns                      []string                                         // 可选：原始受保护路径模式串
+	ProtectedPathRisk                      algebraic.Option[security.RiskLevel]             // 可选：命中受保护路径最低风险（默认 RiskDangerous）
+	ApprovalTTL                            algebraic.Option[algebraic.Duration]             // 可选：审批信封有效期（默认 5m）
+	MaxPendingChallenges, MaxReplayHistory int                                              // 可选：挂起审批挑战与防重放容量
 }
 
 // DefaultGuardrailConfig 返回遵循 RFC §4.2 的推荐默认护栏配置。
@@ -63,27 +66,30 @@ type Config struct {
 	SSHFPLookup            ports.SSHFPLookupPort
 
 	// 可选本机/交互/凭据/资产/传输/隧道/复用与底层拨号端口（Phase 3/4 解耦注入槽位）。
-	Env                 ports.EnvPort
-	Terminal            ports.TerminalPort
-	Process             ports.ProcessPort
-	OpenSSH             ports.OpenSSHConfigSource
-	Interaction         ports.InteractionPort
-	Vault               ports.SecretVault
-	KeySigner           ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
-	Agent               ports.SSHAgentPort
-	VaultControl        ports.VaultControlPort
-	InventoryStore      ports.InventoryStore
-	JournalStore        ports.JournalStore
-	Importers           []ports.FormatImporter
-	KnownStores         []string
-	DefaultEnrollTTL    algebraic.Option[algebraic.Duration]
-	PrivilegeEscalation ports.PrivilegeEscalationPort // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
-	ShellProbe          ports.ShellProbePort          // 为 nil 时默认装配真实 sshnet/probe.NewProber
-	Forwarder           ports.ForwarderPort           // 为 nil 时默认装配真实 sshnet/forward.NewForwarder
-	TUNDevice           ports.TUNDevicePort
-	MuxSocket           ports.MuxSocketPort // 为 nil 时默认装配真实 sshnet/mux.NewMuxSocket
-	Dialer              ports.DialerPort    // 为 nil 时默认装配真实 sshnet/dial（含 sftp.Open）+ sshnet/hostkey
-	RemoteFS            RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 BuildDialerPort 注入 sftp.Open
+	Env                      ports.EnvPort
+	Terminal                 ports.TerminalPort
+	Process                  ports.ProcessPort
+	OpenSSH                  ports.OpenSSHConfigSource
+	Interaction              ports.InteractionPort
+	Vault                    ports.SecretVault
+	KeySigner                ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
+	Agent                    ports.SSHAgentPort
+	VaultControl             ports.VaultControlPort
+	VaultControlRouter       ports.VaultControlRouter // 可选：按存储名路由的多离线凭据库控制面路由器（与 VaultControl 向后兼容共存）
+	InventoryStore           ports.InventoryStore
+	JournalStore             ports.JournalStore
+	Importers                []ports.FormatImporter
+	KnownStores              []string
+	DefaultEnrollTTL         algebraic.Option[algebraic.Duration]
+	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
+	LegacyConfigDetectedPath string                                    // 可选：由组合根经文件名级只读 Stat 注入的旧版配置路径提示（纯数据，引擎不触旧文件）
+	PrivilegeEscalation      ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
+	ShellProbe               ports.ShellProbePort                      // 为 nil 时默认装配真实 sshnet/probe.NewProber
+	Forwarder                ports.ForwarderPort                       // 为 nil 时默认装配真实 sshnet/forward.NewForwarder
+	TUNDevice                ports.TUNDevicePort
+	MuxSocket                ports.MuxSocketPort // 为 nil 时默认装配真实 sshnet/mux.NewMuxSocket
+	Dialer                   ports.DialerPort    // 为 nil 时默认装配真实 sshnet/dial（含 sftp.Open）+ sshnet/hostkey
+	RemoteFS                 RemoteFSFunc        // 仅用于外部自定义/仿真 Dialer 覆写 OpenRemoteFS；真实路径由 BuildDialerPort 注入 sftp.Open
 
 	// 拨号、全局选项、跳板深度、转发安全开关、限流分片、事件总线与连接池调优参数（全可选，0/false/None 取安全失败关闭默认值）。
 	DialContext                                                                  DialContextFunc
@@ -111,7 +117,8 @@ func validateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolic
 	}
 	pol, err := engineutil.CompileGuardrailPolicy(engineutil.GuardrailInput{
 		ApprovalThreshold: cfg.Guardrail.ApprovalThreshold, NoElicitFallback: fb,
-		NodeOverrides: cfg.Guardrail.NodeOverrides, ProtectedRules: cfg.Guardrail.ProtectedRules,
+		NodeOverrides: cfg.Guardrail.NodeOverrides, BlockedCommands: cfg.Guardrail.BlockedCommands,
+		BlockedPatterns: cfg.Guardrail.BlockedPatterns, ProtectedRules: cfg.Guardrail.ProtectedRules,
 		ProtectedPatterns: cfg.Guardrail.ProtectedPatterns, ProtectedPathRisk: cfg.Guardrail.ProtectedPathRisk,
 		ApprovalTTL: cfg.Guardrail.ApprovalTTL, MaxPendingChallenges: cfg.Guardrail.MaxPendingChallenges,
 		MaxReplayHistory: cfg.Guardrail.MaxReplayHistory,
@@ -153,9 +160,10 @@ func toServicesWireInput(cfg Config, e *Engine, rp assembly.ResolvedPorts) assem
 		Gate: e.gate, Pool: e.pool, Bus: e.bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
 		OpenSSH: cfg.OpenSSH, Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
-		InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore, Importers: cfg.Importers,
-		KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL, TUNDevice: cfg.TUNDevice,
-		GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,
+		VaultControlRouter: cfg.VaultControlRouter, InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
+		Importers: cfg.Importers, KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL,
+		DefaultExecution: cfg.DefaultExecution, LegacyConfigDetectedPath: cfg.LegacyConfigDetectedPath,
+		TUNDevice: cfg.TUNDevice, GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,
 		TransferDefaultConcurrency: cfg.TransferDefaultConcurrency, TransferDefaultChunkSize: cfg.TransferDefaultChunkSize,
 		TransferDefaultMaxReadBytes: cfg.TransferDefaultMaxReadBytes, AutomationDefaultConcurrency: cfg.AutomationDefaultConcurrency,
 		AutomationMaxScriptBytes: cfg.AutomationMaxScriptBytes, AutomationMaxTemplateBytes: cfg.AutomationMaxTemplateBytes,

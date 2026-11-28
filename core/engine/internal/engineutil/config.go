@@ -89,6 +89,8 @@ type GuardrailInput struct {
 	ApprovalThreshold    security.RiskLevel
 	NoElicitFallback     gate.NoElicitFallback
 	NodeOverrides        algebraic.Option[security.NodeOverrides]
+	BlockedCommands      algebraic.Option[security.BlockedCommandMatcher]
+	BlockedPatterns      []string
 	ProtectedRules       []pathalg.ProtectedRule
 	ProtectedPatterns    []string
 	ProtectedPathRisk    algebraic.Option[security.RiskLevel]
@@ -97,7 +99,7 @@ type GuardrailInput struct {
 	MaxReplayHistory     int
 }
 
-// CompileGuardrailPolicy 解析受保护路径模式并编译不可变 gate.GuardrailPolicy。
+// CompileGuardrailPolicy 解析受保护路径模式与 UTF-8 Glob 命令黑名单并编译不可变 gate.GuardrailPolicy。
 func CompileGuardrailPolicy(in GuardrailInput) (gate.GuardrailPolicy, error) {
 	rules := append(make([]pathalg.ProtectedRule, 0, len(in.ProtectedRules)+len(in.ProtectedPatterns)), in.ProtectedRules...)
 	for _, pat := range in.ProtectedPatterns {
@@ -109,6 +111,7 @@ func CompileGuardrailPolicy(in GuardrailInput) (gate.GuardrailPolicy, error) {
 	}
 	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
 		ApprovalThreshold: in.ApprovalThreshold, NoElicitFallback: in.NoElicitFallback, NodeOverrides: in.NodeOverrides,
+		BlockedCommands: in.BlockedCommands, BlockedPatterns: in.BlockedPatterns,
 		ProtectedRules: rules, ProtectedPathRisk: in.ProtectedPathRisk, ApprovalTTL: in.ApprovalTTL,
 		MaxPendingChallenges: in.MaxPendingChallenges, MaxReplayHistory: in.MaxReplayHistory,
 	})
@@ -251,8 +254,20 @@ func CompileExecCommandPlan(planOpt algebraic.Option[execution.CommandPlan], raw
 	return cp, nil
 }
 
+// CompileOptionalExecCommandPlan 校验可选互斥命令来源（0 或 1 项）：全部未提供时返回 None，提供 1 项时编译不可变 CommandPlan。
+func CompileOptionalExecCommandPlan(planOpt algebraic.Option[execution.CommandPlan], rawCmd string, args []string, timeout algebraic.Option[algebraic.Duration]) (algebraic.Option[execution.CommandPlan], error) {
+	if planOpt.IsNone() && rawCmd == "" && len(args) == 0 {
+		return algebraic.None[execution.CommandPlan](), nil
+	}
+	cp, err := CompileExecCommandPlan(planOpt, rawCmd, args, timeout)
+	if err != nil {
+		return algebraic.None[execution.CommandPlan](), err
+	}
+	return algebraic.Some(cp), nil
+}
+
 // ToAutoTargetNodes 将公开 ResolvedTarget 切片直接转换为 automation.TargetNode：
-// 托管目标直接消费解析期快照的不可变 Tags 与 DefaultProfile，严禁隐式二次 ListNodes 门控与幽灵审计。
+// 托管及 OpenSSH 派生目标直接消费解析期快照的不可变 Tags、DefaultProfile、Privilege 与 PrivilegePasswordRef，严禁隐式二次 ListNodes 门控与幽灵审计。
 func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -267,8 +282,9 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", t.NodeID()))
 		}
 		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: t.Plan()}
-		if t.OriginKind() == option.OriginManaged {
+		if kind := t.OriginKind(); kind == option.OriginManaged || kind == option.OriginOpenSSHDerived {
 			spec.Tags, spec.DefaultProfile = t.Tags(), t.DefaultProfile()
+			spec.Privilege, spec.PrivilegePasswordRef = t.Privilege(), t.PrivilegePasswordRef()
 		}
 		tn, err := ucauto.NewTargetNode(spec)
 		if err != nil {

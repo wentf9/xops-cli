@@ -30,14 +30,73 @@ func NewHostTrustObserver(inner ports.HostTrustPort) *HostTrustObserver {
 	return &HostTrustObserver{inner: inner, byEP: map[string]inventory.KeyFingerprint{}}
 }
 
+type (
+	globalKnownHostsAlgoProvider interface {
+		PreferredAlgorithmsWithGlobal(ctx context.Context, endpoint netaddr.Endpoint, userKnownHosts, globalKnownHosts option.KnownHostsList) ([]string, error)
+	}
+	policyHostTrustVerifier interface {
+		VerifyHostKeyWithPolicy(ctx context.Context, req ports.HostTrustRequest, globalKnownHosts option.KnownHostsList, verifyDNS option.VerifyHostKeyDNSMode) (ports.HostTrustCheck, error)
+	}
+	hashedHostKeyRecorder interface {
+		RecordHostKeyWithHash(ctx context.Context, endpoint netaddr.Endpoint, key ports.PublicKeyInfo, knownHosts option.KnownHostsList, hashHostnames bool) error
+	}
+)
+
 // PreferredAlgorithms 透传至底层主机信任库。
 func (o *HostTrustObserver) PreferredAlgorithms(ctx context.Context, ep netaddr.Endpoint, kh option.KnownHostsList) ([]string, error) {
 	return o.inner.PreferredAlgorithms(ctx, ep, kh)
 }
 
+// PreferredAlgorithmsWithGlobal 在底层主机信任库支持只读全局 known_hosts 时透传查询，否则回退用户 known_hosts 查询。
+func (o *HostTrustObserver) PreferredAlgorithmsWithGlobal(ctx context.Context, ep netaddr.Endpoint, userKH, globalKH option.KnownHostsList) ([]string, error) {
+	if gp, ok := o.inner.(globalKnownHostsAlgoProvider); ok {
+		return gp.PreferredAlgorithmsWithGlobal(ctx, ep, userKH, globalKH)
+	}
+	return o.inner.PreferredAlgorithms(ctx, ep, userKH)
+}
+
 // VerifyHostKey 透传校验并按结果更新或驱逐观测缓存。
 func (o *HostTrustObserver) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (ports.HostTrustCheck, error) {
 	chk, err := o.inner.VerifyHostKey(ctx, req)
+	o.observeCheck(chk, err)
+	return chk, err
+}
+
+// VerifyHostKeyWithPolicy 在底层主机信任库支持全局 known_hosts 与 VerifyHostKeyDNS 策略时透传校验并同步更新观测缓存。
+func (o *HostTrustObserver) VerifyHostKeyWithPolicy(ctx context.Context, req ports.HostTrustRequest, globalKH option.KnownHostsList, verifyDNS option.VerifyHostKeyDNSMode) (ports.HostTrustCheck, error) {
+	var (
+		chk ports.HostTrustCheck
+		err error
+	)
+	if pv, ok := o.inner.(policyHostTrustVerifier); ok {
+		chk, err = pv.VerifyHostKeyWithPolicy(ctx, req, globalKH, verifyDNS)
+	} else {
+		chk, err = o.inner.VerifyHostKey(ctx, req)
+	}
+	o.observeCheck(chk, err)
+	return chk, err
+}
+
+// RecordHostKey 透传记录已知主机密钥并在成功时缓存其指纹。
+func (o *HostTrustObserver) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, kh option.KnownHostsList) error {
+	err := o.inner.RecordHostKey(ctx, ep, key, kh)
+	o.observeRecord(ep, key, err)
+	return err
+}
+
+// RecordHostKeyWithHash 在底层主机信任库支持单次 hash_known_hosts 策略时透传落盘并同步缓存其指纹。
+func (o *HostTrustObserver) RecordHostKeyWithHash(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, kh option.KnownHostsList, hashHostnames bool) error {
+	var err error
+	if hr, ok := o.inner.(hashedHostKeyRecorder); ok {
+		err = hr.RecordHostKeyWithHash(ctx, ep, key, kh, hashHostnames)
+	} else {
+		err = o.inner.RecordHostKey(ctx, ep, key, kh)
+	}
+	o.observeRecord(ep, key, err)
+	return err
+}
+
+func (o *HostTrustObserver) observeCheck(chk ports.HostTrustCheck, err error) {
 	if err == nil && chk.Endpoint().IsValid() {
 		switch chk.Status() {
 		case ports.HostTrustTrusted:
@@ -46,16 +105,12 @@ func (o *HostTrustObserver) VerifyHostKey(ctx context.Context, req ports.HostTru
 			o.set(chk.Endpoint(), engineutil.ZeroVal[inventory.KeyFingerprint](), false)
 		}
 	}
-	return chk, err
 }
 
-// RecordHostKey 透传记录已知主机密钥并在成功时缓存其指纹。
-func (o *HostTrustObserver) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, kh option.KnownHostsList) error {
-	err := o.inner.RecordHostKey(ctx, ep, key, kh)
+func (o *HostTrustObserver) observeRecord(ep netaddr.Endpoint, key ports.PublicKeyInfo, err error) {
 	if err == nil && ep.IsValid() && key.IsValid() {
 		o.set(ep, key.Fingerprint(), true)
 	}
-	return err
 }
 
 func (o *HostTrustObserver) set(ep netaddr.Endpoint, fp inventory.KeyFingerprint, keep bool) {

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -118,6 +119,66 @@ func (m *RequestTTYMode) UnmarshalText(t []byte) error {
 }
 func (m RequestTTYMode) toSessionTTYMode() (ucsess.RequestTTYMode, error) {
 	return engineutil.MapEnum(m, m <= RequestTTYForce, ErrInvalidRequestTTY, ucsess.RequestTTYUnset, ucsess.RequestTTYAuto, ucsess.RequestTTYYes, ucsess.RequestTTYNo, ucsess.RequestTTYForce)
+}
+func fromSessionTTYMode(m ucsess.RequestTTYMode) RequestTTYMode {
+	switch m {
+	case ucsess.RequestTTYAuto:
+		return RequestTTYAuto
+	case ucsess.RequestTTYYes:
+		return RequestTTYYes
+	case ucsess.RequestTTYNo:
+		return RequestTTYNo
+	case ucsess.RequestTTYForce:
+		return RequestTTYForce
+	default:
+		return RequestTTYUnset
+	}
+}
+
+// SSHPolicyPlan 封装从 option.EffectivePolicy 投影得到的不可变显式 CLI ssh 激活规划（零 core/internal 依赖）；
+// 零值恒无效并严格失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type SSHPolicyPlan struct {
+	inner ucsess.SSHPolicyPlan
+	valid bool
+}
+
+func sshPolicyPlanFromSession(p ucsess.SSHPolicyPlan) SSHPolicyPlan {
+	if !p.IsValid() {
+		return SSHPolicyPlan{}
+	}
+	return SSHPolicyPlan{inner: p, valid: true}
+}
+
+// SSHPolicyPlan 零值安全只读访问器（切片与映射均返回防御性拷贝）。
+func (p SSHPolicyPlan) IsValid() bool { return p.valid && p.inner.IsValid() }
+func (p SSHPolicyPlan) IsZero() bool  { return !p.IsValid() }
+func (p SSHPolicyPlan) Forwards() []ForwardSpec {
+	return engineutil.ValidOrZero(p.IsValid(), p.inner.Forwards())
+}
+func (p SSHPolicyPlan) RemoteCommand() algebraic.Option[string] {
+	return engineutil.ValidOrZero(p.IsValid(), p.inner.RemoteCommand())
+}
+func (p SSHPolicyPlan) RequestTTY() RequestTTYMode {
+	if !p.IsValid() {
+		return RequestTTYUnset
+	}
+	return fromSessionTTYMode(p.inner.RequestTTY())
+}
+func (p SSHPolicyPlan) SessionType() option.SessionTypeMode {
+	if !p.IsValid() {
+		return option.SessionTypeUnset
+	}
+	return p.inner.SessionType()
+}
+func (p SSHPolicyPlan) SetEnv() map[string]string {
+	return engineutil.ValidOrZero(p.IsValid(), p.inner.SetEnv())
+}
+func (p SSHPolicyPlan) StdinNull() bool { return p.IsValid() && p.inner.StdinNull() }
+func (p SSHPolicyPlan) ExitOnForwardFailure() bool {
+	return p.IsValid() && p.inner.ExitOnForwardFailure()
 }
 
 // HaltInfo 描述 Engine 底层安全门控首次进入不可逆 Halted 熔断态时的只读诊断快照（ADR-008）；零值恒无效并失败关闭。

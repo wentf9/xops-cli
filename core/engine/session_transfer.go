@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -55,7 +56,17 @@ func (e *Engine) CanSuspendProcessGroup() (security.Verdict, error) {
 	return mapRes(e.session.CanSuspendProcessGroup())
 }
 
-// ExecPrivileged 执行远端提权命令（sudo/su/doas），口令仅经 Vault/交互借用透传，全路径确保 OperationStream 确定性 EOF。
+// ResolveExecutionProfile 按 6 级继承链（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）
+// 求解最终 execution.LaunchProfile（未显式传入 Global 层时自动注入 Config.DefaultExecution）。
+func (e *Engine) ResolveExecutionProfile(spec ExecutionInheritanceSpec) (execution.LaunchProfile, error) {
+	if err := e.checkReadyForChild(); err != nil {
+		return zeroVal[execution.LaunchProfile](), err
+	}
+	return mapRes(e.session.ResolveExecutionProfile(spec))
+}
+
+// ExecPrivileged 执行远端提权命令（支持具体 sudo/su/doas 与节点 PrivilegePolicy 含 method=auto 求解），
+// 自动按需继承目标节点提权策略、提权口令引用与默认执行配置，全路径确保 OperationStream 确定性 EOF。
 func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (execution.ExecutionOutcome, error) {
 	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (execution.ExecutionOutcome, error) {
 		ttyMode, err := req.RequestTTY.toSessionTTYMode()
@@ -67,10 +78,32 @@ func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (
 			err = mapEngineError(err)
 			return notStartedOutcome(execution.StartPhaseValidate, "resolve_target_failed", err), err
 		}
+		policy, passRef, nodeExec := req.Policy, req.PasswordRef, req.NodeExecution
+		if !req.Privilege.IsValid() && policy.IsNone() {
+			policy = resolved.Privilege()
+		}
+		if passRef.IsNone() && !req.PromptPassword {
+			passRef = resolved.PrivilegePasswordRef()
+		}
+		if nodeExec.IsNone() {
+			nodeExec = resolved.DefaultProfile()
+		}
 		return e.session.ExecPrivileged(c, ucsess.PrivilegeExecRequest{
-			Plan: resolved.Plan(), Privilege: req.Privilege, NodeID: resolved.NodeID(), Term: req.Term,
-			PasswordRef: req.PasswordRef, PromptPassword: req.PromptPassword, Paths: req.Paths, RecursivePaths: req.RecursivePaths,
-			Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode,
+			Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
+			TargetUser: req.TargetUser, Timeout: req.Timeout, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
+			NodeID: resolved.NodeID(), Term: req.Term, PasswordRef: passRef, PromptPassword: req.PromptPassword,
+			Paths: req.Paths, RecursivePaths: req.RecursivePaths, Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
+			RequestTTY: ttyMode, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		})
+	})
+}
+
+// ProbePrivilegeMethod 经 CapInspect 鉴权探测远端可用提权工具并解析为具体三态 PrivilegeMethod（sudo > doas > su），
+// 绝不隐式激活持久化 OpenSSH 转发或命令。
+func (e *Engine) ProbePrivilegeMethod(ctx context.Context, req ProbeShellRequest) (PrivilegeMethod, error) {
+	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (PrivilegeMethod, error) {
+		return e.session.ProbePrivilegeMethod(c, ucsess.ProbeShellRequest{
+			Plan: r.Plan(), NodeID: r.NodeID(), Timeout: req.Timeout,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 		})
 	})
@@ -106,10 +139,29 @@ func (e *Engine) ClosePTY(ctx context.Context, handle plan.ManagedHandle[plan.Ki
 	return callSessErr(e, ctx, (*ucsess.Service).ClosePTY, handle)
 }
 
-// StartForward / InspectForward / StopForward / StartControlMaster / InspectControlMaster / TouchControlMaster / StopControlMaster / ProbeMux / ControlMux / RunMuxProxy。
+// StartForward / ActivateSSHPolicyForwards / InspectForward / StopForward / StartControlMaster / InspectControlMaster / TouchControlMaster / StopControlMaster / ProbeMux / ControlMux / RunMuxProxy。
 func (e *Engine) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
 	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ForwardInfo, error) {
 		return e.session.StartForward(c, ucsess.StartForwardRequest{Plan: r.Plan(), Spec: req.Spec, NodeID: r.NodeID(), Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
+	})
+}
+
+// ActivateSSHPolicyForwards 在显式 CLI ssh 边界按 EffectivePolicy 门控激活持久化转发与 TUN：
+// 必须显式设置 ExplicitCLI=true（零值零拨号失败关闭），逐条获取 CapTunnel 并在任一失败时原子回滚已建转发。
+func (e *Engine) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSHForwardsRequest) ([]ForwardInfo, error) {
+	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) ([]ForwardInfo, error) {
+		if !req.ExplicitCLI {
+			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "activate_policy_forwards"), domi18n.Str("state", "non_cli_path"))
+		}
+		resolved, err := e.resolveTargetRef(c, req.Target, req.TargetSpec, req.CLIOptions)
+		if err != nil {
+			return nil, err
+		}
+		pol := req.Policy.OrElse(resolved.Policy())
+		return e.session.ActivateSSHPolicyForwards(c, ucsess.ActivateSSHForwardsRequest{
+			ExplicitCLI: req.ExplicitCLI, Plan: resolved.Plan(), Policy: pol,
+			NodeID: resolved.NodeID(), Risk: req.Risk, Approval: req.Approval,
+		})
 	})
 }
 func (e *Engine) InspectForward(ctx context.Context, handle plan.ManagedHandle[plan.KindTunnel]) (ForwardStatus, error) {

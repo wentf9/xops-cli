@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
@@ -43,11 +44,14 @@ type ServicesWireInput struct {
 	Interaction                  ports.InteractionPort
 	Vault                        ports.SecretVault
 	VaultControl                 ports.VaultControlPort
+	VaultControlRouter           ports.VaultControlRouter
 	InventoryStore               ports.InventoryStore
 	JournalStore                 ports.JournalStore
 	Importers                    []ports.FormatImporter
 	KnownStores                  []string
 	DefaultEnrollTTL             algebraic.Option[algebraic.Duration]
+	DefaultExecution             algebraic.Option[execution.LaunchProfile]
+	LegacyConfigDetectedPath     string
 	TUNDevice                    ports.TUNDevicePort
 	GlobalOptions                option.OptionLayer
 	MaxJumpDepth                 int
@@ -80,14 +84,15 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 	bridge := &pendingRefBridge{}
 	if in.Vault != nil {
 		if out.Credential, err = uccred.NewService(uccred.ServiceConfig{
-			Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl, Store: in.InventoryStore,
-			Interaction: in.Interaction, Clock: in.Clock, Entropy: in.Entropy, PendingRefs: bridge,
+			Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl, VaultControlRouter: in.VaultControlRouter,
+			Store: in.InventoryStore, Interaction: in.Interaction, Clock: in.Clock, Entropy: in.Entropy, PendingRefs: bridge,
 		}); err != nil {
 			return AssembledServices{}, engineutil.WrapInitErr("credential service", err)
 		}
 	}
 	if out.Inventory, err = ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: in.OpenSSH, Env: in.Env, GlobalOptions: in.GlobalOptions, MaxJumpDepth: in.MaxJumpDepth,
+		OpenSSH: in.OpenSSH, Env: in.Env, GlobalOptions: in.GlobalOptions, DefaultExecution: in.DefaultExecution,
+		LegacyConfigDetectedPath: in.LegacyConfigDetectedPath, MaxJumpDepth: in.MaxJumpDepth,
 		Store: in.InventoryStore, Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl,
 		KeySigner: in.Ports.KeySigner, Interaction: in.Interaction, Credential: out.Credential,
 		Clock: in.Clock, Entropy: in.Entropy, Importers: in.Importers, KnownStores: in.KnownStores,
@@ -97,9 +102,10 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 	}
 	bridge.inv.Store(out.Inventory)
 	if out.Session, err = ucsess.NewService(ucsess.ServiceConfig{
-		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Env: in.Env, Terminal: in.Terminal,
-		Escalator: in.Ports.Escalator, Vault: in.Vault, Interaction: in.Interaction,
-		ShellProbe: in.Ports.ShellProbe, Forwarder: in.Ports.Forwarder, TUNDevice: in.TUNDevice, MuxSocket: in.Ports.MuxSocket,
+		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, DefaultExecution: in.DefaultExecution,
+		Env: in.Env, Terminal: in.Terminal, Escalator: in.Ports.Escalator, Vault: in.Vault,
+		Interaction: in.Interaction, ShellProbe: in.Ports.ShellProbe, Forwarder: in.Ports.Forwarder,
+		TUNDevice: in.TUNDevice, MuxSocket: in.Ports.MuxSocket,
 	}); err != nil {
 		return AssembledServices{}, engineutil.WrapInitErr("session service", err)
 	}
@@ -121,15 +127,18 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 	out.MCPTransfer = out.Transfer.WithoutOperatorReadFS()
 	aCfg := ucauto.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Entropy: in.Entropy, Env: in.Env, ScopedFS: in.ScopedFS,
-		OperatorReadFS: in.OperatorReadFS, Inventory: out.Inventory, SystemBus: in.Bus, DefaultConcurrency: in.AutomationDefaultConcurrency,
-		MaxScriptBytes: in.AutomationMaxScriptBytes, MaxTemplateBytes: in.AutomationMaxTemplateBytes, MaxCopyBytes: in.AutomationMaxCopyBytes,
+		OperatorReadFS: in.OperatorReadFS, Inventory: out.Inventory, Escalator: in.Ports.Escalator,
+		Vault: in.Vault, Interaction: in.Interaction, SystemBus: in.Bus, DefaultExecution: in.DefaultExecution,
+		DefaultConcurrency: in.AutomationDefaultConcurrency, MaxScriptBytes: in.AutomationMaxScriptBytes,
+		MaxTemplateBytes: in.AutomationMaxTemplateBytes, MaxCopyBytes: in.AutomationMaxCopyBytes,
 	}
 	if out.Automation, err = ucauto.NewService(aCfg); err != nil {
 		return engineutil.WrapInitErr("automation service", err)
 	}
 	out.MCPAutomation = out.Automation
-	if in.OperatorReadFS != nil {
+	if in.OperatorReadFS != nil || in.Interaction != nil {
 		aCfg.OperatorReadFS = nil
+		aCfg.Interaction = nil
 		if out.MCPAutomation, err = ucauto.NewService(aCfg); err != nil {
 			return engineutil.WrapInitErr("MCP sandbox automation service", err)
 		}

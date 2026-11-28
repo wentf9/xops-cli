@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
@@ -38,6 +40,8 @@ func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (Playbook
 		}
 		return e.automation.RunPlaybook(c, ucauto.PlaybookRequest{
 			Playbook: req.Playbook, Targets: nodes, CLIOptions: req.CLIOptions, DefaultProfile: req.DefaultProfile,
+			Privilege: req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,
+			PrivilegeTargetUser: req.PrivilegeTargetUser, PromptPrivilegePassword: req.PromptPrivilegePassword,
 			ScopedSourceRoot: req.ScopedSourceRoot, Concurrency: req.Concurrency, Timeout: req.Timeout, ExtraVars: req.ExtraVars,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})
@@ -173,13 +177,14 @@ func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 		Observability: e.observability, ScopedFS: e.scopedFS, TransferRoot: cfg.TransferRoot, ArtifactRoot: cfg.ArtifactRoot,
 		Clock: e.clock, Entropy: e.entropy, SystemBus: e.bus, ServerName: cfg.ServerName, ServerVersion: cfg.ServerVersion,
 		Instructions: cfg.Instructions, MaxMessageBytes: cfg.MaxMessageBytes, MaxTrackedHandles: cfg.MaxTrackedHandles,
-		HTTPChunkSize: cfg.HTTPChunkSize, MaxHTTPSessions: cfg.MaxHTTPSessions, AllowNonLoopbackHTTP: cfg.AllowNonLoopbackHTTP,
+		HTTPChunkSize: cfg.HTTPChunkSize, MaxHTTPSessions: cfg.MaxHTTPSessions, MaxAuthConcurrency: cfg.MaxAuthConcurrency,
+		AllowNonLoopbackHTTP: cfg.AllowNonLoopbackHTTP, PublicURL: cfg.PublicURL, TokenVerifier: cfg.TokenVerifier,
 		HTTPAllowedOrigins: cfg.HTTPAllowedOrigins, HTTPAllowedHosts: cfg.HTTPAllowedHosts,
 		HTTPReadHeaderTimeout: cfg.HTTPReadHeaderTimeout, HTTPShutdownTimeout: cfg.HTTPShutdownTimeout,
 		PruneSupersededJournals: cfg.PruneSupersededJournals, FailOnCorruptJournal: cfg.FailOnCorruptJournal,
 	})
 	if err != nil {
-		return nil, mapEngineError(err)
+		return nil, mapMCPError(err)
 	}
 	srv := &MCPServer{eng: e, inner: inner, valid: true}
 	if err = registerChild(e, e.mcpServers, srv, func() { _ = inner.Close(context.Background()) }); err != nil {
@@ -188,7 +193,7 @@ func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 	return srv, nil
 }
 
-// Prepare / ServeStdio / ServeHTTPListener / ListenAndServeHTTP / Handler / HandleMessage / StartupReport / IsClosed / Close。
+// Prepare / ServeStdio / ServeHTTPListener / ListenAndServeHTTP / Handler / HandleMessage / PublicURL / StartupReport / IsClosed / Close。
 func (s *MCPServer) Prepare(ctx context.Context) (MCPStartupReport, error) {
 	return runChildVal(s != nil && s.valid, ErrMCPServerNotInitialized, func() (MCPStartupReport, error) { return s.inner.Prepare(ctx) })
 }
@@ -196,10 +201,10 @@ func (s *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	return runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeStdio(ctx, in, out) })
 }
 func (s *MCPServer) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
-	return runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeHTTPListener(ctx, ln) })
+	return mapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeHTTPListener(ctx, ln) }))
 }
 func (s *MCPServer) ListenAndServeHTTP(ctx context.Context, addr string) error {
-	return runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ListenAndServeHTTP(ctx, addr) })
+	return mapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ListenAndServeHTTP(ctx, addr) }))
 }
 func (s *MCPServer) Handler() http.Handler {
 	if s == nil || !s.valid {
@@ -213,6 +218,24 @@ func (s *MCPServer) HandleMessage(ctx context.Context, raw []byte) ([]byte, bool
 	}
 	resp, ok, err := s.inner.HandleMessage(ctx, raw)
 	return resp, ok, mapEngineError(err)
+}
+
+// PublicURL 返回规范化后的对外公开访问基址（未配置或未初始化时返回空串）。
+func (s *MCPServer) PublicURL() string {
+	if s == nil || !s.valid {
+		return ""
+	}
+	return s.inner.PublicURL()
+}
+
+func mapMCPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, mcpruntime.ErrInvalidConfig) && !errors.Is(err, ErrInvalidConfig) {
+		err = domi18n.WrapSentinel(ErrInvalidConfig, err, mcpruntime.ErrInvalidConfig)
+	}
+	return mapEngineError(err)
 }
 func (s *MCPServer) StartupReport() MCPStartupReport {
 	if s == nil || !s.valid {
