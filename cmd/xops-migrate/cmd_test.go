@@ -1,0 +1,249 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	jsonv2 "encoding/json/v2"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go.uber.org/goleak"
+
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/i18n"
+	"github.com/wentf9/xops-cli/internal/migrate/wizard"
+)
+
+func TestCLI_FlagErrorsAndMutualExclusion(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantErr  string
+	}{
+		{"unknown_cmd", []string{"bogus"}, exitUsage, "usage_error"},
+		{"unknown_flag_plan", []string{"plan", "--nope"}, exitUsage, "usage_error"},
+		{"invalid_lang", []string{"version", "--json", "--lang", "fr"}, exitUsage, "usage_error"},
+		{"missing_lang_val", []string{"version", "--json", "--lang"}, exitUsage, "usage_error"},
+		{"mutually_exclusive_stores", []string{"plan", "--json", "--rehome-legacy-stores", "local", "--keep-helpers-as-v2"}, exitUsage, "usage_error"},
+		{"mutually_exclusive_source_cfg", []string{"plan", "--json", "--source", "a.yaml", "--config", "b.yaml"}, exitUsage, "usage_error"},
+		{"playbook_missing_input", []string{"playbook", "--json"}, exitUsage, "usage_error"},
+		{"plan_forbids_overwrite", []string{"plan", "--json", "--overwrite"}, exitUsage, "usage_error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			args := tc.args
+			if !strings.Contains(strings.Join(args, " "), "--json") {
+				args = append(args, "--json")
+			}
+			code := runCLI(context.Background(), args, cliDeps{
+				Stdout: &stdout,
+				Stderr: &stderr,
+				Env:    newTestEnv(t, nil),
+			})
+			if code != tc.wantCode {
+				t.Fatalf("args=%v code=%d want=%d stdout=%s stderr=%s", tc.args, code, tc.wantCode, stdout.String(), stderr.String())
+			}
+			var errView cliErrorJSON
+			if err := jsonv2.Unmarshal(stdout.Bytes(), &errView); err != nil {
+				t.Fatalf("JSON 错误输出解码失败: %v\nraw=%s", err, stdout.String())
+			}
+			if errView.OK || errView.ErrorCode != tc.wantErr || errView.Message == "" {
+				t.Fatalf("JSON 错误内容异常: %+v", errView)
+			}
+		})
+	}
+}
+
+func TestCLI_PlanDetectsLegacyEnvAndDefaultConfigDir(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	legacyDir := t.TempDir()
+	const minimalYAML = `
+schema_version: 2
+hosts:
+  h1:
+    address: 192.0.2.10
+identities:
+  i1:
+    user: ops
+    auth_type: agent
+nodes:
+  n1:
+    host_ref: h1
+    identity_ref: i1
+`
+	if err := os.WriteFile(filepath.Join(legacyDir, "xops_config.yaml"), []byte(minimalYAML), 0o600); err != nil {
+		t.Fatalf("写测试配置失败: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{"plan", "--json"}, cliDeps{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Env: newTestEnv(t, map[string]string{
+			"XOPS_CONFIG_DIR": legacyDir,
+			"XOPS_HOME":       t.TempDir(),
+		}),
+	})
+	if code != exitOK {
+		t.Fatalf("plan 应通过 XOPS_CONFIG_DIR 自动定位配置: code=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var rep wizard.ConfigReportJSON
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("解析 ConfigReportJSON 失败: %v", err)
+	}
+	if !rep.OK || rep.NodesCount != 1 || len(rep.LegacyEnvNotices) == 0 || rep.LegacyEnvNotices[0].EnvVar != "XOPS_CONFIG_DIR" {
+		t.Fatalf("期望输出 XOPS_CONFIG_DIR 迁移提示: %+v", rep)
+	}
+}
+
+func TestCLI_ApplyOverwriteProtectionAndTTYCancel(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	const minimalYAML = `
+schema_version: 2
+hosts:
+  h1:
+    address: 192.0.2.10
+identities:
+  i1:
+    user: ops
+    auth_type: agent
+nodes:
+  n1:
+    host_ref: h1
+    identity_ref: i1
+`
+	srcCfg := filepath.Join(srcDir, "xops_config.yaml")
+	if err := os.WriteFile(srcCfg, []byte(minimalYAML), 0o600); err != nil {
+		t.Fatalf("写旧配置失败: %v", err)
+	}
+
+	// 1. TTY 交互拒绝最终确认 -> 取消迁移且绝不写 config.yaml。
+	isTTY := true
+	var outCancel, errCancel bytes.Buffer
+	code := runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir}, cliDeps{
+		Stdin:  strings.NewReader("n\n"),
+		Stdout: &outCancel,
+		Stderr: &errCancel,
+		IsTTY:  &isTTY,
+		Env:    newTestEnv(t, nil),
+	})
+	if code == exitOK {
+		t.Fatalf("TTY 拒绝确认必须返回非 0 退出码: stdout=%s stderr=%s", outCancel.String(), errCancel.String())
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "config.yaml")); err == nil {
+		t.Fatal("取消迁移绝不允许写出 config.yaml")
+	}
+
+	// 2. 使用 --yes 成功落盘。
+	var outApply, errApply bytes.Buffer
+	code = runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir, "--yes"}, cliDeps{
+		Stdout: &outApply,
+		Stderr: &errApply,
+		Env:    newTestEnv(t, nil),
+	})
+	if code != exitOK {
+		t.Fatalf("首次 apply 失败: code=%d stdout=%s stderr=%s", code, outApply.String(), errApply.String())
+	}
+
+	// 3. 再次运行不带 --overwrite -> 触发防覆盖保护（target_exists）。
+	var outDup, errDup bytes.Buffer
+	code = runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir, "--yes", "--json"}, cliDeps{
+		Stdout: &outDup,
+		Stderr: &errDup,
+		Env:    newTestEnv(t, nil),
+	})
+	if code == exitOK {
+		t.Fatalf("重复 apply 不带 --overwrite 应拒载: stdout=%s", outDup.String())
+	}
+	var errView cliErrorJSON
+	if err := jsonv2.Unmarshal(outDup.Bytes(), &errView); err != nil || errView.ErrorCode != "target_exists" {
+		t.Fatalf("期望 target_exists JSON 错误: err=%v view=%+v", err, errView)
+	}
+
+	// 4. 显式 --overwrite 成功覆盖。
+	var outOver, errOver bytes.Buffer
+	code = runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir, "--yes", "--overwrite", "--json"}, cliDeps{
+		Stdout: &outOver,
+		Stderr: &errOver,
+		Env:    newTestEnv(t, nil),
+	})
+	if code != exitOK {
+		t.Fatalf("显式 --overwrite 应成功: code=%d stdout=%s stderr=%s", code, outOver.String(), errOver.String())
+	}
+}
+
+func TestCLI_CanonicalEnglishErrorParity(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	enLoc, err := i18n.DefaultLocalizer()
+	if err != nil {
+		t.Fatalf("DefaultLocalizer: %v", err)
+	}
+	errs := []error{
+		i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownCommand, i18n.BoundStr("cmd", "bad")),
+		i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownFlag, i18n.BoundStr("flag", "--bad")),
+		i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMissingFlagValue, i18n.BoundStr("flag", "--lang")),
+		i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMissingInput, i18n.Str("cmd", "playbook")),
+		i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMutuallyExclusive, i18n.Str("flag_a", "--source"), i18n.Str("flag_b", "--config")),
+		i18n.EF(ports.ErrNotFound, i18n.KeyMigrateCLISourceNotFound, i18n.BoundStr("path", "/tmp/missing.yaml")),
+	}
+	for _, e := range errs {
+		if got := enLoc.RenderError(e); got != e.Error() {
+			t.Fatalf("enLoc.RenderError != err.Error(): got=%q want=%q", got, e.Error())
+		}
+	}
+}
+
+func newTestEnv(t *testing.T, vars map[string]string) ports.EnvPort {
+	t.Helper()
+	home := t.TempDir()
+	cloned := make(map[string]string, len(vars)+2)
+	maps.Copy(cloned, vars)
+	if _, ok := cloned["HOME"]; !ok {
+		cloned["HOME"] = home
+	}
+	if _, ok := cloned["USERPROFILE"]; !ok {
+		cloned["USERPROFILE"] = home
+	}
+	id, err := ports.NewLocalIdentityInfo(ports.LocalIdentityInfoSpec{
+		LocalHost: "test-host",
+		LocalUser: "tester",
+		LocalUID:  "1000",
+		HomeDir:   home,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalIdentityInfo: %v", err)
+	}
+	return &stubEnvPort{vars: cloned, id: id}
+}
+
+func mustParseLocalDir(t *testing.T, raw string) pathalg.LocalDir {
+	t.Helper()
+	d, err := pathalg.ParseLocalDir(raw)
+	if err != nil {
+		t.Fatalf("ParseLocalDir(%q): %v", raw, err)
+	}
+	return d
+}
+
+func mustParseLocalDest(t *testing.T, raw string) pathalg.LocalRootedDest {
+	t.Helper()
+	d, err := pathalg.ParseLocalRootedDest(raw)
+	if err != nil {
+		t.Fatalf("ParseLocalRootedDest(%q): %v", raw, err)
+	}
+	return d
+}

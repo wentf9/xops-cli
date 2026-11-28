@@ -1,0 +1,58 @@
+# Synthetic legacy unversioned Playbook fixture covering targets.hosts, settings,
+# retries/retry_delay/ignore_error, and non-template {{ .Var }} static expansion.
+name: deploy-web-legacy
+description: "Synthetic web deployment playbook for migration regression"
+
+targets:
+  hosts:
+    - web_host
+  tags:
+    - prod
+
+settings:
+  concurrency: 3
+  sudo: false
+  on_error: stop
+  timeout: 600s
+  execution:
+    interpreter: bash
+    launch_dialect: posix
+
+vars:
+  app_dir: "/opt/myapp"
+  app_version: "2.1.0"
+  config_src: "/srv/xops/configs/app.conf"
+
+steps:
+  - name: "ensure app directory"
+    ensure:
+      check: "test -d {{ .app_dir }}"
+      action: "mkdir -p {{ .app_dir }}"
+    sudo: true
+    retries: 2
+
+  - name: "stop previous service"
+    shell: "systemctl stop myapp-{{ .app_version }}"
+    sudo: true
+    ignore_error: true
+
+  - name: "copy static config"
+    copy:
+      src: "{{ .config_src }}"
+      dest: "{{ .app_dir }}/app.conf"
+      mode: "0644"
+
+  - name: "render app template"
+    template:
+      src: "/srv/xops/templates/env.tmpl"
+      dest: "{{ .app_dir }}/env"
+      mode: "0600"
+
+  - name: "run install script"
+    script: "/srv/xops/scripts/install.sh"
+    args:
+      - "--version"
+      - "{{ .app_version }}"
+    sudo: true
+    retries: 3
+    retry_delay: 5s

@@ -1,0 +1,29 @@
+# Synthetic legacy v1 Playbook fixture demonstrating blocked sudo on copy/template steps
+# and settings.on_error: abort_all.
+version: 1
+name: sudo-copy-blocked
+description: "Synthetic fixture exercising copy/template sudo blocking"
+
+targets:
+  nodes:
+    - web_prod
+
+settings:
+  concurrency: 2
+  sudo: true
+  on_error: abort_all
+  timeout: 300s
+
+steps:
+  - name: "inherited sudo copy"
+    copy:
+      src: "/srv/xops/nginx.conf"
+      dest: "/etc/nginx/nginx.conf"
+      mode: "0644"
+
+  - name: "explicit sudo template"
+    template:
+      src: "/srv/xops/site.tmpl"
+      dest: "/etc/nginx/site.conf"
+      mode: "0644"
+    sudo: true
