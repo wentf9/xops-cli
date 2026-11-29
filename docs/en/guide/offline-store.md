@@ -64,7 +64,7 @@ xops creds lock --store offline
 
 # 4. Run read-only diagnostics
 xops creds doctor
-xops doctor --scope inventory --check-vault --json
+xops doctor --check-vault --json
 ```
 
 > **Process-Scoped Unlock & MCP Read-Only Boundary**: The decrypted DEK exists only in process memory and is **never written unencrypted to disk**.

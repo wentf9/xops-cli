@@ -123,8 +123,7 @@ xops playbook run [flags] (<file> | --file <file> | --stdin)
   --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
 xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
-  # 共存探测旧版 xops_config.yaml（legacy_config_detected）并展示多库 store_statuses；
-  # core/v1.2.0 混合 offline_aead + os_keychain/external_helper 时请使用 --scope inventory --check-vault
+  # 共存探测旧版 xops_config.yaml（legacy_config_detected）并展示多库 store_statuses（默认 --scope all 覆盖全部已配置存储）
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]

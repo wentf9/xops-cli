@@ -161,7 +161,7 @@ On macOS, XOps v2 calls `SecKeychainSetUserInteractionAllowed(0)` so background 
 1. Open **Keychain Access** on macOS → locate the `xops:<store>` entries → open **Access Control** → add the new `xops` and `xops-migrate` binaries to the allowed applications list and save, then re-run `xops-migrate apply`;
 2. To avoid binary-signature ACL friction altogether (for example in CI or self-compiled setups), migrate credentials into a v2 `offline_aead` store (supporting headless `unlock: key_file`).
 
-## 7. Post-Migration Verification and Known Boundaries
+## 7. Post-Migration Verification
 
 After `xops-migrate apply` completes, verify your v2 setup:
 
@@ -169,7 +169,7 @@ After `xops-migrate apply` completes, verify your v2 setup:
 # 1. Switch environment variables from legacy XOPS_CONFIG_DIR* to XOPS_HOME if using a custom dir
 export XOPS_HOME=~/.xops
 
-# 2. Run read-only diagnostics and verify secrets (add --check-keys to verify private-key fingerprints)
+# 2. Run read-only diagnostics across all configured stores (default --scope all; add --check-keys to verify private-key fingerprints)
 xops doctor --check-vault
 xops doctor --check-vault --check-keys
 
@@ -178,8 +178,6 @@ xops hosts list
 xops hosts validate-dag
 xops hosts resolve <node_id>
 ```
-
-> **Known `core/v1.2.0` Multi-Store `VaultDoctor` Boundary**: When your migrated configuration combines **both `offline_aead` and an uncontrolled backend (`os_keychain` or `external_helper`, such as from `--rehome-legacy-stores <offline> --keep-helpers-as-v2`)**, run **`xops doctor --scope inventory --check-vault --check-keys`** to verify all stores cleanly with zero false positives. In frozen `core/v1.2.0`, `VaultDoctor` (`xops creds doctor`, `xops doctor --scope vault`, and the `vault` section of default `xops doctor --scope all`) collects known store names only from controlled (`offline_aead`) vault controllers and does not inject uncontrolled stores into `ExtraKnownStores`, so references to `os_keychain`/`external_helper` alongside an `offline_aead` store may emit a false-positive `unknown_secret_store` in the `vault` section. When all secrets live in `offline_aead` stores (or no `offline_aead` store is registered), `xops doctor --scope all --check-vault` passes cleanly across both sections.
 
 Once connections, playbooks, and credentials are verified in v2, archive and move legacy `xops_config.yaml`, `credentials/`, and `credentials.key` out of `~/.xops/` to clear the `legacy_config_detected` warning from `xops doctor`.
 

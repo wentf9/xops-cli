@@ -63,8 +63,8 @@ xops creds lock --store offline
 # Read-only health check across all inventory references (--skip-probe checks metadata only)
 xops creds doctor
 xops creds doctor --skip-probe --json
-# For mixed multi-store setups (offline_aead + os_keychain/external_helper), use:
-xops doctor --scope inventory --check-vault --json
+# Full inventory + vault read-only check across all configured stores (offline_aead, os_keychain, external_helper):
+xops doctor --check-vault --json
 
 # Find every inventory location referencing a secret (password, passphrase, privilege, TOTP, challenge)
 xops creds refs offline/web01-pass
@@ -75,8 +75,6 @@ xops creds delete offline/unused-item
 # Safe garbage collection for candidate refs (retains referenced entries; reports deleted/retained/missing)
 xops creds gc offline/cand-1 offline/cand-2 --json
 ```
-
-> **Known Multi-Store Doctor Boundary (`core/v1.2.0`)**: When an `offline_aead` store coexists with an uncontrolled backend (`os_keychain` or `external_helper`), `xops creds doctor` and `xops doctor --scope vault` (as well as the `vault` section of `xops doctor`) do not pass `ExtraKnownStores` in frozen `core/v1.2.0` and may report a false-positive `unknown_secret_store` for refs targeting the uncontrolled backend. For mixed multi-store setups, rely on **`xops doctor --scope inventory --check-vault`** (optionally with `--check-keys`), which validates every configured store accurately.
 
 ### Interactive Enrollment and Atomic Rotation (Zero Plaintext Flags)
 

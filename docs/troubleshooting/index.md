@@ -24,14 +24,13 @@
 
   ```bash
   xops creds status --json
-  xops doctor --scope inventory --check-vault --json
+  xops doctor --check-vault --json
   xops doctor --json
   ```
 
 - **离线凭据库（`offline_aead`）**：
   - `Uninitialized`：请执行 `xops creds init [--store <name>]` 初始化（**切勿在已有 `items/*.enc` 的目录删掉 `vault.meta.json` 重新初始化**）。
   - `Locked`：离线库解锁态仅保存在当前进程内存中；无人值守批处理或只读 MCP 服务可配置 `unlock: key_file`（配合 32B Owner-Only `vault.key`，须 `0600` / Windows Owner-Only DACL 且位于 MCP 沙箱外），或改用 `os_keychain`、`external_helper`、`ssh-agent`。
-- **已知多存储 `VaultDoctor` 边界（`core/v1.2.0`）**：若配置同时包含 `offline_aead` 与 `os_keychain`/`external_helper`，`xops creds doctor` 与 `xops doctor --scope vault` 可能对非受控后端引用误报 `unknown_secret_store`；请改用 **`xops doctor --scope inventory --check-vault`**（可选 `--check-keys`）获得全部存储后端的准确验收结果。
 - **Linux `os_keychain`**：需要用户 D-Bus 会话总线（`DBUS_SESSION_BUS_ADDRESS`）与运行中的 Secret Service（如 GNOME Keyring / KWallet）。在无桌面 SSH/容器环境中，请改用 `offline_aead` 或 `external_helper`。
 - **macOS `os_keychain`（`-25293` / `-25308`）**：升级后新二进制的代码签名（CDHash）发生变化时，macOS Keychain 访问控制列表（ACL）可能拒绝静默读取旧条目并报错 `-25293`（`errSecAuthFailed`）或 `-25308`（`errSecInteractionNotAllowed`）。请在桌面会话中于系统弹窗点击“始终允许”，或在“钥匙串访问”调整条目访问控制，或迁移至 `offline_aead`（详见 [从旧版升级至 v2](../guide/migration)）。
 

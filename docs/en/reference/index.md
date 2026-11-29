@@ -123,8 +123,7 @@ xops playbook run [flags] (<file> | --file <file> | --stdin)
   --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
 xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
-  # Probes legacy xops_config.yaml coexistence (legacy_config_detected) and reports per-store store_statuses;
-  # in core/v1.2.0 when mixing offline_aead with os_keychain/external_helper, run --scope inventory --check-vault
+  # Probes legacy xops_config.yaml coexistence (legacy_config_detected) and reports per-store store_statuses (default --scope all covers all configured stores)
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]

@@ -158,12 +158,9 @@ func runE2E3ComboApplyCase(t *testing.T, xopsBin string) {
 
 	assertComplexApplyReportAndConfig(t, srcDir, targetDir, applyOut.Bytes(), rehomedPassSecret, true, "")
 
-	// 注：core/v1.2.0 中 core/internal/usecase/credential/doctor.go:256 调用 InspectVaultAndSecrets 时
-	// 未注入 ExtraKnownStores（对比 core/internal/usecase/inventory/import_doctor.go:306 已注入 s.knownStores），
-	// 多库共存 external_helper 时 --scope vault 会误报 unknown_secret_store；此处坚守 Phase M3 零 core/** 变更红线，
-	// 组合模式以 --scope inventory --check-vault [--check-keys] 实机断言 0 error findings，
-	// 完整 --scope all（inventory + vault 双段 0 error findings）由下方全重入子例独立闭环验证。
-	assertComplexRealXopsDoctor(t, xopsBin, srcDir, targetDir, helperFile, "inventory")
+	// core/v1.2.1 起凭据服务已同步配置已知存储全集，混合多库（offline_aead + external_helper）下
+	// 直接执行全量 --scope all --check-vault [--check-keys]，断言 inventory 与 vault 双段均 0 error findings。
+	assertComplexRealXopsDoctor(t, xopsBin, srcDir, targetDir, helperFile, "all")
 }
 
 func runE2E3FullRehomeApplyCase(t *testing.T, xopsBin string) {
@@ -438,6 +435,9 @@ func execRealDoctorFromUnrelatedDir(t *testing.T, xopsBin, targetDir, helperFile
 
 func assertDoctorJSONZeroErrors(t *testing.T, scope string, raw []byte) {
 	t.Helper()
+	type doctorFindingView struct {
+		Severity string `json:"severity"`
+	}
 	var docView struct {
 		OK        bool `json:"ok"`
 		Healthy   bool `json:"healthy"`
@@ -446,7 +446,8 @@ func assertDoctorJSONZeroErrors(t *testing.T, scope string, raw []byte) {
 			ErrorCount int  `json:"error_count"`
 		} `json:"inventory"`
 		Vault struct {
-			Healthy bool `json:"healthy"`
+			Healthy  bool                `json:"healthy"`
+			Findings []doctorFindingView `json:"findings"`
 		} `json:"vault"`
 	}
 	if err := jsonv2.Unmarshal(raw, &docView); err != nil {
@@ -455,7 +456,9 @@ func assertDoctorJSONZeroErrors(t *testing.T, scope string, raw []byte) {
 	if !docView.OK || !docView.Healthy || !docView.Inventory.Healthy || docView.Inventory.ErrorCount != 0 {
 		t.Fatalf("真实 xops doctor(scope=%s) inventory 未达 0 error findings: %+v\nraw=%s", scope, docView, string(raw))
 	}
-	if scope == "all" && !docView.Vault.Healthy {
+	if scope == "all" && (!docView.Vault.Healthy || slices.ContainsFunc(docView.Vault.Findings, func(f doctorFindingView) bool {
+		return f.Severity == "error"
+	})) {
 		t.Fatalf("真实 xops doctor(scope=all) vault 未达 0 error findings: %+v\nraw=%s", docView, string(raw))
 	}
 }

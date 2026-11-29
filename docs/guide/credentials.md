@@ -63,8 +63,8 @@ xops creds lock --store offline
 # 只读健康诊断（校验资产图中全部引用；加 --skip-probe 仅检查元数据不逐条探活）
 xops creds doctor
 xops creds doctor --skip-probe --json
-# 混合多存储（offline_aead + os_keychain/external_helper）推荐运行全量资产+凭据验收：
-xops doctor --scope inventory --check-vault --json
+# 全量资产+凭据只读诊断（覆盖 offline_aead / os_keychain / external_helper 等全部已配置存储）：
+xops doctor --check-vault --json
 
 # 查询某条凭据在资产图中的全部引用位置（5 类位置：密码/私钥口令/提权密码/TOTP/质询规则）
 xops creds refs offline/web01-pass
@@ -75,8 +75,6 @@ xops creds delete offline/unused-item
 # 批量安全垃圾回收候选凭据（自动保留仍有引用的条目，报告 deleted / retained / missing）
 xops creds gc offline/cand-1 offline/cand-2 --json
 ```
-
-> **已知多存储诊断边界（`core/v1.2.0`）**：当 `offline_aead` 与非受控后端（`os_keychain` 或 `external_helper`）共存时，`xops creds doctor` 与 `xops doctor --scope vault`（及 `xops doctor` 中的 `vault` 分段）在当前冻结的 `core/v1.2.0` 中未注入非受控 `ExtraKnownStores`，可能对指向 `os_keychain`/`external_helper` 的引用误报 `unknown_secret_store`。此类多存储环境请以 **`xops doctor --scope inventory --check-vault`**（可附加 `--check-keys`）为准，该路径覆盖全部已配置存储后端。
 
 ### 交互式录入与原子轮换（零明文 CLI 标志）
 

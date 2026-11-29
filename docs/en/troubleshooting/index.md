@@ -24,14 +24,13 @@ This guide covers the most common operational errors in XOps v2 across configura
 
   ```bash
   xops creds status --json
-  xops doctor --scope inventory --check-vault --json
+  xops doctor --check-vault --json
   xops doctor --json
   ```
 
 - **Offline Vault (`offline_aead`)**:
   - `Uninitialized`: Run `xops creds init [--store <name>]` (**never delete `vault.meta.json` and re-init over existing `items/*.enc` files**).
   - `Locked`: Offline vault unlock lives only in process memory; for unattended batch runs or read-only MCP servers, configure `unlock: key_file` (with a 32-byte `0600` / Owner-Only DACL `vault.key` stored outside MCP sandboxes), or use `os_keychain`, `external_helper`, or `ssh-agent`.
-- **Known Multi-Store `VaultDoctor` Boundary (`core/v1.2.0`)**: When `offline_aead` coexists with `os_keychain` or `external_helper`, `xops creds doctor` and `xops doctor --scope vault` can emit a false-positive `unknown_secret_store` for refs targeting the uncontrolled backend. Use **`xops doctor --scope inventory --check-vault`** (plus optional `--check-keys`) to validate all configured stores accurately.
 - **Linux `os_keychain`**: Requires an active D-Bus user session (`DBUS_SESSION_BUS_ADDRESS`) and a running Secret Service daemon (GNOME Keyring / KWallet). In headless SSH/container environments, switch to `offline_aead` or `external_helper`.
 - **macOS `os_keychain` (`-25293` / `-25308`)**: After upgrading binaries, macOS Keychain code-signature (CDHash) ACLs may block silent reads of existing items with `OSStatus -25293` (`errSecAuthFailed`) or `-25308` (`errSecInteractionNotAllowed`). Authorize the new binary via "Always Allow" in an interactive desktop session, update item ACLs in Keychain Access, or migrate secrets to `offline_aead` (see [Migrating from v1 to v2](../guide/migration)).
 

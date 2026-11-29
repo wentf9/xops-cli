@@ -64,7 +64,7 @@ xops creds lock --store offline
 
 # 4. 运行只读健康诊断
 xops creds doctor
-xops doctor --scope inventory --check-vault --json
+xops doctor --check-vault --json
 ```
 
 > **重要说明（进程级解锁与 MCP 只读边界）**：离线凭据库的解锁态（解密后的 DEK）仅保存在当前进程内存中，**绝不将未加密 DEK 写盘**。

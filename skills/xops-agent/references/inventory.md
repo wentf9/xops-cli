@@ -13,13 +13,12 @@ xops hosts resolve web-01 --json           # resolves 4-layer OpenSSH policy + h
 xops hosts validate-dag --json             # Tarjan jump-DAG cycle check
 xops hosts check-secret-refs --store offline --json
 xops doctor --json                         # combined read-only inventory + vault health check
-xops doctor --scope inventory --check-vault --check-keys --json
+xops doctor --check-vault --check-keys --json
 ```
 
 All `hosts` queries support aliases `host` and `inventory`, plus `--lang <en|zh>` (before or after the subcommand, before `--`). Listing and resolving do not open remote SSH connections. Diagnostic fields in `xops doctor --json` (`inventory.findings[].message`, `vault.findings[].message`, `vault_note`), `xops creds doctor --json` (top-level `findings[].message`), and `xops config import --json` (`report.warnings[].message`) always remain canonical English regardless of `--lang` or `XOPS_LANG`.
 
 - **Legacy coexistence finding**: `xops doctor` probes for legacy `xops_config.yaml` via read-only filename `Lstat` and reports `legacy_config_detected` until the old file is archived or removed.
-- **Known multi-store `VaultDoctor` boundary (`core/v1.2.0`)**: When `offline_aead` coexists with `os_keychain` or `external_helper`, `xops creds doctor` and `xops doctor --scope vault` (and the `vault` section of `xops doctor`) can emit a false-positive `unknown_secret_store` for refs targeting uncontrolled stores. Always use **`xops doctor --scope inventory --check-vault [--check-keys] --json`** as the authoritative multi-store check.
 
 ## Declarative CAS CRUD (`xops hosts`)
 
@@ -86,7 +85,7 @@ Supported `vault.stores.<name>.kind` backends: `offline_aead` (XChaCha20-Poly130
 
 ```bash
 xops creds status [--store <name>] --json  # includes multi-store store_statuses & unlock_mode
-xops creds doctor --json                   # add --skip-probe; for mixed stores prefer 'xops doctor --scope inventory --check-vault --json'
+xops creds doctor --json                   # add --skip-probe to inspect metadata without probing secrets
 xops creds refs offline/web-pass --json
 xops creds delete offline/unused --json
 xops creds gc offline/cand1 offline/cand2 --json
@@ -123,8 +122,8 @@ xops-migrate playbook --config ~/.xops/xops_config.yaml ./legacy-deploy.yaml
 #    (--rehome-legacy-stores <store> and --keep-helpers-as-v2 are composable for pass+helper configs)
 xops-migrate apply --non-interactive --yes --json
 
-# 4. Post-migration verification (authoritative for mixed multi-store setups)
-xops doctor --scope inventory --check-vault --json
+# 4. Post-migration verification (default --scope all covers inventory + all configured vault stores)
+xops doctor --check-vault --json
 ```
 
 - **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`).

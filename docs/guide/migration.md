@@ -161,7 +161,7 @@ XOps v2 在 macOS 下默认设置 `SecKeychainSetUserInteractionAllowed(0)` 以�
 1. 打开 macOS **钥匙串访问（Keychain Access）** → 搜索对应 `xops:<store>` 条目 → 进入「访问控制（Access Control）」标签 → 将新版 `xops` 与 `xops-migrate` 二进制加入允许访问列表并保存，随后重新运行 `xops-migrate apply`；
 2. 若希望摆脱签名 ACL 束缚（例如 CI 或频繁自编译环境），可在旧配置中或迁移向导中选择将凭据迁入 v2 `offline_aead` 离线库（支持 `unlock: key_file` 无头解锁）。
 
-## 7. 迁移后验收与已知边界
+## 7. 迁移后验收
 
 完成 `xops-migrate apply` 后，建议按以下顺序验收：
 
@@ -169,7 +169,7 @@ XOps v2 在 macOS 下默认设置 `SecKeychainSetUserInteractionAllowed(0)` 以�
 # 1. 若使用了自定义状态目录，先切换至 XOPS_HOME（并清理旧 XOPS_CONFIG_DIR 等变量）
 export XOPS_HOME=~/.xops
 
-# 2. 运行只读健康诊断与凭据存在性核验（按需附加 --check-keys 校验私钥指纹）
+# 2. 运行只读健康诊断与凭据存在性核验（默认 --scope all 覆盖全部已配置存储，按需附加 --check-keys 校验私钥指纹）
 xops doctor --check-vault
 # 若已解锁或使用 key_file 离线库，还可校验本地私钥指纹：
 xops doctor --check-vault --check-keys
@@ -179,8 +179,6 @@ xops hosts list
 xops hosts validate-dag
 xops hosts resolve <node_id>
 ```
-
-> **已知 `core/v1.2.0` 多库 `VaultDoctor` 边界说明**：当迁移后的配置**同时包含 `offline_aead` 与非受控后端（如 `os_keychain` 或经 `--keep-helpers-as-v2` 保留的 `external_helper`）**时，请使用 **`xops doctor --scope inventory --check-vault --check-keys`** 作为验收命令（该路径聚合全部已配置存储，校验准确零误报）。在当前锁定的 `core/v1.2.0` 中，`VaultDoctor`（即 `xops creds doctor`、`xops doctor --scope vault` 以及默认 `xops doctor --scope all` 的 `vault` 分段）仅从受控离线库路由器收集已知存储名、未注入非受控存储白名单，因此在上述混合多库场景下 `vault` 分段可能对指向 `os_keychain`/`external_helper` 的引用误报 `unknown_secret_store`；若全部凭据均位于 `offline_aead` 库（或配置中不含 `offline_aead`），则默认 `xops doctor --scope all --check-vault` 双段均会直接健康通过。
 
 确认全部连接、Playbook 与凭据工作正常后，可将旧 `xops_config.yaml`、`credentials/` 与 `credentials.key` 归档备份至安全位置并移出 `~/.xops/`，此后 `xops doctor` 中的 `legacy_config_detected` 告警即会消除。
 
