@@ -259,6 +259,7 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest) (DoctorRepor
 		VaultControlRouter: s.vaultControlRouter,
 		AllRefs:            allRefs,
 		GraphKnownStores:   graphStores,
+		ExtraKnownStores:   s.knownStores,
 		ProbeSecrets:       !req.SkipSecretProbe,
 	})
 	rep.VaultStatus = checkRes.VaultStatus
@@ -382,6 +383,26 @@ func collectDistinctRefs(all []inventory.SecretReference) []secret.Ref {
 	}
 	slices.SortFunc(out, secret.Ref.Compare)
 	return slices.CompactFunc(out, secret.Ref.Equal)
+}
+
+// NormalizeKnownStores 校验并归一化凭据存储名称列表（去首尾空白、依 secret.Ref 存储段规则验真、按字典序排序去重），
+// 供 credential 与 inventory 服务构造阶段共享；空项或非法存储名严格失败关闭返回包装 baseErr 的结构化错误。
+func NormalizeKnownStores(raw []string, baseErr error) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "known_stores_entry"))
+		}
+		if _, err := secret.NewRef(t, "item"); err != nil {
+			return nil, domi18n.WrapS(baseErr, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "known_stores_entry"))
+		}
+		out = append(out, t)
+	}
+	return MergeSortedUniqueStrings(out, nil), nil
 }
 
 // MergeSortedUniqueStrings 合并两个字符串切片并按字典序排序去重（供 credential 与 inventory 共享权威存储表归一化）。

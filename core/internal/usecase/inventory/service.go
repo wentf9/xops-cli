@@ -111,7 +111,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
 		if svc.credSvc, err = credential.NewService(credential.ServiceConfig{
 			Gate: svc.gate, Vault: svc.vault, VaultControl: svc.vaultControl, VaultControlRouter: svc.vaultControlRouter, Store: svc.store,
-			Interaction: svc.interaction, Clock: svc.clock, Entropy: svc.entropy, PendingRefs: svc,
+			Interaction: svc.interaction, Clock: svc.clock, Entropy: svc.entropy, PendingRefs: svc, KnownStores: svc.knownStores,
 		}); err != nil {
 			return nil, domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyUCInvInitCredSvcFailed)
 		}
@@ -259,41 +259,9 @@ func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inve
 }
 
 func (s *Service) collectLiveVaultKnownStores(ctx context.Context) ([]string, error) {
-	var out []string
-	if s.vaultControl != nil {
-		st, err := s.vaultControl.Status(ctx)
-		if err != nil {
-			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
-		}
-		out = append(out, st.KnownStores()...)
-	}
-	if s.vaultControlRouter != nil {
-		routed, err := collectRoutedVaultKnownStores(ctx, s.vaultControlRouter)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, routed...)
-	}
-	return out, nil
-}
-
-func collectRoutedVaultKnownStores(ctx context.Context, router ports.VaultControlRouter) ([]string, error) {
-	stores := credential.MergeSortedUniqueStrings(router.ControlledStores(), nil)
-	var out []string
-	for _, storeName := range stores {
-		out = append(out, storeName)
-		ctrl, err := router.ControlFor(storeName)
-		if err != nil {
-			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
-		}
-		if ctrl == nil {
-			return nil, domi18n.Wrap(credential.ErrVaultControlUnavailable, domi18n.KeyUCInvQueryStoresFailed)
-		}
-		st, err := ctrl.Status(ctx)
-		if err != nil {
-			return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
-		}
-		out = append(out, st.KnownStores()...)
+	out, err := credential.CollectLiveVaultKnownStores(ctx, s.vaultControl, s.vaultControlRouter)
+	if err != nil {
+		return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
 	}
 	return out, nil
 }
@@ -425,13 +393,5 @@ func buildImporterRegistry(raw []ports.FormatImporter) (map[string]ports.FormatI
 	return reg, nil
 }
 func normalizeKnownStores(raw []string) ([]string, error) {
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		t := strings.TrimSpace(s)
-		if t == "" {
-			return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "known_stores_entry"))
-		}
-		out = append(out, t)
-	}
-	return credential.MergeSortedUniqueStrings(out, nil), nil
+	return credential.NormalizeKnownStores(raw, ErrInvalidConfig)
 }

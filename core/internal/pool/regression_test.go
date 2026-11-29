@@ -324,3 +324,30 @@ func TestReleaseHandleConcurrentWithPoolCloseLinearizedNoSyncSelfWait(t *testing
 		requireNoErr(t, p.WaitPendingTeardowns(context.Background()), "WaitPendingTeardowns")
 	}
 }
+
+// TestRetireAndGateHaltedActiveConnsLinearizedWithTeardown 回归验证三步全序双向 happens-before：
+//  1. retireSubtree / GateHalted 在启动拆断协程前已先增 tdPending 再更新 ActiveConns，
+//     因此观测到 conn.Close() 或 WaitPendingTeardowns 返回时 Stats().ActiveConns 必已归零；
+//  2. 反向观测到 ActiveConns==0 后立即调用 WaitPendingTeardowns 绝无提前返回窗口，返回后 conn 必已关闭。
+func TestRetireAndGateHaltedActiveConnsLinearizedWithTeardown(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	for i := range 25 {
+		p, dialer, _ := newTestPool(t, PoolConfig{})
+		pl := mustPlan(t, mustHop(t, 0, "lin-td", "198.51.100.162", 22, 0, 0))
+		dig, _ := pl.HopDigestAt(0)
+		requireNoErr(t, p.WithLease(ctx, pl, func(context.Context, *Lease) error { return nil }), "WithLease")
+		conn := dialer.lastConn()
+
+		if i%2 == 0 {
+			requireNoErr(t, p.RetireHop(dig), "RetireHop")
+		} else {
+			p.GateHalted(ErrGateHalted)
+		}
+		waitConnClosedCh(t, conn, "conn closed after retire/halt")
+		requireTrue(t, p.Stats().ActiveConns == 0, "观测到 conn.Close() 后 Stats().ActiveConns 必须已为 0")
+		requireNoErr(t, p.WaitPendingTeardowns(ctx), "WaitPendingTeardowns")
+		requireTrue(t, p.Stats().ActiveConns == 0 && !conn.IsAlive(), "WaitPendingTeardowns 返回后计数归零且连接已关闭")
+		requireNoErr(t, p.Close(), "Pool.Close")
+	}
+}

@@ -39,6 +39,9 @@ type ServiceConfig struct {
 	Entropy ports.Entropy
 	// PendingRefs 可选注入运行期活跃 Pending 暂存凭据引用源（与 SecretLocPending 联动防 GC 误删）。
 	PendingRefs PendingSecretRefProvider
+	// KnownStores 可选注入全局已注册凭据存储名白名单（含 offline_aead、os_keychain 与 external_helper 等全部已配置存储），
+	// 供 Doctor 与轮换写路径聚合权威存储基线，防止多库共存场景下非可控仓被误报为 unknown_secret_store。
+	KnownStores []string
 }
 
 // Service 是 XOps v2 凭据库生命周期、作用域借用与 VaultSagaFSM 编排用例服务；
@@ -57,10 +60,11 @@ type Service struct {
 	clock                     ports.Clock
 	entropy                   ports.Entropy
 	pendingRefs               PendingSecretRefProvider
+	knownStores               []string
 	valid                     bool
 }
 
-// NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）并构造凭据用例服务 Service。
+// NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）与 KnownStores 并构造凭据用例服务 Service。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	switch {
 	case cfg.Gate == nil:
@@ -71,6 +75,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Clock"))
 	case cfg.Entropy == nil:
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Entropy"))
+	}
+	knownStores, err := NormalizeKnownStores(cfg.KnownStores, ErrInvalidConfig)
+	if err != nil {
+		return nil, err
 	}
 	return &Service{
 		gate:                      cfg.Gate,
@@ -83,6 +91,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		clock:                     cfg.Clock,
 		entropy:                   cfg.Entropy,
 		pendingRefs:               cfg.PendingRefs,
+		knownStores:               knownStores,
 		valid:                     true,
 	}, nil
 }

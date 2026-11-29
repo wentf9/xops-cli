@@ -284,3 +284,19 @@ func assertEmptyAuthoritativeStoreBehavior(t *testing.T, svc *ucinv.Service) {
 		t.Fatalf("空权威源下写入带 missing/pw 的身份期望 ErrUnknownSecretStore，实际=%v", err)
 	}
 }
+
+// TestInventory_NewServiceValidatesKnownStoresFailClosed 验证 inventory.NewService 与 credential.NewService
+// 共享同一套 KnownStores 存储名校验规则：空串、纯空白及非法段名均 fail-closed 返回 ErrInvalidConfig。
+func TestInventory_NewServiceValidatesKnownStoresFailClosed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	h := newInvHarness(t, nil)
+	for _, bad := range [][]string{{""}, {"   "}, {"bad/store"}, {"bad store"}, {"CON"}} {
+		_, err := ucinv.NewService(ucinv.ServiceConfig{
+			Env: mustLocalEnv(t, nil), Store: h.store, Gate: h.gate, Vault: h.vault,
+			Clock: h.clock, Entropy: h.rng.Fork(), KnownStores: bad,
+		})
+		if !errors.Is(err, ucinv.ErrInvalidConfig) {
+			t.Fatalf("KnownStores=%v 期望 ErrInvalidConfig，实际=%v", bad, err)
+		}
+	}
+}

@@ -244,6 +244,11 @@ func reportUnknownAuditOutcome(auth gate.Authorized[security.CapMutate], code, d
 // ReplaceSecretRefInGraph 以纯函数方式将资产图全部 5 位置中等于 oldRef 的凭据引用替换为 newRef，
 // 保留私钥指纹绑定、AuthComposite 嵌套结构与全图不变量，返回新图与替换计数。
 func ReplaceSecretRefInGraph(g inventory.Graph, oldRef, newRef secret.Ref) (inventory.Graph, int, error) {
+	knownStores := g.KnownStores()
+	return replaceSecretRefInGraphWithStores(g, oldRef, newRef, knownStores, len(knownStores) > 0)
+}
+
+func replaceSecretRefInGraphWithStores(g inventory.Graph, oldRef, newRef secret.Ref, knownStores []string, authoritative bool) (inventory.Graph, int, error) {
 	if !g.IsValid() || !oldRef.IsValid() || !newRef.IsValid() || oldRef.Equal(newRef) {
 		return zeroVal[inventory.Graph](), 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "graph/oldRef/newRef"))
 	}
@@ -255,8 +260,7 @@ func ReplaceSecretRefInGraph(g inventory.Graph, oldRef, newRef secret.Ref) (inve
 	if err != nil {
 		return zeroVal[inventory.Graph](), 0, err
 	}
-	knownStores := g.KnownStores()
-	if len(knownStores) > 0 && !slices.Contains(knownStores, newRef.Store()) {
+	if authoritative && !slices.Contains(knownStores, newRef.Store()) {
 		return zeroVal[inventory.Graph](), 0, domi18n.EF(inventory.ErrUnknownSecretStore, domi18n.KeyUCCredStoreUnknown, domi18n.BoundStr("store", newRef.Store()))
 	}
 	nextGraph, err := inventory.NewGraph(inventory.GraphSpec{
@@ -268,6 +272,11 @@ func ReplaceSecretRefInGraph(g inventory.Graph, oldRef, newRef secret.Ref) (inve
 	})
 	if err != nil {
 		return zeroVal[inventory.Graph](), 0, err
+	}
+	if authoritative && len(knownStores) == 0 {
+		if err := nextGraph.ValidateSecretStores(nil); err != nil {
+			return zeroVal[inventory.Graph](), 0, err
+		}
 	}
 	return nextGraph, identCount + nodeCount, nil
 }

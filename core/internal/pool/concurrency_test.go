@@ -341,35 +341,51 @@ func TestSingleFlightCoalescingAndWaiterCancel(t *testing.T) {
 	canceledCtx, cancelFirst := context.WithCancel(ctx)
 
 	var succeeded atomic.Int32
+	canceledDone := make(chan struct{})
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
-		if gErr := n.Go(func(context.Context) error {
-			wErr := p.WithLease(canceledCtx, pl, func(context.Context, *Lease) error { return nil })
-			if !errors.Is(wErr, context.Canceled) {
-				return errors.New("被取消等待者须返回 context.Canceled")
-			}
-			return nil
-		}); gErr != nil {
+		// 先启动 1 个不被取消的等待者并等待单飞拨号开始，保证后续取消其他等待者时单飞仍至少保留 1 名活跃等待者。
+		if gErr := spawnLeaseSuccessWorker(n, p, pl, &succeeded); gErr != nil {
 			return gErr
 		}
-		for range 7 {
-			if gErr := n.Go(func(c context.Context) error {
-				return p.WithLease(c, pl, func(context.Context, *Lease) error {
-					succeeded.Add(1)
-					return nil
-				})
-			}); gErr != nil {
+		<-dialStarted
+		if gErr := spawnCanceledWaiter(n, canceledCtx, p, pl, canceledDone); gErr != nil {
+			return gErr
+		}
+		for range 6 {
+			if gErr := spawnLeaseSuccessWorker(n, p, pl, &succeeded); gErr != nil {
 				return gErr
 			}
 		}
-		<-dialStarted
-		// 等其余等待者汇入单飞后再取消第 1 个等待者，确保不会误杀仍在等待的其余 7 个调用方。
+		// 取消单个等待者并等待其退出且控制通道处理完毕后再放行拨号，确保不会误杀其余 7 个调用方。
 		cancelFirst()
+		<-canceledDone
+		_ = p.EvictIdle()
 		close(releaseDial)
 		return nil
 	})
 	requireNoErr(t, err, "单飞合并与部分取消测试")
 	requireTrue(t, dialer.dialCount.Load() == 1 && succeeded.Load() == 7, "8 并发请求应仅触发 1 次拨号且其余 7 者全部成功")
 	requireTrue(t, p.Stats().ActiveLeases == 0, "全部归还后 ActiveLeases 必须归零")
+}
+
+func spawnLeaseSuccessWorker(n *conc.Nursery, p *Pool, pl plan.SealedConnectionPlan, succeeded *atomic.Int32) error {
+	return n.Go(func(c context.Context) error {
+		return p.WithLease(c, pl, func(context.Context, *Lease) error {
+			succeeded.Add(1)
+			return nil
+		})
+	})
+}
+
+func spawnCanceledWaiter(n *conc.Nursery, canceledCtx context.Context, p *Pool, pl plan.SealedConnectionPlan, done chan struct{}) error {
+	return n.Go(func(context.Context) error {
+		defer close(done)
+		wErr := p.WithLease(canceledCtx, pl, func(context.Context, *Lease) error { return nil })
+		if !errors.Is(wErr, context.Canceled) {
+			return errors.New("被取消等待者须返回 context.Canceled")
+		}
+		return nil
+	})
 }
 
 func TestWithMultiLeaseOppositeOrderDeadlockFree(t *testing.T) {

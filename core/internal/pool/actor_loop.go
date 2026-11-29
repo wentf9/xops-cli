@@ -47,11 +47,8 @@ func (p *Pool) cleanupAfterActorExit() {
 		}
 		clear(p.active)
 		clear(p.byPlan)
-		if len(batch) > 0 {
-			sortLeavesFirst(batch)
-			p.scheduleTeardownBatch(batch)
-		}
-		p.activeConns.Store(0)
+		sortLeavesFirst(batch)
+		p.commitActiveConnsAndTeardown(batch, 0)
 	})
 }
 func (p *Pool) handleAcquireReq(req acquireMsg) {

@@ -86,8 +86,8 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 	if in.Vault != nil {
 		if out.Credential, err = uccred.NewService(uccred.ServiceConfig{
 			Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl, VaultControlRouter: in.VaultControlRouter,
-			RequireExplicitVaultStore: in.RequireExplicitVaultStore,
-			Store:                     in.InventoryStore, Interaction: in.Interaction, Clock: in.Clock, Entropy: in.Entropy, PendingRefs: bridge,
+			RequireExplicitVaultStore: in.RequireExplicitVaultStore, KnownStores: in.KnownStores,
+			Store: in.InventoryStore, Interaction: in.Interaction, Clock: in.Clock, Entropy: in.Entropy, PendingRefs: bridge,
 		}); err != nil {
 			return AssembledServices{}, engineutil.WrapInitErr("credential service", err)
 		}

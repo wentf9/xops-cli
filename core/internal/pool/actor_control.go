@@ -285,10 +285,7 @@ func (p *Pool) onAbortRoot(root *hopInstance, doneCh chan struct{}) {
 			toClose = append(toClose, inst)
 		}
 	}
-	if len(toClose) > 0 {
-		p.scheduleTeardownBatch(toClose)
-	}
-	p.activeConns.Store(int64(len(p.active)))
+	p.commitActiveConnsAndTeardown(toClose, int64(len(p.active)))
 }
 func (p *Pool) onGateHalted(cause error, doneCh chan struct{}) {
 	defer closeSignal(doneCh)
@@ -313,21 +310,13 @@ func (p *Pool) onGateHalted(cause error, doneCh chan struct{}) {
 	clear(p.active)
 	clear(p.byPlan)
 	p.emitPoolEvent(poolEventInput{action: events.PoolActionGateHalted, detail: cause.Error()})
-	if len(batch) > 0 {
-		sortLeavesFirst(batch)
-		p.scheduleTeardownBatch(batch)
-	}
-	// 严格在 scheduleTeardownBatch 增加 tdPending 之后再对外归零 activeConns，
-	// 保证观测到 ActiveConns==0 的调用方调用 WaitPendingTeardowns 绝无提前返回窗口。
-	p.activeConns.Store(0)
+	sortLeavesFirst(batch)
+	p.commitActiveConnsAndTeardown(batch, 0)
 }
 func (p *Pool) retireSubtree(root *hopInstance, cause error, action events.PoolEventAction, detail string) {
 	batch := p.collectAndDetachSubtree(root, cause, action, detail)
-	if len(batch) > 0 {
-		sortLeavesFirst(batch)
-		p.scheduleTeardownBatch(batch)
-	}
-	p.activeConns.Store(int64(len(p.active)))
+	sortLeavesFirst(batch)
+	p.commitActiveConnsAndTeardown(batch, int64(len(p.active)))
 }
 func (p *Pool) collectAndDetachSubtree(root *hopInstance, cause error, action events.PoolEventAction, detail string) []*hopInstance {
 	if root == nil {

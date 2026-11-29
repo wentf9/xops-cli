@@ -14,6 +14,60 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+// CollectLiveVaultKnownStores 查询并聚合单库 VaultControl 与多库 VaultControlRouter 当前声明的全部存储名；
+// 任一控制器 ControlFor/Status 失败或返回 nil 均严格失败关闭返错，供 credential 与 inventory 写路径共享。
+func CollectLiveVaultKnownStores(ctx context.Context, ctrl ports.VaultControlPort, router ports.VaultControlRouter) ([]string, error) {
+	var out []string
+	if ctrl != nil {
+		st, err := ctrl.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st.KnownStores()...)
+	}
+	if router != nil {
+		routed, err := collectRoutedLiveVaultKnownStores(ctx, router)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, routed...)
+	}
+	return out, nil
+}
+
+func collectRoutedLiveVaultKnownStores(ctx context.Context, router ports.VaultControlRouter) ([]string, error) {
+	var out []string
+	for _, storeName := range MergeSortedUniqueStrings(router.ControlledStores(), nil) {
+		out = append(out, storeName)
+		c, err := router.ControlFor(storeName)
+		if err != nil {
+			return nil, err
+		}
+		if c == nil {
+			return nil, ErrVaultControlUnavailable
+		}
+		st, err := c.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st.KnownStores()...)
+	}
+	return out, nil
+}
+
+// resolveAuthoritativeKnownStores 解析服务级权威存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）；
+// 仅当三源均未配置时才回退至资产图历史 KnownStores，与 inventory 写路径保持一致。
+func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, baseKnown []string) ([]string, bool, error) {
+	if len(s.knownStores) == 0 && s.vaultControl == nil && s.vaultControlRouter == nil {
+		return baseKnown, len(baseKnown) > 0, nil
+	}
+	live, err := CollectLiveVaultKnownStores(ctx, s.vaultControl, s.vaultControlRouter)
+	if err != nil {
+		return nil, true, err
+	}
+	return MergeSortedUniqueStrings(s.knownStores, live), true, nil
+}
+
 // ControlledStores 返回已注入 VaultControlRouter 注册的受管凭据存储名列表（有序去重防御性副本）；
 // 未初始化或未配置路由器时返回 nil。
 func (s *Service) ControlledStores() []string {

@@ -217,7 +217,7 @@ func (s *Service) RotateSecret(
 	//xops:borrowed
 	newSecret *secret.SecretBox,
 ) (SagaResult, error) {
-	sagaReq, err := buildRotateSagaRequest(req)
+	sagaReq, err := s.buildRotateSagaRequest(req)
 	if err != nil {
 		if req.OperationStream != nil {
 			req.OperationStream.Close()
@@ -229,7 +229,7 @@ func (s *Service) RotateSecret(
 
 // RotateSecretInteractive 通过 InteractionPort.PromptSecret 采集新机密并执行全图 5 位置轮换。
 func (s *Service) RotateSecretInteractive(ctx context.Context, req InteractiveRotateSecretRequest) (SagaResult, error) {
-	sagaReq, err := buildRotateSagaRequest(req.Rotate)
+	sagaReq, err := s.buildRotateSagaRequest(req.Rotate)
 	if err != nil {
 		if req.Rotate.OperationStream != nil {
 			req.Rotate.OperationStream.Close()
@@ -242,7 +242,7 @@ func (s *Service) RotateSecretInteractive(ctx context.Context, req InteractiveRo
 	})
 }
 
-func buildRotateSagaRequest(req RotateSecretRequest) (VaultSagaRequest, error) {
+func (s *Service) buildRotateSagaRequest(req RotateSecretRequest) (VaultSagaRequest, error) {
 	if !req.OldRef.IsValid() {
 		return VaultSagaRequest{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "OldRef"))
 	}
@@ -258,8 +258,12 @@ func buildRotateSagaRequest(req RotateSecretRequest) (VaultSagaRequest, error) {
 		ExpectedRevision:   req.ExpectedRevision,
 		ExpectedCASVersion: req.ExpectedCASVersion,
 		VerifyNewRef:       req.VerifyNewRef,
-		MutateGraph: func(_ context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
-			nextGraph, replaced, err := ReplaceSecretRefInGraph(snap.Graph(), req.OldRef, newRef)
+		MutateGraph: func(mCtx context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
+			knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(mCtx, snap.Graph().KnownStores())
+			if err != nil {
+				return zeroVal[inventory.Graph](), err
+			}
+			nextGraph, replaced, err := replaceSecretRefInGraphWithStores(snap.Graph(), req.OldRef, newRef, knownStores, authoritative)
 			if err != nil {
 				return zeroVal[inventory.Graph](), err
 			}

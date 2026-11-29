@@ -75,14 +75,16 @@ func (p *Pool) runKeepalive(ctx context.Context, inst *hopInstance, interval tim
 }
 
 // sendBoundedKeepalive 使用注入的 ports.Clock 在 conc.RunScoped 看门狗内为单次 SendKeepalive 施加有界超时，
-// 防止黑洞 TCP 连接阻塞保活协程长达 OS 重传周期，并保证在虚拟 SimClock 下 100% 确定性触发超时计数。
+// 防止黑洞 TCP 连接阻塞保活协程长达 OS 重传周期，并在进入 SendKeepalive 前同步注册看门狗定时器，
+// 保证在虚拟 SimClock 下 100% 确定性触发超时计数且零并发注册竞态。
 func (p *Pool) sendBoundedKeepalive(ctx context.Context, inst *hopInstance, timeout time.Duration) error {
 	probeCtx, cancelProbe := context.WithCancelCause(ctx)
 	defer cancelProbe(nil)
 	var probeErr error
 	runErr := conc.RunScoped(probeCtx, func(_ context.Context, n *conc.Nursery) error {
+		// 先于 SendKeepalive 同步注册看门狗定时器，消除并发 SimClock.Advance 与探活启动之间的竞态窗口。
+		ptm := p.clock.NewTimer(timeout)
 		if gErr := n.Go(func(wCtx context.Context) error {
-			ptm := p.clock.NewTimer(timeout)
 			defer ptm.Stop()
 			select {
 			case <-wCtx.Done():
@@ -92,18 +94,19 @@ func (p *Pool) sendBoundedKeepalive(ctx context.Context, inst *hopInstance, time
 				return nil
 			}
 		}); gErr != nil {
+			ptm.Stop()
 			return gErr
 		}
 		probeErr = inst.conn.SendKeepalive(probeCtx)
+		if probeErr == nil {
+			probeErr = probeCtx.Err()
+		}
 		return nil
 	})
 	if probeErr != nil {
 		return probeErr
 	}
-	if runErr != nil {
-		return runErr
-	}
-	return probeCtx.Err()
+	return runErr
 }
 
 // runIdleSweeper 在配置了 IdleTTL > 0 时基于注入的 ports.Clock 定期触发空闲叶子连接清理。
@@ -141,12 +144,30 @@ func (p *Pool) decTeardownPending() {
 	p.tdMu.Unlock()
 }
 
-// scheduleTeardownBatch 在独立的 teardownNursery 中按叶子优先顺序异步执行 90ms 有界拆断（INV-C3）。
-func (p *Pool) scheduleTeardownBatch(batch []*hopInstance) {
+// commitActiveConnsAndTeardown 按三步严格全序完成活跃连接计数发布与有界拆断派发（INV-C3）：
+//  1. 对非空拆断批次先执行 incTeardownPending 预占待拆断计数；
+//  2. 再通过 activeConns.Store 对外发布最新活跃连接数；
+//  3. 最后调用 scheduleTeardownBatchReserved 启动异步拆断协程。
+//
+// 由此在双方向建立严格的 happens-before：
+//   - 观测到 ActiveConns 下降的调用方随后调用 WaitPendingTeardowns 时，tdPending 必已 >= 1，绝无提前返回窗口；
+//   - 观测到 conn.Close() 或 WaitPendingTeardowns 返回的调用方再读 Stats().ActiveConns 时，必已观测到最新计数，消除竞态。
+func (p *Pool) commitActiveConnsAndTeardown(batch []*hopInstance, activeCount int64) {
 	if len(batch) == 0 {
+		p.activeConns.Store(activeCount)
 		return
 	}
 	p.incTeardownPending()
+	p.activeConns.Store(activeCount)
+	p.scheduleTeardownBatchReserved(batch)
+}
+
+// scheduleTeardownBatchReserved 对已预占 tdPending 的拆断批次在独立 teardownNursery 中异步执行 90ms 有界拆断（INV-C3）；
+// 若 teardownNursery 已关闭则归还预占计数并同步直接关闭各连接。
+func (p *Pool) scheduleTeardownBatchReserved(batch []*hopInstance) {
+	if len(batch) == 0 {
+		return
+	}
 	if err := p.teardownNursery.Go(func(_ context.Context) error {
 		defer p.decTeardownPending()
 		p.executeTeardownBatch(batch)
