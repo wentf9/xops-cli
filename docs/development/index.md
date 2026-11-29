@@ -41,6 +41,9 @@ npm run docs:check
 - [XOps v2 全新架构分阶段实施计划（Implementation Plan）](./v2-implementation-plan.md)
 - [XOps v2 能力回补与旧版配置迁移设计规范（ADR-018）](./v2-migration-design.md)
 - [XOps v2 能力回补与旧版配置迁移分阶段实施计划](./v2-migration-implementation-plan.md)
+- [XOps v2 与旧版基线全量功能差异分析](./v2-feature-diff.md)
+- [XOps v2 SSH 与 OpenSSH 兼容性全量补齐设计规范（ADR-019）](./v2-openssh-compat-design.md)
+- [XOps v2 SSH 与 OpenSSH 兼容性补齐分阶段实施计划](./v2-openssh-compat-implementation-plan.md)
 - [XOps v2 本地多平台测试与私有 CI 搭建指南](./v2-local-multiplatform-ci.md)
 - [文档维护指南](./docs.md)
 
