@@ -58,6 +58,7 @@ type Pool struct {
 	// 以下原子计数器供无锁 Stats() 与租约/事件序列使用。
 	activeConns, dialingConns, activeLeases                      atomic.Int64
 	totalDials, dialErrors, cacheHits, parentCASRejects          atomic.Uint64
+	coalescedWaiters                                             atomic.Uint64
 	teardownCompleted, teardownEscalated, nextLeaseSeq, eventSeq atomic.Uint64
 	tdMu                                                         sync.Mutex
 	tdPending                                                    int64

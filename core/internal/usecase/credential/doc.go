@@ -149,15 +149,3 @@ func pickIf[T any](ok bool, yes, no T) T {
 	}
 	return no
 }
-
-func sanitizeASCIICode(raw, fallback string) string {
-	if raw == "" || len(raw) > 64 {
-		return fallback
-	}
-	for i := range len(raw) {
-		if raw[i] < 0x21 || raw[i] > 0x7E {
-			return fallback
-		}
-	}
-	return raw
-}

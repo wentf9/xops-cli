@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -17,6 +16,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -35,10 +35,10 @@ func (s *Service) executeSagaAuthorized(
 	//xops:borrowed
 	newSecret *secret.SecretBox,
 ) (result SagaResult, gateErr error) {
-	action := sanitizeASCIICode(req.Action, "vault_saga")
+	action := credutil.SanitizeASCIICode(req.Action, "vault_saga")
 	targetLabel := pickIf(req.NewRef.IsValid(), req.NewRef.String(), req.TargetStore)
 	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, action+" "+targetLabel)
-	params := buildSagaGateParams(req)
+	params := credutil.BuildSagaGateParams(req.NewRef, req.TargetStore, req.OldRef)
 	gateReq, err := buildMutateGateRequest(action, req.NodeID, params, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return SagaResult{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
@@ -69,19 +69,6 @@ func (s *Service) executeSagaAuthorized(
 	})
 	returnedNormally = true
 	return result, gateErr
-}
-
-func buildSagaGateParams(req VaultSagaRequest) map[string]string {
-	params := make(map[string]string, 2)
-	if req.NewRef.IsValid() {
-		params["new_ref"] = req.NewRef.String()
-	} else {
-		params["target_store"] = req.TargetStore
-	}
-	if old, ok := req.OldRef.Get(); ok {
-		params["old_ref"] = old.String()
-	}
-	return params
 }
 
 func isUncertainSagaOutcome(res SagaResult, runErr error) bool {
@@ -140,7 +127,7 @@ func resolveSagaOldRefs(ctx context.Context, req VaultSagaRequest) (algebraic.Op
 	if p, ok := primary.Get(); ok && !p.IsValid() {
 		return algebraic.None[secret.Ref](), nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "primary_ref"))
 	}
-	uniqExtra, err := canonicalizeSecretRefs(extra)
+	uniqExtra, err := credutil.CanonicalizeSecretRefs(extra, ErrInvalidRequest)
 	if err != nil {
 		return algebraic.None[secret.Ref](), nil, err
 	}
@@ -232,11 +219,11 @@ func (rs *sagaRunState) finalize(newRef secret.Ref, oldRef algebraic.Option[secr
 	case *fsm.VaultSagaCompleted:
 		return res, nil
 	case *fsm.VaultSagaRolledBack:
-		return res, wrapSagaTerminalError(ErrSagaRolledBack, st.Reason(), rs.causeErr)
+		return res, credutil.WrapSagaTerminalError(ErrSagaRolledBack, st.Reason(), rs.causeErr)
 	case *fsm.VaultSagaUncertainDurability:
-		return res, wrapSagaTerminalError(ErrUncertainDurability, st.Reason(), rs.causeErr)
+		return res, credutil.WrapSagaTerminalError(ErrUncertainDurability, st.Reason(), rs.causeErr)
 	case *fsm.VaultSagaFailedUncertain:
-		return res, wrapSagaTerminalError(ErrSagaUncertain, st.Reason(), rs.causeErr)
+		return res, credutil.WrapSagaTerminalError(ErrSagaUncertain, st.Reason(), rs.causeErr)
 	case *fsm.VaultSagaInit, *fsm.VaultSagaWritingNew, *fsm.VaultSagaVerifyingReadback,
 		*fsm.VaultSagaCommittingConfig, *fsm.VaultSagaCheckingOldRefs,
 		*fsm.VaultSagaDeletingOld, *fsm.VaultSagaCompensating:
@@ -244,19 +231,6 @@ func (rs *sagaRunState) finalize(newRef secret.Ref, oldRef algebraic.Option[secr
 	default:
 		return SagaResult{}, domi18n.WrapSentinel(ErrSagaUncertain, domi18n.E(domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "VaultSagaState"), domi18n.BoundStr("value", fmt.Sprintf("%T", rs.cur))))
 	}
-}
-
-func wrapSagaTerminalError(sentinel error, reason string, cause error) error {
-	if cause != nil {
-		if reason != "" && !strings.Contains(cause.Error(), reason) {
-			return domi18n.WrapSentinelDetail(sentinel, cause, reason)
-		}
-		return domi18n.WrapSentinel(sentinel, cause)
-	}
-	if reason != "" {
-		return domi18n.WrapSentinelDetail(sentinel, nil, reason)
-	}
-	return sentinel
 }
 
 func (s *Service) execSagaEffect(
@@ -305,7 +279,7 @@ func (s *Service) runEffectWriteNew(
 		return fsm.VaultInputWriteNewResult(fsm.SideEffectSucceeded, "")
 	}
 	rs.causeErr = err
-	return fsm.VaultInputWriteNewResult(classifyVaultWriteError(err), err.Error())
+	return fsm.VaultInputWriteNewResult(credutil.ClassifyVaultWriteError(err), err.Error())
 }
 
 func (s *Service) runEffectVerifyReadback(
@@ -323,7 +297,7 @@ func (s *Service) runEffectVerifyReadback(
 	})
 	if err != nil {
 		rs.causeErr = err
-		return fsm.VaultInputReadbackResult(classifyReadbackError(err), false, err.Error())
+		return fsm.VaultInputReadbackResult(credutil.ClassifyReadbackError(err), false, err.Error())
 	}
 	if !matched {
 		rs.causeErr = ports.ErrSecretVerifyFailed
@@ -332,7 +306,7 @@ func (s *Service) runEffectVerifyReadback(
 	if verifyNewRef != nil {
 		if vErr := verifyNewRef(ctx, ref); vErr != nil {
 			rs.causeErr = vErr
-			return fsm.VaultInputReadbackResult(classifyVerifyHookError(vErr), false, vErr.Error())
+			return fsm.VaultInputReadbackResult(credutil.ClassifyVerifyHookError(vErr), false, vErr.Error())
 		}
 	}
 	return fsm.VaultInputReadbackResult(fsm.SideEffectSucceeded, true, "")
@@ -366,7 +340,7 @@ func CommitGraphCAS(
 	if commitErr == nil {
 		return fsm.DurabilityOutcomeUnknown, newRev, zeroVal[ports.DurabilityOutcome](), "store returned invalid DurabilityOutcome", nil
 	}
-	return classifyCommitCASError(commitErr), newRev, zeroVal[ports.DurabilityOutcome](), commitErr.Error(), commitErr
+	return credutil.ClassifyCommitCASError(commitErr), newRev, zeroVal[ports.DurabilityOutcome](), commitErr.Error(), commitErr
 }
 
 func (s *Service) runEffectCommitConfigCAS(
@@ -384,7 +358,7 @@ func (s *Service) runEffectCommitConfigCAS(
 		rs.causeErr = ports.ErrRevisionConflict
 		return fsm.VaultInputCommitCASResult(fsm.DurabilityNotApplied, "expected revision mismatch")
 	}
-	nextGraph, err := req.MutateGraph(ctx, snap, newRef)
+	nextGraph, err := s.buildNextSagaGraph(ctx, snap, newRef, req.MutateGraph)
 	if err != nil {
 		rs.causeErr = err
 		return fsm.VaultInputCommitCASResult(fsm.DurabilityNotApplied, err.Error())
@@ -400,6 +374,32 @@ func (s *Service) runEffectCommitConfigCAS(
 		rs.causeErr = commitErr
 	}
 	return fsm.VaultInputCommitCASResult(status, reason)
+}
+
+// buildNextSagaGraph 在执行 req.MutateGraph 前后统一接入服务级权威 KnownStores 解析、校验与归一化，
+// 确保所有 ExecuteVaultSaga* 路径（含显式空 KnownStores、混合多库与未登记存储）均与 inventory 写路径一致 fail-closed。
+func (s *Service) buildNextSagaGraph(
+	ctx context.Context,
+	snap ports.InventorySnapshot,
+	newRef secret.Ref,
+	mutate GraphMutator,
+) (inventory.Graph, error) {
+	knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(ctx, snap.Graph().KnownStores())
+	if err != nil {
+		return zeroVal[inventory.Graph](), err
+	}
+	mutateSnap := snap
+	if authoritative {
+		mutateSnap = credutil.PrepareMutateSnapshot(snap, knownStores)
+	}
+	nextGraph, err := mutate(ctx, mutateSnap, newRef)
+	if err != nil {
+		return zeroVal[inventory.Graph](), err
+	}
+	if authoritative {
+		return credutil.EnforceGraphKnownStores(nextGraph, knownStores)
+	}
+	return nextGraph, nil
 }
 
 func (s *Service) runEffectCheckOldRefs(
@@ -438,40 +438,5 @@ func (s *Service) runEffectDeleteVaultSecret(
 	} else {
 		rs.causeErr = errors.Join(rs.causeErr, err)
 	}
-	return build(classifyVaultDeleteError(err), err.Error())
-}
-
-func classifyVaultWriteError(err error) fsm.SideEffectOutcome {
-	switch {
-	case errors.Is(err, ports.ErrVaultLocked), errors.Is(err, ports.ErrInvalidArgument), errors.Is(err, ports.ErrPermissionDenied),
-		errors.Is(err, ports.ErrAlreadyExists), errors.Is(err, ports.ErrLimitExceeded), errors.Is(err, ports.ErrSecretVerifyFailed):
-		return fsm.SideEffectFailedNotApplied
-	default:
-		return fsm.SideEffectOutcomeUnknown
-	}
-}
-func classifyReadbackError(err error) fsm.SideEffectOutcome {
-	if errors.Is(err, ports.ErrSecretNotFound) || errors.Is(err, ports.ErrSecretVerifyFailed) || errors.Is(err, ports.ErrCorruptData) {
-		return fsm.SideEffectFailedNotApplied
-	}
-	return fsm.SideEffectOutcomeUnknown
-}
-
-// classifyVerifyHookError 将 CommitConfigCAS 之前只读 VerifyNewRef 的一切失败（含取消与超时）
-// 统一归类为 SideEffectFailedNotApplied，确保状态机立即执行有界非取消补偿删除新写凭据。
-func classifyVerifyHookError(_ error) fsm.SideEffectOutcome { return fsm.SideEffectFailedNotApplied }
-func classifyCommitCASError(err error) fsm.DurabilityStatus {
-	switch {
-	case errors.Is(err, ports.ErrRevisionConflict), errors.Is(err, ports.ErrInvalidArgument), errors.Is(err, ports.ErrInvalidRevision),
-		errors.Is(err, ports.ErrPermissionDenied), errors.Is(err, ports.ErrLimitExceeded), errors.Is(err, ports.ErrNotFound), errors.Is(err, ports.ErrAlreadyExists):
-		return fsm.DurabilityNotApplied
-	default:
-		return fsm.DurabilityOutcomeUnknown
-	}
-}
-func classifyVaultDeleteError(err error) fsm.SideEffectOutcome {
-	if errors.Is(err, ports.ErrVaultLocked) || errors.Is(err, ports.ErrInvalidArgument) || errors.Is(err, ports.ErrPermissionDenied) {
-		return fsm.SideEffectFailedNotApplied
-	}
-	return fsm.SideEffectOutcomeUnknown
+	return build(credutil.ClassifyVaultDeleteError(err), err.Error())
 }

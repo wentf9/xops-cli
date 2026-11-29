@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -15,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -138,7 +138,7 @@ func (s *Service) DeleteSecret(ctx context.Context, req DeleteSecretRequest) err
 			return newSecretReferencedError(req.Ref, refs)
 		}
 		delErr := s.vault.Delete(authCtx, req.Ref)
-		if delErr != nil && !errors.Is(delErr, ports.ErrSecretNotFound) && classifyVaultDeleteError(delErr) == fsm.SideEffectOutcomeUnknown {
+		if delErr != nil && !errors.Is(delErr, ports.ErrSecretNotFound) && credutil.ClassifyVaultDeleteError(delErr) == fsm.SideEffectOutcomeUnknown {
 			reportUnknownAuditOutcome(auth, "vault_delete_outcome_unknown", delErr.Error())
 		}
 		return delErr
@@ -157,7 +157,7 @@ func (s *Service) GCUnreferencedSecrets(ctx context.Context, req GCUnreferencedR
 	if s.store == nil {
 		return GCUnreferencedResult{}, ErrStoreUnavailable
 	}
-	candidates, err := canonicalizeSecretRefs(req.Candidates)
+	candidates, err := credutil.CanonicalizeSecretRefs(req.Candidates, ErrInvalidRequest)
 	if err != nil {
 		return GCUnreferencedResult{}, err
 	}
@@ -174,7 +174,7 @@ func (s *Service) GCUnreferencedSecrets(ctx context.Context, req GCUnreferencedR
 		var deleteAttempted bool
 		var runErr error
 		out, deleteAttempted, runErr = s.gcCandidatesAuthorized(authCtx, candidates, req.ExtraPending)
-		if runErr != nil && deleteAttempted && (len(out.Deleted) > 0 || classifyVaultDeleteError(runErr) == fsm.SideEffectOutcomeUnknown) {
+		if runErr != nil && deleteAttempted && (len(out.Deleted) > 0 || credutil.ClassifyVaultDeleteError(runErr) == fsm.SideEffectOutcomeUnknown) {
 			reportUnknownAuditOutcome(auth, "vault_gc_partial_or_unknown", runErr.Error())
 		}
 		return runErr
@@ -208,7 +208,7 @@ func GCUnreferencedOnGraph(
 	candidates []secret.Ref,
 	pending []inventory.PendingSecretRef,
 ) (GCUnreferencedResult, error) {
-	uniq, err := canonicalizeSecretRefs(candidates)
+	uniq, err := credutil.CanonicalizeSecretRefs(candidates, ErrInvalidRequest)
 	if err != nil || len(uniq) == 0 {
 		return GCUnreferencedResult{}, err
 	}
@@ -242,208 +242,7 @@ func reportUnknownAuditOutcome(auth gate.Authorized[security.CapMutate], code, d
 }
 
 // ReplaceSecretRefInGraph 以纯函数方式将资产图全部 5 位置中等于 oldRef 的凭据引用替换为 newRef，
-// 保留私钥指纹绑定、AuthComposite 嵌套结构与全图不变量，返回新图与替换计数。
+// 保留私钥指纹绑定、AuthComposite 嵌套结构与全图不变量，返回新图与替换计数（薄转发至 credutil.ReplaceSecretRefInGraph）。
 func ReplaceSecretRefInGraph(g inventory.Graph, oldRef, newRef secret.Ref) (inventory.Graph, int, error) {
-	knownStores := g.KnownStores()
-	return replaceSecretRefInGraphWithStores(g, oldRef, newRef, knownStores, len(knownStores) > 0)
-}
-
-func replaceSecretRefInGraphWithStores(g inventory.Graph, oldRef, newRef secret.Ref, knownStores []string, authoritative bool) (inventory.Graph, int, error) {
-	if !g.IsValid() || !oldRef.IsValid() || !newRef.IsValid() || oldRef.Equal(newRef) {
-		return zeroVal[inventory.Graph](), 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "graph/oldRef/newRef"))
-	}
-	nextIdents, identCount, err := replaceSecretInIdentities(g.Identities(), oldRef, newRef)
-	if err != nil {
-		return zeroVal[inventory.Graph](), 0, err
-	}
-	nextNodes, nodeCount, err := replaceSecretInNodes(g.Nodes(), oldRef, newRef)
-	if err != nil {
-		return zeroVal[inventory.Graph](), 0, err
-	}
-	if authoritative && !slices.Contains(knownStores, newRef.Store()) {
-		return zeroVal[inventory.Graph](), 0, domi18n.EF(inventory.ErrUnknownSecretStore, domi18n.KeyUCCredStoreUnknown, domi18n.BoundStr("store", newRef.Store()))
-	}
-	nextGraph, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts:        g.Hosts(),
-		Identities:   nextIdents,
-		Nodes:        nextNodes,
-		OpenSSHNodes: g.OpenSSHNodes(),
-		KnownStores:  knownStores,
-	})
-	if err != nil {
-		return zeroVal[inventory.Graph](), 0, err
-	}
-	if authoritative && len(knownStores) == 0 {
-		if err := nextGraph.ValidateSecretStores(nil); err != nil {
-			return zeroVal[inventory.Graph](), 0, err
-		}
-	}
-	return nextGraph, identCount + nodeCount, nil
-}
-
-func replaceSecretInIdentities(idents []inventory.Identity, oldRef, newRef secret.Ref) ([]inventory.Identity, int, error) {
-	out := make([]inventory.Identity, len(idents))
-	replaced := 0
-	for i, id := range idents {
-		nextAuth, n, err := replaceSecretInAuth(id.Auth(), oldRef, newRef)
-		if err != nil {
-			return nil, 0, err
-		}
-		if n == 0 {
-			out[i] = id
-			continue
-		}
-		updated, err := inventory.NewIdentity(inventory.IdentitySpec{
-			ID: id.ID(), User: id.User(), Auth: nextAuth, Description: id.Description(), Tags: id.Tags(),
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		out[i] = updated
-		replaced += n
-	}
-	return out, replaced, nil
-}
-
-func replaceSecretInAuth(auth inventory.AuthMethod, oldRef, newRef secret.Ref) (inventory.AuthMethod, int, error) {
-	switch v := auth.(type) {
-	case *inventory.AuthPassword:
-		ref, ok := v.PasswordRef().Get()
-		if !ok || !ref.Equal(oldRef) {
-			return v, 0, nil
-		}
-		next, err := inventory.NewAuthPassword(newRef)
-		return next, 1, err
-	case *inventory.AuthPrivateKey:
-		return replaceSecretInPrivateKey(v, oldRef, newRef)
-	case *inventory.AuthAgent:
-		return v, 0, nil
-	case *inventory.AuthKeyboardInteractive:
-		return replaceSecretInKI(v, oldRef, newRef)
-	case *inventory.AuthComposite:
-		return replaceSecretInComposite(v, oldRef, newRef)
-	default:
-		return nil, 0, inventory.ErrInvalidAuthMethod
-	}
-}
-
-func replaceSecretInPrivateKey(v *inventory.AuthPrivateKey, oldRef, newRef secret.Ref) (inventory.AuthMethod, int, error) {
-	pb, ok := v.Passphrase().Get()
-	if !ok || !pb.PassphraseRef().Equal(oldRef) {
-		return v, 0, nil
-	}
-	nextBind, err := inventory.NewKeyPassphraseBinding(newRef, pb.KeyFingerprint())
-	if err != nil {
-		return nil, 0, err
-	}
-	next, err := inventory.NewAuthPrivateKey(v.KeyPaths(), algebraic.Some(nextBind), v.CertPaths())
-	return next, 1, err
-}
-
-func replaceSecretInKI(v *inventory.AuthKeyboardInteractive, oldRef, newRef secret.Ref) (inventory.AuthMethod, int, error) {
-	rules := v.Rules()
-	nextRules := make([]inventory.ChallengeRule, len(rules))
-	replaced := 0
-	for i, r := range rules {
-		nr, n, err := replaceSecretInRule(r, oldRef, newRef)
-		if err != nil {
-			return nil, 0, err
-		}
-		nextRules[i] = nr
-		replaced += n
-	}
-	if replaced == 0 {
-		return v, 0, nil
-	}
-	ne, err := algebraic.NonEmptyFromSlice(nextRules)
-	if err != nil {
-		return nil, 0, err
-	}
-	next, err := inventory.NewAuthKeyboardInteractive(ne)
-	return next, replaced, err
-}
-
-func replaceSecretInRule(r inventory.ChallengeRule, oldRef, newRef secret.Ref) (inventory.ChallengeRule, int, error) {
-	meta := inventory.ChallengeRuleMeta{
-		Name: r.Name(), PromptPattern: r.PromptPattern(), InstructionPattern: r.InstructionPattern(),
-	}
-	switch v := r.(type) {
-	case *inventory.RuleTOTP:
-		if !v.TOTPSecretRef().Equal(oldRef) {
-			return v, 0, nil
-		}
-		next, err := inventory.NewRuleTOTP(meta, newRef)
-		return next, 1, err
-	case *inventory.RuleSecretRef:
-		if !v.SecretRef().Equal(oldRef) {
-			return v, 0, nil
-		}
-		next, err := inventory.NewRuleSecretRef(meta, newRef)
-		return next, 1, err
-	case *inventory.RuleCommand, *inventory.RuleLoginPassword:
-		return v, 0, nil
-	default:
-		return nil, 0, inventory.ErrInvalidChallengeRule
-	}
-}
-
-func replaceSecretInComposite(v *inventory.AuthComposite, oldRef, newRef secret.Ref) (inventory.AuthMethod, int, error) {
-	subs := v.Methods()
-	nextSubs := make([]inventory.AuthMethod, len(subs))
-	replaced := 0
-	for i, sub := range subs {
-		ns, n, err := replaceSecretInAuth(sub, oldRef, newRef)
-		if err != nil {
-			return nil, 0, err
-		}
-		nextSubs[i] = ns
-		replaced += n
-	}
-	if replaced == 0 {
-		return v, 0, nil
-	}
-	ne, err := algebraic.NonEmptyFromSlice(nextSubs)
-	if err != nil {
-		return nil, 0, err
-	}
-	next, err := inventory.NewAuthComposite(ne)
-	return next, replaced, err
-}
-
-func replaceSecretInNodes(nodes []inventory.Node, oldRef, newRef secret.Ref) ([]inventory.Node, int, error) {
-	out := make([]inventory.Node, len(nodes))
-	replaced := 0
-	for i, n := range nodes {
-		ref, ok := n.PrivilegePasswordRef().Get()
-		if !ok || !ref.Equal(oldRef) {
-			out[i] = n
-			continue
-		}
-		updated, err := inventory.NewNode(inventory.NodeSpec{
-			ID: n.ID(), HostRef: n.HostRef(), IdentityRef: n.IdentityRef(),
-			Aliases: n.Aliases(), Tags: n.Tags(), Proxy: n.Proxy(), Execution: n.Execution(),
-			Options: n.Options(), Privilege: n.Privilege(), PrivilegePasswordRef: algebraic.Some(newRef),
-			Origin: n.Origin(), Description: n.Description(),
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		out[i] = updated
-		replaced++
-	}
-	return out, replaced, nil
-}
-
-func canonicalizeSecretRefs(raw []secret.Ref) ([]secret.Ref, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := slices.Clone(raw)
-	for i, r := range out {
-		if !r.IsValid() {
-			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "Candidates"), domi18n.Int("index", i))
-		}
-	}
-	slices.SortFunc(out, secret.Ref.Compare)
-	return slices.CompactFunc(out, secret.Ref.Equal), nil
+	return credutil.ReplaceSecretRefInGraph(g, oldRef, newRef, ErrInvalidRequest)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -350,4 +351,30 @@ func TestRetireAndGateHaltedActiveConnsLinearizedWithTeardown(t *testing.T) {
 		requireTrue(t, p.Stats().ActiveConns == 0 && !conn.IsAlive(), "WaitPendingTeardowns 返回后计数归零且连接已关闭")
 		requireNoErr(t, p.Close(), "Pool.Close")
 	}
+}
+
+// TestHandleAcquireReqSkipsCanceledWaiterAndEmptyBatchTeardown 回归验证两项纵深防线：
+//  1. 已在队列中 tryCancel() 的僵尸 waiter 在 handleAcquireReq 入口即被跳过，不触发孤儿拨号也不进入单飞队列；
+//  2. scheduleTeardownBatchReserved 面对空批次立即归还预占 tdPending，WaitPendingTeardowns 绝不挂起。
+func TestHandleAcquireReqSkipsCanceledWaiterAndEmptyBatchTeardown(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	p, dialer, _ := newTestPool(t, PoolConfig{})
+	defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
+
+	pl := mustPlan(t, mustHop(t, 0, "zombie-waiter", "198.51.100.163", 22, 0, 0))
+	dig, _ := pl.HopDigestAt(0)
+	w := newAcquireWaiter(p.poolTraceID, algebraic.None[security.OperationID]())
+	requireTrue(t, w.tryCancel(), "预取消 waiter 必须成功")
+	requireNoErr(t, p.actor.SendAcquire(ctx, acquireMsg{
+		kind: acqFastPlan, connPlan: pl, hopDigest: dig, waiter: w,
+	}), "SendAcquire zombie waiter")
+	// 通过同步控制栅栏与一次空批预占拆断核验：零孤儿拨号、tdPending 归零无挂起。
+	_ = p.EvictIdle()
+	requireTrue(t, dialer.dialCount.Load() == 0 && p.Stats().DialingConns == 0 && p.Stats().ActiveConns == 0,
+		"已取消僵尸 waiter 不得触发拨号或残留活跃连接")
+
+	p.incTeardownPending()
+	p.scheduleTeardownBatchReserved(nil)
+	requireNoErr(t, p.WaitPendingTeardowns(ctx), "空批 scheduleTeardownBatchReserved 必须归还 tdPending")
 }

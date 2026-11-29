@@ -258,12 +258,8 @@ func (s *Service) buildRotateSagaRequest(req RotateSecretRequest) (VaultSagaRequ
 		ExpectedRevision:   req.ExpectedRevision,
 		ExpectedCASVersion: req.ExpectedCASVersion,
 		VerifyNewRef:       req.VerifyNewRef,
-		MutateGraph: func(mCtx context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
-			knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(mCtx, snap.Graph().KnownStores())
-			if err != nil {
-				return zeroVal[inventory.Graph](), err
-			}
-			nextGraph, replaced, err := replaceSecretRefInGraphWithStores(snap.Graph(), req.OldRef, newRef, knownStores, authoritative)
+		MutateGraph: func(_ context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
+			nextGraph, replaced, err := ReplaceSecretRefInGraph(snap.Graph(), req.OldRef, newRef)
 			if err != nil {
 				return zeroVal[inventory.Graph](), err
 			}

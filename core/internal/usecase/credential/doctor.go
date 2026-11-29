@@ -1,7 +1,6 @@
 package credential
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -155,10 +155,12 @@ type DoctorReport struct {
 }
 
 type vaultDoctorState struct {
-	knownStores   []string
-	unlocked      bool
-	lockedStores  map[string]bool
-	storeStatuses map[string]ports.VaultStatus
+	knownStores       []string
+	unlocked          bool
+	liveAuthoritative bool
+	statusFailed      bool
+	lockedStores      map[string]bool
+	storeStatuses     map[string]ports.VaultStatus
 }
 
 // Doctor 经 CapInspect 鉴权执行严格只读凭据系统诊断（不修改存储、不调用 box.Use、不泄露明文）。
@@ -184,13 +186,14 @@ func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, 
 
 // VaultSecretCheckSpec 定义共享只读 Vault 状态、存储注册表与凭据探活检查的入参规格（供 credential 与 inventory 复用）。
 type VaultSecretCheckSpec struct {
-	Vault              ports.SecretVault
-	VaultControl       ports.VaultControlPort
-	VaultControlRouter ports.VaultControlRouter
-	AllRefs            []inventory.SecretReference
-	GraphKnownStores   []string
-	ExtraKnownStores   []string
-	ProbeSecrets       bool
+	Vault               ports.SecretVault
+	VaultControl        ports.VaultControlPort
+	VaultControlRouter  ports.VaultControlRouter
+	AllRefs             []inventory.SecretReference
+	GraphKnownStores    []string
+	ExtraKnownStores    []string
+	HasExtraKnownStores bool
+	ProbeSecrets        bool
 }
 
 // VaultSecretCheckResult 封装共享只读 Vault 与凭据诊断结果（零明文、零副作用）。
@@ -201,8 +204,8 @@ type VaultSecretCheckResult struct {
 }
 
 // InspectVaultAndSecrets 执行只读 Vault 生命周期检查、权威存储注册表核验与可选 SecretVault.WithSecret 零明文探活。
-// 权威 KnownStores 基线优先取实时 VaultStatus / VaultControlRouter 与 ExtraKnownStores；绝不将陈旧 GraphKnownStores 并入实时基线，
-// 仅在不存在实时存储源时才回退使用 GraphKnownStores，确保已下线存储的 unknown_secret_store 告警可达。
+// 权威 KnownStores 基线优先取实时 VaultStatus / VaultControlRouter 与显式 ExtraKnownStores（含非 nil 空切片 []string{}）；
+// 只要存在权威源或状态查询失败，绝不回退陈旧 GraphKnownStores；且在权威源有效但白名单为空时对全部凭据引用发射 unknown_secret_store Error。
 func InspectVaultAndSecrets(ctx context.Context, spec VaultSecretCheckSpec) VaultSecretCheckResult {
 	var res VaultSecretCheckResult
 	var vState vaultDoctorState
@@ -212,10 +215,12 @@ func InspectVaultAndSecrets(ctx context.Context, spec VaultSecretCheckSpec) Vaul
 		vState = checkVaultControlStatus(ctx, spec.VaultControl, spec.Vault != nil, &res)
 	}
 	authoritativeStores := MergeSortedUniqueStrings(spec.ExtraKnownStores, vState.knownStores)
-	if len(authoritativeStores) == 0 {
+	hasAuthSource := spec.HasExtraKnownStores || spec.ExtraKnownStores != nil || vState.liveAuthoritative
+	if !hasAuthSource && !vState.statusFailed {
 		authoritativeStores = MergeSortedUniqueStrings(spec.GraphKnownStores, nil)
 	}
-	checkUnknownSecretStores(spec.AllRefs, authoritativeStores, &res)
+	enforceEmpty := hasAuthSource && !vState.statusFailed
+	checkUnknownSecretStores(spec.AllRefs, authoritativeStores, enforceEmpty, &res)
 	if !spec.ProbeSecrets {
 		return res
 	}
@@ -224,22 +229,9 @@ func InspectVaultAndSecrets(ctx context.Context, spec VaultSecretCheckSpec) Vaul
 		return res
 	}
 	if vState.unlocked {
-		probeDistinctSecrets(ctx, spec.Vault, filterUnlockedSecretRefs(collectDistinctRefs(spec.AllRefs), vState.lockedStores), &res)
+		probeDistinctSecrets(ctx, spec.Vault, credutil.FilterUnlockedSecretRefs(credutil.CollectDistinctRefs(spec.AllRefs), vState.lockedStores), &res)
 	}
 	return res
-}
-
-func filterUnlockedSecretRefs(refs []secret.Ref, lockedStores map[string]bool) []secret.Ref {
-	if len(lockedStores) == 0 || len(refs) == 0 {
-		return refs
-	}
-	out := make([]secret.Ref, 0, len(refs))
-	for _, ref := range refs {
-		if !lockedStores[ref.Store()] {
-			out = append(out, ref)
-		}
-	}
-	return out
 }
 
 func (s *Service) runDoctor(ctx context.Context, req DoctorRequest) (DoctorReport, error) {
@@ -251,16 +243,17 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest) (DoctorRepor
 	rep.ActivePendingCount = len(pending)
 	allRefs, graphStores := s.doctorLoadGraphRefs(ctx, pending, &rep)
 	rep.ReferencedCount = len(allRefs)
-	rep.DistinctRefCount = len(collectDistinctRefs(allRefs))
+	rep.DistinctRefCount = len(credutil.CollectDistinctRefs(allRefs))
 
 	checkRes := InspectVaultAndSecrets(ctx, VaultSecretCheckSpec{
-		Vault:              s.vault,
-		VaultControl:       s.vaultControl,
-		VaultControlRouter: s.vaultControlRouter,
-		AllRefs:            allRefs,
-		GraphKnownStores:   graphStores,
-		ExtraKnownStores:   s.knownStores,
-		ProbeSecrets:       !req.SkipSecretProbe,
+		Vault:               s.vault,
+		VaultControl:        s.vaultControl,
+		VaultControlRouter:  s.vaultControlRouter,
+		AllRefs:             allRefs,
+		GraphKnownStores:    graphStores,
+		ExtraKnownStores:    s.knownStores,
+		HasExtraKnownStores: s.hasKnownStores,
+		ProbeSecrets:        !req.SkipSecretProbe,
 	})
 	rep.VaultStatus = checkRes.VaultStatus
 	rep.StoreStatuses = checkRes.StoreStatuses
@@ -280,21 +273,23 @@ func checkVaultControlStatus(ctx context.Context, ctrl ports.VaultControlPort, h
 	st, err := ctrl.Status(ctx)
 	if err != nil {
 		appendVaultFinding(res, DoctorSeverityError, "vault_status_failed", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultStatusFailed), err)
-		return vaultDoctorState{}
+		return vaultDoctorState{statusFailed: true}
 	}
-	res.VaultStatus = algebraic.Some(st)
 	switch st.State() {
 	case ports.VaultStateUnlocked:
-		return vaultDoctorState{knownStores: st.KnownStores(), unlocked: true}
+		res.VaultStatus = algebraic.Some(st)
+		return vaultDoctorState{knownStores: st.KnownStores(), unlocked: true, liveAuthoritative: true}
 	case ports.VaultStateLocked:
+		res.VaultStatus = algebraic.Some(st)
 		appendVaultFinding(res, DoctorSeverityWarn, "vault_locked", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultLockedSkip), nil)
-		return vaultDoctorState{knownStores: st.KnownStores()}
+		return vaultDoctorState{knownStores: st.KnownStores(), liveAuthoritative: true}
 	case ports.VaultStateUninitialized:
+		res.VaultStatus = algebraic.Some(st)
 		appendVaultFinding(res, DoctorSeverityWarn, "vault_uninitialized", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultUninit), nil)
-		return vaultDoctorState{knownStores: st.KnownStores()}
+		return vaultDoctorState{knownStores: st.KnownStores(), liveAuthoritative: true}
 	default:
 		appendVaultFinding(res, DoctorSeverityError, "vault_state_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultStateInvalid), nil)
-		return vaultDoctorState{}
+		return vaultDoctorState{statusFailed: true}
 	}
 }
 
@@ -304,30 +299,19 @@ func (s *Service) doctorLoadGraphRefs(
 	rep *DoctorReport,
 ) ([]inventory.SecretReference, []string) {
 	if s.store == nil {
-		return pendingToSecretRefs(pending), nil
+		return credutil.PendingToSecretRefs(pending), nil
 	}
 	snap, err := s.store.Load(ctx)
 	if err != nil {
 		addDoctorFinding(rep, DoctorSeverityError, "store_load_failed", "", domi18n.NewMessage(domi18n.KeyUCDoctorStoreLoadGraph), err)
 		// 存储加载失败时仍保留活跃 Pending 凭据引用参与后续存储白名单与只读探活诊断。
-		return pendingToSecretRefs(pending), nil
+		return credutil.PendingToSecretRefs(pending), nil
 	}
 	return snap.Graph().AllSecretReferences(pending...), snap.Graph().KnownStores()
 }
 
-func pendingToSecretRefs(pending []inventory.PendingSecretRef) []inventory.SecretReference {
-	if len(pending) == 0 {
-		return nil
-	}
-	out := make([]inventory.SecretReference, 0, len(pending))
-	for _, p := range pending {
-		out = append(out, inventory.SecretReference{Location: inventory.SecretLocPending, OwnerID: p.OwnerID, Ref: p.Ref})
-	}
-	return out
-}
-
-func checkUnknownSecretStores(allRefs []inventory.SecretReference, knownStores []string, res *VaultSecretCheckResult) {
-	if len(knownStores) == 0 {
+func checkUnknownSecretStores(allRefs []inventory.SecretReference, knownStores []string, enforceEmpty bool, res *VaultSecretCheckResult) {
+	if len(knownStores) == 0 && !enforceEmpty {
 		return
 	}
 	for _, sr := range allRefs {
@@ -373,44 +357,12 @@ func addDoctorFinding(rep *DoctorReport, sev DoctorSeverity, code, subject strin
 	}
 }
 
-func collectDistinctRefs(all []inventory.SecretReference) []secret.Ref {
-	if len(all) == 0 {
-		return nil
-	}
-	out := make([]secret.Ref, 0, len(all))
-	for _, sr := range all {
-		out = append(out, sr.Ref)
-	}
-	slices.SortFunc(out, secret.Ref.Compare)
-	return slices.CompactFunc(out, secret.Ref.Equal)
-}
-
-// NormalizeKnownStores 校验并归一化凭据存储名称列表（去首尾空白、依 secret.Ref 存储段规则验真、按字典序排序去重），
-// 供 credential 与 inventory 服务构造阶段共享；空项或非法存储名严格失败关闭返回包装 baseErr 的结构化错误。
+// NormalizeKnownStores 校验并归一化凭据存储名称列表（薄转发至 credutil.NormalizeKnownStores，保持 100% 兼容）。
 func NormalizeKnownStores(raw []string, baseErr error) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		t := strings.TrimSpace(s)
-		if t == "" {
-			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "known_stores_entry"))
-		}
-		if _, err := secret.NewRef(t, "item"); err != nil {
-			return nil, domi18n.WrapS(baseErr, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "known_stores_entry"))
-		}
-		out = append(out, t)
-	}
-	return MergeSortedUniqueStrings(out, nil), nil
+	return credutil.NormalizeKnownStores(raw, baseErr)
 }
 
-// MergeSortedUniqueStrings 合并两个字符串切片并按字典序排序去重（供 credential 与 inventory 共享权威存储表归一化）。
+// MergeSortedUniqueStrings 合并两个字符串切片并按字典序排序去重（薄转发至 credutil.MergeSortedUniqueStrings）。
 func MergeSortedUniqueStrings(a, b []string) []string {
-	out := slices.Concat(a, b)
-	if len(out) == 0 {
-		return nil
-	}
-	slices.SortFunc(out, cmp.Compare[string])
-	return slices.Compact(out)
+	return credutil.MergeSortedUniqueStrings(a, b)
 }

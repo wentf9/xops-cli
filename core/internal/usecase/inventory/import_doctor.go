@@ -303,7 +303,7 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []in
 	rep.SecretRefCount = len(allRefs)
 	vRes := credential.InspectVaultAndSecrets(ctx, credential.VaultSecretCheckSpec{
 		Vault: s.vault, VaultControl: s.vaultControl, VaultControlRouter: s.vaultControlRouter, AllRefs: allRefs,
-		GraphKnownStores: graphStores, ExtraKnownStores: s.knownStores, ProbeSecrets: req.CheckVaultSecrets,
+		GraphKnownStores: graphStores, ExtraKnownStores: s.knownStores, HasExtraKnownStores: s.hasKnownStores, ProbeSecrets: req.CheckVaultSecrets,
 	})
 	rep.VaultStatus = vRes.VaultStatus
 	rep.StoreStatuses = vRes.StoreStatuses

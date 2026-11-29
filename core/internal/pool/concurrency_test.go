@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -351,11 +352,14 @@ func TestSingleFlightCoalescingAndWaiterCancel(t *testing.T) {
 		if gErr := spawnCanceledWaiter(n, canceledCtx, p, pl, canceledDone); gErr != nil {
 			return gErr
 		}
+		// 确认可取消等待者已真正进入 Actor 单飞队列后再继续，稳定命中 onCancelWaiter 而非前置 ctx.Err()。
+		waitCoalescedWaiters(p, 1)
 		for range 6 {
 			if gErr := spawnLeaseSuccessWorker(n, p, pl, &succeeded); gErr != nil {
 				return gErr
 			}
 		}
+		waitCoalescedWaiters(p, 7)
 		// 取消单个等待者并等待其退出且控制通道处理完毕后再放行拨号，确保不会误杀其余 7 个调用方。
 		cancelFirst()
 		<-canceledDone
@@ -366,6 +370,12 @@ func TestSingleFlightCoalescingAndWaiterCancel(t *testing.T) {
 	requireNoErr(t, err, "单飞合并与部分取消测试")
 	requireTrue(t, dialer.dialCount.Load() == 1 && succeeded.Load() == 7, "8 并发请求应仅触发 1 次拨号且其余 7 者全部成功")
 	requireTrue(t, p.Stats().ActiveLeases == 0, "全部归还后 ActiveLeases 必须归零")
+}
+
+func waitCoalescedWaiters(p *Pool, want uint64) {
+	for p.coalescedWaiters.Load() < want {
+		runtime.Gosched()
+	}
 }
 
 func spawnLeaseSuccessWorker(n *conc.Nursery, p *Pool, pl plan.SealedConnectionPlan, succeeded *atomic.Int32) error {

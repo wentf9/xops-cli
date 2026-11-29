@@ -69,6 +69,7 @@ type Service struct {
 	entropy                  ports.Entropy
 	importers                map[string]ports.FormatImporter
 	knownStores              []string
+	hasKnownStores           bool
 	defaultEnrollTTL         algebraic.Duration
 	pendingMu                sync.Mutex
 	activePins               map[security.OperationID][]inventory.PendingSecretRef
@@ -104,7 +105,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		maxJumpDepth: maxDepth, store: cfg.Store, gate: cfg.Gate, vault: cfg.Vault, vaultControl: cfg.VaultControl,
 		vaultControlRouter: cfg.VaultControlRouter,
 		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
-		importers: importers, knownStores: knownStores,
+		importers: importers, knownStores: knownStores, hasKnownStores: cfg.KnownStores != nil,
 		defaultEnrollTTL: pickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
 		activePins:       make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
 	}
@@ -242,12 +243,12 @@ func virtualHostsToJumpNodes(vhs []ports.OpenSSHVirtualHost) ([]inventory.OpenSS
 }
 
 // resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
-// 任一单库或路由存储控制器的 ControlFor/Status 失败或返回 nil 均在写路径严格失败关闭报错；
-// 只要配置了 knownStores / vaultControl / vaultControlRouter 任一权威源，authoritative 恒为 true
-// （即使其返回空列表也须强制执行 ValidateSecretStores(nil) 拒绝未知凭据仓引用）；
+// 任一单库或路由存储控制器的 ControlFor/Status 失败、返回 nil 或返回无效状态均在写路径严格失败关闭报错；
+// 只要显式配置了 KnownStores（含非 nil 空切片 []string{}）、vaultControl 或 vaultControlRouter 任一权威源，
+// authoritative 恒为 true（即使合并结果为空列表也绝不回退陈旧图，并强制执行 ValidateSecretStores(nil) 拒绝未知凭据仓引用）；
 // 仅三源均未配置时才回退 base.KnownStores()（若非空视作 authoritative=true）。
 func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inventory.Graph) ([]string, bool, error) {
-	if len(s.knownStores) == 0 && s.vaultControl == nil && s.vaultControlRouter == nil {
+	if !s.hasKnownStores && s.vaultControl == nil && s.vaultControlRouter == nil {
 		fallback := base.KnownStores()
 		return fallback, len(fallback) > 0, nil
 	}

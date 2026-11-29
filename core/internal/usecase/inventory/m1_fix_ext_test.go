@@ -224,6 +224,15 @@ func TestInventory_EmptyAuthoritativeVaultSourceRejectsUnknownSecretStores(t *te
 				}
 			},
 		},
+		{
+			name: "explicit_empty_known_stores",
+			buildConf: func(h *invTestHarness) ucinv.ServiceConfig {
+				return ucinv.ServiceConfig{
+					Env: mustLocalEnv(t, nil), Store: h.store, Gate: h.gate, Vault: h.vault,
+					KnownStores: []string{}, Clock: h.clock, Entropy: h.rng.Fork(),
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -234,7 +243,68 @@ func TestInventory_EmptyAuthoritativeVaultSourceRejectsUnknownSecretStores(t *te
 				t.Fatalf("NewService(%s): %v", tc.name, err)
 			}
 			assertEmptyAuthoritativeStoreBehavior(t, svc)
+			assertEmptyAuthoritativeInventoryDoctorBehavior(t, tc.buildConf)
 		})
+	}
+}
+
+func assertEmptyAuthoritativeInventoryDoctorBehavior(t *testing.T, buildConf func(*invTestHarness) ucinv.ServiceConfig) {
+	t.Helper()
+	ctx := context.Background()
+
+	// 1. 磁盘图带陈旧 GraphKnownStores=["legacy_store"] 且含 legacy_store/pw 时，InventoryDoctor 在 CheckVaultSecrets=false/true 均须 fail-closed 报 unknown_secret_store。
+	legacyRef := mustParseSecretRef(t, "legacy_store/pw")
+	pwAuth, _ := inventory.NewAuthPassword(legacyRef)
+	gWithSecret, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts:       []inventory.Host{mustHostWithAliases(t, "h-doc-sec", "10.33.0.1", 22)},
+		Identities:  []inventory.Identity{mustParseIdentity(t, "id-doc-sec", "ops", pwAuth)},
+		KnownStores: []string{"legacy_store"},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph(legacy_store): %v", err)
+	}
+	hSec := newInvHarness(t, nil)
+	snap0, err := hSec.store.Load(ctx)
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	if _, err := hSec.store.CommitCAS(ctx, snap0.Revision(), gWithSecret); err != nil {
+		t.Fatalf("CommitCAS(legacy_store): %v", err)
+	}
+	putTestSecret(t, hSec.vault, legacyRef, "legacy-pw")
+	svcSec, err := ucinv.NewService(buildConf(hSec))
+	if err != nil {
+		t.Fatalf("NewService(doc_sec): %v", err)
+	}
+	for _, checkSecrets := range []bool{false, true} {
+		rep, dErr := svcSec.Doctor(ctx, ucinv.DoctorRequest{CheckVaultSecrets: checkSecrets})
+		if dErr != nil || rep.Healthy || !hasInvFinding(rep.Findings, ucinv.DoctorSeverityError, "unknown_secret_store") {
+			t.Fatalf("空权威源 InventoryDoctor(checkSecrets=%v) 期望 Healthy=false 且报 unknown_secret_store: rep=%+v err=%v", checkSecrets, rep, dErr)
+		}
+	}
+
+	// 2. 空权威源下无凭据引用的普通图（即便带陈旧 GraphKnownStores）InventoryDoctor 应返回 Healthy=true。
+	agentAuth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	gPlain, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts:       []inventory.Host{mustHostWithAliases(t, "h-doc-plain", "10.33.0.2", 22)},
+		Identities:  []inventory.Identity{mustParseIdentity(t, "id-doc-plain", "ops", agentAuth)},
+		KnownStores: []string{"legacy_store"},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph(plain): %v", err)
+	}
+	hPlain := newInvHarness(t, nil)
+	snapP, _ := hPlain.store.Load(ctx)
+	if _, err := hPlain.store.CommitCAS(ctx, snapP.Revision(), gPlain); err != nil {
+		t.Fatalf("CommitCAS(plain): %v", err)
+	}
+	svcPlain, err := ucinv.NewService(buildConf(hPlain))
+	if err != nil {
+		t.Fatalf("NewService(doc_plain): %v", err)
+	}
+	repPlain, err := svcPlain.Doctor(ctx, ucinv.DoctorRequest{CheckVaultSecrets: true})
+	if err != nil || !repPlain.Healthy || hasInvFinding(repPlain.Findings, ucinv.DoctorSeverityError, "unknown_secret_store") {
+		t.Fatalf("空权威源普通图 InventoryDoctor 期望 Healthy=true: rep=%+v err=%v", repPlain, err)
 	}
 }
 

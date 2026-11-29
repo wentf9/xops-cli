@@ -40,7 +40,7 @@ type ServiceConfig struct {
 	// PendingRefs 可选注入运行期活跃 Pending 暂存凭据引用源（与 SecretLocPending 联动防 GC 误删）。
 	PendingRefs PendingSecretRefProvider
 	// KnownStores 可选注入全局已注册凭据存储名白名单（含 offline_aead、os_keychain 与 external_helper 等全部已配置存储），
-	// 供 Doctor 与轮换写路径聚合权威存储基线，防止多库共存场景下非可控仓被误报为 unknown_secret_store。
+	// 供 Doctor 与写路径聚合权威存储基线；nil 表示未显式配置，非 nil 空切片 []string{} 表示显式零白名单权威源（严禁回退历史图）。
 	KnownStores []string
 }
 
@@ -61,6 +61,7 @@ type Service struct {
 	entropy                   ports.Entropy
 	pendingRefs               PendingSecretRefProvider
 	knownStores               []string
+	hasKnownStores            bool
 	valid                     bool
 }
 
@@ -92,6 +93,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		entropy:                   cfg.Entropy,
 		pendingRefs:               cfg.PendingRefs,
 		knownStores:               knownStores,
+		hasKnownStores:            cfg.KnownStores != nil,
 		valid:                     true,
 	}, nil
 }

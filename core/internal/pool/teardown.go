@@ -163,9 +163,10 @@ func (p *Pool) commitActiveConnsAndTeardown(batch []*hopInstance, activeCount in
 }
 
 // scheduleTeardownBatchReserved 对已预占 tdPending 的拆断批次在独立 teardownNursery 中异步执行 90ms 有界拆断（INV-C3）；
-// 若 teardownNursery 已关闭则归还预占计数并同步直接关闭各连接。
+// 若入参为空批或 teardownNursery 已关闭回退同步直关，均在关闭动作结束后归还预占计数，保持与异步分支一致的后置条件。
 func (p *Pool) scheduleTeardownBatchReserved(batch []*hopInstance) {
 	if len(batch) == 0 {
+		p.decTeardownPending()
 		return
 	}
 	if err := p.teardownNursery.Go(func(_ context.Context) error {
@@ -173,7 +174,7 @@ func (p *Pool) scheduleTeardownBatchReserved(batch []*hopInstance) {
 		p.executeTeardownBatch(batch)
 		return nil
 	}); err != nil {
-		p.decTeardownPending()
+		defer p.decTeardownPending()
 		for _, inst := range batch {
 			p.closeInstanceDirect(inst)
 		}
@@ -285,7 +286,7 @@ func (p *Pool) scheduleCloserBoundedReserved(c closeOnly) {
 		p.closeCloserBounded(c)
 		return nil
 	}); err != nil {
-		p.decTeardownPending()
+		defer p.decTeardownPending()
 		_ = c.Close()
 	}
 }

@@ -52,6 +52,9 @@ func (p *Pool) cleanupAfterActorExit() {
 	})
 }
 func (p *Pool) handleAcquireReq(req acquireMsg) {
+	if !req.waiter.isWaiting() {
+		return
+	}
 	if p.halted.Load() || p.closed.Load() {
 		_ = req.waiter.tryGrant(nil, p.terminalStateError())
 		return
@@ -66,7 +69,9 @@ func (p *Pool) handleAcquireReq(req acquireMsg) {
 	}
 }
 func (p *Pool) handleDrainAcquireReq(req acquireMsg) {
-	_ = req.waiter.tryGrant(nil, p.terminalStateError())
+	if req.waiter != nil {
+		_ = req.waiter.tryGrant(nil, p.terminalStateError())
+	}
 }
 func (p *Pool) handleFastPlanAcquire(req acquireMsg) {
 	hopCount := req.connPlan.Len()
@@ -178,6 +183,7 @@ func (p *Pool) joinOrStartDial(req acquireMsg) {
 				inf.planDigest = algebraic.Some(pd)
 			}
 			inf.waiters = append(inf.waiters, req.waiter)
+			p.coalescedWaiters.Add(1)
 			return
 		}
 		p.cancelInflight(inf, ErrParentEpochChanged)

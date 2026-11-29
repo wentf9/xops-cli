@@ -134,6 +134,9 @@ func (w *acquireWaiter) tryGrant(inst *hopInstance, err error) bool {
 	w.replyCh <- acquireReply{inst: inst, err: err}
 	return true
 }
+func (w *acquireWaiter) isWaiting() bool {
+	return w != nil && w.state.Load() == waiterWaiting
+}
 func (w *acquireWaiter) tryCancel() bool {
 	return w.state.CompareAndSwap(waiterWaiting, waiterCanceled)
 }
