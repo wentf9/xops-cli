@@ -112,8 +112,8 @@ func assertCommaChainOverrideAndPercentJ(t *testing.T) {
 	if len(hops) != 3 || hops[0].Endpoint().Host().String() != "198.51.100.10" || hops[1].Endpoint().Host().String() != "198.51.100.20" {
 		t.Fatalf("期望 [new-bastion, j2, target]（覆盖 old-bastion），实际=%d 跳 %+v", len(hops), hops)
 	}
-	pk, ok := hops[1].Auth().(*inventory.AuthPrivateKey)
-	if !ok || pk.KeyPaths().Slice()[0].String() != "/keys/new-bastion_key" {
+	pk := requireIdentitiesOnlyPrivateKey(t, hops[1].Auth(), "中间跳 %j")
+	if pk.KeyPaths().Slice()[0].String() != "/keys/new-bastion_key" {
 		t.Fatalf("中间跳 %%j 展开失配，期望 /keys/new-bastion_key，实际=%#v", hops[1].Auth())
 	}
 }
@@ -177,8 +177,8 @@ func assertVirtualBastionInheritsPolicyNotLeafKeys(t *testing.T) {
 	if !hop0.Transport().BatchMode() || hop0.Transport().StrictHostKeyChecking() != option.StrictHostKeyCheckingYes {
 		t.Fatalf("INV-D3 失配：虚拟跳板必须继承 CLI BatchMode/StrictHostKeyChecking")
 	}
-	pk, ok := hop0.Auth().(*inventory.AuthPrivateKey)
-	if !ok || pk.KeyPaths().Slice()[0].String() != "/keys/bastion_id" {
+	pk := requireIdentitiesOnlyPrivateKey(t, hop0.Auth(), "虚拟跳板")
+	if pk.KeyPaths().Slice()[0].String() != "/keys/bastion_id" {
 		t.Fatalf("虚拟跳板不应被叶节点 -i 覆盖，期望 /keys/bastion_id，实际=%#v", hop0.Auth())
 	}
 }
@@ -208,18 +208,34 @@ func assertWildcardVirtualJumpOriginSettlesBeforeT1(t *testing.T) {
 		WithBatchMode(true).
 		WithIdentityFiles(leafKey).
 		WithIdentitiesOnly(true)
+	// ADR-019 E2：显式 CLI 路径（AllowFullAdHocTier4=true）允许通配符虚拟跳板升级为 OpenSSHVirtual。
 	res, err := svc.ResolveTarget(context.Background(), ucinv.ResolveTargetRequest{
-		Target:     "ops@198.51.100.66",
-		CLIOptions: cli,
+		Target:              "ops@198.51.100.66",
+		CLIOptions:          cli,
+		AllowFullAdHocTier4: true,
 	})
 	if err != nil {
 		t.Fatalf("ResolveTarget(wildcard jump): %v", err)
 	}
 	hop0, _ := res.Plan().HopAt(0)
-	pk, ok := hop0.Auth().(*inventory.AuthPrivateKey)
-	if !ok || pk.KeyPaths().Slice()[0].String() != "/keys/wild_jump_id" {
+	pk := requireIdentitiesOnlyPrivateKey(t, hop0.Auth(), "通配符虚拟跳板")
+	if pk.KeyPaths().Slice()[0].String() != "/keys/wild_jump_id" {
 		t.Fatalf("通配符虚拟跳板升级后不得被叶节点认证兜底污染，期望 /keys/wild_jump_id，实际=%#v", hop0.Auth())
 	}
+}
+
+func requireIdentitiesOnlyPrivateKey(t *testing.T, auth inventory.AuthMethod, label string) *inventory.AuthPrivateKey {
+	t.Helper()
+	comp, ok := auth.(*inventory.AuthComposite)
+	if !ok || len(comp.Methods()) != 2 {
+		t.Fatalf("%s 期望 B1 组合认证 [PrivateKey, Agent(identitiesOnly=true)]，实际=%#v", label, auth)
+	}
+	pk, okPK := comp.Methods()[0].(*inventory.AuthPrivateKey)
+	ag, okAG := comp.Methods()[1].(*inventory.AuthAgent)
+	if !okPK || !okAG || !ag.IdentitiesOnly() {
+		t.Fatalf("%s 认证变体失配，实际=%#v", label, comp.Methods())
+	}
+	return pk
 }
 
 func assertResolveTier4CandidateEndpointUsesT1AndT3(t *testing.T) {

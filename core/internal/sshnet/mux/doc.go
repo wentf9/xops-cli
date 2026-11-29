@@ -67,22 +67,6 @@ type ForwardAgentPolicy struct {
 	BoundAgent           algebraic.Option[inventory.AgentSpec]
 }
 
-// NativeSessionRequest 描述入站原生 OpenSSH MUX_C_NEW_SESSION 的授权校验上下文（ADR-019 D3）。
-type NativeSessionRequest struct {
-	Command   string
-	Subsystem bool
-	WantTTY   bool
-	WantAgent bool
-	Term      string
-	Env       map[string]string
-}
-
-// NativeStdioFwdRequest 描述入站原生 OpenSSH MUX_C_NEW_STDIO_FWD 的授权校验上下文（ADR-019 D3）。
-type NativeStdioFwdRequest struct {
-	Host string
-	Port uint16
-}
-
 // Config 描述 MuxSocket 适配器的显式配置项（零值即安全失败关闭默认配置）。
 type Config struct {
 	// KeepStaleSocket 为 true 时禁止 WithListener 自动清理目录锁内确证为过期的套接字（默认 false：安全接管陈旧槽位）。
@@ -111,34 +95,41 @@ type Config struct {
 	// AllowNativeUncheckedSessions 控制未配置授权回调时是否允许入站原生 OpenSSH 会话/stdio 转发
 	// （零值 false 严格失败关闭回复 MUX_S_PERMISSION_DENIED；配置回调时始终以回调结果为准）。
 	AllowNativeUncheckedSessions bool
-	// OnAuthorizeNativeSession 可选在入站原生 OpenSSH MUX_C_NEW_SESSION 时执行门控审计与策略裁决（非 nil 错误一律回复 MUX_S_PERMISSION_DENIED）。
+	// WithAuthorizedNativeSession 可选在入站原生 OpenSSH MUX_C_NEW_SESSION 时以同步作用域闭包包裹完整执行生命周期与审计终态（ADR-019 v2.2 S3-Q3）。
+	WithAuthorizedNativeSession NativeSessionScopeFunc
+	// WithAuthorizedNativeStdioFwd 可选在入站原生 OpenSSH MUX_C_NEW_STDIO_FWD 时以同步作用域闭包包裹完整执行生命周期与审计终态（ADR-019 v2.2 S3-Q3）。
+	WithAuthorizedNativeStdioFwd NativeStdioFwdScopeFunc
+	// OnAuthorizeNativeSession 为旧版预检授权回调（当 WithAuthorizedNativeSession 未设时自动适配为作用域回调）。
 	OnAuthorizeNativeSession func(ctx context.Context, req NativeSessionRequest) error
-	// OnAuthorizeNativeStdioFwd 可选在入站原生 OpenSSH MUX_C_NEW_STDIO_FWD 时执行门控审计与策略裁决（非 nil 错误一律回复 MUX_S_PERMISSION_DENIED）。
+	// OnAuthorizeNativeStdioFwd 为旧版预检授权回调（当 WithAuthorizedNativeStdioFwd 未设时自动适配为作用域回调）。
 	OnAuthorizeNativeStdioFwd func(ctx context.Context, req NativeStdioFwdRequest) error
 }
 
-// MuxSocket 实现 ports.MuxSocketPort 与 ports.MuxInspectPort，提供基于 core/osfs 与 OpenSSH PROTOCOL.mux v4 的本地多路复用端口；零值恒失败关闭。
+// MuxSocket 实现 ports.MuxSocketPort、ports.MuxServeOptionsPort 与 ports.MuxInspectPort，
+// 提供基于 core/osfs 与 OpenSSH PROTOCOL.mux v4 的本地多路复用端口；零值恒失败关闭。
 //
 //xops:opaque
 //xops:failclosed
 type MuxSocket struct {
-	keepStale              bool
-	handshakeTimeout       time.Duration
-	clock                  ports.Clock
-	selfPID                uint32
-	onActivity             func()
-	onSocketActivity       func(ctx context.Context, socketAddr string, kind SocketActivityKind)
-	proxyHandler           ProxyHandler
-	diagSink               ports.DiagnosticSink
-	terminal               ports.TerminalPort
-	masterMeta             MasterMeta
-	forwardAgentPolicy     ForwardAgentPolicy
-	allowNativeUnchecked   bool
-	onAuthorizeNativeSess  func(ctx context.Context, req NativeSessionRequest) error
-	onAuthorizeNativeStdio func(ctx context.Context, req NativeStdioFwdRequest) error
-	boundMu                sync.Mutex
-	boundPaths             map[string]string
-	valid                  bool
+	keepStale                 bool
+	handshakeTimeout          time.Duration
+	clock                     ports.Clock
+	selfPID                   uint32
+	onActivity                func()
+	onSocketActivity          func(ctx context.Context, socketAddr string, kind SocketActivityKind)
+	proxyHandler              ProxyHandler
+	diagSink                  ports.DiagnosticSink
+	terminal                  ports.TerminalPort
+	masterMeta                MasterMeta
+	forwardAgentPolicy        ForwardAgentPolicy
+	allowNativeUnchecked      bool
+	withAuthorizedNativeSess  NativeSessionScopeFunc
+	withAuthorizedNativeStdio NativeStdioFwdScopeFunc
+	onAuthorizeNativeSess     func(ctx context.Context, req NativeSessionRequest) error
+	onAuthorizeNativeStdio    func(ctx context.Context, req NativeStdioFwdRequest) error
+	boundMu                   sync.Mutex
+	boundPaths                map[string]string
+	valid                     bool
 }
 
 // NewMuxSocket 构造不可变 MuxSocket 适配器。
@@ -152,22 +143,24 @@ func NewMuxSocket(cfg Config) *MuxSocket {
 		pid = uint32(os.Getpid())
 	}
 	return &MuxSocket{
-		keepStale:              cfg.KeepStaleSocket,
-		handshakeTimeout:       timeout,
-		clock:                  cfg.Clock,
-		selfPID:                pid,
-		onActivity:             cfg.OnActivity,
-		onSocketActivity:       cfg.OnSocketActivity,
-		proxyHandler:           cfg.ProxyHandler,
-		diagSink:               cfg.DiagnosticSink,
-		terminal:               cfg.Terminal,
-		masterMeta:             cfg.MasterMeta,
-		forwardAgentPolicy:     cfg.ForwardAgentPolicy,
-		allowNativeUnchecked:   cfg.AllowNativeUncheckedSessions,
-		onAuthorizeNativeSess:  cfg.OnAuthorizeNativeSession,
-		onAuthorizeNativeStdio: cfg.OnAuthorizeNativeStdioFwd,
-		boundPaths:             make(map[string]string),
-		valid:                  true,
+		keepStale:                 cfg.KeepStaleSocket,
+		handshakeTimeout:          timeout,
+		clock:                     cfg.Clock,
+		selfPID:                   pid,
+		onActivity:                cfg.OnActivity,
+		onSocketActivity:          cfg.OnSocketActivity,
+		proxyHandler:              cfg.ProxyHandler,
+		diagSink:                  cfg.DiagnosticSink,
+		terminal:                  cfg.Terminal,
+		masterMeta:                cfg.MasterMeta,
+		forwardAgentPolicy:        cfg.ForwardAgentPolicy,
+		allowNativeUnchecked:      cfg.AllowNativeUncheckedSessions,
+		withAuthorizedNativeSess:  cfg.WithAuthorizedNativeSession,
+		withAuthorizedNativeStdio: cfg.WithAuthorizedNativeStdioFwd,
+		onAuthorizeNativeSess:     cfg.OnAuthorizeNativeSession,
+		onAuthorizeNativeStdio:    cfg.OnAuthorizeNativeStdioFwd,
+		boundPaths:                make(map[string]string),
+		valid:                     true,
 	}
 }
 
@@ -452,28 +445,4 @@ func (m *MuxSocket) dialVerified(ctx context.Context, ctrlPath osfs.ControlSocke
 	}
 	_ = conn.SetDeadline(m.handshakeDeadline(ctx))
 	return conn, cred, nil
-}
-
-func toControlSocketPath(src pathalg.LocalSourcePath) (osfs.ControlSocketPath, error) {
-	if !src.IsValid() {
-		return muxstream.ZeroVal[osfs.ControlSocketPath](), domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "control_socket_path"))
-	}
-	cp, err := osfs.ControlSocketPathFromSource(src)
-	if err != nil {
-		return muxstream.ZeroVal[osfs.ControlSocketPath](), domi18n.WrapSentinel(ports.ErrInvalidArgument, err)
-	}
-	return cp, nil
-}
-
-func mapSlotBindError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, osfs.ErrSlotOccupied) {
-		return domi18n.WrapSentinel(ports.ErrAlreadyExists, err)
-	}
-	if errors.Is(err, osfs.ErrNotSocket) || errors.Is(err, osfs.ErrInvalidControlPath) || errors.Is(err, osfs.ErrControlPathTooLong) {
-		return domi18n.WrapSentinel(ports.ErrInvalidArgument, err)
-	}
-	return err
 }

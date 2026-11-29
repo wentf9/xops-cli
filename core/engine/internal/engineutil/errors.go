@@ -72,6 +72,8 @@ var (
 	ErrCorruptData              = domi18n.Sentinel(domi18n.KeyEngineCorruptData)
 	ErrLimitExceeded            = domi18n.Sentinel(domi18n.KeyEngineLimitExceeded)
 	ErrUnsupported              = domi18n.Sentinel(domi18n.KeyEngineUnsupported)
+	ErrCanonicalizeFailed       = ucinv.ErrCanonicalizeFailed
+	ErrEscapeDisconnected       = ucsess.ErrEscapeDisconnected
 )
 
 // ZeroVal 返回任意类型 T 的零值。

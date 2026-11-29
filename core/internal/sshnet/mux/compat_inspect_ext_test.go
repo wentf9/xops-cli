@@ -118,19 +118,9 @@ func verifyInspectAndChannels(
 	ep netaddr.Endpoint,
 	wantUser option.Username,
 ) error {
-	// 1. 时钟推进 15s 后查询 conninfo：uptime==15s, idle<=uptime, persistRemaining==45s。
-	clk.Advance(15 * time.Second)
-	info, err := ports.QueryMuxConnInfo(ctx, m, sockPath)
-	if err != nil {
+	if err := verifyInitialAndAdvancedConnInfo(ctx, m, clk, sockPath, dig, ep, wantUser); err != nil {
 		return err
 	}
-	if err := assertConnInfo(info, 4242, 2, ep, dig, wantUser, 15*time.Second, 15*time.Second); err != nil {
-		return err
-	}
-	if rem, ok := info.PersistRemaining().Get(); !ok || rem.Std() != 45*time.Second {
-		return errors.New("ControlPersist 剩余时长计算错误")
-	}
-
 	// 2. 开启本地转发并推进 5s，校验 Control(ConnInfo/Channels) 与 MuxTransportConn.ActiveChannels。
 	fwdSpec, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:0", "10.0.0.5:80")
 	openReq, _ := ports.NewMuxControlRequest(ports.MuxActionForward, sockPath, algebraic.Some(fwdSpec))
@@ -145,27 +135,54 @@ func verifyInspectAndChannels(
 	if info2.Uptime().Std() != 20*time.Second || info2.Idle().Std() != 5*time.Second {
 		return errors.New("活跃操作后 uptime/idle 时间推进不符合预期")
 	}
-
 	mc, err := m.DialMux(ctx, sockPath, dig, ep)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = mc.Close() }()
-	snap, err := ports.QueryConnActiveChannels(ctx, mc)
-	if err != nil || !snap.IsValid() || len(snap.Forwards()) != 1 {
-		return errors.Join(errors.New("ActiveChannels 应包含 1 条活跃转发"), err)
+	if snap, sErr := ports.QueryConnActiveChannels(ctx, mc); sErr != nil || !snap.IsValid() || len(snap.Forwards()) != 1 {
+		return errors.Join(errors.New("ActiveChannels 应包含 1 条活跃转发"), sErr)
 	}
-	// 通过 Control 接口触发 MuxActionConnInfo 与 MuxActionChannels。
 	for _, act := range []ports.MuxControlAction{ports.MuxActionConnInfo, ports.MuxActionChannels} {
 		req, _ := ports.NewMuxControlRequest(act, sockPath, algebraic.None[ports.ForwardSpec]())
-		resp, cErr := m.Control(ctx, req)
-		if cErr != nil || !resp.Alive() || resp.MasterPID() != 4242 {
+		if resp, cErr := m.Control(ctx, req); cErr != nil || !resp.Alive() || resp.MasterPID() != 4242 {
 			return errors.Join(errors.New("Control("+act.String()+") 失败"), cErr)
 		}
 	}
 	exitReq, _ := ports.NewMuxControlRequest(ports.MuxActionExit, sockPath, algebraic.None[ports.ForwardSpec]())
 	_, err = m.Control(ctx, exitReq)
 	return err
+}
+
+func verifyInitialAndAdvancedConnInfo(
+	ctx context.Context,
+	m *mux.MuxSocket,
+	clk *sim.SimClock,
+	sockPath pathalg.LocalSourcePath,
+	dig plan.HopDigest,
+	ep netaddr.Endpoint,
+	wantUser option.Username,
+) error {
+	// 0. S2-Note-2：先执行一次只读 conninfo 同步，确保 Serve 已完成 startedAt := m.now() 初始化且未推进虚拟时钟，
+	// 彻底消除 close(ready) 与 startedAt 采样间的调度竞态（QueryConnInfo 不刷新 lastActivityAt）。
+	if initInfo, err := ports.QueryMuxConnInfo(ctx, m, sockPath); err != nil {
+		return err
+	} else if initInfo.Uptime().Std() != 0 || initInfo.Idle().Std() != 0 {
+		return errors.New("初始 conninfo 的 uptime/idle 应均为 0")
+	}
+	// 1. 时钟推进 15s 后查询 conninfo：uptime==15s, idle<=uptime, persistRemaining==45s。
+	clk.Advance(15 * time.Second)
+	info, err := ports.QueryMuxConnInfo(ctx, m, sockPath)
+	if err != nil {
+		return err
+	}
+	if err := assertConnInfo(info, 4242, 2, ep, dig, wantUser, 15*time.Second, 15*time.Second); err != nil {
+		return err
+	}
+	if rem, ok := info.PersistRemaining().Get(); !ok || rem.Std() != 45*time.Second {
+		return errors.New("ControlPersist 剩余时长计算错误")
+	}
+	return nil
 }
 
 func assertConnInfo(

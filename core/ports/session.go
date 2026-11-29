@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
@@ -71,16 +72,18 @@ type ForwardHandle interface {
 }
 
 // ForwardBindOptionsSpec 是构造不可变 ForwardBindOptions 的显式入参规格。
-// 四字段遵循对称覆写幺半群语义：GatewayPortsUnset、AddressFamilyUnset 与 Option.None 表示不覆写，
-// 继承 Forwarder.Config 构造默认策略（其零值本身 fail-closed 为 GatewayPortsNo / unlink=false / mask=0177 / af=any）。
+// 五字段遵循对称覆写幺半群语义：GatewayPortsUnset、AddressFamilyUnset 与 Option.None 表示不覆写，
+// 继承 Forwarder.Config 构造默认策略（其零值本身 fail-closed 为 GatewayPortsNo / unlink=false / mask=0177 / af=any）；
+// ConfineUnixRoot 非空时强制本地 AF_UNIX 绑定受限于指定非根绝对目录（防软链逃逸，ADR-019 v2.2 S3-Q4b）。
 type ForwardBindOptionsSpec struct {
 	GatewayPorts          option.GatewayPortsMode                      `json:"gateway_ports,omitzero"`
 	StreamLocalBindUnlink algebraic.Option[bool]                       `json:"stream_local_bind_unlink,omitzero"`
 	StreamLocalBindMask   algebraic.Option[option.StreamLocalBindMask] `json:"stream_local_bind_mask,omitzero"`
 	AddressFamily         option.AddressFamily                         `json:"address_family,omitzero"`
+	ConfineUnixRoot       algebraic.Option[pathalg.LocalDir]           `json:"confine_unix_root,omitzero"`
 }
 
-// ForwardBindOptions 封装经校验的本地隧道转发绑定策略（GatewayPorts、StreamLocal 掩码/摘除与 AddressFamily 策略）；零值恒无效（fail-closed）。
+// ForwardBindOptions 封装经校验的本地隧道转发绑定策略（GatewayPorts、StreamLocal 掩码/摘除、AddressFamily 与可选 Unix 沙箱根）；零值恒无效（fail-closed）。
 // 合法实例允许携带 GatewayPortsUnset、AddressFamilyUnset 与 Option.None 表示继承适配器默认策略，显式设值时才覆写对应维度。
 //
 //xops:opaque
@@ -90,16 +93,16 @@ type ForwardBindOptions struct {
 	valid bool
 }
 
-// DefaultForwardBindOptions 返回全维度不覆写的合法绑定策略（GatewayPortsUnset、Unlink=None、Mask=None、AddressFamilyUnset），
+// DefaultForwardBindOptions 返回全维度不覆写的合法绑定策略（GatewayPortsUnset、Unlink=None、Mask=None、AddressFamilyUnset、ConfineUnixRoot=None），
 // 继承 Forwarder.Config 默认策略（零值最严为 GatewayPortsNo / unlink=false / mask=0177 / af=any）。
 func DefaultForwardBindOptions() ForwardBindOptions {
 	return ForwardBindOptions{valid: true}
 }
 
 // NewForwardBindOptions 校验并构造不可变 ForwardBindOptions：保留 GatewayPortsUnset 与 AddressFamilyUnset（继承适配器默认）
-// 及显式合法枚举值，拒绝未知枚举值、无效 StreamLocalBindMask 或产出 0000 全零不可访问套接字的 0777 掩码。
+// 及显式合法枚举值，拒绝未知枚举值、无效 StreamLocalBindMask、0777 掩码以及非绝对或根级 ConfineUnixRoot。
 func NewForwardBindOptions(spec ForwardBindOptionsSpec) (ForwardBindOptions, error) {
-	if err := pc.ValidateForwardBindOptions(spec.GatewayPorts, spec.StreamLocalBindMask, spec.AddressFamily, ErrInvalidArgument); err != nil {
+	if err := pc.ValidateForwardBindOptions(spec.GatewayPorts, spec.StreamLocalBindMask, spec.AddressFamily, spec.ConfineUnixRoot, ErrInvalidArgument); err != nil {
 		return ForwardBindOptions{}, err
 	}
 	return ForwardBindOptions{s: spec, valid: true}, nil
@@ -107,7 +110,8 @@ func NewForwardBindOptions(spec ForwardBindOptionsSpec) (ForwardBindOptions, err
 func (o ForwardBindOptions) IsValid() bool {
 	return o.valid && pc.IsValidForwardBindGatewayPorts(o.s.GatewayPorts) &&
 		pc.IsValidForwardBindMask(o.s.StreamLocalBindMask) &&
-		pc.IsValidForwardBindAddressFamily(o.s.AddressFamily)
+		pc.IsValidForwardBindAddressFamily(o.s.AddressFamily) &&
+		pc.IsValidForwardBindConfineRoot(o.s.ConfineUnixRoot)
 }
 func (o ForwardBindOptions) IsZero() bool { return !o.IsValid() }
 func (o ForwardBindOptions) GatewayPorts() option.GatewayPortsMode {
@@ -122,11 +126,15 @@ func (o ForwardBindOptions) StreamLocalBindMask() algebraic.Option[option.Stream
 func (o ForwardBindOptions) AddressFamily() option.AddressFamily {
 	return pc.OrZero(o.IsValid(), o.s.AddressFamily)
 }
+func (o ForwardBindOptions) ConfineUnixRoot() algebraic.Option[pathalg.LocalDir] {
+	return pc.OrZero(o.IsValid(), o.s.ConfineUnixRoot)
+}
 func (o ForwardBindOptions) Equal(other ForwardBindOptions) bool {
 	return o.IsValid() && other.IsValid() && o.s.GatewayPorts == other.s.GatewayPorts &&
 		o.s.AddressFamily == other.s.AddressFamily &&
 		pc.OptEqualFunc(o.s.StreamLocalBindUnlink, other.s.StreamLocalBindUnlink, func(a, b bool) bool { return a == b }) &&
-		pc.OptEqualFunc(o.s.StreamLocalBindMask, other.s.StreamLocalBindMask, option.StreamLocalBindMask.Equal)
+		pc.OptEqualFunc(o.s.StreamLocalBindMask, other.s.StreamLocalBindMask, option.StreamLocalBindMask.Equal) &&
+		pc.OptEqualFunc(o.s.ConfineUnixRoot, other.s.ConfineUnixRoot, pathalg.LocalDir.Equal)
 }
 
 // ForwarderPort 定义 SSH 端口转发（-L/-R/-D）、StreamLocal 与 TUN 启动出站端口（P3-T2 <-> P4-T2 sshnet/forward）。

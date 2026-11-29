@@ -40,7 +40,11 @@ type ServicesWireInput struct {
 	OperatorReadFS               ports.OperatorReadFS
 	Env                          ports.EnvPort
 	Terminal                     ports.TerminalPort
+	Process                      ports.ProcessPort
 	OpenSSH                      ports.OpenSSHConfigSource
+	CanonicalResolver            ports.CanonicalResolverPort
+	DiagnosticSink               ports.DiagnosticSink
+	DisallowForwardAgent         bool
 	Interaction                  ports.InteractionPort
 	Vault                        ports.SecretVault
 	VaultControl                 ports.VaultControlPort
@@ -66,11 +70,12 @@ type ServicesWireInput struct {
 	Ports                        ResolvedPorts
 }
 
-// AssembledServices 保存已完整接线的 6 大用例服务及物理零 OperatorReadFS 的 MCP 沙箱视图。
+// AssembledServices 保存已完整接线的 6 大用例服务及物理沙箱隔离（0 OperatorReadFS / 0 ForwardAgent）的 MCP 视图。
 type AssembledServices struct {
 	Inventory     *ucinv.Service
 	Credential    *uccred.Service
 	Session       *ucsess.Service
+	MCPSession    *ucsess.Service
 	Transfer      *uctrans.Service
 	MCPTransfer   *uctrans.Service
 	Automation    *ucauto.Service
@@ -99,18 +104,43 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		VaultControlRouter: in.VaultControlRouter,
 		KeySigner:          in.Ports.KeySigner, Interaction: in.Interaction, Credential: out.Credential,
 		Clock: in.Clock, Entropy: in.Entropy, Importers: in.Importers, KnownStores: in.KnownStores,
-		DefaultEnrollTTL: in.DefaultEnrollTTL.OrElse(engineutil.ZeroVal[algebraic.Duration]()),
+		DefaultEnrollTTL:  in.DefaultEnrollTTL.OrElse(engineutil.ZeroVal[algebraic.Duration]()),
+		CanonicalResolver: in.CanonicalResolver, DiagnosticSink: in.DiagnosticSink,
 	}); err != nil {
 		return AssembledServices{}, engineutil.WrapInitErr("inventory service", err)
 	}
 	bridge.inv.Store(out.Inventory)
-	if out.Session, err = ucsess.NewService(ucsess.ServiceConfig{
+	sCfg := ucsess.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, DefaultExecution: in.DefaultExecution,
-		Env: in.Env, Terminal: in.Terminal, Escalator: in.Ports.Escalator, Vault: in.Vault,
+		Env: in.Env, Process: in.Process, Terminal: in.Terminal, Escalator: in.Ports.Escalator, Vault: in.Vault,
 		Interaction: in.Interaction, ShellProbe: in.Ports.ShellProbe, Forwarder: in.Ports.Forwarder,
-		TUNDevice: in.TUNDevice, MuxSocket: in.Ports.MuxSocket,
-	}); err != nil {
+		TUNDevice: in.TUNDevice, MuxSocket: in.Ports.MuxSocket, DiagnosticSink: in.DiagnosticSink,
+		DisallowForwardAgent: in.DisallowForwardAgent,
+	}
+	if out.Session, err = ucsess.NewService(sCfg); err != nil {
 		return AssembledServices{}, engineutil.WrapInitErr("session service", err)
+	}
+	// 始终独立构造 MCP 沙箱会话视图（严禁复用 out.Session 别名，ADR-019 v2.2 S3-Q1）：
+	// 物理锁死 DisallowForwardAgent / DisallowNativeMux / ForcedMuxForwardBindOptions / 隔离 MCPForwarder 及 0 Terminal/Interaction/Process。
+	mcpBindOpts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
+		GatewayPorts:          option.GatewayPortsNo,
+		StreamLocalBindUnlink: algebraic.Some(false),
+	})
+	if err != nil {
+		return AssembledServices{}, engineutil.WrapInitErr("MCP sandbox bind options", err)
+	}
+	mcpSessCfg := sCfg
+	mcpSessCfg.DisallowForwardAgent = true
+	mcpSessCfg.DisallowNativeMux = true
+	mcpSessCfg.ForcedMuxForwardBindOptions = algebraic.Some(mcpBindOpts)
+	mcpSessCfg.Terminal = nil
+	mcpSessCfg.Interaction = nil
+	mcpSessCfg.Process = nil
+	if in.Ports.MCPForwarder != nil {
+		mcpSessCfg.Forwarder = in.Ports.MCPForwarder
+	}
+	if out.MCPSession, err = ucsess.NewService(mcpSessCfg); err != nil {
+		return AssembledServices{}, engineutil.WrapInitErr("MCP sandbox session service", err)
 	}
 	if err = assembleTransferAutoObs(in, &out); err != nil {
 		return AssembledServices{}, err
@@ -131,7 +161,8 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 	aCfg := ucauto.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Entropy: in.Entropy, Env: in.Env, ScopedFS: in.ScopedFS,
 		OperatorReadFS: in.OperatorReadFS, Inventory: out.Inventory, ShellProbe: in.Ports.ShellProbe, Escalator: in.Ports.Escalator,
-		Vault: in.Vault, Interaction: in.Interaction, SystemBus: in.Bus, DefaultExecution: in.DefaultExecution,
+		Vault: in.Vault, Interaction: in.Interaction, SystemBus: in.Bus, DiagnosticSink: in.DiagnosticSink,
+		DisallowForwardAgent: in.DisallowForwardAgent, DefaultExecution: in.DefaultExecution,
 		DefaultConcurrency: in.AutomationDefaultConcurrency, MaxScriptBytes: in.AutomationMaxScriptBytes,
 		MaxTemplateBytes: in.AutomationMaxTemplateBytes, MaxCopyBytes: in.AutomationMaxCopyBytes,
 	}
@@ -139,7 +170,8 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 		return engineutil.WrapInitErr("automation service", err)
 	}
 	out.MCPAutomation = out.Automation
-	if in.OperatorReadFS != nil || in.Interaction != nil {
+	if !in.DisallowForwardAgent || in.OperatorReadFS != nil || in.Interaction != nil {
+		aCfg.DisallowForwardAgent = true
 		aCfg.OperatorReadFS = nil
 		aCfg.Interaction = nil
 		if out.MCPAutomation, err = ucauto.NewService(aCfg); err != nil {

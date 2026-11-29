@@ -60,7 +60,7 @@ func (d *Dialer) DialHop(ctx context.Context, hop plan.HopSpec, hopDigest plan.H
 		clock:                d.clock,
 		openRemoteFS:         d.openRemoteFS,
 		agent:                d.agent,
-		disallowForwardAgent: d.disallowForwardAgent,
+		disallowForwardAgent: d.disallowForwardAgent || !hop.Transport().ForwardAgent(),
 		defaultAgentSpec:     defaultAgent,
 		identityAgentDisable: agentDisabled,
 		diagSink:             d.diagSink,

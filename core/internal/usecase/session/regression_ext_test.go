@@ -307,7 +307,7 @@ func assertPostGateAuditFailureEmitsFailedCompletedEvent(t *testing.T) {
 		bus.Close()
 	}()
 	pol, _ := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
-		ApprovalThreshold: security.RiskModerate,
+		ApprovalThreshold: security.RiskDangerous,
 		NoElicitFallback:  gate.NoElicitFallbackDeny,
 	})
 	g, err := gate.NewGate(gate.GateConfig{

@@ -4,11 +4,13 @@ import (
 	"context"
 	"io"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 )
@@ -73,7 +75,7 @@ func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (
 		if err != nil {
 			return notStartedOutcome(execution.StartPhaseValidate, "invalid_request_tty", err), err
 		}
-		resolved, err := e.resolveTargetRef(c, req.Target, req.TargetSpec, req.CLIOptions)
+		resolved, err := e.resolveTargetInput(c, req.TargetInput)
 		if err != nil {
 			err = mapEngineError(err)
 			return notStartedOutcome(execution.StartPhaseValidate, "resolve_target_failed", err), err
@@ -139,7 +141,7 @@ func (e *Engine) ClosePTY(ctx context.Context, handle plan.ManagedHandle[plan.Ki
 	return callSessErr(e, ctx, (*ucsess.Service).ClosePTY, handle)
 }
 
-// StartForward / ActivateSSHPolicyForwards / InspectForward / StopForward / StartControlMaster / InspectControlMaster / TouchControlMaster / StopControlMaster / ProbeMux / ControlMux / RunMuxProxy。
+// StartForward / ActivateSSHPolicyForwards / InspectForward / StopForward / StartControlMaster / InspectControlMaster / TouchControlMaster / StopControlMaster / ProbeMux / QueryMuxConnInfo / QueryMuxChannels / ControlMux / RunMuxProxy。
 func (e *Engine) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
 	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ForwardInfo, error) {
 		return e.session.StartForward(c, ucsess.StartForwardRequest{
@@ -158,7 +160,7 @@ func (e *Engine) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSHF
 		if !req.ExplicitCLI {
 			return zeroVal[SSHForwardsActivationResult](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "activate_policy_forwards"), domi18n.Str("state", "non_cli_path"))
 		}
-		resolved, err := e.resolveTargetRef(c, req.Target, req.TargetSpec, req.CLIOptions)
+		resolved, err := e.resolveTargetInput(c, req.TargetInput)
 		if err != nil {
 			return zeroVal[SSHForwardsActivationResult](), err
 		}
@@ -176,8 +178,19 @@ func (e *Engine) StopForward(ctx context.Context, handle plan.ManagedHandle[plan
 	return callSessErr(e, ctx, (*ucsess.Service).StopForward, handle)
 }
 func (e *Engine) StartControlMaster(ctx context.Context, req ControlMasterRequest) (ControlMasterInfo, error) {
-	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ControlMasterInfo, error) {
-		info, err := e.session.StartControlMaster(c, ucsess.ControlMasterRequest{Plan: r.Plan(), NodeID: r.NodeID(), Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
+	rc := req.RemoteCall
+	rc.CLIOptions = engineutil.MirrorForwardAgentIntoCLI(!rc.Target.IsZero(), rc.CLIOptions, req.ForwardAgent)
+	return runTargetOp(e, ctx, rc, func(c context.Context, r ResolvedTarget) (ControlMasterInfo, error) {
+		polOpt := req.Policy
+		if polOpt.IsNone() {
+			polOpt = algebraic.Some(r.Policy())
+		}
+		info, err := e.session.StartControlMaster(c, ucsess.ControlMasterRequest{
+			Plan: r.Plan(), NodeID: r.NodeID(), Policy: polOpt,
+			ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
+			ForwardBindOptions: req.ForwardBindOptions,
+			Risk:               req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		})
 		if err == nil && !info.ReusedExisting() {
 			if h, ok := info.Handle().Get(); ok && h.IsValid() {
 				e.muxActivity.Register(info.SocketPath().String(), h, info.Done())
@@ -201,9 +214,22 @@ func (e *Engine) ProbeMux(ctx context.Context, req MuxControlRequest) (MuxContro
 		return e.session.ProbeMux(c, toMuxReq(r, req))
 	})
 }
+func (e *Engine) QueryMuxConnInfo(ctx context.Context, req MuxControlRequest) (MuxConnInfo, error) {
+	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (MuxConnInfo, error) {
+		return e.session.QueryMuxConnInfo(c, toMuxReq(r, req))
+	})
+}
+func (e *Engine) QueryMuxChannels(ctx context.Context, req MuxControlRequest) (ActiveChannelSnapshot, error) {
+	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ActiveChannelSnapshot, error) {
+		return e.session.QueryMuxChannels(c, toMuxReq(r, req))
+	})
+}
 func (e *Engine) ControlMux(ctx context.Context, req MuxControlRequest) (MuxControlResponse, error) {
 	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (MuxControlResponse, error) {
-		return e.session.ControlMux(c, ucsess.MuxControlRequest{Target: toMuxReq(r, req), Action: req.Action, Forward: req.Forward})
+		return e.session.ControlMux(c, ucsess.MuxControlRequest{
+			Target: toMuxReq(r, req), Action: req.Action, Forward: req.Forward,
+			Forwards: req.Forwards, ExitOnForwardFailure: req.ExitOnForwardFailure,
+		})
 	})
 }
 func (e *Engine) RunMuxProxy(ctx context.Context, req MuxControlRequest, stdin io.ReadCloser, stdout io.Writer) error {

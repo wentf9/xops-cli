@@ -32,6 +32,7 @@ var (
 	ErrControlMasterDisabled  = sessplan.ErrControlMasterDisabled
 	ErrMuxMasterUnavailable   = sessplan.ErrMuxMasterUnavailable
 	ErrMuxPersistExpired      = sessplan.ErrMuxPersistExpired
+	ErrEscapeDisconnected     = sessplan.ErrEscapeDisconnected
 )
 
 // RequestTTYMode 标识 SSH 伪终端分配策略（对应 OpenSSH RequestTTY auto/yes/no/force 与 -t/-tt/-T）；

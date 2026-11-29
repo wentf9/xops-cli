@@ -12,6 +12,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -23,6 +24,7 @@ type effectiveForwardOptions struct {
 	streamLocalBindUnlink bool
 	streamLocalFilePerm   fs.FileMode
 	streamLocalPeerPolicy osfs.SocketPeerPolicy
+	confineUnixRoot       algebraic.Option[pathalg.LocalDir]
 	addressFamily         option.AddressFamily
 }
 
@@ -60,13 +62,47 @@ func (f *Forwarder) resolveEffectiveOptions(opts ports.ForwardBindOptions) (effe
 	if err != nil {
 		return effectiveForwardOptions{}, err
 	}
+	confineRoot, err := resolveConfineUnixRoot(f.confineUnixRoot, opts.ConfineUnixRoot())
+	if err != nil {
+		return effectiveForwardOptions{}, err
+	}
 	return effectiveForwardOptions{
 		gatewayPorts:          gw,
 		streamLocalBindUnlink: unlink,
 		streamLocalFilePerm:   filePerm,
 		streamLocalPeerPolicy: peerPolicy,
+		confineUnixRoot:       confineRoot,
 		addressFamily:         af,
 	}, nil
+}
+
+// resolveConfineUnixRoot 单调合并 Forwarder 级沙箱上限与单次绑定选项的 ConfineUnixRoot：
+// 上限非空时，请求省略则继承上限，请求越出上限时 fail-closed 返回 ErrPermissionDenied。
+func resolveConfineUnixRoot(
+	ceiling, req algebraic.Option[pathalg.LocalDir],
+) (algebraic.Option[pathalg.LocalDir], error) {
+	ceil, hasCeil := ceiling.Get()
+	if !hasCeil {
+		return req, nil
+	}
+	if _, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{ConfineUnixRoot: ceiling}); err != nil {
+		return algebraic.None[pathalg.LocalDir](), err
+	}
+	r, hasReq := req.Get()
+	if !hasReq {
+		return ceiling, nil
+	}
+	if ceil.Equal(r) {
+		return req, nil
+	}
+	within, err := osfs.IsPathWithinRoot(r.String(), ceil.String())
+	if err != nil {
+		return algebraic.None[pathalg.LocalDir](), err
+	}
+	if !within {
+		return algebraic.None[pathalg.LocalDir](), domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", r.String()))
+	}
+	return req, nil
 }
 
 // resolveStreamLocalBindPolicy 将 OpenSSH StreamLocalBindMask 八进制掩码（0000..0777）转换为受控 Unix 文件权限

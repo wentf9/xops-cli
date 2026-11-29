@@ -32,6 +32,7 @@ func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ports.ForwardBind
 		GatewayPorts:          pol.GatewayPorts(),
 		StreamLocalBindUnlink: algebraic.Some(pol.StreamLocalBindUnlink()),
 		StreamLocalBindMask:   algebraic.Some(pol.StreamLocalBindMask()),
+		AddressFamily:         pol.AddressFamily(),
 	}))
 }
 
@@ -42,4 +43,40 @@ func NewApprovalSubmission(verdict security.Verdict, envelopeDigest security.Dig
 		return ZeroVal[gate.ApprovalSubmission](), MapEngineError(err)
 	}
 	return MapRes(gate.NewApprovalSubmission(gate.ApprovalSubmissionSpec{Envelope: envelope, Response: resp}))
+}
+
+// MirrorForwardAgentIntoCLI 在未提供预解析目标且 CLIOptions 未显式设置 ForwardAgent 时，
+// 将请求级显式 ForwardAgent 镜像写入 CLIOptions，使密封跳板 hop.Transport().ForwardAgent() 与 dial.Dialer 纵深护栏保持一致（ADR-019 v2.2 S3-Q2）。
+func MirrorForwardAgentIntoCLI(
+	hasPreResolved bool,
+	cliOpts option.OptionLayer,
+	reqFA algebraic.Option[option.ForwardAgentSpec],
+) option.OptionLayer {
+	if hasPreResolved || !cliOpts.ForwardAgentSpec().IsNone() {
+		return cliOpts
+	}
+	if fa, ok := reqFA.Get(); ok && fa.IsValid() {
+		return cliOpts.WithForwardAgentSpec(fa)
+	}
+	return cliOpts
+}
+
+// ResolveSessionAgentOverrides 当会话请求未显式覆写 ForwardAgent/IdentityAgent 时，
+// 从已解析 EffectivePolicy 透传真实四态 ForwardAgentSpec（含自定义套接字路径）与 IdentityAgentSpec，
+// 避免仅靠布尔跳板位回退为 "default" 导致自定义代理路径丢失（ADR-019 v2.2 P1-1）。
+func ResolveSessionAgentOverrides(
+	pol option.EffectivePolicy,
+	reqFA algebraic.Option[option.ForwardAgentSpec],
+	reqIA algebraic.Option[option.IdentityAgentSpec],
+) (algebraic.Option[option.ForwardAgentSpec], algebraic.Option[option.IdentityAgentSpec]) {
+	fa, ia := reqFA, reqIA
+	if fa.IsNone() && pol.IsValid() {
+		if pfa := pol.ForwardAgentSpec(); pfa.IsValid() {
+			fa = algebraic.Some(pfa)
+		}
+	}
+	if ia.IsNone() && pol.IsValid() {
+		ia = pol.IdentityAgent()
+	}
+	return fa, ia
 }

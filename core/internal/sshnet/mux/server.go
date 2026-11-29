@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/mux/muxstream"
 	"github.com/wentf9/xops-cli/core/osfs"
@@ -24,16 +27,23 @@ type waitDoneProvider interface {
 //   - CTerminate (-O exit): 立即关闭转发并取消全部活跃会话与监听；
 //   - CStopListening (-O stop): 仅停止接受新连接，允许已在途的复用会话与流平滑排空完成后自然退出。
 type muxServerState struct {
-	owner            *MuxSocket
-	socketAddr       string
-	upstream         ports.TransportConn
-	forwarder        ports.ForwarderPort
-	startedAt        time.Time
-	cancelServe      context.CancelFunc
-	stopListenOnce   sync.Once
-	stopListenCh     chan struct{}
-	stoppedByControl atomic.Bool
-	upstreamDropped  atomic.Bool
+	owner              *MuxSocket
+	socketAddr         string
+	upstream           ports.TransportConn
+	forwarder          ports.ForwarderPort
+	nodeID             string
+	endpoint           netaddr.Endpoint
+	planDigest         algebraic.Option[plan.PlanDigest]
+	masterMeta         MasterMeta
+	forwardAgentPolicy ForwardAgentPolicy
+	disallowNativeMux  bool
+	forwardBindOpts    ports.ForwardBindOptions
+	startedAt          time.Time
+	cancelServe        context.CancelFunc
+	stopListenOnce     sync.Once
+	stopListenCh       chan struct{}
+	stoppedByControl   atomic.Bool
+	upstreamDropped    atomic.Bool
 
 	actMu          sync.Mutex
 	lastActivityAt time.Time
@@ -94,6 +104,17 @@ func (m *MuxSocket) Serve(
 	if !upstream.IsAlive() {
 		return ports.ErrClosed
 	}
+	return m.serveResolved(ctx, ln, upstream, forwarder, m.defaultServeState())
+}
+
+func (m *MuxSocket) serveResolved(
+	ctx context.Context,
+	//xops:borrowed
+	ln net.Listener,
+	upstream ports.TransportConn,
+	forwarder ports.ForwarderPort,
+	cfg resolvedServeState,
+) error {
 	socketAddr := ""
 	if ln.Addr() != nil {
 		socketAddr = m.resolveBoundPath(ln.Addr().String())
@@ -104,15 +125,22 @@ func (m *MuxSocket) Serve(
 
 	now := m.now()
 	st := &muxServerState{
-		owner:          m,
-		socketAddr:     socketAddr,
-		upstream:       upstream,
-		forwarder:      forwarder,
-		startedAt:      now,
-		lastActivityAt: now,
-		cancelServe:    cancelServe,
-		stopListenCh:   make(chan struct{}),
-		forwards:       make(map[string]forwardEntry),
+		owner:              m,
+		socketAddr:         socketAddr,
+		upstream:           upstream,
+		forwarder:          forwarder,
+		nodeID:             cfg.nodeID,
+		endpoint:           cfg.endpoint,
+		planDigest:         cfg.planDigest,
+		masterMeta:         cfg.masterMeta,
+		forwardAgentPolicy: cfg.forwardAgentPolicy,
+		disallowNativeMux:  cfg.disallowNativeMux,
+		forwardBindOpts:    cfg.forwardBindOpts,
+		startedAt:          now,
+		lastActivityAt:     now,
+		cancelServe:        cancelServe,
+		stopListenCh:       make(chan struct{}),
+		forwards:           make(map[string]forwardEntry),
 	}
 	defer st.closeAllForwards()
 
@@ -235,7 +263,7 @@ func (st *muxServerState) spawnClientHandler(n *conc.Nursery, conn net.Conn) err
 
 func (st *muxServerState) handleClientConn(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(st.owner.handshakeDeadline(ctx))
-	if err := muxstream.WriteHelloEx(conn, true, muxstream.AllXOpsCaps, encodeMasterHelloExts(st.owner.forwardAgentPolicy)); err != nil {
+	if err := muxstream.WriteHelloEx(conn, true, muxstream.AllXOpsCaps, encodeMasterHelloExts(st.forwardAgentPolicy)); err != nil {
 		return
 	}
 	if _, err := muxstream.ReadHello(conn); err != nil {

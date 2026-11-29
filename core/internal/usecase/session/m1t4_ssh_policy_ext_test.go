@@ -133,32 +133,51 @@ func TestSession_PersistedOpenSSHOptionsNeverImplicitlyActivated(t *testing.T) {
 	}
 }
 
-// TestSession_ForkAfterAuthenticationFailClosed 验证 fork_after_authentication=true 在显式 ssh 边界
-// 按 Go 多协程运行时限制严格失败关闭（ErrInvalidRequest + ports.ErrUnsupported，0 拨号 0 转发）。
-func TestSession_ForkAfterAuthenticationFailClosed(t *testing.T) {
+// TestSession_ForkAfterAuthenticationAndAutoSpawnProjection 验证 ADR-019 D1 策略投影：
+// PlanSSHPolicyActivation 投影 ForkAfterAuth 与仅限显式 CLI 的 AutoSpawnControlMaster，
+// 同时非 CLI 路径（ExplicitCLI=false）继续零拨号失败关闭。
+func TestSession_ForkAfterAuthenticationAndAutoSpawnProjection(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 	rig := newFullSessionRig(t, fullRigOptions{profile: gate.PolicyProfileDirectOperator})
 	defer rig.close()
 
 	pl := mustTestPlan(t, "")
-	forkPol := mustPolicyFromLayer(t, mustRichSSHPolicyLayer(t).WithForkAfterAuthentication(true))
+	ctrlPath, err := option.ParseControlPath("/tmp/xops-s3-auto.sock")
+	if err != nil {
+		t.Fatalf("ParseControlPath: %v", err)
+	}
+	persist60, err := option.ParseControlPersist("60s")
+	if err != nil {
+		t.Fatalf("ParseControlPersist: %v", err)
+	}
+	forkPol := mustPolicyFromLayer(t, mustRichSSHPolicyLayer(t).
+		WithForkAfterAuthentication(true).
+		WithControlPolicy(option.UnsetControlPolicy().
+			WithMaster(option.ControlMasterAuto).
+			WithPath(ctrlPath).
+			WithPersist(persist60)))
 
-	if _, err := ucsess.PlanSSHPolicyActivation(forkPol, false); !errors.Is(err, ucsess.ErrInvalidRequest) || !errors.Is(err, ports.ErrUnsupported) {
-		t.Fatalf("PlanSSHPolicyActivation(fork=true) 期望 ErrInvalidRequest+ErrUnsupported，实际=%v", err)
+	sshPlan, err := ucsess.PlanSSHPolicyActivation(forkPol, false)
+	if err != nil || !sshPlan.IsValid() || !sshPlan.ForkAfterAuth() || !sshPlan.AutoSpawnControlMaster() {
+		t.Fatalf("期望投影 ForkAfterAuth=true 与 AutoSpawnControlMaster=true: plan=%+v err=%v", sshPlan, err)
 	}
+	// ControlPersist=no 时 AutoSpawnControlMaster 必为 false。
+	noPersistPol := mustPolicyFromLayer(t, option.UnsetOptionLayer().WithControlPolicy(
+		option.UnsetControlPolicy().WithMaster(option.ControlMasterAuto).WithPath(ctrlPath).WithPersist(option.DisabledControlPersist()),
+	))
+	noPersistPlan, err := ucsess.PlanSSHPolicyActivation(noPersistPol, false)
+	if err != nil || noPersistPlan.ForkAfterAuth() || noPersistPlan.AutoSpawnControlMaster() {
+		t.Fatalf("ControlPersist=no 时期望 ForkAfterAuth=false 且 AutoSpawnControlMaster=false: err=%v", err)
+	}
+	// ExplicitCLI=false 即使策略带 ForkAfterAuth 仍必须零拨号失败关闭。
 	if _, err := rig.svc.ActivateSSHPolicyForwards(ctx, ucsess.ActivateSSHForwardsRequest{
-		ExplicitCLI: true, Plan: pl, Policy: forkPol,
-	}); !errors.Is(err, ucsess.ErrInvalidRequest) || !errors.Is(err, ports.ErrUnsupported) {
-		t.Fatalf("ActivateSSHPolicyForwards(fork=true) 期望 ErrInvalidRequest+ErrUnsupported，实际=%v", err)
-	}
-	if out, err := rig.svc.RunExplicitSSHSession(ctx, ucsess.ExplicitSSHSessionRequest{
-		ExplicitCLI: true, Plan: pl, Policy: forkPol,
-	}); !errors.Is(err, ucsess.ErrInvalidRequest) || !errors.Is(err, ports.ErrUnsupported) || out.Kind() != execution.OutcomeKindNotStarted {
-		t.Fatalf("RunExplicitSSHSession(fork=true) 期望 ErrInvalidRequest+ErrUnsupported+NotStarted，实际 out=%#v err=%v", out, err)
+		ExplicitCLI: false, Plan: pl, Policy: forkPol,
+	}); !errors.Is(err, ucsess.ErrInvalidRequest) {
+		t.Fatalf("ExplicitCLI=false 期望 ErrInvalidRequest，实际=%v", err)
 	}
 	if rig.dialer.DialCount() != 0 {
-		t.Fatalf("fork_after_authentication 拒绝路径严禁拨号，实际 dials=%d", rig.dialer.DialCount())
+		t.Fatalf("非 CLI 拒绝路径严禁拨号，实际 dials=%d", rig.dialer.DialCount())
 	}
 }
 

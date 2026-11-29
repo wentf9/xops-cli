@@ -132,6 +132,24 @@ func (h HopSpec) StripForIntermediateHop() HopSpec {
 	return out
 }
 
+func (h HopSpec) withoutControlPolicy() HopSpec {
+	if !h.IsValid() {
+		return HopSpec{}
+	}
+	out := h
+	out.transport = h.transport.withoutControlPolicy()
+	return out
+}
+
+func (h HopSpec) withoutForwardAgent() HopSpec {
+	if !h.IsValid() {
+		return HopSpec{}
+	}
+	out := h
+	out.transport = h.transport.withoutForwardAgent()
+	return out
+}
+
 func validateHopSpecInput(in HopSpecInput) error {
 	switch {
 	case !isValidNodeLabel(in.NodeID):

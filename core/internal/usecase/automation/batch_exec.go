@@ -80,7 +80,7 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	if maxOut == 0 || maxOut > execution.MaxAllowedOutputBytes {
 		return nil, 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRange, domi18n.Str("field", "max_output_bytes"), domi18n.Uint64("value", maxOut), domi18n.Uint64("min", 1), domi18n.Uint64("max", execution.MaxAllowedOutputBytes))
 	}
-	targets, err := s.resolveTargets(ctx, req.Targets, req.Selector, req.CLIOptions, req.ExcludeNodes, req.ExcludeTags)
+	targets, err := s.resolveBatchTargets(ctx, req)
 	if err != nil {
 		return nil, 0, 0, err
 	}

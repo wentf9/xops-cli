@@ -185,11 +185,19 @@ func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec, b
 	if m, ok := bindOpts.StreamLocalBindMask().Get(); ok && m.IsValid() {
 		maskVal = m.String()
 	}
+	afVal := "default"
+	if bindOpts.AddressFamily().IsSet() {
+		afVal = bindOpts.AddressFamily().String()
+	}
 	params := map[string]string{
 		"user":                     targetHop.Username().String(),
 		"gateway_ports":            gwVal,
 		"stream_local_bind_unlink": unlinkVal,
 		"stream_local_bind_mask":   maskVal,
+		"address_family":           afVal,
+	}
+	if root, ok := bindOpts.ConfineUnixRoot().Get(); ok && root.IsValid() {
+		params["confine_unix_root"] = root.String()
 	}
 	AppendForwardSpecBindingParams(params, spec, "direction", "local_unit", "remote_unit")
 	return params
@@ -198,29 +206,38 @@ func BuildForwardBindingParams(spec ports.ForwardSpec, targetHop plan.HopSpec, b
 // AppendForwardSpecBindingParams 将 ForwardSpec 的全维度端点与 TUN 拓扑字段写入门控绑定参数映射，
 // 供 StartForward 与 ControlMux(-O forward/cancel) 共享复用，防止两步审批 Round-2 替换转发目标端或 TUN 单元。
 func AppendForwardSpecBindingParams(params map[string]string, spec ports.ForwardSpec, dirKey, tunLocalKey, tunRemoteKey string) {
-	params[dirKey] = spec.Direction().String()
-	params["bind_addr"] = spec.BindAddr()
+	AppendPrefixedForwardSpecParams(params, "", spec, dirKey, tunLocalKey, tunRemoteKey)
+}
+
+// AppendPrefixedForwardSpecParams 按可选前缀写入 ForwardSpec 的完整拓扑参数（供批量 -O forward/cancel 确定性绑定复用）。
+func AppendPrefixedForwardSpecParams(params map[string]string, prefix string, spec ports.ForwardSpec, dirKey, tunLocalKey, tunRemoteKey string) {
+	params[prefix+dirKey] = spec.Direction().String()
+	params[prefix+"bind_addr"] = spec.BindAddr()
 	if spec.BindKind().IsValid() {
-		params["bind_kind"] = spec.BindKind().String()
+		params[prefix+"bind_kind"] = spec.BindKind().String()
 	}
 	if spec.TargetKind().IsValid() {
-		params["target_kind"] = spec.TargetKind().String()
+		params[prefix+"target_kind"] = spec.TargetKind().String()
 	}
 	if spec.TargetAddr() != "" {
-		params["target_addr"] = spec.TargetAddr()
+		params[prefix+"target_addr"] = spec.TargetAddr()
+	}
+	if spec.IsReverseDynamic() {
+		params[prefix+"reverse_dynamic"] = "true"
 	}
 	if ts, ok := spec.TUN().Get(); ok && ts.IsValid() {
-		params["tun_mode"] = ts.Mode().String()
-		params[tunLocalKey] = strconv.FormatUint(uint64(ts.LocalUnit()), 10)
-		params[tunRemoteKey] = strconv.FormatUint(uint64(ts.RemoteUnit()), 10)
+		params[prefix+"tun_mode"] = ts.Mode().String()
+		params[prefix+tunLocalKey] = strconv.FormatUint(uint64(ts.LocalUnit()), 10)
+		params[prefix+tunRemoteKey] = strconv.FormatUint(uint64(ts.RemoteUnit()), 10)
 	}
 }
 
 // DefaultForwardRisk 返回转发方向与绑定策略的默认风险等级：
-// 远端/动态/TUN 转发恒为高危；本地转发仅在回环 TCP 绑定或仅属主 Unix 掩码下保持中等风险，
+// -R（含反向动态 SOCKS5，客户端本机解析存在 SSRF 风险）/-D/TUN 转发恒为高危；
+// 本地转发仅在回环 TCP 绑定或仅属主 Unix 掩码下保持中等风险，
 // 凡启用非回环 TCP 绑定或放宽 Unix 非属主权限位（filePerm&0o077 != 0）均单调升至 security.RiskDangerous。
 func DefaultForwardRisk(spec ports.ForwardSpec, bindOpts ports.ForwardBindOptions) security.RiskLevel {
-	if spec.Direction() != ports.ForwardLocal {
+	if spec.IsReverseDynamic() || spec.Direction() != ports.ForwardLocal {
 		return security.RiskDangerous
 	}
 	switch spec.BindKind() {

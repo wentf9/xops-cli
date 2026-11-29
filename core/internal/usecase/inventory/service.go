@@ -44,6 +44,8 @@ type ServiceConfig struct {
 	Importers                []ports.FormatImporter
 	KnownStores              []string
 	DefaultEnrollTTL         algebraic.Duration
+	CanonicalResolver        ports.CanonicalResolverPort // 可选：ADR-019 E1 有界两轮 DNS 规范化解析端口（nil 时零 DNS 调用）
+	DiagnosticSink           ports.DiagnosticSink        // 可选：ADR-019 C3 无锁脱敏诊断输出接收端口（nil 时零开销）
 }
 
 // Service 是 XOps v2 全量资产管理、目标解析与首连登记用例服务；
@@ -72,6 +74,8 @@ type Service struct {
 	knownStores              []string
 	hasKnownStores           bool
 	defaultEnrollTTL         algebraic.Duration
+	canonicalResolver        ports.CanonicalResolverPort
+	diagSink                 ports.DiagnosticSink
 	pendingMu                sync.Mutex
 	activePins               map[security.OperationID][]inventory.PendingSecretRef
 	valid                    bool
@@ -107,8 +111,9 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		vaultControlRouter: cfg.VaultControlRouter,
 		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores, hasKnownStores: cfg.KnownStores != nil,
-		defaultEnrollTTL: invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
-		activePins:       make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
+		defaultEnrollTTL:  invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
+		canonicalResolver: cfg.CanonicalResolver, diagSink: cfg.DiagnosticSink,
+		activePins: make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
 	}
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
 		if svc.credSvc, err = credential.NewService(credential.ServiceConfig{

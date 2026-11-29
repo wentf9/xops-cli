@@ -221,6 +221,7 @@ func TestSession_ActivateSSHPolicyForwardsExitOnFailureSemantics(t *testing.T) {
 		GatewayPorts:          option.GatewayPortsNo,
 		StreamLocalBindUnlink: algebraic.Some(true),
 		StreamLocalBindMask:   algebraic.Some(mask0177),
+		AddressFamily:         option.AddressFamilyAny,
 	})
 	if !baseFwd.LastBindOptions().Equal(wantOpts) {
 		t.Fatalf("ActivateSSHPolicyForwards 未将策略 BindOptions 透传至 Forwarder: got=%+v want=%+v", baseFwd.LastBindOptions(), wantOpts)

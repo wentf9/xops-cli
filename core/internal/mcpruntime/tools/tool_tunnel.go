@@ -88,12 +88,28 @@ func (r *Registry) tunnelStartForward(
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
+	policyRes, err := toolutil.EnforceMCPForwardPolicy(spec, false, r.transferRoot, r.artifactRoot)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	if root, hasRoot := policyRes.ConfineUnixRoot.Get(); hasRoot {
+		if rel, hasRel := policyRes.RelDest.Get(); hasRel {
+			if err := toolutil.VerifyMCPUnixPathNoSymlink(r.scopedFS, root, rel); err != nil {
+				return protocol.CallToolResult{}, err
+			}
+		}
+	}
+	bindOpts, err := toolutil.MCPForwardBindOptions(policyRes.ConfineUnixRoot)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
 	info, err := r.session.StartForward(ctx, ucsess.StartForwardRequest{
-		Plan:     resolved.Plan(),
-		Spec:     spec,
-		NodeID:   resolved.NodeID(),
-		Risk:     risk,
-		Approval: approval,
+		Plan:        resolved.Plan(),
+		Spec:        policyRes.Spec,
+		BindOptions: algebraic.Some(bindOpts),
+		NodeID:      resolved.NodeID(),
+		Risk:        risk,
+		Approval:    approval,
 	})
 	if err != nil {
 		return protocol.CallToolResult{}, err
@@ -164,6 +180,7 @@ func (r *Registry) tunnelStartMux(
 	info, err := r.session.StartControlMaster(ctx, ucsess.ControlMasterRequest{
 		Plan:     resolved.Plan(),
 		NodeID:   resolved.NodeID(),
+		Policy:   algebraic.Some(resolved.Policy()),
 		Risk:     risk,
 		Approval: approval,
 	})
@@ -259,7 +276,11 @@ func (r *Registry) tunnelProbeOrControlMux(
 		if fErr != nil {
 			return protocol.CallToolResult{}, fErr
 		}
-		fwdOpt = algebraic.Some(fwd)
+		policyRes, fErr := toolutil.EnforceMCPForwardPolicy(fwd, muxAct == ports.MuxActionForward, r.transferRoot, r.artifactRoot)
+		if fErr != nil {
+			return protocol.CallToolResult{}, fErr
+		}
+		fwdOpt = algebraic.Some(policyRes.Spec)
 	}
 	resp, err := r.session.ControlMux(ctx, ucsess.MuxControlRequest{
 		Target:  muxReq,

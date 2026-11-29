@@ -13,7 +13,10 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-type socketFileID struct{}
+type (
+	socketFileID   struct{}
+	socketDirToken struct{}
+)
 
 func errUnsupportedPeer() (PeerCred, error) {
 	return PeerCred{}, osfsutil.WrapS(ErrUnauthorizedPeer, ErrUnsupportedPeerCred)
@@ -47,11 +50,11 @@ func verifySocketTargetBeforeDialOS(string) error { return ports.ErrUnsupported 
 func isConnRefusedOS(error) bool                  { return false }
 func isAddrInUseOS(error) bool                    { return false }
 func isSocketUnlinkRetryableOS(error) bool        { return false }
-func withSocketDirLockOS(context.Context, string, bool, func() error) error {
+func withSocketDirLockConfinedOS(context.Context, string, string, bool, func(socketDirToken) error) error {
 	return ports.ErrUnsupported
 }
 func disableUnixListenerAutoUnlinkOS(*net.UnixListener) {}
-func listenSocketLockedOS(context.Context, ControlSocketPath, resolvedSocketSlotOptions) (*net.UnixListener, socketFileID, error) {
+func listenSocketLockedOS(context.Context, ControlSocketPath, resolvedSocketSlotOptions, socketDirToken) (*net.UnixListener, socketFileID, error) {
 	return nil, socketFileID{}, ports.ErrUnsupported
 }
 func queryPeerCredFD(uintptr) (PeerCred, error)         { return errUnsupportedPeer() }

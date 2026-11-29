@@ -84,7 +84,7 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 	if err := s.validatePlaybookLocalSourceAccess(req.Playbook, req.ScopedSourceRoot); err != nil {
 		return playbookPrepared{}, err
 	}
-	targets, err := s.resolveTargets(ctx, req.Targets, algebraic.Some(req.Playbook.Target()), req.CLIOptions, nil, nil)
+	targets, err := s.resolvePlaybookTargets(ctx, req)
 	if err != nil {
 		return playbookPrepared{}, err
 	}

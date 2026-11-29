@@ -382,3 +382,76 @@ func PruneStaleSocketState[ID any](
 	}
 	return status, err
 }
+
+// ValidateConfineRootDir 校验可选 Unix 套接字沙箱根目录：必须为有效、绝对且非文件系统根级目录（拒绝 "/"、"C:/"、"." 与相对路径）。
+func ValidateConfineRootDir(dir pathalg.LocalDir, errInvalid error) error {
+	if !dir.IsValid() || !dir.IsAbs() {
+		return ErrField(errInvalid, "confine_root")
+	}
+	s := dir.String()
+	isFSRoot := (dir.Kind() == pathalg.LocalPathPOSIXAbs && s == "/") ||
+		(dir.Kind() == pathalg.LocalPathWindowsDrive && len(s) == 3 && strings.HasSuffix(s, ":/"))
+	if isFSRoot {
+		return ErrField(errInvalid, "confine_root")
+	}
+	return nil
+}
+
+// RelSegmentsUnderRoot 计算 targetDir 相对于非根绝对沙箱目录 rootDir 的逐段相对路径分量（无 OS/filepath 依赖）：
+//   - 当 targetDir 等于 rootDir 时返回 (nil, nil)；
+//   - 当任一方非绝对、为文件系统根、含 "."/".." 分量或 targetDir 逃逸出 rootDir 时，返回包装 escapeErr 的错误；
+//   - Windows 模式按大小写不敏感比对盘符与各段，自动剥离 \\?\ 长路径前缀。
+func RelSegmentsUnderRoot(rootDir, targetDir string, isWindows bool, escapeErr error) ([]string, error) {
+	rPref, rSegs, okR := splitAbsConfineDir(rootDir, isWindows)
+	tPref, tSegs, okT := splitAbsConfineDir(targetDir, isWindows)
+	if !okR || !okT || len(rSegs) == 0 || len(tSegs) < len(rSegs) || !equalConfineSeg(rPref, tPref, isWindows) {
+		return nil, domi18n.EF(escapeErr, domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", targetDir))
+	}
+	for i := range rSegs {
+		if !equalConfineSeg(rSegs[i], tSegs[i], isWindows) {
+			return nil, domi18n.EF(escapeErr, domi18n.KeyOSFSRootAccessDenied, domi18n.BoundStr("path", targetDir))
+		}
+	}
+	if len(tSegs) == len(rSegs) {
+		return nil, nil
+	}
+	return tSegs[len(rSegs):], nil
+}
+
+func splitAbsConfineDir(raw string, isWindows bool) (string, []string, bool) {
+	if raw == "" || HasForbiddenControlPathRune(raw) {
+		return "", nil, false
+	}
+	if isWindows {
+		clean := StripWin32LongPathPrefix(raw)
+		if len(clean) < 3 || !IsASCIIAlphaByte(clean[0]) || clean[1] != ':' || !IsWin32Sep(clean[2]) {
+			return "", nil, false
+		}
+		rest := strings.ReplaceAll(clean[3:], `\`, "/")
+		segs, ok := splitCleanConfineSegs(rest)
+		return strings.ToUpper(clean[:1]) + `:\`, segs, ok
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", nil, false
+	}
+	segs, ok := splitCleanConfineSegs(raw[1:])
+	return "/", segs, ok
+}
+
+func splitCleanConfineSegs(rest string) ([]string, bool) {
+	var segs []string
+	for seg := range strings.SplitSeq(rest, "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." || len(seg) > pathalg.MaxComponentBytes {
+			return nil, false
+		}
+		segs = append(segs, seg)
+	}
+	return segs, true
+}
+
+func equalConfineSeg(a, b string, isWindows bool) bool {
+	return PickIf(isWindows, strings.EqualFold(a, b), a == b)
+}

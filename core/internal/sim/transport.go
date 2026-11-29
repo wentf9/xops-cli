@@ -257,7 +257,7 @@ func (c *SimTransportConn) checkAliveOp(ctx context.Context, faultOp string) err
 // SimRemoteSession 是 simports.RemoteSession 的别名，实现 ports.RemoteSession 与 ports.SubsystemRemoteSession 及管道互斥校验。
 type SimRemoteSession = simports.RemoteSession
 
-// SimMuxSocket 实现 ports.MuxSocketPort 与具名可选接口 ports.MuxInspectPort 的零 OS 套接字纯内存仿真器。
+// SimMuxSocket 实现 ports.MuxSocketPort 与具名可选接口 ports.MuxServeOptionsPort / ports.MuxInspectPort 的零 OS 套接字纯内存仿真器。
 //
 //xops:opaque
 //xops:failclosed
@@ -267,6 +267,8 @@ type SimMuxSocket struct {
 	reg    *memtree.MuxRegistry
 	meta   map[string]*simMuxMeta
 }
+
+var _ ports.MuxServeOptionsPort = (*SimMuxSocket)(nil)
 
 // NewSimMuxSocket 创建纯内存多路复用套接字仿真器（可选绑定 dialer 以纳入连接计数与虚拟时钟）。
 func NewSimMuxSocket(dialer *SimDialer) *SimMuxSocket {
@@ -304,30 +306,59 @@ func (m *SimMuxSocket) Control(ctx context.Context, req ports.MuxControlRequest)
 	default:
 		return out, ports.ErrInvalidArgument
 	}
-	var pid uint32
-	var up ports.TransportConn
-	var fwd ports.ForwarderPort
-	var cancelH ports.ForwardHandle
-	var ok bool
-	m.withLock(func() { pid, up, fwd, cancelH, ok = m.reg.ApplyControlLocked(req) })
+	var (
+		pid      uint32
+		up       ports.TransportConn
+		fwd      ports.ForwarderPort
+		cancelH  ports.ForwardHandle
+		bindOpts ports.ForwardBindOptions
+		ok       bool
+	)
+	m.withLock(func() {
+		pid, up, fwd, cancelH, ok = m.reg.ApplyControlLocked(req)
+		bindOpts = m.effectiveBindOptsLocked(req.SocketPath().String())
+	})
 	if !ok {
 		return out, ports.ErrMuxUnavailable
 	}
 	if cancelH != nil {
 		_ = cancelH.Close()
 	}
-	if req.Action() == ports.MuxActionForward && up != nil && fwd != nil {
-		if fs, has := req.Forward().Get(); has {
-			h, fErr := fwd.StartForward(ctx, up, fs, ports.DefaultForwardBindOptions())
-			if fErr != nil {
-				return out, fErr
-			}
-			if !withLockRet(&m.simBase, false, func() bool { return m.reg.StoreForwardLocked(req.SocketPath().String(), fs, h) }) {
-				_ = h.Close()
-			}
-		}
+	if err = m.startControlForward(ctx, req, up, fwd, bindOpts); err != nil {
+		return out, err
 	}
 	return ports.NewMuxControlResponse(true, pid, req.Action().String())
+}
+
+func (m *SimMuxSocket) effectiveBindOptsLocked(sockPath string) ports.ForwardBindOptions {
+	if e := m.reg.Masters[sockPath]; e != nil && e.ServeOpts.IsValid() {
+		return e.ServeOpts.ForwardBindOptions().OrElse(ports.DefaultForwardBindOptions())
+	}
+	return ports.DefaultForwardBindOptions()
+}
+
+func (m *SimMuxSocket) startControlForward(
+	ctx context.Context,
+	req ports.MuxControlRequest,
+	up ports.TransportConn,
+	fwd ports.ForwarderPort,
+	bindOpts ports.ForwardBindOptions,
+) error {
+	if req.Action() != ports.MuxActionForward || up == nil || fwd == nil {
+		return nil
+	}
+	fs, has := req.Forward().Get()
+	if !has {
+		return nil
+	}
+	h, fErr := fwd.StartForward(ctx, up, fs, bindOpts)
+	if fErr != nil {
+		return fErr
+	}
+	if !withLockRet(&m.simBase, false, func() bool { return m.reg.StoreForwardLocked(req.SocketPath().String(), fs, h) }) {
+		_ = h.Close()
+	}
+	return nil
 }
 func (m *SimMuxSocket) DialMux(ctx context.Context, sockPath pathalg.LocalSourcePath, hopDigest plan.HopDigest, endpoint netaddr.Endpoint) (ports.TransportConn, error) {
 	if err := m.check(ctx, "mux.dial", sockPath.IsValid(), hopDigest.IsValid(), endpoint.IsValid()); err != nil {
@@ -356,7 +387,19 @@ func (m *SimMuxSocket) Serve(
 	upstream ports.TransportConn,
 	forwarder ports.ForwarderPort,
 ) error {
-	if err := m.check(ctx, "mux.serve", ln != nil, upstream != nil); err != nil {
+	return m.ServeWithOptions(ctx, ln, upstream, forwarder, ports.DefaultMuxServeOptions())
+}
+
+// ServeWithOptions 实现 ports.MuxServeOptionsPort，在 WithListener 借出的 ln 上记录单实例 MuxServeOptions 并响应控制面请求。
+func (m *SimMuxSocket) ServeWithOptions(
+	ctx context.Context,
+	//xops:borrowed
+	ln net.Listener,
+	upstream ports.TransportConn,
+	forwarder ports.ForwarderPort,
+	opts ports.MuxServeOptions,
+) error {
+	if err := m.check(ctx, "mux.serve", ln != nil, upstream != nil, opts.IsValid()); err != nil {
 		return err
 	}
 	if !upstream.IsAlive() {
@@ -366,9 +409,24 @@ func (m *SimMuxSocket) Serve(
 	if ln.Addr() != nil {
 		addr = ln.Addr().String()
 	}
-	stopCh := withLockRet(&m.simBase, (<-chan struct{})(nil), func() <-chan struct{} { return m.reg.AttachServerLocked(addr, upstream, forwarder) })
+	stopCh := withLockRet(&m.simBase, (<-chan struct{})(nil), func() <-chan struct{} {
+		return m.reg.AttachServerWithOptionsLocked(addr, upstream, forwarder, opts)
+	})
 	defer m.withLock(func() { m.reg.DetachServerLocked(addr) })
 	return memtree.RunServeWait(ctx, stopCh)
+}
+
+// MasterServeOptions 返回指定路径上当前活跃仿真 ControlMaster 绑定的单实例 MuxServeOptions（供测试断言）。
+func (m *SimMuxSocket) MasterServeOptions(sockPath pathalg.LocalSourcePath) (out ports.MuxServeOptions, ok bool) {
+	if !sockPath.IsValid() || !m.ok() {
+		return out, false
+	}
+	m.withLock(func() {
+		if e := m.reg.Masters[sockPath.String()]; e != nil && e.ServeOpts.IsValid() {
+			out, ok = e.ServeOpts, true
+		}
+	})
+	return out, ok
 }
 
 // WithListener 在同步闭包内借出带失效哨兵的纯内存 net.Listener，退出时自动失效并注销（兼容含 ':' 路径）。

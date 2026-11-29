@@ -192,6 +192,58 @@ func (p SealedConnectionPlan) Prefix(count int) (SealedConnectionPlan, error) {
 	return SealedConnectionPlan{hops: subHops, hopDigests: subDigests, planDigest: pd, valid: true}, nil
 }
 
+// WithoutLeafControlPolicy 返回仅剥离末跳 ControlPolicy（重置为默认禁用态 ControlMaster=no、ControlPath/ControlPersist 未设）
+// 并重算末跳 HopDigest 与顶层 PlanDigest 的不可变计划副本；全部中间跳 0..n-2 规格与前缀 HopDigest 保持比特级不变，
+// 供 ControlMaster=auto/autoask 不兼容回退或自定义 AgentSpec 直连复用公共堡垒机前缀且零每路径摘要碎片化（ADR-019 v2.2 S3-Q2）。
+func (p SealedConnectionPlan) WithoutLeafControlPolicy() (SealedConnectionPlan, error) {
+	if !p.IsValid() {
+		return SealedConnectionPlan{}, ErrInvalidConnectionPlan
+	}
+	hops := p.hops.Slice()
+	digests := p.hopDigests.Slice()
+	last := len(hops) - 1
+	hops[last] = hops[last].withoutControlPolicy()
+	var parent HopDigest
+	if last > 0 {
+		parent = digests[last-1]
+	}
+	leafDig, err := computeMerkleHopDigest(parent, hops[last])
+	if err != nil {
+		return SealedConnectionPlan{}, err
+	}
+	digests[last] = leafDig
+	neHops, err := algebraic.NonEmptyFromSlice(hops)
+	if err != nil {
+		return SealedConnectionPlan{}, domi18n.WrapSentinel(ErrInvalidConnectionPlan, err)
+	}
+	neDigests, err := algebraic.NonEmptyFromSlice(digests)
+	if err != nil {
+		return SealedConnectionPlan{}, domi18n.WrapSentinel(ErrInvalidConnectionPlan, err)
+	}
+	pd, err := computePlanDigest(uint64(len(hops)), leafDig)
+	if err != nil {
+		return SealedConnectionPlan{}, err
+	}
+	return SealedConnectionPlan{hops: neHops, hopDigests: neDigests, planDigest: pd, valid: true}, nil
+}
+
+// WithoutForwardAgent 返回在全部跳板上剥离 ForwardAgent（置为 false，保留 IdentityAgent 与其余策略不变）
+// 并重算 HopDigest 与 PlanDigest 的不可变计划副本，供 Playbook / MCP 对预解析计划实施确定性裁剪（ADR-019 v2.2）。
+func (p SealedConnectionPlan) WithoutForwardAgent() (SealedConnectionPlan, error) {
+	if !p.IsValid() {
+		return SealedConnectionPlan{}, ErrInvalidConnectionPlan
+	}
+	hops := p.hops.Slice()
+	for i := range hops {
+		hops[i] = hops[i].withoutForwardAgent()
+	}
+	neHops, err := algebraic.NonEmptyFromSlice(hops)
+	if err != nil {
+		return SealedConnectionPlan{}, domi18n.WrapSentinel(ErrInvalidConnectionPlan, err)
+	}
+	return NewSealedConnectionPlan(neHops)
+}
+
 // Equal 严格比对两份 SealedConnectionPlan 是否均有效、摘要匹配且全部跳板规格一致。
 func (p SealedConnectionPlan) Equal(o SealedConnectionPlan) bool {
 	return p.IsValid() && o.IsValid() &&

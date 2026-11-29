@@ -454,9 +454,11 @@ func TestEngine_ReconcileCrashedAuditsAndStrictAgentGateHalted(t *testing.T) {
 	srv := newLoopbackSSHServer(t, clientPub)
 
 	var onHaltCalls atomic.Int32
+	gCfg := engine.DefaultGuardrailConfig()
+	gCfg.ApprovalThreshold = security.RiskDangerous
 	eng, err := engine.New(engine.Config{
 		Profile:        engine.PolicyProfileStrictAgent,
-		Guardrail:      engine.DefaultGuardrailConfig(),
+		Guardrail:      gCfg,
 		Clock:          rig.clk,
 		Entropy:        rig.rng.Fork(),
 		AuditSink:      rig.auditSink,

@@ -5,7 +5,9 @@ package tck
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +34,9 @@ type TerminalFixture struct {
 	ExpectedRelayInput string
 	// ExpectResizeCount 指定预期在 Relay 中触发 onResize 的最少次数（0 表示不强制）。
 	ExpectResizeCount int
+	// VerifyConcurrentWrite 显式置为 true 时验证 TerminalHandle.Write 与 Relay 并发调用的竞态安全契约（ADR-019 v2.2 S3-Q4a）；
+	// 零值默认为 false，保持渐进兼容（S3 对 SimTerminalPort 启用，S4-T1 对宿主 sys.terminalHandle 同步启用）。
+	VerifyConcurrentWrite bool
 }
 
 // InteractionFixture 描述 InteractionPort 契约测试夹具。
@@ -70,6 +75,12 @@ func RunTerminalSuite(t *testing.T, fx TerminalFixture) {
 		}
 		verifyTerminalOptionalExtensions(t, term)
 	})
+	if fx.ExpectInteractive && fx.VerifyConcurrentWrite {
+		t.Run("ConcurrentWriteDuringRelay", func(t *testing.T) {
+			defer VerifyNoLeaks(t)
+			verifyTerminalConcurrentWriteDuringRelay(t, fx)
+		})
+	}
 }
 
 func verifyInteractiveTerminalRawScope(t *testing.T, fx TerminalFixture, term ports.TerminalPort, suspendAllowed bool) {
@@ -140,6 +151,89 @@ func verifyTerminalHalfCloseAndRemoteEOF(t *testing.T, fx TerminalFixture) {
 		})
 		requireNoErr(t, err, "Relay(remote EOF first with blocking localIn)")
 	}
+}
+
+type concurrentRelayInSink struct {
+	readyOnce sync.Once
+	readyCh   chan struct{}
+	burstOnce sync.Once
+	onBurst   func()
+}
+
+func (s *concurrentRelayInSink) trigger() {
+	s.readyOnce.Do(func() { close(s.readyCh) })
+	s.burstOnce.Do(s.onBurst)
+}
+func (s *concurrentRelayInSink) Write(p []byte) (int, error) { s.trigger(); return len(p), nil }
+func (s *concurrentRelayInSink) Close() error                { s.trigger(); return nil }
+
+type chunkedConcurrentReader struct {
+	readyCh <-chan struct{}
+	waited  bool
+	rem     int
+}
+
+func (r *chunkedConcurrentReader) Read(p []byte) (int, error) {
+	if !r.waited {
+		r.waited = true
+		<-r.readyCh
+	}
+	if r.rem <= 0 {
+		return 0, io.EOF
+	}
+	r.rem--
+	return copy(p, "remote-stream-chunk\n"), nil
+}
+
+//xops:syncclosure
+func withConcurrentWriteRelayHook(writeNotice func() error, fn func(remoteIn io.WriteCloser, remoteOut io.Reader) error) error {
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	readyCh := make(chan struct{})
+	inSink := &concurrentRelayInSink{
+		readyCh: readyCh,
+		onBurst: func() {
+			for range 32 {
+				recordErr(writeNotice())
+			}
+		},
+	}
+	outSrc := &chunkedConcurrentReader{readyCh: readyCh, rem: 64}
+	defer func() { inSink.onBurst = nil }()
+	err := fn(inSink, outSrc)
+	errMu.Lock()
+	defer errMu.Unlock()
+	return cmp.Or(err, firstErr)
+}
+
+func verifyTerminalConcurrentWriteDuringRelay(t *testing.T, fx TerminalFixture) {
+	t.Helper()
+	term := fx.NewTerminal(t)
+	err := term.WithRawTerminal(context.Background(), func(h ports.TerminalHandle) error {
+		return withConcurrentWriteRelayHook(
+			func() error {
+				_, wErr := h.Write([]byte("concurrent-notice\n"))
+				return wErr
+			},
+			func(remoteIn io.WriteCloser, remoteOut io.Reader) error {
+				return h.Relay(context.Background(), remoteIn, remoteOut, func(context.Context, ports.TerminalSize) error {
+					_, wErr := h.Write([]byte("concurrent-resize-notice\n"))
+					return wErr
+				})
+			},
+		)
+	})
+	requireNoErr(t, err, "TerminalHandle.Write concurrent with Relay")
 }
 
 func verifyTerminalRelay(t *testing.T, h ports.TerminalHandle, wantIn string, minResizes int) error {

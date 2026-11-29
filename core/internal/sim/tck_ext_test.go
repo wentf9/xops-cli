@@ -464,10 +464,11 @@ func TestSim_TCK_SystemPorts(t *testing.T) {
 				tp.SetBlockInputAfterData(true)
 				return tp
 			},
-			ExpectInteractive:  true,
-			ExerciseSuspend:    true,
-			ExpectedRelayInput: "local-input-ok",
-			ExpectResizeCount:  1,
+			ExpectInteractive:     true,
+			ExerciseSuspend:       true,
+			ExpectedRelayInput:    "local-input-ok",
+			ExpectResizeCount:     1,
+			VerifyConcurrentWrite: true,
 		})
 	})
 

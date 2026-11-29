@@ -60,6 +60,8 @@ type ServerConfig struct {
 
 	// ScopedFS 为基于 os.Root 的沙箱本地文件系统端口（物理禁止 OperatorReadFS）。
 	ScopedFS ports.ScopedRootFS
+	// DiagnosticSink 为可选轻量脱敏诊断通道（严禁持锁调用）。
+	DiagnosticSink ports.DiagnosticSink
 	// TransferRoot 可选指定 MCP 流式传输本地下载/沙箱源根目录（位于 ScopedFS 管控下）。
 	TransferRoot algebraic.Option[pathalg.LocalDir]
 	// ArtifactRoot 可选指定 GUI 截图产物沙箱根目录（未设置时回退 TransferRoot）。
@@ -216,16 +218,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, domi18n.WrapSentinel(ErrInvalidConfig, err)
 	}
 	reg, err := tools.NewRegistry(tools.RegistryConfig{
-		Gate:          cfg.Gate,
-		Inventory:     cfg.Inventory,
-		Session:       cfg.Session,
-		Transfer:      cfg.Transfer,
-		Automation:    cfg.Automation,
-		Observability: cfg.Observability,
-		ScopedFS:      cfg.ScopedFS,
-		TransferRoot:  cfg.TransferRoot,
-		ArtifactRoot:  cfg.ArtifactRoot,
-		MaxHandles:    cfg.MaxTrackedHandles,
+		Gate:           cfg.Gate,
+		Inventory:      cfg.Inventory,
+		Session:        cfg.Session,
+		Transfer:       cfg.Transfer,
+		Automation:     cfg.Automation,
+		Observability:  cfg.Observability,
+		ScopedFS:       cfg.ScopedFS,
+		DiagnosticSink: cfg.DiagnosticSink,
+		TransferRoot:   cfg.TransferRoot,
+		ArtifactRoot:   cfg.ArtifactRoot,
+		MaxHandles:     cfg.MaxTrackedHandles,
 	})
 	if err != nil {
 		return nil, domi18n.WrapSentinel(ErrInvalidConfig, err)

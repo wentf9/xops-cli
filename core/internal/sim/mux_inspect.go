@@ -81,12 +81,13 @@ func (m *SimMuxSocket) QueryConnInfo(ctx context.Context, sockPath pathalg.Local
 	}
 	var pid uint32
 	var up ports.TransportConn
+	var serveOpts ports.MuxServeOptions
 	var custom algebraic.Option[ports.MuxConnInfo]
 	var exists bool
 	m.withLock(func() {
 		key := sockPath.String()
 		if e := m.reg.Masters[key]; e != nil && e.PID > 0 {
-			exists, pid, up = true, e.PID, e.Upstream
+			exists, pid, up, serveOpts = true, e.PID, e.Upstream, e.ServeOpts
 			if meta := m.meta[key]; meta != nil {
 				custom = meta.connInfo
 			}
@@ -101,14 +102,27 @@ func (m *SimMuxSocket) QueryConnInfo(ctx context.Context, sockPath pathalg.Local
 	if up == nil {
 		return out, ports.ErrUnsupported
 	}
+	ep := up.Endpoint()
+	hopCount := uint32(1)
+	var user algebraic.Option[option.Username]
+	persist := option.UnsetControlPersist()
+	if serveOpts.IsValid() {
+		if serveOpts.Endpoint().IsValid() {
+			ep = serveOpts.Endpoint()
+		}
+		hopCount = max(serveOpts.HopCount(), 1)
+		user = serveOpts.User()
+		persist = serveOpts.Persist()
+	}
 	return ports.NewMuxConnInfo(ports.MuxConnInfoSpec{
 		MasterPID: pid,
-		Endpoint:  up.Endpoint(),
-		HopCount:  1,
+		Endpoint:  ep,
+		User:      user,
+		HopCount:  hopCount,
 		HopDigest: up.HopDigest(),
 		Uptime:    algebraic.ZeroDuration(),
 		Idle:      algebraic.ZeroDuration(),
-		Persist:   option.UnsetControlPersist(),
+		Persist:   persist,
 	})
 }
 

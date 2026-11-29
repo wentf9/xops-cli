@@ -30,6 +30,8 @@ type Authorized[C security.Capability] struct {
 	binding  security.OperationBinding
 	profile  PolicyProfileKind
 	risk     security.RiskLevel
+	decision security.DecisionKind
+	owner    Authorizer
 	recorder *outcomeRecorder
 	valid    bool         // 正向有效门控（零值恒无效，兼容 failclosed 对 atomic.Bool 检查）
 	revoked  *atomic.Bool // 退出回调或 Gate 进入 Halted 熔断态立即置 true
@@ -100,6 +102,30 @@ func (a Authorized[C]) ReportOutcome(outcome execution.ExecutionOutcome) error {
 	return a.recorder.record(outcome)
 }
 
+// WithSubAudit 在当前已获批的能力证明作用域内，为批次子操作（如批量 -O forward/cancel 的逐条提交或 LIFO 回滚）
+// 独立执行 Stage(+subOpID) -> Audit(Authorized) -> fn -> Audit(Finalized) -> Unstage(-subOpID) 同步 Fail-Closed 审计落盘，
+// 共享外层 TraceID 并复用已获批决策（零重复审批）；证明失效/吊销、门控熔断或能力不匹配时严格失败关闭。
+//
+//xops:syncclosure
+func (a Authorized[C]) WithSubAudit(
+	ctx context.Context,
+	subBinding security.OperationBinding,
+	reason string,
+	fn func(ctx context.Context) error,
+) error {
+	if err := a.Validate(); err != nil {
+		return err
+	}
+	if a.owner == nil {
+		return ErrInvalidPermit
+	}
+	capKind := security.CapabilityKindOf[C]()
+	if !subBinding.IsValid() || subBinding.Capability() != capKind {
+		return ErrCapabilityMismatch
+	}
+	return a.owner.runSubAudit(ctx, a.traceID, a.risk, a.decision, subBinding, reason, fn)
+}
+
 // Authorizer 定义物理封闭于 core/internal/gate 的能力门控授权器抽象（RFC §3.1），
 // 供用例服务与 MCP 运行时以接口依赖注入，同时由 Go 包可见性彻底封死外部伪造实现。
 type Authorizer interface {
@@ -109,9 +135,13 @@ type Authorizer interface {
 	Profile() PolicyProfileKind
 	// Policy 返回底层门控绑定的不可变护栏策略只读副本。
 	Policy() GuardrailPolicy
+	// MatchesBlockedCommands 判定命令文本切片是否命中策略命令黑名单（未初始化或已熔断时失败关闭返回 true）。
+	MatchesBlockedCommands(commandTexts []string) bool
 
 	evaluateAndAudit(ctx context.Context, req rawGateRequest) (issuedPermit, error)
 	finalizeAudit(ctx context.Context, permit issuedPermit, runErr error) error
+	//xops:syncclosure
+	runSubAudit(ctx context.Context, traceID security.TraceID, risk security.RiskLevel, decision security.DecisionKind, binding security.OperationBinding, reason string, fn func(context.Context) error) error
 	isHalted() bool
 }
 
@@ -152,6 +182,8 @@ func WithAuthorized[C security.Capability](
 		binding:  permit.binding,
 		profile:  permit.profile,
 		risk:     permit.risk,
+		decision: permit.decision,
+		owner:    g,
 		recorder: permit.recorder,
 		valid:    true,
 		revoked:  permit.revoked,

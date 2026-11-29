@@ -96,7 +96,11 @@ func StartManagedPTY(leaseCtx, revokeCtx context.Context, conn ports.TransportCo
 	if err != nil {
 		return nil, err
 	}
-	inPipe, outPipe, errPipe, err := sessplan.ClaimSessionPipes(sess)
+	if ports.UsesDirectNativeTTY(sess) {
+		_ = sess.Close()
+		return nil, domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "direct_native_tty_managed_pty"))
+	}
+	inPipe, outPipe, errPipe, err := ClaimSessionPipes(sess)
 	if err == nil {
 		// StartShell 持留 revokeCtx 驱动会话生命周期，同时挂接 leaseCtx 同步中止钩子确保建链期及时响应调用方取消。
 		stopStartAbort := sessplan.RegisterSyncAbort(leaseCtx, func() { _ = sess.Close() })

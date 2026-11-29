@@ -124,6 +124,7 @@ func (f *Forwarder) startLocalUnixListener(
 		ReplaceStale: eff.streamLocalBindUnlink,
 		FilePerm:     eff.streamLocalFilePerm,
 		PeerPolicy:   eff.streamLocalPeerPolicy,
+		ConfineRoot:  eff.confineUnixRoot,
 	}
 	if err := n.Go(func(runCtx context.Context) error {
 		defer close(h.doneCh)

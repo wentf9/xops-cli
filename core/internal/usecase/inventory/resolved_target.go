@@ -12,12 +12,14 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 )
 
-// ResolveTargetRequest 描述一次目标解析请求（兼容 Phase 2.5 只读切片并支持托管资产与显式来源覆盖）。
+// ResolveTargetRequest 描述一次目标解析请求（兼容 Phase 2.5 只读切片并支持托管资产、显式来源覆盖与 ADR-019 E1/E2 显式安全开关）。
 type ResolveTargetRequest struct {
-	Target         string
-	CLIOptions     option.OptionLayer
-	ExplicitOrigin algebraic.Option[option.OriginKind]
-	ExplicitAuth   inventory.AuthMethod
+	Target              string
+	CLIOptions          option.OptionLayer
+	ExplicitOrigin      algebraic.Option[option.OriginKind]
+	ExplicitAuth        inventory.AuthMethod
+	AllowDNSResolve     bool // ADR-019 E1：显式开启两轮 DNS 规范化（零值 false 失败关闭，保证 MCP 与离线解析零 DNS 副作用）
+	AllowFullAdHocTier4 bool // ADR-019 E2：显式允许 CLI OriginAdHoc 完整继承 Tier-4 与非规范别名升级（零值 false 失败关闭，MCP 恒为 false）
 }
 
 // ResolveStagedTargetRequest 描述基于内存叠加图索引解析尚未落盘首连暂存资产目标的请求（不写入 InventoryStore）。

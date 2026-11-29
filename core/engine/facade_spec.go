@@ -25,36 +25,47 @@ import (
 // 公开核心值类型、规格、枚举、嵌套返回子类型及零拷贝请求别名：
 // 使受 archbound 约束的 internal/entry/** 与外部宿主仅导入 core/{domain,events,conc,engine} 即可零阻塞消费全量强类型契约。
 type (
-	Revision                = ports.Revision
-	DurabilityOutcome       = ports.DurabilityOutcome
-	InventorySnapshot       = ports.InventorySnapshot
-	CrashReconcileReport    = ports.CrashReconcileReport
-	ReconcileReport         = ports.CrashReconcileReport
-	VaultState              = ports.VaultState
-	VaultUnlockMode         = ports.VaultUnlockMode
-	VaultStatus             = ports.VaultStatus
-	ForwardSpec             = ports.ForwardSpec
-	ForwardDirection        = ports.ForwardDirection
-	ForwardEndpointKind     = ports.ForwardEndpointKind
-	ForwardBindOptionsSpec  = ports.ForwardBindOptionsSpec
-	ForwardBindOptions      = ports.ForwardBindOptions
-	TUNSpec                 = ports.TUNSpec
-	TUNMode                 = ports.TUNMode
-	MuxControlAction        = ports.MuxControlAction
-	MuxControlResponse      = ports.MuxControlResponse
-	PrivilegeMethod         = ports.PrivilegeMethod
-	PrivilegeRequestSpec    = ports.PrivilegeRequestSpec
-	PrivilegeRequest        = ports.PrivilegeRequest
-	ShellProbeResult        = ports.ShellProbeResult
-	TerminalSize            = ports.TerminalSize
-	RemoteFileType          = ports.RemoteFileType
-	RemoteFileStat          = ports.RemoteFileStat
-	RemoteFileAnchor        = ports.RemoteFileAnchor
-	RemoteDirEntry          = ports.RemoteDirEntry
-	SecretPromptRequestSpec = ports.SecretPromptRequestSpec
-	SecretPromptRequest     = ports.SecretPromptRequest
-	ApprovalSubmission      = gate.ApprovalSubmission
-	HandleStatus            = pool.HandleStatus
+	Revision                  = ports.Revision
+	DurabilityOutcome         = ports.DurabilityOutcome
+	InventorySnapshot         = ports.InventorySnapshot
+	CrashReconcileReport      = ports.CrashReconcileReport
+	ReconcileReport           = ports.CrashReconcileReport
+	VaultState                = ports.VaultState
+	VaultUnlockMode           = ports.VaultUnlockMode
+	VaultStatus               = ports.VaultStatus
+	ForwardSpec               = ports.ForwardSpec
+	ForwardDirection          = ports.ForwardDirection
+	ForwardEndpointKind       = ports.ForwardEndpointKind
+	ForwardBindOptionsSpec    = ports.ForwardBindOptionsSpec
+	ForwardBindOptions        = ports.ForwardBindOptions
+	TUNSpec                   = ports.TUNSpec
+	TUNMode                   = ports.TUNMode
+	MuxControlAction          = ports.MuxControlAction
+	MuxControlResponse        = ports.MuxControlResponse
+	MuxConnInfoSpec           = ports.MuxConnInfoSpec
+	MuxConnInfo               = ports.MuxConnInfo
+	ActiveForwardSnapshotSpec = ports.ActiveForwardSnapshotSpec
+	ActiveForwardSnapshot     = ports.ActiveForwardSnapshot
+	ActiveChannelSnapshotSpec = ports.ActiveChannelSnapshotSpec
+	ActiveChannelSnapshot     = ports.ActiveChannelSnapshot
+	ProcessResultSpec         = ports.ProcessResultSpec
+	ProcessResult             = ports.ProcessResult
+	DiagnosticEventSpec       = ports.DiagnosticRecordSpec
+	DiagnosticEvent           = ports.DiagnosticRecord
+	DiagnosticSink            = ports.DiagnosticSink
+	PrivilegeMethod           = ports.PrivilegeMethod
+	PrivilegeRequestSpec      = ports.PrivilegeRequestSpec
+	PrivilegeRequest          = ports.PrivilegeRequest
+	ShellProbeResult          = ports.ShellProbeResult
+	TerminalSize              = ports.TerminalSize
+	RemoteFileType            = ports.RemoteFileType
+	RemoteFileStat            = ports.RemoteFileStat
+	RemoteFileAnchor          = ports.RemoteFileAnchor
+	RemoteDirEntry            = ports.RemoteDirEntry
+	SecretPromptRequestSpec   = ports.SecretPromptRequestSpec
+	SecretPromptRequest       = ports.SecretPromptRequest
+	ApprovalSubmission        = gate.ApprovalSubmission
+	HandleStatus              = pool.HandleStatus
 
 	ResolvedTarget                   = ucinv.ResolvedTarget
 	InventoryQueryRequest            = ucinv.QueryRequest
@@ -190,6 +201,10 @@ const (
 	MuxActionExit             = ports.MuxActionExit
 	MuxActionStop             = ports.MuxActionStop
 	MuxActionProxy            = ports.MuxActionProxy
+	MuxActionConnInfo         = ports.MuxActionConnInfo
+	MuxActionChannels         = ports.MuxActionChannels
+	DiagnosticLevelMin        = ports.DiagnosticLevelMin
+	DiagnosticLevelMax        = ports.DiagnosticLevelMax
 	RemoteFileTypeInvalid     = ports.RemoteFileTypeInvalid
 	RemoteFileRegular         = ports.RemoteFileRegular
 	RemoteFileDir             = ports.RemoteFileDir
@@ -255,9 +270,24 @@ func NewForwardBindOptions(s ForwardBindOptionsSpec) (ForwardBindOptions, error)
 }
 
 // ForwardBindOptionsFromPolicy 将已折叠四层 OpenSSH 策略投影为不可变 ForwardBindOptions，
-// 供 cmdssh 与 muxdaemon 单源复用（覆盖 GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）。
+// 供 cmdssh 与 muxdaemon 单源复用（覆盖 GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask / AddressFamily）。
 func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ForwardBindOptions, error) {
 	return engineutil.ForwardBindOptionsFromPolicy(pol)
+}
+func NewDiagnosticEvent(s DiagnosticEventSpec) (DiagnosticEvent, error) {
+	return mapRes(ports.NewDiagnosticRecord(s))
+}
+func NewMuxConnInfo(s MuxConnInfoSpec) (MuxConnInfo, error) {
+	return mapRes(ports.NewMuxConnInfo(s))
+}
+func NewActiveForwardSnapshot(s ActiveForwardSnapshotSpec) (ActiveForwardSnapshot, error) {
+	return mapRes(ports.NewActiveForwardSnapshot(s))
+}
+func NewActiveChannelSnapshot(s ActiveChannelSnapshotSpec) (ActiveChannelSnapshot, error) {
+	return mapRes(ports.NewActiveChannelSnapshot(s))
+}
+func NewProcessResult(s ProcessResultSpec) (ProcessResult, error) {
+	return mapRes(ports.NewProcessResult(s))
 }
 func NewTUNSpec(m TUNMode, l, r uint32) (TUNSpec, error) { return mapRes(ports.NewTUNSpec(m, l, r)) }
 func ParseForwardDirection(s string) (ForwardDirection, error) {
@@ -394,6 +424,8 @@ var (
 	ErrCorruptData              = engineutil.ErrCorruptData
 	ErrLimitExceeded            = engineutil.ErrLimitExceeded
 	ErrUnsupported              = engineutil.ErrUnsupported
+	ErrCanonicalizeFailed       = engineutil.ErrCanonicalizeFailed
+	ErrEscapeDisconnected       = engineutil.ErrEscapeDisconnected
 )
 
 func zeroVal[T any]() T                       { return engineutil.ZeroVal[T]() }

@@ -7,13 +7,14 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// MuxMasterEntry 记录纯内存 ControlMaster 仿真槽位的进程 PID、退出信号与可选服务端状态。
+// MuxMasterEntry 记录纯内存 ControlMaster 仿真槽位的进程 PID、退出信号、单实例服务选项与可选服务端状态。
 type MuxMasterEntry struct {
 	PID       uint32
 	StopCh    chan struct{}
 	stopOnce  sync.Once
 	Upstream  ports.TransportConn
 	Forwarder ports.ForwarderPort
+	ServeOpts ports.MuxServeOptions
 	Forwards  map[string]ports.ForwardHandle
 }
 
@@ -70,21 +71,27 @@ func (r *MuxRegistry) ReleaseListenLocked(addr string) {
 	}
 }
 
-// AttachServerLocked 为指定地址上的主进程绑定 upstream/forwarder 并返回退出信号通道。
+// AttachServerLocked 为指定地址上的主进程绑定 upstream/forwarder 并使用默认 MuxServeOptions，返回退出信号通道。
 func (r *MuxRegistry) AttachServerLocked(addr string, upstream ports.TransportConn, forwarder ports.ForwarderPort) <-chan struct{} {
+	return r.AttachServerWithOptionsLocked(addr, upstream, forwarder, ports.DefaultMuxServeOptions())
+}
+
+// AttachServerWithOptionsLocked 为指定地址上的主进程绑定 upstream/forwarder 与单实例 MuxServeOptions 并返回退出信号通道。
+func (r *MuxRegistry) AttachServerWithOptionsLocked(addr string, upstream ports.TransportConn, forwarder ports.ForwarderPort, opts ports.MuxServeOptions) <-chan struct{} {
 	e := r.Masters[addr]
 	if e == nil {
 		return nil
 	}
-	e.Upstream, e.Forwarder = upstream, forwarder
+	e.Upstream, e.Forwarder, e.ServeOpts = upstream, forwarder, opts
 	return e.StopCh
 }
 
-// DetachServerLocked 清理服务端持有的转发与绑定引用。
+// DetachServerLocked 清理服务端持有的转发、服务选项与绑定引用。
 func (r *MuxRegistry) DetachServerLocked(addr string) {
 	if e := r.Masters[addr]; e != nil {
 		e.CloseForwards()
-		e.Upstream, e.Forwarder = nil, nil
+		var zeroOpts ports.MuxServeOptions
+		e.Upstream, e.Forwarder, e.ServeOpts = nil, nil, zeroOpts
 	}
 }
 

@@ -17,7 +17,10 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// resolveTarget 经 InventoryService 解析目标串并编译不可变 Merkle 多跳连接计划。
+// resolveTarget 经 InventoryService 解析目标串并编译不可变 Merkle 多跳连接计划；
+// 严格执行 ADR-019 E1/E2/A2/C2/D1 MCP 物理隔离：恒设 AllowDNSResolve=false（零 DNS 调用）、
+// AllowFullAdHocTier4=false（阻断 AdHoc 隐式升级为 OpenSSHVirtual）、物理拒绝显式 ForwardAgent/ForkAfterAuth/LocalCommand，
+// 并将来自配置继承的 ForwardAgent 裁剪为 Disabled 且向可选 DiagnosticSink 发出无锁警告。
 func (r *Registry) resolveTarget(ctx context.Context, target string, cliOpts option.OptionLayer) (ucinv.ResolvedTarget, error) {
 	if r.inventory == nil {
 		return toolutil.ZeroVal[ucinv.ResolvedTarget](), domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InventoryService"))
@@ -25,10 +28,32 @@ func (r *Registry) resolveTarget(ctx context.Context, target string, cliOpts opt
 	if strings.TrimSpace(target) == "" {
 		return toolutil.ZeroVal[ucinv.ResolvedTarget](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "target"))
 	}
-	return r.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target:     target,
-		CLIOptions: cliOpts,
+	if err := toolutil.ValidateMCPCLIOptions(cliOpts); err != nil {
+		return toolutil.ZeroVal[ucinv.ResolvedTarget](), err
+	}
+	resolved, err := r.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target:              target,
+		CLIOptions:          cliOpts,
+		AllowDNSResolve:     false,
+		AllowFullAdHocTier4: false,
 	})
+	if err != nil {
+		return resolved, err
+	}
+	if toolutil.PlanOrPolicyHasForwardAgent(resolved.Plan(), resolved.Policy()) {
+		clipped, cErr := r.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+			Target:              target,
+			CLIOptions:          cliOpts.WithForwardAgentSpec(option.DisabledForwardAgent()),
+			AllowDNSResolve:     false,
+			AllowFullAdHocTier4: false,
+		})
+		if cErr != nil {
+			return toolutil.ZeroVal[ucinv.ResolvedTarget](), cErr
+		}
+		toolutil.EmitMCPForwardAgentClippedDiag(ctx, r.diagSink, clipped.NodeID())
+		return clipped, nil
+	}
+	return resolved, nil
 }
 
 func (r *Registry) buildTransferCallBase(ctx context.Context, target string, riskRaw algebraic.Option[security.RiskLevel], approvalDTO algebraic.Option[protocol.ApprovalSubmissionDTO]) (uctrans.CallBase, error) {

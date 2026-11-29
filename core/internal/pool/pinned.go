@@ -16,6 +16,7 @@ import (
 )
 
 var _ ports.TransportConn = (*pinnedTransportConn)(nil)
+var _ ports.ActiveChannelSnapshotProvider = (*pinnedTransportConn)(nil)
 
 type (
 	subsystemStreamOpener interface {
@@ -161,6 +162,11 @@ func (t *pinnedTransportConn) OpenTUN(ctx context.Context, spec ports.TUNSpec) (
 }
 func (t *pinnedTransportConn) OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort, error) {
 	return dpCall(t.checkDataPlane(ctx), func() (ports.RemoteFSPort, error) { return t.inst.conn.OpenRemoteFS(ctx) })
+}
+
+// ActiveChannels 经池世代与熔断门控校验后透传底层连接的活跃会话与转发快照查询（-O channels / ~#）。
+func (t *pinnedTransportConn) ActiveChannels(ctx context.Context) (ports.ActiveChannelSnapshot, error) {
+	return dpCall(t.checkDataPlane(ctx), func() (ports.ActiveChannelSnapshot, error) { return ports.QueryConnActiveChannels(ctx, t.inst.conn) })
 }
 
 // WaitDone 透传底层连接的断连通知通道（供 ForwardHandle 与 ControlMaster 在上游断连时即时收敛）；

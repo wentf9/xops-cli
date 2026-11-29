@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +46,100 @@ func (g *Gate) evaluateAndAudit(ctx context.Context, req rawGateRequest) (issued
 		return issuedPermit{}, err
 	}
 	return g.stageAndAuthorize(ctx, traceID, req, approved)
+}
+
+// runSubAudit 在已获批外层能力证明下为单条批次子操作独立落盘 Stage(+subOpID) -> Audit(Authorized) -> fn -> Audit(Finalized) -> Unstage(-subOpID)，
+// 共享外层 TraceID 并具备与 WithAuthorized 等价的 panic/Goexit 零孤儿审计与 StrictAgent 熔断保护。
+//
+//xops:syncclosure
+func (g *Gate) runSubAudit(
+	ctx context.Context,
+	traceID security.TraceID,
+	risk security.RiskLevel,
+	decision security.DecisionKind,
+	binding security.OperationBinding,
+	reason string,
+	fn func(context.Context) error,
+) error {
+	if err := g.validateSubAuditInputs(ctx, traceID, risk, decision, binding, fn); err != nil {
+		return err
+	}
+	subOpID, err := trace.NewOpIDFrom(g.entropy)
+	if err != nil {
+		return domi18n.WrapSentinel(ErrAuditPreWriteFailed, err)
+	}
+	approved := approvalOutcome{
+		opID:           subOpID,
+		binding:        binding,
+		risk:           risk,
+		reason:         policyeval.SanitizeReason(reason, "sub_audit"),
+		approvedViaChg: decision == security.DecisionKindNeedApproval,
+	}
+	permit, err := g.stageAndAuthorize(ctx, traceID, rawGateRequest{}, approved)
+	if err != nil {
+		return err
+	}
+	subCtx, traceErr := trace.WithTrace(ctx, traceID, subOpID)
+	if traceErr != nil {
+		permit.revoke()
+		return g.finalizeAudit(ctx, permit, traceErr)
+	}
+	return g.executeSubAuditScope(ctx, subCtx, permit, fn)
+}
+
+func (g *Gate) validateSubAuditInputs(
+	ctx context.Context,
+	traceID security.TraceID,
+	risk security.RiskLevel,
+	decision security.DecisionKind,
+	binding security.OperationBinding,
+	fn func(context.Context) error,
+) error {
+	if g == nil || !g.initialized {
+		return ErrGateNotInitialized
+	}
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if fn == nil {
+		return ErrNilCallback
+	}
+	if err := g.haltedErr(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !traceID.IsValid() || !risk.IsValid() || !binding.IsValid() || !decision.IsValid() || decision == security.DecisionKindDeny {
+		return ErrInvalidRequest
+	}
+	return nil
+}
+
+//xops:syncclosure
+func (g *Gate) executeSubAuditScope(parentCtx, subCtx context.Context, permit issuedPermit, fn func(context.Context) error) error {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		r := recover()
+		permit.revoke()
+		var abortErr error
+		if r != nil {
+			abortErr = newOperationPanicError(r, debug.Stack())
+		} else {
+			abortErr = ErrOperationAborted
+		}
+		_ = g.finalizeAudit(parentCtx, permit, abortErr)
+		if r != nil {
+			panic(r)
+		}
+	}()
+	runErr := fn(subCtx)
+	completed = true
+	permit.revoke()
+	return g.finalizeAudit(parentCtx, permit, runErr)
 }
 
 func (g *Gate) stageAndAuthorize(

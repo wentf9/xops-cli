@@ -33,6 +33,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -71,6 +72,9 @@ type Config struct {
 	// 在 Unix 上按 0o777 &^ mask 经 osfs.SocketSlotOptions.FilePerm 施加（严禁调用进程全局 syscall.Umask）；
 	// 未设置时默认 0o600（等价 0177），Windows 维持 Owner-Only DACL。
 	StreamLocalBindMask algebraic.Option[option.StreamLocalBindMask]
+	// ConfineUnixRoot 可选指定本地 -L/-D Unix 套接字绑定的内核沙箱根目录上限（ADR-019 v2.2 S3-Q4b）；
+	// 非空时作为不可削弱上限强制透传至 osfs.SocketSlotOptions.ConfineRoot（请求侧仅可收窄至其子目录）。
+	ConfineUnixRoot algebraic.Option[pathalg.LocalDir]
 	// AddressFamily 可选指定默认地址族约束（any/inet/inet6），供 -R 反向动态 SOCKS5 在单次 ForwardBindOptions 未覆写时继承；
 	// 未设置（Unset）时默认 AddressFamilyAny。
 	AddressFamily option.AddressFamily
@@ -97,6 +101,7 @@ type Forwarder struct {
 	gatewayPorts          option.GatewayPortsMode
 	streamLocalBindUnlink bool
 	streamLocalBindMask   algebraic.Option[option.StreamLocalBindMask]
+	confineUnixRoot       algebraic.Option[pathalg.LocalDir]
 	addressFamily         option.AddressFamily
 	localDialer           DialLocalFunc
 	hasCustomLocalDialer  bool
@@ -143,6 +148,7 @@ func NewForwarder(cfg Config) *Forwarder {
 		gatewayPorts:          gw,
 		streamLocalBindUnlink: cfg.StreamLocalBindUnlink || cfg.ReplaceStaleUnix,
 		streamLocalBindMask:   cfg.StreamLocalBindMask,
+		confineUnixRoot:       cfg.ConfineUnixRoot,
 		addressFamily:         af,
 		localDialer:           dialer,
 		hasCustomLocalDialer:  hasCustom,

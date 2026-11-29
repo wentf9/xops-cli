@@ -42,7 +42,7 @@ type ManagedMuxMaster struct {
 	releaseFn                               func()
 }
 
-// StartManagedMuxMaster 启动受管 ControlMaster 监听与可选 ControlPersist 空闲计时器，等待套接字就绪后返回。
+// StartManagedMuxMaster 按单实例 ports.MuxServeOptions 启动受管 ControlMaster 监听与可选 ControlPersist 空闲计时器，等待套接字就绪后返回。
 func StartManagedMuxMaster(
 	leaseCtx, revokeCtx context.Context,
 	conn ports.TransportConn,
@@ -52,9 +52,13 @@ func StartManagedMuxMaster(
 	sockPath pathalg.LocalSourcePath,
 	effMaster option.ControlMasterMode,
 	effPersist option.ControlPersistSpec,
+	serveOpts ports.MuxServeOptions,
 ) (*ManagedMuxMaster, error) {
 	if err := leaseCtx.Err(); err != nil {
 		return nil, err
+	}
+	if !serveOpts.IsValid() {
+		serveOpts = ports.DefaultMuxServeOptions()
 	}
 	workN, err := conc.NewNursery(revokeCtx)
 	if err != nil {
@@ -71,7 +75,7 @@ func StartManagedMuxMaster(
 		activityCh: make(chan muxActivityReq, 1), doneCh: make(chan struct{}), relReady: make(chan struct{}),
 	}
 	readyCh, startErrCh := make(chan struct{}), make(chan error, 1)
-	if err := mm.launchMuxWorkers(muxPort, forwarder, clk, readyCh, startErrCh); err != nil {
+	if err := mm.launchMuxWorkers(muxPort, forwarder, clk, serveOpts, readyCh, startErrCh); err != nil {
 		_ = mm.Close()
 		return nil, err
 	}
@@ -88,7 +92,14 @@ func StartManagedMuxMaster(
 	return nil, err
 }
 
-func (m *ManagedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forwarder ports.ForwarderPort, clk ports.Clock, readyCh chan struct{}, startErrCh chan error) error {
+func (m *ManagedMuxMaster) launchMuxWorkers(
+	muxPort ports.MuxSocketPort,
+	forwarder ports.ForwarderPort,
+	clk ports.Clock,
+	serveOpts ports.MuxServeOptions,
+	readyCh chan struct{},
+	startErrCh chan error,
+) error {
 	if err := m.reaperNursery.Go(m.runAutoRelease); err != nil {
 		return err
 	}
@@ -103,7 +114,7 @@ func (m *ManagedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forward
 		err := muxPort.WithListener(serveCtx, m.socketPath, func(ln net.Listener) error {
 			bound = true
 			close(readyCh)
-			return muxPort.Serve(serveCtx, ln, m.conn, forwarder)
+			return ports.ServeMuxWithOptions(serveCtx, muxPort, ln, m.conn, forwarder, serveOpts)
 		})
 		if !bound {
 			startErrCh <- sessplan.FirstNonNilErr(err, sessplan.ErrMuxMasterUnavailable)

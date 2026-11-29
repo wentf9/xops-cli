@@ -26,25 +26,27 @@ import (
 //xops:opaque
 //xops:failclosed
 type Service struct {
-	gate               gate.Authorizer
-	pool               *pool.Pool
-	clock              ports.Clock
-	entropy            ports.Entropy
-	env                ports.EnvPort
-	scopedFS           ports.ScopedRootFS
-	operatorReadFS     ports.OperatorReadFS
-	inventory          *ucinv.Service
-	shellProbe         ports.ShellProbePort
-	escalator          ports.PrivilegeEscalationPort
-	vault              ports.SecretVault
-	interaction        ports.InteractionPort
-	bus                *events.SystemBus
-	defaultExecution   algebraic.Option[execution.LaunchProfile]
-	defaultConcurrency int
-	maxScriptBytes     int64
-	maxTemplateBytes   int64
-	maxCopyBytes       int64
-	valid              bool
+	gate                 gate.Authorizer
+	pool                 *pool.Pool
+	clock                ports.Clock
+	entropy              ports.Entropy
+	env                  ports.EnvPort
+	scopedFS             ports.ScopedRootFS
+	operatorReadFS       ports.OperatorReadFS
+	inventory            *ucinv.Service
+	shellProbe           ports.ShellProbePort
+	escalator            ports.PrivilegeEscalationPort
+	vault                ports.SecretVault
+	interaction          ports.InteractionPort
+	bus                  *events.SystemBus
+	diagSink             ports.DiagnosticSink
+	disallowForwardAgent bool
+	defaultExecution     algebraic.Option[execution.LaunchProfile]
+	defaultConcurrency   int
+	maxScriptBytes       int64
+	maxTemplateBytes     int64
+	maxCopyBytes         int64
+	valid                bool
 }
 
 // NewService 严格校验必填出站依赖、可选全局执行配置与容量上下界，构造不可绕过能力门控的 automation.Service。
@@ -72,7 +74,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		gate: cfg.Gate, pool: cfg.Pool, clock: cfg.Clock, entropy: cfg.Entropy,
 		env: cfg.Env, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS,
 		inventory: cfg.Inventory, shellProbe: cfg.ShellProbe, escalator: cfg.Escalator, vault: cfg.Vault,
-		interaction: cfg.Interaction, bus: cfg.SystemBus, defaultExecution: cfg.DefaultExecution,
+		interaction: cfg.Interaction, bus: cfg.SystemBus, diagSink: cfg.DiagnosticSink,
+		disallowForwardAgent: cfg.DisallowForwardAgent, defaultExecution: cfg.DefaultExecution,
 		defaultConcurrency: conc, maxScriptBytes: maxScript,
 		maxTemplateBytes: maxTmpl, maxCopyBytes: maxCopy, valid: true,
 	}, nil
@@ -118,11 +121,49 @@ func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 	return metas
 }
 
-// resolveTargets 统一解析、去重、筛选并按 NodeID 确定性排序目标节点集合，
+type targetResolveOpts struct {
+	clipFA         bool
+	allowDNS       bool
+	allowFullAdHoc bool
+	scopeAction    string
+}
+
+// resolvePlaybookTargets 在 Playbook 路径强制拒绝显式 ForwardAgent，并将配置继承的 ForwardAgent 裁剪为禁用并输出脱敏诊断告警（ADR-019 A2）。
+func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookRequest) ([]TargetNode, error) {
+	return s.resolveTargetsWithPolicy(ctx, req.Targets, algebraic.Some(req.Playbook.Target()), req.CLIOptions, nil, nil, targetResolveOpts{
+		clipFA: true, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "playbook execution",
+	})
+}
+
+// resolveBatchTargets 统一解析、去重、筛选并按 NodeID 确定性排序 BatchExec 目标节点集合，
 // 保证门控绑定中的 NodeIDs 与连接计划集合摘要完全由显式输入确定（零随机/map 迭代漂移）。
-func (s *Service) resolveTargets(ctx context.Context, explicit []TargetNode, selector algebraic.Option[playbook.TargetSelector], cliOpts option.OptionLayer, excludeNodes []inventory.NodeID, excludeTags []inventory.Tag) ([]TargetNode, error) {
+func (s *Service) resolveBatchTargets(ctx context.Context, req BatchExecRequest) ([]TargetNode, error) {
+	return s.resolveTargetsWithPolicy(ctx, req.Targets, req.Selector, req.CLIOptions, req.ExcludeNodes, req.ExcludeTags, targetResolveOpts{
+		clipFA: s.disallowForwardAgent, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "batch_exec",
+	})
+}
+
+func (s *Service) resolveTargetsWithPolicy(
+	ctx context.Context,
+	explicit []TargetNode,
+	selector algebraic.Option[playbook.TargetSelector],
+	cliOpts option.OptionLayer,
+	excludeNodes []inventory.NodeID,
+	excludeTags []inventory.Tag,
+	opts targetResolveOpts,
+) ([]TargetNode, error) {
+	if s.disallowForwardAgent {
+		// MCP / 受限自动化视图强制物理封禁 DNS 规范化与 AdHoc 全量 Tier-4 隐式升级（ADR-019 E1/E2）。
+		opts.allowDNS = false
+		opts.allowFullAdHoc = false
+	}
 	if err := cliOpts.Validate(); err != nil {
 		return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CLIOptions"))
+	}
+	if opts.clipFA {
+		if err := autoplan.RejectExplicitForwardAgent(cliOpts); err != nil {
+			return nil, err
+		}
 	}
 	exNodes, err := autoplan.CanonicalizeNodeIDs(excludeNodes)
 	if err != nil {
@@ -136,29 +177,55 @@ func (s *Service) resolveTargets(ctx context.Context, explicit []TargetNode, sel
 	if hasSel && !sel.IsValid() {
 		return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetSelector"))
 	}
-	candidates, err := s.gatherCandidateTargets(ctx, explicit, sel, hasSel, cliOpts, exNodes, exTags)
+	candidates, err := s.gatherCandidateTargets(ctx, explicit, sel, hasSel, cliOpts, exNodes, exTags, opts)
 	if err != nil {
 		return nil, err
 	}
 	return filterAndSortTargets(candidates, sel, hasSel, exNodes, exTags)
 }
 
-func (s *Service) gatherCandidateTargets(ctx context.Context, explicit []TargetNode, sel playbook.TargetSelector, hasSel bool, cliOpts option.OptionLayer, exNodes []inventory.NodeID, exTags []inventory.Tag) ([]TargetNode, error) {
+func (s *Service) gatherCandidateTargets(
+	ctx context.Context,
+	explicit []TargetNode,
+	sel playbook.TargetSelector,
+	hasSel bool,
+	cliOpts option.OptionLayer,
+	exNodes []inventory.NodeID,
+	exTags []inventory.Tag,
+	opts targetResolveOpts,
+) ([]TargetNode, error) {
 	if len(explicit) > 0 {
+		out := make([]TargetNode, len(explicit))
 		for i, t := range explicit {
 			if !t.IsValid() {
 				return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
 			}
+			if opts.clipFA && autoplan.PlanHasForwardAgent(t.plan) {
+				autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, t.nodeID.String(), opts.scopeAction)
+				clippedPlan, cErr := t.plan.WithoutForwardAgent()
+				if cErr != nil {
+					return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
+				}
+				t.plan = clippedPlan
+			}
+			out[i] = t
 		}
-		return explicit, nil
+		return out, nil
 	}
 	if !hasSel {
 		return nil, ErrNoTargets
 	}
-	return s.resolveTargetsFromInventory(ctx, sel, cliOpts, exNodes, exTags)
+	return s.resolveTargetsFromInventory(ctx, sel, cliOpts, exNodes, exTags, opts)
 }
 
-func (s *Service) resolveTargetsFromInventory(ctx context.Context, sel playbook.TargetSelector, cliOpts option.OptionLayer, exNodes []inventory.NodeID, exTags []inventory.Tag) ([]TargetNode, error) {
+func (s *Service) resolveTargetsFromInventory(
+	ctx context.Context,
+	sel playbook.TargetSelector,
+	cliOpts option.OptionLayer,
+	exNodes []inventory.NodeID,
+	exTags []inventory.Tag,
+	opts targetResolveOpts,
+) ([]TargetNode, error) {
 	if s.inventory == nil {
 		return nil, ErrInventoryUnavailable
 	}
@@ -172,18 +239,27 @@ func (s *Service) resolveTargetsFromInventory(ctx context.Context, sel playbook.
 		if !sel.Matches(n.ID(), n.Tags()) || autoplan.IsNodeExcluded(n.ID(), n.Tags(), exNodes, exTags) {
 			continue
 		}
-		tn, err := s.resolveSingleTargetNode(ctx, n.ID(), n.Tags(), n.Execution(), n.Privilege(), n.PrivilegePasswordRef(), cliOpts)
+		tn, err := s.resolveSingleTargetNode(ctx, n.ID(), n.Tags(), n.Execution(), n.Privilege(), n.PrivilegePasswordRef(), cliOpts, opts)
 		if err != nil {
 			return nil, err
 		}
 		foundIDs[n.ID()] = true
 		matched = append(matched, tn)
 	}
-	return s.appendVirtualSelectorNodes(ctx, sel, foundIDs, exNodes, exTags, cliOpts, matched)
+	return s.appendVirtualSelectorNodes(ctx, sel, foundIDs, exNodes, exTags, cliOpts, opts, matched)
 }
 
 // appendVirtualSelectorNodes 对显式节点名选择器（无 all/tags 筛选）中未命中托管表的条目回退 ResolveTarget，兼容 ~/.ssh/config 虚拟节点（ADR-004）。
-func (s *Service) appendVirtualSelectorNodes(ctx context.Context, sel playbook.TargetSelector, foundIDs map[inventory.NodeID]bool, exNodes []inventory.NodeID, exTags []inventory.Tag, cliOpts option.OptionLayer, matched []TargetNode) ([]TargetNode, error) {
+func (s *Service) appendVirtualSelectorNodes(
+	ctx context.Context,
+	sel playbook.TargetSelector,
+	foundIDs map[inventory.NodeID]bool,
+	exNodes []inventory.NodeID,
+	exTags []inventory.Tag,
+	cliOpts option.OptionLayer,
+	opts targetResolveOpts,
+	matched []TargetNode,
+) ([]TargetNode, error) {
 	if sel.All() || len(sel.Tags()) > 0 {
 		return matched, nil
 	}
@@ -191,7 +267,7 @@ func (s *Service) appendVirtualSelectorNodes(ctx context.Context, sel playbook.T
 		if foundIDs[id] || autoplan.IsNodeExcluded(id, nil, exNodes, exTags) {
 			continue
 		}
-		tn, err := s.resolveSingleTargetNode(ctx, id, nil, algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), cliOpts)
+		tn, err := s.resolveSingleTargetNode(ctx, id, nil, algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), cliOpts, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -208,10 +284,27 @@ func (s *Service) resolveSingleTargetNode(
 	priv algebraic.Option[inventory.PrivilegePolicy],
 	privPassRef algebraic.Option[secret.Ref],
 	cliOpts option.OptionLayer,
+	opts targetResolveOpts,
 ) (TargetNode, error) {
-	resolved, err := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: id.String(), CLIOptions: cliOpts})
+	resolved, err := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target: id.String(), CLIOptions: cliOpts,
+		AllowDNSResolve: opts.allowDNS, AllowFullAdHocTier4: opts.allowFullAdHoc,
+	})
 	if err != nil {
 		return TargetNode{}, domi18n.Wrap(err, domi18n.KeyUCAutoResolveTargetFailed, domi18n.BoundStr("target", id.String()))
+	}
+	if opts.clipFA && targetHasForwardAgent(resolved) {
+		autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, id.String(), opts.scopeAction)
+		clipped, cErr := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+			Target:              id.String(),
+			CLIOptions:          autoplan.ClipInheritedForwardAgentOption(cliOpts),
+			AllowDNSResolve:     opts.allowDNS,
+			AllowFullAdHocTier4: opts.allowFullAdHoc,
+		})
+		if cErr != nil {
+			return TargetNode{}, domi18n.Wrap(cErr, domi18n.KeyUCAutoResolveTargetFailed, domi18n.BoundStr("target", id.String()))
+		}
+		resolved = clipped
 	}
 	return NewTargetNode(TargetNodeSpec{
 		NodeID:               id,
@@ -221,6 +314,13 @@ func (s *Service) resolveSingleTargetNode(
 		Privilege:            priv,
 		PrivilegePasswordRef: privPassRef,
 	})
+}
+
+func targetHasForwardAgent(resolved ucinv.ResolvedTarget) bool {
+	if resolved.Policy().ForwardAgentSpec().IsEnabled() {
+		return true
+	}
+	return autoplan.PlanHasForwardAgent(resolved.Plan())
 }
 
 func (s *Service) canonicalizeNodeRemotePaths(ctx context.Context, connPlan plan.SealedConnectionPlan, paths []pathalg.RemotePath, out map[string]struct{}) error {

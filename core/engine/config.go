@@ -70,6 +70,9 @@ type Config struct {
 	Terminal                  ports.TerminalPort
 	Process                   ports.ProcessPort
 	OpenSSH                   ports.OpenSSHConfigSource
+	CanonicalResolver         ports.CanonicalResolverPort // 可选：只读主机名/CNAME 解析端口，供非离线 CLI 目标两轮规范化（ADR-019 E1）
+	DiagnosticSink            ports.DiagnosticSink        // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用，ADR-019 C3）
+	DisallowForwardAgent      bool                        // 可选：物理禁止 SSH Agent 转发（默认 false；strict_agent/MCP 自动强制 true，ADR-019 A2）
 	Interaction               ports.InteractionPort
 	Vault                     ports.SecretVault
 	KeySigner                 ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
@@ -133,13 +136,16 @@ func validateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolic
 	return prof, pol, nil
 }
 
-func toPortsWireInput(cfg Config, activity *assembly.MuxActivityHub) assembly.PortsWireInput {
+func toPortsWireInput(cfg Config, activity *assembly.MuxActivityHub, disallowFA, allowNative bool, nativeAuth *assembly.NativeMuxAuthHub) assembly.PortsWireInput {
 	return assembly.PortsWireInput{
 		Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS,
 		HostTrust: cfg.HostTrust, KnownHostsDir: cfg.KnownHostsDir, HomeDir: cfg.HomeDir,
 		KnownHostsFileName: cfg.KnownHostsFileName, KnownHostsMaxBytes: cfg.KnownHostsMaxBytes,
-		HashKnownHosts: cfg.HashKnownHosts, SSHFPLookup: cfg.SSHFPLookup, Env: cfg.Env, Process: cfg.Process,
+		HashKnownHosts: cfg.HashKnownHosts, SSHFPLookup: cfg.SSHFPLookup, Env: cfg.Env,
+		Terminal: cfg.Terminal, Process: cfg.Process,
 		Interaction: cfg.Interaction, Vault: cfg.Vault, KeySigner: cfg.KeySigner, Agent: cfg.Agent,
+		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA, GlobalOptions: cfg.GlobalOptions,
+		AllowNativeUncheckedSessions: allowNative, NativeMuxAuth: nativeAuth,
 		PrivilegeEscalation: cfg.PrivilegeEscalation, ShellProbe: cfg.ShellProbe, Forwarder: cfg.Forwarder,
 		TUNDevice: cfg.TUNDevice, MuxSocket: cfg.MuxSocket, Dialer: cfg.Dialer,
 		RemoteFS: assembly.RemoteFSFunc(cfg.RemoteFS), DialContext: assembly.DialContextFunc(cfg.DialContext),
@@ -156,11 +162,13 @@ func toPoolConfigInput(cfg Config, d ports.DialerPort, bus *events.SystemBus) en
 	}
 }
 
-func toServicesWireInput(cfg Config, e *Engine, rp assembly.ResolvedPorts) assembly.ServicesWireInput {
+func toServicesWireInput(cfg Config, e *Engine, rp assembly.ResolvedPorts, disallowFA bool) assembly.ServicesWireInput {
 	return assembly.ServicesWireInput{
 		Gate: e.gate, Pool: e.pool, Bus: e.bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
-		OpenSSH: cfg.OpenSSH, Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
+		Process: cfg.Process, OpenSSH: cfg.OpenSSH, CanonicalResolver: cfg.CanonicalResolver,
+		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA,
+		Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
 		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore, InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
 		Importers: cfg.Importers, KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL,
 		DefaultExecution: cfg.DefaultExecution, LegacyConfigDetectedPath: cfg.LegacyConfigDetectedPath,

@@ -24,6 +24,9 @@ type (
 		activeStack                        map[string]bool
 		hops                               []plan.HopSpec
 		maxJumpDepth                       int
+		allowDNSResolve                    bool
+		allowFullAdHocTier4                bool
+		dnsBudget                          *invresolve.DNSBudget
 	}
 	resolvedHopInputs struct {
 		nodeLabel            string
@@ -52,7 +55,7 @@ func (s *Service) ResolveTarget(ctx context.Context, req ResolveTargetRequest) (
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
-	return s.finishResolve(ctx, parsed, managedIdx, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth)
+	return s.finishResolve(ctx, parsed, managedIdx, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
 }
 
 // ResolveStagedTarget 在内存叠加未落盘暂存 Host/Identity/Node 至当前资产图索引后，
@@ -74,7 +77,7 @@ func (s *Service) ResolveStagedTarget(ctx context.Context, req ResolveStagedTarg
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
-	return s.finishResolve(ctx, parsed, invresolve.OverlayStagedEntities(managedIdx, req.Host, req.Identity, req.Node), req.CLIOptions, algebraic.None[option.OriginKind](), req.ExplicitAuth)
+	return s.finishResolve(ctx, parsed, invresolve.OverlayStagedEntities(managedIdx, req.Host, req.Identity, req.Node), req.CLIOptions, algebraic.None[option.OriginKind](), req.ExplicitAuth, false, false)
 }
 
 // ResolvePendingEnrollmentTarget 基于活跃首连暂存租约的未落盘资产快照，在锁外编译多跳连接计划（不写盘）。
@@ -93,15 +96,26 @@ func (s *Service) ResolvePendingEnrollmentTarget(ctx context.Context,
 	return s.ResolveStagedTarget(ctx, ResolveStagedTargetRequest{Host: staged.Host, Identity: staged.Identity, Node: staged.Node, CLIOptions: cliOpts})
 }
 
-func (s *Service) finishResolve(ctx context.Context, parsed targetparse.ParsedTarget, managedIdx *invresolve.ManagedGraphIndex, cliOpts option.OptionLayer, explicitOrigin algebraic.Option[option.OriginKind], explicitAuth inventory.AuthMethod) (ResolvedTarget, error) {
+func (s *Service) finishResolve(
+	ctx context.Context,
+	parsed targetparse.ParsedTarget,
+	managedIdx *invresolve.ManagedGraphIndex,
+	cliOpts option.OptionLayer,
+	explicitOrigin algebraic.Option[option.OriginKind],
+	explicitAuth inventory.AuthMethod,
+	allowDNSResolve, allowFullAdHocTier4 bool,
+) (ResolvedTarget, error) {
 	vhIndex, err := s.loadVirtualHostIndex(ctx)
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
+	dnsBudget := invresolve.NewDNSBudget(s.clock, invresolve.DefaultDNSResolveBudget)
+	defer dnsBudget.Close()
 	st := &resolveState{
 		managedIndex: managedIdx, virtualIndex: vhIndex,
 		cliJumpPolicy: targetparse.ExtractCLIJumpPolicy(cliOpts), cliJumpAuthFallback: targetparse.ExtractCLIJumpAuthFallback(cliOpts),
 		activeStack: make(map[string]bool), maxJumpDepth: s.maxJumpDepth,
+		allowDNSResolve: allowDNSResolve, allowFullAdHocTier4: allowFullAdHocTier4, dnsBudget: dnsBudget,
 	}
 	meta, err := s.resolveHopRecursive(ctx, st, parsed, cliOpts, explicitOrigin, explicitAuth, 0, false)
 	var sealed plan.SealedConnectionPlan

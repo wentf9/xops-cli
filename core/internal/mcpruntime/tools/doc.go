@@ -79,16 +79,17 @@ func (b TransferBinding) TotalBytes() uint64                                   {
 // RegistryConfig 定义 7 个判别式 MCP 工具注册表的全显式依赖注入规格；
 // 物理上绝不接受 ports.OperatorReadFS，仅接受基于 os.Root 的 ports.ScopedRootFS。
 type RegistryConfig struct {
-	Gate          gate.Authorizer
-	Inventory     *ucinv.Service
-	Session       *ucsess.Service
-	Transfer      *uctrans.Service
-	Automation    *ucauto.Service
-	Observability *ucobs.Service
-	ScopedFS      ports.ScopedRootFS
-	TransferRoot  algebraic.Option[pathalg.LocalDir]
-	ArtifactRoot  algebraic.Option[pathalg.LocalDir]
-	MaxHandles    int
+	Gate           gate.Authorizer
+	Inventory      *ucinv.Service
+	Session        *ucsess.Service
+	Transfer       *uctrans.Service
+	Automation     *ucauto.Service
+	Observability  *ucobs.Service
+	ScopedFS       ports.ScopedRootFS
+	DiagnosticSink ports.DiagnosticSink
+	TransferRoot   algebraic.Option[pathalg.LocalDir]
+	ArtifactRoot   algebraic.Option[pathalg.LocalDir]
+	MaxHandles     int
 }
 
 // Registry 承载全部 7 个强类型判别式 MCP 工具的分派执行与跨请求受管句柄索引；
@@ -104,6 +105,7 @@ type Registry struct {
 	automation    *ucauto.Service
 	observability *ucobs.Service
 	scopedFS      ports.ScopedRootFS
+	diagSink      ports.DiagnosticSink
 	transferRoot  algebraic.Option[pathalg.LocalDir]
 	artifactRoot  algebraic.Option[pathalg.LocalDir]
 	maxHandles    int
@@ -143,6 +145,7 @@ func NewRegistry(cfg RegistryConfig) (*Registry, error) {
 		automation:    cfg.Automation,
 		observability: cfg.Observability,
 		scopedFS:      cfg.ScopedFS,
+		diagSink:      cfg.DiagnosticSink,
 		transferRoot:  cfg.TransferRoot,
 		artifactRoot:  cfg.ArtifactRoot,
 		maxHandles:    maxH,

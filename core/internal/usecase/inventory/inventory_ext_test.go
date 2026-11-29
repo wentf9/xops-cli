@@ -255,9 +255,15 @@ func mustNewDiamondJumpService(t *testing.T, env ports.EnvPort) *ucinv.Service {
 
 func assertExpandedPrivateKeyAuth(t *testing.T, hop plan.HopSpec) {
 	t.Helper()
-	pk, ok := hop.Auth().(*inventory.AuthPrivateKey)
-	if !ok {
-		t.Fatalf("期望末跳认证为 *AuthPrivateKey，实际=%T", hop.Auth())
+	// ADR-019 B1：IdentitiesOnly=yes 且 IdentityAgent 未禁用时编译 [AuthPrivateKey, AuthAgent(identitiesOnly=true)]。
+	comp, ok := hop.Auth().(*inventory.AuthComposite)
+	if !ok || len(comp.Methods()) != 2 {
+		t.Fatalf("期望末跳认证为 2 项 *AuthComposite([PrivateKey, Agent(identitiesOnly)])，实际=%T (%#v)", hop.Auth(), hop.Auth())
+	}
+	pk, okPK := comp.Methods()[0].(*inventory.AuthPrivateKey)
+	ag, okAG := comp.Methods()[1].(*inventory.AuthAgent)
+	if !okPK || !okAG || !ag.IdentitiesOnly() {
+		t.Fatalf("期望 [AuthPrivateKey, AuthAgent(identitiesOnly=true)]，实际=%#v", comp.Methods())
 	}
 	if got := pk.KeyPaths().Slice()[0].String(); got != "/keys/deploy_prod_ed25519" {
 		t.Fatalf("期望展开后私钥路径 /keys/deploy_prod_ed25519，实际=%q", got)

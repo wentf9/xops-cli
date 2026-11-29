@@ -636,19 +636,31 @@ func assertStrictAgentApprovalRejection(t *testing.T, pl plan.SealedConnectionPl
 	if !ok || ns.Phase() != execution.StartPhaseAuthorize {
 		t.Fatalf("期望 OutcomeNotStarted(authorize)，实际=%#v", out)
 	}
-	// RiskSafe 放行，但远端返回 OutcomeUnknown -> 终态审计必须保留 AuditOutcomeUnknown 绝不降级。
-	unk, _ := execution.NewOutcomeUnknown(execution.ExecPhaseTransportLost, "conn_reset", "peer reset")
-	rig.dialer.waitOutcome = unk
-	rig.dialer.waitErr = errors.New("connection reset")
-	gotOut, err := rig.svc.Exec(context.Background(), ucsess.ExecRequest{
+	// 单调风险下界（ADR-019 v2.2）：调用方传入 RiskSafe 严禁降级 Exec 的 RiskModerate 基准风险。
+	if _, downErr := rig.svc.Exec(context.Background(), ucsess.ExecRequest{
 		Plan:    pl,
 		Command: cmd,
 		Risk:    algebraic.Some(security.RiskSafe),
+	}); !errors.Is(downErr, gate.ErrApprovalRequired) || rig.dialer.dialCount.Load() != 0 {
+		t.Fatalf("RiskSafe 企图降级 RiskModerate 期望 ErrApprovalRequired 且 dialCount=0，实际 err=%v dials=%d", downErr, rig.dialer.dialCount.Load())
+	}
+	// 放行态下远端返回 OutcomeUnknown -> 终态审计必须保留 AuditOutcomeUnknown 绝不降级。
+	unkRig := newTestRigWithPolicy(t, gate.PolicyProfileStrictAgent, false, gate.GuardrailPolicySpec{
+		ApprovalThreshold: security.RiskDangerous,
+		NoElicitFallback:  gate.NoElicitFallbackDeny,
+	})
+	defer unkRig.close()
+	unk, _ := execution.NewOutcomeUnknown(execution.ExecPhaseTransportLost, "conn_reset", "peer reset")
+	unkRig.dialer.waitOutcome = unk
+	unkRig.dialer.waitErr = errors.New("connection reset")
+	gotOut, err := unkRig.svc.Exec(context.Background(), ucsess.ExecRequest{
+		Plan:    pl,
+		Command: cmd,
 	})
 	if err == nil || gotOut.Kind() != execution.OutcomeKindUnknown {
 		t.Fatalf("期望 OutcomeUnknown 与非 nil 错误，实际 out=%#v err=%v", gotOut, err)
 	}
-	entries := rig.cluster.Entries()
+	entries := unkRig.cluster.Entries()
 	last := entries[len(entries)-1]
 	if last.Phase() != ports.AuditPhaseFinalized || last.Outcome() != ports.AuditOutcomeUnknown {
 		t.Fatalf("终态审计必须严格保留 AuditOutcomeUnknown，实际 phase=%s outcome=%s", last.Phase(), last.Outcome())

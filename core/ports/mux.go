@@ -98,6 +98,43 @@ type MuxSocketPort interface {
 	WithListener(ctx context.Context, socketPath pathalg.LocalSourcePath, fn func(ln net.Listener) error) error
 }
 
+// MuxServeOptionsPort 是 MuxSocketPort 的具名可选单实例服务策略扩展接口（ADR-019 v2.2 S3-Q1），
+// 允许调用方为每次 ControlMaster 监听绑定独立的目标身份（NodeID/Endpoint/PlanDigest）、-O conninfo 元数据、
+// ForwardAgent 策略、原生入站开关与 ForwardBindOptions 上限；具体实现须在 ln 上标注参数级 //xops:borrowed 确保零逃逸。
+type MuxServeOptionsPort interface {
+	ServeWithOptions(ctx context.Context, ln net.Listener, upstream TransportConn, forwarder ForwarderPort, opts MuxServeOptions) error
+}
+
+// ServeMuxWithOptions 委托 MuxServeOptionsPort.ServeWithOptions，并在未实现该可选接口的适配器上渐进回退至 Serve；
+// 当 opts 携带 DisallowNativeMux 或显式 ForwardBindOptions 安全约束而适配器不支持单实例策略时，
+// 严格失败关闭返回 ErrUnsupported，绝不静默丢弃安全上限。
+func ServeMuxWithOptions(
+	ctx context.Context,
+	mux MuxSocketPort,
+	//xops:borrowed
+	ln net.Listener,
+	upstream TransportConn,
+	forwarder ForwarderPort,
+	opts MuxServeOptions,
+) error {
+	if ctx == nil {
+		return ErrNilContext
+	}
+	if mux == nil {
+		return domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "mux_socket"))
+	}
+	if !opts.IsValid() {
+		return pc.FieldErr(ErrInvalidArgument, "mux_serve_options")
+	}
+	if optPort, ok := mux.(MuxServeOptionsPort); ok {
+		return optPort.ServeWithOptions(ctx, ln, upstream, forwarder, opts)
+	}
+	if opts.DisallowNativeMux() || opts.ForwardBindOptions().IsSome() {
+		return ErrUnsupported
+	}
+	return mux.Serve(ctx, ln, upstream, forwarder)
+}
+
 // MuxInspectPort 是 MuxSocketPort 的具名可选只读查询扩展接口（ADR-019 D2），
 // 为 -O conninfo / -O channels（及 xops mux info / channels）返回强类型不可变快照；
 // 不支持扩展协议的旧版或原生 OpenSSH ControlMaster 须显式返回 ErrUnsupported。

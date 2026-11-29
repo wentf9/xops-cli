@@ -14,8 +14,9 @@ import (
 
 // 编译期契约断言：*Lease 天然满足最小会话打开器与全量隧道数据面窄接口，且不暴露 Close/SendKeepalive。
 var (
-	_ ports.SessionOpener   = (*Lease)(nil)
-	_ ports.TunnelTransport = (*Lease)(nil)
+	_ ports.SessionOpener                 = (*Lease)(nil)
+	_ ports.TunnelTransport               = (*Lease)(nil)
+	_ ports.ActiveChannelSnapshotProvider = (*Lease)(nil)
 )
 
 // Lease 表示由 Pool.WithLease 或 Pool.WithMultiLease 在同步作用域闭包内借出的连接租约（ADR-009 / ADR-011）。
@@ -133,6 +134,11 @@ func (l *Lease) OpenTUN(ctx context.Context, spec ports.TUNSpec) (io.ReadWriteCl
 }
 func (l *Lease) OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort, error) {
 	return dpCall(l.checkDataPlane(ctx), func() (ports.RemoteFSPort, error) { return l.inst.conn.OpenRemoteFS(ctx) })
+}
+
+// ActiveChannels 在无锁数据面门控下委派底层连接查询活跃会话与转发快照（-O channels / ~#）。
+func (l *Lease) ActiveChannels(ctx context.Context) (ports.ActiveChannelSnapshot, error) {
+	return dpCall(l.checkDataPlane(ctx), func() (ports.ActiveChannelSnapshot, error) { return ports.QueryConnActiveChannels(ctx, l.inst.conn) })
 }
 
 // Retire 通知连接池退役本租约绑定的精确世代连接实例（带世代防 ABA，绝不误杀已重连的新世代）。

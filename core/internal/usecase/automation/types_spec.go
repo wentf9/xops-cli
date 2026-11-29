@@ -74,24 +74,26 @@ var (
 // ServiceConfig 定义自动化用例服务 Service 的显式出站依赖配置；
 // MCP 路径物理不注入 OperatorReadFS，使需读取操作员任意路径的 Playbook 步骤自动 Fail-Closed。
 type ServiceConfig struct {
-	Gate               gate.Authorizer                           // 必填：能力门控授权器（ADR-008）
-	Pool               *pool.Pool                                // 必填：双通道纯内存 Actor 连接池（ADR-009）
-	Clock              ports.Clock                               // 必填：确定性时钟与可取消定时器端口（0 time.Sleep）
-	Entropy            ports.Entropy                             // 必填：显式熵源端口
-	Env                ports.EnvPort                             // 可选：SendEnv 环境变量过滤端口
-	ScopedFS           ports.ScopedRootFS                        // 可选：沙箱本地文件系统端口（--out-dir 与沙箱源文件）
-	OperatorReadFS     ports.OperatorReadFS                      // 可选：操作员只读本地源端口（MCP 路径留 nil）
-	Inventory          *ucinv.Service                            // 可选：资产与目标解析服务（按 TargetSelector 动态解析节点）
-	ShellProbe         ports.ShellProbePort                      // 可选：2 阶段远端 Shell 方言探测端口（提权前重投影未知外层方言）
-	Escalator          ports.PrivilegeEscalationPort             // 可选：远端提权执行端口（Playbook StepShell/StepScript 提权）
-	Vault              ports.SecretVault                         // 可选：全作用域凭据库端口（借用提权口令，0 明文消费）
-	Interaction        ports.InteractionPort                     // 可选：人工交互端口（交互式提权口令提示，MCP 留 nil）
-	SystemBus          *events.SystemBus                         // 可选：非阻塞诊断总线
-	DefaultExecution   algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级继承链 Global 层）
-	DefaultConcurrency int                                       // 可选：默认并发度（0 默认 8，上限 64）
-	MaxScriptBytes     int64                                     // 可选：脚本文件字节上限（0 默认 4 MiB，上限 16 MiB）
-	MaxTemplateBytes   int64                                     // 可选：模板文件字节上限（0 默认 4 MiB，上限 16 MiB）
-	MaxCopyBytes       int64                                     // 可选：copy 文件字节上限（0 默认 64 MiB，上限 64 MiB）
+	Gate                 gate.Authorizer                           // 必填：能力门控授权器（ADR-008）
+	Pool                 *pool.Pool                                // 必填：双通道纯内存 Actor 连接池（ADR-009）
+	Clock                ports.Clock                               // 必填：确定性时钟与可取消定时器端口（0 time.Sleep）
+	Entropy              ports.Entropy                             // 必填：显式熵源端口
+	Env                  ports.EnvPort                             // 可选：SendEnv 环境变量过滤端口
+	ScopedFS             ports.ScopedRootFS                        // 可选：沙箱本地文件系统端口（--out-dir 与沙箱源文件）
+	OperatorReadFS       ports.OperatorReadFS                      // 可选：操作员只读本地源端口（MCP 路径留 nil）
+	Inventory            *ucinv.Service                            // 可选：资产与目标解析服务（按 TargetSelector 动态解析节点）
+	ShellProbe           ports.ShellProbePort                      // 可选：2 阶段远端 Shell 方言探测端口（提权前重投影未知外层方言）
+	Escalator            ports.PrivilegeEscalationPort             // 可选：远端提权执行端口（Playbook StepShell/StepScript 提权）
+	Vault                ports.SecretVault                         // 可选：全作用域凭据库端口（借用提权口令，0 明文消费）
+	Interaction          ports.InteractionPort                     // 可选：人工交互端口（交互式提权口令提示，MCP 留 nil）
+	SystemBus            *events.SystemBus                         // 可选：非阻塞诊断总线
+	DiagnosticSink       ports.DiagnosticSink                      // 可选：ADR-019 C3 无锁脱敏诊断输出端口（Playbook/MCP ForwardAgent 裁剪告警）
+	DisallowForwardAgent bool                                      // 可选：物理禁止 Agent 转发（MCP 视图置 true；Playbook 路径恒执行裁剪与显式拒绝）
+	DefaultExecution     algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级继承链 Global 层）
+	DefaultConcurrency   int                                       // 可选：默认并发度（0 默认 8，上限 64）
+	MaxScriptBytes       int64                                     // 可选：脚本文件字节上限（0 默认 4 MiB，上限 16 MiB）
+	MaxTemplateBytes     int64                                     // 可选：模板文件字节上限（0 默认 4 MiB，上限 16 MiB）
+	MaxCopyBytes         int64                                     // 可选：copy 文件字节上限（0 默认 64 MiB，上限 64 MiB）
 }
 
 // NodeStreamFactory 按需为动态解析的单个节点构造独立隔离的 OperationStream；
@@ -170,22 +172,24 @@ func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
 // BatchExecRequest 描述并发批量 exec 用例的强类型输入（P3-T4）。
 // Targets 与 Selector 可组合使用：两者并存时先按 Selector 筛选 Targets；仅提供 Selector 时经 Inventory 解析。
 type BatchExecRequest struct {
-	Targets           []TargetNode
-	Selector          algebraic.Option[playbook.TargetSelector]
-	CLIOptions        option.OptionLayer
-	ExcludeNodes      []inventory.NodeID
-	ExcludeTags       []inventory.Tag
-	Command           execution.CommandPlan
-	ExecutionOverride algebraic.Option[execution.LaunchProfile]
-	Concurrency       int
-	MaxOutputBytes    uint64
-	OutputDir         algebraic.Option[pathalg.LocalDir]
-	FailFast          bool
-	Risk              algebraic.Option[security.RiskLevel]
-	Approval          algebraic.Option[gate.ApprovalSubmission]
-	OperationStream   *events.OperationStream
-	NodeStreams       map[inventory.NodeID]*events.OperationStream
-	NodeStreamFactory NodeStreamFactory
+	Targets             []TargetNode
+	Selector            algebraic.Option[playbook.TargetSelector]
+	CLIOptions          option.OptionLayer
+	AllowDNSResolve     bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowFullAdHocTier4 bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	ExcludeNodes        []inventory.NodeID
+	ExcludeTags         []inventory.Tag
+	Command             execution.CommandPlan
+	ExecutionOverride   algebraic.Option[execution.LaunchProfile]
+	Concurrency         int
+	MaxOutputBytes      uint64
+	OutputDir           algebraic.Option[pathalg.LocalDir]
+	FailFast            bool
+	Risk                algebraic.Option[security.RiskLevel]
+	Approval            algebraic.Option[gate.ApprovalSubmission]
+	OperationStream     *events.OperationStream
+	NodeStreams         map[inventory.NodeID]*events.OperationStream
+	NodeStreamFactory   NodeStreamFactory
 }
 
 // BatchNodeResult 表示批量 exec 单个节点的不可变执行结果快照；零值恒无效。
@@ -334,6 +338,8 @@ type PlaybookRequest struct {
 	Playbook                playbook.Playbook
 	Targets                 []TargetNode
 	CLIOptions              option.OptionLayer
+	AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
 	DefaultProfile          algebraic.Option[execution.LaunchProfile]
 	Privilege               algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegePasswordRef    algebraic.Option[secret.Ref]

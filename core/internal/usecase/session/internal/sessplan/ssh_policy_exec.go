@@ -15,12 +15,13 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// BuildPolicyForwardBindOptions 从已折叠四层策略构造不可变 ForwardBindOptions。
+// BuildPolicyForwardBindOptions 从已折叠四层策略构造不可变 ForwardBindOptions（含 AddressFamily 约束）。
 func BuildPolicyForwardBindOptions(pol option.EffectivePolicy) (ports.ForwardBindOptions, error) {
 	opts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
 		GatewayPorts:          pol.GatewayPorts(),
 		StreamLocalBindUnlink: algebraic.Some(pol.StreamLocalBindUnlink()),
 		StreamLocalBindMask:   algebraic.Some(pol.StreamLocalBindMask()),
+		AddressFamily:         pol.AddressFamily(),
 	})
 	if err != nil {
 		return ZeroVal[ports.ForwardBindOptions](), domi18n.WrapSentinel(ErrInvalidRequest, err)
@@ -49,15 +50,13 @@ func IsHardForwardActivationError(err error) bool {
 	return false
 }
 
-// ValidateExplicitSessionType 核验显式 CLI ssh 会话类型处于当前允许执行的合法态。
+// ValidateExplicitSessionType 核验显式 CLI ssh 会话类型处于当前允许执行的合法态（default 与 subsystem）。
 func ValidateExplicitSessionType(st option.SessionTypeMode) error {
 	switch st {
-	case option.SessionTypeUnset, option.SessionTypeDefault:
+	case option.SessionTypeUnset, option.SessionTypeDefault, option.SessionTypeSubsystem:
 		return nil
 	case option.SessionTypeNone:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "start_session"), domi18n.Str("state", "session_type_none"))
-	case option.SessionTypeSubsystem:
-		return domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "session_type_subsystem"))
 	default:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SessionType"))
 	}

@@ -1,8 +1,12 @@
 package portscheck
 
 import (
+	"strings"
+	"unicode"
+
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -161,4 +165,86 @@ func IsValidActiveForwardFields(valid bool, direction, bindKind, bindAddr, targe
 		return targetAddr != "" && bkCode == ForwardEndInvalidCode && tkCode == ForwardEndInvalidCode
 	}
 	return isValidTypedForwardKinds(dirCode, bkCode, tkCode, bkCode != ForwardEndInvalidCode, tkCode != ForwardEndInvalidCode, targetAddr)
+}
+
+// ValidateMuxServeOptions 校验并规范化单实例 ControlMaster 服务选项的全部安全不变量：
+//   - HopCount 为 0 时归一为 1，超过 MaxMuxHopCount 拒绝；
+//   - 禁用 ForwardAgent 时严禁携带 ForwardAgentBound，启用时绑定目标必须有效且非禁用占位（"none"）；
+//   - 可选 NodeID、PlanDigest、User、Persist 与 ForwardBindOptions 均须合法（零值/缺失按可选态放行）。
+func ValidateMuxServeOptions(
+	rawNodeID string,
+	planDigest algebraic.Option[plan.PlanDigest],
+	user algebraic.Option[option.Username],
+	hopCount uint32,
+	persist option.ControlPersistSpec,
+	faEnabled bool,
+	faBound algebraic.Option[inventory.AgentSpec],
+	hasFwdBind, fwdBindValid bool,
+	baseErr error,
+) (nodeID string, normHops uint32, err error) {
+	nodeID, err = SanitizeBoundedText(rawNodeID, MaxTokenLen, true, baseErr)
+	if err != nil || strings.ContainsFunc(nodeID, unicode.IsSpace) {
+		return "", 0, FieldErr(baseErr, "node_id")
+	}
+	if pd, ok := planDigest.Get(); ok && !pd.IsValid() {
+		return "", 0, FieldErr(baseErr, "plan_digest")
+	}
+	if u, ok := user.Get(); ok && !u.IsValid() {
+		return "", 0, FieldErr(baseErr, "user")
+	}
+	normHops = PickIf(hopCount == 0, uint32(1), hopCount)
+	if normHops > MaxMuxHopCount {
+		return "", 0, domi18n.EF(baseErr, domi18n.KeyCommonFieldRange,
+			domi18n.Str("field", "hop_count"),
+			domi18n.Int("value", int(normHops)),
+			domi18n.Int("min", 1),
+			domi18n.Int("max", int(MaxMuxHopCount)))
+	}
+	if !IsValidMuxPersist(persist, algebraic.None[algebraic.Duration]()) {
+		return "", 0, FieldErr(baseErr, "persist")
+	}
+	if err := validateMuxServeForwardAgent(faEnabled, faBound, baseErr); err != nil {
+		return "", 0, err
+	}
+	if hasFwdBind && !fwdBindValid {
+		return "", 0, FieldErr(baseErr, "forward_bind_options")
+	}
+	return nodeID, normHops, nil
+}
+
+func validateMuxServeForwardAgent(faEnabled bool, faBound algebraic.Option[inventory.AgentSpec], baseErr error) error {
+	ag, hasBound := faBound.Get()
+	if !hasBound {
+		return nil
+	}
+	if !faEnabled || !ag.IsValid() || strings.EqualFold(strings.TrimSpace(ag.String()), "none") {
+		return FieldErr(baseErr, "forward_agent_bound")
+	}
+	return nil
+}
+
+// IsValidMuxServeOptions 核验 MuxServeOptions 的运行时不变量（用于 IsValid 快速守卫）。
+func IsValidMuxServeOptions(
+	valid bool,
+	planDigest algebraic.Option[plan.PlanDigest],
+	user algebraic.Option[option.Username],
+	hopCount uint32,
+	persist option.ControlPersistSpec,
+	faEnabled bool,
+	faBound algebraic.Option[inventory.AgentSpec],
+	hasFwdBind, fwdBindValid bool,
+) bool {
+	if !valid || hopCount == 0 || hopCount > MaxMuxHopCount || !IsValidMuxPersist(persist, algebraic.None[algebraic.Duration]()) {
+		return false
+	}
+	if pd, ok := planDigest.Get(); ok && !pd.IsValid() {
+		return false
+	}
+	if u, ok := user.Get(); ok && !u.IsValid() {
+		return false
+	}
+	if ag, ok := faBound.Get(); ok && (!faEnabled || !ag.IsValid() || strings.EqualFold(strings.TrimSpace(ag.String()), "none")) {
+		return false
+	}
+	return !hasFwdBind || fwdBindValid
 }

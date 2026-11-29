@@ -105,16 +105,39 @@ func (t TransportPolicySpec) StripForIntermediateHop() TransportPolicySpec {
 	if !t.IsValid() {
 		return TransportPolicySpec{}
 	}
+	out := t.cloneImmutable()
+	out.forwardAgent = false
+	out.sendEnv = option.UnsetEnvFilter()
+	out.permitLocalCommand = false
+	out.localCommand = algebraic.None[option.SanitizedCmd]()
+	return out
+}
+
+func (t TransportPolicySpec) cloneImmutable() TransportPolicySpec {
 	out := t
 	out.ciphers = slices.Clone(t.ciphers)
 	out.macs = slices.Clone(t.macs)
 	out.kexAlgorithms = slices.Clone(t.kexAlgorithms)
 	out.hostKeyAlgorithms = slices.Clone(t.hostKeyAlgorithms)
 	out.proxyRoute = option.ComposeProxyRoute(t.proxyRoute, nil)
+	return out
+}
+
+func (t TransportPolicySpec) withoutControlPolicy() TransportPolicySpec {
+	if !t.IsValid() {
+		return TransportPolicySpec{}
+	}
+	out := t.cloneImmutable()
+	out.controlPolicy = option.UnsetControlPolicy().WithMaster(option.ControlMasterNo)
+	return out
+}
+
+func (t TransportPolicySpec) withoutForwardAgent() TransportPolicySpec {
+	if !t.IsValid() {
+		return TransportPolicySpec{}
+	}
+	out := t.cloneImmutable()
 	out.forwardAgent = false
-	out.sendEnv = option.UnsetEnvFilter()
-	out.permitLocalCommand = false
-	out.localCommand = algebraic.None[option.SanitizedCmd]()
 	return out
 }
 

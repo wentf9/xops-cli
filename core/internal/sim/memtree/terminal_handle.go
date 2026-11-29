@@ -16,6 +16,7 @@ type TerminalHandle struct {
 	inMu       sync.Mutex
 	inR        *bytes.Reader
 	blockAfter bool
+	writeMu    sync.Mutex
 	onWrite    func([]byte)
 	stopMu     sync.Mutex
 	stopCh     chan struct{}
@@ -71,11 +72,13 @@ func (h *TerminalHandle) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-// Write 将输出字节递交至终端输出接收回调。
+// Write 将输出字节并发安全地递交至终端输出接收回调（ADR-019 v2.2 S3-Q4a）。
 func (h *TerminalHandle) Write(p []byte) (int, error) {
 	if !h.alive() {
 		return 0, ports.ErrHandleExpired
 	}
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 	if h.onWrite != nil {
 		h.onWrite(p)
 	}

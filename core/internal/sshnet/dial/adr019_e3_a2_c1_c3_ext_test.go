@@ -395,7 +395,7 @@ func TestDialer_A2_ForwardAgent_EpochInheritanceCapAndDrain(t *testing.T) {
 		t.Fatalf("ParseIdentityAgent: %v", err)
 	}
 	d := mustNewDialer(t, dial.Config{HostTrust: db, Agent: agStub, DialContext: srv.dialFunc()})
-	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithIdentityAgent(idAgent))
+	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithForwardAgent(true).WithIdentityAgent(idAgent))
 	tc, err := d.DialHop(ctx, hop, dig, nil)
 	if err != nil {
 		t.Fatalf("DialHop: %v", err)
@@ -449,7 +449,7 @@ func TestDialer_A2_DisallowForwardAgent_AndServerRejectNonFatal(t *testing.T) {
 	srv, srvPub := newLoopbackSSHSpec(t)
 	srv.authorizedPubs = []ssh.PublicKey{clientSigner.PublicKey()}
 	srv.allowAuthAgentReq = false
-	srv.serverConnCh = make(chan *ssh.ServerConn, 2)
+	srv.serverConnCh = make(chan *ssh.ServerConn, 3)
 	mustRecordHostKey(t, db, "a2-dis.example.test", 22, srvPub)
 
 	cmd, err := execution.NewCommandPlan(execution.CommandPlanSpec{
@@ -459,7 +459,8 @@ func TestDialer_A2_DisallowForwardAgent_AndServerRejectNonFatal(t *testing.T) {
 		t.Fatalf("NewCommandPlan: %v", err)
 	}
 	defaultSpec := mustParseAgentSpec(t, "default")
-	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer())
+	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithForwardAgent(true))
+	hopNoFA, digNoFA := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithForwardAgent(false))
 
 	// 1. DisallowForwardAgent=true：不发 auth-agent-req 且拒绝入站 auth-agent。
 	dDis := mustNewDialer(t, dial.Config{
@@ -508,6 +509,26 @@ func TestDialer_A2_DisallowForwardAgent_AndServerRejectNonFatal(t *testing.T) {
 	if srv.seenAuthAgentReqs != 1 || !strings.Contains(out.String(), "tck-ok") {
 		t.Fatalf("服务端拒绝 auth-agent-req 场景不符: reqs=%d out=%q", srv.seenAuthAgentReqs, out.String())
 	}
+
+	// 3. S2-Note-1：即使 Dialer 未置全局 DisallowForwardAgent，ForwardAgent=false 的跳板在传输层同样物理禁发 auth-agent-req。
+	tcNoFA, err := dAllow.DialHop(ctx, hopNoFA, digNoFA, nil)
+	if err != nil {
+		t.Fatalf("DialHop(hopNoFA): %v", err)
+	}
+	defer func() { _ = tcNoFA.Close() }()
+	sConnNoFA := <-srv.serverConnCh
+	sessNoFA, _ := tcNoFA.OpenSession(ctx)
+	if err := sessNoFA.Start(ctx, cmd, ports.ExecStreams{ForwardAgent: algebraic.Some(defaultSpec)}); err != nil {
+		t.Fatalf("ForwardAgent=false 跳板会话仍应正常执行: %v", err)
+	}
+	if _, _, oErr := sConnNoFA.OpenChannel("auth-agent@openssh.com", nil); !isSSHProhibited(oErr) {
+		t.Fatalf("ForwardAgent=false 跳板须以 ssh.Prohibited 拒绝入站 auth-agent，实际 %v", oErr)
+	}
+	_, _ = sessNoFA.Wait(ctx)
+	_ = sessNoFA.Close()
+	if srv.seenAuthAgentReqs != 1 {
+		t.Fatalf("ForwardAgent=false 跳板绝不可额外发送 auth-agent-req@openssh.com，实际 %d", srv.seenAuthAgentReqs)
+	}
 }
 
 func TestDialer_A2_CloseDeadlockFree_AndActiveChannels(t *testing.T) {
@@ -537,7 +558,7 @@ func TestDialer_A2_CloseDeadlockFree_AndActiveChannels(t *testing.T) {
 			},
 		}
 		d := mustNewDialer(t, dial.Config{HostTrust: db, Agent: agStub, DialContext: srv.dialFunc()})
-		hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer())
+		hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithForwardAgent(true))
 		tc, err := d.DialHop(ctx, hop, dig, nil)
 		if err != nil {
 			t.Fatalf("DialHop: %v", err)

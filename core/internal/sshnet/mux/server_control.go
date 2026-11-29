@@ -80,7 +80,7 @@ func (st *muxServerState) handleOpenFwd(ctx context.Context, conn net.Conn, body
 		_ = st.writeBoundedStatusReply(ctx, conn, muxstream.SFailure, reqID, "forward already exists")
 		return
 	}
-	handle, fErr := st.forwarder.StartForward(ctx, st.upstream, spec, ports.DefaultForwardBindOptions())
+	handle, fErr := st.forwarder.StartForward(ctx, st.upstream, spec, st.forwardBindOpts)
 	if fErr != nil {
 		_ = st.writeBoundedStatusReply(ctx, conn, muxstream.SFailure, reqID, fErr.Error())
 		return
@@ -170,7 +170,7 @@ func (st *muxServerState) handleQueryConnInfo(ctx context.Context, conn net.Conn
 		return
 	}
 	_ = st.writeBoundedPacket(ctx, conn, muxstream.XOpsSConnInfo, replyBody)
-	st.owner.emitDiag(ctx, 2, "mux", st.upstream.Endpoint().String(), "served conninfo inspect query")
+	st.owner.emitDiag(ctx, 2, "mux", st.effectiveEndpoint().String(), "served conninfo inspect query")
 }
 
 func (st *muxServerState) buildConnInfoSnapshot() (ports.MuxConnInfo, error) {
@@ -182,12 +182,12 @@ func (st *muxServerState) buildConnInfoSnapshot() (ports.MuxConnInfo, error) {
 	}
 	uptimeDur := algebraic.FromStdDuration(uptimeStd)
 	idleDur := algebraic.FromStdDuration(idleStd)
-	meta := st.owner.masterMeta
+	meta := st.masterMeta
 	hopCount := max(meta.HopCount, 1)
 	persistRem := computePersistRemaining(meta, idleStd)
 	return ports.NewMuxConnInfo(ports.MuxConnInfoSpec{
 		MasterPID:        st.owner.selfPID,
-		Endpoint:         st.upstream.Endpoint(),
+		Endpoint:         st.effectiveEndpoint(),
 		User:             meta.User,
 		HopCount:         hopCount,
 		HopDigest:        st.upstream.HopDigest(),

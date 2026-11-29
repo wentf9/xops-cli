@@ -55,21 +55,28 @@ type fullSessionRig struct {
 }
 
 type fullRigOptions struct {
-	profile           gate.PolicyProfileKind
-	approvalThreshold security.RiskLevel
-	noElicitFallback  gate.NoElicitFallback
-	protectedPatterns []string
-	interactive       bool
-	disableEnv        bool
-	customEnv         ports.EnvPort
-	customDialer      ports.DialerPort
-	customAuditSink   func(ports.AuditSink) ports.AuditSink
-	customInteraction ports.InteractionPort
-	customProbe       ports.ShellProbePort
-	customForwarder   ports.ForwarderPort
-	customMux         ports.MuxSocketPort
-	customTUN         ports.TUNDevicePort
-	disableTUN        bool
+	profile              gate.PolicyProfileKind
+	approvalThreshold    security.RiskLevel
+	noElicitFallback     gate.NoElicitFallback
+	protectedPatterns    []string
+	blockedPatterns      []string
+	interactive          bool
+	disableEnv           bool
+	customEnv            ports.EnvPort
+	customTerminal       ports.TerminalPort
+	customProcess        ports.ProcessPort
+	customDialer         ports.DialerPort
+	customAuditSink      func(ports.AuditSink) ports.AuditSink
+	customInteraction    ports.InteractionPort
+	gateInteraction      ports.InteractionPort
+	customProbe          ports.ShellProbePort
+	customForwarder      ports.ForwarderPort
+	disableForwarder     bool
+	customMux            ports.MuxSocketPort
+	customTUN            ports.TUNDevicePort
+	disableTUN           bool
+	diagSink             ports.DiagnosticSink
+	disallowForwardAgent bool
 }
 
 func newFullSessionRig(t *testing.T, opt fullRigOptions) *fullSessionRig {
@@ -106,15 +113,25 @@ func newFullSessionRig(t *testing.T, opt fullRigOptions) *fullSessionRig {
 		bus.Close()
 		t.Fatalf("NewPool: %v", err)
 	}
-	pol, err := gate.NewGuardrailPolicyFromPatterns(opt.approvalThreshold, opt.noElicitFallback, opt.protectedPatterns)
+	var pol gate.GuardrailPolicy
+	if len(opt.blockedPatterns) > 0 {
+		pol, err = gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
+			ApprovalThreshold: opt.approvalThreshold,
+			NoElicitFallback:  opt.noElicitFallback,
+			BlockedPatterns:   opt.blockedPatterns,
+		})
+	} else {
+		pol, err = gate.NewGuardrailPolicyFromPatterns(opt.approvalThreshold, opt.noElicitFallback, opt.protectedPatterns)
+	}
 	if err != nil {
 		_ = p.Close()
 		bus.Close()
-		t.Fatalf("NewGuardrailPolicyFromPatterns: %v", err)
+		t.Fatalf("NewGuardrailPolicy: %v", err)
 	}
 	g, err := gate.NewGate(gate.GateConfig{
 		Profile: opt.profile, Policy: pol, AuditSink: sink, Reconciler: cluster,
-		Clock: clk, Entropy: rng.Fork(), SystemBus: bus,
+		Interaction: opt.gateInteraction,
+		Clock:       clk, Entropy: rng.Fork(), SystemBus: bus,
 		OnHalt: func(info gate.HaltInfo) { p.GateHalted(info.Cause()) },
 	})
 	if err != nil {
@@ -154,11 +171,15 @@ func buildRigServiceConfig(r *fullSessionRig, opt fullRigOptions) ucsess.Service
 		Gate: r.gate, Pool: r.pool, Clock: r.clk, Env: r.env, Terminal: r.term,
 		Escalator: r.escalator, Vault: r.vault, Interaction: r.interaction,
 		ShellProbe: r.shellProbe, Forwarder: r.forwarder, TUNDevice: r.tunDevice, MuxSocket: r.muxSocket,
+		Process: opt.customProcess, DiagnosticSink: opt.diagSink, DisallowForwardAgent: opt.disallowForwardAgent,
 	}
 	if opt.disableEnv {
 		cfg.Env = nil
 	} else if opt.customEnv != nil {
 		cfg.Env = opt.customEnv
+	}
+	if opt.customTerminal != nil {
+		cfg.Terminal = opt.customTerminal
 	}
 	if opt.customInteraction != nil {
 		cfg.Interaction = opt.customInteraction
@@ -166,7 +187,9 @@ func buildRigServiceConfig(r *fullSessionRig, opt fullRigOptions) ucsess.Service
 	if opt.customProbe != nil {
 		cfg.ShellProbe = opt.customProbe
 	}
-	if opt.customForwarder != nil {
+	if opt.disableForwarder {
+		cfg.Forwarder = nil
+	} else if opt.customForwarder != nil {
 		cfg.Forwarder = opt.customForwarder
 	}
 	if opt.disableTUN {

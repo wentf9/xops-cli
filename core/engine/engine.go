@@ -32,17 +32,19 @@ type Engine struct {
 	clock                     ports.Clock
 	entropy                   ports.Entropy
 	scopedFS                  ports.ScopedRootFS
+	diagSink                  ports.DiagnosticSink
 	bus                       *events.SystemBus
 	hostTrustObs              *assembly.HostTrustObserver
 	muxActivity               *assembly.MuxActivityHub
+	nativeMuxAuth             *assembly.NativeMuxAuthHub
 	lifecycle                 *assembly.OpLifecycle
 	pool                      *pool.Pool
 	gate                      *gate.Gate
 	inventory                 *ucinv.Service
 	credential                *uccred.Service
-	session                   *ucsess.Service
+	session, mcpSession       *ucsess.Service  // mcpSession 物理禁止 ForwardAgent/Terminal/Interaction/Process
 	transfer, mcpTransfer     *uctrans.Service // mcpTransfer 共享活跃句柄表且物理 0 OperatorReadFS
-	automation, mcpAutomation *ucauto.Service  // mcpAutomation 物理 0 OperatorReadFS
+	automation, mcpAutomation *ucauto.Service  // mcpAutomation 物理 0 OperatorReadFS 且强制禁止 ForwardAgent
 	observability             *ucobs.Service
 	mcpServers                map[*MCPServer]struct{}
 	projections               map[*Projection]struct{}
@@ -58,7 +60,10 @@ func New(cfg Config) (eng *Engine, err error) {
 		return nil, err
 	}
 	muxActivity := assembly.NewMuxActivityHub()
-	portsIn := toPortsWireInput(cfg, muxActivity)
+	effectiveDisallowFA := cfg.DisallowForwardAgent || profile == gate.PolicyProfileStrictAgent
+	allowNative := profile == gate.PolicyProfileDirectOperator
+	nativeMuxAuth := assembly.NewNativeMuxAuthHub(allowNative)
+	portsIn := toPortsWireInput(cfg, muxActivity, effectiveDisallowFA, allowNative, nativeMuxAuth)
 	rp, err := assembly.ResolveDefaultPorts(portsIn)
 	if err != nil {
 		return nil, err
@@ -95,18 +100,20 @@ func New(cfg Config) (eng *Engine, err error) {
 	}); err != nil {
 		return nil, err
 	}
+	nativeMuxAuth.BindGate(g)
 	lifecycle := assembly.NewOpLifecycle()
 	opCancel = lifecycle.Cancel
 	eng = &Engine{
-		initialized: true, ownsBus: ownsBus, clock: cfg.Clock, entropy: cfg.Entropy, scopedFS: cfg.ScopedFS,
-		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, lifecycle: lifecycle, pool: p, gate: g,
+		initialized: true, ownsBus: ownsBus, clock: cfg.Clock, entropy: cfg.Entropy, scopedFS: cfg.ScopedFS, diagSink: cfg.DiagnosticSink,
+		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, nativeMuxAuth: nativeMuxAuth,
+		lifecycle: lifecycle, pool: p, gate: g,
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{},
 	}
-	svcs, err := assembly.AssembleServices(toServicesWireInput(cfg, eng, rp))
+	svcs, err := assembly.AssembleServices(toServicesWireInput(cfg, eng, rp, effectiveDisallowFA))
 	if err != nil {
 		return nil, err
 	}
-	eng.inventory, eng.credential, eng.session = svcs.Inventory, svcs.Credential, svcs.Session
+	eng.inventory, eng.credential, eng.session, eng.mcpSession = svcs.Inventory, svcs.Credential, svcs.Session, svcs.MCPSession
 	eng.transfer, eng.mcpTransfer = svcs.Transfer, svcs.MCPTransfer
 	eng.automation, eng.mcpAutomation, eng.observability = svcs.Automation, svcs.MCPAutomation, svcs.Observability
 	eng.muxActivity.Bind(eng.session)
@@ -175,6 +182,7 @@ func (e *Engine) shutdownReverseOrder(ctx context.Context) error {
 		errs = append(errs, proj.Close())
 	}
 	e.lifecycle.Cancel(ErrEngineClosed)
+	e.nativeMuxAuth.Clear()
 	e.muxActivity.Clear()
 	if drainErr := e.lifecycle.WaitDrain(ctx, waitCh); drainErr != nil {
 		errs = append(errs, drainErr)
@@ -213,7 +221,7 @@ func runOpErr(e *Engine, ctx context.Context, fn func(context.Context) error) er
 //xops:syncclosure
 func runTargetOp[T any](e *Engine, ctx context.Context, rc RemoteCall, fn func(context.Context, ResolvedTarget) (T, error)) (T, error) {
 	return runOpStream(e, ctx, rc.OperationStream, func(c context.Context) (T, error) {
-		resolved, err := e.resolveTargetRef(c, rc.Target, rc.TargetSpec, rc.CLIOptions)
+		resolved, err := e.resolveTargetInput(c, rc.TargetInput)
 		if err != nil {
 			return zeroVal[T](), err
 		}
@@ -228,6 +236,6 @@ func (e *Engine) beginOp(ctx context.Context) (context.Context, func(), error) {
 	return e.lifecycle.BeginOp(ctx)
 }
 
-func (e *Engine) resolveTargetRef(ctx context.Context, pre ResolvedTarget, spec string, cliOpts option.OptionLayer) (ResolvedTarget, error) {
-	return e.resolveTargetForSession(ctx, pre, spec, cliOpts, algebraic.None[option.OriginKind](), nil)
+func (e *Engine) resolveTargetInput(ctx context.Context, in TargetInput) (ResolvedTarget, error) {
+	return e.resolveTargetForSession(ctx, in.Target, in.TargetSpec, in.CLIOptions, algebraic.None[option.OriginKind](), nil, in.AllowDNSResolve, in.AllowFullAdHocTier4)
 }

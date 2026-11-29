@@ -132,7 +132,7 @@ func (s *Service) OpenPTY(ctx context.Context, req OpenPTYRequest) (plan.Managed
 	gateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
 		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "pty_open",
 		Summary:  "open persistent PTY on " + nodeID + " (" + ptyReq.Term() + ")",
-		Risk:     req.Risk.OrElse(security.RiskModerate),
+		Risk:     security.RiskModerate.Join(req.Risk.OrElse(security.RiskSafe)),
 		Params:   map[string]string{"user": targetHop.Username().String(), "term": ptyReq.Term(), "cols": strconv.FormatUint(uint64(ptyReq.Size().Cols()), 10), "rows": strconv.FormatUint(uint64(ptyReq.Size().Rows()), 10)},
 		Approval: req.Approval, Stream: req.OperationStream,
 	})

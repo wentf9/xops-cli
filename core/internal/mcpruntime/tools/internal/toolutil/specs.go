@@ -246,25 +246,38 @@ func ParseForwardSpec(in ForwardSpecInput) (ports.ForwardSpec, error) {
 		}
 		return ports.NewForwardTUNSpec(tunSpec)
 	}
-	bindKind := ports.ForwardEndpointTCP
-	if in.BindKind != "" {
-		if bindKind, err = ports.ParseForwardEndpointKind(in.BindKind); err != nil {
-			return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "bind_kind"))
-		}
-	}
-	targetKind := ports.ForwardEndpointTCP
-	if dir == ports.ForwardDynamic {
-		targetKind = ports.ForwardEndpointInvalid
-	} else if in.TargetKind != "" {
-		if targetKind, err = ports.ParseForwardEndpointKind(in.TargetKind); err != nil {
-			return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_kind"))
-		}
+	bindKind, targetKind, err := parseForwardEndpointKinds(dir, in)
+	if err != nil {
+		return ZeroVal[ports.ForwardSpec](), err
 	}
 	spec, err := ports.NewTypedForwardSpec(dir, bindKind, in.BindAddr, targetKind, in.TargetAddr)
 	if err != nil {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 	}
 	return spec, nil
+}
+
+func parseForwardEndpointKinds(dir ports.ForwardDirection, in ForwardSpecInput) (ports.ForwardEndpointKind, ports.ForwardEndpointKind, error) {
+	bindKind := ports.ForwardEndpointTCP
+	if in.BindKind != "" {
+		k, err := ports.ParseForwardEndpointKind(in.BindKind)
+		if err != nil {
+			return ports.ForwardEndpointInvalid, ports.ForwardEndpointInvalid, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "bind_kind"))
+		}
+		bindKind = k
+	}
+	if dir == ports.ForwardDynamic || (dir == ports.ForwardRemote && in.TargetKind == "" && strings.TrimSpace(in.TargetAddr) == "") {
+		return bindKind, ports.ForwardEndpointInvalid, nil
+	}
+	targetKind := ports.ForwardEndpointTCP
+	if in.TargetKind != "" {
+		k, err := ports.ParseForwardEndpointKind(in.TargetKind)
+		if err != nil {
+			return ports.ForwardEndpointInvalid, ports.ForwardEndpointInvalid, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_kind"))
+		}
+		targetKind = k
+	}
+	return bindKind, targetKind, nil
 }
 
 // ParseControlMasterOptions 将隧道工具的 ControlPath/ControlMaster/ControlPersist 入参编译为 OptionLayer。

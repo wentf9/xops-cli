@@ -23,7 +23,9 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 			return zeroVal[BatchExecReport](), err
 		}
 		return e.automation.BatchExec(c, ucauto.BatchExecRequest{
-			Targets: nodes, Selector: req.Selector, CLIOptions: req.CLIOptions, ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
+			Targets: nodes, Selector: req.Selector, CLIOptions: req.CLIOptions,
+			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
+			ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
 			Command: req.Command, ExecutionOverride: req.ExecutionOverride, Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})
@@ -37,8 +39,10 @@ func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (Playbook
 			return zeroVal[PlaybookRunResult](), err
 		}
 		return e.automation.RunPlaybook(c, ucauto.PlaybookRequest{
-			Playbook: req.Playbook, Targets: nodes, CLIOptions: req.CLIOptions, DefaultProfile: req.DefaultProfile,
-			Privilege: req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,
+			Playbook: req.Playbook, Targets: nodes, CLIOptions: req.CLIOptions,
+			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
+			DefaultProfile: req.DefaultProfile,
+			Privilege:      req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,
 			PrivilegeTargetUser: req.PrivilegeTargetUser, PromptPrivilegePassword: req.PromptPrivilegePassword,
 			ScopedSourceRoot: req.ScopedSourceRoot, Concurrency: req.Concurrency, Timeout: req.Timeout, ExtraVars: req.ExtraVars,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
@@ -167,15 +171,15 @@ type MCPServer struct {
 	valid bool
 }
 
-// NewMCPServer 从 Engine 装配并登记受沙箱隔离（0 OperatorReadFS）的 MCPServer 实例。
+// NewMCPServer 从 Engine 装配并登记受沙箱隔离（0 OperatorReadFS、0 ForwardAgent、0 入站原生 Mux）的 MCPServer 实例。
 func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 	if err := e.checkReadyForChild(); err != nil {
 		return nil, err
 	}
 	inner, err := mcpruntime.NewServer(mcpruntime.ServerConfig{
 		Gate: e.gate, ReconcileAudits: e.gate.ReconcileCrashedAudits, AllowOptionalReconciler: cfg.AllowOptionalReconciler,
-		Inventory: e.inventory, Session: e.session, Transfer: e.mcpTransfer, Automation: e.mcpAutomation,
-		Observability: e.observability, ScopedFS: e.scopedFS, TransferRoot: cfg.TransferRoot, ArtifactRoot: cfg.ArtifactRoot,
+		Inventory: e.inventory, Session: e.mcpSession, Transfer: e.mcpTransfer, Automation: e.mcpAutomation,
+		Observability: e.observability, ScopedFS: e.scopedFS, DiagnosticSink: e.diagSink, TransferRoot: cfg.TransferRoot, ArtifactRoot: cfg.ArtifactRoot,
 		Clock: e.clock, Entropy: e.entropy, SystemBus: e.bus, ServerName: cfg.ServerName, ServerVersion: cfg.ServerVersion,
 		Instructions: cfg.Instructions, MaxMessageBytes: cfg.MaxMessageBytes, MaxTrackedHandles: cfg.MaxTrackedHandles,
 		HTTPChunkSize: cfg.HTTPChunkSize, MaxHTTPSessions: cfg.MaxHTTPSessions, MaxAuthConcurrency: cfg.MaxAuthConcurrency,
@@ -191,6 +195,7 @@ func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 	if err = registerChild(e, e.mcpServers, srv, func() { _ = inner.Close(context.Background()) }); err != nil {
 		return nil, err
 	}
+	e.nativeMuxAuth.MarkMCPAttached()
 	return srv, nil
 }
 

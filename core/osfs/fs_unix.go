@@ -235,19 +235,20 @@ func mapUnixOpenError(err error) error {
 		return osfsutil.MapOSError(err)
 	}
 }
+func flockFDUnix(fd, how int) error {
+	for {
+		if err := unix.Flock(fd, how); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
 func flockFileUnix(f *os.File, how int) error {
 	rawConn, err := f.SyscallConn()
 	if err != nil {
 		return err
 	}
 	var lockErr error
-	if ctrlErr := rawConn.Control(func(fd uintptr) {
-		for {
-			if lockErr = unix.Flock(int(fd), how); !errors.Is(lockErr, syscall.EINTR) {
-				return
-			}
-		}
-	}); ctrlErr != nil {
+	if ctrlErr := rawConn.Control(func(fd uintptr) { lockErr = flockFDUnix(int(fd), how) }); ctrlErr != nil {
 		return ctrlErr
 	}
 	return lockErr

@@ -214,13 +214,13 @@ func (st *muxServerState) handleOpenSession(ctx context.Context, conn net.Conn, 
 
 func (st *muxServerState) resolvePassengerAgent(ctx context.Context) muxstream.SessionAgentResolver {
 	return func(requested algebraic.Option[inventory.AgentSpec]) (algebraic.Option[inventory.AgentSpec], error) {
-		eff, err := st.owner.forwardAgentPolicy.CheckPassenger(requested)
+		eff, err := st.forwardAgentPolicy.CheckPassenger(requested)
 		if err != nil {
-			st.owner.emitDiag(ctx, 2, "mux", st.upstream.Endpoint().String(), "rejected passenger ForwardAgent due to ControlMaster policy")
+			st.owner.emitDiag(ctx, 2, "mux", st.effectiveEndpoint().String(), "rejected passenger ForwardAgent due to ControlMaster policy")
 			return algebraic.None[inventory.AgentSpec](), err
 		}
-		if !requested.IsSome() && st.owner.forwardAgentPolicy.EffectiveEnabled() {
-			st.owner.emitDiag(ctx, 3, "mux", st.upstream.Endpoint().String(), "withheld ForwardAgent for passenger session requesting disabled agent")
+		if !requested.IsSome() && st.forwardAgentPolicy.EffectiveEnabled() {
+			st.owner.emitDiag(ctx, 3, "mux", st.effectiveEndpoint().String(), "withheld ForwardAgent for passenger session requesting disabled agent")
 		}
 		return eff, nil
 	}

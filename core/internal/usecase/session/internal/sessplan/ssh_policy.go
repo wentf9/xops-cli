@@ -14,19 +14,21 @@ import (
 
 // SSHPolicyPlanData 封装从 option.EffectivePolicy 投影得到的显式 CLI ssh 会话与转发激活规划数据。
 type SSHPolicyPlanData struct {
-	Forwards             []ports.ForwardSpec
-	RemoteCommand        algebraic.Option[string]
-	RequestTTY           TTYMode
-	SessionType          option.SessionTypeMode
-	EscapeChar           option.EscapeCharSpec
-	SetEnv               map[string]string
-	StdinNull            bool
-	ExitOnForwardFailure bool
+	Forwards               []ports.ForwardSpec
+	RemoteCommand          algebraic.Option[string]
+	RequestTTY             TTYMode
+	SessionType            option.SessionTypeMode
+	EscapeChar             option.EscapeCharSpec
+	SetEnv                 map[string]string
+	StdinNull              bool
+	ExitOnForwardFailure   bool
+	ForkAfterAuth          bool
+	AutoSpawnControlMaster bool
 }
 
 // BuildSSHPolicyPlan 将持久化 option.EffectivePolicy 投影为显式 CLI ssh 激活规划：
-//   - 对 ForkAfterAuthentication==true 一律按 Go 多协程运行时边界严格失败关闭（ErrInvalidRequest + ports.ErrUnsupported）；
-//   - 投影 LocalForward/RemoteForward/DynamicForward/Tunnel+TunnelDevice 为强类型 []ports.ForwardSpec
+//   - 投影 ForkAfterAuth 与仅限显式 CLI 的 AutoSpawnControlMaster（ControlMaster ∈ {auto,autoask,yes,ask} 且 ControlPersist 启用）；
+//   - 投影 LocalForward/RemoteForward（含 -R 反向动态）/DynamicForward（含 -D Unix）/Tunnel+TunnelDevice 为强类型 []ports.ForwardSpec
 //     （遵守 ClearAllForwardings；本地 GatewayPorts 仅作用于 -L/-D，绝不改写 -R 远端绑定）；
 //   - 仅当未提供显式 CLI 命令且 SessionType!=none 时投影持久化 RemoteCommand（必要时按 targetHop+env 展开 % 令牌）。
 func BuildSSHPolicyPlan(
@@ -37,9 +39,6 @@ func BuildSSHPolicyPlan(
 ) (SSHPolicyPlanData, error) {
 	if !policy.IsValid() {
 		return SSHPolicyPlanData{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "EffectivePolicy"))
-	}
-	if policy.ForkAfterAuthentication() {
-		return SSHPolicyPlanData{}, domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "fork_after_authentication"))
 	}
 	forwards, err := projectPolicyForwards(policy)
 	if err != nil {
@@ -54,15 +53,29 @@ func BuildSSHPolicyPlan(
 		return SSHPolicyPlanData{}, err
 	}
 	return SSHPolicyPlanData{
-		Forwards:             forwards,
-		RemoteCommand:        rcOpt,
-		RequestTTY:           ttyMode,
-		SessionType:          policy.SessionType(),
-		EscapeChar:           policy.EscapeChar(),
-		SetEnv:               policy.SetEnv().Map(),
-		StdinNull:            policy.StdinNull(),
-		ExitOnForwardFailure: policy.ExitOnForwardFailure(),
+		Forwards:               forwards,
+		RemoteCommand:          rcOpt,
+		RequestTTY:             ttyMode,
+		SessionType:            policy.SessionType(),
+		EscapeChar:             policy.EscapeChar(),
+		SetEnv:                 policy.SetEnv().Map(),
+		StdinNull:              policy.StdinNull(),
+		ExitOnForwardFailure:   policy.ExitOnForwardFailure(),
+		ForkAfterAuth:          policy.ForkAfterAuthentication(),
+		AutoSpawnControlMaster: shouldAutoSpawnControlMaster(policy.Control()),
 	}, nil
+}
+
+func shouldAutoSpawnControlMaster(cp option.ControlPolicy) bool {
+	if !cp.IsEnabled() || !cp.EffectivePersist().IsEnabled() {
+		return false
+	}
+	switch cp.EffectiveMaster() {
+	case option.ControlMasterAuto, option.ControlMasterAutoAsk, option.ControlMasterYes, option.ControlMasterAsk:
+		return true
+	default:
+		return false
+	}
 }
 
 func projectPolicyForwards(policy option.EffectivePolicy) ([]ports.ForwardSpec, error) {
@@ -102,7 +115,15 @@ func projectDirectedForward(dir ports.ForwardDirection, spec option.ForwardSpec,
 		return ZeroVal[ports.ForwardSpec](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardSpec"))
 	}
 	if spec.IsDynamic() {
-		return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "reverse_dynamic_forward"))
+		if dir != ports.ForwardRemote {
+			return ZeroVal[ports.ForwardSpec](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardSpec"))
+		}
+		bindKind, bindAddr := projectRemoteBindEndpoint(spec.Bind())
+		fs, err := ports.NewTypedForwardSpec(ports.ForwardRemote, bindKind, bindAddr, ports.ForwardEndpointInvalid, "")
+		if err != nil {
+			return ZeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(ErrInvalidRequest, err)
+		}
+		return fs, nil
 	}
 	var bindKind ports.ForwardEndpointKind
 	var bindAddr string
@@ -123,11 +144,8 @@ func projectDynamicForward(ep option.ForwardEndpoint, gw option.GatewayPortsMode
 	if !ep.IsValid() {
 		return ZeroVal[ports.ForwardSpec](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DynamicForward"))
 	}
-	if ep.IsUnix() {
-		return ZeroVal[ports.ForwardSpec](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "dynamic_unix_forward"))
-	}
-	_, bindAddr := projectLocalBindEndpoint(ep, gw)
-	fs, err := ports.NewForwardSpec(ports.ForwardDynamic, bindAddr, "")
+	bindKind, bindAddr := projectLocalBindEndpoint(ep, gw)
+	fs, err := ports.NewTypedForwardSpec(ports.ForwardDynamic, bindKind, bindAddr, ports.ForwardEndpointInvalid, "")
 	if err != nil {
 		return ZeroVal[ports.ForwardSpec](), domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}

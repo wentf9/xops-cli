@@ -178,6 +178,10 @@ func (p SSHPolicyPlan) StdinNull() bool { return p.IsValid() && p.inner.StdinNul
 func (p SSHPolicyPlan) ExitOnForwardFailure() bool {
 	return p.IsValid() && p.inner.ExitOnForwardFailure()
 }
+func (p SSHPolicyPlan) ForkAfterAuth() bool { return p.IsValid() && p.inner.ForkAfterAuth() }
+func (p SSHPolicyPlan) AutoSpawnControlMaster() bool {
+	return p.IsValid() && p.inner.AutoSpawnControlMaster()
+}
 
 // HaltInfo 描述 Engine 底层安全门控首次进入不可逆 Halted 熔断态时的只读诊断快照（ADR-008）；零值恒无效并失败关闭。
 //

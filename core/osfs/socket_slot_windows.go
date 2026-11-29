@@ -30,6 +30,8 @@ type socketFileID struct {
 	valid             bool
 }
 
+type socketDirToken struct{}
+
 func sameSocketFileID(a, b socketFileID) bool { return a.valid && b.valid && a == b }
 func validateControlSocketPathOS(raw string) (ControlSocketPath, error) {
 	return ValidateWindowsControlSocketPath(raw, maxUnixSocketPathBytesOS())
@@ -58,8 +60,12 @@ func inspectSocketEntryOS(nativePath string) (socketFileID, SocketProbeStatus, e
 }
 
 //xops:syncclosure
-func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn func() error) error {
-	if createDir {
+func withSocketDirLockConfinedOS(ctx context.Context, dir, confineRoot string, createDir bool, fn func(socketDirToken) error) error {
+	if confineRoot != "" {
+		if err := ensureConfinedDirWin(dir, confineRoot, createDir); err != nil {
+			return err
+		}
+	} else if createDir {
 		if err := EnsureOwnerOnlyDirectory(dir); err != nil {
 			return err
 		}
@@ -75,19 +81,65 @@ func withSocketDirLockOS(ctx context.Context, dir string, createDir bool, fn fun
 		return err
 	}
 	defer func() { _ = unlockFileOS(f) }()
-	return fn()
+	return fn(socketDirToken{})
 }
-func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, opts resolvedSocketSlotOptions) (*net.UnixListener, socketFileID, error) {
+
+func lockFileWithContext(ctx context.Context, f *os.File, exclusive bool) error {
+	return osfsutil.RetryLockBackoff(ctx, func() (bool, error) {
+		err := tryLockFileOS(f, exclusive)
+		if err == nil || errors.Is(err, ports.ErrLockBusy) {
+			return err == nil, nil
+		}
+		return false, osfsutil.MapOSError(err)
+	})
+}
+
+func ensureConfinedDirWin(dir, confineRoot string, createDir bool) error {
+	relSegs, err := osfsutil.RelSegmentsUnderRoot(confineRoot, dir, true, ports.ErrPermissionDenied)
+	if err != nil {
+		return err
+	}
+	osRoot, err := os.OpenRoot(confineRoot)
+	if err != nil {
+		return mapWindowsOpenError(confineRoot, err)
+	}
+	defer func() { _ = osRoot.Close() }()
+	if createDir {
+		for i, seg := range relSegs {
+			if mErr := mkdirSegmentInRootOS(osRoot, relSegs[:i], seg, defaultDirPerm); mErr != nil && !errors.Is(mErr, ports.ErrAlreadyExists) {
+				return mErr
+			}
+		}
+	}
+	if err := withParentDirHandleWin(osRoot, relSegs, func(windows.Handle) error { return nil }); err != nil {
+		return err
+	}
+	within, err := IsPathWithinRoot(dir, confineRoot)
+	return osfsutil.CheckSocketWithinRoot(within, err, dir)
+}
+
+func verifySocketConfinedWin(addr, confineRoot string) error {
+	if confineRoot == "" {
+		return nil
+	}
+	within, err := IsPathWithinRoot(addr, confineRoot)
+	return osfsutil.CheckSocketWithinRoot(within, err, addr)
+}
+
+func listenSocketLockedOS(ctx context.Context, path ControlSocketPath, opts resolvedSocketSlotOptions, _ socketDirToken) (*net.UnixListener, socketFileID, error) {
 	// Windows AF_UNIX 仅支持 Owner-Only DACL 与同 SID 校验，严禁静默忽略非属主权限位或放权策略。
 	if opts.peerPolicy != SocketPeerOwnerOnly || opts.filePerm&0o077 != 0 {
 		return nil, socketFileID{}, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "windows_streamlocal_non_owner_mask"))
 	}
 	addr := path.NativePath()
+	if err := verifySocketConfinedWin(addr, opts.confineRoot); err != nil {
+		return nil, socketFileID{}, err
+	}
 	uln, err := listenUnixWithConfig(ctx, addr, net.ListenConfig{})
 	if err != nil {
 		return nil, socketFileID{}, err
 	}
-	if err := errors.Join(HardenSocketOwnerOnly(addr), VerifyOwnerOnlySocketByHandle(addr)); err != nil {
+	if err := errors.Join(verifySocketConfinedWin(addr, opts.confineRoot), HardenSocketOwnerOnly(addr), VerifyOwnerOnlySocketByHandle(addr)); err != nil {
 		return nil, socketFileID{}, cleanupSocketBind(uln, addr, err)
 	}
 	origID, status, err := inspectSocketEntryOS(addr)

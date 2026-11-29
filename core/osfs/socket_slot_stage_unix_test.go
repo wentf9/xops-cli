@@ -27,18 +27,21 @@ func TestCreatePrivateStageDirUnix_FDHardening(t *testing.T) {
 
 	stageName := ".xs12345678"
 	stageDir := filepath.Join(parent, stageName)
-	if err := createPrivateStageDirUnix(dirFile, stageName, stageDir); err != nil {
-		t.Fatalf("createPrivateStageDirUnix 失败: %v", err)
-	}
-	fi, err := os.Lstat(stageDir)
+	stageFD, err := createPrivateStageDirFDUnix(int(dirFile.Fd()), stageName, stageDir)
 	if err != nil {
-		t.Fatalf("Lstat(stageDir): %v", err)
+		t.Fatalf("createPrivateStageDirFDUnix 失败: %v", err)
 	}
-	if !fi.IsDir() || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("暂存目录类型或权限异常: isDir=%v perm=%04o", fi.IsDir(), fi.Mode().Perm())
+	_ = unix.Close(stageFD)
+	fi, err := os.Lstat(stageDir)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("暂存目录类型或权限异常: err=%v fi=%v", err, fi)
 	}
+	verifyStageDirSymlinkAndNonDirRejection(t, int(dirFile.Fd()), parent)
+}
 
-	// 预置同名符号链接指向另一 0o755 目标目录：createPrivateStageDirUnix 必须拒绝且不得篡改目标目录权限。
+func verifyStageDirSymlinkAndNonDirRejection(t *testing.T, dirFD int, parent string) {
+	t.Helper()
+	// 预置同名符号链接指向另一 0o755 目标目录：createPrivateStageDirFDUnix 必须拒绝且不得篡改目标目录权限。
 	victimDir := filepath.Join(parent, "victim")
 	if err := os.Mkdir(victimDir, 0o755); err != nil {
 		t.Fatalf("Mkdir(victim): %v", err)
@@ -51,15 +54,14 @@ func TestCreatePrivateStageDirUnix_FDHardening(t *testing.T) {
 	if err := os.Symlink(victimDir, linkPath); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	if err := createPrivateStageDirUnix(dirFile, linkName, linkPath); !errors.Is(err, ports.ErrAlreadyExists) {
+	if fd, err := createPrivateStageDirFDUnix(dirFD, linkName, linkPath); !errors.Is(err, ports.ErrAlreadyExists) {
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
 		t.Fatalf("同名符号链接冲突应返回 ErrAlreadyExists，实际: %v", err)
 	}
-	vInfo, err := os.Lstat(victimDir)
-	if err != nil {
-		t.Fatalf("Lstat(victim): %v", err)
-	}
-	if vInfo.Mode().Perm() != 0o755 {
-		t.Fatalf("符号链接目标权限被意外篡改: got=%04o want=0755", vInfo.Mode().Perm())
+	if vInfo, err := os.Lstat(victimDir); err != nil || vInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("符号链接目标权限被意外篡改: err=%v info=%v", err, vInfo)
 	}
 
 	// 对普通文件 fd 直接调用 hardenStageDirFDUnix 必须识别非目录并 fail-closed 返回 ErrInsecurePermissions。

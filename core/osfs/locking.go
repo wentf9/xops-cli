@@ -65,15 +65,6 @@ func runWithLockedFile(f *os.File, baseName string, fn func(f ports.LockedFile) 
 	return fn(osfsutil.NewLockedFile(f, baseName, &active))
 }
 
-func lockFileWithContext(ctx context.Context, f *os.File, exclusive bool) error {
-	return osfsutil.RetryLockBackoff(ctx, func() (bool, error) {
-		err := tryLockFileOS(f, exclusive)
-		if err == nil || errors.Is(err, ports.ErrLockBusy) {
-			return err == nil, nil
-		}
-		return false, osfsutil.MapOSError(err)
-	})
-}
 func (h *rootHandle) tryAcquireLockedHandle(dest pathalg.LocalRootedDest, mode ports.LockMode, create bool, perm fs.FileMode) (*os.File, bool, error) {
 	op := osfsutil.PickIf(create, leafOpLockCreate, osfsutil.PickIf(mode == ports.LockExclusive, leafOpLockRW, leafOpLockRO))
 	createPerm := osfsutil.PickIf(create, osfsutil.SanitizeFilePerm(perm, defaultFilePerm), 0)

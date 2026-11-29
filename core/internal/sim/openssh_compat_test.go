@@ -3,6 +3,7 @@ package sim
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ func TestSim_OpenSSHCompatContracts(t *testing.T) {
 	t.Run("InteractionAskpassB3", verifySimInteractionAskpassB3)
 	t.Run("TerminalSuspendAndNativeTTY", verifySimTerminalCompat)
 	t.Run("SessionSubsystemAndMuxInspect", verifySimSessionAndMuxInspect)
+	t.Run("MuxServeOptions", verifySimMuxServeOptions)
 }
 
 func verifySimCanonicalResolver(t *testing.T) {
@@ -240,18 +242,35 @@ func verifySimSessionAndMuxInspect(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 	simConn := conn.(*SimTransportConn)
 
-	// 验证子系统启动与 ForwardAgent 记录 + 连接活跃会话实时计数。
+	// 验证子系统启动、DirectNativeTTY、ForwardAgent 与 EscapeChar 记录 + 连接活跃会话实时计数。
 	sess, err := conn.OpenSession(ctx)
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
 	ag, _ := inventory.ParseAgentSpec("$SSH_AUTH_SOCK")
+	esc, _ := option.ParseEscapeChar("^e")
 	simSess := sess.(*SimRemoteSession)
-	if err := simSess.StartSubsystem(ctx, "sftp", ports.ExecStreams{ForwardAgent: algebraic.Some(ag)}); err != nil {
+	if ports.UsesDirectNativeTTY(sess) {
+		t.Fatalf("默认 SimRemoteSession.UsesDirectNativeTTY 应为 false")
+	}
+	simSess.SetDirectNativeTTY(true)
+	if !ports.UsesDirectNativeTTY(sess) {
+		t.Fatalf("SetDirectNativeTTY(true) 后 UsesDirectNativeTTY 应为 true")
+	}
+	var zeroSess SimRemoteSession
+	if ports.UsesDirectNativeTTY(&zeroSess) {
+		t.Fatalf("零值 SimRemoteSession.UsesDirectNativeTTY 必须失败关闭为 false")
+	}
+	var invalidEsc option.EscapeCharSpec
+	if err := simSess.StartSubsystem(ctx, "sftp", ports.ExecStreams{EscapeChar: algebraic.Some(invalidEsc)}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("无效零值 EscapeChar 须返回 ErrInvalidArgument，实际: %v", err)
+	}
+	if err := simSess.StartSubsystem(ctx, "sftp", ports.ExecStreams{ForwardAgent: algebraic.Some(ag), EscapeChar: algebraic.Some(esc)}); err != nil {
 		t.Fatalf("StartSubsystem(sftp): %v", err)
 	}
-	if simSess.LastSubsystem() != "sftp" || !simSess.LastForwardAgent().IsSome() {
-		t.Fatalf("SimRemoteSession 观测异常: sub=%q hasAgent=%v", simSess.LastSubsystem(), simSess.LastForwardAgent().IsSome())
+	gotEsc, hasEsc := simSess.LastEscapeChar().Get()
+	if simSess.LastSubsystem() != "sftp" || !simSess.LastForwardAgent().IsSome() || !hasEsc || !gotEsc.Equal(esc) {
+		t.Fatalf("SimRemoteSession 观测异常: sub=%q hasAgent=%v esc=%v", simSess.LastSubsystem(), simSess.LastForwardAgent().IsSome(), gotEsc)
 	}
 	if err := simSess.StartSubsystem(ctx, "sftp", ports.ExecStreams{}); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("重复 StartSubsystem 须拒绝: %v", err)
@@ -305,4 +324,106 @@ func verifySimMuxInspectSnapshots(t *testing.T, ctx context.Context, dialer *Sim
 			t.Fatalf("SimMuxSocket.Control(%s) 须返回 ErrInvalidArgument，实际: %v", act, cErr)
 		}
 	}
+}
+
+func verifySimMuxServeOptions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialer := NewSimDialer(NewSimClock(tck.BaseTime()), NewSeededRand(99))
+	singlePlan, _ := tck.MustHopAndPlan(t)
+	hop0, _ := singlePlan.HopAt(0)
+	dig0, _ := singlePlan.HopDigestAt(0)
+	up, err := dialer.DialHop(ctx, hop0, dig0, nil)
+	if err != nil {
+		t.Fatalf("DialHop: %v", err)
+	}
+	defer func() { _ = up.Close() }()
+	muxPort := NewSimMuxSocket(dialer)
+	fwd := NewSimForwarder()
+	sockPath, _ := pathalg.ParseLocalSourcePath("/sim/mux/opts-master.sock")
+	user, _ := option.ParseUsername("deploy")
+	persist, _ := option.TimeoutControlPersist(algebraic.FromStdDuration(45 * time.Second))
+	fb, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
+		GatewayPorts:          option.GatewayPortsNo,
+		StreamLocalBindUnlink: algebraic.Some(false),
+	})
+	if err != nil {
+		t.Fatalf("NewForwardBindOptions: %v", err)
+	}
+	serveOpts, err := ports.NewMuxServeOptions(ports.MuxServeOptionsSpec{
+		NodeID:             "sim-node-1",
+		Endpoint:           hop0.Endpoint(),
+		PlanDigest:         algebraic.Some(singlePlan.PlanDigest()),
+		User:               algebraic.Some(user),
+		HopCount:           2,
+		Persist:            persist,
+		DisallowNativeMux:  true,
+		ForwardBindOptions: algebraic.Some(fb),
+	})
+	if err != nil {
+		t.Fatalf("NewMuxServeOptions: %v", err)
+	}
+	attached := make(chan struct{})
+	err = conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		_ = n.Go(func(c context.Context) error {
+			return muxPort.WithListener(c, sockPath, func(ln net.Listener) error {
+				close(attached)
+				return ports.ServeMuxWithOptions(c, muxPort, ln, up, fwd, serveOpts)
+			})
+		})
+		return n.Go(func(c context.Context) error {
+			<-attached
+			return verifySimMuxServeOptionsClient(c, muxPort, fwd, sockPath, serveOpts, user, persist, fb)
+		})
+	})
+	if err != nil {
+		t.Fatalf("SimMuxSocket.ServeWithOptions 验证失败: %v", err)
+	}
+}
+
+func waitSimMasterServeOpts(ctx context.Context, muxPort *SimMuxSocket, sockPath pathalg.LocalSourcePath, want ports.MuxServeOptions) error {
+	for {
+		if got, ok := muxPort.MasterServeOptions(sockPath); ok {
+			if !got.Equal(want) {
+				return errors.New("MasterServeOptions 不匹配")
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+func verifySimMuxServeOptionsClient(
+	ctx context.Context,
+	muxPort *SimMuxSocket,
+	fwd *SimForwarder,
+	sockPath pathalg.LocalSourcePath,
+	serveOpts ports.MuxServeOptions,
+	user option.Username,
+	persist option.ControlPersistSpec,
+	fb ports.ForwardBindOptions,
+) error {
+	if err := waitSimMasterServeOpts(ctx, muxPort, sockPath, serveOpts); err != nil {
+		return err
+	}
+	info, qErr := ports.QueryMuxConnInfo(ctx, muxPort, sockPath)
+	if qErr != nil {
+		return qErr
+	}
+	if u, ok := info.User().Get(); !ok || !u.Equal(user) || info.HopCount() != 2 || !info.Persist().Equal(persist) {
+		return errors.New("SimMuxSocket QueryConnInfo 未继承 ServeWithOptions 元数据")
+	}
+	fSpec, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:0", "10.0.0.5:80")
+	fReq, _ := ports.NewMuxControlRequest(ports.MuxActionForward, sockPath, algebraic.Some(fSpec))
+	if _, cErr := muxPort.Control(ctx, fReq); cErr != nil {
+		return cErr
+	}
+	if !fwd.LastBindOptions().Equal(fb) {
+		return errors.New("SimMuxSocket Control(Forward) 未透传 ServeWithOptions.ForwardBindOptions")
+	}
+	exitReq, _ := ports.NewMuxControlRequest(ports.MuxActionExit, sockPath, algebraic.None[ports.ForwardSpec]())
+	_, eErr := muxPort.Control(ctx, exitReq)
+	return eErr
 }

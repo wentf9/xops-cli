@@ -5,6 +5,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -28,8 +29,8 @@ type SSHPolicyPlan struct {
 	valid bool
 }
 
-// PlanSSHPolicyActivation 将持久化 EffectivePolicy 投影为显式 CLI ssh 转发/TUN/会话激活规划；
-// 对无效策略及 ForkAfterAuthentication==true（诚实 Go 多协程运行时边界）严格失败关闭。
+// PlanSSHPolicyActivation 将持久化 EffectivePolicy 投影为显式 CLI ssh 转发/TUN/会话与后台化激活规划；
+// 投影 ForkAfterAuth 与仅限显式 CLI 的 AutoSpawnControlMaster（ADR-019 D1），仅对无效策略失败关闭。
 func PlanSSHPolicyActivation(policy option.EffectivePolicy, hasExplicitCommand bool) (SSHPolicyPlan, error) {
 	data, err := sessplan.BuildSSHPolicyPlan(policy, hasExplicitCommand, algebraic.None[plan.HopSpec](), nil)
 	if err != nil {
@@ -67,8 +68,7 @@ func (p SSHPolicyPlan) SessionType() option.SessionTypeMode {
 }
 
 // EscapeChar 返回经四层策略折叠后投影的会话转义字符策略；零值无效规划安全返回零值 EscapeCharSpec。
-// 边界说明：当前完成四层策略折叠、校验与只读投影，本机 TerminalPort.Relay 维持透明原始字节流转发，
-// 尚未在运行时拦截本地 "~" 转义序列。
+// 交互 PTY 会话在直连与 muxstream 模式下经 sessplan.EscapeFilter 解释 5 组序列，在原生 OpenSSH Master 下透传至协议层（ADR-019 C1）。
 func (p SSHPolicyPlan) EscapeChar() option.EscapeCharSpec {
 	if !p.valid {
 		return sessplan.ZeroVal[option.EscapeCharSpec]()
@@ -83,6 +83,15 @@ func (p SSHPolicyPlan) SetEnv() map[string]string {
 }
 func (p SSHPolicyPlan) StdinNull() bool            { return p.valid && p.data.StdinNull }
 func (p SSHPolicyPlan) ExitOnForwardFailure() bool { return p.valid && p.data.ExitOnForwardFailure }
+
+// ForkAfterAuth 报告生效策略是否启用认证后后台脱离（-f / ForkAfterAuthentication=yes，仅限显式 CLI 路径交由后台守护处理）。
+func (p SSHPolicyPlan) ForkAfterAuth() bool { return p.valid && p.data.ForkAfterAuth }
+
+// AutoSpawnControlMaster 报告显式 CLI ssh 路径在无存活主进程时是否应自动拉起持久化后台 ControlMaster
+// （ControlPath 启用、ControlMaster ∈ {auto, autoask, yes, ask} 且 ControlPersist 启用）。
+func (p SSHPolicyPlan) AutoSpawnControlMaster() bool {
+	return p.valid && p.data.AutoSpawnControlMaster
+}
 
 // ForwardActivationFailure 表示 ExitOnForwardFailure==false 模式下单条转发运行期绑定失败的不可变诊断记录；零值恒无效。
 //
@@ -159,10 +168,9 @@ type ActivateSSHForwardsRequest struct {
 	Approval    algebraic.Option[gate.ApprovalSubmission]
 }
 
-// ActivateSSHPolicyForwards 在显式 CLI ssh 边界激活持久化 local_forward/remote_forward/dynamic_forward/tunnel：
+// ActivateSSHPolicyForwards 在显式 CLI ssh 边界激活持久化 local_forward/remote_forward（含 -R 反向动态）/dynamic_forward（含 -D Unix）/tunnel：
 //   - 校验 ExplicitCLI==true，否则零拨号失败关闭；
-//   - 拒绝 fork_after_authentication==true（诚实 Go 多协程边界，返回 ErrInvalidRequest + ports.ErrUnsupported）；
-//   - 从 Policy 构造 ForwardBindOptions 透传至每条 StartForward（强制经 gate.Authorized[security.CapTunnel] 审批防篡改）；
+//   - 从 Policy 构造含 AddressFamily 的 ForwardBindOptions 透传至每条 StartForward（强制经 gate.Authorized[security.CapTunnel] 审批防篡改）；
 //   - 安全/门控/审计/取消硬错误或 ExitOnForwardFailure==true 下的任意失败，均立即 LIFO 回滚已启动句柄并返回错误；
 //   - 仅当 ExitOnForwardFailure==false 且为运行期绑定/监听失败时记录至 Failed 并继续后续转发。
 func (s *Service) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSHForwardsRequest) (SSHForwardsActivationResult, error) {
@@ -224,28 +232,31 @@ func (s *Service) rollbackStartedForwards(ctx context.Context, started []Forward
 	}
 }
 
-// ExplicitSSHSessionRequest 描述显式 CLI ssh 路径下结合 EffectivePolicy 执行远端会话或持久化 remote_command 的输入。
+// ExplicitSSHSessionRequest 描述显式 CLI ssh 路径下结合 EffectivePolicy 执行远端会话、子系统（-s）或持久化 remote_command 的输入。
 // 必须显式设置 ExplicitCLI=true（零值严格失败关闭），确保 ProbeShell/MCP/SFTP 等非 CLI 路径绝不隐式触发 remote_command。
 type ExplicitSSHSessionRequest struct {
-	ExplicitCLI       bool
-	Plan              plan.SealedConnectionPlan
-	Policy            option.EffectivePolicy
-	ExplicitCommand   algebraic.Option[execution.CommandPlan]
-	NodeExecution     algebraic.Option[execution.LaunchProfile]
-	ExecutionOverride algebraic.Option[execution.LaunchProfile]
-	NodeID, Term      string
-	Stdin             io.Reader
-	Stdout, Stderr    io.Writer
-	RequestTTY        RequestTTYMode
-	Risk              algebraic.Option[security.RiskLevel]
-	Approval          algebraic.Option[gate.ApprovalSubmission]
-	OperationStream   *events.OperationStream
+	ExplicitCLI          bool
+	Plan                 plan.SealedConnectionPlan
+	Policy               option.EffectivePolicy
+	ExplicitCommand      algebraic.Option[execution.CommandPlan]
+	Subsystem            string // 可选：SessionType=subsystem 时的显式子系统名称（为空时回退提取命令参数或 RemoteCommand）
+	NodeExecution        algebraic.Option[execution.LaunchProfile]
+	ExecutionOverride    algebraic.Option[execution.LaunchProfile]
+	NodeID, Term         string
+	Stdin                io.Reader
+	Stdout, Stderr       io.Writer
+	RequestTTY           RequestTTYMode
+	EscapeHelpText       string // 可选：CLI 边界经 internal/i18n 预渲染的本地化 ~? 帮助文本
+	ExplicitForwardAgent bool   // 可选：调用方是否在 CLI 显式请求开启 ForwardAgent（区分配置继承与显式请求）
+	Risk                 algebraic.Option[security.RiskLevel]
+	Approval             algebraic.Option[gate.ApprovalSubmission]
+	OperationStream      *events.OperationStream
 }
 
-// RunExplicitSSHSession 在显式 CLI ssh 边界结合 EffectivePolicy 执行单命令、持久化 remote_command 或交互式 Shell：
-//   - 强制校验 ExplicitCLI==true，并对 fork_after_authentication==true 与非默认 SessionType 失败关闭；
+// RunExplicitSSHSession 在显式 CLI ssh 边界结合 EffectivePolicy 执行单命令、子系统（-s）、持久化 remote_command 或交互式 Shell：
+//   - 强制校验 ExplicitCLI==true，并对 SessionType=none 失败关闭；
 //   - 持久化 remote_command 仅在无显式 CLI 命令时激活，且强制经 6 级 execution 继承链、gate.Authorized[CapExecute] 与 CommandTexts 黑名单校验；
-//   - 自动应用 Policy.RequestTTY、Policy.StdinNull 与 Policy.SetEnv。
+//   - 自动应用 Policy.RequestTTY、Policy.StdinNull、Policy.SetEnv、Policy.EscapeChar 与 Policy.ForwardAgentSpec。
 func (s *Service) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error) {
 	defer sessplan.CloseStream(req.OperationStream)
 	spec, err := s.prepareExplicitSSHSession(ctx, req)
@@ -277,17 +288,48 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 	if ttyMode.IsZero() {
 		ttyMode = RequestTTYMode(data.RequestTTY)
 	}
-	cmdOpt, action, summary, err := sessplan.ResolveExplicitSSHCommand(req.ExplicitCommand, data.RemoteCommand, req.ExecutionOverride, req.NodeExecution, s.cfg.DefaultExecution, sessplan.TTYMode(ttyMode))
-	if err != nil {
-		return sessionRunSpec{}, err
+	var cmdOpt algebraic.Option[execution.CommandPlan]
+	var subsystem, action, summary string
+	if data.SessionType == option.SessionTypeSubsystem {
+		subsystem, err = resolveExplicitSubsystemName(req, data.RemoteCommand)
+		if err != nil {
+			return sessionRunSpec{}, err
+		}
+		action, summary = "subsystem", "subsystem "+subsystem
+	} else {
+		cmdOpt, action, summary, err = sessplan.ResolveExplicitSSHCommand(req.ExplicitCommand, data.RemoteCommand, req.ExecutionOverride, req.NodeExecution, s.cfg.DefaultExecution, sessplan.TTYMode(ttyMode))
+		if err != nil {
+			return sessionRunSpec{}, err
+		}
 	}
 	stdin := req.Stdin
 	if data.StdinNull {
 		stdin = nil
 	}
 	return sessionRunSpec{
-		plan: req.Plan, command: cmdOpt, action: action, nodeID: req.NodeID, term: req.Term, summary: summary,
+		plan: req.Plan, command: cmdOpt, subsystem: subsystem, action: action, nodeID: req.NodeID, term: req.Term, summary: summary,
 		extraEnv: data.SetEnv, stdin: stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: ttyMode,
+		escapeChar: algebraic.Some(data.EscapeChar), escapeHelpText: req.EscapeHelpText,
+		forwardAgent: algebraic.Some(req.Policy.ForwardAgentSpec()), identityAgent: req.Policy.IdentityAgent(),
+		explicitForwardAgent: req.ExplicitForwardAgent, explicitCLI: true,
 		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	}, nil
+}
+
+func resolveExplicitSubsystemName(req ExplicitSSHSessionRequest, policyRC algebraic.Option[string]) (string, error) {
+	name := strings.TrimSpace(req.Subsystem)
+	if name == "" {
+		if cmd, ok := req.ExplicitCommand.Get(); ok && cmd.Kind() == execution.PlanKindCommand {
+			name = strings.TrimSpace(cmd.Command())
+		}
+	}
+	if name == "" {
+		if rc, ok := policyRC.Get(); ok {
+			name = strings.TrimSpace(rc)
+		}
+	}
+	if !sessplan.IsValidSubsystemName(name) {
+		return "", domi18n.EF(ErrInvalidRequest, domi18n.KeyUCSessSubsystemInvalid, domi18n.BoundStr("subsystem", name))
+	}
+	return name, nil
 }

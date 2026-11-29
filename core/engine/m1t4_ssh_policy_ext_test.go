@@ -35,7 +35,7 @@ func (f *failNthForwarder) StartForward(ctx context.Context, tr ports.TunnelTran
 }
 
 // TestEngine_M1T4_ExplicitCLISSHPolicyAndSSHFPLookup 验证显式 CLI SSH 转发/remote_command 门控边界
-// （ExplicitCLI=false 零拨号、fork_after_authentication 失败关闭、转发失败原子回滚、remote_command 受黑名单门控）
+// （ExplicitCLI=false 零拨号、fork_after_authentication 与 AutoSpawnControlMaster 投影、转发失败原子回滚、remote_command 受黑名单门控）
 // 与真实 sshnet/dial + HostTrustObserver + SSHFPLookup（verify_host_key_dns=yes）端到端闭环。
 func TestEngine_M1T4_ExplicitCLISSHPolicyAndSSHFPLookup(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -99,11 +99,16 @@ func assertSSHPolicyPlanAndNonCLIReject(
 	if err != nil || !planSSH.IsValid() || len(planSSH.Forwards()) != 2 || planSSH.RequestTTY() != engine.RequestTTYNo || !planSSH.EscapeChar().Equal(escChar) {
 		t.Fatalf("PlanSSHPolicyActivation 失配: plan=%+v esc=%v err=%v", planSSH, planSSH.EscapeChar(), err)
 	}
+	cpSpec, _ := option.ParseControlPath("/tmp/xops-m1t4-%C.sock")
+	persSpec, _ := option.ParseControlPersist("10m")
+	ctrlPol := option.UnsetControlPolicy().WithMaster(option.ControlMasterAuto).WithPath(cpSpec).WithPersist(persSpec)
 	forkRes, _ := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target: "ops@10.62.0.10:22", CLIOptions: cliOpts.WithForkAfterAuthentication(true),
+		Target:     "ops@10.62.0.10:22",
+		CLIOptions: cliOpts.WithForkAfterAuthentication(true).WithControlPolicy(ctrlPol),
 	})
-	if _, err := engine.PlanSSHPolicyActivation(forkRes.Policy(), false); !errors.Is(err, engine.ErrInvalidRequest) || !errors.Is(err, engine.ErrUnsupported) {
-		t.Fatalf("fork_after_authentication=true 期望 ErrInvalidRequest+ErrUnsupported，实际=%v", err)
+	forkPlan, err := engine.PlanSSHPolicyActivation(forkRes.Policy(), false)
+	if err != nil || !forkPlan.IsValid() || !forkPlan.ForkAfterAuth() || !forkPlan.AutoSpawnControlMaster() {
+		t.Fatalf("ADR-019 D1 fork_after_authentication=true 与 ControlMaster=auto+ControlPersist 期望合法投影，实际 plan=%+v err=%v", forkPlan, err)
 	}
 
 	s1, _ := eng.NewOperationStream(ctx, 8)

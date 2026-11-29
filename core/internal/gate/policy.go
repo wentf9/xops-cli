@@ -139,6 +139,15 @@ func (p GuardrailPolicy) NodeOverrides() security.NodeOverrides { return p.nodeO
 func (p GuardrailPolicy) BlockedCommands() security.BlockedCommandMatcher {
 	return policyeval.ValidOrZero(p.IsValid(), p.blockedCommands)
 }
+
+// MatchesBlockedCommands 判定内存借用命令文本切片是否命中策略命令黑名单（供 C2 LocalCommand 展开后二次校验）；
+// 零值或未初始化策略一律严格失败关闭返回 true。
+func (p GuardrailPolicy) MatchesBlockedCommands(commandTexts []string) bool {
+	if !p.IsValid() {
+		return true
+	}
+	return policyeval.MatchesBlockedCommands(p.blockedCommands, commandTexts)
+}
 func (p GuardrailPolicy) ProtectedPathRisk() security.RiskLevel {
 	if !p.IsValid() {
 		return security.RiskUnknown

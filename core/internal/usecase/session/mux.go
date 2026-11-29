@@ -19,14 +19,19 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ControlMasterRequest 描述启动或附着 ControlMaster（-M / ControlPersist）的强类型输入（P3-T2）。
-// 所有多路复用门控严格从 Plan 末跳的 ControlPolicy.EffectiveMaster() / EffectivePersist() 投影求值。
+// ControlMasterRequest 描述启动或附着 ControlMaster（-M / ControlPersist）的强类型输入（P3-T2 / ADR-019 v2.2 S3-Q1）。
+// 所有多路复用门控严格从 Plan 末跳的 ControlPolicy.EffectiveMaster() / EffectivePersist() 与单实例策略投影求值。
 type ControlMasterRequest struct {
-	Plan            plan.SealedConnectionPlan
-	NodeID          string
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
+	Plan                 plan.SealedConnectionPlan
+	NodeID               string
+	Policy               algebraic.Option[option.EffectivePolicy]
+	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
+	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
+	ExplicitForwardAgent bool
+	ForwardBindOptions   algebraic.Option[ports.ForwardBindOptions]
+	Risk                 algebraic.Option[security.RiskLevel]
+	Approval             algebraic.Option[gate.ApprovalSubmission]
+	OperationStream      *events.OperationStream
 }
 
 // ControlMasterInfo 封装 ControlMaster 启动或复用已有主进程的不可变结果；零值恒无效并失败关闭。
@@ -177,14 +182,33 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	if err != nil {
 		return ControlMasterInfo{}, err
 	}
-	gateReq, err := sessplan.BuildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, req.Risk.OrElse(security.RiskModerate), nil, req.Approval, req.OperationStream)
+	serveOpts, faRes, err := sessrt.BuildMuxServeOptions(sessrt.MuxServeOptionsInput{
+		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Policy: req.Policy,
+		ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardBindOptions: req.ForwardBindOptions, ForcedMuxForwardBindOptions: s.cfg.ForcedMuxForwardBindOptions,
+		DisallowForwardAgent: s.cfg.DisallowForwardAgent, DisallowNativeMux: s.cfg.DisallowNativeMux,
+		EffPersist: effPersist, Env: s.cfg.Env,
+	})
+	if faRes.DiagnosticMsg != "" {
+		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, faRes.DiagnosticMsg)
+	}
+	if err != nil {
+		return ControlMasterInfo{}, err
+	}
+	baseRisk := security.RiskModerate.Join(req.Risk.OrElse(security.RiskSafe))
+	var extra map[string]string
+	if faRes.ElevateDangerous {
+		baseRisk = baseRisk.Join(security.RiskDangerous)
+		extra = map[string]string{"forward_agent": "enabled"}
+	}
+	gateReq, err := sessplan.BuildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, baseRisk, extra, req.Approval, req.OperationStream)
 	if err != nil {
 		return ControlMasterInfo{}, err
 	}
 	var info ControlMasterInfo
 	if _, _, gateErr := runAuthorized[security.CapTunnel](ctx, s, req.Plan.PlanDigest(), nodeID, "mux_master_start", gateReq, req.OperationStream, false,
 		func(authCtx context.Context, binding security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			return nil, s.execStartControlMaster(authCtx, req.Plan, nodeID, binding, sockPath, effMaster, effPersist, &info)
+			return nil, s.execStartControlMaster(authCtx, req.Plan, nodeID, binding, sockPath, effMaster, effPersist, serveOpts, &info)
 		}); gateErr != nil {
 		if h, ok := info.handle.Get(); ok && h.IsValid() {
 			_ = pool.ReleaseHandle[plan.KindMux](s.cfg.Pool, h)
@@ -194,7 +218,7 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	return info, nil
 }
 
-func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.SealedConnectionPlan, nodeID string, binding security.OperationBinding, sockPath pathalg.LocalSourcePath, effMaster option.ControlMasterMode, effPersist option.ControlPersistSpec, outInfo *ControlMasterInfo) error {
+func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.SealedConnectionPlan, nodeID string, binding security.OperationBinding, sockPath pathalg.LocalSourcePath, effMaster option.ControlMasterMode, effPersist option.ControlPersistSpec, serveOpts ports.MuxServeOptions, outInfo *ControlMasterInfo) error {
 	if reused, rInfo, rErr := s.tryReuseControlMaster(authCtx, nodeID, sockPath, effMaster, effPersist); rErr != nil || reused {
 		*outInfo = rInfo
 		return rErr
@@ -207,7 +231,7 @@ func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.
 	return s.cfg.Pool.WithLease(authCtx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
 		var master *sessrt.ManagedMuxMaster
 		h, err := pool.RegisterLeaseHandleWith[plan.KindMux](s.cfg.Pool, lease, binding, func(revokeCtx context.Context, conn ports.TransportConn) (*managedMuxAdapter, error) {
-			m, mErr := sessrt.StartManagedMuxMaster(leaseCtx, revokeCtx, conn, s.cfg.MuxSocket, s.cfg.Forwarder, s.cfg.Clock, sockPath, effMaster, effPersist)
+			m, mErr := sessrt.StartManagedMuxMaster(leaseCtx, revokeCtx, conn, s.cfg.MuxSocket, s.cfg.Forwarder, s.cfg.Clock, sockPath, effMaster, effPersist, serveOpts)
 			if mErr != nil {
 				return nil, mErr
 			}

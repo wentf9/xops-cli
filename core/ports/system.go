@@ -42,6 +42,8 @@ type ProcessPort interface {
 }
 
 // TerminalHandle 是 TerminalPort.WithRawTerminal 在同步作用域闭包内借出的原始终端句柄。
+// Write 实现必须支持与 Relay 并发调用（例如在 Relay 持续输出远端流期间并发写入本地提示或转义诊断），
+// 严禁在并发 Write 下产生数据竞争（ADR-019 v2.2 S3-Q4a）。
 type TerminalHandle interface {
 	io.Reader
 	io.Writer

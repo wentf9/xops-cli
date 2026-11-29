@@ -445,55 +445,40 @@ func assertSingleDelegatedForward(t *testing.T, rig *fullSessionRig, pl plan.Sea
 
 func assertDirectAndFallbackTUNForwards(t *testing.T, rig *fullSessionRig, pl plan.SealedConnectionPlan) {
 	t.Helper()
-	assertSingleDirectTUNForward(t, rig, pl, ports.TUNModePointToPoint, "tun")
-	assertSingleDirectTUNForward(t, rig, pl, ports.TUNModeEthernet, "tap")
+	// ADR-019 P0 A1：100% TUN 走 ForwarderPort，彻底移除直连 TUN 设备旁路；L2 ethernet 提前失败关闭返 ErrUnsupported。
+	ethSpec, _ := ports.NewTUNSpec(ports.TUNModeEthernet, ports.TUNUnitAny, 1)
+	fEth, _ := ports.NewForwardTUNSpec(ethSpec)
+	if _, err := rig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fEth}); !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("L2 TUNModeEthernet 必须失败关闭返回 ErrUnsupported，实际=%v", err)
+	}
+	p2pSpec, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 0, 0)
+	fP2P, _ := ports.NewForwardTUNSpec(p2pSpec)
+	// 即使配置了不可用 TUNDevice，也绝不绕过 ForwarderPort 直接调用 TUNDevice.OpenLocalTUN。
 	rig.tunDevice.SetAvailable(false)
-	ts, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 0, 0)
-	fSpec, _ := ports.NewForwardTUNSpec(ts)
-	if _, err := rig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fSpec}); !errors.Is(err, ports.ErrPermissionDenied) {
-		t.Fatalf("TUN 设备无权限期望 ErrPermissionDenied，实际=%v", err)
-	}
-	if rig.pool.Stats().ActiveHandles != 0 {
-		t.Fatalf("TUN 启动失败必须回滚 SlotMap 句柄: %+v", rig.pool.Stats())
-	}
-	noTUNRig := newFullSessionRig(t, fullRigOptions{disableTUN: true})
-	defer noTUNRig.close()
-	info, err := noTUNRig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fSpec})
+	info, err := rig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fP2P})
 	if err != nil || !info.IsValid() {
-		t.Fatalf("Delegated ForwardTUN 失败: info=%#v err=%v", info, err)
+		t.Fatalf("ForwarderPort 委派 L3 ForwardTUN 失败: info=%#v err=%v", info, err)
 	}
-	_ = noTUNRig.svc.StopForward(context.Background(), info.Handle())
-}
-
-func assertSingleDirectTUNForward(t *testing.T, _ *fullSessionRig, pl plan.SealedConnectionPlan, mode ports.TUNMode, pref string) {
-	t.Helper()
-	remR, remW := io.Pipe()
-	locR, locW := io.Pipe()
-	defer func() { _ = remW.Close(); _ = locW.Close() }()
-	tunRig := newFullSessionRig(t, fullRigOptions{
-		profile:      gate.PolicyProfileDirectOperator,
-		customDialer: &tunEOFDialer{remoteR: remR, remoteW: remW},
-		customTUN:    &pipeTUNPort{localR: locR, localW: locW, ifaceName: pref + "0"},
-	})
-	defer tunRig.close()
-	ts, _ := ports.NewTUNSpec(mode, ports.TUNUnitAny, 1)
-	fSpec, _ := ports.NewForwardTUNSpec(ts)
-	info, err := tunRig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fSpec})
-	if err != nil || !info.IsValid() || len(info.BoundAddr()) < 4 || info.BoundAddr()[:3] != pref {
-		t.Fatalf("Direct TUN(%v) 失败: info=%#v err=%v", mode, info, err)
-	}
-	if err := tunRig.svc.WithForwardHandle(context.Background(), info.Handle(), func(_ context.Context, fh ports.ForwardHandle) error {
+	if err := rig.svc.WithForwardHandle(context.Background(), info.Handle(), func(_ context.Context, fh ports.ForwardHandle) error {
 		if !fh.IsValid() || fh.BoundAddr() != info.BoundAddr() {
-			return errors.New("unexpected direct TUN ForwardHandle")
+			return errors.New("unexpected delegated TUN ForwardHandle")
 		}
 		return nil
 	}); err != nil {
 		t.Fatalf("WithForwardHandle(TUN): %v", err)
 	}
-	if err := tunRig.svc.StopForward(context.Background(), info.Handle()); err != nil {
+	if err := rig.svc.StopForward(context.Background(), info.Handle()); err != nil {
 		t.Fatalf("StopForward(TUN): %v", err)
 	}
-	assertTeardownClean(t, tunRig, "DirectTUN/"+pref)
+	// 无 ForwarderPort 时即使配置 TUNDevice 亦必须返回 ErrPortUnavailable（零直通旁路）。
+	noFwdRig := newFullSessionRig(t, fullRigOptions{disableForwarder: true})
+	defer noFwdRig.close()
+	if _, err := noFwdRig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{Plan: pl, Spec: fP2P}); !errors.Is(err, ucsess.ErrPortUnavailable) {
+		t.Fatalf("无 ForwarderPort 时 ForwardTUN 期望 ErrPortUnavailable，实际=%v", err)
+	}
+	if noFwdRig.pool.Stats().ActiveHandles != 0 {
+		t.Fatalf("TUN 启动失败必须 0 句柄残留: %+v", noFwdRig.pool.Stats())
+	}
 }
 
 func assertForwardDefaultRiskGate(t *testing.T, pl plan.SealedConnectionPlan) {
@@ -541,6 +526,7 @@ func assertForwardRevocationMode(t *testing.T, spec ports.ForwardSpec, mode stri
 	if mode == "GateHalted" {
 		opt.profile = gate.PolicyProfileStrictAgent
 		opt.approvalThreshold = security.RiskDangerous
+		opt.noElicitFallback = gate.NoElicitFallbackChallenge
 		opt.customAuditSink = func(inner ports.AuditSink) ports.AuditSink {
 			return &armedPostWriteFaultSink{inner: inner, armed: &faultArmed}
 		}
@@ -548,9 +534,20 @@ func assertForwardRevocationMode(t *testing.T, spec ports.ForwardSpec, mode stri
 	rig := newFullSessionRig(t, opt)
 	defer rig.close()
 	pl := mustTestPlan(t, "")
-	info, err := rig.svc.StartForward(context.Background(), ucsess.StartForwardRequest{
-		Plan: pl, Spec: spec, Risk: algebraic.Some(security.RiskSafe),
-	})
+	req := ucsess.StartForwardRequest{Plan: pl, Spec: spec}
+	info, err := rig.svc.StartForward(context.Background(), req)
+	if ch, ok := errors.AsType[*gate.ApprovalChallengeError](err); ok {
+		resp, rErr := ports.NewApprovalDecisionResponse(security.VerdictAllow, ch.EnvelopeDigest(), "approve tun revocation test")
+		if rErr != nil {
+			t.Fatalf("NewApprovalDecisionResponse: %v", rErr)
+		}
+		sub, sErr := gate.NewApprovalSubmission(gate.ApprovalSubmissionSpec{Envelope: algebraic.Some(ch.Envelope()), Response: resp})
+		if sErr != nil {
+			t.Fatalf("NewApprovalSubmission: %v", sErr)
+		}
+		req.Approval = algebraic.Some(sub)
+		info, err = rig.svc.StartForward(context.Background(), req)
+	}
 	if err != nil {
 		t.Fatalf("StartForward: %v", err)
 	}
@@ -649,16 +646,11 @@ func (p *pipeTUNPort) OpenLocalTUN(ctx context.Context, _ ports.TUNSpec) (io.Rea
 	return &pipeRWC{r: p.localR, w: p.localW}, name, nil
 }
 
-// TestSessionForward_DirectTUNRemoteCleanEOFClosesBridge 验证 Direct TUN 远端正常 EOF 立即收尾双向泵、闭合 Done() 且 Active()==false（0 goleak）。
-func TestSessionForward_DirectTUNRemoteCleanEOFClosesBridge(t *testing.T) {
+// TestSessionForward_DelegatedTUNHandleCloseUpdatesStatus 验证经 ForwarderPort 委派的 TUN 句柄在底层关闭后
+// 即时闭合 Done() 且 InspectForward 报告 Active()==false（0 goleak）。
+func TestSessionForward_DelegatedTUNHandleCloseUpdatesStatus(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	remR, remW := io.Pipe()
-	locR, locW := io.Pipe()
-	defer func() { _ = remW.Close(); _ = locW.Close() }()
-	rig := newFullSessionRig(t, fullRigOptions{
-		customDialer: &tunEOFDialer{remoteR: remR, remoteW: remW},
-		customTUN:    &pipeTUNPort{localR: locR, localW: locW},
-	})
+	rig := newFullSessionRig(t, fullRigOptions{profile: gate.PolicyProfileDirectOperator})
 	defer rig.close()
 	ts, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 9, 9)
 	spec, _ := ports.NewForwardTUNSpec(ts)
@@ -669,21 +661,20 @@ func TestSessionForward_DirectTUNRemoteCleanEOFClosesBridge(t *testing.T) {
 	var doneCh <-chan struct{}
 	if err := rig.svc.WithForwardHandle(context.Background(), info.Handle(), func(_ context.Context, fh ports.ForwardHandle) error {
 		doneCh = fh.Done()
-		return nil
+		return fh.Close()
 	}); err != nil {
 		t.Fatalf("WithForwardHandle: %v", err)
 	}
-	// 远端正常关闭发送端产出干净 io.EOF，必须立即触发双向收尾与 Done() 闭合。
-	_ = remW.Close()
 	<-doneCh
+	<-info.Done()
 	st, err := rig.svc.InspectForward(context.Background(), info.Handle())
 	if err != nil || st.Active() {
-		t.Fatalf("远端 EOF 后 InspectForward 必须报告 Active()==false: st=%#v err=%v", st, err)
+		t.Fatalf("底层 TUN 句柄关闭后 InspectForward 必须报告 Active()==false: st=%#v err=%v", st, err)
 	}
 	if err := rig.svc.StopForward(context.Background(), info.Handle()); err != nil {
 		t.Fatalf("StopForward: %v", err)
 	}
-	assertTeardownClean(t, rig, "DirectTUNEOF")
+	assertTeardownClean(t, rig, "DelegatedTUNClose")
 }
 
 // TestSessionPTYAndTUN_CtxMutexAndHandshakeCancel 验证 WritePTY 持锁阻塞时次调用可经 CtxMutex 及时取消，
@@ -726,38 +717,20 @@ func TestSessionPTYAndTUN_CtxMutexAndHandshakeCancel(t *testing.T) {
 	}
 	assertTeardownClean(t, rig, "WritePTYCtxMutex")
 
-	// 2. Direct TUN OpenLocalTUN 建链阻塞时取消调用方 ctx（leaseCtx）必须立即返回错误且 0 句柄残留。
-	openEntered := make(chan struct{})
-	hsRig := newFullSessionRig(t, fullRigOptions{
-		profile:   gate.PolicyProfileDirectOperator,
-		customTUN: &pipeTUNPort{openEntered: openEntered},
-	})
-	defer hsRig.close()
-	ts, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 3, 3)
-	spec, _ := ports.NewForwardTUNSpec(ts)
-	hsCtx, hsCancel := context.WithCancel(context.Background())
-	var startErr error
-	if err := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
-		if gErr := n.Go(func(context.Context) error { <-openEntered; hsCancel(); return nil }); gErr != nil {
-			return gErr
-		}
-		_, startErr = hsRig.svc.StartForward(hsCtx, ucsess.StartForwardRequest{Plan: mustTestPlan(t, ""), Spec: spec})
-		return nil
-	}); err != nil {
-		t.Fatalf("RunWait(TUN handshake cancel): %v", err)
-	}
-	if !errors.Is(startErr, context.Canceled) {
-		t.Fatalf("TUN 建链取消期望 context.Canceled，实际=%v", startErr)
-	}
-	if hsRig.pool.Stats().ActiveHandles != 0 {
-		t.Fatalf("TUN 建链取消后 ActiveHandles 必须归零: %+v", hsRig.pool.Stats())
-	}
-	assertTeardownClean(t, hsRig, "TUNHandshakeCancel")
-
-	// 3. 委托 ForwarderPort.StartForward 窗口内调用方取消 leaseCtx：必须关闭已返回句柄且返 context.Canceled。
+	// 2. 委托 ForwarderPort.StartForward（含 ForwardTUN 与 ForwardLocal）窗口内取消 leaseCtx：必须关闭已返回句柄且返 context.Canceled。
 	cFwd := &cancelingForwarder{inner: sim.NewSimForwarder()}
 	fwdRig := newFullSessionRig(t, fullRigOptions{profile: gate.PolicyProfileDirectOperator, customForwarder: cFwd})
 	defer fwdRig.close()
+	ts, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 3, 3)
+	tunSpec, _ := ports.NewForwardTUNSpec(ts)
+	tCtx, tCancel := context.WithCancel(context.Background())
+	cFwd.onStart = tCancel
+	if _, err := fwdRig.svc.StartForward(tCtx, ucsess.StartForwardRequest{Plan: mustTestPlan(t, ""), Spec: tunSpec}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("委托 ForwardTUN 建链期取消期望 context.Canceled，实际=%v", err)
+	}
+	if cFwd.lastHandle == nil || cFwd.lastHandle.IsValid() || fwdRig.pool.Stats().ActiveHandles != 0 {
+		t.Fatalf("TUN 建链期取消后底层 ForwardHandle 必须已关闭且 0 句柄残留: active=%d", fwdRig.pool.Stats().ActiveHandles)
+	}
 	lSpec, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:18888", "10.0.0.2:80")
 	fCtx, fCancel := context.WithCancel(context.Background())
 	cFwd.onStart = fCancel

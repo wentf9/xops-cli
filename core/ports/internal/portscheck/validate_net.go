@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 )
 
 // ValidateOpenSSHVirtualHostFields 校验并规范化 OpenSSH 虚拟主机的别名、来源文件、端点、用户、代理与选项层。
@@ -255,13 +256,14 @@ func IsValidForwardBindAddressFamily(af option.AddressFamily) bool {
 	return af == option.AddressFamilyUnset || af.IsSet()
 }
 
-// ValidateForwardBindOptions 校验本地隧道转发绑定策略四字段合法性：
+// ValidateForwardBindOptions 校验本地隧道转发绑定策略五字段合法性：
 // 保留 GatewayPortsUnset / AddressFamilyUnset（继承适配器默认）及显式有效枚举值，
-// 拒绝未知枚举值、无效掩码或 0777（0000 全零不可访问套接字）。
+// 拒绝未知枚举值、无效掩码、0777（0000 全零不可访问套接字）以及非绝对路径或文件系统根级 ConfineUnixRoot。
 func ValidateForwardBindOptions(
 	gw option.GatewayPortsMode,
 	mask algebraic.Option[option.StreamLocalBindMask],
 	af option.AddressFamily,
+	confineRoot algebraic.Option[pathalg.LocalDir],
 	baseErr error,
 ) error {
 	if !IsValidForwardBindGatewayPorts(gw) {
@@ -273,6 +275,9 @@ func ValidateForwardBindOptions(
 	if !IsValidForwardBindAddressFamily(af) {
 		return FieldErr(baseErr, "address_family")
 	}
+	if !IsValidForwardBindConfineRoot(confineRoot) {
+		return FieldErr(baseErr, "confine_unix_root")
+	}
 	return nil
 }
 
@@ -280,4 +285,30 @@ func ValidateForwardBindOptions(
 func IsValidForwardBindMask(mask algebraic.Option[option.StreamLocalBindMask]) bool {
 	m, ok := mask.Get()
 	return !ok || (m.IsValid() && (^m.Value()&0o777) != 0)
+}
+
+// IsValidForwardBindConfineRoot 报告可选 Unix 套接字内核沙箱根目录是否合法：
+// 缺失（None）合法；存在（Some）时必须为有效、绝对且非文件系统根目录（拒绝 "/"、"."、"C:/"）。
+func IsValidForwardBindConfineRoot(confineRoot algebraic.Option[pathalg.LocalDir]) bool {
+	dir, ok := confineRoot.Get()
+	if !ok {
+		return true
+	}
+	return dir.IsValid() && dir.IsAbs() && !IsFilesystemRootLocalDir(dir)
+}
+
+// IsFilesystemRootLocalDir 判断 LocalDir 是否指向 POSIX 根目录 "/" 或 Windows 盘符根目录（如 "C:/"）。
+func IsFilesystemRootLocalDir(dir pathalg.LocalDir) bool {
+	if !dir.IsValid() {
+		return false
+	}
+	s := dir.String()
+	switch dir.Kind() {
+	case pathalg.LocalPathPOSIXAbs:
+		return s == "/"
+	case pathalg.LocalPathWindowsDrive:
+		return len(s) == 3 && strings.HasSuffix(s, ":/")
+	default:
+		return false
+	}
 }

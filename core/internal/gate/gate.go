@@ -187,6 +187,15 @@ func (g *Gate) Policy() GuardrailPolicy {
 	return g.policy
 }
 
+// MatchesBlockedCommands 判定给定命令文本切片是否命中当前门控绑定的命令黑名单（供 C2 LocalCommand 阶段 2 复核）；
+// nil、未初始化或已熔断门控一律严格失败关闭返回 true。
+func (g *Gate) MatchesBlockedCommands(commandTexts []string) bool {
+	if g == nil || !g.initialized || g.isHalted() {
+		return true
+	}
+	return g.policy.MatchesBlockedCommands(commandTexts)
+}
+
 // ProcessInstanceID 返回底层 AuditSink 绑定的进程实例标识；nil 或未初始化零值返回零值。
 func (g *Gate) ProcessInstanceID() ports.ProcessInstanceID {
 	if g == nil || !g.initialized {

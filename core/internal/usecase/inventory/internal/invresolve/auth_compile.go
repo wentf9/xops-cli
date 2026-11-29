@@ -13,7 +13,9 @@ import (
 // CompileHopAuth 依据已求解的 EffectivePolicy 编译单跳零明文封闭 inventory.AuthMethod：
 //   - 若显式传入 explicit 认证方式，则直接使用；
 //   - 严格遵守 IdentityFile=none（禁止回退默认 ~/.ssh/id_*，INV-D1）；
-//   - 严格遵守 IdentitiesOnly=yes（禁用未限定 SSH Agent 枚举）；
+//   - 按 ADR-019 B1 在 PubkeyAuthentication && !IdentityAgent=none 下编译 AuthAgent：
+//     IdentitiesOnly=yes 且存在显式/默认私钥或证书候选时保留带 IdentitiesOnly=true 标志的 AuthAgent，
+//     并将非禁用 IdentityAgent 规格映射至 AgentSpec；IdentitiesOnly=yes 且零候选密钥/证书时不编译空 Agent；
 //   - 严格遵守 BatchMode=yes（禁用交互式 Keyboard-Interactive 与惰性口令回退）；
 //   - 在 !BatchMode && PasswordAuthentication 下始终于尾部追加惰性 AuthPassword(None)，仅在前序方式全部失败时触发口令提示；
 //   - 自动展开 IdentityFile / CertificateFile 中的 OpenSSH % 占位符与 ${ENV} 引用。
@@ -30,12 +32,8 @@ func CompileHopAuth(policy option.EffectivePolicy, user option.Username, env por
 	if err == nil && policy.PubkeyAuthentication() {
 		privKey, err = compilePrivateKeyAuth(policy.IdentityFiles(), certs, tc, env)
 	}
-	agentDisabled := false
-	if ia, ok := policy.IdentityAgent().Get(); ok && ia.IsDisabled() {
-		agentDisabled = true
-	}
-	if err == nil && policy.PubkeyAuthentication() && !policy.IdentitiesOnly() && !agentDisabled {
-		agentAuth, err = inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	if err == nil && policy.PubkeyAuthentication() {
+		agentAuth, err = compileAgentAuth(policy, privKey != nil || len(certs) > 0)
 	}
 	if err == nil && !policy.BatchMode() && policy.KbdInteractiveAuthentication() {
 		kiAuth, err = buildInteractiveFallbackAuth()
@@ -48,6 +46,42 @@ func CompileHopAuth(policy option.EffectivePolicy, user option.Username, env por
 		return nil, err
 	}
 	return assembleOrderedAuth(policy.IdentityFiles().IsSet(), privKey, agentAuth, kiAuth, pwAuth)
+}
+
+// compileAgentAuth 按 ADR-019 B1 编译可选 AuthAgent：
+//   - IdentityAgent=none 时禁用 Agent；
+//   - 非禁用 IdentityAgent（$ENV 或自定义路径）映射至 AgentSpec（SSH_AUTH_SOCK/未设保持 None）；
+//   - IdentitiesOnly=yes 时仅当存在候选私钥或证书文件时保留带 IdentitiesOnly=true 的受限 AuthAgent（0 候选时安全跳过）。
+func compileAgentAuth(policy option.EffectivePolicy, hasCandidatePubkey bool) (inventory.AuthMethod, error) {
+	agentSpecOpt, disabled, err := compileIdentityAgentSpec(policy.IdentityAgent())
+	if err != nil || disabled {
+		return nil, err
+	}
+	if policy.IdentitiesOnly() && !hasCandidatePubkey {
+		return nil, nil
+	}
+	return inventory.NewAuthAgentWithFilter(agentSpecOpt, nil, policy.IdentitiesOnly())
+}
+
+func compileIdentityAgentSpec(opt algebraic.Option[option.IdentityAgentSpec]) (algebraic.Option[inventory.AgentSpec], bool, error) {
+	ia, ok := opt.Get()
+	if !ok {
+		return algebraic.None[inventory.AgentSpec](), false, nil
+	}
+	switch ia.Kind() {
+	case option.IdentityAgentDisabled:
+		return algebraic.None[inventory.AgentSpec](), true, nil
+	case option.IdentityAgentSSHAuthSock:
+		return algebraic.None[inventory.AgentSpec](), false, nil
+	case option.IdentityAgentEnvVar, option.IdentityAgentPath:
+		sp, err := inventory.ParseAgentSpec(ia.String())
+		if err != nil {
+			return algebraic.None[inventory.AgentSpec](), false, domi18n.WrapS(ErrInvalidTarget, err, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "IdentityAgent"), domi18n.BoundStr("value", ia.String()))
+		}
+		return algebraic.Some(sp), false, nil
+	default:
+		return algebraic.None[inventory.AgentSpec](), false, domi18n.EF(ErrInvalidTarget, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "IdentityAgent"))
+	}
 }
 
 func assembleOrderedAuth(explicitKeys bool, privKey, agentAuth, kiAuth, pwAuth inventory.AuthMethod) (inventory.AuthMethod, error) {

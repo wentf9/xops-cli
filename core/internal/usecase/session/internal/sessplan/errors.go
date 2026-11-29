@@ -32,6 +32,7 @@ var (
 	ErrControlMasterDisabled  = domi18n.Sentinel(domi18n.KeyUCSessMuxDisabled)
 	ErrMuxMasterUnavailable   = domi18n.Sentinel(domi18n.KeyUCSessMuxUnavailable)
 	ErrMuxPersistExpired      = domi18n.Sentinel(domi18n.KeyUCSessMuxPersistExp)
+	ErrEscapeDisconnected     = domi18n.Sentinel(domi18n.KeyUCSessEscapeDisconnected)
 )
 
 // ZeroVal 返回任意类型 T 的零值。

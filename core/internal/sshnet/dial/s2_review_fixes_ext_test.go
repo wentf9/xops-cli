@@ -311,7 +311,7 @@ func TestDialer_S2_ForwardAgent_CancelNoLeak_ConflictAndSequentialReuse(t *testi
 		t.Fatalf("ParseIdentityAgent: %v", err)
 	}
 	d := mustNewDialer(t, dial.Config{HostTrust: db, Agent: agStub, DialContext: srv.dialFunc()})
-	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithIdentityAgent(idAgent))
+	hop, dig := mustSingleHopPlan(t, ep, mustAgentAuth(t), option.UnsetOptionLayer().WithForwardAgent(true).WithIdentityAgent(idAgent))
 	tc, err := d.DialHop(ctx, hop, dig, nil)
 	if err != nil {
 		t.Fatalf("DialHop: %v", err)
@@ -402,7 +402,7 @@ func TestDialer_S2_ForwardAgent_CancelNoLeak_ConflictAndSequentialReuse(t *testi
 	putSimSecret(t, ctx, vault, pwRef, "pw-none")
 	dNone := mustNewDialer(t, dial.Config{HostTrust: db, Vault: vault, Agent: agStub, DialContext: srvNone.dialFunc()})
 	pwAuth := mustPasswordAuth(t, pwRef)
-	hNone, dgNone := mustSingleHopPlan(t, epNone, pwAuth, option.UnsetOptionLayer().WithIdentityAgent(noneIA))
+	hNone, dgNone := mustSingleHopPlan(t, epNone, pwAuth, option.UnsetOptionLayer().WithForwardAgent(true).WithIdentityAgent(noneIA))
 	tcNone, err := dNone.DialHop(ctx, hNone, dgNone, nil)
 	if err != nil {
 		t.Fatalf("DialHop(none): %v", err)

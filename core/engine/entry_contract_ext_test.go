@@ -49,8 +49,13 @@ type entryEngineContract interface {
 	PlanSSHPolicyActivation(option.EffectivePolicy, bool) (engine.SSHPolicyPlan, error)
 	ActivateSSHPolicyForwards(context.Context, engine.ActivateSSHForwardsRequest) (engine.SSHForwardsActivationResult, error)
 	RunExplicitSSHSession(context.Context, engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
+	RunStdioForward(context.Context, engine.StdioForwardRequest) (execution.ExecutionOutcome, error)
+	RunSubsystem(context.Context, engine.SubsystemRequest) (execution.ExecutionOutcome, error)
+	ExecuteLocalCommand(context.Context, engine.LocalCommandRequest) (engine.ProcessResult, error)
 	StartForward(context.Context, engine.StartForwardRequest) (engine.ForwardInfo, error)
 	StartControlMaster(context.Context, engine.ControlMasterRequest) (engine.ControlMasterInfo, error)
+	QueryMuxConnInfo(context.Context, engine.MuxControlRequest) (engine.MuxConnInfo, error)
+	QueryMuxChannels(context.Context, engine.MuxControlRequest) (engine.ActiveChannelSnapshot, error)
 	ControlMux(context.Context, engine.MuxControlRequest) (engine.MuxControlResponse, error)
 	InspectPTY(context.Context, plan.ManagedHandle[plan.KindPTY]) (engine.PTYStatus, error)
 	StartTransfer(context.Context, engine.StartTransferRequest) (engine.TransferHandleInfo, error)
@@ -219,7 +224,7 @@ func assertEntryCoreEnumSwitches(t *testing.T) {
 	assertEnumSet(t, "ForwardDirection", engine.ForwardDirectionInvalid, engine.ForwardLocal, engine.ForwardRemote, engine.ForwardDynamic, engine.ForwardTUN)
 	assertEnumSet(t, "ForwardEndpointKind", engine.ForwardEndpointInvalid, engine.ForwardEndpointTCP, engine.ForwardEndpointUnix)
 	assertEnumSet(t, "TUNMode", engine.TUNModeInvalid, engine.TUNModePointToPoint, engine.TUNModeEthernet)
-	assertEnumSet(t, "MuxControlAction", engine.MuxActionInvalid, engine.MuxActionCheck, engine.MuxActionForward, engine.MuxActionCancel, engine.MuxActionExit, engine.MuxActionStop, engine.MuxActionProxy)
+	assertEnumSet(t, "MuxControlAction", engine.MuxActionInvalid, engine.MuxActionCheck, engine.MuxActionForward, engine.MuxActionCancel, engine.MuxActionExit, engine.MuxActionStop, engine.MuxActionProxy, engine.MuxActionConnInfo, engine.MuxActionChannels)
 	assertEnumSet(t, "RemoteFileType", engine.RemoteFileTypeInvalid, engine.RemoteFileRegular, engine.RemoteFileDir, engine.RemoteFileSymlink, engine.RemoteFileOther)
 	assertEnumSet(t, "DoctorSeverity", engine.DoctorSeverityInvalid, engine.DoctorSeverityInfo, engine.DoctorSeverityWarn, engine.DoctorSeverityError)
 	assertEnumSet(t, "LocalUploadSourceKind", engine.LocalUploadSourceInvalid, engine.LocalUploadSourceOperator, engine.LocalUploadSourceScoped)
@@ -247,6 +252,12 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		_ engine.RemoteFileStat
 		_ engine.RemoteDirEntry
 		_ engine.MuxControlResponse
+		_ engine.MuxConnInfo
+		_ engine.ActiveForwardSnapshot
+		_ engine.ActiveChannelSnapshot
+		_ engine.ProcessResult
+		_ engine.DiagnosticEvent
+		_ engine.DiagnosticSink
 		_ engine.HandleStatus
 		_ engine.ResolvedTarget
 		_ engine.MutationResult
@@ -328,6 +339,7 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		engine.ErrInteractionUnavailable, engine.ErrInteractionCanceled, engine.ErrRemoteAnchorMismatch, engine.ErrRemoteIsDir,
 		engine.ErrNotRegularFile, engine.ErrPatchConflict, engine.ErrDigestMismatch, engine.ErrSymlinkRejected,
 		engine.ErrCorruptData, engine.ErrLimitExceeded, engine.ErrUnsupported,
+		engine.ErrCanonicalizeFailed, engine.ErrEscapeDisconnected,
 	}
 	assertEnumSet(t, "engine.Err*", sentinels...)
 	if ch, ok := engine.ExtractApprovalChallenge(nil); ok || ch.IsValid() {
@@ -358,9 +370,18 @@ func assertEntryM1T4Contracts(t *testing.T) {
 	}
 	var zeroPlan engine.SSHPolicyPlan
 	zeroTTY := zeroPlan.RequestTTY()
-	if zeroPlan.IsValid() || !zeroPlan.IsZero() || zeroTTY != engine.RequestTTYUnset || zeroPlan.SessionType() != option.SessionTypeUnset || zeroPlan.EscapeChar().IsValid() {
+	if zeroPlan.IsValid() || !zeroPlan.IsZero() || zeroTTY != engine.RequestTTYUnset || zeroPlan.SessionType() != option.SessionTypeUnset || zeroPlan.EscapeChar().IsValid() || zeroPlan.ForkAfterAuth() || zeroPlan.AutoSpawnControlMaster() {
 		t.Fatalf("零值 SSHPolicyPlan 必须失败关闭: plan=%+v tty=%v", zeroPlan, zeroTTY)
 	}
+	requireEntryValid(t, "NewDiagnosticEvent", func() (engine.DiagnosticEvent, error) {
+		return engine.NewDiagnosticEvent(engine.DiagnosticEventSpec{Level: engine.DiagnosticLevelMin, Scope: "cli", Message: "ok"})
+	})
+	requireEntryValid(t, "NewProcessResult", func() (engine.ProcessResult, error) {
+		return engine.NewProcessResult(engine.ProcessResultSpec{ExitStatus: execution.NewExitCode(0)})
+	})
+	requireEntryValid(t, "NewActiveChannelSnapshot", func() (engine.ActiveChannelSnapshot, error) {
+		return engine.NewActiveChannelSnapshot(engine.ActiveChannelSnapshotSpec{ActiveSessions: 1})
+	})
 	var zeroAct engine.SSHForwardsActivationResult
 	var zeroFail engine.ForwardActivationFailure
 	if zeroAct.IsValid() || !zeroAct.IsZero() || zeroAct.Started() != nil || zeroAct.Failed() != nil || zeroFail.IsValid() || !zeroFail.IsZero() || zeroFail.Err() != nil {

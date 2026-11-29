@@ -1,7 +1,7 @@
-// Package inventory 实现 XOps v2 全量资产管理与目标解析用例服务（ADR-004 / ADR-006 / ADR-008 / ADR-009 / Plan P2.5-T2 & P3-T1）。
+// Package inventory 实现 XOps v2 全量资产管理与目标解析用例服务（ADR-004 / ADR-006 / ADR-008 / ADR-009 / ADR-019）。
 //
 // 核心职责：
-//   - 目标解析 ResolveTarget：100% 兼容 Phase 2.5 只读切片并扩展支持托管节点与跨命名空间 ProxyJump；
+//   - 目标解析 ResolveTarget：兼容 Phase 2.5 只读切片并支持托管资产、跨命名空间 ProxyJump、E1 两轮 DNS 规范化与冻结计划、E2 双态 OriginAdHoc 裁剪、B1 IdentitiesOnly 代理过滤及 C3 无锁诊断发射；
 //   - 乐观并发 CAS CRUD：写前全图 NewGraph 与跨命名空间 Tarjan SCC ProxyJump DAG 校验，严分 Durability 状态；
 //   - 删除前反向引用与 5 位置+Pending 凭据保护/有界非取消安全回收；
 //   - 统一 FormatImporter / ImportBundle 导入调度（100% 零 v1 代码）；
@@ -56,6 +56,7 @@ var (
 	ErrEnrollmentAborted      = invresolve.ErrEnrollmentAborted      // 首连登记中止未落盘
 	ErrEnrollmentUncertain    = invresolve.ErrEnrollmentUncertain    // 首连登记不确定终态
 	ErrKeyFingerprintMismatch = invresolve.ErrKeyFingerprintMismatch // 私钥指纹失配
+	ErrCanonicalizeFailed     = invresolve.ErrCanonicalizeFailed     // 主机名两轮 DNS 规范化失败
 )
 
 // RetainedSecret 复用 credential.RetainedSecret，描述因仍存在 5 位置或 Pending 引用而被安全保留的凭据条目。
