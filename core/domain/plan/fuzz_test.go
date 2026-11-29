@@ -2,7 +2,13 @@ package plan
 
 import (
 	jsonv2 "encoding/json/v2"
+	"strings"
 	"testing"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 )
 
 // FuzzParseDigestsAndHandleID 对摘要与句柄标识解析器执行模糊测试，验证合法输入严格双射往返且无 panic。
@@ -43,6 +49,9 @@ func FuzzSealedConnectionPlanJSON(f *testing.F) {
 	f.Add(`{}`)
 	f.Add(`{"hops":[]}`)
 	f.Add(`{"hops":[null]}`)
+	if seed := buildRichPlanFuzzSeed(); seed != "" {
+		f.Add(seed)
+	}
 
 	f.Fuzz(func(t *testing.T, data string) {
 		var p SealedConnectionPlan
@@ -64,4 +73,57 @@ func FuzzSealedConnectionPlanJSON(f *testing.F) {
 			t.Fatalf("SealedConnectionPlan 二次往返失败: err=%v", err)
 		}
 	})
+}
+
+func buildRichPlanFuzzSeed() string {
+	fp, err := inventory.ParseKeyFingerprint("SHA256:" + strings.Repeat("A", 43))
+	if err != nil {
+		return ""
+	}
+	auth, err := inventory.NewAuthAgentWithFilter(algebraic.None[inventory.AgentSpec](), []inventory.KeyFingerprint{fp}, true)
+	if err != nil {
+		return ""
+	}
+	ep, err := netaddr.ParseEndpoint("app01.corp:22")
+	if err != nil {
+		return ""
+	}
+	lc, err := option.NewLocalSanitizedCmd("echo %T %h")
+	if err != nil {
+		return ""
+	}
+	layer := option.UnsetOptionLayer().WithForwardAgent(true).WithPermitLocalCommand(true).WithLocalCommand(lc)
+	pol, err := option.ResolveEffectivePolicy(option.OriginOpenSSHVirtual, ep, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
+	if err != nil {
+		return ""
+	}
+	user, err := option.ParseUsername("deploy")
+	if err != nil {
+		return ""
+	}
+	hop, err := NewHopSpecFromAuth(0, "app-01", user, auth, pol)
+	if err != nil {
+		return ""
+	}
+	fqdn, err := netaddr.ParseCanonicalHost("app01.prod.corp.local")
+	if err != nil {
+		return ""
+	}
+	resolved, err := netaddr.ParseEndpoint("192.0.2.10:22")
+	if err != nil {
+		return ""
+	}
+	hop, err = hop.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolved))
+	if err != nil {
+		return ""
+	}
+	pl, err := SealConnectionPlan(hop)
+	if err != nil {
+		return ""
+	}
+	raw, err := pl.CanonicalJSON()
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }

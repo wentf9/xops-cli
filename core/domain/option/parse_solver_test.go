@@ -70,6 +70,25 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{"UserKnownHostsFile \"~/.ssh/known hosts\" ~/.ssh/kh2", KeyUserKnownHostsFile},
 		{"UserKnownHostsFile none", KeyUserKnownHostsFile},
 		{"ForwardAgent no", KeyForwardAgent},
+		{"ForwardAgent yes", KeyForwardAgent},
+		{"ForwardAgent $MY_AGENT_SOCK", KeyForwardAgent},
+		{"ForwardAgent /tmp/custom-agent.sock", KeyForwardAgent},
+		{"ForwardAgent ~/.1password/agent.sock", KeyForwardAgent},
+		{"CanonicalizeHostname yes", KeyCanonicalizeHostname},
+		{"CanonicalizeHostname always", KeyCanonicalizeHostname},
+		{"CanonicalizeHostname no", KeyCanonicalizeHostname},
+		{"CanonicalDomains corp.local", KeyCanonicalDomains},
+		{"CanonicalDomains corp.local example.com", KeyCanonicalDomains},
+		{"CanonicalDomains none", KeyCanonicalDomains},
+		{"CanonicalizeFallbackLocal yes", KeyCanonicalizeFallbackLocal},
+		{"CanonicalizeFallbackLocal no", KeyCanonicalizeFallbackLocal},
+		{"CanonicalizeMaxDots 0", KeyCanonicalizeMaxDots},
+		{"CanonicalizeMaxDots 1", KeyCanonicalizeMaxDots},
+		{"CanonicalizeMaxDots 64", KeyCanonicalizeMaxDots},
+		{"CanonicalizePermittedCNAMEs *.a:*.b", KeyCanonicalizePermittedCNAMEs},
+		{"CanonicalizePermittedCNAMEs *.a.example.com:*.b.example.com,*.c.example.com", KeyCanonicalizePermittedCNAMEs},
+		{"CanonicalizePermittedCNAMEs *.a.example.com.:*.b.example.com.", KeyCanonicalizePermittedCNAMEs},
+		{"CanonicalizePermittedCNAMEs none", KeyCanonicalizePermittedCNAMEs},
 		{"AddressFamily inet6", KeyAddressFamily},
 		{"TCPKeepAlive no", KeyTCPKeepAlive},
 		{"GlobalKnownHostsFile /etc/ssh/ssh_known_hosts /etc/ssh/kh2", KeyGlobalKnownHostsFile},
@@ -109,14 +128,21 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{"ForkAfterAuthentication yes", KeyForkAfterAuthentication},
 		{"PermitLocalCommand true", KeyPermitLocalCommand},
 		{"LocalCommand echo hello %h %C", KeyLocalCommand},
+		{"LocalCommand /usr/local/bin/on-tun %T %h %p", KeyLocalCommand},
 		{`LocalCommand "/Users/alice/My Scripts/notify.sh" %h`, KeyLocalCommand},
+		{`LocalCommand "/Users/alice/My Scripts/notify.sh"`, KeyLocalCommand},
+		{`LocalCommand "$HOME"/bin/setup.sh %T`, KeyLocalCommand},
+		{`LocalCommand echo it\'s`, KeyLocalCommand},
+		{`ProxyCommand echo \"hi\"`, KeyProxyCommand},
+		{`ProxyCommand "a b"c %h`, KeyProxyCommand},
 	}
-	if specs := RegisteredOptionSpecs(); len(specs) != 52 {
-		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
+	if specs := RegisteredOptionSpecs(); len(specs) != 57 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 57 项，实际 %d", len(specs))
 	}
-	for _, skip := range []string{"CanonicalizeHostname yes", "CanonicalDomains corp.local", "CanonicalizeFallbackLocal yes", "CanonicalizeMaxDots 1", "CanonicalizePermittedCNAMEs *.a:*.b"} {
-		if _, err := ParseOption(skip); !errors.Is(err, ErrUnknownOption) {
-			t.Fatalf("canonicalize_* 选项 %q 不得注册，期望 ErrUnknownOption，实际 %v", skip, err)
+	for _, canonDir := range []string{"CanonicalizeHostname yes", "CanonicalDomains corp.local", "CanonicalizeFallbackLocal yes", "CanonicalizeMaxDots 1", "CanonicalizePermittedCNAMEs *.a:*.b"} {
+		opt, err := ParseOption(canonDir)
+		if err != nil || !opt.IsValid() || opt.Spec().Class != OptionClassTarget {
+			t.Fatalf("canonicalize_* 选项 %q 应合法注册且归属 OptionClassTarget，实际 err=%v class=%v", canonDir, err, opt.Spec().Class)
 		}
 	}
 	for _, tc := range validDirectives {
@@ -142,6 +168,16 @@ func assertParseOptionKVParity(t *testing.T) {
 	kvCmd, err := ParseOptionKV("ProxyCommand", winCmd)
 	if err != nil || kvCmd.RawValue() != winCmd {
 		t.Fatalf("ParseOptionKV(ProxyCommand) 带引号 arg0 被破坏: err=%v got=%q", err, kvCmd.RawValue())
+	}
+	// 对齐 OpenSSH ssh -G：整行命令单令牌带引号时原样保留外层引号，绝不剥离。
+	quotedOnly := `"/opt/my proxy/bin"`
+	kvQuoted, err := ParseOptionKV("ProxyCommand", quotedOnly)
+	if err != nil || kvQuoted.RawValue() != quotedOnly {
+		t.Fatalf("ParseOptionKV(ProxyCommand) 单令牌外层引号不得被剥离: err=%v got=%q", err, kvQuoted.RawValue())
+	}
+	kvEqQuoted, err := ParseOption(`ProxyCommand="ssh -W \"%h:%p\" bastion"`)
+	if err != nil || kvEqQuoted.RawValue() != `"ssh -W \"%h:%p\" bastion"` {
+		t.Fatalf("ParseOption(ProxyCommand=...) 应原样保留外层引号与转义: err=%v got=%q", err, kvEqQuoted.RawValue())
 	}
 	kvTimeout, err := ParseOptionKV("ConnectTimeout", "1m30s")
 	if err != nil || kvTimeout.Layer().ConnectTimeout().OrElse(algebraic.ZeroDuration()).Std() != 90*time.Second {
@@ -177,9 +213,22 @@ func TestParseOptionLayerAndFailClosed(t *testing.T) {
 		{"IdentityFile /a /b", ErrInvalidOption}, {"CertificateFile /c1 /c2", ErrInvalidOption}, {"IdentityFile \"/a b\" /c", ErrInvalidOption},
 		{"UserKnownHostsFile none ~/.ssh/kh2", ErrInvalidPathList}, {"UserKnownHostsFile ~/.ssh/kh1 none", ErrInvalidPathList},
 		{"UserKnownHostsFile none none", ErrInvalidPathList},
-		{`ProxyCommand "echo"trailing`, ErrInvalidOption}, {`ProxyCommand "echo hi" "unclosed`, ErrInvalidOption},
-		{`ProxyCommand "" -W %h:%p`, ErrInvalidOption}, {"ProxyCommand nc %h %p %u", ErrInvalidProxyRoute},
-		{"ProxyCommand nc %h %p %j", ErrInvalidProxyRoute}, {"LocalCommand echo %z", ErrInvalidOption},
+		{`ProxyCommand "echo hi" "unclosed`, ErrInvalidOption}, {`ProxyCommand echo 'unclosed`, ErrInvalidOption},
+		{`ProxyCommand echo \`, ErrInvalidOption}, {`ProxyCommand "" -W %h:%p`, ErrInvalidOption},
+		{"ProxyCommand nc %h %p %u", ErrInvalidProxyRoute},
+		{"ProxyCommand nc %h %p %j", ErrInvalidProxyRoute}, {"ProxyCommand nc %h %p %T", ErrInvalidProxyRoute},
+		{"LocalCommand echo %z", ErrInvalidOption}, {"LocalCommand /usr/local/bin/hook-%T %h", ErrInvalidOption},
+		{"LocalCommand exec /bin/%T arg", ErrInvalidOption}, {"ControlPath ~/.ssh/cm-%T", ErrInvalidControlPolicy},
+		{"CanonicalizeHostname maybe", ErrInvalidOption}, {"CanonicalDomains none corp.local", ErrInvalidOption},
+		{"CanonicalDomains .corp.local", ErrInvalidOption}, {"CanonicalDomains corp..local", ErrInvalidOption},
+		{"CanonicalDomains 127.0.0.1", ErrInvalidOption}, {"CanonicalizeMaxDots -1", ErrInvalidOption},
+		{"CanonicalizeMaxDots 01", ErrInvalidOption}, {"CanonicalizeMaxDots 65", ErrInvalidOption},
+		{"CanonicalizeMaxDots none", ErrInvalidOption}, {"CanonicalizeFallbackLocal maybe", ErrInvalidOption},
+		{"CanonicalizePermittedCNAMEs none *.a:*.b", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs no-colon", ErrInvalidOption},
+		{"CanonicalizePermittedCNAMEs *.a:", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs :*.b", ErrInvalidOption},
+		{"CanonicalizePermittedCNAMEs *.a:*.b:*.c", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs a..b:c", ErrInvalidOption},
+		{"ForwardAgent none", ErrInvalidOption}, {"ForwardAgent $1BAD", ErrInvalidOption},
+		{"ForwardAgent ${UNCLOSED", ErrInvalidOption}, {"ForwardAgent /tmp/%z", ErrInvalidOption},
 		{"AddressFamily inet4", ErrInvalidOption}, {"TCPKeepAlive maybe", ErrInvalidOption},
 		{"GlobalKnownHostsFile none /etc/kh", ErrInvalidPathList}, {"VerifyHostKeyDNS maybe", ErrInvalidOption},
 		{"IdentityAgent $1BAD", ErrInvalidOption}, {"ChallengeResponseAuthentication maybe", ErrInvalidOption},
@@ -525,12 +574,14 @@ func TestJSONv2DeterministicRoundTrip(t *testing.T) {
 		"IdentitiesOnly yes", "PreferredAuthentications publickey,password", "BatchMode yes",
 		"StrictHostKeyChecking accept-new", "UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2", "GlobalKnownHostsFile /etc/ssh/gkh1",
 		"HashKnownHosts yes", "VerifyHostKeyDNS ask",
-		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward *:1080",
+		"CanonicalizeHostname always", "CanonicalDomains corp.local example.com", "CanonicalizeMaxDots 4",
+		"CanonicalizeFallbackLocal no", "CanonicalizePermittedCNAMEs *.a.corp.local:*.b.corp.local",
+		"ForwardAgent $CUSTOM_AGENT_SOCK", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward *:1080",
 		"GatewayPorts clientspecified", "ExitOnForwardFailure yes", "ClearAllForwardings no",
 		"StreamLocalBindUnlink yes", "StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
 		"RequestTTY force", "SendEnv LANG LC_* -LC_ALL", `SetEnv FOO=1 MSG="hello world"`,
 		"RemoteCommand tmux attach -t %h", "EscapeChar ^a", "SessionType subsystem",
-		"StdinNull yes", "ForkAfterAuthentication yes", "PermitLocalCommand yes", "LocalCommand echo connected %h",
+		"StdinNull yes", "ForkAfterAuthentication yes", "PermitLocalCommand yes", "LocalCommand echo connected %h %T",
 	).WithProxyRoute(ComposeProxyRoute(mustProxyJump(t, "alice@jump1.example.com:2222,[2001:db8::1]"), mustProxyCmd(t, "ssh -W %h:%p gw")))
 
 	pol, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, mustEndpoint(t, "web01.internal:22"), fullLayer, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
@@ -659,8 +710,11 @@ func assertInvalidControlAndLayerWireJSON(t *testing.T) {
 			t.Fatalf("非法 ProxyRoute JSON %s 应失败关闭，实际 %v", raw, err)
 		}
 	}
-	if err := jsonv2.Unmarshal([]byte(`{"local_command":"echo %z"}`), &l); !errors.Is(err, ErrInvalidPercentInput) {
-		t.Fatalf("非法 LocalCommand 占位符 JSON 应失败关闭，实际 %v", err)
+	if err := jsonv2.Unmarshal([]byte(`{"local_command":"echo %z"}`), &l); !errors.Is(err, ErrInvalidOption) || !errors.Is(err, ErrInvalidPercentInput) || errors.Is(err, ErrInvalidProxyRoute) {
+		t.Fatalf("非法 LocalCommand 占位符 JSON 应返回 ErrInvalidOption+ErrInvalidPercentInput 且非 ErrInvalidProxyRoute，实际 %v", err)
+	}
+	if err := jsonv2.Unmarshal([]byte(`{"local_command":"/bin/%T arg"}`), &l); !errors.Is(err, ErrInvalidOption) || !errors.Is(err, ErrInvalidPercentInput) || errors.Is(err, ErrInvalidProxyRoute) {
+		t.Fatalf("LocalCommand argv[0] 含 %%T 的 JSON 应返回 ErrInvalidOption+ErrInvalidPercentInput，实际 %v", err)
 	}
 	for _, badLayerJSON := range []string{
 		`{"local_forwards":["1080"]}`, `{"local_forwards":["0 127.0.0.1:80"]}`, `{"address_family":"inet4"}`, `{"verify_host_key_dns":"bad"}`,
@@ -772,6 +826,12 @@ func assertNewTextCodecsRoundTrip(t *testing.T) {
 	var dstPA PreferredAuthList
 	var dstEsc EscapeCharSpec
 	var dstRCmd RemoteCommandSpec
+	var dstCanonMode CanonicalizeMode
+	var dstCNAMERule CNAMEPermittedRule
+	var dstFA ForwardAgentSpec
+	var dstLocalCmd SanitizedCmd
+	cnameRule, _ := ParseCNAMEPermittedRule("*.a.corp:*.b.corp,*.c.corp")
+	faCustom, _ := ParseForwardAgent("$CUSTOM_AGENT")
 	assertTextRoundTrip(t, AddressFamilyInet6, new(AddressFamily))
 	assertTextRoundTrip(t, VerifyHostKeyDNSAsk, new(VerifyHostKeyDNSMode))
 	assertTextRoundTrip(t, GatewayPortsClientSpecified, new(GatewayPortsMode))
@@ -787,4 +847,11 @@ func assertNewTextCodecsRoundTrip(t *testing.T) {
 	assertTextRoundTrip(t, pa, &dstPA)
 	assertTextRoundTrip(t, esc, &dstEsc)
 	assertTextRoundTrip(t, rcmd, &dstRCmd)
+	assertTextRoundTrip(t, CanonicalizeAlways, &dstCanonMode)
+	assertTextRoundTrip(t, cnameRule, &dstCNAMERule)
+	assertTextRoundTrip(t, faCustom, &dstFA)
+	// 独立 SanitizedCmd.UnmarshalText 与 NewSanitizedCmd 保持严格对称，拒绝 %T（LocalCommand 专属在 OptionLayer/Transport JSON 中经 NewLocalSanitizedCmd 解码）。
+	if err := dstLocalCmd.UnmarshalText([]byte("echo %T %h")); !errors.Is(err, ErrInvalidProxyRoute) || !errors.Is(err, ErrInvalidPercentInput) || dstLocalCmd.IsValid() {
+		t.Fatalf("SanitizedCmd.UnmarshalText 必须拒绝 %%T 并归零，实际 err=%v valid=%v", err, dstLocalCmd.IsValid())
+	}
 }

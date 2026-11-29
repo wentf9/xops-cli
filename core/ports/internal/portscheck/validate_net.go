@@ -72,32 +72,44 @@ func ValidateShellProbeFields(dialect execution.LaunchDialect, interp execution.
 	return profile, banner, nil
 }
 
-// ValidateTypedForwardFields 校验非 TUN 隧道转发规则的端点类别与绑定/目标地址。
+// ValidateTypedForwardFields 校验非 TUN 隧道转发规则的端点类别与绑定/目标地址：
+//   - ForwardDynamic（-D）：允许 TCP 或 Unix 绑定端点且无目标（targetKind==Invalid && target==""）；
+//   - ForwardRemote（-R）：允许常规转发（TCP/Unix -> TCP/Unix）或反向动态 SOCKS5（TCP 绑定且无目标）；
+//   - ForwardLocal（-L）：必须同时具备有效绑定与目标端点。
 func ValidateTypedForwardFields(dir, bindKind, targetKind uint8, dirValid, bindValid, targetValid bool, bindAddr, targetAddr string, baseErr error) (string, string, error) {
 	bind, e1 := SanitizeBoundedText(bindAddr, MaxDetailBytes, false, baseErr)
-	target, e2 := SanitizeBoundedText(targetAddr, MaxDetailBytes, dir == ForwardDirDynamicCode, baseErr)
-	validKinds := PickIf(dir == ForwardDirDynamicCode,
-		bindKind == ForwardEndTCPCode && targetKind == ForwardEndInvalidCode && target == "",
-		bindValid && targetValid && target != "")
+	allowEmptyTarget := dir == ForwardDirDynamicCode || (dir == ForwardDirRemoteCode && targetKind == ForwardEndInvalidCode)
+	target, e2 := SanitizeBoundedText(targetAddr, MaxDetailBytes, allowEmptyTarget, baseErr)
+	validKinds := isValidTypedForwardKinds(dir, bindKind, targetKind, bindValid, targetValid, target)
 	if !dirValid || dir == ForwardDirTUNCode || FirstErr(e1, e2) != nil || !validKinds {
 		return "", "", FieldErr(baseErr, "forward_spec")
 	}
 	return bind, target, nil
 }
 
-// IsValidForwardFields 核验 ForwardSpec 在 TUN / Dynamic / Local-Remote 三类变体下的不变量。
+func isValidTypedForwardKinds(dir, bindKind, targetKind uint8, bindValid, targetValid bool, target string) bool {
+	switch dir {
+	case ForwardDirDynamicCode:
+		return bindValid && targetKind == ForwardEndInvalidCode && target == ""
+	case ForwardDirRemoteCode:
+		if targetKind == ForwardEndInvalidCode && target == "" {
+			return bindKind == ForwardEndTCPCode
+		}
+		return bindValid && targetValid && target != ""
+	default:
+		return bindValid && targetValid && target != ""
+	}
+}
+
+// IsValidForwardFields 核验 ForwardSpec 在 TUN / Dynamic（含 Unix）/ Remote（含反向动态）/ Local 变体下的不变量。
 func IsValidForwardFields(valid bool, dir, bindKind, targetKind uint8, dirValid, bindValid, targetValid bool, bindAddr, targetAddr string, hasTUN, tunValid bool) bool {
 	if !valid || !dirValid || bindAddr == "" {
 		return false
 	}
-	switch dir {
-	case ForwardDirTUNCode:
+	if dir == ForwardDirTUNCode {
 		return hasTUN && tunValid && targetAddr != "" && bindKind == ForwardEndInvalidCode && targetKind == ForwardEndInvalidCode
-	case ForwardDirDynamicCode:
-		return !hasTUN && bindKind == ForwardEndTCPCode && targetKind == ForwardEndInvalidCode && targetAddr == ""
-	default:
-		return !hasTUN && bindValid && targetValid && targetAddr != ""
 	}
+	return !hasTUN && isValidTypedForwardKinds(dir, bindKind, targetKind, bindValid, targetValid, targetAddr)
 }
 
 // ValidatePublicKeyFields 校验并克隆 SSH 公钥算法、线缆块与可选注释。

@@ -36,6 +36,10 @@ const (
 	DefaultProcessMaxOutputBytes uint64 = 1 << 20
 	MaxProcessOutputBytes        uint64 = 64 << 20
 	MaxProcessArgs                      = 256
+	DiagnosticLevelMin           uint8  = 1
+	DiagnosticLevelMax           uint8  = 3
+	MaxMuxHopCount               uint32 = 64
+	MaxActiveForwards                   = 1024
 )
 
 // PortEnum 约束基于 uint8 的失败关闭端口枚举类型。

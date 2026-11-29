@@ -29,6 +29,14 @@ func FuzzParseOption(f *testing.F) {
 		"StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
 		"RequestTTY force", `SetEnv FOO=1 BAR="a b"`, "RemoteCommand tmux attach -t %h",
 		"EscapeChar ^a", "SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
+		"CanonicalizeHostname yes", "CanonicalizeHostname always", "CanonicalDomains corp.local example.com",
+		"CanonicalDomains none", "CanonicalizeMaxDots 0", "CanonicalizeMaxDots 64", "CanonicalizeMaxDots 65",
+		"CanonicalizeFallbackLocal no", "CanonicalizePermittedCNAMEs *.a:*.b,*.c", "CanonicalizePermittedCNAMEs *.a.example.com.:*.b.example.com.", "CanonicalizePermittedCNAMEs none",
+		"ForwardAgent yes", "ForwardAgent no", "ForwardAgent $MY_AGENT", "ForwardAgent /tmp/a.sock",
+		"LocalCommand /usr/local/bin/notify %T %h %C", "ProxyCommand exec ssh -W %h:%p bastion",
+		`ProxyCommand "/opt/my proxy/bin"`, `LocalCommand '$FOO'`, `LocalCommand "$HOME"/bin/setup.sh %T`,
+		`LocalCommand echo it\'s`, `ProxyCommand C:\Users\%r\bin\connect.exe %h %p`, `ProxyCommand \\server\share\proxy.exe %h %p`,
+		`LocalCommand /usr/local/bin/hook-%T %h`, `LocalCommand exec /bin/%T arg`,
 	} {
 		f.Add(s)
 	}
@@ -110,15 +118,20 @@ func FuzzResolveEffectivePolicy(f *testing.F) {
 	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "Ciphers +aes128-ctr", "SendEnv LANG", "User globalops", "HostName %h.corp.example.com")
 	f.Add(uint8(OriginAdHoc), "[2001:db8::1]:2200", "ForwardAgent no", "IdentityFile none", "ControlMaster auto", "BatchMode yes")
 	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "ClearAllForwardings yes", "LocalForward 8080 127.0.0.1:80", "SetEnv A=1", "AddressFamily inet6")
+	f.Add(uint8(OriginManaged), "db.internal:22", "CanonicalizeHostname yes", "CanonicalDomains corp.local", "ForwardAgent /tmp/a.sock", "CanonicalizePermittedCNAMEs *.a:*.b")
 	f.Fuzz(func(t *testing.T, originRaw uint8, rawEP, d1, d2, d3, d4 string) {
-		verifyFuzzResolve(t, OriginKind(originRaw%5), rawEP, d1, d2, d3, d4)
+		allowFullAdHoc := (originRaw & 0x80) != 0
+		verifyFuzzResolve(t, OriginKind(originRaw%5), allowFullAdHoc, rawEP, d1, d2, d3, d4)
 	})
 }
 
-func verifyFuzzResolve(t *testing.T, origin OriginKind, rawEP, d1, d2, d3, d4 string) {
+func verifyFuzzResolve(t *testing.T, origin OriginKind, allowFullAdHoc bool, rawEP, d1, d2, d3, d4 string) {
 	t.Helper()
 	ep, epErr := netaddr.ParseEndpoint(rawEP)
-	pol, err := ResolveEffectivePolicy(origin, ep, parseFuzzLayer(d1), parseFuzzLayer(d2), parseFuzzLayer(d3), parseFuzzLayer(d4))
+	pol, err := ResolveEffectivePolicyWithOptions(
+		origin, ep, parseFuzzLayer(d1), parseFuzzLayer(d2), parseFuzzLayer(d3), parseFuzzLayer(d4),
+		PolicyResolveOptions{AllowFullAdHocTier4: allowFullAdHoc},
+	)
 	if err != nil {
 		if pol.IsValid() {
 			t.Fatalf("失败返回了有效 EffectivePolicy")
@@ -134,13 +147,18 @@ func verifyFuzzResolve(t *testing.T, origin OriginKind, rawEP, d1, d2, d3, d4 st
 
 func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy) {
 	t.Helper()
+	if pol.Origin() == OriginManaged && (pol.CanonicalizeHostname() != CanonicalizeNo || !pol.CanonicalDomains().IsUnset() || !pol.CanonicalizePermittedCNAMEs().IsUnset()) {
+		t.Fatalf("OriginManaged 规范化钳位违例: mode=%v", pol.CanonicalizeHostname())
+	}
 	if !pol.PermitLocalCommand() && pol.LocalCommand().IsSome() {
 		t.Fatalf("LocalCommand 门控违例")
 	}
 	if pol.ClearAllForwardings() && (!pol.LocalForwards().IsUnset() || !pol.RemoteForwards().IsUnset() || !pol.DynamicForwards().IsUnset()) {
 		t.Fatalf("ClearAllForwardings 门控违例")
 	}
-	if inter := pol.ForIntermediateHop(); inter.ForwardAgent() || !inter.LocalForwards().IsUnset() || !inter.SetEnv().IsUnset() || inter.RemoteCommand().IsSome() {
+	if inter := pol.ForIntermediateHop(); inter.ForwardAgent() || !inter.ForwardAgentSpec().IsDisabled() ||
+		inter.CanonicalizeHostname() != CanonicalizeNo || !inter.CanonicalDomains().IsUnset() ||
+		!inter.LocalForwards().IsUnset() || !inter.SetEnv().IsUnset() || inter.RemoteCommand().IsSome() {
 		t.Fatalf("ForIntermediateHop INV-D2 剥离违例")
 	}
 	if !pol.Control().IsEnabled() && (pol.Control().EffectiveMaster() != ControlMasterNo || pol.Control().EffectivePersist().IsEnabled()) {

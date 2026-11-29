@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 )
 
@@ -138,6 +139,21 @@ type (
 		Verdict        algebraic.Option[security.Verdict] `json:"verdict"`
 		EnvelopeDigest security.Digest                    `json:"envelope_digest"`
 		Comment        string                             `json:"comment,omitzero"`
+	}
+	MuxConnInfoWire struct {
+		MasterPID        uint32                                      `json:"master_pid"`
+		Endpoint         netaddr.Endpoint                            `json:"endpoint"`
+		User             algebraic.Option[option.Username]           `json:"user,omitzero"`
+		HopCount         uint32                                      `json:"hop_count"`
+		HopDigest        plan.HopDigest                              `json:"hop_digest"`
+		Uptime           algebraic.Option[algebraic.Duration]        `json:"uptime"`
+		Idle             algebraic.Option[algebraic.Duration]        `json:"idle"`
+		Persist          algebraic.Option[option.ControlPersistSpec] `json:"persist,omitzero"`
+		PersistRemaining algebraic.Option[algebraic.Duration]        `json:"persist_remaining,omitzero"`
+	}
+	ActiveChannelWire[Fwd any] struct {
+		ActiveSessions algebraic.Option[uint32] `json:"active_sessions"`
+		Forwards       []Fwd                    `json:"forwards,omitzero"`
 	}
 )
 

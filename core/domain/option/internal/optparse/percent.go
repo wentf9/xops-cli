@@ -9,7 +9,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// TokenInput 承载与 option.TokenContext 同构的显式 % token 展开输入。
+// TokenInput 承载与 option.TokenContext 同构的显式 % token 展开输入（字段顺序须与 option.TokenContext 严格一致）。
 type TokenInput struct {
 	LocalHost    string
 	TargetHost   string
@@ -20,6 +20,7 @@ type TokenInput struct {
 	LocalUID     string
 	HomeDir      string
 	JumpHost     string
+	TunnelDevice string
 }
 
 // ComputeConnectionHash 计算 OpenSSH ssh_config(5) 协议级 %C 40 位小写十六进制 SHA-1 哈希（SHA1(%l%h%p%r%j)）。
@@ -41,13 +42,11 @@ func ComputeConnectionHash(localHost, targetHost string, port uint16, user, jump
 
 // ExpandTokens 对 OpenSSH 模板执行确定性单遍 % token 展开；pathSafe 为 true 时阻断非 %d 令牌注入路径分隔符或目录穿越段。
 func ExpandTokens(template string, ctx TokenInput, pathSafe bool, baseErr error) (string, error) {
-	if ctx.Port == 0 || ctx.TargetHost == "" {
-		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "port/target_host"))
+	if err := ValidateTokenInput(ctx, baseErr); err != nil {
+		return "", err
 	}
-	for _, s := range [9]string{template, ctx.LocalHost, ctx.TargetHost, ctx.RemoteUser, ctx.OriginalHost, ctx.LocalUser, ctx.LocalUID, ctx.HomeDir, ctx.JumpHost} {
-		if HasForbiddenControlChar(s) {
-			return "", domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "token_context"))
-		}
+	if HasForbiddenControlChar(template) {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "token_context"))
 	}
 	var b strings.Builder
 	b.Grow(len(template) + 32)
@@ -60,7 +59,7 @@ func ExpandTokens(template string, ctx TokenInput, pathSafe bool, baseErr error)
 		if i+1 >= len(template) {
 			return "", domi18n.EF(baseErr, domi18n.KeyOptionTemplateInvalid, domi18n.Str("option", "percent_template"))
 		}
-		val, err := resolvePercentToken(template[i+1], ctx, pathSafe, baseErr)
+		val, err := ResolvePercentToken(template[i+1], ctx, pathSafe, false, baseErr)
 		if err != nil {
 			return "", err
 		}
@@ -70,7 +69,21 @@ func ExpandTokens(template string, ctx TokenInput, pathSafe bool, baseErr error)
 	return b.String(), nil
 }
 
-func resolvePercentToken(tok byte, ctx TokenInput, pathSafe bool, baseErr error) (string, error) {
+// ValidateTokenInput 校验 % 令牌展开上下文的必填字段与零控制字符不变量。
+func ValidateTokenInput(ctx TokenInput, baseErr error) error {
+	if ctx.Port == 0 || ctx.TargetHost == "" {
+		return domi18n.EF(baseErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "port/target_host"))
+	}
+	for _, s := range [9]string{ctx.LocalHost, ctx.TargetHost, ctx.RemoteUser, ctx.OriginalHost, ctx.LocalUser, ctx.LocalUID, ctx.HomeDir, ctx.JumpHost, ctx.TunnelDevice} {
+		if HasForbiddenControlChar(s) {
+			return domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "token_context"))
+		}
+	}
+	return nil
+}
+
+// ResolvePercentToken 按单个 OpenSSH % 令牌字符求值；仅 allowTunnel=true 时额外放行 LocalCommand 专属 %T。
+func ResolvePercentToken(tok byte, ctx TokenInput, pathSafe, allowTunnel bool, baseErr error) (string, error) {
 	switch tok {
 	case '%':
 		return "%", nil
@@ -83,6 +96,14 @@ func resolvePercentToken(tok byte, ctx TokenInput, pathSafe bool, baseErr error)
 		return ctx.HomeDir, nil
 	case 'C':
 		return ComputeConnectionHash(ctx.LocalHost, ctx.TargetHost, ctx.Port, effectiveRemoteUser(ctx), ctx.JumpHost, baseErr)
+	case 'T':
+		if !allowTunnel {
+			return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "token"), domi18n.Str("value", "%T"))
+		}
+		if ctx.TunnelDevice == "" {
+			return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "tunnel_device"))
+		}
+		return ctx.TunnelDevice, nil
 	default:
 		val, ok := lookupStringPercentToken(tok, ctx)
 		if !ok || (tok != 'j' && val == "") {

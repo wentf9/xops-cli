@@ -234,6 +234,7 @@ func RunOpenSSHConfigSourceSuite(t *testing.T, fx OpenSSHConfigFixture) {
 		layer, err := src.ResolveTier4(context.Background(), fx.TargetHost, algebraic.Some(fx.Endpoint))
 		requireNoErr(t, err, "ResolveTier4(Some endpoint)")
 		requireNoErr(t, layer.Validate(), "ResolveTier4(Some) 产出的 OptionLayer 须通过 Validate")
+		verifyCanonicalOpenSSHExtension(t, src, fx)
 	})
 }
 func graphsEqual(a, b inventory.Graph) bool { return tckutil.GraphsEqual(a, b) }

@@ -277,11 +277,26 @@ func TestSim_TCK_VaultAndTransport(t *testing.T) {
 	t.Run("MuxSocket", func(t *testing.T) {
 		existing := mustParseLocalSource(t, "/sim/mux/ops@10.0.0.1:22.sock")
 		listenPath := mustParseLocalSource(t, "/sim/mux/ops@10.0.0.2:2222.sock")
+		single, _ := tck.MustHopAndPlan(t)
+		hop0, _ := single.HopAt(0)
+		dig0, _ := single.HopDigestAt(0)
+		connInfo, infoErr := ports.NewMuxConnInfo(ports.MuxConnInfoSpec{
+			MasterPID: 9001,
+			Endpoint:  hop0.Endpoint(),
+			HopCount:  1,
+			HopDigest: dig0,
+			Uptime:    algebraic.FromStdDuration(2 * time.Minute),
+			Idle:      algebraic.FromStdDuration(10 * time.Second),
+		})
+		if infoErr != nil {
+			t.Fatalf("NewMuxConnInfo failed: %v", infoErr)
+		}
 		tck.RunMuxSocketSuite(t, tck.MuxSocketFixture{
 			NewMux: func(*testing.T) (ports.MuxSocketPort, pathalg.LocalSourcePath) {
 				dialer := sim.NewSimDialer(sim.NewSimClock(tck.BaseTime()), sim.NewSeededRand(204))
 				mux := sim.NewSimMuxSocket(dialer)
 				mux.RegisterMaster(existing, 9001)
+				mux.SetMasterConnInfo(existing, connInfo)
 				return mux, listenPath
 			},
 			ExistingSocket: algebraic.Some(existing),
@@ -450,6 +465,7 @@ func TestSim_TCK_SystemPorts(t *testing.T) {
 				return tp
 			},
 			ExpectInteractive:  true,
+			ExerciseSuspend:    true,
 			ExpectedRelayInput: "local-input-ok",
 			ExpectResizeCount:  1,
 		})
@@ -469,8 +485,38 @@ func TestSim_TCK_SystemPorts(t *testing.T) {
 				ui.SetReplies("sim-text", []byte(tck.TestSecretTokenA))
 				return ui
 			},
+			NewHeadlessAskpassInteraction: func(*testing.T) ports.InteractionPort {
+				ui := sim.NewSimInteractionPort(false)
+				ui.SetAskpassAvailable(true)
+				ui.SetReplies("sim-text", []byte(tck.TestSecretTokenA))
+				return ui
+			},
 			ExpectedSecret: tck.TestSecretTokenA,
 			ExpectedText:   "sim-text",
+		})
+	})
+
+	t.Run("CanonicalResolver", func(t *testing.T) {
+		tck.RunCanonicalResolverSuite(t, tck.CanonicalResolverFixture{
+			NewResolver: func(*testing.T) ports.CanonicalResolverPort {
+				r := sim.NewSimCanonicalResolver(sim.NewSimClock(tck.BaseTime()))
+				r.SetHost("app.prod.internal", "10.20.0.10")
+				r.SetCNAME("app.alias.internal", "app.prod.internal")
+				return r
+			},
+			KnownHost:     "app.prod.internal",
+			CNAMEAlias:    "app.alias.internal",
+			ExpectedCNAME: "app.prod.internal",
+			UnknownHost:   "missing.prod.internal",
+		})
+	})
+
+	t.Run("DiagnosticSink", func(t *testing.T) {
+		tck.RunDiagnosticSinkSuite(t, tck.DiagnosticSinkFixture{
+			NewSink: func(*testing.T) (ports.DiagnosticSink, func() []ports.DiagnosticRecord) {
+				s := sim.NewSimDiagnosticSink()
+				return s, s.Records
+			},
 		})
 	})
 
@@ -559,7 +605,9 @@ func runDownstreamPortsTCK(t *testing.T) {
 
 	fLocal, _ := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:8080", "10.0.0.5:80")
 	fRemote, _ := ports.NewForwardSpec(ports.ForwardRemote, "0.0.0.0:9090", "127.0.0.1:3000")
+	fRemoteRevDyn, _ := ports.NewForwardSpec(ports.ForwardRemote, "0.0.0.0:1081", "")
 	fDyn, _ := ports.NewForwardSpec(ports.ForwardDynamic, "127.0.0.1:1080", "")
+	fDynUnix, _ := ports.NewTypedForwardSpec(ports.ForwardDynamic, ports.ForwardEndpointUnix, "/tmp/sim-dyn.sock", ports.ForwardEndpointInvalid, "")
 	fLocalUnix, _ := ports.NewTypedForwardSpec(ports.ForwardLocal, ports.ForwardEndpointUnix, "/tmp/local.sock", ports.ForwardEndpointUnix, "/run/remote.sock")
 	fLocalMix, _ := ports.NewTypedForwardSpec(ports.ForwardLocal, ports.ForwardEndpointTCP, "127.0.0.1:8081", ports.ForwardEndpointUnix, "/run/remote-mix.sock")
 	fRemoteUnix, _ := ports.NewTypedForwardSpec(ports.ForwardRemote, ports.ForwardEndpointUnix, "/run/remote-bind.sock", ports.ForwardEndpointUnix, "/tmp/local-target.sock")
@@ -572,7 +620,7 @@ func runDownstreamPortsTCK(t *testing.T) {
 		NewForwarder: func(t *testing.T) (ports.ForwarderPort, ports.TunnelTransport) {
 			return sim.NewSimForwarder(), openSimConn(t)
 		},
-		Specs: []ports.ForwardSpec{fLocal, fRemote, fDyn, fLocalUnix, fLocalMix, fRemoteUnix, fRemoteMix, fTUNP2P, fTUNEth},
+		Specs: []ports.ForwardSpec{fLocal, fRemote, fRemoteRevDyn, fDyn, fDynUnix, fLocalUnix, fLocalMix, fRemoteUnix, fRemoteMix, fTUNP2P, fTUNEth},
 		ExerciseHandle: func(ctx context.Context, h ports.ForwardHandle) error {
 			return h.(*sim.SimForwardHandle).OpenChannel(ctx)
 		},

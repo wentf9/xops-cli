@@ -5,6 +5,7 @@ import (
 	"net"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -18,13 +19,15 @@ import (
 type MuxControlAction uint8
 
 const (
-	MuxActionInvalid MuxControlAction = MuxControlAction(pc.MuxActionInvalidCode) // 无效控制动作（零值失败关闭）
-	MuxActionCheck   MuxControlAction = MuxControlAction(pc.MuxActionCheckCode)   // 探测存活并查询 PID
-	MuxActionForward MuxControlAction = MuxControlAction(pc.MuxActionForwardCode) // 开启端口转发
-	MuxActionCancel  MuxControlAction = MuxControlAction(pc.MuxActionCancelCode)  // 取消端口转发
-	MuxActionExit    MuxControlAction = MuxControlAction(pc.MuxActionExitCode)    // 优雅退出
-	MuxActionStop    MuxControlAction = MuxControlAction(pc.MuxActionStopCode)    // 立即停止
-	MuxActionProxy   MuxControlAction = MuxControlAction(pc.MuxActionProxyCode)   // 代理透传模式
+	MuxActionInvalid  MuxControlAction = MuxControlAction(pc.MuxActionInvalidCode)  // 无效控制动作（零值失败关闭）
+	MuxActionCheck    MuxControlAction = MuxControlAction(pc.MuxActionCheckCode)    // 探测存活并查询 PID
+	MuxActionForward  MuxControlAction = MuxControlAction(pc.MuxActionForwardCode)  // 开启端口转发
+	MuxActionCancel   MuxControlAction = MuxControlAction(pc.MuxActionCancelCode)   // 取消端口转发
+	MuxActionExit     MuxControlAction = MuxControlAction(pc.MuxActionExitCode)     // 优雅退出
+	MuxActionStop     MuxControlAction = MuxControlAction(pc.MuxActionStopCode)     // 立即停止
+	MuxActionProxy    MuxControlAction = MuxControlAction(pc.MuxActionProxyCode)    // 代理透传模式
+	MuxActionConnInfo MuxControlAction = MuxControlAction(pc.MuxActionConnInfoCode) // 查询主连接只读元信息（-O conninfo）
+	MuxActionChannels MuxControlAction = MuxControlAction(pc.MuxActionChannelsCode) // 查询活跃会话与转发快照（-O channels）
 )
 
 // MuxControlRequest 描述面向 MuxSocketPort.Control 的多路复用控制面请求；零值恒无效。
@@ -93,4 +96,81 @@ type MuxSocketPort interface {
 	//xops:syncclosure
 	//xops:borrowed
 	WithListener(ctx context.Context, socketPath pathalg.LocalSourcePath, fn func(ln net.Listener) error) error
+}
+
+// MuxInspectPort 是 MuxSocketPort 的具名可选只读查询扩展接口（ADR-019 D2），
+// 为 -O conninfo / -O channels（及 xops mux info / channels）返回强类型不可变快照；
+// 不支持扩展协议的旧版或原生 OpenSSH ControlMaster 须显式返回 ErrUnsupported。
+type MuxInspectPort interface {
+	QueryConnInfo(ctx context.Context, socketPath pathalg.LocalSourcePath) (MuxConnInfo, error)
+	QueryChannels(ctx context.Context, socketPath pathalg.LocalSourcePath) (ActiveChannelSnapshot, error)
+}
+
+// ActiveChannelSnapshotProvider 是 TransportConn / 会话上下文的具名可选只读通道快照查询接口（ADR-019 C1 / D2），
+// 供交互会话 ~# 转义与多路复用状态观测统一读取活跃会话数及转发快照，严禁匿名接口断言（noimplicit）。
+type ActiveChannelSnapshotProvider interface {
+	ActiveChannels(ctx context.Context) (ActiveChannelSnapshot, error)
+}
+
+// NewActiveForwardSnapshotFromSpec 由已校验 ForwardSpec、实际监听地址与活跃连接数构造不可变 ActiveForwardSnapshot。
+func NewActiveForwardSnapshotFromSpec(spec ForwardSpec, boundAddr string, activeConns uint32) (ActiveForwardSnapshot, error) {
+	if !spec.IsValid() {
+		return pc.Zero[ActiveForwardSnapshot](), pc.FieldErr(ErrInvalidArgument, "forward_spec")
+	}
+	bindKind := pc.PickIf(spec.BindKind().IsValid(), spec.BindKind().String(), "")
+	targetKind := pc.PickIf(spec.TargetKind().IsValid(), spec.TargetKind().String(), "")
+	return NewActiveForwardSnapshot(ActiveForwardSnapshotSpec{
+		Direction:   spec.Direction().String(),
+		BindKind:    bindKind,
+		BindAddr:    spec.BindAddr(),
+		TargetKind:  targetKind,
+		TargetAddr:  spec.TargetAddr(),
+		BoundAddr:   boundAddr,
+		ActiveConns: activeConns,
+	})
+}
+
+// QueryMuxConnInfo 委托 MuxInspectPort.QueryConnInfo；nil ctx 返回 ErrNilContext，nil mux 返回 ErrInvalidArgument，
+// 未实现 MuxInspectPort 的适配器显式返回 ErrUnsupported。
+func QueryMuxConnInfo(ctx context.Context, mux MuxSocketPort, socketPath pathalg.LocalSourcePath) (MuxConnInfo, error) {
+	if ctx == nil {
+		return pc.Zero[MuxConnInfo](), ErrNilContext
+	}
+	if mux == nil {
+		return pc.Zero[MuxConnInfo](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "mux_socket"))
+	}
+	if insp, ok := mux.(MuxInspectPort); ok {
+		return insp.QueryConnInfo(ctx, socketPath)
+	}
+	return pc.Zero[MuxConnInfo](), ErrUnsupported
+}
+
+// QueryMuxChannels 委托 MuxInspectPort.QueryChannels；nil ctx 返回 ErrNilContext，nil mux 返回 ErrInvalidArgument，
+// 未实现 MuxInspectPort 的适配器显式返回 ErrUnsupported。
+func QueryMuxChannels(ctx context.Context, mux MuxSocketPort, socketPath pathalg.LocalSourcePath) (ActiveChannelSnapshot, error) {
+	if ctx == nil {
+		return pc.Zero[ActiveChannelSnapshot](), ErrNilContext
+	}
+	if mux == nil {
+		return pc.Zero[ActiveChannelSnapshot](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "mux_socket"))
+	}
+	if insp, ok := mux.(MuxInspectPort); ok {
+		return insp.QueryChannels(ctx, socketPath)
+	}
+	return pc.Zero[ActiveChannelSnapshot](), ErrUnsupported
+}
+
+// QueryConnActiveChannels 委托 ActiveChannelSnapshotProvider.ActiveChannels；nil ctx 返回 ErrNilContext，
+// nil conn 返回 ErrInvalidArgument，未实现 ActiveChannelSnapshotProvider 的连接显式返回 ErrUnsupported。
+func QueryConnActiveChannels(ctx context.Context, conn TransportConn) (ActiveChannelSnapshot, error) {
+	if ctx == nil {
+		return pc.Zero[ActiveChannelSnapshot](), ErrNilContext
+	}
+	if conn == nil {
+		return pc.Zero[ActiveChannelSnapshot](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "transport_conn"))
+	}
+	if prov, ok := conn.(ActiveChannelSnapshotProvider); ok {
+		return prov.ActiveChannels(ctx)
+	}
+	return pc.Zero[ActiveChannelSnapshot](), ErrUnsupported
 }

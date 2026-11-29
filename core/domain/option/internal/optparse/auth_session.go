@@ -44,6 +44,31 @@ func ParseIdentityAgentRaw(raw string, baseErr, percentErr error) (uint8, string
 	return IdentityAgentPath, t, nil
 }
 
+// ParseForwardAgentRaw 解析 OpenSSH ForwardAgent（no/false / yes/true / $ENV / 自定义路径模板），返回 (kind, canonical, err)。
+// 拒绝控制字符、空串、保留字 "none"、非法环境变量名及非法模板占位符。
+func ParseForwardAgentRaw(raw string, baseErr, percentErr error) (uint8, string, error) {
+	t := strings.TrimSpace(raw)
+	if HasForbiddenControlChar(raw) || t == "" || len(raw) > MaxTokenLen || IsNoneKeyword(t) {
+		return ForwardAgentUnset, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "forward_agent"), domi18n.BoundStr("value", raw))
+	}
+	switch strings.ToLower(t) {
+	case "no", "false":
+		return ForwardAgentDisabled, "no", nil
+	case "yes", "true":
+		return ForwardAgentDefault, "yes", nil
+	}
+	if strings.HasPrefix(t, "$") && !strings.HasPrefix(t, "${") {
+		if !IsValidEnvName(t[1:]) {
+			return ForwardAgentUnset, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "forward_agent"), domi18n.BoundStr("value", raw))
+		}
+		return ForwardAgentCustomPath, t, nil
+	}
+	if err := ValidateTemplateTokens(t, AllowedPathPercentTokens, true, percentErr); err != nil {
+		return ForwardAgentUnset, "", domi18n.WrapS(baseErr, err, domi18n.KeyOptionTemplateInvalid, domi18n.Str("option", "ForwardAgent"))
+	}
+	return ForwardAgentCustomPath, t, nil
+}
+
 // ParsePreferredAuthsRaw 解析逗号分隔的 PreferredAuthentications 有序认证方法列表（小写归一化并保序去重）。
 func ParsePreferredAuthsRaw(raw string, baseErr error) ([]string, error) {
 	t := strings.TrimSpace(raw)

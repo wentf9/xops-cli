@@ -28,8 +28,9 @@ func (l OptionLayer) clone() OptionLayer {
 		out.pref = algebraic.NewFirstWins(pa.Clone())
 	}
 	out.ukh, out.gkh = l.ukh.clone(), l.gkh.clone()
+	out.canon.domains, out.canon.cnames = l.canon.domains.Clone(), l.canon.cnames.Clone()
 	out.sf.lf, out.sf.rf, out.sf.df = l.sf.lf.Clone(), l.sf.rf.Clone(), l.sf.df.Clone()
-	out.sf.send, out.sf.set = l.sf.send.clone(), l.sf.set.Clone()
+	out.sf.send, out.sf.set = l.sf.send.Clone(), l.sf.set.Clone()
 	return out
 }
 
@@ -47,15 +48,24 @@ func (l OptionLayer) Validate() error {
 	if err := ValidateProxyRoute(l.proxy); err != nil {
 		return err
 	}
-	if l.hasInvalidConnScalar() || l.sf.hasInvalidScalar() || !l.sf.hasValidContainers() {
+	if l.hasInvalidConnScalar() || l.canon.hasInvalid() || l.sf.hasInvalidScalar() || !l.sf.hasValidContainers() {
 		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "option_layer"))
 	}
-	if cmd, ok := l.sf.lcmd.Get(); ok && (!cmd.IsValid() || !optparse.HasValidTemplateTokens(cmd.raw, optparse.AllowedPathPercentTokens, false)) {
-		return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_command"))
+	if cmd, ok := l.sf.lcmd.Get(); ok {
+		if !cmd.IsValid() {
+			return domi18n.EF(ErrInvalidOption, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_command"))
+		}
+		if _, err := optparse.ValidateLocalSanitizedCmd(cmd.raw, ErrInvalidOption, ErrInvalidPercentInput); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
+func (c canonicalizeLayer) hasInvalid() bool {
+	dots, hasDots := c.maxDots.Get()
+	return badEnumFW(c.mode) || !c.domains.IsValid() || (hasDots && (dots < 0 || dots > MaxCanonicalizeMaxDots)) || !c.cnames.IsValid()
+}
 func (l OptionLayer) hasInvalidConnScalar() bool {
 	return (l.port.IsSet() && l.port.OrElse(0) == 0) || badFW(l.host) || badFW(l.user) ||
 		badEnumFW(l.af) || badEnumFW(l.shk) || badEnumFW(l.dns) || badFW(l.ag) || badFW(l.pref) ||
@@ -63,7 +73,7 @@ func (l OptionLayer) hasInvalidConnScalar() bool {
 		(l.sai.IsSet() && l.sai.OrElse(algebraic.ZeroDuration()).IsNegative())
 }
 func (s sessionFwdLayer) hasInvalidScalar() bool {
-	return badEnumFW(s.gp) || badFW(s.slbm) || badEnumFW(s.tun) || badFW(s.tdev) ||
+	return badFW(s.fa) || badEnumFW(s.gp) || badFW(s.slbm) || badEnumFW(s.tun) || badFW(s.tdev) ||
 		badEnumFW(s.tty) || badFW(s.rcmd) || badFW(s.esc) || badEnumFW(s.st)
 }
 func (s sessionFwdLayer) hasValidContainers() bool {
@@ -85,7 +95,13 @@ func (l OptionLayer) Compose(lo OptionLayer) OptionLayer {
 		l.ag.Combine(lo.ag), l.pk.Combine(lo.pk), l.pw.Combine(lo.pw), l.ki.Combine(lo.ki),
 		l.idOnly.Combine(lo.idOnly), pref, l.batch.Combine(lo.batch), l.shk.Combine(lo.shk),
 		l.ukh.Compose(lo.ukh), l.gkh.Compose(lo.gkh), l.hkh.Combine(lo.hkh), l.dns.Combine(lo.dns),
-		l.sf.compose(lo.sf),
+		l.canon.compose(lo.canon), l.sf.compose(lo.sf),
+	}
+}
+func (c canonicalizeLayer) compose(lo canonicalizeLayer) canonicalizeLayer {
+	return canonicalizeLayer{
+		c.mode.Combine(lo.mode), c.domains.Compose(lo.domains),
+		c.maxDots.Combine(lo.maxDots), c.fbLocal.Combine(lo.fbLocal), c.cnames.Compose(lo.cnames),
 	}
 }
 func (s sessionFwdLayer) compose(lo sessionFwdLayer) sessionFwdLayer {
@@ -105,7 +121,7 @@ func FoldOptionLayers(layers ...OptionLayer) OptionLayer {
 }
 
 // FilterForNonOpenSSHOrigin 按 INV-D2 对非 OpenSSH 来源节点的 t4（~/.ssh/config 层）执行安全裁剪：
-// 严格仅保留 OptionClassMux ∪ OptionClassTransport，完整剥离 Target、Auth、Trust、Forward、Session 与 LocalExec。
+// 严格仅保留 OptionClassMux ∪ OptionClassTransport，完整剥离 Target（含 5 项 Canonicalize*）、Auth、Trust、Forward、Session 与 LocalExec。
 func (l OptionLayer) FilterForNonOpenSSHOrigin() OptionLayer {
 	return OptionLayer{
 		ctrl: l.ctrl, af: l.af, ct: l.ct, sai: l.sai, sacm: l.sacm, ka: l.ka,
@@ -113,17 +129,23 @@ func (l OptionLayer) FilterForNonOpenSSHOrigin() OptionLayer {
 	}
 }
 
-// StripIntermediateHopOptions 按 INV-D2 剥离中间跳板禁止生效的全部 OptionClassForward、OptionClassSession
-// 与 OptionClassLocalExec 选项，严格保留 Target、Mux、Transport、Auth 与 Trust 策略。
+// StripIntermediateHopOptions 按 INV-D2 剥离中间跳板禁止生效的全部 Forward/Session/LocalExec 及规范化策略，
+// 严格保留核心 Target、Mux、Transport、Auth 与 Trust 策略。
 func (l OptionLayer) StripIntermediateHopOptions() OptionLayer {
 	out := l.clone()
+	out.canon = canonicalizeLayer{}
 	out.sf = sessionFwdLayer{}
 	return out
 }
 
 // Equal 判断两个 OptionLayer 是否代表同一总幺半群元素。
 func (l OptionLayer) Equal(o OptionLayer) bool {
-	return l.eqTMT(o) && l.eqAT(o) && l.sf.equal(o.sf)
+	return l.eqTMT(o) && l.eqAT(o) && l.canon.equal(o.canon) && l.sf.equal(o.sf)
+}
+func (c canonicalizeLayer) equal(o canonicalizeLayer) bool {
+	return algebraic.EqualFirstWins(c.mode, o.mode) && c.domains.Equal(o.domains) &&
+		algebraic.EqualFirstWins(c.maxDots, o.maxDots) && algebraic.EqualFirstWins(c.fbLocal, o.fbLocal) &&
+		c.cnames.Equal(o.cnames)
 }
 func (l OptionLayer) eqTMT(o OptionLayer) bool {
 	return algebraic.EqualFirstWins(l.host, o.host) && algebraic.EqualFirstWins(l.port, o.port) &&

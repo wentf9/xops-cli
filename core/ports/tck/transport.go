@@ -74,6 +74,7 @@ func RunDialerSuite(t *testing.T, fx DialerFixture) {
 		requireTrue(t, conn.IsAlive() && conn.HopDigest().Equal(dig0) && conn.Endpoint().Equal(hop0.Endpoint()), "TransportConn 元信息须与 HopSpec/HopDigest 一致")
 		requireNoErr(t, conn.SendKeepalive(ctx), "SendKeepalive")
 		verifyRemoteSessionLifecycle(t, ctx, conn, cmdText)
+		verifySubsystemAndActiveChannels(t, ctx, conn)
 		verifyTransportTunnelExtensions(t, ctx, conn, fx.CheckTunnelExtensions)
 		if fx.CheckRemoteFS {
 			rfs, rErr := conn.OpenRemoteFS(ctx)
@@ -274,6 +275,7 @@ func verifyExistingMuxControl(t *testing.T, ctx context.Context, mux ports.MuxSo
 		requireTrue(t, pConn != nil, "OpenProxy 须返回非 nil net.Conn")
 		requireNoErr(t, pConn.Close(), "OpenProxy.Close")
 	}
+	verifyMuxOptionalExtensions(t, ctx, mux, sockPath, dig, ep)
 }
 func verifyMuxServeLifecycle(t *testing.T, ctx context.Context, mux ports.MuxSocketPort, listenPath pathalg.LocalSourcePath, up ports.TransportConn, fwd ports.ForwarderPort) {
 	t.Helper()

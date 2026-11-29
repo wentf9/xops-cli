@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
+	"github.com/wentf9/xops-cli/core/domain/option/optval"
 )
 
 func mustPathEntry(t *testing.T, raw string) PathEntry {
@@ -347,13 +349,13 @@ func assertBadUserAndCmdFailClosed(t *testing.T) {
 			t.Fatalf("ParseUsername(%q) 应失败关闭，实际 %v", badUser, err)
 		}
 	}
-	for _, badCmd := range []string{"", "none", "nc %h %p\nrm -rf /", "nc %h %z", "nc %h %u", "nc %h %j", "nc %h %C", "nc %h \u202e%p"} {
+	for _, badCmd := range []string{"", "none", "nc %h %p\nrm -rf /", "nc %h %z", "nc %h %u", "nc %h %j", "nc %h %C", "nc %h %T", "nc %h \u202e%p"} {
 		if _, err := NewProxySanitizedCmd(badCmd); !errors.Is(err, ErrInvalidProxyRoute) {
 			t.Fatalf("NewProxySanitizedCmd(%q) 应失败关闭，实际 %v", badCmd, err)
 		}
 	}
-	if _, err := NewLocalSanitizedCmd("echo %C %d %h %i %j %L %l %n %p %r %u %%"); err != nil {
-		t.Fatalf("NewLocalSanitizedCmd 合法占位符应通过: %v", err)
+	if _, err := NewLocalSanitizedCmd("echo %C %d %h %i %j %L %l %n %p %r %u %T %%"); err != nil {
+		t.Fatalf("NewLocalSanitizedCmd 合法占位符（含 %%T）应通过: %v", err)
 	}
 	if _, err := NewLocalSanitizedCmd("echo %z"); !errors.Is(err, ErrInvalidOption) || !errors.Is(err, ErrInvalidPercentInput) {
 		t.Fatalf("NewLocalSanitizedCmd 非法占位符应失败关闭，实际 %v", err)
@@ -584,17 +586,23 @@ func TestOptionLayerMonoidLaws(t *testing.T) {
 		"GatewayPorts clientspecified", "StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
 		"RequestTTY force", "SendEnv LANG LC_*", "SetEnv FOO=1 BAR=2", "RemoteCommand tmux attach",
 		"EscapeChar ^a", "SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
-		"PermitLocalCommand yes", "LocalCommand echo ok")
+		"PermitLocalCommand yes", "LocalCommand echo ok %T",
+		"CanonicalizeHostname yes", "CanonicalDomains corp.local example.com", "CanonicalizeMaxDots 3",
+		"CanonicalizeFallbackLocal no", "CanonicalizePermittedCNAMEs *.a:*.b", "ForwardAgent $CUSTOM_AGENT")
 	l2 := mustOptionLayer(t, "Port 2200", "ProxyCommand ssh -W %h:%p gw.example.com", "ControlPath ~/.ssh/cm-%C",
 		"ControlPersist 10m", "AddressFamily inet6", "Ciphers -aes256-ctr", "IdentityFile none",
 		"PasswordAuthentication no", "KbdInteractiveAuthentication no", "UserKnownHostsFile none",
 		"GlobalKnownHostsFile none", "RemoteForward 9000 127.0.0.1:9000", "DynamicForward 1080",
 		"ClearAllForwardings yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes",
-		"SendEnv -LC_* TERM", "SetEnv FOO=9", "RemoteCommand none", "EscapeChar none", "ForwardAgent yes")
+		"SendEnv -LC_* TERM", "SetEnv FOO=9", "RemoteCommand none", "EscapeChar none",
+		"ForwardAgent /tmp/agent.sock", "CanonicalizeHostname always", "CanonicalDomains none",
+		"CanonicalizeMaxDots 0", "CanonicalizeFallbackLocal yes", "CanonicalizePermittedCNAMEs none")
 	l3 := mustOptionLayer(t, "ProxyJump none", "Ciphers chacha20-poly1305@openssh.com", "IdentityFile ~/.ssh/id_b",
 		"IdentityAgent SSH_AUTH_SOCK", "UserKnownHostsFile ~/.ssh/kh2 ~/.ssh/kh3",
 		"LocalForward 8081 127.0.0.1:81", "RemoteForward 1081", "DynamicForward *:1082",
-		"SendEnv -* APP_*", "BatchMode yes", "IdentitiesOnly yes", "StrictHostKeyChecking accept-new")
+		"SendEnv -* APP_*", "BatchMode yes", "IdentitiesOnly yes", "StrictHostKeyChecking accept-new",
+		"ForwardAgent no", "CanonicalizeHostname no", "CanonicalDomains dev.local", "CanonicalizeMaxDots 64",
+		"CanonicalizePermittedCNAMEs *.x:*.y,*.z")
 	universe := []OptionLayer{UnsetOptionLayer(), l1, l2, l3, DefaultOptionLayer()}
 	assertMonoidLaws(t, "OptionLayer", UnsetOptionLayer(), universe, OptionLayer.Compose, OptionLayer.Equal)
 }
@@ -606,4 +614,25 @@ func mustOptionLayer(t *testing.T, directives ...string) OptionLayer {
 		t.Fatalf("ParseOptionLayer 失败: %v", err)
 	}
 	return l
+}
+
+// TestLocalCommandArg0TunnelTokenDefenseInDepth 验证 optval 与 optparse.ExpandCommandTokens 纵深双层均拒绝可执行词元 argv[0] 含 %T。
+func TestLocalCommandArg0TunnelTokenDefenseInDepth(t *testing.T) {
+	ctx := TokenContext{TargetHost: "db01.internal", Port: 2222, LocalUser: "alice", HomeDir: "/home/alice", TunnelDevice: "tun0"}
+	for _, raw := range []string{"/usr/local/bin/hook-%T %h", "exec /usr/local/bin/hook-%T %h"} {
+		if _, err := optval.ParseLocalCommandTemplateRaw(raw); !errors.Is(err, ErrInvalidOption) || !errors.Is(err, ErrInvalidPercentInput) {
+			t.Fatalf("ParseLocalCommandTemplateRaw(%q) 必须拒绝 arg0 %%T，实际=%v", raw, err)
+		}
+		if _, err := optval.ExpandLocalCommandRaw(raw, ctx, nil); !errors.Is(err, ErrInvalidOption) || !errors.Is(err, ErrInvalidPercentInput) {
+			t.Fatalf("ExpandLocalCommandRaw(%q) 必须拒绝 arg0 %%T，实际=%v", raw, err)
+		}
+	}
+	// 直接构造含 %T 的 tokens[0] 喂给 ExpandCommandTokens（allowTunnel=true）：展开层必须纵深拦截。
+	forgedTokens := []optparse.CommandToken{
+		{Segments: []optparse.CommandSegment{{Kind: optparse.SegmentUnquoted, Text: "/bin/hook-%T"}}, RawUnquoted: true},
+		{Segments: []optparse.CommandSegment{{Kind: optparse.SegmentUnquoted, Text: "%T"}}, RawUnquoted: true},
+	}
+	if _, err := optparse.ExpandCommandTokens(forgedTokens, optparse.TokenInput(ctx), optparse.AllowedLocalCmdPercentTokens, true, nil, "LocalCommand", ErrInvalidOption, ErrInvalidPercentInput); !errors.Is(err, ErrInvalidPercentInput) {
+		t.Fatalf("ExpandCommandTokens 必须纵深禁止 tokens[0] 展开 %%T，实际=%v", err)
+	}
 }

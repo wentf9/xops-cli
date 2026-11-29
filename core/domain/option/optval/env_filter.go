@@ -1,6 +1,7 @@
-package option
+package optval
 
 import (
+	"encoding/json/jsontext"
 	"slices"
 	"strings"
 
@@ -38,7 +39,7 @@ func ParseEnvFilterTokens(tokens []string) (EnvFilter, error) {
 	return EnvFilter{clearSet, added}, nil
 }
 
-// EnvFilter 只读访问器、折叠、匹配与筛选方法。
+// EnvFilter 只读访问器、深拷贝、折叠、匹配与筛选方法。
 func (f EnvFilter) IsUnset() bool           { return len(f.clear) == 0 && len(f.added) == 0 }
 func (f EnvFilter) IsZero() bool            { return f.IsUnset() }
 func (f EnvFilter) Patterns() []string      { return slices.Clone(f.added) }
@@ -46,7 +47,7 @@ func (f EnvFilter) ClearPatterns() []string { return slices.Clone(f.clear) }
 func (f EnvFilter) Equal(o EnvFilter) bool {
 	return slices.Equal(f.clear, o.clear) && slices.Equal(f.added, o.added)
 }
-func (f EnvFilter) clone() EnvFilter { return EnvFilter{slices.Clone(f.clear), slices.Clone(f.added)} }
+func (f EnvFilter) Clone() EnvFilter { return EnvFilter{slices.Clone(f.clear), slices.Clone(f.added)} }
 func FoldEnvFilters(layers ...EnvFilter) EnvFilter {
 	return optparse.FoldMonoid(UnsetEnvFilter(), EnvFilter.Compose, layers)
 }
@@ -81,13 +82,25 @@ func (f EnvFilter) Filter(env map[string]string) map[string]string {
 // Compose 执行高优先级 f 覆合低优先级 lower 的幺半群运算（先 lower 后 f）。
 func (f EnvFilter) Compose(lower EnvFilter) EnvFilter {
 	if f.IsUnset() {
-		return lower.clone()
+		return lower.Clone()
 	}
 	if lower.IsUnset() {
-		return f.clone()
+		return f.Clone()
 	}
 	return EnvFilter{
 		optparse.NilIfEmpty(optparse.UnionSortedStrings(lower.clear, f.clear)),
 		optparse.NilIfEmpty(optparse.AppendUniqueStrings(optparse.FilterOutMatchedPatterns(lower.added, f.clear), f.added)),
 	}
+}
+
+// MarshalJSONTo 与 UnmarshalJSONFrom 实现 EnvFilter 的 json/v2 确定性编解码。
+func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
+	return mNull(e, f.IsUnset(), true, ErrInvalidEnvFilter, optparse.EnvFilterWire{Clear: f.clear, Added: f.added})
+}
+func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unJSON(f, d, UnsetEnvFilter, decEnvFilterWire)
+}
+func decEnvFilterWire(w optparse.EnvFilterWire) (EnvFilter, error) {
+	clearSet, added, err := optparse.DecodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
+	return pickIf(err == nil, EnvFilter{clearSet, added}, UnsetEnvFilter()), err
 }

@@ -53,9 +53,11 @@ const (
 	MuxActionExitCode
 	MuxActionStopCode
 	MuxActionProxyCode
+	MuxActionConnInfoCode
+	MuxActionChannelsCode
 
 	MuxActionMinValidCode = MuxActionCheckCode
-	MuxActionMaxValidCode = MuxActionProxyCode
+	MuxActionMaxValidCode = MuxActionChannelsCode
 )
 
 // RemoteFileType 底层连续编码与有效边界常量，由父包 ports.RemoteFileType 单源派生。
@@ -210,13 +212,15 @@ func ForwardEndpointKindName(code uint8) string {
 // MuxControlActionName 返回 MuxControlAction 底层编码对应的规范小写名称。
 func MuxControlActionName(code uint8) string {
 	names := [MuxActionMaxValidCode + 1]string{
-		MuxActionInvalidCode: "invalid",
-		MuxActionCheckCode:   "check",
-		MuxActionForwardCode: "forward",
-		MuxActionCancelCode:  "cancel",
-		MuxActionExitCode:    "exit",
-		MuxActionStopCode:    "stop",
-		MuxActionProxyCode:   "proxy",
+		MuxActionInvalidCode:  "invalid",
+		MuxActionCheckCode:    "check",
+		MuxActionForwardCode:  "forward",
+		MuxActionCancelCode:   "cancel",
+		MuxActionExitCode:     "exit",
+		MuxActionStopCode:     "stop",
+		MuxActionProxyCode:    "proxy",
+		MuxActionConnInfoCode: "conninfo",
+		MuxActionChannelsCode: "channels",
 	}
 	return lookupKeyedName(code, names[:])
 }

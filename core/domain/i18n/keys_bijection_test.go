@@ -105,7 +105,7 @@ func allDeclaredCoreKeys() []MessageID {
 		KeyOptionInvalidOption, KeyOptionUnknownOption, KeyOptionInvalidOrigin, KeyOptionInvalidEndpoint,
 		KeyOptionInvalidPathList, KeyOptionInvalidAlgoPolicy, KeyOptionEmptyAlgorithmList, KeyOptionInvalidProxyRoute,
 		KeyOptionInvalidControlPolicy, KeyOptionInvalidEnvFilter, KeyOptionInvalidPercentInput, KeyOptionNilReceiver,
-		KeyOptionQuotedSyntax, KeyOptionDurationInvalid, KeyOptionTemplateInvalid, KeyPathalgInvalidComponent,
+		KeyOptionQuotedSyntax, KeyOptionDurationInvalid, KeyOptionTemplateInvalid, KeyOptionShellMetaForbidden, KeyPathalgInvalidComponent,
 		KeyPathalgInvalidRemoteName, KeyPathalgInvalidRemotePath, KeyPathalgInvalidLocalDest, KeyPathalgInvalidLocalDir,
 		KeyPathalgInvalidLocalSource, KeyPathalgInvalidSymlinkPolicy, KeyPathalgUnsafeSymlink, KeyPathalgNameCollision,
 		KeyPathalgInvalidUTF8, KeyPathalgInvalidProtectedRule, KeyPathalgInvalidGlob, KeyPathalgNilReceiver,

@@ -8,11 +8,14 @@ import (
 )
 
 // SecretPromptRequestSpec 是构造不可变 SecretPromptRequest 的显式入参规格（严禁包含 SecretBox）。
+// AllowAskpass 零值恒为 false（失败关闭），仅 SSH 认证口令与私钥口令等允许外部 SSH_ASKPASS 的场景显式置 true；
+// 离线凭据库解锁与审批提示严禁启用 AllowAskpass（ADR-019 B3）。
 type SecretPromptRequestSpec struct {
 	Title        string                            `json:"title,omitzero"`
 	Prompt       string                            `json:"prompt"`
 	Subject      string                            `json:"subject,omitzero"`
 	AllowEmpty   bool                              `json:"allow_empty,omitzero"`
+	AllowAskpass bool                              `json:"allow_askpass,omitzero"`
 	TitleMessage algebraic.Option[domi18n.Message] `json:"title_message,omitzero"`
 	BodyMessage  algebraic.Option[domi18n.Message] `json:"body_message,omitzero"`
 }
@@ -21,40 +24,48 @@ type SecretPromptRequestSpec struct {
 //
 //xops:opaque
 //xops:failclosed
-type SecretPromptRequest struct{ core pc.PromptCore }
+type SecretPromptRequest struct {
+	core         pc.PromptCore
+	allowAskpass bool
+}
 
 // NewSecretPromptRequest 校验并脱敏提示文案，并对可选结构化消息（TitleMessage/BodyMessage）
 // 递归严格拒绝非法控制/Bidi 字符与字节预算超限后构造不可变 SecretPromptRequest。
 func NewSecretPromptRequest(spec SecretPromptRequestSpec) (SecretPromptRequest, error) {
 	c, err := pc.BuildPromptCore(spec.Title, spec.Prompt, spec.Subject, spec.AllowEmpty, spec.TitleMessage, spec.BodyMessage, ErrInvalidArgument)
-	return SecretPromptRequest{core: c}, err
+	return SecretPromptRequest{core: c, allowAskpass: err == nil && spec.AllowAskpass}, err
 }
-func (r SecretPromptRequest) IsValid() bool    { return r.core.OK() }
-func (r SecretPromptRequest) IsZero() bool     { return !r.IsValid() }
-func (r SecretPromptRequest) Title() string    { return r.core.Title }
-func (r SecretPromptRequest) Prompt() string   { return r.core.Prompt }
-func (r SecretPromptRequest) Subject() string  { return r.core.Subject }
-func (r SecretPromptRequest) AllowEmpty() bool { return r.IsValid() && r.core.AllowEmpty }
+func (r SecretPromptRequest) IsValid() bool      { return r.core.OK() }
+func (r SecretPromptRequest) IsZero() bool       { return !r.IsValid() }
+func (r SecretPromptRequest) Title() string      { return r.core.Title }
+func (r SecretPromptRequest) Prompt() string     { return r.core.Prompt }
+func (r SecretPromptRequest) Subject() string    { return r.core.Subject }
+func (r SecretPromptRequest) AllowEmpty() bool   { return r.IsValid() && r.core.AllowEmpty }
+func (r SecretPromptRequest) AllowAskpass() bool { return r.IsValid() && r.allowAskpass }
 func (r SecretPromptRequest) TitleMessage() algebraic.Option[domi18n.Message] {
 	return pc.OrZero(r.IsValid(), r.core.TitleMsg)
 }
 func (r SecretPromptRequest) BodyMessage() algebraic.Option[domi18n.Message] {
 	return pc.OrZero(r.IsValid(), r.core.BodyMsg)
 }
-func (r SecretPromptRequest) Equal(o SecretPromptRequest) bool { return r.core.Equal(o.core) }
+func (r SecretPromptRequest) Equal(o SecretPromptRequest) bool {
+	return r.core.Equal(o.core) && r.allowAskpass == o.allowAskpass
+}
 func (r SecretPromptRequest) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), SecretPromptRequestSpec{Title: r.core.Title, Prompt: r.core.Prompt, Subject: r.core.Subject, AllowEmpty: r.core.AllowEmpty, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
+	return enc(e, r.IsValid(), SecretPromptRequestSpec{Title: r.core.Title, Prompt: r.core.Prompt, Subject: r.core.Subject, AllowEmpty: r.core.AllowEmpty, AllowAskpass: r.allowAskpass, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
 }
 func (r *SecretPromptRequest) UnmarshalJSONFrom(c jDec) error {
 	return dec(r, c, NewSecretPromptRequest)
 }
 
 // ConfirmRequestSpec 是构造不可变 ConfirmRequest 的显式入参规格。
+// AllowAskpass 零值恒为 false（失败关闭），仅 SSH 主机密钥信任确认可显式开启，审批与 ControlMaster 确认严禁启用（ADR-019 B3）。
 type ConfirmRequestSpec struct {
 	Title        string                            `json:"title,omitzero"`
 	Message      string                            `json:"message"`
 	Subject      string                            `json:"subject,omitzero"`
 	Risk         security.RiskLevel                `json:"risk"`
+	AllowAskpass bool                              `json:"allow_askpass,omitzero"`
 	TitleMessage algebraic.Option[domi18n.Message] `json:"title_message,omitzero"`
 	BodyMessage  algebraic.Option[domi18n.Message] `json:"body_message,omitzero"`
 }
@@ -64,8 +75,9 @@ type ConfirmRequestSpec struct {
 //xops:opaque
 //xops:failclosed
 type ConfirmRequest struct {
-	core pc.PromptCore
-	risk security.RiskLevel
+	core         pc.PromptCore
+	risk         security.RiskLevel
+	allowAskpass bool
 }
 
 // NewConfirmRequest 校验并脱敏确认文案与风险等级，并对可选结构化消息（TitleMessage/BodyMessage）
@@ -75,7 +87,7 @@ func NewConfirmRequest(spec ConfirmRequestSpec) (ConfirmRequest, error) {
 		return ConfirmRequest{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "risk"))
 	}
 	c, err := pc.BuildPromptCore(spec.Title, spec.Message, spec.Subject, false, spec.TitleMessage, spec.BodyMessage, ErrInvalidArgument)
-	return ConfirmRequest{core: c, risk: spec.Risk}, err
+	return ConfirmRequest{core: c, risk: spec.Risk, allowAskpass: err == nil && spec.AllowAskpass}, err
 }
 func (r ConfirmRequest) IsValid() bool            { return r.core.OK() && r.risk.IsValid() }
 func (r ConfirmRequest) IsZero() bool             { return !r.IsValid() }
@@ -83,6 +95,7 @@ func (r ConfirmRequest) Title() string            { return r.core.Title }
 func (r ConfirmRequest) Message() string          { return r.core.Prompt }
 func (r ConfirmRequest) Subject() string          { return r.core.Subject }
 func (r ConfirmRequest) Risk() security.RiskLevel { return pc.OrZero(r.IsValid(), r.risk) }
+func (r ConfirmRequest) AllowAskpass() bool       { return r.IsValid() && r.allowAskpass }
 func (r ConfirmRequest) TitleMessage() algebraic.Option[domi18n.Message] {
 	return pc.OrZero(r.IsValid(), r.core.TitleMsg)
 }
@@ -90,10 +103,10 @@ func (r ConfirmRequest) BodyMessage() algebraic.Option[domi18n.Message] {
 	return pc.OrZero(r.IsValid(), r.core.BodyMsg)
 }
 func (r ConfirmRequest) Equal(o ConfirmRequest) bool {
-	return r.IsValid() && o.IsValid() && r.core.Equal(o.core) && r.risk == o.risk
+	return r.IsValid() && o.IsValid() && r.core.Equal(o.core) && r.risk == o.risk && r.allowAskpass == o.allowAskpass
 }
 func (r ConfirmRequest) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), ConfirmRequestSpec{Title: r.core.Title, Message: r.core.Prompt, Subject: r.core.Subject, Risk: r.risk, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
+	return enc(e, r.IsValid(), ConfirmRequestSpec{Title: r.core.Title, Message: r.core.Prompt, Subject: r.core.Subject, Risk: r.risk, AllowAskpass: r.allowAskpass, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
 }
 func (r *ConfirmRequest) UnmarshalJSONFrom(c jDec) error { return dec(r, c, NewConfirmRequest) }
 

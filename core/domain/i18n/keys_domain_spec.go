@@ -100,7 +100,7 @@ const (
 	KeyNetaddrReasonEdgeHyphen  MessageID = "netaddr.reason.edge_hyphen"  // 主机名原因：标签首尾连字符
 	KeyNetaddrReasonIllegalChar MessageID = "netaddr.reason.illegal_char" // 主机名原因：标签含非法字符
 
-	// core/domain/option 哨兵与上下文错误标识（12 哨兵 + 3 上下文）。
+	// core/domain/option 哨兵与上下文错误标识（12 哨兵 + 4 上下文）。
 	KeyOptionInvalidOption        MessageID = "option.invalid_option"         // OpenSSH 选项无效
 	KeyOptionUnknownOption        MessageID = "option.unknown_option"         // 未知或不支持的选项
 	KeyOptionInvalidOrigin        MessageID = "option.invalid_origin"         // 策略来源分类无效
@@ -116,6 +116,7 @@ const (
 	KeyOptionQuotedSyntax         MessageID = "option.quoted_syntax"          // 选项引号语法错误
 	KeyOptionDurationInvalid      MessageID = "option.duration_invalid"       // OpenSSH 时长格式非法
 	KeyOptionTemplateInvalid      MessageID = "option.template_invalid"       // OpenSSH 令牌模板非法
+	KeyOptionShellMetaForbidden   MessageID = "option.shell_meta_forbidden"   // 命令模板含未加引号的 Shell 元字符
 
 	// core/domain/pathalg 哨兵与上下文错误标识（13 哨兵 + 19 上下文）。
 	KeyPathalgInvalidComponent     MessageID = "pathalg.invalid_component"                 // 本地路径分量无效

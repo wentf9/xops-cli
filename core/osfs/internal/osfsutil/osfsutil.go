@@ -60,6 +60,17 @@ func ErrWrongKind(p string, wantDir bool) error {
 	return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", p))
 }
 
+// ErrNullDeviceTypeMismatch 构造平台空设备非字符设备类型校验失败的结构化错误。
+func ErrNullDeviceTypeMismatch(sentinel error, expected string, actual uint64) error {
+	return domi18n.EF(sentinel, domi18n.KeyCommonMismatch,
+		domi18n.Str("field", "null_device_type"), domi18n.Str("expected", expected), domi18n.Uint64("actual", actual))
+}
+
+// WrapSyscallErr 以 osfs.syscall_failed 包装系统调用错误，并按 MapOSError 归一常见 OS 哨兵。
+func WrapSyscallErr(err error, call string) error {
+	return MapOSError(domi18n.Wrap(err, domi18n.KeyOSFSSyscallFailed, domi18n.Str("call", call)))
+}
+
 // Zero 返回类型 T 的零值。
 func Zero[T any]() (z T) { return z }
 

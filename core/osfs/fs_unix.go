@@ -292,3 +292,23 @@ func probePhysicalNodeOS(candidate string) (osfsutil.PhysicalNodeProbe, error) {
 	}
 	return osfsutil.PhysicalNodeProbe{Exists: true, Canonical: canon}, nil
 }
+
+// OpenNullDevice 以 O_RDWR|O_NOFOLLOW|O_CLOEXEC 打开 /dev/null 并核验字符设备（S_IFCHR），
+// 返回可同时用于 stdin/stdout/stderr 重定向且拥有所有权的 *os.File。
+func OpenNullDevice() (*os.File, error) {
+	fd, err := openatNoFollow(unix.AT_FDCWD, "/dev/null", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, mapUnixOpenError(err)
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err == nil && st.Mode&unix.S_IFMT == unix.S_IFCHR {
+		if f := os.NewFile(uintptr(fd), "/dev/null"); f != nil {
+			return f, nil
+		}
+		err = osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "os.NewFile")
+	} else {
+		err = osfsutil.PickIf(err != nil, osfsutil.MapOSError(err), osfsutil.ErrNullDeviceTypeMismatch(ErrInsecurePermissions, "char_device", uint64(st.Mode&unix.S_IFMT)))
+	}
+	_ = unix.Close(fd)
+	return nil, err
+}

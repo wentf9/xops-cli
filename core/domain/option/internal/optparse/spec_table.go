@@ -132,6 +132,27 @@ const (
 	RemoteCmdSet
 )
 
+const (
+	CanonicalizeUnset uint8 = iota
+	CanonicalizeNo
+	CanonicalizeYes
+	CanonicalizeAlways
+)
+
+const (
+	ForwardAgentUnset uint8 = iota
+	ForwardAgentDisabled
+	ForwardAgentDefault
+	ForwardAgentCustomPath
+)
+
+const (
+	// DefaultCanonicalizeMaxDots 为 OpenSSH 默认 CanonicalizeMaxDots（1）。
+	DefaultCanonicalizeMaxDots = 1
+	// MaxCanonicalizeMaxDots 为兼容旧配置的 CanonicalizeMaxDots 宽松上限（64）。
+	MaxCanonicalizeMaxDots = 64
+)
+
 // SpecEntry 描述单条已注册 OpenSSH 选项的无状态元数据。
 type SpecEntry struct {
 	Key              string // 规范化 snake_case 键名
@@ -140,14 +161,19 @@ type SpecEntry struct {
 	WholeLineCommand bool   // 是否保留整行命令语义
 }
 
-// RegisteredSpecs 返回当前已注册的全部 52 项 OpenSSH 选项元数据表（无包级可变状态；故意排除 canonicalize_* 5 项）。
-func RegisteredSpecs() [52]SpecEntry {
-	return [52]SpecEntry{
+// RegisteredSpecs 返回当前已注册的全部 57 项 OpenSSH 选项元数据表（无包级可变状态；含 5 项 canonicalize_* 选项）。
+func RegisteredSpecs() [57]SpecEntry {
+	return [57]SpecEntry{
 		{"hostname", "HostName", ClassTarget, false},
 		{"port", "Port", ClassTarget, false},
 		{"user", "User", ClassTarget, false},
 		{"proxy_jump", "ProxyJump", ClassTarget, false},
 		{"proxy_command", "ProxyCommand", ClassTarget, true},
+		{"canonicalize_hostname", "CanonicalizeHostname", ClassTarget, false},
+		{"canonical_domains", "CanonicalDomains", ClassTarget, false},
+		{"canonicalize_max_dots", "CanonicalizeMaxDots", ClassTarget, false},
+		{"canonicalize_fallback_local", "CanonicalizeFallbackLocal", ClassTarget, false},
+		{"canonicalize_permitted_cnames", "CanonicalizePermittedCNAMEs", ClassTarget, false},
 		{"control_master", "ControlMaster", ClassMux, false},
 		{"control_path", "ControlPath", ClassMux, false},
 		{"control_persist", "ControlPersist", ClassMux, false},

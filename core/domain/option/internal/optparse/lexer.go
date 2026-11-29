@@ -34,7 +34,7 @@ func ParseDirectiveValues(raw string, spec SpecEntry, baseErr error) ([]string, 
 		return []string{cmd}, cmd, err
 	}
 	switch spec.Key {
-	case "send_env", "set_env", "user_known_hosts_file", "global_known_hosts_file":
+	case "send_env", "set_env", "user_known_hosts_file", "global_known_hosts_file", "canonical_domains", "canonicalize_permitted_cnames":
 		tokens, err := SplitQuotedTokens(raw, spec.OpenSSHName, baseErr)
 		if err != nil || len(tokens) == 0 {
 			return nil, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", spec.Key))
@@ -51,24 +51,17 @@ func ParseDirectiveValues(raw string, spec SpecEntry, baseErr error) ([]string, 
 	}
 }
 
-// ParseWholeLineCommand 校验并提取整行命令指令值（如 ProxyCommand / LocalCommand），确保引号严格配对。
+// ParseWholeLineCommand 复用与阶段 1 SplitCommandTemplate 同一套引号/反斜杠词法规则校验整行命令指令值
+// （ProxyCommand / LocalCommand / RemoteCommand），原样保留外层引号与全部词法边界，绝不剥离单令牌外层引号。
 func ParseWholeLineCommand(raw, name string, baseErr error) (string, error) {
-	if raw[0] != '"' && raw[0] != '\'' {
-		_, err := SplitQuotedTokens(raw, name, baseErr)
-		return raw, err
+	tokens, err := TokenizeCommand(raw, name, false, baseErr)
+	if err != nil {
+		return "", err
 	}
-	seg, next, err := scanQuotedSpan(raw, 0, name, baseErr)
-	if err != nil || strings.TrimSpace(seg) == "" {
-		return "", domi18n.EF(baseErr, domi18n.KeyOptionQuotedSyntax, domi18n.Str("option", name))
+	if isEmptyLiteralCmdToken(tokens[0]) {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", name))
 	}
-	if next == len(raw) {
-		return seg, nil
-	}
-	if raw[next] != ' ' && raw[next] != '\t' {
-		return "", domi18n.EF(baseErr, domi18n.KeyOptionQuotedSyntax, domi18n.Str("option", name))
-	}
-	_, err = SplitQuotedTokens(raw[next:], name, baseErr)
-	return raw, err
+	return raw, nil
 }
 
 // UnquoteSingleValue 校验并去除单值选项的外层配对引号（禁止未加引号的空白或散落引号）。

@@ -44,6 +44,8 @@ const (
 	MaxAuthCompositeDepth = 4
 	// MaxCertPaths 表示单私钥认证允许绑定的最大证书路径数量。
 	MaxCertPaths = 32
+	// MaxAllowedAgentFingerprints 表示单个 AuthAgent 允许绑定的最大公钥指纹过滤条目数。
+	MaxAllowedAgentFingerprints = 64
 	// MaxTagsOrAliases 表示单实体允许声明的最大标签或别名数量。
 	MaxTagsOrAliases = 64
 	// MaxFormatNameLen 表示 ImportBundle 来源格式名称的最大字节长度。

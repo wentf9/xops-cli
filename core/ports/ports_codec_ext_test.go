@@ -131,7 +131,9 @@ func TestVaultTransportAndRemoteFSJSONCodecs(t *testing.T) {
 		`{"direction":"local","bind_addr":"127.0.0.1:8080"}`,
 		`{"direction":"local","bind_addr":"127.0.0.1:8080","target_addr":"10.0.0.5:80"}`,
 		`{"direction":"dynamic","bind_kind":"tcp","bind_addr":"127.0.0.1:1080","target_addr":"bad"}`,
-		`{"direction":"dynamic","bind_kind":"unix","bind_addr":"/tmp/d.sock"}`,
+		`{"direction":"remote","bind_kind":"unix","bind_addr":"/run/r.sock"}`,
+		`{"direction":"remote","bind_kind":"tcp","bind_addr":"0.0.0.0:1080","target_kind":"tcp"}`,
+		`{"direction":"remote","bind_kind":"tcp","bind_addr":"0.0.0.0:1080","target_addr":"127.0.0.1:80"}`,
 		`{"direction":"tun","bind_addr":"tun0","target_addr":"tun1"}`,
 		`{"direction":"local","bind_kind":"tcp","bind_addr":"127.0.0.1:8080","target_kind":"tcp","target_addr":"10.0.0.5:80","tun":{"mode":"ethernet","local_unit":0,"remote_unit":0}}`,
 	)
@@ -149,16 +151,17 @@ func TestVaultTransportAndRemoteFSJSONCodecs(t *testing.T) {
 		{"remote/tcp-unix", ports.ForwardRemote, ports.ForwardEndpointTCP, ports.ForwardEndpointUnix, "0.0.0.0:9090", "/tmp/local.sock"},
 	} {
 		sp, sErr := ports.NewTypedForwardSpec(tc.dir, tc.bk, tc.bind, tc.tk, tc.tgt)
-		if sErr != nil || sp.BindKind() != tc.bk || sp.TargetKind() != tc.tk {
+		if sErr != nil || sp.BindKind() != tc.bk || sp.TargetKind() != tc.tk || sp.IsReverseDynamic() {
 			t.Fatalf("NewTypedForwardSpec(%s) 失败: (%v, %v)", tc.name, sp, sErr)
 		}
 		assertJSONRoundTrip(t, "ForwardSpec("+tc.name+")", sp)
 	}
 	fwdDyn, err := ports.NewForwardSpec(ports.ForwardDynamic, "127.0.0.1:1080", "")
-	if err != nil || fwdDyn.BindKind() != ports.ForwardEndpointTCP || fwdDyn.TargetKind() != ports.ForwardEndpointInvalid {
+	if err != nil || fwdDyn.BindKind() != ports.ForwardEndpointTCP || fwdDyn.TargetKind() != ports.ForwardEndpointInvalid || fwdDyn.IsReverseDynamic() {
 		t.Fatalf("NewForwardSpec(dynamic) 失败: (%v, %v)", fwdDyn, err)
 	}
 	assertJSONRoundTrip(t, "ForwardSpec(dynamic)", fwdDyn)
+	verifyForwardSpecCompatCodecs(t)
 	tunP2P, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 0, ports.TUNUnitAny)
 	fwdTUNP2P, err := ports.NewForwardTUNSpec(tunP2P)
 	if err != nil || !fwdTUNP2P.TUN().IsSome() {
@@ -224,6 +227,25 @@ func TestVaultTransportAndRemoteFSJSONCodecs(t *testing.T) {
 		t.Fatalf("NewRemoteRenameSpec(no_clobber) 失败: (%v, %v)", rrNoClobber, err)
 	}
 	assertJSONRoundTrip(t, "RemoteRenameSpec(no_clobber)", rrNoClobber)
+}
+
+func verifyForwardSpecCompatCodecs(t *testing.T) {
+	t.Helper()
+	fwdDynUnix, err := ports.NewTypedForwardSpec(ports.ForwardDynamic, ports.ForwardEndpointUnix, "/tmp/d.sock", ports.ForwardEndpointInvalid, "")
+	if err != nil || fwdDynUnix.BindKind() != ports.ForwardEndpointUnix || fwdDynUnix.TargetKind() != ports.ForwardEndpointInvalid || fwdDynUnix.IsReverseDynamic() {
+		t.Fatalf("NewTypedForwardSpec(dynamic/unix) 失败: (%v, %v)", fwdDynUnix, err)
+	}
+	assertJSONRoundTrip(t, "ForwardSpec(dynamic/unix)", fwdDynUnix)
+	fwdRevDyn, err := ports.NewForwardSpec(ports.ForwardRemote, "127.0.0.1:1080", "")
+	if err != nil || fwdRevDyn.BindKind() != ports.ForwardEndpointTCP || fwdRevDyn.TargetKind() != ports.ForwardEndpointInvalid || fwdRevDyn.TargetAddr() != "" || !fwdRevDyn.IsReverseDynamic() {
+		t.Fatalf("NewForwardSpec(remote/reverse-dynamic) 失败: (%v, %v)", fwdRevDyn, err)
+	}
+	assertJSONRoundTrip(t, "ForwardSpec(remote/reverse-dynamic)", fwdRevDyn)
+	fwdRevDynTyped, err := ports.NewTypedForwardSpec(ports.ForwardRemote, ports.ForwardEndpointTCP, "0.0.0.0:1080", ports.ForwardEndpointInvalid, "")
+	if err != nil || !fwdRevDynTyped.IsReverseDynamic() {
+		t.Fatalf("NewTypedForwardSpec(remote/reverse-dynamic) 失败: (%v, %v)", fwdRevDynTyped, err)
+	}
+	assertJSONRoundTrip(t, "ForwardSpec(remote/reverse-dynamic-typed)", fwdRevDynTyped)
 }
 
 func TestAuditAndSystemJSONCodecs(t *testing.T) {
@@ -337,8 +359,15 @@ func TestInteractionPromptJSONCodecs(t *testing.T) {
 		`{"prompt":"Password:","title_message":{}}`,
 		`{"prompt":"Password:","body_message":{"id":"BAD"}}`,
 	)
-	if strings.Contains(string(sRaw), "title_message") || strings.Contains(string(sRaw), "body_message") {
-		t.Fatalf("无结构化消息时 SecretPromptRequest 应经 omitzero 省略消息字段: %s", sRaw)
+	if strings.Contains(string(sRaw), "title_message") || strings.Contains(string(sRaw), "body_message") || strings.Contains(string(sRaw), "allow_askpass") {
+		t.Fatalf("无结构化消息且 AllowAskpass=false 时 SecretPromptRequest 应经 omitzero 省略对应字段: %s", sRaw)
+	}
+	sAsk, err := ports.NewSecretPromptRequest(ports.SecretPromptRequestSpec{Title: "SSH", Prompt: "Password:", Subject: "web-01", AllowAskpass: true})
+	if err != nil || !sAsk.AllowAskpass() || sAsk.Equal(sreq) {
+		t.Fatalf("NewSecretPromptRequest(allow_askpass) 异常: (%+v, %v)", sAsk, err)
+	}
+	if rawAsk := assertJSONRoundTrip(t, "SecretPromptRequest(allow_askpass)", sAsk); !strings.Contains(string(rawAsk), `"allow_askpass":true`) {
+		t.Fatalf("AllowAskpass=true 须编码 allow_askpass 字段: %s", rawAsk)
 	}
 	sTitleMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeTitle)
 	sBodyMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeBody, domi18n.BoundStr("method", "sudo"), domi18n.BoundStr("node", "web-01"))
@@ -353,8 +382,15 @@ func TestInteractionPromptJSONCodecs(t *testing.T) {
 
 	creq, _ := ports.NewConfirmRequest(ports.ConfirmRequestSpec{Title: "Confirm", Message: "Trust host?", Subject: "web-01", Risk: security.RiskModerate})
 	cRaw := assertJSONRoundTrip(t, "ConfirmRequest(plain)", creq, `{"message":"Trust host?","risk":"safe","body_message":{}}`)
-	if strings.Contains(string(cRaw), "title_message") || strings.Contains(string(cRaw), "body_message") {
-		t.Fatalf("无结构化消息时 ConfirmRequest 应经 omitzero 省略消息字段: %s", cRaw)
+	if strings.Contains(string(cRaw), "title_message") || strings.Contains(string(cRaw), "body_message") || strings.Contains(string(cRaw), "allow_askpass") {
+		t.Fatalf("无结构化消息且 AllowAskpass=false 时 ConfirmRequest 应经 omitzero 省略对应字段: %s", cRaw)
+	}
+	cAsk, err := ports.NewConfirmRequest(ports.ConfirmRequestSpec{Title: "Confirm", Message: "Trust host?", Subject: "web-01", Risk: security.RiskModerate, AllowAskpass: true})
+	if err != nil || !cAsk.AllowAskpass() || cAsk.Equal(creq) {
+		t.Fatalf("NewConfirmRequest(allow_askpass) 异常: (%+v, %v)", cAsk, err)
+	}
+	if rawAsk := assertJSONRoundTrip(t, "ConfirmRequest(allow_askpass)", cAsk); !strings.Contains(string(rawAsk), `"allow_askpass":true`) {
+		t.Fatalf("ConfirmRequest AllowAskpass=true 须编码 allow_askpass 字段: %s", rawAsk)
 	}
 	cTitleMsg := domi18n.NewMessage(domi18n.KeyInteractHostKeyTitle)
 	cBodyMsg := domi18n.NewMessage(domi18n.KeyInteractHostKeyBody, domi18n.BoundStr("algorithm", "ssh-ed25519"), domi18n.BoundStr("fingerprint", "SHA256:test"), domi18n.BoundStr("endpoint", "192.0.2.10:22"))

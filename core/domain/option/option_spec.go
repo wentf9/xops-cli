@@ -88,6 +88,11 @@ const (
 	KeyUser                         OptionKey = "user"
 	KeyProxyJump                    OptionKey = "proxy_jump"
 	KeyProxyCommand                 OptionKey = "proxy_command"
+	KeyCanonicalizeHostname         OptionKey = "canonicalize_hostname"
+	KeyCanonicalDomains             OptionKey = "canonical_domains"
+	KeyCanonicalizeMaxDots          OptionKey = "canonicalize_max_dots"
+	KeyCanonicalizeFallbackLocal    OptionKey = "canonicalize_fallback_local"
+	KeyCanonicalizePermittedCNAMEs  OptionKey = "canonicalize_permitted_cnames"
 	KeyControlMaster                OptionKey = "control_master"
 	KeyControlPath                  OptionKey = "control_path"
 	KeyControlPersist               OptionKey = "control_persist"
@@ -145,7 +150,7 @@ type OptionSpec struct {
 	WholeLineCommand bool        // 指示值保留整行命令语义
 }
 
-// RegisteredOptionSpecs 返回当前已注册的全部 52 项 OpenSSH 选项元数据副本。
+// RegisteredOptionSpecs 返回当前已注册的全部 57 项 OpenSSH 选项元数据副本。
 func RegisteredOptionSpecs() []OptionSpec {
 	raw := optparse.RegisteredSpecs()
 	out := make([]OptionSpec, len(raw))

@@ -59,3 +59,6 @@ func verifyPeerCurrentUserFD(uintptr) (PeerCred, error) { return errUnsupportedP
 func probePhysicalNodeOS(string) (osfsutil.PhysicalNodeProbe, error) {
 	return osfsutil.PhysicalNodeProbe{}, ports.ErrUnsupported
 }
+
+// OpenNullDevice 在非 Unix/Windows 平台上固定返回 ports.ErrUnsupported。
+func OpenNullDevice() (*os.File, error) { return nil, ports.ErrUnsupported }

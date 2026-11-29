@@ -15,7 +15,9 @@ import (
 // 共享包级哨兵错误（由父包 core/domain/option 同源重导出，保证 errors.Is 指针同一性）。
 var (
 	ErrInvalidOption        = domi18n.Sentinel(domi18n.KeyOptionInvalidOption)
+	ErrInvalidProxyRoute    = domi18n.Sentinel(domi18n.KeyOptionInvalidProxyRoute)
 	ErrInvalidControlPolicy = domi18n.Sentinel(domi18n.KeyOptionInvalidControlPolicy)
+	ErrInvalidEnvFilter     = domi18n.Sentinel(domi18n.KeyOptionInvalidEnvFilter)
 	ErrInvalidPercentInput  = domi18n.Sentinel(domi18n.KeyOptionInvalidPercentInput)
 	ErrNilReceiver          = domi18n.Sentinel(domi18n.KeyOptionNilReceiver)
 )

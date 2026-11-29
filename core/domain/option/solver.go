@@ -20,7 +20,7 @@ const (
 	OriginManaged        OriginKind = OriginKind(optparse.OriginManaged)        // XOps 托管资产节点（按 INV-D2 仅对 t4 执行安全裁剪）
 	OriginOpenSSHVirtual OriginKind = OriginKind(optparse.OriginOpenSSHVirtual) // ~/.ssh/config 只读虚拟节点（完整应用 t4）
 	OriginOpenSSHDerived OriginKind = OriginKind(optparse.OriginOpenSSHDerived) // 纯 OpenSSH Host 派生节点（完整应用 t4）
-	OriginAdHoc          OriginKind = OriginKind(optparse.OriginAdHoc)          // 临时 user@host 或未持久化派生会话（按 INV-D2 仅对 t4 执行安全裁剪）
+	OriginAdHoc          OriginKind = OriginKind(optparse.OriginAdHoc)          // 临时 user@host 或未持久化派生会话（默认/MCP 按 INV-D2 裁剪 t4；显式 CLI 置 AllowFullAdHocTier4=true 时完整继承 t4）
 )
 
 // ParseOriginKind 解析规范策略来源分类文本，严格拒绝控制与格式字符。
@@ -51,6 +51,8 @@ func defaultBindMask() StreamLocalBindMask {
 // DefaultOptionLayer 返回内置安全默认兜底层（位于四层 t1..t4 之后，对齐 OpenSSH 默认值）。
 func DefaultOptionLayer() OptionLayer {
 	return UnsetOptionLayer().WithControlPolicy(UnsetControlPolicy().WithMaster(ControlMasterNo)).
+		WithCanonicalizeHostname(CanonicalizeNo).WithCanonicalizeMaxDots(DefaultCanonicalizeMaxDots).
+		WithCanonicalizeFallbackLocal(true).
 		WithAddressFamily(AddressFamilyAny).WithServerAliveInterval(algebraic.ZeroDuration()).
 		WithServerAliveCountMax(DefaultServerAliveCountMax).WithTCPKeepAlive(true).
 		WithPubkeyAuthentication(true).WithPasswordAuthentication(true).WithKbdInteractiveAuthentication(true).
@@ -63,7 +65,14 @@ func DefaultOptionLayer() OptionLayer {
 		WithStdinNull(false).WithForkAfterAuthentication(false).WithPermitLocalCommand(false)
 }
 
-// EffectivePolicy 表示经唯一纯求解入口 ResolveEffectivePolicy 计算得到的不可变生效策略快照；零值恒无效。
+// PolicyResolveOptions 控制四层 OpenSSH 策略求解的显式安全开关（零值失败关闭）。
+type PolicyResolveOptions struct {
+	// AllowFullAdHocTier4 仅在显式 CLI OriginAdHoc 路径置 true，允许 OriginAdHoc 完整继承 Tier-4；
+	// 零值 false（默认，MCP 与保守路径）维持 OriginAdHoc 的 INV-D2 安全裁剪，且对 OriginManaged 永不生效。
+	AllowFullAdHocTier4 bool
+}
+
+// EffectivePolicy 表示经唯一纯求解入口 ResolveEffectivePolicy* 计算得到的不可变生效策略快照；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -76,11 +85,15 @@ type EffectivePolicy struct {
 	v                                          bool
 }
 
-// ResolveEffectivePolicy 是全平面共用的唯一纯四层 OpenSSH 策略求解入口。
-// 优先级严格固定为 t1（CLI） > t2（托管节点） > t3（XOps 全局配置） > t4（OpenSSH ~/.ssh/config） + DefaultOptionLayer()；
-// 非 OpenSSH 来源按 INV-D2 仅对 t4 裁剪（严格保留 OptionClassMux ∪ OptionClassTransport，完整保留 t1/t2/t3），
-// 随后求值端点、对默认集单次应用获胜算法策略并门控 LocalCommand 与 ClearAllForwardings。
+// ResolveEffectivePolicy 与 ResolveEffectivePolicyWithOptions 为全平面共用的纯四层 OpenSSH 策略求解入口。
+// 优先级固定为 t1（CLI） > t2（托管节点） > t3（XOps 全局配置） > t4（OpenSSH ~/.ssh/config） + DefaultOptionLayer()；
+// ResolveEffectivePolicy 默认 AllowFullAdHocTier4=false，对 OriginManaged 显式钳位禁用主机规范化。
 func ResolveEffectivePolicy(origin OriginKind, endpoint netaddr.Endpoint, t1, t2, t3, t4 OptionLayer) (EffectivePolicy, error) {
+	return ResolveEffectivePolicyWithOptions(origin, endpoint, t1, t2, t3, t4, PolicyResolveOptions{})
+}
+
+// ResolveEffectivePolicyWithOptions 在显式 PolicyResolveOptions 约束下执行四层策略求解。
+func ResolveEffectivePolicyWithOptions(origin OriginKind, endpoint netaddr.Endpoint, t1, t2, t3, t4 OptionLayer, opts PolicyResolveOptions) (EffectivePolicy, error) {
 	if !origin.IsValid() {
 		return EffectivePolicy{}, ErrInvalidOrigin
 	}
@@ -88,12 +101,16 @@ func ResolveEffectivePolicy(origin OriginKind, endpoint netaddr.Endpoint, t1, t2
 		return EffectivePolicy{}, ErrInvalidEndpoint
 	}
 	origHost := OriginalHostSpec{textToken{endpoint.Host().String(), true}, algebraic.Some(endpoint.Host())}
-	return ResolveEffectivePolicyWithOriginalHost(origin, origHost, endpoint.Port(), t1, t2, t3, t4)
+	return ResolveEffectivePolicyWithOriginalHostOptions(origin, origHost, endpoint.Port(), t1, t2, t3, t4, opts)
 }
 
-// ResolveEffectivePolicyWithOriginalHost 支持以经校验的 OpenSSH 别名（如 "prod_db"、"bastion.01"）
-// 作为 OriginalHost（保留 %n 语义）执行四层策略求解；最终拨号端点 Endpoint 仍严格校验为 netaddr.Endpoint。
+// ResolveEffectivePolicyWithOriginalHost 支持以经校验的 OpenSSH 别名（如 "prod_db"）作为 OriginalHost（%n）执行默认求解。
 func ResolveEffectivePolicyWithOriginalHost(origin OriginKind, originalHost OriginalHostSpec, defaultPort uint16, t1, t2, t3, t4 OptionLayer) (EffectivePolicy, error) {
+	return ResolveEffectivePolicyWithOriginalHostOptions(origin, originalHost, defaultPort, t1, t2, t3, t4, PolicyResolveOptions{})
+}
+
+// ResolveEffectivePolicyWithOriginalHostOptions 在保留 OpenSSH 别名（%n）的同时应用双态 OriginAdHoc 求解开关。
+func ResolveEffectivePolicyWithOriginalHostOptions(origin OriginKind, originalHost OriginalHostSpec, defaultPort uint16, t1, t2, t3, t4 OptionLayer, opts PolicyResolveOptions) (EffectivePolicy, error) {
 	if !origin.IsValid() {
 		return EffectivePolicy{}, ErrInvalidOrigin
 	}
@@ -105,10 +122,10 @@ func ResolveEffectivePolicyWithOriginalHost(origin OriginKind, originalHost Orig
 			return EffectivePolicy{}, err
 		}
 	}
-	if !origin.AllowsFullOpenSSHConfig() {
+	if !allowsFullTier4(origin, opts) {
 		t4 = t4.FilterForNonOpenSSHOrigin()
 	}
-	merged := applyEffectiveGates(FoldOptionLayers(t1, t2, t3, t4, DefaultOptionLayer()))
+	merged := applyEffectiveGates(origin, FoldOptionLayers(t1, t2, t3, t4, DefaultOptionLayer()))
 	resolvedEP, err := resolveEffectiveEndpoint(originalHost, defaultPort, merged)
 	if err != nil {
 		return EffectivePolicy{}, err
@@ -123,7 +140,14 @@ func ResolveEffectivePolicyWithOriginalHost(origin OriginKind, originalHost Orig
 	return EffectivePolicy{origin, resolvedEP, originalHost, merged, algos[0], algos[1], algos[2], algos[3], true}, nil
 }
 
-func applyEffectiveGates(merged OptionLayer) OptionLayer {
+func allowsFullTier4(origin OriginKind, opts PolicyResolveOptions) bool {
+	return origin.AllowsFullOpenSSHConfig() || (origin == OriginAdHoc && opts.AllowFullAdHocTier4)
+}
+
+func applyEffectiveGates(origin OriginKind, merged OptionLayer) OptionLayer {
+	if origin == OriginManaged {
+		merged.canon = DefaultOptionLayer().canon
+	}
 	if !merged.sf.plc.OrElse(false) {
 		merged.sf.lcmd = algebraic.UnsetFirstWins[SanitizedCmd]()
 	}
@@ -161,7 +185,7 @@ func resolveEffectiveEndpoint(origHost OriginalHostSpec, defaultPort uint16, mer
 	return ep, nil
 }
 
-// ForIntermediateHop 返回按 INV-D2 剥离全部 Forward/Session/LocalExec 选项后的中间跳生效策略副本。
+// ForIntermediateHop 返回按 INV-D2 剥离全部 Forward/Session/LocalExec 与 Canonicalize* 主机规范化选项后的中间跳生效策略副本。
 func (p EffectivePolicy) ForIntermediateHop() EffectivePolicy {
 	if !p.v {
 		return EffectivePolicy{}
@@ -222,7 +246,27 @@ func (p EffectivePolicy) HashKnownHosts() bool                  { return p.o.hkh
 func (p EffectivePolicy) VerifyHostKeyDNS() VerifyHostKeyDNSMode {
 	return vo(p.v, p.o.dns, VerifyHostKeyDNSNo)
 }
-func (p EffectivePolicy) ForwardAgent() bool { return p.o.sf.fa.OrElse(false) }
+func (p EffectivePolicy) CanonicalizeHostname() CanonicalizeMode {
+	return vo(p.v, p.o.canon.mode, CanonicalizeNo)
+}
+func (p EffectivePolicy) CanonicalDomains() CanonicalDomains {
+	return pickIf(p.v, p.o.canon.domains.Clone(), UnsetCanonicalDomains())
+}
+func (p EffectivePolicy) CanonicalizeMaxDots() int {
+	return vo(p.v, p.o.canon.maxDots, DefaultCanonicalizeMaxDots)
+}
+func (p EffectivePolicy) CanonicalizeFallbackLocal() bool {
+	return p.v && p.o.canon.fbLocal.OrElse(true)
+}
+func (p EffectivePolicy) CanonicalizePermittedCNAMEs() CanonicalizePermittedCNAMEs {
+	return pickIf(p.v, p.o.canon.cnames.Clone(), UnsetCanonicalizePermittedCNAMEs())
+}
+func (p EffectivePolicy) ForwardAgent() bool {
+	return p.v && p.o.sf.fa.OrElse(DisabledForwardAgent()).IsEnabled()
+}
+func (p EffectivePolicy) ForwardAgentSpec() ForwardAgentSpec {
+	return vo(p.v, p.o.sf.fa, DisabledForwardAgent())
+}
 func (p EffectivePolicy) LocalForwards() ForwardList {
 	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.lf.Clone(), UnsetForwardList())
 }

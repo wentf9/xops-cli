@@ -1,4 +1,4 @@
-// Package portval 提供 core/ports 拆分的交互、系统与存储出站契约不可变值对象子包。
+// Package portval 提供 core/ports 拆分的交互、系统、诊断、多路复用快照与存储出站契约不可变值对象子包。
 //
 // 本包为公开只读叶包（归属 LayerCorePorts），严格遵守 core/ports 依赖边界（仅依赖 core/domain/**、
 // core/ports/internal/portscheck 与受控标准库，零 OS/net/实现库/反射），全部导出类型、哨兵错误

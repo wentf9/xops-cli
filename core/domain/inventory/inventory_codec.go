@@ -25,14 +25,16 @@ type (
 		Timeout            algebraic.Option[algebraic.Duration] `json:"timeout,omitzero"`
 	}
 	authMethodWire struct {
-		Kind        AuthMethodKind                         `json:"kind"`
-		PasswordRef algebraic.Option[secret.Ref]           `json:"password_ref,omitzero"`
-		KeyPaths    []KeyPathSpec                          `json:"key_paths,omitzero"`
-		Passphrase  algebraic.Option[KeyPassphraseBinding] `json:"passphrase,omitzero"`
-		CertPaths   []CertPathSpec                         `json:"cert_paths,omitzero"`
-		AgentSpec   algebraic.Option[AgentSpec]            `json:"agent_spec,omitzero"`
-		Rules       []challengeRuleWire                    `json:"rules,omitzero"`
-		Methods     []authMethodWire                       `json:"methods,omitzero"`
+		Kind                AuthMethodKind                         `json:"kind"`
+		PasswordRef         algebraic.Option[secret.Ref]           `json:"password_ref,omitzero"`
+		KeyPaths            []KeyPathSpec                          `json:"key_paths,omitzero"`
+		Passphrase          algebraic.Option[KeyPassphraseBinding] `json:"passphrase,omitzero"`
+		CertPaths           []CertPathSpec                         `json:"cert_paths,omitzero"`
+		AgentSpec           algebraic.Option[AgentSpec]            `json:"agent_spec,omitzero"`
+		AllowedFingerprints []KeyFingerprint                       `json:"allowed_fingerprints,omitzero"`
+		IdentitiesOnly      bool                                   `json:"identities_only,omitzero"`
+		Rules               []challengeRuleWire                    `json:"rules,omitzero"`
+		Methods             []authMethodWire                       `json:"methods,omitzero"`
 	}
 	nodeOriginWire struct {
 		Kind        option.OriginKind        `json:"kind"`
@@ -193,7 +195,12 @@ func encodeAuthMethodWire(m AuthMethod, depth int) (authMethodWire, error) {
 	case *AuthPrivateKey:
 		return authMethodWire{Kind: AuthMethodKindPrivateKey, KeyPaths: v.keyPaths.Slice(), Passphrase: v.passphrase, CertPaths: v.certPaths}, nil
 	case *AuthAgent:
-		return authMethodWire{Kind: AuthMethodKindAgent, AgentSpec: v.spec}, nil
+		return authMethodWire{
+			Kind:                AuthMethodKindAgent,
+			AgentSpec:           v.spec,
+			AllowedFingerprints: v.allowedFingerprints,
+			IdentitiesOnly:      v.identitiesOnly,
+		}, nil
 	case *AuthKeyboardInteractive:
 		rules, err := invgraph.MapSliceErr(v.rules.Slice(), encodeChallengeRuleWire)
 		return authMethodWire{Kind: AuthMethodKindKeyboardInteractive, Rules: rules}, err
@@ -208,7 +215,13 @@ func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
 	if depth > maxAuthCompositeDepth+1 {
 		return nil, ErrAuthCompositeTooDeep
 	}
-	mask := invgraph.MaskFlags(w.PasswordRef.IsSome(), len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0, w.AgentSpec.IsSome(), len(w.Rules) > 0, len(w.Methods) > 0)
+	mask := invgraph.MaskFlags(
+		w.PasswordRef.IsSome(),
+		len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0,
+		w.AgentSpec.IsSome() || len(w.AllowedFingerprints) > 0 || w.IdentitiesOnly,
+		len(w.Rules) > 0,
+		len(w.Methods) > 0,
+	)
 	switch w.Kind {
 	case AuthMethodKindPassword:
 		return decodePasswordWire(w, mask)
@@ -218,7 +231,7 @@ func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
 		}
 	case AuthMethodKindAgent:
 		if mask&^4 == 0 {
-			return NewAuthAgent(w.AgentSpec)
+			return NewAuthAgentWithFilter(w.AgentSpec, w.AllowedFingerprints, w.IdentitiesOnly)
 		}
 	case AuthMethodKindKeyboardInteractive:
 		return decodeAuthList(mask == 8, w.Rules, decodeChallengeRuleWire, NewAuthKeyboardInteractive)

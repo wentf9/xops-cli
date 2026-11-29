@@ -297,3 +297,27 @@ func finalPathByHandleWin(h windows.Handle) (string, error) {
 	}
 	return "", windows.ERROR_INSUFFICIENT_BUFFER
 }
+
+// OpenNullDevice 以非继承句柄打开 \\.\NUL 并核验字符设备（FILE_TYPE_CHAR），
+// 返回可同时用于 stdin/stdout/stderr 重定向且拥有所有权的 *os.File（SecurityAttributes 为 nil 即禁止子进程继承）。
+func OpenNullDevice() (*os.File, error) {
+	const devNull = `\\.\NUL`
+	pathPtr, err := windows.UTF16PtrFromString(devNull)
+	if err != nil {
+		return nil, osfsutil.MapOSError(err)
+	}
+	h, err := windows.CreateFile(pathPtr, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, mapWindowsOpenError(devNull, err)
+	}
+	if ft, fErr := windows.GetFileType(h); fErr == nil && ft == windows.FILE_TYPE_CHAR {
+		if f := os.NewFile(uintptr(h), devNull); f != nil {
+			return f, nil
+		}
+		err = osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "os.NewFile")
+	} else {
+		err = osfsutil.PickIf(fErr != nil, osfsutil.MapOSError(fErr), osfsutil.ErrNullDeviceTypeMismatch(ErrInsecurePermissions, "FILE_TYPE_CHAR", uint64(ft)))
+	}
+	_ = windows.CloseHandle(h)
+	return nil, err
+}

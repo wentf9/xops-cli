@@ -49,8 +49,9 @@ func (h *HopTarget) UnmarshalText(t []byte) error { return um(h, t, ParseHopTarg
 type SanitizedCmd struct{ textToken }
 
 // NewSanitizedCmd、NewProxySanitizedCmd 与 NewLocalSanitizedCmd 构造并校验单行命令模板。
-// NewSanitizedCmd 默认强制 INV-D4 占位符白名单（%%/%C/%d/%h/%i/%j/%L/%l/%n/%p/%r/%u）；
-// NewProxySanitizedCmd 进一步收紧为 ssh_config(5) ProxyCommand 占位符（%%/%h/%n/%p/%r）。
+// NewSanitizedCmd 默认强制 INV-D4 基础占位符白名单（%%/%C/%d/%h/%i/%j/%L/%l/%n/%p/%r/%u，拒绝 %T）；
+// NewProxySanitizedCmd 进一步收紧为 ssh_config(5) ProxyCommand 占位符（%%/%h/%n/%p/%r，严格拒绝 %T）；
+// NewLocalSanitizedCmd 强制可执行词元 argv[0] 禁止 %T，仅在参数词元 argv[1:] 放行 LocalCommand 专属的 %T。
 func NewSanitizedCmd(raw string) (SanitizedCmd, error) {
 	t, err := optparse.ValidateSanitizedCmd(raw, ErrInvalidProxyRoute, ErrInvalidPercentInput)
 	return pickIf(err == nil, SanitizedCmd{textToken{t, true}}, SanitizedCmd{}), err
@@ -63,8 +64,8 @@ func NewProxySanitizedCmd(raw string) (SanitizedCmd, error) {
 	return cmd, err
 }
 func NewLocalSanitizedCmd(raw string) (SanitizedCmd, error) {
-	cmd, err := NewSanitizedCmd(raw)
-	return cmd, pickIf[error](err == nil, nil, domi18n.WrapSentinel(ErrInvalidOption, err))
+	t, err := optparse.ValidateLocalSanitizedCmd(raw, ErrInvalidOption, ErrInvalidPercentInput)
+	return pickIf(err == nil, SanitizedCmd{textToken{t, true}}, SanitizedCmd{}), err
 }
 func (c SanitizedCmd) isValidProxyCmd() bool {
 	return c.valid && optparse.HasValidTemplateTokens(c.raw, optparse.AllowedProxyCmdPercentTokens, false)

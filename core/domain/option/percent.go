@@ -1,19 +1,9 @@
 package option
 
-import "github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
-
-// TokenContext 为 OpenSSH % token 纯字符串展开提供全部显式输入（零 os.Hostname / os/user 隐式访问）。
-type TokenContext struct {
-	LocalHost    string // 本机完整主机名（%l，%L 取首个 '.' 之前前缀）
-	TargetHost   string // 规范化远端目标主机名或 IP（%h）
-	Port         uint16 // 目标 SSH 端口（%p，位于 [1, 65535]）
-	RemoteUser   string // 远端用户名（%r，空时回退至 LocalUser）
-	OriginalHost string // 原始主机或别名（%n，空时回退至 TargetHost）
-	LocalUser    string // 本机用户名（%u）
-	LocalUID     string // 本机数值 UID（%i）
-	HomeDir      string // 本机用户主目录（%d）
-	JumpHost     string // 活跃 ProxyJump 末跳无方括号规范主机名（%j，无跳板时为空串）
-}
+import (
+	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
+	"github.com/wentf9/xops-cli/core/domain/option/optval"
+)
 
 // ComputePercentC 与 ComputeConnectionHash 计算 OpenSSH ssh_config(5) 协议级 %C 40 位小写十六进制 SHA-1 哈希（SHA1(%l%h%p%r%j)）；
 // localHost、targetHost、user 必须非空且 port 位于 [1, 65535]，jumpHost 无跳板时可为空串。
@@ -35,4 +25,19 @@ func ExpandTokens(template string, ctx TokenContext) (string, error) {
 // ExpandPathTokens 对路径模板执行路径安全的单遍 % token 展开。
 func ExpandPathTokens(template string, ctx TokenContext) (string, error) {
 	return optparse.ExpandTokens(template, optparse.TokenInput(ctx), true, ErrInvalidPercentInput)
+}
+
+// ParseProxyCommandTemplate、ParseLocalCommandTemplate、ExpandProxyCommand 与 ExpandLocalCommand
+// 为 ProxyCommand 与 LocalCommand 提供共享 E3/C2 两阶段零 Shell 解析与单词元单遍展开入口。
+func ParseProxyCommandTemplate(c SanitizedCmd) (CommandTemplate, error) {
+	return optval.ParseProxyCommandTemplateRaw(c.String())
+}
+func ParseLocalCommandTemplate(c SanitizedCmd) (CommandTemplate, error) {
+	return optval.ParseLocalCommandTemplateRaw(c.String())
+}
+func ExpandProxyCommand(c SanitizedCmd, ctx TokenContext, env func(string) (string, bool)) ([]string, error) {
+	return optval.ExpandProxyCommandRaw(c.String(), ctx, env)
+}
+func ExpandLocalCommand(c SanitizedCmd, ctx TokenContext, env func(string) (string, bool)) ([]string, error) {
+	return optval.ExpandLocalCommandRaw(c.String(), ctx, env)
 }

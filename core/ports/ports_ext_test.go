@@ -74,8 +74,24 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 		pmeth  ports.PrivilegeMethod
 		preq   ports.PrivilegeRequest
 		sprob  ports.ShellProbeResult
+		drec   ports.DiagnosticRecord
+		mci    ports.MuxConnInfo
+		afwd   ports.ActiveForwardSnapshot
+		ach    ports.ActiveChannelSnapshot
 		ent    ports.Entropy
 		apwe   *ports.AuditPostWriteError
+	)
+	// 编译期锚定 ADR-019 全部具名可选扩展接口，杜绝未来误改方法签名。
+	var (
+		_ ports.CanonicalResolverPort
+		_ ports.DiagnosticSink
+		_ ports.SuspendableTerminalHandle
+		_ ports.NativeTTYFDProvider
+		_ ports.CanonicalOpenSSHConfigSource
+		_ ports.SecretPromptCapable
+		_ ports.SubsystemRemoteSession
+		_ ports.MuxInspectPort
+		_ ports.ActiveChannelSnapshotProvider
 	)
 	var (
 		_ io.Reader                = ent
@@ -176,6 +192,14 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 		_ jsonv2.UnmarshalerFrom   = &preq
 		_ jsonv2.MarshalerTo       = sprob
 		_ jsonv2.UnmarshalerFrom   = &sprob
+		_ jsonv2.MarshalerTo       = drec
+		_ jsonv2.UnmarshalerFrom   = &drec
+		_ jsonv2.MarshalerTo       = mci
+		_ jsonv2.UnmarshalerFrom   = &mci
+		_ jsonv2.MarshalerTo       = afwd
+		_ jsonv2.UnmarshalerFrom   = &afwd
+		_ jsonv2.MarshalerTo       = ach
+		_ jsonv2.UnmarshalerFrom   = &ach
 	)
 }
 
@@ -247,6 +271,10 @@ func TestZeroValuesFailClosed(t *testing.T) {
 		pmeth  ports.PrivilegeMethod
 		preq   ports.PrivilegeRequest
 		sprob  ports.ShellProbeResult
+		drec   ports.DiagnosticRecord
+		mci    ports.MuxConnInfo
+		afwd   ports.ActiveForwardSnapshot
+		ach    ports.ActiveChannelSnapshot
 	)
 	assertZeroEqFalse(t, "Revision", rev)
 	assertZeroInvalid(t, "InventorySnapshot", snap)
@@ -297,11 +325,18 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	assertZeroInvalid(t, "PrivilegeMethod", pmeth)
 	assertZeroEqFalse(t, "PrivilegeRequest", preq)
 	assertZeroEqFalse(t, "ShellProbeResult", sprob)
+	assertZeroEqFalse(t, "DiagnosticRecord", drec)
+	assertZeroEqFalse(t, "MuxConnInfo", mci)
+	assertZeroEqFalse(t, "ActiveForwardSnapshot", afwd)
+	assertZeroEqFalse(t, "ActiveChannelSnapshot", ach)
 	if dur.Applied() || dur.Durable() || htc.IsTrusted() || mresp.Alive() ||
 		ranc.Matches(ranc) || pres.Succeeded() || creq.Risk() != security.RiskUnknown ||
 		aresp.Approved() || aresp.Verdict() != security.VerdictDeny ||
 		vstat.IsUnlocked() || sshfp.Authenticated() || preq.NonInteractive() || !preq.PromptPattern().IsNone() ||
-		sprob.LaunchProfile().IsValid() || !jgs.Corrupt() || jgs.Err() == nil || jgs.Generation() != 0 {
+		sprob.LaunchProfile().IsValid() || !jgs.Corrupt() || jgs.Err() == nil || jgs.Generation() != 0 ||
+		sreq.AllowAskpass() || creq.AllowAskpass() || fspec.IsReverseDynamic() ||
+		afwd.IsReverseDynamic() || ach.ActiveForwardConns() != 0 || ach.Forwards() != nil ||
+		drec.Level() != 0 || mci.MasterPID() != 0 {
 		t.Fatal("零值安全谓词必须严格失败关闭")
 	}
 }

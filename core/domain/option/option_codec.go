@@ -79,12 +79,6 @@ func (p AlgoPolicy) MarshalJSONTo(e *jsontext.Encoder) error {
 func (p *AlgoPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unJSON(p, d, UnsetAlgoPolicy, decAlgoWire)
 }
-func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, f.IsUnset(), true, ErrInvalidEnvFilter, optparse.EnvFilterWire{Clear: f.clear, Added: f.added})
-}
-func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unJSON(f, d, UnsetEnvFilter, decEnvFilterWire)
-}
 func decAlgoWire(w optparse.AlgoPolicyWire) (AlgoPolicy, error) {
 	opCode, err := optparse.DecodeAlgoOpCode(w.Op, len(w.Tokens), ErrInvalidAlgoPolicy)
 	if err != nil || opCode == optparse.AlgoOpUnset {
@@ -92,10 +86,6 @@ func decAlgoWire(w optparse.AlgoPolicyWire) (AlgoPolicy, error) {
 	}
 	tokens, err := optparse.ValidateAlgoSlice(w.Tokens, opCode == optparse.AlgoOpRemove, ErrInvalidAlgoPolicy)
 	return AlgoPolicy{op: AlgoOp(opCode), tokens: tokens}, err
-}
-func decEnvFilterWire(w optparse.EnvFilterWire) (EnvFilter, error) {
-	clearSet, added, err := optparse.DecodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
-	return pickIf(err == nil, EnvFilter{clearSet, added}, UnsetEnvFilter()), err
 }
 
 // MarshalProxyRouteTo 与 UnmarshalProxyRouteFrom 为封闭接口 ProxyRoute 提供多态 json/v2 确定性编解码（失败严格返回 (nil, err)）。
@@ -183,6 +173,23 @@ func decodeProxyJumpWire(w proxyRouteJSON) (ProxyRoute, error) {
 	return jc, nil
 }
 
+type localCmdField struct {
+	cmd algebraic.FirstWins[SanitizedCmd]
+}
+
+func (f localCmdField) IsZero() bool { return f.cmd.IsUnset() }
+func (f localCmdField) MarshalJSONTo(e *jsontext.Encoder) error {
+	c, ok := f.cmd.Get()
+	return mNull(e, !ok, c.IsValid(), ErrInvalidOption, c.String())
+}
+func (f *localCmdField) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unJSON(f, d, func() localCmdField { return localCmdField{} }, decLocalCmdWire)
+}
+func decLocalCmdWire(raw string) (localCmdField, error) {
+	c, err := NewLocalSanitizedCmd(raw)
+	return pickIf(err == nil, localCmdField{algebraic.NewFirstWins(c)}, localCmdField{}), err
+}
+
 type optionLayerJSON struct {
 	HostName                     algebraic.FirstWins[HostNameSpec]              `json:"hostname,omitzero"`
 	Port                         algebraic.FirstWins[uint16]                    `json:"port,omitzero"`
@@ -212,7 +219,12 @@ type optionLayerJSON struct {
 	GlobalKnownHostsFiles        KnownHostsList                                 `json:"global_known_hosts_files,omitzero"`
 	HashKnownHosts               algebraic.FirstWins[bool]                      `json:"hash_known_hosts,omitzero"`
 	VerifyHostKeyDNS             algebraic.FirstWins[VerifyHostKeyDNSMode]      `json:"verify_host_key_dns,omitzero"`
-	ForwardAgent                 algebraic.FirstWins[bool]                      `json:"forward_agent,omitzero"`
+	CanonicalizeHostname         algebraic.FirstWins[CanonicalizeMode]          `json:"canonicalize_hostname,omitzero"`
+	CanonicalDomains             CanonicalDomains                               `json:"canonical_domains,omitzero"`
+	CanonicalizeMaxDots          algebraic.FirstWins[int]                       `json:"canonicalize_max_dots,omitzero"`
+	CanonicalizeFallbackLocal    algebraic.FirstWins[bool]                      `json:"canonicalize_fallback_local,omitzero"`
+	CanonicalizePermittedCNAMEs  CanonicalizePermittedCNAMEs                    `json:"canonicalize_permitted_cnames,omitzero"`
+	ForwardAgent                 algebraic.FirstWins[ForwardAgentSpec]          `json:"forward_agent,omitzero"`
 	LocalForwards                ForwardList                                    `json:"local_forwards,omitzero"`
 	RemoteForwards               ForwardList                                    `json:"remote_forwards,omitzero"`
 	DynamicForwards              DynamicForwardList                             `json:"dynamic_forwards,omitzero"`
@@ -232,7 +244,7 @@ type optionLayerJSON struct {
 	StdinNull                    algebraic.FirstWins[bool]                      `json:"stdin_null,omitzero"`
 	ForkAfterAuthentication      algebraic.FirstWins[bool]                      `json:"fork_after_authentication,omitzero"`
 	PermitLocalCommand           algebraic.FirstWins[bool]                      `json:"permit_local_command,omitzero"`
-	LocalCommand                 algebraic.FirstWins[SanitizedCmd]              `json:"local_command,omitzero"`
+	LocalCommand                 localCmdField                                  `json:"local_command,omitzero"`
 }
 
 // MarshalJSONTo 与 UnmarshalJSONFrom 实现 OptionLayer 与 EffectivePolicy 的 encoding/json/v2 确定性编解码。
@@ -243,9 +255,11 @@ func (l OptionLayer) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return jsonv2.MarshalEncode(enc, optionLayerJSON{
 		l.host, l.port, l.user, proxyRouteField{l.proxy}, l.ctrl, l.af, l.ct, l.sai, l.sacm, l.ka,
 		l.ciph, l.macs, l.kex, l.hka, l.ids, l.certs, l.ag, l.pk, l.pw, l.ki, l.idOnly, l.pref, l.batch,
-		l.shk, l.ukh, l.gkh, l.hkh, l.dns, l.sf.fa, l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
+		l.shk, l.ukh, l.gkh, l.hkh, l.dns,
+		l.canon.mode, l.canon.domains, l.canon.maxDots, l.canon.fbLocal, l.canon.cnames,
+		l.sf.fa, l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
 		l.sf.slbu, l.sf.slbm, l.sf.tun, l.sf.tdev, l.sf.tty, l.sf.send, l.sf.set, l.sf.rcmd, l.sf.esc,
-		l.sf.st, l.sf.sn, l.sf.faa, l.sf.plc, l.sf.lcmd,
+		l.sf.st, l.sf.sn, l.sf.faa, l.sf.plc, localCmdField{l.sf.lcmd},
 	})
 }
 func (l *OptionLayer) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
@@ -256,11 +270,12 @@ func (l *OptionLayer) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			w.IdentityFiles, w.CertificateFiles, w.IdentityAgent, w.PubkeyAuthentication, w.PasswordAuthentication, w.KbdInteractiveAuthentication,
 			w.IdentitiesOnly, w.PreferredAuthentications, w.BatchMode, w.StrictHostKeyChecking, w.UserKnownHostsFiles, w.GlobalKnownHostsFiles,
 			w.HashKnownHosts, w.VerifyHostKeyDNS,
+			canonicalizeLayer{w.CanonicalizeHostname, w.CanonicalDomains, w.CanonicalizeMaxDots, w.CanonicalizeFallbackLocal, w.CanonicalizePermittedCNAMEs},
 			sessionFwdLayer{
 				w.ForwardAgent, w.LocalForwards, w.RemoteForwards, w.DynamicForwards, w.GatewayPorts,
 				w.ExitOnForwardFailure, w.ClearAllForwardings, w.StreamLocalBindUnlink, w.StreamLocalBindMask,
 				w.Tunnel, w.TunnelDevice, w.RequestTTY, w.SendEnv, w.SetEnv, w.RemoteCommand, w.EscapeChar,
-				w.SessionType, w.StdinNull, w.ForkAfterAuthentication, w.PermitLocalCommand, w.LocalCommand,
+				w.SessionType, w.StdinNull, w.ForkAfterAuthentication, w.PermitLocalCommand, w.LocalCommand.cmd,
 			},
 		}
 		return out, out.Validate()
@@ -295,6 +310,6 @@ func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
-	opts := applyEffectiveGates(w.Options.clone())
+	opts := applyEffectiveGates(w.Origin, w.Options.clone())
 	return EffectivePolicy{w.Origin, w.Endpoint, w.OriginalHost, opts, sets[0], sets[1], sets[2], sets[3], true}, nil
 }

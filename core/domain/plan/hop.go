@@ -18,35 +18,40 @@ const hopSpecDomainTag = "xops.plan.hop_spec.v1"
 
 // HopSpecInput 是构造不可变 HopSpec 的显式入参规格（仅携带零明文 inventory.AuthMethod，内部派生 AuthKind 与 AuthDigest 防止漂移）。
 type HopSpecInput struct {
-	HopIndex     uint32
-	NodeID       string
-	Origin       option.OriginKind
-	Endpoint     netaddr.Endpoint
-	OriginalHost option.OriginalHostSpec
-	Username     option.Username
-	Auth         inventory.AuthMethod
-	Transport    TransportPolicySpec
+	HopIndex         uint32
+	NodeID           string
+	Origin           option.OriginKind
+	Endpoint         netaddr.Endpoint
+	OriginalHost     option.OriginalHostSpec
+	CanonicalHost    algebraic.Option[netaddr.CanonicalHost] // 可选：E1 两轮 DNS 规范化冻结的规范 FQDN
+	ResolvedEndpoint algebraic.Option[netaddr.Endpoint]      // 可选：E1 冻结的解析拨号终点（防两步审批 DNS 漂移）
+	Username         option.Username
+	Auth             inventory.AuthMethod
+	Transport        TransportPolicySpec
 }
 
 // HopSpec 表示多跳 SSH 连接计划中单跳的不可变规范规格（零明文、零反射）；
 // 直接内嵌不可变 inventory.AuthMethod 并在构造期派生 authKind 与 authDigest 以杜绝三者漂移，
+// 同时支持冻结 E1 两轮 DNS 规范化 FQDN 与解析终点并参与 Merkle 摘要；
 // 经 //xops:canonicalhash 由 xopsvet/digestcover 校验 WriteCanonical 100% 全字段覆盖。
 //
 //xops:opaque
 //xops:failclosed
 //xops:canonicalhash
 type HopSpec struct {
-	hopIndex     uint32
-	nodeID       string
-	origin       option.OriginKind
-	endpoint     netaddr.Endpoint
-	originalHost option.OriginalHostSpec
-	username     option.Username
-	auth         inventory.AuthMethod
-	authKind     inventory.AuthMethodKind
-	authDigest   security.Digest
-	transport    TransportPolicySpec
-	valid        bool
+	hopIndex         uint32
+	nodeID           string
+	origin           option.OriginKind
+	endpoint         netaddr.Endpoint
+	originalHost     option.OriginalHostSpec
+	canonicalHost    algebraic.Option[netaddr.CanonicalHost]
+	resolvedEndpoint algebraic.Option[netaddr.Endpoint]
+	username         option.Username
+	auth             inventory.AuthMethod
+	authKind         inventory.AuthMethodKind
+	authDigest       security.Digest
+	transport        TransportPolicySpec
+	valid            bool
 }
 
 // AuthMethodDigest 计算 inventory.AuthMethod 的零明文确定性 SHA-256 摘要，供 HopSpec 绑定认证身份。
@@ -72,9 +77,25 @@ func NewHopSpec(in HopSpecInput) (HopSpec, error) {
 	}
 	return HopSpec{
 		hopIndex: in.HopIndex, nodeID: in.NodeID, origin: in.Origin,
-		endpoint: in.Endpoint, originalHost: in.OriginalHost, username: in.Username,
-		auth: in.Auth, authKind: in.Auth.Kind(), authDigest: digest, transport: in.Transport, valid: true,
+		endpoint: in.Endpoint, originalHost: in.OriginalHost,
+		canonicalHost: in.CanonicalHost, resolvedEndpoint: in.ResolvedEndpoint,
+		username: in.Username, auth: in.Auth, authKind: in.Auth.Kind(), authDigest: digest,
+		transport: in.Transport, valid: true,
 	}, nil
+}
+
+// WithFrozenCanonical 返回冻结 E1 规范化 FQDN 与可选解析拨号终点后的新不可变 HopSpec（零值或违反跨字段安全不变量一律失败关闭）。
+func (h HopSpec) WithFrozenCanonical(canonicalHost algebraic.Option[netaddr.CanonicalHost], resolvedEndpoint algebraic.Option[netaddr.Endpoint]) (HopSpec, error) {
+	if !h.IsValid() {
+		return HopSpec{}, ErrInvalidHopSpec
+	}
+	if err := validateFrozenCanonical(h.origin, h.endpoint, canonicalHost, resolvedEndpoint); err != nil {
+		return HopSpec{}, err
+	}
+	out := h
+	out.canonicalHost = canonicalHost
+	out.resolvedEndpoint = resolvedEndpoint
+	return out, nil
 }
 
 // NewHopSpecFromAuth 直接结合已求解 EffectivePolicy 与封闭 AuthMethod 构造不可变 HopSpec。
@@ -126,12 +147,60 @@ func validateHopSpecInput(in HopSpecInput) error {
 	case !in.Transport.IsValid():
 		return domi18n.WrapSentinel(ErrInvalidHopSpec, ErrInvalidTransportPolicy)
 	}
+	return validateFrozenCanonical(in.Origin, in.Endpoint, in.CanonicalHost, in.ResolvedEndpoint)
+}
+
+// validateFrozenCanonical 强制 E1 冻结规范化跨字段安全不变量：
+//  1. OriginManaged 严格禁止冻结 CanonicalHost 或 ResolvedEndpoint（托管资产不得偏离登记 Endpoint）；
+//  2. CanonicalHost 非空时必须为合法 DNS FQDN（禁止 IP 字面量）；
+//  3. ResolvedEndpoint 非空时必须成对存在 CanonicalHost、其主机必须为解析后 IP 且端口严格等于 Endpoint.Port()。
+func validateFrozenCanonical(
+	origin option.OriginKind,
+	endpoint netaddr.Endpoint,
+	canonicalHost algebraic.Option[netaddr.CanonicalHost],
+	resolvedEndpoint algebraic.Option[netaddr.Endpoint],
+) error {
+	ch, hasCH := canonicalHost.Get()
+	re, hasRE := resolvedEndpoint.Get()
+	if !hasCH && !hasRE {
+		return nil
+	}
+	if origin == option.OriginManaged {
+		return domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "canonical_host"))
+	}
+	if hasCH && (!ch.IsValid() || !ch.IsDNS()) {
+		return domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "canonical_host"))
+	}
+	if hasRE && (!hasCH || !re.IsValid() || !re.Host().IsIP() || re.Port() != endpoint.Port()) {
+		return domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "resolved_endpoint"))
+	}
 	return nil
+}
+
+func isValidFrozenCanonical(
+	origin option.OriginKind,
+	endpoint netaddr.Endpoint,
+	canonicalHost algebraic.Option[netaddr.CanonicalHost],
+	resolvedEndpoint algebraic.Option[netaddr.Endpoint],
+) bool {
+	ch, hasCH := canonicalHost.Get()
+	re, hasRE := resolvedEndpoint.Get()
+	if !hasCH && !hasRE {
+		return true
+	}
+	if origin == option.OriginManaged {
+		return false
+	}
+	if hasCH && (!ch.IsValid() || !ch.IsDNS()) {
+		return false
+	}
+	return !hasRE || (hasCH && re.IsValid() && re.Host().IsIP() && re.Port() == endpoint.Port())
 }
 
 func (h HopSpec) IsValid() bool {
 	return h.valid && h.nodeID != "" && h.origin.IsValid() && h.endpoint.IsValid() &&
-		h.originalHost.IsValid() && h.username.IsValid() && h.auth != nil && h.auth.IsValid() &&
+		h.originalHost.IsValid() && isValidFrozenCanonical(h.origin, h.endpoint, h.canonicalHost, h.resolvedEndpoint) &&
+		h.username.IsValid() && h.auth != nil && h.auth.IsValid() &&
 		h.authKind.IsValid() && h.auth.Kind() == h.authKind && h.authDigest.IsValid() && h.transport.IsValid()
 }
 func (h HopSpec) IsZero() bool                          { return !h.IsValid() }
@@ -140,16 +209,39 @@ func (h HopSpec) NodeID() string                        { return h.nodeID }
 func (h HopSpec) Origin() option.OriginKind             { return h.origin }
 func (h HopSpec) Endpoint() netaddr.Endpoint            { return h.endpoint }
 func (h HopSpec) OriginalHost() option.OriginalHostSpec { return h.originalHost }
-func (h HopSpec) Username() option.Username             { return h.username }
-func (h HopSpec) Auth() inventory.AuthMethod            { return pickIf(h.IsValid(), h.auth, nil) }
-func (h HopSpec) AuthKind() inventory.AuthMethodKind    { return h.authKind }
-func (h HopSpec) AuthDigest() security.Digest           { return h.authDigest }
-func (h HopSpec) Transport() TransportPolicySpec        { return h.transport }
+func (h HopSpec) CanonicalHost() algebraic.Option[netaddr.CanonicalHost] {
+	return pickIf(h.IsValid(), h.canonicalHost, algebraic.None[netaddr.CanonicalHost]())
+}
+func (h HopSpec) ResolvedEndpoint() algebraic.Option[netaddr.Endpoint] {
+	return pickIf(h.IsValid(), h.resolvedEndpoint, algebraic.None[netaddr.Endpoint]())
+}
+
+// EffectiveDialEndpoint 返回本跳实际拨号终点（存在冻结解析终点时优先使用以防两步审批 DNS 漂移，否则回退 Endpoint）。
+func (h HopSpec) EffectiveDialEndpoint() netaddr.Endpoint {
+	if !h.IsValid() {
+		var zero netaddr.Endpoint
+		return zero
+	}
+	if re, ok := h.resolvedEndpoint.Get(); ok {
+		return re
+	}
+	return h.endpoint
+}
+func (h HopSpec) Username() option.Username          { return h.username }
+func (h HopSpec) Auth() inventory.AuthMethod         { return pickIf(h.IsValid(), h.auth, nil) }
+func (h HopSpec) AuthKind() inventory.AuthMethodKind { return h.authKind }
+func (h HopSpec) AuthDigest() security.Digest        { return h.authDigest }
+func (h HopSpec) Transport() TransportPolicySpec     { return h.transport }
 
 // Equal 严格比对两跳规格是否均有效且全部字段完全一致。
 func (h HopSpec) Equal(o HopSpec) bool {
+	chA, okCA := h.canonicalHost.Get()
+	chB, okCB := o.canonicalHost.Get()
+	reA, okRA := h.resolvedEndpoint.Get()
+	reB, okRB := o.resolvedEndpoint.Get()
 	return h.IsValid() && o.IsValid() && h.hopIndex == o.hopIndex && h.nodeID == o.nodeID &&
 		h.origin == o.origin && h.endpoint.Equal(o.endpoint) && h.originalHost.Equal(o.originalHost) &&
+		okCA == okCB && (!okCA || chA.Equal(chB)) && okRA == okRB && (!okRA || reA.Equal(reB)) &&
 		h.username.Equal(o.username) && inventory.EqualAuthMethod(h.auth, o.auth) &&
 		h.authKind == o.authKind && h.authDigest.Equal(o.authDigest) && h.transport.Equal(o.transport)
 }
@@ -169,6 +261,8 @@ func (h HopSpec) WriteCanonical(w io.Writer) error {
 	enc.writeUint8(uint8(h.origin))
 	enc.writeString(h.endpoint.String())
 	enc.writeString(h.originalHost.String())
+	writeOptCanonicalHost(enc, h.canonicalHost)
+	writeOptEndpoint(enc, h.resolvedEndpoint)
 	enc.writeString(h.username.String())
 	if enc.err == nil {
 		enc.fail(inventory.WriteAuthMethodCanonical(w, h.auth))
@@ -183,6 +277,24 @@ func (h HopSpec) WriteCanonical(w io.Writer) error {
 		enc.fail(h.transport.WriteCanonical(w))
 	}
 	return enc.err
+}
+
+func writeOptCanonicalHost(enc *canonicalEncoder, opt algebraic.Option[netaddr.CanonicalHost]) {
+	if h, ok := opt.Get(); ok {
+		enc.writeUint8(1)
+		enc.writeString(h.String())
+	} else {
+		enc.writeUint8(0)
+	}
+}
+
+func writeOptEndpoint(enc *canonicalEncoder, opt algebraic.Option[netaddr.Endpoint]) {
+	if ep, ok := opt.Get(); ok {
+		enc.writeUint8(1)
+		enc.writeString(ep.String())
+	} else {
+		enc.writeUint8(0)
+	}
 }
 
 type authMethodWire struct{ auth inventory.AuthMethod }
@@ -201,16 +313,18 @@ func (a *authMethodWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 }
 
 type hopSpecWire struct {
-	HopIndex     algebraic.Option[uint32]                   `json:"hop_index"`
-	NodeID       algebraic.Option[string]                   `json:"node_id"`
-	Origin       algebraic.Option[option.OriginKind]        `json:"origin"`
-	Endpoint     algebraic.Option[netaddr.Endpoint]         `json:"endpoint"`
-	OriginalHost algebraic.Option[option.OriginalHostSpec]  `json:"original_host"`
-	Username     algebraic.Option[option.Username]          `json:"username"`
-	Auth         algebraic.Option[authMethodWire]           `json:"auth"`
-	AuthKind     algebraic.Option[inventory.AuthMethodKind] `json:"auth_kind"`
-	AuthDigest   algebraic.Option[security.Digest]          `json:"auth_digest"`
-	Transport    algebraic.Option[TransportPolicySpec]      `json:"transport"`
+	HopIndex         algebraic.Option[uint32]                   `json:"hop_index"`
+	NodeID           algebraic.Option[string]                   `json:"node_id"`
+	Origin           algebraic.Option[option.OriginKind]        `json:"origin"`
+	Endpoint         algebraic.Option[netaddr.Endpoint]         `json:"endpoint"`
+	OriginalHost     algebraic.Option[option.OriginalHostSpec]  `json:"original_host"`
+	CanonicalHost    algebraic.Option[netaddr.CanonicalHost]    `json:"canonical_host,omitzero"`
+	ResolvedEndpoint algebraic.Option[netaddr.Endpoint]         `json:"resolved_endpoint,omitzero"`
+	Username         algebraic.Option[option.Username]          `json:"username"`
+	Auth             algebraic.Option[authMethodWire]           `json:"auth"`
+	AuthKind         algebraic.Option[inventory.AuthMethodKind] `json:"auth_kind"`
+	AuthDigest       algebraic.Option[security.Digest]          `json:"auth_digest"`
+	Transport        algebraic.Option[TransportPolicySpec]      `json:"transport"`
 }
 
 // MarshalJSONTo 实现 HopSpec 的 json/v2 确定性编码。
@@ -221,7 +335,9 @@ func (h HopSpec) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return jsonv2.MarshalEncode(enc, hopSpecWire{
 		HopIndex: algebraic.Some(h.hopIndex), NodeID: algebraic.Some(h.nodeID),
 		Origin: algebraic.Some(h.origin), Endpoint: algebraic.Some(h.endpoint),
-		OriginalHost: algebraic.Some(h.originalHost), Username: algebraic.Some(h.username),
+		OriginalHost:  algebraic.Some(h.originalHost),
+		CanonicalHost: h.canonicalHost, ResolvedEndpoint: h.resolvedEndpoint,
+		Username: algebraic.Some(h.username),
 		Auth:     algebraic.Some(authMethodWire{h.auth}),
 		AuthKind: algebraic.Some(h.authKind), AuthDigest: algebraic.Some(h.authDigest),
 		Transport: algebraic.Some(h.transport),
@@ -244,7 +360,11 @@ func (h *HopSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		if !okIdx || !okN || !okO || !okE || !okH || !okU || !okA || !okAK || !okAD || !okT {
 			return HopSpec{}, domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonJSONMissingField, domi18n.Str("field", "hop_spec"))
 		}
-		rebuilt, err := NewHopSpec(HopSpecInput{idx, nid, ori, ep, origHost, user, aw.auth, tp})
+		rebuilt, err := NewHopSpec(HopSpecInput{
+			HopIndex: idx, NodeID: nid, Origin: ori, Endpoint: ep, OriginalHost: origHost,
+			CanonicalHost: w.CanonicalHost, ResolvedEndpoint: w.ResolvedEndpoint,
+			Username: user, Auth: aw.auth, Transport: tp,
+		})
 		if err != nil {
 			return HopSpec{}, err
 		}

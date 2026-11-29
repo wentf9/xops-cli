@@ -4,10 +4,12 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -46,8 +48,8 @@ type ForwardDirection uint8
 const (
 	ForwardDirectionInvalid ForwardDirection = ForwardDirection(pc.ForwardDirInvalidCode) // 无效转发方向（零值失败关闭）
 	ForwardLocal            ForwardDirection = ForwardDirection(pc.ForwardDirLocalCode)   // 本地监听 -> 远端目标转发（-L，支持 TCP 与 StreamLocal 双向/混合）
-	ForwardRemote           ForwardDirection = ForwardDirection(pc.ForwardDirRemoteCode)  // 远端监听 -> 本地目标转发（-R，支持 TCP 与 StreamLocal 双向/混合）
-	ForwardDynamic          ForwardDirection = ForwardDirection(pc.ForwardDirDynamicCode) // 本地动态 SOCKS5 转发（-D）
+	ForwardRemote           ForwardDirection = ForwardDirection(pc.ForwardDirRemoteCode)  // 远端监听 -> 本地目标转发或反向动态 SOCKS5（-R，支持 TCP/StreamLocal 及无目标反向动态）
+	ForwardDynamic          ForwardDirection = ForwardDirection(pc.ForwardDirDynamicCode) // 本地动态 SOCKS5 转发（-D，支持 TCP 与 Unix 套接字）
 	ForwardTUN              ForwardDirection = ForwardDirection(pc.ForwardDirTUNCode)     // L2/L3 隧道设备转发（-w）
 )
 
@@ -75,14 +77,16 @@ type ForwardSpec struct {
 	valid                bool
 }
 
-// NewForwardSpec 构造默认 TCP 端点的非 TUN 转发规则（ForwardLocal/ForwardRemote 为 TCP->TCP，
-// ForwardDynamic 为 TCP 无目标）；涉及 StreamLocal（Unix 套接字）请使用 NewTypedForwardSpec，ForwardTUN 须经 NewForwardTUNSpec。
+// NewForwardSpec 构造默认 TCP 端点的非 TUN 转发规则（ForwardLocal 为 TCP->TCP，
+// ForwardRemote 在 targetAddr 非空时为 TCP->TCP、为空时为 -R 反向动态 SOCKS5，ForwardDynamic 为 TCP 无目标）；
+// 涉及 StreamLocal（含 -D Unix 套接字）请使用 NewTypedForwardSpec，ForwardTUN 须经 NewForwardTUNSpec。
 func NewForwardSpec(direction ForwardDirection, bindAddr, targetAddr string) (ForwardSpec, error) {
-	return NewTypedForwardSpec(direction, ForwardEndpointTCP, bindAddr, pc.PickIf(direction == ForwardDynamic, ForwardEndpointInvalid, ForwardEndpointTCP), targetAddr)
+	noTarget := direction == ForwardDynamic || (direction == ForwardRemote && strings.TrimSpace(targetAddr) == "")
+	return NewTypedForwardSpec(direction, ForwardEndpointTCP, bindAddr, pc.PickIf(noTarget, ForwardEndpointInvalid, ForwardEndpointTCP), targetAddr)
 }
 
 // NewTypedForwardSpec 校验非 TUN 转发方向、显式监听/目标端点类型与地址组合并构造不可变 ForwardSpec，
-// 完整支持 -L/-R 下的 TCP↔TCP、Unix↔Unix、TCP↔Unix 四类组合而零字符串嗅探。
+// 完整支持 -L/-R 的 TCP↔TCP、Unix↔Unix、TCP↔Unix 组合、-R 反向动态 SOCKS5（TCP 绑定 + 无目标）以及 -D TCP/Unix 套接字。
 func NewTypedForwardSpec(direction ForwardDirection, bindKind ForwardEndpointKind, bindAddr string, targetKind ForwardEndpointKind, targetAddr string) (ForwardSpec, error) {
 	bind, target, err := pc.ValidateTypedForwardFields(uint8(direction), uint8(bindKind), uint8(targetKind), direction.IsValid(), bindKind.IsValid(), targetKind.IsValid(), bindAddr, targetAddr, ErrInvalidArgument)
 	if err != nil {
@@ -110,16 +114,22 @@ func (f ForwardSpec) TargetKind() ForwardEndpointKind { return pc.OrZero(f.IsVal
 func (f ForwardSpec) BindAddr() string                { return f.bindAddr }
 func (f ForwardSpec) TargetAddr() string              { return f.targetAddr }
 func (f ForwardSpec) TUN() algebraic.Option[TUNSpec]  { return f.tun }
+
+// IsReverseDynamic 报告该转发规则是否为有效的 -R 反向动态 SOCKS5 转发（ForwardRemote 且无固定目标）。
+func (f ForwardSpec) IsReverseDynamic() bool {
+	return f.IsValid() && f.direction == ForwardRemote && f.targetKind == ForwardEndpointInvalid && f.targetAddr == ""
+}
 func (f ForwardSpec) Equal(o ForwardSpec) bool {
 	return f.IsValid() && o.IsValid() && f.direction == o.direction && f.bindKind == o.bindKind && f.targetKind == o.targetKind && f.bindAddr == o.bindAddr && f.targetAddr == o.targetAddr && pc.OptEqualFunc(f.tun, o.tun, TUNSpec.Equal)
 }
 
-// ExecStreams 聚合单次远端会话执行的运行期数据面流、可选 PTY 与经 SendEnv 过滤后的环境变量（非持久化 DTO）。
+// ExecStreams 聚合单次远端会话执行的运行期数据面流、可选 PTY、经 SendEnv 过滤后的环境变量与可选 Agent 转发规格（非持久化 DTO）。
 type ExecStreams struct {
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 	PTY            algebraic.Option[PTYRequest]
 	Env            map[string]string
+	ForwardAgent   algebraic.Option[inventory.AgentSpec]
 }
 
 // RemoteSession 表示单条 SSH 通道上建立的远端命令或交互式 Shell 会话（隔离 x/crypto/ssh.Session）。
@@ -136,6 +146,13 @@ type RemoteSession interface {
 	Signal(ctx context.Context, signal string) error
 	Wait(ctx context.Context) (execution.ExecutionOutcome, error)
 	Close() error
+}
+
+// SubsystemRemoteSession 是 RemoteSession 的具名可选扩展接口（ADR-019 C1），
+// 用于在同一 SSH 通道上按 RFC 4254 subsystem 请求启动指定远端 SSH 子系统（如 netconf / sftp）；
+// 流管道互斥与单次启动约束与 Start / StartShell 保持一致，严禁匿名接口断言（noimplicit）。
+type SubsystemRemoteSession interface {
+	StartSubsystem(ctx context.Context, subsystem string, streams ExecStreams) error
 }
 
 // SessionOpener 是打开隔离远端会话通道的最小能力窄接口；*pool.Lease 与 TransportConn 均天然满足。

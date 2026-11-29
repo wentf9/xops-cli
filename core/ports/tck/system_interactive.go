@@ -25,6 +25,9 @@ type TerminalFixture struct {
 	NewBlockingInputTerminal func(t *testing.T) ports.TerminalPort
 	// ExpectInteractive 指示待测终端是否处于交互式 TTY 状态。
 	ExpectInteractive bool
+	// ExerciseSuspend 显式置为 true 时才在 WithRawTerminal 内调用 SuspendableTerminalHandle.Suspend()；
+	// 零值默认为 false，防止在真实交互式 PTY 上触发 SIGTSTP 挂起 go test 进程。
+	ExerciseSuspend bool
 	// ExpectedRelayInput 指定终端预设输入（非空时验证 Relay 将其完整泵入 remoteIn）。
 	ExpectedRelayInput string
 	// ExpectResizeCount 指定预期在 Relay 中触发 onResize 的最少次数（0 表示不强制）。
@@ -35,6 +38,9 @@ type TerminalFixture struct {
 type InteractionFixture struct {
 	// NewInteraction 返回预设确定性回答的 InteractionPort 实例。
 	NewInteraction func(t *testing.T) ports.InteractionPort
+	// NewHeadlessAskpassInteraction 可选返回无真实控制 TTY 但支持 SSH_ASKPASS（CanInteract()==false 且 CanPromptSecret()==true）
+	// 的 InteractionPort 实例，用于验证 ADR-019 B3 AllowAskpass 隔离契约。
+	NewHeadlessAskpassInteraction func(t *testing.T) ports.InteractionPort
 	// ExpectedSecret 指定 PromptSecret 预期送入回调的测试机密串（默认 TestSecretTokenA）。
 	ExpectedSecret string
 	// ExpectedText 指定 PromptText 预期返回的非空文本（留空则仅断言返回非空或无错）。
@@ -49,8 +55,8 @@ func RunTerminalSuite(t *testing.T, fx TerminalFixture) {
 		defer VerifyNoLeaks(t)
 		term := fx.NewTerminal(t)
 		requireTrue(t, term.IsInteractive() == fx.ExpectInteractive, "IsInteractive 与夹具预期不符")
-		verdict, err := term.CanSuspendProcessGroup()
-		if err != nil {
+		verdict, suspendErr := term.CanSuspendProcessGroup()
+		if suspendErr != nil {
 			requireTrue(t, verdict == security.VerdictDeny, "INV-E1: 判定出错时必须失败关闭返回 VerdictDeny")
 		} else {
 			requireTrue(t, verdict.IsValid(), "CanSuspendProcessGroup 须返回有效 Verdict")
@@ -59,24 +65,34 @@ func RunTerminalSuite(t *testing.T, fx TerminalFixture) {
 		requireErrIs(t, term.WithRawTerminal(nilCtx, func(ports.TerminalHandle) error { return nil }), ports.ErrNilContext, "WithRawTerminal(nil ctx)")
 		requireErrIs(t, term.WithRawTerminal(context.Background(), nil), ports.ErrNilCallback, "WithRawTerminal(nil fn)")
 		if fx.ExpectInteractive {
-			sz, sErr := term.Size()
-			requireNoErr(t, sErr, "Terminal.Size")
-			requireTrue(t, sz.IsValid(), "交互终端 Size 必须有效")
-			err = term.WithRawTerminal(context.Background(), func(h ports.TerminalHandle) error {
-				requireTrue(t, h != nil, "TerminalHandle 不能为 nil")
-				hSize, hsErr := h.Size()
-				requireNoErr(t, hsErr, "TerminalHandle.Size")
-				requireTrue(t, hSize.IsValid(), "句柄 Size 必须有效")
-				_, wErr := h.Write([]byte("raw-ok"))
-				if wErr != nil {
-					return wErr
-				}
-				return verifyTerminalRelay(t, h, fx.ExpectedRelayInput, fx.ExpectResizeCount)
-			})
-			requireNoErr(t, err, "WithRawTerminal")
+			verifyInteractiveTerminalRawScope(t, fx, term, suspendErr == nil && verdict.Allowed())
 			verifyTerminalHalfCloseAndRemoteEOF(t, fx)
 		}
+		verifyTerminalOptionalExtensions(t, term)
 	})
+}
+
+func verifyInteractiveTerminalRawScope(t *testing.T, fx TerminalFixture, term ports.TerminalPort, suspendAllowed bool) {
+	t.Helper()
+	sz, sErr := term.Size()
+	requireNoErr(t, sErr, "Terminal.Size")
+	requireTrue(t, sz.IsValid(), "交互终端 Size 必须有效")
+	err := term.WithRawTerminal(context.Background(), func(h ports.TerminalHandle) error {
+		requireTrue(t, h != nil, "TerminalHandle 不能为 nil")
+		hSize, hsErr := h.Size()
+		requireNoErr(t, hsErr, "TerminalHandle.Size")
+		requireTrue(t, hSize.IsValid(), "句柄 Size 必须有效")
+		if _, wErr := h.Write([]byte("raw-ok")); wErr != nil {
+			return wErr
+		}
+		if fx.ExerciseSuspend && suspendAllowed {
+			if sh, ok := h.(ports.SuspendableTerminalHandle); ok {
+				requireNoErr(t, sh.Suspend(), "SuspendableTerminalHandle.Suspend")
+			}
+		}
+		return verifyTerminalRelay(t, h, fx.ExpectedRelayInput, fx.ExpectResizeCount)
+	})
+	requireNoErr(t, err, "WithRawTerminal")
 }
 
 type halfCloseSink struct {
@@ -225,6 +241,7 @@ func RunInteractionSuite(t *testing.T, fx InteractionFixture) {
 		requireTrue(t, matched, "PromptSecret 借出的 SecretBox 须与预期常量时间相等")
 	})
 	runInteractionStructuredSuite(t, fx, expectedSecret)
+	verifyInteractionAskpassContract(t, fx, expectedSecret)
 }
 
 // runInteractionStructuredSuite 验证携带结构化 TitleMessage/BodyMessage 的 Confirm、PromptText 与 PromptSecret 契约。

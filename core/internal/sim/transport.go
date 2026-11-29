@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simports"
 	"github.com/wentf9/xops-cli/core/ports"
 	"io"
 	"net"
@@ -113,7 +114,7 @@ func (d *SimDialer) newConn(dig plan.HopDigest, ep netaddr.Endpoint, parent *Sim
 	return c
 }
 
-// SimTransportConn 实现 ports.TransportConn，支持外部断连 Drop、保活与卡死关闭升级。
+// SimTransportConn 实现 ports.TransportConn 与具名可选接口 ports.ActiveChannelSnapshotProvider，支持外部断连 Drop、保活与卡死关闭升级。
 //
 //xops:opaque
 //xops:failclosed
@@ -128,6 +129,9 @@ type SimTransportConn struct {
 	closeOnce, unblockOnce sync.Once
 	closedCh, unblockClose chan struct{}
 	keepalives             atomic.Uint64
+	activeSessions         atomic.Int64
+	forwardsMu             sync.Mutex
+	activeForwards         []ports.ActiveForwardSnapshot
 }
 
 func (c *SimTransportConn) HopDigest() plan.HopDigest  { return c.digest }
@@ -192,10 +196,11 @@ func (c *SimTransportConn) OpenSession(ctx context.Context) (ports.RemoteSession
 	if err := c.checkAliveOp(ctx, "conn.session"); err != nil {
 		return nil, err
 	}
-	return memtree.NewRemoteSession(c.IsAlive, memtree.SessionFaultConfig{
+	c.activeSessions.Add(1)
+	return simports.NewRemoteSession(c.IsAlive, memtree.SessionFaultConfig{
 		Output: c.prof.SessionOutput, Outcome: c.prof.SessionOutcome,
 		StartErr: c.prof.SessionStartErr, WaitErr: c.prof.SessionWaitErr,
-	}), nil
+	}, func() { c.activeSessions.Add(-1) }), nil
 }
 func (c *SimTransportConn) DialTCP(ctx context.Context, target netaddr.HostPort) (net.Conn, error) {
 	if err := c.checkAliveOp(ctx, ""); err != nil || !target.IsValid() {
@@ -249,10 +254,10 @@ func (c *SimTransportConn) checkAliveOp(ctx context.Context, faultOp string) err
 	return nil
 }
 
-// SimRemoteSession 是 memtree.RemoteSession 的别名，实现 ports.RemoteSession 及管道互斥校验。
-type SimRemoteSession = memtree.RemoteSession
+// SimRemoteSession 是 simports.RemoteSession 的别名，实现 ports.RemoteSession 与 ports.SubsystemRemoteSession 及管道互斥校验。
+type SimRemoteSession = simports.RemoteSession
 
-// SimMuxSocket 实现 ports.MuxSocketPort 的零 OS 套接字纯内存仿真器（含 Serve、OpenProxy 与精确身份 DialMux）。
+// SimMuxSocket 实现 ports.MuxSocketPort 与具名可选接口 ports.MuxInspectPort 的零 OS 套接字纯内存仿真器。
 //
 //xops:opaque
 //xops:failclosed
@@ -260,11 +265,12 @@ type SimMuxSocket struct {
 	simBase
 	dialer *SimDialer
 	reg    *memtree.MuxRegistry
+	meta   map[string]*simMuxMeta
 }
 
 // NewSimMuxSocket 创建纯内存多路复用套接字仿真器（可选绑定 dialer 以纳入连接计数与虚拟时钟）。
 func NewSimMuxSocket(dialer *SimDialer) *SimMuxSocket {
-	return &SimMuxSocket{simBase: newSimBase(nil), dialer: dialer, reg: memtree.NewMuxRegistry()}
+	return &SimMuxSocket{simBase: newSimBase(nil), dialer: dialer, reg: memtree.NewMuxRegistry(), meta: make(map[string]*simMuxMeta)}
 }
 
 // RegisterMaster 注册指定路径的仿真 ControlMaster 进程 PID。
@@ -290,6 +296,13 @@ func (m *SimMuxSocket) Probe(ctx context.Context, sockPath pathalg.LocalSourcePa
 func (m *SimMuxSocket) Control(ctx context.Context, req ports.MuxControlRequest) (out ports.MuxControlResponse, err error) {
 	if err = m.check(ctx, "mux.control", req.IsValid()); err != nil {
 		return out, err
+	}
+	// 与真实 sshnet/mux.Control 保持一致：proxy 须走 OpenProxy，conninfo/channels 须走 MuxInspectPort；
+	// 其余非控制动作（及未来未登记动作）一律失败关闭返回 ErrInvalidArgument。
+	switch req.Action() {
+	case ports.MuxActionCheck, ports.MuxActionExit, ports.MuxActionStop, ports.MuxActionForward, ports.MuxActionCancel:
+	default:
+		return out, ports.ErrInvalidArgument
 	}
 	var pid uint32
 	var up ports.TransportConn

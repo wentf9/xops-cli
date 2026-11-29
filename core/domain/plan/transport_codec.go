@@ -30,6 +30,42 @@ func (p *proxyRouteWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	return nil
 }
 
+type localCmdWire struct {
+	cmd algebraic.Option[option.SanitizedCmd]
+}
+
+func (l localCmdWire) IsZero() bool { return l.cmd.IsNone() }
+func (l localCmdWire) MarshalJSONTo(enc *jsontext.Encoder) error {
+	c, ok := l.cmd.Get()
+	if !ok {
+		return enc.WriteToken(jsontext.Null)
+	}
+	if !c.IsValid() {
+		return ErrInvalidTransportPolicy
+	}
+	return jsonv2.MarshalEncode(enc, c.String())
+}
+func (l *localCmdWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if l == nil || dec == nil {
+		return ErrNilReceiver
+	}
+	l.cmd = algebraic.None[option.SanitizedCmd]()
+	if dec.PeekKind() == 'n' {
+		_, err := dec.ReadToken()
+		return err
+	}
+	var raw string
+	if err := jsonv2.UnmarshalDecode(dec, &raw); err != nil {
+		return err
+	}
+	c, err := option.NewLocalSanitizedCmd(raw)
+	if err != nil {
+		return domi18n.WrapSentinel(ErrInvalidTransportPolicy, err)
+	}
+	l.cmd = algebraic.Some(c)
+	return nil
+}
+
 type transportPolicyWire struct {
 	Ciphers                      []string                                           `json:"ciphers"`
 	MACs                         []string                                           `json:"macs"`
@@ -59,7 +95,7 @@ type transportPolicyWire struct {
 	ControlPolicy                option.ControlPolicy                               `json:"control_policy,omitzero"`
 	SendEnv                      option.EnvFilter                                   `json:"send_env,omitzero"`
 	PermitLocalCommand           bool                                               `json:"permit_local_command,omitzero"`
-	LocalCommand                 algebraic.Option[option.SanitizedCmd]              `json:"local_command,omitzero"`
+	LocalCommand                 localCmdWire                                       `json:"local_command,omitzero"`
 }
 
 // MarshalJSONTo 实现 TransportPolicySpec 的 json/v2 确定性编码。
@@ -93,7 +129,7 @@ func (t TransportPolicySpec) MarshalJSONTo(enc *jsontext.Encoder) error {
 		ControlPolicy:                t.controlPolicy,
 		SendEnv:                      t.sendEnv,
 		PermitLocalCommand:           t.permitLocalCommand,
-		LocalCommand:                 t.localCommand,
+		LocalCommand:                 localCmdWire{t.localCommand},
 	})
 }
 
@@ -110,7 +146,7 @@ func decodeTransportPolicyWire(w transportPolicyWire) (TransportPolicySpec, erro
 	if err := validateTransportWireConstraints(w, req.sal); err != nil {
 		return TransportPolicySpec{}, err
 	}
-	lc, err := validateLocalCommandWire(w.PermitLocalCommand, w.LocalCommand)
+	lc, err := validateLocalCommandWire(w.PermitLocalCommand, w.LocalCommand.cmd)
 	if err != nil {
 		return TransportPolicySpec{}, err
 	}

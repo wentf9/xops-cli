@@ -77,8 +77,10 @@ type AuthPrivateKey struct {
 //xops:opaque
 //xops:failclosed
 type AuthAgent struct {
-	spec  algebraic.Option[AgentSpec]
-	valid bool
+	spec                algebraic.Option[AgentSpec]
+	allowedFingerprints []KeyFingerprint
+	identitiesOnly      bool
+	valid               bool
 }
 
 //xops:opaque
@@ -122,10 +124,38 @@ func NewAuthPrivateKey(keyPaths algebraic.NonEmpty[KeyPathSpec], passphrase alge
 	return &AuthPrivateKey{keyPaths, passphrase, slices.Clone(certPaths), true}, nil
 }
 func NewAuthAgent(spec algebraic.Option[AgentSpec]) (*AuthAgent, error) {
+	return NewAuthAgentWithFilter(spec, nil, false)
+}
+
+// NewAuthAgentWithFilter 构造带可选公钥指纹过滤列表与 IdentitiesOnly 标志的不可变 AuthAgent（防御性拷贝并保序去重）。
+func NewAuthAgentWithFilter(spec algebraic.Option[AgentSpec], allowedFingerprints []KeyFingerprint, identitiesOnly bool) (*AuthAgent, error) {
 	if s, ok := spec.Get(); ok && !s.IsValid() {
 		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "agent_spec"))
 	}
-	return &AuthAgent{spec, true}, nil
+	dedup, err := dedupAgentFingerprints(allowedFingerprints)
+	if err != nil {
+		return nil, err
+	}
+	return &AuthAgent{spec: spec, allowedFingerprints: dedup, identitiesOnly: identitiesOnly, valid: true}, nil
+}
+
+func dedupAgentFingerprints(raw []KeyFingerprint) ([]KeyFingerprint, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]KeyFingerprint, 0, len(raw))
+	for _, fp := range raw {
+		if !fp.IsValid() {
+			return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "allowed_fingerprints"))
+		}
+		if !slices.ContainsFunc(out, fp.Equal) {
+			if len(out) >= invgraph.MaxAllowedAgentFingerprints {
+				return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonCountLimit, domi18n.Str("kind", "allowed_fingerprints"), domi18n.Int("count", len(out)+1), domi18n.Int("limit", invgraph.MaxAllowedAgentFingerprints))
+			}
+			out = append(out, fp)
+		}
+	}
+	return out, nil
 }
 func NewAuthKeyboardInteractive(rules algebraic.NonEmpty[ChallengeRule]) (*AuthKeyboardInteractive, error) {
 	if !rules.IsValid() {
@@ -199,11 +229,23 @@ func (a *AuthPrivateKey) Passphrase() algebraic.Option[KeyPassphraseBinding] {
 func (a *AuthPrivateKey) CertPaths() []CertPathSpec {
 	return getValid(a, func(v *AuthPrivateKey) []CertPathSpec { return slices.Clone(v.certPaths) })
 }
-func (a *AuthAgent) IsValid() bool        { return a != nil && a.valid }
+func (a *AuthAgent) IsValid() bool {
+	if a == nil || !a.valid || len(a.allowedFingerprints) > invgraph.MaxAllowedAgentFingerprints {
+		return false
+	}
+	if s, ok := a.spec.Get(); ok && !s.IsValid() {
+		return false
+	}
+	return !slices.ContainsFunc(a.allowedFingerprints, KeyFingerprint.IsZero)
+}
 func (a *AuthAgent) Kind() AuthMethodKind { return kindIf(a.IsValid(), AuthMethodKindAgent) }
 func (a *AuthAgent) Spec() algebraic.Option[AgentSpec] {
 	return getValid(a, func(v *AuthAgent) algebraic.Option[AgentSpec] { return v.spec })
 }
+func (a *AuthAgent) AllowedFingerprints() []KeyFingerprint {
+	return getValid(a, func(v *AuthAgent) []KeyFingerprint { return slices.Clone(v.allowedFingerprints) })
+}
+func (a *AuthAgent) IdentitiesOnly() bool        { return a.IsValid() && a.identitiesOnly }
 func (a *AuthKeyboardInteractive) IsValid() bool { return a != nil && a.valid && a.rules.IsValid() }
 func (a *AuthKeyboardInteractive) Kind() AuthMethodKind {
 	return kindIf(a.IsValid(), AuthMethodKindKeyboardInteractive)
@@ -233,7 +275,9 @@ func EqualAuthMethod(a, b AuthMethod) bool {
 			slices.EqualFunc(va.certPaths, vb.certPaths, CertPathSpec.Equal)
 	case *AuthAgent:
 		vb, ok := b.(*AuthAgent)
-		return ok && vb.IsValid() && algebraic.EqualOption(va.spec, vb.spec)
+		return ok && vb.IsValid() && algebraic.EqualOption(va.spec, vb.spec) &&
+			va.identitiesOnly == vb.identitiesOnly &&
+			slices.EqualFunc(va.allowedFingerprints, vb.allowedFingerprints, KeyFingerprint.Equal)
 	case *AuthKeyboardInteractive:
 		vb, ok := b.(*AuthKeyboardInteractive)
 		return ok && vb.IsValid() && slices.EqualFunc(va.rules.Slice(), vb.rules.Slice(), EqualChallengeRule)
@@ -278,6 +322,8 @@ func writeAuthMethodNode(enc *invgraph.CanonicalEncoder, m AuthMethod) error {
 		if ok {
 			enc.WriteString(sp.String())
 		}
+		enc.WriteUint8(pickIf[uint8](v.identitiesOnly, 1, 0))
+		invgraph.WriteStringers(enc, v.allowedFingerprints)
 	case *AuthKeyboardInteractive:
 		return writeCanonicalList(enc, v.rules.Slice(), writeChallengeRuleCanonical)
 	case *AuthComposite:

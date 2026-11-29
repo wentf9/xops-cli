@@ -33,14 +33,41 @@ func ParseOriginalHostRaw(raw string, baseErr error) (string, algebraic.Option[n
 	return h, none, nil
 }
 
-// ValidateSanitizedCmd 校验单行命令模板（ProxyCommand / LocalCommand）的字符集与占位符白名单。
+// ValidateSanitizedCmd 校验单行命令模板的字符集与 INV-D4 基础占位符白名单（不含 %T）。
 func ValidateSanitizedCmd(raw string, baseErr, percentErr error) (string, error) {
+	return ValidateSanitizedCmdWithTokens(raw, AllowedPathPercentTokens, baseErr, percentErr)
+}
+
+// ValidateSanitizedCmdWithTokens 按指定 % 占位符白名单校验单行命令模板（LocalCommand 专属请使用 ValidateLocalSanitizedCmd）。
+func ValidateSanitizedCmdWithTokens(raw, allowedPercent string, baseErr, percentErr error) (string, error) {
 	t := strings.TrimSpace(raw)
 	if HasForbiddenControlChar(raw) || t == "" || len(t) > MaxCmdLen || IsNoneKeyword(t) {
 		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "command"))
 	}
-	if err := ValidateTemplateTokens(t, AllowedPathPercentTokens, false, percentErr); err != nil {
+	if err := ValidateTemplateTokens(t, allowedPercent, false, percentErr); err != nil {
 		return "", domi18n.WrapSentinel(baseErr, err)
+	}
+	return t, nil
+}
+
+// ValidateLocalSanitizedCmd 校验 LocalCommand 单行命令模板：
+// 核验引号/反斜杠词法与非空可执行词元，并在剥离行首裸 exec 后严格禁止可执行词元 argv[0] 含 %T（满足 ADR-019 C2），
+// 参数词元 argv[1:] 放行 LocalCommand 专属的 %T。
+func ValidateLocalSanitizedCmd(raw string, baseErr, percentErr error) (string, error) {
+	t, err := ValidateSanitizedCmdWithTokens(raw, AllowedLocalCmdPercentTokens, baseErr, percentErr)
+	if err != nil {
+		return "", err
+	}
+	toks, err := TokenizeCommand(t, "LocalCommand", false, baseErr)
+	if err != nil {
+		return "", err
+	}
+	toks, err = finalizeCommandTokens(toks, "LocalCommand", baseErr)
+	if err != nil {
+		return "", err
+	}
+	if !ValidateCommandTokenPercents(toks[0], AllowedPathPercentTokens) {
+		return "", domi18n.WrapS(baseErr, percentErr, domi18n.KeyOptionTemplateInvalid, domi18n.Str("option", "LocalCommand"))
 	}
 	return t, nil
 }

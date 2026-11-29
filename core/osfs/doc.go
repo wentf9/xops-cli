@@ -1,5 +1,5 @@
-// Package osfs 提供 XOps v2 句柄安全的三平台本地文件系统、旁路文件锁、Windows DACL/超长路径
-// 与受控本地 AF_UNIX 套接字原语（公开契约 4，ADR-007 / INV-A1..A5）。
+// Package osfs 提供 XOps v2 句柄安全的三平台本地文件系统、旁路文件锁、空设备、Windows DACL/超长路径
+// 与受控本地 AF_UNIX 套接字及 SCM_RIGHTS 单 FD 传递原语（公开契约 4，ADR-007 / ADR-019 / INV-A1..A5）。
 package osfs
 
 import (

@@ -8,6 +8,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports/portval"
 )
 
+// 诊断级别边界常量由 portval 单源重导出。
+const (
+	DiagnosticLevelMin = portval.DiagnosticLevelMin
+	DiagnosticLevelMax = portval.DiagnosticLevelMax
+)
+
 // 下述类型别名与构造转发函数完整重导出子包 core/ports/portval，
 // 保持 core/ports 既有公开契约 100% 二进制与源码兼容；
 // //xops:opaque 与 //xops:failclosed 契约唯一归属 portval 定义处，绝不在别名处重复标注。
@@ -27,6 +33,15 @@ type (
 	ProcessResultSpec     = portval.ProcessResultSpec
 	ProcessResult         = portval.ProcessResult
 	TerminalSize          = portval.TerminalSize
+	DiagnosticRecordSpec  = portval.DiagnosticRecordSpec
+	DiagnosticRecord      = portval.DiagnosticRecord
+
+	MuxConnInfoSpec           = portval.MuxConnInfoSpec
+	MuxConnInfo               = portval.MuxConnInfo
+	ActiveForwardSnapshotSpec = portval.ActiveForwardSnapshotSpec
+	ActiveForwardSnapshot     = portval.ActiveForwardSnapshot
+	ActiveChannelSnapshotSpec = portval.ActiveChannelSnapshotSpec
+	ActiveChannelSnapshot     = portval.ActiveChannelSnapshot
 
 	Revision                  = portval.Revision
 	InventorySnapshot         = portval.InventorySnapshot
@@ -62,6 +77,20 @@ func NewProcessResult(spec ProcessResultSpec) (ProcessResult, error) {
 }
 func NewTerminalSize(cols, rows uint16) (TerminalSize, error) {
 	return portval.NewTerminalSize(cols, rows)
+}
+func NewDiagnosticRecord(spec DiagnosticRecordSpec) (DiagnosticRecord, error) {
+	return portval.NewDiagnosticRecord(spec)
+}
+
+// 多路复用主连接元信息与活跃转发/通道快照值对象构造薄转发函数。
+func NewMuxConnInfo(spec MuxConnInfoSpec) (MuxConnInfo, error) {
+	return portval.NewMuxConnInfo(spec)
+}
+func NewActiveForwardSnapshot(spec ActiveForwardSnapshotSpec) (ActiveForwardSnapshot, error) {
+	return portval.NewActiveForwardSnapshot(spec)
+}
+func NewActiveChannelSnapshot(spec ActiveChannelSnapshotSpec) (ActiveChannelSnapshot, error) {
+	return portval.NewActiveChannelSnapshot(spec)
 }
 
 // 资产存储、CAS 持久化、WAL 世代与 OpenSSH 虚拟主机值对象构造薄转发函数。

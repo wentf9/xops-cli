@@ -211,6 +211,8 @@ func Lookup(id string) string {
 		return "invalid OpenSSH duration {value}"
 	case "option.template_invalid":
 		return "invalid OpenSSH token template in {option}"
+	case "option.shell_meta_forbidden":
+		return "unquoted shell metacharacter {token} is forbidden in {option}; wrap explicitly with sh -c '...'"
 	case "pathalg.invalid_component":
 		return "pathalg: invalid local path component"
 	case "pathalg.invalid_remote_name":
@@ -510,6 +512,7 @@ func AllKeys() []string {
 		"option.quoted_syntax",
 		"option.duration_invalid",
 		"option.template_invalid",
+		"option.shell_meta_forbidden",
 		"pathalg.invalid_component",
 		"pathalg.invalid_remote_name",
 		"pathalg.invalid_remote_path",

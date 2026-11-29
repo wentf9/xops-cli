@@ -21,9 +21,11 @@ const (
 	MaxTokenLen = 512
 	// MaxAlgoNameLen 限制单个 SSH 加密算法名称的最大字节长度。
 	MaxAlgoNameLen = 128
-	// AllowedPathPercentTokens 为 IdentityFile / CertificateFile / ControlPath / LocalCommand 允许的 % 占位符白名单。
+	// AllowedPathPercentTokens 为 IdentityFile / CertificateFile / ControlPath 允许的 % 占位符白名单。
 	AllowedPathPercentTokens = "%CdhijLlnpru"
-	// AllowedProxyCmdPercentTokens 为 ProxyCommand 允许的 ssh_config(5) 占位符白名单。
+	// AllowedLocalCmdPercentTokens 为 LocalCommand 专属放行 %T 的 % 占位符白名单。
+	AllowedLocalCmdPercentTokens = "%CdhijLlnpruT"
+	// AllowedProxyCmdPercentTokens 为 ProxyCommand 允许的 ssh_config(5) 占位符白名单（严格拒绝 %T）。
 	AllowedProxyCmdPercentTokens = "%hnpr"
 	// ForbiddenHopShellChars 为用户名与 ProxyJump 跳板目标禁止出现的 Shell 元字符集。
 	ForbiddenHopShellChars = ";|&$`\\<>(){}!'\"*?"
