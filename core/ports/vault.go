@@ -312,11 +312,8 @@ type HostTrustCheck struct {
 
 // NewHostTrustCheck 校验核验状态、端点、呈递公钥与可选预期指纹列表并构造不可变 HostTrustCheck。
 func NewHostTrustCheck(spec HostTrustCheckSpec) (HostTrustCheck, error) {
-	if !spec.Status.IsValid() || !spec.Endpoint.IsValid() || !spec.Presented.IsValid() || slices.ContainsFunc(spec.ExpectedFingerprints, inventory.KeyFingerprint.IsZero) {
-		return HostTrustCheck{}, pc.FieldErr(ErrInvalidArgument, "host_trust_check")
-	}
-	reason, err := pc.SanitizeBoundedText(spec.Reason, maxPortDetailBytes, true, ErrInvalidArgument)
-	spec.ExpectedFingerprints, spec.Reason = pc.CloneSliceNilIfEmpty(spec.ExpectedFingerprints), reason
+	expected, reason, err := pc.ValidateHostTrustCheckFields(spec.Status.IsValid(), spec.Endpoint.IsValid(), spec.Presented.IsValid(), spec.ExpectedFingerprints, spec.Reason, ErrInvalidArgument)
+	spec.ExpectedFingerprints, spec.Reason = expected, reason
 	return pc.PickIf(err == nil, HostTrustCheck{s: spec, valid: true}, HostTrustCheck{}), err
 }
 func (c HostTrustCheck) IsValid() bool {

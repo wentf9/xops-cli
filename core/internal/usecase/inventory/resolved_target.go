@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 )
 
 // ResolveTargetRequest 描述一次目标解析请求（兼容 Phase 2.5 只读切片并支持托管资产与显式来源覆盖）。
@@ -79,13 +80,13 @@ func (r ResolvedTarget) Plan() plan.SealedConnectionPlan { return r.plan }
 
 // Tags 返回受管节点标签的防御性拷贝；非受管或零值返回 nil。
 func (r ResolvedTarget) Tags() []inventory.Tag {
-	return pickIf(r.IsValid(), slices.Clone(r.tags), nil)
+	return invresolve.PickIf(r.IsValid(), slices.Clone(r.tags), nil)
 }
 
 // NodeExecution 严格仅返回受管/OpenSSH 派生节点自身显式声明的启动配置（6 级执行继承链 Node 层）；
 // AdHoc/OpenSSHVirtual 或未显式配置 Execution 的节点恒返回 None，避免 Global 层遮蔽 PlaybookSettings 层。
 func (r ResolvedTarget) NodeExecution() algebraic.Option[execution.LaunchProfile] {
-	return pickIf(r.IsValid(), r.nodeExecution, algebraic.None[execution.LaunchProfile]())
+	return invresolve.PickIf(r.IsValid(), r.nodeExecution, algebraic.None[execution.LaunchProfile]())
 }
 
 // DefaultProfile 返回兼容组合启动配置（优先节点显式 NodeExecution，其次回退服务 Global 配置；均未设或零值返回 None）。
@@ -102,19 +103,19 @@ func (r ResolvedTarget) DefaultProfile() algebraic.Option[execution.LaunchProfil
 // EffectiveDefaultProfile 返回已折叠 Node > Global > server 默认兜底的生效启动配置；无效零值返回零值 LaunchProfile。
 func (r ResolvedTarget) EffectiveDefaultProfile() execution.LaunchProfile {
 	if !r.IsValid() {
-		return zeroVal[execution.LaunchProfile]()
+		return invresolve.ZeroVal[execution.LaunchProfile]()
 	}
 	return r.DefaultProfile().OrElse(execution.DefaultServerLaunchProfile())
 }
 
 // Privilege 返回受管节点可选的持久化提权策略。
 func (r ResolvedTarget) Privilege() algebraic.Option[inventory.PrivilegePolicy] {
-	return pickIf(r.IsValid(), r.privilege, algebraic.None[inventory.PrivilegePolicy]())
+	return invresolve.PickIf(r.IsValid(), r.privilege, algebraic.None[inventory.PrivilegePolicy]())
 }
 
 // PrivilegePasswordRef 返回受管节点可选的提权口令凭据引用（0 明文）。
 func (r ResolvedTarget) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
-	return pickIf(r.IsValid(), r.privilegePasswordRef, algebraic.None[secret.Ref]())
+	return invresolve.PickIf(r.IsValid(), r.privilegePasswordRef, algebraic.None[secret.Ref]())
 }
 
 // OriginKind 返回目标来源枚举类别；无效零值失败关闭返回 option.OriginInvalid。

@@ -127,7 +127,7 @@ func (h *rootHandle) WithReadRegular(dest pathalg.LocalRootedDest, limits ports.
 		return err
 	}
 	active.Store(true)
-	return fn(&borrowedReader{r: f, remaining: limits.MaxBytes(), maxBytes: limits.MaxBytes(), limited: true, active: &active}, st.Size())
+	return fn(osfsutil.NewBorrowedReader(f, limits.MaxBytes(), true, &active), st.Size())
 }
 
 // CreateExclusive 以 O_CREAT|O_EXCL|O_NOFOLLOW（Windows 含根锚定 Owner-Only DACL）独占创建新文件，失败自动回滚。
@@ -224,7 +224,7 @@ func (h *rootHandle) writeScopedFile(f *os.File, writeDest, renameTarget pathalg
 			_ = h.root.Remove(writeDest.String())
 		}
 	}()
-	if err := fn(&borrowedWriter{w: f, active: &active}); err != nil {
+	if err := fn(osfsutil.NewBorrowedWriter(f, &active)); err != nil {
 		return err
 	}
 	active.Store(false)
@@ -357,28 +357,4 @@ func (h *rootHandle) Remove(dest pathalg.LocalRootedDest) error {
 		return err
 	}
 	return osfsutil.MapOSError(h.root.Remove(dest.String()))
-}
-func checkLstatKind(root *os.Root, rel string, wantDir, allowMissing bool) (os.FileInfo, error) {
-	lst, err := root.Lstat(rel)
-	if err != nil {
-		return nil, osfsutil.PickIf[error](allowMissing && errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
-	}
-	if err := osfsutil.CheckLstatInfo(rel, lst, wantDir); err != nil {
-		return nil, err
-	}
-	return lst, nil
-}
-func verifyRegularSameFile(root *os.Root, rel string, f *os.File, allowMissing bool) (bool, error) {
-	openSt, err := f.Stat()
-	if err != nil {
-		return false, osfsutil.MapOSError(err)
-	}
-	if !openSt.Mode().IsRegular() {
-		return false, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
-	}
-	pathSt, err := checkLstatKind(root, rel, false, allowMissing)
-	if err != nil || pathSt == nil {
-		return false, err
-	}
-	return os.SameFile(openSt, pathSt), nil
 }

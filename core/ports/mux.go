@@ -1,0 +1,96 @@
+package ports
+
+import (
+	"context"
+	"net"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
+	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
+)
+
+// MuxControlAction 标识 OpenSSH PROTOCOL.mux v4 控制面动作；零值 MuxActionInvalid 严格失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type MuxControlAction uint8
+
+const (
+	MuxActionInvalid MuxControlAction = MuxControlAction(pc.MuxActionInvalidCode) // 无效控制动作（零值失败关闭）
+	MuxActionCheck   MuxControlAction = MuxControlAction(pc.MuxActionCheckCode)   // 探测存活并查询 PID
+	MuxActionForward MuxControlAction = MuxControlAction(pc.MuxActionForwardCode) // 开启端口转发
+	MuxActionCancel  MuxControlAction = MuxControlAction(pc.MuxActionCancelCode)  // 取消端口转发
+	MuxActionExit    MuxControlAction = MuxControlAction(pc.MuxActionExitCode)    // 优雅退出
+	MuxActionStop    MuxControlAction = MuxControlAction(pc.MuxActionStopCode)    // 立即停止
+	MuxActionProxy   MuxControlAction = MuxControlAction(pc.MuxActionProxyCode)   // 代理透传模式
+)
+
+// MuxControlRequest 描述面向 MuxSocketPort.Control 的多路复用控制面请求；零值恒无效。
+//
+//xops:opaque
+//xops:failclosed
+type MuxControlRequest struct {
+	action     MuxControlAction
+	socketPath pathalg.LocalSourcePath
+	forward    algebraic.Option[ForwardSpec]
+	valid      bool
+}
+
+// NewMuxControlRequest 校验控制动作、套接字路径与可选转发规格（forward/cancel 必填）并构造请求。
+func NewMuxControlRequest(action MuxControlAction, socketPath pathalg.LocalSourcePath, forward algebraic.Option[ForwardSpec]) (MuxControlRequest, error) {
+	fwd, hasFwd := forward.Get()
+	err := pc.ValidateMuxControlReq(action.IsValid(), action == MuxActionForward || action == MuxActionCancel, socketPath.IsValid(), hasFwd, fwd.IsValid(), ErrInvalidArgument)
+	return pc.PickIf(err == nil, MuxControlRequest{action: action, socketPath: socketPath, forward: forward, valid: true}, MuxControlRequest{}), err
+}
+func (r MuxControlRequest) IsValid() bool {
+	return r.valid && r.action.IsValid() && r.socketPath.IsValid()
+}
+func (r MuxControlRequest) IsZero() bool                           { return !r.IsValid() }
+func (r MuxControlRequest) Action() MuxControlAction               { return pc.OrZero(r.IsValid(), r.action) }
+func (r MuxControlRequest) SocketPath() pathalg.LocalSourcePath    { return r.socketPath }
+func (r MuxControlRequest) Forward() algebraic.Option[ForwardSpec] { return r.forward }
+
+// MuxControlResponse 描述多路复用探测或控制动作的不可变结果；零值恒无效。
+//
+//xops:opaque
+//xops:failclosed
+type MuxControlResponse struct {
+	alive, valid bool
+	masterPID    uint32
+	detail       string
+}
+
+// NewMuxControlResponse 校验主进程状态与诊断说明并构造不可变 MuxControlResponse。
+func NewMuxControlResponse(alive bool, masterPID uint32, detail string) (MuxControlResponse, error) {
+	if !alive && masterPID != 0 {
+		return MuxControlResponse{}, pc.FieldErr(ErrInvalidArgument, "master_pid")
+	}
+	clean, err := pc.SanitizeBoundedText(detail, maxPortDetailBytes, true, ErrInvalidArgument)
+	return pc.PickIf(err == nil, MuxControlResponse{alive: alive, masterPID: masterPID, detail: clean, valid: true}, MuxControlResponse{}), err
+}
+func (r MuxControlResponse) IsValid() bool     { return r.valid }
+func (r MuxControlResponse) IsZero() bool      { return !r.IsValid() }
+func (r MuxControlResponse) Alive() bool       { return r.IsValid() && r.alive }
+func (r MuxControlResponse) MasterPID() uint32 { return pc.PickIf(r.IsValid(), r.masterPID, 0) }
+func (r MuxControlResponse) Detail() string    { return r.detail }
+func (r MuxControlResponse) Equal(o MuxControlResponse) bool {
+	return r.IsValid() && o.IsValid() && r.alive == o.alive && r.masterPID == o.masterPID && r.detail == o.detail
+}
+
+// MuxSocketPort 定义本地 ControlMaster/ControlPersist AF_UNIX 套接字探测、控制、服务端与代理出站端口（INV-A3 / INV-C4）。
+type MuxSocketPort interface {
+	Probe(ctx context.Context, socketPath pathalg.LocalSourcePath) (MuxControlResponse, error)
+	Control(ctx context.Context, req MuxControlRequest) (MuxControlResponse, error)
+	// DialMux 连接至活跃 ControlMaster 并返回绑定精确 (hopDigest, endpoint) 身份的 TransportConn。
+	DialMux(ctx context.Context, socketPath pathalg.LocalSourcePath, hopDigest plan.HopDigest, endpoint netaddr.Endpoint) (TransportConn, error)
+	// OpenProxy 以 PROTOCOL.mux v4 `-O proxy`（MuxActionProxy）模式打开与 ControlMaster 的双向 stdio 透传流。
+	OpenProxy(ctx context.Context, socketPath pathalg.LocalSourcePath) (net.Conn, error)
+	// Serve 在 ln 上以 PROTOCOL.mux v4 服务端模式响应会话、转发、探活、退出与代理请求（upstream 为非借用池钉选连接，forwarder 可选；具体实现如 P4-T2 sshnet/mux 须在 ln 参数上标注参数级 //xops:borrowed 确保零逃逸）。
+	Serve(ctx context.Context, ln net.Listener, upstream TransportConn, forwarder ForwarderPort) error
+	// WithListener 在独占目录锁下绑定 AF_UNIX 套接字（Accept 校验对端凭证），退出时按锁->SameFile->unlink->close->解锁释放。
+	//xops:syncclosure
+	//xops:borrowed
+	WithListener(ctx context.Context, socketPath pathalg.LocalSourcePath, fn func(ln net.Listener) error) error
+}

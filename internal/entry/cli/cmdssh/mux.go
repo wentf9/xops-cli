@@ -2,7 +2,6 @@ package cmdssh
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
@@ -11,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -24,14 +24,6 @@ type muxArgs struct {
 	forwards   []engine.ForwardSpec
 	rawTUNs    []string
 	tunMode    engine.TUNMode
-}
-
-type muxResponseView struct {
-	OK        bool   `json:"ok"`
-	Action    string `json:"action"`
-	Alive     bool   `json:"alive"`
-	MasterPID uint32 `json:"master_pid,omitzero"`
-	Detail    string `json:"detail,omitzero"`
 }
 
 // RunMux 执行 `xops mux` 子命令族：start / check(status) / forward / cancel / exit / stop / proxy / daemon。
@@ -124,7 +116,7 @@ func dispatchMuxAction(ctx context.Context, rt *clikit.Runtime, client clikit.SS
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
-	return renderMuxResponse(rt, jsonOut, act, resp)
+	return sshfmt.RenderMuxResponse(rt, jsonOut, act, resp)
 }
 
 func runMuxStartForeground(ctx context.Context, rt *clikit.Runtime, client clikit.SSHClient, rc engine.RemoteCall, parsed muxArgs, jsonOut bool) (exitCode int) {
@@ -132,15 +124,15 @@ func runMuxStartForeground(ctx context.Context, rt *clikit.Runtime, client cliki
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
-	defer func() { reportCleanupError(rt, stopControlMaster(ctx, client, cm), &exitCode) }()
+	defer func() { sshfmt.ReportCleanupError(rt, stopControlMaster(ctx, client, cm), &exitCode) }()
 	infos, err := startForwards(ctx, client, rc, parsed.forwards)
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
-	defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
-	announceActiveSession(rt, jsonOut, parsed.target, infos, &cm)
+	defer func() { sshfmt.ReportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
+	sshfmt.AnnounceActiveSession(rt, jsonOut, parsed.target, infos, &cm)
 	if err := waitForwards(ctx, infos, &cm); err != nil {
-		return failAfterAnnounce(rt, jsonOut, err)
+		return sshfmt.FailAfterAnnounce(rt, jsonOut, err)
 	}
 	return clikit.ExitOK
 }
@@ -162,36 +154,6 @@ func muxSubcommandToAction(sub string) (engine.MuxControlAction, error) {
 	default:
 		return engine.MuxActionInvalid, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "mux"), i18n.BoundStr("sub", sub))
 	}
-}
-
-// renderMuxResponse 渲染 ControlMaster 控制回执；文本模式保留 OpenSSH `-O` 兼容英文机器输出契约。
-func renderMuxResponse(rt *clikit.Runtime, jsonOut bool, action engine.MuxControlAction, resp engine.MuxControlResponse) int {
-	ok := action != engine.MuxActionCheck || resp.Alive()
-	code := clikit.ExitOK
-	if !ok {
-		code = clikit.ExitSSHError
-	}
-	view := muxResponseView{
-		OK:        ok,
-		Action:    action.String(),
-		Alive:     resp.Alive(),
-		MasterPID: resp.MasterPID(),
-		Detail:    resp.Detail(),
-	}
-	if rt.WriteResult(jsonOut, view, func(w io.Writer) {
-		if resp.Alive() {
-			_, _ = fmt.Fprintf(w, "mux %s: master running (pid=%d) %s\n", action, resp.MasterPID(), strings.TrimSpace(resp.Detail()))
-			return
-		}
-		if action == engine.MuxActionCheck {
-			_, _ = fmt.Fprintf(w, "mux %s: master not running %s\n", action, strings.TrimSpace(resp.Detail()))
-			return
-		}
-		_, _ = fmt.Fprintf(w, "mux %s: ok %s\n", action, strings.TrimSpace(resp.Detail()))
-	}) != clikit.ExitOK {
-		return clikit.ExitGeneral
-	}
-	return code
 }
 
 func parseMuxArgs(sub string, args []string) (muxArgs, error) {

@@ -2,7 +2,6 @@ package osfs
 
 import (
 	"context"
-	"io"
 	"io/fs"
 	"sync/atomic"
 
@@ -57,40 +56,5 @@ func (o *OperatorFS) WithOperatorRead(ctx context.Context, path pathalg.LocalSou
 	var active atomic.Bool
 	active.Store(true)
 	defer func() { active.Store(false); _ = f.Close() }()
-	return fn(&borrowedReader{r: f, active: &active}, size)
-}
-
-// borrowedReader / borrowedWriter 在作用域关闭后拒绝一切读写，并对读取施加溢出安全字节上限。
-type borrowedReader struct {
-	r                   ports.BoundedReadHandle
-	remaining, maxBytes int64
-	limited             bool
-	active              *atomic.Bool
-}
-
-func (b *borrowedReader) Read(p []byte) (int, error) {
-	if b == nil {
-		return 0, ports.ErrHandleExpired
-	}
-	return osfsutil.ReadBounded(b.r, p, &b.remaining, b.limited, b.active)
-}
-
-// ReadAt 在不修改顺序读游标的前提下执行并发安全随机偏移读，并强制执行句柄失效哨兵与 ReadLimits 上限。
-func (b *borrowedReader) ReadAt(p []byte, off int64) (int, error) {
-	if b == nil {
-		return 0, ports.ErrHandleExpired
-	}
-	return osfsutil.ReadAtBounded(b.r, p, off, b.maxBytes, b.limited, b.active)
-}
-
-type borrowedWriter struct {
-	w      io.Writer
-	active *atomic.Bool
-}
-
-func (b *borrowedWriter) Write(p []byte) (int, error) {
-	if b == nil {
-		return 0, ports.ErrHandleExpired
-	}
-	return osfsutil.WriteBorrowed(b.w, p, b.active)
+	return fn(osfsutil.NewBorrowedReader(f, 0, false, &active), size)
 }

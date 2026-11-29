@@ -7,16 +7,18 @@ package sim
 import (
 	"context"
 	"errors"
-	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
-	"github.com/wentf9/xops-cli/core/ports"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simports"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // 仿真器导出的不可变哨兵错误。
 var (
-	ErrSimNotInitialized = errors.New("sim: 仿真适配器未初始化")
+	ErrSimNotInitialized = simports.ErrSimNotInitialized
 	ErrFaultInjected     = errors.New("sim: 命中确定性故障注入规则")
 	ErrSimulatedENOSPC   = errors.New("sim: 模拟磁盘空间不足 (ENOSPC)")
 	ErrSimulatedCrash    = errors.New("sim: 模拟进程 SIGKILL 突发崩溃")

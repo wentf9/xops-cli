@@ -28,30 +28,26 @@ import (
 //xops:opaque
 //xops:failclosed
 type Engine struct {
-	initialized, ownsBus, closing bool // initialized 为非指针正向有效门控（满足 xopsvet/failclosed 零值最严约束）
-	clock                         ports.Clock
-	entropy                       ports.Entropy
-	scopedFS                      ports.ScopedRootFS
-	bus                           *events.SystemBus
-	hostTrustObs                  *assembly.HostTrustObserver
-	muxActivity                   *muxActivityHub
-	pool                          *pool.Pool
-	gate                          *gate.Gate
-	inventory                     *ucinv.Service
-	credential                    *uccred.Service
-	session                       *ucsess.Service
-	transfer, mcpTransfer         *uctrans.Service // mcpTransfer 共享活跃句柄表且物理 0 OperatorReadFS
-	automation, mcpAutomation     *ucauto.Service  // mcpAutomation 物理 0 OperatorReadFS
-	observability                 *ucobs.Service
-	opCtx                         context.Context
-	opCancel                      context.CancelCauseFunc
-	opMu                          sync.Mutex
-	inflight                      int
-	drainCh                       chan struct{}
-	mcpServers                    map[*MCPServer]struct{}
-	projections                   map[*Projection]struct{}
-	closeOnce                     sync.Once
-	closeErr                      error
+	initialized, ownsBus      bool // initialized 为非指针正向有效门控（满足 xopsvet/failclosed 零值最严约束）
+	clock                     ports.Clock
+	entropy                   ports.Entropy
+	scopedFS                  ports.ScopedRootFS
+	bus                       *events.SystemBus
+	hostTrustObs              *assembly.HostTrustObserver
+	muxActivity               *assembly.MuxActivityHub
+	lifecycle                 *assembly.OpLifecycle
+	pool                      *pool.Pool
+	gate                      *gate.Gate
+	inventory                 *ucinv.Service
+	credential                *uccred.Service
+	session                   *ucsess.Service
+	transfer, mcpTransfer     *uctrans.Service // mcpTransfer 共享活跃句柄表且物理 0 OperatorReadFS
+	automation, mcpAutomation *ucauto.Service  // mcpAutomation 物理 0 OperatorReadFS
+	observability             *ucobs.Service
+	mcpServers                map[*MCPServer]struct{}
+	projections               map[*Projection]struct{}
+	closeOnce                 sync.Once
+	closeErr                  error
 }
 
 // New 校验配置与出站依赖，装配拨号器（含透明 ControlMaster 复用与主机信任观测器）、连接池、安全门控与全部 6 大用例服务。
@@ -61,7 +57,7 @@ func New(cfg Config) (eng *Engine, err error) {
 	if err != nil {
 		return nil, err
 	}
-	muxActivity := newMuxActivityHub()
+	muxActivity := assembly.NewMuxActivityHub()
 	portsIn := toPortsWireInput(cfg, muxActivity)
 	rp, err := assembly.ResolveDefaultPorts(portsIn)
 	if err != nil {
@@ -88,14 +84,22 @@ func New(cfg Config) (eng *Engine, err error) {
 	} else if p, err = pool.NewPool(context.Background(), pCfg); err != nil {
 		return nil, engineutil.WrapInitErr("pool", err)
 	}
-	if g, err = buildEngineGate(cfg, profile, policy, bus, p); err != nil {
+	var onHalt func(gate.HaltInfo)
+	if cfg.OnHalt != nil {
+		userOnHalt := cfg.OnHalt
+		onHalt = func(info gate.HaltInfo) { userOnHalt(haltInfoFromGate(info)) }
+	}
+	if g, err = assembly.BuildGate(assembly.GateWireInput{
+		Profile: profile, Policy: policy, AuditSink: cfg.AuditSink, Reconciler: cfg.Reconciler,
+		Interaction: cfg.Interaction, Clock: cfg.Clock, Entropy: cfg.Entropy, SystemBus: bus, Pool: p, OnHalt: onHalt,
+	}); err != nil {
 		return nil, err
 	}
-	var opCtx context.Context
-	opCtx, opCancel = context.WithCancelCause(context.Background())
+	lifecycle := assembly.NewOpLifecycle()
+	opCancel = lifecycle.Cancel
 	eng = &Engine{
 		initialized: true, ownsBus: ownsBus, clock: cfg.Clock, entropy: cfg.Entropy, scopedFS: cfg.ScopedFS,
-		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, pool: p, gate: g, opCtx: opCtx, opCancel: opCancel,
+		bus: bus, hostTrustObs: hostTrustObs, muxActivity: muxActivity, lifecycle: lifecycle, pool: p, gate: g,
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{},
 	}
 	svcs, err := assembly.AssembleServices(toServicesWireInput(cfg, eng, rp))
@@ -105,24 +109,8 @@ func New(cfg Config) (eng *Engine, err error) {
 	eng.inventory, eng.credential, eng.session = svcs.Inventory, svcs.Credential, svcs.Session
 	eng.transfer, eng.mcpTransfer = svcs.Transfer, svcs.MCPTransfer
 	eng.automation, eng.mcpAutomation, eng.observability = svcs.Automation, svcs.MCPAutomation, svcs.Observability
-	eng.muxActivity.bind(eng.session)
+	eng.muxActivity.Bind(eng.session)
 	return eng, nil
-}
-
-func buildEngineGate(cfg Config, profile gate.PolicyProfileKind, policy gate.GuardrailPolicy, bus *events.SystemBus, p *pool.Pool) (*gate.Gate, error) {
-	userOnHalt := cfg.OnHalt
-	g, err := gate.NewGate(gate.GateConfig{
-		Profile: profile, Policy: policy, AuditSink: cfg.AuditSink, Reconciler: cfg.Reconciler,
-		Interaction: cfg.Interaction, Clock: cfg.Clock, Entropy: cfg.Entropy, SystemBus: bus,
-		// ADR-008/ADR-009：Gate 进入不可逆 Halted 后第一时间通知连接池吊销全部句柄，再触发外部回调。
-		OnHalt: func(info gate.HaltInfo) {
-			p.GateHalted(info.Cause())
-			if userOnHalt != nil {
-				userOnHalt(haltInfoFromGate(info))
-			}
-		},
-	})
-	return g, engineutil.WrapInitErr("gate", err)
 }
 
 // ReconcileCrashedAudits 执行启动期 O(1) 跨进程崩溃审计对账（ADR-008 / RFC §3.4）。
@@ -157,9 +145,7 @@ func (e *Engine) IsClosed() bool {
 	if e == nil || !e.initialized {
 		return true
 	}
-	e.opMu.Lock()
-	defer e.opMu.Unlock()
-	return e.closing
+	return e.lifecycle.IsClosed()
 }
 
 // Close 按确定性逆序优雅关闭 Engine（幂等并发安全）：MCPServer & Projection -> UseCases 排空 -> Pool -> 自建 SystemBus。
@@ -175,17 +161,12 @@ func (e *Engine) Close(ctx context.Context) error {
 }
 
 func (e *Engine) shutdownReverseOrder(ctx context.Context) error {
-	e.opMu.Lock()
-	e.closing = true
-	servers, projs := engineutil.TakeMapKeys(e.mcpServers), engineutil.TakeMapKeys(e.projections)
-	var waitCh chan struct{}
-	if e.inflight > 0 {
-		if e.drainCh == nil {
-			e.drainCh = make(chan struct{})
-		}
-		waitCh = e.drainCh
-	}
-	e.opMu.Unlock()
+	var servers []*MCPServer
+	var projs []*Projection
+	waitCh := e.lifecycle.BeginShutdown(func() {
+		servers = engineutil.TakeMapKeys(e.mcpServers)
+		projs = engineutil.TakeMapKeys(e.projections)
+	})
 	var errs []error
 	for _, srv := range servers {
 		errs = append(errs, srv.Close(ctx))
@@ -193,14 +174,10 @@ func (e *Engine) shutdownReverseOrder(ctx context.Context) error {
 	for _, proj := range projs {
 		errs = append(errs, proj.Close())
 	}
-	e.opCancel(ErrEngineClosed)
-	e.muxActivity.clear()
-	if waitCh != nil {
-		select {
-		case <-waitCh:
-		case <-ctx.Done():
-			errs = append(errs, ctx.Err())
-		}
+	e.lifecycle.Cancel(ErrEngineClosed)
+	e.muxActivity.Clear()
+	if drainErr := e.lifecycle.WaitDrain(ctx, waitCh); drainErr != nil {
+		errs = append(errs, drainErr)
 	}
 	errs = append(errs, e.pool.Close())
 	if e.ownsBus && e.bus != nil {
@@ -245,37 +222,10 @@ func runTargetOp[T any](e *Engine, ctx context.Context, rc RemoteCall, fn func(c
 }
 
 func (e *Engine) beginOp(ctx context.Context) (context.Context, func(), error) {
-	switch {
-	case e == nil || !e.initialized:
+	if e == nil || !e.initialized {
 		return nil, nil, ErrEngineNotInitialized
-	case ctx == nil:
-		return nil, nil, ErrNilContext
-	case ctx.Err() != nil:
-		return nil, nil, ctx.Err()
 	}
-	e.opMu.Lock()
-	if e.closing {
-		e.opMu.Unlock()
-		return nil, nil, ErrEngineClosed
-	}
-	e.inflight++
-	e.opMu.Unlock()
-	runCtx, cancelRun := context.WithCancelCause(ctx)
-	bridgeDone := make(chan struct{})
-	stopBridge := context.AfterFunc(e.opCtx, func() { defer close(bridgeDone); cancelRun(context.Cause(e.opCtx)) })
-	return runCtx, func() {
-		if !stopBridge() {
-			<-bridgeDone
-		}
-		cancelRun(nil)
-		e.opMu.Lock()
-		e.inflight--
-		if e.closing && e.inflight == 0 && e.drainCh != nil {
-			close(e.drainCh)
-			e.drainCh = nil
-		}
-		e.opMu.Unlock()
-	}, nil
+	return e.lifecycle.BeginOp(ctx)
 }
 
 func (e *Engine) resolveTargetRef(ctx context.Context, pre ResolvedTarget, spec string, cliOpts option.OptionLayer) (ResolvedTarget, error) {

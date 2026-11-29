@@ -109,6 +109,28 @@ func TestClassifyPackageAndWhitelists(t *testing.T) {
 			wantIsCore:  true,
 		},
 		{
+			name:       "osfs_unixipc_no_osfs_primitives_no_nolint",
+			pkgPath:    "github.com/wentf9/xops-cli/core/osfs/internal/unixipc",
+			wantLayer:  vetutil.LayerCoreOSFSUnixIPC,
+			wantXops:   true,
+			wantIsCore: true,
+		},
+		{
+			name:       "osfs_unixipc_subpkg_no_osfs_primitives_no_nolint",
+			pkgPath:    "github.com/wentf9/xops-cli/core/osfs/internal/unixipc/sub",
+			wantLayer:  vetutil.LayerCoreOSFSUnixIPC,
+			wantXops:   true,
+			wantIsCore: true,
+		},
+		{
+			name:        "osfs_unixipc_external_test_denied",
+			pkgPath:     "github.com/wentf9/xops-cli/core/osfs/internal/unixipc_test",
+			wantLayer:   vetutil.LayerCoreOSFSUnixIPC,
+			wantExtTest: true,
+			wantXops:    true,
+			wantIsCore:  true,
+		},
+		{
 			name:       "osfs_internal_osfsutil_zero_privileges",
 			pkgPath:    "github.com/wentf9/xops-cli/core/osfs/internal/osfsutil",
 			wantLayer:  vetutil.LayerCoreOSFSInternal,

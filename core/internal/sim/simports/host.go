@@ -1,0 +1,124 @@
+package simports
+
+import (
+	"context"
+	"slices"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+// KeySigner 实现 ports.KeySignerPort 的确定性签名与指纹查询仿真器。
+//
+//xops:opaque
+//xops:failclosed
+type KeySigner struct {
+	simBase
+	keys   []ports.PublicKeyInfo
+	byPath map[string]inventory.KeyFingerprint
+}
+
+// NewKeySigner 创建预置公钥的密钥签名仿真器。
+func NewKeySigner(keys ...ports.PublicKeyInfo) *KeySigner {
+	s := &KeySigner{simBase: newSimBase(), byPath: make(map[string]inventory.KeyFingerprint)}
+	for _, k := range keys {
+		s.AddKey(k, "")
+	}
+	return s
+}
+
+// AddKey 注册公钥及其可选私钥路径映射（未注册路径查询时返回 ErrNotFound）。
+func (s *KeySigner) AddKey(pub ports.PublicKeyInfo, keyPath string) {
+	if pub.IsValid() {
+		s.withLock(func() {
+			s.keys = append(s.keys, pub)
+			if keyPath != "" {
+				s.byPath[keyPath] = pub.Fingerprint()
+			}
+		})
+	}
+}
+
+func (s *KeySigner) ListPublicKeys(ctx context.Context, auth inventory.AuthMethod) ([]ports.PublicKeyInfo, error) {
+	if err := s.check(ctx, "signer.list", auth != nil && auth.IsValid()); err != nil {
+		return nil, err
+	}
+	return withLockRet(&s.simBase, nil, func() []ports.PublicKeyInfo { return slices.Clone(s.keys) }), nil
+}
+
+func (s *KeySigner) Sign(ctx context.Context, key inventory.KeyFingerprint, algorithm string, data []byte) (out ports.Signature, err error) {
+	if err = s.check(ctx, "signer.sign", key.IsValid(), algorithm != ""); err != nil {
+		return out, err
+	}
+	if !withLockRet(&s.simBase, false, func() bool {
+		return slices.ContainsFunc(s.keys, func(k ports.PublicKeyInfo) bool { return k.Fingerprint().Equal(key) })
+	}) {
+		return out, ports.ErrSignerUnavailable
+	}
+	return memtree.SignSimKey("", key, algorithm, data)
+}
+
+func (s *KeySigner) InspectPrivateKeyFingerprint(ctx context.Context, keyPath inventory.KeyPathSpec, _ algebraic.Option[secret.Ref]) (out inventory.KeyFingerprint, err error) {
+	if err = s.check(ctx, "signer.inspect", keyPath.IsValid()); err != nil {
+		return out, err
+	}
+	if fp := withLockRet(&s.simBase, out, func() inventory.KeyFingerprint { return s.byPath[keyPath.String()] }); fp.IsValid() {
+		return fp, nil
+	}
+	return out, ports.ErrNotFound
+}
+
+// HostTrust 实现按 Endpoint (Host, Port) 严格隔离的主机密钥信任库仿真器（INV-E2）。
+//
+//xops:opaque
+//xops:failclosed
+type HostTrust struct {
+	simBase
+	trusted map[string][]ports.PublicKeyInfo
+	revoked map[inventory.KeyFingerprint]bool
+}
+
+// NewHostTrust 创建空白主机密钥信任库仿真器。
+func NewHostTrust() *HostTrust {
+	return &HostTrust{simBase: newSimBase(), trusted: make(map[string][]ports.PublicKeyInfo), revoked: make(map[inventory.KeyFingerprint]bool)}
+}
+
+// RevokeKey 吊销指定主机公钥指纹，后续核验将返回 HostTrustRevoked。
+func (t *HostTrust) RevokeKey(fp inventory.KeyFingerprint) {
+	if fp.IsValid() {
+		t.withLock(func() { t.revoked[fp] = true })
+	}
+}
+
+func (t *HostTrust) PreferredAlgorithms(ctx context.Context, ep netaddr.Endpoint, _ option.KnownHostsList) ([]string, error) {
+	if err := t.check(ctx, "trust.algos", ep.IsValid()); err != nil {
+		return nil, err
+	}
+	return withLockRet(&t.simBase, nil, func() []string { return memtree.PreferredAlgosFromKeys(t.trusted[ep.String()]) }), nil
+}
+
+func (t *HostTrust) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (out ports.HostTrustCheck, err error) {
+	if err = t.check(ctx, "trust.verify", req.IsValid()); err != nil {
+		return out, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return memtree.BuildHostTrustCheck(req, t.trusted[req.Endpoint().String()], t.revoked[req.Presented().Fingerprint()])
+}
+
+func (t *HostTrust) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, _ option.KnownHostsList) error {
+	if err := t.check(ctx, "trust.record", ep.IsValid(), key.IsValid()); err != nil {
+		return err
+	}
+	t.withLock(func() {
+		if k := ep.String(); !slices.ContainsFunc(t.trusted[k], func(ex ports.PublicKeyInfo) bool { return ex.Fingerprint().Equal(key.Fingerprint()) }) {
+			t.trusted[k] = append(t.trusted[k], key)
+		}
+	})
+	return nil
+}

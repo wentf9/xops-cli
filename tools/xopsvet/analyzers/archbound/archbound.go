@@ -5,9 +5,9 @@
 //   - core/domain/** 仅允许 29 个纯函数 stdlib、golang.org/x/text/unicode/norm 及子包专属白名单
 //     （core/domain/option 独占 crypto/sha1；core/domain/secret 独占 runtime/secret 与 crypto/hmac），
 //     并禁用 time 非确定性时钟符号；
-//   - core/osfs 实施三层最小特权隔离：LayerCoreOSFS（精确 core/osfs）与 LayerCoreOSFSWinPipe（精确 winpipe）
-//     的 "net" 均须通过四道 fail-closed 符号防线；其余 core/osfs/internal/**（LayerCoreOSFSInternal，含 osfsutil）
-//     默认零特权（0 外部库、禁 os/net/syscall/unsafe/reflect/filepath 等）；
+//   - core/osfs 实施四层最小特权隔离：LayerCoreOSFS（精确 core/osfs）、LayerCoreOSFSWinPipe（精确 winpipe）与
+//     LayerCoreOSFSUnixIPC（精确 unixipc）的 "net" 均须通过四道 fail-closed 符号防线；
+//     其余 core/osfs/internal/**（LayerCoreOSFSInternal，含 osfsutil）默认零特权（0 外部库、禁 os/net/syscall/unsafe/reflect/filepath 等）；
 //   - 全仓全部架构层的外部三方库与标准库导入均按 Fail-Closed 显式白名单/最小授权裁决（default: false）；
 //   - core/conc 与 core/internal/foundation/{actor,trace} 零例外共享纯内存非 I/O stdlib 约束，
 //     并全路径封死未登记 core/internal/foundation/* 子包；

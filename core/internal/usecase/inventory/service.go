@@ -18,6 +18,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -84,14 +85,14 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if prof, ok := cfg.DefaultExecution.Get(); ok && !prof.IsValid() {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultExecution"))
 	}
-	maxDepth := pickIf(cfg.MaxJumpDepth == 0, defaultMaxJumpDepth, cfg.MaxJumpDepth)
+	maxDepth := invresolve.PickIf(cfg.MaxJumpDepth == 0, defaultMaxJumpDepth, cfg.MaxJumpDepth)
 	if maxDepth < 0 || maxDepth > maxAllowedJumpDepth {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldRange, domi18n.Str("field", "MaxJumpDepth"), domi18n.Int("value", cfg.MaxJumpDepth), domi18n.Int("min", 0), domi18n.Int("max", maxAllowedJumpDepth))
 	}
 	if cfg.DefaultEnrollTTL.IsNegative() {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNegative, domi18n.Str("field", "DefaultEnrollTTL"))
 	}
-	importers, err := buildImporterRegistry(cfg.Importers)
+	importers, err := invresolve.BuildImporterRegistry(cfg.Importers)
 	var knownStores []string
 	if err == nil {
 		knownStores, err = normalizeKnownStores(cfg.KnownStores)
@@ -106,7 +107,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		vaultControlRouter: cfg.VaultControlRouter,
 		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores, hasKnownStores: cfg.KnownStores != nil,
-		defaultEnrollTTL: pickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
+		defaultEnrollTTL: invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
 		activePins:       make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
 	}
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
@@ -133,20 +134,12 @@ func (s *Service) ActivePendingSecretRefs() []inventory.PendingSecretRef {
 	if s == nil || !s.valid {
 		return nil
 	}
-	out, _ := s.mergePendingRefsExcluding(zeroVal[security.OperationID](), nil)
+	out, _ := s.mergePendingRefsExcluding(invresolve.ZeroVal[security.OperationID](), nil)
 	return out
 }
 
-func validateExtraPending(extra []inventory.PendingSecretRef) error {
-	for i, p := range extra {
-		if !p.Ref.IsValid() {
-			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "ExtraPending"), domi18n.Int("index", i))
-		}
-	}
-	return nil
-}
 func (s *Service) mergePendingRefsExcluding(exclude security.OperationID, extra []inventory.PendingSecretRef) ([]inventory.PendingSecretRef, error) {
-	if err := validateExtraPending(extra); err != nil {
+	if err := invresolve.ValidateExtraPending(extra); err != nil {
 		return nil, err
 	}
 	var out []inventory.PendingSecretRef
@@ -165,6 +158,7 @@ func (s *Service) mergePendingRefsExcluding(exclude security.OperationID, extra 
 	})
 	return out, nil
 }
+
 func (s *Service) requireStoreAndGate(ctx context.Context, risk algebraic.Option[security.RiskLevel]) error {
 	switch {
 	case s == nil || !s.valid:
@@ -177,7 +171,7 @@ func (s *Service) requireStoreAndGate(ctx context.Context, risk algebraic.Option
 		return ErrStoreUnavailable
 	case s.gate == nil:
 		return ErrGateUnavailable
-	case risk.IsSome() && !risk.OrElse(zeroVal[security.RiskLevel]()).IsValid():
+	case risk.IsSome() && !risk.OrElse(invresolve.ZeroVal[security.RiskLevel]()).IsValid():
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RiskLevel"))
 	}
 	return nil
@@ -218,6 +212,7 @@ func runMutate[T any](ctx context.Context, s *Service, action, nodeID, summary s
 	})
 	return out, err
 }
+
 func (s *Service) collectOpenSSHJumpNodes(ctx context.Context) ([]inventory.OpenSSHJumpNode, error) {
 	if s.openSSH == nil {
 		return nil, nil
@@ -226,20 +221,7 @@ func (s *Service) collectOpenSSHJumpNodes(ctx context.Context) ([]inventory.Open
 	if err != nil {
 		return nil, err
 	}
-	return virtualHostsToJumpNodes(vhs)
-}
-func virtualHostsToJumpNodes(vhs []ports.OpenSSHVirtualHost) ([]inventory.OpenSSHJumpNode, error) {
-	out := make([]inventory.OpenSSHJumpNode, 0, len(vhs))
-	for _, vh := range vhs {
-		if vh.IsValid() {
-			jn, err := vh.JumpNode()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, jn)
-		}
-	}
-	return out, nil
+	return invresolve.VirtualHostsToJumpNodes(vhs)
 }
 
 // resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
@@ -266,93 +248,46 @@ func (s *Service) collectLiveVaultKnownStores(ctx context.Context) ([]string, er
 	}
 	return out, nil
 }
+
 func (s *Service) buildValidatedGraph(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) (inventory.Graph, error) {
 	openSSH, err := s.collectOpenSSHJumpNodes(ctx)
 	if err != nil {
-		return zeroVal[inventory.Graph](), err
+		return invresolve.ZeroVal[inventory.Graph](), err
 	}
 	return s.buildValidatedGraphWithOpenSSH(ctx, base, hosts, idents, nodes, openSSH)
 }
+
 func (s *Service) buildValidatedGraphWithOpenSSH(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node, openSSH []inventory.OpenSSHJumpNode) (inventory.Graph, error) {
 	knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(ctx, base)
 	if err != nil {
-		return zeroVal[inventory.Graph](), err
+		return invresolve.ZeroVal[inventory.Graph](), err
 	}
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: hosts, Identities: idents, Nodes: nodes,
-		OpenSSHNodes: filterReachableOpenSSHNodes(nodes, openSSH), KnownStores: knownStores, MaxJumpDepth: s.maxJumpDepth,
+		OpenSSHNodes: invresolve.FilterReachableOpenSSHNodes(nodes, openSSH), KnownStores: knownStores, MaxJumpDepth: s.maxJumpDepth,
 	})
 	if err != nil {
-		return zeroVal[inventory.Graph](), err
+		return invresolve.ZeroVal[inventory.Graph](), err
 	}
 	if authoritative && len(knownStores) == 0 {
 		if err := g.ValidateSecretStores(nil); err != nil {
-			return zeroVal[inventory.Graph](), err
+			return invresolve.ZeroVal[inventory.Graph](), err
 		}
 	}
 	return g, nil
 }
 
-// filterReachableOpenSSHNodes 提取从托管节点 ProxyJump 边按跨命名空间规则可达的 OpenSSH 节点闭包：
-// 既完整阻断跨命名空间 Tarjan 环路、悬空跳板与间接引用删除，又避免外部未引用 ~/.ssh/config 条目死锁创建。
-func filterReachableOpenSSHNodes(nodes []inventory.Node, all []inventory.OpenSSHJumpNode) []inventory.OpenSSHJumpNode {
-	if len(nodes) == 0 || len(all) == 0 {
-		return nil
-	}
-	managed, byAlias := indexManagedNames(nodes), make(map[string]inventory.OpenSSHJumpNode, len(all))
-	for _, on := range all {
-		byAlias[on.Alias()] = on
-	}
-	seen, queue := make(map[string]bool), make([]string, 0)
-	enqueue := func(route option.ProxyRoute, skipManaged bool) {
-		for _, h := range proxyJumpHopHosts(route) {
-			if _, ok := byAlias[h]; ok && (!skipManaged || !managed[h]) && !seen[h] {
-				seen[h], queue = true, append(queue, h)
-			}
-		}
-	}
-	for _, n := range nodes {
-		enqueue(n.EffectiveProxy(), true)
-	}
-	for len(queue) > 0 {
-		cur := byAlias[queue[0]]
-		queue = queue[1:]
-		enqueue(cur.Proxy(), false)
-	}
-	return slices.DeleteFunc(slices.Clone(all), func(on inventory.OpenSSHJumpNode) bool { return !seen[on.Alias()] })
-}
-func indexManagedNames(nodes []inventory.Node) map[string]bool {
-	managed := make(map[string]bool, len(nodes)*2)
-	for _, n := range nodes {
-		managed[n.ID().String()] = true
-		for _, a := range n.Aliases() {
-			managed[a.String()] = true
-		}
-	}
-	return managed
-}
-func proxyJumpHopHosts(route option.ProxyRoute) []string {
-	chain, ok := route.(*option.ProxyJumpChain)
-	if !ok || !chain.IsValid() {
-		return nil
-	}
-	hops := chain.Hops().Slice()
-	out := make([]string, len(hops))
-	for i, h := range hops {
-		out[i] = h.Host()
-	}
-	return out
-}
 func (s *Service) loadSnapshotAt(ctx context.Context, expRev algebraic.Option[ports.Revision]) (ports.InventorySnapshot, error) {
 	snap, err := s.store.Load(ctx)
 	if err != nil {
-		return zeroVal[ports.InventorySnapshot](), err
+		return invresolve.ZeroVal[ports.InventorySnapshot](), err
 	}
 	if exp, ok := expRev.Get(); ok && !snap.Revision().Equal(exp) {
-		return zeroVal[ports.InventorySnapshot](), ports.ErrRevisionConflict
+		return invresolve.ZeroVal[ports.InventorySnapshot](), ports.ErrRevisionConflict
 	}
 	return snap, nil
 }
+
 func (s *Service) commitGraphCAS(ctx context.Context, baseRev ports.Revision, nextGraph inventory.Graph, missingCode string) (fsm.DurabilityStatus, ports.Revision, ports.DurabilityOutcome, string, error) {
 	status, newRev, out, reason, commitErr := credential.CommitGraphCAS(ctx, s.store, baseRev, nextGraph)
 	switch status {
@@ -360,39 +295,17 @@ func (s *Service) commitGraphCAS(ctx context.Context, baseRev ports.Revision, ne
 		return status, newRev, out, "", nil
 	case fsm.DurabilityNotApplied:
 		if errors.Is(commitErr, ports.ErrRevisionConflict) {
-			return status, zeroVal[ports.Revision](), out, "", commitErr
+			return status, invresolve.ZeroVal[ports.Revision](), out, "", commitErr
 		}
-		return status, zeroVal[ports.Revision](), out, "", wrapCommitError(ErrCommitNotApplied, reason, commitErr)
+		return status, invresolve.ZeroVal[ports.Revision](), out, "", invresolve.WrapCommitError(ErrCommitNotApplied, reason, commitErr)
 	case fsm.DurabilityAppliedNotDurable:
-		return status, zeroVal[ports.Revision](), out, "uncertain_durability", wrapCommitError(ErrUncertainDurability, reason, commitErr)
+		return status, invresolve.ZeroVal[ports.Revision](), out, "uncertain_durability", invresolve.WrapCommitError(ErrUncertainDurability, reason, commitErr)
 	default:
-		code := pickIf(out.IsValid() && out.Status() == fsm.DurabilityCommitted && !newRev.IsValid(), missingCode, "commit_outcome_unknown")
-		return fsm.DurabilityOutcomeUnknown, zeroVal[ports.Revision](), out, code, wrapCommitError(ErrCommitOutcomeUnknown, reason, commitErr)
+		code := invresolve.PickIf(out.IsValid() && out.Status() == fsm.DurabilityCommitted && !newRev.IsValid(), missingCode, "commit_outcome_unknown")
+		return fsm.DurabilityOutcomeUnknown, invresolve.ZeroVal[ports.Revision](), out, code, invresolve.WrapCommitError(ErrCommitOutcomeUnknown, reason, commitErr)
 	}
 }
-func wrapCommitError(sentinel error, detail string, cause error) error {
-	if cause != nil {
-		return domi18n.WrapSentinel(sentinel, cause)
-	}
-	if detail != "" {
-		return domi18n.WrapSentinelDetail(sentinel, nil, detail)
-	}
-	return sentinel
-}
-func buildImporterRegistry(raw []ports.FormatImporter) (map[string]ports.FormatImporter, error) {
-	reg := make(map[string]ports.FormatImporter, len(raw))
-	for i, imp := range raw {
-		if imp == nil || strings.TrimSpace(imp.Format()) == "" {
-			return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "Importers"), domi18n.Int("index", i))
-		}
-		name := strings.ToLower(strings.TrimSpace(imp.Format()))
-		if _, dup := reg[name]; dup {
-			return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyUCInvDupImportFormat, domi18n.BoundStr("format", name))
-		}
-		reg[name] = imp
-	}
-	return reg, nil
-}
+
 func normalizeKnownStores(raw []string) ([]string, error) {
 	return credential.NormalizeKnownStores(raw, ErrInvalidConfig)
 }

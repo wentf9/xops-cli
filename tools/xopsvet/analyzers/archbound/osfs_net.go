@@ -14,7 +14,7 @@ import (
 
 type diagAdder func(pos, end token.Pos, msg string)
 
-// checkOSFSNetSymbols 在 core/osfs 层实施四道 fail-closed 的标准库 net 符号防线（RFC v2.3.3 §2.3）。
+// checkOSFSNetSymbols 在 core/osfs（含 winpipe/unixipc 窄 IPC 子层）实施四道 fail-closed 的标准库 net 符号防线（RFC v2.3.3 §2.3）。
 func checkOSFSNetSymbols(pass *analysis.Pass) {
 	if pass.TypesInfo == nil {
 		return

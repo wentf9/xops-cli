@@ -339,27 +339,10 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 }
 
 func (s *Service) validateStartForwardCall(ctx context.Context, req StartForwardRequest) (ports.ForwardBindOptions, error) {
-	var zero ports.ForwardBindOptions
 	if err := s.validateBaseCall(ctx, req.Plan, RequestTTYUnset, req.Risk); err != nil {
-		return zero, err
+		return sessplan.ZeroVal[ports.ForwardBindOptions](), err
 	}
-	if !req.Spec.IsValid() {
-		return zero, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardSpec"))
-	}
-	bindOpts := ports.DefaultForwardBindOptions()
-	if opt, hasOpt := req.BindOptions.Get(); hasOpt {
-		if !opt.IsValid() {
-			return zero, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "BindOptions"))
-		}
-		bindOpts = opt
-	}
-	if req.Spec.Direction() == ports.ForwardTUN && s.cfg.TUNDevice != nil {
-		return bindOpts, nil
-	}
-	if s.cfg.Forwarder == nil {
-		return zero, domi18n.EF(ErrPortUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ForwarderPort"))
-	}
-	return bindOpts, nil
+	return sessplan.ValidateForwardSpecAndBindOpts(req.Spec, req.BindOptions, s.cfg.TUNDevice != nil, s.cfg.Forwarder != nil)
 }
 
 // InspectForward / WithForwardHandle / StopForward 提供受管隧道句柄的状态查询、同步借用与显式释放。

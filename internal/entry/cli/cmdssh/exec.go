@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -96,7 +97,7 @@ func runSingleExec(
 		Stderr:            stderr,
 		RequestTTY:        parsed.requestTTY,
 	})
-	return finishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
+	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }
 
 func runPrivilegedExec(
@@ -147,22 +148,5 @@ func runPrivilegedExec(
 		req.Privilege = privReq
 	}
 	outcome, runErr := client.ExecPrivileged(ctx, req)
-	return finishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
-}
-
-func finishExecOutcome(rt *clikit.Runtime, outcome execution.ExecutionOutcome, runErr error, stdoutText, stderrText string, jsonOut bool) int {
-	loc := rt.Loc()
-	if jsonOut {
-		view, code, _ := clikit.BuildExecOutcomeViewLocalized(loc, outcome, runErr, stdoutText, stderrText)
-		if mErr := clikit.WriteJSON(rt.Stdout, view); mErr != nil {
-			rt.WriteErr(loc.T(i18n.KeyCLIMarshalJSONFailed, i18n.BoundStr("err", loc.RenderError(mErr))))
-			return clikit.ExitGeneral
-		}
-		return code
-	}
-	code, diag, _ := clikit.MapOutcomeToExitLocalized(loc, outcome, runErr)
-	if diag != "" {
-		rt.WriteErr(diag)
-	}
-	return code
+	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }

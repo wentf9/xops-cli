@@ -1,7 +1,7 @@
-// Package sessplan 提供 core/internal/usecase/session 的无状态提权作用域评估、选项/路径展开、
-// 转发绑定拼装、门控请求构造、结果分类与流式事件发射辅助函数。
-//
-// 本包为无环内部子包，不持有 Service 运行态或连接池租约，所有哨兵错误由父包 session 只读重导出以保持指针同一性。
+// Package sessplan 提供 core/internal/usecase/session 的无环内部规划、校验与纯辅助组件：
+// 涵盖提权规划与作用域评估、选项/路径展开、转发绑定拼装、门控请求构造、结果分类与流式事件发射。
+// 有状态并发长会话资源驱动（ManagedPTY / ManagedMuxMaster）归属同级内部子包 sessrt；
+// 本包不持有 Service 运行态或连接池租约，所有哨兵错误由父包 session 只读重导出以保持指针同一性。
 package sessplan
 
 import (

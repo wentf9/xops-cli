@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"errors"
 	"io"
 	"maps"
 	"slices"
@@ -177,7 +176,7 @@ func (s *Service) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSH
 	if err != nil {
 		return SSHForwardsActivationResult{}, err
 	}
-	bindOpts, err := buildPolicyForwardBindOptions(req.Policy)
+	bindOpts, err := sessplan.BuildPolicyForwardBindOptions(req.Policy)
 	if err != nil {
 		return SSHForwardsActivationResult{}, err
 	}
@@ -186,18 +185,6 @@ func (s *Service) ActivateSSHPolicyForwards(ctx context.Context, req ActivateSSH
 		return SSHForwardsActivationResult{valid: true}, nil
 	}
 	return s.activateForwardsLoop(ctx, req, specs, bindOpts, sshPlan.ExitOnForwardFailure())
-}
-
-func buildPolicyForwardBindOptions(pol option.EffectivePolicy) (ports.ForwardBindOptions, error) {
-	opts, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
-		GatewayPorts:          pol.GatewayPorts(),
-		StreamLocalBindUnlink: algebraic.Some(pol.StreamLocalBindUnlink()),
-		StreamLocalBindMask:   algebraic.Some(pol.StreamLocalBindMask()),
-	})
-	if err != nil {
-		return sessplan.ZeroVal[ports.ForwardBindOptions](), domi18n.WrapSentinel(ErrInvalidRequest, err)
-	}
-	return opts, nil
 }
 
 func (s *Service) activateForwardsLoop(
@@ -215,7 +202,7 @@ func (s *Service) activateForwardsLoop(
 			NodeID: req.NodeID, Risk: req.Risk, Approval: req.Approval,
 		})
 		if fErr != nil {
-			if exitOnFailure || ctx.Err() != nil || isHardForwardActivationError(fErr) {
+			if exitOnFailure || ctx.Err() != nil || sessplan.IsHardForwardActivationError(fErr) {
 				s.rollbackStartedForwards(ctx, started)
 				return SSHForwardsActivationResult{}, fErr
 			}
@@ -225,27 +212,6 @@ func (s *Service) activateForwardsLoop(
 		started = append(started, info)
 	}
 	return SSHForwardsActivationResult{started: started, failed: failed, valid: true}, nil
-}
-
-// isHardForwardActivationError 严格区分不可恢复的门控/审批/审计/熔断/参数/取消硬错误与运行期绑定失败；
-// 门控与审计类硬错误单一委托 gate.IsGateError，确保在任何 ExitOnForwardFailure 设置下均立即 LIFO 回滚绝不吞并。
-func isHardForwardActivationError(err error) bool {
-	if gate.IsGateError(err) {
-		return true
-	}
-	for _, target := range [...]error{
-		context.Canceled,
-		context.DeadlineExceeded,
-		ports.ErrNilContext,
-		ErrNilContext,
-		ErrInvalidRequest,
-		ErrServiceNotInitialized,
-	} {
-		if errors.Is(err, target) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) rollbackStartedForwards(ctx context.Context, started []ForwardInfo) {
@@ -304,14 +270,14 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 	if err != nil {
 		return sessionRunSpec{}, err
 	}
-	if err := validateExplicitSessionType(data.SessionType); err != nil {
+	if err := sessplan.ValidateExplicitSessionType(data.SessionType); err != nil {
 		return sessionRunSpec{}, err
 	}
 	ttyMode := req.RequestTTY
 	if ttyMode.IsZero() {
 		ttyMode = RequestTTYMode(data.RequestTTY)
 	}
-	cmdOpt, action, summary, err := s.resolveExplicitSSHCommand(req, data.RemoteCommand, ttyMode)
+	cmdOpt, action, summary, err := sessplan.ResolveExplicitSSHCommand(req.ExplicitCommand, data.RemoteCommand, req.ExecutionOverride, req.NodeExecution, s.cfg.DefaultExecution, sessplan.TTYMode(ttyMode))
 	if err != nil {
 		return sessionRunSpec{}, err
 	}
@@ -324,50 +290,4 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 		extraEnv: data.SetEnv, stdin: stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: ttyMode,
 		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	}, nil
-}
-
-func validateExplicitSessionType(st option.SessionTypeMode) error {
-	switch st {
-	case option.SessionTypeUnset, option.SessionTypeDefault:
-		return nil
-	case option.SessionTypeNone:
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "start_session"), domi18n.Str("state", "session_type_none"))
-	case option.SessionTypeSubsystem:
-		return domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "session_type_subsystem"))
-	default:
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SessionType"))
-	}
-}
-
-func (s *Service) resolveExplicitSSHCommand(
-	req ExplicitSSHSessionRequest,
-	policyRemoteCmd algebraic.Option[string],
-	ttyMode RequestTTYMode,
-) (algebraic.Option[execution.CommandPlan], string, string, error) {
-	if explicitCmd, hasExplicit := req.ExplicitCommand.Get(); hasExplicit {
-		effCmd, err := sessplan.ResolveEffectiveCommand(explicitCmd, req.ExecutionOverride, req.NodeExecution, s.cfg.DefaultExecution)
-		if err != nil {
-			return algebraic.None[execution.CommandPlan](), "", "", err
-		}
-		if err := sessplan.ValidateScriptTTY(effCmd, sessplan.TTYMode(ttyMode)); err != nil {
-			return algebraic.None[execution.CommandPlan](), "", "", err
-		}
-		return algebraic.Some(effCmd), "exec", effCmd.RedactedSummary(), nil
-	}
-	if rcText, hasRC := policyRemoteCmd.Get(); hasRC {
-		prof, err := sessplan.ResolveLaunchProfile(ExecutionInheritanceSpec{
-			CLI: req.ExecutionOverride, Node: req.NodeExecution, Global: s.cfg.DefaultExecution,
-		})
-		if err != nil {
-			return algebraic.None[execution.CommandPlan](), "", "", err
-		}
-		cmd, err := execution.NewCommandPlan(execution.CommandPlanSpec{
-			Kind: execution.PlanKindCommand, Profile: prof, Command: rcText,
-		})
-		if err != nil {
-			return algebraic.None[execution.CommandPlan](), "", "", domi18n.WrapSentinel(ErrInvalidRequest, err)
-		}
-		return algebraic.Some(cmd), "remote_command", cmd.RedactedSummary(), nil
-	}
-	return algebraic.None[execution.CommandPlan](), "shell", "interactive shell", nil
 }

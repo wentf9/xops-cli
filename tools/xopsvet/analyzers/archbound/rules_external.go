@@ -26,6 +26,8 @@ func isAllowedCoreExternalImport(src vetutil.PkgInfo, isTest bool, impPath strin
 		return impPath == "golang.org/x/sys/unix" || impPath == "golang.org/x/sys/windows"
 	case vetutil.LayerCoreOSFSWinPipe:
 		return impPath == "golang.org/x/sys/windows"
+	case vetutil.LayerCoreOSFSUnixIPC:
+		return impPath == "golang.org/x/sys/unix"
 	case vetutil.LayerCoreSSHNetDial, vetutil.LayerCoreSSHNetPriv:
 		return impPath == "golang.org/x/crypto/ssh"
 	case vetutil.LayerCoreSSHNetOther:

@@ -2,12 +2,10 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/http"
 
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
@@ -76,21 +74,24 @@ func (e *Engine) CloseGUISession(ctx context.Context, handle plan.ManagedHandle[
 	return runOpErr(e, ctx, func(c context.Context) error { return e.observability.CloseGUISession(c, handle) })
 }
 func registerChild[T comparable](e *Engine, m map[T]struct{}, item T, rollback func()) error {
-	e.opMu.Lock()
-	if e.closing {
-		e.opMu.Unlock()
+	if err := e.lifecycle.WithLock(func(closing bool) error {
+		if closing {
+			return ErrEngineClosed
+		}
+		m[item] = struct{}{}
+		return nil
+	}); err != nil {
 		rollback()
-		return ErrEngineClosed
+		return err
 	}
-	m[item] = struct{}{}
-	e.opMu.Unlock()
 	return nil
 }
 func unregisterChild[T comparable](e *Engine, m map[T]struct{}, item T) {
-	if e != nil {
-		e.opMu.Lock()
-		delete(m, item)
-		e.opMu.Unlock()
+	if e != nil && e.lifecycle != nil {
+		_ = e.lifecycle.WithLock(func(bool) error {
+			delete(m, item)
+			return nil
+		})
 	}
 }
 func (e *Engine) checkReadyForChild() error {
@@ -184,7 +185,7 @@ func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 		PruneSupersededJournals: cfg.PruneSupersededJournals, FailOnCorruptJournal: cfg.FailOnCorruptJournal,
 	})
 	if err != nil {
-		return nil, mapMCPError(err)
+		return nil, engineutil.MapMCPError(err)
 	}
 	srv := &MCPServer{eng: e, inner: inner, valid: true}
 	if err = registerChild(e, e.mcpServers, srv, func() { _ = inner.Close(context.Background()) }); err != nil {
@@ -201,10 +202,10 @@ func (s *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	return runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeStdio(ctx, in, out) })
 }
 func (s *MCPServer) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
-	return mapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeHTTPListener(ctx, ln) }))
+	return engineutil.MapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeHTTPListener(ctx, ln) }))
 }
 func (s *MCPServer) ListenAndServeHTTP(ctx context.Context, addr string) error {
-	return mapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ListenAndServeHTTP(ctx, addr) }))
+	return engineutil.MapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ListenAndServeHTTP(ctx, addr) }))
 }
 func (s *MCPServer) Handler() http.Handler {
 	if s == nil || !s.valid {
@@ -228,15 +229,6 @@ func (s *MCPServer) PublicURL() string {
 	return s.inner.PublicURL()
 }
 
-func mapMCPError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, mcpruntime.ErrInvalidConfig) && !errors.Is(err, ErrInvalidConfig) {
-		err = domi18n.WrapSentinel(ErrInvalidConfig, err, mcpruntime.ErrInvalidConfig)
-	}
-	return mapEngineError(err)
-}
 func (s *MCPServer) StartupReport() MCPStartupReport {
 	if s == nil || !s.valid {
 		return zeroVal[MCPStartupReport]()

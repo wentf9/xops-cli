@@ -1,13 +1,15 @@
 // Package ports 定义 XOps v2 六边形核心的全部出站端口契约（公开契约 2，ADR-002 / ADR-003）。
 //
-// 本包仅允许依赖 core/domain/** 与受控标准库，严禁引入 core/internal/**、core/osfs、core/conc、
-// core/events、testing 或具体协议实现库；全作用域闭包（//xops:syncclosure + //xops:borrowed）、
-// 双模态本地 FS 隔离（ScopedRootFS vs OperatorReadFS）、失败关闭零值与严格 json/v2 编解码均由本包确立。
+// 本包、公开只读叶包 portval 及无环内部叶包 internal/portscheck 仅允许依赖 core/domain/** 与受控标准库，
+// 严禁引入 core/internal/**、core/osfs、core/conc、core/events、testing 或具体协议实现库；
+// 全作用域闭包（//xops:syncclosure + //xops:borrowed）、双模态本地 FS 隔离（ScopedRootFS vs OperatorReadFS）、
+// 失败关闭零值与严格 json/v2 编解码均由本包确立。
 package ports
 
 import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/ports/internal/portscheck"
+	"github.com/wentf9/xops-cli/core/ports/portval"
 )
 
 const (
@@ -15,13 +17,14 @@ const (
 	maxPortDetailBytes = portscheck.MaxDetailBytes
 )
 
-// 本包导出的规范化哨兵错误，供用例、连接池、能力门控、宿主适配器、仿真器与 TCK 统一以 errors.Is 判定。
+// 本包导出的规范化哨兵错误，供用例、连接池、能力门控、宿主适配器、仿真器与 TCK 统一以 errors.Is 判定
+// （与公开子包 portval 共享的哨兵保持同源指针同一性）。
 var (
 	// 通用契约与参数错误。
 	ErrNilContext       = domi18n.Sentinel(domi18n.KeyPortsNilContext)
 	ErrNilCallback      = domi18n.Sentinel(domi18n.KeyPortsNilCallback)
-	ErrNilReceiver      = domi18n.Sentinel(domi18n.KeyPortsNilReceiver)
-	ErrInvalidArgument  = domi18n.Sentinel(domi18n.KeyPortsInvalidArgument)
+	ErrNilReceiver      = portval.ErrNilReceiver
+	ErrInvalidArgument  = portval.ErrInvalidArgument
 	ErrUnsupported      = domi18n.Sentinel(domi18n.KeyPortsUnsupported)
 	ErrClosed           = domi18n.Sentinel(domi18n.KeyPortsClosed)
 	ErrNotFound         = domi18n.Sentinel(domi18n.KeyPortsNotFound)
@@ -30,9 +33,9 @@ var (
 	ErrLimitExceeded    = domi18n.Sentinel(domi18n.KeyPortsLimitExceeded)
 	// 配置存储、CAS 与持久化结果错误。
 	ErrRevisionConflict  = domi18n.Sentinel(domi18n.KeyPortsRevisionConflict)
-	ErrCorruptData       = domi18n.Sentinel(domi18n.KeyPortsCorruptData)
-	ErrInvalidRevision   = domi18n.Sentinel(domi18n.KeyPortsInvalidRevision)
-	ErrInvalidDurability = domi18n.Sentinel(domi18n.KeyPortsInvalidDurability)
+	ErrCorruptData       = portval.ErrCorruptData
+	ErrInvalidRevision   = portval.ErrInvalidRevision
+	ErrInvalidDurability = portval.ErrInvalidDurability
 	// 本地双模态文件系统与文件锁错误。
 	ErrInvalidLockMode   = domi18n.Sentinel(domi18n.KeyPortsInvalidLockMode)
 	ErrInvalidReadLimits = domi18n.Sentinel(domi18n.KeyPortsInvalidReadLimits)
@@ -63,5 +66,5 @@ var (
 	ErrInteractionUnavailable   = domi18n.Sentinel(domi18n.KeyPortsInteractionUnavail)
 	ErrInteractionCanceled      = domi18n.Sentinel(domi18n.KeyPortsInteractionCanceled)
 	ErrEntropyShortRead         = domi18n.Sentinel(domi18n.KeyPortsEntropyShortRead)
-	ErrInvalidTTYSize           = domi18n.Sentinel(domi18n.KeyPortsInvalidTTYSize)
+	ErrInvalidTTYSize           = portval.ErrInvalidTTYSize
 )

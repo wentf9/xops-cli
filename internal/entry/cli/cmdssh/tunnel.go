@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -67,10 +68,10 @@ func runTunnelWithRunner(
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
-	defer func() { reportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
-	announceActiveSession(rt, jsonOut, parsed.target, infos, nil)
+	defer func() { sshfmt.ReportCleanupError(rt, stopForwards(ctx, client, infos), &exitCode) }()
+	sshfmt.AnnounceActiveSession(rt, jsonOut, parsed.target, infos, nil)
 	if err := waitForwards(ctx, infos, nil); err != nil {
-		return failAfterAnnounce(rt, jsonOut, err)
+		return sshfmt.FailAfterAnnounce(rt, jsonOut, err)
 	}
 	return clikit.ExitOK
 }

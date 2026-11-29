@@ -13,6 +13,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -69,11 +70,11 @@ func TestBorrowedHandleExpirySentinels(t *testing.T) {
 	assertHandleExpired(t, "lockedFile.Stat", err)
 
 	var off atomic.Bool
-	_, err = (&borrowedReader{r: bytes.NewReader([]byte("hi")), active: &off}).Read(buf[:])
+	_, err = osfsutil.NewBorrowedReader(bytes.NewReader([]byte("hi")), 0, false, &off).Read(buf[:])
 	assertHandleExpired(t, "borrowedReader.Read", err)
-	_, err = (&borrowedReader{r: bytes.NewReader([]byte("hi")), active: &off}).ReadAt(buf[:], 0)
+	_, err = osfsutil.NewBorrowedReader(bytes.NewReader([]byte("hi")), 0, false, &off).ReadAt(buf[:], 0)
 	assertHandleExpired(t, "borrowedReader.ReadAt", err)
-	_, err = (&borrowedWriter{w: io.Discard, active: &off}).Write([]byte("hi"))
+	_, err = osfsutil.NewBorrowedWriter(io.Discard, &off).Write([]byte("hi"))
 	assertHandleExpired(t, "borrowedWriter.Write", err)
 
 	slot := &SocketSlot{}
@@ -87,7 +88,7 @@ func TestBorrowedHandleExpirySentinels(t *testing.T) {
 func TestBorrowedReaderDetectsRuntimeGrowthPastLimit(t *testing.T) {
 	var on atomic.Bool
 	on.Store(true)
-	br := &borrowedReader{r: bytes.NewReader([]byte("12345")), remaining: 4, maxBytes: 4, limited: true, active: &on}
+	br := osfsutil.NewBorrowedReader(bytes.NewReader([]byte("12345")), 4, true, &on)
 	_, err := io.ReadAll(br)
 	if !errors.Is(err, ports.ErrLimitExceeded) {
 		t.Fatalf("超限增长读取 = %v, 期望 ErrLimitExceeded", err)
@@ -99,7 +100,7 @@ func TestBorrowedReaderDetectsRuntimeGrowthPastLimit(t *testing.T) {
 	if _, raErr := br.ReadAt(chunk[:2], 4); !errors.Is(raErr, ports.ErrLimitExceeded) {
 		t.Fatalf("超限增长 ReadAt(4..6) = %v, 期望 ErrLimitExceeded", raErr)
 	}
-	exact := &borrowedReader{r: bytes.NewReader([]byte("1234")), remaining: 4, maxBytes: 4, limited: true, active: &on}
+	exact := osfsutil.NewBorrowedReader(bytes.NewReader([]byte("1234")), 4, true, &on)
 	if n, raErr := exact.ReadAt(chunk[:], 0); !errors.Is(raErr, io.EOF) || n != 4 || string(chunk[:4]) != "1234" {
 		t.Fatalf("边界内 ReadAt = (%d, %q, %v), 期望 (4, 1234, EOF)", n, string(chunk[:n]), raErr)
 	}

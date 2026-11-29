@@ -4,7 +4,6 @@ package osfs
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -186,13 +185,8 @@ func verifyPrivateFileFDUnix(fd int, rel string, maxBytes int64) (int64, error) 
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return 0, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
 	}
-	if euid := os.Geteuid(); euid < 0 || uint64(st.Uid) != uint64(euid) {
-		return 0, domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions, domi18n.KeyCommonMismatch,
-			domi18n.Str("field", "uid"), domi18n.Int("expected", euid), domi18n.Uint64("actual", uint64(st.Uid)))
-	}
-	if perm := fs.FileMode(st.Mode) & fs.ModePerm; perm&0o077 != 0 {
-		return 0, domi18n.WrapS(ports.ErrPermissionDenied, ErrInsecurePermissions, domi18n.KeyCommonPermInvalid,
-			domi18n.Str("perm", fmt.Sprintf("0%03o", perm)))
+	if err := osfsutil.CheckUnixPrivateOwnerAndMode(st.Uid, os.Geteuid(), fs.FileMode(st.Mode), ErrInsecurePermissions); err != nil {
+		return 0, err
 	}
 	if err := osfsutil.CheckReadSizeLimit(rel, st.Size, maxBytes); err != nil {
 		return 0, err

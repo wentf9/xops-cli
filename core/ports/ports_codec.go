@@ -154,9 +154,6 @@ func (m PrivilegeMethod) AppendText(b []byte) ([]byte, error) { return ea(b, m) 
 func (m PrivilegeMethod) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
 func (m *PrivilegeMethod) UnmarshalText(t []byte) error       { return eu(m, t) }
 
-func decodeDurWire(w pc.DurWire[Revision]) (DurabilityOutcome, error) {
-	return pc.DecodeDurabilityWire(w, ErrInvalidDurability, NewDurabilityCommitted, NewDurabilityNotApplied, NewDurabilityAppliedNotDurable, NewDurabilityOutcomeUnknown)
-}
 func decFwd(w pc.FwdWire[ForwardDirection, ForwardEndpointKind, TUNSpec]) (ForwardSpec, error) {
 	return pc.DecodeForwardWire(w, w.Direction == ForwardTUN, w.BindKind == ForwardEndpointInvalid, w.TargetKind == ForwardEndpointInvalid, ErrInvalidArgument, NewTypedForwardSpec, NewForwardTUNSpec, func(s ForwardSpec) (string, string) { return s.BindAddr(), s.TargetAddr() })
 }
@@ -175,21 +172,7 @@ func decPubKey(w pc.PubKeyWire) (PublicKeyInfo, error) {
 	return NewPublicKeyInfo(PublicKeyInfoSpec{w.Algorithm, w.Fingerprint, blob, w.Comment})
 }
 
-// MarshalJSONTo 与 UnmarshalJSONFrom 实现全包不可变值对象的严格 json/v2 编解码。
-func (d DurabilityOutcome) MarshalJSONTo(e jEnc) error {
-	return encE(e, d.IsValid(), ErrInvalidDurability, pc.DurWire[Revision]{Status: d.status, Revision: d.revision, Detail: d.detail})
-}
-func (d *DurabilityOutcome) UnmarshalJSONFrom(c jDec) error {
-	return decE(d, c, ErrInvalidDurability, decodeDurWire)
-}
-func (h OpenSSHVirtualHost) MarshalJSONTo(e jEnc) error {
-	return enc(e, h.IsValid(), pc.VHostWire{Alias: h.s.Alias, SourceFile: h.s.SourceFile, Endpoint: h.s.Endpoint, User: h.s.User, Proxy: pc.ProxyRouteWire{R: h.s.Proxy}, Layer: h.s.Layer})
-}
-func (h *OpenSSHVirtualHost) UnmarshalJSONFrom(c jDec) error {
-	return dec(h, c, func(w pc.VHostWire) (OpenSSHVirtualHost, error) {
-		return NewOpenSSHVirtualHost(OpenSSHVirtualHostSpec{w.Alias, w.SourceFile, w.Endpoint, w.User, w.Proxy.R, w.Layer})
-	})
-}
+// MarshalJSONTo 与 UnmarshalJSONFrom 实现本包保留不可变值对象的严格 json/v2 编解码（portval 值对象编解码归属 portval）。
 func (l ReadLimits) MarshalJSONTo(e jEnc) error {
 	return encE(e, l.IsValid(), ErrInvalidReadLimits, pc.LimWire{MaxBytes: l.maxBytes})
 }
@@ -290,41 +273,5 @@ func (r *CrashReconcileReport) UnmarshalJSONFrom(c jDec) error {
 		return w.ScannedLocks.IsSome() && w.LiveLocksSkipped.IsSome() && w.DeadLocksClaimed.IsSome()
 	}, func(w pc.CrashRepWire) (CrashReconcileReport, error) {
 		return NewCrashReconcileReport(CrashReconcileReportSpec{pc.UnwrapOpt(w.ScannedLocks), pc.UnwrapOpt(w.LiveLocksSkipped), pc.UnwrapOpt(w.DeadLocksClaimed), w.AbortedOperations})
-	})
-}
-func (i LocalIdentityInfo) MarshalJSONTo(e jEnc) error      { return enc(e, i.IsValid(), i.s) }
-func (i *LocalIdentityInfo) UnmarshalJSONFrom(c jDec) error { return dec(i, c, NewLocalIdentityInfo) }
-func (s TerminalSize) MarshalJSONTo(e jEnc) error {
-	return encE(e, s.IsValid(), ErrInvalidTTYSize, pc.TermSizeWire{Cols: s.cols, Rows: s.rows})
-}
-func (s *TerminalSize) UnmarshalJSONFrom(c jDec) error {
-	return decE(s, c, ErrInvalidTTYSize, func(w pc.TermSizeWire) (TerminalSize, error) { return NewTerminalSize(w.Cols, w.Rows) })
-}
-func (p ProcessSpec) MarshalJSONTo(e jEnc) error {
-	return enc(e, p.IsValid(), ProcessSpecInput{p.command, p.args, p.workDir, p.Env(), p.timeout, pc.SomeOpt(p.maxOutputBytes)})
-}
-func (p *ProcessSpec) UnmarshalJSONFrom(c jDec) error {
-	return decReq(p, c, ErrInvalidArgument, "max_output_bytes", func(w ProcessSpecInput) bool { return w.MaxOutputBytes.IsSome() }, NewProcessSpec)
-}
-func (r SecretPromptRequest) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), SecretPromptRequestSpec{Title: r.core.Title, Prompt: r.core.Prompt, Subject: r.core.Subject, AllowEmpty: r.core.AllowEmpty, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
-}
-func (r *SecretPromptRequest) UnmarshalJSONFrom(c jDec) error {
-	return dec(r, c, NewSecretPromptRequest)
-}
-func (r ConfirmRequest) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), ConfirmRequestSpec{Title: r.core.Title, Message: r.core.Prompt, Subject: r.core.Subject, Risk: r.risk, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
-}
-func (r *ConfirmRequest) UnmarshalJSONFrom(c jDec) error { return dec(r, c, NewConfirmRequest) }
-func (r TextPromptRequest) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), TextPromptRequestSpec{Title: r.core.Title, Prompt: r.core.Prompt, Subject: r.core.Subject, AllowEmpty: r.core.AllowEmpty, TitleMessage: r.core.TitleMsg, BodyMessage: r.core.BodyMsg})
-}
-func (r *TextPromptRequest) UnmarshalJSONFrom(c jDec) error { return dec(r, c, NewTextPromptRequest) }
-func (r ApprovalDecisionResponse) MarshalJSONTo(e jEnc) error {
-	return enc(e, r.IsValid(), pc.ApprovalRespWire{Verdict: pc.SomeOpt(r.verdict), EnvelopeDigest: r.envelopeDigest, Comment: r.comment})
-}
-func (r *ApprovalDecisionResponse) UnmarshalJSONFrom(c jDec) error {
-	return decReq(r, c, ErrInvalidArgument, "verdict", func(w pc.ApprovalRespWire) bool { return w.Verdict.IsSome() }, func(w pc.ApprovalRespWire) (ApprovalDecisionResponse, error) {
-		return NewApprovalDecisionResponse(pc.UnwrapOpt(w.Verdict), w.EnvelopeDigest, w.Comment)
 	})
 }

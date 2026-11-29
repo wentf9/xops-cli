@@ -183,3 +183,29 @@ func AtomicReplaceWithSidecarLock(ctx context.Context, root ports.RootHandle, de
 	}
 	return osfsutil.AtomicReplaceWithSidecarLock(ctx, root, dest, perm, func(w io.Writer) error { return fn(w) })
 }
+
+func checkLstatKind(root *os.Root, rel string, wantDir, allowMissing bool) (os.FileInfo, error) {
+	lst, err := root.Lstat(rel)
+	if err != nil {
+		return nil, osfsutil.PickIf[error](allowMissing && errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
+	}
+	if err := osfsutil.CheckLstatInfo(rel, lst, wantDir); err != nil {
+		return nil, err
+	}
+	return lst, nil
+}
+
+func verifyRegularSameFile(root *os.Root, rel string, f *os.File, allowMissing bool) (bool, error) {
+	openSt, err := f.Stat()
+	if err != nil {
+		return false, osfsutil.MapOSError(err)
+	}
+	if !openSt.Mode().IsRegular() {
+		return false, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
+	}
+	pathSt, err := checkLstatKind(root, rel, false, allowMissing)
+	if err != nil || pathSt == nil {
+		return false, err
+	}
+	return os.SameFile(openSt, pathSt), nil
+}

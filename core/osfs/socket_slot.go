@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
+	"github.com/wentf9/xops-cli/core/osfs/internal/unixipc"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -57,27 +58,10 @@ func (c PeerCred) Equal(o PeerCred) bool          { return c.valid && o.valid &&
 
 // QueryUnixPeerCred / VerifyUnixPeerCurrentUser 通过内核套接字选项查询或强校验对端身份（fail-closed）。
 func QueryUnixPeerCred(c *net.UnixConn) (PeerCred, error) {
-	return runPeerCredControl(c, queryPeerCredFD)
+	return unixipc.RunUnixRawControl(c, queryPeerCredFD, ErrUnauthorizedPeer)
 }
 func VerifyUnixPeerCurrentUser(c *net.UnixConn) (PeerCred, error) {
-	return runPeerCredControl(c, verifyPeerCurrentUserFD)
-}
-
-//xops:syncclosure
-func runPeerCredControl(conn *net.UnixConn, op func(fd uintptr) (PeerCred, error)) (PeerCred, error) {
-	if conn == nil {
-		return PeerCred{}, osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "unix_conn")
-	}
-	rawConn, err := conn.SyscallConn()
-	if err != nil {
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "SyscallConn")
-	}
-	var cred PeerCred
-	var opErr error
-	if ctrlErr := rawConn.Control(func(fd uintptr) { cred, opErr = op(fd) }); ctrlErr != nil {
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, ctrlErr, "RawConn.Control")
-	}
-	return cred, opErr
+	return unixipc.RunUnixRawControl(c, verifyPeerCurrentUserFD, ErrUnauthorizedPeer)
 }
 
 // SocketPeerPolicy 声明本地 AF_UNIX 套接字监听器的跨用户对端接入策略。
@@ -130,13 +114,7 @@ func DefaultSocketSlotOptions() SocketSlotOptions {
 
 // EffectiveFilePerm 返回归一后的有效套接字权限位（零值返回 0o600，含非法特殊权限位返回 0）。
 func (o SocketSlotOptions) EffectiveFilePerm() fs.FileMode {
-	if o.FilePerm == 0 {
-		return defaultFilePerm
-	}
-	if o.FilePerm&^fs.ModePerm != 0 {
-		return 0
-	}
-	return o.FilePerm
+	return osfsutil.EffectiveSocketFilePerm(o.FilePerm)
 }
 
 // EffectivePeerPolicy 返回归一后的有效对端接入策略（零值与未知值一律 fail-closed 收敛为 SocketPeerOwnerOnly）。
@@ -171,14 +149,22 @@ func (s *SocketSlot) Path() ControlSocketPath {
 }
 func (s *SocketSlot) Listener() net.Listener {
 	if s == nil {
-		return &borrowedUnixListener{}
+		return &unixipc.BorrowedUnixListener{}
 	}
-	return &borrowedUnixListener{
-		ln:         s.ln,
-		active:     &s.active,
-		peerPolicy: s.peerPolicy,
-		targetAddr: &net.UnixAddr{Net: "unix", Name: s.path.NativePath()},
+	// 与 AcceptVerified 同源 fail-closed 核验对端用户凭证，确保未显式放权时绝无未授权接入旁路。
+	acceptFn := func(conn *net.UnixConn, err error) (*net.UnixConn, error) {
+		c, _, vErr := verifyUnixConnPeer(conn, err)
+		return c, vErr
 	}
+	if s.peerPolicy == SocketPeerFilesystemPerm {
+		acceptFn = func(conn *net.UnixConn, err error) (*net.UnixConn, error) {
+			if err != nil {
+				return nil, osfsutil.MapOSError(err)
+			}
+			return conn, nil
+		}
+	}
+	return unixipc.NewBorrowedUnixListener(s.ln, &s.active, &net.UnixAddr{Net: "unix", Name: s.path.NativePath()}, acceptFn)
 }
 
 // AcceptVerified 接受本地 AF_UNIX 连接并强制核验对端用户身份（无视 PeerPolicy，失败立即关连并返回 ErrUnauthorizedPeer）。
@@ -247,7 +233,7 @@ func releaseSocketSlot(path ControlSocketPath, origID socketFileID, uln *net.Uni
 		withSocketDirLockOS,
 		path.Dir(),
 		func() error { return unlinkSameSocket(path.NativePath(), origID) },
-		func() error { return closeUnixListenerSafe(uln) },
+		func() error { return unixipc.CloseUnixListenerSafe(uln) },
 		isSocketUnlinkRetryableOS,
 	)
 }
@@ -262,14 +248,7 @@ func ProbeStaleUnixSocket(ctx context.Context, path ControlSocketPath) (SocketPr
 			id, s, iErr := inspectSocketEntryOS(path.NativePath())
 			return id, uint8(s), iErr
 		},
-		func(pCtx context.Context) error {
-			var dialer net.Dialer
-			conn, dErr := dialer.DialUnix(pCtx, "unix", nil, &net.UnixAddr{Net: "unix", Name: path.NativePath()})
-			if dErr == nil {
-				_ = conn.Close()
-			}
-			return dErr
-		},
+		func(pCtx context.Context) error { return unixipc.DialUnixProbe(pCtx, path.NativePath()) },
 		isConnRefusedOS, sameSocketFileID)
 	return SocketProbeStatus(st), err
 }
@@ -342,55 +321,4 @@ func cleanupSocketBind(uln *net.UnixListener, addr string, err error) error {
 	_ = uln.Close()
 	_ = os.Remove(addr)
 	return err
-}
-func closeUnixListenerSafe(uln *net.UnixListener) error {
-	if uln == nil {
-		return nil
-	}
-	err := uln.Close()
-	return osfsutil.PickIf[error](errors.Is(err, net.ErrClosed), nil, err)
-}
-
-type borrowedUnixListener struct {
-	ln         *net.UnixListener
-	active     *atomic.Bool
-	peerPolicy SocketPeerPolicy
-	targetAddr *net.UnixAddr
-}
-
-func (b *borrowedUnixListener) isActive() bool {
-	return b != nil && b.active != nil && b.active.Load() && b.ln != nil
-}
-func (b *borrowedUnixListener) Accept() (net.Conn, error) {
-	if !b.isActive() {
-		return nil, ports.ErrHandleExpired
-	}
-	if b.peerPolicy == SocketPeerFilesystemPerm {
-		conn, err := b.ln.AcceptUnix()
-		if err != nil {
-			return nil, osfsutil.MapOSError(err)
-		}
-		return conn, nil
-	}
-	// 与 AcceptVerified 同源 fail-closed 核验对端用户凭证，确保未显式放权时绝无未授权接入旁路。
-	conn, _, err := verifyUnixConnPeer(b.ln.AcceptUnix())
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
-}
-func (b *borrowedUnixListener) Close() error {
-	if !b.isActive() {
-		return ports.ErrHandleExpired
-	}
-	return b.ln.Close()
-}
-func (b *borrowedUnixListener) Addr() net.Addr {
-	if b != nil && b.targetAddr != nil {
-		return b.targetAddr
-	}
-	if b == nil || b.ln == nil {
-		return &net.UnixAddr{Net: "unix"}
-	}
-	return b.ln.Addr()
 }

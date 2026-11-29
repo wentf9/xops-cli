@@ -123,10 +123,12 @@ func isCoreBasicLayerAllowed(src, dst vetutil.Layer) bool {
 	case vetutil.LayerCoreOSFS:
 		return slices.Contains([]vetutil.Layer{
 			vetutil.LayerCoreDomain, vetutil.LayerCorePorts,
-			vetutil.LayerCoreOSFS, vetutil.LayerCoreOSFSWinPipe, vetutil.LayerCoreOSFSInternal,
+			vetutil.LayerCoreOSFS, vetutil.LayerCoreOSFSWinPipe, vetutil.LayerCoreOSFSUnixIPC, vetutil.LayerCoreOSFSInternal,
 		}, dst)
 	case vetutil.LayerCoreOSFSWinPipe:
 		return dst == vetutil.LayerCoreOSFSWinPipe
+	case vetutil.LayerCoreOSFSUnixIPC:
+		return dst == vetutil.LayerCoreDomain || dst == vetutil.LayerCorePorts || dst == vetutil.LayerCoreOSFSUnixIPC
 	case vetutil.LayerCoreOSFSInternal:
 		return dst == vetutil.LayerCoreDomain || dst == vetutil.LayerCorePorts || dst == vetutil.LayerCoreOSFSInternal
 	case vetutil.LayerCoreFoundationActor:
@@ -151,7 +153,7 @@ func isCoreRuntimeOrRootLayerAllowed(src, dst vetutil.Layer) bool {
 		// 生产核心门面禁止引入 tck、sim、core/osfs 内部子层及任何未登记 core/foundation 层。
 		return vetutil.IsCoreLayer(dst) && !isUnregisteredCoreLayer(dst) &&
 			dst != vetutil.LayerCorePortsTCK && dst != vetutil.LayerCoreSim &&
-			dst != vetutil.LayerCoreOSFSWinPipe && dst != vetutil.LayerCoreOSFSInternal
+			dst != vetutil.LayerCoreOSFSWinPipe && dst != vetutil.LayerCoreOSFSUnixIPC && dst != vetutil.LayerCoreOSFSInternal
 	default:
 		return isHostOrEntryLayerAllowed(src, dst)
 	}

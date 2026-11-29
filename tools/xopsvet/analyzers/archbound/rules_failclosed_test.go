@@ -6,7 +6,7 @@ import (
 	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetutil"
 )
 
-func TestCheckImportAllowedOSFSThreeLayerTCB(t *testing.T) {
+func TestCheckImportAllowedOSFSFourLayerTCB(t *testing.T) {
 	mod := vetutil.ModulePrefix
 	tests := []struct {
 		name    string
@@ -15,8 +15,9 @@ func TestCheckImportAllowedOSFSThreeLayerTCB(t *testing.T) {
 		impPath string
 		wantOK  bool
 	}{
-		// LayerCoreOSFS 允许导入 winpipe 与 osfsutil 及 x/sys/{unix,windows}
+		// LayerCoreOSFS 允许导入 winpipe、unixipc 与 osfsutil 及 x/sys/{unix,windows}
 		{name: "osfs_allows_winpipe", pkgPath: mod + "/core/osfs", impPath: mod + "/core/osfs/internal/winpipe", wantOK: true},
+		{name: "osfs_allows_unixipc", pkgPath: mod + "/core/osfs", impPath: mod + "/core/osfs/internal/unixipc", wantOK: true},
 		{name: "osfs_allows_osfsutil", pkgPath: mod + "/core/osfs", impPath: mod + "/core/osfs/internal/osfsutil", wantOK: true},
 		{name: "osfs_allows_xsys_unix", pkgPath: mod + "/core/osfs", impPath: "golang.org/x/sys/unix", wantOK: true},
 		{name: "osfs_allows_xsys_windows", pkgPath: mod + "/core/osfs", impPath: "golang.org/x/sys/windows", wantOK: true},
@@ -34,8 +35,36 @@ func TestCheckImportAllowedOSFSThreeLayerTCB(t *testing.T) {
 		{name: "winpipe_denies_reflect", pkgPath: mod + "/core/osfs/internal/winpipe", impPath: "reflect", wantOK: false},
 		{name: "winpipe_denies_filepath", pkgPath: mod + "/core/osfs/internal/winpipe", impPath: "path/filepath", wantOK: false},
 		{name: "winpipe_denies_domain", pkgPath: mod + "/core/osfs/internal/winpipe", impPath: mod + "/core/domain/pathalg", wantOK: false},
+		{name: "winpipe_denies_unixipc", pkgPath: mod + "/core/osfs/internal/winpipe", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
 		{name: "winpipe_denies_osfsutil", pkgPath: mod + "/core/osfs/internal/winpipe", impPath: mod + "/core/osfs/internal/osfsutil", wantOK: false},
 		{name: "winpipe_test_denies_tck", pkgPath: mod + "/core/osfs/internal/winpipe", isTest: true, impPath: mod + "/core/ports/tck", wantOK: false},
+		// LayerCoreOSFSUnixIPC 最小权限边界（对 os/os/* 比 winpipe 更严）
+		{name: "unixipc_allows_xsys_unix", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "golang.org/x/sys/unix", wantOK: true},
+		{name: "unixipc_allows_net", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "net", wantOK: true},
+		{name: "unixipc_allows_domain", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/domain/i18n", wantOK: true},
+		{name: "unixipc_allows_ports", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/ports", wantOK: true},
+		{name: "unixipc_allows_self_subpkg", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/osfs/internal/unixipc/sub", wantOK: true},
+		{name: "unixipc_denies_os", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "os", wantOK: false},
+		{name: "unixipc_denies_os_exec", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "os/exec", wantOK: false},
+		{name: "unixipc_denies_os_signal", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "os/signal", wantOK: false},
+		{name: "unixipc_denies_net_http", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "net/http", wantOK: false},
+		{name: "unixipc_denies_xsys_windows", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "golang.org/x/sys/windows", wantOK: false},
+		{name: "unixipc_denies_other_thirdparty", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "example.com/thirdparty", wantOK: false},
+		{name: "unixipc_denies_syscall", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "syscall", wantOK: false},
+		{name: "unixipc_denies_unsafe", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "unsafe", wantOK: false},
+		{name: "unixipc_denies_reflect", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "reflect", wantOK: false},
+		{name: "unixipc_denies_crypto_tls", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "crypto/tls", wantOK: false},
+		{name: "unixipc_denies_log_syslog", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "log/syslog", wantOK: false},
+		{name: "unixipc_denies_plugin", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "plugin", wantOK: false},
+		{name: "unixipc_denies_embed", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "embed", wantOK: false},
+		{name: "unixipc_denies_filepath", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: "path/filepath", wantOK: false},
+		{name: "unixipc_denies_parent_osfs", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/osfs", wantOK: false},
+		{name: "unixipc_denies_winpipe", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/osfs/internal/winpipe", wantOK: false},
+		{name: "unixipc_denies_osfsutil", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/osfs/internal/osfsutil", wantOK: false},
+		{name: "unixipc_denies_events", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/events", wantOK: false},
+		{name: "unixipc_denies_conc", pkgPath: mod + "/core/osfs/internal/unixipc", impPath: mod + "/core/conc", wantOK: false},
+		{name: "unixipc_test_denies_tck", pkgPath: mod + "/core/osfs/internal/unixipc", isTest: true, impPath: mod + "/core/ports/tck", wantOK: false},
+		{name: "unixipc_test_denies_os", pkgPath: mod + "/core/osfs/internal/unixipc", isTest: true, impPath: "os", wantOK: false},
 		// LayerCoreOSFSInternal（含 osfsutil）默认零特权纯辅助边界
 		{name: "osfsutil_allows_domain", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: mod + "/core/domain/pathalg", wantOK: true},
 		{name: "osfsutil_allows_ports", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: mod + "/core/ports", wantOK: true},
@@ -57,12 +86,17 @@ func TestCheckImportAllowedOSFSThreeLayerTCB(t *testing.T) {
 		{name: "osfsutil_denies_xsys_windows", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: "golang.org/x/sys/windows", wantOK: false},
 		{name: "osfsutil_denies_parent_osfs", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: mod + "/core/osfs", wantOK: false},
 		{name: "osfsutil_denies_winpipe", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: mod + "/core/osfs/internal/winpipe", wantOK: false},
+		{name: "osfsutil_denies_unixipc", pkgPath: mod + "/core/osfs/internal/osfsutil", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
 		{name: "osfsutil_test_denies_tck", pkgPath: mod + "/core/osfs/internal/osfsutil", isTest: true, impPath: mod + "/core/ports/tck", wantOK: false},
 		// 外部层禁止穿透导入 osfs 内部子包
 		{name: "engine_denies_osfsutil", pkgPath: mod + "/core/engine", impPath: mod + "/core/osfs/internal/osfsutil", wantOK: false},
 		{name: "engine_denies_winpipe", pkgPath: mod + "/core/engine", impPath: mod + "/core/osfs/internal/winpipe", wantOK: false},
+		{name: "engine_denies_unixipc", pkgPath: mod + "/core/engine", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
 		{name: "host_denies_osfsutil", pkgPath: mod + "/internal/host/store", impPath: mod + "/core/osfs/internal/osfsutil", wantOK: false},
+		{name: "host_denies_unixipc", pkgPath: mod + "/internal/host/store", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
 		{name: "sshnet_denies_winpipe", pkgPath: mod + "/core/internal/sshnet/mux", impPath: mod + "/core/osfs/internal/winpipe", wantOK: false},
+		{name: "sshnet_denies_unixipc", pkgPath: mod + "/core/internal/sshnet/mux", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
+		{name: "cmd_xops_denies_unixipc", pkgPath: mod + "/cmd/xops", impPath: mod + "/core/osfs/internal/unixipc", wantOK: false},
 	}
 
 	for _, tc := range tests {

@@ -1,10 +1,8 @@
 package option
 
 import (
-	"cmp"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -87,34 +85,6 @@ func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
 func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unJSON(f, d, UnsetEnvFilter, decEnvFilterWire)
 }
-func (c ControlPolicy) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, c.IsUnset(), true, ErrInvalidControlPolicy, optparse.ControlPolicyWire{Master: c.Master().String(), Path: c.path.String(), LiteralPath: c.path.IsLiteral(), Persist: c.persist.String()})
-}
-func (c *ControlPolicy) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unJSON(c, d, UnsetControlPolicy, decCtrlWire)
-}
-func (l ForwardList) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, l.IsUnset(), l.allValid(true), ErrInvalidOption, l.RawItems())
-}
-func (l *ForwardList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unJSON(l, d, UnsetForwardList, ParseRemoteForwardList)
-}
-func (l DynamicForwardList) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, l.IsUnset(), l.allValid(), ErrInvalidOption, l.RawItems())
-}
-func (l *DynamicForwardList) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unJSON(l, d, UnsetDynamicForwardList, ParseDynamicForwardList)
-}
-func (s EnvSet) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, s.IsUnset(), s.allValid(), ErrInvalidOption, s.pairs)
-}
-func (s *EnvSet) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unJSON(s, d, UnsetEnvSet, decEnvSetWire)
-}
-func decEnvSetWire(w []optparse.EnvAssignmentData) (EnvSet, error) {
-	norm, err := optparse.ValidateEnvSetPairs(w, ErrInvalidOption)
-	return EnvSet{norm}, err
-}
 func decAlgoWire(w optparse.AlgoPolicyWire) (AlgoPolicy, error) {
 	opCode, err := optparse.DecodeAlgoOpCode(w.Op, len(w.Tokens), ErrInvalidAlgoPolicy)
 	if err != nil || opCode == optparse.AlgoOpUnset {
@@ -126,15 +96,6 @@ func decAlgoWire(w optparse.AlgoPolicyWire) (AlgoPolicy, error) {
 func decEnvFilterWire(w optparse.EnvFilterWire) (EnvFilter, error) {
 	clearSet, added, err := optparse.DecodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
 	return pickIf(err == nil, EnvFilter{clearSet, added}, UnsetEnvFilter()), err
-}
-func decCtrlWire(w optparse.ControlPolicyWire) (ControlPolicy, error) {
-	if w.LiteralPath && (w.Path == "" || optparse.IsNoneKeyword(strings.TrimSpace(w.Path))) {
-		return UnsetControlPolicy(), domi18n.EF(ErrInvalidControlPolicy, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "literal_path"))
-	}
-	m, errM := optparse.DecodeOpt(w.Master, ParseControlMasterMode)
-	p, errP := optparse.DecodeOpt(w.Path, func(s string) (ControlPathSpec, error) { return parseControlPathInternal(s, w.LiteralPath) })
-	per, errPer := optparse.DecodeOpt(w.Persist, ParseControlPersist)
-	return UnsetControlPolicy().WithMaster(m).WithPath(p).WithPersist(per), cmp.Or(errM, errP, errPer)
 }
 
 // MarshalProxyRouteTo 与 UnmarshalProxyRouteFrom 为封闭接口 ProxyRoute 提供多态 json/v2 确定性编解码（失败严格返回 (nil, err)）。

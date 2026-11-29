@@ -133,7 +133,7 @@ func validateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolic
 	return prof, pol, nil
 }
 
-func toPortsWireInput(cfg Config, activity *muxActivityHub) assembly.PortsWireInput {
+func toPortsWireInput(cfg Config, activity *assembly.MuxActivityHub) assembly.PortsWireInput {
 	return assembly.PortsWireInput{
 		Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS,
 		HostTrust: cfg.HostTrust, KnownHostsDir: cfg.KnownHostsDir, HomeDir: cfg.HomeDir,
@@ -144,7 +144,7 @@ func toPortsWireInput(cfg Config, activity *muxActivityHub) assembly.PortsWireIn
 		TUNDevice: cfg.TUNDevice, MuxSocket: cfg.MuxSocket, Dialer: cfg.Dialer,
 		RemoteFS: assembly.RemoteFSFunc(cfg.RemoteFS), DialContext: assembly.DialContextFunc(cfg.DialContext),
 		ClientVersion: cfg.ClientVersion, ForwardAllowGatewayPorts: cfg.ForwardAllowGatewayPorts,
-		ForwardReplaceStaleUnix: cfg.ForwardReplaceStaleUnix, OnMuxSocketActivity: activity.notify,
+		ForwardReplaceStaleUnix: cfg.ForwardReplaceStaleUnix, OnMuxSocketActivity: activity.Notify,
 	}
 }
 

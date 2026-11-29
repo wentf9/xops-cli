@@ -158,28 +158,6 @@ func collectForwardWaiters(infos []engine.ForwardInfo, master *engine.ControlMas
 	return waiters
 }
 
-// reportCleanupError 将隧道/主控清理故障输出至 stderr，并在业务原退出码为 0 时失败关闭提升为 ExitGeneral。
-func reportCleanupError(rt *clikit.Runtime, err error, exitCode *int) {
-	if err == nil {
-		return
-	}
-	loc := rt.Loc()
-	rt.WriteErr(loc.T(i18n.KeyCLICleanupFailed, i18n.BoundStr("err", loc.RenderError(err))))
-	if *exitCode == clikit.ExitOK {
-		*exitCode = clikit.ExitGeneral
-	}
-}
-
-// failAfterAnnounce 在 announceActiveSession 已输出启动信息后处理等待期故障：
-// JSON 模式下绝不向 stdout 追加第二个 JSON 文档，仅将错误写入 stderr 并返回 ExitSSHError。
-func failAfterAnnounce(rt *clikit.Runtime, jsonOut bool, err error) int {
-	if jsonOut {
-		rt.WriteErr(rt.Loc().RenderError(err))
-		return clikit.ExitSSHError
-	}
-	return rt.Fail(clikit.ExitSSHError, false, err)
-}
-
 func spawnWaiters(n *conc.Nursery, waiters []func(context.Context) error, signalDone func(error)) error {
 	for _, w := range waiters {
 		waitFn := w

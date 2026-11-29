@@ -3,12 +3,7 @@ package session
 import (
 	"context"
 	"errors"
-	"net"
-	"sync"
-	"sync/atomic"
-	"time"
 
-	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -20,6 +15,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -131,230 +127,34 @@ func (st ControlMasterStatus) EffectivePersist() option.ControlPersistSpec {
 func (st ControlMasterStatus) Active() bool { return st.IsValid() && st.active }
 func (st ControlMasterStatus) Err() error   { return st.err }
 
-type muxActivityReq struct {
-	delta int
-	ack   chan struct{}
-}
 type muxResource interface {
 	pool.ManagedResource
 	touchDelta(ctx context.Context, delta int)
 }
 
-// managedMuxMaster 实现 muxResource、snapshotResource[ControlMasterStatus] 与 pool.ComparableManagedResource：
-// 使用分离的 workNursery（监听服务 + ControlPersist 计时器）与 reaperNursery（独立自动回收协程），
-// 依托 pool.ReleaseHandle 在持 slots.mu 期间线性化预增 tdPending，Close() 无条件同步排空全部子协程（0 死锁、0 goleak）。
-//
-//xops:opaque
-//xops:failclosed
-type managedMuxMaster struct {
-	valid, relClosed                        bool
-	socketPath                              pathalg.LocalSourcePath
-	effectiveMaster                         option.ControlMasterMode
-	effectivePersist                        option.ControlPersistSpec
-	conn                                    ports.TransportConn
-	workNursery, reaperNursery              *conc.Nursery
-	activityCh                              chan muxActivityReq
-	doneCh, relReady                        chan struct{}
-	closed                                  atomic.Bool
-	connCloseOnce, workCloseOnce, closeOnce sync.Once
-	serveErr                                sessplan.FirstErr
-	relMu                                   sync.Mutex
-	releaseFn                               func()
+// managedMuxAdapter 将 sessrt.ManagedMuxMaster 适配为连接池托管资源接口（muxResource / snapshotResource）。
+type managedMuxAdapter struct {
+	inner *sessrt.ManagedMuxMaster
 }
 
-func (s *Service) startManagedMuxMaster(leaseCtx, revokeCtx context.Context, conn ports.TransportConn, sockPath pathalg.LocalSourcePath, effMaster option.ControlMasterMode, effPersist option.ControlPersistSpec) (*managedMuxMaster, error) {
-	if err := leaseCtx.Err(); err != nil {
-		return nil, err
-	}
-	workN, err := conc.NewNursery(revokeCtx)
-	if err != nil {
-		return nil, err
-	}
-	reaperN, err := conc.NewNursery(revokeCtx)
-	if err != nil {
-		_ = workN.Close()
-		return nil, err
-	}
-	mm := &managedMuxMaster{valid: true, socketPath: sockPath, effectiveMaster: effMaster, effectivePersist: effPersist, conn: conn, workNursery: workN, reaperNursery: reaperN, activityCh: make(chan muxActivityReq, 1), doneCh: make(chan struct{}), relReady: make(chan struct{})}
-	readyCh, startErrCh := make(chan struct{}), make(chan error, 1)
-	if err := mm.launchMuxWorkers(s.cfg.MuxSocket, s.cfg.Forwarder, s.cfg.Clock, readyCh, startErrCh); err != nil {
-		_ = mm.Close()
-		return nil, err
-	}
-	select {
-	case <-readyCh:
-		return mm, nil
-	case err = <-startErrCh:
-	case <-leaseCtx.Done():
-		err = leaseCtx.Err()
-	case <-revokeCtx.Done():
-		err = context.Cause(revokeCtx)
-	}
-	_ = mm.Close()
-	return nil, err
-}
-
-func (m *managedMuxMaster) launchMuxWorkers(muxPort ports.MuxSocketPort, forwarder ports.ForwarderPort, clk ports.Clock, readyCh chan struct{}, startErrCh chan error) error {
-	if err := m.reaperNursery.Go(m.runAutoRelease); err != nil {
-		return err
-	}
-	if err := m.workNursery.Go(func(serveCtx context.Context) error {
-		defer func() {
-			m.closed.Store(true)
-			_ = m.closeConnOnce()
-			m.workNursery.Cancel(ErrMuxMasterUnavailable)
-			close(m.doneCh)
-		}()
-		bound := false
-		err := muxPort.WithListener(serveCtx, m.socketPath, func(ln net.Listener) error {
-			bound = true
-			close(readyCh)
-			return muxPort.Serve(serveCtx, ln, m.conn, forwarder)
-		})
-		if !bound {
-			startErrCh <- sessplan.FirstNonNilErr(err, ErrMuxMasterUnavailable)
-			return err
-		}
-		if err != nil && !errors.Is(err, context.Canceled) {
-			m.serveErr.Record(err)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	if timeout, ok := m.effectivePersist.Timeout(); ok {
-		return m.workNursery.Go(func(pCtx context.Context) error { return m.runPersistTimer(pCtx, clk, timeout.Std()) })
-	}
-	return nil
-}
-
-func (m *managedMuxMaster) runPersistTimer(ctx context.Context, clk ports.Clock, idle time.Duration) error {
-	tm := clk.NewTimer(idle)
-	defer tm.Stop()
-	activeClients := 0
-	for {
-		var fireCh <-chan time.Time
-		if activeClients == 0 {
-			fireCh = tm.C()
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-m.doneCh:
-			return nil
-		case req := <-m.activityCh:
-			if activeClients = max(0, activeClients+req.delta); activeClients > 0 {
-				tm.Stop()
-			} else {
-				tm.Reset(idle)
-			}
-			close(req.ack)
-		case <-fireCh:
-			m.serveErr.Record(ErrMuxPersistExpired)
-			m.workNursery.Cancel(ErrMuxPersistExpired)
-			return nil
-		}
-	}
-}
-
-func (m *managedMuxMaster) runAutoRelease(rCtx context.Context) error {
-	select {
-	case <-rCtx.Done():
-		return nil
-	case <-m.doneCh:
-	}
-	m.closeWork(ErrMuxMasterUnavailable)
-	select {
-	case <-rCtx.Done():
-		return nil
-	case <-m.relReady:
-	}
-	m.relMu.Lock()
-	fn := m.releaseFn
-	m.releaseFn = nil
-	m.relMu.Unlock()
-	if rCtx.Err() == nil && fn != nil {
-		fn()
-	}
-	return nil
-}
-
-func (m *managedMuxMaster) bindAutoRelease(fn func()) {
-	m.relMu.Lock()
-	if !m.relClosed {
-		m.releaseFn, m.relClosed = fn, true
-		close(m.relReady)
-	}
-	m.relMu.Unlock()
-}
-
-func (m *managedMuxMaster) touchDelta(ctx context.Context, delta int) {
-	if m == nil || !m.valid || m.closed.Load() {
-		return
-	}
-	if _, hasTimeout := m.effectivePersist.Timeout(); !hasTimeout {
-		return
-	}
-	ack := make(chan struct{})
-	select {
-	case m.activityCh <- muxActivityReq{delta: delta, ack: ack}:
-	case <-m.doneCh:
-		return
-	case <-ctx.Done():
-		return
-	}
-	select {
-	case <-ack:
-	case <-m.doneCh:
-	case <-ctx.Done():
-	}
-}
-
-func (m *managedMuxMaster) closeConnOnce() error {
-	var err error
-	m.connCloseOnce.Do(func() { err = sessplan.CloseClosers(m.conn) })
-	return err
-}
-
-func (m *managedMuxMaster) closeWork(cause error) {
-	m.workCloseOnce.Do(func() {
-		m.closed.Store(true)
-		m.workNursery.Cancel(cause)
-		m.serveErr.Record(errors.Join(m.workNursery.Close(), m.closeConnOnce()))
-	})
-}
-
-func (m *managedMuxMaster) IsValid() bool {
-	return m != nil && m.valid && !m.closed.Load() && m.conn != nil && m.conn.IsAlive()
-}
-
-func (m *managedMuxMaster) waitErr() error {
-	if m == nil || !m.valid {
-		return ports.ErrClosed
-	}
-	if err := m.serveErr.Get(); err != nil && !errors.Is(err, ErrMuxPersistExpired) {
-		return err
-	}
-	return nil
-}
-
-func (m *managedMuxMaster) snapshot(hs pool.HandleStatus) ControlMasterStatus {
-	return ControlMasterStatus{handleStatus: hs, socketPath: m.socketPath, effectiveMaster: m.effectiveMaster, effectivePersist: m.effectivePersist, active: hs.Active() && m.IsValid(), err: m.serveErr.Get(), valid: true}
-}
-
-func (m *managedMuxMaster) Close() error {
-	if m == nil || !m.valid {
+func (a *managedMuxAdapter) IsValid() bool { return a != nil && a.inner.IsValid() }
+func (a *managedMuxAdapter) Close() error {
+	if a == nil {
 		return nil
 	}
-	m.closeOnce.Do(func() {
-		m.relMu.Lock()
-		m.releaseFn, m.relClosed = nil, true
-		m.relMu.Unlock()
-		m.closeWork(ports.ErrClosed)
-		m.reaperNursery.Cancel(ports.ErrClosed)
-		_ = m.reaperNursery.Close()
-	})
-	return m.serveErr.Get()
+	return a.inner.Close()
+}
+func (a *managedMuxAdapter) touchDelta(ctx context.Context, delta int) {
+	if a != nil {
+		a.inner.TouchDelta(ctx, delta)
+	}
+}
+func (a *managedMuxAdapter) snapshot(hs pool.HandleStatus) ControlMasterStatus {
+	return ControlMasterStatus{
+		handleStatus: hs, socketPath: a.inner.SocketPath(), effectiveMaster: a.inner.EffectiveMaster(),
+		effectivePersist: a.inner.EffectivePersist(), active: hs.Active() && a.inner.IsValid(),
+		err: a.inner.ServeErr(), valid: true,
+	}
 }
 
 // StartControlMaster 启动受管 ControlMaster（-M / ControlPersist）或在 auto/autoask 模式下复用活跃主进程：
@@ -405,19 +205,22 @@ func (s *Service) execStartControlMaster(authCtx context.Context, connPlan plan.
 		}
 	}
 	return s.cfg.Pool.WithLease(authCtx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
-		var master *managedMuxMaster
-		h, err := pool.RegisterLeaseHandleWith[plan.KindMux](s.cfg.Pool, lease, binding, func(revokeCtx context.Context, conn ports.TransportConn) (*managedMuxMaster, error) {
-			var mErr error
-			master, mErr = s.startManagedMuxMaster(leaseCtx, revokeCtx, conn, sockPath, effMaster, effPersist)
-			return master, mErr
+		var master *sessrt.ManagedMuxMaster
+		h, err := pool.RegisterLeaseHandleWith[plan.KindMux](s.cfg.Pool, lease, binding, func(revokeCtx context.Context, conn ports.TransportConn) (*managedMuxAdapter, error) {
+			m, mErr := sessrt.StartManagedMuxMaster(leaseCtx, revokeCtx, conn, s.cfg.MuxSocket, s.cfg.Forwarder, s.cfg.Clock, sockPath, effMaster, effPersist)
+			if mErr != nil {
+				return nil, mErr
+			}
+			master = m
+			return &managedMuxAdapter{inner: m}, nil
 		})
 		if err != nil {
 			return err
 		}
 		info := ControlMasterInfo{handle: algebraic.Some(h), socketPath: sockPath, effectiveMaster: effMaster, effectivePersist: effPersist, valid: true}
 		if master != nil {
-			master.bindAutoRelease(func() { _ = pool.ReleaseHandle[plan.KindMux](s.cfg.Pool, h) })
-			info.doneCh, info.waitErr = master.doneCh, master.waitErr
+			master.BindAutoRelease(func() { _ = pool.ReleaseHandle[plan.KindMux](s.cfg.Pool, h) })
+			info.doneCh, info.waitErr = master.Done(), master.WaitErr
 		}
 		*outInfo = info
 		return nil

@@ -18,7 +18,6 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/entry/mcpcmd"
-	"github.com/wentf9/xops-cli/internal/entry/muxdaemon"
 	"github.com/wentf9/xops-cli/internal/entry/sftpshell"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
 	"github.com/wentf9/xops-cli/internal/host/audit"
@@ -205,26 +204,6 @@ func runMCPSubEntry(ctx context.Context, req cli.MCPStartRequest, buildInfo cli.
 		Stdin:           req.Stdin,
 		Stdout:          req.Stdout,
 		Stderr:          req.Stderr,
-	})
-}
-
-// runMuxDaemonSubEntry 装配完整 CLI 运行期并启动受 Nursery 监督的 ControlMaster/ControlPersist 守护进程。
-// 后台守护进程无交互标准输入，因此传入空 Reader；若策略要求 ControlMaster=ask/autoask 将自动失败关闭。
-func runMuxDaemonSubEntry(ctx context.Context, req cli.MuxDaemonStartRequest) (retErr error) {
-	rt, err := wireRuntime(ctx, req.InitOptions, runtimeModeCLI, strings.NewReader(""), req.Stdout)
-	if err != nil {
-		return err
-	}
-	defer func() { retErr = errors.Join(retErr, rt.Close(ctx)) }()
-
-	return muxdaemon.Run(ctx, muxdaemon.Config{
-		Client:     rt.engine,
-		TargetSpec: req.TargetSpec,
-		CLIOptions: req.CLIOptions,
-		SocketPath: req.SocketPath,
-		Forwards:   req.Forwards,
-		Stdout:     req.Stdout,
-		Stderr:     req.Stderr,
 	})
 }
 

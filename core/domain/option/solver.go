@@ -7,6 +7,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option/internal/optparse"
+	"github.com/wentf9/xops-cli/core/domain/option/optval"
 )
 
 // OriginKind 标识目标连接的来源分类（与 inventory.NodeOrigin 语义同构而零循环依赖）；零值 OriginInvalid 失败关闭。
@@ -44,7 +45,7 @@ func (o *OriginKind) UnmarshalText(t []byte) error { return um(o, t, ParseOrigin
 const DefaultServerAliveCountMax uint32 = 3
 
 func defaultBindMask() StreamLocalBindMask {
-	return StreamLocalBindMask{DefaultStreamLocalBindMask, true}
+	return optval.DefaultStreamLocalBindMaskSpec()
 }
 
 // DefaultOptionLayer 返回内置安全默认兜底层（位于四层 t1..t4 之后，对齐 OpenSSH 默认值）。
@@ -223,13 +224,13 @@ func (p EffectivePolicy) VerifyHostKeyDNS() VerifyHostKeyDNSMode {
 }
 func (p EffectivePolicy) ForwardAgent() bool { return p.o.sf.fa.OrElse(false) }
 func (p EffectivePolicy) LocalForwards() ForwardList {
-	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.lf.clone(), UnsetForwardList())
+	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.lf.Clone(), UnsetForwardList())
 }
 func (p EffectivePolicy) RemoteForwards() ForwardList {
-	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.rf.clone(), UnsetForwardList())
+	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.rf.Clone(), UnsetForwardList())
 }
 func (p EffectivePolicy) DynamicForwards() DynamicForwardList {
-	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.df.clone(), UnsetDynamicForwardList())
+	return pickIf(p.v && !p.ClearAllForwardings(), p.o.sf.df.Clone(), UnsetDynamicForwardList())
 }
 func (p EffectivePolicy) GatewayPorts() GatewayPortsMode { return vo(p.v, p.o.sf.gp, GatewayPortsNo) }
 func (p EffectivePolicy) ExitOnForwardFailure() bool     { return p.o.sf.eoff.OrElse(false) }

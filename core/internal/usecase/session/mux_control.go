@@ -5,10 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
-	"sync/atomic"
 
-	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -133,26 +130,7 @@ func (s *Service) WithMuxProxy(ctx context.Context, req MuxRequest, fn func(ctx 
 func (s *Service) RunMuxProxy(ctx context.Context, req MuxRequest, stdin io.ReadCloser, stdout io.Writer) error {
 	defer sessplan.CloseStream(req.OperationStream)
 	return s.openMuxProxyScope(ctx, req, func(pCtx context.Context, conn net.Conn) error {
-		var aborted atomic.Bool
-		var abortOnce sync.Once
-		abort := func() { abortOnce.Do(func() { aborted.Store(true); _ = sessplan.CloseClosers(conn, stdin) }) }
-		defer abort()
-		runErr := conc.RunScoped(pCtx, func(wCtx context.Context, n *conc.Nursery) error {
-			defer sessplan.RegisterSyncAbort(wCtx, abort)()
-			if stdout == nil {
-				return sessplan.CopyMuxStdin(conn, stdin, &aborted, nil)
-			}
-			if stdin != nil {
-				if err := n.Go(func(context.Context) error { return sessplan.CopyMuxStdin(conn, stdin, &aborted, abort) }); err != nil {
-					abort()
-					return err
-				}
-			}
-			err := sessplan.CopyMuxStream(stdout, conn, &aborted)
-			abort()
-			return err
-		})
-		return sessplan.FirstNonNilErr(runErr, pCtx.Err())
+		return sessplan.RunMuxProxyLoop(pCtx, conn, stdin, stdout)
 	})
 }
 
@@ -255,24 +233,5 @@ func (s *Service) prepareMuxOp(ctx context.Context, req MuxRequest) (zh plan.Hop
 	if err = s.validateMuxBaseCall(ctx, req.Plan, req.Risk); err != nil {
 		return zh, "", zp, option.ControlMasterNo, err
 	}
-	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
-	if err != nil {
-		return zh, "", zp, option.ControlMasterNo, err
-	}
-	cp := targetHop.Transport().ControlPolicy()
-	if cp.IsDisabled() {
-		return zh, "", zp, option.ControlMasterNo, domi18n.EF(ErrControlMasterDisabled, domi18n.KeyUCSessMuxDisabledInfo, domi18n.Str("mode", "none"))
-	}
-	eff = cp.EffectiveMaster()
-	if p, ok := req.SocketPath.Get(); ok {
-		if !cp.Path().IsEnabled() {
-			eff = cp.Master()
-		}
-		if !p.IsValid() {
-			return zh, "", zp, option.ControlMasterNo, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SocketPath"))
-		}
-		return targetHop, nodeID, p, eff, nil
-	}
-	sockPath, err := sessplan.ExpandControlPath(targetHop, cp.Path(), s.cfg.Env)
-	return targetHop, nodeID, sockPath, eff, err
+	return sessplan.PrepareMuxOpTarget(req.Plan, req.NodeID, req.SocketPath, s.cfg.Env)
 }

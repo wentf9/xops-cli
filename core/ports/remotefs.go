@@ -37,10 +37,8 @@ type RemoteFileAnchor struct {
 
 // NewRemoteFileAnchor 校验文件类型与可选 (dev, ino) 并构造不可变 RemoteFileAnchor。
 func NewRemoteFileAnchor(fileType RemoteFileType, hasDevIno bool, dev, ino uint64) (RemoteFileAnchor, error) {
-	if !fileType.IsValid() || (!hasDevIno && (dev != 0 || ino != 0)) {
-		return RemoteFileAnchor{}, pc.FieldErr(ErrInvalidArgument, "remote_file_anchor")
-	}
-	return RemoteFileAnchor{fileType: fileType, hasDevIno: hasDevIno, dev: dev, ino: ino, valid: true}, nil
+	err := pc.ValidateRemoteAnchorFields(fileType.IsValid(), hasDevIno, dev, ino, ErrInvalidArgument)
+	return pc.PickIf(err == nil, RemoteFileAnchor{fileType: fileType, hasDevIno: hasDevIno, dev: dev, ino: ino, valid: true}, RemoteFileAnchor{}), err
 }
 func (a RemoteFileAnchor) IsValid() bool            { return a.valid && a.fileType.IsValid() }
 func (a RemoteFileAnchor) IsZero() bool             { return !a.IsValid() }

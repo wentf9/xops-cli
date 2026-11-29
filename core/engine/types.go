@@ -121,18 +121,10 @@ func (m RequestTTYMode) toSessionTTYMode() (ucsess.RequestTTYMode, error) {
 	return engineutil.MapEnum(m, m <= RequestTTYForce, ErrInvalidRequestTTY, ucsess.RequestTTYUnset, ucsess.RequestTTYAuto, ucsess.RequestTTYYes, ucsess.RequestTTYNo, ucsess.RequestTTYForce)
 }
 func fromSessionTTYMode(m ucsess.RequestTTYMode) RequestTTYMode {
-	switch m {
-	case ucsess.RequestTTYAuto:
-		return RequestTTYAuto
-	case ucsess.RequestTTYYes:
-		return RequestTTYYes
-	case ucsess.RequestTTYNo:
-		return RequestTTYNo
-	case ucsess.RequestTTYForce:
-		return RequestTTYForce
-	default:
-		return RequestTTYUnset
+	if out, err := engineutil.MapEnum(m, m <= ucsess.RequestTTYForce, ErrInvalidRequestTTY, RequestTTYUnset, RequestTTYAuto, RequestTTYYes, RequestTTYNo, RequestTTYForce); err == nil {
+		return out
 	}
+	return RequestTTYUnset
 }
 
 // SSHPolicyPlan 封装从 option.EffectivePolicy 投影得到的不可变显式 CLI ssh 激活规划（零 core/internal 依赖）；

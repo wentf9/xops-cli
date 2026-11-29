@@ -2,8 +2,6 @@ package cmdssh
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"sync"
 	"sync/atomic"
 
@@ -13,14 +11,11 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
-	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
-
-const defaultNodeStreamBuffer = 128
 
 func runBatchExec(
 	ctx context.Context,
@@ -57,7 +52,7 @@ func runBatchExec(
 		FailFast:          parsed.failFast,
 	}
 	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.stream && !jsonOut)
-	return renderBatchExecResult(rt, rep, runErr, jsonOut, streamed)
+	return sshfmt.RenderBatchExecResult(rt, rep, runErr, jsonOut, streamed)
 }
 
 func resolveBatchTargets(ctx context.Context, client clikit.AutomationClient, specs []string, cliOpts option.OptionLayer) ([]engine.ResolvedTarget, error) {
@@ -111,7 +106,7 @@ func executeBatchWithOptionalStream(
 	var outMu sync.Mutex
 	var streamedChunks atomic.Bool
 	waitErr := conc.RunWait(ctx, func(waitCtx context.Context, n *conc.Nursery) error {
-		req.NodeStreamFactory = newNodeStreamFactory(n, &outMu, rt.Stdout, rt.Stderr, &streamedChunks)
+		req.NodeStreamFactory = sshfmt.NewNodeStreamFactory(n, &outMu, rt.Stdout, rt.Stderr, &streamedChunks)
 		rep, batchErr = client.BatchExec(waitCtx, req)
 		return nil
 	})
@@ -119,150 +114,6 @@ func executeBatchWithOptionalStream(
 		batchErr = waitErr
 	}
 	return rep, batchErr, streamedChunks.Load()
-}
-
-func newNodeStreamFactory(
-	n *conc.Nursery,
-	outMu *sync.Mutex,
-	stdout, stderr io.Writer,
-	streamedChunks *atomic.Bool,
-) engine.NodeStreamFactory {
-	return func(nodeID inventory.NodeID, traceID security.TraceID, opID security.OperationID) (*events.OperationStream, error) {
-		st, err := events.NewOperationStream(events.OperationStreamConfig{
-			TraceID:         traceID,
-			OperationID:     opID,
-			OperationBuffer: defaultNodeStreamBuffer,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if gErr := n.Go(func(c context.Context) error {
-			drainStreamOutput(c, st, nodeID, outMu, stdout, stderr, streamedChunks)
-			return nil
-		}); gErr != nil {
-			st.Close()
-			return nil, gErr
-		}
-		return st, nil
-	}
-}
-
-func drainStreamOutput(
-	ctx context.Context,
-	stream *events.OperationStream,
-	fallbackNode inventory.NodeID,
-	outMu *sync.Mutex,
-	stdout, stderr io.Writer,
-	streamedChunks *atomic.Bool,
-) {
-	for {
-		ev, ok, err := stream.Next(ctx)
-		if err != nil || !ok {
-			return
-		}
-		chunk, isChunk := ev.(*events.OutputChunkEvent)
-		if !isChunk || !chunk.IsValid() {
-			continue
-		}
-		streamedChunks.Store(true)
-		w := stdout
-		if chunk.Stream() == events.OutputStreamStderr {
-			w = stderr
-		}
-		label := fallbackNode
-		if nodeID, hasNode := chunk.Meta().NodeID().Get(); hasNode && nodeID.IsValid() {
-			label = nodeID
-		}
-		outMu.Lock()
-		if label.IsValid() {
-			_, _ = fmt.Fprintf(w, "[%s] %s", label, string(chunk.Data()))
-		} else {
-			_, _ = w.Write(chunk.Data())
-		}
-		outMu.Unlock()
-	}
-}
-
-type batchExecJSONEnvelope struct {
-	OK        bool                   `json:"ok"`
-	Error     string                 `json:"error,omitzero"`
-	ErrorCode string                 `json:"error_code,omitzero"`
-	Report    engine.BatchExecReport `json:"report"`
-}
-
-func renderBatchExecResult(rt *clikit.Runtime, rep engine.BatchExecReport, runErr error, jsonOut, streamed bool) int {
-	if !rep.IsValid() {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, runErr)
-	}
-	code := clikit.ExitOK
-	if runErr != nil || rep.FailedCount() > 0 || rep.UnknownCount() > 0 || rep.NotStartedCount() > 0 {
-		code = clikit.ExitGeneral
-	}
-	loc := rt.Loc()
-	if jsonOut {
-		env := batchExecJSONEnvelope{OK: code == clikit.ExitOK, Report: rep}
-		if runErr != nil {
-			env.Error = loc.RenderError(runErr)
-			env.ErrorCode = clikit.ClassifyErrorCode(runErr)
-		}
-		if err := clikit.WriteJSON(rt.Stdout, env); err != nil {
-			rt.WriteErr(loc.T(i18n.KeyCLIMarshalJSONFailed, i18n.BoundStr("err", loc.RenderError(err))))
-			return clikit.ExitGeneral
-		}
-		return code
-	}
-	for _, nr := range rep.Results() {
-		writeBatchNodeResult(rt, loc, nr, streamed)
-	}
-	_, _ = fmt.Fprintln(rt.Stdout, loc.T(
-		i18n.KeyCLIExecBatchSummary,
-		i18n.Int("succeeded", rep.SucceededCount()),
-		i18n.Int("failed", rep.FailedCount()),
-		i18n.Int("unknown", rep.UnknownCount()),
-		i18n.Int("not_started", rep.NotStartedCount()),
-		i18n.Str("duration", rep.Duration().String()),
-	))
-	if runErr != nil {
-		rt.WriteErr(loc.RenderError(runErr))
-	}
-	return code
-}
-
-func writeBatchNodeResult(rt *clikit.Runtime, loc *i18n.Localizer, nr engine.BatchNodeResult, streamed bool) {
-	_, _ = fmt.Fprintln(rt.Stdout, loc.T(
-		i18n.KeyCLIExecBatchNodeHeader,
-		i18n.BoundStr("node", nr.NodeID().String()),
-		i18n.BoundStr("status", localizeBatchNodeStatus(loc, nr)),
-		i18n.Str("duration", nr.Duration().String()),
-	))
-	if !streamed && len(nr.Stdout()) > 0 {
-		_, _ = rt.Stdout.Write(nr.Stdout())
-	}
-	if !streamed && len(nr.Stderr()) > 0 {
-		_, _ = rt.Stderr.Write(nr.Stderr())
-	}
-	if nr.ErrorMessage() != "" {
-		rt.WriteErr(fmt.Sprintf("%s: %s", nr.NodeID(), nr.ErrorMessage()))
-	}
-}
-
-func localizeBatchNodeStatus(loc *i18n.Localizer, nr engine.BatchNodeResult) string {
-	if nr.Succeeded() {
-		return loc.T(i18n.KeyCLIExecStatusOK)
-	}
-	if nr.Outcome() == nil {
-		return loc.T(i18n.KeyCLIExecStatusFailed)
-	}
-	switch nr.Outcome().Kind() {
-	case execution.OutcomeKindNotStarted:
-		return loc.T(i18n.KeyCLIExecStatusNotStarted)
-	case execution.OutcomeKindCompleted:
-		return loc.T(i18n.KeyCLIExecStatusCompleted)
-	case execution.OutcomeKindUnknown:
-		return loc.T(i18n.KeyCLIExecStatusUnknown)
-	default:
-		return loc.T(i18n.KeyCLIExecStatusFailed)
-	}
 }
 
 func appendParsedNodeIDs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.NodeID) error {

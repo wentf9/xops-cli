@@ -1,7 +1,7 @@
 # XOps v2 AI 协作与工程维护指南（AGENTS.md）
 
 > **定位**：XOps v2 生产开发与持续维护工程规范。  
-> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
+> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [功能差异分析](docs/development/v2-feature-diff.md) · [OpenSSH 兼容设计](docs/development/v2-openssh-compat-design.md) · [OpenSSH 兼容计划](docs/development/v2-openssh-compat-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
 > **历史归档**：[docs/development/archive/README.md](docs/development/archive/README.md)（只读历史参考，禁回流旧架构）。
 
 ## 1. 最高工作准则
@@ -30,12 +30,13 @@
 | 架构层 / 包 | 允许依赖 | 绝对禁止 |
 | :--- | :--- | :--- |
 | `core/domain/i18n`（及 `internal/**`） | 绝对叶包：主包仅导自身与 `internal/{textalg,errchain,corecatalog}`；`corecatalog` 路由仅导 `corecatalog/*`；叶包零仓内依赖（`corecatalog/**` 生产仅导 `"slices"`） | 同层其余 `core/domain/*`（含 `algebraic`）、任何非自身仓内包、外部三方包与非白名单 stdlib（叶包外置测试亦禁反向导入其他仓内包） |
-| `core/domain/**` | 仅自身；29 纯 stdlib + `x/text/unicode/norm`（`option` 放 `crypto/sha1`，`secret` 放 `runtime/secret` 与 `crypto/hmac`） | `context`/`os`/`net`/`os/exec`/`syscall`/`sync`/`sync/atomic`/`reflect`/`time.Now`/`math/rand` 及非 `domain` 包；**测试同禁 I/O/`sync`/`conc`/`sim`/`goleak`** |
-| `core/ports/**`（非 `tck`） | `core/domain/**` | `core/internal/**`/`osfs`/`conc`/`os/exec`/`syscall`/`unsafe`/实现库；`tck` 为测试夹具（许 `conc`/`goleak`，0 生产可达） |
+| `core/domain/**`（含 `option/optval`） | 仅自身；29 纯 stdlib + `x/text/unicode/norm`（`option` 放 `crypto/sha1`，`secret` 放 `runtime/secret` 与 `crypto/hmac`） | `context`/`os`/`net`/`os/exec`/`syscall`/`sync`/`sync/atomic`/`reflect`/`time.Now`/`math/rand` 及非 `domain` 包；**测试同禁 I/O/`sync`/`conc`/`sim`/`goleak`** |
+| `core/ports/**`（含 `portval`，非 `tck`） | `core/domain/**` | `core/internal/**`/`osfs`/`conc`/`os/exec`/`syscall`/`unsafe`/实现库；`tck` 为测试夹具（许 `conc`/`goleak`，0 生产可达） |
 | `core/events` | `core/domain/**` | `os`/`net`/`syscall`/`unsafe`/`crypto/tls`/外部库 |
-| `core/osfs`（精确主包 `LayerCoreOSFS`） | `core/{domain,ports}`、`core/osfs/internal/{winpipe,osfsutil}`、`x/sys/{unix,windows}`；受控 `"net"`（本地 `AF_UNIX` `SocketSlot`/`DialUnixVerified` + `DialWindowsNamedPipeVerified`） | `net/*`/`os/exec`/`crypto/tls`/`log/syslog`/`reflect`/`plugin`/`runtime/cgo`/`io/ioutil`；`"net"` 须过四道 fail-closed 符号防线 |
-| `core/osfs/internal/winpipe`（`LayerCoreOSFSWinPipe`） | 仅自身（0 外部仓内依赖）、`x/sys/windows`、受控 `"net"`（同过四道防线）与 `"os"`（受 `osboundary` 封死文件/句柄 API，仅留 `os.ErrDeadlineExceeded`） | `os/*`/`net/*`/`syscall`/`unsafe`/`reflect`/`crypto/tls`/`log/syslog`/`plugin`/`embed`/`path/filepath`、`x/sys/unix`、父包 `core/osfs` 与 `osfsutil`、**0 `//nolint:`** |
-| `core/osfs/internal/**`（`LayerCoreOSFSInternal`，含 `osfsutil`） | 默认零特权纯辅助：`core/{domain,ports}` 与同层 `OSFSInternal`；**0 外部库** | `os`/`os/*`/`net`/`net/*`/`syscall`/`unsafe`/`reflect`/`crypto/tls`/`log/syslog`/`plugin`/`embed`/`path/filepath`、反向导 `core/osfs`/`winpipe`、**0 `//nolint:`** |
+| `core/osfs`（精确主包 `LayerCoreOSFS`） | `core/{domain,ports}`、`core/osfs/internal/{winpipe,unixipc,osfsutil}`、`x/sys/{unix,windows}`；受控 `"net"`（本地 `AF_UNIX` `SocketSlot`/`DialUnixVerified` + `DialWindowsNamedPipeVerified`） | `net/*`/`os/exec`/`crypto/tls`/`log/syslog`/`reflect`/`plugin`/`runtime/cgo`/`io/ioutil`；`"net"` 须过四道 fail-closed 符号防线 |
+| `core/osfs/internal/winpipe`（`LayerCoreOSFSWinPipe`） | 仅自身（0 外部仓内依赖）、`x/sys/windows`、受控 `"net"`（同过四道防线）与 `"os"`（受 `osboundary` 封死文件/句柄 API，仅留 `os.ErrDeadlineExceeded`） | `os/*`/`net/*`/`syscall`/`unsafe`/`reflect`/`crypto/tls`/`log/syslog`/`plugin`/`embed`/`path/filepath`、`x/sys/unix`、父包 `core/osfs` 与 `unixipc`/`osfsutil`、**0 `//nolint:`** |
+| `core/osfs/internal/unixipc`（`LayerCoreOSFSUnixIPC`） | `core/{domain,ports}`、自身、`x/sys/unix` 与受控 `"net"`（同过四道防线） | `os`/`os/*`/`net/*`/`syscall`/`unsafe`/`reflect`/`crypto/tls`/`log/syslog`/`plugin`/`embed`/`path/filepath`、`x/sys/windows`、父包 `core/osfs` 与 `winpipe`/`osfsutil`、**0 `//nolint:`** |
+| `core/osfs/internal/**`（`LayerCoreOSFSInternal`，含 `osfsutil`） | 默认零特权纯辅助：`core/{domain,ports}` 与同层 `OSFSInternal`；**0 外部库** | `os`/`os/*`/`net`/`net/*`/`syscall`/`unsafe`/`reflect`/`crypto/tls`/`log/syslog`/`plugin`/`embed`/`path/filepath`、反向导 `core/osfs`/`winpipe`/`unixipc`、**0 `//nolint:`** |
 | `core/conc` & `foundation/{actor,trace}` | 纯内存非 I/O stdlib（0 外部）；`conc` 仅自身（零仓内依赖），`actor` 依 `domain`+`foundation`（0 裸 `go`、生产不导 `conc`），`trace` 依 `domain`（显式 `io.Reader` 熵注入） | `os`/`net`/`syscall`/`unsafe`/`reflect`/`math/rand`/`crypto/rand`/`path/filepath`/`log`/`plugin`/`embed`；封死未登记 `foundation/*` |
 | `core/internal/{pool,gate}` | `base` | `sshnet/**`/`osfs` 及 `pool`<->`gate` 互导（熔断由 `engine` 经 `gate.OnHaltFunc` 接线至 `pool`） |
 | `core/internal/sshnet/**` | `base`、`core/osfs`、`x/crypto/ssh`（仅 `sshnet/mux` 额外放 `x/sys/windows` 与 `syscall`） | `pool`/`gate`/`usecase`/`mcpruntime`/`engine`、`core/osfs/internal/**` |
@@ -81,14 +82,14 @@
 
 | 分析器 | 核心职责 |
 | :--- | :--- |
-| `archbound` | 全量 Fail-Closed 强制 §2 仓内依赖、外部库白名单与高危 stdlib 矩阵（全层显式分支 + `default: false`）；`domain` 纯数学（`core/domain/secret` 独占放行 `runtime/secret` 与 `crypto/hmac`）；`core/domain/i18n` 绝对叶包、`LayerInternalI18n` 及 `i18n` 内部叶包无环防回流（含非确定性 `time` 封禁、`corecatalog`/`rootcatalog` 生产仅 `"slices"`）；`conc`/`foundation` 纯非 I/O；OSFS 三层最小特权隔离（`LayerCoreOSFS`/`LayerCoreOSFSWinPipe`/`LayerCoreOSFSInternal`，前两者同过 `checkOSFSNetSymbols` 四道防线）；`mcpruntime` 禁引 `OperatorReadFS`；ADR-018 迁移隔离层（`LayerMigrateVault`/`LayerMigrate`/`LayerCmdMigrate`）只出不进及外部库/stdlib 最小边界 |
+| `archbound` | 全量 Fail-Closed 强制 §2 仓内依赖、外部库白名单与高危 stdlib 矩阵（全层显式分支 + `default: false`）；`domain` 纯数学（`core/domain/secret` 独占放行 `runtime/secret` 与 `crypto/hmac`）；`core/domain/i18n` 绝对叶包、`LayerInternalI18n` 及 `i18n` 内部叶包无环防回流（含非确定性 `time` 封禁、`corecatalog`/`rootcatalog` 生产仅 `"slices"`）；`conc`/`foundation` 纯非 I/O；OSFS 四层最小特权隔离（`LayerCoreOSFS`/`LayerCoreOSFSWinPipe`/`LayerCoreOSFSUnixIPC`/`LayerCoreOSFSInternal`，前三者同过 `checkOSFSNetSymbols` 四道防线，`unixipc` 零 `os`/`os/*` 且仅放行 `x/sys/unix` 与 `core/{domain,ports}`）；`mcpruntime` 禁引 `OperatorReadFS`；ADR-018 迁移隔离层（`LayerMigrateVault`/`LayerMigrate`/`LayerCmdMigrate`）只出不进及外部库/stdlib 最小边界 |
 | `sumexhaust` | 封闭和类型 `type switch` 穷尽与安全决策 fail-closed `default` |
 | `linearlease` | `core/conc` 唯一裸 `go`；校验 `//xops:syncclosure`/`borrowed`/`secretuse` 不逃逸（含 `sshnet/dial` `ssh.KeyboardInteractive` 及生产文件 `ssh.PasswordCallback` 槽 0 窄钩子对称复用，依托 `vetssa.IsDialProd` 正向 Fail-Closed 校验） |
 | `failclosed` | 零白名单；禁吞局部 `error` 返裸 `bool`（豁免纯 `errors.Is`/`AsType`）；门控零值最严（含 `atomic.Bool`） |
 | `secretbox` | 禁 `SecretBox` 越权存储/匿名嵌入/接口与 `any` 擦除；强制 6 包明文白名单（含独立迁移离线解密叶包 `internal/migrate/legacyvault`） |
 | `secrettaint` | SSA 明文污点追踪；出参 Fail-Closed；联动 `secretfact` 封死 `i18n` 全部 49 处 `SinkError` 汇点、汇点与 `//xops:syncclosure` 强互斥及闭包 `retMask != 0` 拦截（含局部捕获型 IIFE）；高阶 KDF（`crypto/hkdf.{Extract,Expand,Key}`、`crypto/pbkdf2.Key`）经 `isSafeHashCallbackKDF(rc)` 强制直接静态调用且首参仅溯源至标准库 SHA-256/SHA-512 构造器（禁 SHA-1/自定义/闭包/形参/混合 `Phi`），闭合通过方在 `taintsOnlyFirstResult` 放行槽 1 `error`（与 `scrypt.Key` 一并防假阳性），不安全调用点报错且纵深保持全槽位染毒；仅放行精确密码学与窄子包受控钩子（`vault/*` 零向迁移层扩张、`sshnet/priv`、`sshnet/dial` `KeyboardInteractive` 与经 `IsDialProd` 正向校验的生产文件 `ssh.PasswordCallback` 槽 0 钩子），0 `//nolint:` |
-| `osboundary` | 生产禁白名单外 OS/env/exec/Unix Listen 与句柄原语（`AllowOSFSPrimitives` 仅精确 `LayerCoreOSFS`，不含 `core/osfs/internal/**`；`osfs` 外禁 `windows.CreateFile`/`GetSecurityInfo`/`os.NewFile`/`unix.Fstat`；`host/sys/**` 仅放行下表窄常量 `unix.Open` 含 `O_CLOEXEC` 无 `O_CREAT`）；全仓含测试禁 `filepath.*` 处理 `RemotePath` |
-| `noimplicit` | 禁 `init()`、可变包级 `var`（仅豁免接口断言、不可变哨兵含 `i18n.Sentinel` 与跨包只读重导出、`cmd/xops` 及 `cmd/xops-migrate` 六重门控 `//xops:buildvar`、`internal/i18n` 六重门控只读 `//go:embed embed.FS`）、`trace` 外 `context.WithValue`/`Value`、匿名接口断言、白名单外 `//nolint:`（`AllowNolint` 严格锁定精确 `core/osfs` 主包并显式排除 `core/osfs/internal/**`、`core/internal/sim` 与全部 `LayerMigrate*`）、序列化 DTO 裸 `time.Duration` |
+| `osboundary` | 生产禁白名单外 OS/env/exec/Unix Listen 与句柄原语（`AllowOSFSPrimitives` 仅精确 `LayerCoreOSFS`，不含 `core/osfs/internal/**` 含 `winpipe`/`unixipc`/`osfsutil`；`osfs` 外禁 `windows.CreateFile`/`GetSecurityInfo`/`os.NewFile`/`unix.Fstat`；`host/sys/**` 仅放行下表窄常量 `unix.Open` 含 `O_CLOEXEC` 无 `O_CREAT`）；全仓含测试禁 `filepath.*` 处理 `RemotePath` |
+| `noimplicit` | 禁 `init()`、可变包级 `var`（仅豁免接口断言、不可变哨兵含 `i18n.Sentinel` 与跨包只读重导出、`cmd/xops` 及 `cmd/xops-migrate` 六重门控 `//xops:buildvar`、`internal/i18n` 六重门控只读 `//go:embed embed.FS`）、`trace` 外 `context.WithValue`/`Value`、匿名接口断言、白名单外 `//nolint:`（`AllowNolint` 严格锁定精确 `core/osfs` 主包并显式排除 `core/osfs/internal/**` 含 `winpipe`/`unixipc`/`osfsutil`、`core/internal/sim` 与全部 `LayerMigrate*`）、序列化 DTO 裸 `time.Duration` |
 | `digestcover` | 编译期校验 `WriteCanonical` 字段完整性，零 `reflect` |
 | `i18nguard` | 规则 1（`MessageID` 强类型/属主/`*WithFallback` 门控、禁 `MessageIDInvalid` 与跨域错配）；规则 2（全仓禁裸 `errors.New`/`fmt.Errorf` 与底层 `string` 自定义错误，自定义 `error` 强制实现 `LocalizableNode`，永久白名单 `{core/domain/i18n, core/conc, core/internal/sim, core/ports/tck, tools/xopsvet}`）；规则 3（生产禁 `unicode.Han` 及 `U+3000..U+303F`/`U+FF00..U+FFEF` 全角标点）；规则 4（`WrapSentinelDetail`/`DynamicDetailError` 禁非空常量、`EF`/`WrapS` 禁 `common.detail` 及安全红线/具名业务哨兵禁泛化弱模板）；规则 5（`reason`/`detail`/`op` 禁非空常量，`field`/`kind`/`component`/`feature`/`expected`/`action` 禁空白字符散文） |
 
@@ -96,7 +97,7 @@
 
 | 能力 | 唯一合法白名单包 | 生产 `//nolint:` | 测试 `//nolint:` | 替代 |
 | :--- | :--- | :---: | :---: | :--- |
-| 裸 OS 文件/锁/ACL/`os.Root`/本地 `AF_UNIX`/Named Pipe | 精确 `core/osfs` 主包（不含 `core/osfs/internal/{winpipe,osfsutil,...}`） | 允许 | **禁** | 封入 `osfs` 过 `tck` |
+| 裸 OS 文件/锁/ACL/`os.Root`/本地 `AF_UNIX`/Named Pipe | 精确 `core/osfs` 主包（不含 `core/osfs/internal/{winpipe,unixipc,osfsutil,...}`） | 允许 | **禁** | 封入 `osfs` 过 `tck` |
 | 裸 `go` | `core/conc`（`Nursery`+`CtxMutex`） | 允许 | **禁** | `conc.Nursery` |
 | `context.WithValue`/`Value` | `core/internal/foundation/trace` | 允许 | **禁** | 显式参数 |
 | `Getenv`/`exec`/PTY/Relay/`unix.Open`（`"/dev/net/tun"`、`"/dev/tty"`） | `internal/host/sys`（含 4 子包） | 允许 | **禁** | `core/ports` 注入 |
@@ -107,7 +108,7 @@
 | 只读嵌入词库（`//go:embed embed.FS`） | `internal/i18n`（六重门控：非测试未导出单 `embed.FS`、至多 1 个、禁改禁取址） | **禁** | **禁** | 经 `i18n.LoadCatalog()` 注入 |
 | 裸 `errors.New`/`fmt.Errorf`（`i18nguard` 规则 2） | `core/domain/i18n`（主包）、`core/conc`（及非生产 `sim`/`tck`/`xopsvet`） | 仅 `core/conc` 允许 | **禁** | `i18n.{Sentinel,E,EF,Wrap,WrapS,WrapSentinel*}` |
 
-> 仅上表标「允许」的 **8 个特权包生产源码**允许 `//nolint:`；**全仓所有测试文件（含特权包白盒 `*_test.go` 与外置 `*_test`）及所有其余包（含 `core/osfs/internal/**` 含 `winpipe`/`osfsutil`、`cmd/xops`、`cmd/xops-migrate`、`internal/migrate/**` 含 `legacyvault`、`internal/i18n`、`core/domain/i18n`、`core/internal/sim`、`foundation/actor`、`tools/xopsvet`）100% 禁 `//nolint:`**。
+> 仅上表标「允许」的 **8 个特权包生产源码**允许 `//nolint:`；**全仓所有测试文件（含特权包白盒 `*_test.go` 与外置 `*_test`）及所有其余包（含 `core/osfs/internal/**` 含 `winpipe`/`unixipc`/`osfsutil`、`cmd/xops`、`cmd/xops-migrate`、`internal/migrate/**` 含 `legacyvault`、`internal/i18n`、`core/domain/i18n`、`core/internal/sim`、`foundation/actor`、`tools/xopsvet`）100% 禁 `//nolint:`**。
 
 ## 5. 常见维护变更指南
 
@@ -151,7 +152,7 @@ python3 -m unittest discover -s scripts -p test_ci_changes.py -v
 
 ## 7. 文档规范、Git 纪律、远端安全与汇报格式
 
-- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-migration-design.md`/`v2-migration-implementation-plan.md`/`v2-local-multiplatform-ci.md` 7 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
+- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-migration-design.md`/`v2-migration-implementation-plan.md`/`v2-feature-diff.md`/`v2-openssh-compat-design.md`/`v2-openssh-compat-implementation-plan.md`/`v2-local-multiplatform-ci.md` 10 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
 - **Git 纪律**：Conventional Commits（`feat:`/`fix:`/`refactor:`/`test:`/`docs:`/`chore:`/`ci:`）；**严禁未授权 `git push`、合并主干、强推、修改 CI 权限或绕过门禁**。
 - **远端安全红线**：开发维护**不代表授权连接或操作任何真实用户主机/服务器**；SSH/SFTP/Playbook/MCP 测试须用 `core/internal/sim`、TCK 或本地沙盒桩。
 - **固定汇报格式**：① 修改摘要；② 目标模块/包与受影响契约；③ 实际运行命令与真实结果；④ 未运行项及原因；⑤ 剩余风险与中文注释同步核对结果。

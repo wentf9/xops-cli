@@ -25,11 +25,11 @@ func (l OptionLayer) clone() OptionLayer {
 	out.ciph, out.macs, out.kex, out.hka = l.ciph.clone(), l.macs.clone(), l.kex.clone(), l.hka.clone()
 	out.ids, out.certs = l.ids.clone(), l.certs.clone()
 	if pa, ok := l.pref.Get(); ok {
-		out.pref = algebraic.NewFirstWins(pa.clone())
+		out.pref = algebraic.NewFirstWins(pa.Clone())
 	}
 	out.ukh, out.gkh = l.ukh.clone(), l.gkh.clone()
-	out.sf.lf, out.sf.rf, out.sf.df = l.sf.lf.clone(), l.sf.rf.clone(), l.sf.df.clone()
-	out.sf.send, out.sf.set = l.sf.send.clone(), l.sf.set.clone()
+	out.sf.lf, out.sf.rf, out.sf.df = l.sf.lf.Clone(), l.sf.rf.Clone(), l.sf.df.Clone()
+	out.sf.send, out.sf.set = l.sf.send.clone(), l.sf.set.Clone()
 	return out
 }
 
@@ -67,14 +67,14 @@ func (s sessionFwdLayer) hasInvalidScalar() bool {
 		badEnumFW(s.tty) || badFW(s.rcmd) || badFW(s.esc) || badEnumFW(s.st)
 }
 func (s sessionFwdLayer) hasValidContainers() bool {
-	return s.lf.allValid(false) && s.rf.allValid(true) && s.df.allValid() && s.set.allValid()
+	return s.lf.IsValidLocal() && s.rf.IsValidRemote() && s.df.IsValidAll() && s.set.IsValidAll()
 }
 
 // Compose 执行高优先级 l 覆合低优先级 lower 的总幺半群运算（l ⊕ lower）。
 func (l OptionLayer) Compose(lo OptionLayer) OptionLayer {
 	pref := l.pref.Combine(lo.pref)
 	if pa, ok := pref.Get(); ok {
-		pref = algebraic.NewFirstWins(pa.clone())
+		pref = algebraic.NewFirstWins(pa.Clone())
 	}
 	return OptionLayer{
 		l.host.Combine(lo.host), l.port.Combine(lo.port), l.user.Combine(lo.user),

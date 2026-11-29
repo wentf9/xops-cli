@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -116,11 +117,13 @@ func (s *Service) runKeyEnroll(ctx context.Context, req EnrollEncryptedPrivateKe
 	}
 	return EnrollEncryptedPrivateKeyResult{saga: sagaRes}, domi18n.WrapSentinel(ErrCommitOutcomeUnknown, domi18n.E(domi18n.KeyCommonFieldRequired, domi18n.Str("field", "saga_revision")))
 }
+
 func closeIfNonNil(stream *events.OperationStream) {
 	if stream != nil {
 		stream.Close()
 	}
 }
+
 func (s *Service) validateKeyEnrollCall(ctx context.Context, req EnrollEncryptedPrivateKeyRequest, interactive bool) (z ports.SecretPromptRequest, err error) {
 	if err = s.requireStoreAndGate(ctx, req.Risk); err != nil {
 		return z, err
@@ -154,6 +157,7 @@ func (s *Service) validateKeyEnrollCall(ctx context.Context, req EnrollEncrypted
 		})
 	}
 }
+
 func (s *Service) buildEnrollKeySagaRequest(req EnrollEncryptedPrivateKeyRequest) (*keyEnrollState, credential.VaultSagaRequest) {
 	st := &keyEnrollState{}
 	var resolveOld credential.OldSecretRefsResolver
@@ -164,7 +168,7 @@ func (s *Service) buildEnrollKeySagaRequest(req EnrollEncryptedPrivateKeyRequest
 			if err != nil {
 				return algebraic.None[secret.Ref](), nil, err
 			}
-			st.expectedOldRefs = secretRefsForIdentity(snap.Graph(), req.IdentityID)
+			st.expectedOldRefs = invresolve.SecretRefsForIdentity(snap.Graph(), req.IdentityID)
 			if len(st.expectedOldRefs) == 0 {
 				return algebraic.None[secret.Ref](), nil, nil
 			}
@@ -173,7 +177,7 @@ func (s *Service) buildEnrollKeySagaRequest(req EnrollEncryptedPrivateKeyRequest
 	}
 	return st, credential.VaultSagaRequest{
 		NewRef: req.NewRef, TargetStore: req.TargetStore, ResolveOldRefs: resolveOld, ExpectedRevision: req.ExpectedRevision, ExtraPending: req.ExtraPending,
-		Action: "enroll_encrypted_private_key", ScopeSummary: pickIf(req.ScopeSummary != "", req.ScopeSummary, "enroll encrypted private key "+req.IdentityID.String()),
+		Action: "enroll_encrypted_private_key", ScopeSummary: invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "enroll encrypted private key "+req.IdentityID.String()),
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 		VerifyNewRef: func(c context.Context, newRef secret.Ref) error { return s.verifyEnrolledKey(c, req, newRef, st) },
 		MutateGraph: func(c context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
@@ -181,6 +185,7 @@ func (s *Service) buildEnrollKeySagaRequest(req EnrollEncryptedPrivateKeyRequest
 		},
 	}
 }
+
 func (s *Service) verifyEnrolledKey(ctx context.Context, req EnrollEncryptedPrivateKeyRequest, newRef secret.Ref, st *keyEnrollState) error {
 	fp, err := s.keySigner.InspectPrivateKeyFingerprint(ctx, req.KeyPath, algebraic.Some(newRef))
 	if err != nil {
@@ -195,6 +200,7 @@ func (s *Service) verifyEnrolledKey(ctx context.Context, req EnrollEncryptedPriv
 	st.verifiedFP = fp
 	return nil
 }
+
 func (s *Service) mutateGraphForKeyEnroll(ctx context.Context, g inventory.Graph, req EnrollEncryptedPrivateKeyRequest, newRef secret.Ref, st *keyEnrollState) (z inventory.Graph, err error) {
 	if !st.verifiedFP.IsValid() {
 		return z, domi18n.WrapSentinel(ErrKeyFingerprintMismatch, domi18n.E(domi18n.KeyCommonFieldRequired, domi18n.Str("field", "verified_fingerprint")))
@@ -216,7 +222,7 @@ func (s *Service) mutateGraphForKeyEnroll(ctx context.Context, g inventory.Graph
 		if !req.ReplaceExisting {
 			return z, domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", req.IdentityID.String()))
 		}
-		if !slices.EqualFunc(secretRefsForIdentity(g, req.IdentityID), st.expectedOldRefs, secret.Ref.Equal) {
+		if !slices.EqualFunc(invresolve.SecretRefsForIdentity(g, req.IdentityID), st.expectedOldRefs, secret.Ref.Equal) {
 			return z, ports.ErrRevisionConflict
 		}
 		idents[idx] = ident

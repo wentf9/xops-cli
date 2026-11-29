@@ -24,7 +24,7 @@ func checkStdlibImport(src vetutil.PkgInfo, isTest bool, impPath string) (string
 			return fmt.Sprintf("core/events 禁止导入系统/网络标准库 %q", impPath), false
 		}
 		return "", true
-	case vetutil.LayerCoreOSFS, vetutil.LayerCoreOSFSWinPipe, vetutil.LayerCoreOSFSInternal:
+	case vetutil.LayerCoreOSFS, vetutil.LayerCoreOSFSWinPipe, vetutil.LayerCoreOSFSUnixIPC, vetutil.LayerCoreOSFSInternal:
 		return checkOSFSStdlibImport(src.Layer, impPath)
 	case vetutil.LayerCoreConc, vetutil.LayerCoreFoundationActor, vetutil.LayerCoreFoundationTrace:
 		if isPureMemoryStdlibBanned(impPath) {
@@ -114,35 +114,48 @@ func checkPortsStdlibImport(layer vetutil.Layer, impPath string) (string, bool) 
 	return "", true
 }
 
-// checkOSFSStdlibImport 实施 OSFS 三层最小特权标准库边界：
+// checkOSFSStdlibImport 实施 OSFS 四层最小特权标准库边界：
 //   - LayerCoreOSFS：保留本地 AF_UNIX "net"（经四道防线）与裸 OS/ACL 原语，禁 net/*、os/exec、crypto/tls、reflect 及全域黑名单；
 //   - LayerCoreOSFSWinPipe：仅保留受控 "net"（同过四道防线）与 "os"（仅 os.ErrDeadlineExceeded），禁 os/*、net/*、syscall、unsafe、reflect、filepath、embed；
+//   - LayerCoreOSFSUnixIPC：仅保留受控 "net"（同过四道防线），全禁 os/os/*（比 winpipe 更严）、net/*、syscall、unsafe、reflect、crypto/tls、filepath、embed 及全域黑名单；
 //   - LayerCoreOSFSInternal：默认零特权纯辅助，全禁 os/os/*、net/net/*、syscall、unsafe、reflect、crypto/tls、filepath、embed 及全域黑名单。
 func checkOSFSStdlibImport(layer vetutil.Layer, impPath string) (string, bool) {
 	switch layer {
 	case vetutil.LayerCoreOSFS:
-		if strings.HasPrefix(impPath, "net/") || impPath == "os/exec" {
-			return fmt.Sprintf("core/osfs 禁止导入网络子包或进程执行标准库 %q", impPath), false
-		}
-		if isGlobalBannedStdlib(impPath) || slices.Contains([]string{"crypto/tls", "log/syslog", "reflect"}, impPath) {
-			return fmt.Sprintf("core/osfs 禁止导入 TLS、系统日志、反射或高危标准库 %q", impPath), false
-		}
-		return "", true
+		return checkOSFSRootStdlibImport(impPath)
 	case vetutil.LayerCoreOSFSWinPipe:
-		if isGlobalBannedStdlib(impPath) || strings.HasPrefix(impPath, "os/") || strings.HasPrefix(impPath, "net/") ||
-			slices.Contains([]string{"syscall", "unsafe", "reflect", "crypto/tls", "embed", "path/filepath"}, impPath) {
+		if isOSFSInternalBannedBase(impPath) || strings.HasPrefix(impPath, "os/") || strings.HasPrefix(impPath, "net/") {
 			return fmt.Sprintf("core/osfs/internal/winpipe 禁止导入受限标准库 %q", impPath), false
 		}
 		return "", true
+	case vetutil.LayerCoreOSFSUnixIPC:
+		if isOSFSInternalBannedBase(impPath) || isOSFamily(impPath) || strings.HasPrefix(impPath, "net/") {
+			return fmt.Sprintf("core/osfs/internal/unixipc 禁止导入受限标准库 %q", impPath), false
+		}
+		return "", true
 	case vetutil.LayerCoreOSFSInternal:
-		if isGlobalBannedStdlib(impPath) || isOSFamily(impPath) || isNetFamily(impPath) ||
-			slices.Contains([]string{"syscall", "unsafe", "reflect", "crypto/tls", "embed", "path/filepath"}, impPath) {
+		if isOSFSInternalBannedBase(impPath) || isOSFamily(impPath) || isNetFamily(impPath) {
 			return fmt.Sprintf("core/osfs/internal/** 纯辅助层禁止导入系统、网络或高危标准库 %q", impPath), false
 		}
 		return "", true
 	default:
 		return fmt.Sprintf("未知 OSFS 架构层禁止导入标准库 %q", impPath), false
 	}
+}
+
+func checkOSFSRootStdlibImport(impPath string) (string, bool) {
+	if strings.HasPrefix(impPath, "net/") || impPath == "os/exec" {
+		return fmt.Sprintf("core/osfs 禁止导入网络子包或进程执行标准库 %q", impPath), false
+	}
+	if isGlobalBannedStdlib(impPath) || slices.Contains([]string{"crypto/tls", "log/syslog", "reflect"}, impPath) {
+		return fmt.Sprintf("core/osfs 禁止导入 TLS、系统日志、反射或高危标准库 %q", impPath), false
+	}
+	return "", true
+}
+
+func isOSFSInternalBannedBase(impPath string) bool {
+	return isGlobalBannedStdlib(impPath) ||
+		slices.Contains([]string{"syscall", "unsafe", "reflect", "crypto/tls", "embed", "path/filepath"}, impPath)
 }
 
 func checkCoreRuntimeStdlibImport(src vetutil.PkgInfo, isTest bool, impPath string) (string, bool) {

@@ -696,11 +696,13 @@ func TestTextCodecsRoundTripAndNilReceiver(t *testing.T) {
 		t.Fatalf("ParseHostNameSpec 失败: %v", err)
 	}
 
+	var dstMaster ControlMasterMode
+	var dstPersist ControlPersistSpec
 	assertTextRoundTrip(t, mustPathEntry(t, "~/.ssh/id_%r"), new(PathEntry))
 	assertTextRoundTrip(t, mustHop(t, "alice@[2001:db8::1]:2222"), new(HopTarget))
 	assertTextRoundTrip(t, cmd, new(SanitizedCmd))
-	assertTextRoundTrip(t, ControlMasterAutoAsk, new(ControlMasterMode))
-	assertTextRoundTrip(t, per, new(ControlPersistSpec))
+	assertTextRoundTrip(t, ControlMasterAutoAsk, &dstMaster)
+	assertTextRoundTrip(t, per, &dstPersist)
 	assertTextRoundTrip(t, KeyStrictHostKeyChecking, new(OptionKey))
 	assertTextRoundTrip(t, StrictHostKeyCheckingAcceptNew, new(StrictHostKeyCheckingMode))
 	assertTextRoundTrip(t, u, new(Username))
@@ -762,19 +764,27 @@ func assertNewTextCodecsRoundTrip(t *testing.T) {
 	esc, _ := ParseEscapeChar("^a")
 	rcmd, _ := ParseRemoteCommand("tmux attach -t %h")
 
+	var dstDF ForwardEndpoint
+	var dstLF, dstRFDyn ForwardSpec
+	var dstMask StreamLocalBindMask
+	var dstTDev TunnelDeviceSpec
+	var dstIA IdentityAgentSpec
+	var dstPA PreferredAuthList
+	var dstEsc EscapeCharSpec
+	var dstRCmd RemoteCommandSpec
 	assertTextRoundTrip(t, AddressFamilyInet6, new(AddressFamily))
 	assertTextRoundTrip(t, VerifyHostKeyDNSAsk, new(VerifyHostKeyDNSMode))
 	assertTextRoundTrip(t, GatewayPortsClientSpecified, new(GatewayPortsMode))
 	assertTextRoundTrip(t, TunnelPointToPoint, new(TunnelMode))
 	assertTextRoundTrip(t, RequestTTYForce, new(RequestTTYMode))
 	assertTextRoundTrip(t, SessionTypeSubsystem, new(SessionTypeMode))
-	assertTextRoundTrip(t, df, new(ForwardEndpoint))
-	assertTextRoundTrip(t, lf, new(ForwardSpec))
-	assertTextRoundTrip(t, rfDyn, new(ForwardSpec))
-	assertTextRoundTrip(t, mask, new(StreamLocalBindMask))
-	assertTextRoundTrip(t, tdev, new(TunnelDeviceSpec))
-	assertTextRoundTrip(t, ia, new(IdentityAgentSpec))
-	assertTextRoundTrip(t, pa, new(PreferredAuthList))
-	assertTextRoundTrip(t, esc, new(EscapeCharSpec))
-	assertTextRoundTrip(t, rcmd, new(RemoteCommandSpec))
+	assertTextRoundTrip(t, df, &dstDF)
+	assertTextRoundTrip(t, lf, &dstLF)
+	assertTextRoundTrip(t, rfDyn, &dstRFDyn)
+	assertTextRoundTrip(t, mask, &dstMask)
+	assertTextRoundTrip(t, tdev, &dstTDev)
+	assertTextRoundTrip(t, ia, &dstIA)
+	assertTextRoundTrip(t, pa, &dstPA)
+	assertTextRoundTrip(t, esc, &dstEsc)
+	assertTextRoundTrip(t, rcmd, &dstRCmd)
 }

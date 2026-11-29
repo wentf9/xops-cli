@@ -1,5 +1,6 @@
 // Package osfsutil 提供 core/osfs 使用的平台无关纯辅助、错误归一化、路径与目录项校验工具。
-// 本包严禁持有裸 OS 句柄、文件锁、Windows ACL 系统调用或 net 原语（全部留在 core/osfs）。
+// 本包属于 core/osfs 四层最小特权隔离架构中的零特权辅助层（LayerCoreOSFSInternal），
+// 严禁持有裸 OS 句柄、文件锁、Windows ACL 系统调用或 net 原语（受控原语分别严格收口于 core/osfs、winpipe 与 unixipc）。
 package osfsutil
 
 import (

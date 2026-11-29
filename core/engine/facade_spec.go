@@ -257,14 +257,7 @@ func NewForwardBindOptions(s ForwardBindOptionsSpec) (ForwardBindOptions, error)
 // ForwardBindOptionsFromPolicy 将已折叠四层 OpenSSH 策略投影为不可变 ForwardBindOptions，
 // 供 cmdssh 与 muxdaemon 单源复用（覆盖 GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask）。
 func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ForwardBindOptions, error) {
-	if !pol.IsValid() {
-		return zeroVal[ForwardBindOptions](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "EffectivePolicy"))
-	}
-	return mapRes(ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{
-		GatewayPorts:          pol.GatewayPorts(),
-		StreamLocalBindUnlink: algebraic.Some(pol.StreamLocalBindUnlink()),
-		StreamLocalBindMask:   algebraic.Some(pol.StreamLocalBindMask()),
-	}))
+	return engineutil.ForwardBindOptionsFromPolicy(pol)
 }
 func NewTUNSpec(m TUNMode, l, r uint32) (TUNSpec, error) { return mapRes(ports.NewTUNSpec(m, l, r)) }
 func ParseForwardDirection(s string) (ForwardDirection, error) {
@@ -314,11 +307,7 @@ func NewDockerLogTarget(c string) (LogTarget, error) { return mapRes(ucobs.NewDo
 
 // NewApprovalSubmission 校验用户审批判定、信封 SHA-256 摘要与可选完整信封，构造公开 ApprovalSubmission。
 func NewApprovalSubmission(verdict security.Verdict, envelopeDigest security.Digest, envelope algebraic.Option[security.ApprovalEnvelope], comment string) (ApprovalSubmission, error) {
-	resp, err := ports.NewApprovalDecisionResponse(verdict, envelopeDigest, comment)
-	if err != nil {
-		return zeroVal[ApprovalSubmission](), mapEngineError(err)
-	}
-	return mapRes(gate.NewApprovalSubmission(gate.ApprovalSubmissionSpec{Envelope: envelope, Response: resp}))
+	return engineutil.NewApprovalSubmission(verdict, envelopeDigest, envelope, comment)
 }
 
 // ApprovalChallenge 封装护栏签发的两步审批挑战信封与摘要，供 CLI/TUI/外部宿主处理结构化审批。

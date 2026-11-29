@@ -80,7 +80,8 @@ func fe[T interface{ IsSet() bool }](l *OptionLayer, d *algebraic.FirstWins[T], 
 func fd(l *OptionLayer, d *algebraic.FirstWins[algebraic.Duration], v algebraic.Duration) OptionLayer {
 	return fw(l, d, v, !v.IsNegative())
 }
-func sc[T interface{ clone() T }](l *OptionLayer, d *T, v T) OptionLayer { *d = v.clone(); return *l }
+func sc[T interface{ clone() T }](l *OptionLayer, d *T, v T) OptionLayer  { *d = v.clone(); return *l }
+func scC[T interface{ Clone() T }](l *OptionLayer, d *T, v T) OptionLayer { *d = v.Clone(); return *l }
 
 // OptionLayer 不可变构造器链：所有 With* 返回新副本，绝不修改接收者。
 func (l OptionLayer) WithHostName(h HostNameSpec) OptionLayer             { return fv(&l, &l.host, h) }
@@ -107,7 +108,7 @@ func (l OptionLayer) WithPasswordAuthentication(v bool) OptionLayer       { retu
 func (l OptionLayer) WithKbdInteractiveAuthentication(v bool) OptionLayer { return fb(&l, &l.ki, v) }
 func (l OptionLayer) WithIdentitiesOnly(v bool) OptionLayer               { return fb(&l, &l.idOnly, v) }
 func (l OptionLayer) WithPreferredAuthentications(p PreferredAuthList) OptionLayer {
-	return fv(&l, &l.pref, p.clone())
+	return fv(&l, &l.pref, p.Clone())
 }
 func (l OptionLayer) WithBatchMode(v bool) OptionLayer { return fb(&l, &l.batch, v) }
 func (l OptionLayer) WithStrictHostKeyChecking(m StrictHostKeyCheckingMode) OptionLayer {
@@ -122,10 +123,10 @@ func (l OptionLayer) WithVerifyHostKeyDNS(m VerifyHostKeyDNSMode) OptionLayer {
 	return fe(&l, &l.dns, m)
 }
 func (l OptionLayer) WithForwardAgent(v bool) OptionLayer          { return fb(&l, &l.sf.fa, v) }
-func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer  { return sc(&l, &l.sf.lf, f) }
-func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer { return sc(&l, &l.sf.rf, f) }
+func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer  { return scC(&l, &l.sf.lf, f) }
+func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer { return scC(&l, &l.sf.rf, f) }
 func (l OptionLayer) WithDynamicForwards(f DynamicForwardList) OptionLayer {
-	return sc(&l, &l.sf.df, f)
+	return scC(&l, &l.sf.df, f)
 }
 func (l OptionLayer) WithGatewayPorts(m GatewayPortsMode) OptionLayer { return fe(&l, &l.sf.gp, m) }
 func (l OptionLayer) WithExitOnForwardFailure(v bool) OptionLayer     { return fb(&l, &l.sf.eoff, v) }
@@ -138,7 +139,7 @@ func (l OptionLayer) WithTunnel(m TunnelMode) OptionLayer               { return
 func (l OptionLayer) WithTunnelDevice(d TunnelDeviceSpec) OptionLayer   { return fv(&l, &l.sf.tdev, d) }
 func (l OptionLayer) WithRequestTTY(m RequestTTYMode) OptionLayer       { return fe(&l, &l.sf.tty, m) }
 func (l OptionLayer) WithSendEnv(f EnvFilter) OptionLayer               { return sc(&l, &l.sf.send, f) }
-func (l OptionLayer) WithSetEnv(s EnvSet) OptionLayer                   { return sc(&l, &l.sf.set, s) }
+func (l OptionLayer) WithSetEnv(s EnvSet) OptionLayer                   { return scC(&l, &l.sf.set, s) }
 func (l OptionLayer) WithRemoteCommand(c RemoteCommandSpec) OptionLayer { return fv(&l, &l.sf.rcmd, c) }
 func (l OptionLayer) WithEscapeChar(e EscapeCharSpec) OptionLayer       { return fv(&l, &l.sf.esc, e) }
 func (l OptionLayer) WithSessionType(m SessionTypeMode) OptionLayer     { return fe(&l, &l.sf.st, m) }
@@ -181,9 +182,9 @@ func (l OptionLayer) VerifyHostKeyDNS() algebraic.Option[VerifyHostKeyDNSMode] {
 	return l.dns.ToOption()
 }
 func (l OptionLayer) ForwardAgent() algebraic.Option[bool]             { return l.sf.fa.ToOption() }
-func (l OptionLayer) LocalForwards() ForwardList                       { return l.sf.lf.clone() }
-func (l OptionLayer) RemoteForwards() ForwardList                      { return l.sf.rf.clone() }
-func (l OptionLayer) DynamicForwards() DynamicForwardList              { return l.sf.df.clone() }
+func (l OptionLayer) LocalForwards() ForwardList                       { return l.sf.lf.Clone() }
+func (l OptionLayer) RemoteForwards() ForwardList                      { return l.sf.rf.Clone() }
+func (l OptionLayer) DynamicForwards() DynamicForwardList              { return l.sf.df.Clone() }
 func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode] { return l.sf.gp.ToOption() }
 func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]     { return l.sf.eoff.ToOption() }
 func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]      { return l.sf.caf.ToOption() }
@@ -195,7 +196,7 @@ func (l OptionLayer) Tunnel() algebraic.Option[TunnelMode]               { retur
 func (l OptionLayer) TunnelDevice() algebraic.Option[TunnelDeviceSpec]   { return l.sf.tdev.ToOption() }
 func (l OptionLayer) RequestTTY() algebraic.Option[RequestTTYMode]       { return l.sf.tty.ToOption() }
 func (l OptionLayer) SendEnv() EnvFilter                                 { return l.sf.send.clone() }
-func (l OptionLayer) SetEnv() EnvSet                                     { return l.sf.set.clone() }
+func (l OptionLayer) SetEnv() EnvSet                                     { return l.sf.set.Clone() }
 func (l OptionLayer) RemoteCommand() algebraic.Option[RemoteCommandSpec] { return l.sf.rcmd.ToOption() }
 func (l OptionLayer) EscapeChar() algebraic.Option[EscapeCharSpec]       { return l.sf.esc.ToOption() }
 func (l OptionLayer) SessionType() algebraic.Option[SessionTypeMode]     { return l.sf.st.ToOption() }
@@ -210,7 +211,7 @@ func (l OptionLayer) Proxy() ProxyRoute {
 }
 func (l OptionLayer) PreferredAuthentications() algebraic.Option[PreferredAuthList] {
 	if v, ok := l.pref.Get(); ok {
-		return algebraic.Some(v.clone())
+		return algebraic.Some(v.Clone())
 	}
 	return algebraic.None[PreferredAuthList]()
 }

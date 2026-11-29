@@ -1,0 +1,207 @@
+package tck
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+// EnvFixture 描述 EnvPort 契约测试夹具。
+type EnvFixture struct {
+	NewEnv         func(t *testing.T) ports.EnvPort
+	KnownKey       string
+	ExpectedValue  string
+	MissingKey     string
+	ExpectIdentity bool
+}
+
+// SSHFPLookupFixture 描述 SSHFPLookupPort 契约测试夹具。
+type SSHFPLookupFixture struct {
+	NewLookup func(t *testing.T) ports.SSHFPLookupPort
+	KnownHost netaddr.CanonicalHost
+	MinCount  int
+}
+
+// SSHAgentFixture 描述 SSHAgentPort 契约测试夹具。
+type SSHAgentFixture struct {
+	NewAgent            func(t *testing.T) ports.SSHAgentPort
+	NewUnavailableAgent func(t *testing.T) ports.SSHAgentPort
+	Spec                algebraic.Option[inventory.AgentSpec]
+}
+
+// VaultControlFixture 描述 VaultControlPort 生命周期契约测试夹具。
+type VaultControlFixture struct {
+	NewUninitialized func(t *testing.T) ports.VaultControlPort
+}
+
+// VaultControlRouterFixture 描述多库 VaultControlRouter 按存储名控制面路由契约测试夹具。
+type VaultControlRouterFixture struct {
+	NewRouter      func(t *testing.T) ports.VaultControlRouter
+	ExpectedStores []string // 期望 ControlledStores() 返回的规范有序存储名集合（至少 1 项）
+	MissingStore   string   // 未注册存储名（默认 "missing-vault-store"）
+}
+
+// RunEnvSuite 验证 EnvPort 的只读键查询、Environ 防御性克隆与可选本机身份快照契约。
+func RunEnvSuite(t *testing.T, fx EnvFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewEnv != nil && fx.KnownKey != "", "EnvFixture 缺少必需字段")
+	t.Run("LookupEnvironAndIdentity", func(t *testing.T) {
+		env := fx.NewEnv(t)
+		val, ok := env.LookupEnv(fx.KnownKey)
+		requireTrue(t, ok && val == fx.ExpectedValue, "LookupEnv(KnownKey) 返回不匹配")
+		if fx.MissingKey != "" {
+			_, missingOK := env.LookupEnv(fx.MissingKey)
+			requireTrue(t, !missingOK, "LookupEnv(MissingKey) 必须返回 false")
+		}
+		snap := env.Environ()
+		requireTrue(t, snap[fx.KnownKey] == fx.ExpectedValue, "Environ 快照须包含 KnownKey")
+		snap[fx.KnownKey] = "mutated-outside"
+		valAfter, _ := env.LookupEnv(fx.KnownKey)
+		requireTrue(t, valAfter == fx.ExpectedValue, "修改 Environ 返回 map 不得污染内部状态")
+		if fx.ExpectIdentity {
+			id, err := env.LookupLocalIdentity()
+			requireNoErr(t, err, "LookupLocalIdentity")
+			requireTrue(t, id.IsValid(), "LocalIdentityInfo 必须有效")
+		}
+	})
+}
+
+// RunSSHFPLookupSuite 验证 SSHFPLookupPort 的空上下文/零主机拒绝与有效 SSHFP 记录返回契约。
+func RunSSHFPLookupSuite(t *testing.T, fx SSHFPLookupFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewLookup != nil && fx.KnownHost.IsValid(), "SSHFPLookupFixture 缺少必需字段")
+	t.Run("ValidationAndLookup", func(t *testing.T) {
+		ctx := context.Background()
+		lp := fx.NewLookup(t)
+		var nilCtx context.Context
+		var zeroHost netaddr.CanonicalHost
+		_, err := lp.LookupSSHFP(nilCtx, fx.KnownHost)
+		requireErrIs(t, err, ports.ErrNilContext, "LookupSSHFP(nil ctx)")
+		_, err = lp.LookupSSHFP(ctx, zeroHost)
+		requireErr(t, err, "LookupSSHFP(zero host)")
+		recs, err := lp.LookupSSHFP(ctx, fx.KnownHost)
+		requireNoErr(t, err, "LookupSSHFP(known)")
+		requireTrue(t, len(recs) >= fx.MinCount, "LookupSSHFP 返回记录数低于夹具预期")
+		for _, r := range recs {
+			requireTrue(t, r.IsValid(), "返回的每条 SSHFPRecord 均须有效")
+		}
+	})
+}
+
+// RunSSHAgentSuite 验证 SSHAgentPort 的通道连接、公钥列举、签名与不可达失败关闭契约。
+func RunSSHAgentSuite(t *testing.T, fx SSHAgentFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewAgent != nil, "SSHAgentFixture.NewAgent 不能为 nil")
+	t.Run("DialListSignAndUnavailable", func(t *testing.T) {
+		defer VerifyNoLeaks(t)
+		ctx := context.Background()
+		ag := fx.NewAgent(t)
+		var nilCtx context.Context
+		var zeroAgent inventory.AgentSpec
+		var zeroFP inventory.KeyFingerprint
+		_, err := ag.DialAgent(nilCtx, fx.Spec)
+		requireErrIs(t, err, ports.ErrNilContext, "DialAgent(nil ctx)")
+		_, err = ag.DialAgent(ctx, algebraic.Some(zeroAgent))
+		requireErr(t, err, "DialAgent(Some(zeroSpec))")
+		conn, err := ag.DialAgent(ctx, fx.Spec)
+		requireNoErr(t, err, "DialAgent")
+		requireNoErr(t, conn.Close(), "DialAgent.Close")
+		keys, err := ag.ListAgentKeys(ctx, fx.Spec)
+		requireNoErr(t, err, "ListAgentKeys")
+		requireTrue(t, len(keys) > 0 && keys[0].IsValid(), "ListAgentKeys 至少应返回 1 把有效公钥")
+		_, err = ag.SignWithAgent(ctx, fx.Spec, zeroFP, keys[0].Algorithm(), []byte("data"))
+		requireErr(t, err, "SignWithAgent(zero fp)")
+		sig, err := ag.SignWithAgent(ctx, fx.Spec, keys[0].Fingerprint(), keys[0].Algorithm(), []byte("agent-challenge"))
+		requireNoErr(t, err, "SignWithAgent")
+		requireTrue(t, sig.IsValid(), "SignWithAgent 必须产出有效 Signature")
+		if fx.NewUnavailableAgent != nil {
+			unavail := fx.NewUnavailableAgent(t)
+			_, err = unavail.DialAgent(ctx, fx.Spec)
+			requireErrIs(t, err, ports.ErrSignerUnavailable, "不可用 Agent DialAgent 须返回 ErrSignerUnavailable")
+		}
+	})
+}
+
+// RunVaultControlSuite 验证 VaultControlPort 的 Uninitialized -> Init -> Locked -> Unlock 全状态机契约（0 box.Use）。
+func RunVaultControlSuite(t *testing.T, fx VaultControlFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewUninitialized != nil, "VaultControlFixture.NewUninitialized 不能为 nil")
+	t.Run("InitLockUnlockLifecycle", func(t *testing.T) {
+		ctx := context.Background()
+		vc := fx.NewUninitialized(t)
+		var nilCtx context.Context
+		var zeroBox secret.SecretBox
+		st, err := vc.Status(ctx)
+		requireNoErr(t, err, "Status(initial)")
+		requireTrue(t, st.IsValid() && st.State() == ports.VaultStateUninitialized && !st.IsUnlocked(), "初始状态须为 Uninitialized")
+		requireErrIs(t, vc.Lock(ctx), ports.ErrNotFound, "未初始化 Lock 须返回 ErrNotFound")
+		requireErr(t, vc.Init(ctx, nil), "Init(nil box)")
+		requireErr(t, vc.Init(ctx, &zeroBox), "Init(zero box)")
+		requireNoErr(t, secret.WithBytes([]byte(TestSecretTokenA), func(pass *secret.SecretBox) error {
+			requireErrIs(t, vc.Init(nilCtx, pass), ports.ErrNilContext, "Init(nil ctx)")
+			requireErrIs(t, vc.Unlock(ctx, pass), ports.ErrNotFound, "未初始化 Unlock 须返回 ErrNotFound")
+			requireNoErr(t, vc.Init(ctx, pass), "Init")
+			requireErrIs(t, vc.Init(ctx, pass), ports.ErrAlreadyExists, "重复 Init 须返回 ErrAlreadyExists")
+			return nil
+		}), "Init cycle")
+		st, err = vc.Status(ctx)
+		requireNoErr(t, err, "Status(after Init)")
+		requireTrue(t, st.State() == ports.VaultStateUnlocked && st.IsUnlocked(), "Init 后须处于 Unlocked")
+		requireNoErr(t, vc.Lock(ctx), "Lock")
+		st, err = vc.Status(ctx)
+		requireNoErr(t, err, "Status(after Lock)")
+		requireTrue(t, st.State() == ports.VaultStateLocked && !st.IsUnlocked(), "Lock 后须处于 Locked")
+		requireNoErr(t, secret.WithBytes([]byte(TestSecretTokenB), func(wrong *secret.SecretBox) error {
+			requireErrIs(t, vc.Unlock(ctx, wrong), ports.ErrAuthFailed, "错误主口令 Unlock 须返回 ErrAuthFailed")
+			return nil
+		}), "Unlock(wrong)")
+		requireNoErr(t, secret.WithBytes([]byte(TestSecretTokenA), func(pass *secret.SecretBox) error {
+			requireNoErr(t, vc.Unlock(ctx, pass), "Unlock(correct)")
+			return nil
+		}), "Unlock(correct)")
+		st, err = vc.Status(ctx)
+		requireNoErr(t, err, "Status(after Unlock)")
+		requireTrue(t, st.State() == ports.VaultStateUnlocked && st.IsUnlocked(), "正确解锁后须处于 Unlocked")
+	})
+}
+
+// RunVaultControlRouterSuite 验证多库 VaultControlRouter 的有序防御性清单、参数守卫与独立路由控制契约。
+func RunVaultControlRouterSuite(t *testing.T, fx VaultControlRouterFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewRouter != nil && len(fx.ExpectedStores) > 0, "VaultControlRouterFixture 缺少必需字段")
+	t.Run("RouteAndDefensiveStores", func(t *testing.T) {
+		router := fx.NewRouter(t)
+		want := slices.Clone(fx.ExpectedStores)
+		slices.Sort(want)
+		want = slices.Compact(want)
+		got := router.ControlledStores()
+		requireTrue(t, slices.Equal(got, want), "ControlledStores 须返回按字典序排序去重的存储清单")
+		got[0] = "mutated-outside"
+		requireTrue(t, slices.Equal(router.ControlledStores(), want), "修改 ControlledStores 返回切片不得污染路由器状态")
+
+		_, err := router.ControlFor("")
+		requireErr(t, err, "ControlFor(空存储名) 须失败关闭")
+		missing := fx.MissingStore
+		if missing == "" {
+			missing = "missing-vault-store"
+		}
+		_, err = router.ControlFor(missing)
+		requireErrIs(t, err, ports.ErrNotFound, "ControlFor(未注册存储) 须返回 ErrNotFound")
+
+		ctx := context.Background()
+		for _, store := range want {
+			ctrl, cErr := router.ControlFor(store)
+			requireNoErr(t, cErr, "ControlFor("+store+")")
+			requireTrue(t, ctrl != nil, "ControlFor 返回控制器不能为 nil")
+			st, sErr := ctrl.Status(ctx)
+			requireNoErr(t, sErr, "routed Status("+store+")")
+			requireTrue(t, st.IsValid(), "路由控制器 Status 必须有效")
+		}
+	})
+}
