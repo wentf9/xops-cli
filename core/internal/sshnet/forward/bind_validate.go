@@ -23,6 +23,7 @@ type effectiveForwardOptions struct {
 	streamLocalBindUnlink bool
 	streamLocalFilePerm   fs.FileMode
 	streamLocalPeerPolicy osfs.SocketPeerPolicy
+	addressFamily         option.AddressFamily
 }
 
 // resolveEffectiveOptions 按「单次 ports.ForwardBindOptions 优先、Forwarder 构造默认配置兜底」求得有效绑定策略，
@@ -38,6 +39,14 @@ func (f *Forwarder) resolveEffectiveOptions(opts ports.ForwardBindOptions) (effe
 	if !gw.IsSet() {
 		return effectiveForwardOptions{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
 			domi18n.Str("field", "gateway_ports"), domi18n.Str("value", gw.String()))
+	}
+	af := f.addressFamily
+	if opts.AddressFamily().IsSet() {
+		af = opts.AddressFamily()
+	}
+	if !af.IsSet() {
+		return effectiveForwardOptions{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
+			domi18n.Str("field", "address_family"), domi18n.Str("value", af.String()))
 	}
 	unlink := f.streamLocalBindUnlink
 	if override, ok := opts.StreamLocalBindUnlink().Get(); ok {
@@ -56,6 +65,7 @@ func (f *Forwarder) resolveEffectiveOptions(opts ports.ForwardBindOptions) (effe
 		streamLocalBindUnlink: unlink,
 		streamLocalFilePerm:   filePerm,
 		streamLocalPeerPolicy: peerPolicy,
+		addressFamily:         af,
 	}, nil
 }
 

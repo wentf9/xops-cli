@@ -36,6 +36,8 @@ func TestDialer_TCKSuite_SingleAndMultiHop(t *testing.T) {
 			target, targetPub := newLoopbackSSHSpec(st)
 			bastion.authorizedPubs = []ssh.PublicKey{clientSigner.PublicKey()}
 			target.authorizedPubs = []ssh.PublicKey{clientSigner.PublicKey()}
+			bastion.subsystems["sftp"] = true
+			target.subsystems["sftp"] = true
 			bastion.forwardTargets["198.51.100.2:2222"] = target
 
 			db, _ := newRealKnownHostsDB(st)

@@ -3,13 +3,17 @@ package dial
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
@@ -17,28 +21,50 @@ import (
 )
 
 // DialHop 按不可变 HopSpec 与 Merkle HopDigest 建立单跳或多跳（经 parent.DialTCP 隧道）SSH 传输连接。
-// 所有底层拨号与 SSH 握手均受 core/conc.RunScoped 取消/超时看门狗监督，多跳通道自动封装为 chanconn.WatchedConn。
+// 拨号终点优先采用冻结的 EffectiveDialEndpoint()（保留 hop.Endpoint() 用于主机密钥校验与 %h/%p 展开），
+// 握手期受可暂停 ConnectTimeout 看门狗监督，确保交互提示期间不误触发超时且取消仍即时生效。
 func (d *Dialer) DialHop(ctx context.Context, hop plan.HopSpec, hopDigest plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
 	if err := d.checkDialArgs(ctx, hop, hopDigest, parent); err != nil {
 		return nil, err
 	}
-	dialCtx, cancel := withHopConnectTimeout(ctx, hop.Transport())
-	defer cancel()
+	pd, hsCtx, releasePD := chanconn.NewPausableDeadline(ctx, hopConnectTimeout(hop.Transport()), d.clock)
+	defer releasePD()
 
-	sshCfg, err := d.buildClientConfig(dialCtx, hop)
+	sshCfg, markHandshakeDone, err := d.buildClientConfig(hsCtx, hop, pd.Pause)
 	if err != nil {
 		return nil, err
 	}
-	rawConn, err := d.dialUnderlyingConn(dialCtx, hop, parent)
+	rawConn, err := d.dialUnderlyingWithDeadline(hsCtx, pd, hop, parent)
 	if err != nil {
 		return nil, err
 	}
-	sshConn, chans, reqs, err := performSSHHandshake(dialCtx, rawConn, hop.Endpoint().String(), sshCfg)
+	sshConn, chans, reqs, err := performSSHHandshake(hsCtx, pd, rawConn, hop.Endpoint().String(), sshCfg)
 	if err != nil {
 		_ = rawConn.Close()
-		return nil, classifyHandshakeErr(dialCtx, err)
+		return nil, classifyHandshakeErr(hsCtx, err)
 	}
-	return newTransportConn(sshConn, chans, reqs, rawConn, hopDigest, hop.Endpoint(), d.clock, d.openRemoteFS)
+	// 握手成功后立即切换主机密钥回调至重协商模式，防止 defer releasePD() 取消 hsCtx 后击毙后续 SSH_MSG_KEXINIT。
+	markHandshakeDone()
+	defaultAgent, agentDisabled, agentSpecErr := d.resolveEffectiveAgentSpec(hop, algebraic.None[inventory.AgentSpec]())
+	if agentSpecErr != nil {
+		defaultAgent = algebraic.None[inventory.AgentSpec]()
+		agentDisabled = true
+	}
+	return newTransportConn(transportConnConfig{
+		sshConn:              sshConn,
+		chans:                chans,
+		reqs:                 reqs,
+		rawConn:              rawConn,
+		hopDigest:            hopDigest,
+		endpoint:             hop.Endpoint(),
+		clock:                d.clock,
+		openRemoteFS:         d.openRemoteFS,
+		agent:                d.agent,
+		disallowForwardAgent: d.disallowForwardAgent,
+		defaultAgentSpec:     defaultAgent,
+		identityAgentDisable: agentDisabled,
+		diagSink:             d.diagSink,
+	})
 }
 
 func (d *Dialer) checkDialArgs(ctx context.Context, hop plan.HopSpec, hopDigest plan.HopDigest, parent ports.TransportConn) error {
@@ -65,27 +91,44 @@ func (d *Dialer) checkDialArgs(ctx context.Context, hop plan.HopSpec, hopDigest 
 	return nil
 }
 
-func withHopConnectTimeout(ctx context.Context, tp plan.TransportPolicySpec) (context.Context, context.CancelFunc) {
+func hopConnectTimeout(tp plan.TransportPolicySpec) time.Duration {
 	if ct, ok := tp.ConnectTimeout().Get(); ok && ct.IsPositive() {
-		return context.WithTimeout(ctx, ct.Std())
+		return ct.Std()
 	}
-	return context.WithCancel(ctx)
+	return 0
 }
 
-func (d *Dialer) buildClientConfig(ctx context.Context, hop plan.HopSpec) (*ssh.ClientConfig, error) {
+func (d *Dialer) dialUnderlyingWithDeadline(hsCtx context.Context, pd *chanconn.PausableDeadline, hop plan.HopSpec, parent ports.TransportConn) (net.Conn, error) {
+	dialCtx := hsCtx
+	var cancel context.CancelFunc
+	if rem, has := pd.Remaining(); has {
+		if rem <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		dialCtx, cancel = context.WithTimeout(hsCtx, rem)
+		defer cancel()
+	}
+	return d.dialUnderlyingConn(dialCtx, hop, parent)
+}
+
+func (d *Dialer) buildClientConfig(ctx context.Context, hop plan.HopSpec, pauseDeadline func() func()) (*ssh.ClientConfig, func(), error) {
 	tp := hop.Transport()
 	ciphers, macs, kex, hostKeyAlgos, err := resolveSupportedSSHAlgos(tp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	preferred, err := d.preferredHostKeyAlgos(ctx, hop.Endpoint(), tp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	authMethods, err := d.buildAuthMethods(ctx, hop)
+	authCallback, err := d.buildAuthCallback(ctx, hop, pauseDeadline)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	hostKeyCB, markHandshakeDone := d.buildHostKeyCallback(ctx, hop, pauseDeadline)
+	orderedHostAlgos := orderHostKeyAlgorithms(hostKeyAlgos, preferred)
+	emitDiag(ctx, d.diagSink, 3, "sshnet.dial", hop.Endpoint().String(),
+		fmt.Sprintf("configured %d host key algorithms and %d ciphers", len(orderedHostAlgos), len(ciphers)))
 	return &ssh.ClientConfig{
 		Config: ssh.Config{
 			Ciphers:      ciphers,
@@ -93,11 +136,11 @@ func (d *Dialer) buildClientConfig(ctx context.Context, hop plan.HopSpec) (*ssh.
 			KeyExchanges: kex,
 		},
 		User:              hop.Username().String(),
-		Auth:              authMethods,
-		HostKeyCallback:   d.buildHostKeyCallback(ctx, hop),
-		HostKeyAlgorithms: orderHostKeyAlgorithms(hostKeyAlgos, preferred),
+		AuthCallback:      authCallback,
+		HostKeyCallback:   hostKeyCB,
+		HostKeyAlgorithms: orderedHostAlgos,
 		ClientVersion:     d.clientVersion,
-	}, nil
+	}, markHandshakeDone, nil
 }
 
 // resolveSupportedSSHAlgos 将策略求解结果与 golang.org/x/crypto/ssh 支持的算法集求有序交集；
@@ -125,11 +168,14 @@ func filterAlgorithms(policy, supported, insecure []string) []string {
 }
 
 func (d *Dialer) dialUnderlyingConn(ctx context.Context, hop plan.HopSpec, parent ports.TransportConn) (net.Conn, error) {
+	dialEP := hop.EffectiveDialEndpoint()
 	if parent != nil {
 		if !parent.IsAlive() {
 			return nil, domi18n.EF(ports.ErrDialFailed, domi18n.KeyDialParentRequired)
 		}
-		conn, err := parent.DialTCP(ctx, hop.Endpoint().HostPort())
+		emitDiag(ctx, d.diagSink, 1, "sshnet.dial", hop.Endpoint().String(),
+			fmt.Sprintf("dialing direct-tcpip via parent hop to %s", dialEP.HostPort().String()))
+		conn, err := parent.DialTCP(ctx, dialEP.HostPort())
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -178,21 +224,24 @@ func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
+	dialEP := hop.EffectiveDialEndpoint()
+	emitDiag(ctx, d.diagSink, 1, "sshnet.dial", hop.Endpoint().String(),
+		fmt.Sprintf("connecting via %s to %s", network, dialEP.String()))
 	var conn net.Conn
 	if d.hasCustomDialer {
-		conn, err = d.dialContext(ctx, network, hop.Endpoint().String())
+		conn, err = d.dialContext(ctx, network, dialEP.String())
 	} else {
 		var nd net.Dialer
 		if !tp.TCPKeepAlive() {
 			nd.KeepAlive = -1
 		}
-		conn, err = nd.DialContext(ctx, network, hop.Endpoint().String())
+		conn, err = nd.DialContext(ctx, network, dialEP.String())
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, domi18n.WrapS(ports.ErrDialFailed, err, domi18n.KeyDialTCPFailed, domi18n.BoundStr("addr", hop.Endpoint().String()))
+		return nil, domi18n.WrapS(ports.ErrDialFailed, err, domi18n.KeyDialTCPFailed, domi18n.BoundStr("addr", dialEP.String()))
 	}
 	if ka, ok := conn.(tcpKeepAliveSetter); ok {
 		_ = ka.SetKeepAlive(tp.TCPKeepAlive())
@@ -200,16 +249,18 @@ func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn,
 	return conn, nil
 }
 
+// dialProxyCommand 经 E3 两阶段零 Shell 解析器（先引号感知分词与原始模板元字符拦截、
+// 剥离行首裸 exec，再单词元单遍无重叠展开）构造 ProcessSpec 并经 ProcessPort.DialStdio 启动代理连接。
 func (d *Dialer) dialProxyCommand(ctx context.Context, hop plan.HopSpec, cmdSpec *option.ProxyCommandSpec) (net.Conn, error) {
 	if d.process == nil {
 		return nil, domi18n.EF(ports.ErrDialFailed, domi18n.KeyCommonMissingDep, domi18n.Str("component", "ProcessPort"))
 	}
 	tc := d.buildHopTokenContext(hop)
-	expanded, err := option.ExpandTokens(cmdSpec.Command().String(), tc)
-	if err != nil {
-		return nil, domi18n.WrapS(ports.ErrDialFailed, err, domi18n.KeyDialProxyCmdExpandFailed)
+	var lookupEnv func(string) (string, bool)
+	if d.env != nil {
+		lookupEnv = d.env.LookupEnv
 	}
-	parts, err := splitProxyCommandTokens(expanded)
+	parts, err := option.ExpandProxyCommand(cmdSpec.Command(), tc, lookupEnv)
 	if err != nil {
 		return nil, domi18n.WrapS(ports.ErrDialFailed, err, domi18n.KeyDialProxyCmdParseFailed)
 	}
@@ -223,6 +274,8 @@ func (d *Dialer) dialProxyCommand(ctx context.Context, hop plan.HopSpec, cmdSpec
 	if err != nil {
 		return nil, domi18n.WrapSentinel(ports.ErrDialFailed, err)
 	}
+	emitDiag(ctx, d.diagSink, 1, "sshnet.dial", hop.Endpoint().String(),
+		fmt.Sprintf("starting ProxyCommand executable %q with %d args", procSpec.Command(), len(procSpec.Args())))
 	conn, err := d.process.DialStdio(ctx, procSpec)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -248,74 +301,20 @@ func (d *Dialer) buildHopTokenContext(hop plan.HopSpec) option.TokenContext {
 	return tc
 }
 
-// splitProxyCommandTokens 对 ProxyCommand 整行命令执行引号感知分词：
-// 支持单引号与双引号（双引号内仅转义 \" 与 \\，不破坏 Windows 反斜杠路径），未闭合引号严格失败关闭。
-func splitProxyCommandTokens(raw string) ([]string, error) {
-	var out []string
-	for i := 0; i < len(raw); {
-		if isProxySpace(raw[i]) {
-			i++
-			continue
-		}
-		tok, next, err := readProxyToken(raw, i)
-		if err != nil {
-			return nil, err
-		}
-		out, i = append(out, tok), next
-	}
-	return out, nil
-}
-
-func isProxySpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-func readProxyToken(raw string, start int) (string, int, error) {
-	var b strings.Builder
-	for i := start; i < len(raw); {
-		if isProxySpace(raw[i]) {
-			return b.String(), i, nil
-		}
-		if raw[i] == '"' || raw[i] == '\'' {
-			seg, next, err := scanProxyQuote(raw, i)
-			if err != nil {
-				return "", 0, err
-			}
-			b.WriteString(seg)
-			i = next
-			continue
-		}
-		b.WriteByte(raw[i])
-		i++
-	}
-	return b.String(), len(raw), nil
-}
-
-func scanProxyQuote(raw string, start int) (string, int, error) {
-	q := raw[start]
-	var b strings.Builder
-	for i := start + 1; i < len(raw); i++ {
-		if q == '"' && raw[i] == '\\' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\') {
-			i++
-			b.WriteByte(raw[i])
-			continue
-		}
-		if raw[i] == q {
-			return b.String(), i + 1, nil
-		}
-		b.WriteByte(raw[i])
-	}
-	return "", 0, domi18n.E(domi18n.KeyDialProxyCmdUnclosedQuote)
-}
-
-// performSSHHandshake 在 core/conc.RunScoped 取消看门狗保护下执行 ssh.NewClientConn，
-// 确保即使底层是无原生 SetDeadline 的 ssh.Channel 连接，取消或超时也能立即关闭 rawConn 解阻。
-func performSSHHandshake(ctx context.Context, rawConn net.Conn, addr string, cfg *ssh.ClientConfig) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
+// performSSHHandshake 在可暂停 ConnectTimeout 与 core/conc.RunScoped 看门狗保护下执行 ssh.NewClientConn，
+// 确保取消或未暂停的超时均能立即关闭 rawConn 解阻，同时在交互提示期暂停超时倒计时。
+func performSSHHandshake(
+	ctx context.Context,
+	pd *chanconn.PausableDeadline,
+	rawConn net.Conn,
+	addr string,
+	cfg *ssh.ClientConfig,
+) (ssh.Conn, <-chan ssh.NewChannel, <-chan *ssh.Request, error) {
 	var sshConn ssh.Conn
 	var chans <-chan ssh.NewChannel
 	var reqs <-chan *ssh.Request
 	var hsErr error
-	err := chanconn.RunWithAbortWatchdog(ctx, func() { _ = rawConn.Close() }, func() error {
+	err := pd.RunWithWatchdog(ctx, func() { _ = rawConn.Close() }, func() error {
 		sshConn, chans, reqs, hsErr = ssh.NewClientConn(rawConn, addr, cfg)
 		return nil
 	})
@@ -332,14 +331,17 @@ func performSSHHandshake(ctx context.Context, rawConn net.Conn, addr string, cfg
 		if sshConn != nil {
 			_ = sshConn.Close()
 		}
-		return nil, nil, nil, ctx.Err()
+		return nil, nil, nil, context.Cause(ctx)
 	}
 	return sshConn, chans, reqs, nil
 }
 
 func classifyHandshakeErr(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+	if ctx.Err() != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return ctx.Err()
 	}
 	if errors.Is(err, ports.ErrHostKeyMismatch) || errors.Is(err, ports.ErrHostKeyUnknown) ||
 		errors.Is(err, ports.ErrHostKeyRevoked) || errors.Is(err, ports.ErrAuthFailed) ||

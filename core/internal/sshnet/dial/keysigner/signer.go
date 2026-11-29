@@ -32,7 +32,7 @@ func (k *KeySigner) listForAuth(ctx context.Context, auth inventory.AuthMethod) 
 	case *inventory.AuthPrivateKey:
 		return k.listPrivateKeys(ctx, v)
 	case *inventory.AuthAgent:
-		return k.listAgentKeys(ctx, v.Spec())
+		return k.listAgentKeys(ctx, v)
 	case *inventory.AuthComposite:
 		return k.listCompositeKeys(ctx, v)
 	case *inventory.AuthPassword, *inventory.AuthKeyboardInteractive:
@@ -82,16 +82,31 @@ func (k *KeySigner) listPrivateKeys(ctx context.Context, v *inventory.AuthPrivat
 	return out, nil
 }
 
-func (k *KeySigner) listAgentKeys(ctx context.Context, spec algebraic.Option[inventory.AgentSpec]) ([]ports.PublicKeyInfo, error) {
+func (k *KeySigner) listAgentKeys(ctx context.Context, v *inventory.AuthAgent) ([]ports.PublicKeyInfo, error) {
 	if k.agent == nil {
 		return nil, domi18n.EF(ports.ErrSignerUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SSHAgentPort"))
 	}
+	allowedFPs := v.AllowedFingerprints()
+	if v.IdentitiesOnly() && len(allowedFPs) == 0 {
+		return nil, domi18n.EF(ports.ErrSignerUnavailable, domi18n.KeyKeySignerNoKeysFound)
+	}
+	spec := v.Spec()
 	keys, err := k.agent.ListAgentKeys(ctx, spec)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, err
 		}
 		return nil, domi18n.WrapSentinel(ports.ErrSignerUnavailable, err)
+	}
+	if v.IdentitiesOnly() {
+		filtered, fErr := FilterPublicKeyInfosByFingerprints(keys, allowedFPs)
+		if fErr != nil {
+			return nil, fErr
+		}
+		keys = filtered
+		if len(keys) == 0 {
+			return nil, domi18n.EF(ports.ErrSignerUnavailable, domi18n.KeyKeySignerNoKeysFound)
+		}
 	}
 	k.mu.Lock()
 	for _, pk := range keys {

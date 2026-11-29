@@ -3,8 +3,7 @@ package remotesess
 import (
 	"context"
 	"io"
-	"maps"
-	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -13,11 +12,33 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// Session 封装单条 *ssh.Session，实现 ports.RemoteSession；零值恒失败关闭。
+// SessionHooks 为 remotesess.Session 注入来自父 TransportConn 的可选生命周期、ForwardAgent 与诊断回调。
+type SessionHooks struct {
+	// ActivateAgentForward 在会话启动前激活父连接上的 ForwardAgent 会话 epoch，
+	// 返回幂等撤权回调、是否允许发送 auth-agent-req@openssh.com 及硬错误（如目标冲突或上下文取消）。
+	ActivateAgentForward func(ctx context.Context, spec inventory.AgentSpec) (revoke func(), allowed bool, err error)
+	// OnClose 在会话关闭时恰好在锁外触发一次，用于维护父连接活跃会话快照。
+	OnClose func()
+	// OnDiag 在锁外发送脱敏诊断记录。
+	OnDiag func(ctx context.Context, level uint8, msg string)
+}
+
+type channelExitResult struct {
+	hasCode    bool
+	exitCode   int32
+	hasSignal  bool
+	signalName string
+	coreDumped bool
+	signalMsg  string
+	err        error
+}
+
+// Session 封装单条 SSH 会话通道，实现 ports.RemoteSession 与 ports.SubsystemRemoteSession；零值恒失败关闭。
 //
 //xops:opaque
 //xops:failclosed
@@ -25,15 +46,21 @@ type Session struct {
 	lifeNursery *conc.Nursery
 	isAlive     func() bool
 	sshSess     *ssh.Session
+	ch          ssh.Channel
+	hooks       SessionHooks
 	stdinPipe   io.WriteCloser
 	stdoutPipe  io.Reader
 	stderrPipe  io.Reader
+	exitCh      chan channelExitResult
+	exitDone    chan struct{}
 
 	mu              sync.Mutex
 	stdinPipeTaken  bool
 	stdoutPipeTaken bool
 	stderrPipeTaken bool
 	starting        bool
+	subsystemLegacy bool
+	agentRevoke     func()
 	outBridgeW      *io.PipeWriter
 	errBridgeW      *io.PipeWriter
 	bridgesDone     chan struct{}
@@ -53,7 +80,12 @@ type Session struct {
 	valid     bool
 }
 
-// New 预绑定 StdinPipe / StdoutPipe / StderrPipe 并构造受 lifeNursery 监督的 Session。
+var (
+	_ ports.RemoteSession          = (*Session)(nil)
+	_ ports.SubsystemRemoteSession = (*Session)(nil)
+)
+
+// New 预绑定 *ssh.Session 的 StdinPipe / StdoutPipe / StderrPipe 并构造受 lifeNursery 监督的 Session。
 func New(lifeNursery *conc.Nursery, isAlive func() bool, sshSess *ssh.Session) (*Session, error) {
 	if lifeNursery == nil || isAlive == nil || sshSess == nil {
 		if sshSess != nil {
@@ -87,11 +119,64 @@ func New(lifeNursery *conc.Nursery, isAlive func() bool, sshSess *ssh.Session) (
 		stderrPipe:  errPipe,
 		pumpsDone:   done,
 		bridgesDone: done,
+		exitDone:    done,
 		valid:       true,
 	}, nil
 }
 
-// StdinPipe 在 Start/StartShell 前借出远端标准输入写入管道（与非空 ExecStreams.Stdin 及 PlanKindScript 互斥）。
+type channelStdinCloser struct {
+	ch ssh.Channel
+}
+
+func (c *channelStdinCloser) Write(p []byte) (int, error) { return c.ch.Write(p) }
+func (c *channelStdinCloser) Close() error                { return c.ch.CloseWrite() }
+
+// NewFromChannel 基于原始 "session" ssh.Channel 与请求流构造受 lifeNursery 监督的 Session，
+// 统一支持 Start / StartShell / StartSubsystem 与完整 RFC 4254 exit-status/exit-signal 采集（零未托管协程）。
+func NewFromChannel(
+	lifeNursery *conc.Nursery,
+	isAlive func() bool,
+	ch ssh.Channel,
+	reqs <-chan *ssh.Request,
+	hooks SessionHooks,
+) (*Session, error) {
+	if lifeNursery == nil || isAlive == nil || ch == nil {
+		if ch != nil {
+			_ = ch.Close()
+		}
+		return nil, ports.ErrClosed
+	}
+	done := make(chan struct{})
+	close(done)
+	exitDone := make(chan struct{})
+	exitCh := make(chan channelExitResult, 1)
+	s := &Session{
+		lifeNursery: lifeNursery,
+		isAlive:     isAlive,
+		ch:          ch,
+		hooks:       hooks,
+		stdinPipe:   &idempotentStdinPipe{w: &channelStdinCloser{ch: ch}},
+		stdoutPipe:  ch,
+		stderrPipe:  ch.Stderr(),
+		exitCh:      exitCh,
+		exitDone:    exitDone,
+		pumpsDone:   done,
+		bridgesDone: done,
+		valid:       true,
+	}
+	if err := lifeNursery.Go(func(context.Context) error {
+		defer close(exitDone)
+		exitCh <- collectChannelExit(reqs)
+		return nil
+	}); err != nil {
+		_ = ch.Close()
+		close(exitDone)
+		return nil, ports.ErrClosed
+	}
+	return s, nil
+}
+
+// StdinPipe 在 Start/StartShell/StartSubsystem 前借出远端标准输入写入管道（与非空 ExecStreams.Stdin 及 PlanKindScript 互斥）。
 func (s *Session) StdinPipe() (io.WriteCloser, error) {
 	if err := s.claimPipe(&s.stdinPipeTaken); err != nil {
 		return nil, err
@@ -99,16 +184,12 @@ func (s *Session) StdinPipe() (io.WriteCloser, error) {
 	return s.stdinPipe, nil
 }
 
-// StdoutPipe 在 Start/StartShell 前借出远端标准输出读取管道（与非空 ExecStreams.Stdout 互斥）。
-// 底层由独立 lifeNursery 监督的 io.Pipe 桥接：该流到达 EOF 时立即独立关闭写端（解耦 stderr 与 Wait），
-// 且在 Session.Close 时 O(1) 关闭写端以解除半开 TCP 黑洞下的读取阻塞（ADR-015）。
+// StdoutPipe 在 Start/StartShell/StartSubsystem 前借出远端标准输出读取管道（与非空 ExecStreams.Stdout 互斥）。
 func (s *Session) StdoutPipe() (io.Reader, error) {
 	return s.claimOutputBridge(&s.stdoutPipeTaken, &s.outBridgeW)
 }
 
-// StderrPipe 在 Start/StartShell 前借出远端标准错误读取管道（与非空 ExecStreams.Stderr 互斥）。
-// 底层由独立 lifeNursery 监督的 io.Pipe 桥接：该流到达 EOF 时立即独立关闭写端（解耦 stdout 与 Wait），
-// 且在 Session.Close 时 O(1) 关闭写端以解除半开 TCP 黑洞下的读取阻塞（ADR-015）。
+// StderrPipe 在 Start/StartShell/StartSubsystem 前借出远端标准错误读取管道（与非空 ExecStreams.Stderr 互斥）。
 func (s *Session) StderrPipe() (io.Reader, error) {
 	return s.claimOutputBridge(&s.stderrPipeTaken, &s.errBridgeW)
 }
@@ -147,7 +228,7 @@ func (s *Session) claimPipe(taken *bool) error {
 	return nil
 }
 
-// Start 在远端会话通道上渲染并启动不可变 CommandPlan（含可选 PTY、环境变量、脚本 stdin 投递与输出上限截断）。
+// Start 在远端会话通道上渲染并启动不可变 CommandPlan（含可选 ForwardAgent、PTY、环境变量与输出上限截断）。
 func (s *Session) Start(ctx context.Context, cmd execution.CommandPlan, streams ports.ExecStreams) error {
 	if err := checkSessionStartArgs(ctx, streams); err != nil {
 		return err
@@ -161,18 +242,43 @@ func (s *Session) Start(ctx context.Context, cmd execution.CommandPlan, streams 
 	}
 	stdinSrc := buildCommandStdinReader(cmd, streams.Stdin)
 	return s.launchSession(ctx, streams, cmd.MaxOutputBytes(), stdinSrc, true, func() error {
-		return s.sshSess.Start(rendered)
+		return s.requestExecStart(rendered)
 	})
 }
 
-// StartShell 在远端会话通道上启动交互式 Shell（可选 PTY 与环境变量统一由 streams 承载）。
+// StartShell 在远端会话通道上启动交互式 Shell（可选 ForwardAgent、PTY 与环境变量统一由 streams 承载）。
 func (s *Session) StartShell(ctx context.Context, streams ports.ExecStreams) error {
 	if err := checkSessionStartArgs(ctx, streams); err != nil {
 		return err
 	}
 	return s.launchSession(ctx, streams, 0, streams.Stdin, false, func() error {
-		return s.sshSess.Shell()
+		return s.requestShellStart()
 	})
+}
+
+// StartSubsystem 在远端会话通道上按 RFC 4254 subsystem 请求启动命名子系统（如 netconf / sftp，ADR-019 C1）。
+func (s *Session) StartSubsystem(ctx context.Context, subsystem string, streams ports.ExecStreams) error {
+	if err := checkSessionStartArgs(ctx, streams); err != nil {
+		return err
+	}
+	if !isValidSubsystemName(subsystem) {
+		return ports.ErrInvalidArgument
+	}
+	return s.launchSession(ctx, streams, 0, streams.Stdin, true, func() error {
+		return s.requestSubsystemStart(subsystem)
+	})
+}
+
+func isValidSubsystemName(name string) bool {
+	if name == "" || strings.TrimSpace(name) != name {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func checkSessionStartArgs(ctx context.Context, streams ports.ExecStreams) error {
@@ -183,6 +289,12 @@ func checkSessionStartArgs(ctx context.Context, streams ports.ExecStreams) error
 		return err
 	}
 	if ptyReq, ok := streams.PTY.Get(); ok && !ptyReq.IsValid() {
+		return ports.ErrInvalidArgument
+	}
+	if fa, ok := streams.ForwardAgent.Get(); ok && !fa.IsValid() {
+		return ports.ErrInvalidArgument
+	}
+	if esc, ok := streams.EscapeChar.Get(); ok && !esc.IsValid() {
 		return ports.ErrInvalidArgument
 	}
 	return nil
@@ -201,12 +313,18 @@ func (s *Session) launchSession(
 		return err
 	}
 	_, startErr := chanconn.RunMultiplexedOp(ctx, s.lifeNursery, func() (struct{}, error) {
-		if eErr := s.applyEnvAndPTY(ctx, streams); eErr != nil {
+		if eErr := s.applyForwardAgentEnvAndPTY(ctx, streams); eErr != nil {
+			s.revokeAgentEpoch()
 			return struct{}{}, eErr
 		}
-		return struct{}{}, startOp()
+		if opErr := startOp(); opErr != nil {
+			s.revokeAgentEpoch()
+			return struct{}{}, opErr
+		}
+		return struct{}{}, nil
 	}, func(struct{}) {
-		_ = s.sshSess.Close()
+		s.revokeAgentEpoch()
+		s.closeUnderlying()
 	})
 	if startErr != nil {
 		_ = s.Close()
@@ -237,38 +355,4 @@ func (s *Session) beginStart(streams ports.ExecStreams, hasStdinSrc bool) (inTak
 	}
 	s.starting = true
 	return s.stdinPipeTaken, s.stdoutPipeTaken, s.stderrPipeTaken, nil
-}
-
-type setenvPayload struct {
-	Name  string
-	Value string
-}
-
-func (s *Session) applyEnvAndPTY(ctx context.Context, streams ports.ExecStreams) error {
-	if len(streams.Env) > 0 {
-		for _, k := range slices.Sorted(maps.Keys(streams.Env)) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			// 按 OpenSSH SendEnv 惯例：服务端 AcceptEnv 拒绝（ok==false）不中断启动，仅透传传输级错误。
-			if _, err := s.sshSess.SendRequest("env", true, ssh.Marshal(&setenvPayload{Name: k, Value: streams.Env[k]})); err != nil {
-				return err
-			}
-		}
-	}
-	if ptyReq, ok := streams.PTY.Get(); ok {
-		sz := ptyReq.Size()
-		if err := s.sshSess.RequestPty(ptyReq.Term(), int(sz.Rows()), int(sz.Cols()), defaultPTYModes()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func defaultPTYModes() ssh.TerminalModes {
-	return ssh.TerminalModes{
-		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
-	}
 }

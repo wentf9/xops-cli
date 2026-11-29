@@ -2,9 +2,9 @@ package dial
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
+	"sync"
 
 	"golang.org/x/crypto/ssh"
 
@@ -121,10 +121,14 @@ func (c *TransportConn) DialTCP(ctx context.Context, target netaddr.HostPort) (n
 	if err != nil {
 		return nil, err
 	}
+	if spec, sErr := ports.NewTypedForwardSpec(ports.ForwardLocal, ports.ForwardEndpointTCP, "127.0.0.1:0", ports.ForwardEndpointTCP, target.String()); sErr == nil {
+		_, unregister := c.registerTrackedForward(spec, target.String(), 1)
+		wc.SetOnClose(unregister)
+	}
 	return wc, nil
 }
 
-// ListenTCP 在远端 SSH 服务端发起 tcpip-forward 监听。
+// ListenTCP 在远端 SSH 服务端发起 tcpip-forward 监听，并在 ActiveChannels 快照中追踪活跃监听器与入站连接。
 func (c *TransportConn) ListenTCP(ctx context.Context, bindAddr string) (net.Listener, error) {
 	if err := c.checkAlive(ctx); err != nil {
 		return nil, err
@@ -132,9 +136,22 @@ func (c *TransportConn) ListenTCP(ctx context.Context, bindAddr string) (net.Lis
 	if bindAddr == "" {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "bindAddr"))
 	}
-	return chanconn.RunMultiplexedOp(ctx, c.lifeNursery, func() (net.Listener, error) {
+	ln, err := chanconn.RunMultiplexedOp(ctx, c.lifeNursery, func() (net.Listener, error) {
 		return c.client.Listen("tcp", bindAddr)
 	}, closeListenerIfNonNil)
+	if err != nil {
+		return nil, err
+	}
+	bound := bindAddr
+	if ln.Addr() != nil && ln.Addr().String() != "" {
+		bound = ln.Addr().String()
+	}
+	spec, sErr := ports.NewTypedForwardSpec(ports.ForwardRemote, ports.ForwardEndpointTCP, bindAddr, ports.ForwardEndpointInvalid, "")
+	if sErr != nil {
+		return ln, nil
+	}
+	tf, unregister := c.registerTrackedForward(spec, bound, 0)
+	return &trackedListener{Listener: ln, tf: tf, unregister: unregister}, nil
 }
 
 // directStreamLocalMsg 对应 OpenSSH PROTOCOL 2.4 "direct-streamlocal@openssh.com" 载荷。
@@ -157,6 +174,10 @@ func (c *TransportConn) DialStreamLocal(ctx context.Context, remoteSocket pathal
 	if err != nil {
 		return nil, err
 	}
+	if spec, sErr := ports.NewTypedForwardSpec(ports.ForwardLocal, ports.ForwardEndpointUnix, remoteSocket.String(), ports.ForwardEndpointUnix, remoteSocket.String()); sErr == nil {
+		_, unregister := c.registerTrackedForward(spec, remoteSocket.String(), 1)
+		wc.SetOnClose(unregister)
+	}
 	return wc, nil
 }
 
@@ -168,9 +189,18 @@ func (c *TransportConn) ListenStreamLocal(ctx context.Context, remoteSocket path
 	if !remoteSocket.IsValid() {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "unix_listen_path"))
 	}
-	return chanconn.RunMultiplexedOp(ctx, c.lifeNursery, func() (net.Listener, error) {
+	ln, err := chanconn.RunMultiplexedOp(ctx, c.lifeNursery, func() (net.Listener, error) {
 		return c.client.ListenUnix(remoteSocket.String())
 	}, closeListenerIfNonNil)
+	if err != nil {
+		return nil, err
+	}
+	spec, sErr := ports.NewTypedForwardSpec(ports.ForwardRemote, ports.ForwardEndpointUnix, remoteSocket.String(), ports.ForwardEndpointUnix, remoteSocket.String())
+	if sErr != nil {
+		return ln, nil
+	}
+	tf, unregister := c.registerTrackedForward(spec, remoteSocket.String(), 0)
+	return &trackedListener{Listener: ln, tf: tf, unregister: unregister}, nil
 }
 
 // tunChannelMsg 对应 OpenSSH "tun@openssh.com" 通道打开载荷。
@@ -187,16 +217,22 @@ func (c *TransportConn) OpenTUN(ctx context.Context, spec ports.TUNSpec) (io.Rea
 	if !spec.IsValid() {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TUNSpec"))
 	}
+	fwdSpec, err := ports.NewForwardTUNSpec(spec)
+	if err != nil {
+		return nil, err
+	}
 	mode := uint32(1)
 	if spec.Mode() == ports.TUNModeEthernet {
 		mode = 2
 	}
 	payload := ssh.Marshal(&tunChannelMsg{Mode: mode, Unit: spec.RemoteUnit()})
-	addr := chanconn.NewAddr("tun", fmt.Sprintf("%s:%d", spec.Mode(), spec.RemoteUnit()))
+	addr := chanconn.NewAddr("tun", fwdSpec.TargetAddr())
 	wc, err := c.OpenWatchedChannel(ctx, "tun@openssh.com", payload, addr)
 	if err != nil {
 		return nil, err
 	}
+	_, unregister := c.registerTrackedForward(fwdSpec, fwdSpec.BindAddr(), 1)
+	wc.SetOnClose(unregister)
 	return wc, nil
 }
 
@@ -228,4 +264,58 @@ func closeListenerIfNonNil(ln net.Listener) {
 	if ln != nil {
 		_ = ln.Close()
 	}
+}
+
+type trackedListener struct {
+	net.Listener
+	tf         *trackedForward
+	unregister func()
+	closeOnce  sync.Once
+}
+
+func (l *trackedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if l.tf != nil {
+		l.tf.conns.Add(1)
+		return &trackedConn{Conn: conn, onClose: func() { l.tf.conns.Add(-1) }}, nil
+	}
+	return conn, nil
+}
+
+func (l *trackedListener) Close() error {
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() {
+		if l.unregister != nil {
+			l.unregister()
+		}
+	})
+	return err
+}
+
+type trackedConn struct {
+	net.Conn
+	onClose   func()
+	closeOnce sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
+type halfWriteCloser interface{ CloseWrite() error }
+
+func (c *trackedConn) CloseWrite() error {
+	if hw, ok := c.Conn.(halfWriteCloser); ok {
+		return hw.CloseWrite()
+	}
+	return c.Close()
 }

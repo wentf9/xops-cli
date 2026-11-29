@@ -221,7 +221,8 @@ func ReadBoundedFile(ctx context.Context, readFS ports.OperatorReadFS, path path
 	return data, err
 }
 
-// ResolveLocalFilePath 展开路径模板中的 OpenSSH 令牌与 "~/" 主目录前缀，并解析为不可变 LocalSourcePath。
+// ResolveLocalFilePath 依次展开路径模板中的 OpenSSH % 令牌、${ENV} 环境变量与 "~/" 主目录前缀，
+// 并解析为不可变 LocalSourcePath；未设置或畸形 ${ENV} 立即失败关闭，绝不按 CWD 相对路径探测字面量。
 func ResolveLocalFilePath(env ports.EnvPort, tokenCtx option.TokenContext, raw string) (pathalg.LocalSourcePath, error) {
 	var zero pathalg.LocalSourcePath
 	expanded := raw
@@ -229,6 +230,13 @@ func ResolveLocalFilePath(env ports.EnvPort, tokenCtx option.TokenContext, raw s
 		out, err := option.ExpandPathTokens(expanded, tokenCtx)
 		if err != nil {
 			return zero, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyCommonPathTemplateFailed, domi18n.BoundStr("target", raw))
+		}
+		expanded = out
+	}
+	if strings.Contains(expanded, "${") {
+		out, err := expandPathEnvBraces(expanded, env, raw)
+		if err != nil {
+			return zero, err
 		}
 		expanded = out
 	}
@@ -243,6 +251,41 @@ func ResolveLocalFilePath(env ports.EnvPort, tokenCtx option.TokenContext, raw s
 		expanded = strings.TrimRight(id.HomeDir(), `/\`) + "/" + expanded[2:]
 	}
 	return pathalg.ParseLocalSourcePath(expanded)
+}
+
+// expandPathEnvBraces 按与 CompileHopAuth 一致的语义单遍展开 ${ENV} 引用；
+// 缺 EnvPort、占位符畸形、变量未设置/为空或展开后残留 "${" 时一律失败关闭，杜绝按 CWD 相对路径误探。
+func expandPathEnvBraces(current string, env ports.EnvPort, raw string) (string, error) {
+	if env == nil {
+		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonMissingDep, domi18n.Str("component", "EnvPort"))
+	}
+	var b strings.Builder
+	b.Grow(len(current) + 16)
+	for i := 0; i < len(current); {
+		idx := strings.Index(current[i:], "${")
+		if idx < 0 {
+			b.WriteString(current[i:])
+			break
+		}
+		b.WriteString(current[i : i+idx])
+		nameStart := i + idx + 2
+		end := strings.IndexByte(current[nameStart:], '}')
+		if end <= 0 {
+			return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPathTemplateFailed, domi18n.BoundStr("target", raw))
+		}
+		name := current[nameStart : nameStart+end]
+		val, ok := env.LookupEnv(name)
+		if !ok || val == "" {
+			return "", domi18n.WrapS(ports.ErrInvalidArgument, ports.ErrNotFound, domi18n.KeyCommonPathTemplateFailed, domi18n.BoundStr("target", raw))
+		}
+		b.WriteString(val)
+		i = nameStart + end + 1
+	}
+	out := b.String()
+	if strings.Contains(out, "${") {
+		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonPathTemplateFailed, domi18n.BoundStr("target", raw))
+	}
+	return out, nil
 }
 
 // PortSignFunc 是适配外部 KeySignerPort / SSHAgentPort 签名回调的函数类型。

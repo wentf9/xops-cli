@@ -11,6 +11,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
@@ -123,13 +124,15 @@ func (f ForwardSpec) Equal(o ForwardSpec) bool {
 	return f.IsValid() && o.IsValid() && f.direction == o.direction && f.bindKind == o.bindKind && f.targetKind == o.targetKind && f.bindAddr == o.bindAddr && f.targetAddr == o.targetAddr && pc.OptEqualFunc(f.tun, o.tun, TUNSpec.Equal)
 }
 
-// ExecStreams 聚合单次远端会话执行的运行期数据面流、可选 PTY、经 SendEnv 过滤后的环境变量与可选 Agent 转发规格（非持久化 DTO）。
+// ExecStreams 聚合单次远端会话执行的运行期数据面流、可选 PTY、经 SendEnv 过滤后的环境变量、
+// 可选 Agent 转发规格与可选原生转义字符规格（非持久化 DTO）。
 type ExecStreams struct {
 	Stdin          io.Reader
 	Stdout, Stderr io.Writer
 	PTY            algebraic.Option[PTYRequest]
 	Env            map[string]string
 	ForwardAgent   algebraic.Option[inventory.AgentSpec]
+	EscapeChar     algebraic.Option[option.EscapeCharSpec]
 }
 
 // RemoteSession 表示单条 SSH 通道上建立的远端命令或交互式 Shell 会话（隔离 x/crypto/ssh.Session）。
@@ -153,6 +156,25 @@ type RemoteSession interface {
 // 流管道互斥与单次启动约束与 Start / StartShell 保持一致，严禁匿名接口断言（noimplicit）。
 type SubsystemRemoteSession interface {
 	StartSubsystem(ctx context.Context, subsystem string, streams ExecStreams) error
+}
+
+// DirectTTYRemoteSession 是 RemoteSession 的具名可选扩展接口（ADR-019 C1 / D3），
+// 用于标识在 PTY 模式下经 OS SCM_RIGHTS 直接移交本机控制终端 FD 给原生 OpenSSH ControlMaster 的会话实现；
+// 严禁匿名接口断言（noimplicit），调用方须经 UsesDirectNativeTTY 辅助函数判定。
+type DirectTTYRemoteSession interface {
+	UsesDirectNativeTTY() bool
+}
+
+// UsesDirectNativeTTY 报告给定远端会话在 PTY 模式下是否采用原生控制终端 FD 直通（ADR-019 C1 / D3）：
+// nil 或未实现 DirectTTYRemoteSession 时严格失败关闭返回 false。
+func UsesDirectNativeTTY(sess RemoteSession) bool {
+	if sess == nil {
+		return false
+	}
+	if direct, ok := sess.(DirectTTYRemoteSession); ok {
+		return direct.UsesDirectNativeTTY()
+	}
+	return false
 }
 
 // SessionOpener 是打开隔离远端会话通道的最小能力窄接口；*pool.Lease 与 TransportConn 均天然满足。

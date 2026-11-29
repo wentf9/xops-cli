@@ -12,12 +12,15 @@
 package hostkey
 
 import (
+	"context"
 	"io/fs"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -52,6 +55,8 @@ type Config struct {
 	Clock ports.Clock
 	// GlobalKnownHosts 可选提供默认的只读全局 known_hosts 文件清单（调用方单次传入非 Unset 时覆盖）。
 	GlobalKnownHosts option.KnownHostsList
+	// DiagnosticSink 可选注入专用有界诊断接收器（ADR-019 C3；为 nil 时零开销，严禁持锁调用或传入明文机密）。
+	DiagnosticSink ports.DiagnosticSink
 }
 
 // KnownHostsDB 是基于单旁路锁 O_NOFOLLOW known_hosts 快照的 ports.HostTrustPort 生产实现。
@@ -70,6 +75,7 @@ type KnownHostsDB struct {
 	entropy          ports.Entropy
 	clock            ports.Clock
 	globalKnownHosts option.KnownHostsList
+	diagSink         ports.DiagnosticSink
 	valid            bool
 }
 
@@ -114,6 +120,32 @@ func NewKnownHostsDB(cfg Config) (*KnownHostsDB, error) {
 		entropy:          cfg.Entropy,
 		clock:            cfg.Clock,
 		globalKnownHosts: cfg.GlobalKnownHosts,
+		diagSink:         cfg.DiagnosticSink,
 		valid:            true,
 	}, nil
+}
+
+// emitDiag 在全部文件系统锁与互斥锁之外向可选 DiagnosticSink 发射脱敏主机密钥诊断记录（nil 时零开销）。
+func (db *KnownHostsDB) emitDiag(ctx context.Context, level uint8, hostLabel, msg string) {
+	if db == nil || db.diagSink == nil || msg == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceOpt := algebraic.None[security.TraceID]()
+	if tid, ok := trace.TraceIDFromContext(ctx); ok {
+		traceOpt = algebraic.Some(tid)
+	}
+	rec, err := ports.NewDiagnosticRecord(ports.DiagnosticRecordSpec{
+		Level:     level,
+		Scope:     "sshnet.hostkey",
+		TraceID:   traceOpt,
+		HostLabel: hostLabel,
+		Message:   msg,
+	})
+	if err != nil {
+		return
+	}
+	db.diagSink.Emit(ctx, rec)
 }

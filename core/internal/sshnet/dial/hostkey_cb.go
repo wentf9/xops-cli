@@ -3,9 +3,13 @@ package dial
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -40,16 +44,54 @@ func (d *Dialer) preferredHostKeyAlgos(ctx context.Context, ep netaddr.Endpoint,
 	return d.hostTrust.PreferredAlgorithms(ctx, ep, tp.UserKnownHostsFiles())
 }
 
-// buildHostKeyCallback 构造严格经 ports.HostTrustPort 裁决的 ssh.HostKeyCallback（绝不使用 InsecureIgnoreHostKey）。
-func (d *Dialer) buildHostKeyCallback(ctx context.Context, hop plan.HopSpec) ssh.HostKeyCallback {
+const rekeyHostKeyVerifyTimeout = 10 * time.Second
+
+type hostKeyVerifyState struct {
+	handshakeDone atomic.Bool
+	mu            sync.Mutex
+	verifiedFP    inventory.KeyFingerprint
+}
+
+func (s *hostKeyVerifyState) markHandshakeDone() {
+	s.handshakeDone.Store(true)
+}
+
+func (s *hostKeyVerifyState) recordVerified(fp inventory.KeyFingerprint) {
+	if !fp.IsValid() {
+		return
+	}
+	s.mu.Lock()
+	if !s.verifiedFP.IsValid() {
+		s.verifiedFP = fp
+	}
+	s.mu.Unlock()
+}
+
+func (s *hostKeyVerifyState) verifiedFingerprint() inventory.KeyFingerprint {
+	s.mu.Lock()
+	fp := s.verifiedFP
+	s.mu.Unlock()
+	return fp
+}
+
+// buildHostKeyCallback 构造严格经 ports.HostTrustPort 裁决的 ssh.HostKeyCallback（绝不使用 InsecureIgnoreHostKey），
+// 并返回握手完成切换函数：握手期内绑定 hsCtx 与 pauseDeadline，握手结束后切至独立有界上下文校验重协商密钥且禁止降级/交互弹窗。
+func (d *Dialer) buildHostKeyCallback(ctx context.Context, hop plan.HopSpec, pauseDeadline func() func()) (ssh.HostKeyCallback, func()) {
 	tp := hop.Transport()
 	mode := tp.StrictHostKeyChecking()
 	knownHosts := tp.UserKnownHostsFiles()
 	ep := hop.Endpoint()
-	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+	state := &hostKeyVerifyState{}
+	cb := func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		pubInfo, err := keysigner.PublicKeyInfoFromSSH(key)
 		if err != nil {
 			return err
+		}
+		if state.handshakeDone.Load() {
+			return d.verifyRekeyHostKey(hop, pubInfo, state.verifiedFingerprint())
+		}
+		if prevFP := state.verifiedFingerprint(); prevFP.IsValid() && !pubInfo.Fingerprint().Equal(prevFP) {
+			return domi18n.WrapSentinelDetail(ports.ErrHostKeyMismatch, nil, ep.String()+" ("+pubInfo.Fingerprint().String()+")")
 		}
 		req, err := ports.NewHostTrustRequest(ports.HostTrustRequestSpec{
 			Endpoint:   ep,
@@ -64,7 +106,67 @@ func (d *Dialer) buildHostKeyCallback(ctx context.Context, hop plan.HopSpec) ssh
 		if err != nil {
 			return err
 		}
-		return d.enforceHostTrustCheck(ctx, hop, pubInfo, chk)
+		emitDiag(ctx, d.diagSink, 1, "sshnet.dial.hostkey", ep.String(),
+			fmt.Sprintf("host key %s (%s) status=%s mode=%s", pubInfo.Algorithm(), pubInfo.Fingerprint(), chk.Status(), mode))
+		if err := d.enforceHostTrustCheck(ctx, hop, pubInfo, chk, pauseDeadline); err != nil {
+			return err
+		}
+		state.recordVerified(pubInfo.Fingerprint())
+		return nil
+	}
+	return cb, state.markHandshakeDone
+}
+
+// verifyRekeyHostKey 处理握手完成后的 SSH_MSG_KEXINIT 密钥重协商主机密钥核验：
+// 不复用已取消的握手 hsCtx，不暂停握手截止，不触发交互确认；
+// 强制要求对端密钥指纹与首次握手已核验指纹一致，并在独立有界上下文中复核信任库（拦截事后吊销或过期证书）。
+func (d *Dialer) verifyRekeyHostKey(hop plan.HopSpec, pubInfo ports.PublicKeyInfo, verifiedFP inventory.KeyFingerprint) error {
+	ep := hop.Endpoint()
+	rekeyCtx, cancel := context.WithTimeout(context.Background(), rekeyHostKeyVerifyTimeout)
+	defer cancel()
+	if !verifiedFP.IsValid() || !pubInfo.Fingerprint().Equal(verifiedFP) {
+		emitDiag(rekeyCtx, d.diagSink, 1, "sshnet.dial.hostkey", ep.String(),
+			fmt.Sprintf("rekey rejected: host key %s (%s) differs from initial handshake", pubInfo.Algorithm(), pubInfo.Fingerprint()))
+		return domi18n.WrapSentinelDetail(ports.ErrHostKeyMismatch, nil, ep.String()+" ("+pubInfo.Fingerprint().String()+")")
+	}
+	tp := hop.Transport()
+	req, err := ports.NewHostTrustRequest(ports.HostTrustRequestSpec{
+		Endpoint:   ep,
+		Presented:  pubInfo,
+		Mode:       tp.StrictHostKeyChecking(),
+		KnownHosts: tp.UserKnownHostsFiles(),
+	})
+	if err != nil {
+		return err
+	}
+	chk, err := d.verifyHostKey(rekeyCtx, req, tp)
+	if err != nil {
+		return err
+	}
+	emitDiag(rekeyCtx, d.diagSink, 2, "sshnet.dial.hostkey", ep.String(),
+		fmt.Sprintf("rekey host key %s (%s) status=%s mode=%s", pubInfo.Algorithm(), pubInfo.Fingerprint(), chk.Status(), tp.StrictHostKeyChecking()))
+	return d.enforceRekeyHostTrustCheck(hop, pubInfo, chk)
+}
+
+func (d *Dialer) enforceRekeyHostTrustCheck(hop plan.HopSpec, pub ports.PublicKeyInfo, chk ports.HostTrustCheck) error {
+	if strings.HasSuffix(pub.Algorithm(), "-cert-v01@openssh.com") {
+		return enforceHostCertTrustCheck(hop, pub, chk)
+	}
+	switch chk.Status() {
+	case ports.HostTrustTrusted:
+		return nil
+	case ports.HostTrustRevoked:
+		return domi18n.WrapSentinelDetail(ports.ErrHostKeyRevoked, nil, hop.Endpoint().String()+" ("+pub.Fingerprint().String()+")")
+	case ports.HostTrustMismatch:
+		return d.handleHostKeyMismatch(hop, pub)
+	case ports.HostTrustUnknown:
+		// StrictHostKeyChecking=no 首次握手可能未写入 known_hosts（如 /dev/null），仅在指纹与首握完全一致时放行重协商。
+		if hop.Transport().StrictHostKeyChecking() == option.StrictHostKeyCheckingNo {
+			return nil
+		}
+		return domi18n.WrapSentinelDetail(ports.ErrHostKeyUnknown, nil, hop.Endpoint().String()+" ("+pub.Fingerprint().String()+")")
+	default:
+		return domi18n.EF(ports.ErrHostKeyUnknown, domi18n.KeyDialUnknownHostTrustStatus, domi18n.Str("status", chk.Status().String()))
 	}
 }
 
@@ -132,7 +234,7 @@ func (d *Dialer) recordHostKey(ctx context.Context, hop plan.HopSpec, pub ports.
 	return d.hostTrust.RecordHostKey(ctx, hop.Endpoint(), pub, tp.UserKnownHostsFiles())
 }
 
-func (d *Dialer) enforceHostTrustCheck(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo, chk ports.HostTrustCheck) error {
+func (d *Dialer) enforceHostTrustCheck(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo, chk ports.HostTrustCheck, pauseDeadline func() func()) error {
 	if strings.HasSuffix(pub.Algorithm(), "-cert-v01@openssh.com") {
 		return enforceHostCertTrustCheck(hop, pub, chk)
 	}
@@ -144,7 +246,7 @@ func (d *Dialer) enforceHostTrustCheck(ctx context.Context, hop plan.HopSpec, pu
 	case ports.HostTrustMismatch:
 		return d.handleHostKeyMismatch(hop, pub)
 	case ports.HostTrustUnknown:
-		return d.handleUnknownHostKey(ctx, hop, pub)
+		return d.handleUnknownHostKey(ctx, hop, pub, pauseDeadline)
 	default:
 		return domi18n.EF(ports.ErrHostKeyUnknown, domi18n.KeyDialUnknownHostTrustStatus, domi18n.Str("status", chk.Status().String()))
 	}
@@ -176,7 +278,7 @@ func (d *Dialer) handleHostKeyMismatch(hop plan.HopSpec, pub ports.PublicKeyInfo
 	return domi18n.WrapSentinelDetail(ports.ErrHostKeyMismatch, nil, hop.Endpoint().String()+" ("+pub.Fingerprint().String()+")")
 }
 
-func (d *Dialer) handleUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo) error {
+func (d *Dialer) handleUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo, pauseDeadline func() func()) error {
 	tp := hop.Transport()
 	switch tp.StrictHostKeyChecking() {
 	case option.StrictHostKeyCheckingAcceptNew:
@@ -188,7 +290,7 @@ func (d *Dialer) handleUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub
 		_ = d.recordHostKey(ctx, hop, pub)
 		return nil
 	case option.StrictHostKeyCheckingAsk:
-		return d.confirmAndRecordUnknownHostKey(ctx, hop, pub)
+		return d.confirmAndRecordUnknownHostKey(ctx, hop, pub, pauseDeadline)
 	case option.StrictHostKeyCheckingYes, option.StrictHostKeyCheckingUnset:
 		return domi18n.WrapSentinelDetail(ports.ErrHostKeyUnknown, nil, hop.Endpoint().String()+" ("+pub.Fingerprint().String()+")")
 	default:
@@ -196,9 +298,9 @@ func (d *Dialer) handleUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub
 	}
 }
 
-func (d *Dialer) confirmAndRecordUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo) error {
+func (d *Dialer) confirmAndRecordUnknownHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo, pauseDeadline func() func()) error {
 	tp := hop.Transport()
-	if tp.BatchMode() || d.interaction == nil || !d.interaction.CanInteract() {
+	if tp.BatchMode() || d.interaction == nil || !ports.CanPromptSecret(d.interaction) {
 		return domi18n.WrapSentinelDetail(ports.ErrHostKeyUnknown, nil, hop.Endpoint().String()+" ("+pub.Fingerprint().String()+")")
 	}
 	titleMsg := domi18n.NewMessage(domi18n.KeyInteractHostKeyTitle)
@@ -213,11 +315,17 @@ func (d *Dialer) confirmAndRecordUnknownHostKey(ctx context.Context, hop plan.Ho
 		Message:      bodyMsg.Canonical(),
 		Subject:      hop.Endpoint().String(),
 		Risk:         security.RiskModerate,
+		AllowAskpass: true,
 		TitleMessage: algebraic.Some(titleMsg),
 		BodyMessage:  algebraic.Some(bodyMsg),
 	})
 	if err != nil {
 		return err
+	}
+	if pauseDeadline != nil {
+		if resume := pauseDeadline(); resume != nil {
+			defer resume()
+		}
 	}
 	verdict, err := d.interaction.Confirm(ctx, req)
 	if err != nil {

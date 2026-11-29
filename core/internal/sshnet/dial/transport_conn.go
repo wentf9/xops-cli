@@ -5,13 +5,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
@@ -19,7 +22,30 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// TransportConn 封装已认证的 *ssh.Client 及其被动断连监督生命周期，实现 ports.TransportConn；零值恒失败关闭。
+type transportConnConfig struct {
+	sshConn              ssh.Conn
+	chans                <-chan ssh.NewChannel
+	reqs                 <-chan *ssh.Request
+	rawConn              net.Conn
+	hopDigest            plan.HopDigest
+	endpoint             netaddr.Endpoint
+	clock                ports.Clock
+	openRemoteFS         RemoteFSFactory
+	agent                ports.SSHAgentPort
+	disallowForwardAgent bool
+	defaultAgentSpec     algebraic.Option[inventory.AgentSpec]
+	identityAgentDisable bool
+	diagSink             ports.DiagnosticSink
+}
+
+type trackedForward struct {
+	spec      ports.ForwardSpec
+	boundAddr string
+	conns     atomic.Int32
+}
+
+// TransportConn 封装已认证的 *ssh.Client、连接级 ForwardAgent 路由与活跃通道观测，
+// 实现 ports.TransportConn 与 ports.ActiveChannelSnapshotProvider；零值恒失败关闭。
 // 同时面向 Wave 2（sshnet/{sftp,forward,mux}）暴露受 lifeNursery 监督的通道、子系统与全局请求原语。
 //
 //xops:opaque
@@ -31,8 +57,15 @@ type TransportConn struct {
 	endpoint     netaddr.Endpoint
 	clock        ports.Clock
 	openRemoteFS RemoteFSFactory
+	diagSink     ports.DiagnosticSink
+	agentRouter  *chanconn.AgentForwardRouter
 	lifeNursery  *conc.Nursery
 	waitDone     chan struct{}
+
+	activeSessions atomic.Int32
+	fwdMu          sync.Mutex
+	nextFwdID      uint64
+	activeForwards map[uint64]*trackedForward
 
 	alive     atomic.Bool
 	closed    atomic.Bool
@@ -41,35 +74,51 @@ type TransportConn struct {
 	valid     bool
 }
 
-func newTransportConn(
-	sshConn ssh.Conn,
-	chans <-chan ssh.NewChannel,
-	reqs <-chan *ssh.Request,
-	rawConn net.Conn,
-	hopDigest plan.HopDigest,
-	endpoint netaddr.Endpoint,
-	clk ports.Clock,
-	openRemoteFS RemoteFSFactory,
-) (*TransportConn, error) {
+var (
+	_ ports.TransportConn                 = (*TransportConn)(nil)
+	_ ports.ActiveChannelSnapshotProvider = (*TransportConn)(nil)
+)
+
+func newTransportConn(cfg transportConnConfig) (*TransportConn, error) {
 	lifeN, err := conc.NewNursery(context.Background())
 	if err != nil {
-		_ = sshConn.Close()
-		_ = rawConn.Close()
+		_ = cfg.sshConn.Close()
+		_ = cfg.rawConn.Close()
 		return nil, err
 	}
-	client := ssh.NewClient(sshConn, chans, reqs)
+	client := ssh.NewClient(cfg.sshConn, cfg.chans, cfg.reqs)
+	hostLabel := cfg.endpoint.String()
+	router := chanconn.NewAgentForwardRouter(chanconn.AgentForwardRouterConfig{
+		LifeNursery:  lifeN,
+		Agent:        cfg.agent,
+		Disallow:     cfg.disallowForwardAgent,
+		DefaultSpec:  cfg.defaultAgentSpec,
+		IdentityNone: cfg.identityAgentDisable,
+		OnDiag: func(dCtx context.Context, level uint8, msg string) {
+			emitDiag(dCtx, cfg.diagSink, level, "sshnet.dial.agent", hostLabel, msg)
+		},
+	})
 	tc := &TransportConn{
-		client:       client,
-		rawConn:      rawConn,
-		hopDigest:    hopDigest,
-		endpoint:     endpoint,
-		clock:        clk,
-		openRemoteFS: openRemoteFS,
-		lifeNursery:  lifeN,
-		waitDone:     make(chan struct{}),
-		valid:        true,
+		client:         client,
+		rawConn:        cfg.rawConn,
+		hopDigest:      cfg.hopDigest,
+		endpoint:       cfg.endpoint,
+		clock:          cfg.clock,
+		openRemoteFS:   cfg.openRemoteFS,
+		diagSink:       cfg.diagSink,
+		agentRouter:    router,
+		lifeNursery:    lifeN,
+		waitDone:       make(chan struct{}),
+		activeForwards: make(map[uint64]*trackedForward),
+		valid:          true,
 	}
 	tc.alive.Store(true)
+	// 注册 auth-agent@openssh.com 常驻排空循环（绝不留置未消费通道阻塞 -R 等其他入站通道）。
+	incomingAgent := client.HandleChannelOpen(chanconn.AgentForwardChannelType)
+	if err := router.StartDrain(incomingAgent); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
 	if err := tc.lifeNursery.Go(func(context.Context) error {
 		defer close(tc.waitDone)
 		defer tc.alive.Store(false)
@@ -124,7 +173,9 @@ func (c *TransportConn) SSHClient() *ssh.Client {
 	return c.client
 }
 
-// Close 幂等关闭底层 SSH 传输连接、等待 client.Wait 退出并收敛所有看门狗协程（零泄漏）。
+// Close 幂等关闭底层 SSH 传输连接：
+// 严格遵循 ADR-019 A2 防死锁顺序——先调用 c.lifeNursery.Cancel(ports.ErrClosed) 立即中断阻塞中的
+// 本地 Agent 拨号与桥接，再关闭 SSH/TCP 连接并等待 <-c.waitDone，最后收敛 lifeNursery.Close()（零泄漏）。
 func (c *TransportConn) Close() error {
 	if c == nil || !c.valid {
 		return nil
@@ -132,6 +183,7 @@ func (c *TransportConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		c.alive.Store(false)
+		c.lifeNursery.Cancel(ports.ErrClosed)
 		cErr := c.client.Close()
 		if errors.Is(cErr, net.ErrClosed) || errors.Is(cErr, io.EOF) {
 			cErr = nil
@@ -191,20 +243,107 @@ func (c *TransportConn) SendKeepalive(ctx context.Context) error {
 	return err
 }
 
-// OpenSession 打开隔离的 SSH 会话通道，并立即预绑定 StdinPipe/StdoutPipe/StderrPipe（绝不赋值 Session.Stdin）。
+// OpenSession 打开隔离的 SSH "session" 通道并构造受 lifeNursery 监督的 remotesess.Session，
+// 支持 Start / StartShell / StartSubsystem、会话级 ForwardAgent epoch 与活跃会话计数追踪。
 func (c *TransportConn) OpenSession(ctx context.Context) (ports.RemoteSession, error) {
 	if err := c.checkAlive(ctx); err != nil {
 		return nil, err
 	}
-	sshSess, err := chanconn.RunMultiplexedOp(ctx, c.lifeNursery, func() (*ssh.Session, error) {
-		return c.client.NewSession()
-	}, func(s *ssh.Session) {
-		if s != nil {
-			_ = s.Close()
-		}
-	})
+	ch, reqs, err := c.OpenChannel(ctx, "session", nil)
 	if err != nil {
 		return nil, err
 	}
-	return remotesess.New(c.lifeNursery, c.IsAlive, sshSess)
+	var closedOnce sync.Once
+	hooks := remotesess.SessionHooks{
+		ActivateAgentForward: func(aCtx context.Context, spec inventory.AgentSpec) (func(), bool, error) {
+			if c.agentRouter == nil {
+				return nil, false, nil
+			}
+			return c.agentRouter.ActivateSession(aCtx, spec)
+		},
+		OnClose: func() {
+			closedOnce.Do(func() { c.activeSessions.Add(-1) })
+		},
+		OnDiag: func(dCtx context.Context, level uint8, msg string) {
+			emitDiag(dCtx, c.diagSink, level, "sshnet.dial.session", c.endpoint.String(), msg)
+		},
+	}
+	sess, err := remotesess.NewFromChannel(c.lifeNursery, c.IsAlive, ch, reqs, hooks)
+	if err != nil {
+		c.discardAbandonedChannel(openedChannelPair{ch: ch, reqs: reqs})
+		return nil, err
+	}
+	c.activeSessions.Add(1)
+	return sess, nil
+}
+
+// ActiveChannels 返回当前传输连接的活跃会话数与活跃转发/隧道通道只读快照（实现 ports.ActiveChannelSnapshotProvider）。
+func (c *TransportConn) ActiveChannels(ctx context.Context) (ports.ActiveChannelSnapshot, error) {
+	var zero ports.ActiveChannelSnapshot
+	if err := c.checkAlive(ctx); err != nil {
+		return zero, err
+	}
+	activeSess := c.activeSessions.Load()
+	if activeSess < 0 {
+		activeSess = 0
+	}
+	type fwdCopy struct {
+		id        uint64
+		spec      ports.ForwardSpec
+		boundAddr string
+		conns     uint32
+	}
+	c.fwdMu.Lock()
+	items := make([]fwdCopy, 0, len(c.activeForwards))
+	for id, tf := range c.activeForwards {
+		n := tf.conns.Load()
+		if n < 0 {
+			n = 0
+		}
+		items = append(items, fwdCopy{id: id, spec: tf.spec, boundAddr: tf.boundAddr, conns: uint32(n)})
+	}
+	c.fwdMu.Unlock()
+
+	slices.SortFunc(items, func(a, b fwdCopy) int {
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	fwds := make([]ports.ActiveForwardSnapshot, 0, len(items))
+	for _, it := range items {
+		snap, err := ports.NewActiveForwardSnapshotFromSpec(it.spec, it.boundAddr, it.conns)
+		if err != nil {
+			continue
+		}
+		fwds = append(fwds, snap)
+	}
+	return ports.NewActiveChannelSnapshot(ports.ActiveChannelSnapshotSpec{
+		ActiveSessions: uint32(activeSess),
+		Forwards:       fwds,
+	})
+}
+
+func (c *TransportConn) registerTrackedForward(spec ports.ForwardSpec, boundAddr string, initialConns int32) (*trackedForward, func()) {
+	if c == nil || !c.valid || !spec.IsValid() || boundAddr == "" {
+		return nil, func() {}
+	}
+	tf := &trackedForward{spec: spec, boundAddr: boundAddr}
+	tf.conns.Store(initialConns)
+	c.fwdMu.Lock()
+	c.nextFwdID++
+	id := c.nextFwdID
+	c.activeForwards[id] = tf
+	c.fwdMu.Unlock()
+	var once sync.Once
+	return tf, func() {
+		once.Do(func() {
+			c.fwdMu.Lock()
+			delete(c.activeForwards, id)
+			c.fwdMu.Unlock()
+		})
+	}
 }

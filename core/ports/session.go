@@ -71,16 +71,17 @@ type ForwardHandle interface {
 }
 
 // ForwardBindOptionsSpec 是构造不可变 ForwardBindOptions 的显式入参规格。
-// 三字段遵循对称覆写幺半群语义：GatewayPortsUnset 与 Option.None 表示不覆写，
-// 继承 Forwarder.Config 构造默认策略（其零值本身 fail-closed 为 GatewayPortsNo / unlink=false / mask=0177）。
+// 四字段遵循对称覆写幺半群语义：GatewayPortsUnset、AddressFamilyUnset 与 Option.None 表示不覆写，
+// 继承 Forwarder.Config 构造默认策略（其零值本身 fail-closed 为 GatewayPortsNo / unlink=false / mask=0177 / af=any）。
 type ForwardBindOptionsSpec struct {
 	GatewayPorts          option.GatewayPortsMode                      `json:"gateway_ports,omitzero"`
 	StreamLocalBindUnlink algebraic.Option[bool]                       `json:"stream_local_bind_unlink,omitzero"`
 	StreamLocalBindMask   algebraic.Option[option.StreamLocalBindMask] `json:"stream_local_bind_mask,omitzero"`
+	AddressFamily         option.AddressFamily                         `json:"address_family,omitzero"`
 }
 
-// ForwardBindOptions 封装经校验的本地隧道转发绑定策略（GatewayPorts 与 StreamLocal 掩码/摘除策略）；零值恒无效（fail-closed）。
-// 合法实例允许携带 GatewayPortsUnset 与 Option.None 表示继承适配器默认策略，显式设值时才覆写对应维度。
+// ForwardBindOptions 封装经校验的本地隧道转发绑定策略（GatewayPorts、StreamLocal 掩码/摘除与 AddressFamily 策略）；零值恒无效（fail-closed）。
+// 合法实例允许携带 GatewayPortsUnset、AddressFamilyUnset 与 Option.None 表示继承适配器默认策略，显式设值时才覆写对应维度。
 //
 //xops:opaque
 //xops:failclosed
@@ -89,22 +90,24 @@ type ForwardBindOptions struct {
 	valid bool
 }
 
-// DefaultForwardBindOptions 返回全维度不覆写的合法绑定策略（GatewayPortsUnset、Unlink=None、Mask=None），
-// 继承 Forwarder.Config 默认策略（零值最严为 GatewayPortsNo / unlink=false / mask=0177）。
+// DefaultForwardBindOptions 返回全维度不覆写的合法绑定策略（GatewayPortsUnset、Unlink=None、Mask=None、AddressFamilyUnset），
+// 继承 Forwarder.Config 默认策略（零值最严为 GatewayPortsNo / unlink=false / mask=0177 / af=any）。
 func DefaultForwardBindOptions() ForwardBindOptions {
 	return ForwardBindOptions{valid: true}
 }
 
-// NewForwardBindOptions 校验并构造不可变 ForwardBindOptions：保留 GatewayPortsUnset（继承适配器默认）
-// 及显式 GatewayPortsNo/Yes/ClientSpecified，拒绝未知枚举值、无效 StreamLocalBindMask 或产出 0000 全零不可访问套接字的 0777 掩码。
+// NewForwardBindOptions 校验并构造不可变 ForwardBindOptions：保留 GatewayPortsUnset 与 AddressFamilyUnset（继承适配器默认）
+// 及显式合法枚举值，拒绝未知枚举值、无效 StreamLocalBindMask 或产出 0000 全零不可访问套接字的 0777 掩码。
 func NewForwardBindOptions(spec ForwardBindOptionsSpec) (ForwardBindOptions, error) {
-	if err := pc.ValidateForwardBindOptions(spec.GatewayPorts, spec.StreamLocalBindMask, ErrInvalidArgument); err != nil {
+	if err := pc.ValidateForwardBindOptions(spec.GatewayPorts, spec.StreamLocalBindMask, spec.AddressFamily, ErrInvalidArgument); err != nil {
 		return ForwardBindOptions{}, err
 	}
 	return ForwardBindOptions{s: spec, valid: true}, nil
 }
 func (o ForwardBindOptions) IsValid() bool {
-	return o.valid && pc.IsValidForwardBindGatewayPorts(o.s.GatewayPorts) && pc.IsValidForwardBindMask(o.s.StreamLocalBindMask)
+	return o.valid && pc.IsValidForwardBindGatewayPorts(o.s.GatewayPorts) &&
+		pc.IsValidForwardBindMask(o.s.StreamLocalBindMask) &&
+		pc.IsValidForwardBindAddressFamily(o.s.AddressFamily)
 }
 func (o ForwardBindOptions) IsZero() bool { return !o.IsValid() }
 func (o ForwardBindOptions) GatewayPorts() option.GatewayPortsMode {
@@ -116,8 +119,12 @@ func (o ForwardBindOptions) StreamLocalBindUnlink() algebraic.Option[bool] {
 func (o ForwardBindOptions) StreamLocalBindMask() algebraic.Option[option.StreamLocalBindMask] {
 	return pc.OrZero(o.IsValid(), o.s.StreamLocalBindMask)
 }
+func (o ForwardBindOptions) AddressFamily() option.AddressFamily {
+	return pc.OrZero(o.IsValid(), o.s.AddressFamily)
+}
 func (o ForwardBindOptions) Equal(other ForwardBindOptions) bool {
 	return o.IsValid() && other.IsValid() && o.s.GatewayPorts == other.s.GatewayPorts &&
+		o.s.AddressFamily == other.s.AddressFamily &&
 		pc.OptEqualFunc(o.s.StreamLocalBindUnlink, other.s.StreamLocalBindUnlink, func(a, b bool) bool { return a == b }) &&
 		pc.OptEqualFunc(o.s.StreamLocalBindMask, other.s.StreamLocalBindMask, option.StreamLocalBindMask.Equal)
 }

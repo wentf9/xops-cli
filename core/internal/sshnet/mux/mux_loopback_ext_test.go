@@ -219,7 +219,7 @@ func verifyMuxTunnels(ctx context.Context, mc ports.TransportConn) error {
 	if err != nil {
 		return err
 	}
-	if err := roundTripEcho(tun, "tun-mux"); err != nil {
+	if err := roundTripTUNEcho(tun); err != nil {
 		return err
 	}
 	ln, err := mc.ListenTCP(ctx, "127.0.0.1:0")
@@ -227,6 +227,28 @@ func verifyMuxTunnels(ctx context.Context, mc ports.TransportConn) error {
 		return err
 	}
 	return ln.Close()
+}
+
+func roundTripTUNEcho(rw io.ReadWriteCloser) error {
+	defer func() { _ = rw.Close() }()
+	// 构造真实合规 OpenSSH L3 IPv4 线缆帧（[4B BE AF_INET=2][20B IPv4 头 + 8B 负载]）。
+	pkt := make([]byte, 4+28)
+	binary.BigEndian.PutUint32(pkt[:4], 2)
+	pkt[4] = 0x45
+	binary.BigEndian.PutUint16(pkt[6:8], 28)
+	pkt[12] = 64
+	copy(pkt[24:], "tun-mux!")
+	if _, err := rw.Write(pkt); err != nil {
+		return err
+	}
+	buf := make([]byte, len(pkt))
+	if _, err := io.ReadFull(rw, buf); err != nil {
+		return err
+	}
+	if !bytes.Equal(buf, pkt) {
+		return errors.New("TUN 回显帧不一致")
+	}
+	return nil
 }
 
 func roundTripEcho(rw io.ReadWriteCloser, payload string) error {

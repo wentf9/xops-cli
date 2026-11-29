@@ -29,31 +29,38 @@ var (
 // 每次拨号按需绑定 127.0.0.1:0 并在接收单条连接后立即关闭监听器，连接 Close() 时同步等待
 // 服务端协程收敛退出，确保在 TCK 子测试的 goleak.VerifyNone 门禁前 100% 零后台协程残留。
 type loopbackSSHSpec struct {
-	hostSigner     ssh.Signer
-	password       string
-	authorizedPubs []ssh.PublicKey
-	trustedUserCA  ssh.PublicKey
-	kiInstruction  string
-	kiQuestions    []string
-	kiEchos        []bool
-	kiExpected     []string
-	kiRounds       []kiRoundSpec
-	forwardTargets map[string]*loopbackSSHSpec
-	stallTargets   map[string]bool
-	echoTargets    map[string]bool
-	subsystems     map[string]bool
-	hangStarted    chan struct{}
-	stallEntered   chan struct{}
-	hangEnv        bool
-	envEntered     chan struct{}
+	hostSigner        ssh.Signer
+	rekeyThreshold    uint64
+	password          string
+	authorizedPubs    []ssh.PublicKey
+	trustedUserCA     ssh.PublicKey
+	pubKeyAlgos       []string
+	onPublicKey       func(ssh.PublicKey)
+	allowAuthAgentReq bool
+	serverConnCh      chan *ssh.ServerConn
+	kiInstruction     string
+	kiQuestions       []string
+	kiEchos           []bool
+	kiExpected        []string
+	kiRounds          []kiRoundSpec
+	forwardTargets    map[string]*loopbackSSHSpec
+	stallTargets      map[string]bool
+	echoTargets       map[string]bool
+	subsystems        map[string]bool
+	hangStarted       chan struct{}
+	stallEntered      chan struct{}
+	hangEnv           bool
+	envEntered        chan struct{}
 
-	mu              sync.Mutex
-	seenEnv         map[string]string
-	seenPTYTerm     string
-	seenResizeCols  uint32
-	seenResizeRows  uint32
-	seenSignals     []string
-	activeServerCon []net.Conn
+	mu                sync.Mutex
+	seenEnv           map[string]string
+	seenPTYTerm       string
+	seenResizeCols    uint32
+	seenResizeRows    uint32
+	seenSignals       []string
+	seenAuthAgentReqs int
+	seenDirectTCPIP   []string
+	activeServerCon   []net.Conn
 }
 
 type kiRoundSpec struct {
@@ -139,7 +146,9 @@ func (s *loopbackSSHSpec) dialOnDemandLoopback(ctx context.Context) (net.Conn, e
 }
 
 func (s *loopbackSSHSpec) buildServerConfig() *ssh.ServerConfig {
-	cfg := &ssh.ServerConfig{}
+	cfg := &ssh.ServerConfig{
+		Config: ssh.Config{RekeyThreshold: s.rekeyThreshold},
+	}
 	if s.password != "" {
 		cfg.PasswordCallback = func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 			if string(pass) == s.password {
@@ -151,6 +160,9 @@ func (s *loopbackSSHSpec) buildServerConfig() *ssh.ServerConfig {
 	if len(s.authorizedPubs) > 0 || s.trustedUserCA != nil {
 		cfg.PublicKeyCallback = s.verifyClientPublicKey
 	}
+	if len(s.pubKeyAlgos) > 0 {
+		cfg.PublicKeyAuthAlgorithms = s.pubKeyAlgos
+	}
 	if len(s.kiQuestions) > 0 || len(s.kiRounds) > 0 {
 		cfg.KeyboardInteractiveCallback = s.handleKeyboardInteractive
 	}
@@ -159,6 +171,9 @@ func (s *loopbackSSHSpec) buildServerConfig() *ssh.ServerConfig {
 }
 
 func (s *loopbackSSHSpec) verifyClientPublicKey(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	if s.onPublicKey != nil {
+		s.onPublicKey(key)
+	}
 	if s.trustedUserCA != nil {
 		if _, isCert := key.(*ssh.Certificate); isCert {
 			checker := &ssh.CertChecker{
@@ -216,6 +231,12 @@ func (s *loopbackSSHSpec) serveConn(raw net.Conn) {
 		return
 	}
 	defer func() { _ = sConn.Close() }()
+	if s.serverConnCh != nil {
+		select {
+		case s.serverConnCh <- sConn:
+		default:
+		}
+	}
 
 	_ = conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(context.Context) error {
@@ -296,6 +317,9 @@ func (s *loopbackSSHSpec) handleDirectTCPIP(newCh ssh.NewChannel) {
 		return
 	}
 	target := net.JoinHostPort(msg.Host, fmt.Sprintf("%d", msg.Port))
+	s.mu.Lock()
+	s.seenDirectTCPIP = append(s.seenDirectTCPIP, target)
+	s.mu.Unlock()
 	if s.stallTargets[target] {
 		if ch, reqs, err := newCh.Accept(); err == nil {
 			s.serveStallChannel(ch, reqs)
@@ -401,12 +425,17 @@ func (s *loopbackSSHSpec) dispatchSessionRequest(n *conc.Nursery, ch ssh.Channel
 	case "shell":
 		replyOK(req, true)
 		_ = n.Go(func(context.Context) error { runStubShell(ch); return nil })
+	case "auth-agent-req@openssh.com":
+		s.mu.Lock()
+		s.seenAuthAgentReqs++
+		s.mu.Unlock()
+		replyOK(req, s.allowAuthAgentReq)
 	case "subsystem":
 		var p struct{ Name string }
 		_ = ssh.Unmarshal(req.Payload, &p)
 		if s.subsystems[p.Name] {
 			replyOK(req, true)
-			_ = n.Go(func(context.Context) error { runStubShell(ch); return nil })
+			_ = n.Go(func(context.Context) error { runStubSubsystem(ch, p.Name); return nil })
 			return
 		}
 		replyOK(req, false)
@@ -465,6 +494,20 @@ func runStubShell(ch ssh.Channel) {
 	_, _ = io.Copy(ch, ch)
 	sendExitStatus(ch, 0)
 	_ = ch.Close()
+}
+
+func runStubSubsystem(ch ssh.Channel, name string) {
+	switch name {
+	case "exit7":
+		_, _ = ch.Write([]byte("sub-exit7"))
+		sendExitStatus(ch, 7)
+		_ = ch.Close()
+	case "sigterm":
+		sendExitSignal(ch, "TERM", "subsystem terminated")
+		_ = ch.Close()
+	default:
+		runStubShell(ch)
+	}
 }
 
 func (s *loopbackSSHSpec) runStubCommand(ch ssh.Channel, cmd string, sigCh <-chan string, reqsClosed <-chan struct{}) {

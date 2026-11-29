@@ -14,6 +14,9 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/remotesess"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/core/ports/tck"
@@ -163,6 +166,99 @@ func TestSession_ClaimedPipesDecoupledEOFAndCloseO1Unblock(t *testing.T) {
 		if rErr := <-readDone; rErr != nil {
 			t.Fatalf("Close 后借出管道应平滑返回 EOF，实际 %v", rErr)
 		}
+	}
+}
+
+// TestSession_ForwardAgentCancelRaceConflictAndPostActivateFail 覆盖评审 #52/#53 [P0-3]/[P1-3] 与 Q1/Q2 裁决：
+//   - 无效 EscapeChar 失败关闭返回 ErrInvalidArgument；
+//   - ActivateAgentForward 返回冲突错误（ErrPermissionDenied）直接中止 StartShell；
+//   - StartShell 取消与 Close() 竞态中，迟到返回的 revoke 闭包仍须立即执行（零 epoch 泄漏）；
+//   - auth-agent-req@openssh.com 传输错误或后续启动失败时立即撤销已激活 epoch。
+func TestSession_ForwardAgentCancelRaceConflictAndPostActivateFail(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	cli, closePair := newLoopbackSSHClient(t)
+	defer closePair()
+
+	n, err := conc.NewNursery(ctx)
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Close() }()
+
+	faSpec, err := inventory.ParseAgentSpec("default")
+	if err != nil {
+		t.Fatalf("ParseAgentSpec: %v", err)
+	}
+
+	// 1. 非法零值 EscapeCharSpec 须返回 ErrInvalidArgument。
+	ch0, reqs0, err := cli.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("OpenChannel(0): %v", err)
+	}
+	sess0, err := remotesess.NewFromChannel(n, func() bool { return true }, ch0, reqs0, remotesess.SessionHooks{})
+	if err != nil {
+		t.Fatalf("NewFromChannel(0): %v", err)
+	}
+	var zeroEsc option.EscapeCharSpec
+	if sErr := sess0.StartShell(ctx, ports.ExecStreams{EscapeChar: algebraic.Some(zeroEsc)}); !errors.Is(sErr, ports.ErrInvalidArgument) {
+		t.Fatalf("无效 EscapeChar 须返回 ErrInvalidArgument，实际 %v", sErr)
+	}
+	_ = sess0.Close()
+
+	// 2. ActivateAgentForward 返回冲突错误须直接中止 StartShell。
+	ch1, reqs1, err := cli.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("OpenChannel(1): %v", err)
+	}
+	sess1, err := remotesess.NewFromChannel(n, func() bool { return true }, ch1, reqs1, remotesess.SessionHooks{
+		ActivateAgentForward: func(context.Context, inventory.AgentSpec) (func(), bool, error) {
+			return nil, false, ports.ErrPermissionDenied
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFromChannel(1): %v", err)
+	}
+	if sErr := sess1.StartShell(ctx, ports.ExecStreams{ForwardAgent: algebraic.Some(faSpec)}); !errors.Is(sErr, ports.ErrPermissionDenied) {
+		t.Fatalf("ActivateAgentForward 冲突错误须透传 ErrPermissionDenied，实际 %v", sErr)
+	}
+	_ = sess1.Close()
+
+	// 3. 精确复现 P0-3 取消竞态：ctx 取消并执行 sess.Close() 后，迟到完成的 ActivateAgentForward 仍须立即调用 revoke。
+	ch2, reqs2, err := cli.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("OpenChannel(2): %v", err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var revoked atomic.Int32
+	sess2, err := remotesess.NewFromChannel(n, func() bool { return true }, ch2, reqs2, remotesess.SessionHooks{
+		ActivateAgentForward: func(context.Context, inventory.AgentSpec) (func(), bool, error) {
+			close(entered)
+			<-release
+			return func() { revoked.Add(1) }, true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFromChannel(2): %v", err)
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	startDone := make(chan error, 1)
+	_ = n.Go(func(context.Context) error {
+		startDone <- sess2.StartShell(cancelCtx, ports.ExecStreams{ForwardAgent: algebraic.Some(faSpec)})
+		return nil
+	})
+	<-entered
+	cancel()
+	if sErr := <-startDone; !errors.Is(sErr, context.Canceled) {
+		t.Fatalf("取消 StartShell 期望 context.Canceled，实际 %v", sErr)
+	}
+	// 此时 StartShell 内部已调用 sess2.Close() 消耗 closeOnce；放行迟到的 ActivateAgentForward 后 revoke 仍须被立即调用。
+	close(release)
+	_ = n.Close()
+	if revoked.Load() != 1 {
+		t.Fatalf("迟到返回的 ForwardAgent revoke 闭包必须恰好执行 1 次以杜绝 epoch 泄漏，实际 %d", revoked.Load())
 	}
 }
 

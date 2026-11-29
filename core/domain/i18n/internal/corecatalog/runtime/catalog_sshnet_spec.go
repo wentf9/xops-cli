@@ -67,6 +67,12 @@ func lookupSSHNet(id string) string {
 		return "failed to parse public key"
 	case "sshnet.keysigner.sign_failed":
 		return "failed to sign SSH data with private key"
+	case "sshnet.keysigner.toctou_mismatch":
+		return "private key fingerprint changed between probe and signing"
+	case "sshnet.keysigner.passphrase_attempts":
+		return "failed to unlock encrypted private key after maximum passphrase attempts"
+	case "sshnet.keysigner.read_pubkey_failed":
+		return "failed to read public key {target}"
 	case "sshnet.forward.non_loopback_denied":
 		return "binding non-loopback address {addr} requires GatewayPorts"
 	case "sshnet.forward.socks5_header":
@@ -91,6 +97,16 @@ func lookupSSHNet(id string) string {
 		return "invalid forwarding target address or path"
 	case "sshnet.forward.socks5_domain_invalid":
 		return "invalid SOCKS5 target domain {domain}"
+	case "sshnet.forward.tun_l2_unsupported":
+		return "L2 ethernet TUN forwarding is not supported"
+	case "sshnet.forward.tun_frame_invalid":
+		return "invalid TUN wire frame ({kind})"
+	case "sshnet.forward.rev_socks5_denied":
+		return "reverse SOCKS5 target {target} is denied by loopback or link-local policy"
+	case "sshnet.forward.rev_socks5_af_mismatch":
+		return "reverse SOCKS5 target {target} does not match AddressFamily {family}"
+	case "sshnet.forward.rev_socks5_resolve_failed":
+		return "failed to resolve reverse SOCKS5 target {target}"
 	case "sshnet.hostkey.cert_tofu_forbidden":
 		return "cannot record raw SSH host certificate {key} via TOFU"
 	case "sshnet.hostkey.line_malformed":
@@ -137,6 +153,16 @@ func lookupSSHNet(id string) string {
 		return "ControlMaster does not support raw subsystem {subsystem}"
 	case "sshnet.mux.packet_too_large":
 		return "PROTOCOL.mux outbound packet size {size} exceeds limit {limit}"
+	case "sshnet.mux.cap_not_negotiated":
+		return "ControlMaster does not support capability {feature}"
+	case "sshnet.mux.forward_agent_disallowed":
+		return "ControlMaster does not allow agent forwarding"
+	case "sshnet.mux.forward_agent_mismatch":
+		return "requested ForwardAgent target does not match ControlMaster bound agent"
+	case "sshnet.mux.tun_frame_invalid":
+		return "invalid TUN mux frame length {size} (must be between {min} and {max})"
+	case "sshnet.mux.native_pty_requires_tty":
+		return "native OpenSSH mux PTY session requires a real controlling TTY provider"
 	case "sshnet.priv.dialect_posix_only":
 		return "privilege escalation only supports POSIX dialect (rejected {dialect})"
 	case "sshnet.priv.handshake_timeout":
@@ -230,6 +256,9 @@ func keysSSHNet() []string {
 		"sshnet.keysigner.resolve_home_failed",
 		"sshnet.keysigner.parse_pubkey_failed",
 		"sshnet.keysigner.sign_failed",
+		"sshnet.keysigner.toctou_mismatch",
+		"sshnet.keysigner.passphrase_attempts",
+		"sshnet.keysigner.read_pubkey_failed",
 		"sshnet.forward.non_loopback_denied",
 		"sshnet.forward.socks5_header",
 		"sshnet.forward.socks5_no_auth",
@@ -242,6 +271,11 @@ func keysSSHNet() []string {
 		"sshnet.forward.bind_port_invalid",
 		"sshnet.forward.target_addr_invalid",
 		"sshnet.forward.socks5_domain_invalid",
+		"sshnet.forward.tun_l2_unsupported",
+		"sshnet.forward.tun_frame_invalid",
+		"sshnet.forward.rev_socks5_denied",
+		"sshnet.forward.rev_socks5_af_mismatch",
+		"sshnet.forward.rev_socks5_resolve_failed",
 		"sshnet.hostkey.cert_tofu_forbidden",
 		"sshnet.hostkey.line_malformed",
 		"sshnet.hostkey.reason.bad_marker",
@@ -265,6 +299,11 @@ func keysSSHNet() []string {
 		"sshnet.mux.session_check_failed",
 		"sshnet.mux.raw_subsystem_unsupported",
 		"sshnet.mux.packet_too_large",
+		"sshnet.mux.cap_not_negotiated",
+		"sshnet.mux.forward_agent_disallowed",
+		"sshnet.mux.forward_agent_mismatch",
+		"sshnet.mux.tun_frame_invalid",
+		"sshnet.mux.native_pty_requires_tty",
 		"sshnet.priv.dialect_posix_only",
 		"sshnet.priv.handshake_timeout",
 		"sshnet.priv.password_required",

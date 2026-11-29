@@ -114,7 +114,7 @@ const (
 	KeyGateReasonInvalidAuditEvent    MessageID = "gate.reason.invalid_audit_event"        // 规范原因：审计事件无效
 	KeyGateReasonBlockedCommand       MessageID = "gate.reason.blocked_command"            // 规范原因：命令命中黑名单模式
 
-	// core/internal/sshnet/** 哨兵、sftpStatusError 与协议上下文错误标识（2 哨兵 + 92 上下文）。
+	// core/internal/sshnet/** 哨兵、sftpStatusError 与协议上下文错误标识（2 哨兵 + 105 上下文）。
 	KeyPrivHandshakeEnded         MessageID = "sshnet.priv.handshake_ended_before_ready" // 提权就绪帧到达前远端结束输出
 	KeyProbeFailed                MessageID = "sshnet.probe.failed"                      // 远端 Shell 探测失败（哨兵）
 	KeyDialParentRequired         MessageID = "sshnet.dial.parent_required"              // 多跳连接缺少活跃父跳板
@@ -147,6 +147,9 @@ const (
 	KeyKeySignerResolveHomeFailed MessageID = "sshnet.keysigner.resolve_home_failed"     // 解析用户主目录失败
 	KeyKeySignerParsePubKeyFailed MessageID = "sshnet.keysigner.parse_pubkey_failed"     // 解析公钥失败
 	KeyKeySignerSignFailed        MessageID = "sshnet.keysigner.sign_failed"             // 私钥执行 SSH 签名失败
+	KeyKeySignerTOCTOUMismatch    MessageID = "sshnet.keysigner.toctou_mismatch"         // 私钥公钥指纹在探测与签名之间发生变更
+	KeyKeySignerPassAttempts      MessageID = "sshnet.keysigner.passphrase_attempts"     // 交互式口令解密私钥超过最大重试次数
+	KeyKeySignerReadPubKeyFailed  MessageID = "sshnet.keysigner.read_pubkey_failed"      // 读取公钥文件失败
 	KeyForwardNonLoopback         MessageID = "sshnet.forward.non_loopback_denied"       // 非回环绑定需开启 GatewayPorts
 	KeyForwardSOCKS5Header        MessageID = "sshnet.forward.socks5_header"             // SOCKS5 协议头非法
 	KeyForwardSOCKS5NoAuth        MessageID = "sshnet.forward.socks5_no_auth"            // SOCKS5 不支持无认证模式
@@ -159,6 +162,11 @@ const (
 	KeyForwardBindPortInvalid     MessageID = "sshnet.forward.bind_port_invalid"         // 转发绑定端口无效
 	KeyForwardTargetAddrInvalid   MessageID = "sshnet.forward.target_addr_invalid"       // 转发目标地址或路径无效
 	KeyForwardSOCKS5DomainInvalid MessageID = "sshnet.forward.socks5_domain_invalid"     // 无效 SOCKS5 目标域名
+	KeyForwardTUNL2Unsupported    MessageID = "sshnet.forward.tun_l2_unsupported"        // 不支持 L2 以太网 TUN 隧道转发
+	KeyForwardTUNFrameInvalid     MessageID = "sshnet.forward.tun_frame_invalid"         // TUN 线缆帧非法或失步
+	KeyForwardRevSOCKS5Denied     MessageID = "sshnet.forward.rev_socks5_denied"         // 反向动态 SOCKS5 拒绝回环或链路本地目标
+	KeyForwardRevSOCKS5AFMismatch MessageID = "sshnet.forward.rev_socks5_af_mismatch"    // 反向动态 SOCKS5 目标与 AddressFamily 不匹配
+	KeyForwardRevSOCKS5Resolve    MessageID = "sshnet.forward.rev_socks5_resolve_failed" // 反向动态 SOCKS5 本机域名解析失败
 	KeyHostKeyCertTOFU            MessageID = "sshnet.hostkey.cert_tofu_forbidden"       // 禁止以 TOFU 记录主机证书
 	KeyHostKeyLineMalformed       MessageID = "sshnet.hostkey.line_malformed"            // known_hosts 条目格式畸形
 	KeyHostKeyReasonBadMarker     MessageID = "sshnet.hostkey.reason.bad_marker"         // known_hosts 原因：标记字段无效
@@ -182,6 +190,11 @@ const (
 	KeyMuxSessionCheckFailed      MessageID = "sshnet.mux.session_check_failed"          // ControlMaster 握手或存活检查失败
 	KeyMuxRawSubsysUnsup          MessageID = "sshnet.mux.raw_subsystem_unsupported"     // ControlMaster 不支持原始子系统
 	KeyMuxPacketTooLarge          MessageID = "sshnet.mux.packet_too_large"              // PROTOCOL.mux 出站报文超限
+	KeyMuxCapNotNegotiated        MessageID = "sshnet.mux.cap_not_negotiated"            // ControlMaster 未协商所需扩展能力
+	KeyMuxForwardAgentDisallowed  MessageID = "sshnet.mux.forward_agent_disallowed"      // ControlMaster 禁止 Agent 转发
+	KeyMuxForwardAgentMismatch    MessageID = "sshnet.mux.forward_agent_mismatch"        // 请求的 ForwardAgent 与 ControlMaster 绑定目标不一致
+	KeyMuxTUNFrameInvalid         MessageID = "sshnet.mux.tun_frame_invalid"             // TUN 复用单包帧长度非法
+	KeyMuxNativePTYRequiresTTY    MessageID = "sshnet.mux.native_pty_requires_tty"       // 原生 OpenSSH 复用 PTY 会话必须提供真实控制 TTY
 	KeyPrivDialectPOSIXOnly       MessageID = "sshnet.priv.dialect_posix_only"           // 提权仅支持 POSIX 启动方言
 	KeyPrivHandshakeTimeout       MessageID = "sshnet.priv.handshake_timeout"            // 等待远端提权握手超时
 	KeyPrivPasswordRequired       MessageID = "sshnet.priv.password_required"            // 远端提权需要口令

@@ -1,15 +1,15 @@
 // Package dial 实现 XOps v2 基于 golang.org/x/crypto/ssh 的真实 SSH 拨号、传输连接与会话适配器
-// （ports.DialerPort / ports.TransportConn / ports.RemoteSession / ports.KeySignerPort，ADR-009 / ADR-015）。
+// （ports.DialerPort / ports.TransportConn / ports.RemoteSession / ports.KeySignerPort，ADR-009 / ADR-015 / ADR-019）。
 //
 // 核心安全与并发不变量：
-//   - 全包 0 裸 go 语句，所有异步看门狗与数据面流泵均受 core/conc.Nursery（RunScoped/NewNursery）监督；
+//   - 全包 0 裸 go 语句，所有异步看门狗、Agent 转发路由与数据面流泵均受 core/conc.Nursery（RunScoped/NewNursery）监督；
 //   - 所有基于 ssh.Channel（无原生 SetDeadline）的多跳连接均封装为 chanconn.WatchedConn，
 //     在取消或截止时间到期时经看门狗立即关闭通道唤醒阻塞读写（ADR-015）；
-//   - 严禁给 ssh.Session.Stdin 赋值（规避 x/crypto/ssh 孤儿拷贝协程泄漏），统一由 remotesess.Session 预绑定管道；
+//   - 严禁给 ssh.Session.Stdin 赋值（规避 x/crypto/ssh 孤儿拷贝协程泄漏），统一由 remotesess.Session 预绑定管道或直控通道；
 //   - 严禁使用 ssh.InsecureIgnoreHostKey，所有服务端主机密钥均经 ports.HostTrustPort 强制核验；
 //   - 全部明文凭据均通过 SecretVault.WithSecret + box.Use 或 secret.WithBytes 同步消费，全包零 nolint 豁免；
-//   - 面向 Wave 2（sshnet/{sftp,forward,mux}）在 TransportConn 上暴露受 lifeNursery 监督的通道与子系统原语
-//     （OpenChannel / OpenWatchedChannel / OpenSubsystem / SendGlobalRequest / WaitDone / OpenRemoteFS）。
+//   - 面向 Wave 2（sshnet/{sftp,forward,mux}）在 TransportConn 上暴露受 lifeNursery 监督的通道、子系统、快照与全局请求原语
+//     （OpenChannel / OpenWatchedChannel / OpenSubsystem / SendGlobalRequest / WaitDone / OpenRemoteFS / ActiveChannels）。
 package dial
 
 import (
@@ -17,7 +17,10 @@ import (
 	"net"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/keysigner"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -59,7 +62,7 @@ type Config struct {
 	SSHFPLookup ports.SSHFPLookupPort
 	// Vault 可选注入凭据库，用于 Password、加密私钥口令及 Keyboard-Interactive 凭据/TOTP 消费。
 	Vault ports.SecretVault
-	// KeySigner 可选注入外部公钥签名器端口。
+	// KeySigner 可选注入外部公钥签名器端口（仅在 ReadFS == nil 时由 Dialer 委托使用）。
 	KeySigner ports.KeySignerPort
 	// Agent 可选注入本机 SSH Agent 端口。
 	Agent ports.SSHAgentPort
@@ -67,7 +70,7 @@ type Config struct {
 	ReadFS ports.OperatorReadFS
 	// Process 可选注入子进程端口，用于执行 ProxyCommand（DialStdio）与 Keyboard-Interactive RuleCommand。
 	Process ports.ProcessPort
-	// Interaction 可选注入人工交互端口，用于 StrictHostKeyChecking=ask 确认及未知质询应答。
+	// Interaction 可选注入人工交互端口，用于 StrictHostKeyChecking=ask 确认、加密私钥口令及未知质询应答。
 	Interaction ports.InteractionPort
 	// Clock 可选注入时钟端口（用于 TOTP 窗口与通道截止时间判断，为空时回退系统时间）。
 	Clock ports.Clock
@@ -79,6 +82,10 @@ type Config struct {
 	OpenRemoteFS RemoteFSFactory
 	// ClientVersion 可选覆盖 SSH 客户端标识串（须以 "SSH-2.0-" 开头且不含换行）。
 	ClientVersion string
+	// DisallowForwardAgent 为 true 时从传输层物理封堵全部 auth-agent-req@openssh.com 与 auth-agent@openssh.com 转发（ADR-019 A2，MCP 恒置 true）。
+	DisallowForwardAgent bool
+	// DiagnosticSink 可选注入专用有界诊断接收器（ADR-019 C3；为 nil 时零开销，严禁持锁调用或传入明文机密）。
+	DiagnosticSink ports.DiagnosticSink
 }
 
 // Dialer 是基于 golang.org/x/crypto/ssh 的真实多跳拨号适配器，实现 ports.DialerPort；零值恒失败关闭。
@@ -86,21 +93,23 @@ type Config struct {
 //xops:opaque
 //xops:failclosed
 type Dialer struct {
-	hostTrust       ports.HostTrustPort
-	sshfpLookup     ports.SSHFPLookupPort
-	vault           ports.SecretVault
-	keySigner       ports.KeySignerPort
-	agent           ports.SSHAgentPort
-	readFS          ports.OperatorReadFS
-	process         ports.ProcessPort
-	interaction     ports.InteractionPort
-	clock           ports.Clock
-	env             ports.EnvPort
-	dialContext     DialContextFunc
-	hasCustomDialer bool
-	openRemoteFS    RemoteFSFactory
-	clientVersion   string
-	valid           bool
+	hostTrust            ports.HostTrustPort
+	sshfpLookup          ports.SSHFPLookupPort
+	vault                ports.SecretVault
+	keySigner            ports.KeySignerPort
+	agent                ports.SSHAgentPort
+	readFS               ports.OperatorReadFS
+	process              ports.ProcessPort
+	interaction          ports.InteractionPort
+	clock                ports.Clock
+	env                  ports.EnvPort
+	dialContext          DialContextFunc
+	hasCustomDialer      bool
+	openRemoteFS         RemoteFSFactory
+	clientVersion        string
+	disallowForwardAgent bool
+	diagSink             ports.DiagnosticSink
+	valid                bool
 }
 
 // NewDialer 校验必填 HostTrustPort 与可选客户端版本标识并构造不可变 Dialer。
@@ -116,20 +125,47 @@ func NewDialer(cfg Config) (*Dialer, error) {
 		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "ClientVersion"), domi18n.BoundStr("value", clientVer))
 	}
 	return &Dialer{
-		hostTrust:       cfg.HostTrust,
-		sshfpLookup:     cfg.SSHFPLookup,
-		vault:           cfg.Vault,
-		keySigner:       cfg.KeySigner,
-		agent:           cfg.Agent,
-		readFS:          cfg.ReadFS,
-		process:         cfg.Process,
-		interaction:     cfg.Interaction,
-		clock:           cfg.Clock,
-		env:             cfg.Env,
-		dialContext:     cfg.DialContext,
-		hasCustomDialer: cfg.DialContext != nil,
-		openRemoteFS:    cfg.OpenRemoteFS,
-		clientVersion:   clientVer,
-		valid:           true,
+		hostTrust:            cfg.HostTrust,
+		sshfpLookup:          cfg.SSHFPLookup,
+		vault:                cfg.Vault,
+		keySigner:            cfg.KeySigner,
+		agent:                cfg.Agent,
+		readFS:               cfg.ReadFS,
+		process:              cfg.Process,
+		interaction:          cfg.Interaction,
+		clock:                cfg.Clock,
+		env:                  cfg.Env,
+		dialContext:          cfg.DialContext,
+		hasCustomDialer:      cfg.DialContext != nil,
+		openRemoteFS:         cfg.OpenRemoteFS,
+		clientVersion:        clientVer,
+		disallowForwardAgent: cfg.DisallowForwardAgent,
+		diagSink:             cfg.DiagnosticSink,
+		valid:                true,
 	}, nil
+}
+
+// emitDiag 在锁外向可选 DiagnosticSink 发送单条脱敏规范英文诊断记录（nil 接收器零开销）。
+func emitDiag(ctx context.Context, sink ports.DiagnosticSink, level uint8, scope, hostLabel, msg string) {
+	if sink == nil || msg == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceOpt := algebraic.None[security.TraceID]()
+	if tid, ok := trace.TraceIDFromContext(ctx); ok {
+		traceOpt = algebraic.Some(tid)
+	}
+	rec, err := ports.NewDiagnosticRecord(ports.DiagnosticRecordSpec{
+		Level:     level,
+		Scope:     scope,
+		TraceID:   traceOpt,
+		HostLabel: hostLabel,
+		Message:   msg,
+	})
+	if err != nil {
+		return
+	}
+	sink.Emit(ctx, rec)
 }

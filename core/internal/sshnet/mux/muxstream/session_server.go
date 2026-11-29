@@ -24,6 +24,12 @@ type startedSessionIO struct {
 // ServeSessionBridge 在服务端将单条 AF_UNIX 帧流桥接至上游 ports.RemoteSession，
 // 全程受 core/conc.Nursery 与 chanconn.RunWithAbortWatchdog 监督（0 裸 go，零泄漏）。
 func ServeSessionBridge(ctx context.Context, conn net.Conn, sess ports.RemoteSession) {
+	ServeSessionBridgeWithPolicy(ctx, conn, sess, nil)
+}
+
+// ServeSessionBridgeWithPolicy 在服务端桥接单条复用会话流，并在启动前经可选 resolveAgent 回调
+// 校验与裁剪乘客请求的 ForwardAgent 策略（ADR-019 A2）。
+func ServeSessionBridgeWithPolicy(ctx context.Context, conn net.Conn, sess ports.RemoteSession, resolveAgent SessionAgentResolver) {
 	fw := NewSyncFrameWriter(conn)
 	var (
 		msgType uint32
@@ -39,9 +45,10 @@ func ServeSessionBridge(ctx context.Context, conn net.Conn, sess ports.RemoteSes
 	}); err != nil {
 		return
 	}
-	ioSet, err := claimAndStartRemoteSession(ctx, sess, msgType, body)
+	ioSet, err := claimAndStartRemoteSession(ctx, sess, msgType, body, resolveAgent)
 	if err != nil {
-		_ = fw.Write(SessMsgStarted, AppendStr(AppendU32(nil, 0), err.Error()))
+		failBody := AppendU32(AppendStr(AppendU32(nil, 0), err.Error()), encodeSessionStartErrCode(err))
+		_ = fw.Write(SessMsgStarted, failBody)
 		GracefulHalfClose(conn, DefaultHalfCloseDrainTimeout)
 		return
 	}
@@ -55,24 +62,26 @@ func ServeSessionBridge(ctx context.Context, conn net.Conn, sess ports.RemoteSes
 	runSessionPumps(ctx, conn, fw, sess, ioSet)
 }
 
-func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, msgType uint32, body []byte) (startedSessionIO, error) {
+func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, msgType uint32, body []byte, resolveAgent SessionAgentResolver) (startedSessionIO, error) {
 	stdoutR, e1 := sess.StdoutPipe()
 	stderrR, e2 := sess.StderrPipe()
 	if err := FirstErr(e1, e2); err != nil {
 		return startedSessionIO{}, err
 	}
-	// 通过 io.Pipe 将复用 stdin 经 ExecStreams.Stdin 注入，兼顾普通命令、PlanKindScript 与 StartShell（避免 StdinPipe 冲突）；
+	// 通过 io.Pipe 将复用 stdin 经 ExecStreams.Stdin 注入，兼顾普通命令、PlanKindScript、StartShell 与 StartSubsystem（避免 StdinPipe 冲突）；
 	// 同时将 inR 交由 runSessionPumps 统一托管关闭，确保远端进程不读 stdin 提前退出时绝不阻塞 stdinW.Write。
 	inR, inW := io.Pipe()
 	rd := NewReader(body)
 	var startErr error
 	switch msgType {
 	case SessMsgStartExec:
-		startErr = startExecOnUpstream(ctx, sess, &rd, inR)
+		startErr = startExecOnUpstream(ctx, sess, &rd, inR, resolveAgent)
 	case SessMsgStartShell:
-		startErr = startShellOnUpstream(ctx, sess, &rd, inR)
+		startErr = startShellOnUpstream(ctx, sess, &rd, inR, resolveAgent)
+	case SessMsgStartSubsystem:
+		startErr = startSubsystemOnUpstream(ctx, sess, &rd, inR, resolveAgent)
 	default:
-		startErr = domi18n.EF(ports.ErrCorruptData, domi18n.KeyMuxUnexpectedFrame, domi18n.Str("actual", fmt.Sprintf("%#x", msgType)), domi18n.Str("expected", "SessMsgStartExec/SessMsgStartShell"))
+		startErr = domi18n.EF(ports.ErrCorruptData, domi18n.KeyMuxUnexpectedFrame, domi18n.Str("actual", fmt.Sprintf("%#x", msgType)), domi18n.Str("expected", "SessMsgStart"))
 	}
 	if startErr != nil {
 		_ = inR.Close()
@@ -82,7 +91,26 @@ func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, m
 	return startedSessionIO{stdinR: inR, stdinW: inW, stdoutR: stdoutR, stderrR: stderrR}, nil
 }
 
-func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader) error {
+func decodeUpstreamStreams(rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) (ports.ExecStreams, error) {
+	ptyOpt, env, err := DecodePTYAndEnv(rd)
+	if err != nil {
+		return ports.ExecStreams{}, err
+	}
+	reqAgent, err := DecodeForwardAgentOpt(rd)
+	if err != nil {
+		return ports.ExecStreams{}, err
+	}
+	effAgent := reqAgent
+	if resolveAgent != nil {
+		effAgent, err = resolveAgent(reqAgent)
+		if err != nil {
+			return ports.ExecStreams{}, err
+		}
+	}
+	return ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env, ForwardAgent: effAgent}, nil
+}
+
+func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
 	rawCmd, err := rd.ReadBytes()
 	if err != nil {
 		return err
@@ -91,19 +119,38 @@ func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Read
 	if err != nil {
 		return err
 	}
-	ptyOpt, env, err := DecodePTYAndEnv(rd)
+	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
 	if err != nil {
 		return err
 	}
-	return sess.Start(ctx, cmd, ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env})
+	return sess.Start(ctx, cmd, streams)
 }
 
-func startShellOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader) error {
-	ptyOpt, env, err := DecodePTYAndEnv(rd)
+func startShellOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
+	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
 	if err != nil {
 		return err
 	}
-	return sess.StartShell(ctx, ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env})
+	return sess.StartShell(ctx, streams)
+}
+
+func startSubsystemOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
+	subsystem, err := rd.ReadString()
+	if err != nil {
+		return err
+	}
+	if !IsValidSubsystemName(subsystem) {
+		return ports.ErrInvalidArgument
+	}
+	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
+	if err != nil {
+		return err
+	}
+	subSess, ok := sess.(ports.SubsystemRemoteSession)
+	if !ok {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxRawSubsysUnsup, domi18n.BoundStr("subsystem", subsystem))
+	}
+	return subSess.StartSubsystem(ctx, subsystem, streams)
 }
 
 func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, sess ports.RemoteSession, ioSet startedSessionIO) {
@@ -141,7 +188,9 @@ func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, se
 		outcome, waitErr := sess.Wait(wCtx)
 		// 远端进程已退出，立即关闭 stdinR 以解阻任何仍在等待的 stdinW.Write（防快速退出命令不读 stdin 死锁）。
 		_ = ioSet.stdinR.Close()
-		<-outDone
+		// 优先无延迟等待上游自然关闭输出管道；若上游（如仿真 StartShell/StartSubsystem）仅在 Close 后释放管道，
+		// 在有界排空窗口后主动关闭上游会话防止永久死锁。
+		waitOutputDrain(wCtx, outDone, sess)
 		if payload, pErr := EncodeOutcomePayload(outcome, waitErr); pErr == nil {
 			_ = fw.Write(SessMsgOutcome, payload)
 		}
@@ -151,6 +200,20 @@ func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, se
 		cancel()
 		return nil
 	})
+}
+
+func waitOutputDrain(ctx context.Context, outDone <-chan struct{}, sess ports.RemoteSession) {
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-outDone:
+		return
+	case <-ctx.Done():
+		_ = sess.Close()
+	case <-timer.C:
+		_ = sess.Close()
+	}
+	<-outDone
 }
 
 func waitPeerHalfClose(ctx context.Context, conn net.Conn, clientReadDone <-chan struct{}) {

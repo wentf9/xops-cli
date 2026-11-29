@@ -82,15 +82,6 @@ func relayAcceptedToDial(ctx context.Context, inbound net.Conn, dialTarget connD
 //   - 任一方向自然到达 io.EOF 且对端支持并成功 CloseWrite() 时保留反方向排空；
 //   - 若对端不支持 CloseWrite()、半关闭失败、源流异常关闭或 ctx 取消，立即同步关闭双端流杜绝僵尸隧道。
 func bridgeStreams(ctx context.Context, left, right io.ReadWriteCloser) error {
-	return bridgeStreamsCore(ctx, left, right, true)
-}
-
-// bridgeStreamsStrict 用于无半关闭语义的双向帧设备（如 TUN）：任一侧 EOF 或故障即刻关闭双端。
-func bridgeStreamsStrict(ctx context.Context, left, right io.ReadWriteCloser) error {
-	return bridgeStreamsCore(ctx, left, right, false)
-}
-
-func bridgeStreamsCore(ctx context.Context, left, right io.ReadWriteCloser, allowHalfClose bool) error {
 	var closeOnce sync.Once
 	closeBoth := func() {
 		closeOnce.Do(func() {
@@ -108,11 +99,11 @@ func bridgeStreamsCore(ctx context.Context, left, right io.ReadWriteCloser, allo
 		}); err != nil {
 			return err
 		}
-		return runBidirectionalCopy(wCtx, left, right, allowHalfClose, closeBoth)
+		return runBidirectionalCopy(wCtx, left, right, closeBoth)
 	})
 }
 
-func runBidirectionalCopy(ctx context.Context, left, right io.ReadWriteCloser, allowHalfClose bool, closeBoth func()) error {
+func runBidirectionalCopy(ctx context.Context, left, right io.ReadWriteCloser, closeBoth func()) error {
 	var errMu sync.Mutex
 	var firstErr error
 	record := func(e error) {
@@ -128,12 +119,12 @@ func runBidirectionalCopy(ctx context.Context, left, right io.ReadWriteCloser, a
 	}
 	copyErr := conc.RunWait(ctx, func(_ context.Context, cn *conc.Nursery) error {
 		if err := cn.Go(func(context.Context) error {
-			record(copyHalfDuplex(right, left, allowHalfClose, closeBoth))
+			record(copyHalfDuplex(right, left, closeBoth))
 			return nil
 		}); err != nil {
 			return err
 		}
-		record(copyHalfDuplex(left, right, allowHalfClose, closeBoth))
+		record(copyHalfDuplex(left, right, closeBoth))
 		return nil
 	})
 	if firstErr != nil {
@@ -142,15 +133,13 @@ func runBidirectionalCopy(ctx context.Context, left, right io.ReadWriteCloser, a
 	return copyErr
 }
 
-func copyHalfDuplex(dst io.Writer, src io.Reader, allowHalfClose bool, closeBoth func()) error {
+func copyHalfDuplex(dst io.Writer, src io.Reader, closeBoth func()) error {
 	buf := make([]byte, relayCopyBufferBytes)
 	_, err := io.CopyBuffer(dst, src, buf)
 	if err == nil {
-		if allowHalfClose {
-			if hc, ok := dst.(halfWriteCloser); ok {
-				if cwErr := hc.CloseWrite(); cwErr == nil {
-					return nil
-				}
+		if hc, ok := dst.(halfWriteCloser); ok {
+			if cwErr := hc.CloseWrite(); cwErr == nil {
+				return nil
 			}
 		}
 		closeBoth()

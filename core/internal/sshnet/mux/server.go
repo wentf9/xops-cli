@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -19,7 +20,7 @@ type waitDoneProvider interface {
 	WaitDone() <-chan struct{}
 }
 
-// muxServerState 维护单个 ControlMaster 监听生命周期内的动态转发注册表与停机控制信号：
+// muxServerState 维护单个 ControlMaster 监听生命周期内的动态转发注册表、活跃会话计数、空闲时钟与停机控制信号：
 //   - CTerminate (-O exit): 立即关闭转发并取消全部活跃会话与监听；
 //   - CStopListening (-O stop): 仅停止接受新连接，允许已在途的复用会话与流平滑排空完成后自然退出。
 type muxServerState struct {
@@ -27,14 +28,36 @@ type muxServerState struct {
 	socketAddr       string
 	upstream         ports.TransportConn
 	forwarder        ports.ForwarderPort
+	startedAt        time.Time
 	cancelServe      context.CancelFunc
 	stopListenOnce   sync.Once
 	stopListenCh     chan struct{}
 	stoppedByControl atomic.Bool
 	upstreamDropped  atomic.Bool
 
+	actMu          sync.Mutex
+	lastActivityAt time.Time
+	activeSessions atomic.Int64
+	native         nativeServerState
+
 	fwdMu    sync.Mutex
 	forwards map[string]forwardEntry
+}
+
+func (st *muxServerState) touchActivity() {
+	now := st.owner.now()
+	st.actMu.Lock()
+	if now.After(st.lastActivityAt) {
+		st.lastActivityAt = now
+	}
+	st.actMu.Unlock()
+}
+
+func (st *muxServerState) lastActivity() time.Time {
+	st.actMu.Lock()
+	t := st.lastActivityAt
+	st.actMu.Unlock()
+	return t
 }
 
 func (st *muxServerState) triggerStopListening() {
@@ -79,14 +102,17 @@ func (m *MuxSocket) Serve(
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 
+	now := m.now()
 	st := &muxServerState{
-		owner:        m,
-		socketAddr:   socketAddr,
-		upstream:     upstream,
-		forwarder:    forwarder,
-		cancelServe:  cancelServe,
-		stopListenCh: make(chan struct{}),
-		forwards:     make(map[string]forwardEntry),
+		owner:          m,
+		socketAddr:     socketAddr,
+		upstream:       upstream,
+		forwarder:      forwarder,
+		startedAt:      now,
+		lastActivityAt: now,
+		cancelServe:    cancelServe,
+		stopListenCh:   make(chan struct{}),
+		forwards:       make(map[string]forwardEntry),
 	}
 	defer st.closeAllForwards()
 
@@ -209,7 +235,7 @@ func (st *muxServerState) spawnClientHandler(n *conc.Nursery, conn net.Conn) err
 
 func (st *muxServerState) handleClientConn(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(st.owner.handshakeDeadline(ctx))
-	if err := muxstream.WriteHello(conn, true); err != nil {
+	if err := muxstream.WriteHelloEx(conn, true, muxstream.AllXOpsCaps, encodeMasterHelloExts(st.owner.forwardAgentPolicy)); err != nil {
 		return
 	}
 	if _, err := muxstream.ReadHello(conn); err != nil {
@@ -221,28 +247,48 @@ func (st *muxServerState) handleClientConn(ctx context.Context, conn net.Conn) {
 		if ctx.Err() != nil {
 			return
 		}
+		_ = conn.SetDeadline(st.owner.handshakeDeadline(ctx))
 		msgType, body, err := muxstream.ReadPacket(conn)
 		if err != nil {
 			return
 		}
-		st.notifyActivity(ctx, SocketActivityTouch)
+		// 读毕请求头后立即清零陈旧握手截止时间，防止慢速上游拨号/通道打开导致本地状态回复误超时。
+		_ = conn.SetDeadline(time.Time{})
+		if msgType != muxstream.XOpsCQueryConnInfo && msgType != muxstream.XOpsCQueryChannels {
+			st.touchActivity()
+			st.notifyActivity(ctx, SocketActivityTouch)
+		}
 		if stop, _ := st.dispatchPacket(ctx, conn, msgType, body); stop {
 			return
 		}
 	}
 }
 
+func (st *muxServerState) writeBoundedPacket(ctx context.Context, conn net.Conn, msgType uint32, body []byte) error {
+	_ = conn.SetWriteDeadline(st.owner.handshakeDeadline(ctx))
+	err := muxstream.WritePacket(conn, msgType, body)
+	_ = conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func (st *muxServerState) writeBoundedStatusReply(ctx context.Context, conn net.Conn, msgType, reqID uint32, reason string) error {
+	_ = conn.SetWriteDeadline(st.owner.handshakeDeadline(ctx))
+	err := muxstream.WriteStatusReply(conn, msgType, reqID, reason)
+	_ = conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
 // dispatchPacket 分发单条 PROTOCOL.mux v4 或 XOps v4 请求；返回 stop=true 表示当前连接已切换至数据面或结束。
 func (st *muxServerState) dispatchPacket(ctx context.Context, conn net.Conn, msgType uint32, body []byte) (bool, error) {
 	switch msgType {
 	case muxstream.CAliveCheck:
-		st.handleAliveCheck(conn, body)
+		st.handleAliveCheck(ctx, conn, body)
 		return false, nil
 	case muxstream.CTerminate:
-		st.handleTerminateControl(conn, body)
+		st.handleTerminateControl(ctx, conn, body)
 		return true, nil
 	case muxstream.CStopListening:
-		st.handleStopListeningControl(conn, body)
+		st.handleStopListeningControl(ctx, conn, body)
 		return true, nil
 	case muxstream.COpenFwd:
 		st.handleOpenFwd(ctx, conn, body, false)
@@ -251,14 +297,20 @@ func (st *muxServerState) dispatchPacket(ctx context.Context, conn net.Conn, msg
 		st.handleOpenFwd(ctx, conn, body, true)
 		return false, nil
 	case muxstream.CCloseFwd:
-		st.handleCloseFwd(conn, body, false)
+		st.handleCloseFwd(ctx, conn, body, false)
 		return false, nil
 	case muxstream.XOpsCCloseTUNFwd:
-		st.handleCloseFwd(conn, body, true)
+		st.handleCloseFwd(ctx, conn, body, true)
 		return false, nil
 	case muxstream.CProxy:
 		st.handleProxyMode(ctx, conn, body)
 		return true, nil
+	case muxstream.XOpsCQueryConnInfo:
+		st.handleQueryConnInfo(ctx, conn, body)
+		return false, nil
+	case muxstream.XOpsCQueryChannels:
+		st.handleQueryChannels(ctx, conn, body)
+		return false, nil
 	default:
 		return st.dispatchStreamPacket(ctx, conn, msgType, body)
 	}

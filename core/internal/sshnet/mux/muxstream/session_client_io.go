@@ -207,7 +207,7 @@ func (s *RemoteSession) writeOutput(isStdout bool, data []byte) {
 		return
 	}
 	s.mu.Lock()
-	var bp *bufferedPipe
+	var bp *BufferedPipe
 	var dst io.Writer
 	if isStdout {
 		bp, dst = s.stdoutPipe, s.stdoutDst
@@ -218,13 +218,13 @@ func (s *RemoteSession) writeOutput(isStdout bool, data []byte) {
 	s.mu.Unlock()
 
 	if bp != nil {
-		bp.writeChunk(data)
+		bp.WriteChunk(data)
 		return
 	}
 	if dst == nil {
 		return
 	}
-	chunk := sliceOutputBudget(data, maxBytes, &s.outputUsed, &s.truncated)
+	chunk := SliceOutputBudget(data, maxBytes, &s.outputUsed, &s.truncated)
 	if len(chunk) == 0 {
 		return
 	}
@@ -273,7 +273,8 @@ func (s *RemoteSession) firstIOErr() error {
 	return s.ioErr
 }
 
-func sliceOutputBudget(data []byte, maxBytes uint64, used *atomic.Uint64, truncated *atomic.Bool) []byte {
+// SliceOutputBudget 按 maxBytes 输出配额原子截断 data，并在发生截断时置位 truncated。
+func SliceOutputBudget(data []byte, maxBytes uint64, used *atomic.Uint64, truncated *atomic.Bool) []byte {
 	if maxBytes == 0 {
 		return data
 	}
@@ -295,7 +296,7 @@ func sliceOutputBudget(data []byte, maxBytes uint64, used *atomic.Uint64, trunca
 
 func (s *RemoteSession) closeSingleOutputPipe(isStdout, abort bool) {
 	s.mu.Lock()
-	var bp *bufferedPipe
+	var bp *BufferedPipe
 	if isStdout {
 		bp, s.stdoutPipe = s.stdoutPipe, nil
 	} else {
@@ -306,10 +307,10 @@ func (s *RemoteSession) closeSingleOutputPipe(isStdout, abort bool) {
 		return
 	}
 	if abort {
-		bp.closeAbort()
+		bp.CloseAbort()
 		return
 	}
-	bp.closeEOF()
+	bp.CloseEOF()
 }
 
 func (s *RemoteSession) closeOutputPipesEOF() {
@@ -326,6 +327,11 @@ func (s *RemoteSession) currentReaderDone() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readerDone
+}
+
+// NewIdempotentPipeWriter 包装 *io.PipeWriter 以支持幂等 Close。
+func NewIdempotentPipeWriter(pw *io.PipeWriter) io.WriteCloser {
+	return &idempotentPipeWriter{pw: pw}
 }
 
 type idempotentPipeWriter struct {

@@ -320,10 +320,20 @@ func (c inspectConnStub) ActiveChannels(context.Context) (ports.ActiveChannelSna
 	return c.ch, nil
 }
 
+type plainRemoteSessStub struct{ ports.RemoteSession }
+
+type directTTYRemoteSessStub struct {
+	ports.RemoteSession
+	direct bool
+}
+
+func (s directTTYRemoteSessStub) UsesDirectNativeTTY() bool { return s.direct }
+
 // TestOpenSSHCompatHelpersAndGuards 验证 ADR-019 渐进兼容路由辅助函数的零值/nil 守卫、降级回退与扩展委托。
 func TestOpenSSHCompatHelpersAndGuards(t *testing.T) {
 	verifyResolveTier4Helper(t)
 	verifyCanPromptSecretHelper(t)
+	verifyDirectNativeTTYHelper(t)
 	verifyMuxAndConnQueryHelpers(t)
 }
 
@@ -371,6 +381,36 @@ func verifyCanPromptSecretHelper(t *testing.T) {
 	streams := ports.ExecStreams{ForwardAgent: algebraic.Some(ag)}
 	if gotAg, ok := streams.ForwardAgent.Get(); !ok || !gotAg.Equal(ag) {
 		t.Fatalf("ExecStreams.ForwardAgent 字段异常: (%v, %v)", gotAg, ok)
+	}
+}
+
+func verifyDirectNativeTTYHelper(t *testing.T) {
+	t.Helper()
+	if ports.UsesDirectNativeTTY(nil) {
+		t.Fatal("UsesDirectNativeTTY(nil) 必须失败关闭返回 false")
+	}
+	if ports.UsesDirectNativeTTY(plainRemoteSessStub{}) {
+		t.Fatal("未实现 DirectTTYRemoteSession 时 UsesDirectNativeTTY 必须返回 false")
+	}
+	if ports.UsesDirectNativeTTY(directTTYRemoteSessStub{direct: false}) {
+		t.Fatal("DirectTTYRemoteSession 返回 false 时 UsesDirectNativeTTY 必须返回 false")
+	}
+	if !ports.UsesDirectNativeTTY(directTTYRemoteSessStub{direct: true}) {
+		t.Fatal("DirectTTYRemoteSession 返回 true 时 UsesDirectNativeTTY 必须返回 true")
+	}
+	var zeroStreams ports.ExecStreams
+	if !zeroStreams.EscapeChar.IsNone() {
+		t.Fatal("零值 ExecStreams.EscapeChar 必须为 None")
+	}
+	defEsc := option.DefaultEscapeCharSpec()
+	withDef := ports.ExecStreams{EscapeChar: algebraic.Some(defEsc)}
+	if gotEsc, ok := withDef.EscapeChar.Get(); !ok || !gotEsc.Equal(defEsc) {
+		t.Fatalf("ExecStreams.EscapeChar(default) 异常: (%v, %v)", gotEsc, ok)
+	}
+	disEsc := option.DisabledEscapeCharSpec()
+	withDis := ports.ExecStreams{EscapeChar: algebraic.Some(disEsc)}
+	if gotEsc, ok := withDis.EscapeChar.Get(); !ok || !gotEsc.Equal(disEsc) {
+		t.Fatalf("ExecStreams.EscapeChar(disabled) 异常: (%v, %v)", gotEsc, ok)
 	}
 }
 

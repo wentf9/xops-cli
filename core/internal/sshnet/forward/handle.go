@@ -3,6 +3,8 @@ package forward
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,41 @@ import (
 )
 
 type waitDoneProvider interface{ WaitDone() <-chan struct{} }
+
+// connLimiter 为单条转发监听器提供无锁有界并发连接槽位控制（如 -R 反向动态 SOCKS5 并发上限）。
+type connLimiter struct {
+	slots    chan struct{}
+	onReject func(context.Context)
+}
+
+func newConnLimiter(maxConns int, onReject func(context.Context)) *connLimiter {
+	if maxConns <= 0 {
+		return nil
+	}
+	return &connLimiter{
+		slots:    make(chan struct{}, maxConns),
+		onReject: onReject,
+	}
+}
+
+func (l *connLimiter) tryAcquire() bool {
+	if l == nil {
+		return true
+	}
+	select {
+	case l.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *connLimiter) release() {
+	if l == nil {
+		return
+	}
+	<-l.slots
+}
 
 // Handle 表示运行中的受管隧道转发实例，实现 ports.ForwardHandle（兼容 pool.ManagedResource）；零值恒无效。
 //
@@ -31,9 +68,10 @@ type Handle struct {
 	onStopOnce sync.Once
 	onStop     func()
 
-	closed    atomic.Bool
-	closeOnce sync.Once
-	valid     bool
+	activeConns atomic.Int64
+	closed      atomic.Bool
+	closeOnce   sync.Once
+	valid       bool
 }
 
 // IsValid 报告转发句柄是否已正确初始化且尚未关闭或终止。
@@ -53,6 +91,19 @@ func (h *Handle) BoundAddr() string {
 		return ""
 	}
 	return h.boundAddr
+}
+
+// ActiveConns 返回当前活跃的转发连接/通道计数（TUN 隧道运行期为 1、停机后归 0；零值或 nil 恒返回 0），
+// 供 ControlMaster `-O channels` 与交互转义 `~#` 查询真实活跃通道数。
+func (h *Handle) ActiveConns() uint32 {
+	if h == nil || !h.valid {
+		return 0
+	}
+	n := h.activeConns.Load()
+	if n <= 0 {
+		return 0
+	}
+	return uint32(min(n, int64(math.MaxUint32)))
 }
 
 // Done 返回只读通道，当转发彻底终止且后台监听/中继协程全部退出后关闭。
@@ -82,8 +133,9 @@ func (h *Handle) Close() error {
 	}
 	h.closeOnce.Do(func() {
 		h.closed.Store(true)
-		h.triggerStop()
+		// 必须先取消监督作用域上下文，再关闭监听/设备句柄，防止 TUN RX 帧中阻塞读取将正常停机误判为 ErrCorruptData。
 		h.nursery.Cancel(ports.ErrClosed)
+		h.triggerStop()
 		_ = h.nursery.Close()
 		<-h.doneCh
 	})
@@ -109,8 +161,16 @@ func (h *Handle) triggerStop() {
 	})
 }
 
-func startListenerHandle(ctx context.Context, transport ports.TunnelTransport, spec ports.ForwardSpec, ln net.Listener, handleConn connHandlerFunc) (*Handle, error) {
-	n, err := conc.NewNursery(context.Background())
+func (f *Forwarder) startListenerHandle(
+	ctx context.Context,
+	transport ports.TunnelTransport,
+	spec ports.ForwardSpec,
+	ln net.Listener,
+	lim *connLimiter,
+	scope string,
+	handleConn connHandlerFunc,
+) (*Handle, error) {
+	n, err := conc.NewNursery(context.WithoutCancel(ctx))
 	if err != nil {
 		_ = ln.Close()
 		return nil, err
@@ -122,6 +182,7 @@ func startListenerHandle(ctx context.Context, transport ports.TunnelTransport, s
 	if bound == "" {
 		bound = spec.BindAddr()
 	}
+	traceOpt := extractTraceOpt(ctx)
 	h := &Handle{
 		spec:      spec,
 		boundAddr: bound,
@@ -133,9 +194,12 @@ func startListenerHandle(ctx context.Context, transport ports.TunnelTransport, s
 	if err := n.Go(func(runCtx context.Context) error {
 		defer close(h.doneCh)
 		defer h.closed.Store(true)
-		defer h.triggerStop()
+		defer func() {
+			h.triggerStop()
+			f.emitStopDiag(traceOpt, scope, fmt.Sprintf("forward stopped direction=%s bound=%s", spec.Direction(), bound))
+		}()
 		err := runWithUpstreamWatch(runCtx, transport, h, func(wCtx context.Context) error {
-			return serveBorrowedListener(wCtx, ln, handleConn)
+			return f.serveBorrowedListener(wCtx, ln, lim, &h.activeConns, scope, handleConn)
 		})
 		h.recordErr(err)
 		return nil
@@ -145,7 +209,12 @@ func startListenerHandle(ctx context.Context, transport ports.TunnelTransport, s
 		_ = n.Close()
 		return nil, err
 	}
-	return finishStartupHandle(ctx, h)
+	out, err := finishStartupHandle(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	f.emitDiag(ctx, ports.DiagnosticLevelMin, scope, fmt.Sprintf("forward started direction=%s bound=%s", spec.Direction(), bound))
+	return out, nil
 }
 
 func finishStartupHandle(ctx context.Context, h *Handle) (*Handle, error) {
@@ -168,8 +237,9 @@ func runWithUpstreamWatch(runCtx context.Context, transport ports.TunnelTranspor
 		if err := n.Go(func(c context.Context) error {
 			select {
 			case <-done:
-				h.triggerStop()
+				// 必须先取消监督上下文再关闭设备，避免上游正常断连时将 TUN 帧中截断误报为 ErrCorruptData。
 				h.nursery.Cancel(ports.ErrClosed)
+				h.triggerStop()
 			case <-c.Done():
 			}
 			return nil
@@ -182,51 +252,88 @@ func runWithUpstreamWatch(runCtx context.Context, transport ports.TunnelTranspor
 
 // serveBorrowedListener 在同步作用域内通过 chanconn.RunWithAbortWatchdog 驱动 Accept 循环，
 // 确保借用的 net.Listener（包括 osfs.SocketSlot.Listener()）绝不逃逸至异步协程。
-func serveBorrowedListener(
+func (f *Forwarder) serveBorrowedListener(
 	ctx context.Context,
 	//xops:borrowed
 	ln net.Listener,
+	lim *connLimiter,
+	active *atomic.Int64,
+	scope string,
 	handleConn connHandlerFunc,
 ) error {
 	return conc.RunWait(ctx, func(wCtx context.Context, connNursery *conc.Nursery) error {
 		defer connNursery.Cancel(ports.ErrClosed)
 		return chanconn.RunWithAbortWatchdog(wCtx, func() { _ = ln.Close() }, func() error {
-			return acceptIntoNursery(wCtx, connNursery, ln, handleConn)
+			return f.acceptIntoNursery(wCtx, connNursery, ln, lim, active, scope, handleConn)
 		})
 	})
 }
 
-func acceptIntoNursery(
+func (f *Forwarder) acceptIntoNursery(
 	ctx context.Context,
 	connNursery *conc.Nursery,
 	//xops:borrowed
 	ln net.Listener,
+	lim *connLimiter,
+	active *atomic.Int64,
+	scope string,
 	handleConn connHandlerFunc,
 ) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			// 单条越权对端连接已由底层 SocketSlot 关闭，仅隔离丢弃并继续监听，杜绝 1 包本地 DoS 杀掉转发器。
-			if errors.Is(err, osfs.ErrUnauthorizedPeer) && ctx.Err() == nil {
+			cont, retErr := f.classifyAcceptErr(ctx, err, scope)
+			if cont {
 				continue
 			}
-			if ctx.Err() != nil || isBenignCloseErr(err) {
-				return nil
-			}
-			return err
+			return retErr
 		}
-		if err := spawnConnWorker(connNursery, conn, handleConn); err != nil {
+		if !lim.tryAcquire() {
+			rejectLimitedConn(ctx, conn, lim)
+			continue
+		}
+		if err := spawnConnWorker(connNursery, conn, lim, active, handleConn); err != nil {
 			return nil
 		}
 	}
 }
 
-func spawnConnWorker(n *conc.Nursery, conn net.Conn, handleConn connHandlerFunc) error {
+func (f *Forwarder) classifyAcceptErr(ctx context.Context, err error, scope string) (cont bool, retErr error) {
+	// 单条越权对端连接已由底层 SocketSlot 关闭，仅隔离丢弃并继续监听，杜绝 1 包本地 DoS 杀掉转发器。
+	if errors.Is(err, osfs.ErrUnauthorizedPeer) && ctx.Err() == nil {
+		f.emitDiag(ctx, ports.DiagnosticLevelMax, scope, "rejected unauthorized local unix peer connection")
+		return true, nil
+	}
+	if ctx.Err() != nil || isBenignCloseErr(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func rejectLimitedConn(ctx context.Context, conn net.Conn, lim *connLimiter) {
+	_ = conn.Close()
+	if lim != nil && lim.onReject != nil {
+		lim.onReject(ctx)
+	}
+}
+
+func spawnConnWorker(n *conc.Nursery, conn net.Conn, lim *connLimiter, active *atomic.Int64, handleConn connHandlerFunc) error {
+	if active != nil {
+		active.Add(1)
+	}
 	if err := n.Go(func(cCtx context.Context) error {
+		if active != nil {
+			defer active.Add(-1)
+		}
+		defer lim.release()
 		defer func() { _ = conn.Close() }()
 		_ = handleConn(cCtx, conn)
 		return nil
 	}); err != nil {
+		if active != nil {
+			active.Add(-1)
+		}
+		lim.release()
 		_ = conn.Close()
 		return err
 	}

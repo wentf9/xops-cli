@@ -31,10 +31,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports/tck"
 )
 
-// 编译期契约断言：确保 MuxSocket 与 MuxTransportConn 严格满足 core/ports 导出接口。
+// 编译期契约断言：确保 MuxSocket 与 MuxTransportConn 严格满足 core/ports 导出接口（含 ADR-019 可选扩展）。
 var (
-	_ ports.MuxSocketPort = (*mux.MuxSocket)(nil)
-	_ ports.TransportConn = (*mux.MuxTransportConn)(nil)
+	_ ports.MuxSocketPort                 = (*mux.MuxSocket)(nil)
+	_ ports.MuxInspectPort                = (*mux.MuxSocket)(nil)
+	_ ports.TransportConn                 = (*mux.MuxTransportConn)(nil)
+	_ ports.ActiveChannelSnapshotProvider = (*mux.MuxTransportConn)(nil)
 )
 
 func shortMuxTempDir(t *testing.T) string {
@@ -286,9 +288,8 @@ func TestMuxSocket_RawOpenSSHProtocolV4Interop(t *testing.T) {
 	if err := mc.SendKeepalive(ctx); err != nil {
 		t.Fatalf("SendKeepalive(OpenSSH stub): %v", err)
 	}
-	// 无 xops-stream-mux 扩展时，流式方法必须明确失败关闭返回 ErrUnsupported。
-	if _, err := mc.OpenSession(ctx); !errors.Is(err, ports.ErrUnsupported) {
-		t.Fatalf("纯 OpenSSH 桩 OpenSession = %v, 期望 ErrUnsupported", err)
+	if err := verifyRawOpenSSHUnsupportedOps(ctx, m, mc, sockPath); err != nil {
+		t.Fatal(err)
 	}
 	_ = mc.Close()
 
@@ -299,6 +300,31 @@ func TestMuxSocket_RawOpenSSHProtocolV4Interop(t *testing.T) {
 	cancelSrv()
 	<-srvDone
 	_ = n.Close()
+}
+
+func verifyRawOpenSSHUnsupportedOps(ctx context.Context, m *mux.MuxSocket, mc ports.TransportConn, sockPath pathalg.LocalSourcePath) error {
+	ts, _ := ports.NewTUNSpec(ports.TUNModePointToPoint, 0, 0)
+	if _, err := mc.OpenTUN(ctx, ts); !errors.Is(err, ports.ErrUnsupported) {
+		return errors.New("纯 OpenSSH 桩 OpenTUN 期望 ErrUnsupported")
+	}
+	if _, err := ports.QueryMuxConnInfo(ctx, m, sockPath); !errors.Is(err, ports.ErrUnsupported) {
+		return errors.New("纯 OpenSSH 桩 QueryConnInfo 期望 ErrUnsupported")
+	}
+	if _, err := ports.QueryMuxChannels(ctx, m, sockPath); !errors.Is(err, ports.ErrUnsupported) {
+		return errors.New("纯 OpenSSH 桩 QueryChannels 期望 ErrUnsupported")
+	}
+	if runtime.GOOS == "windows" {
+		if _, err := mc.OpenSession(ctx); !errors.Is(err, ports.ErrUnsupported) {
+			return errors.New("Windows 纯 OpenSSH 桩 OpenSession 期望 ErrUnsupported")
+		}
+		return nil
+	}
+	sess, err := mc.OpenSession(ctx)
+	if err != nil {
+		return errors.Join(errors.New("Unix 原生 OpenSSH 桩 OpenSession 应返回原生会话句柄"), err)
+	}
+	_ = sess.Close()
+	return nil
 }
 
 func serveRawOpenSSHMuxStub(ctx context.Context, ln net.Listener) error {

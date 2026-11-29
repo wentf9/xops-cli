@@ -35,11 +35,12 @@ type kiQuestionPlan struct {
 
 // buildKeyboardInteractiveAuth 适配 RFC 4256 多轮质询应答循环（严格遵循 secrettaint/sinks_narrow.go
 // P4-T1 窄消费模式，限定轮次与单轮问题上限、保留空问横幅、按问题统计尝试次数防止自动应答死循环、检查 ctx 取消，零 nolint 豁免）。
-func (d *Dialer) buildKeyboardInteractiveAuth(ctx context.Context, hop plan.HopSpec, ki *inventory.AuthKeyboardInteractive, loginPassRef algebraic.Option[secret.Ref]) ssh.AuthMethod {
+func (d *Dialer) buildKeyboardInteractiveAuth(ctx context.Context, hop plan.HopSpec, ki *inventory.AuthKeyboardInteractive, loginPassRef algebraic.Option[secret.Ref], pauseDeadline func() func()) ssh.AuthMethod {
 	rules := ki.Rules()
 	rounds := 0
 	var pendingBanner string
 	promptAttempts := make(map[string]int)
+	pause := normalizePauseDeadline(pauseDeadline)
 	return ssh.KeyboardInteractive(func(name string, instruction string, questions []string, echos []bool) ([]string, error) {
 		rounds++
 		if err := checkKIRoundLimit(ctx, rounds, len(questions)); err != nil {
@@ -57,7 +58,7 @@ func (d *Dialer) buildKeyboardInteractiveAuth(ctx context.Context, hop plan.HopS
 		for i, q := range questions {
 			promptKey := strings.TrimSpace(q)
 			promptAttempts[promptKey]++
-			qp, err := d.planKIQuestion(ctx, hop, rules, loginPassRef, effectiveInstr, q, echoAt(echos, i), promptAttempts[promptKey])
+			qp, err := d.planKIQuestion(ctx, hop, rules, loginPassRef, effectiveInstr, q, echoAt(echos, i), promptAttempts[promptKey], pause)
 			if err != nil {
 				return nil, err
 			}
@@ -73,12 +74,14 @@ func (d *Dialer) buildKeyboardInteractiveAuth(ctx context.Context, hop plan.HopS
 					})
 				})
 			case kiActionPromptSecret:
+				resume := pause()
 				fillErr = d.interaction.PromptSecret(ctx, qp.promptReq, func(box *secret.SecretBox) error {
 					return box.Use(func(plain []byte) error {
 						answers[i] = string(plain)
 						return nil
 					})
 				})
+				resume()
 			}
 			if fillErr != nil {
 				return nil, fillErr
@@ -86,6 +89,19 @@ func (d *Dialer) buildKeyboardInteractiveAuth(ctx context.Context, hop plan.HopS
 		}
 		return answers, nil
 	})
+}
+
+func normalizePauseDeadline(fn func() func()) func() func() {
+	noop := func() {}
+	if fn == nil {
+		return func() func() { return noop }
+	}
+	return func() func() {
+		if resume := fn(); resume != nil {
+			return resume
+		}
+		return noop
+	}
 }
 
 func joinKIBanner(a, b string) string {
@@ -131,29 +147,41 @@ func (d *Dialer) planKIQuestion(
 	instruction, prompt string,
 	echo bool,
 	attempt int,
+	pauseDeadline func() func(),
 ) (kiQuestionPlan, error) {
 	// 同一问题在第 1 次自动应答被远端拒绝并再次下发（attempt > 1）时，禁止重复提交同一自动凭据
 	// （防止触发 PAM pam_faillock 锁定），立即回退至交互提示（非交互模式下失败关闭）。
 	if attempt > 1 {
-		return d.planInteractiveKIQuestion(ctx, hop, instruction, prompt, echo)
+		return d.planInteractiveKIQuestion(ctx, hop, instruction, prompt, echo, pauseDeadline)
 	}
 	rule, matched := matchChallengeRule(rules, instruction, prompt)
 	if !matched {
-		return d.planInteractiveKIQuestion(ctx, hop, instruction, prompt, echo)
+		return d.planInteractiveKIQuestion(ctx, hop, instruction, prompt, echo, pauseDeadline)
 	}
 	return d.planMatchedRuleKIQuestion(ctx, rule, loginPassRef)
 }
 
-func (d *Dialer) planInteractiveKIQuestion(ctx context.Context, hop plan.HopSpec, instruction, prompt string, echo bool) (kiQuestionPlan, error) {
-	if hop.Transport().BatchMode() || d.interaction == nil || !d.interaction.CanInteract() {
+func (d *Dialer) planInteractiveKIQuestion(ctx context.Context, hop plan.HopSpec, instruction, prompt string, echo bool, pauseDeadline func() func()) (kiQuestionPlan, error) {
+	if hop.Transport().BatchMode() || d.interaction == nil {
 		return kiQuestionPlan{}, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyDialChallengeUnmatched, domi18n.BoundStr("prompt", prompt))
 	}
 	if !echo {
+		if !ports.CanPromptSecret(d.interaction) {
+			return kiQuestionPlan{}, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyDialChallengeUnmatched, domi18n.BoundStr("prompt", prompt))
+		}
 		req, err := newChallengeSecretPrompt(hop.Endpoint().String(), instruction, prompt)
 		if err != nil {
 			return kiQuestionPlan{}, err
 		}
 		return kiQuestionPlan{action: kiActionPromptSecret, promptReq: req}, nil
+	}
+	if !d.interaction.CanInteract() {
+		return kiQuestionPlan{}, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyDialChallengeUnmatched, domi18n.BoundStr("prompt", prompt))
+	}
+	if pauseDeadline != nil {
+		if resume := pauseDeadline(); resume != nil {
+			defer resume()
+		}
 	}
 	reply, err := d.promptInteractiveText(ctx, hop.Endpoint().String(), instruction, prompt)
 	if err != nil {
@@ -263,6 +291,7 @@ func newChallengeSecretPrompt(subject, instruction, prompt string) (ports.Secret
 		Prompt:       body,
 		Subject:      subject,
 		AllowEmpty:   true,
+		AllowAskpass: true,
 		TitleMessage: algebraic.Some(titleMsg),
 		BodyMessage:  bodyMsg,
 	})

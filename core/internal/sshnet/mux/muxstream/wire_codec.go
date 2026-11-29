@@ -178,13 +178,9 @@ func ReadPacket(r io.Reader) (uint32, []byte, error) {
 	return binary.BigEndian.Uint32(buf[:4]), buf[4:], nil
 }
 
-// WriteHello 发送 PROTOCOL.mux v4 MUX_MSG_HELLO（可选通告 XOps 跨平台流式复用扩展）。
+// WriteHello 发送 PROTOCOL.mux v4 MUX_MSG_HELLO（可选通告完整 XOps 跨平台流式复用扩展与能力清单）。
 func WriteHello(w io.Writer, advertiseXOps bool) error {
-	body := AppendU32(nil, ProtocolVersion)
-	if advertiseXOps {
-		body = AppendStr(AppendStr(body, ExtXOpsStreamMux), "1")
-	}
-	return WritePacket(w, MsgHello, body)
+	return WriteHelloEx(w, advertiseXOps, AllXOpsCaps, nil)
 }
 
 // ReadHello 读取并校验对端 MUX_MSG_HELLO v4 及扩展键值对。
@@ -263,7 +259,11 @@ func DecodeServerError(msgType uint32, body []byte) error {
 		if reason == "" {
 			return ports.ErrInvalidArgument
 		}
-		return domi18n.WrapSentinel(ports.ErrInvalidArgument, domi18n.E(domi18n.KeyMuxRemoteError, domi18n.BoundStr("detail", reason)))
+		sentinel := ports.ErrInvalidArgument
+		if isUnsupportedMuxReason(reason) {
+			sentinel = ports.ErrUnsupported
+		}
+		return domi18n.WrapSentinel(sentinel, domi18n.E(domi18n.KeyMuxRemoteError, domi18n.BoundStr("detail", reason)))
 	default:
 		return domi18n.EF(ports.ErrCorruptData, domi18n.KeyMuxUnexpectedFrame, domi18n.Str("actual", fmt.Sprintf("%#x", msgType)), domi18n.Str("expected", "MUX_S_RESPONSE"))
 	}
@@ -301,7 +301,7 @@ func EncodeForwardWire(reqID uint32, spec ports.ForwardSpec) (uint32, []byte, er
 	}
 	var cHost string
 	var cPort uint32
-	if spec.Direction() != ports.ForwardDynamic {
+	if spec.Direction() != ports.ForwardDynamic && !spec.IsReverseDynamic() {
 		cHost, cPort, err = encodeEndpointHostPort(spec.TargetKind(), spec.TargetAddr())
 		if err != nil {
 			return 0, nil, err
@@ -316,7 +316,8 @@ func EncodeForwardWire(reqID uint32, spec ports.ForwardSpec) (uint32, []byte, er
 	return COpenFwd, body, nil
 }
 
-// DecodeForwardWire 解码标准 PROTOCOL.mux v4 MUX_C_OPEN_FWD / MUX_C_CLOSE_FWD 负载。
+// DecodeForwardWire 解码标准 PROTOCOL.mux v4 MUX_C_OPEN_FWD / MUX_C_CLOSE_FWD 负载，
+// 完整支持 -D TCP/Unix 套接字与 -R 反向动态 SOCKS5（cHost=="" && cPort==0）。
 func DecodeForwardWire(body []byte) (uint32, ports.ForwardSpec, error) {
 	rd := NewReader(body)
 	reqID, e1 := rd.ReadUint32()
@@ -336,8 +337,8 @@ func DecodeForwardWire(body []byte) (uint32, ports.ForwardSpec, error) {
 	if err != nil {
 		return reqID, ZeroVal[ports.ForwardSpec](), err
 	}
-	if dir == ports.ForwardDynamic {
-		sp, err := ports.NewForwardSpec(ports.ForwardDynamic, bindAddr, "")
+	if dir == ports.ForwardDynamic || (dir == ports.ForwardRemote && cHost == "" && cPort == 0) {
+		sp, err := ports.NewTypedForwardSpec(dir, bindKind, bindAddr, ports.ForwardEndpointInvalid, "")
 		return reqID, sp, err
 	}
 	targetKind, targetAddr, err := decodeEndpointHostPort(cHost, cPort)

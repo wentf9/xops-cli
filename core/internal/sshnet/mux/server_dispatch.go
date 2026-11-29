@@ -6,13 +6,15 @@ import (
 	"io"
 	"math"
 	"net"
-	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/mux/muxstream"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/tunframe"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -49,17 +51,20 @@ func (st *muxServerState) dispatchStreamPacket(ctx context.Context, conn net.Con
 		st.handleRemoteListen(ctx, conn, body, true)
 		return true, nil
 	default:
+		if handled, stop, err := st.native.dispatchPacket(ctx, st, conn, msgType, body); handled {
+			return stop, err
+		}
 		rd := muxstream.NewReader(body)
 		reqID, err := rd.ReadUint32()
 		if err != nil {
 			return true, err
 		}
-		return false, muxstream.WriteStatusReply(conn, muxstream.SFailure, reqID, fmt.Sprintf("unsupported mux message %#x", msgType))
+		return false, st.writeBoundedStatusReply(ctx, conn, muxstream.SFailure, reqID, fmt.Sprintf("unsupported mux message %#x", msgType))
 	}
 }
 
-func replyStreamFailure(conn net.Conn, reqID uint32, reason string) {
-	_ = muxstream.WriteStatusReply(conn, muxstream.SFailure, reqID, reason)
+func (st *muxServerState) replyStreamFailure(ctx context.Context, conn net.Conn, reqID uint32, reason string) {
+	_ = st.writeBoundedStatusReply(ctx, conn, muxstream.SFailure, reqID, reason)
 	muxstream.GracefulHalfClose(conn, muxstream.DefaultHalfCloseDrainTimeout)
 }
 
@@ -81,14 +86,13 @@ func (st *muxServerState) handleOpenSFTP(ctx context.Context, conn net.Conn, bod
 	}
 	wc, err := openUpstreamSubsystem(ctx, st.upstream, "sftp")
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = wc.Close() }()
-	if err := muxstream.WriteStatusReply(conn, muxstream.SOK, reqID, ""); err != nil {
+	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
 	_ = muxstream.SpliceStreams(ctx, conn, wc)
 }
 
@@ -98,33 +102,32 @@ func (st *muxServerState) handleDialTCP(ctx context.Context, conn net.Conn, body
 	host, e2 := rd.ReadString()
 	port, e3 := rd.ReadUint32()
 	if err := muxstream.FirstErr(e1, e2, e3); err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	if port == 0 || port > math.MaxUint16 {
-		replyStreamFailure(conn, reqID, fmt.Sprintf("tcp port out of range: %d", port))
+		st.replyStreamFailure(ctx, conn, reqID, fmt.Sprintf("tcp port out of range: %d", port))
 		return
 	}
 	ch, err := netaddr.ParseCanonicalHost(host)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	hp, err := netaddr.NewHostPort(ch, uint16(port))
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	remote, err := st.upstream.DialTCP(ctx, hp)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = remote.Close() }()
-	if err := muxstream.WriteStatusReply(conn, muxstream.SOK, reqID, ""); err != nil {
+	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
 	_ = muxstream.SpliceStreams(ctx, conn, remote)
 }
 
@@ -133,24 +136,23 @@ func (st *muxServerState) handleDialStreamLocal(ctx context.Context, conn net.Co
 	reqID, e1 := rd.ReadUint32()
 	rawPath, e2 := rd.ReadString()
 	if err := muxstream.FirstErr(e1, e2); err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	rp, err := pathalg.ParseRemotePath(rawPath)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	remote, err := st.upstream.DialStreamLocal(ctx, rp)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = remote.Close() }()
-	if err := muxstream.WriteStatusReply(conn, muxstream.SOK, reqID, ""); err != nil {
+	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
 	_ = muxstream.SpliceStreams(ctx, conn, remote)
 }
 
@@ -161,30 +163,33 @@ func (st *muxServerState) handleOpenTUN(ctx context.Context, conn net.Conn, body
 	lUnit, e3 := rd.ReadUint32()
 	rUnit, e4 := rd.ReadUint32()
 	if err := muxstream.FirstErr(e1, e2, e3, e4); err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	mode, err := muxstream.WireToTUNMode(modeRaw)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
+		return
+	}
+	if mode != ports.TUNModePointToPoint {
+		st.replyStreamFailure(ctx, conn, reqID, domi18n.EF(ports.ErrUnsupported, domi18n.KeyForwardTUNL2Unsupported).Error())
 		return
 	}
 	ts, err := ports.NewTUNSpec(mode, lUnit, rUnit)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	remote, err := st.upstream.OpenTUN(ctx, ts)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = remote.Close() }()
-	if err := muxstream.WriteStatusReply(conn, muxstream.SOK, reqID, ""); err != nil {
+	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
-	_ = muxstream.SpliceStreamsStrict(ctx, conn, remote)
+	_ = tunframe.BridgeMux(ctx, conn, remote)
 }
 
 func (st *muxServerState) handleOpenSession(ctx context.Context, conn net.Conn, body []byte) {
@@ -195,15 +200,30 @@ func (st *muxServerState) handleOpenSession(ctx context.Context, conn net.Conn, 
 	}
 	sess, err := st.upstream.OpenSession(ctx)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = sess.Close() }()
-	if err := muxstream.WriteStatusReply(conn, muxstream.SOK, reqID, ""); err != nil {
+	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
-	muxstream.ServeSessionBridge(ctx, conn, sess)
+	st.activeSessions.Add(1)
+	defer st.activeSessions.Add(-1)
+	muxstream.ServeSessionBridgeWithPolicy(ctx, conn, sess, st.resolvePassengerAgent(ctx))
+}
+
+func (st *muxServerState) resolvePassengerAgent(ctx context.Context) muxstream.SessionAgentResolver {
+	return func(requested algebraic.Option[inventory.AgentSpec]) (algebraic.Option[inventory.AgentSpec], error) {
+		eff, err := st.owner.forwardAgentPolicy.CheckPassenger(requested)
+		if err != nil {
+			st.owner.emitDiag(ctx, 2, "mux", st.upstream.Endpoint().String(), "rejected passenger ForwardAgent due to ControlMaster policy")
+			return algebraic.None[inventory.AgentSpec](), err
+		}
+		if !requested.IsSome() && st.owner.forwardAgentPolicy.EffectiveEnabled() {
+			st.owner.emitDiag(ctx, 3, "mux", st.upstream.Endpoint().String(), "withheld ForwardAgent for passenger session requesting disabled agent")
+		}
+		return eff, nil
+	}
 }
 
 func (st *muxServerState) handleRemoteListen(ctx context.Context, conn net.Conn, body []byte, isUnix bool) {
@@ -211,12 +231,12 @@ func (st *muxServerState) handleRemoteListen(ctx context.Context, conn net.Conn,
 	reqID, e1 := rd.ReadUint32()
 	addr, e2 := rd.ReadString()
 	if err := muxstream.FirstErr(e1, e2); err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	ln, err := openUpstreamRemoteListener(ctx, st.upstream, isUnix, addr)
 	if err != nil {
-		replyStreamFailure(conn, reqID, err.Error())
+		st.replyStreamFailure(ctx, conn, reqID, err.Error())
 		return
 	}
 	defer func() { _ = ln.Close() }()
@@ -224,10 +244,9 @@ func (st *muxServerState) handleRemoteListen(ctx context.Context, conn net.Conn,
 	if ln.Addr() != nil && ln.Addr().String() != "" {
 		bound = ln.Addr().String()
 	}
-	if err := muxstream.WritePacket(conn, muxstream.XOpsSBoundAddr, muxstream.AppendStr(muxstream.AppendU32(nil, reqID), bound)); err != nil {
+	if err := st.writeBoundedPacket(ctx, conn, muxstream.XOpsSBoundAddr, muxstream.AppendStr(muxstream.AppendU32(nil, reqID), bound)); err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
 	muxstream.ServeListenerBridge(ctx, conn, ln)
 }
 

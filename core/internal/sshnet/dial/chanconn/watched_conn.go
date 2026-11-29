@@ -46,6 +46,7 @@ type WatchedConn struct {
 	writeDeadline time.Time
 	activeReads   int
 	activeWrites  int
+	onClose       func()
 	deadlineHit   atomic.Bool
 	closed        atomic.Bool
 	closeOnce     sync.Once
@@ -394,13 +395,33 @@ func (c *WatchedConn) mapIOErr(ioErr error) error {
 	return ioErr
 }
 
+// SetOnClose 注册通道关闭时恰好触发一次的清理回调（若通道已关闭则立即在锁外同步触发）。
+func (c *WatchedConn) SetOnClose(fn func()) {
+	if c == nil || !c.valid || fn == nil {
+		return
+	}
+	c.mu.Lock()
+	alreadyClosed := c.closed.Load()
+	if !alreadyClosed {
+		c.onClose = fn
+	}
+	c.mu.Unlock()
+	if alreadyClosed {
+		fn()
+	}
+}
+
 // Close 幂等关闭底层 ssh.Channel、立即唤醒阻塞读写与 O(1) 看门狗，并在有界宽限内收敛带外排空。
 func (c *WatchedConn) Close() error {
 	if c == nil || !c.valid {
 		return nil
 	}
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
 		c.closed.Store(true)
+		cb := c.onClose
+		c.onClose = nil
+		c.mu.Unlock()
 		c.signalAbort(false)
 		chErr := c.ch.Close()
 		if errors.Is(chErr, io.EOF) || errors.Is(chErr, net.ErrClosed) {
@@ -408,6 +429,9 @@ func (c *WatchedConn) Close() error {
 		}
 		<-c.watcherDone
 		WaitBounded(c.drainersDone, CloseGraceTimeout)
+		if cb != nil {
+			cb()
+		}
 		c.closeErr = chErr
 	})
 	return c.closeErr

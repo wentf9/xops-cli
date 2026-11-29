@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -46,11 +47,19 @@ func (db *KnownHostsDB) VerifyHostKeyWithPolicy(
 	if err != nil {
 		return zero, err
 	}
+	db.emitDiag(ctx, 2, req.Endpoint().String(),
+		fmt.Sprintf("loaded %d known_hosts entry(s) for host key verification", len(entries)))
 	spec := db.evaluateHostTrust(req, entries)
 	if err := db.applySSHFPPolicy(ctx, req, verifyDNS, &spec); err != nil {
 		return zero, err
 	}
-	return ports.NewHostTrustCheck(spec)
+	chk, err := ports.NewHostTrustCheck(spec)
+	if err != nil {
+		return zero, err
+	}
+	db.emitDiag(ctx, 1, req.Endpoint().String(),
+		fmt.Sprintf("verified host key %s (%s): status=%s", req.Presented().Algorithm(), req.Presented().Fingerprint(), chk.Status()))
+	return chk, nil
 }
 
 // RecordHostKeyWithHash 仅向用户首个可写 known_hosts 文件原子写入新主机记录（绝不写入只读全局文件）；
@@ -77,9 +86,14 @@ func (db *KnownHostsDB) RecordHostKeyWithHash(
 		return err
 	}
 	effectiveHash := db.hashHostnames || hashHostnames
-	return db.rootFS.WithRoot(target.dir, func(root ports.RootHandle) error {
+	if err := db.rootFS.WithRoot(target.dir, func(root ports.RootHandle) error {
 		return db.recordInRoot(ctx, root, target.dest, endpoint, key, effectiveHash)
-	})
+	}); err != nil {
+		return err
+	}
+	db.emitDiag(ctx, 1, endpoint.String(),
+		fmt.Sprintf("recorded host key %s (%s) hashed=%t", key.Algorithm(), key.Fingerprint(), effectiveHash))
+	return nil
 }
 
 func (db *KnownHostsDB) hashEntropy() io.Reader {
@@ -107,6 +121,7 @@ func (db *KnownHostsDB) applySSHFPPolicy(
 	}
 	switch verdict {
 	case sshfpMatched:
+		db.emitDiag(ctx, 2, req.Endpoint().String(), "DNSSEC-authenticated SSHFP record matched presented host key")
 		if verifyDNS == option.VerifyHostKeyDNSYes {
 			spec.Status = ports.HostTrustTrusted
 			spec.Reason = "verified via DNSSEC-authenticated SSHFP"
@@ -114,6 +129,7 @@ func (db *KnownHostsDB) applySSHFPPolicy(
 			spec.Reason = "matched DNSSEC-authenticated SSHFP (confirmation required)"
 		}
 	case sshfpMismatch:
+		db.emitDiag(ctx, 1, req.Endpoint().String(), "DNSSEC-authenticated SSHFP record conflicted with presented host key")
 		spec.Status = ports.HostTrustMismatch
 		spec.Reason = "presented host key conflicts with DNSSEC-authenticated SSHFP"
 	}

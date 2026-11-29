@@ -31,6 +31,7 @@ const (
 
 	socks5RepSucceeded       byte = 0x00
 	socks5RepGeneralFailure  byte = 0x01
+	socks5RepNotAllowed      byte = 0x02
 	socks5RepHostUnreachable byte = 0x04
 	socks5RepConnRefused     byte = 0x05
 	socks5RepCmdUnsupported  byte = 0x07
@@ -38,7 +39,8 @@ const (
 )
 
 // serveSOCKS5Conn 执行严格 RFC 1928 SOCKS5 握手并通过上游 SSH direct-tcpip 建立零 DNS 泄露隧道。
-// 握手阶段受 chanconn.RunWithAbortWatchdog 监督，确保慢速或停滞客户端在 Handle.Close() 时 O(1) 解阻。
+// 握手阶段受 chanconn.RunWithAbortWatchdog 监督，读完请求立即清零旧截止时间再拨号，
+// 写回成功/错误应答均施加独立有界写截止时间与取消看门狗，并在进入中继前清零。
 func (f *Forwarder) serveSOCKS5Conn(ctx context.Context, client net.Conn, transport ports.TunnelTransport) error {
 	target, err := f.handshakeSOCKS5(ctx, client)
 	if err != nil {
@@ -48,27 +50,21 @@ func (f *Forwarder) serveSOCKS5Conn(ctx context.Context, client net.Conn, transp
 	defer cancel()
 	remote, err := transport.DialTCP(dialCtx, target)
 	if err != nil {
-		_ = writeSOCKS5Reply(client, mapDialErrToSOCKS5Rep(err))
+		if ctx.Err() == nil {
+			_ = f.writeSOCKS5ReplyBounded(ctx, client, mapDialErrToSOCKS5Rep(err))
+		}
 		return err
 	}
 	defer func() { _ = remote.Close() }()
 
-	if err := chanconn.RunWithAbortWatchdog(ctx, func() { _ = client.Close() }, func() error {
-		return writeSOCKS5Reply(client, socks5RepSucceeded)
-	}); err != nil {
+	if err := f.writeSOCKS5ReplyBounded(ctx, client, socks5RepSucceeded); err != nil {
 		return err
 	}
-	_ = client.SetDeadline(time.Time{})
 	return bridgeStreams(ctx, client, remote)
 }
 
 func (f *Forwarder) handshakeSOCKS5(ctx context.Context, client net.Conn) (netaddr.HostPort, error) {
-	// net.Conn.SetDeadline 由 OS 内核按系统墙钟解释，绝不使用虚拟时钟偏移。
-	dl := time.Now().Add(f.socksTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = client.SetDeadline(dl)
+	_ = client.SetDeadline(f.boundedSOCKSDeadline(ctx))
 	var target netaddr.HostPort
 	err := chanconn.RunWithAbortWatchdog(ctx, func() { _ = client.Close() }, func() error {
 		if err := negotiateSOCKS5Method(client); err != nil {
@@ -81,10 +77,32 @@ func (f *Forwarder) handshakeSOCKS5(ctx context.Context, client net.Conn) (netad
 		target = hp
 		return nil
 	})
+	// 读完 SOCKS5 请求后立即清零握手截止时间，防止后续目标拨号耗时叠加触发应答写入假超时。
+	_ = client.SetDeadline(time.Time{})
 	if err != nil {
 		return zeroVal[netaddr.HostPort](), err
 	}
 	return target, nil
+}
+
+func (f *Forwarder) boundedSOCKSDeadline(ctx context.Context) time.Time {
+	// net.Conn.SetDeadline 由 OS 内核按系统墙钟解释，绝不使用虚拟时钟偏移。
+	dl := time.Now().Add(f.socksTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	return dl
+}
+
+// writeSOCKS5ReplyBounded 为 SOCKS5 应答（含成功与错误路径）施加独立有界写超时与取消看门狗，
+// 写出完成后立即清零写截止时间，避免残留超时干扰后续全双工中继。
+func (f *Forwarder) writeSOCKS5ReplyBounded(ctx context.Context, client net.Conn, rep byte) error {
+	_ = client.SetWriteDeadline(f.boundedSOCKSDeadline(ctx))
+	err := chanconn.RunWithAbortWatchdog(ctx, func() { _ = client.Close() }, func() error {
+		return writeSOCKS5Reply(client, rep)
+	})
+	_ = client.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func negotiateSOCKS5Method(conn net.Conn) error {

@@ -173,6 +173,26 @@ func TestResolveEffectiveOptions_PeerPolicyAndFallback(t *testing.T) {
 	}
 }
 
+func TestResolveEffectiveOptions_AddressFamily(t *testing.T) {
+	fwdBadAF := NewForwarder(Config{AddressFamily: option.AddressFamily(99)})
+	if _, err := fwdBadAF.resolveEffectiveOptions(ports.DefaultForwardBindOptions()); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("Config 非法 AddressFamily 须返回 ErrInvalidArgument，实际 %v", err)
+	}
+	fwdInet := NewForwarder(Config{AddressFamily: option.AddressFamilyInet})
+	effDef, err := fwdInet.resolveEffectiveOptions(ports.DefaultForwardBindOptions())
+	if err != nil || effDef.addressFamily != option.AddressFamilyInet {
+		t.Fatalf("继承 Config.AddressFamily 失败: eff=%+v err=%v", effDef, err)
+	}
+	optsInet6, err := ports.NewForwardBindOptions(ports.ForwardBindOptionsSpec{AddressFamily: option.AddressFamilyInet6})
+	if err != nil {
+		t.Fatalf("NewForwardBindOptions(inet6): %v", err)
+	}
+	effOvr, err := fwdInet.resolveEffectiveOptions(optsInet6)
+	if err != nil || effOvr.addressFamily != option.AddressFamilyInet6 {
+		t.Fatalf("单次 ForwardBindOptions 覆写 AddressFamily 失败: eff=%+v err=%v", effOvr, err)
+	}
+}
+
 func TestValidateRemoteTCPBind_NormalizesWildcard(t *testing.T) {
 	got, err := validateRemoteTCPBind("*:9090")
 	if err != nil || got != ":9090" {

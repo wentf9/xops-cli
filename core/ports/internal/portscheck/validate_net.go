@@ -249,12 +249,19 @@ func IsValidForwardBindGatewayPorts(gw option.GatewayPortsMode) bool {
 	return gw == option.GatewayPortsUnset || gw.IsSet()
 }
 
-// ValidateForwardBindOptions 校验本地隧道转发绑定策略三字段合法性：
-// 保留 GatewayPortsUnset（继承适配器默认）及显式 No/Yes/ClientSpecified，
+// IsValidForwardBindAddressFamily 报告 AddressFamily 是否为合法覆写值：
+// 允许 AddressFamilyUnset（不覆写，继承 Forwarder 构造默认或 Any）及显式 Any/Inet/Inet6，拒绝未知枚举值。
+func IsValidForwardBindAddressFamily(af option.AddressFamily) bool {
+	return af == option.AddressFamilyUnset || af.IsSet()
+}
+
+// ValidateForwardBindOptions 校验本地隧道转发绑定策略四字段合法性：
+// 保留 GatewayPortsUnset / AddressFamilyUnset（继承适配器默认）及显式有效枚举值，
 // 拒绝未知枚举值、无效掩码或 0777（0000 全零不可访问套接字）。
 func ValidateForwardBindOptions(
 	gw option.GatewayPortsMode,
 	mask algebraic.Option[option.StreamLocalBindMask],
+	af option.AddressFamily,
 	baseErr error,
 ) error {
 	if !IsValidForwardBindGatewayPorts(gw) {
@@ -262,6 +269,9 @@ func ValidateForwardBindOptions(
 	}
 	if !IsValidForwardBindMask(mask) {
 		return FieldErr(baseErr, "stream_local_bind_mask")
+	}
+	if !IsValidForwardBindAddressFamily(af) {
+		return FieldErr(baseErr, "address_family")
 	}
 	return nil
 }
