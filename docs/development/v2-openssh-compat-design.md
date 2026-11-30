@@ -1,8 +1,8 @@
 # XOps v2 SSH 与 OpenSSH 兼容性全量补齐设计规范（ADR-019）
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [能力回补与迁移规范（ADR-018）](./v2-migration-design.md) · [v1 vs v2 全量功能差异分析](./v2-feature-diff.md) · [本规范配套分阶段实施计划](./v2-openssh-compat-implementation-plan.md)  
-> **核验基线**：旧版基线 `feat/openssh-compatibility`（`ee77ac49`）→ 起步 v2 基线 `refactor/v2-architecture`（`e8e72201`，锁 `core/v1.2.1`）→ 实施完成基线 `e97817fe`（锁 `core/v1.3.0`，2026-11-30）  
-> **文档状态**：**已实施完成（v2.2 — Phase S0–S5 全量闭环，已锁定 `core/v1.3.0` @ `e97817fe` 并正式登记 ADR-019 至 [架构 RFC](./v2-architecture-rfc.md)）**
+> **核验基线**：旧版基线 `feat/openssh-compatibility`（`ee77ac49`）→ 起步 v2 基线 `refactor/v2-architecture`（`e8e72201`，锁 `core/v1.2.1`）→ 实施完成基线 `e97817fe`（锁 `core/v1.3.0`，2026-11-30）→ 多平台 CI 修复锁版基线 `7bfe86e5`（锁 `core/v1.3.1`，2026-11-30）  
+> **文档状态**：**已实施完成（v2.2 — Phase S0–S5 全量闭环，初锁 `core/v1.3.0` @ `e97817fe` 并经多平台修复升级锁定 `core/v1.3.1` @ `7bfe86e5`，已正式登记 ADR-019 至 [架构 RFC](./v2-architecture-rfc.md)）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让安全底线**
