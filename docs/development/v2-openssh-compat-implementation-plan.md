@@ -2,7 +2,7 @@
 
 > **关联设计规范**：[XOps v2 SSH 与 OpenSSH 兼容性全量补齐设计规范（ADR-019）](./v2-openssh-compat-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [v1 vs v2 功能差异分析](./v2-feature-diff.md) · [本地多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **计划状态**：**已实施完成（v2.2 — Phase S0–S5 全量闭环，初锁 `core/v1.3.0` @ `e97817fe` 并经多平台修复升级锁定 `core/v1.3.1` @ `7bfe86e5`，已正式登记 ADR-019 至 [Architecture RFC](./v2-architecture-rfc.md)）**
+> **计划状态**：**已实施完成（v2.2 — Phase S0–S5 全量闭环，初锁 `core/v1.3.0` @ `e97817fe`，经多平台修复升级锁定 `core/v1.3.1` @ `7bfe86e5` 并经原生 Mux 活跃会话计数 happens-before 修复锁定 `core/v1.3.2` @ `71c4e51d`，已正式登记 ADR-019 至 [Architecture RFC](./v2-architecture-rfc.md)）**
 
 > [!IMPORTANT]
 > **执行铁律、渐进兼容与锁版时机**

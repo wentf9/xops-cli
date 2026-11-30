@@ -2,7 +2,7 @@
 
 > **核验基线**：
 > - **旧版基线**：`feat/openssh-compatibility`（`ee77ac49c4924bdc6e71841d8904fedc2c0dd283`）
-> - **最新 v2**：`refactor/v2-architecture`（`7bfe86e586ef85e7a0e94e98425c20ffe57386dc`，已锁 `core/v1.3.1`，含 ADR-019 v2.2 SSH/OpenSSH 兼容性全量补齐与多平台 CI 修复）
+> - **最新 v2**：`refactor/v2-architecture`（`71c4e51d4ceda458b29da8ba319674805bbffea4`，已锁 `core/v1.3.2`，含 ADR-019 v2.2 SSH/OpenSSH 兼容性全量补齐、多平台 CI 与原生 Mux 竞态修复）
 > - **文档性质**：只读源码级功能比对基线文档，用于追踪 v2 架构演进成果、语义变化与待决策的功能缺口/回归项；所有关键结论均附精确 `路径:符号`。
 
 ---
@@ -301,9 +301,9 @@
 
 | 优先级 / 状态 | 所属子域 | 具体差异 / 缺口 | 性质判定 |
 | :---: | :--- | :--- | :--- |
-| **已补齐 (ADR-019)** | **SSH TUN L3 (`-w`)** | 已抽离 [`core/internal/sshnet/tunframe`](../../core/internal/sshnet/tunframe) 完整实现 OpenSSH `tun@openssh.com` L3 4 字节 OpenBSD AF 帧头编解码与 `XOpsCOpenTUN` 长度前缀单包帧（L2 `ethernet` 显式返 `ErrUnsupported`） | **已闭环（`core/v1.3.0` → `v1.3.1`）** |
-| **已补齐 (ADR-019)** | **SSH / OpenSSH 常用与进阶能力** | 已全量补齐 57/57 选项（含 5 项 `Canonicalize*` 与 4 态 `ForwardAgent`）、`Match canonical`/`!canonical`、`-W`/`-A`/`-a`/`-g`/`-n`/`-c`/`-4`/`-6`/`-e`/`-s`/`-G`/`-v`/`-q`、`-R` 反向动态 SOCKS5（防 SSRF）、`-D` Unix 套接字、`EscapeChar` 本地转义、`LocalCommand`、`IdentitiesOnly=yes`+`<key>-cert.pub`+惰性私钥口令（守 `INV-F1`）与 `SSH_ASKPASS` 能力解耦 | **已闭环（`core/v1.3.0` → `v1.3.1`）** |
-| **已补齐 (ADR-019)** | **ControlMaster 后台化与互操作** | 已补齐 `-f`/`ForkAfterAuthentication`/`ControlMaster=auto + ControlPersist` 四平台跨进程脱离后台化、Unix 双向 `SCM_RIGHTS` `/usr/bin/ssh` 原生 `PROTOCOL.mux` v4 互操作、`-O conninfo\|channels` 与批量 `-O forward/cancel` | **已闭环（`core/v1.3.0` → `v1.3.1`）** |
+| **已补齐 (ADR-019)** | **SSH TUN L3 (`-w`)** | 已抽离 [`core/internal/sshnet/tunframe`](../../core/internal/sshnet/tunframe) 完整实现 OpenSSH `tun@openssh.com` L3 4 字节 OpenBSD AF 帧头编解码与 `XOpsCOpenTUN` 长度前缀单包帧（L2 `ethernet` 显式返 `ErrUnsupported`） | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
+| **已补齐 (ADR-019)** | **SSH / OpenSSH 常用与进阶能力** | 已全量补齐 57/57 选项（含 5 项 `Canonicalize*` 与 4 态 `ForwardAgent`）、`Match canonical`/`!canonical`、`-W`/`-A`/`-a`/`-g`/`-n`/`-c`/`-4`/`-6`/`-e`/`-s`/`-G`/`-v`/`-q`、`-R` 反向动态 SOCKS5（防 SSRF）、`-D` Unix 套接字、`EscapeChar` 本地转义、`LocalCommand`、`IdentitiesOnly=yes`+`<key>-cert.pub`+惰性私钥口令（守 `INV-F1`）与 `SSH_ASKPASS` 能力解耦 | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
+| **已补齐 (ADR-019)** | **ControlMaster 后台化与互操作** | 已补齐 `-f`/`ForkAfterAuthentication`/`ControlMaster=auto + ControlPersist` 四平台跨进程脱离后台化、Unix 双向 `SCM_RIGHTS` `/usr/bin/ssh` 原生 `PROTOCOL.mux` v4 互操作、`-O conninfo\|channels` 与批量 `-O forward/cancel` | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
 | **P1** | **Offline Vault 维护能力** | 缺失 `rewrap`（修改离线库主口令或 `passphrase`↔`key_file` 切换）、`reencrypt`（DEK 轮换）与 `restore`/`clone`/`inspect` | **离线库全生命周期运维缺口** |
 | **P1** | **批处理工作流** | `scp` 移除批量多目标分发与远端到远端中继；`exec` 移除 `--shell <file>`、stdin 脚本文本模式、`-I/--ifile` 与批量 `--sudo` | **批量运维体验回归**（部分需改写为 Playbook） |
 | **P2** | **交互式 SFTP Shell** | 移除 Bubble Tea 行编辑器（无命令历史、`Ctrl+R`、Tab 补全）、移除 glob 通配符与 `cp`/`!`/`shell`/`exec` | **交互体验显著收缩** |
