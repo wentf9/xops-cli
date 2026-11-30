@@ -396,3 +396,105 @@ func runValidClientAfterUnauthRejections(ctx context.Context, ln *unauthInjectin
 	}
 	return nil
 }
+
+// TestMux_TerminateCleanEOFAndFailClosed 验证 Control(-O exit) 对原生 OpenSSH ControlMaster 语义：
+//  1. 完成前置 AliveCheck 后发送 MUX_C_TERMINATE，对端在零字节帧边界优雅关闭（io.EOF）视为终止成功；
+//  2. 对端发送半帧截断（io.ErrUnexpectedEOF）或显式 MUX_S_PERMISSION_DENIED 时仍严格失败关闭。
+func TestMux_TerminateCleanEOFAndFailClosed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		wantErr error
+	}{
+		{name: "clean_eof_after_terminate_ok", mode: "eof"},
+		{name: "truncated_reply_fails_closed", mode: "trunc", wantErr: io.ErrUnexpectedEOF},
+		{name: "truncated_4byte_header_fails_closed", mode: "trunc4", wantErr: io.ErrUnexpectedEOF},
+		{name: "permission_denied_fails_closed", mode: "deny", wantErr: ports.ErrPermissionDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runTerminateCase(t, ctx, tc.mode, tc.wantErr)
+		})
+	}
+}
+
+func runTerminateCase(t *testing.T, ctx context.Context, mode string, wantErr error) {
+	t.Helper()
+	sockSrc := mustLocalSource(t, filepath.Join(shortMuxTempDir(t), "term-"+mode+".sock"))
+	m := mux.NewMuxSocket(mux.Config{})
+	req, err := ports.NewMuxControlRequest(ports.MuxActionExit, sockSrc, algebraic.None[ports.ForwardSpec]())
+	if err != nil {
+		t.Fatalf("NewMuxControlRequest: %v", err)
+	}
+	ready := make(chan struct{})
+	var ctrlErr error
+	if err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			return m.WithListener(c, sockSrc, func(ln net.Listener) error {
+				close(ready)
+				return serveOneTerminatePeer(ln, mode)
+			})
+		}); gErr != nil {
+			return gErr
+		}
+		return n.Go(func(c context.Context) error {
+			if wErr := waitSignalOrCancel(c, ready); wErr != nil {
+				return wErr
+			}
+			_, ctrlErr = m.Control(c, req)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("RunWait: %v", err)
+	}
+	if wantErr == nil {
+		if ctrlErr != nil {
+			t.Fatalf("CTerminate 零字节 EOF 应成功，实际=%v", ctrlErr)
+		}
+		return
+	}
+	if !errors.Is(ctrlErr, wantErr) {
+		t.Fatalf("mode=%s 期望错误 %v，实际=%v", mode, wantErr, ctrlErr)
+	}
+}
+
+func serveOneTerminatePeer(ln net.Listener, mode string) error {
+	conn, err := ln.Accept()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := muxstream.ReadHello(conn); err != nil {
+		return err
+	}
+	if err := muxstream.WriteHello(conn, false); err != nil {
+		return err
+	}
+	msgType, body, err := muxstream.ReadPacket(conn)
+	if err != nil || msgType != muxstream.CAliveCheck {
+		return errors.New("期望收到 CAliveCheck")
+	}
+	rd := muxstream.NewReader(body)
+	aliveID, _ := rd.ReadUint32()
+	if err := muxstream.WritePacket(conn, muxstream.SAlive, muxstream.AppendU32(muxstream.AppendU32(nil, aliveID), 4242)); err != nil {
+		return err
+	}
+	msgType, body, err = muxstream.ReadPacket(conn)
+	if err != nil || msgType != muxstream.CTerminate {
+		return errors.New("期望收到 CTerminate")
+	}
+	rd = muxstream.NewReader(body)
+	termID, _ := rd.ReadUint32()
+	switch mode { // mode=="eof" 直接返回关闭连接以模拟零字节帧边界 EOF
+	case "trunc":
+		_, _ = conn.Write([]byte{0x00, 0x00})
+	case "trunc4":
+		_, _ = conn.Write([]byte{0x00, 0x00, 0x00, 0x08})
+	case "deny":
+		return muxstream.WritePacket(conn, muxstream.SPermissionDenied, muxstream.AppendStr(muxstream.AppendU32(nil, termID), "refused"))
+	}
+	return nil
+}

@@ -2,7 +2,9 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 
@@ -246,7 +248,7 @@ func (m *MuxSocket) execControlAction(ctx context.Context, conn *net.UnixConn, r
 func sendControlCommand(ctx context.Context, conn *net.UnixConn, reqID uint32, req ports.MuxControlRequest, caps muxstream.XOpsCaps) (string, error) {
 	switch req.Action() {
 	case ports.MuxActionExit:
-		return "exit", roundTripControlOK(conn, muxstream.CTerminate, muxstream.AppendU32(nil, reqID), reqID)
+		return "exit", roundTripTerminate(conn, reqID)
 	case ports.MuxActionStop:
 		return "stop", roundTripControlOK(conn, muxstream.CStopListening, muxstream.AppendU32(nil, reqID), reqID)
 	case ports.MuxActionForward:
@@ -331,6 +333,32 @@ func parseForwardControlReply(respType uint32, respBody []byte, reqID uint32, is
 		return fmt.Sprintf("forward:%d", port), nil
 	}
 	return "", muxstream.DecodeServerError(respType, respBody)
+}
+
+// roundTripTerminate 发送 MUX_C_TERMINATE 并校验应答：
+// 原生 OpenSSH ControlMaster 在 mux_master_process_terminate 中可能立即关闭全部通道并退出，
+// 在刷出 MUX_S_OK 前即对端优雅关闭连接返回纯边界 io.EOF；因此在已完成前置 SendAliveCheck 确认主控存活后，
+// 仅对零字节帧边界 io.EOF 视为终止成功，截断半帧（io.ErrUnexpectedEOF）及显式拒绝帧仍严格失败关闭。
+func roundTripTerminate(conn *net.UnixConn, reqID uint32) error {
+	if err := muxstream.WritePacket(conn, muxstream.CTerminate, muxstream.AppendU32(nil, reqID)); err != nil {
+		return err
+	}
+	respType, respBody, err := muxstream.ReadPacket(conn)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if respType != muxstream.SOK {
+		return muxstream.DecodeServerError(respType, respBody)
+	}
+	rd := muxstream.NewReader(respBody)
+	gotID, err := rd.ReadUint32()
+	if err != nil || gotID != reqID {
+		return ports.ErrCorruptData
+	}
+	return nil
 }
 
 func roundTripControlOK(conn *net.UnixConn, msgType uint32, body []byte, reqID uint32) error {

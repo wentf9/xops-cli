@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,8 +246,13 @@ func verifyPrivateFileWideAndSymlink(t *testing.T, root ports.RootHandle, pfr po
 		_, wErr := w.Write([]byte(TestSecretTokenB))
 		return wErr
 	}), "CreateExclusive(wide.key)")
-	if st, sErr := root.Stat(wideRel); sErr == nil && st.Perm()&0o077 != 0 {
-		RequireErrIs(t, pfr.ReadVerifiedPrivateFile(wideRel, lim, func(*secret.SecretBox) error { return nil }), ports.ErrPermissionDenied, "宽权限私密文件须返回 ErrPermissionDenied")
+	// Windows 无 POSIX 权限位，os.Stat 恒合成 0o666，且在 0o700 Owner-Only 受保护 DACL 父目录 priv-tck 下
+	// 以 0o644 创建的文件实际继承父目录 Owner-Only NTFS DACL（真实宽 DACL 校验由 osfs Windows 专测覆盖）；
+	// 因此仅在非 Windows 平台以 st.Perm()&0o077 != 0 判定宽权限。
+	if runtime.GOOS != "windows" {
+		if st, sErr := root.Stat(wideRel); sErr == nil && st.Perm()&0o077 != 0 {
+			RequireErrIs(t, pfr.ReadVerifiedPrivateFile(wideRel, lim, func(*secret.SecretBox) error { return nil }), ports.ErrPermissionDenied, "宽权限私密文件须返回 ErrPermissionDenied")
+		}
 	}
 	RequireNoErr(t, root.Remove(wideRel), "Remove(wide.key)")
 	if checkSymlink {

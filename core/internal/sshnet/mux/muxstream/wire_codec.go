@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -162,6 +163,8 @@ func WritePacket(w io.Writer, msgType uint32, body []byte) error {
 }
 
 // ReadPacket 完整读取并校验单条 PROTOCOL.mux 帧，返回报文类型与负载。
+// 仅在帧边界（未读到任何长度前缀字节）返回 io.EOF；若已读入 4 字节长度前缀但帧体遭遇 0 字节
+// 对端关闭，将底层 io.EOF 转换为 io.ErrUnexpectedEOF，避免被上层（如 roundTripTerminate）误判为完整帧边界 EOF。
 func ReadPacket(r io.Reader) (uint32, []byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -173,6 +176,9 @@ func ReadPacket(r io.Reader) (uint32, []byte, error) {
 	}
 	buf := make([]byte, pktLen)
 	if _, err := io.ReadFull(r, buf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
 		return 0, nil, err
 	}
 	return binary.BigEndian.Uint32(buf[:4]), buf[4:], nil

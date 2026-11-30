@@ -133,3 +133,25 @@ func dialAndVerifyMuxEcho(ctx context.Context, dialAddr string) error {
 	}
 	return nil
 }
+
+// TestReadPacket_TruncatedHeaderAndBodyMapsToUnexpectedEOF 验证 ReadPacket 的帧边界与截断语义：
+// 仅 0 字节流边界返回 io.EOF；2 字节半头、4 字节完整长度前缀 + 0 字节帧体及部分帧体均必须返回 io.ErrUnexpectedEOF。
+func TestReadPacket_TruncatedHeaderAndBodyMapsToUnexpectedEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		wantErr error
+	}{
+		{name: "clean_zero_byte_eof", raw: nil, wantErr: io.EOF},
+		{name: "truncated_2byte_header", raw: []byte{0x00, 0x00}, wantErr: io.ErrUnexpectedEOF},
+		{name: "truncated_4byte_header_zero_body", raw: []byte{0x00, 0x00, 0x00, 0x08}, wantErr: io.ErrUnexpectedEOF},
+		{name: "truncated_partial_body", raw: []byte{0x00, 0x00, 0x00, 0x08, 0x80, 0x00}, wantErr: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := muxstream.ReadPacket(bytes.NewReader(tc.raw))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadPacket(%x) err = %v, want %v", tc.raw, err, tc.wantErr)
+			}
+		})
+	}
+}
