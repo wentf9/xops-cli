@@ -189,7 +189,7 @@ To guarantee stable parsing for scripts, CI pipelines, and AI agents, the follow
 ## Next Steps
 
 - [Migrating from v1 to v2](./migration) — Upgrade legacy `xops_config.yaml`, offline vaults, OS keychains, and playbooks with standalone `xops-migrate`.
-- [Hosts, Inventory, and Imports](./hosts) — Learn the Host/Identity/Node graph model, Tarjan jump-DAG validation, and 4-layer 52-option OpenSSH precedence.
+- [Hosts, Inventory, and Imports](./hosts) — Learn the Host/Identity/Node graph model, Tarjan jump-DAG validation, and 4-layer 57-option OpenSSH precedence.
 - [SSH, Tunnels, and Multiplexing](./ssh) — Configure ProxyJump, port/SOCKS5/TUN tunnels, and ControlMaster daemons.
 - [Playbooks v2, Guardrails, and Audit](./automation) — Run declarative Playbook v2 deployments with audit logging.
 - [MCP Server and HTTP Streaming](./mcp-http) or [Agent Skill Overview](./agent-skill) — Integrate XOps with AI assistants.

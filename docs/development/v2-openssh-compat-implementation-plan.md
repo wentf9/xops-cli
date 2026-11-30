@@ -2,7 +2,7 @@
 
 > **关联设计规范**：[XOps v2 SSH 与 OpenSSH 兼容性全量补齐设计规范（ADR-019）](./v2-openssh-compat-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [v1 vs v2 功能差异分析](./v2-feature-diff.md) · [本地多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **计划状态**：**计划定稿 v2.2（已吸收两路独立对抗评审修订、Phase S0 架构熔断双路校准裁决与 Phase S3 架构熔断双路校准裁决，正式推进 Phase S3–S5 收口实施，并在 `S5-T1` 四平台真实环境实测收敛后锁定 `core/v1.3.0` 与正式登记 ADR-019）**
+> **计划状态**：**已实施完成（v2.2 — Phase S0–S5 全量闭环，已锁定 `core/v1.3.0` @ `e97817fe` 并正式登记 ADR-019 至 [Architecture RFC](./v2-architecture-rfc.md)）**
 
 > [!IMPORTANT]
 > **执行铁律、渐进兼容与锁版时机**

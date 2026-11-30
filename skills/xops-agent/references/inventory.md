@@ -9,7 +9,8 @@ xops hosts list --json
 xops hosts list --tag web --json
 xops hosts list --kind hosts --json        # nodes (default) | hosts | identities | all
 xops hosts get web-01 --json               # --kind node (default) | host | identity
-xops hosts resolve web-01 --json           # resolves 4-layer OpenSSH policy + hop count + PlanDigest
+xops hosts resolve web-01 --json               # resolves 4-layer 57-option OpenSSH policy + hop count + PlanDigest
+xops hosts resolve --resolve-dns web-short --json # enables two-pass DNS CanonicalizeHostname resolution
 xops hosts validate-dag --json             # Tarjan jump-DAG cycle check
 xops hosts check-secret-refs --store offline --json
 xops doctor --json                         # combined read-only inventory + vault health check
@@ -74,10 +75,10 @@ cat ./hosts.csv | xops config import --format csv --stdin --json
 - **OpenSSH**: Pure in-memory parse; does not open remote connections or follow `Include` files on disk (emits structured `ImportWarning`s); produces `openssh_derived` nodes.
 - **CSV**: Allowed headers: `name`/`alias`/`id`/`node`/`node_id`, `host`/`address`/`hostname`, `port`, `user`/`username`, `key_path`/`key_paths`/`identity_file`, `cert_path`/`cert_paths`/`certificate_file`, `proxy_jump`/`jump`, `aliases`, `tags`, `description`/`desc` (`;` separates multi-value cells). **Any plaintext secret column** (`password`, `passwd`, `pass`, `passphrase`, `secret`, `token`, `private_key`, `key_content`, `totp_secret`, `sudo_password`, `privilege_password`) fails closed immediately.
 
-## Four-Layer OpenSSH Option Precedence (52 Options)
+## Four-Layer OpenSSH Option Precedence (57 Options)
 
-`Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults, folding all **52 supported OpenSSH options**.
-- `managed` and `ad_hoc` nodes inherit only transport & mux options from Tier-4 (INV-D2); `openssh_virtual` and `openssh_derived` nodes inherit full Tier-4 options. Pass `-F none` to disable Tier-4.
+`Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults, folding all **57 supported OpenSSH options** (including the 5 `Canonicalize*` directives and 4-state `ForwardAgent`).
+- **3-state `INV-D2` filtering**: `openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc` (`AllowFullAdHocTier4=true`) inherit full Tier-4 options (with two-pass DNS `CanonicalizeHostname` when DNS resolution is enabled, such as `xops ssh` or `xops hosts resolve --resolve-dns`). `managed` nodes and MCP `ad_hoc` (`AllowFullAdHocTier4=false`, `AllowDNSResolve=false`, blocking bare-host upgrade to `openssh_virtual`) inherit only transport & mux options from Tier-4. Pass `-F none` to disable Tier-4.
 
 ## Vault Lifecycle & Zero-Plaintext Rules (`xops creds` / `xops vault`)
 
@@ -126,7 +127,7 @@ xops-migrate apply --non-interactive --yes --json
 xops doctor --check-vault --json
 ```
 
-- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`).
+- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`). With ADR-019 (57/57 OpenSSH options), all 5 `canonicalize_*` options and custom-path `ForwardAgent` migrate losslessly, leaving **6 residual incompatibility classes** handled via TTY wizard or explicit flags.
 
 ## MCP Equivalent (`nodes` tool)
 

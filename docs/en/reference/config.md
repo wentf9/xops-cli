@@ -96,7 +96,7 @@ mcp:
     # token_file: ~/.xops/mcp.token
     # token_env: XOPS_MCP_TOKEN
 
-# Tier-3 XOps Global OpenSSH option layer (full 52 supported OpenSSH options)
+# Tier-3 XOps Global OpenSSH option layer (full 57 supported OpenSSH options)
 options:
   address_family: any             # any | inet | inet6
   connect_timeout: 15s
@@ -106,6 +106,9 @@ options:
   strict_host_key_checking: ask   # yes | ask | accept-new | no
   hash_known_hosts: false
   verify_host_key_dns: no         # no | yes | ask
+  canonicalize_hostname: no       # no | yes | always
+  canonicalize_max_dots: 1        # 0..64
+  canonicalize_fallback_local: true
   pubkey_authentication: true
   password_authentication: true
   kbd_interactive_authentication: true
@@ -114,7 +117,7 @@ options:
     - publickey
     - keyboard-interactive
     - password
-  forward_agent: false
+  forward_agent: false            # bool (false|true) or string ("no"|"yes"|"$SSH_AUTH_SOCK"|"/path/to/agent.sock")
   gateway_ports: no               # no | yes | clientspecified
   exit_on_forward_failure: false
   clear_all_forwardings: false
@@ -280,20 +283,20 @@ inventory:
 
 - `mcp.auth` enforces strict **1-of-3 mutual exclusion** across `token_ref`, `token_file`, and `token_env` (plaintext `token` is rejected); effective precedence is **`CLI flags > config.yaml mcp > defaults`**.
 
-### `options` (OpenSSH `OptionLayerDTO` — Tier-3 global and Tier-2 per-node, 52 options)
+### `options` (OpenSSH `OptionLayerDTO` — Tier-3 global and Tier-2 per-node, 57 options)
 
 - **Endpoint & transport (8)**: `hostname`, `port`, `user`, `address_family` (`any|inet|inet6`), `connect_timeout`, `server_alive_interval`, `server_alive_count_max`, `tcp_keep_alive`
 - **Proxy & mux (5)**: `proxy` (`kind: unset|disabled|jump|command` for `ProxyJump`/`ProxyCommand`), `control` (`master`, `path`, `literal_path`, `persist` for `ControlMaster`/`ControlPath`/`ControlPersist`)
 - **Algorithms (4)**: `ciphers`, `macs`, `kex_algorithms`, `host_key_algorithms` (`{ op: exact|append|remove|prepend|unset, tokens: [...] }`)
-- **Auth & host trust (15)**: `identity_files`, `certificate_files` (`{ state: set|disabled|unset, items: [...], terminated?: bool }`), `identity_agent`, `pubkey_authentication`, `password_authentication`, `kbd_interactive_authentication`, `identities_only`, `preferred_authentications`, `batch_mode`, `strict_host_key_checking`, `user_known_hosts_files`, `global_known_hosts_files` (`{ state, items }`), `hash_known_hosts`, `verify_host_key_dns` (`no|yes|ask`), `forward_agent`
+- **Hostname canonicalization (5)**: `canonicalize_hostname` (`no|yes|always`), `canonical_domains` (`{ state: set|disabled|unset, items: [...] }`), `canonicalize_max_dots` (`0..64`), `canonicalize_fallback_local` (`bool`), `canonicalize_permitted_cnames` (`{ state: set|disabled|unset, items: [...] }`)
+- **Auth & host trust (15)**: `identity_files`, `certificate_files` (`{ state: set|disabled|unset, items: [...], terminated?: bool }`), `identity_agent`, `pubkey_authentication`, `password_authentication`, `kbd_interactive_authentication`, `identities_only`, `preferred_authentications`, `batch_mode`, `strict_host_key_checking`, `user_known_hosts_files`, `global_known_hosts_files` (`{ state, items }`), `hash_known_hosts`, `verify_host_key_dns` (`no|yes|ask`), `forward_agent` (`bool | string`: `false`/`true` or custom agent socket path)
 - **Forwards & tunnels (10)**: `local_forwards`, `remote_forwards`, `dynamic_forwards`, `gateway_ports` (`no|yes|clientspecified`), `exit_on_forward_failure`, `clear_all_forwardings`, `stream_local_bind_unlink`, `stream_local_bind_mask` (octal e.g. `"0177"`), `tunnel` (`no|point-to-point|ethernet|yes`), `tunnel_device` (e.g. `"any:any"`)
 - **Session & terminal (10)**: `request_tty` (`no|yes|force|auto`), `send_env` (`{ clear: [...], added: [...] }`), `set_env` (`[{ name, value }]`), `remote_command`, `escape_char`, `session_type` (`default|none|subsystem`), `stdin_null`, `fork_after_authentication`, `permit_local_command`, `local_command`
 
 > **Honest Platform & Runtime Boundaries**:
-> - The 5 `canonicalize_*` OpenSSH options are not supported.
-> - `local_forwards`, `remote_forwards`, `dynamic_forwards`, `tunnel`, and `remote_command` activate only in explicit CLI `ssh`/`tunnel`/`muxdaemon` entrypoints with the required `gate` capability token—never implicitly in MCP, `ProbeShell`, SFTP, or Playbooks.
-> - `escape_char` is folded across all 4 layers and projected read-only (`SSHPolicyPlan.EscapeChar()`), while `TerminalPort.Relay` currently forwards raw terminal bytes transparently without intercepting local `~` escape sequences.
-> - `fork_after_authentication: true` fails closed at `xops ssh` startup before dialing or binding forwards (Go's multi-threaded runtime forbids `fork()`); use explicit `xops ssh -f` / `xops mux start --daemon` instead.
+> - `local_forwards`, `remote_forwards`, `dynamic_forwards`, `tunnel`, `remote_command`, `local_command`, and `fork_after_authentication` activate only in explicit CLI `ssh`/`tunnel`/`muxdaemon` entrypoints with the required `gate` capability token—never implicitly in MCP, `ProbeShell`, SFTP, or Playbooks.
+> - `canonicalize_*` two-pass DNS canonicalization runs only for `openssh_virtual`, `openssh_derived`, and CLI `ad_hoc` targets when DNS resolution is enabled, freezing results into `SealedConnectionPlan`; `managed` nodes and MCP never issue outbound DNS canonicalization.
+> - `tunnel: ethernet` (L2 TAP) explicitly fails closed with `ErrUnsupported`; L3 `point-to-point` supports OpenSSH 4-byte AF framing on Linux and macOS.
 > - On Windows, non-owner `stream_local_bind_mask` values (granting group/other bits) fail closed with `ErrUnsupported` (default `"0177"` enforces Owner-Only DACL + SID verification).
 
 ### `inventory` (Graph Entity Highlights)

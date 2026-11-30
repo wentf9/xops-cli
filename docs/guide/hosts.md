@@ -38,8 +38,9 @@ xops hosts get web-01
 xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 
-# 解析目标生效连接计划（展示来源、最终端点、跳数与 PlanDigest）
+# 解析目标生效连接计划（展示来源、最终端点、跳数与 PlanDigest；传 --resolve-dns 启用两轮 DNS CanonicalizeHostname 规范化）
 xops hosts resolve web-01
+xops hosts resolve --resolve-dns web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
 # 使用 Tarjan 强连通算法校验跳板机 DAG（检出环路与最大跳板深度）
@@ -125,18 +126,18 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 
 ## 5. 四层 OpenSSH 选项优先级模型
 
-当执行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 或 `hosts resolve` 时，XOps v2 使用纯函数求解器按严格固定优先级折叠全部 **52 项** OpenSSH 选项（FirstWins 幺半群；完整键名与语义见 [配置 Schema v2 参考](../reference/config)）：
+当执行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 或 `hosts resolve` 时，XOps v2 使用纯函数求解器按严格固定优先级折叠全部 **57 项** OpenSSH 选项（FirstWins 幺半群，含 5 项 `Canonicalize*` 与 4 态 `ForwardAgent`；完整键名与语义见 [配置 Schema v2 参考](../reference/config)）：
 
 ```text
-Tier-1: CLI 命令行参数（-p / -l / -i / -J / -o / -M / -S）
+Tier-1: CLI 命令行参数（-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / -n / -c / -4 / -6 / -e / -s / -W）
    > Tier-2: 托管节点自身 options（inventory.nodes.<id>.options）
       > Tier-3: XOps 全局选项（config.yaml 顶层 options）
          > Tier-4: OpenSSH 配置文件（~/.ssh/config 或 -F 指定文件）
             > 内置安全默认层（ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no）
 ```
 
-### 安全隔离裁剪规则（INV-D2）
+### 三态安全隔离裁剪规则（INV-D2）
 
-- 对于 `openssh_virtual` 与 `openssh_derived` 节点，完整应用 Tier-4（`~/.ssh/config`）的全部有效选项。
-- 对于 `managed`（XOps 原生托管）与 `ad_hoc`（临时命令行地址）节点，系统仅从 Tier-4 继承**多路复用与传输层选项**（如 `ControlMaster`/`ControlPath`/`ControlPersist`、超时/保活/算法），防止 `~/.ssh/config` 中宽泛的 `Host *` 规则静默篡改托管节点的认证身份或路由。
+- **`openssh_virtual` / `openssh_derived` 与显式 CLI `ad_hoc`**：完整继承 Tier-4（`~/.ssh/config`）的全部有效选项；启用两轮 DNS 解析时（`ssh` / `hosts resolve --resolve-dns`）支持 `CanonicalizeHostname` 与 `Match canonical`/`!canonical`，并将规范化终点冻结进不可变 `SealedConnectionPlan` 防审批漂移。
+- **`managed`（XOps 原生托管）与 MCP `ad_hoc`**：按 `INV-D2` 严格仅从 Tier-4 继承**多路复用与传输层选项**（`OptionClassMux ∪ OptionClassTransport`，如 `ControlMaster`/`ControlPath`/`ControlPersist`、超时/保活/算法），不触发 DNS 规范化（`AllowDNSResolve=false`），并在 MCP 下物理阻断裸主机隐式升级为 `openssh_virtual`，防止 `~/.ssh/config` 中宽泛的 `Host *` 规则篡改托管节点或 AI Agent 会话的认证、转发与路由。
 - 若需彻底禁用 Tier-4 读取，可在全局或任意命令传入 `-F none`（或 `--ssh-config none`）。

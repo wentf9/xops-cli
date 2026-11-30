@@ -43,14 +43,15 @@
 ```text
 xops ssh [flags] [user@]host [command [args...]]
   -p <port>  -l <user>  -i <key> (可重复)  -J <jumps>  -o <K=V> (可重复)
+  -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (可重复)  --tun-mode point_to_point|ethernet
-  -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy
-  -N  -f  -t (-tt)  -T  -F <cfg>  --policy <p>  --json
+  -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
+  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>  --policy <p>  --json
 
 xops tunnel [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
 xops tunnel local|remote|dynamic|tun [ssh-flags] <target> <spec>
 
-xops mux start|check|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
+xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
 ```
 
 ### `exec`
@@ -58,6 +59,7 @@ xops mux start|check|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S <sock
 ```text
 xops exec [flags] <target> [--] <command [args...]>
 xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
+  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -o <K=V>  -F <cfg>
   批量控制: --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
   执行计划: --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
             --dialect posix|fish|csh|powershell|cmd|raw
@@ -87,7 +89,7 @@ xops sftp ls|stat|read|cat|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|r
 ```text
 xops hosts list [--kind nodes|hosts|identities|all] [--tag <tag>]
 xops hosts get [--kind node|host|identity] <id>
-xops hosts resolve [ssh-flags] <target>
+xops hosts resolve [ssh-flags] [--resolve-dns] <target>
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
 xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]

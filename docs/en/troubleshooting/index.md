@@ -64,8 +64,8 @@ This guide covers the most common operational errors in XOps v2 across configura
 ## 8. ControlMaster Socket Issues or Daemon Exit
 
 - Probe an existing control socket with `xops mux check -S <socket> <target>`; starting a new master via `xops mux start` automatically probes and cleans stale sockets left by crashed masters.
-- If `xops ssh -f` or `xops mux daemon` exits immediately, verify that neither `ControlMaster=ask/autoask` nor interactive password prompts are required—daemon mode has no interactive stdin and fails closed rather than hanging.
-- If `xops ssh` fails before dial with `unsupported`, verify you have not enabled `ForkAfterAuthentication=yes` (forbidden in Go's multi-threaded runtime) or set a non-owner permission bit in `StreamLocalBindMask` on Windows (Windows supports only default `"0177"` Owner-Only DACL).
+- If foreground `xops mux daemon` exits immediately, verify that neither `ControlMaster=ask/autoask` nor interactive prompts are required—headless foreground daemon mode fails closed rather than hanging. When you need interactive authentication/Vault unlock before detaching into the background, use `xops ssh -f` (which automatically uses interactive detach when an offline Vault is locked).
+- If `xops ssh` fails before dial with `unsupported`, verify you have not set a non-owner permission bit in `StreamLocalBindMask` on Windows (Windows supports only default `"0177"` Owner-Only DACL) or requested L2 TUN `ethernet` mode (only L3 `point_to_point` is supported).
 
 ## 9. MCP HTTP Non-Loopback Failure, Bearer Token Conflict, or Sandbox Exclusion
 

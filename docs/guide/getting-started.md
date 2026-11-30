@@ -189,7 +189,7 @@ xops exec --lang zh web-01 -- echo --lang=fr
 ## 下一步
 
 - [从旧版升级至 v2](./migration) — 使用独立 `xops-migrate` 二进制迁移旧版 `xops_config.yaml`、离线库、系统钥匙串与 Playbook。
-- [主机资产与配置导入](./hosts) — 深入了解 Host/Identity/Node 三实体图、Tarjan 跳板 DAG 校验与四层 52 项 OpenSSH 优先级。
+- [主机资产与配置导入](./hosts) — 深入了解 Host/Identity/Node 三实体图、Tarjan 跳板 DAG 校验与四层 57 项 OpenSSH 优先级。
 - [SSH、隧道与多路复用](./ssh) — 使用跳板机、端口转发、SOCKS5、TUN 与 ControlMaster 守护进程。
 - [Playbook v2、护栏与审计](./automation) — 编排声明式多节点部署与安全审批审计。
 - [MCP 服务与 HTTP 流式传输](./mcp-http) 或 [Agent Skill 概览](./agent-skill) — 将 XOps 接入 AI 助手。

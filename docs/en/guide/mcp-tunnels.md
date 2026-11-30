@@ -65,7 +65,7 @@ In XOps v2, `tunnel` is one of the 7 first-class discriminated MCP tools and wor
   "target": "web-01",
   "direction": "local",
   "bind_kind": "unix",
-  "bind_addr": "/tmp/xops-local.sock",
+  "bind_addr": "<path inside TransferRoot or ArtifactRoot>/xops-local.sock",
   "target_kind": "unix",
   "target_addr": "/var/run/docker.sock"
 }
@@ -120,5 +120,12 @@ For subsequent `probe_mux` or `control_mux` calls, **an explicit `socket_path` i
 - **Deterministic Cleanup & Circuit-Break Revocation**:
   - When the MCP server shuts down (`Close`), all ephemeral managed handles (PTY, Forward, Mux, GUI) are cleanly closed so no orphan listeners remain.
   - If the Engine enters `Halted` under `strict_agent`, all active handles are revoked immediately.
-- **Network Scope**: "Local" refers to the machine or container running `xops mcp serve`. Prefer `127.0.0.1` binds unless broader exposure is explicitly authorized and approved.
+- **MCP Tunnel & Mux Hardening (ADR-019)**:
+  - **Local Unix Socket Confinement (`-L` / `-D`)**: Local Unix `bind_addr` paths are strictly confined to configured `TransferRoot` or `ArtifactRoot` directories, enforce `StreamLocalBindUnlink=no`, and combine `ScopedRootFS` pre-checks with kernel-level anti-symlink confinement (`osfs.ConfineRoot`).
+  - **Non-Loopback Local TCP Binds Denied**: Local TCP `bind_addr` must bind an explicit loopback address (such as `127.0.0.1:<port>` or `[::1]:<port>`); empty host, `*`, `0.0.0.0`, `::`, and non-loopback addresses are rejected.
+  - **Reverse Dynamic SOCKS5 (`-R`) Denied**: Explicit-target remote forwards (`-R`) are allowed, while reverse dynamic SOCKS5 (targetless `-R`) is physically rejected.
+  - **No Local Unix via `control_mux`**: Adding forwards via `control_mux` (`mux_action=forward`) denies local Unix sockets; agents must use sandbox-enforced `start_forward` for local Unix binds.
+  - **Agent Forwarding & Inbound Native Mux Disabled**: Dedicated `MCPSession` enforces `DisallowForwardAgent=true` (inherited config values are trimmed to disabled; explicit requests are rejected) and `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions).
+  - **L2 TUN Unsupported**: `direction=tun` supports L3 `point_to_point` (with OpenSSH 4-byte AF framing); L2 `ethernet` returns `unsupported`.
+  - **Tier-4 & DNS Isolation**: MCP enforces `AllowFullAdHocTier4=false` and `AllowDNSResolve=false` (zero outbound DNS canonicalization and no implicit upgrading of bare hosts to `openssh_virtual`).
 - **Auth Prerequisite**: Like all MCP tools, `tunnel` operates with `OperatorReadFS == nil`; preload private keys into **`ssh-agent`** (see [MCP Server Security Boundary](./mcp-http)).

@@ -65,7 +65,7 @@
   "target": "web-01",
   "direction": "local",
   "bind_kind": "unix",
-  "bind_addr": "/tmp/xops-local.sock",
+  "bind_addr": "<TransferRoot 或 ArtifactRoot 内的路径>/xops-local.sock",
   "target_kind": "unix",
   "target_addr": "/var/run/docker.sock"
 }
@@ -120,5 +120,12 @@
 - **自动停机与熔断吊销**：
   - MCP 服务端正常关闭（`Close`）时会自动清理全部非持久化受管句柄（PTY、Forward、Mux、GUI），不会遗留孤儿监听端口。
   - 若在 `strict_agent` 下发生审计写失败进入 `Halted` 熔断态，引擎会立即吊销全部活跃受管句柄并拒绝后续调用。
-- **网络位置认知**：`bind_addr` 中的“本地”指运行 `xops mcp serve` 进程的宿主机或容器环境。建议默认绑定 `127.0.0.1`，开放非回环地址或高风险转发会触发护栏审批。
+- **MCP 隧道与复用强制隔离加固（ADR-019）**：
+  - **本地 Unix 套接字沙箱（`-L` / `-D`）**：本地 Unix `bind_addr` 严格限制在已配置的 `TransferRoot` 或 `ArtifactRoot` 目录内，强制关闭 `StreamLocalBindUnlink`（`StreamLocalBindUnlink=no`），并结合 `ScopedRootFS` 预检与内核级防软链逃逸约束（`osfs.ConfineRoot`）阻断任意目录穿刺与悬空软链覆盖。
+  - **禁止非回环本地 TCP 监听**：本地 TCP `bind_addr` 仅允许显式回环地址（如 `127.0.0.1:<port>`、`[::1]:<port>`），空主机、`*`、`0.0.0.0`、`::` 或非回环网卡地址均直接拒绝。
+  - **禁止 `-R` 反向动态 SOCKS5**：允许指定目标地址的 `-R` 远端转发，但物理拒绝反向动态 SOCKS5（省略目标地址的 `-R`）。
+  - **禁止 `control_mux` 本地 Unix 转发**：通过 `control_mux`（`mux_action=forward`）动态追加转发时拒绝本地 Unix 路径，Agent 侧本地 Unix 转发统一走受沙箱约束的 `start_forward`。
+  - **禁用 Agent 转发与入站原生 Mux**：独立 `MCPSession` 强制 `DisallowForwardAgent=true`（配置继承裁剪为禁用，显式请求直接拒绝）与 `DisallowNativeMux=true`（拒绝外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）。
+  - **L2 TUN 明确不支持**：`direction=tun` 仅支持 L3 `point_to_point`（含 OpenSSH 4 字节 AF 帧头），L2 `ethernet` 返回 `unsupported`。
+  - **Tier-4 与 DNS 隔离**：MCP 下恒置 `AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`（0 外发 DNS 规范化，阻断裸主机隐式升级为 `openssh_virtual`）。
 - **认证前置提醒**：与所有 MCP 工具一致，`tunnel` 在 `OperatorReadFS == nil` 沙箱下运行，使用密钥认证的节点请通过 **`ssh-agent`** 提供签名（参见 [MCP 服务安全边界](./mcp-http)）。

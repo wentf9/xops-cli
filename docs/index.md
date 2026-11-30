@@ -22,7 +22,7 @@ hero:
       link: /reference/config
 features:
   - title: OpenSSH 兼容与多路复用
-    details: 支持四层 52 项 OpenSSH 选项求解、跳板 DAG 校验、ControlMaster/ControlPersist 守护、-L/-R/-D/StreamLocal/TUN 转发与交互式终端。
+    details: 支持四层 57 项 OpenSSH 选项求解（含 Canonicalize* 两轮 DNS 与 4 态 ForwardAgent）、跳板 DAG 校验、跨进程 -f/ControlPersist 守护、Unix 双向 SCM_RIGHTS 原生 ssh 互操作与 -L/-R/-D/-W/StreamLocal/L3 TUN 转发。
   - title: 零明文加密凭据路由
     details: 内置离线 AEAD 加密库（支持 Argon2id 口令与 HKDF-SHA-256 无头 key_file 双解锁）、三平台原生钥匙串与外部 JSON v2 凭据助手，全链路零明文配置。
   - title: 批量并发与 Playbook v2

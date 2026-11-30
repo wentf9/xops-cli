@@ -28,7 +28,7 @@
 
 **XOps v2** 是基于全新零历史包袱架构重写的单二进制跨平台 SSH/SFTP 运维与 AI 自动化工具箱（Go 1.27+、`CGO_ENABLED=0`），并随附独立只读升级迁移工具 **`xops-migrate`**（ADR-018）：
 
-- **OpenSSH 原生体验与四层 52 项选项求解**：直接支持 `-p/-l/-i/-J/-L/-R/-D/-w/-o/-O/-M/-S/-F/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解全部 **52 项** OpenSSH 选项；支持 ControlMaster/ControlPersist 多路复用守护（`xops mux`）与本地/远端/SOCKS5/StreamLocal/TUN 隧道（`xops tunnel`）。
+- **OpenSSH 原生体验与四层 57 项选项求解**：完整支持 `-p/-l/-i/-J/-L/-R/-D/-W/-w/-o/-O/-M/-S/-F/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-q/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解全部 **57 项** OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 4 态 `ForwardAgent`）；支持四平台跨进程 `-f`/`ControlPersist` 后台脱离、Unix 双向 `SCM_RIGHTS` 原生 `/usr/bin/ssh` ControlMaster 互操作（`xops mux`）与本地/远端（含反向动态 SOCKS5）/SOCKS5（含 Unix）/StreamLocal/L3 TUN（4 字节 AF 帧头）隧道（`xops tunnel`）。
 - **结构化资产图、安全凭据路由与独立 v1 迁移**：Host（支持多别名 `aliases`）/ Identity（`password` 支持省略 `password_ref` 惰性交互口令）/ Node（支持持久化 `privilege` 策略与 `execution`）三实体解耦 + Tarjan 跳板 DAG 环路检测 + 乐观锁 CAS 落盘；配置采用严格 `version: 2` YAML（`~/.xops/config.yaml`，支持 `XOPS_HOME`），零明文密码字段，零明文密码 CLI 参数；内置 `offline_aead`（支持 Argon2id 主口令与 HKDF-SHA-256 无头 `key_file` 双解锁、`unlock_idle_ttl`、`read_only`、`non_interactive`）、平台原生 `os_keychain`（Windows Credential Manager / macOS Keychain / Linux Secret Service）、`external_helper`（JSON v2 stdin/stdout）与 `none` 四类凭据存储；旧版用户可通过独立 [`xops-migrate`](docs/guide/migration.md) 无损迁移旧 Schema v2 配置、离线库、三平台钥匙串与 Playbook。
 - **并发批量执行、SFTP 原子操作与 Playbook v2**：支持单机/多机并发执行、受控提权（`--sudo`/`--su`/`--doas`/`--privilege auto` 与 `su`/`doas` `prompt_pattern`）、6 级多方言启动配置（含全局 `execution:` 与 `fish`/`csh`/`tcsh`）、并行分片可续传 SCP、单步与交互式 SFTP Shell、以及支持顶层 `settings`、动作级 `privilege` 与安全步骤重试（`retries`/`retry_delay`）的声明式 Playbook v2（`shell`/`script`/`copy`/`template`/`ensure`）；全链路严格区分三态结果，面对 `OutcomeUnknown` 显式标记 `do_not_retry` 严禁自动重试。
 - **Fail-Closed 安全护栏、O(1) 审计对账与沙箱 MCP**：所有操作经能力门控签发、强制执行全策略档 `policy.guardrail.blocked_patterns`（UTF-8 Glob 黑名单）并同步写入 `audit.jsonl`（含启动期 O(1) 进程锁崩溃对账）；支持顶层 `mcp:` 持久配置，内置 **7 个强类型判别式 MCP 工具**（`stdio` 与内置 Bearer Token 三选一鉴权的 Streamable HTTP 双传输 + 10 GiB 双代 WAL 流式端点），默认启用 `strict_agent` 熔断档、强制全 Vault `read_only: true`（`key_file` 默认 `5m` TTL）、校验密钥/令牌位于沙箱外并**物理禁用 `OperatorReadFS`**。
@@ -156,9 +156,9 @@ xops creds gc offline/orphan-item
 xops exec --sudo --password-ref offline/web01-sudo web-01 -- systemctl status nginx
 xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Process | Select-Object -First 5'
 
-# 本地 (-L)、远端 (-R)、动态 SOCKS5 (-D)、StreamLocal 或 TUN (-w) 转发，及 ControlMaster 复用
+# 本地 (-L)、远端 (-R)、动态 SOCKS5 (-D)、Stdio (-W)、StreamLocal 或 L3 TUN (-w) 转发，及跨进程 ControlMaster 复用
 xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
-xops ssh -M -f -N -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01 &
+xops ssh -M -f -N -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
 xops mux check -S /tmp/xops-mux-web01.sock web-01
 
 # 并行可续传 SCP 与单步/交互式 SFTP

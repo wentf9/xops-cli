@@ -22,7 +22,7 @@ hero:
       link: /en/reference/config
 features:
   - title: OpenSSH Compatibility & Multiplexing
-    details: Deterministic 4-layer 52-option OpenSSH resolution, Tarjan jump-DAG validation, ControlMaster/ControlPersist daemon, and -L/-R/-D/StreamLocal/TUN tunnels.
+    details: Deterministic 4-layer 57-option OpenSSH resolution (with Canonicalize* DNS and 4-state ForwardAgent), Tarjan jump-DAG validation, cross-process -f/ControlPersist detach, Unix bidirectional SCM_RIGHTS native ssh interop, and -L/-R/-D/-W/StreamLocal/L3 TUN tunnels.
   - title: Zero-Plaintext Encrypted Vault
     details: Built-in offline AEAD vault (Argon2id passphrase + HKDF-SHA-256 headless key_file unlock), native Windows/macOS/Linux keychains, and external JSON v2 helpers with zero plaintext config fields.
   - title: Batch Runs & Playbook v2

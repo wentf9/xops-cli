@@ -18,7 +18,7 @@ xops exec --dialect powershell --interpreter pwsh --json win-01 -- 'Get-Service 
 xops exec --dialect cmd --interpreter cmd --json win-01 -- 'ver'
 ```
 
-Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` script actions with non-empty `args` fail closed (`ErrUnsupportedExecutionCombination`).
+Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, `-S <ctl_path>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` script actions with non-empty `args` fail closed (`ErrUnsupportedExecutionCombination`).
 
 ### Single-Target Privilege Escalation
 

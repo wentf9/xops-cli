@@ -38,8 +38,9 @@ xops hosts get web-01
 xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 
-# Resolve effective connection plan (origin, final endpoint, hop count, PlanDigest)
+# Resolve effective connection plan (origin, final endpoint, hop count, PlanDigest; pass --resolve-dns for two-pass DNS CanonicalizeHostname)
 xops hosts resolve web-01
+xops hosts resolve --resolve-dns web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
 # Run Tarjan strongly-connected-components DAG validation across all jump routes
@@ -125,18 +126,18 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 
 ## 5. 4-Layer OpenSSH Option Precedence
 
-Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, XOps v2 solves all **52 OpenSSH options** through a single pure monoid solver (FirstWins semantics; see [Config Schema v2 Reference](../reference/config) for the full option list and semantics):
+Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, XOps v2 solves all **57 OpenSSH options** through a single pure monoid solver (FirstWins semantics, including the 5 `Canonicalize*` directives and 4-state `ForwardAgent`; see [Config Schema v2 Reference](../reference/config) for the full option list and semantics):
 
 ```text
-Tier-1: CLI flags (-p / -l / -i / -J / -o / -M / -S)
+Tier-1: CLI flags (-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / -n / -c / -4 / -6 / -e / -s / -W)
    > Tier-2: Managed node options (inventory.nodes.<id>.options)
       > Tier-3: XOps global options (top-level options in config.yaml)
          > Tier-4: OpenSSH config (~/.ssh/config or -F <file>)
             > Built-in secure defaults (ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no)
 ```
 
-### Origin-Scoped Tier-4 Filtering (INV-D2)
+### Three-State Origin Tier-4 Filtering (INV-D2)
 
-- `openssh_virtual` and `openssh_derived` nodes inherit the full Tier-4 (`~/.ssh/config`) option layer.
-- `managed` and `ad_hoc` nodes inherit only **multiplexing and transport options** from Tier-4 (`ControlMaster`/`ControlPath`/`ControlPersist`, timeouts, keepalives, crypto algorithms), preventing broad `Host *` stanzas from silently overriding managed identities or jump routes.
+- **`openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc`**: Inherit the full Tier-4 (`~/.ssh/config`) option layer. When DNS resolution is enabled (`xops ssh` or `xops hosts resolve --resolve-dns`), two-pass `CanonicalizeHostname` and `Match canonical`/`!canonical` execute and freeze the canonical endpoint into `SealedConnectionPlan` to prevent approval drift.
+- **`managed` and MCP `ad_hoc`**: Under `INV-D2`, inherit only **multiplexing and transport options** from Tier-4 (`OptionClassMux ∪ OptionClassTransport`: `ControlMaster`/`ControlPath`/`ControlPersist`, timeouts, keepalives, crypto algorithms) with zero DNS canonicalization (`AllowDNSResolve=false`), and MCP physically blocks implicit upgrading of bare hosts to `openssh_virtual`—preventing broad `Host *` stanzas from altering managed nodes or AI agent auth, forwarding, or routing.
 - Pass `-F none` (or `--ssh-config none`) to disable Tier-4 OpenSSH config loading entirely.

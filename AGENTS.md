@@ -14,12 +14,12 @@
 
 ## 2. 三模块架构与单向依赖矩阵
 
-**Go 1.27+**（`CGO_ENABLED=0`）三模块 Workspace（[go.work](go.work)），全仓 3 个 `go.mod` 与 `go.work` **永久 0 `replace`**；`core/go.mod` 遵 Go Module SIV（`github.com/wentf9/xops-cli/core` 无 `/v2` 后缀，根 [go.mod](go.mod) 当前锁 `core/v1.2.1`，演进发 `core/v1.x.y` Tag）：
+**Go 1.27+**（`CGO_ENABLED=0`）三模块 Workspace（[go.work](go.work)），全仓 3 个 `go.mod` 与 `go.work` **永久 0 `replace`**；`core/go.mod` 遵 Go Module SIV（`github.com/wentf9/xops-cli/core` 无 `/v2` 后缀，根 [go.mod](go.mod) 当前锁 `core/v1.3.0`，演进发 `core/v1.x.y` Tag）：
 
 1. **`tools/xopsvet/`**（[tools/xopsvet/go.mod](tools/xopsvet/go.mod)）：独立静态分析器模块（隔离 `golang.org/x/tools`），含 **10 大正交分析器**（含第 10 分析器 `i18nguard`）。
 2. **`core/`**（[core/go.mod](core/go.mod)）：无宿主假设六边形核心。仅公开 6 包：`core/domain/...`（其中 `core/domain/i18n` 为绝对叶包，纯数据延迟本地化，无环内部叶包 `internal/{textalg,errchain,corecatalog/{common,domain,ports,runtime,usecase}}` 零仓内依赖且 `corecatalog/**` 生产仅导 `"slices"`）、`core/ports`（含 `ScopedRootFS`/`OperatorReadFS`/`FormatImporter`/`tck`）、`core/events`、`core/osfs`、`core/conc`（`Nursery`+`CtxMutex`，维持零仓内依赖不动摇）、`core/engine`；其余 100% 封锁于 `core/internal/`（`foundation/{actor,trace}`、`pool`、`gate`（含 `internal/reasonmsg`）、`usecase/*`、`mcpruntime/{protocol,tools}`、`sshnet/*`、`sim`）。
 3. **根 CLI 模块**（[go.mod](go.mod)）：
-   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog`（零仓内依赖，生产仅导 `"slices"`）与 `locales/{en,zh}/*.yaml`（11 对镜像共 1,506 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 及独立迁移层（`internal/migrate/**`、`cmd/xops-migrate`）单向引用。
+   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog`（零仓内依赖，生产仅导 `"slices"`）与 `locales/{en,zh}/*.yaml`（12 对镜像共 1,704 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 及独立迁移层（`internal/migrate/**`、`cmd/xops-migrate`）单向引用。
    - `internal/host/{store,openssh,vault,sys,audit}`：实现 `core/ports`。`vault` 隔离 `{offline,wincred,keychain,secretservice,helper}`，`sys` 隔离 `{agent,interact,sshfp,tun}`（含 `locale*.go` 跨平台语种探测）；`CGO_ENABLED=0` 仅批 `purego`（macOS）与 `godbus/dbus/v5`（Linux），句柄存结构体字段（0 `init()`、0 包级 `var`）。
    - `internal/entry/`：极薄入站驱动，零业务逻辑——6 子包 CLI（`cli`、`cli/clikit`、`cli/cmdssh`、`cli/cmdtransfer`、`cli/cmdasset`、`cli/cmdops`）+ 4 独立入口（`tui`、`sftpshell`、`mcpcmd`、`muxdaemon`）。
    - `cmd/xops`：主 CLI 唯一组合根，0 `init()`、0 全局单例；`-X 'main.buildVersion/buildCommit/buildTime'` 经六重门控 `//xops:buildvar` 转 `cli.BuildInfo`；MCP 强制 `OperatorReadFS/Interaction/Terminal == nil`；退出按 LIFO 逆序关闭：`Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay`。

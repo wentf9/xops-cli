@@ -96,7 +96,7 @@ mcp:
     # token_file: ~/.xops/mcp.token
     # token_env: XOPS_MCP_TOKEN
 
-# Tier-3 XOps 全局 OpenSSH 选项层（支持完整 52 项 OpenSSH 选项）
+# Tier-3 XOps 全局 OpenSSH 选项层（支持完整 57 项 OpenSSH 选项）
 options:
   address_family: any             # any | inet | inet6
   connect_timeout: 15s
@@ -106,6 +106,9 @@ options:
   strict_host_key_checking: ask   # yes | ask | accept-new | no
   hash_known_hosts: false
   verify_host_key_dns: no         # no | yes | ask
+  canonicalize_hostname: no       # no | yes | always
+  canonicalize_max_dots: 1        # 0..64
+  canonicalize_fallback_local: true
   pubkey_authentication: true
   password_authentication: true
   kbd_interactive_authentication: true
@@ -114,7 +117,7 @@ options:
     - publickey
     - keyboard-interactive
     - password
-  forward_agent: false
+  forward_agent: false            # bool (false|true) 或 string ("no"|"yes"|"$SSH_AUTH_SOCK"|"/path/to/agent.sock")
   gateway_ports: no               # no | yes | clientspecified
   exit_on_forward_failure: false
   clear_all_forwardings: false
@@ -280,20 +283,20 @@ inventory:
 
 - `mcp.auth` 严格要求 `token_ref`、`token_file`、`token_env` **三选一互斥**，严禁明文 `token` 字段；生效优先级为 **`CLI flags > config.yaml mcp > 默认值`**。
 
-### `options`（OpenSSH `OptionLayerDTO`，适用于顶层 Tier-3 与节点 Tier-2，共 52 项）
+### `options`（OpenSSH `OptionLayerDTO`，适用于顶层 Tier-3 与节点 Tier-2，共 57 项）
 
 - **端点与传输（8）**：`hostname`、`port`、`user`、`address_family`（`any|inet|inet6`）、`connect_timeout`、`server_alive_interval`、`server_alive_count_max`、`tcp_keep_alive`
 - **代理与复用（5）**：`proxy`（`kind: unset|disabled|jump|command`，对应 `ProxyJump`/`ProxyCommand`）、`control`（`master`、`path`、`literal_path`、`persist`，对应 `ControlMaster`/`ControlPath`/`ControlPersist`）
 - **加密算法策略（4）**：`ciphers`、`macs`、`kex_algorithms`、`host_key_algorithms`（格式 `{ op: exact|append|remove|prepend|unset, tokens: [...] }`）
-- **认证与主机信任（15）**：`identity_files`、`certificate_files`（`{ state: set|disabled|unset, items: [...], terminated?: bool }`）、`identity_agent`、`pubkey_authentication`、`password_authentication`、`kbd_interactive_authentication`、`identities_only`、`preferred_authentications`、`batch_mode`、`strict_host_key_checking`、`user_known_hosts_files`、`global_known_hosts_files`（`{ state, items }`）、`hash_known_hosts`、`verify_host_key_dns`（`no|yes|ask`）、`forward_agent`
+- **主机名规范化（5）**：`canonicalize_hostname`（`no|yes|always`）、`canonical_domains`（`{ state: set|disabled|unset, items: [...] }`）、`canonicalize_max_dots`（`0..64`）、`canonicalize_fallback_local`（`bool`）、`canonicalize_permitted_cnames`（`{ state: set|disabled|unset, items: [...] }`）
+- **认证与主机信任（15）**：`identity_files`、`certificate_files`（`{ state: set|disabled|unset, items: [...], terminated?: bool }`）、`identity_agent`、`pubkey_authentication`、`password_authentication`、`kbd_interactive_authentication`、`identities_only`、`preferred_authentications`、`batch_mode`、`strict_host_key_checking`、`user_known_hosts_files`、`global_known_hosts_files`（`{ state, items }`）、`hash_known_hosts`、`verify_host_key_dns`（`no|yes|ask`）、`forward_agent`（双兼容 `bool | string`：`false`/`true` 或自定义 agent 套接字路径）
 - **转发与隧道（10）**：`local_forwards`、`remote_forwards`、`dynamic_forwards`、`gateway_ports`（`no|yes|clientspecified`）、`exit_on_forward_failure`、`clear_all_forwardings`、`stream_local_bind_unlink`、`stream_local_bind_mask`（八进制如 `"0177"`）、`tunnel`（`no|point-to-point|ethernet|yes`）、`tunnel_device`（如 `"any:any"`）
 - **会话与终端（10）**：`request_tty`（`no|yes|force|auto`）、`send_env`（`{ clear: [...], added: [...] }`）、`set_env`（`[{ name, value }]`）、`remote_command`、`escape_char`、`session_type`（`default|none|subsystem`）、`stdin_null`、`fork_after_authentication`、`permit_local_command`、`local_command`
 
 > **诚实边界说明**：
-> - `canonicalize_*` 5 项 OpenSSH 选项暂不支持。
-> - `local_forwards`/`remote_forwards`/`dynamic_forwards`/`tunnel`/`remote_command` 仅在显式 CLI `ssh`/`tunnel`/`muxdaemon` 入口并取得对应 `gate` 能力令牌时激活，MCP/`ProbeShell`/SFTP/Playbook 绝不隐式触发。
-> - `escape_char` 已完成四层策略折叠与只读投影，当前 `TerminalPort.Relay` 为透明原始字节流转发、不拦截本地 `~` 转义序列。
-> - `fork_after_authentication: true` 在 `xops ssh` 启动边界先于任何拨号或转发直接 fail-closed 返回不支持（Go 多协程运行时禁 `fork()`）；后台复用请显式使用 `xops ssh -f` / `xops mux start --daemon`。
+> - `local_forwards`/`remote_forwards`/`dynamic_forwards`/`tunnel`/`remote_command`/`local_command`/`fork_after_authentication` 仅在显式 CLI `ssh`/`tunnel`/`muxdaemon` 入口并取得对应 `gate` 能力令牌时激活，MCP/`ProbeShell`/SFTP/Playbook 绝不隐式触发。
+> - `canonicalize_*` 仅在启用 DNS 解析的 `openssh_virtual`/`openssh_derived` 与 CLI `ad_hoc` 路径下执行两轮规范化并冻结进 `SealedConnectionPlan`；`managed` 与 MCP 路径永不触发外发 DNS。
+> - `tunnel: ethernet`（L2 TAP）当前明确返回 `ErrUnsupported`；L3 `point-to-point` 在 Linux/macOS 完整支持 OpenSSH 4 字节 AF 帧头互通。
 > - Windows 下为 `stream_local_bind_mask` 指定非属主掩码（允许组/其他用户位）会诚实 fail-closed 返回 `ErrUnsupported`（默认 `"0177"` 维持 Owner-Only DACL + SID 校验）。
 
 ### `inventory`（资产图关键字段）

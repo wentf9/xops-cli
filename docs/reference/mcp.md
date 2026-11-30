@@ -50,8 +50,12 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 
 ### `tunnel`
 
-- 转发参数：`target`、`handle` / `handle_token`、`direction`（`local` \| `remote` \| `dynamic` \| `tun`）、`bind_kind` / `target_kind`（`tcp` \| `unix`）、`bind_addr`、`target_addr`、`tun_mode`（`point_to_point` \| `ethernet`）、`tun_local_unit`、`tun_remote_unit`
+- 转发参数：`target`、`handle` / `handle_token`、`direction`（`local` \| `remote` \| `dynamic` \| `tun`）、`bind_kind` / `target_kind`（`tcp` \| `unix`）、`bind_addr`、`target_addr`、`tun_mode`（`point_to_point`；`ethernet` 返回 `unsupported`）、`tun_local_unit`、`tun_remote_unit`
 - 多路复用参数：`socket_path`、`control_master`、`control_persist`、`mux_action`（`check` \| `forward` \| `cancel` \| `exit` \| `stop`）
+- **MCP 物理隔离与加固约束（ADR-019）**：
+  - `DisallowForwardAgent=true`（禁用 Agent 转发）、`DisallowNativeMux=true`（禁用外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）、`AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`（0 外发 DNS 规范化，阻断裸主机隐式升级为 `openssh_virtual`）；
+  - 物理拒绝 `-R` 反向动态 SOCKS5、非回环本地 TCP 监听（仅允许显式回环地址）与 `control_mux`（`mux_action=forward`）本地 Unix 转发；
+  - `-L` / `-D` 本地 Unix 套接字严格限制在 `TransferRoot`/`ArtifactRoot` 沙箱目录内，强制 `StreamLocalBindUnlink=no` 并施加 `ScopedRootFS` 预检 + 内核级防软链约束（`osfs.ConfineRoot`）。
 
 ### `gui`
 

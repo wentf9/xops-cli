@@ -64,8 +64,8 @@
 ## 8. ControlMaster 套接字异常或后台守护退出
 
 - 若旧 `ControlMaster` 异常崩溃，可运行 `xops mux check -S <socket> <target>` 探测存活状态；重新 `xops mux start` 会自动探测并安全回收死套接字。
-- 若使用 `xops ssh -f` / `xops mux daemon` 立即报错退出，检查是否配置了需要人工交互的 `ControlMaster=ask/autoask` 或需交互输入主口令的凭据——守护模式无交互终端，须改用 `ControlMaster=yes` 与非交互认证方式。
-- 若 `xops ssh` 启前报 `unsupported`，请检查是否启用了 `ForkAfterAuthentication=yes`（Go 多线程运行时禁止 `fork()`），或在 Windows 上将 `StreamLocalBindMask` 设为了含非属主权限位的值（Windows 仅支持默认 `"0177"` Owner-Only DACL）。
+- 若 `xops mux daemon`（前台无交互守护）立即报错退出，检查是否配置了需要人工交互的 `ControlMaster=ask/autoask` 或需交互输入主口令的凭据——纯前台无交互模式须改用 `ControlMaster=yes` 与非交互认证方式；如需认证期交互解锁后再后台脱离，请使用 `xops ssh -f`（离线 Vault 锁态会自动切换交互脱离）。
+- 若 `xops ssh` 启前报 `unsupported`，请检查是否在 Windows 上将 `StreamLocalBindMask` 设为了含非属主权限位的值（Windows 仅支持默认 `"0177"` Owner-Only DACL），或是否启用了 L2 TUN `ethernet` 模式（当前仅支持 L3 `point_to_point`）。
 
 ## 9. MCP HTTP 非回环启动失败、Bearer Token 冲突或沙箱互斥报错
 

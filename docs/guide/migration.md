@@ -88,7 +88,7 @@ xops playbook validate ./deploy.v2.yaml
 | `plan` | `--source <path>` / `--config <path>` | 旧版 `xops_config.yaml` 路径（两者取值不同时互斥报错） |
 | | `--source-dir <dir>` | 指定旧配置所在目录（默认加载 `<dir>/xops_config.yaml`） |
 | | `--target-dir <dir>` | 目标 v2 状态目录（默认 `XOPS_HOME` 或 `~/.xops`） |
-| | `--allow-lossy` | 放行安全收紧、忽略 5 项 `canonicalize_*`、确定性 ASCII 标识符重映射以及无法推导指纹时剥离 `passphrase_ref`（**不自动放行 `pass`/`helper` 存储**） |
+| | `--allow-lossy` | 放行安全收紧、确定性 ASCII 标识符重映射以及无法推导指纹时剥离 `passphrase_ref`（**不自动放行 `pass`/`helper` 存储**） |
 | | `--rehome-legacy-stores <store>` | 将旧版 `pass` / `helper`（v1）存储凭据迁入指定 v2 存储（若指定新合法存储名且旧配置无对应目标库，将自动合成口令解锁的 `offline_aead` 库） |
 | | `--keep-helpers-as-v2` | 将旧版 `helper`（v1）存储声明保留并转换为 v2 `external_helper`（可与 `--rehome-legacy-stores` 组合使用） |
 | | `--include-expired` | 在迁移计划中包含旧版离线库（及旧版 helper v1）中已过期的条目 |
@@ -109,19 +109,18 @@ xops playbook validate ./deploy.v2.yaml
 - **退出码**：`0` 成功、`1` 运行期/阻断/取消/落盘/自检失败、`2` 命令行参数语法错误。
 - **JSON 错误码（`error_code`）**：`legacy_schema_v1_unsupported`、`unsupported_schema_version`、`invalid_legacy_config`、`invalid_legacy_playbook`、`migration_blocked`、`migration_canceled`、`target_exists`、`phase1_failed`、`phase2_failed`、`dry_load_failed`、`usage_error`、`not_found`、`migration_error`。
 
-## 4. TTY 交互向导与非交互/CI 分层 Fail-Closed（7 类残余不兼容项）
+## 4. TTY 交互向导与非交互/CI 分层 Fail-Closed（6 类残余不兼容项）
 
-XOps v2 绝不为了兼容而弱化安全边界。面对旧配置中无法 1:1 映射的 7 类残余不兼容项，`xops-migrate` 按以下矩阵执行 TTY 交互引导或非交互/CI 失败关闭：
+XOps v2 绝不为了兼容而弱化安全边界。在 ADR-019 补齐全部 **57/57** 项 OpenSSH 选项后，旧配置中的 5 项 `canonicalize_*` 选项（含 `CanonicalizeMaxDots <= 64`）以及自定义路径 `ForwardAgent` 均**无损直迁**、不再触发阻断；面对其余无法 1:1 映射的 **6 类**残余不兼容项，`xops-migrate` 按以下矩阵执行 TTY 交互引导或非交互/CI 失败关闭：
 
 | # | 残余不兼容项 | TTY 交互向导模式 | 非交互 / CI 模式 |
 | :---: | --- | --- | --- |
 | 1 | `guardrail.disabled: true` 或 `no_elicit_fallback: allow\|downgrade` | 展示安全收紧明细（启用护栏 / 收紧为 `challenge`），询问确认 | 默认 fail-closed 阻断；传入 `--allow-lossy` 放行收紧 |
-| 2 | 5 项 `canonicalize_*` OpenSSH 选项（`CanonicalizeHostname`、`CanonicalDomains`、`CanonicalizeFallbackLocal`、`CanonicalizeMaxDots`、`CanonicalizePermittedCNAMEs`） | 提示 v2 暂不支持，询问是否忽略并继续 | 默认 fail-closed 阻断；传入 `--allow-lossy` 放行忽略 |
-| 3 | 旧版 `type: pass` 与 `type: helper`（协议 v1）外部存储 | 交互编号菜单选择迁入目标 v2 Store、将 `helper` 转为 v2 `external_helper` 或取消 | 默认 fail-closed 阻断（`--allow-lossy` 不自动放行）；必须显式传 `--rehome-legacy-stores <store>` 和/或 `--keep-helpers-as-v2` |
-| 4 | 含 `passphrase_ref` 但缺失 `key_fingerprint` 的加密私钥（INV-F1） | 优先免口令读取 `<key_path>.pub` 自动补算，其次通过 `legacyvault` 内存解密私钥补算；仅两者均失败时询问输入 `SHA256:...`、输入 `strip` 剥离 `passphrase_ref` 或 `abort` | 自动补算失败时默认 fail-closed 阻断；传入 `--allow-lossy` 剥离 `passphrase_ref`（保留 `key_path`）并告警 |
-| 5 | 不符合 v2 严格 ASCII 字符集的旧标识符或 `secret.Ref`（主机/身份/节点/别名/标签/存储/条目/规则名） | 展示完整重映射对照表（旧值 → 新值）并联动更新全图引用，询问确认 | 默认 fail-closed 阻断；传入 `--allow-lossy` 启用确定性重映射 |
-| 6 | 旧版 Playbook 非 `StepTemplate` 源文件内容中的 <code v-pre>{{</code> 模板、`copy`/`template` 的 `sudo: true` 或缺少配置的 `targets.hosts` | 仅含纯静态 <code v-pre>{{ .VarName }}</code> 时展示精确步骤位置并询问预展开；`copy`/`template` 启用 `sudo: true` 及未展开/未匹配 `targets.hosts` **恒为硬阻断**，绝不产出坏 Playbook | 默认 fail-closed 阻断并输出精确步骤清单；纯静态 <code v-pre>{{ .VarName }}</code> 可通过 `--allow-lossy` / `--expand-vars` 预展开，`targets.hosts` 须提供 `--config` |
-| 7 | `cache_ttl`、旧 `mcp` 细粒度内部字段、旧 `guardrail.audit_log` 与未知旧字段 | 汇总展示非阻断告警（`warning`）后自动忽略 | 默认忽略并记入结构化报告 `warning`（其中 `cache_ttl` 为守零常驻明文边界刻意丢弃） |
+| 2 | 旧版 `type: pass` 与 `type: helper`（协议 v1）外部存储 | 交互编号菜单选择迁入目标 v2 Store、将 `helper` 转为 v2 `external_helper` 或取消 | 默认 fail-closed 阻断（`--allow-lossy` 不自动放行）；必须显式传 `--rehome-legacy-stores <store>` 和/或 `--keep-helpers-as-v2` |
+| 3 | 含 `passphrase_ref` 但缺失 `key_fingerprint` 的加密私钥（INV-F1） | 优先免口令读取 `<key_path>.pub` 自动补算，其次通过 `legacyvault` 内存解密私钥补算；仅两者均失败时询问输入 `SHA256:...`、输入 `strip` 剥离 `passphrase_ref` 或 `abort` | 自动补算失败时默认 fail-closed 阻断；传入 `--allow-lossy` 剥离 `passphrase_ref`（保留 `key_path`）并告警 |
+| 4 | 不符合 v2 严格 ASCII 字符集的旧标识符或 `secret.Ref`（主机/身份/节点/别名/标签/存储/条目/规则名） | 展示完整重映射对照表（旧值 → 新值）并联动更新全图引用，询问确认 | 默认 fail-closed 阻断；传入 `--allow-lossy` 启用确定性重映射 |
+| 5 | 旧版 Playbook 非 `StepTemplate` 源文件内容中的 <code v-pre>{{</code> 模板、`copy`/`template` 的 `sudo: true` 或缺少配置的 `targets.hosts` | 仅含纯静态 <code v-pre>{{ .VarName }}</code> 时展示精确步骤位置并询问预展开；`copy`/`template` 启用 `sudo: true` 及未展开/未匹配 `targets.hosts` **恒为硬阻断**，绝不产出坏 Playbook | 默认 fail-closed 阻断并输出精确步骤清单；纯静态 <code v-pre>{{ .VarName }}</code> 可通过 `--allow-lossy` / `--expand-vars` 预展开，`targets.hosts` 须提供 `--config` |
+| 6 | `cache_ttl`、旧 `mcp` 细粒度内部字段、旧 `guardrail.audit_log` 与未知旧字段 | 汇总展示非阻断告警（`warning`）后自动忽略 | 默认忽略并记入结构化报告 `warning`（其中 `cache_ttl` 为守零常驻明文边界刻意丢弃） |
 
 ## 5. 安全、只读与回滚不变量
 
@@ -135,7 +134,7 @@ XOps v2 绝不为了兼容而弱化安全边界。面对旧配置中无法 1:1 �
    - **入口预检**：验证零阻断项、源目离线库/密钥路径物理隔离、MCP `transfer_root`/`artifact_root` 与 `key_file`/`token_file` 沙箱互斥，以及未传 `--overwrite` 时目标不存在（防覆盖）。
    - **阶段 1（凭据迁移与常量时间校验）**：初始化目标 v2 凭据库并逐条执行 `PutAndVerify` 常量时间回读核验；**任一凭据迁移失败立即中止并清零句柄，绝不进入阶段 2、绝不写出 `config.yaml`**。
    - **阶段 2（原子配置落盘）**：以 `0600` 原子替换写出 `config.yaml`（并在传入 `--copy-known-hosts` 时只读拷贝常规文件 `known_hosts`）。
-   - **阶段 3（同源引擎级 Dry-Load 自检）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、52 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。
+   - **阶段 3（同源引擎级 Dry-Load 自检）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、57 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。
 4. **旧审计日志原位隔离**：
    - 旧版 `guardrail.audit_log` 原位保留在旧路径，**不会带入 v2 `config.yaml` 或混入 v2 `~/.xops/audit.jsonl`**，确保新版审计日志哈希链独立完整。
 5. **环境变量切换至 `XOPS_HOME`**：

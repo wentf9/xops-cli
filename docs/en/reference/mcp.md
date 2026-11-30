@@ -50,8 +50,12 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 
 ### `tunnel`
 
-- Forwards: `target`, `handle` / `handle_token`, `direction` (`local` \| `remote` \| `dynamic` \| `tun`), `bind_kind` / `target_kind` (`tcp` \| `unix`), `bind_addr`, `target_addr`, `tun_mode` (`point_to_point` \| `ethernet`), `tun_local_unit`, `tun_remote_unit`
+- Forwards: `target`, `handle` / `handle_token`, `direction` (`local` \| `remote` \| `dynamic` \| `tun`), `bind_kind` / `target_kind` (`tcp` \| `unix`), `bind_addr`, `target_addr`, `tun_mode` (`point_to_point`; `ethernet` returns `unsupported`), `tun_local_unit`, `tun_remote_unit`
 - Multiplexing: `socket_path`, `control_master`, `control_persist`, `mux_action` (`check` \| `forward` \| `cancel` \| `exit` \| `stop`)
+- **MCP Hardening Constraints (ADR-019)**:
+  - Enforces `DisallowForwardAgent=true`, `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions), `AllowFullAdHocTier4=false`, and `AllowDNSResolve=false` (zero outbound DNS canonicalization and no implicit upgrading of bare hosts to `openssh_virtual`).
+  - Physically denies targetless `-R` reverse dynamic SOCKS5, non-loopback local TCP binds (loopback only), and local Unix forwards via `control_mux` (`mux_action=forward`).
+  - Confines `-L` / `-D` local Unix sockets strictly inside `TransferRoot`/`ArtifactRoot` with forced `StreamLocalBindUnlink=no`, `ScopedRootFS` pre-checks, and kernel-level anti-symlink confinement (`osfs.ConfineRoot`).
 
 ### `gui`
 
