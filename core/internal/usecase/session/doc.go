@@ -14,7 +14,7 @@
 package session
 
 import (
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 )
 
@@ -36,46 +36,18 @@ var (
 )
 
 // RequestTTYMode 标识 SSH 伪终端分配策略（对应 OpenSSH RequestTTY auto/yes/no/force 与 -t/-tt/-T）；
-// 零值 RequestTTYUnset 失败关闭于文本编解码，运行期按操作类型取确定性默认策略（交互 Shell=auto，单命令=no）。
-//
-//xops:opaque
-//xops:failclosed
-type RequestTTYMode uint8
+// 由内部子包 sessapi 定义并经类型别名无损重导出，零值恒失败关闭。
+type RequestTTYMode = sessapi.RequestTTYMode
 
 const (
-	RequestTTYUnset RequestTTYMode = RequestTTYMode(sessplan.TTYUnset) // 未显式设置（零值）
-	RequestTTYAuto  RequestTTYMode = RequestTTYMode(sessplan.TTYAuto)  // 自动：交互 Shell 且本机为 TTY 时分配 PTY
-	RequestTTYYes   RequestTTYMode = RequestTTYMode(sessplan.TTYYes)   // 本机为 TTY 时分配 PTY（对应 -t）
-	RequestTTYNo    RequestTTYMode = RequestTTYMode(sessplan.TTYNo)    // 禁止分配 PTY（对应 -T）
-	RequestTTYForce RequestTTYMode = RequestTTYMode(sessplan.TTYForce) // 强制分配远端 PTY，即使本机非 TTY（对应 -tt）
+	RequestTTYUnset = sessapi.RequestTTYUnset // 未显式设置（零值）
+	RequestTTYAuto  = sessapi.RequestTTYAuto  // 自动：交互 Shell 且本机为 TTY 时分配 PTY
+	RequestTTYYes   = sessapi.RequestTTYYes   // 本机为 TTY 时分配 PTY（对应 -t）
+	RequestTTYNo    = sessapi.RequestTTYNo    // 禁止分配 PTY（对应 -T）
+	RequestTTYForce = sessapi.RequestTTYForce // 强制分配远端 PTY，即使本机非 TTY（对应 -tt）
 )
 
 // ParseRequestTTYMode 严格解析 RequestTTY 文本（auto/yes/no/force）。
 func ParseRequestTTYMode(raw string) (RequestTTYMode, error) {
-	m, err := sessplan.ParseTTYMode(raw)
-	return RequestTTYMode(m), err
-}
-
-// IsValid / IsZero / String / TextAppender / TextMarshaler / TextUnmarshaler 实现 RequestTTYMode 值语义。
-func (m RequestTTYMode) IsValid() bool  { return m >= RequestTTYAuto && m <= RequestTTYForce }
-func (m RequestTTYMode) IsZero() bool   { return m == RequestTTYUnset }
-func (m RequestTTYMode) String() string { return sessplan.TTYModeString(sessplan.TTYMode(m)) }
-func (m RequestTTYMode) AppendText(b []byte) ([]byte, error) {
-	if !m.IsValid() {
-		return nil, domi18n.EF(ErrInvalidRequestTTY, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "RequestTTYMode"), domi18n.Uint64("value", uint64(m)))
-	}
-	return append(b, m.String()...), nil
-}
-func (m RequestTTYMode) MarshalText() ([]byte, error) { return m.AppendText(nil) }
-func (m *RequestTTYMode) UnmarshalText(text []byte) error {
-	if m == nil {
-		return ErrInvalidRequestTTY
-	}
-	parsed, err := ParseRequestTTYMode(string(text))
-	if err != nil {
-		*m = RequestTTYUnset
-		return err
-	}
-	*m = parsed
-	return nil
+	return sessapi.ParseRequestTTYMode(raw)
 }

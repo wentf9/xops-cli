@@ -3,14 +3,11 @@ package sessplan
 import (
 	"context"
 	"errors"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/plan"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -104,36 +101,4 @@ func ResolveExplicitSSHCommand(
 		return algebraic.Some(cmd), "remote_command", cmd.RedactedSummary(), nil
 	}
 	return algebraic.None[execution.CommandPlan](), "shell", "interactive shell", nil
-}
-
-// BuildPrivilegeStreams 构造提权执行所需的标准流、可选 PTY 与 SendEnv 环境变量集合。
-func BuildPrivilegeStreams(
-	ctx context.Context,
-	termPort ports.TerminalPort,
-	env ports.EnvPort,
-	reqTerm string,
-	reqTTY TTYMode,
-	cmd execution.CommandPlan,
-	targetHop plan.HopSpec,
-	stdin io.Reader,
-	stdout, stderr io.Writer,
-	emitter *OperationEmitter,
-) (ports.ExecStreams, error) {
-	localInteractive := termPort != nil && termPort.IsInteractive()
-	wantPTY := ResolveTTYDecision(reqTTY, false, cmd.PTY(), localInteractive).RequestPTY
-	var sz ports.TerminalSize
-	if wantPTY && localInteractive {
-		sz, _ = termPort.Size()
-	}
-	ptyOpt, err := PrepareOptionalPTY(wantPTY, ResolvePTYTerm(reqTerm, env), sz)
-	if err != nil {
-		return ports.ExecStreams{}, err
-	}
-	return ports.ExecStreams{
-		Stdin:  stdin,
-		Stdout: WrapOutputWriter(ctx, stdout, emitter, events.OutputStreamStdout),
-		Stderr: WrapOutputWriter(ctx, stderr, emitter, events.OutputStreamStderr),
-		PTY:    ptyOpt,
-		Env:    FilterSendEnv(targetHop, env),
-	}, nil
 }

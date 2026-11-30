@@ -102,7 +102,7 @@ func initStoreAndPolicy(
 		return err
 	}
 	if a.auditSink, a.reconciler, err = buildAuditAdapters(
-		a.scopedFS, a.policyCfg.auditRootDir, a.policyCfg.auditFileOpt, a.entropy,
+		a.scopedFS, a.policyCfg.AuditRootDir, a.policyCfg.AuditFileOpt, a.entropy,
 	); err != nil {
 		return err
 	}

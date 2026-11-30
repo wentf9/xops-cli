@@ -16,11 +16,8 @@ func isBSDFileTypeErr(err error) bool { return errors.Is(err, unix.EFTYPE) }
 func queryPeerCredFD(fd uintptr) (PeerCred, error) {
 	xucred, err := unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
 	if err != nil {
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "getsockopt(LOCAL_PEERCRED)")
+		return osfsutil.Zero[PeerCred](), osfsutil.WrapOp(ErrUnauthorizedPeer, err, "getsockopt(LOCAL_PEERCRED)")
 	}
-	cred := PeerCred{uid: xucred.Uid, hasUID: true, valid: true}
-	if xucred.Ngroups > 0 {
-		cred.gid, cred.hasGID = xucred.Groups[0], true
-	}
-	return cred, nil
+	hasGID := xucred.Ngroups > 0
+	return osfsutil.NewPeerCred(xucred.Uid, osfsutil.PickIf(hasGID, xucred.Groups[0], 0), 0, true, hasGID, false), nil
 }

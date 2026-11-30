@@ -22,45 +22,26 @@ const (
 	WinAccessGenericAll, WinAccessGenericWrite                                   uint32 = osfsutil.WinAccessGenericAll, osfsutil.WinAccessGenericWrite
 )
 
-// WindowsACLMode 区分 Windows DACL 安全评估策略；零值 WindowsACLInvalid 严格失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type WindowsACLMode uint8
+// WindowsACLMode 区分 Windows DACL 安全评估策略；零值 WindowsACLInvalid 严格失败关闭（定义收口于 osfsutil）。
+type WindowsACLMode = osfsutil.WindowsACLMode
 
+// WindowsACLMode 枚举值（零值 WindowsACLInvalid 失败关闭，语义见 osfsutil 同名常量）。
 const (
-	WindowsACLInvalid         WindowsACLMode = WindowsACLMode(osfsutil.ACLModeInvalid)         // 无效评估模式（零值失败关闭）
-	WindowsACLOwnerOnly       WindowsACLMode = WindowsACLMode(osfsutil.ACLModeOwnerOnly)       // 仅受信任所有者/系统主体可访问
-	WindowsACLWriteRestricted WindowsACLMode = WindowsACLMode(osfsutil.ACLModeWriteRestricted) // 严禁非受信任主体具备写/删/改权位
-	WindowsACLPipeServerSafe  WindowsACLMode = WindowsACLMode(osfsutil.ACLModePipeServerSafe)  // 命名管道服务端：阻断非受信任主体抢注实例/改权限，放行合法双工 FILE_WRITE_DATA
+	WindowsACLInvalid         = osfsutil.WindowsACLInvalid
+	WindowsACLOwnerOnly       = osfsutil.WindowsACLOwnerOnly
+	WindowsACLWriteRestricted = osfsutil.WindowsACLWriteRestricted
+	WindowsACLPipeServerSafe  = osfsutil.WindowsACLPipeServerSafe
 )
 
 // ParsedWindowsACE 表示从 Windows DACL 解码出的单条 ACE 纯数学视图。
-type ParsedWindowsACE struct {
-	ACEType, ACEFlags    uint8
-	Mask                 uint32
-	SIDValid, SIDTrusted bool
-}
+type ParsedWindowsACE = osfsutil.ParsedWindowsACE
 
 // WindowsACLInput 封装待评估 Windows 对象的属性与解析后 DACL 信息。
-type WindowsACLInput struct {
-	Mode                                           WindowsACLMode
-	Attrs                                          uint32
-	ExpectDir, AllowReparse, OwnerTrusted, HasDACL bool
-	ACEs                                           []ParsedWindowsACE
-}
+type WindowsACLInput = osfsutil.WindowsACLInput
 
 // EvaluateWindowsObjectACL 以失败关闭交半格语义评估 Windows 对象属性与 DACL 安全性（INV-A4 / INV-E1）。
 func EvaluateWindowsObjectACL(in WindowsACLInput) security.Verdict {
-	if !osfsutil.IsValidWindowsACLHeader(uint8(in.Mode), in.Attrs, in.ExpectDir, in.AllowReparse, in.OwnerTrusted, in.HasDACL) {
-		return security.VerdictDeny
-	}
-	for _, ace := range in.ACEs {
-		if osfsutil.EvaluateSingleWindowsACE(uint8(in.Mode), in.ExpectDir, ace.ACEType, ace.ACEFlags, ace.Mask, ace.SIDValid, ace.SIDTrusted) != security.VerdictAllow {
-			return security.VerdictDeny
-		}
-	}
-	return security.VerdictAllow
+	return osfsutil.EvaluateWindowsObjectACL(in)
 }
 
 // UTF16CodeUnitLen 计算字符串在 UTF-16 编码下的精确码元数量（辅助平面码点计 2 码元）。

@@ -1,6 +1,7 @@
 // Package sessplan 提供 core/internal/usecase/session 的无环内部规划、校验与纯辅助组件：
-// 涵盖提权规划与作用域评估、选项/路径展开、转发绑定拼装、门控请求构造、结果分类与流式事件发射。
-// 有状态并发长会话资源驱动（ManagedPTY / ManagedMuxMaster）归属同级内部子包 sessrt；
+// 涵盖命令继承、选项/路径展开、转发绑定拼装、门控请求构造、结果分类与流式事件发射。
+// 提权规划与探测归属同级子包 sesspriv，请求/结果快照值对象归属同级子包 sessapi，
+// 有状态并发长会话资源驱动（ManagedPTY / ManagedForward / ManagedMuxMaster / EscapeFilter）归属同级子包 sessrt；
 // 本包不持有 Service 运行态或连接池租约，所有哨兵错误由父包 session 只读重导出以保持指针同一性。
 package sessplan
 
@@ -9,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"slices"
 	"sync"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -143,28 +143,4 @@ func OutcomeForAbortedRun(ctx context.Context, err error) execution.ExecutionOut
 	}
 	out, _ := execution.NewOutcomeUnknown(phase, code, msg)
 	return out
-}
-
-// ResolvePrivilegeTimeout 取提权请求与内嵌命令两者中更紧的正超时预算。
-func ResolvePrivilegeTimeout(priv ports.PrivilegeRequest) algebraic.Option[algebraic.Duration] {
-	pDur, hasP := priv.Timeout().Get()
-	cDur, hasC := priv.Command().Timeout().Get()
-	if hasP && (!hasC || pDur.Std() <= cDur.Std()) {
-		return algebraic.Some(pDur)
-	}
-	return priv.Command().Timeout()
-}
-
-// ClassifyPrivilegeOutcome 对提权端口返回结果实施兜底分类：识别已知启动前拒绝错误，其余缺省映射为 OutcomeUnknown。
-func ClassifyPrivilegeOutcome(ctx context.Context, out execution.ExecutionOutcome, runErr error) execution.ExecutionOutcome {
-	if out != nil && out.IsValid() {
-		return out
-	}
-	if runErr == nil {
-		return OutcomeForAbortedRun(ctx, domi18n.E(domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "outcome")))
-	}
-	if slices.ContainsFunc([]error{ports.ErrAuthFailed, ports.ErrVaultLocked, ports.ErrSecretNotFound, ports.ErrInteractionUnavailable, ports.ErrInteractionCanceled, ports.ErrInvalidArgument, ports.ErrUnsupported}, func(t error) bool { return errors.Is(runErr, t) }) {
-		return NotStartedOutcome(execution.StartPhaseRequestRejected, "privilege_prestart_failed", runErr)
-	}
-	return OutcomeForAbortedRun(ctx, runErr)
 }

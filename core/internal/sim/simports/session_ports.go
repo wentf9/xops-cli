@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simstate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -74,7 +75,7 @@ func (a *SSHAgent) SignWithAgent(ctx context.Context, spec algebraic.Option[inve
 	}) {
 		return out, ports.ErrSignerUnavailable
 	}
-	return memtree.SignSimKey("agent:", key, algorithm, data)
+	return simstate.SignSimKey("agent:", key, algorithm, data)
 }
 
 // ShellProbe 实现 ports.ShellProbePort 的两阶段远端 Shell 探测仿真器。

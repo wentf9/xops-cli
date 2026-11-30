@@ -9,65 +9,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/wentf9/xops-cli/core/conc"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 )
-
-// terminalGuard 保证宿主终端接管/释放/恢复钩子在正常退出、Ctrl+C、ctx 取消或错误路径下严格有序且幂等执行。
-type terminalGuard struct {
-	hooks    TerminalHooks
-	mu       sync.Mutex
-	entered  bool
-	restored bool
-}
-
-func (g *terminalGuard) enter() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.entered {
-		return nil
-	}
-	if g.hooks.OnEnter != nil {
-		if err := g.hooks.OnEnter(); err != nil {
-			return err
-		}
-	}
-	g.entered = true
-	return nil
-}
-
-func (g *terminalGuard) release() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.hooks.OnRelease != nil {
-		return g.hooks.OnRelease()
-	}
-	return nil
-}
-
-func (g *terminalGuard) reenter() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.hooks.OnEnter != nil {
-		return g.hooks.OnEnter()
-	}
-	return nil
-}
-
-func (g *terminalGuard) restore() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.restored {
-		return nil
-	}
-	g.restored = true
-	if g.hooks.OnRestore != nil {
-		if err := g.hooks.OnRestore(); err != nil {
-			return domi18n.WrapSentinel(ErrTerminalRestore, err)
-		}
-	}
-	return nil
-}
 
 // Run 启动受 core/conc.Nursery 全程监督的 Bubble Tea v2 实时流式工作台，
 // 保证所有后台投影监听、事件流订阅、指标/日志流与终端接管/恢复在返回前 100% 确定性排空（0 裸 go、0 goroutine 泄漏）。
@@ -87,12 +31,12 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	}
 	cfg.Catalog = cat
 	cfg.Locale = resolveLocale(cfg.Locale)
-	guard := &terminalGuard{hooks: cfg.TerminalHooks}
-	if err := guard.enter(); err != nil {
+	guard := tuiview.NewTerminalGuard(cfg.TerminalHooks, ErrTerminalRestore)
+	if err := guard.Enter(); err != nil {
 		return err
 	}
 	defer func() {
-		if restoreErr := guard.restore(); restoreErr != nil {
+		if restoreErr := guard.Restore(); restoreErr != nil {
 			retErr = errors.Join(retErr, restoreErr)
 		}
 	}()
@@ -144,10 +88,8 @@ func resolveProjection(ctx context.Context, cfg Config) (ProjectionSource, bool,
 	return p, true, nil
 }
 
-// runWorkbenchLoop 驱动工作台主循环与终端接管/恢复闭环：
-// 当用户在主机视图触发交互接管时，先完整退出并排空 Bubble Tea 与全部 Nursery 协程，
-// 再通过 OnRelease -> conc.RunScoped(OnTakeover) -> OnEnter 确定性归还与恢复终端控制权。
-func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, guard *terminalGuard) error {
+// runWorkbenchLoop 驱动工作台主循环与终端接管/恢复闭环。
+func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, guard *tuiview.TerminalGuard) error {
 	model := newModelWithActions(ModelOptions{
 		InitialView:      cfg.InitialView,
 		InitialWidth:     cfg.InitialWidth,
@@ -176,14 +118,12 @@ func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, gu
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// 本轮工作台已退出并排空全部后台流，先清零瞬时流活跃标志，防止接管恢复后残留过期 [streaming] 状态。
 		model.resetActiveStreams()
 		takeoverErr, termErr := runSupervisedTakeover(ctx, cfg.OnTakeover, takeoverReq, guard)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if termErr != nil {
-			// 终端释放或重入失败严格失败关闭：立即中止循环并由外层 defer guard.restore() 收尾，绝不在未就绪终端重启 TUI。
 			return errors.Join(takeoverErr, termErr)
 		}
 		model.quitting = false
@@ -191,18 +131,18 @@ func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, gu
 	}
 }
 
-func runSupervisedTakeover(ctx context.Context, fn TakeoverFunc, req TakeoverRequest, guard *terminalGuard) (takeoverErr, termErr error) {
+func runSupervisedTakeover(ctx context.Context, fn TakeoverFunc, req TakeoverRequest, guard *tuiview.TerminalGuard) (takeoverErr, termErr error) {
 	if fn == nil {
 		return ErrTakeoverDisabled, nil
 	}
-	if err := guard.release(); err != nil {
+	if err := guard.Release(); err != nil {
 		return nil, err
 	}
 	takeoverErr = conc.RunScoped(ctx, func(tCtx context.Context, _ *conc.Nursery) error {
 		return fn(tCtx, req)
 	})
 	if ctx.Err() == nil {
-		if reErr := guard.reenter(); reErr != nil {
+		if reErr := guard.Reenter(); reErr != nil {
 			return takeoverErr, reErr
 		}
 	}
@@ -231,7 +171,6 @@ func runSingleProgramPass(
 			return err
 		}
 		if cfg.Engine != nil {
-			// 通过有界通道异步触发首次刷新与熔断态检测，严禁在 prog.Run() 启动前阻塞调用 prog.Send。
 			actionCh <- actionRequest{kind: actionRefreshInventory}
 		}
 		outModel, runErr := prog.Run()
@@ -244,41 +183,20 @@ func runSingleProgramPass(
 }
 
 func buildTeaProgram(scopeCtx context.Context, cfg Config, model Model) *tea.Program {
-	opts := []tea.ProgramOption{tea.WithContext(scopeCtx)}
-	if cfg.DisableInput {
-		opts = append(opts, tea.WithInput(nil))
-	} else if cfg.Input != nil {
-		opts = append(opts, tea.WithInput(cfg.Input))
-	}
-	if cfg.Output != nil {
-		opts = append(opts, tea.WithOutput(cfg.Output))
-	}
-	if len(cfg.Environment) > 0 {
-		opts = append(opts, tea.WithEnvironment(cloneStrings(cfg.Environment)))
-	}
-	if cfg.DisableRenderer {
-		opts = append(opts, tea.WithoutRenderer())
-	}
-	if cfg.DisableSignalHandler {
-		opts = append(opts, tea.WithoutSignalHandler())
-	}
-	if cfg.InitialWidth > 0 && cfg.InitialHeight > 0 {
-		opts = append(opts, tea.WithWindowSize(cfg.InitialWidth, cfg.InitialHeight))
-	}
-	return tea.NewProgram(model, opts...)
+	return tuiview.BuildTeaProgram(scopeCtx, tuiview.ProgramOptions{
+		Input:                cfg.Input,
+		Output:               cfg.Output,
+		Environment:          cfg.Environment,
+		DisableInput:         cfg.DisableInput,
+		DisableRenderer:      cfg.DisableRenderer,
+		DisableSignalHandler: cfg.DisableSignalHandler,
+		InitialWidth:         cfg.InitialWidth,
+		InitialHeight:        cfg.InitialHeight,
+	}, model)
 }
 
 func classifyProgramExitError(parentCtx context.Context, runErr error) error {
-	if runErr == nil {
-		return nil
-	}
-	if parentCtx.Err() != nil && errors.Is(runErr, tea.ErrProgramKilled) {
-		return parentCtx.Err()
-	}
-	if errors.Is(runErr, tea.ErrInterrupted) && parentCtx.Err() == nil {
-		return nil
-	}
-	return runErr
+	return tuiview.ClassifyProgramExitError(parentCtx, runErr)
 }
 
 // lineBufferedLogWriter 仅在无 OperationStream 回退路径下使用，按完整换行切分且限制单行缓冲上限，避免截断半行。

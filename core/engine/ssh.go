@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -10,90 +9,23 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
-	"github.com/wentf9/xops-cli/core/events"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 )
 
 // ResolveTargetRequest / ExecRequest / InteractiveSSHRequest / RunSSHRequest / ExplicitSSHSessionRequest 描述 SSH 目标解析、命令执行、交互会话与显式 CLI 策略会话请求。
 // Target 与 TargetSpec 须二选一；ExecRequest 的 CommandPlan / Command / CommandArgs 须三选一互斥；RunSSHRequest 与 ExecRequest 同构零拷贝。
+// 会话请求 DTO 定义下沉至 internal/engineutil，此处类型别名零拷贝重导出。
 type (
-	ResolveTargetRequest = ucinv.ResolveTargetRequest
-	ExecRequest          struct {
-		Target                    ResolvedTarget
-		TargetSpec, Command, Term string
-		CLIOptions                option.OptionLayer
-		AllowDNSResolve           bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4       bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
-		ExplicitOrigin            algebraic.Option[option.OriginKind]
-		ExplicitAuth              inventory.AuthMethod
-		CommandPlan               algebraic.Option[execution.CommandPlan]
-		CommandArgs               []string
-		CommandTimeout            algebraic.Option[algebraic.Duration]
-		NodeExecution             algebraic.Option[execution.LaunchProfile]
-		ExecutionOverride         algebraic.Option[execution.LaunchProfile]
-		Stdin                     io.Reader
-		Stdout, Stderr            io.Writer
-		RequestTTY                RequestTTYMode
-		ForwardAgent              algebraic.Option[option.ForwardAgentSpec]
-		IdentityAgent             algebraic.Option[option.IdentityAgentSpec]
-		ExplicitForwardAgent      bool
-		Risk                      algebraic.Option[security.RiskLevel]
-		Approval                  algebraic.Option[ApprovalSubmission]
-		OperationStream           *events.OperationStream
-	}
-	InteractiveSSHRequest struct {
-		Target               ResolvedTarget
-		TargetSpec, Term     string
-		CLIOptions           option.OptionLayer
-		AllowDNSResolve      bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4  bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
-		ExplicitOrigin       algebraic.Option[option.OriginKind]
-		ExplicitAuth         inventory.AuthMethod
-		Stdin                io.Reader
-		Stdout, Stderr       io.Writer
-		RequestTTY           RequestTTYMode
-		EscapeChar           algebraic.Option[option.EscapeCharSpec]
-		EscapeHelpText       string
-		ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
-		IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
-		ExplicitForwardAgent bool
-		Risk                 algebraic.Option[security.RiskLevel]
-		Approval             algebraic.Option[ApprovalSubmission]
-		OperationStream      *events.OperationStream
-	}
+	ResolveTargetRequest  = ucinv.ResolveTargetRequest
+	ExecRequest           = engineutil.ExecRequest
+	InteractiveSSHRequest = engineutil.InteractiveSSHRequest
 	// ExplicitSSHSessionRequest 描述显式 CLI ssh 边界下结合 EffectivePolicy 执行命令、子系统（-s）、持久化 remote_command 或交互式 Shell 的请求。
 	// 必须显式设置 ExplicitCLI=true（零值严格失败关闭），确保非 CLI 路径绝不隐式触发持久化 remote_command。
-	ExplicitSSHSessionRequest struct {
-		ExplicitCLI                 bool
-		Target                      ResolvedTarget
-		TargetSpec, Command, Term   string
-		Subsystem                   string
-		CLIOptions                  option.OptionLayer
-		AllowDNSResolve             bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4         bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
-		ExplicitOrigin              algebraic.Option[option.OriginKind]
-		ExplicitAuth                inventory.AuthMethod
-		Policy                      algebraic.Option[option.EffectivePolicy]
-		ExplicitCommand             algebraic.Option[execution.CommandPlan]
-		CommandArgs                 []string
-		CommandTimeout              algebraic.Option[algebraic.Duration]
-		NodeExecution               algebraic.Option[execution.LaunchProfile]
-		ExecutionOverride           algebraic.Option[execution.LaunchProfile]
-		Stdin                       io.Reader
-		Stdout, Stderr              io.Writer
-		RequestTTY                  RequestTTYMode
-		EscapeHelpText              string
-		ExplicitForwardAgent        bool
-		ExecutePostAuthLocalCommand bool         // 可选：在 SSH 认证与建连成功后、打开会话通道/OnStarted 前受控执行 LocalCommand
-		OnStarted                   func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于跨进程后台脱离等时序编排）
-		Risk                        algebraic.Option[security.RiskLevel]
-		Approval                    algebraic.Option[ApprovalSubmission]
-		OperationStream             *events.OperationStream
-	}
-	RunSSHRequest = ExecRequest
+	ExplicitSSHSessionRequest = engineutil.ExplicitSSHSessionRequest
+	RunSSHRequest             = ExecRequest
 )
 
 // PlanSSHPolicyActivation 将持久化 EffectivePolicy 投影为显式 CLI ssh 转发/TUN/会话与后台化激活规划（ADR-019 D1）；
@@ -101,15 +33,15 @@ type (
 func PlanSSHPolicyActivation(policy option.EffectivePolicy, hasExplicitCommand bool) (SSHPolicyPlan, error) {
 	p, err := ucsess.PlanSSHPolicyActivation(policy, hasExplicitCommand)
 	if err != nil {
-		return SSHPolicyPlan{}, mapEngineError(err)
+		return zeroVal[SSHPolicyPlan](), mapEngineError(err)
 	}
-	return sshPolicyPlanFromSession(p), nil
+	return assembly.SSHPolicyPlanFromSession(p), nil
 }
 
 // PlanSSHPolicyActivation 在确认 Engine 已初始化且未关闭后，将持久化 EffectivePolicy 投影为显式 CLI ssh 激活规划。
 func (e *Engine) PlanSSHPolicyActivation(policy option.EffectivePolicy, hasExplicitCommand bool) (SSHPolicyPlan, error) {
 	if err := e.checkReadyForChild(); err != nil {
-		return SSHPolicyPlan{}, err
+		return zeroVal[SSHPolicyPlan](), err
 	}
 	return PlanSSHPolicyActivation(policy, hasExplicitCommand)
 }
@@ -260,7 +192,7 @@ func (e *Engine) prepareSSHSession(ctx context.Context, reqTTY RequestTTYMode, p
 	if err != nil {
 		return nil, nil, ucsess.RequestTTYUnset, zr, notStartedOutcome(execution.StartPhaseValidate, "engine_unavailable", err), err
 	}
-	ttyMode, err := reqTTY.toSessionTTYMode()
+	ttyMode, err := engineutil.RequestTTYToSession(reqTTY)
 	if err != nil {
 		cleanup()
 		return nil, nil, ucsess.RequestTTYUnset, zr, notStartedOutcome(execution.StartPhaseValidate, "invalid_request_tty", err), err

@@ -10,7 +10,9 @@
 //   - 并发契约测试统一通过 core/conc.RunWait / RunScoped 驱动并搭配 go.uber.org/goleak 验证零协程泄漏（0 裸 go）；
 //   - SecretVault 与 InteractionPort 套件严禁消费明文（零 box.Use 调用、零 fmt/testing 格式化 SecretBox），
 //     且每次 secret.WithBytes 调用均严格内嵌于单个 t.Run 回调内部，避免借用 *secret.SecretBox 跨越非 syncclosure 闭包边界；
-//   - 全包零行内 nolint 豁免、0 path/filepath 依赖；无状态确定性夹具与通用断言下沉至 internal/tckutil。
+//   - 全包零行内 nolint 豁免、0 path/filepath 依赖；无状态确定性夹具与通用断言下沉至 internal/tckutil；
+//   - 交互终端/操作员交互套件实现下沉至 internal/tckinteract，拨号/传输/多路复用套件实现下沉至 internal/tcktransport，
+//     本包以类型别名与一行式委托保持全部导出符号 100% 不变（外部调用方须继续导入精确的 core/ports/tck）。
 package tck
 
 import (

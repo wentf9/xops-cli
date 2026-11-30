@@ -5,11 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
-	"sync"
-	"sync/atomic"
 
-	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -81,7 +77,7 @@ func (s *Service) validateAndPreparePlaybook(ctx context.Context, req PlaybookRe
 	if err != nil {
 		return playbookPrepared{}, err
 	}
-	if err := s.validatePlaybookLocalSourceAccess(req.Playbook, req.ScopedSourceRoot); err != nil {
+	if err := s.sourceLoader().ValidatePlaybookLocalSourceAccess(req.Playbook, req.ScopedSourceRoot); err != nil {
 		return playbookPrepared{}, err
 	}
 	targets, err := s.resolvePlaybookTargets(ctx, req)
@@ -108,7 +104,7 @@ func (s *Service) buildPlaybookPrepared(
 	if err := s.validatePlaybookPrivilegePorts(req, hasPriv); err != nil {
 		return playbookPrepared{}, err
 	}
-	scriptSources, err := s.preloadPlaybookScriptSources(ctx, req.Playbook, metas, req.ScopedSourceRoot)
+	scriptSources, err := s.sourceLoader().PreloadPlaybookScriptSources(ctx, req.Playbook, metas, req.ScopedSourceRoot)
 	if err != nil {
 		return playbookPrepared{}, err
 	}
@@ -144,36 +140,11 @@ func (s *Service) buildPlaybookPrepared(
 }
 
 func validatePlaybookOptionals(req PlaybookRequest) error {
-	if p, ok := req.DefaultProfile.Get(); ok && !p.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultProfile"))
-	}
-	if d, ok := req.Timeout.Get(); ok && !d.IsPositive() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "Timeout"))
-	}
-	if r, ok := req.Risk.Get(); ok && !r.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RiskLevel"))
-	}
-	if root, ok := req.ScopedSourceRoot.Get(); ok && !root.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ScopedSourceRoot"))
-	}
-	return validatePlaybookPrivilegeOptionals(req)
-}
-
-func validatePlaybookPrivilegeOptionals(req PlaybookRequest) error {
-	priv, hasPriv := req.Privilege.Get()
-	if hasPriv && !priv.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Privilege"))
-	}
-	if ref, ok := req.PrivilegePasswordRef.Get(); ok && !ref.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePasswordRef"))
-	}
-	if user, ok := req.PrivilegeTargetUser.Get(); ok && !user.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegeTargetUser"))
-	}
-	if req.PromptPrivilegePassword && (req.PrivilegePasswordRef.IsSome() || (hasPriv && priv.NonInteractive())) {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_password_source"))
-	}
-	return nil
+	return autoplan.ValidatePlaybookOptionals(autoplan.PlaybookOptionals{
+		DefaultProfile: req.DefaultProfile, Timeout: req.Timeout, Risk: req.Risk, ScopedSourceRoot: req.ScopedSourceRoot,
+		Privilege: req.Privilege, PasswordRef: req.PrivilegePasswordRef, TargetUser: req.PrivilegeTargetUser,
+		PromptPassword: req.PromptPrivilegePassword,
+	})
 }
 
 func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPrepared) (gate.GateRequest[security.CapExecute], error) {
@@ -201,55 +172,16 @@ func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPre
 	})
 }
 
+// buildPlaybookBinding 将已准备快照投影为显式绑定入参，经 autoplan.BuildPlaybookBinding 编译两步审批操作绑定。
 func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []string) (security.OperationBinding, error) {
-	metas := toTargetMetas(prep.targets)
-	nodeIDs := autoplan.ExtractNodeIDStrings(metas)
-	singleNode, singleEP := autoplan.SingleTargetMeta(metas, nodeIDs)
-	noneProf := algebraic.None[execution.LaunchProfile]()
-	effDefProf := autoplan.ResolvePlaybookProfile(prep.cliProfile, noneProf, prep.settingsProfile, noneProf, prep.globalProfile)
-	params := map[string]string{
-		"playbook_id":        pb.ID().String(),
-		"playbook_digest":    pb.Digest().String(),
-		"on_error":           pb.OnError().String(),
-		"vars_digest":        prep.varsDigest.String(),
-		"step_count":         strconv.Itoa(pb.Steps().Len()),
-		"has_file_write":     strconv.FormatBool(prep.paths.HasFileWrite),
-		"has_privilege":      strconv.FormatBool(prep.hasPrivilege),
-		"concurrency":        strconv.Itoa(prep.concurrency),
-		"default_profile":    autoplan.FormatLaunchProfile(effDefProf),
-		"scoped_source_mode": "operator",
-	}
-	if cp, ok := prep.cliProfile.Get(); ok {
-		params["cli_profile"] = autoplan.FormatLaunchProfile(cp)
-	}
-	if cp, ok := prep.cliPrivilege.Get(); ok {
-		params["cli_privilege"] = autoplan.FormatPrivilegePolicy(cp)
-	}
-	if err := autoplan.AppendPlaybookPrivilegeBindingParams(params, autoplan.PlaybookPrivilegeBindingSpec{
-		Playbook: pb, Targets: metas, CLIPrivilege: prep.cliPrivilege, SettingsPrivilege: prep.settingsPrivilege,
-		TargetUser: prep.privilegeTargetUser, PasswordRef: prep.privilegePasswordRef, PromptPassword: prep.promptPrivilegePassword,
-	}); err != nil {
-		var zero security.OperationBinding
-		return zero, err
-	}
-	if root, ok := prep.scopedSourceRoot.Get(); ok {
-		params["scoped_source_mode"] = "scoped"
-		params["scoped_source_root"] = root.String()
-	}
-	if d, ok := prep.timeout.Get(); ok {
-		params["timeout"] = d.String()
-	}
-	planDigest, err := autoplan.DigestTargetPlans(metas)
-	if err != nil {
-		var zero security.OperationBinding
-		return zero, err
-	}
-	return security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "playbook",
-		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(pb.Digest()), PlanDigest: algebraic.Some(planDigest),
-		Parameters: params,
-	})
+	return autoplan.BuildPlaybookBinding(autoplan.PlaybookBindingInput{
+		Playbook: pb, Targets: toTargetMetas(prep.targets), VarsDigest: prep.varsDigest,
+		HasFileWrite: prep.paths.HasFileWrite, HasPrivilege: prep.hasPrivilege, Concurrency: prep.concurrency,
+		CLIProfile: prep.cliProfile, SettingsProfile: prep.settingsProfile, GlobalProfile: prep.globalProfile,
+		CLIPrivilege: prep.cliPrivilege, SettingsPrivilege: prep.settingsPrivilege, TargetUser: prep.privilegeTargetUser,
+		PasswordRef: prep.privilegePasswordRef, PromptPassword: prep.promptPrivilegePassword,
+		ScopedSourceRoot: prep.scopedSourceRoot, Timeout: prep.timeout,
+	}, paths)
 }
 
 // makePlaybookCanonicalizer 为非 DirectOperator 下按节点标签实际命中的 copy/template 写目标与 WorkDir 执行 Round-2 软链规范化探测，
@@ -300,7 +232,7 @@ func (s *Service) executeAuthorizedPlaybook(
 		defer cancelTimeout()
 
 		// 授权通过后再加载剩余 copy/template 本地源文件并复用已冻结的脚本快照（杜绝脚本 TOCTOU）。
-		sources, err := s.preloadPlaybookSources(runCtx, req.Playbook, prep.targets, req.ScopedSourceRoot, prep.scriptSources)
+		sources, err := s.sourceLoader().PreloadPlaybookSources(runCtx, req.Playbook, toTargetMetas(prep.targets), req.ScopedSourceRoot, prep.scriptSources)
 		if err != nil {
 			return err
 		}
@@ -326,160 +258,4 @@ func (s *Service) executeAuthorizedPlaybook(
 	})
 	panicked = false
 	return result, gateErr
-}
-
-// playbookRunContext 封装单次已授权 Playbook 运行的共享不可变快照与中止协调状态。
-//
-//xops:failclosed
-type playbookRunContext struct {
-	svc          *Service
-	req          PlaybookRequest
-	prep         playbookPrepared
-	sources      map[string][]byte
-	authBinding  security.OperationBinding
-	traceID      security.TraceID
-	opID         security.OperationID
-	batchEmitter *autoplan.StreamEmitter
-	probedPrivMu sync.Mutex
-	probedPriv   map[inventory.NodeID]probedNodePrivilege
-	aborted      atomic.Bool
-	valid        bool
-}
-
-func (rc *playbookRunContext) runAllNodes(ctx context.Context) ([]playbook.StepExecutionRecord, bool, error) {
-	jobs, factoryStreams, err := prepareBatchJobs(rc.prep.targets, rc.req.NodeStreams, rc.req.NodeStreamFactory, rc.traceID, rc.opID)
-	defer func() {
-		for _, st := range factoryStreams {
-			autoplan.CloseStream(st)
-		}
-	}()
-	if err != nil {
-		return nil, false, err
-	}
-	steps := rc.req.Playbook.StepSlice()
-	jobsCh := make(chan batchJob, len(jobs))
-	for _, job := range jobs {
-		jobsCh <- job
-	}
-	close(jobsCh)
-	var recMu sync.Mutex
-	completedNodes := make(map[inventory.NodeID]bool, len(jobs))
-	allRecords := make([]playbook.StepExecutionRecord, 0, len(jobs)*len(steps))
-	runCtx, cancelRun := context.WithCancelCause(ctx)
-	defer cancelRun(nil)
-	runErr := conc.RunWait(runCtx, func(_ context.Context, n *conc.Nursery) error {
-		for range min(rc.prep.concurrency, len(jobs)) {
-			if gErr := n.Go(func(workerCtx context.Context) error {
-				for job := range jobsCh {
-					nodeRecs := rc.runPlaybookNode(workerCtx, job, steps, cancelRun)
-					recMu.Lock()
-					completedNodes[job.target.nodeID] = true
-					allRecords = append(allRecords, nodeRecs...)
-					recMu.Unlock()
-				}
-				return nil
-			}); gErr != nil {
-				return gErr
-			}
-		}
-		return nil
-	})
-	allRecords = rc.backfillMissingNodeRecords(runCtx, allRecords, completedNodes, steps, runErr)
-	return allRecords, rc.aborted.Load(), runErr
-}
-
-func (rc *playbookRunContext) backfillMissingNodeRecords(ctx context.Context, records []playbook.StepExecutionRecord, completed map[inventory.NodeID]bool, steps []playbook.Step, runErr error) []playbook.StepExecutionRecord {
-	reason := autoplan.AbortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), autoplan.FirstErr(runErr, context.Cause(ctx), ctx.Err()))
-	for _, target := range rc.prep.targets {
-		if completed[target.nodeID] {
-			continue
-		}
-		for _, st := range steps {
-			records = append(records, autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason))
-		}
-	}
-	return records
-}
-
-func (rc *playbookRunContext) runPlaybookNode(ctx context.Context, job batchJob, steps []playbook.Step, cancelRun context.CancelCauseFunc) []playbook.StepExecutionRecord {
-	defer autoplan.CloseStream(job.stream)
-	startedAt := rc.svc.clock.Now().UTC().Round(0)
-	nodeEmitter := autoplan.NewStreamEmitter(job.stream, rc.svc.clock, rc.traceID, rc.opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
-	nodeEmitter.EmitStarted(ctx, "playbook_node", algebraic.Some(job.target.plan.PlanDigest()), rc.req.Playbook.Name())
-
-	var records []playbook.StepExecutionRecord
-	panicked := true
-	defer func() {
-		if panicked {
-			nodeEmitter.EmitCompleted(ctx, startedAt, nil, false, "operation_panicked", "playbook node execution panicked")
-			return
-		}
-		out, ok, code, msg := autoplan.SummarizeNodePlaybookTerminal(records)
-		nodeEmitter.EmitCompleted(ctx, startedAt, out, ok, code, msg)
-	}()
-
-	records = rc.executeNodeSteps(ctx, job.target, steps, nodeEmitter, cancelRun)
-	panicked = false
-	return records
-}
-
-func (rc *playbookRunContext) executeNodeSteps(ctx context.Context, target TargetNode, steps []playbook.Step, nodeEmitter *autoplan.StreamEmitter, cancelRun context.CancelCauseFunc) []playbook.StepExecutionRecord {
-	records := make([]playbook.StepExecutionRecord, 0, len(steps))
-	nodeStopped, stopReason := false, ""
-	for _, st := range steps {
-		if nodeStopped || rc.aborted.Load() || rc.svc.gate.IsHalted() || ctx.Err() != nil {
-			reason := autoplan.PickIf(stopReason != "", stopReason, autoplan.AbortReasonForContext(rc.svc.gate.IsHalted(), rc.aborted.Load(), ctx.Err()))
-			rec := autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusAborted, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), reason)
-			records = append(records, rec)
-			rc.emitStepToBoth(ctx, nodeEmitter, rec)
-			continue
-		}
-		if !st.MatchesTags(target.tags) {
-			rec := autoplan.BuildSimpleStepRecord(target.nodeID, st.ID(), playbook.StepStatusSkipped, algebraic.None[execution.ExecutionOutcome](), algebraic.ZeroDuration(), "step tags not matched")
-			records = append(records, rec)
-			rc.emitStepToBoth(ctx, nodeEmitter, rec)
-			continue
-		}
-		rec := rc.executeSingleStep(ctx, target, st, nodeEmitter)
-		records = append(records, rec)
-		rc.emitStepToBoth(ctx, nodeEmitter, rec)
-		// OutcomeUnknown 严禁在 OnErrorContinue 下继续向不确定主机执行后续变更（ADR-016）：
-		// 除 OnErrorAbort 升级为全盘中止外，均强制停止当前节点后续步骤且不影响独立兄弟节点。
-		if rec.Status() == playbook.StepStatusOutcomeUnknown {
-			nodeStopped, stopReason = rc.applyUnknownOutcomeStop(rc.req.Playbook.EffectiveOnError(st), st.ID(), cancelRun)
-		} else if rec.Status() == playbook.StepStatusFailed {
-			nodeStopped, stopReason = rc.applyOnErrorPolicy(rc.req.Playbook.EffectiveOnError(st), st.ID(), cancelRun)
-		}
-	}
-	return records
-}
-
-func (rc *playbookRunContext) applyUnknownOutcomeStop(pol playbook.OnErrorPolicy, stepID playbook.StepID, cancelRun context.CancelCauseFunc) (bool, string) {
-	if pol == playbook.OnErrorAbort {
-		rc.aborted.Store(true)
-		cancelRun(ErrPlaybookAborted)
-		return true, fmt.Sprintf("playbook aborted after step %s outcome_unknown", stepID)
-	}
-	return true, fmt.Sprintf("aborted after step %s outcome_unknown (halted uncertain node)", stepID)
-}
-
-func (rc *playbookRunContext) applyOnErrorPolicy(pol playbook.OnErrorPolicy, stepID playbook.StepID, cancelRun context.CancelCauseFunc) (bool, string) {
-	switch pol {
-	case playbook.OnErrorContinue:
-		return false, ""
-	case playbook.OnErrorFailFast:
-		return true, fmt.Sprintf("aborted after step %s failed (fail_fast)", stepID)
-	case playbook.OnErrorAbort:
-		rc.aborted.Store(true)
-		cancelRun(ErrPlaybookAborted)
-		return true, fmt.Sprintf("playbook aborted after step %s failed", stepID)
-	default:
-		return true, "aborted due to invalid on_error policy"
-	}
-}
-
-func (rc *playbookRunContext) emitStepToBoth(ctx context.Context, nodeEmitter *autoplan.StreamEmitter, rec playbook.StepExecutionRecord) {
-	pbID := rc.req.Playbook.ID()
-	nodeEmitter.EmitStep(ctx, pbID, rec)
-	rc.batchEmitter.EmitStep(ctx, pbID, rec)
 }

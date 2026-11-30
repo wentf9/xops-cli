@@ -22,6 +22,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simstate"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/core/ports/tck"
 )
@@ -58,7 +59,7 @@ func TestInterfaceCompliance(t *testing.T) {
 	_ = ports.AuditSink((*SimAuditSink)(nil))
 	_ = ports.AuditReconciler((*SimAuditCluster)(nil))
 	_ = ports.Clock((*SimClock)(nil))
-	_ = ports.Timer((*memtree.ClockTimer)(nil))
+	_ = ports.Timer((*simstate.ClockTimer)(nil))
 	_ = ports.Entropy((*SeededRand)(nil))
 	_ = ports.EnvPort((*SimEnvPort)(nil))
 	_ = ports.ProcessPort((*SimProcessPort)(nil))
@@ -67,8 +68,6 @@ func TestInterfaceCompliance(t *testing.T) {
 	_ = ports.TerminalPort((*SimTerminalPort)(nil))
 	_ = ports.NativeTTYFDProvider((*SimTerminalPort)(nil))
 	_ = ports.TerminalHandle((*memtree.TerminalHandle)(nil))
-	_ = ports.TerminalHandle((*simTerminalHandle)(nil))
-	_ = ports.SuspendableTerminalHandle((*simTerminalHandle)(nil))
 	_ = ports.InteractionPort((*SimInteractionPort)(nil))
 	_ = ports.SecretPromptCapable((*SimInteractionPort)(nil))
 	_ = ports.PrivilegeEscalationPort((*SimPrivilegeEscalator)(nil))

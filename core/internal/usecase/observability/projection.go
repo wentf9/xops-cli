@@ -13,37 +13,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/usecase/observability/internal/obsprobe"
 )
-
-// ringBuf 是固定容量的泛型环形队列，O(1) 覆盖最旧记录以防止长时运行内存无界增长。
-type ringBuf[T any] struct {
-	items           []T
-	cap, head, size int
-}
-
-func newRingBuf[T any](capacity int) ringBuf[T] {
-	return ringBuf[T]{items: make([]T, capacity), cap: capacity}
-}
-func (r *ringBuf[T]) push(v T) {
-	if r.cap <= 0 {
-		return
-	}
-	if r.size < r.cap {
-		r.items[(r.head+r.size)%r.cap], r.size = v, r.size+1
-		return
-	}
-	r.items[r.head], r.head = v, (r.head+1)%r.cap
-}
-func (r *ringBuf[T]) snapshot() []T {
-	if r.size == 0 {
-		return nil
-	}
-	out := make([]T, r.size)
-	for i := range r.size {
-		out[i] = r.items[(r.head+i)%r.cap]
-	}
-	return out
-}
 
 // Projection 是面向 Phase 5 entry/tui 与诊断面板的实时状态投影聚合器（ADR-010 / Plan P3-T4）：
 //   - 受 core/conc.Nursery 全程监督消费 SystemBus 与多条 OperationStream（0 裸 go、0 goroutine 泄漏）；
@@ -65,9 +36,9 @@ type Projection struct {
 	opOrder, metricKeys           []string
 	ops                           map[string]*OperationView
 	metrics                       map[string]MetricPoint
-	logs                          ringBuf[LogEntry]
-	diags                         ringBuf[DiagnosticRecord]
-	poolEvents                    ringBuf[PoolRecord]
+	logs                          obsprobe.RingBuf[LogEntry]
+	diags                         obsprobe.RingBuf[DiagnosticRecord]
+	poolEvents                    obsprobe.RingBuf[PoolRecord]
 	closeOnce                     sync.Once
 }
 
@@ -97,7 +68,7 @@ func NewProjection(ctx context.Context, cfg ProjectionConfig) (*Projection, erro
 	p := &Projection{
 		nursery: nursery, sub: sub, maxOps: maxOps, maxMetrics: maxMet, initialized: true, notifyCh: make(chan struct{}),
 		ops: make(map[string]*OperationView, min(maxOps, 64)), metrics: make(map[string]MetricPoint, min(maxMet, 64)),
-		logs: newRingBuf[LogEntry](maxLogs), diags: newRingBuf[DiagnosticRecord](maxDiags), poolEvents: newRingBuf[PoolRecord](maxPool),
+		logs: obsprobe.NewRingBuf[LogEntry](maxLogs), diags: obsprobe.NewRingBuf[DiagnosticRecord](maxDiags), poolEvents: obsprobe.NewRingBuf[PoolRecord](maxPool),
 	}
 	if sub != nil {
 		if err := nursery.Go(func(wCtx context.Context) error { p.consumeSystemBus(wCtx, sub); return nil }); err != nil {
@@ -199,7 +170,7 @@ func (p *Projection) applyEventLocked(ev events.Event) error {
 		p.applyOpCompletedLocked(v)
 	case *events.OutputChunkEvent:
 		m := v.Meta()
-		p.logs.push(LogEntry{TraceID: m.TraceID().String(), OperationID: optStringer(m.OperationID()), NodeID: optStringer(m.NodeID()), Stream: v.Stream(), ChunkIndex: v.ChunkIndex(), Data: string(v.Data()), Truncated: v.Truncated(), OccurredAt: m.OccurredAt()})
+		p.logs.Push(LogEntry{TraceID: m.TraceID().String(), OperationID: optStringer(m.OperationID()), NodeID: optStringer(m.NodeID()), Stream: v.Stream(), ChunkIndex: v.ChunkIndex(), Data: string(v.Data()), Truncated: v.Truncated(), OccurredAt: m.OccurredAt()})
 	case *events.StepEvent:
 		p.applyStepLocked(v)
 	case *events.FSMTransitionEvent:
@@ -218,10 +189,10 @@ func (p *Projection) applyEventLocked(ev events.Event) error {
 		p.hasUnknownOutcome = p.hasUnknownOutcome || isOptUnknownOutcome(v.Outcome())
 	case *events.PoolStateEvent:
 		p.gateHalted = p.gateHalted || v.Action() == events.PoolActionGateHalted
-		p.poolEvents.push(PoolRecord{Action: v.Action(), Endpoint: optStringer(v.Endpoint()), ActiveLeases: v.ActiveLeases(), Latency: v.Latency(), Detail: v.Detail(), OccurredAt: v.Meta().OccurredAt()})
+		p.poolEvents.Push(PoolRecord{Action: v.Action(), Endpoint: optStringer(v.Endpoint()), ActiveLeases: v.ActiveLeases(), Latency: v.Latency(), Detail: v.Detail(), OccurredAt: v.Meta().OccurredAt()})
 	case *events.DiagnosticEvent:
 		p.gateHalted = p.gateHalted || v.Code() == "gate_halted"
-		p.diags.push(DiagnosticRecord{Scope: v.Scope(), Severity: v.Severity(), Code: v.Code(), Message: v.Message(), Attrs: v.Attrs(), OccurredAt: v.Meta().OccurredAt()})
+		p.diags.Push(DiagnosticRecord{Scope: v.Scope(), Severity: v.Severity(), Code: v.Code(), Message: v.Message(), Attrs: v.Attrs(), OccurredAt: v.Meta().OccurredAt()})
 	case *events.BusDroppedEvent:
 		p.dropped += v.DroppedDelta()
 	default:
@@ -313,7 +284,7 @@ func (p *Projection) snapshotLocked() ProjectionSnapshot {
 		mets = append(mets, m)
 	}
 	slices.SortFunc(mets, func(a, b MetricPoint) int { return cmp.Compare(a.Key, b.Key) })
-	return ProjectionSnapshot{wire: projectionSnapshotWire{Version: p.version, TotalEvents: p.totalEvents, DroppedEvents: p.dropped, GateHalted: p.gateHalted, HasUnknownOutcome: p.hasUnknownOutcome, ActiveStreams: p.activeStreams, Operations: ops, Metrics: mets, Logs: p.logs.snapshot(), Diagnostics: p.diags.snapshot(), PoolEvents: p.poolEvents.snapshot()}, valid: true}
+	return ProjectionSnapshot{wire: projectionSnapshotWire{Version: p.version, TotalEvents: p.totalEvents, DroppedEvents: p.dropped, GateHalted: p.gateHalted, HasUnknownOutcome: p.hasUnknownOutcome, ActiveStreams: p.activeStreams, Operations: ops, Metrics: mets, Logs: p.logs.Snapshot(), Diagnostics: p.diags.Snapshot(), PoolEvents: p.poolEvents.Snapshot()}, valid: true}
 }
 
 // WaitUpdate 以纯事件驱动阻塞等待投影版本号严格大于 sinceVersion，或 ctx 取消 / Projection 关闭（0 轮询）。

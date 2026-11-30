@@ -11,7 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simstate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -96,12 +96,12 @@ func (s *InventoryStore) advanceLocked(next inventory.Graph, optRev algebraic.Op
 //xops:failclosed
 type JournalStore struct {
 	simBase
-	jm *memtree.JournalMap
+	jm *simstate.JournalMap
 }
 
 // NewJournalStore 创建空白双代传输 Journal 仿真器。
 func NewJournalStore() *JournalStore {
-	return &JournalStore{simBase: newSimBase(), jm: memtree.NewJournalMap()}
+	return &JournalStore{simBase: newSimBase(), jm: simstate.NewJournalMap()}
 }
 
 // CorruptGeneration 将指定 (transferID, generation) 标记为损坏态以供双代损坏隔离崩溃恢复测试。
@@ -184,5 +184,5 @@ func (i *FormatImporter) Import(ctx context.Context, _ string, r io.Reader) (out
 	if err != nil {
 		return out, err
 	}
-	return memtree.ParseCSVImportBundle(i.format, raw)
+	return simstate.ParseCSVImportBundle(i.format, raw)
 }

@@ -1,5 +1,5 @@
-// Package engineutil 提供 core/engine 使用的 100% 无状态纯辅助函数：
-// 涵盖公开哨兵错误与分组映射、枚举文本编解码、配置字段归一化与事件流辅助。
+// Package engineutil 提供 core/engine 使用的 100% 无状态纯辅助函数与公开请求规格：
+// 涵盖公开哨兵错误与分组映射、枚举文本编解码、RequestTTYMode、跨用例请求 DTO、配置字段归一化与事件流辅助。
 //
 // 本包属 LayerCoreEngine 无环内部叶包（0 sshnet/*、0 sync、0 net、0 状态），
 // 构造期协议端口与服务装配归属 core/engine/internal/assembly，生产代码严禁导入 tck 与 sim。

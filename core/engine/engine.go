@@ -55,7 +55,7 @@ type Engine struct {
 // New 校验配置与出站依赖，装配拨号器（含透明 ControlMaster 复用与主机信任观测器）、连接池、安全门控与全部 6 大用例服务。
 // 任意步骤失败均同步回滚已建后台资源，保证零 goroutine 泄漏。
 func New(cfg Config) (eng *Engine, err error) {
-	profile, policy, err := validateBaseConfig(cfg)
+	profile, policy, err := assembly.ValidateBaseConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +63,7 @@ func New(cfg Config) (eng *Engine, err error) {
 	effectiveDisallowFA := cfg.DisallowForwardAgent || profile == gate.PolicyProfileStrictAgent
 	allowNative := profile == gate.PolicyProfileDirectOperator
 	nativeMuxAuth := assembly.NewNativeMuxAuthHub(allowNative)
-	portsIn := toPortsWireInput(cfg, muxActivity, effectiveDisallowFA, allowNative, nativeMuxAuth)
+	portsIn := assembly.ToPortsWireInput(cfg, muxActivity, effectiveDisallowFA, allowNative, nativeMuxAuth)
 	rp, err := assembly.ResolveDefaultPorts(portsIn)
 	if err != nil {
 		return nil, err
@@ -84,7 +84,7 @@ func New(cfg Config) (eng *Engine, err error) {
 			engineutil.RollbackNew(opCancel, p, ownsBus, bus, err)
 		}
 	}()
-	if pCfg, pErr := engineutil.BuildPoolConfig(toPoolConfigInput(cfg, dialer, bus)); pErr != nil {
+	if pCfg, pErr := engineutil.BuildPoolConfig(assembly.ToPoolConfigInput(cfg, dialer, bus)); pErr != nil {
 		return nil, pErr
 	} else if p, err = pool.NewPool(context.Background(), pCfg); err != nil {
 		return nil, engineutil.WrapInitErr("pool", err)
@@ -92,7 +92,7 @@ func New(cfg Config) (eng *Engine, err error) {
 	var onHalt func(gate.HaltInfo)
 	if cfg.OnHalt != nil {
 		userOnHalt := cfg.OnHalt
-		onHalt = func(info gate.HaltInfo) { userOnHalt(haltInfoFromGate(info)) }
+		onHalt = func(info gate.HaltInfo) { userOnHalt(assembly.HaltInfoFromGate(info)) }
 	}
 	if g, err = assembly.BuildGate(assembly.GateWireInput{
 		Profile: profile, Policy: policy, AuditSink: cfg.AuditSink, Reconciler: cfg.Reconciler,
@@ -109,7 +109,7 @@ func New(cfg Config) (eng *Engine, err error) {
 		lifecycle: lifecycle, pool: p, gate: g,
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{},
 	}
-	svcs, err := assembly.AssembleServices(toServicesWireInput(cfg, eng, rp, effectiveDisallowFA))
+	svcs, err := assembly.AssembleServices(assembly.ToServicesWireInput(cfg, eng.gate, eng.pool, eng.bus, rp, effectiveDisallowFA))
 	if err != nil {
 		return nil, err
 	}
@@ -143,10 +143,10 @@ func (e *Engine) IsHalted() bool { return e == nil || !e.initialized || e.gate.I
 func (e *Engine) HaltInfo() (HaltInfo, bool) {
 	if e != nil && e.initialized {
 		if info, ok := e.gate.HaltInfo(); ok {
-			return haltInfoFromGate(info), true
+			return assembly.HaltInfoFromGate(info), true
 		}
 	}
-	return HaltInfo{}, false
+	return zeroVal[HaltInfo](), false
 }
 func (e *Engine) IsClosed() bool {
 	if e == nil || !e.initialized {

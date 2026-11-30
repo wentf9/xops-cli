@@ -240,10 +240,11 @@ func fchmodBeforeBindUnix(filePerm fs.FileMode) func(string, string, syscall.Raw
 func verifyPeerCurrentUserFD(fd uintptr) (PeerCred, error) {
 	cred, err := queryPeerCredFD(fd)
 	if err != nil {
-		return PeerCred{}, err
+		return osfsutil.Zero[PeerCred](), err
 	}
-	if err := osfsutil.ValidateSocketPeerUID(cred.IsValid(), cred.hasUID, cred.uid, uint32(os.Geteuid()), ErrUnauthorizedPeer); err != nil {
-		return PeerCred{}, err
+	uid, hasUID := cred.UID()
+	if err := osfsutil.ValidateSocketPeerUID(cred.IsValid(), hasUID, uid, uint32(os.Geteuid()), ErrUnauthorizedPeer); err != nil {
+		return osfsutil.Zero[PeerCred](), err
 	}
 	return cred, nil
 }

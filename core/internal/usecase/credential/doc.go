@@ -13,7 +13,10 @@
 //   - 严分 OutcomeUnknown（进入 FailedUncertain 零重试零盲删）与 Applied && !Durable
 //     （进入 UncertainDurability 零重试且绝不删新旧凭据），并向 gate.Authorized 上报
 //     *execution.OutcomeUnknown 以保持审计账本忠实；
-//   - 严守六边形边界：全包零 core/osfs 导入、零 core/internal/sshnet 导入、零裸 go 语句与零 nolint 豁免。
+//   - 严守六边形边界：全包零 core/osfs 导入、零 core/internal/sshnet 导入、零裸 go 语句与零 nolint 豁免；
+//   - 内部子包分层：internal/credutil 承载无业务状态的共享辅助（OpEmitter 事件发射、门控请求装配、
+//     有界交互提示、配置 CAS 分类与存储白名单算法），internal/creddoctor 承载只读诊断类型与巡检算法；
+//     本包以类型别名与薄转发函数对外暴露，公开 API 保持不变。
 package credential
 
 import (
@@ -23,13 +26,13 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 )
 
 const (
-	toolCredential           = "credential"
-	randomSecretItemBytes    = 16
-	terminalEventEmitTimeout = 50 * time.Millisecond
-	cleanupEffectTimeout     = 5 * time.Second
+	toolCredential        = "credential"
+	randomSecretItemBytes = 16
+	cleanupEffectTimeout  = 5 * time.Second
 )
 
 // 本包导出的规范哨兵错误，供用例调用方、core/engine 与测试以 errors.Is 精确判定故障类别。
@@ -42,8 +45,8 @@ var (
 	ErrInvalidConfig = domi18n.Sentinel(domi18n.KeyUCCredInvalidConfig)
 	// ErrServiceNotInitialized 表示在零值或未初始化 Service 上调用方法。
 	ErrServiceNotInitialized = domi18n.Sentinel(domi18n.KeyUCCredNotInitialized)
-	// ErrInvalidRequest 表示凭据操作请求参数无效。
-	ErrInvalidRequest = domi18n.Sentinel(domi18n.KeyUCCredInvalidRequest)
+	// ErrInvalidRequest 表示凭据操作请求参数无效（只读重导出 credutil.ErrInvalidRequest，同一哨兵错误值，供内部诊断子包共享）。
+	ErrInvalidRequest = credutil.ErrInvalidRequest
 	// ErrInvalidSecretBox 表示传入的 *secret.SecretBox 为 nil、零值或已销毁。
 	ErrInvalidSecretBox = domi18n.Sentinel(domi18n.KeyUCCredInvalidSecretBox)
 	// ErrVaultControlUnavailable 表示未注入 ports.VaultControlPort，无法执行凭据库生命周期控制。

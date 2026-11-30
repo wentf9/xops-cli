@@ -9,7 +9,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
@@ -35,13 +34,13 @@ func requireMuxInspectClient(runner clikit.SessionRunner) (clikit.MuxInspectClie
 // runSSHBackground 将 `-f` 或 `ForkAfterAuthentication=yes` 请求优先移交至 SpawnDetachedMux 跨进程脱离，
 // 未装配时向后兼容回退至 RunMuxDaemon 钩子；两者均未配置时失败关闭。
 func runSSHBackground(ctx context.Context, rt *clikit.Runtime, parsed SSHCommandArgs, batchMode, jsonOut bool) int {
-	sockOpt, err := parseOptionalControlSocket(parsed.ControlSocket)
+	sockOpt, err := sshfmt.ParseOptionalControlSocket(parsed.ControlSocket)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.ConfigFile, parsed.Policy)
 	initOpts.Quiet = parsed.Diag.Quiet
-	subsystem, cmdArgs := splitSubsystemArgs(parsed.Subsystem, parsed.CommandArgs)
+	subsystem, cmdArgs := sshfmt.SplitSubsystemArgs(parsed.Subsystem, parsed.CommandArgs)
 	if rt.Hooks.SpawnDetachedMux != nil {
 		res, spawnErr := rt.Hooks.SpawnDetachedMux(ctx, clikit.DetachedMuxSpawnRequest{
 			InitOptions: initOpts, Locale: rt.EffectiveLocale(), TargetSpec: parsed.TargetSpec,
@@ -81,7 +80,7 @@ func runSSHMuxControl(ctx context.Context, rt *clikit.Runtime, runner clikit.Ses
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
-	sockOpt, err := parseOptionalControlSocket(parsed.ControlSocket)
+	sockOpt, err := sshfmt.ParseOptionalControlSocket(parsed.ControlSocket)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
@@ -205,18 +204,6 @@ func resolveMuxExitOnForwardFailure(ctx context.Context, client clikit.SSHClient
 	return resolved.Policy().ExitOnForwardFailure(), nil
 }
 
-func parseOptionalControlSocket(raw string) (algebraic.Option[pathalg.LocalSourcePath], error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "none") {
-		return algebraic.None[pathalg.LocalSourcePath](), nil
-	}
-	p, err := pathalg.ParseLocalSourcePath(trimmed)
-	if err != nil {
-		return algebraic.None[pathalg.LocalSourcePath](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldControlSocketPath)), i18n.BoundStr("value", raw))
-	}
-	return algebraic.Some(p), nil
-}
-
 func toReadCloser(r io.Reader) io.ReadCloser {
 	if rc, ok := r.(io.ReadCloser); ok {
 		return rc
@@ -241,14 +228,4 @@ func stopControlMaster(ctx context.Context, client clikit.SSHClient, cm engine.C
 		return err
 	}
 	return nil
-}
-
-func splitSubsystemArgs(isSubsystem bool, cmdArgs []string) (subsystem string, remaining []string) {
-	if !isSubsystem {
-		return "", cmdArgs
-	}
-	if len(cmdArgs) == 0 {
-		return "", nil
-	}
-	return strings.TrimSpace(strings.Join(cmdArgs, " ")), nil
 }

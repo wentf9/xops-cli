@@ -220,12 +220,7 @@ func verifySimTerminalCompat(t *testing.T) {
 	}); !errors.Is(err, ErrFaultInjected) {
 		t.Fatalf("SetHandleSuspendErr 未生效: %v", err)
 	}
-	// 验证失效哨兵拦截：直接构造已过期 simTerminalHandle（不从闭包逃逸借用句柄）。
-	expired := &simTerminalHandle{port: term}
-	expired.expired.Store(true)
-	if err := expired.Suspend(); !errors.Is(err, ports.ErrHandleExpired) {
-		t.Fatalf("过期 simTerminalHandle.Suspend 须返回 ErrHandleExpired，实际: %v", err)
-	}
+	// 失效哨兵拦截（直接构造已过期句柄）随 terminalHandle 定义迁至 simports/terminal_test.go 白盒覆盖。
 }
 
 func verifySimSessionAndMuxInspect(t *testing.T) {

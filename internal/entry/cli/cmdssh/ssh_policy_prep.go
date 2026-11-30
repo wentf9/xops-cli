@@ -203,15 +203,15 @@ func prepareTunnelLaunchContext(
 		resolveFn = resolveViaSSHClient(client)
 	}
 	resolved, pol, err := resolveFn(ctx, engine.ResolveTargetRequest{
-		Target:              parsed.target,
-		CLIOptions:          parsed.cliOpts,
+		Target:              parsed.Target,
+		CLIOptions:          parsed.CLIOpts,
 		AllowDNSResolve:     true,
 		AllowFullAdHocTier4: true,
 	})
 	if err != nil {
 		return tunnelLaunchContext{}, clikit.ExitSSHError, err
 	}
-	clearAll := parsed.cliOpts.ClearAllForwardings().OrElse(false)
+	clearAll := parsed.CLIOpts.ClearAllForwardings().OrElse(false)
 	var bindOpts algebraic.Option[engine.ForwardBindOptions]
 	if pol.IsValid() {
 		clearAll = pol.ClearAllForwardings()
@@ -222,16 +222,16 @@ func prepareTunnelLaunchContext(
 		bindOpts = algebraic.Some(bo)
 	} else {
 		var bErr error
-		if bindOpts, bErr = buildCLIForwardBindOptions(parsed.cliOpts); bErr != nil {
+		if bindOpts, bErr = buildCLIForwardBindOptions(parsed.CLIOpts); bErr != nil {
 			return tunnelLaunchContext{}, clikit.ExitSSHError, bErr
 		}
 	}
-	forwards := filterCLIForwardsByPolicy(parsed.forwards, clearAll)
+	forwards := filterCLIForwardsByPolicy(parsed.Forwards, clearAll)
 	if len(forwards) == 0 {
 		return tunnelLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLITunnelRequiresForward)
 	}
 	return tunnelLaunchContext{
-		rc:       buildPreResolvedRemoteCall(resolved, parsed.target, parsed.cliOpts),
+		rc:       buildPreResolvedRemoteCall(resolved, parsed.Target, parsed.CLIOpts),
 		forwards: forwards,
 		bindOpts: bindOpts,
 	}, clikit.ExitOK, nil

@@ -3,11 +3,8 @@ package automation
 import (
 	"context"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -20,10 +17,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type batchJob struct {
@@ -87,30 +82,12 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	return targets, concurrency, maxOut, nil
 }
 
+// buildBatchBinding 将批量请求与排序目标投影为显式绑定入参，经 autoplan.BuildBatchBinding 编译两步审批操作绑定。
 func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency int, cmdDigest security.Digest, paths []string) (security.OperationBinding, error) {
-	metas := toTargetMetas(targets)
-	nodeIDs := autoplan.ExtractNodeIDStrings(metas)
-	singleNode, singleEP := autoplan.SingleTargetMeta(metas, nodeIDs)
-	params := map[string]string{
-		"concurrency": strconv.Itoa(concurrency),
-		"fail_fast":   strconv.FormatBool(req.FailFast),
-		"node_count":  strconv.Itoa(len(targets)),
-	}
-	if outDir, ok := req.OutputDir.Get(); ok {
-		params["out_dir"] = outDir.String()
-	}
-	if prof, ok := req.ExecutionOverride.Get(); ok {
-		params["execution_override"] = autoplan.FormatLaunchProfile(prof)
-	}
-	planDigest, err := autoplan.DigestTargetPlans(metas)
-	if err != nil {
-		return autoplan.ZeroVal[security.OperationBinding](), err
-	}
-	return security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityExecute, Tool: autoplan.ToolAutomation, Action: "batch_exec",
-		NodeID: singleNode, NodeIDs: nodeIDs, Endpoint: singleEP, CanonicalPaths: paths,
-		CommandDigest: algebraic.Some(cmdDigest), PlanDigest: algebraic.Some(planDigest), Parameters: params,
-	})
+	return autoplan.BuildBatchBinding(autoplan.BatchBindingInput{
+		Targets: toTargetMetas(targets), Concurrency: concurrency, FailFast: req.FailFast,
+		OutputDir: req.OutputDir, ExecutionOverride: req.ExecutionOverride, CommandDigest: cmdDigest,
+	}, paths)
 }
 
 func (s *Service) buildBatchGateRequest(req BatchExecRequest, targets []TargetNode, concurrency int) (gate.GateRequest[security.CapExecute], error) {
@@ -164,7 +141,7 @@ func (s *Service) executeAuthorizedBatch(ctx context.Context, req BatchExecReque
 	startedAt, entered, panicked := s.clock.Now().UTC().Round(0), false, true
 	defer func() {
 		if entered {
-			out, ok, code, msg := batchCompletedFields(report, firstUnknown, gateErr, panicked)
+			out, ok, code, msg := autoplan.BatchCompletedFields(firstUnknown, gateErr, panicked, report.failedCount)
 			emitter.EmitCompleted(ctx, startedAt, out, ok, code, msg)
 		}
 	}()
@@ -183,7 +160,7 @@ func (s *Service) executeAuthorizedBatch(ctx context.Context, req BatchExecReque
 		if firstUnknown != nil {
 			_ = auth.ReportOutcome(firstUnknown)
 		}
-		return classifyBatchRunError(report, firstUnknown, runErr, s.gate.IsHalted())
+		return autoplan.ClassifyBatchRunError(firstUnknown, runErr, s.gate.IsHalted(), report.succeededCount, report.failedCount)
 	})
 	panicked = false
 	return report, gateErr
@@ -267,7 +244,7 @@ func (s *Service) execBatchNode(ctx context.Context, req BatchExecRequest, job b
 			emitter.EmitCompleted(ctx, startedAt, nil, false, "operation_panicked", "batch node execution panicked")
 			return
 		}
-		code, msg := classifyNodeCompletedMeta(res)
+		code, msg := autoplan.BatchNodeCompletedMeta(res.IsValid(), res.Succeeded(), res.IsOutcomeUnknown(), res.errMsg)
 		emitter.EmitCompleted(ctx, startedAt, res.outcome, res.Succeeded(), code, msg)
 	}()
 
@@ -303,100 +280,4 @@ func (s *Service) runSingleNodeCommand(ctx context.Context, req BatchExecRequest
 		stdoutFile: stdoutFile, stderrFile: stderrFile,
 		errMsg: autoplan.ErrString(finalErr, ""), err: finalErr, valid: true,
 	}
-}
-
-// execCommandWithLease 在 pool.WithLease 作用域内执行单条不可变 CommandPlan，
-// 严格执行 WorkDir 写/执行前 TOCTOU 复核，并精确区分 OutcomeNotStarted 与 OutcomeUnknown（严禁重试）。
-func (s *Service) execCommandWithLease(ctx context.Context, connPlan plan.SealedConnectionPlan, cmd execution.CommandPlan, authBinding security.OperationBinding, verifyWorkDir bool, stdout, stderr io.Writer) (execution.ExecutionOutcome, error) {
-	targetHop, ok := connPlan.Target()
-	if !ok {
-		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "target_hop"))
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_plan", err), err
-	}
-	var outcome execution.ExecutionOutcome
-	var enteredLease, started bool
-	leaseErr := s.pool.WithLease(ctx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
-		enteredLease = true
-		var err error
-		outcome, started, err = s.runCommandInLease(leaseCtx, lease, targetHop, cmd, authBinding, verifyWorkDir, stdout, stderr)
-		return err
-	})
-	if !enteredLease {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), leaseErr
-	}
-	if outcome == nil || !outcome.IsValid() {
-		if started {
-			return autoplan.ClassifyPostStartOutcome(ctx, nil, leaseErr), leaseErr
-		}
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "prestart_failed", leaseErr), leaseErr
-	}
-	return outcome, leaseErr
-}
-
-func (s *Service) runCommandInLease(ctx context.Context, lease *pool.Lease, targetHop plan.HopSpec, cmd execution.CommandPlan, authBinding security.OperationBinding, verifyWorkDir bool, stdout, stderr io.Writer) (execution.ExecutionOutcome, bool, error) {
-	if err := verifyCommandWorkDirInLease(ctx, lease, authBinding, verifyWorkDir, cmd.WorkDir()); err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, err
-	}
-	sess, err := lease.OpenSession(ctx)
-	if err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), false, err
-	}
-	defer func() { _ = sess.Close() }()
-	var stdin io.Reader
-	if payload, hasStdin := cmd.StdinPayload(); hasStdin {
-		stdin = strings.NewReader(payload)
-	}
-	if err := sess.Start(ctx, cmd, ports.ExecStreams{Stdin: stdin, Stdout: stdout, Stderr: stderr, Env: autoplan.FilterSendEnv(targetHop, s.env)}); err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), false, err
-	}
-	waitOut, waitErr := sess.Wait(ctx)
-	return autoplan.ClassifyPostStartOutcome(ctx, waitOut, waitErr), true, waitErr
-}
-
-func verifyCommandWorkDirInLease(ctx context.Context, lease *pool.Lease, binding security.OperationBinding, enforce bool, wdOpt algebraic.Option[pathalg.RemotePath]) error {
-	wd, hasWD := wdOpt.Get()
-	if !enforce || !hasWD || !wd.IsValid() {
-		return nil
-	}
-	rfs, err := lease.OpenRemoteFS(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rfs.Close() }()
-	return autoplan.VerifyRemotePathAuthorized(ctx, true, rfs, binding, wd)
-}
-
-func (s *Service) writeNodeOutputsIfConfigured(
-	outDirOpt algebraic.Option[pathalg.LocalDir],
-	nodeID inventory.NodeID,
-	stdout, stderr []byte,
-) (algebraic.Option[pathalg.LocalRootedDest], algebraic.Option[pathalg.LocalRootedDest], error) {
-	noneDest := algebraic.None[pathalg.LocalRootedDest]()
-	outDir, hasOut := outDirOpt.Get()
-	if !hasOut {
-		return noneDest, noneDest, nil
-	}
-	// 加固定非保留前缀 "node-"，防止合法 NodeID（如 con/nul/aux/com1）触发 Windows 保留设备名拒绝。
-	outDest, e1 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stdout.log")
-	errDest, e2 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stderr.log")
-	if err := autoplan.FirstErr(e1, e2); err != nil {
-		return noneDest, noneDest, err
-	}
-	writeBytes := func(w io.Writer, data []byte) error {
-		if len(data) == 0 {
-			return nil
-		}
-		_, err := w.Write(data)
-		return err
-	}
-	err := s.scopedFS.WithRoot(outDir, func(root ports.RootHandle) error {
-		if wErr := root.AtomicReplace(outDest, defaultOutFilePerm, func(w io.Writer) error { return writeBytes(w, stdout) }); wErr != nil {
-			return wErr
-		}
-		return root.AtomicReplace(errDest, defaultOutFilePerm, func(w io.Writer) error { return writeBytes(w, stderr) })
-	})
-	if err != nil {
-		return noneDest, noneDest, err
-	}
-	return algebraic.Some(outDest), algebraic.Some(errDest), nil
 }

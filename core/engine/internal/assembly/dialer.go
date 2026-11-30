@@ -23,7 +23,9 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// DialContextFunc 与 RemoteFSFunc 与 core/engine 保持同构签名，用于构造底层拨号适配链。
+// DialContextFunc 与 RemoteFSFunc 定义底层网络拨号与外置自定义/仿真传输的远端文件系统工厂签名，用于构造底层拨号适配链；
+// 由父包 core/engine 以类型别名重导出。注意：RemoteFSFunc 仅接收协议无关的 ports.TransportConn（不可访问未导出 *ssh.Client），
+// 专用于自定义或仿真 Dialer 覆写；真实 sshnet/sftp 已在 BuildDialerPort 中直接经 dial.Config.OpenRemoteFS 注入 sftp.Open。
 type (
 	DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 	RemoteFSFunc    func(ctx context.Context, conn ports.TransportConn) (ports.RemoteFSPort, error)

@@ -9,7 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
+	"github.com/wentf9/xops-cli/core/internal/sim/simstate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -60,7 +60,7 @@ func (s *KeySigner) Sign(ctx context.Context, key inventory.KeyFingerprint, algo
 	}) {
 		return out, ports.ErrSignerUnavailable
 	}
-	return memtree.SignSimKey("", key, algorithm, data)
+	return simstate.SignSimKey("", key, algorithm, data)
 }
 
 func (s *KeySigner) InspectPrivateKeyFingerprint(ctx context.Context, keyPath inventory.KeyPathSpec, _ algebraic.Option[secret.Ref]) (out inventory.KeyFingerprint, err error) {
@@ -99,7 +99,7 @@ func (t *HostTrust) PreferredAlgorithms(ctx context.Context, ep netaddr.Endpoint
 	if err := t.check(ctx, "trust.algos", ep.IsValid()); err != nil {
 		return nil, err
 	}
-	return withLockRet(&t.simBase, nil, func() []string { return memtree.PreferredAlgosFromKeys(t.trusted[ep.String()]) }), nil
+	return withLockRet(&t.simBase, nil, func() []string { return simstate.PreferredAlgosFromKeys(t.trusted[ep.String()]) }), nil
 }
 
 func (t *HostTrust) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (out ports.HostTrustCheck, err error) {
@@ -108,7 +108,7 @@ func (t *HostTrust) VerifyHostKey(ctx context.Context, req ports.HostTrustReques
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return memtree.BuildHostTrustCheck(req, t.trusted[req.Endpoint().String()], t.revoked[req.Presented().Fingerprint()])
+	return simstate.BuildHostTrustCheck(req, t.trusted[req.Endpoint().String()], t.revoked[req.Presented().Fingerprint()])
 }
 
 func (t *HostTrust) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, _ option.KnownHostsList) error {

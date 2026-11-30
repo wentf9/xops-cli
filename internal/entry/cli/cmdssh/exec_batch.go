@@ -8,7 +8,6 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -30,7 +29,7 @@ func runBatchExec(
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	resolvedTargets, err := resolveBatchTargets(ctx, client, parsed.targets, parsed.cliOpts)
+	resolvedTargets, err := resolveBatchTargets(ctx, client, parsed.Targets, parsed.CLIOpts)
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -41,19 +40,19 @@ func runBatchExec(
 	req := engine.BatchExecRequest{
 		Targets:             resolvedTargets,
 		Selector:            selOpt,
-		CLIOptions:          parsed.cliOpts,
+		CLIOptions:          parsed.CLIOpts,
 		AllowDNSResolve:     true,
 		AllowFullAdHocTier4: true,
-		ExcludeNodes:        parsed.excludeNodes,
-		ExcludeTags:         parsed.excludeTags,
+		ExcludeNodes:        parsed.ExcludeNodes,
+		ExcludeTags:         parsed.ExcludeTags,
 		Command:             cmdPlan,
 		ExecutionOverride:   execOverride,
-		Concurrency:         parsed.concurrency,
-		MaxOutputBytes:      parsed.maxOutputBytes.OrElse(0),
-		OutputDir:           parsed.outputDir,
-		FailFast:            parsed.failFast,
+		Concurrency:         parsed.Concurrency,
+		MaxOutputBytes:      parsed.MaxOutputBytes.OrElse(0),
+		OutputDir:           parsed.OutputDir,
+		FailFast:            parsed.FailFast,
 	}
-	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.stream && !jsonOut)
+	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.Stream && !jsonOut)
 	return sshfmt.RenderBatchExecResult(rt, rep, runErr, jsonOut, streamed)
 }
 
@@ -78,15 +77,15 @@ func resolveBatchTargets(ctx context.Context, client clikit.AutomationClient, sp
 }
 
 func buildBatchSelector(parsed execArgs) (algebraic.Option[playbook.TargetSelector], error) {
-	if !parsed.allNodes && len(parsed.nodeIDs) == 0 && len(parsed.tags) == 0 {
+	if !parsed.AllNodes && len(parsed.NodeIDs) == 0 && len(parsed.Tags) == 0 {
 		return algebraic.None[playbook.TargetSelector](), nil
 	}
 	sel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
-		All:          parsed.allNodes,
-		Nodes:        parsed.nodeIDs,
-		Tags:         parsed.tags,
-		ExcludeNodes: parsed.excludeNodes,
-		ExcludeTags:  parsed.excludeTags,
+		All:          parsed.AllNodes,
+		Nodes:        parsed.NodeIDs,
+		Tags:         parsed.Tags,
+		ExcludeNodes: parsed.ExcludeNodes,
+		ExcludeTags:  parsed.ExcludeTags,
 	})
 	if err != nil {
 		return algebraic.None[playbook.TargetSelector](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIExecSelectorInvalid)
@@ -121,34 +120,4 @@ func executeBatchWithOptionalStream(
 		batchErr = waitErr
 	}
 	return rep, batchErr, streamedChunks.Load()
-}
-
-func appendParsedNodeIDs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.NodeID) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	for _, item := range clikit.SplitCSV(raw) {
-		id, err := inventory.ParseNodeID(item)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))
-		}
-		*dst = append(*dst, id)
-	}
-	return nil
-}
-
-func appendParsedTags(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.Tag) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	for _, item := range clikit.SplitCSV(raw) {
-		tag, err := inventory.ParseTag(item)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))
-		}
-		*dst = append(*dst, tag)
-	}
-	return nil
 }

@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json/jsontext"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -17,28 +16,8 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-type nodesArgs struct {
-	Action                     string                                           `json:"action"`
-	ID                         string                                           `json:"id,omitzero"`
-	Target                     string                                           `json:"target,omitzero"`
-	Host                       algebraic.Option[inventory.Host]                 `json:"host,omitzero"`
-	Identity                   algebraic.Option[inventory.Identity]             `json:"identity,omitzero"`
-	Node                       algebraic.Option[inventory.Node]                 `json:"node,omitzero"`
-	ExpectedRevision           string                                           `json:"expected_revision,omitzero"`
-	GCUnreferencedOldSecrets   bool                                             `json:"gc_unreferenced_old_secrets,omitzero"`
-	DeleteUnusedSecrets        bool                                             `json:"delete_unused_secrets,omitzero"`
-	RequireSecretsUnreferenced bool                                             `json:"require_secrets_unreferenced,omitzero"`
-	CheckVaultSecrets          bool                                             `json:"check_vault_secrets,omitzero"`
-	CheckPrivateKeys           bool                                             `json:"check_private_keys,omitzero"`
-	Format                     string                                           `json:"format,omitzero"`
-	SourceName                 string                                           `json:"source_name,omitzero"`
-	Content                    string                                           `json:"content,omitzero"`
-	Bundle                     algebraic.Option[inventory.ImportBundle]         `json:"bundle,omitzero"`
-	DryRun                     bool                                             `json:"dry_run,omitzero"`
-	ScopeSummary               string                                           `json:"scope_summary,omitzero"`
-	Risk                       algebraic.Option[security.RiskLevel]             `json:"risk,omitzero"`
-	Approval                   algebraic.Option[protocol.ApprovalSubmissionDTO] `json:"approval,omitzero"`
-}
+// nodesArgs 是 MCP nodes 工具入参 DTO 的包内别名（定义下沉至 toolutil.NodesArgs）。
+type nodesArgs = toolutil.NodesArgs
 
 func (r *Registry) callNodes(ctx context.Context, rawArgs jsontext.Value) (protocol.CallToolResult, error) {
 	if r.inventory == nil {
@@ -172,12 +151,7 @@ func (r *Registry) nodesMutate(ctx context.Context, args nodesArgs, risk algebra
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		Revision       ports.Revision          `json:"revision"`
-		Durability     ports.DurabilityOutcome `json:"durability"`
-		DeletedSecrets int                     `json:"deleted_secret_count"`
-		RetainedCount  int                     `json:"retained_secret_count"`
-	}{res.Revision(), res.Durability(), len(res.DeletedSecrets()), len(res.RetainedSecrets())})
+	return toolutil.EncodeMutationResult(res)
 }
 
 func (r *Registry) nodesMutateHost(ctx context.Context, args nodesArgs, expRev algebraic.Option[ports.Revision], risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (ucinv.MutationResult, error) {
@@ -280,28 +254,9 @@ func (r *Registry) nodesInspect(ctx context.Context, args nodesArgs, qReq ucinv.
 
 // nodesResolveAuthorized 将 MCP 暴露的 nodes.resolve 收口进 gate.WithAuthorized[CapInspect] 与审计闭环（ADR-008）。
 func (r *Registry) nodesResolveAuthorized(ctx context.Context, rawTarget string, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
-	target := strings.TrimSpace(rawTarget)
-	if target == "" {
-		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "target"))
-	}
-	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityKindOf[security.CapInspect](),
-		Tool:       protocol.ToolNameNodes,
-		Action:     "resolve",
-		NodeID:     target,
-		Parameters: map[string]string{"target": target},
-	})
+	gReq, err := toolutil.BuildNodesResolveGateRequest(rawTarget, qReq)
 	if err != nil {
-		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
-	}
-	gReq, err := gate.NewGateRequest[security.CapInspect](gate.GateRequestSpec[security.CapInspect]{
-		Binding:      binding,
-		Risk:         qReq.Risk.OrElse(security.RiskSafe),
-		ScopeSummary: "resolve target " + target,
-		Approval:     qReq.Approval,
-	})
-	if err != nil {
-		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+		return protocol.CallToolResult{}, err
 	}
 	var resolved ucinv.ResolvedTarget
 	if err := gate.WithAuthorized[security.CapInspect](ctx, r.gate, gReq, func(authCtx context.Context, _ gate.Authorized[security.CapInspect]) error {
@@ -311,18 +266,7 @@ func (r *Registry) nodesResolveAuthorized(ctx context.Context, rawTarget string,
 	}); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	hops := resolved.Plan().Hops().Slice()
-	endpoints := make([]string, 0, len(hops))
-	for _, h := range hops {
-		endpoints = append(endpoints, h.Endpoint().String())
-	}
-	return protocol.NewToolSuccessResult(struct {
-		NodeID     string            `json:"node_id"`
-		OriginKind option.OriginKind `json:"origin_kind"`
-		PlanDigest string            `json:"plan_digest"`
-		HopCount   int               `json:"hop_count"`
-		Endpoints  []string          `json:"endpoints"`
-	}{resolved.NodeID(), resolved.OriginKind(), resolved.Plan().PlanDigest().String(), len(hops), endpoints})
+	return toolutil.EncodeResolvedTarget(resolved)
 }
 
 func (r *Registry) nodesImport(
@@ -336,25 +280,13 @@ func (r *Registry) nodesImport(
 			Formats []string `json:"formats"`
 		}{r.inventory.SupportedImportFormats()})
 	}
-	srcReq := ucinv.ImportSourceRequest{
-		Format:     args.Format,
-		SourceName: args.SourceName,
-		Bundle:     args.Bundle,
-		Risk:       risk,
-		Approval:   approval,
-	}
-	if args.Content != "" {
-		srcReq.Reader = strings.NewReader(args.Content)
-	}
+	srcReq := toolutil.BuildImportSourceRequest(args, risk, approval)
 	if args.Action == "plan_import" {
 		prev, err := r.inventory.PlanImport(ctx, srcReq)
 		if err != nil {
 			return protocol.CallToolResult{}, err
 		}
-		return protocol.NewToolSuccessResult(struct {
-			BaseRevision ports.Revision         `json:"base_revision"`
-			Report       inventory.ImportReport `json:"report"`
-		}{prev.BaseRevision(), prev.Report()})
+		return toolutil.EncodeImportPreview(prev)
 	}
 	expRev, err := toolutil.ParseOptionalRevision(args.ExpectedRevision)
 	if err != nil {
@@ -369,10 +301,5 @@ func (r *Registry) nodesImport(
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		Applied    bool                                      `json:"applied"`
-		Revision   ports.Revision                            `json:"revision"`
-		Durability algebraic.Option[ports.DurabilityOutcome] `json:"durability,omitzero"`
-		Report     inventory.ImportReport                    `json:"report"`
-	}{res.Applied(), res.Revision(), res.Durability(), res.Report()})
+	return toolutil.EncodeImportResult(res)
 }

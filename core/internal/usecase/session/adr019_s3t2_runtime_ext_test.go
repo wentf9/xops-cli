@@ -516,7 +516,7 @@ func TestADR019_D3Q1_HeadlessTTAndOpenPTYFailClosed(t *testing.T) {
 	}
 }
 
-// TestADR019_C1_EscapeFilterEndToEndDisconnectSuspendChannelsHelp 验证 relay.go 内联挂载 EscapeFilter：
+// TestADR019_C1_EscapeFilterEndToEndDisconnectSuspendChannelsHelp 验证 sessrt/relay_terminal.go（由 sessrt.RunRawTerminalSession 驱动）内联挂载 EscapeFilter：
 // ~. 返回 255、~^Z 校验后挂起并重发 ResizePTY、~# 输出 Lease.ActiveChannels、~? 输出预渲染帮助。
 func TestADR019_C1_EscapeFilterEndToEndDisconnectSuspendChannelsHelp(t *testing.T) {
 	defer goleak.VerifyNone(t)

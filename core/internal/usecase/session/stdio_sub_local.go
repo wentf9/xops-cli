@@ -10,29 +10,22 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// StdioForwardRequest 描述 OpenSSH `-W host:port` 标准输入输出隧道转发用例的强类型输入（ADR-019 A3）。
-// TargetTemplate 在目标解析完成后按目标跳板展开 %h/%p 并经 netaddr.ParseHostPort 强校验。
-type StdioForwardRequest struct {
-	Plan            plan.SealedConnectionPlan
-	TargetTemplate  string
-	NodeID          string
-	Stdin           io.Reader
-	Stdout          io.Writer
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
-}
+// StdioForwardRequest / SubsystemRequest / LocalCommandRequest 重导出 stdio 转发、子系统与本机 LocalCommand 强类型请求。
+type (
+	StdioForwardRequest = sessapi.StdioForwardRequest
+	SubsystemRequest    = sessapi.SubsystemRequest
+	LocalCommandRequest = sessapi.LocalCommandRequest
+)
 
 // RunStdioForward 执行 `-W host:port` 标准输入输出转发（ADR-019 A3）：
 //   - 延迟展开 %h/%p 并经 netaddr.ParseHostPort 校验最终目标；
@@ -96,25 +89,6 @@ func (s *Service) runLeasedStdioForward(ctx context.Context, connPlan plan.Seale
 	return outcome, leaseErr
 }
 
-// SubsystemRequest 描述经 RFC 4254 subsystem 请求启动远端 SSH 子系统（-s / SessionType=subsystem）的强类型输入（ADR-019 C1）。
-type SubsystemRequest struct {
-	Plan                 plan.SealedConnectionPlan
-	Subsystem            string
-	NodeID, Term         string
-	ExtraEnv             map[string]string
-	Stdin                io.Reader
-	Stdout, Stderr       io.Writer
-	RequestTTY           RequestTTYMode
-	EscapeChar           algebraic.Option[option.EscapeCharSpec]
-	EscapeHelpText       string
-	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
-	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
-	ExplicitForwardAgent bool
-	Risk                 algebraic.Option[security.RiskLevel]
-	Approval             algebraic.Option[gate.ApprovalSubmission]
-	OperationStream      *events.OperationStream
-}
-
 // RunSubsystem 经 gate.WithAuthorized[security.CapExecute]（默认 RiskModerate）包裹 pool.WithLease
 // 启动指定远端 SSH 子系统（通过具名可选接口 ports.SubsystemRemoteSession，不支持时失败关闭返回 ports.ErrUnsupported）。
 func (s *Service) RunSubsystem(ctx context.Context, req SubsystemRequest) (execution.ExecutionOutcome, error) {
@@ -134,23 +108,6 @@ func (s *Service) RunSubsystem(ctx context.Context, req SubsystemRequest) (execu
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent, explicitForwardAgent: req.ExplicitForwardAgent,
 		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	})
-}
-
-// LocalCommandRequest 描述显式 CLI ssh 路径下受控零 Shell 执行 LocalCommand 的强类型输入（ADR-019 C2）：
-// 必须显式设置 ExplicitCLI=true（零值失败关闭），并满足 Policy.PermitLocalCommand()==true 且 Policy.LocalCommand().IsSome()。
-type LocalCommandRequest struct {
-	ExplicitCLI     bool
-	Plan            plan.SealedConnectionPlan
-	Policy          option.EffectivePolicy
-	NodeID          string
-	TunnelDevice    string                                        // 可选：已建立的本地 TUN 网卡名；无 TUN 时为空或 "NONE"
-	OnAuthorized    func(authCtx context.Context) (string, error) // 可选：在 outer gate 获批后、阶段 2 展开前执行的连建/TUN 回调（如 pool.WithLease），返回实得 TUN 设备名
-	ResolveExecPath func(name string) (string, error)             // 可选：当 argv[0] 非绝对路径时用于阶段 1 冻结绝对可执行路径（防 PATH TOCTOU）
-	Timeout         algebraic.Option[algebraic.Duration]          // 可选：本机子进程超时
-	MaxOutputBytes  algebraic.Option[uint64]                      // 可选：本机子进程输出截断上限（默认 1 MiB）
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
 }
 
 // ExecuteLocalCommand 严格按 ADR-019 C2 两阶段受控执行本机 LocalCommand（零 Shell）：

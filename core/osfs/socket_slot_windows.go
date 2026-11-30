@@ -158,32 +158,33 @@ func queryPeerCredFD(fd uintptr) (PeerCred, error) {
 		(*byte)(unsafe.Pointer(&peerPID)), uint32(unsafe.Sizeof(peerPID)), &bytesReturned, nil, 0)
 	if err != nil {
 		if errors.Is(err, windows.WSAEOPNOTSUPP) || errors.Is(err, windows.WSAEINVAL) || errors.Is(err, windows.WSAENOPROTOOPT) {
-			return PeerCred{}, osfsutil.WrapS(ErrUnauthorizedPeer, osfsutil.WrapS(ErrUnsupportedPeerCred, err))
+			return osfsutil.Zero[PeerCred](), osfsutil.WrapS(ErrUnauthorizedPeer, osfsutil.WrapS(ErrUnsupportedPeerCred, err))
 		}
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "WSAIoctl(SIO_AF_UNIX_GETPEERPID)")
+		return osfsutil.Zero[PeerCred](), osfsutil.WrapOp(ErrUnauthorizedPeer, err, "WSAIoctl(SIO_AF_UNIX_GETPEERPID)")
 	}
 	if (bytesReturned != 0 && bytesReturned != uint32(unsafe.Sizeof(peerPID))) || peerPID == 0 {
-		return PeerCred{}, osfsutil.ErrField(ErrUnauthorizedPeer, "peer_pid")
+		return osfsutil.Zero[PeerCred](), osfsutil.ErrField(ErrUnauthorizedPeer, "peer_pid")
 	}
-	return PeerCred{pid: peerPID, hasPID: true, valid: true}, nil
+	return osfsutil.NewPeerCred(0, 0, peerPID, false, false, true), nil
 }
 
 // verifyPeerCurrentUserFD 在 Windows 上核验对端进程令牌用户 SID 与当前进程一致（fail-closed）。
 func verifyPeerCurrentUserFD(fd uintptr) (PeerCred, error) {
 	cred, err := queryPeerCredFD(fd)
-	if err != nil || cred.pid == uint32(os.Getpid()) {
+	peerPID, _ := cred.PID()
+	if err != nil || peerPID == uint32(os.Getpid()) {
 		return cred, err
 	}
 	currSID, err := CurrentProcessUserSID()
 	if err != nil {
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "CurrentProcessUserSID")
+		return osfsutil.Zero[PeerCred](), osfsutil.WrapOp(ErrUnauthorizedPeer, err, "CurrentProcessUserSID")
 	}
-	peerSID, err := ProcessUserSID(cred.pid)
+	peerSID, err := ProcessUserSID(peerPID)
 	if err != nil {
-		return PeerCred{}, osfsutil.WrapOp(ErrUnauthorizedPeer, err, "ProcessUserSID")
+		return osfsutil.Zero[PeerCred](), osfsutil.WrapOp(ErrUnauthorizedPeer, err, "ProcessUserSID")
 	}
 	if !peerSID.IsValid() || !currSID.IsValid() || !peerSID.Equals(currSID) {
-		return PeerCred{}, domi18n.EF(ErrUnauthorizedPeer, domi18n.KeyOSFSPeerSIDMismatch, domi18n.Uint64("pid", uint64(cred.pid)))
+		return osfsutil.Zero[PeerCred](), domi18n.EF(ErrUnauthorizedPeer, domi18n.KeyOSFSPeerSIDMismatch, domi18n.Uint64("pid", uint64(peerPID)))
 	}
 	return cred, nil
 }

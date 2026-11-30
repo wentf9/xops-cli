@@ -147,14 +147,14 @@ func TestNormalizeWin32LongPathDeterministic(t *testing.T) {
 
 // TestUnknownSocketPeerPolicyFailsClosed 在白盒包内验证未知枚举值 SocketPeerPolicy(99) 严格失败关闭。
 func TestUnknownSocketPeerPolicyFailsClosed(t *testing.T) {
-	badPolicy := SocketPeerPolicy(99)
+	badPolicy := osfsutil.SocketPeerPolicyFromCode(99)
 	if badPolicy.IsValid() || badPolicy.String() != "invalid" || badPolicy.Effective() != SocketPeerOwnerOnly {
 		t.Fatalf("未知 SocketPeerPolicy 必须 fail-closed: valid=%v str=%q eff=%v", badPolicy.IsValid(), badPolicy.String(), badPolicy.Effective())
 	}
 	sockPath, err := ValidateControlSocketPath(filepath.Join(t.TempDir(), "u.sock"))
 	if err != nil {
 		// 若宿主 $TMPDIR 超过 sun_path 上限则改用纯校验路径验证入口拦截。
-		sockPath = ControlSocketPath{dir: ".", name: "u.sock", native: "u.sock", valid: true}
+		sockPath = osfsutil.AssembleControlSocketPath(".", "u.sock", "u.sock")
 	}
 	called := false
 	if err := WithSocketSlot(context.Background(), sockPath, SocketSlotOptions{PeerPolicy: badPolicy}, func(*SocketSlot) error {

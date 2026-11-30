@@ -1,78 +1,26 @@
 package session
 
 import (
-	"bytes"
 	"context"
 	"strconv"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// OpenPTYRequest 描述在连接池世代 SlotMap 上创建跨请求持久 PTY 会话的强类型输入（ADR-009 / P3-T2）。
-type OpenPTYRequest struct {
-	Plan            plan.SealedConnectionPlan
-	NodeID, Term    string
-	Size            algebraic.Option[ports.TerminalSize]
-	MaxBufferBytes  int
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
-}
-
-// PTYReadRequest 描述从指定世代 PTY 句柄读取缓冲输出的请求参数。
-type PTYReadRequest struct {
-	Handle   plan.ManagedHandle[plan.KindPTY]
-	MaxBytes int  // 0 默认 64 KiB
-	Wait     bool // true 时事件驱动等待新输出、EOF 或取消/吊销
-}
-
-// PTYReadResult 封装单次 ReadPTY 的不可变输出快照；零值恒无效并失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type PTYReadResult struct {
-	data         []byte
-	eof, valid   bool
-	droppedBytes uint64
-}
-
-func (r PTYReadResult) IsValid() bool        { return r.valid }
-func (r PTYReadResult) IsZero() bool         { return !r.valid }
-func (r PTYReadResult) Data() []byte         { return bytes.Clone(r.data) }
-func (r PTYReadResult) EOF() bool            { return r.valid && r.eof }
-func (r PTYReadResult) DroppedBytes() uint64 { return r.droppedBytes }
-
-// PTYStatus 表示持久 PTY 句柄的不可变只读状态快照；零值恒无效并失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type PTYStatus struct {
-	handleStatus     pool.HandleStatus
-	term             string
-	size             ports.TerminalSize
-	bufferedBytes    int
-	droppedBytes     uint64
-	eof, active, val bool
-}
-
-func (st PTYStatus) IsValid() bool                   { return st.val && st.handleStatus.IsValid() }
-func (st PTYStatus) IsZero() bool                    { return !st.IsValid() }
-func (st PTYStatus) HandleStatus() pool.HandleStatus { return st.handleStatus }
-func (st PTYStatus) Term() string                    { return st.term }
-func (st PTYStatus) Size() ports.TerminalSize        { return st.size }
-func (st PTYStatus) BufferedBytes() int              { return st.bufferedBytes }
-func (st PTYStatus) DroppedBytes() uint64            { return st.droppedBytes }
-func (st PTYStatus) EOF() bool                       { return st.val && st.eof }
-func (st PTYStatus) Active() bool                    { return st.IsValid() && st.active }
+// OpenPTYRequest / PTYReadRequest / PTYReadResult / PTYStatus 重导出持久 PTY 强类型请求与结果快照。
+type (
+	OpenPTYRequest = sessapi.OpenPTYRequest
+	PTYReadRequest = sessapi.PTYReadRequest
+	PTYReadResult  = sessapi.PTYReadResult
+	PTYStatus      = sessapi.PTYStatus
+)
 
 type ptyResource interface {
 	pool.ManagedResource
@@ -97,9 +45,9 @@ func (a *managedPTYAdapter) Close() error {
 func (a *managedPTYAdapter) read(ctx context.Context, maxBytes int, wait bool) (PTYReadResult, error) {
 	snap, err := a.inner.Read(ctx, maxBytes, wait)
 	if err != nil {
-		return PTYReadResult{}, err
+		return sessplan.ZeroVal[PTYReadResult](), err
 	}
-	return PTYReadResult{data: snap.Data, eof: snap.EOF, droppedBytes: snap.DroppedBytes, valid: true}, nil
+	return sessapi.NewPTYReadResult(snap.Data, snap.EOF, snap.DroppedBytes), nil
 }
 func (a *managedPTYAdapter) write(ctx context.Context, data []byte) (int, error) {
 	return a.inner.Write(ctx, data)
@@ -112,10 +60,7 @@ func (a *managedPTYAdapter) signal(ctx context.Context, sig string) error {
 }
 func (a *managedPTYAdapter) snapshot(hs pool.HandleStatus) PTYStatus {
 	st := a.inner.StateSnapshot(hs.Active())
-	return PTYStatus{
-		handleStatus: hs, term: st.Term, size: st.Size, bufferedBytes: st.BufferedBytes,
-		droppedBytes: st.DroppedBytes, eof: st.EOF, active: st.Active, val: true,
-	}
+	return sessapi.NewPTYStatus(hs, st.Term, st.Size, st.BufferedBytes, st.DroppedBytes, st.EOF, st.Active)
 }
 
 // OpenPTY 在连接池世代 SlotMap 上创建跨请求持久 PTY 会话并返回强类型 ManagedHandle[plan.KindPTY]：

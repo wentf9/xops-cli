@@ -6,7 +6,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"sync/atomic"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -36,7 +35,7 @@ func (h *rootHandle) WithLockedFile(ctx context.Context, dest pathalg.LocalRoote
 	}); err != nil {
 		return err
 	}
-	return runWithLockedFile(f, dest.Base(), fn)
+	return runWithLockedFile(f, dest.Base(), func(lf ports.LockedFile) error { return fn(lf) })
 }
 
 // TryWithLockedFile 非阻塞尝试获取文件锁并校验 SameFile；锁忙立即返回 (false, nil)。
@@ -51,42 +50,25 @@ func (h *rootHandle) TryWithLockedFile(dest pathalg.LocalRootedDest, mode ports.
 	if err != nil || !acquired {
 		return false, err
 	}
-	return true, runWithLockedFile(f, dest.Base(), fn)
+	return true, runWithLockedFile(f, dest.Base(), func(lf ports.LockedFile) error { return fn(lf) })
 }
 
 //xops:syncclosure
-func runWithLockedFile(f *os.File, baseName string, fn func(f ports.LockedFile) error) (retErr error) {
-	var active atomic.Bool
-	active.Store(true)
-	defer func() {
-		active.Store(false)
-		retErr = errors.Join(retErr, osfsutil.MapOSError(errors.Join(unlockFileOS(f), f.Close())))
-	}()
-	return fn(osfsutil.NewLockedFile(f, baseName, &active))
+//xops:borrowed
+func runWithLockedFile(f *os.File, baseName string, fn func(f ports.LockedFile) error) error {
+	return osfsutil.RunWithLockedFile(f, baseName, func() error { return errors.Join(unlockFileOS(f), f.Close()) }, func(lf ports.LockedFile) error { return fn(lf) })
 }
 
 func (h *rootHandle) tryAcquireLockedHandle(dest pathalg.LocalRootedDest, mode ports.LockMode, create bool, perm fs.FileMode) (*os.File, bool, error) {
 	op := osfsutil.PickIf(create, leafOpLockCreate, osfsutil.PickIf(mode == ports.LockExclusive, leafOpLockRW, leafOpLockRO))
 	createPerm := osfsutil.PickIf(create, osfsutil.SanitizeFilePerm(perm, defaultFilePerm), 0)
-	for range maxSameFileLockRetries {
-		f, err := openLeafInRootOS(h.root, dest, op, createPerm)
-		if err != nil {
-			return nil, false, err
-		}
-		if lockErr := tryLockFileOS(f, mode == ports.LockExclusive); lockErr != nil {
-			_ = f.Close()
-			return nil, false, osfsutil.PickIf[error](errors.Is(lockErr, ports.ErrLockBusy), nil, osfsutil.MapOSError(lockErr))
-		}
-		same, vErr := verifyRegularSameFile(h.root, dest.String(), f, true)
-		if vErr == nil && same {
-			return f, true, nil
-		}
-		_ = errors.Join(unlockFileOS(f), f.Close())
-		if vErr != nil {
-			return nil, false, vErr
-		}
-	}
-	return nil, false, domi18n.EF(ErrSameFileMismatch, domi18n.KeyOSFSLockTargetReplaced, domi18n.BoundStr("path", dest.String()))
+	return osfsutil.AcquireLockedHandle(dest.String(), maxSameFileLockRetries,
+		func() (*os.File, error) { return openLeafInRootOS(h.root, dest, op, createPerm) },
+		func(f *os.File) error { return tryLockFileOS(f, mode == ports.LockExclusive) },
+		func(f *os.File) (bool, error) { return verifyRegularSameFile(h.root, dest.String(), f, true) },
+		func(f *os.File) { _ = f.Close() },
+		func(f *os.File) { _ = errors.Join(unlockFileOS(f), f.Close()) },
+		ErrSameFileMismatch)
 }
 
 // SidecarLockDest 为目标文件构造同目录旁路锁路径 <name>.lock（ADR-007）。
@@ -175,17 +157,6 @@ func AtomicReplaceWithSidecarLock(ctx context.Context, root ports.RootHandle, de
 	return osfsutil.AtomicReplaceWithSidecarLock(ctx, root, dest, perm, func(w io.Writer) error { return fn(w) })
 }
 
-func checkLstatKind(root *os.Root, rel string, wantDir, allowMissing bool) (os.FileInfo, error) {
-	lst, err := root.Lstat(rel)
-	if err != nil {
-		return nil, osfsutil.PickIf[error](allowMissing && errors.Is(err, os.ErrNotExist), nil, osfsutil.MapOSError(err))
-	}
-	if err := osfsutil.CheckLstatInfo(rel, lst, wantDir); err != nil {
-		return nil, err
-	}
-	return lst, nil
-}
-
 func verifyRegularSameFile(root *os.Root, rel string, f *os.File, allowMissing bool) (bool, error) {
 	openSt, err := f.Stat()
 	if err != nil {
@@ -194,7 +165,7 @@ func verifyRegularSameFile(root *os.Root, rel string, f *os.File, allowMissing b
 	if !openSt.Mode().IsRegular() {
 		return false, domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotRegularFile, domi18n.BoundStr("path", rel))
 	}
-	pathSt, err := checkLstatKind(root, rel, false, allowMissing)
+	pathSt, err := osfsutil.CheckLstatKind(root, rel, false, allowMissing)
 	if err != nil || pathSt == nil {
 		return false, err
 	}

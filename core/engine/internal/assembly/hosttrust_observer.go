@@ -2,7 +2,8 @@
 // 包括主机密钥信任只读观测器（HostTrustObserver）、默认协议端口补齐（sshnet/*）、
 // 拨号器适配链（ControlMaster 复用与可选 RemoteFS 覆写）、ControlMaster 活跃事件桥接（MuxActivityHub）、
 // 入站原生 OpenSSH Mux 晚绑定门控授权桥接（NativeMuxAuthHub，ADR-019 D3）、
-// 安全门控接线（BuildGate）、在途操作生命周期管理（OpLifecycle）以及 6 大用例服务装配。
+// 安全门控接线（BuildGate）、在途操作生命周期管理（OpLifecycle）、6 大用例服务装配，
+// 以及 Engine/MCP 配置规格与公开安全策略值类型（PolicyProfile/NoElicitFallback/SSHPolicyPlan/HaltInfo）。
 //
 // 本包属 LayerCoreEngine 装配与基础设施子包，生产源码严格零导入 core/ports/tck 与 core/internal/sim。
 package assembly

@@ -9,9 +9,9 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -76,14 +76,7 @@ var (
 )
 
 // TerminalHooks 提供可选的宿主终端接管/释放/恢复生命周期钩子，供组合根与无头测试观测终端状态确定性收尾。
-type TerminalHooks struct {
-	// OnEnter 在启动 Bubble Tea 程序前调用（可选）。
-	OnEnter func() error
-	// OnRelease 在 TUI 完整排空并临时让出终端给交互会话（如 SSH/SFTP）前调用（可选）。
-	OnRelease func() error
-	// OnRestore 在 TUI 正常退出、Ctrl+C、ctx 取消或发生错误后无条件执行（幂等确定性恢复，可选）。
-	OnRestore func() error
-}
+type TerminalHooks = tuiview.TerminalHooks
 
 // TakeoverRequest 描述从 TUI 工作台触发交互式终端接管（如切入 SSH 或 SFTP 会话）的目标上下文。
 type TakeoverRequest struct {
@@ -159,79 +152,31 @@ type Config struct {
 }
 
 func validateConfig(cfg Config) error {
-	if cfg.Engine == nil && cfg.Projection == nil && cfg.SystemBus == nil && len(cfg.OperationStreams) == 0 {
-		return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigNoSource)
-	}
-	if cfg.InitialView != ViewInvalid && !cfg.InitialView.IsValid() {
-		return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigInvalidView, i18n.Int("view", int(cfg.InitialView)))
-	}
-	if cfg.InitialWidth < 0 || cfg.InitialHeight < 0 || cfg.MaxLogLines < 0 || cfg.MaxStreamBuffer < 0 ||
-		cfg.MetricsMaxSamples < 0 || cfg.MetricsMaxSamples > metricsBatchMaxSamples ||
-		cfg.MetricsTopProcesses < 0 || cfg.LogTailLines < 0 {
-		return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigOutOfBounds)
-	}
-	if err := cfg.CLIOptions.Validate(); err != nil {
-		return i18n.WrapS(ErrInvalidConfig, err, i18n.KeyTUIConfigInvalidCLIOpts)
-	}
-	if err := validateOptionalStreamConfig(cfg); err != nil {
-		return err
-	}
-	for i, s := range cfg.OperationStreams {
-		if s == nil {
-			return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigNilOpStream, i18n.Int("index", i))
-		}
-	}
-	return nil
+	return tuiview.ValidateConfig(tuiview.ConfigValidationInput{
+		HasSource:           cfg.Engine != nil || cfg.Projection != nil || cfg.SystemBus != nil || len(cfg.OperationStreams) > 0,
+		ViewRaw:             int(cfg.InitialView),
+		ViewInvalid:         cfg.InitialView != ViewInvalid && !cfg.InitialView.IsValid(),
+		InitialWidth:        cfg.InitialWidth,
+		InitialHeight:       cfg.InitialHeight,
+		MaxLogLines:         cfg.MaxLogLines,
+		MaxStreamBuffer:     cfg.MaxStreamBuffer,
+		MetricsMaxSamples:   cfg.MetricsMaxSamples,
+		MetricsBatchCap:     metricsBatchMaxSamples,
+		MetricsTopProcesses: cfg.MetricsTopProcesses,
+		LogTailLines:        cfg.LogTailLines,
+		CLIOptions:          cfg.CLIOptions,
+		MetricsInterval:     cfg.MetricsInterval,
+		DefaultLogTarget:    cfg.DefaultLogTarget,
+		OperationStreams:    cfg.OperationStreams,
+		ErrInvalidConfig:    ErrInvalidConfig,
+	})
 }
 
-func validateOptionalStreamConfig(cfg Config) error {
-	if iv, ok := cfg.MetricsInterval.Get(); ok && !iv.IsPositive() {
-		return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigMetricsInterval)
-	}
-	if lt, ok := cfg.DefaultLogTarget.Get(); ok && !lt.IsValid() {
-		return i18n.EF(ErrInvalidConfig, i18n.KeyTUIConfigInvalidLogTarget)
-	}
-	return nil
-}
-
-// resolveCatalog 返回有效只读双语词库；若未注入则回退纯内存内置 embed.FS 词库（零触盘、零全局状态）。
-func resolveCatalog(cat *i18n.Catalog) *i18n.Catalog {
-	if cat.IsValid() {
-		return cat
-	}
-	loaded, err := i18n.LoadCatalog()
-	if err != nil {
-		return nil
-	}
-	return loaded
-}
-
-// resolveCatalogOrLoad 为 Run 入口加载或复用只读双语词库，失败时返回结构化错误而非静默降级。
+func resolveCatalog(cat *i18n.Catalog) *i18n.Catalog { return tuiview.ResolveCatalog(cat) }
 func resolveCatalogOrLoad(cat *i18n.Catalog) (*i18n.Catalog, error) {
-	if cat.IsValid() {
-		return cat, nil
-	}
-	return i18n.LoadCatalog()
+	return tuiview.ResolveCatalogOrLoad(cat)
 }
-
-// resolveLocale 返回有效界面语言；零值或无效值默认回退英文（domi18n.LocaleEn）。
-func resolveLocale(loc domi18n.Locale) domi18n.Locale {
-	if loc.IsValid() {
-		return loc
-	}
-	return domi18n.LocaleEn
-}
-
-// zeroVal 返回类型 T 的零值，用于在错误返回路径替代对跨包 //xops:opaque 类型的空复合字面量构造。
-func zeroVal[T any]() (z T) { return z }
-
+func resolveLocale(loc domi18n.Locale) domi18n.Locale { return tuiview.ResolveLocale(loc) }
 func resolveDefaultLogTarget(cfg Config) (engine.LogTarget, error) {
-	if lt, ok := cfg.DefaultLogTarget.Get(); ok {
-		return lt, nil
-	}
-	rp, err := pathalg.ParseAbsRemotePath(defaultRemoteLogPath)
-	if err != nil {
-		return zeroVal[engine.LogTarget](), err
-	}
-	return engine.NewFileLogTarget(rp)
+	return tuiview.ResolveDefaultLogTarget(cfg.DefaultLogTarget, defaultRemoteLogPath)
 }

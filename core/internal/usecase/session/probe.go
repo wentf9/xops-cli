@@ -3,73 +3,20 @@ package session
 import (
 	"context"
 	"fmt"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ProbeShellRequest 描述远端 2 阶段默认 Shell 方言与解释器探测用例的强类型输入（P3-T2）。
-type ProbeShellRequest struct {
-	Plan            plan.SealedConnectionPlan
-	NodeID          string
-	Timeout         algebraic.Option[algebraic.Duration]
-	Risk            algebraic.Option[security.RiskLevel]
-	Approval        algebraic.Option[gate.ApprovalSubmission]
-	OperationStream *events.OperationStream
-}
-
-func (s *Service) probePrivilegeOuterDialect(ctx context.Context, lease *pool.Lease) (execution.LaunchDialect, error) {
-	raw, err := s.cfg.ShellProbe.ProbeShell(ctx, lease)
-	if err != nil {
-		return execution.DialectUnknown, err
-	}
-	norm, err := sessplan.NormalizeShellProbeResult(raw)
-	if err != nil {
-		return execution.DialectUnknown, err
-	}
-	if err := sessplan.ValidatePrivilegeOuterDialect(norm.Dialect()); err != nil {
-		return norm.Dialect(), err
-	}
-	return norm.Dialect(), nil
-}
-
-func (s *Service) probeAutoPrivilegeOnLease(ctx context.Context, lease *pool.Lease, hintDialect execution.LaunchDialect) (ports.PrivilegeMethod, execution.LaunchDialect, error) {
-	dialect := hintDialect
-	if dialect == execution.DialectUnknown && s.cfg.ShellProbe != nil {
-		probed, err := s.probePrivilegeOuterDialect(ctx, lease)
-		if err != nil {
-			return ports.PrivilegeMethodInvalid, execution.DialectUnknown, err
-		}
-		dialect = probed
-	}
-	probePlan, err := sessplan.BuildPrivilegeAutoProbePlan(dialect)
-	if err != nil {
-		return ports.PrivilegeMethodInvalid, dialect, err
-	}
-	sess, err := lease.OpenSession(ctx)
-	if err != nil {
-		return ports.PrivilegeMethodInvalid, dialect, err
-	}
-	defer func() { _ = sess.Close() }()
-	outBuf := sessplan.NewBoundedBuffer(sessplan.MaxAutoPrivilegeProbeBytes)
-	if err := sess.Start(ctx, probePlan, ports.ExecStreams{Stdout: outBuf, Stderr: io.Discard}); err != nil {
-		return ports.PrivilegeMethodInvalid, dialect, err
-	}
-	if _, err := sess.Wait(ctx); err != nil {
-		return ports.PrivilegeMethodInvalid, dialect, err
-	}
-	method, err := sessplan.ParsePrivilegeAutoProbeOutput(outBuf.String())
-	return method, dialect, err
-}
+// ProbeShellRequest 重导出远端 2 阶段默认 Shell 方言与解释器探测用例的强类型输入（P3-T2）。
+type ProbeShellRequest = sessapi.ProbeShellRequest
 
 // ProbePrivilegeMethod 经 CapInspect 鉴权探测远端可用提权工具并解析为具体三态 ports.PrivilegeMethod（sudo > doas > su），
 // 探测不到受支持工具或远端为非 Unix 方言时严格失败关闭。
@@ -98,7 +45,7 @@ func (s *Service) ProbePrivilegeMethod(ctx context.Context, req ProbeShellReques
 			defer cancel()
 			return nil, s.cfg.Pool.WithLease(runCtx, req.Plan, func(leaseCtx context.Context, lease *pool.Lease) error {
 				var pErr error
-				method, _, pErr = s.probeAutoPrivilegeOnLease(leaseCtx, lease, execution.DialectUnknown)
+				method, _, pErr = sesspriv.ProbeAutoPrivilegeOnLease(leaseCtx, s.cfg.ShellProbe, lease, execution.DialectUnknown)
 				return pErr
 			})
 		}); gateErr != nil {

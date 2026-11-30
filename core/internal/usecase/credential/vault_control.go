@@ -4,62 +4,20 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
-	"sync/atomic"
 
-	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // CollectLiveVaultKnownStores 查询并聚合单库 VaultControl 与多库 VaultControlRouter 当前声明的全部存储名；
-// 任一控制器 ControlFor/Status 失败、返回 nil 或返回无效零值 VaultStatus 均严格失败关闭返错，
-// 仅在状态有效后追加 storeName 与 st.KnownStores()，并在返回前按字典序排序去重，供 credential 与 inventory 写路径共享。
+// 任一控制器 ControlFor/Status 失败、返回 nil（ErrVaultControlUnavailable）或返回无效零值 VaultStatus 均严格失败关闭返错，
+// 仅在状态有效后追加 storeName 与 st.KnownStores()，并在返回前按字典序排序去重，供 credential 与 inventory 写路径共享
+// （薄转发至 credutil.CollectLiveVaultKnownStores）。
 func CollectLiveVaultKnownStores(ctx context.Context, ctrl ports.VaultControlPort, router ports.VaultControlRouter) ([]string, error) {
-	var out []string
-	if ctrl != nil {
-		st, err := ctrl.Status(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if !st.IsValid() {
-			return nil, domi18n.EF(ports.ErrCorruptData, domi18n.KeyUCDoctorVaultStateInvalid)
-		}
-		out = append(out, st.KnownStores()...)
-	}
-	if router != nil {
-		routed, err := collectRoutedLiveVaultKnownStores(ctx, router)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, routed...)
-	}
-	return MergeSortedUniqueStrings(out, nil), nil
-}
-
-func collectRoutedLiveVaultKnownStores(ctx context.Context, router ports.VaultControlRouter) ([]string, error) {
-	var out []string
-	for _, storeName := range MergeSortedUniqueStrings(router.ControlledStores(), nil) {
-		c, err := router.ControlFor(storeName)
-		if err != nil {
-			return nil, err
-		}
-		if c == nil {
-			return nil, ErrVaultControlUnavailable
-		}
-		st, err := c.Status(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if !st.IsValid() {
-			return nil, domi18n.EF(ports.ErrCorruptData, domi18n.KeyUCDoctorVaultStateInvalid)
-		}
-		out = append(out, storeName)
-		out = append(out, st.KnownStores()...)
-	}
-	return out, nil
+	return credutil.CollectLiveVaultKnownStores(ctx, ctrl, router, ErrVaultControlUnavailable)
 }
 
 // resolveAuthoritativeKnownStores 解析服务级权威存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）；
@@ -277,7 +235,8 @@ func (s *Service) lookupOptionalStoreControl(storeName string) (ports.VaultContr
 
 // promptSecretBounded 在可选 PromptTimeout 约束下调用 InteractionPort.PromptSecret 借出 *secret.SecretBox：
 // 仅对用户输入等待期施加基于可注入 Clock.NewTimer + conc.RunScoped 的有界超时（0 time.Sleep、0 裸 go）；
-// 一旦进入 fn(box) 立即停表并以未绑短超时的外层 ctx 执行后续 KDF / Unlock / Saga，绝不截断慢密码学运算。
+// 一旦进入 fn(box) 立即停表并以未绑短超时的外层 ctx 执行后续 KDF / Unlock / Saga，绝不截断慢密码学运算
+// （薄转发至 credutil.PromptSecretBounded，注入服务级 Clock 与 InteractionPort）。
 //
 //xops:syncclosure
 //xops:borrowed
@@ -287,167 +246,7 @@ func (s *Service) promptSecretBounded(
 	prompt ports.SecretPromptRequest,
 	fn func(box *secret.SecretBox) error,
 ) error {
-	d, hasTimeout := timeoutOpt.Get()
-	if !hasTimeout || !d.IsPositive() {
-		return s.interaction.PromptSecret(ctx, prompt, func(box *secret.SecretBox) error { return fn(box) })
-	}
-	promptCtx, cancelPrompt := context.WithCancelCause(ctx)
-	defer cancelPrompt(nil)
-	var enteredCB, timedOut atomic.Bool
-	inputDone := make(chan struct{})
-	var closeOnce sync.Once
-	markDone := func() { closeOnce.Do(func() { close(inputDone) }) }
-
-	var promptErr error
-	runErr := conc.RunScoped(ctx, func(_ context.Context, n *conc.Nursery) error {
-		// 先于 PromptSecret 同步注册 Clock.NewTimer，保证 SimClock.Advance 确定性无竞态触发。
-		tm := s.clock.NewTimer(d.Std())
-		if gErr := n.Go(func(tCtx context.Context) error {
-			return watchPromptTimer(tCtx, tm, inputDone, &enteredCB, &timedOut, cancelPrompt)
-		}); gErr != nil {
-			tm.Stop()
-			return gErr
-		}
-		promptErr = s.interaction.PromptSecret(promptCtx, prompt, func(box *secret.SecretBox) error {
-			enteredCB.Store(true)
-			markDone()
-			return fn(box)
-		})
-		markDone()
-		return nil
+	return credutil.PromptSecretBounded(ctx, s.clock, s.interaction, timeoutOpt, prompt, func(box *secret.SecretBox) error {
+		return fn(box)
 	})
-	if !enteredCB.Load() && timedOut.Load() {
-		return context.DeadlineExceeded
-	}
-	if promptErr != nil {
-		return promptErr
-	}
-	return runErr
-}
-
-func watchPromptTimer(
-	tCtx context.Context,
-	tm ports.Timer,
-	inputDone <-chan struct{},
-	enteredCB, timedOut *atomic.Bool,
-	cancelPrompt context.CancelCauseFunc,
-) error {
-	defer tm.Stop()
-	select {
-	case <-tm.C():
-		if !enteredCB.Load() {
-			timedOut.Store(true)
-			cancelPrompt(context.DeadlineExceeded)
-		}
-	case <-inputDone:
-	case <-tCtx.Done():
-	}
-	return nil
-}
-
-// inspectRoutedVaultControls 逐个检查多库 VaultControlRouter 下的受管凭据库状态，
-// 记录逐库 VaultStatus、汇总权威 KnownStores，并按 store 维度隔离锁定/未初始化库的探活跳过策略；
-// 空路由器（len(stores)==0 && defaultCtrl==nil）亦置 liveAuthoritative=true 防止静默回退陈旧图白名单，
-// 任一受管库或独立 defaultCtrl 查询失败或返回无效状态时均记 Error 并置 statusFailed=true。
-func inspectRoutedVaultControls(
-	ctx context.Context,
-	router ports.VaultControlRouter,
-	defaultCtrl ports.VaultControlPort,
-	hasVault bool,
-	res *VaultSecretCheckResult,
-) vaultDoctorState {
-	stores := MergeSortedUniqueStrings(router.ControlledStores(), nil)
-	if len(stores) == 0 {
-		state := checkVaultControlStatus(ctx, defaultCtrl, hasVault, res)
-		if defaultCtrl == nil {
-			state.liveAuthoritative = true
-		}
-		return state
-	}
-	state := vaultDoctorState{
-		unlocked:          hasVault,
-		liveAuthoritative: true,
-		lockedStores:      make(map[string]bool),
-		storeStatuses:     make(map[string]ports.VaultStatus, len(stores)),
-	}
-	var known []string
-	for _, storeName := range stores {
-		known = append(known, storeName)
-		ctrl, err := router.ControlFor(storeName)
-		if err != nil || ctrl == nil {
-			state.lockedStores[storeName] = true
-			state.statusFailed = true
-			appendVaultFinding(res, DoctorSeverityError, "vault_status_failed", storeName, domi18n.NewMessage(domi18n.KeyUCDoctorVaultStatusFailed), err)
-			continue
-		}
-		st, stErr := ctrl.Status(ctx)
-		if stErr != nil {
-			state.lockedStores[storeName] = true
-			state.statusFailed = true
-			appendVaultFinding(res, DoctorSeverityError, "vault_status_failed", storeName, domi18n.NewMessage(domi18n.KeyUCDoctorVaultStatusFailed), stErr)
-			continue
-		}
-		if recordStoreVaultState(storeName, st, &state, res) {
-			state.storeStatuses[storeName] = st
-			known = append(known, st.KnownStores()...)
-		}
-	}
-	if len(state.storeStatuses) > 0 {
-		res.StoreStatuses = state.storeStatuses
-	}
-	populatePrimaryVaultStatus(ctx, defaultCtrl, stores, state.storeStatuses, &known, &state, res)
-	state.knownStores = MergeSortedUniqueStrings(known, nil)
-	return state
-}
-
-func recordStoreVaultState(storeName string, st ports.VaultStatus, state *vaultDoctorState, res *VaultSecretCheckResult) bool {
-	switch st.State() {
-	case ports.VaultStateUnlocked:
-		return true
-	case ports.VaultStateLocked:
-		state.lockedStores[storeName] = true
-		appendVaultFinding(res, DoctorSeverityWarn, "vault_locked", storeName, domi18n.NewMessage(domi18n.KeyUCDoctorVaultLockedSkip), nil)
-		return true
-	case ports.VaultStateUninitialized:
-		state.lockedStores[storeName] = true
-		appendVaultFinding(res, DoctorSeverityWarn, "vault_uninitialized", storeName, domi18n.NewMessage(domi18n.KeyUCDoctorVaultUninit), nil)
-		return true
-	default:
-		state.lockedStores[storeName] = true
-		state.statusFailed = true
-		appendVaultFinding(res, DoctorSeverityError, "vault_state_invalid", storeName, domi18n.NewMessage(domi18n.KeyUCDoctorVaultStateInvalid), nil)
-		return false
-	}
-}
-
-func populatePrimaryVaultStatus(
-	ctx context.Context,
-	defaultCtrl ports.VaultControlPort,
-	stores []string,
-	storeStatuses map[string]ports.VaultStatus,
-	known *[]string,
-	state *vaultDoctorState,
-	res *VaultSecretCheckResult,
-) {
-	if defaultCtrl != nil {
-		st, err := defaultCtrl.Status(ctx)
-		if err != nil {
-			state.statusFailed = true
-			appendVaultFinding(res, DoctorSeverityError, "vault_status_failed", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultStatusFailed), err)
-			return
-		}
-		if !st.IsValid() {
-			state.statusFailed = true
-			appendVaultFinding(res, DoctorSeverityError, "vault_state_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorVaultStateInvalid), nil)
-			return
-		}
-		res.VaultStatus = algebraic.Some(st)
-		*known = append(*known, st.KnownStores()...)
-		return
-	}
-	if len(stores) == 1 {
-		if st, ok := storeStatuses[stores[0]]; ok {
-			res.VaultStatus = algebraic.Some(st)
-		}
-	}
 }

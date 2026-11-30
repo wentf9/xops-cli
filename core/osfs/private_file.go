@@ -28,13 +28,7 @@ func (h *rootHandle) ReadVerifiedPrivateFile(dest pathalg.LocalRootedDest, limit
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	raw, err := osfsutil.ReadAllBoundedZeroing(f, size, limits.MaxBytes(), dest.String())
-	defer clear(raw)
-	if err != nil {
-		return err
-	}
-	return secret.WithBytes(raw, func(box *secret.SecretBox) error { return fn(box) })
+	return osfsutil.ReadAndBorrowPrivateFile(f, size, limits.MaxBytes(), dest.String(), func(box *secret.SecretBox) error { return fn(box) })
 }
 
 // ReadVerifiedPrivateFileInRoot 在已借出的 ports.RootHandle 沙箱内通过 ports.PrivateFileReader 窄接口
@@ -42,15 +36,17 @@ func (h *rootHandle) ReadVerifiedPrivateFile(dest pathalg.LocalRootedDest, limit
 //
 //xops:syncclosure
 //xops:borrowed
-func ReadVerifiedPrivateFileInRoot(root ports.RootHandle, dest pathalg.LocalRootedDest, limits ports.ReadLimits, fn func(box *secret.SecretBox) error) error {
-	if err := osfsutil.CheckRootCB(root, fn == nil); err != nil {
-		return err
+func ReadVerifiedPrivateFileInRoot(
+	//xops:borrowed
+	root ports.RootHandle,
+	dest pathalg.LocalRootedDest,
+	limits ports.ReadLimits,
+	fn func(box *secret.SecretBox) error,
+) error {
+	if fn == nil {
+		return osfsutil.CheckRootCB(root, true)
 	}
-	reader, ok := root.(ports.PrivateFileReader)
-	if !ok {
-		return ports.ErrUnsupported
-	}
-	return reader.ReadVerifiedPrivateFile(dest, limits, func(box *secret.SecretBox) error { return fn(box) })
+	return osfsutil.ReadVerifiedPrivateFileInRoot(root, dest, limits, func(box *secret.SecretBox) error { return fn(box) })
 }
 
 // ReadVerifiedPrivateFile 是面向 ports.ScopedRootFS 的跨平台原子私密文件读取便捷入口（ADR-018）：
@@ -60,13 +56,8 @@ func ReadVerifiedPrivateFileInRoot(root ports.RootHandle, dest pathalg.LocalRoot
 //xops:syncclosure
 //xops:borrowed
 func ReadVerifiedPrivateFile(fsPort ports.ScopedRootFS, rootDir pathalg.LocalDir, dest pathalg.LocalRootedDest, limits ports.ReadLimits, fn func(box *secret.SecretBox) error) error {
-	if fsPort == nil {
-		return osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "scoped_fs")
-	}
 	if fn == nil {
-		return ports.ErrNilCallback
+		return osfsutil.PickIf[error](fsPort == nil, osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "scoped_fs"), ports.ErrNilCallback)
 	}
-	return fsPort.WithRoot(rootDir, func(root ports.RootHandle) error {
-		return ReadVerifiedPrivateFileInRoot(root, dest, limits, func(box *secret.SecretBox) error { return fn(box) })
-	})
+	return osfsutil.ReadVerifiedPrivateFile(fsPort, rootDir, dest, limits, func(box *secret.SecretBox) error { return fn(box) })
 }

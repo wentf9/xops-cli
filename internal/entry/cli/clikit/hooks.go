@@ -2,7 +2,6 @@ package clikit
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -10,15 +9,14 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 type pathalgRemotePath = pathalg.RemotePath
 
 // EngineInitOptions 描述 CLI 按需初始化核心引擎时透传给组合根的只读覆盖参数。
-// 通过该值结构体隔离宿主路径与策略装配，确保 internal/entry/cli 零引用 internal/host/** 或 core/osfs。
 type EngineInitOptions struct {
 	// OpenSSHConfigFile 为 `-F <configfile>` 指定的 OpenSSH 配置文件覆盖路径（空串沿用默认配置，"none" 禁用）。
 	OpenSSHConfigFile string
@@ -33,7 +31,6 @@ type EngineInitOptions struct {
 }
 
 // EngineHandle 封装按需创建的运行期引擎及其确定性逆序关闭回调。
-// 当 Close 非空时，CLI 优先调用 Close 以允许组合根按 Engine -> Pool -> Vault -> Store -> Audit 严格逆序停机。
 type EngineHandle struct {
 	// Runner 为核心引擎执行入口（非 nil；*engine.Engine 原生满足全部具名能力接口）。
 	Runner SessionRunner
@@ -62,29 +59,18 @@ type Runtime struct {
 	// SuppressLegacyHint 为 true 时抑制 WithEngine 向 stderr 输出旧版配置提示（例如 doctor 以结构化 finding 展示）。
 	SuppressLegacyHint bool
 	// PreScannedJSON 保存由 App.Run（或 PrepareSubcommand 直接回退路径）通过命令感知词法预扫描算出的
-	// 全命令行末次生效 `--json` 开关；为 Some 时跨全局/中置/子命令强制服从末次覆盖语义，
-	// 为 None 时回退为 Global.JSON || localJSON 以兼容直接构造 Runtime 的单元测试。
+	// 全命令行末次生效 `--json` 开关。
 	PreScannedJSON algebraic.Option[bool]
 	// diagFlush 为作用域 DiagnosticWriter 绑定的同步排空屏障，确保最终错误与退出诊断严格排在尾部诊断之后。
 	diagFlush func()
 }
 
-// EnsureLocalizer 返回可用的不可变 Localizer；作为纯渲染路径兜底辅助，当 loc 为 nil 或无效时从内置词库回退英文
-// （纯内存、零触盘，确保诊断与错误渲染路径永不因 Localizer 缺失而丢失信息；构造期配置校验仍由 cli.NewApp 严格失败关闭）。
-// 若极端情况下内置词库不可用则返回 nil（*i18n.Localizer 对 nil 接收者严格安全失败关闭）。
+// EnsureLocalizer 返回可用的不可变 Localizer；当 loc 为 nil 或无效时从内置词库回退英文。
 func EnsureLocalizer(loc *i18n.Localizer) *i18n.Localizer {
-	if loc != nil && loc.IsValid() {
-		return loc
-	}
-	if def, err := i18n.DefaultLocalizer(); err == nil && def.IsValid() {
-		return def
-	}
-	return nil
+	return optkit.EnsureLocalizer(loc)
 }
 
-// Loc 返回当前运行期绑定的不可变 Localizer；渲染期若未显式设置或收到无效零值，
-// 按「已绑定有效 Localizer -> 有效 Catalog + Global.Locale -> 内置英文词库 DefaultLocalizer」顺序安全回退
-// （与 cli.NewApp 对非 nil 无效 Catalog 的构造期失败关闭互补，保障报错渲染绝不递归失败）。
+// Loc 返回当前运行期绑定的不可变 Localizer，按 Localizer -> Catalog+Locale -> 内置英文词库安全回退。
 func (r *Runtime) Loc() *i18n.Localizer {
 	if r != nil && r.Localizer != nil && r.Localizer.IsValid() {
 		return r.Localizer
@@ -98,11 +84,7 @@ func (r *Runtime) Loc() *i18n.Localizer {
 	return EnsureLocalizer(nil)
 }
 
-// WithPrefix 返回浅拷贝的 Runtime，将多级命令前置通用标志（--json / --policy / --lang / -F / --ssh-config）
-// 合并至副本的 Global 字段（不修改原 Runtime）。
-// 当原 Runtime 已由 App.Run 经全命令行预扫描锁定权威最终语言（Global.Locale.IsSome() 且合法）时，
-// 严禁以二级子命令之前的中置 prefix.Locale 覆写 Global.Locale 或 Localizer；
-// 仅在 Global.Locale.IsNone()（如绕过 App.Run 直接调用子命令入口的单测）时回退应用 prefix.Locale 并同步 Localizer。
+// WithPrefix 返回浅拷贝的 Runtime，将多级命令前置通用标志合并至副本的 Global 字段（不修改原 Runtime）。
 func (r *Runtime) WithPrefix(prefix CommonFlags) *Runtime {
 	if r == nil {
 		return nil
@@ -130,10 +112,7 @@ type SubcommandDispatch struct {
 	Handled  bool
 }
 
-// PrepareSubcommand 在多级子命令入口统一消费前置通用标志并合并至副本 Runtime：
-//   - 前置标志报错时按全命令行/命令感知末次 JSON 开关输出错误并返回 Handled=true；
-//   - 遇到 -h / --help / help 或无二级动作词时输出本地化帮助并返回 ExitOK 与 Handled=true；
-//   - 其余情况返回合并后的 Runtime、二级子命令词 Sub、剩余参数 Rest 与 Handled=false。
+// PrepareSubcommand 在多级子命令入口统一消费前置通用标志并合并至副本 Runtime。
 func (r *Runtime) PrepareSubcommand(
 	cmd string,
 	args []string,
@@ -186,9 +165,7 @@ func (r *Runtime) EffectiveInitOptions(localCfg string, localPolicy engine.Polic
 	}
 }
 
-// EffectiveJSON 计算当前命令的最终 `--json` 输出开关：
-// 若已通过全命令行预扫描确定末次生效结果（PreScannedJSON.IsSome()），直接采用该权威值以保证
-// 跨全局/中置/子命令的 `--json` 与 `--json=false` 严格服从末次覆盖；否则回退为 Global.JSON || localJSON。
+// EffectiveJSON 计算当前命令的最终 `--json` 输出开关。
 func (r *Runtime) EffectiveJSON(localJSON bool) bool {
 	if r == nil {
 		return localJSON
@@ -197,176 +174,4 @@ func (r *Runtime) EffectiveJSON(localJSON bool) bool {
 		return v
 	}
 	return r.Global.JSON || localJSON
-}
-
-// WithEngine 在同步作用域内按需构造核心 EngineHandle、执行 fn 并在退出时以剥离取消的有限超时上下文严格逆序关闭。
-// 调用 fn 前会将 EngineHandle 合并后的有效旧版配置提示路径作用域透传至 r.LegacyConfigHintPath 并在退出时恢复，
-// 确保回调内（如 doctor）读取的提示路径与 EngineHandle 一致且不污染跨次复用的 *Runtime；
-// 若业务成功但关闭阶段失败，强制失败关闭将退出码提升为非零。
-//
-//xops:syncclosure
-func (r *Runtime) WithEngine(ctx context.Context, opts EngineInitOptions, failCode int, jsonOut bool, fn func(SessionRunner) int) (exitCode int) {
-	if err := ctx.Err(); err != nil {
-		return r.Fail(failCode, jsonOut, err)
-	}
-	handle, err := r.EngineFactory(ctx, opts)
-	if err != nil {
-		return r.Fail(failCode, jsonOut, err)
-	}
-	if handle.Runner == nil {
-		if handle.Close != nil {
-			_ = r.closeHandle(ctx, handle)
-		}
-		return r.Fail(ExitGeneral, jsonOut, i18n.EF(ErrInvalidConfig, i18n.KeyCLINilSessionRunner))
-	}
-	defer func() {
-		if closeErr := r.closeHandle(ctx, handle); closeErr != nil {
-			loc := r.Loc()
-			r.WriteErr(loc.T(i18n.KeyCLIShutdownFailed, i18n.BoundStr("err", loc.RenderError(closeErr))))
-			if exitCode == ExitOK {
-				exitCode = ExitGeneral
-			}
-		}
-	}()
-	effHint := r.effectiveLegacyConfigHint(handle)
-	if !jsonOut && !opts.Quiet && !r.SuppressLegacyHint && effHint != "" {
-		r.WriteErr(r.Loc().T(i18n.KeyCLILegacyConfigHint, i18n.BoundStr("path", security.SanitizePromptText(effHint))))
-	}
-	prevHint := r.LegacyConfigHintPath
-	r.LegacyConfigHintPath = effHint
-	defer func() { r.LegacyConfigHintPath = prevHint }()
-	return fn(handle.Runner)
-}
-
-func (r *Runtime) effectiveLegacyConfigHint(handle EngineHandle) string {
-	if h := strings.TrimSpace(handle.LegacyConfigHintPath); h != "" {
-		return h
-	}
-	return strings.TrimSpace(r.LegacyConfigHintPath)
-}
-
-func (r *Runtime) closeHandle(ctx context.Context, handle EngineHandle) error {
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.ShutdownTimeout)
-	defer cancel()
-	if handle.Close != nil {
-		return handle.Close(closeCtx)
-	}
-	return handle.Runner.Close(closeCtx)
-}
-
-// WriteErr 向 Stderr 输出带统一 `xops: ` 前缀的单行诊断文本；若绑定了活跃 DiagnosticWriter 则先同步排空缓冲。
-func (r *Runtime) WriteErr(msg string) {
-	if r != nil && r.diagFlush != nil {
-		r.diagFlush()
-	}
-	_, _ = fmt.Fprintf(r.Stderr, "xops: %s\n", strings.TrimSpace(msg))
-}
-
-// Fail 按当前输出模式与生效语言渲染错误诊断（JSON 模式写入规范 ErrorEnvelope，文本模式写 Stderr）并返回退出码。
-func (r *Runtime) Fail(exitCode int, jsonOut bool, err error) int {
-	if r != nil && r.diagFlush != nil {
-		r.diagFlush()
-	}
-	if exitCode == ExitOK {
-		exitCode = ExitGeneral
-	}
-	loc := r.Loc()
-	if jsonOut {
-		WriteJSONErrorLocalized(r.Stdout, loc, exitCode, err)
-		return exitCode
-	}
-	if err != nil {
-		r.WriteErr(loc.RenderError(err))
-		if rc, ok := engine.ExtractReferenceConflict(err); ok && rc.IsValid() {
-			r.writeRefConflictText(loc, rc)
-		}
-		if ch, ok := engine.ExtractApprovalChallenge(err); ok && ch.IsValid() {
-			r.WriteErr(loc.T(
-				i18n.KeyCLIApprovalRequired,
-				i18n.BoundStr("digest", ch.EnvelopeDigest().String()),
-				i18n.Bool("escalated", ch.Escalated()),
-				ch.ReasonParam("reason"),
-			))
-		}
-	}
-	return exitCode
-}
-
-func (r *Runtime) writeRefConflictText(loc *i18n.Localizer, rc engine.ReferenceConflict) {
-	for _, ref := range rc.AssetReferences() {
-		r.WriteErr(loc.T(
-			i18n.KeyCLIRefAsset,
-			i18n.Str("location", ref.Location.String()),
-			i18n.BoundStr("node", ref.FromNode.String()),
-			i18n.BoundStr("target", ref.Target),
-		))
-	}
-	for _, ref := range rc.SecretReferences() {
-		r.WriteErr(loc.T(
-			i18n.KeyCLIRefSecret,
-			i18n.Str("location", ref.Location.String()),
-			i18n.BoundStr("owner", ref.OwnerID),
-			i18n.BoundStr("ref", ref.Ref.String()),
-		))
-	}
-}
-
-// WriteResult 根据 jsonOut 开关将结构化结果输出为规范 JSON/v2 或调用文本渲染回调。
-//
-//xops:syncclosure
-func (r *Runtime) WriteResult(jsonOut bool, payload any, renderText func(io.Writer)) int {
-	if jsonOut {
-		if err := WriteJSON(r.Stdout, payload); err != nil {
-			loc := r.Loc()
-			r.WriteErr(loc.T(i18n.KeyCLIMarshalJSONFailed, i18n.BoundStr("err", loc.RenderError(err))))
-			return ExitGeneral
-		}
-		return ExitOK
-	}
-	if renderText != nil {
-		renderText(r.Stdout)
-	}
-	return ExitOK
-}
-
-// ReadLocalInput 从操作员文件（经注入的 ReadOperatorFile 钩子）或 Stdin（路径为 "-" 时）有界读取字节载荷。
-func (r *Runtime) ReadLocalInput(ctx context.Context, rawPath string, policy pathalg.SymlinkPolicy, maxBytes int64) ([]byte, string, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "-" {
-		data, err := ReadBounded(r.Stdin, maxBytes)
-		if err != nil {
-			return nil, "", err
-		}
-		return data, "<stdin>", nil
-	}
-	if r.Hooks.ReadOperatorFile == nil {
-		return nil, "", i18n.EF(ErrNotConfigured, i18n.KeyCLIHookNotConfigured, i18n.Str("hook", "ReadOperatorFile"))
-	}
-	srcPath, err := pathalg.ParseLocalSourcePath(trimmed)
-	if err != nil {
-		return nil, "", i18n.WrapS(ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldLocalFilePath)), i18n.BoundStr("value", trimmed))
-	}
-	data, err := r.Hooks.ReadOperatorFile(ctx, srcPath, policy, maxBytes)
-	if err != nil {
-		return nil, "", err
-	}
-	return data, srcPath.String(), nil
-}
-
-// ReadBounded 从任意 io.Reader 读取至多 maxBytes 字节，超过上限严格失败关闭。
-func ReadBounded(r io.Reader, maxBytes int64) ([]byte, error) {
-	if r == nil {
-		return nil, nil
-	}
-	if maxBytes <= 0 {
-		maxBytes = 16 << 20
-	}
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, i18n.EF(engine.ErrLimitExceeded, i18n.KeyCLIInputTooLarge, i18n.Int64("max", maxBytes))
-	}
-	return data, nil
 }

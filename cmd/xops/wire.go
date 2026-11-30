@@ -181,8 +181,8 @@ func wireRuntimeWithLocalizer(
 		legacyConfigHintPath: adapters.legacyConfigHintPath,
 		homeDir:              adapters.homeDir,
 		stateDir:             adapters.stateDir,
-		auditRoot:            adapters.policyCfg.auditRootDir,
-		auditFile:            adapters.policyCfg.auditFileOpt,
+		auditRoot:            adapters.policyCfg.AuditRootDir,
+		auditFile:            adapters.policyCfg.AuditFileOpt,
 		shutdown:             stack,
 		reconciled:           reconciled,
 	}, nil
@@ -192,8 +192,8 @@ func wireRuntimeWithLocalizer(
 // 仅在 CLI 模式下注入 OperatorReadFS、Terminal、Interaction 与 SSHFPLookup，MCP 模式维持物理隔离。
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
-		Profile:                   a.policyCfg.profile,
-		Guardrail:                 a.policyCfg.guardrail,
+		Profile:                   a.policyCfg.Profile,
+		Guardrail:                 a.policyCfg.Guardrail,
 		Clock:                     a.clock,
 		Entropy:                   a.entropy,
 		AuditSink:                 a.auditSink,
@@ -212,10 +212,10 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		JournalStore:              a.journalStore,
 		Importers:                 a.importers,
 		KnownStores:               a.vault.knownStores,
-		DefaultExecution:          a.policyCfg.defaultExecution,
+		DefaultExecution:          a.policyCfg.DefaultExecution,
 		LegacyConfigDetectedPath:  a.legacyConfigDetectedPath,
 		TUNDevice:                 a.tunDevice,
-		GlobalOptions:             a.policyCfg.globalOptions,
+		GlobalOptions:             a.policyCfg.GlobalOptions,
 		DiagnosticSink:            a.diagnosticSink,
 	}
 	switch mode {

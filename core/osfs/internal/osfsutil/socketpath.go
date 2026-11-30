@@ -138,7 +138,7 @@ func NormalizeWindowsNamedPipePath(raw string) (string, error) {
 	return winPipePrefix + rest, nil
 }
 
-// SocketProbeStatus 底层连续编码与有效边界常量，由父包 osfs.SocketProbeStatus 单源派生。
+// SocketProbeStatus 底层连续编码与有效边界常量，由 SocketProbeStatus（socketvalue.go）单源派生。
 const (
 	SocketProbeUnknownCode uint8 = iota
 	SocketProbeMissingCode
@@ -165,7 +165,7 @@ func SocketProbeStatusString(status uint8) string {
 	return names[SocketProbeUnknownCode]
 }
 
-// SocketPeerPolicy 底层连续编码与有效边界常量，由父包 osfs.SocketPeerPolicy 单源派生。
+// SocketPeerPolicy 底层连续编码与有效边界常量，由 SocketPeerPolicy（socketvalue.go）单源派生。
 const (
 	SocketPeerPolicyUnsetCode    uint8 = iota // 零值默认，强制归一为最严 SocketPeerOwnerOnly
 	SocketPeerOwnerOnlyCode                   // 强制内核级同 UID（Unix）/ 同 SID（Windows）对端校验

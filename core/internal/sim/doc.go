@@ -20,7 +20,7 @@ import (
 var (
 	ErrSimNotInitialized = simports.ErrSimNotInitialized
 	ErrFaultInjected     = errors.New("sim: 命中确定性故障注入规则")
-	ErrSimulatedENOSPC   = errors.New("sim: 模拟磁盘空间不足 (ENOSPC)")
+	ErrSimulatedENOSPC   = simports.ErrSimulatedENOSPC
 	ErrSimulatedCrash    = errors.New("sim: 模拟进程 SIGKILL 突发崩溃")
 )
 
@@ -107,45 +107,14 @@ func (b *simBase) checkFn(ctx context.Context, hasFn bool, op string, valid ...b
 	return nil
 }
 
-// SimClock 提供 100% 确定性并发安全虚拟时钟与定时器调度器（实现 ports.Clock，零 time.Sleep）。
-//
-//xops:opaque
-//xops:failclosed
-type SimClock struct {
-	simBase
-	core *memtree.ClockCore
-}
+// SimClock 提供 100% 确定性并发安全虚拟时钟与定时器调度器（实现 ports.Clock，零 time.Sleep）；
+// 定义与 //xops:opaque、//xops:failclosed 契约唯一归属 simports.Clock。
+type SimClock = simports.Clock
 
 // NewSimClock 构造从 start（零值默认 DefaultBaseTime）起步的虚拟时钟。
 func NewSimClock(start time.Time) *SimClock {
 	if start.IsZero() {
 		start = DefaultBaseTime()
 	}
-	return &SimClock{simBase: newSimBase(nil), core: memtree.NewClockCore(start)}
-}
-func (c *SimClock) clockCore() *memtree.ClockCore {
-	if c.ok() {
-		return c.core
-	}
-	return nil
-}
-
-// Now / Since / PendingTimers / Advance / AdvanceToNext / NewTimer / Sleep / WaitPending 驱动虚拟时钟。
-func (c *SimClock) Now() time.Time                       { return c.clockCore().Now() }
-func (c *SimClock) Since(t time.Time) time.Duration      { return c.clockCore().Since(t) }
-func (c *SimClock) PendingTimers() int                   { return c.clockCore().PendingTimers() }
-func (c *SimClock) Advance(d time.Duration)              { c.clockCore().Advance(d) }
-func (c *SimClock) AdvanceToNext() (time.Duration, bool) { return c.clockCore().AdvanceToNext() }
-func (c *SimClock) NewTimer(d time.Duration) ports.Timer { return c.clockCore().NewTimer(d) }
-func (c *SimClock) Sleep(ctx context.Context, d time.Duration) error {
-	if err := c.check(ctx, ""); err != nil {
-		return err
-	}
-	return c.core.Sleep(ctx, d)
-}
-func (c *SimClock) WaitPending(ctx context.Context, n int) error {
-	if err := c.check(ctx, ""); err != nil {
-		return err
-	}
-	return c.core.WaitPending(ctx, n)
+	return simports.NewClock(start)
 }

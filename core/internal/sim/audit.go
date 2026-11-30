@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
-	"github.com/wentf9/xops-cli/core/ports"
 	"io"
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/sim/simstate"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // AuditBoundary 标识可供 DST 精确触发 SIGKILL 崩溃注入的审计生命周期边界。
@@ -35,13 +36,13 @@ const (
 type SimAuditCluster struct {
 	simBase
 	enospc                     atomic.Bool
-	ledger                     *memtree.AuditLedger
+	ledger                     *simstate.AuditLedger
 	auditLogScans, truncations atomic.Uint64
 }
 
 // NewSimAuditCluster 创建空白的共享审计集群仿真器。
 func NewSimAuditCluster() *SimAuditCluster {
-	return &SimAuditCluster{simBase: newSimBase(nil), ledger: memtree.NewAuditLedger()}
+	return &SimAuditCluster{simBase: newSimBase(nil), ledger: simstate.NewAuditLedger()}
 }
 
 // SetENOSPC / AuditLogScans / LockTruncations / Entries / Digest 提供故障控制与 O(1) 观测。
@@ -59,7 +60,7 @@ func (c *SimAuditCluster) Digest() (sum [sha256.Size]byte, err error) {
 	if !c.ok() {
 		return sum, ErrSimNotInitialized
 	}
-	return memtree.DigestAuditEntries(c.Entries())
+	return simstate.DigestAuditEntries(c.Entries())
 }
 
 // NewSink 与 NewSinkFromEntropy 为指定进程签发持实时进程锁的 SimAuditSink。
@@ -137,7 +138,7 @@ func (s *SimAuditSink) mutateLock(ctx context.Context, opID security.OperationID
 			return fmt.Errorf("%w: %w", ports.ErrAuditWriteFailed, fErr)
 		}
 		return nil
-	}, func(lk *memtree.ProcLock) {
+	}, func(lk *simstate.ProcLock) {
 		if s.cluster.ledger.MutateLockLocked(lk, opID, stage) {
 			s.cluster.truncations.Add(1)
 		}
@@ -148,7 +149,7 @@ func (s *SimAuditSink) mutateLock(ctx context.Context, opID security.OperationID
 	return err
 }
 func (s *SimAuditSink) Record(ctx context.Context, entry ports.AuditEntry) error {
-	hook, err := s.applyLocked(ctx, entry.IsValid(), ports.ErrInvalidAuditEntry, func() error { return s.checkRecordFault(entry) }, func(*memtree.ProcLock) { s.cluster.ledger.Entries = append(s.cluster.ledger.Entries, entry) })
+	hook, err := s.applyLocked(ctx, entry.IsValid(), ports.ErrInvalidAuditEntry, func() error { return s.checkRecordFault(entry) }, func(*simstate.ProcLock) { s.cluster.ledger.Entries = append(s.cluster.ledger.Entries, entry) })
 	if err == nil && hook != nil {
 		if entry.Phase() == ports.AuditPhaseAuthorized {
 			hook(AuditBoundaryAfterAuthorized, entry.OperationID())
@@ -158,7 +159,7 @@ func (s *SimAuditSink) Record(ctx context.Context, entry ports.AuditEntry) error
 	}
 	return err
 }
-func (s *SimAuditSink) applyLocked(ctx context.Context, argOK bool, argErr error, faultFn func() error, mutateFn func(*memtree.ProcLock)) (func(AuditBoundary, security.OperationID), error) {
+func (s *SimAuditSink) applyLocked(ctx context.Context, argOK bool, argErr error, faultFn func() error, mutateFn func(*simstate.ProcLock)) (func(AuditBoundary, security.OperationID), error) {
 	if s == nil || !s.initialized {
 		return nil, ErrSimNotInitialized
 	}

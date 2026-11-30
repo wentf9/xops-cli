@@ -19,7 +19,7 @@ type (
 )
 
 func errUnsupportedPeer() (PeerCred, error) {
-	return PeerCred{}, osfsutil.WrapS(ErrUnauthorizedPeer, ErrUnsupportedPeerCred)
+	return osfsutil.Zero[PeerCred](), osfsutil.WrapS(ErrUnauthorizedPeer, ErrUnsupportedPeerCred)
 }
 func sameSocketFileID(_, _ socketFileID) bool { return false }
 func localPathToNativeOS(pathalg.LocalPathKind, string) (string, error) {
@@ -41,7 +41,7 @@ func syncRootParentDirOS(*os.Root, pathalg.LocalRootedDest) error        { retur
 func mkdirSegmentInRootOS(*os.Root, []string, string, fs.FileMode) error { return ports.ErrUnsupported }
 func maxUnixSocketPathBytesOS() int                                      { return 103 }
 func validateControlSocketPathOS(string) (ControlSocketPath, error) {
-	return ControlSocketPath{}, ports.ErrUnsupported
+	return osfsutil.Zero[ControlSocketPath](), ports.ErrUnsupported
 }
 func inspectSocketEntryOS(string) (socketFileID, SocketProbeStatus, error) {
 	return socketFileID{}, SocketProbeUnknown, ports.ErrUnsupported

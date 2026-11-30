@@ -28,7 +28,7 @@ const (
 	winPipeUnsafeMask uint32 = WinAccessCreatePipeInstance | WinAccessWriteDAC | WinAccessWriteOwner | WinAccessGenericAll | WinAccessGenericWrite
 )
 
-// WindowsACLMode 底层连续编码与有效边界常量，由父包 osfs.WindowsACLMode 单源派生。
+// WindowsACLMode 底层连续编码与有效边界常量，由 WindowsACLMode（winacl.go）单源派生。
 const (
 	ACLModeInvalid uint8 = iota
 	ACLModeOwnerOnly

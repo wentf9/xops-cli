@@ -7,7 +7,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
@@ -56,39 +55,6 @@ func findFirstUnknownBatchOutcome(results []BatchNodeResult) execution.Execution
 		}
 	}
 	return nil
-}
-
-func classifyBatchRunError(report BatchExecReport, firstUnknown execution.ExecutionOutcome, runErr error, halted bool) error {
-	if err, matched := autoplan.ClassifyPrecedenceError(firstUnknown, runErr, halted); matched {
-		return err
-	}
-	if report.failedCount > 0 {
-		return domi18n.EF(ErrBatchFailed, domi18n.KeyUCAutoBatchCounts, domi18n.Int("succeeded", report.succeededCount), domi18n.Int("failed", report.failedCount))
-	}
-	return nil
-}
-
-func batchCompletedFields(report BatchExecReport, firstUnknown execution.ExecutionOutcome, gateErr error, panicked bool) (execution.ExecutionOutcome, bool, string, string) {
-	if out, ok, code, msg, matched := autoplan.CompletedTerminalPrefix(
-		firstUnknown, gateErr, panicked,
-		"batch exec panicked", "batch exec has unknown node outcome", "batch_failed",
-	); matched {
-		return out, ok, code, msg
-	}
-	return nil, report.failedCount == 0, "", "completed"
-}
-
-func classifyNodeCompletedMeta(res BatchNodeResult) (string, string) {
-	if !res.IsValid() {
-		return "invalid_result", "node result invalid"
-	}
-	if res.Succeeded() {
-		return "", "completed"
-	}
-	if res.IsOutcomeUnknown() {
-		return "outcome_unknown", autoplan.PickIf(res.errMsg != "", res.errMsg, "execution outcome unknown")
-	}
-	return "node_failed", autoplan.PickIf(res.errMsg != "", res.errMsg, "node execution failed")
 }
 
 func makeNotStartedBatchResult(nodeID inventory.NodeID, phase execution.StartPhase, code string, err error, elapsed time.Duration) BatchNodeResult {

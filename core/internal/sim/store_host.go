@@ -3,15 +3,10 @@ package sim
 import (
 	"bytes"
 	"context"
-	"slices"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
 	"github.com/wentf9/xops-cli/core/internal/sim/simports"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -24,6 +19,15 @@ type (
 	SimKeySigner      = simports.KeySigner
 	SimHostTrust      = simports.HostTrust
 )
+
+// SimOpenSSHConfigSource 复用 simports.OpenSSHConfigSource 虚拟主机与两轮 Tier-4 选项折叠仿真器定义
+// （//xops:opaque 与 //xops:failclosed 契约唯一归属 simports 原定义，不在别名处重复标注）。
+type SimOpenSSHConfigSource = simports.OpenSSHConfigSource
+
+// NewSimOpenSSHConfigSource 创建预置虚拟主机的 OpenSSHConfigSource 仿真器。
+func NewSimOpenSSHConfigSource(hosts ...ports.OpenSSHVirtualHost) *SimOpenSSHConfigSource {
+	return simports.NewOpenSSHConfigSource(hosts...)
+}
 
 // NewSimInventoryStore 以初始资产图（无效时自动构造空有效图）创建存储仿真器。
 func NewSimInventoryStore(initial inventory.Graph) (*SimInventoryStore, error) {
@@ -45,70 +49,6 @@ func NewSimKeySigner(keys ...ports.PublicKeyInfo) *SimKeySigner {
 
 // NewSimHostTrust 创建空白主机密钥信任库仿真器。
 func NewSimHostTrust() *SimHostTrust { return simports.NewHostTrust() }
-
-// SimOpenSSHConfigSource 实现 ports.OpenSSHConfigSource 与具名可选接口 ports.CanonicalOpenSSHConfigSource
-// 的虚拟主机与两轮 Tier-4 选项折叠仿真器。
-//
-//xops:opaque
-//xops:failclosed
-type SimOpenSSHConfigSource struct {
-	simBase
-	hosts           []ports.OpenSSHVirtualHost
-	canonHosts      []ports.OpenSSHVirtualHost
-	lastResolveOpts ports.Tier4ResolveOptions
-	resolveCount    int
-}
-
-// NewSimOpenSSHConfigSource 创建预置虚拟主机的 OpenSSHConfigSource 仿真器。
-func NewSimOpenSSHConfigSource(hosts ...ports.OpenSSHVirtualHost) *SimOpenSSHConfigSource {
-	return &SimOpenSSHConfigSource{simBase: newSimBase(nil), hosts: slices.DeleteFunc(slices.Clone(hosts), func(h ports.OpenSSHVirtualHost) bool { return !h.IsValid() })}
-}
-
-// SetCanonicalHosts 配置仅在 CanonicalPass == true（OpenSSH post_canon=1）轮次参与折叠的虚拟主机规则。
-func (s *SimOpenSSHConfigSource) SetCanonicalHosts(hosts ...ports.OpenSSHVirtualHost) {
-	cleaned := slices.DeleteFunc(slices.Clone(hosts), func(h ports.OpenSSHVirtualHost) bool { return !h.IsValid() })
-	s.withLock(func() { s.canonHosts = cleaned })
-}
-
-// LastResolveOptions 与 ResolveCount 返回最近一次 Tier-4 折叠选项与调用次数（供单测观测）。
-func (s *SimOpenSSHConfigSource) LastResolveOptions() ports.Tier4ResolveOptions {
-	return withLockRet(&s.simBase, ports.Tier4ResolveOptions{}, func() ports.Tier4ResolveOptions { return s.lastResolveOpts })
-}
-func (s *SimOpenSSHConfigSource) ResolveCount() int {
-	return withLockRet(&s.simBase, 0, func() int { return s.resolveCount })
-}
-
-func (s *SimOpenSSHConfigSource) ListVirtualHosts(ctx context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	if err := s.check(ctx, "openssh.list"); err != nil {
-		return nil, err
-	}
-	return withLockRet(&s.simBase, nil, func() []ports.OpenSSHVirtualHost { return slices.Clone(s.hosts) }), nil
-}
-func (s *SimOpenSSHConfigSource) ResolveTier4(ctx context.Context, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint]) (out option.OptionLayer, err error) {
-	return s.ResolveTier4WithOptions(ctx, target, endpoint, ports.Tier4ResolveOptions{})
-}
-
-// ResolveTier4WithOptions 实现 ports.CanonicalOpenSSHConfigSource，支持 CanonicalPass=true 轮次折叠。
-func (s *SimOpenSSHConfigSource) ResolveTier4WithOptions(
-	ctx context.Context,
-	target option.OriginalHostSpec,
-	endpoint algebraic.Option[netaddr.Endpoint],
-	opts ports.Tier4ResolveOptions,
-) (out option.OptionLayer, err error) {
-	ep, hasReqEP := endpoint.Get()
-	if err = s.check(ctx, "openssh.resolve", target.IsValid(), !hasReqEP || ep.IsValid()); err != nil {
-		return out, err
-	}
-	return withLockRet(&s.simBase, option.UnsetOptionLayer(), func() option.OptionLayer {
-		s.lastResolveOpts = opts
-		s.resolveCount++
-		base := memtree.ResolveSimTier4(s.hosts, target, endpoint)
-		if opts.CanonicalPass && len(s.canonHosts) > 0 {
-			return base.Compose(memtree.ResolveSimTier4(s.canonHosts, target, endpoint))
-		}
-		return base
-	}), nil
-}
 
 // SimInteractionPort 实现 ports.InteractionPort 与具名可选接口 ports.SecretPromptCapable（ADR-019 B3）的仿真器；
 // CanInteract() 严格代表真实控制 TTY，askpassAvailable 仅对 AllowAskpass()==true 的 Confirm / PromptSecret 生效，

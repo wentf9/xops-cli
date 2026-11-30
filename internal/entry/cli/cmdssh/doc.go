@@ -40,46 +40,6 @@ func requireAutomationClient(runner clikit.SessionRunner) (clikit.AutomationClie
 	return c, nil
 }
 
-func parseTUNModeLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *engine.TUNMode) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	m, err := engine.ParseTUNMode(raw)
-	if err != nil {
-		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--tun-mode"), i18n.BoundStr("value", raw))
-	}
-	*dst = m
-	return nil
-}
-
-func applyShortForwardFlag(ch byte, val string, forwards *[]engine.ForwardSpec, rawTUNs *[]string) error {
-	switch ch {
-	case 'L':
-		return appendParsedFwd(engine.ForwardLocal, val, forwards)
-	case 'R':
-		return appendParsedFwd(engine.ForwardRemote, val, forwards)
-	case 'D':
-		return appendParsedFwd(engine.ForwardDynamic, val, forwards)
-	case 'w':
-		*rawTUNs = append(*rawTUNs, val)
-		return nil
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.Str("flag", string(ch)))
-	}
-}
-
-func appendParsedTUNSpecs(mode engine.TUNMode, rawTUNs []string, dst *[]engine.ForwardSpec) error {
-	for _, rawTUN := range rawTUNs {
-		spec, err := clikit.ParseTUNForwardSpec(mode, rawTUN)
-		if err != nil {
-			return err
-		}
-		*dst = append(*dst, spec)
-	}
-	return nil
-}
-
 // startForwards 依次启动全部请求的转发规则并从 rc.CLIOptions 推导 Tier-1 绑定策略；
 // 任一规则失败时立即按逆序停止已启动句柄，防止资源泄漏。
 func startForwards(ctx context.Context, client clikit.SSHClient, rc engine.RemoteCall, specs []engine.ForwardSpec) ([]engine.ForwardInfo, error) {

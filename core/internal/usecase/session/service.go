@@ -2,48 +2,32 @@ package session
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
-	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ServiceConfig 定义会话执行用例服务 Service 的显式出站依赖配置。
-type ServiceConfig struct {
-	Gate                        gate.Authorizer                            // 必填：能力门控授权器（ADR-008：严禁 nil）
-	Pool                        *pool.Pool                                 // 必填：双通道纯内存 Actor 连接池（ADR-009）
-	Clock                       ports.Clock                                // 必填：时钟端口（事件时间戳、ControlPersist 与耗时统计）
-	DefaultExecution            algebraic.Option[execution.LaunchProfile]  // 可选：全局默认执行启动配置（6 级执行继承链 Global 层）
-	Env                         ports.EnvPort                              // 可选：只读环境变量与本机身份端口
-	Process                     ports.ProcessPort                          // 可选：本机零 Shell 受控子进程端口（ADR-019 C2 LocalCommand）
-	Terminal                    ports.TerminalPort                         // 可选：本机原始终端端口
-	Escalator                   ports.PrivilegeEscalationPort              // 可选：远端提权（sudo/su/doas）端口
-	Vault                       ports.SecretVault                          // 可选：全作用域凭据库端口
-	Interaction                 ports.InteractionPort                      // 可选：人工交互端口
-	ShellProbe                  ports.ShellProbePort                       // 可选：2 阶段远端 Shell 探测端口
-	Forwarder                   ports.ForwarderPort                        // 可选：-L/-R/-D/StreamLocal/TUN 唯一受管转发端口（ADR-019 A1）
-	TUNDevice                   ports.TUNDevicePort                        // 渐进兼容保留字段：所有 TUN 隧道已统一经 Forwarder 路由（零直通旁路）
-	MuxSocket                   ports.MuxSocketPort                        // 可选：ControlMaster AF_UNIX 控制面端口
-	DiagnosticSink              ports.DiagnosticSink                       // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用）
-	DisallowForwardAgent        bool                                       // 可选：物理禁止 SSH Agent 转发（零值 false；MCP/受限视图置 true）
-	DisallowNativeMux           bool                                       // 可选：禁止经本 Service 启动的 ControlMaster 受理入站原生 OpenSSH Mux 请求（MCP 视图置 true）
-	ForcedMuxForwardBindOptions algebraic.Option[ports.ForwardBindOptions] // 可选：强制覆写单实例 ControlMaster 的 ForwardBindOptions 上限（MCP 视图锁 GatewayPortsNo + StreamLocalBindUnlink=false）
-}
+// ServiceConfig 重导出会话执行用例服务 Service 的显式出站依赖配置。
+type ServiceConfig = sessapi.ServiceConfig
 
 // ExecutionInheritanceSpec 重导出 6 级启动配置继承链规格（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）。
 type ExecutionInheritanceSpec = sessplan.ExecutionInheritanceSpec
+
+// ExecRequest 重导出单次远端命令执行用例的强类型输入。
+type ExecRequest = sessapi.ExecRequest
+
+// InteractiveRequest 重导出交互式远端 Shell 会话用例的强类型输入。
+type InteractiveRequest = sessapi.InteractiveRequest
 
 // Service 是 XOps v2 全量会话、提权、探测、持久 PTY、隧道转发与多路复用控制面用例服务；
 // 零值恒未初始化并严格失败关闭。
@@ -95,65 +79,6 @@ func (s *Service) CanSuspendProcessGroup() (security.Verdict, error) {
 		return security.VerdictDeny, sessplan.FirstNonNilErr(err, ports.ErrInvalidArgument)
 	}
 	return v.Normalize(), nil
-}
-
-// ExecRequest 描述单次远端命令执行用例的强类型输入。
-type ExecRequest struct {
-	Plan                 plan.SealedConnectionPlan
-	Command              execution.CommandPlan
-	NodeExecution        algebraic.Option[execution.LaunchProfile] // 可选节点默认启动配置（6 级执行继承链 Node 层）
-	ExecutionOverride    algebraic.Option[execution.LaunchProfile] // 可选显式 CLI/步骤启动配置覆盖（6 级执行继承链最高层）
-	NodeID, Term         string
-	Stdin                io.Reader
-	Stdout, Stderr       io.Writer
-	RequestTTY           RequestTTYMode
-	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
-	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
-	ExplicitForwardAgent bool
-	Risk                 algebraic.Option[security.RiskLevel]
-	Approval             algebraic.Option[gate.ApprovalSubmission]
-	OperationStream      *events.OperationStream
-}
-
-// InteractiveRequest 描述交互式远端 Shell 会话用例的强类型输入。
-type InteractiveRequest struct {
-	Plan                 plan.SealedConnectionPlan
-	NodeID, Term         string
-	Stdin                io.Reader
-	Stdout, Stderr       io.Writer
-	RequestTTY           RequestTTYMode
-	EscapeChar           algebraic.Option[option.EscapeCharSpec]
-	EscapeHelpText       string // 可选：CLI 边界预渲染的本地化 ~? 帮助文本
-	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
-	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
-	ExplicitForwardAgent bool
-	Risk                 algebraic.Option[security.RiskLevel]
-	Approval             algebraic.Option[gate.ApprovalSubmission]
-	OperationStream      *events.OperationStream
-}
-
-type sessionRunSpec struct {
-	plan                        plan.SealedConnectionPlan
-	command                     algebraic.Option[execution.CommandPlan]
-	subsystem                   string
-	action, nodeID, term        string
-	summary                     string
-	extraEnv                    map[string]string
-	stdin                       io.Reader
-	stdout, stderr              io.Writer
-	requestTTY                  RequestTTYMode
-	escapeChar                  algebraic.Option[option.EscapeCharSpec]
-	escapeHelpText              string
-	forwardAgent                algebraic.Option[option.ForwardAgentSpec]
-	identityAgent               algebraic.Option[option.IdentityAgentSpec]
-	explicitForwardAgent        bool
-	explicitCLI                 bool
-	policy                      option.EffectivePolicy
-	executePostAuthLocalCommand bool
-	onStarted                   func() error
-	risk                        algebraic.Option[security.RiskLevel]
-	approval                    algebraic.Option[gate.ApprovalSubmission]
-	operationStream             *events.OperationStream
 }
 
 // Exec 执行单条远端命令（严格按 gate.WithAuthorized 包裹 pool.WithLease），
@@ -318,167 +243,4 @@ func releaseManagedHandle[K plan.HandleKind](ctx context.Context, s *Service, ha
 		return pool.ErrInvalidHandle
 	}
 	return pool.ReleaseHandle[K](s.cfg.Pool, handle)
-}
-
-func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (execution.ExecutionOutcome, error) {
-	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(spec.plan, spec.nodeID)
-	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_plan", err), err
-	}
-	faRes, err := s.resolveSessionForwardAgent(ctx, spec, targetHop, nodeID)
-	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_agent_rejected", err), err
-	}
-	postLC, err := s.preparePostAuthLocalCommand(ctx, spec)
-	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
-	}
-	gateReq, timeoutOpt, err := buildSessionGateReq(spec, targetHop, nodeID, faRes)
-	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
-	}
-	out, entered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), nodeID, spec.action, gateReq, spec.operationStream, true,
-		func(authCtx context.Context, _ security.OperationBinding, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			runCtx, cancel := sessplan.ApplyOptionalTimeout(authCtx, timeoutOpt)
-			defer cancel()
-			if postLC.active {
-				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, postLC)
-			}
-			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, nil)
-		})
-	if !entered {
-		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr), gateErr
-	}
-	return out, gateErr
-}
-
-func (s *Service) resolveSessionForwardAgent(ctx context.Context, spec sessionRunSpec, targetHop plan.HopSpec, nodeID string) (sessplan.ForwardAgentResolution, error) {
-	faSpec := spec.forwardAgent.OrElse(option.UnsetForwardAgent())
-	if spec.forwardAgent.IsNone() && targetHop.Transport().ForwardAgent() {
-		faSpec = option.DefaultForwardAgent()
-	}
-	iaSpec := spec.identityAgent.OrElse(targetHop.Transport().IdentityAgent().OrElse(sessplan.ZeroVal[option.IdentityAgentSpec]()))
-	res, err := sessplan.ResolveForwardAgent(faSpec, iaSpec, s.cfg.DisallowForwardAgent, spec.explicitForwardAgent, spec.explicitCLI, targetHop, s.cfg.Env)
-	if res.DiagnosticMsg != "" {
-		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, res.DiagnosticMsg)
-	}
-	return res, err
-}
-
-func buildSessionGateReq(spec sessionRunSpec, targetHop plan.HopSpec, nodeID string, faRes sessplan.ForwardAgentResolution) (gate.GateRequest[security.CapExecute], algebraic.Option[algebraic.Duration], error) {
-	var cmdDigOpt algebraic.Option[security.Digest]
-	var timeoutOpt algebraic.Option[algebraic.Duration]
-	var cmdTexts []string
-	if cmd, hasCmd := spec.command.Get(); hasCmd {
-		dig, dErr := cmd.Digest()
-		if dErr != nil {
-			return sessplan.ZeroVal[gate.GateRequest[security.CapExecute]](), timeoutOpt, dErr
-		}
-		cmdDigOpt, timeoutOpt, cmdTexts = algebraic.Some(dig), cmd.Timeout(), cmdtexts.FromCommandPlan(cmd)
-	} else if spec.subsystem != "" {
-		cmdTexts = []string{spec.subsystem}
-	}
-	effRisk := security.RiskModerate.Join(spec.risk.OrElse(security.RiskSafe))
-	if faRes.ElevateDangerous {
-		effRisk = effRisk.Join(security.RiskDangerous)
-	}
-	params := map[string]string{"user": targetHop.Username().String()}
-	if spec.subsystem != "" {
-		params["subsystem"] = spec.subsystem
-	}
-	if faRes.Enabled {
-		params["forward_agent"] = "enabled"
-	}
-	req, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
-		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary, Risk: effRisk,
-		CmdDigest: cmdDigOpt, CommandTexts: cmdTexts, Params: params, Approval: spec.approval, Stream: spec.operationStream,
-	})
-	return req, timeoutOpt, err
-}
-
-func (s *Service) runLeasedSession(
-	ctx context.Context,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	hostLabel string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	emitter *sessplan.OperationEmitter,
-	onConnected func() error,
-) (execution.ExecutionOutcome, error) {
-	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, spec.plan, targetHop, forwardAgent)
-	if prepErr != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), prepErr
-	}
-	if muxConn != nil {
-		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
-	}
-	var outcome execution.ExecutionOutcome
-	var enteredLease bool
-	leaseErr := s.cfg.Pool.WithLease(ctx, leasePlan, func(leaseCtx context.Context, lease *pool.Lease) error {
-		enteredLease = true
-		var err error
-		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
-		return err
-	})
-	if !enteredLease {
-		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), leaseErr
-	}
-	return outcome, leaseErr
-}
-
-func (s *Service) runSessionWithOpener(
-	ctx context.Context,
-	opener ports.SessionOpener,
-	channels ports.ActiveChannelSnapshotProvider,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	hostLabel string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	emitter *sessplan.OperationEmitter,
-	onConnected func() error,
-) (execution.ExecutionOutcome, error) {
-	if onConnected != nil {
-		if err := onConnected(); err != nil {
-			return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "local_command_failed", err), err
-		}
-	}
-	sess, err := opener.OpenSession(ctx)
-	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), err
-	}
-	defer func() { _ = sess.Close() }()
-	starter, isShell, cmdPTY, sErr := buildSessionStarter(sess, spec)
-	if sErr != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "subsystem_unsupported", sErr), sErr
-	}
-	sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(targetHop, s.cfg.Env), spec.extraEnv)
-	termName := sessplan.ResolvePTYTerm(spec.term, s.cfg.Env)
-	localInteractive := (isShell || spec.stdin != nil) && s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive()
-	decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(spec.requestTTY), isShell, cmdPTY, localInteractive)
-	escSpec := spec.escapeChar.OrElse(option.DefaultEscapeCharSpec())
-	if decision.UseRawTerminal {
-		return runRawTerminalSession(ctx, channels, sess, s.cfg.Terminal, starter, rawSessionConfig{
-			TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
-			ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
-			OnStarted: spec.onStarted,
-		})
-	}
-	return runStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, decision.RequestPTY, spec.onStarted)
-}
-
-func buildSessionStarter(sess ports.RemoteSession, spec sessionRunSpec) (starter sessionStarter, isShell, cmdPTY bool, err error) {
-	if spec.subsystem != "" {
-		subSess, ok := sess.(ports.SubsystemRemoteSession)
-		if !ok {
-			return nil, false, false, domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem"))
-		}
-		subName := spec.subsystem
-		return func(c context.Context, streams ports.ExecStreams) error {
-			return subSess.StartSubsystem(c, subName, streams)
-		}, false, false, nil
-	}
-	if cmd, hasCmd := spec.command.Get(); hasCmd {
-		return func(c context.Context, streams ports.ExecStreams) error { return sess.Start(c, cmd, streams) }, false, cmd.PTY(), nil
-	}
-	return sess.StartShell, true, false, nil
 }

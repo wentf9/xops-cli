@@ -30,6 +30,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/observability/internal/obsprobe"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -46,22 +47,11 @@ const (
 	defaultMetricsTopProcs   = 10
 	maxMetricsTopProcs       = 50
 	maxMetricsSamples        = 10000
-	maxMetricsLineBytes      = 256 << 10
-	maxUptimeSeconds         = 100 * 365 * 24 * 3600
 	maxGUIScriptCaptureBytes = 48 << 20
-	maxGUITypeTextBytes      = 4096
-	maxGUIClicks             = 100
 	maxGUIDisplayNum         = 99
 	maxRemoteCanonicalHops   = 128
 	outputChunkMaxSize       = 32 << 10
 	terminalEventTimeout     = 50 * time.Millisecond
-	screenshotStartMarker    = "XOPS_GUI_SHOT_BEGIN_V2"
-	screenshotEndMarker      = "XOPS_GUI_SHOT_END_V2"
-	maxScreenshotRawBytes    = 32 << 20
-	maxScreenshotDim         = 16384
-	maxScreenshotPixels      = 64_000_000
-	screenshotTargetMaxEdge  = 1280
-	screenshotJPEGQuality    = 75
 )
 
 // 本包导出的不可变哨兵错误，供 core/engine、entry/tui、mcpruntime 与测试经 errors.Is 精确区分故障类别。
@@ -69,11 +59,11 @@ var (
 	ErrNilContext            = domi18n.Sentinel(domi18n.KeyUCObsNilContext)
 	ErrInvalidConfig         = domi18n.Sentinel(domi18n.KeyUCObsInvalidConfig)
 	ErrServiceNotInitialized = domi18n.Sentinel(domi18n.KeyUCObsNotInitialized)
-	ErrInvalidRequest        = domi18n.Sentinel(domi18n.KeyUCObsInvalidRequest)
+	ErrInvalidRequest        = obsprobe.ErrInvalidRequest
 	ErrPOSIXShellRequired    = domi18n.Sentinel(domi18n.KeyUCObsPOSIXRequired)
-	ErrInvalidLogTarget      = domi18n.Sentinel(domi18n.KeyUCObsInvalidLogTarget)
-	ErrInvalidGUIInput       = domi18n.Sentinel(domi18n.KeyUCObsInvalidGUIInput)
-	ErrScreenshotInvalid     = domi18n.Sentinel(domi18n.KeyUCObsScreenshotInvalid)
+	ErrInvalidLogTarget      = obsprobe.ErrInvalidLogTarget
+	ErrInvalidGUIInput       = obsprobe.ErrInvalidGUIInput
+	ErrScreenshotInvalid     = obsprobe.ErrScreenshotInvalid
 	ErrScopedFSUnavailable   = domi18n.Sentinel(domi18n.KeyUCObsScopedFSUnavail)
 	ErrForwarderUnavailable  = domi18n.Sentinel(domi18n.KeyUCObsForwarderUnavail)
 	ErrProjectionClosed      = domi18n.Sentinel(domi18n.KeyUCObsProjectionClosed)
@@ -96,182 +86,71 @@ type ServiceConfig struct {
 	SystemBus  *events.SystemBus    // 可选：非阻塞诊断总线
 }
 
-func appendEnumText(b []byte, valid bool, s string, err error) ([]byte, error) {
-	if !valid {
-		return nil, err
-	}
-	return append(b, s...), nil
-}
-func unmarshalEnum[T any](dst *T, zero T, text []byte, parse func(string) (T, error)) error {
-	if dst == nil {
-		return ports.ErrNilReceiver
-	}
-	v, err := parse(string(text))
-	*dst = pickIf(err == nil, v, zero)
-	return err
-}
-func parseEnumTable[T ~uint8](raw string, names []string, baseErr error) (T, error) {
-	if idx := slices.Index(names[1:], raw); idx >= 0 {
-		return T(idx + 1), nil
-	}
-	return 0, domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
-}
-func enumTableName(idx uint8, names []string) string {
-	return pickIf(int(idx) > 0 && int(idx) < len(names), names[idx], "invalid")
-}
-
-// 5 个失败关闭领域枚举类型（零值恒 *Invalid）。
+// 5 个失败关闭领域枚举类型（零值恒 *Invalid）与日志目标值对象，定义于内部叶包 obsprobe 并经类型别名原样重导出。
 type (
-	//xops:opaque
-	//xops:failclosed
-	LogTargetKind uint8
-	//xops:opaque
-	//xops:failclosed
-	ProcessSortBy uint8
-	//xops:opaque
-	//xops:failclosed
-	GUIActionKind uint8
-	//xops:opaque
-	//xops:failclosed
-	ScrollDirection uint8
-	//xops:opaque
-	//xops:failclosed
-	GUISessionKind uint8
+	LogTargetKind   = obsprobe.LogTargetKind
+	ProcessSortBy   = obsprobe.ProcessSortBy
+	GUIActionKind   = obsprobe.GUIActionKind
+	ScrollDirection = obsprobe.ScrollDirection
+	GUISessionKind  = obsprobe.GUISessionKind
+	// LogTarget 表示经校验的远端日志采集目标（常规文件路径或安全白名单 Docker 容器名）；零值恒无效。
+	LogTarget = obsprobe.LogTarget
 )
 
+// 5 个领域枚举的全部取值（与 obsprobe 同源常量）。
 const (
-	LogTargetInvalid LogTargetKind = iota
-	LogTargetFile
-	LogTargetDocker
-	ProcessSortInvalid     ProcessSortBy   = 0
-	ProcessSortCPU         ProcessSortBy   = 1
-	ProcessSortMem         ProcessSortBy   = 2
-	GUIActionInvalid       GUIActionKind   = 0
-	GUIActionScreenshot    GUIActionKind   = 1
-	GUIActionClick         GUIActionKind   = 2
-	GUIActionDoubleClick   GUIActionKind   = 3
-	GUIActionRightClick    GUIActionKind   = 4
-	GUIActionMove          GUIActionKind   = 5
-	GUIActionDrag          GUIActionKind   = 6
-	GUIActionScroll        GUIActionKind   = 7
-	GUIActionType          GUIActionKind   = 8
-	GUIActionKey           GUIActionKind   = 9
-	ScrollDirectionInvalid ScrollDirection = 0
-	ScrollUp               ScrollDirection = 1
-	ScrollDown             ScrollDirection = 2
-	ScrollLeft             ScrollDirection = 3
-	ScrollRight            ScrollDirection = 4
-	GUISessionInvalid      GUISessionKind  = 0
-	GUISessionX11          GUISessionKind  = 1
-	GUISessionVNC          GUISessionKind  = 2
+	LogTargetInvalid       = obsprobe.LogTargetInvalid
+	LogTargetFile          = obsprobe.LogTargetFile
+	LogTargetDocker        = obsprobe.LogTargetDocker
+	ProcessSortInvalid     = obsprobe.ProcessSortInvalid
+	ProcessSortCPU         = obsprobe.ProcessSortCPU
+	ProcessSortMem         = obsprobe.ProcessSortMem
+	GUIActionInvalid       = obsprobe.GUIActionInvalid
+	GUIActionScreenshot    = obsprobe.GUIActionScreenshot
+	GUIActionClick         = obsprobe.GUIActionClick
+	GUIActionDoubleClick   = obsprobe.GUIActionDoubleClick
+	GUIActionRightClick    = obsprobe.GUIActionRightClick
+	GUIActionMove          = obsprobe.GUIActionMove
+	GUIActionDrag          = obsprobe.GUIActionDrag
+	GUIActionScroll        = obsprobe.GUIActionScroll
+	GUIActionType          = obsprobe.GUIActionType
+	GUIActionKey           = obsprobe.GUIActionKey
+	ScrollDirectionInvalid = obsprobe.ScrollDirectionInvalid
+	ScrollUp               = obsprobe.ScrollUp
+	ScrollDown             = obsprobe.ScrollDown
+	ScrollLeft             = obsprobe.ScrollLeft
+	ScrollRight            = obsprobe.ScrollRight
+	GUISessionInvalid      = obsprobe.GUISessionInvalid
+	GUISessionX11          = obsprobe.GUISessionX11
+	GUISessionVNC          = obsprobe.GUISessionVNC
 )
-
-func logTargetNames() []string   { return []string{"invalid", "file", "docker"} }
-func processSortNames() []string { return []string{"invalid", "cpu", "mem"} }
-func guiActionNames() []string {
-	return []string{"invalid", "screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"}
-}
-func scrollDirNames() []string  { return []string{"invalid", "up", "down", "left", "right"} }
-func guiSessionNames() []string { return []string{"invalid", "x11", "vnc"} }
 
 // ParseLogTargetKind / ParseProcessSortBy / ParseGUIActionKind / ParseScrollDirection / ParseGUISessionKind。
-func ParseLogTargetKind(raw string) (LogTargetKind, error) {
-	return parseEnumTable[LogTargetKind](raw, logTargetNames(), ErrInvalidLogTarget)
-}
-func ParseProcessSortBy(raw string) (ProcessSortBy, error) {
-	return parseEnumTable[ProcessSortBy](raw, processSortNames(), ErrInvalidRequest)
-}
-func ParseGUIActionKind(raw string) (GUIActionKind, error) {
-	return parseEnumTable[GUIActionKind](raw, guiActionNames(), ErrInvalidGUIInput)
-}
+func ParseLogTargetKind(raw string) (LogTargetKind, error) { return obsprobe.ParseLogTargetKind(raw) }
+
+// ParseProcessSortBy 解析进程排序维度文本（"cpu" / "mem"）。
+func ParseProcessSortBy(raw string) (ProcessSortBy, error) { return obsprobe.ParseProcessSortBy(raw) }
+
+// ParseGUIActionKind 解析 GUI 动作类别文本。
+func ParseGUIActionKind(raw string) (GUIActionKind, error) { return obsprobe.ParseGUIActionKind(raw) }
+
+// ParseScrollDirection 解析滚轮方向文本。
 func ParseScrollDirection(raw string) (ScrollDirection, error) {
-	return parseEnumTable[ScrollDirection](raw, scrollDirNames(), ErrInvalidGUIInput)
-}
-func ParseGUISessionKind(raw string) (GUISessionKind, error) {
-	return parseEnumTable[GUISessionKind](raw, guiSessionNames(), ErrInvalidGUIInput)
-}
-func (k LogTargetKind) IsValid() bool  { return k == LogTargetFile || k == LogTargetDocker }
-func (k LogTargetKind) IsZero() bool   { return !k.IsValid() }
-func (k LogTargetKind) String() string { return enumTableName(uint8(k), logTargetNames()) }
-func (k LogTargetKind) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, k.IsValid(), k.String(), ErrInvalidLogTarget)
-}
-func (k LogTargetKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
-func (k *LogTargetKind) UnmarshalText(t []byte) error {
-	return unmarshalEnum(k, 0, t, ParseLogTargetKind)
-}
-func (s ProcessSortBy) IsValid() bool  { return s == ProcessSortCPU || s == ProcessSortMem }
-func (s ProcessSortBy) IsZero() bool   { return !s.IsValid() }
-func (s ProcessSortBy) String() string { return enumTableName(uint8(s), processSortNames()) }
-func (s ProcessSortBy) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, s.IsValid(), s.String(), ErrInvalidRequest)
-}
-func (s ProcessSortBy) MarshalText() ([]byte, error) { return s.AppendText(nil) }
-func (s *ProcessSortBy) UnmarshalText(t []byte) error {
-	return unmarshalEnum(s, 0, t, ParseProcessSortBy)
-}
-func (k GUIActionKind) IsValid() bool  { return k >= GUIActionScreenshot && k <= GUIActionKey }
-func (k GUIActionKind) IsZero() bool   { return !k.IsValid() }
-func (k GUIActionKind) String() string { return enumTableName(uint8(k), guiActionNames()) }
-func (k GUIActionKind) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, k.IsValid(), k.String(), ErrInvalidGUIInput)
-}
-func (k GUIActionKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
-func (k *GUIActionKind) UnmarshalText(t []byte) error {
-	return unmarshalEnum(k, 0, t, ParseGUIActionKind)
-}
-func (d ScrollDirection) IsValid() bool  { return d >= ScrollUp && d <= ScrollRight }
-func (d ScrollDirection) IsZero() bool   { return !d.IsValid() }
-func (d ScrollDirection) String() string { return enumTableName(uint8(d), scrollDirNames()) }
-func (d ScrollDirection) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, d.IsValid(), d.String(), ErrInvalidGUIInput)
-}
-func (d ScrollDirection) MarshalText() ([]byte, error) { return d.AppendText(nil) }
-func (d *ScrollDirection) UnmarshalText(t []byte) error {
-	return unmarshalEnum(d, 0, t, ParseScrollDirection)
-}
-func (k GUISessionKind) IsValid() bool  { return k == GUISessionX11 || k == GUISessionVNC }
-func (k GUISessionKind) IsZero() bool   { return !k.IsValid() }
-func (k GUISessionKind) String() string { return enumTableName(uint8(k), guiSessionNames()) }
-func (k GUISessionKind) AppendText(b []byte) ([]byte, error) {
-	return appendEnumText(b, k.IsValid(), k.String(), ErrInvalidGUIInput)
-}
-func (k GUISessionKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
-func (k *GUISessionKind) UnmarshalText(t []byte) error {
-	return unmarshalEnum(k, 0, t, ParseGUISessionKind)
+	return obsprobe.ParseScrollDirection(raw)
 }
 
-// LogTarget 表示经校验的远端日志采集目标（常规文件路径或安全白名单 Docker 容器名）；零值恒无效。
-//
-//xops:opaque
-//xops:failclosed
-type LogTarget struct {
-	kind      LogTargetKind
-	filePath  pathalg.RemotePath
-	container string
-	valid     bool
+// ParseGUISessionKind 解析 GUI 会话类别文本（"x11" / "vnc"）。
+func ParseGUISessionKind(raw string) (GUISessionKind, error) {
+	return obsprobe.ParseGUISessionKind(raw)
 }
 
 // NewFileLogTarget 与 NewDockerLogTarget 构造校验后的远端日志目标。
-func NewFileLogTarget(p pathalg.RemotePath) (LogTarget, error) {
-	if !p.IsValid() || !p.IsAbs() {
-		return LogTarget{}, domi18n.EF(ErrInvalidLogTarget, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "file_path"))
-	}
-	return LogTarget{kind: LogTargetFile, filePath: p, valid: true}, nil
-}
+func NewFileLogTarget(p pathalg.RemotePath) (LogTarget, error) { return obsprobe.NewFileLogTarget(p) }
+
+// NewDockerLogTarget 构造经白名单字符集严格校验的 Docker 容器日志目标。
 func NewDockerLogTarget(container string) (LogTarget, error) {
-	if !isValidDockerContainerName(container) {
-		return LogTarget{}, domi18n.EF(ErrInvalidLogTarget, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "container"), domi18n.BoundStr("value", container))
-	}
-	return LogTarget{kind: LogTargetDocker, container: container, valid: true}, nil
+	return obsprobe.NewDockerLogTarget(container)
 }
-func (t LogTarget) IsValid() bool {
-	return t.valid && t.kind.IsValid() && pickIf(t.kind == LogTargetFile, t.filePath.IsValid() && t.filePath.IsAbs(), isValidDockerContainerName(t.container))
-}
-func (t LogTarget) IsZero() bool                 { return !t.IsValid() }
-func (t LogTarget) Kind() LogTargetKind          { return pickIf(t.IsValid(), t.kind, LogTargetInvalid) }
-func (t LogTarget) FilePath() pathalg.RemotePath { return t.filePath }
-func (t LogTarget) Container() string            { return t.container }
 
 // LogStreamRequest 与 LogStreamResult 描述远端日志采集输入与不可变结果快照。
 type LogStreamRequest struct {
@@ -307,36 +186,11 @@ func (r LogStreamResult) Data() []byte                        { return bytes.Clo
 func (r LogStreamResult) Truncated() bool                     { return r.IsValid() && r.truncated }
 func (r LogStreamResult) Duration() algebraic.Duration        { return r.duration }
 
-// DiskMetric、ProcessMetric、HostMetricsFrame、MetricsStreamRequest 与 MetricsStreamResult（零裸 time.Duration）。
+// DiskMetric、ProcessMetric、HostMetricsFrame（obsprobe 同源别名）、MetricsStreamRequest 与 MetricsStreamResult（零裸 time.Duration）。
 type (
-	DiskMetric struct {
-		Mount       string  `json:"mount"`
-		UsedBytes   uint64  `json:"used_bytes"`
-		TotalBytes  uint64  `json:"total_bytes"`
-		UsedPercent float64 `json:"used_percent"`
-	}
-	ProcessMetric struct {
-		PID        int32   `json:"pid"`
-		User       string  `json:"user"`
-		CPUPercent float64 `json:"cpu_percent"`
-		MemPercent float64 `json:"mem_percent"`
-		Command    string  `json:"command"`
-	}
-	HostMetricsFrame struct {
-		NodeID     string             `json:"node_id"`
-		SampledAt  time.Time          `json:"sampled_at"`
-		Hostname   string             `json:"hostname,omitzero"`
-		CPUPercent float64            `json:"cpu_percent"`
-		Load1      float64            `json:"load_1"`
-		Load5      float64            `json:"load_5"`
-		Load15     float64            `json:"load_15"`
-		MemUsed    uint64             `json:"mem_used_bytes"`
-		MemTotal   uint64             `json:"mem_total_bytes"`
-		MemPercent float64            `json:"mem_percent"`
-		Uptime     algebraic.Duration `json:"uptime"`
-		Disks      []DiskMetric       `json:"disks,omitzero"`
-		Processes  []ProcessMetric    `json:"processes,omitzero"`
-	}
+	DiskMetric           = obsprobe.DiskMetric
+	ProcessMetric        = obsprobe.ProcessMetric
+	HostMetricsFrame     = obsprobe.HostMetricsFrame
 	MetricsStreamRequest struct {
 		Plan                     plan.SealedConnectionPlan
 		NodeID                   string
@@ -371,15 +225,7 @@ func (r MetricsStreamResult) Duration() algebraic.Duration        { return r.dur
 
 // GUIActionSpec、GUIArtifactDest、GUIExecRequest、ProcessedScreenshot、GUIExecResult 与 GUI 会话类型。
 type (
-	GUIActionSpec struct {
-		Action                  GUIActionKind
-		Display, WaylandDisplay string
-		X, Y, StartX, StartY    int
-		EndX, EndY, Clicks      int
-		Direction               ScrollDirection
-		Text, Key               string
-		IncludeShot             bool
-	}
+	GUIActionSpec   = obsprobe.GUIActionSpec
 	GUIArtifactDest struct {
 		RootDir pathalg.LocalDir
 		File    pathalg.LocalRootedDest
@@ -395,15 +241,8 @@ type (
 		Approval        algebraic.Option[gate.ApprovalSubmission]
 		OperationStream *events.OperationStream
 	}
-	ProcessedScreenshot struct {
-		MIMEType   string `json:"mime_type"`
-		Width      int    `json:"width"`
-		Height     int    `json:"height"`
-		OrigWidth  int    `json:"orig_width"`
-		OrigHeight int    `json:"orig_height"`
-		Data       []byte `json:"-"`
-	}
-	GUISessionSpec struct {
+	ProcessedScreenshot = obsprobe.ProcessedScreenshot
+	GUISessionSpec      struct {
 		Kind                                GUISessionKind
 		DisplayNum                          int
 		UseUnixSocket, AllowNonLoopbackBind bool

@@ -3,8 +3,6 @@ package automation
 import (
 	"bytes"
 	"context"
-	"io"
-	"maps"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -20,180 +18,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-func (s *Service) validatePlaybookLocalSourceAccess(pb playbook.Playbook, scopedRoot algebraic.Option[pathalg.LocalDir]) error {
-	for _, st := range pb.StepSlice() {
-		if err := s.validateActionLocalSource(st.Action(), scopedRoot); err != nil {
-			return err
-		}
+// sourceLoader 投影本服务的本地 FS 端口与各类别字节上限为双模态本地源加载器只读快照（加载逻辑下沉至 autoplan.LocalSourceLoader）。
+func (s *Service) sourceLoader() autoplan.LocalSourceLoader {
+	return autoplan.LocalSourceLoader{
+		ScopedFS: s.scopedFS, OperatorReadFS: s.operatorReadFS,
+		MaxScriptBytes: s.maxScriptBytes, MaxCopyBytes: s.maxCopyBytes, MaxTemplateBytes: s.maxTemplateBytes,
 	}
-	return nil
-}
-
-func (s *Service) validateActionLocalSource(act playbook.StepAction, scopedRoot algebraic.Option[pathalg.LocalDir]) error {
-	switch v := act.(type) {
-	case *playbook.StepShell:
-		return nil
-	case *playbook.StepScript:
-		return s.validateSingleLocalSource(v.Source(), v.SymlinkPolicy(), scopedRoot)
-	case *playbook.StepCopy:
-		return s.validateSingleLocalSource(v.Source(), v.SymlinkPolicy(), scopedRoot)
-	case *playbook.StepTemplate:
-		return s.validateSingleLocalSource(v.Source(), v.SymlinkPolicy(), scopedRoot)
-	case *playbook.StepEnsure:
-		return autoplan.FirstErr(s.validateActionLocalSource(v.Check(), scopedRoot), s.validateActionLocalSource(v.Action(), scopedRoot))
-	default:
-		return ErrUnsupportedAction
-	}
-}
-
-func (s *Service) validateSingleLocalSource(src pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy, scopedRoot algebraic.Option[pathalg.LocalDir]) error {
-	if _, hasScoped := scopedRoot.Get(); hasScoped {
-		if s.scopedFS == nil {
-			return ErrScopedFSUnavailable
-		}
-		if src.IsAbs() {
-			return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoSandboxAbsForbid, domi18n.BoundStr("path", src.String()))
-		}
-		if policy.AllowsOperatorFollow() {
-			return domi18n.EF(ErrSymlinkPolicyDenied, domi18n.KeyUCAutoSandboxFollowUnsup)
-		}
-		if _, err := pathalg.ParseLocalRootedDest(src.String()); err != nil {
-			return domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "sandbox_source_path"), domi18n.BoundStr("value", src.String()))
-		}
-		return nil
-	}
-	if s.operatorReadFS == nil {
-		return ErrOperatorReadUnavailable
-	}
-	return nil
-}
-
-// preloadPlaybookScriptSources 在门控评估前仅冻结命中目标的 StepScript 不可变字节快照（含 StepEnsure 内嵌脚本），
-// 供 GateRequestSpec.CommandTexts 黑名单匹配并在授权后直接复用，杜绝评估期与执行期脚本 TOCTOU。
-func (s *Service) preloadPlaybookScriptSources(
-	ctx context.Context,
-	pb playbook.Playbook,
-	targets []autoplan.TargetMeta,
-	scopedRoot algebraic.Option[pathalg.LocalDir],
-) (map[string][]byte, error) {
-	sources := make(map[string][]byte)
-	for _, st := range pb.StepSlice() {
-		if !autoplan.StepMatchesAnyTarget(st, targets) {
-			continue
-		}
-		if err := s.preloadActionScriptSources(ctx, st.Action(), scopedRoot, sources); err != nil {
-			return nil, err
-		}
-	}
-	return sources, nil
-}
-
-func (s *Service) preloadActionScriptSources(ctx context.Context, act playbook.StepAction, scopedRoot algebraic.Option[pathalg.LocalDir], cache map[string][]byte) error {
-	switch v := act.(type) {
-	case *playbook.StepScript:
-		return s.loadLocalSourceInto(ctx, v.Source(), v.SymlinkPolicy(), s.maxScriptBytes, scopedRoot, cache)
-	case *playbook.StepEnsure:
-		return autoplan.FirstErr(s.preloadActionScriptSources(ctx, v.Check(), scopedRoot, cache), s.preloadActionScriptSources(ctx, v.Action(), scopedRoot, cache))
-	case *playbook.StepShell, *playbook.StepCopy, *playbook.StepTemplate:
-		return nil
-	default:
-		return ErrUnsupportedAction
-	}
-}
-
-// preloadPlaybookSources 在门控授权通过后冻结本轮 Playbook 所需的本地文件与模板不可变字节快照，
-// 并复用门控前已冻结的 StepScript 字节快照，保证并发多节点读取一致且零脚本 TOCTOU。
-func (s *Service) preloadPlaybookSources(
-	ctx context.Context,
-	pb playbook.Playbook,
-	targets []TargetNode,
-	scopedRoot algebraic.Option[pathalg.LocalDir],
-	scriptSeed map[string][]byte,
-) (map[string][]byte, error) {
-	metas := toTargetMetas(targets)
-	sources := make(map[string][]byte, len(scriptSeed))
-	maps.Copy(sources, scriptSeed)
-	for _, st := range pb.StepSlice() {
-		if !autoplan.StepMatchesAnyTarget(st, metas) {
-			continue
-		}
-		if err := s.preloadActionSources(ctx, st.Action(), scopedRoot, sources); err != nil {
-			return nil, err
-		}
-	}
-	return sources, nil
-}
-
-func (s *Service) preloadActionSources(ctx context.Context, act playbook.StepAction, scopedRoot algebraic.Option[pathalg.LocalDir], cache map[string][]byte) error {
-	switch v := act.(type) {
-	case *playbook.StepShell:
-		return nil
-	case *playbook.StepScript:
-		return s.loadLocalSourceInto(ctx, v.Source(), v.SymlinkPolicy(), s.maxScriptBytes, scopedRoot, cache)
-	case *playbook.StepCopy:
-		return s.loadLocalSourceInto(ctx, v.Source(), v.SymlinkPolicy(), s.maxCopyBytes, scopedRoot, cache)
-	case *playbook.StepTemplate:
-		return s.loadLocalSourceInto(ctx, v.Source(), v.SymlinkPolicy(), s.maxTemplateBytes, scopedRoot, cache)
-	case *playbook.StepEnsure:
-		return autoplan.FirstErr(s.preloadActionSources(ctx, v.Check(), scopedRoot, cache), s.preloadActionSources(ctx, v.Action(), scopedRoot, cache))
-	default:
-		return ErrUnsupportedAction
-	}
-}
-
-func (s *Service) loadLocalSourceInto(ctx context.Context, src pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy, maxBytes int64, scopedRoot algebraic.Option[pathalg.LocalDir], cache map[string][]byte) error {
-	key := autoplan.SourceCacheKey(src, policy)
-	if existing, ok := cache[key]; ok {
-		if int64(len(existing)) > maxBytes {
-			return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyUCAutoLocalSourceLimit, domi18n.BoundStr("source", src.String()), domi18n.Int64("size", int64(len(existing))), domi18n.Int64("limit", maxBytes))
-		}
-		return nil
-	}
-	data, err := s.readLocalSourceBounded(ctx, src, policy, maxBytes, scopedRoot)
-	if err != nil {
-		return err
-	}
-	cache[key] = data
-	return nil
-}
-
-func (s *Service) readLocalSourceBounded(ctx context.Context, src pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy, maxBytes int64, scopedRoot algebraic.Option[pathalg.LocalDir]) ([]byte, error) {
-	limits, err := ports.NewReadLimits(maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if rootDir, hasScoped := scopedRoot.Get(); hasScoped {
-		if s.scopedFS == nil {
-			return nil, ErrScopedFSUnavailable
-		}
-		dest, err := pathalg.ParseLocalRootedDest(src.String())
-		if err != nil {
-			return nil, domi18n.WrapSentinel(ErrInvalidRequest, err)
-		}
-		var data []byte
-		err = s.scopedFS.WithRoot(rootDir, func(root ports.RootHandle) error {
-			var rErr error
-			data, rErr = root.ReadAllBounded(dest, limits)
-			return rErr
-		})
-		return data, err
-	}
-	if s.operatorReadFS == nil {
-		return nil, ErrOperatorReadUnavailable
-	}
-	var data []byte
-	err = s.operatorReadFS.WithOperatorRead(ctx, src, policy, func(r ports.BoundedReadHandle, size int64) error {
-		if size > maxBytes {
-			return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyUCAutoLocalSourceLimit, domi18n.BoundStr("source", src.String()), domi18n.Int64("size", size), domi18n.Int64("limit", maxBytes))
-		}
-		var rErr error
-		data, rErr = io.ReadAll(io.LimitReader(r, maxBytes+1))
-		if rErr == nil && int64(len(data)) > maxBytes {
-			return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyUCAutoLocalSourceLimit, domi18n.BoundStr("source", src.String()), domi18n.Int64("size", int64(len(data))), domi18n.Int64("limit", maxBytes))
-		}
-		return rErr
-	})
-	return data, err
 }
 
 // executeSingleStep 穷尽分派 5 类封闭 playbook.StepAction（含 fail-closed default），

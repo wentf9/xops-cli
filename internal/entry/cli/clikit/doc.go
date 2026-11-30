@@ -17,6 +17,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -41,7 +42,7 @@ var (
 	// ErrAppNotInitialized 表示在 nil 或未初始化零值 App 上调用运行方法。
 	ErrAppNotInitialized = i18n.Sentinel(i18n.KeyCLIAppNotInitialized)
 	// ErrUsage 表示命令行子命令或选项参数语法非法。
-	ErrUsage = i18n.Sentinel(i18n.KeyCLIUsage)
+	ErrUsage = optkit.ErrUsage
 	// ErrNotConfigured 表示所请求的子入口或宿主只读钩子尚未由组合根注入。
 	ErrNotConfigured = i18n.Sentinel(i18n.KeyCLINotConfigured)
 	// ErrUnsupportedRunner 表示注入的 EngineHandle.Runner 未实现当前子命令所需引擎能力接口。

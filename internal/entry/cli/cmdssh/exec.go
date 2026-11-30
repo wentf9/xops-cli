@@ -21,18 +21,18 @@ func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("exec", args)), err)
 	}
-	if parsed.common.ShowHelp {
+	if parsed.Common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, ExecHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
 	cmdPlan, execOverride, err := buildExecCommandPlan(parsed)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
-		if parsed.isBatch() {
+	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
+		if parsed.IsBatch() {
 			return runBatchExec(ctx, scopedRT, runner, parsed, cmdPlan, execOverride, jsonOut)
 		}
 		return runSingleExec(ctx, scopedRT, runner, parsed, cmdPlan, execOverride, jsonOut)
@@ -40,7 +40,7 @@ func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 }
 
 func buildExecCommandPlan(parsed execArgs) (cp execution.CommandPlan, execOverride algebraic.Option[execution.LaunchProfile], err error) {
-	execOverride, pErr := clikit.BuildOptionalLaunchProfile(parsed.dialect, parsed.interpreter, parsed.loginMode)
+	execOverride, pErr := clikit.BuildOptionalLaunchProfile(parsed.Dialect, parsed.Interpreter, parsed.LoginMode)
 	if pErr != nil {
 		return cp, execOverride, pErr
 	}
@@ -48,16 +48,16 @@ func buildExecCommandPlan(parsed execArgs) (cp execution.CommandPlan, execOverri
 	spec := execution.CommandPlanSpec{
 		Kind:           execution.PlanKindCommand,
 		Profile:        prof,
-		WorkDir:        parsed.workDir,
-		Env:            parsed.envVars,
-		Timeout:        parsed.timeout,
-		MaxOutputBytes: parsed.maxOutputBytes,
-		PTY:            parsed.requestTTY == engine.RequestTTYYes || parsed.requestTTY == engine.RequestTTYForce,
+		WorkDir:        parsed.WorkDir,
+		Env:            parsed.EnvVars,
+		Timeout:        parsed.Timeout,
+		MaxOutputBytes: parsed.MaxOutputBytes,
+		PTY:            parsed.RequestTTY == engine.RequestTTYYes || parsed.RequestTTY == engine.RequestTTYForce,
 	}
-	if len(parsed.commandArgs) == 1 {
-		spec.Command = parsed.commandArgs[0]
+	if len(parsed.CommandArgs) == 1 {
+		spec.Command = parsed.CommandArgs[0]
 	} else {
-		spec.Command = strings.Join(parsed.commandArgs, " ")
+		spec.Command = strings.Join(parsed.CommandArgs, " ")
 	}
 	built, cErr := execution.NewCommandPlan(spec)
 	if cErr != nil {
@@ -84,12 +84,12 @@ func runSingleExec(
 	if jsonOut {
 		stdout, stderr = &outBuf, &errBuf
 	}
-	if parsed.privMethod.IsValid() || parsed.hasActivePrivilegePolicy() {
+	if parsed.PrivMethod.IsValid() || parsed.HasActivePrivilegePolicy() {
 		return runPrivilegedExec(ctx, rt, client, parsed, cmdPlan, execOverride, stdout, stderr, &outBuf, &errBuf, jsonOut)
 	}
 	outcome, runErr := client.Exec(ctx, engine.ExecRequest{
-		TargetSpec:          parsed.targets[0],
-		CLIOptions:          parsed.cliOpts,
+		TargetSpec:          parsed.Targets[0],
+		CLIOptions:          parsed.CLIOpts,
 		AllowDNSResolve:     true,
 		AllowFullAdHocTier4: true,
 		CommandPlan:         algebraic.Some(cmdPlan),
@@ -97,7 +97,7 @@ func runSingleExec(
 		Stdin:               rt.Stdin,
 		Stdout:              stdout,
 		Stderr:              stderr,
-		RequestTTY:          parsed.requestTTY,
+		RequestTTY:          parsed.RequestTTY,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }
@@ -114,38 +114,38 @@ func runPrivilegedExec(
 	jsonOut bool,
 ) int {
 	var targetUserOpt algebraic.Option[option.Username]
-	if strings.TrimSpace(parsed.privUser) != "" {
-		u, uErr := option.ParseUsername(parsed.privUser)
+	if strings.TrimSpace(parsed.PrivUser) != "" {
+		u, uErr := option.ParseUsername(parsed.PrivUser)
 		if uErr != nil {
-			return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, uErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--privilege-user"), i18n.BoundStr("value", parsed.privUser)))
+			return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, uErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--privilege-user"), i18n.BoundStr("value", parsed.PrivUser)))
 		}
 		targetUserOpt = algebraic.Some(u)
 	}
 	req := engine.PrivilegeExecRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          parsed.targets[0],
-				CLIOptions:          parsed.cliOpts,
+				TargetSpec:          parsed.Targets[0],
+				CLIOptions:          parsed.CLIOpts,
 				AllowDNSResolve:     true,
 				AllowFullAdHocTier4: true,
 			},
 		},
 		ExecutionOverride: execOverride,
-		PasswordRef:       parsed.privPasswordRef,
-		PromptPassword:    parsed.promptPassword,
+		PasswordRef:       parsed.PrivPasswordRef,
+		PromptPassword:    parsed.PromptPassword,
 		Stdin:             rt.Stdin,
 		Stdout:            stdout,
 		Stderr:            stderr,
-		RequestTTY:        parsed.requestTTY,
+		RequestTTY:        parsed.RequestTTY,
 	}
-	if parsed.privPolicy.IsSome() {
-		req.Policy = parsed.privPolicy
+	if parsed.PrivPolicy.IsSome() {
+		req.Policy = parsed.PrivPolicy
 		req.Command = algebraic.Some(cmdPlan)
 		req.TargetUser = targetUserOpt
-		req.Timeout = parsed.timeout
+		req.Timeout = parsed.Timeout
 	} else {
 		privReq, pErr := engine.NewPrivilegeRequest(engine.PrivilegeRequestSpec{
-			Method:     parsed.privMethod,
+			Method:     parsed.PrivMethod,
 			TargetUser: targetUserOpt,
 			Command:    cmdPlan,
 		})

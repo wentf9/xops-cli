@@ -23,6 +23,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrcore"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -33,34 +34,31 @@ const (
 	maxConcurrency                       = 16
 	defaultMaxReadBytes      int64       = 16 << 20
 	maxAtomicReadBytes       int64       = 64 << 20
-	defaultMaxRecursiveFiles             = 10000
-	maxRecursiveFilesLimit               = 100000
-	maxRemoteCanonicalDepth              = 128
+	defaultMaxRecursiveFiles             = xfrcore.DefaultMaxRecursiveFiles
 	defaultRemoteFilePerm    fs.FileMode = 0o644
-	defaultLocalStagePerm    fs.FileMode = 0o600
-	defaultDirPerm           fs.FileMode = 0o755
-	terminalEventEmitTimeout             = 50 * time.Millisecond
+	defaultLocalStagePerm    fs.FileMode = xfrcore.DefaultLocalStagePerm
+	defaultDirPerm           fs.FileMode = xfrcore.DefaultDirPerm
 )
 
-// 本包导出的不可变哨兵错误，供 core/engine、mcpruntime 与测试经 errors.Is 精确区分故障类别。
+// 本包导出的不可变哨兵错误（跨包只读重导出自 internal/xfrcore），供 core/engine、mcpruntime 与测试经 errors.Is 精确区分故障类别。
 var (
-	ErrNilContext              = domi18n.Sentinel(domi18n.KeyUCTransferNilContext)
-	ErrInvalidConfig           = domi18n.Sentinel(domi18n.KeyUCTransferInvalidCfg)
-	ErrServiceNotInitialized   = domi18n.Sentinel(domi18n.KeyUCTransferNotInit)
-	ErrInvalidRequest          = domi18n.Sentinel(domi18n.KeyUCTransferInvalidReq)
-	ErrOperatorReadUnavailable = domi18n.Sentinel(domi18n.KeyUCTransferOpReadUnav)
-	ErrScopedFSUnavailable     = domi18n.Sentinel(domi18n.KeyUCTransferScopedUnav)
-	ErrJournalStoreUnavailable = domi18n.Sentinel(domi18n.KeyUCTransferJournalUnav)
-	ErrPatchConflict           = domi18n.Sentinel(domi18n.KeyUCTransferPatchConf)
-	ErrPatchNoMatch            = domi18n.Sentinel(domi18n.KeyUCTransferPatchNoHit)
-	ErrPatchAmbiguous          = domi18n.Sentinel(domi18n.KeyUCTransferPatchAmbig)
-	ErrUncertainCommit         = domi18n.Sentinel(domi18n.KeyUCTransferUncertain)
-	ErrCorruptJournal          = domi18n.Sentinel(domi18n.KeyUCTransferCorruptJrn)
-	ErrTransferNotFound        = domi18n.Sentinel(domi18n.KeyUCTransferNotFound)
-	ErrTransferHandleMismatch  = domi18n.Sentinel(domi18n.KeyUCTransferHandleDiff)
-	ErrSymlinkPolicyDenied     = domi18n.Sentinel(domi18n.KeyUCTransferSymlinkDeny)
-	ErrRemoteObjectUnsupported = domi18n.Sentinel(domi18n.KeyUCTransferRemoteUnsup)
-	ErrDigestMismatch          = domi18n.Sentinel(domi18n.KeyUCTransferDigestDiff)
+	ErrNilContext              = xfrcore.ErrNilContext
+	ErrInvalidConfig           = xfrcore.ErrInvalidConfig
+	ErrServiceNotInitialized   = xfrcore.ErrServiceNotInitialized
+	ErrInvalidRequest          = xfrcore.ErrInvalidRequest
+	ErrOperatorReadUnavailable = xfrcore.ErrOperatorReadUnavailable
+	ErrScopedFSUnavailable     = xfrcore.ErrScopedFSUnavailable
+	ErrJournalStoreUnavailable = xfrcore.ErrJournalStoreUnavailable
+	ErrPatchConflict           = xfrcore.ErrPatchConflict
+	ErrPatchNoMatch            = xfrcore.ErrPatchNoMatch
+	ErrPatchAmbiguous          = xfrcore.ErrPatchAmbiguous
+	ErrUncertainCommit         = xfrcore.ErrUncertainCommit
+	ErrCorruptJournal          = xfrcore.ErrCorruptJournal
+	ErrTransferNotFound        = xfrcore.ErrTransferNotFound
+	ErrTransferHandleMismatch  = xfrcore.ErrTransferHandleMismatch
+	ErrSymlinkPolicyDenied     = xfrcore.ErrSymlinkPolicyDenied
+	ErrRemoteObjectUnsupported = xfrcore.ErrRemoteObjectUnsupported
+	ErrDigestMismatch          = xfrcore.ErrDigestMismatch
 )
 
 // ServiceConfig 定义 transfer.Service 的出站依赖与限流；MCP 路径物理上不注入 OperatorReadFS。
@@ -113,7 +111,7 @@ func (k LocalUploadSourceKind) IsValid() bool {
 	return k == LocalUploadSourceOperator || k == LocalUploadSourceScoped
 }
 func (k LocalUploadSourceKind) String() string {
-	return pickIf(k == LocalUploadSourceOperator, "operator", pickIf(k == LocalUploadSourceScoped, "scoped", "invalid"))
+	return xfrcore.PickIf(k == LocalUploadSourceOperator, "operator", xfrcore.PickIf(k == LocalUploadSourceScoped, "scoped", "invalid"))
 }
 
 // LocalUploadSource 封装 SCP 双模态不可变本地上传源规格；零值恒无效并失败关闭。
@@ -132,40 +130,33 @@ type LocalUploadSource struct {
 // NewOperatorUploadSource / NewScopedUploadSource 构造双模态不可变上传源规格（Scoped 零 OperatorReadFS 依赖）。
 func NewOperatorUploadSource(src pathalg.LocalSourcePath, policy pathalg.SymlinkPolicy) (LocalUploadSource, error) {
 	ok := src.IsValid() && policy.IsValid()
-	return pickIf(ok, LocalUploadSource{kind: LocalUploadSourceOperator, operatorPath: src, symlinkPolicy: policy, valid: true}, LocalUploadSource{}), pickIf[error](ok, nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "OperatorUploadSource")))
+	return xfrcore.PickIf(ok, LocalUploadSource{kind: LocalUploadSourceOperator, operatorPath: src, symlinkPolicy: policy, valid: true}, LocalUploadSource{}), xfrcore.PickIf[error](ok, nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "OperatorUploadSource")))
 }
 func NewScopedUploadSource(rootDir pathalg.LocalDir, rel pathalg.LocalRootedDest) (LocalUploadSource, error) {
 	ok := rootDir.IsValid() && rel.IsValid()
-	return pickIf(ok, LocalUploadSource{kind: LocalUploadSourceScoped, scopedRoot: rootDir, scopedPath: rel, valid: true}, LocalUploadSource{}), pickIf[error](ok, nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ScopedUploadSource")))
+	return xfrcore.PickIf(ok, LocalUploadSource{kind: LocalUploadSourceScoped, scopedRoot: rootDir, scopedPath: rel, valid: true}, LocalUploadSource{}), xfrcore.PickIf[error](ok, nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ScopedUploadSource")))
 }
 func (s LocalUploadSource) IsValid() bool {
-	return s.valid && pickIf(s.kind == LocalUploadSourceOperator, s.operatorPath.IsValid() && s.symlinkPolicy.IsValid(), s.kind == LocalUploadSourceScoped && s.scopedRoot.IsValid() && s.scopedPath.IsValid())
+	return s.valid && xfrcore.PickIf(s.kind == LocalUploadSourceOperator, s.operatorPath.IsValid() && s.symlinkPolicy.IsValid(), s.kind == LocalUploadSourceScoped && s.scopedRoot.IsValid() && s.scopedPath.IsValid())
 }
 func (s LocalUploadSource) IsZero() bool { return !s.IsValid() }
 func (s LocalUploadSource) Kind() LocalUploadSourceKind {
-	return pickIf(s.IsValid(), s.kind, LocalUploadSourceInvalid)
+	return xfrcore.PickIf(s.IsValid(), s.kind, LocalUploadSourceInvalid)
 }
 func (s LocalUploadSource) BaseName() string {
-	return pickIf(!s.IsValid(), "", pickIf(s.kind == LocalUploadSourceOperator, s.operatorPath.Base(), s.scopedPath.Base()))
+	return xfrcore.PickIf(!s.IsValid(), "", xfrcore.PickIf(s.kind == LocalUploadSourceOperator, s.operatorPath.Base(), s.scopedPath.Base()))
 }
 
-// TextEdit 表示单条不可变远端原子补丁替换规则；零值恒无效并失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type TextEdit struct {
-	oldText, newText  string
-	replaceAll, valid bool
-}
+// TextEdit 表示单条不可变远端原子补丁替换规则；零值恒无效并失败关闭（类型别名指向 internal/xfrcore）。
+type TextEdit = xfrcore.TextEdit
 
 // NewTextEdit 校验旧文本非空后构造不可变 TextEdit。
 func NewTextEdit(oldText, newText string, replaceAll bool) (TextEdit, error) {
-	return pickIf(oldText != "", TextEdit{oldText: oldText, newText: newText, replaceAll: replaceAll, valid: true}, TextEdit{}), pickIf[error](oldText != "", nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "TextEdit.OldText")))
+	return xfrcore.NewTextEdit(oldText, newText, replaceAll)
 }
-func (e TextEdit) IsValid() bool    { return e.valid && e.oldText != "" }
-func (e TextEdit) OldText() string  { return pickIf(e.IsValid(), e.oldText, "") }
-func (e TextEdit) NewText() string  { return pickIf(e.IsValid(), e.newText, "") }
-func (e TextEdit) ReplaceAll() bool { return e.IsValid() && e.replaceAll }
+
+// TransferRecoveryResult 描述单任务双代 Journal 崩溃恢复裁决结果（类型别名指向 internal/xfrcore）。
+type TransferRecoveryResult = xfrcore.TransferRecoveryResult
 
 // SCPUploadRequest / SCPUploadResult / SCPDownloadRequest / SCPDownloadResult 描述并行分片 SCP DTO。
 type (
@@ -358,14 +349,6 @@ type (
 		TransferID        security.OperationID
 		PruneSuperseded   bool
 		LocalRootForClean algebraic.Option[pathalg.LocalDir]
-	}
-	TransferRecoveryResult struct {
-		TransferID        security.OperationID
-		State             fsm.TransferState
-		SelectedGen       uint64
-		PrunedGenerations []uint64
-		UncertainCommit   bool
-		Effects           []fsm.TransferEffect
 	}
 	ResumeTransferRequest struct {
 		CallBase

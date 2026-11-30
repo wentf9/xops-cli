@@ -1,5 +1,6 @@
 // Package autoplan 提供 core/internal/usecase/automation 的无状态计划规划、变量合并、摘要计算、
-// 模板渲染、远端 POSIX 路径规范化校验、结果状态分类与流式事件发射辅助函数。
+// 模板渲染、远端 POSIX 路径规范化校验、结果状态分类、流式事件发射、门控绑定参数编译、
+// 请求可选字段校验与双模态本地源文件（ScopedRootFS / OperatorReadFS）有界加载辅助函数。
 //
 // 本包为无环内部子包，不持有 Service 运行态或连接池租约，所有哨兵错误由父包 automation 只读重导出以保持指针同一性。
 package autoplan

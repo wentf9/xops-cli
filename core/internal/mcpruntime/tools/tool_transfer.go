@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json/jsontext"
-	"strconv"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -16,34 +15,10 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
-type transferArgs struct {
-	Action          string                                                  `json:"action"`
-	Target          string                                                  `json:"target,omitzero"`
-	Direction       string                                                  `json:"direction,omitzero"`
-	TransferID      string                                                  `json:"transfer_id,omitzero"`
-	Handle          algebraic.Option[plan.ManagedHandle[plan.KindTransfer]] `json:"handle,omitzero"`
-	HandleToken     string                                                  `json:"handle_token,omitzero"`
-	RemotePath      string                                                  `json:"remote_path,omitzero"`
-	LocalDest       string                                                  `json:"local_dest,omitzero"`
-	TotalBytes      uint64                                                  `json:"total_bytes,omitzero"`
-	ExpectedDigest  string                                                  `json:"expected_digest,omitzero"`
-	Offset          uint64                                                  `json:"offset,omitzero"`
-	DataB64         string                                                  `json:"data_b64,omitzero"`
-	MaxChunkBytes   uint64                                                  `json:"max_chunk_bytes,omitzero"`
-	Reason          string                                                  `json:"reason,omitzero"`
-	StartNextGen    bool                                                    `json:"start_next_gen,omitzero"`
-	PruneSuperseded bool                                                    `json:"prune_superseded,omitzero"`
-	All             bool                                                    `json:"all,omitzero"`
-	NoClobber       bool                                                    `json:"no_clobber,omitzero"`
-	PreserveTimes   bool                                                    `json:"preserve_times,omitzero"`
-	Perm            algebraic.Option[uint32]                                `json:"perm,omitzero"`
-	ExpectedAnchor  algebraic.Option[ports.RemoteFileAnchor]                `json:"expected_anchor,omitzero"`
-	Risk            algebraic.Option[security.RiskLevel]                    `json:"risk,omitzero"`
-	Approval        algebraic.Option[protocol.ApprovalSubmissionDTO]        `json:"approval,omitzero"`
-}
+// transferArgs 是 MCP transfer 工具入参 DTO 的包内别名（定义下沉至 toolutil.TransferArgs）。
+type transferArgs = toolutil.TransferArgs
 
 func (r *Registry) callTransfer(ctx context.Context, rawArgs jsontext.Value) (protocol.CallToolResult, error) {
 	if r.transfer == nil {
@@ -127,19 +102,7 @@ func (r *Registry) recordAndEncodeTransferHandle(base uctrans.CallBase, info uct
 	}
 	r.transfers[info.TransferID.String()] = b
 	r.mu.Unlock()
-	return protocol.NewToolSuccessResult(struct {
-		TransferID     security.OperationID                  `json:"transfer_id"`
-		Handle         plan.ManagedHandle[plan.KindTransfer] `json:"handle"`
-		HandleToken    string                                `json:"handle_token"`
-		Direction      fsm.TransferDirection                 `json:"direction"`
-		Generation     uint64                                `json:"generation"`
-		TotalBytes     uint64                                `json:"total_bytes"`
-		StateKind      fsm.TransferStateKind                 `json:"state_kind"`
-		HTTPStreamPath string                                `json:"http_stream_path"`
-	}{
-		info.TransferID, info.Handle, info.Handle.String(), info.Meta.Direction(),
-		info.Meta.Generation(), info.Meta.TotalBytes(), info.State.Kind(), "/transfers/" + info.TransferID.String() + "/stream",
-	})
+	return toolutil.EncodeTransferHandleResult(info)
 }
 
 func (r *Registry) resolveTransferHandle(args transferArgs) (plan.ManagedHandle[plan.KindTransfer], error) {
@@ -179,13 +142,7 @@ func (r *Registry) transferChunk(ctx context.Context, base uctrans.CallBase, arg
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		TransferID  security.OperationID  `json:"transfer_id"`
-		NextOffset  uint64                `json:"next_offset"`
-		TotalBytes  uint64                `json:"total_bytes"`
-		ChunkDigest security.Digest       `json:"chunk_digest"`
-		StateKind   fsm.TransferStateKind `json:"state_kind"`
-	}{res.TransferID, res.NextOffset, res.TotalBytes, res.ChunkDigest, res.StateKind})
+	return toolutil.EncodeTransferChunkResult(res)
 }
 
 func (r *Registry) transferPull(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
@@ -197,15 +154,7 @@ func (r *Registry) transferPull(ctx context.Context, base uctrans.CallBase, args
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		TransferID  security.OperationID  `json:"transfer_id"`
-		Offset      uint64                `json:"offset"`
-		BytesPulled uint64                `json:"bytes_pulled"`
-		NextOffset  uint64                `json:"next_offset"`
-		TotalBytes  uint64                `json:"total_bytes"`
-		ChunkDigest security.Digest       `json:"chunk_digest"`
-		StateKind   fsm.TransferStateKind `json:"state_kind"`
-	}{res.TransferID, res.Offset, res.BytesPulled, res.NextOffset, res.TotalBytes, res.ChunkDigest, res.StateKind})
+	return toolutil.EncodeTransferPullResult(res)
 }
 
 func (r *Registry) transferCommit(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
@@ -220,12 +169,7 @@ func (r *Registry) transferCommit(ctx context.Context, base uctrans.CallBase, ar
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		TransferID   security.OperationID              `json:"transfer_id"`
-		StateKind    fsm.TransferStateKind             `json:"state_kind"`
-		ActualDigest algebraic.Option[security.Digest] `json:"actual_digest,omitzero"`
-		Generation   uint64                            `json:"generation"`
-	}{res.TransferID, res.State.Kind(), res.ActualDigest, res.Generation})
+	return toolutil.EncodeTransferCommitResult(res)
 }
 
 func (r *Registry) transferAbort(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
@@ -258,21 +202,9 @@ func (r *Registry) transferResume(ctx context.Context, base uctrans.CallBase, ar
 	if err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "transfer_id"))
 	}
-	permOpt, err := toolutil.ParseOptionalPerm(args.Perm)
+	opts, err := toolutil.BuildResumeSessionOptions(args, r.transferRoot)
 	if err != nil {
 		return protocol.CallToolResult{}, err
-	}
-	var remoteSrc algebraic.Option[pathalg.RemotePath]
-	if args.RemotePath != "" {
-		rp, pErr := toolutil.ParseRemotePathParam("remote_path", args.RemotePath)
-		if pErr != nil {
-			return protocol.CallToolResult{}, pErr
-		}
-		remoteSrc = algebraic.Some(rp)
-	}
-	opts := uctrans.TransferSessionOptions{
-		LocalRoot: r.transferRoot, RemoteSource: remoteSrc, NoClobber: args.NoClobber,
-		PreserveTimes: args.PreserveTimes, ExpectedAnchor: args.ExpectedAnchor, Perm: permOpt,
 	}
 	info, err := r.transfer.ResumeTransfer(ctx, uctrans.ResumeTransferRequest{
 		CallBase: base, TransferSessionOptions: opts, TransferID: tid, StartNextGen: args.StartNextGen,
@@ -304,29 +236,9 @@ func (r *Registry) transferRecoverAll(ctx context.Context, args transferArgs) (p
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	effRisk := security.RiskSafe
-	summary := "recover all transfer journals"
-	if args.PruneSuperseded {
-		effRisk = security.RiskModerate
-		summary = "recover and prune superseded transfer journals"
-	}
-	if rv, ok := riskOpt.Get(); ok {
-		effRisk = security.FoldRisks(effRisk, rv)
-	}
-	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityKindOf[security.CapTransfer](),
-		Tool:       protocol.ToolNameTransfer,
-		Action:     "recover_all",
-		Parameters: map[string]string{"prune_superseded": strconv.FormatBool(args.PruneSuperseded)},
-	})
+	gReq, err := toolutil.BuildRecoverAllGateRequest(riskOpt, approval, args.PruneSuperseded)
 	if err != nil {
-		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
-	}
-	gReq, err := gate.NewGateRequest[security.CapTransfer](gate.GateRequestSpec[security.CapTransfer]{
-		Binding: binding, Risk: effRisk, ScopeSummary: summary, Approval: approval,
-	})
-	if err != nil {
-		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+		return protocol.CallToolResult{}, err
 	}
 	var res uctrans.RecoverAllResult
 	if err := gate.WithAuthorized[security.CapTransfer](ctx, r.gate, gReq, func(authCtx context.Context, _ gate.Authorized[security.CapTransfer]) error {
@@ -350,20 +262,7 @@ func (r *Registry) transferInspect(ctx context.Context, base uctrans.CallBase, a
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		TransferID security.OperationID  `json:"transfer_id"`
-		LiveHandle bool                  `json:"live_handle"`
-		IsTerminal bool                  `json:"is_terminal"`
-		Direction  fsm.TransferDirection `json:"direction,omitzero"`
-		Generation uint64                `json:"generation"`
-		TotalBytes uint64                `json:"total_bytes"`
-		StateKind  fsm.TransferStateKind `json:"state_kind"`
-		Offset     uint64                `json:"offset"`
-		ChunkCount uint64                `json:"chunk_count"`
-	}{
-		snap.TransferID, snap.LiveHandle, snap.IsTerminal, snap.Meta.Direction(),
-		snap.Meta.Generation(), snap.Meta.TotalBytes(), snap.StateKind, snap.Offset, snap.ChunkCount,
-	})
+	return toolutil.EncodeTransferInspectResult(snap)
 }
 
 func (r *Registry) resolveTransferInspectID(args transferArgs) (security.OperationID, algebraic.Option[plan.ManagedHandle[plan.KindTransfer]], error) {
