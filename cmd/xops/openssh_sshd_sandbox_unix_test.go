@@ -171,7 +171,7 @@ TrustedUserCAKeys %s
 PidFile %s
 StrictModes no
 UsePAM no
-PermitRootLogin no
+PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
@@ -216,6 +216,11 @@ LogLevel INFO
 		logFile:    logFile,
 		logPath:    logPath,
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("sshd.log:\n%s", sb.readLogs())
+		}
+	})
 	t.Cleanup(sb.Close)
 	waitForSSHBanner(t, addr, 10*time.Second, sb.readLogs)
 	return sb

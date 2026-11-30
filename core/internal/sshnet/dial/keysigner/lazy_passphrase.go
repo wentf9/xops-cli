@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 
@@ -13,11 +15,18 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// DefaultLazyPassphraseRetries 定义交互式加密私钥口令提示的最大重试次数（ADR-019 B2）。
-const DefaultLazyPassphraseRetries = 3
+const (
+	// DefaultLazyPassphraseRetries 定义交互式加密私钥口令提示的最大重试次数（ADR-019 B2）。
+	DefaultLazyPassphraseRetries = 3
+	// maxPassphraseSubjectBytes 对齐 ports.SecretPromptRequest.Subject 的 128 字节上限（portscheck.MaxTokenLen）。
+	maxPassphraseSubjectBytes = 128
+	// maxPassphraseDisplayPathBytes 限制口令提示正文路径参数字节数，确保结构化 BodyMessage 恒在 512 字节预算内。
+	maxPassphraseDisplayPathBytes = 384
+)
 
 // LazyPassphraseConfig 描述惰性加密私钥签名器的显式构造入参（构造期零私钥字节、零口令常驻）。
 type LazyPassphraseConfig struct {
@@ -205,10 +214,6 @@ func readAndDecryptInteractive(
 	interaction ports.InteractionPort,
 	maxAttempts int,
 ) (ssh.Signer, bool, error) {
-	promptReq, err := buildLazyPassphrasePrompt(displayPath, subject)
-	if err != nil {
-		return nil, false, domi18n.WrapSentinel(ports.ErrAuthFailed, err)
-	}
 	raw, err := ReadBoundedFile(ctx, readFS, keyPath, MaxPrivateKeyFileBytes)
 	if err != nil {
 		wrapped := wrapKeyReadErr(ctx, err, displayPath)
@@ -221,7 +226,15 @@ func readAndDecryptInteractive(
 	err = secret.WithBytes(raw, func(keyBox *secret.SecretBox) error {
 		return keyBox.Use(func(keyBytes []byte) error {
 			var pErr error
-			signer, isHard, pErr = decryptKeyBytesInteractive(ctx, keyBytes, expectedPubFP, interaction, promptReq, maxAttempts)
+			signer, isHard, pErr = parseOrVerifyEncryptedHeader(keyBytes, expectedPubFP)
+			if pErr != nil || signer != nil {
+				return pErr
+			}
+			promptReq, pErr := buildLazyPassphrasePrompt(displayPath, subject)
+			if pErr != nil {
+				return domi18n.WrapSentinel(ports.ErrAuthFailed, pErr)
+			}
+			signer, isHard, pErr = promptDecryptKeyBytes(ctx, keyBytes, interaction, promptReq, maxAttempts)
 			return pErr
 		})
 	})
@@ -362,25 +375,17 @@ func parseOrVerifyEncryptedHeader(keyBytes []byte, expectedOpt algebraic.Option[
 	return nil, false, nil
 }
 
-// decryptKeyBytesInteractive 在外层私钥明文闭包内解析未加密私钥或循环提示口令（最多 maxAttempts 次）解密私钥。
-// 返回值 hard==true 表示遇到上下文取消、TOCTOU 指纹变更或坏私钥格式等硬错误，外层应立即中止握手；hard==false 表示可平滑回退的口令失败/取消。
+// promptDecryptKeyBytes 在外层私钥明文闭包内循环提示口令（最多 maxAttempts 次）解密私钥。
+// 返回值 hard==true 表示遇到上下文取消等硬错误，外层应立即中止握手；hard==false 表示可平滑回退的口令失败/取消。
 //
 //xops:secretuse
-func decryptKeyBytesInteractive(
+func promptDecryptKeyBytes(
 	ctx context.Context,
 	keyBytes []byte,
-	expectedPubFP algebraic.Option[inventory.KeyFingerprint],
 	interaction ports.InteractionPort,
 	promptReq ports.SecretPromptRequest,
 	maxAttempts int,
 ) (ssh.Signer, bool, error) {
-	plain, hard, err := parseOrVerifyEncryptedHeader(keyBytes, expectedPubFP)
-	if err != nil {
-		return nil, hard, err
-	}
-	if plain != nil {
-		return plain, false, nil
-	}
 	for range maxAttempts {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, true, ctxErr
@@ -428,20 +433,41 @@ func tryPromptDecryptOnce(
 }
 
 func buildLazyPassphrasePrompt(displayPath, subject string) (ports.SecretPromptRequest, error) {
+	boundedPath := boundPromptTail(displayPath, maxPassphraseDisplayPathBytes)
 	titleMsg := domi18n.NewMessage(domi18n.KeyInteractKeyPassphraseTitle)
-	bodyMsg := domi18n.NewMessage(domi18n.KeyInteractKeyPassphraseBody, domi18n.BoundStr("path", displayPath))
-	if subject == "" {
-		subject = displayPath
+	bodyMsg := domi18n.NewMessage(domi18n.KeyInteractKeyPassphraseBody, domi18n.BoundStr("path", boundedPath))
+	rawSubject := subject
+	if strings.TrimSpace(rawSubject) == "" {
+		rawSubject = displayPath
 	}
+	boundedSubject := boundPromptTail(rawSubject, maxPassphraseSubjectBytes)
 	return ports.NewSecretPromptRequest(ports.SecretPromptRequestSpec{
 		Title:        titleMsg.Canonical(),
 		Prompt:       bodyMsg.Canonical(),
-		Subject:      subject,
+		Subject:      boundedSubject,
 		AllowEmpty:   false,
 		AllowAskpass: true,
 		TitleMessage: algebraic.Some(titleMsg),
 		BodyMessage:  algebraic.Some(bodyMsg),
 	})
+}
+
+// boundPromptTail 对交互提示中的路径或主体标识执行控制字符脱敏与按完整 UTF-8 rune 边界的尾部保留裁剪，
+// 确保超过端口字节预算的长路径保留末尾关键文件名且不触发 ErrInvalidArgument。
+func boundPromptTail(raw string, maxBytes int) string {
+	clean := strings.TrimSpace(security.SanitizePromptText(raw))
+	if maxBytes <= 0 || len(clean) <= maxBytes {
+		return clean
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		return domi18n.BoundDisplayText(clean, maxBytes)
+	}
+	start := len(clean) - (maxBytes - len(ellipsis))
+	for start < len(clean) && !utf8.RuneStart(clean[start]) {
+		start++
+	}
+	return ellipsis + clean[start:]
 }
 
 func wrapKeyReadErr(ctx context.Context, err error, displayPath string) error {

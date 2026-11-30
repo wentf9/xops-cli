@@ -5,9 +5,12 @@ package unixipc_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,12 +22,47 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const fdLeakProbeLimit = 512
+const (
+	fdLeakProbeLimit  = 512
+	maxUnixSunPathLen = 103
+)
 
-// newUnixConnPair 在测试临时目录内建立一对已连接的本地 AF_UNIX SOCK_STREAM 连接（零 os 导入）。
-func newUnixConnPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+// shortUnixSockPath 为本地 AF_UNIX 测试套接字生成不超过 BSD/macOS sun_path 上限（103B）的路径；
+// 若 t.TempDir()+"/u" 超过上限，则直接经 unix.Mkdir 在 /tmp 下创建短目录并注册清理（全程零 os/filepath 导入）。
+func shortUnixSockPath(t *testing.T) string {
 	t.Helper()
 	sockPath := t.TempDir() + "/u"
+	if len(sockPath) <= maxUnixSunPathLen {
+		return sockPath
+	}
+	var rnd [8]byte
+	for range 8 {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			t.Fatalf("crypto/rand.Read 失败: %v", err)
+		}
+		dir := "/tmp/uipc-" + hex.EncodeToString(rnd[:])
+		err := unix.Mkdir(dir, 0o700)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("unix.Mkdir(%q) 失败: %v", dir, err)
+		}
+		sockPath = dir + "/u"
+		t.Cleanup(func() {
+			_ = unix.Unlink(sockPath)
+			_ = unix.Rmdir(dir)
+		})
+		return sockPath
+	}
+	t.Fatal("无法在 /tmp 下分配不冲突的短 unixipc 测试目录")
+	return ""
+}
+
+// newUnixConnPair 在短临时目录内建立一对已连接的本地 AF_UNIX SOCK_STREAM 连接（零 os 导入）。
+func newUnixConnPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+	t.Helper()
+	sockPath := shortUnixSockPath(t)
 	addr := &net.UnixAddr{Net: "unix", Name: sockPath}
 	ln, err := net.ListenUnix("unix", addr)
 	if err != nil {
@@ -89,8 +127,7 @@ func snapshotOpenFDs() map[int]bool {
 	return open
 }
 
-func assertNoFDLeak(t *testing.T, before map[int]bool) {
-	t.Helper()
+func diffOpenFDs(before map[int]bool) []int {
 	after := snapshotOpenFDs()
 	var leaked []int
 	for fd := range after {
@@ -98,12 +135,17 @@ func assertNoFDLeak(t *testing.T, before map[int]bool) {
 			leaked = append(leaked, fd)
 		}
 	}
-	if len(leaked) > 0 {
+	return leaked
+}
+
+func assertNoFDLeak(t *testing.T, before map[int]bool) {
+	t.Helper()
+	if leaked := diffOpenFDs(before); len(leaked) > 0 {
 		t.Fatalf("检测到未回收泄漏 FD: %v", leaked)
 	}
 }
 
-func assertRecvCorrupt(t *testing.T, srv *net.UnixConn, wantField string, before map[int]bool) {
+func assertRecvCorruptErr(t *testing.T, srv *net.UnixConn, wantField string) {
 	t.Helper()
 	fd, err := unixipc.RecvFD(srv)
 	if !errors.Is(err, ports.ErrCorruptData) || fd != -1 {
@@ -112,6 +154,11 @@ func assertRecvCorrupt(t *testing.T, srv *net.UnixConn, wantField string, before
 	if !strings.Contains(err.Error(), wantField) {
 		t.Fatalf("RecvFD 错误 %q 未包含期望字段 %q", err.Error(), wantField)
 	}
+}
+
+func assertRecvCorrupt(t *testing.T, srv *net.UnixConn, wantField string, before map[int]bool) {
+	t.Helper()
+	assertRecvCorruptErr(t, srv, wantField)
 	assertNoFDLeak(t, before)
 }
 
@@ -184,6 +231,28 @@ func verifyConsecutiveThreeFDs(t *testing.T, cli, srv *net.UnixConn) {
 	}
 }
 
+func repeatSCMFD(fd, count int) []int {
+	out := make([]int, count)
+	for i := range out {
+		out[i] = fd
+	}
+	return out
+}
+
+func assertSCMCtruncFDLeakPolicy(t *testing.T, before map[int]bool) {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		// Darwin/XNU unp_externalize 内核缺陷：当 SCM_RIGHTS 超过接收控制缓冲时，
+		// XNU 先将全部 32 枚 FD 安装进进程 FD 表，随后置位 MSG_CTRUNC 并丢弃控制消息（oobn == 0）
+		// 且未回收已安装 FD，用户态无从获取其编号；此处经 unix.Close 回收差集保持测试环境洁净。
+		for _, fd := range diffOpenFDs(before) {
+			_ = unix.Close(fd)
+		}
+		return
+	}
+	assertNoFDLeak(t, before)
+}
+
 func TestSCMRecvRejectsExtraFDsAndCtrunc(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	t.Run("extra_fds_zero_leak", func(t *testing.T) {
@@ -195,19 +264,22 @@ func TestSCMRecvRejectsExtraFDsAndCtrunc(t *testing.T) {
 			t.Fatalf("WriteMsgUnix(2 FDs) 失败: %v", err)
 		}
 		assertRecvCorrupt(t, srv, "scm_rights_fds", before)
+
+		// 发送达到 recvMaxRightsFDs（8 枚）但未触发 MSG_CTRUNC 的超限 FD 帧，全平台含 Darwin 均须零泄漏。
+		if _, _, err := cli.WriteMsgUnix([]byte{0}, unix.UnixRights(repeatSCMFD(r1, 8)...), nil); err != nil {
+			t.Fatalf("WriteMsgUnix(8 FDs) 失败: %v", err)
+		}
+		assertRecvCorrupt(t, srv, "scm_rights_fds", before)
 	})
 	t.Run("msg_ctrunc_zero_leak", func(t *testing.T) {
 		cli, srv := newUnixConnPair(t)
 		r1, _ := makeUnixPipe(t)
-		many := make([]int, 32)
-		for i := range many {
-			many[i] = r1
-		}
 		before := snapshotOpenFDs()
-		if _, _, err := cli.WriteMsgUnix([]byte{0}, unix.UnixRights(many...), nil); err != nil {
+		if _, _, err := cli.WriteMsgUnix([]byte{0}, unix.UnixRights(repeatSCMFD(r1, 32)...), nil); err != nil {
 			t.Fatalf("WriteMsgUnix(32 FDs) 失败: %v", err)
 		}
-		assertRecvCorrupt(t, srv, "cmsg_flags", before)
+		assertRecvCorruptErr(t, srv, "cmsg_flags")
+		assertSCMCtruncFDLeakPolicy(t, before)
 	})
 }
 

@@ -108,6 +108,22 @@ func assertRealSSHDirectStdioForward(t *testing.T, sb *realSSHDSandbox, binPath 
 	}
 }
 
+func waitForBufferContains(t *testing.T, buf *lockedBytesBuffer, substr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if strings.Contains(buf.String(), substr) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待进程日志包含 %q 超时，当前日志:\n%s", substr, buf.String())
+		}
+		<-ticker.C
+	}
+}
+
 func assertRealSSHReverseDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPath string) {
 	iso := newShortIsolatedEnv(t)
 	knownHosts := sb.writeKnownHostLine(t, iso)
@@ -117,7 +133,7 @@ func assertRealSSHReverseDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPat
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath,
-		"ssh", "-N", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-v", "-N", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-R", revAddr, "127.0.0.1",
 	)
@@ -128,9 +144,16 @@ func assertRealSSHReverseDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPat
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("启动 -R 反向动态 SOCKS5 失败: %v", err)
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("reverse-socks5 logs:\n%s", logs.String())
+		}
+	})
 	t.Cleanup(func() { stopProcessCleanly(cmd) })
 
-	waitForTCPReady(t, revAddr, 10*time.Second)
+	// 必须等待客户端 StartForward 完成（x/crypto/ssh c.forwards.add 注册完毕）再发起 SOCKS5 建连，
+	// 否则仅探测到 sshd listen() 成功时拨号，可能抢在 c.forwards.add 前触发 forwarded-tcpip 竞态拒连（EOF）。
+	waitForBufferContains(t, logs, "forward started", 10*time.Second)
 	// 向远端反向动态 SOCKS5 监听端口发起对回环地址 echoAddr 的 CONNECT 请求：
 	// 默认 SSRF 策略必须拦截回环目标，返回 SOCKS5 拒绝码（0x02 ruleset）而非放行连通。
 	replyCode := dialSOCKS5Connect(t, "tcp", revAddr, echoAddr, false)
@@ -159,6 +182,11 @@ func assertRealSSHUnixDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPath s
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("启动 -D Unix SOCKS5 失败: %v", err)
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("unix-socks5 logs:\n%s", logs.String())
+		}
+	})
 	t.Cleanup(func() { stopProcessCleanly(cmd) })
 
 	waitForUnixSocket(t, socksPath, 10*time.Second)

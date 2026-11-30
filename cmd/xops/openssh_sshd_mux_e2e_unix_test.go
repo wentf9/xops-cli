@@ -70,6 +70,11 @@ func testRealOpenSSHOutboundMux(t *testing.T, sb *realSSHDSandbox, binPath strin
 	if err := masterCmd.Start(); err != nil {
 		t.Fatalf("启动真实 OpenSSH ControlMaster 失败: %v", err)
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("masterLogs:\n%s", masterLogs.String())
+		}
+	})
 	t.Cleanup(func() { stopProcessCleanly(masterCmd) })
 	waitForUnixSocket(t, ctlSock, 10*time.Second)
 

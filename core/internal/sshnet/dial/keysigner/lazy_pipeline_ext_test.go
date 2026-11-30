@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -287,6 +288,151 @@ func TestLazyPassphraseSigner_PreDecryptTOCTOU_EncryptedSwapZeroPrompts(t *testi
 	}
 	if lazy.HardErr() == nil {
 		t.Fatal("解密前 TOCTOU 失配必须置位 HardErr() 以阻断平滑回退")
+	}
+}
+
+type capturingPassphraseStub struct {
+	prompts  atomic.Int32
+	pass     string
+	lastReq  ports.SecretPromptRequest
+	captured atomic.Bool
+}
+
+func (*capturingPassphraseStub) CanInteract() bool { return true }
+func (*capturingPassphraseStub) Confirm(context.Context, ports.ConfirmRequest) (security.Verdict, error) {
+	return security.VerdictDeny, ports.ErrInteractionUnavailable
+}
+func (*capturingPassphraseStub) PromptApproval(context.Context, security.ApprovalEnvelope) (ports.ApprovalDecisionResponse, error) {
+	var zero ports.ApprovalDecisionResponse
+	return zero, ports.ErrInteractionUnavailable
+}
+func (*capturingPassphraseStub) PromptText(context.Context, ports.TextPromptRequest) (string, error) {
+	return "", ports.ErrInteractionUnavailable
+}
+
+//xops:syncclosure
+//xops:borrowed
+func (c *capturingPassphraseStub) PromptSecret(_ context.Context, req ports.SecretPromptRequest, fn func(*secret.SecretBox) error) error {
+	c.prompts.Add(1)
+	c.lastReq = req
+	c.captured.Store(true)
+	return secret.WithBytes([]byte(c.pass), func(box *secret.SecretBox) error {
+		return fn(box)
+	})
+}
+
+func mustWriteLongEncryptedKey(t *testing.T, encBytes []byte) pathalg.LocalSourcePath {
+	t.Helper()
+	baseDir, err := pathalg.ParseLocalDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("ParseLocalDir: %v", err)
+	}
+	rootFS := osfs.NewScopedRootFS()
+	relDir := "seg_01_alpha_beta_gamma/seg_02_delta_epsilon_zeta/seg_03_eta_theta_iota/seg_04_kappa_lambda"
+	relKey := relDir + "/id_ed25519"
+	dirDest, err := pathalg.ParseLocalRootedDest(relDir)
+	if err != nil {
+		t.Fatalf("ParseLocalRootedDest(dir): %v", err)
+	}
+	dest, err := pathalg.ParseLocalRootedDest(relKey)
+	if err != nil {
+		t.Fatalf("ParseLocalRootedDest: %v", err)
+	}
+	if err := rootFS.WithRoot(baseDir, func(root ports.RootHandle) error {
+		if mErr := root.MkdirAll(dirDest, 0o700); mErr != nil {
+			return mErr
+		}
+		return root.AtomicReplace(dest, 0o600, func(w io.Writer) error {
+			_, wErr := w.Write(encBytes)
+			return wErr
+		})
+	}); err != nil {
+		t.Fatalf("写入长路径加密私钥失败: %v", err)
+	}
+	fullPath := baseDir.String() + "/" + relKey
+	if len(fullPath) <= 140 {
+		t.Fatalf("测试前置条件失败：密钥路径长度 %d 未超过 140B (%q)", len(fullPath), fullPath)
+	}
+	keyPath, err := pathalg.ParseLocalSourcePath(fullPath)
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath: %v", err)
+	}
+	return keyPath
+}
+
+func mustGenEd25519Signer(t *testing.T, label string) (ed25519.PrivateKey, ssh.Signer) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(%s): %v", label, err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("NewSignerFromKey(%s): %v", label, err)
+	}
+	return priv, signer
+}
+
+// TestLazyPassphraseSigner_LongKeyPathTOCTOUAndPrompt 回归验证超过 140 字节的真实长密钥路径：
+//  1. 预解密 TOCTOU 校验必须在构造交互提示前执行，失配时 0 次弹窗且 HardErr() != nil；
+//  2. 实际需要口令提示时，Subject 与路径显示文本自动按 UTF-8 边界有界裁剪（Subject <= 128B），
+//     绝不因端口令牌长度上限触发 ErrInvalidArgument。
+func TestLazyPassphraseSigner_LongKeyPathTOCTOUAndPrompt(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	_, signerA := mustGenEd25519Signer(t, "A")
+	privB, signerB := mustGenEd25519Signer(t, "B")
+	const passB = "long-path-pass-B"
+	encBlockB, err := ssh.MarshalPrivateKeyWithPassphrase(privB, "", []byte(passB))
+	if err != nil {
+		t.Fatalf("MarshalPrivateKeyWithPassphrase(B): %v", err)
+	}
+	keyPath := mustWriteLongEncryptedKey(t, pem.EncodeToMemory(encBlockB))
+
+	// 1. 长路径下发生加密私钥替换（TOCTOU）必须 0 次弹窗且置位 HardErr()。
+	toctouUI := &countingInteractionStub{}
+	lazyTOCTOU, err := keysigner.NewLazyPassphraseSigner(keysigner.LazyPassphraseConfig{
+		Ctx:             ctx,
+		PubKey:          signerA.PublicKey(),
+		AdvertisedPubFP: keysigner.FingerprintOfSSHKey(signerA.PublicKey()),
+		KeyPath:         keyPath,
+		ReadFS:          osfs.NewOperatorReadFS(),
+		Interaction:     toctouUI,
+	})
+	if err != nil {
+		t.Fatalf("NewLazyPassphraseSigner(TOCTOU): %v", err)
+	}
+	if _, sErr := lazyTOCTOU.SignWithAlgorithm(rand.Reader, []byte("toctou-long"), ssh.KeyAlgoED25519); !errors.Is(sErr, ports.ErrAuthFailed) {
+		t.Fatalf("长路径 TOCTOU 替换须返回 ErrAuthFailed，实际 %v", sErr)
+	}
+	if toctouUI.prompts.Load() != 0 || lazyTOCTOU.HardErr() == nil {
+		t.Fatalf("长路径 TOCTOU 校验须 0 次弹窗且置位 HardErr(): prompts=%d hardErr=%v", toctouUI.prompts.Load(), lazyTOCTOU.HardErr())
+	}
+
+	// 2. 长路径下公钥一致且未指定 Subject 时，口令提示须成功裁剪 Subject <= 128B 并完成解密签名。
+	okUI := &capturingPassphraseStub{pass: passB}
+	lazyOK, err := keysigner.NewLazyPassphraseSigner(keysigner.LazyPassphraseConfig{
+		Ctx:             ctx,
+		PubKey:          signerB.PublicKey(),
+		AdvertisedPubFP: keysigner.FingerprintOfSSHKey(signerB.PublicKey()),
+		KeyPath:         keyPath,
+		ReadFS:          osfs.NewOperatorReadFS(),
+		Interaction:     okUI,
+	})
+	if err != nil {
+		t.Fatalf("NewLazyPassphraseSigner(OK): %v", err)
+	}
+	sig, err := lazyOK.SignWithAlgorithm(rand.Reader, []byte("sign-long-path"), ssh.KeyAlgoED25519)
+	if err != nil || sig == nil {
+		t.Fatalf("长路径交互口令解密签名失败: sig=%v err=%v", sig, err)
+	}
+	if lazyOK.HardErr() != nil || okUI.prompts.Load() != 1 || !okUI.captured.Load() {
+		t.Fatalf("长路径签名状态异常: hardErr=%v prompts=%d captured=%v", lazyOK.HardErr(), okUI.prompts.Load(), okUI.captured.Load())
+	}
+	subj := okUI.lastReq.Subject()
+	if subj == "" || len(subj) > 128 || !strings.HasSuffix(subj, "id_ed25519") {
+		t.Fatalf("裁剪后的 Subject 须非空、<= 128B 且保留末尾文件名: len=%d subject=%q", len(subj), subj)
 	}
 }
 

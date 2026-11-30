@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/core/ports/tck"
 	"github.com/wentf9/xops-cli/internal/host/sys"
@@ -218,9 +219,23 @@ func parseHelperFlagValue(flagName string) string {
 	return ""
 }
 
+func shortDetachedTempDir(t *testing.T) string {
+	t.Helper()
+	parent := os.TempDir()
+	if runtime.GOOS != "windows" && len(parent) >= 40 {
+		parent = "/tmp"
+	}
+	dir, err := os.MkdirTemp(parent, "xr-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(%q) 失败: %v", parent, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func newTestDetachedSpawner(t *testing.T) (*sys.DetachedMuxSpawner, string) {
 	t.Helper()
-	runDirRaw := filepath.Join(t.TempDir(), "run")
+	runDirRaw := filepath.Join(shortDetachedTempDir(t), "run")
 	runDir, err := pathalg.ParseLocalDir(runDirRaw)
 	if err != nil {
 		t.Fatalf("ParseLocalDir(%q) 失败: %v", runDirRaw, err)
@@ -337,6 +352,9 @@ func verifyDetachedEarlyCrash(t *testing.T, spawner *sys.DetachedMuxSpawner, run
 	})
 	if err == nil {
 		t.Fatal("子进程提前退出时 Spawn 必须返回错误")
+	}
+	if errors.Is(err, osfs.ErrControlPathTooLong) {
+		t.Fatalf("子进程早退检测不应因路径超长误判通过: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 4*time.Second {
 		t.Fatalf("子进程提前退出未被及时检测，耗时 %v", elapsed)

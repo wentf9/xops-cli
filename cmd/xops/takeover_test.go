@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -118,12 +119,49 @@ func assertCheckTakeoverOutcomeFailClosed(t *testing.T) {
 	}
 }
 
+// setupShortIsolatedRootEnv 使用短临时目录初始化 HOME 与 XOPS_HOME，
+// 确保后台脱离握手套接字路径在 macOS/FreeBSD（103B）与 Windows（107B）上均不触碰 sun_path 上限。
+func setupShortIsolatedRootEnv(t *testing.T) (homeDir, xopsHome pathalg.LocalDir) {
+	t.Helper()
+	parent := os.TempDir()
+	if runtime.GOOS != "windows" && len(parent) >= 40 {
+		parent = "/tmp"
+	}
+	base, err := os.MkdirTemp(parent, "xt-")
+	if err != nil {
+		t.Fatalf("MkdirTemp(%q): %v", parent, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	hRaw := filepath.Join(base, "h")
+	xRaw := filepath.Join(base, "x")
+	homeDir, err = pathalg.ParseLocalDir(hRaw)
+	if err != nil {
+		t.Fatalf("ParseLocalDir(home): %v", err)
+	}
+	xopsHome, err = pathalg.ParseLocalDir(xRaw)
+	if err != nil {
+		t.Fatalf("ParseLocalDir(xops): %v", err)
+	}
+	rootFS := osfs.NewScopedRootFS()
+	if err := rootFS.EnsureRoot(homeDir, 0o700); err != nil {
+		t.Fatalf("EnsureRoot(home): %v", err)
+	}
+	if err := rootFS.EnsureRoot(xopsHome, 0o700); err != nil {
+		t.Fatalf("EnsureRoot(xops): %v", err)
+	}
+	t.Setenv("HOME", hRaw)
+	t.Setenv("USERPROFILE", hRaw)
+	t.Setenv("XOPS_HOME", xRaw)
+	t.Setenv("XOPS_LANG", "en")
+	return homeDir, xopsHome
+}
+
 // TestSSHBackgroundForward_PureForwardWithoutControlPath 验证 `xops ssh -f -N -L ... <host>`
 // 在未配置 -S/ControlPath 时自动走 muxdaemon 纯转发监督模式，不因 ErrControlMasterDisabled 失败，
 // 且在优雅取消后完整回滚端口转发并清理全部运行锁。
 func TestSSHBackgroundForward_PureForwardWithoutControlPath(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	homeDir, xopsHome := setupIsolatedRootEnv(t)
+	homeDir, xopsHome := setupShortIsolatedRootEnv(t)
 
 	clientSigner, keyPEM := generateGracefulEd25519Key(t)
 	srv := startGracefulTunnelSSHServer(t, clientSigner.PublicKey())
