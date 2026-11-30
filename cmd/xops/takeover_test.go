@@ -206,7 +206,13 @@ func TestSSHBackgroundForward_PureForwardWithoutControlPath(t *testing.T) {
 
 func assertZeroRemainingLocksWithPoll(t *testing.T, xopsHome pathalg.LocalDir, timeout time.Duration) {
 	t.Helper()
+	// Windows 下 core/osfs/socket_slot_windows.go 无法对目录句柄调用 LockFileEx，
+	// 会在 xopsHome/run 内创建持久目录旁路锁文件 .xops-socket-slot.lock（解锁关闭后不删除）；
+	// 此处仅在 Windows 上排除该目录旁路锁，仍严格拦截任意进程实例 <ProcessInstanceID>.lock 与残留 *.sock。
+	const windowsSocketDirLockName = ".xops-socket-slot.lock"
 	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		rootFS := osfs.NewScopedRootFS()
 		runDest, _ := pathalg.ParseLocalRootedDest("run")
@@ -214,6 +220,9 @@ func assertZeroRemainingLocksWithPoll(t *testing.T, xopsHome pathalg.LocalDir, t
 		_ = rootFS.WithRoot(xopsHome, func(root ports.RootHandle) error {
 			entries, _ := root.ReadDir(algebraic.Some(runDest))
 			for _, e := range entries {
+				if runtime.GOOS == "windows" && e.Name() == windowsSocketDirLockName {
+					continue
+				}
 				remaining = append(remaining, e.Name())
 			}
 			return nil
@@ -224,7 +233,7 @@ func assertZeroRemainingLocksWithPoll(t *testing.T, xopsHome pathalg.LocalDir, t
 		if time.Now().After(deadline) {
 			t.Fatalf("优雅取消停机后检测到残留锁文件: %v", remaining)
 		}
-		time.Sleep(20 * time.Millisecond)
+		<-ticker.C
 	}
 }
 

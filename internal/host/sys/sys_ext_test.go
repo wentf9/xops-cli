@@ -67,10 +67,20 @@ func TestHelperProcess(t *testing.T) {
 	case "detached-crash":
 		os.Exit(9)
 	case "detached-hang":
-		select {}
+		waitHelperUntilKilled()
 	default:
 		os.Exit(2)
 	}
+}
+
+// waitHelperUntilKilled 以显式计时器挂起自托管测试子进程直至被父进程取消杀死。
+// 测试二进制被直接拉起且未传 -test.timeout 时不存在 testing 超时协程，
+// 裸 select {} 会触发运行时死锁检测（all goroutines are asleep - deadlock!）提前退出；
+// 使用 time.NewTimer 可真实阻塞至父进程超时终止，同时遵守零 time.Sleep 规范。
+func waitHelperUntilKilled() {
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	<-timer.C
 }
 
 func runHelperStdioEcho() {
@@ -91,8 +101,8 @@ func runHelperHoldStdout() {
 	if p := os.Getenv(helperReadyKey); p != "" {
 		_ = os.WriteFile(p, []byte("ready"), 0o600)
 	}
-	// 持续持有继承的 stdout/stderr 句柄并无限阻塞，直至被父进程组/Job Object 取消杀死。
-	select {}
+	// 持续持有继承的 stdout/stderr 句柄并真实阻塞，直至被父进程组/Job Object 取消杀死。
+	waitHelperUntilKilled()
 }
 
 func runHelperGrandchildHold() {
