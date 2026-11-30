@@ -132,7 +132,7 @@ const (
 	TUNModeMaxValidCode = TUNModeEthernetCode
 )
 
-// PrivilegeMethod 底层连续编码与有效边界常量，由父包 ports.PrivilegeMethod 单源派生。
+// PrivilegeMethod 底层连续编码与有效边界常量，由 portval.PrivilegeMethod 单源派生。
 const (
 	PrivilegeMethodInvalidCode uint8 = iota
 	PrivilegeMethodSudoCode
@@ -141,6 +141,16 @@ const (
 
 	PrivilegeMethodMinValidCode = PrivilegeMethodSudoCode
 	PrivilegeMethodMaxValidCode = PrivilegeMethodDoasCode
+)
+
+// PrivilegeStreamMode 底层连续编码与有效边界常量，由 portval.PrivilegeStreamMode 单源派生。
+const (
+	PrivilegeStreamModeInvalidCode uint8 = iota
+	PrivilegeStreamModeInteractiveShellCode
+	PrivilegeStreamModeSFTPServerCode
+
+	PrivilegeStreamModeMinValidCode = PrivilegeStreamModeInteractiveShellCode
+	PrivilegeStreamModeMaxValidCode = PrivilegeStreamModeSFTPServerCode
 )
 
 // SSHFPType 底层连续编码（RFC 4255 / RFC 6594：1=SHA-1，2=SHA-256），供 DNS SSHFP 摘要长度校验使用。
@@ -302,6 +312,16 @@ func PrivilegeMethodName(code uint8) string {
 		PrivilegeMethodSudoCode:    "sudo",
 		PrivilegeMethodSuCode:      "su",
 		PrivilegeMethodDoasCode:    "doas",
+	}
+	return lookupKeyedName(code, names[:])
+}
+
+// PrivilegeStreamModeName 返回 PrivilegeStreamMode 底层编码对应的规范小写名称。
+func PrivilegeStreamModeName(code uint8) string {
+	names := [PrivilegeStreamModeMaxValidCode + 1]string{
+		PrivilegeStreamModeInvalidCode:          "invalid",
+		PrivilegeStreamModeInteractiveShellCode: "interactive_shell",
+		PrivilegeStreamModeSFTPServerCode:       "sftp_server",
 	}
 	return lookupKeyedName(code, names[:])
 }

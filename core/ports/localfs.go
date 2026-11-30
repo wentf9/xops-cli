@@ -184,6 +184,15 @@ type ScopedRootFS interface {
 	WithRoot(dir pathalg.LocalDir, fn func(root RootHandle) error) error
 }
 
+// PermissionTightener 定义本地沙箱根目录或其内部文件/子目录的句柄级最小权限收敛渐进可选端口（ADR-020）：
+//   - dest 为 None 时收敛 rootDir 自身为仅所有者可访问目录权限（Unix 0700 / Windows 受保护 Owner-Only 目录 DACL）；
+//   - dest 为 Some(rel) 时在 rootDir 沙箱内无跟随软链/重解析点地收敛目标权限（常规文件 Unix 0600 / 子目录 Unix 0700，
+//     Windows 分别施加对应继承标志的受保护 Owner-Only DACL）；
+//   - 严禁跟随符号链接/重解析点、严禁放宽非常规文件/非目录对象权限、Unix 下须先核验 uid == euid。
+type PermissionTightener interface {
+	TightenOwnerOnly(rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest]) error
+}
+
 // OperatorReadFS 定义面向 CLI/Playbook 的人工显式只读源端口（ADR-007）；xopsvet/archbound 物理封禁 mcpruntime 引用。
 type OperatorReadFS interface {
 	// WithOperatorRead 按 policy 管控软链打开只读源文件并在同步闭包内借出随机只读句柄与大小。

@@ -15,6 +15,9 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+// 编译期接口断言：*ScopedFS 实现渐进可选权限收敛端口 ports.PermissionTightener。
+var _ ports.PermissionTightener = (*ScopedFS)(nil)
+
 // ScopedFS 是基于 Go *os.Root 的沙箱本地文件系统适配器，仅实现 ports.ScopedRootFS（零值失败关闭）。
 //
 //xops:opaque
@@ -30,6 +33,21 @@ func (s *ScopedFS) EnsureRoot(dir pathalg.LocalDir, perm fs.FileMode) error {
 		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonComponentClosed, domi18n.Str("component", "ScopedFS"))
 	}
 	return EnsureDir(dir, perm)
+}
+
+// TightenOwnerOnly 实现 ports.PermissionTightener，无跟随软链/重解析点地收敛目录(0700)或常规文件(0600)为仅所有者可访问。
+func (s *ScopedFS) TightenOwnerOnly(rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest]) error {
+	if s == nil || !s.valid {
+		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonComponentClosed, domi18n.Str("component", "ScopedFS"))
+	}
+	if d, ok := dest.Get(); !rootDir.IsValid() || (ok && !d.IsValid()) {
+		return osfsutil.ErrField(ports.ErrInvalidArgument, osfsutil.PickIf(rootDir.IsValid(), "dest", "root_dir"))
+	}
+	nativeDir, err := localPathToNativeOS(rootDir.Kind(), rootDir.String())
+	if err != nil {
+		return err
+	}
+	return tightenOwnerOnlyOS(nativeDir, dest)
 }
 
 // WithRoot 打开绑定至 dir 的 *os.Root 沙箱句柄并在同步闭包 fn 内借出；退出前无条件失效并关闭。

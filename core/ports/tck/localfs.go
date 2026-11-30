@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"io/fs"
+	"runtime"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -33,6 +34,16 @@ type OperatorReadFSFixture struct {
 	MissingFile pathalg.LocalSourcePath
 	// SymlinkFile 指向有效符号链接（可选；提供时验证 SymlinkReject 拒绝而 SymlinkFollowOperatorSource 放行）。
 	SymlinkFile pathalg.LocalSourcePath
+}
+
+// PermissionTightenerFixture 描述 PermissionTightener 句柄级最小权限收敛契约测试夹具（ADR-020）。
+type PermissionTightenerFixture struct {
+	// NewTightener 返回被测 PermissionTightener、配套 ScopedRootFS 及独立测试沙箱根目录。
+	NewTightener func(t *testing.T) (ports.PermissionTightener, ports.ScopedRootFS, pathalg.LocalDir)
+	// CheckSymlink 为 true 时额外验证对符号链接目标返回 ports.ErrSymlinkRejected。
+	CheckSymlink bool
+	// VerifyOwnerOnlyPerm 可选宿主权限断言（例如 Unix Lstat 校验 0700/0600；nil 时使用 RootHandle.Lstat 校验）。
+	VerifyOwnerOnlyPerm func(t *testing.T, rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest], wantDir bool)
 }
 
 // RunScopedRootFSSuite 验证 ScopedRootFS 全部沙箱读写、有界读取、回滚、软链安全、旁路文件锁与崩溃清理契约。
@@ -124,4 +135,68 @@ func RunOperatorReadFSSuite(t *testing.T, fx OperatorReadFSFixture) {
 			requireTrue(t, bytes.Equal(got, fx.ExpectedContent), "软链读取内容不匹配")
 		})
 	}
+}
+
+// RunPermissionTightenerSuite 验证 PermissionTightener 参数校验、目录/文件权限收敛及符号链接拒绝契约（ADR-020）。
+func RunPermissionTightenerSuite(t *testing.T, fx PermissionTightenerFixture) {
+	t.Helper()
+	requireTrue(t, fx.NewTightener != nil, "PermissionTightenerFixture.NewTightener 不能为 nil")
+	t.Run("ValidationTightenAndSymlinkReject", func(t *testing.T) {
+		tightener, fsPort, dir := fx.NewTightener(t)
+		var zeroDir pathalg.LocalDir
+		var zeroDest pathalg.LocalRootedDest
+		requireErrIs(t, tightener.TightenOwnerOnly(zeroDir, algebraic.None[pathalg.LocalRootedDest]()), ports.ErrInvalidArgument, "zero rootDir")
+		requireErrIs(t, tightener.TightenOwnerOnly(dir, algebraic.Some(zeroDest)), ports.ErrInvalidArgument, "zero dest")
+
+		subDest, err := pathalg.ParseLocalRootedDest("sub")
+		requireNoErr(t, err, "ParseLocalRootedDest(sub)")
+		fileDest, err := pathalg.ParseLocalRootedDest("sub/item.conf")
+		requireNoErr(t, err, "ParseLocalRootedDest(sub/item.conf)")
+		missingDest, err := pathalg.ParseLocalRootedDest("missing.conf")
+		requireNoErr(t, err, "ParseLocalRootedDest(missing.conf)")
+
+		requireNoErr(t, fsPort.EnsureRoot(dir, 0o755), "EnsureRoot")
+		requireErrIs(t, tightener.TightenOwnerOnly(dir, algebraic.Some(missingDest)), ports.ErrNotFound, "missing target")
+
+		requireNoErr(t, fsPort.WithRoot(dir, func(root ports.RootHandle) error {
+			requireNoErr(t, root.MkdirAll(subDest, 0o755), "MkdirAll(sub)")
+			requireNoErr(t, root.CreateExclusive(fileDest, 0o644, func(w io.Writer) error {
+				_, wErr := w.Write([]byte("tighten-check\n"))
+				return wErr
+			}), "CreateExclusive(file)")
+			if fx.CheckSymlink {
+				linkDest, pErr := pathalg.ParseLocalRootedDest("sub/item.link")
+				requireNoErr(t, pErr, "ParseLocalRootedDest(link)")
+				requireNoErr(t, root.CreateSymlink(linkDest, "item.conf"), "CreateSymlink")
+			}
+			return nil
+		}), "seed files")
+
+		requireNoErr(t, tightener.TightenOwnerOnly(dir, algebraic.None[pathalg.LocalRootedDest]()), "TightenOwnerOnly(root)")
+		requireNoErr(t, tightener.TightenOwnerOnly(dir, algebraic.Some(subDest)), "TightenOwnerOnly(sub)")
+		requireNoErr(t, tightener.TightenOwnerOnly(dir, algebraic.Some(fileDest)), "TightenOwnerOnly(file)")
+
+		if fx.VerifyOwnerOnlyPerm != nil {
+			fx.VerifyOwnerOnlyPerm(t, dir, algebraic.None[pathalg.LocalRootedDest](), true)
+			fx.VerifyOwnerOnlyPerm(t, dir, algebraic.Some(subDest), true)
+			fx.VerifyOwnerOnlyPerm(t, dir, algebraic.Some(fileDest), false)
+		} else if runtime.GOOS != "windows" {
+			// 默认回退：在非 Windows 平台上经 RootHandle.Lstat 核验目录(0700)与常规文件(0600)已实际收敛。
+			requireNoErr(t, fsPort.WithRoot(dir, func(root ports.RootHandle) error {
+				subInfo, sErr := root.Lstat(subDest)
+				requireNoErr(t, sErr, "Lstat(sub)")
+				requireTrue(t, subInfo.Perm() == 0o700, "sub 目录权限须收敛为 0700")
+				fileInfo, fErr := root.Lstat(fileDest)
+				requireNoErr(t, fErr, "Lstat(file)")
+				requireTrue(t, fileInfo.Perm() == 0o600, "file 文件权限须收敛为 0600")
+				return nil
+			}), "verify tightened perms via RootHandle.Lstat")
+		}
+
+		if fx.CheckSymlink {
+			linkDest, pErr := pathalg.ParseLocalRootedDest("sub/item.link")
+			requireNoErr(t, pErr, "ParseLocalRootedDest(link)")
+			requireErrIs(t, tightener.TightenOwnerOnly(dir, algebraic.Some(linkDest)), ports.ErrSymlinkRejected, "symlink target rejected")
+		}
+	})
 }

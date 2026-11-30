@@ -8,10 +8,23 @@ import (
 	"github.com/wentf9/xops-cli/core/ports/portval"
 )
 
-// 诊断级别边界常量由 portval 单源重导出。
+// 诊断级别边界与共享枚举常量由 portval 单源重导出。
 const (
 	DiagnosticLevelMin = portval.DiagnosticLevelMin
 	DiagnosticLevelMax = portval.DiagnosticLevelMax
+
+	VaultUnlockModeInvalid    = portval.VaultUnlockModeInvalid
+	VaultUnlockModePassphrase = portval.VaultUnlockModePassphrase
+	VaultUnlockModeKeyFile    = portval.VaultUnlockModeKeyFile
+
+	PrivilegeMethodInvalid = portval.PrivilegeMethodInvalid
+	PrivilegeMethodSudo    = portval.PrivilegeMethodSudo
+	PrivilegeMethodSu      = portval.PrivilegeMethodSu
+	PrivilegeMethodDoas    = portval.PrivilegeMethodDoas
+
+	PrivilegeStreamModeInvalid          = portval.PrivilegeStreamModeInvalid
+	PrivilegeStreamModeInteractiveShell = portval.PrivilegeStreamModeInteractiveShell
+	PrivilegeStreamModeSFTPServer       = portval.PrivilegeStreamModeSFTPServer
 )
 
 // 下述类型别名与构造转发函数完整重导出子包 core/ports/portval，
@@ -49,6 +62,37 @@ type (
 	JournalGenerationSnapshot = portval.JournalGenerationSnapshot
 	OpenSSHVirtualHostSpec    = portval.OpenSSHVirtualHostSpec
 	OpenSSHVirtualHost        = portval.OpenSSHVirtualHost
+
+	VaultUnlockMode            = portval.VaultUnlockMode
+	PrivilegeMethod            = portval.PrivilegeMethod
+	PrivilegeStreamMode        = portval.PrivilegeStreamMode
+	PrivilegeStreamRequestSpec = portval.PrivilegeStreamRequestSpec
+	PrivilegeStreamRequest     = portval.PrivilegeStreamRequest
+
+	VaultKDFParamsSpec        = portval.VaultKDFParamsSpec
+	VaultKDFParams            = portval.VaultKDFParams
+	VaultInspectReportSpec    = portval.VaultInspectReportSpec
+	VaultInspectReport        = portval.VaultInspectReport
+	VaultRewrapRequestSpec    = portval.VaultRewrapRequestSpec
+	VaultRewrapRequest        = portval.VaultRewrapRequest
+	VaultRewrapReportSpec     = portval.VaultRewrapReportSpec
+	VaultRewrapReport         = portval.VaultRewrapReport
+	VaultReencryptRequestSpec = portval.VaultReencryptRequestSpec
+	VaultReencryptRequest     = portval.VaultReencryptRequest
+	VaultReencryptReportSpec  = portval.VaultReencryptReportSpec
+	VaultReencryptReport      = portval.VaultReencryptReport
+	VaultCloneRequestSpec     = portval.VaultCloneRequestSpec
+	VaultCloneRequest         = portval.VaultCloneRequest
+	VaultCloneReportSpec      = portval.VaultCloneReportSpec
+	VaultCloneReport          = portval.VaultCloneReport
+	VaultRestoreRequestSpec   = portval.VaultRestoreRequestSpec
+	VaultRestoreRequest       = portval.VaultRestoreRequest
+	VaultRestoreReportSpec    = portval.VaultRestoreReportSpec
+	VaultRestoreReport        = portval.VaultRestoreReport
+	VaultPruneRequestSpec     = portval.VaultPruneRequestSpec
+	VaultPruneRequest         = portval.VaultPruneRequest
+	VaultPruneReportSpec      = portval.VaultPruneReportSpec
+	VaultPruneReport          = portval.VaultPruneReport
 )
 
 // 交互提示与审批回执值对象构造薄转发函数。
@@ -120,4 +164,54 @@ func NewCorruptJournalGenerationSnapshot(generation uint64, cause error, partial
 }
 func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
 	return portval.NewOpenSSHVirtualHost(spec)
+}
+
+// 枚举解析、提权流与离线凭据库运维值对象构造薄转发函数（ADR-020）。
+func ParseVaultUnlockMode(s string) (VaultUnlockMode, error) {
+	return portval.ParseVaultUnlockMode(s)
+}
+func ParsePrivilegeMethod(s string) (PrivilegeMethod, error) {
+	return portval.ParsePrivilegeMethod(s)
+}
+func ParsePrivilegeStreamMode(s string) (PrivilegeStreamMode, error) {
+	return portval.ParsePrivilegeStreamMode(s)
+}
+func NewPrivilegeStreamRequest(spec PrivilegeStreamRequestSpec) (PrivilegeStreamRequest, error) {
+	return portval.NewPrivilegeStreamRequest(spec)
+}
+func NewVaultKDFParams(spec VaultKDFParamsSpec) (VaultKDFParams, error) {
+	return portval.NewVaultKDFParams(spec)
+}
+func NewVaultInspectReport(spec VaultInspectReportSpec) (VaultInspectReport, error) {
+	return portval.NewVaultInspectReport(spec)
+}
+func NewVaultRewrapRequest(spec VaultRewrapRequestSpec) (VaultRewrapRequest, error) {
+	return portval.NewVaultRewrapRequest(spec)
+}
+func NewVaultRewrapReport(spec VaultRewrapReportSpec) (VaultRewrapReport, error) {
+	return portval.NewVaultRewrapReport(spec)
+}
+func NewVaultReencryptRequest(spec VaultReencryptRequestSpec) (VaultReencryptRequest, error) {
+	return portval.NewVaultReencryptRequest(spec)
+}
+func NewVaultReencryptReport(spec VaultReencryptReportSpec) (VaultReencryptReport, error) {
+	return portval.NewVaultReencryptReport(spec)
+}
+func NewVaultCloneRequest(spec VaultCloneRequestSpec) (VaultCloneRequest, error) {
+	return portval.NewVaultCloneRequest(spec)
+}
+func NewVaultCloneReport(spec VaultCloneReportSpec) (VaultCloneReport, error) {
+	return portval.NewVaultCloneReport(spec)
+}
+func NewVaultRestoreRequest(spec VaultRestoreRequestSpec) (VaultRestoreRequest, error) {
+	return portval.NewVaultRestoreRequest(spec)
+}
+func NewVaultRestoreReport(spec VaultRestoreReportSpec) (VaultRestoreReport, error) {
+	return portval.NewVaultRestoreReport(spec)
+}
+func NewVaultPruneRequest(spec VaultPruneRequestSpec) (VaultPruneRequest, error) {
+	return portval.NewVaultPruneRequest(spec)
+}
+func NewVaultPruneReport(spec VaultPruneReportSpec) (VaultPruneReport, error) {
+	return portval.NewVaultPruneReport(spec)
 }

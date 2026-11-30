@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -70,6 +71,37 @@ func TestTCKScopedRootFSSuite(t *testing.T) {
 			return osfs.NewScopedRootFS(), mustLocalDir(t, t.TempDir())
 		},
 		CheckSymlink: probeSymlinkErr(t) == nil,
+	})
+}
+
+func TestTCKPermissionTightenerSuite(t *testing.T) {
+	tck.RunPermissionTightenerSuite(t, tck.PermissionTightenerFixture{
+		NewTightener: func(t *testing.T) (ports.PermissionTightener, ports.ScopedRootFS, pathalg.LocalDir) {
+			fsPort := osfs.NewScopedRootFS()
+			return fsPort, fsPort, mustLocalDir(t, filepath.Join(t.TempDir(), "tighten-root"))
+		},
+		CheckSymlink: probeSymlinkErr(t) == nil,
+		VerifyOwnerOnlyPerm: func(t *testing.T, rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest], wantDir bool) {
+			t.Helper()
+			if runtime.GOOS == "windows" {
+				return
+			}
+			target := rootDir.String()
+			if d, ok := dest.Get(); ok {
+				target = filepath.Join(target, filepath.FromSlash(d.String()))
+			}
+			st, err := os.Lstat(target)
+			if err != nil {
+				t.Fatalf("Lstat(%s): %v", target, err)
+			}
+			want := os.FileMode(0o600)
+			if wantDir {
+				want = 0o700
+			}
+			if got := st.Mode().Perm(); got != want {
+				t.Fatalf("%s 权限 = %04o, 期望 %04o", target, got, want)
+			}
+		},
 	})
 }
 

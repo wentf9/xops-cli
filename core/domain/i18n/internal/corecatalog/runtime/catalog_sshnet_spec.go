@@ -181,6 +181,14 @@ func lookupSSHNet(id string) string {
 		return "unsupported privilege escalation method {method}"
 	case "sshnet.priv.write_password_failed":
 		return "failed to write privilege escalation password"
+	case "sshnet.priv.sftp_requires_sudo_or_nopass":
+		return "privileged SFTP without PTY requires sudo or non-interactive doas"
+	case "sshnet.priv.stream_pty_required":
+		return "privileged interactive shell stream requires PTY"
+	case "sshnet.priv.stream_pty_forbidden":
+		return "privileged SFTP stream must not allocate PTY"
+	case "sshnet.priv.stream_ready_not_found":
+		return "privileged stream exited before ready frame arrived"
 	case "sshnet.probe.no_dialect":
 		return "stage 1 failed to detect a supported launch dialect"
 	case "sshnet.probe.no_interpreter":
@@ -217,6 +225,8 @@ func lookupSSHNet(id string) string {
 		return "remote directory entry count {count} exceeds limit {limit}"
 	case "sshnet.sftp.remote_size_limit":
 		return "remote file or stream size {size} exceeds limit {limit}"
+	case "sshnet.sftp.privileged_stream_failed":
+		return "failed to establish privileged SFTP stream"
 	default:
 		return ""
 	}
@@ -313,6 +323,10 @@ func keysSSHNet() []string {
 		"sshnet.priv.quote_arg_failed",
 		"sshnet.priv.method_unsupported",
 		"sshnet.priv.write_password_failed",
+		"sshnet.priv.sftp_requires_sudo_or_nopass",
+		"sshnet.priv.stream_pty_required",
+		"sshnet.priv.stream_pty_forbidden",
+		"sshnet.priv.stream_ready_not_found",
 		"sshnet.probe.no_dialect",
 		"sshnet.probe.no_interpreter",
 		"sshnet.probe.frame_invalid",
@@ -331,5 +345,6 @@ func keysSSHNet() []string {
 		"sshnet.sftp.dir_not_empty",
 		"sshnet.sftp.dir_entries_limit",
 		"sshnet.sftp.remote_size_limit",
+		"sshnet.sftp.privileged_stream_failed",
 	}
 }

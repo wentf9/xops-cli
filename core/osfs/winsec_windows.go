@@ -250,22 +250,38 @@ func HardenSocketOwnerOnly(p string) error {
 	return hardenObjectOwnerOnlyByHandle(p, false, true, windows.NO_INHERITANCE)
 }
 func hardenObjectOwnerOnlyByHandle(path string, expectDir, expectSocket bool, inheritance uint32) error {
-	sd, _, err := currentOwnerOnlySD(inheritance)
-	if err != nil {
-		return err
-	}
 	handle, _, err := openWinSecHandleChecked(path, windows.READ_CONTROL|windows.WRITE_DAC, expectDir, expectSocket)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
+	return applyOwnerOnlyDACLWin(handle, path, inheritance, false)
+}
+
+func applyOwnerOnlyDACLWin(handle windows.Handle, label string, inheritance uint32, tighten bool) error {
+	sd, currSID, err := currentOwnerOnlySD(inheritance)
+	if err != nil {
+		return err
+	}
+	if tighten {
+		curSD, gErr := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if gErr != nil || curSD == nil {
+			return osfsutil.WrapOp(ErrInsecurePermissions, gErr, "GetSecurityInfo")
+		}
+		if owner, _, oErr := curSD.Owner(); oErr != nil || owner == nil || !IsTrustedPrincipalSID(owner, currSID) {
+			return domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyOSFSTightenNotOwner, domi18n.BoundStr("path", label))
+		}
+	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
 		return osfsutil.ErrField(ErrInsecurePermissions, "dacl")
 	}
 	err = windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 	runtime.KeepAlive(sd)
-	return osfsutil.PickIf[error](err == nil, nil, osfsutil.WrapOp(ErrInsecurePermissions, err, "SetSecurityInfo"))
+	if err == nil {
+		return nil
+	}
+	return osfsutil.PickIf(tighten, domi18n.WrapS(ErrInsecurePermissions, err, domi18n.KeyOSFSTightenFailed, domi18n.BoundStr("path", label)), osfsutil.WrapOp(ErrInsecurePermissions, err, "SetSecurityInfo"))
 }
 
 // VerifyOwnerOnlyDirectoryByHandle / VerifyOwnerOnlyFileByHandle / VerifyOwnerOnlySocketByHandle 通过无跟随句柄校验 Owner-Only DACL。

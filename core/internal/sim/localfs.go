@@ -17,7 +17,7 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// SimScopedRootFS 实现 ports.ScopedRootFS，纯内存仿真 *os.Root、旁路锁、策略 (b) 软链与 ENOSPC。
+// SimScopedRootFS 实现 ports.ScopedRootFS 与 ports.PermissionTightener，纯内存仿真 *os.Root、旁路锁、策略 (b) 软链与 ENOSPC。
 //
 //xops:opaque
 //xops:failclosed
@@ -86,6 +86,43 @@ func (f *SimScopedRootFS) WithRoot(dir pathalg.LocalDir, fn func(root ports.Root
 	defer h.expired.Store(true)
 	return fn(h)
 }
+
+// TightenOwnerOnly 实现 ports.PermissionTightener，无跟随软链地将内存目录树根(0700)、子目录(0700)或常规文件(0600)收敛为仅所有者可访问。
+func (f *SimScopedRootFS) TightenOwnerOnly(rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest]) error {
+	d, hasDest := dest.Get()
+	if err := f.check(context.Background(), "fs.tighten", rootDir.IsValid(), !hasDest || d.IsValid()); err != nil {
+		return err
+	}
+	tree := withLockRet(&f.simBase, nil, func() *memtree.Tree { return f.roots[rootDir.String()] })
+	if tree == nil {
+		return ports.ErrNotFound
+	}
+	tree.Mu.Lock()
+	defer tree.Mu.Unlock()
+	if !hasDest {
+		if rootNode := tree.Nodes["/"]; rootNode != nil {
+			rootNode.Mode = fs.ModeDir | 0o700
+		}
+		return nil
+	}
+	_, nd, err := tree.WalkPathLocked(memtree.NormPath(d.String()), false, false, true)
+	if err != nil {
+		return err
+	}
+	switch nd.Kind {
+	case ports.RemoteFileDir:
+		nd.Mode = fs.ModeDir | 0o700
+	case ports.RemoteFileRegular:
+		nd.Mode = 0o600
+	case ports.RemoteFileSymlink:
+		return ports.ErrSymlinkRejected
+	default:
+		return ports.ErrNotRegularFile
+	}
+	return nil
+}
+
+var _ ports.PermissionTightener = (*SimScopedRootFS)(nil)
 
 type simRootHandle struct {
 	fs      *SimScopedRootFS

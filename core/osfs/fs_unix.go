@@ -11,6 +11,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
@@ -48,11 +49,18 @@ func openatNoFollow(dirFD int, name string, flags int, mode uint32) (int, error)
 	}
 }
 
-// stepDirChainUnix 从基准目录句柄逐段以 O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC 步进；createMode!=0 时按序 Mkdirat。
+// stepDirChainUnix / stepDirFDChainUnix 从基准目录逐段以 O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC 步进；createMode!=0 时按序 Mkdirat。
 //
 //xops:syncclosure
 func stepDirChainUnix(baseF *os.File, segs []string, createMode fs.FileMode, fn func(leafFD int) error) error {
-	curFD, ownedFD := int(baseF.Fd()), -1
+	err := stepDirFDChainUnix(int(baseF.Fd()), segs, createMode, fn)
+	runtime.KeepAlive(baseF)
+	return err
+}
+
+//xops:syncclosure
+func stepDirFDChainUnix(baseFD int, segs []string, createMode fs.FileMode, fn func(leafFD int) error) error {
+	curFD, ownedFD := baseFD, -1
 	defer func() {
 		if ownedFD >= 0 {
 			_ = unix.Close(ownedFD)
@@ -73,12 +81,10 @@ func stepDirChainUnix(baseF *os.File, segs []string, createMode fs.FileMode, fn 
 		}
 		curFD, ownedFD = nextFD, nextFD
 	}
-	var err error
 	if fn != nil {
-		err = fn(curFD)
+		return fn(curFD)
 	}
-	runtime.KeepAlive(baseF)
-	return err
+	return nil
 }
 func ensureDirOS(nativeDir string, mode fs.FileMode) error { return ensureDirRawUnix(nativeDir, mode) }
 
@@ -312,4 +318,55 @@ func OpenNullDevice() (*os.File, error) {
 	}
 	_ = unix.Close(fd)
 	return nil, err
+}
+
+// tightenOwnerOnlyOS 在 Unix 上以 O_NOFOLLOW + Fstat(uid==euid) + Fchmod 原子收敛目录(0700)或常规文件(0600)权限，
+// 无论 dest 是否存在均先以 O_DIRECTORY|O_NOFOLLOW 打开根目录，彻底消除根目录软链跟随与 TOCTOU。
+func tightenOwnerOnlyOS(nativeDir string, dest algebraic.Option[pathalg.LocalRootedDest]) error {
+	rootFD, err := openatNoFollow(unix.AT_FDCWD, nativeDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return mapUnixDirOpenError(unix.AT_FDCWD, nativeDir, err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+	d, hasDest := dest.Get()
+	if !hasDest {
+		return tightenFDUnix(rootFD, nativeDir, true)
+	}
+	segs, fd := d.Segments(), -1
+	if err := stepDirFDChainUnix(rootFD, segs[:len(segs)-1], 0, func(parentFD int) (oErr error) {
+		fd, oErr = openatNoFollow(parentFD, d.Base(), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		return mapUnixOpenError(oErr)
+	}); err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return tightenFDUnix(fd, d.String(), false)
+}
+
+func tightenFDUnix(fd int, label string, dirOnly bool) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return osfsutil.MapOSError(err)
+	}
+	if uint64(st.Uid) != uint64(os.Geteuid()) {
+		return domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyOSFSTightenNotOwner, domi18n.BoundStr("path", label))
+	}
+	var wantMode uint32
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		wantMode = 0o700
+	case unix.S_IFREG:
+		if dirOnly {
+			return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSNotDirectory, domi18n.BoundStr("path", label))
+		}
+		wantMode = 0o600
+	case unix.S_IFLNK:
+		return domi18n.EF(ports.ErrSymlinkRejected, domi18n.KeyOSFSSymlinkDetected, domi18n.BoundStr("path", label))
+	default:
+		return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSTightenUnsupported, domi18n.BoundStr("path", label))
+	}
+	if err := unix.Fchmod(fd, wantMode); err != nil {
+		return osfsutil.MapOSError(domi18n.Wrap(err, domi18n.KeyOSFSTightenFailed, domi18n.BoundStr("path", label)))
+	}
+	return nil
 }

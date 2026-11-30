@@ -76,7 +76,16 @@ func cloneVaultRecord(r vaultCipherRecord) vaultCipherRecord {
 	return vaultCipherRecord{bytes.Clone(r.nonce), bytes.Clone(r.ciphertext)}
 }
 
-// SimVault 是采用 AES-256-GCM 静态密文存储的确定性凭据库仿真器，同时实现 ports.SecretVault 与 ports.VaultControlPort（ADR-011 / P2-T6）。
+type simVaultSnapshot struct {
+	generation uint64
+	unlockMode algebraic.Option[ports.VaultUnlockMode]
+	masterHash [32]byte
+	key        [32]byte
+	entries    map[secret.Ref]vaultCipherRecord
+}
+
+// SimVault 是采用 AES-256-GCM 静态密文存储的确定性凭据库仿真器，同时实现 ports.SecretVault、
+// ports.VaultControlPort 与 ports.VaultMaintenancePort（ADR-011 / ADR-020）。
 // 仅保存 AES-GCM 密文、确定性随机 Nonce 与主口令 SHA-256 摘要，0 行内 nolint，完整通过 secretbox/secrettaint/linearlease 审计。
 //
 //xops:opaque
@@ -87,15 +96,21 @@ type SimVault struct {
 	unlockMode                          algebraic.Option[ports.VaultUnlockMode]
 	nonInteractive                      bool
 	promptTimeout                       algebraic.Option[algebraic.Duration]
-	masterHash, key                     [32]byte
+	kdfParams                           algebraic.Option[ports.VaultKDFParams]
+	generation                          uint64
+	orphanTempFiles                     uint64
+	staleReencryptDirs                  uint64
+	activeLocks                         uint64
+	masterHash, key, wrappedKey         [32]byte
 	rng                                 *SeededRand
 	entries                             map[secret.Ref]vaultCipherRecord
+	clones                              map[string]simVaultSnapshot
 }
 
 // NewSimVault 使用确定性随机源派生 AES-256 主密钥并创建已初始化且已解锁的 SimVault。
 func NewSimVault(rng *SeededRand) *SimVault {
 	v := NewUninitializedSimVault(rng)
-	v.vaultInited, v.locked, v.masterHash = true, false, sha256.Sum256([]byte("sim-default-master"))
+	v.vaultInited, v.locked, v.masterHash, v.key = true, false, sha256.Sum256([]byte("sim-default-master")), v.wrappedKey
 	return v
 }
 
@@ -106,7 +121,11 @@ func NewUninitializedSimVault(rng *SeededRand) *SimVault {
 	}
 	var key [32]byte
 	_, _ = io.ReadFull(rng, key[:])
-	return &SimVault{simBase: newSimBase(rng), locked: true, key: key, rng: rng, entries: make(map[secret.Ref]vaultCipherRecord)}
+	return &SimVault{
+		simBase: newSimBase(rng), locked: true, wrappedKey: key, rng: rng,
+		entries: make(map[secret.Ref]vaultCipherRecord),
+		clones:  make(map[string]simVaultSnapshot),
+	}
 }
 
 // SetVerifyMismatch / IsLocked / CiphertextFor / TamperCiphertext 控制测试故障与密文观测。

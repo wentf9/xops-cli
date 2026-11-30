@@ -8,6 +8,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
@@ -232,4 +233,20 @@ type RemoteFSPort interface {
 	// RemoveDir 仅删除空目录（SFTP SSH_FXP_RMDIR）；非目录或非空目录须返回 ErrInvalidArgument，不存在返回 ErrNotFound。
 	RemoveDir(ctx context.Context, dir pathalg.RemotePath) error
 	Close() error
+}
+
+// PrivilegedRemoteFSPort 封装“在已借用连接租约上通过提权 sftp-server 会话打开标准 RemoteFSPort”的渐进可选扩展契约（ADR-020）。
+// 仅标注方法级 //xops:syncclosure，严禁标注方法级 //xops:borrowed（确保回调内并发分块传输可合法捕获 rfs），
+// 仅在 opener 与 password 形参标注 //xops:borrowed；退出回调后适配器通过 atomic.Bool 强制吊销 rfs。
+type PrivilegedRemoteFSPort interface {
+	//xops:syncclosure
+	WithPrivilegedRemoteFS(
+		ctx context.Context,
+		//xops:borrowed
+		opener SessionOpener,
+		req PrivilegeStreamRequest,
+		//xops:borrowed
+		password *secret.SecretBox,
+		fn func(ctx context.Context, rfs RemoteFSPort) error,
+	) error
 }

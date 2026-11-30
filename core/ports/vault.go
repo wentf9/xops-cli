@@ -37,18 +37,6 @@ const (
 	VaultStateUnlocked      VaultState = VaultState(pc.VaultStateUnlockedCode)      // 已解锁并可供读写
 )
 
-// VaultUnlockMode 表示凭据库的解锁方式枚举；零值 VaultUnlockModeInvalid 严格失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type VaultUnlockMode uint8
-
-const (
-	VaultUnlockModeInvalid    VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModeInvalidCode)    // 无效解锁模式（零值失败关闭）
-	VaultUnlockModePassphrase VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModePassphraseCode) // 主口令解锁模式
-	VaultUnlockModeKeyFile    VaultUnlockMode = VaultUnlockMode(pc.VaultUnlockModeKeyFileCode)    // 密钥文件无头解锁模式
-)
-
 // VaultStatusSpec 是构造不可变 VaultStatus 的显式入参规格。
 type VaultStatusSpec struct {
 	State          VaultState                           `json:"state"`
@@ -134,6 +122,46 @@ type VaultControlPort interface {
 type VaultControlRouter interface {
 	ControlFor(store string) (VaultControlPort, error)
 	ControlledStores() []string
+}
+
+// VaultMaintenancePort 定义离线凭据库全生命周期维护渐进可选扩展端口（ADR-020，零匿名断言）。
+// Rewrap 与 Reencrypt 的口令通过独立参数级 //xops:borrowed 传入，严禁置入 Request 结构体；
+// 仅当对应解锁模式为 key_file 时允许传 nil。
+type VaultMaintenancePort interface {
+	// Inspect 只读检测离线库元数据、解锁模式、KDF 参数、代际、条目计数、密文完整性与残余暂存文件（零明文解密）。
+	Inspect(ctx context.Context) (VaultInspectReport, error)
+
+	// Rewrap 在不重加密条目的前提下重写 vault.meta.json 中的包装密钥：
+	// 支持 passphrase 改密、passphrase <-> key_file 互切以及 Argon2id 参数升级。
+	// currentPass 仅当当前模式为 key_file 时可为 nil；newPass 仅当目标模式为 key_file 时可为 nil。
+	Rewrap(
+		ctx context.Context,
+		req VaultRewrapRequest,
+		//xops:borrowed
+		currentPass *secret.SecretBox,
+		//xops:borrowed
+		newPass *secret.SecretBox,
+	) (VaultRewrapReport, error)
+
+	// Reencrypt 全量轮换随机 32B 数据加密密钥（DEK）：在独立暂存目录逐条重加密并验签，
+	// 用 pass（或 key_file）派生 kekAEAD 包装新 DEK，全部校验通过后原子提交。
+	// pass 仅当当前模式为 key_file 时可为 nil。
+	Reencrypt(
+		ctx context.Context,
+		req VaultReencryptRequest,
+		//xops:borrowed
+		pass *secret.SecretBox,
+	) (VaultReencryptReport, error)
+
+	// Clone 将当前离线库以一致性快照拷贝至受 ScopedRootFS 约束的目标目录（逐文件验签）。
+	Clone(ctx context.Context, req VaultCloneRequest) (VaultCloneReport, error)
+
+	// Restore 从经校验的备份源目录恢复至目标离线库（先验 vault.meta.json 与全部条目完整，防越界与误覆盖）。
+	Restore(ctx context.Context, req VaultRestoreRequest) (VaultRestoreReport, error)
+
+	// Prune 清理已确认孤立的暂存文件与中断的 reencrypt 残余目录；
+	// 安全红线：物理禁止删除活跃 .lock 旁路锁文件或有效数据条目。
+	Prune(ctx context.Context, req VaultPruneRequest) (VaultPruneReport, error)
 }
 
 // PublicKeyInfoSpec 是构造不可变 PublicKeyInfo 的显式入参规格。

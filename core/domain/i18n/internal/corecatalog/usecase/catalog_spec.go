@@ -377,6 +377,8 @@ func lookupUsecase(id string) string {
 		return "destination path already exists"
 	case "uc.transfer.reason.symlink_over_dir":
 		return "cannot replace directory with symbolic link"
+	case "uc.transfer.sftp_server_not_found":
+		return "remote sftp-server binary not found in standard paths"
 	default:
 		return ""
 	}
@@ -571,5 +573,6 @@ func keysUsecase() []string {
 		"uc.transfer.reason.not_regular_file",
 		"uc.transfer.reason.already_exists",
 		"uc.transfer.reason.symlink_over_dir",
+		"uc.transfer.sftp_server_not_found",
 	}
 }

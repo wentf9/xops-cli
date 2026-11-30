@@ -144,19 +144,6 @@ type ForwarderPort interface {
 	StartForward(ctx context.Context, transport TunnelTransport, spec ForwardSpec, opts ForwardBindOptions) (ForwardHandle, error)
 }
 
-// PrivilegeMethod 标识远端提权执行协议类别（sudo/su/doas）；零值 PrivilegeMethodInvalid 失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type PrivilegeMethod uint8
-
-const (
-	PrivilegeMethodInvalid PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodInvalidCode) // 无效提权方式（零值失败关闭）
-	PrivilegeMethodSudo    PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodSudoCode)    // POSIX sudo 提权
-	PrivilegeMethodSu      PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodSuCode)      // POSIX su 提权
-	PrivilegeMethodDoas    PrivilegeMethod = PrivilegeMethod(pc.PrivilegeMethodDoasCode)    // OpenBSD/Linux doas 提权
-)
-
 // PrivilegeRequestSpec 是构造不可变 PrivilegeRequest 的显式入参规格（严禁携带 SecretBox）。
 type PrivilegeRequestSpec struct {
 	Method         PrivilegeMethod                      `json:"method"`
@@ -210,6 +197,39 @@ func (r PrivilegeRequest) Equal(o PrivilegeRequest) bool {
 type PrivilegeEscalationPort interface {
 	// RunPrivileged 通过 opener 打开远端会话并按 req 执行提权命令，流向 streams 并返回封闭 ExecutionOutcome。
 	RunPrivileged(ctx context.Context, opener SessionOpener, req PrivilegeRequest, password *secret.SecretBox, streams ExecStreams) (execution.ExecutionOutcome, error)
+}
+
+// PrivilegedStreamHandle 表示已完成提权认证握手、可直接交接数据面的远端提权会话流（ADR-020）；
+// 退出 WithPrivilegedStream 回调后底层适配器通过 atomic.Bool 强制吊销后续读写与控制调用并返回 ErrHandleExpired。
+type PrivilegedStreamHandle interface {
+	// Stdin 返回已提权会话的标准输入写端（提权握手口令阶段已彻底结束）。
+	Stdin() io.WriteCloser
+	// Stdout 返回已剥离握手前导并拼接尾部残余字节的干净标准输出读端。
+	Stdout() io.Reader
+	// Stderr 返回标准错误读端（PTY 模式下可为 nil）。
+	Stderr() io.Reader
+	// ResizePTY 转发终端尺寸变更至底层提权 PTY 会话。
+	ResizePTY(ctx context.Context, size TerminalSize) error
+	// Signal 向底层提权会话发送远端信号（与 ports.RemoteSession.Signal 签名 100% 对齐）。
+	Signal(ctx context.Context, signal string) error
+	// Wait 等待底层已提权会话退出并返回确定性三态结果。
+	Wait(ctx context.Context) (execution.ExecutionOutcome, error)
+}
+
+// PrivilegedStreamPort 为支持“同步提权握手 -> 作用域流交接”的提权器渐进可选扩展契约（ADR-020）。
+// 仅标注方法级 //xops:syncclosure，严禁标注方法级 //xops:borrowed，仅在 opener 与 password 形参标注 //xops:borrowed。
+type PrivilegedStreamPort interface {
+	//xops:syncclosure
+	WithPrivilegedStream(
+		ctx context.Context,
+		//xops:borrowed
+		opener SessionOpener,
+		req PrivilegeStreamRequest,
+		//xops:borrowed
+		password *secret.SecretBox,
+		streams ExecStreams,
+		fn func(ctx context.Context, stream PrivilegedStreamHandle) error,
+	) (execution.ExecutionOutcome, error)
 }
 
 // ShellProbeResultSpec 是构造不可变 ShellProbeResult 的显式入参规格。

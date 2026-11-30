@@ -26,3 +26,9 @@ var ErrInvalidRef = domi18n.Sentinel(domi18n.KeySecretInvalidRef)
 
 // ErrNilReceiver 表示在 nil 指针接收者上调用反序列化方法。
 var ErrNilReceiver = domi18n.Sentinel(domi18n.KeySecretNilReceiver)
+
+// ErrInvalidOTPAuth 表示 OTPAuth URI 构造参数（Issuer、Account、Algorithm、Digits 或 Period）非法。
+var ErrInvalidOTPAuth = domi18n.Sentinel(domi18n.KeySecretInvalidOTPAuth)
+
+// ErrInvalidBase32 表示输入的 TOTP 种子不满足 RFC 4648 Base32 规范（非法字符、长度或非零尾随比特）。
+var ErrInvalidBase32 = domi18n.Sentinel(domi18n.KeySecretInvalidBase32)

@@ -121,38 +121,20 @@ func ParseVaultState(s string) (VaultState, error)         { return ep[VaultStat
 func (s VaultState) IsValid() bool {
 	return pc.InEnumRange(uint8(s), pc.VaultStateMinValidCode, pc.VaultStateMaxValidCode)
 }
-func (s VaultState) IsZero() bool                            { return s == VaultStateInvalid }
-func (s VaultState) String() string                          { return pc.VaultStateName(uint8(s)) }
-func (s VaultState) AppendText(b []byte) ([]byte, error)     { return ea(b, s) }
-func (s VaultState) MarshalText() ([]byte, error)            { return s.AppendText(nil) }
-func (s *VaultState) UnmarshalText(t []byte) error           { return eu(s, t) }
-func ParseVaultUnlockMode(s string) (VaultUnlockMode, error) { return ep[VaultUnlockMode](s) }
-func (m VaultUnlockMode) IsValid() bool {
-	return pc.InEnumRange(uint8(m), pc.VaultUnlockModeMinValidCode, pc.VaultUnlockModeMaxValidCode)
-}
-func (m VaultUnlockMode) IsZero() bool                        { return m == VaultUnlockModeInvalid }
-func (m VaultUnlockMode) String() string                      { return pc.VaultUnlockModeName(uint8(m)) }
-func (m VaultUnlockMode) AppendText(b []byte) ([]byte, error) { return ea(b, m) }
-func (m VaultUnlockMode) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
-func (m *VaultUnlockMode) UnmarshalText(t []byte) error       { return eu(m, t) }
-func ParseTUNMode(s string) (TUNMode, error)                  { return ep[TUNMode](s) }
+func (s VaultState) IsZero() bool                        { return s == VaultStateInvalid }
+func (s VaultState) String() string                      { return pc.VaultStateName(uint8(s)) }
+func (s VaultState) AppendText(b []byte) ([]byte, error) { return ea(b, s) }
+func (s VaultState) MarshalText() ([]byte, error)        { return s.AppendText(nil) }
+func (s *VaultState) UnmarshalText(t []byte) error       { return eu(s, t) }
+func ParseTUNMode(s string) (TUNMode, error)             { return ep[TUNMode](s) }
 func (m TUNMode) IsValid() bool {
 	return pc.InEnumRange(uint8(m), pc.TUNModeMinValidCode, pc.TUNModeMaxValidCode)
 }
-func (m TUNMode) IsZero() bool                               { return m == TUNModeInvalid }
-func (m TUNMode) String() string                             { return pc.TUNModeName(uint8(m)) }
-func (m TUNMode) AppendText(b []byte) ([]byte, error)        { return ea(b, m) }
-func (m TUNMode) MarshalText() ([]byte, error)               { return m.AppendText(nil) }
-func (m *TUNMode) UnmarshalText(t []byte) error              { return eu(m, t) }
-func ParsePrivilegeMethod(s string) (PrivilegeMethod, error) { return ep[PrivilegeMethod](s) }
-func (m PrivilegeMethod) IsValid() bool {
-	return pc.InEnumRange(uint8(m), pc.PrivilegeMethodMinValidCode, pc.PrivilegeMethodMaxValidCode)
-}
-func (m PrivilegeMethod) IsZero() bool                        { return m == PrivilegeMethodInvalid }
-func (m PrivilegeMethod) String() string                      { return pc.PrivilegeMethodName(uint8(m)) }
-func (m PrivilegeMethod) AppendText(b []byte) ([]byte, error) { return ea(b, m) }
-func (m PrivilegeMethod) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
-func (m *PrivilegeMethod) UnmarshalText(t []byte) error       { return eu(m, t) }
+func (m TUNMode) IsZero() bool                        { return m == TUNModeInvalid }
+func (m TUNMode) String() string                      { return pc.TUNModeName(uint8(m)) }
+func (m TUNMode) AppendText(b []byte) ([]byte, error) { return ea(b, m) }
+func (m TUNMode) MarshalText() ([]byte, error)        { return m.AppendText(nil) }
+func (m *TUNMode) UnmarshalText(t []byte) error       { return eu(m, t) }
 
 func decFwd(w pc.FwdWire[ForwardDirection, ForwardEndpointKind, TUNSpec]) (ForwardSpec, error) {
 	return pc.DecodeForwardWire(w, w.Direction == ForwardTUN, w.BindKind == ForwardEndpointInvalid, w.TargetKind == ForwardEndpointInvalid, ErrInvalidArgument, NewTypedForwardSpec, NewForwardTUNSpec, func(s ForwardSpec) (string, string) { return s.BindAddr(), s.TargetAddr() })

@@ -369,6 +369,10 @@ func Lookup(id string) string {
 		return "bearer token contains whitespace, control characters, or exceeds max length"
 	case "secret.ref_format":
 		return "secret reference {value} must use <store>/<item> format"
+	case "secret.invalid_otpauth":
+		return "secret: invalid OTPAuth URI specification"
+	case "secret.invalid_base32":
+		return "secret: invalid RFC 4648 Base32 seed"
 	case "security.invalid_verdict":
 		return "security: invalid Verdict"
 	case "security.invalid_risk_level":
@@ -591,6 +595,8 @@ func AllKeys() []string {
 		"secret.empty_bearer_token",
 		"secret.invalid_bearer_token",
 		"secret.ref_format",
+		"secret.invalid_otpauth",
+		"secret.invalid_base32",
 		"security.invalid_verdict",
 		"security.invalid_risk_level",
 		"security.invalid_decision",

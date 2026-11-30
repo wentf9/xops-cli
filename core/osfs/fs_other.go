@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -61,6 +62,9 @@ func queryPeerCredFD(uintptr) (PeerCred, error)         { return errUnsupportedP
 func verifyPeerCurrentUserFD(uintptr) (PeerCred, error) { return errUnsupportedPeer() }
 func probePhysicalNodeOS(string) (osfsutil.PhysicalNodeProbe, error) {
 	return osfsutil.PhysicalNodeProbe{}, ports.ErrUnsupported
+}
+func tightenOwnerOnlyOS(string, algebraic.Option[pathalg.LocalRootedDest]) error {
+	return ports.ErrUnsupported
 }
 
 // OpenNullDevice 在非 Unix/Windows 平台上固定返回 ports.ErrUnsupported。

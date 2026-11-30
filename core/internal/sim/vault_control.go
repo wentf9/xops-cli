@@ -54,7 +54,7 @@ func (v *SimVault) Init(
 			if v.vaultInited {
 				return ports.ErrAlreadyExists
 			}
-			v.vaultInited, v.locked = true, false
+			v.vaultInited, v.locked, v.key = true, false, v.wrappedKey
 			return nil
 		})
 	}
@@ -69,7 +69,7 @@ func (v *SimVault) Init(
 		if v.vaultInited {
 			return ports.ErrAlreadyExists
 		}
-		v.vaultInited, v.locked, v.masterHash = true, false, sum
+		v.vaultInited, v.locked, v.masterHash, v.key = true, false, sum, v.wrappedKey
 		return nil
 	})
 }
@@ -93,7 +93,7 @@ func (v *SimVault) Unlock(
 			if !v.vaultInited {
 				return ports.ErrNotFound
 			}
-			v.locked = false
+			v.locked, v.key = false, v.wrappedKey
 			return nil
 		})
 	}
@@ -111,12 +111,12 @@ func (v *SimVault) Unlock(
 		if subtle.ConstantTimeCompare(v.masterHash[:], sum[:]) != 1 {
 			return ports.ErrAuthFailed
 		}
-		v.locked = false
+		v.locked, v.key = false, v.wrappedKey
 		return nil
 	})
 }
 
-// Lock 锁定凭据库（实现 ports.VaultControlPort）；未初始化返回 ErrNotFound。
+// Lock 锁定凭据库并清零活跃密钥（实现 ports.VaultControlPort）；未初始化返回 ErrNotFound。
 func (v *SimVault) Lock(ctx context.Context) error {
 	if err := v.check(ctx, "vault.lock"); err != nil {
 		return err
@@ -126,6 +126,7 @@ func (v *SimVault) Lock(ctx context.Context) error {
 			return ports.ErrNotFound
 		}
 		v.locked = true
+		clear(v.key[:])
 		return nil
 	})
 }

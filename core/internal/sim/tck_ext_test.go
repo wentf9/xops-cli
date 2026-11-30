@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"strings"
 	"sync"
 	"testing"
@@ -794,5 +795,105 @@ func verifySimForwarderLastBindOptions(t *testing.T, tr ports.TunnelTransport, s
 	defer func() { _ = h.Close() }()
 	if got := fwd.LastBindOptions(); !got.Equal(opts) {
 		t.Fatalf("LastBindOptions = %+v, 期望 %+v", got, opts)
+	}
+}
+
+// TestSim_TCK_P1ProgressivePorts 验证 ADR-020 P1 新增三大 TCK 契约套件
+// （PermissionTightener、PrivilegedStream/PrivilegedRemoteFS 与 VaultMaintenancePort）。
+func TestSim_TCK_P1ProgressivePorts(t *testing.T) {
+	defer tck.VerifyNoLeaks(t)
+
+	t.Run("PermissionTightener", func(t *testing.T) {
+		var lastFS *sim.SimScopedRootFS
+		tck.RunPermissionTightenerSuite(t, tck.PermissionTightenerFixture{
+			NewTightener: func(t *testing.T) (ports.PermissionTightener, ports.ScopedRootFS, pathalg.LocalDir) {
+				lastFS = sim.NewSimScopedRootFS(sim.NewSimClock(tck.BaseTime()))
+				return lastFS, lastFS, mustParseLocalDir(t, "/sim/tighten")
+			},
+			CheckSymlink: true,
+			VerifyOwnerOnlyPerm: func(t *testing.T, rootDir pathalg.LocalDir, dest algebraic.Option[pathalg.LocalRootedDest], wantDir bool) {
+				verifySimTightenedPerm(t, lastFS, rootDir, dest, wantDir)
+			},
+		})
+	})
+
+	openSimConn := func(t *testing.T) ports.TransportConn {
+		t.Helper()
+		dialer := sim.NewSimDialer(sim.NewSimClock(tck.BaseTime()), sim.NewSeededRand(707))
+		single, _ := tck.MustHopAndPlan(t)
+		hop0, _ := single.HopAt(0)
+		dig0, _ := single.HopDigestAt(0)
+		c, dErr := dialer.DialHop(context.Background(), hop0, dig0, nil)
+		if dErr != nil {
+			t.Fatalf("DialHop: %v", dErr)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	t.Run("PrivilegedStreamAndRemoteFS", func(t *testing.T) {
+		tck.RunPrivilegedStreamSuite(t, tck.PrivilegedStreamFixture{
+			NewStreamPort: func(t *testing.T) (ports.PrivilegedStreamPort, ports.SessionOpener) {
+				esc := sim.NewSimPrivilegeEscalator()
+				esc.SetRequiredPassword([]byte("sim-priv-pass"))
+				return esc, openSimConn(t)
+			},
+			NewRemoteFSPort: func(t *testing.T) (ports.PrivilegedRemoteFSPort, ports.SessionOpener) {
+				esc := sim.NewSimPrivilegeEscalator()
+				esc.SetRequiredPassword([]byte("sim-priv-pass"))
+				clk := sim.NewSimClock(tck.BaseTime())
+				rfs := sim.NewSimRemoteFS(clk)
+				return sim.NewSimPrivilegedRemoteFS(esc, rfs), openSimConn(t)
+			},
+			CorrectPassword: "sim-priv-pass",
+			WrongPassword:   "wrong-priv-pass",
+			RequirePassword: true,
+		})
+	})
+
+	t.Run("VaultMaintenance", func(t *testing.T) {
+		tck.RunVaultMaintenanceSuite(t, tck.VaultMaintenanceFixture{
+			NewVault: func(t *testing.T) (ports.SecretVault, ports.VaultControlPort, ports.VaultMaintenancePort, string, pathalg.LocalDir) {
+				v := sim.NewUninitializedSimVault(sim.NewSeededRand(202))
+				const initPass = "sim-init-master-pass!"
+				if err := secret.WithBytes([]byte(initPass), func(box *secret.SecretBox) error {
+					return v.Init(context.Background(), box)
+				}); err != nil {
+					t.Fatalf("SimVault.Init failed: %v", err)
+				}
+				v.SetMaintenanceArtifacts(2, 1, 1)
+				return v, v, v, initPass, mustParseLocalDir(t, "/sim/vault-backup")
+			},
+		})
+	})
+}
+
+func verifySimTightenedPerm(
+	t *testing.T,
+	fsPort *sim.SimScopedRootFS,
+	rootDir pathalg.LocalDir,
+	dest algebraic.Option[pathalg.LocalRootedDest],
+	wantDir bool,
+) {
+	t.Helper()
+	d, ok := dest.Get()
+	if !ok {
+		return
+	}
+	want := fs.FileMode(0o600)
+	if wantDir {
+		want = 0o700
+	}
+	if err := fsPort.WithRoot(rootDir, func(root ports.RootHandle) error {
+		info, err := root.Lstat(d)
+		if err != nil {
+			return err
+		}
+		if got := info.Perm(); got != want {
+			t.Fatalf("sim %s 权限 = %04o, 期望 %04o", d.String(), got, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithRoot(%s) 校验权限失败: %v", d.String(), err)
 	}
 }

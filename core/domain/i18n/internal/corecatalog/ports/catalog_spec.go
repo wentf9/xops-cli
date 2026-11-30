@@ -97,6 +97,8 @@ func Lookup(id string) string {
 		return "invalid durability outcome fields for status {status}"
 	case "ports.tun_spec_conflict":
 		return "ForwardTUN specification conflicts with bind_addr or target_addr"
+	case "ports.sftp_path_unsafe_chars":
+		return "sftp_server_path contains forbidden whitespace or shell metacharacters"
 	case "events.nil_context":
 		return "events: context must not be nil"
 	case "events.nil_receiver":
@@ -219,6 +221,12 @@ func Lookup(id string) string {
 		return "control socket slot {path} is already occupied"
 	case "osfs.root_access_denied":
 		return "insecure permissions or access denied on root directory {path}"
+	case "osfs.tighten_failed":
+		return "failed to tighten owner-only permissions on {path}"
+	case "osfs.tighten_not_owner":
+		return "refusing to tighten permissions on {path}: not owned by current user"
+	case "osfs.tighten_unsupported":
+		return "refusing to tighten permissions on {path}: target is neither regular file nor directory"
 	case "actor.not_initialized":
 		return "actor: DualActor is not initialized"
 	case "actor.already_started":
@@ -291,6 +299,7 @@ func AllKeys() []string {
 		"ports.mod_time_out_of_range",
 		"ports.durability_spec",
 		"ports.tun_spec_conflict",
+		"ports.sftp_path_unsafe_chars",
 		"events.nil_context",
 		"events.nil_receiver",
 		"events.nil_writer",
@@ -352,6 +361,9 @@ func AllKeys() []string {
 		"osfs.random_hex_failed",
 		"osfs.slot_occupied_at",
 		"osfs.root_access_denied",
+		"osfs.tighten_failed",
+		"osfs.tighten_not_owner",
+		"osfs.tighten_unsupported",
 		"actor.not_initialized",
 		"actor.already_started",
 		"actor.stopped",

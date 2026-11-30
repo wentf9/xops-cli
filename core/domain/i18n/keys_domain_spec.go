@@ -194,7 +194,7 @@ const (
 	KeyPlaybookSelectorOverlap       MessageID = "playbook.selector_overlap"        // 包含与排除选择器重叠
 	KeyPlaybookOctalModeInvalid      MessageID = "playbook.octal_mode_invalid"      // 八进制文件权限串非法
 
-	// core/domain/secret 哨兵与上下文错误标识（7 哨兵 + 1 上下文）。
+	// core/domain/secret 哨兵与上下文错误标识（9 哨兵 + 1 上下文）。
 	KeySecretInvalid            MessageID = "secret.invalid"              // SecretBox 无效或未初始化
 	KeySecretWiped              MessageID = "secret.wiped"                // SecretBox 已销毁清零
 	KeySecretNilCallback        MessageID = "secret.nil_callback"         // 作用域回调为 nil
@@ -203,6 +203,8 @@ const (
 	KeySecretEmptyBearerToken   MessageID = "secret.empty_bearer_token"   // Bearer 令牌为空
 	KeySecretInvalidBearerToken MessageID = "secret.invalid_bearer_token" // Bearer 令牌语法非法或超长
 	KeySecretRefFormat          MessageID = "secret.ref_format"           // 凭据引用不满足 store/item 格式
+	KeySecretInvalidOTPAuth     MessageID = "secret.invalid_otpauth"      // OTPAuth URI 规格无效
+	KeySecretInvalidBase32      MessageID = "secret.invalid_base32"       // RFC 4648 Base32 种子无效
 
 	// core/domain/security 哨兵与上下文错误标识（15 哨兵 + 1 上下文）。
 	KeySecurityInvalidVerdict      MessageID = "security.invalid_verdict"           // Verdict 无效

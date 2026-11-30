@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs/internal/osfsutil"
@@ -63,13 +64,20 @@ func withParentDirHandleWin(root *os.Root, parentSegs []string, fn func(parentH 
 		return mapWindowsOpenError(".", err)
 	}
 	defer func() { _ = rootF.Close() }()
-	curH, ownedH := windows.Handle(rootF.Fd()), windows.InvalidHandle
+	err = stepDirHandleChainWin(windows.Handle(rootF.Fd()), parentSegs, fn)
+	runtime.KeepAlive(rootF)
+	return err
+}
+
+//xops:syncclosure
+func stepDirHandleChainWin(baseH windows.Handle, segs []string, fn func(parentH windows.Handle) error) error {
+	curH, ownedH := baseH, windows.InvalidHandle
 	defer func() {
 		if ownedH != windows.InvalidHandle {
 			_ = windows.CloseHandle(ownedH)
 		}
 	}()
-	for _, seg := range parentSegs {
+	for _, seg := range segs {
 		nextH, openErr := ntCreateAtHandle(curH, seg, windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE|windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, windows.FILE_ATTRIBUTE_NORMAL, nil)
 		if openErr != nil {
 			return openErr
@@ -83,9 +91,7 @@ func withParentDirHandleWin(root *os.Root, parentSegs []string, fn func(parentH 
 		}
 		curH, ownedH = nextH, nextH
 	}
-	err = fn(curH)
-	runtime.KeepAlive(rootF)
-	return err
+	return fn(curH)
 }
 func ntCreateInRootWin(root *os.Root, parentSegs []string, leaf string, access, disp, opts, attrs uint32, ownerOnly bool, inh uint32) (windows.Handle, error) {
 	var sd *windows.SECURITY_DESCRIPTOR
@@ -320,4 +326,49 @@ func OpenNullDevice() (*os.File, error) {
 	}
 	_ = windows.CloseHandle(h)
 	return nil, err
+}
+
+// tightenOwnerOnlyOS 在 Windows 上通过无重解析点跟进句柄校验属主与磁盘对象并施加受保护 Owner-Only DACL，
+// 无论 dest 是否存在均先对 rootDir 无重解析点打开并校验目录属性，再经 ntCreateAtHandle（含 SYNCHRONIZE）相对步进。
+func tightenOwnerOnlyOS(nativeDir string, dest algebraic.Option[pathalg.LocalRootedDest]) error {
+	const access = windows.READ_CONTROL | windows.WRITE_DAC | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
+	d, hasDest := dest.Get()
+	rootAccess := osfsutil.PickIf(hasDest, uint32(windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE), access)
+	rootH, _, err := OpenObjectHandleNoFollow(nativeDir, rootAccess)
+	if err != nil {
+		return mapWindowsOpenError(nativeDir, err)
+	}
+	defer func() { _ = windows.CloseHandle(rootH) }()
+	if !hasDest {
+		return tightenHandleWin(rootH, nativeDir, true)
+	}
+	if _, err := validateWindowsHandle(rootH, nativeDir, true, true); err != nil {
+		return err
+	}
+	segs, h := d.Segments(), windows.InvalidHandle
+	if err := stepDirHandleChainWin(rootH, segs[:len(segs)-1], func(parentH windows.Handle) (oErr error) {
+		h, oErr = ntCreateAtHandle(parentH, d.Base(), access, windows.FILE_OPEN, 0, windows.FILE_ATTRIBUTE_NORMAL, nil)
+		return oErr
+	}); err != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	return tightenHandleWin(h, d.String(), false)
+}
+
+func tightenHandleWin(h windows.Handle, label string, dirOnly bool) error {
+	var info windows.ByHandleFileInformation
+	if ft, err := windows.GetFileType(h); err != nil {
+		return osfsutil.MapOSError(err)
+	} else if ft != windows.FILE_TYPE_DISK {
+		return domi18n.EF(ports.ErrNotRegularFile, domi18n.KeyOSFSTightenUnsupported, domi18n.BoundStr("path", label))
+	}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return osfsutil.MapOSError(err)
+	}
+	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	if err := osfsutil.CheckWin32HandleAttrs(label, info.FileAttributes, dirOnly || isDir, true); err != nil {
+		return err
+	}
+	return applyOwnerOnlyDACLWin(h, label, osfsutil.PickIf(isDir, uint32(windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT), uint32(windows.NO_INHERITANCE)), true)
 }

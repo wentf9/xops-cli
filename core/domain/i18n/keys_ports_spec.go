@@ -49,6 +49,7 @@ const (
 	KeyPortsModTimeOutOfRange    MessageID = "ports.mod_time_out_of_range"       // 修改时间超出 RFC 3339 合法年份
 	KeyPortsDurabilitySpec       MessageID = "ports.durability_spec"             // 持久化状态字段组合非法
 	KeyPortsTUNSpecConflict      MessageID = "ports.tun_spec_conflict"           // ForwardTUN 端点规格冲突
+	KeyPortsSFTPPathUnsafeChars  MessageID = "ports.sftp_path_unsafe_chars"      // sftp-server 路径含空白或 Shell 元字符
 
 	// core/events 哨兵与上下文错误标识（30 哨兵 + 6 上下文）。
 	KeyEventsNilContext           MessageID = "events.nil_context"                      // context 为 nil
@@ -114,6 +115,9 @@ const (
 	KeyOSFSRandomHexFailed      MessageID = "osfs.random_hex_failed"      // 生成随机临时文件名令牌失败
 	KeyOSFSSlotOccupiedAt       MessageID = "osfs.slot_occupied_at"       // 指定路径控制套接字槽位已占用
 	KeyOSFSRootAccessDenied     MessageID = "osfs.root_access_denied"     // 根目录权限不安全或访问被拒绝
+	KeyOSFSTightenFailed        MessageID = "osfs.tighten_failed"         // 收紧对象仅所有者权限失败
+	KeyOSFSTightenNotOwner      MessageID = "osfs.tighten_not_owner"      // 拒绝收紧非当前用户所有对象权限
+	KeyOSFSTightenUnsupported   MessageID = "osfs.tighten_unsupported"    // 拒绝收紧非常规文件或非目录对象权限
 
 	// core/internal/foundation/{actor,trace} 哨兵与上下文错误标识（8 哨兵 + 1 上下文）。
 	KeyActorNotInitialized    MessageID = "actor.not_initialized"     // DualActor 未初始化

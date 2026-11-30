@@ -225,6 +225,7 @@ const (
 	KeyUCTransferReasonNotRegular     MessageID = "uc.transfer.reason.not_regular_file"      // 传输原因：源路径不是常规文件
 	KeyUCTransferReasonAlreadyExist   MessageID = "uc.transfer.reason.already_exists"        // 传输原因：目标路径已存在
 	KeyUCTransferReasonLinkOverDir    MessageID = "uc.transfer.reason.symlink_over_dir"      // 传输原因：禁以软链覆盖目录
+	KeyTransferSFTPServerNotFound     MessageID = "uc.transfer.sftp_server_not_found"        // 远端标准路径未找到 sftp-server 二进制
 
 	// core/internal/mcpruntime/** 哨兵与上下文错误标识（20 哨兵 + 18 上下文）。
 	KeyMCPInvalidConfig          MessageID = "mcp.invalid_config"                     // ServerConfig 无效
