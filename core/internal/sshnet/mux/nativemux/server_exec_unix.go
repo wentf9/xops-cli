@@ -152,12 +152,15 @@ func executeAuthorizedSession(ctx context.Context, conn net.Conn, w NewSessionWi
 		return sessionWireResult{failReason: err.Error()}, makeNotStartedOutcome(execution.StartPhaseRequestRejected, "native_mux_start_session", err.Error()), err
 	}
 	sessID := h.NextSessionID()
-	if err := h.writeBoundedPacket(ctx, conn, SSessionOpened, muxstream.AppendU32(muxstream.AppendU32(nil, w.ReqID), sessID)); err != nil {
-		return sessionWireResult{openReplyFailed: true}, makeUnknownOutcome(execution.ExecPhaseTransportLost, "native_mux_reply_opened", err.Error()), err
-	}
+	// 严格在回写 SSessionOpened 前递增活跃会话计数，建立 happens-before 顺序：
+	// 确保客户端观察到 MUX_S_SESSION_OPENED 时 Master 的 activeSessions 已 >= 1，
+	// 若回写失败则由 defer 精确回滚计数。
 	if h.OnSessionDelta != nil {
 		h.OnSessionDelta(1)
 		defer h.OnSessionDelta(-1)
+	}
+	if err := h.writeBoundedPacket(ctx, conn, SSessionOpened, muxstream.AppendU32(muxstream.AppendU32(nil, w.ReqID), sessID)); err != nil {
+		return sessionWireResult{openReplyFailed: true}, makeUnknownOutcome(execution.ExecPhaseTransportLost, "native_mux_reply_opened", err.Error()), err
 	}
 	exitCode, outcome, waitErr := runSessionLifecycle(ctx, uc, sess, w.WantTTY, fds, h)
 	// 先关闭 3 枚已交付 FD 确保客户端观察到完整 stdout/stderr EOF，再立即退出作用域落盘终态审计与清理 .lock；
@@ -323,13 +326,15 @@ func executeAuthorizedStdioFwd(ctx context.Context, conn net.Conn, w StdioFwdWir
 	}
 	defer func() { _ = remote.Close() }()
 	sessID := h.NextSessionID()
-	if err := h.writeBoundedPacket(ctx, conn, SSessionOpened, muxstream.AppendU32(muxstream.AppendU32(nil, w.ReqID), sessID)); err != nil {
-		return "", err
-	}
-	// 将活跃原生 -W stdio 隧道计入 Master 活跃会话数，使 -O conninfo 在隧道存活期准确报告 idle == 0。
+	// 严格在回写 SSessionOpened 前将活跃原生 -W stdio 隧道计入 Master 活跃会话数，
+	// 建立 happens-before 顺序以确保客户端观察到 MUX_S_SESSION_OPENED 时 -O conninfo 准确报告 idle == 0；
+	// 若回写失败则由 defer 精确回滚计数。
 	if h.OnSessionDelta != nil {
 		h.OnSessionDelta(1)
 		defer h.OnSessionDelta(-1)
+	}
+	if err := h.writeBoundedPacket(ctx, conn, SSessionOpened, muxstream.AppendU32(muxstream.AppendU32(nil, w.ReqID), sessID)); err != nil {
+		return "", err
 	}
 	err = bridgeStdioPipes(ctx, uc, fds[0], fds[1], remote)
 	closeFiles(fds...)

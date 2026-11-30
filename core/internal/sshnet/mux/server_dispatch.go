@@ -204,11 +204,14 @@ func (st *muxServerState) handleOpenSession(ctx context.Context, conn net.Conn, 
 		return
 	}
 	defer func() { _ = sess.Close() }()
+	// 严格在回写 SOK 前递增活跃会话计数，建立 happens-before 顺序：
+	// 确保客户端观察到会话开启应答时 Master 的 activeSessions 已 >= 1，
+	// 若回写失败则由 defer 精确回滚计数。
+	st.activeSessions.Add(1)
+	defer st.activeSessions.Add(-1)
 	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	st.activeSessions.Add(1)
-	defer st.activeSessions.Add(-1)
 	muxstream.ServeSessionBridgeWithPolicy(ctx, conn, sess, st.resolvePassengerAgent(ctx))
 }
 
