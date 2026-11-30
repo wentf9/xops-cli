@@ -362,9 +362,9 @@ func TestE2E3_ComplexSchemaV2_CIFailClosed_Flags_AndTTY(t *testing.T) {
 		t.Fatalf("显式参数放行报告异常: err=%v rep=%+v", err, okRep)
 	}
 
-	// 3. TTY 交互向导顺序回答（guardrail->y, canonicalize->y, legacy store combo->1, missing fp->strip, id remap->y）走通！
+	// 3. TTY 交互向导顺序回答（guardrail->y, legacy store combo->1, missing fp->strip, id remap->y）走通！
 	isTTY := true
-	ttyInput := strings.NewReader("y\ny\n1\nstrip\ny\n")
+	ttyInput := strings.NewReader("y\n1\nstrip\ny\n")
 	var ttyOut, ttyErr bytes.Buffer
 	ttyCode := runCLI(context.Background(), []string{"plan", "--source-dir", srcDir, "--lang", "zh"}, cliDeps{
 		Stdin: ttyInput, Stdout: &ttyOut, Stderr: &ttyErr, IsTTY: &isTTY, Env: newTestEnv(t, nil),
@@ -429,7 +429,7 @@ func assertComplexCIBlockingReport(t *testing.T, rep wizard.ConfigReportJSON) {
 		t.Fatalf("CI 报告应标记阻断: %+v", rep)
 	}
 	for _, cat := range []string{
-		"guardrail_disabled", "guardrail_fallback", "canonicalize_option",
+		"guardrail_disabled", "guardrail_fallback",
 		"legacy_store", "missing_fingerprint", "identifier_remap",
 	} {
 		if !hasFindingCategory(rep.Findings, "blocking", cat) {

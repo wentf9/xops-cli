@@ -96,12 +96,20 @@ type s3RuntimeDialer struct {
 	subSupport   bool
 	activeSnap   ports.ActiveChannelSnapshot
 	hasSnap      bool
+	dialErr      error
+	onDial       func()
 	tcpHook      func(target netaddr.HostPort) (net.Conn, error)
 	onStartEvent func(ev string, streams ports.ExecStreams)
 	lastSess     *s3RuntimeSession
 }
 
 func (d *s3RuntimeDialer) DialHop(_ context.Context, hop plan.HopSpec, dig plan.HopDigest, _ ports.TransportConn) (ports.TransportConn, error) {
+	if d.onDial != nil {
+		d.onDial()
+	}
+	if d.dialErr != nil {
+		return nil, d.dialErr
+	}
 	return &s3RuntimeConn{owner: d, dig: dig, ep: hop.Endpoint()}, nil
 }
 

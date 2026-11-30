@@ -55,7 +55,7 @@ func ParseConfigStream(sourceName string, raw []byte, localID algebraic.Option[p
 	}
 	hosts := make([]ports.OpenSSHVirtualHost, 0, len(aliases))
 	for _, cand := range aliases {
-		layer, evalErr := evaluateParsedDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), localUser)
+		layer, evalErr := evaluateParsedDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), localUser, false, true)
 		if evalErr != nil {
 			return ParsedStreamResult{}, evalErr
 		}
@@ -75,18 +75,43 @@ func ParseConfigStream(sourceName string, raw []byte, localID algebraic.Option[p
 	return ParsedStreamResult{Hosts: hosts, Diagnostics: diags}, nil
 }
 
-func evaluateParsedDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint], localUser string) (option.OptionLayer, error) {
+func evaluateParsedDocument(
+	doc *parsedFile,
+	target option.OriginalHostSpec,
+	endpoint algebraic.Option[netaddr.Endpoint],
+	localUser string,
+	canonicalPass bool,
+	offlineStream bool,
+) (option.OptionLayer, error) {
 	ec := &evalContext{
 		target:    target,
 		endpoint:  endpoint,
 		localUser: localUser,
 		layer:     option.UnsetOptionLayer(),
 	}
-	if err := ec.evalFile(doc, true, false); err != nil {
+	pass1 := evalPass{
+		canonicalPass: false,
+		allowNotCanon: true,
+		passFinal:     false,
+		useCanonHost:  false,
+	}
+	if err := ec.evalFile(doc, true, pass1); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if doc != nil && doc.hasFinal {
-		if err := ec.evalFile(doc, true, true); err != nil {
+	if doc != nil && (doc.hasFinal || canonicalPass) {
+		pass2Canon := canonicalPass || doc.hasFinal
+		pass2AllowNotCanon := false
+		if offlineStream {
+			pass2Canon = false
+			pass2AllowNotCanon = true
+		}
+		pass2 := evalPass{
+			canonicalPass: pass2Canon,
+			allowNotCanon: pass2AllowNotCanon,
+			passFinal:     doc.hasFinal,
+			useCanonHost:  true,
+		}
+		if err := ec.evalFile(doc, true, pass2); err != nil {
 			return option.UnsetOptionLayer(), err
 		}
 	}
@@ -169,7 +194,7 @@ func parseStreamInclude(sourceName string, lineNo int, key, val string) (configS
 }
 
 func matchStreamDiagnostic(stmt configStmt) StreamDiagnostic {
-	if stmt.matchCanonical {
+	if stmt.matchCanonical == matchCanonicalOnly {
 		msg := i18n.NewMessage(i18n.KeyHostOpenSSHDiagMatchCanon, i18n.Int("line", stmt.line))
 		return StreamDiagnostic{
 			Code:      "match_canonical_ignored",

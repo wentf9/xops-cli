@@ -37,6 +37,15 @@ type (
 	// MuxDaemonRunner 为组合根注入的多路复用守护进程启动回调。
 	MuxDaemonRunner = clikit.MuxDaemonRunner
 
+	// DetachedMuxSpawnRequest 描述 CLI 父进程经一次性 0600 AF_UNIX 握手套接字派生脱离后台 muxdaemon 的非机密请求。
+	DetachedMuxSpawnRequest = clikit.DetachedMuxSpawnRequest
+	// DetachedMuxForwardResult 描述后台 muxdaemon 就绪回执中单条转发的绑定摘要。
+	DetachedMuxForwardResult = clikit.DetachedMuxForwardResult
+	// DetachedMuxSpawnResult 描述后台 muxdaemon 就绪并脱离后的只读回执。
+	DetachedMuxSpawnResult = clikit.DetachedMuxSpawnResult
+	// DetachedMuxSpawner 为组合根注入的跨进程后台 muxdaemon 派生回调。
+	DetachedMuxSpawner = clikit.DetachedMuxSpawner
+
 	// AuditQueryRequest 描述向宿主只读审计查询钩子发起过滤检索的强类型请求。
 	AuditQueryRequest = clikit.AuditQueryRequest
 	// AuditRecordView 描述单条脱敏审计记录的规范 JSON/v2 视图。

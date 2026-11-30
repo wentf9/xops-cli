@@ -18,6 +18,7 @@ import (
 
 type scpArgs struct {
 	common         clikit.CommonFlags
+	diag           clikit.DiagnosticFlags
 	cliOpts        option.OptionLayer
 	srcRaw         string
 	dstRaw         string
@@ -83,15 +84,15 @@ func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPEndpointMismatch))
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) int {
+	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		client, err := requireTransferClient(runner)
 		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		if dstIsRemote {
-			return runSCPUpload(ctx, rt, client, parsed, parsed.srcRaw, dstHost, dstRemote, jsonOut)
+			return runSCPUpload(ctx, scopedRT, client, parsed, parsed.srcRaw, dstHost, dstRemote, jsonOut)
 		}
-		return runSCPDownload(ctx, rt, client, parsed, srcHost, srcRemote, parsed.dstRaw, jsonOut)
+		return runSCPDownload(ctx, scopedRT, client, parsed, srcHost, srcRemote, parsed.dstRaw, jsonOut)
 	})
 }
 
@@ -106,7 +107,12 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	}
 	res, err := client.SCPUpload(ctx, engine.SCPUploadRequest{
 		RemoteCall: engine.RemoteCall{
-			TargetInput: engine.TargetInput{TargetSpec: targetHost, CLIOptions: parsed.cliOpts},
+			TargetInput: engine.TargetInput{
+				TargetSpec:          targetHost,
+				CLIOptions:          parsed.cliOpts,
+				AllowDNSResolve:     true,
+				AllowFullAdHocTier4: true,
+			},
 		},
 		Source:         srcSpec,
 		RemoteDest:     remotePath,
@@ -166,7 +172,12 @@ func runSCPDownload(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 	}
 	res, err := client.SCPDownload(ctx, engine.SCPDownloadRequest{
 		RemoteCall: engine.RemoteCall{
-			TargetInput: engine.TargetInput{TargetSpec: targetHost, CLIOptions: parsed.cliOpts},
+			TargetInput: engine.TargetInput{
+				TargetSpec:          targetHost,
+				CLIOptions:          parsed.cliOpts,
+				AllowDNSResolve:     true,
+				AllowFullAdHocTier4: true,
+			},
 		},
 		RemoteSource:   remotePath,
 		LocalRoot:      localRoot,

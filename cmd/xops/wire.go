@@ -59,6 +59,8 @@ type hostAdapters struct {
 	sshAgent                 ports.SSHAgentPort
 	tunDevice                ports.TUNDevicePort
 	sshfpLookup              ports.SSHFPLookupPort
+	canonicalResolver        ports.CanonicalResolverPort
+	diagnosticSink           ports.DiagnosticSink
 	openSSH                  ports.OpenSSHConfigSource
 	invStore                 *store.YAMLInventoryStore
 	journalStore             *store.WALJournalStore
@@ -214,14 +216,19 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		LegacyConfigDetectedPath:  a.legacyConfigDetectedPath,
 		TUNDevice:                 a.tunDevice,
 		GlobalOptions:             a.policyCfg.globalOptions,
+		DiagnosticSink:            a.diagnosticSink,
 	}
-	if mode == runtimeModeCLI {
+	switch mode {
+	case runtimeModeCLI:
 		cfg.OperatorReadFS = a.readFS
 		cfg.Terminal = a.term
 		if a.interaction != nil {
 			cfg.Interaction = a.interaction
 		}
 		cfg.SSHFPLookup = a.sshfpLookup
+		cfg.CanonicalResolver = a.canonicalResolver
+	case runtimeModeMCP:
+		cfg.DisallowForwardAgent = true
 	}
 	return cfg
 }

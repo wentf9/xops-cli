@@ -4,12 +4,16 @@ package sys
 
 import (
 	"errors"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
+	"golang.org/x/sys/unix"
 )
 
 // TestEvaluateSuspendProcessGroupFailClosed 验证 POSIX 孤儿进程组纯函数判定（INV-E1）全部放行与失败关闭边界，
@@ -123,5 +127,86 @@ func assertSuspendEvalErr(t *testing.T, enLoc, zhLoc *i18n.Localizer, err error,
 	}
 	if wantCall != "" && (!strings.Contains(gotEn, wantCall+" failed") || !strings.Contains(gotZh, "系统调用 "+wantCall+" 失败")) {
 		t.Fatalf("双语渲染缺失系统调用 %s 明细: en=%q zh=%q", wantCall, gotEn, gotZh)
+	}
+}
+
+// TestUnixRawModeControllerReentrantSuspendAndRestore 验证互斥锁保护的可重入 raw/cooked 切换器（ADR-019 C1）：
+//   - 多次 Suspend 按「cooked -> SIGTSTP -> SIGCONT -> raw -> resize refresh」确定性重入；
+//   - SIGTSTP 发送失败时恢复 raw 状态并返回包装错误；
+//   - restore 后幂等恢复 cooked 且后续 Suspend 返回 ports.ErrHandleExpired。
+func TestUnixRawModeControllerReentrantSuspendAndRestore(t *testing.T) {
+	saved := unix.Termios{Lflag: unix.ECHO | unix.ICANON}
+	raw := buildRawUnixTermios(saved)
+	var events []string
+	resizeDst := make(chan ports.TerminalSize, 4)
+	szAfter, err := ports.NewTerminalSize(140, 44)
+	if err != nil {
+		t.Fatalf("NewTerminalSize 失败: %v", err)
+	}
+	failTSTP := false
+	errTSTP := errors.New("tstp-denied")
+
+	ctrl := &unixRawModeController{
+		resizeDst: resizeDst,
+		saved:     saved,
+		raw:       raw,
+		inRaw:     true,
+		ops: unixRawModeOps{
+			setTermios: func(_ *os.File, tm *unix.Termios) error {
+				if tm.Lflag == saved.Lflag {
+					events = append(events, "cooked")
+				} else {
+					events = append(events, "raw")
+				}
+				return nil
+			},
+			sendTSTP: func() error {
+				events = append(events, "tstp")
+				if failTSTP {
+					return errTSTP
+				}
+				return nil
+			},
+			waitCONT: func(<-chan os.Signal) {
+				events = append(events, "cont")
+			},
+			querySize: func(_, _ *os.File) (ports.TerminalSize, error) {
+				events = append(events, "resize")
+				return szAfter, nil
+			},
+		},
+	}
+
+	if err := ctrl.suspend(); err != nil {
+		t.Fatalf("首次 Suspend 失败: %v", err)
+	}
+	if err := ctrl.suspend(); err != nil {
+		t.Fatalf("二次重入 Suspend 失败: %v", err)
+	}
+	wantTwo := []string{"cooked", "tstp", "cont", "raw", "resize", "cooked", "tstp", "cont", "raw", "resize"}
+	if !slices.Equal(events, wantTwo) {
+		t.Fatalf("可重入 Suspend 状态序列 = %v, 期望 %v", events, wantTwo)
+	}
+	if len(resizeDst) != 2 {
+		t.Fatalf("两次 Suspend 后 resizeDst 长度 = %d, 期望 2", len(resizeDst))
+	}
+
+	// SIGTSTP 失败时必须回滚至 raw 状态并透出底层错误。
+	failTSTP = true
+	if err := ctrl.suspend(); !errors.Is(err, errTSTP) {
+		t.Fatalf("SIGTSTP 失败应返回包装错误，实际=%v", err)
+	}
+	if !ctrl.inRaw {
+		t.Fatal("SIGTSTP 失败回滚后必须维持 raw 模式")
+	}
+
+	if err := ctrl.restore(); err != nil {
+		t.Fatalf("首次 restore 失败: %v", err)
+	}
+	if err := ctrl.restore(); err != nil {
+		t.Fatalf("幂等二次 restore 失败: %v", err)
+	}
+	if err := ctrl.suspend(); !errors.Is(err, ports.ErrHandleExpired) {
+		t.Fatalf("restore 后调用 Suspend = %v, 期望 ErrHandleExpired", err)
 	}
 }

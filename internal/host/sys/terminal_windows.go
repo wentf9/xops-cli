@@ -34,6 +34,11 @@ func probeFileInteractive(in, out *os.File) (bool, error) {
 	return outErr == nil, nil
 }
 
+// resolveNativeTTYFilesOS 在 Windows 平台不支持 Unix SCM_RIGHTS 原生控制终端 FD 传递，严格失败关闭返回 ports.ErrUnsupported。
+func resolveNativeTTYFilesOS(_, _, _ *os.File) (*ports.NativeTTYFile, *ports.NativeTTYFile, *ports.NativeTTYFile, error) {
+	return nil, nil, nil, ports.ErrUnsupported
+}
+
 func queryFileSize(_, out *os.File) (ports.TerminalSize, error) {
 	var info windows.ConsoleScreenBufferInfo
 	err := windows.GetConsoleScreenBufferInfo(windows.Handle(out.Fd()), &info)
@@ -49,7 +54,38 @@ func queryFileSize(_, out *os.File) (ports.TerminalSize, error) {
 	return ports.NewTerminalSize(uint16(cols), uint16(rows))
 }
 
-func enterRawFileOS(in, out *os.File) (func() error, error) {
+type windowsRawModeController struct {
+	mu         sync.Mutex
+	in         *os.File
+	out        *os.File
+	origIn     uint32
+	origOut    uint32
+	outChanged bool
+	closed     bool
+}
+
+func (c *windowsRawModeController) suspend() error {
+	return ports.ErrUnsupported
+}
+
+func (c *windowsRawModeController) restore() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	inErr := windows.SetConsoleMode(windows.Handle(c.in.Fd()), c.origIn)
+	var outErr error
+	if c.outChanged {
+		outErr = windows.SetConsoleMode(windows.Handle(c.out.Fd()), c.origOut)
+	}
+	runtime.KeepAlive(c.in)
+	runtime.KeepAlive(c.out)
+	return errors.Join(inErr, outErr)
+}
+
+func enterRawFileOS(in, out *os.File, _ chan ports.TerminalSize) (rawModeController, error) {
 	inH, outH := windows.Handle(in.Fd()), windows.Handle(out.Fd())
 	var origIn, origOut uint32
 	if err := windows.GetConsoleMode(inH, &origIn); err != nil {
@@ -75,20 +111,12 @@ func enterRawFileOS(in, out *os.File) (func() error, error) {
 	runtime.KeepAlive(in)
 	runtime.KeepAlive(out)
 
-	var restoreOnce sync.Once
-	var restoreErr error
-	return func() error {
-		restoreOnce.Do(func() {
-			inErr := windows.SetConsoleMode(windows.Handle(in.Fd()), origIn)
-			var outErr error
-			if outChanged {
-				outErr = windows.SetConsoleMode(windows.Handle(out.Fd()), origOut)
-			}
-			runtime.KeepAlive(in)
-			runtime.KeepAlive(out)
-			restoreErr = errors.Join(inErr, outErr)
-		})
-		return restoreErr
+	return &windowsRawModeController{
+		in:         in,
+		out:        out,
+		origIn:     origIn,
+		origOut:    origOut,
+		outChanged: outChanged,
 	}, nil
 }
 

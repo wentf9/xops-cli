@@ -41,6 +41,7 @@ func runStreamSession(
 	stdout, stderr io.Writer,
 	emitter *sessplan.OperationEmitter,
 	wantPTY bool,
+	onStarted func() error,
 ) (execution.ExecutionOutcome, error) {
-	return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, stdin, stdout, stderr, emitter, wantPTY)
+	return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, stdin, stdout, stderr, emitter, wantPTY, onStarted)
 }

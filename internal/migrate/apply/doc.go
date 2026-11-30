@@ -10,7 +10,7 @@
 //   - 阶段 2（原子提交与可选只读拷贝）：经 ScopedRootFS 以 0o600 原子写出 config.yaml，
 //     可选只读拷贝旧目录常规文件 known_hosts（Lstat 拒绝符号链接）；
 //   - 阶段 3（同源引擎级 Dry-Load 自检）：从磁盘回读刚写出的 config.yaml，复用 internal/host/store 同源解码器校验
-//     全图拓扑、DAG 无环、别名唯一、52 项 OptionLayer、Guardrail Glob、MCP 沙箱互斥、私钥路径安全自检与 ValidateSecretStores，
+//     全图拓扑、DAG 无环、别名唯一、57 项 OptionLayer、Guardrail Glob、MCP 沙箱互斥、私钥路径安全自检与 ValidateSecretStores，
 //     并逐条在目标 v2 Vault 中核验凭据可读性（对 --keep-helpers-as-v2 保留的 external_helper 仅校配置与引用合法性，
 //     跳过 v2 运行期探活并输出结构化升级诊断告警，避免在落盘后探测未升级的 v1 helper 造成撕裂）；
 //   - 另提供 ApplyPlaybook 实现转换后 v2 Playbook 的防覆盖原子写出与 core/domain/playbook 判别式复验。

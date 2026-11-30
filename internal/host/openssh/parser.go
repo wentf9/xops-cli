@@ -23,6 +23,15 @@ const (
 	stmtInclude
 )
 
+// matchCanonicalMode 表示 Match 语句中 canonical / !canonical 修饰词的三态模式。
+type matchCanonicalMode uint8
+
+const (
+	matchCanonicalNone matchCanonicalMode = iota // 未声明 canonical 修饰词
+	matchCanonicalOnly                           // Match canonical ...（仅 post_canon=1 生效）
+	matchCanonicalNot                            // Match !canonical ...（仅 post_canon=0 生效）
+)
+
 type configStmt struct {
 	kind           stmtKind
 	file           string
@@ -34,7 +43,7 @@ type configStmt struct {
 	patterns       []string
 	included       []*parsedFile
 	matchFinal     bool
-	matchCanonical bool
+	matchCanonical matchCanonicalMode
 }
 
 type parsedFile struct {
@@ -162,13 +171,13 @@ func parseMatchStmt(filePath string, lineNo int, key, val string) (configStmt, b
 	if mErr != nil || len(toks) == 0 {
 		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Match"))
 	}
-	isFinal, isCanonical, vErr := validateMatchTokens(toks)
+	isFinal, canonMode, vErr := validateMatchTokens(toks)
 	if vErr != nil {
 		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, vErr, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 	}
 	return configStmt{
 		kind: stmtMatch, file: filePath, line: lineNo, key: key, rawVal: val,
-		patterns: toks, matchFinal: isFinal, matchCanonical: isCanonical,
+		patterns: toks, matchFinal: isFinal, matchCanonical: canonMode,
 	}, true, nil
 }
 

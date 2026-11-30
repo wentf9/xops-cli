@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 
+	"github.com/wentf9/xops-cli/cmd/xops/internal/muxwire"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -45,8 +46,21 @@ func runProcessWithContext(ctx context.Context, args []string, stdin io.Reader, 
 		}
 		return 1
 	}
-	defaultLocale := sys.DetectLocale(sys.NewSystemEnv())
+	env := newHomeAwareEnv(sys.NewSystemEnv())
+	defaultLocale := sys.DetectLocale(env)
+	if sockPath, ok := muxwire.ParseDetachedHandshakeArg(args); ok {
+		if err := runDetachedHandshakeSubEntry(ctx, sockPath, catalog, defaultLocale); err != nil {
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "xops: %s\n", catalog.For(defaultLocale).RenderError(err))
+			}
+			return 1
+		}
+		return 0
+	}
 	buildInfo := currentBuildInfo()
+	spawnerMgr := newProcessSpawnerManager(env)
+	defer spawnerMgr.Close()
+
 	app, err := cli.NewApp(cli.AppConfig{
 		BuildInfo:     buildInfo,
 		Catalog:       catalog,
@@ -63,7 +77,10 @@ func runProcessWithContext(ctx context.Context, args []string, stdin io.Reader, 
 		RunMCP: func(callCtx context.Context, req cli.MCPStartRequest) error {
 			return runMCPSubEntry(callCtx, req, buildInfo)
 		},
-		RunMuxDaemon:     runMuxDaemonSubEntry,
+		RunMuxDaemon: func(callCtx context.Context, req cli.MuxDaemonStartRequest) error {
+			return runMuxDaemonSubEntry(callCtx, req, catalog, defaultLocale)
+		},
+		SpawnDetachedMux: spawnerMgr.Spawn,
 		ReadAuditLog:     readAuditLogHook,
 		ReadOperatorFile: readOperatorFileHook,
 		ResolveWorkDir:   resolveWorkDir,

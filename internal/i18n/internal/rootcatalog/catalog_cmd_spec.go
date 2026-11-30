@@ -53,6 +53,12 @@ func lookupCmdAndLabels(id string) string {
 		return "MCP bearer token from {source} contains invalid whitespace or control characters"
 	case "cmd.err.mcp_token_verifier_init_failed":
 		return "failed to initialize MCP bearer token verifier"
+	case "cmd.err.detached_mux_spawn_failed":
+		return "failed to spawn detached mux daemon"
+	case "cmd.err.detached_mux_handshake_failed":
+		return "detached mux daemon handshake failed"
+	case "cmd.err.detached_mux_remote_error":
+		return "detached mux daemon startup failed: {msg}"
 	case "cli.field.local_file_path":
 		return "local file path"
 	case "cli.field.control_socket_path":
@@ -155,6 +161,10 @@ func lookupCmdAndLabels(id string) string {
 		return "os_keychain vault {name}"
 	case "cmd.comp.external_helper_vault":
 		return "external_helper vault {name}"
+	case "cmd.comp.canonical_resolver":
+		return "canonical resolver"
+	case "cmd.comp.detached_mux_spawner":
+		return "detached mux spawner"
 	default:
 		return ""
 	}
@@ -187,6 +197,9 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.err.mcp_token_empty",
 		"cmd.err.mcp_token_invalid_syntax",
 		"cmd.err.mcp_token_verifier_init_failed",
+		"cmd.err.detached_mux_spawn_failed",
+		"cmd.err.detached_mux_handshake_failed",
+		"cmd.err.detached_mux_remote_error",
 		"cli.field.local_file_path",
 		"cli.field.control_socket_path",
 		"cli.field.remote_dest_path",
@@ -238,5 +251,7 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.comp.offline_aead_vault",
 		"cmd.comp.os_keychain_vault",
 		"cmd.comp.external_helper_vault",
+		"cmd.comp.canonical_resolver",
+		"cmd.comp.detached_mux_spawner",
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,15 +20,33 @@ import (
 	"go.uber.org/goleak"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/wentf9/xops-cli/cmd/xops/internal/muxwire"
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
+
+func TestMain(m *testing.M) {
+	if sockPath, ok := muxwire.ParseDetachedHandshakeArg(os.Args[1:]); ok {
+		ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
+		defer stop()
+		cat, _ := i18n.LoadCatalog()
+		if err := runDetachedHandshakeSubEntry(ctx, sockPath, cat, domi18n.LocaleEn); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "xops: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 // TestTUITakeover_RealEngineInteractiveSSH 验证 cmd/xops 的 TUI OnTakeover 钩子
 // 针对真实 *engine.Engine 走 Engine.InteractiveSSH（而非空命令 Exec），可正常完成交互式 Shell 会话，
@@ -112,7 +132,7 @@ func TestSSHBackgroundForward_PureForwardWithoutControlPath(t *testing.T) {
 	keyPath := writeTakeoverKeyFile(t, homeDir, "id_bg_fwd", keyPEM)
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stdout := newSignalLineWriter("forward local -> ")
+	stdout := newSignalLineWriter("listening on ")
 	stderr := newSignalLineWriter("")
 	exitCode := -1
 
@@ -134,25 +154,55 @@ func TestSSHBackgroundForward_PureForwardWithoutControlPath(t *testing.T) {
 		}
 		rtErr := verifyPureForwardBannerEcho(stdout.String())
 		cancel()
+		srv.Close()
 		return rtErr
 	})
 	if err != nil || exitCode != 0 {
 		t.Fatalf("ssh -f -N -L 纯转发后台守护失败: err=%v exitCode=%d stdout=%q stderr=%q", err, exitCode, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "mux daemon ready (forwards)") {
+	if !strings.Contains(stdout.String(), "background session started") && !strings.Contains(stdout.String(), "mux daemon ready (forwards)") {
 		t.Fatalf("纯转发模式横幅失配: stdout=%q", stdout.String())
 	}
-	assertZeroRemainingLocks(t, xopsHome)
+	assertZeroRemainingLocksWithPoll(t, xopsHome, 5*time.Second)
+}
+
+func assertZeroRemainingLocksWithPoll(t *testing.T, xopsHome pathalg.LocalDir, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		rootFS := osfs.NewScopedRootFS()
+		runDest, _ := pathalg.ParseLocalRootedDest("run")
+		var remaining []string
+		_ = rootFS.WithRoot(xopsHome, func(root ports.RootHandle) error {
+			entries, _ := root.ReadDir(algebraic.Some(runDest))
+			for _, e := range entries {
+				remaining = append(remaining, e.Name())
+			}
+			return nil
+		})
+		if len(remaining) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("优雅取消停机后检测到残留锁文件: %v", remaining)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func verifyPureForwardBannerEcho(banner string) error {
-	idx := strings.Index(banner, "forward local -> ")
-	if idx < 0 {
+	var bindAddr string
+	if idx := strings.Index(banner, "listening on "); idx >= 0 {
+		rest := banner[idx+len("listening on "):]
+		beforeArrow, _, _ := strings.Cut(rest, " -> ")
+		bindAddr = strings.TrimSpace(beforeArrow)
+	} else if idx := strings.Index(banner, "forward local -> "); idx >= 0 {
+		rest := banner[idx+len("forward local -> "):]
+		bindAddr, _, _ = strings.Cut(rest, "\n")
+		bindAddr = strings.TrimSpace(bindAddr)
+	} else {
 		return fmt.Errorf("missing forward bind address in banner: %q", banner)
 	}
-	rest := banner[idx+len("forward local -> "):]
-	bindAddr, _, _ := strings.Cut(rest, "\n")
-	bindAddr = strings.TrimSpace(bindAddr)
 	var nd net.Dialer
 	conn, err := nd.DialContext(context.Background(), "tcp", bindAddr)
 	if err != nil {

@@ -14,11 +14,20 @@ import (
 type terminalHandle struct {
 	owner    *Terminal
 	resizeCh <-chan ports.TerminalSize
+	ctrl     rawModeController
+	writeMu  sync.Mutex
 	active   atomic.Bool
 }
 
+// 编译期接口契约断言：确认 terminalHandle 实现可挂起原始终端扩展契约（ADR-019 C1）。
+var _ ports.SuspendableTerminalHandle = (*terminalHandle)(nil)
+
 func (t *Terminal) newHandle(resizeCh <-chan ports.TerminalSize) *terminalHandle {
-	h := &terminalHandle{owner: t, resizeCh: resizeCh}
+	return t.newHandleWithController(resizeCh, nil)
+}
+
+func (t *Terminal) newHandleWithController(resizeCh <-chan ports.TerminalSize, ctrl rawModeController) *terminalHandle {
+	h := &terminalHandle{owner: t, resizeCh: resizeCh, ctrl: ctrl}
 	h.active.Store(true)
 	return h
 }
@@ -43,7 +52,13 @@ func (h *terminalHandle) Read(p []byte) (int, error) {
 	return h.owner.streamIn.Read(p)
 }
 
+// Write 通过实例级 writeMu 串行化写入底层终端输出，确保与 Relay 并发输出远端流期间零数据竞争（ADR-019 v2.2 S3-Q4a）。
 func (h *terminalHandle) Write(p []byte) (int, error) {
+	if !h.isActive() {
+		return 0, ports.ErrHandleExpired
+	}
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 	if !h.isActive() {
 		return 0, ports.ErrHandleExpired
 	}
@@ -51,6 +66,18 @@ func (h *terminalHandle) Write(p []byte) (int, error) {
 		return h.owner.outFile.Write(p)
 	}
 	return h.owner.streamOut.Write(p)
+}
+
+// Suspend 在 Unix 真实终端上可重入恢复规范模式、发送 SIGTSTP 挂起、在 SIGCONT 恢复后重入原始模式并刷新尺寸；
+// 句柄失效返回 ports.ErrHandleExpired，流模式与 Windows 平台返回 ports.ErrUnsupported。
+func (h *terminalHandle) Suspend() error {
+	if !h.isActive() {
+		return ports.ErrHandleExpired
+	}
+	if h.ctrl == nil {
+		return ports.ErrUnsupported
+	}
+	return h.ctrl.suspend()
 }
 
 func (h *terminalHandle) Size() (ports.TerminalSize, error) {

@@ -104,4 +104,11 @@ const (
 	KeyMuxDaemonNilDoneChan             domi18n.MessageID = "muxdaemon.err.nil_done_chan"             // 句柄 Done() 返回 nil
 	KeyMuxDaemonStopForwardFailed       domi18n.MessageID = "muxdaemon.err.stop_forward_failed"       // 停机关闭转发句柄失败
 	KeyMuxDaemonStopMasterFailed        domi18n.MessageID = "muxdaemon.err.stop_master_failed"        // 停机关闭 ControlMaster 失败
+	KeyMuxDaemonHandshakeFailed         domi18n.MessageID = "muxdaemon.err.handshake_failed"          // 脱离握手通信失败
+	KeyMuxDaemonHandshakeVersion        domi18n.MessageID = "muxdaemon.err.handshake_version"         // 脱离握手协议版本不支持
+	KeyMuxDaemonHandshakeDecode         domi18n.MessageID = "muxdaemon.err.handshake_decode"          // 脱离握手载荷解码失败
+	KeyMuxDaemonHandshakeEncode         domi18n.MessageID = "muxdaemon.err.handshake_encode"          // 脱离握手载荷编码失败
+	KeyMuxDaemonHandshakePayloadLimit   domi18n.MessageID = "muxdaemon.err.handshake_payload_limit"   // 脱离握手载荷超出字节上限
+	KeyMuxDaemonDetachFailed            domi18n.MessageID = "muxdaemon.err.detach_failed"             // 脱离控制终端失败
+	KeyMuxDaemonNoWork                  domi18n.MessageID = "muxdaemon.err.no_work"                   // 脱离守护缺少主控、转发或远端命令
 )

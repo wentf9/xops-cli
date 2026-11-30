@@ -70,7 +70,6 @@ func assertMigrateSampleErrorsRender(t *testing.T, enLoc, zhLoc *Localizer) {
 		EF(cfgSent, KeyMigrateSchemaDuplicateSSHOption, Str("option", "ControlMaster"), Str("section", "ssh_options")),
 		EF(vaultSent, KeyMigrateVaultMacOSCDHashDenied, Str("store", "system"), Str("item", "prod-pw"), Int("status", -25293)),
 		E(KeyMigrateVaultExpiredSkipped, Str("store", "file"), Str("item", "old-pw"), Str("expired_at", "2025-01-01T00:00:00Z")),
-		E(KeyMigrateTransformCanonicalizeIgnored, Str("option", "canonicalize_hostname"), Str("scope", "ssh_options")),
 		E(KeyMigrateTransformIgnoredAuditLog, BoundStr("path", "~/.xops/audit.jsonl")),
 		E(KeyMigrateTransformAmbiguousRef, BoundStr("entity", "nodes.n1"), Str("kind", "host_alias"), BoundStr("target", "shared")),
 		E(KeyMigrateTransformIDRemapped, Str("kind", "node"), BoundStr("old_id", "prod/web 1"), Str("new_id", "prod_web_1")),

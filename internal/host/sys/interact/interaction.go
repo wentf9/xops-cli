@@ -23,10 +23,13 @@ type StreamSpec struct {
 	Out         io.Writer
 	Interactive bool
 	Localizer   *i18n.Localizer
+	// Askpass 可选配置确定性 SSH_ASKPASS 依赖（仅显式提供非 nil Env 且 !Disabled 时生效，避免测试误触宿主环境）。
+	Askpass AskpassConfig
 }
 
-// Interaction 实现 ports.InteractionPort，支持真实本机 TTY（含 Unix /dev/tty 回退与 Windows Console）
-// 以及确定性自定义流模式；持有并发安全可热替换的本地化渲染器，零值恒不可交互并严格失败关闭。
+// Interaction 实现 ports.InteractionPort 与 ports.SecretPromptCapable，支持真实本机 TTY（含 Unix /dev/tty 回退、
+// Windows Console 与按请求级 AllowAskpass 隔离的 SSH_ASKPASS 外部程序钩子）以及确定性自定义流模式；
+// 持有并发安全可热替换的本地化渲染器，零值恒不可交互并严格失败关闭。
 //
 //xops:opaque
 //xops:failclosed
@@ -42,23 +45,26 @@ type Interaction struct {
 	interactive bool
 	localizer   atomic.Pointer[i18n.Localizer]
 	fallbackLoc *i18n.Localizer
+	askpassCfg  atomic.Pointer[askpassRuntime]
 	valid       bool
 }
 
-// NewTTYInteraction 构造绑定当前进程标准输入/输出（Unix 下允许回退 /dev/tty）的交互适配器。
+// 编译期接口契约断言。
+var (
+	_ ports.InteractionPort     = (*Interaction)(nil)
+	_ ports.SecretPromptCapable = (*Interaction)(nil)
+)
+
+// NewTTYInteraction 构造绑定当前进程标准输入/输出（Unix 下允许回退 /dev/tty，并默认启用进程环境 SSH_ASKPASS）的交互适配器。
 func NewTTYInteraction() *Interaction {
-	inter, _ := probeFileTTYOS(os.Stdin, os.Stdout)
-	if !inter {
-		inter, _ = probeControllingTTYOS()
-	}
 	ui := &Interaction{
 		inFile:      os.Stdin,
 		outFile:     os.Stdout,
 		allowDevTTY: true,
-		interactive: inter,
 		valid:       true,
 	}
 	ui.initLocalizer(nil)
+	ui.askpassCfg.Store(newAskpassRuntime(AskpassConfig{}, true))
 	return ui
 }
 
@@ -67,17 +73,13 @@ func NewFileInteraction(in, out *os.File) (*Interaction, error) {
 	if in == nil || out == nil {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyInteractNilFileHandles)
 	}
-	inter, err := probeFileTTYOS(in, out)
-	if err != nil {
-		return nil, err
-	}
 	ui := &Interaction{
-		inFile:      in,
-		outFile:     out,
-		interactive: inter,
-		valid:       true,
+		inFile:  in,
+		outFile: out,
+		valid:   true,
 	}
 	ui.initLocalizer(nil)
+	ui.askpassCfg.Store(newAskpassRuntime(AskpassConfig{}, true))
 	return ui, nil
 }
 
@@ -98,7 +100,17 @@ func NewStreamInteraction(spec StreamSpec) (*Interaction, error) {
 		valid:       true,
 	}
 	ui.initLocalizer(spec.Localizer)
+	ui.askpassCfg.Store(newAskpassRuntime(spec.Askpass, spec.Askpass.Env != nil && !spec.Askpass.Disabled))
 	return ui, nil
+}
+
+// SetAskpassConfig 并发安全地配置当前交互适配器用于 SSH_ASKPASS 的环境变量与只读文件端口；
+// 接收者为 nil 或零值时安全忽略。
+func (i *Interaction) SetAskpassConfig(cfg AskpassConfig) {
+	if i == nil || !i.valid {
+		return
+	}
+	i.askpassCfg.Store(newAskpassRuntime(cfg, !cfg.Disabled))
 }
 
 // SetLocalizer 并发安全地热切换当前交互适配器使用的本地化渲染器（供 TUI 切换语言后同步 SSH 接管提示）。
@@ -142,18 +154,60 @@ func (i *Interaction) activeLocalizer() *i18n.Localizer {
 	return nil
 }
 
-// CanInteract 报告当前适配器是否具备真实交互式终端能力（零值与非 TTY 管道恒返回 false）。
+// ttyAvailability 表示实时控制终端探测的失败关闭三态快照（零值恒不可用）。
+type ttyAvailability uint8
+
+const (
+	ttyUnavailable ttyAvailability = iota
+	ttyAvailable
+)
+
+// CanInteract 实时探测当前适配器是否具备真实控制终端能力（零值与非 TTY 管道恒返回 false；绝不因 SSH_ASKPASS 放行）。
 func (i *Interaction) CanInteract() bool {
-	return i != nil && i.valid && i.interactive
+	if i == nil || !i.valid {
+		return false
+	}
+	if i.streamMode {
+		return i.interactive
+	}
+	return probeLiveTTYOS(i.inFile, i.outFile, i.allowDevTTY) == ttyAvailable
 }
 
-// Confirm 向用户展示脱敏并本地化的风险提示并要求显式输入 ASCII yes/y 确认，其他输入或空行一律失败关闭返回 VerdictDeny。
+// CanPromptSecret 实现 ports.SecretPromptCapable（ADR-019 B3）：
+// 报告是否可通过真实控制 TTY 或合规 SSH_ASKPASS 采集 SSH 认证机密/主机密钥确认；零值恒返回 false。
+func (i *Interaction) CanPromptSecret() bool {
+	if i == nil || !i.valid {
+		return false
+	}
+	hasTTY := i.CanInteract()
+	dec, _, _ := i.resolveAskpassDecision(hasTTY)
+	switch dec {
+	case askpassUse:
+		return true
+	case askpassUnavailable:
+		return false
+	default:
+		return hasTTY
+	}
+}
+
+// Confirm 向用户展示脱敏并本地化的风险提示并要求显式输入 ASCII yes/y 确认（或仅在 req.AllowAskpass()==true 且命中规则时调用 SSH_ASKPASS），
+// 其他输入、空行或非零退出码一律失败关闭返回 VerdictDeny。
 func (i *Interaction) Confirm(ctx context.Context, req ports.ConfirmRequest) (security.Verdict, error) {
 	if err := i.checkContext(ctx); err != nil {
 		return security.VerdictDeny, err
 	}
 	if !req.IsValid() {
 		return security.VerdictDeny, i18n.EF(ports.ErrInvalidArgument, i18n.KeyInteractInvalidRequest, i18n.Str("kind", "ConfirmRequest"))
+	}
+	if req.AllowAskpass() {
+		dec, prog, rt := i.resolveAskpassDecision(i.CanInteract())
+		switch dec {
+		case askpassUse:
+			return i.confirmWithAskpass(ctx, rt, prog, req)
+		case askpassUnavailable:
+			return security.VerdictDeny, ports.ErrInteractionUnavailable
+		}
 	}
 	prompt := formatConfirmPrompt(i.activeLocalizer(), req)
 	line, err := i.promptLine(ctx, prompt, false)
@@ -228,8 +282,7 @@ func (i *Interaction) PromptSecret(ctx context.Context, req ports.SecretPromptRe
 	if !req.IsValid() {
 		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyInteractInvalidRequest, i18n.Str("kind", "SecretPromptRequest"))
 	}
-	prompt := formatTextPrompt(i.activeLocalizer(), req.TitleMessage(), req.Title(), req.Subject(), req.BodyMessage(), req.Prompt())
-	line, err := i.promptLine(ctx, prompt, true)
+	line, err := i.collectSecretLine(ctx, req)
 	if err != nil {
 		return err
 	}

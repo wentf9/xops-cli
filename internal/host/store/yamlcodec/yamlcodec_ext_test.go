@@ -91,7 +91,7 @@ func TestConfigExampleYAMLDecodesAndRoundTrips(t *testing.T) {
 //   - NodeDTO.privilege 校验（仅 su/doas 允许 prompt_pattern）；
 //   - 顶层 Execution（fish/csh/tcsh）、MCP（含三选一互斥 auth、严禁明文 token）、
 //     VaultStoreDTO 扩展字段（禁 cache_ttl）与 Guardrail.blocked_patterns（Glob 非 RE2）；
-//   - 全部 52 项 OptionLayerDTO（含 27 项新增选项）无损往返与非法值拒绝。
+//   - 全部 57 项 OptionLayerDTO（含 5 项 canonicalize_* 与 27 项扩展选项）无损往返与非法值拒绝。
 func TestM2SchemaExtensionsValidationAndFailClosed(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	assertM2ValidRichDocument(t)
@@ -247,7 +247,7 @@ func assertM2ExecutionAndOptions(t *testing.T, doc yamlcodec.ConfigDocument) {
 	}
 	optLayer2, err := yamlcodec.DecodeOptionLayerDTO(encOpt)
 	if err != nil || !optLayer.Equal(optLayer2) {
-		t.Fatalf("52 项 OptionLayer 编解码往返不等: err=%v", err)
+		t.Fatalf("57 项 OptionLayer 编解码往返不等: err=%v", err)
 	}
 }
 

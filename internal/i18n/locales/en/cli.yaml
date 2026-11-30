@@ -21,6 +21,18 @@ cli.exit.join_diag: "{a}; {b}"
 cli.ssh.master_active: "control master active: {socket}"
 cli.ssh.forward_listening: "forward [{direction}] listening on {bind} -> {target}"
 cli.ssh.forward_failed: "forward [{direction}] {bind} failed: {err}"
+cli.ssh.escape_help: |-
+  {esc}?
+  Supported escape sequences:
+   {esc}.   - terminate connection
+   {esc}^Z  - suspend ssh
+   {esc}#   - list forwarded connections
+   {esc}?   - this message
+   {esc}{esc}   - send the escape character by typing it twice
+  (Note that escapes are only recognized immediately after newline.)
+cli.ssh.local_command_warn: "LocalCommand exited with status {status}"
+cli.ssh.background_started: "background mux daemon started (pid={pid}) socket={socket}"
+cli.ssh.background_forwards: "background session started (pid={pid}, forwards={count})"
 cli.exec.batch_summary: "summary: succeeded={succeeded} failed={failed} unknown={unknown} not_started={not_started} duration={duration}"
 cli.exec.batch_node_header: "== {node} [{status}] ({duration}) =="
 cli.exec.status.ok: "ok"
@@ -165,7 +177,12 @@ cli.err.ssh_control_conflict_bg: "-O control mode cannot be combined with -f bac
 cli.err.ssh_bg_requires_forward: "-f background mode requires -N, -M, or at least one forward (-L/-R/-D/-w)"
 cli.err.ssh_nocmd_requires_forward: "-N mode requires -M or at least one forward (-L/-R/-D/-w)"
 cli.err.ssh_stdio_fwd_unsupported: "-W host:port stdio forwarding is not yet supported; use -J ProxyJump or -O proxy"
+cli.err.ssh_stdio_empty_target: "-W stdio forwarding target template must not be empty"
 cli.err.mux_requires_single_forward: "mux {action} requires exactly one forward specification (-L/-R/-D/-w)"
+cli.err.mux_requires_forwards: "mux {action} requires at least one forward specification (-L/-R/-D/-w)"
+cli.err.mux_detached_handshake_conflict: "--detached-handshake is only valid for 'mux daemon'"
+cli.err.mux_detached_handshake_empty: "--detached-handshake socket path must not be empty"
+cli.err.diag_writer_invalid: "diagnostic writer requires a non-nil output stream"
 cli.err.tunnel_requires_forward: "tunnel requires at least one forward specification (-L/-R/-D/-w)"
 cli.err.exec_missing_target: "exec requires a target host or selector (--all/--nodes/--tags)"
 cli.err.exec_missing_command: "exec requires a remote command"
@@ -216,6 +233,9 @@ cmd.err.mcp_token_file_read_failed: "failed to read MCP bearer token file {path}
 cmd.err.mcp_token_empty: "MCP bearer token from {source} must not be empty"
 cmd.err.mcp_token_invalid_syntax: "MCP bearer token from {source} contains invalid whitespace or control characters"
 cmd.err.mcp_token_verifier_init_failed: "failed to initialize MCP bearer token verifier"
+cmd.err.detached_mux_spawn_failed: "failed to spawn detached mux daemon"
+cmd.err.detached_mux_handshake_failed: "detached mux daemon handshake failed"
+cmd.err.detached_mux_remote_error: "detached mux daemon startup failed: {msg}"
 
 # ---- CLI Field Nested Labels (for KeyCLIInvalidField) ----
 cli.field.local_file_path: "local file path"
@@ -273,3 +293,5 @@ cmd.comp.vault_control_router: "vault control router"
 cmd.comp.offline_aead_vault: "offline_aead vault {name}"
 cmd.comp.os_keychain_vault: "os_keychain vault {name}"
 cmd.comp.external_helper_vault: "external_helper vault {name}"
+cmd.comp.canonical_resolver: "canonical resolver"
+cmd.comp.detached_mux_spawner: "detached mux spawner"

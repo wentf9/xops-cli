@@ -9,14 +9,13 @@ import (
 	"github.com/wentf9/xops-cli/internal/migrate/transform/internal/xformutil"
 )
 
-// transformSSHOptions 将旧版 57 项 OpenSSH 选项映射至 v2 OptionLayerDTO：
-//   - 5 项 canonicalize_* 发射 IncompatCanonicalizeOption（默认 Blocking，AllowLossy || IgnoreCanonicalize 降为 Warning）；
-//   - 其余 52 项（含 4 项 TargetDirective：hostname/port/user/proxy_jump）经 core/domain/option 真实解析器校验并编码，
-//     同时对 proxy_jump 内的跳板主机名联动执行节点 ID/别名重映射。
+// transformSSHOptions 将旧版 57 项 OpenSSH 选项（含 5 项 canonicalize_* 与 4 项 TargetDirective：hostname/port/user/proxy_jump）
+// 经 core/domain/option 真实解析器校验并编码至 v2 OptionLayerDTO，
+// 同时对 proxy_jump 内的跳板主机名联动执行节点 ID/别名重映射。
 func transformSSHOptions(
 	scope string,
 	legacyOpts *legacyschema.LegacySSHOptions,
-	opts ConfigTransformOptions,
+	_ ConfigTransformOptions,
 	remapNodeHost func(string) string,
 	rep *reportBuilder,
 ) (*yamlcodec.OptionLayerDTO, error) {
@@ -28,15 +27,6 @@ func transformSSHOptions(
 
 	for _, key := range legacyOpts.Keys() {
 		entry := legacyOpts.Entries[key]
-		if entry.Canonicalize {
-			sev := consentSeverity(opts.AllowLossy || opts.IgnoreCanonicalize)
-			rep.add(sev, IncompatCanonicalizeOption, scope+"."+entry.CanonicalKey, i18n.NewMessage(
-				i18n.KeyMigrateTransformCanonicalizeIgnored,
-				i18n.BoundStr("option", entry.CanonicalKey),
-				i18n.BoundStr("scope", scope),
-			))
-			continue
-		}
 		if entry.CanonicalKey == legacyschema.OptionProxyCommand {
 			cp := entry
 			proxyCmdEntry = &cp

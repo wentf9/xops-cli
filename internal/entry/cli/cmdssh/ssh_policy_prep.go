@@ -45,8 +45,8 @@ func resolveViaSSHClient(client clikit.SSHClient) targetPolicyResolver {
 }
 
 // prepareSSHLaunchContext 在 StartControlMaster、任何 StartForward 与会话拨号之前完成四层策略折叠与前置校验：
-//  1. 只要 runner 实现 clikit.SSHClient（或注入 resolver），即先调用 ResolveTarget 获取折叠四层策略；
-//  2. 立即调用 engine.PlanSSHPolicyActivation 与会话类型校验，遇 ForkAfterAuthentication=yes 或非法 SessionType 零拨号失败关闭；
+//  1. 显式 CLI 路径默认启用 AllowDNSResolve=true 与 AllowFullAdHocTier4=true（ADR-019 E1/E2）；
+//  2. 立即调用 engine.PlanSSHPolicyActivation 与会话类型校验（放行 SessionTypeSubsystem 与 ForkAfterAuth）；
 //  3. 依据 ClearAllForwardings 过滤 CLI 端口/Unix 转发（保留 -w TUN），并前置校验 -N 空转发与 --json 交互冲突；
 //  4. 经 engine.ForwardBindOptionsFromPolicy 构造覆盖 Tier-1..4 的 ForwardBindOptions（非 SSHClient 桩回退 Tier-1）。
 func prepareSSHLaunchContext(
@@ -63,8 +63,10 @@ func prepareSSHLaunchContext(
 	}
 	if resolveFn != nil {
 		resolved, pol, err := resolveFn(ctx, engine.ResolveTargetRequest{
-			Target:     parsed.TargetSpec,
-			CLIOptions: parsed.CLIOptions,
+			Target:              parsed.TargetSpec,
+			CLIOptions:          parsed.CLIOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
 		})
 		if err != nil {
 			return sshLaunchContext{}, clikit.ExitSSHError, err
@@ -88,7 +90,7 @@ func buildPolicySSHLaunchContext(
 		return sshLaunchContext{}, clikit.ExitSSHError, err
 	}
 	cliForwards := filterCLIForwardsByPolicy(parsed.Forwards, pol.ClearAllForwardings())
-	if code, vErr := validateSSHLaunchPreconditions(parsed, sshPlan, cliForwards, jsonOut); vErr != nil {
+	if code, vErr := validateSSHLaunchPreconditions(parsed, pol, sshPlan, cliForwards, jsonOut); vErr != nil {
 		return sshLaunchContext{}, code, vErr
 	}
 	bindOpts, err := engine.ForwardBindOptionsFromPolicy(pol)
@@ -111,7 +113,7 @@ func buildFallbackSSHLaunchContext(parsed SSHCommandArgs, jsonOut bool) (sshLaun
 	if parsed.NoCommand && len(cliForwards) == 0 && parsed.MasterCount == 0 {
 		return sshLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHNoCmdRequiresForward)
 	}
-	if !parsed.NoCommand && jsonOut && len(parsed.CommandArgs) == 0 {
+	if !parsed.NoCommand && jsonOut && len(parsed.CommandArgs) == 0 && !parsed.Subsystem {
 		return sshLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh"))
 	}
 	bindOpts, err := buildCLIForwardBindOptions(parsed.CLIOptions)
@@ -119,7 +121,12 @@ func buildFallbackSSHLaunchContext(parsed SSHCommandArgs, jsonOut bool) (sshLaun
 		return sshLaunchContext{}, clikit.ExitSSHError, err
 	}
 	rc := engine.RemoteCall{
-		TargetInput: engine.TargetInput{TargetSpec: parsed.TargetSpec, CLIOptions: parsed.CLIOptions},
+		TargetInput: engine.TargetInput{
+			TargetSpec:          parsed.TargetSpec,
+			CLIOptions:          parsed.CLIOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		},
 	}
 	return sshLaunchContext{
 		rc:          rc,
@@ -130,11 +137,15 @@ func buildFallbackSSHLaunchContext(parsed SSHCommandArgs, jsonOut bool) (sshLaun
 
 func validateSSHLaunchPreconditions(
 	parsed SSHCommandArgs,
+	pol option.EffectivePolicy,
 	sshPlan engine.SSHPolicyPlan,
 	cliForwards []engine.ForwardSpec,
 	jsonOut bool,
 ) (int, error) {
 	hasKeepAlive := len(cliForwards) > 0 || parsed.MasterCount > 0 || len(sshPlan.Forwards()) > 0
+	if sshPlan.ForkAfterAuth() {
+		return validateForkAfterAuthPreconditions(parsed, pol, sshPlan, hasKeepAlive)
+	}
 	if parsed.NoCommand {
 		if !hasKeepAlive {
 			return clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHNoCmdRequiresForward)
@@ -145,23 +156,36 @@ func validateSSHLaunchPreconditions(
 	if err := validateLaunchSessionType(sshPlan.SessionType(), hasExplicitCmd, hasKeepAlive); err != nil {
 		return clikit.ExitSSHError, err
 	}
-	if jsonOut && !hasExplicitCmd && sshPlan.RemoteCommand().IsNone() && sshPlan.SessionType() != option.SessionTypeNone {
+	if jsonOut && !hasExplicitCmd && sshPlan.RemoteCommand().IsNone() &&
+		sshPlan.SessionType() != option.SessionTypeNone && sshPlan.SessionType() != option.SessionTypeSubsystem {
 		return clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh"))
+	}
+	return clikit.ExitOK, nil
+}
+
+func validateForkAfterAuthPreconditions(
+	parsed SSHCommandArgs,
+	pol option.EffectivePolicy,
+	sshPlan engine.SSHPolicyPlan,
+	hasKeepAlive bool,
+) (int, error) {
+	hasMaster := pol.Control().IsEnabled() && pol.Control().EffectiveMaster() != option.ControlMasterNo
+	hasCmd := len(parsed.CommandArgs) > 0 || sshPlan.RemoteCommand().IsSome() || parsed.Subsystem
+	if !parsed.NoCommand && !hasKeepAlive && !hasCmd && !hasMaster {
+		return clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHBgRequiresForward)
 	}
 	return clikit.ExitOK, nil
 }
 
 func validateLaunchSessionType(st option.SessionTypeMode, hasExplicitCmd, hasKeepAlive bool) error {
 	switch st {
-	case option.SessionTypeUnset, option.SessionTypeDefault:
+	case option.SessionTypeUnset, option.SessionTypeDefault, option.SessionTypeSubsystem:
 		return nil
 	case option.SessionTypeNone:
 		if !hasExplicitCmd && hasKeepAlive {
 			return nil
 		}
 		return domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "start_session"), domi18n.Str("state", "session_type_none"))
-	case option.SessionTypeSubsystem:
-		return domi18n.WrapS(engine.ErrInvalidRequest, engine.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "session_type_subsystem"))
 	default:
 		return domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SessionType"))
 	}
@@ -179,39 +203,38 @@ func prepareTunnelLaunchContext(
 		resolveFn = resolveViaSSHClient(client)
 	}
 	resolved, pol, err := resolveFn(ctx, engine.ResolveTargetRequest{
-		Target:     parsed.target,
-		CLIOptions: parsed.cliOpts,
+		Target:              parsed.target,
+		CLIOptions:          parsed.cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
 	})
 	if err != nil {
 		return tunnelLaunchContext{}, clikit.ExitSSHError, err
 	}
+	clearAll := parsed.cliOpts.ClearAllForwardings().OrElse(false)
+	var bindOpts algebraic.Option[engine.ForwardBindOptions]
 	if pol.IsValid() {
-		forwards := filterCLIForwardsByPolicy(parsed.forwards, pol.ClearAllForwardings())
-		if len(forwards) == 0 {
-			return tunnelLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLITunnelRequiresForward)
-		}
-		bindOpts, bErr := engine.ForwardBindOptionsFromPolicy(pol)
+		clearAll = pol.ClearAllForwardings()
+		bo, bErr := engine.ForwardBindOptionsFromPolicy(pol)
 		if bErr != nil {
 			return tunnelLaunchContext{}, clikit.ExitSSHError, bErr
 		}
-		return tunnelLaunchContext{
-			rc:       buildPreResolvedRemoteCall(resolved, parsed.target, parsed.cliOpts),
-			forwards: forwards,
-			bindOpts: algebraic.Some(bindOpts),
-		}, clikit.ExitOK, nil
+		bindOpts = algebraic.Some(bo)
+	} else {
+		var bErr error
+		if bindOpts, bErr = buildCLIForwardBindOptions(parsed.cliOpts); bErr != nil {
+			return tunnelLaunchContext{}, clikit.ExitSSHError, bErr
+		}
 	}
-	forwards := filterCLIForwardsByPolicy(parsed.forwards, parsed.cliOpts.ClearAllForwardings().OrElse(false))
+	forwards := filterCLIForwardsByPolicy(parsed.forwards, clearAll)
 	if len(forwards) == 0 {
 		return tunnelLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLITunnelRequiresForward)
 	}
-	bindOpts, err := buildCLIForwardBindOptions(parsed.cliOpts)
-	if err != nil {
-		return tunnelLaunchContext{}, clikit.ExitSSHError, err
-	}
-	rc := engine.RemoteCall{
-		TargetInput: engine.TargetInput{TargetSpec: parsed.target, CLIOptions: parsed.cliOpts},
-	}
-	return tunnelLaunchContext{rc: rc, forwards: forwards, bindOpts: bindOpts}, clikit.ExitOK, nil
+	return tunnelLaunchContext{
+		rc:       buildPreResolvedRemoteCall(resolved, parsed.target, parsed.cliOpts),
+		forwards: forwards,
+		bindOpts: bindOpts,
+	}, clikit.ExitOK, nil
 }
 
 // filterCLIForwardsByPolicy 依 OpenSSH ClearAllForwardings 语义过滤命令行显式转发列表：
@@ -239,5 +262,31 @@ func buildPreResolvedRemoteCall(resolved engine.ResolvedTarget, targetSpec strin
 	if resolved.IsValid() {
 		return engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}}
 	}
-	return engine.RemoteCall{TargetInput: engine.TargetInput{TargetSpec: targetSpec, CLIOptions: cliOpts}}
+	return engine.RemoteCall{TargetInput: engine.TargetInput{
+		TargetSpec:          targetSpec,
+		CLIOptions:          cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+	}}
+}
+
+func firstTUNDeviceName(groups ...[]engine.ForwardInfo) string {
+	for _, infos := range groups {
+		for _, info := range infos {
+			if info.IsValid() && info.Spec().Direction() == engine.ForwardTUN && info.BoundAddr() != "" {
+				return info.BoundAddr()
+			}
+		}
+	}
+	return "NONE"
+}
+
+func optionalOrRequiredSSHClient(runner clikit.SessionRunner, required bool) (clikit.SSHClient, error) {
+	if required {
+		return requireSSHClient(runner)
+	}
+	if client, ok := runner.(clikit.SSHClient); ok {
+		return client, nil
+	}
+	return nil, nil
 }

@@ -22,13 +22,15 @@ import (
 	"go.uber.org/goleak"
 )
 
-// 编译期接口契约断言（ADR-002 / ADR-011）。
+// 编译期接口契约断言（ADR-002 / ADR-011 / ADR-019）。
 var (
-	_ ports.Clock        = (*sys.SystemClock)(nil)
-	_ ports.Entropy      = (*sys.CryptoEntropy)(nil)
-	_ ports.EnvPort      = (*sys.SystemEnv)(nil)
-	_ ports.ProcessPort  = (*sys.SystemProcess)(nil)
-	_ ports.TerminalPort = (*sys.Terminal)(nil)
+	_ ports.Clock                 = (*sys.SystemClock)(nil)
+	_ ports.Entropy               = (*sys.CryptoEntropy)(nil)
+	_ ports.EnvPort               = (*sys.SystemEnv)(nil)
+	_ ports.ProcessPort           = (*sys.SystemProcess)(nil)
+	_ ports.TerminalPort          = (*sys.Terminal)(nil)
+	_ ports.NativeTTYFDProvider   = (*sys.Terminal)(nil)
+	_ ports.CanonicalResolverPort = (*sys.SystemCanonicalResolver)(nil)
 )
 
 const (
@@ -50,31 +52,47 @@ func TestHelperProcess(t *testing.T) {
 		_, _ = io.WriteString(os.Stderr, "helper-nonzero")
 		os.Exit(7)
 	case "stdio":
-		buf := make([]byte, 4096)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if n > 0 {
-				_, _ = os.Stdout.Write(buf[:n])
-			}
-			if err != nil {
-				os.Exit(0)
-			}
-		}
+		runHelperStdioEcho()
 	case "flood":
 		_, _ = os.Stdout.Write(bytes.Repeat([]byte("A"), 2048))
 		os.Exit(0)
 	case "grandchild-hold":
 		runHelperGrandchildHold()
 	case "hold-stdout":
-		_, _ = io.WriteString(os.Stdout, "GRANDCHILD-READY\n")
-		if p := os.Getenv(helperReadyKey); p != "" {
-			_ = os.WriteFile(p, []byte("ready"), 0o600)
-		}
-		// 持续持有继承的 stdout/stderr 句柄并无限阻塞，直至被父进程组/Job Object 取消杀死。
+		runHelperHoldStdout()
+	case "detached-noninteractive":
+		runHelperDetachedChild(false)
+	case "detached-interactive":
+		runHelperDetachedChild(true)
+	case "detached-crash":
+		os.Exit(9)
+	case "detached-hang":
 		select {}
 	default:
 		os.Exit(2)
 	}
+}
+
+func runHelperStdioEcho() {
+	buf := make([]byte, 4096)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			_, _ = os.Stdout.Write(buf[:n])
+		}
+		if err != nil {
+			os.Exit(0)
+		}
+	}
+}
+
+func runHelperHoldStdout() {
+	_, _ = io.WriteString(os.Stdout, "GRANDCHILD-READY\n")
+	if p := os.Getenv(helperReadyKey); p != "" {
+		_ = os.WriteFile(p, []byte("ready"), 0o600)
+	}
+	// 持续持有继承的 stdout/stderr 句柄并无限阻塞，直至被父进程组/Job Object 取消杀死。
+	select {}
 }
 
 func runHelperGrandchildHold() {
@@ -336,9 +354,10 @@ func TestTCKTerminalInteractiveAndNonInteractive(t *testing.T) {
 				}
 				return term
 			},
-			ExpectInteractive:  true,
-			ExpectedRelayInput: "local-input-ok",
-			ExpectResizeCount:  1,
+			ExpectInteractive:     true,
+			ExpectedRelayInput:    "local-input-ok",
+			ExpectResizeCount:     1,
+			VerifyConcurrentWrite: true,
 		})
 	})
 
@@ -385,5 +404,44 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	}
 	if v, err := zeroTerm.CanSuspendProcessGroup(); v != security.VerdictDeny || !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("零值 CanSuspendProcessGroup = (%v, %v), 期望 (VerdictDeny, ErrInvalidArgument)", v, err)
+	}
+	if err := zeroTerm.WithNativeTTYFiles(context.Background(), func(_, _, _ *ports.NativeTTYFile) error { return nil }); !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("零值 Terminal.WithNativeTTYFiles = %v, 期望 ErrUnsupported", err)
+	}
+	if _, err := zeroProc.LookPath("sh"); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 SystemProcess.LookPath = %v, 期望 ErrInvalidArgument", err)
+	}
+	assertOpenSSHCompatZeroValuesFailClosed(t)
+}
+
+func assertOpenSSHCompatZeroValuesFailClosed(t *testing.T) {
+	t.Helper()
+	var zeroCanon sys.SystemCanonicalResolver
+	if _, err := zeroCanon.LookupHost(context.Background(), "example.com"); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 SystemCanonicalResolver.LookupHost = %v, 期望 ErrInvalidArgument", err)
+	}
+	if _, err := zeroCanon.LookupCNAME(context.Background(), "example.com"); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 SystemCanonicalResolver.LookupCNAME = %v, 期望 ErrInvalidArgument", err)
+	}
+	var zeroSpawner sys.DetachedMuxSpawner
+	if _, err := zeroSpawner.Spawn(context.Background(), sys.DetachedSpawnRequest{Payload: []byte(`{}`)}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 DetachedMuxSpawner.Spawn = %v, 期望 ErrInvalidArgument", err)
+	}
+	var zeroConn sys.DetachedHandshakeConn
+	if _, err := zeroConn.ReadPayload(context.Background()); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 DetachedHandshakeConn.ReadPayload = %v, 期望 ErrInvalidArgument", err)
+	}
+	if err := zeroConn.WriteReceipt(context.Background(), []byte(`{}`)); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 DetachedHandshakeConn.WriteReceipt = %v, 期望 ErrInvalidArgument", err)
+	}
+	if zeroConn.PeerCred().IsValid() {
+		t.Fatal("零值 DetachedHandshakeConn.PeerCred 必须无效")
+	}
+	var zeroDetach sys.DetachController
+	if err := zeroDetach.PrepareInteractiveDetach(); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 DetachController.PrepareInteractiveDetach = %v, 期望 ErrInvalidArgument", err)
+	}
+	if err := zeroDetach.CompleteDetach(); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 DetachController.CompleteDetach = %v, 期望 ErrInvalidArgument", err)
 	}
 }

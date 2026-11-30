@@ -20,7 +20,7 @@ import (
 // runDryLoadSelfCheck 执行阶段 3（同源引擎级 Dry-Load 自检）：
 //  1. 经 ScopedRootFS 从磁盘回读刚写出的 config.yaml；
 //  2. 调用 internal/host/store.DecodeConfigDocumentYAML 校验全图拓扑、DAG 无环、Host/Node 别名冲突、
-//     52 项 OptionLayer、Guardrail Glob 与顶层执行/MCP 段；
+//     57 项 OptionLayer、Guardrail Glob 与顶层执行/MCP 段；
 //  3. 复核 MCP TransferRoot/ArtifactRoot 与目标 vault.key / mcp.auth.token_file 沙箱互斥边界；
 //  4. 联合校验 Inventory 5 位置与 MCP token_ref 全部 secret.Ref 的 ValidateSecretStores；
 //  5. 逐条核验目标 v2 Vault 凭据可读性（key_file 离线库冷启动重读 vault.key 验签解密；macOS 同槽位校验已核验集合；

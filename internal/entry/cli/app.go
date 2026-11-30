@@ -49,6 +49,8 @@ type AppConfig struct {
 	RunMCP MCPRunner
 	// RunMuxDaemon 为可选注入的 ControlMaster 后台守护启动回调（供 `xops ssh -f` / `xops mux daemon` 调用）。
 	RunMuxDaemon MuxDaemonRunner
+	// SpawnDetachedMux 为可选注入的跨进程后台 muxdaemon 派生回调（ADR-019 D1；供 `xops ssh -f` 与 ControlPersist 自动拉起调用）。
+	SpawnDetachedMux DetachedMuxSpawner
 	// ReadAuditLog 为可选注入的本地审计日志只读查询钩子（供 `xops audit list/tail/inspect` 调用）。
 	ReadAuditLog AuditLogReader
 	// ReadOperatorFile 为可选注入的操作员本地文件受控只读钩子（供 playbook/config import/sftp write 调用）。
@@ -115,6 +117,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 			RunSFTPShell:     cfg.RunSFTPShell,
 			RunMCP:           cfg.RunMCP,
 			RunMuxDaemon:     cfg.RunMuxDaemon,
+			SpawnDetachedMux: cfg.SpawnDetachedMux,
 			ReadAuditLog:     cfg.ReadAuditLog,
 			ReadOperatorFile: cfg.ReadOperatorFile,
 			ResolveWorkDir:   cfg.ResolveWorkDir,

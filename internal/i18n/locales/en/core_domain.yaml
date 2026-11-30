@@ -115,6 +115,7 @@ option.nil_receiver: "option: codec target or encoder must not be nil"
 option.quoted_syntax: "invalid quoted syntax in {option}"
 option.duration_invalid: "invalid OpenSSH duration {value}"
 option.template_invalid: "invalid OpenSSH token template in {option}"
+option.shell_meta_forbidden: "unquoted shell metacharacter {token} is forbidden in {option}; wrap explicitly with sh -c '...'"
 
 # ---- Path Algebra (core/domain/pathalg) ----
 pathalg.invalid_component: "pathalg: invalid local path component"

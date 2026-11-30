@@ -7,14 +7,16 @@ func isValueTakingShortFlag(cmd string, ch byte) bool {
 	switch cmd {
 	case "ssh":
 		return isSSHShortValue(ch)
-	case "exec", "hosts", "host", "inventory", "playbook", "play":
+	case "exec":
+		return isCommonSSHShortValue(ch) || ch == 'S'
+	case "hosts", "host", "inventory", "playbook", "play":
 		return isCommonSSHShortValue(ch)
 	case "tunnel", "forward":
 		return isCommonSSHShortValue(ch) || ch == 'L' || ch == 'R' || ch == 'D' || ch == 'w'
 	case "mux":
 		return isCommonSSHShortValue(ch) || ch == 'S' || ch == 'L' || ch == 'R' || ch == 'D' || ch == 'w'
 	case "scp":
-		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'F'
+		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'F' || ch == 'c'
 	case "sftp":
 		return ch == 'P' || isCommonSSHShortValue(ch)
 	case "config", "tui", "mcp", "creds", "cred", "vault", "audit":
@@ -26,7 +28,7 @@ func isValueTakingShortFlag(cmd string, ch byte) bool {
 
 func isCommonSSHShortValue(ch byte) bool {
 	switch ch {
-	case 'p', 'l', 'i', 'J', 'o', 'F':
+	case 'p', 'l', 'i', 'J', 'o', 'F', 'c':
 		return true
 	default:
 		return false
@@ -38,7 +40,7 @@ func isSSHShortValue(ch byte) bool {
 		return true
 	}
 	switch ch {
-	case 'L', 'R', 'D', 'O', 'S', 'W', 'w':
+	case 'L', 'R', 'D', 'O', 'S', 'W', 'w', 'e':
 		return true
 	default:
 		return false
@@ -53,7 +55,7 @@ func isValueTakingLongFlag(cmd, name string) bool {
 	case "ssh", "tunnel", "forward":
 		return name == "tun-mode"
 	case "mux":
-		return name == "socket" || name == "tun-mode"
+		return name == "socket" || name == "tun-mode" || name == "detached-handshake"
 	case "exec":
 		return isExecValueLongFlag(name)
 	case "scp":

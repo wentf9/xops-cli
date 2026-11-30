@@ -48,24 +48,36 @@ cli.help.ssh: |
     -l <user>              远端登录用户名
     -i <identity_file>     公钥认证所用的私钥文件路径（可重复指定）
     -J <proxy_jump>        跳板机链路（如 jump1,jump2）
+    -c <cipher_spec>       加密算法列表覆盖（Ciphers）
+    -4                     强制仅使用 IPv4（AddressFamily=inet）
+    -6                     强制仅使用 IPv6（AddressFamily=inet6）
+    -A                     启用 SSH Agent 转发（ForwardAgent=yes）
+    -a                     禁用 SSH Agent 转发（ForwardAgent=no）
+    -g                     允许远端主机连接本地转发端口（GatewayPorts=yes）
+    -n                     重定向标准输入为空（StdinNull=yes）
+    -e <char|none>         设置交互式 PTY 会话转义字符（默认 '~'）
+    -s                     以 SSH 子系统方式启动远端命令（SessionType=subsystem）
+    -G                     展开并打印生效的 57 项 SSH 配置且零拨号退出
     -L <[bind:]port:host:port | unix:...>  本地端口或 StreamLocal 转发（可重复指定）
-    -R <[bind:]port:host:port | unix:...>  远端端口或 StreamLocal 转发（可重复指定）
-    -D <[bind:]port>       动态 SOCKS5 转发（可重复指定）
+    -R <[bind:]port[:host:port] | unix:...>  远端端口、反向动态 SOCKS5 或 StreamLocal 转发（可重复指定）
+    -D <[bind:]port | /unix.sock>  TCP 或 Unix 套接字动态 SOCKS5 转发（可重复指定）
     -w <local[:remote]>    TUN/TAP 虚拟网卡隧道转发（可重复指定）
-    -W <host:port>         标准输入/输出转发目标
+    -W <host:port>         标准输入/输出转发目标（支持 %h:%p 模板）
     -o <Key=Value>         OpenSSH 选项覆盖（可重复指定）
     -M                     将连接置于 ControlMaster 主控模式（-MM 为确认模式）
     -S <ctl_path>          ControlMaster 控制套接字路径（传 "none" 禁用）
-    -O <ctl_cmd>           控制活跃主控（check|forward|cancel|exit|stop|proxy）
+    -O <ctl_cmd>           控制活跃主控（check|forward|cancel|exit|stop|proxy|conninfo|channels）
     -N                     不执行远端命令（常与 -L/-R/-D/-w/-M 配合使用）
-    -f                     转入后台并移交 muxdaemon 托管运行
+    -f                     认证后转入后台脱离运行（支持转发、-N、-M 或远端命令）
     -t                     强制分配伪终端（-tt 在本地无 TTY 时仍强制分配）
     -T                     禁用伪终端分配
+    -v                     在 stderr 输出详细诊断日志（-vv / -vvv；覆盖先前的 -q）
+    -q                     静默模式（抑制诊断输出；覆盖先前的 -v）
     -F, --ssh-config <file>  指定替代的用户级 OpenSSH 配置文件（传 "none" 禁用）
     --tun-mode <mode>      TUN 转发封装模式：point_to_point（默认）| ethernet
     --policy <profile>     安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>         界面语言：zh | en
-    --json                 以规范 JSON/v2 输出（仅适用于非交互命令与多路复用控制）
+    --json                 以规范 JSON/v2 输出（仅适用于非交互命令、-G 与多路复用控制）
     -h, --help             显示此帮助信息
 
 cli.help.exec: |
@@ -74,7 +86,8 @@ cli.help.exec: |
     xops exec [选项] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <命令 [参数...]>
 
   选项：
-    -p/-l/-i/-J/-o/-F/-t/-T   标准 OpenSSH 连接与伪终端选项
+    -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  标准 OpenSSH 连接、主控套接字与伪终端选项
+    -v / -q                   在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --all                     选中全部受管资产节点（批量模式）
     --nodes <id,...>          按节点 ID 选择受管节点（可重复指定，批量模式）
     --tags <tag,...>          按标签选择受管节点（可重复指定，批量模式）
@@ -116,8 +129,9 @@ cli.help.tunnel: |
     forward
 
   选项：
-    -p/-l/-i/-J/-o/-F        标准 OpenSSH 连接选项
-    -L / -R / -D / -w        OpenSSH 转发规格（可重复指定）
+    -p/-l/-i/-J/-c/-4/-6/-o/-F  标准 OpenSSH 连接选项
+    -L / -R / -D / -w        OpenSSH 转发规格（可重复指定；支持 -D /unix.sock 与反向动态 -R）
+    -v / -q                  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --tun-mode <mode>        TUN 模式：point_to_point | ethernet
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>           界面语言：zh | en
@@ -128,19 +142,23 @@ cli.help.mux: |
   用法：
     xops mux start        [ssh选项] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <目标>
     xops mux check|status [ssh选项] [-S <socket>] <目标>
-    xops mux forward      [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>) <目标>
-    xops mux cancel       [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>) <目标>
+    xops mux info|conninfo [ssh选项] [-S <socket>] <目标>
+    xops mux channels     [ssh选项] [-S <socket>] <目标>
+    xops mux forward      [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>)... <目标>
+    xops mux cancel       [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>)... <目标>
     xops mux exit         [ssh选项] [-S <socket>] <目标>
     xops mux stop         [ssh选项] [-S <socket>] <目标>
     xops mux proxy        [ssh选项] [-S <socket>] <目标>
-    xops mux daemon       [ssh选项] [-S <socket>] [-L/-R/-D/-w ...] <目标>
+    xops mux daemon       [ssh选项] [-S <socket>] [--detached-handshake <sock>] [-L/-R/-D/-w ...] [<目标>]
 
   选项：
-    -p/-l/-i/-J/-o/-F        标准 OpenSSH 连接选项
+    -p/-l/-i/-J/-c/-4/-6/-o/-F  标准 OpenSSH 连接选项
     -L / -R / -D / -w        OpenSSH 转发规格（可重复指定）
+    -v / -q                  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --tun-mode <mode>        TUN 转发封装模式：point_to_point（默认）| ethernet
     -S, --socket <path>      覆盖 ControlMaster 控制套接字路径
     -f, --daemon             移交至后台 muxdaemon 守护进程运行
+    --detached-handshake <sock>  后台 muxdaemon 脱离启动内部 AF_UNIX 握手套接字路径
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>           界面语言：zh | en
     --json                   以规范 JSON/v2 输出
@@ -158,6 +176,9 @@ cli.help.scp: |
     -l <user>                  远端登录用户名
     -i <identity_file>         认证所用私钥文件路径（可重复指定）
     -J <proxy_jump>            跳板机链路
+    -c <cipher_spec>           加密算法列表覆盖（Ciphers）
+    -4 / -6                    强制仅使用 IPv4 或 IPv6
+    -v / -q                    在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     -o <Key=Value>             OpenSSH 选项覆盖（可重复指定）
     -F, --ssh-config <file>    指定替代的用户级 OpenSSH 配置文件
     --resume                   校验摘要后断点续传未完成传输
@@ -194,7 +215,8 @@ cli.help.sftp: |
     xops sftp recover  [ssh选项] [--local-root <目录>] [--prune] [<目标> <传输ID>]
 
   选项：
-    -P/-p/-l/-i/-J/-o/-F       标准 OpenSSH 连接选项
+    -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  标准 OpenSSH 连接选项
+    -v / -q                    在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --symlink-policy <policy>  sftp write --file 软链策略：reject | contained_relative | follow_operator_source
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>             界面语言：zh | en
@@ -205,7 +227,7 @@ cli.help.hosts: |
   用法：
     xops hosts list              [--kind nodes|hosts|identities|all] [--tag <标签>]
     xops hosts get               [--kind node|host|identity] <id>
-    xops hosts resolve           [ssh选项] <目标>
+    xops hosts resolve           [ssh选项] [--resolve-dns] <目标>
     xops hosts validate-dag
     xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
     xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]

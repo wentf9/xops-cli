@@ -17,6 +17,7 @@ import (
 
 type execArgs struct {
 	common          clikit.CommonFlags
+	diag            clikit.DiagnosticFlags
 	cliOpts         option.OptionLayer
 	requestTTY      engine.RequestTTYMode
 	ttyCount        int
@@ -111,29 +112,50 @@ func parseExecFlag(cur *clikit.FlagCursor, out *execArgs) error {
 func parseExecShortCluster(cur *clikit.FlagCursor, cluster string, out *execArgs) error {
 	for i := 0; i < len(cluster); i++ {
 		ch := cluster[i]
-		if ok, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
-			return err
+		if out.diag.ApplyShortFlag(ch) {
+			continue
 		}
-		switch ch {
-		case 'h':
-			out.common.ShowHelp = true
-			return nil
-		case 't':
-			out.ttyCount++
-			if out.ttyCount >= 2 {
-				out.requestTTY = engine.RequestTTYForce
-			} else {
-				out.requestTTY = engine.RequestTTYYes
+		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
+			if err != nil || consumedRest {
+				return err
 			}
-		case 'T':
-			out.ttyCount = 0
-			out.requestTTY = engine.RequestTTYNo
-		default:
-			r, _ := utf8.DecodeRuneInString(cluster[i:])
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+			continue
+		}
+		done, err := applyExecDedicatedShortFlag(cur, ch, cluster[i+1:], out)
+		if err != nil || done {
+			return err
 		}
 	}
 	return nil
+}
+
+func applyExecDedicatedShortFlag(cur *clikit.FlagCursor, ch byte, rest string, out *execArgs) (done bool, err error) {
+	switch ch {
+	case 'h':
+		out.common.ShowHelp = true
+		return true, nil
+	case 'S':
+		val, err := cur.ConsumeShortArg('S', rest)
+		if err != nil {
+			return true, err
+		}
+		return true, clikit.ApplyOptionKV(&out.cliOpts, "ControlPath", val, "-S")
+	case 't':
+		out.ttyCount++
+		if out.ttyCount >= 2 {
+			out.requestTTY = engine.RequestTTYForce
+		} else {
+			out.requestTTY = engine.RequestTTYYes
+		}
+		return false, nil
+	case 'T':
+		out.ttyCount = 0
+		out.requestTTY = engine.RequestTTYNo
+		return false, nil
+	default:
+		r, _ := utf8.DecodeRuneInString(string(ch))
+		return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+	}
 }
 
 func parseExecLongFlag(cur *clikit.FlagCursor, out *execArgs) error {

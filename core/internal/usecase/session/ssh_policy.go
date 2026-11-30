@@ -205,12 +205,12 @@ func (s *Service) activateForwardsLoop(
 	started := make([]ForwardInfo, 0, len(specs))
 	var failed []ForwardActivationFailure
 	for _, spec := range specs {
-		info, fErr := s.StartForward(ctx, StartForwardRequest{
+		info, enteredLease, fErr := s.startForwardTracked(ctx, StartForwardRequest{
 			Plan: req.Plan, Spec: spec, BindOptions: algebraic.Some(bindOpts),
 			NodeID: req.NodeID, Risk: req.Risk, Approval: req.Approval,
 		})
 		if fErr != nil {
-			if exitOnFailure || ctx.Err() != nil || sessplan.IsHardForwardActivationError(fErr) {
+			if exitOnFailure || ctx.Err() != nil || !enteredLease || sessplan.IsHardForwardActivationError(fErr) {
 				s.rollbackStartedForwards(ctx, started)
 				return SSHForwardsActivationResult{}, fErr
 			}
@@ -235,22 +235,24 @@ func (s *Service) rollbackStartedForwards(ctx context.Context, started []Forward
 // ExplicitSSHSessionRequest 描述显式 CLI ssh 路径下结合 EffectivePolicy 执行远端会话、子系统（-s）或持久化 remote_command 的输入。
 // 必须显式设置 ExplicitCLI=true（零值严格失败关闭），确保 ProbeShell/MCP/SFTP 等非 CLI 路径绝不隐式触发 remote_command。
 type ExplicitSSHSessionRequest struct {
-	ExplicitCLI          bool
-	Plan                 plan.SealedConnectionPlan
-	Policy               option.EffectivePolicy
-	ExplicitCommand      algebraic.Option[execution.CommandPlan]
-	Subsystem            string // 可选：SessionType=subsystem 时的显式子系统名称（为空时回退提取命令参数或 RemoteCommand）
-	NodeExecution        algebraic.Option[execution.LaunchProfile]
-	ExecutionOverride    algebraic.Option[execution.LaunchProfile]
-	NodeID, Term         string
-	Stdin                io.Reader
-	Stdout, Stderr       io.Writer
-	RequestTTY           RequestTTYMode
-	EscapeHelpText       string // 可选：CLI 边界经 internal/i18n 预渲染的本地化 ~? 帮助文本
-	ExplicitForwardAgent bool   // 可选：调用方是否在 CLI 显式请求开启 ForwardAgent（区分配置继承与显式请求）
-	Risk                 algebraic.Option[security.RiskLevel]
-	Approval             algebraic.Option[gate.ApprovalSubmission]
-	OperationStream      *events.OperationStream
+	ExplicitCLI                 bool
+	Plan                        plan.SealedConnectionPlan
+	Policy                      option.EffectivePolicy
+	ExplicitCommand             algebraic.Option[execution.CommandPlan]
+	Subsystem                   string // 可选：SessionType=subsystem 时的显式子系统名称（为空时回退提取命令参数或 RemoteCommand）
+	NodeExecution               algebraic.Option[execution.LaunchProfile]
+	ExecutionOverride           algebraic.Option[execution.LaunchProfile]
+	NodeID, Term                string
+	Stdin                       io.Reader
+	Stdout, Stderr              io.Writer
+	RequestTTY                  RequestTTYMode
+	EscapeHelpText              string       // 可选：CLI 边界经 internal/i18n 预渲染的本地化 ~? 帮助文本
+	ExplicitForwardAgent        bool         // 可选：调用方是否在 CLI 显式请求开启 ForwardAgent（区分配置继承与显式请求）
+	ExecutePostAuthLocalCommand bool         // 可选：在 SSH 认证与建连成功后、打开会话通道/OnStarted 前受控执行 LocalCommand
+	OnStarted                   func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于脱离时序编排）
+	Risk                        algebraic.Option[security.RiskLevel]
+	Approval                    algebraic.Option[gate.ApprovalSubmission]
+	OperationStream             *events.OperationStream
 }
 
 // RunExplicitSSHSession 在显式 CLI ssh 边界结合 EffectivePolicy 执行单命令、子系统（-s）、持久化 remote_command 或交互式 Shell：
@@ -312,7 +314,10 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 		escapeChar: algebraic.Some(data.EscapeChar), escapeHelpText: req.EscapeHelpText,
 		forwardAgent: algebraic.Some(req.Policy.ForwardAgentSpec()), identityAgent: req.Policy.IdentityAgent(),
 		explicitForwardAgent: req.ExplicitForwardAgent, explicitCLI: true,
-		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream,
+		policy:                      req.Policy,
+		executePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
+		onStarted:                   req.OnStarted,
+		risk:                        req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	}, nil
 }
 

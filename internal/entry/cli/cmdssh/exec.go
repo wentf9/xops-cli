@@ -31,11 +31,11 @@ func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) int {
+	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		if parsed.isBatch() {
-			return runBatchExec(ctx, rt, runner, parsed, cmdPlan, execOverride, jsonOut)
+			return runBatchExec(ctx, scopedRT, runner, parsed, cmdPlan, execOverride, jsonOut)
 		}
-		return runSingleExec(ctx, rt, runner, parsed, cmdPlan, execOverride, jsonOut)
+		return runSingleExec(ctx, scopedRT, runner, parsed, cmdPlan, execOverride, jsonOut)
 	})
 }
 
@@ -88,14 +88,16 @@ func runSingleExec(
 		return runPrivilegedExec(ctx, rt, client, parsed, cmdPlan, execOverride, stdout, stderr, &outBuf, &errBuf, jsonOut)
 	}
 	outcome, runErr := client.Exec(ctx, engine.ExecRequest{
-		TargetSpec:        parsed.targets[0],
-		CLIOptions:        parsed.cliOpts,
-		CommandPlan:       algebraic.Some(cmdPlan),
-		ExecutionOverride: execOverride,
-		Stdin:             rt.Stdin,
-		Stdout:            stdout,
-		Stderr:            stderr,
-		RequestTTY:        parsed.requestTTY,
+		TargetSpec:          parsed.targets[0],
+		CLIOptions:          parsed.cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+		CommandPlan:         algebraic.Some(cmdPlan),
+		ExecutionOverride:   execOverride,
+		Stdin:               rt.Stdin,
+		Stdout:              stdout,
+		Stderr:              stderr,
+		RequestTTY:          parsed.requestTTY,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }
@@ -121,7 +123,12 @@ func runPrivilegedExec(
 	}
 	req := engine.PrivilegeExecRequest{
 		RemoteCall: engine.RemoteCall{
-			TargetInput: engine.TargetInput{TargetSpec: parsed.targets[0], CLIOptions: parsed.cliOpts},
+			TargetInput: engine.TargetInput{
+				TargetSpec:          parsed.targets[0],
+				CLIOptions:          parsed.cliOpts,
+				AllowDNSResolve:     true,
+				AllowFullAdHocTier4: true,
+			},
 		},
 		ExecutionOverride: execOverride,
 		PasswordRef:       parsed.privPasswordRef,

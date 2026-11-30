@@ -122,9 +122,16 @@ func parseSCPShortCluster(cur *clikit.FlagCursor, cluster string, out *scpArgs) 
 				return err
 			}
 			return clikit.ApplyOptionKV(&out.cliOpts, "Port", val, "-P")
-		case 'l', 'i', 'J', 'o', 'F':
-			_, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile)
-			return err
+		case 'v', 'q':
+			out.diag.ApplyShortFlag(ch)
+		case 'l', 'i', 'J', 'o', 'F', 'c', '4', '6':
+			_, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile)
+			if err != nil {
+				return err
+			}
+			if consumedRest {
+				return nil
+			}
 		default:
 			r, _ := utf8.DecodeRuneInString(cluster[i:])
 			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))

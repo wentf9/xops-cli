@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -242,14 +243,11 @@ func (s *Service) runAuthorizedLocalCommand(authCtx context.Context, req LocalCo
 	if maxOut.IsNone() {
 		maxOut = algebraic.Some(sessplan.DefaultLocalCommandMaxOutput)
 	}
-	var envMap map[string]string
-	if s.cfg.Env != nil {
-		envMap = s.cfg.Env.Environ()
-	}
+	// 与 ProxyCommand/RuleCommand 保持一致留空 Env，令 SystemProcess.Run 原生继承宿主环境，
+	// 避免 LESS_TERMCAP_* / IFS 等合法交互壳变量触发 ProcessSpec 控制字符或数量上限拒收。
 	procSpec, err := ports.NewProcessSpec(ports.ProcessSpecInput{
 		Command:        lcPlan.FrozenExecPath,
 		Args:           argv[1:],
-		Env:            envMap,
 		Timeout:        req.Timeout,
 		MaxOutputBytes: maxOut,
 	})
@@ -257,4 +255,68 @@ func (s *Service) runAuthorizedLocalCommand(authCtx context.Context, req LocalCo
 		return sessplan.ZeroVal[ports.ProcessResult](), domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
 	return s.cfg.Process.Run(authCtx, procSpec, nil)
+}
+
+type postAuthLocalCmd struct {
+	nodeID  string
+	plan    sessplan.LocalCommandPlan
+	gateReq gate.GateRequest[security.CapExecute]
+	active  bool
+}
+
+// preparePostAuthLocalCommand 在外层会话门控之前完成 LocalCommand 模板校验、可执行路径冻结与门控请求构造，
+// 确保非法配置在 StartPhaseValidate 零审计/零审批快速失败，并隔离内层流与单次审批令牌避免冲突。
+func (s *Service) preparePostAuthLocalCommand(ctx context.Context, spec sessionRunSpec) (postAuthLocalCmd, error) {
+	if !spec.executePostAuthLocalCommand || !spec.policy.IsValid() || !spec.policy.PermitLocalCommand() || spec.policy.LocalCommand().IsNone() {
+		return postAuthLocalCmd{}, nil
+	}
+	lcReq := LocalCommandRequest{
+		Plan: spec.plan, Policy: spec.policy, NodeID: spec.nodeID, ExplicitCLI: true, Risk: spec.risk,
+	}
+	targetHopLC, nodeIDLC, lcPlan, err := s.prepareLocalCommandCall(ctx, lcReq)
+	if err != nil {
+		return postAuthLocalCmd{}, err
+	}
+	lcGateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
+		Plan: spec.plan, TargetHop: targetHopLC, NodeID: nodeIDLC, Action: "local_command",
+		Summary:      "local_command " + lcPlan.FrozenExecPath,
+		Risk:         security.RiskDangerous.Join(spec.risk.OrElse(security.RiskSafe)),
+		CmdDigest:    algebraic.Some(lcPlan.BindingDigest),
+		CommandTexts: lcPlan.PreCheckTexts,
+		Params:       map[string]string{"user": targetHopLC.Username().String(), "local_command_exec": lcPlan.FrozenExecPath},
+		Approval:     algebraic.None[gate.ApprovalSubmission](),
+	})
+	if err != nil {
+		return postAuthLocalCmd{}, err
+	}
+	return postAuthLocalCmd{nodeID: nodeIDLC, plan: lcPlan, gateReq: lcGateReq, active: true}, nil
+}
+
+func (s *Service) runLeasedSessionWithPostAuthLocalCommand(
+	ctx context.Context,
+	spec sessionRunSpec,
+	targetHop plan.HopSpec,
+	nodeID string,
+	forwardAgent algebraic.Option[inventory.AgentSpec],
+	emitter *sessplan.OperationEmitter,
+	lc postAuthLocalCmd,
+) (execution.ExecutionOutcome, error) {
+	var outcome execution.ExecutionOutcome
+	_, lcEntered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), lc.nodeID, "local_command", lc.gateReq, nil, false,
+		func(lcAuthCtx context.Context, _ security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
+			onConnected := func() error {
+				_, rErr := s.runAuthorizedLocalCommand(lcAuthCtx, LocalCommandRequest{
+					ExplicitCLI:  true,
+					TunnelDevice: "NONE",
+				}, lc.plan)
+				return rErr
+			}
+			var runErr error
+			outcome, runErr = s.runLeasedSession(ctx, spec, targetHop, nodeID, forwardAgent, emitter, onConnected)
+			return outcome, runErr
+		})
+	if !lcEntered {
+		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "local_command_authorization_failed", gateErr), gateErr
+	}
+	return outcome, gateErr
 }

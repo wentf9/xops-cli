@@ -79,6 +79,19 @@ type SSHPolicyClient interface {
 	RunExplicitSSHSession(ctx context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
 }
 
+// SSHCompatClient 聚合 ADR-019 新增的 -W 标准输入输出转发、-s 子系统执行与受控零 Shell LocalCommand 能力（*engine.Engine 原生实现）。
+type SSHCompatClient interface {
+	RunStdioForward(ctx context.Context, req engine.StdioForwardRequest) (execution.ExecutionOutcome, error)
+	RunSubsystem(ctx context.Context, req engine.SubsystemRequest) (execution.ExecutionOutcome, error)
+	ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (engine.ProcessResult, error)
+}
+
+// MuxInspectClient 聚合 ControlMaster 只读元数据与活跃通道快照查询能力（-O conninfo|channels 与 xops mux info|channels，*engine.Engine 原生实现）。
+type MuxInspectClient interface {
+	QueryMuxConnInfo(ctx context.Context, req engine.MuxControlRequest) (engine.MuxConnInfo, error)
+	QueryMuxChannels(ctx context.Context, req engine.MuxControlRequest) (engine.ActiveChannelSnapshot, error)
+}
+
 // AutomationClient 聚合批量命令执行与声明式 Playbook 编排能力。
 type AutomationClient interface {
 	SessionRunner
@@ -166,6 +179,8 @@ var (
 	_ SessionRunner    = (*engine.Engine)(nil)
 	_ SSHClient        = (*engine.Engine)(nil)
 	_ SSHPolicyClient  = (*engine.Engine)(nil)
+	_ SSHCompatClient  = (*engine.Engine)(nil)
+	_ MuxInspectClient = (*engine.Engine)(nil)
 	_ AutomationClient = (*engine.Engine)(nil)
 	_ TransferClient   = (*engine.Engine)(nil)
 	_ InventoryClient  = (*engine.Engine)(nil)

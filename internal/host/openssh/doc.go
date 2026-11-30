@@ -1,16 +1,18 @@
-// Package openssh 实现 XOps v2 本机只读 OpenSSH 配置适配器（ports.OpenSSHConfigSource，ADR-004）。
+// Package openssh 实现 XOps v2 本机只读 OpenSSH 配置适配器
+// （ports.OpenSSHConfigSource / ports.CanonicalOpenSSHConfigSource，ADR-004 / ADR-019 E1）。
 //
 // 核心工程与安全不变量：
 //   - 所有 ~/.ssh/config 与递归 Include 文件读取严格通过 ports.OperatorReadFS 完成，
 //     glob 目录枚举仅通过可选 ports.ScopedRootFS 执行，全包零裸 os.Open / os.ReadDir 与零 nolint 抑制指令；
 //   - 递归 Include 强制执行祖先路径环路检测、最大嵌套深度上限、最大文件数上限与单文件字节上限；
 //   - 单份配置（含递归 Include）中全部命中的 Host / Match 块指令严格按遭遇序自上而下经
-//     option.OptionLayer.ApplyParsedOption 折叠进同一个 t4 OptionLayer（完整覆盖 52 项已注册
-//     OpenSSH 选项，含传输/主机信任/认证/转发隧道/会话终端 27 项扩展指令；刻意跳过 canonicalize_* 5 项），
+//     option.OptionLayer.ApplyParsedOption 折叠进同一个 t4 OptionLayer（完整覆盖全部 57 项已注册
+//     OpenSSH 选项，含 5 项 Canonicalize* 规范化选项、四态 ForwardAgentSpec 及 27 项扩展指令），
 //     绝不按块构造再 FoldOptionLayers，确保 SendEnv / -PATTERN、IdentityFile none 封口、
 //     LocalForward/RemoteForward/DynamicForward 去重追加、SetEnv 首现胜出及 ClearAllForwardings
 //     四层求值语义与 ssh -G 完全一致；
-//   - Match exec 与未知 Match 条件严格失败关闭（永不执行外部命令、永不静默放行）。
+//   - Match canonical / Match !canonical 严格随 Tier4ResolveOptions.CanonicalPass（OpenSSH post_canon）求值，
+//     Match exec 与未知 Match 条件严格失败关闭（永不执行外部命令、永不静默放行）。
 package openssh
 
 import (
@@ -69,7 +71,8 @@ type SourceSpec struct {
 	MaxIncludedFiles int
 }
 
-// ConfigSource 实现 ports.OpenSSHConfigSource，提供 ~/.ssh/config 只读虚拟节点列举与 Tier-4 选项折叠。
+// ConfigSource 实现 ports.OpenSSHConfigSource 与 ports.CanonicalOpenSSHConfigSource，
+// 提供 ~/.ssh/config 只读虚拟节点列举及两轮（CanonicalPass=false/true）Tier-4 选项折叠。
 // 其零值恒无效并失败关闭；所有配置均在每次调用时实时只读解析，不持有可变全局缓存。
 //
 //xops:opaque
@@ -87,6 +90,9 @@ type ConfigSource struct {
 	maxIncludedFiles int
 	valid            bool
 }
+
+// 编译期接口契约断言（ADR-004 / ADR-019 E1）。
+var _ ports.CanonicalOpenSSHConfigSource = (*ConfigSource)(nil)
 
 // NewConfigSource 严格校验所有入参边界后构造只读 OpenSSH ConfigSource。
 func NewConfigSource(spec SourceSpec) (*ConfigSource, error) {
@@ -192,8 +198,20 @@ func (s *ConfigSource) ListVirtualHosts(ctx context.Context) ([]ports.OpenSSHVir
 }
 
 // ResolveTier4 针对显式原始主机 target 与可选规范端点 endpoint，
-// 将配置树中所有命中的指令自上而下经 ApplyParsedOption 折叠进单一 t4 OptionLayer 并返回。
+// 以首轮选项（CanonicalPass=false）将配置树中所有命中的指令自上而下折叠进单一 t4 OptionLayer 并返回。
 func (s *ConfigSource) ResolveTier4(ctx context.Context, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
+	return s.ResolveTier4WithOptions(ctx, target, endpoint, ports.Tier4ResolveOptions{})
+}
+
+// ResolveTier4WithOptions 实现 ports.CanonicalOpenSSHConfigSource，按显式解析轮次 opts
+// （CanonicalPass=false 为规范化前首轮，CanonicalPass=true 启用 OpenSSH post_canon=1 语义）
+// 将配置树中所有命中的指令自上而下经 ApplyParsedOption 折叠进单一 t4 OptionLayer 并返回。
+func (s *ConfigSource) ResolveTier4WithOptions(
+	ctx context.Context,
+	target option.OriginalHostSpec,
+	endpoint algebraic.Option[netaddr.Endpoint],
+	opts ports.Tier4ResolveOptions,
+) (option.OptionLayer, error) {
 	if err := s.checkReady(ctx); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
@@ -207,7 +225,7 @@ func (s *ConfigSource) ResolveTier4(ctx context.Context, target option.OriginalH
 	if err != nil || !exists {
 		return option.UnsetOptionLayer(), err
 	}
-	return s.evaluateDocument(doc, target, endpoint)
+	return s.evaluateDocument(doc, target, endpoint, opts.CanonicalPass)
 }
 
 func (s *ConfigSource) checkReady(ctx context.Context) error {
@@ -224,7 +242,7 @@ func (s *ConfigSource) checkReady(ctx context.Context) error {
 }
 
 func (s *ConfigSource) buildVirtualHost(doc *parsedFile, cand aliasCandidate) (ports.OpenSSHVirtualHost, error) {
-	layer, err := s.evaluateDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint]())
+	layer, err := s.evaluateDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), false)
 	if err != nil {
 		return zeroVal[ports.OpenSSHVirtualHost](), err
 	}

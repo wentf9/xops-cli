@@ -32,6 +32,7 @@ import (
 type recordingProcessPort struct {
 	mu       sync.Mutex
 	lookPath func(string) (string, error)
+	onRun    func(ports.ProcessSpec) error
 	ran      []ports.ProcessSpec
 }
 
@@ -48,7 +49,14 @@ func (p *recordingProcessPort) LookPath(file string) (string, error) {
 func (p *recordingProcessPort) Run(_ context.Context, spec ports.ProcessSpec, _ io.Reader) (ports.ProcessResult, error) {
 	p.mu.Lock()
 	p.ran = append(p.ran, spec)
+	onRun := p.onRun
 	p.mu.Unlock()
+	if onRun != nil {
+		if err := onRun(spec); err != nil {
+			var zero ports.ProcessResult
+			return zero, err
+		}
+	}
 	return ports.NewProcessResult(ports.ProcessResultSpec{
 		ExitStatus: execution.NewExitCode(0),
 		Stdout:     []byte("ok"),
@@ -233,6 +241,7 @@ func (c *compatCheckMuxConn) Close() error {
 type s3MuxSocketStub struct {
 	mu            sync.Mutex
 	dialConn      ports.TransportConn
+	onDialMux     func()
 	controlCalls  []ports.MuxControlRequest
 	failControlAt int
 	inspectOK     bool
@@ -256,6 +265,9 @@ func (m *s3MuxSocketStub) Control(_ context.Context, req ports.MuxControlRequest
 	return ports.NewMuxControlResponse(true, 4242, "ok")
 }
 func (m *s3MuxSocketStub) DialMux(context.Context, pathalg.LocalSourcePath, plan.HopDigest, netaddr.Endpoint) (ports.TransportConn, error) {
+	if m.onDialMux != nil {
+		m.onDialMux()
+	}
 	return m.dialConn, nil
 }
 func (m *s3MuxSocketStub) OpenProxy(context.Context, pathalg.LocalSourcePath) (net.Conn, error) {

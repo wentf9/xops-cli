@@ -56,7 +56,6 @@ migrate.transform.failed: "legacy configuration transformation failed"
 migrate.transform.blocking_issues: "migration blocked by {count} unresolved incompatibility issue(s)"
 migrate.transform.guardrail_disabled: "guardrail.disabled=true is removed in v2 and will be tightened to enabled"
 migrate.transform.guardrail_fallback: "guardrail.no_elicit_fallback={value} is removed in v2 and will be tightened to fail-closed challenge/deny"
-migrate.transform.canonicalize_ignored: "OpenSSH option {option} in {scope} is not supported in v2 and will be omitted"
 migrate.transform.legacy_store_rehome: "legacy store {store} (type {kind}) is not natively supported in v2; rehome secrets or convert to external_helper v2"
 migrate.transform.missing_fingerprint: "identity {identity} has passphrase_ref without key_fingerprint and local derivation failed; provide fingerprint or strip passphrase_ref"
 migrate.transform.id_remapped: "{kind} identifier {old_id} is not valid in v2 ASCII charset and will be remapped to {new_id}"
@@ -154,7 +153,7 @@ migrate.cli.help.plan: |
   Flags:
     --source <path>                   Path to legacy xops_config.yaml (defaults to XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml)
     --target-dir <dir>                Target v2 state directory (defaults to XOPS_HOME or ~/.xops)
-    --allow-lossy                     Allow security tightening, ignored canonicalize_* options, and ASCII ID remapping
+    --allow-lossy                     Allow security tightening and ASCII ID remapping
     --rehome-legacy-stores <store>    Rehome secrets from legacy pass/helper stores into target v2 store
     --keep-helpers-as-v2              Convert legacy helper v1 stores to v2 external_helper declarations
     --include-expired                 Include expired legacy offline vault items in the plan
@@ -171,7 +170,7 @@ migrate.cli.help.apply: |
     --target-dir <dir>                Target v2 state directory (defaults to XOPS_HOME or ~/.xops)
     --overwrite                       Allow overwriting existing v2 config.yaml or vault state in target directory
     --copy-known-hosts                Copy legacy known_hosts read-only into target directory if absent
-    --allow-lossy                     Allow security tightening, ignored canonicalize_* options, and ASCII ID remapping
+    --allow-lossy                     Allow security tightening and ASCII ID remapping
     --rehome-legacy-stores <store>    Rehome secrets from legacy pass/helper stores into target v2 store
     --keep-helpers-as-v2              Convert legacy helper v1 stores to v2 external_helper declarations
     --include-expired                 Migrate expired legacy offline vault items instead of skipping them

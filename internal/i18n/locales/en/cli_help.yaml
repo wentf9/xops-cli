@@ -48,24 +48,36 @@ cli.help.ssh: |
     -l <user>              Login name on the remote machine
     -i <identity_file>     Private key file for public key authentication (repeatable)
     -J <proxy_jump>        Jump host destination chain (e.g. jump1,jump2)
+    -c <cipher_spec>       Cipher specification override (Ciphers)
+    -4                     Force IPv4 addresses only (AddressFamily=inet)
+    -6                     Force IPv6 addresses only (AddressFamily=inet6)
+    -A                     Enable SSH agent forwarding (ForwardAgent=yes)
+    -a                     Disable SSH agent forwarding (ForwardAgent=no)
+    -g                     Allow remote hosts to connect to local forwarded ports (GatewayPorts=yes)
+    -n                     Redirect stdin from null (StdinNull=yes)
+    -e <char|none>         Set escape character for interactive PTY sessions (default '~')
+    -s                     Invoke remote command as an SSH subsystem (SessionType=subsystem)
+    -G                     Print effective expanded SSH configuration (57 keys) and exit without dialing
     -L <[bind:]port:host:port | unix:...>  Local port or StreamLocal forwarding (repeatable)
-    -R <[bind:]port:host:port | unix:...>  Remote port or StreamLocal forwarding (repeatable)
-    -D <[bind:]port>       Dynamic SOCKS5 forwarding (repeatable)
+    -R <[bind:]port[:host:port] | unix:...>  Remote port, reverse dynamic SOCKS5, or StreamLocal forwarding (repeatable)
+    -D <[bind:]port | /unix.sock>  Dynamic SOCKS5 forwarding over TCP or Unix socket (repeatable)
     -w <local[:remote]>    TUN/TAP device forwarding (repeatable)
-    -W <host:port>         Standard input/output forwarding target
+    -W <host:port>         Standard input/output forwarding target (supports %h:%p)
     -o <Key=Value>         OpenSSH option override (repeatable)
     -M                     Place connection in ControlMaster mode (-MM for ask)
     -S <ctl_path>          Location of ControlMaster control socket ("none" to disable)
-    -O <ctl_cmd>           Control active ControlMaster (check|forward|cancel|exit|stop|proxy)
+    -O <ctl_cmd>           Control active ControlMaster (check|forward|cancel|exit|stop|proxy|conninfo|channels)
     -N                     Do not execute a remote command (useful with -L/-R/-D/-w/-M)
-    -f                     Background / hand off to muxdaemon before execution
+    -f                     Background / detach after authentication (supports forwards, -N, -M, or remote command)
     -t                     Force pseudo-terminal allocation (-tt forces even without local TTY)
     -T                     Disable pseudo-terminal allocation
+    -v                     Increase diagnostic verbosity on stderr (-vv / -vvv; overrides earlier -q)
+    -q                     Quiet mode (suppresses diagnostic output; overrides earlier -v)
     -F, --ssh-config <file>  Alternative per-user OpenSSH configuration file ("none" to disable)
     --tun-mode <mode>      TUN forwarding mode: point_to_point (default) | ethernet
     --policy <profile>     Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>         Display language: zh | en
-    --json                 Emit canonical JSON/v2 output (non-interactive commands & mux control)
+    --json                 Emit canonical JSON/v2 output (non-interactive commands, -G & mux control)
     -h, --help             Show this help message
 
 cli.help.exec: |
@@ -74,7 +86,8 @@ cli.help.exec: |
     xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
 
   Flags:
-    -p/-l/-i/-J/-o/-F/-t/-T   Standard OpenSSH connection and TTY flags
+    -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  Standard OpenSSH connection, mux socket, and TTY flags
+    -v / -q                   Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --all                     Target all managed inventory nodes (batch mode)
     --nodes <id,...>          Select managed nodes by ID (repeatable, batch mode)
     --tags <tag,...>          Select managed nodes by tag (repeatable, batch mode)
@@ -116,8 +129,9 @@ cli.help.tunnel: |
     forward
 
   Flags:
-    -p/-l/-i/-J/-o/-F        Standard OpenSSH connection options
-    -L / -R / -D / -w        OpenSSH forwarding specifications (repeatable)
+    -p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
+    -L / -R / -D / -w        OpenSSH forwarding specifications (repeatable; supports -D /unix.sock and reverse dynamic -R)
+    -v / -q                  Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --tun-mode <mode>        TUN mode: point_to_point | ethernet
     --policy <profile>       Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>           Display language: zh | en
@@ -128,19 +142,23 @@ cli.help.mux: |
   Usage:
     xops mux start        [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
     xops mux check|status [ssh-flags] [-S <socket>] <target>
-    xops mux forward      [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>) <target>
-    xops mux cancel       [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>) <target>
+    xops mux info|conninfo [ssh-flags] [-S <socket>] <target>
+    xops mux channels     [ssh-flags] [-S <socket>] <target>
+    xops mux forward      [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>)... <target>
+    xops mux cancel       [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>)... <target>
     xops mux exit         [ssh-flags] [-S <socket>] <target>
     xops mux stop         [ssh-flags] [-S <socket>] <target>
     xops mux proxy        [ssh-flags] [-S <socket>] <target>
-    xops mux daemon       [ssh-flags] [-S <socket>] [-L/-R/-D/-w ...] <target>
+    xops mux daemon       [ssh-flags] [-S <socket>] [--detached-handshake <sock>] [-L/-R/-D/-w ...] [<target>]
 
   Flags:
-    -p/-l/-i/-J/-o/-F        Standard OpenSSH connection options
+    -p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
     -L / -R / -D / -w        OpenSSH forwarding specifications (repeatable)
+    -v / -q                  Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --tun-mode <mode>        TUN forwarding mode: point_to_point (default) | ethernet
     -S, --socket <path>      ControlMaster socket path override
     -f, --daemon             Hand off to background muxdaemon runner
+    --detached-handshake <sock>  Internal AF_UNIX handshake socket for detached muxdaemon startup
     --policy <profile>       Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>           Display language: zh | en
     --json                   Emit canonical JSON/v2 output
@@ -158,6 +176,9 @@ cli.help.scp: |
     -l <user>                  Login name on the remote machine
     -i <identity_file>         Private key file for authentication (repeatable)
     -J <proxy_jump>            Jump host destination chain
+    -c <cipher_spec>           Cipher specification override (Ciphers)
+    -4 / -6                    Force IPv4 or IPv6 addresses only
+    -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     -o <Key=Value>             OpenSSH option override (repeatable)
     -F, --ssh-config <file>    Alternative per-user OpenSSH configuration file
     --resume                   Resume interrupted transfer with digest verification
@@ -194,7 +215,8 @@ cli.help.sftp: |
     xops sftp recover  [ssh-flags] [--local-root <dir>] [--prune] [<target> <transfer_id>]
 
   Flags:
-    -P/-p/-l/-i/-J/-o/-F       Standard OpenSSH connection options
+    -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
+    -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --symlink-policy <policy>  Symlink policy for 'sftp write --file': reject | contained_relative | follow_operator_source
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
@@ -205,7 +227,7 @@ cli.help.hosts: |
   Usage:
     xops hosts list              [--kind nodes|hosts|identities|all] [--tag <tag>]
     xops hosts get               [--kind node|host|identity] <id>
-    xops hosts resolve           [ssh-flags] <target>
+    xops hosts resolve           [ssh-flags] [--resolve-dns] <target>
     xops hosts validate-dag
     xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
     xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]

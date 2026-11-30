@@ -67,29 +67,31 @@ type (
 	// ExplicitSSHSessionRequest 描述显式 CLI ssh 边界下结合 EffectivePolicy 执行命令、子系统（-s）、持久化 remote_command 或交互式 Shell 的请求。
 	// 必须显式设置 ExplicitCLI=true（零值严格失败关闭），确保非 CLI 路径绝不隐式触发持久化 remote_command。
 	ExplicitSSHSessionRequest struct {
-		ExplicitCLI               bool
-		Target                    ResolvedTarget
-		TargetSpec, Command, Term string
-		Subsystem                 string
-		CLIOptions                option.OptionLayer
-		AllowDNSResolve           bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4       bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
-		ExplicitOrigin            algebraic.Option[option.OriginKind]
-		ExplicitAuth              inventory.AuthMethod
-		Policy                    algebraic.Option[option.EffectivePolicy]
-		ExplicitCommand           algebraic.Option[execution.CommandPlan]
-		CommandArgs               []string
-		CommandTimeout            algebraic.Option[algebraic.Duration]
-		NodeExecution             algebraic.Option[execution.LaunchProfile]
-		ExecutionOverride         algebraic.Option[execution.LaunchProfile]
-		Stdin                     io.Reader
-		Stdout, Stderr            io.Writer
-		RequestTTY                RequestTTYMode
-		EscapeHelpText            string
-		ExplicitForwardAgent      bool
-		Risk                      algebraic.Option[security.RiskLevel]
-		Approval                  algebraic.Option[ApprovalSubmission]
-		OperationStream           *events.OperationStream
+		ExplicitCLI                 bool
+		Target                      ResolvedTarget
+		TargetSpec, Command, Term   string
+		Subsystem                   string
+		CLIOptions                  option.OptionLayer
+		AllowDNSResolve             bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
+		AllowFullAdHocTier4         bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
+		ExplicitOrigin              algebraic.Option[option.OriginKind]
+		ExplicitAuth                inventory.AuthMethod
+		Policy                      algebraic.Option[option.EffectivePolicy]
+		ExplicitCommand             algebraic.Option[execution.CommandPlan]
+		CommandArgs                 []string
+		CommandTimeout              algebraic.Option[algebraic.Duration]
+		NodeExecution               algebraic.Option[execution.LaunchProfile]
+		ExecutionOverride           algebraic.Option[execution.LaunchProfile]
+		Stdin                       io.Reader
+		Stdout, Stderr              io.Writer
+		RequestTTY                  RequestTTYMode
+		EscapeHelpText              string
+		ExplicitForwardAgent        bool
+		ExecutePostAuthLocalCommand bool         // 可选：在 SSH 认证与建连成功后、打开会话通道/OnStarted 前受控执行 LocalCommand
+		OnStarted                   func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于跨进程后台脱离等时序编排）
+		Risk                        algebraic.Option[security.RiskLevel]
+		Approval                    algebraic.Option[ApprovalSubmission]
+		OperationStream             *events.OperationStream
 	}
 	RunSSHRequest = ExecRequest
 )
@@ -177,7 +179,9 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 		NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride, NodeID: resolved.NodeID(), Term: req.Term,
 		Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode,
 		EscapeHelpText: req.EscapeHelpText, ExplicitForwardAgent: req.ExplicitForwardAgent,
-		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		ExecutePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
+		OnStarted:                   req.OnStarted,
+		Risk:                        req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
 }
 

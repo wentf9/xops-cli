@@ -52,7 +52,7 @@ func isUnconditionalHostStmt(stmt configStmt) bool {
 }
 
 func isUnconditionalMatchAllStmt(stmt configStmt) bool {
-	return !stmt.matchCanonical && !stmt.matchFinal &&
+	return stmt.matchCanonical == matchCanonicalNone && !stmt.matchFinal &&
 		len(stmt.patterns) == 1 && strings.EqualFold(stmt.patterns[0], "all")
 }
 
@@ -70,35 +70,43 @@ func appendHostAliases(stmt configStmt, seen map[string]bool, out *[]aliasCandid
 	}
 }
 
-type evalContext struct {
-	target    option.OriginalHostSpec
-	endpoint  algebraic.Option[netaddr.Endpoint]
-	localUser string
-	layer     option.OptionLayer
+type evalPass struct {
+	canonicalPass bool // 当前轮次是否激活 OpenSSH post_canon=1（Match canonical 为真）
+	allowNotCanon bool // 当前轮次是否允许 Match !canonical 为真（仅 canonicalPass == false 时为 true）
+	passFinal     bool // 当前轮次是否激活 Match final
+	useCanonHost  bool // 当前轮次 Host 与 Match host 是否按规范化/有效主机名匹配
 }
 
-// evaluateDocument 按遭遇序自上而下将所有命中的 Host / Match / Include 指令折叠进同一个 t4 OptionLayer（Plan §4 #8）：
-//   - Pass 1 跳过 Match final 块，以原始别名匹配 Host 并折叠全部常规命中指令；
-//   - 若配置树包含 Match final 块，Pass 2 按真实 OpenSSH readconf.c 二轮语义重新自上而下遍历整棵配置树：
-//     Host 改按当前有效主机名（HostName 改写结果）匹配，Match final 激活并允许其内部 Include / Host / Match 生效，
-//     标量项依 FirstWins 自动保底不覆写 Pass 1 胜出值，SendEnv/PathList 按遭遇序精确对齐 ssh -G；
-//   - Match canonical 因不执行主机名规范化而恒失败关闭（false）。
-func (s *ConfigSource) evaluateDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
+type evalContext struct {
+	target        option.OriginalHostSpec
+	endpoint      algebraic.Option[netaddr.Endpoint]
+	localUser     string
+	pass2HostName algebraic.Option[option.HostNameSpec]
+	layer         option.OptionLayer
+}
+
+// evaluateDocument 按遭遇序自上而下将所有命中的 Host / Match / Include 指令折叠进同一个 t4 OptionLayer（Plan §4 #8 / ADR-019 E1）：
+//   - 首轮 Pass 1（canonicalPass == false，SSHCONF_POSTCANON=0）：Match canonical 恒为 false，Match !canonical 恒为 true；
+//   - 二轮 Pass 2（doc.hasFinal || canonicalPass）：激活 OpenSSH post_canon=1（canonicalPass=true，allowNotCanon=false），
+//     Match canonical 与 Match final 均可按条件匹配，Match !canonical 恒为 false；
+//     改按当前有效主机名（若有 endpoint 优先，否则使用首轮求解的 HostName）匹配 Host 与 Match host，
+//     标量项依 FirstWins 自动保底不覆写首轮胜出值。
+func (s *ConfigSource) evaluateDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint], canonicalPass bool) (option.OptionLayer, error) {
 	localUser := ""
 	if id, ok := s.localIdentity.Get(); ok {
 		localUser = id.LocalUser()
 	}
-	return evaluateParsedDocument(doc, target, endpoint, localUser)
+	return evaluateParsedDocument(doc, target, endpoint, localUser, canonicalPass, false)
 }
 
-func (ec *evalContext) evalFile(doc *parsedFile, parentActive, passFinal bool) error {
+func (ec *evalContext) evalFile(doc *parsedFile, parentActive bool, pass evalPass) error {
 	if doc == nil {
 		return nil
 	}
 	active := parentActive
 	for _, stmt := range doc.stmts {
 		var err error
-		active, err = ec.evalStmt(stmt, parentActive, active, passFinal)
+		active, err = ec.evalStmt(stmt, parentActive, active, pass)
 		if err != nil {
 			return err
 		}
@@ -106,102 +114,131 @@ func (ec *evalContext) evalFile(doc *parsedFile, parentActive, passFinal bool) e
 	return nil
 }
 
-func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active, passFinal bool) (bool, error) {
+func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active bool, pass evalPass) (bool, error) {
 	switch stmt.kind {
 	case stmtHost:
-		// OpenSSH Pass 1 按原始别名匹配 Host；Pass 2（SSHCONF_FINAL）按当前有效主机名匹配。
-		candidate := ec.target.String()
-		if passFinal {
-			candidate = ec.currentEffectiveHost()
-		}
-		return parentActive && matchHostPatternList(candidate, stmt.patterns), nil
+		return ec.evalHostStmt(stmt, parentActive, pass), nil
 	case stmtMatch:
-		return ec.evalMatchStmt(stmt, parentActive, passFinal), nil
+		return ec.evalMatchStmt(stmt, parentActive, pass), nil
 	case stmtInclude:
-		if !active {
-			return active, nil
-		}
-		for _, child := range stmt.included {
-			if err := ec.evalFile(child, true, passFinal); err != nil {
-				return false, err
-			}
-		}
-		return active, nil
+		return ec.evalIncludeStmt(stmt, active, pass)
 	case stmtDirective:
-		if active && stmt.hasParsed {
-			ec.layer = ec.layer.ApplyParsedOption(stmt.parsed)
-		}
+		ec.evalDirectiveStmt(stmt, active, pass)
 		return active, nil
 	default:
 		return false, i18n.EF(ErrInvalidConfig, i18n.KeyHostInvalidField, i18n.Str("field", "stmt.kind"))
 	}
 }
 
-func (ec *evalContext) evalMatchStmt(stmt configStmt, parentActive, passFinal bool) bool {
-	if !parentActive || stmt.matchCanonical {
+func (ec *evalContext) evalHostStmt(stmt configStmt, parentActive bool, pass evalPass) bool {
+	if !parentActive {
 		return false
 	}
-	if stmt.matchFinal && !passFinal {
+	// 首轮按原始别名匹配 Host；二轮（SSHCONF_FINAL 或 post_canon=1）按规范化/当前有效主机名匹配。
+	candidate := ec.target.String()
+	if pass.useCanonHost {
+		candidate = ec.currentEffectiveHost(pass)
+	}
+	return matchHostPatternList(candidate, stmt.patterns)
+}
+
+func (ec *evalContext) evalIncludeStmt(stmt configStmt, active bool, pass evalPass) (bool, error) {
+	if !active {
+		return false, nil
+	}
+	for _, child := range stmt.included {
+		if err := ec.evalFile(child, true, pass); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (ec *evalContext) evalDirectiveStmt(stmt configStmt, active bool, pass evalPass) {
+	if !active || !stmt.hasParsed {
+		return
+	}
+	hadHostName := ec.layer.HostName().IsSome()
+	ec.layer = ec.layer.ApplyParsedOption(stmt.parsed)
+	if pass.canonicalPass && !hadHostName && ec.layer.HostName().IsSome() {
+		ec.pass2HostName = ec.layer.HostName()
+	}
+}
+
+func (ec *evalContext) evalMatchStmt(stmt configStmt, parentActive bool, pass evalPass) bool {
+	if !parentActive || (stmt.matchFinal && !pass.passFinal) {
 		return false
 	}
-	return ec.evalMatchCriteria(stmt.patterns)
+	if stmt.matchCanonical == matchCanonicalOnly && !pass.canonicalPass {
+		return false
+	}
+	if stmt.matchCanonical == matchCanonicalNot && !pass.allowNotCanon {
+		return false
+	}
+	return ec.evalMatchCriteria(stmt.patterns, pass)
 }
 
 // validateMatchTokens 在解析期严格校验 Match 条件语法，拒绝畸形或存在安全绕过风险的写法：
-//   - all 严禁带 ! 或 =，且禁止与其他条件组合（仅允许位于 canonical/final 修饰词之后并作为末尾词元）；
-//   - canonical / final 严禁带 ! 或 =，且禁止裸写（必须跟随至少一个实质条件）；
+//   - all 严禁带 ! 或 =，且禁止与其他条件组合（仅允许位于 canonical/!canonical/final 修饰词之后并作为末尾词元）；
+//   - canonical 允许带 !（Match !canonical），但严禁带 =、重复出现、位于实质条件之后或裸写（必须跟随至少一个实质条件）；
+//   - final 严禁带 ! 或 =，且禁止重复出现、位于实质条件之后或裸写；
 //   - 任何带参条件缺少参数或参数为空均立即返回错误。
-func validateMatchTokens(tokens []string) (hasFinal, hasCanonical bool, err error) {
+func validateMatchTokens(tokens []string) (hasFinal bool, canonMode matchCanonicalMode, err error) {
 	if len(tokens) == 0 {
-		return false, false, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
+		return false, matchCanonicalNone, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
 	}
 	criteriaCount := 0
 	for i := 0; i < len(tokens); {
 		kw, negated, inlineVal, hasEq := parseMatchKeyword(tokens[i])
 		i++
 		if kw == "" {
-			return false, false, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
+			return false, matchCanonicalNone, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
 		}
-		nextIdx, isFinal, isCanon, isCrit, stepErr := validateMatchStep(kw, negated, inlineVal, hasEq, tokens, i, criteriaCount, hasFinal, hasCanonical)
+		nextIdx, isFinal, stepCanon, isCrit, stepErr := validateMatchStep(kw, negated, inlineVal, hasEq, tokens, i, criteriaCount, hasFinal, canonMode)
 		if stepErr != nil {
-			return false, false, stepErr
+			return false, matchCanonicalNone, stepErr
 		}
 		hasFinal = hasFinal || isFinal
-		hasCanonical = hasCanonical || isCanon
+		if stepCanon != matchCanonicalNone {
+			canonMode = stepCanon
+		}
 		if isCrit {
 			criteriaCount++
 		}
 		i = nextIdx
 	}
 	if criteriaCount == 0 {
-		return false, false, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
+		return false, matchCanonicalNone, i18n.E(i18n.KeyHostOpenSSHMatchMissingCriteria)
 	}
-	return hasFinal, hasCanonical, nil
+	return hasFinal, canonMode, nil
 }
 
-func validateMatchStep(kw string, negated bool, inlineVal string, hasEq bool, tokens []string, idx, criteriaCount int, seenFinal, seenCanonical bool) (nextIdx int, isFinal, isCanon, isCrit bool, err error) {
+func validateMatchStep(kw string, negated bool, inlineVal string, hasEq bool, tokens []string, idx, criteriaCount int, seenFinal bool, seenCanonical matchCanonicalMode) (nextIdx int, isFinal bool, stepCanon matchCanonicalMode, isCrit bool, err error) {
 	switch kw {
 	case "all":
-		if negated || hasEq || criteriaCount > 0 || idx != len(tokens) {
-			return idx, false, false, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "all"))
+		if negated || hasEq || criteriaCount > 0 || idx != len(tokens) || (seenFinal && seenCanonical != matchCanonicalNone) {
+			return idx, false, matchCanonicalNone, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "all"))
 		}
-		return idx, false, false, true, nil
+		return idx, false, matchCanonicalNone, true, nil
 	case "canonical":
-		if negated || hasEq || criteriaCount > 0 || seenCanonical {
-			return idx, false, false, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "canonical"))
+		if hasEq || criteriaCount > 0 || seenCanonical != matchCanonicalNone {
+			return idx, false, matchCanonicalNone, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "canonical"))
 		}
-		return idx, false, true, false, nil
+		if negated {
+			return idx, false, matchCanonicalNot, false, nil
+		}
+		return idx, false, matchCanonicalOnly, false, nil
 	case "final":
 		if negated || hasEq || criteriaCount > 0 || seenFinal {
-			return idx, false, false, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "final"))
+			return idx, false, matchCanonicalNone, false, i18n.E(i18n.KeyHostOpenSSHMatchModifierInvalid, i18n.Str("modifier", "final"))
 		}
-		return idx, true, false, false, nil
+		return idx, true, matchCanonicalNone, false, nil
 	default:
 		_, afterIdx, ok := readMatchCriterionArg(tokens, idx, inlineVal, hasEq)
 		if !ok {
-			return afterIdx, false, false, false, i18n.E(i18n.KeyHostOpenSSHMatchCriterionMissingArg, i18n.BoundStr("keyword", kw))
+			return afterIdx, false, matchCanonicalNone, false, i18n.E(i18n.KeyHostOpenSSHMatchCriterionMissingArg, i18n.BoundStr("keyword", kw))
 		}
-		return afterIdx, false, false, true, nil
+		return afterIdx, false, matchCanonicalNone, true, nil
 	}
 }
 
@@ -214,12 +251,12 @@ func parseMatchKeyword(rawTok string) (kw string, negated bool, inlineVal string
 	return strings.ToLower(kw), negated, inlineVal, hasEq
 }
 
-func (ec *evalContext) evalMatchCriteria(tokens []string) bool {
+func (ec *evalContext) evalMatchCriteria(tokens []string, pass evalPass) bool {
 	if len(tokens) == 0 {
 		return false
 	}
 	for i := 0; i < len(tokens); {
-		matched, nextIdx, done := ec.evalMatchToken(tokens, i)
+		matched, nextIdx, done := ec.evalMatchToken(tokens, i, pass)
 		if !matched {
 			return false
 		}
@@ -231,15 +268,21 @@ func (ec *evalContext) evalMatchCriteria(tokens []string) bool {
 	return true
 }
 
-func (ec *evalContext) evalMatchToken(tokens []string, idx int) (matched bool, nextIdx int, done bool) {
+func (ec *evalContext) evalMatchToken(tokens []string, idx int, pass evalPass) (matched bool, nextIdx int, done bool) {
 	kw, negated, inlineVal, hasEq := parseMatchKeyword(tokens[idx])
 	idx++
 	switch kw {
 	case "all":
 		return !hasEq && !negated && idx == len(tokens), idx, true
 	case "canonical":
-		// XOps v2 不执行 CanonicalizeHostname，canonical 块严格失败关闭。
-		return false, idx, true
+		// canonical 与 !canonical 轮次门控与 evalMatchStmt 保持一致，要求无赋值且后随实质条件。
+		if hasEq || idx >= len(tokens) {
+			return false, idx, true
+		}
+		if negated {
+			return pass.allowNotCanon, idx, false
+		}
+		return pass.canonicalPass, idx, false
 	case "final":
 		// final 轮次控制已由 evalMatchStmt 强制分派，此处仅放行非取反无赋值修饰词并继续求值后续条件。
 		return !hasEq && !negated && idx < len(tokens), idx, false
@@ -248,7 +291,7 @@ func (ec *evalContext) evalMatchToken(tokens []string, idx int) (matched bool, n
 	if !ok {
 		return false, afterIdx, true
 	}
-	res, supported := ec.evalSingleCriterion(kw, arg)
+	res, supported := ec.evalSingleCriterion(kw, arg, pass)
 	if !supported {
 		// 未知条件或 Match exec 即使带否定前缀（如 !exec）也必须严格失败关闭，绝不取反放行。
 		return false, afterIdx, true
@@ -269,12 +312,12 @@ func readMatchCriterionArg(tokens []string, idx int, inlineVal string, hasEq boo
 	return tokens[idx], idx + 1, tokens[idx] != ""
 }
 
-func (ec *evalContext) evalSingleCriterion(kw, arg string) (matched, supported bool) {
+func (ec *evalContext) evalSingleCriterion(kw, arg string, pass evalPass) (matched, supported bool) {
 	pats := strings.Split(arg, ",")
 	switch kw {
 	case "host":
 		// OpenSSH match_cfg_line 对 Match host 与 Match originalhost 均执行大小写不敏感匹配。
-		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost()), lowerStrings(pats)), true
+		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost(pass)), lowerStrings(pats)), true
 	case "originalhost":
 		return matchHostPatternList(strings.ToLower(ec.target.String()), lowerStrings(pats)), true
 	case "user":
@@ -304,17 +347,26 @@ func lowerStrings(in []string) []string {
 	return out
 }
 
-func (ec *evalContext) currentEffectiveHost() string {
-	if spec, ok := ec.layer.HostName().Get(); ok {
-		if resolved, err := spec.ResolveHostFor(ec.target); err == nil {
-			return resolved.String()
+func (ec *evalContext) currentEffectiveHost(pass evalPass) string {
+	if ec.endpoint.IsSome() {
+		if spec, ok := ec.pass2HostName.Get(); ok {
+			return ec.resolveHostNameSpec(spec)
 		}
-		return spec.String()
+		if ep, ok := ec.endpoint.Get(); ok {
+			return ep.Host().String()
+		}
 	}
-	if ep, ok := ec.endpoint.Get(); ok {
-		return ep.Host().String()
+	if spec, ok := ec.layer.HostName().Get(); ok {
+		return ec.resolveHostNameSpec(spec)
 	}
 	return ec.target.String()
+}
+
+func (ec *evalContext) resolveHostNameSpec(spec option.HostNameSpec) string {
+	if resolved, err := spec.ResolveHostFor(ec.target); err == nil {
+		return resolved.String()
+	}
+	return spec.String()
 }
 
 func (ec *evalContext) currentEffectiveUser() string {

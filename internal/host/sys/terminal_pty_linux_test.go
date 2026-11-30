@@ -5,6 +5,7 @@ package sys_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -92,5 +93,60 @@ func TestLinuxRealPTYRawModeRestoreAndCancelableRelay(t *testing.T) {
 	}
 	if afterTermios.Iflag != origTermios.Iflag || afterTermios.Oflag != origTermios.Oflag || afterTermios.Lflag != origTermios.Lflag {
 		t.Fatalf("WithRawTerminal 退出后未完整恢复 termios 状态: before=%+v after=%+v", origTermios, afterTermios)
+	}
+}
+
+// TestLinuxRealPTYNativeTTYFilesAndReentrancy 验证 ports.NativeTTYFDProvider（ADR-019 D3）：
+//   - 真实 PTY 上 WithNativeTTYFiles 借出非 nil 的 stdin/stdout（NewFileTerminal 模式下 stderr 允许为 nil）；
+//   - 在 WithRawTerminal 回调内重入调用 WithNativeTTYFiles 零死锁（raw/cooked 锁绝不跨越用户回调）；
+//   - 非 TTY 管道句柄严格返回 ports.ErrUnsupported。
+func TestLinuxRealPTYNativeTTYFilesAndReentrancy(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	_, slave := openLinuxPTYPair(t)
+
+	term, err := sys.NewFileTerminal(slave, slave)
+	if err != nil {
+		t.Fatalf("NewFileTerminal(slave) 失败: %v", err)
+	}
+	var outerCalled, innerCalled bool
+	if err := term.WithNativeTTYFiles(context.Background(), func(stdin, stdout, stderr *ports.NativeTTYFile) error {
+		outerCalled = true
+		if stdin == nil || stdout == nil {
+			t.Fatal("WithNativeTTYFiles 传入了 nil 的 stdin 或 stdout")
+		}
+		if stderr != nil {
+			t.Fatal("两句柄 NewFileTerminal 期望 stderr == nil")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithNativeTTYFiles(outer) 失败: %v", err)
+	}
+	if !outerCalled {
+		t.Fatal("WithNativeTTYFiles(outer) 回调未执行")
+	}
+
+	if err := term.WithRawTerminal(context.Background(), func(ports.TerminalHandle) error {
+		return term.WithNativeTTYFiles(context.Background(), func(stdin, stdout, _ *ports.NativeTTYFile) error {
+			innerCalled = stdin != nil && stdout != nil
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("WithRawTerminal 内重入 WithNativeTTYFiles 失败: %v", err)
+	}
+	if !innerCalled {
+		t.Fatal("WithRawTerminal 内重入 WithNativeTTYFiles 回调未执行或句柄为 nil")
+	}
+
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe 失败: %v", err)
+	}
+	defer func() { _ = rPipe.Close(); _ = wPipe.Close() }()
+	pipeTerm, err := sys.NewFileTerminal(rPipe, wPipe)
+	if err != nil {
+		t.Fatalf("NewFileTerminal(pipe) 失败: %v", err)
+	}
+	if err := pipeTerm.WithNativeTTYFiles(context.Background(), func(_, _, _ *ports.NativeTTYFile) error { return nil }); !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("非 TTY 管道 WithNativeTTYFiles = %v, 期望 ErrUnsupported", err)
 	}
 }

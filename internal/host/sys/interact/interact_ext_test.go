@@ -16,12 +16,17 @@ import (
 	"go.uber.org/goleak"
 )
 
-// 编译期接口契约断言（ADR-002 / P4-T4）。
-var _ ports.InteractionPort = (*interact.Interaction)(nil)
+// 编译期接口契约断言（ADR-002 / P4-T4 / ADR-019 B3）。
+var (
+	_ ports.InteractionPort     = (*interact.Interaction)(nil)
+	_ ports.SecretPromptCapable = (*interact.Interaction)(nil)
+)
 
-// TestTCKInteraction 验证 InteractionPort 适配器完整通过 core/ports/tck.RunInteractionSuite。
+// TestTCKInteraction 验证 InteractionPort 与 SecretPromptCapable 适配器完整通过 core/ports/tck.RunInteractionSuite
+// （含无头 SSH_ASKPASS AllowAskpass 隔离契约）。
 func TestTCKInteraction(t *testing.T) {
 	defer goleak.VerifyNone(t)
+	askpassProg := writeAskpassWrapper(t)
 	tck.RunInteractionSuite(t, tck.InteractionFixture{
 		NewInteraction: func(t *testing.T) ports.InteractionPort {
 			t.Helper()
@@ -39,6 +44,27 @@ func TestTCKInteraction(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("NewStreamInteraction 失败: %v", err)
+			}
+			return ui
+		},
+		NewHeadlessAskpassInteraction: func(t *testing.T) ports.InteractionPort {
+			t.Helper()
+			var out bytes.Buffer
+			ui, err := interact.NewStreamInteraction(interact.StreamSpec{
+				In:          strings.NewReader(""),
+				Out:         &out,
+				Interactive: false,
+				Askpass: interact.AskpassConfig{
+					Env: newAskpassStubEnv(t, map[string]string{
+						"SSH_ASKPASS":          askpassProg,
+						"DISPLAY":              ":0",
+						askpassHelperModeEnv:   "tck",
+						askpassHelperSecretEnv: tck.TestSecretTokenA,
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewStreamInteraction(headless askpass) 失败: %v", err)
 			}
 			return ui
 		},

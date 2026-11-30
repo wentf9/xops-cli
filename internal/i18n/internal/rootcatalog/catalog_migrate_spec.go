@@ -104,8 +104,6 @@ func lookupMigrate(id string) string {
 		return "guardrail.disabled=true is removed in v2 and will be tightened to enabled"
 	case "migrate.transform.guardrail_fallback":
 		return "guardrail.no_elicit_fallback={value} is removed in v2 and will be tightened to fail-closed challenge/deny"
-	case "migrate.transform.canonicalize_ignored":
-		return "OpenSSH option {option} in {scope} is not supported in v2 and will be omitted"
 	case "migrate.transform.legacy_store_rehome":
 		return "legacy store {store} (type {kind}) is not natively supported in v2; rehome secrets or convert to external_helper v2"
 	case "migrate.transform.missing_fingerprint":
@@ -247,7 +245,6 @@ func errorKeysMigrate() []string {
 		"migrate.transform.blocking_issues",
 		"migrate.transform.guardrail_disabled",
 		"migrate.transform.guardrail_fallback",
-		"migrate.transform.canonicalize_ignored",
 		"migrate.transform.legacy_store_rehome",
 		"migrate.transform.missing_fingerprint",
 		"migrate.transform.id_remapped",

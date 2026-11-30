@@ -15,6 +15,10 @@ import (
 )
 
 func openLocalTUNOS(_ context.Context, spec ports.TUNSpec) (io.ReadWriteCloser, string, error) {
+	// ADR-019 §2.3 A1：L2 以太网模式明确失败关闭返回 ports.ErrUnsupported，仅允许 L3 point-to-point。
+	if spec.Mode() == ports.TUNModeEthernet {
+		return nil, "", domi18n.EF(ports.ErrUnsupported, domi18n.KeyForwardTUNL2Unsupported)
+	}
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, "", mapLinuxTUNErr(err)
@@ -50,11 +54,7 @@ func linuxIfreqSpec(spec ports.TUNSpec) (string, uint16, error) {
 		}
 		return fmt.Sprintf("tun%d", spec.LocalUnit()), flags, nil
 	case ports.TUNModeEthernet:
-		flags := uint16(unix.IFF_TAP | unix.IFF_NO_PI)
-		if spec.LocalUnit() == ports.TUNUnitAny {
-			return "tap%d", flags, nil
-		}
-		return fmt.Sprintf("tap%d", spec.LocalUnit()), flags, nil
+		return "", 0, domi18n.EF(ports.ErrUnsupported, domi18n.KeyForwardTUNL2Unsupported)
 	default:
 		return "", 0, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "TUNMode"))
 	}

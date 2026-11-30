@@ -42,7 +42,7 @@ type applyState struct {
 //   - 阶段 1 初始化目标 v2 凭据仓（key_file 模式生成全新 32B vault.key；passphrase 模式空仓亦强制 Init）并逐条迁移与常量时间回读校验；
 //     阶段 1 任意失败立即中止并清零已打开 Vault 句柄，绝不进入阶段 2，绝不写出 config.yaml；
 //   - 阶段 2 原子写出 config.yaml（0o600）与可选只读拷贝 known_hosts（拒软链）；
-//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、52 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验。
+//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、57 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验。
 func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error) {
 	if err := validateApplyBase(ctx, req); err != nil {
 		return ApplyResult{}, err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -28,13 +29,20 @@ type StreamTerminalSpec struct {
 	UnblockInput func()
 }
 
-// Terminal 实现 ports.TerminalPort，支持真实 OS TTY/ConPTY 与自定义流两种绑定形态；零值恒无效。
+// rawModeController 封装平台原始/规范终端模式的可重入切换、挂起恢复与终态清理原语。
+type rawModeController interface {
+	restore() error
+	suspend() error
+}
+
+// Terminal 实现 ports.TerminalPort 与 ports.NativeTTYFDProvider，支持真实 OS TTY/ConPTY 与自定义流两种绑定形态；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
 type Terminal struct {
 	inFile      *os.File
 	outFile     *os.File
+	errFile     *os.File
 	streamIn    io.Reader
 	streamOut   io.Writer
 	sizeFn      func() (ports.TerminalSize, error)
@@ -45,12 +53,19 @@ type Terminal struct {
 	valid       bool
 }
 
-// NewSystemTerminal 构造绑定至当前进程 os.Stdin 与 os.Stdout 的真实本机终端适配器。
+// 编译期接口契约断言。
+var (
+	_ ports.TerminalPort        = (*Terminal)(nil)
+	_ ports.NativeTTYFDProvider = (*Terminal)(nil)
+)
+
+// NewSystemTerminal 构造绑定至当前进程 os.Stdin、os.Stdout 与可选 os.Stderr 的真实本机终端适配器。
 func NewSystemTerminal() *Terminal {
 	inter, _ := probeFileInteractive(os.Stdin, os.Stdout)
 	return &Terminal{
 		inFile:      os.Stdin,
 		outFile:     os.Stdout,
+		errFile:     os.Stderr,
 		interactive: inter,
 		isFileMode:  true,
 		valid:       true,
@@ -120,6 +135,40 @@ func (t *Terminal) CanSuspendProcessGroup() (security.Verdict, error) {
 	return checkSuspendProcessGroupOS()
 }
 
+// WithNativeTTYFiles 实现 ports.NativeTTYFDProvider（ADR-019 D3）：
+// 在同步作用域内借出真实控制终端文件句柄（stdin 与 stdout 恒非 nil，stderr 在两句柄终端或非 TTY 重定向时允许为 nil）；
+// 全程不跨越回调持有原始/规范终端模式互斥锁，支持在 WithRawTerminal 回调内安全重入。
+// 未初始化、非交互、流模式或 Windows 平台一律失败关闭返回 ports.ErrUnsupported。
+//
+//xops:syncclosure
+//xops:borrowed
+func (t *Terminal) WithNativeTTYFiles(ctx context.Context, fn func(stdin, stdout, stderr *ports.NativeTTYFile) error) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	if t == nil || !t.valid {
+		return ports.ErrUnsupported
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !t.isFileMode || !t.interactive || t.inFile == nil || t.outFile == nil {
+		return ports.ErrUnsupported
+	}
+	ttyIn, ttyOut, ttyErr, err := resolveNativeTTYFilesOS(t.inFile, t.outFile, t.errFile)
+	if err != nil {
+		return err
+	}
+	err = fn(ttyIn, ttyOut, ttyErr)
+	runtime.KeepAlive(ttyIn)
+	runtime.KeepAlive(ttyOut)
+	runtime.KeepAlive(ttyErr)
+	return err
+}
+
 // WithRawTerminal 进入原始终端/ConPTY 模式，在同步作用域内借出带失效哨兵与窗口监听的 TerminalHandle，
 // 退出前先收敛全部内部监听协程，再无条件恢复原始终端状态并使句柄失效。
 //
@@ -129,23 +178,28 @@ func (t *Terminal) WithRawTerminal(ctx context.Context, fn func(term ports.Termi
 	if err := t.checkRawArgs(ctx, fn == nil); err != nil {
 		return err
 	}
-	restore, err := t.enterRawMode()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		retErr = errors.Join(retErr, restore())
-	}()
-
 	var ownedResizeCh chan ports.TerminalSize
 	var handleResizeCh <-chan ports.TerminalSize
 	if t.isFileMode {
 		ownedResizeCh = make(chan ports.TerminalSize, 8)
 		handleResizeCh = ownedResizeCh
-		defer close(ownedResizeCh)
 	} else {
 		// 流模式直接透传调用方提供的事件通道，避免额外转发协程调度竞态导致预置尺寸事件在短命 Relay 中丢失。
 		handleResizeCh = t.extResizeCh
+	}
+
+	ctrl, err := t.enterRawMode(ownedResizeCh)
+	if err != nil {
+		if ownedResizeCh != nil {
+			close(ownedResizeCh)
+		}
+		return err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, ctrl.restore())
+	}()
+	if ownedResizeCh != nil {
+		defer close(ownedResizeCh)
 	}
 
 	return conc.RunScoped(ctx, func(_ context.Context, n *conc.Nursery) error {
@@ -156,7 +210,7 @@ func (t *Terminal) WithRawTerminal(ctx context.Context, fn func(term ports.Termi
 				return err
 			}
 		}
-		h := t.newHandle(handleResizeCh)
+		h := t.newHandleWithController(handleResizeCh, ctrl)
 		defer h.expire()
 		return fn(h)
 	})
@@ -181,11 +235,16 @@ func (t *Terminal) checkRawArgs(ctx context.Context, fnNil bool) error {
 	return nil
 }
 
-func (t *Terminal) enterRawMode() (func() error, error) {
+type noopRawModeController struct{}
+
+func (noopRawModeController) restore() error { return nil }
+func (noopRawModeController) suspend() error { return ports.ErrUnsupported }
+
+func (t *Terminal) enterRawMode(resizeDst chan ports.TerminalSize) (rawModeController, error) {
 	if !t.isFileMode {
-		return func() error { return nil }, nil
+		return noopRawModeController{}, nil
 	}
-	return enterRawFileOS(t.inFile, t.outFile)
+	return enterRawFileOS(t.inFile, t.outFile, resizeDst)
 }
 
 // pushLatestResize 以非阻塞 CoalesceLatest 策略写入最新终端尺寸：通道满时先弹出最旧快照再压入新尺寸，

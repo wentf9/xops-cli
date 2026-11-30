@@ -211,12 +211,12 @@ nodes:
 		t.Fatalf("写测试配置失败: %v", err)
 	}
 
-	// 1. 多轮 TTY 交互（guardrail->y, canonicalize->y, remap->y）：旧离线库主口令仅弹窗 1 次！
+	// 1. 多轮 TTY 交互（guardrail->y, remap->y）：旧离线库主口令仅弹窗 1 次！
 	isTTY := true
 	passCalls := 0
 	var out, errBuf bytes.Buffer
 	code := runCLI(context.Background(), []string{"plan", "--source-dir", srcDir}, cliDeps{
-		Stdin:  strings.NewReader("y\ny\ny\n"),
+		Stdin:  strings.NewReader("y\ny\n"),
 		Stdout: &out,
 		Stderr: &errBuf,
 		IsTTY:  &isTTY,

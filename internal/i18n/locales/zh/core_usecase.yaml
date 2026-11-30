@@ -29,6 +29,7 @@ uc.automation.template_size_limit: "模板渲染输出大小 {size} 超过上限
 uc.automation.resolve_target_failed: "解析目标 {target} 失败"
 uc.automation.duplicate_target_node: "目标节点 {node} 重复"
 uc.automation.remote_canon_hops: "远端路径规范化深度 {count} 超过上限 {limit}"
+uc.auto.forward_agent_disallowed: "自动化执行禁止启用代理转发"
 
 # ---- 凭据用例（core/internal/usecase/credential） ----
 uc.credential.nil_context: "凭据服务上下文不能为空"
@@ -140,6 +141,12 @@ uc.inventory.target_reason.not_ipv6_or_hp: "既非有效 IPv6 地址也非有效
 uc.inventory.target_reason.malformed_brackets: "方括号格式畸形"
 uc.inventory.target_reason.bracket_not_ipv6: "方括号内的主机必须为有效的 IPv6 地址"
 uc.inventory.target_reason.bad_suffix: "方括号后存在非法后缀"
+uc.inventory.canon_budget_exceeded: "主机 {host} 的 DNS 规范化查询预算已超限"
+uc.inventory.canon_cname_cycle: "规范化主机 {host} 时在 {target} 处检测到 CNAME 循环"
+uc.inventory.canon_cname_hops: "主机 {host} 的 CNAME 链超过最大 {limit} 跳限制"
+uc.inventory.canon_invalid_target: "DNS 规范化为主机 {host} 返回了无效主机名 {target}"
+uc.inventory.canon_lookup_failed: "无法在已配置的域后缀或 CNAME 规则下规范化主机 {host}"
+uc.inventory.canonicalize_failed: "主机名规范化失败"
 
 # ---- 可观测性用例（core/internal/usecase/observability） ----
 uc.observability.nil_context: "可观测性服务上下文不能为空"
@@ -185,6 +192,14 @@ uc.session.mux_ask_requires_tty: "ControlMaster ask/autoask 模式需要交互�
 uc.session.mux_rejected: "操作者拒绝启动或共享 ControlMaster"
 uc.session.control_path_tilde: "拒绝控制套接字路径 {path} 中未展开的前导 ~"
 uc.session.reason.lexical_scope_denied: "词法作用域被拒绝"
+uc.session.escape_disconnected: "会话已通过转义序列终止"
+uc.session.forward_agent_disallowed: "安全策略禁止启用代理转发"
+uc.session.forward_agent_no_identity: "禁用 IdentityAgent 时无法启用代理转发"
+uc.session.local_command_blocked: "展开后的本地命令命中安全护栏禁用模式"
+uc.session.local_command_exec_not_abs: "本地命令可执行文件必须解析为绝对路径"
+uc.session.local_command_invalid_tunnel_dev: "用于本地命令展开的隧道设备名称无效"
+uc.session.stdio_target_invalid: "无效的标准输入输出转发目标：{target}"
+uc.session.subsystem_invalid: "无效的 SSH 子系统名称：{subsystem}"
 
 # ---- 文件传输用例（core/internal/usecase/transfer） ----
 uc.transfer.nil_context: "传输服务上下文不能为空"
@@ -264,6 +279,10 @@ mcp.tools.batch_exec_stdin_unsupported: "batch_exec 不支持标准输入（stdi
 mcp.http.listen_failed: "监听 MCP HTTP 地址 {addr} 失败"
 mcp.http.read_body_failed: "读取 MCP HTTP 请求体失败"
 mcp.http.transfer_path_invalid: "无效的 MCP 传输流路径 {path}"
+mcp.tools.feature_forbidden: "MCP 运行时禁止使用功能 {feature}"
+mcp.tools.tunnel_reverse_dynamic_forbidden: "MCP 运行时禁止使用反向动态 SOCKS5 转发"
+mcp.tools.tunnel_unix_outside_root: "本地 Unix 域套接字绑定路径必须位于已配置的 MCP 沙箱目录内"
+mcp.tools.tunnel_unix_root_missing: "在 MCP 中使用本地 Unix 域套接字转发需要配置沙箱根目录"
 
 # ---- 核心引擎门面（core/engine） ----
 engine.nil_context: "引擎上下文不能为空"
@@ -316,3 +335,4 @@ engine.init_component_failed: "初始化 {component} 失败"
 engine.hostkey_unobserved: "握手完成但未观测到 {endpoint} 已校验的主机密钥指纹"
 engine.known_hosts_dir_missing: "未配置 KnownHostsDir 且无法推导默认 ~/.ssh 目录"
 engine.hostkey_observer_unsupported: "拨号器不支持主机密钥信任观测"
+engine.native_mux_denied: "引擎策略拒绝入站原生 OpenSSH 多路复用请求"

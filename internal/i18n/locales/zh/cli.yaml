@@ -21,6 +21,18 @@ cli.exit.join_diag: "{a}；{b}"
 cli.ssh.master_active: "多路复用主控已就绪：{socket}"
 cli.ssh.forward_listening: "转发 [{direction}] 正在监听 {bind} -> {target}"
 cli.ssh.forward_failed: "转发 [{direction}] {bind} 启动失败：{err}"
+cli.ssh.escape_help: |-
+  {esc}?
+  支持的转义序列：
+   {esc}.   - 立即断开当前连接
+   {esc}^Z  - 挂起 SSH 会话到后台
+   {esc}#   - 列出当前活跃的转发与通道连接
+   {esc}?   - 显示此帮助信息
+   {esc}{esc}   - 连续输入两次以发送字面转义字符
+  （注意：转义序列仅在换行符之后立即生效。）
+cli.ssh.local_command_warn: "LocalCommand 以非零状态退出：{status}"
+cli.ssh.background_started: "后台多路复用守护进程已启动（pid={pid}）socket={socket}"
+cli.ssh.background_forwards: "后台会话已启动（pid={pid}，转发数={count}）"
 cli.exec.batch_summary: "汇总：成功={succeeded} 失败={failed} 未知={unknown} 未启动={not_started} 耗时={duration}"
 cli.exec.batch_node_header: "== {node} [{status}] ({duration}) =="
 cli.exec.status.ok: "成功"
@@ -165,7 +177,12 @@ cli.err.ssh_control_conflict_bg: "-O 控制模式不能与 -f 后台模式同时
 cli.err.ssh_bg_requires_forward: "-f 后台模式至少需要配合 -N、-M 或一条转发规则（-L/-R/-D/-w）"
 cli.err.ssh_nocmd_requires_forward: "-N 模式至少需要 -M 或一条转发规则（-L/-R/-D/-w）"
 cli.err.ssh_stdio_fwd_unsupported: "-W host:port 标准输入输出转发暂未开放，请改用 -J ProxyJump 或 -O proxy"
+cli.err.ssh_stdio_empty_target: "-W 标准输入输出转发目标模板不能为空"
 cli.err.mux_requires_single_forward: "mux {action} 需要恰好一条转发规则（-L/-R/-D/-w）"
+cli.err.mux_requires_forwards: "mux {action} 至少需要一条转发规则（-L/-R/-D/-w）"
+cli.err.mux_detached_handshake_conflict: "--detached-handshake 仅适用于 'mux daemon' 子命令"
+cli.err.mux_detached_handshake_empty: "--detached-handshake 握手套接字路径不能为空"
+cli.err.diag_writer_invalid: "诊断输出器需要非空的输出流"
 cli.err.tunnel_requires_forward: "tunnel 至少需要一条转发规则（-L/-R/-D/-w）"
 cli.err.exec_missing_target: "exec 缺少目标主机或节点选择器（--all/--nodes/--tags）"
 cli.err.exec_missing_command: "exec 缺少待执行的远端命令"
@@ -216,6 +233,9 @@ cmd.err.mcp_token_file_read_failed: "读取 MCP Bearer 令牌文件 {path} 失�
 cmd.err.mcp_token_empty: "来自 {source} 的 MCP Bearer 令牌不能为空"
 cmd.err.mcp_token_invalid_syntax: "来自 {source} 的 MCP Bearer 令牌包含非法空白或控制字符"
 cmd.err.mcp_token_verifier_init_failed: "初始化 MCP Bearer 令牌核验器失败"
+cmd.err.detached_mux_spawn_failed: "拉起后台多路复用守护进程失败"
+cmd.err.detached_mux_handshake_failed: "后台多路复用守护进程握手失败"
+cmd.err.detached_mux_remote_error: "后台多路复用守护进程启动失败：{msg}"
 
 # ---- CLI 参数字段嵌套标签 ----
 cli.field.local_file_path: "本地文件路径"
@@ -273,3 +293,5 @@ cmd.comp.vault_control_router: "多库凭据控制路由器"
 cmd.comp.offline_aead_vault: "offline_aead 凭据库 {name}"
 cmd.comp.os_keychain_vault: "os_keychain 凭据库 {name}"
 cmd.comp.external_helper_vault: "external_helper 凭据库 {name}"
+cmd.comp.canonical_resolver: "规范化域名解析器"
+cmd.comp.detached_mux_spawner: "后台多路复用派生器"

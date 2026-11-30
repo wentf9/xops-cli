@@ -11,7 +11,10 @@
 //   - PromptSecret 在交互终端上禁用回显（Unix termios ~ECHO / Windows ~ENABLE_ECHO_INPUT），
 //     退出前立即恢复终端模式并 clear 零化输入缓冲，仅经 secret.WithBytes 借出 *secret.SecretBox；
 //   - Unix 支持在标准输入被重定向时回退打开受控控制终端 /dev/tty（O_RDWR|O_CLOEXEC + termios 校验 +
-//     unix.Poll self-pipe 取消）；Windows 管道 stdin 严格失败关闭返回 ports.ErrInteractionUnavailable。
+//     unix.Poll self-pipe 取消）；Windows 管道 stdin 严格失败关闭返回 ports.ErrInteractionUnavailable；
+//   - 实现 ports.SecretPromptCapable（CanPromptSecret）并与实时探测的 CanInteract 解耦（ADR-019 B3）：
+//     严格校验请求级默认关闭的 AllowAskpass 开关，仅在 SSH 认证与主机密钥确认下按 OpenSSH SSH_ASKPASS/SSH_ASKPASS_REQUIRE/DISPLAY/WAYLAND_DISPLAY 规则触发，
+//     Vault 解锁、PromptApproval 与 PromptText 绝不走 askpass；Windows #! shebang 经 OperatorReadFS 有界读取 <=512B 并拒绝相对解释器与 exec.ErrDot。
 package interact
 
 const (

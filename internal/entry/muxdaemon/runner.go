@@ -129,7 +129,7 @@ func prepareStartPlan(cfg Config) (muxStartPlan, error) {
 	origCtrl := cfg.CLIOptions.Control()
 	explicitMaster := origCtrl.Master()
 	explicitPath := origCtrl.Path()
-	explicitMuxRequested := cfg.SocketPath.IsSome() || (explicitMaster.IsSet() && explicitMaster != option.ControlMasterNo)
+	explicitMuxRequested := cfg.SocketPath.IsSome() || (explicitMaster.IsSet() && explicitMaster != option.ControlMasterNo && explicitMaster != option.ControlMasterAuto)
 	explicitMuxDisabled := explicitMaster == option.ControlMasterNo || explicitPath.IsDisabled()
 	hasForwards := len(cfg.Forwards) > 0
 
@@ -169,7 +169,7 @@ func buildEffectiveCLIOptions(cfg Config, hasForwards, explicitMuxDisabled bool)
 			cp = cp.WithPath(parsedPath)
 		}
 	}
-	if !cp.Master().IsSet() && !explicitMuxDisabled && (!hasForwards || cp.Path().IsEnabled()) {
+	if !cp.Master().IsSet() && !explicitMuxDisabled && (cfg.MasterOnly || cfg.SocketPath.IsSome()) {
 		cp = cp.WithMaster(option.ControlMasterYes)
 	}
 	opts = opts.WithControlPolicy(cp)

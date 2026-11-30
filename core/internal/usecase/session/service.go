@@ -133,24 +133,27 @@ type InteractiveRequest struct {
 }
 
 type sessionRunSpec struct {
-	plan                 plan.SealedConnectionPlan
-	command              algebraic.Option[execution.CommandPlan]
-	subsystem            string
-	action, nodeID, term string
-	summary              string
-	extraEnv             map[string]string
-	stdin                io.Reader
-	stdout, stderr       io.Writer
-	requestTTY           RequestTTYMode
-	escapeChar           algebraic.Option[option.EscapeCharSpec]
-	escapeHelpText       string
-	forwardAgent         algebraic.Option[option.ForwardAgentSpec]
-	identityAgent        algebraic.Option[option.IdentityAgentSpec]
-	explicitForwardAgent bool
-	explicitCLI          bool
-	risk                 algebraic.Option[security.RiskLevel]
-	approval             algebraic.Option[gate.ApprovalSubmission]
-	operationStream      *events.OperationStream
+	plan                        plan.SealedConnectionPlan
+	command                     algebraic.Option[execution.CommandPlan]
+	subsystem                   string
+	action, nodeID, term        string
+	summary                     string
+	extraEnv                    map[string]string
+	stdin                       io.Reader
+	stdout, stderr              io.Writer
+	requestTTY                  RequestTTYMode
+	escapeChar                  algebraic.Option[option.EscapeCharSpec]
+	escapeHelpText              string
+	forwardAgent                algebraic.Option[option.ForwardAgentSpec]
+	identityAgent               algebraic.Option[option.IdentityAgentSpec]
+	explicitForwardAgent        bool
+	explicitCLI                 bool
+	policy                      option.EffectivePolicy
+	executePostAuthLocalCommand bool
+	onStarted                   func() error
+	risk                        algebraic.Option[security.RiskLevel]
+	approval                    algebraic.Option[gate.ApprovalSubmission]
+	operationStream             *events.OperationStream
 }
 
 // Exec 执行单条远端命令（严格按 gate.WithAuthorized 包裹 pool.WithLease），
@@ -326,6 +329,10 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_agent_rejected", err), err
 	}
+	postLC, err := s.preparePostAuthLocalCommand(ctx, spec)
+	if err != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
+	}
 	gateReq, timeoutOpt, err := buildSessionGateReq(spec, targetHop, nodeID, faRes)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
@@ -334,7 +341,10 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 		func(authCtx context.Context, _ security.OperationBinding, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
 			runCtx, cancel := sessplan.ApplyOptionalTimeout(authCtx, timeoutOpt)
 			defer cancel()
-			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter)
+			if postLC.active {
+				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, postLC)
+			}
+			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, nil)
 		})
 	if !entered {
 		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr), gateErr
@@ -393,20 +403,21 @@ func (s *Service) runLeasedSession(
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
 	emitter *sessplan.OperationEmitter,
+	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
 	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, spec.plan, targetHop, forwardAgent)
 	if prepErr != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), prepErr
 	}
 	if muxConn != nil {
-		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, emitter)
+		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
 	}
 	var outcome execution.ExecutionOutcome
 	var enteredLease bool
 	leaseErr := s.cfg.Pool.WithLease(ctx, leasePlan, func(leaseCtx context.Context, lease *pool.Lease) error {
 		enteredLease = true
 		var err error
-		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, spec, targetHop, hostLabel, forwardAgent, emitter)
+		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
 		return err
 	})
 	if !enteredLease {
@@ -424,7 +435,13 @@ func (s *Service) runSessionWithOpener(
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
 	emitter *sessplan.OperationEmitter,
+	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
+	if onConnected != nil {
+		if err := onConnected(); err != nil {
+			return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "local_command_failed", err), err
+		}
+	}
 	sess, err := opener.OpenSession(ctx)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), err
@@ -436,15 +453,17 @@ func (s *Service) runSessionWithOpener(
 	}
 	sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(targetHop, s.cfg.Env), spec.extraEnv)
 	termName := sessplan.ResolvePTYTerm(spec.term, s.cfg.Env)
-	decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(spec.requestTTY), isShell, cmdPTY, s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive())
+	localInteractive := (isShell || spec.stdin != nil) && s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive()
+	decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(spec.requestTTY), isShell, cmdPTY, localInteractive)
 	escSpec := spec.escapeChar.OrElse(option.DefaultEscapeCharSpec())
 	if decision.UseRawTerminal {
 		return runRawTerminalSession(ctx, channels, sess, s.cfg.Terminal, starter, rawSessionConfig{
 			TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
 			ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
+			OnStarted: spec.onStarted,
 		})
 	}
-	return runStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, decision.RequestPTY)
+	return runStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, decision.RequestPTY, spec.onStarted)
 }
 
 func buildSessionStarter(sess ports.RemoteSession, spec sessionRunSpec) (starter sessionStarter, isShell, cmdPTY bool, err error) {

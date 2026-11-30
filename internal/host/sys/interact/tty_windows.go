@@ -16,26 +16,31 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func probeFileTTYOS(in, out *os.File) (bool, error) {
+func probeFileTTYOS(in, out *os.File) ttyAvailability {
 	if in == nil || out == nil {
-		return false, nil
+		return ttyUnavailable
 	}
 	var inMode, outMode uint32
 	inErr := windows.GetConsoleMode(windows.Handle(in.Fd()), &inMode)
 	runtime.KeepAlive(in)
 	if inErr != nil {
-		return false, nil
+		return ttyUnavailable
 	}
 	outErr := windows.GetConsoleMode(windows.Handle(out.Fd()), &outMode)
 	runtime.KeepAlive(out)
-	return outErr == nil, nil
+	if outErr != nil {
+		return ttyUnavailable
+	}
+	return ttyAvailable
 }
 
 // Windows 不支持回退 /dev/tty，管道化标准输入必须严格失败关闭返回 ports.ErrInteractionUnavailable。
-func probeControllingTTYOS() (bool, error) { return false, nil }
+func probeLiveTTYOS(in, out *os.File, _ bool) ttyAvailability {
+	return probeFileTTYOS(in, out)
+}
 
 func promptTTYLineOS(ctx context.Context, in, out *os.File, _ bool, prompt string, noEcho bool) ([]byte, error) {
-	if isTTY, _ := probeFileTTYOS(in, out); !isTTY {
+	if probeFileTTYOS(in, out) != ttyAvailable {
 		return nil, ports.ErrInteractionUnavailable
 	}
 	if _, err := io.WriteString(out, prompt); err != nil {

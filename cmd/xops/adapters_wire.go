@@ -39,6 +39,7 @@ func assembleHostAdapters(
 	a.proc = sys.NewSystemProcess()
 	a.sshAgent = agent.NewSystemAgent(agent.Spec{Env: a.env})
 	a.tunDevice = tun.NewSystemTUNDevice()
+	a.diagnosticSink = opts.DiagnosticSink
 	// 登记 Sys/Relay 阶段：停机逆序中恒处于最后释放（晚于 Audit 与 Store）。
 	stack.Add("sys", func(context.Context) error { return nil })
 
@@ -147,6 +148,7 @@ func initModeSpecificAdapters(
 		return nil
 	}
 	a.readFS = osfs.NewOperatorReadFS()
+	a.canonicalResolver = sys.NewCanonicalResolver()
 	var err error
 	if a.term, err = buildTerminalAdapter(stdin, stdout); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompTerminalAdapter)))
@@ -154,6 +156,10 @@ func initModeSpecificAdapters(
 	if a.interaction, err = buildInteractionAdapter(stdin, stdout, loc); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompInteractionAdapter)))
 	}
+	a.interaction.SetAskpassConfig(interact.AskpassConfig{
+		Env:    a.env,
+		ReadFS: a.readFS,
+	})
 	if a.sshfpLookup, err = sshfp.NewSystemLookup(sshfp.Spec{
 		OperatorFS: a.readFS,
 		Entropy:    a.entropy,
@@ -187,6 +193,9 @@ func buildTerminalAdapter(stdin io.Reader, stdout io.Writer) (ports.TerminalPort
 	inFile, inOK := stdin.(*os.File)
 	outFile, outOK := stdout.(*os.File)
 	if inOK && outOK && inFile != nil && outFile != nil {
+		if inFile == os.Stdin && outFile == os.Stdout {
+			return sys.NewSystemTerminal(), nil
+		}
 		return sys.NewFileTerminal(inFile, outFile)
 	}
 	return sys.NewStreamTerminal(sys.StreamTerminalSpec{

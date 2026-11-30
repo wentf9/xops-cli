@@ -29,7 +29,7 @@ func BuildPolicyForwardBindOptions(pol option.EffectivePolicy) (ports.ForwardBin
 	return opts, nil
 }
 
-// IsHardForwardActivationError 严格区分不可恢复的门控/审批/审计/熔断/参数/取消硬错误与运行期绑定失败；
+// IsHardForwardActivationError 严格区分不可恢复的门控/审批/审计/熔断/认证/主机信任/凭据/参数/取消硬错误与运行期绑定失败；
 // 门控与审计类硬错误单一委托 gate.IsGateError，确保在任何 ExitOnForwardFailure 设置下均立即 LIFO 回滚绝不吞并。
 func IsHardForwardActivationError(err error) bool {
 	if gate.IsGateError(err) {
@@ -39,6 +39,15 @@ func IsHardForwardActivationError(err error) bool {
 		context.Canceled,
 		context.DeadlineExceeded,
 		ports.ErrNilContext,
+		ports.ErrAuthFailed,
+		ports.ErrSignerUnavailable,
+		ports.ErrHostKeyUnknown,
+		ports.ErrHostKeyMismatch,
+		ports.ErrHostKeyRevoked,
+		ports.ErrVaultLocked,
+		ports.ErrSecretNotFound,
+		ports.ErrInteractionCanceled,
+		ports.ErrInteractionUnavailable,
 		ErrNilContext,
 		ErrInvalidRequest,
 		ErrServiceNotInitialized,

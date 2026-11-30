@@ -39,17 +39,19 @@ func runBatchExec(
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	req := engine.BatchExecRequest{
-		Targets:           resolvedTargets,
-		Selector:          selOpt,
-		CLIOptions:        parsed.cliOpts,
-		ExcludeNodes:      parsed.excludeNodes,
-		ExcludeTags:       parsed.excludeTags,
-		Command:           cmdPlan,
-		ExecutionOverride: execOverride,
-		Concurrency:       parsed.concurrency,
-		MaxOutputBytes:    parsed.maxOutputBytes.OrElse(0),
-		OutputDir:         parsed.outputDir,
-		FailFast:          parsed.failFast,
+		Targets:             resolvedTargets,
+		Selector:            selOpt,
+		CLIOptions:          parsed.cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+		ExcludeNodes:        parsed.excludeNodes,
+		ExcludeTags:         parsed.excludeTags,
+		Command:             cmdPlan,
+		ExecutionOverride:   execOverride,
+		Concurrency:         parsed.concurrency,
+		MaxOutputBytes:      parsed.maxOutputBytes.OrElse(0),
+		OutputDir:           parsed.outputDir,
+		FailFast:            parsed.failFast,
 	}
 	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.stream && !jsonOut)
 	return sshfmt.RenderBatchExecResult(rt, rep, runErr, jsonOut, streamed)
@@ -61,7 +63,12 @@ func resolveBatchTargets(ctx context.Context, client clikit.AutomationClient, sp
 	}
 	out := make([]engine.ResolvedTarget, 0, len(specs))
 	for _, spec := range specs {
-		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: spec, CLIOptions: cliOpts})
+		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
+			Target:              spec,
+			CLIOptions:          cliOpts,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		})
 		if err != nil {
 			return nil, err
 		}

@@ -3,41 +3,106 @@ package muxdaemon
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// applyDaemonPolicy 在启动 ControlMaster 与转发前解析目标四层策略（若 cfg.Target 尚未携带有效策略且后端支持），
+// applyDaemonPolicy 在启动 ControlMaster 与转发前解析目标四层策略（启用 AllowDNSResolve 与 AllowFullAdHocTier4），
 // 按 ClearAllForwardings 过滤非 TUN 转发（保留 -w TUN）并构造覆盖 Tier-1..4 的 ForwardBindOptions；
 // 同步保留显式 ControlMaster=no / ControlPath=none 约束，当过滤后既无剩余转发也无可用主控时在拨号前 fail-closed。
 func applyDaemonPolicy(ctx context.Context, backend daemonBackend, cfg Config, plan *muxStartPlan) error {
-	pol, err := resolveDaemonPolicy(ctx, backend, cfg, plan)
-	if err != nil {
-		return err
-	}
-	if err := applyResolvedForwardsAndBindOpts(cfg, pol, plan); err != nil {
-		return err
-	}
-	hasForwards := len(plan.forwards) > 0
-	// ClearAllForwardings=yes 清空转发后绝不可将 skipMaster 翻回 false，必须严守显式 ControlMaster=no / ControlPath=none。
-	plan.skipMaster = plan.skipMaster || plan.explicitMuxDisabled
-	plan.allowFwdOnlyFB = hasForwards && !plan.explicitMuxRequested
-	if daemonHasNoWork(*plan, pol) {
-		return engine.ErrControlMasterDisabled
-	}
-	return nil
+	_, err := applyDaemonPolicyResolved(ctx, backend, cfg, plan)
+	return err
 }
 
-func daemonHasNoWork(plan muxStartPlan, pol option.EffectivePolicy) bool {
-	if len(plan.forwards) > 0 {
+func applyDaemonPolicyResolved(ctx context.Context, backend daemonBackend, cfg Config, plan *muxStartPlan) (pol option.EffectivePolicy, err error) {
+	if plan.rc.Target.IsZero() {
+		plan.rc.AllowDNSResolve = true
+		plan.rc.AllowFullAdHocTier4 = true
+	}
+	pol, err = resolveDaemonPolicy(ctx, backend, cfg, plan)
+	if err != nil {
+		return pol, err
+	}
+	if err := applyResolvedForwardsAndBindOpts(cfg, pol, plan); err != nil {
+		return pol, err
+	}
+	hasFwds, err := effectiveHasPolicyForwards(pol)
+	if err != nil {
+		return pol, err
+	}
+	hasCmd, err := effectiveHasDetachedCommandWork(cfg, pol)
+	if err != nil {
+		return pol, err
+	}
+	hasWork := len(plan.forwards) > 0 || (!cfg.MasterOnly && (hasFwds || hasCmd))
+	// ClearAllForwardings=yes 清空转发后绝不可将 skipMaster 翻回 false，必须严守显式 ControlMaster=no / ControlPath=none。
+	plan.skipMaster = plan.skipMaster || plan.explicitMuxDisabled
+	plan.allowFwdOnlyFB = hasWork && !plan.explicitMuxRequested && !cfg.MasterOnly
+	if daemonHasNoWork(cfg, *plan, pol, hasWork) {
+		return pol, checkDaemonNoWorkError(cfg, *plan)
+	}
+	return pol, nil
+}
+
+func checkDaemonNoWorkError(cfg Config, plan muxStartPlan) error {
+	if len(cfg.Forwards) == 0 && len(cfg.CommandArgs) == 0 && strings.TrimSpace(cfg.Subsystem) == "" && !cfg.MasterOnly && !plan.explicitMuxRequested && !plan.explicitMuxDisabled {
+		if cfg.NoCommand {
+			return i18n.EF(engine.ErrInvalidRequest, i18n.KeyCLISSHNoCmdRequiresForward)
+		}
+		return i18n.EF(engine.ErrInvalidRequest, i18n.KeyCLISSHBgRequiresForward)
+	}
+	return engine.ErrControlMasterDisabled
+}
+
+func daemonHasNoWork(cfg Config, plan muxStartPlan, pol option.EffectivePolicy, hasWork bool) bool {
+	if !cfg.MasterOnly && hasWork {
 		return false
 	}
 	if plan.skipMaster {
 		return true
 	}
-	return pol.IsValid() && pol.Control().EffectiveMaster() == option.ControlMasterNo
+	if pol.IsValid() {
+		if !pol.Control().IsEnabled() {
+			return true
+		}
+		if !cfg.MasterOnly && !plan.explicitMuxRequested && pol.Control().EffectiveMaster() == option.ControlMasterAuto {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveHasPolicyForwards(pol option.EffectivePolicy) (bool, error) {
+	if !pol.IsValid() {
+		return false, nil
+	}
+	sshPlan, err := engine.PlanSSHPolicyActivation(pol, false)
+	if err != nil {
+		return false, err
+	}
+	return len(sshPlan.Forwards()) > 0, nil
+}
+
+func effectiveHasDetachedCommandWork(cfg Config, pol option.EffectivePolicy) (bool, error) {
+	if cfg.MasterOnly || cfg.NoCommand {
+		return false, nil
+	}
+	if len(cfg.CommandArgs) > 0 || strings.TrimSpace(cfg.Subsystem) != "" {
+		return true, nil
+	}
+	if !pol.IsValid() {
+		return false, nil
+	}
+	sshPlan, err := engine.PlanSSHPolicyActivation(pol, false)
+	if err != nil {
+		return false, err
+	}
+	return sshPlan.RemoteCommand().IsSome(), nil
 }
 
 func resolveDaemonPolicy(
@@ -54,21 +119,28 @@ func resolveDaemonPolicy(
 		return pol, nil
 	}
 	resolved, resolvedPol, err := resolver.ResolveTargetPolicy(ctx, engine.ResolveTargetRequest{
-		Target:     plan.rc.TargetSpec,
-		CLIOptions: plan.rc.CLIOptions,
+		Target:              plan.rc.TargetSpec,
+		CLIOptions:          plan.rc.CLIOptions,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
 	})
 	if err != nil {
 		return pol, err
 	}
-	if resolved.IsValid() {
-		plan.rc = engine.RemoteCall{TargetInput: engine.TargetInput{Target: resolved}}
+	if resolvedPol.IsValid() {
+		return resolvedPol, nil
 	}
-	return resolvedPol, nil
+	return resolved.Policy(), nil
 }
 
 func applyResolvedForwardsAndBindOpts(cfg Config, pol option.EffectivePolicy, plan *muxStartPlan) error {
+	if cfg.MasterOnly {
+		plan.forwards = nil
+	}
 	if pol.IsValid() {
-		plan.forwards = filterForwardsByClearAll(cfg.Forwards, pol.ClearAllForwardings())
+		if !cfg.MasterOnly {
+			plan.forwards = filterForwardsByClearAll(cfg.Forwards, pol.ClearAllForwardings())
+		}
 		bindOpts, err := engine.ForwardBindOptionsFromPolicy(pol)
 		if err != nil {
 			return err
@@ -76,7 +148,9 @@ func applyResolvedForwardsAndBindOpts(cfg Config, pol option.EffectivePolicy, pl
 		plan.bindOpts = algebraic.Some(bindOpts)
 		return nil
 	}
-	plan.forwards = filterForwardsByClearAll(cfg.Forwards, cfg.CLIOptions.ClearAllForwardings().OrElse(false))
+	if !cfg.MasterOnly {
+		plan.forwards = filterForwardsByClearAll(cfg.Forwards, cfg.CLIOptions.ClearAllForwardings().OrElse(false))
+	}
 	bindOpts, err := buildCLIForwardBindOptions(cfg.CLIOptions)
 	if err != nil {
 		return err
@@ -85,8 +159,6 @@ func applyResolvedForwardsAndBindOpts(cfg Config, pol option.EffectivePolicy, pl
 	return nil
 }
 
-// filterForwardsByClearAll 依 OpenSSH ClearAllForwardings 语义过滤后台守护转发列表：
-// clearAll==true 时清空端口/Unix 转发（ForwardLocal/ForwardRemote/ForwardDynamic），仅保留 -w TUN 转发。
 func filterForwardsByClearAll(specs []engine.ForwardSpec, clearAll bool) []engine.ForwardSpec {
 	if !clearAll || len(specs) == 0 {
 		return slices.Clone(specs)

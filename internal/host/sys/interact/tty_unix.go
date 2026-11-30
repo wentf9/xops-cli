@@ -13,32 +13,47 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func probeFileTTYOS(in, out *os.File) (bool, error) {
+func probeFileTTYOS(in, out *os.File) ttyAvailability {
 	if in == nil || out == nil {
-		return false, nil
+		return ttyUnavailable
 	}
 	_, inErr := unix.IoctlGetTermios(int(in.Fd()), ioctlReadTermios)
 	runtime.KeepAlive(in)
 	if inErr != nil {
-		return false, nil
+		return ttyUnavailable
 	}
 	_, outErr := unix.IoctlGetTermios(int(out.Fd()), ioctlReadTermios)
 	runtime.KeepAlive(out)
-	return outErr == nil, nil
+	if outErr != nil {
+		return ttyUnavailable
+	}
+	return ttyAvailable
 }
 
-func probeControllingTTYOS() (bool, error) {
+func probeControllingTTYOS() ttyAvailability {
 	fd, err := unix.Open("/dev/tty", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, nil
+		return ttyUnavailable
 	}
 	defer func() { _ = unix.Close(fd) }()
-	_, tErr := unix.IoctlGetTermios(fd, ioctlReadTermios)
-	return tErr == nil, nil
+	if _, tErr := unix.IoctlGetTermios(fd, ioctlReadTermios); tErr != nil {
+		return ttyUnavailable
+	}
+	return ttyAvailable
+}
+
+func probeLiveTTYOS(in, out *os.File, allowDevTTY bool) ttyAvailability {
+	if probeFileTTYOS(in, out) == ttyAvailable {
+		return ttyAvailable
+	}
+	if allowDevTTY {
+		return probeControllingTTYOS()
+	}
+	return ttyUnavailable
 }
 
 func promptTTYLineOS(ctx context.Context, in, out *os.File, allowDevTTY bool, prompt string, noEcho bool) ([]byte, error) {
-	if isTTY, _ := probeFileTTYOS(in, out); isTTY {
+	if probeFileTTYOS(in, out) == ttyAvailable {
 		defer runtime.KeepAlive(in)
 		defer runtime.KeepAlive(out)
 		return readPromptFromUnixFDs(ctx, int(in.Fd()), int(out.Fd()), prompt, noEcho)

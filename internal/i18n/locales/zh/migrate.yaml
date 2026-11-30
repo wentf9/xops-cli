@@ -56,7 +56,6 @@ migrate.transform.failed: "旧版配置转换失败"
 migrate.transform.blocking_issues: "迁移被 {count} 项未解决的不兼容问题阻断"
 migrate.transform.guardrail_disabled: "v2 已移除 guardrail.disabled=true，将安全收紧为启用护栏"
 migrate.transform.guardrail_fallback: "v2 已移除 guardrail.no_elicit_fallback={value}，将安全收紧为失败关闭审批/拒绝"
-migrate.transform.canonicalize_ignored: "v2 暂不支持 {scope} 中的 OpenSSH 选项 {option}，迁移时将被忽略"
 migrate.transform.legacy_store_rehome: "旧版存储 {store}（类型 {kind}）在 v2 中不再原生支持；请将凭据迁入其他 v2 存储或转换为 external_helper v2"
 migrate.transform.missing_fingerprint: "身份 {identity} 配置了 passphrase_ref 但缺少 key_fingerprint 且本地推导失败；请手工提供指纹或剥离 passphrase_ref"
 migrate.transform.id_remapped: "{kind} 标识符 {old_id} 不符合 v2 严格 ASCII 规范，将确定性重映射为 {new_id}"
@@ -154,7 +153,7 @@ migrate.cli.help.plan: |
   选项：
     --source <path>                   旧版 xops_config.yaml 路径（默认依次探测 XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml）
     --target-dir <dir>                目标 v2 状态目录（默认 XOPS_HOME 或 ~/.xops）
-    --allow-lossy                     允许安全收紧、忽略 canonicalize_* 选项及 ASCII 标识符重映射
+    --allow-lossy                     允许安全收紧及 ASCII 标识符重映射
     --rehome-legacy-stores <store>    将旧版 pass/helper 存储中的凭据迁入指定 v2 存储
     --keep-helpers-as-v2              将旧版 helper v1 存储声明转换为 v2 external_helper
     --include-expired                 在迁移计划中包含旧版离线库中已过期的条目
@@ -171,7 +170,7 @@ migrate.cli.help.apply: |
     --target-dir <dir>                目标 v2 状态目录（默认 XOPS_HOME 或 ~/.xops）
     --overwrite                       允许覆盖目标目录中已存在的 v2 config.yaml 或凭据库状态
     --copy-known-hosts                若目标目录缺失 known_hosts，则只读复制旧版 known_hosts
-    --allow-lossy                     允许安全收紧、忽略 canonicalize_* 选项及 ASCII 标识符重映射
+    --allow-lossy                     允许安全收紧及 ASCII 标识符重映射
     --rehome-legacy-stores <store>    将旧版 pass/helper 存储中的凭据迁入指定 v2 存储
     --keep-helpers-as-v2              将旧版 helper v1 存储声明转换为 v2 external_helper
     --include-expired                 迁移而非跳过旧版离线库中已过期的条目

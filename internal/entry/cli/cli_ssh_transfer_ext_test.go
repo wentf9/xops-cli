@@ -56,19 +56,46 @@ func TestParseSSHArgs_ExtendedOpenSSHFlags(t *testing.T) {
 	}
 
 	stdioParsed, err := cli.ParseSSHArgs([]string{"-W", "10.0.0.5:443", "bastion"})
-	if err != nil || !stdioParsed.StdioForward.IsSome() {
-		t.Fatalf("-W 解析失败: fwd=%v err=%v", stdioParsed.StdioForward, err)
+	if err != nil || stdioParsed.StdioForward != "10.0.0.5:443" {
+		t.Fatalf("-W 解析失败: fwd=%q err=%v", stdioParsed.StdioForward, err)
 	}
+	stdioTmpl, err := cli.ParseSSHArgs([]string{"-W", "%h:%p", "bastion"})
+	if err != nil || stdioTmpl.StdioForward != "%h:%p" {
+		t.Fatalf("-W 模板解析失败: fwd=%q err=%v", stdioTmpl.StdioForward, err)
+	}
+	assertSSHBackgroundArgs(t)
+	assertBadSSHArgsCases(t)
+}
 
+func assertSSHBackgroundArgs(t *testing.T) {
+	t.Helper()
+	bgCmd, err := cli.ParseSSHArgs([]string{"-f", "host", "echo", "hi"})
+	if err != nil || !bgCmd.Background || len(bgCmd.CommandArgs) != 2 {
+		t.Fatalf("-f host cmd 应允许解析: parsed=%+v err=%v", bgCmd, err)
+	}
+	bgCfgOnly, err := cli.ParseSSHArgs([]string{"-f", "host"})
+	if err != nil || !bgCfgOnly.Background {
+		t.Fatalf("-f host（配置级转发）应允许解析: parsed=%+v err=%v", bgCfgOnly, err)
+	}
+}
+
+func assertBadSSHArgsCases(t *testing.T) {
+	t.Helper()
 	for _, bad := range [][]string{
 		{"-O", "bogus", "host"},
 		{"-W", "not-a-hostport", "host"},
+		{"-W", "", "host"},
+		{"-W", "%h:%p", "-N", "host"},
+		{"-W", "%h:%p", "-f", "host"},
+		{"-W", "%h:%p", "-O", "check", "host"},
+		{"-W", "%h:%p", "-G", "host"},
+		{"-W", "%h:%p", "host", "id"},
+		{"-G", "host", "id"},
+		{"-G", "-f", "host"},
 		{"-L", "bad", "host"},
 		{"-w", "bad:0", "host"},
 		{"--tun-mode", "l4", "host"},
 		{"--policy", "invalid", "host"},
-		{"-f", "host", "echo", "hi"},
-		{"-f", "host"},
 		{"-f", "-O", "check", "host"},
 	} {
 		if _, err := cli.ParseSSHArgs(bad); !errors.Is(err, cli.ErrUsage) {
@@ -118,13 +145,14 @@ func assertSSHJSONAndMuxControl(t *testing.T) {
 		t.Fatalf("ssh -O proxy 失败: code=%d out=%q", code, hProxy.stdout.String())
 	}
 
-	// 3) -W 严格 fail-closed 返回 ErrUnsupported (255)。
+	// 3) -W 路由至 RunStdioForward 并透传原始模板（含 %h:%p）与 AllowDNSResolve/AllowFullAdHocTier4。
 	hW := newFullAppHarness(t, nil, nil)
-	if code := hW.app.Run(context.Background(), []string{"ssh", "-W", "10.0.0.5:443", "--json", "bastion"}); code != 255 {
-		t.Fatalf("ssh -W 应 fail-closed 返回 255，实际=%d", code)
+	if code := hW.app.Run(context.Background(), []string{"ssh", "-W", "%h:%p", "--json", "bastion"}); code != 0 {
+		t.Fatalf("ssh -W 路由失败: code=%d stderr=%q", code, hW.stderr.String())
 	}
-	if !strings.Contains(hW.stdout.String(), `"error_code":"unsupported"`) {
-		t.Fatalf("ssh -W JSON 应标明 unsupported: %q", hW.stdout.String())
+	if !hW.eng.hasCall("RunStdioForward") || hW.eng.lastStdioReq.TargetTemplate != "%h:%p" ||
+		!hW.eng.lastStdioReq.AllowDNSResolve || !hW.eng.lastStdioReq.AllowFullAdHocTier4 {
+		t.Fatalf("ssh -W 请求字段失配: %+v", hW.eng.lastStdioReq)
 	}
 }
 

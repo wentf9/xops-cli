@@ -145,6 +145,20 @@ func lookupSFTPTUIInteract(id string) string {
 		return "stop forward {addr} failed"
 	case "muxdaemon.err.stop_master_failed":
 		return "stop control master {socket} failed"
+	case "muxdaemon.err.handshake_failed":
+		return "detached mux handshake failed"
+	case "muxdaemon.err.handshake_version":
+		return "unsupported detached mux handshake version {version}"
+	case "muxdaemon.err.handshake_decode":
+		return "failed to decode detached mux handshake payload"
+	case "muxdaemon.err.handshake_encode":
+		return "failed to encode detached mux handshake payload"
+	case "muxdaemon.err.handshake_payload_limit":
+		return "detached mux handshake payload exceeds limit of {max} bytes"
+	case "muxdaemon.err.detach_failed":
+		return "failed to detach mux daemon from controlling terminal"
+	case "muxdaemon.err.no_work":
+		return "detached mux daemon has no active control master, forwards, or remote command"
 	case "tui.err.nil_context":
 		return "tui: context must not be nil"
 	case "tui.err.invalid_config":
@@ -319,6 +333,13 @@ func errorKeysSFTPTUIInteract() []string {
 		"muxdaemon.err.nil_done_chan",
 		"muxdaemon.err.stop_forward_failed",
 		"muxdaemon.err.stop_master_failed",
+		"muxdaemon.err.handshake_failed",
+		"muxdaemon.err.handshake_version",
+		"muxdaemon.err.handshake_decode",
+		"muxdaemon.err.handshake_encode",
+		"muxdaemon.err.handshake_payload_limit",
+		"muxdaemon.err.detach_failed",
+		"muxdaemon.err.no_work",
 		"tui.err.nil_context",
 		"tui.err.invalid_config",
 		"tui.err.invalid_event",

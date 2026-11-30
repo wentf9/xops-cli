@@ -11,18 +11,27 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-F）。
-// 当 flagChar 属于共用选项集时更新 layer/cfgFile 并返回 (true, nil)；否则返回 (false, nil)。
-func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer, cfgFile *string) (bool, error) {
+// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-F/-c/-4/-6）。
+// 返回值三元组为 (handled, consumedRest, err)：
+//   - 带值选项（-p/-l/-i/-J/-o/-F/-c）消费余串或下一参数并返回 (true, true, err)；
+//   - 无参布尔标志（-4/-6）仅折叠 AddressFamily 并返回 (true, false, err)，绝不吞掉短选项簇尾部字符；
+//   - 非共用短选项返回 (false, false, nil)。
+func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer, cfgFile *string) (handled, consumedRest bool, err error) {
 	switch flagChar {
-	case 'p', 'l', 'i', 'J', 'o', 'F':
+	case '4':
+		*layer = layer.WithAddressFamily(option.AddressFamilyInet)
+		return true, false, nil
+	case '6':
+		*layer = layer.WithAddressFamily(option.AddressFamilyInet6)
+		return true, false, nil
+	case 'p', 'l', 'i', 'J', 'o', 'F', 'c':
 		val, err := cur.ConsumeShortArg(flagChar, remainder)
 		if err != nil {
-			return false, err
+			return true, true, err
 		}
-		return true, applySSHValueFlag(flagChar, val, layer, cfgFile)
+		return true, true, applySSHValueFlag(flagChar, val, layer, cfgFile)
 	default:
-		return false, nil
+		return false, false, nil
 	}
 }
 
@@ -40,6 +49,8 @@ func applySSHValueFlag(flagChar byte, val string, layer *option.OptionLayer, cfg
 		return ApplyRawOption(layer, val)
 	case 'F':
 		return SetConfigFile(cfgFile, val)
+	case 'c':
+		return ApplyOptionKV(layer, "Ciphers", val, "-c")
 	default:
 		return i18n.EF(ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.Str("flag", string(flagChar)))
 	}
@@ -77,7 +88,8 @@ func ApplyRawOption(layer *option.OptionLayer, directive string) error {
 }
 
 // ParseForwardFlagSpec 按 OpenSSH `-L` / `-R` / `-D` 语法解析强类型 engine.ForwardSpec：
-//   - `-D`: `[bind_address:]port`（省略 bind_address 默认 127.0.0.1）；
+//   - `-D`: `[bind_address:]port`（省略 bind_address 默认 127.0.0.1）或 `/path/to/socks.sock` 本地 Unix 套接字；
+//   - `-R`: 支持常规远端转发与 `[bind_address:]port` 反向动态 SOCKS5 转发；
 //   - `-L` / `-R`: `[bind_address:]port:host:hostport`、`[bind_address:]port:remote_socket`、
 //     `local_socket:host:hostport`、`local_socket:remote_socket`（完整支持方括号 IPv6 与 StreamLocal 混合端点）。
 func ParseForwardFlagSpec(dir engine.ForwardDirection, raw string) (spec engine.ForwardSpec, err error) {
@@ -86,6 +98,9 @@ func ParseForwardFlagSpec(dir engine.ForwardDirection, raw string) (spec engine.
 		return spec, i18n.EF(ErrUsage, i18n.KeyCLIForwardEmpty)
 	}
 	if dir == engine.ForwardDynamic {
+		if isUnixSocketSpec(trimmed) {
+			return engine.NewTypedForwardSpec(engine.ForwardDynamic, engine.ForwardEndpointUnix, trimmed, engine.ForwardEndpointInvalid, "")
+		}
 		bindAddr, bErr := normalizeTCPBindAddr(trimmed)
 		if bErr != nil {
 			return spec, bErr
@@ -104,18 +119,17 @@ func ParseForwardFlagSpec(dir engine.ForwardDirection, raw string) (spec engine.
 
 func buildLocalOrRemoteForwardSpec(dir engine.ForwardDirection, parts []string, raw string) (spec engine.ForwardSpec, err error) {
 	switch len(parts) {
-	case 2:
-		if isUnixSocketSpec(parts[0]) && isUnixSocketSpec(parts[1]) {
-			return engine.NewTypedForwardSpec(dir, engine.ForwardEndpointUnix, parts[0], engine.ForwardEndpointUnix, parts[1])
-		}
-		if !isUnixSocketSpec(parts[0]) && isUnixSocketSpec(parts[1]) {
+	case 1:
+		if dir == engine.ForwardRemote && !isUnixSocketSpec(parts[0]) {
 			bindAddr, bErr := joinTCPHostPort("127.0.0.1", parts[0], true)
 			if bErr != nil {
 				return spec, i18n.WrapS(ErrUsage, bErr, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
 			}
-			return engine.NewTypedForwardSpec(dir, engine.ForwardEndpointTCP, bindAddr, engine.ForwardEndpointUnix, parts[1])
+			return engine.NewTypedForwardSpec(engine.ForwardRemote, engine.ForwardEndpointTCP, bindAddr, engine.ForwardEndpointInvalid, "")
 		}
 		return spec, i18n.EF(ErrUsage, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
+	case 2:
+		return parseTwoPartForward(dir, parts, raw)
 	case 3:
 		return parseThreePartForward(dir, parts, raw)
 	case 4:
@@ -131,6 +145,27 @@ func buildLocalOrRemoteForwardSpec(dir engine.ForwardDirection, parts []string, 
 	default:
 		return spec, i18n.EF(ErrUsage, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
 	}
+}
+
+func parseTwoPartForward(dir engine.ForwardDirection, parts []string, raw string) (spec engine.ForwardSpec, err error) {
+	if isUnixSocketSpec(parts[0]) && isUnixSocketSpec(parts[1]) {
+		return engine.NewTypedForwardSpec(dir, engine.ForwardEndpointUnix, parts[0], engine.ForwardEndpointUnix, parts[1])
+	}
+	if !isUnixSocketSpec(parts[0]) && isUnixSocketSpec(parts[1]) {
+		bindAddr, bErr := joinTCPHostPort("127.0.0.1", parts[0], true)
+		if bErr != nil {
+			return spec, i18n.WrapS(ErrUsage, bErr, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
+		}
+		return engine.NewTypedForwardSpec(dir, engine.ForwardEndpointTCP, bindAddr, engine.ForwardEndpointUnix, parts[1])
+	}
+	if dir == engine.ForwardRemote && !isUnixSocketSpec(parts[0]) && !isUnixSocketSpec(parts[1]) {
+		bindAddr, bErr := joinTCPHostPort(parts[0], parts[1], true)
+		if bErr != nil {
+			return spec, i18n.WrapS(ErrUsage, bErr, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
+		}
+		return engine.NewTypedForwardSpec(engine.ForwardRemote, engine.ForwardEndpointTCP, bindAddr, engine.ForwardEndpointInvalid, "")
+	}
+	return spec, i18n.EF(ErrUsage, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", raw))
 }
 
 func parseThreePartForward(dir engine.ForwardDirection, parts []string, raw string) (spec engine.ForwardSpec, err error) {

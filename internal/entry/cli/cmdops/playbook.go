@@ -98,6 +98,8 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 			Playbook:                pb,
 			Targets:                 targets,
 			CLIOptions:              parsed.cliOpts,
+			AllowDNSResolve:         true,
+			AllowFullAdHocTier4:     true,
 			DefaultProfile:          profOpt,
 			Privilege:               privOpt,
 			PrivilegePasswordRef:    parsed.privPassRef,
@@ -118,7 +120,12 @@ func resolvePlaybookTargets(ctx context.Context, client clikit.AutomationClient,
 	}
 	out := make([]engine.ResolvedTarget, 0, len(specs))
 	for _, spec := range specs {
-		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: spec, CLIOptions: cliOpts})
+		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
+			Target:              spec,
+			CLIOptions:          cliOpts,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		})
 		if err != nil {
 			return nil, err
 		}

@@ -27,6 +27,7 @@ type fakeFullEngine struct {
 	mu sync.Mutex
 
 	runSSHFn      func(context.Context, engine.RunSSHRequest) (execution.ExecutionOutcome, error)
+	runStdioFn    func(context.Context, engine.StdioForwardRequest) (execution.ExecutionOutcome, error)
 	execFn        func(context.Context, engine.ExecRequest) (execution.ExecutionOutcome, error)
 	execPrivFn    func(context.Context, engine.PrivilegeExecRequest) (execution.ExecutionOutcome, error)
 	batchExecFn   func(context.Context, engine.BatchExecRequest) (engine.BatchExecReport, error)
@@ -50,6 +51,12 @@ type fakeFullEngine struct {
 	lastFwdReqs        []engine.StartForwardRequest
 	lastMasterReq      engine.ControlMasterRequest
 	lastMuxReq         engine.MuxControlRequest
+	lastStdioReq       engine.StdioForwardRequest
+	lastSubsystemReq   engine.SubsystemRequest
+	lastLocalCmdReq    engine.LocalCommandRequest
+	lastResolveReq     engine.ResolveTargetRequest
+	muxConnInfoFn      func(context.Context, engine.MuxControlRequest) (engine.MuxConnInfo, error)
+	muxChannelsFn      func(context.Context, engine.MuxControlRequest) (engine.ActiveChannelSnapshot, error)
 	lastUploadReq      engine.SCPUploadRequest
 	lastDownloadReq    engine.SCPDownloadRequest
 	lastImportReq      engine.ImportRequest
@@ -73,6 +80,8 @@ type fakeFullEngine struct {
 
 var (
 	_ clikit.SSHClient        = (*fakeFullEngine)(nil)
+	_ clikit.SSHCompatClient  = (*fakeFullEngine)(nil)
+	_ clikit.MuxInspectClient = (*fakeFullEngine)(nil)
 	_ clikit.AutomationClient = (*fakeFullEngine)(nil)
 	_ clikit.TransferClient   = (*fakeFullEngine)(nil)
 	_ clikit.InventoryClient  = (*fakeFullEngine)(nil)
@@ -118,9 +127,59 @@ func (f *fakeFullEngine) RunSSH(ctx context.Context, req engine.RunSSHRequest) (
 	return out, nil
 }
 
-func (f *fakeFullEngine) ResolveTarget(_ context.Context, _ engine.ResolveTargetRequest) (res engine.ResolvedTarget, err error) {
+func (f *fakeFullEngine) ResolveTarget(_ context.Context, req engine.ResolveTargetRequest) (res engine.ResolvedTarget, err error) {
 	f.record("ResolveTarget")
+	f.lastResolveReq = req
 	return res, nil
+}
+
+func (f *fakeFullEngine) RunStdioForward(ctx context.Context, req engine.StdioForwardRequest) (execution.ExecutionOutcome, error) {
+	f.record("RunStdioForward")
+	f.lastStdioReq = req
+	if f.runStdioFn != nil {
+		return f.runStdioFn(ctx, req)
+	}
+	if req.Stdout != nil {
+		_, _ = io.WriteString(req.Stdout, "stdio-ok")
+	}
+	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	return out, nil
+}
+
+func (f *fakeFullEngine) RunSubsystem(_ context.Context, req engine.SubsystemRequest) (execution.ExecutionOutcome, error) {
+	f.record("RunSubsystem")
+	f.lastSubsystemReq = req
+	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	return out, nil
+}
+
+func (f *fakeFullEngine) ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (res engine.ProcessResult, err error) {
+	f.record("ExecuteLocalCommand")
+	f.lastLocalCmdReq = req
+	if req.OnAuthorized != nil {
+		if _, err = req.OnAuthorized(ctx); err != nil {
+			return res, err
+		}
+	}
+	return engine.NewProcessResult(engine.ProcessResultSpec{ExitStatus: execution.NewExitCode(0)})
+}
+
+func (f *fakeFullEngine) QueryMuxConnInfo(ctx context.Context, req engine.MuxControlRequest) (info engine.MuxConnInfo, err error) {
+	f.record("QueryMuxConnInfo")
+	f.lastMuxReq = req
+	if f.muxConnInfoFn != nil {
+		return f.muxConnInfoFn(ctx, req)
+	}
+	return info, nil
+}
+
+func (f *fakeFullEngine) QueryMuxChannels(ctx context.Context, req engine.MuxControlRequest) (snap engine.ActiveChannelSnapshot, err error) {
+	f.record("QueryMuxChannels")
+	f.lastMuxReq = req
+	if f.muxChannelsFn != nil {
+		return f.muxChannelsFn(ctx, req)
+	}
+	return snap, nil
 }
 
 func (f *fakeFullEngine) Exec(ctx context.Context, req engine.ExecRequest) (execution.ExecutionOutcome, error) {

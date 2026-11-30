@@ -82,23 +82,33 @@ func parsePlaybookFlag(cur *clikit.FlagCursor, out *playbookArgs) error {
 		return parsePlaybookLongFlag(cur, out)
 	}
 	tok := cur.Next()
-	cluster := tok[1:]
-	if cluster == "" {
-		return nil
-	}
-	ch := cluster[0]
-	if ch == 'h' {
-		if len(cluster) > 1 {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+	return parsePlaybookShortCluster(cur, tok[1:], out)
+}
+
+func parsePlaybookShortCluster(cur *clikit.FlagCursor, cluster string, out *playbookArgs) error {
+	for i := 0; i < len(cluster); i++ {
+		ch := cluster[i]
+		if ch == 'h' {
+			if cluster[i+1:] != "" {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+			}
+			out.common.ShowHelp = true
+			return nil
 		}
-		out.common.ShowHelp = true
-		return nil
+		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile)
+		if err != nil {
+			return err
+		}
+		if handled {
+			if consumedRest {
+				return nil
+			}
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(cluster[i:])
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 	}
-	if ok, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[1:], &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
-		return err
-	}
-	r, _ := utf8.DecodeRuneInString(cluster)
-	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+	return nil
 }
 
 func parsePlaybookLongFlag(cur *clikit.FlagCursor, out *playbookArgs) error {

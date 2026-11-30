@@ -26,6 +26,10 @@ type EngineInitOptions struct {
 	PolicyProfile engine.PolicyProfile
 	// Locale 为当前 CLI 生效的界面语言（供组合根同步宿主交互适配器 Localizer；零值表示沿用默认）。
 	Locale domi18n.Locale
+	// DiagnosticSink 为可选的 -v/-vv/-vvv 轻量脱敏诊断输出通道（nil 表示零开销禁用；ADR-019 C3）。
+	DiagnosticSink engine.DiagnosticSink
+	// Quiet 为 true 时表示命令行最终生效了 `-q` 静默标志。
+	Quiet bool
 }
 
 // EngineHandle 封装按需创建的运行期引擎及其确定性逆序关闭回调。
@@ -61,6 +65,8 @@ type Runtime struct {
 	// 全命令行末次生效 `--json` 开关；为 Some 时跨全局/中置/子命令强制服从末次覆盖语义，
 	// 为 None 时回退为 Global.JSON || localJSON 以兼容直接构造 Runtime 的单元测试。
 	PreScannedJSON algebraic.Option[bool]
+	// diagFlush 为作用域 DiagnosticWriter 绑定的同步排空屏障，确保最终错误与退出诊断严格排在尾部诊断之后。
+	diagFlush func()
 }
 
 // EnsureLocalizer 返回可用的不可变 Localizer；作为纯渲染路径兜底辅助，当 loc 为 nil 或无效时从内置词库回退英文
@@ -223,7 +229,7 @@ func (r *Runtime) WithEngine(ctx context.Context, opts EngineInitOptions, failCo
 		}
 	}()
 	effHint := r.effectiveLegacyConfigHint(handle)
-	if !jsonOut && !r.SuppressLegacyHint && effHint != "" {
+	if !jsonOut && !opts.Quiet && !r.SuppressLegacyHint && effHint != "" {
 		r.WriteErr(r.Loc().T(i18n.KeyCLILegacyConfigHint, i18n.BoundStr("path", security.SanitizePromptText(effHint))))
 	}
 	prevHint := r.LegacyConfigHintPath
@@ -248,13 +254,19 @@ func (r *Runtime) closeHandle(ctx context.Context, handle EngineHandle) error {
 	return handle.Runner.Close(closeCtx)
 }
 
-// WriteErr 向 Stderr 输出带统一 `xops: ` 前缀的单行诊断文本。
+// WriteErr 向 Stderr 输出带统一 `xops: ` 前缀的单行诊断文本；若绑定了活跃 DiagnosticWriter 则先同步排空缓冲。
 func (r *Runtime) WriteErr(msg string) {
+	if r != nil && r.diagFlush != nil {
+		r.diagFlush()
+	}
 	_, _ = fmt.Fprintf(r.Stderr, "xops: %s\n", strings.TrimSpace(msg))
 }
 
 // Fail 按当前输出模式与生效语言渲染错误诊断（JSON 模式写入规范 ErrorEnvelope，文本模式写 Stderr）并返回退出码。
 func (r *Runtime) Fail(exitCode int, jsonOut bool, err error) int {
+	if r != nil && r.diagFlush != nil {
+		r.diagFlush()
+	}
 	if exitCode == ExitOK {
 		exitCode = ExitGeneral
 	}

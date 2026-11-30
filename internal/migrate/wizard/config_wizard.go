@@ -119,9 +119,6 @@ func resolveNextConfigCategory(
 	if hasGuardrailBlocking(plan.Report) && !opts.AcceptGuardrailTighten {
 		return true, promptGuardrailTighten(ctx, prompter, out, loc, plan.Report, opts)
 	}
-	if plan.Report.HasBlockingCategory(transform.IncompatCanonicalizeOption) && !opts.IgnoreCanonicalize {
-		return true, promptCanonicalizeIgnore(ctx, prompter, out, loc, plan.Report, opts)
-	}
 	if plan.Report.HasBlockingCategory(transform.IncompatLegacyStore) {
 		return promptLegacyStoreAction(ctx, legacy, prompter, out, loc, plan, opts)
 	}
@@ -159,29 +156,6 @@ func promptGuardrailTighten(
 		return ErrCanceled
 	}
 	opts.AcceptGuardrailTighten = true
-	return nil
-}
-
-func promptCanonicalizeIgnore(
-	ctx context.Context,
-	prompter Prompter,
-	out io.Writer,
-	loc *i18n.Localizer,
-	rep transform.MigrationReport,
-	opts *transform.ConfigTransformOptions,
-) error {
-	if err := writeFindingsByCategories(out, loc, rep, transform.SeverityBlocking,
-		transform.IncompatCanonicalizeOption); err != nil {
-		return err
-	}
-	ok, err := prompter.Confirm(ctx, loc.T(i18n.KeyMigrateWizardConfirmLossy), false)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ErrCanceled
-	}
-	opts.IgnoreCanonicalize = true
 	return nil
 }
 

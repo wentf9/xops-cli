@@ -28,7 +28,7 @@ var (
 	_ encoding.TextUnmarshaler = (*SecretPurpose)(nil)
 )
 
-// IncompatCategory 标识迁移转换过程中识别到的残余不兼容项与诊断分类（覆盖 ADR-018 §5.3 全 7 类不兼容项）；
+// IncompatCategory 标识迁移转换过程中识别到的残余不兼容项与诊断分类（覆盖 ADR-018 §5.3 6 类不兼容项）；
 // 零值 IncompatCategoryInvalid 严格失败关闭。
 //
 //xops:failclosed
@@ -41,8 +41,6 @@ const (
 	IncompatGuardrailDisabled IncompatCategory = "guardrail_disabled"
 	// IncompatGuardrailFallback 表示旧配置声明 no_elicit_fallback: allow|downgrade，v2 将强制收紧为 fail-closed。
 	IncompatGuardrailFallback IncompatCategory = "guardrail_fallback"
-	// IncompatCanonicalizeOption 表示旧配置使用 v2 暂不支持的 5 项 canonicalize_* OpenSSH 选项。
-	IncompatCanonicalizeOption IncompatCategory = "canonicalize_option"
 	// IncompatLegacyStore 表示旧配置使用 type: pass 或 type: helper (v1) 外部凭据存储。
 	IncompatLegacyStore IncompatCategory = "legacy_store"
 	// IncompatMissingFingerprint 表示私钥身份含 passphrase_ref 但缺有效 key_fingerprint 且本地无法补算。
@@ -66,7 +64,7 @@ const (
 // IsValid 报告分类是否为已登记有效值（零值返回 false）。
 func (c IncompatCategory) IsValid() bool {
 	switch c {
-	case IncompatGuardrailDisabled, IncompatGuardrailFallback, IncompatCanonicalizeOption,
+	case IncompatGuardrailDisabled, IncompatGuardrailFallback,
 		IncompatLegacyStore, IncompatMissingFingerprint, IncompatIdentifierRemap,
 		IncompatPlaybookTemplate, IncompatPlaybookSudoCopy, IncompatPlaybookHostsTarget,
 		IncompatIgnoredField, IncompatInvalidReference, IncompatFingerprintDerived:
@@ -233,13 +231,11 @@ type ConfigTransformOptions struct {
 	TargetVaultKeyPath string
 	// TargetOfflineVaultDir 指定 v2 offline_aead 离线库目标目录（如 <targetDir>/vault）。
 	TargetOfflineVaultDir string
-	// AllowLossy 为非交互/CI 放行开关：放行安全收紧、canonicalize_* 忽略、标识符重映射与无法补算指纹时剥离 passphrase_ref。
+	// AllowLossy 为非交互/CI 放行开关：放行安全收紧、标识符重映射与无法补算指纹时剥离 passphrase_ref。
 	// 注意：不放行 pass/helper v1 存储（须显式指定 RehomeLegacyStoresTarget 或 KeepHelpersAsV2）。
 	AllowLossy bool
 	// AcceptGuardrailTighten 分项同意将 guardrail.disabled/no_elicit_fallback 收紧为 fail-closed。
 	AcceptGuardrailTighten bool
-	// IgnoreCanonicalize 分项同意忽略 v2 暂不支持的 5 项 canonicalize_* OpenSSH 选项。
-	IgnoreCanonicalize bool
 	// AcceptIDRemap 分项同意将非法或冲突的旧标识符确定性重映射为合规 ASCII 标识。
 	AcceptIDRemap bool
 	// StripUnresolvedPassphraseRef 分项同意在无法补算 key_fingerprint 时剥离 passphrase_ref 并保留 key_path。

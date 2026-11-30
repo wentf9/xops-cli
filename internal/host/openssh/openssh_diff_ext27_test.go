@@ -405,7 +405,7 @@ func verifyDiffUnmatchedInvalidExtended(t *testing.T, sshBin string) {
 }
 
 // TestExtended27DirectivesPureUnitAndStream 不依赖外部 ssh 二进制，
-// 验证全部 27 项扩展指令在 ConfigSource 与 ParseConfigStream 下的解析、折叠及跳过 canonicalize_* 5 项的稳定性。
+// 验证全部 27 项扩展指令与 5 项 Canonicalize* 指令在 ParseConfigStream 下的解析与折叠稳定性。
 func TestExtended27DirectivesPureUnitAndStream(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	rawCfg := `
@@ -461,6 +461,14 @@ Host stream-27
 		l.SessionType().OrElse(option.SessionTypeUnset) != option.SessionTypeNone ||
 		!l.ForkAfterAuthentication().OrElse(false) {
 		t.Fatalf("ParseConfigStream 扩展 27 项字段失配: %+v", l)
+	}
+	if l.CanonicalizeHostname().OrElse(option.CanonicalizeUnset) != option.CanonicalizeYes ||
+		!slices.Equal(l.CanonicalDomains().Items(), []string{"corp.local"}) ||
+		!l.CanonicalizeFallbackLocal().OrElse(false) ||
+		l.CanonicalizeMaxDots().OrElse(-1) != 1 ||
+		!slices.Equal(l.CanonicalizePermittedCNAMEs().RawItems(), []string{"*.a:*.b"}) {
+		t.Fatalf("ParseConfigStream 5 项 Canonicalize* 字段失配: mode=%v domains=%v fb=%v dots=%v cnames=%v",
+			l.CanonicalizeHostname(), l.CanonicalDomains(), l.CanonicalizeFallbackLocal(), l.CanonicalizeMaxDots(), l.CanonicalizePermittedCNAMEs())
 	}
 	if _, err := openssh.ParseConfigStream("bad-pref.conf", []byte("Host ok\n  PreferredAuthentications bogus\n"), algebraic.None[ports.LocalIdentityInfo]()); !errors.Is(err, openssh.ErrInvalidConfig) {
 		t.Fatalf("非法 PreferredAuthentications 期望 ErrInvalidConfig, 实际=%v", err)

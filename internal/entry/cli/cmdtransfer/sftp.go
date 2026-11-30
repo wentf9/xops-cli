@@ -18,6 +18,7 @@ import (
 type sftpArgs struct {
 	sub            string
 	common         clikit.CommonFlags
+	diag           clikit.DiagnosticFlags
 	cliOpts        option.OptionLayer
 	initialDir     string
 	followSymlinks bool
@@ -59,12 +60,12 @@ func RunSFTP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return runSFTPInteractive(ctx, rt, parsed, jsonOut)
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) int {
+	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		client, err := requireTransferClient(runner)
 		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return dispatchSFTPOp(ctx, rt, client, parsed, jsonOut)
+		return dispatchSFTPOp(ctx, scopedRT, client, parsed, jsonOut)
 	})
 }
 
@@ -86,20 +87,25 @@ func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs
 			initialDir = dirPart
 		}
 	}
-	req := clikit.SFTPShellStartRequest{
-		InitOptions: rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy),
-		Locale:      rt.EffectiveLocale(),
-		TargetSpec:  targetSpec,
-		CLIOptions:  parsed.cliOpts,
-		InitialDir:  initialDir,
-		Stdin:       rt.Stdin,
-		Stdout:      rt.Stdout,
-		Stderr:      rt.Stderr,
-	}
-	if err := rt.Hooks.RunSFTPShell(ctx, req); err != nil {
-		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-	}
-	return clikit.ExitOK
+	return rt.WithDiagnosticSink(ctx, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, sink engine.DiagnosticSink) int {
+		initOpts := scopedRT.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+		initOpts.DiagnosticSink = sink
+		initOpts.Quiet = parsed.diag.Quiet
+		req := clikit.SFTPShellStartRequest{
+			InitOptions: initOpts,
+			Locale:      scopedRT.EffectiveLocale(),
+			TargetSpec:  targetSpec,
+			CLIOptions:  parsed.cliOpts,
+			InitialDir:  initialDir,
+			Stdin:       scopedRT.Stdin,
+			Stdout:      scopedRT.Stdout,
+			Stderr:      scopedRT.Stderr,
+		}
+		if err := scopedRT.Hooks.RunSFTPShell(ctx, req); err != nil {
+			return scopedRT.Fail(clikit.ExitSSHError, jsonOut, err)
+		}
+		return clikit.ExitOK
+	})
 }
 
 func isSFTPSubcommand(tok string) bool {
@@ -179,31 +185,38 @@ func parseSFTPFlag(cur *clikit.FlagCursor, out *sftpArgs) error {
 }
 
 func parseSFTPShortCluster(cur *clikit.FlagCursor, cluster string, out *sftpArgs) error {
-	if cluster == "" {
-		return nil
-	}
-	ch := cluster[0]
-	rest := cluster[1:]
-	switch ch {
-	case 'h':
-		if rest != "" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+	for i := 0; i < len(cluster); i++ {
+		ch := cluster[i]
+		rest := cluster[i+1:]
+		switch ch {
+		case 'h':
+			if rest != "" {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+			}
+			out.common.ShowHelp = true
+			return nil
+		case 'P':
+			val, err := cur.ConsumeShortArg('P', rest)
+			if err != nil {
+				return err
+			}
+			return clikit.ApplyOptionKV(&out.cliOpts, "Port", val, "-P")
+		case 'v', 'q':
+			out.diag.ApplyShortFlag(ch)
+		case 'p', 'l', 'i', 'J', 'o', 'F', 'c', '4', '6':
+			_, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts, &out.common.ConfigFile)
+			if err != nil {
+				return err
+			}
+			if consumedRest {
+				return nil
+			}
+		default:
+			r, _ := utf8.DecodeRuneInString(cluster[i:])
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 		}
-		out.common.ShowHelp = true
-		return nil
-	case 'P':
-		val, err := cur.ConsumeShortArg('P', rest)
-		if err != nil {
-			return err
-		}
-		return clikit.ApplyOptionKV(&out.cliOpts, "Port", val, "-P")
-	case 'p', 'l', 'i', 'J', 'o', 'F':
-		_, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts, &out.common.ConfigFile)
-		return err
-	default:
-		r, _ := utf8.DecodeRuneInString(cluster)
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 	}
+	return nil
 }
 
 func parseSFTPLongFlag(cur *clikit.FlagCursor, out *sftpArgs) error {
@@ -309,6 +322,11 @@ func parseSFTPValueFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bo
 
 func sftpRemoteCall(target string, cliOpts option.OptionLayer) engine.RemoteCall {
 	return engine.RemoteCall{
-		TargetInput: engine.TargetInput{TargetSpec: target, CLIOptions: cliOpts},
+		TargetInput: engine.TargetInput{
+			TargetSpec:          target,
+			CLIOptions:          cliOpts,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		},
 	}
 }

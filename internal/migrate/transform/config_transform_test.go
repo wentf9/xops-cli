@@ -391,7 +391,7 @@ nodes:
 		t.Fatalf("DecodeLegacyConfigYAML 失败: %v", err)
 	}
 
-	// 默认 CI 模式：全部阻断。
+	// 默认 CI 模式：仅护栏收紧项阻断，5 项 canonicalize_* 已原生支持直迁因此不阻断。
 	planBlock, err := transform.TransformConfig(context.Background(), legacy, transform.ConfigTransformOptions{})
 	if err != nil {
 		t.Fatalf("TransformConfig 失败: %v", err)
@@ -399,39 +399,43 @@ nodes:
 	for _, cat := range []transform.IncompatCategory{
 		transform.IncompatGuardrailDisabled,
 		transform.IncompatGuardrailFallback,
-		transform.IncompatCanonicalizeOption,
 	} {
 		if !planBlock.Report.HasBlockingCategory(cat) {
 			t.Fatalf("期望阻断分类 %s 未命中: %+v", cat, planBlock.Report.Findings)
 		}
 	}
-	if planBlock.Report.BlockingCount() != 8 {
-		t.Fatalf("期望 8 条阻断(disabled+fallback+5全局+1节点 canonicalize)，实得 %d", planBlock.Report.BlockingCount())
+	if planBlock.Report.BlockingCount() != 2 {
+		t.Fatalf("期望 2 条阻断(disabled+fallback)，实得 %d", planBlock.Report.BlockingCount())
 	}
 	if !errors.Is(planBlock.Report.BlockingError(), transform.ErrTransformFailed) {
 		t.Fatalf("BlockingError 必须包装 ErrTransformFailed: %v", planBlock.Report.BlockingError())
 	}
 
-	// 分项同意（向导确认）降为 Warning，且产出合法收紧后的 v2 文档。
+	// 分项同意（向导确认）降为 Warning，且产出合法收紧后的 v2 文档（含 5 项直迁 canonicalize_* 选项）。
 	planConsent, err := transform.TransformConfig(context.Background(), legacy, transform.ConfigTransformOptions{
 		AcceptGuardrailTighten: true,
-		IgnoreCanonicalize:     true,
 	})
 	if err != nil {
 		t.Fatalf("TransformConfig(consent) 失败: %v", err)
 	}
-	if planConsent.Report.HasBlocking() || planConsent.Report.WarningCount() != 8 {
-		t.Fatalf("分项同意后应 0 阻断且 8 告警: %+v", planConsent.Report.Findings)
+	if planConsent.Report.HasBlocking() || planConsent.Report.WarningCount() != 2 {
+		t.Fatalf("分项同意后应 0 阻断且 2 告警: %+v", planConsent.Report.Findings)
 	}
 	doc, _ := mustDecodeV2Config(t, planConsent)
 	if doc.Policy.Guardrail.NoElicitFallback != "challenge" {
 		t.Fatalf("no_elicit_fallback 必须收紧为 challenge: %q", doc.Policy.Guardrail.NoElicitFallback)
 	}
+	if doc.Options == nil || doc.Options.CanonicalizeHostname != "yes" {
+		t.Fatalf("全局 canonicalize_hostname 未无损直迁: %+v", doc.Options)
+	}
+	if doc.Inventory.Nodes["n1"].Options == nil || doc.Inventory.Nodes["n1"].Options.CanonicalizeHostname != "always" {
+		t.Fatalf("节点 canonicalize_hostname 未无损直迁: %+v", doc.Inventory.Nodes["n1"].Options)
+	}
 	assertReportBilingual(t, planConsent.Report)
 }
 
-func TestTransformConfigAll52SupportedSSHOptions(t *testing.T) {
-	// 覆盖 52 项支持选项代表集群（连接/信任/认证/转发/会话/4项TargetDirective）往返。
+func TestTransformConfigAll57SupportedSSHOptions(t *testing.T) {
+	// 覆盖 57 项支持选项代表集群（连接/信任/认证/转发/会话/4项TargetDirective/5项Canonicalize）往返。
 	const legacyYAML = `
 schema_version: 2
 hosts:
@@ -443,6 +447,11 @@ nodes:
     host_ref: h1
     identity_ref: id1
     ssh_options:
+      canonicalize_hostname: yes
+      canonical_domains: "corp.example.com"
+      canonicalize_max_dots: 2
+      canonicalize_fallback_local: yes
+      canonicalize_permitted_cnames: "*.example.com:*.corp.example.com"
       control_master: auto
       control_path: ~/.ssh/cm-%r@%h:%p
       control_persist: 10m
@@ -504,11 +513,14 @@ nodes:
 		t.Fatalf("TransformConfig 失败: %v", err)
 	}
 	if plan.Report.HasBlocking() {
-		t.Fatalf("52 项支持选项不应阻断: %+v", plan.Report.Findings)
+		t.Fatalf("57 项支持选项不应阻断: %+v", plan.Report.Findings)
 	}
 	doc, _ := mustDecodeV2Config(t, plan)
 	if doc.Inventory.Nodes["n1"].Options == nil || doc.Inventory.Nodes["n1"].Options.Control == nil {
-		t.Fatalf("节点 52 项选项层丢失: %+v", doc.Inventory.Nodes["n1"].Options)
+		t.Fatalf("节点 57 项选项层丢失: %+v", doc.Inventory.Nodes["n1"].Options)
+	}
+	if doc.Inventory.Nodes["n1"].Options.CanonicalizeHostname != "yes" {
+		t.Fatalf("节点 canonicalize_hostname 未无损直迁: %+v", doc.Inventory.Nodes["n1"].Options)
 	}
 }
 

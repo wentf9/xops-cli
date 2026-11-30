@@ -29,6 +29,7 @@ uc.automation.template_size_limit: "rendered template output size {size} exceeds
 uc.automation.resolve_target_failed: "failed to resolve target {target}"
 uc.automation.duplicate_target_node: "duplicate target node {node}"
 uc.automation.remote_canon_hops: "remote path canonicalization depth {count} exceeds limit {limit}"
+uc.auto.forward_agent_disallowed: "agent forwarding is disallowed for automation execution"
 
 # ---- Credential Usecase (core/internal/usecase/credential) ----
 uc.credential.nil_context: "usecase/credential: context must not be nil"
@@ -140,6 +141,12 @@ uc.inventory.target_reason.not_ipv6_or_hp: "neither valid IPv6 nor valid host:po
 uc.inventory.target_reason.malformed_brackets: "malformed brackets"
 uc.inventory.target_reason.bracket_not_ipv6: "bracketed host must be a valid IPv6 address"
 uc.inventory.target_reason.bad_suffix: "invalid suffix after brackets"
+uc.inventory.canon_budget_exceeded: "DNS canonicalization budget exceeded for {host}"
+uc.inventory.canon_cname_cycle: "CNAME cycle detected while canonicalizing {host} at {target}"
+uc.inventory.canon_cname_hops: "CNAME chain for {host} exceeded maximum {limit} hops"
+uc.inventory.canon_invalid_target: "DNS canonicalization returned invalid hostname {target} for {host}"
+uc.inventory.canon_lookup_failed: "could not canonicalize host {host} under configured domains or CNAME rules"
+uc.inventory.canonicalize_failed: "usecase/inventory: hostname canonicalization failed"
 
 # ---- Observability Usecase (core/internal/usecase/observability) ----
 uc.observability.nil_context: "usecase/observability: context must not be nil"
@@ -185,6 +192,14 @@ uc.session.mux_ask_requires_tty: "ControlMaster ask/autoask requires an interact
 uc.session.mux_rejected: "operator declined to start or share ControlMaster"
 uc.session.control_path_tilde: "rejected unexpanded leading ~ in control socket path {path}"
 uc.session.reason.lexical_scope_denied: "lexical scope denied"
+uc.session.escape_disconnected: "session terminated by escape sequence"
+uc.session.forward_agent_disallowed: "agent forwarding is disallowed by policy"
+uc.session.forward_agent_no_identity: "cannot enable agent forwarding when IdentityAgent is disabled"
+uc.session.local_command_blocked: "expanded local command matched blocked pattern"
+uc.session.local_command_exec_not_abs: "local command executable must resolve to an absolute path"
+uc.session.local_command_invalid_tunnel_dev: "invalid tunnel device name for local command expansion"
+uc.session.stdio_target_invalid: "invalid stdio forward target: {target}"
+uc.session.subsystem_invalid: "invalid SSH subsystem name: {subsystem}"
 
 # ---- Transfer Usecase (core/internal/usecase/transfer) ----
 uc.transfer.nil_context: "usecase/transfer: context must not be nil"
@@ -264,6 +279,10 @@ mcp.tools.batch_exec_stdin_unsupported: "batch_exec does not support stdin input
 mcp.http.listen_failed: "failed to listen on MCP HTTP address {addr}"
 mcp.http.read_body_failed: "failed to read MCP HTTP request body"
 mcp.http.transfer_path_invalid: "invalid MCP transfer stream path {path}"
+mcp.tools.feature_forbidden: "feature {feature} is forbidden in MCP runtime"
+mcp.tools.tunnel_reverse_dynamic_forbidden: "reverse dynamic SOCKS5 forwarding is forbidden in MCP runtime"
+mcp.tools.tunnel_unix_outside_root: "local Unix socket bind path must stay within the configured MCP sandbox directory"
+mcp.tools.tunnel_unix_root_missing: "local Unix socket forwarding in MCP requires a configured sandbox root directory"
 
 # ---- Core Engine Facade (core/engine) ----
 engine.nil_context: "engine: context must not be nil"
@@ -316,3 +335,4 @@ engine.init_component_failed: "failed to initialize {component}"
 engine.hostkey_unobserved: "handshake completed without observing a verified host key fingerprint for {endpoint}"
 engine.known_hosts_dir_missing: "KnownHostsDir is missing and default ~/.ssh could not be derived"
 engine.hostkey_observer_unsupported: "dialer does not support host key trust observation"
+engine.native_mux_denied: "inbound native OpenSSH mux request denied by engine policy"

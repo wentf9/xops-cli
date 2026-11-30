@@ -3,6 +3,7 @@ package cmdssh
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -21,15 +22,22 @@ import (
 )
 
 type prepStub struct {
-	mu            sync.Mutex
-	masterCalls   int
-	fwdReqs       []engine.StartForwardRequest
-	activateCalls int
-	explicitCalls int
-	runSSHCalls   int
+	mu                sync.Mutex
+	masterCalls       int
+	fwdReqs           []engine.StartForwardRequest
+	activateCalls     int
+	activateErr       error
+	explicitCalls     int
+	lastExplicitReq   engine.ExplicitSSHSessionRequest
+	runSSHCalls       int
+	execLocalCmdCalls int
+	localCmdBodyCalls int
 }
 
-var _ clikit.SSHPolicyClient = (*prepStub)(nil)
+var (
+	_ clikit.SSHPolicyClient = (*prepStub)(nil)
+	_ clikit.SSHCompatClient = (*prepStub)(nil)
+)
 
 func (s *prepStub) Close(context.Context) error { return nil }
 func (s *prepStub) RunSSH(context.Context, engine.RunSSHRequest) (execution.ExecutionOutcome, error) {
@@ -89,15 +97,39 @@ func (s *prepStub) RunMuxProxy(context.Context, engine.MuxControlRequest, io.Rea
 func (s *prepStub) ActivateSSHPolicyForwards(context.Context, engine.ActivateSSHForwardsRequest) (res engine.SSHForwardsActivationResult, err error) {
 	s.mu.Lock()
 	s.activateCalls++
+	actErr := s.activateErr
 	s.mu.Unlock()
-	return res, nil
+	return res, actErr
 }
-func (s *prepStub) RunExplicitSSHSession(context.Context, engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error) {
+func (s *prepStub) RunExplicitSSHSession(_ context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error) {
 	s.mu.Lock()
 	s.explicitCalls++
+	s.lastExplicitReq = req
 	s.mu.Unlock()
 	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
 	return out, nil
+}
+func (s *prepStub) RunStdioForward(context.Context, engine.StdioForwardRequest) (execution.ExecutionOutcome, error) {
+	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	return out, nil
+}
+func (s *prepStub) RunSubsystem(context.Context, engine.SubsystemRequest) (execution.ExecutionOutcome, error) {
+	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	return out, nil
+}
+func (s *prepStub) ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (res engine.ProcessResult, err error) {
+	s.mu.Lock()
+	s.execLocalCmdCalls++
+	s.mu.Unlock()
+	if req.OnAuthorized != nil {
+		if _, err := req.OnAuthorized(ctx); err != nil {
+			return res, err
+		}
+	}
+	s.mu.Lock()
+	s.localCmdBodyCalls++
+	s.mu.Unlock()
+	return engine.NewProcessResult(engine.ProcessResultSpec{ExitStatus: execution.NewExitCode(0)})
 }
 
 func newPrepRuntime() (*clikit.Runtime, *bytes.Buffer, *bytes.Buffer) {
@@ -169,28 +201,34 @@ func assertForkAfterAuthZeroSideEffects(t *testing.T) {
 
 func assertBadSessionTypeZeroSideEffects(t *testing.T) {
 	t.Helper()
-	for _, tc := range []struct {
-		name string
-		pol  option.EffectivePolicy
-		args []string
-	}{
-		{"subsystem", mustTier2Policy(t, [][2]string{{"SessionType", "subsystem"}}), []string{"-M", "-L", "8080:127.0.0.1:80", "web", "id"}},
-		{"none_with_cmd", mustTier2Policy(t, [][2]string{{"SessionType", "none"}}), []string{"-M", "-L", "8080:127.0.0.1:80", "web", "id"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			parsed, err := ParseSSHArgs(tc.args)
-			if err != nil {
-				t.Fatalf("ParseSSHArgs: %v", err)
-			}
-			stub := &prepStub{}
-			rt, _, _ := newPrepRuntime()
-			if code := dispatchSSHRunnerWith(context.Background(), rt, stub, parsed, false, staticPolicyResolver(tc.pol)); code != clikit.ExitSSHError {
-				t.Fatalf("%s 期望 ExitSSHError，实际=%d", tc.name, code)
-			}
-			if stub.masterCalls != 0 || len(stub.fwdReqs) != 0 || stub.explicitCalls != 0 {
-				t.Fatalf("%s 必须零主控零转发: %+v", tc.name, stub)
-			}
-		})
+	// SessionType=none 带远端命令仍零副作用失败关闭。
+	polNone := mustTier2Policy(t, [][2]string{{"SessionType", "none"}})
+	parsedNone, err := ParseSSHArgs([]string{"-M", "-L", "8080:127.0.0.1:80", "web", "id"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs: %v", err)
+	}
+	stubNone := &prepStub{}
+	rtNone, _, _ := newPrepRuntime()
+	if code := dispatchSSHRunnerWith(context.Background(), rtNone, stubNone, parsedNone, false, staticPolicyResolver(polNone)); code != clikit.ExitSSHError {
+		t.Fatalf("none_with_cmd 期望 ExitSSHError，实际=%d", code)
+	}
+	if stubNone.masterCalls != 0 || len(stubNone.fwdReqs) != 0 || stubNone.explicitCalls != 0 {
+		t.Fatalf("none_with_cmd 必须零主控零转发: %+v", stubNone)
+	}
+
+	// ADR-019 C1：SessionType=subsystem 放行并透传至 RunExplicitSSHSession。
+	polSub := mustTier2Policy(t, [][2]string{{"SessionType", "subsystem"}})
+	parsedSub, err := ParseSSHArgs([]string{"web", "sftp"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs(subsystem): %v", err)
+	}
+	stubSub := &prepStub{}
+	rtSub, _, errSub := newPrepRuntime()
+	if code := dispatchSSHRunnerWith(context.Background(), rtSub, stubSub, parsedSub, false, staticPolicyResolver(polSub)); code != clikit.ExitOK {
+		t.Fatalf("subsystem 期望 ExitOK，实际=%d stderr=%q", code, errSub.String())
+	}
+	if stubSub.explicitCalls != 1 {
+		t.Fatalf("subsystem 应调用 RunExplicitSSHSession 1 次，实际=%d", stubSub.explicitCalls)
 	}
 }
 
@@ -316,5 +354,122 @@ func assertTier2BindOpts(t *testing.T, opt algebraic.Option[engine.ForwardBindOp
 	}
 	if mask, hasMask := bo.StreamLocalBindMask().Get(); !hasMask || mask.Value() != 0o077 {
 		t.Fatalf("BindOptions.StreamLocalBindMask 期望 0077: has=%v mask=%v", hasMask, mask)
+	}
+}
+
+// TestSSHRun_LocalCommandClearAllForwardingsAutoSpawnAndPolicyFail 验证前台 ssh 路径 LocalCommand 边界修复：
+//  1. ClearAllForwardings=yes + -L：绝不在 activateSSHResources 预执行 LocalCommand，改为透传 ExecutePostAuthLocalCommand=true；
+//  2. AutoSpawnControlMaster（ControlMaster=auto + ControlPersist=yes）：无 -M 时仅经 ExecutePostAuthLocalCommand 执行 1 次；
+//     带 -M 时在 activateSSHResources 执行 1 次且透传 ExecutePostAuthLocalCommand=false，绝不双次执行；
+//  3. 策略 LocalForward + ExitOnForwardFailure=no 激活失败时绝不执行 LocalCommand 主体。
+func TestSSHRun_LocalCommandClearAllForwardingsAutoSpawnAndPolicyFail(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	t.Run("ClearAllForwardingsDefersLocalCommandPostAuth", func(t *testing.T) {
+		assertSSHClearAllForwardingsDefersLC(t, ctx)
+	})
+	t.Run("AutoSpawnControlMasterNeverExecutesLocalCommandTwice", func(t *testing.T) {
+		assertSSHAutoSpawnNeverDoubleRunsLC(t, ctx)
+	})
+	t.Run("PolicyForwardFailureNeverRunsLocalCommandBody", func(t *testing.T) {
+		assertSSHPolicyForwardFailureBlocksLC(t, ctx)
+	})
+}
+
+func assertSSHClearAllForwardingsDefersLC(t *testing.T, ctx context.Context) {
+	t.Helper()
+	pol := mustTier2Policy(t, [][2]string{
+		{"ClearAllForwardings", "yes"},
+		{"PermitLocalCommand", "yes"},
+		{"LocalCommand", "/bin/echo hi"},
+	})
+	parsed, err := ParseSSHArgs([]string{"-L", "18080:127.0.0.1:80", "web", "echo", "ok"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs: %v", err)
+	}
+	stub := &prepStub{}
+	rt, _, stderr := newPrepRuntime()
+	if code := dispatchSSHRunnerWith(ctx, rt, stub, parsed, false, staticPolicyResolver(pol)); code != clikit.ExitOK {
+		t.Fatalf("ClearAllForwardings+LocalCommand 失败: code=%d stderr=%q", code, stderr.String())
+	}
+	if stub.execLocalCmdCalls != 0 || stub.localCmdBodyCalls != 0 {
+		t.Fatalf("ClearAllForwardings=yes 清空 -L 后严禁在 activateSSHResources 预执行 LocalCommand: calls=%d body=%d",
+			stub.execLocalCmdCalls, stub.localCmdBodyCalls)
+	}
+	if stub.explicitCalls != 1 || !stub.lastExplicitReq.ExecutePostAuthLocalCommand {
+		t.Fatalf("应延迟至 RunExplicitSSHSession.ExecutePostAuthLocalCommand=true 执行 1 次: explicit=%d flag=%v",
+			stub.explicitCalls, stub.lastExplicitReq.ExecutePostAuthLocalCommand)
+	}
+}
+
+func assertSSHAutoSpawnNeverDoubleRunsLC(t *testing.T, ctx context.Context) {
+	t.Helper()
+	pol := mustTier2Policy(t, [][2]string{
+		{"ControlMaster", "auto"},
+		{"ControlPersist", "yes"},
+		{"ControlPath", "/tmp/xops-s4-autospawn-%r@%h:%p.sock"},
+		{"PermitLocalCommand", "yes"},
+		{"LocalCommand", "/bin/echo hi"},
+	})
+
+	parsedNoM, err := ParseSSHArgs([]string{"web", "echo", "ok"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs(no -M): %v", err)
+	}
+	var spawnNoM int
+	stubNoM := &prepStub{}
+	rtNoM, _, errNoM := newPrepRuntime()
+	rtNoM.Hooks.SpawnDetachedMux = func(context.Context, clikit.DetachedMuxSpawnRequest) (clikit.DetachedMuxSpawnResult, error) {
+		spawnNoM++
+		return clikit.DetachedMuxSpawnResult{PID: 1234}, nil
+	}
+	if code := dispatchSSHRunnerWith(ctx, rtNoM, stubNoM, parsedNoM, false, staticPolicyResolver(pol)); code != clikit.ExitOK {
+		t.Fatalf("AutoSpawn(no -M) 失败: code=%d stderr=%q", code, errNoM.String())
+	}
+	if spawnNoM != 1 || stubNoM.execLocalCmdCalls != 0 || stubNoM.explicitCalls != 1 || !stubNoM.lastExplicitReq.ExecutePostAuthLocalCommand {
+		t.Fatalf("AutoSpawn(no -M) 期望拉起主控 1 次且仅在 PostAuth 执行 1 次: spawn=%d activateLC=%d explicit=%d postAuth=%v",
+			spawnNoM, stubNoM.execLocalCmdCalls, stubNoM.explicitCalls, stubNoM.lastExplicitReq.ExecutePostAuthLocalCommand)
+	}
+
+	parsedWithM, err := ParseSSHArgs([]string{"-M", "web", "echo", "ok"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs(-M): %v", err)
+	}
+	var spawnWithM int
+	stubWithM := &prepStub{}
+	rtWithM, _, errWithM := newPrepRuntime()
+	rtWithM.Hooks.SpawnDetachedMux = func(context.Context, clikit.DetachedMuxSpawnRequest) (clikit.DetachedMuxSpawnResult, error) {
+		spawnWithM++
+		return clikit.DetachedMuxSpawnResult{PID: 1234}, nil
+	}
+	if code := dispatchSSHRunnerWith(ctx, rtWithM, stubWithM, parsedWithM, false, staticPolicyResolver(pol)); code != clikit.ExitOK {
+		t.Fatalf("AutoSpawn(-M) 失败: code=%d stderr=%q", code, errWithM.String())
+	}
+	if spawnWithM != 1 || stubWithM.localCmdBodyCalls != 1 || stubWithM.explicitCalls != 1 || stubWithM.lastExplicitReq.ExecutePostAuthLocalCommand {
+		t.Fatalf("AutoSpawn(-M) 严禁双次执行 LocalCommand: spawn=%d body=%d explicit=%d postAuth=%v",
+			spawnWithM, stubWithM.localCmdBodyCalls, stubWithM.explicitCalls, stubWithM.lastExplicitReq.ExecutePostAuthLocalCommand)
+	}
+}
+
+func assertSSHPolicyForwardFailureBlocksLC(t *testing.T, ctx context.Context) {
+	t.Helper()
+	pol := mustTier2Policy(t, [][2]string{
+		{"LocalForward", "18082 127.0.0.1:80"},
+		{"ExitOnForwardFailure", "no"},
+		{"PermitLocalCommand", "yes"},
+		{"LocalCommand", "/bin/echo should-not-run"},
+	})
+	parsed, err := ParseSSHArgs([]string{"web", "echo", "ok"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs: %v", err)
+	}
+	stub := &prepStub{activateErr: errors.New("ssh auth failed")}
+	rt, _, _ := newPrepRuntime()
+	if code := dispatchSSHRunnerWith(ctx, rt, stub, parsed, false, staticPolicyResolver(pol)); code != clikit.ExitSSHError {
+		t.Fatalf("策略转发失败期望 ExitSSHError，实际=%d", code)
+	}
+	if stub.localCmdBodyCalls != 0 {
+		t.Fatalf("策略转发失败时严禁执行 LocalCommand 主体，实际=%d", stub.localCmdBodyCalls)
 	}
 }

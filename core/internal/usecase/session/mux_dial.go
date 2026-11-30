@@ -98,6 +98,7 @@ func (s *Service) runSessionOnMuxConn(
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
 	emitter *sessplan.OperationEmitter,
+	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
 	defer func() { _ = muxConn.Close() }()
 	if s.cfg.Gate.IsHalted() || s.cfg.Pool.IsHalted() {
@@ -110,7 +111,7 @@ func (s *Service) runSessionOnMuxConn(
 	if prov, ok := muxConn.(ports.ActiveChannelSnapshotProvider); ok {
 		channels = prov
 	}
-	return s.runSessionWithOpener(ctx, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, emitter)
+	return s.runSessionWithOpener(ctx, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
 }
 
 func (s *Service) validateMuxBaseCall(ctx context.Context, connPlan plan.SealedConnectionPlan, risk algebraic.Option[security.RiskLevel]) error {

@@ -22,8 +22,11 @@ import (
 	"go.uber.org/goleak"
 )
 
-// 编译期接口契约断言（ADR-004）。
-var _ ports.OpenSSHConfigSource = (*openssh.ConfigSource)(nil)
+// 编译期接口契约断言（ADR-004 / ADR-019 E1）。
+var (
+	_ ports.OpenSSHConfigSource          = (*openssh.ConfigSource)(nil)
+	_ ports.CanonicalOpenSSHConfigSource = (*openssh.ConfigSource)(nil)
+)
 
 func mustSourcePath(t *testing.T, raw string) pathalg.LocalSourcePath {
 	t.Helper()
@@ -121,6 +124,9 @@ func TestZeroValueAndInvalidSpecsFailClosed(t *testing.T) {
 	}
 	if _, err := zero.ResolveTier4(context.Background(), mustOrigHost(t, "app"), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("零值 ResolveTier4 = %v, 期望 ErrInvalidArgument", err)
+	}
+	if _, err := zero.ResolveTier4WithOptions(context.Background(), mustOrigHost(t, "app"), algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{CanonicalPass: true}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 ResolveTier4WithOptions = %v, 期望 ErrInvalidArgument", err)
 	}
 
 	dir := t.TempDir()
@@ -239,8 +245,8 @@ Host *
 }
 
 // TestMatchSyntaxValidationAndCanonicalFinalSemantics 验证：
-//   - 畸形 Match 语法（all 尾随/前置条件、!all、all=1、裸 canonical/final、缺参）一律返回 ErrInvalidConfig；
-//   - Match canonical 恒失败关闭；
+//   - 畸形 Match 语法（all 尾随/前置条件、!all、all=1、裸 canonical/!canonical/final、重复 canonical/!canonical、!final、缺参）一律返回 ErrInvalidConfig；
+//   - CanonicalPass=false 下 Match canonical 失败关闭、Match !canonical 生效，CanonicalPass=true 下反之；
 //   - Match final 置于 Host 之前时严格执行两轮折叠，不抢占 Pass 1 Host 的 FirstWins；
 //   - Match host / originalhost 大小写不敏感匹配。
 func TestMatchSyntaxValidationAndCanonicalFinalSemantics(t *testing.T) {
@@ -252,10 +258,17 @@ func TestMatchSyntaxValidationAndCanonicalFinalSemantics(t *testing.T) {
 		"Match !all\n  Port 2222\n",
 		"Match all=1\n  Port 2222\n",
 		"Match canonical\n  Port 2222\n",
+		"Match !canonical\n  Port 2222\n",
+		"Match !canonical=1 all\n  Port 2222\n",
+		"Match canonical !canonical all\n  Port 2222\n",
+		"Match !canonical !canonical all\n  Port 2222\n",
+		"Match host foo !canonical\n  Port 2222\n",
 		"Match final\n  Port 2222\n",
-		"Match !canonical all\n  Port 2222\n",
+		"Match !final all\n  Port 2222\n",
 		"Match final=1 all\n  Port 2222\n",
 		"Match host foo final\n  Port 2222\n",
+		"Match canonical final all\n  Port 2222\n",
+		"Match !canonical final all\n  Port 2222\n",
 		"Match host\n  Port 2222\n",
 		"Match user=\n  Port 2222\n",
 	}
@@ -298,8 +311,8 @@ Match host APP.PROD.* originalhost PROD-01
 	if u, ok := layer.User().Get(); !ok || u.String() != "host-winner" {
 		t.Fatalf("User = (%v, %v), 期望 host-winner（canonical 失败关闭且 final 不得抢占 Host）", u, ok)
 	}
-	if p, ok := layer.Port().Get(); !ok || p != 2299 {
-		t.Fatalf("Port = (%d, %v), 期望 2299（Pass 2 Match final 填补未设 Port）", p, ok)
+	if p, ok := layer.Port().Get(); !ok || p != 2288 {
+		t.Fatalf("Port = (%d, %v), 期望 2288（Pass 2 Match final 激活 post_canon=1 命中 Match canonical all）", p, ok)
 	}
 	if fa, ok := layer.ForwardAgent().Get(); !ok || !fa {
 		t.Fatalf("ForwardAgent = (%v, %v), 期望 true（Match host/originalhost 须大小写不敏感）", fa, ok)

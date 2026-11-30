@@ -14,9 +14,10 @@ import (
 )
 
 type hostsResolveFlags struct {
-	common  clikit.CommonFlags
-	cliOpts option.OptionLayer
-	pos     []string
+	common     clikit.CommonFlags
+	cliOpts    option.OptionLayer
+	resolveDNS bool
+	pos        []string
 }
 
 func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int {
@@ -38,7 +39,12 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: f.pos[0], CLIOptions: f.cliOpts})
+		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
+			Target:              f.pos[0],
+			CLIOptions:          f.cliOpts,
+			AllowDNSResolve:     f.resolveDNS,
+			AllowFullAdHocTier4: true,
+		})
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
@@ -71,6 +77,16 @@ func parseHostsResolveToken(cur *clikit.FlagCursor, f *hostsResolveFlags) (bool,
 	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
 		return false, err
 	}
+	if strings.HasPrefix(tok, "--") {
+		cur.Next()
+		name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
+		if name == "resolve-dns" {
+			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+			f.resolveDNS = v
+			return false, err
+		}
+		return false, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+	}
 	if strings.HasPrefix(tok, "-") && tok != "-" {
 		cur.Next()
 		return false, parseResolveShortCluster(cur, tok[1:], &f.cliOpts, &f.common)
@@ -80,20 +96,29 @@ func parseHostsResolveToken(cur *clikit.FlagCursor, f *hostsResolveFlags) (bool,
 }
 
 func parseResolveShortCluster(cur *clikit.FlagCursor, cluster string, layer *option.OptionLayer, common *clikit.CommonFlags) error {
-	if cluster == "" {
-		return nil
+	for i := 0; i < len(cluster); i++ {
+		ch := cluster[i]
+		if ch == 'h' {
+			if cluster[i+1:] != "" {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+			}
+			common.ShowHelp = true
+			return nil
+		}
+		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer, &common.ConfigFile)
+		if err != nil {
+			return err
+		}
+		if handled {
+			if consumedRest {
+				return nil
+			}
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(cluster[i:])
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 	}
-	ch := cluster[0]
-	rest := cluster[1:]
-	if ch == 'h' {
-		common.ShowHelp = true
-		return nil
-	}
-	if ok, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, layer, &common.ConfigFile); ok || err != nil {
-		return err
-	}
-	r, _ := utf8.DecodeRuneInString(cluster)
-	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+	return nil
 }
 
 func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string) int {

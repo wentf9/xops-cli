@@ -143,8 +143,18 @@ func lookupCLI(id string) string {
 		return "-N mode requires -M or at least one forward (-L/-R/-D/-w)"
 	case "cli.err.ssh_stdio_fwd_unsupported":
 		return "-W host:port stdio forwarding is not yet supported; use -J ProxyJump or -O proxy"
+	case "cli.err.ssh_stdio_empty_target":
+		return "-W stdio forwarding target template must not be empty"
 	case "cli.err.mux_requires_single_forward":
 		return "mux {action} requires exactly one forward specification (-L/-R/-D/-w)"
+	case "cli.err.mux_requires_forwards":
+		return "mux {action} requires at least one forward specification (-L/-R/-D/-w)"
+	case "cli.err.mux_detached_handshake_conflict":
+		return "--detached-handshake is only valid for 'mux daemon'"
+	case "cli.err.mux_detached_handshake_empty":
+		return "--detached-handshake socket path must not be empty"
+	case "cli.err.diag_writer_invalid":
+		return "diagnostic writer requires a non-nil output stream"
 	case "cli.err.tunnel_requires_forward":
 		return "tunnel requires at least one forward specification (-L/-R/-D/-w)"
 	case "cli.err.exec_missing_target":
@@ -268,7 +278,12 @@ func errorKeysCLI() []string {
 		"cli.err.ssh_bg_requires_forward",
 		"cli.err.ssh_nocmd_requires_forward",
 		"cli.err.ssh_stdio_fwd_unsupported",
+		"cli.err.ssh_stdio_empty_target",
 		"cli.err.mux_requires_single_forward",
+		"cli.err.mux_requires_forwards",
+		"cli.err.mux_detached_handshake_conflict",
+		"cli.err.mux_detached_handshake_empty",
+		"cli.err.diag_writer_invalid",
 		"cli.err.tunnel_requires_forward",
 		"cli.err.exec_missing_target",
 		"cli.err.exec_missing_command",
@@ -326,6 +341,10 @@ func displayKeysCLI() []string {
 		"cli.ssh.master_active",
 		"cli.ssh.forward_listening",
 		"cli.ssh.forward_failed",
+		"cli.ssh.escape_help",
+		"cli.ssh.local_command_warn",
+		"cli.ssh.background_started",
+		"cli.ssh.background_forwards",
 		"cli.exec.batch_summary",
 		"cli.exec.batch_node_header",
 		"cli.exec.status.ok",

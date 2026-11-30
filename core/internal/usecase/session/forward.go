@@ -247,14 +247,21 @@ func (f *managedForward) Close() error {
 // 严格遵循 gate.WithAuthorized[security.CapTunnel] 包裹 pool.WithLease 与 pool.RegisterLeaseHandleWith，
 // 并将 ForwardBindOptions 纳入两步审批绑定参数与风险定级，防 Round-1/Round-2 绑定策略篡改。
 func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (ForwardInfo, error) {
+	info, _, err := s.startForwardTracked(ctx, req)
+	return info, err
+}
+
+// startForwardTracked 启动受管转发并回报是否已进入已鉴权租约（enteredLease）；
+// 用于在 ActivateSSHPolicyForwards 中严格区分租约前 SSH 建连/认证失败与租约后端口绑定失败。
+func (s *Service) startForwardTracked(ctx context.Context, req StartForwardRequest) (ForwardInfo, bool, error) {
 	defer sessplan.CloseStream(req.OperationStream)
 	bindOpts, err := s.validateStartForwardCall(ctx, req)
 	if err != nil {
-		return ForwardInfo{}, err
+		return ForwardInfo{}, false, err
 	}
 	targetHop, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
 	if err != nil {
-		return ForwardInfo{}, err
+		return ForwardInfo{}, false, err
 	}
 	gateReq, err := sessplan.BuildGateReq[security.CapTunnel](sessplan.GateReqInput{
 		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "forward_start",
@@ -263,11 +270,13 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 		Approval: req.Approval, Stream: req.OperationStream,
 	})
 	if err != nil {
-		return ForwardInfo{}, err
+		return ForwardInfo{}, false, err
 	}
 	var mfRef *managedForward
+	var enteredLease bool
 	h, err := registerAuthorizedHandle[security.CapTunnel, plan.KindTunnel](ctx, s, req.Plan, nodeID, "forward_start", gateReq, req.OperationStream,
 		func(leaseCtx, revokeCtx context.Context, conn ports.TransportConn) (*managedForward, error) {
+			enteredLease = true
 			mf, sErr := s.startManagedForward(leaseCtx, revokeCtx, conn, req.Spec, bindOpts)
 			if sErr == nil {
 				mfRef = mf
@@ -275,9 +284,9 @@ func (s *Service) StartForward(ctx context.Context, req StartForwardRequest) (Fo
 			return mf, sErr
 		})
 	if err != nil {
-		return ForwardInfo{}, err
+		return ForwardInfo{}, enteredLease, err
 	}
-	return ForwardInfo{handle: h, spec: req.Spec, boundAddr: mfRef.boundAddr, doneCh: mfRef.doneCh, waitErr: mfRef.Err, valid: true}, nil
+	return ForwardInfo{handle: h, spec: req.Spec, boundAddr: mfRef.boundAddr, doneCh: mfRef.doneCh, waitErr: mfRef.Err, valid: true}, true, nil
 }
 
 func (s *Service) validateStartForwardCall(ctx context.Context, req StartForwardRequest) (ports.ForwardBindOptions, error) {

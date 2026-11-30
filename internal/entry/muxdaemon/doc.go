@@ -13,8 +13,10 @@ package muxdaemon
 
 import "github.com/wentf9/xops-cli/internal/i18n"
 
-// 本包导出的不可变结构化规范哨兵错误，便于组合根与调用方通过 errors.Is 区分配置或入参错误。
+// 本包导出的不可变结构化规范哨兵错误，便于组合根与调用方通过 errors.Is 区分配置、握手或脱离错误。
 var (
-	ErrNilContext    = i18n.Sentinel(i18n.KeyMuxDaemonNilContext)
-	ErrInvalidConfig = i18n.Sentinel(i18n.KeyMuxDaemonInvalidConfig)
+	ErrNilContext      = i18n.Sentinel(i18n.KeyMuxDaemonNilContext)
+	ErrInvalidConfig   = i18n.Sentinel(i18n.KeyMuxDaemonInvalidConfig)
+	ErrHandshakeFailed = i18n.Sentinel(i18n.KeyMuxDaemonHandshakeFailed)
+	ErrDetachFailed    = i18n.Sentinel(i18n.KeyMuxDaemonDetachFailed)
 )

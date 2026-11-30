@@ -33,6 +33,7 @@ type RawSessionConfig struct {
 	EscapeChar     option.EscapeCharSpec
 	EscapeHelpText string
 	HostLabel      string
+	OnStarted      func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于脱离时序编排）
 }
 
 // RunRawTerminalSession 在原始终端模式下驱动远端会话（ADR-019 C1 / D3）：
@@ -50,6 +51,17 @@ func RunRawTerminalSession(
 	if cfg.WantPTY && ports.UsesDirectNativeTTY(sess) {
 		return runDirectNativeTTYSession(ctx, sess, termPort, starter, cfg)
 	}
+	return runPtyEmulatedSession(ctx, channels, sess, termPort, starter, cfg)
+}
+
+func runPtyEmulatedSession(
+	ctx context.Context,
+	channels ports.ActiveChannelSnapshotProvider,
+	sess ports.RemoteSession,
+	termPort ports.TerminalPort,
+	starter SessionStarter,
+	cfg RawSessionConfig,
+) (execution.ExecutionOutcome, error) {
 	started, startPhase, startCode := false, execution.StartPhaseSessionOpen, "raw_terminal_failed"
 	var escapedDisconnect atomic.Bool
 	relayErr := termPort.WithRawTerminal(ctx, func(term ports.TerminalHandle) error {
@@ -71,6 +83,12 @@ func RunRawTerminalSession(
 			startPhase, startCode = execution.StartPhaseRequestRejected, "session_start_failed"
 			return sErr
 		}
+		if cfg.OnStarted != nil {
+			if oErr := cfg.OnStarted(); oErr != nil {
+				startPhase, startCode = execution.StartPhaseRequestRejected, "on_started_failed"
+				return oErr
+			}
+		}
 		started = true
 		return relayPipesThroughTerminal(ctx, channels, sess, termPort, term, remoteIn, remoteOut, remoteErr, cfg, &escapedDisconnect)
 	})
@@ -78,7 +96,16 @@ func RunRawTerminalSession(
 		err := sessplan.FirstNonNilErr(relayErr, ctx.Err(), ports.ErrClosed)
 		return sessplan.NotStartedOutcome(startPhase, startCode, err), err
 	}
-	if escapedDisconnect.Load() || errors.Is(relayErr, sessplan.ErrEscapeDisconnected) {
+	return evaluateRelayCompletion(ctx, sess, relayErr, escapedDisconnect.Load())
+}
+
+func evaluateRelayCompletion(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	relayErr error,
+	escaped bool,
+) (execution.ExecutionOutcome, error) {
+	if escaped || errors.Is(relayErr, sessplan.ErrEscapeDisconnected) {
 		_ = sess.Close()
 		out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(255), false)
 		return out, nil
@@ -120,6 +147,12 @@ func runDirectNativeTTYSession(
 	}
 	if sErr := starter(ctx, streams); sErr != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", sErr), sErr
+	}
+	if cfg.OnStarted != nil {
+		if err := cfg.OnStarted(); err != nil {
+			_ = sess.Close()
+			return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "on_started_failed", err), err
+		}
 	}
 	return awaitDirectNativeTTYSession(ctx, sess, termPort)
 }
@@ -333,6 +366,7 @@ func RunStreamSession(
 	stdout, stderr io.Writer,
 	emitter *sessplan.OperationEmitter,
 	wantPTY bool,
+	onStarted func() error,
 ) (execution.ExecutionOutcome, error) {
 	if wantPTY && ports.UsesDirectNativeTTY(sess) {
 		err := domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "direct_native_tty_headless"))
@@ -352,6 +386,12 @@ func RunStreamSession(
 	}
 	if err := starter(ctx, streams); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), err
+	}
+	if onStarted != nil {
+		if err := onStarted(); err != nil {
+			_ = sess.Close()
+			return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "on_started_failed", err), err
+		}
 	}
 	return sess.Wait(ctx)
 }

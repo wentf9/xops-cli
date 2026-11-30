@@ -4,20 +4,40 @@ import (
 	"context"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 )
 
-// targetResolver 为可选窄接口，用于在启动后台转发前折叠四层 OpenSSH 策略（ClearAllForwardings 与 ForwardBindOptions），
-// 保持公开 DaemonClient 零破坏以兼容既有单测桩。
-type targetResolver interface {
-	ResolveTarget(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, error)
-}
+// targetResolver / policyForwardsClient / localCommandClient / explicitSessionClient 为可选窄接口，
+// 保持公开 DaemonClient 零破坏以兼容既有单测桩；*engine.Engine 原生实现全部方法。
+type (
+	targetResolver interface {
+		ResolveTarget(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, error)
+	}
+	targetPolicyResolver interface {
+		ResolveTargetPolicy(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, option.EffectivePolicy, error)
+	}
+	policyForwardsClient interface {
+		ActivateSSHPolicyForwards(ctx context.Context, req engine.ActivateSSHForwardsRequest) (engine.SSHForwardsActivationResult, error)
+	}
+	localCommandClient interface {
+		ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (engine.ProcessResult, error)
+	}
+	explicitSessionClient interface {
+		RunExplicitSSHSession(ctx context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
+	}
+)
 
-// 编译期契约断言：确保 *engine.Engine 原生实现可选 targetResolver 契约。
-var _ targetResolver = (*engine.Engine)(nil)
+// 编译期契约断言：确保 *engine.Engine 原生实现全部可选扩展契约。
+var (
+	_ targetResolver        = (*engine.Engine)(nil)
+	_ policyForwardsClient  = (*engine.Engine)(nil)
+	_ localCommandClient    = (*engine.Engine)(nil)
+	_ explicitSessionClient = (*engine.Engine)(nil)
+)
 
-// masterLease / forwardLease / daemonBackend / backendPolicyResolver 为包内可测试窄缝，
+// masterLease / forwardLease / daemonBackend 与扩展能力窄接口为包内可测试窄缝，
 // 生产路径 100% 直接委托给 *engine.Engine、engine.ControlMasterInfo 与 engine.ForwardInfo。
 type (
 	masterLease interface {
@@ -43,6 +63,22 @@ type (
 	backendPolicyResolver interface {
 		ResolveTargetPolicy(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, option.EffectivePolicy, error)
 	}
+	backendMasterOptions interface {
+		StartMasterWithOptions(ctx context.Context, req engine.ControlMasterRequest) (masterLease, error)
+	}
+	policyForwardActivation struct {
+		started      []forwardLease
+		firstFailErr error
+	}
+	backendPolicyForwards interface {
+		ActivatePolicyForwards(ctx context.Context, rc engine.RemoteCall, pol option.EffectivePolicy) (policyForwardActivation, error)
+	}
+	backendLocalCommand interface {
+		ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (engine.ProcessResult, error)
+	}
+	backendExplicitSession interface {
+		RunExplicitSSHSession(ctx context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error)
+	}
 )
 
 type engineBackend struct {
@@ -50,6 +86,9 @@ type engineBackend struct {
 }
 
 func (b engineBackend) ResolveTargetPolicy(ctx context.Context, req engine.ResolveTargetRequest) (res engine.ResolvedTarget, pol option.EffectivePolicy, err error) {
+	if tpr, ok := b.client.(targetPolicyResolver); ok {
+		return tpr.ResolveTargetPolicy(ctx, req)
+	}
 	resolver, ok := b.client.(targetResolver)
 	if !ok {
 		return res, pol, nil
@@ -62,7 +101,11 @@ func (b engineBackend) ResolveTargetPolicy(ctx context.Context, req engine.Resol
 }
 
 func (b engineBackend) StartMaster(ctx context.Context, rc engine.RemoteCall) (masterLease, error) {
-	info, err := b.client.StartControlMaster(ctx, engine.ControlMasterRequest{RemoteCall: rc})
+	return b.StartMasterWithOptions(ctx, engine.ControlMasterRequest{RemoteCall: rc})
+}
+
+func (b engineBackend) StartMasterWithOptions(ctx context.Context, req engine.ControlMasterRequest) (masterLease, error) {
+	info, err := b.client.StartControlMaster(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +127,50 @@ func (b engineBackend) StartForward(
 		return nil, err
 	}
 	return engineForwardLease{client: b.client, info: info}, nil
+}
+
+func (b engineBackend) ActivatePolicyForwards(ctx context.Context, rc engine.RemoteCall, pol option.EffectivePolicy) (policyForwardActivation, error) {
+	pc, ok := b.client.(policyForwardsClient)
+	if !ok || !pol.IsValid() {
+		return policyForwardActivation{}, nil
+	}
+	res, err := pc.ActivateSSHPolicyForwards(ctx, engine.ActivateSSHForwardsRequest{
+		RemoteCall:  rc,
+		ExplicitCLI: true,
+		Policy:      algebraic.Some(pol),
+	})
+	if err != nil {
+		return policyForwardActivation{}, err
+	}
+	started := res.Started()
+	out := make([]forwardLease, 0, len(started))
+	for _, info := range started {
+		out = append(out, engineForwardLease{client: b.client, info: info})
+	}
+	var firstFail error
+	if failed := res.Failed(); len(failed) > 0 {
+		firstFail = failed[0].Err()
+	}
+	return policyForwardActivation{started: out, firstFailErr: firstFail}, nil
+}
+
+func (b engineBackend) ExecuteLocalCommand(ctx context.Context, req engine.LocalCommandRequest) (res engine.ProcessResult, err error) {
+	lc, ok := b.client.(localCommandClient)
+	if !ok {
+		if req.OnAuthorized != nil {
+			_, err = req.OnAuthorized(ctx)
+		}
+		return res, err
+	}
+	return lc.ExecuteLocalCommand(ctx, req)
+}
+
+func (b engineBackend) RunExplicitSSHSession(ctx context.Context, req engine.ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error) {
+	ec, ok := b.client.(explicitSessionClient)
+	if !ok {
+		return nil, engine.ErrUnsupported
+	}
+	return ec.RunExplicitSSHSession(ctx, req)
 }
 
 type engineMasterLease struct {

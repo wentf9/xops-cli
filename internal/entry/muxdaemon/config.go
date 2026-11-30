@@ -62,4 +62,17 @@ type Config struct {
 	ShutdownTimeout algebraic.Option[algebraic.Duration]
 	// OnReady 可选就绪回调，在主控套接字与全部初始转发成功启动后、进入阻塞等待前同步调用。
 	OnReady func(info ReadyInfo)
+
+	// 以下为 ADR-019 D1/C2 渐进新增可选字段（零值 100% 向后兼容既有调用方）：
+	// CommandArgs 为 `ssh -f host cmd` 指定的后台远端命令参数切片。
+	CommandArgs []string
+	// Subsystem 为 `ssh -f -s host subsystem` 指定的后台远端子系统名称。
+	Subsystem string
+	// NoCommand 表示 `-N` 无命令常驻转发或主控模式。
+	NoCommand bool
+	// MasterOnly 为 true 时仅启动 ControlMaster 监听（不激活策略转发、不执行 LocalCommand 或远端命令），
+	// 专用于显式 CLI `ssh` 的 `ControlMaster=auto + ControlPersist` 自动后台拉起。
+	MasterOnly bool
+	// ExplicitForwardAgent 表示调用方在 CLI 显式请求开启 ForwardAgent（如 `-A`）。
+	ExplicitForwardAgent bool
 }

@@ -9,11 +9,16 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -30,6 +35,52 @@ type SystemProcess struct {
 
 // NewSystemProcess 构造可用的本机子进程执行适配器。
 func NewSystemProcess() *SystemProcess { return &SystemProcess{valid: true} }
+
+// LookPath 在系统 PATH 中解析裸可执行文件名为规范绝对路径（满足 sessplan.ExecutablePathResolver，防 PATH TOCTOU）。
+// 未初始化接收者、空串/含空白或控制字符/含路径分隔符或冒号、当前目录隐式命中（exec.ErrDot）或非绝对结果一律失败关闭。
+func (p *SystemProcess) LookPath(file string) (string, error) {
+	if p == nil || !p.valid {
+		return "", i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostNotInitialized, i18n.Str("component", "SystemProcess"))
+	}
+	if !isBareExecutableName(file) {
+		return "", i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "file"))
+	}
+	resolved, err := exec.LookPath(file)
+	if err != nil {
+		if errors.Is(err, exec.ErrDot) {
+			return "", domi18n.WrapSentinel(ports.ErrInvalidArgument, err)
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return "", domi18n.WrapSentinel(ports.ErrNotFound, err)
+		}
+		return "", err
+	}
+	return verifyResolvedAbsoluteExecutable(resolved)
+}
+
+func isBareExecutableName(file string) bool {
+	if file == "" || file == "." || file == ".." || strings.ContainsAny(file, `/\:`) {
+		return false
+	}
+	for _, ch := range file {
+		if ch <= 0x20 || ch == 0x7f || unicode.IsSpace(ch) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyResolvedAbsoluteExecutable(resolved string) (string, error) {
+	cleaned := filepath.Clean(resolved)
+	if !filepath.IsAbs(cleaned) {
+		return "", i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "executable"))
+	}
+	lp, err := pathalg.ParseLocalSourcePath(cleaned)
+	if err != nil || !lp.IsAbs() {
+		return "", i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "executable"))
+	}
+	return cleaned, nil
+}
 
 // Run 执行一次性受控子进程，强制应用可选超时、有界 stdout/stderr 捕获与平台进程树清理。
 // 非零退出码返回有效 ProcessResult（Succeeded()==false）与 nil error；启动失败或上下文取消返回错误。

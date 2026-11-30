@@ -19,7 +19,7 @@ func TestAll57LegacySSHOptionsClassificationAndDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("全部 57 项 ssh_options 解码失败: %v", err)
 	}
-	if len(cfg.SSHOptions.Keys()) != 57 || len(cfg.SSHOptions.SupportedKeys()) != 52 ||
+	if len(cfg.SSHOptions.Keys()) != 57 || len(cfg.SSHOptions.SupportedKeys()) != 57 ||
 		len(cfg.SSHOptions.CanonicalizeKeys()) != 5 || len(cfg.SSHOptions.TargetDirectiveKeys()) != 4 {
 		t.Fatalf("解码后分组计数错误: all=%d sup=%d canon=%d target=%d",
 			len(cfg.SSHOptions.Keys()), len(cfg.SSHOptions.SupportedKeys()),
@@ -50,7 +50,7 @@ func buildAndCheck57SSHOptionsYAML(t *testing.T, specs []legacyschema.SSHOptionS
 			b.WriteString("  " + spec.CanonicalKey + ": \"val\"\n")
 		}
 	}
-	if supported != 52 || canonicalize != 5 || target != 4 {
+	if supported != 57 || canonicalize != 5 || target != 4 {
 		t.Fatalf("57 项分类计数错误: supported=%d canonicalize=%d target=%d", supported, canonicalize, target)
 	}
 	return b.String()

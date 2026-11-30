@@ -15,6 +15,7 @@ import (
 
 type tunnelArgs struct {
 	common   clikit.CommonFlags
+	diag     clikit.DiagnosticFlags
 	cliOpts  option.OptionLayer
 	target   string
 	forwards []engine.ForwardSpec
@@ -43,8 +44,8 @@ func RunTunnel(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
-	return rt.WithEngine(ctx, initOpts, clikit.ExitSSHError, jsonOut, func(runner clikit.SessionRunner) int {
-		return runTunnelWithRunner(ctx, rt, runner, parsed, jsonOut, nil)
+	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
+		return runTunnelWithRunner(ctx, scopedRT, runner, parsed, jsonOut, nil)
 	})
 }
 
@@ -123,16 +124,7 @@ func parseTunnelFlag(cur *clikit.FlagCursor, out *tunnelArgs) error {
 		tok := cur.Next()
 		name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
 		if name == "tun-mode" {
-			raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-			if err != nil {
-				return err
-			}
-			m, err := engine.ParseTUNMode(raw)
-			if err != nil {
-				return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--tun-mode"), i18n.BoundStr("value", raw))
-			}
-			out.tunMode = m
-			return nil
+			return parseTUNModeLongFlag(cur, name, inlineVal, hasEq, &out.tunMode)
 		}
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
 	}
@@ -141,46 +133,43 @@ func parseTunnelFlag(cur *clikit.FlagCursor, out *tunnelArgs) error {
 }
 
 func parseTunnelShortCluster(cur *clikit.FlagCursor, cluster string, out *tunnelArgs) error {
-	if cluster == "" {
-		return nil
+	for i := 0; i < len(cluster); i++ {
+		ch := cluster[i]
+		rest := cluster[i+1:]
+		if out.diag.ApplyShortFlag(ch) {
+			continue
+		}
+		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
+			if err != nil || consumedRest {
+				return err
+			}
+			continue
+		}
+		done, err := applyTunnelDedicatedShortFlag(cur, ch, rest, cluster, out)
+		if err != nil || done {
+			return err
+		}
 	}
-	ch := cluster[0]
-	rest := cluster[1:]
-	if ok, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts, &out.common.ConfigFile); ok || err != nil {
-		return err
-	}
+	return nil
+}
+
+func applyTunnelDedicatedShortFlag(cur *clikit.FlagCursor, ch byte, rest, cluster string, out *tunnelArgs) (done bool, err error) {
 	switch ch {
 	case 'h':
 		if rest != "" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
+			return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
 		}
 		out.common.ShowHelp = true
-		return nil
+		return true, nil
 	case 'L', 'R', 'D', 'w':
 		val, err := cur.ConsumeShortArg(ch, rest)
 		if err != nil {
-			return err
+			return true, err
 		}
-		return applyTunnelShortForward(ch, val, out)
+		return true, applyShortForwardFlag(ch, val, &out.forwards, &out.rawTUNs)
 	default:
-		r, _ := utf8.DecodeRuneInString(cluster)
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
-	}
-}
-
-func applyTunnelShortForward(ch byte, val string, out *tunnelArgs) error {
-	switch ch {
-	case 'L':
-		return appendParsedFwd(engine.ForwardLocal, val, &out.forwards)
-	case 'R':
-		return appendParsedFwd(engine.ForwardRemote, val, &out.forwards)
-	case 'D':
-		return appendParsedFwd(engine.ForwardDynamic, val, &out.forwards)
-	case 'w':
-		out.rawTUNs = append(out.rawTUNs, val)
-		return nil
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.Str("flag", string(ch)))
+		r, _ := utf8.DecodeRuneInString(string(ch))
+		return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
 	}
 }
 
@@ -197,12 +186,8 @@ func finalizeTunnelArgs(sub string, pos []string, out tunnelArgs) (tunnelArgs, e
 	if err := applyTunnelSubcommandPositionals(sub, pos, &out); err != nil {
 		return tunnelArgs{}, err
 	}
-	for _, rawTUN := range out.rawTUNs {
-		spec, err := clikit.ParseTUNForwardSpec(out.tunMode, rawTUN)
-		if err != nil {
-			return tunnelArgs{}, err
-		}
-		out.forwards = append(out.forwards, spec)
+	if err := appendParsedTUNSpecs(out.tunMode, out.rawTUNs, &out.forwards); err != nil {
+		return tunnelArgs{}, err
 	}
 	if strings.TrimSpace(out.target) == "" {
 		return tunnelArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHMissingTarget)

@@ -56,12 +56,11 @@ const (
 	KeyMigrateVaultKeyFingerprintFailed domi18n.MessageID = "migrate.vault.key_fingerprint_failed" // 推导 SSH 公钥指纹失败
 	KeyMigrateVaultSymlinkRejected      domi18n.MessageID = "migrate.vault.symlink_rejected"       // 旧库目录内存在符号链接或非预期文件类型
 
-	// transform 纯转换引擎、7 类残余不兼容项与 ID/引用重映射诊断键。
+	// transform 纯转换引擎、6 类残余不兼容项与 ID/引用重映射诊断键。
 	KeyMigrateTransformFailed                domi18n.MessageID = "migrate.transform.failed"                     // 配置转换失败（哨兵）
 	KeyMigrateTransformBlockingIssues        domi18n.MessageID = "migrate.transform.blocking_issues"            // 存在未解决阻断项
 	KeyMigrateTransformGuardrailDisabled     domi18n.MessageID = "migrate.transform.guardrail_disabled"         // guardrail.disabled=true 收紧提示
 	KeyMigrateTransformGuardrailFallback     domi18n.MessageID = "migrate.transform.guardrail_fallback"         // guardrail.no_elicit_fallback 收紧提示
-	KeyMigrateTransformCanonicalizeIgnored   domi18n.MessageID = "migrate.transform.canonicalize_ignored"       // canonicalize_* 5 项选项忽略提示
 	KeyMigrateTransformLegacyStoreRehome     domi18n.MessageID = "migrate.transform.legacy_store_rehome"        // pass/helper v1 存储处置提示
 	KeyMigrateTransformMissingFingerprint    domi18n.MessageID = "migrate.transform.missing_fingerprint"        // 缺 key_fingerprint 且无法本地补算提示
 	KeyMigrateTransformIDRemapped            domi18n.MessageID = "migrate.transform.id_remapped"                // 非合规旧标识符确定性重映射提示

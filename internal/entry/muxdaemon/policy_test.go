@@ -295,3 +295,44 @@ func assertClearAllControlMasterNoPreservesTUN(
 		t.Fatalf("应跳过 StartMaster 且仅启动 TUN: master=%d fwds=%d", bTUN.masterStartCalls.Load(), bTUN.startedFwds.Load())
 	}
 }
+
+type allFailedPolicyForwardBackend struct {
+	fakeBackend
+	firstFail error
+}
+
+func (b *allFailedPolicyForwardBackend) ActivatePolicyForwards(context.Context, engine.RemoteCall, option.EffectivePolicy) (policyForwardActivation, error) {
+	return policyForwardActivation{firstFailErr: b.firstFail}, nil
+}
+
+// TestExecuteDetachedStartup_AllPolicyForwardsFailedWithoutMasterReturnsFailure 验证当无主控且策略转发在
+// ExitOnForwardFailure=no 下全部绑定失败（Started==0 && firstFailErr!=nil）时，executeDetachedStartup
+// 必须返回失败错误，严禁将启动视为成功触发 LocalCommand 或 Ready: true 后台脱离。
+func TestExecuteDetachedStartup_AllPolicyForwardsFailedWithoutMasterReturnsFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	lfs, err := option.ParseLocalForwardList([]string{"127.0.0.1:18082 127.0.0.1:80"})
+	if err != nil {
+		t.Fatalf("ParseLocalForwardList: %v", err)
+	}
+	pol := mustPolicyFromTier2(t, option.UnsetOptionLayer().WithLocalForwards(lfs).WithExitOnForwardFailure(false))
+	wantErr := errors.New("port already in use")
+	backend := &allFailedPolicyForwardBackend{
+		fakeBackend: fakeBackend{masterErr: engine.ErrControlMasterDisabled},
+		firstFail:   wantErr,
+	}
+	var master masterLease
+	var forwards []forwardLease
+	_, gotErr := executeDetachedStartup(
+		context.Background(),
+		backend,
+		Config{TargetSpec: "bad-fwd"},
+		muxStartPlan{allowFwdOnlyFB: true},
+		pol,
+		&master,
+		&forwards,
+	)
+	if !errors.Is(gotErr, wantErr) {
+		t.Fatalf("策略转发全部失败且无主控时期望返回 %v，实际=%v", wantErr, gotErr)
+	}
+}

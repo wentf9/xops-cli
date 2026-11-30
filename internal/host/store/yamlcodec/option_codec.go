@@ -2,12 +2,113 @@ package yamlcodec
 
 import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/i18n"
+	"go.yaml.in/yaml/v3"
 )
 
-// OptionLayerDTO 为 YAML vNext version: 2 持久化 OpenSSH 选项层（完整覆盖全部 52 项选项）的强判别式 DTO，
-// 严格零裸 time.Duration；代理路由/控制通道与算法/路径/转发/环境变量子策略编解码分别拆置于
+// ForwardAgentYAML 为 YAML vNext version: 2 中 options.forward_agent 的双兼容标量编解码器（ADR-019 A2）：
+//   - 解码兼容历史布尔写法（!!bool: true/false）与 OpenSSH 字符串写法（!!str: yes/no/$ENV/自定义路径模板，
+//     经 option.ParseForwardAgent 严格校验），其余节点类型与非法值一律失败关闭；
+//   - 编码输出确定性规范形态：Disabled -> false、Default -> true、CustomPath -> string。
+//
+//xops:dto
+type ForwardAgentYAML struct {
+	spec option.ForwardAgentSpec
+}
+
+// 编译期接口契约断言，确保 ForwardAgentYAML 完整实现 yaml.Marshaler 与 yaml.Unmarshaler。
+var (
+	_ yaml.Marshaler   = ForwardAgentYAML{}
+	_ yaml.Unmarshaler = (*ForwardAgentYAML)(nil)
+)
+
+// NewForwardAgentYAML 由经校验的 option.ForwardAgentSpec 构造 ForwardAgentYAML（无效零值失败关闭）。
+func NewForwardAgentYAML(spec option.ForwardAgentSpec) (*ForwardAgentYAML, error) {
+	if !spec.IsValid() {
+		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
+	}
+	return &ForwardAgentYAML{spec: spec}, nil
+}
+
+// ForwardAgentYAMLFromBool 由布尔值构造默认启用（true）或显式禁用（false）的 ForwardAgentYAML。
+func ForwardAgentYAMLFromBool(enabled bool) *ForwardAgentYAML {
+	if enabled {
+		return &ForwardAgentYAML{spec: option.DefaultForwardAgent()}
+	}
+	return &ForwardAgentYAML{spec: option.DisabledForwardAgent()}
+}
+
+// IsValid 报告当前 ForwardAgentYAML 是否持有有效的 ForwardAgentSpec（零值恒返回 false）。
+func (f ForwardAgentYAML) IsValid() bool { return f.spec.IsValid() }
+
+// Spec 返回内部不可变 option.ForwardAgentSpec 值对象。
+func (f ForwardAgentYAML) Spec() option.ForwardAgentSpec { return f.spec }
+
+// MarshalYAML 按 ADR-019 A2 规范将 ForwardAgentYAML 编码为确定性 YAML 标量：
+// Disabled -> false、Default -> true、CustomPath -> 原始路径或 $ENV 字符串；无效零值失败关闭。
+func (f ForwardAgentYAML) MarshalYAML() (any, error) {
+	if !f.spec.IsValid() {
+		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
+	}
+	switch f.spec.Kind() {
+	case option.ForwardAgentDisabled:
+		return false, nil
+	case option.ForwardAgentDefault:
+		return true, nil
+	case option.ForwardAgentCustomPath:
+		return f.spec.Path(), nil
+	default:
+		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
+	}
+}
+
+// UnmarshalYAML 双兼容解码 YAML 布尔（true->Default / false->Disabled）与字符串（经 option.ParseForwardAgent 校验），
+// 拒绝非标量节点、非 bool/str 标签及非法值。
+func (f *ForwardAgentYAML) UnmarshalYAML(node *yaml.Node) error {
+	if f == nil || node == nil {
+		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
+	}
+	*f = ForwardAgentYAML{}
+	if node.Kind != yaml.ScalarNode {
+		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.ShortTag()))
+	}
+	switch node.ShortTag() {
+	case "!!bool":
+		var b bool
+		if err := node.Decode(&b); err != nil {
+			return i18n.WrapS(option.ErrInvalidOption, err, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.Value))
+		}
+		if b {
+			f.spec = option.DefaultForwardAgent()
+		} else {
+			f.spec = option.DisabledForwardAgent()
+		}
+		return nil
+	case "!!str":
+		spec, err := option.ParseForwardAgent(node.Value)
+		if err != nil {
+			return err
+		}
+		f.spec = spec
+		return nil
+	default:
+		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.Value))
+	}
+}
+
+func encodeForwardAgentYAML(opt algebraic.Option[option.ForwardAgentSpec]) *ForwardAgentYAML {
+	spec, ok := opt.Get()
+	if !ok || !spec.IsValid() {
+		return nil
+	}
+	return &ForwardAgentYAML{spec: spec}
+}
+
+// OptionLayerDTO 为 YAML vNext version: 2 持久化 OpenSSH 选项层（完整覆盖全部 57 项选项，
+// 含 5 项 canonicalize_* 规范化选项与双兼容 ForwardAgentYAML）的强判别式 DTO，
+// 严格零裸 time.Duration；代理路由/控制通道与算法/路径/规范化列表/环境变量子策略编解码分别拆置于
 // option_proxy_codec.go 与 option_lists_codec.go。
 //
 //xops:dto
@@ -40,7 +141,12 @@ type OptionLayerDTO struct {
 	GlobalKnownHostsFiles        *KnownHostsListDTO  `yaml:"global_known_hosts_files,omitempty"`
 	HashKnownHosts               *bool               `yaml:"hash_known_hosts,omitempty"`
 	VerifyHostKeyDNS             string              `yaml:"verify_host_key_dns,omitempty"`
-	ForwardAgent                 *bool               `yaml:"forward_agent,omitempty"`
+	CanonicalizeHostname         string              `yaml:"canonicalize_hostname,omitempty"`
+	CanonicalDomains             *CanonicalListDTO   `yaml:"canonical_domains,omitempty"`
+	CanonicalizeMaxDots          *int                `yaml:"canonicalize_max_dots,omitempty"`
+	CanonicalizeFallbackLocal    *bool               `yaml:"canonicalize_fallback_local,omitempty"`
+	CanonicalizePermittedCNAMEs  *CanonicalListDTO   `yaml:"canonicalize_permitted_cnames,omitempty"`
+	ForwardAgent                 *ForwardAgentYAML   `yaml:"forward_agent,omitempty"`
 	LocalForwards                []string            `yaml:"local_forwards,omitempty"`
 	RemoteForwards               []string            `yaml:"remote_forwards,omitempty"`
 	DynamicForwards              []string            `yaml:"dynamic_forwards,omitempty"`
@@ -104,7 +210,12 @@ func EncodeOptionLayerDTO(layer option.OptionLayer) (*OptionLayerDTO, error) {
 		GlobalKnownHostsFiles:        encodeKnownHostsListDTO(layer.GlobalKnownHostsFiles()),
 		HashKnownHosts:               optPtr(layer.HashKnownHosts()),
 		VerifyHostKeyDNS:             optStr(layer.VerifyHostKeyDNS()),
-		ForwardAgent:                 optPtr(layer.ForwardAgent()),
+		CanonicalizeHostname:         optStr(layer.CanonicalizeHostname()),
+		CanonicalDomains:             encodeCanonicalDomainsDTO(layer.CanonicalDomains()),
+		CanonicalizeMaxDots:          optPtr(layer.CanonicalizeMaxDots()),
+		CanonicalizeFallbackLocal:    optPtr(layer.CanonicalizeFallbackLocal()),
+		CanonicalizePermittedCNAMEs:  encodeCanonicalizePermittedCNAMEsDTO(layer.CanonicalizePermittedCNAMEs()),
+		ForwardAgent:                 encodeForwardAgentYAML(layer.ForwardAgentSpec()),
 		LocalForwards:                layer.LocalForwards().RawItems(),
 		RemoteForwards:               layer.RemoteForwards().RawItems(),
 		DynamicForwards:              layer.DynamicForwards().RawItems(),
@@ -134,9 +245,10 @@ func DecodeOptionLayerDTO(dto *OptionLayerDTO) (option.OptionLayer, error) {
 		return option.UnsetOptionLayer(), nil
 	}
 	l := option.UnsetOptionLayer()
-	for _, stage := range [4]func(option.OptionLayer, *OptionLayerDTO) (option.OptionLayer, error){
+	for _, stage := range [5]func(option.OptionLayer, *OptionLayerDTO) (option.OptionLayer, error){
 		applyOptionConnScalars,
 		applyOptionAuthTrustScalars,
+		applyOptionCanonicalizeFields,
 		applyOptionFwdSessionScalars,
 		applyOptionCompositeFields,
 	} {
@@ -203,8 +315,40 @@ func applyOptionAuthTrustScalars(l option.OptionLayer, dto *OptionLayerDTO) (opt
 	return applyOptStr(l, dto.VerifyHostKeyDNS, option.ParseVerifyHostKeyDNS, option.OptionLayer.WithVerifyHostKeyDNS)
 }
 
+func applyOptionCanonicalizeFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
+	var err error
+	if l, err = applyOptStr(l, dto.CanonicalizeHostname, option.ParseCanonicalizeMode, option.OptionLayer.WithCanonicalizeHostname); err != nil {
+		return option.UnsetOptionLayer(), err
+	}
+	if dto.CanonicalizeMaxDots != nil {
+		v := *dto.CanonicalizeMaxDots
+		if v < 0 || v > option.MaxCanonicalizeMaxDots {
+			return option.UnsetOptionLayer(), domi18n.EF(
+				option.ErrInvalidOption,
+				domi18n.KeyCommonFieldRange,
+				domi18n.Str("field", "options.canonicalize_max_dots"),
+				domi18n.Int("value", v),
+				domi18n.Int("min", 0),
+				domi18n.Int("max", option.MaxCanonicalizeMaxDots),
+			)
+		}
+		l = l.WithCanonicalizeMaxDots(v)
+	}
+	l = applyOptVal(l, dto.CanonicalizeFallbackLocal, option.OptionLayer.WithCanonicalizeFallbackLocal)
+	if l, err = applyOptDTO(l, dto.CanonicalDomains, decodeCanonicalDomainsDTO, option.OptionLayer.WithCanonicalDomains); err != nil {
+		return option.UnsetOptionLayer(), err
+	}
+	return applyOptDTO(l, dto.CanonicalizePermittedCNAMEs, decodeCanonicalizePermittedCNAMEsDTO, option.OptionLayer.WithCanonicalizePermittedCNAMEs)
+}
+
 func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	l = applyOptionFwdSessionBools(l, dto)
+	if dto.ForwardAgent != nil {
+		if !dto.ForwardAgent.IsValid() {
+			return option.UnsetOptionLayer(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
+		}
+		l = l.WithForwardAgentSpec(dto.ForwardAgent.Spec())
+	}
 	var err error
 	if l, err = applyOptStr(l, dto.GatewayPorts, option.ParseGatewayPorts, option.OptionLayer.WithGatewayPorts); err != nil {
 		return option.UnsetOptionLayer(), err
@@ -234,7 +378,6 @@ func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (op
 }
 
 func applyOptionFwdSessionBools(l option.OptionLayer, dto *OptionLayerDTO) option.OptionLayer {
-	l = applyOptVal(l, dto.ForwardAgent, option.OptionLayer.WithForwardAgent)
 	l = applyOptVal(l, dto.ExitOnForwardFailure, option.OptionLayer.WithExitOnForwardFailure)
 	l = applyOptVal(l, dto.ClearAllForwardings, option.OptionLayer.WithClearAllForwardings)
 	l = applyOptVal(l, dto.StreamLocalBindUnlink, option.OptionLayer.WithStreamLocalBindUnlink)

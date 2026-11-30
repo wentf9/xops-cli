@@ -82,10 +82,63 @@ type MuxDaemonStartRequest struct {
 	SocketPath  algebraic.Option[pathalg.LocalSourcePath]
 	Stdout      io.Writer
 	Stderr      io.Writer
+
+	// 以下为 ADR-019 D1 渐进新增可选字段（零值兼容既有 cmd/xops 接线）：
+	// Stdin 为交互脱离模式下透传给子进程引擎的真实终端标准输入（可为 nil）。
+	Stdin io.Reader
+	// DetachedHandshakeSocket 为 `xops mux daemon --detached-handshake <sock>` 传入的一次性 AF_UNIX 握手套接字路径。
+	DetachedHandshakeSocket string
+	// CommandArgs 为 `xops ssh -f host cmd` 指定的后台远端命令参数切片。
+	CommandArgs []string
+	// Subsystem 为 `xops ssh -f -s host subsystem` 指定的后台远端子系统名称。
+	Subsystem string
+	// NoCommand 表示 `-N` 无命令常驻转发/主控模式。
+	NoCommand bool
+	// ExplicitForwardAgent 表示 CLI 显式请求开启 ForwardAgent（如 -A 或 -o ForwardAgent=...）。
+	ExplicitForwardAgent bool
 }
 
 // MuxDaemonRunner 为由组合根注入的多路复用守护进程子入口启动回调。
 type MuxDaemonRunner func(ctx context.Context, req MuxDaemonStartRequest) error
+
+// DetachedMuxSpawnRequest 描述 CLI 父进程经一次性 0600 AF_UNIX 握手套接字派生脱离后台 muxdaemon 的纯非机密请求（ADR-019 D1）。
+// 严禁包含任何明文凭据或 Bearer Token。
+type DetachedMuxSpawnRequest struct {
+	InitOptions          EngineInitOptions
+	Locale               domi18n.Locale
+	TargetSpec           string
+	CLIOptions           option.OptionLayer
+	Forwards             []engine.ForwardSpec
+	SocketPath           algebraic.Option[pathalg.LocalSourcePath]
+	CommandArgs          []string
+	Subsystem            string
+	NoCommand            bool
+	MasterOnly           bool // true 表示仅限显式 CLI ssh 的 ControlMaster=auto+ControlPersist 自动后台拉起
+	ExplicitForwardAgent bool
+	BatchMode            bool  // 来自 CLI/策略的 BatchMode 提示；组合根在离线 Vault 锁态下强制走交互脱离
+	VerboseLevel         uint8 // -v/-vv/-vvv 诊断详细度（0..3，0 表示未开启）
+	Stdin                io.Reader
+	Stdout               io.Writer
+	Stderr               io.Writer
+}
+
+// DetachedMuxForwardResult 描述后台 muxdaemon 就绪回执中单条受管转发的绑定摘要。
+type DetachedMuxForwardResult struct {
+	Direction  engine.ForwardDirection
+	BindAddr   string
+	TargetAddr string
+}
+
+// DetachedMuxSpawnResult 描述后台 muxdaemon 完成认证、监听、LocalCommand 与脱离后回传的只读就绪回执。
+type DetachedMuxSpawnResult struct {
+	PID            uint32
+	SocketPath     string
+	ReusedExisting bool
+	Forwards       []DetachedMuxForwardResult
+}
+
+// DetachedMuxSpawner 为由组合根注入的跨进程后台 muxdaemon 派生回调（底层经 internal/host/sys 实现）。
+type DetachedMuxSpawner func(ctx context.Context, req DetachedMuxSpawnRequest) (DetachedMuxSpawnResult, error)
 
 // AuditQueryRequest 描述向宿主只读审计查询钩子发起过滤检索的强类型请求。
 type AuditQueryRequest struct {
@@ -139,6 +192,7 @@ type SubEntryHooks struct {
 	RunSFTPShell     SFTPShellRunner
 	RunMCP           MCPRunner
 	RunMuxDaemon     MuxDaemonRunner
+	SpawnDetachedMux DetachedMuxSpawner
 	ReadAuditLog     AuditLogReader
 	ReadOperatorFile OperatorFileReader
 	ResolveWorkDir   WorkDirResolver

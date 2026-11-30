@@ -126,8 +126,6 @@ func configNonInteractiveCases(fp inventory.KeyFingerprint) []configNonInteracti
 		{name: "guardrail_disabled_allow_lossy放行", yaml: "schema_version: 2\nguardrail:\n  disabled: true\n", opts: transform.ConfigTransformOptions{AllowLossy: true}, wantWarn: true},
 		{name: "guardrail_fallback_allow_默认非交互阻断", yaml: "schema_version: 2\nguardrail:\n  no_elicit_fallback: allow\n", wantErr: wizard.ErrNonInteractiveBlocked},
 		{name: "guardrail_fallback_downgrade_allow_lossy放行", yaml: "schema_version: 2\nguardrail:\n  no_elicit_fallback: downgrade\n", opts: transform.ConfigTransformOptions{AllowLossy: true}, wantWarn: true},
-		{name: "canonicalize_5项_默认非交互阻断", yaml: "schema_version: 2\nssh_options:\n  canonicalize_hostname: \"yes\"\n", wantErr: wizard.ErrNonInteractiveBlocked},
-		{name: "canonicalize_5项_allow_lossy放行", yaml: "schema_version: 2\nssh_options:\n  canonicalize_hostname: \"yes\"\n", opts: transform.ConfigTransformOptions{AllowLossy: true}, wantWarn: true},
 		{name: "legacy_pass存储_即使allow_lossy仍阻断", yaml: passYAML, opts: transform.ConfigTransformOptions{AllowLossy: true}, wantErr: wizard.ErrNonInteractiveBlocked},
 		{name: "legacy_pass存储_rehome目标放行", yaml: passYAML, opts: transform.ConfigTransformOptions{RehomeLegacyStoresTarget: "local"}, wantWarn: true},
 		{name: "legacy_helper存储_keep_helpers_as_v2放行", yaml: "schema_version: 2\ncredential:\n  stores:\n    hstore:\n      type: helper\n      command: /usr/local/bin/my-helper\n", opts: transform.ConfigTransformOptions{KeepHelpersAsV2: true}, wantWarn: true},
@@ -188,7 +186,7 @@ func TestResolveConfigPlanNonInteractiveMatrix(t *testing.T) {
 	}
 }
 
-func TestResolveConfigPlanTTYGuardrailAndCanonicalize(t *testing.T) {
+func TestResolveConfigPlanTTYGuardrail(t *testing.T) {
 	enLoc, zhLoc := mustLocalizers(t)
 
 	gCfg := mustDecodeConfig(t, "schema_version: 2\nguardrail:\n  disabled: true\n  no_elicit_fallback: allow\n")
@@ -207,19 +205,14 @@ func TestResolveConfigPlanTTYGuardrailAndCanonicalize(t *testing.T) {
 		t.Fatalf("拒绝护栏收紧必须返回 ErrCanceled: %v", err)
 	}
 
+	// 5 项 canonicalize_* 已在 v2 原生支持直迁，因此不再作为阻断项触发 TTY 询问。
 	cCfg := mustDecodeConfig(t, "schema_version: 2\nssh_options:\n  canonicalize_hostname: \"yes\"\n")
 	cOut, err := wizard.ResolveConfigPlan(context.Background(), wizard.ConfigWizardRequest{
-		Legacy: cCfg, Interactive: true, Prompter: &stubPrompter{interactive: true, confirms: []bool{true}},
+		Legacy: cCfg, Interactive: true, Prompter: &stubPrompter{interactive: true},
 		Out: &bytes.Buffer{}, Localizer: enLoc,
 	})
-	if err != nil || !cOut.FinalOptions.IgnoreCanonicalize || cOut.Plan.Report.HasBlocking() {
-		t.Fatalf("确认忽略 canonicalize_* 应通过: err=%v opts=%+v", err, cOut.FinalOptions)
-	}
-	if _, err := wizard.ResolveConfigPlan(context.Background(), wizard.ConfigWizardRequest{
-		Legacy: cCfg, Interactive: true, Prompter: &stubPrompter{interactive: true, confirms: []bool{false}},
-		Out: &bytes.Buffer{}, Localizer: enLoc,
-	}); !errors.Is(err, wizard.ErrCanceled) {
-		t.Fatalf("拒绝忽略 canonicalize_* 必须返回 ErrCanceled: %v", err)
+	if err != nil || cOut.Plan.Report.HasBlocking() {
+		t.Fatalf("canonicalize_* 不应产生阻断项: err=%v report=%+v", err, cOut.Plan.Report)
 	}
 }
 
@@ -358,7 +351,7 @@ nodes:
 	cfg := mustDecodeConfig(t, complexYAML)
 	enLoc, _ := mustLocalizers(t)
 
-	input := strings.Join([]string{"y", "y", "1", testValidFingerprint, "y"}, "\n") + "\n"
+	input := strings.Join([]string{"y", "1", testValidFingerprint, "y"}, "\n") + "\n"
 	var out bytes.Buffer
 	lp := wizard.NewLinePrompter(strings.NewReader(input), &out, true).WithLocalizer(enLoc)
 

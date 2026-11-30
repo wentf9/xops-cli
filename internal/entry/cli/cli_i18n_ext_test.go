@@ -233,6 +233,9 @@ func assertJSONErrorEnvelopeBilingual(t *testing.T, cat *i18n.Catalog) {
 func runUnsupportedJSON(t *testing.T, cat *i18n.Catalog, lang string) clikit.ErrorEnvelope {
 	t.Helper()
 	h := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
+	h.eng.runStdioFn = func(context.Context, engine.StdioForwardRequest) (execution.ExecutionOutcome, error) {
+		return nil, i18n.EF(engine.ErrUnsupported, i18n.KeyCLISSHStdioFwdUnsupported)
+	}
 	code := h.app.Run(context.Background(), []string{"--lang", lang, "--json", "ssh", "-W", "10.0.0.5:443", "bastion"})
 	if code != clikit.ExitSSHError {
 		t.Fatalf("lang=%s ssh -W 期望 255，实际=%d", lang, code)

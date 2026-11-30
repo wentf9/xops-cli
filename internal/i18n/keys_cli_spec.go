@@ -39,6 +39,10 @@ const (
 	KeyCLISSHMasterActive             domi18n.MessageID = "cli.ssh.master_active"               // ControlMaster 活跃就绪行
 	KeyCLISSHForwardListening         domi18n.MessageID = "cli.ssh.forward_listening"           // 端口/套接字转发监听就绪行
 	KeyCLISSHForwardFailed            domi18n.MessageID = "cli.ssh.forward_failed"              // 持久化转发非致命启动失败警告行
+	KeyCLISSHEscapeHelp               domi18n.MessageID = "cli.ssh.escape_help"                 // 交互式 PTY ~? 本地化转义序列帮助表
+	KeyCLISSHLocalCommandWarn         domi18n.MessageID = "cli.ssh.local_command_warn"          // LocalCommand 非零退出告警行
+	KeyCLISSHBackgroundStarted        domi18n.MessageID = "cli.ssh.background_started"          // 后台多路复用守护进程就绪提示行
+	KeyCLISSHBackgroundForwards       domi18n.MessageID = "cli.ssh.background_forwards"         // 纯转发后台会话就绪提示行
 	KeyCLIExecBatchSummary            domi18n.MessageID = "cli.exec.batch_summary"              // 批量执行汇总统计行
 	KeyCLIExecBatchNodeHeader         domi18n.MessageID = "cli.exec.batch_node_header"          // 批量执行单节点标题行
 	KeyCLIExecStatusOK                domi18n.MessageID = "cli.exec.status.ok"                  // 批量执行节点状态：成功
@@ -169,42 +173,47 @@ const (
 	KeyCLIExitOutcomeUnknownReason domi18n.MessageID = "cli.exit.outcome_unknown_reason" // SSH 结果未知（含原因，禁止盲目重试）
 
 	// CLI 各命令族专属校验与执行错误键（cmdssh / cmdtransfer / cmdasset / cmdops）。
-	KeyCLIForwardEmpty              domi18n.MessageID = "cli.err.forward_empty"                // 转发规格为空
-	KeyCLIForwardInvalidDir         domi18n.MessageID = "cli.err.forward_invalid_dir"          // 转发方向不受支持
-	KeyCLIForwardInvalidSpec        domi18n.MessageID = "cli.err.forward_invalid_spec"         // 转发规格语法非法
-	KeyCLIForwardInvalidPort        domi18n.MessageID = "cli.err.forward_invalid_port"         // 转发端口非法
-	KeyCLITUNEmpty                  domi18n.MessageID = "cli.err.tun_empty"                    // -w TUN 规格为空
-	KeyCLITUNInvalidUnit            domi18n.MessageID = "cli.err.tun_invalid_unit"             // TUN 设备编号非法
-	KeyCLISSHMissingTarget          domi18n.MessageID = "cli.err.ssh_missing_target"           // ssh 缺少目标主机
-	KeyCLISSHFlagConflictCmd        domi18n.MessageID = "cli.err.ssh_flag_conflict_cmd"        // 选项与远端命令参数冲突
-	KeyCLISSHControlConflictBg      domi18n.MessageID = "cli.err.ssh_control_conflict_bg"      // -O 与 -f 后台模式冲突
-	KeyCLISSHBgRequiresForward      domi18n.MessageID = "cli.err.ssh_bg_requires_forward"      // -f 后台模式缺少 -N/-M 或转发
-	KeyCLISSHNoCmdRequiresForward   domi18n.MessageID = "cli.err.ssh_nocmd_requires_forward"   // -N 模式缺少 -M 或转发
-	KeyCLISSHStdioFwdUnsupported    domi18n.MessageID = "cli.err.ssh_stdio_fwd_unsupported"    // -W stdio 转发暂不支持
-	KeyCLIMuxRequiresSingleForward  domi18n.MessageID = "cli.err.mux_requires_single_forward"  // mux forward/cancel 需恰好一条转发规则
-	KeyCLITunnelRequiresForward     domi18n.MessageID = "cli.err.tunnel_requires_forward"      // tunnel 缺少转发规则
-	KeyCLIExecMissingTarget         domi18n.MessageID = "cli.err.exec_missing_target"          // exec 缺少目标主机或选择器
-	KeyCLIExecMissingCommand        domi18n.MessageID = "cli.err.exec_missing_command"         // exec 缺少待执行远端命令
-	KeyCLIExecBatchPrivUnsupported  domi18n.MessageID = "cli.err.exec_batch_priv_unsupported"  // 批量 exec 不支持交互提权
-	KeyCLIExecPrivilegeConflict     domi18n.MessageID = "cli.err.exec_privilege_conflict"      // --privilege 与 --sudo/--su/--doas 冲突
-	KeyCLIExecPlanFailed            domi18n.MessageID = "cli.err.exec_plan_failed"             // 构造 CommandPlan 失败
-	KeyCLIExecSelectorInvalid       domi18n.MessageID = "cli.err.exec_selector_invalid"        // 目标选择器非法
-	KeyCLISCPEndpointMismatch       domi18n.MessageID = "cli.err.scp_endpoint_mismatch"        // scp 源与目标须一端本地一端远端
-	KeyCLISCPDownloadSymlinkPolicy  domi18n.MessageID = "cli.err.scp_download_symlink_policy"  // scp 下载软链策略受限
-	KeyCLISCPRecursiveSymlinkPolicy domi18n.MessageID = "cli.err.scp_recursive_symlink_policy" // 递归上传软链策略受限
-	KeyCLISCPLocalRootRelative      domi18n.MessageID = "cli.err.scp_local_root_relative"      // --local-root 模式须传相对路径
-	KeyCLISCPRecursiveDotAbs        domi18n.MessageID = "cli.err.scp_recursive_dot_abs"        // 递归上传 '.' 需要绝对工作目录或 --local-root
-	KeyCLISCPNoRemoteBase           domi18n.MessageID = "cli.err.scp_no_remote_base"           // 远端路径无文件名组件
-	KeyCLISFTPRecoverUsage          domi18n.MessageID = "cli.err.sftp_recover_usage"           // sftp recover 参数个数非法
-	KeyCLIVaultIdentityExists       domi18n.MessageID = "cli.err.vault_identity_exists"        // 身份已存在（可传 --replace）
-	KeyCLIVaultNodeNotFound         domi18n.MessageID = "cli.err.vault_node_not_found"         // 目标节点不存在
-	KeyCLIPlaybookDecodeFailed      domi18n.MessageID = "cli.err.playbook_decode_failed"       // 解析 Playbook 文档失败
-	KeyCLIPlaybookEmpty             domi18n.MessageID = "cli.err.playbook_empty"               // Playbook 输入为空
-	KeyCLIPlaybookMustBeObject      domi18n.MessageID = "cli.err.playbook_must_be_object"      // Playbook 顶层文档须为对象
-	KeyCLIPlaybookYAMLFailed        domi18n.MessageID = "cli.err.playbook_yaml_failed"         // Playbook YAML 解码失败
-	KeyCLIPlaybookYAMLDupKey        domi18n.MessageID = "cli.err.playbook_yaml_dup_key"        // Playbook YAML 存在重复键
-	KeyCLIPlaybookYAMLNoAlias       domi18n.MessageID = "cli.err.playbook_yaml_no_alias"       // Playbook YAML 禁止使用别名
-	KeyCLIMCPTokenSourcesExclusive  domi18n.MessageID = "cli.err.mcp_token_sources_exclusive"  // MCP Bearer Token CLI 来源互斥
+	KeyCLIForwardEmpty                 domi18n.MessageID = "cli.err.forward_empty"                   // 转发规格为空
+	KeyCLIForwardInvalidDir            domi18n.MessageID = "cli.err.forward_invalid_dir"             // 转发方向不受支持
+	KeyCLIForwardInvalidSpec           domi18n.MessageID = "cli.err.forward_invalid_spec"            // 转发规格语法非法
+	KeyCLIForwardInvalidPort           domi18n.MessageID = "cli.err.forward_invalid_port"            // 转发端口非法
+	KeyCLITUNEmpty                     domi18n.MessageID = "cli.err.tun_empty"                       // -w TUN 规格为空
+	KeyCLITUNInvalidUnit               domi18n.MessageID = "cli.err.tun_invalid_unit"                // TUN 设备编号非法
+	KeyCLISSHMissingTarget             domi18n.MessageID = "cli.err.ssh_missing_target"              // ssh 缺少目标主机
+	KeyCLISSHFlagConflictCmd           domi18n.MessageID = "cli.err.ssh_flag_conflict_cmd"           // 选项与远端命令参数冲突
+	KeyCLISSHControlConflictBg         domi18n.MessageID = "cli.err.ssh_control_conflict_bg"         // -O 与 -f 后台模式冲突
+	KeyCLISSHBgRequiresForward         domi18n.MessageID = "cli.err.ssh_bg_requires_forward"         // -f 后台模式缺少 -N/-M 或转发
+	KeyCLISSHNoCmdRequiresForward      domi18n.MessageID = "cli.err.ssh_nocmd_requires_forward"      // -N 模式缺少 -M 或转发
+	KeyCLISSHStdioFwdUnsupported       domi18n.MessageID = "cli.err.ssh_stdio_fwd_unsupported"       // -W stdio 转发暂不支持
+	KeyCLISSHStdioEmptyTarget          domi18n.MessageID = "cli.err.ssh_stdio_empty_target"          // -W stdio 转发目标模板为空
+	KeyCLIMuxRequiresSingleForward     domi18n.MessageID = "cli.err.mux_requires_single_forward"     // mux forward/cancel 需恰好一条转发规则
+	KeyCLIMuxRequiresForwards          domi18n.MessageID = "cli.err.mux_requires_forwards"           // mux forward/cancel 至少需一条转发规则
+	KeyCLIMuxDetachedHandshakeConflict domi18n.MessageID = "cli.err.mux_detached_handshake_conflict" // --detached-handshake 仅适用于 mux daemon
+	KeyCLIMuxDetachedHandshakeEmpty    domi18n.MessageID = "cli.err.mux_detached_handshake_empty"    // --detached-handshake 路径为空
+	KeyCLIDiagWriterInvalid            domi18n.MessageID = "cli.err.diag_writer_invalid"             // 诊断输出器输出流为空
+	KeyCLITunnelRequiresForward        domi18n.MessageID = "cli.err.tunnel_requires_forward"         // tunnel 缺少转发规则
+	KeyCLIExecMissingTarget            domi18n.MessageID = "cli.err.exec_missing_target"             // exec 缺少目标主机或选择器
+	KeyCLIExecMissingCommand           domi18n.MessageID = "cli.err.exec_missing_command"            // exec 缺少待执行远端命令
+	KeyCLIExecBatchPrivUnsupported     domi18n.MessageID = "cli.err.exec_batch_priv_unsupported"     // 批量 exec 不支持交互提权
+	KeyCLIExecPrivilegeConflict        domi18n.MessageID = "cli.err.exec_privilege_conflict"         // --privilege 与 --sudo/--su/--doas 冲突
+	KeyCLIExecPlanFailed               domi18n.MessageID = "cli.err.exec_plan_failed"                // 构造 CommandPlan 失败
+	KeyCLIExecSelectorInvalid          domi18n.MessageID = "cli.err.exec_selector_invalid"           // 目标选择器非法
+	KeyCLISCPEndpointMismatch          domi18n.MessageID = "cli.err.scp_endpoint_mismatch"           // scp 源与目标须一端本地一端远端
+	KeyCLISCPDownloadSymlinkPolicy     domi18n.MessageID = "cli.err.scp_download_symlink_policy"     // scp 下载软链策略受限
+	KeyCLISCPRecursiveSymlinkPolicy    domi18n.MessageID = "cli.err.scp_recursive_symlink_policy"    // 递归上传软链策略受限
+	KeyCLISCPLocalRootRelative         domi18n.MessageID = "cli.err.scp_local_root_relative"         // --local-root 模式须传相对路径
+	KeyCLISCPRecursiveDotAbs           domi18n.MessageID = "cli.err.scp_recursive_dot_abs"           // 递归上传 '.' 需要绝对工作目录或 --local-root
+	KeyCLISCPNoRemoteBase              domi18n.MessageID = "cli.err.scp_no_remote_base"              // 远端路径无文件名组件
+	KeyCLISFTPRecoverUsage             domi18n.MessageID = "cli.err.sftp_recover_usage"              // sftp recover 参数个数非法
+	KeyCLIVaultIdentityExists          domi18n.MessageID = "cli.err.vault_identity_exists"           // 身份已存在（可传 --replace）
+	KeyCLIVaultNodeNotFound            domi18n.MessageID = "cli.err.vault_node_not_found"            // 目标节点不存在
+	KeyCLIPlaybookDecodeFailed         domi18n.MessageID = "cli.err.playbook_decode_failed"          // 解析 Playbook 文档失败
+	KeyCLIPlaybookEmpty                domi18n.MessageID = "cli.err.playbook_empty"                  // Playbook 输入为空
+	KeyCLIPlaybookMustBeObject         domi18n.MessageID = "cli.err.playbook_must_be_object"         // Playbook 顶层文档须为对象
+	KeyCLIPlaybookYAMLFailed           domi18n.MessageID = "cli.err.playbook_yaml_failed"            // Playbook YAML 解码失败
+	KeyCLIPlaybookYAMLDupKey           domi18n.MessageID = "cli.err.playbook_yaml_dup_key"           // Playbook YAML 存在重复键
+	KeyCLIPlaybookYAMLNoAlias          domi18n.MessageID = "cli.err.playbook_yaml_no_alias"          // Playbook YAML 禁止使用别名
+	KeyCLIMCPTokenSourcesExclusive     domi18n.MessageID = "cli.err.mcp_token_sources_exclusive"     // MCP Bearer Token CLI 来源互斥
 
 	// 组合根 cmd/xops 配置、宿主装配与钩子错误键。
 	KeyCmdConfigDecodeFailed         domi18n.MessageID = "cmd.err.config_decode_failed"           // 配置字段解码失败
@@ -232,6 +241,9 @@ const (
 	KeyCmdMCPTokenEmpty              domi18n.MessageID = "cmd.err.mcp_token_empty"                // MCP Bearer 令牌为空
 	KeyCmdMCPTokenInvalidSyntax      domi18n.MessageID = "cmd.err.mcp_token_invalid_syntax"       // MCP Bearer 令牌含非法空白或控制字符
 	KeyCmdMCPTokenVerifierInitFailed domi18n.MessageID = "cmd.err.mcp_token_verifier_init_failed" // 初始化 MCP Bearer 令牌核验器失败
+	KeyCmdDetachedMuxSpawnFailed     domi18n.MessageID = "cmd.err.detached_mux_spawn_failed"      // 拉起后台多路复用守护进程失败
+	KeyCmdDetachedMuxHandshakeFailed domi18n.MessageID = "cmd.err.detached_mux_handshake_failed"  // 后台多路复用守护进程握手失败
+	KeyCmdDetachedMuxRemoteError     domi18n.MessageID = "cmd.err.detached_mux_remote_error"      // 后台多路复用守护进程启动回执报错
 
 	// CLI 参数字段嵌套标签键（用于 KeyCLIInvalidField 嵌套 i18n.Msg 参数，规范英文兜底登记于 internal/rootcatalog）。
 	KeyCLIFieldLocalFilePath     domi18n.MessageID = "cli.field.local_file_path"     // 字段标签：本地文件路径
@@ -289,4 +301,6 @@ const (
 	KeyCmdCompOfflineAEADVault      domi18n.MessageID = "cmd.comp.offline_aead_vault"      // 组件标签：offline_aead 凭据库（含 {name}）
 	KeyCmdCompOSKeychainVault       domi18n.MessageID = "cmd.comp.os_keychain_vault"       // 组件标签：os_keychain 凭据库（含 {name}）
 	KeyCmdCompExternalHelperVault   domi18n.MessageID = "cmd.comp.external_helper_vault"   // 组件标签：external_helper 凭据库（含 {name}）
+	KeyCmdCompCanonicalResolver     domi18n.MessageID = "cmd.comp.canonical_resolver"      // 组件标签：规范化域名解析器
+	KeyCmdCompDetachedMuxSpawner    domi18n.MessageID = "cmd.comp.detached_mux_spawner"    // 组件标签：后台多路复用派生器
 )

@@ -115,6 +115,7 @@ option.nil_receiver: "编解码目标或编码器不能为空"
 option.quoted_syntax: "选项 {option} 的引号语法非法"
 option.duration_invalid: "无效的 OpenSSH 时长格式：{value}"
 option.template_invalid: "选项 {option} 的 OpenSSH 令牌模板无效"
+option.shell_meta_forbidden: "选项 {option} 禁止使用未加引号的 Shell 元字符 {token}；请显式使用 sh -c '...' 包裹"
 
 # ---- 路径代数（core/domain/pathalg） ----
 pathalg.invalid_component: "无效的本地路径分量"
