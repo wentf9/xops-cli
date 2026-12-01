@@ -155,14 +155,14 @@ func runRekeySuccessCase(t *testing.T, ctx context.Context, ep netaddr.Endpoint,
 	}
 	defer func() { _ = tc.Close() }()
 
-	assertEchoAcrossRekey(t, ctx, tc)
+	assertEchoAcrossRekey(t, ctx, tc, spy)
 	if !tc.IsAlive() {
 		t.Fatal("正常密钥重协商后 TransportConn 必须保持存活")
 	}
 	assertSpySawValidRekey(t, spy)
 }
 
-func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.TransportConn) {
+func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.TransportConn, spy *spyHostTrust) {
 	t.Helper()
 	targetHP, _ := netaddr.ParseHostPort("10.0.0.1:8080")
 	conn, err := tc.DialTCP(ctx, targetHP)
@@ -172,31 +172,26 @@ func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.Transport
 	defer func() { _ = conn.Close() }()
 
 	chunk := bytes.Repeat([]byte("R"), 1024)
-	want := bytes.Repeat(chunk, 8)
-	readDone := make(chan error, 1)
-	if err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
-		if gErr := n.Go(func(context.Context) error {
-			buf := make([]byte, len(want))
-			_, rErr := io.ReadFull(conn, buf)
-			if rErr == nil && !bytes.Equal(buf, want) {
-				rErr = errors.New("echo mismatch")
-			}
-			readDone <- rErr
-			return nil
-		}); gErr != nil {
-			return gErr
+	reply := make([]byte, len(chunk))
+	const maxRounds = 64
+	postRekeyEchoes := 0
+	for i := range maxRounds {
+		if _, wErr := conn.Write(chunk); wErr != nil {
+			t.Fatalf("echo write round %d failed during rekey: %v", i, wErr)
 		}
-		for range 8 {
-			if _, wErr := conn.Write(chunk); wErr != nil {
-				return wErr
+		if _, rErr := io.ReadFull(conn, reply); rErr != nil {
+			t.Fatalf("echo read round %d failed during rekey: %v", i, rErr)
+		}
+		if !bytes.Equal(reply, chunk) {
+			t.Fatalf("echo mismatch at round %d", i)
+		}
+		// 一旦观测到至少 1 次重协商核验，再完成 2 轮回显确认重协商后业务流量零中断。
+		if spy.callCount() >= 2 {
+			postRekeyEchoes++
+			if postRekeyEchoes >= 2 {
+				return
 			}
 		}
-		return nil
-	}); err != nil {
-		t.Fatalf("echo write failed during rekey: %v", err)
-	}
-	if rErr := <-readDone; rErr != nil {
-		t.Fatalf("echo read failed during rekey: %v", rErr)
 	}
 }
 
