@@ -168,7 +168,9 @@ func normalizeDetachedStdioWriter(out io.Writer, fallback *os.File, getNull func
 
 type trackedDetachedChild struct {
 	pid      int
+	procMu   sync.Mutex
 	proc     *os.Process
+	released bool
 	exitedCh chan struct{}
 	receipt  []byte
 	once     sync.Once
@@ -176,6 +178,26 @@ type trackedDetachedChild struct {
 
 func (c *trackedDetachedChild) markExited() {
 	c.once.Do(func() { close(c.exitedCh) })
+}
+
+// killIfAlive 在进程句柄尚未释放时发送 SIGKILL，避免与并发 Release 产生 os.Process 数据竞争。
+func (c *trackedDetachedChild) killIfAlive() {
+	c.procMu.Lock()
+	defer c.procMu.Unlock()
+	if !c.released && c.proc != nil {
+		_ = c.proc.Kill()
+	}
+}
+
+// releaseProc 保证至多调用一次 os.Process.Release，并与 killIfAlive 严格串行化。
+func (c *trackedDetachedChild) releaseProc() {
+	c.procMu.Lock()
+	defer c.procMu.Unlock()
+	if c.released || c.proc == nil {
+		return
+	}
+	c.released = true
+	_ = c.proc.Release()
 }
 
 // detachedChildReaper 在 Unix 上通过单一受 core/conc.Nursery 监督的 SIGCHLD + unix.Wait4(pid, WNOHANG) 循环
@@ -281,8 +303,8 @@ func (r *detachedChildReaper) abortAndReap(entry *trackedDetachedChild) {
 	if entry == nil {
 		return
 	}
-	if !isClosedChan(entry.exitedCh) && entry.proc != nil {
-		_ = entry.proc.Kill()
+	if !isClosedChan(entry.exitedCh) {
+		entry.killIfAlive()
 	}
 	r.mu.Lock()
 	doneCh := r.doneCh
@@ -328,11 +350,13 @@ func (r *detachedChildReaper) reapAllReady() {
 
 func (r *detachedChildReaper) finishTracked(entry *trackedDetachedChild) {
 	r.mu.Lock()
+	if cur, ok := r.tracked[entry.pid]; !ok || cur != entry {
+		r.mu.Unlock()
+		return
+	}
 	delete(r.tracked, entry.pid)
 	r.mu.Unlock()
-	if entry.proc != nil {
-		_ = entry.proc.Release()
-	}
+	entry.releaseProc()
 	entry.markExited()
 }
 
@@ -346,9 +370,7 @@ func (r *detachedChildReaper) releaseRemaining() {
 	r.mu.Unlock()
 
 	for _, entry := range entries {
-		if entry.proc != nil {
-			_ = entry.proc.Release()
-		}
+		entry.releaseProc()
 		entry.markExited()
 	}
 }
