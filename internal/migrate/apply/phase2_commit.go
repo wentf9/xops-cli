@@ -11,18 +11,35 @@ import (
 )
 
 // runPhase2 执行阶段 2：在阶段 1 全部凭据迁移与常量时间回读核验通过后，
-// 以 0o600 原子写出 config.yaml，并在 CopyKnownHosts==true 时只读拷贝旧目录常规文件 known_hosts。
+// 先在 CopyKnownHosts==true 时只读校验旧目录常规文件 known_hosts（拒软链，避免先写出 config.yaml 后失败），
+// 并在 Overwrite==true 时快照覆盖前 config.yaml 以支持阶段 3 失败回滚，再以 0o600 原子写出 config.yaml 与 known_hosts。
 func (s *applyState) runPhase2(ctx context.Context, encodedConfigYAML []byte) error {
 	if err := ctx.Err(); err != nil {
 		return i18n.WrapS(ErrPhase2Failed, err, i18n.KeyMigrateApplyPhase2Failed, i18n.BoundStr("path", s.env.req.TargetDir.String()))
 	}
+	var pendingKH *stagedKnownHosts
+	if s.env.req.CopyKnownHosts {
+		var err error
+		pendingKH, err = s.prepareLegacyKnownHosts()
+		if err != nil {
+			return err
+		}
+	}
 	if err := s.commitConfigYAML(encodedConfigYAML); err != nil {
 		return err
 	}
-	if s.env.req.CopyKnownHosts {
-		return s.copyLegacyKnownHosts()
+	if pendingKH != nil {
+		return s.writeStagedKnownHosts(pendingKH)
 	}
 	return nil
+}
+
+type stagedKnownHosts struct {
+	dest     pathalg.LocalRootedDest
+	destPath string
+	raw      []byte
+	hadPrev  bool
+	prevRaw  []byte
 }
 
 func (s *applyState) commitConfigYAML(encoded []byte) error {
@@ -35,12 +52,8 @@ func (s *applyState) commitConfigYAML(encoded []byte) error {
 		return i18n.WrapS(ErrPhase2Failed, err, i18n.KeyMigrateApplyPhase2Failed, i18n.BoundStr("path", cfgPath))
 	}
 	writeErr := s.env.req.ScopedFS.WithRoot(s.env.req.TargetDir, func(root ports.RootHandle) error {
-		if !s.env.req.Overwrite {
-			if _, sErr := root.Lstat(cfgDest); sErr == nil {
-				return i18n.EF(ErrTargetExists, i18n.KeyMigrateApplyTargetExists, i18n.BoundStr("path", cfgPath))
-			} else if !errors.Is(sErr, ports.ErrNotFound) {
-				return sErr
-			}
+		if err := s.prepareTargetConfigBeforeWrite(root, cfgDest, cfgPath); err != nil {
+			return err
 		}
 		return writeAtomicFileBytes(root, cfgDest, 0o600, encoded)
 	})
@@ -50,37 +63,126 @@ func (s *applyState) commitConfigYAML(encoded []byte) error {
 		}
 		return i18n.WrapS(ErrPhase2Failed, writeErr, i18n.KeyMigrateApplyPhase2Failed, i18n.BoundStr("path", cfgPath))
 	}
+	s.wroteConfig = true
 	s.result.ConfigPath = cfgPath
 	return nil
 }
 
-// copyLegacyKnownHosts 在旧目录存在常规文件 known_hosts（Lstat 严格拒绝符号链接与非常规文件）时，
-// 只读读出并以 0o600 原子写入目标目录；若旧目录与目标目录相同则原地保留不修改，仅校非软链。
-func (s *applyState) copyLegacyKnownHosts() error {
+func (s *applyState) prepareTargetConfigBeforeWrite(root ports.RootHandle, cfgDest pathalg.LocalRootedDest, cfgPath string) error {
+	info, sErr := root.Lstat(cfgDest)
+	if errors.Is(sErr, ports.ErrNotFound) {
+		return nil
+	}
+	if sErr != nil {
+		return sErr
+	}
+	if !s.env.req.Overwrite {
+		return i18n.EF(ErrTargetExists, i18n.KeyMigrateApplyTargetExists, i18n.BoundStr("path", cfgPath))
+	}
+	if info.IsSymlink() {
+		return ports.ErrSymlinkRejected
+	}
+	if !info.IsRegular() {
+		return ports.ErrNotRegularFile
+	}
+	limits, err := ports.NewReadLimits(MaxConfigReadBytes)
+	if err != nil {
+		return err
+	}
+	prevRaw, err := root.ReadAllBounded(cfgDest, limits)
+	if err != nil {
+		return err
+	}
+	s.hadPrevConfig = true
+	s.prevConfigRaw = prevRaw
+	return nil
+}
+
+// prepareLegacyKnownHosts 在写出 config.yaml 前只读读取并核验源目录常规文件 known_hosts（Lstat 拒软链），
+// 并预先核验目标目录 known_hosts 非软链且在 Overwrite==true 时快照原文件内容以支持阶段 3 失败恢复；
+// 同目录迁移原地保留不写入；仅在需要写入目标目录时返回待写内容。
+func (s *applyState) prepareLegacyKnownHosts() (*stagedKnownHosts, error) {
 	khDest, err := pathalg.ParseLocalRootedDest(KnownHostsFileName)
 	if err != nil {
-		return phase2KnownHostsErr(KnownHostsFileName, err)
+		return nil, phase2KnownHostsErr(KnownHostsFileName, err)
 	}
 	destPath := joinLocalDirDestString(s.env.req.TargetDir, khDest)
 	raw, exists, err := readRegularKnownHosts(s.env.req.ScopedFS, s.env.req.SourceDir, khDest)
 	if err != nil {
-		return phase2KnownHostsErr(destPath, err)
+		return nil, phase2KnownHostsErr(destPath, err)
 	}
 	if !exists {
-		return nil
+		return nil, nil
 	}
 	sameDir, err := samePhysicalPath(s.env.req.SourceDir.String(), s.env.req.TargetDir.String())
 	if err != nil {
-		return phase2KnownHostsErr(destPath, err)
+		return nil, phase2KnownHostsErr(destPath, err)
 	}
 	if sameDir {
+		return nil, nil
+	}
+	shouldWrite, hadPrev, prevRaw, err := inspectTargetKnownHostsForWrite(s.env.req.ScopedFS, s.env.req.TargetDir, khDest, s.env.req.Overwrite)
+	if err != nil {
+		return nil, phase2KnownHostsErr(destPath, err)
+	}
+	if !shouldWrite {
+		return nil, nil
+	}
+	return &stagedKnownHosts{dest: khDest, destPath: destPath, raw: raw, hadPrev: hadPrev, prevRaw: prevRaw}, nil
+}
+
+func inspectTargetKnownHostsForWrite(
+	scopedFS ports.ScopedRootFS,
+	targetDir pathalg.LocalDir,
+	khDest pathalg.LocalRootedDest,
+	overwrite bool,
+) (shouldWrite, hadPrev bool, prevRaw []byte, err error) {
+	limits, err := ports.NewReadLimits(MaxKnownHostsReadBytes)
+	if err != nil {
+		return false, false, nil, err
+	}
+	err = scopedFS.WithRoot(targetDir, func(root ports.RootHandle) error {
+		info, lErr := root.Lstat(khDest)
+		if errors.Is(lErr, ports.ErrNotFound) {
+			shouldWrite = true
+			return nil
+		}
+		if lErr != nil {
+			return lErr
+		}
+		if info.IsSymlink() {
+			return ports.ErrSymlinkRejected
+		}
+		if !overwrite {
+			return nil
+		}
+		if !info.IsRegular() {
+			return ports.ErrNotRegularFile
+		}
+		data, rErr := root.ReadAllBounded(khDest, limits)
+		if rErr != nil {
+			return rErr
+		}
+		shouldWrite, hadPrev, prevRaw = true, true, data
 		return nil
+	})
+	if errors.Is(err, ports.ErrNotFound) {
+		return true, false, nil, nil
 	}
-	copied, writeErr := writeKnownHostsToTarget(s.env.req.ScopedFS, s.env.req.TargetDir, khDest, raw, s.env.req.Overwrite)
+	return shouldWrite, hadPrev, prevRaw, err
+}
+
+func (s *applyState) writeStagedKnownHosts(staged *stagedKnownHosts) error {
+	copied, writeErr := writeKnownHostsToTarget(s.env.req.ScopedFS, s.env.req.TargetDir, staged.dest, staged.raw, s.env.req.Overwrite)
 	if writeErr != nil {
-		return phase2KnownHostsErr(destPath, writeErr)
+		return phase2KnownHostsErr(staged.destPath, writeErr)
 	}
-	s.result.KnownHostsCopied = copied
+	if copied {
+		s.result.KnownHostsCopied = true
+		s.wroteKnownHosts = true
+		s.hadPrevKnownHosts = staged.hadPrev
+		s.prevKnownHostsRaw = staged.prevRaw
+	}
 	return nil
 }
 
@@ -90,15 +192,14 @@ func writeKnownHostsToTarget(
 	khDest pathalg.LocalRootedDest,
 	raw []byte,
 	overwrite bool,
-) (bool, error) {
-	copied := false
-	err := scopedFS.WithRoot(targetDir, func(root ports.RootHandle) error {
+) (copied bool, err error) {
+	err = scopedFS.WithRoot(targetDir, func(root ports.RootHandle) error {
 		shouldWrite, sErr := canWriteKnownHostsDest(root, khDest, overwrite)
 		if sErr != nil || !shouldWrite {
 			return sErr
 		}
-		if err := writeAtomicFileBytes(root, khDest, 0o600, raw); err != nil {
-			return err
+		if wErr := writeAtomicFileBytes(root, khDest, 0o600, raw); wErr != nil {
+			return wErr
 		}
 		copied = true
 		return nil

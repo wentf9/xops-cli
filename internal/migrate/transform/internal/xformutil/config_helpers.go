@@ -7,7 +7,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
 )
@@ -258,32 +257,4 @@ func buildSuPrivilegeDTO(nodePat, globalPromptPattern string) NodePrivilegeOutco
 		}
 	}
 	return NodePrivilegeOutcome{DTO: dto, UsedGlobal: usedGlobal, InvalidPromptPattern: invalidPat}
-}
-
-// BuildNodeProxyDTO 联动重映射旧节点 proxy_jump 并经 core/domain/option.ParseProxyJump 转为 v2 ProxyRouteDTO。
-func BuildNodeProxyDTO(rawProxyJump string, remapHost func(string) string) (*yamlcodec.ProxyRouteDTO, error) {
-	trimmed := strings.TrimSpace(rawProxyJump)
-	if trimmed == "" {
-		return nil, nil
-	}
-	rewritten := RewriteProxyJumpHops(trimmed, remapHost)
-	route, err := option.ParseProxyJump(rewritten)
-	if err != nil {
-		return nil, err
-	}
-	switch v := route.(type) {
-	case *option.ProxyDisabled:
-		return &yamlcodec.ProxyRouteDTO{Kind: "disabled", Scope: "jump_only"}, nil
-	case *option.ProxyJumpChain:
-		hops := v.Hops().Slice()
-		out := make([]string, len(hops))
-		for i, h := range hops {
-			out[i] = h.String()
-		}
-		return &yamlcodec.ProxyRouteDTO{Kind: "jump", Hops: out}, nil
-	case *option.ProxyCommandSpec, *option.ProxyUnset:
-		return nil, nil
-	default:
-		return nil, option.ErrInvalidOption
-	}
 }

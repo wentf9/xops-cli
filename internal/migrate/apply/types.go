@@ -2,12 +2,16 @@ package apply
 
 import (
 	"context"
+	"strings"
+	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
+	"github.com/wentf9/xops-cli/internal/i18n"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyvault"
 	"github.com/wentf9/xops-cli/internal/migrate/transform"
@@ -136,4 +140,33 @@ type PlaybookApplyResult struct {
 	PlaybookID string `json:"playbook_id"`
 	StepCount  int    `json:"step_count"`
 	Verified   bool   `json:"verified"`
+}
+
+func notifyProgress(fn func(phase string, detail string), phase, detail string) {
+	if fn != nil {
+		fn(phase, detail)
+	}
+}
+
+func isOfflineStoreKind(kind string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), "offline_aead")
+}
+
+func isKeyFileUnlock(unlock string) bool {
+	return strings.EqualFold(strings.TrimSpace(unlock), "key_file")
+}
+
+func optionalDurationStd(d *algebraic.Duration) time.Duration {
+	if d == nil {
+		return 0
+	}
+	return d.Std()
+}
+
+func phase1StoreErr(storeName, itemName string, cause error) error {
+	return i18n.WrapS(ErrPhase1Failed, cause, i18n.KeyMigrateApplyPhase1Failed, i18n.BoundStr("store", storeName), i18n.BoundStr("item", itemName))
+}
+
+func phase1KeyFileErr(storeName, keyPath string, cause error) error {
+	return phase1StoreErr(storeName, DefaultVaultKeyFileName, i18n.Wrap(cause, i18n.KeyMigrateApplyKeyFileGenFailed, i18n.BoundStr("path", keyPath)))
 }

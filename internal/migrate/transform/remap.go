@@ -29,6 +29,7 @@ type remapState struct {
 	hostAliasMap    map[xformutil.ScopedAliasKey]string
 	nodeAliasOwners map[string][]string
 	nodeAliasMap    map[xformutil.ScopedAliasKey]string
+	nodeEndpoints   []xformutil.LegacyNodeEndpoint
 	itemUsed        map[string]map[string]bool
 	itemRemap       map[string]xformutil.PreallocatedSecretItem
 	itemRecorded    map[string]bool
@@ -64,6 +65,7 @@ func buildRemapState(legacy legacyschema.LegacyConfig, opts ConfigTransformOptio
 	if err := st.allocateNodes(legacy.Nodes); err != nil {
 		return nil, err
 	}
+	st.nodeEndpoints = xformutil.BuildLegacyNodeEndpoints(legacy, st.nodeMap, st.hostAliasOwners)
 	allTags := xformutil.CollectUniqueSortedTags(legacy.Nodes)
 	st.tagMap, err = st.allocNS(RemapKindTag, "nodes.tags", "tag", false,
 		allTags, xformutil.ValidateTag, make(map[string]bool, len(allTags)))
@@ -248,8 +250,13 @@ func (s *remapState) resolveGuardrailNodeAlias(raw string) (target string, ambig
 	return s.nodeMap[oldOwner], false
 }
 
-func (s *remapState) remapProxyJumpHost(host string) string {
-	return xformutil.RemapProxyJumpHost(host, s.nodeMap, s.nodeAliasMap, s.nodeAliasOwners)
+func (s *remapState) proxyJumpLookup() xformutil.ProxyJumpLookup {
+	return xformutil.ProxyJumpLookup{
+		NodeMap:         s.nodeMap,
+		NodeAliasMap:    s.nodeAliasMap,
+		NodeAliasOwners: s.nodeAliasOwners,
+		Endpoints:       s.nodeEndpoints,
+	}
 }
 
 func (s *remapState) sortedRemaps() []IDRemapRecord {

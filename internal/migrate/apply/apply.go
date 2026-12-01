@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -17,6 +16,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/host/vault/helper"
 	"github.com/wentf9/xops-cli/internal/host/vault/offline"
 	"github.com/wentf9/xops-cli/internal/i18n"
+	"github.com/wentf9/xops-cli/internal/migrate/apply/internal/applypath"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
 )
 
@@ -30,38 +30,36 @@ type resolvedApplyEnv struct {
 }
 
 type applyState struct {
-	env              resolvedApplyEnv
-	openedVaults     map[string]TargetVaultHandle
-	verifiedSameSlot map[string]bool
-	legacyReader     legacyvaultReaderHolder
-	result           ApplyResult
+	env               resolvedApplyEnv
+	openedVaults      map[string]TargetVaultHandle
+	verifiedSameSlot  map[string]bool
+	legacyReader      legacyvaultReaderHolder
+	result            ApplyResult
+	wroteConfig       bool
+	hadPrevConfig     bool
+	prevConfigRaw     []byte
+	wroteKnownHosts   bool
+	hadPrevKnownHosts bool
+	prevKnownHostsRaw []byte
+	createdKeyFiles   []createdKeyFile
+	createdVaultDirs  []pathalg.LocalDir
+	stashedKeyFiles   []applypath.StashedEntry
+	stashedVaultDirs  []applypath.StashedEntry
 }
 
 // Apply 执行两阶段原子迁移与落盘后同源引擎级 Dry-Load 自检：
-//   - 入口严格检查 !Plan.Report.HasBlocking()、路径物理隔离、MCP 沙箱互斥预检与防覆盖保护；
-//   - 阶段 1 初始化目标 v2 凭据仓（key_file 模式生成全新 32B vault.key；passphrase 模式空仓亦强制 Init）并逐条迁移与常量时间回读校验；
-//     阶段 1 任意失败立即中止并清零已打开 Vault 句柄，绝不进入阶段 2，绝不写出 config.yaml；
-//   - 阶段 2 原子写出 config.yaml（0o600）与可选只读拷贝 known_hosts（拒软链）；
-//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、57 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验。
+//   - 入口严格检查 !Plan.Report.HasBlocking()、路径物理隔离、MCP 沙箱互斥预检、内存同源文档与私钥预检及防覆盖保护；
+//   - 阶段 1 初始化目标 v2 凭据仓（Overwrite=true 时先对既有独立离线 vault/ 与 vault.key 零明文入内存原子 Rename 暂存；
+//     key_file 模式生成全新 32B vault.key；passphrase 模式空仓亦强制 Init）并逐条迁移与常量时间回读校验；
+//     阶段 1 任意失败立即中止、清零已打开 Vault 句柄并回滚本次新建产物及暂存备份，绝不写出 config.yaml；
+//   - 阶段 2 先校验源与目标 known_hosts（拒软链）并在 Overwrite=true 时快照覆盖前 config.yaml / known_hosts，再以 0o600 原子写出；
+//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、57 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验；
+//     阶段 2/3 或句柄关闭任一失败自动恢复覆盖前 config.yaml、known_hosts 及暂存的离线 vault/ 与 vault.key，
+//     仅在全部校验与句柄关闭均通过后清理暂存备份；回滚自身的任何故障经 errors.Join 如实暴露。
 func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error) {
-	if err := validateApplyBase(ctx, req); err != nil {
-		return ApplyResult{}, err
-	}
-	encodedYAML, err := req.Plan.EncodeConfigYAML()
+	env, encodedYAML, err := runApplyPreflight(ctx, req)
 	if err != nil {
-		return ApplyResult{}, i18n.WrapS(ErrApplyFailed, err, i18n.KeyMigrateApplyFailed)
-	}
-	env := buildResolvedApplyEnv(req)
-	if err := validatePathIsolation(env); err != nil {
 		return ApplyResult{}, err
-	}
-	if err := validateMCPSandboxExclusion(env.req.Plan.Document, env.req.TargetDir, env.homeDir, nil); err != nil {
-		return ApplyResult{}, err
-	}
-	if !req.Overwrite {
-		if err := precheckTargetNotExists(env); err != nil {
-			return ApplyResult{}, err
-		}
 	}
 
 	st := &applyState{
@@ -72,6 +70,12 @@ func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error
 	defer func() {
 		if closeErr := st.closeAllVaults(); closeErr != nil && retErr == nil {
 			retErr = i18n.WrapS(ErrApplyFailed, closeErr, i18n.KeyMigrateApplyFailed)
+		}
+		if retErr != nil {
+			if rbErr := st.rollbackOnFailure(); rbErr != nil {
+				retErr = errors.Join(retErr, rbErr)
+			}
+			res = st.result
 		}
 	}()
 
@@ -89,7 +93,37 @@ func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error
 	if err := st.runDryLoadSelfCheck(ctx); err != nil {
 		return st.result, err
 	}
+	if err := st.closeAllVaults(); err != nil {
+		return st.result, i18n.WrapS(ErrApplyFailed, err, i18n.KeyMigrateApplyFailed)
+	}
+	st.cleanupStashedBackups()
 	return st.result, nil
+}
+
+func runApplyPreflight(ctx context.Context, req ApplyRequest) (resolvedApplyEnv, []byte, error) {
+	if err := validateApplyBase(ctx, req); err != nil {
+		return resolvedApplyEnv{}, nil, err
+	}
+	encodedYAML, err := req.Plan.EncodeConfigYAML()
+	if err != nil {
+		return resolvedApplyEnv{}, nil, i18n.WrapS(ErrApplyFailed, err, i18n.KeyMigrateApplyFailed)
+	}
+	env := buildResolvedApplyEnv(req)
+	if err := validatePathIsolation(env); err != nil {
+		return resolvedApplyEnv{}, nil, err
+	}
+	if err := validateMCPSandboxExclusion(env.req.Plan.Document, env.req.TargetDir, env.homeDir, nil); err != nil {
+		return resolvedApplyEnv{}, nil, err
+	}
+	if err := prevalidateApplyDocument(env, encodedYAML); err != nil {
+		return resolvedApplyEnv{}, nil, err
+	}
+	if !req.Overwrite {
+		if err := precheckTargetNotExists(env); err != nil {
+			return resolvedApplyEnv{}, nil, err
+		}
+	}
+	return env, encodedYAML, nil
 }
 
 func validateApplyBase(ctx context.Context, req ApplyRequest) error {
@@ -450,33 +484,4 @@ func closeSingleVaultHandle(h TargetVaultHandle) error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func notifyProgress(fn func(phase string, detail string), phase, detail string) {
-	if fn != nil {
-		fn(phase, detail)
-	}
-}
-
-func isOfflineStoreKind(kind string) bool {
-	return strings.EqualFold(strings.TrimSpace(kind), "offline_aead")
-}
-
-func isKeyFileUnlock(unlock string) bool {
-	return strings.EqualFold(strings.TrimSpace(unlock), "key_file")
-}
-
-func optionalDurationStd(d *algebraic.Duration) time.Duration {
-	if d == nil {
-		return 0
-	}
-	return d.Std()
-}
-
-func phase1StoreErr(storeName, itemName string, cause error) error {
-	return i18n.WrapS(ErrPhase1Failed, cause, i18n.KeyMigrateApplyPhase1Failed, i18n.BoundStr("store", storeName), i18n.BoundStr("item", itemName))
-}
-
-func phase1KeyFileErr(storeName, keyPath string, cause error) error {
-	return phase1StoreErr(storeName, DefaultVaultKeyFileName, i18n.Wrap(cause, i18n.KeyMigrateApplyKeyFileGenFailed, i18n.BoundStr("path", keyPath)))
 }

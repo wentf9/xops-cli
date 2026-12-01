@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -486,4 +487,211 @@ steps:
 		t.Fatalf("script 仅配 login=true 无解释器时不得静默丢弃，必须阻断: err=%v findings=%+v", err, planLogin.Report.Findings)
 	}
 	assertReportBilingual(t, planLogin.Report)
+}
+
+func TestRegressionLegacyUserHostPortProxyJumpAndPlanValidation(t *testing.T) {
+	// 1. 复现真实旧配置：默认 user@host:port 节点 ID（root@10.0.0.2:22）被 proxy_jump / ssh_options.proxy_jump 引用，
+	//    必须整体级联重映射为 root-10.0.0.2-22，且完整通过 yamlcodec.DecodeConfigDocumentYAML 与 ValidateProxyDAG！
+	cfgReal := mustDecodeLegacyCfg(t, `
+schema_version: 2
+credential:
+  default_store: file
+  stores:
+    file: { type: encrypted-file, path: credentials, unlock: key-file, key_file: credentials.key }
+hosts:
+  "10.0.0.2:22": { address: 10.0.0.2, port: 22 }
+  "10.0.99.2:22": { address: 10.0.99.2, port: 22 }
+  "custom_gw": { address: 10.0.0.8, port: 22, alias: ["gw_host"] }
+identities:
+  "root@10.0.0.2":
+    user: root
+    auth_type: password
+    login_password_ref: { store_id: file, item_id: pw_jump }
+  "node:root@10.0.99.2:22:identity":
+    user: root
+    auth_type: key
+    key_path: ~/.ssh/id_ed25519
+nodes:
+  "root@10.0.0.2:22":
+    alias: ["pve", "2"]
+    host_ref: "10.0.0.2:22"
+    identity_ref: "root@10.0.0.2"
+    sudo_mode: auto
+  "pve_gw":
+    host_ref: "custom_gw"
+    identity_ref: "root@10.0.0.2"
+  "root@10.0.99.2:22":
+    host_ref: "10.0.99.2:22"
+    identity_ref: "node:root@10.0.99.2:22:identity"
+    proxy_jump: "root@10.0.0.2:22"
+    sudo_mode: auto
+    ssh_options:
+      proxy_jump: "root@10.0.0.2:22"
+  "via_endpoint":
+    host_ref: "10.0.99.2:22"
+    identity_ref: "node:root@10.0.99.2:22:identity"
+    proxy_jump: "root@10.0.0.8:22"
+ssh_options:
+  proxy_jump: "root@10.0.0.2:22"
+`)
+	planOK, err := transform.TransformConfig(context.Background(), cfgReal, transform.ConfigTransformOptions{
+		TargetOfflineVaultDir: "vault",
+		TargetVaultKeyPath:    "vault.key",
+		AcceptIDRemap:         true,
+	})
+	if err != nil || planOK.Report.HasBlocking() {
+		t.Fatalf("合法 user@host:port 与端点 proxy_jump 应 0 阻断: err=%v findings=%+v", err, planOK.Report.Findings)
+	}
+	doc, _ := mustDecodeV2Config(t, planOK)
+	targetNode := doc.Inventory.Nodes["root-10.0.99.2-22"]
+	if targetNode.Proxy == nil || !slices.Equal(targetNode.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
+		t.Fatalf("root-10.0.99.2-22 proxy.hops 未重映射至 root-10.0.0.2-22: %+v", targetNode.Proxy)
+	}
+	if targetNode.Options == nil || targetNode.Options.Proxy == nil || !slices.Equal(targetNode.Options.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
+		t.Fatalf("节点 ssh_options.proxy_jump 未重映射至 root-10.0.0.2-22: %+v", targetNode.Options)
+	}
+	if doc.Options == nil || doc.Options.Proxy == nil || !slices.Equal(doc.Options.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
+		t.Fatalf("全局 ssh_options.proxy_jump 未重映射至 root-10.0.0.2-22: %+v", doc.Options)
+	}
+	if epNode := doc.Inventory.Nodes["via_endpoint"]; epNode.Proxy == nil || !slices.Equal(epNode.Proxy.Hops, []string{"pve_gw"}) {
+		t.Fatalf("端点回退 proxy_jump 应映射至 pve_gw: %+v", epNode.Proxy)
+	}
+	assertReportBilingual(t, planOK.Report)
+
+	// 2. 规划期即拦截悬空跳板、ProxyJump 环路（即便同时存在未决 pass 存储）、歧义别名与非法 protected_paths Glob！
+	assertPlanBlocksInvalidProxyAndGlob(t)
+}
+
+func assertPlanBlocksInvalidProxyAndGlob(t *testing.T) {
+	t.Helper()
+	cases := []struct {
+		name      string
+		yaml      string
+		wantPath  string
+		wantMsgID domi18n.MessageID
+	}{
+		{
+			name: "dangling_proxy_jump",
+			yaml: `
+schema_version: 2
+hosts: { h1: { address: 10.0.0.1 } }
+identities: { id1: { user: root, auth_type: agent } }
+nodes: { n1: { host_ref: h1, identity_ref: id1, proxy_jump: 10.9.9.9 } }
+`,
+			wantPath:  "nodes.n1.proxy_jump",
+			wantMsgID: i18n.KeyMigrateTransformInvalidRef,
+		},
+		{
+			name: "dangling_ssh_options_proxy_jump",
+			yaml: `
+schema_version: 2
+hosts: { h1: { address: 10.0.0.1 } }
+identities: { id1: { user: root, auth_type: agent } }
+nodes: { n1: { host_ref: h1, identity_ref: id1, ssh_options: { proxy_jump: missing_hop } } }
+`,
+			wantPath:  "nodes.n1.ssh_options.proxy_jump",
+			wantMsgID: i18n.KeyMigrateTransformInvalidRef,
+		},
+		{
+			name: "proxy_jump_cycle_even_with_legacy_store",
+			yaml: `
+schema_version: 2
+credential:
+  default_store: p1
+  stores: { p1: { type: pass, prefix: xops } }
+hosts: { h1: { address: 10.0.0.1 } }
+identities: { id1: { user: root, auth_type: password, login_password_ref: { store_id: p1, item_id: pw } } }
+nodes:
+  n1: { host_ref: h1, identity_ref: id1, proxy_jump: n2 }
+  n2: { host_ref: h1, identity_ref: id1, proxy_jump: n1 }
+`,
+			wantPath: "nodes",
+		},
+		{
+			name: "ambiguous_alias_in_proxy_jump",
+			yaml: `
+schema_version: 2
+hosts: { h1: { address: 10.0.0.1 } }
+identities: { id1: { user: root, auth_type: agent } }
+nodes:
+  j1: { host_ref: h1, identity_ref: id1, alias: ["dup"] }
+  j2: { host_ref: h1, identity_ref: id1, alias: ["dup"] }
+  app: { host_ref: h1, identity_ref: id1, proxy_jump: dup }
+`,
+			wantPath:  "nodes.app.proxy_jump",
+			wantMsgID: i18n.KeyMigrateTransformAmbiguousRef,
+		},
+		{
+			name: "invalid_protected_paths_glob",
+			yaml: `
+schema_version: 2
+guardrail:
+  protected_paths: ["/etc/[unclosed"]
+hosts: { h1: { address: 10.0.0.1 } }
+identities: { id1: { user: root, auth_type: agent } }
+nodes: { n1: { host_ref: h1, identity_ref: id1 } }
+`,
+			wantPath:  "guardrail.protected_paths",
+			wantMsgID: i18n.KeyMigrateSchemaInvalidFieldValue,
+		},
+		{
+			name: "dangling_hop_matching_remapped_host_id_not_misbound",
+			yaml: `
+schema_version: 2
+hosts:
+  "10.0.0.2:22": { address: 10.0.0.2, port: 22 }
+  "10.0.99.2:22": { address: 10.0.99.2, port: 22 }
+identities: { id1: { user: root, auth_type: agent } }
+nodes:
+  "bastion": { host_ref: "10.0.0.2:22", identity_ref: id1 }
+  "app": { host_ref: "10.0.99.2:22", identity_ref: id1, proxy_jump: "10.0.0.2-22" }
+`,
+			wantPath:  "nodes.app.proxy_jump",
+			wantMsgID: i18n.KeyMigrateTransformInvalidRef,
+		},
+		{
+			name: "non_canonical_ipv6_ambiguous_endpoint_no_duplicate_invalid_ref",
+			yaml: `
+schema_version: 2
+hosts: { hv6: { address: "2001:db8::1", port: 22 } }
+identities:
+  u1: { user: root, auth_type: agent }
+  u2: { user: ops, auth_type: agent }
+nodes:
+  n1: { host_ref: hv6, identity_ref: u1 }
+  n2: { host_ref: hv6, identity_ref: u2 }
+  app: { host_ref: hv6, identity_ref: u1, proxy_jump: "[2001:0db8::1]:22" }
+`,
+			wantPath:  "nodes.app.proxy_jump",
+			wantMsgID: i18n.KeyMigrateTransformAmbiguousRef,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertSinglePlanBlockingCase(t, tc.yaml, tc.wantPath, tc.wantMsgID, tc.name == "non_canonical_ipv6_ambiguous_endpoint_no_duplicate_invalid_ref")
+		})
+	}
+}
+
+func assertSinglePlanBlockingCase(t *testing.T, rawYAML, wantPath string, wantMsgID domi18n.MessageID, wantExactOne bool) {
+	t.Helper()
+	cfg := mustDecodeLegacyCfg(t, rawYAML)
+	plan, err := transform.TransformConfig(context.Background(), cfg, transform.ConfigTransformOptions{AcceptIDRemap: true})
+	if err != nil {
+		t.Fatalf("TransformConfig 返回意外错误: %v", err)
+	}
+	matched := slices.ContainsFunc(plan.Report.Findings, func(f transform.Finding) bool {
+		return f.Severity == transform.SeverityBlocking &&
+			f.Category == transform.IncompatInvalidReference &&
+			f.Path == wantPath &&
+			(wantMsgID == "" || f.Message.ID() == wantMsgID)
+	})
+	if !matched {
+		t.Fatalf("期望在规划期产生 Blocking(path=%q msg=%q)，实际: %+v", wantPath, wantMsgID, plan.Report.Findings)
+	}
+	if wantExactOne && plan.Report.BlockingCount() != 1 {
+		t.Fatalf("非规范 IPv6 歧义端点不应额外产出重复 invalid_ref: %+v", plan.Report.Findings)
+	}
+	assertReportBilingual(t, plan.Report)
 }

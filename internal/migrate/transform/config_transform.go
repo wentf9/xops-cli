@@ -53,7 +53,7 @@ func TransformConfig(
 		return ConfigMigrationPlan{}, err
 	}
 
-	globalOptsDTO, err := transformSSHOptions("ssh_options", legacy.SSHOptions, opts, remapper.remapProxyJumpHost, rep)
+	globalOptsDTO, _, err := transformSSHOptions("ssh_options", legacy.SSHOptions, opts, remapper.proxyJumpLookup(), rep)
 	if err != nil {
 		return ConfigMigrationPlan{}, err
 	}
@@ -75,6 +75,7 @@ func TransformConfig(
 			Nodes:       nodesDTO,
 		},
 	}
+	validateAssembledV2Doc(doc, rep)
 
 	return ConfigMigrationPlan{
 		Document:         doc,
@@ -132,10 +133,13 @@ func transformNodes(
 	}
 	out := make(map[string]yamlcodec.NodeDTO, len(legacy.Nodes))
 	hostToNodes := make(map[string][]string)
+	ambiguousByOldNode := make(map[string]map[string]bool)
+	jumpLookup := remapper.proxyJumpLookup()
+	sortedOldIDs := slices.Sorted(maps.Keys(legacy.Nodes))
 	anySuInherited := false
 	anyNonSuEscalation := false
 
-	for _, oldID := range slices.Sorted(maps.Keys(legacy.Nodes)) {
+	for _, oldID := range sortedOldIDs {
 		node := legacy.Nodes[oldID]
 		newID := remapper.nodeMap[oldID]
 		hostID, oldHostID := resolveNodeHostRef(oldID, node.HostRef, remapper, rep)
@@ -149,7 +153,8 @@ func transformNodes(
 		if err != nil {
 			return nil, nil, err
 		}
-		proxyDTO, proxyErr := xformutil.BuildNodeProxyDTO(node.ProxyJump, remapper.remapProxyJumpHost)
+		proxyDTO, proxyIssues, proxyErr := xformutil.BuildNodeProxyDTOWithLookup(node.ProxyJump, jumpLookup)
+		recordProxyJumpAmbiguities(oldID, "nodes."+oldID+".proxy_jump", proxyIssues, ambiguousByOldNode, rep)
 		if proxyErr != nil {
 			rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldID+".proxy_jump", i18n.NewMessage(
 				i18n.KeyMigrateSchemaInvalidFieldValue,
@@ -158,10 +163,11 @@ func transformNodes(
 				i18n.BoundStr("section", "nodes."+oldID),
 			))
 		}
-		optsDTO, err := transformSSHOptions("nodes."+oldID+".ssh_options", node.SSHOptions, opts, remapper.remapProxyJumpHost, rep)
+		optsDTO, optIssues, err := transformSSHOptions("nodes."+oldID+".ssh_options", node.SSHOptions, opts, jumpLookup, rep)
 		if err != nil {
 			return nil, nil, err
 		}
+		trackAmbiguousHops(oldID, optIssues, ambiguousByOldNode)
 		execDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("nodes."+oldID+".execution", node.Execution, rep))
 
 		out[newID] = yamlcodec.NodeDTO{
@@ -177,6 +183,7 @@ func transformNodes(
 		}
 		xformutil.IndexHostToNode(hostToNodes, oldHostID, hostID, newID, legacy.Hosts, remapper.hostAliasMap)
 	}
+	validateNodeProxyJumpsPlan(sortedOldIDs, remapper.nodeMap, out, ambiguousByOldNode, rep)
 
 	if strings.TrimSpace(legacy.PasswordPromptPattern) != "" && (!anySuInherited || anyNonSuEscalation) {
 		rep.add(SeverityWarning, IncompatIgnoredField, "password_prompt_pattern", i18n.NewMessage(
@@ -250,4 +257,67 @@ func resolveNodeIdentityRef(oldNodeID, rawIdentRef string, remapper *remapState,
 		i18n.BoundStr("target", rawIdentRef),
 	))
 	return rawIdentRef
+}
+
+func recordProxyJumpAmbiguities(oldNodeID, path string, issues []xformutil.ProxyJumpRewriteIssue, amb map[string]map[string]bool, rep *reportBuilder) {
+	if len(issues) == 0 {
+		return
+	}
+	trackAmbiguousHops(oldNodeID, issues, amb)
+	for _, iss := range issues {
+		rep.add(SeverityBlocking, IncompatInvalidReference, path, i18n.NewMessage(
+			i18n.KeyMigrateTransformAmbiguousRef, i18n.BoundStr("entity", "nodes."+oldNodeID),
+			i18n.Str("kind", iss.Kind), i18n.BoundStr("target", iss.Hop),
+		))
+	}
+}
+
+func trackAmbiguousHops(oldNodeID string, issues []xformutil.ProxyJumpRewriteIssue, dst map[string]map[string]bool) {
+	if len(issues) == 0 {
+		return
+	}
+	if dst[oldNodeID] == nil {
+		dst[oldNodeID] = make(map[string]bool, len(issues)*2)
+	}
+	for _, iss := range issues {
+		dst[oldNodeID][iss.Hop] = true
+		if iss.CanonicalHop != "" {
+			dst[oldNodeID][iss.CanonicalHop] = true
+		}
+		if iss.CanonicalHost != "" {
+			dst[oldNodeID][iss.CanonicalHost] = true
+		}
+	}
+}
+
+func validateNodeProxyJumpsPlan(sortedOldIDs []string, nodeMap map[string]string, nodesDTO map[string]yamlcodec.NodeDTO, amb map[string]map[string]bool, rep *reportBuilder) {
+	violations, dagErr := xformutil.ValidateNodeProxyJumps(sortedOldIDs, nodeMap, nodesDTO, amb)
+	for _, v := range violations {
+		rep.add(SeverityBlocking, IncompatInvalidReference, v.Path, i18n.NewMessage(
+			i18n.KeyMigrateTransformInvalidRef, i18n.BoundStr("entity", "nodes."+v.OldNodeID),
+			i18n.Str("kind", "proxy_jump"), i18n.BoundStr("target", v.Target),
+		))
+	}
+	if dagErr != nil {
+		addPlanValidationError("nodes", dagErr, rep)
+	}
+}
+
+func validateAssembledV2Doc(doc yamlcodec.ConfigDocument, rep *reportBuilder) {
+	for _, f := range rep.findings {
+		if f.Severity == SeverityBlocking && (f.Category == IncompatLegacyStore || f.Category == IncompatMissingFingerprint || f.Category == IncompatInvalidReference) {
+			return
+		}
+	}
+	if err := xformutil.ValidateV2DocumentRoundTrip(doc); err != nil {
+		addPlanValidationError("config", err, rep)
+	}
+}
+
+func addPlanValidationError(path string, err error, rep *reportBuilder) {
+	msg, ok := xformutil.ExtractLocalizedErrorMessage(err)
+	if !ok {
+		msg = i18n.NewMessage(i18n.KeyMigrateTransformFailed)
+	}
+	rep.add(SeverityBlocking, IncompatInvalidReference, path, msg)
 }

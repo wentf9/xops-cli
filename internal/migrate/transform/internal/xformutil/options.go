@@ -22,7 +22,34 @@ func ApplyLegacySSHOption(
 			return next, err
 		}
 	}
-	return applyScalarOrMultiSSHOption(layer, entry, remapNodeHost)
+	return applyScalarOrMultiSSHOption(layer, entry, func(raw string) (string, []ProxyJumpRewriteIssue) {
+		return RewriteProxyJumpHops(raw, remapNodeHost), nil
+	})
+}
+
+// ApplyLegacySSHOptionWithLookup 使用全图 ProxyJumpLookup 解析并合入单条旧版 OpenSSH 选项，
+// 同时返回在 proxy_jump 重写阶段发现的任何歧义跳板列表。
+func ApplyLegacySSHOptionWithLookup(
+	layer option.OptionLayer,
+	entry legacyschema.LegacySSHOptionValue,
+	lookup ProxyJumpLookup,
+) (option.OptionLayer, []ProxyJumpRewriteIssue, error) {
+	if len(entry.Values) == 0 {
+		return layer, nil, nil
+	}
+	if entry.WasList {
+		next, handled, err := applyListSSHOption(layer, entry)
+		if handled {
+			return next, nil, err
+		}
+	}
+	var issues []ProxyJumpRewriteIssue
+	next, err := applyScalarOrMultiSSHOption(layer, entry, func(raw string) (string, []ProxyJumpRewriteIssue) {
+		rewritten, hopIssues := RewriteProxyJumpChain(raw, lookup)
+		issues = append(issues, hopIssues...)
+		return rewritten, hopIssues
+	})
+	return next, issues, err
 }
 
 func applyListSSHOption(layer option.OptionLayer, entry legacyschema.LegacySSHOptionValue) (option.OptionLayer, bool, error) {
@@ -106,13 +133,13 @@ func applyListAlgoOrForwardOption(layer option.OptionLayer, entry legacyschema.L
 func applyScalarOrMultiSSHOption(
 	layer option.OptionLayer,
 	entry legacyschema.LegacySSHOptionValue,
-	remapNodeHost func(string) string,
+	rewriteProxyJump func(string) (string, []ProxyJumpRewriteIssue),
 ) (option.OptionLayer, error) {
 	cur := layer
 	for _, rawVal := range entry.Values {
 		val := rawVal
-		if entry.CanonicalKey == legacyschema.OptionProxyJump {
-			val = RewriteProxyJumpHops(val, remapNodeHost)
+		if entry.CanonicalKey == legacyschema.OptionProxyJump && rewriteProxyJump != nil {
+			val, _ = rewriteProxyJump(val)
 		}
 		parsed, err := option.ParseOptionKV(entry.CanonicalKey, val)
 		if err != nil {

@@ -172,7 +172,7 @@ nodes:
 		t.Fatalf("期望 target_exists JSON 错误: err=%v view=%+v", err, errView)
 	}
 
-	// 4. 显式 --overwrite 成功覆盖。
+	// 4. 显式 --overwrite 成功覆盖（JSON 模式保持 stdout 纯净；人类模式下向 stderr 输出显式覆盖与回滚边界警告）。
 	var outOver, errOver bytes.Buffer
 	code = runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir, "--yes", "--overwrite", "--json"}, cliDeps{
 		Stdout: &outOver,
@@ -181,6 +181,24 @@ nodes:
 	})
 	if code != exitOK {
 		t.Fatalf("显式 --overwrite 应成功: code=%d stdout=%s stderr=%s", code, outOver.String(), errOver.String())
+	}
+
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{"zh", "警告：已启用 --overwrite"},
+		{"en", "WARNING: --overwrite is enabled"},
+	} {
+		var outWarn, errWarn bytes.Buffer
+		wCode := runCLI(context.Background(), []string{"apply", "--source", srcCfg, "--target-dir", dstDir, "--yes", "--overwrite", "--lang", tc.lang}, cliDeps{
+			Stdout: &outWarn,
+			Stderr: &errWarn,
+			Env:    newTestEnv(t, nil),
+		})
+		if wCode != exitOK || !strings.Contains(errWarn.String(), tc.want) {
+			t.Fatalf("--overwrite(%s) 须在 stderr 输出显式风险告警: code=%d stderr=%s", tc.lang, wCode, errWarn.String())
+		}
 	}
 }
 

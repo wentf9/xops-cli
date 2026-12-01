@@ -154,6 +154,8 @@ func lookupMigrate(id string) string {
 		return "post-write dry-load self-check could not verify secret {store}/{item}"
 	case "migrate.apply.macos_verify_only":
 		return "macOS Keychain slot {store}/{item} is shared with v2; verified read-only without overwriting"
+	case "migrate.apply.rollback_failed":
+		return "automatic rollback after migration failure was incomplete; inspect {path} for remaining config files or .xops-migrate-bak-* backups"
 	case "migrate.wizard.non_interactive_blocked":
 		return "non-interactive migration blocked by unresolved incompatibilities; re-run interactively in a TTY or pass explicit flags (--allow-lossy, --rehome-legacy-stores, --keep-helpers-as-v2)"
 	case "migrate.wizard.canceled":
@@ -270,6 +272,7 @@ func errorKeysMigrate() []string {
 		"migrate.apply.dry_load_failed",
 		"migrate.apply.dry_load_secret_missing",
 		"migrate.apply.macos_verify_only",
+		"migrate.apply.rollback_failed",
 		"migrate.wizard.non_interactive_blocked",
 		"migrate.wizard.canceled",
 		"migrate.wizard.legacy_env_hint",
@@ -293,6 +296,7 @@ func errorKeysMigrate() []string {
 func displayKeysMigrate() []string {
 	return []string{
 		"migrate.wizard.banner",
+		"migrate.wizard.overwrite_warn",
 		"migrate.wizard.confirm_prompt",
 		"migrate.wizard.confirm_lossy",
 		"migrate.wizard.confirm_remap",

@@ -161,28 +161,6 @@ func CollectUniqueSortedTags(nodes map[string]legacyschema.LegacyNode) []string 
 	return allTags
 }
 
-// RemapProxyJumpHost 将单跳代理主机名按节点 ID 或唯一无歧义节点别名映射至新 v2 标识。
-func RemapProxyJumpHost(
-	host string,
-	nodeMap map[string]string,
-	nodeAliasMap map[ScopedAliasKey]string,
-	nodeAliasOwners map[string][]string,
-) string {
-	if mapped, ok := nodeMap[host]; ok {
-		return mapped
-	}
-	if owners := nodeAliasOwners[host]; len(owners) == 1 {
-		oldOwner := owners[0]
-		if mappedAlias := nodeAliasMap[ScopedAliasKey{OwnerID: oldOwner, RawAlias: host}]; mappedAlias != "" {
-			return mappedAlias
-		}
-		if newOwner := nodeMap[oldOwner]; newOwner != "" {
-			return newOwner
-		}
-	}
-	return host
-}
-
 // BuildNodeRemapLookup 构建旧 NodeID 与唯一无歧义旧节点别名 -> 新 v2 NodeID 的联动查找表（供 Playbook 转换使用）。
 func BuildNodeRemapLookup(nodeMap map[string]string, nodeAliasOwners map[string][]string) map[string]string {
 	out := make(map[string]string, len(nodeMap)+len(nodeAliasOwners))

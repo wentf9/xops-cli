@@ -143,7 +143,7 @@ xops-migrate apply --non-interactive --yes --json
 xops doctor --check-vault --json
 ```
 
-- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`). With ADR-019 (57/57 OpenSSH options), all 5 `canonicalize_*` options and custom-path `ForwardAgent` migrate losslessly, leaving **6 residual incompatibility classes** handled via TTY wizard or explicit flags.
+- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Prefer migrating into a fresh `--target-dir` (or backing up existing v2 state) over `--overwrite`: while `--overwrite` stashes existing `config.yaml`, `known_hosts`, and isolated offline `vault/` + `vault.key` for failure rollback, OS keychain writes, in-place vaults sharing `--target-dir`, and hard process crashes cannot be rolled back automatically. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`). With ADR-019 (57/57 OpenSSH options), all 5 `canonicalize_*` options and custom-path `ForwardAgent` migrate losslessly, leaving **6 residual incompatibility classes** handled via TTY wizard or explicit flags.
 
 ## MCP Equivalent (`nodes` tool)
 

@@ -74,6 +74,84 @@ func TestIdentAllocationSlugAndProxyJumpRewrite(t *testing.T) {
 	if xformutil.RewriteProxyJumpHops("none", remapFn) != "none" {
 		t.Fatal("ProxyJump none 关键字必须保留")
 	}
+	if got := xformutil.RewriteProxyJumpHops("root@10.0.0.2:22", func(h string) string {
+		if h == "root@10.0.0.2:22" {
+			return "root-10.0.0.2-22"
+		}
+		return h
+	}); got != "root-10.0.0.2-22" {
+		t.Fatalf("RewriteProxyJumpHops 应优先全词元重映射 user@host:port 旧节点 ID: got=%q", got)
+	}
+}
+
+func TestRewriteProxyJumpChainLegacyNodeIDsAndEndpoints(t *testing.T) {
+	lookup := xformutil.ProxyJumpLookup{
+		NodeMap: map[string]string{
+			"root@10.0.0.2:22":      "root-10.0.0.2-22",
+			"root@[2001:db8::1]:22": "root-2001-db8-1-22",
+			"跳板机":                   "jump_v2",
+			"跳板/入口":                 "slash_v2",
+			"bastion":               "bastion",
+			"dup_ep_a":              "dup_ep_a",
+			"dup_ep_b":              "dup_ep_b",
+		},
+		NodeAliasMap: map[xformutil.ScopedAliasKey]string{
+			{OwnerID: "root@10.0.0.2:22", RawAlias: "pve"}: "pve",
+			{OwnerID: "dup_ep_a", RawAlias: "dup"}:         "dup",
+			{OwnerID: "dup_ep_b", RawAlias: "dup"}:         "dup-2",
+		},
+		NodeAliasOwners: map[string][]string{
+			"pve": {"root@10.0.0.2:22"},
+			"dup": {"dup_ep_a", "dup_ep_b"},
+		},
+		Endpoints: []xformutil.LegacyNodeEndpoint{
+			{OldNodeID: "bastion", NewNodeID: "bastion", OldHostID: "gw_host", HostAliases: []string{"gw"}, HostAddr: "10.0.0.8", Port: 22, User: "root"},
+			{OldNodeID: "dup_ep_a", NewNodeID: "dup_ep_a", OldHostID: "h9", HostAddr: "10.0.0.9", Port: 22, User: "root"},
+			{OldNodeID: "dup_ep_b", NewNodeID: "dup_ep_b", OldHostID: "h9", HostAddr: "10.0.0.9", Port: 22, User: "ops"},
+			{OldNodeID: "v6_a", NewNodeID: "v6_a", OldHostID: "hv6", HostAddr: "2001:db8::1", Port: 22, User: "root"},
+			{OldNodeID: "v6_b", NewNodeID: "v6_b", OldHostID: "hv6", HostAddr: "2001:db8::1", Port: 22, User: "ops"},
+		},
+	}
+
+	got, issues := xformutil.RewriteProxyJumpChain("root@10.0.0.2:22,root@[2001:db8::1]:22,ops@跳板机:2222,ops@跳板/入口:2222,pve", lookup)
+	want := "root-10.0.0.2-22,root-2001-db8-1-22,ops@jump_v2:2222,ops@slash_v2:2222,pve"
+	if got != want || len(issues) != 0 {
+		t.Fatalf("多跳全词元/别名/非ASCII 重写异常: got=%q want=%q issues=%+v", got, want, issues)
+	}
+	assertProxyJumpEndpointFallbackAndAmbiguity(t, lookup)
+}
+
+func assertProxyJumpEndpointFallbackAndAmbiguity(t *testing.T, lookup xformutil.ProxyJumpLookup) {
+	t.Helper()
+	// 端点回退匹配：唯一 (host/alias/address, port, user) 映射至对应新节点 ID；用户名或端口失配则绝不静默错绑。
+	for _, raw := range []string{"root@10.0.0.8:22", "10.0.0.8", "gw", "root@gw:22"} {
+		if m, iss := xformutil.RewriteProxyJumpChain(raw, lookup); m != "bastion" || len(iss) != 0 {
+			t.Fatalf("端点回退(%q) 期望 bastion: got=%q issues=%+v", raw, m, iss)
+		}
+	}
+	for _, raw := range []string{"other@10.0.0.8:22", "root@10.0.0.8:2222"} {
+		if m, iss := xformutil.RewriteProxyJumpChain(raw, lookup); m != raw || len(iss) != 0 {
+			t.Fatalf("用户名或端口失配(%q) 不得误绑既有节点: got=%q issues=%+v", raw, m, iss)
+		}
+	}
+	assertProxyJumpAmbiguityIssues(t, lookup)
+}
+
+func assertProxyJumpAmbiguityIssues(t *testing.T, lookup xformutil.ProxyJumpLookup) {
+	t.Helper()
+	// 歧义别名与歧义端点均须返回 ProxyJumpRewriteIssue；显式用户名过滤后可唯一消歧。
+	if _, iss := xformutil.RewriteProxyJumpChain("dup", lookup); len(iss) != 1 || iss[0].Kind != "node_alias" {
+		t.Fatalf("歧义别名应返回 node_alias 告警: %+v", iss)
+	}
+	if _, iss := xformutil.RewriteProxyJumpChain("10.0.0.9", lookup); len(iss) != 1 || iss[0].Kind != "proxy_jump" {
+		t.Fatalf("歧义端点应返回 proxy_jump 告警: %+v", iss)
+	}
+	if m, iss := xformutil.RewriteProxyJumpChain("ops@10.0.0.9:22", lookup); m != "dup_ep_b" || len(iss) != 0 {
+		t.Fatalf("带用户名端点应精确消歧至 dup_ep_b: got=%q issues=%+v", m, iss)
+	}
+	if _, iss := xformutil.RewriteProxyJumpChain("[2001:0db8::1]:22", lookup); len(iss) != 1 || iss[0].CanonicalHop != "[2001:db8::1]:22" || iss[0].CanonicalHost != "2001:db8::1" {
+		t.Fatalf("非规范 IPv6 歧义端点应携带规范去重字段: %+v", iss)
+	}
 }
 
 func TestConfigHelpers(t *testing.T) {

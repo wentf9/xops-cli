@@ -343,7 +343,7 @@ flowchart LR
 
 - **全程零修改旧资产**：绝不修改/删除旧 `xops_config.yaml`、`credentials/`、`credentials.key`、旧系统钥匙串条目，绝不在旧目录创建 `.lock` 文件。
 - **密钥材料隔离**：v2 `key_file` 模式永远新生成独立 32B 随机 `~/.xops/vault.key`，与旧 `credentials.key` 零共享。
-- **两阶段防撕裂**：阶段 1 任一凭据写入或常量时间回读校验失败即刻终止且绝不写出 `config.yaml`；默认拒绝覆盖已存在的 `config.yaml` / `vault/`（需显式 `--target-dir` 或 `--overwrite`）；遵守 `Applied && !Durable` 停机语义。
+- **写盘前同源预检与两阶段防撕裂回滚**：`plan` 规划期与 `apply` 阶段 0 写盘前均复用同源解码器预检全图拓扑/ProxyJump DAG/Guardrail Glob/私钥安全，杜绝向磁盘写出损坏 `config.yaml`；阶段 1 任一凭据写入或常量时间回读校验失败即刻终止、关闭句柄并清理新建产物，绝不写出 `config.yaml`；默认拒绝覆盖已存在的 `config.yaml` / `vault/` / `vault.key`（需显式 `--target-dir` 或 `--overwrite`）；`--overwrite` 下对既有 `config.yaml`、`known_hosts` 做覆盖前快照、对独立离线 `vault/` 与 `vault.key` 做零明文入内存同目录原子 `Rename` 暂存，阶段 1–3 或句柄关闭任一失败自动恢复原位（仅在全部通过后清理暂存备份），同时在 CLI 帮助、运行期 `stderr` 警告及双语用户文档中明示系统钥匙串写入、同路径原地离线库与强杀中断的不可自动回滚边界；遵守 `Applied && !Durable` 停机语义。
 
 ---
 

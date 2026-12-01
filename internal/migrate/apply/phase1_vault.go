@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
 	"github.com/wentf9/xops-cli/internal/i18n"
+	"github.com/wentf9/xops-cli/internal/migrate/apply/internal/applypath"
 )
 
 type keyFileVaultInitializer interface {
@@ -54,14 +55,25 @@ func (s *applyState) prepareSingleOfflineVault(
 	if err := ctx.Err(); err != nil {
 		return phase1StoreErr(storeName, DefaultVaultDirName, err)
 	}
+	vaultDir, err := resolveDirUnderBase(dto.Path, DefaultVaultDirName, s.env.req.TargetDir, s.env.homeDir)
+	if err != nil {
+		return phase1StoreErr(storeName, DefaultVaultDirName, err)
+	}
 	if s.env.req.Overwrite {
-		vaultDir, err := resolveDirUnderBase(dto.Path, DefaultVaultDirName, s.env.req.TargetDir, s.env.homeDir)
-		if err != nil {
-			return phase1StoreErr(storeName, DefaultVaultDirName, err)
+		stash, didStash, canStash, sErr := applypath.StashExistingVaultDir(s.env.req.ScopedFS, s.env.entropy, vaultDir, s.env.req.TargetDir)
+		if sErr != nil {
+			return phase1StoreErr(storeName, DefaultVaultDirName, sErr)
 		}
-		if err := clearStaleTargetOfflineVault(s.env.req.ScopedFS, vaultDir); err != nil {
-			return phase1StoreErr(storeName, DefaultVaultDirName, err)
+		if canStash {
+			if didStash {
+				s.stashedVaultDirs = append(s.stashedVaultDirs, stash)
+			}
+			s.createdVaultDirs = append(s.createdVaultDirs, vaultDir)
+		} else if cErr := clearStaleTargetOfflineVault(s.env.req.ScopedFS, vaultDir); cErr != nil {
+			return phase1StoreErr(storeName, DefaultVaultDirName, cErr)
 		}
+	} else {
+		s.createdVaultDirs = append(s.createdVaultDirs, vaultDir)
 	}
 	if isKeyFileUnlock(dto.Unlock) {
 		return s.initOfflineKeyFileVault(ctx, storeName, dto)
@@ -136,45 +148,45 @@ func (s *applyState) generateVaultKeyFile(storeName, rawKeyPath string) (string,
 	if err := s.env.req.ScopedFS.EnsureRoot(kfDir, 0o700); err != nil {
 		return "", phase1KeyFileErr(storeName, fullPath, err)
 	}
+	if s.env.req.Overwrite {
+		stash, didStash, sErr := applypath.StashExistingFile(s.env.req.ScopedFS, s.env.entropy, kfDir, kfDest)
+		if sErr != nil {
+			return "", phase1KeyFileErr(storeName, fullPath, sErr)
+		}
+		if didStash {
+			s.stashedKeyFiles = append(s.stashedKeyFiles, stash)
+		}
+	}
 	rawKey := make([]byte, VaultKeyBytes)
 	defer clear(rawKey)
 	if _, err := io.ReadFull(s.env.entropy, rawKey); err != nil {
 		return "", phase1KeyFileErr(storeName, fullPath, err)
 	}
 	writeErr := s.env.req.ScopedFS.WithRoot(kfDir, func(root ports.RootHandle) error {
-		writeFn := func(w io.Writer) error {
+		return root.CreateExclusive(kfDest, 0o600, func(w io.Writer) error {
 			n, wErr := w.Write(rawKey)
 			if wErr == nil && n != len(rawKey) {
 				return io.ErrShortWrite
 			}
 			return wErr
-		}
-		if s.env.req.Overwrite {
-			return root.AtomicReplace(kfDest, 0o600, writeFn)
-		}
-		return root.CreateExclusive(kfDest, 0o600, writeFn)
+		})
 	})
 	clear(rawKey)
 	if writeErr != nil {
 		return "", phase1KeyFileErr(storeName, fullPath, writeErr)
 	}
+	s.createdKeyFiles = append(s.createdKeyFiles, createdKeyFile{dir: kfDir, dest: kfDest})
 	return fullPath, nil
 }
 
-// clearStaleTargetOfflineVault 仅在 Overwrite==true 且确认目录不含旧版 CURRENT 文件的前提下，
-// 清理既有 v2 vault.meta.json 与 items/ 下的密文文件（不删除可复用旁路 .lock 文件以守 Windows/Unix 锁语义）。
+// clearStaleTargetOfflineVault 仅在 Overwrite==true 且目标目录与 TargetDir 重合无法原子暂存时回退使用，
+// 在确认目录不含旧版 CURRENT 文件的前提下清理既有 v2 vault.meta.json 与 items/ 下的密文文件。
 func clearStaleTargetOfflineVault(scopedFS ports.ScopedRootFS, vaultDir pathalg.LocalDir) error {
 	err := scopedFS.WithRoot(vaultDir, func(root ports.RootHandle) error {
-		curDest, err := pathalg.ParseLocalRootedDest("CURRENT")
-		if err != nil {
-			return err
-		}
-		if _, sErr := root.Lstat(curDest); sErr == nil {
+		if err := applypath.EnsureNoLegacyCurrent(root); err != nil {
 			return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "vault_dir"))
-		} else if !errors.Is(sErr, ports.ErrNotFound) {
-			return sErr
 		}
-		if err := removeRegularIfExists(root, "vault.meta.json"); err != nil {
+		if err := applypath.RemoveRegularIfExists(root, "vault.meta.json"); err != nil {
 			return err
 		}
 		return clearVaultItemsDir(root)
@@ -185,33 +197,12 @@ func clearStaleTargetOfflineVault(scopedFS ports.ScopedRootFS, vaultDir pathalg.
 	return err
 }
 
-func removeRegularIfExists(root ports.RootHandle, rel string) error {
-	dest, err := pathalg.ParseLocalRootedDest(rel)
-	if err != nil {
-		return err
-	}
-	info, err := root.Lstat(dest)
-	if errors.Is(err, ports.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.IsSymlink() {
-		return ports.ErrSymlinkRejected
-	}
-	if !info.IsRegular() {
-		return ports.ErrNotRegularFile
-	}
-	return root.Remove(dest)
-}
-
 func clearVaultItemsDir(root ports.RootHandle) error {
 	itemsDir, err := pathalg.ParseLocalRootedDest("items")
 	if err != nil {
 		return err
 	}
-	exists, err := verifyRegularDir(root, itemsDir)
+	exists, err := applypath.VerifyRegularDir(root, itemsDir)
 	if err != nil || !exists {
 		return err
 	}
@@ -225,23 +216,6 @@ func clearVaultItemsDir(root ports.RootHandle) error {
 		}
 	}
 	return nil
-}
-
-func verifyRegularDir(root ports.RootHandle, dir pathalg.LocalRootedDest) (bool, error) {
-	info, err := root.Lstat(dir)
-	if errors.Is(err, ports.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if info.IsSymlink() {
-		return false, ports.ErrSymlinkRejected
-	}
-	if !info.IsDir() {
-		return false, ports.ErrNotRegularFile
-	}
-	return true, nil
 }
 
 func removeStaleVaultItemEntry(root ports.RootHandle, itemsDir pathalg.LocalRootedDest, ent ports.LocalDirEntry) error {

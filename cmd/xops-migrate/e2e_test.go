@@ -446,3 +446,152 @@ func assertComplexCIBlockingReport(t *testing.T, rep wizard.ConfigReportJSON) {
 		t.Fatalf("期望自动补算 2 个指纹（.pub + 加密私钥），实际 %d: %+v", derivedCount, rep.Findings)
 	}
 }
+
+// E2E-4: 验证真实旧版 user@host:port 节点 ID 作为 proxy_jump 时的端到端迁移与真实 cmd/xops doctor 0 错误，
+// 以及遇到悬空跳板时 plan/apply 均零写入拦截、绝不残留损坏 config.yaml 影响新版 xops。
+func TestE2E4_LegacyUserHostPortProxyJumpAndZeroBrokenConfigOnFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	xopsBin := buildRealXopsBinary(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("user_host_port_proxy_jump_remaps_and_passes_real_doctor", func(t *testing.T) {
+		runE2E4UserHostPortProxyJumpCase(t, xopsBin, now)
+	})
+	t.Run("dangling_proxy_jump_blocked_zero_write_and_xops_stays_healthy", func(t *testing.T) {
+		runE2E4DanglingProxyJumpBlockedCase(t, xopsBin, now)
+	})
+}
+
+func runE2E4UserHostPortProxyJumpCase(t *testing.T, xopsBin string, now time.Time) {
+	srcDir := filepath.Join(t.TempDir(), "legacy-src")
+	targetDir := filepath.Join(t.TempDir(), "v2-dst")
+	copyDirTree(t, migrateTestdataDir(t, "offline_vault_dual", "keyfile_case"), srcDir)
+
+	const legacyYAML = `
+schema_version: 2
+credential:
+  default_store: offline
+  stores:
+    offline:
+      type: encrypted-file
+      path: credentials
+      unlock: key-file
+      key_file: credentials.key
+hosts:
+  "10.0.0.2:22": { address: 10.0.0.2, port: 22 }
+  "10.0.99.2:22": { address: 10.0.99.2, port: 22 }
+identities:
+  "root@10.0.0.2":
+    user: root
+    auth_type: password
+    login_password_ref: { store_id: offline, item_id: login_pw }
+  "node:root@10.0.99.2:22:identity":
+    user: root
+    auth_type: password
+    login_password_ref: { store_id: offline, item_id: sudo_pw }
+nodes:
+  "root@10.0.0.2:22":
+    alias: ["pve", "2"]
+    host_ref: "10.0.0.2:22"
+    identity_ref: "root@10.0.0.2"
+    sudo_mode: auto
+  "root@10.0.99.2:22":
+    host_ref: "10.0.99.2:22"
+    identity_ref: "node:root@10.0.99.2:22:identity"
+    proxy_jump: "root@10.0.0.2:22"
+    sudo_mode: auto
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "xops_config.yaml"), []byte(legacyYAML), 0o600); err != nil {
+		t.Fatalf("写测试旧配置失败: %v", err)
+	}
+	beforeSrc := snapshotDirTree(t, srcDir)
+
+	var applyOut, applyErr bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"apply", "--source-dir", srcDir, "--target-dir", targetDir,
+		"--allow-lossy", "--yes", "--json",
+	}, cliDeps{Stdout: &applyOut, Stderr: &applyErr, Clock: fixedClock{now: now}, Env: newTestEnv(t, nil)})
+	if code != exitOK {
+		t.Fatalf("user@host:port proxy_jump apply 失败: code=%d out=%s err=%s", code, applyOut.String(), applyErr.String())
+	}
+	assertSourceTreeUntouched(t, srcDir, beforeSrc)
+
+	scopedFS := osfs.NewScopedRootFS()
+	invStore, err := store.NewYAMLInventoryStore(store.InventoryStoreSpec{
+		ScopedFS: scopedFS,
+		RootDir:  mustParseLocalDir(t, targetDir),
+	})
+	if err != nil {
+		t.Fatalf("NewYAMLInventoryStore: %v", err)
+	}
+	doc, snap, err := invStore.LoadDocument(context.Background())
+	if err != nil || len(snap.Graph().Nodes()) != 2 {
+		t.Fatalf("加载迁移后 v2 config.yaml 失败: err=%v nodes=%d", err, len(snap.Graph().Nodes()))
+	}
+	if got := doc.Inventory.Nodes["root-10.0.99.2-22"].Proxy; got == nil || !slices.Equal(got.Hops, []string{"root-10.0.0.2-22"}) {
+		t.Fatalf("proxy.hops 应重映射为 [root-10.0.0.2-22]: %+v", got)
+	}
+
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--check-vault", "--json")
+	if docErr != nil {
+		t.Fatalf("迁移后真实 xops doctor 失败: %v\noutput=%s", docErr, docOut)
+	}
+	assertDoctorJSONZeroErrors(t, "all", []byte(docOut))
+}
+
+func runE2E4DanglingProxyJumpBlockedCase(t *testing.T, xopsBin string, now time.Time) {
+	srcDir := filepath.Join(t.TempDir(), "broken-src")
+	targetDir := filepath.Join(t.TempDir(), "broken-dst")
+	copyDirTree(t, migrateTestdataDir(t, "offline_vault_dual", "keyfile_case"), srcDir)
+
+	const danglingYAML = `
+schema_version: 2
+credential:
+  default_store: offline
+  stores:
+    offline: { type: encrypted-file, path: credentials, unlock: key-file, key_file: credentials.key }
+hosts:
+  "10.0.99.2:22": { address: 10.0.99.2, port: 22 }
+identities:
+  "root@10.0.99.2": { user: root, auth_type: password, login_password_ref: { store_id: offline, item_id: login_pw } }
+nodes:
+  "root@10.0.99.2:22":
+    host_ref: "10.0.99.2:22"
+    identity_ref: "root@10.0.99.2"
+    proxy_jump: "10.0.0.2"
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "xops_config.yaml"), []byte(danglingYAML), 0o600); err != nil {
+		t.Fatalf("写悬空跳板配置失败: %v", err)
+	}
+
+	for _, sub := range []string{"plan", "apply"} {
+		args := []string{sub, "--source-dir", srcDir, "--target-dir", targetDir, "--allow-lossy", "--json"}
+		if sub == "apply" {
+			args = append(args, "--yes")
+		}
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), args, cliDeps{
+			Stdout: &out, Stderr: &errBuf, Clock: fixedClock{now: now}, Env: newTestEnv(t, nil),
+		})
+		if code == exitOK {
+			t.Fatalf("悬空跳板 %s 必须失败阻断: out=%s", sub, out.String())
+		}
+		var rep wizard.ConfigReportJSON
+		if err := jsonv2.Unmarshal(out.Bytes(), &rep); err != nil || rep.OK || !rep.HasBlocking || rep.ErrorCode != "migration_blocked" {
+			t.Fatalf("悬空跳板 %s 报告异常: err=%v rep=%+v raw=%s", sub, err, rep, out.String())
+		}
+	}
+
+	// 严禁在目标目录残留损坏的 config.yaml、vault.key 或 vault/，确保后续 xops 正常运行不受污染。
+	for _, rel := range []string{"config.yaml", "vault.key", "vault"} {
+		if _, statErr := os.Stat(filepath.Join(targetDir, rel)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("迁移失败绝不可残留 %q: stat=%v", rel, statErr)
+		}
+	}
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--scope", "inventory", "--json")
+	if docErr != nil {
+		t.Fatalf("迁移阻断后真实 xops doctor 应保持健康无损坏错误: %v\noutput=%s", docErr, docOut)
+	}
+	assertDoctorJSONZeroErrors(t, "inventory", []byte(docOut))
+}

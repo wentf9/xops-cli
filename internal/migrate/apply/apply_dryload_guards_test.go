@@ -192,6 +192,7 @@ func applyPrivateKeyExpectFail(
 	if err == nil || res.DryLoadPassed {
 		t.Fatalf("预期私钥安全自检失败，却成功: res=%+v", res)
 	}
+	assertFileAbsent(t, filepath.Join(base, targetSub, "config.yaml"))
 	return err
 }
 

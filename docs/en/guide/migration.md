@@ -94,7 +94,7 @@ xops playbook validate ./deploy.v2.yaml
 | | `--include-expired` | Include expired legacy offline vault (and legacy helper v1) entries instead of skipping them |
 | | `--non-interactive` | Disable TTY prompts and fail closed on any unresolved blocking incompatibility |
 | `apply` | Inherits all `plan` flags, plus: | |
-| | `--overwrite` | Allow overwriting an existing v2 `config.yaml`, offline vault directory, or `vault.key` in target dir |
+| | `--overwrite` | Allow overwriting an existing v2 `config.yaml`, offline vault directory, or `vault.key` in target dir (stashes existing files and isolated offline vault/key for rollback on failure; OS keychain writes, in-place vaults sharing target dir, or hard crashes cannot auto-rollback — back up or use `--target-dir` first) |
 | | `--copy-known-hosts` | Copy regular legacy `known_hosts` read-only (`0600`, rejecting symlinks) into target dir if absent; no-op when source and target dirs match |
 | | `-y` / `--yes` | Skip final confirmation prompt in interactive TTY mode |
 | `playbook` | `<legacy_playbook.yaml>` / `-i` / `--input <path>` | Legacy playbook YAML path (positional argument or `-i`/`--input`) |
@@ -130,11 +130,19 @@ XOps v2 never weakens security invariants for backward compatibility. With ADR-0
    - Relative `key_path` and `mcp.token_file` paths are anchored to canonical absolute paths relative to the source directory during cross-directory migrations. Expired legacy offline vault entries are skipped by default and recorded in the report (pass `--include-expired` to migrate them).
 2. **Independent Fresh 32-Byte `~/.xops/vault.key`**:
    - When migrating a `key-file` legacy offline store to v2 `offline_aead` (`unlock: key_file`), `xops-migrate` generates a **brand-new independent 32-byte CSPRNG `~/.xops/vault.key`** (`0600` / Owner-Only DACL) and never reuses legacy `credentials.key`.
-3. **Two-Phase Atomic Write + Phase 3 Engine-Grade Dry-Load Self-Check**:
-   - **Pre-checks**: Validates zero blocking findings, physical path isolation between legacy and target vaults/key files, MCP sandbox exclusion (`key_file`/`token_file` outside `transfer_root`/`artifact_root`), and non-existence of targets unless `--overwrite` is passed.
-   - **Phase 1 (Credential Migration & Verification)**: Initializes target v2 vaults and writes each secret via `PutAndVerify` constant-time read-back verification. **Any failure aborts immediately and closes/zeroes handles without proceeding to Phase 2 or writing `config.yaml`.**
-   - **Phase 2 (Atomic Config Commit)**: Atomically writes `config.yaml` (`0600`) and optionally copies regular `known_hosts` read-only.
-   - **Phase 3 (Engine-Grade Dry-Load Self-Check)**: Re-reads `config.yaml` from disk and runs full inventory graph/DAG/alias validation, 57-option validation, guardrail Glob validation, MCP sandbox exclusion, concrete private-key path Lstat/permission checks, and secret readability verification (cold-start `vault.key` verification for `key_file` stores; `--keep-helpers-as-v2` helpers skip live subprocess probing during dry-load and emit an explicit diagnostic).
+3. **Plan-Time & Pre-Write Validation + Two-Phase Atomic Write + Phase 3 Dry-Load Self-Check & Automatic Rollback**:
+   - **Plan-time & Phase 0 pre-flight checks**: Both `plan` and pre-write `apply` run engine-equivalent v2 round-trip validation—full inventory graph topology, ProxyJump DAG (including full-token remapping of legacy default `user@host:port` node IDs and blocking dangling/ambiguous hops or cycles), 57 OpenSSH options, guardrail Globs, MCP `transfer_root`/`artifact_root` sandbox exclusion, and existing private-key Lstat/permission checks. **Any failure aborts with zero disk writes and never leaves a corrupt `config.yaml`.**
+   - **Phase 1 (Credential Migration & Verification)**: Initializes target v2 vaults and writes each secret via `PutAndVerify` constant-time read-back verification. Under `--overwrite`, existing isolated offline `vault/` directories and `vault.key` files are atomically stashed aside via same-root `Rename` (zero secret bytes read into memory). **Any failure aborts immediately, zeroes handles, and rolls back newly created artifacts and stashed backups without writing `config.yaml`.**
+   - **Phase 2 (Atomic Config Commit)**: When `--copy-known-hosts` is enabled, validates both source and target `known_hosts` (rejecting symlinks) before writing; under `--overwrite`, snapshots pre-existing `config.yaml` and `known_hosts` before atomically writing (`0600`).
+   - **Phase 3 (Engine-Grade Dry-Load Self-Check & Rollback)**: Re-reads `config.yaml` from disk and verifies inventory graph/DAG/alias uniqueness, 57 options, guardrail Globs, MCP sandbox exclusion, concrete private-key permissions, and secret readability (cold-start `vault.key` verification for `key_file` stores; `--keep-helpers-as-v2` helpers skip live subprocess probing and emit an explicit diagnostic). Stashed backups are deleted only after Phase 1–3 and vault handle cleanup all succeed. **On any failure, pre-existing `config.yaml`, `known_hosts`, and stashed isolated offline `vault/` + `vault.key` are restored automatically (fresh migrations clean up newly created artifacts so you can fix the issue and re-run without `--overwrite`)**; if rollback itself hits a filesystem error, `xops-migrate` reports it explicitly via `migrate.apply.rollback_failed`.
+
+> **Warning (`--overwrite` Scope and Rollback Limits)**:
+> Running `apply --overwrite` against a target directory that already holds v2 state prints an explicit warning on `stderr` and stashes existing `config.yaml`, `known_hosts`, and isolated offline `vault/` + `vault.key` for automatic rollback on failure. However, the following **cannot be rolled back automatically**:
+> - Entries already written to an OS keychain (Linux Secret Service / Windows Credential Manager) during Phase 1;
+> - Offline vaults whose `path` resolves to the target directory (`--target-dir`) itself (cannot be directory-renamed and must be cleared in place);
+> - Hard process termination (`SIGKILL`) or power loss mid-apply (in which case `.xops-migrate-bak-*` backups may remain in the target directory for manual recovery).
+>
+> **Best Practice**: If your target directory already holds a live v2 configuration and vault, back it up first or migrate into a fresh directory via `--target-dir <new_dir>` and verify with `xops doctor --check-vault` before switching over.
 4. **Legacy Audit Log Kept Isolated in Place**:
    - Legacy `guardrail.audit_log` stays untouched at its original path and is **not carried into v2 `config.yaml` or mixed into v2 `~/.xops/audit.jsonl`**, keeping the v2 audit hash chain clean and independent.
 5. **Environment Variable Migration to `XOPS_HOME`**:

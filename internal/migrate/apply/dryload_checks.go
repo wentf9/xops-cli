@@ -211,26 +211,30 @@ func ensurePathOutsideMCPSandbox(kind, targetPath string, roots []mcpSandboxRoot
 //   - 若路径存在但为符号链接、非常规文件或 Unix 存在组/其他权限（perm & 0o077 != 0），立即 fail-closed 返回 ErrDryLoadFailed；
 //   - 若路径不存在（或含 "~/" 且未注入 HomeDir），记录结构化 DiagCodePrivateKeyMissing 告警而不误杀纯配置迁移夹具。
 func (s *applyState) verifyPrivateKeyPaths(doc yamlcodec.ConfigDocument) error {
+	return verifyPrivateKeyPathsWithEnv(s.env, doc, s.recordMissingPrivateKeyDiag)
+}
+
+func verifyPrivateKeyPathsWithEnv(env resolvedApplyEnv, doc yamlcodec.ConfigDocument, onMissing func(idName, displayPath string)) error {
 	for _, idName := range slices.Sorted(maps.Keys(doc.Inventory.Identities)) {
 		ident := doc.Inventory.Identities[idName]
-		if err := s.inspectAuthDTOPrivateKeys(idName, ident.Auth); err != nil {
+		if err := inspectAuthDTOPrivateKeys(env, idName, ident.Auth, onMissing); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *applyState) inspectAuthDTOPrivateKeys(idName string, auth yamlcodec.AuthMethodDTO) error {
+func inspectAuthDTOPrivateKeys(env resolvedApplyEnv, idName string, auth yamlcodec.AuthMethodDTO, onMissing func(string, string)) error {
 	switch strings.ToLower(strings.TrimSpace(auth.Kind)) {
 	case "private_key":
 		for _, kp := range auth.KeyPaths {
-			if err := s.checkSinglePrivateKeyPath(idName, kp); err != nil {
+			if err := checkSinglePrivateKeyPath(env, idName, kp, onMissing); err != nil {
 				return err
 			}
 		}
 	case "composite":
 		for _, sub := range auth.Methods {
-			if err := s.inspectAuthDTOPrivateKeys(idName, sub); err != nil {
+			if err := inspectAuthDTOPrivateKeys(env, idName, sub, onMissing); err != nil {
 				return err
 			}
 		}
@@ -238,24 +242,36 @@ func (s *applyState) inspectAuthDTOPrivateKeys(idName string, auth yamlcodec.Aut
 	return nil
 }
 
-func (s *applyState) checkSinglePrivateKeyPath(idName, rawKeyPath string) error {
+func checkSinglePrivateKeyPath(env resolvedApplyEnv, idName, rawKeyPath string, onMissing func(string, string)) error {
 	trimmed := strings.TrimSpace(rawKeyPath)
 	if trimmed == "" || strings.EqualFold(trimmed, "none") || strings.ContainsRune(trimmed, '%') {
 		return nil
 	}
-	if isTildePath(trimmed) && (!s.env.homeDir.IsValid() || !s.env.homeDir.IsAbs()) {
-		s.recordMissingPrivateKeyDiag(idName, trimmed)
+	if isTildePath(trimmed) && (!env.homeDir.IsValid() || !env.homeDir.IsAbs()) {
+		notifyMissingPrivateKey(onMissing, idName, trimmed)
 		return nil
 	}
-	keyDir, keyDest, err := SplitScopedFilePath(trimmed, s.env.req.TargetDir, s.env.homeDir)
+	keyDir, keyDest, err := SplitScopedFilePath(trimmed, env.req.TargetDir, env.homeDir)
 	if err != nil {
 		return dryLoadWrap(domi18n.Wrap(err, domi18n.KeyUCDoctorPrivKeyInspectFail, domi18n.BoundStr("path", trimmed)))
 	}
 	displayPath := joinLocalDirDestString(keyDir, keyDest)
+	fileInfo, found, statErr := lstatOptionalScopedFile(env.req.ScopedFS, keyDir, keyDest)
+	if statErr != nil {
+		return dryLoadWrap(domi18n.Wrap(statErr, domi18n.KeyUCDoctorPrivKeyInspectFail, domi18n.BoundStr("path", displayPath)))
+	}
+	if !found {
+		notifyMissingPrivateKey(onMissing, idName, displayPath)
+		return nil
+	}
+	return validateExistingPrivateKeyFile(displayPath, fileInfo)
+}
+
+func lstatOptionalScopedFile(scopedFS ports.ScopedRootFS, dir pathalg.LocalDir, dest pathalg.LocalRootedDest) (ports.LocalFileInfo, bool, error) {
 	var fileInfo ports.LocalFileInfo
 	var found bool
-	statErr := s.env.req.ScopedFS.WithRoot(keyDir, func(root ports.RootHandle) error {
-		info, lErr := root.Lstat(keyDest)
+	statErr := scopedFS.WithRoot(dir, func(root ports.RootHandle) error {
+		info, lErr := root.Lstat(dest)
 		if errors.Is(lErr, ports.ErrNotFound) {
 			return nil
 		}
@@ -266,14 +282,16 @@ func (s *applyState) checkSinglePrivateKeyPath(idName, rawKeyPath string) error 
 		found = true
 		return nil
 	})
-	if errors.Is(statErr, ports.ErrNotFound) || (statErr == nil && !found) {
-		s.recordMissingPrivateKeyDiag(idName, displayPath)
-		return nil
+	if errors.Is(statErr, ports.ErrNotFound) {
+		return zeroVal[ports.LocalFileInfo](), false, nil
 	}
-	if statErr != nil {
-		return dryLoadWrap(domi18n.Wrap(statErr, domi18n.KeyUCDoctorPrivKeyInspectFail, domi18n.BoundStr("path", displayPath)))
+	return fileInfo, found, statErr
+}
+
+func notifyMissingPrivateKey(onMissing func(string, string), idName, displayPath string) {
+	if onMissing != nil {
+		onMissing(idName, displayPath)
 	}
-	return validateExistingPrivateKeyFile(displayPath, fileInfo)
 }
 
 func validateExistingPrivateKeyFile(displayPath string, info ports.LocalFileInfo) error {

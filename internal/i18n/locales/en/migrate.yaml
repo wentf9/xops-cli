@@ -83,6 +83,7 @@ migrate.apply.known_hosts_failed: "failed to copy legacy known_hosts to {path}"
 migrate.apply.dry_load_failed: "post-write engine dry-load self-check failed"
 migrate.apply.dry_load_secret_missing: "post-write dry-load self-check could not verify secret {store}/{item}"
 migrate.apply.macos_verify_only: "macOS Keychain slot {store}/{item} is shared with v2; verified read-only without overwriting"
+migrate.apply.rollback_failed: "automatic rollback after migration failure was incomplete; inspect {path} for remaining config files or .xops-migrate-bak-* backups"
 
 # ---- Interactive Wizard, Non-Interactive CI & Legacy Env Hints ----
 migrate.wizard.non_interactive_blocked: "non-interactive migration blocked by unresolved incompatibilities; re-run interactively in a TTY or pass explicit flags (--allow-lossy, --rehome-legacy-stores, --keep-helpers-as-v2)"
@@ -107,6 +108,7 @@ migrate.cli.err.io_too_large: "input file {path} exceeds maximum allowed size of
 
 # ---- Wizard Prompts, Progress & Report Summaries (UI-only) ----
 migrate.wizard.banner: "XOps v2 Migration Assistant (source={source} -> target={target})"
+migrate.wizard.overwrite_warn: "WARNING: --overwrite is enabled and will replace existing v2 state in {target} (existing config.yaml, known_hosts, and isolated offline vault/ + vault.key are stashed for rollback on failure; OS keychain writes, in-place vaults sharing target dir, or hard process crashes cannot be rolled back automatically — back up first or use --target-dir)."
 migrate.wizard.confirm_prompt: "Proceed with migration? [y/N]: "
 migrate.wizard.confirm_lossy: "Accept security tightening and omitted legacy options above? [y/N]: "
 migrate.wizard.confirm_remap: "Approve deterministic identifier remappings above? [y/N]: "
@@ -168,7 +170,7 @@ migrate.cli.help.apply: |
   Flags:
     --source <path>                   Path to legacy xops_config.yaml (defaults to XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml)
     --target-dir <dir>                Target v2 state directory (defaults to XOPS_HOME or ~/.xops)
-    --overwrite                       Allow overwriting existing v2 config.yaml or vault state in target directory
+    --overwrite                       Replace existing v2 config.yaml, vault/, and vault.key (stashes isolated offline files for failure rollback; OS keychain writes, in-place vaults sharing target dir, or hard crashes cannot auto-rollback — back up or use --target-dir first)
     --copy-known-hosts                Copy legacy known_hosts read-only into target directory if absent
     --allow-lossy                     Allow security tightening and ASCII ID remapping
     --rehome-legacy-stores <store>    Rehome secrets from legacy pass/helper stores into target v2 store

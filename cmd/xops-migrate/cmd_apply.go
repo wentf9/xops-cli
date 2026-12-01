@@ -28,6 +28,10 @@ func (rt *cliRuntime) runApply(ctx context.Context, args []string) int {
 	}
 
 	interactive := !flags.nonInteractive && sess.isTTY && !sess.jsonOut
+	if flags.overwrite && !sess.jsonOut {
+		warn := rt.loc.T(i18n.KeyMigrateWizardOverwriteWarn, i18n.BoundStr("target", sess.targetDir.String()))
+		_, _ = io.WriteString(rt.stderr, warn+"\n")
+	}
 	if interactive && !flags.yes {
 		confirmed, cErr := rt.confirmBeforeApply(ctx, sess)
 		if cErr != nil {

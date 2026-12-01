@@ -42,8 +42,8 @@ func transformGuardrail(
 	gDTO := &yamlcodec.GuardrailConfigDTO{
 		ApprovalThreshold: normalizeRiskThreshold("guardrail.approval_threshold", legacy.ApprovalThreshold, rep),
 		NoElicitFallback:  mapGuardrailFallback(legacy.NoElicitFallback, tightenSev, rep),
-		ProtectedPaths:    slices.Clone(legacy.ProtectedPaths),
-		BlockedPatterns:   filterBlockedPatterns(legacy.BlockedPatterns, rep),
+		ProtectedPaths:    filterGuardrailGlobs("guardrail.protected_paths", "protected_paths", legacy.ProtectedPaths, rep),
+		BlockedPatterns:   filterGuardrailGlobs("guardrail.blocked_patterns", "blocked_patterns", legacy.BlockedPatterns, rep),
 		NodeOverrides:     mapGuardrailNodeOverrides(legacy.NodeOverrides, remapper, rep),
 	}
 	return &yamlcodec.PolicyConfigDTO{Guardrail: gDTO}
@@ -86,17 +86,17 @@ func normalizeRiskThreshold(path, raw string, rep *reportBuilder) string {
 	}
 }
 
-func filterBlockedPatterns(patterns []string, rep *reportBuilder) []string {
+func filterGuardrailGlobs(path, field string, patterns []string, rep *reportBuilder) []string {
 	if len(patterns) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(patterns))
 	for _, pat := range patterns {
 		if err := security.ValidateGlob(pat); err != nil {
-			rep.add(SeverityBlocking, IncompatInvalidReference, "guardrail.blocked_patterns", i18n.NewMessage(
+			rep.add(SeverityBlocking, IncompatInvalidReference, path, i18n.NewMessage(
 				i18n.KeyMigrateSchemaInvalidFieldValue,
 				i18n.BoundStr("value", pat),
-				i18n.Str("field", "blocked_patterns"),
+				i18n.BoundStr("field", field),
 				i18n.Str("section", "guardrail"),
 			))
 			continue

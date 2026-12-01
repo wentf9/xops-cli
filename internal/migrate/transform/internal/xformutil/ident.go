@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
-
-	"github.com/wentf9/xops-cli/core/domain/option"
 )
 
 const (
@@ -211,46 +209,6 @@ func stripFileNameExt(raw string) string {
 		s = s[:dot]
 	}
 	return strings.TrimSpace(s)
-}
-
-// RewriteProxyJumpHops 按逗号拆分旧 ProxyJump 跳板链，并对每跳主机名通过 remapHost 执行重映射，
-// 保留可选 user@ 与 :port 修饰及 "none" 关键字。
-func RewriteProxyJumpHops(raw string, remapHost func(string) string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "none") || remapHost == nil {
-		return trimmed
-	}
-	parts := strings.Split(trimmed, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		out = append(out, rewriteSingleJumpHop(strings.TrimSpace(part), remapHost))
-	}
-	return strings.Join(out, ",")
-}
-
-func rewriteSingleJumpHop(hop string, remapHost func(string) string) string {
-	if hop == "" {
-		return hop
-	}
-	if parsed, err := option.ParseHopTarget(hop); err == nil {
-		mapped := remapHost(parsed.Host())
-		if mapped == "" || mapped == parsed.Host() {
-			return hop
-		}
-		return formatHopParts(parsed.User(), mapped, parsed.Port)
-	}
-	user, rest, hasUser := strings.Cut(hop, "@")
-	if !hasUser {
-		rest = hop
-		user = ""
-	}
-	if mapped := remapHost(rest); mapped != "" && mapped != rest {
-		if hasUser {
-			return user + "@" + mapped
-		}
-		return mapped
-	}
-	return hop
 }
 
 func formatHopParts(user, host string, portFn func() (uint16, bool)) string {

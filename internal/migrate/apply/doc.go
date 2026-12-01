@@ -1,18 +1,22 @@
 // Package apply 实现 XOps v2 独立迁移工具的两阶段原子落盘执行器与同源引擎级 Dry-Load 自检（ADR-018 / LayerMigrate）：
-//   - 阶段 0（前置防线）：校验迁移规划零阻断项、校验旧资产与目标路径物理隔离（零修改旧资产）、
-//     预检 MCP TransferRoot/ArtifactRoot 与目标 vault.key / mcp.auth.token_file 沙箱互斥，
+//   - 阶段 0（写盘前预检）：校验迁移规划零阻断项、校验旧资产与目标路径物理隔离（零修改旧资产）、
+//     预检 MCP TransferRoot/ArtifactRoot 与目标 vault.key / mcp.auth.token_file 沙箱互斥、
+//     在内存中以同源解码器预检即将落盘的 config.yaml（全图拓扑、ProxyJump DAG、Guardrail Glob、ValidateSecretStores 与已有私钥权限），
 //     并在默认 Overwrite=false 时经 ScopedRootFS Lstat 拦截已存在的 config.yaml / vault/ / vault.key；
-//   - 阶段 1（凭据仓初始化与迁移）：为目标 offline_aead 仓完成初始化（key_file 模式独立生成 32B 随机 vault.key
-//     且 0o700 目录 + 0o600 原子落盘并立即 clear 局部缓冲，绝不复用旧 credentials.key；passphrase 模式即便空仓亦强制 Init），
-//     随后逐条迁移旧离线库（无锁只读快照）、三平台旧钥匙串（macOS 同槽位只读核验零覆盖、跨槽位复制保留旧条目，
-//     两路径均精确识别 -25293/-25308 CDHash ACL 拒绝并输出诊断指引）及显式授权的旧 pass/helper v1（Rehome），
-//     全部经目标 v2 SecretVault.PutAndVerify 完成常量时间回读校验；任一失败立即中止并清零已打开 Vault，绝不进入阶段 2；
-//   - 阶段 2（原子提交与可选只读拷贝）：经 ScopedRootFS 以 0o600 原子写出 config.yaml，
-//     可选只读拷贝旧目录常规文件 known_hosts（Lstat 拒绝符号链接）；
-//   - 阶段 3（同源引擎级 Dry-Load 自检）：从磁盘回读刚写出的 config.yaml，复用 internal/host/store 同源解码器校验
+//   - 阶段 1（凭据仓初始化与迁移）：Overwrite=true 时先对既有独立离线 vault/ 与 vault.key 执行零明文入内存的同目录原子 Rename 暂存，
+//     随后为目标 offline_aead 仓完成初始化（key_file 模式独立生成 32B 随机 vault.key 且 0o700 目录 + 0o600 独占落盘并立即 clear 局部缓冲，
+//     绝不复用旧 credentials.key；passphrase 模式即便空仓亦强制 Init），逐条迁移旧离线库（无锁只读快照）、三平台旧钥匙串
+//     （macOS 同槽位只读核验零覆盖、跨槽位复制保留旧条目，两路径均精确识别 -25293/-25308 CDHash ACL 拒绝并输出诊断指引）
+//     及显式授权的旧 pass/helper v1（Rehome），全部经目标 v2 SecretVault.PutAndVerify 完成常量时间回读校验；
+//     任一失败立即中止、清零已打开 Vault 并回滚新建产物与暂存备份，绝不进入阶段 2；
+//   - 阶段 2（原子提交与可选只读拷贝）：若 CopyKnownHosts=true 先校验源与目标 known_hosts（Lstat 拒绝符号链接），
+//     在 Overwrite=true 时快照覆盖前 config.yaml 与 known_hosts，随后以 0o600 原子写出 config.yaml 与 known_hosts；
+//   - 阶段 3（同源引擎级 Dry-Load 自检与失败回滚）：从磁盘回读刚写出的 config.yaml，复用 internal/host/store 同源解码器校验
 //     全图拓扑、DAG 无环、别名唯一、57 项 OptionLayer、Guardrail Glob、MCP 沙箱互斥、私钥路径安全自检与 ValidateSecretStores，
 //     并逐条在目标 v2 Vault 中核验凭据可读性（对 --keep-helpers-as-v2 保留的 external_helper 仅校配置与引用合法性，
-//     跳过 v2 运行期探活并输出结构化升级诊断告警，避免在落盘后探测未升级的 v1 helper 造成撕裂）；
+//     跳过 v2 运行期探活并输出结构化升级诊断告警）；全部校验与句柄关闭均通过后清理暂存备份；
+//     任一失败自动恢复覆盖前 config.yaml、known_hosts 与暂存的独立离线 vault/、vault.key（系统钥匙串写入或与 TargetDir 同路径的离线库不可自动回滚），
+//     回滚故障经 KeyMigrateApplyRollbackFailed + errors.Join 如实暴露；
 //   - 另提供 ApplyPlaybook 实现转换后 v2 Playbook 的防覆盖原子写出与 core/domain/playbook 判别式复验。
 //
 // 安全与架构边界：

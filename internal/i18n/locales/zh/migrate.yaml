@@ -83,6 +83,7 @@ migrate.apply.known_hosts_failed: "只读复制旧版 known_hosts 至 {path} 失
 migrate.apply.dry_load_failed: "落盘后引擎级 Dry-Load 自检失败"
 migrate.apply.dry_load_secret_missing: "落盘后 Dry-Load 自检未能验证凭据 {store}/{item} 的存在性"
 migrate.apply.macos_verify_only: "macOS 钥匙串槽位 {store}/{item} 与 v2 共用；已执行只读核验且未原地覆盖"
+migrate.apply.rollback_failed: "迁移失败后自动回滚未完全成功，请检查目标目录 {path} 中可能残留的配置文件或 .xops-migrate-bak-* 备份"
 
 # ---- 交互向导、非交互 CI 阻断与旧环境变量提示 ----
 migrate.wizard.non_interactive_blocked: "非交互模式因存在未解决的不兼容项已阻断迁移；请在交互式终端重新运行或显式传入参数（--allow-lossy、--rehome-legacy-stores、--keep-helpers-as-v2）"
@@ -107,6 +108,7 @@ migrate.cli.err.io_too_large: "输入文件 {path} 超出最大允许大小 {max
 
 # ---- 向导询问、进度与报告汇总（纯展示） ----
 migrate.wizard.banner: "XOps v2 配置迁移助手（源={source} -> 目标={target}）"
+migrate.wizard.overwrite_warn: "警告：已启用 --overwrite，将覆盖目标目录 {target} 中已存在的 v2 状态（覆盖前会暂存既有 config.yaml、known_hosts 及独立离线 vault/ 与 vault.key 以便失败回滚；已写入的系统钥匙串条目、与目标目录同路径的离线库或进程异常强杀无法自动回滚，建议先备份或改用 --target-dir）。"
 migrate.wizard.confirm_prompt: "确认开始执行迁移？[y/N]："
 migrate.wizard.confirm_lossy: "确认接受以上安全收紧与忽略项？[y/N]："
 migrate.wizard.confirm_remap: "确认接受以上确定性标识符重映射？[y/N]："
@@ -168,7 +170,7 @@ migrate.cli.help.apply: |
   选项：
     --source <path>                   旧版 xops_config.yaml 路径（默认依次探测 XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml）
     --target-dir <dir>                目标 v2 状态目录（默认 XOPS_HOME 或 ~/.xops）
-    --overwrite                       允许覆盖目标目录中已存在的 v2 config.yaml 或凭据库状态
+    --overwrite                       覆盖目标目录中已存在的 v2 config.yaml、vault/ 与 vault.key（失败时自动恢复暂存的既有文件与独立离线库；已写入的系统钥匙串条目、与目标目录同路径的离线库或强杀中断无法自动回滚，建议先备份或使用 --target-dir）
     --copy-known-hosts                若目标目录缺失 known_hosts，则只读复制旧版 known_hosts
     --allow-lossy                     允许安全收紧及 ASCII 标识符重映射
     --rehome-legacy-stores <store>    将旧版 pass/helper 存储中的凭据迁入指定 v2 存储

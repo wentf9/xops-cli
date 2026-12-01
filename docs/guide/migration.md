@@ -94,7 +94,7 @@ xops playbook validate ./deploy.v2.yaml
 | | `--include-expired` | 在迁移计划中包含旧版离线库（及旧版 helper v1）中已过期的条目 |
 | | `--non-interactive` | 禁用 TTY 向导，存在未解决阻断项时立即失败关闭 |
 | `apply` | 继承 `plan` 全部标志，另增： | |
-| | `--overwrite` | 允许覆盖目标目录中已存在的 v2 `config.yaml`、离线凭据库目录或 `vault.key` |
+| | `--overwrite` | 允许覆盖目标目录中已存在的 v2 `config.yaml`、离线凭据库目录或 `vault.key`（覆盖前会暂存既有文件与独立离线库以便失败回滚；已写入的系统钥匙串条目、与目标目录同路径的离线库或进程强杀无法自动回滚，建议先备份或改用 `--target-dir`） |
 | | `--copy-known-hosts` | 若目标目录缺失 `known_hosts`，只读校验常规文件（拒软链）并以 `0600` 复制过去；源目同目录时原地保留 |
 | | `-y` / `--yes` | 交互模式下跳过执行落盘前的最终确认询问 |
 | `playbook` | `<legacy_playbook.yaml>` / `-i` / `--input <path>` | 旧版 Playbook YAML 输入路径（支持位置参数或 `-i`/`--input`） |
@@ -130,11 +130,19 @@ XOps v2 绝不为了兼容而弱化安全边界。在 ADR-019 补齐全部 **57/
    - 相对旧配置目录的私钥 `key_path` 与 `mcp.token_file` 会在跨目录迁移时自动锚定为规范绝对路径；已过期的旧离线库条目默认跳过并记入报告（如需强制迁入请显式加 `--include-expired`）。
 2. **独立新随机 32B `~/.xops/vault.key`**：
    - 当旧离线库使用 `unlock: key-file` 时，迁移后的 v2 `offline_aead`（`unlock: key_file`）会生成**全新独立的 32 字节加密随机 `~/.xops/vault.key`**（`0600` / Owner-Only DACL），绝不复用或共享旧 `credentials.key`。
-3. **两阶段原子落盘 + 阶段 3 引擎级 Dry-Load 自检**：
-   - **入口预检**：验证零阻断项、源目离线库/密钥路径物理隔离、MCP `transfer_root`/`artifact_root` 与 `key_file`/`token_file` 沙箱互斥，以及未传 `--overwrite` 时目标不存在（防覆盖）。
-   - **阶段 1（凭据迁移与常量时间校验）**：初始化目标 v2 凭据库并逐条执行 `PutAndVerify` 常量时间回读核验；**任一凭据迁移失败立即中止并清零句柄，绝不进入阶段 2、绝不写出 `config.yaml`**。
-   - **阶段 2（原子配置落盘）**：以 `0600` 原子替换写出 `config.yaml`（并在传入 `--copy-known-hosts` 时只读拷贝常规文件 `known_hosts`）。
-   - **阶段 3（同源引擎级 Dry-Load 自检）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、57 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。
+3. **规划期预检 + 两阶段原子落盘 + 阶段 3 引擎级 Dry-Load 自检与失败回滚**：
+   - **规划期与阶段 0 写盘前预检**：`plan` 与 `apply` 写盘前均执行同源 v2 文档往返校验，涵盖全图拓扑、ProxyJump DAG（自动联动重映射旧版默认 `user@host:port` 跳板节点 ID、拦截悬空/歧义跳板与环路）、57 项 OpenSSH 选项、Guardrail Glob、MCP `transfer_root`/`artifact_root` 沙箱互斥以及已有私钥文件权限/非软链校验；**任何校验失败均零写入拦截，绝不产出损坏 `config.yaml`**。
+   - **阶段 1（凭据迁移与常量时间校验）**：初始化目标 v2 凭据库并逐条执行 `PutAndVerify` 常量时间回读核验；启用 `--overwrite` 时会先对既有独立离线 `vault/` 与 `vault.key` 执行零明文入内存的同目录原子 `Rename` 暂存；**任一凭据迁移失败立即中止、清零句柄并回滚新建产物与暂存备份，绝不进入阶段 2、绝不写出 `config.yaml`**。
+   - **阶段 2（原子配置落盘）**：若启用 `--copy-known-hosts` 先核验源与目标 `known_hosts`（拒软链），并在 `--overwrite` 时快照覆盖前 `config.yaml` 与 `known_hosts`，随后以 `0600` 原子替换写出。
+   - **阶段 3（同源引擎级 Dry-Load 自检与自动回滚）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、57 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。仅在阶段 1–3 与 Vault 句柄关闭全部通过后才清理暂存备份；**任一阶段失败均自动恢复覆盖前 `config.yaml`、`known_hosts` 及暂存的独立离线 `vault/` 与 `vault.key`（首次迁移则清理新建产物，使修复后可直接不带 `--overwrite` 重跑）**，若回滚本身遇到磁盘/权限错误则以 `migrate.apply.rollback_failed` 明确报错提示排查。
+
+> **警告（`--overwrite` 覆盖与回滚边界）**：
+> 在已有正常 v2 状态的目标目录上使用 `--overwrite` 时，`xops-migrate` 会在 `stderr` 输出显式告警，并对既有 `config.yaml`、`known_hosts` 以及独立子目录离线 `vault/` 与 `vault.key` 执行失败回滚保护；但以下情形**无法自动回滚**：
+> - 阶段 1 已写入系统钥匙串（Linux Secret Service / Windows Credential Manager）的新条目；
+> - 离线库 `path` 与目标目录（`--target-dir`）完全重合、无法做目录原子暂存的原地清理路径；
+> - 迁移中途进程遭 `SIGKILL` 强杀或机器断电（此时同目录可能残留 `.xops-migrate-bak-*` 暂存备份供人工恢复）。
+>
+> **最佳实践**：若目标目录已存有生产 v2 配置与凭据库，请先完整备份，或优先使用 `--target-dir <新目录>` 迁入独立目录并用 `xops doctor --check-vault` 验收无误后再切换。
 4. **旧审计日志原位隔离**：
    - 旧版 `guardrail.audit_log` 原位保留在旧路径，**不会带入 v2 `config.yaml` 或混入 v2 `~/.xops/audit.jsonl`**，确保新版审计日志哈希链独立完整。
 5. **环境变量切换至 `XOPS_HOME`**：

@@ -88,6 +88,7 @@ const (
 	KeyMigrateApplyDryLoadFailed        domi18n.MessageID = "migrate.apply.dry_load_failed"         // 落盘后引擎级 Dry-Load 自检失败
 	KeyMigrateApplyDryLoadSecretMissing domi18n.MessageID = "migrate.apply.dry_load_secret_missing" // Dry-Load 自检未能验证凭据存在性
 	KeyMigrateApplyMacOSVerifyOnly      domi18n.MessageID = "migrate.apply.macos_verify_only"       // macOS 同槽位只读核验未覆盖提示
+	KeyMigrateApplyRollbackFailed       domi18n.MessageID = "migrate.apply.rollback_failed"         // 迁移失败后自动回滚未完全成功提示
 
 	// wizard 交互决策、非交互 CI 阻断、新旧离线库口令提示与旧环境变量提示错误/诊断键。
 	KeyMigrateWizardNonInteractiveBlocked domi18n.MessageID = "migrate.wizard.non_interactive_blocked" // 非交互 CI 存在未解决不兼容项阻断
@@ -112,6 +113,7 @@ const (
 
 	// wizard 与 apply 人类可读进度、交互询问与报告汇总键（纯展示类，仅存于 migrate.yaml）。
 	KeyMigrateWizardBanner             domi18n.MessageID = "migrate.wizard.banner"               // 迁移向导标题横幅
+	KeyMigrateWizardOverwriteWarn      domi18n.MessageID = "migrate.wizard.overwrite_warn"       // --overwrite 覆盖风险与回滚边界显式警告
 	KeyMigrateWizardConfirmPrompt      domi18n.MessageID = "migrate.wizard.confirm_prompt"       // 通用 yes/no 确认提示
 	KeyMigrateWizardConfirmLossy       domi18n.MessageID = "migrate.wizard.confirm_lossy"        // 安全收紧/忽略选项确认提示
 	KeyMigrateWizardConfirmRemap       domi18n.MessageID = "migrate.wizard.confirm_remap"        // 标识符重映射确认提示

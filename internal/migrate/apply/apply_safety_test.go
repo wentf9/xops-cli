@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec"
+	"github.com/wentf9/xops-cli/internal/host/vault/offline"
 	"github.com/wentf9/xops-cli/internal/migrate/apply"
 	"github.com/wentf9/xops-cli/internal/migrate/legacyschema"
 	"github.com/wentf9/xops-cli/internal/migrate/transform"
@@ -86,6 +88,8 @@ func testPhase1MissingSecret(t *testing.T, scopedFS ports.ScopedRootFS, clk port
 		t.Fatalf("缺凭据应中止阶段 1 并包装 ErrSecretNotFound: got=%v", err)
 	}
 	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
 	assertBilingualError(t, err)
 }
 
@@ -256,6 +260,7 @@ func testOverwriteTrueRerun(t *testing.T, base, sourceDir string, legacyCfg lega
 	if err != nil || bytes.Equal(key1, key2) {
 		t.Fatalf("Overwrite=true 重跑应生成全新 32B 随机 vault.key: err=%v", err)
 	}
+	assertNoMigrateBackupEntries(t, targetDir)
 }
 
 func TestApply_BlockingPlanAndLegacyIsolationAndDryLoadGuards(t *testing.T) {
@@ -345,28 +350,269 @@ func testDryLoadFailureGuards(t *testing.T, scopedFS ports.ScopedRootFS, clk por
 
 	fakeVault := newMemoryTargetVault()
 	fakeVault.dropOnDryRun["offline/pw2"] = true
+	missingDir := filepath.Join(base, "v2-missing")
 	res, err := apply.Apply(context.Background(), apply.ApplyRequest{
-		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, filepath.Join(base, "v2-missing")),
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, missingDir),
 		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 9}, Clock: clk,
 		TargetVaultOpener: func(_ context.Context, _ apply.TargetVaultOpenRequest) (apply.TargetVaultHandle, error) {
 			return apply.TargetVaultHandle{Vault: fakeVault, Close: fakeVault.Close}, nil
 		},
 	})
-	if !errors.Is(err, apply.ErrDryLoadFailed) || res.DryLoadPassed {
-		t.Fatalf("Dry-Load 缺失凭据应 fail-closed 返回 ErrDryLoadFailed: err=%v res=%+v", err, res)
+	if !errors.Is(err, apply.ErrDryLoadFailed) || res.DryLoadPassed || res.ConfigPath != "" {
+		t.Fatalf("Dry-Load 缺失凭据应 fail-closed 返回 ErrDryLoadFailed 并回滚 config.yaml: err=%v res=%+v", err, res)
 	}
+	assertFileAbsent(t, filepath.Join(missingDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(missingDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(missingDir, "vault"))
 	assertBilingualError(t, err)
 
 	badGlobPlan := plan
 	badGlobPlan.Document.Policy = &yamlcodec.PolicyConfigDTO{
 		Guardrail: &yamlcodec.GuardrailConfigDTO{ProtectedPaths: []string{"/etc/[unclosed"}},
 	}
+	globDir := filepath.Join(base, "v2-glob")
 	resGlob, err := apply.Apply(context.Background(), apply.ApplyRequest{
-		Plan: badGlobPlan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, filepath.Join(base, "v2-glob")),
+		Plan: badGlobPlan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, globDir),
 		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 10}, Clock: clk,
 	})
 	if !errors.Is(err, apply.ErrDryLoadFailed) || resGlob.DryLoadPassed {
-		t.Fatalf("非法 protected_paths Glob 应在 Dry-Load 拦截: err=%v res=%+v", err, resGlob)
+		t.Fatalf("非法 protected_paths Glob 应在阶段 0 写盘前拦截: err=%v res=%+v", err, resGlob)
+	}
+	assertFileAbsent(t, filepath.Join(globDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(globDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(globDir, "vault"))
+}
+
+func TestApply_FailureZeroPollutionAndOverwriteRollback(t *testing.T) {
+	scopedFS := osfs.NewScopedRootFS()
+	clk := fixedClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+
+	t.Run("invalid_proxy_dag_blocked_before_any_write", func(t *testing.T) { testApplyInvalidDAGZeroWrite(t, scopedFS, clk) })
+	t.Run("dry_load_failure_with_overwrite_restores_previous_config_and_known_hosts", func(t *testing.T) { testApplyOverwriteRollbackRestoresFiles(t, scopedFS, clk) })
+	t.Run("overwrite_phase1_failure_restores_existing_v2_vault_and_key", func(t *testing.T) { testApplyOverwriteFailureRestoresExistingVault(t, scopedFS, clk) })
+	t.Run("close_vault_failure_resets_dry_load_passed_and_rolls_back", func(t *testing.T) { testApplyCloseVaultFailureRollsBack(t, scopedFS, clk) })
+	t.Run("target_known_hosts_symlink_rejected_before_writing_config", func(t *testing.T) { testApplyTargetKnownHostsSymlinkRejected(t, scopedFS, clk) })
+	t.Run("phase1_rollback_allows_clean_rerun_without_overwrite", func(t *testing.T) { testApplyPhase1RollbackAllowsCleanRerun(t, scopedFS, clk) })
+}
+
+func testApplyInvalidDAGZeroWrite(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	base := t.TempDir()
+	sourceDir := filepath.Join(base, "src")
+	targetDir := filepath.Join(base, "dst")
+	legacyCfg, plan := buildBasicOfflineKeyFilePlan(t, sourceDir, []legacyOfflineItemSpec{
+		{id: "pw1", value: "v1"}, {id: "pw2", value: "v2"},
+	}, "")
+	badPlan := plan
+	badNodes := maps.Clone(plan.Document.Inventory.Nodes)
+	n1 := badNodes["n1"]
+	n1.Proxy = &yamlcodec.ProxyRouteDTO{Kind: "jump", Hops: []string{"10.0.0.2"}}
+	badNodes["n1"] = n1
+	badPlan.Document.Inventory.Nodes = badNodes
+
+	res, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: badPlan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x71}, Clock: clk,
+	})
+	if !errors.Is(err, apply.ErrDryLoadFailed) || !errors.Is(err, inventory.ErrMissingProxyHop) || res.DryLoadPassed {
+		t.Fatalf("悬空 ProxyJump 必须在阶段 0 写盘前返回 ErrDryLoadFailed+ErrMissingProxyHop: err=%v res=%+v", err, res)
+	}
+	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
+}
+
+func testApplyOverwriteRollbackRestoresFiles(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	base := t.TempDir()
+	sourceDir := filepath.Join(base, "src")
+	targetDir := filepath.Join(base, "dst")
+	legacyCfg, plan := buildBasicOfflineKeyFilePlan(t, sourceDir, []legacyOfflineItemSpec{
+		{id: "pw1", value: "v1"}, {id: "pw2", value: "v2"},
+	}, "")
+	prevCfg := []byte("version: 2\ninventory: {}\n")
+	prevKH := []byte("old.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOldKH\n")
+	srcKH := []byte("new.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewKH\n")
+	mustWriteFile(t, filepath.Join(sourceDir, "known_hosts"), srcKH, 0o600)
+	mustWriteFile(t, filepath.Join(targetDir, "config.yaml"), prevCfg, 0o600)
+	mustWriteFile(t, filepath.Join(targetDir, "known_hosts"), prevKH, 0o600)
+
+	fakeVault := newMemoryTargetVault()
+	fakeVault.dropOnDryRun["offline/pw2"] = true
+	res, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x72}, Clock: clk, Overwrite: true, CopyKnownHosts: true,
+		TargetVaultOpener: func(_ context.Context, _ apply.TargetVaultOpenRequest) (apply.TargetVaultHandle, error) {
+			return apply.TargetVaultHandle{Vault: fakeVault, Close: fakeVault.Close}, nil
+		},
+	})
+	if !errors.Is(err, apply.ErrDryLoadFailed) || res.DryLoadPassed || res.KnownHostsCopied {
+		t.Fatalf("期望 ErrDryLoadFailed 并复位状态: err=%v res=%+v", err, res)
+	}
+	if got, rErr := os.ReadFile(filepath.Join(targetDir, "config.yaml")); rErr != nil || !bytes.Equal(got, prevCfg) {
+		t.Fatalf("Overwrite=true 下阶段 3 失败必须恢复覆盖前 config.yaml: err=%v got=%q", rErr, got)
+	}
+	if gotKH, rErr := os.ReadFile(filepath.Join(targetDir, "known_hosts")); rErr != nil || !bytes.Equal(gotKH, prevKH) {
+		t.Fatalf("Overwrite=true 下阶段 3 失败必须恢复覆盖前 known_hosts: err=%v got=%q", rErr, gotKH)
+	}
+	assertNoMigrateBackupEntries(t, targetDir)
+}
+
+func testApplyOverwriteFailureRestoresExistingVault(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	base := t.TempDir()
+	goodSrc := filepath.Join(base, "good-src")
+	targetDir := filepath.Join(base, "dst")
+	goodCfg, goodPlan := buildBasicOfflineKeyFilePlan(t, goodSrc, []legacyOfflineItemSpec{
+		{id: "pw1", value: "live-v2-pw1"}, {id: "pw2", value: "live-v2-pw2"},
+	}, "")
+	res1, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: goodPlan, LegacyConfig: goodCfg, SourceDir: mustLocalDir(t, goodSrc), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x81}, Clock: clk,
+	})
+	if err != nil || !res1.DryLoadPassed {
+		t.Fatalf("初始化既有正常 v2 状态失败: err=%v res=%+v", err, res1)
+	}
+	origKey, err := os.ReadFile(filepath.Join(targetDir, "vault.key"))
+	if err != nil {
+		t.Fatalf("读既有 vault.key: %v", err)
+	}
+	origCfg, err := os.ReadFile(filepath.Join(targetDir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("读既有 config.yaml: %v", err)
+	}
+
+	// 二次 --overwrite 迁移的旧库缺少 pw2 -> 阶段 1 失败，必须原子恢复既有 vault.key、vault/ 与 config.yaml！
+	brokenSrc := filepath.Join(base, "broken-src")
+	brokenCfg, brokenPlan := buildBasicOfflineKeyFilePlan(t, brokenSrc, []legacyOfflineItemSpec{
+		{id: "pw1", value: "new-partial-pw1"},
+	}, "")
+	if _, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: brokenPlan, LegacyConfig: brokenCfg, SourceDir: mustLocalDir(t, brokenSrc), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x82}, Clock: clk, Overwrite: true,
+	}); !errors.Is(err, apply.ErrPhase1Failed) {
+		t.Fatalf("缺凭据二次 --overwrite 应中止阶段 1: got=%v", err)
+	}
+
+	gotKey, err := os.ReadFile(filepath.Join(targetDir, "vault.key"))
+	if err != nil || !bytes.Equal(gotKey, origKey) {
+		t.Fatalf("--overwrite 失败后必须完整恢复原 vault.key: err=%v", err)
+	}
+	gotCfg, err := os.ReadFile(filepath.Join(targetDir, "config.yaml"))
+	if err != nil || !bytes.Equal(gotCfg, origCfg) {
+		t.Fatalf("--overwrite 失败后必须保留原 config.yaml: err=%v", err)
+	}
+	assertNoMigrateBackupEntries(t, targetDir)
+
+	v2Vault, err := offline.NewVault(offline.Spec{
+		ScopedFS: scopedFS, RootDir: mustLocalDir(t, filepath.Join(targetDir, "vault")),
+		Entropy: &detEntropy{seed: 0x83}, Clock: clk, StoreNames: []string{"offline"},
+		UnlockMode: offline.UnlockModeKeyFile,
+		KeyFile:    offline.KeyFileSpec{ScopedFS: scopedFS, RootDir: mustLocalDir(t, targetDir), FileName: mustLocalDest(t, "vault.key")},
+		ReadOnly:   true,
+	})
+	if err != nil {
+		t.Fatalf("打开恢复后的既有 v2 offline.Vault 失败: %v", err)
+	}
+	defer func() { _ = v2Vault.Lock(context.Background()) }()
+	assertVaultSecretEquals(t, v2Vault, "offline", "pw1", "live-v2-pw1")
+	assertVaultSecretEquals(t, v2Vault, "offline", "pw2", "live-v2-pw2")
+}
+
+func assertNoMigrateBackupEntries(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	for _, ent := range entries {
+		if bytes.Contains([]byte(ent.Name()), []byte(".xops-migrate-bak-")) {
+			t.Fatalf("目录 %q 不应残留暂存备份项: %q", dir, ent.Name())
+		}
+	}
+}
+
+func testApplyCloseVaultFailureRollsBack(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	base := t.TempDir()
+	sourceDir := filepath.Join(base, "src")
+	targetDir := filepath.Join(base, "dst")
+	legacyCfg, plan := buildBasicOfflineKeyFilePlan(t, sourceDir, []legacyOfflineItemSpec{
+		{id: "pw1", value: "v1"}, {id: "pw2", value: "v2"},
+	}, "")
+	fakeVault := newMemoryTargetVault()
+	res, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x75}, Clock: clk,
+		TargetVaultOpener: func(_ context.Context, _ apply.TargetVaultOpenRequest) (apply.TargetVaultHandle, error) {
+			return apply.TargetVaultHandle{
+				Vault: fakeVault,
+				Close: func() error { return ports.ErrPermissionDenied },
+			}, nil
+		},
+	})
+	if !errors.Is(err, apply.ErrApplyFailed) || res.DryLoadPassed || res.ConfigPath != "" {
+		t.Fatalf("closeAllVaults 失败应返回 ErrApplyFailed 并复位 DryLoadPassed 与 ConfigPath: err=%v res=%+v", err, res)
+	}
+	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
+}
+
+func testApplyTargetKnownHostsSymlinkRejected(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 非管理员环境不支持创建符号链接")
+	}
+	base := t.TempDir()
+	sourceDir := filepath.Join(base, "src")
+	targetDir := filepath.Join(base, "dst")
+	legacyCfg, plan := buildBasicOfflineKeyFilePlan(t, sourceDir, []legacyOfflineItemSpec{
+		{id: "pw1", value: "v1"}, {id: "pw2", value: "v2"},
+	}, "")
+	mustWriteFile(t, filepath.Join(sourceDir, "known_hosts"), []byte("src.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISrc\n"), 0o600)
+	outside := filepath.Join(base, "outside_kh")
+	mustWriteFile(t, outside, []byte("outside"), 0o600)
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(targetDir, "known_hosts")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x76}, Clock: clk, CopyKnownHosts: true,
+	})
+	if !errors.Is(err, apply.ErrPhase2Failed) || !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("目标目录符号链接 known_hosts 应在写 config.yaml 前被拒绝: got=%v", err)
+	}
+	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
+}
+
+func testApplyPhase1RollbackAllowsCleanRerun(t *testing.T, scopedFS ports.ScopedRootFS, clk ports.Clock) {
+	base := t.TempDir()
+	sourceDir := filepath.Join(base, "src")
+	targetDir := filepath.Join(base, "dst")
+	expiredAt := clk.Now().Add(-time.Hour)
+	legacyCfg, plan := buildBasicOfflineKeyFilePlan(t, sourceDir, []legacyOfflineItemSpec{
+		{id: "pw1", value: "v1"}, {id: "pw2", value: "v2", expiresAt: &expiredAt},
+	}, "")
+
+	if _, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x73}, Clock: clk,
+	}); !errors.Is(err, apply.ErrPhase1Failed) {
+		t.Fatalf("首次未传 IncludeExpired 应中止阶段 1: got=%v", err)
+	}
+	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
+
+	// 清理干净后，用户无需 --overwrite 即可直接修复参数重跑并成功通过 Dry-Load！
+	res, err := apply.Apply(context.Background(), apply.ApplyRequest{
+		Plan: plan, LegacyConfig: legacyCfg, SourceDir: mustLocalDir(t, sourceDir), TargetDir: mustLocalDir(t, targetDir),
+		ScopedFS: scopedFS, Entropy: &detEntropy{seed: 0x74}, Clock: clk, IncludeExpired: true,
+	})
+	if err != nil || !res.DryLoadPassed || res.MigratedSecrets != 2 {
+		t.Fatalf("回滚后不带 --overwrite 重跑应直接成功: err=%v res=%+v", err, res)
 	}
 }
 
@@ -433,7 +679,10 @@ func testKnownHostsSymlinkRejected(t *testing.T, scopedFS ports.ScopedRootFS, cl
 	if !errors.Is(err, apply.ErrPhase2Failed) || !errors.Is(err, ports.ErrSymlinkRejected) {
 		t.Fatalf("符号链接 known_hosts 必须被拒绝: got=%v", err)
 	}
+	assertFileAbsent(t, filepath.Join(targetDir, "config.yaml"))
 	assertFileAbsent(t, filepath.Join(targetDir, "known_hosts"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault.key"))
+	assertFileAbsent(t, filepath.Join(targetDir, "vault"))
 	assertBilingualError(t, err)
 }
 
