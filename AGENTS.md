@@ -1,7 +1,7 @@
 # XOps v2 AI 协作与工程维护指南（AGENTS.md）
 
 > **定位**：XOps v2 生产开发与持续维护工程规范。  
-> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [功能差异分析](docs/development/v2-feature-diff.md) · [OpenSSH 兼容设计](docs/development/v2-openssh-compat-design.md) · [OpenSSH 兼容计划](docs/development/v2-openssh-compat-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
+> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [功能差异分析](docs/development/v2-feature-diff.md) · [OpenSSH 兼容设计](docs/development/v2-openssh-compat-design.md) · [OpenSSH 兼容计划](docs/development/v2-openssh-compat-implementation-plan.md) · [全功能对等设计](docs/development/v2-feature-parity-design.md) · [全功能对等计划](docs/development/v2-feature-parity-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
 > **历史归档**：[docs/development/archive/README.md](docs/development/archive/README.md)（只读历史参考，禁回流旧架构）。
 
 ## 1. 最高工作准则
@@ -14,14 +14,14 @@
 
 ## 2. 三模块架构与单向依赖矩阵
 
-**Go 1.27+**（`CGO_ENABLED=0`）三模块 Workspace（[go.work](go.work)），全仓 3 个 `go.mod` 与 `go.work` **永久 0 `replace`**；`core/go.mod` 遵 Go Module SIV（`github.com/wentf9/xops-cli/core` 无 `/v2` 后缀，根 [go.mod](go.mod) 当前锁 `core/v1.3.2`，演进发 `core/v1.x.y` Tag）：
+**Go 1.27+**（`CGO_ENABLED=0`）三模块 Workspace（[go.work](go.work)），全仓 3 个 `go.mod` 与 `go.work` **永久 0 `replace`**；`core/go.mod` 遵 Go Module SIV（`github.com/wentf9/xops-cli/core` 无 `/v2` 后缀，根 [go.mod](go.mod) 当前锁 `core/v1.4.0`，演进发 `core/v1.x.y` Tag）：
 
 1. **`tools/xopsvet/`**（[tools/xopsvet/go.mod](tools/xopsvet/go.mod)）：独立静态分析器模块（隔离 `golang.org/x/tools`），含 **10 大正交分析器**（含第 10 分析器 `i18nguard`）。
 2. **`core/`**（[core/go.mod](core/go.mod)）：无宿主假设六边形核心。仅公开 6 包：`core/domain/...`（其中 `core/domain/i18n` 为绝对叶包，纯数据延迟本地化，无环内部叶包 `internal/{textalg,errchain,corecatalog/{common,domain,ports,runtime,usecase}}` 零仓内依赖且 `corecatalog/**` 生产仅导 `"slices"`）、`core/ports`（含 `ScopedRootFS`/`OperatorReadFS`/`FormatImporter`/`tck`）、`core/events`、`core/osfs`、`core/conc`（`Nursery`+`CtxMutex`，维持零仓内依赖不动摇）、`core/engine`；其余 100% 封锁于 `core/internal/`（`foundation/{actor,trace}`、`pool`、`gate`（含 `internal/reasonmsg`）、`usecase/*`、`mcpruntime/{protocol,tools}`、`sshnet/*`、`sim`）。
 3. **根 CLI 模块**（[go.mod](go.mod)）：
-   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog`（零仓内依赖，生产仅导 `"slices"`）与 `locales/{en,zh}/*.yaml`（12 对镜像共 1,704 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 及独立迁移层（`internal/migrate/**`、`cmd/xops-migrate`）单向引用。
+   - `internal/i18n`（`LayerInternalI18n`）：根模块纯叶层词库与不可变 `Localizer`——含唯一六重门控只读 `embed.FS`（`embed_fs.go`）、无环内部叶包 `internal/rootcatalog` 及其兄弟叶包 `internal/rootcatalog/{sftp,tui}`（均零仓内依赖、生产仅导 `"slices"`，由 `internal/i18n` 直接导入）与 `locales/{en,zh}/*.yaml`（12 对镜像共 1,912 双语词条）；`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染），生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与 `internal/rootcatalog/**`，可被 `internal/host/**`、`internal/entry/**`、`cmd/xops` 及独立迁移层（`internal/migrate/**`、`cmd/xops-migrate`）单向引用。
    - `internal/host/{store,openssh,vault,sys,audit}`：实现 `core/ports`。`vault` 隔离 `{offline,wincred,keychain,secretservice,helper}`，`sys` 隔离 `{agent,interact,sshfp,tun}`（含 `locale*.go` 跨平台语种探测）；`CGO_ENABLED=0` 仅批 `purego`（macOS）与 `godbus/dbus/v5`（Linux），句柄存结构体字段（0 `init()`、0 包级 `var`）。
-   - `internal/entry/`：极薄入站驱动，零业务逻辑——6 子包 CLI（`cli`、`cli/clikit`、`cli/cmdssh`、`cli/cmdtransfer`、`cli/cmdasset`、`cli/cmdops`）+ 4 独立入口（`tui`、`sftpshell`、`mcpcmd`、`muxdaemon`）。
+   - `internal/entry/`：极薄入站驱动，零业务逻辑——7 子包 CLI（`cli`、`cli/clikit`、`cli/progressui`、`cli/cmdssh`、`cli/cmdtransfer`、`cli/cmdasset`、`cli/cmdops`）+ 4 独立入口（`tui`、`sftpshell`、`mcpcmd`、`muxdaemon`）。
    - `cmd/xops`：主 CLI 唯一组合根，0 `init()`、0 全局单例；`-X 'main.buildVersion/buildCommit/buildTime'` 经六重门控 `//xops:buildvar` 转 `cli.BuildInfo`；MCP 强制 `OperatorReadFS/Interaction/Terminal == nil`；退出按 LIFO 逆序关闭：`Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay`。
    - **独立迁移隔离层（ADR-018，静态护栏与业务实现均已落地）**：`internal/migrate/legacyvault`（`LayerMigrateVault`，仅旧离线库解密、0 `//nolint:`）、`internal/migrate/**`（`LayerMigrate`）与独立第二二进制 `cmd/xops-migrate`（`LayerCmdMigrate`，享与 `cmd/xops` 同等六重门控 `//xops:buildvar`），对全仓其他层实施严格只出不进编译期隔离。
 
@@ -43,7 +43,7 @@
 | `core/internal/usecase/**` | `base`、`pool`、`gate` | `core/osfs`、`core/internal/sshnet/**`、`mcpruntime` |
 | `core/internal/mcpruntime/**` | `base`、`gate`、`usecase/**` | **物理禁引 `ports.OperatorReadFS`**（仅用 `ScopedRootFS`），禁 `osfs`/`sshnet`/`pool` |
 | `core/engine` | 已登记 `core/**`（含 `internal/{assembly,engineutil}`；装配 `sshnet`） | **生产禁导 `core/ports/tck`、`core/internal/sim`、`core/osfs/internal/**` 及任意外部库**（仿真走 `*_test.go`） |
-| `internal/i18n`（及 `internal/rootcatalog`） | `LayerInternalI18n`：`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染）、自身、17 纯内存 stdlib（含只读 `embed`）与 `go.yaml.in/yaml/v3`（生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与无环叶包 `internal/rootcatalog`）；`internal/rootcatalog` 零仓内依赖（生产仅导 `"slices"`） | `os`/`net`/`os/exec`/非确定性 `time` 符号（`Now`/`Sleep`/`Local` 等）、`host/**`/`entry/**`/`cmd/xops`/`internal/migrate/**`/`cmd/xops-migrate`/`core/{ports,events,osfs,engine,internal/**}`、`tools/**` |
+| `internal/i18n`（及 `internal/rootcatalog/**`） | `LayerInternalI18n`：`archbound` 放行 `core/domain/**` 与 `core/conc`（供 `cross_layer_render_test.go` 校验全领域错误渲染）、自身、17 纯内存 stdlib（含只读 `embed`）与 `go.yaml.in/yaml/v3`（生产源码实际仅依赖 `core/domain/i18n`、`core/conc` 与无环兄弟叶包 `internal/rootcatalog`、`internal/rootcatalog/{sftp,tui}`）；`internal/rootcatalog/**` 零仓内依赖（生产仅导 `"slices"`） | `os`/`net`/`os/exec`/非确定性 `time` 符号（`Now`/`Sleep`/`Local` 等）、`host/**`/`entry/**`/`cmd/xops`/`internal/migrate/**`/`cmd/xops-migrate`/`core/{ports,events,osfs,engine,internal/**}`、`tools/**` |
 | `internal/host/**` | `core/{domain,ports,osfs,conc}`、`internal/i18n`、`internal/host/**`（外部库按子包最小权限锁死：`vault/{offline,helper,keychain,secretservice,wincred}`、`store/yamlcodec`、`sys/**`） | `core/engine`、`internal/entry/**`、`internal/migrate/**`、`cmd/xops-migrate`、`core/osfs/internal/**` |
 | `internal/entry/**` | `core/{domain,events,engine,conc}`、`internal/i18n`、`internal/entry/**`（外部库仅 `tui` 放 `bubbletea/v2`+`lipgloss/v2`、`cli/cmdops` 放 `yaml/v3`） | `internal/host/**`、`core/osfs`、`core/ports`、`internal/migrate/**`、`cmd/xops-migrate` |
 | `cmd/xops` | `internal/{i18n,host,entry}` + `core` 公开 6 包（生产 **0 外部库**） | 业务逻辑、`internal/migrate/**`、`cmd/xops-migrate`、`core/osfs/internal/**` |
@@ -152,7 +152,7 @@ python3 -m unittest discover -s scripts -p test_ci_changes.py -v
 
 ## 7. 文档规范、Git 纪律、远端安全与汇报格式
 
-- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-migration-design.md`/`v2-migration-implementation-plan.md`/`v2-feature-diff.md`/`v2-openssh-compat-design.md`/`v2-openssh-compat-implementation-plan.md`/`v2-local-multiplatform-ci.md` 10 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
+- **文档语言规范**：开发文档仅维护简体中文（`docs/development/` 保留 `index.md`/`docs.md`/`v2-architecture-rfc.md`/`v2-implementation-plan.md`/`v2-migration-design.md`/`v2-migration-implementation-plan.md`/`v2-feature-diff.md`/`v2-openssh-compat-design.md`/`v2-openssh-compat-implementation-plan.md`/`v2-feature-parity-design.md`/`v2-feature-parity-implementation-plan.md`/`v2-local-multiplatform-ci.md` 12 份，历史归档于 `docs/development/archive/`）；对外用户文档（`docs/{index.md,guide/**,reference/**,troubleshooting/**}`、`docs/en/**`、`README.md`/`README_en.md`）保持中英双语同步，对外契约变更时同步更新 `skills/xops-agent/**`。
 - **Git 纪律**：Conventional Commits（`feat:`/`fix:`/`refactor:`/`test:`/`docs:`/`chore:`/`ci:`）；**严禁未授权 `git push`、合并主干、强推、修改 CI 权限或绕过门禁**。
 - **远端安全红线**：开发维护**不代表授权连接或操作任何真实用户主机/服务器**；SSH/SFTP/Playbook/MCP 测试须用 `core/internal/sim`、TCK 或本地沙盒桩。
 - **固定汇报格式**：① 修改摘要；② 目标模块/包与受影响契约；③ 实际运行命令与真实结果；④ 未运行项及原因；⑤ 剩余风险与中文注释同步核对结果。

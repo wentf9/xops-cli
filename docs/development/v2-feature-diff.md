@@ -2,8 +2,8 @@
 
 > **核验基线**：
 > - **旧版基线**：`feat/openssh-compatibility`（`ee77ac49c4924bdc6e71841d8904fedc2c0dd283`）
-> - **最新 v2**：`refactor/v2-architecture`（`71c4e51d4ceda458b29da8ba319674805bbffea4`，已锁 `core/v1.3.2`，含 ADR-019 v2.2 SSH/OpenSSH 兼容性全量补齐、多平台 CI 与原生 Mux 竞态修复）
-> - **文档性质**：只读源码级功能比对基线文档，用于追踪 v2 架构演进成果、语义变化与待决策的功能缺口/回归项；所有关键结论均附精确 `路径:符号`。
+> - **最新 v2**：`refactor/v2-architecture`（已锁 **`core/v1.4.0`** @ 打标 `38574219` / 根锁版 `c1d75cde`，含 ADR-018 迁移隔离、ADR-019 v2.2 OpenSSH 全量补齐与 **ADR-020 剩余全功能对等与交互体验 6 大分支 A–F 全量补齐**）
+> - **文档性质**：只读源码级功能比对基线文档，用于追踪 v2 架构演进成果、语义变化与明确排除的非目标项；所有关键结论均附精确 `路径:符号`。
 
 ---
 
@@ -13,30 +13,32 @@
 | :--- | :--- | :--- |
 | **Go 工具链与模块结构** | Go `1.26.0`，单模块 `go.mod` | Go `1.27.0`，三模块 Workspace（[`go.work`](../../go.work)：根 CLI + `core/` + `tools/xopsvet/`，永久 0 `replace`） |
 | **发布二进制** | 单二进制 `xops`（内嵌旧配置兼容与迁移） | 双二进制：`xops`（[`cmd/xops/main.go`](../../cmd/xops/main.go)，零 v1 兼容）+ 独立迁移工具 `xops-migrate`（[`cmd/xops-migrate/main.go`](../../cmd/xops-migrate/main.go)，ADR-018 编译期隔离） |
-| **代码规模（不含 `testdata`）** | 53 生产包 / 502 生产文件（~156.5K LOC）；867 测试文件（~295.6K LOC） | 121 生产包 / 816 生产文件（~180.3K LOC，含 `xopsvet` 14.7K 与 `migrate` 17.0K）；373 测试文件（~132.1K LOC，含 TCK 与万种子 DST） |
+| **代码规模（不含 `scripts` 与 `testdata`）** | 53 生产包 / 502 生产文件（~156.5K LOC）；867 测试文件（~295.6K LOC） | 154 生产包 / 1,213 生产文件（~240.3K LOC，含 `xopsvet` 14.7K 与 `migrate` 17.0K）；511 测试文件（~178.1K LOC，含 TCK 与万种子 DST） |
 | **直接第三方生产依赖** | 30+ 项（含 `cobra`/`pflag`、`pkg/sftp` v1+v2、`modelcontextprotocol/go-sdk`、`go-i18n/v2`、`bubbles/v2`、`huh/v2`、`creack/pty`、`x/conpty`、`vt10x`、`progressbar/v3`、`x/term`） | 仅 8 项（`bubbletea/v2`、`lipgloss/v2`、`purego`、`godbus/dbus/v5`、`go.yaml.in/yaml/v3`、`x/crypto`、`x/sys`、`x/text`；其余 CLI/SFTP/MCP/i18n/PTY 全部纯 Go 自研） |
 | **正式发布平台矩阵** | Linux / macOS / Windows（`amd64`/`arm64`；FreeBSD 仅局部源码且离线库 KDF 报错） | Linux / macOS / Windows / **FreeBSD**（全四平台 `amd64`/`arm64`、`CGO_ENABLED=0`，双二进制同发） |
 
 ### 一页式核心变化速览
 
 - **v2 显著新增与强化的功能**：
-  1. **统一结构化机器契约**：全 CLI 统一 `--json`（确定性 `encoding/json/v2`）+ 统一 `ErrorEnvelope` 错误码 + 标准化退出码 + 规范英文/人类界面双轨延迟渲染 i18n（499 → 1,704 词条，TUI 大写 `L` 热切）。
+  1. **统一结构化机器契约**：全 CLI 统一 `--json`（确定性 `encoding/json/v2`）+ 统一 `ErrorEnvelope` 错误码 + 标准化退出码 + 规范英文/人类界面双轨延迟渲染 i18n（499 → **1,912** 双语词条，TUI 大写 `L` 热切）。
   2. **安全门控与可观测体系下沉至全引擎**：移除 `guardrail.disabled` 与 `allow/downgrade` 回退；CLI/TUI/Playbook/MCP 统一走 `gate.WithAuthorized` + `ApprovalFSM` + 全 Profile 黑名单 + O(1) 跨进程崩溃审计对账（`xops audit`）+ `strict_agent` 不可逆 `Halted` 熔断 + MCP `OperatorReadFS == nil` 编译期/运行期物理隔离（ADR-019 进一步补齐独立 `MCPSession`、`DisallowForwardAgent=true`、`DisallowNativeMux=true`、`-L`/`-D` 本地 Unix 内核级目录约束、`AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`）。
-  3. **SSH/OpenSSH 与协议纵深（ADR-019 v2.2 全量补齐）**：完整支持 57 项 OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 4 态 `ForwardAgent`）、`Match originalhost`/`user`/`localuser`/`canonical`/`!canonical`/`final`、`xops ssh -G` 配置导出与 `-v`/`-vv`/`-vvv`/`-q` 无损 stderr 诊断；补齐 TUN L3 `tun@openssh.com` 4 字节 OpenBSD AF 帧头编解码（含 ControlMaster 长度前缀单包帧）、`-W` Stdio 转发、`-R` 反向动态 SOCKS5（默认防 SSRF）、`-D` Unix 套接字、`-s` Subsystem、`EscapeChar` 本地转义（`~.`/`~^Z`/`~#`/`~?`/`~~`）、`LocalCommand`、`IdentitiesOnly=yes` 配合 agent 公钥过滤 + `<key>-cert.pub` 自动发现 + 惰性私钥口令（守 `INV-F1`）与 `SSH_ASKPASS` 能力解耦；同时支持跨平台 `xops-stream-mux@xops.dev`、Unix 双向 `SCM_RIGHTS` 原生 OpenSSH `PROTOCOL.mux` v4 互操作、`-f`/`ControlMaster=auto + ControlPersist` 跨进程脱离后台化、`-O conninfo|channels` 与批量 `-O forward/cancel`；纯 Go SFTP v3 客户端 + `SSH_FXP_FSTAT (dev,ino)` 锚定 + `hardlink`/`posix-rename`/`fsync` + `TransferFSM` 10 GiB 双代 WAL + `xops sftp` 15 个非交互单步子命令。
-  4. **MCP 与自动化**：0 SDK 重构 Stdio + Streamable HTTP/SSE + `/transfers/{id}/stream` + `/healthz`，统一 7 工具（`nodes` 21 action、`terminal_exec`+`terminal_session`、`file` 9 action、`tunnel` 8 action 含 Mux、`gui` 含 X11/VNC 会话）；Playbook v2 增加 `validate`、`when_tags`、`exclude_*`、`EnsureFSM` 全动作收敛、`doas` 提权；Vault 升级为 XChaCha20-Poly1305 + Linux 纯 Go DH 加密 SecretService + `SecretBox`/`runtime/secret` + `xops-migrate` 独立无损迁移器（ADR-019 联动后残余不兼容项由 7 类收敛至 6 类）。
+  3. **SSH/OpenSSH 与协议纵深（ADR-019 v2.2 全量补齐）**：完整支持 57 项 OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 4 态 `ForwardAgent`）、`Match originalhost`/`user`/`localuser`/`canonical`/`!canonical`/`final`、`xops ssh -G` 配置导出与 `-v`/`-vv`/`-vvv`/`-q` 无损 stderr 诊断；补齐 TUN L3 `tun@openssh.com` 4 字节 OpenBSD AF 帧头编解码（含 ControlMaster 长度前缀单包帧）、`-W` Stdio 转发、`-R` 反向动态 SOCKS5（默认防 SSRF）、`-D` Unix 套接字、`-s` Subsystem、`EscapeChar` 本地转义（`~.`/`~^Z`/`~#`/`~?`/`~~`）、`LocalCommand`、`IdentitiesOnly=yes` 配合 agent 公钥过滤 + `<key>-cert.pub` 自动发现 + 惰性私钥口令（守 `INV-F1`）与 `SSH_ASKPASS` 能力解耦；同时支持跨平台 `xops-stream-mux@xops.dev`、Unix 双向 `SCM_RIGHTS` 原生 OpenSSH `PROTOCOL.mux` v4 互操作、`-f`/`ControlMaster=auto + ControlPersist` 跨进程脱离后台化、`-O conninfo|channels` 与批量 `-O forward/cancel`；纯 Go SFTP v3 客户端 + `SSH_FXP_FSTAT (dev,ino)` 锚定 + `hardlink`/`posix-rename`/`fsync` + `TransferFSM` 10 GiB 双代 WAL + `xops sftp` 单步子命令。
+  4. **全功能对等与交互体验闭环（ADR-020 `core/v1.4.0` 全量补齐，0 新增三方依赖）**：
+     - **统一提权与批处理**：贯通 `ssh`/`scp`/`sftp`/批量 `exec` 提权（交互式 128-bit `readyToken` 零启发式握手 + 非 PTY 提权 `sftp-server` `stdout` `READY` 定界剥离 MOTD 噪音 + 批量 `exec --prompt-password` 单协程顺序循环）；补齐 `scp` 批量多目标上传与双远端纯内存零落盘流式直转、`exec --shell <file|->` + 非 TTY 管道 stdin 自动脚本模式与纯 Go `progressui` `stderr` 进度条；
+     - **Offline Vault 运维与 `--kdf-helper` 隔离**：补齐 `creds {inspect,rewrap,reencrypt,clone,restore,prune}`（兼容 `generation == 0`、`passphrase <-> key_file` CAS 同步 `config.yaml`）与 `cmd/xops` 最前置 `--kdf-helper` 四平台自重入子进程隔离；
+     - **`sftpshell` 与 `tui` 交互工作台**：纯 Go 零依赖 `sftpshell` 行编辑器（UTF-8/CJK 列宽、Bracketed Paste、`Ctrl+R`、Tab 补全、500 行 `~/.xops_sftp_history`、`sftp:<cwd>> `、`glob`/`cp`/`ll`/覆写确认/进度条及全受门控的 `lmkdir`/`lrm -r`/`lcp`/`lmv`/`!`/`lexec`/`shell`/`exec`）；纯 `bubbletea/v2` + `lipgloss/v2` 全功能 `tui`（明暗自适应、监控彩色进度条/`p`/`Space`/`s`/`o`、纯 `[]byte` `Ctrl+U`/`Ctrl+L` Vault 加解锁、3 实体单次 CAS CRUD `n`/`e`/`d`/`Ctrl+T` + 多选批量标签 `Space`/`a`/`v`/`g`、手动日志路径 + `c` Docker 容器选择器 + `/`/`f`/`h`/`n`/`N`、大写 `L` 双语热切）；
+     - **资产探测、`doctor --fix` 与 MCP 4 项增强**：新增 `hosts probe`、`hosts add-node --verify`、`ssh/scp/sftp --remember [--alias]`、`creds {enroll-totp,enroll-challenge}`、`doctor --fix [--dry-run] [--yes]`（4 类确定性安全白名单，默认严格只读）；MCP 7 工具增强 `terminal_exec` 输出折叠与单租约 `remote_cache`/`local_artifact`、`file` 行号切片/单租约 `StatTree`/`fuzzy_indent` + `.json` `lint_warning`、`transfer` 扩展至 10 动作（新增沙箱 `upload`/`download` + `recursive`）与 `tunnel` 扩展至 9 动作（新增 `list`、256 条 `request_id` 幂等与 `ttl_seconds` 自动回收）。
+  5. **MCP 与自动化**：0 SDK 重构 Stdio + Streamable HTTP/SSE + `/transfers/{id}/stream` + `/healthz`，统一 7 工具；Playbook v2 增加 `validate`、`when_tags`、`exclude_*`、`EnsureFSM` 全动作收敛、`doas` 提权；Vault 升级为 XChaCha20-Poly1305 + Linux 纯 Go DH 加密 SecretService + `SecretBox`/`runtime/secret` + `xops-migrate` 独立无损迁移器（残余不兼容项收敛至 6 类）。
 
-- **相较旧版基线在 v2 中移除、收缩或有意收紧的能力（ADR-019 v2.2 已清零全部 15 项 SSH/OpenSSH 缺口）**：
-  1. **SSH / OpenSSH 刻意保留的差异与边界**：`ProxyCommand` 与 `LocalCommand` 改为零 Shell 先分词后单遍展开（防注入，含管道/重定向需显式包 `sh -c '...'`）；TUN L2 `ethernet` 模式暂显式返回 `ErrUnsupported`（L3 `point-to-point` 完整互通）；`OriginManaged` 与 MCP `OriginAdHoc` 保持 Tier-4 安全裁剪（CLI `OriginAdHoc` 开放完整 Tier-4）；`SSH_ASKPASS` 仅作用于 SSH 认证与主机密钥确认（Vault 解锁与 `PromptApproval` 物理拒绝）；`xops ssh` 移除旧版非标准扩展旗标（`--host`/`--password-stdin`/`--otp`/`--remember`/`--sudo` 等）。
-  2. **交互式体验大幅收缩**：
-     - **`sftpshell`**：移除 Bubble Tea 行编辑器（无历史持久化 `~/.xops_sftp_history`、无 `Ctrl+R`、无 Tab 补全、无字素编辑）、无 glob 展开、移除 `cp`/`lmkdir`/`lrm`/`lcp`/`lmv`/`ll`/`shell`/`lshell`/`exec`/`lexec`/`!`、无进度条与非 TTY batch 遇错即停。
-     - **`tui`**：改为纯只读观测+SSH 接管工作台，移除节点增删改表单（`n`/`e`/`d`）、多选与批量标签（`Space`/`a`/`v`/`g`）、Vault 加解锁（`Ctrl+L`/`Ctrl+U`）、远端日志扫描/手动路径/Docker 日志选择与高亮（固定默认 `/var/log/syslog`）、监控彩色进度条/暂停/升降序与明暗背景自适应。
-     - **首连自动保存与探测**：移除 `ssh/scp/sftp --remember`、独立 `xops host probe [--all] [--save]` 与 `xops config doctor --fix`；`PendingEnrollFSM` 与 `ProbeShell` 已在引擎层就绪，但 CLI 尚未绑定独立入口。
-  3. **批处理与离线库维护收缩**：
-     - **`scp`**：移除批量多目标上传（`--host`/`-I`/`--tag`/`--exclude`）、远端到远端中继、`--sudo` SFTP、进度条与覆写确认。
-     - **`exec`**：移除 `--shell <script>`、stdin 脚本文本模式、`-I/--ifile` 与批量 `--sudo`（多机提权需走 Playbook）。
-     - **Playbook**：不再对非 `template` 步骤（`shell`/`script`/`copy`/`ensure`）执行 `{{ .Var }}` 模板插值；移除 `--dry-run` 与 `~/.xops/playbooks/` 隐式路径搜索。
-     - **Offline Vault**：移除 `credential store {rewrap, reencrypt, probe, inspect, resume, restore, clone, prune}`（当前无在线改密/切解锁模式与 DEK 轮换）及内置 `pass` 直连后端；主 CLI 默认在进程内执行 Argon2id（未接线 `kdfhelper` 子进程/cgroup 隔离）。
-     - **MCP 细粒度特性**：移除 `terminal` 自动输出折叠及远端 `.cache/xops-mcp` 日志落盘、`file patch` 模糊缩进对齐/`read` 行号范围/`stat` 2 级过滤树/`.json` lint、Stdio 直接本地目录递归传输、`tunnel` `list`/`requestID`/`ttlSeconds` 以及 `transfer.py` 客户端脚本。
+- **相较旧版基线在 v2 中永久排除的非目标项与刻意收紧的安全边界（ADR-019 与 ADR-020 已清零全部计划内功能缺口）**：
+  1. **SSH / OpenSSH 刻意保留的安全差异**：`ProxyCommand` 与 `LocalCommand` 改为零 Shell 先分词后单遍展开（防注入，含管道/重定向需显式包 `sh -c '...'`）；TUN L2 `ethernet` 模式显式返回 `ErrUnsupported`（L3 `point-to-point` 完整互通）；`OriginManaged` 与 MCP `OriginAdHoc` 保持 Tier-4 安全裁剪（CLI `OriginAdHoc` 开放完整 Tier-4）；`SSH_ASKPASS` 仅作用于 SSH 认证与主机密钥确认（Vault 解锁与 `PromptApproval` 物理拒绝）；`xops ssh` 不恢复明文口令/OTP 参数（`--password-stdin`/`--otp`）。
+  2. **永久明确排除项（Non-Goals，经 ADR-020 §0.3 锁定）**：
+     - **`-I` / `--ifile` 裸主机列表文件**：由强类型选择器（`--all`/`--nodes`/`--tags`/`--exclude-*`）与 `xops config import` 替代；
+     - **远端 `/var/log/*.log` 自动扫描**：TUI 改为显式手动日志路径 + 受控 `CapInspect` Docker 容器选择器；
+     - **内置 `pass` 直连后端**：主程序统一走 `external_helper` 协议（`xops-migrate` 仅在迁移期只读导入旧 `pass`）；
+     - **`guardrail.disabled` 与降级回退**：全链路始终启用 `gate.WithAuthorized` + 全 Profile `blocked_patterns`；
+     - **MCP `OperatorReadFS` 开放**：MCP 组合根永久强制 `OperatorReadFS == nil`、`Interaction == nil`、`DisallowForwardAgent == true`、`DisallowNativeMux == true`、`disallowLocalFsOp == true`，传输与产物严格锁定 `--transfer-root`/`--artifact-root`；
+     - **Playbook 非 `template` 步骤 `{{ .Var }}` 模板插值**：`Vars`/`ExtraVars` 永久仅在 `StepTemplate` 源内容渲染时生效（保障静态 AST 摘要与黑名单确定性），移除 `--dry-run`（由 `playbook validate` 替代）与 `~/.xops/playbooks/` 隐式路径搜索。
 
 ---
 
@@ -48,20 +50,20 @@
 
 | 状态 | 旧版命令 (`feat/openssh-compatibility`) | 最新 v2 命令 (`refactor/v2-architecture`) | 核心差异与源码定位 |
 | :--- | :--- | :--- | :--- |
-| **保留/增强** | `ssh` (`cmd/ssh.go:NewCmdSsh`) | `ssh` ([`cmdssh/ssh_run.go`](../../internal/entry/cli/cmdssh/ssh_run.go):`RunSSH`) | ADR-019 全量补齐 OpenSSH 标志（新增 `-W/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-vv/-vvv/-q`，`-O` 含 `conninfo\|channels` 与批量 `forward/cancel`，`-f` 跨进程后台脱离）；移除旧版非标准 `--host/--password-stdin/--otp/--remember/--alias/--sudo` |
-| **保留/重构** | `exec` (`cmd/exec.go:NewCmdExec`) | `exec` ([`cmdssh/exec.go`](../../internal/entry/cli/cmdssh/exec.go):`RunExec`) | 新增 `--all/--nodes/--tags/--exclude-nodes/--exclude-tags/--concurrency/--fail-fast/--timeout/--workdir/--env/--doas/--privilege*` 与 `-S`（ControlPath）；移除 `--ifile/--cmd/--shell/--task/-x/--remember` 及批量 `--sudo` |
-| **保留/重构** | `scp` (`cmd/scp.go:NewCmdScp`) | `scp` ([`cmdtransfer/scp.go`](../../internal/entry/cli/cmdtransfer/scp.go):`RunSCP`) | 仅保留双位置参数单目标上传/下载；新增 `-p/--resume/--no-clobber/--expand-into-dir/--symlink-policy/--local-root/--perm/--chunk-size/--concurrency/--max-files/--max-bytes/--expected-digest` |
-| **保留/扩展** | `sftp`（交互 Shell / 非 TTY batch） | `sftp`（交互 Shell + **15 个单步子命令**，[`cmdtransfer/sftp.go`](../../internal/entry/cli/cmdtransfer/sftp.go)） | 新增 `ls`, `stat`, `cat`, `read`, `write`, `patch`, `mkdir`, `mv`, `rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`（全支持 `--json`） |
-| **保留/重构** | `tui` (`cmd/tui.go:NewCmdTui`) | `tui` ([`cmdops/subentry.go`](../../internal/entry/cli/cmdops/subentry.go):`RunTUI`) | 新增 `--node`/`--refresh`/`--no-alt-screen`，拒绝 `--json`；转为只读观测+SSH 接管工作台 |
+| **保留/增强** | `ssh` (`cmd/ssh.go:NewCmdSsh`) | `ssh` ([`cmdssh/ssh_run.go`](../../internal/entry/cli/cmdssh/ssh_run.go):`RunSSH`) | ADR-019 全量补齐 OpenSSH 标志（新增 `-W/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-vv/-vvv/-q`，`-O` 含 `conninfo\|channels` 与批量 `forward/cancel`，`-f` 跨进程后台脱离）；ADR-020 补齐交互/单命令 `--sudo/--su/--doas/--privilege*`/`--password-ref`/`--prompt-password` 与 `--remember [--alias]`；永不恢复明文口令/OTP 参数 |
+| **保留/增强** | `exec` (`cmd/exec.go:NewCmdExec`) | `exec` ([`cmdssh/exec.go`](../../internal/entry/cli/cmdssh/exec.go):`RunExec`) | 新增 `--all/--nodes/--tags/--exclude-nodes/--exclude-tags/--concurrency/--fail-fast/--timeout/--workdir/--env/--doas/--privilege*` 与 `-S`（ControlPath）；ADR-020 开放批量提权（`--prompt-password` 单协程顺序循环）、前置 `--shell <file\|->` 与非 TTY 管道 stdin 自动脚本模式；永久移除 `-I/--ifile` |
+| **保留/增强** | `scp` (`cmd/scp.go:NewCmdScp`) | `scp` ([`cmdtransfer/scp.go`](../../internal/entry/cli/cmdtransfer/scp.go):`RunSCP`) | ADR-020 恢复批量多目标上传（`--all/--nodes/--tags/--exclude-*`/`--concurrency`/`--fail-fast`）、双远端零本地落盘流式直转（`--src-privilege`/`--dst-privilege`）、`--sudo/--doas/--privilege*`/`--sftp-server`、纯 Go `progressui` `stderr` 进度条（`--no-progress`）与 `--remember [--alias]`；新增 `-p/--resume/--no-clobber/--expand-into-dir/--symlink-policy/--local-root/--perm/--chunk-size/--max-files/--max-bytes/--expected-digest`；永久禁 `-I/--ifile` |
+| **保留/扩展** | `sftp`（交互 Shell / 非 TTY batch） | `sftp`（交互 Shell + **单步子命令**，[`cmdtransfer/sftp.go`](../../internal/entry/cli/cmdtransfer/sftp.go)） | 新增 `ls`, `stat`, `cat`/`read`, `get`, `put`, `write`, `patch`, `mkdir`, `mv`/`rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`（全支持 `--json`）；ADR-020 补齐 `--sudo/--doas/--privilege*`/`--sftp-server`/`--no-progress`/`--no-history`/`--remember [--alias]` 及纯 Go `sftpshell` 行编辑器与全量受门控命令 |
+| **保留/增强** | `tui` (`cmd/tui.go:NewCmdTui`) | `tui` ([`cmdops/subentry.go`](../../internal/entry/cli/cmdops/subentry.go):`RunTUI`) | 新增 `--node`/`--refresh`/`--no-alt-screen`，拒绝 `--json`；ADR-020 升级为纯 `bubbletea/v2` + `lipgloss/v2` 全功能管理与观测工作台（3 实体 CRUD、多选标签、纯 `[]byte` Vault 加解锁、Docker 容器日志、明暗自适应、大写 `L` 双语热切） |
 | **保留/重构** | `mcp {serve, recover}` | `mcp [serve]` ([`cmdops/mcp_parse.go`](../../internal/entry/cli/cmdops/mcp_parse.go)) | `serve` 可省略；**移除 `mcp recover`**（恢复迁入启动自检、`sftp recover` 与 MCP `transfer(action="recover")`） |
 | **保留** | `version` (`-v`/`--version`), `help` | `version` (`-V`/`--version`), `help` (`-h`/`--help`) | 短旗标 `-v` 改为 `-V`；纯内存零触盘、支持 `--json` 与 `--lang` |
 | **重命名/重构** | `play <file>` (`cmd/play.go`) | `playbook`（别名 `play`）-> `validate`, `run` ([`cmdops/playbook.go`](../../internal/entry/cli/cmdops/playbook.go)) | 拆分离线 AST 校验 `validate` 与门控执行 `run` |
-| **重命名/重构** | `host` (`h`/`hosts`/`inventory`/`inv`) | `hosts`（别名 `host`/`inventory`）([`cmdasset/hosts_query.go`](../../internal/entry/cli/cmdasset/hosts_query.go)) | 吸收 `identity` CRUD，新增 `resolve`（含 `--resolve-dns` 两轮规范化）/`validate-dag`/`check-secret-refs` 与三元 CAS CRUD；移除 `probe`/`import`/`tags`/`tag`/`credential` |
-| **重命名/重构** | `credential` (`cred`/`cr`) | `creds`（别名 `cred`/`vault`）([`cmdasset/vault.go`](../../internal/entry/cli/cmdasset/vault.go)) | 新增 `status/init/unlock/lock/refs/enroll-key/enroll-password/set-node-privilege/rotate`；移除 `store {probe,inspect,rewrap,reencrypt,resume,restore,clone,prune}` 与 `migrate`/`finalize-migration` |
-| **重构** | `config` (`cfg`) -> `doctor [--fix]` | `config` -> `formats`, `import` ([`cmdasset/config_import.go`](../../internal/entry/cli/cmdasset/config_import.go)) | 专职外部格式导入（`openssh`/`csv`），原配置体检并入顶层 `doctor` |
+| **重命名/增强** | `host` (`h`/`hosts`/`inventory`/`inv`) | `hosts`（别名 `host`/`inventory`）([`cmdasset/hosts_query.go`](../../internal/entry/cli/cmdasset/hosts_query.go)) | 吸收 `identity` CRUD，新增 `resolve`（含 `--resolve-dns` 两轮规范化）/`validate-dag`/`check-secret-refs` 与三元 CAS CRUD；ADR-020 补齐 `probe [--all\|--nodes\|--tags] [--privilege] [--save]` 与 `add-node\|create-node --verify` |
+| **重命名/增强** | `credential` (`cred`/`cr`) | `creds`（别名 `cred`/`vault`）([`cmdasset/vault.go`](../../internal/entry/cli/cmdasset/vault.go)) | 新增 `status/init/unlock/lock/refs/enroll-key/enroll-password/set-node-privilege/rotate`；ADR-020 补齐 Offline Vault 6 项运维 `inspect/rewrap/reencrypt/clone/restore/prune` 与 `enroll-totp/enroll-challenge`（`migrate` 迁至独立 `xops-migrate`） |
+| **重构** | `config` (`cfg`) -> `doctor [--fix]` | `config` -> `formats`, `import` ([`cmdasset/config_import.go`](../../internal/entry/cli/cmdasset/config_import.go)) | 专职外部格式导入（`openssh`/`csv`），配置体检与安全修复并入顶层 `doctor` |
 | **新增** | *无*（仅 `ssh -L/-R/-D/-w`） | `tunnel`（别名 `forward`）-> `[start], local, remote, dynamic, tun` ([`cmdssh/tunnel.go`](../../internal/entry/cli/cmdssh/tunnel.go)) | 独立端口与 TUN 隧道命令族（支持 `-R` 反向动态 SOCKS5 与 `-D` 本地 Unix 套接字） |
 | **新增** | *无*（仅 `ssh -M/-S/-O`） | `mux` -> `start, check/status, info/conninfo, channels, forward, cancel, exit, stop, proxy, daemon` ([`cmdssh/mux.go`](../../internal/entry/cli/cmdssh/mux.go)) | 独立 ControlMaster 多路复用管理命令族（支持 `info`/`channels` 查询与跨进程脱离守护） |
-| **新增** | *无*（分散于 `config/credential doctor`） | `doctor` ([`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go)) | 统一只读零泄露健康诊断（`--scope all\|inventory\|vault`, `--check-vault`, `--check-keys`） |
+| **新增** | *无*（分散于 `config/credential doctor`） | `doctor` ([`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go), [`doctor_fix.go`](../../internal/entry/cli/cmdops/doctor_fix.go)) | 默认严格只读零泄露健康诊断（`--scope all\|inventory\|vault`, `--check-vault`, `--check-keys`）；ADR-020 新增 `--fix [--dry-run] [--yes] [--store] [--class]` 4 类确定性安全修复白名单 |
 | **新增** | *无* | `audit` -> `reconcile, list, tail, inspect` ([`cmdops/audit.go`](../../internal/entry/cli/cmdops/audit.go)) | O(1) 崩溃审计对账与 `audit.jsonl` 检索 |
 | **新增（独立）** | *无*（内嵌于 `credential migrate`） | `xops-migrate` -> `plan, apply, playbook, version, help` ([`cmd/xops-migrate/main.go`](../../cmd/xops-migrate/main.go)) | 独立编译期隔离的跨版本配置/凭据/Playbook 迁移二进制 |
 | **移除** | `init`, `identity` (`id`/`auth`) | *移除*（合并至 `config import` / `hosts` / `vault`） | v2 写操作自动按需 `EnsureRoot` 建配置；身份 CRUD 并入 `hosts` |
@@ -90,12 +92,12 @@
 | **DAG 环检** | 逐链遍历（`pkg/config/proxy_jump_cycle.go`，最大深 64） | 跨命名空间（`managed:` / `openssh:`）**Tarjan SCC 算法**（[`dag.go`](../../core/domain/inventory/dag.go)、[`tarjan.go`](../../core/domain/inventory/internal/invgraph/tarjan.go)），O(V+E) 检出全量环路、拓扑排序与精确去重上游祖先跳数，暴露 `xops hosts validate-dag` |
 | **外部导入 / 导出** | `xops init` 读盘导 `~/.ssh/config`；`xops host import` **接受明文 CSV 密码列**且默认联网验证，支持 `-T` 导出空白 CSV 模板 | 统一 `ports.FormatImporter` -> `ImportBundle` -> `PlanImport`（`xops config formats` / `xops config import --format openssh\|csv --plan\|--dry-run`）；`OpenSSHImporter` 纯内存零触盘；`CSVImporter` **Fail-Closed 封禁 11 种明文机密列**（[`importer_csv.go`](../../internal/host/store/importer_csv.go)）；移除 CSV 模板导出，改用 `hosts list --kind all --json` |
 
-### 3.2 Doctor 诊断与主动探测
+### 3.2 Doctor 诊断、安全修复与主动探测
 
 - **旧版**：`xops config doctor --fix` 支持原地自动修复并写盘；`xops credential doctor` 单独排查凭据；`xops host probe [id|--all] [--save]` 主动 SSH 探测远端 Shell/解释器并持久化；`host add`/`import`/`ssh --remember` 内嵌首连验证与自动入库。
-- **v2**：
-  - 顶层 `xops doctor`（[`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go)）统一整合资产图（含 `legacy_config_detected` 共存探测、`openssh_alias_shadowed`、Tarjan DAG、`--check-keys` INV-F1 指纹核验）与多库 Vault（权威 `KnownStores` 白名单 + 解锁态零明文 `WithSecret` 探活），**严格只读零副作用、移除 `--fix`**；新增 `hosts resolve`、`hosts validate-dag`、`hosts check-secret-refs` 与 `audit` 命令族。
-  - **引擎已就绪但 CLI 尚未暴露的探测入口**：引擎层已实现 `Engine.ProbeShell` / `Engine.ProbePrivilegeMethod`（[`session_transfer.go`](../../core/engine/session_transfer.go)）和 Mealy FSM 作用域首连验证租约 `Engine.WithPendingEnrollment`（[`pending_enroll.go`](../../core/engine/pending_enroll.go)），但 CLI 层当前无独立 `hosts probe` 命令，`hosts add-node` 仅做纯本地 CAS 写盘，未接首连验证交互。
+- **v2（含 ADR-020 补齐）**：
+  - 顶层 `xops doctor`（[`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go)、[`doctor_fix.go`](../../internal/entry/cli/cmdops/doctor_fix.go)）统一整合资产图（含 `legacy_config_detected` 共存探测、`openssh_alias_shadowed`、Tarjan DAG、`--check-keys` INV-F1 指纹核验）与多库 Vault（权威 `KnownStores` 白名单 + 解锁态零明文 `WithSecret` 探活），**不带 `--fix` 时恒严格只读零副作用**；ADR-020 新增 `--fix [--dry-run] [--yes] [--store <name>] [--class <cls,...>]` 严格受限 4 类确定性安全白名单修复（`permissions` 经 `ports.PermissionTightener` 收紧权限、`audit_reconcile` 残留崩溃锁对账、`vault_prune` 离线库冗余清理、`key_fingerprint` INV-F1 指纹补算），强制需 `--dry-run` 或 `--yes` 确认并过 `CapMutate` 门控与审计。
+  - **主动探测与首连验证入库已全量接线 CLI**：[`cmdasset/hosts_probe.go`](../../internal/entry/cli/cmdasset/hosts_probe.go) 提供 `xops hosts probe [<target> | --all | --nodes | --tags] [--exclude-*] [--privilege] [--save] [--concurrency N]`（默认只读，仅 `--save` 时对托管节点 CAS 写回）；[`cmdasset/hosts_node_verify.go`](../../internal/entry/cli/cmdasset/hosts_node_verify.go) 为 `xops hosts add-node|create-node` 接入三实体单次 CAS 写入与 `--verify`（`Engine.WithPendingEnrollment` 首连探测并原子落盘）；[`clikit/remember.go`](../../internal/entry/cli/clikit/remember.go) 为 `ssh`/`scp`/`sftp` 接入显式 CLI 专属 `--remember [--alias <name>]`（零明文密码、拒覆写同名节点、MCP 物理禁入）。
 
 ### 3.3 迁移机制：内嵌兼容 vs 独立 `xops-migrate`
 
@@ -114,7 +116,7 @@
 | :--- | :--- | :--- |
 | **共同保留与全量对齐** | `-p`, `-l`, `-i`, `-J`, `-F`, `-o`, `-L`, `-R`, `-D`, `-W`, `-w`, `-N`, `-f`, `-t`/`-tt`, `-T`, `-M`/`-MM`, `-S`, `-O`, `-A`/`-a`, `-g`, `-n`, `-c`, `-4`, `-6`, `-e`, `-s`, `-v`/`-vvv`/`-q` | **全部补齐并运行期闭环**（`-F` 长名 `--ssh-config`；`-w` 增 `--tun-mode`；`-O` 支持 `check`/`exit`/`stop`/`forward`/`cancel`/`proxy`/`conninfo`/`channels` 且 `forward`/`cancel` 支持单次批量；`-f` 恢复四平台跨进程后台脱离含 `ssh -f host cmd` 与配置级转发；`-v/-vv/-vvv/-q` 走有界可取消 `DiagnosticSink` 仅输出 `stderr`，零污染 `--json` `stdout`） |
 | **v2 新增标准 OpenSSH 标志** | *不支持 `-G`* | **新增 `-G`**（57 项配置求解导出，与 `/usr/bin/ssh -G` 白名单归一化差分对齐） |
-| **旧版非标准扩展标志移除** | `--host`, `--password-stdin`, `--passphrase-stdin`, `--otp`, `--otp-stdin`, `--remember`, `--sudo`, `--alias`, `--tag`, `--interpreter`, `--launch-dialect`, `--login-shell`, `--no-login` | 全部从 `xops ssh` 移除；新增 `--json`、`--policy`、`--lang`、`--tun-mode` |
+| **CLI 扩展标志（ADR-020 补齐与安全裁剪）** | `--host`, `--password-stdin`, `--passphrase-stdin`, `--otp`, `--otp-stdin`, `--remember`, `--sudo`, `--alias`, `--tag`, `--interpreter`, `--launch-dialect`, `--login-shell`, `--no-login` | ADR-020 补齐统一提权族（`--sudo`/`--su`/`--doas`/`--privilege*`/`--password-ref`/`--prompt-password`，零启发式 128-bit `readyToken` 交互握手）与 `--remember [--alias <name>]`；新增 `--json`/`--policy`/`--lang`/`--tun-mode`；永久移除明文凭据参数（`--password-stdin`/`--passphrase-stdin`/`--otp*`）与 `--host` |
 | **两者均不支持** | `-X`, `-Y`, `-B`, `-b`, `-m`（仅 `-o MACs`）, `-C` | 相同 |
 
 ### 4.2 OpenSSH `ssh_config` 指令集、Match 与四层策略求解
@@ -172,11 +174,10 @@
 ### 5.1 `xops exec` 对比
 
 - **目标选择与并发**：旧版 `--host`/`-I --ifile`/`--tag` 互斥三选一 + `--exclude` + `--task`；v2 移除 `-I/--ifile`，改用可组合强类型选择器 `--all`/`--nodes`/`--tags`/`--target(s)` + 分离式 `--exclude-nodes`/`--exclude-tags` + `--concurrency` + **新增 `--fail-fast`**。
-- **输入来源（关键差异）**：旧版支持位置命令、`-c/--cmd`、**`--shell <本地脚本文件>`** 与 **管道 stdin 脚本文本模式（含 shebang）**；v2 仅支持位置命令（单机透传 stdin 给远端命令标准输入，批量不透传），**CLI 尚未暴露 `--shell` 文件脚本与 stdin 脚本入口**（尽管底层 `execution.PlanKindScript` 已存在）。
-- **执行环境与提权**：
+- **输入来源（ADR-020 补齐五态消歧矩阵）**：旧版支持位置命令、`-c/--cmd`、`--shell <本地脚本文件>` 与管道 stdin 脚本文本模式；v2（[`cmdssh/exec_script.go`](../../internal/entry/cli/cmdssh/exec_script.go)）完整补齐前置 **`--shell <file|->`**（经 `OperatorReadFS` 有界读取 `<= 1 MiB` 按 `PlanKindScript` 执行，自动识别首行 `#!` shebang）与**无位置命令且非 TTY 管道 stdin 自动脚本模式**，同时 100% 保留有位置命令时的 stdin 透传契约（永久移除 `-I/--ifile`）。
+- **执行环境与提权（ADR-020 开放批量提权）**：
   - 两者均支持 10 种解释器与多方言引用；v2 CLI 参数重命名为 `--dialect`/`--interpreter`/`--login <disabled|login|inherit>`，**新增 `--workdir <remote_path>`（带 Round-2 软链防 TOCTOU）与 `--env K=V`**，并用标准 `-t`/`-tt`/`-T` 替代 `-x/--interactive`。
-  - **新增原生 `doas` 提权**（`--sudo`/`--su`/`--doas`/`--privilege`/`--privilege-user`/`--privilege-non-interactive`/`--privilege-prompt-pattern`/`--password-ref`/`--prompt-password`），`su -c` 采用 256B hex 分片 + `LC_ALL=C awk` 不动点引导器免疫 fish/csh 注入（[`priv/command.go:196-210`](../../core/internal/sshnet/priv/command.go#L196-L210)）。
-  - **批量禁提权**：旧版允许批量 `exec --sudo`；v2 显式拒绝批量提权（[`exec_parse.go:363-365`](../../internal/entry/cli/cmdssh/exec_parse.go#L363-L365)），多机提权需改用 `xops playbook`。
+  - **统一提权与批量提权**：支持 `--sudo`/`--su`/`--doas`/`--privilege`/`--privilege-user`/`--privilege-non-interactive`/`--privilege-prompt-pattern`/`--password-ref`/`--prompt-password`（`su -c` 采用 256B hex 分片 + `LC_ALL=C awk` 不动点引导器免疫 fish/csh 注入，[`priv/command.go:196-210`](../../core/internal/sshnet/priv/command.go#L196-L210)）；ADR-020 全面开放批量 `exec` 提权——使用 `--password-ref`/节点继承/免密时支持完整 `--concurrency N` 并发，使用 `--prompt-password` 时在同步回调内**单协程顺序执行（`0 n.Go`）**严守 `SecretBox` 单协程不变量并零 TTY 抢占。
 - **超时与输出**：v2 **新增 `--timeout`、`--max-output-bytes`、`--json`**（含三态 `ExecutionOutcome` 与 `do_not_retry`）；`--out-dir` 原子分离写入 `node-<id>.stdout.log` / `node-<id>.stderr.log` 且允许与 `--stream` 共用（旧版互斥且合并单文件）。
 
 ### 5.2 Playbook 自动化编排对比
@@ -196,31 +197,30 @@
 
 ### 6.1 `scp` 与底层 SFTP 引擎
 
-- **传输模式与 Flags**：
-  - 旧版支持 **4 种方向**（上传、下载、**远端到远端单文件中继** `RelayFileFrom`、**批量多目标上传** `--host`/`-I`/`--tag`/`--exclude`/`--task`）、`--src`/`--dest`、`--sudo` SFTP、`-f` 强制/交互确认覆盖、`-v`/`-q` 诊断日志与 `progressbar/v3` 实时进度条。
-  - v2 仅支持 **单目标上传/下载**（精确双位置参数），移除中继、批量上传、`--sudo`、交互确认、`-v`/`-q` 与终端进度条；**新增**显式 `-p/--preserve`、`--resume`（默认关）、`--expand-into-dir`、`--symlink-policy`（默认 `reject`）、`--local-root`、`--perm`、`--chunk-size`、`--concurrency`、`--max-files`、`--max-bytes`、`--expected-digest` 与 `--json` 结构化报告。
+- **传输模式与 Flags（ADR-020 全量补齐）**：
+  - 旧版支持 4 种方向（上传、下载、远端到远端中继、批量多目标上传）、`--sudo` SFTP、覆写确认与 `progressbar/v3` 进度条。
+  - v2 完整恢复 4 种传输方向：**单目标上传/下载**、**批量多目标上传**（`--all`/`--nodes`/`--tags`/`--target`/`--exclude-nodes`/`--exclude-tags`/`--concurrency`/`--fail-fast`，永久禁 `-I/--ifile`）及**双远端零本地落盘纯内存流式直转**（复用 `pool.WithMultiLease` 内置排序去重，含同 `(dev,ino)` 自拷贝与子树重叠防护，支持 `--src-privilege`/`--dst-privilege`）；支持非 PTY 提权 `sftp-server`（`--sudo`/`--doas`/`--privilege*`/`--sftp-server`）、纯 Go `progressui` `stderr` 进度条（`--no-progress` / `-q` / `--json` 自动静默）与 `--remember [--alias]`；并新增 `-p/--preserve`、`--resume`、`--no-clobber`、`--expand-into-dir`、`--symlink-policy`（默认 `reject`）、`--local-root`、`--perm`、`--chunk-size`、`--max-files`、`--max-bytes`、`--expected-digest` 与 `--json` 结构化报告。
 - **底层协议与安全质变**：
   - 旧版依赖 `pkg/sftp` v1+v2（含 `StatVFS` 空间检测）；使用固定 `.xops-tmp` 前缀校验续传、支持 `size+mtime` 跳过、无 `FSTAT (dev,ino)` 锚定与 `hardlink`/`fsync` 扩展。
   - v2 **纯 Go 自研 SFTP v3 客户端**（[`core/internal/sshnet/sftp/ops_write.go`](../../core/internal/sshnet/sftp/ops_write.go)）：严禁 `SSH_FXF_TRUNC`，支持 `limits@openssh.com`、`posix-rename@openssh.com`、`hardlink@openssh.com`（内核原子 NoClobber）、`fsync@openssh.com` 与 `SSH_FXP_FSTAT (dev,ino)` 锚定校验；上传续传逐片回读比对、下载用有界滑动窗口按序落盘 + 全量 SHA-256 与远端未漂移验证；全链路引入 `pathalg.SymlinkPolicy` 全图检验 + Unicode 全折叠碰撞检测 + `ScopedRootFS`/`OperatorReadFS` 物理隔离；新增 **10 GiB `fsm.TransferFSM` + 双代自校验 WAL 崩溃恢复**（[`core/domain/fsm/transfer.go`](../../core/domain/fsm/transfer.go)）。
 
 ### 6.2 `xops sftp` 单步子命令与交互式 `sftpshell`
 
-- **`xops sftp` 命令行模式**：旧版仅启动 `sftpshell`（非 TTY stdin 自动切 batch 遇错即停）；v2 保留交互模式并**新增 15 个支持 `--json` 的非交互原子单步子命令**：`ls`, `stat`, `cat`/`read`, `write`, `patch`（锚定 FSTAT 防 Lost Update）, `mkdir`, `mv`/`rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`（单笔/全量 WAL 崩溃恢复）。
-- **交互式 `sftpshell` 命令对比**：
-  - **新增**：`rmdir`（与仅删文件/软链的 `rm` 严格分离）、`rename` 别名、`cat`、`write`、`chmod`、`chtimes`、`stat`/`lstat`（输出 `(dev,ino)`）、`realpath`、`readlink`、`ls -a`、`mkdir -m`、`help <topic>`、无参 `cd` 回远端 home、零 `os.Chdir` 副作用的代数 `lcd`（支持沙箱）。
-  - **移除**：`cp`（远端复制）、`lmkdir`/`lrm`/`lcp`/`lmv`（本地写操作）、`ll`/`lll` 别名与 `ls -1`/多列排版、`shell`/`lshell`/`exec`/`lexec`/`!`（Shell/命令逃逸）、所有远端与本地 glob 通配符展开、交互覆写确认与进度条。
-- **行编辑器收缩（高关注点）**：旧版 `cmd/sftpshell/editor_*.go` 基于 Bubble Tea v2 + `bubbles/v2` + `ultraviolet` + `uniseg` 实现了完整内联编辑器（`~/.xops_sftp_history` 500 行持久化、`Ctrl+R` 增量反向搜索、命令/远端/本地路径异步 Tab 补全、字素簇编辑、Bracketed Paste、窗口自适应与动态 `sftp:<cwd>> ` 提示符）；v2 [`internal/entry/sftpshell/shell.go`](../../internal/entry/sftpshell/shell.go) 简化为 `bufio.NewReaderSize` 逐行读取 + 固定 `sftp> ` 提示符（仅保留单命令中断恢复、引号转义与 `#` 注释）。
+- **`xops sftp` 命令行模式**：旧版仅启动 `sftpshell`（非 TTY stdin 自动切 batch 遇错即停）；v2 保留交互模式并**新增非交互原子单步子命令**（全支持 `--json` 及 ADR-020 `--sudo`/`--doas`/`--privilege*`/`--sftp-server`/`--no-progress`/`--remember`）：`ls`, `stat`, `cat`/`read`, `get`, `put`, `write`, `patch`（锚定 FSTAT 防 Lost Update）, `mkdir`, `mv`/`rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`（单笔/全量 WAL 崩溃恢复）。
+- **交互式 `sftpshell` 命令与行编辑器（ADR-020 纯 Go 零依赖补齐）**：
+  - **纯 Go 行编辑器（0 新增三方依赖）**：[`internal/entry/sftpshell/internal/{lineedit,complete,history}`](../../internal/entry/sftpshell/internal/lineedit/editor.go) 在单行 `RawTerminal.WithRaw` 退场后派发命令，完整实现 UTF-8/CJK 列宽编辑、Bracketed Paste（防换行注入）、`Ctrl+R` 增量反向搜索、命令/远端/本地 Tab 补全、500 行 `~/.xops_sftp_history`（`0600`，`--no-history` 可关）、动态 `sftp:<cwd>> ` 提示符与非 TTY batch 遇错即停；
+  - **完整命令集（100% 经 `core/engine` 门控）**：保留全部 `rmdir`/`rename`/`cat`/`write`/`chmod`/`chtimes`/`stat`/`lstat`/`realpath`/`readlink`/零 `os.Chdir` 代数 `lcd`，并补齐 `glob`（上限 1,000）、远端 `cp`、`ll`/多列 `ls`、覆写确认（`-f`）、`progressui` 进度条，以及 100% 走受门控 `core/engine` 方法（`ExplicitCLI: true`、`gate.WithAuthorized` + `blocked_patterns`）的本地文件写操作（`lmkdir`/`lrm -r` 后序递归/`lcp`/`lmv`）与命令执行（`!`/`lexec`/`shell`/`exec`）。
 
 ---
 
 ## 7. TUI 交互工作台
 
-| 维度 | 旧版 (`pkg/tui/*`) | 最新 v2 ([`internal/entry/tui/model.go`](../../internal/entry/tui/model.go)) |
+| 维度 | 旧版 (`pkg/tui/*`) | 最新 v2（ADR-020，[`internal/entry/tui/model.go`](../../internal/entry/tui/model.go)） |
 | :--- | :--- | :--- |
-| **定位与依赖** | 全功能交互管理面板（依赖 `bubbletea/v2` + `lipgloss/v2` + `bubbles/v2` + `huh/v2`），直连 `Repository`/`Connector`/`CredentialService` | 纯只读可观测 + SSH 接管工作台（仅 `bubbletea/v2` + `lipgloss/v2`，**零 `bubbles`/`huh`**），全受 `conc.Nursery` 监管并由 `engine.Projection` 驱动 |
-| **视图面板** | `viewList`（多选主机表）、`viewMonitor`（彩色进度条+进程表）、`viewLogSelect`（自动扫描 `/var/log/*.log` 与 `docker ps` + 手动路径）、`viewLogStream`（viewport 滚动/搜索/过滤/高亮）、`viewForm`（新增/编辑节点表单）、`viewTagSelect`（批量标签多选） | 顶部 5 Tab 自由切换：`1:Hosts`、`2:Metrics`（文本汇总 CPU/Load/Mem/Uptime/Disks/Top5）、`3:Logs`（直连默认 `/var/log/syslog` + 操作输出聚合）、**新增 `4:Operations`**（活跃/历史操作 + 诊断记录 + 连接池状态）、**新增 `?:Help`** + **`Halted` 红横幅 / `OutcomeUnknown` 黄横幅** |
-| **核心快捷键与动作** | `Enter` SSH、`m` 监控（`p`/`Space` 暂停、`s` 排序、`o` 升降序）、`l` 日志选择/流（`/` 搜索、`f` 过滤、`h` 高亮）、**`n` 新建、`e` 编辑（含连测确认）、`d` 删节点、`Space/a/v` 多选、`g` 批量标签、`Ctrl+L`/`Ctrl+U` 锁/解锁 Vault** | `Tab`/`Shift+Tab`/`1-4`/`?` 切视图、`/` 全局跨视图过滤、`Enter` 排空 Nursery 接管 SSH 并恢复、`m` 启动指标流、`l` 启动日志流、`x` 停全部流、`r` 刷资产、`s` 切 CPU/Mem 排序、**新增大写 `L` 实时中英文热切换（同步更新 SSH 交互提示语种）**；**无资产 CRUD、无多选/标签管理、无 Vault 加解锁、无日志发现/Docker 日志选择** |
-| **主题样式** | 响应 `tea.BackgroundColorMsg` 动态自适应终端明暗背景 | 固定 Tokyo Night 暗色主题（[`view.go:newWorkbenchTheme`](../../internal/entry/tui/view.go)） |
+| **定位与依赖** | 全功能交互管理面板（依赖 `bubbletea/v2` + `lipgloss/v2` + `bubbles/v2` + `huh/v2`），直连 `Repository`/`Connector`/`CredentialService` | **全功能交互管理 + 实时观测 + SSH 接管工作台**（严格仅 `bubbletea/v2` + `lipgloss/v2`，**零 `bubbles`/`huh`**；下沉 `internal/{tuitheme,tuiform,tuiview}`），全受 `conc.Nursery` 监管并由 `engine.Projection` 驱动 |
+| **视图面板** | `viewList`（多选主机表）、`viewMonitor`（彩色进度条+进程表）、`viewLogSelect`（自动扫描 `/var/log/*.log` 与 `docker ps` + 手动路径）、`viewLogStream`（viewport 滚动/搜索/过滤/高亮）、`viewForm`（新增/编辑节点表单）、`viewTagSelect`（批量标签多选） | 顶部 5 Tab 自由切换：`1:Hosts`（多选 + 3 实体 CRUD 模态表单 + 批量标签模态）、`2:Metrics`（彩色进度条 CPU/Mem/Disk + 进程排序表）、`3:Logs`（手动路径输入 + `CapInspect` Docker 容器选择器，**永久禁 `/var/log/*.log` 自动扫描** + 滚屏搜索/过滤/高亮）、**新增 `4:Operations`**（活跃/历史操作 + 诊断记录 + 连接池状态）、**新增 `?:Help`** + **`Halted` 红横幅 / `OutcomeUnknown` 黄横幅** |
+| **核心快捷键与动作** | `Enter` SSH、`m` 监控（`p`/`Space` 暂停、`s` 排序、`o` 升降序）、`l` 日志选择/流（`/` 搜索、`f` 过滤、`h` 高亮）、`n` 新建、`e` 编辑（含连测确认）、`d` 删节点、`Space/a/v` 多选、`g` 批量标签、`Ctrl+L`/`Ctrl+U` 锁/解锁 Vault | 全部完整补齐并加固：`Tab`/`Shift+Tab`/`1-4`/`?` 切视图、`/` 全局搜索过滤、`Enter` 排空 Nursery 接管 SSH 并恢复、`m` 指标流（`p`/`Space` 暂停、`s` CPU/Mem/PID 排序、`o` 升降序）、`l` 日志流 / 日志视图内 `l` 手动路径 / `c` Docker 容器选择（`/`/`f`/`h`/`n`/`N`）、`n`/`e` 3 实体单次 CAS 无损合并 CRUD（`Ctrl+S`/`Enter` 保存、`Ctrl+T` 异步 `ProbeShell`）、`d` 确认删除、`Space`/`a`/`v` 多选 + `g` 批量标签、`Ctrl+U`/`Ctrl+L` 纯 `[]byte` 掩码 Vault 加解锁（`clear(buf)` 零化，0 明文白名单扩张）、`x` 停流、`r` 刷资产、**大写 `L` 实时中英文热切换（同步更新 SSH 交互提示语种）** |
+| **主题样式** | 响应 `tea.BackgroundColorMsg` 动态自适应终端明暗背景 | 响应 `tea.BackgroundColorMsg` 动态自适应明暗主题（[`tuitheme`](../../internal/entry/tui/internal/tuitheme)） |
 
 ---
 
@@ -241,11 +241,11 @@
 | 工具 | 旧版 (`core/mcp/runtime/tool_*.go`) | 最新 v2 ([`core/internal/mcpruntime/tools`](../../core/internal/mcpruntime/tools)) |
 | :--- | :--- | :--- |
 | **`nodes`** | 仅只读列表（单参 `tag`） | 扩展至 **21 个 action**：Host/Identity/Node 全量查询与 CAS CRUD、`resolve`、`validate_dag`、`doctor`、`list_import_formats`、`plan_import`、`apply_import` |
-| **`terminal_exec`** | 旧版单工具 `terminal(session="once")`；自动输出折叠并将完整日志经 SFTP 存远端 `$HOME/.cache/xops-mcp/` | 拆出独立执行工具 **5 个 action**：`exec`、`exec_privileged`（`sudo`/`su`/`doas`/`auto` + 节点提权配置继承）、`probe_shell`、`batch_exec`、`run_playbook`。改为有界内存缓冲（默认 1 MiB/硬限 8 MiB）+ 三态 `ExecutionOutcome`，**移除输出折叠与远端 `.cache` 日志落盘** |
+| **`terminal_exec`** | 旧版单工具 `terminal(session="once")`；自动输出折叠并将完整日志经 SFTP 存远端 `$HOME/.cache/xops-mcp/` | 拆出独立执行工具 **5 个 action**：`exec`、`exec_privileged`（`sudo`/`su`/`doas`/`auto` + 节点提权配置继承）、`probe_shell`、`batch_exec`、`run_playbook`。ADR-020 补齐 `max_inline_bytes`（`1024..262144`，默认 16 KiB）与 `spill_mode`（`local_artifact` 走 `ScopedRootFS(artifactRoot)` / `remote_cache` 同租约单审批写 `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` / `truncate_only`），后置落盘失败降级为非致命 `spill_error` 保留 `ExecutionOutcome` |
 | **`terminal_session`** | 旧版 `terminal(session="<name>")` 复用 | 拆出独立 PTY 工具 **7 个 action**：`open`/`read`/`write`/`resize`/`signal`/`inspect`/`close`，UTF-8 + Base64 双轨、世代 `ManagedHandle` 受 `Halted` 吊销 |
-| **`file`** | 4 个 action（`read` 带行号与 `range` 切片、`write` 可回退非原子 `inPlace`、`patch` 3 阶段模糊缩进对齐、`stat` 含 2 级过滤树；附 `.json` `lintWarning`） | 扩展为 **9 个 action**：`read`/`write`/`patch`/`stat` + **新增 `rename`/`list`/`mkdir`/`remove`/`removedir`**；增 `content_b64`、`no_clobber`、`FSTAT (dev,ino)` 锚定、`expected_digest` 纯原子写；**精简**：`patch` 仅结构化精确子串替换（移除 `<<<< ==== >>>>` 模糊对齐与 `.json` lint）、`read` 去行号与 `range`、`stat` 去 2 级目录树 |
-| **`transfer`** | Stdio 直读/写任意宿主路径与递归目录；HTTP 4-action 队列配额+每任务 Bearer Token | **Stdio & HTTP 统一 8-action 流式控制面**（`start`/`chunk`/`pull`/`commit`/`abort`/`resume`/`recover`/`inspect`），10 GiB `TransferFSM` + 双代 WAL；移除任意宿主直访、目录递归与旧 HTTP 独立队列模型 |
-| **`tunnel`** | 仅 Stdio，4 action（`create`/`list`/`status`/`stop`），仅 TCP `-L`/`-R`，支持 `requestID` 幂等与 `ttlSeconds` | **Stdio & HTTP 均可用，扩展至 8 action**：`start/inspect/stop_forward`（增 `-D`/Unix StreamLocal/TUN）+ **新增 5 个 Mux 控制**（`start/inspect/stop/probe/control_mux`）；移除 `list`、`requestID` 与 `ttlSeconds` |
+| **`file`** | 4 个 action（`read` 带行号与 `range` 切片、`write` 可回退非原子 `inPlace`、`patch` 3 阶段模糊缩进对齐、`stat` 含 2 级过滤树；附 `.json` `lintWarning`） | 扩展为 **9 个 action**：`read`/`write`/`patch`/`stat` + **新增 `rename`/`list`/`mkdir`/`remove`/`removedir`**；增 `content_b64`、`no_clobber`、`FSTAT (dev,ino)` 锚定、`expected_digest` 纯原子写；ADR-020 补齐 `read`（`start_line`/`end_line`/`line_numbers`）、`stat` 单租约 `StatTree`（`tree_depth` `0..2`、`max_entries` `1..500`、`ignore_patterns`）、`patch`（`fuzzy_indent` 歧义严格 fail-closed + `.json` 纯内存 `lint_warning`） |
+| **`transfer`** | Stdio 直读/写任意宿主路径与递归目录；HTTP 4-action 队列配额+每任务 Bearer Token | **Stdio & HTTP 统一 10-action 控制面**：8 项 10 GiB `TransferFSM` + 双代 WAL 流式动作（`start`/`chunk`/`pull`/`commit`/`abort`/`resume`/`recover`/`inspect`）**+ ADR-020 新增 2 项一次性沙箱动作 `upload`/`download`**（支持 `local_path`、`recursive`，严格限定 `--transfer-root` + `SymlinkReject`，永不开放任意宿主 `OperatorReadFS`） |
+| **`tunnel`** | 仅 Stdio，4 action（`create`/`list`/`status`/`stop`），仅 TCP `-L`/`-R`，支持 `requestID` 幂等与 `ttlSeconds` | **Stdio & HTTP 均可用，扩展至 9 action**：`start/inspect/stop_forward`（增 `-D`/Unix StreamLocal/TUN）+ **5 个 Mux 控制**（`start/inspect/stop/probe/control_mux`）**+ ADR-020 新增 `list`**、256 条有界 `request_id` 幂等表（`1..128` 字符）与 `ttl_seconds`（`1..86400`，托管 `conc.Nursery` 自动回收并写审计/事件） |
 | **`gui`** | 扁平 9 action（`shot`, `click`...`drag`），每次动作强制等 500ms 并附截图 | 升级为 **4 个顶层 action**：`exec`（9 选 1，`shot` 改名 `screenshot`，**新增可选 `include_shot` 与 `artifact_file`**，增纯 Go PNG/JPEG/WebP 处理）+ **新增 `open/inspect/close_session`** 受管 X11/VNC 隧道 |
 
 ### 8.3 安全门控、审批、审计与物理隔离
@@ -267,16 +267,16 @@
 ### 9.1 凭据后端、离线库与 `kdfhelper` 现状
 
 - **后端集合**：由旧版 5 类（`encrypted-file`, `system`, `pass`, `helper`, `none`）精简为 4 类（`offline_aead`, `os_keychain`, `external_helper`, `none`），**内置 `pass` 直连后端移除**（迁移期仍可由 `xops-migrate` 只读拉取，生产可经 `external_helper` 对接）；新增 `RouterVault` / `ReadOnlyVault` / `ControlRouter` 统一管理。
-- **离线加密库演进**：
-  - 旧版（`internal/credentialfile`）：v1 多修订二进制容器（`XOPSCURR`/`XOPSMETA`/`XOPSITEM`/`XOPSTXNS`/`XOPSMANF`）+ **AES-256-GCM**（12B nonce 世代配额）+ 条目 `ExpiresAt`；配备 `credential store {init, probe, inspect, rewrap, reencrypt, resume, restore, clone, prune}` 完整维护命令族。
-  - v2（[`internal/host/vault/offline`](../../internal/host/vault/offline)）：v2 扁平 `*os.Root` 沙箱确定性 JSON 格式（`vault.meta.json` + `items/<sha256(store\x00item)>.enc`）+ **XChaCha20-Poly1305**（24B nonce + 域分离 AAD）+ `Argon2id`/`HKDF-SHA-256` + 旁路锁写入常量时间回读与失败回滚 + **`UnlockIdleTTL` 自动清零**；**移除了条目 `ExpiresAt`、多修订结构以及 `rewrap`（改密/切解锁模式）/`reencrypt`/`probe`/`inspect`/`resume`/`restore`/`clone`/`prune` 全部维护子命令**。
-- **`kdfhelper` 子进程隔离现状**：旧版主二进制含隐藏自重入参数执行 Argon2id 子进程（Linux 支持 cgroup v2 硬限，但导致 FreeBSD 等平台 fail-closed 不可用）；v2 已在 [`vault/helper/kdf_helper.go`](../../internal/host/vault/helper/kdf_helper.go) 重写平台无关 `XOPSKDF2` 协议并保留 `offline.Spec.KDFProcess` 钩子，**但 `cmd/xops/main.go` 与 `cmd/xops/vault_wire.go` 目前未接线自重入 Worker**，生产路径默认在主进程内执行 `argon2.IDKey`。
+- **离线加密库演进（ADR-020 补齐全生命周期运维）**：
+  - 旧版（`internal/credentialfile`）：v1 多修订二进制容器（`XOPSCURR`/`XOPSMETA`/`XOPSITEM`/`XOPSTXNS`/`XOPSMANF`）+ **AES-256-GCM**（12B nonce 世代配额）+ 条目 `ExpiresAt`；配备 `credential store {init, probe, inspect, rewrap, reencrypt, resume, restore, clone, prune}` 维护命令族。
+  - v2（[`internal/host/vault/offline`](../../internal/host/vault/offline)）：v2 扁平 `*os.Root` 沙箱确定性 JSON 格式（`vault.meta.json` + `items/<sha256(store\x00item)>.enc`）+ **XChaCha20-Poly1305**（24B nonce + 域分离 AAD）+ `Argon2id`/`HKDF-SHA-256` + 旁路锁写入常量时间回读与失败回滚 + **`UnlockIdleTTL` 自动清零**；ADR-020 通过具名可选 `ports.VaultMaintenancePort` 全量补齐 **`creds {inspect, rewrap, reencrypt, clone, restore, prune}`**（兼容既有 `generation == 0` 离线库升级至 generation 1、`PutAndVerify`/`Delete` 持 `LockShared` 与维护写持 `LockExclusive` 跨进程互斥、`rewrap` `passphrase <-> key_file` 联动 CAS 更新 `config.yaml`、`prune` 保护活跃 `.lock`）。
+- **`kdfhelper` 子进程隔离（ADR-020 全四平台接线）**：旧版主二进制含隐藏自重入参数执行 Argon2id 子进程（依赖 Linux cgroup v2 导致 FreeBSD 不可用）；v2 在 [`vault/helper/kdf_helper.go`](../../internal/host/vault/helper/kdf_helper.go) 采用平台无关 `XOPSKDF2` 协议，ADR-020 已在 `cmd/xops/main.go`（`i18n.LoadCatalog()` 之前最前置分发 `--kdf-helper`，零词库分配、零触碰 `XOPS_HOME`）与 `cmd/xops/vault_wire.go` 双构造路径完成接线（经 `sys.ResolveSelfExecutable` 四平台原生可用，`*.test` 测试二进制自动回退进程内 KDF）。
 - **三平台钥匙串与 Helper v2**：
   - macOS Keychain & Windows CredMan 由自重入子进程+包级全局句柄改为**进程内结构体字段直调**（零 `init()`、读后先 `clear(src)` 再释放、强制 `PutAndVerify`、macOS 禁弹窗）；
   - Linux SecretService **彻底移除 `secret-tool` 外部依赖**，纯 Go `godbus/dbus/v5` + `osfs.DialUnixVerified` + **新增 RFC 2409 Group 2 DH 会话加密**（`dh-ietf1024-sha256-aes128-cbc-pkcs7`）；
   - External Helper 升级至协议 v2（snake_case JSON + `secret_b64` + 丢弃原始诊断 `message` 防明文反射）；
   - 键位变更：Linux 改为 `application=xops, xops_store, xops_item`，Windows 改为 `xops:<store>:<item>`，macOS 同槽位。
-- **内存与事务保护**：新增 `core/domain/secret.SecretBox`（作用域借用 + `runtime/secret.Do` 钩子 + `json/v2` 原生拒绝 + `xopsvet/secrettaint` 编译期 SSA 污点封锁）与纯 Mealy **`VaultSagaFSM`**（全图 5 位置原子轮换、`Applied && !Durable` 禁重试禁删新旧凭据、零磁盘事务日志）。CLI 凭据写入收口至 `creds enroll-key`/`enroll-password`/`set-node-privilege`/`rotate`/`refs`/`delete`/`gc`（注：无旧版 `credential set --totp`/`--challenge` 快捷命令）。
+- **内存与事务保护**：新增 `core/domain/secret.SecretBox`（作用域借用 + `runtime/secret.Do` 钩子 + `json/v2` 原生拒绝 + `xopsvet/secrettaint` 编译期 SSA 污点封锁）与纯 Mealy **`VaultSagaFSM`**（全图 5 位置原子轮换、`Applied && !Durable` 禁重试禁删新旧凭据、零磁盘事务日志）。CLI 凭据写入收口至 `creds enroll-key`/`enroll-password`/`set-node-privilege`/`rotate`/`refs`/`delete`/`gc`，并经 ADR-020 补齐 **`creds enroll-totp`**（隐藏提示采密 → 纯 Go 规范 `otpauth://` URI，零明文 CLI 参数）与 **`creds enroll-challenge`**（`secret_ref`/`command`/`login_password`/`totp` 单次 CAS 挂载）。
 
 ### 9.2 旧版 `core/auth/*` 去向核实
 
@@ -287,7 +287,7 @@
 
 ### 9.3 国际化（i18n）与底座工程治理
 
-- **i18n 全面重构**：去除 `go-i18n/v2` 与包级可变单例，改为 `core/domain/i18n` + [`internal/i18n`](../../internal/i18n) **纯数据延迟渲染双轨制**；词库从 1 对 499 条扩展至 **12 对镜像共 1,704 条双语词条**（加载期强校验双语对称与占位符一致）；探测优先级修正为标准 POSIX `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS 区域(Windows GetUserDefaultLocaleName) > en`（旧版 `LANG > LC_ALL` 逆序且**默认回退 `zh`**，v2 改为**默认回退 `en`** 并正确截断 `LC_ALL=C/POSIX`）；确保 `err.Error()`/审计/事件/MCP/JSON 错误码恒为规范英文，`enLoc.RenderError(err) == err.Error()`。
+- **i18n 全面重构**：去除 `go-i18n/v2` 与包级可变单例，改为 `core/domain/i18n` + [`internal/i18n`](../../internal/i18n) **纯数据延迟渲染双轨制**；词库从 1 对 499 条扩展至 **12 对镜像共 1,912 条双语词条**（`en`/`zh` 100% 双射，加载期强校验双语对称与占位符一致；`internal/i18n` 直接导入兄弟叶包 `internal/rootcatalog/{sftp,tui}`）；探测优先级修正为标准 POSIX `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS 区域(Windows GetUserDefaultLocaleName) > en`（旧版 `LANG > LC_ALL` 逆序且**默认回退 `zh`**，v2 改为**默认回退 `en`** 并正确截断 `LC_ALL=C/POSIX`）；确保 `err.Error()`/审计/事件/MCP/JSON 错误码恒为规范英文，`enLoc.RenderError(err) == err.Error()`。
 - **OS/事件/工程底座**：
   - 原 `core/fsx` + `core/winsec` + `internal/vaultsys` 统一收敛至四层最小特权 [`core/osfs`](../../core/osfs)（主包 + `winpipe` + `unixipc` + `osfsutil`：`*os.Root` + 旁路锁 + 三平台安全删锁 + `ReadVerifiedPrivateFile` + `DialUnixVerified`/`DialWindowsNamedPipeVerified` + 单 FD `SendUnixFD`/`RecvUnixFD` + `OpenNullDevice` + `ConfineRoot`）。
   - 废除全局 `pkg/logger` 与扁平 `core/log`，构建 12 变体封闭 `events.Event` + `OperationStream`（差异化背压 + `iter.Seq2`）+ `SystemBus` + `AuditDispatcher`。
@@ -295,19 +295,19 @@
 
 ---
 
-## 10. 需重点关注的功能缺口与回归风险清单
+## 10. 功能缺口收敛总表与永久非目标清单
 
-以下按对既有用户/生产场景的实际影响程度整理旧版已具备项在 v2（含 ADR-019 v2.2 补齐后）的当前收敛状态：
+以下汇总旧版已具备项在 v2（含 ADR-019 v2.2 与 **ADR-020 `core/v1.4.0`** 全量补齐后）的最终收敛状态：
 
-| 优先级 / 状态 | 所属子域 | 具体差异 / 缺口 | 性质判定 |
+| 优先级 / 状态 | 所属子域 | 具体能力 / 收敛结论 | 性质判定 |
 | :---: | :--- | :--- | :--- |
 | **已补齐 (ADR-019)** | **SSH TUN L3 (`-w`)** | 已抽离 [`core/internal/sshnet/tunframe`](../../core/internal/sshnet/tunframe) 完整实现 OpenSSH `tun@openssh.com` L3 4 字节 OpenBSD AF 帧头编解码与 `XOpsCOpenTUN` 长度前缀单包帧（L2 `ethernet` 显式返 `ErrUnsupported`） | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
 | **已补齐 (ADR-019)** | **SSH / OpenSSH 常用与进阶能力** | 已全量补齐 57/57 选项（含 5 项 `Canonicalize*` 与 4 态 `ForwardAgent`）、`Match canonical`/`!canonical`、`-W`/`-A`/`-a`/`-g`/`-n`/`-c`/`-4`/`-6`/`-e`/`-s`/`-G`/`-v`/`-q`、`-R` 反向动态 SOCKS5（防 SSRF）、`-D` Unix 套接字、`EscapeChar` 本地转义、`LocalCommand`、`IdentitiesOnly=yes`+`<key>-cert.pub`+惰性私钥口令（守 `INV-F1`）与 `SSH_ASKPASS` 能力解耦 | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
 | **已补齐 (ADR-019)** | **ControlMaster 后台化与互操作** | 已补齐 `-f`/`ForkAfterAuthentication`/`ControlMaster=auto + ControlPersist` 四平台跨进程脱离后台化、Unix 双向 `SCM_RIGHTS` `/usr/bin/ssh` 原生 `PROTOCOL.mux` v4 互操作、`-O conninfo\|channels` 与批量 `-O forward/cancel` | **已闭环（`core/v1.3.0` → `v1.3.2`）** |
-| **P1** | **Offline Vault 维护能力** | 缺失 `rewrap`（修改离线库主口令或 `passphrase`↔`key_file` 切换）、`reencrypt`（DEK 轮换）与 `restore`/`clone`/`inspect` | **离线库全生命周期运维缺口** |
-| **P1** | **批处理工作流** | `scp` 移除批量多目标分发与远端到远端中继；`exec` 移除 `--shell <file>`、stdin 脚本文本模式、`-I/--ifile` 与批量 `--sudo` | **批量运维体验回归**（部分需改写为 Playbook） |
-| **P2** | **交互式 SFTP Shell** | 移除 Bubble Tea 行编辑器（无命令历史、`Ctrl+R`、Tab 补全）、移除 glob 通配符与 `cp`/`!`/`shell`/`exec` | **交互体验显著收缩** |
-| **P2** | **TUI 工作台** | 移除节点增删改表单、多选批量打标、Vault 快捷加解锁、远端日志自动发现/手动路径/Docker 容器日志、监控进度条/暂停与明暗主题自适应 | **定位转向只读观测工作台** |
-| **P2** | **资产探测与快捷登记** | 引擎已实现 `ProbeShell` 与 `WithPendingEnrollment`，但 CLI 尚未暴露独立 `hosts probe` / 首连验证入库流及 `--totp`/`--challenge` 快捷凭据登记命令；移除了 `--remember` 与 `config doctor --fix` | **CLI 接线缺口 / 刻意显式化** |
-| **P2** | **刻意保留的规范化与安全收紧项** | 移除 `scp` 进度条；默认回退语种由 `zh` 改为 `en`；`ProxyCommand`/`LocalCommand` 零 Shell 执行导致含管道/重定向命令需包 `sh -c`；Playbook 非 `template` 步骤不做 `{{ .Var }}` 插值；L2 `TUNModeEthernet` 显式返 `ErrUnsupported` | **安全收紧与规范化破坏性变更**（迁移项已由 `xops-migrate` 引导提示） |
-| **P3** | **MCP 细节与安全纵深** | 移除 MCP `terminal` 自动折叠与远端 `.cache` 日志、`file patch` 模糊缩进对齐/`read` 行号范围/`stat` 目录树、`tunnel list`/`ttlSeconds`；`cmd/xops` 生产路径尚未接线 `kdfhelper` 子进程隔离 | **设计精简 / 可选增强** |
+| **已补齐 (ADR-020)** | **统一提权体系（分支 A）** | 已贯通 `ssh`/`scp`/`sftp`/批量 `exec` 提权（交互 128-bit `readyToken` 零启发式握手 + 非 PTY 提权 `sftp-server` `stdout` `READY` 定界 + 7 路径探测 + 批量 `exec --prompt-password` 单协程顺序循环） | **已闭环（`core/v1.4.0`）** |
+| **已补齐 (ADR-020)** | **批处理工作流与进度条（分支 B）** | 已补齐 `scp` 批量多目标上传与双远端零落盘纯内存流式直转、`exec --shell <file\|->` 与非 TTY 管道 stdin 自动脚本模式、纯 Go `internal/entry/cli/progressui` `stderr` 进度条 | **已闭环（`core/v1.4.0`）** |
+| **已补齐 (ADR-020)** | **Offline Vault 运维与 `--kdf-helper`（分支 C）** | 已补齐 `creds {inspect,rewrap,reencrypt,clone,restore,prune}`（含 `generation == 0` 升级与 `passphrase <-> key_file` CAS 同步 `config.yaml`）及 `cmd/xops` 最前置 `--kdf-helper` 四平台子进程隔离 | **已闭环（`core/v1.4.0`）** |
+| **已补齐 (ADR-020)** | **交互式 SFTP Shell（分支 D）** | 已补齐纯 Go 零依赖行编辑器（UTF-8/CJK 列宽、Bracketed Paste、`Ctrl+R`、Tab 补全、500 行 `~/.xops_sftp_history`、`sftp:<cwd>> `）、`glob`/`cp`/`ll`/覆写确认/进度条及全走 `core/engine` 门控的 `lmkdir`/`lrm -r`/`lcp`/`lmv`/`!`/`lexec`/`shell`/`exec` | **已闭环（`core/v1.4.0`）** |
+| **已补齐 (ADR-020)** | **TUI 全功能工作台（分支 E）** | 仅用既有 `bubbletea/v2` + `lipgloss/v2` 补齐 3 实体单次 CAS 无损合并 CRUD（`n`/`e`/`d`/`Ctrl+T`）、多选批量标签（`Space`/`a`/`v`/`g`）、纯 `[]byte` Vault 加解锁（`Ctrl+U`/`Ctrl+L`）、监控彩色进度条/`p`/`Space`/`s`/`o`、明暗自适应、手动日志路径 + Docker 容器选择器（`c`）与 `/`/`f`/`h`/`n`/`N` | **已闭环（`core/v1.4.0`）** |
+| **已补齐 (ADR-020)** | **资产探测、`doctor --fix` 与 MCP 增强（分支 F）** | 已补齐 `hosts probe`、`hosts add-node --verify`、`ssh/scp/sftp --remember [--alias]`、`creds {enroll-totp,enroll-challenge}`、`doctor --fix [--dry-run] [--yes]`（4 类确定性安全白名单，默认只读）；MCP 增强 `terminal_exec` 折叠/双轨落盘、`file` 行号/单租约 `StatTree`/`fuzzy_indent` + `.json` lint、`transfer` 沙箱 `upload`/`download`（10 动作）与 `tunnel` `list`/`request_id`/`ttl_seconds`（9 动作） | **已闭环（`core/v1.4.0`）** |
+| **永久排除 (Non-Goal)** | **安全边界与架构红线项** | 永久不恢复：`-I/--ifile` 裸主机列表文件、TUI 远端 `/var/log/*.log` 自动扫描、内置 `pass` 直连后端、`guardrail.disabled` 与降级回退、MCP 开放 `OperatorReadFS`/`Interaction`/`ForwardAgent`/`NativeMux`、Playbook 非 `template` 步骤 `{{ .Var }}` 插值；保留安全收紧语义：`ProxyCommand`/`LocalCommand` 零 Shell 执行、L2 `TUNModeEthernet` 显式返 `ErrUnsupported`、默认回退语种为 `en` | **永久排除（合规替代方案已完备）** |

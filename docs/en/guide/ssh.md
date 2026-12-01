@@ -48,9 +48,24 @@ xops ssh --json web-01 uname -a
 | `-G` | Print the resolved 57-option configuration without connecting |
 | `-v` / `-vv` / `-vvv` / `-q` | Verbose sanitized diagnostics to `stderr` / quiet mode (zero pollution of `stdout` or `--json`) |
 | `--tun-mode <mode>` | `-w` tunnel mode: L3 `point_to_point` (default, OpenSSH 4-byte AF framing); L2 `ethernet` returns `unsupported` |
+| `--sudo` / `--su` / `--doas` / `--privilege <method>` | Escalate privileges for interactive PTY sessions or single remote commands (supports `--privilege-user`, `--privilege-non-interactive`, `--privilege-prompt-pattern`, `--password-ref`, `--prompt-password`) |
+| `--remember [--alias <name>]` | Save a verified ad-hoc or OpenSSH target as a managed node after authentication succeeds (CLI-only, zero plaintext passwords, refuses to overwrite existing nodes) |
 | `--lang <en\|zh>` | Override display language (place before the target host and `--`; remote command arguments after the target host such as `xops ssh web mytool --lang=fr` pass through untouched) |
 
-> **Privilege Escalation**: Controlled `sudo`, `su`, `doas`, and `auto` execution is handled by [`xops exec --sudo|--su|--doas|--privilege`](./exec) and persisted `Node.privilege` policies using Vault references (`--password-ref`) or interactive prompts (`--prompt-password`), never plaintext CLI flags.
+### Interactive Privilege Escalation (`--sudo` / `--su` / `--doas`) & `--remember`
+
+```bash
+# Interactive escalated PTY shell (using a Vault secret ref or interactive prompt; zero plaintext flags)
+xops ssh --sudo --password-ref offline/web01-sudo web-01
+xops ssh --sudo --prompt-password web-01
+xops ssh --doas --privilege-user postgres --prompt-password web-01
+
+# Connect to a new host and save it as a managed node after host-key verification and auth succeed
+xops ssh --remember --alias web-edge deploy@192.0.2.50
+```
+
+- **Zero-Heuristic 128-bit `readyToken` Handshake**: Interactive privilege escalation wraps startup in a tiny bootstrap that prints a cryptographic 128-bit `readyToken` after authentication succeeds before `exec`ing the target login shell—eliminating fragile `PS1` prompt guessing or password-echo leaks on MOTD/NOPASSWD hosts. Against a native OpenSSH `ControlMaster`, `ControlMaster=auto/autoask` falls back cleanly to a direct connection while explicit `-S`/`ControlMaster=yes` fails closed with `unsupported` (`xops-stream-mux@xops.dev` supports escalated handshakes transparently).
+- **`--remember` Safety Boundaries**: Strictly CLI-only (physically unavailable in MCP), requires verified host-key trust (`StrictHostKeyChecking!=no`), never persists plaintext passwords, and never silently overwrites an existing managed node.
 
 ### 57 OpenSSH Options & Honest Runtime/Platform Boundaries
 

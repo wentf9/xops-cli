@@ -48,9 +48,24 @@ xops ssh --json web-01 uname -a
 | `-G` | 输出目标的 57 项生效 OpenSSH 配置（不建立网络连接） |
 | `-v` / `-vv` / `-vvv` / `-q` | 分级输出脱敏诊断日志至 `stderr` / 静默模式（零污染 `stdout` 及 `--json` 输出） |
 | `--tun-mode <mode>` | `-w` 隧道模式：L3 `point_to_point`（默认，OpenSSH 4 字节 AF 帧头）；L2 `ethernet` 当前返回 `unsupported` |
+| `--sudo` / `--su` / `--doas` / `--privilege <method>` | 以提权方式进入交互式 Shell 或执行单条命令（支持 `--privilege-user`、`--privilege-non-interactive`、`--privilege-prompt-pattern`、`--password-ref`、`--prompt-password`） |
+| `--remember [--alias <name>]` | 连接与主机密钥验证成功后，将临时/OpenSSH 目标记忆建档为受管节点（仅 CLI 可用，零明文密码，拒绝覆盖同名受管节点） |
 | `--lang <en\|zh>` | 显式覆盖界面语言（须置于目标主机与 `--` 之前；目标主机后的远端命令参数如 `xops ssh web mytool --lang=fr` 会原样透传，不被误拦截） |
 
-> **提权说明**：在 XOps v2 中，非交互与受控 `sudo`/`su`/`doas`/`auto` 提权由 [`xops exec --sudo|--su|--doas|--privilege`](./exec) 及节点 `Node.privilege` 策略统一承载（支持从 Vault 引用 `--password-ref` 或 `--prompt-password` 交互采集，零明文参数）。
+### 交互式提权（`--sudo` / `--su` / `--doas`）与首连记忆（`--remember`）
+
+```bash
+# 交互式提权登录（使用 Vault 凭据或交互口令，零明文 CLI 参数）
+xops ssh --sudo --password-ref offline/web01-sudo web-01
+xops ssh --sudo --prompt-password web-01
+xops ssh --doas --privilege-user postgres --prompt-password web-01
+
+# 首次连接临时目标并在认证与主机密钥确认成功后自动保存为受管节点
+xops ssh --remember --alias web-edge deploy@192.0.2.50
+```
+
+- **零启发式 128-bit `readyToken` 握手**：交互式提权统一通过短引导器在认证完成后输出加密随机 `readyToken` 再 `exec` 目标登录 Shell，彻底避免因自定义 `PS1` 或 MOTD 伪造提示符导致挂起或明文口令回显泄露；若目标启用了原生 OpenSSH `ControlMaster`，`ControlMaster=auto/autoask` 会自动回退直连，显式 `-S`/`ControlMaster=yes` 则失败关闭返回 `unsupported`（XOps 自研 `xops-stream-mux@xops.dev` 完整支持提权握手）。
+- **`--remember` 安全边界**：仅允许在显式 CLI 中使用（MCP 物理禁用），必须通过主机密钥核验（`StrictHostKeyChecking!=no`），绝不落盘明文密码，且不会静默覆盖已有同名受管节点。
 
 ### 57 项 OpenSSH 选项与运行时诚实边界
 

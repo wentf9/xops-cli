@@ -1,10 +1,10 @@
 # SFTP 与 SCP 文件传输
 
-XOps v2 的文件与传输体系区分**本地 `os.Root` 强沙箱原子语义**与**远端 SFTP v3 协议语义**，提供并行分片可续传 `xops scp`、15 个脚本友好单步 `xops sftp` 子命令以及交互式 SFTP Shell。
+XOps v2 的文件与传输体系区分**本地 `os.Root` 强沙箱原子语义**与**远端 SFTP v3 协议语义**，提供支持单目标、批量多目标上传与双远端流式直转的 `xops scp`、17 个脚本友好单步 `xops sftp` 子命令以及内置纯 Go 行编辑器的交互式 SFTP Shell。
 
 ## 1. 并行可续传文件传输（`xops scp`）
 
-`xops scp` 要求源与目标必须一端为本机路径、另一端为 `[user@]host:<remote_path>`：
+`xops scp` 支持四种传输形态（单目标上传、单目标下载、批量多目标上传、双远端纯内存流式直转），并内置仅输出到 `stderr` 的纯 Go ANSI 进度条（遇 `--json`、`-q`、`--no-progress` 或非 TTY 自动静默）：
 
 ```bash
 # 上传单个本地文件到远端目录或精确文件路径
@@ -14,11 +14,22 @@ xops scp --no-clobber --perm 0644 ./app.conf web-01:/etc/app/app.conf
 # 递归上传目录（并行分片 + 断点续传 + SHA-256 摘要校验 + 保留权限/时间戳）
 xops scp -r -p --resume --concurrency 4 --chunk-size 1048576 ./dist web-01:/srv/app/
 
+# 批量多目标上传（使用强类型选择器，永久不支持 -I/--ifile）
+xops scp --tags web --exclude-nodes web-maint-01 --concurrency 5 --fail-fast ./app.conf /etc/app/app.conf
+
+# 远端到远端零本地落盘流式直转（可选 --src-privilege / --dst-privilege 分别提权）
+xops scp web-01:/srv/backup.tar.gz web-02:/srv/restore/backup.tar.gz
+xops scp --src-privilege sudo --dst-privilege sudo --password-ref offline/fleet-sudo web-01:/etc/app.conf web-02:/etc/app.conf
+
+# 经提权 sftp-server 读写受限路径（非 PTY 限定 sudo 或免密 doas -n，支持 7 路径自动探测或 --sftp-server）
+xops scp --sudo --password-ref offline/web01-sudo ./nginx.conf web-01:/etc/nginx/nginx.conf
+
 # 下载远端文件或目录到本机（默认自动锚定至 ScopedRootFS 沙箱）
 xops scp web-01:/var/log/app.log ./app.log
 xops scp -r --local-root ./downloads --max-files 500 --max-bytes 1073741824 web-01:/srv/artifacts ./artifacts
 
-# 校验端到端 SHA-256 摘要并输出 JSON 报告
+# 单目标传输成功后记忆建档为受管节点，或校验 SHA-256 摘要并输出 JSON 报告
+xops scp --remember --alias edge-01 ./probe.txt deploy@192.0.2.50:/tmp/probe.txt
 xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release.bin
 ```
 
@@ -26,22 +37,22 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 | 标志 | 说明 |
 | --- | --- |
-| `-P <port>` / `-l` / `-i` / `-J` / `-o` / `-F` | 标准 OpenSSH 连接选项（注意端口为大写 `-P`） |
+| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` / `-F` | 标准 OpenSSH 连接与诊断选项（注意端口为大写 `-P`） |
 | `-p` / `--preserve` | 保留文件修改时间（上传同时保留权限位） |
-| `-r` / `--recursive` | 递归传输目录（递归上传强制 `--symlink-policy=reject` 并走 `ScopedRootFS` 沙箱） |
-| `--resume` | 开启基于摘要校验的断点续传 |
-| `--no-clobber` | 目标已存在时拒绝覆盖 |
+| `-r` / `--recursive` | 递归传输目录（递归上传强制 `--symlink-policy=reject` 并走 `ScopedRootFS` 沙箱；远端直转拒绝自拷贝与目录子树重叠） |
+| `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | 批量多目标上传选择器（位置参数为 `<local_src> <remote_dest>`；永久拒绝 `-I`/`--ifile`） |
+| `--resume` / `--no-clobber` / `--no-progress` | 开启断点续传 / 拒绝覆盖已有目标 / 关闭 `stderr` 交互式进度条 |
 | `--expand-into-dir[=bool]` | 上传目标为已存在远端目录时是否自动展开文件名（默认 `true`） |
 | `--symlink-policy <policy>` | 软链策略：`reject`（默认最严）\| `contained_relative` \| `follow_operator_source`（下载仅许 `reject` 或 `contained_relative`） |
-| `--local-root <dir>` | 显式指定本地 `ScopedRootFS` 沙箱根目录 |
-| `--perm <octal>` | 显式设置远端文件八进制权限（`0001..0777`） |
-| `--chunk-size` / `--concurrency` | 并行分片大小（字节）与并发分片工作数 |
-| `--max-files` / `--max-bytes` | 递归传输文件数量与总字节数硬上限 |
+| `--local-root <dir>` / `--perm <octal>` | 显式指定本地 `ScopedRootFS` 沙箱根目录 / 远端文件八进制权限（`0001..0777`） |
+| `--chunk-size` / `--concurrency` / `--max-files` / `--max-bytes` | 分片大小、并行度、递归文件数与总字节数硬上限 |
 | `--expected-digest <sha256>` | 验证内容 SHA-256 摘要，不匹配则失败关闭 |
+| `--sudo` / `--doas` / `--privilege*` / `--sftp-server <abs_path>` | 非 PTY 提权 `sftp-server`（支持 `--password-ref`/`--prompt-password`/`--privilege-user`/`--privilege-non-interactive`；中继另支持 `--src-privilege` / `--dst-privilege`） |
+| `--remember [--alias <name>]` | 单目标传输成功后将已验主机密钥的目标记忆建档为受管节点（零明文密码） |
 
 ## 2. 单步远端 SFTP 子命令（`xops sftp <op>`）
 
-无需打开交互终端或依赖远端 Shell，直接执行原子远端文件操作（全部支持 `--lang <en|zh>`、`--json` 与 `--policy`，且支持置于子命令动作词之前，如 `xops sftp --lang zh ls web-01 /srv/app`）：
+无需打开交互终端或依赖远端 Shell，直接执行 17 个原子远端文件操作（`ls`/`stat`/`read`/`cat`/`get`/`put`/`write`/`patch`/`mkdir`/`mv`/`rename`/`rm`/`rmdir`/`chmod`/`realpath`/`readlink`/`recover`，全部支持 `--lang <en|zh>`、`--json`、`--policy`、`--sudo`/`--doas`/`--privilege*`/`--sftp-server` 与 `--remember [--alias]`（`recover` 除外））：
 
 ```bash
 # 目录列举、元数据与软链检查
@@ -51,8 +62,10 @@ xops sftp stat --follow-symlinks web-01 /srv/app/current
 xops sftp realpath web-01 /srv/app/current
 xops sftp readlink web-01 /srv/app/current
 
-# 有界读取（read / cat）
+# 有界读取（read / cat）与单步上传/下载（get / put，支持 --no-progress）
 xops sftp cat --max-bytes 65536 web-01 /srv/app/app.ini
+xops sftp get --resume web-01 /srv/app/release.tar.gz ./release.tar.gz
+xops sftp put --sudo --password-ref offline/web01-sudo web-01 ./nginx.conf /etc/nginx/nginx.conf
 
 # 原子写入（从本地文件或 stdin "-" 写入；支持 --perm、--no-clobber、--create-parents）
 xops sftp write --file ./app.ini --perm 0644 --create-parents web-01 /srv/app/app.ini
@@ -76,23 +89,28 @@ xops sftp recover --prune web-01 <transfer_id>
 
 ## 3. 交互式 SFTP Shell（`xops sftp <target>`）
 
-直接传入目标主机（可选 `--dir <remote_dir>` 或 `<target>:<remote_dir>`）进入交互式 SFTP Shell：
+直接传入目标主机（可选 `--dir <remote_dir>`、`<target>:<remote_dir>`、`--no-history`、`--no-progress`、`--sudo`/`--doas`/`--privilege*`、`--sftp-server`、`--remember [--alias]`）进入交互式 SFTP Shell：
 
 ```bash
 xops sftp web-01
 xops sftp --dir /srv/app web-01
-xops sftp web-01:/srv/app
+xops sftp --sudo --prompt-password --no-history web-01:/etc/nginx
 ```
 
-> 交互式 SFTP Shell 不支持 `--json`（脚本自动化请使用上述单步子命令），并自动继承 `--lang <en|zh>` / `XOPS_LANG` 渲染内置帮助、状态与审批错误提示（如 `xops sftp --lang zh web-01`）。执行单条慢传输命令时按 `Ctrl+C` 仅取消当前命令并安全返回 `sftp> ` 提示符，不会强杀整个会话。
+### 纯 Go 行编辑器与交互特性
+
+- **零外部依赖行编辑器**：原生支持 UTF-8 与 CJK 宽字符列宽编辑、Bracketed Paste（粘贴换行绝不自动执行命令）、`Ctrl+R` 反向历史增量检索、命令/远端/本地路径 Tab 补全，以及动态清洗后的 `sftp:<cwd>> ` 提示符。
+- **持久化历史与批处理**：交互模式自动持久化最多 **500 行**历史至 `~/.xops_sftp_history`（`0600`，空格开头行自动忽略不落盘，传入 `--no-history` 可禁用）；非 TTY 管道输入自动以批处理模式运行并遇错即停。
+- **优雅中断与双语**：交互式 SFTP Shell 拒绝 `--json`，自动继承 `--lang <en|zh>` / `XOPS_LANG`；执行慢传输命令时按 `Ctrl+C` 仅取消当前命令并安全返回提示符，同时内置 `stderr` 进度条与目标覆写交互确认（`-f` 可跳过确认）。
 
 ### 交互式 SFTP Shell 内置命令
 
 | 分类 | 命令与用法 |
 | --- | --- |
-| **导航** | `pwd`、`cd [remote-path]`、`ls [-l] [-a] [remote-path]`、`lpwd`、`lcd <local-path>`、`lls [-l] [-a] [local-path]` |
-| **传输与原子写入** | `put [-r] [-n] [--resume] [-p] <local> [remote]`、`get [-r] [-n] [--resume] [-p] <remote> [local]`、`cat <remote>`、`write [-n] [-p] <remote> <text>`、`mv\|rename [-n] <old> <new>`、`mkdir [-m <octal>] <remote>`、`rm <remote>`、`rmdir <remote>` |
+| **导航与匹配** | `pwd`、`cd [remote-path]`、`ls [-l] [-a] [remote-path]`、`ll [-a] [remote-path]`（长列表别名）、`glob <pattern>`（远端通配符展开，上限 1,000 项）、`lpwd`、`lcd <local-path>`（零 `os.Chdir` 副作用）、`lls [-l] [-a] [local-path]` |
+| **传输与远端操作** | `put [-r] [-n] [-f] [--resume] [-p] <local> [remote]`、`get [-r] [-n] [-f] [--resume] [-p] <remote> [local]`、`cp <src> <dst>`（远端文件复制）、`cat <remote>`、`write [-n] [-p] <remote> <text>`、`mv\|rename [-n] <old> <new>`、`mkdir [-m <octal>] <remote>`、`rm <remote>`、`rmdir <remote>` |
 | **元数据与探查** | `chmod <octal-mode> <remote>`、`chtimes <mtime> <remote>`（或 `chtimes <atime> <mtime> <remote>`，支持 RFC3339 与 Unix 时间戳）、`stat [-L] <remote>`（默认跟随软链）、`lstat <remote>`（不跟随软链）、`realpath <remote>`、`readlink <remote>` |
+| **受门控本地写与命令执行** | `lmkdir <local>`、`lrm [-r] <local>`（后序递归删除）、`lcp <src> <dst>`、`lmv <src> <dst>`、`!<cmd>` / `lexec <cmd>`（本机受控命令）、`shell`（进入远端交互 SSH）、`exec <cmd>`（远端单次执行）；**上述扩展命令 100% 经 `core/engine` 能力门控、`ScopedRootFS` 与 `blocked_patterns` 校验，零绕过** |
 | **控制** | `help [command]`（或 `?`）、`exit` / `quit` / `bye` |
 
 ## 4. 诚实安全与原子语义边界

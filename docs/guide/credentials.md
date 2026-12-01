@@ -96,10 +96,19 @@ xops creds enroll-key --id id-deploy --user deploy \
 # 3. 为指定节点绑定 sudo/su/doas 提权密码引用
 xops creds set-node-privilege --node web-01 --store offline
 
-# 4. 原子轮换旧凭据：写入新凭据并校验 -> 全图替换全部 5 类引用位置 -> 删除旧凭据
+# 4. 为已有身份录入 RFC 6238 TOTP（隐藏交互采密 -> 自动生成规范 otpauth:// URI，零明文 CLI 参数）
+xops creds enroll-totp id-app --store offline --issuer Corp --account app@prod --algorithm SHA1 --digits 6 --period 30
+
+# 5. 为已有身份挂载 keyboard-interactive 质询规则（secret_ref | command | login_password | totp）
+xops creds enroll-challenge id-app --rule-kind secret_ref --pattern '(?i)passcode:' --secret-ref offline/app-otp --name otp-rule
+xops creds enroll-challenge id-app --rule-kind command --pattern '(?i)hardware token:' --command /usr/local/bin/yubi-otp --timeout 10s
+
+# 6. 原子轮换旧凭据：写入新凭据并校验 -> 全图替换全部 5 类引用位置 -> 删除旧凭据
 xops creds rotate offline/old-pass --store offline
 xops creds rotate offline/old-pass --new-ref keychain/new-pass --expected-revision <rev>
 ```
+
+> **离线库全生命周期运维**：针对 `offline_aead` 存储，XOps v2 还提供 `creds inspect`、`creds rewrap`（修改主口令或切换 `passphrase <-> key_file` 并同步 CAS 更新 `config.yaml`）、`creds reencrypt`（DEK 世代轮换）、`creds clone`、`creds restore` 与 `creds prune`，完整用法请参阅 [离线加密凭据库](./offline-store)。此外，XOps v2 永久不内置 `pass` 直连后端，需对接 `pass` 时请统一使用下方 `external_helper` 协议。
 
 ## 3. VaultSagaFSM 与 `UncertainDurability` 安全准则
 

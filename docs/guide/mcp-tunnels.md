@@ -2,18 +2,19 @@
 
 在 XOps v2 中，`tunnel` 是内置 MCP 服务端的 7 大标准判别式工具之一，在 **`stdio`** 与 **Streamable HTTP** 两种传输模式下均完整可用。通过 `tunnel` 工具，AI 助手可以在安全护栏和审计约束下创建、检查与关闭 SSH 端口转发、动态 SOCKS5、StreamLocal Unix 套接字、TUN 隧道以及 ControlMaster 多路复用会话。
 
-## 1. 支持的 8 个操作（`action`）
+## 1. 支持的 9 个操作（`action`）
 
 | 类别 | `action` | 功能 |
 | --- | --- | --- |
-| **转发管理** | `start_forward` | 建立受管转发并返回带世代校验的 `handle` / `handle_token` |
+| **转发管理** | `start_forward` | 建立受管转发并返回带世代校验的 `handle` / `handle_token`（支持 `request_id` 幂等与 `ttl_seconds` 自动回收） |
 | | `inspect_forward` | 查询受管转发的实时绑定地址与状态 |
 | | `stop_forward` | 停止并释放指定受管转发句柄 |
-| **ControlMaster 复用** | `start_mux` | 启动并托管 ControlMaster 多路复用主控会话 |
+| **ControlMaster 复用** | `start_mux` | 启动并托管 ControlMaster 多路复用主控会话（支持 `request_id` 幂等与 `ttl_seconds` 自动回收） |
 | | `inspect_mux` | 查询受管 ControlMaster 主控会话状态 |
 | | `stop_mux` | 停止并释放受管 ControlMaster 主控会话 |
 | | `probe_mux` | 探测指定 `socket_path` / 目标的外部或既有 ControlMaster 存活状态 |
 | | `control_mux` | 向活跃 ControlMaster 发送控制命令（`mux_action`: `check` \| `forward` \| `cancel` \| `exit` \| `stop`） |
+| **全局检视** | `list` | 列出当前 MCP 服务端全部活跃的受管转发与 ControlMaster 句柄（含 `request_id`、`created_at` 与 `expires_at`） |
 
 ## 2. 转发类型与调用示例
 
@@ -71,9 +72,29 @@
 }
 ```
 
-### 检查与关闭转发
+### 检查、列举与关闭转发
 
-使用 `start_forward` 返回的 `handle` 或 `handle_token` 精确操作该世代会话：
+使用 `action: "list"` 可随时盘点全部活跃受管隧道，或使用 `start_forward` 返回的 `handle` / `handle_token` 精确操作该世代会话；在 `start_forward` / `start_mux` 中传入可选 `request_id`（`1..128` 字符，256 条有界幂等表，绑定参数摘要防漂移）与 `ttl_seconds`（`1..86400`，托管 `conc.Nursery` 到期自动回收并记录审计与事件）可防重复建链并保障自动过期清理：
+
+```json
+{
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "local",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:18080",
+  "target_kind": "tcp",
+  "target_addr": "127.0.0.1:80",
+  "request_id": "web01-http-preview-1",
+  "ttl_seconds": 600
+}
+```
+
+```json
+{
+  "action": "list"
+}
+```
 
 ```json
 {

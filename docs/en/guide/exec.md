@@ -1,6 +1,6 @@
 # Command Execution and Batch Runs
 
-`xops exec` handles single-target remote commands, single-target privilege escalation (`sudo`/`su`/`doas`), and concurrent multi-node batch execution with strict launch-profile validation and 3-state execution outcome tracking.
+`xops exec` handles single-target remote commands, single-target and batch privilege escalation (`sudo`/`su`/`doas`), script execution (`--shell <file|->` and piped stdin scripts), and concurrent multi-node batch execution with strict launch-profile validation and 3-state execution outcome tracking.
 
 ## 1. Single-Target Execution
 
@@ -21,13 +21,14 @@ xops exec --json web-01 -- hostname
 
 > Captured output defaults to **4 MiB** (configurable up to **64 MiB**) and command text is capped at **1 MiB**. Truncated captures explicitly set `truncated: true`. Place `--lang <en|zh>` and `--json` before `<target>` and `--` so remote command flags (e.g. `xops exec --lang zh web-01 -- echo --lang=fr`) pass through untouched; `--json` keys, `outcome_kind`, `do_not_retry`, and `error_code` remain invariant canonical English.
 
-## 2. Privilege Escalation (Single Target)
+## 2. Privilege Escalation (Single Target & Batch)
 
-Single-target `xops exec` supports shortcut flags `--sudo` / `--su` / `--doas` as well as full policy flags `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (shortcut flags cannot be mixed with `--privilege*` policy flags):
+Both single-target and batch `xops exec` support shortcut flags `--sudo` / `--su` / `--doas` as well as full policy flags `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (shortcut flags cannot be mixed with `--privilege*` policy flags):
 
 ```bash
-# Non-interactive escalation using a Vault secret reference (recommended)
+# Non-interactive escalation using a Vault secret reference (recommended; full concurrency in batch mode)
 xops exec --sudo --password-ref offline/web01-sudo web-01 -- systemctl status nginx
+xops exec --tags web --concurrency 5 --sudo --password-ref offline/fleet-sudo -- systemctl reload nginx
 
 # Auto-detected escalation (auto) or custom su/doas password prompt regex
 xops exec --privilege auto --password-ref offline/web01-sudo web-01 -- id
@@ -37,17 +38,47 @@ xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --pass
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo web-01 -- id
 xops exec --privilege none web-01 -- id
 
-# Prompt interactively for the privilege password (zero plaintext CLI flags)
+# Prompt interactively for the privilege password (zero plaintext CLI flags; sequential single-goroutine in batch mode)
 xops exec --sudo --prompt-password web-01 -- cat /etc/shadow
+xops exec --nodes web-01,web-02 --sudo --prompt-password -- systemctl status nginx
 xops exec --su --prompt-password web-01 -- id
 xops exec --doas --prompt-password web-01 -- id
 ```
 
 - **Persisted Node Privilege Policy**: When a managed node configures `privilege` (`method` / `non_interactive` / `prompt_pattern`) and/or `privilege_password_ref` in `config.yaml` (via `xops hosts create-node`/`update-node --privilege ...` and `xops creds set-node-privilege --node <id> --store <store>`), `xops exec` inherits them automatically unless overridden; pass `--privilege none` to explicitly opt out for a single invocation.
 - **`--privilege-prompt-pattern` Boundary**: Allowed **only** for `su` and `doas` (rejected on `sudo`/`none`/`auto`); must be a valid RE2 pattern (`<= 256` bytes), evaluated strictly within a bounded **4 KiB** auth-header window where `readyToken` takes precedence.
-- **Batch Mode Restriction**: Batch `xops exec` forbids `--sudo`/`--su`/`--doas` and active `--privilege` flags; use single-target invocations or [Playbook v2](./automation) (`settings.privilege`, step-level `privilege`, or `xops playbook run --privilege ...`) for multi-host orchestration.
+- **Batch Escalation Concurrency Contract**: Batch runs using `--password-ref`, persisted node `privilege_password_ref`, or `--privilege-non-interactive` execute at full `--concurrency N`; batch runs using `--prompt-password` (without `--password-ref`) prompt once and execute sequentially in a single goroutine (`effective concurrency = 1`) to uphold the single-goroutine `SecretBox` invariant with zero TTY contention.
 
-## 3. Concurrent Batch Execution
+## 3. Script Execution (`--shell <file|->` and Piped Stdin)
+
+`xops exec` can run local script files or piped stdin scripts (capped at **1 MiB**, with automatic `#!` shebang interpreter detection, compatible with batch selectors and privilege escalation):
+
+```bash
+# Run a local script file (--shell must appear before the target; mutually exclusive with positional command and -t/-tt PTY)
+xops exec --shell ./scripts/check.sh web-01
+xops exec --tags web --concurrency 5 --shell ./scripts/check.sh
+
+# Explicitly read script text from stdin (--shell -)
+cat ./scripts/check.sh | xops exec --shell - web-01
+
+# Auto-enter stdin script mode when positional command is omitted and stdin is piped (non-TTY)
+printf '#!/usr/bin/env bash\nuname -a\n' | xops exec --tags web
+
+# Preserve standard stdin passthrough whenever a positional command is given
+cat ./data.txt | xops exec web-01 -- grep ERROR
+```
+
+| `--shell` Flag | Positional Command | `stdin` Is TTY? | Effective Behavior |
+| --- | --- | --- | --- |
+| `--shell <path>` | Must be empty | Any | Reads local script via `OperatorReadFS` (`<= 1 MiB`) and executes in script mode |
+| `--shell -` | Must be empty | Any | Reads `stdin` until EOF (`<= 1 MiB`) and executes in script mode |
+| Omitted | **Non-empty** | Non-TTY (piped) | Preserves standard command mode and forwards `stdin` to the remote command |
+| Omitted | **Empty** | Non-TTY (piped) | Auto-enters `stdin` script mode (empty input returns exit code `2`) |
+| Omitted | **Empty** | TTY | Fails closed with usage error (exit code `2`) |
+
+> **Note**: `-I` / `--ifile` host list files are permanently unsupported; use `--all`/`--nodes`/`--tags`/`--exclude-*` or `xops config import`.
+
+## 4. Concurrent Batch Execution
 
 Passing `--all`, `--nodes`, `--tags`, or multiple `--target` values switches `xops exec` into concurrent batch mode:
 
@@ -80,7 +111,7 @@ xops exec --target web-01 --target deploy@192.0.2.20 --json -- hostname
 | `--stream` | Stream live node-prefixed stdout/stderr lines |
 | `--out-dir <dir>` | Write per-node stdout/stderr logs inside a `ScopedRootFS` directory |
 
-## 4. Launch Profile Matrix (`LaunchProfile`) & 6-Level Inheritance
+## 5. Launch Profile Matrix (`LaunchProfile`) & 6-Level Inheritance
 
 By default, `xops exec` runs in **`interpreter: server` + `login: inherit`** passthrough mode, sending the command directly to the remote SSH shell with **zero Bash prerequisite** (works cleanly on Alpine, zsh, fish, csh/tcsh, and Windows OpenSSH).
 
@@ -103,7 +134,7 @@ xops exec --dialect cmd --interpreter cmd win-01 -- 'ver'
 
 > Partially specified profiles are completed deterministically (e.g. `--interpreter bash` implies `dialect=posix, login=disabled`). Invalid combinations (such as `sh` with `login=login`, or `raw` with a non-`server` interpreter) fail closed with exit code `2` (`usage_error`). In Playbook `script` actions, `csh` / `tcsh` with non-empty `args` fails closed (`ErrUnsupportedExecutionCombination`).
 
-## 5. Three-State Execution Outcomes & Exit Codes
+## 6. Three-State Execution Outcomes & Exit Codes
 
 XOps v2 models every remote execution as a closed 3-state sum type (`ExecutionOutcome`):
 

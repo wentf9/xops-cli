@@ -8,7 +8,7 @@
 - **原因与处置**：
   1. XOps v2 仅支持 `~/.xops/config.yaml`（`XOPS_HOME` 可覆写），强制 **`version: 2`** 与 `KnownFields(true)`，100% 不读取 v1 `xops_config.yaml` 或明文密码字段。若你正在从旧版升级，请使用独立迁移工具 **`xops-migrate`**（先跑 `xops-migrate plan` 审查再执行 `apply`），并在验收后归档移走旧 `xops_config.yaml` 以消除 `legacy_config_detected` 告警，详见 [从旧版升级至 v2](../guide/migration)。
   2. 请对照 [配置 Schema v2 参考](../reference/config) 修正字段名，或使用 `xops config import --format openssh|csv` 重新生成规范资产。
-  3. 确保 `~/.xops` 目录权限为仅当前用户可访问（Unix `0700`，Windows 为受保护 Owner-Only DACL），且不要将 `policy.guardrail.audit_log` 直接放在裸 `$HOME` 根目录。
+  3. 确保 `~/.xops` 目录权限为仅当前用户可访问（Unix `0700`，Windows 为受保护 Owner-Only DACL），且不要将 `policy.guardrail.audit_log` 直接放在裸 `$HOME` 根目录；可先运行 `xops doctor --fix --dry-run` 预览，确认后执行 `xops doctor --fix --yes --class permissions,audit_reconcile,vault_prune,key_fingerprint` 执行 4 类确定性安全修复。
 
 ## 2. MCP 模式下 `AuthPrivateKey` 报错 `ErrSignerUnavailable`
 
@@ -30,7 +30,8 @@
 
 - **离线凭据库（`offline_aead`）**：
   - `Uninitialized`：请执行 `xops creds init [--store <name>]` 初始化（**切勿在已有 `items/*.enc` 的目录删掉 `vault.meta.json` 重新初始化**）。
-  - `Locked`：离线库解锁态仅保存在当前进程内存中；无人值守批处理或只读 MCP 服务可配置 `unlock: key_file`（配合 32B Owner-Only `vault.key`，须 `0600` / Windows Owner-Only DACL 且位于 MCP 沙箱外），或改用 `os_keychain`、`external_helper`、`ssh-agent`。
+  - `Locked`：离线库解锁态仅保存在当前进程内存中；无人值守批处理或只读 MCP 服务可配置 `unlock: key_file`（配合 32B Owner-Only `vault.key`，须 `0600` / Windows Owner-Only DACL 且位于 MCP 沙箱外，或使用 `xops creds rewrap --mode key_file --key-file ~/.xops/vault.key` 在线切换并同步 `config.yaml`），或改用 `os_keychain`、`external_helper`、`ssh-agent`。
+  - 维护巡检与清理：可使用 `xops creds inspect` 检查 KDF 参数与 DEK 世代（`generation == 0` 可通过 `xops creds reencrypt` 平滑升至 `generation 1`）；中断维护后的临时文件可通过 `xops creds prune --dry-run` / `xops creds prune` 或 `xops doctor --fix --yes --class vault_prune` 安全清理。
 - **Linux `os_keychain`**：需要用户 D-Bus 会话总线（`DBUS_SESSION_BUS_ADDRESS`）与运行中的 Secret Service（如 GNOME Keyring / KWallet）。在无桌面 SSH/容器环境中，请改用 `offline_aead` 或 `external_helper`。
 - **macOS `os_keychain`（`-25293` / `-25308`）**：升级后新二进制的代码签名（CDHash）发生变化时，macOS Keychain 访问控制列表（ACL）可能拒绝静默读取旧条目并报错 `-25293`（`errSecAuthFailed`）或 `-25308`（`errSecInteractionNotAllowed`）。请在桌面会话中于系统弹窗点击“始终允许”，或在“钥匙串访问”调整条目访问控制，或迁移至 `offline_aead`（详见 [从旧版升级至 v2](../guide/migration)）。
 

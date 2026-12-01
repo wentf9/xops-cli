@@ -77,11 +77,15 @@ xops mux exit -S /tmp/xops-mux-web01.sock --json web-01
 - Explicit `-S` on `mux check/info/channels/forward/cancel/proxy/stop/exit`, `xops exec -S`, and `ssh -O` uses the socket path **verbatim** without expanding `~` or `%C`. Either pass a concrete literal socket path (such as `/tmp/xops-mux-web01.sock`) or configure `options.control.path: "~/.xops/mux-%C"` in `config.yaml` and omit `-S`.
 - OpenSSH `-O` and `xops mux` text control receipts (`mux check: master running (pid=...)`, `mux <action>: ok`) remain canonical English regardless of `--lang` or `XOPS_LANG`.
 
-## MCP Equivalent (`tunnel` tool)
+## MCP Equivalent (`tunnel` tool — 9 Actions)
 
 In MCP mode (both `stdio` and Streamable HTTP), use the `tunnel` tool with generation-bound `handle` / `handle_token` (tool descriptions, JSON Schemas, `approval_challenge` fields, and error payloads remain invariant canonical English regardless of `--lang` or `XOPS_LANG`):
 - **Forwards**: `start_forward` (`direction`: `local` | `remote` | `dynamic` | `tun`, `bind_kind`/`target_kind`: `tcp` | `unix`), `inspect_forward`, `stop_forward`.
 - **ControlMaster**: `start_mux`, `inspect_mux`, `stop_mux`, `probe_mux`, `control_mux` (`mux_action`: `check` | `forward` | `cancel` | `exit` | `stop`). Note: `start_mux` expands `~`/`%C`, whereas `probe_mux` and `control_mux` treat explicit `socket_path` verbatim—pass the concrete expanded `socket_path` returned by `start_mux` (or omit `socket_path` when `options.control.path` is configured).
+- **Listing, Idempotency & Auto-Reclaim**:
+  - `list`: enumerates all active managed forwards and mux sessions (`kind`, `handle_token`, `target`, `bound_addr`, `socket_path`, `request_id`, `created_at`, `expires_at`).
+  - `request_id` (`1..128` chars on `start_forward`/`start_mux`): bounded 256-entry idempotency table with `specDigest` drift detection; active handle replays return the same handle, while closed handles fail closed.
+  - `ttl_seconds` (`1..86400` on `start_forward`/`start_mux`): managed `conc.Nursery` auto-teardown with audit and event logging, returning `expires_at`.
 - **MCP tunnel hardening (mandatory constraints)**:
   - `-L` / `-D` local Unix sockets must reside inside `TransferRoot` or `ArtifactRoot` with forced `StreamLocalBindUnlink=no` and kernel anti-symlink confinement (`osfs.ConfineRoot`).
   - Local TCP binds must use an explicit loopback address (non-loopback binds denied).

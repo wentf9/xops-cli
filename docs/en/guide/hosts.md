@@ -43,6 +43,10 @@ xops hosts resolve web-01
 xops hosts resolve --resolve-dns web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
+# Actively probe remote shell/interpreter and optional privilege method (read-only by default; --save CAS-updates managed nodes)
+xops hosts probe web-01
+xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
+
 # Run Tarjan strongly-connected-components DAG validation across all jump routes
 xops hosts validate-dag
 
@@ -77,6 +81,13 @@ xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
   --dialect posix --interpreter bash --login disabled \
   --privilege auto --priv-password-ref offline/web01-sudo
+
+# Create a 3-entity bundle and verify connectivity before committing via CAS (add-node aliases create-node)
+xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
+
+# Or remember a verified target directly during ssh / scp / sftp (CLI-only, zero plaintext passwords, refuses overwriting existing nodes)
+xops ssh --remember --alias edge-02 deploy@192.0.2.51
+
 xops hosts update-node --id web-01 --host h-web1 --identity id-key \
   --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
 

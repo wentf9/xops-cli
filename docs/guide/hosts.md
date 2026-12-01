@@ -43,6 +43,10 @@ xops hosts resolve web-01
 xops hosts resolve --resolve-dns web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
+# 主动探测远端 Shell / 解释器与可选提权工具（默认严格只读；仅传 --save 时对受管节点 CAS 写回元数据）
+xops hosts probe web-01
+xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
+
 # 使用 Tarjan 强连通算法校验跳板机 DAG（检出环路与最大跳板深度）
 xops hosts validate-dag
 
@@ -77,6 +81,13 @@ xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
   --dialect posix --interpreter bash --login disabled \
   --privilege auto --priv-password-ref offline/web01-sudo
+
+# 一步创建三实体并在实测 SSH 首连验证通过后再原子 CAS 入库（add-node 为 create-node 别名）
+xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
+
+# 或在日常 ssh / scp / sftp 首次建连成功时直接记忆建档（仅显式 CLI 可用，零明文密码，拒绝覆盖同名节点）
+xops ssh --remember --alias edge-02 deploy@192.0.2.51
+
 xops hosts update-node --id web-01 --host h-web1 --identity id-key \
   --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
 

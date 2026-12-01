@@ -2,7 +2,7 @@
 
 > **关联设计规范**：[XOps v2 剩余全功能对等与交互体验补齐设计规范（ADR-020）](./v2-feature-parity-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [v1 vs v2 功能差异分析](./v2-feature-diff.md) · [ADR-019 实施计划](./v2-openssh-compat-implementation-plan.md) · [本地多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **基线与计划状态**：起步基线 `refactor/v2-architecture`（锁 `core/v1.3.2` @ `71c4e51d`） · **计划定稿草案 v1.2（双路独立架构师最终复核收敛版，待用户确认后启动 Phase P0）**
+> **基线与计划状态**：起步基线 `refactor/v2-architecture`（锁 `core/v1.3.2` @ `71c4e51d`） · **已实施完成（Phase P0–P5 全量交付，`core/v1.4.0` 打标 `38574219` / 根 `go.mod` 锁版 `c1d75cde`，0 `replace`）**
 
 > [!IMPORTANT]
 > **执行铁律、渐进兼容、双路对抗评审与锁版时机（v1.2 校准）**

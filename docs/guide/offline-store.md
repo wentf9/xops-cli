@@ -6,7 +6,7 @@ XOps v2 内置的离线加密凭据库（`kind: offline_aead`）专为无桌面�
 
 `offline_aead` 支持两种主密钥派生（KEK）解锁模式：
 
-- **`unlock: passphrase`（默认）**：采用 **Argon2id**（默认生产参数：`time = 3`、`memory = 64 MiB`、`threads = 1`、16 字节加密安全随机盐值、派生 32 字节 KEK）；架构上支持隔离 KDF 子进程派生以防止大内存 KDF 驻留主进程堆。
+- **`unlock: passphrase`（默认）**：采用 **Argon2id**（默认生产参数：`time = 3`、`memory = 64 MiB`、`threads = 1`、16 字节加密安全随机盐值、派生 32 字节 KEK）。生产二进制默认通过四平台自重入子进程 **`--kdf-helper`** 隔离执行 Argon2id（在 `i18n.LoadCatalog()` 之前最前置分发，零触碰 `XOPS_HOME`，不依赖 Linux cgroup），防止大内存 KDF 工作集驻留主进程堆。
 - **`unlock: key_file`（无头密钥文件模式）**：经 `core/osfs.ReadVerifiedPrivateFile` 严格校验属主与权限（Unix `0600`、Windows 受保护 Owner-Only DACL）读取 32 字节密钥文件（如 `~/.xops/vault.key`），通过 **HKDF-SHA-256**（元数据标记 `kdf: "hkdf-sha256"`）派生 32 字节 KEK，可在无 TTY 的自动化批处理与只读 MCP 服务中安全冷启动解包，且严禁将 `key_file` 放入 MCP `transfer_root`/`artifact_root` 沙箱内。
 - **信封加密（DEK 包装）**：初始化时生成 32 字节随机数据加密密钥（DEK），使用 KEK 经 **XChaCha20-Poly1305 AEAD**（24 字节随机 Nonce + 域分离 AAD `xops-vault-v2:dek`）加密包装后存入 `vault.meta.json`。
 - **条目级 AEAD 加密**：每条机密单独生成 24 字节随机 Nonce，使用 DEK 经 XChaCha20-Poly1305 加密，附加域分离 AAD `xops-vault-v2:item:<store>/<item>`，杜绝跨条目密文移花接木。
@@ -71,9 +71,35 @@ xops doctor --check-vault --json
 > - 在长驻进程（如 TUI 或常驻引擎宿主）内解锁一次即可持续使用，直至达到 `unlock_idle_ttl` 自动锁定、显式 `lock` 或进程退出；
 > - 对于短生命周期无人值守 CLI 批处理或 MCP 服务，可采用 **`offline_aead` 配合 `unlock: key_file`**（MCP 运行时强制所有 Vault 为 `read_only: true` 并为未设 TTL 的 `key_file` 存储注入默认 `5m` 空闲自动锁定），也可选用 **`os_keychain`**、**`external_helper`**，或对 SSH 私钥认证直接使用 **`ssh-agent`**。
 
-## 4. 备份与恢复
+## 4. 全生命周期运维命令（`inspect` / `rewrap` / `reencrypt` / `clone` / `restore` / `prune`）
 
-- **完整备份**：在无写操作并发期间备份整个 `~/.xops/vault/` 目录（必须同时包含 `vault.meta.json` 与 `items/*.enc`）以及 `~/.xops/config.yaml`。
+XOps v2 为 `offline_aead` 提供完整的在线安全运维命令族（全部支持 `--store <name>` 与 `--json`，全部写运维操作均过 `CapMutate` / `RiskDangerous` 门控与跨进程 `LockExclusive` 锁，日常 `PutAndVerify`/`Delete` 持 `LockShared` 互斥防竞态）：
+
+```bash
+# 1. 只读检查元数据、KDF 参数、当前 DEK 世代（generation）、条目计数与残余垃圾文件
+xops creds inspect --store offline --json
+
+# 2. 修改主口令、调优 Argon2id 参数，或无损切换 passphrase <-> key_file（同步 CAS 更新 config.yaml）
+xops creds rewrap --store offline
+xops creds rewrap --store offline --mode passphrase --kdf-time 4 --kdf-memory 131072 --kdf-threads 2
+xops creds rewrap --store offline --mode key_file --key-file ~/.xops/vault.key
+
+# 3. 轮换数据加密密钥（DEK）并原子重加密全部条目（向前兼容 generation == 0 老库平滑升至 generation 1）
+xops creds reencrypt --store offline --dry-run
+xops creds reencrypt --store offline --expected-generation 0
+
+# 4. 原子克隆备份与受控恢复（均经 ScopedRootFS 沙箱与元数据完整性校验）
+xops creds clone --store offline --dest ./vault-backup --overwrite
+xops creds restore --store offline --src ./vault-backup --force
+
+# 5. 清理中断运维残留的临时/旧世代文件（严格保护活跃 .lock 旁路锁文件）
+xops creds prune --store offline --dry-run
+xops creds prune --store offline
+```
+
+### 运维与灾备守则
+
+- **向前兼容 `generation == 0`**：早期 v2 初始化的离线库（`vault.meta.json` 缺省 `generation == 0`）可直接运行 `xops creds reencrypt` 平滑升级至 `generation == 1`，全过程支持中断后自恢复与 `prune` 清理。
 - **严禁覆盖重新初始化**：切勿在已有密文的目录上删除 `vault.meta.json` 后重新 `xops creds init`——新生成的随机 DEK 将无法解密任何旧条目密文。
 - **主口令遗失不可恢复**：`offline_aead` 零后门设计，主口令遗失后无法找回密文，只能重新录入新凭据并轮换远端主机密码。
 

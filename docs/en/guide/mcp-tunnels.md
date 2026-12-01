@@ -2,18 +2,19 @@
 
 In XOps v2, `tunnel` is one of the 7 first-class discriminated MCP tools and works identically over both **`stdio`** and **Streamable HTTP** transports. It enables AI assistants to create, inspect, and close local/remote/dynamic SOCKS5/StreamLocal/TUN forwards and ControlMaster multiplexers under full guardrail and audit enforcement.
 
-## 1. Eight Supported Actions (`action`)
+## 1. Nine Supported Actions (`action`)
 
 | Category | `action` | Purpose |
 | --- | --- | --- |
-| **Port & TUN Forwarding** | `start_forward` | Open a managed forward and return a generation-bound `handle` / `handle_token` |
+| **Port & TUN Forwarding** | `start_forward` | Open a managed forward and return a generation-bound `handle` / `handle_token` (supports `request_id` idempotency and `ttl_seconds` auto-reclaim) |
 | | `inspect_forward` | Inspect bound address and live state of a managed forward |
 | | `stop_forward` | Stop and release a managed forward handle |
-| **ControlMaster Mux** | `start_mux` | Start a managed ControlMaster multiplexer session |
+| **ControlMaster Mux** | `start_mux` | Start a managed ControlMaster multiplexer session (supports `request_id` idempotency and `ttl_seconds` auto-reclaim) |
 | | `inspect_mux` | Inspect a managed ControlMaster session |
 | | `stop_mux` | Stop and release a managed ControlMaster session |
 | | `probe_mux` | Probe liveness of an existing ControlMaster socket |
 | | `control_mux` | Send a control command (`mux_action`: `check` \| `forward` \| `cancel` \| `exit` \| `stop`) |
+| **Inventory** | `list` | List all active managed forwards and ControlMaster sessions (including `request_id`, `created_at`, and `expires_at`) |
 
 ## 2. Forwarding Modes and Examples
 
@@ -71,9 +72,29 @@ In XOps v2, `tunnel` is one of the 7 first-class discriminated MCP tools and wor
 }
 ```
 
-### Inspect and Stop
+### List, Inspect, Idempotency, TTL, and Stop
 
-Pass the `handle` or `handle_token` returned by `start_forward`:
+Call `action: "list"` to enumerate all active managed tunnels, or pass the `handle` / `handle_token` returned by `start_forward`. On `start_forward` and `start_mux`, optional `request_id` (`1..128` chars, bounded 256-entry idempotency table with `specDigest` drift detection) prevents duplicate tunnels across retries, and `ttl_seconds` (`1..86400`) schedules automatic teardown via a managed `conc.Nursery` with audit and event logging:
+
+```json
+{
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "local",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:18080",
+  "target_kind": "tcp",
+  "target_addr": "127.0.0.1:80",
+  "request_id": "web01-http-preview-1",
+  "ttl_seconds": 600
+}
+```
+
+```json
+{
+  "action": "list"
+}
+```
 
 ```json
 {

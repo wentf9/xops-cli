@@ -85,8 +85,8 @@ cli.help.ssh: |
 cli.help.exec: |
   用法：
     xops exec [选项] <目标> [--] <命令 [参数...]>
-    xops exec [选项] <目标> --shell <shell>    # 从 stdin 读取脚本执行
-    xops exec [选项] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <shell> | -- <命令 [参数...]>]
+    xops exec [选项] --shell <file|-> <目标>       # 执行本地脚本文件或 stdin（'-'）
+    xops exec [选项] [--shell <file|->] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <命令 [参数...]>]
 
   选项：
     -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  标准 OpenSSH 连接、主控套接字与伪终端选项
@@ -103,7 +103,7 @@ cli.help.exec: |
     --out-dir <dir>           将各节点 stdout/stderr 写入 ScopedRootFS 沙箱目录
     --max-output-bytes <n>    单节点最大捕获输出字节数
     --timeout <duration>      单命令执行超时时长（如 30s、5m）
-    --shell <shell>           使用指定 Shell 执行 stdin 脚本（与位置命令及 PTY 互斥）
+    --shell <file|->          通过远端 Shell 执行本地脚本文件或 stdin（'-'，与位置命令及 PTY 互斥）
     --dialect <dialect>       启动方言：posix | fish | csh | powershell | cmd | raw
     --interpreter <interp>    解释器：server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
     --login <mode>            登录模式：disabled | login | inherit

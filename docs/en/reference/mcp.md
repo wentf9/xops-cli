@@ -12,8 +12,8 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 | `terminal_exec` | Single exec, privileged exec, two-stage shell probe, concurrent batch exec, and Playbook v2 runs | `exec`, `exec_privileged`, `probe_shell`, `batch_exec`, `run_playbook` |
 | `terminal_session` | Cross-request persistent PTY managed session lifecycle | `open`, `read`, `write`, `resize`, `signal`, `inspect`, `close` |
 | `file` | Remote SFTP atomic read/write, FSTAT-anchored patch, rename, and directory mutations (0 `OperatorReadFS`) | `read`, `write`, `patch`, `stat`, `rename`, `list`, `mkdir`, `remove`, `removedir` |
-| `transfer` | Resumable streaming transfer control plane up to 10 GiB (paired with `/transfers/{id}/stream`) | `start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect` |
-| `tunnel` | SSH port/StreamLocal/TUN forwarding and ControlMaster multiplexer management | `start_forward`, `inspect_forward`, `stop_forward`, `start_mux`, `inspect_mux`, `stop_mux`, `probe_mux`, `control_mux` |
+| `transfer` | Resumable streaming transfer control plane up to 10 GiB (paired with `/transfers/{id}/stream`) and one-shot sandboxed `upload`/`download` (10 actions) | `start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect`, `upload`, `download` |
+| `tunnel` | SSH port/StreamLocal/TUN forwarding, ControlMaster multiplexer management, and active tunnel listing (9 actions) | `start_forward`, `inspect_forward`, `stop_forward`, `start_mux`, `inspect_mux`, `stop_mux`, `probe_mux`, `control_mux`, `list` |
 | `gui` | POSIX-validated remote GUI actions, pure-Go decompression-bomb-safe screenshots, and managed X11/VNC tunnels (0 `OperatorReadFS`) | `exec`, `open_session`, `inspect_session`, `close_session` |
 
 ## 2. Parameter Summary by Tool
@@ -28,6 +28,7 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 
 - Targets: `target`, `targets`, `selector`, `exclude_nodes`, `exclude_tags`
 - Execution: `command`, `work_dir`, `env`, `stdin`, `timeout`, `max_output_bytes`, `pty`, `term` (propagates managed node `Node.execution` and top-level `execution:` across the 6-level inheritance chain)
+- Output folding & dual-mode spill (ADR-020): `max_inline_bytes` (`1024..262144`, default `16384`), `spill_mode` (`local_artifact` (default, writes `0600` `exec-<artifact_id>.log` inside `--artifact-root` via `ScopedRootFS`; degrades to `truncate_only` if `--artifact-root` is unset) \| `remote_cache` (writes `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600` inside the same single-approval `gate`+`lease` scope) \| `truncate_only`); oversized outputs return a head+tail preview with `folded`, `total_bytes`, `total_lines`, `artifact_id`, `artifact_path`, and non-fatal `spill_error` on spill I/O failure while preserving `ExecutionOutcome`
 - Escalation: `privilege_method` (`sudo` \| `su` \| `doas` \| `auto`; omitting it inherits the target node's persisted `Node.privilege`, including `auto`/`non_interactive`/`prompt_pattern`), `target_user`, `non_interactive`, `password_ref` (omitting it inherits `Node.privilege_password_ref`; MCP always enforces `PromptPassword=false` and `strict_agent` `RiskDangerous` gating)
 - Batch & Playbook: `concurrency`, `fail_fast`, `playbook` (Playbook v2 JSON object supporting `settings`, step `privilege`, and safe `retries`/`retry_delay`), `extra_vars`, `paths`, `recursive_paths`
 
@@ -39,18 +40,20 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 ### `file`
 
 - Paths & content: `target` (required), `path`, `old_path`, `new_path`, `content` / `content_b64`
-- Anchored patching: `edits` (`[{ old_text, new_text, replace_all? }]`), `expected_anchor`, `expected_digest`
+- Line-range reads (`action: "read"`, ADR-020): `start_line` (`>= 1`), `end_line` (`>= start_line`), `line_numbers` (`bool`), returning `total_lines`, `returned_start_line`, `returned_end_line`, and `truncated`
+- Single-lease directory trees (`action: "stat"`, ADR-020): `tree_depth` (`0..2`, default `0` returns single-entry `stat`), `max_entries` (`1..500`, default `100`), `ignore_patterns` (defaults to `.git`, `node_modules`, `__pycache__`, `.venv`, `dist`, `target`), scanned over one SFTP session with one audit entry
+- Anchored patching (`action: "patch"`): `edits` (`[{ old_text, new_text, replace_all?, fuzzy_indent? }]`; `fuzzy_indent` fails closed on ambiguous matches), `expected_anchor`, `expected_digest`; `.json` files undergo pure in-memory JSON validation and return a non-fatal `lint_warning` when invalid
 - Flags: `perm` (`1..511`), `no_clobber`, `create_parents`, `follow_symlinks`, `max_bytes`
 
 ### `transfer`
 
-- Setup: `target`, `direction` (`upload` \| `download`), `transfer_id`, `handle` / `handle_token`, `remote_path`, `local_dest` (relative inside `--transfer-root`), `total_bytes`, `expected_digest`
-- Chunks & commit: `offset`, `data_b64`, `max_chunk_bytes`, `no_clobber`, `preserve_times`, `perm`, `expected_anchor`
-- Recovery & abort: `reason`, `start_next_gen`, `prune_superseded`, `all`
+- Streaming WAL control plane (8 actions: `start`/`chunk`/`pull`/`commit`/`abort`/`resume`/`recover`/`inspect`): `target`, `direction` (`upload` \| `download`), `transfer_id`, `handle` / `handle_token`, `remote_path`, `local_dest` (relative inside `--transfer-root`), `total_bytes`, `expected_digest`, `offset`, `data_b64`, `max_chunk_bytes`, `no_clobber`, `preserve_times`, `perm`, `expected_anchor`, `reason`, `start_next_gen`, `prune_superseded`, `all`
+- One-shot sandboxed transfers (ADR-020 adds 2 actions: `upload` \| `download`): `target`, `local_path` (confined inside `--transfer-root` with `SymlinkReject`; fails closed when `--transfer-root` is unset), `remote_path`, `recursive`, `expand_into_dir`, `preserve_mode`, `preserve_times`, `resume`, `no_clobber`, `max_files` (`1..10000`), `max_bytes` (`1..2147483648`), `perm`, `expected_digest`
 
 ### `tunnel`
 
-- Forwards: `target`, `handle` / `handle_token`, `direction` (`local` \| `remote` \| `dynamic` \| `tun`), `bind_kind` / `target_kind` (`tcp` \| `unix`), `bind_addr`, `target_addr`, `tun_mode` (`point_to_point`; `ethernet` returns `unsupported`), `tun_local_unit`, `tun_remote_unit`
+- Forwards & listing (9 actions, adds `list`): `target`, `handle` / `handle_token`, `direction` (`local` \| `remote` \| `dynamic` \| `tun`), `bind_kind` / `target_kind` (`tcp` \| `unix`), `bind_addr`, `target_addr`, `tun_mode` (`point_to_point`; `ethernet` returns `unsupported`), `tun_local_unit`, `tun_remote_unit`
+- Idempotency & managed TTL (ADR-020, for `start_forward` / `start_mux`): `request_id` (`1..128` chars, bounded 256-entry idempotency table with `specDigest` drift detection; active handles replay identically, closed handles error), `ttl_seconds` (`1..86400`, managed `conc.Nursery` auto-reclaim with audit & event logging, returning `expires_at`); `action: "list"` returns active `tunnels` (`kind`, `handle_token`, `target`, `bound_addr`, `socket_path`, `request_id`, `created_at`, `expires_at`)
 - Multiplexing: `socket_path`, `control_master`, `control_persist`, `mux_action` (`check` \| `forward` \| `cancel` \| `exit` \| `stop`)
 - **MCP Hardening Constraints (ADR-019)**:
   - Enforces `DisallowForwardAgent=true`, `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions), `AllowFullAdHocTier4=false`, and `AllowDNSResolve=false` (zero outbound DNS canonicalization and no implicit upgrading of bare hosts to `openssh_virtual`).

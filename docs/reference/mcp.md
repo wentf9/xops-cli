@@ -12,8 +12,8 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 | `terminal_exec` | 单次执行、提权执行、两阶段 Shell 探测、并发批量执行与 Playbook v2 运行 | `exec`, `exec_privileged`, `probe_shell`, `batch_exec`, `run_playbook` |
 | `terminal_session` | 跨请求持久 PTY 受管会话生命周期管理 | `open`, `read`, `write`, `resize`, `signal`, `inspect`, `close` |
 | `file` | 远端 SFTP 原子读写、FSTAT 锚定补丁、重命名与目录变更（0 `OperatorReadFS`） | `read`, `write`, `patch`, `stat`, `rename`, `list`, `mkdir`, `remove`, `removedir` |
-| `transfer` | 最高 10 GiB 可恢复流式传输控制面（与 HTTP `/transfers/{id}/stream` 绑定） | `start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect` |
-| `tunnel` | SSH 端口转发（`-L`/`-R`/`-D`/StreamLocal/TUN）与 ControlMaster 复用管理 | `start_forward`, `inspect_forward`, `stop_forward`, `start_mux`, `inspect_mux`, `stop_mux`, `probe_mux`, `control_mux` |
+| `transfer` | 最高 10 GiB 可恢复流式传输控制面（与 HTTP `/transfers/{id}/stream` 绑定）及一次性沙箱 `upload`/`download`（10 动作） | `start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect`, `upload`, `download` |
+| `tunnel` | SSH 端口转发（`-L`/`-R`/`-D`/StreamLocal/TUN）、ControlMaster 复用管理与活跃隧道列表（9 动作） | `start_forward`, `inspect_forward`, `stop_forward`, `start_mux`, `inspect_mux`, `stop_mux`, `probe_mux`, `control_mux`, `list` |
 | `gui` | POSIX 强校验远端 GUI 动作、纯 Go 防炸弹截图压缩与受管 X11/VNC 隧道（0 `OperatorReadFS`） | `exec`, `open_session`, `inspect_session`, `close_session` |
 
 ## 2. 各工具核心参数摘要
@@ -28,6 +28,7 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 
 - 目标与选择：`target`、`targets`、`selector`、`exclude_nodes`、`exclude_tags`
 - 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`（透传受管节点 `Node.execution` 与顶层 `execution:` 6 级执行继承链）
+- 输出折叠与双轨落盘（ADR-020）：`max_inline_bytes`（`1024..262144`，默认 `16384`）、`spill_mode`（`local_artifact`（默认，经 `ScopedRootFS` 写 `--artifact-root` 下 `exec-<artifact_id>.log` `0600`；未配置 `--artifact-root` 自动降级 `truncate_only`）\| `remote_cache`（在同一 `gate`+`lease` 单次审批作用域内写 `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600`）\| `truncate_only`）；超限时返回头尾折叠预览、`folded`、`total_bytes`、`total_lines`、`artifact_id`、`artifact_path`，后置落盘失败降级为非致命 `spill_error` 保留原始 `ExecutionOutcome`
 - 提权：`privilege_method`（`sudo` \| `su` \| `doas` \| `auto`；省略时自动继承目标节点持久化 `Node.privilege` 含 `method=auto`/`non_interactive`/`prompt_pattern`）、`target_user`、`non_interactive`、`password_ref`（省略时继承节点 `privilege_password_ref`；MCP 边界恒保持 `PromptPassword=false` 并经 `strict_agent` `RiskDangerous` 门控审批）
 - 批处理与 Playbook：`concurrency`、`fail_fast`、`playbook`（Playbook v2 JSON 对象，支持 `settings`、步骤 `privilege` 与安全重试 `retries`/`retry_delay`）、`extra_vars`、`paths`、`recursive_paths`
 
@@ -39,18 +40,20 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 ### `file`
 
 - 路径与内容：`target`（必填）、`path`、`old_path`、`new_path`、`content` / `content_b64`
-- 原子补丁与锚定：`edits`（`[{ old_text, new_text, replace_all? }]`）、`expected_anchor`、`expected_digest`
+- 行号读取（`action: "read"`，ADR-020）：`start_line`（`>= 1`）、`end_line`（`>= start_line`）、`line_numbers`（`bool`），返回 `total_lines`、`returned_start_line`、`returned_end_line`、`truncated`
+- 单租约目录树（`action: "stat"`，ADR-020）：`tree_depth`（`0..2`，默认 `0` 仅返回单节点 `stat`）、`max_entries`（`1..500`，默认 `100`）、`ignore_patterns`（默认忽略 `.git`/`node_modules`/`__pycache__`/`.venv`/`dist`/`target`），单次 SFTP 会话完成扫描并只记一次审计
+- 原子补丁与锚定（`action: "patch"`）：`edits`（`[{ old_text, new_text, replace_all?, fuzzy_indent? }]`；开启 `fuzzy_indent` 时若存在多处歧义严格 fail-closed 拒绝）、`expected_anchor`、`expected_digest`；对 `.json` 文件在纯内存校验合法性并可选返回非致命 `lint_warning`
 - 权限与控制：`perm`（1..511）、`no_clobber`、`create_parents`、`follow_symlinks`、`max_bytes`
 
 ### `transfer`
 
-- 启动与元数据：`target`、`direction`（`upload` \| `download`）、`transfer_id`、`handle` / `handle_token`、`remote_path`、`local_dest`（`--transfer-root` 内相对路径）、`total_bytes`、`expected_digest`
-- 分片与提交：`offset`、`data_b64`、`max_chunk_bytes`、`no_clobber`、`preserve_times`、`perm`、`expected_anchor`
-- 恢复与中止：`reason`、`start_next_gen`、`prune_superseded`、`all`
+- 流式 WAL 控制面（8 动作：`start`/`chunk`/`pull`/`commit`/`abort`/`resume`/`recover`/`inspect`）：`target`、`direction`（`upload` \| `download`）、`transfer_id`、`handle` / `handle_token`、`remote_path`、`local_dest`（`--transfer-root` 内相对路径）、`total_bytes`、`expected_digest`、`offset`、`data_b64`、`max_chunk_bytes`、`no_clobber`、`preserve_times`、`perm`、`expected_anchor`、`reason`、`start_next_gen`、`prune_superseded`、`all`
+- 一次性沙箱传输（ADR-020 新增 2 动作：`upload` \| `download`）：`target`、`local_path`（必须位于 `--transfer-root` 沙箱内，强制 `SymlinkReject`，未配置 `--transfer-root` 失败关闭）、`remote_path`、`recursive`、`expand_into_dir`、`preserve_mode`、`preserve_times`、`resume`、`no_clobber`、`max_files`（`1..10000`）、`max_bytes`（`1..2147483648`）、`perm`、`expected_digest`
 
 ### `tunnel`
 
-- 转发参数：`target`、`handle` / `handle_token`、`direction`（`local` \| `remote` \| `dynamic` \| `tun`）、`bind_kind` / `target_kind`（`tcp` \| `unix`）、`bind_addr`、`target_addr`、`tun_mode`（`point_to_point`；`ethernet` 返回 `unsupported`）、`tun_local_unit`、`tun_remote_unit`
+- 转发与列表（9 动作，新增 `list`）：`target`、`handle` / `handle_token`、`direction`（`local` \| `remote` \| `dynamic` \| `tun`）、`bind_kind` / `target_kind`（`tcp` \| `unix`）、`bind_addr`、`target_addr`、`tun_mode`（`point_to_point`；`ethernet` 返回 `unsupported`）、`tun_local_unit`、`tun_remote_unit`
+- 幂等与自动回收（ADR-020，适用于 `start_forward` / `start_mux`）：`request_id`（`1..128` 字符，有界 256 条幂等表，校验 `specDigest` 防参数漂移；活跃句柄重放返回同一句柄，已关闭句柄返回错误）、`ttl_seconds`（`1..86400`，托管 `conc.Nursery` 到期自动停止并记录审计与事件，返回 `expires_at`）；`action: "list"` 返回全部活跃隧道的 `tunnels` 清单（含 `kind`/`handle_token`/`target`/`bound_addr`/`socket_path`/`request_id`/`created_at`/`expires_at`）
 - 多路复用参数：`socket_path`、`control_master`、`control_persist`、`mux_action`（`check` \| `forward` \| `cancel` \| `exit` \| `stop`）
 - **MCP 物理隔离与加固约束（ADR-019）**：
   - `DisallowForwardAgent=true`（禁用 Agent 转发）、`DisallowNativeMux=true`（禁用外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）、`AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`（0 外发 DNS 规范化，阻断裸主机隐式升级为 `openssh_virtual`）；

@@ -14,8 +14,10 @@ xops sftp stat --follow-symlinks --json web-01 /srv/app/current
 xops sftp realpath --json web-01 /srv/app/current
 xops sftp readlink --json web-01 /srv/app/current
 
-# Bounded read (read / cat)
+# Bounded read (read / cat) and single-shot get / put
 xops sftp cat --max-bytes 65536 web-01 /srv/app/app.ini
+xops sftp get --resume --no-progress --json web-01 /srv/app/release.tar.gz ./release.tar.gz
+xops sftp put --sudo --password-ref offline/web01-sudo --no-progress --json web-01 ./nginx.conf /etc/nginx/nginx.conf
 
 # Atomic write from local file or stdin ("-")
 xops sftp write --file ./app.ini --perm 0644 --create-parents --json web-01 /srv/app/app.ini
@@ -37,16 +39,24 @@ xops sftp recover --json
 xops sftp recover --local-root ./downloads --prune --json web-01 <transfer_id>
 ```
 
-All `xops sftp` subcommands accept `-P/-p/-l/-i/-J/-o/-F`, `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh ls web-01 /srv/app`), and `--json`.
+All `xops sftp` subcommands accept `-P/-p/-l/-i/-J/-c/-4/-6/-v/-q/-o/-F`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server <abs_path>` (non-PTY `sudo` or passwordless `doas -n`, 7-path auto-probe), `--no-progress`, `--remember [--alias <name>]` (except `recover`), `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh ls web-01 /srv/app`), and `--json`.
 
 ## Parallel Resumable SCP (`xops scp`)
 
-`xops scp` requires strictly one local path and one `[user@]host:<remote_path>` operand (no remote-to-remote or `--tag` selector on `scp`; use Playbook `copy`/`template` or loop per node for fleet distribution):
+`xops scp` supports single upload/download, batch multi-target upload (`--all`/`--nodes`/`--tags`/`--target`/`--exclude-*`/`--concurrency`/`--fail-fast`; `-I`/`--ifile` permanently unsupported), and zero-temp-file remote-to-remote streaming relay (with self-copy & subtree-overlap protection and optional `--src-privilege`/`--dst-privilege`):
 
 ```bash
-# Upload single file or recursive directory
+# Upload single file or recursive directory (supports --sudo / --sftp-server / --no-progress / --remember)
 xops scp --no-clobber --perm 0644 --json ./app.conf web-01:/srv/app/app.conf
 xops scp -r -p --resume --concurrency 4 --chunk-size 1048576 --json ./dist web-01:/srv/app/
+xops scp --sudo --password-ref offline/web01-sudo --json ./nginx.conf web-01:/etc/nginx/nginx.conf
+
+# Batch multi-target upload
+xops scp --tags web --exclude-nodes web-maint-01 --concurrency 5 --fail-fast --json ./app.conf /etc/app/app.conf
+
+# Remote-to-remote streaming relay (zero local temp files)
+xops scp --json web-01:/srv/backup.tar.gz web-02:/srv/restore/backup.tar.gz
+xops scp --src-privilege sudo --dst-privilege sudo --password-ref offline/fleet-sudo --json web-01:/etc/app.conf web-02:/etc/app.conf
 
 # Download file or directory inside a sandboxed local root
 xops scp --local-root ./downloads --expected-digest sha256:<hex> --json web-01:/srv/release.bin release.bin
@@ -55,24 +65,26 @@ xops scp -r --local-root ./downloads --max-files 500 --max-bytes 1073741824 --js
 
 Key `xops scp` safety constraints:
 - Port flag is uppercase **`-P <port>`** (`-p` / `--preserve` preserves mtimes and modes).
+- **Progress bar**: pure-Go ANSI progress renders only to `stderr` and auto-silences on `--json`, `-q`, `--no-progress`, or non-TTY.
 - **Symlink policies** (`--symlink-policy`): `reject` (strict default), `contained_relative`, `follow_operator_source`.
   - Recursive upload (`-r`) requires `--symlink-policy=reject` and anchors inside `ScopedRootFS`.
   - Downloads permit only `reject` or `contained_relative`.
 - `--expand-into-dir[=bool]` defaults to `true`; pass `--expand-into-dir=false` if uploading directly to an exact path.
 - `--no-clobber` refuses overwriting an existing file. Always verify digests or read back critical files after transfer.
+- `-I`/`--ifile` is permanently rejected.
 
 ## Interactive SFTP Shell (`xops sftp <target>`)
 
-For human interactive sessions only (rejects `--json`; inherits `--lang <en|zh>` / `XOPS_LANG` for help, status, and error/approval prompts):
+For human interactive sessions only (rejects `--json`; inherits `--lang <en|zh>` / `XOPS_LANG`; pure-Go zero-dependency line editor with UTF-8/CJK width, Bracketed Paste, `Ctrl+R`, Tab completion, 500-line `~/.xops_sftp_history` disableable via `--no-history`, dynamic `sftp:<cwd>> ` prompt, and non-TTY batch stop-on-error):
 
 ```bash
-xops sftp [--dir /srv/app] web-01
+xops sftp [--dir /srv/app] [--no-history] [--sudo] web-01
 ```
 
-Built-in commands: `pwd`, `cd`, `ls [-l] [-a]`, `lpwd`, `lcd`, `lls [-l] [-a]`, `put [-r] [-n] [--resume] [-p]`, `get [-r] [-n] [--resume] [-p]`, `cat`, `write [-n] [-p]`, `mv|rename [-n]`, `mkdir [-m <octal>]`, `rm`, `rmdir`, `chmod`, `chtimes`, `stat [-L]`, `lstat`, `realpath`, `readlink`, `help`, `exit`/`quit`/`bye`. Single-command `Ctrl+C` returns cleanly to `sftp> `.
+Built-in commands: `pwd`, `cd`, `ls [-l] [-a]`, `ll [-a]`, `glob <pat>`, `lpwd`, `lcd`, `lls [-l] [-a]`, `put [-r] [-n] [-f] [--resume] [-p]`, `get [-r] [-n] [-f] [--resume] [-p]`, `cp`, `cat`, `write [-n] [-p]`, `mv|rename [-n]`, `mkdir [-m <octal>]`, `rm`, `rmdir`, `chmod`, `chtimes`, `stat [-L]`, `lstat`, `realpath`, `readlink`, plus engine-gated `lmkdir`, `lrm [-r]`, `lcp`, `lmv`, `!`/`lexec`, `shell`, `exec`, and `help`/`exit`/`quit`/`bye`. Single-command `Ctrl+C` returns cleanly to the prompt.
 
 ## MCP Equivalents (`file` & `transfer` tools)
 
-- **`file`**: `read`, `write`, `patch` (with `edits`, `expected_anchor`, `expected_digest`), `stat`, `rename`, `list`, `mkdir`, `remove`, `removedir`. Zero `OperatorReadFS` access.
-- **`transfer`**: `start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect`. Supports up to 10 GiB with dual-generation CRC32 WAL and Streamable HTTP `/transfers/{transfer_id}/stream` (anchored strictly to `--transfer-root`). Never touch `TransferUncertainCommit` entries without inspecting remote state first.
+- **`file`**: `read` (supports `start_line`, `end_line`, `line_numbers`), `write`, `patch` (with `edits` supporting `fuzzy_indent` fail-closed on ambiguity, `expected_anchor`, `expected_digest`, and non-fatal `.json` `lint_warning`), `stat` (supports single-lease directory tree via `tree_depth` `0..2`, `max_entries` `1..500`, `ignore_patterns`), `rename`, `list`, `mkdir`, `remove`, `removedir`. Zero `OperatorReadFS` access.
+- **`transfer`** (10 actions): 8 streaming WAL actions (`start`, `chunk`, `pull`, `commit`, `abort`, `resume`, `recover`, `inspect`) up to 10 GiB with Streamable HTTP `/transfers/{transfer_id}/stream`, **plus 2 one-shot sandboxed actions `upload` and `download`** (`local_path`, `recursive`, `max_files`, `max_bytes`, `resume`, `no_clobber` confined strictly to `--transfer-root` with `SymlinkReject`). Never touch `TransferUncertainCommit` entries without inspecting remote state first.
 - Tool descriptions, JSON Schemas, `approval_challenge` payloads, and `OutcomeUnknown` / `transfer_uncertain_commit` error responses remain invariant canonical English regardless of `--lang` or `XOPS_LANG`.

@@ -90,7 +90,7 @@ steps:
 - **Safe step retries (`retries` / `retry_delay`)**:
   - `retries` (`0..255`) and `retry_delay` (default `0s`, cancellable clock-based backoff) retry only deterministic failures (`not_started` or non-zero exit); **`OutcomeUnknown` is never retried** and immediately halts with `do_not_retry`.
   - `ensure` steps follow the idempotent `EnsureFSM` loop bounded by `max_retries` and halt immediately on `OutcomeUnknown`.
-- **Action-level `privilege` boundary**: Supported on `shell` and `script` actions only; declaring `privilege` on pure-SFTP `copy` or `template` actions fails closed during validation.
+- **Action-level `privilege` & template interpolation boundaries**: `privilege` is supported on `shell` and `script` actions only (pure-SFTP `copy`/`template` reject `privilege`). `vars` and `extra_vars` permanently apply only when rendering `template` source files—never interpolating <code v-pre>{{ .Var }}</code> inside `shell`/`script`/`copy`/`ensure` fields—to keep static AST digests and `blocked_patterns` auditing deterministic.
 
 ### Five Sealed Step Actions (`action.kind`)
 
@@ -192,3 +192,28 @@ xops audit inspect <operation_id> --json
 # Manually trigger crash-lock reconciliation (also runs automatically at CLI Engine & MCP startup)
 xops audit reconcile --json
 ```
+
+## 4. Health Diagnostics & 4-Class Safe Whitelist Repairs (`xops doctor --fix`)
+
+Without `--fix`, `xops doctor` is **strictly read-only with zero disk writes** (validating inventory graph, Tarjan DAG, private-key fingerprints, and all configured vaults). To apply deterministic local repairs, opt in explicitly with `--fix` (requires either `--dry-run` or `-y`/`--yes`, routed through `CapMutate` gating and full audit logging):
+
+```bash
+# 1. Default strictly read-only diagnostics
+xops doctor --check-vault --check-keys --json
+
+# 2. Preview deterministic whitelist repairs without touching disk
+xops doctor --fix --dry-run --json
+
+# 3. Apply all or selected repair classes
+xops doctor --fix --yes
+xops doctor --fix --yes --class permissions,audit_reconcile --store offline --json
+```
+
+`--fix` is strictly bounded to **4 deterministic safe whitelist classes** (no heuristic deletions or config rewrites):
+
+| `--class` Value | Safe Repair Action |
+| --- | --- |
+| `permissions` | Tightens `~/.xops` directory and config permissions via `ports.PermissionTightener` (Unix `O_NOFOLLOW` + `uid == euid` `Fchmod` `0700`/`0600`; Windows Owner-Only DACL) |
+| `audit_reconcile` | Reconciles dead-process crash locks under `~/.xops/run/`, writing `aborted_by_crash` records and removing stale locks |
+| `vault_prune` | Runs offline vault `Prune` to remove interrupted maintenance temp files while strictly preserving active `.lock` files |
+| `key_fingerprint` | Backfills canonical SHA-256 key fingerprints (`INV-F1`) via CAS update for local encrypted private keys |

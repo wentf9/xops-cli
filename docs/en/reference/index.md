@@ -19,20 +19,20 @@ Accepted before or inside subcommand arguments (`-V`/`--version` is root/prefix-
 
 | Command | Aliases | Purpose |
 | --- | --- | --- |
-| `ssh` | — | Interactive SSH shell, single command, `-L/-R/-D/-w` forwarding, or `-M/-S/-O/-f` mux control |
-| `exec` | — | Single-target command, single-target escalation (`--sudo`/`--su`/`--doas`), or concurrent multi-node batch execution |
-| `scp` | — | Resumable parallel chunked upload and download |
-| `sftp` | — | Interactive SFTP shell or 15 single-shot atomic remote SFTP operations |
-| `hosts` | `host`, `inventory` | Inventory queries, target resolution, Tarjan DAG validation, secret ref checks, and CAS CRUD |
-| `creds` | `cred`, `vault` | Vault lifecycle (`init`/`unlock`/`lock`/`status`), doctor, interactive enrollment (`enroll-key`/`enroll-password`/`set-node-privilege`), rotation, and safe GC |
+| `ssh` | — | Interactive SSH shell (with `--sudo`/`--su`/`--doas` escalation & `--remember`), single command, `-L/-R/-D/-w` forwarding, or `-M/-S/-O/-f` mux control |
+| `exec` | — | Single-target or batch concurrent execution, batch privilege escalation (`--sudo`/`--su`/`--doas`), and `--shell <file\|->` / piped stdin scripts |
+| `scp` | — | Resumable parallel chunked file/directory transfers: single upload/download, batch multi-target upload, and zero-temp remote-to-remote streaming relay (with `--sudo` and pure-Go progress bar) |
+| `sftp` | — | Pure-Go line-editor interactive SFTP shell or 17 single-shot atomic remote SFTP subcommands (including `get`/`put` and `--sudo`) |
+| `hosts` | `host`, `inventory` | Inventory queries, target resolution, active probing (`probe`), verify-before-save (`add-node --verify`), Tarjan DAG validation, secret ref checks, and CAS CRUD |
+| `creds` | `cred`, `vault` | Vault lifecycle (`init`/`unlock`/`lock`/`status`), offline maintenance (`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`), interactive enrollment (`enroll-key`/`enroll-password`/`enroll-totp`/`enroll-challenge`/`set-node-privilege`), rotation, and safe GC |
 | `tunnel` | `forward` | Dedicated local (`-L`), remote (`-R`), dynamic SOCKS5 (`-D`), StreamLocal, and TUN (`-w`) forwarding |
 | `mux` | — | OpenSSH-compatible ControlMaster multiplexing and `muxdaemon` lifecycle |
 | `playbook` | `play` | Offline validation (`validate`) and execution (`run`) of declarative Playbook v2 (YAML/JSON) |
-| `doctor` | — | Combined read-only inventory and vault health diagnostics |
+| `doctor` | — | Combined inventory and vault health diagnostics (strictly read-only by default; opt-in `--fix [--dry-run] [--yes]` 4-class deterministic safe whitelist repairs) |
 | `audit` | — | O(1) crash-lock reconciliation (`reconcile`) and local `audit.jsonl` queries (`list`/`tail`/`inspect`) |
 | `config` | — | List registered import formats (`formats`) and import external configs (`import --format openssh\|csv`) |
 | `mcp` | — | Start the built-in 7-tool sandboxed MCP server (`stdio` or Streamable HTTP) |
-| `tui` | — | Launch the Bubble Tea v2 interactive terminal workbench (supports uppercase `L` live EN/ZH toggle synced with `Enter` SSH takeover prompts) |
+| `tui` | — | Launch the full-featured Bubble Tea v2 terminal workbench (3-entity CRUD, batch tags, pure `[]byte` Vault unlock/lock, color metrics bars, Docker container logs, adaptive theme, uppercase `L` EN/ZH toggle) |
 | `version` | `-V`, `--version` | Print version, commit, build time, and Go toolchain metadata without Engine init |
 | `help` | `-h`, `--help` | Show root or topic help (`xops help <topic>`) |
 
@@ -46,7 +46,11 @@ xops ssh [flags] [user@]host [command [args...]]
   -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (repeatable)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>  --policy <p>  --json
+  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>
+  --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
+  --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
+  --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
+  --remember [--alias <name>]  --policy <p>  --lang <zh|en>  --json
 
 xops tunnel [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
 xops tunnel local|remote|dynamic|tun [ssh-flags] <target> <spec>
@@ -58,16 +62,20 @@ xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-fl
 
 ```text
 xops exec [flags] <target> [--] <command [args...]>
-xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
-  SSH:       -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -o <K=V>  -F <cfg>
+xops exec [flags] --shell <file|-> <target>
+xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
+  SSH:       -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -F <cfg>  -v/-q  -t/-T
   Batch:     --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
+  Script:    --shell <file|-> (pre-target flag, <= 1 MiB; empty positional args + non-TTY piped stdin auto-enters
+             script mode; positional command preserves stdin passthrough; -I/--ifile permanently unsupported)
   Plan:      --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
              --dialect posix|fish|csh|powershell|cmd|raw
              --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
              --login disabled|login|inherit
   Escalate:  --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
              --privilege-non-interactive  --privilege-prompt-pattern <regex>
-             --privilege-user <user>  --password-ref <s/i>  --prompt-password
+             --privilege-user <user>  --privilege-timeout <dur> (single-target only; rejected in batch mode)  --password-ref <s/i>  --prompt-password
+             # In batch mode: full concurrency with --password-ref/NOPASSWD; sequential single-goroutine with --prompt-password
 ```
 
 ### `scp` and `sftp`
@@ -75,13 +83,20 @@ xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...
 ```text
 xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -o  -F
-  --resume  --no-clobber  --expand-into-dir[=bool]  --symlink-policy reject|contained_relative|follow_operator_source
+xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
+xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
+  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o  -F
+  --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast (-I/--ifile permanently unsupported)
+  --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
+  --symlink-policy reject|contained_relative|follow_operator_source
   --local-root <dir>  --perm <octal>  --chunk-size <bytes>  --concurrency <n>
   --max-files <n>  --max-bytes <n>  --expected-digest <sha256>
+  --sudo | --doas | --privilege <mode>  --privilege-user <user>  --privilege-non-interactive
+  --password-ref <s/i>  --prompt-password  --sftp-server <remote_abs_path>
+  --src-privilege <mode>  --dst-privilege <mode>  --remember [--alias <name>]
 
-xops sftp [ssh-flags] [--dir <remote_dir>] <target>
-xops sftp ls|stat|read|cat|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+xops sftp [ssh-flags] [--dir <remote_dir>] [--no-history] [--no-progress] [--sudo|--doas|--privilege <mode>] [--sftp-server <path>] [--remember [--alias <name>]] <target>
+xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
 ```
 
 ### `hosts`, `creds`, `config`
@@ -90,13 +105,16 @@ xops sftp ls|stat|read|cat|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|r
 xops hosts list [--kind nodes|hosts|identities|all] [--tag <tag>]
 xops hosts get [--kind node|host|identity] <id>
 xops hosts resolve [ssh-flags] [--resolve-dns] <target>
+xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
 xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
 xops hosts delete-host [--expected-revision <rev>] <id>
 xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
 xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-xops hosts create-node|update-node --id <id> --host <h> --identity <i> [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
+xops hosts add-node|create-node --id <id> --host <h> --identity <i> [--verify] [--address <host:port> --user <u> [--auth-kind <k>] ...]
+xops hosts update-node          --id <id> --host <h> --identity <i> [--address <host:port> --user <u> [--auth-kind <k>] ...]
+                                [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
                                    [--dialect <d>] [--interpreter <i>] [--login <m>]
                                    [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
 xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
@@ -107,8 +125,16 @@ xops creds refs|delete <store>/<item>
 xops creds gc <store>/<item> [...]
 xops creds enroll-key --id <id> --user <u> --key-path <path> --store <store> [--cert-path <p>] [--fingerprint <fp>] [--replace]
 xops creds enroll-password --id <id> --user <u> (--store <store> | --ref <store>/<item>) [--replace] [--desc <d>] [--tag <tags>]
+xops creds enroll-totp <identity> [--store <store> | --ref <store>/<item>] [--issuer <s>] [--account <s>] [--algorithm SHA1|SHA256|SHA512] [--digits N] [--period N] [--replace]
+xops creds enroll-challenge <identity> --rule-kind secret_ref|command|login_password|totp --pattern <regex> [--name <n>] [--secret-ref <s/i>] [--command <path>] [--arg <a>...] [--timeout <dur>] [--replace]
 xops creds set-node-privilege --node <node_id> (--store <store> | --ref <store>/<item>) [--expected-revision <rev>]
 xops creds rotate <old_store>/<item> (--store <store> | --new-ref <store>/<item>) [--expected-revision <rev>]
+xops creds inspect [--store <store>]
+xops creds rewrap [--store <store>] [--mode passphrase|key_file] [--key-file <path>] [--kdf-time N --kdf-memory KiB --kdf-threads N]
+xops creds reencrypt [--store <store>] [--dry-run] [--expected-generation N]
+xops creds clone --dest <dir> [--store <store>] [--overwrite]
+xops creds restore --src <dir> [--store <store>] [--force]
+xops creds prune [--store <store>] [--dry-run]
 
 xops config formats
 xops config import --format openssh|csv [--file <path> | --stdin] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
@@ -124,8 +150,9 @@ xops playbook run [flags] (<file> | --file <file> | --stdin)
   --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
-xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
-  # Probes legacy xops_config.yaml coexistence (legacy_config_detected) and reports per-store store_statuses (default --scope all covers all configured stores)
+xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe]
+            [--fix [--dry-run] [-y|--yes] [--store <store>] [--class permissions|audit_reconcile|vault_prune|key_fingerprint] [--expected-revision <rev>]] [--json]
+  # Strictly read-only without --fix (probes legacy xops_config.yaml coexistence and per-store statuses); --fix restricts repairs to the 4 deterministic whitelist classes and requires --dry-run or --yes
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]
@@ -142,7 +169,8 @@ xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--public-url <url>]
   # Precedence: CLI flags > config.yaml mcp > defaults
 
 xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
-  # Interactive workbench rejects --json; press uppercase L to hot-switch EN/ZH and sync Enter SSH takeover prompts (distinct from lowercase l logs; safe in / filter mode)
+  # Full interactive workbench (rejects --json): n/e/d CRUD, Ctrl+T probe, Space/a/v/g batch tags, Ctrl+U/Ctrl+L Vault unlock/lock,
+  # color metrics bars p/Space/s/o, manual log path & c Docker container picker (/ f h n N), adaptive theme, uppercase L EN/ZH toggle
 ```
 
 ### Standalone Migration Binary (`xops-migrate`)

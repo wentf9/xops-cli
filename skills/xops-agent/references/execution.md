@@ -20,24 +20,44 @@ xops exec --dialect cmd --interpreter cmd --json win-01 -- 'ver'
 
 Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, `-S <ctl_path>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` script actions with non-empty `args` fail closed (`ErrUnsupportedExecutionCombination`).
 
-### Single-Target Privilege Escalation
+### Privilege Escalation (Single Target & Batch)
 
 ```bash
 # Non-interactive with Vault secret reference (or inherited Node.privilege / Node.privilege_password_ref)
 xops exec --sudo --password-ref offline/web01-sudo --json web-01 -- systemctl status nginx
+xops exec --tags web --concurrency 5 --sudo --password-ref offline/fleet-sudo --json -- systemctl reload nginx
 xops exec --privilege auto --password-ref offline/web01-sudo --json web-01 -- id
 xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --password-ref offline/root-pass --json web-01 -- id
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo --json web-01 -- id
 xops exec --privilege none --json web-01 -- id   # explicitly disables node-persisted privilege
 
-# Interactive prompt (only when a human TTY is attached)
+# Interactive prompt (only when a human TTY is attached; batch mode runs sequentially with 0 concurrent goroutines)
 xops exec --sudo --prompt-password web-01 -- id
+xops exec --nodes web-01,web-02 --sudo --prompt-password -- id
 xops exec --su --prompt-password web-01 -- id
 xops exec --doas --prompt-password web-01 -- id
 ```
 
 - `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`, evaluated within bounded 4 KiB auth-header window) cannot be mixed with shortcut flags `--sudo`/`--su`/`--doas`.
-- Batch `xops exec` rejects `--sudo`/`--su`/`--doas` and active `--privilege` flags; use single-target invocations or Playbook v2 (`settings.privilege`, step `privilege`, or `xops playbook run --privilege ...`) for multi-host orchestration.
+- Batch `xops exec` supports full `--concurrency N` with `--password-ref`, persisted node `privilege_password_ref`, or `--privilege-non-interactive`; batch `--prompt-password` prompts once and runs sequentially in a single goroutine (`0 n.Go`) to uphold `SecretBox` single-goroutine isolation.
+- Interactive `xops ssh --sudo|--su|--doas|--privilege <method>` (human TTY only) uses a 128-bit cryptographic `readyToken` bootstrap handshake with zero prompt guessing.
+
+## Script Execution (`--shell <file|->` & Piped Stdin)
+
+```bash
+# Pre-target --shell <file|-> reads <= 1 MiB script (auto-detects #! shebang; mutually exclusive with positional command and PTY)
+xops exec --shell ./scripts/check.sh --json web-01
+xops exec --tags web --concurrency 5 --shell ./scripts/check.sh --json
+cat ./scripts/check.sh | xops exec --shell - --json web-01
+
+# Empty positional command + non-TTY piped stdin automatically enters script mode
+printf '#!/usr/bin/env bash\nuname -a\n' | xops exec --tags web --json
+
+# Positional command ALWAYS preserves stdin passthrough (never treated as script)
+cat ./data.txt | xops exec --json web-01 -- grep ERROR
+```
+
+`-I`/`--ifile` host list files are permanently unsupported.
 
 ## Concurrent Batch Execution (`xops exec`)
 
@@ -129,9 +149,9 @@ xops audit inspect <operation_id> --json
 
 ## Interactive Interfaces & MCP Equivalents
 
-- Interactive CLI tools (human terminal only, reject `--json`): `xops ssh <target>` and `xops tui [--node <id>] [--refresh 2s] [--no-alt-screen] [--lang <en|zh>]` (inside TUI, uppercase `L` live-toggles English/Chinese without triggering in `/` filter mode and syncs SSH takeover prompts; lowercase `l` starts log streaming).
+- Interactive CLI tools (human terminal only, reject `--json`): `xops ssh [--sudo|--su|--doas] [--remember [--alias <name>]] <target>` and `xops tui [--node <id>] [--refresh 2s] [--no-alt-screen] [--lang <en|zh>]` (full Bubble Tea v2 workbench: 3-entity CRUD `n`/`e`/`d`/`Ctrl+T`, multi-select batch tags `Space`/`a`/`v`/`g`, pure `[]byte` Vault `Ctrl+U`/`Ctrl+L`, metrics bars `p`/`Space`/`s`/`o`, manual log path `l` & Docker container picker `c` with `/`/`f`/`h`/`n`/`N`, adaptive theme, uppercase `L` EN/ZH toggle).
 - **MCP tools** (all tool descriptions, JSON Schemas, `approval_challenge` fields, JSON-RPC errors, and `OutcomeUnknown` automatic-retry-forbidden responses remain invariant canonical English regardless of `--lang`/`XOPS_LANG`):
-  - `terminal_exec`: `exec`, `exec_privileged` (supports `privilege_method`: `sudo|su|doas|auto`; when `privilege_method` or `password_ref` are omitted, inherits persisted `Node.privilege`, `Node.privilege_password_ref`, `Node.execution`, and top-level `execution:`; always `PromptPassword=false` and `RiskDangerous` gated under `strict_agent`), `probe_shell`, `batch_exec`, `run_playbook`.
+  - `terminal_exec`: `exec`, `exec_privileged` (supports `privilege_method`: `sudo|su|doas|auto`; when omitted, inherits persisted `Node.privilege`, `Node.privilege_password_ref`, `Node.execution`, and top-level `execution:`; always `PromptPassword=false` and `RiskDangerous` gated under `strict_agent`), `probe_shell`, `batch_exec`, `run_playbook`. Supports `max_inline_bytes` (`1024..262144`, default `16384`) and `spill_mode` (`local_artifact` default writing `0600` `exec-<artifact_id>.log` inside `--artifact-root`, `remote_cache` writing `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` inside the same single-approval `gate`+`lease` scope, or `truncate_only`), returning folded head+tail preview, `artifact_id`, `artifact_path`, and non-fatal `spill_error` on spill I/O failure without losing `ExecutionOutcome`.
   - `terminal_session`: managed persistent PTY (`open`, `read`, `write`, `resize`, `signal`, `inspect`, `close`).
   - `gui`: POSIX-validated remote GUI actions (`exec`, `open_session`, `inspect_session`, `close_session`; screenshots written inside `--artifact-root`).
   - Start MCP server (when explicitly requested; reads top-level `config.yaml mcp:` with `CLI > YAML > defaults` precedence): `xops mcp serve [--transport stdio|http] [--listen 127.0.0.1:8080] [--public-url <url>] [--token-ref <ref>|--token-file <path>|--token-env <VAR>] [--allow-non-loopback] [--allowed-host <h>] [--allowed-origin <o>] [--max-auth-concurrency <n>] [--transfer-root <dir>] [--artifact-root <dir>]`. Remember MCP sets `OperatorReadFS == nil` (use `ssh-agent` for `AuthPrivateKey`), forces all Vaults `read_only: true` (`5m` default `unlock_idle_ttl` for `key_file`), forbids `key_file`/`token_file` inside sandboxes, and requires a Bearer token whenever `--allow-non-loopback` is set.

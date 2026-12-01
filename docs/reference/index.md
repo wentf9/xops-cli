@@ -19,20 +19,20 @@
 
 | 命令 | 别名 | 说明 |
 | --- | --- | --- |
-| `ssh` | — | 交互式登录、执行单条命令、建立 `-L/-R/-D/-w` 转发或 `-M/-S/-O/-f` 多路复用 |
-| `exec` | — | 单目标命令、单目标提权（`--sudo`/`--su`/`--doas`）与多节点并发批量执行 |
-| `scp` | — | 并行分片可续传文件/目录上传与下载 |
-| `sftp` | — | 交互式 SFTP Shell 或 15 个单步原子远端 SFTP 子命令 |
-| `hosts` | `host`, `inventory` | 资产图查询、目标解析、Tarjan DAG 校验、凭据引用检查与 CAS CRUD |
-| `creds` | `cred`, `vault` | 凭据库初始化/解锁/锁定、健康诊断、交互录入（`enroll-key`/`enroll-password`/`set-node-privilege`）、轮换与安全 GC |
+| `ssh` | — | 交互式登录（支持 `--sudo`/`--su`/`--doas` 提权与 `--remember`）、执行单条命令、建立 `-L/-R/-D/-w` 转发或 `-M/-S/-O/-f` 多路复用 |
+| `exec` | — | 单目标或批量并发命令、批量提权（`--sudo`/`--su`/`--doas`）与 `--shell <file\|->` / 管道 stdin 脚本执行 |
+| `scp` | — | 并行分片可续传文件/目录传输：单目标上传/下载、批量多目标上传与双远端零本地落盘流式直转（支持 `--sudo` 与纯 Go 进度条） |
+| `sftp` | — | 纯 Go 行编辑器交互式 SFTP Shell 或 17 个单步原子远端 SFTP 子命令（含 `get`/`put` 与 `--sudo`） |
+| `hosts` | `host`, `inventory` | 资产图查询、目标解析、主动探测（`probe`）、首连验证入库（`add-node --verify`）、Tarjan DAG 校验、凭据引用检查与 CAS CRUD |
+| `creds` | `cred`, `vault` | 凭据库初始化/解锁/锁定、离线库运维（`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`）、交互录入（`enroll-key`/`enroll-password`/`enroll-totp`/`enroll-challenge`/`set-node-privilege`）、轮换与安全 GC |
 | `tunnel` | `forward` | 独立本地（`-L`）、远端（`-R`）、动态 SOCKS5（`-D`）、StreamLocal 与 TUN（`-w`）转发管理 |
 | `mux` | — | OpenSSH 兼容 ControlMaster 多路复用控制与 `muxdaemon` 守护管理 |
 | `playbook` | `play` | 声明式 Playbook v2（YAML/JSON）离线校验（`validate`）与编排执行（`run`） |
-| `doctor` | — | 整合资产图与凭据库的只读零泄露健康诊断 |
+| `doctor` | — | 整合资产图与凭据库的健康诊断（默认严格只读；支持 `--fix [--dry-run] [--yes]` 4 类确定性安全白名单修复） |
 | `audit` | — | 跨进程崩溃锁 O(1) 对账（`reconcile`）与本地 `audit.jsonl` 查询（`list`/`tail`/`inspect`） |
 | `config` | — | 列出注册导入格式（`formats`）与导入外部配置（`import --format openssh\|csv`） |
 | `mcp` | — | 启动内置 7 工具沙箱 MCP 服务端（`stdio` 或 Streamable HTTP） |
-| `tui` | — | 启动 Bubble Tea v2 实时交互式终端工作台（支持按大写 `L` 实时热切中英文并同步 `Enter` SSH 接管提示） |
+| `tui` | — | 启动全功能 Bubble Tea v2 终端工作台（3 实体 CRUD、多选标签、纯 `[]byte` Vault 加解锁、彩色监控进度条、Docker 容器日志、明暗自适应与大写 `L` 热切中英文） |
 | `version` | `-V`, `--version` | 输出版本、Commit、构建时间与 Go 工具链元信息（零 Engine 初始化） |
 | `help` | `-h`, `--help` | 查看根帮助或指定主题帮助（`xops help <topic>`） |
 
@@ -46,7 +46,11 @@ xops ssh [flags] [user@]host [command [args...]]
   -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (可重复)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>  --policy <p>  --json
+  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>
+  --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
+  --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
+  --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
+  --remember [--alias <name>]  --policy <p>  --lang <zh|en>  --json
 
 xops tunnel [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
 xops tunnel local|remote|dynamic|tun [ssh-flags] <target> <spec>
@@ -58,16 +62,20 @@ xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-fl
 
 ```text
 xops exec [flags] <target> [--] <command [args...]>
-xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
-  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -o <K=V>  -F <cfg>
+xops exec [flags] --shell <file|-> <target>
+xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
+  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -F <cfg>  -v/-q  -t/-T
   批量控制: --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
+  脚本输入: --shell <file|->（目标主机前前置标志，<= 1 MiB；无位置命令且 stdin 非 TTY 时自动进入 stdin 脚本模式；
+            存在位置命令时保持 stdin 透传契约；永久禁 -I/--ifile）
   执行计划: --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
             --dialect posix|fish|csh|powershell|cmd|raw
             --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
             --login disabled|login|inherit
-  单机提权: --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
+  统一提权: --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
             --privilege-non-interactive  --privilege-prompt-pattern <regex>
-            --privilege-user <user>  --password-ref <s/i>  --prompt-password
+            --privilege-user <user>  --privilege-timeout <dur>（仅单目标，批量模式拒绝）  --password-ref <s/i>  --prompt-password
+            # 批量模式下 --password-ref / 免密支持完整并发；--prompt-password 自动单协程顺序执行（0 并发抢占）
 ```
 
 ### `scp` 与 `sftp`
@@ -75,13 +83,20 @@ xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...
 ```text
 xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -o  -F
-  --resume  --no-clobber  --expand-into-dir[=bool]  --symlink-policy reject|contained_relative|follow_operator_source
+xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
+xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
+  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o  -F
+  --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast（永久禁 -I/--ifile）
+  --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
+  --symlink-policy reject|contained_relative|follow_operator_source
   --local-root <dir>  --perm <octal>  --chunk-size <bytes>  --concurrency <n>
   --max-files <n>  --max-bytes <n>  --expected-digest <sha256>
+  --sudo | --doas | --privilege <mode>  --privilege-user <user>  --privilege-non-interactive
+  --password-ref <s/i>  --prompt-password  --sftp-server <remote_abs_path>
+  --src-privilege <mode>  --dst-privilege <mode>  --remember [--alias <name>]
 
-xops sftp [ssh-flags] [--dir <remote_dir>] <target>
-xops sftp ls|stat|read|cat|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+xops sftp [ssh-flags] [--dir <remote_dir>] [--no-history] [--no-progress] [--sudo|--doas|--privilege <mode>] [--sftp-server <path>] [--remember [--alias <name>]] <target>
+xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
 ```
 
 ### `hosts`、`creds`、`config`
@@ -90,13 +105,16 @@ xops sftp ls|stat|read|cat|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|r
 xops hosts list [--kind nodes|hosts|identities|all] [--tag <tag>]
 xops hosts get [--kind node|host|identity] <id>
 xops hosts resolve [ssh-flags] [--resolve-dns] <target>
+xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
 xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
 xops hosts delete-host [--expected-revision <rev>] <id>
 xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
 xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-xops hosts create-node|update-node --id <id> --host <h> --identity <i> [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
+xops hosts add-node|create-node --id <id> --host <h> --identity <i> [--verify] [--address <host:port> --user <u> [--auth-kind <k>] ...]
+xops hosts update-node          --id <id> --host <h> --identity <i> [--address <host:port> --user <u> [--auth-kind <k>] ...]
+                                [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
                                    [--dialect <d>] [--interpreter <i>] [--login <m>]
                                    [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
 xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
@@ -107,8 +125,16 @@ xops creds refs|delete <store>/<item>
 xops creds gc <store>/<item> [...]
 xops creds enroll-key --id <id> --user <u> --key-path <path> --store <store> [--cert-path <p>] [--fingerprint <fp>] [--replace]
 xops creds enroll-password --id <id> --user <u> (--store <store> | --ref <store>/<item>) [--replace] [--desc <d>] [--tag <tags>]
+xops creds enroll-totp <identity> [--store <store> | --ref <store>/<item>] [--issuer <s>] [--account <s>] [--algorithm SHA1|SHA256|SHA512] [--digits N] [--period N] [--replace]
+xops creds enroll-challenge <identity> --rule-kind secret_ref|command|login_password|totp --pattern <regex> [--name <n>] [--secret-ref <s/i>] [--command <path>] [--arg <a>...] [--timeout <dur>] [--replace]
 xops creds set-node-privilege --node <node_id> (--store <store> | --ref <store>/<item>) [--expected-revision <rev>]
 xops creds rotate <old_store>/<item> (--store <store> | --new-ref <store>/<item>) [--expected-revision <rev>]
+xops creds inspect [--store <store>]
+xops creds rewrap [--store <store>] [--mode passphrase|key_file] [--key-file <path>] [--kdf-time N --kdf-memory KiB --kdf-threads N]
+xops creds reencrypt [--store <store>] [--dry-run] [--expected-generation N]
+xops creds clone --dest <dir> [--store <store>] [--overwrite]
+xops creds restore --src <dir> [--store <store>] [--force]
+xops creds prune [--store <store>] [--dry-run]
 
 xops config formats
 xops config import --format openssh|csv [--file <path> | --stdin] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
@@ -124,8 +150,9 @@ xops playbook run [flags] (<file> | --file <file> | --stdin)
   --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-user <user>  --privilege-password-ref <s/i>  --prompt-privilege-password
 
-xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe] [--json]
-  # 共存探测旧版 xops_config.yaml（legacy_config_detected）并展示多库 store_statuses（默认 --scope all 覆盖全部已配置存储）
+xops doctor [--scope all|inventory|vault] [--check-vault] [--check-keys] [--skip-vault-probe]
+            [--fix [--dry-run] [-y|--yes] [--store <store>] [--class permissions|audit_reconcile|vault_prune|key_fingerprint] [--expected-revision <rev>]] [--json]
+  # 不带 --fix 时严格只读（探测旧版 xops_config.yaml 共存并展示多库 store_statuses）；--fix 仅允许上述 4 类确定性安全白名单且须传 --dry-run 或 --yes
 
 xops audit reconcile [--json]
 xops audit list|tail [--limit N] [--phase denied|authorized|finalized] [--outcome ...] [--node <id>] [--op-id <id>] [--trace-id <id>] [--json]
@@ -142,7 +169,8 @@ xops mcp [serve] [--transport stdio|http] [--listen <addr>] [--public-url <url>]
   # 优先级：CLI flags > config.yaml mcp > 默认值
 
 xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
-  # 交互式工作台拒绝 --json；按大写 L 实时热切中英文并同步 Enter SSH 接管提示（与小写 l 日志流区分，过滤模式 / 下不误触）
+  # 全功能交互工作台（拒绝 --json）：n/e/d CRUD、Ctrl+T 探测、Space/a/v/g 多选批量标签、Ctrl+U/Ctrl+L Vault 加解锁、
+  # 监控彩色进度条 p/Space/s/o、手动日志路径与 c Docker 容器选择（/ f h n N）、明暗自适应、大写 L 实时热切中英文
 ```
 
 ### 独立迁移二进制（`xops-migrate`）

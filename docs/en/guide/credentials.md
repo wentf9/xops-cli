@@ -96,10 +96,19 @@ xops creds enroll-key --id id-deploy --user deploy \
 # 3. Bind a sudo/su/doas privilege secret to a node
 xops creds set-node-privilege --node web-01 --store offline
 
-# 4. Atomically rotate a secret across all 5 reference locations in the inventory graph
+# 4. Enroll RFC 6238 TOTP on an identity (hidden interactive prompt -> canonical otpauth:// URI; zero plaintext CLI args)
+xops creds enroll-totp id-app --store offline --issuer Corp --account app@prod --algorithm SHA1 --digits 6 --period 30
+
+# 5. Attach a keyboard-interactive challenge rule (secret_ref | command | login_password | totp)
+xops creds enroll-challenge id-app --rule-kind secret_ref --pattern '(?i)passcode:' --secret-ref offline/app-otp --name otp-rule
+xops creds enroll-challenge id-app --rule-kind command --pattern '(?i)hardware token:' --command /usr/local/bin/yubi-otp --timeout 10s
+
+# 6. Atomically rotate a secret across all 5 reference locations in the inventory graph
 xops creds rotate offline/old-pass --store offline
 xops creds rotate offline/old-pass --new-ref keychain/new-pass --expected-revision <rev>
 ```
+
+> **Offline Vault Maintenance**: For `offline_aead` stores, XOps v2 also provides `creds inspect`, `creds rewrap` (passphrase change or `passphrase <-> key_file` switch with CAS `config.yaml` sync), `creds reencrypt` (DEK generation rotation), `creds clone`, `creds restore`, and `creds prune` — see [Offline Encrypted Vault](./offline-store). Built-in `pass` backend support is permanently excluded; integrate `pass` through `external_helper` below.
 
 ## 3. VaultSagaFSM and `UncertainDurability` Safety Rules
 

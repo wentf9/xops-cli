@@ -108,6 +108,15 @@ When running with `--transport http`, three endpoints are served behind Host/Ori
 1. Call `transfer` over `/mcp` (`action: "start"`, `direction: "download"`, `target`, `remote_path`, `local_dest`).
 2. Issue `GET /transfers/{transfer_id}/stream` with `Mcp-Session-Id`; XOps pulls chunks, commits atomically inside `--transfer-root`, and streams back `application/octet-stream` with `X-Xops-Transfer-Id`, `X-Xops-Transfer-State`, and `X-Xops-Transfer-Digest` headers.
 
+### One-Shot Sandboxed Upload / Download (`transfer` `action: "upload" | "download"`)
+
+In addition to the 10 GiB dual-generation WAL streaming endpoint, `transfer` provides one-shot `upload` and `download` actions scoped strictly inside `--transfer-root` (supporting `local_path`, `recursive: true/false`, `max_files`, `max_bytes`, `resume`, and `no_clobber`; enforces `SymlinkReject`, fails closed when `--transfer-root` is unset, and never exposes `OperatorReadFS`).
+
+### Output Spill Folding & Fine-Grained `file` Inspection / Patching
+
+- **`terminal_exec` output folding & spill modes**: Supports `max_inline_bytes` (`1024..262144`, default `16384`) and `spill_mode` (`local_artifact` default writes `0600` `--artifact-root/exec-<artifact_id>.log`; `remote_cache` writes remote `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600` inside the same single-approval `gate`+`lease` scope; `truncate_only` returns a folded head+tail preview only). Post-exec spill I/O errors degrade to non-fatal `spill_error` while preserving `ExecutionOutcome`.
+- **`file` enhancements**: `read` supports `start_line`/`end_line`/`line_numbers`; `stat` supports single-lease directory trees via `tree_depth` (`0..2`), `max_entries` (`1..500`), and `ignore_patterns`; `patch` supports `fuzzy_indent` (fail-closed on ambiguity) and pure in-memory non-fatal `lint_warning` on `.json` files.
+
 ### Two-Step Approval (`no_elicit_fallback: challenge`)
 
 When `policy.guardrail.no_elicit_fallback: challenge` is configured and an action hits the approval threshold:

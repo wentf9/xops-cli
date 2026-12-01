@@ -108,6 +108,15 @@ XOps v2 在组合根（`cmd/xops`）与核心引擎两层为 MCP 模式实施了
 1. 通过 `/mcp` 调用 `transfer` 工具（`action: "start"`, `direction: "download"`, `target`, `remote_path`, `local_dest`）。
 2. 向 `GET /transfers/{transfer_id}/stream` 发起请求（携带 `Mcp-Session-Id`），服务端拉取分片、提交至 `--transfer-root` 沙箱，再以 `application/octet-stream` 流式回传，并在响应头附带 `X-Xops-Transfer-Id`、`X-Xops-Transfer-State` 与 `X-Xops-Transfer-Digest`。
 
+### 一次性沙箱上传 / 下载（`transfer` `action: "upload" | "download"`）
+
+除 10 GiB 双代 WAL 流式端点外，`transfer` 工具还提供面向 `--transfer-root` 沙箱内本地文件或目录的一次性 `upload` 与 `download` 动作（支持 `local_path`、`recursive: true/false`、`max_files`、`max_bytes`、`resume`、`no_clobber`；强制 `SymlinkReject`，未配置 `--transfer-root` 时立即失败关闭，绝不开放 `OperatorReadFS`）。
+
+### 执行输出折叠与 `file` 细粒度检索 / 补丁
+
+- **`terminal_exec` 输出折叠与双轨落盘**：支持 `max_inline_bytes`（`1024..262144`，默认 `16384`）与 `spill_mode`（`local_artifact` 默认写 `--artifact-root/exec-<artifact_id>.log` `0600`；`remote_cache` 在同一 `gate`+`lease` 单次审批作用域内写远端 `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600`；`truncate_only` 仅返回头尾折叠预览）。后置落盘失败降级为非致命 `spill_error` 并保留原始 `ExecutionOutcome`。
+- **`file` 增强**：`read` 支持 `start_line`/`end_line`/`line_numbers`；`stat` 支持单租约目录树 `tree_depth`（`0..2`）、`max_entries`（`1..500`）与 `ignore_patterns`；`patch` 支持 `fuzzy_indent`（歧义严格失败关闭）并对 `.json` 文件提供纯内存非致命 `lint_warning`。
+
 ### 两步审批闭环（`no_elicit_fallback: challenge`）
 
 当配置 `policy.guardrail.no_elicit_fallback: challenge` 且操作命中护栏审批阈值时：

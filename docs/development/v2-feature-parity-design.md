@@ -1,8 +1,8 @@
 # XOps v2 剩余全功能对等与交互体验补齐设计规范（ADR-020）
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [能力回补与迁移规范（ADR-018）](./v2-migration-design.md) · [SSH 与 OpenSSH 兼容性全量补齐规范（ADR-019）](./v2-openssh-compat-design.md) · [v1 vs v2 全量功能差异分析](./v2-feature-diff.md) · [本规范配套分阶段实施计划](./v2-feature-parity-implementation-plan.md)  
-> **核验基线**：`refactor/v2-architecture`（已锁 `core/v1.3.2` @ `71c4e51d4ceda458b29da8ba319674805bbffea4`）  
-> **文档状态**：**设计定稿草案 v1.2（双路独立架构师最终复核收敛版，待用户确认后启动 Phase P0）**
+> **核验基线**：起步基线 `refactor/v2-architecture`（`core/v1.3.2` @ `71c4e51d4ceda458b29da8ba319674805bbffea4`） → 已完成实施并锁定 **`core/v1.4.0`**（打标提交 `38574219`，根 `go.mod` 锁版 `c1d75cde`，永久 0 `replace`）  
+> **文档状态**：**已实施封板（ADR-020 v1.2，Phase P0–P5 全部落地并锁 `core/v1.4.0`，已在 `v2-architecture-rfc.md` 正式登记）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让底线**

@@ -11,14 +11,19 @@ xops hosts list --kind hosts --json        # nodes (default) | hosts | identitie
 xops hosts get web-01 --json               # --kind node (default) | host | identity
 xops hosts resolve web-01 --json               # resolves 4-layer 57-option OpenSSH policy + hop count + PlanDigest
 xops hosts resolve --resolve-dns web-short --json # enables two-pass DNS CanonicalizeHostname resolution
+xops hosts probe web-01 --json                 # active shell/interpreter probe (read-only by default; --privilege, --save)
+xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
 xops hosts validate-dag --json             # Tarjan jump-DAG cycle check
 xops hosts check-secret-refs --store offline --json
-xops doctor --json                         # combined read-only inventory + vault health check
+xops doctor --json                         # combined strictly read-only inventory + vault health check
 xops doctor --check-vault --check-keys --json
+xops doctor --fix --dry-run --json         # preview 4-class safe whitelist repairs (zero writes)
+xops doctor --fix --yes --class permissions,audit_reconcile,vault_prune,key_fingerprint --json
 ```
 
-All `hosts` queries support aliases `host` and `inventory`, plus `--lang <en|zh>` (before or after the subcommand, before `--`). Listing and resolving do not open remote SSH connections. Diagnostic fields in `xops doctor --json` (`inventory.findings[].message`, `vault.findings[].message`, `vault_note`), `xops creds doctor --json` (top-level `findings[].message`), and `xops config import --json` (`report.warnings[].message`) always remain canonical English regardless of `--lang` or `XOPS_LANG`.
+All `hosts` queries support aliases `host` and `inventory`, plus `--lang <en|zh>` (before or after the subcommand, before `--`). Listing and resolving do not open remote SSH connections (`hosts probe` connects to probe remote shells and only writes back when `--save` is passed). Diagnostic fields in `xops doctor --json` (`inventory.findings[].message`, `vault.findings[].message`, `vault_note`), `xops creds doctor --json` (top-level `findings[].message`), and `xops config import --json` (`report.warnings[].message`) always remain canonical English regardless of `--lang` or `XOPS_LANG`.
 
+- **Default read-only `doctor` vs `--fix`**: Without `--fix`, `xops doctor` never writes to disk. `--fix` requires `--dry-run` or `--yes` and is strictly bounded to 4 deterministic safe whitelist classes (`permissions`, `audit_reconcile`, `vault_prune`, `key_fingerprint`).
 - **Legacy coexistence finding**: `xops doctor` probes for legacy `xops_config.yaml` via read-only filename `Lstat` and reports `legacy_config_detected` until the old file is archived or removed.
 
 ## Declarative CAS CRUD (`xops hosts`)
@@ -42,15 +47,18 @@ xops hosts update-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --passphrase-ref offline/kp --key-fingerprint SHA256:... --gc-old-secrets --json
 xops hosts delete-identity id-key --delete-unused-secrets --require-unreferenced --json
 
-# Node (supports Node.execution incl. fish/csh/tcsh and persisted Node.privilege)
+# Node (supports Node.execution incl. fish/csh/tcsh, persisted Node.privilege, inline 3-entity bundle & --verify)
 xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --alias prod-web --tag prod,web --jump bastion \
   --dialect posix --interpreter bash --login disabled \
   --privilege auto --priv-password-ref offline/web01-sudo --json
+xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --verify --json
 xops hosts update-node --id web-01 --host h-web1 --identity id-key \
   --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets --json
 xops hosts delete-node web-01 --delete-unused-secrets --json
 ```
+
+- CLI-only `--remember [--alias <name>]` on `ssh`/`scp`/`sftp` saves a verified ad-hoc/OpenSSH target as a managed node after auth succeeds (zero plaintext password, refuses overwriting existing nodes, physically unavailable in MCP).
 
 - `Node.privilege` flags: `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`; rejected on `sudo`/`none`/`auto`).
 - Encrypted private keys require **paired** `--passphrase-ref` and `--key-fingerprint` (INV-F1). Prefer `xops creds enroll-key` so XOps verifies decryption and computes the fingerprint automatically.
@@ -86,20 +94,28 @@ Supported `vault.stores.<name>.kind` backends: `offline_aead` (XChaCha20-Poly130
 
 ```bash
 xops creds status [--store <name>] --json  # includes multi-store store_statuses & unlock_mode
+xops creds inspect [--store <name>] --json # read-only metadata, KDF params, DEK generation & leftover counts
 xops creds doctor --json                   # add --skip-probe to inspect metadata without probing secrets
 xops creds refs offline/web-pass --json
 xops creds delete offline/unused --json
 xops creds gc offline/cand1 offline/cand2 --json
+xops creds clone --store offline --dest ./vault-backup [--overwrite] --json
+xops creds restore --store offline --src ./vault-backup [--force] --json
+xops creds prune --store offline [--dry-run] --json
 ```
 
-Lifecycle & enrollment commands (`init`/`unlock`/`lock` support `--store <name>`; `key_file` stores initialize/unlock headlessly, whereas `passphrase` and enrollment commands require an interactive TTY):
+Lifecycle, enrollment, and offline vault maintenance commands (`init`/`unlock`/`lock`/`rewrap`/`reencrypt` support `--store <name>`; `key_file` stores initialize/unlock headlessly, whereas `passphrase` and interactive enrollment commands require an interactive TTY; production Argon2id unlock runs in an isolated `--kdf-helper` child process):
 
 ```bash
 xops creds init [--store <name>]
 xops creds unlock [--store <name>]
 xops creds lock [--store <name>]
+xops creds rewrap [--store <name>] [--mode passphrase|key_file] [--key-file <path>] [--kdf-time N --kdf-memory KiB --kdf-threads N]
+xops creds reencrypt [--store <name>] [--dry-run] [--expected-generation N]
 xops creds enroll-password --id id-app --user app --store offline
 xops creds enroll-key --id id-key --user deploy --key-path ~/.ssh/id_ed25519 --store offline
+xops creds enroll-totp id-app --store offline [--issuer <s> --account <s> --algorithm SHA1|SHA256|SHA512 --digits 6 --period 30]
+xops creds enroll-challenge id-app --rule-kind secret_ref|command|login_password|totp --pattern <regex> [--secret-ref <s/i>] [--command <path>]
 xops creds set-node-privilege --node web-01 --store offline
 xops creds rotate offline/old-item --store offline
 ```

@@ -90,7 +90,7 @@ steps:
 - **步骤级安全重试（`retries` / `retry_delay`）**：
   - `retries`（`0..255`）与 `retry_delay`（默认 `0s`，使用时钟可取消退避）仅在确认可安全重放的失败（如 `not_started` 或非零退出）下触发；**一旦进入 `OutcomeUnknown`（不确定远端是否已执行），系统立即中止重试并标记 `do_not_retry`**。
   - `ensure` 步骤遵循幂等状态机（`EnsureFSM`），每次收敛循环受 `max_retries` 约束且遇 `OutcomeUnknown` 立刻停机。
-- **动作级 `privilege` 边界**：仅 `shell` 与 `script` 动作支持内联 `privilege` 覆写；纯 SFTP 动作 `copy` 与 `template` 若声明 `privilege` 会在解码校验期直接拒绝。
+- **动作级 `privilege` 与模板插值边界**：仅 `shell` 与 `script` 动作支持内联 `privilege` 覆写（纯 SFTP 动作 `copy`/`template` 拒绝 `privilege`）；`vars` 与 `extra_vars` 永久仅在 `template` 源文件内容渲染时生效，不对 `shell`/`script`/`copy`/`ensure` 字段做 <code v-pre>{{ .Var }}</code> 插值，确保静态 AST 摘要与 `blocked_patterns` 审计的确定性。
 
 ### 5 类封闭步骤动作（`action.kind`）
 
@@ -192,3 +192,28 @@ xops audit inspect <operation_id> --json
 # 显式触发跨进程崩溃锁对账（CLI 引擎与 MCP Server 启动时亦会自动执行）
 xops audit reconcile --json
 ```
+
+## 4. 健康诊断与 4 类确定性安全修复（`xops doctor --fix`）
+
+`xops doctor` 在不传 `--fix` 时**恒严格只读、零磁盘写副作用**（全面检查资产图、Tarjan DAG、私钥指纹与全部已配置凭据库）。需要原地安全修复时，可显式启用 `--fix`（强制要求同时传入 `--dry-run` 或 `-y`/`--yes`，经 `CapMutate` 门控与完整审计记录）：
+
+```bash
+# 1. 默认只读健康诊断
+xops doctor --check-vault --check-keys --json
+
+# 2. 先预览 4 类安全白名单修复计划（零写盘）
+xops doctor --fix --dry-run --json
+
+# 3. 确认应用全部或指定类别的确定性修复
+xops doctor --fix --yes
+xops doctor --fix --yes --class permissions,audit_reconcile --store offline --json
+```
+
+`--fix` 仅允许以下 **4 类确定性安全白名单**（绝不执行猜测性删除或重写配置逻辑）：
+
+| `--class` 值 | 修复行为 |
+| --- | --- |
+| `permissions` | 经 `ports.PermissionTightener` 收紧 `~/.xops` 目录与配置文件权限（Unix `O_NOFOLLOW` + `uid == euid` `Fchmod` `0700`/`0600`；Windows Owner-Only DACL） |
+| `audit_reconcile` | 复用 O(1) 进程锁崩溃对账，清理死亡进程残留 `.lock` 并补写 `aborted_by_crash` |
+| `vault_prune` | 调用离线库安全 `Prune` 清理中断维护残留临时文件（严禁删除活跃 `.lock`） |
+| `key_fingerprint` | 按 `INV-F1` 为本地加密私钥补算缺失或待对齐的规范 SHA-256 指纹（CAS 写回） |

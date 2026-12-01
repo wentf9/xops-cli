@@ -28,11 +28,11 @@
 
 **XOps v2** 是基于全新零历史包袱架构重写的单二进制跨平台 SSH/SFTP 运维与 AI 自动化工具箱（Go 1.27+、`CGO_ENABLED=0`），并随附独立只读升级迁移工具 **`xops-migrate`**（ADR-018）：
 
-- **OpenSSH 原生体验与四层 57 项选项求解**：完整支持 `-p/-l/-i/-J/-L/-R/-D/-W/-w/-o/-O/-M/-S/-F/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-q/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解全部 **57 项** OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 4 态 `ForwardAgent`）；支持四平台跨进程 `-f`/`ControlPersist` 后台脱离、Unix 双向 `SCM_RIGHTS` 原生 `/usr/bin/ssh` ControlMaster 互操作（`xops mux`）与本地/远端（含反向动态 SOCKS5）/SOCKS5（含 Unix）/StreamLocal/L3 TUN（4 字节 AF 帧头）隧道（`xops tunnel`）。
-- **结构化资产图、安全凭据路由与独立 v1 迁移**：Host（支持多别名 `aliases`）/ Identity（`password` 支持省略 `password_ref` 惰性交互口令）/ Node（支持持久化 `privilege` 策略与 `execution`）三实体解耦 + Tarjan 跳板 DAG 环路检测 + 乐观锁 CAS 落盘；配置采用严格 `version: 2` YAML（`~/.xops/config.yaml`，支持 `XOPS_HOME`），零明文密码字段，零明文密码 CLI 参数；内置 `offline_aead`（支持 Argon2id 主口令与 HKDF-SHA-256 无头 `key_file` 双解锁、`unlock_idle_ttl`、`read_only`、`non_interactive`）、平台原生 `os_keychain`（Windows Credential Manager / macOS Keychain / Linux Secret Service）、`external_helper`（JSON v2 stdin/stdout）与 `none` 四类凭据存储；旧版用户可通过独立 [`xops-migrate`](docs/guide/migration.md) 无损迁移旧 Schema v2 配置、离线库、三平台钥匙串与 Playbook。
-- **并发批量执行、SFTP 原子操作与 Playbook v2**：支持单机/多机并发执行、受控提权（`--sudo`/`--su`/`--doas`/`--privilege auto` 与 `su`/`doas` `prompt_pattern`）、6 级多方言启动配置（含全局 `execution:` 与 `fish`/`csh`/`tcsh`）、并行分片可续传 SCP、单步与交互式 SFTP Shell、以及支持顶层 `settings`、动作级 `privilege` 与安全步骤重试（`retries`/`retry_delay`）的声明式 Playbook v2（`shell`/`script`/`copy`/`template`/`ensure`）；全链路严格区分三态结果，面对 `OutcomeUnknown` 显式标记 `do_not_retry` 严禁自动重试。
-- **Fail-Closed 安全护栏、O(1) 审计对账与沙箱 MCP**：所有操作经能力门控签发、强制执行全策略档 `policy.guardrail.blocked_patterns`（UTF-8 Glob 黑名单）并同步写入 `audit.jsonl`（含启动期 O(1) 进程锁崩溃对账）；支持顶层 `mcp:` 持久配置，内置 **7 个强类型判别式 MCP 工具**（`stdio` 与内置 Bearer Token 三选一鉴权的 Streamable HTTP 双传输 + 10 GiB 双代 WAL 流式端点），默认启用 `strict_agent` 熔断档、强制全 Vault `read_only: true`（`key_file` 默认 `5m` TTL）、校验密钥/令牌位于沙箱外并**物理禁用 `OperatorReadFS`**。
-- **原生中英双语国际化与规范英文机器契约**：内置纯内存 `embed.FS` 英文（`en`）与简体中文（`zh`）双语词库，通过全局 `--lang <en|zh>` 与 `XOPS_LANG` 无持久化零触盘切换；严格按 `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en` 探测（`LC_ALL=C`/`POSIX` 显式解析为 `en` 并阻断 `LANG`，Windows 读取 `GetUserDefaultLocaleName`）；TUI 工作台支持按大写 **`L`** 实时热切换中英文并同步接管交互提示；同时所有机器契约（`--json` 结构字段名与 `error_code`、`doctor`/`config import` 的 `--json` 诊断字段与 `approval_challenge.reason`、MCP 7 工具描述与响应、审计日志 `audit.jsonl`、OpenSSH `-O` / `mux` 控制输出）恒保持规范英文，不受界面语言影响。
+- **OpenSSH 原生体验、统一提权与四层 57 项选项求解**：完整支持 `-p/-l/-i/-J/-L/-R/-D/-W/-w/-o/-O/-M/-S/-F/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-q/-t/-tt/-T/-N/-f`，统一按 `CLI > 托管节点 > XOps 全局 > ~/.ssh/config` 四层代数求解全部 **57 项** OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 4 态 `ForwardAgent`）；支持交互式 `ssh --sudo/--su/--doas`（128-bit 随机 `readyToken` 零提示符猜测握手）、`--remember [--alias]`、四平台跨进程 `-f`/`ControlPersist` 后台脱离、Unix 双向 `SCM_RIGHTS` 原生 `/usr/bin/ssh` ControlMaster 互操作（`xops mux`）与本地/远端（含反向动态 SOCKS5）/SOCKS5（含 Unix）/StreamLocal/L3 TUN（4 字节 AF 帧头）隧道（`xops tunnel`）。
+- **结构化资产图、全生命周期安全凭据库与独立 v1 迁移**：Host（支持多别名 `aliases`）/ Identity（`password` 支持省略 `password_ref` 惰性交互口令）/ Node（支持持久化 `privilege` 策略与 `execution`）三实体解耦 + Tarjan 跳板 DAG 环路检测 + `hosts probe` / `add-node --verify` + 乐观锁 CAS 落盘；配置采用严格 `version: 2` YAML（`~/.xops/config.yaml`，支持 `XOPS_HOME`），零明文密码字段，零明文密码 CLI 参数；内置 `offline_aead`（Argon2id 主口令与 HKDF-SHA-256 无头 `key_file` 双解锁、`--kdf-helper` 四平台子进程隔离、`creds {inspect,rewrap,reencrypt,clone,restore,prune,enroll-totp,enroll-challenge}` 全生命周期运维）、平台原生 `os_keychain`（Windows Credential Manager / macOS Keychain / Linux Secret Service）、`external_helper`（JSON v2 stdin/stdout）与 `none` 四类凭据存储；旧版用户可通过独立 [`xops-migrate`](docs/guide/migration.md) 无损迁移旧 Schema v2 配置、离线库、三平台钥匙串与 Playbook。
+- **批量并发、纯 Go 交互工作台与 Playbook v2**：支持单机/批量并发 `exec`（含批量提权、`--shell <file|->` 与非 TTY 管道 stdin 自动脚本模式）、批量多目标上传与双远端零本地落盘流式直转 `scp`（含提权 `sftp-server` 与纯 Go `stderr` 进度条）、纯 Go 零依赖 `sftpshell` 行编辑器（UTF-8/CJK 列宽、`Ctrl+R`、Tab 补全、500 行历史、`glob`/`cp`/`ll` 及全走引擎门控的 `lmkdir`/`lrm`/`lcp`/`lmv`/`!`/`shell`/`exec`）、全功能 Bubble Tea v2 `tui` 工作台（3 实体 CRUD、`Ctrl+T` 探测、多选批量标签、纯 `[]byte` Vault 加解锁、彩色监控进度条、明暗自适应主题与 Docker 容器日志）以及声明式 Playbook v2（`shell`/`script`/`copy`/`template`/`ensure`）；全链路严格区分三态结果，面对 `OutcomeUnknown` 显式标记 `do_not_retry` 严禁自动重试。
+- **Fail-Closed 安全护栏、受控 `doctor --fix`、O(1) 审计对账与沙箱 MCP**：所有操作经能力门控签发、强制执行全策略档 `policy.guardrail.blocked_patterns`（UTF-8 Glob 黑名单）并同步写入 `audit.jsonl`（含启动期 O(1) 进程锁崩溃对账）；`xops doctor` 默认严格只读，可选 `--fix [--dry-run] [--yes]` 执行 4 类确定性安全白名单修复；内置 **7 个强类型判别式 MCP 工具**（`stdio` 与内置 Bearer Token 三选一鉴权的 Streamable HTTP 双传输 + 10 GiB 双代 WAL 流式端点，支持 `terminal_exec` 输出折叠与单租约 `remote_cache`/`local_artifact`、`file` 行号切片/单租约目录树/`fuzzy_indent`、`transfer` 10 动作含沙箱 `upload`/`download`、`tunnel` 9 动作含 `list`/`request_id`/`ttl_seconds`），默认启用 `strict_agent` 熔断档、强制全 Vault `read_only: true` 并**物理禁用 `OperatorReadFS`**。
+- **原生中英双语国际化与规范英文机器契约**：内置纯内存 `embed.FS` 英文（`en`）与简体中文（`zh`）双语词库（12 对镜像共 **1,912** 条双语词条），通过全局 `--lang <en|zh>` 与 `XOPS_LANG` 无持久化零触盘切换；严格按 `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en` 探测（`LC_ALL=C`/`POSIX` 显式解析为 `en` 并阻断 `LANG`，Windows 读取 `GetUserDefaultLocaleName`）；TUI 工作台支持按大写 **`L`** 实时热切换中英文并同步接管交互提示；同时所有机器契约（`--json` 结构字段名与 `error_code`、`doctor`/`config import` 的 `--json` 诊断字段与 `approval_challenge.reason`、MCP 7 工具描述与响应、审计日志 `audit.jsonl`、OpenSSH `-O` / `mux` 控制输出）恒保持规范英文，不受界面语言影响。
 
 ---
 
@@ -84,7 +84,7 @@ xops ssh -J bastion -i ~/.ssh/id_ed25519 deploy@192.0.2.10
 # 跨节点并发执行并实时流式输出（支持 --json 输出规范 JSON/v2）
 xops exec --tags web --exclude-nodes web-maint-01 --concurrency 5 --stream -- uptime
 
-# 启动 Bubble Tea v2 实时终端工作台（资产/指标/日志/操作视图 + Enter 接管 SSH + 大写 L 热切中英文）
+# 启动全功能 Bubble Tea v2 终端工作台（3 实体 CRUD/多选标签/Vault 加解锁/指标/Docker 日志/操作 + Enter 接管 SSH + 大写 L 热切中英文）
 xops tui
 ```
 
@@ -152,7 +152,7 @@ xops creds gc offline/orphan-item
 ### 3. SSH、隧道、ControlMaster 多路复用与 SFTP/SCP
 
 ```bash
-# 单目标提权执行（sudo / su / doas）与明确启动方言
+# 单目标或批量提权执行（sudo / su / doas）与明确启动方言
 xops exec --sudo --password-ref offline/web01-sudo web-01 -- systemctl status nginx
 xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Process | Select-Object -First 5'
 

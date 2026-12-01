@@ -85,8 +85,8 @@ cli.help.ssh: |
 cli.help.exec: |
   Usage:
     xops exec [flags] <target> [--] <command [args...]>
-    xops exec [flags] <target> --shell <shell>    # read script from stdin
-    xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <shell> | -- <command [args...]>]
+    xops exec [flags] --shell <file|-> <target>   # execute local script file or stdin ('-')
+    xops exec [flags] [--shell <file|->] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <command [args...]>]
 
   Flags:
     -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  Standard OpenSSH connection, mux socket, and TTY flags
@@ -103,7 +103,7 @@ cli.help.exec: |
     --out-dir <dir>           Write per-node stdout/stderr logs into ScopedRootFS directory
     --max-output-bytes <n>    Maximum captured output bytes per node
     --timeout <duration>      Per-command execution timeout (e.g. 30s, 5m)
-    --shell <shell>           Run stdin script via explicit shell (mutually exclusive with positional command and PTY)
+    --shell <file|->          Execute local script file or stdin ('-') via remote shell (mutually exclusive with positional command and PTY)
     --dialect <dialect>       Launch dialect: posix | fish | csh | powershell | cmd | raw
     --interpreter <interp>    Interpreter: server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
     --login <mode>            Login mode: disabled | login | inherit
