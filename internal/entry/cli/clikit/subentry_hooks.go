@@ -39,6 +39,8 @@ type SFTPShellStartRequest struct {
 	InitialDir     string
 	Privilege      engine.TransferPrivilegeOptions
 	SFTPServerPath algebraic.Option[pathalg.RemotePath]
+	NoHistory      bool
+	NoProgress     bool
 	Stdin          io.Reader
 	Stdout         io.Writer
 	Stderr         io.Writer

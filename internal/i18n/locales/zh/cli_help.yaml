@@ -211,7 +211,7 @@ cli.help.scp: |
 
 cli.help.sftp: |
   用法：
-    xops sftp [ssh选项] [--dir <远端目录>] <目标>
+    xops sftp [ssh选项] [--dir <远端目录>] [--no-history] <目标>
     xops sftp ls       [ssh选项] <目标> <远端路径>
     xops sftp stat     [ssh选项] [--follow-symlinks] <目标> <远端路径>
     xops sftp read|cat [ssh选项] [--max-bytes N] <目标> <远端路径>
@@ -231,6 +231,7 @@ cli.help.sftp: |
   选项：
     -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  标准 OpenSSH 连接选项
     -v / -q                    在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    --no-history               禁用交互式 SFTP Shell 命令历史持久化
     --no-progress              禁用 get/put 的 stderr 交互式传输进度条渲染
     --symlink-policy <policy>  sftp write --file 软链策略：reject | contained_relative | follow_operator_source
     --sudo / --doas / --privilege <mode>  经提权 sftp-server 运行（可选 --sftp-server <path>）

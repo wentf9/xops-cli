@@ -174,6 +174,13 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleEn,
 		},
+		// 11b. P4-T1: sftp --no-history 为布尔标志，绝不吞噬后续 --lang 或 --json
+		{
+			name:       "sftp_no_history_boolean_preserves_lang_and_json",
+			args:       []string{"sftp", "--no-history", "--lang", "zh", "--json", "web"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
 		// 12. P3-T3: ssh/scp/sftp --remember --alias 消费参数值，ssh 在首个位置参数后停止不拦截远端参数
 		{
 			name:     "ssh_remember_alias_consumes_json_token",

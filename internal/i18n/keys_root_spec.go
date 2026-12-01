@@ -1,14 +1,18 @@
 package i18n
 
 import (
+	"slices"
 	"time"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/internal/i18n/internal/rootcatalog"
+	rootcatsftp "github.com/wentf9/xops-cli/internal/i18n/internal/rootcatalog/sftp"
+	rootcattui "github.com/wentf9/xops-cli/internal/i18n/internal/rootcatalog/tui"
 )
 
 // 本文件声明根模块专属强类型 MessageID 常量、不可变哨兵错误及紧凑结构化消息/错误构造封装，
-// 并将根模块规范英文兜底查表与全量键索引单向委托至零依赖纯叶包 internal/i18n/internal/rootcatalog。
+// 并将根模块规范英文兜底查表与全量键索引单向汇聚自零依赖兄弟叶包
+// internal/i18n/internal/rootcatalog、rootcatalog/sftp 与 rootcatalog/tui。
 // 所有常量均通过 xopsvet/i18nguard 规则 1 保护，并与 locales/{en,zh}/*.yaml 保持 100% 双射。
 const (
 	// KeyCatalogCorrupt 表示国际化词库元数据或内容损坏（哨兵）。
@@ -73,10 +77,18 @@ var (
 	ErrCatalogCorrupt = Sentinel(KeyCatalogCorrupt)
 )
 
-// rootFallback 返回根模块错误、诊断与提示类 MessageID 对应的规范英文兜底模板（委托零依赖纯叶包 rootcatalog）。
+// rootFallback 返回根模块错误、诊断与提示类 MessageID 对应的规范英文兜底模板
+// （单向汇聚零依赖兄弟叶包 rootcatalog、rootcatalog/sftp 与 rootcatalog/tui）。
 // 每条返回文本须与 locales/en/*.yaml 中的对应词条保持 100% 逐字一致，由 catalog_test.go 强制锁死。
 func rootFallback(id domi18n.MessageID) string {
-	return rootcatalog.Lookup(string(id))
+	raw := string(id)
+	if text := rootcatalog.Lookup(raw); text != "" {
+		return text
+	}
+	if text := rootcatsftp.Lookup(raw); text != "" {
+		return text
+	}
+	return rootcattui.Lookup(raw)
 }
 
 // fallbackForID 先查根模块规范英文兜底表，未命中再回退核心规范英文兜底表。
@@ -87,21 +99,39 @@ func fallbackForID(id domi18n.MessageID) string {
 	return domi18n.CanonicalFallback(id)
 }
 
-// RootErrorKeys 返回根模块中须在 rootcatalog 登记规范英文兜底模板的全部错误、诊断与提示 MessageID 列表
+// RootErrorKeys 返回根模块中须在 rootcatalog 兄弟叶包登记规范英文兜底模板的全部错误、诊断与提示 MessageID 列表
 // （严格按字典序升序排列、去重，且每次返回独立切片副本）。
 func RootErrorKeys() []domi18n.MessageID {
-	return toMessageIDs(rootcatalog.ErrorKeys())
+	return mergeMessageIDs(
+		rootcatalog.ErrorKeys(),
+		rootcatsftp.ErrorKeys(),
+		rootcattui.ErrorKeys(),
+	)
 }
 
 // RootKeys 返回根模块注册的全部有效 MessageID 列表（包含错误/提示键与全部纯 UI/帮助/TUI/SFTP 展示键，
 // 严格按字典序升序排列、去重，且每次返回独立切片副本），供双语词库与常量双射校验使用。
 func RootKeys() []domi18n.MessageID {
-	return toMessageIDs(rootcatalog.AllKeys())
+	return mergeMessageIDs(
+		rootcatalog.AllKeys(),
+		rootcatsftp.AllKeys(),
+		rootcattui.AllKeys(),
+	)
 }
 
-func toMessageIDs(raw []string) []domi18n.MessageID {
-	out := make([]domi18n.MessageID, len(raw))
-	for i, k := range raw {
+func mergeMessageIDs(groups ...[]string) []domi18n.MessageID {
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	merged := make([]string, 0, total)
+	for _, g := range groups {
+		merged = append(merged, g...)
+	}
+	slices.Sort(merged)
+	merged = slices.Compact(merged)
+	out := make([]domi18n.MessageID, len(merged))
+	for i, k := range merged {
 		out[i] = domi18n.MessageID(k)
 	}
 	return out

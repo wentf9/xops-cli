@@ -23,6 +23,22 @@ tui.err.action_queue_busy: "操作队列繁忙，请稍后重试"
 tui.err.inventory: "资产清单"
 tui.err.stream: "{kind}数据流（{target}）"
 tui.err.takeover: "交互会话（{target}）"
+tui.err.vault_control_unsupported: "当前引擎不支持凭据库加解锁控制"
+tui.err.vault_passphrase_empty: "凭据库解锁口令不能为空"
+tui.err.vault_lock: "凭据库锁定"
+tui.err.vault_unlock: "凭据库解锁"
+tui.err.inventory_mut_unsupported: "当前引擎不支持资产写操作"
+tui.err.docker_list_unsupported: "当前引擎不支持 Docker 容器列举"
+tui.err.node_read_only: "目标 {target} 为只读（{origin}），不可修改或删除"
+tui.err.no_managed_node_selected: "未选中托管节点"
+tui.err.node_form_field: "节点表单字段 {field} 无效"
+tui.err.node_save: "保存节点（{target}）"
+tui.err.node_delete: "删除节点（{target}）"
+tui.err.probe: "探测（{target}）"
+tui.err.batch_tag_empty: "请至少填写一个待新增或待移除的标签"
+tui.err.batch_tag: "批量标签更新"
+tui.err.log_source_invalid: "日志源配置无效"
+tui.err.docker_list: "列举 Docker 容器（{target}）"
 tui.stream_kind.metrics: "指标"
 tui.stream_kind.logs: "日志"
 
@@ -62,11 +78,11 @@ tui.ops.status.unknown: "未知"
 tui.help.title: "快捷键与运行期控制"
 tui.help.body: |-
     1-4 / ? / Tab / Shift+Tab : 切换工作台视图（主机、指标、日志、操作、帮助）
-    j/k 或 Up/Down / g / G    : 移动主机光标或滚动日志
+    j/k 或 Up/Down / G        : 移动主机光标或滚动日志（g：日志跳顶 / 主机视图批量打标）
     /                         : 过滤当前视图（Enter 应用，Esc 清除）
     r                         : 从引擎刷新资产快照
     m / l / x                 : 启动指标流 / 启动日志流（小写 l）/ 停止活跃流
-    s                         : 切换进程排序方式（CPU / 内存）
+    s                         : 切换进程排序方式（CPU / 内存 / PID）
     L                         : 切换界面语言（英文 / 简体中文，大写 L）
     Enter（主机视图）          : 触发受监督交互式终端接管（若已配置）
     q / Ctrl+C                : 优雅退出并恢复终端状态
@@ -97,3 +113,76 @@ tui.status.stream_active: "{kind}流已启动（{target}）"
 tui.status.stream_idle: "{kind}流已空闲"
 tui.status.takeover_err: "交互会话异常结束"
 tui.status.takeover_done: "已从交互会话返回（{target}）"
+
+# ---- TUI P4 扩展指标、主机 CRUD、凭据库弹窗与日志源 ----
+tui.sort.pid: "PID"
+tui.sort.order_asc: "升序"
+tui.sort.order_desc: "降序"
+tui.metrics.paused_badge: "[已暂停]"
+tui.metrics.cpu_bar_label: "CPU"
+tui.metrics.mem_bar_label: "内存"
+tui.hosts.selected_count: "[已选 {count} 项]"
+tui.logs.toolbar: "来源={source} | 过滤={filter} | 高亮={highlight} | 匹配={matches}"
+tui.toggle.on: "开"
+tui.toggle.off: "关"
+tui.status.metrics_paused: "指标刷新已暂停（按 'p' 或空格恢复）"
+tui.status.metrics_resumed: "指标刷新已恢复"
+tui.status.process_sort_order: "进程排序方向：{order}"
+tui.status.selection_updated: "已选中 {count} 个托管节点"
+tui.status.saving_node: "正在保存节点 {target}..."
+tui.status.node_saved: "已保存节点 {target}（版本 {rev}）"
+tui.status.deleting_node: "正在删除节点 {target}..."
+tui.status.node_deleted: "已删除节点 {target}（版本 {rev}）"
+tui.status.probing: "正在探测 {target} 的 Shell 环境..."
+tui.status.probe_ok: "探测成功（{target}）：方言={dialect} 解释器={interp} 系统={os}"
+tui.status.batch_tagging: "正在批量更新 {count} 个节点的标签..."
+tui.status.batch_tag_done: "批量标签更新完成：成功 {ok}，失败 {failed}"
+tui.status.vault_locking: "正在锁定凭据库..."
+tui.status.vault_locked: "凭据库已锁定"
+tui.status.vault_unlocking: "正在解锁凭据库..."
+tui.status.vault_unlocked: "凭据库已解锁"
+tui.status.logs_filter_toggled: "日志仅显示匹配行：{state}"
+tui.status.logs_highlight_toggled: "日志搜索高亮：{state}"
+tui.status.logs_match_nav: "日志匹配项 {current}/{total}"
+tui.status.logs_no_match: "未找到匹配 {query} 的日志行"
+tui.status.docker_loaded: "已在 {target} 加载 {count} 个 Docker 容器"
+tui.modal.vault.title: "解锁凭据库"
+tui.modal.vault.mode_pass: "模式：口令解锁（纯字节掩码输入）"
+tui.modal.vault.mode_keyfile: "模式：已配置密钥文件（按 Enter 解锁）"
+tui.modal.vault.pass_label: "口令"
+tui.modal.vault.hint: "Enter 解锁 | Tab 切换密钥文件模式 | Esc 取消"
+tui.modal.node.new_title: "新建托管节点"
+tui.modal.node.edit_title: "编辑托管节点 — {target}"
+tui.modal.node.field_id: "节点 ID"
+tui.modal.node.field_endpoint: "地址端点（host:port）"
+tui.modal.node.field_user: "SSH 用户名"
+tui.modal.node.field_auth: "认证方式（agent/key/pass）"
+tui.modal.node.field_credential: "私钥路径 / 凭据引用"
+tui.modal.node.field_aliases: "别名（逗号分隔）"
+tui.modal.node.field_tags: "标签（逗号分隔）"
+tui.modal.node.field_group: "分组"
+tui.modal.node.field_privilege: "提权策略（none/sudo/...）"
+tui.modal.node.field_desc: "描述"
+tui.modal.node.hint: "Tab/Shift+Tab 切换字段 | Ctrl+S/Enter 保存 | Ctrl+T 探测 | Esc 取消"
+tui.modal.delete.title: "确认删除节点"
+tui.modal.delete.body: "确认删除托管节点 {target}？此操作将原子更新资产清单。"
+tui.modal.delete.hint: "y/Enter 确认 | n/Esc 取消"
+tui.modal.batch_tag.title: "批量更新标签（{count} 个节点）"
+tui.modal.batch_tag.add: "新增标签（逗号分隔）"
+tui.modal.batch_tag.remove: "移除标签（逗号分隔）"
+tui.modal.batch_tag.hint: "Tab 切换字段 | Enter 应用 | Esc 取消"
+tui.modal.logs.title: "选择日志源 — {target}"
+tui.modal.logs.tab_file: "[远端文件路径]"
+tui.modal.logs.tab_docker: "[Docker 容器]"
+tui.modal.logs.path_label: "远端日志路径"
+tui.modal.logs.docker_loading: "正在加载 Docker 容器列表..."
+tui.modal.logs.docker_empty: "（未发现运行中的 Docker 容器）"
+tui.modal.logs.hint: "Tab 切换来源 | j/k 选择 | Enter 启动 | Esc 取消"
+tui.help.extended: |-
+    n / e / d（主机视图）      : 新建 / 编辑 / 删除托管节点（原子 CAS）
+    Ctrl+T（主机 / 表单）      : 探测目标 SSH 连通性与 Shell 方言
+    Space / a / v / g（主机）  : 勾选 / 全选 / 反选 / 批量更新标签
+    Ctrl+U / Ctrl+L           : 解锁凭据库（纯字节掩码或密钥文件）/ 锁定凭据库
+    p / Space / o（指标视图）  : 暂停或恢复刷新 / 切换升降序（s 轮换 CPU/内存/PID）
+    l / c（日志视图）          : 打开日志源选择器（手动远端路径或 Docker 容器）
+    f / h / n / N（日志视图）  : 切换仅显示匹配行 / 切换搜索高亮 / 上下跳转匹配项

@@ -11,8 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 )
 
-// workbenchController 集中管理按需触发的资产刷新与远端指标/日志流独立子作用域，
-// 分别用独立 Nursery 监督 metrics 与 logs 流，确保重选目标或退出时旧流 100% 取消并排空。
+// workbenchController 集中管理按需触发的资产刷新、远端指标/日志流以及受管异步控制操作子作用域，
+// 分别用独立 Nursery 监督 metrics、logs 与 ops 槽位，确保重选目标或退出时旧流与在途操作 100% 取消并排空。
 type workbenchController struct {
 	cfg        Config
 	proj       ProjectionSource
@@ -24,11 +24,13 @@ type workbenchController struct {
 type streamSlots struct {
 	metrics *conc.Nursery
 	logs    *conc.Nursery
+	ops     *conc.Nursery
 }
 
 func (s *streamSlots) stopAll() {
 	stopNurserySlot(&s.metrics)
 	stopNurserySlot(&s.logs)
+	stopNurserySlot(&s.ops)
 }
 
 func stopNurserySlot(slot **conc.Nursery) {
@@ -40,7 +42,10 @@ func stopNurserySlot(slot **conc.Nursery) {
 
 func (c *workbenchController) run(ctx context.Context, actionCh <-chan actionRequest) error {
 	var slots streamSlots
-	defer slots.stopAll()
+	defer func() {
+		slots.stopAll()
+		drainActionPassphrases(actionCh)
+	}()
 
 	for {
 		select {
@@ -57,7 +62,8 @@ func (c *workbenchController) handleAction(ctx context.Context, req actionReques
 	case actionRefreshInventory:
 		c.refreshInventory(ctx)
 	case actionStopStreams:
-		slots.stopAll()
+		stopNurserySlot(&slots.metrics)
+		stopNurserySlot(&slots.logs)
 		c.metricsSeq++
 		c.logsSeq++
 		sendMsg(ctx, c.prog, StreamStateMsg{Kind: StreamKindMetrics, Active: false, Seq: c.metricsSeq})
@@ -72,8 +78,10 @@ func (c *workbenchController) handleAction(ctx context.Context, req actionReques
 		c.logsSeq++
 		seq := c.logsSeq
 		c.replaceStreamSlot(ctx, &slots.logs, func(wCtx context.Context) error {
-			return c.runLogsStream(wCtx, req.target, seq)
+			return c.runLogsStream(wCtx, req.target, req.logTarget, seq)
 		})
+	default:
+		c.handleManagedOpAction(ctx, req, slots)
 	}
 }
 
@@ -220,13 +228,22 @@ func (c *workbenchController) runMetricsBatch(
 	return frames, runErr
 }
 
-// runLogsStream 启动远端日志跟随流：存在 OperationStream 时统一经事件流单路径消费。
-func (c *workbenchController) runLogsStream(ctx context.Context, target string, seq uint64) error {
+// runLogsStream 启动远端日志跟随流：支持显式手动路径或 Docker 容器目标，未指定时回退 DefaultLogTarget。
+func (c *workbenchController) runLogsStream(
+	ctx context.Context,
+	target string,
+	explicitTarget algebraic.Option[engine.LogTarget],
+	seq uint64,
+) error {
 	sendMsg(ctx, c.prog, StreamStateMsg{Kind: StreamKindLogs, Target: target, Active: true, Seq: seq})
-	logTarget, err := resolveDefaultLogTarget(c.cfg)
-	if err != nil {
-		sendMsg(ctx, c.prog, StreamStateMsg{Kind: StreamKindLogs, Target: target, Active: false, Seq: seq, Err: err})
-		return nil
+	logTarget, ok := explicitTarget.Get()
+	if !ok {
+		var err error
+		logTarget, err = resolveDefaultLogTarget(c.cfg)
+		if err != nil {
+			sendMsg(ctx, c.prog, StreamStateMsg{Kind: StreamKindLogs, Target: target, Active: false, Seq: seq, Err: err})
+			return nil
+		}
 	}
 	stream, err := c.openAndAttachOpStream(ctx)
 	if err != nil {

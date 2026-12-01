@@ -4,8 +4,11 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 )
 
@@ -14,6 +17,29 @@ type ProjectionView = tuiview.ProjectionView
 
 // EventProjectedMsg 封装由核心封闭 events.Event 直接投影得到的强类型 TUI 消息。
 type EventProjectedMsg = tuiview.EventProjectedMsg
+
+// MetricsSortKey 导出监控视图进程排序维度（CPU / Mem / PID），供测试与视图查询使用。
+type MetricsSortKey = tuiview.MetricsSortKey
+
+// VaultOpKind 标识异步 Vault 控制操作类型（锁定 / 解锁）。
+type VaultOpKind uint8
+
+const (
+	// VaultOpLock 表示锁定凭据库操作。
+	VaultOpLock VaultOpKind = iota + 1
+	// VaultOpUnlock 表示解锁凭据库操作。
+	VaultOpUnlock
+)
+
+// NodeMutationKind 标识异步节点写操作类型（原子保存 / 删除）。
+type NodeMutationKind uint8
+
+const (
+	// NodeMutationSave 表示 3 实体原子 UpsertManagedNodeBundle。
+	NodeMutationSave NodeMutationKind = iota + 1
+	// NodeMutationDelete 表示 DeleteNode。
+	NodeMutationDelete
+)
 
 // 以下为 TUI 工作台与核心流/引擎之间流转的强类型 Bubble Tea v2 消息（零明文、零裸 time.Duration）。
 type (
@@ -75,6 +101,41 @@ type (
 		Target string
 		Err    error
 	}
+
+	// VaultOpResultMsg 携带异步 Vault 加解锁执行结果（绝不携带任何口令字节）。
+	VaultOpResultMsg struct {
+		Op  VaultOpKind
+		Err error
+	}
+
+	// NodeMutationResultMsg 携带 3 实体原子保存或节点删除的异步结果。
+	NodeMutationResultMsg struct {
+		Kind     NodeMutationKind
+		Target   string
+		Revision string
+		Err      error
+	}
+
+	// ProbeResultMsg 携带 Ctrl+T 异步 ProbeShell 连通性与远端 Shell 方言探测结果。
+	ProbeResultMsg struct {
+		Target string
+		Result engine.ShellProbeResult
+		Err    error
+	}
+
+	// BatchTagResultMsg 携带多选节点批量增/删标签的汇总结果。
+	BatchTagResultMsg struct {
+		Succeeded int
+		Failed    int
+		Err       error
+	}
+
+	// DockerContainersMsg 携带受控只读 Engine.ListDockerContainers 返回的远端容器列表。
+	DockerContainersMsg struct {
+		Target     string
+		Containers []engine.DockerContainerSummary
+		Err        error
+	}
 )
 
 // ProjectionViewFromSnapshot 将不可变 engine.ProjectionSnapshot 解包为纯值 ProjectionView；零值或无效快照返回 Valid=false。
@@ -96,10 +157,26 @@ const (
 	actionStartMetrics
 	actionStartLogs
 	actionStopStreams
+	actionVaultLock
+	actionVaultUnlockPassphrase
+	actionVaultUnlockKeyFile
+	actionUpsertNodeBundle
+	actionDeleteNode
+	actionProbeShell
+	actionBatchTag
+	actionListDockerContainers
 )
 
 type actionRequest struct {
-	kind   actionKind
-	target string
-	sortBy engine.ProcessSortBy
+	kind        actionKind
+	target      string
+	sortBy      engine.ProcessSortBy
+	logTarget   algebraic.Option[engine.LogTarget]
+	store       string
+	passphrase  []byte
+	bundle      *tuiform.NodeBundle
+	expectedRev string
+	nodeIDs     []string
+	addTags     []inventory.Tag
+	removeTags  []inventory.Tag
 }

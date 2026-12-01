@@ -46,6 +46,20 @@ sftpshell.err.unknown_option: "{cmd}: unknown option {option}"
 sftpshell.err.list_too_many_paths: "ls/lls accepts at most one path argument"
 sftpshell.err.unknown_help_topic: "unknown help topic {topic}"
 sftpshell.err.mkdir_missing_mode: "mkdir -m requires a permission argument"
+sftpshell.err.paste_too_large: "bracketed paste exceeds maximum length ({max} bytes)"
+sftpshell.err.glob_limit_exceeded: "glob pattern {pattern} matched more than {max} entries"
+sftpshell.err.glob_no_match: "glob pattern {pattern} matched no entries"
+sftpshell.err.glob_invalid_pattern: "invalid glob pattern {pattern}"
+sftpshell.err.extended_unsupported: "command {cmd} requires ExtendedShellClient support"
+sftpshell.err.overwrite_aborted: "overwrite of {path} canceled"
+sftpshell.err.overwrite_non_interactive: "destination {path} already exists; use -f to overwrite in non-interactive mode"
+sftpshell.err.local_exec_empty: "local command cannot be empty"
+sftpshell.err.remote_exec_empty: "remote command cannot be empty"
+sftpshell.err.remote_exec_not_started: "remote command did not start ({phase}: {code})"
+sftpshell.err.remote_exec_exit_code: "remote command exited with status {code}"
+sftpshell.err.remote_exec_signal: "remote command terminated by signal {signal}"
+sftpshell.err.local_exec_exit_code: "local command exited with status {code}"
+sftpshell.err.local_exec_signal: "local command terminated by signal {signal}"
 
 # ---- SFTP Shell Interactive Messages, Output & Help (UI-only) ----
 sftpshell.msg.canceled: "command canceled (returned to prompt)"
@@ -53,6 +67,9 @@ sftpshell.msg.timeout: "command timed out (returned to prompt)"
 sftpshell.msg.remote_is_dir_hint: "{err} (hint: use 'rmdir' for empty directories)"
 sftpshell.msg.outcome_unknown: "CRITICAL OutcomeUnknown — DO NOT retry blindly: {err}"
 sftpshell.msg.approval_required: "approval required ({reason}, digest={digest})"
+sftpshell.msg.history_load_warn: "warning: could not load command history: {err}"
+sftpshell.msg.history_save_warn: "warning: could not save command history: {err}"
+sftpshell.prompt.confirm_overwrite: "Overwrite {path}? [y/N]: "
 sftpshell.output.stat: |-
   Path: {path}
   Type: {type}
@@ -62,44 +79,68 @@ sftpshell.output.stat: |-
   Anchor: {anchor}
 sftpshell.output.uploaded: "uploaded {src} -> {dest} ({files} files, {bytes} bytes)"
 sftpshell.output.downloaded: "downloaded {src} -> {dest} ({files} files, {bytes} bytes)"
+sftpshell.output.copied: "copied {src} -> {dest} ({bytes} bytes)"
+sftpshell.output.local_mkdir: "created local directory {path}"
+sftpshell.output.local_removed: "removed local {path} ({count} items)"
+sftpshell.output.local_copied: "copied local {src} -> {dest} ({count} items)"
+sftpshell.output.local_moved: "moved local {src} -> {dest}"
 sftpshell.output.wrote: "wrote {path} ({bytes} bytes)"
 sftpshell.output.progress: "sftp: progress [{stage}] {transferred}/{total} bytes"
 
 sftpshell.help.summary: |
   SFTP Shell Commands:
     Navigation:
-      pwd                         Print remote working directory
-      cd [remote-path]            Change remote working directory (default: initial remote dir)
-      ls [-l] [-a] [remote-path]  List remote directory contents
-      lpwd                        Print local working directory
-      lcd <local-path>            Change local working directory
-      lls [-l] [-a] [local-path]  List local directory contents (requires LocalFS)
+      pwd                              Print remote working directory
+      cd [remote-path]                 Change remote working directory (default: initial remote dir)
+      ls [-l] [-a] [-1] [remote|glob]  List remote directory contents
+      ll [-a] [remote-path|glob]       Long-format remote listing (alias for ls -la)
+      glob <pattern>...                Expand remote wildcard patterns (max 1000 matches)
+      lpwd                             Print local working directory
+      lcd <local-path>                 Change local working directory
+      lls [-l] [-a] [local-path]       List local directory contents (requires LocalFS)
 
     Transfer & Atomic File Operations:
-      put [-r] [-n] [--resume] [-p] <local> [remote]  Upload local file/dir to remote
-      get [-r] [-n] [--resume] [-p] <remote> [local]  Download remote file/dir to local
-      cat <remote-path>                               Read remote file contents
-      write [-n] [-p] <remote-path> <content>         Atomically write text to remote file
-      mv [-n] <old-path> <new-path>                   Atomically rename remote path (alias: rename)
-      mkdir [-m <octal>] <remote-path>                Create remote directory (and parents)
-      rm <remote-path>                                Remove remote file or symlink
-      rmdir <remote-path>                             Remove empty remote directory
+      put [-r] [-f|-n] [--resume] [-p] <local-path|glob> [remote-path]   Upload local file/dir to remote
+      get [-r] [-f|-n] [--resume] [-p] <remote-path|glob> [local-path]   Download remote file/dir to local
+      cp [-f|-n] [-p] <src>... <dst>                                     Copy remote file(s) (supports glob)
+      cat <remote-path>                                                  Read remote file contents
+      write [-n] [-p] <remote-path> <content>                            Atomically write text to remote file
+      mv [-f|-n] <old-path> <new-path>                                   Atomically rename remote path (alias: rename)
+      mkdir [-p] [-m <octal>] <remote-path>                              Create remote directory (and parents)
+      rm <remote-path|glob>...                                           Remove remote file(s) or symlink(s)
+      rmdir <remote-path>                                                Remove empty remote directory
+
+    Gated Local Filesystem & Shell Execution:
+      lmkdir [-p] [-m <octal>] <dir>                                     Create local directory via LocalFsOp
+      lrm [-r] <path>...                                    Remove local file(s)/directory via LocalFsOp
+      lcp [-r] [-f|-n] <src> <dst>                          Copy local file/dir via LocalFsOp
+      lmv [-f|-n] <src> <dst>                               Move local file/dir via LocalFsOp
+      ! <cmd> / lexec <cmd>                                 Execute gated local shell command
+      shell                                                 Open supervised interactive remote SSH shell
+      exec <cmd>                                            Run single remote command (inherits privilege)
 
     Metadata & Inspection:
-      chmod <octal-mode> <remote-path>                Change remote file permissions (0001..0777)
-      chtimes <mtime> <remote-path>                   Update remote atime/mtime (or <atime> <mtime> <path>)
-      stat [-L] <remote-path>                         Inspect remote metadata & FSTAT anchor (follows symlinks)
-      lstat <remote-path>                             Inspect remote metadata without following symlinks
-      realpath <remote-path>                          Resolve canonical remote path
-      readlink <remote-path>                          Read remote symlink target
+      chmod <octal-mode> <remote-path>                      Change remote file permissions (0001..0777)
+      chtimes <mtime> <remote-path>                         Update remote atime/mtime (or <atime> <mtime> <path>)
+      stat [-L] <remote-path>                               Inspect remote metadata & FSTAT anchor (follows symlinks)
+      lstat <remote-path>                                   Inspect remote metadata without following symlinks
+      realpath <remote-path>                                Resolve canonical remote path
+      readlink <remote-path>                                Read remote symlink target
 
     Control:
-      help [command]              Show help
-      exit / quit / bye           Close SFTP shell
+      help [command]                   Show help
+      exit / quit / bye                Close SFTP shell
 
-sftpshell.help.put: "put [-r] [-n|--no-clobber] [--resume] [-p|--preserve] <local-path> [remote-path]: upload via SCPUpload with progress streaming"
-sftpshell.help.get: "get [-r] [-n|--no-clobber] [--resume] [-p|--preserve] <remote-path> [local-path]: download into sandboxed local directory via SCPDownload"
-sftpshell.help.mv: "mv [-n|--no-clobber] <old-path> <new-path>: atomic SFTP v3 posix-rename@openssh.com"
+sftpshell.help.put: "put [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] <local-path|glob> [remote-path]: upload via SCPUpload with progress streaming"
+sftpshell.help.get: "get [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] <remote-path|glob> [local-path]: download into sandboxed local directory via SCPDownload"
+sftpshell.help.cp: "cp [-f|--force] [-n|--no-clobber] [-p|--preserve] <src>... <dst>: copy remote file(s) via server-side stream (supports glob)"
+sftpshell.help.ll: "ll [-a] [remote-path|glob]: long-format remote directory listing (alias for ls -la)"
+sftpshell.help.glob: "glob <pattern>...: expand remote wildcard pattern(s) (max 1000 matches per command)"
+sftpshell.help.local_ops: "lmkdir [-p] [-m <octal>] <dir> | lrm [-r] <path>... | lcp [-r] [-f|-n] <src> <dst> | lmv [-f|-n] <src> <dst>: gated local filesystem operations"
+sftpshell.help.local_exec: "! <command> | lexec <command>: execute a gated local shell command in the current local working directory"
+sftpshell.help.shell: "shell: open a supervised interactive remote SSH shell on the current target"
+sftpshell.help.exec: "exec <command>: run a single remote command on the current target (inherits active privilege options)"
+sftpshell.help.mv: "mv [-n|--no-clobber] [-f|--force] <old-path> <new-path>: atomic SFTP v3 posix-rename@openssh.com"
 sftpshell.help.chmod: "chmod <octal-mode> <remote-path>: set POSIX permission bits in 0001..0777"
 sftpshell.help.chtimes: "chtimes <mtime> <remote-path> | chtimes <atime> <mtime> <remote-path>: set RFC3339 or Unix epoch timestamps"
 sftpshell.help.write: "write [-n|--no-clobber] [-p|--parents] <remote-path> <text>: atomically write UTF-8 text to remote file"

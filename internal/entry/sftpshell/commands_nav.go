@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/lineedit"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/sftpparse"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -17,7 +19,7 @@ func (s *Shell) cmdPWD(args []string) error {
 	if len(args) > 0 {
 		return i18n.EF(ErrSyntax, i18n.KeySFTPNoArgsAllowed, i18n.Str("cmd", "pwd"))
 	}
-	_, _ = fmt.Fprintf(s.stdout, "%s\n", s.remoteDir.String())
+	_, _ = fmt.Fprintf(s.stdout, "%s\n", lineedit.SanitizeDisplay(s.remoteDir.String()))
 	return nil
 }
 
@@ -34,6 +36,7 @@ func (s *Shell) cmdCD(ctx context.Context, args []string) error {
 	}
 	realPath, err := s.eng.RealPathRemote(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 	})
 	if err != nil {
@@ -41,6 +44,7 @@ func (s *Shell) cmdCD(ctx context.Context, args []string) error {
 	}
 	st, err := s.eng.StatRemoteFile(ctx, engine.RemoteStatRequest{
 		RemoteCall:     s.remoteCall(nil),
+		Privilege:      s.privilege,
 		Path:           realPath,
 		FollowSymlinks: true,
 	})
@@ -58,9 +62,29 @@ func (s *Shell) cmdCD(ctx context.Context, args []string) error {
 }
 
 func (s *Shell) cmdLS(ctx context.Context, args []string) error {
-	longFmt, showAll, pathArg, err := parseListFlags("ls", args)
+	return s.runListRemote(ctx, "ls", args, false, false)
+}
+
+// cmdLL 执行详细远端目录列表（等价于 ls -la，支持额外路径与 glob 模式展开）。
+func (s *Shell) cmdLL(ctx context.Context, args []string) error {
+	return s.runListRemote(ctx, "ll", args, true, true)
+}
+
+func (s *Shell) runListRemote(ctx context.Context, cmd string, args []string, defaultLong, defaultAll bool) error {
+	longFmt, showAll, oneCol, pathArg, err := sftpparse.ParseListFlags(cmd, args, ErrSyntax)
 	if err != nil {
 		return err
+	}
+	longFmt = longFmt || defaultLong
+	showAll = showAll || defaultAll
+
+	if pathArg != "" && sftpparse.HasGlobMeta(pathArg) {
+		_, entries, gErr := s.expandRemoteGlob(ctx, pathArg)
+		if gErr != nil {
+			return gErr
+		}
+		s.printRemoteEntries(entries, longFmt, true, oneCol)
+		return nil
 	}
 	target := s.remoteDir
 	if pathArg != "" {
@@ -70,32 +94,49 @@ func (s *Shell) cmdLS(ctx context.Context, args []string) error {
 	}
 	res, err := s.eng.ListRemoteDir(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 	})
 	if err != nil {
 		return err
 	}
-	entries := slices.Clone(res.Entries)
+	s.printRemoteEntries(res.Entries, longFmt, showAll, oneCol)
+	return nil
+}
+
+func (s *Shell) printRemoteEntries(raw []engine.RemoteDirEntry, longFmt, showAll, oneCol bool) {
+	entries := slices.Clone(raw)
 	slices.SortFunc(entries, func(a, b engine.RemoteDirEntry) int { return a.Name().Compare(b.Name()) })
+	if longFmt {
+		for _, e := range entries {
+			if !showAll && strings.HasPrefix(e.Name().String(), ".") {
+				continue
+			}
+			_, _ = fmt.Fprintf(s.stdout, "%s %10d %s %s\n", sftpparse.FormatRemoteEntryMode(e), e.Size(), sftpparse.FormatMTime(e.ModTime()), sftpparse.FormatRemoteEntryName(e))
+		}
+		return
+	}
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		name := e.Name().String()
-		if !showAll && strings.HasPrefix(name, ".") {
+		if !showAll && strings.HasPrefix(e.Name().String(), ".") {
 			continue
 		}
-		if longFmt {
-			_, _ = fmt.Fprintf(s.stdout, "%s %10d %s %s\n", formatRemoteEntryMode(e), e.Size(), formatMTime(e.ModTime()), formatRemoteEntryName(e))
-		} else {
-			_, _ = fmt.Fprintf(s.stdout, "%s\n", formatRemoteEntryName(e))
-		}
+		names = append(names, sftpparse.FormatRemoteEntryName(e))
 	}
-	return nil
+	if !oneCol && s.isInteractiveTTY() {
+		_, _ = io.WriteString(s.stdout, sftpparse.FormatMultiColumn(names, 80))
+		return
+	}
+	for _, n := range names {
+		_, _ = fmt.Fprintf(s.stdout, "%s\n", n)
+	}
 }
 
 func (s *Shell) cmdLPWD(args []string) error {
 	if len(args) > 0 {
 		return i18n.EF(ErrSyntax, i18n.KeySFTPNoArgsAllowed, i18n.Str("cmd", "lpwd"))
 	}
-	_, _ = fmt.Fprintf(s.stdout, "%s\n", s.localDir.String())
+	_, _ = fmt.Fprintf(s.stdout, "%s\n", lineedit.SanitizeDisplay(s.localDir.String()))
 	return nil
 }
 
@@ -137,7 +178,7 @@ func (s *Shell) resolveLocalDirArg(raw string) (pathalg.LocalDir, []string, erro
 }
 
 func (s *Shell) cmdLLS(ctx context.Context, args []string) error {
-	longFmt, showAll, pathArg, err := parseListFlags("lls", args)
+	longFmt, showAll, oneCol, pathArg, err := sftpparse.ParseListFlags("lls", args, ErrSyntax)
 	if err != nil {
 		return err
 	}
@@ -156,78 +197,44 @@ func (s *Shell) cmdLLS(ctx context.Context, args []string) error {
 	}
 	sorted := slices.Clone(entries)
 	slices.SortFunc(sorted, func(a, b LocalDirEntry) int { return cmp.Compare(a.Name, b.Name) })
+	s.printLocalEntries(sorted, longFmt, showAll, oneCol)
+	return nil
+}
+
+func (s *Shell) printLocalEntries(sorted []LocalDirEntry, longFmt, showAll, oneCol bool) {
+	if longFmt {
+		s.printLocalEntriesLong(sorted, showAll)
+		return
+	}
+	names := make([]string, 0, len(sorted))
 	for _, e := range sorted {
 		if !showAll && strings.HasPrefix(e.Name, ".") {
 			continue
 		}
-		display := e.Name
-		if e.IsDir {
-			display += "/"
-		}
-		if longFmt {
-			_, _ = fmt.Fprintf(s.stdout, "%s %10d %s %s\n", e.Mode.String(), e.Size, formatMTime(e.ModTime), display)
-		} else {
-			_, _ = fmt.Fprintf(s.stdout, "%s\n", display)
-		}
+		names = append(names, formatLocalEntryName(e))
 	}
-	return nil
+	if !oneCol && s.isInteractiveTTY() {
+		_, _ = io.WriteString(s.stdout, sftpparse.FormatMultiColumn(names, 80))
+		return
+	}
+	for _, n := range names {
+		_, _ = fmt.Fprintf(s.stdout, "%s\n", n)
+	}
 }
 
-func parseListFlags(cmd string, args []string) (longFmt, showAll bool, pathArg string, err error) {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for _, ch := range arg[1:] {
-				switch ch {
-				case 'l':
-					longFmt = true
-				case 'a':
-					showAll = true
-				default:
-					return false, false, "", i18n.EF(ErrSyntax, i18n.KeySFTPUnknownOption,
-						i18n.Str("cmd", cmd),
-						i18n.BoundStr("option", "-"+string(ch)),
-					)
-				}
-			}
+func (s *Shell) printLocalEntriesLong(sorted []LocalDirEntry, showAll bool) {
+	for _, e := range sorted {
+		if !showAll && strings.HasPrefix(e.Name, ".") {
 			continue
 		}
-		if pathArg != "" {
-			return false, false, "", i18n.EF(ErrSyntax, i18n.KeySFTPListTooManyPaths)
-		}
-		pathArg = arg
-	}
-	return longFmt, showAll, pathArg, nil
-}
-
-func formatRemoteEntryMode(e engine.RemoteDirEntry) string {
-	if e.Mode() != 0 {
-		return e.Mode().String()
-	}
-	switch e.FileType() {
-	case engine.RemoteFileDir:
-		return "drwxr-xr-x"
-	case engine.RemoteFileSymlink:
-		return "lrwxrwxrwx"
-	default:
-		return "-rw-r--r--"
+		_, _ = fmt.Fprintf(s.stdout, "%s %10d %s %s\n", e.Mode.String(), e.Size, sftpparse.FormatMTime(e.ModTime), formatLocalEntryName(e))
 	}
 }
 
-func formatRemoteEntryName(e engine.RemoteDirEntry) string {
-	name := e.Name().String()
-	switch e.FileType() {
-	case engine.RemoteFileDir:
-		return name + "/"
-	case engine.RemoteFileSymlink:
-		return name + "@"
-	default:
-		return name
+func formatLocalEntryName(e LocalDirEntry) string {
+	display := lineedit.SanitizeDisplay(e.Name)
+	if e.IsDir {
+		display += "/"
 	}
-}
-
-func formatMTime(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.UTC().Format(time.RFC3339)
+	return display
 }

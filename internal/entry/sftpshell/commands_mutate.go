@@ -3,12 +3,14 @@ package sftpshell
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/lineedit"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/sftpparse"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -23,6 +25,7 @@ func (s *Shell) cmdCat(ctx context.Context, args []string) error {
 	}
 	res, err := s.eng.ReadRemoteFile(ctx, engine.RemoteFileReadRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 		MaxBytes:   defaultMaxReadBytes,
 	})
@@ -38,7 +41,7 @@ func (s *Shell) cmdCat(ctx context.Context, args []string) error {
 
 // cmdWrite 将命令行参数拼接为正文内容并原子写入远端文件。
 func (s *Shell) cmdWrite(ctx context.Context, args []string) error {
-	noClobber, createParents, positional, err := parseWriteArgs(args)
+	noClobber, createParents, positional, err := sftpparse.ParseWriteArgs(args, ErrSyntax)
 	if err != nil {
 		return err
 	}
@@ -52,6 +55,7 @@ func (s *Shell) cmdWrite(ctx context.Context, args []string) error {
 	content := strings.Join(positional[1:], " ")
 	res, err := s.eng.WriteRemoteFile(ctx, engine.RemoteFileWriteRequest{
 		RemoteCall:    s.remoteCall(nil),
+		Privilege:     s.privilege,
 		Path:          target,
 		Content:       []byte(content),
 		NoClobber:     noClobber,
@@ -61,61 +65,20 @@ func (s *Shell) cmdWrite(ctx context.Context, args []string) error {
 		return err
 	}
 	_, _ = fmt.Fprintf(s.stdout, "%s\n", s.loc.T(i18n.KeySFTPOutputWrote,
-		i18n.BoundStr("path", target.String()),
+		i18n.BoundStr("path", lineedit.SanitizeDisplay(target.String())),
 		i18n.Int64("bytes", res.BytesWritten),
 	))
 	return nil
 }
 
-// parseWriteArgs 仅在遇到首个位置参数或 "--" 之前解析 -n/-p 选项，避免正文内容中的 "-n"/"-p" 被误删。
-func parseWriteArgs(args []string) (noClobber, createParents bool, positional []string, err error) {
-	parsingFlags := true
-	for _, arg := range args {
-		if !parsingFlags {
-			positional = append(positional, arg)
-			continue
-		}
-		switch arg {
-		case "--":
-			parsingFlags = false
-		case "-n", "--no-clobber":
-			noClobber = true
-		case "-p", "--parents":
-			createParents = true
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return false, false, nil, i18n.EF(ErrSyntax, i18n.KeySFTPUnknownOption,
-					i18n.Str("cmd", "write"),
-					i18n.BoundStr("option", arg),
-				)
-			}
-			parsingFlags = false
-			positional = append(positional, arg)
-		}
-	}
-	return noClobber, createParents, positional, nil
-}
-
-// cmdRename 执行远端文件重命名或移动，支持 -n 防覆盖语义。
+// cmdRename 执行远端文件重命名或移动，支持 -f 强覆写、-n 防覆盖与目标已存在时的覆写确认。
 func (s *Shell) cmdRename(ctx context.Context, args []string) error {
-	noClobber := false
-	var positional []string
-	for _, arg := range args {
-		switch arg {
-		case "-n", "--no-clobber":
-			noClobber = true
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return i18n.EF(ErrSyntax, i18n.KeySFTPUnknownOption,
-					i18n.Str("cmd", "mv/rename"),
-					i18n.BoundStr("option", arg),
-				)
-			}
-			positional = append(positional, arg)
-		}
+	_, force, noClobber, _, positional, err := sftpparse.ParseOpFlags("mv/rename", false, true, true, false, args, ErrSyntax)
+	if err != nil {
+		return err
 	}
 	if len(positional) != 2 {
-		return i18n.EF(ErrSyntax, i18n.KeySFTPUsage, i18n.Str("usage", "mv [-n] <old-path> <new-path>"))
+		return i18n.EF(ErrSyntax, i18n.KeySFTPUsage, i18n.Str("usage", "mv [-f] [-n] <old-path> <new-path>"))
 	}
 	oldPath, err := resolveRemotePath(s.remoteDir, positional[0])
 	if err != nil {
@@ -125,8 +88,12 @@ func (s *Shell) cmdRename(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.confirmRemoteOverwrite(ctx, newPath, false, "", force, noClobber); err != nil {
+		return err
+	}
 	return s.eng.RenameRemoteFile(ctx, engine.RemoteRenameRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		OldPath:    oldPath,
 		NewPath:    newPath,
 		NoClobber:  noClobber,
@@ -135,28 +102,9 @@ func (s *Shell) cmdRename(ctx context.Context, args []string) error {
 
 // cmdMkdir 在远端递归创建目录，支持 -m/--mode 指定八进制权限。
 func (s *Shell) cmdMkdir(ctx context.Context, args []string) error {
-	var perm algebraic.Option[fs.FileMode]
-	var positional []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-m" || args[i] == "--mode" {
-			if i+1 >= len(args) {
-				return i18n.EF(ErrSyntax, i18n.KeySFTPMkdirMissingMode)
-			}
-			i++
-			p, err := parseOctalPerm(args[i])
-			if err != nil {
-				return err
-			}
-			perm = algebraic.Some(p)
-			continue
-		}
-		if strings.HasPrefix(args[i], "-") {
-			return i18n.EF(ErrSyntax, i18n.KeySFTPUnknownOption,
-				i18n.Str("cmd", "mkdir"),
-				i18n.BoundStr("option", args[i]),
-			)
-		}
-		positional = append(positional, args[i])
+	perm, positional, err := sftpparse.ParseMkdirFlags("mkdir", args, ErrSyntax)
+	if err != nil {
+		return err
 	}
 	if len(positional) != 1 {
 		return i18n.EF(ErrSyntax, i18n.KeySFTPUsage, i18n.Str("usage", "mkdir [-m <octal>] <remote-path>"))
@@ -167,24 +115,45 @@ func (s *Shell) cmdMkdir(ctx context.Context, args []string) error {
 	}
 	return s.eng.MkdirRemoteAll(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 		Perm:       perm,
 	})
 }
 
-// cmdRemove 删除单个远端文件。
+// cmdRemove 删除一个或多个远端文件，支持远端 glob 通配展开（单命令累计上限 1,000 条）。
 func (s *Shell) cmdRemove(ctx context.Context, args []string) error {
-	if len(args) != 1 {
-		return i18n.EF(ErrSyntax, i18n.KeySFTPUsage, i18n.Str("usage", "rm <remote-path>"))
+	if len(args) < 1 {
+		return i18n.EF(ErrSyntax, i18n.KeySFTPUsage, i18n.Str("usage", "rm <remote-path>..."))
 	}
-	target, err := resolveRemotePath(s.remoteDir, args[0])
-	if err != nil {
-		return err
+	var targets []pathalg.RemotePath
+	globTotal := 0
+	for _, raw := range args {
+		if sftpparse.HasGlobMeta(raw) {
+			matched, _, err := s.expandRemoteGlobWithBudget(ctx, raw, sftpparse.MaxGlobMatches-globTotal)
+			if err != nil {
+				return err
+			}
+			globTotal += len(matched)
+			targets = append(targets, matched...)
+			continue
+		}
+		target, err := resolveRemotePath(s.remoteDir, raw)
+		if err != nil {
+			return err
+		}
+		targets = append(targets, target)
 	}
-	return s.eng.RemoveRemoteFile(ctx, engine.RemotePathOpRequest{
-		RemoteCall: s.remoteCall(nil),
-		Path:       target,
-	})
+	for _, target := range targets {
+		if err := s.eng.RemoveRemoteFile(ctx, engine.RemotePathOpRequest{
+			RemoteCall: s.remoteCall(nil),
+			Privilege:  s.privilege,
+			Path:       target,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cmdRemoveDir 删除单个远端空目录。
@@ -198,6 +167,7 @@ func (s *Shell) cmdRemoveDir(ctx context.Context, args []string) error {
 	}
 	return s.eng.RemoveRemoteDir(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 	})
 }
@@ -217,6 +187,7 @@ func (s *Shell) cmdChmod(ctx context.Context, args []string) error {
 	}
 	return s.eng.ChmodRemote(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 		Perm:       algebraic.Some(perm),
 	})
@@ -251,6 +222,7 @@ func (s *Shell) cmdChtimes(ctx context.Context, args []string) error {
 	}
 	return s.eng.ChtimesRemote(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       target,
 		Atime:      atime,
 		Mtime:      mtime,

@@ -401,8 +401,11 @@ func assertCLIHelpFlagCoverage(t *testing.T, locale string, loc *Localizer) {
 			t.Errorf("%s cli.help.mux 缺少 %q", locale, token)
 		}
 	}
-	if !strings.Contains(loc.T(KeyCLIHelpSFTP), "--symlink-policy <policy>") {
-		t.Errorf("%s cli.help.sftp 缺少 --symlink-policy <policy>", locale)
+	sftpHelp := loc.T(KeyCLIHelpSFTP)
+	for _, token := range []string{"--symlink-policy <policy>", "--no-history"} {
+		if !strings.Contains(sftpHelp, token) {
+			t.Errorf("%s cli.help.sftp 缺少 %q", locale, token)
+		}
 	}
 }
 
@@ -439,6 +442,12 @@ func assertM2SampleErrorRendering(t *testing.T, enLoc, zhLoc *Localizer) {
 		EF(Sentinel(KeyMCPInvalidTransport), KeyMCPInvalidTransportValue, Str("value", "grpc")),
 		Wrap(Sentinel(KeyMuxDaemonInvalidConfig), KeyMuxDaemonStopMasterFailed, Str("socket", "/tmp/mux.sock")),
 		EF(Sentinel(KeyTUIInvalidConfig), KeyTUIConfigNilOpStream, Int("index", 2)),
+		EF(Sentinel(KeySFTPSyntax), KeySFTPPasteTooLarge, Int("max", 65536)),
+		EF(Sentinel(KeySFTPSyntax), KeySFTPGlobLimitExceeded, BoundStr("pattern", "*.log"), Int("max", 1000)),
+		E(KeySFTPRemoteExecNotStarted, BoundStr("phase", "dial"), BoundStr("code", "auth_failed")),
+		E(KeyTUIErrNodeReadOnly, BoundStr("target", "ssh-alias"), Str("origin", "openssh")),
+		Wrap(E(KeyTUIErrBatchTagEmpty), KeyTUIErrBatchTag),
+		Wrap(E(KeyTUIErrDockerListUnsupported), KeyTUIErrDockerList, BoundStr("target", "app-01")),
 	}
 	for _, e := range sampleErrs {
 		gotEn := enLoc.RenderError(e)

@@ -19,6 +19,7 @@ func (m *Model) applyInventoryLoaded(msg InventoryLoadedMsg) {
 	}
 	m.inventoryRev = msg.Revision
 	m.hosts = slices.Clone(msg.Hosts)
+	m.pruneSelectedNodes()
 	m.lastErr = nil
 	m.clampHostSelection()
 	m.statusMsg = i18n.NewMessage(
@@ -164,4 +165,28 @@ func (m Model) filteredHosts() []HostItem {
 
 func (m Model) filteredLogs() []engine.LogEntry {
 	return tuiform.FilterLogs(m.logs, m.filterQuery)
+}
+
+func (m Model) displayedLogs() []engine.LogEntry {
+	if !m.logFilterOnly {
+		return m.logs
+	}
+	return m.filteredLogs()
+}
+
+func (m *Model) pruneSelectedNodes() {
+	if len(m.selectedNodes) == 0 {
+		return
+	}
+	present := make(map[string]bool, len(m.hosts))
+	for _, h := range m.hosts {
+		if h.CanMutate() {
+			present[h.NodeID] = true
+		}
+	}
+	for id := range m.selectedNodes {
+		if !present[id] {
+			delete(m.selectedNodes, id)
+		}
+	}
 }

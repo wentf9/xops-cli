@@ -5,8 +5,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuitheme"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -19,6 +19,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.width, m.height = v.Width, v.Height
 		}
 		return m, nil
+	case tea.BackgroundColorMsg:
+		m.theme = tuitheme.NewTheme(v.IsDark())
+		return m, nil
 	case tea.KeyPressMsg:
 		return m.handleKeyPress(v)
 	case InventoryLoadedMsg:
@@ -30,13 +33,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case EventProjectedMsg:
 		m.applyProjectedEvent(v)
 	case MetricsFrameMsg:
-		m.metricsTarget, m.latestFrame = v.Target, algebraic.Some(v.Frame)
-		m.statusMsg = i18n.NewMessage(
-			i18n.KeyTUIStatusMetricsUpdated,
-			i18n.BoundStr("target", v.Target),
-			tuiview.SafeFloatParam("cpu", v.Frame.CPUPercent, 1),
-			tuiview.SafeFloatParam("mem", v.Frame.MemPercent, 1),
-		)
+		m.applyMetricsFrame(v)
 	case LogChunkMsg:
 		m.appendLogChunk(v)
 	case StreamStateMsg:
@@ -48,8 +45,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyHaltedState(v)
 	case TakeoverResultMsg:
 		m.applyTakeoverResult(v)
+	case VaultOpResultMsg:
+		m.applyVaultOpResult(v)
+	case NodeMutationResultMsg:
+		m.applyNodeMutationResult(v)
+	case ProbeResultMsg:
+		m.applyProbeResult(v)
+	case BatchTagResultMsg:
+		m.applyBatchTagResult(v)
+	case DockerContainersMsg:
+		m.applyDockerContainers(v)
 	}
 	return m, nil
+}
+
+func (m *Model) applyMetricsFrame(v MetricsFrameMsg) {
+	if m.metricsPaused {
+		return
+	}
+	m.metricsTarget, m.latestFrame = v.Target, algebraic.Some(v.Frame)
+	m.statusMsg = i18n.NewMessage(
+		i18n.KeyTUIStatusMetricsUpdated,
+		i18n.BoundStr("target", v.Target),
+		tuiview.SafeFloatParam("cpu", v.Frame.CPUPercent, 1),
+		tuiview.SafeFloatParam("mem", v.Frame.MemPercent, 1),
+	)
 }
 
 // applyHaltedState 单调锁存安全门控熔断态；同时携带结构化 Err 与文本 Reason 时保留规范化后的 Reason。
@@ -68,14 +88,19 @@ func (m *Model) applyHaltedState(msg HaltedStateMsg) {
 
 func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
+		m.vaultModal.Close()
 		m.quitting = true
 		return m, tea.Quit
+	}
+	if m.hasActiveModal() {
+		return m.handleModalKey(msg)
 	}
 	if m.filterActive {
 		return m.handleFilterKey(msg)
 	}
 	switch msg.String() {
 	case "q":
+		m.vaultModal.Close()
 		m.quitting = true
 		return m, tea.Quit
 	case "tab":
@@ -105,6 +130,7 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	nextQuery, active, outcome := tuiform.StepFilterKey(m.filterQuery, msg)
 	m.filterQuery = nextQuery
 	m.filterActive = active
+	m.logMatchCursor = 0
 	switch outcome {
 	case tuiform.FilterKeyCanceled:
 		m.selectedHost = 0
@@ -124,7 +150,11 @@ func (m Model) handleActionOrNavKey(key string) (tea.Model, tea.Cmd) {
 		m.moveCursor(-1)
 	case "down", "j":
 		m.moveCursor(1)
-	case "g", "home":
+	case "pgup":
+		m.moveCursor(-max(m.height-10, 5))
+	case "pgdown":
+		m.moveCursor(max(m.height-10, 5))
+	case "home":
 		m.jumpTop()
 	case "G", "end":
 		m.jumpBottom()
@@ -134,7 +164,7 @@ func (m Model) handleActionOrNavKey(key string) (tea.Model, tea.Cmd) {
 	case "m":
 		return m.triggerMetricsStream()
 	case "l":
-		return m.triggerLogStream()
+		return m.handleLogsKey()
 	case "x":
 		m.dispatchAction(actionRequest{kind: actionStopStreams})
 		m.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusStoppingStreams)
@@ -142,8 +172,14 @@ func (m Model) handleActionOrNavKey(key string) (tea.Model, tea.Cmd) {
 		m.toggleProcessSort()
 	case "L":
 		m.toggleLocale()
+	case "ctrl+l":
+		m.triggerVaultLock()
+	case "ctrl+u":
+		m.vaultModal.Open("")
 	case "enter":
 		return m.triggerTakeover()
+	default:
+		return m.handleViewSpecificKey(key)
 	}
 	return m, nil
 }
@@ -168,7 +204,8 @@ func (m Model) triggerMetricsStream() (tea.Model, tea.Cmd) {
 	}
 	m.activeView = ViewMetrics
 	m.metricsTarget = target
-	m.dispatchAction(actionRequest{kind: actionStartMetrics, target: target, sortBy: m.processSort})
+	m.metricsPaused = false
+	m.dispatchAction(actionRequest{kind: actionStartMetrics, target: target, sortBy: m.metricsSort.EngineSortBy()})
 	m.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusStartingMetrics, i18n.BoundStr("target", target))
 	return m, nil
 }
@@ -187,14 +224,11 @@ func (m Model) triggerLogStream() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) toggleProcessSort() {
-	if m.processSort == engine.ProcessSortCPU {
-		m.processSort = engine.ProcessSortMem
-	} else {
-		m.processSort = engine.ProcessSortCPU
-	}
+	m.metricsSort = m.metricsSort.Next()
+	m.processSort = m.metricsSort.EngineSortBy()
 	m.statusMsg = i18n.NewMessage(
 		i18n.KeyTUIStatusProcessSort,
-		i18n.Msg("sort", i18n.NewMessage(tuiview.ProcessSortKey(m.processSort))),
+		i18n.Msg("sort", i18n.NewMessage(m.metricsSort.LabelKey())),
 	)
 	if m.metricsActive && m.metricsTarget != "" {
 		m.dispatchAction(actionRequest{kind: actionStartMetrics, target: m.metricsTarget, sortBy: m.processSort})
@@ -221,14 +255,28 @@ func (m Model) triggerTakeover() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) dispatchAction(req actionRequest) {
+	_ = m.dispatchActionChecked(req)
+}
+
+func (m *Model) dispatchActionChecked(req actionRequest) error {
 	if m.actions == nil {
-		return
+		clear(req.passphrase)
+		return i18n.E(i18n.KeyTUIActionQueueBusy)
 	}
 	select {
 	case m.actions <- req:
+		return nil
 	default:
-		m.lastErr = i18n.E(i18n.KeyTUIActionQueueBusy)
+		clear(req.passphrase)
+		err := i18n.E(i18n.KeyTUIActionQueueBusy)
+		m.lastErr = err
+		return err
 	}
+}
+
+func (m Model) maxLogScroll() int {
+	maxRows := max(m.height-9, 5)
+	return max(len(m.displayedLogs())-maxRows, 0)
 }
 
 func (m *Model) moveCursor(delta int) {
@@ -237,7 +285,7 @@ func (m *Model) moveCursor(delta int) {
 		return
 	}
 	if m.activeView == ViewLogs {
-		m.logScroll = max(m.logScroll+delta, 0)
+		m.logScroll = min(max(m.logScroll+delta, 0), m.maxLogScroll())
 	}
 }
 
@@ -257,7 +305,7 @@ func (m *Model) jumpBottom() {
 			m.selectedHost = n - 1
 		}
 	case ViewLogs:
-		m.logScroll = max(len(m.filteredLogs())-1, 0)
+		m.logScroll = m.maxLogScroll()
 	}
 }
 

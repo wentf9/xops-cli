@@ -1,9 +1,7 @@
 package sftpshell
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"io"
 	"strings"
 
@@ -12,10 +10,13 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/complete"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/history"
+	"github.com/wentf9/xops-cli/internal/entry/sftpshell/internal/lineedit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// Shell 维护交互式 SFTP 会话的远端/本机工作目录状态与受控命令执行循环；零值恒未初始化并失败关闭。
+// Shell 维护交互式 SFTP 会话的远端/本机工作目录状态、纯 Go 行编辑历史/补全与受控命令执行循环；零值恒未初始化并失败关闭。
 //
 //xops:opaque
 //xops:failclosed
@@ -25,10 +26,17 @@ type Shell struct {
 	resolvedTarget   engine.ResolvedTarget
 	targetSpec       string
 	cliOptions       option.OptionLayer
+	privilege        engine.TransferPrivilegeOptions
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
-	prompt           string
+	rawTerm          RawTerminal
+	stderrIsTTY      bool
+	historyStore     HistoryStore
+	noHistory        bool
+	stopOnError      bool
+	confirmOverwrite OverwriteConfirmFunc
+	customPrompt     string
 	initialRemoteDir algebraic.Option[pathalg.RemotePath]
 	homeRemoteDir    pathalg.RemotePath
 	remoteDir        pathalg.RemotePath
@@ -43,6 +51,8 @@ type Shell struct {
 	streamBuffer     int
 	showProgress     bool
 	loc              *i18n.Localizer
+	hist             *history.Ring
+	completer        *complete.Completer
 	valid            bool
 }
 
@@ -52,41 +62,40 @@ func NewShell(cfg Config) (*Shell, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
-	localDir, ok := cfg.InitialLocalDir.Get()
-	if !ok {
-		var err error
-		if localDir, err = pathalg.ParseLocalDir("."); err != nil {
-			return nil, i18n.WrapS(ErrInvalidConfig, err, i18n.KeySFTPConfigDefaultLocalDir)
-		}
+	localDir, err := resolveInitialLocalDir(cfg.InitialLocalDir)
+	if err != nil {
+		return nil, err
 	}
-	loc := cfg.Localizer
-	if loc == nil {
-		var err error
-		if loc, err = i18n.DefaultLocalizer(); err != nil {
-			return nil, i18n.WrapS(ErrInvalidConfig, err, i18n.KeySFTPConfigInvalidField, i18n.Str("field", "Localizer"))
-		}
+	loc, err := resolveShellLocalizer(cfg.Localizer)
+	if err != nil {
+		return nil, err
 	}
 	stdin := cfg.Stdin
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
-	prompt := cfg.Prompt
-	if prompt == "" {
-		prompt = defaultPrompt
-	}
 	buf := cfg.StreamBuffer
 	if buf <= 0 {
 		buf = defaultStreamBuffer
 	}
+	priv := mergeTransferPrivilege(cfg.Privilege, cfg.SFTPServerPath)
+	stopOnErr := cfg.BatchStopOnError || (cfg.RawTerminal != nil && !cfg.RawTerminal.IsTTY())
 	return &Shell{
 		eng:              cfg.Engine,
 		preTarget:        cfg.Target,
 		targetSpec:       strings.TrimSpace(cfg.TargetSpec),
 		cliOptions:       cfg.CLIOptions,
+		privilege:        priv,
 		stdin:            stdin,
 		stdout:           cfg.Stdout,
 		stderr:           cfg.Stderr,
-		prompt:           prompt,
+		rawTerm:          cfg.RawTerminal,
+		stderrIsTTY:      cfg.StderrIsTTY,
+		historyStore:     cfg.HistoryStore,
+		noHistory:        cfg.NoHistory,
+		stopOnError:      stopOnErr,
+		confirmOverwrite: cfg.ConfirmOverwrite,
+		customPrompt:     cfg.Prompt,
 		initialRemoteDir: cfg.InitialRemoteDir,
 		sandboxRoot:      localDir,
 		localDir:         localDir,
@@ -98,8 +107,38 @@ func NewShell(cfg Config) (*Shell, error) {
 		streamBuffer:     buf,
 		showProgress:     cfg.ShowProgress,
 		loc:              loc,
+		hist:             history.New(history.DefaultMaxLines, nil),
 		valid:            true,
 	}, nil
+}
+
+func resolveInitialLocalDir(opt algebraic.Option[pathalg.LocalDir]) (pathalg.LocalDir, error) {
+	if d, ok := opt.Get(); ok {
+		return d, nil
+	}
+	d, err := pathalg.ParseLocalDir(".")
+	if err != nil {
+		return zeroVal[pathalg.LocalDir](), i18n.WrapS(ErrInvalidConfig, err, i18n.KeySFTPConfigDefaultLocalDir)
+	}
+	return d, nil
+}
+
+func resolveShellLocalizer(loc *i18n.Localizer) (*i18n.Localizer, error) {
+	if loc != nil {
+		return loc, nil
+	}
+	def, err := i18n.DefaultLocalizer()
+	if err != nil {
+		return nil, i18n.WrapS(ErrInvalidConfig, err, i18n.KeySFTPConfigInvalidField, i18n.Str("field", "Localizer"))
+	}
+	return def, nil
+}
+
+func mergeTransferPrivilege(priv engine.TransferPrivilegeOptions, serverPath algebraic.Option[pathalg.RemotePath]) engine.TransferPrivilegeOptions {
+	if priv.SFTPServerPath.IsNone() && serverPath.IsSome() {
+		priv.SFTPServerPath = serverPath
+	}
+	return priv
 }
 
 // RemoteDir 返回当前远端工作目录（未初始化时返回无效零值）。
@@ -118,8 +157,8 @@ func (s *Shell) LocalDir() pathalg.LocalDir {
 	return s.localDir
 }
 
-// Run 初始化远端目标与起始目录，随后进入交互命令循环；
-// 单条命令取消后安全恢复至提示符，外层会话 ctx 取消或安全门控 Halted 时立即失败关闭退出。
+// Run 初始化远端目标与起始目录，随后进入交互或批量命令循环；
+// 交互模式下每次仅在单行读取期间进入 WithRaw，退场后在 cooked 模式派发命令，退出时自动落盘历史（--no-history 除外）。
 func (s *Shell) Run(ctx context.Context) error {
 	if s == nil || !s.valid {
 		return ErrNotInitialized
@@ -133,7 +172,13 @@ func (s *Shell) Run(ctx context.Context) error {
 	if err := s.initSession(ctx); err != nil {
 		return err
 	}
-	return s.readEvalLoop(ctx)
+	s.initCompleter()
+	if s.isInteractiveTTY() {
+		s.loadHistory(ctx)
+		defer s.saveHistory(ctx)
+		return s.readEvalInteractiveLoop(ctx)
+	}
+	return s.readEvalBatchLoop(ctx)
 }
 
 func (s *Shell) initSession(ctx context.Context) error {
@@ -158,6 +203,7 @@ func (s *Shell) initSession(ctx context.Context) error {
 	}
 	realPath, err := s.eng.RealPathRemote(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
+		Privilege:  s.privilege,
 		Path:       startPath,
 	})
 	if err != nil {
@@ -166,6 +212,7 @@ func (s *Shell) initSession(ctx context.Context) error {
 	if hasInitial {
 		st, sErr := s.eng.StatRemoteFile(ctx, engine.RemoteStatRequest{
 			RemoteCall:     s.remoteCall(nil),
+			Privilege:      s.privilege,
 			Path:           realPath,
 			FollowSymlinks: true,
 		})
@@ -184,74 +231,23 @@ func (s *Shell) initSession(ctx context.Context) error {
 	return nil
 }
 
-func (s *Shell) readEvalLoop(ctx context.Context) error {
-	reader := bufio.NewReaderSize(s.stdin, 4096)
-	for {
-		line, eof, tooLong, err := s.readPromptLine(ctx, reader)
-		if err != nil {
-			return err
-		}
-		done, fatalErr := s.stepEvalLine(ctx, line, eof, tooLong)
-		if fatalErr != nil {
-			return fatalErr
-		}
-		if done {
-			return nil
-		}
-	}
+func (s *Shell) isInteractiveTTY() bool {
+	return s.rawTerm != nil && s.rawTerm.IsTTY()
 }
 
-func (s *Shell) stepEvalLine(ctx context.Context, line string, eof, tooLong bool) (done bool, fatalErr error) {
-	if tooLong {
-		s.writeCommandErr(i18n.EF(ErrSyntax, i18n.KeySFTPLineTooLong, i18n.Int("max", maxLineBytes)))
-		return eof, nil
-	}
-	if eof && strings.TrimSpace(line) == "" {
-		return true, nil
-	}
-	quit, err := s.handleInputLine(ctx, line)
-	return quit || eof, err
+func (s *Shell) useProgressBar() bool {
+	return s.stderrIsTTY
 }
 
-func (s *Shell) readPromptLine(ctx context.Context, reader *bufio.Reader) (string, bool, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return "", false, false, err
+// dynamicPrompt 生成经终端安全清洗的交互提示符（默认 sftp:<cwd>> ，支持显式 cfg.Prompt 覆写）。
+func (s *Shell) dynamicPrompt() string {
+	if s.customPrompt != "" {
+		return lineedit.SanitizeDisplay(s.customPrompt)
 	}
-	_, _ = io.WriteString(s.stdout, s.prompt)
-	line, eof, tooLong, err := readBoundedLine(reader)
-	if err == nil {
-		return line, eof, tooLong, nil
+	if s.remoteDir.IsValid() {
+		return "sftp:" + lineedit.SanitizeDisplay(s.remoteDir.String()) + "> "
 	}
-	if ctx.Err() != nil {
-		return "", false, false, ctx.Err()
-	}
-	return "", false, false, err
-}
-
-// readBoundedLine 有界读取单行命令；若超长则继续排空至换行符或 EOF 后返回 tooLong=true，确保会话可恢复而非被撕毁。
-func readBoundedLine(r *bufio.Reader) (string, bool, bool, error) {
-	var b strings.Builder
-	tooLong := false
-	for {
-		chunk, isPrefix, err := r.ReadLine()
-		if !tooLong && len(chunk) > 0 {
-			if b.Len()+len(chunk) > maxLineBytes {
-				tooLong = true
-				b.Reset()
-			} else {
-				b.Write(chunk)
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return b.String(), true, tooLong, nil
-		}
-		if err != nil {
-			return "", false, false, err
-		}
-		if !isPrefix {
-			return b.String(), false, tooLong, nil
-		}
-	}
+	return defaultPrompt
 }
 
 func (s *Shell) remoteCall(stream *events.OperationStream) engine.RemoteCall {

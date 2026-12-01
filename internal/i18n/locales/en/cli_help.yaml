@@ -211,7 +211,7 @@ cli.help.scp: |
 
 cli.help.sftp: |
   Usage:
-    xops sftp [ssh-flags] [--dir <remote_dir>] <target>
+    xops sftp [ssh-flags] [--dir <remote_dir>] [--no-history] <target>
     xops sftp ls       [ssh-flags] <target> <remote_path>
     xops sftp stat     [ssh-flags] [--follow-symlinks] <target> <remote_path>
     xops sftp read|cat [ssh-flags] [--max-bytes N] <target> <remote_path>
@@ -231,6 +231,7 @@ cli.help.sftp: |
   Flags:
     -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
     -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
+    --no-history               Disable interactive SFTP shell history persistence
     --no-progress              Disable interactive stderr progress bar rendering for get/put
     --symlink-policy <policy>  Symlink policy for 'sftp write --file': reject | contained_relative | follow_operator_source
     --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (optional --sftp-server <path>)

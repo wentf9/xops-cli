@@ -91,16 +91,17 @@ func resolveProjection(ctx context.Context, cfg Config) (ProjectionSource, bool,
 // runWorkbenchLoop 驱动工作台主循环与终端接管/恢复闭环。
 func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, guard *tuiview.TerminalGuard) error {
 	model := newModelWithActions(ModelOptions{
-		InitialView:      cfg.InitialView,
-		InitialWidth:     cfg.InitialWidth,
-		InitialHeight:    cfg.InitialHeight,
-		DisableAltScreen: cfg.DisableAltScreen,
-		InitialTarget:    cfg.InitialTarget,
-		MaxLogLines:      cfg.MaxLogLines,
-		CanTakeover:      cfg.OnTakeover != nil,
-		Catalog:          cfg.Catalog,
-		Locale:           cfg.Locale,
-		OnLocaleChange:   cfg.OnLocaleChange,
+		InitialView:       cfg.InitialView,
+		InitialWidth:      cfg.InitialWidth,
+		InitialHeight:     cfg.InitialHeight,
+		DisableAltScreen:  cfg.DisableAltScreen,
+		RequestColorProbe: !cfg.DisableInput && !cfg.DisableRenderer,
+		InitialTarget:     cfg.InitialTarget,
+		MaxLogLines:       cfg.MaxLogLines,
+		CanTakeover:       cfg.OnTakeover != nil,
+		Catalog:           cfg.Catalog,
+		Locale:            cfg.Locale,
+		OnLocaleChange:    cfg.OnLocaleChange,
 	}, nil)
 	firstPass := true
 
@@ -159,6 +160,12 @@ func runSingleProgramPass(
 	actionCh := make(chan actionRequest, defaultActionQueueCap)
 	seed.actions = actionCh
 	finalModel := seed
+	// 退出或报错退场前无条件零化弹窗口令缓冲并排空未消费的 actionCh 口令切片。
+	defer func() {
+		finalModel.vaultModal.Close()
+		seed.vaultModal.Close()
+		drainActionPassphrases(actionCh)
+	}()
 
 	scopeErr := conc.RunScoped(ctx, func(scopeCtx context.Context, nursery *conc.Nursery) error {
 		prog := buildTeaProgram(scopeCtx, cfg, seed)
@@ -180,6 +187,17 @@ func runSingleProgramPass(
 		return classifyProgramExitError(ctx, runErr)
 	})
 	return finalModel, scopeErr
+}
+
+func drainActionPassphrases(ch <-chan actionRequest) {
+	for {
+		select {
+		case req := <-ch:
+			clear(req.passphrase)
+		default:
+			return
+		}
+	}
 }
 
 func buildTeaProgram(scopeCtx context.Context, cfg Config, model Model) *tea.Program {

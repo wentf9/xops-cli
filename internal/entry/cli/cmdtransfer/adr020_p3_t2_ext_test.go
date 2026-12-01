@@ -349,4 +349,27 @@ func TestRunSFTP_P3PrivilegeSFTPServerGetPutAndInteractive(t *testing.T) {
 	if sp, ok := captured.SFTPServerPath.Get(); !captured.Privilege.IsActive() || !ok || sp.String() != "/opt/homebrew/libexec/sftp-server" || captured.InitialDir != "/etc" {
 		t.Fatalf("SFTPShellStartRequest 透传失配: %+v", captured)
 	}
+	if captured.NoProgress {
+		t.Fatalf("默认交互式 sftp 不应关闭进度条")
+	}
+}
+
+func TestRunSFTP_InteractiveNoProgressAndQuietPlumbing(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	stub := &p3TransferStub{}
+	var captured clikit.SFTPShellStartRequest
+	rtShell, _, errShell := newP3TransferRuntime(stub, true)
+	rtShell.Hooks.RunSFTPShell = func(_ context.Context, req clikit.SFTPShellStartRequest) error {
+		captured = req
+		return nil
+	}
+	for _, flag := range []string{"--no-progress", "-q", "--quiet"} {
+		captured = clikit.SFTPShellStartRequest{}
+		if c := cmdtransfer.RunSFTP(context.Background(), rtShell, []string{flag, "web"}); c != clikit.ExitOK {
+			t.Fatalf("sftp %s 交互启动失败: code=%d stderr=%q", flag, c, errShell.String())
+		}
+		if !captured.NoProgress {
+			t.Fatalf("sftp %s 必须将 NoProgress=true 透传至 SFTPShellStartRequest", flag)
+		}
+	}
 }

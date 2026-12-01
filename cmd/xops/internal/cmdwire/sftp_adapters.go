@@ -249,6 +249,7 @@ func (h *SFTPHistoryStoreAdapter) Load(ctx context.Context) ([]string, error) {
 }
 
 // Save 在旁路独占锁保护下以 0600 AtomicReplace 原子持久化最新不超过 maxLines 条历史记录（去除内嵌 CR/LF）。
+// 优先直接打开已有根目录，仅当根目录不存在（ports.ErrNotFound）时才调用 EnsureRoot，避免改动既有 $HOME 目录权限或 ACL。
 func (h *SFTPHistoryStoreAdapter) Save(ctx context.Context, lines []string) error {
 	if ctx == nil {
 		return ports.ErrNilContext
@@ -259,24 +260,39 @@ func (h *SFTPHistoryStoreAdapter) Save(ctx context.Context, lines []string) erro
 	if h == nil || !h.valid {
 		return ports.ErrInvalidArgument
 	}
-	if err := h.fs.EnsureRoot(h.rootDir, sftpHistoryDirPerm); err != nil {
-		return err
-	}
 	payload := encodeHistoryLines(lines, h.maxLines)
-	return h.fs.WithRoot(h.rootDir, func(root ports.RootHandle) error {
-		if parent, hasParent := h.fileDest.Parent(); hasParent {
-			if mErr := root.MkdirAll(parent, sftpHistoryDirPerm); mErr != nil {
-				return mErr
-			}
+	err := h.fs.WithRoot(h.rootDir, func(root ports.RootHandle) error {
+		return h.saveHistoryInRoot(ctx, root, payload)
+	})
+	if errors.Is(err, ports.ErrNotFound) {
+		if eErr := h.fs.EnsureRoot(h.rootDir, sftpHistoryDirPerm); eErr != nil {
+			return eErr
 		}
-		return osfs.WithSidecarLock(ctx, root, h.fileDest, ports.LockExclusive, sftpHistoryFilePerm, func(ports.LockedFile) error {
-			return root.AtomicReplace(h.fileDest, sftpHistoryFilePerm, func(w io.Writer) error {
-				n, wErr := w.Write(payload)
-				if wErr == nil && n != len(payload) {
-					return io.ErrShortWrite
-				}
-				return wErr
-			})
+		return h.fs.WithRoot(h.rootDir, func(root ports.RootHandle) error {
+			return h.saveHistoryInRoot(ctx, root, payload)
+		})
+	}
+	return err
+}
+
+func (h *SFTPHistoryStoreAdapter) saveHistoryInRoot(
+	ctx context.Context,
+	//xops:borrowed
+	root ports.RootHandle,
+	payload []byte,
+) error {
+	if parent, hasParent := h.fileDest.Parent(); hasParent {
+		if mErr := root.MkdirAll(parent, sftpHistoryDirPerm); mErr != nil {
+			return mErr
+		}
+	}
+	return osfs.WithSidecarLock(ctx, root, h.fileDest, ports.LockExclusive, sftpHistoryFilePerm, func(ports.LockedFile) error {
+		return root.AtomicReplace(h.fileDest, sftpHistoryFilePerm, func(w io.Writer) error {
+			n, wErr := w.Write(payload)
+			if wErr == nil && n != len(payload) {
+				return io.ErrShortWrite
+			}
+			return wErr
 		})
 	})
 }

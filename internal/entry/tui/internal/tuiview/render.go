@@ -66,13 +66,22 @@ type Snapshot struct {
 	TotalHosts         int
 	FilteredHosts      []tuiform.HostItem
 	SelectedHost       int
+	SelectedNodeIDs    map[string]bool
 	MetricsActive      bool
+	MetricsPaused      bool
 	MetricsTarget      string
+	MetricsSort        MetricsSortKey
+	MetricsSortAsc     bool
 	ProcessSort        engine.ProcessSortBy
 	LatestFrame        algebraic.Option[engine.HostMetricsFrame]
 	Metrics            []engine.MetricPoint
 	LogsActive         bool
 	LogsTarget         string
+	LogSourceLabel     string
+	LogFilterOnly      bool
+	LogHighlight       bool
+	LogMatchCount      int
+	LogMatchCursor     int
 	FilteredLogs       []engine.LogEntry
 	LogScroll          int
 	Operations         []engine.OperationView
@@ -80,6 +89,11 @@ type Snapshot struct {
 	PoolEvents         []engine.PoolRecord
 	StatusMsg          domi18n.Message
 	LastErr            error
+	VaultModal         *tuiform.MaskedInputModal
+	NodeForm           *tuiform.NodeForm
+	ConfirmModal       *tuiform.ConfirmModal
+	BatchTagModal      *tuiform.BatchTagModal
+	LogSourceModal     *tuiform.LogSourceModal
 }
 
 // RenderWorkbench 按当前激活语种纯函数渲染完整 Bubble Tea v2 工作台视图（含 AltScreen 与窗口标题）。
@@ -95,7 +109,11 @@ func RenderWorkbench(loc *i18n.Localizer, snap Snapshot) tea.View {
 		b.WriteString(renderFilterBar(loc, snap))
 		b.WriteByte('\n')
 	}
-	b.WriteString(renderBody(loc, snap))
+	if modalText, hasModal := renderActiveModal(loc, snap); hasModal {
+		b.WriteString(modalText)
+	} else {
+		b.WriteString(renderBody(loc, snap))
+	}
 	b.WriteByte('\n')
 	b.WriteString(renderFooter(loc, snap))
 

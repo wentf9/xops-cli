@@ -68,10 +68,36 @@ type InventorySnapshotClient interface {
 	GetInventorySnapshot(ctx context.Context, req engine.InventoryQueryRequest) (engine.InventorySnapshot, error)
 }
 
+// InventoryMutatorClient 为支持 3 实体原子写入、节点更新、节点删除与远端 Shell 探测的具名可选扩展接口
+// （由 *engine.Engine 原生实现，保持既有 EngineClient 测试桩向后兼容，0 匿名接口断言）。
+type InventoryMutatorClient interface {
+	UpsertManagedNodeBundle(ctx context.Context, req engine.UpsertManagedNodeBundleRequest) (engine.MutationResult, error)
+	UpdateNode(ctx context.Context, req engine.NodeMutationRequest) (engine.MutationResult, error)
+	DeleteNode(ctx context.Context, req engine.DeleteAssetRequest) (engine.MutationResult, error)
+	ProbeShell(ctx context.Context, req engine.ProbeShellRequest) (engine.ShellProbeResult, error)
+}
+
+// VaultControlClient 为支持凭据库锁定与解锁（纯 []byte 口令 / 密钥文件）的具名可选扩展接口
+// （由 *engine.Engine 原生实现，TUI 全程零 SecretBox 接触与零明文白名单扩张）。
+type VaultControlClient interface {
+	VaultLock(ctx context.Context, req engine.VaultOpRequest) error
+	VaultUnlockFromBytes(ctx context.Context, req engine.VaultOpRequest, rawPassphrase []byte) error
+	VaultUnlockWithKeyFile(ctx context.Context, req engine.VaultOpRequest) error
+}
+
+// DockerContainerClient 为支持受控只读远端 Docker 容器列表查询的具名可选扩展接口
+// （由 *engine.Engine 原生实现，配合手动路径输入替代永久禁止的 /var/log 自动扫描）。
+type DockerContainerClient interface {
+	ListDockerContainers(ctx context.Context, req engine.ListDockerContainersRequest) (engine.ListDockerContainersResult, error)
+}
+
 // 编译期契约断言：确保 *engine.Engine 与 *engine.Projection 完整满足本包入站依赖接口。
 var (
 	_ EngineClient            = (*engine.Engine)(nil)
 	_ InventorySnapshotClient = (*engine.Engine)(nil)
+	_ InventoryMutatorClient  = (*engine.Engine)(nil)
+	_ VaultControlClient      = (*engine.Engine)(nil)
+	_ DockerContainerClient   = (*engine.Engine)(nil)
 	_ ProjectionSource        = (*engine.Projection)(nil)
 )
 
@@ -136,7 +162,7 @@ type Config struct {
 	MaxLogLines     int
 	MaxStreamBuffer int
 
-	// TerminalHooks 提供可选的终端接管/释放/恢复生命周期回调。
+	// TerminalHooks 提供可选的终端接管/释放/恢复生命周期钩子。
 	TerminalHooks TerminalHooks
 	// OnTakeover 提供可选的交互会话接管回调（用户在主机列表按 Enter 时触发完整排空 -> 接管 -> 恢复闭环）。
 	OnTakeover TakeoverFunc

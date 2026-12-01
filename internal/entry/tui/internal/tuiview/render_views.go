@@ -6,6 +6,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuitheme"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -19,6 +20,10 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 		i18n.BoundStr("rev", PickStr(snap.InventoryRev, "-")),
 	)
 	b.WriteString(snap.Theme.Section.Render(title))
+	if nSel := len(snap.SelectedNodeIDs); nSel > 0 {
+		b.WriteByte(' ')
+		b.WriteString(snap.Theme.MultiSelected.Render(loc.T(i18n.KeyTUIHostsSelectedCount, i18n.Int("count", nSel))))
+	}
 	b.WriteByte('\n')
 	if len(hosts) == 0 {
 		b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIHostsEmpty)))
@@ -27,26 +32,41 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 	maxRows := max(snap.Height-8, 5)
 	start, end := tuiform.VisibleWindow(snap.SelectedHost, len(hosts), maxRows)
 	for i := start; i < end; i++ {
-		h := hosts[i]
-		prefix := "  "
-		if i == snap.SelectedHost {
-			prefix = "> "
-		}
-		tags := ""
-		if len(h.Tags) > 0 {
-			tags = " [" + strings.Join(h.Tags, ",") + "]"
-		}
-		line := fmt.Sprintf("%s%-18s %-24s user=%-10s origin=%-8s%s", prefix, h.NodeID, PickStr(h.Endpoint, "-"), PickStr(h.User, "-"), h.Origin, tags)
-		if i == snap.SelectedHost {
-			b.WriteString(snap.Theme.Selected.Render(line))
-		} else {
-			b.WriteString(line)
-		}
+		b.WriteString(renderHostRow(snap, hosts[i], i == snap.SelectedHost))
 		if i+1 < end {
 			b.WriteByte('\n')
 		}
 	}
 	return b.String()
+}
+
+func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
+	prefix := "  "
+	if isCursor {
+		prefix = "> "
+	}
+	mark := "   "
+	checked := snap.SelectedNodeIDs[h.NodeID]
+	if h.CanMutate() {
+		if checked {
+			mark = "[x]"
+		} else {
+			mark = "[ ]"
+		}
+	}
+	tags := ""
+	if len(h.Tags) > 0 {
+		tags = " [" + strings.Join(h.Tags, ",") + "]"
+	}
+	line := fmt.Sprintf("%s%s %-18s %-24s user=%-10s origin=%-8s%s", prefix, mark, h.NodeID, PickStr(h.Endpoint, "-"), PickStr(h.User, "-"), h.Origin, tags)
+	switch {
+	case isCursor:
+		return snap.Theme.Selected.Render(line)
+	case checked:
+		return snap.Theme.MultiSelected.Render(line)
+	default:
+		return line
+	}
 }
 
 func renderMetricsView(loc *i18n.Localizer, snap Snapshot) string {
@@ -55,12 +75,17 @@ func renderMetricsView(loc *i18n.Localizer, snap Snapshot) string {
 		i18n.KeyTUIMetricsTitle,
 		i18n.Str("state", loc.T(StreamActiveKey(snap.MetricsActive))),
 		i18n.BoundStr("target", PickStr(snap.MetricsTarget, "-")),
-		i18n.Str("sort", loc.T(ProcessSortKey(snap.ProcessSort))),
+		i18n.Str("sort", loc.T(snap.MetricsSort.LabelKey())),
 	)
 	b.WriteString(snap.Theme.Section.Render(title))
+	b.WriteString(" " + snap.Theme.Muted.Render("("+loc.T(SortOrderKey(snap.MetricsSortAsc))+")"))
+	if snap.MetricsPaused {
+		b.WriteByte(' ')
+		b.WriteString(snap.Theme.PausedBadge.Render(loc.T(i18n.KeyTUIMetricsPausedBadge)))
+	}
 	b.WriteByte('\n')
 	if frame, ok := snap.LatestFrame.Get(); ok {
-		b.WriteString(FormatMetricsFrame(loc, frame))
+		b.WriteString(FormatMetricsFrameStyled(loc, frame, snap.Theme, snap.MetricsSort, snap.MetricsSortAsc))
 		b.WriteByte('\n')
 	}
 	if len(snap.Metrics) == 0 && snap.LatestFrame.IsNone() {
@@ -70,24 +95,37 @@ func renderMetricsView(loc *i18n.Localizer, snap Snapshot) string {
 	q := strings.ToLower(strings.TrimSpace(snap.FilterQuery))
 	shown := 0
 	for _, pt := range snap.Metrics {
-		if q != "" && !strings.Contains(strings.ToLower(pt.Name+pt.NodeID), q) {
+		safeName := SanitizeLogLine(pt.Name)
+		safeUnit := SanitizeLogLine(pt.Unit)
+		if q != "" && !strings.Contains(strings.ToLower(safeName+pt.NodeID), q) {
 			continue
 		}
-		fmt.Fprintf(&b, "  %-16s %-24s %.2f %s\n", PickStr(pt.NodeID, "-"), pt.Name, pt.Value, pt.Unit)
+		fmt.Fprintf(&b, "  %-16s %-24s %.2f %s\n", PickStr(pt.NodeID, "-"), safeName, pt.Value, safeUnit)
 		shown++
-		if shown >= max(snap.Height-12, 5) {
+		if shown >= max(snap.Height-14, 5) {
 			break
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// FormatMetricsFrame 将单帧主机监控快照格式化为带 CPU/内存/磁盘/Top 进程的多行本地化文本。
+// FormatMetricsFrame 将单帧主机监控快照格式化为带 CPU/内存/磁盘进度条与 Top 进程的多行本地化文本。
 func FormatMetricsFrame(loc *i18n.Localizer, f engine.HostMetricsFrame) string {
+	return FormatMetricsFrameStyled(loc, f, tuitheme.NewDefaultTheme(), MetricsSortCPU, false)
+}
+
+// FormatMetricsFrameStyled 按指定明暗主题、进程排序维度与升降序渲染单帧主机监控快照。
+func FormatMetricsFrameStyled(
+	loc *i18n.Localizer,
+	f engine.HostMetricsFrame,
+	theme tuitheme.Theme,
+	sortKey MetricsSortKey,
+	asc bool,
+) string {
 	var b strings.Builder
 	b.WriteString(loc.T(
 		i18n.KeyTUIMetricsFrameSummary,
-		i18n.BoundStr("host", PickStr(f.Hostname, f.NodeID)),
+		i18n.BoundStr("host", SanitizeLogLine(PickStr(f.Hostname, f.NodeID))),
 		i18n.BoundStr("node", f.NodeID),
 		SafeFloatParam("cpu", f.CPUPercent, 1),
 		SafeFloatParam("load1", f.Load1, 2),
@@ -98,21 +136,30 @@ func FormatMetricsFrame(loc *i18n.Localizer, f engine.HostMetricsFrame) string {
 		i18n.Uint64("mem_total", f.MemTotal),
 		i18n.BoundStr("uptime", f.Uptime.String()),
 	))
+	fmt.Fprintf(&b, "\n    %-4s %s %5.1f%%   %-4s %s %5.1f%%",
+		loc.T(i18n.KeyTUIMetricsCPULabel),
+		tuitheme.RenderProgressBar(theme, f.CPUPercent, tuitheme.DefaultProgressBarWidth),
+		f.CPUPercent,
+		loc.T(i18n.KeyTUIMetricsMemLabel),
+		tuitheme.RenderProgressBar(theme, f.MemPercent, tuitheme.DefaultProgressBarWidth),
+		f.MemPercent,
+	)
 	if len(f.Disks) > 0 {
 		b.WriteByte('\n')
 		b.WriteString(loc.T(i18n.KeyTUIMetricsDisks))
 		for _, d := range f.Disks {
-			fmt.Fprintf(&b, " %s=%.1f%%", d.Mount, d.UsedPercent)
+			fmt.Fprintf(&b, "\n    %-16s %s %5.1f%%", SanitizeLogLine(d.Mount), tuitheme.RenderProgressBar(theme, d.UsedPercent, 14), d.UsedPercent)
 		}
 	}
 	if len(f.Processes) > 0 {
 		b.WriteByte('\n')
 		b.WriteString(loc.T(i18n.KeyTUIMetricsTopProcesses))
-		for i, p := range f.Processes {
-			if i >= 5 {
+		sorted := SortProcesses(f.Processes, sortKey, asc)
+		for i, p := range sorted {
+			if i >= 8 {
 				break
 			}
-			fmt.Fprintf(&b, "\n    pid=%-6d user=%-10s cpu=%5.1f%% mem=%5.1f%% %s", p.PID, p.User, p.CPUPercent, p.MemPercent, p.Command)
+			fmt.Fprintf(&b, "\n    pid=%-6d user=%-10s cpu=%5.1f%% mem=%5.1f%% %s", p.PID, SanitizeLogLine(p.User), p.CPUPercent, p.MemPercent, SanitizeLogLine(p.Command))
 		}
 	}
 	return b.String()
@@ -129,21 +176,39 @@ func renderLogsView(loc *i18n.Localizer, snap Snapshot) string {
 	)
 	b.WriteString(snap.Theme.Section.Render(title))
 	b.WriteByte('\n')
+	matchesText := fmt.Sprintf("%d", snap.LogMatchCount)
+	if snap.LogMatchCursor > 0 && snap.LogMatchCount > 0 {
+		matchesText = fmt.Sprintf("%d/%d", snap.LogMatchCursor, snap.LogMatchCount)
+	}
+	toolbar := loc.T(
+		i18n.KeyTUILogsToolbar,
+		i18n.BoundStr("source", PickStr(snap.LogSourceLabel, "-")),
+		i18n.Str("filter", loc.T(ToggleStateKey(snap.LogFilterOnly))),
+		i18n.Str("highlight", loc.T(ToggleStateKey(snap.LogHighlight))),
+		i18n.Str("matches", matchesText),
+	)
+	b.WriteString(snap.Theme.Muted.Render("  " + toolbar))
+	b.WriteByte('\n')
 	if len(logs) == 0 {
 		b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUILogsEmpty)))
 		return b.String()
 	}
-	maxRows := max(snap.Height-8, 5)
+	maxRows := max(snap.Height-9, 5)
 	start := min(snap.LogScroll, max(len(logs)-maxRows, 0))
 	end := min(start+maxRows, len(logs))
 	truncLabel := " " + loc.T(i18n.KeyTUILogsTruncated)
+	query := strings.TrimSpace(snap.FilterQuery)
 	for i := start; i < end; i++ {
 		l := logs[i]
 		trunc := ""
 		if l.Truncated {
 			trunc = truncLabel
 		}
-		fmt.Fprintf(&b, "  [%s|%s] %s%s", PickStr(l.NodeID, "-"), l.Stream.String(), l.Data, trunc)
+		clean := SanitizeLogLine(l.Data)
+		if snap.LogHighlight && query != "" {
+			clean = HighlightLogLine(clean, query, snap.Theme.LogHighlight)
+		}
+		fmt.Fprintf(&b, "  [%s|%s] %s%s", PickStr(l.NodeID, "-"), l.Stream.String(), clean, trunc)
 		if i+1 < end {
 			b.WriteByte('\n')
 		}
@@ -174,17 +239,17 @@ func renderOperationsView(loc *i18n.Localizer, snap Snapshot) string {
 		b.WriteString("  " + line + "\n")
 	}
 	for _, d := range TailSlice(snap.Diagnostics, 4) {
-		fmt.Fprintf(&b, "  [diag:%s/%s] %s: %s\n", d.Scope.String(), d.Severity.String(), d.Code, d.Message)
+		fmt.Fprintf(&b, "  [diag:%s/%s] %s: %s\n", d.Scope.String(), d.Severity.String(), d.Code, SanitizeLogLine(d.Message))
 	}
 	for _, pe := range TailSlice(snap.PoolEvents, 4) {
-		fmt.Fprintf(&b, "  [pool:%s] ep=%s leases=%d %s\n", pe.Action.String(), PickStr(pe.Endpoint, "-"), pe.ActiveLeases, pe.Detail)
+		fmt.Fprintf(&b, "  [pool:%s] ep=%s leases=%d %s\n", pe.Action.String(), PickStr(pe.Endpoint, "-"), pe.ActiveLeases, SanitizeLogLine(pe.Detail))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
 func formatOperationLine(loc *i18n.Localizer, op engine.OperationView) string {
 	status := loc.T(OperationStatusKey(op))
-	return fmt.Sprintf("%-8s %-12s %s.%s node=%s %s", status, ShortID(op.OperationID), PickStr(op.Tool, "-"), PickStr(op.Action, "-"), PickStr(op.NodeID, "-"), PickStr(op.LastMessage, op.Summary))
+	return fmt.Sprintf("%-8s %-12s %s.%s node=%s %s", status, ShortID(op.OperationID), PickStr(op.Tool, "-"), PickStr(op.Action, "-"), PickStr(op.NodeID, "-"), SanitizeLogLine(PickStr(op.LastMessage, op.Summary)))
 }
 
 func renderHelpView(loc *i18n.Localizer, snap Snapshot) string {
@@ -193,6 +258,12 @@ func renderHelpView(loc *i18n.Localizer, snap Snapshot) string {
 	for line := range strings.SplitSeq(loc.T(i18n.KeyTUIHelpBody), "\n") {
 		b.WriteString("\n  ")
 		b.WriteString(line)
+	}
+	if ext := loc.T(i18n.KeyTUIHelpExtended); ext != "" {
+		for line := range strings.SplitSeq(ext, "\n") {
+			b.WriteString("\n  ")
+			b.WriteString(line)
+		}
 	}
 	return b.String()
 }

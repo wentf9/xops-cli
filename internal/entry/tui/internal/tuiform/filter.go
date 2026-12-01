@@ -54,7 +54,7 @@ func FilterHosts(hosts []HostItem, query string) []HostItem {
 	return out
 }
 
-// FilterLogs 按大小写不敏感关键词过滤日志条目（匹配正文或节点 ID）。
+// FilterLogs 按大小写不敏感关键词过滤日志条目（基于终端净化后的正文或节点 ID，与 MatchingLogIndices 保持一致）。
 func FilterLogs(logs []engine.LogEntry, query string) []engine.LogEntry {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -62,7 +62,8 @@ func FilterLogs(logs []engine.LogEntry, query string) []engine.LogEntry {
 	}
 	out := make([]engine.LogEntry, 0, len(logs))
 	for _, l := range logs {
-		if strings.Contains(strings.ToLower(l.Data), q) || strings.Contains(strings.ToLower(l.NodeID), q) {
+		clean := SanitizeLogLine(l.Data)
+		if strings.Contains(strings.ToLower(clean), q) || strings.Contains(strings.ToLower(l.NodeID), q) {
 			out = append(out, l)
 		}
 	}

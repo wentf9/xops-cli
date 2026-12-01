@@ -33,6 +33,7 @@ type sftpArgs struct {
 	resume         bool
 	quiet          bool
 	noProgress     bool
+	noHistory      bool
 	maxBytes       int64
 	chunkSize      int64
 	concurrency    int
@@ -126,29 +127,51 @@ func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs
 		initOpts := scopedRT.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 		initOpts.DiagnosticSink = sink
 		initOpts.Quiet = parsed.diag.Quiet
-		privOpts := parsed.transferPriv()
-		req := clikit.SFTPShellStartRequest{
-			InitOptions:    initOpts,
-			Locale:         scopedRT.EffectiveLocale(),
-			TargetSpec:     targetSpec,
-			CLIOptions:     parsed.cliOpts,
-			InitialDir:     initialDir,
-			Privilege:      privOpts,
-			SFTPServerPath: privOpts.SFTPServerPath,
-			Stdin:          scopedRT.Stdin,
-			Stdout:         scopedRT.Stdout,
-			Stderr:         scopedRT.Stderr,
-		}
+		req := buildSFTPInteractiveRequest(scopedRT, initOpts, parsed, targetSpec, initialDir)
 		if err := scopedRT.Hooks.RunSFTPShell(ctx, req); err != nil {
 			return scopedRT.Fail(clikit.ExitSSHError, jsonOut, err)
 		}
 		if parsed.remember.Enabled {
-			return scopedRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-				if _, remErr := clikit.RememberConnectedTarget(ctx, scopedRT, runner, targetSpec, parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
-					return scopedRT.Fail(clikit.ExitGeneral, jsonOut, remErr)
-				}
-				return clikit.ExitOK
-			})
+			return rememberInteractiveSFTPTarget(ctx, scopedRT, initOpts, targetSpec, parsed, jsonOut)
+		}
+		return clikit.ExitOK
+	})
+}
+
+func buildSFTPInteractiveRequest(
+	scopedRT *clikit.Runtime,
+	initOpts clikit.EngineInitOptions,
+	parsed sftpArgs,
+	targetSpec, initialDir string,
+) clikit.SFTPShellStartRequest {
+	privOpts := parsed.transferPriv()
+	return clikit.SFTPShellStartRequest{
+		InitOptions:    initOpts,
+		Locale:         scopedRT.EffectiveLocale(),
+		TargetSpec:     targetSpec,
+		CLIOptions:     parsed.cliOpts,
+		InitialDir:     initialDir,
+		Privilege:      privOpts,
+		SFTPServerPath: privOpts.SFTPServerPath,
+		NoHistory:      parsed.noHistory,
+		NoProgress:     parsed.noProgress || parsed.quiet || parsed.diag.Quiet,
+		Stdin:          scopedRT.Stdin,
+		Stdout:         scopedRT.Stdout,
+		Stderr:         scopedRT.Stderr,
+	}
+}
+
+func rememberInteractiveSFTPTarget(
+	ctx context.Context,
+	scopedRT *clikit.Runtime,
+	initOpts clikit.EngineInitOptions,
+	targetSpec string,
+	parsed sftpArgs,
+	jsonOut bool,
+) int {
+	return scopedRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		if _, remErr := clikit.RememberConnectedTarget(ctx, scopedRT, runner, targetSpec, parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
+			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, remErr)
 		}
 		return clikit.ExitOK
 	})
@@ -335,6 +358,10 @@ func parseSFTPBoolFlag(name, inlineVal string, hasEq bool, out *sftpArgs) (bool,
 	case "no-progress":
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		out.noProgress = v
+		return true, err
+	case "no-history":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.noHistory = v
 		return true, err
 	case "quiet":
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)

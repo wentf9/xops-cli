@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"strings"
+
 	tea "charm.land/bubbletea/v2"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 )
@@ -20,6 +22,11 @@ func (m Model) viewSnapshot() tuiview.Snapshot {
 			Active:   vk == m.activeView,
 			LabelKey: vk.LabelKey(),
 		})
+	}
+	dispLogs := m.displayedLogs()
+	matchCount := 0
+	if q := strings.TrimSpace(m.filterQuery); q != "" {
+		matchCount = len(tuiview.MatchingLogIndices(dispLogs, q))
 	}
 	return tuiview.Snapshot{
 		Width:              m.width,
@@ -42,20 +49,34 @@ func (m Model) viewSnapshot() tuiview.Snapshot {
 		TotalHosts:         len(m.hosts),
 		FilteredHosts:      m.filteredHosts(),
 		SelectedHost:       m.selectedHost,
+		SelectedNodeIDs:    m.selectedNodes,
 		MetricsActive:      m.metricsActive,
+		MetricsPaused:      m.metricsPaused,
 		MetricsTarget:      m.metricsTarget,
+		MetricsSort:        m.metricsSort,
+		MetricsSortAsc:     m.metricsSortAsc,
 		ProcessSort:        m.processSort,
 		LatestFrame:        m.latestFrame,
 		Metrics:            m.metrics,
 		LogsActive:         m.logsActive,
 		LogsTarget:         m.logsTarget,
-		FilteredLogs:       m.filteredLogs(),
+		LogSourceLabel:     m.logSourceLabel,
+		LogFilterOnly:      m.logFilterOnly,
+		LogHighlight:       m.logHighlight,
+		LogMatchCount:      matchCount,
+		LogMatchCursor:     m.logMatchCursor,
+		FilteredLogs:       dispLogs,
 		LogScroll:          m.logScroll,
 		Operations:         m.operations,
 		Diagnostics:        m.diagnostics,
 		PoolEvents:         m.poolEvents,
 		StatusMsg:          m.statusMsg,
 		LastErr:            m.lastErr,
+		VaultModal:         &m.vaultModal,
+		NodeForm:           &m.nodeForm,
+		ConfirmModal:       &m.confirmModal,
+		BatchTagModal:      &m.batchTagModal,
+		LogSourceModal:     &m.logSourceModal,
 	}
 }
 
