@@ -294,25 +294,48 @@ func (s *Service) runPrivilegedInteractiveOnOpener(
 	streams := ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: forwardAgent}
 
 	var escapedDisconnect bool
+	rawCfg := sessrt.RawSessionConfig{
+		TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
+		ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
+		OnStarted: spec.onStarted,
+	}
 	out, runErr := streamPort.WithPrivilegedStream(ctx, opener, privStreamReq, passBox, streams, func(cbCtx context.Context, stream ports.PrivilegedStreamHandle) error {
-		if decision.UseRawTerminal {
-			var rErr error
-			escapedDisconnect, rErr = sessrt.RelayPreparedStream(cbCtx, channels, stream, s.cfg.Terminal, sessrt.RawSessionConfig{
-				TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
-				ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
-				OnStarted: spec.onStarted,
-			})
-			if escapedDisconnect {
-				_ = stream.Signal(context.WithoutCancel(cbCtx), "HUP")
-				return sessplan.ErrEscapeDisconnected
-			}
-			return rErr
-		}
-		return sessrt.RelayPreparedStreamIO(cbCtx, stream, spec.stdin, spec.stdout, spec.stderr, emitter, spec.onStarted)
+		return s.relayPreparedAndAwaitExit(cbCtx, channels, stream, decision.UseRawTerminal, rawCfg, spec, emitter, &escapedDisconnect)
 	})
 	if escapedDisconnect || errors.Is(runErr, sessplan.ErrEscapeDisconnected) {
 		escOut, _ := execution.NewOutcomeCompleted(execution.NewExitCode(255), false)
 		return escOut, nil
 	}
 	return sesspriv.ClassifyPrivilegeOutcome(ctx, out, runErr), runErr
+}
+
+// relayPreparedAndAwaitExit 在 WithPrivilegedStream 同步回调内完成交互中继并等待远端 exit-status 收敛：
+// 中继在 stdout/stderr 收到 EOF 时即返回，此时 sshd 的 exit-status 控制帧可能尚未抵达，
+// 显式等待 stream.Wait 可避免外层 teardown 提前中止 Wait 误报 OutcomeUnknown。
+func (s *Service) relayPreparedAndAwaitExit(
+	cbCtx context.Context,
+	channels ports.ActiveChannelSnapshotProvider,
+	//xops:borrowed
+	stream ports.PrivilegedStreamHandle,
+	useRawTerminal bool,
+	rawCfg sessrt.RawSessionConfig,
+	spec sessionRunSpec,
+	emitter *sessplan.OperationEmitter,
+	escapedDisconnect *bool,
+) error {
+	var rErr error
+	if useRawTerminal {
+		*escapedDisconnect, rErr = sessrt.RelayPreparedStream(cbCtx, channels, stream, s.cfg.Terminal, rawCfg)
+		if *escapedDisconnect {
+			_ = stream.Signal(context.WithoutCancel(cbCtx), "HUP")
+			return sessplan.ErrEscapeDisconnected
+		}
+	} else {
+		rErr = sessrt.RelayPreparedStreamIO(cbCtx, stream, spec.stdin, spec.stdout, spec.stderr, emitter, spec.onStarted)
+	}
+	if rErr != nil {
+		return rErr
+	}
+	_, waitErr := stream.Wait(cbCtx)
+	return waitErr
 }

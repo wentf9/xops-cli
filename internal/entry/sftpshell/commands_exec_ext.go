@@ -90,6 +90,8 @@ func (s *Shell) cmdRemoteExec(ctx context.Context, args []string) error {
 	if rawCmd == "" {
 		return i18n.EF(ErrSyntax, i18n.KeySFTPRemoteExecEmpty)
 	}
+	// 非交互一次性远程 exec（RequestTTYNo）严禁借出 SFTP Shell 自身的命令输入流 s.stdin：
+	// 否则底层 SSH 会话的 stdin 拷贝协程在命令结束后仍滞留于 os.Stdin，窃取后续交互按键或批处理命令。
 	if s.privilege.IsActive() {
 		cp, cErr := execution.NewCommandPlan(execution.CommandPlanSpec{
 			Kind:    execution.PlanKindCommand,
@@ -107,7 +109,7 @@ func (s *Shell) cmdRemoteExec(ctx context.Context, args []string) error {
 			Timeout:        s.privilege.Timeout,
 			PasswordRef:    s.privilege.PasswordRef,
 			PromptPassword: s.privilege.PromptPassword,
-			Stdin:          s.stdin,
+			Stdin:          nil,
 			Stdout:         s.stdout,
 			Stderr:         s.stderr,
 			RequestTTY:     engine.RequestTTYNo,
@@ -119,7 +121,7 @@ func (s *Shell) cmdRemoteExec(ctx context.Context, args []string) error {
 	}
 	req := engine.ExecRequest{
 		Command:    rawCmd,
-		Stdin:      s.stdin,
+		Stdin:      nil,
 		Stdout:     s.stdout,
 		Stderr:     s.stderr,
 		RequestTTY: engine.RequestTTYNo,

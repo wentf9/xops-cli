@@ -18,7 +18,7 @@ import (
 // 编译期接口断言：*ScopedFS 实现渐进可选权限收敛端口 ports.PermissionTightener。
 var _ ports.PermissionTightener = (*ScopedFS)(nil)
 
-// ScopedFS 是基于 Go *os.Root 的沙箱本地文件系统适配器，仅实现 ports.ScopedRootFS（零值失败关闭）。
+// ScopedFS 是基于 Go *os.Root 的沙箱本地文件系统适配器，实现 ports.ScopedRootFS 与 ports.PermissionTightener（零值失败关闭）。
 //
 //xops:opaque
 //xops:failclosed

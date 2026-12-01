@@ -28,6 +28,8 @@ type fullE2ESSHServer struct {
 	hostSigner     ssh.Signer
 	authorizedPubs []ssh.PublicKey
 	sftp           *e2eSFTPStore
+	execHandler    func(cmd string) string
+	acceptPassword string
 
 	mu        sync.Mutex
 	conns     map[net.Conn]struct{}
@@ -67,6 +69,13 @@ func startFullE2ESSHServer(t *testing.T, authorizedPubs ...ssh.PublicKey) *fullE
 		t.Fatalf("启动服务端 accept 循环失败: %v", err)
 	}
 	return srv
+}
+
+func (s *fullE2ESSHServer) setTestHandlers(execFn func(cmd string) string, acceptPass string) {
+	s.mu.Lock()
+	s.execHandler = execFn
+	s.acceptPassword = acceptPass
+	s.mu.Unlock()
 }
 
 func (s *fullE2ESSHServer) portString(t *testing.T) string {
@@ -116,7 +125,7 @@ func (s *fullE2ESSHServer) acceptLoop() {
 	}
 }
 
-func (s *fullE2ESSHServer) serveConn(raw net.Conn) {
+func (s *fullE2ESSHServer) buildServerConfig() *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			want := key.Marshal()
@@ -128,8 +137,23 @@ func (s *fullE2ESSHServer) serveConn(raw net.Conn) {
 			return nil, errors.New("unauthorized key")
 		},
 	}
+	s.mu.Lock()
+	acceptPass := s.acceptPassword
+	s.mu.Unlock()
+	if acceptPass != "" {
+		cfg.PasswordCallback = func(_ ssh.ConnMetadata, pw []byte) (*ssh.Permissions, error) {
+			if string(pw) == acceptPass {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized password")
+		}
+	}
 	cfg.AddHostKey(s.hostSigner)
-	sConn, chans, reqs, err := ssh.NewServerConn(raw, cfg)
+	return cfg
+}
+
+func (s *fullE2ESSHServer) serveConn(raw net.Conn) {
+	sConn, chans, reqs, err := ssh.NewServerConn(raw, s.buildServerConfig())
 	if err != nil {
 		return
 	}
@@ -202,7 +226,14 @@ func (s *fullE2ESSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Reques
 				replySSHReq(req, true)
 				_ = n.Go(func(context.Context) error {
 					defer func() { _ = ch.Close() }()
-					_, _ = io.WriteString(ch, "exec:"+p.Command+"\n")
+					s.mu.Lock()
+					fn := s.execHandler
+					s.mu.Unlock()
+					out := "exec:" + p.Command + "\n"
+					if fn != nil {
+						out = fn(p.Command)
+					}
+					_, _ = io.WriteString(ch, out)
 					sendExitStatus(ch, 0)
 					return nil
 				})

@@ -17,8 +17,8 @@ import (
 
 // RelayPreparedStream 在 WithPrivilegedStream 同步回调内承接已完成提权认证握手的远端流（ADR-020）：
 //   - 进入 termPort.WithRawTerminal 后立即向远端同步当前真实窗口尺寸（stream.ResizePTY）；
-//   - 在进入 conc.RunScoped 前提取 resizeCh := term.ResizeEvents()（满足 linearlease 零逃逸），
-//     并驱动 EscapeFilter、relayOutputMux 与 TerminalHandle.Relay 完成双向交互中继；
+//   - 在 conc.RunScoped 外层协程中通过 relayTerminalWithOptionalEscape 持有 term（满足 linearlease 零逃逸），
+//     并驱动 EscapeFilter、relayOutputMux 与 TerminalHandle.Relay 完成双向交互与窗口缩放中继；
 //   - 若触发 ~. 转义断连，返回 escapedDisconnect=true 与 nil 错误（由调用方映射为退出码 255）。
 func RelayPreparedStream(
 	ctx context.Context,
