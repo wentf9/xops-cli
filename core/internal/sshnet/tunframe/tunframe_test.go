@@ -71,15 +71,16 @@ func (c *duplexPipeConn) Close() error {
 
 // scriptedStreamConn 按预设分片序列交付 Read（可模拟 62B+2B、单字节、>32768B 突发或帧中阻塞），并记录每次 Write。
 type scriptedStreamConn struct {
-	mu       sync.Mutex
-	reads    []readStep
-	readIdx  int
-	writes   [][]byte
-	written  chan struct{}
-	closed   chan struct{}
-	once     sync.Once
-	blockEOF bool
-	onBlock  chan struct{}
+	mu        sync.Mutex
+	reads     []readStep
+	readIdx   int
+	writes    [][]byte
+	written   chan struct{}
+	closed    chan struct{}
+	once      sync.Once
+	blockEOF  bool
+	onBlock   chan struct{}
+	beforeEOF <-chan struct{}
 }
 
 type readStep struct {
@@ -97,25 +98,59 @@ func newScriptedStreamConn(steps []readStep, blockAfterSteps bool) *scriptedStre
 	}
 }
 
-func (s *scriptedStreamConn) Read(p []byte) (int, error) {
+func (s *scriptedStreamConn) waitBeforeEOFGate(waitCh <-chan struct{}) bool {
+	if waitCh == nil {
+		return true
+	}
+	select {
+	case <-waitCh:
+		return true
+	case <-s.closed:
+		return false
+	}
+}
+
+func (s *scriptedStreamConn) consumeNextStep(p []byte) (n int, err error, hasStep bool) {
 	s.mu.Lock()
-	if s.readIdx < len(s.reads) {
-		step := s.reads[s.readIdx]
-		if len(step.data) == 0 {
-			s.readIdx++
-			s.mu.Unlock()
-			return 0, step.err
+	if s.readIdx >= len(s.reads) {
+		s.mu.Unlock()
+		return 0, nil, false
+	}
+	step := s.reads[s.readIdx]
+	if s.beforeEOF != nil && errors.Is(step.err, io.EOF) {
+		waitCh := s.beforeEOF
+		s.mu.Unlock()
+		if !s.waitBeforeEOFGate(waitCh) {
+			return 0, io.EOF, true
 		}
-		n := copy(p, step.data)
-		if n < len(step.data) {
-			s.reads[s.readIdx].data = step.data[n:]
+		s.mu.Lock()
+		if s.readIdx >= len(s.reads) {
 			s.mu.Unlock()
-			return n, nil
+			return 0, io.EOF, true
 		}
+		step = s.reads[s.readIdx]
+	}
+	if len(step.data) == 0 {
 		s.readIdx++
 		s.mu.Unlock()
-		return n, step.err
+		return 0, step.err, true
 	}
+	n = copy(p, step.data)
+	if n < len(step.data) {
+		s.reads[s.readIdx].data = step.data[n:]
+		s.mu.Unlock()
+		return n, nil, true
+	}
+	s.readIdx++
+	s.mu.Unlock()
+	return n, step.err, true
+}
+
+func (s *scriptedStreamConn) Read(p []byte) (int, error) {
+	if n, err, ok := s.consumeNextStep(p); ok {
+		return n, err
+	}
+	s.mu.Lock()
 	block := s.blockEOF
 	s.mu.Unlock()
 	if !block {
@@ -378,6 +413,22 @@ func assertFramedRXSequence(t *testing.T, fc *tunframe.FramedConn, wantRX [][]by
 	return nil
 }
 
+func writeTXFramesAndWait(ctx context.Context, fc *tunframe.FramedConn, remote *scriptedStreamConn, frames ...[]byte) error {
+	for _, f := range frames {
+		if _, err := fc.Write(f); err != nil {
+			return err
+		}
+	}
+	for range len(frames) {
+		select {
+		case <-remote.written:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // TestBridgeMux_AdversarialSplitsAndCoalescedBurst 覆盖 P0-1 全部反例：
 // 1B/2B/3B/62B+2B 尾分片、(62B,nil)+(2B,EOF) 尾包保真、>32768B 合并突发无粘包切片及双向 TX。
 func TestBridgeMux_AdversarialSplitsAndCoalescedBurst(t *testing.T) {
@@ -385,6 +436,8 @@ func TestBridgeMux_AdversarialSplitsAndCoalescedBurst(t *testing.T) {
 	steps, wantRX := buildAdversarialRXStream(t)
 	cliPipe, srvPipe := newDuplexPipePair()
 	remote := newScriptedStreamConn(steps, false)
+	releaseEOF := make(chan struct{})
+	remote.beforeEOF = releaseEOF
 	fc, err := tunframe.NewFramedConn(cliPipe)
 	if err != nil {
 		t.Fatalf("NewFramedConn: %v", err)
@@ -404,12 +457,9 @@ func TestBridgeMux_AdversarialSplitsAndCoalescedBurst(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := n.Go(func(context.Context) error {
-			if _, wErr := fc.Write(txV4); wErr != nil {
-				return wErr
-			}
-			_, wErr := fc.Write(txV6)
-			return wErr
+		if err := n.Go(func(tCtx context.Context) error {
+			defer close(releaseEOF)
+			return writeTXFramesAndWait(tCtx, fc, remote, txV4, txV6)
 		}); err != nil {
 			return err
 		}

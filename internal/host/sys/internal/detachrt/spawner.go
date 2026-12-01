@@ -243,17 +243,19 @@ func (s *Spawner) spawnAndHandshake(
 		conn *net.UnixConn
 		cred osfs.PeerCred
 	)
-	handshakeErr := runDetachedHandshakeScope(waitCtx, cancelWait, tracked.exitedCh, func() { _ = slot.Listener().Close() }, func() error {
+	handshakeErr := runDetachedHandshakeScope(ctx, waitCtx, cancelWait, tracked.exitedCh, func() { _ = slot.Listener().Close() }, func() error {
 		var aErr error
 		conn, cred, aErr = slot.AcceptVerified()
 		if aErr != nil {
 			return aErr
 		}
 		defer func() { _ = conn.Close() }()
-		if wErr := writeHandshakeJSONFrame(waitCtx, conn, req.Payload); wErr != nil {
+		// AcceptVerified 成功后，对端若崩溃内核会立即关闭套接字触发 EOF；
+		// 使用父 ctx 读写可避免子进程写完回执立即退出时被 exitedCh 的 cancelWait 误杀在途回执。
+		if wErr := writeHandshakeJSONFrame(ctx, conn, req.Payload); wErr != nil {
 			return wErr
 		}
-		receipt, rErr := readHandshakeJSONFrame(waitCtx, conn)
+		receipt, rErr := readHandshakeJSONFrame(ctx, conn)
 		if rErr != nil {
 			return rErr
 		}
@@ -277,6 +279,7 @@ func (s *Spawner) spawnAndHandshake(
 //
 //xops:syncclosure
 func runDetachedHandshakeScope(
+	parentCtx context.Context,
 	waitCtx context.Context,
 	cancelWait context.CancelFunc,
 	exitedCh <-chan struct{},
@@ -304,6 +307,9 @@ func runDetachedHandshakeScope(
 	})
 	if opErr != nil {
 		return opErr
+	}
+	if completed.Load() && parentCtx.Err() == nil {
+		return nil
 	}
 	return scopeErr
 }
