@@ -57,6 +57,10 @@ type AppConfig struct {
 	ReadOperatorFile OperatorFileReader
 	// ResolveWorkDir 为可选注入的当前工作目录解析钩子（供 scp 下载解析相对路径，零直调 os.Getwd）。
 	ResolveWorkDir WorkDirResolver
+	// StdinIsTTY 为可选注入的标准输入 TTY 探测钩子（nil 严格失败关闭为 false，LayerEntry 零 os 导入）。
+	StdinIsTTY func() bool
+	// StderrIsTTY 为可选注入的标准错误 TTY 探测钩子（nil 严格失败关闭为 false，供 progressui 等使用）。
+	StderrIsTTY func() bool
 }
 
 // App 是 XOps v2 的极薄 CLI 入站调度器（零业务逻辑、零全局状态、零 os.Exit）；
@@ -121,6 +125,8 @@ func NewApp(cfg AppConfig) (*App, error) {
 			ReadAuditLog:     cfg.ReadAuditLog,
 			ReadOperatorFile: cfg.ReadOperatorFile,
 			ResolveWorkDir:   cfg.ResolveWorkDir,
+			StdinIsTTY:       cfg.StdinIsTTY,
+			StderrIsTTY:      cfg.StderrIsTTY,
 		},
 		valid: true,
 	}, nil

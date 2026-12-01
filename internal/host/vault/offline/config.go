@@ -76,8 +76,11 @@ func validateKeyFileSpec(spec Spec) (ports.ScopedRootFS, error) {
 	if !spec.KeyFile.IsValid() {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "KeyFile"))
 	}
-	if spec.KDFProcess != nil || spec.KDFSpec.IsValid() || spec.KDFParams.IsValid() {
+	if spec.KDFParams.IsValid() {
 		return nil, errPassphraseKeyFileMix()
+	}
+	if spec.KDFProcess != nil && !spec.KDFSpec.IsValid() {
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "KDFSpec"))
 	}
 	if spec.KeyFile.ScopedFS != nil {
 		return spec.KeyFile.ScopedFS, nil
@@ -90,7 +93,10 @@ func (v *Vault) UnlockMode() UnlockMode {
 	if v == nil || !v.valid {
 		return UnlockModeUnset
 	}
-	return v.unlockMode
+	v.mu.Lock()
+	mode := v.unlockMode
+	v.mu.Unlock()
+	return mode
 }
 
 // ReadOnly 报告离线凭据库是否处于只读模式；零值实例失败关闭返回 true。
@@ -139,6 +145,24 @@ func (v *Vault) snapshotStoreNames() []string {
 	return slices.Clone(v.storeNames)
 }
 
+func (v *Vault) invalidateAEADIfState(staleGen uint64, staleDEKKeyID string) {
+	v.mu.Lock()
+	if v.generation == staleGen && (staleDEKKeyID == "" || v.dekKeyID == staleDEKKeyID) {
+		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
+	}
+	v.mu.Unlock()
+}
+
+func (v *Vault) snapshotKDFParams() helper.Argon2idParams {
+	v.mu.Lock()
+	p := v.kdfParams
+	v.mu.Unlock()
+	if !p.IsValid() {
+		return helper.DefaultArgon2idParams()
+	}
+	return p
+}
+
 func (v *Vault) buildVaultStatus(state ports.VaultState, stores []string) (ports.VaultStatus, error) {
 	var promptTimeout algebraic.Option[algebraic.Duration]
 	if v.promptTimeout > 0 {
@@ -155,10 +179,25 @@ func (v *Vault) buildVaultStatus(state ports.VaultState, stores []string) (ports
 }
 
 func (v *Vault) portUnlockMode() ports.VaultUnlockMode {
-	switch v.unlockMode {
+	return unlockModeToPort(v.UnlockMode())
+}
+
+func unlockModeToPort(mode UnlockMode) ports.VaultUnlockMode {
+	switch mode {
 	case UnlockModePassphrase:
 		return ports.VaultUnlockModePassphrase
 	case UnlockModeKeyFile:
+		return ports.VaultUnlockModeKeyFile
+	default:
+		return ports.VaultUnlockModeInvalid
+	}
+}
+
+func kdfToPortUnlockMode(kdf string) ports.VaultUnlockMode {
+	switch kdf {
+	case kdfArgon2id:
+		return ports.VaultUnlockModePassphrase
+	case kdfHKDFSHA256:
 		return ports.VaultUnlockModeKeyFile
 	default:
 		return ports.VaultUnlockModeInvalid

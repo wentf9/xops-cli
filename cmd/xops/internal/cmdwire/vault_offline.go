@@ -8,11 +8,14 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store"
+	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/host/vault"
 	"github.com/wentf9/xops-cli/internal/host/vault/helper"
 	"github.com/wentf9/xops-cli/internal/host/vault/offline"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
+
+const kdfHelperFlag = "--kdf-helper"
 
 // InstantiateVaultStore 按存储后端类型实例化单个 Vault 适配器（offline_aead / os_keychain / external_helper / none）。
 func InstantiateVaultStore(
@@ -20,15 +23,26 @@ func InstantiateVaultStore(
 	dto store.VaultStoreDTO,
 	deps VaultWireDeps,
 ) (ports.SecretVault, ports.VaultControlPort, string, error) {
+	backend, ctrl, keyFilePath, _, _, err := instantiateVaultStoreWithDir(name, dto, deps)
+	return backend, ctrl, keyFilePath, err
+}
+
+func instantiateVaultStoreWithDir(
+	name string,
+	dto store.VaultStoreDTO,
+	deps VaultWireDeps,
+) (ports.SecretVault, ports.VaultControlPort, string, pathalg.LocalDir, bool, error) {
+	var zeroDir pathalg.LocalDir
 	switch dto.Kind {
 	case "offline_aead":
-		return instantiateOfflineVaultStore(name, dto, deps)
+		backend, ctrl, keyFilePath, dir, err := instantiateOfflineVaultStore(name, dto, deps)
+		return backend, ctrl, keyFilePath, dir, err == nil, err
 	case "os_keychain":
 		v, err := createOSKeychainVault(deps)
 		if err != nil {
-			return nil, nil, "", i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOSKeychainVault, i18n.BoundStr("name", name))))
+			return nil, nil, "", zeroDir, false, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOSKeychainVault, i18n.BoundStr("name", name))))
 		}
-		return v, nil, "", nil
+		return v, nil, "", zeroDir, false, nil
 	case "external_helper":
 		var timeoutOpt algebraic.Option[algebraic.Duration]
 		if dto.Timeout != nil {
@@ -41,13 +55,13 @@ func InstantiateVaultStore(
 			Timeout: timeoutOpt,
 		})
 		if err != nil {
-			return nil, nil, "", i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompExternalHelperVault, i18n.BoundStr("name", name))))
+			return nil, nil, "", zeroDir, false, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompExternalHelperVault, i18n.BoundStr("name", name))))
 		}
-		return v, nil, "", nil
+		return v, nil, "", zeroDir, false, nil
 	case "none":
-		return vault.NewDisabledVault(), nil, "", nil
+		return vault.NewDisabledVault(), nil, "", zeroDir, false, nil
 	default:
-		return nil, nil, "", i18n.E(i18n.KeyCmdVaultUnsupportedKind, i18n.BoundStr("name", name), i18n.BoundStr("kind", dto.Kind))
+		return nil, nil, "", zeroDir, false, i18n.E(i18n.KeyCmdVaultUnsupportedKind, i18n.BoundStr("name", name), i18n.BoundStr("kind", dto.Kind))
 	}
 }
 
@@ -55,25 +69,29 @@ func instantiateOfflineVaultStore(
 	name string,
 	dto store.VaultStoreDTO,
 	deps VaultWireDeps,
-) (ports.SecretVault, ports.VaultControlPort, string, error) {
+) (ports.SecretVault, ports.VaultControlPort, string, pathalg.LocalDir, error) {
+	var zeroDir pathalg.LocalDir
 	dir, err := resolveVaultDir(dto.Path, deps.StateDir, deps.HomeDir)
 	if err != nil {
-		return nil, nil, "", i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetVaultStore, i18n.BoundStr("name", name))), i18n.BoundStr("path", dto.Path))
+		return nil, nil, "", zeroDir, i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetVaultStore, i18n.BoundStr("name", name))), i18n.BoundStr("path", dto.Path))
 	}
 	unlockMode, keyFileSpec, keyFilePath, err := resolveOfflineUnlockSpec(name, dto, deps)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", zeroDir, err
 	}
 	isMCP := deps.Mode == RuntimeModeMCP
 	idleTTL := optionalDurationStd(dto.UnlockIdleTTL)
 	if isMCP && unlockMode == offline.UnlockModeKeyFile && idleTTL == 0 {
 		idleTTL = DefaultMCPKeyFileIdleTTL
 	}
+	kdfProc, kdfSpec := resolveOfflineKDFHelper(deps)
 	v, err := offline.NewVault(offline.Spec{
 		ScopedFS:       deps.ScopedFS,
 		RootDir:        dir,
 		Entropy:        deps.Entropy,
 		Clock:          resolveVaultClock(deps),
+		KDFProcess:     kdfProc,
+		KDFSpec:        kdfSpec,
 		StoreNames:     []string{name},
 		UnlockMode:     unlockMode,
 		KeyFile:        keyFileSpec,
@@ -84,9 +102,34 @@ func instantiateOfflineVaultStore(
 		UnlockTimeout:  optionalDurationStd(dto.UnlockTimeout),
 	})
 	if err != nil {
-		return nil, nil, "", i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOfflineAEADVault, i18n.BoundStr("name", name))))
+		return nil, nil, "", zeroDir, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOfflineAEADVault, i18n.BoundStr("name", name))))
 	}
-	return v, v, keyFilePath, nil
+	return v, v, keyFilePath, dir, nil
+}
+
+// resolveOfflineKDFHelper 为离线凭据库构造隔离 KDF 子进程规格（[selfExe, "--kdf-helper"]）；
+// 若 Proc 为空或当前进程为 go test 测试二进制（*.test / *.test.exe）且未显式提供测试覆写，则回退进程内 KDF。
+func resolveOfflineKDFHelper(deps VaultWireDeps) (ports.ProcessPort, ports.ProcessSpec) {
+	if deps.Proc == nil {
+		return nil, zeroVal[ports.ProcessSpec]()
+	}
+	exe := strings.TrimSpace(deps.KDFSelfExecutable)
+	if exe == "" {
+		resolved, err := sys.ResolveSelfExecutable()
+		if err != nil || sys.IsGoTestExecutable(resolved) {
+			return nil, zeroVal[ports.ProcessSpec]()
+		}
+		exe = resolved
+	}
+	spec, err := ports.NewProcessSpec(ports.ProcessSpecInput{
+		Command:        exe,
+		Args:           []string{kdfHelperFlag},
+		MaxOutputBytes: algebraic.Some(uint64(256)),
+	})
+	if err != nil {
+		return nil, zeroVal[ports.ProcessSpec]()
+	}
+	return deps.Proc, spec
 }
 
 func resolveOfflineUnlockSpec(

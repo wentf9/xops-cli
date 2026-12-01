@@ -75,6 +75,8 @@ cli.help.ssh: |
     -q                     Quiet mode (suppresses diagnostic output; overrides earlier -v)
     -F, --ssh-config <file>  Alternative per-user OpenSSH configuration file ("none" to disable)
     --tun-mode <mode>      TUN forwarding mode: point_to_point (default) | ethernet
+    --sudo / --su / --doas  Elevate privileges (or --privilege <auto|sudo|su|doas|none>)
+    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target as managed node (zero plaintext password)
     --policy <profile>     Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>         Display language: zh | en
     --json                 Emit canonical JSON/v2 output (non-interactive commands, -G & mux control)
@@ -83,7 +85,8 @@ cli.help.ssh: |
 cli.help.exec: |
   Usage:
     xops exec [flags] <target> [--] <command [args...]>
-    xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) -- <command [args...]>
+    xops exec [flags] <target> --shell <shell>    # read script from stdin
+    xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <shell> | -- <command [args...]>]
 
   Flags:
     -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  Standard OpenSSH connection, mux socket, and TTY flags
@@ -100,16 +103,18 @@ cli.help.exec: |
     --out-dir <dir>           Write per-node stdout/stderr logs into ScopedRootFS directory
     --max-output-bytes <n>    Maximum captured output bytes per node
     --timeout <duration>      Per-command execution timeout (e.g. 30s, 5m)
+    --shell <shell>           Run stdin script via explicit shell (mutually exclusive with positional command and PTY)
     --dialect <dialect>       Launch dialect: posix | fish | csh | powershell | cmd | raw
     --interpreter <interp>    Interpreter: server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
     --login <mode>            Login mode: disabled | login | inherit
     --workdir <remote_path>   Remote working directory
     --env <KEY=VALUE>         Remote environment variable override (repeatable)
-    --sudo | --su | --doas    Execute single-target command with privilege escalation
+    --sudo | --su | --doas    Execute single-target or batch command with privilege escalation
     --privilege <method>      Privilege policy method: none | sudo | su | doas | auto
     --privilege-non-interactive  Fail fast instead of prompting for privilege password
     --privilege-prompt-pattern <regex>  Custom prompt regex for su/doas (<= 256 bytes)
     --privilege-user <user>   Target escalation user (e.g. root)
+    --privilege-timeout <dur> Single-target privilege escalation timeout (e.g. 30s)
     --password-ref <s/i>      Vault secret reference for privilege password
     --prompt-password         Prompt interactively for privilege password
     --policy <profile>        Policy profile: direct_operator | strict_operator | strict_agent
@@ -168,6 +173,8 @@ cli.help.scp: |
   Usage:
     xops scp [flags] <local_src> [user@]host:<remote_dest>
     xops scp [flags] [user@]host:<remote_src> <local_dest>
+    xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
+    xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
 
   Flags:
     -P <port>                  Port to connect to on the remote host
@@ -181,8 +188,10 @@ cli.help.scp: |
     -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     -o <Key=Value>             OpenSSH option override (repeatable)
     -F, --ssh-config <file>    Alternative per-user OpenSSH configuration file
+    --all / --nodes / --tags / --target  Batch upload target selectors (--exclude-nodes / --exclude-tags / --fail-fast)
     --resume                   Resume interrupted transfer with digest verification
     --no-clobber               Refuse to overwrite existing destination file
+    --no-progress              Disable interactive stderr progress bar rendering
     --expand-into-dir[=bool]   Expand uploaded file into existing remote directory (default true)
     --symlink-policy <policy>  Symlink policy: reject | contained_relative | follow_operator_source
     --local-root <dir>         Explicit ScopedRootFS root directory for local file I/O
@@ -192,6 +201,9 @@ cli.help.scp: |
     --max-files <n>            Maximum files for recursive transfer
     --max-bytes <n>            Maximum total bytes for transfer
     --expected-digest <sha256> Verify content SHA-256 digest
+    --sudo / --doas / --privilege <mode>  Transfer via privileged sftp-server (optional --sftp-server <path>)
+    --src-privilege <mode> / --dst-privilege <mode>  Per-side privilege mode for remote-to-remote relay
+    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target after single-target transfer
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     --json                     Emit canonical JSON/v2 transfer report
@@ -203,6 +215,8 @@ cli.help.sftp: |
     xops sftp ls       [ssh-flags] <target> <remote_path>
     xops sftp stat     [ssh-flags] [--follow-symlinks] <target> <remote_path>
     xops sftp read|cat [ssh-flags] [--max-bytes N] <target> <remote_path>
+    xops sftp get      [ssh-flags] [-r] [--resume] [--no-clobber] [--no-progress] <target> <remote_src> <local_dest>
+    xops sftp put      [ssh-flags] [-r] [--resume] [--no-clobber] [--no-progress] <target> <local_src> <remote_dest>
     xops sftp write    [ssh-flags] [--file <local>|-] [--symlink-policy <policy>] [--perm 0644] [--no-clobber] [--create-parents] <target> <remote_path>
     xops sftp patch    [ssh-flags] --old <text> --new <text> [--all] <target> <remote_path>
     xops sftp mkdir    [ssh-flags] [--perm 0755] <target> <remote_path>
@@ -217,7 +231,10 @@ cli.help.sftp: |
   Flags:
     -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
     -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
+    --no-progress              Disable interactive stderr progress bar rendering for get/put
     --symlink-policy <policy>  Symlink policy for 'sftp write --file': reject | contained_relative | follow_operator_source
+    --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (optional --sftp-server <path>)
+    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target after successful SFTP operation
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     --json                     Emit canonical JSON/v2 output
@@ -228,6 +245,7 @@ cli.help.hosts: |
     xops hosts list              [--kind nodes|hosts|identities|all] [--tag <tag>]
     xops hosts get               [--kind node|host|identity] <id>
     xops hosts resolve           [ssh-flags] [--resolve-dns] <target>
+    xops hosts probe             [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-*] [--privilege] [--save] [--concurrency N]
     xops hosts validate-dag
     xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
     xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
@@ -236,7 +254,7 @@ cli.help.hosts: |
     xops hosts create-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--expected-revision <rev>]
     xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
     xops hosts delete-identity   [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-    xops hosts create-node       --id <id> --host <host_id> --identity <identity_id> [--alias <a>] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>] [--dialect <d>] [--interpreter <i>] [--privilege <method>] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>]
+    xops hosts create-node       --id <id> --host <host_id> --identity <identity_id> [--verify] [--address <host:port> --user <u>] [node-flags]
     xops hosts update-node       --id <id> --host <host_id> --identity <identity_id> [node-flags] [--privilege <method>] [--gc-old-secrets]
     xops hosts delete-node       [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
@@ -263,6 +281,14 @@ cli.help.vault: |
     xops creds enroll-password   --id <identity_id> --user <u> (--store <store> | --ref <store>/<item>) [--replace] [--desc <d>] [--tag <tags>]
     xops creds set-node-privilege --node <node_id> (--store <store> | --ref <store>/<item>) [--expected-revision <rev>]
     xops creds rotate            <old_store>/<item> (--store <store> | --new-ref <store>/<item>) [--expected-revision <rev>]
+    xops creds inspect           [--store <store>]
+    xops creds rewrap            [--store <store>] [--mode passphrase|key_file] [--key-file <path>] [--kdf-time N --kdf-memory KiB --kdf-threads N]
+    xops creds reencrypt         [--store <store>] [--dry-run] [--expected-generation N]
+    xops creds clone             --dest <dir> [--store <store>] [--overwrite]
+    xops creds restore           --src <dir> [--store <store>] [--force]
+    xops creds prune             [--store <store>] [--dry-run]
+    xops creds enroll-totp       <identity> [--store <store> | --ref <store>/<item>] [--issuer <s>] [--account <s>] [--algorithm SHA1|SHA256|SHA512] [--digits N] [--period N]
+    xops creds enroll-challenge  <identity> --rule-kind secret_ref|command|login_password|totp --pattern <regex> [--name <n>] [--secret-ref <s/i>] [--command <path>]
 
   Aliases:
     cred, vault
@@ -333,6 +359,11 @@ cli.help.doctor: |
     --check-vault         Verify referenced secrets exist in unlocked vault
     --check-keys          Verify local private key fingerprints
     --skip-vault-probe    Skip probing individual secrets during vault doctor
+    --fix                 Run deterministic 4-class safe whitelist repairs (default without --fix is strictly read-only)
+    --dry-run             Plan --fix actions without modifying disk (requires --fix)
+    -y, --yes             Confirm applying --fix actions (requires --fix)
+    --store <store>       Target specific vault store during --fix (requires --fix)
+    --class <cls,...>     Restrict --fix classes: permissions | audit_reconcile | vault_prune | key_fingerprint
     --policy <profile>    Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>        Display language: zh | en
     --json                Emit canonical JSON/v2 diagnostic report

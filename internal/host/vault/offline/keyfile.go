@@ -22,7 +22,7 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 	if err := v.checkControlArgs(ctx, nil, false); err != nil {
 		return err
 	}
-	if v.unlockMode != UnlockModeKeyFile {
+	if v.UnlockMode() != UnlockModeKeyFile {
 		return errPassphraseKeyFileMix()
 	}
 	if v.readOnly {
@@ -38,6 +38,10 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 	wrapNonce := make([]byte, vaultNonceBytes)
 	defer clear(dek)
 	if err := v.fillRandom(salt, dek, wrapNonce); err != nil {
+		return err
+	}
+	dekKeyID, err := v.generateDEKKeyID()
+	if err != nil {
 		return err
 	}
 	var kekAEAD cipher.AEAD
@@ -59,6 +63,8 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 		wrapNonce:  wrapNonce,
 		wrappedDEK: wrappedDEK,
 		stores:     v.snapshotStoreNames(),
+		generation: 0,
+		dekKeyID:   dekKeyID,
 	})
 	if err != nil {
 		return err
@@ -68,6 +74,8 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 	}
 	v.mu.Lock()
 	v.aead = dataAEAD
+	v.generation = 0
+	v.dekKeyID = dekKeyID
 	v.explicitlyLocked = false
 	v.touchActivityLocked()
 	v.mu.Unlock()
@@ -80,22 +88,22 @@ func (v *Vault) UnlockWithKeyFile(ctx context.Context) error {
 	if err := v.checkControlArgs(ctx, nil, false); err != nil {
 		return err
 	}
-	if v.unlockMode != UnlockModeKeyFile {
+	if v.UnlockMode() != UnlockModeKeyFile {
 		return errPassphraseKeyFileMix()
 	}
-	_, err := v.unlockKeyFile(ctx, true)
+	_, _, _, err := v.unlockKeyFile(ctx, true)
 	return err
 }
 
-func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (cipher.AEAD, error) {
+func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (cipher.AEAD, uint64, string, error) {
 	ctx, cancel := v.withUnlockTimeout(ctx)
 	defer cancel()
 	meta, err := v.loadMeta(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	if meta.kdf != kdfHKDFSHA256 {
-		return nil, errKDFModeMismatch(kdfHKDFSHA256, meta.kdf)
+		return nil, 0, "", errKDFModeMismatch(kdfHKDFSHA256, meta.kdf)
 	}
 	var kekAEAD cipher.AEAD
 	if err := v.withVerifiedKeyFile(func(keyBox *secret.SecretBox) error {
@@ -103,27 +111,29 @@ func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (ciph
 		kekAEAD, dErr = deriveHKDFKEKAEAD(meta.salt, keyBox)
 		return dErr
 	}); err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	dek, err := kekAEAD.Open(nil, meta.wrapNonce, meta.wrappedDEK, []byte(dekAAD))
 	if err != nil {
-		return nil, ports.ErrAuthFailed
+		return nil, 0, "", ports.ErrAuthFailed
 	}
 	defer clear(dek)
 	dataAEAD, err := chacha20poly1305.NewX(dek)
 	if err != nil {
-		return nil, err
+		return nil, 0, "", err
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !clearExplicitLock && v.explicitlyLocked {
-		return nil, ports.ErrVaultLocked
+		return nil, 0, "", ports.ErrVaultLocked
 	}
 	v.aead = dataAEAD
+	v.generation = meta.generation
+	v.dekKeyID = meta.dekKeyID
 	v.explicitlyLocked = false
 	v.storeNames = slices.Clone(meta.stores)
 	v.touchActivityLocked()
-	return dataAEAD, nil
+	return dataAEAD, meta.generation, meta.dekKeyID, nil
 }
 
 // withVerifiedKeyFile 通过 osfs.ReadVerifiedPrivateFile 对拆解后的密钥文件执行句柄级权限校验读取，
@@ -132,11 +142,17 @@ func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (ciph
 //xops:syncclosure
 //xops:borrowed
 func (v *Vault) withVerifiedKeyFile(fn func(keyBox *secret.SecretBox) error) error {
+	v.mu.Lock()
+	kfFS, kfDir, kfName := v.keyFileFS, v.keyFileDir, v.keyFileName
+	v.mu.Unlock()
+	if kfFS == nil || !kfDir.IsValid() || !kfName.IsValid() {
+		return ports.ErrInvalidArgument
+	}
 	limits, err := ports.NewReadLimits(keyFileMaxBytes)
 	if err != nil {
 		return err
 	}
-	return osfs.ReadVerifiedPrivateFile(v.keyFileFS, v.keyFileDir, v.keyFileName, limits, func(keyBox *secret.SecretBox) error {
+	return osfs.ReadVerifiedPrivateFile(kfFS, kfDir, kfName, limits, func(keyBox *secret.SecretBox) error {
 		if !keyBox.IsValid() || keyBox.Len() != KeyFileBytes {
 			return domi18n.EF(
 				ports.ErrInvalidArgument,

@@ -44,6 +44,22 @@ func RunVault(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return runVaultSetNodePrivilege(ctx, rt, rest)
 	case "rotate":
 		return runVaultRotate(ctx, rt, rest)
+	case "inspect":
+		return runVaultInspect(ctx, rt, rest)
+	case "rewrap":
+		return runVaultRewrap(ctx, rt, rest)
+	case "reencrypt":
+		return runVaultReencrypt(ctx, rt, rest)
+	case "clone":
+		return runVaultClone(ctx, rt, rest)
+	case "restore":
+		return runVaultRestore(ctx, rt, rest)
+	case "prune":
+		return runVaultPrune(ctx, rt, rest)
+	case "enroll-totp":
+		return runVaultEnrollTOTP(ctx, rt, rest)
+	case "enroll-challenge":
+		return runVaultEnrollChallenge(ctx, rt, rest)
 	default:
 		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "vault"), i18n.BoundStr("sub", sub)))
 	}

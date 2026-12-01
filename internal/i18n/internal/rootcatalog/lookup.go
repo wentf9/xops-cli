@@ -14,6 +14,12 @@ func Lookup(id string) string {
 	if text := lookupCLI(id); text != "" {
 		return text
 	}
+	if text := lookupP3T2(id); text != "" {
+		return text
+	}
+	if text := lookupP3T3(id); text != "" {
+		return text
+	}
 	if text := lookupCmdAndLabels(id); text != "" {
 		return text
 	}
@@ -32,6 +38,8 @@ func ErrorKeys() []string {
 	return sortAndCompactCopy(
 		errorKeysRoot(),
 		errorKeysCLI(),
+		errorKeysP3T2(),
+		errorKeysP3T3(),
 		errorKeysCmdAndLabels(),
 		errorKeysHost(),
 		errorKeysMigrate(),
@@ -45,11 +53,15 @@ func AllKeys() []string {
 	return sortAndCompactCopy(
 		errorKeysRoot(),
 		errorKeysCLI(),
+		errorKeysP3T2(),
+		errorKeysP3T3(),
 		errorKeysCmdAndLabels(),
 		errorKeysHost(),
 		errorKeysMigrate(),
 		errorKeysSFTPTUIInteract(),
 		displayKeysCLI(),
+		displayKeysP3T2(),
+		displayKeysP3T3(),
 		displayKeysMigrate(),
 		displayKeysSFTPTUIInteract(),
 	)

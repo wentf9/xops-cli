@@ -1,6 +1,7 @@
 package cmdtransfer
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -26,13 +28,24 @@ type sftpArgs struct {
 	createParents  bool
 	replaceAll     bool
 	prune          bool
+	recursive      bool
+	preserve       bool
+	resume         bool
+	quiet          bool
+	noProgress     bool
 	maxBytes       int64
+	chunkSize      int64
+	concurrency    int
+	maxFiles       int
 	perm           algebraic.Option[fs.FileMode]
 	localRoot      algebraic.Option[pathalg.LocalDir]
 	filePath       string
 	symlinkPolicy  pathalg.SymlinkPolicy
+	expectedDigest algebraic.Option[security.Digest]
 	oldText        string
 	newText        string
+	priv           clikit.PrivilegeFlags
+	remember       clikit.RememberFlags
 	pos            []string
 }
 
@@ -61,12 +74,34 @@ func RunSFTP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
-		client, err := requireTransferClient(runner)
-		if err != nil {
-			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
-		}
-		return dispatchSFTPOp(ctx, scopedRT, client, parsed, jsonOut)
+		return runSFTPSubcommandWithRemember(ctx, scopedRT, runner, parsed, jsonOut)
 	})
+}
+
+func runSFTPSubcommandWithRemember(ctx context.Context, scopedRT *clikit.Runtime, runner clikit.SessionRunner, parsed sftpArgs, jsonOut bool) int {
+	client, err := requireTransferClient(runner)
+	if err != nil {
+		return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	wantRemember := parsed.remember.Enabled && len(parsed.pos) > 0 && parsed.sub != "recover"
+	dispatchRT := scopedRT
+	var bufferedJSON bytes.Buffer
+	bufferJSON := jsonOut && wantRemember
+	if bufferJSON {
+		copied := *scopedRT
+		copied.Stdout = &bufferedJSON
+		dispatchRT = &copied
+	}
+	code := dispatchSFTPOp(ctx, dispatchRT, runner, client, parsed, jsonOut)
+	if code == clikit.ExitOK && wantRemember {
+		if _, remErr := clikit.RememberConnectedTarget(ctx, scopedRT, runner, parsed.pos[0], parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
+			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, remErr)
+		}
+	}
+	if bufferJSON && bufferedJSON.Len() > 0 {
+		_, _ = scopedRT.Stdout.Write(bufferedJSON.Bytes())
+	}
+	return code
 }
 
 func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs, jsonOut bool) int {
@@ -91,18 +126,29 @@ func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs
 		initOpts := scopedRT.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 		initOpts.DiagnosticSink = sink
 		initOpts.Quiet = parsed.diag.Quiet
+		privOpts := parsed.transferPriv()
 		req := clikit.SFTPShellStartRequest{
-			InitOptions: initOpts,
-			Locale:      scopedRT.EffectiveLocale(),
-			TargetSpec:  targetSpec,
-			CLIOptions:  parsed.cliOpts,
-			InitialDir:  initialDir,
-			Stdin:       scopedRT.Stdin,
-			Stdout:      scopedRT.Stdout,
-			Stderr:      scopedRT.Stderr,
+			InitOptions:    initOpts,
+			Locale:         scopedRT.EffectiveLocale(),
+			TargetSpec:     targetSpec,
+			CLIOptions:     parsed.cliOpts,
+			InitialDir:     initialDir,
+			Privilege:      privOpts,
+			SFTPServerPath: privOpts.SFTPServerPath,
+			Stdin:          scopedRT.Stdin,
+			Stdout:         scopedRT.Stdout,
+			Stderr:         scopedRT.Stderr,
 		}
 		if err := scopedRT.Hooks.RunSFTPShell(ctx, req); err != nil {
 			return scopedRT.Fail(clikit.ExitSSHError, jsonOut, err)
+		}
+		if parsed.remember.Enabled {
+			return scopedRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+				if _, remErr := clikit.RememberConnectedTarget(ctx, scopedRT, runner, targetSpec, parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
+					return scopedRT.Fail(clikit.ExitGeneral, jsonOut, remErr)
+				}
+				return clikit.ExitOK
+			})
 		}
 		return clikit.ExitOK
 	})
@@ -110,7 +156,7 @@ func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs
 
 func isSFTPSubcommand(tok string) bool {
 	switch tok {
-	case "ls", "stat", "cat", "read", "write", "patch", "mkdir", "mv", "rename", "rm", "rmdir", "chmod", "realpath", "readlink", "recover":
+	case "ls", "stat", "cat", "read", "write", "patch", "mkdir", "mv", "rename", "rm", "rmdir", "chmod", "realpath", "readlink", "recover", "get", "put":
 		return true
 	default:
 		return false
@@ -138,6 +184,19 @@ func parseSFTPArgs(args []string) (sftpArgs, error) {
 			break
 		}
 	}
+	priv, err := clikit.FinalizePrivilegeFlags(out.priv)
+	if err != nil {
+		return sftpArgs{}, err
+	}
+	out.priv = priv
+	rem, err := clikit.FinalizeRememberFlags(out.remember)
+	if err != nil {
+		return sftpArgs{}, err
+	}
+	if rem.Enabled && out.sub == "recover" {
+		return sftpArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIRememberConflictFlag, i18n.Str("flag", "recover"))
+	}
+	out.remember = rem
 	if err := out.cliOpts.Validate(); err != nil {
 		return sftpArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
 	}
@@ -201,6 +260,8 @@ func parseSFTPShortCluster(cur *clikit.FlagCursor, cluster string, out *sftpArgs
 				return err
 			}
 			return clikit.ApplyOptionKV(&out.cliOpts, "Port", val, "-P")
+		case 'r':
+			out.recursive = true
 		case 'v', 'q':
 			out.diag.ApplyShortFlag(ch)
 		case 'p', 'l', 'i', 'J', 'o', 'F', 'c', '4', '6':
@@ -228,6 +289,12 @@ func parseSFTPLongFlag(cur *clikit.FlagCursor, out *sftpArgs) error {
 	if handled, err := parseSFTPBoolFlag(name, inlineVal, hasEq, out); handled || err != nil {
 		return err
 	}
+	if handled, err := clikit.ParsePrivilegeLongFlag(cur, name, inlineVal, hasEq, &out.priv, true); handled || err != nil {
+		return err
+	}
+	if handled, err := clikit.ParseRememberLongFlag(cur, name, inlineVal, hasEq, &out.remember); handled || err != nil {
+		return err
+	}
 	return parseSFTPValueFlag(cur, name, inlineVal, hasEq, tok, out)
 }
 
@@ -252,6 +319,26 @@ func parseSFTPBoolFlag(name, inlineVal string, hasEq bool, out *sftpArgs) (bool,
 	case "prune":
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		out.prune = v
+		return true, err
+	case "recursive":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.recursive = v
+		return true, err
+	case "preserve":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.preserve = v
+		return true, err
+	case "resume":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.resume = v
+		return true, err
+	case "no-progress":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.noProgress = v
+		return true, err
+	case "quiet":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		out.quiet = v
 		return true, err
 	default:
 		return false, nil
@@ -315,9 +402,33 @@ func parseSFTPValueFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bo
 		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
 		out.newText = raw
 		return err
+	case "chunk-size", "concurrency", "max-files", "expected-digest":
+		return parseSFTPTransferTuningFlag(cur, name, inlineVal, hasEq, out)
 	default:
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
 	}
+}
+
+func parseSFTPTransferTuningFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *sftpArgs) error {
+	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
+	if err != nil {
+		return err
+	}
+	switch name {
+	case "chunk-size":
+		out.chunkSize, err = clikit.ParseNonNegInt64("--chunk-size", raw)
+	case "concurrency":
+		out.concurrency, err = clikit.ParsePositiveInt("--concurrency", raw)
+	case "max-files":
+		out.maxFiles, err = clikit.ParsePositiveInt("--max-files", raw)
+	case "expected-digest":
+		dig, dErr := security.ParseDigest(raw)
+		if dErr != nil {
+			return i18n.WrapS(clikit.ErrUsage, dErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--expected-digest"), i18n.BoundStr("value", raw))
+		}
+		out.expectedDigest = algebraic.Some(dig)
+	}
+	return err
 }
 
 func sftpRemoteCall(target string, cliOpts option.OptionLayer) engine.RemoteCall {

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"io/fs"
 	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -17,7 +18,7 @@ import (
 
 const defaultSFTPWriteMaxBytes int64 = 16 << 20
 
-func dispatchSFTPOp(ctx context.Context, rt *clikit.Runtime, client clikit.TransferClient, parsed sftpArgs, jsonOut bool) int {
+func dispatchSFTPOp(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, client clikit.TransferClient, parsed sftpArgs, jsonOut bool) int {
 	switch parsed.sub {
 	case "ls":
 		return runSFTPLS(ctx, rt, client, parsed, jsonOut)
@@ -37,6 +38,10 @@ func dispatchSFTPOp(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 		return runSFTPChmod(ctx, rt, client, parsed, jsonOut)
 	case "recover":
 		return runSFTPRecover(ctx, rt, client, parsed, jsonOut)
+	case "get":
+		return runSFTPGet(ctx, rt, runner, client, parsed, jsonOut)
+	case "put":
+		return runSFTPPut(ctx, rt, runner, client, parsed, jsonOut)
 	default:
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "sftp"), i18n.BoundStr("sub", parsed.sub)))
 	}
@@ -58,10 +63,7 @@ func runSFTPLS(ctx context.Context, rt *clikit.Runtime, client clikit.TransferCl
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	res, err := client.ListRemoteDir(ctx, engine.RemotePathOpRequest{
-		RemoteCall: sftpRemoteCall(target, parsed.cliOpts),
-		Path:       rp,
-	})
+	res, err := client.ListRemoteDir(ctx, newSFTPPathOpReq(parsed, target, rp, algebraic.None[fs.FileMode]()))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -82,11 +84,7 @@ func runSFTPStat(ctx context.Context, rt *clikit.Runtime, client clikit.Transfer
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	st, err := client.StatRemoteFile(ctx, engine.RemoteStatRequest{
-		RemoteCall:     sftpRemoteCall(target, parsed.cliOpts),
-		Path:           rp,
-		FollowSymlinks: parsed.followSymlinks,
-	})
+	st, err := client.StatRemoteFile(ctx, newSFTPStatReq(parsed, target, rp))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -107,11 +105,7 @@ func runSFTPRead(ctx context.Context, rt *clikit.Runtime, client clikit.Transfer
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	res, err := client.ReadRemoteFile(ctx, engine.RemoteFileReadRequest{
-		RemoteCall: sftpRemoteCall(target, parsed.cliOpts),
-		Path:       rp,
-		MaxBytes:   parsed.maxBytes,
-	})
+	res, err := client.ReadRemoteFile(ctx, newSFTPReadReq(parsed, target, rp))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -149,14 +143,7 @@ func runSFTPWrite(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	res, err := client.WriteRemoteFile(ctx, engine.RemoteFileWriteRequest{
-		RemoteCall:    sftpRemoteCall(target, parsed.cliOpts),
-		Path:          rp,
-		Content:       content,
-		Perm:          parsed.perm,
-		NoClobber:     parsed.noClobber,
-		CreateParents: parsed.createParents,
-	})
+	res, err := client.WriteRemoteFile(ctx, newSFTPWriteReq(parsed, target, rp, content))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -187,12 +174,7 @@ func runSFTPPatch(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--old"), i18n.BoundStr("value", parsed.oldText)))
 	}
-	res, err := client.PatchRemoteFile(ctx, engine.RemoteFilePatchRequest{
-		RemoteCall: sftpRemoteCall(target, parsed.cliOpts),
-		Path:       rp,
-		Edits:      []engine.TextEdit{edit},
-		MaxBytes:   parsed.maxBytes,
-	})
+	res, err := client.PatchRemoteFile(ctx, newSFTPPatchReq(parsed, target, rp, edit))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -223,11 +205,7 @@ func runSFTPSimplePathOp(ctx context.Context, rt *clikit.Runtime, client clikit.
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	req := engine.RemotePathOpRequest{
-		RemoteCall: sftpRemoteCall(target, parsed.cliOpts),
-		Path:       rp,
-		Perm:       parsed.perm,
-	}
+	req := newSFTPPathOpReq(parsed, target, rp, parsed.perm)
 	type pathOpView struct {
 		OK     bool               `json:"ok"`
 		Action string             `json:"action"`
@@ -279,12 +257,7 @@ func runSFTPRename(ctx context.Context, rt *clikit.Runtime, client clikit.Transf
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldNewPath)), i18n.BoundStr("value", parsed.pos[2])))
 	}
-	err = client.RenameRemoteFile(ctx, engine.RemoteRenameRequest{
-		RemoteCall: sftpRemoteCall(parsed.pos[0], parsed.cliOpts),
-		OldPath:    oldPath,
-		NewPath:    newPath,
-		NoClobber:  parsed.noClobber,
-	})
+	err = client.RenameRemoteFile(ctx, newSFTPRenameReq(parsed, parsed.pos[0], oldPath, newPath))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -311,11 +284,7 @@ func runSFTPChmod(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldRemotePath)), i18n.BoundStr("value", parsed.pos[2])))
 	}
-	err = client.ChmodRemote(ctx, engine.RemotePathOpRequest{
-		RemoteCall: sftpRemoteCall(parsed.pos[0], parsed.cliOpts),
-		Path:       rp,
-		Perm:       algebraic.Some(mode),
-	})
+	err = client.ChmodRemote(ctx, newSFTPPathOpReq(parsed, parsed.pos[0], rp, algebraic.Some(mode)))
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
 	}
@@ -342,12 +311,7 @@ func runSFTPRecover(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldTransferID)), i18n.BoundStr("value", parsed.pos[1])))
 	}
-	res, err := client.RecoverTransfer(ctx, engine.RecoverTransferRequest{
-		RemoteCall:        sftpRemoteCall(parsed.pos[0], parsed.cliOpts),
-		TransferID:        tid,
-		LocalRootForClean: parsed.localRoot,
-		PruneSuperseded:   parsed.prune,
-	})
+	res, err := client.RecoverTransfer(ctx, newSFTPRecoverReq(parsed, parsed.pos[0], tid))
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}

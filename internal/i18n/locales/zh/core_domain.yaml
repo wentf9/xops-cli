@@ -220,3 +220,7 @@ security.invalid_scope_snapshot: "无效的作用域快照（ScopeSnapshot）"
 security.nil_writer: "规范化摘要写入器不能为空"
 security.nil_receiver: "反序列化接收者不能为空"
 security.escalation_reasons: "无效的作用域升级原因"
+
+# ---- ADR-020 Phase P1 领域凭据 OTPAuth ----
+secret.invalid_otpauth: "无效的 OTPAuth URI 规格"
+secret.invalid_base32: "无效的 RFC 4648 Base32 种子"

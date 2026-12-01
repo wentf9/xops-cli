@@ -52,3 +52,13 @@ interact.mux.confirm_title: "ControlMaster 确认"
 interact.mux.start_body: "是否启动 ControlMaster 监听器"
 interact.mux.reuse_body: "是否复用活跃的 ControlMaster 连接"
 interact.mux.attach_body: "是否通过 DialMux 附着到活跃的 ControlMaster"
+
+# ---- ADR-020 Phase P3-T3 凭据库维护与 MFA 采密提示 ----
+interact.vault.rewrap_cur_title: "凭据库密钥重包（当前主口令）"
+interact.vault.rewrap_cur_prompt: "请输入当前凭据库主口令"
+interact.vault.rewrap_new_title: "凭据库密钥重包（新主口令）"
+interact.vault.rewrap_new_prompt: "请输入新的凭据库主口令"
+interact.vault.reencrypt_title: "凭据库全量重加密"
+interact.vault.reencrypt_prompt: "请输入凭据库主口令以授权 DEK 轮换"
+interact.vault.enroll_totp_title: "登记 TOTP 密钥"
+interact.vault.enroll_totp_prompt: "请输入 RFC 4648 Base32 格式 TOTP 种子"

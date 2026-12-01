@@ -37,20 +37,31 @@ func runBatchExec(
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
+	priv := clikit.ToSessionPrivilegeFields(parsed.Privilege)
+	if priv.Timeout.IsSome() {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecBatchPrivTimeoutUnsupported))
+	}
+	if priv.PromptPassword && priv.PasswordRef.IsNone() && parsed.Concurrency > 1 && !jsonOut {
+		rt.WriteErr(rt.Loc().T(i18n.KeyCLIExecBatchPromptSeqNote))
+	}
 	req := engine.BatchExecRequest{
-		Targets:             resolvedTargets,
-		Selector:            selOpt,
-		CLIOptions:          parsed.CLIOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
-		ExcludeNodes:        parsed.ExcludeNodes,
-		ExcludeTags:         parsed.ExcludeTags,
-		Command:             cmdPlan,
-		ExecutionOverride:   execOverride,
-		Concurrency:         parsed.Concurrency,
-		MaxOutputBytes:      parsed.MaxOutputBytes.OrElse(0),
-		OutputDir:           parsed.OutputDir,
-		FailFast:            parsed.FailFast,
+		Targets:                 resolvedTargets,
+		Selector:                selOpt,
+		CLIOptions:              parsed.CLIOpts,
+		AllowDNSResolve:         true,
+		AllowFullAdHocTier4:     true,
+		ExcludeNodes:            parsed.ExcludeNodes,
+		ExcludeTags:             parsed.ExcludeTags,
+		Command:                 cmdPlan,
+		ExecutionOverride:       execOverride,
+		Privilege:               priv.Policy,
+		PrivilegeTargetUser:     priv.TargetUser,
+		PrivilegePasswordRef:    priv.PasswordRef,
+		PromptPrivilegePassword: priv.PromptPassword,
+		Concurrency:             parsed.Concurrency,
+		MaxOutputBytes:          parsed.MaxOutputBytes.OrElse(0),
+		OutputDir:               parsed.OutputDir,
+		FailFast:                parsed.FailFast,
 	}
 	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.Stream && !jsonOut)
 	return sshfmt.RenderBatchExecResult(rt, rep, runErr, jsonOut, streamed)

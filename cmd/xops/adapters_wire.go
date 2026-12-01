@@ -92,6 +92,12 @@ func initStoreAndPolicy(
 	if a.policyCfg, err = resolveDocumentConfig(doc, opts.PolicyProfile, mode, a.stateDir, a.homeDir); err != nil {
 		return err
 	}
+	if cfgDest, cErr := pathalg.ParseLocalRootedDest("config.yaml"); cErr == nil {
+		a.doctorConfigFile = algebraic.Some(cfgDest)
+	}
+	if runDir, rErr := a.policyCfg.AuditRootDir.JoinComponent("run"); rErr == nil {
+		a.doctorRunDir = algebraic.Some(runDir)
+	}
 	if a.journalStore, err = store.NewWALJournalStore(store.JournalStoreSpec{
 		ScopedFS: a.scopedFS,
 		RootDir:  a.stateDir,

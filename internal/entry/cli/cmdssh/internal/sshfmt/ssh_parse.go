@@ -50,6 +50,10 @@ type SSHCommandArgs struct {
 	Subsystem bool
 	// DumpConfig 为 `-G` 显式请求零拨号输出展开后的 57 项生效策略。
 	DumpConfig bool
+	// Privilege 保存统一提权长选项族的解析与定型结果（ADR-020）。
+	Privilege clikit.PrivilegeFlags
+	// Remember 保存显式 CLI `--remember [--alias <name>]` 首连记忆建档选项（ADR-020）。
+	Remember clikit.RememberFlags
 	// ShowHelp 为 true 时表示用户显式请求查看 `xops ssh` 帮助信息。
 	ShowHelp bool
 }
@@ -59,6 +63,8 @@ type sshFlagParser struct {
 	layer      option.OptionLayer
 	common     clikit.CommonFlags
 	diag       clikit.DiagnosticFlags
+	priv       clikit.PrivilegeFlags
+	remember   clikit.RememberFlags
 	ttyMode    engine.RequestTTYMode
 	ttyCount   int
 	forwards   []engine.ForwardSpec
@@ -130,6 +136,12 @@ func (p *sshFlagParser) parseLongFlag() error {
 	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
 	if name == "tun-mode" {
 		return ParseTUNModeLongFlag(p.cur, name, inlineVal, hasEq, &p.tunMode)
+	}
+	if handled, err := clikit.ParsePrivilegeLongFlag(p.cur, name, inlineVal, hasEq, &p.priv, false); handled || err != nil {
+		return err
+	}
+	if handled, err := clikit.ParseRememberLongFlag(p.cur, name, inlineVal, hasEq, &p.remember); handled || err != nil {
+		return err
 	}
 	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
 }

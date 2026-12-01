@@ -52,3 +52,13 @@ interact.mux.confirm_title: "ControlMaster Confirmation"
 interact.mux.start_body: "Start ControlMaster listener"
 interact.mux.reuse_body: "Reuse active ControlMaster connection"
 interact.mux.attach_body: "Attach to active ControlMaster via DialMux"
+
+# ---- ADR-020 Phase P3-T3 Vault Maintenance & MFA Prompts ----
+interact.vault.rewrap_cur_title: "Vault Rewrap (Current Passphrase)"
+interact.vault.rewrap_cur_prompt: "Enter current vault master passphrase"
+interact.vault.rewrap_new_title: "Vault Rewrap (New Passphrase)"
+interact.vault.rewrap_new_prompt: "Enter new vault master passphrase"
+interact.vault.reencrypt_title: "Vault Reencrypt"
+interact.vault.reencrypt_prompt: "Enter vault master passphrase to authorize DEK rotation"
+interact.vault.enroll_totp_title: "Enroll TOTP Secret"
+interact.vault.enroll_totp_prompt: "Enter RFC 4648 Base32 TOTP secret seed"

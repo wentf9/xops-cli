@@ -34,6 +34,16 @@ type nodeUpsertFlags struct {
 	desc             string
 	expRevRaw        string
 	gcOld            bool
+	verify           bool
+	addrRaw          string
+	userRaw          string
+	authKind         string
+	passRefRaw       string
+	keyPaths         []string
+	certPaths        []string
+	passphrase       string
+	keyFP            string
+	agentSpec        string
 }
 
 func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string) int {
@@ -46,12 +56,18 @@ func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	req, err := buildNodeMutationReq(f)
+	if isUpdate && f.verify {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsVerifyUpdateConflict))
+	}
+	spec, err := buildNodeOrBundleSpec(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		if f.verify || spec.hasBundle {
+			return executeNodeBundleOrVerify(ctx, rt, runner, spec, f.verify, jsonOut)
+		}
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -60,9 +76,9 @@ func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 		action := "create_node"
 		if isUpdate {
 			action = "update_node"
-			res, err = client.UpdateNode(ctx, req)
+			res, err = client.UpdateNode(ctx, spec.nodeReq)
 		} else {
-			res, err = client.CreateNode(ctx, req)
+			res, err = client.CreateNode(ctx, spec.nodeReq)
 		}
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -92,6 +108,10 @@ func applyNodeLongFlag(cur *clikit.FlagCursor, tok string, f *nodeUpsertFlags) e
 	case "privilege-non-interactive":
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		f.privNonInteract = v
+		return err
+	case "verify":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.verify = v
 		return err
 	}
 	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
@@ -133,6 +153,32 @@ func applyNodeFlagValue(name, val, rawTok string, f *nodeUpsertFlags) error {
 		f.desc = val
 	case "expected-revision":
 		f.expRevRaw = val
+	default:
+		return applyNodeInlineBundleFlag(name, val, rawTok, f)
+	}
+	return nil
+}
+
+func applyNodeInlineBundleFlag(name, val, rawTok string, f *nodeUpsertFlags) error {
+	switch name {
+	case "address", "endpoint":
+		f.addrRaw = val
+	case "user":
+		f.userRaw = val
+	case "auth-kind":
+		f.authKind = val
+	case "password-ref":
+		f.passRefRaw = val
+	case "key-path":
+		f.keyPaths = append(f.keyPaths, val)
+	case "cert-path":
+		f.certPaths = append(f.certPaths, val)
+	case "passphrase-ref":
+		f.passphrase = val
+	case "key-fingerprint":
+		f.keyFP = val
+	case "agent-spec":
+		f.agentSpec = val
 	default:
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
 	}

@@ -7,7 +7,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -63,90 +62,32 @@ func applyExecPlanFlagValue(name, raw string, out *ExecArgs) error {
 }
 
 func parseExecPrivFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, rawTok string, out *ExecArgs) error {
-	if handled, err := parseExecPrivShortcutFlag(name, inlineVal, hasEq, out); handled || err != nil {
+	if handled, err := clikit.ParsePrivilegeLongFlag(cur, name, inlineVal, hasEq, &out.Privilege, false); handled || err != nil {
 		return err
 	}
-	switch name {
-	case "privilege":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.PrivMethodRaw = raw
-		return err
-	case "privilege-non-interactive":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.PrivNonInteract = v
-		return err
-	case "privilege-prompt-pattern":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.PrivPromptPat = raw
-		return err
-	case "privilege-user", "sudo-user":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.PrivUser = raw
-		return err
-	case "password-ref":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return err
-		}
-		ref, err := secret.ParseRef(raw)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--password-ref"), i18n.BoundStr("value", raw))
-		}
-		out.PrivPasswordRef = algebraic.Some(ref)
-		return nil
-	case "prompt-password":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.PromptPassword = v
-		return err
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-	}
-}
-
-func parseExecPrivShortcutFlag(name, inlineVal string, hasEq bool, out *ExecArgs) (bool, error) {
-	switch name {
-	case "sudo":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil && v {
-			out.PrivMethod = engine.PrivilegeMethodSudo
-		}
-		return true, err
-	case "su":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil && v {
-			out.PrivMethod = engine.PrivilegeMethodSu
-		}
-		return true, err
-	case "doas":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil && v {
-			out.PrivMethod = engine.PrivilegeMethodDoas
-		}
-		return true, err
-	default:
-		return false, nil
-	}
+	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
 }
 
 func finalizeExecArgs(out ExecArgs) (ExecArgs, error) {
 	if !out.IsBatch() && len(out.Targets) == 0 {
 		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecMissingTarget)
 	}
-	if len(out.CommandArgs) == 0 {
-		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecMissingCommand)
+	if out.HasShell {
+		if strings.TrimSpace(out.ShellPath) == "" {
+			return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--shell"), i18n.BoundStr("value", out.ShellPath))
+		}
+		if len(out.CommandArgs) > 0 {
+			return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecShellConflictCmd)
+		}
+		if out.RequestTTY == engine.RequestTTYYes || out.RequestTTY == engine.RequestTTYForce {
+			return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecScriptNoPTY)
+		}
 	}
-	hasPolicyFlags := strings.TrimSpace(out.PrivMethodRaw) != "" || out.PrivNonInteract || out.PrivPromptPat != ""
-	if out.PrivMethod.IsValid() && hasPolicyFlags {
-		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecPrivilegeConflict)
-	}
-	privPolicy, err := clikit.BuildOptionalPrivilegePolicy(out.PrivMethodRaw, out.PrivNonInteract, out.PrivPromptPat)
+	priv, err := clikit.FinalizePrivilegeFlags(out.Privilege)
 	if err != nil {
 		return ExecArgs{}, err
 	}
-	out.PrivPolicy = privPolicy
-	if out.IsBatch() && (out.PrivMethod.IsValid() || out.HasActivePrivilegePolicy()) {
-		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecBatchPrivUnsupported)
-	}
+	out.Privilege = priv
 	if err := out.CLIOpts.Validate(); err != nil {
 		return ExecArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
 	}

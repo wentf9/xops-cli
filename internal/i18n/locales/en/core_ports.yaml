@@ -124,3 +124,9 @@ trace.invalid_lease_scope: "trace: invalid LeaseScope"
 trace.nil_context: "trace: context must not be nil"
 trace.reentrant_lease: "trace: active lease scope already present in context; reentrant lease acquisition is forbidden"
 trace.reentrant_detail: "active lease scope already held (domain={domain}, lease={lease})"
+
+# ---- ADR-020 Phase P1 Ports & OSFS PermissionTightener ----
+ports.sftp_path_unsafe_chars: "sftp_server_path contains forbidden whitespace or shell metacharacters"
+osfs.tighten_failed: "failed to tighten owner-only permissions on {path}"
+osfs.tighten_not_owner: "refusing to tighten permissions on {path}: not owned by current user"
+osfs.tighten_unsupported: "refusing to tighten permissions on {path}: target is neither regular file nor directory"

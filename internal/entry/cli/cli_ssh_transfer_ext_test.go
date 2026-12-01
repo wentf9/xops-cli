@@ -331,12 +331,12 @@ func TestApp_SCPAndSFTPCommands(t *testing.T) {
 		t.Fatalf("scp download 目录/文件名推导失配: root=%s dest=%s", hDown.eng.lastDownloadReq.LocalRoot, hDown.eng.lastDownloadReq.LocalDest)
 	}
 
-	// 4) SCP 拒绝两端均为本地或两端均为远端。
+	// 4) SCP 拒绝两端均为本地（退出码 2）；两端均为远端按 ADR-020 路由至 TransferBatchRelayClient（桩未实现时失败关闭返回 1）。
 	if code := hUp.app.Run(context.Background(), []string{"scp", "/tmp/a", "/tmp/b"}); code != 2 {
 		t.Fatalf("本地到本地 scp 应返回退出码 2，实际=%d", code)
 	}
-	if code := hUp.app.Run(context.Background(), []string{"scp", "hostA:/tmp/x", "hostB:/tmp/y"}); code != 2 {
-		t.Fatalf("远端到远端 scp 应返回退出码 2，实际=%d", code)
+	if code := hUp.app.Run(context.Background(), []string{"scp", "hostA:/tmp/x", "hostB:/tmp/y"}); code != 1 {
+		t.Fatalf("远端到远端 scp 在未实现 TransferBatchRelayClient 的桩上应返回退出码 1，实际=%d", code)
 	}
 
 	// 5) SFTP 交互子入口钩子（nil 失败关闭 vs 已注入转发）。

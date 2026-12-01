@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 // RunSSH 执行 `xops ssh` 全量路径：`-G` 展开配置、`-W` Stdio 转发、`-O` 多路复用控制、
@@ -156,10 +159,52 @@ func runSSHActivated(
 			return waitActiveSSHSession(ctx, rt, jsonOut, parsed.TargetSpec, allForwards, res.masterPtr)
 		}
 	}
-	if policyClient, ok := runner.(clikit.SSHPolicyClient); ok && launch.hasPolicy {
-		return runPolicyActivatedSSHSession(ctx, rt, policyClient, launch, parsed, res.ranLocalCmd, jsonOut)
+	return runActivatedSSHSessionWithRemember(ctx, rt, runner, launch, parsed, res.ranLocalCmd, jsonOut)
+}
+
+func runActivatedSSHSessionWithRemember(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	launch sshLaunchContext,
+	parsed SSHCommandArgs,
+	ranLocalCmd, jsonOut bool,
+) int {
+	runRT := rt
+	var bufferedJSON bytes.Buffer
+	bufferJSON := jsonOut && parsed.Remember.Enabled
+	if bufferJSON {
+		copied := *rt
+		copied.Stdout = &bufferedJSON
+		runRT = &copied
 	}
-	return runFallbackSSHSession(ctx, rt, runner, launch, parsed, jsonOut)
+	var code int
+	if policyClient, ok := runner.(clikit.SSHPolicyClient); ok && launch.hasPolicy {
+		code = runPolicyActivatedSSHSession(ctx, runRT, policyClient, launch, parsed, ranLocalCmd, jsonOut)
+	} else {
+		code = runFallbackSSHSession(ctx, runRT, runner, launch, parsed, jsonOut)
+	}
+	return finalizeSSHRememberAndFlush(ctx, rt, runner, parsed, code, jsonOut, bufferJSON, bufferedJSON.Bytes())
+}
+
+func finalizeSSHRememberAndFlush(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	parsed SSHCommandArgs,
+	code int,
+	jsonOut, buffered bool,
+	payload []byte,
+) int {
+	if code == clikit.ExitOK && parsed.Remember.Enabled {
+		if _, err := clikit.RememberConnectedTarget(ctx, rt, runner, parsed.TargetSpec, parsed.CLIOptions, parsed.Remember, jsonOut); err != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+	}
+	if buffered && len(payload) > 0 {
+		_, _ = rt.Stdout.Write(payload)
+	}
+	return code
 }
 
 func runFallbackSSHSession(
@@ -195,6 +240,9 @@ func runFallbackSSHSession(
 		})
 		return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 	}
+	if parsed.Privilege.IsActive() {
+		return runFallbackPrivilegedSSHSession(ctx, rt, runner, launch, parsed, stdout, stderr, &outBuf, &errBuf, jsonOut)
+	}
 	outcome, runErr := runner.RunSSH(ctx, engine.RunSSHRequest{
 		Target:               launch.rc.Target,
 		TargetSpec:           launch.rc.TargetSpec,
@@ -207,6 +255,73 @@ func runFallbackSSHSession(
 		Stderr:               stderr,
 		RequestTTY:           parsed.RequestTTY,
 		ExplicitForwardAgent: parsed.ExplicitForwardAgent,
+	})
+	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
+}
+
+func runFallbackPrivilegedSSHSession(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	launch sshLaunchContext,
+	parsed SSHCommandArgs,
+	stdout, stderr io.Writer,
+	outBuf, errBuf *bytes.Buffer,
+	jsonOut bool,
+) int {
+	priv := clikit.ToSessionPrivilegeFields(parsed.Privilege)
+	if len(parsed.CommandArgs) > 0 {
+		client, err := requireSSHClient(runner)
+		if err != nil {
+			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+		}
+		cmdPlan, cErr := execution.NewCommandPlan(execution.CommandPlanSpec{
+			Kind:    execution.PlanKindCommand,
+			Profile: execution.DefaultServerLaunchProfile(),
+			Command: strings.Join(parsed.CommandArgs, " "),
+			PTY:     parsed.RequestTTY == engine.RequestTTYYes || parsed.RequestTTY == engine.RequestTTYForce,
+		})
+		if cErr != nil {
+			return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, cErr, i18n.KeyCLIExecPlanFailed))
+		}
+		outcome, runErr := client.ExecPrivileged(ctx, engine.PrivilegeExecRequest{
+			RemoteCall:     launch.rc,
+			Policy:         priv.Policy,
+			Command:        algebraic.Some(cmdPlan),
+			TargetUser:     priv.TargetUser,
+			Timeout:        priv.Timeout,
+			PasswordRef:    priv.PasswordRef,
+			PromptPassword: priv.PromptPassword,
+			Stdin:          rt.Stdin,
+			Stdout:         stdout,
+			Stderr:         stderr,
+			RequestTTY:     parsed.RequestTTY,
+		})
+		return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
+	}
+	interClient, ok := runner.(clikit.InteractiveSSHClient)
+	if !ok {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "InteractiveSSHClient")))
+	}
+	escSpec := parsed.CLIOptions.EscapeChar().OrElse(option.DefaultEscapeCharSpec())
+	outcome, runErr := interClient.InteractiveSSH(ctx, engine.InteractiveSSHRequest{
+		Target:               launch.rc.Target,
+		TargetSpec:           launch.rc.TargetSpec,
+		CLIOptions:           launch.rc.CLIOptions,
+		AllowDNSResolve:      true,
+		AllowFullAdHocTier4:  true,
+		Stdin:                rt.Stdin,
+		Stdout:               stdout,
+		Stderr:               stderr,
+		RequestTTY:           parsed.RequestTTY,
+		EscapeChar:           algebraic.Some(escSpec),
+		EscapeHelpText:       sshfmt.RenderEscapeHelp(rt.Loc(), escSpec),
+		ExplicitForwardAgent: parsed.ExplicitForwardAgent,
+		PrivilegePolicy:      priv.Policy,
+		PrivilegeTargetUser:  priv.TargetUser,
+		PasswordRef:          priv.PasswordRef,
+		PromptPassword:       priv.PromptPassword,
+		PrivilegeTimeout:     priv.Timeout,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }
@@ -229,6 +344,7 @@ func runPolicyActivatedSSHSession(
 	subsystem, cmdArgs := sshfmt.SplitSubsystemArgs(isSub, parsed.CommandArgs)
 	runLocalCmdPostAuth := needsLocalCommand(launch) && !ranLocalCmd
 
+	priv := clikit.ToSessionPrivilegeFields(parsed.Privilege)
 	outcome, runErr := client.RunExplicitSSHSession(ctx, engine.ExplicitSSHSessionRequest{
 		ExplicitCLI:                 true,
 		Target:                      launch.rc.Target,
@@ -246,6 +362,11 @@ func runPolicyActivatedSSHSession(
 		EscapeHelpText:              sshfmt.RenderEscapeHelp(rt.Loc(), launch.sshPlan.EscapeChar()),
 		ExplicitForwardAgent:        parsed.ExplicitForwardAgent,
 		ExecutePostAuthLocalCommand: runLocalCmdPostAuth,
+		PrivilegePolicy:             priv.Policy,
+		PrivilegeTargetUser:         priv.TargetUser,
+		PasswordRef:                 priv.PasswordRef,
+		PromptPassword:              priv.PromptPassword,
+		PrivilegeTimeout:            priv.Timeout,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }

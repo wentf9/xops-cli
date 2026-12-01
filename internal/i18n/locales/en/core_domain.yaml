@@ -220,3 +220,7 @@ security.invalid_scope_snapshot: "security: invalid ScopeSnapshot"
 security.nil_writer: "security: canonical writer must not be nil"
 security.nil_receiver: "security: unmarshal receiver must not be nil"
 security.escalation_reasons: "invalid scope escalation reasons"
+
+# ---- ADR-020 Phase P1 Domain Secret OTPAuth ----
+secret.invalid_otpauth: "secret: invalid OTPAuth URI specification"
+secret.invalid_base32: "secret: invalid RFC 4648 Base32 seed"

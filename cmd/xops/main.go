@@ -24,6 +24,7 @@ import (
 	"github.com/wentf9/xops-cli/cmd/xops/internal/muxwire"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/host/sys"
+	"github.com/wentf9/xops-cli/internal/host/vault/helper"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -37,7 +38,21 @@ func runProcess(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return runProcessWithContext(ctx, args, stdin, stdout, stderr)
 }
 
+func runKDFHelperSubEntry(stdin io.Reader, stdout, stderr io.Writer) int {
+	if err := helper.ServeArgon2idWorker(stdin, stdout); err != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "xops: %v\n", err)
+		}
+		return 1
+	}
+	return 0
+}
+
 func runProcessWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// 最前置无副作用分发隔离 KDF 子进程（早于 i18n.LoadCatalog 与 sys.DetectLocale，零词库分配、零触盘）。
+	if len(args) == 1 && args[0] == "--kdf-helper" {
+		return runKDFHelperSubEntry(stdin, stdout, stderr)
+	}
 	// 纯内存加载内置 embed.FS 双语词库并探测宿主默认语言，零触盘、零 os/exec。
 	catalog, err := i18n.LoadCatalog()
 	if err != nil {
@@ -84,6 +99,8 @@ func runProcessWithContext(ctx context.Context, args []string, stdin io.Reader, 
 		ReadAuditLog:     readAuditLogHook,
 		ReadOperatorFile: readOperatorFileHook,
 		ResolveWorkDir:   resolveWorkDir,
+		StdinIsTTY:       func() bool { return sys.IsStreamTTY(stdin) },
+		StderrIsTTY:      func() bool { return sys.IsStreamTTY(stderr) },
 		Stdin:            stdin,
 		Stdout:           stdout,
 		Stderr:           stderr,

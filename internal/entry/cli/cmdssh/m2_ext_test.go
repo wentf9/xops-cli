@@ -164,7 +164,6 @@ func assertExecPrivilegeConflicts(t *testing.T, zhLoc *i18n.Localizer) {
 		t.Fatalf("ZH 冲突错误未本地化: %q", errConflict.String())
 	}
 	for _, bad := range [][]string{
-		{"--all", "--privilege", "sudo", "id"},
 		{"--privilege", "none", "--privilege-non-interactive", "web", "id"},
 		{"--privilege", "sudo", "--privilege-prompt-pattern", "^P:", "web", "id"},
 	} {

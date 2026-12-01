@@ -32,14 +32,16 @@ type TUIRunner func(ctx context.Context, req TUIStartRequest) error
 
 // SFTPShellStartRequest 描述通过回调启动交互式 SFTP Shell 的强类型参数。
 type SFTPShellStartRequest struct {
-	InitOptions EngineInitOptions
-	Locale      domi18n.Locale
-	TargetSpec  string
-	CLIOptions  option.OptionLayer
-	InitialDir  string
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
+	InitOptions    EngineInitOptions
+	Locale         domi18n.Locale
+	TargetSpec     string
+	CLIOptions     option.OptionLayer
+	InitialDir     string
+	Privilege      engine.TransferPrivilegeOptions
+	SFTPServerPath algebraic.Option[pathalg.RemotePath]
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
 }
 
 // SFTPShellRunner 为由组合根注入的交互式 SFTP Shell 子入口启动回调。
@@ -196,4 +198,6 @@ type SubEntryHooks struct {
 	ReadAuditLog     AuditLogReader
 	ReadOperatorFile OperatorFileReader
 	ResolveWorkDir   WorkDirResolver
+	StdinIsTTY       func() bool
+	StderrIsTTY      func() bool
 }

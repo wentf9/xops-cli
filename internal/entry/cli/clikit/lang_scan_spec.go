@@ -9,14 +9,14 @@ func isValueTakingShortFlag(cmd string, ch byte) bool {
 		return isSSHShortValue(ch)
 	case "exec":
 		return isCommonSSHShortValue(ch) || ch == 'S'
-	case "hosts", "host", "inventory", "playbook", "play":
+	case "hosts", "host", "inventory", "hosts:probe", "playbook", "play":
 		return isCommonSSHShortValue(ch)
 	case "tunnel", "forward":
 		return isCommonSSHShortValue(ch) || ch == 'L' || ch == 'R' || ch == 'D' || ch == 'w'
 	case "mux":
 		return isCommonSSHShortValue(ch) || ch == 'S' || ch == 'L' || ch == 'R' || ch == 'D' || ch == 'w'
 	case "scp":
-		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'F' || ch == 'c'
+		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'F' || ch == 'c' || ch == 'I'
 	case "sftp":
 		return ch == 'P' || isCommonSSHShortValue(ch)
 	case "config", "tui", "mcp", "creds", "cred", "vault", "audit":
@@ -52,7 +52,9 @@ func isValueTakingLongFlag(cmd, name string) bool {
 		return true
 	}
 	switch cmd {
-	case "ssh", "tunnel", "forward":
+	case "ssh":
+		return name == "tun-mode" || name == "alias" || isPrivilegeValueLongFlag(name)
+	case "tunnel", "forward":
 		return name == "tun-mode"
 	case "mux":
 		return name == "socket" || name == "tun-mode" || name == "detached-handshake"
@@ -62,6 +64,8 @@ func isValueTakingLongFlag(cmd, name string) bool {
 		return isSCPValueLongFlag(name)
 	case "sftp":
 		return isSFTPValueLongFlag(name)
+	case "hosts:probe":
+		return name != "privilege" && isHostsValueLongFlag(name)
 	case "hosts", "host", "inventory":
 		return isHostsValueLongFlag(name)
 	case "creds", "cred", "vault":
@@ -73,13 +77,24 @@ func isValueTakingLongFlag(cmd, name string) bool {
 	}
 }
 
+func isPrivilegeValueLongFlag(name string) bool {
+	switch name {
+	case "privilege", "privilege-prompt-pattern", "privilege-user", "sudo-user",
+		"privilege-password-ref", "password-ref", "privilege-timeout":
+		return true
+	default:
+		return false
+	}
+}
+
 func isExecValueLongFlag(name string) bool {
+	if isPrivilegeValueLongFlag(name) {
+		return true
+	}
 	switch name {
 	case "nodes", "tags", "target", "targets", "exclude-nodes", "exclude-tags",
 		"concurrency", "out-dir", "max-output-bytes", "timeout",
-		"dialect", "interpreter", "login", "workdir", "env",
-		"privilege", "privilege-prompt-pattern",
-		"privilege-user", "sudo-user", "password-ref":
+		"dialect", "interpreter", "login", "workdir", "env", "shell":
 		return true
 	default:
 		return false
@@ -87,9 +102,14 @@ func isExecValueLongFlag(name string) bool {
 }
 
 func isSCPValueLongFlag(name string) bool {
+	if isPrivilegeValueLongFlag(name) {
+		return true
+	}
 	switch name {
 	case "symlink-policy", "local-root", "perm", "chunk-size",
-		"concurrency", "max-files", "max-bytes", "expected-digest":
+		"concurrency", "max-files", "max-bytes", "expected-digest",
+		"nodes", "tags", "target", "targets", "exclude-nodes", "exclude-tags",
+		"sftp-server", "src-privilege", "dst-privilege", "ifile", "alias":
 		return true
 	default:
 		return false
@@ -97,8 +117,12 @@ func isSCPValueLongFlag(name string) bool {
 }
 
 func isSFTPValueLongFlag(name string) bool {
+	if isPrivilegeValueLongFlag(name) {
+		return true
+	}
 	switch name {
-	case "dir", "max-bytes", "perm", "local-root", "file", "symlink-policy", "old", "new":
+	case "dir", "max-bytes", "perm", "local-root", "file", "symlink-policy", "old", "new",
+		"sftp-server", "chunk-size", "concurrency", "max-files", "expected-digest", "alias":
 		return true
 	default:
 		return false
@@ -107,7 +131,8 @@ func isSFTPValueLongFlag(name string) bool {
 
 func isHostsValueLongFlag(name string) bool {
 	switch name {
-	case "kind", "tag", "tags", "ref", "store", "id", "address", "endpoint",
+	case "kind", "tag", "tags", "nodes", "exclude-nodes", "exclude-tags",
+		"concurrency", "timeout", "ref", "store", "id", "address", "endpoint",
 		"alias", "aliases", "desc", "description", "expected-revision",
 		"user", "auth-kind", "password-ref", "key-path", "cert-path",
 		"passphrase-ref", "key-fingerprint", "agent-spec",
@@ -124,7 +149,11 @@ func isVaultValueLongFlag(name string) bool {
 	switch name {
 	case "id", "identity-id", "user", "ref", "new-ref", "store",
 		"desc", "description", "tag", "tags", "expected-revision",
-		"node", "node-id", "key", "key-path", "cert", "cert-path", "fingerprint":
+		"node", "node-id", "key", "key-path", "cert", "cert-path", "fingerprint",
+		"mode", "key-file", "kdf-time", "kdf-memory", "kdf-threads", "expected-generation",
+		"dest", "src", "issuer", "account", "algorithm", "digits", "period",
+		"name", "pattern", "instruction-pattern", "rule-kind", "secret-ref",
+		"command", "arg", "timeout":
 		return true
 	default:
 		return false
@@ -138,7 +167,7 @@ func isOpsOrConfigValueLongFlag(cmd, name string) bool {
 	case "playbook", "play":
 		return isPlaybookValueLongFlag(name)
 	case "doctor":
-		return name == "scope"
+		return name == "scope" || name == "store" || name == "class" || name == "expected-revision"
 	case "audit":
 		return name == "limit" || name == "phase" || name == "outcome" || name == "node" || name == "op-id" || name == "trace-id"
 	case "mcp":

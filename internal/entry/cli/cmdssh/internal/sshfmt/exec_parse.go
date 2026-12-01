@@ -9,45 +9,39 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// ExecArgs 保存 `xops exec` 参数解析产出的单机/批量执行参数、选项层与提权配置。
+// ExecArgs 保存 `xops exec` 参数解析产出的单机/批量执行参数、选项层、脚本路径与统一提权配置。
 type ExecArgs struct {
-	Common          clikit.CommonFlags
-	Diag            clikit.DiagnosticFlags
-	CLIOpts         option.OptionLayer
-	RequestTTY      engine.RequestTTYMode
-	TTYCount        int
-	Targets         []string
-	AllNodes        bool
-	NodeIDs         []inventory.NodeID
-	Tags            []inventory.Tag
-	ExcludeNodes    []inventory.NodeID
-	ExcludeTags     []inventory.Tag
-	Concurrency     int
-	FailFast        bool
-	Stream          bool
-	MaxOutputBytes  algebraic.Option[uint64]
-	OutputDir       algebraic.Option[pathalg.LocalDir]
-	Timeout         algebraic.Option[algebraic.Duration]
-	Dialect         algebraic.Option[execution.LaunchDialect]
-	Interpreter     execution.Interpreter
-	LoginMode       execution.LoginMode
-	WorkDir         algebraic.Option[pathalg.RemotePath]
-	EnvVars         map[string]string
-	PrivMethod      engine.PrivilegeMethod
-	PrivMethodRaw   string
-	PrivNonInteract bool
-	PrivPromptPat   string
-	PrivPolicy      algebraic.Option[inventory.PrivilegePolicy]
-	PrivUser        string
-	PrivPasswordRef algebraic.Option[secret.Ref]
-	PromptPassword  bool
-	CommandArgs     []string
+	Common         clikit.CommonFlags
+	Diag           clikit.DiagnosticFlags
+	CLIOpts        option.OptionLayer
+	RequestTTY     engine.RequestTTYMode
+	TTYCount       int
+	Targets        []string
+	AllNodes       bool
+	NodeIDs        []inventory.NodeID
+	Tags           []inventory.Tag
+	ExcludeNodes   []inventory.NodeID
+	ExcludeTags    []inventory.Tag
+	Concurrency    int
+	FailFast       bool
+	Stream         bool
+	MaxOutputBytes algebraic.Option[uint64]
+	OutputDir      algebraic.Option[pathalg.LocalDir]
+	Timeout        algebraic.Option[algebraic.Duration]
+	Dialect        algebraic.Option[execution.LaunchDialect]
+	Interpreter    execution.Interpreter
+	LoginMode      execution.LoginMode
+	WorkDir        algebraic.Option[pathalg.RemotePath]
+	EnvVars        map[string]string
+	ShellPath      string
+	HasShell       bool
+	Privilege      clikit.PrivilegeFlags
+	CommandArgs    []string
 }
 
 // IsBatch 报告当前 exec 调用是否命中多节点批量路由。
@@ -55,10 +49,9 @@ func (a ExecArgs) IsBatch() bool {
 	return a.AllNodes || len(a.NodeIDs) > 0 || len(a.Tags) > 0 || len(a.Targets) > 1
 }
 
-// HasActivePrivilegePolicy 报告是否显式配置了非 none 的持久化提权策略。
+// HasActivePrivilegePolicy 报告是否显式配置了有效提权模式。
 func (a ExecArgs) HasActivePrivilegePolicy() bool {
-	p, ok := a.PrivPolicy.Get()
-	return ok && p.Method() != inventory.PrivilegePolicyNone
+	return a.Privilege.IsActive()
 }
 
 // ParseExecArgs 解析 `xops exec` 全部短选项、长选项、目标选择器与远端命令参数。
@@ -204,13 +197,6 @@ func parseExecSelectorFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq
 
 func parseExecRuntimeFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *ExecArgs) (bool, error) {
 	switch name {
-	case "concurrency":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return true, err
-		}
-		out.Concurrency, err = clikit.ParsePositiveInt("--concurrency", raw)
-		return true, err
 	case "fail-fast":
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		out.FailFast = v
@@ -219,38 +205,47 @@ func parseExecRuntimeFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq 
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		out.Stream = v
 		return true, err
-	case "max-output-bytes":
+	case "concurrency", "max-output-bytes", "out-dir", "timeout", "shell":
 		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
 		if err != nil {
 			return true, err
 		}
+		return true, applyExecRuntimeValue(name, raw, out)
+	default:
+		return parseExecPlanFlag(cur, name, inlineVal, hasEq, out)
+	}
+}
+
+func applyExecRuntimeValue(name, raw string, out *ExecArgs) error {
+	switch name {
+	case "concurrency":
+		v, err := clikit.ParsePositiveInt("--concurrency", raw)
+		out.Concurrency = v
+		return err
+	case "max-output-bytes":
 		v, err := clikit.ParseNonNegUint64("--max-output-bytes", raw)
 		if err == nil {
 			out.MaxOutputBytes = algebraic.Some(v)
 		}
-		return true, err
+		return err
 	case "out-dir":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return true, err
-		}
 		d, err := pathalg.ParseLocalDir(raw)
 		if err != nil {
-			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--out-dir"), i18n.BoundStr("value", raw))
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--out-dir"), i18n.BoundStr("value", raw))
 		}
 		out.OutputDir = algebraic.Some(d)
-		return true, nil
+		return nil
 	case "timeout":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return true, err
-		}
 		d, err := clikit.ParsePositiveDuration("--timeout", raw)
 		if err == nil {
 			out.Timeout = algebraic.Some(d)
 		}
-		return true, err
+		return err
+	case "shell":
+		out.ShellPath = raw
+		out.HasShell = true
+		return nil
 	default:
-		return parseExecPlanFlag(cur, name, inlineVal, hasEq, out)
+		return nil
 	}
 }

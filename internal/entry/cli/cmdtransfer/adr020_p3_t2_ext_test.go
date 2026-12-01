@@ -1,0 +1,352 @@
+package cmdtransfer_test
+
+import (
+	"bytes"
+	"context"
+	jsonv2 "encoding/json/v2"
+	"strings"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/fsm"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdtransfer"
+)
+
+type p3TransferStub struct {
+	transferStub
+	nodes         []inventory.Node
+	lastBatchReq  engine.BatchSCPUploadRequest
+	lastRelayReq  engine.RelayRemoteTransferRequest
+	lastListReq   engine.RemotePathOpRequest
+	lastStatReq   engine.RemoteStatRequest
+	lastWriteReq  engine.RemoteFileWriteRequest
+	emitProgress  bool
+	streamCounter int
+}
+
+var (
+	_ clikit.TransferBatchRelayClient = (*p3TransferStub)(nil)
+	_ clikit.BatchTargetResolver      = (*p3TransferStub)(nil)
+	_ clikit.OperationStreamClient    = (*p3TransferStub)(nil)
+)
+
+func (s *p3TransferStub) ListNodes(_ context.Context, _ engine.InventoryQueryRequest) (nodes []inventory.Node, rev engine.Revision, err error) {
+	return s.nodes, rev, nil
+}
+
+func (s *p3TransferStub) ResolveTarget(_ context.Context, _ engine.ResolveTargetRequest) (res engine.ResolvedTarget, err error) {
+	return res, nil
+}
+
+func (s *p3TransferStub) NewOperationStream(_ context.Context, buf int) (*events.OperationStream, error) {
+	s.streamCounter++
+	tr, _ := security.ParseTraceID("0123456789abcdef0123456789abcdef")
+	op, _ := security.ParseOperationID("fedcba9876543210")
+	return events.NewOperationStream(events.OperationStreamConfig{TraceID: tr, OperationID: op, OperationBuffer: buf})
+}
+
+func (s *p3TransferStub) emitOneProgress(ctx context.Context, st *events.OperationStream) {
+	if !s.emitProgress || st == nil {
+		return
+	}
+	meta, _ := events.NewEventMeta(events.EventMetaSpec{
+		TraceID: st.TraceID(), OperationID: algebraic.Some(st.OperationID()), OccurredAt: time.Unix(1700000000, 0).UTC(), Seq: 1,
+	})
+	ev, _ := events.NewTransferProgressEvent(events.TransferProgressSpec{
+		Meta: meta, TransferID: st.OperationID(), Direction: fsm.TransferDirectionUpload,
+		BytesTransferred: 1024, TotalBytes: 1024, RateBytesPerSec: 1024,
+		Elapsed: algebraic.FromStdDuration(time.Second), Stage: "committed",
+	})
+	_ = st.Emit(ctx, ev)
+}
+
+func (s *p3TransferStub) SCPUpload(ctx context.Context, req engine.SCPUploadRequest) (engine.SCPUploadResult, error) {
+	s.emitOneProgress(ctx, req.OperationStream)
+	return s.transferStub.SCPUpload(ctx, req)
+}
+
+func (s *p3TransferStub) SCPDownload(ctx context.Context, req engine.SCPDownloadRequest) (engine.SCPDownloadResult, error) {
+	s.emitOneProgress(ctx, req.OperationStream)
+	return s.transferStub.SCPDownload(ctx, req)
+}
+
+func (s *p3TransferStub) ListRemoteDir(_ context.Context, req engine.RemotePathOpRequest) (engine.ListDirResult, error) {
+	s.lastListReq = req
+	return engine.ListDirResult{Path: req.Path}, nil
+}
+
+func (s *p3TransferStub) StatRemoteFile(_ context.Context, req engine.RemoteStatRequest) (st engine.RemoteFileStat, err error) {
+	s.lastStatReq = req
+	return st, nil
+}
+
+func (s *p3TransferStub) WriteRemoteFile(_ context.Context, req engine.RemoteFileWriteRequest) (engine.WriteFileResult, error) {
+	s.lastWriteReq = req
+	return engine.WriteFileResult{BytesWritten: int64(len(req.Content))}, nil
+}
+
+func (s *p3TransferStub) BatchSCPUpload(_ context.Context, req engine.BatchSCPUploadRequest) (engine.BatchSCPUploadReport, error) {
+	s.lastBatchReq = req
+	nid, _ := inventory.ParseNodeID("web-1")
+	return engine.BatchSCPUploadReport{
+		SucceededCount: len(req.Targets),
+		Duration:       algebraic.FromStdDuration(100 * time.Millisecond),
+		Results: []engine.BatchSCPNodeResult{
+			{
+				NodeID:   nid,
+				Result:   engine.SCPUploadResult{RemotePath: req.RemoteDest, FilesUploaded: 1, BytesTransferred: 42},
+				Duration: algebraic.FromStdDuration(50 * time.Millisecond),
+			},
+		},
+	}, nil
+}
+
+func (s *p3TransferStub) RelayRemoteTransfer(ctx context.Context, req engine.RelayRemoteTransferRequest) (engine.RelayRemoteTransferResult, error) {
+	s.lastRelayReq = req
+	s.emitOneProgress(ctx, req.OperationStream)
+	return engine.RelayRemoteTransferResult{
+		SrcPath:          req.SrcPath,
+		DstPath:          req.DstPath,
+		FilesTransferred: 1,
+		BytesTransferred: 1024,
+	}, nil
+}
+
+func newP3TransferRuntime(stub *p3TransferStub, stderrTTY bool) (*clikit.Runtime, *bytes.Buffer, *bytes.Buffer) {
+	var stdout, stderr bytes.Buffer
+	rt := &clikit.Runtime{
+		Stdin:           strings.NewReader("payload"),
+		Stdout:          &stdout,
+		Stderr:          &stderr,
+		ShutdownTimeout: time.Second,
+		EngineFactory: func(context.Context, clikit.EngineInitOptions) (clikit.EngineHandle, error) {
+			return clikit.EngineHandle{Runner: stub}, nil
+		},
+		Hooks: clikit.SubEntryHooks{
+			StderrIsTTY: func() bool { return stderrTTY },
+			ResolveWorkDir: func() (pathalg.LocalDir, error) {
+				return pathalg.ParseLocalDir("/tmp/work")
+			},
+		},
+	}
+	return rt, &stdout, &stderr
+}
+
+func makeTestNode(t *testing.T, idRaw, tagRaw string) inventory.Node {
+	t.Helper()
+	nid, err := inventory.ParseNodeID(idRaw)
+	if err != nil {
+		t.Fatalf("ParseNodeID: %v", err)
+	}
+	hid, _ := inventory.ParseHostID("h-" + idRaw)
+	iid, _ := inventory.ParseIdentityID("i-" + idRaw)
+	tag, _ := inventory.ParseTag(tagRaw)
+	n, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nid, HostRef: hid, IdentityRef: iid, Tags: []inventory.Tag{tag}, Origin: inventory.NewOriginManaged(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	return n
+}
+
+func TestRunSCP_P3IFilePermanentlyRejected(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for _, bad := range [][]string{
+		{"-I", "hosts.txt", "--json", "a.txt", "/tmp/a.txt"},
+		{"--ifile", "hosts.txt", "--json", "a.txt", "/tmp/a.txt"},
+		{"--ifile=hosts.txt", "--json", "a.txt", "/tmp/a.txt"},
+	} {
+		rt, stdout, _ := newP3TransferRuntime(&p3TransferStub{}, false)
+		if c := cmdtransfer.RunSCP(context.Background(), rt, bad); c != clikit.ExitUsage {
+			t.Fatalf("%v 必须返回 ExitUsage，实际=%d", bad, c)
+		}
+		var env clikit.ErrorEnvelope
+		if err := jsonv2.Unmarshal(stdout.Bytes(), &env); err != nil || env.OK || env.ErrorCode != "usage_error" {
+			t.Fatalf("%v 必须返回合法 JSON ErrorEnvelope: err=%v env=%+v", bad, err, env)
+		}
+	}
+}
+
+func TestRunSCP_P3PrivilegeProgressAndJSONIsolation(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// 1) TTY + 进度条开启：仅写 stderr 且透传提权与 --sftp-server
+	stub := &p3TransferStub{emitProgress: true}
+	rt, stdout, stderr := newP3TransferRuntime(stub, true)
+	code := cmdtransfer.RunSCP(context.Background(), rt, []string{
+		"--sudo", "--non-interactive", "--privilege-user", "root",
+		"--sftp-server", "/usr/libexec/sftp-server",
+		"/tmp/a.txt", "web:/etc/a.txt",
+	})
+	if code != clikit.ExitOK {
+		t.Fatalf("scp --sudo 失败: code=%d stderr=%q", code, stderr.String())
+	}
+	if !stub.lastUpload.Privilege.IsActive() {
+		t.Fatal("SCPUploadRequest.Privilege 必须启用")
+	}
+	if sp, ok := stub.lastUpload.Privilege.SFTPServerPath.Get(); !ok || sp.String() != "/usr/libexec/sftp-server" {
+		t.Fatalf("SFTPServerPath 失配: ok=%v sp=%s", ok, sp)
+	}
+	if !strings.Contains(stderr.String(), "100%") || !strings.Contains(stderr.String(), "\r\x1b[K") {
+		t.Fatalf("TTY 模式应在 stderr 渲染进度条并清行: %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "\x1b[K") {
+		t.Fatalf("stdout 绝不可包含进度条转义序列: %q", stdout.String())
+	}
+
+	// 2) --json 模式（即便 stderr 是 TTY）：0 进度条输出且 stdout 保持单一合法 JSON
+	stubJSON := &p3TransferStub{emitProgress: true}
+	rtJSON, outJSON, errJSON := newP3TransferRuntime(stubJSON, true)
+	if c := cmdtransfer.RunSCP(context.Background(), rtJSON, []string{"--json", "/tmp/a.txt", "web:/tmp/a.txt"}); c != clikit.ExitOK {
+		t.Fatalf("scp --json 失败: code=%d stderr=%q", c, errJSON.String())
+	}
+	if errJSON.Len() != 0 {
+		t.Fatalf("--json 模式下 stderr 必须静默: %q", errJSON.String())
+	}
+	var parsed map[string]any
+	if err := jsonv2.Unmarshal(outJSON.Bytes(), &parsed); err != nil {
+		t.Fatalf("--json stdout 必须为合法 JSON: err=%v raw=%q", err, outJSON.String())
+	}
+
+	// 3) --no-progress 与 --quiet 抑制进度条
+	for _, flag := range []string{"--no-progress", "--quiet", "-q"} {
+		stubSup := &p3TransferStub{emitProgress: true}
+		rtSup, _, errSup := newP3TransferRuntime(stubSup, true)
+		if c := cmdtransfer.RunSCP(context.Background(), rtSup, []string{flag, "/tmp/a.txt", "web:/tmp/a.txt"}); c != clikit.ExitOK {
+			t.Fatalf("scp %s 失败: code=%d", flag, c)
+		}
+		if errSup.Len() != 0 {
+			t.Fatalf("scp %s 必须抑制 stderr 进度条: %q", flag, errSup.String())
+		}
+	}
+}
+
+func TestRunSCP_P3BatchUploadAndRemoteRelay(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// 1) 批量上传 --tags prod --exclude-nodes web-2 --sudo --fail-fast --concurrency 3 --json
+	stub := &p3TransferStub{
+		nodes: []inventory.Node{
+			makeTestNode(t, "web-1", "prod"),
+			makeTestNode(t, "web-2", "prod"),
+			makeTestNode(t, "dev-1", "dev"),
+		},
+	}
+	rt, out, errBuf := newP3TransferRuntime(stub, false)
+	code := cmdtransfer.RunSCP(context.Background(), rt, []string{
+		"--tags", "prod", "--exclude-nodes", "web-2", "--sudo", "--non-interactive",
+		"--concurrency", "3", "--fail-fast", "--json", "/tmp/app.bin", "/srv/app.bin",
+	})
+	if code != clikit.ExitOK {
+		t.Fatalf("批量 scp 失败: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
+	}
+	if len(stub.lastBatchReq.Targets) != 1 || stub.lastBatchReq.NodeConcurrency != 3 || !stub.lastBatchReq.FailFast || !stub.lastBatchReq.Privilege.IsActive() {
+		t.Fatalf("BatchSCPUploadRequest 失配: targets=%d conc=%d ff=%v priv=%v",
+			len(stub.lastBatchReq.Targets), stub.lastBatchReq.NodeConcurrency, stub.lastBatchReq.FailFast, stub.lastBatchReq.Privilege.IsActive())
+	}
+	var batchResp struct {
+		OK             bool   `json:"ok"`
+		Direction      string `json:"direction"`
+		SucceededCount int    `json:"succeeded_count"`
+	}
+	if err := jsonv2.Unmarshal(out.Bytes(), &batchResp); err != nil || !batchResp.OK || batchResp.Direction != "batch_upload" || batchResp.SucceededCount != 1 {
+		t.Fatalf("批量 scp JSON 失配: err=%v resp=%+v raw=%q", err, batchResp, out.String())
+	}
+
+	// 批量选择器混用 host: 端点必须拒载
+	rtBadBatch, _, _ := newP3TransferRuntime(stub, false)
+	if c := cmdtransfer.RunSCP(context.Background(), rtBadBatch, []string{"--all", "/tmp/a", "web:/tmp/a"}); c != clikit.ExitUsage {
+		t.Fatalf("批量 scp 混用 host: 前缀应返回 ExitUsage，实际=%d", c)
+	}
+
+	// 2) 双远端直转（relay）+ --src-privilege / --dst-privilege + progressui
+	stubRelay := &p3TransferStub{emitProgress: true}
+	rtRelay, outRelay, errRelay := newP3TransferRuntime(stubRelay, true)
+	code = cmdtransfer.RunSCP(context.Background(), rtRelay, []string{
+		"--src-privilege", "sudo", "--dst-privilege", "doas", "--non-interactive",
+		"--sftp-server", "/usr/libexec/sftp-server",
+		"host-a:/var/log/a.log", "host-b:/tmp/a.log",
+	})
+	if code != clikit.ExitOK {
+		t.Fatalf("scp relay 失败: code=%d stderr=%q", code, errRelay.String())
+	}
+	if stubRelay.lastRelayReq.SrcTarget.TargetSpec != "host-a" || stubRelay.lastRelayReq.DstTarget.TargetSpec != "host-b" {
+		t.Fatalf("relay 端点失配: src=%q dst=%q", stubRelay.lastRelayReq.SrcTarget.TargetSpec, stubRelay.lastRelayReq.DstTarget.TargetSpec)
+	}
+	srcPol, okS := stubRelay.lastRelayReq.SrcPrivilege.Policy.Get()
+	dstPol, okD := stubRelay.lastRelayReq.DstPrivilege.Policy.Get()
+	if !okS || srcPol.Method() != inventory.PrivilegePolicySudo || !okD || dstPol.Method() != inventory.PrivilegePolicyDoas || !dstPol.NonInteractive() {
+		t.Fatalf("relay 提权失配: src=(%v,%v) dst=(%v,%v)", okS, srcPol, okD, dstPol)
+	}
+	if !strings.Contains(errRelay.String(), "100%") || strings.Contains(outRelay.String(), "\x1b[K") {
+		t.Fatalf("relay 进度条应仅输出至 stderr: stderr=%q stdout=%q", errRelay.String(), outRelay.String())
+	}
+
+	// 非中继路径传入 --src-privilege / --dst-privilege 必须拒载
+	rtBadRelay, _, _ := newP3TransferRuntime(&p3TransferStub{}, false)
+	if c := cmdtransfer.RunSCP(context.Background(), rtBadRelay, []string{"--src-privilege", "sudo", "/tmp/a", "web:/tmp/a"}); c != clikit.ExitUsage {
+		t.Fatalf("非中继路径 --src-privilege 应返回 ExitUsage，实际=%d", c)
+	}
+}
+
+func TestRunSFTP_P3PrivilegeSFTPServerGetPutAndInteractive(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	// 1) 单步 SFTP 命令透传统一提权与 --sftp-server
+	stub := &p3TransferStub{emitProgress: true}
+	rt, _, stderr := newP3TransferRuntime(stub, true)
+	if c := cmdtransfer.RunSFTP(context.Background(), rt, []string{
+		"--sudo", "--non-interactive", "--sftp-server", "/usr/lib/openssh/sftp-server",
+		"ls", "web", "/root",
+	}); c != clikit.ExitOK {
+		t.Fatalf("sftp --sudo ls 失败: code=%d stderr=%q", c, stderr.String())
+	}
+	if sp, ok := stub.lastListReq.Privilege.SFTPServerPath.Get(); !stub.lastListReq.Privilege.IsActive() || !ok || sp.String() != "/usr/lib/openssh/sftp-server" {
+		t.Fatalf("sftp ls 提权字段未透传: %+v", stub.lastListReq.Privilege)
+	}
+
+	// 2) 单步 sftp get / put 透传提权并在 stderr 渲染进度条
+	if c := cmdtransfer.RunSFTP(context.Background(), rt, []string{
+		"get", "--sudo", "--non-interactive", "web", "/etc/shadow", "/tmp/shadow.bak",
+	}); c != clikit.ExitOK {
+		t.Fatalf("sftp get --sudo 失败: code=%d stderr=%q", c, stderr.String())
+	}
+	if !stub.lastDownload.Privilege.IsActive() || !strings.Contains(stderr.String(), "100%") {
+		t.Fatalf("sftp get 提权或进度条缺失: priv=%v stderr=%q", stub.lastDownload.Privilege.IsActive(), stderr.String())
+	}
+	if c := cmdtransfer.RunSFTP(context.Background(), rt, []string{
+		"put", "--sudo", "--non-interactive", "web", "/tmp/local.conf", "/etc/app.conf",
+	}); c != clikit.ExitOK {
+		t.Fatalf("sftp put --sudo 失败: code=%d stderr=%q", c, stderr.String())
+	}
+	if !stub.lastUpload.Privilege.IsActive() {
+		t.Fatal("sftp put 提权字段未透传")
+	}
+
+	// 3) 交互式 sftp 透传 Privilege 与 SFTPServerPath 至 SFTPShellStartRequest
+	var captured clikit.SFTPShellStartRequest
+	rtShell, _, errShell := newP3TransferRuntime(stub, true)
+	rtShell.Hooks.RunSFTPShell = func(_ context.Context, req clikit.SFTPShellStartRequest) error {
+		captured = req
+		return nil
+	}
+	if c := cmdtransfer.RunSFTP(context.Background(), rtShell, []string{
+		"--sudo", "--non-interactive", "--sftp-server", "/opt/homebrew/libexec/sftp-server", "web:/etc",
+	}); c != clikit.ExitOK {
+		t.Fatalf("sftp 交互启动失败: code=%d stderr=%q", c, errShell.String())
+	}
+	if sp, ok := captured.SFTPServerPath.Get(); !captured.Privilege.IsActive() || !ok || sp.String() != "/opt/homebrew/libexec/sftp-server" || captured.InitialDir != "/etc" {
+		t.Fatalf("SFTPShellStartRequest 透传失配: %+v", captured)
+	}
+}

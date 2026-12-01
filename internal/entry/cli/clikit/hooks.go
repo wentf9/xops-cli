@@ -175,3 +175,13 @@ func (r *Runtime) EffectiveJSON(localJSON bool) bool {
 	}
 	return r.Global.JSON || localJSON
 }
+
+// IsStdinTTY 报告当前标准输入是否为交互终端；未注入 StdinIsTTY 钩子时严格失败关闭返回 false。
+func (r *Runtime) IsStdinTTY() bool {
+	return r != nil && r.Hooks.StdinIsTTY != nil && r.Hooks.StdinIsTTY()
+}
+
+// IsStderrTTY 报告当前标准错误是否为交互终端；未注入 StderrIsTTY 钩子时严格失败关闭返回 false。
+func (r *Runtime) IsStderrTTY() bool {
+	return r != nil && r.Hooks.StderrIsTTY != nil && r.Hooks.StderrIsTTY()
+}

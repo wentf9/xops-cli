@@ -29,11 +29,25 @@ func (p *sshFlagParser) finish() (SSHCommandArgs, error) {
 	if err := p.layer.Validate(); err != nil {
 		return SSHCommandArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
 	}
+	priv, err := clikit.FinalizePrivilegeFlags(p.priv)
+	if err != nil {
+		return SSHCommandArgs{}, err
+	}
+	rem, err := clikit.FinalizeRememberFlags(p.remember)
+	if err != nil {
+		return SSHCommandArgs{}, err
+	}
 	var cmdArgs []string
 	if len(pos) > 1 {
 		cmdArgs = append([]string(nil), pos[1:]...)
 	}
 	if err := validateSSHFlagCombinations(p, cmdArgs); err != nil {
+		return SSHCommandArgs{}, err
+	}
+	if err := validateSSHPrivilegeConflicts(p, priv); err != nil {
+		return SSHCommandArgs{}, err
+	}
+	if err := validateSSHRememberConflicts(p, rem); err != nil {
 		return SSHCommandArgs{}, err
 	}
 	explicitFA := false
@@ -60,6 +74,8 @@ func (p *sshFlagParser) finish() (SSHCommandArgs, error) {
 		ExplicitForwardAgent: explicitFA,
 		Subsystem:            p.subsystem,
 		DumpConfig:           p.dumpConfig,
+		Privilege:            priv,
+		Remember:             rem,
 	}, nil
 }
 
@@ -124,6 +140,49 @@ func validateSSHMutualExclusions(p *sshFlagParser) error {
 	} {
 		if pair.both {
 			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", pair.a), i18n.Str("flag_b", pair.b))
+		}
+	}
+	return nil
+}
+
+func validateSSHPrivilegeConflicts(p *sshFlagParser, priv clikit.PrivilegeFlags) error {
+	if !priv.IsActive() {
+		return nil
+	}
+	for _, bad := range []struct {
+		active bool
+		flag   string
+	}{
+		{p.noCommand, "-N"},
+		{p.background, "-f"},
+		{p.stdioFwd != "", "-W"},
+		{p.subsystem, "-s"},
+		{p.dumpConfig, "-G"},
+		{p.muxAction.IsValid(), "-O"},
+	} {
+		if bad.active {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHPrivFlagConflict, i18n.Str("flag", bad.flag))
+		}
+	}
+	return nil
+}
+
+func validateSSHRememberConflicts(p *sshFlagParser, rem clikit.RememberFlags) error {
+	if !rem.Enabled {
+		return nil
+	}
+	for _, bad := range []struct {
+		active bool
+		flag   string
+	}{
+		{p.dumpConfig, "-G"},
+		{p.muxAction.IsValid(), "-O"},
+		{p.background, "-f"},
+		{p.noCommand, "-N"},
+		{p.stdioFwd != "", "-W"},
+	} {
+		if bad.active {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIRememberConflictFlag, i18n.Str("flag", bad.flag))
 		}
 	}
 	return nil

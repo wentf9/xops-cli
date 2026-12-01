@@ -3,6 +3,7 @@ package offline
 import (
 	"context"
 	"crypto/cipher"
+	"encoding/hex"
 	"errors"
 	"io"
 
@@ -15,9 +16,11 @@ import (
 )
 
 func writeAndVerifyLocked(
+	//xops:borrowed
 	root ports.RootHandle,
 	itemDest pathalg.LocalRootedDest,
 	aead cipher.AEAD,
+	gen uint64,
 	ref secret.Ref,
 	encoded []byte,
 	//xops:borrowed
@@ -40,7 +43,7 @@ func writeAndVerifyLocked(
 		rollbackItem(root, itemDest, hadPrev, prevRaw)
 		return domi18n.WrapSentinel(ports.ErrSecretVerifyFailed, err)
 	}
-	plain, err := decryptItem(aead, ref, readBack)
+	plain, err := decryptItem(aead, gen, ref, readBack)
 	if err != nil {
 		rollbackItem(root, itemDest, hadPrev, prevRaw)
 		return domi18n.WrapSentinel(ports.ErrSecretVerifyFailed, err)
@@ -77,16 +80,60 @@ func writeAtomicBytes(root ports.RootHandle, dest pathalg.LocalRootedDest, data 
 	})
 }
 
-func decryptItem(aead cipher.AEAD, ref secret.Ref, raw []byte) ([]byte, error) {
+func decryptItem(aead cipher.AEAD, gen uint64, ref secret.Ref, raw []byte) ([]byte, error) {
 	item, err := decodeVaultItem(raw, ref)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := aead.Open(nil, item.nonce, item.ciphertext, []byte(itemAADPrefix+ref.String()))
+	plain, err := aead.Open(nil, item.nonce, item.ciphertext, itemAAD(gen, ref))
 	if err != nil {
 		return nil, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineAEADFailed)
 	}
 	return plain, nil
+}
+
+func readMetaInRootLocked(root ports.RootHandle, md pathalg.LocalRootedDest) (parsedVaultMeta, []byte, error) {
+	limits, err := ports.NewReadLimits(vaultMetaMaxBytes)
+	if err != nil {
+		return parsedVaultMeta{}, nil, err
+	}
+	raw, err := root.ReadAllBounded(md, limits)
+	if err != nil {
+		return parsedVaultMeta{}, nil, err
+	}
+	meta, err := decodeVaultMeta(raw)
+	if err != nil {
+		return parsedVaultMeta{}, nil, err
+	}
+	return meta, raw, nil
+}
+
+func (v *Vault) verifyDiskGenerationLocked(root ports.RootHandle, md pathalg.LocalRootedDest, memGen uint64, memDEKKeyID string) error {
+	meta, _, err := readMetaInRootLocked(root, md)
+	if err != nil {
+		if errors.Is(err, ports.ErrNotFound) {
+			v.invalidateAEADIfState(memGen, memDEKKeyID)
+			return domi18n.WrapSentinel(ports.ErrVaultLocked, err)
+		}
+		return err
+	}
+	if meta.generation != memGen {
+		v.invalidateAEADIfState(memGen, memDEKKeyID)
+		return domi18n.EF(ports.ErrVaultLocked, domi18n.KeyCommonMismatch, domi18n.Str("field", "generation"), domi18n.Uint64("expected", memGen), domi18n.Uint64("actual", meta.generation))
+	}
+	if memDEKKeyID != "" && meta.dekKeyID != memDEKKeyID {
+		v.invalidateAEADIfState(memGen, memDEKKeyID)
+		return domi18n.EF(ports.ErrVaultLocked, domi18n.KeyCommonMismatch, domi18n.Str("field", "dek_key_id"), domi18n.BoundStr("expected", memDEKKeyID), domi18n.BoundStr("actual", meta.dekKeyID))
+	}
+	return nil
+}
+
+func (v *Vault) generateDEKKeyID() (string, error) {
+	var raw [8]byte
+	if err := v.fillRandom(raw[:]); err != nil {
+		return "", err
+	}
+	return "dek-" + hex.EncodeToString(raw[:]), nil
 }
 
 func (v *Vault) writeMetaExclusive(ctx context.Context, metaBytes []byte) error {
@@ -111,31 +158,36 @@ func (v *Vault) loadMeta(ctx context.Context) (parsedVaultMeta, error) {
 	if err != nil {
 		return parsedVaultMeta{}, err
 	}
-	limits, err := ports.NewReadLimits(vaultMetaMaxBytes)
-	if err != nil {
-		return parsedVaultMeta{}, err
-	}
-	var raw []byte
-	err = v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
-		if _, sErr := root.Stat(md); errors.Is(sErr, ports.ErrNotFound) {
-			return ports.ErrNotFound
-		} else if sErr != nil {
-			return sErr
-		}
-		return osfs.WithSidecarLock(ctx, root, md, ports.LockShared, vaultFilePerm, func(ports.LockedFile) error {
-			var rErr error
-			raw, rErr = root.ReadAllBounded(md, limits)
-			return rErr
-		})
+	var meta parsedVaultMeta
+	err = v.withMetaLocked(ctx, md, ports.LockShared, func(root ports.RootHandle) error {
+		var rErr error
+		meta, _, rErr = readMetaInRootLocked(root, md)
+		return rErr
 	})
-	if err != nil {
-		return parsedVaultMeta{}, err
-	}
-	return decodeVaultMeta(raw)
+	return meta, err
 }
 
-func (v *Vault) readItemRaw(ctx context.Context, ref secret.Ref) ([]byte, error) {
-	_, itemDest, err := itemDestForRef(ref)
+// withCheckedMetaShared 在 vault.meta.lock 共享锁下校验磁盘代际与 DEK 标识均与内存一致后执行同步闭包。
+//
+//xops:syncclosure
+//xops:borrowed
+func (v *Vault) withCheckedMetaShared(ctx context.Context, memGen uint64, memDEKKeyID string, fn func(root ports.RootHandle) error) error {
+	md, err := metaDest()
+	if err != nil {
+		return err
+	}
+	return v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
+		return osfs.WithSidecarLock(ctx, root, md, ports.LockShared, vaultFilePerm, func(ports.LockedFile) error {
+			if gErr := v.verifyDiskGenerationLocked(root, md, memGen, memDEKKeyID); gErr != nil {
+				return gErr
+			}
+			return fn(root)
+		})
+	})
+}
+
+func (v *Vault) readItemRawChecked(ctx context.Context, ref secret.Ref, memGen uint64, memDEKKeyID string) ([]byte, error) {
+	_, itemDest, err := itemDestForRefGen(memGen, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +196,7 @@ func (v *Vault) readItemRaw(ctx context.Context, ref secret.Ref) ([]byte, error)
 		return nil, err
 	}
 	var raw []byte
-	err = v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
+	err = v.withCheckedMetaShared(ctx, memGen, memDEKKeyID, func(root ports.RootHandle) error {
 		if _, sErr := root.Stat(itemDest); errors.Is(sErr, ports.ErrNotFound) {
 			return ports.ErrSecretNotFound
 		} else if sErr != nil {
@@ -160,4 +212,43 @@ func (v *Vault) readItemRaw(ctx context.Context, ref secret.Ref) ([]byte, error)
 		})
 	})
 	return raw, err
+}
+
+func (v *Vault) putItemChecked(ctx context.Context, ref secret.Ref, memGen uint64, memDEKKeyID string, aead cipher.AEAD, encoded []byte,
+	//xops:borrowed
+	box *secret.SecretBox,
+) error {
+	dirDest, itemDest, err := itemDestForRefGen(memGen, ref)
+	if err != nil {
+		return err
+	}
+	return v.withCheckedMetaShared(ctx, memGen, memDEKKeyID, func(root ports.RootHandle) error {
+		if mErr := root.MkdirAll(dirDest, vaultDirPerm); mErr != nil {
+			return mErr
+		}
+		return osfs.WithSidecarLock(ctx, root, itemDest, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
+			return writeAndVerifyLocked(root, itemDest, aead, memGen, ref, encoded, box)
+		})
+	})
+}
+
+func (v *Vault) deleteItemChecked(ctx context.Context, ref secret.Ref, memGen uint64, memDEKKeyID string) error {
+	_, itemDest, err := itemDestForRefGen(memGen, ref)
+	if err != nil {
+		return err
+	}
+	return v.withCheckedMetaShared(ctx, memGen, memDEKKeyID, func(root ports.RootHandle) error {
+		if _, sErr := root.Stat(itemDest); errors.Is(sErr, ports.ErrNotFound) {
+			return ports.ErrSecretNotFound
+		} else if sErr != nil {
+			return sErr
+		}
+		return osfs.WithSidecarLock(ctx, root, itemDest, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
+			if rmErr := root.Remove(itemDest); errors.Is(rmErr, ports.ErrNotFound) {
+				return ports.ErrSecretNotFound
+			} else {
+				return rmErr
+			}
+		})
+	})
 }

@@ -124,3 +124,9 @@ trace.invalid_lease_scope: "无效的租约作用域（LeaseScope）"
 trace.nil_context: "追踪上下文不能为空"
 trace.reentrant_lease: "上下文中已存在活跃租约作用域，禁止重入获取租约"
 trace.reentrant_detail: "当前已持有活跃租约作用域（域={domain}，租约={lease}）"
+
+# ---- ADR-020 Phase P1 端口与 OSFS 最小权限收敛 ----
+ports.sftp_path_unsafe_chars: "sftp_server_path 包含禁止的空白字符或 Shell 元字符"
+osfs.tighten_failed: "收敛 {path} 仅所有者权限失败"
+osfs.tighten_not_owner: "拒绝收敛 {path} 的权限：目标不属于当前用户"
+osfs.tighten_unsupported: "拒绝收敛 {path} 的权限：目标既非普通文件也非目录"

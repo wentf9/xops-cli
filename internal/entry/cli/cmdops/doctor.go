@@ -22,6 +22,12 @@ type doctorArgs struct {
 	checkVault     bool
 	checkKeys      bool
 	skipVaultProbe bool
+	fix            bool
+	dryRun         bool
+	yes            bool
+	store          string
+	classes        []engine.DoctorFixClass
+	expRevRaw      string
 }
 
 type doctorAggregateView struct {
@@ -49,6 +55,9 @@ func RunDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	docRT := *rt
 	docRT.SuppressLegacyHint = true
 	return docRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		if parsed.fix {
+			return executeDoctorFix(ctx, &docRT, runner, parsed, jsonOut)
+		}
 		return executeDoctor(ctx, &docRT, runner, parsed, jsonOut)
 	})
 }
@@ -245,6 +254,9 @@ func parseDoctorArgs(args []string) (doctorArgs, error) {
 			return out, nil
 		}
 	}
+	if err := validateDoctorFixFlags(out); err != nil {
+		return doctorArgs{}, err
+	}
 	return out, nil
 }
 
@@ -255,6 +267,10 @@ func parseDoctorToken(cur *clikit.FlagCursor, out *doctorArgs) error {
 	tok := cur.Next()
 	if tok == "-h" {
 		out.common.ShowHelp = true
+		return nil
+	}
+	if tok == "-y" {
+		out.yes = true
 		return nil
 	}
 	return applyDoctorLongFlag(cur, tok, out)
@@ -290,6 +306,6 @@ func applyDoctorLongFlag(cur *clikit.FlagCursor, rawTok string, out *doctorArgs)
 		out.skipVaultProbe = v
 		return err
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return applyDoctorFixLongFlag(cur, name, inlineVal, hasEq, rawTok, out)
 	}
 }

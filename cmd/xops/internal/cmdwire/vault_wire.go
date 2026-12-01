@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store"
 	"github.com/wentf9/xops-cli/internal/host/sys"
@@ -24,27 +25,30 @@ const (
 	DefaultMCPKeyFileIdleTTL = 5 * time.Minute
 )
 
-// WiredVault 聚合已装配的多后端凭据路由器、主控制器、控制器路由及关键密钥文件路径集合。
+// WiredVault 聚合已装配的多后端凭据路由器、主控制器、控制器路由、默认存储名、离线库目录及关键密钥文件路径集合。
 type WiredVault struct {
 	Router               *vault.RouterVault
 	Control              ports.VaultControlPort
 	ControlRouter        ports.VaultControlRouter
 	RequireExplicitStore bool
+	DefaultStore         string
 	KnownStores          []string
 	KeyFilePaths         []string
+	VaultDirs            []engine.VaultDirSpec
 }
 
-// VaultWireDeps 封装凭据库多后端装配所需的宿主端口与可选平台钥匙串工厂。
+// VaultWireDeps 封装凭据库多后端装配所需的宿主端口、可选 KDF 自派发测试覆写与平台钥匙串工厂。
 type VaultWireDeps struct {
-	ScopedFS      ports.ScopedRootFS
-	StateDir      pathalg.LocalDir
-	HomeDir       pathalg.LocalDir
-	Clock         ports.Clock
-	Env           ports.EnvPort
-	Entropy       ports.Entropy
-	Proc          ports.ProcessPort
-	Mode          RuntimeMode
-	NewOSKeychain func(ports.EnvPort, ports.Entropy) (ports.SecretVault, error)
+	ScopedFS          ports.ScopedRootFS
+	StateDir          pathalg.LocalDir
+	HomeDir           pathalg.LocalDir
+	Clock             ports.Clock
+	Env               ports.EnvPort
+	Entropy           ports.Entropy
+	Proc              ports.ProcessPort
+	Mode              RuntimeMode
+	KDFSelfExecutable string // 可选：非空时显式覆盖隔离 KDF 子进程可执行路径（供测试注入）
+	NewOSKeychain     func(ports.EnvPort, ports.Entropy) (ports.SecretVault, error)
 }
 
 func resolveVaultClock(deps VaultWireDeps) ports.Clock {
@@ -84,11 +88,14 @@ func BuildDefaultVaultAdapters(defaultName string, invKnownStores []string, deps
 		return WiredVault{}, i18n.Wrap(err, i18n.KeyCmdResolveDirFailed, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetDefaultVaultDir)))
 	}
 	isMCP := deps.Mode == RuntimeModeMCP
+	kdfProc, kdfSpec := resolveOfflineKDFHelper(deps)
 	offVault, err := offline.NewVault(offline.Spec{
 		ScopedFS:       deps.ScopedFS,
 		RootDir:        vaultDir,
 		Entropy:        deps.Entropy,
 		Clock:          resolveVaultClock(deps),
+		KDFProcess:     kdfProc,
+		KDFSpec:        kdfSpec,
 		StoreNames:     []string{defaultOfflineStoreName},
 		ReadOnly:       isMCP,
 		NonInteractive: isMCP,
@@ -140,7 +147,9 @@ func BuildDefaultVaultAdapters(defaultName string, invKnownStores []string, deps
 		Control:              primaryCtrl,
 		ControlRouter:        ctrlRouter,
 		RequireExplicitStore: requireExplicit,
+		DefaultStore:         resolvedDefault,
 		KnownStores:          mergeStoreNames(router.KnownStores(), invKnownStores),
+		VaultDirs:            []engine.VaultDirSpec{{StoreName: defaultOfflineStoreName, Dir: vaultDir}},
 	}, nil
 }
 
@@ -154,10 +163,11 @@ func BuildConfiguredVaultAdapters(
 	readOnlyStores := make(map[string]bool)
 	controls := make(map[string]ports.VaultControlPort)
 	var keyFilePaths []string
+	var vaultDirs []engine.VaultDirSpec
 
 	for _, name := range slices.Sorted(maps.Keys(cfg.Stores)) {
 		dto := cfg.Stores[name]
-		backend, ctrl, keyFilePath, err := InstantiateVaultStore(name, dto, deps)
+		backend, ctrl, keyFilePath, vaultDir, hasDir, err := instantiateVaultStoreWithDir(name, dto, deps)
 		if err != nil {
 			closeBuiltVaults(stores)
 			return WiredVault{}, err
@@ -171,6 +181,9 @@ func BuildConfiguredVaultAdapters(
 		}
 		if keyFilePath != "" {
 			keyFilePaths = append(keyFilePaths, keyFilePath)
+		}
+		if hasDir {
+			vaultDirs = append(vaultDirs, engine.VaultDirSpec{StoreName: name, Dir: vaultDir})
 		}
 	}
 
@@ -199,8 +212,10 @@ func BuildConfiguredVaultAdapters(
 		Control:              selectedCtrl,
 		ControlRouter:        ctrlRouter,
 		RequireExplicitStore: requireExplicit,
+		DefaultStore:         defaultStoreName,
 		KnownStores:          mergeStoreNames(router.KnownStores(), invKnownStores),
 		KeyFilePaths:         keyFilePaths,
+		VaultDirs:            vaultDirs,
 	}, nil
 }
 

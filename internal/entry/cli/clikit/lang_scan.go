@@ -164,20 +164,37 @@ func scanSSHOrExecPre(args []string, cmd string, res *PreScanResult, firstErr *e
 }
 
 func scanGeneralSubcommandPre(args []string, cmd string, res *PreScanResult, firstErr *error) {
+	effCmd := cmd
+	seenSub := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
 			return
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			updateGeneralSubcommandScope(cmd, tok, &seenSub, &effCmd)
 			continue
 		}
 		if strings.HasPrefix(tok, "--") {
-			i += consumeSubcommandLongToken(args, i, cmd, res, firstErr)
+			i += consumeSubcommandLongToken(args, i, effCmd, res, firstErr)
 			continue
 		}
-		i += skipShortClusterValue(args, i, cmd, tok[1:])
+		i += skipShortClusterValue(args, i, effCmd, tok[1:])
 	}
+}
+
+func updateGeneralSubcommandScope(cmd, tok string, seenSub *bool, effCmd *string) {
+	if *seenSub {
+		return
+	}
+	*seenSub = true
+	if isHostsCommandAlias(cmd) && tok == "probe" {
+		*effCmd = "hosts:probe"
+	}
+}
+
+func isHostsCommandAlias(cmd string) bool {
+	return cmd == "hosts" || cmd == "host" || cmd == "inventory"
 }
 
 func consumeSubcommandLongToken(args []string, idx int, cmd string, res *PreScanResult, firstErr *error) int {

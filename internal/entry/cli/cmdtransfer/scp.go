@@ -8,10 +8,12 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -27,6 +29,15 @@ type scpArgs struct {
 	expandIntoDir  bool
 	noClobber      bool
 	resume         bool
+	quiet          bool
+	noProgress     bool
+	allNodes       bool
+	nodeIDs        []inventory.NodeID
+	tags           []inventory.Tag
+	targets        []string
+	excludeNodes   []inventory.NodeID
+	excludeTags    []inventory.Tag
+	failFast       bool
 	symlinkPolicy  pathalg.SymlinkPolicy
 	localRoot      algebraic.Option[pathalg.LocalDir]
 	perm           algebraic.Option[fs.FileMode]
@@ -35,6 +46,18 @@ type scpArgs struct {
 	maxFiles       int
 	maxTotalBytes  uint64
 	expectedDigest algebraic.Option[security.Digest]
+	priv           clikit.PrivilegeFlags
+	remember       clikit.RememberFlags
+	srcPrivKind    algebraic.Option[inventory.PrivilegePolicyKind]
+	dstPrivKind    algebraic.Option[inventory.PrivilegePolicyKind]
+}
+
+func (a scpArgs) isBatch() bool {
+	return a.allNodes || len(a.nodeIDs) > 0 || len(a.tags) > 0 || len(a.targets) > 0
+}
+
+func (a scpArgs) isQuiet() bool {
+	return a.quiet || a.diag.Quiet
 }
 
 type scpUploadView struct {
@@ -67,7 +90,7 @@ type scpDownloadView struct {
 	ModTimePreserved  bool                              `json:"mod_time_preserved,omitzero"`
 }
 
-// RunSCP 执行 `xops scp`，依据源与目标的 `host:path` 归属分派至 engine.SCPUpload 或 engine.SCPDownload。
+// RunSCP 执行 `xops scp`，依据批量选择器与源/目标 `host:path` 归属分派至批量上传、远端直转或单机上传/下载（ADR-020）。
 func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := parseSCPArgs(args)
 	if err != nil {
@@ -80,23 +103,54 @@ func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
 	srcHost, srcRemote, srcIsRemote := splitSCPEndpoint(parsed.srcRaw)
 	dstHost, dstRemote, dstIsRemote := splitSCPEndpoint(parsed.dstRaw)
-	if srcIsRemote == dstIsRemote {
-		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPEndpointMismatch))
+	if err := validateSCPRoute(parsed, srcIsRemote, dstIsRemote); err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
+		if parsed.isBatch() {
+			return runBatchSCPUpload(ctx, scopedRT, runner, parsed, jsonOut)
+		}
+		if srcIsRemote && dstIsRemote {
+			return runSCPRelay(ctx, scopedRT, runner, parsed, srcHost, srcRemote, dstHost, dstRemote, jsonOut)
+		}
 		client, err := requireTransferClient(runner)
 		if err != nil {
 			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		if dstIsRemote {
-			return runSCPUpload(ctx, scopedRT, client, parsed, parsed.srcRaw, dstHost, dstRemote, jsonOut)
+			return runSCPUpload(ctx, scopedRT, runner, client, parsed, parsed.srcRaw, dstHost, dstRemote, jsonOut)
 		}
-		return runSCPDownload(ctx, scopedRT, client, parsed, srcHost, srcRemote, parsed.dstRaw, jsonOut)
+		return runSCPDownload(ctx, scopedRT, runner, client, parsed, srcHost, srcRemote, parsed.dstRaw, jsonOut)
 	})
 }
 
-func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.TransferClient, parsed scpArgs, localRaw, targetHost, remoteRaw string, jsonOut bool) int {
+func validateSCPRoute(parsed scpArgs, srcIsRemote, dstIsRemote bool) error {
+	isRelay := !parsed.isBatch() && srcIsRemote && dstIsRemote
+	if parsed.remember.Enabled && (parsed.isBatch() || isRelay) {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIRememberSCPModeConflict)
+	}
+	if !isRelay {
+		if parsed.srcPrivKind.IsSome() {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--src-privilege"))
+		}
+		if parsed.dstPrivKind.IsSome() {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--dst-privilege"))
+		}
+	}
+	if parsed.isBatch() {
+		if srcIsRemote || dstIsRemote {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPBatchRemoteConflict)
+		}
+		return nil
+	}
+	if !srcIsRemote && !dstIsRemote {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPEndpointMismatch)
+	}
+	return nil
+}
+
+func runSCPUpload(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, client clikit.TransferClient, parsed scpArgs, localRaw, targetHost, remoteRaw string, jsonOut bool) int {
 	srcSpec, err := buildUploadSource(rt, parsed, localRaw)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -105,7 +159,7 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldRemoteDestPath)), i18n.BoundStr("value", remoteRaw)))
 	}
-	res, err := client.SCPUpload(ctx, engine.SCPUploadRequest{
+	req := engine.SCPUploadRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
 				TargetSpec:          targetHost,
@@ -114,6 +168,7 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 				AllowFullAdHocTier4: true,
 			},
 		},
+		Privilege:      clikit.ToTransferPrivilegeOptions(parsed.priv),
 		Source:         srcSpec,
 		RemoteDest:     remotePath,
 		Recursive:      parsed.recursive,
@@ -129,9 +184,20 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 		MaxFiles:       parsed.maxFiles,
 		MaxTotalBytes:  parsed.maxTotalBytes,
 		ExpectedDigest: parsed.expectedDigest,
+	}
+	renderer := newTransferProgressRenderer(rt, parsed.isQuiet(), parsed.noProgress, jsonOut, targetHost+":"+remotePath.String())
+	var res engine.SCPUploadResult
+	err = runWithTransferProgress(ctx, runner, renderer, func(runCtx context.Context, stream *events.OperationStream) error {
+		req.OperationStream = stream
+		var uErr error
+		res, uErr = client.SCPUpload(runCtx, req)
+		return uErr
 	})
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	if _, remErr := clikit.RememberConnectedTarget(ctx, rt, runner, targetHost, parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, remErr)
 	}
 	view := scpUploadView{
 		OK:                true,
@@ -158,7 +224,7 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, client clikit.Transfe
 	})
 }
 
-func runSCPDownload(ctx context.Context, rt *clikit.Runtime, client clikit.TransferClient, parsed scpArgs, targetHost, remoteRaw, localRaw string, jsonOut bool) int {
+func runSCPDownload(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, client clikit.TransferClient, parsed scpArgs, targetHost, remoteRaw, localRaw string, jsonOut bool) int {
 	if parsed.symlinkPolicy == pathalg.SymlinkFollowOperatorSource {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPDownloadSymlinkPolicy))
 	}
@@ -170,7 +236,7 @@ func runSCPDownload(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	res, err := client.SCPDownload(ctx, engine.SCPDownloadRequest{
+	req := engine.SCPDownloadRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
 				TargetSpec:          targetHost,
@@ -179,6 +245,7 @@ func runSCPDownload(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 				AllowFullAdHocTier4: true,
 			},
 		},
+		Privilege:      clikit.ToTransferPrivilegeOptions(parsed.priv),
 		RemoteSource:   remotePath,
 		LocalRoot:      localRoot,
 		LocalDest:      localDest,
@@ -192,9 +259,20 @@ func runSCPDownload(ctx context.Context, rt *clikit.Runtime, client clikit.Trans
 		MaxFiles:       parsed.maxFiles,
 		MaxTotalBytes:  parsed.maxTotalBytes,
 		ExpectedDigest: parsed.expectedDigest,
+	}
+	renderer := newTransferProgressRenderer(rt, parsed.isQuiet(), parsed.noProgress, jsonOut, targetHost+":"+remotePath.String())
+	var res engine.SCPDownloadResult
+	err = runWithTransferProgress(ctx, runner, renderer, func(runCtx context.Context, stream *events.OperationStream) error {
+		req.OperationStream = stream
+		var dErr error
+		res, dErr = client.SCPDownload(runCtx, req)
+		return dErr
 	})
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+	}
+	if _, remErr := clikit.RememberConnectedTarget(ctx, rt, runner, targetHost, parsed.cliOpts, parsed.remember, jsonOut); remErr != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, remErr)
 	}
 	view := scpDownloadView{
 		OK:                true,

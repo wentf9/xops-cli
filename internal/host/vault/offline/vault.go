@@ -12,7 +12,6 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/vault/helper"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -64,6 +63,8 @@ type Vault struct {
 
 	mu               sync.Mutex
 	aead             cipher.AEAD
+	generation       uint64
+	dekKeyID         string
 	lastActive       time.Time
 	explicitlyLocked bool
 	valid            bool
@@ -112,13 +113,13 @@ func (v *Vault) Init(
 	//xops:borrowed
 	pass *secret.SecretBox,
 ) error {
-	if v != nil && v.valid && v.unlockMode == UnlockModeKeyFile {
+	if v != nil && v.valid && v.UnlockMode() == UnlockModeKeyFile {
 		return v.initViaKeyFile(ctx, pass)
 	}
 	if err := v.checkControlArgs(ctx, pass, true); err != nil {
 		return err
 	}
-	if v.unlockMode != UnlockModePassphrase {
+	if v.UnlockMode() != UnlockModePassphrase {
 		return errPassphraseKeyFileMix()
 	}
 	if v.readOnly {
@@ -136,7 +137,12 @@ func (v *Vault) Init(
 	if err := v.fillRandom(salt[:], dek, wrapNonce); err != nil {
 		return err
 	}
-	kekAEAD, err := v.deriveKEKAEAD(ctx, v.kdfParams, salt, pass)
+	dekKeyID, err := v.generateDEKKeyID()
+	if err != nil {
+		return err
+	}
+	kdfParams := v.snapshotKDFParams()
+	kekAEAD, err := v.deriveKEKAEAD(ctx, kdfParams, salt, pass)
 	if err != nil {
 		return err
 	}
@@ -147,11 +153,13 @@ func (v *Vault) Init(
 	}
 	metaBytes, err := encodeVaultMeta(parsedVaultMeta{
 		kdf:        kdfArgon2id,
-		params:     v.kdfParams,
+		params:     kdfParams,
 		salt:       salt[:],
 		wrapNonce:  wrapNonce,
 		wrappedDEK: wrappedDEK,
 		stores:     v.snapshotStoreNames(),
+		generation: 0,
+		dekKeyID:   dekKeyID,
 	})
 	if err != nil {
 		return err
@@ -161,6 +169,8 @@ func (v *Vault) Init(
 	}
 	v.mu.Lock()
 	v.aead = dataAEAD
+	v.generation = 0
+	v.dekKeyID = dekKeyID
 	v.explicitlyLocked = false
 	v.touchActivityLocked()
 	v.mu.Unlock()
@@ -194,14 +204,14 @@ func (v *Vault) Unlock(
 	//xops:borrowed
 	pass *secret.SecretBox,
 ) error {
-	if v != nil && v.valid && v.unlockMode == UnlockModeKeyFile {
+	if v != nil && v.valid && v.UnlockMode() == UnlockModeKeyFile {
 		if err := v.checkControlArgs(ctx, nil, false); err != nil {
 			return err
 		}
 		if pass != nil {
 			return errPassphraseKeyFileMix()
 		}
-		_, err := v.unlockKeyFile(ctx, true)
+		_, _, _, err := v.unlockKeyFile(ctx, true)
 		return err
 	}
 	if err := v.checkControlArgs(ctx, pass, true); err != nil {
@@ -233,6 +243,8 @@ func (v *Vault) Unlock(
 	}
 	v.mu.Lock()
 	v.aead = dataAEAD
+	v.generation = meta.generation
+	v.dekKeyID = meta.dekKeyID
 	v.explicitlyLocked = false
 	v.storeNames = slices.Clone(meta.stores)
 	v.touchActivityLocked()
@@ -247,9 +259,7 @@ func (v *Vault) Lock(ctx context.Context) error {
 	}
 	v.mu.Lock()
 	wasUnlocked := v.aead != nil && !v.isIdleExpiredLocked()
-	v.aead = nil
-	v.lastActive = time.Time{}
-	v.explicitlyLocked = true
+	v.aead, v.generation, v.dekKeyID, v.lastActive, v.explicitlyLocked = nil, 0, "", time.Time{}, true
 	v.mu.Unlock()
 	if wasUnlocked {
 		return nil
@@ -270,8 +280,7 @@ func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 	}
 	v.mu.Lock()
 	if v.aead != nil && v.isIdleExpiredLocked() {
-		v.aead = nil
-		v.lastActive = time.Time{}
+		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
 	}
 	unlocked := v.aead != nil
 	stores := slices.Clone(v.storeNames)
@@ -300,15 +309,15 @@ func (v *Vault) WithSecret(ctx context.Context, ref secret.Ref, fn func(box *sec
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
-	aead, err := v.currentAEAD(ctx)
+	aead, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
 	if err != nil {
 		return err
 	}
-	raw, err := v.readItemRaw(ctx, ref)
+	raw, err := v.readItemRawChecked(ctx, ref, gen, dekKeyID)
 	if err != nil {
 		return err
 	}
-	plain, err := decryptItem(aead, ref, raw)
+	plain, err := decryptItem(aead, gen, ref, raw)
 	if err != nil {
 		return err
 	}
@@ -316,8 +325,8 @@ func (v *Vault) WithSecret(ctx context.Context, ref secret.Ref, fn func(box *sec
 	return secret.WithBytes(plain, func(box *secret.SecretBox) error { return fn(box) })
 }
 
-// PutAndVerify 在旁路独占锁保护下以 XChaCha20-Poly1305 原子加密落盘，随后重读文件解密并执行
-// 常量时间 SecretBox.Equal 回读校验；若校验失败则自动回滚旧密文或清除新建文件（INV-F3）。
+// PutAndVerify 在 vault.meta.lock 共享锁与条目旁路独占锁保护下原子加密落盘并回读校验；
+// 若校验失败则自动回滚旧密文或清除新建文件（INV-F3）。
 func (v *Vault) PutAndVerify(
 	ctx context.Context,
 	ref secret.Ref,
@@ -333,25 +342,14 @@ func (v *Vault) PutAndVerify(
 	if v.readOnly {
 		return errReadOnlyAction("write")
 	}
-	encoded, aead, err := v.sealItem(ctx, ref, box)
+	encoded, aead, gen, dekKeyID, err := v.sealItem(ctx, ref, box)
 	if err != nil {
 		return err
 	}
-	dirDest, itemDest, err := itemDestForRef(ref)
-	if err != nil {
-		return err
-	}
-	return v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
-		if err := root.MkdirAll(dirDest, vaultDirPerm); err != nil {
-			return err
-		}
-		return osfs.WithSidecarLock(ctx, root, itemDest, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
-			return writeAndVerifyLocked(root, itemDest, aead, ref, encoded, box)
-		})
-	})
+	return v.putItemChecked(ctx, ref, gen, dekKeyID, aead, encoded, box)
 }
 
-// Delete 在旁路独占锁保护下删除指定凭据密文条目；条目缺失返回 ports.ErrSecretNotFound。
+// Delete 在 vault.meta.lock 共享锁与条目旁路独占锁保护下删除指定凭据密文条目；条目缺失返回 ports.ErrSecretNotFound。
 // 注意：严禁删除可复用的 <item>.enc.lock 旁路锁文件，否则在 Unix 上会破坏多进程 flock inode 互斥语义。
 func (v *Vault) Delete(ctx context.Context, ref secret.Ref) error {
 	if err := v.checkSecretArgs(ctx, ref); err != nil {
@@ -360,27 +358,11 @@ func (v *Vault) Delete(ctx context.Context, ref secret.Ref) error {
 	if v.readOnly {
 		return errReadOnlyAction("delete")
 	}
-	if _, err := v.currentAEAD(ctx); err != nil {
-		return err
-	}
-	_, itemDest, err := itemDestForRef(ref)
+	_, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
 	if err != nil {
 		return err
 	}
-	return v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
-		if _, sErr := root.Stat(itemDest); errors.Is(sErr, ports.ErrNotFound) {
-			return ports.ErrSecretNotFound
-		} else if sErr != nil {
-			return sErr
-		}
-		return osfs.WithSidecarLock(ctx, root, itemDest, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
-			rmErr := root.Remove(itemDest)
-			if errors.Is(rmErr, ports.ErrNotFound) {
-				return ports.ErrSecretNotFound
-			}
-			return rmErr
-		})
-	})
+	return v.deleteItemChecked(ctx, ref, gen, dekKeyID)
 }
 
 func (v *Vault) sealItem(
@@ -388,52 +370,51 @@ func (v *Vault) sealItem(
 	ref secret.Ref,
 	//xops:borrowed
 	box *secret.SecretBox,
-) ([]byte, cipher.AEAD, error) {
-	aead, err := v.currentAEAD(ctx)
+) ([]byte, cipher.AEAD, uint64, string, error) {
+	aead, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, "", err
 	}
 	nonce := make([]byte, vaultNonceBytes)
 	if err := v.fillRandom(nonce); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, "", err
 	}
-	aad := []byte(itemAADPrefix + ref.String())
+	aad := itemAAD(gen, ref)
 	var ct []byte
 	err = box.Use(func(plain []byte) error {
 		ct = aead.Seal(nil, nonce, plain, aad)
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, "", err
 	}
 	encoded, err := encodeVaultItem(ref, nonce, ct)
-	return encoded, aead, err
+	return encoded, aead, gen, dekKeyID, err
 }
 
-func (v *Vault) currentAEAD(ctx context.Context) (cipher.AEAD, error) {
+func (v *Vault) currentAEADWithGen(ctx context.Context) (cipher.AEAD, uint64, string, error) {
 	v.mu.Lock()
 	if v.aead != nil && v.isIdleExpiredLocked() {
-		v.aead = nil
-		v.lastActive = time.Time{}
+		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
 	}
 	if v.aead != nil {
 		v.touchActivityLocked()
-		aead := v.aead
+		aead, gen, dekID := v.aead, v.generation, v.dekKeyID
 		v.mu.Unlock()
-		return aead, nil
+		return aead, gen, dekID, nil
 	}
 	shouldAutoUnlock := v.unlockMode == UnlockModeKeyFile && !v.explicitlyLocked
 	v.mu.Unlock()
 
 	if !shouldAutoUnlock {
-		return nil, ports.ErrVaultLocked
+		return nil, 0, "", ports.ErrVaultLocked
 	}
-	aead, err := v.unlockKeyFile(ctx, false)
+	aead, gen, dekID, err := v.unlockKeyFile(ctx, false)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
-			return nil, domi18n.WrapSentinel(ports.ErrVaultLocked, err)
+			return nil, 0, "", domi18n.WrapSentinel(ports.ErrVaultLocked, err)
 		}
-		return nil, err
+		return nil, 0, "", err
 	}
-	return aead, nil
+	return aead, gen, dekID, nil
 }

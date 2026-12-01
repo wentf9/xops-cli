@@ -221,3 +221,10 @@ sshnet.sftp.temp_suffix_failed: "failed to generate remote temporary filename su
 sshnet.sftp.dir_not_empty: "remote directory {path} is not empty or cannot be removed"
 sshnet.sftp.dir_entries_limit: "remote directory entry count {count} exceeds limit {limit}"
 sshnet.sftp.remote_size_limit: "remote file or stream size {size} exceeds limit {limit}"
+
+# ---- ADR-020 Phase P1 SSHNet Privileged Stream & SFTP ----
+sshnet.priv.sftp_requires_sudo_or_nopass: "privileged SFTP without PTY requires sudo or non-interactive doas"
+sshnet.priv.stream_pty_required: "privileged interactive shell stream requires PTY"
+sshnet.priv.stream_pty_forbidden: "privileged SFTP stream must not allocate PTY"
+sshnet.priv.stream_ready_not_found: "privileged stream exited before ready frame arrived"
+sshnet.sftp.privileged_stream_failed: "failed to establish privileged SFTP stream"

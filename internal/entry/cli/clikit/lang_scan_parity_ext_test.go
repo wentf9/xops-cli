@@ -90,12 +90,155 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleInvalid,
 		},
-		// 7. hosts resolve --resolve-dns 为布尔标志
+		// 7. hosts resolve --resolve-dns 与 hosts probe --privilege 均为布尔标志；hosts add-node --privilege 仍为带值标志
 		{
 			name:       "hosts_resolve_dns_boolean_flag",
 			args:       []string{"hosts", "resolve", "--resolve-dns", "--json", "web"},
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:       "hosts_probe_privilege_boolean_preserves_lang",
+			args:       []string{"hosts", "probe", "--privilege", "--lang", "zh", "web1"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "hosts_probe_privilege_boolean_preserves_json",
+			args:       []string{"hosts", "probe", "--privilege", "--json", "web1"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:       "hosts_add_node_privilege_remains_value_taking",
+			args:       []string{"hosts", "add-node", "--privilege", "--json", "--lang=zh", "web1"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		// 8. P3-T2: exec --shell 消费参数值，且在首个位置参数后立即停止绝不拦截远端命令中的 --json/--lang/--shell
+		{
+			name:     "exec_shell_consumes_json_token",
+			args:     []string{"exec", "--shell", "--json", "web"},
+			wantJSON: false,
+		},
+		{
+			name:       "exec_shell_with_json_and_lang",
+			args:       []string{"exec", "--shell", "/tmp/run.sh", "--json", "--lang=zh", "web"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "exec_remote_cmd_shell_json_not_intercepted",
+			args:     []string{"exec", "web", "echo", "--shell", "--json", "--lang=zh"},
+			wantJSON: false,
+		},
+		// 9. P3-T2: ssh 统一提权带值标志消费值，且在首个位置参数后立即停止
+		{
+			name:     "ssh_privilege_user_consumes_json_token",
+			args:     []string{"ssh", "--privilege-user", "--json", "web"},
+			wantJSON: false,
+		},
+		{
+			name:       "ssh_privilege_timeout_and_ref_with_lang",
+			args:       []string{"ssh", "--sudo", "--privilege-password-ref", "offline/pw", "--privilege-timeout", "30s", "--lang=zh", "web", "--json"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		// 10. P3-T2: scp 批量选择器、提权、中继与 --sftp-server/-I 消费参数值
+		{
+			name:     "scp_sftp_server_consumes_json_token",
+			args:     []string{"scp", "--sudo", "--sftp-server", "--json", "a", "web:/b"},
+			wantJSON: false,
+		},
+		{
+			name:       "scp_batch_and_relay_flags_with_json",
+			args:       []string{"scp", "--nodes", "n1,n2", "--exclude-tags", "canary", "--src-privilege", "sudo", "--dst-privilege", "doas", "--json", "h1:/a", "h2:/b"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:       "scp_ifile_short_and_long_preserve_json",
+			args:       []string{"scp", "-I", "hosts.txt", "--json", "a", "b"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		// 11. P3-T2: sftp 提权与 --sftp-server 消费参数值
+		{
+			name:     "sftp_sftp_server_consumes_json_token",
+			args:     []string{"sftp", "--sudo", "--sftp-server", "--json", "ls", "web", "/root"},
+			wantJSON: false,
+		},
+		{
+			name:       "sftp_privilege_flags_with_json_and_lang",
+			args:       []string{"sftp", "--privilege", "sudo", "--privilege-password-ref", "offline/pw", "--sftp-server", "/usr/libexec/sftp-server", "--json", "--lang=en", "ls", "web", "/root"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleEn,
+		},
+		// 12. P3-T3: ssh/scp/sftp --remember --alias 消费参数值，ssh 在首个位置参数后停止不拦截远端参数
+		{
+			name:     "ssh_remember_alias_consumes_json_token",
+			args:     []string{"ssh", "--remember", "--alias", "--json", "web", "--alias", "x", "--json"},
+			wantJSON: false,
+		},
+		{
+			name:       "ssh_remember_alias_with_lang_and_remote_json_ignored",
+			args:       []string{"ssh", "--remember", "--alias", "prod-web", "--lang=zh", "web", "echo", "--json"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "scp_remember_alias_consumes_json_token",
+			args:     []string{"scp", "--remember", "--alias", "--json", "a.txt", "web:/tmp/a.txt"},
+			wantJSON: false,
+		},
+		{
+			name:     "sftp_remember_alias_consumes_json_token",
+			args:     []string{"sftp", "--remember", "--alias", "--json", "ls", "web", "/tmp"},
+			wantJSON: false,
+		},
+		// 13. P3-T3: hosts probe / creds 维护与 MFA / doctor --fix 带值选项一致消费
+		{
+			name:     "hosts_probe_concurrency_and_exclude_consume_json",
+			args:     []string{"hosts", "probe", "--concurrency", "--json", "--exclude-nodes", "--json", "--nodes", "web1"},
+			wantJSON: false,
+		},
+		{
+			name:       "hosts_probe_with_json_and_lang",
+			args:       []string{"hosts", "probe", "--nodes", "web1,web2", "--concurrency", "4", "--timeout", "10s", "--save", "--json", "--lang=zh"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "creds_rewrap_mode_keyfile_kdf_consume_json",
+			args:     []string{"creds", "rewrap", "--mode", "--json", "--key-file", "--json", "--kdf-time", "--json"},
+			wantJSON: false,
+		},
+		{
+			name:     "creds_clone_restore_consume_json",
+			args:     []string{"creds", "clone", "--dest", "--json"},
+			wantJSON: false,
+		},
+		{
+			name:     "creds_enroll_totp_and_challenge_consume_json",
+			args:     []string{"creds", "enroll-challenge", "--rule-kind", "--json", "--pattern", "--json", "--command", "--json", "--secret-ref", "--json", "id1"},
+			wantJSON: false,
+		},
+		{
+			name:       "creds_enroll_totp_with_json_and_lang",
+			args:       []string{"creds", "enroll-totp", "--issuer", "XOps", "--algorithm", "SHA256", "--digits", "6", "--period", "30", "--json", "--lang=zh", "ops-id"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "doctor_fix_store_and_class_consume_json",
+			args:     []string{"doctor", "--fix", "--store", "--json", "--class", "--json"},
+			wantJSON: false,
+		},
+		{
+			name:       "doctor_fix_with_json_and_lang",
+			args:       []string{"doctor", "--fix", "--dry-run", "--store", "offline", "--class", "permissions,vault_prune", "--json", "--lang=zh"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
 		},
 	}
 

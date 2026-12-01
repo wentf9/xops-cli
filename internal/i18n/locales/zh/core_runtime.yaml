@@ -221,3 +221,10 @@ sshnet.sftp.temp_suffix_failed: "生成远端临时文件名后缀失败"
 sshnet.sftp.dir_not_empty: "远端目录 {path} 非空或无法删除"
 sshnet.sftp.dir_entries_limit: "远端目录条目数 {count} 超过上限 {limit}"
 sshnet.sftp.remote_size_limit: "远端文件或数据流大小 {size} 超过上限 {limit}"
+
+# ---- ADR-020 Phase P1 SSHNet 提权流与提权 SFTP ----
+sshnet.priv.sftp_requires_sudo_or_nopass: "无 PTY 的提权 SFTP 仅支持 sudo 或免密非交互 doas"
+sshnet.priv.stream_pty_required: "交互式提权 Shell 流必须分配 PTY"
+sshnet.priv.stream_pty_forbidden: "提权 SFTP 流禁止分配 PTY"
+sshnet.priv.stream_ready_not_found: "提权流在就绪定界帧到达前已退出"
+sshnet.sftp.privileged_stream_failed: "建立提权 SFTP 流失败"

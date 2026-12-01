@@ -25,24 +25,27 @@ const (
 	// KeyFileBytes 为 key_file 解锁模式要求的原始密钥文件精确字节长度（32 字节 / 256 位）。
 	KeyFileBytes = 32
 
-	vaultFormatVersion             = 2
-	vaultMetaFileName              = "vault.meta.json"
-	vaultItemsDirName              = "items"
-	vaultDirPerm       fs.FileMode = 0o700
-	vaultFilePerm      fs.FileMode = 0o600
-	vaultMetaMaxBytes  int64       = 64 * 1024
-	vaultItemMaxBytes  int64       = 1 << 20
-	keyFileMaxBytes    int64       = 4096
-	vaultSaltBytes                 = 16
-	hkdfSaltBytes                  = 32
-	vaultDEKBytes                  = 32
-	vaultNonceBytes                = 24
-	kdfArgon2id                    = "argon2id"
-	kdfHKDFSHA256                  = "hkdf-sha256"
-	hkdfInfoKeyFileKEK             = "xops.vault.offline.v2.key_file.kek"
-	dekAAD                         = "xops-vault-v2:dek"
-	itemAADPrefix                  = "xops-vault-v2:item:"
-	defaultStoreName               = "offline"
+	vaultFormatVersion               = 2
+	vaultMetaFileName                = "vault.meta.json"
+	vaultItemsDirName                = "items"
+	vaultDirPerm         fs.FileMode = 0o700
+	vaultFilePerm        fs.FileMode = 0o600
+	vaultMetaMaxBytes    int64       = 64 * 1024
+	vaultItemMaxBytes    int64       = 1 << 20
+	keyFileMaxBytes      int64       = 4096
+	vaultSaltBytes                   = 16
+	hkdfSaltBytes                    = 32
+	vaultDEKBytes                    = 32
+	vaultNonceBytes                  = 24
+	kdfArgon2id                      = "argon2id"
+	kdfHKDFSHA256                    = "hkdf-sha256"
+	hkdfInfoKeyFileKEK               = "xops.vault.offline.v2.key_file.kek"
+	dekAAD                           = "xops-vault-v2:dek"
+	itemAADPrefix                    = "xops-vault-v2:item:"
+	defaultStoreName                 = "offline"
+	reencryptStagePrefix             = ".reencrypt-"
+	genItemsDirPrefix                = "items-gen-"
+	dekKeyIDDomainSep                = "xops.vault.offline.v2.dek_key_id:"
 )
 
 // UnlockMode 表示离线凭据库的解锁方式枚举（ADR-018）；零值 UnlockModeUnset 恒无效，

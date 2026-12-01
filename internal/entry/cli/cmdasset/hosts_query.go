@@ -26,6 +26,8 @@ func RunHosts(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return runHostsGet(ctx, rt, rest)
 	case "resolve":
 		return runHostsResolve(ctx, rt, rest)
+	case "probe":
+		return runHostsProbe(ctx, rt, rest)
 	case "validate-dag":
 		return runHostsValidateDAG(ctx, rt, rest)
 	case "check-secret-refs":

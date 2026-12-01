@@ -20,6 +20,9 @@ import (
 
 const engineRollbackTimeout = 5 * time.Second
 
+// 编译期契约断言：*store.YAMLInventoryStore 原生实现 engine.VaultUnlockConfigSyncer（ADR-020）。
+var _ engine.VaultUnlockConfigSyncer = (*store.YAMLInventoryStore)(nil)
+
 type wiredRuntime struct {
 	engine               *engine.Engine
 	engineCfg            engine.Config
@@ -70,6 +73,8 @@ type hostAdapters struct {
 	vault                    wiredVault
 	homeDir                  pathalg.LocalDir
 	stateDir                 pathalg.LocalDir
+	doctorConfigFile         algebraic.Option[pathalg.LocalRootedDest]
+	doctorRunDir             algebraic.Option[pathalg.LocalDir]
 	policyCfg                resolvedPolicyConfig
 	mcpDoc                   *store.MCPConfigDTO
 	legacyConfigDetectedPath string
@@ -189,7 +194,8 @@ func wireRuntimeWithLocalizer(
 }
 
 // buildEngineConfig 将装配完成的宿主出站适配器投影为不可变 engine.Config；
-// 仅在 CLI 模式下注入 OperatorReadFS、Terminal、Interaction 与 SSHFPLookup，MCP 模式维持物理隔离。
+// 仅在 CLI 模式下注入 OperatorReadFS、Terminal、Interaction 与 SSHFPLookup，MCP 模式维持严格物理隔离
+// （Process 供托管节点 ProxyCommand 与 RuleCommand MFA 在 dial.Dialer 中消费，MCPSession 侧已在 core/engine/internal/assembly 中强制置 nil）。
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
 		Profile:                   a.policyCfg.Profile,
@@ -207,6 +213,12 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		VaultControl:              a.vault.control,
 		VaultControlRouter:        a.vault.controlRouter,
 		RequireExplicitVaultStore: a.vault.requireExplicitStore,
+		VaultUnlockConfigSyncer:   a.invStore,
+		DefaultVaultStore:         a.vault.defaultStore,
+		DoctorConfigDir:           algebraic.Some(a.stateDir),
+		DoctorConfigFile:          a.doctorConfigFile,
+		DoctorVaultDirs:           a.vault.vaultDirs,
+		DoctorRunDir:              a.doctorRunDir,
 		Agent:                     a.sshAgent,
 		InventoryStore:            a.invStore,
 		JournalStore:              a.journalStore,
