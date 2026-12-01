@@ -172,24 +172,28 @@ func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
 // BatchExecRequest 描述并发批量 exec 用例的强类型输入（P3-T4）。
 // Targets 与 Selector 可组合使用：两者并存时先按 Selector 筛选 Targets；仅提供 Selector 时经 Inventory 解析。
 type BatchExecRequest struct {
-	Targets             []TargetNode
-	Selector            algebraic.Option[playbook.TargetSelector]
-	CLIOptions          option.OptionLayer
-	AllowDNSResolve     bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	AllowFullAdHocTier4 bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	ExcludeNodes        []inventory.NodeID
-	ExcludeTags         []inventory.Tag
-	Command             execution.CommandPlan
-	ExecutionOverride   algebraic.Option[execution.LaunchProfile]
-	Concurrency         int
-	MaxOutputBytes      uint64
-	OutputDir           algebraic.Option[pathalg.LocalDir]
-	FailFast            bool
-	Risk                algebraic.Option[security.RiskLevel]
-	Approval            algebraic.Option[gate.ApprovalSubmission]
-	OperationStream     *events.OperationStream
-	NodeStreams         map[inventory.NodeID]*events.OperationStream
-	NodeStreamFactory   NodeStreamFactory
+	Targets                 []TargetNode
+	Selector                algebraic.Option[playbook.TargetSelector]
+	CLIOptions              option.OptionLayer
+	AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	ExcludeNodes            []inventory.NodeID
+	ExcludeTags             []inventory.Tag
+	Command                 execution.CommandPlan
+	ExecutionOverride       algebraic.Option[execution.LaunchProfile]
+	Privilege               algebraic.Option[inventory.PrivilegePolicy] // 可选：CLI 级提权覆写（高优先级于节点级 Privilege）
+	PrivilegeTargetUser     algebraic.Option[option.Username]           // 可选：提权目标用户（默认 root）
+	PrivilegePasswordRef    algebraic.Option[secret.Ref]                // 可选：共享提权口令引用（各工作协程独立借用，支持完整并发）
+	PromptPrivilegePassword bool                                        // 可选：交互式提权口令（无 PasswordRef 时在 PromptSecret 闭包内 0 n.Go 顺序循环）
+	Concurrency             int
+	MaxOutputBytes          uint64
+	OutputDir               algebraic.Option[pathalg.LocalDir]
+	FailFast                bool
+	Risk                    algebraic.Option[security.RiskLevel]
+	Approval                algebraic.Option[gate.ApprovalSubmission]
+	OperationStream         *events.OperationStream
+	NodeStreams             map[inventory.NodeID]*events.OperationStream
+	NodeStreamFactory       NodeStreamFactory
 }
 
 // BatchNodeResult 表示批量 exec 单个节点的不可变执行结果快照；零值恒无效。

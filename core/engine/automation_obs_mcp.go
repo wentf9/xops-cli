@@ -26,7 +26,10 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 			Targets: nodes, Selector: req.Selector, CLIOptions: req.CLIOptions,
 			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
 			ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
-			Command: req.Command, ExecutionOverride: req.ExecutionOverride, Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
+			Command: req.Command, ExecutionOverride: req.ExecutionOverride,
+			Privilege: req.Privilege, PrivilegeTargetUser: req.PrivilegeTargetUser,
+			PrivilegePasswordRef: req.PrivilegePasswordRef, PromptPrivilegePassword: req.PromptPrivilegePassword,
+			Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})
 	})
@@ -76,6 +79,17 @@ func (e *Engine) InspectGUISession(ctx context.Context, handle plan.ManagedHandl
 }
 func (e *Engine) CloseGUISession(ctx context.Context, handle plan.ManagedHandle[plan.KindTunnel]) error {
 	return runOpErr(e, ctx, func(c context.Context) error { return e.observability.CloseGUISession(c, handle) })
+}
+
+// ListDockerContainers 经 CapInspect（默认 RiskSafe）只读列举远端 Docker 容器列表（严格过滤容器名防注入，零 /var/log 扫描）。
+func (e *Engine) ListDockerContainers(ctx context.Context, req ListDockerContainersRequest) (ListDockerContainersResult, error) {
+	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (ListDockerContainersResult, error) {
+		return e.observability.ListDockerContainers(c, ucobs.ListDockerContainersRequest{
+			Plan: r.Plan(), NodeID: r.NodeID(), IncludeStopped: req.IncludeStopped,
+			MaxContainers: req.MaxContainers, Profile: req.Profile, Timeout: req.Timeout,
+			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		})
+	})
 }
 func registerChild[T comparable](e *Engine, m map[T]struct{}, item T, rollback func()) error {
 	if err := e.lifecycle.WithLock(func(closing bool) error {

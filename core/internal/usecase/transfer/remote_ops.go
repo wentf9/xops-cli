@@ -130,7 +130,7 @@ func executeAnchoredPatch(ctx context.Context, rfs ports.RemoteFSPort, req Patch
 	if err == nil {
 		afterStat, err = rfs.WriteFileAtomic(ctx, req.Path, writeSpec, bytes.NewReader(patchedBytes))
 	}
-	return xfrcore.PickIf(err == nil, PatchFileResult{BeforeStat: beforeStat, AfterStat: afterStat, BeforeDigest: beforeDigest, AfterDigest: security.DigestBytes(patchedBytes), Replacements: replacements, BytesWritten: int64(len(patchedBytes))}, PatchFileResult{}), err
+	return xfrcore.PickIf(err == nil, PatchFileResult{BeforeStat: beforeStat, AfterStat: afterStat, BeforeDigest: beforeDigest, AfterDigest: security.DigestBytes(patchedBytes), Replacements: replacements, BytesWritten: int64(len(patchedBytes)), PatchedContent: patchedBytes}, PatchFileResult{}), err
 }
 func (s *Service) RenameFile(ctx context.Context, req RenameFileRequest) error {
 	defer closeStream(req.OperationStream)
@@ -150,7 +150,7 @@ func (s *Service) RenameFile(ctx context.Context, req RenameFileRequest) error {
 func (s *Service) canonicalizeRemoteTargets(ctx context.Context, capKind security.CapabilityKind, spec authOpSpec, nodeID string, rpaths, recPaths []pathalg.RemotePath, extra []string) (gate.CanonicalizeResult, error) {
 	resolved, resolvedRec, sent := extra, []string(nil), canonSentinels()
 	if len(rpaths) > 0 || len(recPaths) > 0 {
-		if err := s.withLeasedRemoteFS(ctx, spec.base.Plan, func(leaseCtx context.Context, rfs ports.RemoteFSPort) (rErr error) {
+		if err := s.withLeasedRemoteFS(ctx, spec.base.Plan, spec.base.Privilege, nodeID, func(leaseCtx context.Context, rfs ports.RemoteFSPort) (rErr error) {
 			if resolved, rErr = remotecanon.ResolveCanonicalList(leaseCtx, rfs, rpaths, spec.expandBase, extra, sent); rErr == nil && len(recPaths) > 0 {
 				resolvedRec, rErr = remotecanon.ResolveCanonicalList(leaseCtx, rfs, recPaths, xfrcore.PickIf(len(rpaths) == 0, spec.expandBase, ""), nil, sent)
 			}

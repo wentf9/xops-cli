@@ -73,6 +73,16 @@ func lookupMCPEngine(id string) string {
 		return "unknown action {action} for MCP tool {tool}"
 	case "mcp.tools.batch_exec_stdin_unsupported":
 		return "batch_exec does not support stdin input"
+	case "mcp.tools.tunnel_request_id_closed":
+		return "request_id {request_id} refers to a closed or expired tunnel; provide a new request_id"
+	case "mcp.tools.tunnel_request_id_drift":
+		return "request_id {request_id} was already used with a different tunnel specification"
+	case "mcp.tools.tunnel_ttl_clock_missing":
+		return "tunnel ttl_seconds requires Clock configured on MCP Registry"
+	case "mcp.tools.file_line_range_invalid":
+		return "end_line ({end_line}) must be greater than or equal to start_line ({start_line})"
+	case "mcp.tools.exec_spill_write_failed":
+		return "failed to write local exec artifact {artifact_id}"
 	case "mcp.http.listen_failed":
 		return "failed to listen on MCP HTTP address {addr}"
 	case "mcp.http.read_body_failed":
@@ -221,6 +231,11 @@ func keysMCPEngine() []string {
 		"mcp.tools.unknown_tool",
 		"mcp.tools.unknown_tool_action",
 		"mcp.tools.batch_exec_stdin_unsupported",
+		"mcp.tools.tunnel_request_id_closed",
+		"mcp.tools.tunnel_request_id_drift",
+		"mcp.tools.tunnel_ttl_clock_missing",
+		"mcp.tools.file_line_range_invalid",
+		"mcp.tools.exec_spill_write_failed",
 		"mcp.http.listen_failed",
 		"mcp.http.read_body_failed",
 		"mcp.http.transfer_path_invalid",

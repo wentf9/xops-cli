@@ -10,12 +10,14 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -39,6 +41,14 @@ type sessionRunSpec struct {
 	policy                      option.EffectivePolicy
 	executePostAuthLocalCommand bool
 	onStarted                   func() error
+	privilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
+	privilegeTargetUser         algebraic.Option[option.Username]
+	privilegePasswordRef        algebraic.Option[secret.Ref]
+	promptPassword              bool
+	privilegeTimeout            algebraic.Option[algebraic.Duration]
+	spillPlan                   sesspriv.ResolvedSpillPlan
+	spillCap                    *sesspriv.SpillCaptureBuffer
+	spillResult                 *RemoteSpillResult
 	risk                        algebraic.Option[security.RiskLevel]
 	approval                    algebraic.Option[gate.ApprovalSubmission]
 	operationStream             *events.OperationStream
@@ -57,18 +67,18 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
 	}
-	gateReq, timeoutOpt, err := buildSessionGateReq(spec, targetHop, nodeID, faRes)
+	gateReq, timeoutOpt, err := s.buildSessionGateReq(spec, targetHop, nodeID, faRes)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
 	}
 	out, entered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), nodeID, spec.action, gateReq, spec.operationStream, true,
-		func(authCtx context.Context, _ security.OperationBinding, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
+		func(authCtx context.Context, binding security.OperationBinding, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
 			runCtx, cancel := sessplan.ApplyOptionalTimeout(authCtx, timeoutOpt)
 			defer cancel()
 			if postLC.active {
-				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, postLC)
+				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, binding, emitter, postLC)
 			}
-			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, emitter, nil)
+			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, binding, emitter, nil)
 		})
 	if !entered {
 		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr), gateErr
@@ -89,7 +99,7 @@ func (s *Service) resolveSessionForwardAgent(ctx context.Context, spec sessionRu
 	return res, err
 }
 
-func buildSessionGateReq(spec sessionRunSpec, targetHop plan.HopSpec, nodeID string, faRes sessplan.ForwardAgentResolution) (gate.GateRequest[security.CapExecute], algebraic.Option[algebraic.Duration], error) {
+func (s *Service) buildSessionGateReq(spec sessionRunSpec, targetHop plan.HopSpec, nodeID string, faRes sessplan.ForwardAgentResolution) (gate.GateRequest[security.CapExecute], algebraic.Option[algebraic.Duration], error) {
 	var cmdDigOpt algebraic.Option[security.Digest]
 	var timeoutOpt algebraic.Option[algebraic.Duration]
 	var cmdTexts []string
@@ -113,11 +123,31 @@ func buildSessionGateReq(spec sessionRunSpec, targetHop plan.HopSpec, nodeID str
 	if faRes.Enabled {
 		params["forward_agent"] = "enabled"
 	}
+	var spillPaths []string
+	if spec.spillPlan.Enabled {
+		params["spill_mode"] = "remote_cache"
+		spillPaths = []string{sesspriv.RemoteSpillLexicalPlaceholder}
+	}
 	req, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
 		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary, Risk: effRisk,
-		CmdDigest: cmdDigOpt, CommandTexts: cmdTexts, Params: params, Approval: spec.approval, Stream: spec.operationStream,
+		CmdDigest: cmdDigOpt, CommandTexts: cmdTexts, Params: params, Paths: spillPaths, RecursivePaths: spillPaths, Approval: spec.approval, Stream: spec.operationStream,
 	})
-	return req, timeoutOpt, err
+	if err != nil || !spec.spillPlan.Enabled {
+		return req, timeoutOpt, err
+	}
+	canFn := sesspriv.MakeRemoteSpillCanonicalizer(s.cfg.Pool, spec.plan, req.Binding(), nil)
+	spillReq, sErr := gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
+		Binding:         req.Binding(),
+		Risk:            req.Risk(),
+		ScopeSummary:    req.ScopeSummary(),
+		Paths:           spillPaths,
+		RecursivePaths:  spillPaths,
+		CommandTexts:    cmdTexts,
+		Canonicalize:    canFn,
+		Approval:        spec.approval,
+		OperationStream: spec.operationStream,
+	})
+	return spillReq, timeoutOpt, sErr
 }
 
 func (s *Service) runLeasedSession(
@@ -126,6 +156,7 @@ func (s *Service) runLeasedSession(
 	targetHop plan.HopSpec,
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	authBinding security.OperationBinding,
 	emitter *sessplan.OperationEmitter,
 	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
@@ -134,7 +165,7 @@ func (s *Service) runLeasedSession(
 		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), prepErr
 	}
 	if muxConn != nil {
-		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
+		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, authBinding, emitter, onConnected)
 	}
 	var outcome execution.ExecutionOutcome
 	var enteredLease bool
@@ -142,6 +173,10 @@ func (s *Service) runLeasedSession(
 		enteredLease = true
 		var err error
 		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
+		if spec.spillPlan.Enabled && spec.spillResult != nil {
+			strictVerify := s.cfg.Gate.Profile() != gate.PolicyProfileDirectOperator
+			*spec.spillResult = sesspriv.PerformPostExecRemoteSpill(leaseCtx, lease, authBinding, strictVerify, spec.spillPlan, spec.spillCap)
+		}
 		return err
 	})
 	if !enteredLease {

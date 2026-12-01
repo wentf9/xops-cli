@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"errors"
+	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -33,6 +34,8 @@ type terminalExecArgs struct {
 	Stdin           string                                           `json:"stdin,omitzero"`
 	Timeout         algebraic.Option[algebraic.Duration]             `json:"timeout,omitzero"`
 	MaxOutputBytes  uint64                                           `json:"max_output_bytes,omitzero"`
+	MaxInlineBytes  algebraic.Option[uint64]                         `json:"max_inline_bytes,omitzero"`
+	SpillMode       string                                           `json:"spill_mode,omitzero"`
 	PTY             bool                                             `json:"pty,omitzero"`
 	Term            string                                           `json:"term,omitzero"`
 	PrivilegeMethod algebraic.Option[string]                         `json:"privilege_method,omitzero"`
@@ -85,17 +88,7 @@ func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk a
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
-	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
-	execReq, err := r.buildExecSingleRequest(ctx, args, risk, approval, stdout, stderr)
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	out, execErr := r.session.Exec(ctx, execReq)
-	if err := r.checkExecOutcomeError(out, execErr); err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	return toolutil.EncodeExecResult(execReq.NodeID, out, stdout, stderr)
+	return r.runExecSingleWithFold(ctx, args, risk, approval)
 }
 
 // buildExecSingleRequest 解析目标并构造单目标 ucsess.ExecRequest，透传节点级 NodeExecution 维持 6 级执行继承链完整。
@@ -104,7 +97,7 @@ func (r *Registry) buildExecSingleRequest(
 	args terminalExecArgs,
 	risk algebraic.Option[security.RiskLevel],
 	approval algebraic.Option[gate.ApprovalSubmission],
-	stdout, stderr *toolutil.BoundedBuffer,
+	stdout, stderr io.Writer,
 ) (ucsess.ExecRequest, error) {
 	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
 	if err != nil {
@@ -150,17 +143,7 @@ func (r *Registry) execPrivileged(ctx context.Context, args terminalExecArgs, ri
 	if r.session == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SessionService"))
 	}
-	limit := toolutil.ClampOutputLimit(args.MaxOutputBytes)
-	stdout, stderr := toolutil.NewBoundedBuffer(limit), toolutil.NewBoundedBuffer(limit)
-	privExecReq, err := r.buildExecPrivilegedRequest(ctx, args, risk, approval, stdout, stderr)
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	out, execErr := r.session.ExecPrivileged(ctx, privExecReq)
-	if err := r.checkExecOutcomeError(out, execErr); err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	return toolutil.EncodeExecResult(privExecReq.NodeID, out, stdout, stderr)
+	return r.runExecPrivilegedWithFold(ctx, args, risk, approval)
 }
 
 // buildExecPrivilegedRequest 解析目标并与 Engine.ExecPrivileged 对齐构造提权执行请求：
@@ -171,7 +154,7 @@ func (r *Registry) buildExecPrivilegedRequest(
 	args terminalExecArgs,
 	risk algebraic.Option[security.RiskLevel],
 	approval algebraic.Option[gate.ApprovalSubmission],
-	stdout, stderr *toolutil.BoundedBuffer,
+	stdout, stderr io.Writer,
 ) (ucsess.PrivilegeExecRequest, error) {
 	resolved, err := r.resolveTarget(ctx, args.Target, option.UnsetOptionLayer())
 	if err != nil {

@@ -61,24 +61,31 @@ var (
 	ErrDigestMismatch          = xfrcore.ErrDigestMismatch
 )
 
-// ServiceConfig 定义 transfer.Service 的出站依赖与限流；MCP 路径物理上不注入 OperatorReadFS。
+// ServiceConfig 定义 transfer.Service 的出站依赖与限流；MCP 路径物理上不注入 OperatorReadFS 与 Interaction。
 type ServiceConfig struct {
-	Gate                                  gate.Authorizer      // 必填：能力门控授权器（ADR-008）
-	Pool                                  *pool.Pool           // 必填：双通道纯内存 Actor 连接池（ADR-009）
-	Clock                                 ports.Clock          // 必填：确定性时钟端口
-	Entropy                               ports.Entropy        // 必填：显式熵源端口
-	ScopedFS                              ports.ScopedRootFS   // 可选：沙箱本地文件系统端口
-	OperatorReadFS                        ports.OperatorReadFS // 可选：操作员只读本地源端口（MCP 物理留 nil）
-	Journals                              ports.JournalStore   // 可选：双代分片传输 WAL 端口
-	SystemBus                             *events.SystemBus    // 可选：非阻塞诊断总线
-	DefaultChunkSize, DefaultMaxReadBytes int64                // 可选：默认分片（1 MiB）/ 原子读上限（16 MiB）
-	DefaultConcurrency                    int                  // 可选：并行 SCP 默认并发度（0 默认 4）
+	Gate                                  gate.Authorizer              // 必填：能力门控授权器（ADR-008）
+	Pool                                  *pool.Pool                   // 必填：双通道纯内存 Actor 连接池（ADR-009）
+	Clock                                 ports.Clock                  // 必填：确定性时钟端口
+	Entropy                               ports.Entropy                // 必填：显式熵源端口
+	ScopedFS                              ports.ScopedRootFS           // 可选：沙箱本地文件系统端口
+	OperatorReadFS                        ports.OperatorReadFS         // 可选：操作员只读本地源端口（MCP 物理留 nil）
+	Journals                              ports.JournalStore           // 可选：双代分片传输 WAL 端口
+	PrivilegedRemoteFS                    ports.PrivilegedRemoteFSPort // 可选：提权 SFTP（sudo/doas -n）远端文件系统端口（ADR-020）
+	Vault                                 ports.SecretVault            // 可选：提权口令凭据库端口（0 明文消费）
+	Interaction                           ports.InteractionPort        // 可选：提权口令交互提示端口（MCP 物理留 nil）
+	SystemBus                             *events.SystemBus            // 可选：非阻塞诊断总线
+	DefaultChunkSize, DefaultMaxReadBytes int64                        // 可选：默认分片（1 MiB）/ 原子读上限（16 MiB）
+	DefaultConcurrency                    int                          // 可选：并行 SCP 默认并发度（0 默认 4）
 }
 
-// CallBase 聚合受权请求共享的连接计划、节点标识、风险等级、审批凭据与隔离事件流。
+// PrivilegeOptions 重导出 SFTP / SCP / 中继操作的可选提权规格（ADR-020）；零值表示不启用提权。
+type PrivilegeOptions = xfrcore.PrivilegeOptions
+
+// CallBase 聚合受权请求共享的连接计划、节点标识、可选提权规格、风险等级、审批凭据与隔离事件流。
 type CallBase struct {
 	Plan            plan.SealedConnectionPlan
 	NodeID          string
+	Privilege       PrivilegeOptions
 	Risk            algebraic.Option[security.RiskLevel]
 	Approval        algebraic.Option[gate.ApprovalSubmission]
 	OperationStream *events.OperationStream
@@ -147,12 +154,21 @@ func (s LocalUploadSource) BaseName() string {
 	return xfrcore.PickIf(!s.IsValid(), "", xfrcore.PickIf(s.kind == LocalUploadSourceOperator, s.operatorPath.Base(), s.scopedPath.Base()))
 }
 
-// TextEdit 表示单条不可变远端原子补丁替换规则；零值恒无效并失败关闭（类型别名指向 internal/xfrcore）。
-type TextEdit = xfrcore.TextEdit
+// TextEdit / TextEditOptions 重导出远端原子补丁替换规则与可选策略（含 FuzzyIndent 模糊缩进对齐）。
+type (
+	TextEdit        = xfrcore.TextEdit
+	TextEditOptions = xfrcore.TextEditOptions
+	StatTreeEntry   = xfrcore.StatTreeEntry
+)
 
-// NewTextEdit 校验旧文本非空后构造不可变 TextEdit。
+// NewTextEdit 校验旧文本非空后构造不可变 TextEdit（保持零破坏向后兼容）。
 func NewTextEdit(oldText, newText string, replaceAll bool) (TextEdit, error) {
 	return xfrcore.NewTextEdit(oldText, newText, replaceAll)
+}
+
+// NewTextEditWithOptions 校验旧文本非空并按指定选项（支持 FuzzyIndent）构造不可变 TextEdit。
+func NewTextEditWithOptions(oldText, newText string, opts TextEditOptions) (TextEdit, error) {
+	return xfrcore.NewTextEditWithOptions(oldText, newText, opts)
 }
 
 // TransferRecoveryResult 描述单任务双代 Journal 崩溃恢复裁决结果（类型别名指向 internal/xfrcore）。
@@ -272,6 +288,7 @@ type (
 		BeforeDigest, AfterDigest security.Digest
 		Replacements              int
 		BytesWritten              int64
+		PatchedContent            []byte `json:"-"` // 供调用方做纯内存只读校验（如 MCP .json 语法检查），零二次远端读取
 	}
 	RenameFileRequest struct {
 		CallBase

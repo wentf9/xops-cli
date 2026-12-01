@@ -78,6 +78,33 @@ func (e *Engine) Exec(ctx context.Context, req ExecRequest) (execution.Execution
 	}))
 }
 
+// ExecWithSpill 执行单条远端 SSH 命令并在同一 gate.WithAuthorized[CapExecute] -> pool.WithLease 作用域内
+// 支持可选 RemoteSpillSpec 同租约远端原子落盘（ADR-020 v1.2）。
+func (e *Engine) ExecWithSpill(ctx context.Context, req ExecRequest, spill RemoteSpillSpec) (ExecSpillResult, error) {
+	defer closeStreamIfNonNil(req.OperationStream)
+	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	if err != nil {
+		return ExecSpillResult{Outcome: out}, err
+	}
+	defer cleanup()
+	cmdPlan, err := engineutil.CompileExecCommandPlan(req.CommandPlan, req.Command, req.CommandArgs, req.CommandTimeout)
+	if err != nil {
+		return ExecSpillResult{Outcome: notStartedOutcome(execution.StartPhaseValidate, "invalid_command", err)}, err
+	}
+	nodeExec := req.NodeExecution
+	if nodeExec.IsNone() {
+		nodeExec = resolved.NodeExecution()
+	}
+	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	return mapRes(e.session.ExecWithSpill(runCtx, ucsess.ExecRequest{
+		Plan: resolved.Plan(), Command: cmdPlan, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
+		NodeID: resolved.NodeID(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode, Term: req.Term,
+		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+	}, spill))
+}
+
 // RunExplicitSSHSession 在显式 CLI ssh 边界结合 EffectivePolicy 执行单命令、子系统（-s）、持久化 remote_command 或交互式 Shell：
 // 强制校验 ExplicitCLI==true，拒绝 SessionType=none，并经 CapExecute 与 CommandTexts 黑名单门控。
 func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessionRequest) (execution.ExecutionOutcome, error) {
@@ -106,6 +133,10 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 		nodeExec = resolved.NodeExecution()
 	}
 	pol := req.Policy.OrElse(resolved.Policy())
+	passRef := req.PasswordRef
+	if req.PrivilegePolicy.IsSome() && passRef.IsNone() && !req.PromptPassword {
+		passRef = resolved.PrivilegePasswordRef()
+	}
 	return mapRes(e.session.RunExplicitSSHSession(runCtx, ucsess.ExplicitSSHSessionRequest{
 		ExplicitCLI: req.ExplicitCLI, Plan: resolved.Plan(), Policy: pol, ExplicitCommand: explicitCmd, Subsystem: req.Subsystem,
 		NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride, NodeID: resolved.NodeID(), Term: req.Term,
@@ -113,7 +144,9 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 		EscapeHelpText: req.EscapeHelpText, ExplicitForwardAgent: req.ExplicitForwardAgent,
 		ExecutePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
 		OnStarted:                   req.OnStarted,
-		Risk:                        req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		PrivilegePolicy:             req.PrivilegePolicy, PrivilegeTargetUser: req.PrivilegeTargetUser,
+		PasswordRef: passRef, PromptPassword: req.PromptPassword, PrivilegeTimeout: req.PrivilegeTimeout,
+		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
 }
 
@@ -127,10 +160,16 @@ func (e *Engine) InteractiveSSH(ctx context.Context, req InteractiveSSHRequest) 
 	}
 	defer cleanup()
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	passRef := req.PasswordRef
+	if req.PrivilegePolicy.IsSome() && passRef.IsNone() && !req.PromptPassword {
+		passRef = resolved.PrivilegePasswordRef()
+	}
 	return mapRes(e.session.Interactive(runCtx, ucsess.InteractiveRequest{
 		Plan: resolved.Plan(), NodeID: resolved.NodeID(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
 		RequestTTY: ttyMode, Term: req.Term, EscapeChar: req.EscapeChar, EscapeHelpText: req.EscapeHelpText,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		PrivilegePolicy: req.PrivilegePolicy, PrivilegeTargetUser: req.PrivilegeTargetUser,
+		PasswordRef: passRef, PromptPassword: req.PromptPassword, PrivilegeTimeout: req.PrivilegeTimeout,
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
 }
@@ -184,6 +223,14 @@ func (e *Engine) ExecuteLocalCommand(ctx context.Context, req LocalCommandReques
 			ResolveExecPath: req.ResolveExecPath, Timeout: req.Timeout, MaxOutputBytes: req.MaxOutputBytes,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 		})
+	})
+}
+
+// ExecLocalCommandInShell 在显式 CLI/sftpshell 边界下受门控执行本机零 Shell 命令（!/lexec，ADR-020）；
+// 仅面向显式 CLI 入口，MCP 路径物理不挂载且底层 MCPSession 强制 Process==nil。
+func (e *Engine) ExecLocalCommandInShell(ctx context.Context, req LocalShellCommandRequest) (ProcessResult, error) {
+	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (ProcessResult, error) {
+		return e.session.ExecLocalCommandInShell(c, req)
 	})
 }
 func (e *Engine) prepareSSHSession(ctx context.Context, reqTTY RequestTTYMode, pre ResolvedTarget, spec string, cliOpts option.OptionLayer, origin algebraic.Option[option.OriginKind], auth inventory.AuthMethod, allowDNS, allowFullAdHoc bool) (context.Context, func(), ucsess.RequestTTYMode, ResolvedTarget, execution.ExecutionOutcome, error) {

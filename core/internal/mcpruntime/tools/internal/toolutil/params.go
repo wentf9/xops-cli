@@ -170,15 +170,22 @@ func SnapshotMapValues[V any](m map[string]V) []V {
 
 // StoreHandleMap 在有界容量内登记受管句柄并返回对应句柄令牌字符串。
 func StoreHandleMap[K plan.HandleKind](m map[string]plan.ManagedHandle[K], maxCap int, h plan.ManagedHandle[K]) string {
-	tok := h.String()
-	if len(m) >= maxCap {
+	tok, _, _ := StoreHandleMapWithEvict(m, maxCap, h)
+	return tok
+}
+
+// StoreHandleMapWithEvict 在有界容量内登记受管句柄，并返回句柄令牌及若发生淘汰时被淘汰的旧键（供调用方清理关联 TTL/元数据）。
+func StoreHandleMapWithEvict[K plan.HandleKind](m map[string]plan.ManagedHandle[K], maxCap int, h plan.ManagedHandle[K]) (tok, evictedKey string, evicted bool) {
+	tok = h.String()
+	if _, exists := m[tok]; !exists && len(m) >= maxCap {
 		for k := range m {
 			delete(m, k)
+			evictedKey, evicted = k, true
 			break
 		}
 	}
 	m[tok] = h
-	return tok
+	return tok, evictedKey, evicted
 }
 
 // ResolveHandleArg 按显式句柄优先、其次按句柄令牌查表的顺序解析受管世代句柄。

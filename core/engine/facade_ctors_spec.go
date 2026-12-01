@@ -87,8 +87,44 @@ func ParseRemoteFileType(s string) (RemoteFileType, error) {
 func ParseDoctorSeverity(s string) (DoctorSeverity, error) {
 	return mapRes(uccred.ParseDoctorSeverity(s))
 }
+func ParseDoctorFixClass(s string) (DoctorFixClass, error) {
+	return mapRes(uccred.ParseDoctorFixClass(s))
+}
+func ParseDoctorFixStatus(s string) (DoctorFixStatus, error) {
+	return mapRes(uccred.ParseDoctorFixStatus(s))
+}
+func NewLocalizedDoctorFixAction(class DoctorFixClass, status DoctorFixStatus, subject string, msg domi18n.Message, cause error) DoctorFixAction {
+	return uccred.NewLocalizedDoctorFixAction(class, status, subject, msg, cause)
+}
+func ParsePrivilegeStreamMode(s string) (PrivilegeStreamMode, error) {
+	return mapRes(ports.ParsePrivilegeStreamMode(s))
+}
+func NewPrivilegeStreamRequest(s PrivilegeStreamRequestSpec) (PrivilegeStreamRequest, error) {
+	return mapRes(ports.NewPrivilegeStreamRequest(s))
+}
+func NewVaultKDFParams(s VaultKDFParamsSpec) (VaultKDFParams, error) {
+	return mapRes(ports.NewVaultKDFParams(s))
+}
+func NewVaultRewrapRequest(s VaultRewrapRequestSpec) (VaultRewrapRequest, error) {
+	return mapRes(ports.NewVaultRewrapRequest(s))
+}
+func NewVaultReencryptRequest(s VaultReencryptRequestSpec) (VaultReencryptRequest, error) {
+	return mapRes(ports.NewVaultReencryptRequest(s))
+}
+func NewVaultCloneRequest(s VaultCloneRequestSpec) (VaultCloneRequest, error) {
+	return mapRes(ports.NewVaultCloneRequest(s))
+}
+func NewVaultRestoreRequest(s VaultRestoreRequestSpec) (VaultRestoreRequest, error) {
+	return mapRes(ports.NewVaultRestoreRequest(s))
+}
+func NewVaultPruneRequest(s VaultPruneRequestSpec) (VaultPruneRequest, error) {
+	return mapRes(ports.NewVaultPruneRequest(s))
+}
 func NewTextEdit(o, n string, all bool) (TextEdit, error) {
 	return mapRes(uctrans.NewTextEdit(o, n, all))
+}
+func NewTextEditWithOptions(o, n string, opts TextEditOptions) (TextEdit, error) {
+	return mapRes(uctrans.NewTextEditWithOptions(o, n, opts))
 }
 func NewOperatorUploadSource(s pathalg.LocalSourcePath, p pathalg.SymlinkPolicy) (LocalUploadSource, error) {
 	return mapRes(uctrans.NewOperatorUploadSource(s, p))

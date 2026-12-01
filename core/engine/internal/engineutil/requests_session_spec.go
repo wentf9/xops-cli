@@ -200,6 +200,11 @@ type (
 		ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 		IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 		ExplicitForwardAgent bool
+		PrivilegePolicy      algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegeTargetUser  algebraic.Option[option.Username]
+		PasswordRef          algebraic.Option[secret.Ref]
+		PromptPassword       bool
+		PrivilegeTimeout     algebraic.Option[algebraic.Duration]
 		Risk                 algebraic.Option[security.RiskLevel]
 		Approval             algebraic.Option[gate.ApprovalSubmission]
 		OperationStream      *events.OperationStream
@@ -229,6 +234,11 @@ type (
 		ExplicitForwardAgent        bool
 		ExecutePostAuthLocalCommand bool         // 可选：在 SSH 认证与建连成功后、打开会话通道/OnStarted 前受控执行 LocalCommand
 		OnStarted                   func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于跨进程后台脱离等时序编排）
+		PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegeTargetUser         algebraic.Option[option.Username]
+		PasswordRef                 algebraic.Option[secret.Ref]
+		PromptPassword              bool
+		PrivilegeTimeout            algebraic.Option[algebraic.Duration]
 		Risk                        algebraic.Option[security.RiskLevel]
 		Approval                    algebraic.Option[gate.ApprovalSubmission]
 		OperationStream             *events.OperationStream

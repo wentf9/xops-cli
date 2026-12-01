@@ -29,6 +29,7 @@ type (
 	// SCPUploadRequest 描述并行分片 SCP 上传请求（显式双模态本地源）。
 	SCPUploadRequest struct {
 		RemoteCall
+		Privilege                                                                uctrans.PrivilegeOptions
 		Source                                                                   uctrans.LocalUploadSource
 		RemoteDest                                                               pathalg.RemotePath
 		Recursive, ExpandIntoDir, NoClobber, Resume, PreserveMode, PreserveTimes bool
@@ -43,6 +44,7 @@ type (
 	// SCPDownloadRequest 描述并行分片 SCP 下载请求（ScopedRootFS 隔离本地目标）。
 	SCPDownloadRequest struct {
 		RemoteCall
+		Privilege                                   uctrans.PrivilegeOptions
 		RemoteSource                                pathalg.RemotePath
 		LocalRoot                                   pathalg.LocalDir
 		LocalDest                                   pathalg.LocalRootedDest
@@ -53,15 +55,82 @@ type (
 		MaxTotalBytes                               uint64
 		ExpectedDigest                              algebraic.Option[security.Digest]
 	}
+	// BatchSCPTarget 描述多目标批量 SCP 上传的单目标解析结果与可选提权覆写（ADR-020）。
+	BatchSCPTarget struct {
+		Target    ucinv.ResolvedTarget
+		Privilege uctrans.PrivilegeOptions
+	}
+	// BatchSCPUploadRequest 描述多目标批量 SCP 上传请求（ADR-020）。
+	BatchSCPUploadRequest struct {
+		CallOptions
+		Targets                                                                  []BatchSCPTarget
+		Source                                                                   uctrans.LocalUploadSource
+		RemoteDest                                                               pathalg.RemotePath
+		Recursive, ExpandIntoDir, NoClobber, Resume, PreserveMode, PreserveTimes bool
+		SymlinkPolicy                                                            pathalg.SymlinkPolicy
+		Perm                                                                     algebraic.Option[fs.FileMode]
+		ModTime                                                                  algebraic.Option[time.Time]
+		ChunkSize                                                                int64
+		Concurrency, NodeConcurrency, MaxFiles                                   int
+		MaxTotalBytes                                                            uint64
+		ExpectedDigest                                                           algebraic.Option[security.Digest]
+		FailFast                                                                 bool
+		Privilege                                                                uctrans.PrivilegeOptions
+		NodeStreams                                                              map[inventory.NodeID]*events.OperationStream
+	}
+	// RelayRemoteTransferRequest 描述远端到远端零临时文件纯内存流式直转请求（ADR-020）。
+	RelayRemoteTransferRequest struct {
+		CallOptions
+		SrcTarget      TargetInput
+		SrcPath        pathalg.RemotePath
+		SrcPrivilege   uctrans.PrivilegeOptions
+		DstTarget      TargetInput
+		DstPath        pathalg.RemotePath
+		DstPrivilege   uctrans.PrivilegeOptions
+		Recursive      bool
+		ExpandIntoDir  bool
+		NoClobber      bool
+		PreserveMode   bool
+		PreserveTimes  bool
+		SymlinkPolicy  pathalg.SymlinkPolicy
+		ChunkSize      int64
+		MaxFiles       int
+		MaxTotalBytes  uint64
+		ExpectedDigest algebraic.Option[security.Digest]
+	}
+	// CopyRemoteFileRequest 描述同主机远端到远端原子文件拷贝请求（ADR-020）。
+	CopyRemoteFileRequest struct {
+		RemoteCall
+		Privilege      uctrans.PrivilegeOptions
+		SrcPath        pathalg.RemotePath
+		DstPath        pathalg.RemotePath
+		NoClobber      bool
+		PreserveMode   bool
+		PreserveTimes  bool
+		ChunkSize      int64
+		ExpectedAnchor algebraic.Option[ports.RemoteFileAnchor]
+	}
+	// RemoteStatTreeRequest 描述单租约有界过滤目录树遍历请求（ADR-020）。
+	RemoteStatTreeRequest struct {
+		RemoteCall
+		Privilege      uctrans.PrivilegeOptions
+		Path           pathalg.RemotePath
+		FollowSymlinks bool
+		TreeDepth      int
+		MaxEntries     int
+		IgnorePatterns []string
+	}
 	// RemoteFileReadRequest 描述远端文件有界读取请求。
 	RemoteFileReadRequest struct {
 		RemoteCall
-		Path     pathalg.RemotePath
-		MaxBytes int64
+		Privilege uctrans.PrivilegeOptions
+		Path      pathalg.RemotePath
+		MaxBytes  int64
 	}
 	// RemoteFileWriteRequest 描述远端文件原子写入请求。
 	RemoteFileWriteRequest struct {
 		RemoteCall
+		Privilege                uctrans.PrivilegeOptions
 		Path                     pathalg.RemotePath
 		Content                  []byte
 		Perm                     algebraic.Option[fs.FileMode]
@@ -71,6 +140,7 @@ type (
 	// RemoteFilePatchRequest 描述远端文本文件补丁请求。
 	RemoteFilePatchRequest struct {
 		RemoteCall
+		Privilege      uctrans.PrivilegeOptions
 		Path           pathalg.RemotePath
 		Edits          []uctrans.TextEdit
 		ExpectedAnchor algebraic.Option[ports.RemoteFileAnchor]
@@ -80,12 +150,14 @@ type (
 	// RemoteStatRequest 描述远端文件元数据查询请求。
 	RemoteStatRequest struct {
 		RemoteCall
+		Privilege      uctrans.PrivilegeOptions
 		Path           pathalg.RemotePath
 		FollowSymlinks bool
 	}
 	// RemoteRenameRequest 描述远端文件原子重命名请求。
 	RemoteRenameRequest struct {
 		RemoteCall
+		Privilege        uctrans.PrivilegeOptions
 		OldPath, NewPath pathalg.RemotePath
 		NoClobber        bool
 		ExpectedAnchor   algebraic.Option[ports.RemoteFileAnchor]
@@ -93,6 +165,7 @@ type (
 	// RemotePathOpRequest 描述单路径远端文件系统操作请求（列目录/建目录/删除/改权限/改时间等）。
 	RemotePathOpRequest struct {
 		RemoteCall
+		Privilege    uctrans.PrivilegeOptions
 		Path         pathalg.RemotePath
 		Perm         algebraic.Option[fs.FileMode]
 		Atime, Mtime time.Time
@@ -100,6 +173,7 @@ type (
 	// StartTransferRequest 描述可恢复分片传输启动请求。
 	StartTransferRequest struct {
 		RemoteCall
+		Privilege uctrans.PrivilegeOptions
 		uctrans.TransferSessionOptions
 		TransferID     algebraic.Option[security.OperationID]
 		Dest           fsm.TransferDest
@@ -109,25 +183,29 @@ type (
 	// WriteTransferChunkRequest 描述上传分片写入请求。
 	WriteTransferChunkRequest struct {
 		RemoteCall
-		Handle plan.ManagedHandle[plan.KindTransfer]
-		Offset uint64
-		Data   []byte
+		Privilege uctrans.PrivilegeOptions
+		Handle    plan.ManagedHandle[plan.KindTransfer]
+		Offset    uint64
+		Data      []byte
 	}
 	// PullTransferChunkRequest 描述下载分片拉取请求。
 	PullTransferChunkRequest struct {
 		RemoteCall
+		Privilege     uctrans.PrivilegeOptions
 		Handle        plan.ManagedHandle[plan.KindTransfer]
 		MaxChunkBytes uint64
 	}
 	// TransferHandleOpRequest 描述基于传输句柄的提交/中止请求。
 	TransferHandleOpRequest struct {
 		RemoteCall
-		Handle plan.ManagedHandle[plan.KindTransfer]
-		Reason string
+		Privilege uctrans.PrivilegeOptions
+		Handle    plan.ManagedHandle[plan.KindTransfer]
+		Reason    string
 	}
 	// ResumeTransferRequest 描述可恢复传输续传请求。
 	ResumeTransferRequest struct {
 		RemoteCall
+		Privilege uctrans.PrivilegeOptions
 		uctrans.TransferSessionOptions
 		TransferID   security.OperationID
 		StartNextGen bool
@@ -135,6 +213,7 @@ type (
 	// RecoverTransferRequest 描述单条传输日志恢复请求。
 	RecoverTransferRequest struct {
 		RemoteCall
+		Privilege         uctrans.PrivilegeOptions
 		TransferID        security.OperationID
 		PruneSuperseded   bool
 		LocalRootForClean algebraic.Option[pathalg.LocalDir]
@@ -142,27 +221,32 @@ type (
 	// InspectTransferRequest 描述传输状态快照查询请求。
 	InspectTransferRequest struct {
 		RemoteCall
+		Privilege  uctrans.PrivilegeOptions
 		TransferID security.OperationID
 		Handle     algebraic.Option[plan.ManagedHandle[plan.KindTransfer]]
 	}
 	// BatchExecRequest 描述多节点批量命令执行请求。
 	BatchExecRequest struct {
 		CallOptions
-		Targets             []ucinv.ResolvedTarget
-		Selector            algebraic.Option[playbook.TargetSelector]
-		CLIOptions          option.OptionLayer
-		AllowDNSResolve     bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false）
-		AllowFullAdHocTier4 bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
-		ExcludeNodes        []inventory.NodeID
-		ExcludeTags         []inventory.Tag
-		Command             execution.CommandPlan
-		ExecutionOverride   algebraic.Option[execution.LaunchProfile]
-		Concurrency         int
-		MaxOutputBytes      uint64
-		OutputDir           algebraic.Option[pathalg.LocalDir]
-		FailFast            bool
-		NodeStreams         map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory   ucauto.NodeStreamFactory
+		Targets                 []ucinv.ResolvedTarget
+		Selector                algebraic.Option[playbook.TargetSelector]
+		CLIOptions              option.OptionLayer
+		AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false）
+		AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
+		ExcludeNodes            []inventory.NodeID
+		ExcludeTags             []inventory.Tag
+		Command                 execution.CommandPlan
+		ExecutionOverride       algebraic.Option[execution.LaunchProfile]
+		Privilege               algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegeTargetUser     algebraic.Option[option.Username]
+		PrivilegePasswordRef    algebraic.Option[secret.Ref]
+		PromptPrivilegePassword bool
+		Concurrency             int
+		MaxOutputBytes          uint64
+		OutputDir               algebraic.Option[pathalg.LocalDir]
+		FailFast                bool
+		NodeStreams             map[inventory.NodeID]*events.OperationStream
+		NodeStreamFactory       ucauto.NodeStreamFactory
 	}
 	// PlaybookRequest 描述 Playbook 多节点编排执行请求。
 	PlaybookRequest struct {
@@ -216,5 +300,13 @@ type (
 	OpenGUISessionRequest struct {
 		RemoteCall
 		Spec ucobs.GUISessionSpec
+	}
+	// ListDockerContainersRequest 描述只读列举远端 Docker 容器列表请求（ADR-020）。
+	ListDockerContainersRequest struct {
+		RemoteCall
+		IncludeStopped bool
+		MaxContainers  int
+		Profile        algebraic.Option[execution.LaunchProfile]
+		Timeout        algebraic.Option[algebraic.Duration]
 	}
 )

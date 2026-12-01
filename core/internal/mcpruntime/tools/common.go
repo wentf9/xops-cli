@@ -75,6 +75,7 @@ func (r *Registry) CloseEphemeralHandles(ctx context.Context) {
 		return
 	}
 	r.mu.Lock()
+	r.closed = true
 	ptys := toolutil.SnapshotMapValues(r.ptyHandles)
 	tunnels := toolutil.SnapshotMapValues(r.tunnelHandles)
 	guis := toolutil.SnapshotMapValues(r.guiHandles)
@@ -84,7 +85,11 @@ func (r *Registry) CloseEphemeralHandles(ctx context.Context) {
 	clear(r.guiHandles)
 	clear(r.muxHandles)
 	clear(r.transfers)
+	ttlN := r.detachTunnelTimersLocked()
 	r.mu.Unlock()
+	if ttlN != nil {
+		_ = ttlN.Close()
+	}
 	if ctx == nil || r.gate.IsHalted() {
 		return
 	}
@@ -122,7 +127,11 @@ func (r *Registry) ClearTrackedHandles() {
 	clear(r.guiHandles)
 	clear(r.muxHandles)
 	clear(r.transfers)
+	ttlN := r.detachTunnelTimersLocked()
 	r.mu.Unlock()
+	if ttlN != nil {
+		_ = ttlN.Close()
+	}
 }
 
 // LookupTransfer / DropTransfer / TransferService / ScopedFS 供 HTTP 10 GiB 流式传输端点安全消费。

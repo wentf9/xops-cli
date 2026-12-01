@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
@@ -86,6 +87,21 @@ func (s *Service) resolvePrivilegeCall(ctx context.Context, req PrivilegeExecReq
 // runAuthorizedPrivilege 将取密（Vault/交互 PromptSecret）置于 WithLease 之外，避免 LeaseScope 泄漏与提前拨号，
 // 仅在获租后按需执行 method=auto 三态探测与执行超时，并按进入阶段精确区分启动前失败（OutcomeNotStarted）与调用后不确定（OutcomeUnknown）。
 func (s *Service) runAuthorizedPrivilege(ctx context.Context, req PrivilegeExecRequest, resolved sesspriv.ResolvedPrivilegePlan, targetHop plan.HopSpec, nodeID string, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
+	return s.runAuthorizedPrivilegeWithSpill(ctx, req, resolved, targetHop, nodeID, emitter, sessplan.ZeroVal[security.OperationBinding](), sesspriv.ResolvedSpillPlan{}, nil, nil)
+}
+
+func (s *Service) runAuthorizedPrivilegeWithSpill(
+	ctx context.Context,
+	req PrivilegeExecRequest,
+	resolved sesspriv.ResolvedPrivilegePlan,
+	targetHop plan.HopSpec,
+	nodeID string,
+	emitter *sessplan.OperationEmitter,
+	authBinding security.OperationBinding,
+	spillPlan sesspriv.ResolvedSpillPlan,
+	spillCap *sesspriv.SpillCaptureBuffer,
+	spillResult *RemoteSpillResult,
+) (execution.ExecutionOutcome, error) {
 	var outcome execution.ExecutionOutcome
 	var enteredPool, enteredLease, escalatorCalled bool
 	runErr := s.withPrivilegePassword(ctx, req, resolved.MethodLabel, resolved.NonInteractive, nodeID, func(passBox *secret.SecretBox) error {
@@ -102,24 +118,25 @@ func (s *Service) runAuthorizedPrivilege(ctx context.Context, req PrivilegeExecR
 				outcome = sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_pty", err)
 				return err
 			}
+			streams.Env, streams.ForwardAgent = sessplan.MergeSessionEnv(streams.Env, req.ExtraEnv), req.ForwardAgent
+			if cbErr := sessplan.CallOptionalHook(req.OnStarted); cbErr != nil {
+				outcome = sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "on_started_failed", cbErr)
+				return cbErr
+			}
 			runCtx, cancel := sessplan.ApplyOptionalTimeout(leaseCtx, sesspriv.ResolvePrivilegeTimeout(privReq))
 			defer cancel()
 			escalatorCalled = true
 			out, rErr := s.cfg.Escalator.RunPrivileged(runCtx, lease, privReq, passBox, streams)
 			outcome = sesspriv.ClassifyPrivilegeOutcome(runCtx, out, rErr)
+			if spillPlan.Enabled && spillResult != nil {
+				strictVerify := s.cfg.Gate.Profile() != gate.PolicyProfileDirectOperator
+				*spillResult = sesspriv.PerformPostExecRemoteSpill(leaseCtx, lease, authBinding, strictVerify, spillPlan, spillCap)
+			}
 			return rErr
 		})
 	})
 	if !escalatorCalled {
-		err := sessplan.FirstNonNilErr(runErr, ctx.Err(), ports.ErrClosed)
-		if outcome == nil || !outcome.IsValid() {
-			phase, code := execution.StartPhaseAuthorize, "privilege_prestart_failed"
-			if enteredPool && !enteredLease {
-				phase, code = execution.StartPhaseDial, "lease_failed"
-			}
-			outcome = sessplan.NotStartedOutcome(phase, code, err)
-		}
-		return outcome, err
+		return sesspriv.FinalizePrestartPrivilegeOutcome(enteredPool, enteredLease, outcome, sessplan.FirstNonNilErr(runErr, ctx.Err(), ports.ErrClosed))
 	}
 	return outcome, runErr
 }
@@ -173,10 +190,20 @@ func (s *Service) materializeStaticPrivilegeRequest(
 //xops:syncclosure
 //xops:borrowed
 func (s *Service) withPrivilegePassword(ctx context.Context, req PrivilegeExecRequest, methodLabel string, nonInteractive bool, nodeID string, fn func(passBox *secret.SecretBox) error) error {
-	if nonInteractive || (!req.PasswordRef.IsSome() && !req.PromptPassword) {
+	return s.withPasswordSource(ctx, req.PasswordRef, req.PromptPassword, methodLabel, nonInteractive, nodeID, func(box *secret.SecretBox) error {
+		return fn(box)
+	})
+}
+
+// withPasswordSource 统一按 PasswordRef / PromptPassword 借用可选提权口令（0 明文消费，供命令与交互提权复用）。
+//
+//xops:syncclosure
+//xops:borrowed
+func (s *Service) withPasswordSource(ctx context.Context, passwordRef algebraic.Option[secret.Ref], promptPassword bool, methodLabel string, nonInteractive bool, nodeID string, fn func(passBox *secret.SecretBox) error) error {
+	if nonInteractive || (!passwordRef.IsSome() && !promptPassword) {
 		return fn(nil)
 	}
-	if ref, hasRef := req.PasswordRef.Get(); hasRef {
+	if ref, hasRef := passwordRef.Get(); hasRef {
 		return s.cfg.Vault.WithSecret(ctx, ref, func(box *secret.SecretBox) error { return fn(box) })
 	}
 	tMsg, bMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeTitle), domi18n.NewMessage(domi18n.KeyInteractPrivilegeBody, domi18n.BoundStr("method", methodLabel), domi18n.BoundStr("node", nodeID))

@@ -7,22 +7,27 @@ import (
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 )
 
-func callBaseOf(r ResolvedTarget, o CallOptions) uctrans.CallBase {
-	return uctrans.CallBase{Plan: r.Plan(), NodeID: r.NodeID(), Risk: o.Risk, Approval: o.Approval, OperationStream: o.OperationStream}
+func callBaseOf(r ResolvedTarget, o CallOptions, priv uctrans.PrivilegeOptions) uctrans.CallBase {
+	if priv.Policy.IsSome() && priv.PasswordRef.IsNone() && !priv.PromptPassword {
+		priv.PasswordRef = r.PrivilegePasswordRef()
+	}
+	return uctrans.CallBase{Plan: r.Plan(), NodeID: r.NodeID(), Privilege: priv, Risk: o.Risk, Approval: o.Approval, OperationStream: o.OperationStream}
 }
 
 //xops:syncclosure
-func runTrans[T any](e *Engine, ctx context.Context, rc RemoteCall, fn func(context.Context, uctrans.CallBase) (T, error)) (T, error) {
-	return runTargetOp(e, ctx, rc, func(c context.Context, r ResolvedTarget) (T, error) { return fn(c, callBaseOf(r, rc.CallOptions)) })
+func runTrans[T any](e *Engine, ctx context.Context, rc RemoteCall, priv uctrans.PrivilegeOptions, fn func(context.Context, uctrans.CallBase) (T, error)) (T, error) {
+	return runTargetOp(e, ctx, rc, func(c context.Context, r ResolvedTarget) (T, error) {
+		return fn(c, callBaseOf(r, rc.CallOptions, priv))
+	})
 }
 
 //xops:syncclosure
-func runTransErr(e *Engine, ctx context.Context, rc RemoteCall, fn func(context.Context, uctrans.CallBase) error) error {
-	_, err := runTrans(e, ctx, rc, func(c context.Context, b uctrans.CallBase) (struct{}, error) { return struct{}{}, fn(c, b) })
+func runTransErr(e *Engine, ctx context.Context, rc RemoteCall, priv uctrans.PrivilegeOptions, fn func(context.Context, uctrans.CallBase) error) error {
+	_, err := runTrans(e, ctx, rc, priv, func(c context.Context, b uctrans.CallBase) (struct{}, error) { return struct{}{}, fn(c, b) })
 	return err
 }
 func callTransPath[R any](e *Engine, ctx context.Context, req RemotePathOpRequest, fn func(*uctrans.Service, context.Context, uctrans.RemotePathRequest) (R, error)) (R, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (R, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (R, error) {
 		return fn(e.transfer, c, uctrans.RemotePathRequest{CallBase: b, Path: req.Path})
 	})
 }
@@ -35,7 +40,7 @@ func callTransPathErr(e *Engine, ctx context.Context, req RemotePathOpRequest, f
 
 // SCPUpload / SCPDownload 执行并行分片与 ScopedRootFS 递归目录 SCP 传输（显式双模态本地 FS 隔离）。
 func (e *Engine) SCPUpload(ctx context.Context, req SCPUploadRequest) (SCPUploadResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (SCPUploadResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (SCPUploadResult, error) {
 		return e.transfer.SCPUpload(c, uctrans.SCPUploadRequest{
 			CallBase: b, Source: req.Source, RemoteDest: req.RemoteDest, Recursive: req.Recursive, ExpandIntoDir: req.ExpandIntoDir,
 			NoClobber: req.NoClobber, Resume: req.Resume, PreserveMode: req.PreserveMode, PreserveTimes: req.PreserveTimes,
@@ -45,7 +50,7 @@ func (e *Engine) SCPUpload(ctx context.Context, req SCPUploadRequest) (SCPUpload
 	})
 }
 func (e *Engine) SCPDownload(ctx context.Context, req SCPDownloadRequest) (SCPDownloadResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (SCPDownloadResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (SCPDownloadResult, error) {
 		return e.transfer.SCPDownload(c, uctrans.SCPDownloadRequest{
 			CallBase: b, RemoteSource: req.RemoteSource, LocalRoot: req.LocalRoot, LocalDest: req.LocalDest,
 			Recursive: req.Recursive, NoClobber: req.NoClobber, Resume: req.Resume, PreserveTimes: req.PreserveTimes,
@@ -57,27 +62,27 @@ func (e *Engine) SCPDownload(ctx context.Context, req SCPDownloadRequest) (SCPDo
 
 // ReadRemoteFile / WriteRemoteFile / PatchRemoteFile / StatRemoteFile / RenameRemoteFile / ListRemoteDir / MkdirRemoteAll / RemoveRemoteFile / RemoveRemoteDir / ChmodRemote / ChtimesRemote / RealPathRemote / ReadLinkRemote。
 func (e *Engine) ReadRemoteFile(ctx context.Context, req RemoteFileReadRequest) (ReadFileResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (ReadFileResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (ReadFileResult, error) {
 		return e.transfer.ReadFile(c, uctrans.ReadFileRequest{CallBase: b, Path: req.Path, MaxBytes: req.MaxBytes})
 	})
 }
 func (e *Engine) WriteRemoteFile(ctx context.Context, req RemoteFileWriteRequest) (WriteFileResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (WriteFileResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (WriteFileResult, error) {
 		return e.transfer.WriteFile(c, uctrans.WriteFileRequest{CallBase: b, Path: req.Path, Content: req.Content, Perm: req.Perm, NoClobber: req.NoClobber, CreateParents: req.CreateParents, ExpectedAnchor: req.ExpectedAnchor})
 	})
 }
 func (e *Engine) PatchRemoteFile(ctx context.Context, req RemoteFilePatchRequest) (PatchFileResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (PatchFileResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (PatchFileResult, error) {
 		return e.transfer.PatchFile(c, uctrans.PatchFileRequest{CallBase: b, Path: req.Path, Edits: req.Edits, ExpectedAnchor: req.ExpectedAnchor, ExpectedDigest: req.ExpectedDigest, MaxBytes: req.MaxBytes})
 	})
 }
 func (e *Engine) StatRemoteFile(ctx context.Context, req RemoteStatRequest) (RemoteFileStat, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (RemoteFileStat, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (RemoteFileStat, error) {
 		return e.transfer.Stat(c, uctrans.StatRequest{CallBase: b, Path: req.Path, FollowSymlinks: req.FollowSymlinks})
 	})
 }
 func (e *Engine) RenameRemoteFile(ctx context.Context, req RemoteRenameRequest) error {
-	return runTransErr(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) error {
+	return runTransErr(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) error {
 		return e.transfer.RenameFile(c, uctrans.RenameFileRequest{CallBase: b, OldPath: req.OldPath, NewPath: req.NewPath, NoClobber: req.NoClobber, ExpectedAnchor: req.ExpectedAnchor})
 	})
 }
@@ -85,7 +90,7 @@ func (e *Engine) ListRemoteDir(ctx context.Context, req RemotePathOpRequest) (Li
 	return callTransPath(e, ctx, req, (*uctrans.Service).ListDir)
 }
 func (e *Engine) MkdirRemoteAll(ctx context.Context, req RemotePathOpRequest) error {
-	return runTransErr(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) error {
+	return runTransErr(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) error {
 		return e.transfer.MkdirAll(c, uctrans.MkdirAllRequest{CallBase: b, Path: req.Path, Perm: req.Perm})
 	})
 }
@@ -96,12 +101,12 @@ func (e *Engine) RemoveRemoteDir(ctx context.Context, req RemotePathOpRequest) e
 	return callTransPathErr(e, ctx, req, (*uctrans.Service).RemoveDir)
 }
 func (e *Engine) ChmodRemote(ctx context.Context, req RemotePathOpRequest) error {
-	return runTransErr(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) error {
+	return runTransErr(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) error {
 		return e.transfer.Chmod(c, uctrans.ChmodRequest{CallBase: b, Path: req.Path, Perm: req.Perm.OrElse(0)})
 	})
 }
 func (e *Engine) ChtimesRemote(ctx context.Context, req RemotePathOpRequest) error {
-	return runTransErr(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) error {
+	return runTransErr(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) error {
 		return e.transfer.Chtimes(c, uctrans.ChtimesRequest{CallBase: b, Path: req.Path, Atime: req.Atime, Mtime: req.Mtime})
 	})
 }
@@ -114,37 +119,37 @@ func (e *Engine) ReadLinkRemote(ctx context.Context, req RemotePathOpRequest) (s
 
 // StartTransfer / WriteTransferChunk / PullTransferChunk / CommitTransfer / AbortTransfer / ResumeTransfer / RecoverTransfer / RecoverAllTransfers / InspectTransfer。
 func (e *Engine) StartTransfer(ctx context.Context, req StartTransferRequest) (TransferHandleInfo, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (TransferHandleInfo, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (TransferHandleInfo, error) {
 		return e.transfer.StartTransfer(c, uctrans.StartTransferRequest{CallBase: b, TransferID: req.TransferID, Dest: req.Dest, TotalBytes: req.TotalBytes, ExpectedDigest: req.ExpectedDigest, TransferSessionOptions: req.TransferSessionOptions})
 	})
 }
 func (e *Engine) WriteTransferChunk(ctx context.Context, req WriteTransferChunkRequest) (WriteTransferChunkRes, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (WriteTransferChunkRes, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (WriteTransferChunkRes, error) {
 		return e.transfer.WriteTransferChunk(c, uctrans.WriteTransferChunkRequest{CallBase: b, Handle: req.Handle, Offset: req.Offset, Data: req.Data})
 	})
 }
 func (e *Engine) PullTransferChunk(ctx context.Context, req PullTransferChunkRequest) (PullTransferChunkResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (PullTransferChunkResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (PullTransferChunkResult, error) {
 		return e.transfer.PullTransferChunk(c, uctrans.PullTransferChunkRequest{CallBase: b, Handle: req.Handle, MaxChunkBytes: req.MaxChunkBytes})
 	})
 }
 func (e *Engine) CommitTransfer(ctx context.Context, req TransferHandleOpRequest) (CommitTransferResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (CommitTransferResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (CommitTransferResult, error) {
 		return e.transfer.CommitTransfer(c, uctrans.CommitTransferRequest{CallBase: b, Handle: req.Handle})
 	})
 }
 func (e *Engine) AbortTransfer(ctx context.Context, req TransferHandleOpRequest) error {
-	return runTransErr(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) error {
+	return runTransErr(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) error {
 		return e.transfer.AbortTransfer(c, uctrans.AbortTransferRequest{CallBase: b, Handle: req.Handle, Reason: req.Reason})
 	})
 }
 func (e *Engine) ResumeTransfer(ctx context.Context, req ResumeTransferRequest) (TransferHandleInfo, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (TransferHandleInfo, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (TransferHandleInfo, error) {
 		return e.transfer.ResumeTransfer(c, uctrans.ResumeTransferRequest{CallBase: b, TransferID: req.TransferID, StartNextGen: req.StartNextGen, TransferSessionOptions: req.TransferSessionOptions})
 	})
 }
 func (e *Engine) RecoverTransfer(ctx context.Context, req RecoverTransferRequest) (TransferRecoveryResult, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (TransferRecoveryResult, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (TransferRecoveryResult, error) {
 		return e.transfer.RecoverTransfer(c, uctrans.RecoverTransferRequest{CallBase: b, TransferID: req.TransferID, PruneSuperseded: req.PruneSuperseded, LocalRootForClean: req.LocalRootForClean})
 	})
 }
@@ -154,7 +159,7 @@ func (e *Engine) RecoverAllTransfers(ctx context.Context, req RecoverAllTransfer
 	})
 }
 func (e *Engine) InspectTransfer(ctx context.Context, req InspectTransferRequest) (TransferStatusSnapshot, error) {
-	return runTrans(e, ctx, req.RemoteCall, func(c context.Context, b uctrans.CallBase) (TransferStatusSnapshot, error) {
+	return runTrans(e, ctx, req.RemoteCall, req.Privilege, func(c context.Context, b uctrans.CallBase) (TransferStatusSnapshot, error) {
 		return e.transfer.InspectTransfer(c, uctrans.InspectTransferRequest{CallBase: b, TransferID: req.TransferID, Handle: req.Handle})
 	})
 }

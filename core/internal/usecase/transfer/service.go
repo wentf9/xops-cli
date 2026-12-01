@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
@@ -31,10 +32,14 @@ type Service struct {
 	scopedFS                              ports.ScopedRootFS
 	operatorReadFS                        ports.OperatorReadFS
 	journals                              ports.JournalStore
+	privRemoteFS                          ports.PrivilegedRemoteFSPort
+	vault                                 ports.SecretVault
+	interaction                           ports.InteractionPort
 	bus                                   *events.SystemBus
 	defaultChunkSize, defaultMaxReadBytes int64
 	defaultConcurrency                    int
 	handles                               *xfrcore.HandleTable
+	disallowLocalFsOp                     bool
 	valid                                 bool
 }
 
@@ -47,17 +52,19 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cs < minChunkSize || cs > int64(fsm.MaxTransferChunkBytes) || conc < 1 || conc > maxConcurrency || maxRead <= 0 || maxRead > maxAtomicReadBytes {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "default_limits"))
 	}
-	return &Service{gate: cfg.Gate, pool: cfg.Pool, clock: cfg.Clock, entropy: cfg.Entropy, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS, journals: cfg.Journals, bus: cfg.SystemBus, defaultChunkSize: cs, defaultConcurrency: conc, defaultMaxReadBytes: maxRead, handles: xfrcore.NewHandleTable(), valid: true}, nil
+	return &Service{gate: cfg.Gate, pool: cfg.Pool, clock: cfg.Clock, entropy: cfg.Entropy, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS, journals: cfg.Journals, privRemoteFS: cfg.PrivilegedRemoteFS, vault: cfg.Vault, interaction: cfg.Interaction, bus: cfg.SystemBus, defaultChunkSize: cs, defaultConcurrency: conc, defaultMaxReadBytes: maxRead, handles: xfrcore.NewHandleTable(), valid: true}, nil
 }
 
-// WithoutOperatorReadFS 返回共享同一活跃受管句柄表但物理剥离 OperatorReadFS（恒为 nil）的沙箱视图，
-// 消除同进程嵌入式 MCPServer 与 Engine 间的 InspectTransfer 视角分裂并维持 MCP 零 OperatorReadFS 物理隔离。
+// WithoutOperatorReadFS 返回共享同一活跃受管句柄表但物理剥离 OperatorReadFS/Interaction 且永久禁止 LocalFsOp 的沙箱视图，
+// 无论原 Service 的 operatorReadFS 是否已为 nil 均强制克隆并置 disallowLocalFsOp=true（ADR-020 MCP 纵深隔离）。
 func (s *Service) WithoutOperatorReadFS() *Service {
-	if s == nil || !s.valid || s.operatorReadFS == nil {
+	if s == nil || !s.valid {
 		return s
 	}
 	cp := *s
 	cp.operatorReadFS = nil
+	cp.interaction = nil
+	cp.disallowLocalFsOp = true
 	return &cp
 }
 func closeStream(st *events.OperationStream) {
@@ -72,10 +79,16 @@ func (s *Service) checkReadyCtx(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
+func (s *Service) privPorts() xfrcore.PrivilegePorts {
+	return xfrcore.PrivilegePorts{PrivRemoteFS: s.privRemoteFS, Vault: s.vault, Interaction: s.interaction}
+}
 func (s *Service) validateBaseCall(ctx context.Context, base CallBase) (plan.HopSpec, error) {
 	hop, ok := base.Plan.Target()
 	r, hasR := base.Risk.Get()
 	err := xfrcore.FirstErr(s.checkReadyCtx(ctx), xfrcore.PickIf[error](!base.Plan.IsValid() || !ok || !hop.IsValid() || (hasR && !r.IsValid()), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SealedConnectionPlan/RiskLevel")), nil))
+	if err == nil {
+		_, err = xfrcore.ResolveTransferPrivilege(s.privPorts(), base.Privilege)
+	}
 	return xfrcore.PickIf(err == nil, hop, xfrcore.ZeroVal[plan.HopSpec]()), err
 }
 func (s *Service) validateRemotePathOp(ctx context.Context, base CallBase, p pathalg.RemotePath) (plan.HopSpec, error) {
@@ -107,6 +120,7 @@ type authOpSpec struct {
 	paths, recursivePaths []pathalg.RemotePath
 	expandBase            string
 	extraPaths            []string
+	extraRecursivePaths   []string
 	params                map[string]string
 	defaultRisk           security.RiskLevel
 	canonicalize          bool
@@ -143,26 +157,24 @@ func runAuthorizedVal[C security.Capability, T any](ctx context.Context, s *Serv
 	return out, finalErr
 }
 
-// withLeasedRemoteFS 在池租约作用域内借出 RemoteFSPort 并在退出前无条件关闭。
+// withLeasedRemoteFS 在池租约作用域内借出 RemoteFSPort（非提权走 lease.OpenRemoteFS，提权先在租约外借口令再走 WithPrivilegedRemoteFS）。
 //
 //xops:syncclosure
-func (s *Service) withLeasedRemoteFS(ctx context.Context, p plan.SealedConnectionPlan, fn func(context.Context, ports.RemoteFSPort) error) error {
-	return s.pool.WithLease(ctx, p, func(leaseCtx context.Context, lease *pool.Lease) error {
-		rfs, err := lease.OpenRemoteFS(leaseCtx)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = rfs.Close() }()
-		return fn(leaseCtx, rfs)
-	})
+func (s *Service) withLeasedRemoteFS(ctx context.Context, p plan.SealedConnectionPlan, priv PrivilegeOptions, nodeID string, fn func(context.Context, ports.RemoteFSPort) error) error {
+	resolved, err := xfrcore.ResolveTransferPrivilege(s.privPorts(), priv)
+	if err != nil {
+		return err
+	}
+	return xfrcore.WithResolvedRemoteFS(ctx, s.pool, s.privPorts(), p, resolved, nodeID, fn)
 }
 
-// runAuthorizedRemoteFS 强制执行 gate.WithAuthorized[C] -> pool.WithLease -> lease.OpenRemoteFS 嵌套序。
+// runAuthorizedRemoteFS 强制执行 gate.WithAuthorized[C] -> pool.WithLease -> lease.OpenRemoteFS（或 WithPrivilegedRemoteFS）嵌套序。
 //
 //xops:syncclosure
 func runAuthorizedRemoteFS[C security.Capability, T any](ctx context.Context, s *Service, spec authOpSpec, fn func(context.Context, gate.Authorized[C], ports.RemoteFSPort, *xfrcore.Emitter) (T, error)) (T, error) {
+	nodeID := xfrcore.PickIf(spec.base.NodeID != "", spec.base.NodeID, spec.targetHop.NodeID())
 	return runAuthorizedVal[C](ctx, s, spec, func(authCtx context.Context, auth gate.Authorized[C], emitter *xfrcore.Emitter) (out T, err error) {
-		return out, s.withLeasedRemoteFS(authCtx, spec.base.Plan, func(leaseCtx context.Context, rfs ports.RemoteFSPort) error {
+		return out, s.withLeasedRemoteFS(authCtx, spec.base.Plan, spec.base.Privilege, nodeID, func(leaseCtx context.Context, rfs ports.RemoteFSPort) error {
 			out, err = fn(leaseCtx, auth, rfs, emitter)
 			return err
 		})
@@ -184,7 +196,13 @@ func runRemotePathOp[C security.Capability, T any](ctx context.Context, s *Servi
 	})
 }
 func buildGateRequest[C security.Capability](s *Service, spec authOpSpec, capKind security.CapabilityKind, nodeID string) (gate.GateRequest[C], error) {
-	pathStrs, recStrs := xfrcore.RemotePathsToStrings(spec.paths, spec.extraPaths), xfrcore.RemotePathsToStrings(spec.recursivePaths, nil)
+	if spec.base.Privilege.IsActive() {
+		params := make(map[string]string, len(spec.params)+6)
+		maps.Copy(params, spec.params)
+		xfrcore.AppendPrivilegeBindingParams(params, "", spec.base.Privilege)
+		spec.params = params
+	}
+	pathStrs, recStrs := xfrcore.RemotePathsToStrings(spec.paths, spec.extraPaths), xfrcore.RemotePathsToStrings(spec.recursivePaths, spec.extraRecursivePaths)
 	binding, err := buildOperationBinding(capKind, spec, nodeID, pathStrs, recStrs)
 	if err != nil {
 		return xfrcore.ZeroVal[gate.GateRequest[C]](), err
@@ -198,6 +216,9 @@ func buildGateRequest[C security.Capability](s *Service, spec authOpSpec, capKin
 	effRisk := spec.base.Risk.OrElse(spec.defaultRisk)
 	if rv, ok := spec.base.Risk.Get(); ok && !spec.base.Plan.IsValid() {
 		effRisk = security.FoldRisks(spec.defaultRisk, rv)
+	}
+	if spec.base.Privilege.IsActive() {
+		effRisk = effRisk.Join(security.RiskDangerous)
 	}
 	return gate.NewGateRequest[C](gate.GateRequestSpec[C]{Binding: binding, Risk: effRisk, ScopeSummary: spec.summary, Paths: pathStrs, RecursivePaths: recStrs, Canonicalize: canonFn, Approval: spec.base.Approval, OperationStream: spec.base.OperationStream})
 }

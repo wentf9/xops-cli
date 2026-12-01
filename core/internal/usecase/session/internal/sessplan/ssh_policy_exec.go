@@ -3,6 +3,7 @@ package sessplan
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -101,4 +102,31 @@ func ResolveExplicitSSHCommand(
 		return algebraic.Some(cmd), "remote_command", cmd.RedactedSummary(), nil
 	}
 	return algebraic.None[execution.CommandPlan](), "shell", "interactive shell", nil
+}
+
+// ResolveExplicitSubsystemName 按显式 Subsystem -> ExplicitCommand -> 持久化 RemoteCommand 优先级求解并校验 SSH 子系统名。
+func ResolveExplicitSubsystemName(subsystem string, explicitCmd algebraic.Option[execution.CommandPlan], policyRC algebraic.Option[string]) (string, error) {
+	name := strings.TrimSpace(subsystem)
+	if name == "" {
+		if cmd, ok := explicitCmd.Get(); ok && cmd.Kind() == execution.PlanKindCommand {
+			name = strings.TrimSpace(cmd.Command())
+		}
+	}
+	if name == "" {
+		if rc, ok := policyRC.Get(); ok {
+			name = strings.TrimSpace(rc)
+		}
+	}
+	if !IsValidSubsystemName(name) {
+		return "", domi18n.EF(ErrInvalidRequest, domi18n.KeyUCSessSubsystemInvalid, domi18n.BoundStr("subsystem", name))
+	}
+	return name, nil
+}
+
+// CallOptionalHook 安全调用可选的会话启动前/后置回调钩子。
+func CallOptionalHook(fn func() error) error {
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }

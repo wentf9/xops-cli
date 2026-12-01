@@ -68,10 +68,14 @@ func (e *OperationEmitter) nextMeta() (events.EventMeta, error) {
 	})
 }
 
-// EmitStarted 发射操作启动事件。
+// EmitStarted 发射操作启动事件（允许本地命令场景传入零值 PlanDigest）。
 func (e *OperationEmitter) EmitStarted(ctx context.Context, action string, planDigest plan.PlanDigest, summary string) {
 	if meta, err := e.nextMeta(); err == nil {
-		if ev, err := events.NewOperationStartedEvent(events.OperationStartedSpec{Meta: meta, Capability: e.capability, Tool: "ssh", Action: action, PlanDigest: algebraic.Some(planDigest), Summary: summary}); err == nil {
+		planOpt := algebraic.None[plan.PlanDigest]()
+		if planDigest.IsValid() {
+			planOpt = algebraic.Some(planDigest)
+		}
+		if ev, err := events.NewOperationStartedEvent(events.OperationStartedSpec{Meta: meta, Capability: e.capability, Tool: "ssh", Action: action, PlanDigest: planOpt, Summary: summary}); err == nil {
 			_ = e.stream.Emit(ctx, ev)
 		}
 	}

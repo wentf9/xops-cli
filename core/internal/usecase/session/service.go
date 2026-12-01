@@ -105,19 +105,28 @@ func (s *Service) Exec(ctx context.Context, req ExecRequest) (execution.Executio
 }
 
 // Interactive 启动远端交互式 Shell 会话（严格按 gate.WithAuthorized 包裹 pool.WithLease），
-// 按 RequestTTY 策略经 TerminalPort.WithRawTerminal + TerminalHandle.Relay 中继交互流与窗口缩放。
+// 按 RequestTTY 策略经 TerminalPort.WithRawTerminal + TerminalHandle.Relay 中继交互流与窗口缩放；
+// 当携带非 PrivilegePolicyNone 的 PrivilegePolicy 时，经 PrivilegedStreamPort + sessrt.RelayPreparedStream 提权交接（RiskDangerous）。
 func (s *Service) Interactive(ctx context.Context, req InteractiveRequest) (execution.ExecutionOutcome, error) {
 	defer sessplan.CloseStream(req.OperationStream)
 	if err := s.validateBaseCall(ctx, req.Plan, req.RequestTTY, req.Risk); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_request", err), err
 	}
-	return s.executeSession(ctx, sessionRunSpec{
+	spec := sessionRunSpec{
 		plan: req.Plan, command: algebraic.None[execution.CommandPlan](), action: "shell", nodeID: req.NodeID, term: req.Term,
 		stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY,
 		escapeChar: req.EscapeChar, escapeHelpText: req.EscapeHelpText,
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent, explicitForwardAgent: req.ExplicitForwardAgent,
+		privilegePolicy: req.PrivilegePolicy, privilegeTargetUser: req.PrivilegeTargetUser,
+		privilegePasswordRef: req.PasswordRef, promptPassword: req.PromptPassword, privilegeTimeout: req.PrivilegeTimeout,
 		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream, summary: "interactive shell",
-	})
+	}
+	if resolved, streamPort, pErr := s.resolveInteractivePrivilege(spec); pErr != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_privilege_request", pErr), pErr
+	} else if resolved.Active {
+		return s.runPrivilegedInteractiveSession(ctx, spec, resolved, streamPort)
+	}
+	return s.executeSession(ctx, spec)
 }
 
 func (s *Service) validateServiceAndCtx(ctx context.Context) error {

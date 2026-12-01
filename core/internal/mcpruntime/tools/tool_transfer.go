@@ -52,6 +52,10 @@ func (r *Registry) callTransfer(ctx context.Context, rawArgs jsontext.Value) (pr
 		return r.transferRecoverOne(ctx, base, args)
 	case "inspect":
 		return r.transferInspect(ctx, base, args)
+	case "upload":
+		return r.transferSandboxUpload(ctx, base, args)
+	case "download":
+		return r.transferSandboxDownload(ctx, base, args)
 	default:
 		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyMCPUnknownToolAction, domi18n.Str("tool", protocol.ToolNameTransfer), domi18n.BoundStr("action", args.Action))
 	}
@@ -291,4 +295,28 @@ func (r *Registry) resolveTransferInspectID(args transferArgs) (security.Operati
 		}
 	}
 	return zeroID, algebraic.None[plan.ManagedHandle[plan.KindTransfer]](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "transfer_id, handle_token"))
+}
+
+func (r *Registry) transferSandboxUpload(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
+	req, err := toolutil.BuildSandboxUploadRequest(r.transferRoot, base, args)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	res, err := r.transfer.SCPUpload(ctx, req)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	return toolutil.EncodeSCPUploadResult(res)
+}
+
+func (r *Registry) transferSandboxDownload(ctx context.Context, base uctrans.CallBase, args transferArgs) (protocol.CallToolResult, error) {
+	req, err := toolutil.BuildSandboxDownloadRequest(r.transferRoot, base, args)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	res, err := r.transfer.SCPDownload(ctx, req)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	return toolutil.EncodeSCPDownloadResult(res)
 }

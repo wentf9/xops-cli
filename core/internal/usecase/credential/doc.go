@@ -65,6 +65,12 @@ var (
 	ErrUncertainDurability = domi18n.Sentinel(domi18n.KeyUCCredUncertainDurable)
 	// ErrSagaUncertain 表示 VaultSagaFSM 副作用结果未知或补偿失败，停机禁自动重试。
 	ErrSagaUncertain = domi18n.Sentinel(domi18n.KeyUCCredSagaUncertain)
+	// ErrVaultMaintenanceUnavailable 表示目标凭据库控制端口未实现 ports.VaultMaintenancePort。
+	ErrVaultMaintenanceUnavailable = domi18n.Sentinel(domi18n.KeyUCCredVaultMaintUnavail)
+	// ErrVaultConfigSyncFailed 表示离线凭据库 Rewrap 已落盘，但同步更新持久化解锁配置（如 config.yaml）失败。
+	ErrVaultConfigSyncFailed = domi18n.Sentinel(domi18n.KeyUCCredVaultConfigSyncFailed)
+	// ErrDoctorFixUnavailable 表示 DoctorFix 缺少必需依赖。
+	ErrDoctorFixUnavailable = domi18n.Sentinel(domi18n.KeyUCCredDoctorFixUnavail)
 )
 
 // PendingSecretRefProvider 向凭据服务提供当前运行期全部活跃的待确认暂存凭据引用（SecretLocPending），

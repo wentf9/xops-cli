@@ -14,13 +14,16 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"sync"
+	"sync/atomic"
 
+	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
@@ -89,6 +92,8 @@ type RegistryConfig struct {
 	DiagnosticSink ports.DiagnosticSink
 	TransferRoot   algebraic.Option[pathalg.LocalDir]
 	ArtifactRoot   algebraic.Option[pathalg.LocalDir]
+	Clock          ports.Clock
+	SystemBus      *events.SystemBus
 	MaxHandles     int
 }
 
@@ -108,6 +113,8 @@ type Registry struct {
 	diagSink      ports.DiagnosticSink
 	transferRoot  algebraic.Option[pathalg.LocalDir]
 	artifactRoot  algebraic.Option[pathalg.LocalDir]
+	clock         ports.Clock
+	bus           *events.SystemBus
 	maxHandles    int
 
 	mu            sync.Mutex
@@ -116,6 +123,13 @@ type Registry struct {
 	guiHandles    map[string]plan.ManagedHandle[plan.KindTunnel]
 	muxHandles    map[string]plan.ManagedHandle[plan.KindMux]
 	transfers     map[string]TransferBinding
+	tunnelMeta    map[string]*tunnelMetaRecord
+	tunnelIdem    map[string]*tunnelIdemRecord
+	ttlNursery    *conc.Nursery
+	idemSeq       uint64
+	closed        bool
+	artifactSeq   atomic.Uint64
+	diagSeq       atomic.Uint64
 	valid         bool
 }
 
@@ -148,12 +162,16 @@ func NewRegistry(cfg RegistryConfig) (*Registry, error) {
 		diagSink:      cfg.DiagnosticSink,
 		transferRoot:  cfg.TransferRoot,
 		artifactRoot:  cfg.ArtifactRoot,
+		clock:         cfg.Clock,
+		bus:           cfg.SystemBus,
 		maxHandles:    maxH,
 		ptyHandles:    make(map[string]plan.ManagedHandle[plan.KindPTY]),
 		tunnelHandles: make(map[string]plan.ManagedHandle[plan.KindTunnel]),
 		guiHandles:    make(map[string]plan.ManagedHandle[plan.KindTunnel]),
 		muxHandles:    make(map[string]plan.ManagedHandle[plan.KindMux]),
 		transfers:     make(map[string]TransferBinding),
+		tunnelMeta:    make(map[string]*tunnelMetaRecord),
+		tunnelIdem:    make(map[string]*tunnelIdemRecord),
 		valid:         true,
 	}, nil
 }

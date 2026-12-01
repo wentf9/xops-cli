@@ -8,7 +8,7 @@ import (
 // TestAllCoreKeyConstantsBijection 断言本包声明的全部强类型 Key* 常量与 CoreKeys() / corecatalog
 // 保持 100% 精确双射（零缺失、零孤儿、零重复且每个兜底模板均合法且参数数 <= MaxMessageParams）。
 func TestAllCoreKeyConstantsBijection(t *testing.T) {
-	declared := allDeclaredCoreKeys()
+	declared := append(allDeclaredCoreKeys(), allDeclaredP2T1Keys()...)
 	coreKeys := CoreKeys()
 	if !slices.IsSorted(coreKeys) {
 		t.Fatal("CoreKeys() 必须保持严格字典序升序")
@@ -59,7 +59,7 @@ func assertDeclaredKeyInCatalog(t *testing.T, id MessageID, coreSet map[MessageI
 }
 
 func allDeclaredCoreKeys() []MessageID {
-	return []MessageID{
+	keys := []MessageID{
 		KeyLocaleInvalid, KeyLocaleInvalidValue, KeyParamInvalid, KeyParamInvalidKey,
 		KeyParamInvalidKind, KeyParamInvalidValue, KeyParamDepthExceeded, KeyMessageInvalid,
 		KeyMessageTooManyParams, KeyMessageDuplicateParam, KeyTemplateInvalid, KeyTemplateUnclosed,
@@ -293,4 +293,6 @@ func allDeclaredCoreKeys() []MessageID {
 		KeyEngineCorruptData, KeyEngineLimitExceeded, KeyEngineUnsupported, KeyEngineInitCompFailed,
 		KeyEngineHostKeyUnobs, KeyEngineKHDirMissing, KeyEngineHostKeyObserverUnsup, KeyEngineNativeMuxDenied,
 	}
+	keys = append(keys, allDeclaredP2T2Keys()...)
+	return append(keys, allDeclaredP2T3Keys()...)
 }

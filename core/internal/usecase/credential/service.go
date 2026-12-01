@@ -4,16 +4,27 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/creddoctor"
 	"github.com/wentf9/xops-cli/core/ports"
 )
+
+// VaultUnlockConfigSyncer 定义 Rewrap 切换离线凭据库解锁模式后同步更新持久化配置（如 config.yaml）的命名钩子（ADR-020）。
+type VaultUnlockConfigSyncer interface {
+	SyncVaultUnlockMode(ctx context.Context, storeName string, mode ports.VaultUnlockMode, keyFilePath string) error
+}
+
+// AuditReconcileFunc 定义 DoctorFix 触发死亡进程审计旁路锁对账（AbortedByCrash）的显式注入回调类型别名。
+type AuditReconcileFunc = func(ctx context.Context) (ports.CrashReconcileReport, error)
 
 // ServiceConfig 定义凭据用例服务 Service 的显式出站依赖配置。
 type ServiceConfig struct {
@@ -29,6 +40,10 @@ type ServiceConfig struct {
 	// RequireExplicitVaultStore 为 true 时，在未注入默认 VaultControl 且请求未指定 Store 的情况下
 	// 直接 fail-closed 返回 ErrInvalidRequest 要求显式指定 --store，防止显式非可控 default_store 隐式命中无关离线库。
 	RequireExplicitVaultStore bool
+	// VaultUnlockConfigSyncer 可选注入 Rewrap 切换解锁模式后 CAS 同步持久化配置（如 config.yaml）的命名钩子（ADR-020）。
+	VaultUnlockConfigSyncer VaultUnlockConfigSyncer
+	// DefaultVaultStore 可选记录默认凭据库逻辑名称（未显式指定 Store 时供 Rewrap 配置同步与维护摘要使用）。
+	DefaultVaultStore string
 	// Store 可选注入资产配置存储端口（执行 VaultSagaFSM、5 位置引用检查与安全删除时必填）。
 	Store ports.InventoryStore
 	// Interaction 可选注入交互式输入端口（执行 *Interactive 方法时必填）。
@@ -42,6 +57,22 @@ type ServiceConfig struct {
 	// KnownStores 可选注入全局已注册凭据存储名白名单（含 offline_aead、os_keychain 与 external_helper 等全部已配置存储），
 	// 供 Doctor 与写路径聚合权威存储基线；nil 表示未显式配置，非 nil 空切片 []string{} 表示显式零白名单权威源（严禁回退历史图）。
 	KnownStores []string
+	// ScopedFS 可选注入沙箱本地文件系统（供 DoctorFix 枚举受管离线库文件并在未显式提供 Tightener 时探测 PermissionTightener）。
+	ScopedFS ports.ScopedRootFS
+	// PermissionTightener 可选注入句柄级最小权限收敛端口（ADR-020 DoctorFix 第 1 类白名单）。
+	PermissionTightener ports.PermissionTightener
+	// KeySigner 可选注入私钥指纹核验端口（ADR-020 DoctorFix 第 4 类白名单补算 INV-F1 公钥指纹）。
+	KeySigner ports.KeySignerPort
+	// AuditReconcile 可选注入死亡进程审计旁路锁对账回调（ADR-020 DoctorFix 第 2 类白名单）。
+	AuditReconcile AuditReconcileFunc
+	// HomeDir 可选配置主目录（如 ~/.xops），供 DoctorFix 第 1 类最小权限收敛使用。
+	HomeDir algebraic.Option[pathalg.LocalDir]
+	// ConfigFile 可选配置文件相对路径（相对于 HomeDir，如 config.yaml），供 DoctorFix 第 1 类最小权限收敛使用。
+	ConfigFile algebraic.Option[pathalg.LocalRootedDest]
+	// VaultDirs 可选离线凭据库目录列表，供 DoctorFix 第 1 类权限收敛与第 3 类参考使用。
+	VaultDirs []VaultDirSpec
+	// RunDir 可选运行期锁目录（如 ~/.xops/run），供 DoctorFix 第 2 类计划与诊断展示使用。
+	RunDir algebraic.Option[pathalg.LocalDir]
 }
 
 // Service 是 XOps v2 凭据库生命周期、作用域借用与 VaultSagaFSM 编排用例服务；
@@ -55,6 +86,8 @@ type Service struct {
 	vaultControl              ports.VaultControlPort
 	vaultControlRouter        ports.VaultControlRouter
 	requireExplicitVaultStore bool
+	configSyncer              VaultUnlockConfigSyncer
+	defaultVaultStore         string
 	store                     ports.InventoryStore
 	interaction               ports.InteractionPort
 	clock                     ports.Clock
@@ -62,24 +95,35 @@ type Service struct {
 	pendingRefs               PendingSecretRefProvider
 	knownStores               []string
 	hasKnownStores            bool
+	scopedFS                  ports.ScopedRootFS
+	tightener                 ports.PermissionTightener
+	keySigner                 ports.KeySignerPort
+	auditReconcile            AuditReconcileFunc
+	homeDir                   algebraic.Option[pathalg.LocalDir]
+	configFile                algebraic.Option[pathalg.LocalRootedDest]
+	vaultDirs                 []VaultDirSpec
+	runDir                    algebraic.Option[pathalg.LocalDir]
 	valid                     bool
 }
 
-// NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）与 KnownStores 并构造凭据用例服务 Service。
+// NewService 校验必填出站依赖（Gate、Vault、Clock、Entropy）与可选扩展路径并构造凭据用例服务 Service。
 func NewService(cfg ServiceConfig) (*Service, error) {
-	switch {
-	case cfg.Gate == nil:
-		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Gate"))
-	case cfg.Vault == nil:
-		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Vault"))
-	case cfg.Clock == nil:
-		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Clock"))
-	case cfg.Entropy == nil:
-		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Entropy"))
+	if err := validateServiceRequiredDeps(cfg); err != nil {
+		return nil, err
 	}
 	knownStores, err := NormalizeKnownStores(cfg.KnownStores, ErrInvalidConfig)
 	if err != nil {
 		return nil, err
+	}
+	vaultDirs, err := creddoctor.ValidateDoctorFixPaths(cfg.HomeDir, cfg.ConfigFile, cfg.RunDir, cfg.VaultDirs, ErrInvalidConfig)
+	if err != nil {
+		return nil, err
+	}
+	tightener := cfg.PermissionTightener
+	if tightener == nil && cfg.ScopedFS != nil {
+		if pt, ok := cfg.ScopedFS.(ports.PermissionTightener); ok {
+			tightener = pt
+		}
 	}
 	return &Service{
 		gate:                      cfg.Gate,
@@ -87,6 +131,8 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		vaultControl:              cfg.VaultControl,
 		vaultControlRouter:        cfg.VaultControlRouter,
 		requireExplicitVaultStore: cfg.RequireExplicitVaultStore,
+		configSyncer:              cfg.VaultUnlockConfigSyncer,
+		defaultVaultStore:         strings.TrimSpace(cfg.DefaultVaultStore),
 		store:                     cfg.Store,
 		interaction:               cfg.Interaction,
 		clock:                     cfg.Clock,
@@ -94,8 +140,31 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		pendingRefs:               cfg.PendingRefs,
 		knownStores:               knownStores,
 		hasKnownStores:            cfg.KnownStores != nil,
+		scopedFS:                  cfg.ScopedFS,
+		tightener:                 tightener,
+		keySigner:                 cfg.KeySigner,
+		auditReconcile:            cfg.AuditReconcile,
+		homeDir:                   cfg.HomeDir,
+		configFile:                cfg.ConfigFile,
+		vaultDirs:                 vaultDirs,
+		runDir:                    cfg.RunDir,
 		valid:                     true,
 	}, nil
+}
+
+func validateServiceRequiredDeps(cfg ServiceConfig) error {
+	switch {
+	case cfg.Gate == nil:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Gate"))
+	case cfg.Vault == nil:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Vault"))
+	case cfg.Clock == nil:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Clock"))
+	case cfg.Entropy == nil:
+		return domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonFieldNil, domi18n.Str("field", "Entropy"))
+	default:
+		return nil
+	}
 }
 
 // StatusRequest 描述查询凭据库状态的只读授权请求。

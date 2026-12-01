@@ -138,9 +138,13 @@ type BatchBindingInput struct {
 	OutputDir         algebraic.Option[pathalg.LocalDir]
 	ExecutionOverride algebraic.Option[execution.LaunchProfile]
 	CommandDigest     security.Digest
+	CLIPrivilege      algebraic.Option[inventory.PrivilegePolicy]
+	TargetUser        algebraic.Option[option.Username]
+	PasswordRef       algebraic.Option[secret.Ref]
+	PromptPassword    bool
 }
 
-// BuildBatchBinding 由排序后目标节点、连接计划摘要、命令摘要与显式参数编译 CapExecute 批量 exec 操作绑定。
+// BuildBatchBinding 由排序后目标节点、连接计划摘要、命令摘要、提权策略与显式参数编译 CapExecute 批量 exec 操作绑定。
 func BuildBatchBinding(in BatchBindingInput, paths []string) (security.OperationBinding, error) {
 	nodeIDs := ExtractNodeIDStrings(in.Targets)
 	singleNode, singleEP := SingleTargetMeta(in.Targets, nodeIDs)
@@ -155,6 +159,10 @@ func BuildBatchBinding(in BatchBindingInput, paths []string) (security.Operation
 	if prof, ok := in.ExecutionOverride.Get(); ok {
 		params["execution_override"] = FormatLaunchProfile(prof)
 	}
+	AppendBatchPrivilegeBindingParams(params, BatchPrivilegeBindingSpec{
+		Targets: in.Targets, CLIPrivilege: in.CLIPrivilege, TargetUser: in.TargetUser,
+		PasswordRef: in.PasswordRef, PromptPassword: in.PromptPassword,
+	})
 	planDigest, err := DigestTargetPlans(in.Targets)
 	if err != nil {
 		return ZeroVal[security.OperationBinding](), err

@@ -73,6 +73,39 @@ func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (
 	})
 }
 
+// ExecPrivilegedWithSpill 执行远端提权命令并在同一 gate.WithAuthorized[CapExecute] -> pool.WithLease 作用域内
+// 支持可选 RemoteSpillSpec 同租约远端原子落盘（ADR-020 v1.2）。
+func (e *Engine) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExecRequest, spill RemoteSpillSpec) (ExecSpillResult, error) {
+	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (ExecSpillResult, error) {
+		ttyMode, err := engineutil.RequestTTYToSession(req.RequestTTY)
+		if err != nil {
+			return ExecSpillResult{Outcome: notStartedOutcome(execution.StartPhaseValidate, "invalid_request_tty", err)}, err
+		}
+		resolved, err := e.resolveTargetInput(c, req.TargetInput)
+		if err != nil {
+			err = mapEngineError(err)
+			return ExecSpillResult{Outcome: notStartedOutcome(execution.StartPhaseValidate, "resolve_target_failed", err)}, err
+		}
+		policy, passRef, nodeExec := req.Policy, req.PasswordRef, req.NodeExecution
+		if !req.Privilege.IsValid() && policy.IsNone() {
+			policy = resolved.Privilege()
+		}
+		if passRef.IsNone() && !req.PromptPassword {
+			passRef = resolved.PrivilegePasswordRef()
+		}
+		if nodeExec.IsNone() {
+			nodeExec = resolved.NodeExecution()
+		}
+		return e.session.ExecPrivilegedWithSpill(c, ucsess.PrivilegeExecRequest{
+			Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
+			TargetUser: req.TargetUser, Timeout: req.Timeout, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
+			NodeID: resolved.NodeID(), Term: req.Term, PasswordRef: passRef, PromptPassword: req.PromptPassword,
+			Paths: req.Paths, RecursivePaths: req.RecursivePaths, Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
+			RequestTTY: ttyMode, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		}, spill)
+	})
+}
+
 // ProbePrivilegeMethod 经 CapInspect 鉴权探测远端可用提权工具并解析为具体三态 PrivilegeMethod（sudo > doas > su），
 // 绝不隐式激活持久化 OpenSSH 转发或命令。
 func (e *Engine) ProbePrivilegeMethod(ctx context.Context, req ProbeShellRequest) (PrivilegeMethod, error) {

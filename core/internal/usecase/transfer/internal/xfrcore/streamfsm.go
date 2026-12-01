@@ -24,25 +24,43 @@ import (
 //xops:opaque
 //xops:failclosed
 type TextEdit struct {
-	oldText, newText  string
-	replaceAll, valid bool
+	oldText, newText               string
+	replaceAll, fuzzyIndent, valid bool
 }
 
-// NewTextEdit 校验旧文本非空后构造不可变 TextEdit。
+// NewTextEdit 校验旧文本非空后构造不可变 TextEdit（保持零破坏向后兼容）。
 func NewTextEdit(oldText, newText string, replaceAll bool) (TextEdit, error) {
-	return PickIf(oldText != "", TextEdit{oldText: oldText, newText: newText, replaceAll: replaceAll, valid: true}, TextEdit{}), PickIf[error](oldText != "", nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "TextEdit.OldText")))
+	return NewTextEditWithOptions(oldText, newText, TextEditOptions{ReplaceAll: replaceAll})
 }
 
-// IsValid / OldText / NewText / ReplaceAll 返回补丁合法性与只读字段（非法值恒返回零值）。
-func (e TextEdit) IsValid() bool    { return e.valid && e.oldText != "" }
-func (e TextEdit) OldText() string  { return PickIf(e.IsValid(), e.oldText, "") }
-func (e TextEdit) NewText() string  { return PickIf(e.IsValid(), e.newText, "") }
-func (e TextEdit) ReplaceAll() bool { return e.IsValid() && e.replaceAll }
+// NewTextEditWithOptions 校验旧文本非空并按指定选项（含 FuzzyIndent 模糊缩进对齐）构造不可变 TextEdit。
+func NewTextEditWithOptions(oldText, newText string, opts TextEditOptions) (TextEdit, error) {
+	if oldText == "" {
+		return TextEdit{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "TextEdit.OldText"))
+	}
+	return TextEdit{oldText: oldText, newText: newText, replaceAll: opts.ReplaceAll, fuzzyIndent: opts.FuzzyIndent, valid: true}, nil
+}
 
-// ApplyTextEdits 依序应用补丁：未命中或非 ReplaceAll 多处命中即以 ErrPatchConflict 失败，返回新内容与替换总数。
+// IsValid / OldText / NewText / ReplaceAll / FuzzyIndent 返回补丁合法性与只读字段（非法值恒返回零值）。
+func (e TextEdit) IsValid() bool     { return e.valid && e.oldText != "" }
+func (e TextEdit) OldText() string   { return PickIf(e.IsValid(), e.oldText, "") }
+func (e TextEdit) NewText() string   { return PickIf(e.IsValid(), e.newText, "") }
+func (e TextEdit) ReplaceAll() bool  { return e.IsValid() && e.replaceAll }
+func (e TextEdit) FuzzyIndent() bool { return e.IsValid() && e.fuzzyIndent }
+
+// ApplyTextEdits 依序应用补丁：未命中或非 ReplaceAll 多处命中即以 ErrPatchConflict 失败，返回新内容与替换总数；
+// 当 FuzzyIndent 开启时，忽略行首空白匹配并按命中首行基准缩进重排，多处命中时 fail-closed 返回全部冲突 1-based 行号。
 func ApplyTextEdits(content string, edits []TextEdit) (string, int, error) {
 	cur, total := content, 0
 	for i, ed := range edits {
+		if ed.FuzzyIndent() {
+			next, reps, err := applyFuzzyIndentEdit(cur, ed, i)
+			if err != nil {
+				return "", 0, err
+			}
+			cur, total = next, total+reps
+			continue
+		}
 		oldStr, count := ed.OldText(), strings.Count(cur, ed.OldText())
 		if count == 0 || (!ed.ReplaceAll() && count > 1) {
 			return "", 0, PickIf(count == 0, domi18n.WrapS(ErrPatchConflict, ErrPatchNoMatch, domi18n.KeyUCTransferPatchNoHitIdx, domi18n.Int("index", i)), domi18n.WrapS(ErrPatchConflict, ErrPatchAmbiguous, domi18n.KeyUCTransferPatchMulti, domi18n.Int("index", i), domi18n.Int("count", count)))

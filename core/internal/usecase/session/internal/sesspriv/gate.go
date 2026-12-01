@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -51,8 +52,10 @@ type PrivilegeGateInput struct {
 	LexicalScope     algebraic.Option[security.ScopeSnapshot]
 	Risk             algebraic.Option[security.RiskLevel]
 	Canonicalize     gate.CanonicalizeFunc
+	WrapCanonicalize func(baseBinding security.OperationBinding, inner gate.CanonicalizeFunc) gate.CanonicalizeFunc
 	Approval         algebraic.Option[gate.ApprovalSubmission]
 	Stream           *events.OperationStream
+	ExtraParams      map[string]string
 }
 
 // BuildPrivilegeGateRequest 计算命令摘要、提取内存期 CommandTexts、折叠提权作用域并构造 CapExecute 门控请求。
@@ -74,24 +77,34 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 	if u, ok := meta.targetUser.Get(); ok && u.IsValid() {
 		targetUser = u.String()
 	}
-	return sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
+	params := map[string]string{
+		"user":                   in.TargetHop.Username().String(),
+		"privilege_method":       meta.methodLabel,
+		"target_user":            targetUser,
+		"non_interactive":        strconv.FormatBool(meta.nonInteractive),
+		"scope_escalated":        strconv.FormatBool(eval.Escalated),
+		"privilege_password_ref": formatPrivilegePasswordRef(in.PasswordRef),
+		"prompt_password":        strconv.FormatBool(in.PromptPassword),
+		"prompt_pattern":         formatPrivilegePromptPattern(meta.promptPattern),
+		"privilege_timeout":      formatPrivilegeTimeout(meta.timeout),
+	}
+	maps.Copy(params, in.ExtraParams)
+	gateIn := sessplan.GateReqInput{
 		Plan: in.Plan, TargetHop: in.TargetHop, NodeID: in.NodeID, Action: "exec_privileged",
 		Summary: fmt.Sprintf("%s: %s", meta.methodLabel, meta.cmd.RedactedSummary()),
 		Risk:    eval.Risk, Verdict: eval.Verdict, CmdDigest: algebraic.Some(cmdDig), Paths: paths, RecursivePaths: in.RecursivePaths,
-		CommandTexts: cmdtexts.FromCommandPlan(meta.cmd),
-		Params: map[string]string{
-			"user":                   in.TargetHop.Username().String(),
-			"privilege_method":       meta.methodLabel,
-			"target_user":            targetUser,
-			"non_interactive":        strconv.FormatBool(meta.nonInteractive),
-			"scope_escalated":        strconv.FormatBool(eval.Escalated),
-			"privilege_password_ref": formatPrivilegePasswordRef(in.PasswordRef),
-			"prompt_password":        strconv.FormatBool(in.PromptPassword),
-			"prompt_pattern":         formatPrivilegePromptPattern(meta.promptPattern),
-			"privilege_timeout":      formatPrivilegeTimeout(meta.timeout),
-		},
+		CommandTexts:  cmdtexts.FromCommandPlan(meta.cmd),
+		Params:        params,
 		DecisionFloor: eval.Floor, Canonicalize: in.Canonicalize, Approval: in.Approval, Stream: in.Stream,
-	})
+	}
+	if in.WrapCanonicalize != nil {
+		preReq, preErr := sessplan.BuildGateReq[security.CapExecute](gateIn)
+		if preErr != nil {
+			return sessplan.ZeroVal[gate.GateRequest[security.CapExecute]](), preErr
+		}
+		gateIn.Canonicalize = in.WrapCanonicalize(preReq.Binding(), in.Canonicalize)
+	}
+	return sessplan.BuildGateReq[security.CapExecute](gateIn)
 }
 
 type privilegeGateMeta struct {

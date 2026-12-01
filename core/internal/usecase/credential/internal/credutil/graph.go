@@ -28,6 +28,24 @@ func RebuildGraphWithKnownStores(g inventory.Graph, knownStores []string) (z inv
 	})
 }
 
+// RebuildGraphWithIdentities 以替换后的身份列表与权威 knownStores 重建已校验资产图，
+// 保留全部 Hosts、Nodes、OpenSSHNodes 与合法最大跳板深度。
+func RebuildGraphWithIdentities(g inventory.Graph, idents []inventory.Identity, knownStores []string) (z inventory.Graph, err error) {
+	if !g.IsValid() {
+		return z, inventory.ErrInvalidGraph
+	}
+	nodes := g.Nodes()
+	openSSH := g.OpenSSHNodes()
+	return inventory.NewGraph(inventory.GraphSpec{
+		Hosts:        g.Hosts(),
+		Identities:   idents,
+		Nodes:        nodes,
+		OpenSSHNodes: openSSH,
+		KnownStores:  knownStores,
+		MaxJumpDepth: effectiveRebuildMaxJumpDepth(nodes, openSSH),
+	})
+}
+
 // EnforceGraphKnownStores 对 VaultSaga 产出的下一版资产图强制执行权威 KnownStores 校验与归一化：
 //  1. 无效图直接 fail-closed 返回 inventory.ErrInvalidGraph；
 //  2. 调用 g.ValidateSecretStores(knownStores) 校验全部 5 位置引用（空 knownStores 下含任一凭据引用必返 ErrUnknownSecretStore）；

@@ -77,6 +77,8 @@ const schemaTerminalExec = `{
     "stdin": {"type": "string"},
     "timeout": {"type": "string"},
     "max_output_bytes": {"type": "integer", "minimum": 1},
+    "max_inline_bytes": {"type": "integer", "minimum": 1024, "maximum": 262144},
+    "spill_mode": {"type": "string", "enum": ["local_artifact", "remote_cache", "truncate_only"]},
     "pty": {"type": "boolean"},
     "term": {"type": "string"},
     "privilege_method": {"type": "string", "enum": ["sudo", "su", "doas", "auto"]},
@@ -144,7 +146,8 @@ const schemaFile = `{
         "properties": {
           "old_text": {"type": "string"},
           "new_text": {"type": "string"},
-          "replace_all": {"type": "boolean"}
+          "replace_all": {"type": "boolean"},
+          "fuzzy_indent": {"type": "boolean"}
         }
       }
     },
@@ -153,6 +156,12 @@ const schemaFile = `{
     "create_parents": {"type": "boolean"},
     "follow_symlinks": {"type": "boolean"},
     "max_bytes": {"type": "integer", "minimum": 1},
+    "start_line": {"type": "integer", "minimum": 1},
+    "end_line": {"type": "integer", "minimum": 1},
+    "line_numbers": {"type": "boolean"},
+    "tree_depth": {"type": "integer", "minimum": 0, "maximum": 2},
+    "max_entries": {"type": "integer", "minimum": 1, "maximum": 500},
+    "ignore_patterns": {"type": "array", "items": {"type": "string"}},
     "expected_anchor": {"type": "object"},
     "expected_digest": {"type": "string"},
     "risk": {"type": "string", "enum": ["safe", "moderate", "dangerous"]},
@@ -167,7 +176,7 @@ const schemaTransfer = `{
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["start", "chunk", "pull", "commit", "abort", "resume", "recover", "inspect"]
+      "enum": ["start", "chunk", "pull", "commit", "abort", "resume", "recover", "inspect", "upload", "download"]
     },
     "target": {"type": "string"},
     "direction": {"type": "string", "enum": ["upload", "download"]},
@@ -176,6 +185,13 @@ const schemaTransfer = `{
     "handle_token": {"type": "string"},
     "remote_path": {"type": "string"},
     "local_dest": {"type": "string"},
+    "local_path": {"type": "string"},
+    "recursive": {"type": "boolean"},
+    "expand_into_dir": {"type": "boolean"},
+    "preserve_mode": {"type": "boolean"},
+    "resume": {"type": "boolean"},
+    "max_files": {"type": "integer", "minimum": 1, "maximum": 10000},
+    "max_bytes": {"type": "integer", "minimum": 1, "maximum": 2147483648},
     "total_bytes": {"type": "integer", "minimum": 0},
     "expected_digest": {"type": "string"},
     "offset": {"type": "integer", "minimum": 0},
@@ -203,10 +219,12 @@ const schemaTunnel = `{
       "type": "string",
       "enum": [
         "start_forward", "inspect_forward", "stop_forward",
-        "start_mux", "inspect_mux", "stop_mux", "probe_mux", "control_mux"
+        "start_mux", "inspect_mux", "stop_mux", "probe_mux", "control_mux", "list"
       ]
     },
     "target": {"type": "string"},
+    "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
     "handle": {"type": "object"},
     "handle_token": {"type": "string"},
     "direction": {"type": "string", "enum": ["local", "remote", "dynamic", "tun"]},
@@ -281,8 +299,8 @@ func ToolDescriptors() ([]ToolDescriptor, error) {
 		{ToolNameTerminalExec, "Gate-authorized remote one-shot execution, privilege escalation, two-phase shell probing, concurrent batch execution, and Playbook vNext runs.", schemaTerminalExec},
 		{ToolNameTerminalSession, "Managed persistent PTY session lifecycle across requests (open/read/write/resize/signal/inspect/close).", schemaTerminalSession},
 		{ToolNameFile, "Remote SFTP atomic file read/write, FSTAT-anchored patch, rename, directory listing, and workspace mutations (zero OperatorReadFS).", schemaFile},
-		{ToolNameTransfer, "Resumable streaming transfer control plane up to 10 GiB (start/chunk/pull/commit/abort/resume/recover/inspect) with HTTP streaming bindings.", schemaTransfer},
-		{ToolNameTunnel, "SSH port forwarding (-L/-R/-D/StreamLocal/TUN) and managed ControlMaster multiplexing control.", schemaTunnel},
+		{ToolNameTransfer, "Resumable streaming transfer control plane up to 10 GiB (start/chunk/pull/commit/abort/resume/recover/inspect) and scoped one-shot upload/download with HTTP streaming bindings.", schemaTransfer},
+		{ToolNameTunnel, "SSH port forwarding (-L/-R/-D/StreamLocal/TUN), managed ControlMaster multiplexing control, and active tunnel listing with ttl_seconds and request_id idempotency.", schemaTunnel},
 		{ToolNameGUI, "POSIX-validated remote GUI actions, pure-Go bomb-safe screenshot compression, and managed X11/VNC tunnel sessions (zero OperatorReadFS).", schemaGUI},
 	}
 	out := make([]ToolDescriptor, 0, len(specs))

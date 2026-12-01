@@ -2,6 +2,7 @@ package toolutil
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
@@ -25,6 +26,13 @@ type TransferArgs struct {
 	HandleToken     string                                                  `json:"handle_token,omitzero"`
 	RemotePath      string                                                  `json:"remote_path,omitzero"`
 	LocalDest       string                                                  `json:"local_dest,omitzero"`
+	LocalPath       string                                                  `json:"local_path,omitzero"`
+	Recursive       bool                                                    `json:"recursive,omitzero"`
+	ExpandIntoDir   bool                                                    `json:"expand_into_dir,omitzero"`
+	PreserveMode    bool                                                    `json:"preserve_mode,omitzero"`
+	Resume          bool                                                    `json:"resume,omitzero"`
+	MaxFiles        algebraic.Option[int]                                   `json:"max_files,omitzero"`
+	MaxBytes        algebraic.Option[uint64]                                `json:"max_bytes,omitzero"`
 	TotalBytes      uint64                                                  `json:"total_bytes,omitzero"`
 	ExpectedDigest  string                                                  `json:"expected_digest,omitzero"`
 	Offset          uint64                                                  `json:"offset,omitzero"`
@@ -163,4 +171,190 @@ func EncodeTransferInspectResult(snap uctrans.TransferStatusSnapshot) (protocol.
 		snap.TransferID, snap.LiveHandle, snap.IsTerminal, snap.Meta.Direction(),
 		snap.Meta.Generation(), snap.Meta.TotalBytes(), snap.StateKind, snap.Offset, snap.ChunkCount,
 	})
+}
+
+// MCP transfer upload/download 沙箱配额默认与硬上限常量（ADR-020）。
+const (
+	DefaultSandboxMaxFiles int    = 1000
+	MaxSandboxFilesCap     int    = 10000
+	DefaultSandboxMaxBytes uint64 = 256 << 20 // 256 MiB
+	MaxSandboxBytesCap     uint64 = 2 << 30   // 2 GiB
+)
+
+// ValidateSandboxTransferLimits 校验一次性沙箱 upload/download 的 max_files 与 max_bytes 上下界。
+func ValidateSandboxTransferLimits(
+	maxFilesOpt algebraic.Option[int],
+	maxBytesOpt algebraic.Option[uint64],
+) (int, uint64, error) {
+	maxFiles := DefaultSandboxMaxFiles
+	if v, ok := maxFilesOpt.Get(); ok {
+		if v < 1 || v > MaxSandboxFilesCap {
+			return 0, 0, domi18n.EF(
+				protocol.ErrInvalidParams, domi18n.KeyCommonFieldRange,
+				domi18n.Str("field", "max_files"),
+				domi18n.Int("value", v),
+				domi18n.Int("min", 1),
+				domi18n.Int("max", MaxSandboxFilesCap),
+			)
+		}
+		maxFiles = v
+	}
+	maxBytes := DefaultSandboxMaxBytes
+	if v, ok := maxBytesOpt.Get(); ok {
+		if v < 1 || v > MaxSandboxBytesCap {
+			return 0, 0, domi18n.EF(
+				protocol.ErrInvalidParams, domi18n.KeyCommonFieldRange,
+				domi18n.Str("field", "max_bytes"),
+				domi18n.Uint64("value", v),
+				domi18n.Int("min", 1),
+				domi18n.Uint64("max", MaxSandboxBytesCap),
+			)
+		}
+		maxBytes = v
+	}
+	return maxFiles, maxBytes, nil
+}
+
+// EncodeSCPUploadResult 将一次性沙箱上传结果编码为规范 MCP CallToolResult。
+func EncodeSCPUploadResult(res uctrans.SCPUploadResult) (protocol.CallToolResult, error) {
+	return protocol.NewToolSuccessResult(struct {
+		RemotePath        pathalg.RemotePath `json:"remote_path"`
+		FilesUploaded     int                `json:"files_uploaded"`
+		DirsCreated       int                `json:"dirs_created"`
+		BytesTransferred  int64              `json:"bytes_transferred"`
+		ResumedBytes      int64              `json:"resumed_bytes,omitzero"`
+		ChunksTransferred int64              `json:"chunks_transferred"`
+		Digest            security.Digest    `json:"digest,omitzero"`
+		ModTimePreserved  bool               `json:"mod_time_preserved,omitzero"`
+	}{
+		RemotePath:        res.RemotePath,
+		FilesUploaded:     res.FilesUploaded,
+		DirsCreated:       res.DirsCreated,
+		BytesTransferred:  res.BytesTransferred,
+		ResumedBytes:      res.ResumedBytes,
+		ChunksTransferred: res.ChunksTransferred,
+		Digest:            res.Digest,
+		ModTimePreserved:  res.ModTimePreserved,
+	})
+}
+
+// EncodeSCPDownloadResult 将一次性沙箱下载结果编码为规范 MCP CallToolResult。
+func EncodeSCPDownloadResult(res uctrans.SCPDownloadResult) (protocol.CallToolResult, error) {
+	return protocol.NewToolSuccessResult(struct {
+		LocalDest         pathalg.LocalRootedDest           `json:"local_dest"`
+		FilesDownloaded   int                               `json:"files_downloaded"`
+		DirsCreated       int                               `json:"dirs_created"`
+		SymlinksCreated   int                               `json:"symlinks_created,omitzero"`
+		BytesTransferred  int64                             `json:"bytes_transferred"`
+		ResumedBytes      int64                             `json:"resumed_bytes,omitzero"`
+		ChunksTransferred int64                             `json:"chunks_transferred"`
+		Digest            algebraic.Option[security.Digest] `json:"digest,omitzero"`
+		ModTimePreserved  bool                              `json:"mod_time_preserved,omitzero"`
+	}{
+		LocalDest:         res.LocalDest,
+		FilesDownloaded:   res.FilesDownloaded,
+		DirsCreated:       res.DirsCreated,
+		SymlinksCreated:   res.SymlinksCreated,
+		BytesTransferred:  res.BytesTransferred,
+		ResumedBytes:      res.ResumedBytes,
+		ChunksTransferred: res.ChunksTransferred,
+		Digest:            res.Digest,
+		ModTimePreserved:  res.ModTimePreserved,
+	})
+}
+
+// RequireSandboxTransferRoot 校验 MCP TransferRoot 已配置且有效，否则失败关闭。
+func RequireSandboxTransferRoot(rootOpt algebraic.Option[pathalg.LocalDir]) (pathalg.LocalDir, error) {
+	localRoot, ok := rootOpt.Get()
+	if !ok || !localRoot.IsValid() {
+		return ZeroVal[pathalg.LocalDir](), domi18n.EF(uctrans.ErrScopedFSUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "TransferRoot"))
+	}
+	return localRoot, nil
+}
+
+// BuildSandboxUploadRequest 将 MCP transfer action:"upload" 参数构造成强制 SymlinkReject 的 SCPUploadRequest。
+func BuildSandboxUploadRequest(
+	rootOpt algebraic.Option[pathalg.LocalDir],
+	base uctrans.CallBase,
+	args TransferArgs,
+) (uctrans.SCPUploadRequest, error) {
+	localRoot, err := RequireSandboxTransferRoot(rootOpt)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, err
+	}
+	rawLocal := strings.TrimSpace(args.LocalPath)
+	if rawLocal == "" {
+		rawLocal = strings.TrimSpace(args.LocalDest)
+	}
+	relLocal, err := pathalg.ParseLocalRootedDest(rawLocal)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_path"))
+	}
+	rp, err := ParseRemotePathParam("remote_path", args.RemotePath)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, err
+	}
+	maxFiles, maxBytes, err := ValidateSandboxTransferLimits(args.MaxFiles, args.MaxBytes)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, err
+	}
+	permOpt, err := ParseOptionalPerm(args.Perm)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, err
+	}
+	expDig, err := ParseOptionalDigest(args.ExpectedDigest)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, err
+	}
+	src, err := uctrans.NewScopedUploadSource(localRoot, relLocal)
+	if err != nil {
+		return uctrans.SCPUploadRequest{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+	}
+	return uctrans.SCPUploadRequest{
+		CallBase: base, Source: src, RemoteDest: rp,
+		Recursive: args.Recursive, ExpandIntoDir: args.ExpandIntoDir,
+		NoClobber: args.NoClobber, Resume: args.Resume,
+		PreserveMode: args.PreserveMode, PreserveTimes: args.PreserveTimes,
+		SymlinkPolicy: pathalg.SymlinkReject, Perm: permOpt,
+		MaxFiles: maxFiles, MaxTotalBytes: maxBytes, ExpectedDigest: expDig,
+	}, nil
+}
+
+// BuildSandboxDownloadRequest 将 MCP transfer action:"download" 参数构造成强制 SymlinkReject 的 SCPDownloadRequest。
+func BuildSandboxDownloadRequest(
+	rootOpt algebraic.Option[pathalg.LocalDir],
+	base uctrans.CallBase,
+	args TransferArgs,
+) (uctrans.SCPDownloadRequest, error) {
+	localRoot, err := RequireSandboxTransferRoot(rootOpt)
+	if err != nil {
+		return uctrans.SCPDownloadRequest{}, err
+	}
+	rawLocal := strings.TrimSpace(args.LocalDest)
+	if rawLocal == "" {
+		rawLocal = strings.TrimSpace(args.LocalPath)
+	}
+	relLocal, err := pathalg.ParseLocalRootedDest(rawLocal)
+	if err != nil {
+		return uctrans.SCPDownloadRequest{}, domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "local_dest"))
+	}
+	rp, err := ParseRemotePathParam("remote_path", args.RemotePath)
+	if err != nil {
+		return uctrans.SCPDownloadRequest{}, err
+	}
+	maxFiles, maxBytes, err := ValidateSandboxTransferLimits(args.MaxFiles, args.MaxBytes)
+	if err != nil {
+		return uctrans.SCPDownloadRequest{}, err
+	}
+	expDig, err := ParseOptionalDigest(args.ExpectedDigest)
+	if err != nil {
+		return uctrans.SCPDownloadRequest{}, err
+	}
+	return uctrans.SCPDownloadRequest{
+		CallBase: base, RemoteSource: rp, LocalRoot: localRoot, LocalDest: relLocal,
+		Recursive: args.Recursive, NoClobber: args.NoClobber,
+		Resume: args.Resume, PreserveTimes: args.PreserveTimes,
+		SymlinkPolicy: pathalg.SymlinkReject,
+		MaxFiles:      maxFiles, MaxTotalBytes: maxBytes, ExpectedDigest: expDig,
+	}, nil
 }

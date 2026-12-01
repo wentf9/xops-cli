@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json/jsontext"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -17,9 +18,10 @@ import (
 )
 
 type fileEditArg struct {
-	OldText    string `json:"old_text"`
-	NewText    string `json:"new_text"`
-	ReplaceAll bool   `json:"replace_all,omitzero"`
+	OldText     string `json:"old_text"`
+	NewText     string `json:"new_text"`
+	ReplaceAll  bool   `json:"replace_all,omitzero"`
+	FuzzyIndent bool   `json:"fuzzy_indent,omitzero"`
 }
 
 type fileArgs struct {
@@ -36,6 +38,12 @@ type fileArgs struct {
 	CreateParents  bool                                             `json:"create_parents,omitzero"`
 	FollowSymlinks bool                                             `json:"follow_symlinks,omitzero"`
 	MaxBytes       int64                                            `json:"max_bytes,omitzero"`
+	StartLine      algebraic.Option[int]                            `json:"start_line,omitzero"`
+	EndLine        algebraic.Option[int]                            `json:"end_line,omitzero"`
+	LineNumbers    bool                                             `json:"line_numbers,omitzero"`
+	TreeDepth      algebraic.Option[int]                            `json:"tree_depth,omitzero"`
+	MaxEntries     algebraic.Option[int]                            `json:"max_entries,omitzero"`
+	IgnorePatterns algebraic.Option[[]string]                       `json:"ignore_patterns,omitzero"`
 	ExpectedAnchor algebraic.Option[ports.RemoteFileAnchor]         `json:"expected_anchor,omitzero"`
 	ExpectedDigest string                                           `json:"expected_digest,omitzero"`
 	Risk           algebraic.Option[security.RiskLevel]             `json:"risk,omitzero"`
@@ -77,6 +85,10 @@ func (r *Registry) fileRead(ctx context.Context, base uctrans.CallBase, args fil
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
+	startLine, endLine, hasRange, err := toolutil.ValidateFileReadLines(args.StartLine, args.EndLine)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
 	res, err := r.transfer.ReadFile(ctx, uctrans.ReadFileRequest{
 		CallBase: base,
 		Path:     rp,
@@ -85,22 +97,37 @@ func (r *Registry) fileRead(ctx context.Context, base uctrans.CallBase, args fil
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
+	isUTF8 := utf8.Valid(res.Content)
 	utf8Content := ""
-	if utf8.Valid(res.Content) {
-		utf8Content = string(res.Content)
+	rawForB64 := res.Content
+	var sliceRes toolutil.FileLineSliceResult
+	if isUTF8 {
+		sliceRes = toolutil.SliceUTF8Lines(string(res.Content), startLine, endLine, hasRange, args.LineNumbers)
+		utf8Content = sliceRes.Content
+		if hasRange || args.LineNumbers {
+			rawForB64 = []byte(utf8Content)
+		}
 	}
 	return protocol.NewToolSuccessResult(struct {
-		Stat       ports.RemoteFileStat `json:"stat"`
-		Digest     security.Digest      `json:"digest"`
-		Content    string               `json:"content,omitzero"`
-		ContentB64 string               `json:"content_b64"`
-		IsUTF8     bool                 `json:"is_utf8"`
+		Stat              ports.RemoteFileStat `json:"stat"`
+		Digest            security.Digest      `json:"digest"`
+		Content           string               `json:"content,omitzero"`
+		ContentB64        string               `json:"content_b64"`
+		IsUTF8            bool                 `json:"is_utf8"`
+		TotalLines        int                  `json:"total_lines,omitzero"`
+		ReturnedStartLine int                  `json:"returned_start_line,omitzero"`
+		ReturnedEndLine   int                  `json:"returned_end_line,omitzero"`
+		Truncated         bool                 `json:"truncated,omitzero"`
 	}{
-		Stat:       res.Stat,
-		Digest:     res.Digest,
-		Content:    utf8Content,
-		ContentB64: base64.StdEncoding.EncodeToString(res.Content),
-		IsUTF8:     utf8.Valid(res.Content),
+		Stat:              res.Stat,
+		Digest:            res.Digest,
+		Content:           utf8Content,
+		ContentB64:        base64.StdEncoding.EncodeToString(rawForB64),
+		IsUTF8:            isUTF8,
+		TotalLines:        sliceRes.TotalLines,
+		ReturnedStartLine: sliceRes.ReturnedStartLine,
+		ReturnedEndLine:   sliceRes.ReturnedEndLine,
+		Truncated:         sliceRes.Truncated,
 	})
 }
 
@@ -146,7 +173,10 @@ func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fi
 	}
 	edits := make([]uctrans.TextEdit, 0, len(args.Edits))
 	for i, e := range args.Edits {
-		te, eErr := uctrans.NewTextEdit(e.OldText, e.NewText, e.ReplaceAll)
+		te, eErr := uctrans.NewTextEditWithOptions(e.OldText, e.NewText, uctrans.TextEditOptions{
+			ReplaceAll:  e.ReplaceAll,
+			FuzzyIndent: e.FuzzyIndent,
+		})
 		if eErr != nil {
 			return protocol.CallToolResult{}, domi18n.WrapS(protocol.ErrInvalidParams, eErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "edits"), domi18n.Int("index", i))
 		}
@@ -167,6 +197,10 @@ func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fi
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
+	var lintWarning string
+	if strings.HasSuffix(strings.ToLower(rp.String()), ".json") {
+		lintWarning = toolutil.LintJSONBytes(res.PatchedContent)
+	}
 	return protocol.NewToolSuccessResult(struct {
 		BeforeStat   ports.RemoteFileStat `json:"before_stat"`
 		AfterStat    ports.RemoteFileStat `json:"after_stat"`
@@ -174,8 +208,9 @@ func (r *Registry) filePatch(ctx context.Context, base uctrans.CallBase, args fi
 		AfterDigest  security.Digest      `json:"after_digest"`
 		Replacements int                  `json:"replacements"`
 		BytesWritten int64                `json:"bytes_written"`
+		LintWarning  string               `json:"lint_warning,omitzero"`
 	}{
-		res.BeforeStat, res.AfterStat, res.BeforeDigest, res.AfterDigest, res.Replacements, res.BytesWritten,
+		res.BeforeStat, res.AfterStat, res.BeforeDigest, res.AfterDigest, res.Replacements, res.BytesWritten, lintWarning,
 	})
 }
 
@@ -184,17 +219,35 @@ func (r *Registry) fileStat(ctx context.Context, base uctrans.CallBase, args fil
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	st, err := r.transfer.Stat(ctx, uctrans.StatRequest{
+	depth, maxEntries, ignorePatterns, err := toolutil.ValidateStatTreeArgs(args.TreeDepth, args.MaxEntries, args.IgnorePatterns)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	if depth == 0 {
+		st, err := r.transfer.Stat(ctx, uctrans.StatRequest{
+			CallBase:       base,
+			Path:           rp,
+			FollowSymlinks: args.FollowSymlinks,
+		})
+		if err != nil {
+			return protocol.CallToolResult{}, err
+		}
+		return protocol.NewToolSuccessResult(struct {
+			Stat ports.RemoteFileStat `json:"stat"`
+		}{st})
+	}
+	treeRes, err := r.transfer.StatTree(ctx, uctrans.StatTreeRequest{
 		CallBase:       base,
 		Path:           rp,
 		FollowSymlinks: args.FollowSymlinks,
+		TreeDepth:      depth,
+		MaxEntries:     maxEntries,
+		IgnorePatterns: ignorePatterns,
 	})
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return protocol.NewToolSuccessResult(struct {
-		Stat ports.RemoteFileStat `json:"stat"`
-	}{st})
+	return toolutil.EncodeStatTreeResult(treeRes, depth)
 }
 
 func (r *Registry) fileRename(ctx context.Context, base uctrans.CallBase, args fileArgs) (protocol.CallToolResult, error) {

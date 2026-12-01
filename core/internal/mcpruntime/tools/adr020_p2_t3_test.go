@@ -1,0 +1,392 @@
+package tools
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+
+	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
+	"github.com/wentf9/xops-cli/core/internal/sim"
+	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+type p2ToolHarness struct {
+	clk        *sim.SimClock
+	rng        *sim.SeededRand
+	bus        *events.SystemBus
+	auditClust *sim.SimAuditCluster
+	auditSink  *sim.SimAuditSink
+	scopedFS   *sim.SimScopedRootFS
+	artRoot    pathalg.LocalDir
+	gate       *gate.Gate
+	reg        *Registry
+}
+
+func newP2ToolHarness(t *testing.T, withArtRoot bool) *p2ToolHarness {
+	t.Helper()
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rng := sim.NewSeededRand(20261201)
+	bus, err := events.NewSystemBus(events.SystemBusConfig{DefaultSubscriberBuffer: 64})
+	if err != nil {
+		t.Fatalf("NewSystemBus: %v", err)
+	}
+	auditClust := sim.NewSimAuditCluster()
+	auditSink, err := auditClust.NewSinkFromEntropy(rng.Fork())
+	if err != nil {
+		t.Fatalf("NewSinkFromEntropy: %v", err)
+	}
+	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{ApprovalThreshold: security.RiskModerate})
+	if err != nil {
+		t.Fatalf("NewGuardrailPolicy: %v", err)
+	}
+	g, err := gate.NewGate(gate.GateConfig{
+		Profile: gate.PolicyProfileStrictAgent, Policy: pol, AuditSink: auditSink, Clock: clk, Entropy: rng.Fork(),
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	scopedFS := sim.NewSimScopedRootFS(clk)
+	artRoot, err := pathalg.ParseLocalDir("/mcp-artifacts")
+	if err != nil {
+		t.Fatalf("ParseLocalDir: %v", err)
+	}
+	var artOpt algebraic.Option[pathalg.LocalDir]
+	if withArtRoot {
+		artOpt = algebraic.Some(artRoot)
+	}
+	reg, err := NewRegistry(RegistryConfig{
+		Gate:         g,
+		ScopedFS:     scopedFS,
+		ArtifactRoot: artOpt,
+		Clock:        clk,
+		SystemBus:    bus,
+	})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	t.Cleanup(func() {
+		reg.CloseEphemeralHandles(context.Background())
+		bus.Close()
+		_ = auditSink.Close()
+	})
+	return &p2ToolHarness{
+		clk: clk, rng: rng, bus: bus, auditClust: auditClust, auditSink: auditSink,
+		scopedFS: scopedFS, artRoot: artRoot, gate: g, reg: reg,
+	}
+}
+
+func decodeToolResultMap(t *testing.T, res protocol.CallToolResult) map[string]any {
+	t.Helper()
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("期望成功工具响应，实际=%+v", res)
+	}
+	var out map[string]any
+	if err := jsonv2.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("Unmarshal tool result: %v", err)
+	}
+	return out
+}
+
+func TestP2T3_ExecFoldLocalArtifactDegradeAndRemoteSpill(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	h := newP2ToolHarness(t, true)
+	completed, err := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	if err != nil {
+		t.Fatalf("NewOutcomeCompleted: %v", err)
+	}
+	payload := strings.Repeat("line-data-0123456789\n", 1200) // ~25 KiB > 16 KiB
+	stdout := toolutil.NewExecCaptureBuffer(toolutil.MaxLocalArtifactBytes)
+	stderr := toolutil.NewExecCaptureBuffer(toolutil.MaxLocalArtifactBytes)
+	_, _ = stdout.Write([]byte(payload))
+
+	// 1. local_artifact 写入 artifactRoot (0600) 并折叠头尾预览。
+	res, err := toolutil.FinalizeLocalOrTruncateResult(toolutil.LocalSpillFinalizeInput{
+		NodeID: "node-a", Outcome: completed, Stdout: stdout, Stderr: stderr,
+		MaxInline: toolutil.DefaultExecMaxInlineBytes, FoldEnabled: true,
+		EffMode: toolutil.SpillModeLocalArtifact, ArtRoot: algebraic.Some(h.artRoot),
+		ScopedFS: h.scopedFS, NextSeq: func() uint64 { return h.reg.artifactSeq.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("FinalizeLocalOrTruncateResult(local_artifact): %v", err)
+	}
+	body := decodeToolResultMap(t, res)
+	if body["folded"] != true || body["spill_mode"] != toolutil.SpillModeLocalArtifact {
+		t.Fatalf("期望 folded=true 且 spill_mode=local_artifact，实际=%+v", body)
+	}
+	artPath, _ := body["artifact_path"].(string)
+	if !strings.HasPrefix(artPath, "exec-") || !strings.HasSuffix(artPath, ".log") {
+		t.Fatalf("artifact_path 格式异常: %q", artPath)
+	}
+	dest, err := pathalg.ParseLocalRootedDest(artPath)
+	if err != nil {
+		t.Fatalf("ParseLocalRootedDest: %v", err)
+	}
+	limits, err := ports.NewReadLimits(1 << 20)
+	if err != nil {
+		t.Fatalf("NewReadLimits: %v", err)
+	}
+	var persisted []byte
+	if err := h.scopedFS.WithRoot(h.artRoot, func(root ports.RootHandle) error {
+		var rErr error
+		persisted, rErr = root.ReadAllBounded(dest, limits)
+		return rErr
+	}); err != nil {
+		t.Fatalf("读取本地制品失败: %v", err)
+	}
+	if string(persisted) != payload {
+		t.Fatalf("本地制品内容长度失配: got=%d want=%d", len(persisted), len(payload))
+	}
+
+	// 2. artifactRoot 为 None 时优雅降级为 truncate_only。
+	hNoArt := newP2ToolHarness(t, false)
+	effMode, opt := toolutil.EffectiveLocalSpillMode(toolutil.SpillModeLocalArtifact, hNoArt.scopedFS, algebraic.None[pathalg.LocalDir]())
+	if effMode != toolutil.SpillModeTruncateOnly || opt.IsSome() {
+		t.Fatalf("artifactRoot 缺席必须降级为 truncate_only，实际=(%q, %v)", effMode, opt.IsSome())
+	}
+
+	// 3. remote_cache 后置非致命 spill_error 必须完整保留 ExecutionOutcome、artifact_id 与折叠预览。
+	resRem, err := toolutil.FinalizeRemoteSpillResult("node-a", ucsess.ExecSpillResult{
+		Outcome: completed,
+		Spill: ucsess.RemoteSpillResult{
+			ArtifactID: "deadbeef01234567",
+			SpillError: ports.ErrSymlinkRejected,
+		},
+	}, stdout, stderr, 2048)
+	if err != nil {
+		t.Fatalf("FinalizeRemoteSpillResult: %v", err)
+	}
+	remBody := decodeToolResultMap(t, resRem)
+	if remBody["folded"] != true || remBody["artifact_id"] != "deadbeef01234567" || remBody["spill_error"] == nil {
+		t.Fatalf("remote_cache 非致命 spill_error 响应失配: %+v", remBody)
+	}
+}
+
+func TestP2T3_FileSliceAndJSONLint(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	s, e, hasRange, err := toolutil.ValidateFileReadLines(algebraic.Some(2), algebraic.Some(3))
+	if err != nil || !hasRange || s != 2 || e != 3 {
+		t.Fatalf("ValidateFileReadLines 失败: (%d,%d,%v,%v)", s, e, hasRange, err)
+	}
+	if _, _, _, err := toolutil.ValidateFileReadLines(algebraic.Some(4), algebraic.Some(2)); !errors.Is(err, protocol.ErrInvalidParams) {
+		t.Fatalf("end_line < start_line 须返 ErrInvalidParams，实际=%v", err)
+	}
+	sl := toolutil.SliceUTF8Lines("alpha\nbeta\ngamma\ndelta\n", 2, 3, true, true)
+	if sl.TotalLines != 4 || sl.ReturnedStartLine != 2 || sl.ReturnedEndLine != 3 || !sl.Truncated || sl.Content != "2: beta\n3: gamma" {
+		t.Fatalf("SliceUTF8Lines 结果失配: %+v", sl)
+	}
+	if warn := toolutil.LintJSONBytes([]byte(`{"ok":true}`)); warn != "" {
+		t.Fatalf("合法 JSON 不应返回 lint_warning: %q", warn)
+	}
+	if warn := toolutil.LintJSONBytes([]byte(`{"ok":true} trailing`)); warn == "" {
+		t.Fatal("带尾部垃圾的 JSON 须返回非空 lint_warning")
+	}
+	if warn := toolutil.LintJSONBytes([]byte(`{"broken":`)); warn == "" {
+		t.Fatal("非法 JSON 须返回非空 lint_warning")
+	}
+}
+
+func runTunnelIdemWorker(ctx context.Context, reg *Registry, creates *atomic.Int32, slot *string) error {
+	cached, hit, lease, err := reg.acquireTunnelIdemSlot(ctx, "req-concurrent-1", "digest-aaa")
+	if err != nil {
+		return err
+	}
+	if hit {
+		*slot = cached.Content[0].Text
+		return nil
+	}
+	defer lease.abortIfPending()
+	creates.Add(1)
+	res, err := protocol.NewToolSuccessResult(map[string]any{"handle_token": "tok-1"})
+	if err != nil {
+		return err
+	}
+	reg.mu.Lock()
+	lease.commitLocked("tok-1", "", res)
+	reg.mu.Unlock()
+	*slot = res.Content[0].Text
+	return nil
+}
+
+func TestP2T3_TunnelIdempotencyConcurrencyDriftAndClosed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	h := newP2ToolHarness(t, false)
+	ctx := context.Background()
+
+	// 1. 并发 8 协程以同一 request_id + specDigest 竞争进入：仅允许 1 次真实创建，其余 7 协程共享同一结果。
+	var creates atomic.Int32
+	results := make([]string, 8)
+	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		for i := range 8 {
+			idx := i
+			if gErr := n.Go(func(gCtx context.Context) error {
+				return runTunnelIdemWorker(gCtx, h.reg, &creates, &results[idx])
+			}); gErr != nil {
+				return gErr
+			}
+		}
+		return nil
+	})
+	if err != nil || creates.Load() != 1 {
+		t.Fatalf("concurrent acquireTunnelIdemSlot: creates=%d err=%v", creates.Load(), err)
+	}
+	for i, got := range results {
+		if got != results[0] || !strings.Contains(got, "tok-1") {
+			t.Fatalf("结果[%d] 未命中幂等缓存: got=%q want=%q", i, got, results[0])
+		}
+	}
+
+	// 2. specDigest 漂移必须立即返回 protocol.ErrInvalidParams。
+	if _, _, _, err := h.reg.acquireTunnelIdemSlot(ctx, "req-concurrent-1", "digest-drifted"); !errors.Is(err, protocol.ErrInvalidParams) {
+		t.Fatalf("specDigest 漂移期望 ErrInvalidParams，实际=%v", err)
+	}
+
+	// 3. 句柄关闭后再次使用同一 request_id 返回终态错误。
+	h.reg.mu.Lock()
+	h.reg.tunnelMeta["tok-1"] = &tunnelMetaRecord{kind: toolutil.TunnelKindForward, handleToken: "tok-1", requestID: "req-concurrent-1"}
+	h.reg.markTunnelHandleClosedLocked("tok-1")
+	h.reg.mu.Unlock()
+	if _, _, _, err := h.reg.acquireTunnelIdemSlot(ctx, "req-concurrent-1", "digest-aaa"); !errors.Is(err, ErrHandleNotFound) {
+		t.Fatalf("已关闭 request_id 期望终态错误，实际=%v", err)
+	}
+}
+
+func mustTestTunnelHandle(t *testing.T, rng *sim.SeededRand, gen uint64) plan.ManagedHandle[plan.KindTunnel] {
+	t.Helper()
+	hid, err := plan.NewHandleIDFrom(rng.Fork())
+	if err != nil {
+		t.Fatalf("NewHandleID: %v", err)
+	}
+	rawDig := security.DigestBytes([]byte("plan-p2-t3"))
+	pDig, err := plan.ParsePlanDigest(rawDig.String())
+	if err != nil {
+		t.Fatalf("ParsePlanDigest: %v", err)
+	}
+	bind, err := security.NewOperationBinding(security.OperationBindingSpec{
+		Capability: security.CapabilityKindOf[security.CapTunnel](), Tool: protocol.ToolNameTunnel, Action: "start_forward", NodeID: "n1",
+		PlanDigest: algebraic.Some(rawDig),
+	})
+	if err != nil {
+		t.Fatalf("NewOperationBinding: %v", err)
+	}
+	h, err := plan.NewManagedHandle[plan.KindTunnel](hid, gen, pDig, bind)
+	if err != nil {
+		t.Fatalf("NewManagedHandle: %v", err)
+	}
+	return h
+}
+
+func waitTunnelTTLExpiredDiagnostic(t *testing.T, sub *events.SystemSubscription) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for {
+		ev, ok, err := sub.Next(waitCtx)
+		if !ok || err != nil {
+			t.Fatalf("等待 SystemBus tunnel_ttl_expired 事件失败: ok=%v err=%v", ok, err)
+		}
+		if dEv, okD := ev.(*events.DiagnosticEvent); okD && dEv.Code() == "tunnel_ttl_expired" {
+			return
+		}
+	}
+}
+
+func assertTunnelTTLExpireAudited(t *testing.T, entries []ports.AuditEntry) {
+	t.Helper()
+	for _, entry := range entries {
+		b := entry.Binding()
+		if b.IsValid() && b.Tool() == protocol.ToolNameTunnel && b.Action() == "ttl_expire" {
+			return
+		}
+	}
+	t.Fatal("TTL 到期必须向 AuditSink 写入 CapTunnel ttl_expire 审计记录")
+}
+
+func TestP2T3_TunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	h := newP2ToolHarness(t, false)
+	sub, err := h.bus.Subscribe()
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	fwdH := mustTestTunnelHandle(t, h.rng, 1)
+	spec, err := ports.NewForwardSpec(ports.ForwardLocal, "127.0.0.1:8080", "10.0.0.1:80")
+	if err != nil {
+		t.Fatalf("NewForwardSpec: %v", err)
+	}
+	tok := fwdH.String()
+	now := h.clk.Now().UTC()
+
+	h.reg.mu.Lock()
+	h.reg.tunnelHandles[tok] = fwdH
+	meta := &tunnelMetaRecord{
+		kind: toolutil.TunnelKindForward, handleToken: tok, target: "n1", nodeID: "n1",
+		spec: &spec, boundAddr: "127.0.0.1:8080", createdAt: now, expiresAt: now.Add(30 * time.Second),
+		requestID: "req-ttl-1",
+	}
+	h.reg.tunnelMeta[tok] = meta
+	h.reg.tunnelIdem["req-ttl-1"] = &tunnelIdemRecord{
+		state: tunnelIdemActive, specDigest: "dig-ttl", handleToken: tok, doneCh: make(chan struct{}),
+	}
+	if err := h.reg.scheduleTunnelTTLLocked(meta, 30); err != nil {
+		h.reg.mu.Unlock()
+		t.Fatalf("scheduleTunnelTTLLocked: %v", err)
+	}
+	h.reg.mu.Unlock()
+
+	listRes, err := h.reg.tunnelList()
+	if err != nil {
+		t.Fatalf("tunnelList: %v", err)
+	}
+	tunnels, _ := decodeToolResultMap(t, listRes)["tunnels"].([]any)
+	if len(tunnels) != 1 {
+		t.Fatalf("到期前期望 1 条活跃隧道，实际=%d", len(tunnels))
+	}
+
+	h.clk.Advance(31 * time.Second)
+	waitTunnelTTLExpiredDiagnostic(t, sub)
+	if _, _, _, err := h.reg.acquireTunnelIdemSlot(context.Background(), "req-ttl-1", "dig-ttl"); !errors.Is(err, ErrHandleNotFound) {
+		t.Fatalf("TTL 到期后 request_id 须转为终态关闭，实际=%v", err)
+	}
+	assertTunnelTTLExpireAudited(t, h.auditClust.Entries())
+
+	fwdH2 := mustTestTunnelHandle(t, h.rng, 2)
+	h.reg.mu.Lock()
+	h.reg.tunnelHandles[fwdH2.String()] = fwdH2
+	meta2 := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, handleToken: fwdH2.String(), target: "n1", nodeID: "n1"}
+	h.reg.tunnelMeta[fwdH2.String()] = meta2
+	if err := h.reg.scheduleTunnelTTLLocked(meta2, 3600); err != nil {
+		h.reg.mu.Unlock()
+		t.Fatalf("scheduleTunnelTTLLocked 2: %v", err)
+	}
+	h.reg.mu.Unlock()
+	h.reg.ClearTrackedHandles()
+
+	var zeroPlan plan.PlanDigest
+	var emptyPol option.EffectivePolicy
+	d1 := toolutil.ComputeMuxSpecDigest("n1", zeroPlan, "/s", "yes", "60s", emptyPol, 10)
+	d2 := toolutil.ComputeMuxSpecDigest("n1", zeroPlan, "/s", "yes", "60s", emptyPol, 20)
+	if d1 == d2 {
+		t.Fatal("ComputeMuxSpecDigest 必须绑定 ttl_seconds 维度")
+	}
+	_ = jsontext.Value(nil)
+}

@@ -33,12 +33,13 @@ type (
 
 // ResolvedPorts 保存经默认补齐后的全部协议出站端口实例（含物理隔离的 MCPForwarder）。
 type ResolvedPorts struct {
-	KeySigner    ports.KeySignerPort
-	Escalator    ports.PrivilegeEscalationPort
-	ShellProbe   ports.ShellProbePort
-	Forwarder    ports.ForwarderPort
-	MCPForwarder ports.ForwarderPort
-	MuxSocket    ports.MuxSocketPort
+	KeySigner          ports.KeySignerPort
+	Escalator          ports.PrivilegeEscalationPort
+	PrivilegedRemoteFS ports.PrivilegedRemoteFSPort
+	ShellProbe         ports.ShellProbePort
+	Forwarder          ports.ForwarderPort
+	MCPForwarder       ports.ForwarderPort
+	MuxSocket          ports.MuxSocketPort
 }
 
 // PortsWireInput 封装装配默认协议端口与真实拨号链所需的全量配置参数。
@@ -67,6 +68,7 @@ type PortsWireInput struct {
 	AllowNativeUncheckedSessions bool
 	NativeMuxAuth                *NativeMuxAuthHub
 	PrivilegeEscalation          ports.PrivilegeEscalationPort
+	PrivilegedRemoteFS           ports.PrivilegedRemoteFSPort
 	ShellProbe                   ports.ShellProbePort
 	Forwarder                    ports.ForwarderPort
 	TUNDevice                    ports.TUNDevicePort
@@ -82,56 +84,90 @@ type PortsWireInput struct {
 
 // ResolveDefaultPorts 为未显式注入的可选协议端口装配真实 sshnet/* 生产默认实现。
 func ResolveDefaultPorts(in PortsWireInput) (rp ResolvedPorts, err error) {
-	rp.KeySigner = in.KeySigner
-	if rp.KeySigner == nil && (in.OperatorReadFS != nil || in.Agent != nil) {
-		if rp.KeySigner, err = dial.NewKeySigner(dial.KeySignerConfig{
-			ReadFS: in.OperatorReadFS, Vault: in.Vault, Agent: in.Agent, Env: in.Env, Entropy: in.Entropy,
-		}); err != nil {
-			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/dial/keysigner", err)
-		}
+	if rp.KeySigner, err = resolveDefaultKeySigner(in); err != nil {
+		return ResolvedPorts{}, err
 	}
-	rp.Escalator = in.PrivilegeEscalation
-	if rp.Escalator == nil {
-		if rp.Escalator, err = priv.NewEscalator(priv.Config{Entropy: in.Entropy, Clock: in.Clock}); err != nil {
-			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/priv", err)
-		}
+	if rp.Escalator, rp.PrivilegedRemoteFS, rp.ShellProbe, err = resolvePrivAndProbePorts(in); err != nil {
+		return ResolvedPorts{}, err
 	}
-	rp.ShellProbe = in.ShellProbe
-	if rp.ShellProbe == nil {
-		if rp.ShellProbe, err = probe.NewProber(probe.Config{}); err != nil {
-			return ResolvedPorts{}, engineutil.WrapInitErr("sshnet/probe", err)
-		}
-	}
-	rp.Forwarder = in.Forwarder
-	rp.MCPForwarder = in.Forwarder
-	if rp.Forwarder == nil {
-		rp.Forwarder = forward.NewForwarder(forward.Config{
-			TUNDevice: in.TUNDevice, AllowGatewayPorts: in.ForwardAllowGatewayPorts,
-			ReplaceStaleUnix: in.ForwardReplaceStaleUnix, DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
-		})
-		// MCP 独立受限转发器：无论 Engine 是否放开 ForwardAllowGatewayPorts / ForwardReplaceStaleUnix，均锁定回环与禁删既有路径（ADR-019 v2.2 S3-Q1）。
-		rp.MCPForwarder = forward.NewForwarder(forward.Config{
-			TUNDevice: in.TUNDevice, GatewayPorts: option.GatewayPortsNo,
-			AllowGatewayPorts: false, ReplaceStaleUnix: false,
-			DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
-		})
-	}
-	rp.MuxSocket = in.MuxSocket
-	if rp.MuxSocket == nil {
-		muxCfg := mux.Config{
-			Clock:              in.Clock,
-			OnSocketActivity:   in.OnMuxSocketActivity,
-			DiagnosticSink:     in.DiagnosticSink,
-			Terminal:           in.Terminal,
-			ForwardAgentPolicy: mux.ForwardAgentPolicy{DisallowForwardAgent: in.DisallowForwardAgent},
-		}
-		if in.NativeMuxAuth != nil {
-			muxCfg.WithAuthorizedNativeSession = in.NativeMuxAuth.WithAuthorizedSession
-			muxCfg.WithAuthorizedNativeStdioFwd = in.NativeMuxAuth.WithAuthorizedStdioFwd
-		}
-		rp.MuxSocket = mux.NewMuxSocket(muxCfg)
-	}
+	rp.Forwarder, rp.MCPForwarder = resolveForwarderPorts(in)
+	rp.MuxSocket = resolveMuxSocketPort(in)
 	return rp, nil
+}
+
+func resolveDefaultKeySigner(in PortsWireInput) (ports.KeySignerPort, error) {
+	if in.KeySigner != nil || (in.OperatorReadFS == nil && in.Agent == nil) {
+		return in.KeySigner, nil
+	}
+	ks, err := dial.NewKeySigner(dial.KeySignerConfig{
+		ReadFS: in.OperatorReadFS, Vault: in.Vault, Agent: in.Agent, Env: in.Env, Entropy: in.Entropy,
+	})
+	if err != nil {
+		return nil, engineutil.WrapInitErr("sshnet/dial/keysigner", err)
+	}
+	return ks, nil
+}
+
+func resolvePrivAndProbePorts(in PortsWireInput) (ports.PrivilegeEscalationPort, ports.PrivilegedRemoteFSPort, ports.ShellProbePort, error) {
+	esc := in.PrivilegeEscalation
+	if esc == nil {
+		var err error
+		if esc, err = priv.NewEscalator(priv.Config{Entropy: in.Entropy, Clock: in.Clock}); err != nil {
+			return nil, nil, nil, engineutil.WrapInitErr("sshnet/priv", err)
+		}
+	}
+	privRFS := in.PrivilegedRemoteFS
+	if privRFS == nil {
+		if privStream, ok := esc.(ports.PrivilegedStreamPort); ok {
+			var err error
+			if privRFS, err = sftp.NewPrivilegedRemoteFSOpener(privStream, sftp.Config{}); err != nil {
+				return nil, nil, nil, engineutil.WrapInitErr("sshnet/sftp/privileged", err)
+			}
+		}
+	}
+	shProbe := in.ShellProbe
+	if shProbe == nil {
+		var err error
+		if shProbe, err = probe.NewProber(probe.Config{}); err != nil {
+			return nil, nil, nil, engineutil.WrapInitErr("sshnet/probe", err)
+		}
+	}
+	return esc, privRFS, shProbe, nil
+}
+
+func resolveForwarderPorts(in PortsWireInput) (ports.ForwarderPort, ports.ForwarderPort) {
+	if in.Forwarder != nil {
+		return in.Forwarder, in.Forwarder
+	}
+	fwd := forward.NewForwarder(forward.Config{
+		TUNDevice: in.TUNDevice, AllowGatewayPorts: in.ForwardAllowGatewayPorts,
+		ReplaceStaleUnix: in.ForwardReplaceStaleUnix, DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
+	})
+	// MCP 独立受限转发器：无论 Engine 是否放开 ForwardAllowGatewayPorts / ForwardReplaceStaleUnix，均锁定回环与禁删既有路径（ADR-019 v2.2 S3-Q1）。
+	mcpFwd := forward.NewForwarder(forward.Config{
+		TUNDevice: in.TUNDevice, GatewayPorts: option.GatewayPortsNo,
+		AllowGatewayPorts: false, ReplaceStaleUnix: false,
+		DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
+	})
+	return fwd, mcpFwd
+}
+
+func resolveMuxSocketPort(in PortsWireInput) ports.MuxSocketPort {
+	if in.MuxSocket != nil {
+		return in.MuxSocket
+	}
+	muxCfg := mux.Config{
+		Clock:              in.Clock,
+		OnSocketActivity:   in.OnMuxSocketActivity,
+		DiagnosticSink:     in.DiagnosticSink,
+		Terminal:           in.Terminal,
+		ForwardAgentPolicy: mux.ForwardAgentPolicy{DisallowForwardAgent: in.DisallowForwardAgent},
+	}
+	if in.NativeMuxAuth != nil {
+		muxCfg.WithAuthorizedNativeSession = in.NativeMuxAuth.WithAuthorizedSession
+		muxCfg.WithAuthorizedNativeStdioFwd = in.NativeMuxAuth.WithAuthorizedStdioFwd
+	}
+	return mux.NewMuxSocket(muxCfg)
 }
 
 // BuildDialerPort 构造完整拨号器链（含主机信任观测器、透明 ControlMaster 客户端复用与可选 RemoteFS 覆写）。

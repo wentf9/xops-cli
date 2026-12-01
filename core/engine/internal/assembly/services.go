@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -37,6 +38,7 @@ type ServicesWireInput struct {
 	Clock                        ports.Clock
 	Entropy                      ports.Entropy
 	ScopedFS                     ports.ScopedRootFS
+	PermissionTightener          ports.PermissionTightener
 	OperatorReadFS               ports.OperatorReadFS
 	Env                          ports.EnvPort
 	Terminal                     ports.TerminalPort
@@ -50,6 +52,12 @@ type ServicesWireInput struct {
 	VaultControl                 ports.VaultControlPort
 	VaultControlRouter           ports.VaultControlRouter
 	RequireExplicitVaultStore    bool
+	VaultUnlockConfigSyncer      uccred.VaultUnlockConfigSyncer
+	DefaultVaultStore            string
+	DoctorConfigDir              algebraic.Option[pathalg.LocalDir]
+	DoctorConfigFile             algebraic.Option[pathalg.LocalRootedDest]
+	DoctorVaultDirs              []uccred.VaultDirSpec
+	DoctorRunDir                 algebraic.Option[pathalg.LocalDir]
 	InventoryStore               ports.InventoryStore
 	JournalStore                 ports.JournalStore
 	Importers                    []ports.FormatImporter
@@ -89,10 +97,21 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 	var err error
 	bridge := &pendingRefBridge{}
 	if in.Vault != nil {
+		tightener := in.PermissionTightener
+		if tightener == nil && in.ScopedFS != nil {
+			if t, ok := in.ScopedFS.(ports.PermissionTightener); ok {
+				tightener = t
+			}
+		}
 		if out.Credential, err = uccred.NewService(uccred.ServiceConfig{
 			Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl, VaultControlRouter: in.VaultControlRouter,
-			RequireExplicitVaultStore: in.RequireExplicitVaultStore, KnownStores: in.KnownStores,
+			RequireExplicitVaultStore: in.RequireExplicitVaultStore, VaultUnlockConfigSyncer: in.VaultUnlockConfigSyncer,
+			DefaultVaultStore: in.DefaultVaultStore, KnownStores: in.KnownStores,
 			Store: in.InventoryStore, Interaction: in.Interaction, Clock: in.Clock, Entropy: in.Entropy, PendingRefs: bridge,
+			ScopedFS: in.ScopedFS, PermissionTightener: tightener, KeySigner: in.Ports.KeySigner,
+			AuditReconcile: in.Gate.ReconcileCrashedAudits,
+			HomeDir:        in.DoctorConfigDir, ConfigFile: in.DoctorConfigFile,
+			VaultDirs: in.DoctorVaultDirs, RunDir: in.DoctorRunDir,
 		}); err != nil {
 			return AssembledServices{}, engineutil.WrapInitErr("credential service", err)
 		}
@@ -151,7 +170,9 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err error) {
 	if out.Transfer, err = uctrans.NewService(uctrans.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Entropy: in.Entropy, ScopedFS: in.ScopedFS,
-		OperatorReadFS: in.OperatorReadFS, Journals: in.JournalStore, SystemBus: in.Bus,
+		OperatorReadFS: in.OperatorReadFS, Journals: in.JournalStore,
+		PrivilegedRemoteFS: in.Ports.PrivilegedRemoteFS, Vault: in.Vault, Interaction: in.Interaction,
+		SystemBus:        in.Bus,
 		DefaultChunkSize: in.TransferDefaultChunkSize, DefaultMaxReadBytes: in.TransferDefaultMaxReadBytes, DefaultConcurrency: in.TransferDefaultConcurrency,
 	}); err != nil {
 		return engineutil.WrapInitErr("transfer service", err)

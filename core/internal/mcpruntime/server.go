@@ -228,6 +228,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		DiagnosticSink: cfg.DiagnosticSink,
 		TransferRoot:   cfg.TransferRoot,
 		ArtifactRoot:   cfg.ArtifactRoot,
+		Clock:          cfg.Clock,
+		SystemBus:      cfg.SystemBus,
 		MaxHandles:     cfg.MaxTrackedHandles,
 	})
 	if err != nil {
@@ -389,6 +391,7 @@ func (s *Server) Close(ctx context.Context) error {
 		if waitCh != nil {
 			select {
 			case <-waitCh:
+				s.registry.CloseEphemeralHandles(ctx)
 			case <-ctx.Done():
 				s.closeErr = ctx.Err()
 			}

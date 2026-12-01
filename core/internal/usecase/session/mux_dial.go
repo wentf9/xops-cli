@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -97,6 +98,7 @@ func (s *Service) runSessionOnMuxConn(
 	targetHop plan.HopSpec,
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	authBinding security.OperationBinding,
 	emitter *sessplan.OperationEmitter,
 	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
@@ -111,7 +113,12 @@ func (s *Service) runSessionOnMuxConn(
 	if prov, ok := muxConn.(ports.ActiveChannelSnapshotProvider); ok {
 		channels = prov
 	}
-	return s.runSessionWithOpener(ctx, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
+	out, err := s.runSessionWithOpener(ctx, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, emitter, onConnected)
+	if spec.spillPlan.Enabled && spec.spillResult != nil {
+		strictVerify := s.cfg.Gate.Profile() != gate.PolicyProfileDirectOperator
+		*spec.spillResult = sesspriv.PerformPostExecRemoteSpill(ctx, muxConn, authBinding, strictVerify, spec.spillPlan, spec.spillCap)
+	}
+	return out, err
 }
 
 func (s *Service) validateMuxBaseCall(ctx context.Context, connPlan plan.SealedConnectionPlan, risk algebraic.Option[security.RiskLevel]) error {

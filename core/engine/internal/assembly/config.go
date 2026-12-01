@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -43,6 +44,7 @@ type Config struct {
 
 	// 双模态本地文件系统与主机信任库（未注入 HostTrust 时必须提供 ScopedFS 以装配真实 KnownHostsDB）。
 	ScopedFS               ports.ScopedRootFS
+	PermissionTightener    ports.PermissionTightener // 可选：句柄级最小权限收敛端口（为 nil 且 ScopedFS 实现该端口时自动接线，ADR-020）
 	OperatorReadFS         ports.OperatorReadFS
 	HostTrust              ports.HostTrustPort
 	KnownHostsDir, HomeDir algebraic.Option[pathalg.LocalDir]
@@ -64,8 +66,14 @@ type Config struct {
 	KeySigner                 ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
 	Agent                     ports.SSHAgentPort
 	VaultControl              ports.VaultControlPort
-	VaultControlRouter        ports.VaultControlRouter // 可选：按存储名路由的多离线凭据库控制面路由器（与 VaultControl 向后兼容共存）
-	RequireExplicitVaultStore bool                     // 可选：为 true 且 VaultControl==nil 时，缺省空 Store 强制返回 ErrInvalidRequest 要求显式 --store
+	VaultControlRouter        ports.VaultControlRouter       // 可选：按存储名路由的多离线凭据库控制面路由器（与 VaultControl 向后兼容共存）
+	RequireExplicitVaultStore bool                           // 可选：为 true 且 VaultControl==nil 时，缺省空 Store 强制返回 ErrInvalidRequest 要求显式 --store
+	VaultUnlockConfigSyncer   uccred.VaultUnlockConfigSyncer // 可选：Rewrap 切换解锁模式后 CAS 同步持久化配置（ADR-020）
+	DefaultVaultStore         string                         // 可选：默认凭据库逻辑名称（供 Rewrap 配置同步与 DoctorFix 使用）
+	DoctorConfigDir           algebraic.Option[pathalg.LocalDir]
+	DoctorConfigFile          algebraic.Option[pathalg.LocalRootedDest]
+	DoctorVaultDirs           []uccred.VaultDirSpec
+	DoctorRunDir              algebraic.Option[pathalg.LocalDir]
 	InventoryStore            ports.InventoryStore
 	JournalStore              ports.JournalStore
 	Importers                 []ports.FormatImporter
@@ -74,6 +82,7 @@ type Config struct {
 	DefaultExecution          algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
 	LegacyConfigDetectedPath  string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（无论 config.yaml 是否存在均注入供 Doctor 共存诊断；纯数据，引擎不触旧文件）
 	PrivilegeEscalation       ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
+	PrivilegedRemoteFS        ports.PrivilegedRemoteFSPort              // 为 nil 且 Escalator 满足 PrivilegedStreamPort 时默认装配 sshnet/sftp.NewPrivilegedRemoteFSOpener（ADR-020）
 	ShellProbe                ports.ShellProbePort                      // 为 nil 时默认装配真实 sshnet/probe.NewProber
 	Forwarder                 ports.ForwarderPort                       // 为 nil 时默认装配真实 sshnet/forward.NewForwarder
 	TUNDevice                 ports.TUNDevicePort
@@ -134,7 +143,7 @@ func ToPortsWireInput(cfg Config, activity *MuxActivityHub, disallowFA, allowNat
 		Interaction: cfg.Interaction, Vault: cfg.Vault, KeySigner: cfg.KeySigner, Agent: cfg.Agent,
 		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA, GlobalOptions: cfg.GlobalOptions,
 		AllowNativeUncheckedSessions: allowNative, NativeMuxAuth: nativeAuth,
-		PrivilegeEscalation: cfg.PrivilegeEscalation, ShellProbe: cfg.ShellProbe, Forwarder: cfg.Forwarder,
+		PrivilegeEscalation: cfg.PrivilegeEscalation, PrivilegedRemoteFS: cfg.PrivilegedRemoteFS, ShellProbe: cfg.ShellProbe, Forwarder: cfg.Forwarder,
 		TUNDevice: cfg.TUNDevice, MuxSocket: cfg.MuxSocket, Dialer: cfg.Dialer,
 		RemoteFS: cfg.RemoteFS, DialContext: cfg.DialContext,
 		ClientVersion: cfg.ClientVersion, ForwardAllowGatewayPorts: cfg.ForwardAllowGatewayPorts,
@@ -155,11 +164,15 @@ func ToPoolConfigInput(cfg Config, d ports.DialerPort, bus *events.SystemBus) en
 func ToServicesWireInput(cfg Config, g *gate.Gate, p *pool.Pool, bus *events.SystemBus, rp ResolvedPorts, disallowFA bool) ServicesWireInput {
 	return ServicesWireInput{
 		Gate: g, Pool: p, Bus: bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
-		ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
+		ScopedFS: cfg.ScopedFS, PermissionTightener: cfg.PermissionTightener, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
 		Process: cfg.Process, OpenSSH: cfg.OpenSSH, CanonicalResolver: cfg.CanonicalResolver,
 		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA,
 		Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
-		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore, InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
+		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore,
+		VaultUnlockConfigSyncer: cfg.VaultUnlockConfigSyncer, DefaultVaultStore: cfg.DefaultVaultStore,
+		DoctorConfigDir: cfg.DoctorConfigDir, DoctorConfigFile: cfg.DoctorConfigFile,
+		DoctorVaultDirs: cfg.DoctorVaultDirs, DoctorRunDir: cfg.DoctorRunDir,
+		InventoryStore: cfg.InventoryStore, JournalStore: cfg.JournalStore,
 		Importers: cfg.Importers, KnownStores: cfg.KnownStores, DefaultEnrollTTL: cfg.DefaultEnrollTTL,
 		DefaultExecution: cfg.DefaultExecution, LegacyConfigDetectedPath: cfg.LegacyConfigDetectedPath,
 		TUNDevice: cfg.TUNDevice, GlobalOptions: cfg.GlobalOptions, MaxJumpDepth: cfg.MaxJumpDepth,

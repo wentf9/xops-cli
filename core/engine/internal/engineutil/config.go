@@ -20,6 +20,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -292,6 +293,52 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 			return nil, domi18n.WrapSentinel(ErrInvalidRequest, err)
 		}
 		out = append(out, tn)
+	}
+	return out, nil
+}
+
+func hasTransferPrivSubField(priv uctrans.PrivilegeOptions) bool {
+	return priv.TargetUser.IsSome() || priv.PasswordRef.IsSome() || priv.PromptPassword || priv.SFTPServerPath.IsSome() || priv.Timeout.IsSome()
+}
+
+// InheritTransferPrivilege 为远端直转/批量 SCP 继承节点级提权策略与密码引用（ADR-020 v1.2 §2.2.2）：
+// 仅当调用方未显式设置 Policy 且无冲突子字段时继承节点 Policy（显式 PrivilegePolicyNone 仍可退出）；
+// 当生效提权且未指定 PasswordRef/PromptPassword 时继承节点 PrivilegePasswordRef。
+func InheritTransferPrivilege(priv uctrans.PrivilegeOptions, target ucinv.ResolvedTarget) uctrans.PrivilegeOptions {
+	if priv.Policy.IsNone() && !hasTransferPrivSubField(priv) {
+		priv.Policy = target.Privilege()
+	}
+	if priv.IsActive() && priv.PasswordRef.IsNone() && !priv.PromptPassword {
+		priv.PasswordRef = target.PrivilegePasswordRef()
+	}
+	return priv
+}
+
+// ToBatchSCPTargets 将公开 BatchSCPTarget 切片转换为 transfer.BatchSCPTarget（使用确定性 SynthesizeTargetNodeID，
+// 并按节点级默认继承 PrivilegePolicy 与 PrivilegePasswordRef，顶层 defaultPriv 优先于节点默认 Policy）。
+func ToBatchSCPTargets(targets []BatchSCPTarget, defaultPriv uctrans.PrivilegeOptions) ([]uctrans.BatchSCPTarget, error) {
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	out := make([]uctrans.BatchSCPTarget, 0, len(targets))
+	for i, item := range targets {
+		if !item.Target.IsValid() {
+			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
+		}
+		nid, err := mcptools.SynthesizeTargetNodeID(item.Target.NodeID(), item.Target.OriginKind(), item.Target.Plan())
+		if err != nil {
+			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", item.Target.NodeID()))
+		}
+		priv := item.Privilege
+		if priv.Policy.IsNone() && !hasTransferPrivSubField(priv) && defaultPriv.Policy.IsSome() {
+			priv = defaultPriv
+		}
+		priv = InheritTransferPrivilege(priv, item.Target)
+		out = append(out, uctrans.BatchSCPTarget{
+			NodeID:    nid,
+			Plan:      item.Target.Plan(),
+			Privilege: priv,
+		})
 	}
 	return out, nil
 }

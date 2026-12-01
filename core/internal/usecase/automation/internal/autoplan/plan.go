@@ -248,10 +248,21 @@ func ResolvePlaybookTimeout(reqTimeout algebraic.Option[algebraic.Duration], set
 	return algebraic.None[algebraic.Duration]()
 }
 
-// EffectiveBatchCommand 按 ExecutionOverride > Node > Global > server 优先级派生节点级命令计划：
-// 若显式提供 ExecutionOverride，则无论其是否为默认 server 配置均强制生效（压过 Node 与 Global）；
-// 否则仅当 base 使用默认 server 配置时按 Node > Global > server 继承，非 server 显式 base 配置维持原样。
+// EffectiveBatchCommand 按 ExecutionOverride > Node > Global > server 优先级派生节点级命令/脚本计划：
+//   - PlanKindCommand：显式 ExecutionOverride 压过 Node/Global，否则仅当 base 为 server 默认配置时按继承链派生；
+//   - PlanKindScript：拒绝 PTY，若需改写配置则经 ResolveScriptProfile 升格 server 解释器，或当 base 外层方言未知时继承节点外层方言。
 func EffectiveBatchCommand(base execution.CommandPlan, overrideProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
+	switch base.Kind() {
+	case execution.PlanKindCommand:
+		return effectiveBatchCommandMode(base, overrideProf, nodeProf, globalProf)
+	case execution.PlanKindScript:
+		return effectiveBatchScriptMode(base, overrideProf, nodeProf, globalProf)
+	default:
+		return ZeroVal[execution.CommandPlan](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CommandPlan.Kind"))
+	}
+}
+
+func effectiveBatchCommandMode(base execution.CommandPlan, overrideProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
 	var prof execution.LaunchProfile
 	if ov, hasOverride := overrideProf.Get(); hasOverride {
 		prof = ov
@@ -270,6 +281,31 @@ func EffectiveBatchCommand(base execution.CommandPlan, overrideProf, nodeProf, g
 		WorkDir: base.WorkDir(), Env: base.Env(), Timeout: base.Timeout(),
 		MaxOutputBytes: algebraic.Some(base.MaxOutputBytes()), PTY: base.PTY(),
 	})
+}
+
+func effectiveBatchScriptMode(base execution.CommandPlan, overrideProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
+	if base.PTY() {
+		return ZeroVal[execution.CommandPlan](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "PlanKindScript"), domi18n.Str("second", "PTY"))
+	}
+	none := algebraic.None[execution.LaunchProfile]()
+	if overrideProf.IsSome() {
+		prof := ResolveScriptProfile(overrideProf, none, none, nodeProf, globalProf)
+		if prof.Equal(base.Profile()) {
+			return base, nil
+		}
+		return execution.NewCommandPlan(execution.CommandPlanSpec{
+			Kind: execution.PlanKindScript, Profile: prof, Command: base.Command(), Argv: base.Argv(),
+			WorkDir: base.WorkDir(), Env: base.Env(), Timeout: base.Timeout(),
+			MaxOutputBytes: algebraic.Some(base.MaxOutputBytes()), PTY: false,
+		})
+	}
+	if base.Profile().Dialect() == execution.DialectUnknown {
+		eff := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
+		if eff.Dialect().IsValid() && eff.Dialect() != execution.DialectUnknown {
+			return base.WithOuterDialect(eff.Dialect())
+		}
+	}
+	return base, nil
 }
 
 // FilterSendEnv 按末跳传输策略的 SendEnv 通配规则过滤本机环境变量。

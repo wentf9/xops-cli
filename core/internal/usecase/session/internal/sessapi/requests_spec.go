@@ -59,6 +59,7 @@ type ExecRequest struct {
 }
 
 // InteractiveRequest 描述交互式远端 Shell 会话用例的强类型输入。
+// 可选提权字段保持零值向后兼容：未设置 PrivilegePolicy（或为 PrivilegePolicyNone）时走非提权路径。
 type InteractiveRequest struct {
 	Plan                 plan.SealedConnectionPlan
 	NodeID, Term         string
@@ -70,6 +71,11 @@ type InteractiveRequest struct {
 	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 	ExplicitForwardAgent bool
+	PrivilegePolicy      algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegeTargetUser  algebraic.Option[option.Username]
+	PasswordRef          algebraic.Option[secret.Ref]
+	PromptPassword       bool
+	PrivilegeTimeout     algebraic.Option[algebraic.Duration]
 	Risk                 algebraic.Option[security.RiskLevel]
 	Approval             algebraic.Option[gate.ApprovalSubmission]
 	OperationStream      *events.OperationStream
@@ -99,6 +105,9 @@ type PrivilegeExecRequest struct {
 	Canonicalize          gate.CanonicalizeFunc
 	Stdin                 io.Reader
 	Stdout, Stderr        io.Writer
+	ExtraEnv              map[string]string
+	ForwardAgent          algebraic.Option[inventory.AgentSpec]
+	OnStarted             func() error
 	RequestTTY            RequestTTYMode
 	Risk                  algebraic.Option[security.RiskLevel]
 	Approval              algebraic.Option[gate.ApprovalSubmission]
@@ -210,6 +219,11 @@ type ExplicitSSHSessionRequest struct {
 	ExplicitForwardAgent        bool         // 可选：调用方是否在 CLI 显式请求开启 ForwardAgent（区分配置继承与显式请求）
 	ExecutePostAuthLocalCommand bool         // 可选：在 SSH 认证与建连成功后、打开会话通道/OnStarted 前受控执行 LocalCommand
 	OnStarted                   func() error // 可选：远端通道与命令启动成功后、阻塞等待退出前回调（用于脱离时序编排）
+	PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegeTargetUser         algebraic.Option[option.Username]
+	PasswordRef                 algebraic.Option[secret.Ref]
+	PromptPassword              bool
+	PrivilegeTimeout            algebraic.Option[algebraic.Duration]
 	Risk                        algebraic.Option[security.RiskLevel]
 	Approval                    algebraic.Option[gate.ApprovalSubmission]
 	OperationStream             *events.OperationStream
@@ -262,4 +276,43 @@ type LocalCommandRequest struct {
 	Risk            algebraic.Option[security.RiskLevel]
 	Approval        algebraic.Option[gate.ApprovalSubmission]
 	OperationStream *events.OperationStream
+}
+
+// LocalShellCommandRequest 描述显式 CLI/sftpshell 边界下受门控本机零 Shell 命令执行（!/lexec）的强类型输入（ADR-020）。
+// 必须显式设置 ExplicitCLI=true（零值严格失败关闭），且要求 ServiceConfig.Process != nil（MCP 物理置 nil 阻断）。
+type LocalShellCommandRequest struct {
+	ExplicitCLI     bool
+	Command         string                               // 原始命令行（经词法分词并拒绝未加引号 Shell 元字符）
+	WorkDir         algebraic.Option[pathalg.LocalDir]   // 可选：工作目录（如 sftpshell 当前 lpwd）
+	NodeID          string                               // 可选：审计关联标识（空时默认 "local"）
+	ResolveExecPath func(name string) (string, error)    // 可选：将非绝对 argv[0] 冻结为绝对可执行路径（防 PATH TOCTOU）
+	Timeout         algebraic.Option[algebraic.Duration] // 可选：本机子进程超时
+	MaxOutputBytes  algebraic.Option[uint64]             // 可选：本机子进程输出截断上限（默认 1 MiB）
+	Risk            algebraic.Option[security.RiskLevel] // 可选：附加风险等级（恒经 RiskDangerous.Join 抬升）
+	Approval        algebraic.Option[gate.ApprovalSubmission]
+	OperationStream *events.OperationStream
+}
+
+// RemoteSpillSpec 描述命令输出超阈值时的同租约远端原子落盘规格（ADR-020 v1.2）；
+// 零值或 Enabled==false 表示不启用远端落盘。
+type RemoteSpillSpec struct {
+	Enabled        bool   // 是否启用远端 ~/.cache/xops-mcp 原子落盘
+	MaxInlineBytes uint64 // 内联阈值（输出超过该字节数时触发后置落盘；0 默认 16 KiB）
+	MaxSpillBytes  uint64 // 单次远端落盘字节硬上限（0 默认 10 MiB，上限 10 MiB）
+	ArtifactID     string // 可选：调用方显式指定的确定性制品标识（空时确定性派生，严禁门控前抽熵）
+}
+
+// RemoteSpillResult 描述同租约远端落盘结果；任何后置落盘 I/O 失败均记录于非致命 SpillError，绝不丢弃 ExecutionOutcome。
+type RemoteSpillResult struct {
+	ArtifactID string
+	SpillPath  algebraic.Option[pathalg.RemotePath]
+	Spilled    bool
+	SpillBytes uint64
+	SpillError error
+}
+
+// ExecSpillResult 聚合单次远端命令（含提权）的执行结果与同租约远端落盘结果。
+type ExecSpillResult struct {
+	Outcome execution.ExecutionOutcome
+	Spill   RemoteSpillResult
 }
