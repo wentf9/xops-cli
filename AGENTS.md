@@ -131,7 +131,7 @@
 # 1. 全量三模块（make verify；可加 --stage=xopsvet|core|root、--pkg）
 go run ./scripts/ci/verify.go --stage=all
 
-# 2. Windows / macOS 交叉编译、跨平台 xopsvet（go vet -vettool）与交叉 Lint（make cross）
+# 2. Windows / macOS / FreeBSD 交叉编译、跨平台 xopsvet（go vet -vettool）与交叉 Lint（make cross，支持 --cross-os 子集）
 go run ./scripts/ci/verify.go --stage=cross
 
 # 3. DST 仿真（默认 10000 种子，make dst）与并发原语 50 轮压测

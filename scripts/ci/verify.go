@@ -29,6 +29,7 @@ var replaceDirectiveRE = regexp.MustCompile(`(?m)^\s*replace(?:\s|\()`)
 
 type options struct {
 	stage, pkg, dstSeeds               string
+	crossOS                            []string
 	verbose, skipLint, goworkOff, test bool
 }
 
@@ -83,8 +84,10 @@ func runMain(args []string) error {
 func parseOptions(args []string) (options, error) {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	var opts options
+	var crossOSRaw string
 	fs.StringVar(&opts.stage, "stage", "all", "执行阶段: xopsvet|core|root|cross|dst|all")
 	fs.StringVar(&opts.pkg, "pkg", "./...", "传递给 core/root go test 的包匹配模式")
+	fs.StringVar(&crossOSRaw, "cross-os", "windows,darwin,freebsd", "传递给 --stage=cross 的目标平台子集（逗号分隔）: windows|darwin|freebsd")
 	fs.BoolVar(&opts.verbose, "verbose", false, "向 go test 透传 -v 输出详细用例日志")
 	fs.BoolVar(&opts.skipLint, "skip-lint", false, "跳过 golangci-lint（适配外部 lint Action 或无 lint Runner）")
 	fs.BoolVar(&opts.goworkOff, "gowork-off", false, "对根 CLI 模块也强制 GOWORK=off（正式发版锁 core/v1.x.y Tag 验收）")
@@ -99,6 +102,11 @@ func parseOptions(args []string) (options, error) {
 	if err := validateStage(opts.stage); err != nil {
 		return options{}, err
 	}
+	crossOS, err := parseCrossOS(crossOSRaw)
+	if err != nil {
+		return options{}, err
+	}
+	opts.crossOS = crossOS
 	if strings.TrimSpace(opts.pkg) == "" {
 		opts.pkg = "./..."
 	}
@@ -113,6 +121,28 @@ func validateStage(stage string) error {
 		return fmt.Errorf("未知 --stage=%q，合法值: %s", stage, strings.Join(valid, "|"))
 	}
 	return nil
+}
+
+// parseCrossOS 解析并校验 --cross-os 逗号分隔子集（仅允许 windows|darwin|freebsd，空列表或未知平台 fail-closed）。
+func parseCrossOS(raw string) ([]string, error) {
+	allowed := []string{"windows", "darwin", "freebsd"}
+	var targets []string
+	for part := range strings.SplitSeq(raw, ",") {
+		goos := strings.TrimSpace(part)
+		if goos == "" {
+			return nil, fmt.Errorf("无效 --cross-os=%q（存在空项，合法值: %s）", raw, strings.Join(allowed, ","))
+		}
+		if !slices.Contains(allowed, goos) {
+			return nil, fmt.Errorf("未知 --cross-os 目标 %q，合法值: %s", goos, strings.Join(allowed, ","))
+		}
+		if !slices.Contains(targets, goos) {
+			targets = append(targets, goos)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("--cross-os 不能为空，合法值: %s", strings.Join(allowed, ","))
+	}
+	return targets, nil
 }
 
 func runSelfCheck(repoRoot string, goworkOff bool) error {
@@ -304,9 +334,9 @@ func (r *verifyRunner) runCrossStage() error {
 		return err
 	}
 	rootTargets := rootBinaryTargets(r.repoRoot)
-	fmt.Println("[verify] === Stage: cross (Windows & macOS cross-build, cross-vet & cross-lint, CGO_ENABLED=0) ===")
+	fmt.Printf("[verify] === Stage: cross (%s cross-build, cross-vet & cross-lint, CGO_ENABLED=0) ===\n", strings.Join(r.opts.crossOS, ", "))
 	return withTempDir("xops-verify-cross-*", func(tmpDir string) error {
-		for _, goos := range []string{"windows", "darwin"} {
+		for _, goos := range r.opts.crossOS {
 			extra := []string{"GOOS=" + goos, "GOARCH=amd64", "CGO_ENABLED=0"}
 			offEnv := buildEnv(true, extra...)
 			for _, t := range []struct {
@@ -473,6 +503,11 @@ func runInternalSelfTest(repoRoot string) error {
 	cEnv := buildEnvFrom([]string{"PATH=/usr/bin", "gowork=/tmp/go.work"}, true, "GOOS=windows", "CGO_ENABLED=0")
 	_, exErr := parseOptions([]string{"--stage=all", "extra-arg"})
 	emOpt, emErr := parseOptions([]string{"--dst-seeds="})
+	fbOpt, fbErr := parseOptions([]string{"--stage=cross", "--cross-os=freebsd"})
+	dmOpt, dmErr := parseOptions([]string{"--cross-os=darwin, freebsd, darwin"})
+	_, badOS := parseOptions([]string{"--cross-os=plan9"})
+	_, emptyOS := parseOptions([]string{"--cross-os="})
+	_, trailingOS := parseOptions([]string{"--cross-os=windows,"})
 	_, _, trErr := resolveAllStagePkgs(repoRoot, "../outside")
 	c1, r1, e1 := resolveAllStagePkgs(repoRoot, "./core/conc/...")
 	c2, r2, e2 := resolveAllStagePkgs(repoRoot, "conc")
@@ -483,7 +518,10 @@ func runInternalSelfTest(repoRoot string) error {
 		!hasReplaceDirective([]byte("module m\n// replace a => b\n")) && hasReplaceDirective([]byte("module m\nreplace a => ./a\n")) && hasReplaceDirective([]byte("module m\n\treplace (\n\t\ta => ./a\n\t)\n")),
 		!slices.ContainsFunc(rEnv, func(kv string) bool { k, _, _ := strings.Cut(kv, "="); return strings.EqualFold(k, "GOWORK") }),
 		slices.Contains(cEnv, "GOWORK=off") && slices.Contains(cEnv, "CGO_ENABLED=0"),
-		exErr != nil, emErr == nil && emOpt.dstSeeds == "10000", trErr != nil,
+		exErr != nil, emErr == nil && emOpt.dstSeeds == "10000" && slices.Equal(emOpt.crossOS, []string{"windows", "darwin", "freebsd"}),
+		fbErr == nil && slices.Equal(fbOpt.crossOS, []string{"freebsd"}),
+		dmErr == nil && slices.Equal(dmOpt.crossOS, []string{"darwin", "freebsd"}),
+		badOS != nil && emptyOS != nil && trailingOS != nil, trErr != nil,
 		e1 == nil && c1 == "./conc/..." && r1 == "", e2 == nil && c2 == "./conc" && r2 == "",
 		e3 == nil && c3 == "" && r3 == "./cmd/xops-migrate" && slices.Equal(rootBinaryTargets(repoRoot), []string{"./cmd/xops", "./cmd/xops-migrate"}),
 		len(winBins) == 2 && slices.Equal(winBins[0].args, []string{"build", "-o", filepath.Join("/tmp/out", "xops.exe"), "./cmd/xops"}) && slices.Equal(winBins[1].args, []string{"build", "-o", filepath.Join("/tmp/out", "xops-migrate.exe"), "./cmd/xops-migrate"}),

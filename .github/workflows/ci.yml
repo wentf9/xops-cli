@@ -34,10 +34,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  linux:
-    name: Linux Build, Guardrails and Test
+  detect:
+    name: Detect Changes & Check Docs
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     outputs:
       code: ${{ steps.changes.outputs.code }}
       core: ${{ steps.changes.outputs.core }}
@@ -75,7 +75,7 @@ jobs:
           if [ -f core/go.mod ] && [ -n "$(find core -name '*.go' -print -quit)" ]; then
             has_core=true
           fi
-          if { [ -d cmd/xops ] && [ -n "$(find cmd/xops -name '*.go' -print -quit)" ]; } || { [ -d internal ] && [ -n "$(find internal -name '*.go' -print -quit)" ]; }; then
+          if { [ -d cmd/xops ] && [ -n "$(find cmd/xops -name '*.go' -print -quit)" ]; } || { [ -d cmd/xops-migrate ] && [ -n "$(find cmd/xops-migrate -name '*.go' -print -quit)" ]; } || { [ -d internal ] && [ -n "$(find internal -name '*.go' -print -quit)" ]; }; then
             has_root=true
           fi
           if [ -d core/internal/pool ] && [ -n "$(find core/internal/pool -name '*_test.go' -print -quit)" ]; then
@@ -84,7 +84,7 @@ jobs:
           printf 'has_xopsvet=%s\nhas_core=%s\nhas_root=%s\nhas_dst=%s\n' \
             "$has_xopsvet" "$has_core" "$has_root" "$has_dst" >> "$GITHUB_OUTPUT"
 
-      - name: Verify CI scripts and bilingual docs
+      - name: Verify CI scripts
         run: |
           python3 -m unittest discover -s scripts -p test_ci_changes.py -v
 
@@ -99,109 +99,11 @@ jobs:
           npm ci
           npm run docs:check
 
-      - name: Set up Go
-        if: steps.changes.outputs.code == 'true'
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: 'go.mod'
-          cache: true
-
-      - name: Verify tri-module build, guardrails, tests, and cross-compile (verify.go)
-        if: steps.changes.outputs.code == 'true'
-        run: |
-          set -eu
-          go version
-          go env GOWORK
-          go list -m all
-          go run ./scripts/ci/verify.go --stage=all --skip-lint
-          go run ./scripts/ci/verify.go --stage=cross --skip-lint
-
-      - name: golangci-lint (tools/xopsvet)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_xopsvet == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOWORK: off
-        with:
-          version: v2.15
-          working-directory: tools/xopsvet
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (core)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_core == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOWORK: off
-        with:
-          version: v2.15
-          working-directory: core
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (core, GOOS=windows)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_core == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOWORK: off
-          GOOS: windows
-          GOARCH: amd64
-          CGO_ENABLED: '0'
-        with:
-          version: v2.15
-          working-directory: core
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (core, GOOS=darwin)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_core == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOWORK: off
-          GOOS: darwin
-          GOARCH: amd64
-          CGO_ENABLED: '0'
-        with:
-          version: v2.15
-          working-directory: core
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (root CLI)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_root == 'true'
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.15
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (root CLI, GOOS=windows)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_root == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOOS: windows
-          GOARCH: amd64
-          CGO_ENABLED: '0'
-        with:
-          version: v2.15
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: golangci-lint (root CLI, GOOS=darwin)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_root == 'true'
-        uses: golangci/golangci-lint-action@v9
-        env:
-          GOOS: darwin
-          GOARCH: amd64
-          CGO_ENABLED: '0'
-        with:
-          version: v2.15
-          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
-
-      - name: Run Deterministic Simulation Tests (DST)
-        if: steps.changes.outputs.code == 'true' && steps.modules.outputs.has_dst == 'true'
-        run: |
-          set -eu
-          go run ./scripts/ci/verify.go --stage=dst --dst-seeds="${{ inputs.dst_seeds || '2000' }}"
-
-  windows-test:
-    name: Windows Build and Test
-    needs: linux
-    if: needs.linux.outputs.cross_platform == 'true'
-    runs-on: windows-latest
+  linux-xopsvet-core:
+    name: Linux xopsvet & Core
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout code
@@ -212,6 +114,176 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Verify xopsvet and core (verify.go)
+        run: |
+          set -eu
+          go version
+          go env GOWORK
+          go list -m all
+          go run ./scripts/ci/verify.go --stage=xopsvet --skip-lint
+          go run ./scripts/ci/verify.go --stage=core --skip-lint
+
+  linux-root:
+    name: Linux Root CLI
+    needs: detect
+    if: needs.detect.outputs.code == 'true' && needs.detect.outputs.has_root == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Verify root CLI (verify.go)
+        run: |
+          set -eu
+          go version
+          go run ./scripts/ci/verify.go --stage=root --skip-lint
+
+  linux-lint:
+    name: Linux Lint
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: golangci-lint (tools/xopsvet)
+        if: needs.detect.outputs.has_xopsvet == 'true'
+        uses: golangci/golangci-lint-action@v9
+        env:
+          GOWORK: off
+        with:
+          version: v2.15
+          working-directory: tools/xopsvet
+          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+      - name: golangci-lint (core)
+        if: needs.detect.outputs.has_core == 'true'
+        uses: golangci/golangci-lint-action@v9
+        env:
+          GOWORK: off
+        with:
+          version: v2.15
+          working-directory: core
+          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+      - name: golangci-lint (root CLI)
+        if: needs.detect.outputs.has_root == 'true'
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15
+          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+  cross-check:
+    name: Cross-Check (${{ matrix.goos }})
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [windows, darwin, freebsd]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Cross-build and xopsvet (${{ matrix.goos }})
+        run: |
+          set -eu
+          go version
+          go run ./scripts/ci/verify.go --stage=cross --cross-os=${{ matrix.goos }} --skip-lint
+
+      - name: golangci-lint (core, GOOS=${{ matrix.goos }})
+        if: needs.detect.outputs.has_core == 'true'
+        uses: golangci/golangci-lint-action@v9
+        env:
+          GOWORK: off
+          GOOS: ${{ matrix.goos }}
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        with:
+          version: v2.15
+          working-directory: core
+          skip-cache: true
+          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+      - name: golangci-lint (root CLI, GOOS=${{ matrix.goos }})
+        if: needs.detect.outputs.has_root == 'true'
+        uses: golangci/golangci-lint-action@v9
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        with:
+          version: v2.15
+          skip-cache: true
+          args: --max-issues-per-linter=0 --max-same-issues=0 ./...
+
+  dst:
+    name: Deterministic Simulation Tests (DST)
+    needs: detect
+    if: needs.detect.outputs.code == 'true' && needs.detect.outputs.has_dst == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Run Deterministic Simulation Tests (DST)
+        run: |
+          set -eu
+          go version
+          go run ./scripts/ci/verify.go --stage=dst --dst-seeds="${{ inputs.dst_seeds || '2000' }}"
+
+  windows-test:
+    name: Windows Build and Test
+    needs: detect
+    if: needs.detect.outputs.cross_platform == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
 
       - name: Run native Windows Make without sh.exe
         shell: pwsh
@@ -239,10 +311,10 @@ jobs:
 
   macos-test:
     name: macOS Build and Test
-    needs: linux
-    if: needs.linux.outputs.cross_platform == 'true'
+    needs: detect
+    if: needs.detect.outputs.cross_platform == 'true'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -252,28 +324,10 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache: true
-
-      - name: Detect active v2 Go modules
-        id: modules
-        run: |
-          set -eu
-          has_xopsvet=false
-          has_core=false
-          has_root=false
-          if [ -d tools/xopsvet/cmd/xopsvet ] && [ -n "$(find tools/xopsvet -name '*.go' -print -quit)" ]; then
-            has_xopsvet=true
-          fi
-          if [ -f core/go.mod ] && [ -n "$(find core -name '*.go' -print -quit)" ]; then
-            has_core=true
-          fi
-          if { [ -d cmd/xops ] && [ -n "$(find cmd/xops -name '*.go' -print -quit)" ]; } || { [ -d internal ] && [ -n "$(find internal -name '*.go' -print -quit)" ]; }; then
-            has_root=true
-          fi
-          printf 'has_xopsvet=%s\nhas_core=%s\nhas_root=%s\n' \
-            "$has_xopsvet" "$has_core" "$has_root" >> "$GITHUB_OUTPUT"
+          cache-dependency-path: '**/go.sum'
 
       - name: Set up macOS Keychain
-        if: steps.modules.outputs.has_root == 'true'
+        if: needs.detect.outputs.has_root == 'true'
         run: |
           KEYCHAIN_PATH="$HOME/Library/Keychains/ci.keychain-db"
           security create-keychain -p "" "$KEYCHAIN_PATH"
@@ -289,10 +343,58 @@ jobs:
           go run ./scripts/ci/verify.go --stage=all --skip-lint
 
       - name: Clean up macOS Keychain
-        if: always() && steps.modules.outputs.has_root == 'true'
+        if: always() && needs.detect.outputs.has_root == 'true'
         run: |
           security delete-keychain "$HOME/Library/Keychains/ci.keychain-db" || true
 
       - name: Setup tmate debug session on failure
         if: ${{ failure() && github.event_name == 'workflow_dispatch' && inputs.debug_enabled }}
         uses: mxschmitt/action-tmate@v3
+
+  freebsd-test:
+    name: FreeBSD Build and Test
+    needs: detect
+    if: needs.detect.outputs.cross_platform == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go (resolve version)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Resolve Go toolchain version
+        id: go_ver
+        run: |
+          set -eu
+          ver="$(go env GOVERSION)"
+          ver="${ver%% *}"
+          ver="${ver%%-X:*}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Native FreeBSD verification (verify.go)
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14'
+          sync: rsync
+          copyback: false
+          mem: 6144
+          prepare: |
+            set -eu
+            env ASSUME_ALWAYS_YES=yes IGNORE_OSVERSION=yes pkg install -y python3 git ca_root_nss
+            fetch -o /tmp/go.tar.gz "https://go.dev/dl/${{ steps.go_ver.outputs.version }}.freebsd-amd64.tar.gz"
+            rm -rf /usr/local/go
+            tar -C /usr/local -xzf /tmp/go.tar.gz
+            rm -f /tmp/go.tar.gz
+          run: |
+            set -eu
+            export PATH="/usr/local/go/bin:$PATH"
+            export GORACE="atexit_sleep_ms=0"
+            uname -a
+            freebsd-version
+            go version
+            go run ./scripts/ci/verify.go --stage=all --skip-lint
