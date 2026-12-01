@@ -30,21 +30,33 @@ func TestParity_SSHDSFTPShellPTYAndHistory(t *testing.T) {
 	sb := startParitySSHDSandbox(t, tools)
 	binPath := buildCompiledXops(t, "-X 'main.buildVersion=v2.5.0-p5'")
 
-	// 在远端工作目录准备 glob/cp/ll 测试文件。
-	for name, body := range map[string]string{"alpha.txt": "alpha-body", "beta.txt": "beta-body"} {
-		if err := os.WriteFile(filepath.Join(sb.workDir, name), []byte(body), 0o600); err != nil {
-			t.Fatalf("WriteFile(%s): %v", name, err)
-		}
-	}
-
 	iso := newShortIsolatedEnv(t)
 	knownHosts := sb.writeKnownHostLine(t, iso)
 	keyPath := seedParityKeyFileVault(t, iso, "vault_priv", "off_priv", "priv.key", map[string]string{"k": "v"})
 	writeParityTwoNodeConfig(t, iso, sb, knownHosts, keyPath)
 
-	localRoot := filepath.Join(filepath.FromSlash(iso.homeDir.String()), "s5local")
-	if err := os.MkdirAll(localRoot, 0o700); err != nil {
+	// 在短路径隔离目录下准备远端/本地工作目录并解析软链接，规避 macOS /tmp->/private/tmp 与长路径触发 120 列 PTY 折行。
+	remoteWorkRaw := filepath.Join(filepath.FromSlash(iso.homeDir.String()), "s5rem")
+	if err := os.MkdirAll(remoteWorkRaw, 0o700); err != nil {
+		t.Fatalf("MkdirAll(s5rem): %v", err)
+	}
+	remoteWork, err := filepath.EvalSymlinks(remoteWorkRaw)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(s5rem): %v", err)
+	}
+	for name, body := range map[string]string{"alpha.txt": "alpha-body", "beta.txt": "beta-body"} {
+		if err := os.WriteFile(filepath.Join(remoteWork, name), []byte(body), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+	}
+
+	localRootRaw := filepath.Join(filepath.FromSlash(iso.homeDir.String()), "s5local")
+	if err := os.MkdirAll(localRootRaw, 0o700); err != nil {
 		t.Fatalf("MkdirAll(s5local): %v", err)
+	}
+	localRoot, err := filepath.EvalSymlinks(localRootRaw)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(s5local): %v", err)
 	}
 	subDir := filepath.Join(localRoot, "lrm_tree", "nested")
 	if err := os.MkdirAll(subDir, 0o700); err != nil {
@@ -54,11 +66,11 @@ func TestParity_SSHDSFTPShellPTYAndHistory(t *testing.T) {
 		t.Fatalf("WriteFile(leaf.txt): %v", err)
 	}
 
-	promptAfterCD := "sftp:" + sb.workDir + "> "
+	promptAfterCD := "sftp:" + filepath.ToSlash(remoteWork) + "> "
 	const promptEnter = "\x1b[?2004h"
 	steps := [][2]string{
 		{promptEnter, "lcd " + localRoot + "\n"},
-		{promptEnter, "cd " + sb.workDir + "\n"},
+		{promptEnter, "cd " + remoteWork + "\n"},
 		{promptAfterCD, "glob *.txt\n"},
 		{promptEnter, "cp alpha.txt gamma.txt\n"},
 		{promptEnter, "ll\n"},
@@ -86,7 +98,7 @@ func TestParity_SSHDSFTPShellPTYAndHistory(t *testing.T) {
 			t.Fatalf("S5 输出缺少期望片段 %q: out=%q", want, out)
 		}
 	}
-	assertSFTPShellLocalAndRemoteState(t, sb.workDir, localRoot, filepath.FromSlash(iso.homeDir.String()))
+	assertSFTPShellLocalAndRemoteState(t, remoteWork, localRoot, filepath.FromSlash(iso.homeDir.String()))
 
 	// 验证 --no-history 在全新隔离 HOME 中不写入 ~/.xops_sftp_history。
 	isoNoHist := newShortIsolatedEnv(t)

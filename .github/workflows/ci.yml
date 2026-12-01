@@ -394,6 +394,7 @@ jobs:
             set -eu
             export PATH="/usr/local/go/bin:$PATH"
             export GORACE="atexit_sleep_ms=0"
+            git config --global --add safe.directory '*'
             uname -a
             freebsd-version
             go version
