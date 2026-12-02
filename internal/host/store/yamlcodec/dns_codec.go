@@ -3,7 +3,7 @@ package yamlcodec
 import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domdns "github.com/wentf9/xops-cli/core/domain/dns"
-	"github.com/wentf9/xops-cli/internal/i18n"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 )
 
 // DNSConfigDTO 与 DNSRouteDTO 定义 config.yaml 顶层 dns: 配置节的 YAML vNext 序列化模型。
@@ -34,7 +34,7 @@ func DecodeDNSConfigDTO(dto *DNSConfigDTO) (domdns.Config, error) {
 	for _, raw := range dto.Servers {
 		s, err := domdns.ParseServerSpec(raw)
 		if err != nil {
-			return zeroVal[domdns.Config](), wrapYAMLField("dns.servers", err)
+			return ymlval.ZeroVal[domdns.Config](), ymlval.WrapSectionError("dns.servers", err)
 		}
 		servers = append(servers, s)
 	}
@@ -44,13 +44,13 @@ func DecodeDNSConfigDTO(dto *DNSConfigDTO) (domdns.Config, error) {
 		for _, raw := range rDTO.Servers {
 			s, err := domdns.ParseServerSpec(raw)
 			if err != nil {
-				return zeroVal[domdns.Config](), wrapYAMLField("dns.routes.servers", err)
+				return ymlval.ZeroVal[domdns.Config](), ymlval.WrapSectionError("dns.routes.servers", err)
 			}
 			rSrvs = append(rSrvs, s)
 		}
 		rule, err := domdns.NewRouteRule(domdns.RouteRuleSpec{Domains: rDTO.Domains, Servers: rSrvs})
 		if err != nil {
-			return zeroVal[domdns.Config](), wrapYAMLField("dns.routes", err)
+			return ymlval.ZeroVal[domdns.Config](), ymlval.WrapSectionError("dns.routes", err)
 		}
 		routes = append(routes, rule)
 	}
@@ -71,7 +71,7 @@ func DecodeDNSConfigDTO(dto *DNSConfigDTO) (domdns.Config, error) {
 		TrustAD:          dto.TrustAD,
 	})
 	if err != nil {
-		return zeroVal[domdns.Config](), wrapYAMLField("dns", err)
+		return ymlval.ZeroVal[domdns.Config](), ymlval.WrapSectionError("dns", err)
 	}
 	return cfg, nil
 }
@@ -107,8 +107,4 @@ func EncodeDNSConfigDTO(cfg domdns.Config) (*DNSConfigDTO, error) {
 		dto.FallbackToSystem = &fb
 	}
 	return dto, nil
-}
-
-func wrapYAMLField(section string, err error) error {
-	return i18n.Wrap(err, i18n.KeyHostYAMLSectionKey, i18n.Str("section", section))
 }

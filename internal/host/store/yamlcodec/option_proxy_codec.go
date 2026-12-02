@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -76,7 +77,7 @@ func encodeProxyJumpChainDTO(v *option.ProxyJumpChain) (*ProxyRouteDTO, error) {
 	}
 	return &ProxyRouteDTO{
 		Kind:             "jump",
-		Hops:             toStrings(v.Hops().Slice()),
+		Hops:             ymlval.ToStrings(v.Hops().Slice()),
 		ShadowedCmd:      shadow.ShadowedCmd,
 		ShadowedDisabled: shadow.ShadowedOff,
 	}, nil
@@ -130,7 +131,7 @@ func decodeProxyJumpDTO(dto *ProxyRouteDTO) (option.ProxyRoute, error) {
 	if dto.Scope != "" || dto.Command != "" || len(dto.Hops) == 0 || (dto.ShadowedDisabled && dto.ShadowedCmd != "") {
 		return nil, i18n.EF(option.ErrInvalidProxyRoute, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "jump"))
 	}
-	hops, err := mapSliceErr(dto.Hops, option.ParseHopTarget)
+	hops, err := ymlval.MapSliceErr(dto.Hops, option.ParseHopTarget)
 	if err != nil {
 		return nil, err
 	}

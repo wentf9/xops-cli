@@ -1,11 +1,9 @@
 package yamlcodec
 
 import (
-	"strings"
-
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -62,32 +60,32 @@ func validateMCPConfigDTO(m *MCPConfigDTO) error {
 }
 
 func validateMCPTransportAndEndpoints(m *MCPConfigDTO) error {
-	if !isEmptyOrIn(m.Transport, "stdio", "http", "streamable-http", "streamable_http") || hasForbiddenControl(m.Transport) {
+	if !ymlval.IsEmptyOrIn(m.Transport, "stdio", "http", "streamable-http", "streamable_http") || ymlval.HasForbiddenControl(m.Transport) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.transport"), i18n.BoundStr("value", m.Transport))
 	}
-	if err := validateMCPListenAddr(m.Listen); err != nil {
+	if err := ymlval.ValidateListenAddr("mcp.listen", m.Listen); err != nil {
 		return err
 	}
-	if err := validateMCPPublicURL(m.PublicURL); err != nil {
+	if err := ymlval.ValidateHTTPOriginURL("mcp.public_url", m.PublicURL); err != nil {
 		return err
 	}
-	if err := validateMCPOptionalPath("mcp.transfer_root", m.TransferRoot); err != nil {
+	if err := ymlval.ValidateOptionalNonBlankText("mcp.transfer_root", m.TransferRoot); err != nil {
 		return err
 	}
-	if err := validateMCPOptionalPath("mcp.artifact_root", m.ArtifactRoot); err != nil {
+	if err := ymlval.ValidateOptionalNonBlankText("mcp.artifact_root", m.ArtifactRoot); err != nil {
 		return err
 	}
-	if err := validateMCPStringList("mcp.allowed_origins", m.AllowedOrigins); err != nil {
+	if err := ymlval.ValidateNonBlankTextList("mcp.allowed_origins", m.AllowedOrigins); err != nil {
 		return err
 	}
-	return validateMCPStringList("mcp.allowed_hosts", m.AllowedHosts)
+	return ymlval.ValidateNonBlankTextList("mcp.allowed_hosts", m.AllowedHosts)
 }
 
 func validateMCPBoundsAndTimeouts(m *MCPConfigDTO) error {
-	if err := validatePositiveDurationPtr("mcp.header_timeout", m.HeaderTimeout); err != nil {
+	if err := ymlval.ValidatePositiveDurationPtr("mcp.header_timeout", m.HeaderTimeout); err != nil {
 		return err
 	}
-	if err := validatePositiveDurationPtr("mcp.shutdown_timeout", m.ShutdownTimeout); err != nil {
+	if err := ymlval.ValidatePositiveDurationPtr("mcp.shutdown_timeout", m.ShutdownTimeout); err != nil {
 		return err
 	}
 	if m.MaxSessions != nil && *m.MaxSessions <= 0 {
@@ -132,157 +130,10 @@ func validateMCPAuthDTO(auth *MCPAuthDTO) error {
 		return nil
 	}
 	if auth.TokenFile != "" {
-		return validateMCPOptionalPath("mcp.auth.token_file", auth.TokenFile)
+		return ymlval.ValidateOptionalNonBlankText("mcp.auth.token_file", auth.TokenFile)
 	}
-	if !isValidEnvVarName(auth.TokenEnv) {
+	if !ymlval.IsValidEnvVarName(auth.TokenEnv) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.auth.token_env"), i18n.BoundStr("value", auth.TokenEnv))
 	}
 	return nil
-}
-
-func validatePositiveDurationPtr(field string, d *algebraic.Duration) error {
-	if d != nil && !d.IsPositive() {
-		return i18n.E(i18n.KeyHostDurationMustBePositive, i18n.BoundStr("field", field))
-	}
-	return nil
-}
-
-func validateMCPOptionalPath(field, raw string) error {
-	if raw == "" {
-		return nil
-	}
-	if strings.TrimSpace(raw) == "" || hasForbiddenControl(raw) {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-	}
-	return nil
-}
-
-func validateMCPStringList(field string, items []string) error {
-	for _, it := range items {
-		if strings.TrimSpace(it) == "" || hasForbiddenControl(it) {
-			return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", it))
-		}
-	}
-	return nil
-}
-
-func validateMCPListenAddr(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	t := strings.TrimSpace(raw)
-	if t == "" || hasForbiddenControl(raw) {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.listen"), i18n.BoundStr("value", raw))
-	}
-	idx := strings.LastIndexByte(t, ':')
-	if idx < 0 || !isValidTCPPortString(t[idx+1:], true) {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.listen"), i18n.BoundStr("value", raw))
-	}
-	host := t[:idx]
-	if host == "" {
-		return nil
-	}
-	return validateAuthorityHost(host, "mcp.listen", raw)
-}
-
-// validateMCPPublicURL 与 core/internal/mcpruntime.parseCanonicalPublicURL 对齐校验：
-// 仅允许显式 http:// 或 https:// 规范 origin（可选根路径 "/"），禁止凭据、子路径、查询串、片段、通配符与控制字符。
-func validateMCPPublicURL(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	if strings.ContainsAny(raw, "*\\ \t\r\n?#@") || hasForbiddenControl(raw) {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.public_url"), i18n.BoundStr("value", raw))
-	}
-	authority, ok := stripHTTPOriginScheme(raw)
-	if !ok {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.public_url"), i18n.BoundStr("value", raw))
-	}
-	authority = strings.TrimSuffix(authority, "/")
-	if authority == "" || strings.ContainsRune(authority, '/') || strings.HasSuffix(authority, ":") {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.public_url"), i18n.BoundStr("value", raw))
-	}
-	host, port, validSplit := splitAuthorityHostPort(authority)
-	if !validSplit || (port != "" && !isValidTCPPortString(port, false)) {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "mcp.public_url"), i18n.BoundStr("value", raw))
-	}
-	return validateAuthorityHost(host, "mcp.public_url", raw)
-}
-
-func stripHTTPOriginScheme(raw string) (string, bool) {
-	low := strings.ToLower(raw)
-	switch {
-	case strings.HasPrefix(low, "http://"):
-		return raw[len("http://"):], true
-	case strings.HasPrefix(low, "https://"):
-		return raw[len("https://"):], true
-	default:
-		return "", false
-	}
-}
-
-func splitAuthorityHostPort(authority string) (host, port string, ok bool) {
-	if strings.HasPrefix(authority, "[") {
-		end := strings.IndexByte(authority, ']')
-		if end <= 1 {
-			return "", "", false
-		}
-		host = authority[:end+1]
-		rest := authority[end+1:]
-		if rest == "" {
-			return host, "", true
-		}
-		if !strings.HasPrefix(rest, ":") {
-			return "", "", false
-		}
-		return host, rest[1:], true
-	}
-	if h, p, hasColon := strings.Cut(authority, ":"); hasColon {
-		if strings.ContainsRune(p, ':') {
-			return "", "", false
-		}
-		return h, p, true
-	}
-	return authority, "", true
-}
-
-func validateAuthorityHost(host, field, raw string) error {
-	if host == "" {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-	}
-	if strings.HasPrefix(host, "[") {
-		if !strings.HasSuffix(host, "]") {
-			return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-		}
-		ch, err := netaddr.ParseCanonicalHost(host)
-		if err != nil || !ch.IsIPv6() {
-			return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-		}
-		return nil
-	}
-	if strings.ContainsAny(host, ":[]") {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-	}
-	if _, err := netaddr.ParseCanonicalHost(host); err != nil {
-		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", field), i18n.BoundStr("value", raw))
-	}
-	return nil
-}
-
-func isValidTCPPortString(raw string, allowZero bool) bool {
-	if len(raw) == 0 || len(raw) > 5 {
-		return false
-	}
-	n := 0
-	for i := range len(raw) {
-		if raw[i] < '0' || raw[i] > '9' {
-			return false
-		}
-		n = n*10 + int(raw[i]-'0')
-	}
-	minPort := 1
-	if allowZero {
-		minPort = 0
-	}
-	return n >= minPort && n <= 65535
 }

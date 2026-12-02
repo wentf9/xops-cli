@@ -1,4 +1,4 @@
-package inventory
+package invval
 
 import (
 	"encoding/json/jsontext"

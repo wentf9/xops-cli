@@ -86,7 +86,8 @@ func assertPassphraseBindingContract(t *testing.T) {
 	t.Helper()
 	ref := mustSecretRef(t, "local", "pass1")
 	fp := mustKeyFP(t, 7)
-	if _, err := NewKeyPassphraseBinding(ref, KeyFingerprint{}); err == nil {
+	var zeroFP KeyFingerprint
+	if _, err := NewKeyPassphraseBinding(ref, zeroFP); err == nil {
 		t.Fatal("缺少指纹的 KeyPassphraseBinding 必须拒绝")
 	}
 	var zeroRef secret.Ref

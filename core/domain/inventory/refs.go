@@ -413,7 +413,7 @@ func collectAuthSecretRefs(ownerID string, auth AuthMethod, out *[]SecretReferen
 		return true
 	case *AuthPrivateKey:
 		if pb, ok := v.passphrase.Get(); ok && pb.IsValid() {
-			*out = append(*out, SecretReference{SecretLocPrivateKeyPassphrase, ownerID, "", pb.passphraseRef})
+			*out = append(*out, SecretReference{SecretLocPrivateKeyPassphrase, ownerID, "", pb.PassphraseRef()})
 		}
 		return true
 	case *AuthAgent:

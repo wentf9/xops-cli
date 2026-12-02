@@ -71,11 +71,6 @@ type (
 		Origin               nodeOriginWire                            `json:"origin"`
 		Description          string                                    `json:"description,omitzero"`
 	}
-	importWarningWire struct {
-		Code    string `json:"code"`
-		Subject string `json:"subject,omitzero"`
-		Message string `json:"message"`
-	}
 	importBundleWire struct {
 		SourceFormat string          `json:"source_format"`
 		Hosts        []Host          `json:"hosts,omitzero"`
@@ -306,7 +301,7 @@ func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
 	return nil, domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
 }
 
-// Host、Identity、Node、ImportWarning 与 ImportBundle 的 Go 1.27 JSON/v2 确定性编解码方法。
+// Host、Identity、Node 与 ImportBundle 的 Go 1.27 JSON/v2 确定性编解码方法。
 func (h Host) MarshalJSONTo(e *jsontext.Encoder) error {
 	return invgraph.MarshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{
 		ID: h.id, Endpoint: h.endpoint, Aliases: h.aliases, Description: h.description, Tags: h.tags,
@@ -353,14 +348,6 @@ func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 			Proxy: w.Proxy.route, Execution: w.Execution, Options: w.Options,
 			Privilege: w.Privilege, PrivilegePasswordRef: w.PrivilegePasswordRef, Origin: origin, Description: w.Description,
 		})
-	})
-}
-func (w ImportWarning) MarshalJSONTo(e *jsontext.Encoder) error {
-	return invgraph.MarshalValidWire(e, w.IsValid(), ErrInvalidImportBundle, importWarningWire{w.code, w.subject, w.message})
-}
-func (w *ImportWarning) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalJSON(w, d, ErrInvalidImportBundle, func(wire importWarningWire) (ImportWarning, error) {
-		return NewImportWarning(wire.Code, wire.Subject, wire.Message)
 	})
 }
 func (b ImportBundle) MarshalJSONTo(e *jsontext.Encoder) error {

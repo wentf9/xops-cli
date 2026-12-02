@@ -5,6 +5,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -49,7 +50,7 @@ func encodeIdentityDTO(id inventory.Identity) (IdentityDTO, error) {
 	if err != nil {
 		return IdentityDTO{}, err
 	}
-	return IdentityDTO{User: id.User().String(), Auth: authDTO, Description: id.Description(), Tags: toStrings(id.Tags())}, nil
+	return IdentityDTO{User: id.User().String(), Auth: authDTO, Description: id.Description(), Tags: ymlval.ToStrings(id.Tags())}, nil
 }
 
 func decodeIdentityDTO(rawID string, dto IdentityDTO) (z inventory.Identity, err error) {
@@ -65,7 +66,7 @@ func decodeIdentityDTO(rawID string, dto IdentityDTO) (z inventory.Identity, err
 	if err != nil {
 		return z, err
 	}
-	tags, err := mapSliceErr(dto.Tags, inventory.ParseTag)
+	tags, err := ymlval.MapSliceErr(dto.Tags, inventory.ParseTag)
 	if err != nil {
 		return z, err
 	}
@@ -84,7 +85,7 @@ func encodeAuthMethodDTO(auth inventory.AuthMethod) (AuthMethodDTO, error) {
 		}
 		return dto, nil
 	case *inventory.AuthPrivateKey:
-		dto := AuthMethodDTO{Kind: v.Kind().String(), KeyPaths: toStrings(v.KeyPaths().Slice()), CertPaths: toStrings(v.CertPaths())}
+		dto := AuthMethodDTO{Kind: v.Kind().String(), KeyPaths: ymlval.ToStrings(v.KeyPaths().Slice()), CertPaths: ymlval.ToStrings(v.CertPaths())}
 		if pb, ok := v.Passphrase().Get(); ok {
 			dto.PassphraseRef, dto.KeyFingerprint = encodeSecretRefDTO(pb.PassphraseRef()), pb.KeyFingerprint().String()
 		}
@@ -96,10 +97,10 @@ func encodeAuthMethodDTO(auth inventory.AuthMethod) (AuthMethodDTO, error) {
 		}
 		return dto, nil
 	case *inventory.AuthKeyboardInteractive:
-		rules, err := mapSliceErr(v.Rules(), encodeChallengeRuleDTO)
+		rules, err := ymlval.MapSliceErr(v.Rules(), encodeChallengeRuleDTO)
 		return AuthMethodDTO{Kind: v.Kind().String(), Rules: rules}, err
 	case *inventory.AuthComposite:
-		methods, err := mapSliceErr(v.Methods(), encodeAuthMethodDTO)
+		methods, err := ymlval.MapSliceErr(v.Methods(), encodeAuthMethodDTO)
 		return AuthMethodDTO{Kind: v.Kind().String(), Methods: methods}, err
 	default:
 		return AuthMethodDTO{}, inventory.ErrInvalidAuthMethod
@@ -111,7 +112,7 @@ func decodeAuthMethodDTO(dto AuthMethodDTO) (inventory.AuthMethod, error) {
 	if err != nil {
 		return nil, err
 	}
-	mask := fieldMask(
+	mask := ymlval.FieldMask(
 		dto.PasswordRef != nil,
 		len(dto.KeyPaths) > 0 || dto.PassphraseRef != nil || dto.KeyFingerprint != "" || len(dto.CertPaths) > 0,
 		dto.AgentSpec != "",
@@ -152,7 +153,7 @@ func decodeAuthPrivateKeyDTO(dto AuthMethodDTO, mask uint8) (inventory.AuthMetho
 	if mask != 2 || len(dto.KeyPaths) == 0 {
 		return nil, i18n.EF(inventory.ErrInvalidAuthMethod, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "private_key"))
 	}
-	kps, err := mapSliceErr(dto.KeyPaths, inventory.ParseKeyPathSpec)
+	kps, err := ymlval.MapSliceErr(dto.KeyPaths, inventory.ParseKeyPathSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +165,7 @@ func decodeAuthPrivateKeyDTO(dto AuthMethodDTO, mask uint8) (inventory.AuthMetho
 	if err != nil {
 		return nil, err
 	}
-	certs, err := mapSliceErr(dto.CertPaths, inventory.ParseCertPathSpec)
+	certs, err := ymlval.MapSliceErr(dto.CertPaths, inventory.ParseCertPathSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +198,7 @@ func decodeAuthAgentDTO(dto AuthMethodDTO, mask uint8) (inventory.AuthMethod, er
 	if mask&^4 != 0 {
 		return nil, i18n.EF(inventory.ErrInvalidAuthMethod, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "agent"))
 	}
-	spOpt, err := parseOptional(dto.AgentSpec, inventory.ParseAgentSpec)
+	spOpt, err := ymlval.ParseOptional(dto.AgentSpec, inventory.ParseAgentSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +209,7 @@ func decodeAuthListDTO[W, T any, R inventory.AuthMethod](ok bool, raw []W, decFn
 	if !ok {
 		return nil, i18n.EF(inventory.ErrInvalidAuthMethod, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "auth_list"))
 	}
-	items, err := mapSliceErr(raw, decFn)
+	items, err := ymlval.MapSliceErr(raw, decFn)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +235,7 @@ func encodeChallengeRuleDTO(r inventory.ChallengeRule) (ChallengeRuleDTO, error)
 	case *inventory.RuleCommand:
 		dto.Command, dto.Args = v.Command(), v.Args()
 		if d, ok := v.Timeout().Get(); ok {
-			dto.Timeout = ptrOf(d)
+			dto.Timeout = ymlval.PtrOf(d)
 		}
 	case *inventory.RuleLoginPassword:
 	default:
@@ -249,7 +250,7 @@ func decodeChallengeRuleDTO(dto ChallengeRuleDTO) (inventory.ChallengeRule, erro
 		return nil, err
 	}
 	meta := inventory.ChallengeRuleMeta{Name: dto.Name, PromptPattern: dto.PromptPattern, InstructionPattern: dto.InstructionPattern}
-	mask := fieldMask(dto.TOTPSecretRef != nil, dto.SecretRef != nil, dto.Command != "" || len(dto.Args) > 0 || dto.Timeout != nil)
+	mask := ymlval.FieldMask(dto.TOTPSecretRef != nil, dto.SecretRef != nil, dto.Command != "" || len(dto.Args) > 0 || dto.Timeout != nil)
 	switch kind {
 	case inventory.ChallengeRuleKindTOTP:
 		return decodeChallengeSecretRule(mask == 1, dto.TOTPSecretRef, meta, inventory.NewRuleTOTP)

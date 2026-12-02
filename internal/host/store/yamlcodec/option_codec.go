@@ -4,112 +4,14 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
-	"go.yaml.in/yaml/v3"
 )
-
-// ForwardAgentYAML 为 YAML vNext version: 2 中 options.forward_agent 的双兼容标量编解码器（ADR-019 A2）：
-//   - 解码兼容历史布尔写法（!!bool: true/false）与 OpenSSH 字符串写法（!!str: yes/no/$ENV/自定义路径模板，
-//     经 option.ParseForwardAgent 严格校验），其余节点类型与非法值一律失败关闭；
-//   - 编码输出确定性规范形态：Disabled -> false、Default -> true、CustomPath -> string。
-//
-//xops:dto
-type ForwardAgentYAML struct {
-	spec option.ForwardAgentSpec
-}
-
-// 编译期接口契约断言，确保 ForwardAgentYAML 完整实现 yaml.Marshaler 与 yaml.Unmarshaler。
-var (
-	_ yaml.Marshaler   = ForwardAgentYAML{}
-	_ yaml.Unmarshaler = (*ForwardAgentYAML)(nil)
-)
-
-// NewForwardAgentYAML 由经校验的 option.ForwardAgentSpec 构造 ForwardAgentYAML（无效零值失败关闭）。
-func NewForwardAgentYAML(spec option.ForwardAgentSpec) (*ForwardAgentYAML, error) {
-	if !spec.IsValid() {
-		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
-	}
-	return &ForwardAgentYAML{spec: spec}, nil
-}
-
-// ForwardAgentYAMLFromBool 由布尔值构造默认启用（true）或显式禁用（false）的 ForwardAgentYAML。
-func ForwardAgentYAMLFromBool(enabled bool) *ForwardAgentYAML {
-	if enabled {
-		return &ForwardAgentYAML{spec: option.DefaultForwardAgent()}
-	}
-	return &ForwardAgentYAML{spec: option.DisabledForwardAgent()}
-}
-
-// IsValid 报告当前 ForwardAgentYAML 是否持有有效的 ForwardAgentSpec（零值恒返回 false）。
-func (f ForwardAgentYAML) IsValid() bool { return f.spec.IsValid() }
-
-// Spec 返回内部不可变 option.ForwardAgentSpec 值对象。
-func (f ForwardAgentYAML) Spec() option.ForwardAgentSpec { return f.spec }
-
-// MarshalYAML 按 ADR-019 A2 规范将 ForwardAgentYAML 编码为确定性 YAML 标量：
-// Disabled -> false、Default -> true、CustomPath -> 原始路径或 $ENV 字符串；无效零值失败关闭。
-func (f ForwardAgentYAML) MarshalYAML() (any, error) {
-	if !f.spec.IsValid() {
-		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
-	}
-	switch f.spec.Kind() {
-	case option.ForwardAgentDisabled:
-		return false, nil
-	case option.ForwardAgentDefault:
-		return true, nil
-	case option.ForwardAgentCustomPath:
-		return f.spec.Path(), nil
-	default:
-		return nil, i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
-	}
-}
-
-// UnmarshalYAML 双兼容解码 YAML 布尔（true->Default / false->Disabled）与字符串（经 option.ParseForwardAgent 校验），
-// 拒绝非标量节点、非 bool/str 标签及非法值。
-func (f *ForwardAgentYAML) UnmarshalYAML(node *yaml.Node) error {
-	if f == nil || node == nil {
-		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_agent"))
-	}
-	*f = ForwardAgentYAML{}
-	if node.Kind != yaml.ScalarNode {
-		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.ShortTag()))
-	}
-	switch node.ShortTag() {
-	case "!!bool":
-		var b bool
-		if err := node.Decode(&b); err != nil {
-			return i18n.WrapS(option.ErrInvalidOption, err, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.Value))
-		}
-		if b {
-			f.spec = option.DefaultForwardAgent()
-		} else {
-			f.spec = option.DisabledForwardAgent()
-		}
-		return nil
-	case "!!str":
-		spec, err := option.ParseForwardAgent(node.Value)
-		if err != nil {
-			return err
-		}
-		f.spec = spec
-		return nil
-	default:
-		return i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.forward_agent"), i18n.BoundStr("value", node.Value))
-	}
-}
-
-func encodeForwardAgentYAML(opt algebraic.Option[option.ForwardAgentSpec]) *ForwardAgentYAML {
-	spec, ok := opt.Get()
-	if !ok || !spec.IsValid() {
-		return nil
-	}
-	return &ForwardAgentYAML{spec: spec}
-}
 
 // OptionLayerDTO 为 YAML vNext version: 2 持久化 OpenSSH 选项层（完整覆盖全部 57 项选项，
 // 含 5 项 canonicalize_* 规范化选项与双兼容 ForwardAgentYAML）的强判别式 DTO，
-// 严格零裸 time.Duration；代理路由/控制通道与算法/路径/规范化列表/环境变量子策略编解码分别拆置于
-// option_proxy_codec.go 与 option_lists_codec.go。
+// 严格零裸 time.Duration；ForwardAgentYAML、代理路由/控制通道与算法/路径/规范化列表/环境变量子策略编解码分别拆置于
+// option_forward_agent_codec.go、option_proxy_codec.go 与 option_lists_codec.go。
 //
 //xops:dto
 type OptionLayerDTO struct {
@@ -182,60 +84,60 @@ func EncodeOptionLayerDTO(layer option.OptionLayer) (*OptionLayerDTO, error) {
 		return nil, err
 	}
 	return &OptionLayerDTO{
-		HostName:                     optStr(layer.HostName()),
-		Port:                         optPtr(layer.Port()),
-		User:                         optStr(layer.User()),
+		HostName:                     ymlval.OptStr(layer.HostName()),
+		Port:                         ymlval.OptPtr(layer.Port()),
+		User:                         ymlval.OptStr(layer.User()),
 		Proxy:                        proxyDTO,
 		Control:                      encodeControlPolicyDTO(layer.Control()),
-		AddressFamily:                optStr(layer.AddressFamily()),
-		ConnectTimeout:               optPtr(layer.ConnectTimeout()),
-		ServerAliveInterval:          optPtr(layer.ServerAliveInterval()),
-		ServerAliveCountMax:          optPtr(layer.ServerAliveCountMax()),
-		TCPKeepAlive:                 optPtr(layer.TCPKeepAlive()),
+		AddressFamily:                ymlval.OptStr(layer.AddressFamily()),
+		ConnectTimeout:               ymlval.OptPtr(layer.ConnectTimeout()),
+		ServerAliveInterval:          ymlval.OptPtr(layer.ServerAliveInterval()),
+		ServerAliveCountMax:          ymlval.OptPtr(layer.ServerAliveCountMax()),
+		TCPKeepAlive:                 ymlval.OptPtr(layer.TCPKeepAlive()),
 		Ciphers:                      encodeAlgoPolicyDTO(layer.Ciphers()),
 		MACs:                         encodeAlgoPolicyDTO(layer.MACs()),
 		KexAlgorithms:                encodeAlgoPolicyDTO(layer.KexAlgorithms()),
 		HostKeyAlgorithms:            encodeAlgoPolicyDTO(layer.HostKeyAlgorithms()),
 		IdentityFiles:                encodePathListDTO(layer.IdentityFiles()),
 		CertificateFiles:             encodePathListDTO(layer.CertificateFiles()),
-		IdentityAgent:                optStr(layer.IdentityAgent()),
-		PubkeyAuthentication:         optPtr(layer.PubkeyAuthentication()),
-		PasswordAuthentication:       optPtr(layer.PasswordAuthentication()),
-		KbdInteractiveAuthentication: optPtr(layer.KbdInteractiveAuthentication()),
-		IdentitiesOnly:               optPtr(layer.IdentitiesOnly()),
+		IdentityAgent:                ymlval.OptStr(layer.IdentityAgent()),
+		PubkeyAuthentication:         ymlval.OptPtr(layer.PubkeyAuthentication()),
+		PasswordAuthentication:       ymlval.OptPtr(layer.PasswordAuthentication()),
+		KbdInteractiveAuthentication: ymlval.OptPtr(layer.KbdInteractiveAuthentication()),
+		IdentitiesOnly:               ymlval.OptPtr(layer.IdentitiesOnly()),
 		PreferredAuthentications:     encodePreferredAuthsDTO(layer.PreferredAuthentications()),
-		BatchMode:                    optPtr(layer.BatchMode()),
-		StrictHostKeyChecking:        optStr(layer.StrictHostKeyChecking()),
+		BatchMode:                    ymlval.OptPtr(layer.BatchMode()),
+		StrictHostKeyChecking:        ymlval.OptStr(layer.StrictHostKeyChecking()),
 		UserKnownHostsFiles:          encodeKnownHostsListDTO(layer.UserKnownHostsFiles()),
 		GlobalKnownHostsFiles:        encodeKnownHostsListDTO(layer.GlobalKnownHostsFiles()),
-		HashKnownHosts:               optPtr(layer.HashKnownHosts()),
-		VerifyHostKeyDNS:             optStr(layer.VerifyHostKeyDNS()),
-		CanonicalizeHostname:         optStr(layer.CanonicalizeHostname()),
+		HashKnownHosts:               ymlval.OptPtr(layer.HashKnownHosts()),
+		VerifyHostKeyDNS:             ymlval.OptStr(layer.VerifyHostKeyDNS()),
+		CanonicalizeHostname:         ymlval.OptStr(layer.CanonicalizeHostname()),
 		CanonicalDomains:             encodeCanonicalDomainsDTO(layer.CanonicalDomains()),
-		CanonicalizeMaxDots:          optPtr(layer.CanonicalizeMaxDots()),
-		CanonicalizeFallbackLocal:    optPtr(layer.CanonicalizeFallbackLocal()),
+		CanonicalizeMaxDots:          ymlval.OptPtr(layer.CanonicalizeMaxDots()),
+		CanonicalizeFallbackLocal:    ymlval.OptPtr(layer.CanonicalizeFallbackLocal()),
 		CanonicalizePermittedCNAMEs:  encodeCanonicalizePermittedCNAMEsDTO(layer.CanonicalizePermittedCNAMEs()),
 		ForwardAgent:                 encodeForwardAgentYAML(layer.ForwardAgentSpec()),
 		LocalForwards:                layer.LocalForwards().RawItems(),
 		RemoteForwards:               layer.RemoteForwards().RawItems(),
 		DynamicForwards:              layer.DynamicForwards().RawItems(),
-		GatewayPorts:                 optStr(layer.GatewayPorts()),
-		ExitOnForwardFailure:         optPtr(layer.ExitOnForwardFailure()),
-		ClearAllForwardings:          optPtr(layer.ClearAllForwardings()),
-		StreamLocalBindUnlink:        optPtr(layer.StreamLocalBindUnlink()),
-		StreamLocalBindMask:          optStr(layer.StreamLocalBindMask()),
-		Tunnel:                       optStr(layer.Tunnel()),
-		TunnelDevice:                 optStr(layer.TunnelDevice()),
-		RequestTTY:                   optStr(layer.RequestTTY()),
+		GatewayPorts:                 ymlval.OptStr(layer.GatewayPorts()),
+		ExitOnForwardFailure:         ymlval.OptPtr(layer.ExitOnForwardFailure()),
+		ClearAllForwardings:          ymlval.OptPtr(layer.ClearAllForwardings()),
+		StreamLocalBindUnlink:        ymlval.OptPtr(layer.StreamLocalBindUnlink()),
+		StreamLocalBindMask:          ymlval.OptStr(layer.StreamLocalBindMask()),
+		Tunnel:                       ymlval.OptStr(layer.Tunnel()),
+		TunnelDevice:                 ymlval.OptStr(layer.TunnelDevice()),
+		RequestTTY:                   ymlval.OptStr(layer.RequestTTY()),
 		SendEnv:                      encodeEnvFilterDTO(layer.SendEnv()),
 		SetEnv:                       encodeEnvSetDTO(layer.SetEnv()),
-		RemoteCommand:                optStr(layer.RemoteCommand()),
-		EscapeChar:                   optStr(layer.EscapeChar()),
-		SessionType:                  optStr(layer.SessionType()),
-		StdinNull:                    optPtr(layer.StdinNull()),
-		ForkAfterAuthentication:      optPtr(layer.ForkAfterAuthentication()),
-		PermitLocalCommand:           optPtr(layer.PermitLocalCommand()),
-		LocalCommand:                 optStr(layer.LocalCommand()),
+		RemoteCommand:                ymlval.OptStr(layer.RemoteCommand()),
+		EscapeChar:                   ymlval.OptStr(layer.EscapeChar()),
+		SessionType:                  ymlval.OptStr(layer.SessionType()),
+		StdinNull:                    ymlval.OptPtr(layer.StdinNull()),
+		ForkAfterAuthentication:      ymlval.OptPtr(layer.ForkAfterAuthentication()),
+		PermitLocalCommand:           ymlval.OptPtr(layer.PermitLocalCommand()),
+		LocalCommand:                 ymlval.OptStr(layer.LocalCommand()),
 	}, nil
 }
 
@@ -265,7 +167,7 @@ func DecodeOptionLayerDTO(dto *OptionLayerDTO) (option.OptionLayer, error) {
 
 func applyOptionConnScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptStr(l, dto.HostName, option.ParseHostNameSpec, option.OptionLayer.WithHostName); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.HostName, option.ParseHostNameSpec, option.OptionLayer.WithHostName); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
 	if dto.Port != nil {
@@ -274,32 +176,32 @@ func applyOptionConnScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.O
 		}
 		l = l.WithPort(*dto.Port)
 	}
-	if l, err = applyOptStr(l, dto.User, option.ParseUsername, option.OptionLayer.WithUser); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.User, option.ParseUsername, option.OptionLayer.WithUser); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.AddressFamily, option.ParseAddressFamily, option.OptionLayer.WithAddressFamily); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.AddressFamily, option.ParseAddressFamily, option.OptionLayer.WithAddressFamily); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyNonNegDuration(l, dto.ConnectTimeout, "connect_timeout", option.OptionLayer.WithConnectTimeout); err != nil {
+	if l, err = ymlval.ApplyNonNegDuration(l, dto.ConnectTimeout, "connect_timeout", option.OptionLayer.WithConnectTimeout); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyNonNegDuration(l, dto.ServerAliveInterval, "server_alive_interval", option.OptionLayer.WithServerAliveInterval); err != nil {
+	if l, err = ymlval.ApplyNonNegDuration(l, dto.ServerAliveInterval, "server_alive_interval", option.OptionLayer.WithServerAliveInterval); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	l = applyOptVal(l, dto.ServerAliveCountMax, option.OptionLayer.WithServerAliveCountMax)
-	l = applyOptVal(l, dto.TCPKeepAlive, option.OptionLayer.WithTCPKeepAlive)
+	l = ymlval.ApplyOptVal(l, dto.ServerAliveCountMax, option.OptionLayer.WithServerAliveCountMax)
+	l = ymlval.ApplyOptVal(l, dto.TCPKeepAlive, option.OptionLayer.WithTCPKeepAlive)
 	return l, nil
 }
 
 func applyOptionAuthTrustScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptStr(l, dto.IdentityAgent, option.ParseIdentityAgent, option.OptionLayer.WithIdentityAgent); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.IdentityAgent, option.ParseIdentityAgent, option.OptionLayer.WithIdentityAgent); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	l = applyOptVal(l, dto.PubkeyAuthentication, option.OptionLayer.WithPubkeyAuthentication)
-	l = applyOptVal(l, dto.PasswordAuthentication, option.OptionLayer.WithPasswordAuthentication)
-	l = applyOptVal(l, dto.KbdInteractiveAuthentication, option.OptionLayer.WithKbdInteractiveAuthentication)
-	l = applyOptVal(l, dto.IdentitiesOnly, option.OptionLayer.WithIdentitiesOnly)
+	l = ymlval.ApplyOptVal(l, dto.PubkeyAuthentication, option.OptionLayer.WithPubkeyAuthentication)
+	l = ymlval.ApplyOptVal(l, dto.PasswordAuthentication, option.OptionLayer.WithPasswordAuthentication)
+	l = ymlval.ApplyOptVal(l, dto.KbdInteractiveAuthentication, option.OptionLayer.WithKbdInteractiveAuthentication)
+	l = ymlval.ApplyOptVal(l, dto.IdentitiesOnly, option.OptionLayer.WithIdentitiesOnly)
 	if len(dto.PreferredAuthentications) > 0 {
 		pa, pErr := option.NewPreferredAuthentications(dto.PreferredAuthentications...)
 		if pErr != nil {
@@ -307,17 +209,17 @@ func applyOptionAuthTrustScalars(l option.OptionLayer, dto *OptionLayerDTO) (opt
 		}
 		l = l.WithPreferredAuthentications(pa)
 	}
-	l = applyOptVal(l, dto.BatchMode, option.OptionLayer.WithBatchMode)
-	if l, err = applyOptStr(l, dto.StrictHostKeyChecking, option.ParseStrictHostKeyChecking, option.OptionLayer.WithStrictHostKeyChecking); err != nil {
+	l = ymlval.ApplyOptVal(l, dto.BatchMode, option.OptionLayer.WithBatchMode)
+	if l, err = ymlval.ApplyOptStr(l, dto.StrictHostKeyChecking, option.ParseStrictHostKeyChecking, option.OptionLayer.WithStrictHostKeyChecking); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	l = applyOptVal(l, dto.HashKnownHosts, option.OptionLayer.WithHashKnownHosts)
-	return applyOptStr(l, dto.VerifyHostKeyDNS, option.ParseVerifyHostKeyDNS, option.OptionLayer.WithVerifyHostKeyDNS)
+	l = ymlval.ApplyOptVal(l, dto.HashKnownHosts, option.OptionLayer.WithHashKnownHosts)
+	return ymlval.ApplyOptStr(l, dto.VerifyHostKeyDNS, option.ParseVerifyHostKeyDNS, option.OptionLayer.WithVerifyHostKeyDNS)
 }
 
 func applyOptionCanonicalizeFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptStr(l, dto.CanonicalizeHostname, option.ParseCanonicalizeMode, option.OptionLayer.WithCanonicalizeHostname); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.CanonicalizeHostname, option.ParseCanonicalizeMode, option.OptionLayer.WithCanonicalizeHostname); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
 	if dto.CanonicalizeMaxDots != nil {
@@ -334,11 +236,11 @@ func applyOptionCanonicalizeFields(l option.OptionLayer, dto *OptionLayerDTO) (o
 		}
 		l = l.WithCanonicalizeMaxDots(v)
 	}
-	l = applyOptVal(l, dto.CanonicalizeFallbackLocal, option.OptionLayer.WithCanonicalizeFallbackLocal)
-	if l, err = applyOptDTO(l, dto.CanonicalDomains, decodeCanonicalDomainsDTO, option.OptionLayer.WithCanonicalDomains); err != nil {
+	l = ymlval.ApplyOptVal(l, dto.CanonicalizeFallbackLocal, option.OptionLayer.WithCanonicalizeFallbackLocal)
+	if l, err = ymlval.ApplyOptDTO(l, dto.CanonicalDomains, decodeCanonicalDomainsDTO, option.OptionLayer.WithCanonicalDomains); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	return applyOptDTO(l, dto.CanonicalizePermittedCNAMEs, decodeCanonicalizePermittedCNAMEsDTO, option.OptionLayer.WithCanonicalizePermittedCNAMEs)
+	return ymlval.ApplyOptDTO(l, dto.CanonicalizePermittedCNAMEs, decodeCanonicalizePermittedCNAMEsDTO, option.OptionLayer.WithCanonicalizePermittedCNAMEs)
 }
 
 func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
@@ -350,48 +252,48 @@ func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (op
 		l = l.WithForwardAgentSpec(dto.ForwardAgent.Spec())
 	}
 	var err error
-	if l, err = applyOptStr(l, dto.GatewayPorts, option.ParseGatewayPorts, option.OptionLayer.WithGatewayPorts); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.GatewayPorts, option.ParseGatewayPorts, option.OptionLayer.WithGatewayPorts); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.StreamLocalBindMask, option.ParseStreamLocalBindMask, option.OptionLayer.WithStreamLocalBindMask); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.StreamLocalBindMask, option.ParseStreamLocalBindMask, option.OptionLayer.WithStreamLocalBindMask); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.Tunnel, option.ParseTunnelMode, option.OptionLayer.WithTunnel); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.Tunnel, option.ParseTunnelMode, option.OptionLayer.WithTunnel); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.TunnelDevice, option.ParseTunnelDevice, option.OptionLayer.WithTunnelDevice); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.TunnelDevice, option.ParseTunnelDevice, option.OptionLayer.WithTunnelDevice); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.RequestTTY, option.ParseRequestTTYMode, option.OptionLayer.WithRequestTTY); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.RequestTTY, option.ParseRequestTTYMode, option.OptionLayer.WithRequestTTY); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.RemoteCommand, option.ParseRemoteCommand, option.OptionLayer.WithRemoteCommand); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.RemoteCommand, option.ParseRemoteCommand, option.OptionLayer.WithRemoteCommand); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.EscapeChar, option.ParseEscapeChar, option.OptionLayer.WithEscapeChar); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.EscapeChar, option.ParseEscapeChar, option.OptionLayer.WithEscapeChar); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptStr(l, dto.SessionType, option.ParseSessionTypeMode, option.OptionLayer.WithSessionType); err != nil {
+	if l, err = ymlval.ApplyOptStr(l, dto.SessionType, option.ParseSessionTypeMode, option.OptionLayer.WithSessionType); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	return applyOptStr(l, dto.LocalCommand, option.NewLocalSanitizedCmd, option.OptionLayer.WithLocalCommand)
+	return ymlval.ApplyOptStr(l, dto.LocalCommand, option.NewLocalSanitizedCmd, option.OptionLayer.WithLocalCommand)
 }
 
 func applyOptionFwdSessionBools(l option.OptionLayer, dto *OptionLayerDTO) option.OptionLayer {
-	l = applyOptVal(l, dto.ExitOnForwardFailure, option.OptionLayer.WithExitOnForwardFailure)
-	l = applyOptVal(l, dto.ClearAllForwardings, option.OptionLayer.WithClearAllForwardings)
-	l = applyOptVal(l, dto.StreamLocalBindUnlink, option.OptionLayer.WithStreamLocalBindUnlink)
-	l = applyOptVal(l, dto.StdinNull, option.OptionLayer.WithStdinNull)
-	l = applyOptVal(l, dto.ForkAfterAuthentication, option.OptionLayer.WithForkAfterAuthentication)
-	return applyOptVal(l, dto.PermitLocalCommand, option.OptionLayer.WithPermitLocalCommand)
+	l = ymlval.ApplyOptVal(l, dto.ExitOnForwardFailure, option.OptionLayer.WithExitOnForwardFailure)
+	l = ymlval.ApplyOptVal(l, dto.ClearAllForwardings, option.OptionLayer.WithClearAllForwardings)
+	l = ymlval.ApplyOptVal(l, dto.StreamLocalBindUnlink, option.OptionLayer.WithStreamLocalBindUnlink)
+	l = ymlval.ApplyOptVal(l, dto.StdinNull, option.OptionLayer.WithStdinNull)
+	l = ymlval.ApplyOptVal(l, dto.ForkAfterAuthentication, option.OptionLayer.WithForkAfterAuthentication)
+	return ymlval.ApplyOptVal(l, dto.PermitLocalCommand, option.OptionLayer.WithPermitLocalCommand)
 }
 
 func applyOptionCompositeFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptDTO(l, dto.Proxy, decodeProxyRouteDTO, option.OptionLayer.WithProxyRoute); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.Proxy, decodeProxyRouteDTO, option.OptionLayer.WithProxyRoute); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.Control, decodeControlPolicyDTO, option.OptionLayer.WithControlPolicy); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.Control, decodeControlPolicyDTO, option.OptionLayer.WithControlPolicy); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
 	if l, err = applyOptionAlgoFields(l, dto); err != nil {
@@ -405,33 +307,33 @@ func applyOptionCompositeFields(l option.OptionLayer, dto *OptionLayerDTO) (opti
 
 func applyOptionAlgoFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptDTO(l, dto.Ciphers, decodeAlgoPolicyDTO, option.OptionLayer.WithCiphers); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.Ciphers, decodeAlgoPolicyDTO, option.OptionLayer.WithCiphers); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.MACs, decodeAlgoPolicyDTO, option.OptionLayer.WithMACs); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.MACs, decodeAlgoPolicyDTO, option.OptionLayer.WithMACs); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.KexAlgorithms, decodeAlgoPolicyDTO, option.OptionLayer.WithKexAlgorithms); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.KexAlgorithms, decodeAlgoPolicyDTO, option.OptionLayer.WithKexAlgorithms); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	return applyOptDTO(l, dto.HostKeyAlgorithms, decodeAlgoPolicyDTO, option.OptionLayer.WithHostKeyAlgorithms)
+	return ymlval.ApplyOptDTO(l, dto.HostKeyAlgorithms, decodeAlgoPolicyDTO, option.OptionLayer.WithHostKeyAlgorithms)
 }
 
 func applyOptionPathAndEnvFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
 	var err error
-	if l, err = applyOptDTO(l, dto.IdentityFiles, decodePathListDTO, option.OptionLayer.WithIdentityFiles); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.IdentityFiles, decodePathListDTO, option.OptionLayer.WithIdentityFiles); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.CertificateFiles, decodePathListDTO, option.OptionLayer.WithCertificateFiles); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.CertificateFiles, decodePathListDTO, option.OptionLayer.WithCertificateFiles); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.UserKnownHostsFiles, decodeKnownHostsListDTO, option.OptionLayer.WithUserKnownHostsFiles); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.UserKnownHostsFiles, decodeKnownHostsListDTO, option.OptionLayer.WithUserKnownHostsFiles); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.GlobalKnownHostsFiles, decodeKnownHostsListDTO, option.OptionLayer.WithGlobalKnownHostsFiles); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.GlobalKnownHostsFiles, decodeKnownHostsListDTO, option.OptionLayer.WithGlobalKnownHostsFiles); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	if l, err = applyOptDTO(l, dto.SendEnv, decodeEnvFilterDTO, option.OptionLayer.WithSendEnv); err != nil {
+	if l, err = ymlval.ApplyOptDTO(l, dto.SendEnv, decodeEnvFilterDTO, option.OptionLayer.WithSendEnv); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
 	if len(dto.SetEnv) > 0 {
@@ -467,43 +369,4 @@ func applyOptionForwardFields(l option.OptionLayer, dto *OptionLayerDTO) (option
 		l = l.WithDynamicForwards(df)
 	}
 	return l, nil
-}
-
-func applyOptVal[T any](l option.OptionLayer, p *T, set func(option.OptionLayer, T) option.OptionLayer) option.OptionLayer {
-	if p == nil {
-		return l
-	}
-	return set(l, *p)
-}
-
-func applyNonNegDuration(l option.OptionLayer, d *algebraic.Duration, name string, set func(option.OptionLayer, algebraic.Duration) option.OptionLayer) (option.OptionLayer, error) {
-	if d == nil {
-		return l, nil
-	}
-	if d.IsNegative() {
-		return option.UnsetOptionLayer(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostValueMustBeNonNegative, i18n.Str("field", name))
-	}
-	return set(l, *d), nil
-}
-
-func applyOptStr[V any](l option.OptionLayer, raw string, parse func(string) (V, error), set func(option.OptionLayer, V) option.OptionLayer) (option.OptionLayer, error) {
-	if raw == "" {
-		return l, nil
-	}
-	v, err := parse(raw)
-	if err != nil {
-		return option.UnsetOptionLayer(), err
-	}
-	return set(l, v), nil
-}
-
-func applyOptDTO[S, V any](l option.OptionLayer, p *S, dec func(*S) (V, error), set func(option.OptionLayer, V) option.OptionLayer) (option.OptionLayer, error) {
-	if p == nil {
-		return l, nil
-	}
-	v, err := dec(p)
-	if err != nil {
-		return option.UnsetOptionLayer(), err
-	}
-	return set(l, v), nil
 }

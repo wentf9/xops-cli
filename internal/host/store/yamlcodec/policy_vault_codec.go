@@ -7,6 +7,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 	"go.yaml.in/yaml/v3"
 )
@@ -160,7 +161,7 @@ func validateVaultConfigDTO(v *VaultConfigDTO) error {
 	if v == nil {
 		return nil
 	}
-	if !isEmptyOrIn(v.RememberPrompted, "always", "ask", "never") || hasForbiddenControl(v.RememberPrompted) {
+	if !ymlval.IsEmptyOrIn(v.RememberPrompted, "always", "ask", "never") || ymlval.HasForbiddenControl(v.RememberPrompted) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "vault.remember_prompted"), i18n.BoundStr("value", v.RememberPrompted))
 	}
 	for _, name := range slices.Sorted(maps.Keys(v.Stores)) {
@@ -177,7 +178,7 @@ func validateVaultConfigDTO(v *VaultConfigDTO) error {
 }
 
 func validateVaultStoreDTO(name string, st VaultStoreDTO) error {
-	if strings.TrimSpace(name) == "" || hasForbiddenControl(name) || hasForbiddenControl(st.Kind) {
+	if strings.TrimSpace(name) == "" || ymlval.HasForbiddenControl(name) || ymlval.HasForbiddenControl(st.Kind) {
 		return i18n.E(i18n.KeyHostYAMLVaultStoreInvalid, i18n.BoundStr("name", name), i18n.BoundStr("kind", st.Kind))
 	}
 	switch strings.ToLower(strings.TrimSpace(st.Kind)) {
@@ -203,15 +204,11 @@ func hasVaultHelperFields(st VaultStoreDTO) bool {
 	return st.Command != "" || st.Args != nil || st.Timeout != nil
 }
 
-func isBlankOrControl(raw string) bool {
-	return raw != "" && (strings.TrimSpace(raw) == "" || hasForbiddenControl(raw))
-}
-
 func validateOfflineAEADVaultStore(name string, st VaultStoreDTO) error {
 	if hasVaultHelperFields(st) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "offline_aead"))
 	}
-	if isBlankOrControl(st.Path) {
+	if ymlval.IsBlankOrControl(st.Path) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".path"), i18n.BoundStr("value", st.Path))
 	}
 	if err := validateOfflineVaultDurations(name, st); err != nil {
@@ -230,7 +227,7 @@ func validateOfflineVaultDurations(name string, st VaultStoreDTO) error {
 		{"prompt_timeout", st.PromptTimeout},
 		{"unlock_timeout", st.UnlockTimeout},
 	} {
-		if err := validatePositiveDurationPtr(prefix+item.suffix, item.dur); err != nil {
+		if err := ymlval.ValidatePositiveDurationPtr(prefix+item.suffix, item.dur); err != nil {
 			return err
 		}
 	}
@@ -238,10 +235,10 @@ func validateOfflineVaultDurations(name string, st VaultStoreDTO) error {
 }
 
 func validateOfflineVaultUnlock(name string, st VaultStoreDTO) error {
-	if isBlankOrControl(st.KeyFile) {
+	if ymlval.IsBlankOrControl(st.KeyFile) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".key_file"), i18n.BoundStr("value", st.KeyFile))
 	}
-	if isBlankOrControl(st.Unlock) {
+	if ymlval.IsBlankOrControl(st.Unlock) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".unlock"), i18n.BoundStr("value", st.Unlock))
 	}
 	hasKeyFile := st.KeyFile != ""
@@ -272,15 +269,15 @@ func validateExternalHelperVaultStore(name string, st VaultStoreDTO) error {
 	if hasVaultOfflineFields(st) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "external_helper"))
 	}
-	if strings.TrimSpace(st.Command) == "" || hasForbiddenControl(st.Command) {
+	if strings.TrimSpace(st.Command) == "" || ymlval.HasForbiddenControl(st.Command) {
 		return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".command"), i18n.BoundStr("value", st.Command))
 	}
 	for _, arg := range st.Args {
-		if hasForbiddenControl(arg) {
+		if ymlval.HasForbiddenControl(arg) {
 			return i18n.E(i18n.KeyHostYAMLInvalidFieldValue, i18n.BoundStr("field", "vault.stores."+name+".args"), i18n.BoundStr("value", arg))
 		}
 	}
-	return validatePositiveDurationPtr("vault.stores."+name+".timeout", st.Timeout)
+	return ymlval.ValidatePositiveDurationPtr("vault.stores."+name+".timeout", st.Timeout)
 }
 
 func validateNoneVaultStore(st VaultStoreDTO) error {
@@ -294,8 +291,8 @@ func validatePolicyConfigDTO(p *PolicyConfigDTO) error {
 	if p == nil {
 		return nil
 	}
-	if !isEmptyOrIn(p.CLIDefault, "direct_operator", "strict", "strict_operator", "strict_agent") ||
-		!isEmptyOrIn(p.MCPDefault, "direct_operator", "strict", "strict_operator", "strict_agent") {
+	if !ymlval.IsEmptyOrIn(p.CLIDefault, "direct_operator", "strict", "strict_operator", "strict_agent") ||
+		!ymlval.IsEmptyOrIn(p.MCPDefault, "direct_operator", "strict", "strict_operator", "strict_agent") {
 		return i18n.E(i18n.KeyHostInvalidField, i18n.Str("field", "policy"))
 	}
 	if g := p.Guardrail; g != nil {
@@ -306,11 +303,11 @@ func validatePolicyConfigDTO(p *PolicyConfigDTO) error {
 
 func validateGuardrailConfigDTO(g *GuardrailConfigDTO) error {
 	// 与 core/domain/security/risk.go 精确三态（safe | moderate | dangerous）对齐，失败关闭拒绝非法 "critical"。
-	if !isEmptyOrIn(g.ApprovalThreshold, "safe", "moderate", "dangerous") || hasForbiddenControl(g.ApprovalThreshold) ||
-		!isEmptyOrIn(g.NoElicitFallback, "deny", "challenge") || hasForbiddenControl(g.NoElicitFallback) {
+	if !ymlval.IsEmptyOrIn(g.ApprovalThreshold, "safe", "moderate", "dangerous") || ymlval.HasForbiddenControl(g.ApprovalThreshold) ||
+		!ymlval.IsEmptyOrIn(g.NoElicitFallback, "deny", "challenge") || ymlval.HasForbiddenControl(g.NoElicitFallback) {
 		return i18n.E(i18n.KeyHostInvalidField, i18n.Str("field", "policy.guardrail"))
 	}
-	if err := validatePositiveDurationPtr("policy.guardrail.approval_ttl", g.ApprovalTTL); err != nil {
+	if err := ymlval.ValidatePositiveDurationPtr("policy.guardrail.approval_ttl", g.ApprovalTTL); err != nil {
 		return err
 	}
 	if len(g.BlockedPatterns) > 0 {

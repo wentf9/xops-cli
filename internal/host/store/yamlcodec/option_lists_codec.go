@@ -5,6 +5,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -104,7 +105,7 @@ func decodePathListDTO(dto *PathListDTO) (option.PathList, error) {
 	case st == "disabled" && len(dto.Items) == 0:
 		return option.DisabledPathList(), nil
 	case st == "set" && len(dto.Items) > 0:
-		entries, err := parseStrictSetPathEntries(dto.Items)
+		entries, err := ymlval.ParseStrictSetPathEntries(dto.Items)
 		if err != nil {
 			return option.UnsetPathList(), err
 		}
@@ -137,7 +138,7 @@ func decodeKnownHostsListDTO(dto *KnownHostsListDTO) (option.KnownHostsList, err
 	case st == "disabled" && len(dto.Items) == 0:
 		return option.DisabledKnownHostsList(), nil
 	case st == "set" && len(dto.Items) > 0:
-		entries, err := parseStrictSetPathEntries(dto.Items)
+		entries, err := ymlval.ParseStrictSetPathEntries(dto.Items)
 		if err != nil {
 			return option.UnsetKnownHostsList(), err
 		}
@@ -145,21 +146,6 @@ func decodeKnownHostsListDTO(dto *KnownHostsListDTO) (option.KnownHostsList, err
 	default:
 		return option.UnsetKnownHostsList(), i18n.EF(option.ErrInvalidPathList, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "known_hosts.state"), i18n.BoundStr("value", dto.State))
 	}
-}
-
-func parseStrictSetPathEntries(items []string) ([]option.PathEntry, error) {
-	entries := make([]option.PathEntry, 0, len(items))
-	for _, raw := range items {
-		if strings.TrimSpace(raw) != raw {
-			return nil, i18n.EF(option.ErrInvalidPathList, i18n.KeyHostYAMLPathItemInvalid, i18n.BoundStr("entry", raw))
-		}
-		entry, err := option.ParsePathEntry(raw)
-		if err != nil {
-			return nil, i18n.WrapS(option.ErrInvalidPathList, err, i18n.KeyHostYAMLPathItemInvalid, i18n.BoundStr("entry", raw))
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
 }
 
 func encodeEnvFilterDTO(f option.EnvFilter) *EnvFilterDTO {

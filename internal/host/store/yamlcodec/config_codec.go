@@ -3,13 +3,13 @@ package yamlcodec
 import (
 	"bytes"
 	"errors"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 	"go.yaml.in/yaml/v3"
 )
@@ -54,7 +54,7 @@ func DecodeConfigDocumentYAML(raw []byte) (doc ConfigDocument, graph inventory.G
 	if err = dec.Decode(&doc); err != nil {
 		return ConfigDocument{}, graph, i18n.WrapS(ports.ErrCorruptData, err, i18n.KeyHostYAMLDecodeFailed)
 	}
-	if err = rejectTrailingYAMLDocs(dec); err != nil {
+	if err = ymlval.RejectTrailingYAMLDocs(dec); err != nil {
 		return ConfigDocument{}, graph, err
 	}
 	if doc.Version != SchemaVersionV2 {
@@ -64,19 +64,9 @@ func DecodeConfigDocumentYAML(raw []byte) (doc ConfigDocument, graph inventory.G
 		return ConfigDocument{}, graph, domi18n.WrapSentinel(ports.ErrCorruptData, err)
 	}
 	if graph, err = decodeInventoryGraph(doc.Inventory, doc.Vault); err != nil {
-		return ConfigDocument{}, zeroVal[inventory.Graph](), domi18n.WrapSentinel(ports.ErrCorruptData, err)
+		return ConfigDocument{}, ymlval.ZeroVal[inventory.Graph](), domi18n.WrapSentinel(ports.ErrCorruptData, err)
 	}
 	return doc, graph, nil
-}
-
-func rejectTrailingYAMLDocs(dec *yaml.Decoder) error {
-	var extra yaml.Node
-	if err := dec.Decode(&extra); errors.Is(err, io.EOF) {
-		return nil
-	} else if err != nil {
-		return i18n.WrapS(ports.ErrCorruptData, err, i18n.KeyHostYAMLMultipleDocs)
-	}
-	return i18n.EF(ports.ErrCorruptData, i18n.KeyHostYAMLMultipleDocs)
 }
 
 // EncodeConfigDocumentYAML 将 version: 2 文档确定性编码为规范 2 空格缩进 YAML 字节流。
@@ -111,10 +101,10 @@ func EncodeInventoryGraphDTO(g inventory.Graph) (InventoryConfigDTO, error) {
 		}
 	}
 	var err error
-	if dto.Identities, err = encodeMapValues(g.Identities(), func(id inventory.Identity) string { return id.ID().String() }, encodeIdentityDTO); err != nil {
+	if dto.Identities, err = ymlval.EncodeMapValues(g.Identities(), func(id inventory.Identity) string { return id.ID().String() }, encodeIdentityDTO); err != nil {
 		return InventoryConfigDTO{}, err
 	}
-	if dto.Nodes, err = encodeMapValues(g.Nodes(), func(n inventory.Node) string { return n.ID().String() }, encodeNodeDTO); err != nil {
+	if dto.Nodes, err = ymlval.EncodeMapValues(g.Nodes(), func(n inventory.Node) string { return n.ID().String() }, encodeNodeDTO); err != nil {
 		return InventoryConfigDTO{}, err
 	}
 	return dto, nil
@@ -140,7 +130,7 @@ func encodeSecretRefDTO(ref secret.Ref) *SecretRefDTO {
 
 func decodeSecretRefDTO(dto *SecretRefDTO) (secret.Ref, error) {
 	if dto == nil {
-		return zeroVal[secret.Ref](), secret.ErrInvalidRef
+		return ymlval.ZeroVal[secret.Ref](), secret.ErrInvalidRef
 	}
 	return secret.NewRef(dto.Store, dto.Item)
 }

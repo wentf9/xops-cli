@@ -119,7 +119,8 @@ func TestHostMultiAliasesIndexAndImportCollisions(t *testing.T) {
 	if len(gotAliases) != 3 || !gotAliases[0].Equal(alA) || !gotAliases[1].Equal(alM) || !gotAliases[2].Equal(alZ) {
 		t.Fatalf("Host.Aliases 未规范排序去重: %v", gotAliases)
 	}
-	if !h1.HasAlias(alM) || h1.HasAlias(Alias{}) {
+	var zeroAlias Alias
+	if !h1.HasAlias(alM) || h1.HasAlias(zeroAlias) {
 		t.Fatal("Host.HasAlias 结果异常")
 	}
 	assertHostAliasRejectsAndJSON(t, h1, hID1, ep1)
@@ -133,7 +134,8 @@ func assertHostAliasRejectsAndJSON(t *testing.T, h1 Host, hID1 HostID, ep1 netad
 	if _, err := NewHost(HostSpec{ID: hID1, Endpoint: ep1, Aliases: []Alias{alSelf}}); !errors.Is(err, ErrInvalidHost) {
 		t.Fatalf("Host 别名与自身 ID 重名期望 ErrInvalidHost，实际=%v", err)
 	}
-	if _, err := NewHost(HostSpec{ID: hID1, Endpoint: ep1, Aliases: []Alias{{}}}); !errors.Is(err, ErrInvalidHost) {
+	var zeroAlias Alias
+	if _, err := NewHost(HostSpec{ID: hID1, Endpoint: ep1, Aliases: []Alias{zeroAlias}}); !errors.Is(err, ErrInvalidHost) {
 		t.Fatalf("Host 含零值别名期望 ErrInvalidHost，实际=%v", err)
 	}
 	tooMany := make([]Alias, invgraph.MaxTagsOrAliases+1)
@@ -345,7 +347,6 @@ func assertPrivilegePolicySpecMatrix(t *testing.T) {
 
 	invalidSpecs := []PrivilegePolicySpec{
 		{Method: PrivilegePolicyInvalid},
-		{Method: PrivilegePolicyKind(99)},
 		{Method: PrivilegePolicyNone, NonInteractive: true},
 		{Method: PrivilegePolicyNone, PromptPattern: algebraic.Some("pw:")},
 		{Method: PrivilegePolicySudo, PromptPattern: algebraic.Some("pw:")},
@@ -396,9 +397,10 @@ func assertPrivilegePolicyNodeRoundTrip(t *testing.T) {
 	hid, _ := ParseHostID("h-priv")
 	iid, _ := ParseIdentityID("i-priv")
 	nid, _ := ParseNodeID("n-priv")
+	var zeroPriv PrivilegePolicy
 	if _, err := NewNode(NodeSpec{
 		ID: nid, HostRef: hid, IdentityRef: iid, Origin: NewOriginManaged(),
-		Privilege: algebraic.Some(PrivilegePolicy{}),
+		Privilege: algebraic.Some(zeroPriv),
 	}); !errors.Is(err, ErrInvalidNode) {
 		t.Fatalf("Node 携带零值 PrivilegePolicy 期望 ErrInvalidNode，实际=%v", err)
 	}

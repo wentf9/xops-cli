@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -61,15 +62,15 @@ type (
 )
 
 func decodeInventoryGraph(dto InventoryConfigDTO, vault *VaultConfigDTO) (z inventory.Graph, err error) {
-	hosts, err := decodeSortedMap("hosts", dto.Hosts, decodeHostDTO)
+	hosts, err := ymlval.DecodeSortedMap("hosts", dto.Hosts, decodeHostDTO)
 	if err != nil {
 		return z, err
 	}
-	idents, err := decodeSortedMap("identities", dto.Identities, decodeIdentityDTO)
+	idents, err := ymlval.DecodeSortedMap("identities", dto.Identities, decodeIdentityDTO)
 	if err != nil {
 		return z, err
 	}
-	nodes, err := decodeSortedMap("nodes", dto.Nodes, decodeNodeDTO)
+	nodes, err := ymlval.DecodeSortedMap("nodes", dto.Nodes, decodeNodeDTO)
 	if err != nil {
 		return z, err
 	}
@@ -95,8 +96,8 @@ func mergeKnownStores(declared []string, vault *VaultConfigDTO) []string {
 func encodeHostDTO(h inventory.Host) HostDTO {
 	ep := h.Endpoint()
 	return HostDTO{
-		Address: ep.Host().String(), Port: ptrOf(ep.Port()),
-		Aliases: toStrings(h.Aliases()), Description: h.Description(), Tags: toStrings(h.Tags()),
+		Address: ep.Host().String(), Port: ymlval.PtrOf(ep.Port()),
+		Aliases: ymlval.ToStrings(h.Aliases()), Description: h.Description(), Tags: ymlval.ToStrings(h.Tags()),
 	}
 }
 
@@ -120,11 +121,11 @@ func decodeHostDTO(rawID string, dto HostDTO) (z inventory.Host, err error) {
 	if err != nil {
 		return z, err
 	}
-	aliases, err := mapSliceErr(dto.Aliases, inventory.ParseAlias)
+	aliases, err := ymlval.MapSliceErr(dto.Aliases, inventory.ParseAlias)
 	if err != nil {
 		return z, err
 	}
-	tags, err := mapSliceErr(dto.Tags, inventory.ParseTag)
+	tags, err := ymlval.MapSliceErr(dto.Tags, inventory.ParseTag)
 	if err != nil {
 		return z, err
 	}
@@ -146,7 +147,7 @@ func encodeNodeDTO(n inventory.Node) (NodeDTO, error) {
 	}
 	dto := NodeDTO{
 		Host: n.HostRef().String(), Identity: n.IdentityRef().String(),
-		Aliases: toStrings(n.Aliases()), Tags: toStrings(n.Tags()),
+		Aliases: ymlval.ToStrings(n.Aliases()), Tags: ymlval.ToStrings(n.Tags()),
 		Proxy: proxyDTO, Execution: EncodeLaunchProfileDTO(n.Execution()),
 		Options: optDTO, Privilege: EncodePrivilegePolicyDTO(n.Privilege()),
 		Origin: originDTO, Description: n.Description(),
@@ -170,11 +171,11 @@ func decodeNodeDTO(rawID string, dto NodeDTO) (z inventory.Node, err error) {
 	if err != nil {
 		return z, err
 	}
-	aliases, err := mapSliceErr(dto.Aliases, inventory.ParseAlias)
+	aliases, err := ymlval.MapSliceErr(dto.Aliases, inventory.ParseAlias)
 	if err != nil {
 		return z, err
 	}
-	tags, err := mapSliceErr(dto.Tags, inventory.ParseTag)
+	tags, err := ymlval.MapSliceErr(dto.Tags, inventory.ParseTag)
 	if err != nil {
 		return z, err
 	}
@@ -220,7 +221,7 @@ func EncodeLaunchProfileDTO(opt algebraic.Option[execution.LaunchProfile]) *Laun
 		return nil
 	}
 	return &LaunchProfileDTO{
-		LaunchDialect: optStr(lp.DialectOption()),
+		LaunchDialect: ymlval.OptStr(lp.DialectOption()),
 		Interpreter:   lp.Interpreter().String(),
 		Login:         lp.LoginMode().String(),
 	}
@@ -231,7 +232,7 @@ func DecodeLaunchProfileDTO(dto *LaunchProfileDTO) (algebraic.Option[execution.L
 	if dto == nil {
 		return algebraic.None[execution.LaunchProfile](), nil
 	}
-	dialectOpt, err := parseOptional(dto.LaunchDialect, execution.ParseLaunchDialect)
+	dialectOpt, err := ymlval.ParseOptional(dto.LaunchDialect, execution.ParseLaunchDialect)
 	if err != nil {
 		return algebraic.None[execution.LaunchProfile](), err
 	}
@@ -318,7 +319,7 @@ func decodeNodeOriginDTO(dto *NodeOriginDTO) (inventory.NodeOrigin, error) {
 	if err != nil {
 		return nil, domi18n.WrapSentinel(inventory.ErrInvalidNodeOrigin, err)
 	}
-	mask := fieldMask(dto.HostPattern != "", dto.BaseAlias != "", dto.SourceFile != "", dto.ParentNode != "")
+	mask := ymlval.FieldMask(dto.HostPattern != "", dto.BaseAlias != "", dto.SourceFile != "", dto.ParentNode != "")
 	switch kind {
 	case option.OriginManaged:
 		if mask == 0 {
@@ -342,7 +343,7 @@ func decodeAdHocOriginDTO(parentRaw string, mask uint8) (inventory.NodeOrigin, e
 	if mask&^8 != 0 {
 		return nil, i18n.EF(inventory.ErrInvalidNodeOrigin, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "ad_hoc"))
 	}
-	parentOpt, err := parseOptional(parentRaw, inventory.ParseNodeID)
+	parentOpt, err := ymlval.ParseOptional(parentRaw, inventory.ParseNodeID)
 	if err != nil {
 		return nil, err
 	}

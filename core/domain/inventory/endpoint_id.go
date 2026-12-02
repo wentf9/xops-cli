@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"github.com/wentf9/xops-cli/core/domain/inventory/internal/invgraph"
+	"github.com/wentf9/xops-cli/core/domain/inventory/invval"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 )
@@ -14,17 +15,18 @@ func IsBareIPLiteral(raw string) bool {
 // DeriveNodeIDFromTemplate 检测当前 NodeID 是否精确匹配旧 (user, endpoint) 派生模板，
 // 命中时生成新候选 NodeID（即使与 current 相同也返回 true，供 TUI 表单实时预览回退）；非派生语义名返回 (_, false)。
 func DeriveNodeIDFromTemplate(current NodeID, oldUser option.Username, oldEP netaddr.Endpoint, newUser option.Username, newEP netaddr.Endpoint) (NodeID, bool) {
+	var zero NodeID
 	if !current.IsValid() || !oldEP.IsValid() || !newEP.IsValid() {
-		return NodeID{}, false
+		return zero, false
 	}
 	cand, ok := invgraph.DeriveNodeIDFromTemplateRaw(
 		current.String(), oldUser.String(), oldEP.Host().String(), oldEP.Port(),
 		newUser.String(), newEP.Host().String(), newEP.Port(),
 	)
-	if !ok || !invgraph.IsValidAssetIdent(cand, true) {
-		return NodeID{}, false
+	if !ok {
+		return zero, false
 	}
-	return NodeID{assetIDToken{cand}}, true
+	return invval.TryParseNodeID(cand)
 }
 
 // DeriveSyncedNodeID 在当前 NodeID 精确匹配旧 (user, endpoint) 派生模板且结果变化时，生成对应新 (user, endpoint) 的合法 NodeID；
@@ -32,15 +34,17 @@ func DeriveNodeIDFromTemplate(current NodeID, oldUser option.Username, oldEP net
 func DeriveSyncedNodeID(current NodeID, oldUser option.Username, oldEP netaddr.Endpoint, newUser option.Username, newEP netaddr.Endpoint) (NodeID, bool) {
 	next, ok := DeriveNodeIDFromTemplate(current, oldUser, oldEP, newUser, newEP)
 	if !ok || next.Equal(current) {
-		return NodeID{}, false
+		var zero NodeID
+		return zero, false
 	}
 	return next, true
 }
 
 // DeriveSyncedHostID 在独占 HostID 精确匹配旧 NodeID 或旧端点派生模板时，返回同步后的新 HostID。
 func DeriveSyncedHostID(current HostID, oldNodeID, newNodeID NodeID, oldEP, newEP netaddr.Endpoint) (HostID, bool) {
+	var zero HostID
 	if !current.IsValid() {
-		return HostID{}, false
+		return zero, false
 	}
 	oldH, oldP := "", uint16(0)
 	if oldEP.IsValid() {
@@ -51,16 +55,17 @@ func DeriveSyncedHostID(current HostID, oldNodeID, newNodeID NodeID, oldEP, newE
 		newH, newP = newEP.Host().String(), newEP.Port()
 	}
 	cand, ok := invgraph.DeriveSyncedHostIDRaw(current.String(), oldNodeID.String(), newNodeID.String(), oldH, oldP, newH, newP)
-	if !ok || cand == current.String() || !invgraph.IsValidAssetIdent(cand, true) {
-		return HostID{}, false
+	if !ok || cand == current.String() {
+		return zero, false
 	}
-	return HostID{assetIDToken{cand}}, true
+	return invval.TryParseHostID(cand)
 }
 
 // DeriveSyncedIdentityID 在独占 IdentityID 精确匹配旧 NodeID 或旧 (user, endpoint) 派生模板时，返回同步后的新 IdentityID。
 func DeriveSyncedIdentityID(current IdentityID, oldNodeID, newNodeID NodeID, oldUser option.Username, oldEP netaddr.Endpoint, newUser option.Username, newEP netaddr.Endpoint) (IdentityID, bool) {
+	var zero IdentityID
 	if !current.IsValid() {
-		return IdentityID{}, false
+		return zero, false
 	}
 	oldH, oldP := "", uint16(0)
 	if oldEP.IsValid() {
@@ -74,10 +79,10 @@ func DeriveSyncedIdentityID(current IdentityID, oldNodeID, newNodeID NodeID, old
 		current.String(), oldNodeID.String(), newNodeID.String(),
 		oldUser.String(), oldH, oldP, newUser.String(), newH, newP,
 	)
-	if !ok || cand == current.String() || !invgraph.IsValidAssetIdent(cand, true) {
-		return IdentityID{}, false
+	if !ok || cand == current.String() {
+		return zero, false
 	}
-	return IdentityID{assetIDToken{cand}}, true
+	return invval.TryParseIdentityID(cand)
 }
 
 // DetectNodeIDEndpointMismatch 检测 NodeID 中是否包含与当前 (user, endpoint) 不符的过期 IPv4、过期端口后缀或过期用户名前缀。

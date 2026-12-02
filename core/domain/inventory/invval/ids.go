@@ -1,4 +1,4 @@
-package inventory
+package invval
 
 import (
 	"cmp"
@@ -37,6 +37,14 @@ func parseIdent[T ~struct{ assetIDToken }](raw string, forbidOpenSSH bool) (T, e
 		return zero, err
 	}
 	return T(struct{ assetIDToken }{assetIDToken{raw}}), nil
+}
+
+func tryParseIdent[T ~struct{ assetIDToken }](raw string) (T, bool) {
+	if !invgraph.IsValidAssetIdent(raw, true) {
+		var zero T
+		return zero, false
+	}
+	return T(struct{ assetIDToken }{assetIDToken{raw}}), true
 }
 
 func parseKeyFile[T ~struct{ keyFileToken }](raw string) (T, error) {
@@ -97,6 +105,11 @@ func ParseAgentSpec(raw string) (AgentSpec, error) {
 	}
 	return AgentSpec{t}, nil
 }
+
+// TryParseHostID、TryParseIdentityID 与 TryParseNodeID 以纯布尔方式校验并构造资产标识（供无错误派生路径使用）。
+func TryParseHostID(raw string) (HostID, bool)         { return tryParseIdent[HostID](raw) }
+func TryParseIdentityID(raw string) (IdentityID, bool) { return tryParseIdent[IdentityID](raw) }
+func TryParseNodeID(raw string) (NodeID, bool)         { return tryParseIdent[NodeID](raw) }
 
 // 强类型标识与路径规格的等价比较、全序与文本反序列化方法。
 func (id HostID) Equal(o HostID) bool           { return id.IsValid() && o.IsValid() && id.value == o.value }
@@ -199,6 +212,7 @@ type passphraseBindingWire struct {
 	KeyFingerprint KeyFingerprint `json:"key_fingerprint"`
 }
 
+// MarshalJSONTo 与 UnmarshalJSONFrom 为 KeyPassphraseBinding 提供 Go 1.27 JSON/v2 确定性编解码（零值失败关闭）。
 func (b KeyPassphraseBinding) MarshalJSONTo(enc *jsontext.Encoder) error {
 	return invgraph.MarshalValidWire(enc, b.IsValid(), ErrInvalidKeySpec, passphraseBindingWire{b.passphraseRef, b.keyFingerprint})
 }

@@ -339,8 +339,8 @@ func writePrivateKeyCanonical(enc *invgraph.CanonicalEncoder, v *AuthPrivateKey)
 	pb, ok := v.passphrase.Get()
 	enc.WriteUint8(pickIf[uint8](ok, 1, 0))
 	if ok {
-		enc.WriteString(pb.passphraseRef.String())
-		enc.WriteString(pb.keyFingerprint.String())
+		enc.WriteString(pb.PassphraseRef().String())
+		enc.WriteString(pb.KeyFingerprint().String())
 	}
 	invgraph.WriteStringers(enc, v.certPaths)
 }
