@@ -14,10 +14,11 @@ import (
 type (
 	//xops:dto
 	IdentityDTO struct {
-		User        string        `yaml:"user"`
-		Auth        AuthMethodDTO `yaml:"auth"`
-		Description string        `yaml:"description,omitempty"`
-		Tags        []string      `yaml:"tags,omitempty"`
+		User        string         `yaml:"user"`
+		Auth        AuthMethodDTO  `yaml:"auth"`
+		Description string         `yaml:"description,omitempty"`
+		Tags        []string       `yaml:"tags,omitempty"`
+		SyncSource  *SyncSourceDTO `yaml:"sync_source,omitempty"`
 	}
 	//xops:dto
 	AuthMethodDTO struct {
@@ -50,7 +51,13 @@ func encodeIdentityDTO(id inventory.Identity) (IdentityDTO, error) {
 	if err != nil {
 		return IdentityDTO{}, err
 	}
-	return IdentityDTO{User: id.User().String(), Auth: authDTO, Description: id.Description(), Tags: ymlval.ToStrings(id.Tags())}, nil
+	return IdentityDTO{
+		User:        id.User().String(),
+		Auth:        authDTO,
+		Description: id.Description(),
+		Tags:        ymlval.ToStrings(id.Tags()),
+		SyncSource:  encodeOptionalSyncSourceDTO(id.SyncSource()),
+	}, nil
 }
 
 func decodeIdentityDTO(rawID string, dto IdentityDTO) (z inventory.Identity, err error) {
@@ -70,7 +77,18 @@ func decodeIdentityDTO(rawID string, dto IdentityDTO) (z inventory.Identity, err
 	if err != nil {
 		return z, err
 	}
-	return inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth, Description: dto.Description, Tags: tags})
+	syncSrc, err := decodeOptionalSyncSourceDTO(dto.SyncSource)
+	if err != nil {
+		return z, err
+	}
+	return inventory.NewIdentity(inventory.IdentitySpec{
+		ID:          iid,
+		User:        user,
+		Auth:        auth,
+		Description: dto.Description,
+		Tags:        tags,
+		SyncSource:  syncSrc,
+	})
 }
 
 func encodeAuthMethodDTO(auth inventory.AuthMethod) (AuthMethodDTO, error) {

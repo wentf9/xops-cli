@@ -29,8 +29,16 @@ type matchCanonicalMode uint8
 
 const (
 	matchCanonicalNone matchCanonicalMode = iota // 未声明 canonical 修饰词
-	matchCanonicalOnly                           // Match canonical ...（仅 post_canon=1 生效）
-	matchCanonicalNot                            // Match !canonical ...（仅 post_canon=0 生效）
+	matchCanonicalOnly                           // Match canonical ...（离线解析恒失败关闭并发射诊断）
+	matchCanonicalNot                            // Match !canonical ...（离线解析无规范化轮次，条件为真）
+)
+
+type includeMode uint8
+
+const (
+	includeModeStreamSkip   includeMode = iota // 纯流解析：跳过 Include 并发射 include_skipped
+	includeModeFileDisabled                    // 文件解析且 FollowIncludes=false：跳过 Include 并发射 include_not_followed
+	includeModeFileFollow                      // 文件解析且 FollowIncludes=true：安全递归展开并跨文件聚合诊断
 )
 
 type configStmt struct {
@@ -54,53 +62,79 @@ type parsedFile struct {
 }
 
 type loadState struct {
-	source    *ConfigSource
-	ancestors map[string]bool
-	fileCount int
-}
-
-func (s *ConfigSource) loadRootDocument(ctx context.Context) (*parsedFile, bool, error) {
-	st := &loadState{source: s, ancestors: make(map[string]bool)}
-	doc, exists, err := st.loadFile(ctx, s.configPath, 0)
-	return doc, exists, err
+	readFS           ports.OperatorReadFS
+	scopedFS         ports.ScopedRootFS
+	includeBaseDir   pathalg.LocalDir
+	homeDir          string
+	symlinkPolicy    pathalg.SymlinkPolicy
+	mode             includeMode
+	maxFileBytes     int64
+	maxTotalBytes    int64
+	maxIncludeDepth  int
+	maxIncludedFiles int
+	ancestors        map[string]bool
+	fileCount        int
+	totalBytes       int64
+	diagnostics      []StreamDiagnostic
 }
 
 func (st *loadState) loadFile(ctx context.Context, filePath pathalg.LocalSourcePath, depth int) (*parsedFile, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if depth > st.source.maxIncludeDepth {
-		return nil, false, i18n.EF(ErrIncludeDepthExceeded, i18n.KeyHostOpenSSHIncludeDepthAt, i18n.BoundStr("path", filePath.String()), i18n.Int("depth", depth))
+	if depth > st.maxIncludeDepth {
+		return nil, false, i18n.EF(ErrIncludeDepthExceeded, i18n.KeyHostOpenSSHIncludeDepthAt,
+			i18n.BoundStr("path", filePath.String()), i18n.Int("depth", depth))
 	}
 	canon := filePath.String()
 	if st.ancestors[canon] {
 		return nil, false, i18n.EF(ErrIncludeCycle, i18n.KeyHostOpenSSHIncludeCycleAt, i18n.BoundStr("path", canon))
 	}
 	st.fileCount++
-	if st.fileCount > st.source.maxIncludedFiles {
-		return nil, false, i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHIncludeFilesExceeded, i18n.Int("max", st.source.maxIncludedFiles))
+	if st.fileCount > st.maxIncludedFiles {
+		return nil, false, i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHIncludeFilesExceeded, i18n.Int("max", st.maxIncludedFiles))
 	}
 	raw, exists, err := st.readFileBounded(ctx, filePath)
-	if err != nil || !exists {
-		return nil, exists, err
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		if depth == 0 {
+			return nil, false, i18n.EF(ports.ErrNotFound, i18n.KeyHostPathNotFound, i18n.BoundStr("path", canon))
+		}
+		return nil, false, nil
 	}
 	st.ancestors[canon] = true
 	defer delete(st.ancestors, canon)
-	return st.parseFileBytes(ctx, canon, raw, depth)
+	doc, pErr := st.parseBytes(ctx, canon, raw, depth)
+	if pErr != nil {
+		return nil, false, pErr
+	}
+	return doc, true, nil
 }
 
 func (st *loadState) readFileBounded(ctx context.Context, filePath pathalg.LocalSourcePath) ([]byte, bool, error) {
 	var data []byte
-	err := st.source.reader.WithOperatorRead(ctx, filePath, st.source.symlinkPolicy, func(r ports.BoundedReadHandle, size int64) error {
-		if size > st.source.maxFileBytes {
-			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHFileTooLarge, i18n.BoundStr("path", filePath.String()), i18n.Int64("max", st.source.maxFileBytes))
+	remaining := st.maxTotalBytes - st.totalBytes
+	err := st.readFS.WithOperatorRead(ctx, filePath, st.symlinkPolicy, func(r ports.BoundedReadHandle, size int64) error {
+		if size > st.maxFileBytes {
+			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHFileTooLarge,
+				i18n.BoundStr("path", filePath.String()), i18n.Int64("max", st.maxFileBytes))
 		}
-		buf, rErr := io.ReadAll(io.LimitReader(r, st.source.maxFileBytes+1))
+		if size > remaining {
+			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostSizeExceedsLimit, i18n.Int64("max", st.maxTotalBytes))
+		}
+		readCap := min(st.maxFileBytes, remaining)
+		buf, rErr := io.ReadAll(io.LimitReader(r, readCap+1))
 		if rErr != nil {
 			return rErr
 		}
-		if int64(len(buf)) > st.source.maxFileBytes {
-			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHFileTooLarge, i18n.BoundStr("path", filePath.String()), i18n.Int64("max", st.source.maxFileBytes))
+		if int64(len(buf)) > st.maxFileBytes {
+			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostOpenSSHFileTooLarge,
+				i18n.BoundStr("path", filePath.String()), i18n.Int64("max", st.maxFileBytes))
+		}
+		if int64(len(buf)) > remaining {
+			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostSizeExceedsLimit, i18n.Int64("max", st.maxTotalBytes))
 		}
 		data = buf
 		return nil
@@ -111,19 +145,20 @@ func (st *loadState) readFileBounded(ctx context.Context, filePath pathalg.Local
 	if err != nil {
 		return nil, false, err
 	}
+	st.totalBytes += int64(len(data))
 	return data, true, nil
 }
 
-func (st *loadState) parseFileBytes(ctx context.Context, filePath string, raw []byte, depth int) (*parsedFile, bool, error) {
+func (st *loadState) parseBytes(ctx context.Context, filePath string, raw []byte, depth int) (*parsedFile, error) {
 	doc := &parsedFile{path: filePath}
 	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 4096), int(min(st.source.maxFileBytes+1, 1<<20)))
+	sc.Buffer(make([]byte, 0, 4096), int(min(max(int64(len(raw))+1024, 4096), 1<<20)))
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
 		stmt, ok, err := st.parseLine(ctx, filePath, lineNo, sc.Text(), depth)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if ok {
 			doc.stmts = append(doc.stmts, stmt)
@@ -133,9 +168,9 @@ func (st *loadState) parseFileBytes(ctx context.Context, filePath string, raw []
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostReadFailed, i18n.BoundStr("path", filePath))
+		return nil, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostReadFailed, i18n.BoundStr("path", filePath))
 	}
-	return doc, true, nil
+	return doc, nil
 }
 
 func (st *loadState) parseLine(ctx context.Context, filePath string, lineNo int, rawLine string, depth int) (configStmt, bool, error) {
@@ -145,24 +180,31 @@ func (st *loadState) parseLine(ctx context.Context, filePath string, lineNo int,
 	}
 	key, val, err := splitConfigKeywordValue(trimmed)
 	if err != nil {
-		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
+		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostOpenSSHLineError,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 	}
 	switch strings.ToLower(key) {
 	case "host":
 		return parseHostStmt(filePath, lineNo, key, val)
 	case "match":
-		return parseMatchStmt(filePath, lineNo, key, val)
+		stmt, ok, mErr := parseMatchStmt(filePath, lineNo, key, val)
+		if mErr != nil {
+			return configStmt{}, false, mErr
+		}
+		st.diagnostics = append(st.diagnostics, collectMatchDiagnostics(stmt)...)
+		return stmt, ok, nil
 	case "include":
 		return st.parseIncludeStmt(ctx, filePath, lineNo, key, val, depth)
 	default:
-		return parseDirectiveStmt(filePath, lineNo, key, val)
+		return st.parseDirectiveStmt(filePath, lineNo, key, val)
 	}
 }
 
 func parseHostStmt(filePath string, lineNo int, key, val string) (configStmt, bool, error) {
 	pats, pErr := splitConfigTokens(val)
 	if pErr != nil || len(pats) == 0 {
-		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Host"))
+		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Host"))
 	}
 	for i, pat := range pats {
 		pats[i] = canonicalizeHostIPv6Pattern(pat)
@@ -192,11 +234,13 @@ func canonicalizeHostIPv6Pattern(pat string) string {
 func parseMatchStmt(filePath string, lineNo int, key, val string) (configStmt, bool, error) {
 	toks, mErr := splitConfigTokens(val)
 	if mErr != nil || len(toks) == 0 {
-		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Match"))
+		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Match"))
 	}
 	isFinal, canonMode, vErr := validateMatchTokens(toks)
 	if vErr != nil {
-		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, vErr, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
+		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, vErr, i18n.KeyHostOpenSSHLineError,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 	}
 	return configStmt{
 		kind: stmtMatch, file: filePath, line: lineNo, key: key, rawVal: val,
@@ -204,22 +248,28 @@ func parseMatchStmt(filePath string, lineNo int, key, val string) (configStmt, b
 	}, true, nil
 }
 
-func parseDirectiveStmt(filePath string, lineNo int, key, val string) (configStmt, bool, error) {
+func (st *loadState) parseDirectiveStmt(filePath string, lineNo int, key, val string) (configStmt, bool, error) {
 	cleanedVal := val
 	if !isWholeLineCommandKey(key) {
 		cleanedVal = stripUnquotedInlineComment(val)
 	}
 	if cleanedVal == "" {
 		missingErr := i18n.E(i18n.KeyHostOpenSSHDirectiveMissingValue, i18n.BoundStr("key", key))
-		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, missingErr, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
+		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, missingErr, i18n.KeyHostOpenSSHLineError,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 	}
 	stmt := configStmt{kind: stmtDirective, file: filePath, line: lineNo, key: key, rawVal: cleanedVal}
-	// 与真实 ssh -G 对齐：凡已注册核心选项均在解析期立即执行语法与值域校验（即便位于未命中的 Host/Match 块内），
+	if canonDirective, isDeprecated := deprecatedCanonicalizeDirective(key); isDeprecated {
+		st.diagnostics = append(st.diagnostics, newCanonicalizeOptionDiag(filePath, lineNo, canonDirective))
+		return stmt, true, nil
+	}
+	// 凡已注册的 52 项核心选项均在解析期立即执行语法与值域校验（即便位于未命中的 Host/Match 块内），
 	// 防止非法 Port / StrictHostKeyChecking / IdentityFile 在未命中块或无具体别名流中被静默忽略。
 	if _, known := option.CanonicalOptionKey(key); known {
 		parsed, err := option.ParseOptionKV(key, cleanedVal)
 		if err != nil {
-			return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
+			return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostOpenSSHLineError,
+				i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 		}
 		stmt.parsed = parsed
 		stmt.hasParsed = true
@@ -282,13 +332,19 @@ func advanceInsideQuote(val string, i int, quote byte) (int, byte) {
 func (st *loadState) parseIncludeStmt(ctx context.Context, filePath string, lineNo int, key, val string, depth int) (configStmt, bool, error) {
 	patterns, err := splitConfigTokens(val)
 	if err != nil || len(patterns) == 0 {
-		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Include"))
+		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause,
+			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Include"))
 	}
 	stmt := configStmt{kind: stmtInclude, file: filePath, line: lineNo, key: key, rawVal: val, patterns: patterns}
+	if st.mode != includeModeFileFollow {
+		st.diagnostics = append(st.diagnostics, newIncludeSkippedDiag(st.mode, filePath, lineNo, patterns))
+		return stmt, true, nil
+	}
 	for _, pat := range patterns {
 		targets, rErr := st.resolveIncludePattern(pat)
 		if rErr != nil {
-			return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, rErr, i18n.KeyHostOpenSSHLineError, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
+			return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, rErr, i18n.KeyHostOpenSSHLineError,
+				i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 		}
 		for _, target := range targets {
 			child, exists, lErr := st.loadFile(ctx, target, depth+1)

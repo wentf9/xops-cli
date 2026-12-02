@@ -22,6 +22,9 @@ type (
 	PolicyConfigDTO    = yamlcodec.PolicyConfigDTO
 	DNSConfigDTO       = yamlcodec.DNSConfigDTO
 	DNSRouteDTO        = yamlcodec.DNSRouteDTO
+	AdHocRuleDTO       = yamlcodec.AdHocRuleDTO
+	ProfileDTO         = yamlcodec.ProfileDTO
+	SyncSourceDTO      = yamlcodec.SyncSourceDTO
 	NodeOverrideDTO    = yamlcodec.NodeOverrideDTO
 	GuardrailConfigDTO = yamlcodec.GuardrailConfigDTO
 	MCPConfigDTO       = yamlcodec.MCPConfigDTO
@@ -117,4 +120,14 @@ func DecodeDNSConfigDTO(dto *DNSConfigDTO) (domdns.Config, error) {
 // EncodeDNSConfigDTO 将不可变 core/domain/dns.Config 无损编码为 YAML DNSConfigDTO。
 func EncodeDNSConfigDTO(cfg domdns.Config) (*DNSConfigDTO, error) {
 	return yamlcodec.EncodeDNSConfigDTO(cfg)
+}
+
+// DecodeAdHocRulesDTO 将顶层 YAML adhoc_rules 列表按声明顺序解码为不可变 inventory.AdHocRuleSet。
+func DecodeAdHocRulesDTO(dtos []AdHocRuleDTO) (inventory.AdHocRuleSet, error) {
+	return yamlcodec.DecodeAdHocRulesDTO(dtos)
+}
+
+// EncodeAdHocRulesDTO 将不可变 inventory.AdHocRuleSet 无损编码为 YAML AdHocRuleDTO 列表。
+func EncodeAdHocRulesDTO(rs inventory.AdHocRuleSet) ([]AdHocRuleDTO, error) {
+	return yamlcodec.EncodeAdHocRulesDTO(rs)
 }

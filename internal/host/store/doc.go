@@ -1,5 +1,5 @@
 // Package store 实现 XOps v2 本机配置与传输 WAL 持久化适配器及统一配置导入器
-// （ports.InventoryStore、ports.JournalStore、ports.FormatImporter，ADR-006 / ADR-007）。
+// （ports.InventoryStore、ports.JournalStore、ports.FormatImporter、ports.FileFormatImporter，ADR-006 / ADR-007 / ADR-021）。
 //
 // 核心工程与安全不变量：
 //   - YAML vNext 持久化强制锁定 schema version: 2（100% 零 v1 迁移、读取或兼容垫片代码），
@@ -35,22 +35,25 @@ const (
 	// SchemaVersionV2 是 XOps v2 YAML vNext 唯一接受的配置版本号（100% 零 v1 兼容）。
 	SchemaVersionV2 = 2
 
-	defaultConfigFileName    = "config.yaml"
-	defaultJournalDirName    = "journals"
-	storeDirPerm             = fs.FileMode(0o700)
-	storeFilePerm            = fs.FileMode(0o600)
-	defaultMaxConfigBytes    = int64(8 << 20)  // 默认配置单文件读取上限 8 MiB
-	maxAllowedConfigBytes    = int64(32 << 20) // 配置读取硬上限 32 MiB
-	defaultMaxJournalBytes   = int64(16 << 20) // 默认单世代 WAL 文件读取上限 16 MiB
-	maxAllowedJournalBytes   = int64(64 << 20) // 单世代 WAL 文件硬上限 64 MiB
-	defaultMaxImportBytes    = int64(8 << 20)  // 默认导入流读取上限 8 MiB
-	maxAllowedImportBytes    = int64(32 << 20) // 导入流硬上限 32 MiB
-	defaultMaxCSVRecords     = 10000           // 单次 CSV 导入最大记录行数上限
-	walFrameVersionPrefix    = "v1:"
-	walCRC32HexLen           = 8
-	emptyRevisionTokenPrefix = "v2-0-empty"
-	maxDurabilityDetailBytes = 512
-	maxInventoryIDBytes      = 128
+	defaultConfigFileName          = "config.yaml"
+	defaultJournalDirName          = "journals"
+	storeDirPerm                   = fs.FileMode(0o700)
+	storeFilePerm                  = fs.FileMode(0o600)
+	defaultMaxConfigBytes          = int64(8 << 20)  // 默认配置单文件读取上限 8 MiB
+	maxAllowedConfigBytes          = int64(32 << 20) // 配置读取硬上限 32 MiB
+	defaultMaxJournalBytes         = int64(16 << 20) // 默认单世代 WAL 文件读取上限 16 MiB
+	maxAllowedJournalBytes         = int64(64 << 20) // 单世代 WAL 文件硬上限 64 MiB
+	defaultMaxImportBytes          = int64(8 << 20)  // 默认导入流读取上限 8 MiB
+	maxAllowedImportBytes          = int64(32 << 20) // 导入流与单文件读取硬上限 32 MiB
+	maxAllowedOpenSSHTotalBytes    = int64(64 << 20) // OpenSSH 递归 Include 累计读取硬上限 64 MiB
+	maxAllowedOpenSSHIncludeDepth  = 32              // OpenSSH 递归 Include 最大深度硬上限
+	maxAllowedOpenSSHIncludedFiles = 1024            // OpenSSH 单次展开最大文件数硬上限
+	defaultMaxCSVRecords           = 10000           // 单次 CSV 导入最大记录行数上限
+	walFrameVersionPrefix          = "v1:"
+	walCRC32HexLen                 = 8
+	emptyRevisionTokenPrefix       = "v2-0-empty"
+	maxDurabilityDetailBytes       = 512
+	maxInventoryIDBytes            = 128
 )
 
 // 本包导出的规范化哨兵错误，供调用方与诊断层以 errors.Is 精确区分配置/WAL/导入故障。
@@ -89,22 +92,42 @@ type JournalStoreSpec struct {
 	MaxFileBytes int64
 }
 
-// CSVImporterSpec 是构造 CSVImporter（ports.FormatImporter）的显式入参规格。
+// CSVImporterSpec 是构造 CSVImporter（ports.FileFormatImporter）的显式入参规格。
 type CSVImporterSpec struct {
-	// MaxImportBytes 限制单次导入流最大读取字节数（0 使用默认 8 MiB，负数或超上限失败关闭）。
+	// MaxImportBytes 限制单次导入流或本地 CSV 文件最大读取字节数（0 使用默认 8 MiB，负数或超上限失败关闭）。
 	MaxImportBytes int64
 	// DefaultPort 为 CSV 省略端口列时的默认端口（0 使用 22）。
 	DefaultPort uint16
+	// ReadFS 可选注入操作员本地只读文件端口（仅 CLI 模式注入以启用 ImportFile；未注入时 ImportFile 返回 ports.ErrUnsupported）。
+	ReadFS ports.OperatorReadFS
+	// SymlinkPolicy 控制 ImportFile 读取本地 CSV 文件时的符号链接策略（零值为最严 SymlinkReject）。
+	SymlinkPolicy pathalg.SymlinkPolicy
 }
 
-// OpenSSHImporterSpec 是构造 OpenSSHImporter（ports.FormatImporter）的显式入参规格。
+// OpenSSHImporterSpec 是构造 OpenSSHImporter（ports.FileFormatImporter）的显式入参规格（ADR-021 §5.5）。
 type OpenSSHImporterSpec struct {
-	// MaxImportBytes 限制单次导入流最大读取字节数（0 使用默认 8 MiB，负数或超上限失败关闭）。
+	// MaxImportBytes 限制流式导入及离线单文件最大读取字节数（0 分别使用流默认 8 MiB / 文件默认 4 MiB，负数或超上限失败关闭）。
 	MaxImportBytes int64
-	// LocalIdentity 可选提供本机身份信息以供 Match user / localuser 求值与缺省用户名回退。
+	// LocalIdentity 可选提供本机身份信息以供 Match user / localuser 求值、HomeDir 回退与缺省用户名回退。
 	LocalIdentity algebraic.Option[ports.LocalIdentityInfo]
 	// DefaultUser 可选提供当 OpenSSH Host 块未显式声明 User 时的回退用户名。
 	DefaultUser algebraic.Option[option.Username]
+	// ReadFS 可选注入操作员本地只读文件端口（仅 CLI 模式注入以启用 ImportFile；MCP 模式须为 nil）。
+	ReadFS ports.OperatorReadFS
+	// ScopedFS 可选注入沙箱目录端口，供 ImportFile 开启 FollowIncludes 展开通配符 Include 时安全枚举目录。
+	ScopedFS ports.ScopedRootFS
+	// HomeDir 可选覆盖展开 Include 中 ~/ 前缀的主目录路径（留空时回退至 LocalIdentity.HomeDir()）。
+	HomeDir string
+	// IncludeBaseDir 可选覆盖相对 Include 路径的解析基准目录（未提供时回退至根文件路径所在目录）。
+	IncludeBaseDir algebraic.Option[pathalg.LocalDir]
+	// SymlinkPolicy 控制 ImportFile 读取本地配置文件时的符号链接策略（零值为最严 SymlinkReject）。
+	SymlinkPolicy pathalg.SymlinkPolicy
+	// MaxTotalBytes 可选限制 ImportFile 跨根文件及全部 Include 文件累计读取总字节数（0 使用 openssh 默认值，硬上限 64 MiB）。
+	MaxTotalBytes int64
+	// MaxIncludeDepth 可选限制 ImportFile 递归 Include 最大嵌套深度（0 使用 openssh 默认值，硬上限 32）。
+	MaxIncludeDepth int
+	// MaxIncludedFiles 可选限制 ImportFile 单次展开最多加载的文件总数（0 使用 openssh 默认值，硬上限 1024）。
+	MaxIncludedFiles int
 }
 
 func zeroVal[T any]() (z T) { return z }

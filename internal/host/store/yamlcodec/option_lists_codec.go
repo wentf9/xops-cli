@@ -9,8 +9,8 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// AlgoPolicyDTO、PathListDTO、KnownHostsListDTO、CanonicalListDTO、EnvFilterDTO 与 EnvAssignmentDTO
-// 为 YAML vNext version: 2 持久化 OpenSSH 算法列表、路径列表、已知主机列表、三态规范化列表与环境变量策略的强判别式 DTO。
+// AlgoPolicyDTO、PathListDTO、KnownHostsListDTO、EnvFilterDTO 与 EnvAssignmentDTO
+// 为 YAML vNext version: 2 持久化 OpenSSH 算法列表、路径列表、已知主机列表与环境变量策略的强判别式 DTO。
 type (
 	//xops:dto
 	AlgoPolicyDTO struct {
@@ -25,11 +25,6 @@ type (
 	}
 	//xops:dto
 	KnownHostsListDTO struct {
-		State string   `yaml:"state"`
-		Items []string `yaml:"items,omitempty"`
-	}
-	//xops:dto
-	CanonicalListDTO struct {
 		State string   `yaml:"state"`
 		Items []string `yaml:"items,omitempty"`
 	}
@@ -213,72 +208,4 @@ func decodeEnvSetDTO(in []EnvAssignmentDTO) (option.EnvSet, error) {
 		items = append(items, a)
 	}
 	return option.NewEnvSet(items...)
-}
-
-func encodeCanonicalDomainsDTO(d option.CanonicalDomains) *CanonicalListDTO {
-	if d.IsUnset() {
-		return nil
-	}
-	if d.IsDisabled() {
-		return &CanonicalListDTO{State: "disabled"}
-	}
-	return &CanonicalListDTO{State: "set", Items: d.Items()}
-}
-
-// decodeCanonicalDomainsDTO 严格校验 state 判别式，无损还原 Unset / Disabled("none") / Set 三态，
-// 阻断 state=set 下走私 "none" 或首尾空白域名。
-func decodeCanonicalDomainsDTO(dto *CanonicalListDTO) (option.CanonicalDomains, error) {
-	st := strings.ToLower(strings.TrimSpace(dto.State))
-	switch {
-	case st == "unset" && len(dto.Items) == 0:
-		return option.UnsetCanonicalDomains(), nil
-	case st == "disabled" && len(dto.Items) == 0:
-		return option.DisabledCanonicalDomains(), nil
-	case st == "set" && len(dto.Items) > 0:
-		for _, raw := range dto.Items {
-			if strings.TrimSpace(raw) != raw {
-				return option.UnsetCanonicalDomains(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.canonical_domains"), i18n.BoundStr("value", raw))
-			}
-		}
-		return option.NewCanonicalDomains(dto.Items...)
-	default:
-		return option.UnsetCanonicalDomains(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.canonical_domains.state"), i18n.BoundStr("value", dto.State))
-	}
-}
-
-func encodeCanonicalizePermittedCNAMEsDTO(c option.CanonicalizePermittedCNAMEs) *CanonicalListDTO {
-	if c.IsUnset() {
-		return nil
-	}
-	if c.IsDisabled() {
-		return &CanonicalListDTO{State: "disabled"}
-	}
-	return &CanonicalListDTO{State: "set", Items: c.RawItems()}
-}
-
-// decodeCanonicalizePermittedCNAMEsDTO 严格校验 state 判别式，无损还原 Unset / Disabled("none") / Set 三态，
-// state=set 下逐项经 option.ParseCNAMEPermittedRule 校验，阻断 "none" 伪装或首尾空白规则。
-func decodeCanonicalizePermittedCNAMEsDTO(dto *CanonicalListDTO) (option.CanonicalizePermittedCNAMEs, error) {
-	st := strings.ToLower(strings.TrimSpace(dto.State))
-	switch {
-	case st == "unset" && len(dto.Items) == 0:
-		return option.UnsetCanonicalizePermittedCNAMEs(), nil
-	case st == "disabled" && len(dto.Items) == 0:
-		return option.DisabledCanonicalizePermittedCNAMEs(), nil
-	case st == "set" && len(dto.Items) > 0:
-		rules := make([]option.CNAMEPermittedRule, 0, len(dto.Items))
-		for _, raw := range dto.Items {
-			if strings.TrimSpace(raw) != raw {
-				return option.UnsetCanonicalizePermittedCNAMEs(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.canonicalize_permitted_cnames"), i18n.BoundStr("value", raw))
-			}
-			r, err := option.ParseCNAMEPermittedRule(raw)
-			if err != nil {
-				return option.UnsetCanonicalizePermittedCNAMEs(), err
-			}
-			rules = append(rules, r)
-		}
-		return option.NewCanonicalizePermittedCNAMEs(rules...)
-	default:
-		return option.UnsetCanonicalizePermittedCNAMEs(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "options.canonicalize_permitted_cnames.state"), i18n.BoundStr("value", dto.State))
-	}
 }

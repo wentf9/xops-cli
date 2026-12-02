@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -233,15 +232,10 @@ Host *
 	baseDump := runSSHGDump(t, sshBin, emptyBaseConfigPath(t, dir), "app-diff")
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "app-diff")
 
-	src := newDiffSource(t, cfgPath)
-	target := mustOrigHost(t, "app-diff")
-	layer, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(app-diff) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, "app-diff")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "app-diff"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)
@@ -253,18 +247,24 @@ Host *
 	verifyDiffControlSlots(t, layer, cfgDump)
 }
 
-func newDiffSource(t *testing.T, cfgPath string) *openssh.ConfigSource {
+func parseDiffFileRaw(t *testing.T, cfgPath string) (openssh.ParsedStreamResult, error) {
 	t.Helper()
-	src, err := openssh.NewConfigSource(openssh.SourceSpec{
-		ConfigPath:    mustSourcePath(t, cfgPath),
-		Reader:        osfs.NewOperatorReadFS(),
-		ScopedFS:      osfs.NewScopedRootFS(),
-		SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
+	return openssh.ParseConfigFile(context.Background(), openssh.FileParseSpec{
+		Path:           mustSourcePath(t, cfgPath),
+		ReadFS:         osfs.NewOperatorReadFS(),
+		ScopedFS:       osfs.NewScopedRootFS(),
+		SymlinkPolicy:  pathalg.SymlinkFollowOperatorSource,
+		FollowIncludes: true,
 	})
+}
+
+func parseDiffHostLayer(t *testing.T, cfgPath, alias string) option.OptionLayer {
+	t.Helper()
+	res, err := parseDiffFileRaw(t, cfgPath)
 	if err != nil {
-		t.Fatalf("NewConfigSource 失败: %v", err)
+		t.Fatalf("ParseConfigFile(%s) 失败: %v", cfgPath, err)
 	}
-	return src
+	return mustFindParsedHost(t, res.Hosts, alias).Layer()
 }
 
 func verifyDiffScalars(t *testing.T, eff option.EffectivePolicy, cfgDump sshGDump) {
@@ -402,15 +402,10 @@ Host *
 	baseDump := runSSHGDump(t, sshBin, emptyBaseConfigPath(t, dir), "bastion-edge")
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "bastion-edge")
 
-	src := newDiffSource(t, cfgPath)
-	target := mustOrigHost(t, "bastion-edge")
-	layer, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(bastion-edge) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, "bastion-edge")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "bastion-edge"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)
@@ -453,13 +448,18 @@ func TestSSHG_DifferentialMatchFinalCanonicalAndInlineComments(t *testing.T) {
 	dir := newPrivateSSHTestDir(t)
 	target := mustOrigHost(t, "prod-01")
 
-	// 1. 无 canonicalization 且无 final 触发二轮时，OpenSSH ssh -G 与本实现均不激活 Match canonical all。
+	// 1. 无 canonicalization 且无 final 触发二轮时，OpenSSH ssh -G 与离线解析器均不激活 Match canonical all，
+	// 且离线解析器额外发射 match_canonical_ignored 非致命诊断。
 	canonCfg := filepath.Join(dir, "ssh_canonical_config")
-	writeTestFile(t, canonCfg, "Match canonical all\n  Port 2288\n  ServerAliveInterval 99\n")
+	writeTestFile(t, canonCfg, "Match canonical all\n  Port 2288\n  ServerAliveInterval 99\nHost prod-01\n  HostName 192.0.2.1\n")
 	canonDump := runSSHGDump(t, sshBin, canonCfg, "prod-01")
-	canonLayer, err := newDiffSource(t, canonCfg).ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil || canonLayer.Port().IsSome() || canonDump.single["port"] != "22" {
-		t.Fatalf("Match canonical all 须不生效: layerPort=%v ssh-G=%q err=%v", canonLayer.Port(), canonDump.single["port"], err)
+	canonRes, err := parseDiffFileRaw(t, canonCfg)
+	if err != nil {
+		t.Fatalf("ParseConfigFile(canon) 失败: %v", err)
+	}
+	canonLayer := mustFindParsedHost(t, canonRes.Hosts, "prod-01").Layer()
+	if canonLayer.Port().IsSome() || canonDump.single["port"] != "22" || len(canonRes.Diagnostics) != 1 || canonRes.Diagnostics[0].Code != "match_canonical_ignored" {
+		t.Fatalf("Match canonical all 须不生效并发射诊断: layerPort=%v ssh-G=%q diags=%+v", canonLayer.Port(), canonDump.single["port"], canonRes.Diagnostics)
 	}
 
 	// 2. Match final all 位于 Host prod-01 之前 + 大小写不敏感 Match host/originalhost + 行内 # 注释。
@@ -481,13 +481,10 @@ Match host 198.51.100.* originalhost PROD-01
   ForwardAgent yes # inline comment
 `)
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "prod-01")
-	layer, err := newDiffSource(t, cfgPath).ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(prod-01) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, "prod-01")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, target, netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)

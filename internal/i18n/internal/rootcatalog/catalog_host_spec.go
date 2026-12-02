@@ -21,6 +21,8 @@ func lookupHost(id string) string {
 		return "{field} must not be negative"
 	case "host.common.value_must_be_non_zero":
 		return "{field} must not be zero"
+	case "host.common.path_not_found":
+		return "path {path} does not exist"
 	case "host.common.path_is_symlink":
 		return "path {path} is a symlink"
 	case "host.common.path_not_dir":
@@ -81,10 +83,14 @@ func lookupHost(id string) string {
 		return "unclosed quote"
 	case "host.openssh.diag.include_skipped":
 		return "line {line}: Include \"{patterns}\" skipped in stream-only import (local files are not expanded)"
+	case "host.openssh.diag.include_not_followed":
+		return "line {line}: Include \"{patterns}\" skipped because follow_includes is disabled"
 	case "host.openssh.diag.match_canonical_ignored":
 		return "line {line}: Match canonical block ignored (fail-closed by security policy)"
 	case "host.openssh.diag.match_exec_ignored":
 		return "line {line}: Match exec block ignored (fail-closed; external commands are never executed)"
+	case "host.openssh.diag.canonicalize_option_ignored":
+		return "line {line}: OpenSSH option {directive} ignored during import (configure top-level dns instead)"
 	case "host.store.unsupported_schema_version":
 		return "store: unsupported config schema version (only version: 2 is supported)"
 	case "host.store.plaintext_secret_forbidden":
@@ -115,6 +121,10 @@ func lookupHost(id string) string {
 		return "cert_path requires key_path to be set"
 	case "host.store.openssh_no_nodes":
 		return "no importable host nodes found in OpenSSH config stream"
+	case "host.store.openssh_file_no_nodes":
+		return "no importable host nodes found in OpenSSH config file {path}"
+	case "host.store.import_file_unsupported":
+		return "file-based import is not enabled for {format} importer (OperatorReadFS is not configured)"
 	case "host.store.revision_overflow":
 		return "config revision reached uint64 maximum"
 	case "host.store.wal_generation_corrupt":
@@ -147,8 +157,12 @@ func lookupHost(id string) string {
 		return "skipped unsupported {directive} \"{value}\" for direct import"
 	case "host.yaml.unsupported_schema_version":
 		return "yamlcodec: unsupported config schema version (only version: 2 is supported)"
+	case "host.yaml.section":
+		return "invalid YAML section {section}"
 	case "host.yaml.section_key":
 		return "invalid YAML entry {section}.{key}"
+	case "host.yaml.section_index":
+		return "invalid YAML entry {section}[{index}]"
 	case "host.yaml.empty_config":
 		return "config file is empty"
 	case "host.yaml.decode_failed":
@@ -313,6 +327,7 @@ func errorKeysHost() []string {
 		"host.common.duration_must_be_positive",
 		"host.common.value_must_be_non_negative",
 		"host.common.value_must_be_non_zero",
+		"host.common.path_not_found",
 		"host.common.path_is_symlink",
 		"host.common.path_not_dir",
 		"host.common.path_not_regular",
@@ -343,8 +358,10 @@ func errorKeysHost() []string {
 		"host.openssh.directive_missing_value",
 		"host.openssh.unclosed_quote",
 		"host.openssh.diag.include_skipped",
+		"host.openssh.diag.include_not_followed",
 		"host.openssh.diag.match_canonical_ignored",
 		"host.openssh.diag.match_exec_ignored",
+		"host.openssh.diag.canonicalize_option_ignored",
 		"host.store.unsupported_schema_version",
 		"host.store.plaintext_secret_forbidden",
 		"host.store.invalid_csv",
@@ -360,6 +377,8 @@ func errorKeysHost() []string {
 		"host.store.csv_invalid_port",
 		"host.store.csv_cert_requires_key",
 		"host.store.openssh_no_nodes",
+		"host.store.openssh_file_no_nodes",
+		"host.store.import_file_unsupported",
 		"host.store.revision_overflow",
 		"host.store.wal_generation_corrupt",
 		"host.store.wal_empty",
@@ -376,7 +395,9 @@ func errorKeysHost() []string {
 		"host.store.import_warn.cert_without_key_skipped",
 		"host.store.import_warn.unsupported_directive",
 		"host.yaml.unsupported_schema_version",
+		"host.yaml.section",
 		"host.yaml.section_key",
+		"host.yaml.section_index",
 		"host.yaml.empty_config",
 		"host.yaml.decode_failed",
 		"host.yaml.invalid_version",

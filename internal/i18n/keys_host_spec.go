@@ -7,7 +7,7 @@ import domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 // 所有常量均登记于 internal/rootcatalog（经 RootErrorKeys() 与 rootFallback 暴露），
 // 并与 locales/{en,zh}/host.yaml 保持 100% 键双射、占位符一致与规范英文兜底逐字相等。
 const (
-	// 宿主层跨包共享通用校验、路径与 I/O 错误键（14 个）。
+	// 宿主层跨包共享通用校验、路径与 I/O 错误键（15 个）。
 	KeyHostNotInitialized         domi18n.MessageID = "host.common.not_initialized"            // 宿主组件尚未初始化
 	KeyHostNilDependency          domi18n.MessageID = "host.common.nil_dependency"             // 必选依赖或流句柄为空
 	KeyHostInvalidField           domi18n.MessageID = "host.common.invalid_field"              // 指定字段或参数对象无效
@@ -17,6 +17,7 @@ const (
 	KeyHostDurationMustBePositive domi18n.MessageID = "host.common.duration_must_be_positive"  // 时长字段必须为正值
 	KeyHostValueMustBeNonNegative domi18n.MessageID = "host.common.value_must_be_non_negative" // 数值字段不能为负
 	KeyHostValueMustBeNonZero     domi18n.MessageID = "host.common.value_must_be_non_zero"     // 数值字段不能为 0
+	KeyHostPathNotFound           domi18n.MessageID = "host.common.path_not_found"             // 本地路径不存在
 	KeyHostPathIsSymlink          domi18n.MessageID = "host.common.path_is_symlink"            // 沙箱路径为符号链接
 	KeyHostPathNotDir             domi18n.MessageID = "host.common.path_not_dir"               // 沙箱路径不是目录
 	KeyHostPathNotRegular         domi18n.MessageID = "host.common.path_not_regular"           // 沙箱路径不是常规文件
@@ -31,30 +32,32 @@ const (
 	KeyHostAuditLineUnmarshalFailed domi18n.MessageID = "host.audit.line_unmarshal_failed" // 审计日志单行反序列化失败
 	KeyHostAuditAppendAbortedFailed domi18n.MessageID = "host.audit.append_aborted_failed" // 补写 AbortedByCrash 记录失败
 
-	// OpenSSH 只读配置解析器错误与流式诊断键（internal/host/openssh，21 个）。
-	KeyHostOpenSSHIncludeCycle             domi18n.MessageID = "host.openssh.include_cycle"                // Include 循环引用（哨兵）
-	KeyHostOpenSSHIncludeDepthExceeded     domi18n.MessageID = "host.openssh.include_depth_exceeded"       // Include 嵌套深度超限（哨兵）
-	KeyHostOpenSSHInvalidConfig            domi18n.MessageID = "host.openssh.invalid_config"               // OpenSSH 配置或指令非法（哨兵）
-	KeyHostOpenSSHIncludeNeedsHome         domi18n.MessageID = "host.openssh.include_needs_home"           // 展开 ~/ Include 路径需要有效 HomeDir
-	KeyHostOpenSSHIncludeGlobNeedsFS       domi18n.MessageID = "host.openssh.include_glob_needs_fs"        // 通配符 Include 需要提供 ScopedFS
-	KeyHostOpenSSHIncludeGlobDotDot        domi18n.MessageID = "host.openssh.include_glob_dotdot"          // 通配符 Include 禁止包含 '..' 段
-	KeyHostOpenSSHInvalidGlob              domi18n.MessageID = "host.openssh.invalid_glob"                 // Include 通配符模式语法非法
-	KeyHostOpenSSHMatchMissingCriteria     domi18n.MessageID = "host.openssh.match_missing_criteria"       // Match 指令缺少有效条件
-	KeyHostOpenSSHMatchModifierInvalid     domi18n.MessageID = "host.openssh.match_modifier_invalid"       // Match all/canonical/final 用法非法
-	KeyHostOpenSSHMatchCriterionMissingArg domi18n.MessageID = "host.openssh.match_criterion_missing_arg"  // Match 条件缺少参数
-	KeyHostOpenSSHIncludeDepthAt           domi18n.MessageID = "host.openssh.include_depth_at"             // 指定路径处 Include 深度超限
-	KeyHostOpenSSHIncludeCycleAt           domi18n.MessageID = "host.openssh.include_cycle_at"             // 指定路径处检测到 Include 循环
-	KeyHostOpenSSHIncludeFilesExceeded     domi18n.MessageID = "host.openssh.include_files_exceeded"       // Include 加载文件总数超限
-	KeyHostOpenSSHFileTooLarge             domi18n.MessageID = "host.openssh.file_too_large"               // 配置文件大小超过上限
-	KeyHostOpenSSHLineError                domi18n.MessageID = "host.openssh.line_error"                   // 指定文件与行号处的语法错误
-	KeyHostOpenSSHInvalidClause            domi18n.MessageID = "host.openssh.invalid_clause"               // 指定行 Host/Match/Include 指令非法
-	KeyHostOpenSSHDirectiveMissingValue    domi18n.MessageID = "host.openssh.directive_missing_value"      // 指令缺少参数值
-	KeyHostOpenSSHUnclosedQuote            domi18n.MessageID = "host.openssh.unclosed_quote"               // 存在未闭合引号
-	KeyHostOpenSSHDiagIncludeSkip          domi18n.MessageID = "host.openssh.diag.include_skipped"         // 流式解析诊断：跳过 Include 展开
-	KeyHostOpenSSHDiagMatchCanon           domi18n.MessageID = "host.openssh.diag.match_canonical_ignored" // 流式解析诊断：忽略 Match canonical 块
-	KeyHostOpenSSHDiagMatchExec            domi18n.MessageID = "host.openssh.diag.match_exec_ignored"      // 流式解析诊断：忽略 Match exec 块
+	// OpenSSH 离线只读配置解析器错误与诊断键（internal/host/openssh，23 个）。
+	KeyHostOpenSSHIncludeCycle             domi18n.MessageID = "host.openssh.include_cycle"                    // Include 循环引用（哨兵）
+	KeyHostOpenSSHIncludeDepthExceeded     domi18n.MessageID = "host.openssh.include_depth_exceeded"           // Include 嵌套深度超限（哨兵）
+	KeyHostOpenSSHInvalidConfig            domi18n.MessageID = "host.openssh.invalid_config"                   // OpenSSH 配置或指令非法（哨兵）
+	KeyHostOpenSSHIncludeNeedsHome         domi18n.MessageID = "host.openssh.include_needs_home"               // 展开 ~/ Include 路径需要有效 HomeDir
+	KeyHostOpenSSHIncludeGlobNeedsFS       domi18n.MessageID = "host.openssh.include_glob_needs_fs"            // 通配符 Include 需要提供 ScopedFS
+	KeyHostOpenSSHIncludeGlobDotDot        domi18n.MessageID = "host.openssh.include_glob_dotdot"              // 通配符 Include 禁止包含 '..' 段
+	KeyHostOpenSSHInvalidGlob              domi18n.MessageID = "host.openssh.invalid_glob"                     // Include 通配符模式语法非法
+	KeyHostOpenSSHMatchMissingCriteria     domi18n.MessageID = "host.openssh.match_missing_criteria"           // Match 指令缺少有效条件
+	KeyHostOpenSSHMatchModifierInvalid     domi18n.MessageID = "host.openssh.match_modifier_invalid"           // Match all/canonical/final 用法非法
+	KeyHostOpenSSHMatchCriterionMissingArg domi18n.MessageID = "host.openssh.match_criterion_missing_arg"      // Match 条件缺少参数
+	KeyHostOpenSSHIncludeDepthAt           domi18n.MessageID = "host.openssh.include_depth_at"                 // 指定路径处 Include 深度超限
+	KeyHostOpenSSHIncludeCycleAt           domi18n.MessageID = "host.openssh.include_cycle_at"                 // 指定路径处检测到 Include 循环
+	KeyHostOpenSSHIncludeFilesExceeded     domi18n.MessageID = "host.openssh.include_files_exceeded"           // Include 加载文件总数超限
+	KeyHostOpenSSHFileTooLarge             domi18n.MessageID = "host.openssh.file_too_large"                   // 配置文件大小超过上限
+	KeyHostOpenSSHLineError                domi18n.MessageID = "host.openssh.line_error"                       // 指定文件与行号处的语法错误
+	KeyHostOpenSSHInvalidClause            domi18n.MessageID = "host.openssh.invalid_clause"                   // 指定行 Host/Match/Include 指令非法
+	KeyHostOpenSSHDirectiveMissingValue    domi18n.MessageID = "host.openssh.directive_missing_value"          // 指令缺少参数值
+	KeyHostOpenSSHUnclosedQuote            domi18n.MessageID = "host.openssh.unclosed_quote"                   // 存在未闭合引号
+	KeyHostOpenSSHDiagIncludeSkip          domi18n.MessageID = "host.openssh.diag.include_skipped"             // 流式解析诊断：跳过 Include 展开
+	KeyHostOpenSSHDiagIncludeNotFollowed   domi18n.MessageID = "host.openssh.diag.include_not_followed"        // 离线文件解析诊断：未启用 follow_includes 时跳过 Include
+	KeyHostOpenSSHDiagMatchCanon           domi18n.MessageID = "host.openssh.diag.match_canonical_ignored"     // 离线解析诊断：忽略 Match canonical 块
+	KeyHostOpenSSHDiagMatchExec            domi18n.MessageID = "host.openssh.diag.match_exec_ignored"          // 离线解析诊断：忽略 Match exec 块
+	KeyHostOpenSSHDiagCanonOption          domi18n.MessageID = "host.openssh.diag.canonicalize_option_ignored" // 离线解析诊断：忽略已移除的 Canonicalize* 选项
 
-	// 资产持久化、WAL 日志与 CSV/OpenSSH 导入器错误及告警键（internal/host/store，29 个）。
+	// 资产持久化、WAL 日志与 CSV/OpenSSH 导入器错误及告警键（internal/host/store，32 个）。
 	KeyHostStoreUnsupportedSchema        domi18n.MessageID = "host.store.unsupported_schema_version"           // 不受支持的配置 schema 版本（哨兵）
 	KeyHostStorePlaintextSecretForbidden domi18n.MessageID = "host.store.plaintext_secret_forbidden"           // 禁止明文密码或机密列（哨兵）
 	KeyHostStoreInvalidCSV               domi18n.MessageID = "host.store.invalid_csv"                          // CSV 导入格式或字段非法（哨兵）
@@ -70,6 +73,8 @@ const (
 	KeyHostStoreCSVInvalidPort           domi18n.MessageID = "host.store.csv_invalid_port"                     // CSV 端口超出 1..65535 范围
 	KeyHostStoreCSVCertRequiresKey       domi18n.MessageID = "host.store.csv_cert_requires_key"                // CSV 配置 cert_path 时缺少 key_path
 	KeyHostStoreOpenSSHNoNodes           domi18n.MessageID = "host.store.openssh_no_nodes"                     // OpenSSH 流未解析出可导入节点
+	KeyHostStoreOpenSSHFileNoNodes       domi18n.MessageID = "host.store.openssh_file_no_nodes"                // OpenSSH 离线配置文件未解析出可导入节点
+	KeyHostStoreImportFileUnsupported    domi18n.MessageID = "host.store.import_file_unsupported"              // 导入器未启用本地文件导入（未配置 OperatorReadFS）
 	KeyHostStoreRevisionOverflow         domi18n.MessageID = "host.store.revision_overflow"                    // 配置修订号达到 uint64 上限
 	KeyHostStoreWALGenerationCorrupt     domi18n.MessageID = "host.store.wal_generation_corrupt"               // 指定世代 WAL 已损坏
 	KeyHostStoreWALEmpty                 domi18n.MessageID = "host.store.wal_empty"                            // 指定世代 WAL 文件为空
@@ -86,9 +91,11 @@ const (
 	KeyHostStoreImportWarnCertNoKey      domi18n.MessageID = "host.store.import_warn.cert_without_key_skipped" // OpenSSH 导入告警：无可用私钥已跳过证书
 	KeyHostStoreImportWarnDirective      domi18n.MessageID = "host.store.import_warn.unsupported_directive"    // OpenSSH 导入告警：直接导入已跳过不受支持指令
 
-	// YAML vNext 编解码器错误键（internal/host/store/yamlcodec，20 个）。
+	// YAML vNext 编解码器错误键（internal/host/store/yamlcodec，22 个）。
 	KeyHostYAMLUnsupportedSchema        domi18n.MessageID = "host.yaml.unsupported_schema_version"  // yamlcodec 不受支持 schema 版本（哨兵）
+	KeyHostYAMLSection                  domi18n.MessageID = "host.yaml.section"                     // 无键 YAML 配置节错误前缀
 	KeyHostYAMLSectionKey               domi18n.MessageID = "host.yaml.section_key"                 // 配置节与键路径前缀
+	KeyHostYAMLSectionIndex             domi18n.MessageID = "host.yaml.section_index"               // 列表配置节与下标路径前缀
 	KeyHostYAMLEmptyConfig              domi18n.MessageID = "host.yaml.empty_config"                // YAML 配置文件为空
 	KeyHostYAMLDecodeFailed             domi18n.MessageID = "host.yaml.decode_failed"               // YAML vNext 解码失败
 	KeyHostYAMLInvalidVersion           domi18n.MessageID = "host.yaml.invalid_version"             // schema 版本非 version: 2

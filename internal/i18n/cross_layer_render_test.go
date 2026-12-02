@@ -38,6 +38,19 @@ func assertDomainLayerBilingualErrors(t *testing.T, enLoc, zhLoc *Localizer) {
 		Method:         inventory.PrivilegePolicyNone,
 		NonInteractive: true,
 	})
+	profID, err := inventory.ParseProfileID("prod-base")
+	if err != nil {
+		t.Fatalf("ParseProfileID 失败: %v", err)
+	}
+	privRef, err := secret.NewRef("offline", "sudo-pw")
+	if err != nil {
+		t.Fatalf("secret.NewRef 失败: %v", err)
+	}
+	_, profilePrivErr := inventory.NewProfile(inventory.ProfileSpec{
+		ID:                   profID,
+		PrivilegePasswordRef: algebraic.Some(privRef),
+	})
+	_, prefixErr := netaddr.ParseIPPrefix("not-a-cidr")
 	_, hostPortErr := netaddr.ParseHostPort("missing-port-host")
 	_, originErr := option.ParseOriginKind("bogus-origin")
 	_, remotePathErr := pathalg.ParseRemotePath("rel/bad\x00path")
@@ -52,6 +65,12 @@ func assertDomainLayerBilingualErrors(t *testing.T, enLoc, zhLoc *Localizer) {
 		{name: "domain/fsm", err: fsmErr, wantZh: []string{"无效", "bogus-phase"}, forbidZh: []string{"fsm:", "invalid approval_phase"}},
 		{name: "domain/inventory", err: hostIDErr, wantZh: []string{"无效", "bad/host"}, forbidZh: []string{"inventory:", "invalid host_id"}},
 		{name: "domain/inventory/privilege", err: privPolicyErr, wantZh: []string{"互斥", "privilege.none", "non_interactive"}, forbidZh: []string{"inventory:", "mutually exclusive"}},
+		{name: "domain/inventory/profile_priv_ref", err: profilePrivErr, wantZh: []string{"模板设置 privilege_password_ref", "显式声明提权策略"}, forbidZh: []string{"inventory:", "requires an explicit privilege policy"}},
+		{name: "domain/inventory/invalid_profile", err: inventory.ErrInvalidProfile, wantZh: []string{"复用模板实体"}, forbidZh: []string{"inventory:", "invalid Profile"}},
+		{name: "domain/inventory/invalid_sync_source", err: inventory.ErrInvalidSyncSource, wantZh: []string{"同步来源元数据"}, forbidZh: []string{"inventory:", "invalid SyncSource"}},
+		{name: "domain/inventory/invalid_adhoc_rule", err: inventory.ErrInvalidAdHocRule, wantZh: []string{"临时主机匹配规则"}, forbidZh: []string{"inventory:", "invalid AdHocRule"}},
+		{name: "domain/netaddr/prefix", err: prefixErr, wantZh: []string{"无效", "not-a-cidr"}, forbidZh: []string{"netaddr:", "invalid prefix"}},
+		{name: "domain/netaddr/invalid_prefix", err: netaddr.ErrInvalidPrefix, wantZh: []string{"IP CIDR 前缀"}, forbidZh: []string{"netaddr:", "invalid IP CIDR"}},
 		{name: "domain/netaddr", err: hostPortErr, wantZh: []string{"地址 missing-port-host 必须符合"}, forbidZh: []string{"netaddr:", "must be in"}},
 		{name: "domain/option", err: originErr, wantZh: []string{"未知的 origin", "bogus-origin"}, forbidZh: []string{"option:", "unknown origin"}},
 		{name: "domain/pathalg", err: remotePathErr, wantZh: []string{"控制字符"}, forbidZh: []string{"pathalg:", "control characters"}},
@@ -104,6 +123,17 @@ func assertGateCustomNodeBilingualTemplates(t *testing.T, enLoc, zhLoc *Localize
 	invalidPanicNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyGateOperationPanicked)}
 	blockedCmdNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyGateReasonBlockedCommand)}
 	legacyConfigNode := &customLocalizableError{msg: domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected)}
+	adhocMissingProfNode := &customLocalizableError{msg: domi18n.NewMessage(
+		domi18n.KeyUCInvAdHocProfileMissing,
+		domi18n.BoundStr("rule", "corp-net"),
+		domi18n.BoundStr("host", "10.20.1.5"),
+		domi18n.BoundStr("profile", "prod-bastion"),
+	)}
+	doctorAdHocMissingNode := &customLocalizableError{msg: domi18n.NewMessage(
+		domi18n.KeyUCDoctorAdHocRuleMissingProfile,
+		domi18n.BoundStr("rule", "corp-net"),
+		domi18n.BoundStr("profile", "prod-bastion"),
+	)}
 
 	cases := []crossLayerCase{
 		{
@@ -147,6 +177,18 @@ func assertGateCustomNodeBilingualTemplates(t *testing.T, enLoc, zhLoc *Localize
 			err:      legacyConfigNode,
 			wantZh:   []string{"旧版配置文件", "xops-migrate"},
 			forbidZh: []string{"legacy configuration file detected"},
+		},
+		{
+			name:     "inventory/adhoc-profile-missing",
+			err:      adhocMissingProfNode,
+			wantZh:   []string{"临时主机规则", "corp-net", "10.20.1.5", "prod-bastion"},
+			forbidZh: []string{"matched host", "does not exist"},
+		},
+		{
+			name:     "doctor/adhoc-rule-missing-profile",
+			err:      doctorAdHocMissingNode,
+			wantZh:   []string{"临时主机规则", "corp-net", "prod-bastion"},
+			forbidZh: []string{"references missing profile"},
 		},
 	}
 	for _, tc := range cases {

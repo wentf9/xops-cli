@@ -19,11 +19,12 @@ import (
 type (
 	//xops:dto
 	HostDTO struct {
-		Address     string   `yaml:"address"`
-		Port        *uint16  `yaml:"port,omitempty"`
-		Aliases     []string `yaml:"aliases,omitempty"`
-		Description string   `yaml:"description,omitempty"`
-		Tags        []string `yaml:"tags,omitempty"`
+		Address     string         `yaml:"address"`
+		Port        *uint16        `yaml:"port,omitempty"`
+		Aliases     []string       `yaml:"aliases,omitempty"`
+		Description string         `yaml:"description,omitempty"`
+		Tags        []string       `yaml:"tags,omitempty"`
+		SyncSource  *SyncSourceDTO `yaml:"sync_source,omitempty"`
 	}
 	//xops:dto
 	LaunchProfileDTO struct {
@@ -38,17 +39,16 @@ type (
 		PromptPattern  string `yaml:"prompt_pattern,omitempty"`
 	}
 	//xops:dto
+	// NodeOriginDTO 收敛为 ADR-021 二态来源（managed / ad_hoc），彻底剔除 OpenSSH 废弃变体与字段。
 	NodeOriginDTO struct {
-		Kind        string `yaml:"kind"`
-		HostPattern string `yaml:"host_pattern,omitempty"`
-		BaseAlias   string `yaml:"base_alias,omitempty"`
-		SourceFile  string `yaml:"source_file,omitempty"`
-		ParentNode  string `yaml:"parent_node,omitempty"`
+		Kind       string `yaml:"kind"`
+		ParentNode string `yaml:"parent_node,omitempty"`
 	}
 	//xops:dto
 	NodeDTO struct {
 		Host                 string              `yaml:"host"`
-		Identity             string              `yaml:"identity"`
+		Identity             string              `yaml:"identity,omitempty"`
+		Profiles             []string            `yaml:"profiles,omitempty"`
 		Aliases              []string            `yaml:"aliases,omitempty"`
 		Tags                 []string            `yaml:"tags,omitempty"`
 		Proxy                *ProxyRouteDTO      `yaml:"proxy,omitempty"`
@@ -57,11 +57,20 @@ type (
 		Privilege            *PrivilegePolicyDTO `yaml:"privilege,omitempty"`
 		PrivilegePasswordRef *SecretRefDTO       `yaml:"privilege_password_ref,omitempty"`
 		Origin               *NodeOriginDTO      `yaml:"origin,omitempty"`
+		SyncSource           *SyncSourceDTO      `yaml:"sync_source,omitempty"`
 		Description          string              `yaml:"description,omitempty"`
 	}
 )
 
 func decodeInventoryGraph(dto InventoryConfigDTO, vault *VaultConfigDTO) (z inventory.Graph, err error) {
+	defaultIdent, err := ymlval.ParseOptional(dto.DefaultIdentity, inventory.ParseIdentityID)
+	if err != nil {
+		return z, ymlval.WrapSectionError("inventory.default_identity", err)
+	}
+	profiles, err := ymlval.DecodeSortedMap("profiles", dto.Profiles, decodeProfileDTO)
+	if err != nil {
+		return z, err
+	}
 	hosts, err := ymlval.DecodeSortedMap("hosts", dto.Hosts, decodeHostDTO)
 	if err != nil {
 		return z, err
@@ -75,7 +84,14 @@ func decodeInventoryGraph(dto InventoryConfigDTO, vault *VaultConfigDTO) (z inve
 		return z, err
 	}
 	knownStores := mergeKnownStores(dto.KnownStores, vault)
-	return inventory.NewGraph(inventory.GraphSpec{Hosts: hosts, Identities: idents, Nodes: nodes, KnownStores: knownStores})
+	return inventory.NewGraph(inventory.GraphSpec{
+		Hosts:           hosts,
+		Identities:      idents,
+		Profiles:        profiles,
+		DefaultIdentity: defaultIdent,
+		Nodes:           nodes,
+		KnownStores:     knownStores,
+	})
 }
 
 // mergeKnownStores 将 inventory.known_stores 与 vault.stores 键取去重有序并集，
@@ -96,8 +112,12 @@ func mergeKnownStores(declared []string, vault *VaultConfigDTO) []string {
 func encodeHostDTO(h inventory.Host) HostDTO {
 	ep := h.Endpoint()
 	return HostDTO{
-		Address: ep.Host().String(), Port: ymlval.PtrOf(ep.Port()),
-		Aliases: ymlval.ToStrings(h.Aliases()), Description: h.Description(), Tags: ymlval.ToStrings(h.Tags()),
+		Address:     ep.Host().String(),
+		Port:        ymlval.PtrOf(ep.Port()),
+		Aliases:     ymlval.ToStrings(h.Aliases()),
+		Description: h.Description(),
+		Tags:        ymlval.ToStrings(h.Tags()),
+		SyncSource:  encodeOptionalSyncSourceDTO(h.SyncSource()),
 	}
 }
 
@@ -129,7 +149,18 @@ func decodeHostDTO(rawID string, dto HostDTO) (z inventory.Host, err error) {
 	if err != nil {
 		return z, err
 	}
-	return inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep, Aliases: aliases, Description: dto.Description, Tags: tags})
+	syncSrc, err := decodeOptionalSyncSourceDTO(dto.SyncSource)
+	if err != nil {
+		return z, err
+	}
+	return inventory.NewHost(inventory.HostSpec{
+		ID:          hid,
+		Endpoint:    ep,
+		Aliases:     aliases,
+		Description: dto.Description,
+		Tags:        tags,
+		SyncSource:  syncSrc,
+	})
 }
 
 func encodeNodeDTO(n inventory.Node) (NodeDTO, error) {
@@ -146,11 +177,18 @@ func encodeNodeDTO(n inventory.Node) (NodeDTO, error) {
 		return NodeDTO{}, err
 	}
 	dto := NodeDTO{
-		Host: n.HostRef().String(), Identity: n.IdentityRef().String(),
-		Aliases: ymlval.ToStrings(n.Aliases()), Tags: ymlval.ToStrings(n.Tags()),
-		Proxy: proxyDTO, Execution: EncodeLaunchProfileDTO(n.Execution()),
-		Options: optDTO, Privilege: EncodePrivilegePolicyDTO(n.Privilege()),
-		Origin: originDTO, Description: n.Description(),
+		Host:        n.HostRef().String(),
+		Identity:    ymlval.OptStr(n.IdentityRef()),
+		Profiles:    ymlval.ToStrings(n.Profiles()),
+		Aliases:     ymlval.ToStrings(n.Aliases()),
+		Tags:        ymlval.ToStrings(n.Tags()),
+		Proxy:       proxyDTO,
+		Execution:   EncodeLaunchProfileDTO(n.Execution()),
+		Options:     optDTO,
+		Privilege:   EncodePrivilegePolicyDTO(n.Privilege()),
+		Origin:      originDTO,
+		SyncSource:  encodeOptionalSyncSourceDTO(n.SyncSource()),
+		Description: n.Description(),
 	}
 	if ref, ok := n.PrivilegePasswordRef().Get(); ok {
 		dto.PrivilegePasswordRef = encodeSecretRefDTO(ref)
@@ -167,7 +205,11 @@ func decodeNodeDTO(rawID string, dto NodeDTO) (z inventory.Node, err error) {
 	if err != nil {
 		return z, err
 	}
-	iid, err := inventory.ParseIdentityID(dto.Identity)
+	iidOpt, err := ymlval.ParseOptional(dto.Identity, inventory.ParseIdentityID)
+	if err != nil {
+		return z, err
+	}
+	profiles, err := ymlval.MapSliceErr(dto.Profiles, inventory.ParseProfileID)
 	if err != nil {
 		return z, err
 	}
@@ -179,10 +221,18 @@ func decodeNodeDTO(rawID string, dto NodeDTO) (z inventory.Node, err error) {
 	if err != nil {
 		return z, err
 	}
-	return buildDecodedNode(nid, hid, iid, aliases, tags, dto)
+	return buildDecodedNode(nid, hid, iidOpt, profiles, aliases, tags, dto)
 }
 
-func buildDecodedNode(nid inventory.NodeID, hid inventory.HostID, iid inventory.IdentityID, aliases []inventory.Alias, tags []inventory.Tag, dto NodeDTO) (z inventory.Node, err error) {
+func buildDecodedNode(
+	nid inventory.NodeID,
+	hid inventory.HostID,
+	iidOpt algebraic.Option[inventory.IdentityID],
+	profiles []inventory.ProfileID,
+	aliases []inventory.Alias,
+	tags []inventory.Tag,
+	dto NodeDTO,
+) (z inventory.Node, err error) {
 	proxy, err := decodeProxyRouteDTO(dto.Proxy)
 	if err != nil {
 		return z, err
@@ -207,10 +257,14 @@ func buildDecodedNode(nid inventory.NodeID, hid inventory.HostID, iid inventory.
 	if err != nil {
 		return z, err
 	}
+	syncSrc, err := decodeOptionalSyncSourceDTO(dto.SyncSource)
+	if err != nil {
+		return z, err
+	}
 	return inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: aliases, Tags: tags,
+		ID: nid, HostRef: hid, IdentityRef: iidOpt, Profiles: profiles, Aliases: aliases, Tags: tags,
 		Proxy: proxy, Execution: execOpt, Options: opts, Privilege: privPolOpt, PrivilegePasswordRef: privOpt,
-		Origin: origin, Description: dto.Description,
+		Origin: origin, SyncSource: syncSrc, Description: dto.Description,
 	})
 }
 
@@ -296,10 +350,6 @@ func encodeNodeOriginDTO(origin inventory.NodeOrigin) (*NodeOriginDTO, error) {
 	switch v := origin.(type) {
 	case *inventory.OriginManaged:
 		return nil, nil
-	case *inventory.OriginOpenSSHVirtual:
-		return &NodeOriginDTO{Kind: v.Kind().String(), HostPattern: v.HostPattern(), SourceFile: v.SourceFile()}, nil
-	case *inventory.OriginOpenSSHDerived:
-		return &NodeOriginDTO{Kind: v.Kind().String(), BaseAlias: v.BaseAlias(), SourceFile: v.SourceFile()}, nil
 	case *inventory.OriginAdHoc:
 		dto := &NodeOriginDTO{Kind: v.Kind().String()}
 		if pid, ok := v.ParentNode().Get(); ok {
@@ -319,33 +369,19 @@ func decodeNodeOriginDTO(dto *NodeOriginDTO) (inventory.NodeOrigin, error) {
 	if err != nil {
 		return nil, domi18n.WrapSentinel(inventory.ErrInvalidNodeOrigin, err)
 	}
-	mask := ymlval.FieldMask(dto.HostPattern != "", dto.BaseAlias != "", dto.SourceFile != "", dto.ParentNode != "")
 	switch kind {
 	case option.OriginManaged:
-		if mask == 0 {
-			return inventory.NewOriginManaged(), nil
+		if dto.ParentNode != "" {
+			return nil, i18n.EF(inventory.ErrInvalidNodeOrigin, i18n.KeyHostYAMLInvalidFieldCombo, i18n.BoundStr("kind", dto.Kind))
 		}
-	case option.OriginOpenSSHVirtual:
-		if mask&^5 == 0 {
-			return inventory.NewOriginOpenSSHVirtual(dto.HostPattern, dto.SourceFile)
-		}
-	case option.OriginOpenSSHDerived:
-		if mask&^6 == 0 {
-			return inventory.NewOriginOpenSSHDerived(dto.BaseAlias, dto.SourceFile)
-		}
+		return inventory.NewOriginManaged(), nil
 	case option.OriginAdHoc:
-		return decodeAdHocOriginDTO(dto.ParentNode, mask)
+		parentOpt, pErr := ymlval.ParseOptional(dto.ParentNode, inventory.ParseNodeID)
+		if pErr != nil {
+			return nil, pErr
+		}
+		return inventory.NewOriginAdHoc(parentOpt)
+	default:
+		return nil, i18n.EF(inventory.ErrInvalidNodeOrigin, i18n.KeyHostYAMLInvalidFieldCombo, i18n.BoundStr("kind", dto.Kind))
 	}
-	return nil, i18n.EF(inventory.ErrInvalidNodeOrigin, i18n.KeyHostYAMLInvalidFieldCombo, i18n.BoundStr("kind", dto.Kind))
-}
-
-func decodeAdHocOriginDTO(parentRaw string, mask uint8) (inventory.NodeOrigin, error) {
-	if mask&^8 != 0 {
-		return nil, i18n.EF(inventory.ErrInvalidNodeOrigin, i18n.KeyHostYAMLInvalidFieldCombo, i18n.Str("kind", "ad_hoc"))
-	}
-	parentOpt, err := ymlval.ParseOptional(parentRaw, inventory.ParseNodeID)
-	if err != nil {
-		return nil, err
-	}
-	return inventory.NewOriginAdHoc(parentOpt)
 }

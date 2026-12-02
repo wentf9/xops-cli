@@ -96,7 +96,7 @@ func (s *YAMLInventoryStore) StatConfig(ctx context.Context) (bool, error) {
 	return exists, nil
 }
 
-// LoadDocument 在旁路共享锁 <config>.lock 保护下加载完整 YAML vNext ConfigDocument（含 Vault/Policy/Options/Execution/MCP）
+// LoadDocument 在旁路共享锁 <config>.lock 保护下加载完整 YAML vNext ConfigDocument（含 Vault/Policy/DNS/AdHocRules/Options/Execution/MCP）
 // 及对应 ports.InventorySnapshot；若根目录或配置文件尚未创建，返回默认空 ConfigDocument{Version: SchemaVersionV2} 与空快照（零副作用）。
 func (s *YAMLInventoryStore) LoadDocument(ctx context.Context) (ConfigDocument, ports.InventorySnapshot, error) {
 	if err := checkCtxReady(ctx, s != nil && s.valid, "YAMLInventoryStore"); err != nil {
@@ -116,7 +116,7 @@ func (s *YAMLInventoryStore) LoadDocument(ctx context.Context) (ConfigDocument, 
 	return doc, snap, err
 }
 
-// CommitCAS 在旁路独占锁 <config>.lock 下比对期望 Revision，完整保留现有文档的 vault/policy/options/execution/mcp 顶层段，
+// CommitCAS 在旁路独占锁 <config>.lock 下比对期望 Revision，完整保留现有文档的 vault/policy/dns/adhoc_rules/options/execution/mcp 顶层段，
 // 递增修订号并以原子临时文件替换落盘；若落盘出现异常则精确返回 INV-F3 DurabilityOutcome。
 func (s *YAMLInventoryStore) CommitCAS(ctx context.Context, expected ports.Revision, next inventory.Graph) (ports.DurabilityOutcome, error) {
 	if err := checkCtxReady(ctx, s != nil && s.valid, "YAMLInventoryStore"); err != nil {
@@ -205,15 +205,16 @@ func (s *YAMLInventoryStore) commitLocked(root ports.RootHandle, expected ports.
 		return zeroVal[ports.DurabilityOutcome](), err
 	}
 	nextDoc := ConfigDocument{
-		Version:   SchemaVersionV2,
-		Revision:  st.doc.Revision + 1,
-		Vault:     st.doc.Vault,
-		Policy:    st.doc.Policy,
-		DNS:       st.doc.DNS,
-		Options:   st.doc.Options,
-		Execution: st.doc.Execution,
-		MCP:       st.doc.MCP,
-		Inventory: nextInvDTO,
+		Version:    SchemaVersionV2,
+		Revision:   st.doc.Revision + 1,
+		Vault:      st.doc.Vault,
+		Policy:     st.doc.Policy,
+		DNS:        st.doc.DNS,
+		AdHocRules: st.doc.AdHocRules,
+		Options:    st.doc.Options,
+		Execution:  st.doc.Execution,
+		MCP:        st.doc.MCP,
+		Inventory:  nextInvDTO,
 	}
 	encoded, err := EncodeConfigDocumentYAML(nextDoc)
 	if err != nil {

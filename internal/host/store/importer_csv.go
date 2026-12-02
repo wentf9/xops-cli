@@ -15,55 +15,91 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 const csvFormatName = "csv"
 
-// CSVImporter 实现 ports.FormatImporter，将规范 CSV 清单流解析为格式无关 inventory.ImportBundle（ADR-006）：
+// CSVImporter 实现 ports.FileFormatImporter（Import + ImportFile），将规范 CSV 清单流或本地文件解析为格式无关 inventory.ImportBundle（ADR-006 / ADR-021）：
 //   - 同时支持带规范表头的 CSV（alias/name, address/host, port, user, key_path, cert_path, proxy_jump, aliases, tags, description）
 //     与无表头 4 列紧凑格式（alias,address,port,user）；
 //   - 严格拒绝任何明文密码/机密列（password/passwd/passphrase/secret/token/private_key/totp_secret）；
-//   - 100% 零 v1 代码、零磁盘访问、零 nolint 抑制指令。
+//   - 流式 Import 按 sourceName 推导可选 SyncSource（空串保持 None），离线文件 ImportFile 仅在注入 ReadFS 时启用；
+//   - 100% 零 v1 代码、零裸 os.*、零 nolint 抑制指令。
 //
 //xops:opaque
 //xops:failclosed
 type CSVImporter struct {
 	maxImportBytes int64
 	defaultPort    uint16
+	readFS         ports.OperatorReadFS
+	symlinkPolicy  pathalg.SymlinkPolicy
 	valid          bool
 }
 
-// NewCSVImporter 校验读取字节上限与默认端口后构造 CSVImporter。
+// NewCSVImporter 校验读取字节上限、默认端口与软链策略后构造 CSVImporter。
 func NewCSVImporter(spec CSVImporterSpec) (*CSVImporter, error) {
 	maxBytes, err := normalizeBoundedLimit(spec.MaxImportBytes, defaultMaxImportBytes, maxAllowedImportBytes, "MaxImportBytes")
 	if err != nil {
 		return nil, err
 	}
+	if !spec.SymlinkPolicy.IsValid() {
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "SymlinkPolicy"))
+	}
 	defPort := spec.DefaultPort
 	if defPort == 0 {
 		defPort = netaddr.DefaultSSHPort
 	}
-	return &CSVImporter{maxImportBytes: maxBytes, defaultPort: defPort, valid: true}, nil
+	return &CSVImporter{
+		maxImportBytes: maxBytes,
+		defaultPort:    defPort,
+		readFS:         spec.ReadFS,
+		symlinkPolicy:  spec.SymlinkPolicy,
+		valid:          true,
+	}, nil
 }
 
 // Format 返回规范小写格式标识 "csv"。
 func (i *CSVImporter) Format() string { return csvFormatName }
 
-// Import 从有界只读流解析 CSV 资产清单并产出经全量唯一性校验的不可变 inventory.ImportBundle。
-func (i *CSVImporter) Import(ctx context.Context, _ string, r io.Reader) (inventory.ImportBundle, error) {
+// Import 从有界只读流解析 CSV 资产清单并产出经全量唯一性校验的不可变 inventory.ImportBundle；
+// sourceName 非空时附带 SyncSource{Format: "csv", SourceKey: sourceName, ExternalID, OriginFile: sourceName}，空串保持 None。
+func (i *CSVImporter) Import(ctx context.Context, sourceName string, r io.Reader) (inventory.ImportBundle, error) {
 	if err := checkCtxReady(ctx, i != nil && i.valid, "CSVImporter"); err != nil {
 		return zeroVal[inventory.ImportBundle](), err
 	}
 	if r == nil {
 		return zeroVal[inventory.ImportBundle](), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostNilDependency, i18n.Str("field", "r"))
 	}
+	syncKey, err := resolveStreamSyncSourceKey(csvFormatName, sourceName)
+	if err != nil {
+		return zeroVal[inventory.ImportBundle](), err
+	}
 	raw, err := readBoundedStream(r, i.maxImportBytes)
 	if err != nil {
 		return zeroVal[inventory.ImportBundle](), err
 	}
-	return i.parseCSVBytes(ctx, raw)
+	return i.parseCSVBytes(ctx, raw, syncKey, syncKey)
+}
+
+// ImportFile 通过注入的 OperatorReadFS 有界读取本地 CSV 文件并附带规范根 SyncSource；
+// 未注入 ReadFS 时严格失败关闭返回包装 ports.ErrUnsupported 的错误。
+func (i *CSVImporter) ImportFile(
+	ctx context.Context,
+	path pathalg.LocalSourcePath,
+	opts ports.FileImportOptions,
+) (inventory.ImportBundle, error) {
+	if err := validateImportFileArgs(ctx, i != nil && i.valid, "CSVImporter", csvFormatName, i.readFS, path, opts); err != nil {
+		return zeroVal[inventory.ImportBundle](), err
+	}
+	raw, err := readBoundedOperatorFile(ctx, i.readFS, path, i.symlinkPolicy, i.maxImportBytes)
+	if err != nil {
+		return zeroVal[inventory.ImportBundle](), err
+	}
+	syncKey := resolveFileSyncSourceKey(path, opts)
+	return i.parseCSVBytes(ctx, raw, syncKey, path.String())
 }
 
 type csvColumnMap struct {
@@ -88,7 +124,7 @@ func defaultHeaderlessCSVColumns() csvColumnMap {
 	}
 }
 
-func (i *CSVImporter) parseCSVBytes(ctx context.Context, raw []byte) (inventory.ImportBundle, error) {
+func (i *CSVImporter) parseCSVBytes(ctx context.Context, raw []byte, syncKey, originFile string) (inventory.ImportBundle, error) {
 	cleaned := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	cr := csv.NewReader(bytes.NewReader(cleaned))
 	cr.Comment = '#'
@@ -109,7 +145,7 @@ func (i *CSVImporter) parseCSVBytes(ctx context.Context, raw []byte) (inventory.
 	if len(dataRows) == 0 {
 		return zeroVal[inventory.ImportBundle](), domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVEmpty))
 	}
-	return i.buildBundleFromCSVRows(cols, dataRows)
+	return i.buildBundleFromCSVRows(cols, dataRows, syncKey, originFile)
 }
 
 func readNonBlankCSVRows(ctx context.Context, cr *csv.Reader) ([][]string, error) {
@@ -284,7 +320,7 @@ func isForbiddenSecretCSVColumn(col string) bool {
 	}, col)
 }
 
-func (i *CSVImporter) buildBundleFromCSVRows(cols csvColumnMap, rows [][]string) (inventory.ImportBundle, error) {
+func (i *CSVImporter) buildBundleFromCSVRows(cols csvColumnMap, rows [][]string, syncKey, originFile string) (inventory.ImportBundle, error) {
 	spec := inventory.ImportBundleSpec{
 		SourceFormat: csvFormatName,
 		Hosts:        make([]inventory.Host, 0, len(rows)),
@@ -298,7 +334,7 @@ func (i *CSVImporter) buildBundleFromCSVRows(cols csvColumnMap, rows [][]string)
 		if !cols.hasHeader && len(rec) != 4 {
 			return zeroVal[inventory.ImportBundle](), domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVColumnCountMismatch, i18n.Int("row", rowIdx+1), i18n.Int("got", len(rec)), i18n.Int("want", 4)))
 		}
-		h, id, n, err := i.decodeCSVRow(cols, rec, rowIdx+1)
+		h, id, n, err := i.decodeCSVRow(cols, rec, rowIdx+1, syncKey, originFile)
 		if err != nil {
 			return zeroVal[inventory.ImportBundle](), err
 		}
@@ -309,7 +345,7 @@ func (i *CSVImporter) buildBundleFromCSVRows(cols csvColumnMap, rows [][]string)
 	return inventory.NewImportBundle(spec)
 }
 
-func (i *CSVImporter) decodeCSVRow(cols csvColumnMap, rec []string, rowNo int) (h inventory.Host, id inventory.Identity, n inventory.Node, err error) {
+func (i *CSVImporter) decodeCSVRow(cols csvColumnMap, rec []string, rowNo int, syncKey, originFile string) (h inventory.Host, id inventory.Identity, n inventory.Node, err error) {
 	nid, err := inventory.ParseNodeID(csvCell(rec, cols.alias))
 	if err != nil {
 		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "alias"))
@@ -326,14 +362,18 @@ func (i *CSVImporter) decodeCSVRow(cols csvColumnMap, rec []string, rowNo int) (
 	if err != nil {
 		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "auth"))
 	}
-	return buildCSVEntities(nid, ep, user, auth, cols, rec, rowNo)
+	return buildCSVEntities(nid, ep, user, auth, cols, rec, rowNo, syncKey, originFile)
 }
 
 func buildCSVEntities(
 	nid inventory.NodeID, ep netaddr.Endpoint, user option.Username, auth inventory.AuthMethod,
-	cols csvColumnMap, rec []string, rowNo int,
+	cols csvColumnMap, rec []string, rowNo int, syncKey, originFile string,
 ) (h inventory.Host, id inventory.Identity, n inventory.Node, err error) {
-	h, id, err = buildImportedHostIdentity(nid, ep, user, auth)
+	syncSrc, err := buildOptionalSyncSource(csvFormatName, syncKey, nid.String(), originFile)
+	if err != nil {
+		return h, id, n, err
+	}
+	h, id, err = buildImportedHostIdentity(nid, ep, user, auth, syncSrc)
 	if err != nil {
 		return h, id, n, err
 	}
@@ -350,26 +390,11 @@ func buildCSVEntities(
 		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "tags"))
 	}
 	n, err = inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: h.ID(), IdentityRef: id.ID(), Aliases: aliases, Tags: tags,
-		Proxy: proxy, Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(), Description: csvCell(rec, cols.description),
+		ID: nid, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Aliases: aliases, Tags: tags,
+		Proxy: proxy, Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+		SyncSource: syncSrc, Description: csvCell(rec, cols.description),
 	})
 	return h, id, n, err
-}
-
-func buildImportedHostIdentity(nid inventory.NodeID, ep netaddr.Endpoint, user option.Username, auth inventory.AuthMethod) (h inventory.Host, id inventory.Identity, err error) {
-	hid, err := inventory.ParseHostID(deriveScopedEntityID("host-", nid))
-	if err != nil {
-		return h, id, err
-	}
-	iid, err := inventory.ParseIdentityID(deriveScopedEntityID("ident-", nid))
-	if err != nil {
-		return h, id, err
-	}
-	if h, err = inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep}); err != nil {
-		return h, id, err
-	}
-	id, err = inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth})
-	return h, id, err
 }
 
 func csvCell(rec []string, idx int) string {

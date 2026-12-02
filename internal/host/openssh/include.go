@@ -31,19 +31,19 @@ func (st *loadState) resolveIncludePattern(rawPat string) ([]pathalg.LocalSource
 func (st *loadState) expandIncludePath(rawPat string) (string, error) {
 	norm := strings.ReplaceAll(rawPat, "\\", "/")
 	if rest, ok := strings.CutPrefix(norm, "~/"); ok {
-		if st.source.homeDir == "" {
+		if st.homeDir == "" {
 			return "", i18n.E(i18n.KeyHostOpenSSHIncludeNeedsHome, i18n.BoundStr("pattern", rawPat))
 		}
-		return joinSlashPath(strings.ReplaceAll(st.source.homeDir, "\\", "/"), rest), nil
+		return joinSlashPath(strings.ReplaceAll(st.homeDir, "\\", "/"), rest), nil
 	}
 	if isAbsoluteSlashPath(norm) {
 		return norm, nil
 	}
-	return joinSlashPath(st.source.includeBaseDir.String(), norm), nil
+	return joinSlashPath(st.includeBaseDir.String(), norm), nil
 }
 
 func (st *loadState) expandIncludeGlob(pattern string) ([]pathalg.LocalSourcePath, error) {
-	if st.source.scopedFS == nil {
+	if st.scopedFS == nil {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostOpenSSHIncludeGlobNeedsFS, i18n.BoundStr("pattern", pattern))
 	}
 	baseDir, globSegs, err := splitStaticBaseAndGlob(pattern)
@@ -51,7 +51,7 @@ func (st *loadState) expandIncludeGlob(pattern string) ([]pathalg.LocalSourcePat
 		return nil, err
 	}
 	var matched []pathalg.LocalSourcePath
-	err = st.source.scopedFS.WithRoot(baseDir, func(root ports.RootHandle) error {
+	err = st.scopedFS.WithRoot(baseDir, func(root ports.RootHandle) error {
 		return walkGlobSegments(root, baseDir, algebraic.None[pathalg.LocalRootedDest](), globSegs, &matched)
 	})
 	if errors.Is(err, ports.ErrNotFound) {

@@ -119,9 +119,9 @@ func TestCSVImporterHeaderedHeaderlessAndRejectsPlaintextSecrets(t *testing.T) {
 }
 
 // TestOpenSSHImporterPreservesPolicyAndEmitsWarnings 验证 OpenSSHImporter：
-//   - 复用同源单层 t4 自上而下折叠（含 SendEnv -PATTERN、IdentityFile none 封口与 ProxyJump）；
-//   - 产出 OriginOpenSSHDerived 节点；
-//   - 对 Include、Match exec、Match canonical、模板 IdentityFile 与无 HostName 别名发出结构化 ImportWarning。
+//   - 复用同源单层自上而下折叠（含 SendEnv -PATTERN、IdentityFile none 封口与 ProxyJump）；
+//   - 产出 OriginManaged 节点并附带 SyncSource 元数据（ADR-021 §5.5）；
+//   - 对 Include、Match exec、Match canonical、废弃 Canonicalize*、模板 IdentityFile 与无 HostName 别名发出结构化 ImportWarning。
 func TestOpenSSHImporterPreservesPolicyAndEmitsWarnings(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -182,23 +182,20 @@ Host *
 
 func verifyOpenSSHImportedAppNode(t *testing.T, bundle inventory.ImportBundle) {
 	t.Helper()
-	var appNode inventory.Node
-	for _, n := range bundle.Nodes() {
-		if n.ID().String() == "app-01" {
-			appNode = n
-		}
+	appNode := mustFindBundleNodeByID(t, bundle.Nodes(), "app-01")
+	if _, ok := appNode.Origin().(*inventory.OriginManaged); !ok {
+		t.Fatalf("导入节点来源类型 = %T, 期望 *OriginManaged", appNode.Origin())
 	}
-	if !appNode.IsValid() {
-		t.Fatal("未找到导入节点 app-01")
-	}
-	if _, ok := appNode.Origin().(*inventory.OriginOpenSSHDerived); !ok {
-		t.Fatalf("导入节点来源类型 = %T, 期望 *OriginOpenSSHDerived", appNode.Origin())
-	}
+	assertSyncSourceEquals(t, "app-01", appNode.SyncSource(), "openssh", "~/.ssh/config", "app-01", "~/.ssh/config")
 	if gotEnv := appNode.Options().SendEnv().Patterns(); !slices.Equal(gotEnv, []string{"LANG", "LC_*", "BAR"}) {
 		t.Fatalf("导入节点 OptionLayer SendEnv = %v, 期望 [LANG LC_* BAR]", gotEnv)
 	}
-	// 验证 identity 认证为 AuthPrivateKey 且仅保留非模板 key 与 cert。
-	for _, id := range bundle.Identities() {
+	verifyOpenSSHImportedAppIdentity(t, bundle.Identities())
+}
+
+func verifyOpenSSHImportedAppIdentity(t *testing.T, idents []inventory.Identity) {
+	t.Helper()
+	for _, id := range idents {
 		if id.ID().String() != "ident-app-01" {
 			continue
 		}
@@ -206,6 +203,17 @@ func verifyOpenSSHImportedAppNode(t *testing.T, bundle inventory.ImportBundle) {
 		if !ok || pk.KeyPaths().Len() != 1 || len(pk.CertPaths()) != 1 {
 			t.Fatalf("ident-app-01 认证异常: auth=%T", id.Auth())
 		}
+		assertSyncSourceEquals(t, "ident-app-01", id.SyncSource(), "openssh", "~/.ssh/config", "app-01", "~/.ssh/config")
+		return
+	}
+	t.Fatal("未找到导入身份 ident-app-01")
+}
+
+func assertSyncSourceEquals(t *testing.T, label string, opt algebraic.Option[inventory.SyncSource], format, sourceKey, extID, originFile string) {
+	t.Helper()
+	ss, ok := opt.Get()
+	if !ok || ss.Format() != format || ss.SourceKey() != sourceKey || ss.ExternalID() != extID || ss.OriginFile() != originFile {
+		t.Fatalf("%s SyncSource 失配: got=(%+v, %v)", label, ss, ok)
 	}
 }
 

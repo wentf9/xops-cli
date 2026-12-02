@@ -19,22 +19,25 @@ import (
 type (
 	//xops:dto
 	ConfigDocument struct {
-		Version   int                `yaml:"version"`
-		Revision  uint64             `yaml:"revision,omitempty"`
-		Vault     *VaultConfigDTO    `yaml:"vault,omitempty"`
-		Policy    *PolicyConfigDTO   `yaml:"policy,omitempty"`
-		DNS       *DNSConfigDTO      `yaml:"dns,omitempty"`       // 顶层统一 DNS 解析配置（自定义服务器/分流路由/搜索域）
-		Options   *OptionLayerDTO    `yaml:"options,omitempty"`   // Tier-3 XOpsGlobal OpenSSH 选项层
-		Execution *LaunchProfileDTO  `yaml:"execution,omitempty"` // 顶层全局默认执行配置（6 级继承链 Global 槽位）
-		MCP       *MCPConfigDTO      `yaml:"mcp,omitempty"`       // 持久化 MCP Server 运行与 Bearer 鉴权配置
-		Inventory InventoryConfigDTO `yaml:"inventory"`
+		Version    int                `yaml:"version"`
+		Revision   uint64             `yaml:"revision,omitempty"`
+		Vault      *VaultConfigDTO    `yaml:"vault,omitempty"`
+		Policy     *PolicyConfigDTO   `yaml:"policy,omitempty"`
+		DNS        *DNSConfigDTO      `yaml:"dns,omitempty"`         // 顶层统一 DNS 解析配置（自定义服务器/分流路由/搜索域）
+		AdHocRules []AdHocRuleDTO     `yaml:"adhoc_rules,omitempty"` // 顶层只读 AdHoc 匹配规则（仅 CLI 末跳生效，MCP 物理禁用）
+		Options    *OptionLayerDTO    `yaml:"options,omitempty"`     // Tier-3 XOpsGlobal OpenSSH 选项层（52 项）
+		Execution  *LaunchProfileDTO  `yaml:"execution,omitempty"`   // 顶层全局默认执行配置（7 级继承链 Global 槽位）
+		MCP        *MCPConfigDTO      `yaml:"mcp,omitempty"`         // 持久化 MCP Server 运行与 Bearer 鉴权配置
+		Inventory  InventoryConfigDTO `yaml:"inventory"`
 	}
 	//xops:dto
 	InventoryConfigDTO struct {
-		KnownStores []string               `yaml:"known_stores,omitempty"`
-		Hosts       map[string]HostDTO     `yaml:"hosts,omitempty"`
-		Identities  map[string]IdentityDTO `yaml:"identities,omitempty"`
-		Nodes       map[string]NodeDTO     `yaml:"nodes,omitempty"`
+		DefaultIdentity string                 `yaml:"default_identity,omitempty"`
+		KnownStores     []string               `yaml:"known_stores,omitempty"`
+		Profiles        map[string]ProfileDTO  `yaml:"profiles,omitempty"`
+		Hosts           map[string]HostDTO     `yaml:"hosts,omitempty"`
+		Identities      map[string]IdentityDTO `yaml:"identities,omitempty"`
+		Nodes           map[string]NodeDTO     `yaml:"nodes,omitempty"`
 	}
 	//xops:dto
 	SecretRefDTO struct {
@@ -60,7 +63,7 @@ func DecodeConfigDocumentYAML(raw []byte) (doc ConfigDocument, graph inventory.G
 	if doc.Version != SchemaVersionV2 {
 		return ConfigDocument{}, graph, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrUnsupportedSchemaVersion, i18n.KeyHostYAMLInvalidVersion, i18n.Int("version", doc.Version)))
 	}
-	if err = validateTopSections(doc.Vault, doc.Policy, doc.DNS, doc.Options, doc.Execution, doc.MCP); err != nil {
+	if err = validateTopSections(doc.Vault, doc.Policy, doc.DNS, doc.AdHocRules, doc.Options, doc.Execution, doc.MCP); err != nil {
 		return ConfigDocument{}, graph, domi18n.WrapSentinel(ports.ErrCorruptData, err)
 	}
 	if graph, err = decodeInventoryGraph(doc.Inventory, doc.Vault); err != nil {
@@ -74,7 +77,7 @@ func EncodeConfigDocumentYAML(doc ConfigDocument) ([]byte, error) {
 	if doc.Version != SchemaVersionV2 {
 		return nil, i18n.EF(ErrUnsupportedSchemaVersion, i18n.KeyHostYAMLInvalidVersion, i18n.Int("version", doc.Version))
 	}
-	if err := validateTopSections(doc.Vault, doc.Policy, doc.DNS, doc.Options, doc.Execution, doc.MCP); err != nil {
+	if err := validateTopSections(doc.Vault, doc.Policy, doc.DNS, doc.AdHocRules, doc.Options, doc.Execution, doc.MCP); err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
@@ -88,19 +91,26 @@ func EncodeConfigDocumentYAML(doc ConfigDocument) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// EncodeInventoryGraphDTO 将不可变 inventory.Graph 无损编码为 YAML vNext InventoryConfigDTO。
+// EncodeInventoryGraphDTO 将不可变 inventory.Graph 无损编码为 YAML vNext InventoryConfigDTO
+// （完整保留 DefaultIdentity、Profiles、KnownStores 以及 Host/Identity/Node 的 SyncSource 与可选 IdentityRef）。
 func EncodeInventoryGraphDTO(g inventory.Graph) (InventoryConfigDTO, error) {
 	if !g.IsValid() {
 		return InventoryConfigDTO{}, inventory.ErrInvalidGraph
 	}
-	dto := InventoryConfigDTO{KnownStores: g.KnownStores()}
+	dto := InventoryConfigDTO{
+		DefaultIdentity: ymlval.OptStr(g.DefaultIdentity()),
+		KnownStores:     g.KnownStores(),
+	}
+	var err error
+	if dto.Profiles, err = ymlval.EncodeMapValues(g.Profiles(), func(p inventory.Profile) string { return p.ID().String() }, encodeProfileDTO); err != nil {
+		return InventoryConfigDTO{}, err
+	}
 	if hosts := g.Hosts(); len(hosts) > 0 {
 		dto.Hosts = make(map[string]HostDTO, len(hosts))
 		for _, h := range hosts {
 			dto.Hosts[h.ID().String()] = encodeHostDTO(h)
 		}
 	}
-	var err error
 	if dto.Identities, err = ymlval.EncodeMapValues(g.Identities(), func(id inventory.Identity) string { return id.ID().String() }, encodeIdentityDTO); err != nil {
 		return InventoryConfigDTO{}, err
 	}
@@ -110,10 +120,21 @@ func EncodeInventoryGraphDTO(g inventory.Graph) (InventoryConfigDTO, error) {
 	return dto, nil
 }
 
-func validateTopSections(v *VaultConfigDTO, p *PolicyConfigDTO, d *DNSConfigDTO, opts *OptionLayerDTO, exec *LaunchProfileDTO, mcp *MCPConfigDTO) error {
-	var dnsErr, optErr, execErr error
+func validateTopSections(
+	v *VaultConfigDTO,
+	p *PolicyConfigDTO,
+	d *DNSConfigDTO,
+	adHoc []AdHocRuleDTO,
+	opts *OptionLayerDTO,
+	exec *LaunchProfileDTO,
+	mcp *MCPConfigDTO,
+) error {
+	var dnsErr, adHocErr, optErr, execErr error
 	if d != nil {
 		_, dnsErr = DecodeDNSConfigDTO(d)
+	}
+	if len(adHoc) > 0 {
+		_, adHocErr = DecodeAdHocRulesDTO(adHoc)
 	}
 	if opts != nil {
 		_, optErr = DecodeOptionLayerDTO(opts)
@@ -121,7 +142,7 @@ func validateTopSections(v *VaultConfigDTO, p *PolicyConfigDTO, d *DNSConfigDTO,
 	if exec != nil {
 		_, execErr = DecodeLaunchProfileDTO(exec)
 	}
-	return errors.Join(validateVaultConfigDTO(v), validatePolicyConfigDTO(p), dnsErr, optErr, execErr, validateMCPConfigDTO(mcp))
+	return errors.Join(validateVaultConfigDTO(v), validatePolicyConfigDTO(p), dnsErr, adHocErr, optErr, execErr, validateMCPConfigDTO(mcp))
 }
 
 func encodeSecretRefDTO(ref secret.Ref) *SecretRefDTO {

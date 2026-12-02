@@ -25,12 +25,14 @@ import (
 	"go.uber.org/goleak"
 )
 
-// 编译期接口契约断言（ADR-006 / ADR-007 / P4-T3）。
+// 编译期接口契约断言（ADR-006 / ADR-007 / ADR-021 / P4-T3）。
 var (
-	_ ports.InventoryStore = (*store.YAMLInventoryStore)(nil)
-	_ ports.JournalStore   = (*store.WALJournalStore)(nil)
-	_ ports.FormatImporter = (*store.CSVImporter)(nil)
-	_ ports.FormatImporter = (*store.OpenSSHImporter)(nil)
+	_ ports.InventoryStore     = (*store.YAMLInventoryStore)(nil)
+	_ ports.JournalStore       = (*store.WALJournalStore)(nil)
+	_ ports.FormatImporter     = (*store.CSVImporter)(nil)
+	_ ports.FormatImporter     = (*store.OpenSSHImporter)(nil)
+	_ ports.FileFormatImporter = (*store.CSVImporter)(nil)
+	_ ports.FileFormatImporter = (*store.OpenSSHImporter)(nil)
 )
 
 func newPrivateStoreRoot(t *testing.T) (string, pathalg.LocalDir) {
@@ -62,8 +64,8 @@ func TestTCKInventoryStore(t *testing.T) {
 
 // TestYAMLvNextFullLosslessRoundTripAndPreservation 验证 YAML vNext version: 2 全量变体无损往返：
 //   - 覆盖全部 5 类 AuthMethod（含全部 4 类 ChallengeRule 与 algebraic.Duration 超时）、全部 4 类 ProxyRoute（含遮蔽命令槽）、
-//     全部 25 项 OptionLayer 字段（含 algebraic.Duration）、LaunchProfile、4 类 NodeOrigin 与 KnownStores；
-//   - 校验 CommitCAS 完整保留磁盘已有的 vault 与 policy 顶层配置段，且输出规范含 version: 2。
+//     全部 52 项 OptionLayer 字段（含 algebraic.Duration）、LaunchProfile、2 类 NodeOrigin、Profiles、DefaultIdentity、SyncSource 与 KnownStores；
+//   - 校验 CommitCAS 完整保留磁盘已有的 vault、policy 与 adhoc_rules 顶层配置段，且输出规范含 version: 2。
 func TestYAMLvNextFullLosslessRoundTripAndPreservation(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -73,7 +75,7 @@ func TestYAMLvNextFullLosslessRoundTripAndPreservation(t *testing.T) {
 		t.Fatalf("EnsureRoot 失败: %v", err)
 	}
 
-	// 预先写入带 vault 与 policy 顶层段的合法 YAML vNext version: 2 配置文件。
+	// 预先写入带 vault、policy 与 adhoc_rules 顶层段的合法 YAML vNext version: 2 配置文件。
 	seedYAML := `version: 2
 vault:
   default_store: local-offline
@@ -96,6 +98,13 @@ policy:
       - /etc/**
       - /root/**
     approval_ttl: 3m
+adhoc_rules:
+  - name: corp-vpc
+    cidrs:
+      - 10.20.0.0/16
+    domains:
+      - prod.internal
+    profile: prof-base
 inventory: {}
 `
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -126,8 +135,9 @@ inventory: {}
 		t.Fatalf("读取落盘 YAML 失败: %v", err)
 	}
 	text := string(rawAfter)
-	if !strings.Contains(text, "version: 2") || !strings.Contains(text, "local-offline") || !strings.Contains(text, "approval_ttl: 3m0s") {
-		t.Fatalf("落盘 YAML 未保留 version: 2 / vault / policy 顶层段:\n%s", text)
+	if !strings.Contains(text, "version: 2") || !strings.Contains(text, "local-offline") ||
+		!strings.Contains(text, "approval_ttl: 3m0s") || !strings.Contains(text, "adhoc_rules:") || !strings.Contains(text, "corp-vpc") {
+		t.Fatalf("落盘 YAML 未保留 version: 2 / vault / policy / adhoc_rules 顶层段:\n%s", text)
 	}
 
 	snap1, err := st.Load(ctx)
@@ -154,18 +164,50 @@ func buildRichInventoryGraph(t *testing.T) inventory.Graph {
 	h3 := mustRichHost(t, "win-host", "app.corp.example", 2200, []string{"wh1"}, "", nil)
 
 	id1, id2, id3, id4, id5, id6 := buildRichIdentities(t)
-	nodes := buildRichNodes(t, h1.ID(), h2.ID(), h3.ID(), id1.ID(), id2.ID(), id3.ID(), id4.ID(), id5.ID(), id6.ID())
+	nidBastion, _ := inventory.ParseNodeID("bastion-01")
+	profiles := buildRichProfiles(t, id2.ID(), nidBastion)
+	nodes := buildRichNodes(t, h1.ID(), h2.ID(), h3.ID(), id1.ID(), id2.ID(), id3.ID(), id4.ID(), id5.ID(), id6.ID(), profiles)
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts:       []inventory.Host{h1, h2, h3},
-		Identities:  []inventory.Identity{id1, id2, id3, id4, id5, id6},
-		Nodes:       nodes,
-		KnownStores: []string{"local-offline", "os-kc"},
+		Hosts:           []inventory.Host{h1, h2, h3},
+		Identities:      []inventory.Identity{id1, id2, id3, id4, id5, id6},
+		Profiles:        profiles,
+		DefaultIdentity: algebraic.Some(id1.ID()),
+		Nodes:           nodes,
+		KnownStores:     []string{"local-offline", "os-kc"},
 	})
 	if err != nil {
 		t.Fatalf("NewGraph(rich) 失败: %v", err)
 	}
 	return g
+}
+
+func buildRichProfiles(t *testing.T, iid inventory.IdentityID, jumpNode inventory.NodeID) []inventory.Profile {
+	t.Helper()
+	pidBase, _ := inventory.ParseProfileID("prof-base")
+	pidJump, _ := inventory.ParseProfileID("prof-jump")
+	tagBase, _ := inventory.ParseTag("corp-base")
+	tagJump, _ := inventory.ParseTag("corp-jump")
+	lpPOSIX, _ := execution.POSIXLaunchProfile(execution.InterpreterBash, execution.LoginModeDisabled)
+	optsBase, _ := option.ParseOptionLayer("ServerAliveInterval 20")
+	pj, _ := option.ParseProxyJump(jumpNode.String())
+	privSudo, _ := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicySudo})
+	pBase, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID: pidBase, IdentityRef: algebraic.Some(iid), Options: optsBase,
+		Execution: algebraic.Some(lpPOSIX), Tags: []inventory.Tag{tagBase}, Description: "base corp profile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pJump, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID: pidJump, Proxy: pj, Privilege: algebraic.Some(privSudo),
+		PrivilegePasswordRef: algebraic.Some(tck.MustRef(t, "local-offline", "prof-sudo")),
+		Tags:                 []inventory.Tag{tagJump}, Description: "jump profile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []inventory.Profile{pBase, pJump}
 }
 
 func mustRichHost(t *testing.T, idRaw, addr string, port uint16, aliasStrs []string, desc string, tagStrs []string) inventory.Host {
@@ -274,7 +316,7 @@ func mustIdentity(t *testing.T, idRaw string, u option.Username, auth inventory.
 	return id
 }
 
-func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id4, id5, id6 inventory.IdentityID) []inventory.Node {
+func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id4, id5, id6 inventory.IdentityID, profiles []inventory.Profile) []inventory.Node {
 	t.Helper()
 	nidBastion, _ := inventory.ParseNodeID("bastion-01")
 	nidApp, _ := inventory.ParseNodeID("app-01")
@@ -323,38 +365,44 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 	shadowedJump := option.ComposeProxyRoute(pj, pc)
 
 	fullOpts := buildFullOptionLayer(t)
-	origVirt, _ := inventory.NewOriginOpenSSHVirtual("app-*", "~/.ssh/config")
-	origDer, _ := inventory.NewOriginOpenSSHDerived("cmd-01", "~/.ssh/config")
 	origAdHoc, _ := inventory.NewOriginAdHoc(algebraic.Some(nidBastion))
+	syncSrc, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format: "openssh", SourceKey: "/etc/ssh/config", ExternalID: "cmd-01", OriginFile: "/etc/ssh/config.d/cmd.conf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	a1, _ := inventory.ParseAlias("b1")
 	tg1, _ := inventory.ParseTag("tier1")
+	orderedProfiles := []inventory.ProfileID{profiles[1].ID(), profiles[0].ID()}
 
 	n1 := mustNode(t, inventory.NodeSpec{
-		ID: nidBastion, HostRef: h1, IdentityRef: id1, Aliases: []inventory.Alias{a1}, Tags: []inventory.Tag{tg1},
+		ID: nidBastion, HostRef: h1, IdentityRef: algebraic.Some(id1), Aliases: []inventory.Alias{a1}, Tags: []inventory.Tag{tg1},
 		Proxy: option.NewProxyUnset(), Execution: algebraic.Some(lpPOSIX), Options: option.UnsetOptionLayer(),
 		Privilege:            algebraic.Some(privSudo),
 		PrivilegePasswordRef: algebraic.Some(tck.MustRef(t, "local-offline", "sudo-1")),
 		Origin:               inventory.NewOriginManaged(), Description: "jump host",
 	})
 	n2 := mustNode(t, inventory.NodeSpec{
-		ID: nidApp, HostRef: h2, IdentityRef: id2, Proxy: shadowedJump,
-		Execution: algebraic.Some(lpPwsh), Options: fullOpts, Origin: origVirt,
+		ID: nidApp, HostRef: h2, IdentityRef: algebraic.None[inventory.IdentityID](), Profiles: orderedProfiles,
+		Proxy: shadowedJump, Execution: algebraic.Some(lpPwsh), Options: fullOpts, Origin: inventory.NewOriginManaged(),
 	})
 	n3 := mustNode(t, inventory.NodeSpec{
-		ID: nidCmd, HostRef: h3, IdentityRef: id3, Proxy: pc,
-		Execution: algebraic.Some(lpFish), Options: option.UnsetOptionLayer(), Origin: origDer,
+		ID: nidCmd, HostRef: h3, IdentityRef: algebraic.Some(id3), Proxy: pc,
+		Execution: algebraic.Some(lpFish), Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+		SyncSource: algebraic.Some(syncSrc),
 	})
 	n4 := mustNode(t, inventory.NodeSpec{
-		ID: nidOff, HostRef: h3, IdentityRef: id4, Proxy: option.NewProxyJumpDisabled(),
+		ID: nidOff, HostRef: h3, IdentityRef: algebraic.Some(id4), Proxy: option.NewProxyJumpDisabled(),
 		Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
 	})
 	n5 := mustNode(t, inventory.NodeSpec{
-		ID: nidAdHoc, HostRef: h1, IdentityRef: id5, Proxy: option.NewProxyDisabled(),
+		ID: nidAdHoc, HostRef: h1, IdentityRef: algebraic.Some(id5), Proxy: option.NewProxyDisabled(),
 		Options: option.UnsetOptionLayer(), Origin: origAdHoc,
 	})
 	n6 := mustNode(t, inventory.NodeSpec{
-		ID: nidBSD, HostRef: h2, IdentityRef: id6, Proxy: option.NewProxyUnset(),
+		ID: nidBSD, HostRef: h2, IdentityRef: algebraic.None[inventory.IdentityID](), Proxy: option.NewProxyUnset(),
 		Execution: algebraic.Some(lpTcsh), Options: option.UnsetOptionLayer(),
 		Privilege: algebraic.Some(privSu), Origin: inventory.NewOriginManaged(),
 	})
@@ -433,14 +481,8 @@ func mustNode(t *testing.T, spec inventory.NodeSpec) inventory.Node {
 
 func verifyRichGraphEqual(t *testing.T, got, want inventory.Graph) {
 	t.Helper()
-	if !slices.EqualFunc(got.Hosts(), want.Hosts(), inventory.Host.Equal) {
-		t.Fatalf("Hosts 往返不一致: got=%d want=%d", len(got.Hosts()), len(want.Hosts()))
-	}
-	if !slices.EqualFunc(got.Identities(), want.Identities(), inventory.Identity.Equal) {
-		t.Fatalf("Identities 往返不一致: got=%d want=%d", len(got.Identities()), len(want.Identities()))
-	}
-	if !slices.EqualFunc(got.Nodes(), want.Nodes(), inventory.Node.Equal) {
-		t.Fatalf("Nodes 往返不一致: got=%d want=%d", len(got.Nodes()), len(want.Nodes()))
+	if !tck.GraphsEqual(got, want) {
+		t.Fatalf("富资产图往返不一致（tck.GraphsEqual == false）")
 	}
 	if !slices.Equal(got.KnownStores(), want.KnownStores()) {
 		t.Fatalf("KnownStores 往返不一致: got=%v want=%v", got.KnownStores(), want.KnownStores())
@@ -675,6 +717,26 @@ func TestStoreZeroValuesAndInvalidSpecsFailClosed(t *testing.T) {
 	}
 	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{MaxImportBytes: -1}); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("负 OpenSSH MaxImportBytes 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{MaxTotalBytes: -1}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("负 OpenSSH MaxTotalBytes 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{MaxIncludeDepth: -1}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("负 OpenSSH MaxIncludeDepth 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{MaxIncludedFiles: -1}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("负 OpenSSH MaxIncludedFiles 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+	var zeroDir pathalg.LocalDir
+	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{IncludeBaseDir: algebraic.Some(zeroDir)}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("无效 IncludeBaseDir 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+	validPath, _ := pathalg.ParseLocalSourcePath(filepath.Join(t.TempDir(), "x"))
+	if _, err := zCSV.ImportFile(ctx, validPath, ports.DefaultFileImportOptions()); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 CSVImporter.ImportFile = %v, 期望 ErrInvalidArgument", err)
+	}
+	if _, err := zSSH.ImportFile(ctx, validPath, ports.DefaultFileImportOptions()); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 OpenSSHImporter.ImportFile = %v, 期望 ErrInvalidArgument", err)
 	}
 }
 

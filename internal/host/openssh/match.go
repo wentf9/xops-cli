@@ -1,18 +1,19 @@
 package openssh
 
 import (
+	"slices"
 	"strings"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 type aliasCandidate struct {
-	alias      string
-	sourceFile string
-	origHost   option.OriginalHostSpec
+	alias        string
+	hostPatterns []string
+	originFile   string
+	line         int
+	origHost     option.OriginalHostSpec
 }
 
 // collectConcreteAliases 按遭遇序收集全部具体 Host 别名（排除通配符、否定模式与保留字 none）。
@@ -66,54 +67,57 @@ func appendHostAliases(stmt configStmt, seen map[string]bool, out *[]aliasCandid
 			continue
 		}
 		seen[pat] = true
-		*out = append(*out, aliasCandidate{alias: pat, sourceFile: stmt.file, origHost: orig})
+		*out = append(*out, aliasCandidate{
+			alias:        pat,
+			hostPatterns: slices.Clone(stmt.patterns),
+			originFile:   stmt.file,
+			line:         stmt.line,
+			origHost:     orig,
+		})
 	}
 }
 
 type evalPass struct {
-	canonicalPass bool // 当前轮次是否激活 OpenSSH post_canon=1（Match canonical 为真）
-	allowNotCanon bool // 当前轮次是否允许 Match !canonical 为真（仅 canonicalPass == false 时为 true）
-	passFinal     bool // 当前轮次是否激活 Match final
-	useCanonHost  bool // 当前轮次 Host 与 Match host 是否按规范化/有效主机名匹配
+	passFinal    bool // 当前轮次是否激活 Match final
+	useCanonHost bool // 当前轮次 Host 与 Match host 是否按首轮解析后的有效主机名匹配
 }
 
 type evalContext struct {
-	target              option.OriginalHostSpec
-	endpoint            algebraic.Option[netaddr.Endpoint]
-	overrideUser        algebraic.Option[option.Username]
-	localUser           string
-	pass2HostName       algebraic.Option[option.HostNameSpec]
-	layer               option.OptionLayer
-	hostNameExplicit    bool
-	matchedExplicitHost bool
-	matchedLiteralAlias bool
-	matchedPattern      string
-	matchedSourceFile   string
+	target    option.OriginalHostSpec
+	localUser string
+	layer     option.OptionLayer
 }
 
-// evaluateDocument 按遭遇序自上而下将所有命中的 Host / Match / Include 指令折叠进同一个 t4 OptionLayer（Plan §4 #8 / ADR-019 E1）：
-//   - 首轮 Pass 1（canonicalPass == false，SSHCONF_POSTCANON=0）：Match canonical 恒为 false，Match !canonical 恒为 true；
-//   - 二轮 Pass 2（doc.hasFinal || canonicalPass）：激活 OpenSSH post_canon=1（canonicalPass=true，allowNotCanon=false），
-//     Match canonical 与 Match final 均可按条件匹配，Match !canonical 恒为 false；
-//     改按当前有效主机名（若有 endpoint 优先，否则使用首轮求解的 HostName）匹配 Host 与 Match host，
-//     标量项依 FirstWins 自动保底不覆写首轮胜出值。
-func (s *ConfigSource) evaluateDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint], overrideUser algebraic.Option[option.Username], canonicalPass bool) (option.OptionLayer, error) {
-	res, err := s.evaluateDocumentMatch(doc, target, endpoint, overrideUser, canonicalPass)
-	if err != nil {
+// evaluateParsedDocument 按遭遇序自上而下将所有命中的 Host / Match / Include 指令折叠进单一 OptionLayer：
+//   - 首轮 Pass 1（passFinal=false）：按原始别名匹配 Host；Match canonical 恒失败关闭，Match !canonical 为真；
+//   - 仅当配置树含 Match final 时执行离线二轮 Pass 2（passFinal=true, useCanonHost=true）：
+//     改按首轮求解的 HostName 匹配 Host 与 Match host，标量项依 FirstWins 自动保底不覆写首轮胜出值；
+//     Match canonical 依然恒失败关闭（离线模式永不触发规范化回算与 DNS 查询）。
+func evaluateParsedDocument(doc *parsedFile, target option.OriginalHostSpec, localUser string) (option.OptionLayer, error) {
+	ec := &evalContext{
+		target:    target,
+		localUser: localUser,
+		layer:     option.UnsetOptionLayer(),
+	}
+	if err := ec.evalFile(doc, true, evalPass{passFinal: false, useCanonHost: false}); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
-	return res.Layer(), nil
+	if doc != nil && doc.hasFinal {
+		if err := ec.evalFile(doc, true, evalPass{passFinal: true, useCanonHost: true}); err != nil {
+			return option.UnsetOptionLayer(), err
+		}
+	}
+	return ec.layer, nil
 }
 
-func (ec *evalContext) evalFile(doc *parsedFile, parentActive, parentExplicit bool, pass evalPass) error {
+func (ec *evalContext) evalFile(doc *parsedFile, parentActive bool, pass evalPass) error {
 	if doc == nil {
 		return nil
 	}
 	active := parentActive
-	blockExplicit := parentExplicit
 	for _, stmt := range doc.stmts {
 		var err error
-		active, blockExplicit, err = ec.evalStmt(stmt, parentActive, active, parentExplicit, blockExplicit, pass)
+		active, err = ec.evalStmt(stmt, parentActive, active, pass)
 		if err != nil {
 			return err
 		}
@@ -121,38 +125,21 @@ func (ec *evalContext) evalFile(doc *parsedFile, parentActive, parentExplicit bo
 	return nil
 }
 
-func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active, parentExplicit, blockExplicit bool, pass evalPass) (bool, bool, error) {
+func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active bool, pass evalPass) (bool, error) {
 	switch stmt.kind {
 	case stmtHost:
-		matched := ec.evalHostStmt(stmt, parentActive, pass)
-		nextExplicit := false
-		if matched && !pass.useCanonHost {
-			pat, isLit, isRestr := matchRestrictivePositiveHostPattern(ec.target.String(), stmt.patterns)
-			nextExplicit = parentExplicit || isRestr
-			if nextExplicit {
-				ec.recordExplicitMatch(isLit, pat, stmt.file)
-			}
-		}
-		return matched, nextExplicit, nil
+		return ec.evalHostStmt(stmt, parentActive, pass), nil
 	case stmtMatch:
-		matched := ec.evalMatchStmt(stmt, parentActive, pass)
-		nextExplicit := false
-		if matched && !pass.useCanonHost {
-			pat, isRestr := ec.matchRestrictiveHostCriterion(stmt.patterns, pass)
-			nextExplicit = parentExplicit || isRestr
-			if nextExplicit {
-				ec.recordExplicitMatch(false, pat, stmt.file)
-			}
-		}
-		return matched, nextExplicit, nil
+		return ec.evalMatchStmt(stmt, parentActive, pass), nil
 	case stmtInclude:
-		nextActive, err := ec.evalIncludeStmt(stmt, active, blockExplicit, pass)
-		return nextActive, blockExplicit, err
+		return ec.evalIncludeStmt(stmt, active, pass)
 	case stmtDirective:
-		ec.evalDirectiveStmt(stmt, active, blockExplicit, pass)
-		return active, blockExplicit, nil
+		if active && stmt.hasParsed {
+			ec.layer = ec.layer.ApplyParsedOption(stmt.parsed)
+		}
+		return active, nil
 	default:
-		return false, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostInvalidField, i18n.Str("field", "stmt.kind"))
+		return false, i18n.EF(ErrInvalidConfig, i18n.KeyHostInvalidField, i18n.Str("field", "stmt.kind"))
 	}
 }
 
@@ -160,55 +147,30 @@ func (ec *evalContext) evalHostStmt(stmt configStmt, parentActive bool, pass eva
 	if !parentActive {
 		return false
 	}
-	// 首轮按原始别名匹配 Host；二轮（SSHCONF_FINAL 或 post_canon=1）按规范化/当前有效主机名匹配。
 	candidate := ec.target.String()
 	if pass.useCanonHost {
-		candidate = ec.currentEffectiveHost(pass)
+		candidate = ec.currentEffectiveHost()
 	}
 	return matchHostPatternList(candidate, stmt.patterns)
 }
 
-func (ec *evalContext) evalIncludeStmt(stmt configStmt, active, blockExplicit bool, pass evalPass) (bool, error) {
+func (ec *evalContext) evalIncludeStmt(stmt configStmt, active bool, pass evalPass) (bool, error) {
 	if !active {
 		return false, nil
 	}
 	for _, child := range stmt.included {
-		if err := ec.evalFile(child, true, blockExplicit, pass); err != nil {
+		if err := ec.evalFile(child, true, pass); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-func (ec *evalContext) evalDirectiveStmt(stmt configStmt, active, blockExplicit bool, pass evalPass) {
-	if !active || !stmt.hasParsed {
-		return
-	}
-	hadHostName := ec.layer.HostName().IsSome()
-	ec.layer = ec.layer.ApplyParsedOption(stmt.parsed)
-	if !hadHostName && ec.layer.HostName().IsSome() {
-		if pass.canonicalPass {
-			ec.pass2HostName = ec.layer.HostName()
-		}
-		// HostName 遵循 OpenSSH FirstWins：仅在 Pass-1 显式匹配块（blockExplicit==true）且无外部
-		// endpoint 覆盖时标记显式来源；Host *、顶层 HostName 或外部 endpoint 恒不置位。
-		if !pass.useCanonHost && blockExplicit && !ec.endpoint.IsSome() {
-			ec.hostNameExplicit = true
-		}
-	}
-}
-
 func (ec *evalContext) evalMatchStmt(stmt configStmt, parentActive bool, pass evalPass) bool {
-	if !parentActive || (stmt.matchFinal && !pass.passFinal) {
+	if !parentActive || stmt.matchCanonical == matchCanonicalOnly || (stmt.matchFinal && !pass.passFinal) {
 		return false
 	}
-	if stmt.matchCanonical == matchCanonicalOnly && !pass.canonicalPass {
-		return false
-	}
-	if stmt.matchCanonical == matchCanonicalNot && !pass.allowNotCanon {
-		return false
-	}
-	return ec.evalMatchCriteria(stmt.patterns, pass)
+	return ec.evalMatchCriteria(stmt.patterns)
 }
 
 // validateMatchTokens 在解析期严格校验 Match 条件语法，拒绝畸形或存在安全绕过风险的写法：
@@ -284,12 +246,12 @@ func parseMatchKeyword(rawTok string) (kw string, negated bool, inlineVal string
 	return strings.ToLower(kw), negated, inlineVal, hasEq
 }
 
-func (ec *evalContext) evalMatchCriteria(tokens []string, pass evalPass) bool {
+func (ec *evalContext) evalMatchCriteria(tokens []string) bool {
 	if len(tokens) == 0 {
 		return false
 	}
 	for i := 0; i < len(tokens); {
-		matched, nextIdx, done := ec.evalMatchToken(tokens, i, pass)
+		matched, nextIdx, done := ec.evalMatchToken(tokens, i)
 		if !matched {
 			return false
 		}
@@ -301,30 +263,26 @@ func (ec *evalContext) evalMatchCriteria(tokens []string, pass evalPass) bool {
 	return true
 }
 
-func (ec *evalContext) evalMatchToken(tokens []string, idx int, pass evalPass) (matched bool, nextIdx int, done bool) {
+func (ec *evalContext) evalMatchToken(tokens []string, idx int) (matched bool, nextIdx int, done bool) {
 	kw, negated, inlineVal, hasEq := parseMatchKeyword(tokens[idx])
 	idx++
 	switch kw {
 	case "all":
 		return !hasEq && !negated && idx == len(tokens), idx, true
 	case "canonical":
-		// canonical 与 !canonical 轮次门控与 evalMatchStmt 保持一致，要求无赋值且后随实质条件。
+		// 离线解析无规范化轮次：Match canonical 恒失败关闭，仅 Match !canonical 放行后续实质条件。
 		if hasEq || idx >= len(tokens) {
 			return false, idx, true
 		}
-		if negated {
-			return pass.allowNotCanon, idx, false
-		}
-		return pass.canonicalPass, idx, false
+		return negated, idx, false
 	case "final":
-		// final 轮次控制已由 evalMatchStmt 强制分派，此处仅放行非取反无赋值修饰词并继续求值后续条件。
 		return !hasEq && !negated && idx < len(tokens), idx, false
 	}
 	arg, afterIdx, ok := readMatchCriterionArg(tokens, idx, inlineVal, hasEq)
 	if !ok {
 		return false, afterIdx, true
 	}
-	res, supported := ec.evalSingleCriterion(kw, arg, pass)
+	res, supported := ec.evalSingleCriterion(kw, arg)
 	if !supported {
 		// 未知条件或 Match exec 即使带否定前缀（如 !exec）也必须严格失败关闭，绝不取反放行。
 		return false, afterIdx, true
@@ -345,12 +303,12 @@ func readMatchCriterionArg(tokens []string, idx int, inlineVal string, hasEq boo
 	return tokens[idx], idx + 1, tokens[idx] != ""
 }
 
-func (ec *evalContext) evalSingleCriterion(kw, arg string, pass evalPass) (matched, supported bool) {
+func (ec *evalContext) evalSingleCriterion(kw, arg string) (matched, supported bool) {
 	pats := strings.Split(arg, ",")
 	switch kw {
 	case "host":
 		// OpenSSH match_cfg_line 对 Match host 与 Match originalhost 均执行大小写不敏感匹配，并对称规范化裸 IPv6 模式（含 ! 取反排除）。
-		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost(pass)), canonicalizeLowerHostPatterns(pats)), true
+		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost()), canonicalizeLowerHostPatterns(pats)), true
 	case "originalhost":
 		return matchHostPatternList(strings.ToLower(ec.target.String()), canonicalizeLowerHostPatterns(pats)), true
 	case "user":
@@ -380,15 +338,7 @@ func canonicalizeLowerHostPatterns(in []string) []string {
 	return out
 }
 
-func (ec *evalContext) currentEffectiveHost(pass evalPass) string {
-	if ec.endpoint.IsSome() {
-		if spec, ok := ec.pass2HostName.Get(); ok {
-			return ec.resolveHostNameSpec(spec)
-		}
-		if ep, ok := ec.endpoint.Get(); ok {
-			return ep.Host().String()
-		}
-	}
+func (ec *evalContext) currentEffectiveHost() string {
 	if spec, ok := ec.layer.HostName().Get(); ok {
 		return ec.resolveHostNameSpec(spec)
 	}
@@ -403,9 +353,6 @@ func (ec *evalContext) resolveHostNameSpec(spec option.HostNameSpec) string {
 }
 
 func (ec *evalContext) currentEffectiveUser() string {
-	if u, ok := ec.overrideUser.Get(); ok && u.IsValid() {
-		return u.String()
-	}
 	if u, ok := ec.layer.User().Get(); ok {
 		return u.String()
 	}

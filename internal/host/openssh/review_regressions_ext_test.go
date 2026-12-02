@@ -12,15 +12,16 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/openssh"
 	"go.uber.org/goleak"
 )
 
-// TestSSHG_DifferentialPass2AndBracketGlobOracle 验证 #34 Major #4 与 #35 Major #3/#4 的真实 ssh -G 差分对齐：
+// TestSSHG_DifferentialPass2AndBracketGlobOracle 验证离线 ParseConfigFile 与真实 ssh -G 的差分对齐：
 //   - (a) Match final -> Include sub.conf 内的 Host * / Match host / 嵌套 Include 在 Pass 2 完整生效；
 //   - (b) Pass 2 激活重命名后的顶层 Host <rewritten> 与 Match host <rewritten>（保持 SendEnv 幂等对齐）；
-//   - (c) Include POSIX [...] / [!...] 字符类通配符精确匹配且与 ssh -G 一致；
+//   - (c) Include POSIX [...] / [!...] / [^...] 字符类通配符精确匹配且与 ssh -G 一致；
 //   - (d) 未命中 Host/Match 块内的非法注册指令在解析期即失败关闭（与 ssh -G 非零退出码一致）。
 func TestSSHG_DifferentialPass2AndBracketGlobOracle(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -51,13 +52,10 @@ func verifyDiffMatchFinalNestedInclude(t *testing.T, sshBin string) {
 	writeTestFile(t, cfg, "Match final all\n  Include \""+filepath.ToSlash(sub1)+"\"\n\nHost app\n  HostName app.svc.example\n  User ops\n")
 
 	dump := runSSHGDump(t, sshBin, cfg, "app")
-	layer, err := newDiffSource(t, cfg).ResolveTier4(context.Background(), mustOrigHost(t, "app"), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(app) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfg, "app")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, mustOrigHost(t, "app"), netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "app"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -97,13 +95,10 @@ Match final all
   SendEnv FINAL_VAR
 `)
 	dump := runSSHGDump(t, sshBin, cfg, "foo")
-	layer, err := newDiffSource(t, cfg).ResolveTier4(context.Background(), mustOrigHost(t, "foo"), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(foo) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfg, "foo")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, mustOrigHost(t, "foo"), netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "foo"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -140,10 +135,7 @@ func verifyDiffIncludeBracketGlob(t *testing.T, sshBin string) {
 		"Include \""+filepath.ToSlash(filepath.Join(dotDir, "[^a]-caret.conf"))+"\"\n")
 
 	dump := runSSHGDump(t, sshBin, cfg, "sec-box")
-	layer, err := newDiffSource(t, cfg).ResolveTier4(context.Background(), mustOrigHost(t, "sec-box"), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("Include POSIX [...] 展开失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfg, "sec-box")
 	if p, ok := layer.Port().Get(); !ok || strconv.Itoa(int(p)) != dump.single["port"] || p != 2241 {
 		t.Fatalf("Include [0-9][0-9]-*.conf port 失配: got=(%d,%v) ssh-G=%q", p, ok, dump.single["port"])
 	}
@@ -169,7 +161,7 @@ func verifyDiffUnmatchedInvalidDirective(t *testing.T, sshBin string) {
 	if _, sshErr := runSSHCommandWithFiles(t, sshBin, "-F", cfg, "-G", "matched"); sshErr == nil {
 		t.Fatal("预期真实 ssh -G 对未命中块中的非法 Port 返回非零错误")
 	}
-	if _, err := newDiffSource(t, cfg).ResolveTier4(context.Background(), mustOrigHost(t, "matched"), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, openssh.ErrInvalidConfig) {
+	if _, err := parseDiffFileRaw(t, cfg); !errors.Is(err, openssh.ErrInvalidConfig) {
 		t.Fatalf("未命中块中非法 Port 期望 ErrInvalidConfig，实际=%v", err)
 	}
 }
@@ -192,8 +184,14 @@ func TestReviewRegressionsParserGlobAliasAndStream(t *testing.T) {
 	} {
 		p := filepath.Join(dir, "bad_case.conf")
 		writeTestFile(t, p, bad)
-		src := newTestSource(t, p, pathalg.SymlinkReject, 0)
-		if _, err := src.ResolveTier4(context.Background(), mustOrigHost(t, "app"), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, openssh.ErrInvalidConfig) {
+		_, err := openssh.ParseConfigFile(context.Background(), openssh.FileParseSpec{
+			Path:           mustSourcePath(t, p),
+			ReadFS:         osfs.NewOperatorReadFS(),
+			ScopedFS:       osfs.NewScopedRootFS(),
+			SymlinkPolicy:  pathalg.SymlinkReject,
+			FollowIncludes: true,
+		})
+		if !errors.Is(err, openssh.ErrInvalidConfig) {
 			t.Fatalf("非法配置 %q 返回 %v, 期望 ErrInvalidConfig", bad, err)
 		}
 	}
@@ -202,13 +200,10 @@ func TestReviewRegressionsParserGlobAliasAndStream(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "inc_all.conf"), "Host from-all\n  HostName 192.0.2.72\n")
 	cfgAlias := filepath.Join(dir, "alias_inc.conf")
 	writeTestFile(t, cfgAlias, "Host *\n  Include inc_star.conf\nMatch all\n  Include inc_all.conf\n")
-	vhs, err := newTestSource(t, cfgAlias, pathalg.SymlinkReject, 0).ListVirtualHosts(context.Background())
-	if err != nil {
-		t.Fatalf("ListVirtualHosts 失败: %v", err)
-	}
+	res := parseTestFile(t, cfgAlias, true)
 	var names []string
-	for _, vh := range vhs {
-		names = append(names, vh.Alias())
+	for _, h := range res.Hosts {
+		names = append(names, h.Alias())
 	}
 	if !slices.Equal(names, []string{"from-star", "from-all"}) {
 		t.Fatalf("Host */Match all 下 Include 别名发现 = %v, 期望 [from-star from-all]", names)
@@ -217,13 +212,13 @@ func TestReviewRegressionsParserGlobAliasAndStream(t *testing.T) {
 	if _, err := openssh.ParseConfigStream("bad.conf", []byte("Host *\n  Port not-a-port\n"), algebraic.None[ports.LocalIdentityInfo]()); !errors.Is(err, openssh.ErrInvalidConfig) {
 		t.Fatalf("Host *-only 非法指令期望 ErrInvalidConfig，实际=%v", err)
 	}
-	res, err := openssh.ParseConfigStream("user_exec.conf", []byte("Match user exec\n  Port 2255\nHost app\n  HostName 192.0.2.1\n"), algebraic.None[ports.LocalIdentityInfo]())
+	streamRes, err := openssh.ParseConfigStream("user_exec.conf", []byte("Match user exec\n  Port 2255\nHost app\n  HostName 192.0.2.1\n"), algebraic.None[ports.LocalIdentityInfo]())
 	if err != nil {
 		t.Fatalf("Match user exec 解析失败: %v", err)
 	}
-	for _, d := range res.Diagnostics {
+	for _, d := range streamRes.Diagnostics {
 		if d.Code == "match_exec_ignored" {
-			t.Fatalf("Match user exec 不得误报 match_exec_ignored: %+v", res.Diagnostics)
+			t.Fatalf("Match user exec 不得误报 match_exec_ignored: %+v", streamRes.Diagnostics)
 		}
 	}
 }

@@ -92,15 +92,16 @@ func (s *YAMLInventoryStore) syncVaultUnlockModeLocked(
 		return err
 	}
 	nextDoc := ConfigDocument{
-		Version:   SchemaVersionV2,
-		Revision:  st.doc.Revision + 1,
-		Vault:     nextVault,
-		Policy:    st.doc.Policy,
-		DNS:       st.doc.DNS,
-		Options:   st.doc.Options,
-		Execution: st.doc.Execution,
-		MCP:       st.doc.MCP,
-		Inventory: st.doc.Inventory,
+		Version:    SchemaVersionV2,
+		Revision:   st.doc.Revision + 1,
+		Vault:      nextVault,
+		Policy:     st.doc.Policy,
+		DNS:        st.doc.DNS,
+		AdHocRules: st.doc.AdHocRules,
+		Options:    st.doc.Options,
+		Execution:  st.doc.Execution,
+		MCP:        st.doc.MCP,
+		Inventory:  st.doc.Inventory,
 	}
 	encoded, err := EncodeConfigDocumentYAML(nextDoc)
 	if err != nil {

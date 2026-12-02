@@ -2,7 +2,6 @@ package yamlcodec_test
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 
@@ -16,94 +15,32 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// TestCanonicalize5OptionsYAMLRoundTripAndThreeStates 验证 5 项 canonicalize_* 字段在 YAML vNext
-// 中的 Unset / Disabled("none") / Set 三态无损往返与边界值（MaxDots=0/64）保真。
-func TestCanonicalize5OptionsYAMLRoundTripAndThreeStates(t *testing.T) {
+// TestDeprecatedCanonicalizeAndOpenSSHOriginRejectedFailClosed 验证 ADR-021 Clean-Break 契约：
+// KnownFields(true) 严格拒载 5 项已移除的 canonicalize_* 选项（覆盖顶层 options、节点 options 与模板 options）、
+// 已移除的 OpenSSH NodeOrigin 变体与字段（openssh_virtual/openssh_derived/host_pattern/base_alias/source_file）、
+// 以及严禁存在的 adhoc_rules[].allow_mcp 与 profiles.<id>.profiles 嵌套字段，且所有错误满足双语渲染一致。
+func TestDeprecatedCanonicalizeAndOpenSSHOriginRejectedFailClosed(t *testing.T) {
 	defer goleak.VerifyNone(t)
-
-	// 1. Set 态 + MaxDots=64 + FallbackLocal=false。
-	setYAML := []byte(`version: 2
-options:
-  canonicalize_hostname: always
-  canonical_domains:
-    state: set
-    items:
-      - corp.example
-      - dev.example
-  canonicalize_max_dots: 64
-  canonicalize_fallback_local: false
-  canonicalize_permitted_cnames:
-    state: set
-    items:
-      - "*.a.example,*.b.example:*.c.example"
-      - "*.d.example:*.e.example"
-inventory: {}
-`)
-	docSet, _ := assertIdempotentYAMLDocument(t, setYAML)
-	lSet, err := yamlcodec.DecodeOptionLayerDTO(docSet.Options)
-	if err != nil {
-		t.Fatalf("DecodeOptionLayerDTO(set) 失败: %v", err)
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"top_canonicalize_hostname", "version: 2\noptions:\n  canonicalize_hostname: always\ninventory: {}\n"},
+		{"top_canonical_domains", "version: 2\noptions:\n  canonical_domains: { state: set, items: [corp.example] }\ninventory: {}\n"},
+		{"top_canonicalize_max_dots", "version: 2\noptions:\n  canonicalize_max_dots: 1\ninventory: {}\n"},
+		{"top_canonicalize_fallback_local", "version: 2\noptions:\n  canonicalize_fallback_local: true\ninventory: {}\n"},
+		{"top_canonicalize_permitted_cnames", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: disabled }\ninventory: {}\n"},
+		{"node_canonicalize_hostname", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      options:\n        canonicalize_hostname: yes\n"},
+		{"profile_canonical_domains", "version: 2\ninventory:\n  profiles:\n    p1:\n      options:\n        canonical_domains: { state: set, items: [corp.internal] }\n"},
+		{"origin_openssh_virtual_kind", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      origin: { kind: openssh_virtual }\n"},
+		{"origin_openssh_derived_kind", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      origin: { kind: openssh_derived }\n"},
+		{"origin_host_pattern_field", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      origin: { kind: managed, host_pattern: 'web-*' }\n"},
+		{"origin_base_alias_field", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      origin: { kind: managed, base_alias: web }\n"},
+		{"origin_source_file_field", "version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      origin: { kind: managed, source_file: ~/.ssh/config }\n"},
+		{"adhoc_rule_allow_mcp_forbidden", "version: 2\nadhoc_rules:\n  - name: r1\n    cidrs: [10.0.0.0/8]\n    profile: p1\n    allow_mcp: true\ninventory: {}\n"},
+		{"profile_nested_profiles_forbidden", "version: 2\ninventory:\n  profiles:\n    p1:\n      profiles: [p2]\n"},
 	}
-	if lSet.CanonicalizeHostname().OrElse(option.CanonicalizeUnset) != option.CanonicalizeAlways ||
-		!slices.Equal(lSet.CanonicalDomains().Items(), []string{"corp.example", "dev.example"}) ||
-		lSet.CanonicalizeMaxDots().OrElse(-1) != 64 ||
-		lSet.CanonicalizeFallbackLocal().OrElse(true) ||
-		!slices.Equal(lSet.CanonicalizePermittedCNAMEs().RawItems(), []string{"*.a.example,*.b.example:*.c.example", "*.d.example:*.e.example"}) {
-		t.Fatalf("Set 态 canonicalize_* 解码失配: %+v", lSet)
-	}
-
-	// 2. Disabled("none") 态 + MaxDots=0 + FallbackLocal=true（确保 0 不被 omitempty 丢弃）。
-	disYAML := []byte(`version: 2
-options:
-  canonicalize_hostname: no
-  canonical_domains:
-    state: disabled
-  canonicalize_max_dots: 0
-  canonicalize_fallback_local: true
-  canonicalize_permitted_cnames:
-    state: disabled
-inventory: {}
-`)
-	docDis, _ := assertIdempotentYAMLDocument(t, disYAML)
-	lDis, err := yamlcodec.DecodeOptionLayerDTO(docDis.Options)
-	if err != nil {
-		t.Fatalf("DecodeOptionLayerDTO(disabled) 失败: %v", err)
-	}
-	if lDis.CanonicalizeHostname().OrElse(option.CanonicalizeUnset) != option.CanonicalizeNo ||
-		!lDis.CanonicalDomains().IsDisabled() ||
-		lDis.CanonicalizeMaxDots().OrElse(-1) != 0 ||
-		!lDis.CanonicalizeFallbackLocal().OrElse(false) ||
-		!lDis.CanonicalizePermittedCNAMEs().IsDisabled() {
-		t.Fatalf("Disabled 态与 MaxDots=0 解码失配: %+v", lDis)
-	}
-	encDis, err := yamlcodec.EncodeConfigDocumentYAML(docDis)
-	if err != nil {
-		t.Fatalf("EncodeConfigDocumentYAML(disabled) 失败: %v", err)
-	}
-	if !strings.Contains(string(encDis), "canonicalize_max_dots: 0") || !strings.Contains(string(encDis), "state: disabled") {
-		t.Fatalf("Disabled 态与 MaxDots=0 编码产物缺失关键字段:\n%s", string(encDis))
-	}
-
-	// 3. 显式 Unset 态解码为 Unset 且重新编码时省略字段。
-	unsetYAML := []byte(`version: 2
-options:
-  canonical_domains:
-    state: unset
-  canonicalize_permitted_cnames:
-    state: unset
-inventory: {}
-`)
-	docUnset, _, err := yamlcodec.DecodeConfigDocumentYAML(unsetYAML)
-	if err != nil {
-		t.Fatalf("DecodeConfigDocumentYAML(unset) 失败: %v", err)
-	}
-	lUnset, err := yamlcodec.DecodeOptionLayerDTO(docUnset.Options)
-	if err != nil || !lUnset.IsUnset() {
-		t.Fatalf("显式 state: unset 期望解码为 Unset OptionLayer: unset=%v err=%v", lUnset.IsUnset(), err)
-	}
-	if encDTO, err := yamlcodec.EncodeOptionLayerDTO(lUnset); err != nil || encDTO != nil {
-		t.Fatalf("Unset OptionLayer 编码应返回 nil: dto=%+v err=%v", encDTO, err)
-	}
+	assertDecodeFailClosedBilingual(t, cases)
 }
 
 type forwardAgentYAMLCase struct {
@@ -208,31 +145,14 @@ func assertForwardAgentNullAndConstructors(t *testing.T) {
 	}
 }
 
-// TestCanonicalizeAndForwardAgentFailClosedInvalidInputs 验证 5 项 canonicalize_* 与 ForwardAgentYAML
-// 对所有非法判别式、越界数值、保留字走私及非标量 YAML 节点的严格失败关闭及双语渲染一致性。
-func TestCanonicalizeAndForwardAgentFailClosedInvalidInputs(t *testing.T) {
+// TestForwardAgentFailClosedInvalidInputs 验证 ForwardAgentYAML 对所有非法值与非标量 YAML 节点的
+// 严格失败关闭及双语渲染一致性。
+func TestForwardAgentFailClosedInvalidInputs(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	cases := []struct {
 		name string
 		raw  string
 	}{
-		{"bad_canonicalize_hostname", "version: 2\noptions:\n  canonicalize_hostname: bogus\ninventory: {}\n"},
-		{"neg_canonicalize_max_dots", "version: 2\noptions:\n  canonicalize_max_dots: -1\ninventory: {}\n"},
-		{"over_canonicalize_max_dots", "version: 2\noptions:\n  canonicalize_max_dots: 65\ninventory: {}\n"},
-		{"bad_canon_domains_state", "version: 2\noptions:\n  canonical_domains: { state: bogus }\ninventory: {}\n"},
-		{"empty_canon_domains_set", "version: 2\noptions:\n  canonical_domains: { state: set, items: [] }\ninventory: {}\n"},
-		{"disabled_canon_domains_with_items", "version: 2\noptions:\n  canonical_domains: { state: disabled, items: [corp.example] }\ninventory: {}\n"},
-		{"unset_canon_domains_with_items", "version: 2\noptions:\n  canonical_domains: { state: unset, items: [corp.example] }\ninventory: {}\n"},
-		{"smuggled_none_canon_domains", "version: 2\noptions:\n  canonical_domains: { state: set, items: [none] }\ninventory: {}\n"},
-		{"whitespace_canon_domains", "version: 2\noptions:\n  canonical_domains: { state: set, items: [' corp.example '] }\ninventory: {}\n"},
-		{"ip_canon_domains", "version: 2\noptions:\n  canonical_domains: { state: set, items: ['192.0.2.1'] }\ninventory: {}\n"},
-		{"bad_cnames_state", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: bogus }\ninventory: {}\n"},
-		{"empty_cnames_set", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: set }\ninventory: {}\n"},
-		{"disabled_cnames_with_items", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: disabled, items: ['*.a:*.b'] }\ninventory: {}\n"},
-		{"unset_cnames_with_items", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: unset, items: ['*.a:*.b'] }\ninventory: {}\n"},
-		{"smuggled_none_cnames", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: set, items: [none] }\ninventory: {}\n"},
-		{"whitespace_cnames", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: set, items: [' *.a:*.b '] }\ninventory: {}\n"},
-		{"bad_rule_cnames", "version: 2\noptions:\n  canonicalize_permitted_cnames: { state: set, items: [missingcolon] }\ninventory: {}\n"},
 		{"forward_agent_none", "version: 2\noptions:\n  forward_agent: none\ninventory: {}\n"},
 		{"forward_agent_quoted_none", "version: 2\noptions:\n  forward_agent: \"none\"\ninventory: {}\n"},
 		{"forward_agent_empty_str", "version: 2\noptions:\n  forward_agent: \"\"\ninventory: {}\n"},
@@ -242,6 +162,14 @@ func TestCanonicalizeAndForwardAgentFailClosedInvalidInputs(t *testing.T) {
 		{"forward_agent_seq", "version: 2\noptions:\n  forward_agent: [true]\ninventory: {}\n"},
 		{"forward_agent_map", "version: 2\noptions:\n  forward_agent: { path: /tmp/a.sock }\ninventory: {}\n"},
 	}
+	assertDecodeFailClosedBilingual(t, cases)
+}
+
+func assertDecodeFailClosedBilingual(t *testing.T, cases []struct {
+	name string
+	raw  string
+}) {
+	t.Helper()
 	cat, err := i18n.LoadCatalog()
 	if err != nil {
 		t.Fatalf("LoadCatalog 失败: %v", err)
@@ -261,12 +189,5 @@ func TestCanonicalizeAndForwardAgentFailClosedInvalidInputs(t *testing.T) {
 				t.Fatalf("%s ZH 渲染含未替换占位符: %q", tc.name, gotZh)
 			}
 		})
-	}
-	// 直接验证 DecodeOptionLayerDTO 边界：MaxDots 越界返回 option.ErrInvalidOption。
-	for _, badDots := range []int{-1, option.MaxCanonicalizeMaxDots + 1} {
-		v := badDots
-		if _, dErr := yamlcodec.DecodeOptionLayerDTO(&yamlcodec.OptionLayerDTO{CanonicalizeMaxDots: &v}); !errors.Is(dErr, option.ErrInvalidOption) {
-			t.Fatalf("CanonicalizeMaxDots=%d 期望 ErrInvalidOption, 实际=%v", badDots, dErr)
-		}
 	}
 }

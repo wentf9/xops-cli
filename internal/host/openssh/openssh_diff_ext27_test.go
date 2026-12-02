@@ -1,7 +1,6 @@
 package openssh_test
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -19,7 +18,7 @@ import (
 )
 
 // TestSSHG_DifferentialExtended27Directives 全量扩展 ssh -G 差分预言机，
-// 逐项核验 M1/M2 新增的全部 27 项 OpenSSH 指令解析与单 t4 自上而下折叠语义：
+// 逐项核验 M1/M2 新增的全部 27 项 OpenSSH 指令解析与单一 OptionLayer 自上而下折叠语义：
 //   - 传输/网络（2）：AddressFamily、TCPKeepAlive
 //   - 主机信任/DNS（3）：GlobalKnownHostsFile、HashKnownHosts、VerifyHostKeyDNS
 //   - 认证控制（5）：IdentityAgent、PubkeyAuthentication、PasswordAuthentication、
@@ -120,14 +119,10 @@ func resolveDiffPolicy(t *testing.T, cfgPath, alias string) option.EffectivePoli
 
 func resolveDiffPolicyWithT1(t *testing.T, cfgPath, alias string, t1 option.OptionLayer) option.EffectivePolicy {
 	t.Helper()
-	target := mustOrigHost(t, alias)
-	layer, err := newDiffSource(t, cfgPath).ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(%s) 失败: %v", alias, err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, alias)
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		t1, option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, alias), netaddr.DefaultSSHPort,
+		t1, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost(%s) 失败: %v", alias, err)
@@ -398,14 +393,14 @@ func verifyDiffUnmatchedInvalidExtended(t *testing.T, sshBin string) {
 		if _, sshErr := runSSHCommandWithFiles(t, sshBin, "-F", cfg, "-G", "ok"); sshErr == nil {
 			t.Fatalf("预期 ssh -G 拒绝未命中块中的非法指令 %q", bad)
 		}
-		if _, err := newDiffSource(t, cfg).ResolveTier4(context.Background(), mustOrigHost(t, "ok"), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, openssh.ErrInvalidConfig) {
+		if _, err := parseDiffFileRaw(t, cfg); !errors.Is(err, openssh.ErrInvalidConfig) {
 			t.Fatalf("未命中块中非法指令 %q 期望 ErrInvalidConfig，实际=%v", bad, err)
 		}
 	}
 }
 
 // TestExtended27DirectivesPureUnitAndStream 不依赖外部 ssh 二进制，
-// 验证全部 27 项扩展指令与 5 项 Canonicalize* 指令在 ParseConfigStream 下的解析与折叠稳定性。
+// 验证全部 27 项扩展指令在 ParseConfigStream 下的解析与折叠稳定性，以及 5 项废弃 Canonicalize* 指令发射非致命诊断。
 func TestExtended27DirectivesPureUnitAndStream(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	rawCfg := `
@@ -462,13 +457,17 @@ Host stream-27
 		!l.ForkAfterAuthentication().OrElse(false) {
 		t.Fatalf("ParseConfigStream 扩展 27 项字段失配: %+v", l)
 	}
-	if l.CanonicalizeHostname().OrElse(option.CanonicalizeUnset) != option.CanonicalizeYes ||
-		!slices.Equal(l.CanonicalDomains().Items(), []string{"corp.local"}) ||
-		!l.CanonicalizeFallbackLocal().OrElse(false) ||
-		l.CanonicalizeMaxDots().OrElse(-1) != 1 ||
-		!slices.Equal(l.CanonicalizePermittedCNAMEs().RawItems(), []string{"*.a:*.b"}) {
-		t.Fatalf("ParseConfigStream 5 项 Canonicalize* 字段失配: mode=%v domains=%v fb=%v dots=%v cnames=%v",
-			l.CanonicalizeHostname(), l.CanonicalDomains(), l.CanonicalizeFallbackLocal(), l.CanonicalizeMaxDots(), l.CanonicalizePermittedCNAMEs())
+	wantCanon := []string{
+		"CanonicalizeHostname", "CanonicalDomains", "CanonicalizeFallbackLocal",
+		"CanonicalizeMaxDots", "CanonicalizePermittedCNAMEs",
+	}
+	if len(res.Diagnostics) != len(wantCanon) {
+		t.Fatalf("5 项 Canonicalize* 应产出 5 条非致命诊断: got=%+v", res.Diagnostics)
+	}
+	for i, wantDir := range wantCanon {
+		if res.Diagnostics[i].Code != "canonicalize_option_ignored" || res.Diagnostics[i].Subject != wantDir {
+			t.Fatalf("Canonicalize* 诊断[%d] 失配: got=%+v want=%q", i, res.Diagnostics[i], wantDir)
+		}
 	}
 	if _, err := openssh.ParseConfigStream("bad-pref.conf", []byte("Host ok\n  PreferredAuthentications bogus\n"), algebraic.None[ports.LocalIdentityInfo]()); !errors.Is(err, openssh.ErrInvalidConfig) {
 		t.Fatalf("非法 PreferredAuthentications 期望 ErrInvalidConfig, 实际=%v", err)

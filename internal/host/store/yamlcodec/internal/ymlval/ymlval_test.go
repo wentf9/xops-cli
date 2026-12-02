@@ -93,4 +93,13 @@ func TestYAMLStreamAndForwardAgentHelpers(t *testing.T) {
 	if _, err := ymlval.ParseStrictSetPathEntries([]string{" ~/.ssh/id_ed25519 "}); !errors.Is(err, option.ErrInvalidPathList) {
 		t.Fatalf("首尾空白路径期望 ErrInvalidPathList, 实际=%v", err)
 	}
+
+	secErr := ymlval.WrapSectionError("adhoc_rules", ports.ErrCorruptData)
+	if !errors.Is(secErr, ports.ErrCorruptData) || secErr.Error() == "" {
+		t.Fatalf("WrapSectionError 异常: %v", secErr)
+	}
+	idxErr := ymlval.WrapSectionIndexError("adhoc_rules", 2, ports.ErrCorruptData)
+	if !errors.Is(idxErr, ports.ErrCorruptData) || idxErr.Error() == "" {
+		t.Fatalf("WrapSectionIndexError 异常: %v", idxErr)
+	}
 }

@@ -2,15 +2,14 @@ package yamlcodec
 
 import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/host/store/yamlcodec/internal/ymlval"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// OptionLayerDTO 为 YAML vNext version: 2 持久化 OpenSSH 选项层（完整覆盖全部 57 项选项，
-// 含 5 项 canonicalize_* 规范化选项与双兼容 ForwardAgentYAML）的强判别式 DTO，
-// 严格零裸 time.Duration；ForwardAgentYAML、代理路由/控制通道与算法/路径/规范化列表/环境变量子策略编解码分别拆置于
+// OptionLayerDTO 为 YAML vNext version: 2 持久化 OpenSSH 选项层（完整覆盖 ADR-021 收敛后的全部 52 项选项
+// 与双兼容 ForwardAgentYAML；彻底移除 5 项 canonicalize_* 废弃键由顶层 dns: 替代）的强判别式 DTO，
+// 严格零裸 time.Duration；ForwardAgentYAML、代理路由/控制通道与算法/路径/环境变量子策略编解码分别拆置于
 // option_forward_agent_codec.go、option_proxy_codec.go 与 option_lists_codec.go。
 //
 //xops:dto
@@ -43,11 +42,6 @@ type OptionLayerDTO struct {
 	GlobalKnownHostsFiles        *KnownHostsListDTO  `yaml:"global_known_hosts_files,omitempty"`
 	HashKnownHosts               *bool               `yaml:"hash_known_hosts,omitempty"`
 	VerifyHostKeyDNS             string              `yaml:"verify_host_key_dns,omitempty"`
-	CanonicalizeHostname         string              `yaml:"canonicalize_hostname,omitempty"`
-	CanonicalDomains             *CanonicalListDTO   `yaml:"canonical_domains,omitempty"`
-	CanonicalizeMaxDots          *int                `yaml:"canonicalize_max_dots,omitempty"`
-	CanonicalizeFallbackLocal    *bool               `yaml:"canonicalize_fallback_local,omitempty"`
-	CanonicalizePermittedCNAMEs  *CanonicalListDTO   `yaml:"canonicalize_permitted_cnames,omitempty"`
 	ForwardAgent                 *ForwardAgentYAML   `yaml:"forward_agent,omitempty"`
 	LocalForwards                []string            `yaml:"local_forwards,omitempty"`
 	RemoteForwards               []string            `yaml:"remote_forwards,omitempty"`
@@ -112,11 +106,6 @@ func EncodeOptionLayerDTO(layer option.OptionLayer) (*OptionLayerDTO, error) {
 		GlobalKnownHostsFiles:        encodeKnownHostsListDTO(layer.GlobalKnownHostsFiles()),
 		HashKnownHosts:               ymlval.OptPtr(layer.HashKnownHosts()),
 		VerifyHostKeyDNS:             ymlval.OptStr(layer.VerifyHostKeyDNS()),
-		CanonicalizeHostname:         ymlval.OptStr(layer.CanonicalizeHostname()),
-		CanonicalDomains:             encodeCanonicalDomainsDTO(layer.CanonicalDomains()),
-		CanonicalizeMaxDots:          ymlval.OptPtr(layer.CanonicalizeMaxDots()),
-		CanonicalizeFallbackLocal:    ymlval.OptPtr(layer.CanonicalizeFallbackLocal()),
-		CanonicalizePermittedCNAMEs:  encodeCanonicalizePermittedCNAMEsDTO(layer.CanonicalizePermittedCNAMEs()),
 		ForwardAgent:                 encodeForwardAgentYAML(layer.ForwardAgentSpec()),
 		LocalForwards:                layer.LocalForwards().RawItems(),
 		RemoteForwards:               layer.RemoteForwards().RawItems(),
@@ -147,10 +136,9 @@ func DecodeOptionLayerDTO(dto *OptionLayerDTO) (option.OptionLayer, error) {
 		return option.UnsetOptionLayer(), nil
 	}
 	l := option.UnsetOptionLayer()
-	for _, stage := range [5]func(option.OptionLayer, *OptionLayerDTO) (option.OptionLayer, error){
+	for _, stage := range [4]func(option.OptionLayer, *OptionLayerDTO) (option.OptionLayer, error){
 		applyOptionConnScalars,
 		applyOptionAuthTrustScalars,
-		applyOptionCanonicalizeFields,
 		applyOptionFwdSessionScalars,
 		applyOptionCompositeFields,
 	} {
@@ -215,32 +203,6 @@ func applyOptionAuthTrustScalars(l option.OptionLayer, dto *OptionLayerDTO) (opt
 	}
 	l = ymlval.ApplyOptVal(l, dto.HashKnownHosts, option.OptionLayer.WithHashKnownHosts)
 	return ymlval.ApplyOptStr(l, dto.VerifyHostKeyDNS, option.ParseVerifyHostKeyDNS, option.OptionLayer.WithVerifyHostKeyDNS)
-}
-
-func applyOptionCanonicalizeFields(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {
-	var err error
-	if l, err = ymlval.ApplyOptStr(l, dto.CanonicalizeHostname, option.ParseCanonicalizeMode, option.OptionLayer.WithCanonicalizeHostname); err != nil {
-		return option.UnsetOptionLayer(), err
-	}
-	if dto.CanonicalizeMaxDots != nil {
-		v := *dto.CanonicalizeMaxDots
-		if v < 0 || v > option.MaxCanonicalizeMaxDots {
-			return option.UnsetOptionLayer(), domi18n.EF(
-				option.ErrInvalidOption,
-				domi18n.KeyCommonFieldRange,
-				domi18n.Str("field", "options.canonicalize_max_dots"),
-				domi18n.Int("value", v),
-				domi18n.Int("min", 0),
-				domi18n.Int("max", option.MaxCanonicalizeMaxDots),
-			)
-		}
-		l = l.WithCanonicalizeMaxDots(v)
-	}
-	l = ymlval.ApplyOptVal(l, dto.CanonicalizeFallbackLocal, option.OptionLayer.WithCanonicalizeFallbackLocal)
-	if l, err = ymlval.ApplyOptDTO(l, dto.CanonicalDomains, decodeCanonicalDomainsDTO, option.OptionLayer.WithCanonicalDomains); err != nil {
-		return option.UnsetOptionLayer(), err
-	}
-	return ymlval.ApplyOptDTO(l, dto.CanonicalizePermittedCNAMEs, decodeCanonicalizePermittedCNAMEsDTO, option.OptionLayer.WithCanonicalizePermittedCNAMEs)
 }
 
 func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (option.OptionLayer, error) {

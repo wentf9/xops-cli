@@ -81,15 +81,10 @@ Host other-host
   Include "`+filepath.ToSlash(condStale)+`"
 `)
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "app-cond")
-	src := newDiffSource(t, cfgPath)
-	target := mustOrigHost(t, "app-cond")
-	layer, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(app-cond) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, "app-cond")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "app-cond"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)
@@ -139,18 +134,17 @@ Host *
   ProxyJump fallback-bastion.example
   ProxyCommand ssh -W %h:%p gateway.example
 `)
-	src := newDiffSource(t, cfgPath)
 	// 1. 通用跨版本场景：ProxyJump=none 取消低层 ProxyJump（无低层 ProxyCommand），所有 OpenSSH 版本均归零直连。
 	assertProxyJumpNoneDirectDiff(t, sshBin, dir)
 	// 2. XOps RFC §3.6 双槽遮蔽语义（ProxyJump=none 仅消低层跳板并显露低层命令）+ 实测版本对齐的 ssh -G 差分：
 	//    OpenSSH 10.x（readconf.c 将 proxy_command="none" 收敛至非 none 分支）显露低层 ProxyCommand；
 	//    OpenSSH 9.x（含 FreeBSD / Win32-OpenSSH 9.x）在 oProxyJump 解析 "none" 时一并清空 proxy_command。
 	revealsLowerCmd := probeProxyJumpNoneRevealsLowerCmd(t, sshBin, dir)
-	assertProxyRevealDiff(t, sshBin, cfgPath, src, "jump-revealed", revealsLowerCmd)
+	assertProxyRevealDiff(t, sshBin, cfgPath, "jump-revealed", revealsLowerCmd)
 	// 3. ProxyCommand=none 全禁用，低层 ProxyJump 亦不得生效（跨所有 OpenSSH 版本一致）。
-	assertProxyFullDisableDiff(t, sshBin, cfgPath, src, "cmd-disabled")
+	assertProxyFullDisableDiff(t, sshBin, cfgPath, "cmd-disabled")
 	// 4. 多跳 ProxyJump 下 %C（%j = bastion2.example）与 ControlPersist=0（永久驻留）对齐 ssh -G。
-	assertMultiHopPercentCDiff(t, sshBin, dir, cfgPath, src, "multi-hop")
+	assertMultiHopPercentCDiff(t, sshBin, dir, cfgPath, "multi-hop")
 }
 
 func isSSHProxyFieldDisabled(val string) bool {
@@ -195,10 +189,7 @@ Host *
   ProxyJump fallback-bastion.example
 `)
 	dump := runSSHGDump(t, sshBin, directCfg, "jump-direct")
-	layer, err := newDiffSource(t, directCfg).ResolveTier4(context.Background(), mustOrigHost(t, "jump-direct"), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(jump-direct) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, directCfg, "jump-direct")
 	pd, ok := layer.Proxy().(*option.ProxyDisabled)
 	pj, pc := dump.single["proxyjump"], dump.single["proxycommand"]
 	if !ok || !pd.IsJumpOnly() || !isSSHProxyFieldDisabled(pj) || !isSSHProxyFieldDisabled(pc) {
@@ -206,14 +197,11 @@ Host *
 	}
 }
 
-func assertProxyRevealDiff(t *testing.T, sshBin, cfgPath string, src *openssh.ConfigSource, alias string, sshGRevealsCmd bool) {
+func assertProxyRevealDiff(t *testing.T, sshBin, cfgPath, alias string, sshGRevealsCmd bool) {
 	t.Helper()
 	const wantCmd = "ssh -W %h:%p gateway.example"
 	dump := runSSHGDump(t, sshBin, cfgPath, alias)
-	layer, err := src.ResolveTier4(context.Background(), mustOrigHost(t, alias), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(%s) 失败: %v", alias, err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, alias)
 	// 无条件校验 XOps RFC §3.6 锁定的双槽幺半群语义：ProxyJump=none 仅消低层跳板，必显露低层 ProxyCommand。
 	pc, ok := layer.Proxy().(*option.ProxyCommandSpec)
 	if !ok || pc.Command().String() != wantCmd {
@@ -232,13 +220,10 @@ func assertProxyRevealDiff(t *testing.T, sshBin, cfgPath string, src *openssh.Co
 	}
 }
 
-func assertProxyFullDisableDiff(t *testing.T, sshBin, cfgPath string, src *openssh.ConfigSource, alias string) {
+func assertProxyFullDisableDiff(t *testing.T, sshBin, cfgPath, alias string) {
 	t.Helper()
 	dump := runSSHGDump(t, sshBin, cfgPath, alias)
-	layer, err := src.ResolveTier4(context.Background(), mustOrigHost(t, alias), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(%s) 失败: %v", alias, err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, alias)
 	pd, ok := layer.Proxy().(*option.ProxyDisabled)
 	// 当 ProxyCommand=none 全禁用时，ssh -G 对 proxycommand / proxyjump 均省略输出或输出 none。
 	pj, pc := dump.single["proxyjump"], dump.single["proxycommand"]
@@ -293,17 +278,14 @@ Host c-withjump
 	return false, nil
 }
 
-func assertMultiHopPercentCDiff(t *testing.T, sshBin, dir, cfgPath string, src *openssh.ConfigSource, alias string) {
+func assertMultiHopPercentCDiff(t *testing.T, sshBin, dir, cfgPath, alias string) {
 	t.Helper()
 	dump := runSSHGDump(t, sshBin, cfgPath, alias)
 	target := mustOrigHost(t, alias)
-	layer, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(%s) 失败: %v", alias, err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, alias)
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, target, netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost(%s) 失败: %v", alias, err)
@@ -371,15 +353,10 @@ Host *
 `)
 	baseDump := runSSHGDump(t, sshBin, emptyBaseConfigPath(t, dir), "algo-box")
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "algo-box")
-	src := newDiffSource(t, cfgPath)
-	target := mustOrigHost(t, "algo-box")
-	layer, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(algo-box) 失败: %v", err)
-	}
+	layer := parseDiffHostLayer(t, cfgPath, "algo-box")
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), layer,
+		option.OriginManaged, mustOrigHost(t, "algo-box"), netaddr.DefaultSSHPort,
+		option.UnsetOptionLayer(), layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)
@@ -423,28 +400,24 @@ Host *
   SendEnv -CLI_ONLY
 `)
 	cfgDump := runSSHGDump(t, sshBin, cfgPath, "strict-box")
-	src := newDiffSource(t, cfgPath)
 	target := mustOrigHost(t, "strict-box")
-	t4, err := src.ResolveTier4(context.Background(), target, algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4(strict-box) 失败: %v", err)
-	}
+	nodeLayer := parseDiffHostLayer(t, cfgPath, "strict-box")
 	// 规则 (b)：前置 IdentityFile none -> PathListDisabled，与 ssh -G 截断结果（空列表）一致。
-	if !t4.IdentityFiles().IsDisabled() || len(truncateAtFirstNone(cfgDump.multi["identityfile"])) != 0 {
-		t.Fatalf("前置 IdentityFile none 失配: disabled=%v ssh-G=%v", t4.IdentityFiles().IsDisabled(), cfgDump.multi["identityfile"])
+	if !nodeLayer.IdentityFiles().IsDisabled() || len(truncateAtFirstNone(cfgDump.multi["identityfile"])) != 0 {
+		t.Fatalf("前置 IdentityFile none 失配: disabled=%v ssh-G=%v", nodeLayer.IdentityFiles().IsDisabled(), cfgDump.multi["identityfile"])
 	}
 	// 规则 (d) 单层 SendEnv 对齐 ssh -G：-LC_ALL 清除具体模式 LC_ALL，保留 LANG 与 LC_TIME。
-	if gotEnv, wantEnv := t4.SendEnv().Patterns(), applySendEnvDiff(cfgDump.multi["sendenv"]); !slices.Equal(gotEnv, wantEnv) {
+	if gotEnv, wantEnv := nodeLayer.SendEnv().Patterns(), applySendEnvDiff(cfgDump.multi["sendenv"]); !slices.Equal(gotEnv, wantEnv) {
 		t.Fatalf("SendEnv 单层对齐失配: got=%v want=%v (raw=%v)", gotEnv, wantEnv, cfgDump.multi["sendenv"])
 	}
-	// 规则 (d) 四层 INV-D3 校验：t1(CLI) 添加的 CLI_ONLY 不得被 t4(OpenSSH) 的 -CLI_ONLY 反向清除。
+	// 规则 (d) 四层 INV-D3 校验：t1(CLI) 添加的 CLI_ONLY 不得被 nodeLayer 的 -CLI_ONLY 反向清除。
 	t1, err := option.ParseOptionLayer("SendEnv CLI_ONLY")
 	if err != nil {
 		t.Fatalf("ParseOptionLayer(t1) 失败: %v", err)
 	}
 	eff, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, target, netaddr.DefaultSSHPort,
-		t1, option.UnsetOptionLayer(), option.UnsetOptionLayer(), t4,
+		option.OriginManaged, target, netaddr.DefaultSSHPort,
+		t1, nodeLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicyWithOriginalHost 失败: %v", err)
@@ -471,18 +444,15 @@ Host app
   HostName 192.0.2.5
 `)
 	// 故意不注入 LocalIdentity，确认 Match !user / !localuser 不会在未知用户时取反误放行。
-	src, err := openssh.NewConfigSource(openssh.SourceSpec{
-		ConfigPath:    mustSourcePath(t, cfgPath),
-		Reader:        osfs.NewOperatorReadFS(),
+	fileRes, err := openssh.ParseConfigFile(context.Background(), openssh.FileParseSpec{
+		Path:          mustSourcePath(t, cfgPath),
+		ReadFS:        osfs.NewOperatorReadFS(),
 		SymlinkPolicy: pathalg.SymlinkReject,
 	})
 	if err != nil {
-		t.Fatalf("NewConfigSource 失败: %v", err)
+		t.Fatalf("ParseConfigFile 失败: %v", err)
 	}
-	layer, err := src.ResolveTier4(context.Background(), mustOrigHost(t, "app"), algebraic.None[netaddr.Endpoint]())
-	if err != nil {
-		t.Fatalf("ResolveTier4 失败: %v", err)
-	}
+	layer := mustFindParsedHost(t, fileRes.Hosts, "app").Layer()
 	if layer.Port().IsSome() || layer.ForwardAgent().IsSome() {
 		t.Fatalf("未知用户时 Match !user / !localuser 必须失败关闭: port=%v fa=%v", layer.Port(), layer.ForwardAgent())
 	}

@@ -123,9 +123,14 @@ func FieldMask(flags ...bool) uint8 {
 	return m
 }
 
-// WrapSectionError 为无键配置节（如 dns、dns.servers）附加规范 YAML 配置节错误上下文。
+// WrapSectionError 为无键配置节（如 dns、adhoc_rules、inventory.default_identity、sync_source）附加规范 YAML 配置节错误上下文。
 func WrapSectionError(section string, err error) error {
-	return i18n.Wrap(err, i18n.KeyHostYAMLSectionKey, i18n.Str("section", section))
+	return i18n.Wrap(err, i18n.KeyHostYAMLSection, i18n.Str("section", section))
+}
+
+// WrapSectionIndexError 为列表型配置节的指定下标条目（如 adhoc_rules[0]）附加规范 YAML 列表索引错误上下文。
+func WrapSectionIndexError(section string, index int, err error) error {
+	return i18n.Wrap(err, i18n.KeyHostYAMLSectionIndex, i18n.Str("section", section), i18n.Int("index", index))
 }
 
 // RejectTrailingYAMLDocs 验证 YAML 解码流在主文档之后不存在任何尾随文档，违例返回包装 ports.ErrCorruptData 的错误。
