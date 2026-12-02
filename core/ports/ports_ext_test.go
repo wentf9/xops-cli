@@ -34,7 +34,7 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 	var (
 		rev    ports.Revision
 		dur    ports.DurabilityOutcome
-		vh     ports.OpenSSHVirtualHost
+		fiopts ports.FileImportOptions
 		lm     ports.LockMode
 		lim    ports.ReadLimits
 		pk     ports.PublicKeyInfo
@@ -81,14 +81,13 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 		ent    ports.Entropy
 		apwe   *ports.AuditPostWriteError
 	)
-	// 编译期锚定 ADR-019 全部具名可选扩展接口，杜绝未来误改方法签名。
+	// 编译期锚定全部具名可选扩展接口，杜绝未来误改方法签名。
 	var (
 		_ ports.DNSResolverPort
 		_ ports.DiagnosticSink
 		_ ports.SuspendableTerminalHandle
 		_ ports.NativeTTYFDProvider
-		_ ports.CanonicalOpenSSHConfigSource
-		_ ports.MatchingOpenSSHConfigSource
+		_ ports.FileFormatImporter
 		_ ports.SecretPromptCapable
 		_ ports.SubsystemRemoteSession
 		_ ports.MuxInspectPort
@@ -138,8 +137,8 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 		_ encoding.TextUnmarshaler = &pmeth
 		_ jsonv2.MarshalerTo       = dur
 		_ jsonv2.UnmarshalerFrom   = &dur
-		_ jsonv2.MarshalerTo       = vh
-		_ jsonv2.UnmarshalerFrom   = &vh
+		_ jsonv2.MarshalerTo       = fiopts
+		_ jsonv2.UnmarshalerFrom   = &fiopts
 		_ jsonv2.MarshalerTo       = lim
 		_ jsonv2.UnmarshalerFrom   = &lim
 		_ jsonv2.MarshalerTo       = pk
@@ -226,7 +225,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 		rev    ports.Revision
 		snap   ports.InventorySnapshot
 		dur    ports.DurabilityOutcome
-		vh     ports.OpenSSHVirtualHost
+		fiopts ports.FileImportOptions
 		lm     ports.LockMode
 		lim    ports.ReadLimits
 		fi     ports.LocalFileInfo
@@ -280,7 +279,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	assertZeroEqFalse(t, "Revision", rev)
 	assertZeroInvalid(t, "InventorySnapshot", snap)
 	assertZeroEqFalse(t, "DurabilityOutcome", dur)
-	assertZeroEqFalse(t, "OpenSSHVirtualHost", vh)
+	assertZeroEqFalse(t, "FileImportOptions", fiopts)
 	assertZeroInvalid(t, "LockMode", lm)
 	assertZeroEqFalse(t, "ReadLimits", lim)
 	assertZeroEqFalse(t, "LocalFileInfo", fi)
@@ -337,7 +336,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 		sprob.LaunchProfile().IsValid() || !jgs.Corrupt() || jgs.Err() == nil || jgs.Generation() != 0 ||
 		sreq.AllowAskpass() || creq.AllowAskpass() || fspec.IsReverseDynamic() ||
 		afwd.IsReverseDynamic() || ach.ActiveForwardConns() != 0 || ach.Forwards() != nil ||
-		drec.Level() != 0 || mci.MasterPID() != 0 {
+		drec.Level() != 0 || mci.MasterPID() != 0 || fiopts.FollowIncludes() || fiopts.SyncSourceKey() != "" {
 		t.Fatal("零值安全谓词必须严格失败关闭")
 	}
 }

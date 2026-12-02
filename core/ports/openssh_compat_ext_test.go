@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -241,33 +242,27 @@ func verifyMuxControlActionCompatCodecs(t *testing.T) {
 	}
 }
 
-type plainOpenSSHStub struct {
-	layer option.OptionLayer
-	calls int
+type plainFormatImporterStub struct {
+	format string
 }
 
-func (s *plainOpenSSHStub) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return nil, nil
+func (s plainFormatImporterStub) Format() string { return s.format }
+func (s plainFormatImporterStub) Import(context.Context, string, io.Reader) (inventory.ImportBundle, error) {
+	return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: s.format})
 }
-func (s *plainOpenSSHStub) ResolveTier4(context.Context, option.OriginalHostSpec, algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
+
+type fileFormatImporterStub struct {
+	plainFormatImporterStub
+	calls    int
+	lastPath pathalg.LocalSourcePath
+	lastOpts ports.FileImportOptions
+}
+
+func (s *fileFormatImporterStub) ImportFile(_ context.Context, path pathalg.LocalSourcePath, opts ports.FileImportOptions) (inventory.ImportBundle, error) {
 	s.calls++
-	return s.layer, nil
-}
-
-type canonicalOpenSSHStub struct {
-	plainOpenSSHStub
-	canonicalLayer option.OptionLayer
-	lastOpts       ports.Tier4ResolveOptions
-	optCalls       int
-}
-
-func (s *canonicalOpenSSHStub) ResolveTier4WithOptions(_ context.Context, _ option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint], opts ports.Tier4ResolveOptions) (option.OptionLayer, error) {
-	s.optCalls++
+	s.lastPath = path
 	s.lastOpts = opts
-	if opts.CanonicalPass {
-		return s.canonicalLayer, nil
-	}
-	return s.layer, nil
+	return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: s.format})
 }
 
 type plainInteractionStub struct{ can bool }
@@ -329,36 +324,53 @@ type directTTYRemoteSessStub struct {
 
 func (s directTTYRemoteSessStub) UsesDirectNativeTTY() bool { return s.direct }
 
-// TestOpenSSHCompatHelpersAndGuards 验证 ADR-019 渐进兼容路由辅助函数的零值/nil 守卫、降级回退与扩展委托。
+// TestOpenSSHCompatHelpersAndGuards 验证渐进兼容与可选扩展路由辅助函数的零值/nil 守卫、降级回退与扩展委托。
 func TestOpenSSHCompatHelpersAndGuards(t *testing.T) {
-	verifyResolveTier4Helper(t)
+	verifyFileFormatImporterHelper(t)
 	verifyCanPromptSecretHelper(t)
 	verifyDirectNativeTTYHelper(t)
 	verifyMuxAndConnQueryHelpers(t)
 }
 
-func verifyResolveTier4Helper(t *testing.T) {
+func verifyFileFormatImporterHelper(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
-	var nilCtx context.Context
-	host, _ := option.ParseOriginalHost("app")
-	baseLayer := option.UnsetOptionLayer().WithForwardAgent(true)
-	canonLayer := option.UnsetOptionLayer().WithBatchMode(true)
-	plain := &plainOpenSSHStub{layer: baseLayer}
-	if _, err := ports.ResolveTier4WithOptions(nilCtx, plain, host, algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{}); !errors.Is(err, ports.ErrNilContext) {
+	var (
+		nilCtx   context.Context
+		zeroPath pathalg.LocalSourcePath
+		zeroOpts ports.FileImportOptions
+	)
+	cfgPath, err := pathalg.ParseLocalSourcePath("/home/ops/.ssh/config")
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath: %v", err)
+	}
+	opts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
+		FollowIncludes: true,
+		SyncSourceKey:  "  /home/ops/.ssh/config  ",
+	})
+	if err != nil || !opts.IsValid() || !opts.FollowIncludes() || opts.SyncSourceKey() != "/home/ops/.ssh/config" {
+		t.Fatalf("NewFileImportOptions 异常: (%+v, %v)", opts, err)
+	}
+	plain := plainFormatImporterStub{format: "csv"}
+	if _, err := ports.ImportFromFile(nilCtx, plain, cfgPath, opts); !errors.Is(err, ports.ErrNilContext) {
 		t.Fatalf("nil ctx 须返回 ErrNilContext，实际: %v", err)
 	}
-	if _, err := ports.ResolveTier4WithOptions(ctx, nil, host, algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{}); !errors.Is(err, ports.ErrInvalidArgument) {
-		t.Fatalf("nil src 须返回 ErrInvalidArgument，实际: %v", err)
+	if _, err := ports.ImportFromFile(ctx, nil, cfgPath, opts); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("nil imp 须返回 ErrInvalidArgument，实际: %v", err)
 	}
-	got, err := ports.ResolveTier4WithOptions(ctx, plain, host, algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{CanonicalPass: true})
-	if err != nil || plain.calls != 1 || !got.ForwardAgent().IsSome() {
-		t.Fatalf("普通 OpenSSHConfigSource 回退异常: calls=%d err=%v", plain.calls, err)
+	if _, err := ports.ImportFromFile(ctx, plain, zeroPath, opts); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 path 须返回 ErrInvalidArgument，实际: %v", err)
 	}
-	ext := &canonicalOpenSSHStub{plainOpenSSHStub: plainOpenSSHStub{layer: baseLayer}, canonicalLayer: canonLayer}
-	gotCanon, err := ports.ResolveTier4WithOptions(ctx, ext, host, algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{CanonicalPass: true})
-	if err != nil || ext.optCalls != 1 || ext.calls != 0 || !ext.lastOpts.CanonicalPass || !gotCanon.BatchMode().IsSome() {
-		t.Fatalf("CanonicalOpenSSHConfigSource 委托异常: optCalls=%d calls=%d err=%v", ext.optCalls, ext.calls, err)
+	if _, err := ports.ImportFromFile(ctx, plain, cfgPath, zeroOpts); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 opts 须返回 ErrInvalidArgument，实际: %v", err)
+	}
+	if _, err := ports.ImportFromFile(ctx, plain, cfgPath, opts); !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("未实现 FileFormatImporter 的纯流导入器须返回 ErrUnsupported，实际: %v", err)
+	}
+	fileImp := &fileFormatImporterStub{plainFormatImporterStub: plainFormatImporterStub{format: "openssh"}}
+	bundle, err := ports.ImportFromFile(ctx, fileImp, cfgPath, opts)
+	if err != nil || !bundle.IsValid() || bundle.SourceFormat() != "openssh" || fileImp.calls != 1 || !fileImp.lastPath.Equal(cfgPath) || !fileImp.lastOpts.Equal(opts) {
+		t.Fatalf("FileFormatImporter 委托异常: bundle=%+v calls=%d err=%v", bundle, fileImp.calls, err)
 	}
 }
 

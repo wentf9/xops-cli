@@ -115,24 +115,20 @@ func parseFuzzAlgo(s string) AlgoPolicy {
 
 func FuzzResolveEffectivePolicy(f *testing.F) {
 	f.Add(uint8(OriginManaged), "web.example.com:22", "Port 2222", "User deploy", "StrictHostKeyChecking yes", "ProxyCommand ssh -W %h:%p gw")
-	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "Ciphers +aes128-ctr", "SendEnv LANG", "User globalops", "HostName %h.corp.example.com")
+	f.Add(uint8(OriginManaged), "app.internal:22", "Ciphers +aes128-ctr", "SendEnv LANG", "User globalops", "HostName %h.corp.example.com")
 	f.Add(uint8(OriginAdHoc), "[2001:db8::1]:2200", "ForwardAgent no", "IdentityFile none", "ControlMaster auto", "BatchMode yes")
-	f.Add(uint8(OriginOpenSSHVirtual), "app.internal:22", "ClearAllForwardings yes", "LocalForward 8080 127.0.0.1:80", "SetEnv A=1", "AddressFamily inet6")
-	f.Add(uint8(OriginManaged), "db.internal:22", "CanonicalizeHostname yes", "CanonicalDomains corp.local", "ForwardAgent /tmp/a.sock", "CanonicalizePermittedCNAMEs *.a:*.b")
+	f.Add(uint8(OriginAdHoc), "app.internal:22", "ClearAllForwardings yes", "LocalForward 8080 127.0.0.1:80", "SetEnv A=1", "AddressFamily inet6")
+	f.Add(uint8(OriginManaged), "db.internal:22", "ServerAliveInterval 15s", "ServerAliveCountMax 4", "ForwardAgent /tmp/a.sock", "TCPKeepAlive no")
 	f.Fuzz(func(t *testing.T, originRaw uint8, rawEP, d1, d2, d3, d4 string) {
-		allowFullAdHoc := (originRaw & 0x80) != 0
-		verifyFuzzResolve(t, OriginKind(originRaw%5), allowFullAdHoc, rawEP, d1, d2, d3, d4)
+		verifyFuzzResolve(t, OriginKind(originRaw%3), rawEP, d1, d2, d3, d4)
 	})
 }
 
-func verifyFuzzResolve(t *testing.T, origin OriginKind, allowFullAdHoc bool, rawEP, d1, d2, d3, d4 string) {
+func verifyFuzzResolve(t *testing.T, origin OriginKind, rawEP, d1, d2, d3, d4 string) {
 	t.Helper()
 	ep, epErr := netaddr.ParseEndpoint(rawEP)
-	l1, l2 := parseFuzzLayer(d1), parseFuzzLayer(d2)
-	pol, err := ResolveEffectivePolicyWithOptions(
-		origin, ep, l1, l2, parseFuzzLayer(d3), parseFuzzLayer(d4),
-		PolicyResolveOptions{AllowFullAdHocTier4: allowFullAdHoc},
-	)
+	l1, l2, l3, l4 := parseFuzzLayer(d1), parseFuzzLayer(d2), parseFuzzLayer(d3), parseFuzzLayer(d4)
+	pol, err := ResolveEffectivePolicy(origin, ep, l1, l2, l3, l4)
 	if err != nil {
 		if pol.IsValid() {
 			t.Fatalf("失败返回了有效 EffectivePolicy")
@@ -142,16 +138,18 @@ func verifyFuzzResolve(t *testing.T, origin OriginKind, allowFullAdHoc bool, raw
 	if !origin.IsValid() || epErr != nil || !pol.IsValid() {
 		t.Fatalf("非法输入不应求解成功: origin=%v epErr=%v", origin, epErr)
 	}
-	t2Canon, hasT2Canon := l2.CanonicalizeHostname().Get()
-	verifyFuzzPolicyInvariants(t, pol, hasT2Canon && t2Canon.IsEnabled())
+	if origin == OriginAdHoc {
+		polNoNode, errNoNode := ResolveEffectivePolicy(origin, ep, l1, UnsetOptionLayer(), l3, l4)
+		if errNoNode != nil || !pol.Equal(polNoNode) {
+			t.Fatalf("OriginAdHoc 必须忽略 nodeOpts 槽位: err=%v", errNoNode)
+		}
+	}
+	verifyFuzzPolicyInvariants(t, pol)
 	verifyFuzzPolicyRoundTrip(t, pol)
 }
 
-func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy, allowManagedCanon bool) {
+func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy) {
 	t.Helper()
-	if pol.Origin() == OriginManaged && !allowManagedCanon && (pol.CanonicalizeHostname() != CanonicalizeNo || !pol.CanonicalDomains().IsUnset() || !pol.CanonicalizePermittedCNAMEs().IsUnset()) {
-		t.Fatalf("OriginManaged 规范化钳位违例: mode=%v", pol.CanonicalizeHostname())
-	}
 	if !pol.PermitLocalCommand() && pol.LocalCommand().IsSome() {
 		t.Fatalf("LocalCommand 门控违例")
 	}
@@ -159,7 +157,6 @@ func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy, allowManagedC
 		t.Fatalf("ClearAllForwardings 门控违例")
 	}
 	if inter := pol.ForIntermediateHop(); inter.ForwardAgent() || !inter.ForwardAgentSpec().IsDisabled() ||
-		inter.CanonicalizeHostname() != CanonicalizeNo || !inter.CanonicalDomains().IsUnset() ||
 		!inter.LocalForwards().IsUnset() || !inter.SetEnv().IsUnset() || inter.RemoteCommand().IsSome() {
 		t.Fatalf("ForIntermediateHop INV-D2 剥离违例")
 	}

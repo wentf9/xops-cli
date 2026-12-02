@@ -90,7 +90,7 @@ func TestNewNode_StrictSSOTRejectsTargetAndProxyOptions(t *testing.T) {
 			t.Fatalf("%s: FirstNodeForbiddenOptionField = (%q, %v), want (%q, true)", tc.name, field, forbidden, tc.field)
 		}
 		if _, err := NewNode(NodeSpec{
-			ID: nid, HostRef: hid, IdentityRef: iid, Options: tc.layer, Origin: NewOriginManaged(),
+			ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Options: tc.layer, Origin: NewOriginManaged(),
 		}); !errors.Is(err, ErrInvalidNode) {
 			t.Fatalf("%s: NewNode = %v, want ErrInvalidNode", tc.name, err)
 		}
@@ -108,7 +108,7 @@ func TestNewNode_StrictSSOTRejectsTargetAndProxyOptions(t *testing.T) {
 		t.Fatal("WithoutEntityTargetAndProxyFields must be idempotent")
 	}
 	n, err := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Proxy: pj, Options: cleaned, Origin: NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Proxy: pj, Options: cleaned, Origin: NewOriginManaged(),
 	})
 	if err != nil || !option.EqualProxyRoute(n.EffectiveProxy(), n.Proxy()) {
 		t.Fatalf("cleaned options NewNode failed: err=%v eff=%v", err, n.EffectiveProxy())
@@ -255,25 +255,25 @@ func TestGraph_OriginAdHocParentNodeAndFindAliasRefs(t *testing.T) {
 	missingID, _ := ParseNodeID("ghost")
 
 	bastion, _ := NewNode(NodeSpec{
-		ID: bastionID, HostRef: h.ID(), IdentityRef: id.ID(), Aliases: []Alias{bastionAlias}, Origin: NewOriginManaged(),
+		ID: bastionID, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Aliases: []Alias{bastionAlias}, Origin: NewOriginManaged(),
 	})
 	pj, _ := option.ParseProxyJump("gw")
 	app, _ := NewNode(NodeSpec{
-		ID: appID, HostRef: h.ID(), IdentityRef: id.ID(), Proxy: pj, Origin: NewOriginManaged(),
+		ID: appID, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Proxy: pj, Origin: NewOriginManaged(),
 	})
 	childOrig, _ := NewOriginAdHoc(algebraic.Some(bastionID))
 	child, _ := NewNode(NodeSpec{
-		ID: childID, HostRef: h.ID(), IdentityRef: id.ID(), Origin: childOrig,
+		ID: childID, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Origin: childOrig,
 	})
 
 	// 1. 缺失父节点与自指父节点必须被 NewGraph 拒绝。
 	badOrigMissing, _ := NewOriginAdHoc(algebraic.Some(missingID))
-	badNodeMissing, _ := NewNode(NodeSpec{ID: childID, HostRef: h.ID(), IdentityRef: id.ID(), Origin: badOrigMissing})
+	badNodeMissing, _ := NewNode(NodeSpec{ID: childID, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Origin: badOrigMissing})
 	if _, err := NewGraph(GraphSpec{Hosts: []Host{h}, Identities: []Identity{id}, Nodes: []Node{bastion, badNodeMissing}}); !errors.Is(err, ErrMissingAssetRef) {
 		t.Fatalf("missing ParentNode = %v, want ErrMissingAssetRef", err)
 	}
 	badOrigSelf, _ := NewOriginAdHoc(algebraic.Some(childID))
-	badNodeSelf, _ := NewNode(NodeSpec{ID: childID, HostRef: h.ID(), IdentityRef: id.ID(), Origin: badOrigSelf})
+	badNodeSelf, _ := NewNode(NodeSpec{ID: childID, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Origin: badOrigSelf})
 	if _, err := NewGraph(GraphSpec{Hosts: []Host{h}, Identities: []Identity{id}, Nodes: []Node{bastion, badNodeSelf}}); !errors.Is(err, ErrInvalidNodeOrigin) {
 		t.Fatalf("self ParentNode = %v, want ErrInvalidNodeOrigin", err)
 	}
@@ -291,7 +291,10 @@ func TestGraph_OriginAdHocParentNodeAndFindAliasRefs(t *testing.T) {
 	if len(aliasRefs) != 1 || !aliasRefs[0].FromNode.Equal(appID) || aliasRefs[0].ViaAlias != "gw" {
 		t.Fatalf("FindAliasReferences(gw) = %+v, want [app via gw]", aliasRefs)
 	}
-	for _, loc := range []AssetRefLocation{AssetRefNodeParent, AssetRefGlobalProxyJump, AssetRefOpenSSHProxyJump} {
+	for _, loc := range []AssetRefLocation{
+		AssetRefNodeParent, AssetRefGlobalProxyJump, AssetRefNodeProfile,
+		AssetRefProfileIdentity, AssetRefProfileProxyJump, AssetRefGraphDefaultIdentity, AssetRefAdHocRuleProfile,
+	} {
 		parsed, pErr := ParseAssetRefLocation(loc.String())
 		if pErr != nil || parsed != loc || !parsed.IsValid() {
 			t.Fatalf("AssetRefLocation roundtrip %v failed: parsed=%v err=%v", loc, parsed, pErr)

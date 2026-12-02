@@ -63,39 +63,48 @@ const (
 	KeyFSMTimeBeforeStaged         MessageID = "fsm.time_before_staged"         // 操作时刻早于 staged_at
 	KeyFSMLeaseNotExpired          MessageID = "fsm.lease_not_expired"          // 租约尚未到期
 
-	// core/domain/inventory 哨兵与上下文错误标识（19 哨兵 + 5 上下文）。
-	KeyInventoryInvalidID            MessageID = "inventory.invalid_id"                // 资产标识符无效
-	KeyInventoryInvalidKeySpec       MessageID = "inventory.invalid_key_spec"          // 私钥/证书/指纹规格无效
-	KeyInventoryInvalidChallengeRule MessageID = "inventory.invalid_challenge_rule"    // 质询应答规则无效
-	KeyInventoryInvalidAuthMethod    MessageID = "inventory.invalid_auth_method"       // 认证方式无效
-	KeyInventoryAuthCompositeTooDeep MessageID = "inventory.auth_composite_too_deep"   // AuthComposite 嵌套深度超限
-	KeyInventoryInvalidNodeOrigin    MessageID = "inventory.invalid_node_origin"       // 节点来源无效
-	KeyInventoryInvalidHost          MessageID = "inventory.invalid_host"              // 主机实体无效
-	KeyInventoryInvalidIdentity      MessageID = "inventory.invalid_identity"          // 身份实体无效
-	KeyInventoryInvalidNode          MessageID = "inventory.invalid_node"              // 节点实体无效
-	KeyInventoryInvalidGraph         MessageID = "inventory.invalid_graph"             // 资产配置图无效
-	KeyInventoryDuplicateAssetID     MessageID = "inventory.duplicate_asset_id"        // 资产标识或别名碰撞
-	KeyInventoryMissingAssetRef      MessageID = "inventory.missing_asset_ref"         // 节点引用缺失主机或身份
-	KeyInventoryMissingProxyHop      MessageID = "inventory.missing_proxy_hop"         // ProxyJump 引用不存在跳板
-	KeyInventoryProxyJumpCycle       MessageID = "inventory.proxy_jump_cycle"          // 跨命名空间 ProxyJump 环路
-	KeyInventoryProxyJumpDepth       MessageID = "inventory.proxy_jump_depth_exceeded" // ProxyJump 跳板深度超限
-	KeyInventoryUnknownSecretStore   MessageID = "inventory.unknown_secret_store"      // 凭据引用指向未注册存储
-	KeyInventoryInvalidImportBundle  MessageID = "inventory.invalid_import_bundle"     // 格式无关导入包无效
-	KeyInventoryNilWriter            MessageID = "inventory.nil_writer"                // 编码输出 writer 为 nil
-	KeyInventoryNilReceiver          MessageID = "inventory.nil_receiver"              // 反序列化接收者为 nil
-	KeyInventoryCycleDetected        MessageID = "inventory.cycle_detected"            // 检测到跳板环路
-	KeyInventoryAliasConflict        MessageID = "inventory.alias_conflict"            // 别名被多个节点占用
-	KeyInventoryHopUnknown           MessageID = "inventory.hop_unknown"               // 节点引用未知跳板
-	KeyInventoryRegexCompileFailed   MessageID = "inventory.regex_compile_failed"      // 质询正则编译失败
-	KeyInvNodeMissingAssetRef        MessageID = "inventory.node_missing_asset_ref"    // 指定节点引用缺失主机或身份资产
-	KeyInventoryNodeOptionForbidden  MessageID = "inventory.node_option_forbidden"     // 托管节点 options 禁止设置实体独占字段
+	// core/domain/inventory 哨兵与上下文错误标识（22 哨兵 + 10 上下文）。
+	KeyInventoryInvalidID                    MessageID = "inventory.invalid_id"                       // 资产标识符无效
+	KeyInventoryInvalidKeySpec               MessageID = "inventory.invalid_key_spec"                 // 私钥/证书/指纹规格无效
+	KeyInventoryInvalidChallengeRule         MessageID = "inventory.invalid_challenge_rule"           // 质询应答规则无效
+	KeyInventoryInvalidAuthMethod            MessageID = "inventory.invalid_auth_method"              // 认证方式无效
+	KeyInventoryAuthCompositeTooDeep         MessageID = "inventory.auth_composite_too_deep"          // AuthComposite 嵌套深度超限
+	KeyInventoryInvalidNodeOrigin            MessageID = "inventory.invalid_node_origin"              // 节点来源无效
+	KeyInventoryInvalidHost                  MessageID = "inventory.invalid_host"                     // 主机实体无效
+	KeyInventoryInvalidIdentity              MessageID = "inventory.invalid_identity"                 // 身份实体无效
+	KeyInventoryInvalidNode                  MessageID = "inventory.invalid_node"                     // 节点实体无效
+	KeyInventoryInvalidProfile               MessageID = "inventory.invalid_profile"                  // 复用模板 Profile 实体无效
+	KeyInventoryInvalidSyncSource            MessageID = "inventory.invalid_sync_source"              // 同步来源元数据 SyncSource 无效
+	KeyInventoryInvalidAdHocRule             MessageID = "inventory.invalid_adhoc_rule"               // 临时主机匹配规则 AdHocRule 无效
+	KeyInventoryInvalidGraph                 MessageID = "inventory.invalid_graph"                    // 资产配置图无效
+	KeyInventoryDuplicateAssetID             MessageID = "inventory.duplicate_asset_id"               // 资产标识或别名碰撞
+	KeyInventoryMissingAssetRef              MessageID = "inventory.missing_asset_ref"                // 节点引用缺失主机、身份或模板
+	KeyInventoryMissingProxyHop              MessageID = "inventory.missing_proxy_hop"                // ProxyJump 引用不存在跳板
+	KeyInventoryProxyJumpCycle               MessageID = "inventory.proxy_jump_cycle"                 // ProxyJump 环路
+	KeyInventoryProxyJumpDepth               MessageID = "inventory.proxy_jump_depth_exceeded"        // ProxyJump 跳板深度超限
+	KeyInventoryUnknownSecretStore           MessageID = "inventory.unknown_secret_store"             // 凭据引用指向未注册存储
+	KeyInventoryInvalidImportBundle          MessageID = "inventory.invalid_import_bundle"            // 格式无关导入包无效
+	KeyInventoryNilWriter                    MessageID = "inventory.nil_writer"                       // 编码输出 writer 为 nil
+	KeyInventoryNilReceiver                  MessageID = "inventory.nil_receiver"                     // 反序列化接收者为 nil
+	KeyInventoryCycleDetected                MessageID = "inventory.cycle_detected"                   // 检测到跳板环路
+	KeyInventoryAliasConflict                MessageID = "inventory.alias_conflict"                   // 别名被多个节点占用
+	KeyInventoryHopUnknown                   MessageID = "inventory.hop_unknown"                      // 节点引用未知跳板
+	KeyInventoryRegexCompileFailed           MessageID = "inventory.regex_compile_failed"             // 质询正则编译失败
+	KeyInvNodeMissingAssetRef                MessageID = "inventory.node_missing_asset_ref"           // 指定节点引用缺失主机或身份资产
+	KeyInventoryNodeOptionForbidden          MessageID = "inventory.node_option_forbidden"            // 托管节点 options 禁止设置实体独占字段
+	KeyInventoryProfileOptionForbidden       MessageID = "inventory.profile_option_forbidden"         // 模板 options 禁止设置实体独占字段
+	KeyInventoryProfilePrivRefRequiresPolicy MessageID = "inventory.profile_priv_ref_requires_policy" // 模板设置提权密码引用时必须显式声明提权策略
+	KeyInventoryNodeNoEffectiveIdentity      MessageID = "inventory.node_no_effective_identity"       // 节点经节点、模板与默认身份仍无法解出有效身份
+	KeyInventoryNodeMissingProfile           MessageID = "inventory.node_missing_profile"             // 节点引用不存在的模板标识
+	KeyInventoryEmptyImportSyncSource        MessageID = "inventory.empty_import_sync_source"         // 同步或裁剪模式下导入源为空失败关闭
 
-	// core/domain/netaddr 哨兵与上下文错误标识（6 哨兵 + 10 上下文）。
+	// core/domain/netaddr 哨兵与上下文错误标识（7 哨兵 + 10 上下文）。
 	KeyNetaddrInvalidHost       MessageID = "netaddr.invalid_host"        // 网络主机无效
 	KeyNetaddrInvalidZone       MessageID = "netaddr.invalid_zone"        // IPv6 区段标识无效
 	KeyNetaddrInvalidPort       MessageID = "netaddr.invalid_port"        // 端口号无效
 	KeyNetaddrInvalidHostPort   MessageID = "netaddr.invalid_host_port"   // HostPort 无效
 	KeyNetaddrInvalidEndpoint   MessageID = "netaddr.invalid_endpoint"    // SSH Endpoint 无效
+	KeyNetaddrInvalidPrefix     MessageID = "netaddr.invalid_prefix"      // IP CIDR 前缀无效
 	KeyNetaddrNilReceiver       MessageID = "netaddr.nil_receiver"        // 反序列化接收者为 nil
 	KeyNetaddrBracketsMalformed MessageID = "netaddr.brackets_malformed"  // 方括号地址畸形
 	KeyNetaddrHostPortFormat    MessageID = "netaddr.host_port_format"    // 地址不满足 host:port 格式

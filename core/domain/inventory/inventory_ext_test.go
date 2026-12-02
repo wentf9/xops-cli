@@ -39,22 +39,47 @@ func TestExternalInterfaceContracts(t *testing.T) {
 		aki inventory.AuthKeyboardInteractive
 		ac  inventory.AuthComposite
 		om  inventory.OriginManaged
-		ov  inventory.OriginOpenSSHVirtual
-		od  inventory.OriginOpenSSHDerived
 		oa  inventory.OriginAdHoc
 		h   inventory.Host
 		id  inventory.Identity
 		n   inventory.Node
+		pid inventory.ProfileID
+		pr  inventory.Profile
+		ss  inventory.SyncSource
+		sc  inventory.SyncScope
+		ar  inventory.AdHocRule
+		ars inventory.AdHocRuleSet
 		iw  inventory.ImportWarning
 		ib  inventory.ImportBundle
 		tk  inventory.TargetKey
 		arl inventory.AssetRefLocation
 		srl inventory.SecretRefLocation
 		iak inventory.ImportActionKind
+		ism inventory.ImportSyncMode
+		imp inventory.ImportMergePolicy
 		ppk inventory.PrivilegePolicyKind
 		pp  inventory.PrivilegePolicy
 	)
 	var (
+		_ encoding.TextAppender    = pid
+		_ encoding.TextMarshaler   = pid
+		_ encoding.TextUnmarshaler = &pid
+		_ jsonv2.MarshalerTo       = pr
+		_ jsonv2.UnmarshalerFrom   = &pr
+		_ jsonv2.MarshalerTo       = ss
+		_ jsonv2.UnmarshalerFrom   = &ss
+		_ jsonv2.MarshalerTo       = sc
+		_ jsonv2.UnmarshalerFrom   = &sc
+		_ jsonv2.MarshalerTo       = ar
+		_ jsonv2.UnmarshalerFrom   = &ar
+		_ jsonv2.MarshalerTo       = ars
+		_ jsonv2.UnmarshalerFrom   = &ars
+		_ encoding.TextAppender    = ism
+		_ encoding.TextMarshaler   = ism
+		_ encoding.TextUnmarshaler = &ism
+		_ encoding.TextAppender    = imp
+		_ encoding.TextMarshaler   = imp
+		_ encoding.TextUnmarshaler = &imp
 		_ encoding.TextAppender    = ppk
 		_ encoding.TextMarshaler   = ppk
 		_ encoding.TextUnmarshaler = &ppk
@@ -129,12 +154,8 @@ func TestExternalInterfaceContracts(t *testing.T) {
 		_ jsonv2.MarshalerTo       = aki
 		_ jsonv2.MarshalerTo       = ac
 		_ inventory.NodeOrigin     = &om
-		_ inventory.NodeOrigin     = &ov
-		_ inventory.NodeOrigin     = &od
 		_ inventory.NodeOrigin     = &oa
 		_ jsonv2.MarshalerTo       = om
-		_ jsonv2.MarshalerTo       = ov
-		_ jsonv2.MarshalerTo       = od
 		_ jsonv2.MarshalerTo       = oa
 		_ jsonv2.MarshalerTo       = h
 		_ jsonv2.UnmarshalerFrom   = &h
@@ -175,7 +196,7 @@ func TestExternalInventoryContract(t *testing.T) {
 	}
 	nid, _ := inventory.ParseNodeID("n-ext")
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode 失败: %v", err)
@@ -191,7 +212,7 @@ func TestExternalInventoryContract(t *testing.T) {
 		if v.Kind() != option.OriginManaged {
 			t.Fatal("OriginManaged Kind 错误")
 		}
-	case *inventory.OriginOpenSSHVirtual, *inventory.OriginOpenSSHDerived, *inventory.OriginAdHoc:
+	case *inventory.OriginAdHoc:
 		t.Fatalf("非预期节点来源 %T", v)
 	default:
 		t.Fatal("未知 NodeOrigin 变体")

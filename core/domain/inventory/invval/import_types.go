@@ -86,15 +86,17 @@ const (
 	ImportActionInvalid   ImportActionKind = ImportActionKind(invgraph.ActionInvalid)   // 无效决策（零值失败关闭）
 	ImportActionAdd       ImportActionKind = ImportActionKind(invgraph.ActionAdd)       // 新增资产
 	ImportActionUnchanged ImportActionKind = ImportActionKind(invgraph.ActionUnchanged) // 与现有资产完全一致（幂等跳过）
-	ImportActionConflict  ImportActionKind = ImportActionKind(invgraph.ActionConflict)  // 存在标识/别名/引用或合并环路冲突
+	ImportActionConflict  ImportActionKind = ImportActionKind(invgraph.ActionConflict)  // 存在标识/别名/引用、人工实体、凭据保护或合并环路冲突
+	ImportActionUpdate    ImportActionKind = ImportActionKind(invgraph.ActionUpdate)    // 更新已存在的同源托管资产
+	ImportActionPrune     ImportActionKind = ImportActionKind(invgraph.ActionPrune)     // 两阶段安全裁剪源中已消失的同源托管资产
 )
 
-// ParseImportActionKind 严格解析规范小写导入预检决策（"add"、"unchanged"、"conflict"）。
+// ParseImportActionKind 严格解析规范小写导入预检决策（"add"、"unchanged"、"conflict"、"update"、"prune"）。
 func ParseImportActionKind(raw string) (ImportActionKind, error) {
-	return invgraph.ParseEnumByName(raw, ImportActionAdd, ImportActionConflict, ImportActionInvalid, ImportActionKind.String, ErrInvalidImportBundle)
+	return invgraph.ParseEnumByName(raw, ImportActionAdd, ImportActionPrune, ImportActionInvalid, ImportActionKind.String, ErrInvalidImportBundle)
 }
 
-func (k ImportActionKind) IsValid() bool  { return k >= ImportActionAdd && k <= ImportActionConflict }
+func (k ImportActionKind) IsValid() bool  { return k >= ImportActionAdd && k <= ImportActionPrune }
 func (k ImportActionKind) IsZero() bool   { return k == ImportActionInvalid }
 func (k ImportActionKind) String() string { return invgraph.ImportActionName(uint8(k)) }
 func (k ImportActionKind) AppendText(b []byte) ([]byte, error) {
@@ -105,7 +107,70 @@ func (k *ImportActionKind) UnmarshalText(b []byte) error {
 	return unmarshalText(k, b, ParseImportActionKind)
 }
 
-// ImportEntry 与 ImportReport 描述 PlanImport 产出的不可变确定性冲突与合并分析报告。
+// ImportSyncMode 标识声明式资产导入/同步模式；零值 ImportSyncInvalid 失败关闭（R-M3）。
+//
+//xops:opaque
+//xops:failclosed
+type ImportSyncMode uint8
+
+const (
+	ImportSyncInvalid ImportSyncMode = iota // 无效同步模式（零值失败关闭）
+	ImportSyncAddOnly                       // 仅新增不修改已有资产（默认只增模式）
+	ImportSyncUpsert                        // 新增并更新匹配同源的托管资产（不裁剪）
+	ImportSyncPrune                         // 新增、更新并两阶段安全裁剪消失的同源资产
+)
+
+// ParseImportSyncMode 严格解析规范小写同步模式文本（"add_only"、"upsert"、"prune"）。
+func ParseImportSyncMode(raw string) (ImportSyncMode, error) {
+	return invgraph.ParseEnumByName(raw, ImportSyncAddOnly, ImportSyncPrune, ImportSyncInvalid, ImportSyncMode.String, ErrInvalidImportBundle)
+}
+
+func (m ImportSyncMode) IsValid() bool { return m >= ImportSyncAddOnly && m <= ImportSyncPrune }
+func (m ImportSyncMode) IsZero() bool  { return m == ImportSyncInvalid }
+func (m ImportSyncMode) String() string {
+	return invgraph.EnumName(uint8(m), "invalid", "invalid", "add_only", "upsert", "prune")
+}
+func (m ImportSyncMode) AppendText(b []byte) ([]byte, error) {
+	return invgraph.AppendValidText(b, m.IsValid(), m.String(), ErrInvalidImportBundle)
+}
+func (m ImportSyncMode) MarshalText() ([]byte, error) { return m.AppendText(nil) }
+func (m *ImportSyncMode) UnmarshalText(b []byte) error {
+	return unmarshalText(m, b, ParseImportSyncMode)
+}
+
+// ImportMergePolicy 控制声明式同步更新同源实体时的格式感知合并策略；零值 ImportMergeInvalid 失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type ImportMergePolicy uint8
+
+const (
+	ImportMergeInvalid            ImportMergePolicy = iota // 无效合并策略（零值失败关闭）
+	ImportMergePreserveManual                              // 无条件保留人工维护字段（OpenSSH 默认策略）
+	ImportMergeSyncNativeMetadata                          // 允许源覆盖原生 tags/aliases/description 列（CSV 默认策略）
+)
+
+// ParseImportMergePolicy 严格解析规范小写合并策略文本（"preserve_manual"、"sync_native_metadata"）。
+func ParseImportMergePolicy(raw string) (ImportMergePolicy, error) {
+	return invgraph.ParseEnumByName(raw, ImportMergePreserveManual, ImportMergeSyncNativeMetadata, ImportMergeInvalid, ImportMergePolicy.String, ErrInvalidImportBundle)
+}
+
+func (p ImportMergePolicy) IsValid() bool {
+	return p >= ImportMergePreserveManual && p <= ImportMergeSyncNativeMetadata
+}
+func (p ImportMergePolicy) IsZero() bool { return p == ImportMergeInvalid }
+func (p ImportMergePolicy) String() string {
+	return invgraph.EnumName(uint8(p), "invalid", "invalid", "preserve_manual", "sync_native_metadata")
+}
+func (p ImportMergePolicy) AppendText(b []byte) ([]byte, error) {
+	return invgraph.AppendValidText(b, p.IsValid(), p.String(), ErrInvalidImportBundle)
+}
+func (p ImportMergePolicy) MarshalText() ([]byte, error) { return p.AppendText(nil) }
+func (p *ImportMergePolicy) UnmarshalText(b []byte) error {
+	return unmarshalText(p, b, ParseImportMergePolicy)
+}
+
+// ImportEntry 与 ImportReport 描述 PlanImport / PlanImportWithOptions 产出的不可变确定性冲突与同步分析报告。
 type (
 	ImportEntry struct {
 		AssetKind string           `json:"asset_kind"`
@@ -116,6 +181,8 @@ type (
 	ImportReport struct {
 		SourceFormat   string          `json:"source_format"`
 		AddCount       int             `json:"add_count"`
+		UpdateCount    int             `json:"update_count"`
+		PruneCount     int             `json:"prune_count"`
 		UnchangedCount int             `json:"unchanged_count"`
 		ConflictCount  int             `json:"conflict_count"`
 		Entries        []ImportEntry   `json:"entries,omitzero"`
@@ -125,3 +192,8 @@ type (
 
 // HasConflicts 报告导入合并计划是否存在任意冲突项。
 func (r ImportReport) HasConflicts() bool { return r.ConflictCount > 0 }
+
+// HasChanges 报告导入合并计划是否存在任意新增、更新或裁剪变更。
+func (r ImportReport) HasChanges() bool {
+	return r.AddCount > 0 || r.UpdateCount > 0 || r.PruneCount > 0
+}

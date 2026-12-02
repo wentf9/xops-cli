@@ -219,11 +219,6 @@ type optionLayerJSON struct {
 	GlobalKnownHostsFiles        KnownHostsList                                 `json:"global_known_hosts_files,omitzero"`
 	HashKnownHosts               algebraic.FirstWins[bool]                      `json:"hash_known_hosts,omitzero"`
 	VerifyHostKeyDNS             algebraic.FirstWins[VerifyHostKeyDNSMode]      `json:"verify_host_key_dns,omitzero"`
-	CanonicalizeHostname         algebraic.FirstWins[CanonicalizeMode]          `json:"canonicalize_hostname,omitzero"`
-	CanonicalDomains             CanonicalDomains                               `json:"canonical_domains,omitzero"`
-	CanonicalizeMaxDots          algebraic.FirstWins[int]                       `json:"canonicalize_max_dots,omitzero"`
-	CanonicalizeFallbackLocal    algebraic.FirstWins[bool]                      `json:"canonicalize_fallback_local,omitzero"`
-	CanonicalizePermittedCNAMEs  CanonicalizePermittedCNAMEs                    `json:"canonicalize_permitted_cnames,omitzero"`
 	ForwardAgent                 algebraic.FirstWins[ForwardAgentSpec]          `json:"forward_agent,omitzero"`
 	LocalForwards                ForwardList                                    `json:"local_forwards,omitzero"`
 	RemoteForwards               ForwardList                                    `json:"remote_forwards,omitzero"`
@@ -256,7 +251,6 @@ func (l OptionLayer) MarshalJSONTo(enc *jsontext.Encoder) error {
 		l.host, l.port, l.user, proxyRouteField{l.proxy}, l.ctrl, l.af, l.ct, l.sai, l.sacm, l.ka,
 		l.ciph, l.macs, l.kex, l.hka, l.ids, l.certs, l.ag, l.pk, l.pw, l.ki, l.idOnly, l.pref, l.batch,
 		l.shk, l.ukh, l.gkh, l.hkh, l.dns,
-		l.canon.mode, l.canon.domains, l.canon.maxDots, l.canon.fbLocal, l.canon.cnames,
 		l.sf.fa, l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
 		l.sf.slbu, l.sf.slbm, l.sf.tun, l.sf.tdev, l.sf.tty, l.sf.send, l.sf.set, l.sf.rcmd, l.sf.esc,
 		l.sf.st, l.sf.sn, l.sf.faa, l.sf.plc, localCmdField{l.sf.lcmd},
@@ -270,7 +264,6 @@ func (l *OptionLayer) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			w.IdentityFiles, w.CertificateFiles, w.IdentityAgent, w.PubkeyAuthentication, w.PasswordAuthentication, w.KbdInteractiveAuthentication,
 			w.IdentitiesOnly, w.PreferredAuthentications, w.BatchMode, w.StrictHostKeyChecking, w.UserKnownHostsFiles, w.GlobalKnownHostsFiles,
 			w.HashKnownHosts, w.VerifyHostKeyDNS,
-			canonicalizeLayer{w.CanonicalizeHostname, w.CanonicalDomains, w.CanonicalizeMaxDots, w.CanonicalizeFallbackLocal, w.CanonicalizePermittedCNAMEs},
 			sessionFwdLayer{
 				w.ForwardAgent, w.LocalForwards, w.RemoteForwards, w.DynamicForwards, w.GatewayPorts,
 				w.ExitOnForwardFailure, w.ClearAllForwardings, w.StreamLocalBindUnlink, w.StreamLocalBindMask,
@@ -310,7 +303,6 @@ func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
-	canonMode, hasCanonMode := w.Options.CanonicalizeHostname().Get()
-	opts := applyEffectiveGates(w.Origin, hasCanonMode && canonMode.IsEnabled(), w.Options.clone())
+	opts := applyEffectiveGates(w.Options.clone())
 	return EffectivePolicy{w.Origin, w.Endpoint, w.OriginalHost, opts, sets[0], sets[1], sets[2], sets[3], true}, nil
 }

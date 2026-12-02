@@ -74,21 +74,6 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{"ForwardAgent $MY_AGENT_SOCK", KeyForwardAgent},
 		{"ForwardAgent /tmp/custom-agent.sock", KeyForwardAgent},
 		{"ForwardAgent ~/.1password/agent.sock", KeyForwardAgent},
-		{"CanonicalizeHostname yes", KeyCanonicalizeHostname},
-		{"CanonicalizeHostname always", KeyCanonicalizeHostname},
-		{"CanonicalizeHostname no", KeyCanonicalizeHostname},
-		{"CanonicalDomains corp.local", KeyCanonicalDomains},
-		{"CanonicalDomains corp.local example.com", KeyCanonicalDomains},
-		{"CanonicalDomains none", KeyCanonicalDomains},
-		{"CanonicalizeFallbackLocal yes", KeyCanonicalizeFallbackLocal},
-		{"CanonicalizeFallbackLocal no", KeyCanonicalizeFallbackLocal},
-		{"CanonicalizeMaxDots 0", KeyCanonicalizeMaxDots},
-		{"CanonicalizeMaxDots 1", KeyCanonicalizeMaxDots},
-		{"CanonicalizeMaxDots 64", KeyCanonicalizeMaxDots},
-		{"CanonicalizePermittedCNAMEs *.a:*.b", KeyCanonicalizePermittedCNAMEs},
-		{"CanonicalizePermittedCNAMEs *.a.example.com:*.b.example.com,*.c.example.com", KeyCanonicalizePermittedCNAMEs},
-		{"CanonicalizePermittedCNAMEs *.a.example.com.:*.b.example.com.", KeyCanonicalizePermittedCNAMEs},
-		{"CanonicalizePermittedCNAMEs none", KeyCanonicalizePermittedCNAMEs},
 		{"AddressFamily inet6", KeyAddressFamily},
 		{"TCPKeepAlive no", KeyTCPKeepAlive},
 		{"GlobalKnownHostsFile /etc/ssh/ssh_known_hosts /etc/ssh/kh2", KeyGlobalKnownHostsFile},
@@ -136,13 +121,12 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{`ProxyCommand echo \"hi\"`, KeyProxyCommand},
 		{`ProxyCommand "a b"c %h`, KeyProxyCommand},
 	}
-	if specs := RegisteredOptionSpecs(); len(specs) != 57 {
-		t.Fatalf("RegisteredOptionSpecs() 期望 57 项，实际 %d", len(specs))
+	if specs := RegisteredOptionSpecs(); len(specs) != 52 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
 	}
 	for _, canonDir := range []string{"CanonicalizeHostname yes", "CanonicalDomains corp.local", "CanonicalizeFallbackLocal yes", "CanonicalizeMaxDots 1", "CanonicalizePermittedCNAMEs *.a:*.b"} {
-		opt, err := ParseOption(canonDir)
-		if err != nil || !opt.IsValid() || opt.Spec().Class != OptionClassTarget {
-			t.Fatalf("canonicalize_* 选项 %q 应合法注册且归属 OptionClassTarget，实际 err=%v class=%v", canonDir, err, opt.Spec().Class)
+		if _, err := ParseOption(canonDir); !errors.Is(err, ErrUnknownOption) {
+			t.Fatalf("废弃 canonicalize_* 选项 %q 应返回 ErrUnknownOption，实际 err=%v", canonDir, err)
 		}
 	}
 	for _, tc := range validDirectives {
@@ -219,14 +203,9 @@ func TestParseOptionLayerAndFailClosed(t *testing.T) {
 		{"ProxyCommand nc %h %p %j", ErrInvalidProxyRoute}, {"ProxyCommand nc %h %p %T", ErrInvalidProxyRoute},
 		{"LocalCommand echo %z", ErrInvalidOption}, {"LocalCommand /usr/local/bin/hook-%T %h", ErrInvalidOption},
 		{"LocalCommand exec /bin/%T arg", ErrInvalidOption}, {"ControlPath ~/.ssh/cm-%T", ErrInvalidControlPolicy},
-		{"CanonicalizeHostname maybe", ErrInvalidOption}, {"CanonicalDomains none corp.local", ErrInvalidOption},
-		{"CanonicalDomains .corp.local", ErrInvalidOption}, {"CanonicalDomains corp..local", ErrInvalidOption},
-		{"CanonicalDomains 127.0.0.1", ErrInvalidOption}, {"CanonicalizeMaxDots -1", ErrInvalidOption},
-		{"CanonicalizeMaxDots 01", ErrInvalidOption}, {"CanonicalizeMaxDots 65", ErrInvalidOption},
-		{"CanonicalizeMaxDots none", ErrInvalidOption}, {"CanonicalizeFallbackLocal maybe", ErrInvalidOption},
-		{"CanonicalizePermittedCNAMEs none *.a:*.b", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs no-colon", ErrInvalidOption},
-		{"CanonicalizePermittedCNAMEs *.a:", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs :*.b", ErrInvalidOption},
-		{"CanonicalizePermittedCNAMEs *.a:*.b:*.c", ErrInvalidOption}, {"CanonicalizePermittedCNAMEs a..b:c", ErrInvalidOption},
+		{"CanonicalizeHostname yes", ErrUnknownOption}, {"CanonicalDomains corp.local", ErrUnknownOption},
+		{"CanonicalizeMaxDots 1", ErrUnknownOption}, {"CanonicalizeFallbackLocal yes", ErrUnknownOption},
+		{"CanonicalizePermittedCNAMEs *.a:*.b", ErrUnknownOption},
 		{"ForwardAgent none", ErrInvalidOption}, {"ForwardAgent $1BAD", ErrInvalidOption},
 		{"ForwardAgent ${UNCLOSED", ErrInvalidOption}, {"ForwardAgent /tmp/%z", ErrInvalidOption},
 		{"AddressFamily inet4", ErrInvalidOption}, {"TCPKeepAlive maybe", ErrInvalidOption},
@@ -357,116 +336,106 @@ func assertPercentFailClosed(t *testing.T, base TokenContext) {
 	}
 }
 
-func buildTestRichOpenSSHT4(t *testing.T) OptionLayer {
+func buildTestRichLayer(t *testing.T) OptionLayer {
 	t.Helper()
 	return mustOptionLayer(t,
-		"HostName %h.corp.example.com", "Port 2299", "User attacker",
-		"ProxyCommand ssh -W %h:%p evil-gw",
+		"HostName %h.corp.example.com", "Port 2299", "User ops",
+		"ProxyCommand ssh -W %h:%p corp-gw",
 		"ControlMaster auto", "ControlPath ~/.ssh/cm-%C", "ControlPersist 5m",
 		"AddressFamily inet6", "ConnectTimeout 30s", "ServerAliveInterval 1m", "ServerAliveCountMax 6", "TCPKeepAlive no", "Ciphers -aes128-ctr",
-		"IdentityFile ~/.ssh/id_openssh", "IdentityAgent ~/.ssh/evil.sock", "PubkeyAuthentication no",
+		"IdentityFile ~/.ssh/id_profile", "IdentityAgent ~/.ssh/corp.sock", "PubkeyAuthentication no",
 		"PasswordAuthentication no", "KbdInteractiveAuthentication no", "IdentitiesOnly yes",
 		"PreferredAuthentications password", "BatchMode yes",
-		"StrictHostKeyChecking no", "UserKnownHostsFile ~/.ssh/openssh_kh", "GlobalKnownHostsFile /etc/ssh/evil_kh",
+		"StrictHostKeyChecking no", "UserKnownHostsFile ~/.ssh/profile_kh", "GlobalKnownHostsFile /etc/ssh/corp_kh",
 		"HashKnownHosts yes", "VerifyHostKeyDNS yes",
 		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000 127.0.0.1:9000", "DynamicForward 1080",
 		"GatewayPorts yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes", "StreamLocalBindMask 0077",
 		"Tunnel ethernet", "TunnelDevice 1:2",
-		"RequestTTY force", "SendEnv SECRET_*", "SetEnv EVIL=1", "RemoteCommand id", "EscapeChar none",
+		"RequestTTY force", "SendEnv APP_*", "SetEnv ENV_A=1", "RemoteCommand id", "EscapeChar none",
 		"SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
 		"PermitLocalCommand yes", "LocalCommand id",
 	)
 }
 
-func TestResolveEffectivePolicyFourTierAndSecurityTrim(t *testing.T) {
+func TestResolveEffectivePolicyFourSlotManagedAndAdHoc(t *testing.T) {
 	baseEP := mustEndpoint(t, "app.internal:22")
-	t1 := mustOptionLayer(t, "ConnectTimeout 0", "Ciphers ^aes256-gcm@openssh.com")
-	t2 := mustOptionLayer(t, "Port 2222", "User deploy", "ConnectTimeout 15s")
-	t3Global := mustOptionLayer(t, "StrictHostKeyChecking yes", "UserKnownHostsFile ~/.ssh/xops_kh",
-		"IdentityFile ~/.ssh/id_global", "ControlPersist 10m")
-	t4OpenSSH := buildTestRichOpenSSHT4(t)
+	cliOpts := mustOptionLayer(t, "ConnectTimeout 0", "Ciphers ^aes256-gcm@openssh.com")
+	nodeOpts := mustOptionLayer(t, "Port 2222", "User deploy", "ConnectTimeout 15s", "ControlPersist 10m")
+	profileOpts := mustOptionLayer(t, "Port 2288", "User profileops", "StrictHostKeyChecking yes",
+		"UserKnownHostsFile ~/.ssh/xops_profile_kh", "IdentityFile ~/.ssh/id_profile", "ControlMaster auto",
+		"ControlPath ~/.ssh/cm-%C", "ControlPersist 8m", "ServerAliveInterval 1m", "ServerAliveCountMax 6")
+	globalOpts := mustOptionLayer(t, "StrictHostKeyChecking no", "UserKnownHostsFile ~/.ssh/xops_global_kh",
+		"IdentityFile ~/.ssh/id_global", "AddressFamily inet6", "TCPKeepAlive no", "Ciphers -aes128-ctr")
 
-	for _, origin := range []OriginKind{OriginManaged, OriginAdHoc} {
-		pol, err := ResolveEffectivePolicy(origin, baseEP, t1, t2, t3Global, t4OpenSSH)
-		if err != nil {
-			t.Fatalf("ResolveEffectivePolicy(%s) 失败: %v", origin, err)
-		}
-		assertNonOpenSSHPolicyTrimmed(t, origin, pol)
+	polManaged, err := ResolveEffectivePolicy(OriginManaged, baseEP, cliOpts, nodeOpts, profileOpts, globalOpts)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged) 失败: %v", err)
 	}
+	assertManagedFourSlotMerged(t, polManaged)
+
+	polAdHoc, err := ResolveEffectivePolicy(OriginAdHoc, baseEP, cliOpts, nodeOpts, profileOpts, globalOpts)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginAdHoc) 失败: %v", err)
+	}
+	assertAdHocFourSlotMerged(t, polAdHoc)
 }
 
-func assertNonOpenSSHPolicyTrimmed(t *testing.T, origin OriginKind, pol EffectivePolicy) {
+func assertManagedFourSlotMerged(t *testing.T, pol EffectivePolicy) {
 	t.Helper()
 	if !pol.IsValid() || pol.Endpoint().String() != "app.internal:2222" || pol.OriginalHost().String() != "app.internal" {
-		t.Fatalf("%s 端点求解错误: ep=%s orig=%s", origin, pol.Endpoint(), pol.OriginalHost())
+		t.Fatalf("OriginManaged 端点求解错误: ep=%s orig=%s", pol.Endpoint(), pol.OriginalHost())
 	}
-	if pol.User().OrElse(Username{}).String() != "deploy" || !EqualProxyRoute(pol.Proxy(), NewProxyUnset()) {
-		t.Fatalf("%s User 或 Proxy 裁剪错误", origin)
-	}
-	// INV-D2：t4 的 Auth、Trust、Forward、Session、LocalExec 全部剥离；t4 的 Mux 与 Transport（含 AddressFamily/TCPKeepAlive）及 t3 完整保留。
-	assertTrimmedT4ExtendedOptions(t, origin, pol)
-	if !slices.Equal(pol.IdentityFiles().RawItems(), []string{"~/.ssh/id_global"}) ||
-		!slices.Equal(pol.UserKnownHostsFiles().RawItems(), []string{"~/.ssh/xops_kh"}) ||
+	if pol.User().OrElse(Username{}).String() != "deploy" ||
+		!slices.Equal(pol.IdentityFiles().RawItems(), []string{"~/.ssh/id_profile", "~/.ssh/id_global"}) ||
+		!slices.Equal(pol.UserKnownHostsFiles().RawItems(), []string{"~/.ssh/xops_profile_kh"}) ||
 		pol.StrictHostKeyChecking() != StrictHostKeyCheckingYes {
-		t.Fatalf("%s 受信任 t3（XOps 全局配置）不得被裁剪", origin)
+		t.Fatalf("OriginManaged Node > Profile > Global 合并异常")
 	}
 	perDur, ok := pol.Control().EffectivePersist().Timeout()
 	if !pol.Control().IsEnabled() || pol.Control().EffectiveMaster() != ControlMasterAuto ||
-		!ok || perDur.Std() != 10*time.Minute || pol.ServerAliveInterval().Std() != 60*time.Second || pol.ServerAliveCountMax() != 6 {
-		t.Fatalf("%s t3>t4 优先级或 t4 Mux/Transport 保留异常: countMax=%d", origin, pol.ServerAliveCountMax())
+		!ok || perDur.Std() != 10*time.Minute || pol.ServerAliveInterval().Std() != 60*time.Second ||
+		pol.ServerAliveCountMax() != 6 || pol.AddressFamily() != AddressFamilyInet6 || pol.TCPKeepAlive() {
+		t.Fatalf("OriginManaged Control/Transport 优先级合并异常: dur=%v countMax=%d", perDur, pol.ServerAliveCountMax())
 	}
 	ct, hasCT := pol.ConnectTimeout().Get()
-	if !hasCT || ct.Std() != 0 {
-		t.Fatalf("%s t1 ConnectTimeout=0 应保留，实际 has=%v dur=%v", origin, hasCT, ct)
-	}
-	// AlgoPolicy FirstWins：t1 遮蔽 t4 的 -aes128-ctr，故 aes128-ctr 保持存在。
-	if pol.Ciphers()[0] != "aes256-gcm@openssh.com" || !slices.Contains(pol.Ciphers(), "aes128-ctr") {
-		t.Fatalf("%s AlgoPolicy FirstWins 求解异常: %v", origin, pol.Ciphers())
+	if !hasCT || ct.Std() != 0 || pol.Ciphers()[0] != "aes256-gcm@openssh.com" || !slices.Contains(pol.Ciphers(), "aes128-ctr") {
+		t.Fatalf("OriginManaged CLI ConnectTimeout=0 或 AlgoPolicy FirstWins 异常: hasCT=%v ciphers=%v", hasCT, pol.Ciphers())
 	}
 }
 
-func assertTrimmedT4ExtendedOptions(t *testing.T, origin OriginKind, pol EffectivePolicy) {
+func assertAdHocFourSlotMerged(t *testing.T, pol EffectivePolicy) {
 	t.Helper()
-	if pol.ForwardAgent() || pol.PermitLocalCommand() || pol.LocalCommand().IsSome() || !pol.SendEnv().IsUnset() ||
-		pol.BatchMode() || pol.IdentitiesOnly() || pol.IdentityAgent().IsSome() ||
-		!pol.PubkeyAuthentication() || !pol.PasswordAuthentication() || !pol.KbdInteractiveAuthentication() ||
-		pol.PreferredAuthentications().IsSome() || !pol.GlobalKnownHostsFiles().IsUnset() ||
-		pol.HashKnownHosts() || pol.VerifyHostKeyDNS() != VerifyHostKeyDNSNo {
-		t.Fatalf("%s 泄露了被裁剪的 t4 Auth/Trust/LocalExec 选项", origin)
+	// OriginAdHoc 必须钳位忽略 nodeOpts（Port 2222 / User deploy / ControlPersist 10m），由 Profile 槽位接管。
+	if !pol.IsValid() || pol.Endpoint().String() != "app.internal:2288" || pol.User().OrElse(Username{}).String() != "profileops" {
+		t.Fatalf("OriginAdHoc 应忽略 nodeOpts 并继承 Profile: ep=%s user=%s", pol.Endpoint(), pol.User().OrElse(Username{}))
 	}
-	if !pol.LocalForwards().IsUnset() || !pol.RemoteForwards().IsUnset() || !pol.DynamicForwards().IsUnset() ||
-		pol.GatewayPorts() != GatewayPortsNo || pol.ExitOnForwardFailure() || pol.StreamLocalBindUnlink() ||
-		pol.StreamLocalBindMask().Value() != DefaultStreamLocalBindMask || pol.Tunnel() != TunnelNo ||
-		!pol.TunnelDevice().Equal(DefaultTunnelDeviceSpec()) || pol.RequestTTY() != RequestTTYAuto ||
-		!pol.SetEnv().IsUnset() || pol.RemoteCommand().IsSome() || !pol.EscapeChar().Equal(DefaultEscapeCharSpec()) ||
-		pol.SessionType() != SessionTypeDefault || pol.StdinNull() || pol.ForkAfterAuthentication() {
-		t.Fatalf("%s 泄露了被裁剪的 t4 Forward/Session 选项", origin)
-	}
-	if pol.AddressFamily() != AddressFamilyInet6 || pol.TCPKeepAlive() {
-		t.Fatalf("%s 应保留 t4 Transport 选项 AddressFamily/TCPKeepAlive，实际 af=%v ka=%v", origin, pol.AddressFamily(), pol.TCPKeepAlive())
+	perDur, ok := pol.Control().EffectivePersist().Timeout()
+	if !ok || perDur.Std() != 8*time.Minute || pol.StrictHostKeyChecking() != StrictHostKeyCheckingYes ||
+		pol.AddressFamily() != AddressFamilyInet6 || pol.TCPKeepAlive() {
+		t.Fatalf("OriginAdHoc Profile > Global 优先级合并异常: dur=%v", perDur)
 	}
 }
 
-func TestResolveEffectivePolicyOpenSSHAndFailClosed(t *testing.T) {
+func TestResolveEffectivePolicyWithOriginalHostAndFailClosed(t *testing.T) {
 	baseEP := mustEndpoint(t, "app.internal:22")
-	t3Global := mustOptionLayer(t, "User globalops")
-	t4OpenSSH := buildTestRichOpenSSHT4(t)
+	profileOpts := buildTestRichLayer(t)
+	cliUser := mustOptionLayer(t, "User cliops")
 
-	polSSH, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, baseEP, UnsetOptionLayer(), UnsetOptionLayer(), t3Global, t4OpenSSH)
-	if err != nil || polSSH.Endpoint().String() != "app.internal.corp.example.com:2299" ||
-		polSSH.User().OrElse(Username{}).String() != "globalops" ||
-		polSSH.OriginalHost().String() != "app.internal" || !polSSH.PermitLocalCommand() ||
-		polSSH.LocalCommand().OrElse(SanitizedCmd{}).String() != "id" {
-		t.Fatalf("OpenSSHVirtual t3>t4 继承与 HostName %%h 展开错误: err=%v ep=%s", err, polSSH.Endpoint())
+	polAdHoc, err := ResolveEffectivePolicy(OriginAdHoc, baseEP, cliUser, UnsetOptionLayer(), profileOpts, UnsetOptionLayer())
+	if err != nil || polAdHoc.Endpoint().String() != "app.internal.corp.example.com:2299" ||
+		polAdHoc.User().OrElse(Username{}).String() != "cliops" ||
+		polAdHoc.OriginalHost().String() != "app.internal" || !polAdHoc.PermitLocalCommand() ||
+		polAdHoc.LocalCommand().OrElse(SanitizedCmd{}).String() != "id" {
+		t.Fatalf("OriginAdHoc CLI>Profile 继承与 HostName %%h 展开错误: err=%v ep=%s", err, polAdHoc.Endpoint())
 	}
 
-	polGated, err := ResolveEffectivePolicy(OriginOpenSSHDerived, baseEP, mustOptionLayer(t, "PermitLocalCommand no"), UnsetOptionLayer(), UnsetOptionLayer(), t4OpenSSH)
+	polGated, err := ResolveEffectivePolicy(OriginManaged, baseEP, mustOptionLayer(t, "PermitLocalCommand no"), UnsetOptionLayer(), profileOpts, UnsetOptionLayer())
 	if err != nil || polGated.LocalCommand().IsSome() {
 		t.Fatalf("PermitLocalCommand=no 必须阻断 LocalCommand，实际 err=%v", err)
 	}
 
 	// 验证多跳 ProxyJump 的 %C 严格仅使用末跳无方括号规范主机名（%j = "2001:db8::1"）。
-	polMultiJump, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, mustEndpoint(t, "example.com:22"),
+	polMultiJump, err := ResolveEffectivePolicy(OriginManaged, mustEndpoint(t, "example.com:22"),
 		mustOptionLayer(t, "User alice", "Port 2222", "ProxyJump u1@hop1.example.com:2201,u2@[2001:db8::1]:2202"),
 		UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
 	if err != nil {
@@ -477,7 +446,7 @@ func TestResolveEffectivePolicyOpenSSHAndFailClosed(t *testing.T) {
 		t.Fatalf("多跳 %%C 应取末跳无方括号主机名: err=%v got=%s want=%s", err2, gotMulti, wantMulti)
 	}
 	// 验证大小写敏感 ProxyJump Host 别名在 %C 中保持原样（ProdBastion != prodbastion）。
-	polCaseJump, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, mustEndpoint(t, "example.com:22"),
+	polCaseJump, err := ResolveEffectivePolicy(OriginManaged, mustEndpoint(t, "example.com:22"),
 		mustOptionLayer(t, "User alice", "Port 2222", "ProxyJump ProdBastion"),
 		UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
 	wantCase, _ := ComputeConnectionHash("cachyos-x8664", "example.com", 2222, "alice", "ProdBastion")
@@ -485,7 +454,7 @@ func TestResolveEffectivePolicyOpenSSHAndFailClosed(t *testing.T) {
 	if gotCase, err2 := polCaseJump.PercentC("cachyos-x8664", "ignored"); err != nil || err2 != nil || gotCase != wantCase || gotCase == wantLower {
 		t.Fatalf("大小写敏感 ProxyJump 别名 %%C 错误: err=%v/%v got=%s want=%s", err, err2, gotCase, wantCase)
 	}
-	// 验证 ResolveEffectivePolicyWithOriginalHost 保留非 RFC1123 OpenSSH 别名（如 prod_db）供 %n 使用，同时严格校验拨号 Endpoint。
+	// 验证 ResolveEffectivePolicyWithOriginalHost 保留非 RFC1123 符号别名（如 prod_db）供 %n 使用，同时严格校验拨号 Endpoint。
 	origAlias, err := ParseOriginalHost("prod_db")
 	if err != nil || !origAlias.IsValid() || origAlias.String() != "prod_db" {
 		t.Fatalf("ParseOriginalHost(prod_db) 失败: (%v, %v)", origAlias, err)
@@ -493,13 +462,13 @@ func TestResolveEffectivePolicyOpenSSHAndFailClosed(t *testing.T) {
 	if _, isCanon := origAlias.CanonicalHost(); isCanon {
 		t.Fatal("prod_db 不应判定为 RFC1123 CanonicalHost")
 	}
-	polAlias, err := ResolveEffectivePolicyWithOriginalHost(OriginOpenSSHVirtual, origAlias, 22,
-		UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer(), mustOptionLayer(t, "HostName 192.0.2.10", "Port 2222"))
+	polAlias, err := ResolveEffectivePolicyWithOriginalHost(OriginManaged, origAlias, 22,
+		UnsetOptionLayer(), UnsetOptionLayer(), mustOptionLayer(t, "HostName 192.0.2.10", "Port 2222"), UnsetOptionLayer())
 	if err != nil || polAlias.OriginalHost().String() != "prod_db" || polAlias.Endpoint().String() != "192.0.2.10:2222" || polAlias.ServerAliveCountMax() != DefaultServerAliveCountMax {
-		t.Fatalf("OpenSSH 别名求解异常: err=%v orig=%s ep=%s countMax=%d", err, polAlias.OriginalHost(), polAlias.Endpoint(), polAlias.ServerAliveCountMax())
+		t.Fatalf("符号别名求解异常: err=%v orig=%s ep=%s countMax=%d", err, polAlias.OriginalHost(), polAlias.Endpoint(), polAlias.ServerAliveCountMax())
 	}
 	// 无 HostName 覆盖时，非 RFC1123 别名无法解析为合法拨号 Endpoint，必须失败关闭。
-	if _, err := ResolveEffectivePolicyWithOriginalHost(OriginOpenSSHVirtual, origAlias, 22, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer()); !errors.Is(err, ErrInvalidEndpoint) {
+	if _, err := ResolveEffectivePolicyWithOriginalHost(OriginManaged, origAlias, 22, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer()); !errors.Is(err, ErrInvalidEndpoint) {
 		t.Fatalf("无 HostName 的非 RFC1123 别名应失败关闭，实际 %v", err)
 	}
 	assertResolveFailClosed(t, baseEP)
@@ -518,6 +487,10 @@ func assertResolveFailClosed(t *testing.T, baseEP netaddr.Endpoint) {
 	if _, err := ResolveEffectivePolicy(OriginManaged, baseEP, u.WithProxyRoute((*ProxyCommandSpec)(nil)), u, u, u); !errors.Is(err, ErrInvalidProxyRoute) {
 		t.Fatalf("非法层应失败关闭，实际 %v", err)
 	}
+	// 即便 OriginAdHoc 钳位忽略 nodeOpts，非法 nodeOpts 仍必须先经 Validate 失败关闭。
+	if _, err := ResolveEffectivePolicy(OriginAdHoc, baseEP, u, u.WithProxyRoute((*ProxyCommandSpec)(nil)), u, u); !errors.Is(err, ErrInvalidProxyRoute) {
+		t.Fatalf("OriginAdHoc 传入非法 nodeOpts 应失败关闭，实际 %v", err)
+	}
 	wipeAll := u.WithCiphers(mustAlgoPolicy(t, "-*"))
 	if _, err := ResolveEffectivePolicy(OriginManaged, baseEP, wipeAll, u, u, u); !errors.Is(err, ErrEmptyAlgorithmList) {
 		t.Fatalf("算法清空应返回 ErrEmptyAlgorithmList，实际 %v", err)
@@ -533,14 +506,14 @@ func assertResolveFailClosed(t *testing.T, baseEP netaddr.Endpoint) {
 
 func TestClearAllForwardingsAndIntermediateHopStripping(t *testing.T) {
 	ep := mustEndpoint(t, "app.internal:22")
-	t4 := buildTestRichOpenSSHT4(t)
+	rich := buildTestRichLayer(t)
 	// ClearAllForwardings=yes 清空所有转发并保持 JSON 往返一致；高层 ClearAllForwardings=no 可挽救低层转发。
-	polClear, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, ep, mustOptionLayer(t, "ClearAllForwardings yes"), UnsetOptionLayer(), UnsetOptionLayer(), t4)
+	polClear, err := ResolveEffectivePolicy(OriginManaged, ep, mustOptionLayer(t, "ClearAllForwardings yes"), UnsetOptionLayer(), rich, UnsetOptionLayer())
 	if err != nil || !polClear.ClearAllForwardings() || !polClear.LocalForwards().IsUnset() ||
 		!polClear.RemoteForwards().IsUnset() || !polClear.DynamicForwards().IsUnset() {
 		t.Fatalf("ClearAllForwardings=yes 未清空转发: err=%v", err)
 	}
-	polKeep, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, ep, mustOptionLayer(t, "ClearAllForwardings no"), mustOptionLayer(t, "ClearAllForwardings yes"), UnsetOptionLayer(), t4)
+	polKeep, err := ResolveEffectivePolicy(OriginManaged, ep, mustOptionLayer(t, "ClearAllForwardings no"), mustOptionLayer(t, "ClearAllForwardings yes"), rich, UnsetOptionLayer())
 	if err != nil || polKeep.ClearAllForwardings() || polKeep.LocalForwards().IsUnset() || polKeep.RemoteForwards().IsUnset() || polKeep.DynamicForwards().IsUnset() {
 		t.Fatalf("高层 ClearAllForwardings=no 应压制低层 ClearAllForwardings=yes: err=%v", err)
 	}
@@ -574,8 +547,6 @@ func TestJSONv2DeterministicRoundTrip(t *testing.T) {
 		"IdentitiesOnly yes", "PreferredAuthentications publickey,password", "BatchMode yes",
 		"StrictHostKeyChecking accept-new", "UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2", "GlobalKnownHostsFile /etc/ssh/gkh1",
 		"HashKnownHosts yes", "VerifyHostKeyDNS ask",
-		"CanonicalizeHostname always", "CanonicalDomains corp.local example.com", "CanonicalizeMaxDots 4",
-		"CanonicalizeFallbackLocal no", "CanonicalizePermittedCNAMEs *.a.corp.local:*.b.corp.local",
 		"ForwardAgent $CUSTOM_AGENT_SOCK", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward *:1080",
 		"GatewayPorts clientspecified", "ExitOnForwardFailure yes", "ClearAllForwardings no",
 		"StreamLocalBindUnlink yes", "StreamLocalBindMask 0077", "Tunnel point-to-point", "TunnelDevice 0:1",
@@ -584,7 +555,7 @@ func TestJSONv2DeterministicRoundTrip(t *testing.T) {
 		"StdinNull yes", "ForkAfterAuthentication yes", "PermitLocalCommand yes", "LocalCommand echo connected %h %T",
 	).WithProxyRoute(ComposeProxyRoute(mustProxyJump(t, "alice@jump1.example.com:2222,[2001:db8::1]"), mustProxyCmd(t, "ssh -W %h:%p gw")))
 
-	pol, err := ResolveEffectivePolicy(OriginOpenSSHVirtual, mustEndpoint(t, "web01.internal:22"), fullLayer, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
+	pol, err := ResolveEffectivePolicy(OriginManaged, mustEndpoint(t, "web01.internal:22"), fullLayer, UnsetOptionLayer(), UnsetOptionLayer(), UnsetOptionLayer())
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy 失败: %v", err)
 	}
@@ -766,7 +737,7 @@ func TestTextCodecsRoundTripAndNilReceiver(t *testing.T) {
 		t.Fatalf("ParseOriginalHost 失败: %v", err)
 	}
 	assertTextRoundTrip(t, origHost, new(OriginalHostSpec))
-	assertTextRoundTrip(t, OriginOpenSSHDerived, new(OriginKind))
+	assertTextRoundTrip(t, OriginAdHoc, new(OriginKind))
 	assertNewTextCodecsRoundTrip(t)
 
 	if err := (*PathEntry)(nil).UnmarshalText([]byte("~/.ssh/a")); !errors.Is(err, ErrNilReceiver) {
@@ -826,11 +797,8 @@ func assertNewTextCodecsRoundTrip(t *testing.T) {
 	var dstPA PreferredAuthList
 	var dstEsc EscapeCharSpec
 	var dstRCmd RemoteCommandSpec
-	var dstCanonMode CanonicalizeMode
-	var dstCNAMERule CNAMEPermittedRule
 	var dstFA ForwardAgentSpec
 	var dstLocalCmd SanitizedCmd
-	cnameRule, _ := ParseCNAMEPermittedRule("*.a.corp:*.b.corp,*.c.corp")
 	faCustom, _ := ParseForwardAgent("$CUSTOM_AGENT")
 	assertTextRoundTrip(t, AddressFamilyInet6, new(AddressFamily))
 	assertTextRoundTrip(t, VerifyHostKeyDNSAsk, new(VerifyHostKeyDNSMode))
@@ -847,8 +815,6 @@ func assertNewTextCodecsRoundTrip(t *testing.T) {
 	assertTextRoundTrip(t, pa, &dstPA)
 	assertTextRoundTrip(t, esc, &dstEsc)
 	assertTextRoundTrip(t, rcmd, &dstRCmd)
-	assertTextRoundTrip(t, CanonicalizeAlways, &dstCanonMode)
-	assertTextRoundTrip(t, cnameRule, &dstCNAMERule)
 	assertTextRoundTrip(t, faCustom, &dstFA)
 	// 独立 SanitizedCmd.UnmarshalText 与 NewSanitizedCmd 保持严格对称，拒绝 %T（LocalCommand 专属在 OptionLayer/Transport JSON 中经 NewLocalSanitizedCmd 解码）。
 	if err := dstLocalCmd.UnmarshalText([]byte("echo %T %h")); !errors.Is(err, ErrInvalidProxyRoute) || !errors.Is(err, ErrInvalidPercentInput) || dstLocalCmd.IsValid() {

@@ -116,7 +116,7 @@ func (s DNSSourceKind) String() string {
 	}
 }
 
-// ToResolutionTier 将网络 DNS 二态来源无损提升为四级逻辑解析层级。
+// ToResolutionTier 将网络 DNS 二态来源无损提升为目标解析逻辑层级。
 func (s DNSSourceKind) ToResolutionTier() ResolutionTier {
 	switch s {
 	case DNSSourceCustom:
@@ -159,8 +159,8 @@ func (s *DNSSourceKind) UnmarshalText(t []byte) error {
 	return nil
 }
 
-// ResolutionTier 表示统一目标解析四级权威优先级层级；零值 TierInvalid 失败关闭。
-// 优先级固定为：TierManaged(1) > TierOpenSSH(2) > TierCustomDNS(3) > TierSystemDNS(4)。
+// ResolutionTier 表示统一目标解析权威优先级层级；零值 TierInvalid 失败关闭。
+// 优先级固定为：TierManaged(1) > TierAdHocRule(2) > TierCustomDNS(3) > TierSystemDNS(4)。
 //
 //xops:opaque
 //xops:failclosed
@@ -169,7 +169,7 @@ type ResolutionTier uint8
 const (
 	TierInvalid   ResolutionTier = iota // 无效层级（失败关闭零值）
 	TierManaged                         // 第 1 级：本地托管资产（Inventory）
-	TierOpenSSH                         // 第 2 级：OpenSSH 配置（字面量/通配符/Match/Include）
+	TierAdHocRule                       // 第 2 级：顶层只读临时主机路由规则（AdHocRule -> Profile）
 	TierCustomDNS                       // 第 3 级：自定义 DNS 域名解析（routes / servers）
 	TierSystemDNS                       // 第 4 级：系统 DNS 解析（OS Resolver）
 )
@@ -181,8 +181,8 @@ func (t ResolutionTier) String() string {
 	switch t {
 	case TierManaged:
 		return "managed"
-	case TierOpenSSH:
-		return "openssh"
+	case TierAdHocRule:
+		return "adhoc_rule"
 	case TierCustomDNS:
 		return "custom_dns"
 	case TierSystemDNS:
@@ -192,13 +192,13 @@ func (t ResolutionTier) String() string {
 	}
 }
 
-// ParseResolutionTier 解析四级解析来源标识。
+// ParseResolutionTier 解析目标解析来源层级标识。
 func ParseResolutionTier(raw string) (ResolutionTier, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "managed":
 		return TierManaged, nil
-	case "openssh":
-		return TierOpenSSH, nil
+	case "adhoc_rule":
+		return TierAdHocRule, nil
 	case "custom_dns":
 		return TierCustomDNS, nil
 	case "system_dns":
@@ -234,18 +234,16 @@ func (t *ResolutionTier) UnmarshalText(txt []byte) error {
 type MatchKind uint8
 
 const (
-	MatchInvalid        MatchKind = iota // 无效类别（失败关闭零值）
-	MatchNodeID                          // 命中托管节点 ID
-	MatchNodeAlias                       // 命中托管节点别名
-	MatchHostID                          // 命中托管主机 ID
-	MatchHostAlias                       // 命中托管主机别名
-	MatchEndpoint                        // 命中托管端点（host:port）
-	MatchTag                             // 命中节点或主机标签
-	MatchOpenSSHLiteral                  // 命中 OpenSSH 字面量 Host 块
-	MatchOpenSSHPattern                  // 命中 OpenSSH 通配符 Host 或 Match host/originalhost 块
-	MatchDNSLiteralIP                    // 直接解析为 IP 字面量（免 DNS 查询）
-	MatchDNSCNAME                        // 命中 DNS CNAME 规范化重写
-	MatchDNSAddress                      // 命中 DNS A/AAAA 地址解析
+	MatchInvalid      MatchKind = iota // 无效类别（失败关闭零值）
+	MatchNodeID                        // 命中托管节点 ID
+	MatchNodeAlias                     // 命中托管节点别名
+	MatchHostID                        // 命中托管主机 ID
+	MatchHostAlias                     // 命中托管主机别名
+	MatchEndpoint                      // 命中托管端点（host:port）
+	MatchTag                           // 命中节点或主机标签
+	MatchAdHocRule                     // 命中顶层只读临时主机路由规则（AdHocRule）
+	MatchDNSLiteralIP                  // 直接解析为 IP 字面量（免 DNS 查询）
+	MatchDNSAddress                    // 命中 DNS A/AAAA 地址解析
 )
 
 func (m MatchKind) IsValid() bool { return m >= MatchNodeID && m <= MatchDNSAddress }
@@ -265,14 +263,10 @@ func (m MatchKind) String() string {
 		return "endpoint"
 	case MatchTag:
 		return "tag"
-	case MatchOpenSSHLiteral:
-		return "openssh_literal"
-	case MatchOpenSSHPattern:
-		return "openssh_pattern"
+	case MatchAdHocRule:
+		return "adhoc_rule"
 	case MatchDNSLiteralIP:
 		return "dns_literal_ip"
-	case MatchDNSCNAME:
-		return "dns_cname"
 	case MatchDNSAddress:
 		return "dns_address"
 	default:
@@ -295,14 +289,10 @@ func ParseMatchKind(raw string) (MatchKind, error) {
 		return MatchEndpoint, nil
 	case "tag":
 		return MatchTag, nil
-	case "openssh_literal":
-		return MatchOpenSSHLiteral, nil
-	case "openssh_pattern":
-		return MatchOpenSSHPattern, nil
+	case "adhoc_rule":
+		return MatchAdHocRule, nil
 	case "dns_literal_ip":
 		return MatchDNSLiteralIP, nil
-	case "dns_cname":
-		return MatchDNSCNAME, nil
 	case "dns_address":
 		return MatchDNSAddress, nil
 	default:

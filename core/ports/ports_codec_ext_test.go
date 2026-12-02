@@ -68,30 +68,7 @@ func TestStoreAndLocalFSJSONCodecs(t *testing.T) {
 		`{"status":"applied_not_durable"}`,
 	)
 
-	ep, _ := netaddr.ParseEndpoint("192.0.2.10:2222")
-	user, _ := option.ParseUsername("deploy")
-	jumpProxy, err := option.ParseProxyJump("bastion.example.test:2222")
-	if err != nil {
-		t.Fatalf("ParseProxyJump 失败: %v", err)
-	}
-	layer, err := option.ParseOptionLayer("ConnectTimeout 15", "StrictHostKeyChecking yes")
-	if err != nil {
-		t.Fatalf("ParseOptionLayer 失败: %v", err)
-	}
-	vh, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias:      "prod-web",
-		SourceFile: "/home/ops/.ssh/config",
-		Endpoint:   algebraic.Some(ep),
-		User:       algebraic.Some(user),
-		Proxy:      jumpProxy,
-		Layer:      layer,
-	})
-	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost 失败: %v", err)
-	}
-	assertJSONRoundTrip(t, "OpenSSHVirtualHost(populated)", vh,
-		`{"alias":"prod-web","extra":true}`,
-	)
+	verifyFileImportOptionsCodecs(t)
 
 	lim, _ := ports.NewReadLimits(4096)
 	assertJSONRoundTrip(t, "ReadLimits", lim,
@@ -99,6 +76,65 @@ func TestStoreAndLocalFSJSONCodecs(t *testing.T) {
 		`{"max_bytes":-5}`,
 		`{"max_bytes":4096,"extra":1}`,
 	)
+}
+
+func verifyFileImportOptionsCodecs(t *testing.T) {
+	t.Helper()
+	var zeroOpts ports.FileImportOptions
+	if zeroOpts.IsValid() || !zeroOpts.IsZero() || zeroOpts.FollowIncludes() || zeroOpts.SyncSourceKey() != "" {
+		t.Fatalf("零值 FileImportOptions 必须 fail-closed 无效: %+v", zeroOpts)
+	}
+	if _, err := jsonv2.Marshal(zeroOpts, jsonv2.Deterministic(true)); err == nil {
+		t.Fatal("零值 FileImportOptions Marshal 必须失败关闭")
+	}
+	defOpts := ports.DefaultFileImportOptions()
+	emptyOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{})
+	if err != nil || !defOpts.IsValid() || defOpts.IsZero() || defOpts.FollowIncludes() || defOpts.SyncSourceKey() != "" || !defOpts.Equal(emptyOpts) {
+		t.Fatalf("DefaultFileImportOptions/空规格构造异常: def=%+v empty=%+v err=%v", defOpts, emptyOpts, err)
+	}
+	rawDef, err := jsonv2.Marshal(defOpts, jsonv2.Deterministic(true))
+	if err != nil || string(rawDef) != `{}` {
+		t.Fatalf("默认 FileImportOptions JSON 须经 omitzero 编码为 {}，实际: raw=%s err=%v", rawDef, err)
+	}
+	var gotDef ports.FileImportOptions
+	if err := jsonv2.Unmarshal(rawDef, &gotDef); err != nil || !gotDef.Equal(defOpts) {
+		t.Fatalf("默认 FileImportOptions JSON 往返失败: got=%+v err=%v", gotDef, err)
+	}
+	fullOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
+		FollowIncludes: true,
+		SyncSourceKey:  "  /home/ops/.ssh/config  ",
+	})
+	if err != nil || !fullOpts.FollowIncludes() || fullOpts.SyncSourceKey() != "/home/ops/.ssh/config" || fullOpts.Equal(defOpts) {
+		t.Fatalf("NewFileImportOptions(full) 异常: (%+v, %v)", fullOpts, err)
+	}
+	rawFull, err := jsonv2.Marshal(fullOpts, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("FileImportOptions(full) Marshal 失败: %v", err)
+	}
+	var gotFull ports.FileImportOptions
+	if err := jsonv2.Unmarshal(rawFull, &gotFull); err != nil || !gotFull.Equal(fullOpts) {
+		t.Fatalf("FileImportOptions(full) JSON 往返失败: got=%+v err=%v", gotFull, err)
+	}
+	verifyFileImportOptionsRejections(t)
+}
+
+func verifyFileImportOptionsRejections(t *testing.T) {
+	t.Helper()
+	maxKey := strings.Repeat("k", 1024)
+	if okMax, mErr := ports.NewFileImportOptions(ports.FileImportOptionsSpec{SyncSourceKey: maxKey}); mErr != nil || okMax.SyncSourceKey() != maxKey {
+		t.Fatalf("1024B SyncSourceKey 须放行: err=%v", mErr)
+	}
+	for i, badKey := range []string{"   ", "\t", "bad\nkey", "bad\x1b[31m", "bad\u202ekey", string([]byte{0xff}), strings.Repeat("k", 1025)} {
+		if _, bErr := ports.NewFileImportOptions(ports.FileImportOptionsSpec{SyncSourceKey: badKey}); !errors.Is(bErr, ports.ErrInvalidArgument) {
+			t.Fatalf("非法 SyncSourceKey #%d 须返回 ErrInvalidArgument，实际: %v", i, bErr)
+		}
+	}
+	for _, badJSON := range []string{`null`, `{"sync_source_key":"   "}`, `{"sync_source_key":"bad\nkey"}`, `{"follow_includes":true,"extra":1}`} {
+		var dst ports.FileImportOptions
+		if uErr := jsonv2.Unmarshal([]byte(badJSON), &dst); uErr == nil || dst.IsValid() {
+			t.Fatalf("FileImportOptions 须拒绝非法 JSON %s，实际 err=%v valid=%v", badJSON, uErr, dst.IsValid())
+		}
+	}
 }
 
 func TestVaultTransportAndRemoteFSJSONCodecs(t *testing.T) {

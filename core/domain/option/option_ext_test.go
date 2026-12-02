@@ -51,12 +51,8 @@ var (
 	_ textFullCodec      = (*option.PreferredAuthList)(nil)
 	_ textFullCodec      = (*option.EscapeCharSpec)(nil)
 	_ textFullCodec      = (*option.RemoteCommandSpec)(nil)
-	_ textFullCodec      = (*option.CanonicalizeMode)(nil)
-	_ textFullCodec      = (*option.CNAMEPermittedRule)(nil)
 	_ textFullCodec      = (*option.ForwardAgentSpec)(nil)
 	_ jsonFullCodec      = (*option.ForwardAgentSpec)(nil)
-	_ jsonFullCodec      = (*option.CanonicalDomains)(nil)
-	_ jsonFullCodec      = (*option.CanonicalizePermittedCNAMEs)(nil)
 	_ jsonFullCodec      = (*option.PathList)(nil)
 	_ jsonFullCodec      = (*option.KnownHostsList)(nil)
 	_ jsonFullCodec      = (*option.AlgoPolicy)(nil)
@@ -107,13 +103,9 @@ func TestExternalValueReceiverCodecs(_ *testing.T) {
 	assertValueTextCodec[option.PreferredAuthList]()
 	assertValueTextCodec[option.EscapeCharSpec]()
 	assertValueTextCodec[option.RemoteCommandSpec]()
-	assertValueTextCodec[option.CanonicalizeMode]()
-	assertValueTextCodec[option.CNAMEPermittedRule]()
 	assertValueTextCodec[option.ForwardAgentSpec]()
 
 	assertValueJSONCodec[option.ForwardAgentSpec]()
-	assertValueJSONCodec[option.CanonicalDomains]()
-	assertValueJSONCodec[option.CanonicalizePermittedCNAMEs]()
 	assertValueJSONCodec[option.PathList]()
 	assertValueJSONCodec[option.KnownHostsList]()
 	assertValueJSONCodec[option.AlgoPolicy]()
@@ -187,26 +179,36 @@ func TestExternalResolveEffectivePolicyEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEndpoint 失败: %v", err)
 	}
-	t1, err := option.ParseOptionLayer("Port 2222", "User dba")
+	cliOpts, err := option.ParseOptionLayer("Port 2222", "User dba")
 	if err != nil {
-		t.Fatalf("ParseOptionLayer(t1) 失败: %v", err)
+		t.Fatalf("ParseOptionLayer(cli) 失败: %v", err)
 	}
-	t3Global, err := option.ParseOptionLayer("StrictHostKeyChecking yes", "UserKnownHostsFile ~/.ssh/xops_pinned")
+	nodeOpts, err := option.ParseOptionLayer("BatchMode yes")
 	if err != nil {
-		t.Fatalf("ParseOptionLayer(t3) 失败: %v", err)
+		t.Fatalf("ParseOptionLayer(node) 失败: %v", err)
 	}
-	t4OpenSSH, err := option.ParseOptionLayer("ControlMaster auto", "ControlPath ~/.ssh/cm-%C", "ProxyJump bastion.example.com", "BatchMode yes")
+	profileOpts, err := option.ParseOptionLayer("ControlMaster auto", "ControlPath ~/.ssh/cm-%C", "ProxyJump bastion.example.com")
 	if err != nil {
-		t.Fatalf("ParseOptionLayer(t4) 失败: %v", err)
+		t.Fatalf("ParseOptionLayer(profile) 失败: %v", err)
 	}
-	pol, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, t1, option.UnsetOptionLayer(), t3Global, t4OpenSSH)
+	globalOpts, err := option.ParseOptionLayer("StrictHostKeyChecking yes", "UserKnownHostsFile ~/.ssh/xops_pinned")
 	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy 失败: %v", err)
+		t.Fatalf("ParseOptionLayer(global) 失败: %v", err)
 	}
-	if !pol.IsValid() || pol.Endpoint().String() != "db01.internal:2222" || !pol.Control().IsEnabled() {
-		t.Fatalf("外部调用求解结果异常: ep=%s ctrl=%v", pol.Endpoint(), pol.Control().IsEnabled())
+	polManaged, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, cliOpts, nodeOpts, profileOpts, globalOpts)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged) 失败: %v", err)
 	}
-	if pol.StrictHostKeyChecking() != option.StrictHostKeyCheckingYes || pol.BatchMode() || classifyProxyRouteExt(t, pol.Proxy()) != "unset" {
-		t.Fatalf("OriginManaged 应完整保留 t3 并严格裁剪 t4 的 ProxyJump 与 BatchMode")
+	if !polManaged.IsValid() || polManaged.Endpoint().String() != "db01.internal:2222" || !polManaged.Control().IsEnabled() ||
+		polManaged.StrictHostKeyChecking() != option.StrictHostKeyCheckingYes || !polManaged.BatchMode() ||
+		classifyProxyRouteExt(t, polManaged.Proxy()) != "jump:bastion.example.com" {
+		t.Fatalf("OriginManaged 外部求解结果异常: ep=%s ctrl=%v batch=%v", polManaged.Endpoint(), polManaged.Control().IsEnabled(), polManaged.BatchMode())
+	}
+	polAdHoc, err := option.ResolveEffectivePolicy(option.OriginAdHoc, ep, cliOpts, nodeOpts, profileOpts, globalOpts)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginAdHoc) 失败: %v", err)
+	}
+	if polAdHoc.BatchMode() || !polAdHoc.Control().IsEnabled() || polAdHoc.StrictHostKeyChecking() != option.StrictHostKeyCheckingYes {
+		t.Fatalf("OriginAdHoc 必须忽略 nodeOpts 并保留 profileOpts > globalOpts")
 	}
 }

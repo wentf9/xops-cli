@@ -3,19 +3,19 @@ package tck
 import (
 	"context"
 	"errors"
-	"github.com/wentf9/xops-cli/core/conc"
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/fsm"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/ports"
-	"github.com/wentf9/xops-cli/core/ports/tck/internal/tckutil"
 	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/fsm"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/core/ports/tck/internal/tckutil"
 )
 
 // FormatImporterFixture 描述 FormatImporter 契约测试夹具。
@@ -30,13 +30,18 @@ type FormatImporterFixture struct {
 	SourceName string
 }
 
-// OpenSSHConfigFixture 描述 OpenSSHConfigSource 契约测试夹具。
-type OpenSSHConfigFixture struct {
-	// NewSource 返回已加载测试配置（含至少 1 条虚拟主机）的 OpenSSHConfigSource。
-	NewSource func(t *testing.T) ports.OpenSSHConfigSource
-	// TargetHost 与 Endpoint 指定用于 ResolveTier4 的已知原始主机与规范化端点。
-	TargetHost option.OriginalHostSpec
-	Endpoint   netaddr.Endpoint
+// FileFormatImporterFixture 描述 FileFormatImporter 离线本地文件导入扩展契约测试夹具（ADR-021 §5.5）。
+type FileFormatImporterFixture struct {
+	// NewImporter 返回待测 FileFormatImporter 实例。
+	NewImporter func(t *testing.T) ports.FileFormatImporter
+	// ValidPath 指定存在的合法本地源文件路径。
+	ValidPath pathalg.LocalSourcePath
+	// InvalidPath 指定不存在或内容非法的本地源文件路径（可选）。
+	InvalidPath algebraic.Option[pathalg.LocalSourcePath]
+	// FollowIncludesPath 指定带本地 Include 的源文件路径（可选；未设时复用 ValidPath 校验 FollowIncludes=true）。
+	FollowIncludesPath algebraic.Option[pathalg.LocalSourcePath]
+	// SyncSourceKey 指定用于校验显式同步作用域键透传的非空键（为空时默认 "tck-sync-source"）。
+	SyncSourceKey string
 }
 
 // RunInventoryStoreSuite 验证任意 InventoryStore 实现的加载、CAS 提交、冲突拒绝、无效入参拦截与并发 CAS 竞争契约。
@@ -76,6 +81,21 @@ func RunInventoryStoreSuite(t *testing.T, newStore func(t *testing.T) ports.Inve
 		requireTrue(t, snap1.Revision().Equal(rev1) && graphsEqual(snap1.Graph(), g1), "重新加载必须严格反映已提交快照")
 		_, err = store.CommitCAS(ctx, snap0.Revision(), MustGraph(t, "stale"))
 		requireErrIs(t, err, ports.ErrRevisionConflict, "使用过期 Revision 必须返回 ErrRevisionConflict")
+	})
+	t.Run("RoundTripProfilesDefaultIdentityAndSyncSource", func(t *testing.T) {
+		ctx := context.Background()
+		store := newStore(t)
+		snap0, err := store.Load(ctx)
+		requireNoErr(t, err, "Load(rich-0)")
+		rich := MustRichGraph(t, "rich")
+		out, err := store.CommitCAS(ctx, snap0.Revision(), rich)
+		requireNoErr(t, err, "CommitCAS(rich)")
+		requireTrue(t, out.IsValid() && out.Applied() && out.Durable(), "富资产图提交必须返回 Committed 结果")
+		rev1, ok := out.Revision().Get()
+		requireTrue(t, ok && rev1.IsValid() && !rev1.Equal(snap0.Revision()), "富资产图提交后必须推进 Revision")
+		snap1, err := store.Load(ctx)
+		requireNoErr(t, err, "Load(rich-1)")
+		requireTrue(t, snap1.Revision().Equal(rev1) && graphsEqual(snap1.Graph(), rich), "重新加载必须完整保留 Profiles、DefaultIdentity、Node.IdentityRef/Profiles 与 SyncSource")
 	})
 	t.Run("ConcurrentCASOnlyOneWinner", func(t *testing.T) {
 		verifyConcurrentCAS(t, newStore)
@@ -202,39 +222,47 @@ func RunFormatImporterSuite(t *testing.T, fx FormatImporterFixture) {
 	})
 }
 
-// RunOpenSSHConfigSourceSuite 验证任意 OpenSSHConfigSource 实现的虚拟主机列举与 Tier-4 选项折叠契约。
-func RunOpenSSHConfigSourceSuite(t *testing.T, fx OpenSSHConfigFixture) {
+// RunFileFormatImporterSuite 验证任意 FileFormatImporter 实现的参数守卫、选项校验、ImportFile 与 ports.ImportFromFile 委托契约。
+func RunFileFormatImporterSuite(t *testing.T, fx FileFormatImporterFixture) {
 	t.Helper()
-	requireTrue(t, fx.NewSource != nil && fx.TargetHost.IsValid() && fx.Endpoint.IsValid(), "OpenSSHConfigFixture 缺少有效夹具字段")
-	t.Run("ListAndResolveTier4", func(t *testing.T) {
-		src := fx.NewSource(t)
-		var nilCtx context.Context
-		var zeroTarget option.OriginalHostSpec
-		var zeroEP netaddr.Endpoint
-		_, err := src.ListVirtualHosts(nilCtx)
-		requireErrIs(t, err, ports.ErrNilContext, "ListVirtualHosts(nil)")
-		_, err = src.ResolveTier4(nilCtx, fx.TargetHost, algebraic.Some(fx.Endpoint))
-		requireErrIs(t, err, ports.ErrNilContext, "ResolveTier4(nil)")
-		_, err = src.ResolveTier4(context.Background(), zeroTarget, algebraic.Some(fx.Endpoint))
-		requireErr(t, err, "ResolveTier4(zeroTarget)")
-		_, err = src.ResolveTier4(context.Background(), fx.TargetHost, algebraic.Some(zeroEP))
-		requireErr(t, err, "ResolveTier4(Some(zeroEndpoint))")
-		hosts, err := src.ListVirtualHosts(context.Background())
-		requireNoErr(t, err, "ListVirtualHosts")
-		requireTrue(t, len(hosts) > 0, "测试配置至少应解析出 1 条 OpenSSHVirtualHost")
-		for _, h := range hosts {
-			requireTrue(t, h.IsValid(), "列举出的每条 OpenSSHVirtualHost 均须有效")
-			jn, jErr := h.JumpNode()
-			requireNoErr(t, jErr, "JumpNode")
-			requireTrue(t, jn.IsValid(), "JumpNode 投影必须有效")
+	requireTrue(t, fx.NewImporter != nil && fx.ValidPath.IsValid(), "FileFormatImporterFixture 必须提供 NewImporter 与有效 ValidPath")
+	syncKey := fx.SyncSourceKey
+	if syncKey == "" {
+		syncKey = "tck-sync-source"
+	}
+	t.Run("ValidationAndImportFile", func(t *testing.T) {
+		imp := fx.NewImporter(t)
+		fmtName := imp.Format()
+		requireTrue(t, fmtName != "" && fmtName == strings.ToLower(strings.TrimSpace(fmtName)), "Format() 须返回规范小写非空格式名")
+		var (
+			nilCtx   context.Context
+			zeroPath pathalg.LocalSourcePath
+			zeroOpts ports.FileImportOptions
+		)
+		defOpts := ports.DefaultFileImportOptions()
+		_, err := imp.ImportFile(nilCtx, fx.ValidPath, defOpts)
+		requireErrIs(t, err, ports.ErrNilContext, "ImportFile(nil ctx)")
+		_, err = imp.ImportFile(context.Background(), zeroPath, defOpts)
+		requireErr(t, err, "ImportFile(zero path)")
+		_, err = imp.ImportFile(context.Background(), fx.ValidPath, zeroOpts)
+		requireErr(t, err, "ImportFile(zero opts)")
+		bundle, err := ports.ImportFromFile(context.Background(), imp, fx.ValidPath, defOpts)
+		requireNoErr(t, err, "ImportFromFile(default opts)")
+		requireTrue(t, bundle.IsValid() && bundle.SourceFormat() == fmtName, "ImportFromFile 结果须有效且 SourceFormat 与 Format() 一致")
+		incPath := fx.FollowIncludesPath.OrElse(fx.ValidPath)
+		requireTrue(t, incPath.IsValid(), "FollowIncludesPath 必须有效")
+		incOpts, oErr := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
+			FollowIncludes: true,
+			SyncSourceKey:  syncKey,
+		})
+		requireNoErr(t, oErr, "NewFileImportOptions")
+		incBundle, err := imp.ImportFile(context.Background(), incPath, incOpts)
+		requireNoErr(t, err, "ImportFile(follow_includes + sync_source_key)")
+		requireTrue(t, incBundle.IsValid() && incBundle.SourceFormat() == fmtName, "FollowIncludes 导入结果须有效且 SourceFormat 一致")
+		if badPath, ok := fx.InvalidPath.Get(); ok {
+			_, err = imp.ImportFile(context.Background(), badPath, defOpts)
+			requireErr(t, err, "ImportFile(invalid path)")
 		}
-		layerNone, err := src.ResolveTier4(context.Background(), fx.TargetHost, algebraic.None[netaddr.Endpoint]())
-		requireNoErr(t, err, "ResolveTier4(None endpoint)")
-		requireNoErr(t, layerNone.Validate(), "ResolveTier4(None) 产出的 OptionLayer 须通过 Validate")
-		layer, err := src.ResolveTier4(context.Background(), fx.TargetHost, algebraic.Some(fx.Endpoint))
-		requireNoErr(t, err, "ResolveTier4(Some endpoint)")
-		requireNoErr(t, layer.Validate(), "ResolveTier4(Some) 产出的 OptionLayer 须通过 Validate")
-		verifyCanonicalOpenSSHExtension(t, src, fx)
 	})
 }
 func graphsEqual(a, b inventory.Graph) bool { return tckutil.GraphsEqual(a, b) }

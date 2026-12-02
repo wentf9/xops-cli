@@ -5,16 +5,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option/optval"
 )
 
-// canonicalizeLayer 聚合全部 5 项 Canonicalize*（OptionClassTarget）选项，
-// 便于 OriginManaged 钳位与中间跳剥离时 O(1) 一次性归零，杜绝漏剥。
-type canonicalizeLayer struct {
-	mode    algebraic.FirstWins[CanonicalizeMode]
-	domains CanonicalDomains
-	maxDots algebraic.FirstWins[int]
-	fbLocal algebraic.FirstWins[bool]
-	cnames  CanonicalizePermittedCNAMEs
-}
-
 // sessionFwdLayer 聚合全部 OptionClassForward、OptionClassSession 与 OptionClassLocalExec 字段，
 // 使中间跳 INV-D2 剥离可通过结构体零值重置 O(1) 一次性收口，杜绝漏剥。
 type sessionFwdLayer struct {
@@ -38,7 +28,7 @@ type sessionFwdLayer struct {
 	lcmd      algebraic.FirstWins[SanitizedCmd]
 }
 
-// OptionLayer 表示四层 OpenSSH 选项总幺半群 (OptionLayer, Compose, Unset) 的不可变层值对象（覆盖 57 项选项）。
+// OptionLayer 表示四槽 SSH 选项总幺半群 (OptionLayer, Compose, Unset) 的不可变层值对象（覆盖 52 项选项）。
 // 零值代表单位元 UnsetOptionLayer；Compose 按正交分量复合，严格满足结合律与双侧单位元律。
 //
 //xops:opaque
@@ -65,7 +55,6 @@ type OptionLayer struct {
 	ukh, gkh   KnownHostsList
 	hkh        algebraic.FirstWins[bool]
 	dns        algebraic.FirstWins[VerifyHostKeyDNSMode]
-	canon      canonicalizeLayer
 	sf         sessionFwdLayer
 }
 
@@ -140,23 +129,8 @@ func (l OptionLayer) WithForwardAgent(v bool) OptionLayer {
 	return fb(&l, &l.sf.fa, optval.ForwardAgentFromBool(v))
 }
 func (l OptionLayer) WithForwardAgentSpec(f ForwardAgentSpec) OptionLayer { return fv(&l, &l.sf.fa, f) }
-func (l OptionLayer) WithCanonicalizeHostname(m CanonicalizeMode) OptionLayer {
-	return fe(&l, &l.canon.mode, m)
-}
-func (l OptionLayer) WithCanonicalDomains(d CanonicalDomains) OptionLayer {
-	return scC(&l, &l.canon.domains, d)
-}
-func (l OptionLayer) WithCanonicalizeMaxDots(n int) OptionLayer {
-	return fw(&l, &l.canon.maxDots, n, n >= 0 && n <= MaxCanonicalizeMaxDots)
-}
-func (l OptionLayer) WithCanonicalizeFallbackLocal(v bool) OptionLayer {
-	return fb(&l, &l.canon.fbLocal, v)
-}
-func (l OptionLayer) WithCanonicalizePermittedCNAMEs(c CanonicalizePermittedCNAMEs) OptionLayer {
-	return scC(&l, &l.canon.cnames, c)
-}
-func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer  { return scC(&l, &l.sf.lf, f) }
-func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer { return scC(&l, &l.sf.rf, f) }
+func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer         { return scC(&l, &l.sf.lf, f) }
+func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer        { return scC(&l, &l.sf.rf, f) }
 func (l OptionLayer) WithDynamicForwards(f DynamicForwardList) OptionLayer {
 	return scC(&l, &l.sf.df, f)
 }
@@ -220,24 +194,13 @@ func (l OptionLayer) ForwardAgent() algebraic.Option[bool] {
 	return algebraic.None[bool]()
 }
 func (l OptionLayer) ForwardAgentSpec() algebraic.Option[ForwardAgentSpec] { return l.sf.fa.ToOption() }
-func (l OptionLayer) CanonicalizeHostname() algebraic.Option[CanonicalizeMode] {
-	return l.canon.mode.ToOption()
-}
-func (l OptionLayer) CanonicalDomains() CanonicalDomains         { return l.canon.domains.Clone() }
-func (l OptionLayer) CanonicalizeMaxDots() algebraic.Option[int] { return l.canon.maxDots.ToOption() }
-func (l OptionLayer) CanonicalizeFallbackLocal() algebraic.Option[bool] {
-	return l.canon.fbLocal.ToOption()
-}
-func (l OptionLayer) CanonicalizePermittedCNAMEs() CanonicalizePermittedCNAMEs {
-	return l.canon.cnames.Clone()
-}
-func (l OptionLayer) LocalForwards() ForwardList                       { return l.sf.lf.Clone() }
-func (l OptionLayer) RemoteForwards() ForwardList                      { return l.sf.rf.Clone() }
-func (l OptionLayer) DynamicForwards() DynamicForwardList              { return l.sf.df.Clone() }
-func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode] { return l.sf.gp.ToOption() }
-func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]     { return l.sf.eoff.ToOption() }
-func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]      { return l.sf.caf.ToOption() }
-func (l OptionLayer) StreamLocalBindUnlink() algebraic.Option[bool]    { return l.sf.slbu.ToOption() }
+func (l OptionLayer) LocalForwards() ForwardList                           { return l.sf.lf.Clone() }
+func (l OptionLayer) RemoteForwards() ForwardList                          { return l.sf.rf.Clone() }
+func (l OptionLayer) DynamicForwards() DynamicForwardList                  { return l.sf.df.Clone() }
+func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode]     { return l.sf.gp.ToOption() }
+func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]         { return l.sf.eoff.ToOption() }
+func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]          { return l.sf.caf.ToOption() }
+func (l OptionLayer) StreamLocalBindUnlink() algebraic.Option[bool]        { return l.sf.slbu.ToOption() }
 func (l OptionLayer) StreamLocalBindMask() algebraic.Option[StreamLocalBindMask] {
 	return l.sf.slbm.ToOption()
 }

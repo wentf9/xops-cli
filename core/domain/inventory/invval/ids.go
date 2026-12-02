@@ -56,7 +56,7 @@ func parseKeyFile[T ~struct{ keyFileToken }](raw string) (T, error) {
 	return T(struct{ keyFileToken }{keyFileToken{c}}), nil
 }
 
-// HostID、IdentityID、NodeID、Alias、Tag、KeyPathSpec、CertPathSpec 与 AgentSpec 为强类型不透明值对象（零值失败关闭）。
+// HostID、IdentityID、NodeID、ProfileID、Alias、Tag、KeyPathSpec、CertPathSpec 与 AgentSpec 为强类型不透明值对象（零值失败关闭）。
 //
 //xops:opaque
 //xops:failclosed
@@ -69,6 +69,10 @@ type IdentityID struct{ assetIDToken }
 //xops:opaque
 //xops:failclosed
 type NodeID struct{ assetIDToken }
+
+//xops:opaque
+//xops:failclosed
+type ProfileID struct{ assetIDToken }
 
 //xops:opaque
 //xops:failclosed
@@ -94,6 +98,7 @@ type AgentSpec struct{ raw string }
 func ParseHostID(raw string) (HostID, error)             { return parseIdent[HostID](raw, true) }
 func ParseIdentityID(raw string) (IdentityID, error)     { return parseIdent[IdentityID](raw, true) }
 func ParseNodeID(raw string) (NodeID, error)             { return parseIdent[NodeID](raw, true) }
+func ParseProfileID(raw string) (ProfileID, error)       { return parseIdent[ProfileID](raw, true) }
 func ParseAlias(raw string) (Alias, error)               { return parseIdent[Alias](raw, true) }
 func ParseTag(raw string) (Tag, error)                   { return parseIdent[Tag](raw, false) }
 func ParseKeyPathSpec(raw string) (KeyPathSpec, error)   { return parseKeyFile[KeyPathSpec](raw) }
@@ -106,10 +111,11 @@ func ParseAgentSpec(raw string) (AgentSpec, error) {
 	return AgentSpec{t}, nil
 }
 
-// TryParseHostID、TryParseIdentityID 与 TryParseNodeID 以纯布尔方式校验并构造资产标识（供无错误派生路径使用）。
+// TryParseHostID、TryParseIdentityID、TryParseNodeID 与 TryParseProfileID 以纯布尔方式校验并构造资产标识（供无错误派生路径使用，仅留本包）。
 func TryParseHostID(raw string) (HostID, bool)         { return tryParseIdent[HostID](raw) }
 func TryParseIdentityID(raw string) (IdentityID, bool) { return tryParseIdent[IdentityID](raw) }
 func TryParseNodeID(raw string) (NodeID, bool)         { return tryParseIdent[NodeID](raw) }
+func TryParseProfileID(raw string) (ProfileID, bool)   { return tryParseIdent[ProfileID](raw) }
 
 // 强类型标识与路径规格的等价比较、全序与文本反序列化方法。
 func (id HostID) Equal(o HostID) bool           { return id.IsValid() && o.IsValid() && id.value == o.value }
@@ -118,11 +124,16 @@ func (id *HostID) UnmarshalText(b []byte) error { return unmarshalText(id, b, Pa
 func (id IdentityID) Equal(o IdentityID) bool {
 	return id.IsValid() && o.IsValid() && id.value == o.value
 }
-func (id IdentityID) Compare(o IdentityID) int       { return cmp.Compare(id.value, o.value) }
-func (id *IdentityID) UnmarshalText(b []byte) error  { return unmarshalText(id, b, ParseIdentityID) }
-func (id NodeID) Equal(o NodeID) bool                { return id.IsValid() && o.IsValid() && id.value == o.value }
-func (id NodeID) Compare(o NodeID) int               { return cmp.Compare(id.value, o.value) }
-func (id *NodeID) UnmarshalText(b []byte) error      { return unmarshalText(id, b, ParseNodeID) }
+func (id IdentityID) Compare(o IdentityID) int      { return cmp.Compare(id.value, o.value) }
+func (id *IdentityID) UnmarshalText(b []byte) error { return unmarshalText(id, b, ParseIdentityID) }
+func (id NodeID) Equal(o NodeID) bool               { return id.IsValid() && o.IsValid() && id.value == o.value }
+func (id NodeID) Compare(o NodeID) int              { return cmp.Compare(id.value, o.value) }
+func (id *NodeID) UnmarshalText(b []byte) error     { return unmarshalText(id, b, ParseNodeID) }
+func (id ProfileID) Equal(o ProfileID) bool {
+	return id.IsValid() && o.IsValid() && id.value == o.value
+}
+func (id ProfileID) Compare(o ProfileID) int         { return cmp.Compare(id.value, o.value) }
+func (id *ProfileID) UnmarshalText(b []byte) error   { return unmarshalText(id, b, ParseProfileID) }
 func (a Alias) Equal(o Alias) bool                   { return a.IsValid() && o.IsValid() && a.value == o.value }
 func (a Alias) Compare(o Alias) int                  { return cmp.Compare(a.value, o.value) }
 func (a *Alias) UnmarshalText(b []byte) error        { return unmarshalText(a, b, ParseAlias) }

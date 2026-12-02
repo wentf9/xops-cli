@@ -60,8 +60,8 @@ type (
 	InventorySnapshot         = portval.InventorySnapshot
 	DurabilityOutcome         = portval.DurabilityOutcome
 	JournalGenerationSnapshot = portval.JournalGenerationSnapshot
-	OpenSSHVirtualHostSpec    = portval.OpenSSHVirtualHostSpec
-	OpenSSHVirtualHost        = portval.OpenSSHVirtualHost
+	FileImportOptionsSpec     = portval.FileImportOptionsSpec
+	FileImportOptions         = portval.FileImportOptions
 
 	VaultUnlockMode            = portval.VaultUnlockMode
 	PrivilegeMethod            = portval.PrivilegeMethod
@@ -137,7 +137,7 @@ func NewActiveChannelSnapshot(spec ActiveChannelSnapshotSpec) (ActiveChannelSnap
 	return portval.NewActiveChannelSnapshot(spec)
 }
 
-// 资产存储、CAS 持久化、WAL 世代与 OpenSSH 虚拟主机值对象构造薄转发函数。
+// 资产存储、CAS 持久化、WAL 世代与离线文件导入选项值对象构造薄转发函数。
 func ParseRevision(raw string) (Revision, error) {
 	return portval.ParseRevision(raw)
 }
@@ -162,8 +162,11 @@ func NewJournalGenerationSnapshot(generation uint64, records []fsm.TransferJourn
 func NewCorruptJournalGenerationSnapshot(generation uint64, cause error, partialPrefix ...fsm.TransferJournalRecord) (JournalGenerationSnapshot, error) {
 	return portval.NewCorruptJournalGenerationSnapshot(generation, cause, partialPrefix...)
 }
-func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
-	return portval.NewOpenSSHVirtualHost(spec)
+func DefaultFileImportOptions() FileImportOptions {
+	return portval.DefaultFileImportOptions()
+}
+func NewFileImportOptions(spec FileImportOptionsSpec) (FileImportOptions, error) {
+	return portval.NewFileImportOptions(spec)
 }
 
 // 枚举解析、提权流与离线凭据库运维值对象构造薄转发函数（ADR-020）。

@@ -3,6 +3,7 @@ package playbook
 import (
 	"testing"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 )
 
@@ -14,7 +15,7 @@ func TestTargetSelector_MatchesNodeWithAliasesAndExcludes(t *testing.T) {
 	alID, _ := inventory.ParseNodeID("vm39")
 	tagProd, _ := inventory.ParseTag("prod")
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: []inventory.Alias{al}, Tags: []inventory.Tag{tagProd},
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Aliases: []inventory.Alias{al}, Tags: []inventory.Tag{tagProd},
 		Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {

@@ -1,4 +1,4 @@
-// Package dns 定义 XOps v2 统一抽象 DNS 与四级目标解析层（本地托管 → OpenSSH → 自定义 DNS → 系统 DNS）
+// Package dns 定义 XOps v2 统一抽象 DNS 与目标解析溯源层（本地托管 → 临时规则 AdHocRule → 自定义 DNS → 系统 DNS）
 // 的纯数学领域值对象：服务器协议规格（UDP/TCP/DoT/DoH）、按域分流路由、DNS 配置、解析来源层级与溯源轨迹。
 //
 // 本包恪守 core/domain/** 纯数学边界（零 I/O、零 net/net/url 依赖、零并发原语），全部值对象字段私有且零值恒失败关闭。

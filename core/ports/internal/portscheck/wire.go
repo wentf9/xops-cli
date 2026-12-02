@@ -1,7 +1,6 @@
 package portscheck
 
 import (
-	"encoding/json/jsontext"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -15,40 +14,12 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 )
 
-// ProxyRouteWire 包装封闭和类型 option.ProxyRoute 的 json/v2 编解码桥接。
-type ProxyRouteWire struct{ R option.ProxyRoute }
-
-// IsZero 判断代理路由是否为空或 ProxyUnset（支撑 json omitzero）。
-func (p ProxyRouteWire) IsZero() bool {
-	return p.R == nil || option.EqualProxyRoute(p.R, option.NewProxyUnset())
-}
-
-// MarshalJSONTo 委托 option.MarshalProxyRouteTo 编码代理路由。
-func (p ProxyRouteWire) MarshalJSONTo(e *jsontext.Encoder) error {
-	return option.MarshalProxyRouteTo(e, p.R)
-}
-
-// UnmarshalJSONFrom 委托 option.UnmarshalProxyRouteFrom 解码代理路由。
-func (p *ProxyRouteWire) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	r, err := option.UnmarshalProxyRouteFrom(d)
-	p.R = PickIf[option.ProxyRoute](err == nil, r, nil)
-	return err
-}
-
 // 本组结构体为 core/ports 值对象提供严格的 json/v2 线缆 DTO 定义（零裸 time.Duration）。
 type (
 	DurWire[Rev any] struct {
 		Status   fsm.DurabilityStatus  `json:"status"`
 		Revision algebraic.Option[Rev] `json:"revision,omitzero"`
 		Detail   string                `json:"detail,omitzero"`
-	}
-	VHostWire struct {
-		Alias      string                             `json:"alias"`
-		SourceFile string                             `json:"source_file,omitzero"`
-		Endpoint   algebraic.Option[netaddr.Endpoint] `json:"endpoint,omitzero"`
-		User       algebraic.Option[option.Username]  `json:"user,omitzero"`
-		Proxy      ProxyRouteWire                     `json:"proxy,omitzero"`
-		Layer      option.OptionLayer                 `json:"layer,omitzero"`
 	}
 	LimWire struct {
 		MaxBytes int64 `json:"max_bytes"`

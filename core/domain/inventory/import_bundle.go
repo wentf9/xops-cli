@@ -84,43 +84,16 @@ func (b ImportBundle) Equal(o ImportBundle) bool {
 		slices.EqualFunc(b.nodes, o.nodes, Node.Equal) && slices.EqualFunc(b.warnings, o.warnings, ImportWarning.Equal)
 }
 
-// PlanImport 对现有资产图 existing 与导入包 bundle 执行纯函数确定性冲突与合并预检：
-// 逐项分类 Host（含 Host.Aliases 跨条目冲突）/Identity/Node，校验跨集合引用、别名碰撞、合并 ProxyJump DAG 与 KnownStores。
+// PlanImport 对现有资产图 existing 与导入包 bundle 执行默认只增模式（ImportSyncAddOnly）的确定性冲突与合并预检。
 func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {
-	if !existing.IsValid() {
-		return ImportReport{}, ErrInvalidGraph
-	}
-	if !bundle.IsValid() {
-		return ImportReport{}, ErrInvalidImportBundle
-	}
-	report := ImportReport{SourceFormat: bundle.sourceFormat, Warnings: bundle.Warnings()}
-	emit := func(d invgraph.ImportEntryData) {
-		appendImportEntry(&report, ImportEntry{AssetKind: d.AssetKind, AssetID: d.AssetID, Action: mapImportAction(d.Action), Reason: d.Reason})
-	}
-	availHosts := invgraph.ClassifyHostImport(
-		existing.hosts, bundle.hosts, Host.ID, HostID.String,
-		func(h Host) []string { return aliasStrings(h.aliases) },
-		Host.Equal, emit,
-	)
-	availIdents := invgraph.ClassifyAssetSlice("identity", existing.identities, bundle.identities, Identity.ID, IdentityID.String, Identity.Equal, emit)
-	mergedNodes := invgraph.ClassifyNodeImport(
-		existing.nodes, bundle.nodes, Node.ID, NodeID.String,
-		func(n Node) []string { return aliasStrings(n.aliases) },
-		func(n Node) bool { return availHosts[n.hostRef] && availIdents[n.identityRef] },
-		Node.Equal, emit,
-	)
-	if _, err := ValidateProxyDAG(mergedNodes, existing.openSSHNodes, DefaultMaxJumpDepth); err != nil {
-		appendImportEntry(&report, ImportEntry{AssetKind: "graph", AssetID: "proxy_dag", Action: ImportActionConflict, Reason: err.Error()})
-	}
-	checkImportSecretStores(existing.knownStores, bundle, &report)
-	return report, nil
+	return PlanImportWithOptions(existing, bundle, ImportPlanOptions{SyncMode: ImportSyncAddOnly})
 }
 
 func checkImportSecretStores(knownStores []string, bundle ImportBundle, report *ImportReport) {
 	if len(knownStores) == 0 {
 		return
 	}
-	refs, badOwner, ok := collectEntitySecretRefs(bundle.identities, bundle.nodes)
+	refs, badOwner, ok := collectEntitySecretRefs(bundle.identities, nil, bundle.nodes)
 	if !ok {
 		appendImportEntry(report, ImportEntry{AssetKind: "secret_store", AssetID: badOwner, Action: ImportActionConflict, Reason: "invalid_auth_method"})
 		return
@@ -133,16 +106,17 @@ func checkImportSecretStores(knownStores []string, bundle ImportBundle, report *
 }
 
 func mapImportAction(code uint8) ImportActionKind {
-	switch code {
-	case invgraph.ActionAdd:
-		return ImportActionAdd
-	case invgraph.ActionUnchanged:
-		return ImportActionUnchanged
-	case invgraph.ActionConflict:
-		return ImportActionConflict
-	default:
-		return ImportActionInvalid
+	actions := [...]ImportActionKind{
+		invgraph.ActionAdd:       ImportActionAdd,
+		invgraph.ActionUnchanged: ImportActionUnchanged,
+		invgraph.ActionConflict:  ImportActionConflict,
+		invgraph.ActionUpdate:    ImportActionUpdate,
+		invgraph.ActionPrune:     ImportActionPrune,
 	}
+	if int(code) < len(actions) {
+		return actions[code]
+	}
+	return ImportActionInvalid
 }
 
 func appendImportEntry(report *ImportReport, e ImportEntry) {
@@ -150,6 +124,10 @@ func appendImportEntry(report *ImportReport, e ImportEntry) {
 	switch e.Action {
 	case ImportActionAdd:
 		report.AddCount++
+	case ImportActionUpdate:
+		report.UpdateCount++
+	case ImportActionPrune:
+		report.PruneCount++
 	case ImportActionUnchanged:
 		report.UnchangedCount++
 	case ImportActionConflict:

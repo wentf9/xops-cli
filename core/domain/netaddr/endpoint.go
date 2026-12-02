@@ -17,7 +17,7 @@ var (
 
 // Endpoint 表示强类型规范化 SSH 连接目标端点（绑定规范化主机与 [1, 65535] 端口，见 INV-E2）。
 //
-// 本类型专供 SSH 拨号计划、OpenSSH Tier-4 策略作用域与 known_hosts 键匹配使用：
+// 本类型专供 SSH 拨号计划、凭据绑定作用域（INV-E2）与 known_hosts 键匹配使用：
 //   - 零值恒无效（IsValid() == false）且 Equal / HostEqual 对无效值恒返回 false；
 //   - ParseEndpoint 接受省略端口的主机形式（"host"、"[ipv6]"、裸 "2001:db8::1"、"fe80::1%eth0"）
 //     并显式补全默认 SSH 端口 22，但严格拒绝显式非法端口（如 ":0"、":022"、":70000"）；
@@ -181,7 +181,7 @@ func (e Endpoint) Equal(other Endpoint) bool {
 
 // HostEqual 仅比对两个有效 Endpoint 的规范化主机是否相同（忽略端口；无效零值永不相等）。
 //
-// 安全警示（INV-E2）：严禁将 HostEqual 用于 Tier-4 OpenSSH 策略作用域、known_hosts 匹配或凭据绑定；
+// 安全警示（INV-E2）：严禁将 HostEqual 用于策略作用域、known_hosts 匹配或凭据绑定；
 // 凡端口决定安全身份的场景一律必须使用 Equal。HostEqual 仅限显式按主机排除（如批量执行 --exclude）等场景。
 func (e Endpoint) HostEqual(other Endpoint) bool {
 	if !e.IsValid() || !other.IsValid() {

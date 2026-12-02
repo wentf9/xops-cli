@@ -12,33 +12,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 )
-
-// ValidateOpenSSHVirtualHostFields 校验并规范化 OpenSSH 虚拟主机的别名、来源文件、端点、用户、代理与选项层。
-func ValidateOpenSSHVirtualHostFields(
-	rawAlias, rawSource string,
-	endpoint algebraic.Option[netaddr.Endpoint],
-	user algebraic.Option[option.Username],
-	rawProxy option.ProxyRoute,
-	rawLayer option.OptionLayer,
-	baseErr error,
-) (alias, src string, proxy option.ProxyRoute, layer option.OptionLayer, err error) {
-	alias = strings.TrimSpace(rawAlias)
-	ep, hasEP := endpoint.Get()
-	u, hasU := user.Get()
-	if !IsValidASCIIToken(alias, MaxTokenLen) || strings.EqualFold(alias, "none") || (hasEP && !ep.IsValid()) || (hasU && !u.IsValid()) {
-		return "", "", nil, Zero[option.OptionLayer](), FieldErr(baseErr, "openssh_virtual_host")
-	}
-	src, e1 := SanitizeBoundedText(rawSource, MaxDetailBytes, true, baseErr)
-	if err = FirstErr(e1, option.ValidateProxyRoute(rawProxy), rawLayer.Validate()); err != nil {
-		return "", "", nil, Zero[option.OptionLayer](), domi18n.WrapSentinel(baseErr, err)
-	}
-	p := PickIf[option.ProxyRoute](rawProxy != nil, rawProxy, option.NewProxyUnset())
-	return alias, src, option.ComposeProxyRoute(p, nil), rawLayer.Compose(option.UnsetOptionLayer()), nil
-}
 
 // NormalizeKnownStores 校验、排序并去重凭据库存储后端名称清单。
 func NormalizeKnownStores(raw []string, baseErr error) ([]string, error) {

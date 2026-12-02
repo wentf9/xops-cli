@@ -34,7 +34,7 @@ func makeTestNode(t *testing.T, id, hostID, identID string, aliases []string, pr
 		}
 	}
 	n, err := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: als,
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Aliases: als,
 		Proxy: route, PrivilegePasswordRef: privRef, Origin: NewOriginManaged(),
 	})
 	if err != nil {
@@ -43,33 +43,29 @@ func makeTestNode(t *testing.T, id, hostID, identID string, aliases []string, pr
 	return n
 }
 
-func TestTarjanProxyDAGCyclesMissingAndCrossNamespace(t *testing.T) {
+func TestTarjanProxyDAGCyclesMissingAndProfiles(t *testing.T) {
 	noneRef := algebraic.None[secret.Ref]()
 
-	// 1. 合法跨命名空间链路：managed:app -> managed:jump(经别名 j1) -> openssh:corp-gw
+	// 1. 合法托管节点链路：managed:app -> managed:jump(经别名 j1) -> managed:corp-gw
+	nGW := makeTestNode(t, "corp-gw", "h1", "i1", nil, "", noneRef)
 	nJump := makeTestNode(t, "jump-01", "h1", "i1", []string{"j1"}, "corp-gw", noneRef)
 	nApp := makeTestNode(t, "app-01", "h1", "i1", nil, "j1", noneRef)
-	sshGW, err := NewOpenSSHJumpNode("corp-gw", option.NewProxyUnset())
-	if err != nil {
-		t.Fatalf("NewOpenSSHJumpNode 失败: %v", err)
-	}
-	rep, err := ValidateProxyDAG([]Node{nApp, nJump}, []OpenSSHJumpNode{sshGW}, DefaultMaxJumpDepth)
+	rep, err := ValidateProxyDAG([]Node{nApp, nJump, nGW}, nil, DefaultMaxJumpDepth)
 	if err != nil || rep.MaxObservedDepth != 2 {
-		t.Fatalf("合法跨命名空间 DAG 失败: err=%v depth=%d", err, rep.MaxObservedDepth)
+		t.Fatalf("合法托管 DAG 失败: err=%v depth=%d", err, rep.MaxObservedDepth)
 	}
 	startKey, _ := NewTargetKey(NamespaceManaged, "app-01")
 	assertTargetKeyCodecsAndNumericJump(t, startKey)
-	chain, err := ResolveJumpDAG([]Node{nApp, nJump}, []OpenSSHJumpNode{sshGW}, startKey, DefaultMaxJumpDepth)
-	if err != nil || len(chain) != 3 || chain[0].String() != "openssh:corp-gw" || chain[1].String() != "managed:jump-01" || chain[2].String() != "managed:app-01" {
+	chain, err := ResolveJumpDAG([]Node{nApp, nJump, nGW}, nil, startKey, DefaultMaxJumpDepth)
+	if err != nil || len(chain) != 3 || chain[0].String() != "managed:corp-gw" || chain[1].String() != "managed:jump-01" || chain[2].String() != "managed:app-01" {
 		t.Fatalf("ResolveJumpDAG 跳板序异常: err=%v chain=%v", err, chain)
 	}
 
-	// 2. 跨命名空间环路：managed:a -> openssh:gw -> managed:a
-	nA := makeTestNode(t, "node-a", "h1", "i1", nil, "gw", noneRef)
-	pjBack, _ := option.ParseProxyJump("node-a")
-	sshLoop, _ := NewOpenSSHJumpNode("gw", pjBack)
-	if _, err := ValidateProxyDAG([]Node{nA}, []OpenSSHJumpNode{sshLoop}, DefaultMaxJumpDepth); !errors.Is(err, ErrProxyJumpCycle) {
-		t.Fatalf("跨命名空间环路期望 ErrProxyJumpCycle，实际=%v", err)
+	// 2. 双节点互跳环路：managed:node-a -> managed:node-b -> managed:node-a
+	nA := makeTestNode(t, "node-a", "h1", "i1", nil, "node-b", noneRef)
+	nB := makeTestNode(t, "node-b", "h1", "i1", nil, "node-a", noneRef)
+	if _, err := ValidateProxyDAG([]Node{nA, nB}, nil, DefaultMaxJumpDepth); !errors.Is(err, ErrProxyJumpCycle) {
+		t.Fatalf("双节点环路期望 ErrProxyJumpCycle，实际=%v", err)
 	}
 
 	// 3. 自环检测（通过自身别名）
@@ -85,7 +81,7 @@ func TestTarjanProxyDAGCyclesMissingAndCrossNamespace(t *testing.T) {
 	}
 
 	// 5. 深度超限检测（maxDepth=1 拒绝 2 跳链）
-	if _, err := ValidateProxyDAG([]Node{nApp, nJump}, []OpenSSHJumpNode{sshGW}, 1); !errors.Is(err, ErrProxyJumpDepthExceeded) {
+	if _, err := ValidateProxyDAG([]Node{nApp, nJump, nGW}, nil, 1); !errors.Is(err, ErrProxyJumpDepthExceeded) {
 		t.Fatalf("超深链路期望 ErrProxyJumpDepthExceeded，实际=%v", err)
 	}
 
@@ -289,13 +285,10 @@ func assertTargetKeyCodecsAndNumericJump(t *testing.T, startKey TargetKey) {
 	if err := jsonv2.Unmarshal(rawTK, &rtKey); err != nil || !rtKey.Equal(startKey) {
 		t.Fatalf("TargetKey JSON 往返失败: err=%v rt=%v", err, rtKey)
 	}
-	for _, badTK := range []string{"", "managed:none", "openssh:NONE", "badns:app", "managed:a&b"} {
+	for _, badTK := range []string{"", "managed:none", "openssh:corp-gw", "openssh:NONE", "badns:app", "managed:a&b"} {
 		if _, err := ParseTargetKey(badTK); err == nil {
 			t.Fatalf("ParseTargetKey(%q) 期望拒绝", badTK)
 		}
-	}
-	if _, err := NewOpenSSHJumpNode("none", option.NewProxyUnset()); err == nil {
-		t.Fatal("NewOpenSSHJumpNode(\"none\") 必须拒绝")
 	}
 	nNumJump := makeTestNode(t, "bastion.01", "h1", "i1", []string{"Prod_Jump"}, "", noneRef)
 	nNumApp := makeTestNode(t, "app-num", "h1", "i1", nil, "bastion.01", noneRef)
@@ -314,14 +307,21 @@ func assertImportAndLocationCodecs(t *testing.T, rep ImportReport) {
 	if err := jsonv2.Unmarshal(rawRep, &rtRep); err != nil || len(rtRep.Entries) != len(rep.Entries) || rtRep.ConflictCount != rep.ConflictCount {
 		t.Fatalf("ImportReport JSON 往返失败: err=%v rt=%+v", err, rtRep)
 	}
-	for _, loc := range []AssetRefLocation{AssetRefNodeHost, AssetRefNodeIdentity, AssetRefNodeProxyJump} {
+	for _, loc := range []AssetRefLocation{
+		AssetRefNodeHost, AssetRefNodeIdentity, AssetRefNodeProxyJump, AssetRefNodeParent,
+		AssetRefGlobalProxyJump, AssetRefNodeProfile, AssetRefProfileIdentity,
+		AssetRefProfileProxyJump, AssetRefGraphDefaultIdentity, AssetRefAdHocRuleProfile,
+	} {
 		raw, err := loc.MarshalText()
 		var dec AssetRefLocation
 		if err != nil || dec.UnmarshalText(raw) != nil || dec != loc {
 			t.Fatalf("AssetRefLocation(%v) 文本往返失败: raw=%q err=%v", loc, raw, err)
 		}
 	}
-	for _, loc := range []SecretRefLocation{SecretLocAuthPassword, SecretLocPrivateKeyPassphrase, SecretLocChallengeTOTP, SecretLocChallengeSecret, SecretLocNodePrivilege} {
+	for _, loc := range []SecretRefLocation{
+		SecretLocAuthPassword, SecretLocPrivateKeyPassphrase, SecretLocChallengeTOTP,
+		SecretLocChallengeSecret, SecretLocNodePrivilege, SecretLocProfilePrivilege, SecretLocPending,
+	} {
 		raw, err := loc.MarshalText()
 		var dec SecretRefLocation
 		if err != nil || dec.UnmarshalText(raw) != nil || dec != loc {

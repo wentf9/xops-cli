@@ -6,15 +6,17 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// 导入预检决策编码与有效边界，由父包 inventory.ImportActionKind 单源派生。
+// 导入预检决策编码与有效边界，由父包 invval.ImportActionKind 单源派生。
 const (
 	ActionInvalid uint8 = iota
 	ActionAdd
 	ActionUnchanged
 	ActionConflict
+	ActionUpdate
+	ActionPrune
 
 	ActionMinValid = ActionAdd
-	ActionMaxValid = ActionConflict
+	ActionMaxValid = ActionPrune
 )
 
 // ImportActionName 返回导入预检决策底层编码对应的规范小写文本；越界值回退 "invalid"。
@@ -24,6 +26,8 @@ func ImportActionName(action uint8) string {
 		ActionAdd:       "add",
 		ActionUnchanged: "unchanged",
 		ActionConflict:  "conflict",
+		ActionUpdate:    "update",
+		ActionPrune:     "prune",
 	}
 	if int(action) < len(names) {
 		return names[action]
@@ -103,10 +107,10 @@ func ClassifyHostImport[T any, K comparable](
 	}
 	for _, h := range incoming {
 		k := keyOf(h)
-		avail[k] = true
 		entry := classifyOneHost(h, keyOf, strOf, aliasesOf, eq, hostMap, idStrSet, aliasOwner)
 		emit(entry)
 		if entry.Action == ActionAdd {
+			avail[k] = true
 			registerEntityAliases(strOf(k), aliasesOf(h), idStrSet, aliasOwner)
 		}
 	}
@@ -218,4 +222,41 @@ func classifyOneNode[T any, K comparable](
 		}
 	}
 	return ImportEntryData{"node", id, ActionAdd, ""}
+}
+
+// AppendAddedSorted 将 incoming 中满足 keep 的元素追加至 existing 副本并按 cmpFn 确定性排序。
+func AppendAddedSorted[T any](existing, incoming []T, keep func(T) bool, cmpFn func(T, T) int) []T {
+	out := slices.Clone(existing)
+	for _, x := range incoming {
+		if keep(x) {
+			out = append(out, x)
+		}
+	}
+	slices.SortFunc(out, cmpFn)
+	return out
+}
+
+// ValidateUniqueOrdered 校验有序切片不超过 maxLen、全部元素有效且无重复（严格保留原始声明顺序）。
+func ValidateUniqueOrdered[T comparable](
+	raw []T, maxLen int, field, kind string,
+	valid func(T) bool, strOf func(T) string, baseErr error,
+) ([]T, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxLen {
+		return nil, domi18n.EF(baseErr, domi18n.KeyCommonCountLimit, domi18n.Str("kind", kind), domi18n.Int("count", len(raw)), domi18n.Int("limit", maxLen))
+	}
+	seen := make(map[T]bool, len(raw))
+	out := make([]T, len(raw))
+	for i, item := range raw {
+		if !valid(item) {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", field), domi18n.Int("index", i))
+		}
+		if seen[item] {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", kind), domi18n.BoundStr("value", strOf(item)))
+		}
+		seen[item], out[i] = true, item
+	}
+	return out, nil
 }

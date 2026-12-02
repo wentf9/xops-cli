@@ -34,7 +34,7 @@ func ParseDirectiveValues(raw string, spec SpecEntry, baseErr error) ([]string, 
 		return []string{cmd}, cmd, err
 	}
 	switch spec.Key {
-	case "send_env", "set_env", "user_known_hosts_file", "global_known_hosts_file", "canonical_domains", "canonicalize_permitted_cnames":
+	case "send_env", "set_env", "user_known_hosts_file", "global_known_hosts_file":
 		tokens, err := SplitQuotedTokens(raw, spec.OpenSSHName, baseErr)
 		if err != nil || len(tokens) == 0 {
 			return nil, "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", spec.Key))

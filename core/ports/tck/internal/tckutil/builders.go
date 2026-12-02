@@ -76,7 +76,7 @@ func MustGraph(t *testing.T, suffix string) inventory.Graph {
 	ident, err := inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth})
 	RequireNoErr(t, err, "NewIdentity")
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid,
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid),
 		Proxy: option.NewProxyUnset(), Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
 	})
 	RequireNoErr(t, err, "NewNode")
@@ -84,6 +84,115 @@ func MustGraph(t *testing.T, suffix string) inventory.Graph {
 		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{node},
 	})
 	RequireNoErr(t, err, "NewGraph")
+	return graph
+}
+
+func mustSyncSource(t *testing.T, extID string) inventory.SyncSource {
+	t.Helper()
+	ss, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format:     "openssh",
+		SourceKey:  "/etc/ssh/config",
+		ExternalID: extID,
+		OriginFile: "/etc/ssh/config.d/tck.conf",
+	})
+	RequireNoErr(t, err, "NewSyncSource")
+	return ss
+}
+
+func mustRichProfiles(t *testing.T, suffix string, iid inventory.IdentityID, jumpNode inventory.NodeID) (inventory.Profile, inventory.Profile) {
+	t.Helper()
+	pidA, err := inventory.ParseProfileID("prof-a-" + suffix)
+	RequireNoErr(t, err, "ParseProfileID(a)")
+	pidB, err := inventory.ParseProfileID("prof-b-" + suffix)
+	RequireNoErr(t, err, "ParseProfileID(b)")
+	tagA, err := inventory.ParseTag("tck-prof-a")
+	RequireNoErr(t, err, "ParseTag(a)")
+	tagB, err := inventory.ParseTag("tck-prof-b")
+	RequireNoErr(t, err, "ParseTag(b)")
+	proxyA, err := option.ParseProxyJump(jumpNode.String())
+	RequireNoErr(t, err, "ParseProxyJump(prof-a)")
+	optsA, err := option.ParseOptionLayer("ConnectTimeout 15")
+	RequireNoErr(t, err, "ParseOptionLayer(prof-a)")
+	execA, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect:     algebraic.Some(execution.DialectPOSIX),
+		Interpreter: execution.InterpreterBash,
+		Login:       execution.LoginModeDisabled,
+	})
+	RequireNoErr(t, err, "NewLaunchProfile(prof-a)")
+	privA, err := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicySudo})
+	RequireNoErr(t, err, "NewPrivilegePolicy(prof-a)")
+	profA, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID: pidA, IdentityRef: algebraic.Some(iid), Proxy: proxyA, Options: optsA,
+		Execution: algebraic.Some(execA), Privilege: algebraic.Some(privA),
+		PrivilegePasswordRef: algebraic.Some(MustRef(t, "offline", "tck-prof-priv-"+suffix)),
+		Tags:                 []inventory.Tag{tagA}, Description: "tck profile a",
+	})
+	RequireNoErr(t, err, "NewProfile(a)")
+	profB, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID: pidB, Proxy: option.NewProxyUnset(), Options: option.UnsetOptionLayer(),
+		Tags: []inventory.Tag{tagB}, Description: "tck profile b",
+	})
+	RequireNoErr(t, err, "NewProfile(b)")
+	return profA, profB
+}
+
+// MustRichGraph 构造携带全量 Profile 字段（IdentityRef/Proxy/Options/Execution/Privilege/PrivilegePasswordRef/Tags/Description）、
+// DefaultIdentity、可选 Node.IdentityRef、有序多 Profile 绑定与 Host/Identity/Node SyncSource 元数据的合法资产图，
+// 用于 InventoryStore 往返防擦除校验（ADR-021）。
+func MustRichGraph(t *testing.T, suffix string) inventory.Graph {
+	t.Helper()
+	hid, err := inventory.ParseHostID("host-" + suffix)
+	RequireNoErr(t, err, "ParseHostID")
+	iid, err := inventory.ParseIdentityID("ident-" + suffix)
+	RequireNoErr(t, err, "ParseIdentityID")
+	nidDirect, err := inventory.ParseNodeID("node-" + suffix)
+	RequireNoErr(t, err, "ParseNodeID(direct)")
+	nidProf, err := inventory.ParseNodeID("node-prof-" + suffix)
+	RequireNoErr(t, err, "ParseNodeID(prof)")
+	nidDef, err := inventory.ParseNodeID("node-def-" + suffix)
+	RequireNoErr(t, err, "ParseNodeID(def)")
+	user, err := option.ParseUsername("ops")
+	RequireNoErr(t, err, "ParseUsername")
+	auth, err := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	RequireNoErr(t, err, "NewAuthAgent")
+	host, err := inventory.NewHost(inventory.HostSpec{
+		ID: hid, Endpoint: MustEndpoint(t, "198.51.100.20", 2222),
+		SyncSource: algebraic.Some(mustSyncSource(t, "host-"+suffix)),
+	})
+	RequireNoErr(t, err, "NewHost")
+	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
+		ID: iid, User: user, Auth: auth,
+		SyncSource: algebraic.Some(mustSyncSource(t, "ident-"+suffix)),
+	})
+	RequireNoErr(t, err, "NewIdentity")
+	profA, profB := mustRichProfiles(t, suffix, iid, nidDef)
+	orderedProfiles := []inventory.ProfileID{profB.ID(), profA.ID()}
+	nodeDirect, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nidDirect, HostRef: hid, IdentityRef: algebraic.Some(iid), Profiles: orderedProfiles,
+		Proxy: option.NewProxyUnset(), Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+		SyncSource: algebraic.Some(mustSyncSource(t, "node-"+suffix)),
+	})
+	RequireNoErr(t, err, "NewNode(direct)")
+	nodeProf, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nidProf, HostRef: hid, IdentityRef: algebraic.None[inventory.IdentityID](), Profiles: orderedProfiles,
+		Proxy: option.NewProxyUnset(), Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+		SyncSource: algebraic.Some(mustSyncSource(t, "node-prof-"+suffix)),
+	})
+	RequireNoErr(t, err, "NewNode(prof)")
+	nodeDef, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nidDef, HostRef: hid, IdentityRef: algebraic.None[inventory.IdentityID](),
+		Proxy: option.NewProxyUnset(), Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+	})
+	RequireNoErr(t, err, "NewNode(def)")
+	graph, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts:           []inventory.Host{host},
+		Identities:      []inventory.Identity{ident},
+		Profiles:        []inventory.Profile{profA, profB},
+		DefaultIdentity: algebraic.Some(iid),
+		Nodes:           []inventory.Node{nodeDirect, nodeProf, nodeDef},
+		KnownStores:     []string{"offline"},
+	})
+	RequireNoErr(t, err, "NewGraph(rich)")
 	return graph
 }
 

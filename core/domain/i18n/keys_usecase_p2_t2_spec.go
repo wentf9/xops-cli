@@ -17,7 +17,7 @@ const (
 	// inventory: 3 实体原子 Upsert、RememberTarget、EnrollTOTP 与 EnrollChallenge 键。
 	KeyUCInvBundleRefMismatch     MessageID = "uc.inventory.bundle_ref_mismatch"     // 节点 HostRef/IdentityRef 与提交包实体标识不一致
 	KeyUCInvRememberRequiresCLI   MessageID = "uc.inventory.remember_requires_cli"   // 记忆首连目标仅允许显式 CLI 调用
-	KeyUCInvRememberOriginForbid  MessageID = "uc.inventory.remember_origin_forbid"  // 仅允许记忆 AdHoc 或 OpenSSHVirtual 来源目标
+	KeyUCInvRememberOriginForbid  MessageID = "uc.inventory.remember_origin_forbid"  // 仅允许记忆 AdHoc 来源目标
 	KeyUCInvRememberTrustRequired MessageID = "uc.inventory.remember_trust_required" // 记忆目标前必须确认主机密钥受信任
 	KeyUCInvRememberAuthForbidden MessageID = "uc.inventory.remember_auth_forbidden" // 记忆目标严禁包含密码或明文认证方式
 	KeyUCInvChallengeRuleExists   MessageID = "uc.inventory.challenge_rule_exists"   // 目标身份已存在同名质询应答规则

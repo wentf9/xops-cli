@@ -1,5 +1,5 @@
 // Package invgraph 为 core/domain/inventory 提供无环叶级纯函数算子：
-// 涵盖资产标识符/密钥路径/指纹/正则字符集归一化、跨命名空间 ProxyJump Tarjan SCC 环路与深度校验、
+// 涵盖资产标识符/密钥路径/指纹/正则字符集归一化、托管节点与模板虚拟顶点的 ProxyJump Tarjan SCC 环路与深度校验、
 // 拓扑跳板链求解、导入冲突与别名碰撞检测，以及通用编解码与规范二进制写入原语。
 //
 // 本包恪守 core/domain/** 纯数学零副作用铁律（零 os/net/context/sync/reflect），
@@ -48,6 +48,16 @@ const (
 	MaxAllowedAgentFingerprints = 64
 	// MaxTagsOrAliases 表示单实体允许声明的最大标签或别名数量。
 	MaxTagsOrAliases = 64
+	// MaxNodeProfiles 表示单节点允许绑定的最大复用模板 Profile 数量（有序去重）。
+	MaxNodeProfiles = 8
+	// MaxAdHocRules 表示顶层 adhoc_rules 允许配置的最大规则条目数。
+	MaxAdHocRules = 256
+	// MaxAdHocRuleCIDRs 表示单条 AdHocRule 允许声明的最大 CIDR 前缀数量。
+	MaxAdHocRuleCIDRs = 64
+	// MaxAdHocRuleDomains 表示单条 AdHocRule 允许声明的最大域名后缀数量。
+	MaxAdHocRuleDomains = 64
+	// MaxSyncExternalIDBytes 表示 SyncSource.ExternalID 的最大字节长度。
+	MaxSyncExternalIDBytes = 256
 	// MaxFormatNameLen 表示 ImportBundle 来源格式名称的最大字节长度。
 	MaxFormatNameLen = 64
 	// MaxWarningMsgBytes 表示导入告警单行消息的最大字节长度。
@@ -135,24 +145,20 @@ func ValidateAgentSpec(raw string, baseErr error) (string, error) {
 	return t, nil
 }
 
-// ValidateOpenSSHOriginMeta 校验 OpenSSH 节点来源的 Host 模式/别名与来源文件路径。
-func ValidateOpenSSHOriginMeta(token, sourceFile string, baseErr error) (string, string, error) {
-	t := strings.TrimSpace(token)
-	if t == "" || len(t) > MaxIDLen || HasSpaceOrForbidden(t) {
-		return "", "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "openssh_origin"), domi18n.BoundStr("value", token))
+// ValidateSyncText 校验并裁剪同步元数据单行文本（先于裁剪拦截控制/格式字符与非法 UTF-8；required 为 true 时禁止空串）。
+func ValidateSyncText(raw string, maxBytes int, required bool, field string, baseErr error) (string, error) {
+	if HasForbiddenText(raw) {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", field))
 	}
-	src, err := SanitizeSingleLine(strings.TrimSpace(sourceFile), MaxKeyPathBytes)
-	if err != nil {
-		return "", "", domi18n.WrapS(baseErr, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "source_file"))
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		if required {
+			return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", field))
+		}
+		return "", nil
 	}
-	return t, src, nil
-}
-
-// ValidateOpenSSHJumpAlias 校验 OpenSSH 跳板图顶点的 Host 别名文本。
-func ValidateOpenSSHJumpAlias(alias string, baseErr error) (string, error) {
-	t := strings.TrimSpace(alias)
-	if t == "" || len(t) > MaxIDLen || HasSpaceOrForbidden(t) || strings.EqualFold(t, "none") {
-		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "openssh_alias"), domi18n.BoundStr("value", alias))
+	if len(t) > maxBytes {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", field))
 	}
 	return t, nil
 }

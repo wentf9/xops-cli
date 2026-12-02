@@ -399,20 +399,20 @@ func assertPrivilegePolicyNodeRoundTrip(t *testing.T) {
 	nid, _ := ParseNodeID("n-priv")
 	var zeroPriv PrivilegePolicy
 	if _, err := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Origin: NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: NewOriginManaged(),
 		Privilege: algebraic.Some(zeroPriv),
 	}); !errors.Is(err, ErrInvalidNode) {
 		t.Fatalf("Node 携带零值 PrivilegePolicy 期望 ErrInvalidNode，实际=%v", err)
 	}
 	n1, err := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Origin: NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: NewOriginManaged(),
 		Privilege: algebraic.Some(polSu),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(Privilege) 失败: %v", err)
 	}
 	n2, _ := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Origin: NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: NewOriginManaged(),
 		Privilege: algebraic.Some(polSudo),
 	})
 	if n1.Equal(n2) {

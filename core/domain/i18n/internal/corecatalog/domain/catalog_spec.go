@@ -129,6 +129,12 @@ func Lookup(id string) string {
 		return "inventory: invalid Identity entity"
 	case "inventory.invalid_node":
 		return "inventory: invalid Node entity"
+	case "inventory.invalid_profile":
+		return "inventory: invalid Profile entity"
+	case "inventory.invalid_sync_source":
+		return "inventory: invalid SyncSource metadata"
+	case "inventory.invalid_adhoc_rule":
+		return "inventory: invalid AdHocRule definition"
 	case "inventory.invalid_graph":
 		return "inventory: invalid inventory Graph"
 	case "inventory.duplicate_asset_id":
@@ -161,6 +167,16 @@ func Lookup(id string) string {
 		return "inventory: node {node} references missing host or identity"
 	case "inventory.node_option_forbidden":
 		return "node.options must not set {field}; configure host, identity, or node.proxy instead"
+	case "inventory.profile_option_forbidden":
+		return "profile.options must not set {field}; configure identity or profile.proxy instead"
+	case "inventory.profile_priv_ref_requires_policy":
+		return "profile privilege_password_ref requires an explicit privilege policy"
+	case "inventory.node_no_effective_identity":
+		return "node {node} has no effective identity from node, profiles, or default_identity"
+	case "inventory.node_missing_profile":
+		return "node {node} references missing profile {profile}"
+	case "inventory.empty_import_sync_source":
+		return "import bundle is empty; refusing {mode} sync to protect existing assets"
 	case "netaddr.invalid_host":
 		return "netaddr: invalid network host"
 	case "netaddr.invalid_zone":
@@ -171,6 +187,8 @@ func Lookup(id string) string {
 		return "netaddr: invalid HostPort"
 	case "netaddr.invalid_endpoint":
 		return "netaddr: invalid SSH Endpoint"
+	case "netaddr.invalid_prefix":
+		return "netaddr: invalid IP CIDR prefix"
 	case "netaddr.nil_receiver":
 		return "netaddr: unmarshal receiver must not be nil"
 	case "netaddr.brackets_malformed":
@@ -487,6 +505,9 @@ func AllKeys() []string {
 		"inventory.invalid_host",
 		"inventory.invalid_identity",
 		"inventory.invalid_node",
+		"inventory.invalid_profile",
+		"inventory.invalid_sync_source",
+		"inventory.invalid_adhoc_rule",
 		"inventory.invalid_graph",
 		"inventory.duplicate_asset_id",
 		"inventory.missing_asset_ref",
@@ -503,11 +524,17 @@ func AllKeys() []string {
 		"inventory.regex_compile_failed",
 		"inventory.node_missing_asset_ref",
 		"inventory.node_option_forbidden",
+		"inventory.profile_option_forbidden",
+		"inventory.profile_priv_ref_requires_policy",
+		"inventory.node_no_effective_identity",
+		"inventory.node_missing_profile",
+		"inventory.empty_import_sync_source",
 		"netaddr.invalid_host",
 		"netaddr.invalid_zone",
 		"netaddr.invalid_port",
 		"netaddr.invalid_host_port",
 		"netaddr.invalid_endpoint",
+		"netaddr.invalid_prefix",
 		"netaddr.nil_receiver",
 		"netaddr.brackets_malformed",
 		"netaddr.host_port_format",

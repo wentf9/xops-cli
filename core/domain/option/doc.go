@@ -1,9 +1,9 @@
-// Package option 提供 XOps v2 纯函数领域核的 OpenSSH 四层选项幺半群、协议级 %C 哈希与唯一纯策略求解器。
+// Package option 提供 XOps v2 纯函数领域核的四槽选项幺半群、协议级 %C 哈希与唯一纯策略求解器。
 //
 // 本包、公开只读叶包 optval 及无环内部叶包 internal/optparse 恪守 100% 纯数学与零副作用铁律（零 os、零 net、零 context、
 // 零 sync/sync/atomic、零反射），并经 archbound 独占获准导入标准库 crypto/sha1 专供 OpenSSH ssh_config(5) %C 连接哈希计算。
 //
-// 核心代数结构（严格对齐校准后 RFC §3.6、ADR-018 §3.5 与 ADR-019 v2.1，注册全部 57 项 OpenSSH 选项）：
+// 核心代数结构（严格对齐 RFC §3.6、ADR-018 §3.5、ADR-019 与 ADR-021，注册全部 52 项 SSH 选项）：
 //   - (PathList, Compose, Unset)：专用于 IdentityFile/CertificateFile 单指令单路径多行累积的三态路径幺半群；
 //   - (KnownHostsList, Compose, Unset)：专用于 UserKnownHostsFile/GlobalKnownHostsFile 的独立不透明 FirstWins 幺半群；
 //   - (AlgoPolicy, Compose, Unset)：单指令算法算子（exact/+/-（独占通配）/^），跨指令与跨层按 FirstWins 合并；
@@ -12,9 +12,8 @@
 //   - (EnvFilter, Compose, Unset)：SendEnv 模式列表与 -PATTERN 通配减法幺半群；
 //   - (EnvSet, Compose, Unset)：SetEnv KEY=VALUE 首条指令胜出（FirstWins）幺半群；
 //   - (ForwardList/DynamicForwardList, Compose, Unset)：LocalForward/RemoteForward/DynamicForward 保序去重追加幺半群；
-//   - (CanonicalDomains/CanonicalizePermittedCNAMEs, Compose, Unset)：主机规范化后缀与 CNAME 白名单三态 FirstWins 幺半群；
 //   - ForwardAgentSpec 与 CommandTemplate：四态 Agent 转发规格与 E3/C2 两阶段零 Shell 命令模板解析展开器；
-//   - (OptionLayer, Compose, Unset) 与纯求解入口 ResolveEffectivePolicy / ResolveEffectivePolicyWithOptions。
+//   - (OptionLayer, Compose, Unset) 与四槽纯求解入口 ResolveEffectivePolicy / ResolveEffectivePolicyWithOriginalHost。
 package option
 
 import (

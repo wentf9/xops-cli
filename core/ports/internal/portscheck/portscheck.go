@@ -40,6 +40,7 @@ const (
 	DiagnosticLevelMax           uint8  = 3
 	MaxMuxHopCount               uint32 = 64
 	MaxActiveForwards                   = 1024
+	MaxSyncSourceKeyBytes               = 1024
 )
 
 // PortEnum 约束基于 uint8 的失败关闭端口枚举类型。
@@ -227,4 +228,20 @@ func SanitizeBoundedText(raw string, maxBytes int, allowEmpty bool, baseErr erro
 	} else {
 		return trimmed, nil
 	}
+}
+
+// ValidateOptionalSyncSourceKey 校验离线文件导入可选同步作用域键：
+// 原始空串 "" 表示留空（由导入器按规范根路径推导）；非空输入严格拒绝控制/Bidi 字符、非法 UTF-8、纯空白与超过 MaxSyncSourceKeyBytes 的文本，并裁剪首尾空白。
+func ValidateOptionalSyncSourceKey(raw string, baseErr error) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if HasForbiddenControl(raw) {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonInvalidTextChars, domi18n.Str("field", "sync_source_key"))
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > MaxSyncSourceKeyBytes {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "sync_source_key"))
+	}
+	return trimmed, nil
 }

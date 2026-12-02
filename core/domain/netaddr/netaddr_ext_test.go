@@ -33,4 +33,26 @@ func TestExternalOpaqueContract(t *testing.T) {
 	if err := jsonv2.Unmarshal(raw, &decoded); err != nil || !decoded.Equal(ep) {
 		t.Fatalf("外置包 Unmarshal(Endpoint) = (%+v, %v)", decoded, err)
 	}
+	assertExternalIPPrefixContract(t)
+}
+
+func assertExternalIPPrefixContract(t *testing.T) {
+	t.Helper()
+	pfx, err := netaddr.ParseIPPrefix("10.20.30.40/16")
+	if err != nil || pfx.String() != "10.20.0.0/16" || pfx.Bits() != 16 || !pfx.Is4() {
+		t.Fatalf("外置包 ParseIPPrefix 异常: pfx=%q bits=%d err=%v", pfx.String(), pfx.Bits(), err)
+	}
+	v4Host, _ := netaddr.ParseCanonicalHost("10.20.1.9")
+	v4In6Host, _ := netaddr.ParseCanonicalHost("::ffff:10.20.1.9")
+	if !pfx.ContainsHost(v4Host) || pfx.ContainsHost(v4In6Host) {
+		t.Fatal("外置包 IPPrefix.ContainsHost 违反 R-M2 地址族隔离")
+	}
+	pfxRaw, err := jsonv2.Marshal(pfx, jsonv2.Deterministic(true))
+	if err != nil || string(pfxRaw) != `"10.20.0.0/16"` {
+		t.Fatalf("外置包 Marshal(IPPrefix) = (%s, %v)", pfxRaw, err)
+	}
+	var decodedPfx netaddr.IPPrefix
+	if err := jsonv2.Unmarshal(pfxRaw, &decodedPfx); err != nil || !decodedPfx.Equal(pfx) {
+		t.Fatalf("外置包 Unmarshal(IPPrefix) = (%+v, %v)", decodedPfx, err)
+	}
 }

@@ -23,8 +23,8 @@ type HopSpecInput struct {
 	Origin           option.OriginKind
 	Endpoint         netaddr.Endpoint
 	OriginalHost     option.OriginalHostSpec
-	CanonicalHost    algebraic.Option[netaddr.CanonicalHost] // 可选：E1 两轮 DNS 规范化冻结的规范 FQDN
-	ResolvedEndpoint algebraic.Option[netaddr.Endpoint]      // 可选：E1 冻结的解析拨号终点（防两步审批 DNS 漂移）
+	CanonicalHost    algebraic.Option[netaddr.CanonicalHost] // 可选：规范 FQDN 锚点（ADR-021 起常规连接不在计划期冻结单 IP，由拨号期统一 DNS 多 IP/双栈容错解析）
+	ResolvedEndpoint algebraic.Option[netaddr.Endpoint]      // 可选：显式冻结的解析拨号终点（需与 CanonicalHost 成对存在；常规直连/代理目标不冻结，防击穿多 IP 回退与跳板内网域名）
 	Username         option.Username
 	Auth             inventory.AuthMethod
 	Transport        TransportPolicySpec
@@ -32,7 +32,7 @@ type HopSpecInput struct {
 
 // HopSpec 表示多跳 SSH 连接计划中单跳的不可变规范规格（零明文、零反射）；
 // 直接内嵌不可变 inventory.AuthMethod 并在构造期派生 authKind 与 authDigest 以杜绝三者漂移，
-// 同时支持冻结 E1 两轮 DNS 规范化 FQDN 与解析终点并参与 Merkle 摘要；
+// 同时支持按需携带冻结规范 FQDN 与解析终点并参与 Merkle 摘要（ADR-021 下常规拨号由连接期统一 DNS 多 IP/双栈执行）；
 // 经 //xops:canonicalhash 由 xopsvet/digestcover 校验 WriteCanonical 100% 全字段覆盖。
 //
 //xops:opaque
@@ -84,7 +84,7 @@ func NewHopSpec(in HopSpecInput) (HopSpec, error) {
 	}, nil
 }
 
-// WithFrozenCanonical 返回冻结 E1 规范化 FQDN 与可选解析拨号终点后的新不可变 HopSpec（零值或违反跨字段安全不变量一律失败关闭）。
+// WithFrozenCanonical 返回附加冻结规范 FQDN 与可选解析拨号终点后的新不可变 HopSpec（零值或违反跨字段安全不变量一律失败关闭）。
 func (h HopSpec) WithFrozenCanonical(canonicalHost algebraic.Option[netaddr.CanonicalHost], resolvedEndpoint algebraic.Option[netaddr.Endpoint]) (HopSpec, error) {
 	if !h.IsValid() {
 		return HopSpec{}, ErrInvalidHopSpec
@@ -168,11 +168,11 @@ func validateHopSpecInput(in HopSpecInput) error {
 	return validateFrozenCanonical(in.Origin, in.Endpoint, in.CanonicalHost, in.ResolvedEndpoint)
 }
 
-// validateFrozenCanonical 强制 E1 冻结规范化跨字段安全不变量：
+// validateFrozenCanonical 强制冻结规范 FQDN 与解析终点的跨字段安全不变量：
 //  1. 仅当 Endpoint.Host() 为 DNS 主机名时允许携带冻结 CanonicalHost / ResolvedEndpoint（IP 字面量终点严禁携带规范化域名或替换拨号 IP）；
 //  2. CanonicalHost 非空时必须为合法 DNS FQDN（禁止 IP 字面量）；
 //  3. ResolvedEndpoint 非空时必须成对存在 CanonicalHost、其主机必须为解析后 IP 且端口严格等于 Endpoint.Port()。
-//     （OriginManaged 仅在节点级 Tier-2 显式开启规范化时方能产出合法冻结字段。）
+//     （ADR-021 R-B2：常规直连/代理目标不在计划期冻结单 IP，连接期由统一 DNS 端口执行多 IP/双栈拨号与 search_domains 展开。）
 func validateFrozenCanonical(
 	_ option.OriginKind,
 	endpoint netaddr.Endpoint,

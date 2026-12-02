@@ -176,7 +176,7 @@ func lookupUsecase(id string) string {
 	case "uc.inventory.node_not_found":
 		return "managed node {node} not found"
 	case "uc.inventory.username_hint":
-		return "specify SSH username via user@, -l, or OpenSSH User"
+		return "specify SSH username via user@, -l, or a matched ad-hoc profile"
 	case "uc.inventory.target_malformed":
 		return "malformed target {target}: {reason}"
 	case "uc.inventory.env_var_placeholder":

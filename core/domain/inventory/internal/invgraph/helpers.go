@@ -8,7 +8,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// ManagedVertexSpec 描述构建跨命名空间代理图时的单个托管节点输入投影。
+// ManagedVertexSpec 描述构建代理图时的单个托管节点输入投影。
 type ManagedVertexSpec struct {
 	Valid    bool
 	ID       string
@@ -17,10 +17,10 @@ type ManagedVertexSpec struct {
 	RouteErr error
 }
 
-// OpenSSHVertexSpec 描述构建跨命名空间代理图时的单个 OpenSSH 虚拟节点输入投影。
-type OpenSSHVertexSpec struct {
+// ProfileVertexSpec 描述构建代理图时的单个无入边 Profile 虚拟顶点输入投影（用于校验孤立 Profile.Proxy 跳板存在性与深度）。
+type ProfileVertexSpec struct {
 	Valid    bool
-	Alias    string
+	ID       string
 	HopHosts []string
 	RouteErr error
 }
@@ -28,26 +28,26 @@ type OpenSSHVertexSpec struct {
 // BuildAndValidateProxyGraph 按严格顺序校验 maxDepth、顶点合法性与唯一性、别名冲突、边解析、Tarjan 环路与跳板深度。
 func BuildAndValidateProxyGraph(
 	managed []ManagedVertexSpec,
-	openSSH []OpenSSHVertexSpec,
+	profiles []ProfileVertexSpec,
 	maxDepth int,
-	invalidNodeErr error,
+	invalidNodeErr, invalidProfileErr error,
 	errs GraphErrors,
 ) (*ProxyGraph, DAGResult, error) {
 	if maxDepth <= 0 {
 		return nil, DAGResult{}, domi18n.EF(errs.InvalidGraph, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "max_depth"))
 	}
-	g := NewProxyGraph(len(managed), len(openSSH), errs)
-	if err := registerSpecVertices(g, managed, openSSH, invalidNodeErr, errs.InvalidGraph); err != nil {
+	g := NewProxyGraph(len(managed), len(profiles), errs)
+	if err := registerSpecVertices(g, managed, profiles, invalidNodeErr, invalidProfileErr); err != nil {
 		return nil, DAGResult{}, err
 	}
-	if err := populateSpecEdges(g, managed, openSSH); err != nil {
+	if err := populateSpecEdges(g, managed, profiles); err != nil {
 		return nil, DAGResult{}, err
 	}
 	res, err := g.Validate(maxDepth)
 	return g, res, err
 }
 
-func registerSpecVertices(g *ProxyGraph, managed []ManagedVertexSpec, openSSH []OpenSSHVertexSpec, invalidNodeErr, invalidGraphErr error) error {
+func registerSpecVertices(g *ProxyGraph, managed []ManagedVertexSpec, profiles []ProfileVertexSpec, invalidNodeErr, invalidProfileErr error) error {
 	for i, n := range managed {
 		if !n.Valid {
 			return domi18n.EF(invalidNodeErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "nodes"), domi18n.Int("index", i))
@@ -61,18 +61,18 @@ func registerSpecVertices(g *ProxyGraph, managed []ManagedVertexSpec, openSSH []
 			return err
 		}
 	}
-	for i, on := range openSSH {
-		if !on.Valid {
-			return domi18n.EF(invalidGraphErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "openssh_nodes"), domi18n.Int("index", i))
+	for i, p := range profiles {
+		if !p.Valid {
+			return domi18n.EF(invalidProfileErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "profiles"), domi18n.Int("index", i))
 		}
-		if err := g.AddOpenSSHVertex(on.Alias); err != nil {
+		if err := g.AddProfileVertex(p.ID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func populateSpecEdges(g *ProxyGraph, managed []ManagedVertexSpec, openSSH []OpenSSHVertexSpec) error {
+func populateSpecEdges(g *ProxyGraph, managed []ManagedVertexSpec, profiles []ProfileVertexSpec) error {
 	for _, n := range managed {
 		if n.RouteErr != nil {
 			return n.RouteErr
@@ -81,27 +81,25 @@ func populateSpecEdges(g *ProxyGraph, managed []ManagedVertexSpec, openSSH []Ope
 			return err
 		}
 	}
-	for _, on := range openSSH {
-		if on.RouteErr != nil {
-			return on.RouteErr
+	for _, p := range profiles {
+		if p.RouteErr != nil {
+			return p.RouteErr
 		}
-		if err := g.SetEdges(VertexKey{NS: NSOpenSSH, Name: on.Alias}, on.HopHosts); err != nil {
+		if err := g.SetEdges(VertexKey{NS: NSProfile, Name: p.ID}, p.HopHosts); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ValidateTargetKeyParts 校验命名空间编码与目标名称合法性（托管命名空间追加资产 ID 字符集检查）。
+// ValidateTargetKeyParts 校验命名空间编码（仅托管命名空间）与目标名称合法性（含资产 ID 字符集检查）。
 func ValidateTargetKeyParts(ns uint8, nsName, name string, baseErr error) (string, error) {
 	t := strings.TrimSpace(name)
-	if (ns != NSManaged && ns != NSOpenSSH) || t == "" || len(t) > MaxIDLen || HasSpaceOrForbidden(t) || strings.EqualFold(t, "none") {
+	if ns != NSManaged || t == "" || len(t) > MaxIDLen || HasSpaceOrForbidden(t) || strings.EqualFold(t, "none") {
 		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "target_key"), domi18n.BoundStr("value", nsName+":"+name))
 	}
-	if ns == NSManaged {
-		if err := ValidateAssetIdent(t, true, baseErr); err != nil {
-			return "", err
-		}
+	if err := ValidateAssetIdent(t, true, baseErr); err != nil {
+		return "", err
 	}
 	return t, nil
 }
@@ -190,31 +188,6 @@ func ValidateSourceFormat(raw string, invalidIDErr, invalidBundleErr error) (str
 		return "", domi18n.EF(invalidBundleErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "source_format"), domi18n.BoundStr("value", raw))
 	}
 	return fmtName, nil
-}
-
-// ValidateAndSortNodes 校验节点列表有效性、主机与身份引用完整性，并按比较函数排序返回副本。
-func ValidateAndSortNodes[N any, H, I comparable](
-	raw []N,
-	hosts map[H]bool,
-	idents map[I]bool,
-	valid func(N) bool,
-	hostRef func(N) H,
-	identRef func(N) I,
-	idStr func(N) string,
-	cmpFn func(N, N) int,
-	invalidNodeErr, missingRefErr error,
-) ([]N, error) {
-	for i, n := range raw {
-		if !valid(n) {
-			return nil, domi18n.EF(invalidNodeErr, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "nodes"), domi18n.Int("index", i))
-		}
-		if !hosts[hostRef(n)] || !idents[identRef(n)] {
-			return nil, domi18n.EF(missingRefErr, domi18n.KeyInvNodeMissingAssetRef, domi18n.BoundStr("node", idStr(n)))
-		}
-	}
-	out := slices.Clone(raw)
-	slices.SortFunc(out, cmpFn)
-	return out, nil
 }
 
 // ValidateUniqueRuleNames 校验质询规则列表中每个条目有效且非空规则名不重复。

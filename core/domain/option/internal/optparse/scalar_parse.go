@@ -26,12 +26,11 @@ func ParseStrictHostKeyCheckingCode(raw string, baseErr error) (uint8, error) {
 	}, baseErr)
 }
 
-// ParseOriginKindCode 解析策略来源分类编码。
+// ParseOriginKindCode 解析二态策略来源分类编码（managed / ad_hoc）。
 func ParseOriginKindCode(raw string, baseErr error) (uint8, error) {
 	if !HasForbiddenControlChar(raw) {
 		if v, ok := map[string]uint8{
-			"managed": OriginManaged, "openssh_virtual": OriginOpenSSHVirtual,
-			"openssh_derived": OriginOpenSSHDerived, "ad_hoc": OriginAdHoc,
+			"managed": OriginManaged, "ad_hoc": OriginAdHoc,
 		}[strings.ToLower(strings.TrimSpace(raw))]; ok {
 			return v, nil
 		}
@@ -95,27 +94,6 @@ func ParseSessionTypeCode(raw string, baseErr error) (uint8, error) {
 	return parseEnumTable(raw, "session_type", map[string]uint8{
 		"default": SessionTypeDefault, "none": SessionTypeNone, "subsystem": SessionTypeSubsystem,
 	}, baseErr)
-}
-
-// ParseCanonicalizeModeCode 解析 CanonicalizeHostname（no/false/yes/true/always）枚举编码。
-func ParseCanonicalizeModeCode(raw string, baseErr error) (uint8, error) {
-	return parseEnumTable(raw, "canonicalize_hostname", map[string]uint8{
-		"no": CanonicalizeNo, "false": CanonicalizeNo,
-		"yes": CanonicalizeYes, "true": CanonicalizeYes,
-		"always": CanonicalizeAlways,
-	}, baseErr)
-}
-
-// ParseCanonicalizeMaxDots 解析 CanonicalizeMaxDots 有界非负整数（0 <= v <= 64，禁止多余前导零）。
-func ParseCanonicalizeMaxDots(raw string, baseErr error) (int, error) {
-	v, err := ParseStrictUint(raw, 0, 16, "canonicalize_max_dots", baseErr)
-	if err != nil {
-		return 0, err
-	}
-	if v > MaxCanonicalizeMaxDots {
-		return 0, domi18n.EF(baseErr, domi18n.KeyCommonFieldRange, domi18n.Str("field", "canonicalize_max_dots"), domi18n.Uint64("value", v), domi18n.Int("min", 0), domi18n.Int("max", MaxCanonicalizeMaxDots))
-	}
-	return int(v), nil
 }
 
 // ParseSSHBool 解析 OpenSSH 布尔选项值（yes/true/no/false）。

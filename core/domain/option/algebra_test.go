@@ -587,22 +587,19 @@ func TestOptionLayerMonoidLaws(t *testing.T) {
 		"RequestTTY force", "SendEnv LANG LC_*", "SetEnv FOO=1 BAR=2", "RemoteCommand tmux attach",
 		"EscapeChar ^a", "SessionType subsystem", "StdinNull yes", "ForkAfterAuthentication yes",
 		"PermitLocalCommand yes", "LocalCommand echo ok %T",
-		"CanonicalizeHostname yes", "CanonicalDomains corp.local example.com", "CanonicalizeMaxDots 3",
-		"CanonicalizeFallbackLocal no", "CanonicalizePermittedCNAMEs *.a:*.b", "ForwardAgent $CUSTOM_AGENT")
+		"ForwardAgent $CUSTOM_AGENT")
 	l2 := mustOptionLayer(t, "Port 2200", "ProxyCommand ssh -W %h:%p gw.example.com", "ControlPath ~/.ssh/cm-%C",
 		"ControlPersist 10m", "AddressFamily inet6", "Ciphers -aes256-ctr", "IdentityFile none",
 		"PasswordAuthentication no", "KbdInteractiveAuthentication no", "UserKnownHostsFile none",
 		"GlobalKnownHostsFile none", "RemoteForward 9000 127.0.0.1:9000", "DynamicForward 1080",
 		"ClearAllForwardings yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes",
 		"SendEnv -LC_* TERM", "SetEnv FOO=9", "RemoteCommand none", "EscapeChar none",
-		"ForwardAgent /tmp/agent.sock", "CanonicalizeHostname always", "CanonicalDomains none",
-		"CanonicalizeMaxDots 0", "CanonicalizeFallbackLocal yes", "CanonicalizePermittedCNAMEs none")
+		"ForwardAgent /tmp/agent.sock")
 	l3 := mustOptionLayer(t, "ProxyJump none", "Ciphers chacha20-poly1305@openssh.com", "IdentityFile ~/.ssh/id_b",
 		"IdentityAgent SSH_AUTH_SOCK", "UserKnownHostsFile ~/.ssh/kh2 ~/.ssh/kh3",
 		"LocalForward 8081 127.0.0.1:81", "RemoteForward 1081", "DynamicForward *:1082",
 		"SendEnv -* APP_*", "BatchMode yes", "IdentitiesOnly yes", "StrictHostKeyChecking accept-new",
-		"ForwardAgent no", "CanonicalizeHostname no", "CanonicalDomains dev.local", "CanonicalizeMaxDots 64",
-		"CanonicalizePermittedCNAMEs *.x:*.y,*.z")
+		"ForwardAgent no")
 	universe := []OptionLayer{UnsetOptionLayer(), l1, l2, l3, DefaultOptionLayer()}
 	assertMonoidLaws(t, "OptionLayer", UnsetOptionLayer(), universe, OptionLayer.Compose, OptionLayer.Equal)
 }

@@ -32,13 +32,11 @@ func lookupDoctor(id string) string {
 	case "uc.doctor.unused_host":
 		return "Host is not referenced by any Node"
 	case "uc.doctor.unused_identity":
-		return "Identity is not referenced by any Node"
-	case "uc.doctor.openssh_read_failed":
-		return "failed to read OpenSSH read-only configuration"
-	case "uc.doctor.openssh_alias_shadowed":
-		return "managed node ID or alias shadows OpenSSH Host alias"
-	case "uc.doctor.openssh_jump_invalid":
-		return "invalid OpenSSH virtual host jump configuration"
+		return "Identity is not referenced by any Node, Profile, or default_identity"
+	case "uc.doctor.unused_profile":
+		return "Profile is not referenced by any Node or AdHocRule"
+	case "uc.doctor.adhoc_rule_missing_profile":
+		return "adhoc_rule {rule} references missing profile {profile}"
 	case "uc.doctor.key_signer_unavailable":
 		return "KeySignerPort is not configured; skipping private key verification"
 	case "uc.doctor.unknown_auth_method":
@@ -52,7 +50,7 @@ func lookupDoctor(id string) string {
 	case "uc.doctor.node_id_endpoint_mismatch":
 		return "node ID contains stale endpoint or user token ({token}) that disagrees with current target ({endpoint})"
 	case "uc.doctor.global_proxy_hop_missing":
-		return "global options.proxy jump hop {hop} does not match any managed node or OpenSSH host"
+		return "global options.proxy jump hop {hop} does not match any managed node"
 	default:
 		return ""
 	}
@@ -75,9 +73,8 @@ func keysDoctor() []string {
 		"uc.doctor.proxy_dag_invalid",
 		"uc.doctor.unused_host",
 		"uc.doctor.unused_identity",
-		"uc.doctor.openssh_read_failed",
-		"uc.doctor.openssh_alias_shadowed",
-		"uc.doctor.openssh_jump_invalid",
+		"uc.doctor.unused_profile",
+		"uc.doctor.adhoc_rule_missing_profile",
 		"uc.doctor.key_signer_unavailable",
 		"uc.doctor.unknown_auth_method",
 		"uc.doctor.private_key_inspect_failed",

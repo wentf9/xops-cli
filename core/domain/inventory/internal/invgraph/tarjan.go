@@ -8,30 +8,31 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-// 跨命名空间代理图顶点命名空间编码与有效边界，由父包 inventory.NamespaceKind 单源派生。
+// 代理图顶点命名空间编码与有效边界：
+//   - NSManaged 对应父包 inventory.NamespaceManaged（唯一公开命名空间）；
+//   - NSProfile 为内部无入边虚拟顶点命名空间，仅用于校验孤立 Profile.Proxy 跳板存在性与最大深度（R-M1）。
 const (
 	NSInvalid uint8 = iota
 	NSManaged
-	NSOpenSSH
+	NSProfile
 
 	NSMinValid = NSManaged
-	NSMaxValid = NSOpenSSH
+	NSMaxValid = NSManaged
 )
 
 // NamespaceName 返回命名空间底层编码对应的规范小写文本；越界值回退 "invalid"。
 func NamespaceName(ns uint8) string {
-	names := [NSMaxValid + 1]string{
-		NSInvalid: "invalid",
-		NSManaged: "managed",
-		NSOpenSSH: "openssh",
+	switch ns {
+	case NSManaged:
+		return "managed"
+	case NSProfile:
+		return "profile"
+	default:
+		return "invalid"
 	}
-	if int(ns) < len(names) {
-		return names[ns]
-	}
-	return names[NSInvalid]
 }
 
-// VertexKey 表示跨命名空间纯图算子中的强类型顶点键（命名空间编码 + 规范名称）。
+// VertexKey 表示纯图算子中的强类型顶点键（命名空间编码 + 规范名称）。
 type VertexKey struct {
 	NS   uint8
 	Name string
@@ -44,7 +45,7 @@ func (k VertexKey) Compare(o VertexKey) int {
 
 // String 返回规范文本 "<namespace>:<name>"。
 func (k VertexKey) String() string {
-	if k.NS < NSMinValid || k.NS > NSMaxValid {
+	if k.NS != NSManaged && k.NS != NSProfile {
 		return ""
 	}
 	return NamespaceName(k.NS) + ":" + k.Name
@@ -66,23 +67,23 @@ type DAGResult struct {
 	Cycles           [][]VertexKey
 }
 
-// ProxyGraph 维护跨命名空间代理图的顶点、别名索引与有向邻接表，提供纯图 Tarjan/深度/拓扑算子。
+// ProxyGraph 维护托管节点与无入边 Profile 虚拟顶点的别名索引与有向邻接表，提供纯图 Tarjan/深度/拓扑算子。
 type ProxyGraph struct {
 	vertices    []VertexKey
 	adj         map[VertexKey][]VertexKey
 	managedByID map[string]VertexKey
 	aliasToKey  map[string]VertexKey
-	openSSHKeys map[string]VertexKey
+	profileKeys map[string]VertexKey
 	errs        GraphErrors
 }
 
-// NewProxyGraph 构造具有预分配容量的空跨命名空间代理图。
-func NewProxyGraph(managedCap, openSSHCap int, errs GraphErrors) *ProxyGraph {
+// NewProxyGraph 构造具有预分配容量的空代理图。
+func NewProxyGraph(managedCap, profileCap int, errs GraphErrors) *ProxyGraph {
 	return &ProxyGraph{
-		adj:         make(map[VertexKey][]VertexKey, managedCap+openSSHCap),
+		adj:         make(map[VertexKey][]VertexKey, managedCap+profileCap),
 		managedByID: make(map[string]VertexKey, managedCap),
 		aliasToKey:  make(map[string]VertexKey, managedCap),
-		openSSHKeys: make(map[string]VertexKey, openSSHCap),
+		profileKeys: make(map[string]VertexKey, profileCap),
 		errs:        errs,
 	}
 }
@@ -92,9 +93,9 @@ func (g *ProxyGraph) AddManagedVertex(id string) error {
 	return g.addVertex(g.managedByID, NSManaged, id)
 }
 
-// AddOpenSSHVertex 注册 OpenSSH 虚拟节点顶点，重复别名返回 DuplicateID。
-func (g *ProxyGraph) AddOpenSSHVertex(alias string) error {
-	return g.addVertex(g.openSSHKeys, NSOpenSSH, alias)
+// AddProfileVertex 注册无入边 Profile 虚拟顶点（仅出边指向托管节点/别名），重复 ID 返回 DuplicateID。
+func (g *ProxyGraph) AddProfileVertex(id string) error {
+	return g.addVertex(g.profileKeys, NSProfile, id)
 }
 
 func (g *ProxyGraph) addVertex(index map[string]VertexKey, ns uint8, name string) error {
@@ -122,7 +123,7 @@ func (g *ProxyGraph) AddManagedAliases(nodeID string, aliases []string) error {
 	return nil
 }
 
-// SetEdges 按来源命名空间解析 hopHosts 对应的目标顶点并写入 src 的有向边；未知跳板返回 MissingHop。
+// SetEdges 解析 hopHosts 对应的托管节点或别名顶点并写入 src 的有向边；未知跳板返回 MissingHop。
 func (g *ProxyGraph) SetEdges(src VertexKey, hopHosts []string) error {
 	if len(hopHosts) == 0 {
 		g.adj[src] = nil
@@ -130,7 +131,7 @@ func (g *ProxyGraph) SetEdges(src VertexKey, hopHosts []string) error {
 	}
 	edges := make([]VertexKey, len(hopHosts))
 	for i, host := range hopHosts {
-		dst, ok := g.lookupHop(host, src.NS)
+		dst, ok := g.lookupHop(host)
 		if !ok {
 			return domi18n.EF(g.errs.MissingHop, domi18n.KeyInventoryHopUnknown, domi18n.BoundStr("node", src.String()), domi18n.BoundStr("hop", host))
 		}
@@ -140,15 +141,12 @@ func (g *ProxyGraph) SetEdges(src VertexKey, hopHosts []string) error {
 	return nil
 }
 
-func (g *ProxyGraph) lookupHop(host string, fromNS uint8) (VertexKey, bool) {
-	order := [3]map[string]VertexKey{g.managedByID, g.aliasToKey, g.openSSHKeys}
-	if fromNS == NSOpenSSH {
-		order = [3]map[string]VertexKey{g.openSSHKeys, g.managedByID, g.aliasToKey}
+func (g *ProxyGraph) lookupHop(host string) (VertexKey, bool) {
+	if k, ok := g.managedByID[host]; ok {
+		return k, true
 	}
-	for _, t := range order {
-		if k, ok := t[host]; ok {
-			return k, true
-		}
+	if k, ok := g.aliasToKey[host]; ok {
+		return k, true
 	}
 	return VertexKey{}, false
 }
@@ -166,8 +164,11 @@ func (g *ProxyGraph) Validate(maxDepth int) (DAGResult, error) {
 	return DAGResult{MaxObservedDepth: maxObs, TopoOrder: g.collectTopoPostOrder()}, nil
 }
 
-// ResolveChain 在已验证无环的图中按拓扑去重后序解析 start 的跳板链 [bastion..., start]。
+// ResolveChain 在已验证无环的图中按拓扑去重后序解析托管节点 start 的跳板链 [bastion..., start]。
 func (g *ProxyGraph) ResolveChain(start VertexKey) ([]VertexKey, error) {
+	if start.NS != NSManaged {
+		return nil, domi18n.EF(g.errs.MissingHop, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "target"), domi18n.BoundStr("value", start.String()))
+	}
 	if _, ok := g.adj[start]; !ok {
 		return nil, domi18n.EF(g.errs.MissingHop, domi18n.KeyCommonUnknownValue, domi18n.Str("kind", "target"), domi18n.BoundStr("value", start.String()))
 	}
@@ -266,10 +267,12 @@ func (g *ProxyGraph) countAncestorsBounded(cur VertexKey, maxDepth int, seen map
 }
 
 func (g *ProxyGraph) collectTopoPostOrder() []VertexKey {
-	emitted := make(map[VertexKey]bool, len(g.vertices))
-	topo := make([]VertexKey, 0, len(g.vertices))
+	emitted := make(map[VertexKey]bool, len(g.managedByID))
+	topo := make([]VertexKey, 0, len(g.managedByID))
 	for _, v := range g.vertices {
-		g.collectJumpChain(v, emitted, &topo)
+		if v.NS == NSManaged {
+			g.collectJumpChain(v, emitted, &topo)
+		}
 	}
 	return topo
 }

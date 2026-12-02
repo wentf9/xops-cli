@@ -195,3 +195,124 @@ func TestResolutionTrace_OrderAndView(t *testing.T) {
 		t.Fatalf("unexpected trace view: %+v", view)
 	}
 }
+
+func TestResolutionTierAndMatchKindConvergence(t *testing.T) {
+	assertResolutionTierRoundTripAndRejections(t)
+	assertMatchKindRoundTripAndRejections(t)
+	assertAdHocRuleTraceView(t)
+}
+
+func assertResolutionTierRoundTripAndRejections(t *testing.T) {
+	t.Helper()
+	var zero domdns.ResolutionTier
+	if zero.IsValid() || !zero.IsZero() || zero.String() != "invalid" {
+		t.Fatalf("零值 ResolutionTier 必须失败关闭: %+v", zero)
+	}
+	if _, err := zero.MarshalText(); !errors.Is(err, domdns.ErrInvalidTrace) {
+		t.Fatalf("零值 ResolutionTier.MarshalText 期望 ErrInvalidTrace，实际=%v", err)
+	}
+	for _, tc := range []struct {
+		tier domdns.ResolutionTier
+		text string
+	}{
+		{domdns.TierManaged, "managed"},
+		{domdns.TierAdHocRule, "adhoc_rule"},
+		{domdns.TierCustomDNS, "custom_dns"},
+		{domdns.TierSystemDNS, "system_dns"},
+	} {
+		assertSingleResolutionTier(t, tc.tier, tc.text)
+	}
+	for _, bad := range []string{"", "openssh", "invalid", "tier_unknown"} {
+		if _, err := domdns.ParseResolutionTier(bad); !errors.Is(err, domdns.ErrInvalidTrace) {
+			t.Fatalf("ParseResolutionTier(%q) 应拒绝并返回 ErrInvalidTrace，实际=%v", bad, err)
+		}
+	}
+}
+
+func assertSingleResolutionTier(t *testing.T, tier domdns.ResolutionTier, text string) {
+	t.Helper()
+	if !tier.IsValid() || tier.IsZero() || tier.String() != text {
+		t.Fatalf("ResolutionTier(%v) 状态异常: str=%q", tier, tier.String())
+	}
+	got, err := domdns.ParseResolutionTier(text)
+	if err != nil || got != tier {
+		t.Fatalf("ParseResolutionTier(%q) = (%v, %v), 期望 %v", text, got, err, tier)
+	}
+	raw, err := tier.MarshalText()
+	var rt domdns.ResolutionTier
+	if err != nil || rt.UnmarshalText(raw) != nil || rt != tier {
+		t.Fatalf("ResolutionTier(%q) 文本往返失败: raw=%q rt=%v err=%v", text, raw, rt, err)
+	}
+}
+
+func assertMatchKindRoundTripAndRejections(t *testing.T) {
+	t.Helper()
+	var zero domdns.MatchKind
+	if zero.IsValid() || !zero.IsZero() || zero.String() != "invalid" {
+		t.Fatalf("零值 MatchKind 必须失败关闭: %+v", zero)
+	}
+	if _, err := zero.MarshalText(); !errors.Is(err, domdns.ErrInvalidTrace) {
+		t.Fatalf("零值 MatchKind.MarshalText 期望 ErrInvalidTrace，实际=%v", err)
+	}
+	for _, tc := range []struct {
+		kind domdns.MatchKind
+		text string
+	}{
+		{domdns.MatchNodeID, "node_id"},
+		{domdns.MatchNodeAlias, "node_alias"},
+		{domdns.MatchHostID, "host_id"},
+		{domdns.MatchHostAlias, "host_alias"},
+		{domdns.MatchEndpoint, "endpoint"},
+		{domdns.MatchTag, "tag"},
+		{domdns.MatchAdHocRule, "adhoc_rule"},
+		{domdns.MatchDNSLiteralIP, "dns_literal_ip"},
+		{domdns.MatchDNSAddress, "dns_address"},
+	} {
+		assertSingleMatchKind(t, tc.kind, tc.text)
+	}
+	for _, bad := range []string{"", "openssh_literal", "openssh_pattern", "dns_cname", "invalid"} {
+		if _, err := domdns.ParseMatchKind(bad); !errors.Is(err, domdns.ErrInvalidTrace) {
+			t.Fatalf("ParseMatchKind(%q) 应拒绝并返回 ErrInvalidTrace，实际=%v", bad, err)
+		}
+	}
+}
+
+func assertSingleMatchKind(t *testing.T, kind domdns.MatchKind, text string) {
+	t.Helper()
+	if !kind.IsValid() || kind.IsZero() || kind.String() != text {
+		t.Fatalf("MatchKind(%v) 状态异常: str=%q", kind, kind.String())
+	}
+	got, err := domdns.ParseMatchKind(text)
+	if err != nil || got != kind {
+		t.Fatalf("ParseMatchKind(%q) = (%v, %v), 期望 %v", text, got, err, kind)
+	}
+	raw, err := kind.MarshalText()
+	var rt domdns.MatchKind
+	if err != nil || rt.UnmarshalText(raw) != nil || rt != kind {
+		t.Fatalf("MatchKind(%q) 文本往返失败: raw=%q rt=%v err=%v", text, raw, rt, err)
+	}
+}
+
+func assertAdHocRuleTraceView(t *testing.T) {
+	t.Helper()
+	stRule, err := domdns.NewTraceStep(domdns.TraceStepSpec{
+		Tier: domdns.TierAdHocRule, MatchKind: domdns.MatchAdHocRule,
+		Input: "10.20.1.9", Resolved: "prod-bastion", Detail: "corp-vpc-net",
+	})
+	if err != nil {
+		t.Fatalf("NewTraceStep(AdHocRule): %v", err)
+	}
+	stLit, err := domdns.NewTraceStep(domdns.TraceStepSpec{
+		Tier: domdns.TierSystemDNS, MatchKind: domdns.MatchDNSLiteralIP,
+		Input: "10.20.1.9", Resolved: "10.20.1.9", Addrs: []netip.Addr{netip.MustParseAddr("10.20.1.9")},
+	})
+	if err != nil {
+		t.Fatalf("NewTraceStep(LiteralIP): %v", err)
+	}
+	tr := domdns.EmptyResolutionTrace().Append(stRule).Append(stLit)
+	view := tr.ToView()
+	if tr.PrimaryTier() != domdns.TierAdHocRule || tr.FinalTier() != domdns.TierSystemDNS ||
+		view.PrimaryTier != "adhoc_rule" || view.Steps[0].MatchKind != "adhoc_rule" {
+		t.Fatalf("AdHocRule 轨迹视图异常: %+v", view)
+	}
+}

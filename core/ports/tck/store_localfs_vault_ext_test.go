@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
@@ -248,25 +249,38 @@ func (memFormatImporter) Import(ctx context.Context, _ string, r io.Reader) (inv
 	return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: "csv"})
 }
 
-type memOpenSSHSource struct {
-	hosts []ports.OpenSSHVirtualHost
+type memFileFormatImporter struct {
+	validPath pathalg.LocalSourcePath
 }
 
-func (s memOpenSSHSource) ListVirtualHosts(ctx context.Context) ([]ports.OpenSSHVirtualHost, error) {
+func (memFileFormatImporter) Format() string { return "openssh" }
+func (memFileFormatImporter) Import(ctx context.Context, _ string, r io.Reader) (inventory.ImportBundle, error) {
 	if ctx == nil {
-		return nil, ports.ErrNilContext
+		return zero[inventory.ImportBundle](), ports.ErrNilContext
 	}
-	return slices.Clone(s.hosts), nil
+	if r == nil {
+		return zero[inventory.ImportBundle](), ports.ErrInvalidArgument
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return zero[inventory.ImportBundle](), err
+	}
+	if !bytes.Contains(raw, []byte("Host ")) {
+		return zero[inventory.ImportBundle](), ports.ErrCorruptData
+	}
+	return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: "openssh"})
 }
-
-func (s memOpenSSHSource) ResolveTier4(ctx context.Context, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
+func (m memFileFormatImporter) ImportFile(ctx context.Context, path pathalg.LocalSourcePath, opts ports.FileImportOptions) (inventory.ImportBundle, error) {
 	if ctx == nil {
-		return option.UnsetOptionLayer(), ports.ErrNilContext
+		return zero[inventory.ImportBundle](), ports.ErrNilContext
 	}
-	if ep, ok := endpoint.Get(); !target.IsValid() || (ok && !ep.IsValid()) {
-		return option.UnsetOptionLayer(), ports.ErrInvalidArgument
+	if !path.IsValid() || !opts.IsValid() {
+		return zero[inventory.ImportBundle](), ports.ErrInvalidArgument
 	}
-	return option.UnsetOptionLayer(), nil
+	if !path.Equal(m.validPath) {
+		return zero[inventory.ImportBundle](), ports.ErrNotFound
+	}
+	return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: "openssh"})
 }
 
 type memLockState struct {
@@ -1000,7 +1014,7 @@ func (h *memHostTrust) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, k
 	return nil
 }
 
-func TestTCKStoreAndOpenSSHSuites(t *testing.T) {
+func TestTCKStoreAndImporterSuites(t *testing.T) {
 	tck.RunInventoryStoreSuite(t, newMemInventoryStore)
 	tck.RunJournalStoreSuite(t, tck.JournalStoreFixture{
 		NewStore: func(*testing.T) ports.JournalStore {
@@ -1016,23 +1030,254 @@ func TestTCKStoreAndOpenSSHSuites(t *testing.T) {
 		InvalidInput: func() io.Reader { return strings.NewReader("bad-header\n") },
 	})
 
-	vh, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "bastion", Endpoint: algebraic.Some(tck.MustEndpoint(t, "198.51.100.1", 22)),
-	})
+	validCfg, err := pathalg.ParseLocalSourcePath("/etc/ssh/tck_ssh_config")
 	if err != nil {
 		t.Fatal(err)
 	}
-	orig, err := option.ParseOriginalHost("bastion")
+	missingCfg, err := pathalg.ParseLocalSourcePath("/etc/ssh/tck_missing_config")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tck.RunOpenSSHConfigSourceSuite(t, tck.OpenSSHConfigFixture{
-		NewSource: func(*testing.T) ports.OpenSSHConfigSource {
-			return memOpenSSHSource{hosts: []ports.OpenSSHVirtualHost{vh}}
+	tck.RunFileFormatImporterSuite(t, tck.FileFormatImporterFixture{
+		NewImporter: func(*testing.T) ports.FileFormatImporter {
+			return memFileFormatImporter{validPath: validCfg}
 		},
-		TargetHost: orig,
-		Endpoint:   tck.MustEndpoint(t, "198.51.100.1", 22),
+		ValidPath:   validCfg,
+		InvalidPath: algebraic.Some(missingCfg),
 	})
+}
+
+func TestGraphsEqualAntiErasureGuard(t *testing.T) {
+	base := tck.MustRichGraph(t, "guard")
+	if !tck.GraphsEqual(base, base) {
+		t.Fatal("相同富资产图 GraphsEqual 必须返回 true")
+	}
+	var zeroGraph inventory.Graph
+	if tck.GraphsEqual(zeroGraph, zeroGraph) || tck.GraphsEqual(base, zeroGraph) || tck.GraphsEqual(zeroGraph, base) {
+		t.Fatal("零值资产图 GraphsEqual 必须 fail-closed 返回 false")
+	}
+	hosts := base.Hosts()
+	idents := base.Identities()
+	profiles := base.Profiles()
+	nodes := base.Nodes()
+
+	// 1. 擦除 Graph.Profiles
+	noProfilesNodes := make([]inventory.Node, 0, len(nodes))
+	for _, n := range nodes {
+		nn, err := inventory.NewNode(inventory.NodeSpec{
+			ID: n.ID(), HostRef: n.HostRef(), IdentityRef: n.IdentityRef(),
+			Proxy: n.Proxy(), Options: n.Options(), Origin: n.Origin(), SyncSource: n.SyncSource(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		noProfilesNodes = append(noProfilesNodes, nn)
+	}
+	gNoProfiles := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, DefaultIdentity: base.DefaultIdentity(), Nodes: noProfilesNodes,
+	})
+	if tck.GraphsEqual(base, gNoProfiles) {
+		t.Fatal("擦除 Graph.Profiles 后 GraphsEqual 必须返回 false")
+	}
+
+	// 2. 擦除 Graph.DefaultIdentity（调整 node-def 显式携带身份以便构成合法图）
+	explicitDefNodes := cloneNodesWithExplicitIdentity(t, nodes, idents[0].ID())
+	gNoDefaultID := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, Profiles: profiles, Nodes: explicitDefNodes,
+	})
+	if tck.GraphsEqual(base, gNoDefaultID) {
+		t.Fatal("擦除 Graph.DefaultIdentity 或改写 Node.IdentityRef 后 GraphsEqual 必须返回 false")
+	}
+	// 同组节点对比：仅差 Graph.DefaultIdentity（Some vs None）必须检出。
+	gWithDefaultID := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: explicitDefNodes,
+	})
+	if tck.GraphsEqual(gWithDefaultID, gNoDefaultID) {
+		t.Fatal("仅擦除 Graph.DefaultIdentity 时 GraphsEqual 必须返回 false")
+	}
+
+	// 3. 篡改 Node.Profiles 顺序（[profB, profA] -> [profA, profB]）
+	swappedNodes := slices.Clone(nodes)
+	richIdx := slices.IndexFunc(swappedNodes, func(n inventory.Node) bool { return len(n.Profiles()) == 2 && n.SyncSource().IsSome() })
+	if richIdx < 0 {
+		t.Fatal("MustRichGraph 须包含携带双 Profile 与 SyncSource 的节点")
+	}
+	n0 := swappedNodes[richIdx]
+	n0Profs := n0.Profiles()
+	slices.Reverse(n0Profs)
+	swappedN0, err := inventory.NewNode(inventory.NodeSpec{
+		ID: n0.ID(), HostRef: n0.HostRef(), IdentityRef: n0.IdentityRef(), Profiles: n0Profs,
+		Proxy: n0.Proxy(), Options: n0.Options(), Origin: n0.Origin(), SyncSource: n0.SyncSource(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	swappedNodes[richIdx] = swappedN0
+	gSwappedProfiles := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: swappedNodes,
+	})
+	if tck.GraphsEqual(base, gSwappedProfiles) {
+		t.Fatal("Node.Profiles 优先级顺序变更时 GraphsEqual 必须返回 false")
+	}
+
+	// 4. 篡改 Node.IdentityRef（None -> Some）
+	if tck.GraphsEqual(base, gWithDefaultID) {
+		t.Fatal("Node.IdentityRef 从 None 变为 Some 时 GraphsEqual 必须返回 false")
+	}
+
+	verifyGraphsEqualProfileFieldsErasure(t, base)
+	verifyGraphsEqualSyncSourceErasure(t, base, richIdx)
+}
+
+func verifyGraphsEqualProfileFieldsErasure(t *testing.T, base inventory.Graph) {
+	t.Helper()
+	profiles := base.Profiles()
+	profIdx := slices.IndexFunc(profiles, func(p inventory.Profile) bool {
+		return p.Execution().IsSome() && p.Privilege().IsSome() && p.PrivilegePasswordRef().IsSome()
+	})
+	if profIdx < 0 {
+		t.Fatal("MustRichGraph 须包含填充 Proxy/Execution/Privilege/PrivilegePasswordRef 的 Profile")
+	}
+	p0 := profiles[profIdx]
+	if _, ok := p0.Proxy().(*option.ProxyJumpChain); !ok {
+		t.Fatal("MustRichGraph 目标 Profile 须携带 ProxyJumpChain")
+	}
+	baseSpec := func() inventory.ProfileSpec {
+		return inventory.ProfileSpec{
+			ID: p0.ID(), IdentityRef: p0.IdentityRef(), Proxy: p0.Proxy(), Options: p0.Options(),
+			Execution: p0.Execution(), Privilege: p0.Privilege(), PrivilegePasswordRef: p0.PrivilegePasswordRef(),
+			Tags: p0.Tags(), Description: p0.Description(),
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*inventory.ProfileSpec)
+	}{
+		{"Profile.Proxy", func(s *inventory.ProfileSpec) { s.Proxy = option.NewProxyUnset() }},
+		{"Profile.Execution", func(s *inventory.ProfileSpec) { s.Execution = algebraic.None[execution.LaunchProfile]() }},
+		{"Profile.Privilege", func(s *inventory.ProfileSpec) {
+			s.Privilege = algebraic.None[inventory.PrivilegePolicy]()
+			s.PrivilegePasswordRef = algebraic.None[secret.Ref]()
+		}},
+		{"Profile.PrivilegePasswordRef", func(s *inventory.ProfileSpec) { s.PrivilegePasswordRef = algebraic.None[secret.Ref]() }},
+	}
+	for _, tc := range cases {
+		sp := baseSpec()
+		tc.mutate(&sp)
+		altProf, err := inventory.NewProfile(sp)
+		if err != nil {
+			t.Fatalf("NewProfile(%s): %v", tc.name, err)
+		}
+		altProfs := slices.Clone(profiles)
+		altProfs[profIdx] = altProf
+		altGraph := mustBuildGraph(t, inventory.GraphSpec{
+			Hosts: base.Hosts(), Identities: base.Identities(), Profiles: altProfs,
+			DefaultIdentity: base.DefaultIdentity(), Nodes: base.Nodes(), KnownStores: base.KnownStores(),
+		})
+		if tck.GraphsEqual(base, altGraph) {
+			t.Fatalf("擦除 %s 时 GraphsEqual 必须返回 false", tc.name)
+		}
+	}
+}
+
+func verifyGraphsEqualSyncSourceErasure(t *testing.T, base inventory.Graph, richNodeIdx int) {
+	t.Helper()
+	hosts := base.Hosts()
+	idents := base.Identities()
+	profiles := base.Profiles()
+	nodes := base.Nodes()
+
+	// 5. 擦除 Host.SyncSource
+	hNoSync, err := inventory.NewHost(inventory.HostSpec{ID: hosts[0].ID(), Endpoint: hosts[0].Endpoint()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gNoHostSync := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: []inventory.Host{hNoSync}, Identities: idents, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: nodes,
+	})
+	if tck.GraphsEqual(base, gNoHostSync) {
+		t.Fatal("擦除 Host.SyncSource 时 GraphsEqual 必须返回 false")
+	}
+
+	// 6. 擦除 Identity.SyncSource
+	iNoSync, err := inventory.NewIdentity(inventory.IdentitySpec{ID: idents[0].ID(), User: idents[0].User(), Auth: idents[0].Auth()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gNoIdentSync := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: []inventory.Identity{iNoSync}, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: nodes,
+	})
+	if tck.GraphsEqual(base, gNoIdentSync) {
+		t.Fatal("擦除 Identity.SyncSource 时 GraphsEqual 必须返回 false")
+	}
+
+	// 7. 修改 Node.SyncSource.OriginFile（同源但展示文件漂移亦须检出）与彻底擦除 Node.SyncSource
+	n0 := nodes[richNodeIdx]
+	origSS, ok := n0.SyncSource().Get()
+	if !ok {
+		t.Fatal("MustRichGraph 目标节点须携带 SyncSource")
+	}
+	altSS, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format: origSS.Format(), SourceKey: origSS.SourceKey(), ExternalID: origSS.ExternalID(), OriginFile: "/etc/ssh/config.d/drifted.conf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	altN0, err := inventory.NewNode(inventory.NodeSpec{
+		ID: n0.ID(), HostRef: n0.HostRef(), IdentityRef: n0.IdentityRef(), Profiles: n0.Profiles(),
+		Proxy: n0.Proxy(), Options: n0.Options(), Origin: n0.Origin(), SyncSource: algebraic.Some(altSS),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	altNodes := slices.Clone(nodes)
+	altNodes[richNodeIdx] = altN0
+	gAltNodeSync := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: altNodes,
+	})
+	if tck.GraphsEqual(base, gAltNodeSync) {
+		t.Fatal("Node.SyncSource 变更时 GraphsEqual 必须返回 false")
+	}
+	noSyncN0, err := inventory.NewNode(inventory.NodeSpec{
+		ID: n0.ID(), HostRef: n0.HostRef(), IdentityRef: n0.IdentityRef(), Profiles: n0.Profiles(),
+		Proxy: n0.Proxy(), Options: n0.Options(), Origin: n0.Origin(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noSyncNodes := slices.Clone(nodes)
+	noSyncNodes[richNodeIdx] = noSyncN0
+	gNoNodeSync := mustBuildGraph(t, inventory.GraphSpec{
+		Hosts: hosts, Identities: idents, Profiles: profiles, DefaultIdentity: base.DefaultIdentity(), Nodes: noSyncNodes,
+	})
+	if tck.GraphsEqual(base, gNoNodeSync) {
+		t.Fatal("擦除 Node.SyncSource 时 GraphsEqual 必须返回 false")
+	}
+}
+
+func cloneNodesWithExplicitIdentity(t *testing.T, nodes []inventory.Node, iid inventory.IdentityID) []inventory.Node {
+	t.Helper()
+	out := make([]inventory.Node, 0, len(nodes))
+	for _, n := range nodes {
+		nn, err := inventory.NewNode(inventory.NodeSpec{
+			ID: n.ID(), HostRef: n.HostRef(), IdentityRef: algebraic.Some(iid), Profiles: n.Profiles(),
+			Proxy: n.Proxy(), Options: n.Options(), Origin: n.Origin(), SyncSource: n.SyncSource(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, nn)
+	}
+	return out
+}
+
+func mustBuildGraph(t *testing.T, spec inventory.GraphSpec) inventory.Graph {
+	t.Helper()
+	g, err := inventory.NewGraph(spec)
+	if err != nil {
+		t.Fatalf("NewGraph: %v", err)
+	}
+	return g
 }
 
 func TestTCKLocalFSSuites(t *testing.T) {

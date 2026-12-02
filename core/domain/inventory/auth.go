@@ -12,40 +12,6 @@ import (
 
 const authCanonicalDomainTag = "xops.inventory.auth_method.v1"
 
-// AuthMethodKind 标识 SSH 认证方式判别类别；零值 AuthMethodKindInvalid 失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type AuthMethodKind uint8
-
-const (
-	AuthMethodKindInvalid             AuthMethodKind = iota // 无效认证方式（零值失败关闭）
-	AuthMethodKindPassword                                  // 密码凭据引用认证
-	AuthMethodKindPrivateKey                                // 私钥与可选证书/绑定口令认证
-	AuthMethodKindAgent                                     // SSH Agent 认证
-	AuthMethodKindKeyboardInteractive                       // RFC 4256 质询应答认证
-	AuthMethodKindComposite                                 // 多因素或有序组合认证
-)
-
-// ParseAuthMethodKind 严格解析认证方式类别文本。
-func ParseAuthMethodKind(raw string) (AuthMethodKind, error) {
-	return invgraph.ParseEnumByName(raw, AuthMethodKindPassword, AuthMethodKindComposite, AuthMethodKindInvalid, AuthMethodKind.String, ErrInvalidAuthMethod)
-}
-func (k AuthMethodKind) IsValid() bool {
-	return k >= AuthMethodKindPassword && k <= AuthMethodKindComposite
-}
-func (k AuthMethodKind) IsZero() bool { return k == AuthMethodKindInvalid }
-func (k AuthMethodKind) String() string {
-	return invgraph.EnumName(uint8(k), "invalid", "invalid", "password", "private_key", "agent", "keyboard_interactive", "composite")
-}
-func (k AuthMethodKind) AppendText(b []byte) ([]byte, error) {
-	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidAuthMethod)
-}
-func (k AuthMethodKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
-func (k *AuthMethodKind) UnmarshalText(text []byte) error {
-	return unmarshalText(k, text, ParseAuthMethodKind)
-}
-
 // AuthMethod 是 SSH 认证方式的封闭代数和类型（RFC §3.6）：
 // *AuthPassword | *AuthPrivateKey | *AuthAgent | *AuthKeyboardInteractive | *AuthComposite。
 //

@@ -119,17 +119,15 @@ func applyOptionField(l *OptionLayer, key OptionKey, tokens []string, val string
 
 func tokenOptionDispatch() map[OptionKey]func(*OptionLayer, []string) error {
 	return map[OptionKey]func(*OptionLayer, []string) error{
-		KeyIdentityFile:                bindTokens(ParsePathListEntries, OptionLayer.WithIdentityFiles),
-		KeyCertificateFile:             bindTokens(ParsePathListEntries, OptionLayer.WithCertificateFiles),
-		KeyUserKnownHostsFile:          bindTokens(ParseKnownHostsList, OptionLayer.WithUserKnownHostsFiles),
-		KeyGlobalKnownHostsFile:        bindTokens(ParseKnownHostsList, OptionLayer.WithGlobalKnownHostsFiles),
-		KeyLocalForward:                bindTokens(ParseLocalForwardList, OptionLayer.WithLocalForwards),
-		KeyRemoteForward:               bindTokens(ParseRemoteForwardList, OptionLayer.WithRemoteForwards),
-		KeyDynamicForward:              bindTokens(ParseDynamicForwardList, OptionLayer.WithDynamicForwards),
-		KeySendEnv:                     bindTokens(ParseEnvFilterTokens, OptionLayer.WithSendEnv),
-		KeySetEnv:                      bindTokens(ParseEnvSetTokens, OptionLayer.WithSetEnv),
-		KeyCanonicalDomains:            bindTokens(ParseCanonicalDomains, OptionLayer.WithCanonicalDomains),
-		KeyCanonicalizePermittedCNAMEs: bindTokens(ParseCanonicalizePermittedCNAMEs, OptionLayer.WithCanonicalizePermittedCNAMEs),
+		KeyIdentityFile:         bindTokens(ParsePathListEntries, OptionLayer.WithIdentityFiles),
+		KeyCertificateFile:      bindTokens(ParsePathListEntries, OptionLayer.WithCertificateFiles),
+		KeyUserKnownHostsFile:   bindTokens(ParseKnownHostsList, OptionLayer.WithUserKnownHostsFiles),
+		KeyGlobalKnownHostsFile: bindTokens(ParseKnownHostsList, OptionLayer.WithGlobalKnownHostsFiles),
+		KeyLocalForward:         bindTokens(ParseLocalForwardList, OptionLayer.WithLocalForwards),
+		KeyRemoteForward:        bindTokens(ParseRemoteForwardList, OptionLayer.WithRemoteForwards),
+		KeyDynamicForward:       bindTokens(ParseDynamicForwardList, OptionLayer.WithDynamicForwards),
+		KeySendEnv:              bindTokens(ParseEnvFilterTokens, OptionLayer.WithSendEnv),
+		KeySetEnv:               bindTokens(ParseEnvSetTokens, OptionLayer.WithSetEnv),
 	}
 }
 
@@ -145,9 +143,6 @@ func scalarOptionDispatch() map[OptionKey]func(*OptionLayer, string) error {
 		KeyUser:                         bindStr(ParseUsername, OptionLayer.WithUser),
 		KeyProxyJump:                    bindStr(ParseProxyJump, OptionLayer.WithProxyRoute),
 		KeyProxyCommand:                 bindStr(ParseProxyCommand, OptionLayer.WithProxyRoute),
-		KeyCanonicalizeHostname:         bindStr(ParseCanonicalizeMode, OptionLayer.WithCanonicalizeHostname),
-		KeyCanonicalizeMaxDots:          bindStr(func(s string) (int, error) { return optparse.ParseCanonicalizeMaxDots(s, ErrInvalidOption) }, OptionLayer.WithCanonicalizeMaxDots),
-		KeyCanonicalizeFallbackLocal:    bindBool(OptionLayer.WithCanonicalizeFallbackLocal),
 		KeyControlMaster:                bindCtrl(ParseControlMasterMode, ControlPolicy.WithMaster),
 		KeyControlPath:                  bindCtrl(ParseControlPath, ControlPolicy.WithPath),
 		KeyControlPersist:               bindCtrl(ParseControlPersist, ControlPolicy.WithPersist),

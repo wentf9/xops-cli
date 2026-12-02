@@ -3,7 +3,7 @@
 // 本包仅允许被测试代码导入（0 生产可达，由 xopsvet/archbound 在编译期强制），可供以下适配层直接复用：
 //   - core/osfs（ScopedRootFS / OperatorReadFS / 旁路锁与崩溃清理契约）
 //   - core/internal/sim（全部端口的确定性仿真适配器）
-//   - internal/host/{store,openssh,vault,sys,audit}（本机真实宿主适配器）
+//   - internal/host/{store,vault,sys,audit}（本机真实宿主适配器）
 //   - core/internal/sshnet/{dial,priv,mux,sftp}（真实 SSH / SFTP 传输适配器）
 //
 // 关键工程与静态分析不变量：
@@ -74,6 +74,13 @@ func MustPublicKey(t *testing.T, fpRaw string, seed byte) ports.PublicKeyInfo {
 func MustGraph(t *testing.T, suffix string) inventory.Graph {
 	t.Helper()
 	return tckutil.MustGraph(t, suffix)
+}
+func MustRichGraph(t *testing.T, suffix string) inventory.Graph {
+	t.Helper()
+	return tckutil.MustRichGraph(t, suffix)
+}
+func GraphsEqual(a, b inventory.Graph) bool {
+	return tckutil.GraphsEqual(a, b)
 }
 func MustHopAndPlan(t *testing.T) (plan.SealedConnectionPlan, plan.SealedConnectionPlan) {
 	t.Helper()

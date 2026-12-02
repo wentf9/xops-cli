@@ -12,278 +12,172 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 )
 
-// TestCanonicalizeMonoidCNAMEAndManagedClamp 验证 E1 5 项 Canonicalize* 幺半群律、CNAME 匹配与 OriginManaged 显式钳位。
-func TestCanonicalizeMonoidCNAMEAndManagedClamp(t *testing.T) {
-	assertCanonicalizeModeZeroAndParse(t)
-	assertCanonicalDomainsMonoid(t)
-	assertPermittedCNAMEsMonoidAndMatch(t)
-	assertOriginManagedClampsCanonicalize(t)
+// TestFourSlotPolicyPriorityAndOriginAdHocNodeClamp 验证 ADR-021 四槽优先级（CLI > Node > Profile > Global > Default）、
+// OriginAdHoc 节点槽位静默钳位、废弃 Canonicalize* / OpenSSH Origin 拒绝与 WithoutEntityTargetAndProxyFields 剥离边界。
+func TestFourSlotPolicyPriorityAndOriginAdHocNodeClamp(t *testing.T) {
+	assertRemovedCanonicalizeAndOriginRejected(t)
+	assertFourSlotPriorityManagedAndAdHoc(t)
+	assertWithoutEntityTargetAndProxyFieldsPreserves47Keys(t)
 }
 
-func assertCanonicalizeModeZeroAndParse(t *testing.T) {
+func assertRemovedCanonicalizeAndOriginRejected(t *testing.T) {
 	t.Helper()
-	var zero option.CanonicalizeMode
-	if zero.IsSet() || zero.IsEnabled() || zero.String() != "" {
-		t.Fatalf("零值 CanonicalizeMode 必须未设置且非启用: set=%v en=%v str=%q", zero.IsSet(), zero.IsEnabled(), zero.String())
-	}
-	if _, err := zero.MarshalText(); !errors.Is(err, option.ErrInvalidOption) {
-		t.Fatalf("零值 CanonicalizeMode MarshalText 应返回 ErrInvalidOption，实际=%v", err)
-	}
-	for _, tc := range []struct {
-		raw string
-		exp option.CanonicalizeMode
-		en  bool
-	}{
-		{"no", option.CanonicalizeNo, false},
-		{"FALSE", option.CanonicalizeNo, false},
-		{"yes", option.CanonicalizeYes, true},
-		{"True", option.CanonicalizeYes, true},
-		{"always", option.CanonicalizeAlways, true},
-	} {
-		got, err := option.ParseCanonicalizeMode(tc.raw)
-		if err != nil || got != tc.exp || got.IsEnabled() != tc.en {
-			t.Fatalf("ParseCanonicalizeMode(%q) 异常: got=%v en=%v err=%v", tc.raw, got, got.IsEnabled(), err)
-		}
-	}
-	if _, err := option.ParseCanonicalizeMode("maybe"); !errors.Is(err, option.ErrInvalidOption) {
-		t.Fatalf("非法 CanonicalizeMode 应拒绝，实际=%v", err)
-	}
-}
-
-func assertCanonicalDomainsMonoid(t *testing.T) {
-	t.Helper()
-	u := option.UnsetCanonicalDomains()
-	dis, err := option.ParseCanonicalDomains([]string{"none"})
-	if err != nil || !dis.IsDisabled() || dis.String() != "none" {
-		t.Fatalf("ParseCanonicalDomains(none) 异常: dis=%v err=%v", dis, err)
-	}
-	d1, err := option.ParseCanonicalDomains([]string{"Corp.Local.", "prod.internal", "corp.local"})
-	if err != nil || !d1.IsSet() || !slices.Equal(d1.Items(), []string{"corp.local", "prod.internal"}) {
-		t.Fatalf("CanonicalDomains 归一化/去重异常: items=%v err=%v", d1.Items(), err)
-	}
-	d2, err := option.NewCanonicalDomains("backup.example.com")
-	if err != nil {
-		t.Fatalf("NewCanonicalDomains 失败: %v", err)
-	}
-	if !u.Compose(d1).Equal(d1) || !d1.Compose(u).Equal(d1) || !dis.Compose(d1).Equal(dis) {
-		t.Fatal("CanonicalDomains 幺半群单位元或 none 吸收律违例")
-	}
-	if !d1.Compose(d2).Compose(dis).Equal(d1.Compose(d2.Compose(dis))) {
-		t.Fatal("CanonicalDomains 幺半群结合律违例")
-	}
-	for _, bad := range [][]string{{}, {"none", "a.b"}, {"192.0.2.1"}, {"bad_host.local"}, {"..a"}, {"."}, {"corp.local.."}} {
-		if _, err := option.ParseCanonicalDomains(bad); !errors.Is(err, option.ErrInvalidOption) {
-			t.Fatalf("非法 CanonicalDomains %v 应拒绝，实际=%v", bad, err)
-		}
-	}
-	tooMany := make([]string, 33)
-	for i := range tooMany {
-		tooMany[i] = "d" + string(rune('a'+i%26)) + string(rune('a'+i/26)) + ".local"
-	}
-	if _, err := option.ParseCanonicalDomains(tooMany); !errors.Is(err, option.ErrInvalidOption) {
-		t.Fatalf("超过 32 个 CanonicalDomains 应拒绝，实际=%v", err)
-	}
-}
-
-func assertPermittedCNAMEsMonoidAndMatch(t *testing.T) {
-	t.Helper()
-	u := option.UnsetCanonicalizePermittedCNAMEs()
-	dis, err := option.ParseCanonicalizePermittedCNAMEs([]string{"none"})
-	if err != nil || !dis.IsDisabled() || dis.Permits("a.corp", "b.corp") {
-		t.Fatalf("ParseCanonicalizePermittedCNAMEs(none) 异常: err=%v", err)
-	}
-	cs, err := option.ParseCanonicalizePermittedCNAMEs([]string{"*.corp.example,!bad.corp.example:*.prod.internal,app?.svc.local"})
-	if err != nil || !cs.IsSet() {
-		t.Fatalf("ParseCanonicalizePermittedCNAMEs 失败: err=%v", err)
-	}
-	if !cs.Permits("Web.Corp.Example.", "db01.prod.internal.") || !cs.Permits("web.corp.example", "app1.svc.local") {
-		t.Fatal("合规 CNAME 放行规则应命中")
-	}
-	if cs.Permits("bad.corp.example", "db01.prod.internal") || cs.Permits("web.corp.example", "evil.external.com") {
-		t.Fatal("取反规则或非白名单目标必须拒绝")
-	}
-	if !u.Compose(cs).Equal(cs) || !cs.Compose(u).Equal(cs) || !dis.Compose(cs).Equal(dis) {
-		t.Fatal("CanonicalizePermittedCNAMEs 幺半群单位元或 none 吸收律违例")
-	}
-	for _, bad := range []string{"", "no-colon", ":*.b", "*.a:", "a:b:c", "*.a, :*.b", "!*.onlyneg:*.b", ".:*.b", "!.:*.b", "..:*.b", "!..:*.b", "a.example.com..:*.b", ".a.example.com.:*.b"} {
-		if _, err := option.ParseCNAMEPermittedRule(bad); !errors.Is(err, option.ErrInvalidOption) {
-			t.Fatalf("非法 CNAME 规则 %q 应拒绝，实际=%v", bad, err)
-		}
-	}
-	assertPermittedCNAMETrailingDot(t)
-	if _, err := option.ParseCanonicalizePermittedCNAMEs([]string{"none", "*.a:*.b"}); !errors.Is(err, option.ErrInvalidOption) {
-		t.Fatalf("none 与规则混用应拒绝，实际=%v", err)
-	}
-}
-
-func assertPermittedCNAMETrailingDot(t *testing.T) {
-	t.Helper()
-	// OpenSSH ssh -G 接受尾点 FQDN 模式：规范化剥离单尾点并去重、匹配无尾点/带尾点主机名。
-	dotRule, err := option.ParseCNAMEPermittedRule("*.A.Example.Com.,!Bad.A.Example.Com.,*.a.example.com:*.B.Example.Com.")
-	if err != nil || dotRule.String() != "*.a.example.com,!bad.a.example.com:*.b.example.com" {
-		t.Fatalf("尾点 FQDN CNAME 规则解析/归一化异常: rule=%q err=%v", dotRule.String(), err)
-	}
-	if !dotRule.Matches("sub.a.example.com", "sub.b.example.com") || !dotRule.Matches("sub.a.example.com.", "sub.b.example.com.") ||
-		dotRule.Matches("bad.a.example.com", "sub.b.example.com") {
-		t.Fatal("尾点 FQDN CNAME 规则匹配语义异常")
-	}
-}
-
-func assertOriginManagedClampsCanonicalize(t *testing.T) {
-	t.Helper()
-	ep, _ := netaddr.ParseEndpoint("app01.internal:22")
-	canonLayer, err := option.ParseOptionLayer(
+	removedDirectives := []string{
+		"CanonicalizeHostname yes",
 		"CanonicalizeHostname always",
-		"CanonicalDomains corp.local prod.internal",
-		"CanonicalizeMaxDots 4",
-		"CanonicalizeFallbackLocal no",
+		"CanonicalDomains corp.local",
+		"CanonicalizeMaxDots 1",
+		"CanonicalizeFallbackLocal yes",
 		"CanonicalizePermittedCNAMEs *.a:*.b",
+		"canonicalize_hostname yes",
+		"canonical_domains corp.local",
+		"canonicalize_max_dots 2",
+		"canonicalize_fallback_local no",
+		"canonicalize_permitted_cnames *.a:*.b",
+	}
+	for _, raw := range removedDirectives {
+		if _, err := option.ParseOption(raw); !errors.Is(err, option.ErrUnknownOption) {
+			t.Fatalf("ADR-021 废弃指令 %q 应返回 ErrUnknownOption，实际=%v", raw, err)
+		}
+	}
+	for _, badOrigin := range []string{"openssh_virtual", "openssh_derived", "invalid", ""} {
+		if _, err := option.ParseOriginKind(badOrigin); !errors.Is(err, option.ErrInvalidOrigin) {
+			t.Fatalf("ADR-021 废弃或非法 OriginKind %q 应返回 ErrInvalidOrigin，实际=%v", badOrigin, err)
+		}
+	}
+	if !option.OriginManaged.IsPersistedInventory() || option.OriginAdHoc.IsPersistedInventory() || option.OriginInvalid.IsPersistedInventory() {
+		t.Fatal("IsPersistedInventory 必须仅对 OriginManaged 返回 true")
+	}
+}
+
+func assertFourSlotPriorityManagedAndAdHoc(t *testing.T) {
+	t.Helper()
+	ep, _ := netaddr.ParseEndpoint("10.0.0.5:22")
+	cliOpts, err := option.ParseOptionLayer("ConnectTimeout 5s", "SendEnv CLI_VAR")
+	if err != nil {
+		t.Fatalf("ParseOptionLayer(cli) 失败: %v", err)
+	}
+	nodeOpts, err := option.ParseOptionLayer(
+		"ConnectTimeout 10s",
+		"ServerAliveInterval 15s",
+		"ForwardAgent /tmp/node-agent.sock",
+		"BatchMode yes",
 	)
 	if err != nil {
-		t.Fatalf("ParseOptionLayer(canon) 失败: %v", err)
+		t.Fatalf("ParseOptionLayer(node) 失败: %v", err)
 	}
-	if !canonLayer.FilterForNonOpenSSHOrigin().Equal(option.UnsetOptionLayer()) {
-		t.Fatal("5 项 Canonicalize* 属 OptionClassTarget，FilterForNonOpenSSHOrigin 必须完整剔除")
-	}
-	// OriginManaged 在仅配置 Tier-3 全局 options 或 Tier-4 ~/.ssh/config 时，必须钳位禁用规范化，防多域凭据漂移。
-	polManaged, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), canonLayer, canonLayer,
+	profileOpts, err := option.ParseOptionLayer(
+		"ServerAliveInterval 20s",
+		"ServerAliveCountMax 5",
+		"ForwardAgent /tmp/profile-agent.sock",
+		"ProxyCommand ssh -W %h:%p bastion.internal",
+		"PermitLocalCommand yes",
+		"LocalCommand echo %T",
+		"ControlMaster auto",
+		"ControlPath ~/.xops/cm-%C",
 	)
+	if err != nil {
+		t.Fatalf("ParseOptionLayer(profile) 失败: %v", err)
+	}
+	globalOpts, err := option.ParseOptionLayer(
+		"ServerAliveCountMax 9",
+		"StrictHostKeyChecking yes",
+		"AddressFamily inet6",
+	)
+	if err != nil {
+		t.Fatalf("ParseOptionLayer(global) 失败: %v", err)
+	}
+
+	polManaged, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, cliOpts, nodeOpts, profileOpts, globalOpts)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy(OriginManaged) 失败: %v", err)
 	}
-	if polManaged.CanonicalizeHostname() != option.CanonicalizeNo ||
-		!polManaged.CanonicalDomains().IsUnset() ||
-		polManaged.CanonicalizeMaxDots() != option.DefaultCanonicalizeMaxDots ||
-		!polManaged.CanonicalizeFallbackLocal() ||
-		!polManaged.CanonicalizePermittedCNAMEs().IsUnset() {
-		t.Fatalf("OriginManaged 未在节点级显式开启时必须钳位禁用全局与 Tier-4 规范化策略: mode=%v dom=%v dots=%d fb=%v cname=%v",
-			polManaged.CanonicalizeHostname(), polManaged.CanonicalDomains(), polManaged.CanonicalizeMaxDots(),
-			polManaged.CanonicalizeFallbackLocal(), polManaged.CanonicalizePermittedCNAMEs())
-	}
-	assertOriginManagedOptionsCanonicalDefaults(t, polManaged)
-	assertOriginManagedNodeOptInCanonicalize(t, ep, canonLayer)
-	raw, err := jsonv2.Marshal(polManaged, jsonv2.Deterministic(true))
+	assertManagedFourSlotResult(t, polManaged)
+
+	polAdHoc, err := option.ResolveEffectivePolicy(option.OriginAdHoc, ep, cliOpts, nodeOpts, profileOpts, globalOpts)
 	if err != nil {
-		t.Fatalf("Marshal OriginManaged EffectivePolicy 失败: %v", err)
+		t.Fatalf("ResolveEffectivePolicy(OriginAdHoc) 失败: %v", err)
 	}
-	var rt option.EffectivePolicy
-	if err := jsonv2.Unmarshal(raw, &rt); err != nil || !rt.Equal(polManaged) {
-		t.Fatalf("OriginManaged EffectivePolicy JSON 往返失败: err=%v", err)
-	}
-	polVirt, err := option.ResolveEffectivePolicy(
-		option.OriginOpenSSHVirtual, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), canonLayer,
-	)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginOpenSSHVirtual) 失败: %v", err)
-	}
-	if polVirt.CanonicalizeHostname() != option.CanonicalizeAlways || polVirt.CanonicalizeMaxDots() != 4 || polVirt.CanonicalizeFallbackLocal() {
-		t.Fatalf("OriginOpenSSHVirtual 应完整保留 Canonicalize* 策略")
-	}
-	inter := polVirt.ForIntermediateHop()
-	if inter.CanonicalizeHostname() != option.CanonicalizeNo || !inter.CanonicalDomains().IsUnset() || !inter.CanonicalizePermittedCNAMEs().IsUnset() {
-		t.Fatal("ForIntermediateHop 必须清除 Canonicalize* 策略")
+	assertAdHocFourSlotResult(t, polAdHoc)
+	// 验证 OriginAdHoc 传入非零 nodeOpts 与传入 UnsetOptionLayer 完全等价。
+	polAdHocUnsetNode, err := option.ResolveEffectivePolicy(option.OriginAdHoc, ep, cliOpts, option.UnsetOptionLayer(), profileOpts, globalOpts)
+	if err != nil || !polAdHoc.Equal(polAdHocUnsetNode) {
+		t.Fatalf("OriginAdHoc 必须将 nodeOpts 槽位钳位为 Unset: err=%v equal=%v", err, polAdHoc.Equal(polAdHocUnsetNode))
 	}
 }
 
-func assertOriginManagedOptionsCanonicalDefaults(t *testing.T, polManaged option.EffectivePolicy) {
+func assertManagedFourSlotResult(t *testing.T, pol option.EffectivePolicy) {
 	t.Helper()
-	opts := polManaged.Options()
-	if optMode, ok := opts.CanonicalizeHostname().Get(); !ok || optMode != option.CanonicalizeNo {
-		t.Fatalf("OriginManaged pol.Options().CanonicalizeHostname() 应为 Some(CanonicalizeNo)，实际 ok=%v mode=%v", ok, optMode)
+	ct, hasCT := pol.ConnectTimeout().Get()
+	if !hasCT || ct.Std().Seconds() != 5 {
+		t.Fatalf("OriginManaged CLI 槽位 ConnectTimeout 未胜出: has=%v dur=%v", hasCT, ct)
 	}
-	if optDots, ok := opts.CanonicalizeMaxDots().Get(); !ok || optDots != option.DefaultCanonicalizeMaxDots {
-		t.Fatalf("OriginManaged pol.Options().CanonicalizeMaxDots() 应为 Some(%d)，实际 ok=%v dots=%d", option.DefaultCanonicalizeMaxDots, ok, optDots)
+	if pol.ServerAliveInterval().Std().Seconds() != 15 || !pol.BatchMode() ||
+		pol.ForwardAgentSpec().Path() != "/tmp/node-agent.sock" {
+		t.Fatalf("OriginManaged Node 槽位未覆盖 Profile: sai=%v batch=%v fa=%q", pol.ServerAliveInterval(), pol.BatchMode(), pol.ForwardAgentSpec().Path())
 	}
-	if optFB, ok := opts.CanonicalizeFallbackLocal().Get(); !ok || !optFB {
-		t.Fatalf("OriginManaged pol.Options().CanonicalizeFallbackLocal() 应为 Some(true)，实际 ok=%v fb=%v", ok, optFB)
+	if pol.ServerAliveCountMax() != 5 || !pol.Control().IsEnabled() || !pol.PermitLocalCommand() || !pol.LocalCommand().IsSome() {
+		t.Fatalf("OriginManaged Profile 槽位未覆盖 Global: sacm=%d ctrl=%v", pol.ServerAliveCountMax(), pol.Control().IsEnabled())
+	}
+	if pol.StrictHostKeyChecking() != option.StrictHostKeyCheckingYes || pol.AddressFamily() != option.AddressFamilyInet6 {
+		t.Fatalf("OriginManaged Global 槽位未生效: shk=%v af=%v", pol.StrictHostKeyChecking(), pol.AddressFamily())
 	}
 }
 
-func assertOriginManagedNodeOptInCanonicalize(t *testing.T, ep netaddr.Endpoint, canonLayer option.OptionLayer) {
+func assertAdHocFourSlotResult(t *testing.T, pol option.EffectivePolicy) {
 	t.Helper()
-	polManagedNodeOptIn, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, option.UnsetOptionLayer(), canonLayer, option.UnsetOptionLayer(), canonLayer,
-	)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 opt-in) 失败: %v", err)
+	ct, hasCT := pol.ConnectTimeout().Get()
+	if !hasCT || ct.Std().Seconds() != 5 {
+		t.Fatalf("OriginAdHoc CLI 槽位 ConnectTimeout 未胜出: has=%v dur=%v", hasCT, ct)
 	}
-	if polManagedNodeOptIn.CanonicalizeHostname() != option.CanonicalizeAlways || polManagedNodeOptIn.CanonicalizeMaxDots() != 4 {
-		t.Fatalf("OriginManaged 节点级 Tier-2 显式配置应生效: mode=%v dots=%d", polManagedNodeOptIn.CanonicalizeHostname(), polManagedNodeOptIn.CanonicalizeMaxDots())
+	if pol.ServerAliveInterval().Std().Seconds() != 20 || pol.BatchMode() ||
+		pol.ForwardAgentSpec().Path() != "/tmp/profile-agent.sock" {
+		t.Fatalf("OriginAdHoc 必须忽略 nodeOpts 并回落 Profile: sai=%v batch=%v fa=%q", pol.ServerAliveInterval(), pol.BatchMode(), pol.ForwardAgentSpec().Path())
 	}
-	assertOriginManagedTightenedCanonicalizeGate(t, ep, canonLayer)
+	if pol.ServerAliveCountMax() != 5 || !pol.Control().IsEnabled() ||
+		pol.StrictHostKeyChecking() != option.StrictHostKeyCheckingYes || pol.AddressFamily() != option.AddressFamilyInet6 {
+		t.Fatalf("OriginAdHoc Profile/Global 槽位异常: sacm=%d shk=%v af=%v", pol.ServerAliveCountMax(), pol.StrictHostKeyChecking(), pol.AddressFamily())
+	}
+	if _, ok := pol.Proxy().(*option.ProxyCommandSpec); !ok {
+		t.Fatalf("OriginAdHoc 应完整继承 Profile 槽位的 ProxyCommand，实际=%T", pol.Proxy())
+	}
 }
 
-func assertOriginManagedTightenedCanonicalizeGate(t *testing.T, ep netaddr.Endpoint, canonLayer option.OptionLayer) {
+func assertWithoutEntityTargetAndProxyFieldsPreserves47Keys(t *testing.T) {
 	t.Helper()
-	noCanon := option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeNo)
-	// 1. Tier-2 显式 CanonicalizeHostname=no 时不得被 CLI Tier-1 或 Tier-3/Tier-4 开启或泄露 CanonicalDomains。
-	polT2No, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, canonLayer, noCanon, canonLayer, canonLayer,
+	specs := option.RegisteredOptionSpecs()
+	if len(specs) != 52 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
+	}
+	strippedKeys := map[option.OptionKey]bool{
+		option.KeyHostName:     true,
+		option.KeyPort:         true,
+		option.KeyUser:         true,
+		option.KeyProxyJump:    true,
+		option.KeyProxyCommand: true,
+	}
+	preservedCount := 0
+	for _, sp := range specs {
+		if !strippedKeys[sp.Key] {
+			preservedCount++
+		}
+	}
+	if preservedCount != 47 {
+		t.Fatalf("剥离 4 项主字段（5 键）后应保留 47 项选项键，实际 %d", preservedCount)
+	}
+	layer, err := option.ParseOptionLayer(
+		"HostName 10.0.0.1", "Port 2222", "User alice", "ProxyJump bastion.internal",
+		"ControlMaster auto", "ServerAliveInterval 30s", "ForwardAgent yes",
 	)
 	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 no) 失败: %v", err)
+		t.Fatalf("ParseOptionLayer 失败: %v", err)
 	}
-	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-2=no + Tier-1/3/4=always", polT2No)
-
-	// 2. 仅 CLI Tier-1 开启 CanonicalizeHostname（Tier-2 未开启）时仍必须钳位禁用。
-	polT1Only, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(),
-	)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-1 only) 失败: %v", err)
+	cleaned := layer.WithoutEntityTargetAndProxyFields()
+	if _, forbidden := cleaned.FirstNodeForbiddenOptionField(); forbidden {
+		t.Fatal("WithoutEntityTargetAndProxyFields 必须清除全部 4 项节点/Profile 禁止字段")
 	}
-	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-1 only", polT1Only)
-
-	// 3. Tier-2 开启但 CLI Tier-1 显式关闭时，全部 Canonicalize* 字段钳位归零且 JSON 往返严格相等。
-	polT1Disable, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, noCanon, canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
-	)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 yes + Tier-1 no) 失败: %v", err)
-	}
-	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-2=always + Tier-1=no", polT1Disable)
-	rawDisable, err := jsonv2.Marshal(polT1Disable, jsonv2.Deterministic(true))
-	if err != nil {
-		t.Fatalf("Marshal polT1Disable 失败: %v", err)
-	}
-	var rtDisable option.EffectivePolicy
-	if err := jsonv2.Unmarshal(rawDisable, &rtDisable); err != nil || !rtDisable.Equal(polT1Disable) {
-		t.Fatalf("polT1Disable JSON 往返不一致: err=%v", err)
-	}
-
-	// 4. 反序列化携带 canonicalize_hostname=no 与非空 canonical_domains 的 OriginManaged JSON 必须钳位清除。
-	polOptIn, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, option.UnsetOptionLayer(), canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
-	)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginManaged opt-in) 失败: %v", err)
-	}
-	rawOptIn, err := jsonv2.Marshal(polOptIn, jsonv2.Deterministic(true))
-	if err != nil {
-		t.Fatalf("Marshal polOptIn 失败: %v", err)
-	}
-	tampered := strings.Replace(string(rawOptIn), `"canonicalize_hostname":"always"`, `"canonicalize_hostname":"no"`, 1)
-	if tampered == string(rawOptIn) {
-		t.Fatal("测试夹具未命中 canonicalize_hostname 字段")
-	}
-	var decoded option.EffectivePolicy
-	if err := jsonv2.Unmarshal([]byte(tampered), &decoded); err != nil {
-		t.Fatalf("Unmarshal tampered OriginManaged 失败: %v", err)
-	}
-	assertCanonicalizeClampedToDefault(t, "JSON Unmarshal OriginManaged canonicalize_hostname=no", decoded)
-}
-
-func assertCanonicalizeClampedToDefault(t *testing.T, label string, pol option.EffectivePolicy) {
-	t.Helper()
-	if pol.CanonicalizeHostname() != option.CanonicalizeNo ||
-		!pol.CanonicalDomains().IsUnset() ||
-		pol.CanonicalizeMaxDots() != option.DefaultCanonicalizeMaxDots ||
-		!pol.CanonicalizeFallbackLocal() ||
-		!pol.CanonicalizePermittedCNAMEs().IsUnset() {
-		t.Fatalf("%s 必须钳位回默认禁用态: mode=%v dom=%v dots=%d fb=%v cname=%v",
-			label, pol.CanonicalizeHostname(), pol.CanonicalDomains(), pol.CanonicalizeMaxDots(),
-			pol.CanonicalizeFallbackLocal(), pol.CanonicalizePermittedCNAMEs())
+	if cleaned.Control().Master() != option.ControlMasterAuto || cleaned.ServerAliveInterval().IsNone() || !cleaned.ForwardAgent().OrElse(false) {
+		t.Fatal("WithoutEntityTargetAndProxyFields 不得误删非实体主字段选项")
 	}
 }
 
@@ -370,73 +264,6 @@ func assertForwardAgentLayerCompatAndJSON(t *testing.T) {
 	var badLayer option.OptionLayer
 	if err := jsonv2.Unmarshal([]byte(`{"forward_agent":123}`), &badLayer); !errors.Is(err, option.ErrInvalidOption) {
 		t.Fatalf("非 bool/string 的 forward_agent JSON 应拒绝，实际=%v", err)
-	}
-}
-
-// TestOriginAdHocDualStateTier4Matrix 验证 E2 四格裁剪矩阵（OriginOpenSSHVirtual / CLI OriginAdHoc / MCP OriginAdHoc / OriginManaged）。
-func TestOriginAdHocDualStateTier4Matrix(t *testing.T) {
-	ep, _ := netaddr.ParseEndpoint("10.0.0.5:22")
-	t4, err := option.ParseOptionLayer(
-		"User alice",
-		"Port 2222",
-		"ProxyCommand ssh -W %h:%p bastion.internal",
-		"ForwardAgent /tmp/corp-agent.sock",
-		"PermitLocalCommand yes",
-		"LocalCommand echo %T",
-		"ControlMaster auto",
-		"ControlPath ~/.xops/cm-%C",
-		"CanonicalizeHostname yes",
-		"CanonicalDomains corp.local",
-		"BatchMode yes",
-	)
-	if err != nil {
-		t.Fatalf("ParseOptionLayer(t4) 失败: %v", err)
-	}
-	assertFullTier4Pol(t, "OriginOpenSSHVirtual", mustResolveOpts(t, option.OriginOpenSSHVirtual, ep, t4, option.PolicyResolveOptions{}))
-	assertFullTier4Pol(t, "OriginAdHoc(AllowFull=true)", mustResolveOpts(t, option.OriginAdHoc, ep, t4, option.PolicyResolveOptions{AllowFullAdHocTier4: true}))
-	assertFilteredTier4Pol(t, "OriginAdHoc(default false)", mustResolveOpts(t, option.OriginAdHoc, ep, t4, option.PolicyResolveOptions{}))
-	assertFilteredTier4Pol(t, "OriginManaged(AllowFull=true 仍须受限)", mustResolveOpts(t, option.OriginManaged, ep, t4, option.PolicyResolveOptions{AllowFullAdHocTier4: true}))
-
-	// 默认 ResolveEffectivePolicy 与 AllowFullAdHocTier4=false 完全一致（零值安全失败关闭）。
-	polDefault, err := option.ResolveEffectivePolicy(option.OriginAdHoc, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), t4)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicy(OriginAdHoc) 失败: %v", err)
-	}
-	assertFilteredTier4Pol(t, "ResolveEffectivePolicy(OriginAdHoc)", polDefault)
-}
-
-func mustResolveOpts(t *testing.T, origin option.OriginKind, ep netaddr.Endpoint, t4 option.OptionLayer, opts option.PolicyResolveOptions) option.EffectivePolicy {
-	t.Helper()
-	pol, err := option.ResolveEffectivePolicyWithOptions(origin, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), t4, opts)
-	if err != nil {
-		t.Fatalf("ResolveEffectivePolicyWithOptions(%s) 失败: %v", origin, err)
-	}
-	return pol
-}
-
-func assertFullTier4Pol(t *testing.T, label string, pol option.EffectivePolicy) {
-	t.Helper()
-	if pol.Endpoint().Port() != 2222 || !pol.ForwardAgent() || !pol.ForwardAgentSpec().IsCustomPath() ||
-		!pol.PermitLocalCommand() || !pol.LocalCommand().IsSome() || !pol.BatchMode() ||
-		pol.CanonicalizeHostname() != option.CanonicalizeYes || !pol.Control().IsEnabled() {
-		t.Fatalf("%s 应完整继承 Tier-4 全部选项", label)
-	}
-	if _, ok := pol.Proxy().(*option.ProxyCommandSpec); !ok {
-		t.Fatalf("%s 应继承 Tier-4 ProxyCommand", label)
-	}
-}
-
-func assertFilteredTier4Pol(t *testing.T, label string, pol option.EffectivePolicy) {
-	t.Helper()
-	if pol.Endpoint().Port() != 22 || pol.ForwardAgent() || pol.PermitLocalCommand() ||
-		pol.LocalCommand().IsSome() || pol.BatchMode() || pol.CanonicalizeHostname() != option.CanonicalizeNo {
-		t.Fatalf("%s 必须裁剪 Tier-4 的 Target/Auth/Forward/Session/LocalExec/Canonicalize", label)
-	}
-	if !option.EqualProxyRoute(pol.Proxy(), option.NewProxyUnset()) {
-		t.Fatalf("%s 必须裁剪 Tier-4 ProxyCommand", label)
-	}
-	if !pol.Control().IsEnabled() {
-		t.Fatalf("%s 应保留 Tier-4 OptionClassMux (ControlMaster/ControlPath)", label)
 	}
 }
 

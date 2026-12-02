@@ -174,13 +174,11 @@ func assertNilVariantAccessorsSafe(t *testing.T) {
 		nPW   *AuthPassword
 		nKey  *AuthPrivateKey
 		nComp *AuthComposite
-		nVirt *OriginOpenSSHVirtual
-		nDer  *OriginOpenSSHDerived
 		nAdH  *OriginAdHoc
 	)
 	if nTOTP.Name() != "" || nTOTP.TOTPSecretRef().IsValid() || nCmd.Command() != "" || len(nCmd.Args()) != 0 ||
 		nPW.PasswordRef().IsSome() || nKey.KeyPaths().IsValid() || nKey.Passphrase().IsSome() || len(nKey.CertPaths()) != 0 ||
-		len(nComp.Methods()) != 0 || nVirt.HostPattern() != "" || nDer.BaseAlias() != "" || nAdH.ParentNode().IsSome() {
+		len(nComp.Methods()) != 0 || nAdH.ParentNode().IsSome() {
 		t.Fatal("nil 具体变体指针访问器必须零 panic 且返回失败关闭零值")
 	}
 }
@@ -228,12 +226,19 @@ func assertAllNodeOriginsRoundTrip(t *testing.T) {
 	pid, _ := ParseNodeID("web-01")
 	origins := []NodeOrigin{
 		NewOriginManaged(),
-		mustOrigin(t, func() (NodeOrigin, error) { return NewOriginOpenSSHVirtual("bastion-*", "~/.ssh/config") }),
-		mustOrigin(t, func() (NodeOrigin, error) { return NewOriginOpenSSHDerived("bastion", "~/.ssh/config") }),
 		mustOrigin(t, func() (NodeOrigin, error) { return NewOriginAdHoc(algebraic.Some(pid)) }),
 	}
 	wantKinds := []option.OriginKind{
-		option.OriginManaged, option.OriginOpenSSHVirtual, option.OriginOpenSSHDerived, option.OriginAdHoc,
+		option.OriginManaged, option.OriginAdHoc,
+	}
+	for _, retired := range []string{
+		`{"kind":"openssh_virtual","host_pattern":"bastion-*","source_file":"~/.ssh/config"}`,
+		`{"kind":"openssh_derived","base_alias":"bastion","source_file":"~/.ssh/config"}`,
+		`{"kind":"managed","source_file":"~/.ssh/config"}`,
+	} {
+		if got, err := UnmarshalNodeOriginFrom(jsontext.NewDecoder(strings.NewReader(retired))); err == nil || got != nil {
+			t.Fatalf("已废弃 NodeOrigin %s 必须失败关闭拒绝: got=%#v err=%v", retired, got, err)
+		}
 	}
 	for i, o := range origins {
 		if ToOptionOriginKind(o) != wantKinds[i] {
@@ -269,7 +274,7 @@ func assertEntityRoundTripsAndRejects(t *testing.T) {
 	jump, _ := option.ParseProxyJump("bastion-01")
 	prof, _ := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeDisabled)
 	node, err := NewNode(NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: []Alias{al}, Tags: []Tag{tagProd},
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Aliases: []Alias{al}, Tags: []Tag{tagProd},
 		Proxy: jump, Execution: algebraic.Some(prof), Options: option.UnsetOptionLayer().WithForwardAgent(false),
 		PrivilegePasswordRef: algebraic.Some(mustSecretRef(t, "local", "sudo_pw")), Origin: NewOriginManaged(), Description: "web node",
 	})

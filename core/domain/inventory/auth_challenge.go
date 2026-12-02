@@ -10,39 +10,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
 
-// ChallengeRuleKind 标识 keyboard-interactive 质询应答规则类别；零值 ChallengeRuleKindInvalid 失败关闭。
-//
-//xops:opaque
-//xops:failclosed
-type ChallengeRuleKind uint8
-
-const (
-	ChallengeRuleKindInvalid       ChallengeRuleKind = iota // 无效规则类别（零值失败关闭）
-	ChallengeRuleKindTOTP                                   // 托管 TOTP 种子引用规则
-	ChallengeRuleKindSecretRef                              // 静态机密凭据引用规则
-	ChallengeRuleKindCommand                                // 外部可执行命令提供者规则
-	ChallengeRuleKindLoginPassword                          // 复用身份登录密码规则
-)
-
-// ParseChallengeRuleKind 严格解析质询规则类别文本（totp/secret_ref/command/login_password）。
-func ParseChallengeRuleKind(raw string) (ChallengeRuleKind, error) {
-	return invgraph.ParseEnumByName(raw, ChallengeRuleKindTOTP, ChallengeRuleKindLoginPassword, ChallengeRuleKindInvalid, ChallengeRuleKind.String, ErrInvalidChallengeRule)
-}
-func (k ChallengeRuleKind) IsValid() bool {
-	return k >= ChallengeRuleKindTOTP && k <= ChallengeRuleKindLoginPassword
-}
-func (k ChallengeRuleKind) IsZero() bool { return k == ChallengeRuleKindInvalid }
-func (k ChallengeRuleKind) String() string {
-	return invgraph.EnumName(uint8(k), "invalid", "invalid", "totp", "secret_ref", "command", "login_password")
-}
-func (k ChallengeRuleKind) AppendText(b []byte) ([]byte, error) {
-	return invgraph.AppendValidText(b, k.IsValid(), k.String(), ErrInvalidChallengeRule)
-}
-func (k ChallengeRuleKind) MarshalText() ([]byte, error) { return k.AppendText(nil) }
-func (k *ChallengeRuleKind) UnmarshalText(b []byte) error {
-	return unmarshalText(k, b, ParseChallengeRuleKind)
-}
-
 // ChallengeRule 是 keyboard-interactive 质询应答规则的封闭和类型（RFC §3.6）：
 // *RuleTOTP | *RuleSecretRef | *RuleCommand | *RuleLoginPassword。
 //

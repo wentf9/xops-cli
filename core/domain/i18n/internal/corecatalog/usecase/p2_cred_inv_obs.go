@@ -28,7 +28,7 @@ func lookupP2CredInvObs(id string) string {
 	case "uc.inventory.remember_requires_cli":
 		return "remembering targets requires explicit CLI invocation"
 	case "uc.inventory.remember_origin_forbid":
-		return "cannot remember target with origin {origin}; only ad-hoc or OpenSSH virtual targets are allowed"
+		return "cannot remember target with origin {origin}; only ad-hoc targets are allowed"
 	case "uc.inventory.remember_trust_required":
 		return "host key must be verified and trusted before remembering target {target}"
 	case "uc.inventory.remember_auth_forbidden":

@@ -43,36 +43,35 @@ func TestPlanForwardAgentDigestIsolationAndIntermediateStrip(t *testing.T) {
 		t.Fatal("ForwardAgent 启用与禁用必须严格隔离 HopDigest")
 	}
 
-	// 中间跳必须将 CustomPath ForwardAgent 与 Canonicalize* 剥离为禁用态。
+	// 中间跳必须将 CustomPath ForwardAgent 及 Forward/Session 策略剥离为禁用态。
 	ep, _ := netaddr.ParseEndpoint("192.0.2.1:22")
-	canonAndFA, err := option.ParseOptionLayer(
+	fwdAndFA, err := option.ParseOptionLayer(
 		"ForwardAgent /tmp/agent.sock",
-		"CanonicalizeHostname always",
-		"CanonicalDomains corp.local",
+		"SendEnv LANG",
 	)
 	if err != nil {
 		t.Fatalf("ParseOptionLayer 失败: %v", err)
 	}
 	pol, err := option.ResolveEffectivePolicy(
-		option.OriginOpenSSHVirtual, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), canonAndFA,
+		option.OriginAdHoc, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), fwdAndFA, option.UnsetOptionLayer(),
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy 失败: %v", err)
 	}
 	user, _ := option.ParseUsername("jump")
 	inter, err := NewIntermediateHopSpecFromAuth(0, "bastion", user, auth, pol)
-	if err != nil || inter.Transport().ForwardAgent() {
-		t.Fatalf("NewIntermediateHopSpecFromAuth 必须剥离 CustomPath ForwardAgent: err=%v fa=%v", err, inter.Transport().ForwardAgent())
+	if err != nil || inter.Transport().ForwardAgent() || !inter.Transport().SendEnv().IsUnset() {
+		t.Fatalf("NewIntermediateHopSpecFromAuth 必须剥离 CustomPath ForwardAgent 与 SendEnv: err=%v fa=%v", err, inter.Transport().ForwardAgent())
 	}
 	if hPath.StripForIntermediateHop().Transport().ForwardAgent() {
 		t.Fatal("StripForIntermediateHop 必须剥离 ForwardAgent")
 	}
 }
 
-// TestPlanFrozenCanonicalHostAndResolvedEndpoint 验证 E1 冻结规范化 FQDN 与解析终点跨字段安全不变量、Merkle 摘要与 JSON 防篡改。
+// TestPlanFrozenCanonicalHostAndResolvedEndpoint 验证冻结规范 FQDN 与解析终点跨字段安全不变量、Merkle 摘要与 JSON 防篡改。
 func TestPlanFrozenCanonicalHostAndResolvedEndpoint(t *testing.T) {
 	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
-	hop0Base := mustHopWithOrigin(t, option.OriginOpenSSHVirtual, 0, "bastion", "bastion.corp:2222", "jump", auth, option.UnsetOptionLayer())
+	hop0Base := mustHopWithOrigin(t, option.OriginManaged, 0, "bastion", "bastion.corp:2222", "jump", auth, option.UnsetOptionLayer())
 	hop1Base := mustHopWithOrigin(t, option.OriginAdHoc, 1, "app-01", "app01.corp:22", "deploy", auth, option.UnsetOptionLayer())
 
 	if hop0Base.EffectiveDialEndpoint().String() != "bastion.corp:2222" {
@@ -90,7 +89,7 @@ func TestPlanFrozenCanonicalHostAndResolvedEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEndpoint(v6) 失败: %v", err)
 	}
-	// 仅冻结 CanonicalHost（未钉死 IP）对 OpenSSHVirtual/AdHoc 合法，EffectiveDialEndpoint 回退 Endpoint。
+	// 仅冻结 CanonicalHost（未钉死 IP）对 OriginManaged/OriginAdHoc 合法，EffectiveDialEndpoint 回退 Endpoint。
 	hop0FQDNOnly, err := hop0Base.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.None[netaddr.Endpoint]())
 	if err != nil || !hop0FQDNOnly.EffectiveDialEndpoint().Equal(hop0Base.Endpoint()) {
 		t.Fatalf("仅冻结 CanonicalHost 失败: err=%v ep=%s", err, hop0FQDNOnly.EffectiveDialEndpoint())
@@ -141,7 +140,7 @@ func mustHopWithOrigin(t *testing.T, origin option.OriginKind, idx uint32, nodeI
 	return hop
 }
 
-func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.AuthMethod, hop0Virt HopSpec, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
+func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.AuthMethod, hop0Base HopSpec, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
 	t.Helper()
 	if _, err := (HopSpec{}).WithFrozenCanonical(algebraic.None[netaddr.CanonicalHost](), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, ErrInvalidHopSpec) {
 		t.Fatalf("零值 HopSpec.WithFrozenCanonical 必须失败关闭，实际=%v", err)
@@ -152,7 +151,7 @@ func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.Auth
 	dnsEP, _ := netaddr.ParseEndpoint("other.dns.host:2222")
 	wrongPortEP, _ := netaddr.ParseEndpoint("192.0.2.55:22")
 
-	// (a) OriginManaged 显式节点级规范化后允许合法冻结 (CanonicalHost, ResolvedEndpoint)，并拒绝畸形组合。
+	// (a) OriginManaged 允许合法冻结 (CanonicalHost, ResolvedEndpoint)，并拒绝畸形组合。
 	hopManaged := mustHop(t, 0, "managed-01", "bastion.corp:2222", "jump", auth, option.UnsetOptionLayer())
 	if frozenManaged, err := hopManaged.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolvedEP)); err != nil || !frozenManaged.IsValid() || !frozenManaged.EffectiveDialEndpoint().Equal(resolvedEP) {
 		t.Fatalf("OriginManaged 合法冻结 CanonicalHost+ResolvedEndpoint 应通过，实际 err=%v", err)
@@ -178,26 +177,26 @@ func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.Auth
 		{"port drift ResolvedEndpoint", algebraic.Some(fqdn), algebraic.Some(wrongPortEP)},
 	}
 	for _, tc := range badPairs {
-		if _, err := hop0Virt.WithFrozenCanonical(tc.ch, tc.re); !errors.Is(err, ErrInvalidHopSpec) {
+		if _, err := hop0Base.WithFrozenCanonical(tc.ch, tc.re); !errors.Is(err, ErrInvalidHopSpec) {
 			t.Fatalf("WithFrozenCanonical(%s) 必须拒绝，实际=%v", tc.name, err)
 		}
 		badIn := HopSpecInput{
-			HopIndex: hop0Virt.HopIndex(), NodeID: hop0Virt.NodeID(), Origin: hop0Virt.Origin(),
-			Endpoint: hop0Virt.Endpoint(), OriginalHost: hop0Virt.OriginalHost(),
+			HopIndex: hop0Base.HopIndex(), NodeID: hop0Base.NodeID(), Origin: hop0Base.Origin(),
+			Endpoint: hop0Base.Endpoint(), OriginalHost: hop0Base.OriginalHost(),
 			CanonicalHost: tc.ch, ResolvedEndpoint: tc.re,
-			Username: hop0Virt.Username(), Auth: hop0Virt.Auth(), Transport: hop0Virt.Transport(),
+			Username: hop0Base.Username(), Auth: hop0Base.Auth(), Transport: hop0Base.Transport(),
 		}
 		if _, err := NewHopSpec(badIn); !errors.Is(err, ErrInvalidHopSpec) {
 			t.Fatalf("NewHopSpec(%s) 必须拒绝，实际=%v", tc.name, err)
 		}
-		forged := hop0Virt
+		forged := hop0Base
 		forged.canonicalHost, forged.resolvedEndpoint = tc.ch, tc.re
 		if forged.IsValid() {
 			t.Fatalf("直接篡改结构体字段(%s) 后 IsValid() 必须返回 false", tc.name)
 		}
 	}
 	assertFrozenCanonicalIPLiteralEndpointRejections(t, auth, fqdn, resolvedEP)
-	assertFrozenCanonicalJSONRejections(t, hop0Virt, fqdn, resolvedEP)
+	assertFrozenCanonicalJSONRejections(t, hop0Base, fqdn, resolvedEP)
 }
 
 func assertFrozenCanonicalIPLiteralEndpointRejections(t *testing.T, auth inventory.AuthMethod, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
@@ -208,7 +207,7 @@ func assertFrozenCanonicalIPLiteralEndpointRejections(t *testing.T, auth invento
 		ep     string
 		origin option.OriginKind
 	}{
-		{"IPv4 OpenSSHVirtual", "192.0.2.55:2222", option.OriginOpenSSHVirtual},
+		{"IPv4 OriginManaged", "192.0.2.55:2222", option.OriginManaged},
 		{"IPv6 OriginManaged", "[2001:db8::55]:2222", option.OriginManaged},
 		{"IPv4 OriginAdHoc", "198.51.100.9:2222", option.OriginAdHoc},
 	} {
@@ -247,9 +246,9 @@ func assertFrozenCanonicalIPLiteralEndpointRejections(t *testing.T, auth invento
 	}
 }
 
-func assertFrozenCanonicalJSONRejections(t *testing.T, hop0Virt HopSpec, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
+func assertFrozenCanonicalJSONRejections(t *testing.T, hop0Base HopSpec, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
 	t.Helper()
-	hopFrozen, err := hop0Virt.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolvedEP))
+	hopFrozen, err := hop0Base.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolvedEP))
 	if err != nil {
 		t.Fatalf("WithFrozenCanonical 失败: %v", err)
 	}

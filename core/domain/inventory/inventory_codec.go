@@ -37,30 +37,30 @@ type (
 		Methods             []authMethodWire                       `json:"methods,omitzero"`
 	}
 	nodeOriginWire struct {
-		Kind        option.OriginKind        `json:"kind"`
-		HostPattern string                   `json:"host_pattern,omitzero"`
-		BaseAlias   string                   `json:"base_alias,omitzero"`
-		SourceFile  string                   `json:"source_file,omitzero"`
-		ParentNode  algebraic.Option[NodeID] `json:"parent_node,omitzero"`
+		Kind       option.OriginKind        `json:"kind"`
+		ParentNode algebraic.Option[NodeID] `json:"parent_node,omitzero"`
 	}
 	hostWire struct {
-		ID          HostID           `json:"id"`
-		Endpoint    netaddr.Endpoint `json:"endpoint"`
-		Aliases     []Alias          `json:"aliases,omitzero"`
-		Description string           `json:"description,omitzero"`
-		Tags        []Tag            `json:"tags,omitzero"`
+		ID          HostID                       `json:"id"`
+		Endpoint    netaddr.Endpoint             `json:"endpoint"`
+		Aliases     []Alias                      `json:"aliases,omitzero"`
+		Description string                       `json:"description,omitzero"`
+		Tags        []Tag                        `json:"tags,omitzero"`
+		SyncSource  algebraic.Option[SyncSource] `json:"sync_source,omitzero"`
 	}
 	identityWire struct {
-		ID          IdentityID      `json:"id"`
-		User        option.Username `json:"user"`
-		Auth        authMethodWire  `json:"auth"`
-		Description string          `json:"description,omitzero"`
-		Tags        []Tag           `json:"tags,omitzero"`
+		ID          IdentityID                   `json:"id"`
+		User        option.Username              `json:"user"`
+		Auth        authMethodWire               `json:"auth"`
+		Description string                       `json:"description,omitzero"`
+		Tags        []Tag                        `json:"tags,omitzero"`
+		SyncSource  algebraic.Option[SyncSource] `json:"sync_source,omitzero"`
 	}
 	nodeWire struct {
 		ID                   NodeID                                    `json:"id"`
 		HostRef              HostID                                    `json:"host"`
-		IdentityRef          IdentityID                                `json:"identity"`
+		IdentityRef          algebraic.Option[IdentityID]              `json:"identity,omitzero"`
+		Profiles             []ProfileID                               `json:"profiles,omitzero"`
 		Aliases              []Alias                                   `json:"aliases,omitzero"`
 		Tags                 []Tag                                     `json:"tags,omitzero"`
 		Proxy                proxyRouteField                           `json:"proxy,omitzero"`
@@ -69,6 +69,7 @@ type (
 		Privilege            algebraic.Option[PrivilegePolicy]         `json:"privilege,omitzero"`
 		PrivilegePasswordRef algebraic.Option[secret.Ref]              `json:"privilege_password_ref,omitzero"`
 		Origin               nodeOriginWire                            `json:"origin"`
+		SyncSource           algebraic.Option[SyncSource]              `json:"sync_source,omitzero"`
 		Description          string                                    `json:"description,omitzero"`
 	}
 	importBundleWire struct {
@@ -110,7 +111,8 @@ func MarshalNodeOriginTo(e *jsontext.Encoder, o NodeOrigin) error {
 	return invgraph.MarshalWire(e, o, ErrNilWriter, encodeNodeOriginWire)
 }
 func UnmarshalNodeOriginFrom(d *jsontext.Decoder) (NodeOrigin, error) {
-	return unmarshalJSONVal(d, ErrInvalidNodeOrigin, decodeNodeOriginWire)
+	var out NodeOrigin
+	return out, invgraph.UnmarshalJSONStrict(&out, d, ErrNilReceiver, ErrInvalidNodeOrigin, decodeNodeOriginWire)
 }
 
 // MarshalJSONTo 为全部封闭变体提供值接收者 json/v2 编码（零值失败关闭）。
@@ -128,13 +130,7 @@ func (a AuthKeyboardInteractive) MarshalJSONTo(e *jsontext.Encoder) error {
 }
 func (a AuthComposite) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalAuthMethodTo(e, &a) }
 func (o OriginManaged) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalNodeOriginTo(e, &o) }
-func (o OriginOpenSSHVirtual) MarshalJSONTo(e *jsontext.Encoder) error {
-	return MarshalNodeOriginTo(e, &o)
-}
-func (o OriginOpenSSHDerived) MarshalJSONTo(e *jsontext.Encoder) error {
-	return MarshalNodeOriginTo(e, &o)
-}
-func (o OriginAdHoc) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalNodeOriginTo(e, &o) }
+func (o OriginAdHoc) MarshalJSONTo(e *jsontext.Encoder) error   { return MarshalNodeOriginTo(e, &o) }
 
 func encodeChallengeRuleWire(r ChallengeRule) (challengeRuleWire, error) {
 	if r == nil || !r.IsValid() {
@@ -268,10 +264,6 @@ func encodeNodeOriginWire(origin NodeOrigin) (nodeOriginWire, error) {
 	switch v := origin.(type) {
 	case *OriginManaged:
 		return nodeOriginWire{Kind: option.OriginManaged}, nil
-	case *OriginOpenSSHVirtual:
-		return nodeOriginWire{Kind: option.OriginOpenSSHVirtual, HostPattern: v.hostPattern, SourceFile: v.sourceFile}, nil
-	case *OriginOpenSSHDerived:
-		return nodeOriginWire{Kind: option.OriginOpenSSHDerived, BaseAlias: v.baseAlias, SourceFile: v.sourceFile}, nil
 	case *OriginAdHoc:
 		return nodeOriginWire{Kind: option.OriginAdHoc, ParentNode: v.parentNode}, nil
 	default:
@@ -279,24 +271,13 @@ func encodeNodeOriginWire(origin NodeOrigin) (nodeOriginWire, error) {
 	}
 }
 func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
-	mask := invgraph.MaskFlags(w.HostPattern != "", w.BaseAlias != "", w.SourceFile != "", w.ParentNode.IsSome())
 	switch w.Kind {
 	case option.OriginManaged:
-		if mask == 0 {
+		if w.ParentNode.IsNone() {
 			return NewOriginManaged(), nil
 		}
-	case option.OriginOpenSSHVirtual:
-		if mask&^5 == 0 {
-			return NewOriginOpenSSHVirtual(w.HostPattern, w.SourceFile)
-		}
-	case option.OriginOpenSSHDerived:
-		if mask&^6 == 0 {
-			return NewOriginOpenSSHDerived(w.BaseAlias, w.SourceFile)
-		}
 	case option.OriginAdHoc:
-		if mask&^8 == 0 {
-			return NewOriginAdHoc(w.ParentNode)
-		}
+		return NewOriginAdHoc(w.ParentNode)
 	}
 	return nil, domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
 }
@@ -304,7 +285,7 @@ func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
 // Host、Identity、Node 与 ImportBundle 的 Go 1.27 JSON/v2 确定性编解码方法。
 func (h Host) MarshalJSONTo(e *jsontext.Encoder) error {
 	return invgraph.MarshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{
-		ID: h.id, Endpoint: h.endpoint, Aliases: h.aliases, Description: h.description, Tags: h.tags,
+		ID: h.id, Endpoint: h.endpoint, Aliases: h.aliases, Description: h.description, Tags: h.tags, SyncSource: h.syncSource,
 	})
 }
 func (h *Host) UnmarshalJSONFrom(d *jsontext.Decoder) error {
@@ -315,7 +296,7 @@ func (id Identity) MarshalJSONTo(e *jsontext.Encoder) error {
 		return ErrInvalidIdentity
 	}
 	aw, err := encodeAuthMethodWire(id.auth, 1)
-	return invgraph.MarshalValidWire(e, err == nil, err, identityWire{id.id, id.user, aw, id.description, id.tags})
+	return invgraph.MarshalValidWire(e, err == nil, err, identityWire{id.id, id.user, aw, id.description, id.tags, id.syncSource})
 }
 func (id *Identity) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(id, d, ErrInvalidIdentity, func(w identityWire) (Identity, error) {
@@ -323,7 +304,7 @@ func (id *Identity) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 		if err != nil {
 			return Identity{}, domi18n.WrapSentinel(ErrInvalidIdentity, err)
 		}
-		return NewIdentity(IdentitySpec{w.ID, w.User, auth, w.Description, w.Tags})
+		return NewIdentity(IdentitySpec{w.ID, w.User, auth, w.Description, w.Tags, w.SyncSource})
 	})
 }
 func (n Node) MarshalJSONTo(e *jsontext.Encoder) error {
@@ -332,21 +313,21 @@ func (n Node) MarshalJSONTo(e *jsontext.Encoder) error {
 	}
 	ow, err := encodeNodeOriginWire(n.origin)
 	return invgraph.MarshalValidWire(e, err == nil, err, nodeWire{
-		ID: n.id, HostRef: n.hostRef, IdentityRef: n.identityRef, Aliases: n.aliases, Tags: n.tags,
+		ID: n.id, HostRef: n.hostRef, IdentityRef: n.identityRef, Profiles: n.profiles, Aliases: n.aliases, Tags: n.tags,
 		Proxy: proxyRouteField{n.proxy}, Execution: n.execution, Options: n.options,
-		Privilege: n.privilege, PrivilegePasswordRef: n.privilegePasswordRef, Origin: ow, Description: n.description,
+		Privilege: n.privilege, PrivilegePasswordRef: n.privilegePasswordRef, Origin: ow, SyncSource: n.syncSource, Description: n.description,
 	})
 }
 func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	return unmarshalJSON(n, d, ErrInvalidNode, func(w nodeWire) (Node, error) {
+	return invgraph.UnmarshalJSONStrict(n, d, ErrNilReceiver, ErrInvalidNode, func(w nodeWire) (Node, error) {
 		origin, err := decodeNodeOriginWire(w.Origin)
 		if err != nil {
 			return Node{}, domi18n.WrapSentinel(ErrInvalidNode, err)
 		}
 		return NewNode(NodeSpec{
-			ID: w.ID, HostRef: w.HostRef, IdentityRef: w.IdentityRef, Aliases: w.Aliases, Tags: w.Tags,
+			ID: w.ID, HostRef: w.HostRef, IdentityRef: w.IdentityRef, Profiles: w.Profiles, Aliases: w.Aliases, Tags: w.Tags,
 			Proxy: w.Proxy.route, Execution: w.Execution, Options: w.Options,
-			Privilege: w.Privilege, PrivilegePasswordRef: w.PrivilegePasswordRef, Origin: origin, Description: w.Description,
+			Privilege: w.Privilege, PrivilegePasswordRef: w.PrivilegePasswordRef, Origin: origin, SyncSource: w.SyncSource, Description: w.Description,
 		})
 	})
 }

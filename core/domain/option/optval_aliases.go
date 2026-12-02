@@ -11,13 +11,6 @@ import (
 const (
 	DefaultStreamLocalBindMask uint32 = optval.DefaultStreamLocalBindMask
 	TunnelIDAny                uint32 = optval.TunnelIDAny
-	DefaultCanonicalizeMaxDots        = optval.DefaultCanonicalizeMaxDots
-	MaxCanonicalizeMaxDots            = optval.MaxCanonicalizeMaxDots
-
-	CanonicalizeUnset  = optval.CanonicalizeUnset
-	CanonicalizeNo     = optval.CanonicalizeNo
-	CanonicalizeYes    = optval.CanonicalizeYes
-	CanonicalizeAlways = optval.CanonicalizeAlways
 
 	ForwardAgentUnset      = optval.ForwardAgentUnset
 	ForwardAgentDisabled   = optval.ForwardAgentDisabled
@@ -83,14 +76,10 @@ type (
 	EnvAssignment     = optval.EnvAssignment
 	EnvSet            = optval.EnvSet
 
-	CanonicalizeMode            = optval.CanonicalizeMode
-	CanonicalDomains            = optval.CanonicalDomains
-	CNAMEPermittedRule          = optval.CNAMEPermittedRule
-	CanonicalizePermittedCNAMEs = optval.CanonicalizePermittedCNAMEs
-	ForwardAgentKind            = optval.ForwardAgentKind
-	ForwardAgentSpec            = optval.ForwardAgentSpec
-	TokenContext                = optval.TokenContext
-	CommandTemplate             = optval.CommandTemplate
+	ForwardAgentKind = optval.ForwardAgentKind
+	ForwardAgentSpec = optval.ForwardAgentSpec
+	TokenContext     = optval.TokenContext
+	CommandTemplate  = optval.CommandTemplate
 )
 
 // 转发相关构造与幺半群折叠薄转发函数。
@@ -188,42 +177,7 @@ func ParseEnvSet(raw string) (EnvSet, error)            { return optval.ParseEnv
 func ParseEnvSetTokens(tokens []string) (EnvSet, error) { return optval.ParseEnvSetTokens(tokens) }
 func FoldEnvSets(layers ...EnvSet) EnvSet               { return optval.FoldEnvSets(layers...) }
 
-// 主机规范化与四态 ForwardAgent 领域值对象薄转发函数。
-func ParseCanonicalizeMode(s string) (CanonicalizeMode, error) {
-	return optval.ParseCanonicalizeMode(s)
-}
-func UnsetCanonicalDomains() CanonicalDomains    { return optval.UnsetCanonicalDomains() }
-func DisabledCanonicalDomains() CanonicalDomains { return optval.DisabledCanonicalDomains() }
-func NewCanonicalDomains(d ...string) (CanonicalDomains, error) {
-	return optval.NewCanonicalDomains(d...)
-}
-func ParseCanonicalDomains(t []string) (CanonicalDomains, error) {
-	return optval.ParseCanonicalDomains(t)
-}
-func FoldCanonicalDomains(ls ...CanonicalDomains) CanonicalDomains {
-	return optval.FoldCanonicalDomains(ls...)
-}
-func ParseCNAMEPermittedRule(s string) (CNAMEPermittedRule, error) {
-	return optval.ParseCNAMEPermittedRule(s)
-}
-func NewCNAMEPermittedRule(s, t []string) (CNAMEPermittedRule, error) {
-	return optval.NewCNAMEPermittedRule(s, t)
-}
-func UnsetCanonicalizePermittedCNAMEs() CanonicalizePermittedCNAMEs {
-	return optval.UnsetCanonicalizePermittedCNAMEs()
-}
-func DisabledCanonicalizePermittedCNAMEs() CanonicalizePermittedCNAMEs {
-	return optval.DisabledCanonicalizePermittedCNAMEs()
-}
-func NewCanonicalizePermittedCNAMEs(r ...CNAMEPermittedRule) (CanonicalizePermittedCNAMEs, error) {
-	return optval.NewCanonicalizePermittedCNAMEs(r...)
-}
-func ParseCanonicalizePermittedCNAMEs(t []string) (CanonicalizePermittedCNAMEs, error) {
-	return optval.ParseCanonicalizePermittedCNAMEs(t)
-}
-func FoldCanonicalizePermittedCNAMEs(ls ...CanonicalizePermittedCNAMEs) CanonicalizePermittedCNAMEs {
-	return optval.FoldCanonicalizePermittedCNAMEs(ls...)
-}
+// 四态 ForwardAgent 领域值对象薄转发函数。
 func UnsetForwardAgent() ForwardAgentSpec                  { return optval.UnsetForwardAgent() }
 func DisabledForwardAgent() ForwardAgentSpec               { return optval.DisabledForwardAgent() }
 func DefaultForwardAgent() ForwardAgentSpec                { return optval.DefaultForwardAgent() }

@@ -239,7 +239,7 @@ func assertHopSpecAuthAliasAndTamper(t *testing.T, hop HopSpec) {
 	if hop.Transport().ServerAliveCountMax() != option.DefaultServerAliveCountMax {
 		t.Fatalf("默认 ServerAliveCountMax 期望 %d，实际 %d", option.DefaultServerAliveCountMax, hop.Transport().ServerAliveCountMax())
 	}
-	// OpenSSH 非 RFC1123 别名 OriginalHost（如 prod_db）经 HostName 192.0.2.10 解析后完整保真透传到 HopSpec
+	// 非 RFC1123 符号别名 OriginalHost（如 prod_db）经 HostName 192.0.2.10 解析后完整保真透传到 HopSpec
 	origAlias, err := option.ParseOriginalHost("prod_db")
 	if err != nil {
 		t.Fatalf("ParseOriginalHost(prod_db) 失败: %v", err)
@@ -249,7 +249,7 @@ func assertHopSpecAuthAliasAndTamper(t *testing.T, hop HopSpec) {
 		t.Fatalf("ParseHostNameSpec 失败: %v", err)
 	}
 	pol, err := option.ResolveEffectivePolicyWithOriginalHost(
-		option.OriginOpenSSHVirtual, origAlias, 22,
+		option.OriginManaged, origAlias, 22,
 		option.UnsetOptionLayer().WithHostName(hn).WithServerAliveCountMax(5),
 		option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(),
 	)

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 	"go.uber.org/goleak"
@@ -97,10 +98,34 @@ func RequireTrue(t *testing.T, cond bool, msg string) {
 	}
 }
 
-// GraphsEqual 逐项比较两份资产图的主机、身份与节点集合是否完全等价。
+func optEqualFunc[T any](a, b algebraic.Option[T], eq func(T, T) bool) bool {
+	va, okA := a.Get()
+	vb, okB := b.Get()
+	return okA == okB && (!okA || eq(va, vb))
+}
+
+func hostEqualStrict(a, b inventory.Host) bool {
+	return a.Equal(b) && optEqualFunc(a.SyncSource(), b.SyncSource(), inventory.SyncSource.Equal)
+}
+
+func identityEqualStrict(a, b inventory.Identity) bool {
+	return a.Equal(b) && optEqualFunc(a.SyncSource(), b.SyncSource(), inventory.SyncSource.Equal)
+}
+
+func nodeEqualStrict(a, b inventory.Node) bool {
+	return a.Equal(b) &&
+		optEqualFunc(a.IdentityRef(), b.IdentityRef(), inventory.IdentityID.Equal) &&
+		slices.EqualFunc(a.Profiles(), b.Profiles(), inventory.ProfileID.Equal) &&
+		optEqualFunc(a.SyncSource(), b.SyncSource(), inventory.SyncSource.Equal)
+}
+
+// GraphsEqual 逐项比较两份资产图的主机、身份、复用模板、默认兜底身份与节点集合是否完全等价，
+// 显式守卫 Graph.Profiles、Graph.DefaultIdentity、Node.Profiles、Node.IdentityRef 与 Host/Identity/Node 各自的 SyncSource 不被静默擦除。
 func GraphsEqual(a, b inventory.Graph) bool {
 	return a.IsValid() && b.IsValid() &&
-		slices.EqualFunc(a.Hosts(), b.Hosts(), inventory.Host.Equal) &&
-		slices.EqualFunc(a.Identities(), b.Identities(), inventory.Identity.Equal) &&
-		slices.EqualFunc(a.Nodes(), b.Nodes(), inventory.Node.Equal)
+		slices.EqualFunc(a.Hosts(), b.Hosts(), hostEqualStrict) &&
+		slices.EqualFunc(a.Identities(), b.Identities(), identityEqualStrict) &&
+		slices.EqualFunc(a.Profiles(), b.Profiles(), inventory.Profile.Equal) &&
+		optEqualFunc(a.DefaultIdentity(), b.DefaultIdentity(), inventory.IdentityID.Equal) &&
+		slices.EqualFunc(a.Nodes(), b.Nodes(), nodeEqualStrict)
 }

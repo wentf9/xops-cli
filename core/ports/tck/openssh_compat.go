@@ -1,14 +1,13 @@
 package tck
 
-// 本文件承载 DiagnosticSink 与 OpenSSH Tier4 规范化扩展的 TCK 契约；
-// 交互/终端/传输/多路复用相关的 OpenSSH 兼容可选扩展校验已随其主套件下沉至 internal/tckinteract 与 internal/tcktransport。
+// 本文件承载 DiagnosticSink（ADR-019 C3）的 TCK 契约；
+// 交互/终端/传输/多路复用相关的 OpenSSH 线缆协议可选扩展校验已随其主套件下沉至 internal/tckinteract 与 internal/tcktransport。
 
 import (
 	"context"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/conc"
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -55,19 +54,4 @@ func RunDiagnosticSinkSuite(t *testing.T, fx DiagnosticSinkFixture) {
 		})
 		requireNoErr(t, err, "DiagnosticSink 并发 Emit")
 	})
-}
-
-func verifyCanonicalOpenSSHExtension(t *testing.T, src ports.OpenSSHConfigSource, fx OpenSSHConfigFixture) {
-	t.Helper()
-	var nilCtx context.Context
-	_, err := ports.ResolveTier4WithOptions(nilCtx, src, fx.TargetHost, algebraic.Some(fx.Endpoint), ports.Tier4ResolveOptions{})
-	requireErrIs(t, err, ports.ErrNilContext, "ResolveTier4WithOptions(nil ctx)")
-	_, err = ports.ResolveTier4WithOptions(context.Background(), nil, fx.TargetHost, algebraic.Some(fx.Endpoint), ports.Tier4ResolveOptions{})
-	requireErrIs(t, err, ports.ErrInvalidArgument, "ResolveTier4WithOptions(nil src)")
-	l1, err := ports.ResolveTier4WithOptions(context.Background(), src, fx.TargetHost, algebraic.Some(fx.Endpoint), ports.Tier4ResolveOptions{CanonicalPass: false})
-	requireNoErr(t, err, "ResolveTier4WithOptions(pass1)")
-	requireNoErr(t, l1.Validate(), "ResolveTier4WithOptions(pass1).Validate")
-	l2, err := ports.ResolveTier4WithOptions(context.Background(), src, fx.TargetHost, algebraic.Some(fx.Endpoint), ports.Tier4ResolveOptions{CanonicalPass: true})
-	requireNoErr(t, err, "ResolveTier4WithOptions(pass2)")
-	requireNoErr(t, l2.Validate(), "ResolveTier4WithOptions(pass2).Validate")
 }

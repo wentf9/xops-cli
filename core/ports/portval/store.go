@@ -8,8 +8,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
@@ -184,59 +182,44 @@ func (s JournalGenerationSnapshot) Equal(o JournalGenerationSnapshot) bool {
 		((s.err == nil && o.err == nil) || (s.err != nil && o.err != nil && s.err.Error() == o.err.Error()))
 }
 
-// OpenSSHVirtualHostSpec 是构造不可变 OpenSSHVirtualHost 的显式入参规格。
-type OpenSSHVirtualHostSpec struct {
-	Alias, SourceFile string
-	Endpoint          algebraic.Option[netaddr.Endpoint]
-	User              algebraic.Option[option.Username]
-	Proxy             option.ProxyRoute
-	Layer             option.OptionLayer
+// FileImportOptionsSpec 是构造不可变 FileImportOptions 的显式入参规格（ADR-021 §5.5）。
+// 零值代表最严默认策略：FollowIncludes=false（不展开本地 Include）、SyncSourceKey=""（由导入器按规范根路径推导同步作用域键）。
+type FileImportOptionsSpec struct {
+	FollowIncludes bool   `json:"follow_includes,omitzero"`
+	SyncSourceKey  string `json:"sync_source_key,omitzero"`
 }
 
-// OpenSSHVirtualHost 表示从只读 ~/.ssh/config 提取的不可变虚拟主机视图（ADR-004）；零值恒无效。
+// FileImportOptions 封装面向 FileFormatImporter.ImportFile 的离线本地文件导入不可变选项；
+// 零值恒无效并失败关闭（IsValid()==false），须经 DefaultFileImportOptions 或 NewFileImportOptions 构造。
 //
 //xops:opaque
 //xops:failclosed
-type OpenSSHVirtualHost struct {
-	s     OpenSSHVirtualHostSpec
+type FileImportOptions struct {
+	s     FileImportOptionsSpec
 	valid bool
 }
 
-// NewOpenSSHVirtualHost 校验别名、来源路径、可选端点/用户名、代理路由与选项层并构造值对象。
-func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
-	alias, src, proxy, layer, err := pc.ValidateOpenSSHVirtualHostFields(spec.Alias, spec.SourceFile, spec.Endpoint, spec.User, spec.Proxy, spec.Layer, ErrInvalidArgument)
+// DefaultFileImportOptions 返回最严合法默认离线文件导入选项（FollowIncludes=false、SyncSourceKey=""）。
+func DefaultFileImportOptions() FileImportOptions {
+	return FileImportOptions{valid: true}
+}
+
+// NewFileImportOptions 校验离线文件导入选项并构造不可变 FileImportOptions。
+// SyncSourceKey 留空表示按规范根路径生成同步作用域键；非空时裁剪首尾空白并拒绝纯空白、控制/Bidi 字符、非法 UTF-8 及超长输入（> 1024B）。
+func NewFileImportOptions(spec FileImportOptionsSpec) (FileImportOptions, error) {
+	key, err := pc.ValidateOptionalSyncSourceKey(spec.SyncSourceKey, ErrInvalidArgument)
 	if err != nil {
-		return OpenSSHVirtualHost{}, err
+		return FileImportOptions{}, err
 	}
-	spec.Alias, spec.SourceFile, spec.Proxy, spec.Layer = alias, src, proxy, layer
-	return OpenSSHVirtualHost{s: spec, valid: true}, nil
+	spec.SyncSourceKey = key
+	return FileImportOptions{s: spec, valid: true}, nil
 }
-func (h OpenSSHVirtualHost) IsValid() bool                                { return h.valid && h.s.Alias != "" }
-func (h OpenSSHVirtualHost) IsZero() bool                                 { return !h.IsValid() }
-func (h OpenSSHVirtualHost) Alias() string                                { return h.s.Alias }
-func (h OpenSSHVirtualHost) SourceFile() string                           { return h.s.SourceFile }
-func (h OpenSSHVirtualHost) Endpoint() algebraic.Option[netaddr.Endpoint] { return h.s.Endpoint }
-func (h OpenSSHVirtualHost) User() algebraic.Option[option.Username]      { return h.s.User }
-func (h OpenSSHVirtualHost) Proxy() option.ProxyRoute {
-	return pc.PickIf[option.ProxyRoute](h.IsValid(), option.ComposeProxyRoute(h.s.Proxy, nil), option.NewProxyUnset())
+func (o FileImportOptions) IsValid() bool         { return o.valid }
+func (o FileImportOptions) IsZero() bool          { return !o.IsValid() }
+func (o FileImportOptions) FollowIncludes() bool  { return o.IsValid() && o.s.FollowIncludes }
+func (o FileImportOptions) SyncSourceKey() string { return pc.OrZero(o.IsValid(), o.s.SyncSourceKey) }
+func (o FileImportOptions) Equal(other FileImportOptions) bool {
+	return o.IsValid() && other.IsValid() && o.s == other.s
 }
-func (h OpenSSHVirtualHost) Layer() option.OptionLayer {
-	return pc.PickIf(h.IsValid(), h.s.Layer.Compose(option.UnsetOptionLayer()), option.UnsetOptionLayer())
-}
-func (h OpenSSHVirtualHost) JumpNode() (inventory.OpenSSHJumpNode, error) {
-	if !h.IsValid() {
-		return pc.Zero[inventory.OpenSSHJumpNode](), ErrInvalidArgument
-	}
-	return inventory.NewOpenSSHJumpNode(h.s.Alias, h.s.Proxy)
-}
-func (h OpenSSHVirtualHost) Equal(o OpenSSHVirtualHost) bool {
-	return h.IsValid() && o.IsValid() && h.s.Alias == o.s.Alias && h.s.SourceFile == o.s.SourceFile && pc.OptEqualFunc(h.s.Endpoint, o.s.Endpoint, netaddr.Endpoint.Equal) && pc.OptEqualFunc(h.s.User, o.s.User, option.Username.Equal) && option.EqualProxyRoute(h.s.Proxy, o.s.Proxy) && h.s.Layer.Equal(o.s.Layer)
-}
-func (h OpenSSHVirtualHost) MarshalJSONTo(e jEnc) error {
-	return enc(e, h.IsValid(), pc.VHostWire{Alias: h.s.Alias, SourceFile: h.s.SourceFile, Endpoint: h.s.Endpoint, User: h.s.User, Proxy: pc.ProxyRouteWire{R: h.s.Proxy}, Layer: h.s.Layer})
-}
-func (h *OpenSSHVirtualHost) UnmarshalJSONFrom(c jDec) error {
-	return dec(h, c, func(w pc.VHostWire) (OpenSSHVirtualHost, error) {
-		return NewOpenSSHVirtualHost(OpenSSHVirtualHostSpec{w.Alias, w.SourceFile, w.Endpoint, w.User, w.Proxy.R, w.Layer})
-	})
-}
+func (o FileImportOptions) MarshalJSONTo(e jEnc) error      { return enc(e, o.IsValid(), o.s) }
+func (o *FileImportOptions) UnmarshalJSONFrom(c jDec) error { return dec(o, c, NewFileImportOptions) }

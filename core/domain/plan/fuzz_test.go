@@ -93,7 +93,7 @@ func buildRichPlanFuzzSeed() string {
 		return ""
 	}
 	layer := option.UnsetOptionLayer().WithForwardAgent(true).WithPermitLocalCommand(true).WithLocalCommand(lc)
-	pol, err := option.ResolveEffectivePolicy(option.OriginOpenSSHVirtual, ep, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
+	pol, err := option.ResolveEffectivePolicy(option.OriginAdHoc, ep, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
 	if err != nil {
 		return ""
 	}

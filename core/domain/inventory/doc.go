@@ -1,8 +1,9 @@
-// Package inventory 提供 XOps v2 纯函数领域核的资产实体模型、封闭认证/来源代数和类型、
-// 跨命名空间 Tarjan ProxyJump DAG 环路校验器、5 位置引用检查器与格式无关导入包 ImportBundle。
+// Package inventory 提供 XOps v2 纯函数领域核的资产实体模型（Host/Identity/Profile/Node/Graph）、
+// 封闭认证/来源代数和类型、ProxyJump Tarjan DAG 环路与深度校验器（含孤立 Profile 虚拟顶点）、
+// 多 Profile 组合代数、6 位置凭据与资产引用检查器以及格式无关声明式幂等同步计划（PlanImportWithOptions）。
 //
 // 本包、公开只读叶包 invval 及无环内部叶包 internal/invgraph 恪守 100% 纯数学与零副作用铁律（零 os、零 net、
-// 零 context、零 sync/sync/atomic、零反射），并严格遵循 ADR-006（100% 零 v1 兼容与迁移代码）。
+// 零 context、零 sync/sync/atomic、零反射），并严格遵循 ADR-006（100% 零 v1 兼容与迁移代码）与 ADR-021。
 package inventory
 
 import (
@@ -22,12 +23,10 @@ const (
 // 本包专属的规范哨兵错误，所有非法输入、环路、缺失引用与 JSON null 均严格失败关闭；
 // 与 invval 共享的哨兵错误由 invval_aliases.go 跨包同源只读重导出。
 var (
-	ErrInvalidChallengeRule   = domi18n.Sentinel(domi18n.KeyInventoryInvalidChallengeRule)
 	ErrAuthCompositeTooDeep   = domi18n.Sentinel(domi18n.KeyInventoryAuthCompositeTooDeep)
 	ErrInvalidNodeOrigin      = domi18n.Sentinel(domi18n.KeyInventoryInvalidNodeOrigin)
 	ErrInvalidHost            = domi18n.Sentinel(domi18n.KeyInventoryInvalidHost)
 	ErrInvalidIdentity        = domi18n.Sentinel(domi18n.KeyInventoryInvalidIdentity)
-	ErrInvalidGraph           = domi18n.Sentinel(domi18n.KeyInventoryInvalidGraph)
 	ErrDuplicateAssetID       = domi18n.Sentinel(domi18n.KeyInventoryDuplicateAssetID)
 	ErrMissingAssetRef        = domi18n.Sentinel(domi18n.KeyInventoryMissingAssetRef)
 	ErrMissingProxyHop        = domi18n.Sentinel(domi18n.KeyInventoryMissingProxyHop)
@@ -62,9 +61,6 @@ func equalOptionFunc[T any](a, b algebraic.Option[T], eq func(T, T) bool) bool {
 	va, oka := a.Get()
 	vb, okb := b.Get()
 	return oka == okb && (!oka || eq(va, vb))
-}
-func unmarshalText[T any](dst *T, text []byte, parse func(string) (T, error)) error {
-	return invgraph.UnmarshalText(dst, text, ErrNilReceiver, parse)
 }
 func unmarshalJSON[T, W any](dst *T, dec *jsontext.Decoder, baseErr error, build func(W) (T, error)) error {
 	return invgraph.UnmarshalJSON(dst, dec, ErrNilReceiver, baseErr, build)

@@ -19,7 +19,7 @@ type TraceStepSpec struct {
 	Detail    string       // 结构化附加信息（如命中模式或路由后缀，非用户可见散文）
 }
 
-// TraceStep 表示统一四级解析链上的单步不可变可观测记录；零值恒无效。
+// TraceStep 表示统一目标解析链上的单步不可变可观测记录；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -110,7 +110,7 @@ func (t ResolutionTrace) IsZero() bool       { return !t.IsValid() }
 func (t ResolutionTrace) Steps() []TraceStep { return pickIf(t.IsValid(), slices.Clone(t.steps), nil) }
 func (t ResolutionTrace) ProbeError() string { return pickIf(t.IsValid(), t.probeError, "") }
 
-// PrimaryTier 返回首个命中的权威逻辑来源层级（通常为 Managed 或 OpenSSH；若仅经 DNS 则是 CustomDNS/SystemDNS）。
+// PrimaryTier 返回首个命中的权威逻辑来源层级（通常为 Managed 或 AdHocRule；若仅经 DNS 则是 CustomDNS/SystemDNS）。
 func (t ResolutionTrace) PrimaryTier() ResolutionTier {
 	if !t.IsValid() || len(t.steps) == 0 {
 		return TierInvalid
