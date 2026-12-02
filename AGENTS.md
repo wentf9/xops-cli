@@ -1,7 +1,7 @@
 # XOps v2 AI 协作与工程维护指南（AGENTS.md）
 
 > **定位**：XOps v2 生产开发与持续维护工程规范。  
-> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [功能差异分析](docs/development/v2-feature-diff.md) · [OpenSSH 兼容设计](docs/development/v2-openssh-compat-design.md) · [OpenSSH 兼容计划](docs/development/v2-openssh-compat-implementation-plan.md) · [全功能对等设计](docs/development/v2-feature-parity-design.md) · [全功能对等计划](docs/development/v2-feature-parity-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
+> **活跃开发文档（简体中文）**：[开发索引](docs/development/index.md) · [文档维护](docs/development/docs.md) · [架构 RFC](docs/development/v2-architecture-rfc.md) · [实施计划](docs/development/v2-implementation-plan.md) · [迁移设计](docs/development/v2-migration-design.md) · [迁移实施计划](docs/development/v2-migration-implementation-plan.md) · [功能差异分析](docs/development/v2-feature-diff.md) · [OpenSSH 兼容设计](docs/development/v2-openssh-compat-design.md) · [OpenSSH 兼容计划](docs/development/v2-openssh-compat-implementation-plan.md) · [全功能对等设计](docs/development/v2-feature-parity-design.md) · [全功能对等计划](docs/development/v2-feature-parity-implementation-plan.md) · [配置收敛设计（ADR-021）](docs/development/v2-config-convergence-design.md) · [配置收敛计划（ADR-021）](docs/development/v2-config-convergence-implementation-plan.md) · [多平台 CI](docs/development/v2-local-multiplatform-ci.md)  
 > **历史归档**：[docs/development/archive/README.md](docs/development/archive/README.md)（只读历史参考，禁回流旧架构）。
 
 ## 1. 最高工作准则
