@@ -204,7 +204,7 @@ func mustSingleHopForObserverTest(t *testing.T, ep netaddr.Endpoint, layer optio
 	if err != nil {
 		t.Fatalf("ParseUsername: %v", err)
 	}
-	pol, err := option.ResolveEffectivePolicy(option.OriginOpenSSHVirtual, ep, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
+	pol, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, layer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy: %v", err)
 	}

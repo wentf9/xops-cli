@@ -5,6 +5,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -51,16 +52,17 @@ type Config struct {
 	KnownHostsFileName     string
 	KnownHostsMaxBytes     int64
 	HashKnownHosts         bool
-	DNSResolver            ports.DNSResolverPort // 可选：全仓统一网络 DNS 解析端口（自定义 DNS → 系统 DNS，同时驱动拨号/转发/规范化/SSHFP）
+	DNSResolver            ports.DNSResolverPort // 可选：全仓统一网络 DNS 解析端口（自定义 DNS → 系统 DNS，同时驱动拨号/转发/只读探测/SSHFP）
 	HasDNSOverride         bool                  // 可选：是否启用运行期 --dns-server / XOPS_DNS_SERVERS 覆写（联动 INV-E2 凭据防线）
 
 	// 可选本机/交互/凭据/资产/传输/隧道/复用与底层拨号端口（Phase 3/4 解耦注入槽位）。
 	Env                       ports.EnvPort
 	Terminal                  ports.TerminalPort
 	Process                   ports.ProcessPort
-	OpenSSH                   ports.OpenSSHConfigSource
-	DiagnosticSink            ports.DiagnosticSink // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用，ADR-019 C3）
-	DisallowForwardAgent      bool                 // 可选：物理禁止 SSH Agent 转发（默认 false；strict_agent/MCP 自动强制 true，ADR-019 A2）
+	AllowAdHocRules           bool                   // 可选：正向失败关闭开关（零值 false），仅显式 CLI/TUI/SFTP/Mux 入口允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（ADR-021 R-B4）
+	AdHocRules                inventory.AdHocRuleSet // 可选：顶层只读 adhoc_rules（仅 CLI 末跳 OriginAdHoc 生效，MCP 经 ForMCPSandbox() 物理禁用）
+	DiagnosticSink            ports.DiagnosticSink   // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用，ADR-019 C3）
+	DisallowForwardAgent      bool                   // 可选：物理禁止 SSH Agent 转发（默认 false；strict_agent/MCP 自动强制 true，ADR-019 A2）
 	Interaction               ports.InteractionPort
 	Vault                     ports.SecretVault
 	KeySigner                 ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
@@ -79,7 +81,7 @@ type Config struct {
 	Importers                 []ports.FormatImporter
 	KnownStores               []string
 	DefaultEnrollTTL          algebraic.Option[algebraic.Duration]
-	DefaultExecution          algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级 execution 继承链 Global 层）
+	DefaultExecution          algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（7 级 execution 继承链 Global 层）
 	LegacyConfigDetectedPath  string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（无论 config.yaml 是否存在均注入供 Doctor 共存诊断；纯数据，引擎不触旧文件）
 	PrivilegeEscalation       ports.PrivilegeEscalationPort             // 为 nil 时默认装配真实 sshnet/priv.NewEscalator
 	PrivilegedRemoteFS        ports.PrivilegedRemoteFSPort              // 为 nil 且 Escalator 满足 PrivilegedStreamPort 时默认装配 sshnet/sftp.NewPrivilegedRemoteFSOpener（ADR-020）
@@ -165,7 +167,8 @@ func ToServicesWireInput(cfg Config, g *gate.Gate, p *pool.Pool, bus *events.Sys
 	return ServicesWireInput{
 		Gate: g, Pool: p, Bus: bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, PermissionTightener: cfg.PermissionTightener, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
-		Process: cfg.Process, OpenSSH: cfg.OpenSSH, DNSResolver: cfg.DNSResolver, HasDNSOverride: cfg.HasDNSOverride,
+		Process: cfg.Process, AllowAdHocRules: cfg.AllowAdHocRules, AdHocRules: cfg.AdHocRules,
+		DNSResolver: cfg.DNSResolver, HasDNSOverride: cfg.HasDNSOverride,
 		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA,
 		Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
 		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore,

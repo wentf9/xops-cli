@@ -21,11 +21,12 @@ type SelectionMergeSpec struct {
 	ClipForwardAgent     bool
 	DisallowForwardAgent bool
 	AllowDNSResolve      bool
-	AllowFullAdHocTier4  bool
+	AllowAdHocRules      bool
 }
 
-// MergeUnifiedSelectionRequest 将顶层 ExcludeNodes、ExcludeTags、Selector、非空 CLIOptions 与 DNS/AdHoc 开关
-// 无损合并进全新的 resolver.SelectionRequest 副本（克隆全部切片，绝不篡改调用方输入），并执行 ForwardAgent 与合法性校验。
+// MergeUnifiedSelectionRequest 将顶层 ExcludeNodes、ExcludeTags、Selector、非空 CLIOptions 与 DNS/AdHocRules 开关
+// 无损合并进全新的 resolver.SelectionRequest 副本（克隆全部切片，绝不篡改调用方输入），执行 ForwardAgent 与合法性校验，
+// 并在 DisallowForwardAgent=true（MCP 沙箱视图）下强制将 AllowDNSResolve 与 AllowAdHocRules 钳位关断为 false（ADR-021 R-B4）。
 func MergeUnifiedSelectionRequest(in SelectionMergeSpec) (resolver.SelectionRequest, error) {
 	if err := validateUnifiedCLIOptions(in.Selection.CLIOptions, in.CLIOptions, in.ClipForwardAgent); err != nil {
 		return resolver.SelectionRequest{}, err
@@ -49,7 +50,7 @@ func MergeUnifiedSelectionRequest(in SelectionMergeSpec) (resolver.SelectionRequ
 	out.ExcludeTags = append(out.ExcludeTags, exTags...)
 	out.CLIOptions = in.Selection.CLIOptions.Compose(in.CLIOptions)
 	out.AllowDNSResolve = !in.DisallowForwardAgent && (in.Selection.AllowDNSResolve || in.AllowDNSResolve)
-	out.AllowFullAdHocTier4 = !in.DisallowForwardAgent && (in.Selection.AllowFullAdHocTier4 || in.AllowFullAdHocTier4)
+	out.AllowAdHocRules = !in.DisallowForwardAgent && (in.Selection.AllowAdHocRules || in.AllowAdHocRules)
 	if hasSel {
 		out = applyMergedPlaybookSelector(out, sel)
 	}
@@ -97,15 +98,15 @@ func SelectionRequestFromSelector(
 	cliOpts option.OptionLayer,
 	exNodes []inventory.NodeID,
 	exTags []inventory.Tag,
-	allowDNS, allowFullAdHoc bool,
+	allowDNS, allowAdHocRules bool,
 ) resolver.SelectionRequest {
 	selReq := resolver.SelectionRequest{
-		All:                 sel.All(),
-		Tags:                sel.Tags(),
-		ExcludeTags:         append(slices.Clone(sel.ExcludeTags()), exTags...),
-		CLIOptions:          cliOpts,
-		AllowDNSResolve:     allowDNS,
-		AllowFullAdHocTier4: allowFullAdHoc,
+		All:             sel.All(),
+		Tags:            sel.Tags(),
+		ExcludeTags:     append(slices.Clone(sel.ExcludeTags()), exTags...),
+		CLIOptions:      cliOpts,
+		AllowDNSResolve: allowDNS,
+		AllowAdHocRules: allowAdHocRules,
 	}
 	for _, nid := range sel.Nodes() {
 		selReq.Nodes = append(selReq.Nodes, nid.String())

@@ -126,7 +126,7 @@ func seedM1T4ManagedNode(
 	}
 	nID, _ := inventory.ParseNodeID("node-db")
 	nodeObj, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: iID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(iID), Origin: inventory.NewOriginManaged(),
 		Execution: nodeExec, Privilege: priv, PrivilegePasswordRef: privPassRef,
 	})
 	if err != nil {

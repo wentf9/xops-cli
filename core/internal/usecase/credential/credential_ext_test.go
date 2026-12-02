@@ -246,12 +246,12 @@ func buildFiveLocationGraph(t *testing.T, rPass, rKey, rTOTP, rRule, rPriv secre
 
 	nid1, _ := inventory.ParseNodeID("node-1")
 	n1, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nid1, HostRef: hid, IdentityRef: idPassID,
+		ID: nid1, HostRef: hid, IdentityRef: algebraic.Some(idPassID),
 		PrivilegePasswordRef: algebraic.Some(rPriv), Origin: inventory.NewOriginManaged(),
 	})
 	nid2, _ := inventory.ParseNodeID("node-2")
 	n2, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nid2, HostRef: hid, IdentityRef: idCompID, Origin: inventory.NewOriginManaged(),
+		ID: nid2, HostRef: hid, IdentityRef: algebraic.Some(idCompID), Origin: inventory.NewOriginManaged(),
 	})
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts:       []inventory.Host{host},

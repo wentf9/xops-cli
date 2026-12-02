@@ -339,7 +339,7 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		engine.ErrInteractionUnavailable, engine.ErrInteractionCanceled, engine.ErrRemoteAnchorMismatch, engine.ErrRemoteIsDir,
 		engine.ErrNotRegularFile, engine.ErrPatchConflict, engine.ErrDigestMismatch, engine.ErrSymlinkRejected,
 		engine.ErrCorruptData, engine.ErrLimitExceeded, engine.ErrUnsupported,
-		engine.ErrCanonicalizeFailed, engine.ErrAmbiguousTarget, engine.ErrEscapeDisconnected,
+		engine.ErrAmbiguousTarget, engine.ErrEscapeDisconnected,
 	}
 	assertEnumSet(t, "engine.Err*", sentinels...)
 	if ch, ok := engine.ExtractApprovalChallenge(nil); ok || ch.IsValid() {
@@ -358,8 +358,11 @@ func assertEntryM1T4Contracts(t *testing.T) {
 		_ engine.ExecutionInheritanceSpec
 		_ engine.TargetNodeSpec
 		_ engine.TargetNode
+		_ engine.ProfileMutationRequest
+		_ engine.SetDefaultIdentityRequest
 		_ engine.ActivateSSHForwardsRequest
 		_ engine.ExplicitSSHSessionRequest
+		_ = engine.AssetKindProfile
 		_ = engine.StartForwardRequest{BindOptions: algebraic.Some(engine.DefaultForwardBindOptions())}
 		_ = engine.InventoryDoctorRequest{LegacyConfigDetectedPath: "/tmp/xops_config.yaml"}
 		_ = engine.VaultOpRequest{Store: "alpha"}

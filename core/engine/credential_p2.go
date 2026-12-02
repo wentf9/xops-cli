@@ -88,7 +88,7 @@ func (e *Engine) UpsertManagedNodeBundle(ctx context.Context, req UpsertManagedN
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).UpsertManagedNodeBundle, req)
 }
 
-// RememberTarget 在显式 CLI 边界将已验证主机密钥信任的 AdHoc / OpenSSHVirtual 目标建档为受管节点（ADR-020）；
+// RememberTarget 在显式 CLI 边界将已验证主机密钥信任的 AdHoc 目标建档为受管节点（支持可选 Profiles 与 IdentityRef，ADR-020 / ADR-021）；
 // 零明文密码、拒覆写同名节点，且物理不向 MCP 暴露。
 func (e *Engine) RememberTarget(ctx context.Context, req RememberTargetRequest) (RememberTargetResult, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).RememberTarget, req)

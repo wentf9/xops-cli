@@ -12,15 +12,15 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
 
-// ResolveTargetRequest 描述一次目标解析请求（支持四级解析链、托管资产、显式来源覆盖、诊断 DNS 探测与 ADR-019 E1/E2 安全开关）。
+// ResolveTargetRequest 描述一次目标解析请求（支持托管资产、临时主机路由规则、显式来源覆盖与只读 DNS 诊断探测）。
 type ResolveTargetRequest struct {
-	Target              string
-	CLIOptions          option.OptionLayer
-	ExplicitOrigin      algebraic.Option[option.OriginKind]
-	ExplicitAuth        inventory.AuthMethod
-	AllowDNSResolve     bool // ADR-019 E1：显式开启两轮 DNS 规范化（零值 false 失败关闭，保证 MCP 与离线解析零 DNS 副作用）
-	AllowFullAdHocTier4 bool // ADR-019 E2：显式允许 CLI OriginAdHoc 完整继承 Tier-4 与非规范别名升级（零值 false 失败关闭，MCP 恒为 false）
-	ProbeDNSAddress     bool // 可选：面向 hosts resolve 等诊断入口开启非致命只读 A/AAAA 探测并写入 ResolutionTrace
+	Target          string
+	CLIOptions      option.OptionLayer
+	ExplicitOrigin  algebraic.Option[option.OriginKind]
+	ExplicitAuth    inventory.AuthMethod
+	AllowDNSResolve bool // 显式允许网络 DNS 解析能力（零值 false 失败关闭，保证 MCP 与离线解析零 DNS 副作用）
+	AllowAdHocRules bool // ADR-021 R-B4：正向失败关闭开关（零值 false），仅显式 CLI 入口允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（MCP 恒为 false）
+	ProbeDNSAddress bool // 可选：面向 hosts resolve 等诊断入口开启非致命只读 A/AAAA 探测并写入 ResolutionTrace
 }
 
 // ResolveStagedTargetRequest 描述基于内存叠加图索引解析尚未落盘首连暂存资产目标的请求（不写入 InventoryStore）。
@@ -38,9 +38,11 @@ type ResolvedTargetSpec struct {
 	Origin               inventory.NodeOrigin
 	Aliases              []inventory.Alias
 	Tags                 []inventory.Tag
+	ProfileTags          []inventory.Tag
 	HostID               algebraic.Option[inventory.HostID]
 	HostAliases          []inventory.Alias
 	HostTags             []inventory.Tag
+	MatchedAdHocProfile  algebraic.Option[inventory.ProfileID]
 	NodeExecution        algebraic.Option[execution.LaunchProfile]
 	GlobalExecution      algebraic.Option[execution.LaunchProfile]
 	Privilege            algebraic.Option[inventory.PrivilegePolicy]
@@ -50,7 +52,7 @@ type ResolvedTargetSpec struct {
 	Trace                domdns.ResolutionTrace
 }
 
-// ResolvedTarget 封装目标解析产出的不可变目标标识、来源、托管元数据快照、生效策略、四级溯源轨迹与多跳 Merkle 连接计划；零值恒无效。
+// ResolvedTarget 封装目标解析产出的不可变目标标识、来源、托管元数据快照、生效策略、解析溯源轨迹与多跳 Merkle 连接计划；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -59,9 +61,11 @@ type ResolvedTarget struct {
 	origin               inventory.NodeOrigin
 	aliases              []inventory.Alias
 	tags                 []inventory.Tag
+	profileTags          []inventory.Tag
 	hostID               algebraic.Option[inventory.HostID]
 	hostAliases          []inventory.Alias
 	hostTags             []inventory.Tag
+	matchedAdHocProfile  algebraic.Option[inventory.ProfileID]
 	nodeExecution        algebraic.Option[execution.LaunchProfile]
 	globalExecution      algebraic.Option[execution.LaunchProfile]
 	privilege            algebraic.Option[inventory.PrivilegePolicy]
@@ -77,14 +81,19 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 	if spec.NodeID == "" || spec.Origin == nil || !spec.Origin.IsValid() || !spec.Policy.IsValid() || !spec.Plan.IsValid() {
 		return ResolvedTarget{}
 	}
+	if pid, ok := spec.MatchedAdHocProfile.Get(); ok && !pid.IsValid() {
+		return ResolvedTarget{}
+	}
 	return ResolvedTarget{
 		nodeID:               spec.NodeID,
 		origin:               spec.Origin,
 		aliases:              slices.Clone(spec.Aliases),
 		tags:                 slices.Clone(spec.Tags),
+		profileTags:          slices.Clone(spec.ProfileTags),
 		hostID:               spec.HostID,
 		hostAliases:          slices.Clone(spec.HostAliases),
 		hostTags:             slices.Clone(spec.HostTags),
+		matchedAdHocProfile:  spec.MatchedAdHocProfile,
 		nodeExecution:        spec.NodeExecution,
 		globalExecution:      spec.GlobalExecution,
 		privilege:            spec.Privilege,
@@ -97,7 +106,13 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 }
 
 func (r ResolvedTarget) IsValid() bool {
-	return r.valid && r.nodeID != "" && r.origin != nil && r.origin.IsValid() && r.policy.IsValid() && r.plan.IsValid()
+	if !r.valid || r.nodeID == "" || r.origin == nil || !r.origin.IsValid() || !r.policy.IsValid() || !r.plan.IsValid() {
+		return false
+	}
+	if pid, ok := r.matchedAdHocProfile.Get(); ok && !pid.IsValid() {
+		return false
+	}
+	return true
 }
 func (r ResolvedTarget) IsZero() bool                    { return !r.IsValid() }
 func (r ResolvedTarget) NodeID() string                  { return r.nodeID }
@@ -108,6 +123,9 @@ func (r ResolvedTarget) Aliases() []inventory.Alias {
 	return pickIf(r.IsValid(), slices.Clone(r.aliases), nil)
 }
 func (r ResolvedTarget) Tags() []inventory.Tag { return pickIf(r.IsValid(), slices.Clone(r.tags), nil) }
+func (r ResolvedTarget) ProfileTags() []inventory.Tag {
+	return pickIf(r.IsValid(), slices.Clone(r.profileTags), nil)
+}
 func (r ResolvedTarget) HostTags() []inventory.Tag {
 	return pickIf(r.IsValid(), slices.Clone(r.hostTags), nil)
 }
@@ -115,10 +133,13 @@ func (r ResolvedTarget) HostAliases() []inventory.Alias {
 	return pickIf(r.IsValid(), slices.Clone(r.hostAliases), nil)
 }
 func (r ResolvedTarget) EffectiveTags() []inventory.Tag {
-	return pickIf(r.IsValid(), MergeSortedUniqueTags(r.tags, r.hostTags), nil)
+	return pickIf(r.IsValid(), mergeSortedUniqueTagSlices(r.tags, r.profileTags, r.hostTags), nil)
 }
 func (r ResolvedTarget) HostID() algebraic.Option[inventory.HostID] {
 	return pickIf(r.IsValid(), r.hostID, algebraic.None[inventory.HostID]())
+}
+func (r ResolvedTarget) MatchedAdHocProfile() algebraic.Option[inventory.ProfileID] {
+	return pickIf(r.IsValid(), r.matchedAdHocProfile, algebraic.None[inventory.ProfileID]())
 }
 func (r ResolvedTarget) NodeExecution() algebraic.Option[execution.LaunchProfile] {
 	return pickIf(r.IsValid(), r.nodeExecution, algebraic.None[execution.LaunchProfile]())

@@ -370,3 +370,52 @@ func TestExtractNodeIDStringsSingleTargetMetaAndMergeSelectionRequest(t *testing
 		t.Fatalf("CLIOptions 合并结果不符: user=(%v,%v) port=%v", u, ok, merged.CLIOptions.Port())
 	}
 }
+
+func TestMergeUnifiedSelectionRequest_ClampsDNSAndAdHocUnderDisallowForwardAgent(t *testing.T) {
+	cases := []struct {
+		name               string
+		disallowFA         bool
+		selDNS, topDNS     bool
+		selAdHoc, topAdHoc bool
+		wantDNS, wantAdHoc bool
+	}{
+		{"zero_fail_closed", false, false, false, false, false, false, false},
+		{"non_sandbox_top_true", false, false, true, false, true, true, true},
+		{"non_sandbox_sel_true", false, true, false, true, false, true, true},
+		{"sandbox_clamps_top_true", true, false, true, false, true, false, false},
+		{"sandbox_clamps_sel_true", true, true, false, true, false, false, false},
+		{"sandbox_clamps_both_true", true, true, true, true, true, false, false},
+	}
+	for _, tc := range cases {
+		merged, err := autoplan.MergeUnifiedSelectionRequest(autoplan.SelectionMergeSpec{
+			Selection: resolver.SelectionRequest{
+				Targets:         []string{"10.20.0.5"},
+				AllowDNSResolve: tc.selDNS,
+				AllowAdHocRules: tc.selAdHoc,
+			},
+			DisallowForwardAgent: tc.disallowFA,
+			AllowDNSResolve:      tc.topDNS,
+			AllowAdHocRules:      tc.topAdHoc,
+		})
+		if err != nil {
+			t.Fatalf("%s: MergeUnifiedSelectionRequest failed: %v", tc.name, err)
+		}
+		if merged.AllowDNSResolve != tc.wantDNS || merged.AllowAdHocRules != tc.wantAdHoc {
+			t.Fatalf("%s: got (dns=%v, adhoc=%v) want (dns=%v, adhoc=%v)",
+				tc.name, merged.AllowDNSResolve, merged.AllowAdHocRules, tc.wantDNS, tc.wantAdHoc)
+		}
+	}
+
+	selAll, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{All: true})
+	if err != nil {
+		t.Fatalf("NewTargetSelector: %v", err)
+	}
+	sr := autoplan.SelectionRequestFromSelector(selAll, option.UnsetOptionLayer(), nil, nil, true, true)
+	if !sr.AllowDNSResolve || !sr.AllowAdHocRules {
+		t.Fatalf("SelectionRequestFromSelector 未透传开关: dns=%v adhoc=%v", sr.AllowDNSResolve, sr.AllowAdHocRules)
+	}
+	srZero := autoplan.SelectionRequestFromSelector(selAll, option.UnsetOptionLayer(), nil, nil, false, false)
+	if srZero.AllowDNSResolve || srZero.AllowAdHocRules {
+		t.Fatalf("SelectionRequestFromSelector 零值未失败关闭: dns=%v adhoc=%v", srZero.AllowDNSResolve, srZero.AllowAdHocRules)
+	}
+}

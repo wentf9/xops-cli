@@ -1,14 +1,14 @@
-// Package credential 实现 XOps v2 凭据库生命周期管理、5 位置引用安全回收与 VaultSagaFSM
-// 执行用例服务（ADR-008 / ADR-011 / ADR-016 / Plan P3-T1）。
+// Package credential 实现 XOps v2 凭据库生命周期管理、6 位置引用安全回收与 VaultSagaFSM
+// 执行用例服务（ADR-008 / ADR-011 / ADR-016 / ADR-021 / Plan P3-T1）。
 //
 // 核心安全与架构不变量：
 //   - 全作用域零逃逸：对外与对内统一采用 SecretVault.WithSecret、secret.WithBytes 与
 //     InteractionPort.PromptSecret 作用域借用闭包（//xops:syncclosure + //xops:borrowed），
 //     严禁返回裸 *secret.SecretBox 或将其存入结构体/错误/日志/事件；
-//   - 零明文消费：本包不在 5 个明文消费白名单包内，严禁调用 (*secret.SecretBox).Use，
+//   - 零明文消费：本包不在明文消费白名单包内，严禁调用 (*secret.SecretBox).Use，
 //     全部回读校验与交互确认均通过常量时间 (*secret.SecretBox).Equal 完成；
 //   - 严格驱动纯状态机 fsm.VaultSagaFSM：先写 Vault 并执行常量时间回读与可选扩展核验，
-//     再提交配置 CAS，最后在重新加载的全图 5 位置（SecretLocAuthPassword..SecretLocNodePrivilege）
+//     再提交配置 CAS，最后在重新加载的全图 6 位置（SecretLocAuthPassword..SecretLocProfilePrivilege）
 //     与活跃 Pending 租约（SecretLocPending）零引用确认后回收旧凭据；
 //   - 严分 OutcomeUnknown（进入 FailedUncertain 零重试零盲删）与 Applied && !Durable
 //     （进入 UncertainDurability 零重试且绝不删新旧凭据），并向 gate.Authorized 上报
@@ -51,13 +51,13 @@ var (
 	ErrInvalidSecretBox = domi18n.Sentinel(domi18n.KeyUCCredInvalidSecretBox)
 	// ErrVaultControlUnavailable 表示未注入 ports.VaultControlPort，无法执行凭据库生命周期控制。
 	ErrVaultControlUnavailable = domi18n.Sentinel(domi18n.KeyUCCredVaultCtrlUnavail)
-	// ErrStoreUnavailable 表示未注入 ports.InventoryStore，无法执行配置 CAS 或 5 位置引用检查。
+	// ErrStoreUnavailable 表示未注入 ports.InventoryStore，无法执行配置 CAS 或 6 位置引用检查。
 	ErrStoreUnavailable = domi18n.Sentinel(domi18n.KeyUCCredStoreUnavail)
 	// ErrInteractionUnavailable 表示未注入 ports.InteractionPort 或当前环境不可交互。
 	ErrInteractionUnavailable = domi18n.Sentinel(domi18n.KeyUCCredInteractUnavail)
 	// ErrPassphraseConfirmMismatch 表示交互式两次输入的主口令常量时间比对不一致。
 	ErrPassphraseConfirmMismatch = domi18n.Sentinel(domi18n.KeyUCCredPassphraseDiff)
-	// ErrSecretStillReferenced 表示凭据仍被资产图 5 处位置或活跃 Pending 租约引用，拒绝删除。
+	// ErrSecretStillReferenced 表示凭据仍被资产图 6 处位置或活跃 Pending 租约引用，拒绝删除。
 	ErrSecretStillReferenced = domi18n.Sentinel(domi18n.KeyUCCredSecretReferenced)
 	// ErrSagaRolledBack 表示 VaultSagaFSM 已安全回滚（未生效配置且已补偿清理新凭据）。
 	ErrSagaRolledBack = domi18n.Sentinel(domi18n.KeyUCCredSagaRolledBack)
@@ -79,7 +79,7 @@ type PendingSecretRefProvider interface {
 	ActivePendingSecretRefs() []inventory.PendingSecretRef
 }
 
-// SecretReferencedError 携带阻止凭据删除或回收的精确 5 位置与 Pending 引用清单（零明文），
+// SecretReferencedError 携带阻止凭据删除或回收的精确 6 位置与 Pending 引用清单（零明文），
 // 实现 Unwrap() -> ErrSecretStillReferenced 与 domi18n.LocalizableNode，支持 errors.Is、errors.AsType 与边界本地化。
 //
 //xops:opaque
@@ -112,7 +112,7 @@ func (e *SecretReferencedError) Ref() secret.Ref {
 	return e.ref
 }
 
-// References 返回仍占用该凭据的全部 5 位置与 Pending 引用副本。
+// References 返回仍占用该凭据的全部 6 位置与 Pending 引用副本。
 func (e *SecretReferencedError) References() []inventory.SecretReference {
 	if !e.IsValid() {
 		return nil

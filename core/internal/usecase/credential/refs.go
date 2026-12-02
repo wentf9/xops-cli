@@ -18,7 +18,7 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// FindReferencesRequest 描述查询单个凭据引用在全图 5 位置与 Pending 租约占用情况的请求。
+// FindReferencesRequest 描述查询单个凭据引用在全图 6 位置与 Pending 租约占用情况的请求。
 type FindReferencesRequest struct {
 	Ref             secret.Ref
 	ExtraPending    []inventory.PendingSecretRef
@@ -27,7 +27,7 @@ type FindReferencesRequest struct {
 	OperationStream *events.OperationStream
 }
 
-// DeleteSecretRequest 描述删除单条 Vault 凭据的授权请求（强制先过 5 位置 + Pending 零引用校验）。
+// DeleteSecretRequest 描述删除单条 Vault 凭据的授权请求（强制先过 6 位置 + Pending 零引用校验）。
 type DeleteSecretRequest struct {
 	Ref             secret.Ref
 	ExtraPending    []inventory.PendingSecretRef
@@ -54,13 +54,13 @@ type GCUnreferencedResult struct {
 	Missing  []secret.Ref
 }
 
-// RetainedSecret 描述因仍存在 5 位置或 Pending 引用而被安全保留的凭据条目。
+// RetainedSecret 描述因仍存在 6 位置或 Pending 引用而被安全保留的凭据条目。
 type RetainedSecret struct {
 	Ref        secret.Ref
 	References []inventory.SecretReference
 }
 
-// FindReferences 经 CapInspect 鉴权扫描全图 5 位置与活跃 Pending 租约，返回占用 req.Ref 的全部引用。
+// FindReferences 经 CapInspect 鉴权扫描全图 6 位置与活跃 Pending 租约，返回占用 req.Ref 的全部引用。
 func (s *Service) FindReferences(ctx context.Context, req FindReferencesRequest) ([]inventory.SecretReference, error) {
 	if req.OperationStream != nil {
 		defer req.OperationStream.Close()
@@ -101,7 +101,7 @@ func (s *Service) FindReferences(ctx context.Context, req FindReferencesRequest)
 }
 
 // DeleteSecret 经 CapMutate 鉴权删除单条 Vault 凭据；
-// 删除前强制重载资产图并执行 5 位置（AuthPassword..NodePrivilege）+ SecretLocPending 零引用核验，
+// 删除前强制重载资产图并执行 6 位置（AuthPassword..ProfilePrivilege）+ SecretLocPending 零引用核验，
 // 任一位置存在引用均严格失败关闭返回 *SecretReferencedError 且绝不调用 Vault.Delete。
 func (s *Service) DeleteSecret(ctx context.Context, req DeleteSecretRequest) error {
 	if req.OperationStream != nil {
@@ -145,7 +145,7 @@ func (s *Service) DeleteSecret(ctx context.Context, req DeleteSecretRequest) err
 	})
 }
 
-// GCUnreferencedSecrets 对去重排序后的候选凭据执行 5 位置 + Pending 零引用核验并安全删除无引用凭据，
+// GCUnreferencedSecrets 对去重排序后的候选凭据执行 6 位置 + Pending 零引用核验并安全删除无引用凭据，
 // 任何仍被占用的凭据均保留在 Retained 列表中而不报错中止；即使 Candidates 为空也必须经 Gate 过闸遵守 Halted 熔断器。
 func (s *Service) GCUnreferencedSecrets(ctx context.Context, req GCUnreferencedRequest) (GCUnreferencedResult, error) {
 	if req.OperationStream != nil {
@@ -199,7 +199,7 @@ func (s *Service) gcCandidatesAuthorized(
 	return res, true, gcErr
 }
 
-// GCUnreferencedOnGraph 基于已加载的资产图 g 与活跃 Pending 集合，对去重排序后的候选凭据执行 5 位置+Pending
+// GCUnreferencedOnGraph 基于已加载的资产图 g 与活跃 Pending 集合，对去重排序后的候选凭据执行 6 位置+Pending
 // 零引用核验并删除无引用条目（供 credential 与 inventory 后置 GC / 暂存清理统一复用）。
 func GCUnreferencedOnGraph(
 	ctx context.Context,
@@ -241,8 +241,8 @@ func reportUnknownAuditOutcome(auth gate.Authorized[security.CapMutate], code, d
 	}
 }
 
-// ReplaceSecretRefInGraph 以纯函数方式将资产图全部 5 位置中等于 oldRef 的凭据引用替换为 newRef，
-// 保留私钥指纹绑定、AuthComposite 嵌套结构与全图不变量，返回新图与替换计数（薄转发至 credutil.ReplaceSecretRefInGraph）。
+// ReplaceSecretRefInGraph 以纯函数方式将资产图全部 6 位置（含 Profile.PrivilegePasswordRef）中等于 oldRef 的凭据引用替换为 newRef，
+// 完整保留私钥指纹绑定、AuthComposite 嵌套结构、Profiles、DefaultIdentity、各实体 SyncSource 与全图不变量，返回新图与替换计数（薄转发至 credutil.ReplaceSecretRefInGraph）。
 func ReplaceSecretRefInGraph(g inventory.Graph, oldRef, newRef secret.Ref) (inventory.Graph, int, error) {
 	return credutil.ReplaceSecretRefInGraph(g, oldRef, newRef, ErrInvalidRequest)
 }

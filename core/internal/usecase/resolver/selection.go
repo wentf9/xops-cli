@@ -12,7 +12,7 @@ import (
 )
 
 // ResolveSelection 执行全仓唯一多目标选择与排除求值代数：
-//   - 合并包含来源（并集语义）：All ∪ Tags（匹配 Node.Tags ∪ Host.Tags）∪ Nodes（全四级解析，不受 All/Tags 阻断）∪ Targets；
+//   - 合并包含来源（并集语义）：All ∪ Tags（匹配 Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags）∪ Nodes（全链路解析，不受 All/Tags 阻断）∪ Targets；
 //   - Playbook 语义：当提供 PlaybookSelector 时，若 CLI 显式指定了任意包含项（All/Nodes/Tags/Targets）则覆写其包含条件，
 //     同时无条件保留并叠加 PlaybookSelector 的 ExcludeNodes / ExcludeTags；
 //   - 规范去重与防碰撞：持久化节点按规范 NodeID 去重，非持久化节点按规范端点/端口与用户防碰撞，同时完整计算 PolicySubjects；
@@ -115,7 +115,7 @@ func collectManagedInventoryCandidates(
 		if exSet.ExcludesManagedNode(g, n) {
 			continue
 		}
-		sum, err := resolveFn(ctx, n.ID().String(), req.CLIOptions, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+		sum, err := resolveFn(ctx, n.ID().String(), req.CLIOptions, req.AllowDNSResolve, req.AllowAdHocRules)
 		if err != nil {
 			return nil, err
 		}
@@ -140,7 +140,7 @@ func appendExplicitExprCandidates(
 		if spec == "" {
 			continue
 		}
-		sum, err := resolveFn(ctx, spec, req.CLIOptions, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+		sum, err := resolveFn(ctx, spec, req.CLIOptions, req.AllowDNSResolve, req.AllowAdHocRules)
 		if err != nil {
 			return nil, err
 		}
@@ -279,8 +279,8 @@ func lastHopUsername(s ResolvedTargetSummary) string {
 }
 
 // buildPolicySubjects 计算送入 Gate OperationBinding.NodeIDs 的策略求值主体列表：
-//   - 持久化节点（OriginManaged / OriginOpenSSHDerived）恒返回 [CanonicalNodeID]；
-//   - 非持久化节点聚合 SlotNodeID、小写/原始 NodeLabel、末跳 OriginalHost 与规范 EndpointHost（及冻结 ResolvedEndpointHost），
+//   - 持久化节点（OriginManaged）恒返回 [CanonicalNodeID]；
+//   - 非持久化节点聚合 SlotNodeID、小写/原始 NodeLabel、末跳 OriginalHost 与规范 EndpointHost（及可选冻结 ResolvedEndpointHost），
 //     全部经 security.IsValidNodeID 过滤并确定性去重，防止多用户合成 ID、非 22 端口或大写域名绕过 guardrail.node_overrides。
 func buildPolicySubjects(nid inventory.NodeID, s ResolvedTargetSummary) []string {
 	if s.OriginKind.IsPersistedInventory() {
@@ -311,5 +311,5 @@ func buildPolicySubjects(nid inventory.NodeID, s ResolvedTargetSummary) []string
 	return out
 }
 
-// CompilePlaybookSelectorForCheck 保留给需要显式校验 playbook.TargetSelector 有效性的调用点。
+// IsValidPlaybookSelector 保留给需要显式校验 playbook.TargetSelector 有效性的调用点。
 func IsValidPlaybookSelector(sel playbook.TargetSelector) bool { return sel.IsValid() }

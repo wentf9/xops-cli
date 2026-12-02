@@ -76,21 +76,21 @@ func mustBuildExecAlignFixture(t *testing.T) execAlignFixture {
 
 	nidAuto, _ := inventory.ParseNodeID("fish-auto")
 	nAuto, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidAuto, HostRef: hid, IdentityRef: iid, Execution: algebraic.Some(nodeFish),
+		ID: nidAuto, HostRef: hid, IdentityRef: algebraic.Some(iid), Execution: algebraic.Some(nodeFish),
 		Privilege: algebraic.Some(autoPol), PrivilegePasswordRef: algebraic.Some(nodeRef), Origin: inventory.NewOriginManaged(),
 	})
 	nidSu, _ := inventory.ParseNodeID("fish-su-pat")
 	nSu, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidSu, HostRef: hid, IdentityRef: iid, Execution: algebraic.Some(nodeFish),
+		ID: nidSu, HostRef: hid, IdentityRef: algebraic.Some(iid), Execution: algebraic.Some(nodeFish),
 		Privilege: algebraic.Some(suPatPol), PrivilegePasswordRef: algebraic.Some(nodeRef), Origin: inventory.NewOriginManaged(),
 	})
 	nidNone, _ := inventory.ParseNodeID("priv-none")
 	nNone, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidNone, HostRef: hid, IdentityRef: iid, Privilege: algebraic.Some(nonePol), Origin: inventory.NewOriginManaged(),
+		ID: nidNone, HostRef: hid, IdentityRef: algebraic.Some(iid), Privilege: algebraic.Some(nonePol), Origin: inventory.NewOriginManaged(),
 	})
 	nidPlain, _ := inventory.ParseNodeID("plain-node")
 	nPlain, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidPlain, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged(),
+		ID: nidPlain, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: inventory.NewOriginManaged(),
 	})
 
 	graph, err := inventory.NewGraph(inventory.GraphSpec{

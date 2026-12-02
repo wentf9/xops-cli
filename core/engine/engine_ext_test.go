@@ -13,6 +13,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -27,17 +28,16 @@ import (
 
 // 编译期契约断言：确保 Engine 公开不透明枚举与测试桩均满足对应标准库及端口接口。
 var (
-	_ encoding.TextAppender     = engine.PolicyProfileInvalid
-	_ encoding.TextMarshaler    = engine.PolicyProfileInvalid
-	_ encoding.TextUnmarshaler  = (*engine.PolicyProfile)(nil)
-	_ encoding.TextAppender     = engine.NoElicitFallbackDeny
-	_ encoding.TextMarshaler    = engine.NoElicitFallbackDeny
-	_ encoding.TextUnmarshaler  = (*engine.NoElicitFallback)(nil)
-	_ encoding.TextAppender     = engine.RequestTTYUnset
-	_ encoding.TextMarshaler    = engine.RequestTTYUnset
-	_ encoding.TextUnmarshaler  = (*engine.RequestTTYMode)(nil)
-	_ ports.OpenSSHConfigSource = (*mapOpenSSHSource)(nil)
-	_ ports.AuditSink           = (*faultInjectAuditSink)(nil)
+	_ encoding.TextAppender    = engine.PolicyProfileInvalid
+	_ encoding.TextMarshaler   = engine.PolicyProfileInvalid
+	_ encoding.TextUnmarshaler = (*engine.PolicyProfile)(nil)
+	_ encoding.TextAppender    = engine.NoElicitFallbackDeny
+	_ encoding.TextMarshaler   = engine.NoElicitFallbackDeny
+	_ encoding.TextUnmarshaler = (*engine.NoElicitFallback)(nil)
+	_ encoding.TextAppender    = engine.RequestTTYUnset
+	_ encoding.TextMarshaler   = engine.RequestTTYUnset
+	_ encoding.TextUnmarshaler = (*engine.RequestTTYMode)(nil)
+	_ ports.AuditSink          = (*faultInjectAuditSink)(nil)
 )
 
 type loopbackEngineRig struct {
@@ -117,7 +117,7 @@ func TestEngine_LoopbackExecSendEnvAuditAndOperationStream(t *testing.T) {
 	rig := newLoopbackRigBase(t, false)
 	clientPub, keyPath := writeTestKeyInRoot(t, rig.rootFS, rig.sshDir, "id_ed25519")
 	srv := newLoopbackSSHServer(t, clientPub)
-	eng := mustNewDirectLoopbackEngine(t, rig, srv, nil)
+	eng := mustNewDirectLoopbackEngine(t, rig, srv)
 	defer closeEngineChecked(t, eng)
 
 	assertLoopbackFirstExecWithSendEnv(t, eng, srv, keyPath)
@@ -125,7 +125,7 @@ func TestEngine_LoopbackExecSendEnvAuditAndOperationStream(t *testing.T) {
 	assertFourEntryAuditSequence(t, rig.cluster.Entries())
 }
 
-func mustNewDirectLoopbackEngine(t *testing.T, rig *loopbackEngineRig, srv *loopbackSSHServer, openSSH ports.OpenSSHConfigSource) *engine.Engine {
+func mustNewDirectLoopbackEngine(t *testing.T, rig *loopbackEngineRig, srv *loopbackSSHServer) *engine.Engine {
 	t.Helper()
 	eng, err := engine.New(engine.Config{
 		Profile:        engine.PolicyProfileDirectOperator,
@@ -138,7 +138,6 @@ func mustNewDirectLoopbackEngine(t *testing.T, rig *loopbackEngineRig, srv *loop
 		OperatorReadFS: rig.readFS,
 		Env:            rig.env,
 		Terminal:       rig.term,
-		OpenSSH:        openSSH,
 		DialContext:    srv.dialFunc(),
 	})
 	if err != nil {
@@ -328,7 +327,7 @@ func TestEngine_LoopbackProxyJumpTwoHop(t *testing.T) {
 	bastionSrv := newLoopbackSSHServer(t, bastionPub)
 	bastionSrv.forwardTargets["10.99.0.20:2222"] = targetSrv
 
-	openSSH := buildTwoHopOpenSSHSource(t, bastionKey, targetKey)
+	invStore := buildTwoHopManagedStore(t, bastionKey, targetKey)
 	eng, err := engine.New(engine.Config{
 		Profile:        engine.PolicyProfileDirectOperator,
 		Guardrail:      engine.DefaultGuardrailConfig(),
@@ -338,7 +337,7 @@ func TestEngine_LoopbackProxyJumpTwoHop(t *testing.T) {
 		ScopedFS:       rig.rootFS,
 		OperatorReadFS: rig.readFS,
 		Env:            rig.env,
-		OpenSSH:        openSSH,
+		InventoryStore: invStore,
 		DialContext:    bastionSrv.dialFunc(),
 	})
 	if err != nil {
@@ -356,7 +355,7 @@ func TestEngine_LoopbackProxyJumpTwoHop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTarget(app-prod): %v", err)
 	}
-	if !resolved.IsValid() || resolved.OriginKind() != option.OriginOpenSSHVirtual || resolved.Plan().Len() != 2 {
+	if !resolved.IsValid() || resolved.OriginKind() != option.OriginManaged || resolved.Plan().Len() != 2 {
 		t.Fatalf("两跳连接计划解析失配: valid=%v origin=%s hops=%d", resolved.IsValid(), resolved.OriginKind(), resolved.Plan().Len())
 	}
 
@@ -382,69 +381,76 @@ func TestEngine_LoopbackProxyJumpTwoHop(t *testing.T) {
 	}
 }
 
-func buildTwoHopOpenSSHSource(t *testing.T, bastionKey, targetKey string) *mapOpenSSHSource {
+func buildTwoHopManagedStore(t *testing.T, bastionKey, targetKey string) *sim.SimInventoryStore {
 	t.Helper()
-	bastionHN, err := option.ParseHostNameSpec("198.51.100.10")
-	if err != nil {
-		t.Fatalf("ParseHostNameSpec(bastion): %v", err)
-	}
-	targetHN, err := option.ParseHostNameSpec("10.99.0.20")
-	if err != nil {
-		t.Fatalf("ParseHostNameSpec(target): %v", err)
-	}
-	bastionCH, _ := netaddr.ParseCanonicalHost("198.51.100.10")
-	targetCH, _ := netaddr.ParseCanonicalHost("10.99.0.20")
-	bastionEP, _ := netaddr.NewEndpoint(bastionCH, 2200)
-	targetEP, _ := netaddr.NewEndpoint(targetCH, 2222)
+	bastionEP, _ := netaddr.ParseEndpoint("198.51.100.10:2200")
+	targetEP, _ := netaddr.ParseEndpoint("10.99.0.20:2222")
 	bastionUser, _ := option.ParseUsername("jumpop")
 	targetUser, _ := option.ParseUsername("appop")
+	bKeySpec, _ := inventory.ParseKeyPathSpec(bastionKey)
+	tKeySpec, _ := inventory.ParseKeyPathSpec(targetKey)
+	bAuth, err := inventory.NewAuthPrivateKey(algebraic.NewNonEmpty(bKeySpec), algebraic.None[inventory.KeyPassphraseBinding](), nil)
+	if err != nil {
+		t.Fatalf("NewAuthPrivateKey(bastion): %v", err)
+	}
+	tAuth, err := inventory.NewAuthPrivateKey(algebraic.NewNonEmpty(tKeySpec), algebraic.None[inventory.KeyPassphraseBinding](), nil)
+	if err != nil {
+		t.Fatalf("NewAuthPrivateKey(target): %v", err)
+	}
 	jumpRoute, err := option.ParseProxyJump("bastion")
 	if err != nil {
 		t.Fatalf("ParseProxyJump(bastion): %v", err)
 	}
-	bastionLayer := option.UnsetOptionLayer().
-		WithHostName(bastionHN).
-		WithPort(2200).
-		WithUser(bastionUser).
-		WithIdentityFiles(mustIdentityPathList(t, bastionKey)).
-		WithIdentitiesOnly(true).
-		WithStrictHostKeyChecking(option.StrictHostKeyCheckingAcceptNew)
-	appLayer := option.UnsetOptionLayer().
-		WithHostName(targetHN).
-		WithPort(2222).
-		WithUser(targetUser).
-		WithProxyRoute(jumpRoute).
-		WithIdentityFiles(mustIdentityPathList(t, targetKey)).
-		WithIdentitiesOnly(true).
-		WithStrictHostKeyChecking(option.StrictHostKeyCheckingAcceptNew)
-	vhBastion, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias:      "bastion",
-		SourceFile: "~/.ssh/config",
-		Endpoint:   algebraic.Some(bastionEP),
-		User:       algebraic.Some(bastionUser),
-		Layer:      bastionLayer,
+	hBastionID, _ := inventory.ParseHostID("h-bastion")
+	hAppID, _ := inventory.ParseHostID("h-app-prod")
+	idBastionID, _ := inventory.ParseIdentityID("id-bastion")
+	idAppID, _ := inventory.ParseIdentityID("id-app-prod")
+	profJumpID, _ := inventory.ParseProfileID("prof-prod-jump")
+	nBastionID, _ := inventory.ParseNodeID("bastion")
+	nAppID, _ := inventory.ParseNodeID("app-prod")
+
+	hBastion, _ := inventory.NewHost(inventory.HostSpec{ID: hBastionID, Endpoint: bastionEP})
+	hApp, _ := inventory.NewHost(inventory.HostSpec{ID: hAppID, Endpoint: targetEP})
+	idBastion, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idBastionID, User: bastionUser, Auth: bAuth})
+	idApp, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idAppID, User: targetUser, Auth: tAuth})
+	acceptOpts := option.UnsetOptionLayer().WithIdentitiesOnly(true).WithStrictHostKeyChecking(option.StrictHostKeyCheckingAcceptNew)
+	profJump, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID:          profJumpID,
+		IdentityRef: algebraic.Some(idAppID),
+		Proxy:       jumpRoute,
+		Options:     acceptOpts,
 	})
 	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost(bastion): %v", err)
+		t.Fatalf("NewProfile: %v", err)
 	}
-	vhApp, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias:      "app-prod",
-		SourceFile: "~/.ssh/config",
-		Endpoint:   algebraic.Some(targetEP),
-		User:       algebraic.Some(targetUser),
-		Proxy:      jumpRoute,
-		Layer:      appLayer,
+	nBastion, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nBastionID, HostRef: hBastionID, IdentityRef: algebraic.Some(idBastionID),
+		Options: acceptOpts, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost(app-prod): %v", err)
+		t.Fatalf("NewNode(bastion): %v", err)
 	}
-	return &mapOpenSSHSource{
-		hosts: []ports.OpenSSHVirtualHost{vhBastion, vhApp},
-		tiers: map[string]option.OptionLayer{
-			"bastion":  bastionLayer,
-			"app-prod": appLayer,
-		},
+	nApp, err := inventory.NewNode(inventory.NodeSpec{
+		ID: nAppID, HostRef: hAppID, Profiles: []inventory.ProfileID{profJumpID},
+		Origin: inventory.NewOriginManaged(),
+	})
+	if err != nil {
+		t.Fatalf("NewNode(app-prod): %v", err)
 	}
+	g, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts:      []inventory.Host{hBastion, hApp},
+		Identities: []inventory.Identity{idBastion, idApp},
+		Profiles:   []inventory.Profile{profJump},
+		Nodes:      []inventory.Node{nBastion, nApp},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph: %v", err)
+	}
+	store, err := sim.NewSimInventoryStore(g)
+	if err != nil {
+		t.Fatalf("NewSimInventoryStore: %v", err)
+	}
+	return store
 }
 
 func TestEngine_ReconcileCrashedAuditsAndStrictAgentGateHalted(t *testing.T) {

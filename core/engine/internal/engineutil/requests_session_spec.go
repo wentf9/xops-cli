@@ -27,11 +27,11 @@ type (
 	}
 	// TargetInput 描述远端目标（预解析 Target 与 TargetSpec 须二选一）及目标解析选项。
 	TargetInput struct {
-		Target              ucinv.ResolvedTarget
-		TargetSpec          string
-		CLIOptions          option.OptionLayer
-		AllowDNSResolve     bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4 bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
+		Target          ucinv.ResolvedTarget
+		TargetSpec      string
+		CLIOptions      option.OptionLayer
+		AllowDNSResolve bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 	}
 	// CallOptions 描述风险声明、审批提交与单次操作事件流等通用调用选项。
 	CallOptions struct {
@@ -47,11 +47,16 @@ type (
 		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
 		ExtraPending                                    []inventory.PendingSecretRef
 	}
-	// ImportRequest 描述外部格式资产导入请求（Reader 与预解析 Bundle 二选一）。
+	// ImportRequest 描述外部格式资产离线导入与声明式幂等同步请求（Reader / FilePath / Bundle 三选一，ADR-021）。
 	ImportRequest struct {
 		CallOptions
 		Format, SourceName, ScopeSummary string
 		Reader                           io.Reader
+		FilePath                         algebraic.Option[pathalg.LocalSourcePath]
+		FollowIncludes                   bool
+		SyncMode                         inventory.ImportSyncMode
+		SyncScope                        algebraic.Option[inventory.SyncScope]
+		MergePolicy                      algebraic.Option[inventory.ImportMergePolicy]
 		Bundle                           algebraic.Option[inventory.ImportBundle]
 		ExpectedRevision                 algebraic.Option[ports.Revision]
 		DryRun                           bool
@@ -164,8 +169,8 @@ type (
 		Target                    ucinv.ResolvedTarget
 		TargetSpec, Command, Term string
 		CLIOptions                option.OptionLayer
-		AllowDNSResolve           bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4       bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
+		AllowDNSResolve           bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules           bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 		ExplicitOrigin            algebraic.Option[option.OriginKind]
 		ExplicitAuth              inventory.AuthMethod
 		CommandPlan               algebraic.Option[execution.CommandPlan]
@@ -188,8 +193,8 @@ type (
 		Target               ucinv.ResolvedTarget
 		TargetSpec, Term     string
 		CLIOptions           option.OptionLayer
-		AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4  bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
+		AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules      bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 		ExplicitOrigin       algebraic.Option[option.OriginKind]
 		ExplicitAuth         inventory.AuthMethod
 		Stdin                io.Reader
@@ -217,8 +222,8 @@ type (
 		TargetSpec, Command, Term   string
 		Subsystem                   string
 		CLIOptions                  option.OptionLayer
-		AllowDNSResolve             bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
-		AllowFullAdHocTier4         bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
+		AllowDNSResolve             bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules             bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 		ExplicitOrigin              algebraic.Option[option.OriginKind]
 		ExplicitAuth                inventory.AuthMethod
 		Policy                      algebraic.Option[option.EffectivePolicy]

@@ -22,11 +22,9 @@ type ManagedTargetQuery struct {
 	ExplicitOrigin algebraic.Option[option.OriginKind]
 }
 
-// ManagedTargetMatch 封装在托管资产图中唯一命中的 Node、Host、Identity 实体三元组及精确命中类别。
+// ManagedTargetMatch 封装在托管资产图中唯一命中的已水化节点三元组、有效模板属性及精确命中类别。
 type ManagedTargetMatch struct {
-	Node      inventory.Node
-	Host      inventory.Host
-	Identity  inventory.Identity
+	Hydrated  HydratedManagedNode
 	MatchKind domdns.MatchKind
 }
 
@@ -65,50 +63,48 @@ func (idx *ManagedGraphIndex) tryLookupByNodeName(
 	reqPort uint16,
 	hasReqPort bool,
 ) (ManagedTargetMatch, bool, error) {
-	node, host, ident, found, err := idx.Lookup(rawHost)
+	hy, found, err := idx.Lookup(rawHost)
 	if err != nil || !found {
 		return ManagedTargetMatch{}, false, err
 	}
-	userConflict := hasReqUser && !ident.User().Equal(reqUser)
-	portConflict := hasReqPort && host.Endpoint().Port() != reqPort
+	userConflict := hasReqUser && !hy.Identity.User().Equal(reqUser)
+	portConflict := hasReqPort && hy.Host.Endpoint().Port() != reqPort
 	if (userConflict || portConflict) && !q.CLIOptions.HostName().IsSome() {
-		if sibling, handled, sErr := idx.tryDeferToExactSibling(q, rawHost, label, node, host, ident, reqUser, hasReqUser, reqPort, hasReqPort); handled || sErr != nil {
+		if sibling, handled, sErr := idx.tryDeferToExactSibling(q, rawHost, label, hy, reqUser, hasReqUser, reqPort, hasReqPort); handled || sErr != nil {
 			return sibling, handled && sErr == nil, sErr
 		}
-		if origMatchesHostEndpointAddr(q.Parsed.OrigHost, host) {
+		if origMatchesHostEndpointAddr(q.Parsed.OrigHost, hy.Host) {
 			return ManagedTargetMatch{}, false, nil
 		}
 	}
-	if exp, hasExp := q.ExplicitOrigin.Get(); hasExp && node.Origin().Kind() != exp {
-		return ManagedTargetMatch{}, true, nodeOriginMismatchErr(node, exp)
+	if exp, hasExp := q.ExplicitOrigin.Get(); hasExp && hy.Node.Origin().Kind() != exp {
+		return ManagedTargetMatch{}, true, nodeOriginMismatchErr(hy.Node, exp)
 	}
-	return ManagedTargetMatch{Node: node, Host: host, Identity: ident, MatchKind: PickIf(node.ID().String() == rawHost, domdns.MatchNodeID, domdns.MatchNodeAlias)}, true, nil
+	return ManagedTargetMatch{Hydrated: hy, MatchKind: PickIf(hy.Node.ID().String() == rawHost, domdns.MatchNodeID, domdns.MatchNodeAlias)}, true, nil
 }
 
 // tryDeferToExactSibling 在命中节点发生显式 user/port 冲突时，严格遵守「宿主锚定 + 用户单调」不变量检索精确兄弟节点：
-//   - 有效用户恒为显式 reqUser（或沿用原节点 ident.User()，严禁仅改 -p 时静默切换到其他用户的凭据）；
-//   - 优先锚定在 matchedNode 所在主机（matchedHost.Endpoint().Host()），严禁因无关 Host 声明同名别名而跨主机串台；
+//   - 有效用户恒为显式 reqUser（或沿用原节点有效身份用户，严禁仅改 -p 时静默切换到其他用户的凭据）；
+//   - 优先锚定在 matched.Node 所在主机（matched.Host.Endpoint().Host()），严禁因无关 Host 声明同名别名而跨主机串台；
 //   - 仅当输入本身即为该主机端点 FQDN 且未命中同宿主兄弟时，才按端点索引补充检索。
 func (idx *ManagedGraphIndex) tryDeferToExactSibling(
 	q ManagedTargetQuery,
 	rawHost, label string,
-	matchedNode inventory.Node,
-	matchedHost inventory.Host,
-	matchedIdent inventory.Identity,
+	matched HydratedManagedNode,
 	reqUser option.Username,
 	hasReqUser bool,
 	reqPort uint16,
 	hasReqPort bool,
 ) (ManagedTargetMatch, bool, error) {
-	effUser := matchedIdent.User()
+	effUser := matched.Identity.User()
 	if hasReqUser {
 		effUser = reqUser
 	}
-	matches, err := idx.collectMatchedNodeHostSiblings(matchedNode, matchedHost, effUser, reqPort, hasReqPort)
+	matches, err := idx.collectMatchedNodeHostSiblings(matched.Node, matched.Host, effUser, reqPort, hasReqPort)
 	if err != nil {
 		return ManagedTargetMatch{}, false, err
 	}
-	if len(matches) == 0 && origMatchesHostEndpointAddr(q.Parsed.OrigHost, matchedHost) {
+	if len(matches) == 0 && origMatchesHostEndpointAddr(q.Parsed.OrigHost, matched.Host) {
 		matches, err = idx.collectIndexedEndpointMatches(q.Parsed.OrigHost, rawHost, effUser, true, reqPort, hasReqPort)
 		if err != nil {
 			return ManagedTargetMatch{}, false, err
@@ -145,14 +141,14 @@ func (idx *ManagedGraphIndex) collectMatchedNodeHostSiblings(
 		if n.ID().Equal(matchedNode.ID()) {
 			continue
 		}
-		_, h, id, _, hErr := idx.hydrateNode(n)
+		hy, hErr := idx.hydrateNode(n)
 		if hErr != nil {
 			return nil, hErr
 		}
-		if !id.User().Equal(effUser) {
+		if !hy.Identity.User().Equal(effUser) {
 			continue
 		}
-		matches = append(matches, ManagedTargetMatch{Node: n, Host: h, Identity: id, MatchKind: domdns.MatchEndpoint})
+		matches = append(matches, ManagedTargetMatch{Hydrated: hy, MatchKind: domdns.MatchEndpoint})
 	}
 	return matches, nil
 }
@@ -170,18 +166,18 @@ func (idx *ManagedGraphIndex) lookupByHostKeyOnly(
 	cands := idx.nodesByHost[hid]
 	var matches []ManagedTargetMatch
 	for _, n := range cands {
-		_, h, id, _, hErr := idx.hydrateNode(n)
+		hy, hErr := idx.hydrateNode(n)
 		if hErr != nil {
 			return ManagedTargetMatch{}, false, hErr
 		}
-		if hasReqUser && !id.User().Equal(reqUser) {
+		if hasReqUser && !hy.Identity.User().Equal(reqUser) {
 			continue
 		}
 		mk := domdns.MatchHostAlias
-		if h.ID().String() == rawHost {
+		if hy.Host.ID().String() == rawHost {
 			mk = domdns.MatchHostID
 		}
-		matches = append(matches, ManagedTargetMatch{Node: n, Host: h, Identity: id, MatchKind: mk})
+		matches = append(matches, ManagedTargetMatch{Hydrated: hy, MatchKind: mk})
 	}
 	return selectUniqueManagedMatch(matches, q.ExplicitOrigin, label)
 }
@@ -234,21 +230,21 @@ func (idx *ManagedGraphIndex) collectIndexedEndpointMatches(
 	}
 	var matches []ManagedTargetMatch
 	for _, node := range candidates {
-		_, host, ident, _, hErr := idx.hydrateNode(node)
+		hy, hErr := idx.hydrateNode(node)
 		if hErr != nil {
 			return nil, hErr
 		}
-		if hasReqUser && !ident.User().Equal(reqUser) {
+		if hasReqUser && !hy.Identity.User().Equal(reqUser) {
 			continue
 		}
 		mk := domdns.MatchEndpoint
-		if hid, okH := idx.hostByKey[rawHost]; okH && host.ID().Equal(hid) {
+		if hid, okH := idx.hostByKey[rawHost]; okH && hy.Host.ID().Equal(hid) {
 			mk = domdns.MatchHostAlias
-			if host.ID().String() == rawHost {
+			if hy.Host.ID().String() == rawHost {
 				mk = domdns.MatchHostID
 			}
 		}
-		matches = append(matches, ManagedTargetMatch{Node: node, Host: host, Identity: ident, MatchKind: mk})
+		matches = append(matches, ManagedTargetMatch{Hydrated: hy, MatchKind: mk})
 	}
 	return matches, nil
 }
@@ -307,7 +303,7 @@ func selectManagedMatchWithExplicitOrigin(
 ) (ManagedTargetMatch, bool, error) {
 	filtered := make([]ManagedTargetMatch, 0, len(matches))
 	for _, m := range matches {
-		if m.Node.Origin().Kind() == exp {
+		if m.Hydrated.Node.Origin().Kind() == exp {
 			filtered = append(filtered, m)
 		}
 	}
@@ -316,7 +312,7 @@ func selectManagedMatchWithExplicitOrigin(
 		return filtered[0], true, nil
 	case 0:
 		if len(matches) == 1 {
-			return ManagedTargetMatch{}, false, nodeOriginMismatchErr(matches[0].Node, exp)
+			return ManagedTargetMatch{}, false, nodeOriginMismatchErr(matches[0].Hydrated.Node, exp)
 		}
 		return ManagedTargetMatch{}, false, domi18n.EF(ErrAssetNotFound, domi18n.KeyUCInvNodeNotFound, domi18n.BoundStr("node", label))
 	default:
@@ -369,7 +365,7 @@ func nodeOriginMismatchErr(node inventory.Node, exp option.OriginKind) error {
 func ambiguousTargetErr(label string, matches []ManagedTargetMatch) error {
 	ids := make([]string, len(matches))
 	for i, m := range matches {
-		ids[i] = m.Node.ID().String()
+		ids[i] = m.Hydrated.Node.ID().String()
 	}
 	return NewAmbiguousTargetError(label, ids)
 }

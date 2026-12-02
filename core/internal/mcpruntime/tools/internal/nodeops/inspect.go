@@ -9,20 +9,23 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
-	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 )
 
-// Inspect 执行 MCP nodes 工具的只读诊断与拓扑校验动作（resolve、validate_dag、doctor）。
+// Inspect 执行 MCP nodes 工具的只读诊断与拓扑校验动作（resolve、validate_dag、doctor），
+// 采用显式动作枚举与 fail-closed default 拒载，并对 inv/g 执行对称非空守卫。
 func Inspect(
 	ctx context.Context,
 	inv *ucinv.Service,
 	g gate.Authorizer,
 	resolveFn ResolveTargetFunc,
-	args toolutil.NodesArgs,
+	args Args,
 	qReq ucinv.QueryRequest,
 ) (protocol.CallToolResult, error) {
+	if err := requireInvGate(inv, g); err != nil {
+		return protocol.CallToolResult{}, err
+	}
 	switch args.Action {
 	case "resolve":
 		return resolveAuthorized(ctx, inv, g, resolveFn, args.Target, qReq)
@@ -32,7 +35,7 @@ func Inspect(
 			return protocol.CallToolResult{}, err
 		}
 		return protocol.NewToolSuccessResult(rep)
-	default: // doctor
+	case "doctor":
 		rep, err := inv.Doctor(ctx, ucinv.DoctorRequest{
 			CheckVaultSecrets: args.CheckVaultSecrets,
 			CheckPrivateKeys:  args.CheckPrivateKeys,
@@ -43,6 +46,8 @@ func Inspect(
 			return protocol.CallToolResult{}, err
 		}
 		return protocol.NewToolSuccessResult(rep)
+	default:
+		return unknownNodesAction(args.Action)
 	}
 }
 
@@ -72,7 +77,7 @@ func resolveAuthorized(
 	}
 	preResolved, preErr := resolveFn(ctx, trimmed, option.UnsetOptionLayer())
 	authNodeID, authNodeIDs := resolveAuthBinding(ctx, inv, trimmed, preResolved, preErr)
-	gReq, err := toolutil.BuildNodesResolveGateRequest(trimmed, authNodeID, authNodeIDs, qReq)
+	gReq, err := BuildNodesResolveGateRequest(trimmed, authNodeID, authNodeIDs, qReq)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -81,7 +86,7 @@ func resolveAuthorized(
 	}); err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	return toolutil.EncodeResolvedTarget(preResolved)
+	return EncodeResolvedTarget(preResolved)
 }
 
 func resolveAuthBinding(
@@ -100,7 +105,7 @@ func resolveAuthBinding(
 	if canon, ok, err := inv.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, trimmed); err == nil && ok {
 		return canon, nil
 	}
-	if alt := toolutil.ExtractTargetAliasCandidate(trimmed); alt != "" && alt != trimmed {
+	if alt := ExtractTargetAliasCandidate(trimmed); alt != "" && alt != trimmed {
 		if canon, ok, err := inv.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, alt); err == nil && ok {
 			return canon, nil
 		}

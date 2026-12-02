@@ -9,7 +9,6 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
 func callInv[A, R any](e *Engine, ctx context.Context, stream *events.OperationStream, fn func(*ucinv.Service, context.Context, A) (R, error), arg A) (R, error) {
@@ -59,7 +58,7 @@ func runCredOpErr(e *Engine, ctx context.Context, stream *events.OperationStream
 	return err
 }
 
-// GetInventorySnapshot / GetHost / LookupHost / GetIdentity / GetNode / ListHosts / ListIdentities / ListNodes 暴露资产只读快照、单项与列表查询。
+// GetInventorySnapshot / GetHost / LookupHost / GetIdentity / GetProfile / GetNode / ListHosts / ListIdentities / ListProfiles / ListNodes 暴露资产只读快照、单项与列表查询。
 func (e *Engine) GetInventorySnapshot(ctx context.Context, req InventoryQueryRequest) (InventorySnapshot, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).GetSnapshot, req)
 }
@@ -74,6 +73,9 @@ func (e *Engine) LookupHost(ctx context.Context, idOrAlias string, req Inventory
 func (e *Engine) GetIdentity(ctx context.Context, id inventory.IdentityID, req InventoryQueryRequest) (inventory.Identity, Revision, error) {
 	return callInvByID(e, ctx, (*ucinv.Service).GetIdentity, id, req)
 }
+func (e *Engine) GetProfile(ctx context.Context, id inventory.ProfileID, req InventoryQueryRequest) (inventory.Profile, Revision, error) {
+	return callInvByID(e, ctx, (*ucinv.Service).GetProfile, id, req)
+}
 func (e *Engine) GetNode(ctx context.Context, id inventory.NodeID, req InventoryQueryRequest) (inventory.Node, Revision, error) {
 	return callInvByID(e, ctx, (*ucinv.Service).GetNode, id, req)
 }
@@ -83,40 +85,32 @@ func (e *Engine) LookupNode(ctx context.Context, idOrAlias string, req Inventory
 	return callInvByID(e, ctx, (*ucinv.Service).LookupNode, idOrAlias, req)
 }
 
-// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node/Host/Identity）内将 ID 或别名归约为规范实体。
+// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node/Host/Identity/Profile）内将 ID 或别名归约为规范实体。
 func (e *Engine) ResolveAssetRef(ctx context.Context, kind AssetKind, idOrAlias string, req InventoryQueryRequest) (ResolvedAsset, Revision, error) {
 	return callInvItemRev(e, ctx, req.OperationStream, func(s *ucinv.Service, c context.Context, q InventoryQueryRequest) (ResolvedAsset, Revision, error) {
 		return s.ResolveAssetRef(c, kind, idOrAlias, q)
 	}, req)
 }
 
-// ResolveSelection 执行全仓唯一多目标选择、并集归约、标签聚合（Node.Tags ∪ Host.Tags）与零 DNS 集合排除。
+// ResolveSelection 执行全仓唯一多目标选择、并集归约、标签聚合（Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags）与零 DNS 集合排除。
 func (e *Engine) ResolveSelection(ctx context.Context, req SelectionRequest) (SelectionResult, error) {
 	return callInv(e, ctx, nil, (*ucinv.Service).ResolveSelection, req)
 }
 
-// NewOpenSSHVirtualHost 校验并构造不可变只读 OpenSSH 虚拟主机视图（供入口层投影与单测复用，避免越层导入 core/ports）。
-func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
-	return ports.NewOpenSSHVirtualHost(spec)
-}
-
-// ListOpenSSHVirtualHosts 只读列举已配置 OpenSSH 源中的具体虚拟主机列表（未配置时返回 nil, nil）。
-func (e *Engine) ListOpenSSHVirtualHosts(ctx context.Context) ([]OpenSSHVirtualHost, error) {
-	return runOp(e, ctx, func(c context.Context) ([]OpenSSHVirtualHost, error) {
-		return e.inventory.ListOpenSSHVirtualHosts(c)
-	})
-}
 func (e *Engine) ListHosts(ctx context.Context, req InventoryQueryRequest) ([]inventory.Host, Revision, error) {
 	return callInvItemRev(e, ctx, req.OperationStream, (*ucinv.Service).ListHosts, req)
 }
 func (e *Engine) ListIdentities(ctx context.Context, req InventoryQueryRequest) ([]inventory.Identity, Revision, error) {
 	return callInvItemRev(e, ctx, req.OperationStream, (*ucinv.Service).ListIdentities, req)
 }
+func (e *Engine) ListProfiles(ctx context.Context, req InventoryQueryRequest) ([]inventory.Profile, Revision, error) {
+	return callInvItemRev(e, ctx, req.OperationStream, (*ucinv.Service).ListProfiles, req)
+}
 func (e *Engine) ListNodes(ctx context.Context, req InventoryQueryRequest) ([]inventory.Node, Revision, error) {
 	return callInvItemRev(e, ctx, req.OperationStream, (*ucinv.Service).ListNodes, req)
 }
 
-// CreateHost / UpdateHost / DeleteHost / CreateIdentity / UpdateIdentity / DeleteIdentity / CreateNode / UpdateNode / DeleteNode 执行乐观并发 CAS 资产变更。
+// CreateHost / UpdateHost / DeleteHost / CreateIdentity / UpdateIdentity / DeleteIdentity / CreateProfile / UpdateProfile / UpsertProfile / DeleteProfile / SetDefaultIdentity / CreateNode / UpdateNode / DeleteNode 执行乐观并发 CAS 资产变更。
 func (e *Engine) CreateHost(ctx context.Context, req HostMutationRequest) (MutationResult, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).CreateHost, req)
 }
@@ -138,6 +132,25 @@ func (e *Engine) DeleteIdentity(ctx context.Context, req DeleteAssetRequest) (Mu
 	return runDeleteAsset(e, ctx, req, inventory.ParseIdentityID, func(c context.Context, id inventory.IdentityID) (MutationResult, error) {
 		return e.inventory.DeleteIdentity(c, ucinv.DeleteIdentityRequest{ID: id, ExpectedRevision: req.ExpectedRevision, DeleteUnusedSecrets: req.DeleteUnusedSecrets, RequireSecretsUnreferenced: req.RequireSecretsUnreferenced, ExtraPending: req.ExtraPending, ScopeSummary: req.ScopeSummary, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
 	})
+}
+func (e *Engine) CreateProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).CreateProfile, req)
+}
+func (e *Engine) UpdateProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).UpdateProfile, req)
+}
+func (e *Engine) UpsertProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).UpsertProfile, req)
+}
+func (e *Engine) DeleteProfile(ctx context.Context, req DeleteAssetRequest) (MutationResult, error) {
+	return runDeleteAsset(e, ctx, req, inventory.ParseProfileID, func(c context.Context, id inventory.ProfileID) (MutationResult, error) {
+		return e.inventory.DeleteProfile(c, ucinv.DeleteProfileRequest{ID: id, ExpectedRevision: req.ExpectedRevision, DeleteUnusedSecrets: req.DeleteUnusedSecrets, RequireSecretsUnreferenced: req.RequireSecretsUnreferenced, ExtraPending: req.ExtraPending, ScopeSummary: req.ScopeSummary, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream})
+	})
+}
+
+// SetDefaultIdentity 经 CapMutate 在单次 CAS 内设置或清空资产图默认兜底身份 inventory.default_identity（ADR-021）。
+func (e *Engine) SetDefaultIdentity(ctx context.Context, req SetDefaultIdentityRequest) (MutationResult, error) {
+	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).SetDefaultIdentity, req)
 }
 func (e *Engine) CreateNode(ctx context.Context, req NodeMutationRequest) (MutationResult, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).CreateNode, req)
@@ -167,7 +180,7 @@ func runDeleteAsset[ID any](e *Engine, ctx context.Context, req DeleteAssetReque
 	})
 }
 
-// ValidateDAG / CheckSecretReferences / InventoryDoctor / SupportedImportFormats / PlanImport / ApplyImport 暴露资产诊断、5 位置引用检查与统一导入能力。
+// ValidateDAG / CheckSecretReferences / InventoryDoctor / SupportedImportFormats / PlanImport / ApplyImport 暴露资产诊断、6 位置引用检查与统一离线导入/同步能力。
 func (e *Engine) ValidateDAG(ctx context.Context, req InventoryQueryRequest) (inventory.DAGReport, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).ValidateDAG, req)
 }
@@ -190,7 +203,12 @@ func (e *Engine) ApplyImport(ctx context.Context, req ImportRequest) (ImportResu
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).ApplyImport, ucinv.ApplyImportRequest{Source: toImportSourceReq(req), ExpectedRevision: req.ExpectedRevision, DryRun: req.DryRun, ScopeSummary: req.ScopeSummary})
 }
 func toImportSourceReq(req ImportRequest) ucinv.ImportSourceRequest {
-	return ucinv.ImportSourceRequest{Format: req.Format, SourceName: req.SourceName, Reader: req.Reader, Bundle: req.Bundle, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream}
+	return ucinv.ImportSourceRequest{
+		Format: req.Format, SourceName: req.SourceName, Reader: req.Reader,
+		FilePath: req.FilePath, FollowIncludes: req.FollowIncludes,
+		SyncMode: req.SyncMode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
+		Bundle: req.Bundle, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+	}
 }
 
 // EnrollEncryptedPrivateKeyIdentity / FromBytes / WithSecret 驱动加密私钥身份的原子 VaultSagaFSM 登记。

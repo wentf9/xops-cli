@@ -92,7 +92,7 @@ func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk a
 	return r.runExecSingleWithFold(ctx, args, risk, approval)
 }
 
-// buildExecSingleRequest 解析目标并构造单目标 ucsess.ExecRequest，透传节点级 NodeExecution 维持 6 级执行继承链完整。
+// buildExecSingleRequest 解析目标并构造单目标 ucsess.ExecRequest，透传节点/Profile 生效的 NodeExecution 维持 7 级执行继承链完整。
 func (r *Registry) buildExecSingleRequest(
 	ctx context.Context,
 	args terminalExecArgs,
@@ -228,8 +228,8 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 	}
 	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	rep, err := r.automation.BatchExec(ctx, ucauto.BatchExecRequest{
-		Selection: algebraic.Some(selReq),
-		Command:   cp, Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
+		Selection: algebraic.Some(selReq), AllowDNSResolve: false, AllowAdHocRules: false,
+		Command: cp, Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
 		Risk: risk, Approval: approval,
 	})
 	if err != nil {
@@ -249,7 +249,8 @@ func (r *Registry) execPlaybook(ctx context.Context, args terminalExecArgs, risk
 	// MCP 路径物理不持有 OperatorReadFS，统一经 ResolveSelection 透传调用方 Selector 缩窄目标并强制保留 Playbook 内置排除规则。
 	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	res, err := r.automation.RunPlaybook(ctx, ucauto.PlaybookRequest{
-		Playbook: pb, Selection: algebraic.Some(selReq), ScopedSourceRoot: r.transferRoot, Concurrency: args.Concurrency,
+		Playbook: pb, Selection: algebraic.Some(selReq), AllowDNSResolve: false, AllowAdHocRules: false,
+		ScopedSourceRoot: r.transferRoot, Concurrency: args.Concurrency,
 		Timeout: args.Timeout, ExtraVars: args.ExtraVars, Risk: risk, Approval: approval,
 	})
 	if err != nil {
@@ -264,11 +265,11 @@ func buildMCPSelectionRequest(
 	excludeTags []inventory.Tag,
 ) resolver.SelectionRequest {
 	req := resolver.SelectionRequest{
-		Targets:             targets,
-		ExcludeNodes:        append([]string(nil), excludeNodes...),
-		ExcludeTags:         append([]inventory.Tag(nil), excludeTags...),
-		AllowDNSResolve:     false,
-		AllowFullAdHocTier4: false,
+		Targets:         targets,
+		ExcludeNodes:    append([]string(nil), excludeNodes...),
+		ExcludeTags:     append([]inventory.Tag(nil), excludeTags...),
+		AllowDNSResolve: false,
+		AllowAdHocRules: false,
 	}
 	if sel, ok := selOpt.Get(); ok && sel.IsValid() {
 		req.All = sel.All()

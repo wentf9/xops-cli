@@ -21,7 +21,7 @@ func TestEngine_PreResolvedTargetRejectsExtraResolveOptions(t *testing.T) {
 	rig := newLoopbackRigBase(t, false)
 	clientPub, keyPath := writeTestKeyInRoot(t, rig.rootFS, rig.sshDir, "id_preresolved")
 	srv := newLoopbackSSHServer(t, clientPub)
-	eng := mustNewDirectLoopbackEngine(t, rig, srv, nil)
+	eng := mustNewDirectLoopbackEngine(t, rig, srv)
 	defer closeEngineChecked(t, eng)
 
 	resolved, err := eng.ResolveTarget(context.Background(), engine.ResolveTargetRequest{
@@ -62,7 +62,7 @@ func TestEngine_CloseInterruptsIdleLoopbackRawTerminalSessionNoLeak(t *testing.T
 
 	clientPub, keyPath := writeTestKeyInRoot(t, rig.rootFS, rig.sshDir, "id_close_idle")
 	srv := newLoopbackSSHServer(t, clientPub)
-	eng := mustNewDirectLoopbackEngine(t, rig, srv, nil)
+	eng := mustNewDirectLoopbackEngine(t, rig, srv)
 
 	stream, err := eng.NewOperationStream(context.Background(), 32)
 	if err != nil {

@@ -2,41 +2,27 @@ package inventory
 
 import (
 	"context"
-	"io"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// 导入调度契约类型定义（100% 零 v1 代码，经 ports.FormatImporter / inventory.ImportBundle 接入）。
+// 导入与声明式同步调度契约类型别名（定义下沉至 invmutate，100% 零 v1 代码）。
 type (
-	// ImportSourceRequest 描述格式无关导入源请求（支持直接 ImportBundle 或经 FormatImporter 读取流）。
-	ImportSourceRequest struct {
-		Format, SourceName string
-		Reader             io.Reader
-		Bundle             algebraic.Option[inventory.ImportBundle]
-		Risk               algebraic.Option[security.RiskLevel]
-		Approval           algebraic.Option[gate.ApprovalSubmission]
-		OperationStream    *events.OperationStream
-	}
-	// ApplyImportRequest 描述执行导入预检与 CAS 合并提交的请求。
-	ApplyImportRequest struct {
-		Source           ImportSourceRequest
-		ExpectedRevision algebraic.Option[ports.Revision]
-		DryRun           bool
-		ScopeSummary     string
-	}
-	// ImportPreview 封装只读导入预检产出（基准 Revision、导入包与冲突报告）；零值恒无效。
+	ImportSourceRequest = invmutate.ImportSourceRequest
+	ApplyImportRequest  = invmutate.ApplyImportRequest
+)
+
+type (
+	// ImportPreview 封装只读导入/同步预检产出（基准 Revision、导入包与冲突/变更报告）；零值恒无效。
 	//
 	//xops:opaque
 	//xops:failclosed
@@ -81,85 +67,99 @@ func (s *Service) SupportedImportFormats() []string {
 	return slices.Sorted(maps.Keys(s.importers))
 }
 
-// PlanImport 经 CapInspect 鉴权执行格式无关导入预检与跨命名空间 Tarjan DAG / s.maxJumpDepth 冲突核验（严格只读）。
+// PlanImport 经 CapInspect 鉴权执行格式无关导入与声明式同步预检（支持 FileFormatImporter 与 MCP/strict_agent 沙箱隔离，严格只读）。
 func (s *Service) PlanImport(ctx context.Context, req ImportSourceRequest) (ImportPreview, error) {
-	if err := invresolve.ValidateImportSource(req.Bundle, req.Format, req.Reader != nil, algebraic.None[ports.Revision]()); err != nil {
+	mode, err := invmutate.ValidateImportRequest(req, algebraic.None[ports.Revision](), s != nil && s.valid && s.isStrictAgentOrMCP())
+	if err != nil {
 		closeIfNonNil(req.OperationStream)
 		return ImportPreview{}, err
 	}
 	return runInspect(ctx, s, "plan_import", "plan inventory import", req.Risk, req.Approval, req.OperationStream, func(c context.Context) (ImportPreview, error) {
-		snap, bundle, report, _, err := s.loadAndPlanImport(c, req, algebraic.None[ports.Revision]())
-		return ImportPreview{baseRevision: snap.Revision(), bundle: bundle, report: report, valid: err == nil}, err
+		prep, rErr := invmutate.ResolveImportBundle(c, s.importers, req, mode)
+		if rErr != nil {
+			return ImportPreview{}, rErr
+		}
+		snap, pErr := s.loadSnapshotAt(c, algebraic.None[ports.Revision]())
+		if pErr != nil {
+			return ImportPreview{}, pErr
+		}
+		planRes, pErr := s.planImportOnGraph(c, snap.Graph(), prep)
+		return ImportPreview{baseRevision: snap.Revision(), bundle: prep.Bundle, report: planRes.Report, valid: pErr == nil}, pErr
 	})
 }
 
-// ApplyImport 经 CapMutate 鉴权执行统一导入调度、冲突失败关闭、跨命名空间 Tarjan DAG 校验与 CAS 提交。
+// ApplyImport 经 CapMutate 鉴权（绑定 sync_mode/sync_source/follow_includes/payload_digest 防 INV-E4 重放）执行导入/同步预检、
+// 全量受影响节点门控与删节点保护校验及 CAS 提交。
 func (s *Service) ApplyImport(ctx context.Context, req ApplyImportRequest) (ImportResult, error) {
-	bundle, params, err := s.prepareApplyImport(ctx, req)
+	prep, params, err := s.prepareApplyImport(ctx, req)
 	if err != nil {
 		closeIfNonNil(req.Source.OperationStream)
 		return ImportResult{}, err
 	}
-	req.Source.Bundle = algebraic.Some(bundle)
 	return runMutate(ctx, s, "apply_import", "", params, invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "apply inventory import"), req.Source.Risk, req.Source.Approval, req.Source.OperationStream, func(c context.Context, _ security.TraceID, _ security.OperationID) (ImportResult, string, string, error) {
-		res, unkCode, err := s.execApplyImport(c, req)
+		res, unkCode, err := s.execApplyImport(c, req, prep)
 		return res, unkCode, invresolve.ErrMsg(err), err
 	})
 }
 
-func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest) (bundle inventory.ImportBundle, params map[string]string, err error) {
-	if err = s.requireStoreAndGate(ctx, req.Source.Risk); err == nil {
-		err = invresolve.ValidateImportSource(req.Source.Bundle, req.Source.Format, req.Source.Reader != nil, req.ExpectedRevision)
+func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest) (prep invmutate.PreparedImportSource, params map[string]string, err error) {
+	if err = s.requireStoreAndGate(ctx, req.Source.Risk); err != nil {
+		return prep, nil, err
 	}
-	if err == nil && s.gate.IsHalted() {
-		err = gate.ErrGateHalted
-	}
-	if err == nil {
-		bundle, err = s.resolveImportBundle(ctx, req.Source)
-	}
-	if err == nil {
-		params, err = invmutate.ImportGateParams(bundle, req.Source.Format, req.Source.SourceName, req.DryRun)
-	}
-	return bundle, params, err
-}
-
-func (s *Service) loadAndPlanImport(ctx context.Context, src ImportSourceRequest, expRev algebraic.Option[ports.Revision]) (snap ports.InventorySnapshot, bundle inventory.ImportBundle, report inventory.ImportReport, openSSH []inventory.OpenSSHJumpNode, err error) {
-	if bundle, err = s.resolveImportBundle(ctx, src); err == nil {
-		snap, err = s.loadSnapshotAt(ctx, expRev)
-	}
-	if err == nil {
-		openSSH, err = s.collectOpenSSHJumpNodes(ctx, snap.Graph().Nodes(), bundle.Nodes())
-	}
-	var enriched inventory.Graph
-	if err == nil {
-		g := snap.Graph()
-		enriched, err = s.buildValidatedGraphWithOpenSSH(ctx, g, g.Hosts(), g.Identities(), g.Nodes(), openSSH)
-	}
-	if err == nil {
-		report, err = inventory.PlanImport(enriched, bundle)
-	}
+	mode, err := invmutate.ValidateImportRequest(req.Source, req.ExpectedRevision, s.isStrictAgentOrMCP())
 	if err != nil {
-		return snap, bundle, report, nil, err
+		return prep, nil, err
 	}
-	// 基于合并后候选节点集 (existing ∪ bundleAdded) 重新计算跨命名空间可达 OpenSSH 闭包并按 s.maxJumpDepth 执行权威 Tarjan DAG 校验。
-	invresolve.ReconcileImportDAGReport(&report, snap.Graph().Nodes(), bundle.Nodes(), openSSH, s.maxJumpDepth)
-	return snap, bundle, report, openSSH, nil
+	if s.gate.IsHalted() {
+		return prep, nil, gate.ErrGateHalted
+	}
+	if prep, err = invmutate.ResolveImportBundle(ctx, s.importers, req.Source, mode); err != nil {
+		return prep, nil, err
+	}
+	params, err = invmutate.ImportGateParams(prep.Bundle, invmutate.ImportGateParamsSpec{
+		Format: prep.Format, SourceName: prep.SourceName, FilePath: prep.FilePath,
+		SyncMode: prep.SyncMode, SyncScope: prep.SyncScope, MergePolicy: prep.MergePolicy,
+		FollowIncludes: prep.FollowIncludes, DryRun: req.DryRun,
+	})
+	return prep, params, err
 }
 
-func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest) (ImportResult, string, error) {
-	snap, bundle, report, openSSH, err := s.loadAndPlanImport(ctx, req.Source, req.ExpectedRevision)
+func (s *Service) planImportOnGraph(ctx context.Context, g inventory.Graph, prep invmutate.PreparedImportSource) (inventory.ImportPlanResult, error) {
+	enriched, err := s.buildValidatedGraph(ctx, g, g.Hosts(), g.Identities(), g.Profiles(), g.DefaultIdentity(), g.Nodes())
+	if err != nil {
+		return inventory.ImportPlanResult{}, err
+	}
+	return inventory.ComputeImportPlan(enriched, prep.Bundle, inventory.ImportPlanOptions{
+		SyncMode:          prep.SyncMode,
+		SyncScope:         prep.SyncScope,
+		MaxJumpDepth:      s.maxJumpDepth,
+		GlobalProxy:       s.globalOptions.Proxy(),
+		ActiveEnrollNodes: s.snapshotActiveEnrollNodes(),
+		AdHocRules:        algebraic.Some(s.guardAdHocRules),
+		MergePolicy:       prep.MergePolicy,
+	})
+}
+
+func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest, prep invmutate.PreparedImportSource) (ImportResult, string, error) {
+	snap, err := s.loadSnapshotAt(ctx, req.ExpectedRevision)
 	if err != nil {
 		return ImportResult{}, "", err
 	}
-	baseRes := ImportResult{revision: snap.Revision(), report: report, valid: true}
-	if report.HasConflicts() {
-		return baseRes, "", domi18n.EF(ErrImportConflict, domi18n.KeyUCInvImportConflicts, domi18n.Int("count", report.ConflictCount))
+	planRes, err := s.planImportOnGraph(ctx, snap.Graph(), prep)
+	if err != nil {
+		return ImportResult{}, "", err
 	}
-	if req.DryRun || report.AddCount == 0 {
+	baseRes := ImportResult{revision: snap.Revision(), report: planRes.Report, valid: true}
+	if planRes.Report.HasConflicts() {
+		return baseRes, "", domi18n.EF(ErrImportConflict, domi18n.KeyUCInvImportConflicts, domi18n.Int("count", planRes.Report.ConflictCount))
+	}
+	if req.DryRun || !planRes.Report.HasChanges() {
 		return baseRes, "", nil
 	}
-	hosts, idents, nodes := invresolve.MergeImportAssets(snap.Graph(), bundle, report)
-	nextGraph, err := s.buildValidatedGraphWithOpenSSH(ctx, snap.Graph(), hosts, idents, nodes, openSSH)
+	if err := invmutate.CheckImportAffectedNodeGuards(snap.Graph(), planRes, s.buildMutationGuardInput()); err != nil {
+		return baseRes, "", err
+	}
+	nextGraph, err := s.buildValidatedGraph(ctx, snap.Graph(), planRes.Hosts, planRes.Identities, snap.Graph().Profiles(), snap.Graph().DefaultIdentity(), planRes.Nodes)
 	if err != nil {
 		return baseRes, "", err
 	}
@@ -167,24 +167,5 @@ func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest) (
 	if err != nil {
 		return baseRes, unkCode, err
 	}
-	return ImportResult{revision: newRev, durability: algebraic.Some(out), report: report, applied: true, valid: true}, "", nil
-}
-
-func (s *Service) resolveImportBundle(ctx context.Context, req ImportSourceRequest) (z inventory.ImportBundle, err error) {
-	if b, ok := req.Bundle.Get(); ok {
-		return b, nil
-	}
-	fmtName := strings.ToLower(strings.TrimSpace(req.Format))
-	imp, ok := s.importers[fmtName]
-	if !ok {
-		return z, domi18n.EF(ErrUnknownImportFormat, domi18n.KeyUCInvUnknownImportFmtVal, domi18n.BoundStr("format", fmtName))
-	}
-	bundle, err := imp.Import(ctx, invresolve.PickIf(strings.TrimSpace(req.SourceName) != "", req.SourceName, fmtName), req.Reader)
-	if err != nil {
-		return z, err
-	}
-	if !bundle.IsValid() {
-		return z, domi18n.EF(inventory.ErrInvalidImportBundle, domi18n.KeyUCInvImportBundleInvalid, domi18n.BoundStr("format", fmtName))
-	}
-	return bundle, nil
+	return ImportResult{revision: newRev, durability: algebraic.Some(out), report: planRes.Report, applied: true, valid: true}, "", nil
 }

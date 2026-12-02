@@ -128,14 +128,14 @@ func (s *recordingDiagSink) snapshot() []ports.DiagnosticRecord {
 	return slices.Clone(s.records)
 }
 
-func mustFrozenHop(t *testing.T, hopIndex uint32, ep, resolvedEP netaddr.Endpoint, auth inventory.AuthMethod, layer option.OptionLayer) (plan.HopSpec, plan.HopDigest) {
+func mustFrozenHop(t *testing.T, hopIndex uint32, origin option.OriginKind, ep, resolvedEP netaddr.Endpoint, auth inventory.AuthMethod, layer option.OptionLayer) (plan.HopSpec, plan.HopDigest) {
 	t.Helper()
 	user, err := option.ParseUsername("ops")
 	if err != nil {
 		t.Fatalf("ParseUsername: %v", err)
 	}
 	unset := option.UnsetOptionLayer()
-	eff, err := option.ResolveEffectivePolicy(option.OriginOpenSSHVirtual, ep, layer, unset, unset, unset)
+	eff, err := option.ResolveEffectivePolicy(origin, ep, layer, unset, unset, unset)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy: %v", err)
 	}
@@ -150,7 +150,7 @@ func mustFrozenHop(t *testing.T, hopIndex uint32, ep, resolvedEP netaddr.Endpoin
 	hop, err := plan.NewHopSpec(plan.HopSpecInput{
 		HopIndex:         hopIndex,
 		NodeID:           "frozen-node",
-		Origin:           option.OriginOpenSSHVirtual,
+		Origin:           origin,
 		Endpoint:         ep,
 		OriginalHost:     eff.OriginalHost(),
 		CanonicalHost:    algebraic.Some(ch),
@@ -227,7 +227,7 @@ func TestDialer_E3_ProxyCommandTwoStage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseProxyCommand: %v", err)
 	}
-	hop, dig := mustFrozenHop(t, 0, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer().WithProxyRoute(cmdSpec))
+	hop, dig := mustFrozenHop(t, 0, option.OriginManaged, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer().WithProxyRoute(cmdSpec))
 	tc, err := d.DialHop(ctx, hop, dig, nil)
 	if err != nil {
 		t.Fatalf("DialHop(ProxyCommand): %v", err)
@@ -277,7 +277,7 @@ func TestDialer_E3_FrozenDialEndpoint_DirectAndMultiHop(t *testing.T) {
 			return srv.dialOnDemandLoopback(c)
 		},
 	})
-	hop, dig := mustFrozenHop(t, 0, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer())
+	hop, dig := mustFrozenHop(t, 0, option.OriginManaged, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer())
 	tc, err := d.DialHop(ctx, hop, dig, nil)
 	if err != nil {
 		t.Fatalf("DialHop(frozen direct): %v", err)
@@ -300,7 +300,7 @@ func TestDialer_E3_FrozenDialEndpoint_DirectAndMultiHop(t *testing.T) {
 		t.Fatalf("DialHop(hop0): %v", err)
 	}
 	defer func() { _ = parentTC.Close() }()
-	hop1, dig1 := mustFrozenHop(t, 1, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer())
+	hop1, dig1 := mustFrozenHop(t, 1, option.OriginAdHoc, ep, resolvedEP, mustAgentAuth(t), option.UnsetOptionLayer())
 	childTC, err := dJump.DialHop(ctx, hop1, dig1, parentTC)
 	if err != nil {
 		t.Fatalf("DialHop(hop1 frozen): %v", err)

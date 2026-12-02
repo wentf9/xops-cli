@@ -139,6 +139,7 @@ func AttachChallengeRuleToGraph(
 	}
 	updated, err := inventory.NewIdentity(inventory.IdentitySpec{
 		ID: cur.ID(), User: cur.User(), Auth: nextAuth, Description: cur.Description(), Tags: cur.Tags(),
+		SyncSource: cur.SyncSource(),
 	})
 	if err != nil {
 		return nil, ZeroVal[inventory.Identity](), nil, err

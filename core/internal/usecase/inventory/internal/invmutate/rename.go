@@ -11,32 +11,47 @@ import (
 )
 
 // ApplyBatchNodeRename 在单次 CAS 内存变换中同时重命名一个或多个托管节点，
-// 并原子完成下游 ProxyJump（保留 user@、:port 与遮蔽 ProxyCommand）、OriginAdHoc.ParentNode 级联重写、
-// 顶层 options.proxy 与入站 ~/.ssh/config 保护、活跃首连租约拦截以及护栏单调性核查。
+// 并原子完成下游 Node.Proxy / Profile.Proxy（保留 user@、:port 与遮蔽 ProxyCommand）、OriginAdHoc.ParentNode 级联重写、
+// 顶层 options.proxy 保护、活跃首连租约拦截以及护栏单调性核查，全量保留 Profiles 与 SyncSource。
 func ApplyBatchNodeRename(
 	g inventory.Graph,
 	spec BatchRenameSpec,
-) ([]inventory.Node, []NodeRenameRecord, error) {
+) ([]inventory.Node, []inventory.Profile, []NodeRenameRecord, error) {
 	if len(spec.Pairs) == 0 {
-		return g.Nodes(), nil, nil
+		return g.Nodes(), g.Profiles(), nil, nil
 	}
 	pairMap, err := validateBatchRenamePairs(g, spec)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	driftMap, err := CheckGuardrailRenamePolicy(spec.Guard.Profile, spec.Guard.Policy, spec.Pairs, spec.StrictPolicyDrift, spec.IndirectSync)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := checkBatchRenameExternalAndRefGuards(g, spec); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	nextNodes, jumpHits, parentHits, err := rewriteGraphForBatchRename(g.Nodes(), pairMap, spec.KeepOldIDAsAlias, spec.CascadeReferences)
+	strMap, oldByStr := buildRenameStringMaps(pairMap)
+	nextNodes, jumpHits, parentHits, err := rewriteGraphForBatchRename(g.Nodes(), pairMap, strMap, oldByStr, spec.KeepOldIDAsAlias, spec.CascadeReferences)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	records := buildBatchRenameRecords(spec.Pairs, spec.KeepOldIDAsAlias, jumpHits, parentHits, driftMap)
-	return nextNodes, records, nil
+	nextProfiles, profJumpHits, err := rewriteProfilesForBatchRename(g.Profiles(), strMap, oldByStr, spec.CascadeReferences, spec.Guard)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	records := buildBatchRenameRecords(spec.Pairs, spec.KeepOldIDAsAlias, jumpHits, profJumpHits, parentHits, driftMap)
+	return nextNodes, nextProfiles, records, nil
+}
+
+func buildRenameStringMaps(pairMap map[inventory.NodeID]inventory.NodeID) (map[string]inventory.NodeID, map[string]inventory.NodeID) {
+	strMap := make(map[string]inventory.NodeID, len(pairMap))
+	oldByStr := make(map[string]inventory.NodeID, len(pairMap))
+	for oldID, newID := range pairMap {
+		strMap[oldID.String()] = newID
+		oldByStr[oldID.String()] = oldID
+	}
+	return strMap, oldByStr
 }
 
 func validateBatchRenamePairs(g inventory.Graph, spec BatchRenameSpec) (map[inventory.NodeID]inventory.NodeID, error) {
@@ -127,7 +142,7 @@ func checkBatchRenameExternalAndRefGuards(g inventory.Graph, spec BatchRenameSpe
 	for _, p := range spec.Pairs {
 		if !spec.KeepOldIDAsAlias {
 			targetNames := map[string]bool{p.OldID.String(): true}
-			if err := CheckExternalNodeReferences(p.OldID, targetNames, spec.Guard.GlobalProxy, spec.Guard.OpenSSHNodes); err != nil {
+			if err := CheckExternalNodeReferences(p.OldID, targetNames, spec.Guard.GlobalProxy); err != nil {
 				return err
 			}
 		}
@@ -158,14 +173,9 @@ func filterBlockingRenameRefs(refs []inventory.AssetReference, keepOldAlias bool
 func rewriteGraphForBatchRename(
 	nodes []inventory.Node,
 	pairMap map[inventory.NodeID]inventory.NodeID,
+	strMap, oldByStr map[string]inventory.NodeID,
 	keepOldAlias, cascadeRefs bool,
 ) ([]inventory.Node, map[inventory.NodeID][]inventory.NodeID, map[inventory.NodeID][]inventory.NodeID, error) {
-	strMap := make(map[string]inventory.NodeID, len(pairMap))
-	oldByStr := make(map[string]inventory.NodeID, len(pairMap))
-	for oldID, newID := range pairMap {
-		strMap[oldID.String()] = newID
-		oldByStr[oldID.String()] = oldID
-	}
 	jumpHits := make(map[inventory.NodeID][]inventory.NodeID)
 	parentHits := make(map[inventory.NodeID][]inventory.NodeID)
 	next := make([]inventory.Node, 0, len(nodes))
@@ -280,20 +290,21 @@ func rewriteNodeParentOrigin(
 func buildBatchRenameRecords(
 	pairs []RenamePair,
 	keepOldAlias bool,
-	jumpHits, parentHits map[inventory.NodeID][]inventory.NodeID,
+	jumpHits map[inventory.NodeID][]inventory.NodeID,
+	profJumpHits map[inventory.NodeID][]inventory.ProfileID,
+	parentHits map[inventory.NodeID][]inventory.NodeID,
 	driftMap map[inventory.NodeID][]domi18n.Message,
 ) []NodeRenameRecord {
 	out := make([]NodeRenameRecord, 0, len(pairs))
 	for _, p := range pairs {
-		jumps := sortDedupNodeIDs(jumpHits[p.OldID])
-		parents := sortDedupNodeIDs(parentHits[p.OldID])
 		out = append(out, NodeRenameRecord{
-			OldID:                p.OldID,
-			NewID:                p.NewID,
-			KeptOldAlias:         keepOldAlias,
-			RewrittenJumpNodes:   jumps,
-			RewrittenParentNodes: parents,
-			PolicyDriftWarnings:  slices.Clone(driftMap[p.OldID]),
+			OldID:                 p.OldID,
+			NewID:                 p.NewID,
+			KeptOldAlias:          keepOldAlias,
+			RewrittenJumpNodes:    sortDedupNodeIDs(jumpHits[p.OldID]),
+			RewrittenJumpProfiles: sortDedupProfileIDs(profJumpHits[p.OldID]),
+			RewrittenParentNodes:  sortDedupNodeIDs(parentHits[p.OldID]),
+			PolicyDriftWarnings:   slices.Clone(driftMap[p.OldID]),
 		})
 	}
 	return out
@@ -308,42 +319,46 @@ func sortDedupNodeIDs(in []inventory.NodeID) []inventory.NodeID {
 	return slices.CompactFunc(out, inventory.NodeID.Equal)
 }
 
-// ApplyUpdateNodeWithAliasCascade 更新既有节点，并在移除旧别名时校验或级联重写所有下游与外部跳板引用。
+// ApplyUpdateNodeWithAliasCascade 更新既有节点，并在移除旧别名时校验或级联重写所有下游 Node.Proxy 与 Profile.Proxy 跳板引用。
 func ApplyUpdateNodeWithAliasCascade(
 	g inventory.Graph,
 	updated inventory.Node,
 	cascadeRemovedAliasRefs bool,
 	guard GuardInput,
-) ([]inventory.Node, inventory.Node, error) {
+) ([]inventory.Node, []inventory.Profile, inventory.Node, error) {
 	if err := CheckActiveEnrollConflict(guard.ActiveEnrollNodes, updated.ID()); err != nil {
-		return nil, invresolve.ZeroVal[inventory.Node](), err
+		return nil, nil, invresolve.ZeroVal[inventory.Node](), err
 	}
 	nodes, prev, err := invresolve.UpsertAsset(g.Nodes(), updated, true, "node", updated.ID().String(), func(n inventory.Node) bool {
 		return n.ID().Equal(updated.ID())
 	})
 	if err != nil {
-		return nil, invresolve.ZeroVal[inventory.Node](), err
+		return nil, nil, invresolve.ZeroVal[inventory.Node](), err
 	}
 	removed := DiffRemovedAliases(prev.Aliases(), updated.Aliases())
 	if len(removed) == 0 {
-		return nodes, prev, nil
+		return nodes, g.Profiles(), prev, nil
 	}
 	removedSet := make(map[string]bool, len(removed))
 	for _, a := range removed {
 		removedSet[a.String()] = true
 	}
-	if err := CheckExternalNodeReferences(updated.ID(), removedSet, guard.GlobalProxy, guard.OpenSSHNodes); err != nil {
-		return nil, invresolve.ZeroVal[inventory.Node](), err
+	if err := CheckExternalNodeReferences(updated.ID(), removedSet, guard.GlobalProxy); err != nil {
+		return nil, nil, invresolve.ZeroVal[inventory.Node](), err
 	}
 	aliasRefs := g.FindAliasReferences(updated.ID(), removed)
 	if len(aliasRefs) == 0 {
-		return nodes, prev, nil
+		return nodes, g.Profiles(), prev, nil
 	}
 	if !cascadeRemovedAliasRefs {
-		return nil, invresolve.ZeroVal[inventory.Node](), invresolve.NewAssetReferencedError("node", updated.ID().String(), aliasRefs)
+		return nil, nil, invresolve.ZeroVal[inventory.Node](), invresolve.NewAssetReferencedError("node", updated.ID().String(), aliasRefs)
 	}
-	rewritten, err := rewriteAliasHopsToCanonical(nodes, removedSet, updated.ID())
-	return rewritten, prev, err
+	rewrittenNodes, err := rewriteAliasHopsToCanonical(nodes, removedSet, updated.ID())
+	if err != nil {
+		return nil, nil, invresolve.ZeroVal[inventory.Node](), err
+	}
+	rewrittenProfiles, err := rewriteProfileAliasHopsToCanonical(g.Profiles(), removedSet, updated.ID(), guard)
+	return rewrittenNodes, rewrittenProfiles, prev, err
 }
 
 func rewriteAliasHopsToCanonical(nodes []inventory.Node, removedSet map[string]bool, targetID inventory.NodeID) ([]inventory.Node, error) {
@@ -375,7 +390,7 @@ func rebuildNodeWith(
 	orig inventory.Node,
 	id inventory.NodeID,
 	hostRef inventory.HostID,
-	identRef inventory.IdentityID,
+	identRef algebraic.Option[inventory.IdentityID],
 	aliases []inventory.Alias,
 	proxy option.ProxyRoute,
 	origin inventory.NodeOrigin,
@@ -384,6 +399,7 @@ func rebuildNodeWith(
 		ID:                   id,
 		HostRef:              hostRef,
 		IdentityRef:          identRef,
+		Profiles:             orig.Profiles(),
 		Aliases:              aliases,
 		Tags:                 orig.Tags(),
 		Proxy:                proxy,
@@ -392,6 +408,7 @@ func rebuildNodeWith(
 		Privilege:            orig.Privilege(),
 		PrivilegePasswordRef: orig.PrivilegePasswordRef(),
 		Origin:               origin,
+		SyncSource:           orig.SyncSource(),
 		Description:          orig.Description(),
 	})
 }

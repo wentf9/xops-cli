@@ -124,10 +124,10 @@ func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 }
 
 type targetResolveOpts struct {
-	clipFA         bool
-	allowDNS       bool
-	allowFullAdHoc bool
-	scopeAction    string
+	clipFA          bool
+	allowDNS        bool
+	allowAdHocRules bool
+	scopeAction     string
 }
 
 type unifiedSelectionMergeInput struct {
@@ -143,7 +143,7 @@ type unifiedSelectionMergeInput struct {
 // resolvePlaybookTargets 在 Playbook 路径强制拒绝显式 ForwardAgent，并将配置继承的 ForwardAgent 裁剪为禁用并输出脱敏诊断告警（ADR-019 A2）。
 func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookRequest) ([]TargetNode, error) {
 	opts := targetResolveOpts{
-		clipFA: true, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "playbook execution",
+		clipFA: true, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "playbook execution",
 	}
 	if selReq, ok := req.Selection.Get(); ok {
 		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
@@ -158,7 +158,7 @@ func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookReques
 // 保证门控绑定中的 NodeIDs 与连接计划集合摘要完全由显式输入确定（零随机/map 迭代漂移）。
 func (s *Service) resolveBatchTargets(ctx context.Context, req BatchExecRequest) ([]TargetNode, error) {
 	opts := targetResolveOpts{
-		clipFA: s.disallowForwardAgent, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "batch_exec",
+		clipFA: s.disallowForwardAgent, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "batch_exec",
 	}
 	if selReq, ok := req.Selection.Get(); ok {
 		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
@@ -174,7 +174,7 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 		Selection: in.selection, Selector: in.selector, CLIOptions: in.cliOptions,
 		ExcludeNodes: in.excludeNodes, ExcludeTags: in.excludeTags,
 		ClipForwardAgent: in.opts.clipFA, DisallowForwardAgent: s.disallowForwardAgent,
-		AllowDNSResolve: in.opts.allowDNS, AllowFullAdHocTier4: in.opts.allowFullAdHoc,
+		AllowDNSResolve: in.opts.allowDNS, AllowAdHocRules: in.opts.allowAdHocRules,
 	})
 	if err != nil {
 		return nil, err
@@ -204,6 +204,11 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 func (s *Service) resolveTargetsViaInventorySelection(ctx context.Context, req resolver.SelectionRequest, opts targetResolveOpts) ([]TargetNode, error) {
 	if s.inventory == nil {
 		return nil, ErrInventoryUnavailable
+	}
+	if s.disallowForwardAgent {
+		// 纵深防线：MCP / 受限自动化视图在进入资产解析边界前恒强制关断 DNS 解析与 AdHocRules 自动路由（ADR-021 R-B4）。
+		req.AllowDNSResolve = false
+		req.AllowAdHocRules = false
 	}
 	selRes, err := s.inventory.ResolveSelection(ctx, req)
 	if err != nil {
@@ -338,9 +343,9 @@ func (s *Service) resolveTargetsWithPolicy(
 	opts targetResolveOpts,
 ) ([]TargetNode, error) {
 	if s.disallowForwardAgent {
-		// MCP / 受限自动化视图强制物理封禁 DNS 规范化与 AdHoc 全量 Tier-4 隐式升级（ADR-019 E1/E2）。
+		// MCP / 受限自动化视图强制物理封禁网络 DNS 解析与顶层只读 AdHocRules 自动路由（ADR-021 R-B4）。
 		opts.allowDNS = false
-		opts.allowFullAdHoc = false
+		opts.allowAdHocRules = false
 	}
 	if err := cliOpts.Validate(); err != nil {
 		return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CLIOptions"))
@@ -367,7 +372,7 @@ func (s *Service) resolveTargetsWithPolicy(
 		return nil, err
 	}
 	// 显式 targets 未经 sel 筛选，需在 filterAndSortTargets 施加 sel 过滤；
-	// 来自库存选择器的候选集已由 resolveTargetsFromInventory 完成权威 sel 求值（含 Host 别名解析与 sel 排除），不再二次反杀。
+	// 来自库存选择器的候选集已由 resolveTargetsViaInventorySelection 完成权威 sel 求值（含 Host 别名解析、Profile.Tags 与 sel 排除），不再二次反杀。
 	applySelFilter := hasSel && len(explicit) > 0
 	return filterAndSortTargets(candidates, sel, applySelFilter, exNodes, exTags)
 }
@@ -388,7 +393,7 @@ func (s *Service) gatherCandidateTargets(
 	if !hasSel {
 		return nil, ErrNoTargets
 	}
-	selReq := autoplan.SelectionRequestFromSelector(sel, cliOpts, exNodes, exTags, opts.allowDNS, opts.allowFullAdHoc)
+	selReq := autoplan.SelectionRequestFromSelector(sel, cliOpts, exNodes, exTags, opts.allowDNS, opts.allowAdHocRules)
 	return s.resolveTargetsViaInventorySelection(ctx, selReq, opts)
 }
 

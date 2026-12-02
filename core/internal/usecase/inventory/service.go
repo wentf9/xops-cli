@@ -23,14 +23,14 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ServiceConfig 定义资产与目标解析用例服务 Service 的显式出站依赖配置；
-// Phase 3 扩展依赖均可选，以 100% 兼容 Phase 2.5 最小只读 ResolveTarget 装配。
+// ServiceConfig 定义资产与目标解析用例服务 Service 的显式出站依赖配置（ADR-021）。
 type ServiceConfig struct {
-	OpenSSH                  ports.OpenSSHConfigSource
 	Env                      ports.EnvPort
 	GlobalOptions            option.OptionLayer
-	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选全局默认执行启动配置（6 级执行继承链 Global 层）
-	LegacyConfigDetectedPath string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（无论 config.yaml 是否存在均注入供 Doctor 共存诊断；纯数据，本包禁触旧文件）
+	DefaultExecution         algebraic.Option[execution.LaunchProfile] // 可选全局默认执行启动配置（7 级执行继承链 Global 层）
+	AllowAdHocRules          bool                                      // ADR-021 R-B4：正向失败关闭开关（零值 false），仅显式 CLI/TUI/SFTP/Mux 入口可置 true
+	AdHocRules               inventory.AdHocRuleSet                    // 可选顶层只读 adhoc_rules；零值视作空规则集
+	LegacyConfigDetectedPath string                                    // 可选：由组合根经无条件文件名级只读 Lstat 双通道探测注入的旧版配置路径提示（纯数据，本包禁触旧文件）
 	MaxJumpDepth             int
 	Store                    ports.InventoryStore
 	Gate                     gate.Authorizer
@@ -50,16 +50,26 @@ type ServiceConfig struct {
 	DiagnosticSink           ports.DiagnosticSink  // 可选：ADR-019 C3 无锁脱敏诊断输出接收端口（nil 时零开销）
 }
 
+// pendingEnrollState 承载在原 Service 与 ForMCPSandbox() 沙箱视图间并发共享的活跃首连暂存租约状态。
+type pendingEnrollState struct {
+	mu                sync.Mutex
+	activePins        map[security.OperationID][]inventory.PendingSecretRef
+	activeEnrollNodes map[security.OperationID]inventory.NodeID
+}
+
 // Service 是 XOps v2 全量资产管理、目标解析与首连登记用例服务；
 // 零值恒未初始化并失败关闭，同时实现 credential.PendingSecretRefProvider。
 //
 //xops:opaque
 //xops:failclosed
 type Service struct {
-	openSSH                  ports.OpenSSHConfigSource
 	env                      ports.EnvPort
 	globalOptions            option.OptionLayer
 	defaultExecution         algebraic.Option[execution.LaunchProfile]
+	allowAdHocRules          bool
+	adHocRules               inventory.AdHocRuleSet // 解析期规则集（ForMCPSandbox 强制锁死为空）
+	guardAdHocRules          inventory.AdHocRuleSet // 变更守卫与 Doctor 观测的只读顶层 adhoc_rules（跨沙箱保留防投毒）
+	mcpSandbox               bool
 	legacyConfigDetectedPath string
 	maxJumpDepth             int
 	store                    ports.InventoryStore
@@ -79,13 +89,11 @@ type Service struct {
 	dnsResolver              ports.DNSResolverPort
 	hasDNSOverride           bool
 	diagSink                 ports.DiagnosticSink
-	pendingMu                sync.Mutex
-	activePins               map[security.OperationID][]inventory.PendingSecretRef
-	activeEnrollNodes        map[security.OperationID]inventory.NodeID
+	pending                  *pendingEnrollState
 	valid                    bool
 }
 
-// NewService 校验配置项并构造资产与目标解析 Service；仅提供 Phase 2.5 最小配置时完全兼容。
+// NewService 校验配置项并构造资产与目标解析 Service。
 func NewService(cfg ServiceConfig) (*Service, error) {
 	if err := cfg.GlobalOptions.Validate(); err != nil {
 		return nil, domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GlobalOptions"))
@@ -108,18 +116,24 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	rules := invresolve.PickIf(cfg.AdHocRules.IsValid(), cfg.AdHocRules, inventory.EmptyAdHocRuleSet())
 	svc := &Service{
-		openSSH: cfg.OpenSSH, env: cfg.Env, globalOptions: cfg.GlobalOptions.Compose(option.UnsetOptionLayer()),
-		defaultExecution: cfg.DefaultExecution, legacyConfigDetectedPath: strings.TrimSpace(cfg.LegacyConfigDetectedPath),
-		maxJumpDepth: maxDepth, store: cfg.Store, gate: cfg.Gate, vault: cfg.Vault, vaultControl: cfg.VaultControl,
+		env: cfg.Env, globalOptions: cfg.GlobalOptions.Compose(option.UnsetOptionLayer()),
+		defaultExecution: cfg.DefaultExecution, allowAdHocRules: cfg.AllowAdHocRules,
+		adHocRules: rules, guardAdHocRules: rules,
+		legacyConfigDetectedPath: strings.TrimSpace(cfg.LegacyConfigDetectedPath),
+		maxJumpDepth:             maxDepth, store: cfg.Store, gate: cfg.Gate, vault: cfg.Vault, vaultControl: cfg.VaultControl,
 		vaultControlRouter: cfg.VaultControlRouter,
 		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores, hasKnownStores: cfg.KnownStores != nil,
 		defaultEnrollTTL: invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
 		dnsResolver:      cfg.DNSResolver, hasDNSOverride: cfg.HasDNSOverride,
-		diagSink:          cfg.DiagnosticSink,
-		activePins:        make(map[security.OperationID][]inventory.PendingSecretRef),
-		activeEnrollNodes: make(map[security.OperationID]inventory.NodeID), valid: true,
+		diagSink: cfg.DiagnosticSink,
+		pending: &pendingEnrollState{
+			activePins:        make(map[security.OperationID][]inventory.PendingSecretRef),
+			activeEnrollNodes: make(map[security.OperationID]inventory.NodeID),
+		},
+		valid: true,
 	}
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
 		if svc.credSvc, err = credential.NewService(credential.ServiceConfig{
@@ -132,7 +146,26 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return svc, nil
 }
 
-// DefaultExecution 返回服务装配的全局默认执行启动配置（6 级执行继承链 Global 层）；未初始化时返回 None。
+// ForMCPSandbox 返回共享底层存储、门控与活跃首连租约状态（pendingMu/activePins/activeEnrollNodes）的物理隔离 MCP 沙箱视图（ADR-021 R-B4）：
+//   - 强制锁死 allowAdHocRules=false 与解析期 adHocRules=EmptyAdHocRuleSet()；
+//   - 保留 guardAdHocRules 供 DeleteProfile / UpdateProfile 阻断跨界投毒人类 CLI；
+//   - 将全部已注册 FormatImporter 经只实现 ports.FormatImporter 的窄包装器剥离 FileFormatImporter 能力；
+//   - 标记 mcpSandbox=true 并置空 Interaction 与 DNSResolver，物理禁止文件导入、FollowIncludes、ImportSyncPrune 与 DNS 探测。
+func (s *Service) ForMCPSandbox() *Service {
+	if s == nil || !s.valid {
+		return s
+	}
+	cp := *s
+	cp.allowAdHocRules = false
+	cp.adHocRules = inventory.EmptyAdHocRuleSet()
+	cp.mcpSandbox = true
+	cp.interaction = nil
+	cp.dnsResolver = nil
+	cp.importers = invresolve.WrapStreamOnlyImporters(s.importers)
+	return &cp
+}
+
+// DefaultExecution 返回服务装配的全局默认执行启动配置（7 级执行继承链 Global 层）；未初始化时返回 None。
 func (s *Service) DefaultExecution() algebraic.Option[execution.LaunchProfile] {
 	if s == nil || !s.valid {
 		return algebraic.None[execution.LaunchProfile]()
@@ -154,14 +187,14 @@ func (s *Service) mergePendingRefsExcluding(exclude security.OperationID, extra 
 		return nil, err
 	}
 	var out []inventory.PendingSecretRef
-	if s != nil {
-		s.pendingMu.Lock()
-		for leaseID, pins := range s.activePins {
+	if s != nil && s.pending != nil {
+		s.pending.mu.Lock()
+		for leaseID, pins := range s.pending.activePins {
 			if !exclude.IsValid() || !leaseID.Equal(exclude) {
 				out = append(out, pins...)
 			}
 		}
-		s.pendingMu.Unlock()
+		s.pending.mu.Unlock()
 	}
 	out = append(out, extra...)
 	slices.SortFunc(out, func(a, b inventory.PendingSecretRef) int {
@@ -194,6 +227,17 @@ func (s *Service) requireStoreAndGate(ctx context.Context, risk algebraic.Option
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RiskLevel"))
 	}
 	return nil
+}
+
+func (s *Service) isStrictAgentOrMCP() bool {
+	if s.mcpSandbox {
+		return true
+	}
+	if s.gate == nil {
+		return false
+	}
+	p := s.gate.Profile()
+	return p == gate.PolicyProfileStrictAgent || !p.IsValid()
 }
 
 //xops:syncclosure
@@ -234,15 +278,7 @@ func runMutate[T any](ctx context.Context, s *Service, action, nodeID string, pa
 	return out, err
 }
 
-func (s *Service) collectOpenSSHJumpNodes(ctx context.Context, nodeSets ...[]inventory.Node) ([]inventory.OpenSSHJumpNode, error) {
-	return invmutate.CollectExpandedOpenSSHJumpNodes(ctx, s.openSSH, s.globalOptions.Proxy(), nodeSets...)
-}
-
-// resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
-// 任一单库或路由存储控制器的 ControlFor/Status 失败、返回 nil 或返回无效状态均在写路径严格失败关闭报错；
-// 只要显式配置了 KnownStores（含非 nil 空切片 []string{}）、vaultControl 或 vaultControlRouter 任一权威源，
-// authoritative 恒为 true（即使合并结果为空列表也绝不回退陈旧图，并强制执行 ValidateSecretStores(nil) 拒绝未知凭据仓引用）；
-// 仅三源均未配置时才回退 base.KnownStores()（若非空视作 authoritative=true）。
+// resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）。
 func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inventory.Graph) ([]string, bool, error) {
 	if !s.hasKnownStores && s.vaultControl == nil && s.vaultControlRouter == nil {
 		fallback := base.KnownStores()
@@ -255,22 +291,23 @@ func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inve
 	return credential.MergeSortedUniqueStrings(s.knownStores, vaultStores), true, nil
 }
 
-func (s *Service) buildValidatedGraph(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) (inventory.Graph, error) {
-	openSSH, err := s.collectOpenSSHJumpNodes(ctx, nodes)
-	if err != nil {
-		return invresolve.ZeroVal[inventory.Graph](), err
-	}
-	return s.buildValidatedGraphWithOpenSSH(ctx, base, hosts, idents, nodes, openSSH)
-}
-
-func (s *Service) buildValidatedGraphWithOpenSSH(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node, openSSH []inventory.OpenSSHJumpNode) (inventory.Graph, error) {
+// buildValidatedGraph 在写前重建并校验全图不变量（含 Profiles、DefaultIdentity、Tarjan DAG 与权威 6 位置凭据存储白名单）。
+func (s *Service) buildValidatedGraph(
+	ctx context.Context,
+	base inventory.Graph,
+	hosts []inventory.Host,
+	idents []inventory.Identity,
+	profiles []inventory.Profile,
+	defaultIdent algebraic.Option[inventory.IdentityID],
+	nodes []inventory.Node,
+) (inventory.Graph, error) {
 	knownStores, authoritative, err := s.resolveAuthoritativeKnownStores(ctx, base)
 	if err != nil {
 		return invresolve.ZeroVal[inventory.Graph](), err
 	}
 	g, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts: hosts, Identities: idents, Nodes: nodes,
-		OpenSSHNodes: invresolve.FilterReachableOpenSSHNodes(nodes, openSSH), KnownStores: knownStores, MaxJumpDepth: s.maxJumpDepth,
+		Hosts: hosts, Identities: idents, Profiles: profiles, DefaultIdentity: defaultIdent,
+		Nodes: nodes, KnownStores: knownStores, MaxJumpDepth: s.maxJumpDepth,
 	})
 	if err != nil {
 		return invresolve.ZeroVal[inventory.Graph](), err
@@ -312,18 +349,33 @@ func (s *Service) commitGraphCAS(ctx context.Context, baseRev ports.Revision, ne
 	}
 }
 
-func (s *Service) buildMutationGuardInput(openSSH []inventory.OpenSSHJumpNode) invmutate.GuardInput {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	return invmutate.BuildGuardInput(s.gate, s.globalOptions.Proxy(), openSSH, s.activeEnrollNodes)
+func (s *Service) buildMutationGuardInput() invmutate.GuardInput {
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	return invmutate.BuildGuardInput(s.gate, s.globalOptions.Proxy(), s.guardAdHocRules, s.pending.activeEnrollNodes, s.mcpSandbox)
+}
+
+func (s *Service) snapshotActiveEnrollNodes() map[inventory.NodeID]bool {
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	if len(s.pending.activeEnrollNodes) == 0 {
+		return nil
+	}
+	out := make(map[inventory.NodeID]bool, len(s.pending.activeEnrollNodes))
+	for _, nid := range s.pending.activeEnrollNodes {
+		if nid.IsValid() {
+			out[nid] = true
+		}
+	}
+	return out
 }
 
 func (s *Service) setActiveEnrollNode(leaseID security.OperationID, nodeID inventory.NodeID, active bool) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
 	if !active || !nodeID.IsValid() {
-		delete(s.activeEnrollNodes, leaseID)
+		delete(s.pending.activeEnrollNodes, leaseID)
 		return
 	}
-	s.activeEnrollNodes[leaseID] = nodeID
+	s.pending.activeEnrollNodes[leaseID] = nodeID
 }

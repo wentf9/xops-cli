@@ -123,7 +123,7 @@ func (s staticBundleImporter) Import(context.Context, string, io.Reader) (invent
 	return s.bundle, nil
 }
 
-func newInvHarness(t *testing.T, extraImporters []ports.FormatImporter, vhs ...ports.OpenSSHVirtualHost) *invTestHarness {
+func newInvHarness(t *testing.T, extraImporters []ports.FormatImporter) *invTestHarness {
 	t.Helper()
 	clock := sim.NewSimClock(time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC))
 	rng := sim.NewSeededRand(20261126)
@@ -157,12 +157,8 @@ func newInvHarness(t *testing.T, extraImporters []ports.FormatImporter, vhs ...p
 	}
 	signer := newPassphraseCheckingKeySigner(vault)
 	importers := append([]ports.FormatImporter{sim.NewSimFormatImporter("csv")}, extraImporters...)
-	var openSSH ports.OpenSSHConfigSource
-	if len(vhs) > 0 {
-		openSSH = sim.NewSimOpenSSHConfigSource(vhs...)
-	}
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: openSSH, Env: mustLocalEnv(t, nil), Store: store, Gate: g, Vault: vault,
+		Env: mustLocalEnv(t, nil), Store: store, Gate: g, Vault: vault,
 		VaultControl: vault, KeySigner: signer, Interaction: ui, Clock: clock, Entropy: rng.Fork(),
 		Importers: importers, KnownStores: []string{testStoreName},
 	})
@@ -251,7 +247,11 @@ func mustTestNode(t *testing.T, id, hostID, identID string, aliases []string, pr
 		t.Fatalf("ParseNodeID(%q): %v", id, err)
 	}
 	hid, _ := inventory.ParseHostID(hostID)
-	iid, _ := inventory.ParseIdentityID(identID)
+	var iidOpt algebraic.Option[inventory.IdentityID]
+	if identID != "" {
+		iid, _ := inventory.ParseIdentityID(identID)
+		iidOpt = algebraic.Some(iid)
+	}
 	var aliasVals []inventory.Alias
 	for _, raw := range aliases {
 		a, aErr := inventory.ParseAlias(raw)
@@ -264,7 +264,7 @@ func mustTestNode(t *testing.T, id, hostID, identID string, aliases []string, pr
 		origin = inventory.NewOriginManaged()
 	}
 	n, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Aliases: aliasVals, Proxy: proxy, PrivilegePasswordRef: priv, Origin: origin,
+		ID: nid, HostRef: hid, IdentityRef: iidOpt, Aliases: aliasVals, Proxy: proxy, PrivilegePasswordRef: priv, Origin: origin,
 	})
 	if err != nil {
 		t.Fatalf("NewNode(%q): %v", id, err)
@@ -281,26 +281,20 @@ func mustAgentAuth(t *testing.T) inventory.AuthMethod {
 	return a
 }
 
-func TestResolveTarget_ManagedAndCrossNamespaceProxyJump(t *testing.T) {
+func TestResolveTarget_ManagedThreeHopProxyJumpAndDeleteGuard(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	oshLayer := option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "m-jump")).WithForwardAgent(true)
-	oshBastion := mustVirtualHost(t, "osh-bastion", "198.51.100.20", 2222, "bastion", oshLayer)
-	derivedBase := mustVirtualHost(t, "osh-derived-base", "198.51.100.30", 2202, "derived-t4", option.UnsetOptionLayer().WithForwardAgent(true))
-	h := newInvHarness(t, nil, oshBastion, derivedBase)
+	h := newInvHarness(t, nil)
 
 	hJump := mustTestHost(t, "h-jump", "198.51.100.10", 2201)
+	hMid := mustTestHost(t, "h-mid", "198.51.100.20", 2222)
 	hApp := mustTestHost(t, "h-app", "198.51.100.30", 2202)
 	idOps := mustTestIdentity(t, "id-ops", "ops", mustAgentAuth(t))
 	nJump := mustTestNode(t, "m-jump", "h-jump", "id-ops", nil, nil, algebraic.None[secret.Ref](), nil)
-	nApp := mustTestNode(t, "app-node", "h-app", "id-ops", []string{"app-alias"}, mustProxyJump(t, "osh-bastion"), algebraic.None[secret.Ref](), nil)
-	derivedOrigin, err := inventory.NewOriginOpenSSHDerived("osh-derived-base", "/home/localops/.ssh/config")
-	if err != nil {
-		t.Fatalf("NewOriginOpenSSHDerived: %v", err)
-	}
-	nDerived := mustTestNode(t, "derived-node", "h-app", "id-ops", nil, nil, algebraic.None[secret.Ref](), derivedOrigin)
+	nMid := mustTestNode(t, "mid-bastion", "h-mid", "id-ops", nil, mustProxyJump(t, "m-jump"), algebraic.None[secret.Ref](), nil)
+	nApp := mustTestNode(t, "app-node", "h-app", "id-ops", []string{"app-alias"}, mustProxyJump(t, "mid-bastion"), algebraic.None[secret.Ref](), nil)
 
-	for _, host := range []inventory.Host{hJump, hApp} {
+	for _, host := range []inventory.Host{hJump, hMid, hApp} {
 		if _, err := h.svc.CreateHost(ctx, ucinv.HostMutationRequest{Host: host}); err != nil {
 			t.Fatalf("CreateHost: %v", err)
 		}
@@ -308,7 +302,7 @@ func TestResolveTarget_ManagedAndCrossNamespaceProxyJump(t *testing.T) {
 	if _, err := h.svc.CreateIdentity(ctx, ucinv.IdentityMutationRequest{Identity: idOps}); err != nil {
 		t.Fatalf("CreateIdentity: %v", err)
 	}
-	for _, node := range []inventory.Node{nJump, nApp, nDerived} {
+	for _, node := range []inventory.Node{nJump, nMid, nApp} {
 		if _, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: node}); err != nil {
 			t.Fatalf("CreateNode(%s): %v", node.ID(), err)
 		}
@@ -319,26 +313,15 @@ func TestResolveTarget_ManagedAndCrossNamespaceProxyJump(t *testing.T) {
 		t.Fatalf("ResolveTarget(app-alias): %v", err)
 	}
 	if res.NodeID() != "app-node" || res.OriginKind() != option.OriginManaged || res.Plan().Len() != 3 {
-		t.Fatalf("托管节点跨命名空间跳板解析不符: id=%q origin=%s hops=%d", res.NodeID(), res.OriginKind(), res.Plan().Len())
+		t.Fatalf("托管节点 3 跳跳板解析不符: id=%q origin=%s hops=%d", res.NodeID(), res.OriginKind(), res.Plan().Len())
 	}
 	hops := res.Plan().HopSlice()
-	if hops[0].NodeID() != "m-jump" || hops[1].NodeID() != "osh-bastion" || hops[2].NodeID() != "app-node" {
+	if hops[0].NodeID() != "m-jump" || hops[1].NodeID() != "mid-bastion" || hops[2].NodeID() != "app-node" {
 		t.Fatalf("3 跳顺序错误: %s -> %s -> %s", hops[0].NodeID(), hops[1].NodeID(), hops[2].NodeID())
 	}
-	assertDerivedAndCrossNamespaceDeleteGuard(t, ctx, h, nJump.ID())
-}
-
-func assertDerivedAndCrossNamespaceDeleteGuard(t *testing.T, ctx context.Context, h *invTestHarness, jumpID inventory.NodeID) {
-	t.Helper()
-	resDerived, err := h.svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "derived-node", ExplicitOrigin: algebraic.Some(option.OriginOpenSSHDerived),
-	})
-	if err != nil || !resDerived.Policy().ForwardAgent() {
-		t.Fatalf("OriginOpenSSHDerived 应继承 BaseAlias Tier-4 ForwardAgent: err=%v fa=%v", err, resDerived.Policy().ForwardAgent())
-	}
-	// 删除被跨命名空间 OpenSSH 跳板（osh-bastion -> m-jump）引用的 m-jump 必须被入站 OpenSSH 反向引用保护拒绝。
-	if _, err := h.svc.DeleteNode(ctx, ucinv.DeleteNodeRequest{ID: jumpID}); !errors.Is(err, ucinv.ErrAssetStillReferenced) {
-		t.Fatalf("被跨命名空间 OpenSSH 跳板引用的 m-jump 应拒绝删除并返回 ErrAssetStillReferenced，实际=%v", err)
+	// 删除被跳板引用的 m-jump 必须被反向引用保护拒绝。
+	if _, err := h.svc.DeleteNode(ctx, ucinv.DeleteNodeRequest{ID: nJump.ID()}); !errors.Is(err, ucinv.ErrAssetStillReferenced) {
+		t.Fatalf("被跳板引用的 m-jump 应拒绝删除并返回 ErrAssetStillReferenced，实际=%v", err)
 	}
 }
 
@@ -434,8 +417,7 @@ func assertReverseRefAndUncertainDurability(t *testing.T, ctx context.Context, h
 func TestDAG_TarjanCycleDanglingAndDepthEnforcement(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	oshLoop := mustVirtualHost(t, "osh-loop", "198.51.100.50", 22, "ops", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "m-a")))
-	h := newInvHarness(t, nil, oshLoop)
+	h := newInvHarness(t, nil)
 
 	host := mustTestHost(t, "h-dag", "198.51.100.51", 22)
 	ident := mustTestIdentity(t, "id-dag", "ops", mustAgentAuth(t))
@@ -456,12 +438,7 @@ func TestDAG_TarjanCycleDanglingAndDepthEnforcement(t *testing.T) {
 	if _, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: nDangling}); !errors.Is(err, inventory.ErrMissingProxyHop) {
 		t.Fatalf("悬空跳板应返回 ErrMissingProxyHop，实际=%v", err)
 	}
-	// 3. 跨命名空间环路（m-a -> osh-loop -> m-a）拒绝。
-	nCross := mustTestNode(t, "m-a", "h-dag", "id-dag", nil, mustProxyJump(t, "osh-loop"), algebraic.None[secret.Ref](), nil)
-	if _, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: nCross}); !errors.Is(err, inventory.ErrProxyJumpCycle) {
-		t.Fatalf("跨命名空间环路应返回 ErrProxyJumpCycle，实际=%v", err)
-	}
-	// 4. 合法链 m-a(直连) <- m-b，再通过 UpdateNode 把 m-a 指向 m-b 应被拒绝。
+	// 3. 合法链 m-a(直连) <- m-b，再通过 UpdateNode 把 m-a 指向 m-b 应被拒绝。
 	nA := mustTestNode(t, "m-a", "h-dag", "id-dag", nil, nil, algebraic.None[secret.Ref](), nil)
 	nB := mustTestNode(t, "m-b", "h-dag", "id-dag", nil, mustProxyJump(t, "m-a"), algebraic.None[secret.Ref](), nil)
 	if _, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: nA}); err != nil {
@@ -687,8 +664,7 @@ func TestImport_FormatImporterAndImportBundleDispatch(t *testing.T) {
 func TestDoctor_ReadOnlyZeroLeakAndDiagnostics(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	shadowVH := mustVirtualHost(t, "shadowed", "198.51.100.88", 22, "ops", option.UnsetOptionLayer())
-	h := newInvHarness(t, nil, shadowVH)
+	h := newInvHarness(t, nil)
 
 	const topSecret = "ULTRA-SENSITIVE-DOCTOR-PASS-99999"
 	rGood := mustTestRef(t, "doc-good")
@@ -705,7 +681,7 @@ func TestDoctor_ReadOnlyZeroLeakAndDiagnostics(t *testing.T) {
 	hUsed := mustTestHost(t, "h-used", "198.51.100.81", 22)
 	hUnused := mustTestHost(t, "h-unused", "198.51.100.82", 22)
 	idUsed := mustTestIdentity(t, "id-used", "ops", compAuth)
-	nShadow := mustTestNode(t, "shadowed", "h-used", "id-used", nil, nil, algebraic.None[secret.Ref](), nil)
+	nUsed := mustTestNode(t, "n-used", "h-used", "id-used", nil, nil, algebraic.None[secret.Ref](), nil)
 	if _, err := h.svc.CreateHost(ctx, ucinv.HostMutationRequest{Host: hUsed}); err != nil {
 		t.Fatalf("CreateHost(h-used): %v", err)
 	}
@@ -715,7 +691,7 @@ func TestDoctor_ReadOnlyZeroLeakAndDiagnostics(t *testing.T) {
 	if _, err := h.svc.CreateIdentity(ctx, ucinv.IdentityMutationRequest{Identity: idUsed}); err != nil {
 		t.Fatalf("CreateIdentity(id-used): %v", err)
 	}
-	lastMut, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: nShadow})
+	lastMut, err := h.svc.CreateNode(ctx, ucinv.NodeMutationRequest{Node: nUsed})
 	if err != nil {
 		t.Fatalf("CreateNode: %v", err)
 	}
@@ -724,7 +700,7 @@ func TestDoctor_ReadOnlyZeroLeakAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Doctor: %v", err)
 	}
-	if rep.Healthy || rep.ErrorCount < 2 || rep.WarnCount < 1 || rep.InfoCount < 1 {
+	if rep.Healthy || rep.ErrorCount < 2 || rep.InfoCount < 1 {
 		t.Fatalf("Doctor 诊断计数异常: %+v", rep)
 	}
 	// 验证严格只读：资产 Revision 与凭据库均未被修改。
@@ -738,7 +714,7 @@ func TestDoctor_ReadOnlyZeroLeakAndDiagnostics(t *testing.T) {
 		t.Fatalf("jsonv2.Marshal(DoctorReport): %v", err)
 	}
 	assertInvDoctorReportContract(t, encoded, topSecret, rep.Findings, []string{
-		"openssh_alias_shadowed", "secret_not_found", "private_key_fingerprint_mismatch", "unused_host",
+		"secret_not_found", "private_key_fingerprint_mismatch", "unused_host",
 	})
 }
 

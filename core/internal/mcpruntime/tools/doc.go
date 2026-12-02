@@ -151,9 +151,14 @@ func NewRegistry(cfg RegistryConfig) (*Registry, error) {
 	if maxH == 0 {
 		maxH = defaultMaxTrackedHandles
 	}
+	var inv *ucinv.Service
+	if cfg.Inventory != nil {
+		// 纵深防御（ADR-021 R-B4）：即使上层未显式裁剪，也在 MCP 注册表边界强制收口为 ForMCPSandbox() 隔离视图。
+		inv = cfg.Inventory.ForMCPSandbox()
+	}
 	return &Registry{
 		gate:          cfg.Gate,
-		inventory:     cfg.Inventory,
+		inventory:     inv,
 		session:       cfg.Session,
 		transfer:      cfg.Transfer,
 		automation:    cfg.Automation,

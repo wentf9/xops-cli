@@ -11,38 +11,37 @@ import (
 
 // 本包导出的资产与目标解析规范化哨兵错误，由父包 inventory 只读重导出以保持 100% 指针同一性。
 var (
-	ErrNilContext             = domi18n.Sentinel(domi18n.KeyUCInvNilContext)         // 调用方传入 nil context
-	ErrInvalidConfig          = domi18n.Sentinel(domi18n.KeyUCInvInvalidConfig)      // ServiceConfig 参数非法
-	ErrServiceNotInitialized  = domi18n.Sentinel(domi18n.KeyUCInvNotInitialized)     // 零值或未初始化 Service
-	ErrInvalidTarget          = domi18n.Sentinel(domi18n.KeyUCInvInvalidTarget)      // 目标解析规格非法
-	ErrUnsupportedOrigin      = domi18n.Sentinel(domi18n.KeyUCInvUnsupportedOrigin)  // 不支持的目标来源
-	ErrMissingUsername        = domi18n.Sentinel(domi18n.KeyUCInvMissingUsername)    // 无法确定登录用户名
-	ErrNoAuthMethod           = domi18n.Sentinel(domi18n.KeyUCInvNoAuthMethod)       // 无可用认证方式
-	ErrProxyJumpCycle         = domi18n.Sentinel(domi18n.KeyUCInvProxyJumpCycle)     // 跳板链存在环路
-	ErrProxyJumpDepthExceeded = domi18n.Sentinel(domi18n.KeyUCInvProxyJumpDepth)     // 跳板深度超限
-	ErrNilCallback            = domi18n.Sentinel(domi18n.KeyUCInvNilCallback)        // 作用域闭包回调为空
-	ErrInvalidRequest         = domi18n.Sentinel(domi18n.KeyUCInvInvalidRequest)     // 资产操作请求参数非法
-	ErrStoreUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvStoreUnavail)       // 缺少资产存储端口
-	ErrGateUnavailable        = domi18n.Sentinel(domi18n.KeyUCInvGateUnavail)        // 缺少能力门控端口
-	ErrVaultUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvVaultUnavail)       // 缺少凭据库依赖
-	ErrKeySignerUnavailable   = domi18n.Sentinel(domi18n.KeyUCInvKeySignerUnavail)   // 缺少私钥签名核验端口
-	ErrInteractionUnavailable = domi18n.Sentinel(domi18n.KeyUCInvInteractUnavail)    // 不可交互环境
-	ErrClockUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvClockUnavail)       // 缺少时钟端口
-	ErrAssetNotFound          = domi18n.Sentinel(domi18n.KeyUCInvAssetNotFound)      // 目标 Host/Identity/Node 缺失
-	ErrAssetAlreadyExists     = domi18n.Sentinel(domi18n.KeyUCInvAssetExists)        // 目标标识重复
-	ErrAssetStillReferenced   = domi18n.Sentinel(domi18n.KeyUCInvAssetReferenced)    // 存在反向资产引用
-	ErrSecretStillReferenced  = domi18n.Sentinel(domi18n.KeyUCInvSecretReferenced)   // 存在 5 位置/Pending 凭据引用
-	ErrUnknownImportFormat    = domi18n.Sentinel(domi18n.KeyUCInvUnknownImportFmt)   // 未注册 FormatImporter
-	ErrImportConflict         = domi18n.Sentinel(domi18n.KeyUCInvImportConflict)     // 导入存在冲突
-	ErrCommitNotApplied       = domi18n.Sentinel(domi18n.KeyUCInvCommitNotApplied)   // CAS 提交确认未生效
-	ErrUncertainDurability    = domi18n.Sentinel(domi18n.KeyUCInvUncertainDurable)   // Applied && !Durable
-	ErrCommitOutcomeUnknown   = domi18n.Sentinel(domi18n.KeyUCInvCommitUnknown)      // CAS 提交结果未知
-	ErrLeaseExpired           = domi18n.Sentinel(domi18n.KeyUCInvLeaseExpired)       // 暂存租约已失效
-	ErrEnrollmentAborted      = domi18n.Sentinel(domi18n.KeyUCInvEnrollAborted)      // 首连登记中止未落盘
-	ErrEnrollmentUncertain    = domi18n.Sentinel(domi18n.KeyUCInvEnrollUncertain)    // 首连登记不确定终态
-	ErrKeyFingerprintMismatch = domi18n.Sentinel(domi18n.KeyUCInvKeyFPMismatch)      // 私钥指纹失配
-	ErrCanonicalizeFailed     = domi18n.Sentinel(domi18n.KeyUCInvCanonicalizeFailed) // 主机名两轮 DNS 规范化失败
-	ErrAmbiguousTarget        = domi18n.Sentinel(domi18n.KeyUCInvAmbiguousTarget)    // 目标规格匹配多个托管节点存在歧义
+	ErrNilContext             = domi18n.Sentinel(domi18n.KeyUCInvNilContext)        // 调用方传入 nil context
+	ErrInvalidConfig          = domi18n.Sentinel(domi18n.KeyUCInvInvalidConfig)     // ServiceConfig 参数非法
+	ErrServiceNotInitialized  = domi18n.Sentinel(domi18n.KeyUCInvNotInitialized)    // 零值或未初始化 Service
+	ErrInvalidTarget          = domi18n.Sentinel(domi18n.KeyUCInvInvalidTarget)     // 目标解析规格非法
+	ErrUnsupportedOrigin      = domi18n.Sentinel(domi18n.KeyUCInvUnsupportedOrigin) // 不支持的目标来源
+	ErrMissingUsername        = domi18n.Sentinel(domi18n.KeyUCInvMissingUsername)   // 无法确定登录用户名
+	ErrNoAuthMethod           = domi18n.Sentinel(domi18n.KeyUCInvNoAuthMethod)      // 无可用认证方式
+	ErrProxyJumpCycle         = domi18n.Sentinel(domi18n.KeyUCInvProxyJumpCycle)    // 跳板链存在环路
+	ErrProxyJumpDepthExceeded = domi18n.Sentinel(domi18n.KeyUCInvProxyJumpDepth)    // 跳板深度超限
+	ErrNilCallback            = domi18n.Sentinel(domi18n.KeyUCInvNilCallback)       // 作用域闭包回调为空
+	ErrInvalidRequest         = domi18n.Sentinel(domi18n.KeyUCInvInvalidRequest)    // 资产操作请求参数非法
+	ErrStoreUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvStoreUnavail)      // 缺少资产存储端口
+	ErrGateUnavailable        = domi18n.Sentinel(domi18n.KeyUCInvGateUnavail)       // 缺少能力门控端口
+	ErrVaultUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvVaultUnavail)      // 缺少凭据库依赖
+	ErrKeySignerUnavailable   = domi18n.Sentinel(domi18n.KeyUCInvKeySignerUnavail)  // 缺少私钥签名核验端口
+	ErrInteractionUnavailable = domi18n.Sentinel(domi18n.KeyUCInvInteractUnavail)   // 不可交互环境
+	ErrClockUnavailable       = domi18n.Sentinel(domi18n.KeyUCInvClockUnavail)      // 缺少时钟端口
+	ErrAssetNotFound          = domi18n.Sentinel(domi18n.KeyUCInvAssetNotFound)     // 目标 Host/Identity/Profile/Node 缺失
+	ErrAssetAlreadyExists     = domi18n.Sentinel(domi18n.KeyUCInvAssetExists)       // 目标标识重复
+	ErrAssetStillReferenced   = domi18n.Sentinel(domi18n.KeyUCInvAssetReferenced)   // 存在反向资产引用
+	ErrSecretStillReferenced  = domi18n.Sentinel(domi18n.KeyUCInvSecretReferenced)  // 存在 6 位置/Pending 凭据引用
+	ErrUnknownImportFormat    = domi18n.Sentinel(domi18n.KeyUCInvUnknownImportFmt)  // 未注册 FormatImporter
+	ErrImportConflict         = domi18n.Sentinel(domi18n.KeyUCInvImportConflict)    // 导入存在冲突
+	ErrCommitNotApplied       = domi18n.Sentinel(domi18n.KeyUCInvCommitNotApplied)  // CAS 提交确认未生效
+	ErrUncertainDurability    = domi18n.Sentinel(domi18n.KeyUCInvUncertainDurable)  // Applied && !Durable
+	ErrCommitOutcomeUnknown   = domi18n.Sentinel(domi18n.KeyUCInvCommitUnknown)     // CAS 提交结果未知
+	ErrLeaseExpired           = domi18n.Sentinel(domi18n.KeyUCInvLeaseExpired)      // 暂存租约已失效
+	ErrEnrollmentAborted      = domi18n.Sentinel(domi18n.KeyUCInvEnrollAborted)     // 首连登记中止未落盘
+	ErrEnrollmentUncertain    = domi18n.Sentinel(domi18n.KeyUCInvEnrollUncertain)   // 首连登记不确定终态
+	ErrKeyFingerprintMismatch = domi18n.Sentinel(domi18n.KeyUCInvKeyFPMismatch)     // 私钥指纹失配
+	ErrAmbiguousTarget        = domi18n.Sentinel(domi18n.KeyUCInvAmbiguousTarget)   // 目标规格匹配多个托管节点存在歧义
 )
 
 // AssetReferencedError 与 SecretReferencedError 均为只读结构化删除拒绝错误，
@@ -57,7 +56,7 @@ type (
 		refs               []inventory.AssetReference
 		valid              bool
 	}
-	// SecretReferencedError 描述因仍存在 5 位置或 Pending 凭据引用而拒绝删除的结构化错误。
+	// SecretReferencedError 描述因仍存在 6 位置或 Pending 凭据引用而拒绝删除的结构化错误。
 	//
 	//xops:opaque
 	//xops:failclosed

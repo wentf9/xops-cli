@@ -254,7 +254,7 @@ func buildNativeRigInventory(t *testing.T, managedNodeID string) ports.Inventory
 		identObj, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idID, User: uOps, Auth: authAg})
 		nID, _ := inventory.ParseNodeID(managedNodeID)
 		nodeObj, _ := inventory.NewNode(inventory.NodeSpec{
-			ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+			ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 		})
 		var err error
 		g, err = inventory.NewGraph(inventory.GraphSpec{

@@ -286,7 +286,7 @@ func assertMCPNodesCRUDAndImport(t *testing.T, srv *mcpruntime.Server) {
 	nodeID, err := inventory.ParseNodeID("web-1")
 	requireNoErr(t, err, "ParseNodeID")
 	nodeObj, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nodeID, HostRef: hostID, IdentityRef: identID, Origin: inventory.NewOriginManaged(),
+		ID: nodeID, HostRef: hostID, IdentityRef: algebraic.Some(identID), Origin: inventory.NewOriginManaged(),
 	})
 	requireNoErr(t, err, "NewNode")
 	if r, _ := callToolJSON(t, srv, 12, protocol.ToolNameNodes, map[string]any{"action": "create_node", "node": nodeObj}); r.IsError {

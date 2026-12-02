@@ -92,11 +92,11 @@ type (
 	SelectionItem                    = resolver.SelectionItem
 	SelectionResult                  = resolver.SelectionResult
 	SelectionWarning                 = resolver.SelectionWarning
-	OpenSSHVirtualHost               = ports.OpenSSHVirtualHost
-	OpenSSHVirtualHostSpec           = ports.OpenSSHVirtualHostSpec
 	InventoryQueryRequest            = ucinv.QueryRequest
 	HostMutationRequest              = ucinv.HostMutationRequest
 	IdentityMutationRequest          = ucinv.IdentityMutationRequest
+	ProfileMutationRequest           = ucinv.ProfileMutationRequest
+	SetDefaultIdentityRequest        = ucinv.SetDefaultIdentityRequest
 	NodeMutationRequest              = ucinv.NodeMutationRequest
 	RenameNodeRequest                = ucinv.RenameNodeRequest
 	RenameNodeResult                 = ucinv.RenameNodeResult
@@ -340,4 +340,5 @@ const (
 	AssetKindNode     = resolver.AssetKindNode
 	AssetKindHost     = resolver.AssetKindHost
 	AssetKindIdentity = resolver.AssetKindIdentity
+	AssetKindProfile  = resolver.AssetKindProfile
 )

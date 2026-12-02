@@ -165,14 +165,14 @@ func buildMCPSeedGraph(t *testing.T) inventory.Graph {
 
 	gwID, _ := inventory.ParseNodeID("bastion")
 	gwAl, _ := inventory.ParseAlias("gw-al")
-	nGW, _ := inventory.NewNode(inventory.NodeSpec{ID: gwID, HostRef: hID, IdentityRef: idID, Aliases: []inventory.Alias{gwAl}, Origin: inventory.NewOriginManaged()})
+	nGW, _ := inventory.NewNode(inventory.NodeSpec{ID: gwID, HostRef: hID, IdentityRef: algebraic.Some(idID), Aliases: []inventory.Alias{gwAl}, Origin: inventory.NewOriginManaged()})
 
 	appID, _ := inventory.ParseNodeID("root-10.0.0.1-10039")
 	pj, _ := option.ParseProxyJump("bastion")
-	nApp, _ := inventory.NewNode(inventory.NodeSpec{ID: appID, HostRef: hID, IdentityRef: idID, Proxy: pj, Origin: inventory.NewOriginManaged()})
+	nApp, _ := inventory.NewNode(inventory.NodeSpec{ID: appID, HostRef: hID, IdentityRef: algebraic.Some(idID), Proxy: pj, Origin: inventory.NewOriginManaged()})
 
 	prodID, _ := inventory.ParseNodeID("prod-10.0.0.9-22")
-	nProd, _ := inventory.NewNode(inventory.NodeSpec{ID: prodID, HostRef: hProdID, IdentityRef: idProdU, Origin: inventory.NewOriginManaged()})
+	nProd, _ := inventory.NewNode(inventory.NodeSpec{ID: prodID, HostRef: hProdID, IdentityRef: algebraic.Some(idProdU), Origin: inventory.NewOriginManaged()})
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{h1, hProd}, Identities: []inventory.Identity{ident, identProd}, Nodes: []inventory.Node{nGW, nApp, nProd},

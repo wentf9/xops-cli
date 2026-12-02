@@ -411,7 +411,7 @@ func assertFacadeInventoryAndCred(t *testing.T, ctx context.Context, rig *fullSi
 	}
 	nID, _ := inventory.ParseNodeID("app-1")
 	nodeObj, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)

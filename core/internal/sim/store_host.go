@@ -11,25 +11,18 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// 存储、日志、导入、密钥签名与主机信任纯内存仿真端口的类型别名（零开销复用无环叶包 simports）。
+// 存储、日志、导入、密钥签名与主机信任纯内存仿真端口的类型别名（零开销复用无环叶包 simports；
+// //xops:opaque 与 //xops:failclosed 契约唯一归属 simports 原定义，不在别名处重复标注）。
 type (
-	SimInventoryStore = simports.InventoryStore
-	SimJournalStore   = simports.JournalStore
-	SimFormatImporter = simports.FormatImporter
-	SimKeySigner      = simports.KeySigner
-	SimHostTrust      = simports.HostTrust
+	SimInventoryStore     = simports.InventoryStore
+	SimJournalStore       = simports.JournalStore
+	SimFormatImporter     = simports.FormatImporter
+	SimFileFormatImporter = simports.FileFormatImporter
+	SimKeySigner          = simports.KeySigner
+	SimHostTrust          = simports.HostTrust
 )
 
-// SimOpenSSHConfigSource 复用 simports.OpenSSHConfigSource 虚拟主机与两轮 Tier-4 选项折叠仿真器定义
-// （//xops:opaque 与 //xops:failclosed 契约唯一归属 simports 原定义，不在别名处重复标注）。
-type SimOpenSSHConfigSource = simports.OpenSSHConfigSource
-
-// NewSimOpenSSHConfigSource 创建预置虚拟主机的 OpenSSHConfigSource 仿真器。
-func NewSimOpenSSHConfigSource(hosts ...ports.OpenSSHVirtualHost) *SimOpenSSHConfigSource {
-	return simports.NewOpenSSHConfigSource(hosts...)
-}
-
-// NewSimInventoryStore 以初始资产图（无效时自动构造空有效图）创建存储仿真器。
+// NewSimInventoryStore 以初始资产图（无效时自动构造空有效图，有效时按值深拷贝隔离）创建存储仿真器。
 func NewSimInventoryStore(initial inventory.Graph) (*SimInventoryStore, error) {
 	return simports.NewInventoryStore(initial)
 }
@@ -37,9 +30,19 @@ func NewSimInventoryStore(initial inventory.Graph) (*SimInventoryStore, error) {
 // NewSimJournalStore 创建空白双代传输 Journal 仿真器。
 func NewSimJournalStore() *SimJournalStore { return simports.NewJournalStore() }
 
-// NewSimFormatImporter 创建格式导入仿真器（空格式名默认 "csv"）。
+// NewSimFormatImporter 创建纯流格式导入仿真器（空格式名默认 "csv"）。
 func NewSimFormatImporter(format string) *SimFormatImporter {
 	return simports.NewFormatImporter(format)
+}
+
+// NewSimFileFormatImporter 创建支持本地文件与递归 include 的离线格式导入仿真器（空格式名默认 "openssh"）。
+func NewSimFileFormatImporter(format string) *SimFileFormatImporter {
+	return simports.NewFileFormatImporter(format)
+}
+
+// NewSimFileFormatImporterWithFS 创建绑定指定 SimOperatorReadFS 的离线格式导入仿真器。
+func NewSimFileFormatImporterWithFS(format string, readFS *SimOperatorReadFS) *SimFileFormatImporter {
+	return simports.NewFileFormatImporterWithFS(format, readFS)
 }
 
 // NewSimKeySigner 创建预置公钥的密钥签名仿真器。

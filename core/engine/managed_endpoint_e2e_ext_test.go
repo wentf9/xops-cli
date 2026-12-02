@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
@@ -70,14 +71,14 @@ func assertDirectPasswordRunSSHSucceeds(
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	out, err := eng.RunExplicitSSHSession(ctx, engine.ExplicitSSHSessionRequest{
-		ExplicitCLI:         true,
-		TargetSpec:          targetSpec,
-		CLIOptions:          cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
-		CommandArgs:         []string{"ls"},
-		Stdout:              &stdout,
-		Stderr:              &stderr,
+		ExplicitCLI:     true,
+		TargetSpec:      targetSpec,
+		CLIOptions:      cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
+		CommandArgs:     []string{"ls"},
+		Stdout:          &stdout,
+		Stderr:          &stderr,
 	})
 	comp, ok := out.(*execution.OutcomeCompleted)
 	if err != nil || !ok || !comp.Succeeded() {
@@ -112,7 +113,7 @@ func assertMCPResolveAndAmbiguityContract(t *testing.T, ctx context.Context, eng
 	hostID, _ := inventory.ParseHostID("h-vm39")
 	identID, _ := inventory.ParseIdentityID("id-vm39-root")
 	dupNode, err := inventory.NewNode(inventory.NodeSpec{
-		ID: dupNodeID, HostRef: hostID, IdentityRef: identID, Origin: inventory.NewOriginManaged(),
+		ID: dupNodeID, HostRef: hostID, IdentityRef: algebraic.Some(identID), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(dup): %v", err)
@@ -158,13 +159,13 @@ func seedSavedPasswordNode(
 	}
 	nID, _ := inventory.ParseNodeID(nodeRaw)
 	nodeObj, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: iID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(iID), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
 	if _, err := eng.UpsertManagedNodeBundle(ctx, engine.UpsertManagedNodeBundleRequest{
-		Host: hostObj, Identity: identObj, Node: nodeObj,
+		Host: hostObj, Identity: algebraic.Some(identObj), Node: nodeObj,
 	}); err != nil {
 		t.Fatalf("UpsertManagedNodeBundle: %v", err)
 	}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -31,17 +30,17 @@ func TestRenameNode_CascadeProxyJumpParentAliasAndGuards(t *testing.T) {
 
 	alGW, _ := inventory.ParseAlias("gw")
 	bastion := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "bastion"), HostRef: host.ID(), IdentityRef: ident.ID(),
+		ID: mustParseNodeID(t, "bastion"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()),
 		Aliases: []inventory.Alias{alGW}, Origin: inventory.NewOriginManaged(),
 	})
 	pj, _ := option.ParseProxyJump("ops@bastion:2222")
 	app := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "app"), HostRef: host.ID(), IdentityRef: ident.ID(),
+		ID: mustParseNodeID(t, "app"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()),
 		Proxy: pj, Origin: inventory.NewOriginManaged(),
 	})
 	childOrig, _ := inventory.NewOriginAdHoc(algebraic.Some(bastion.ID()))
 	child := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "child"), HostRef: host.ID(), IdentityRef: ident.ID(), Origin: childOrig,
+		ID: mustParseNodeID(t, "child"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()), Origin: childOrig,
 	})
 	for _, n := range []inventory.Node{bastion, app, child} {
 		mustCreateNode(t, h.svc, n)
@@ -89,10 +88,6 @@ func TestRenameNode_CascadeProxyJumpParentAliasAndGuards(t *testing.T) {
 
 func assertExternalAndPolicyRenameGuards(t *testing.T, ctx context.Context) {
 	t.Helper()
-	pjOpenSSH, _ := option.ParseProxyJump("prod-db")
-	oshInbound := mustVirtualHost(t, "ext-app", "198.51.100.88", 22, "ops", option.UnsetOptionLayer().WithProxyRoute(pjOpenSSH))
-	oshSrc := &staticOpenSSHStub{vhs: []ports.OpenSSHVirtualHost{oshInbound}}
-
 	ruleProd, _ := security.NewNodeOverrideRuleWithFloor("prod-*", security.RiskSafe, security.DecisionKindNeedApproval)
 	overrides, _ := security.NewNodeOverrides(ruleProd)
 	pol, _ := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
@@ -108,7 +103,7 @@ func assertExternalAndPolicyRenameGuards(t *testing.T, ctx context.Context) {
 	mustCreateHost(t, h.svc, host)
 	mustCreateIdentity(t, h.svc, ident)
 	prodDB := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-db"), HostRef: host.ID(), IdentityRef: ident.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "prod-db"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, prodDB)
 
@@ -123,21 +118,13 @@ func assertExternalAndPolicyRenameGuards(t *testing.T, ctx context.Context) {
 		t.Fatalf("顶层 globalOptions.Proxy 依赖时未保留旧别名应返回 ErrAssetStillReferenced，实际=%v", err)
 	}
 
-	// 3b. 入站 ~/.ssh/config 虚拟主机跳板依赖 prod-db 时，!KeepOldIDAsAlias 必须拒绝。
-	svcOSH, _ := ucinv.NewService(ucinv.ServiceConfig{Store: h.store, Gate: h.gate, OpenSSH: oshSrc})
-	if _, err := svcOSH.RenameNode(ctx, ucinv.RenameNodeRequest{
-		OldID: prodDB.ID(), NewID: mustParseNodeID(t, "prod-db2"), CascadeReferences: true,
-	}); !errors.Is(err, ucinv.ErrAssetStillReferenced) {
-		t.Fatalf("入站 OpenSSH 跳板依赖时未保留旧别名应返回 ErrAssetStillReferenced，实际=%v", err)
-	}
-
-	// 3c. 护栏单调性：strict_agent 下 prod-db -> dev-db（护栏减弱）必须返回 gate.ErrScopeEscalated；
+	// 3b. 护栏单调性：strict_agent 下 prod-db -> dev-db（护栏减弱）必须返回 gate.ErrScopeEscalated；
 	// DirectOperator 下默认放行并返回 PolicyDriftWarnings（StrictPolicyDrift=true 亦拦截）。
 	assertGuardrailDriftBehavior(t, ctx, h, pol, prodDB.ID())
 
-	// 3d. 活跃零机密 AuthAgent PendingEnrollmentLease 期间禁止对目标节点重命名或删除。
+	// 3c. 活跃零机密 AuthAgent PendingEnrollmentLease 期间禁止对目标节点重命名或删除。
 	stagedNode := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "staging-enroll"), HostRef: host.ID(), IdentityRef: ident.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "staging-enroll"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	_, _ = h.svc.WithPendingEnrollment(ctx, ucinv.PendingEnrollmentRequest{Node: stagedNode}, func(sc context.Context, lease *ucinv.PendingEnrollmentLease) error {
 		if _, err := h.svc.RenameNode(sc, ucinv.RenameNodeRequest{OldID: mustParseNodeID(t, "dev-db"), NewID: stagedNode.ID()}); !errors.Is(err, ucinv.ErrInvalidRequest) {
@@ -172,7 +159,7 @@ func assertGuardrailDriftBehavior(t *testing.T, ctx context.Context, h *invTestH
 	svcStrict, _ := ucinv.NewService(ucinv.ServiceConfig{Store: h.store, Gate: strictGate})
 	idP, _ := inventory.ParseIdentityID("id-p")
 	ipNode := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "10.0.0.9-22"), HostRef: mustParseHostID(t, "h-p"), IdentityRef: idP, Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "10.0.0.9-22"), HostRef: mustParseHostID(t, "h-p"), IdentityRef: algebraic.Some(idP), Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, ipNode)
 	if _, err := svcStrict.UpdateHost(ctx, ucinv.HostMutationRequest{
@@ -225,15 +212,15 @@ func TestUpdateHostAndIdentity_SyncDerivedNodeIDsAndBundlePrune(t *testing.T) {
 	mustCreateIdentity(t, h.svc, idOps)
 
 	nRoot := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "root-10.0.0.1-10039"), HostRef: hostShared.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "root-10.0.0.1-10039"), HostRef: hostShared.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	pjToRoot, _ := option.ParseProxyJump("root-10.0.0.1-10039")
 	nOps := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "ops-10.0.0.1-10039"), HostRef: hostShared.ID(), IdentityRef: idOps.ID(),
+		ID: mustParseNodeID(t, "ops-10.0.0.1-10039"), HostRef: hostShared.ID(), IdentityRef: algebraic.Some(idOps.ID()),
 		Proxy: pjToRoot, Origin: inventory.NewOriginManaged(),
 	})
 	nSemantic := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostShared.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostShared.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	for _, n := range []inventory.Node{nRoot, nOps, nSemantic} {
 		mustCreateNode(t, h.svc, n)
@@ -284,12 +271,12 @@ func assertBundleRenameAndAliasCascade(t *testing.T, ctx context.Context, h *inv
 	mustCreateIdentity(t, h.svc, idOld)
 	alSolo, _ := inventory.ParseAlias("solo-al")
 	nSolo := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "solo-old"), HostRef: hOld.ID(), IdentityRef: idOld.ID(),
+		ID: mustParseNodeID(t, "solo-old"), HostRef: hOld.ID(), IdentityRef: algebraic.Some(idOld.ID()),
 		Aliases: []inventory.Alias{alSolo}, Origin: inventory.NewOriginManaged(),
 	})
 	pjAl, _ := option.ParseProxyJump("solo-al")
 	nDown := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "down-solo"), HostRef: hOld.ID(), IdentityRef: idOld.ID(),
+		ID: mustParseNodeID(t, "down-solo"), HostRef: hOld.ID(), IdentityRef: algebraic.Some(idOld.ID()),
 		Proxy: pjAl, Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, nSolo)
@@ -297,7 +284,7 @@ func assertBundleRenameAndAliasCascade(t *testing.T, ctx context.Context, h *inv
 
 	// 移除被引用别名 solo-al：默认拒绝，CascadeRemovedAliasRefs=true 改写为规范 ID solo-old。
 	nSoloNoAl := mustNewNode(t, inventory.NodeSpec{
-		ID: nSolo.ID(), HostRef: hOld.ID(), IdentityRef: idOld.ID(), Origin: inventory.NewOriginManaged(),
+		ID: nSolo.ID(), HostRef: hOld.ID(), IdentityRef: algebraic.Some(idOld.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	if _, err := h.svc.UpdateNode(ctx, ucinv.NodeMutationRequest{Node: nSoloNoAl}); !errors.Is(err, ucinv.ErrAssetStillReferenced) {
 		t.Fatalf("移除被跳板引用别名默认应返回 ErrAssetStillReferenced，实际=%v", err)
@@ -314,7 +301,7 @@ func assertBundleRenameAndAliasCascade(t *testing.T, ctx context.Context, h *inv
 	hOther := mustHostWithAliases(t, "host-other", "10.0.9.2", 22)
 	mustCreateHost(t, h.svc, hOther)
 	nDownRebound := mustNewNode(t, inventory.NodeSpec{
-		ID: nDown.ID(), HostRef: hOther.ID(), IdentityRef: idOld.ID(), Proxy: gotDown.Proxy(), Origin: inventory.NewOriginManaged(),
+		ID: nDown.ID(), HostRef: hOther.ID(), IdentityRef: algebraic.Some(idOld.ID()), Proxy: gotDown.Proxy(), Origin: inventory.NewOriginManaged(),
 	})
 	if _, err := h.svc.UpdateNode(ctx, ucinv.NodeMutationRequest{Node: nDownRebound}); err != nil {
 		t.Fatalf("rebind down-solo: %v", err)
@@ -322,10 +309,10 @@ func assertBundleRenameAndAliasCascade(t *testing.T, ctx context.Context, h *inv
 
 	hNew := mustHostWithAliases(t, "host-solo-new", "10.0.9.9", 2222)
 	nSoloNew := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "solo-new"), HostRef: hNew.ID(), IdentityRef: idOld.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "solo-new"), HostRef: hNew.ID(), IdentityRef: algebraic.Some(idOld.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	mutB, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: hNew, Identity: idOld, Node: nSoloNew,
+		Host: hNew, Identity: algebraic.Some(idOld), Node: nSoloNew,
 		RenameFrom: algebraic.Some(nSolo.ID()), CascadeReferences: true, PruneOrphanedEntities: true,
 	})
 	if err != nil || len(mutB.RenamedNodes()) != 1 {
@@ -340,22 +327,10 @@ func assertBundleRenameAndAliasCascade(t *testing.T, ctx context.Context, h *inv
 	}
 }
 
-type staticOpenSSHStub struct {
-	vhs []ports.OpenSSHVirtualHost
-}
-
-func (s *staticOpenSSHStub) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return s.vhs, nil
-}
-func (s *staticOpenSSHStub) ResolveTier4(context.Context, option.OriginalHostSpec, algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
-	return option.UnsetOptionLayer(), nil
-}
-
-// TestDoctor_NodeIDEndpointMismatchGlobalProxyAndHostShadow 验证 Doctor 新增的 3 项静态防线：
+// TestDoctor_NodeIDEndpointMismatchAndGlobalProxy 验证 Doctor 静态防线：
 //  1. node_id_endpoint_mismatch（节点 ID 内嵌陈旧 IP/端口）；
-//  2. global_proxy_hop_missing（顶层 options.proxy 跳板悬空）；
-//  3. openssh_alias_shadowed 覆盖托管 Host 端点/主机别名冲突。
-func TestDoctor_NodeIDEndpointMismatchGlobalProxyAndHostShadow(t *testing.T) {
+//  2. global_proxy_hop_missing（顶层 options.proxy 跳板悬空）。
+func TestDoctor_NodeIDEndpointMismatchAndGlobalProxy(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 
@@ -367,15 +342,13 @@ func TestDoctor_NodeIDEndpointMismatchGlobalProxyAndHostShadow(t *testing.T) {
 	mustCreateIdentity(t, h.svc, ident)
 	// NodeID 含过期 IP 10.0.0.1（实际端点 10.0.0.2:20022）。
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "root-10.0.0.1-10039"), HostRef: host.ID(), IdentityRef: ident.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "root-10.0.0.1-10039"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 
 	pjMissing, _ := option.ParseProxyJump("missing-global-gw")
-	vhShadow := mustVirtualHost(t, "host-al-shadow", "198.51.100.99", 22, "ops", option.UnsetOptionLayer())
 	svcDoc, err := ucinv.NewService(ucinv.ServiceConfig{
 		Store:         h.store,
 		Gate:          h.gate,
-		OpenSSH:       &staticOpenSSHStub{vhs: []ports.OpenSSHVirtualHost{vhShadow}},
 		GlobalOptions: option.UnsetOptionLayer().WithProxyRoute(pjMissing),
 	})
 	if err != nil {
@@ -389,7 +362,7 @@ func TestDoctor_NodeIDEndpointMismatchGlobalProxyAndHostShadow(t *testing.T) {
 	for _, f := range rep.Findings {
 		seen[f.Code] = true
 	}
-	for _, want := range []string{"node_id_endpoint_mismatch", "global_proxy_hop_missing", "openssh_alias_shadowed"} {
+	for _, want := range []string{"node_id_endpoint_mismatch", "global_proxy_hop_missing"} {
 		if !seen[want] {
 			t.Fatalf("Doctor 缺少预期告警码 %q，实际 findings=%+v", want, rep.Findings)
 		}

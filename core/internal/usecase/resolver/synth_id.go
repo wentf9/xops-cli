@@ -23,8 +23,8 @@ type synthIDOptions struct {
 }
 
 // SynthesizeTargetNodeID 为批量/Playbook/SCP 目标构造确定性合法且满足 128 字节约束的 inventory.NodeID：
-//   - 持久化托管资产（OriginManaged / OriginOpenSSHDerived）严格保留真实规范 NodeID，绝不退化为 adhoc-* 绕过护栏与排除规则；
-//   - 非持久化目标（OriginOpenSSHVirtual / OriginAdHoc）结合末跳用户名、主机与端口生成无碰撞标识；
+//   - 持久化托管资产（OriginManaged）严格保留真实规范 NodeID，绝不退化为 adhoc-* 绕过护栏与排除规则；
+//   - 非持久化临时目标（OriginAdHoc）结合末跳用户名、主机与端口生成无碰撞标识；
 //     仅当默认端口 22 且 rawID 本身合法、无用户/端点歧义时尽量保留可读性，非 22 端口、显式多用户或超长/有损清洗时附加端口或确定性哈希。
 func SynthesizeTargetNodeID(rawID string, kind option.OriginKind, connPlan plan.SealedConnectionPlan) (inventory.NodeID, error) {
 	return synthesizeTargetNodeIDWithOpts(rawID, kind, connPlan, synthIDOptions{})
@@ -46,20 +46,12 @@ func synthesizeTargetNodeIDWithOpts(rawID string, kind option.OriginKind, connPl
 	lastHop := hops[len(hops)-1]
 	ep := lastHop.Endpoint()
 	user := lastHop.Username().String()
-	return synthesizeNonPersistedNodeIDWithOpts(rawID, kind, user, ep.Host().String(), ep.Port(), opts)
+	return synthesizeNonPersistedNodeIDWithOpts(rawID, user, ep.Host().String(), ep.Port(), opts)
 }
 
-func synthesizeNonPersistedNodeIDWithOpts(rawID string, kind option.OriginKind, user, host string, port uint16, opts synthIDOptions) (inventory.NodeID, error) {
+func synthesizeNonPersistedNodeIDWithOpts(rawID, user, host string, port uint16, opts synthIDOptions) (inventory.NodeID, error) {
 	if opts.forceUser {
-		return buildQualifiedSynthID(rawID, kind, user, host, port, true, opts.forcePort, opts.forceHostHash)
-	}
-	if kind == option.OriginOpenSSHVirtual {
-		if !opts.forcePort && !opts.forceHostHash && port == 22 {
-			if nid, err := inventory.ParseNodeID(rawID); err == nil {
-				return nid, nil
-			}
-		}
-		return buildQualifiedSynthID(rawID, kind, "", host, port, false, true, opts.forceHostHash)
+		return buildAdHocUserSynthID(user, host, port, opts.forceHostHash)
 	}
 	if !opts.forcePort && !opts.forceHostHash && port == 22 {
 		if nid, err := inventory.ParseNodeID(rawID); err == nil {
@@ -79,36 +71,23 @@ func buildAdHocPortSynthID(host string, port uint16, forceHash bool) (inventory.
 	return inventory.ParseNodeID(base)
 }
 
-func buildQualifiedSynthID(rawID string, kind option.OriginKind, user, host string, port uint16, includeUser, includePort, forceHash bool) (inventory.NodeID, error) {
-	prefix, targetSeg := "adhoc", host
-	if kind == option.OriginOpenSSHVirtual {
-		prefix = "ssh"
-		if strings.TrimSpace(rawID) != "" {
-			targetSeg = rawID
-		}
-	}
-	sanHost, hLossy := sanitizeNodeIDSegment(targetSeg, maxSynthHostSegLen)
+func buildAdHocUserSynthID(user, host string, port uint16, forceHash bool) (inventory.NodeID, error) {
+	sanHost, hLossy := sanitizeNodeIDSegment(host, maxSynthHostSegLen)
 	portStr := strconv.Itoa(int(port))
-	var sanUser string
-	var uLossy bool
-	if includeUser {
-		sanUser, uLossy = sanitizeNodeIDSegment(user, maxSynthUserSegLen)
-	}
+	sanUser, uLossy := sanitizeNodeIDSegment(user, maxSynthUserSegLen)
 	var b strings.Builder
-	b.WriteString(prefix)
+	b.WriteString("adhoc")
 	if sanUser != "" {
 		b.WriteByte('-')
 		b.WriteString(sanUser)
 	}
 	b.WriteByte('-')
 	b.WriteString(sanHost)
-	if kind != option.OriginOpenSSHVirtual || port != 22 || includePort {
-		b.WriteByte('-')
-		b.WriteString(portStr)
-	}
+	b.WriteByte('-')
+	b.WriteString(portStr)
 	if uLossy || hLossy || forceHash || b.Len() > 118 {
 		b.WriteByte('-')
-		b.WriteString(shortSynthHash(user + "\x00" + targetSeg + "\x00" + host + "\x00" + portStr))
+		b.WriteString(shortSynthHash(user + "\x00" + host + "\x00" + portStr))
 	}
 	return inventory.ParseNodeID(b.String())
 }

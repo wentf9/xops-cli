@@ -1,8 +1,8 @@
 // Package simports 为 core/internal/sim 提供无环纯内存非明文端口仿真叶包（LayerCoreSim）：
-//   - 存储、日志与导入仿真：InventoryStore、JournalStore、FormatImporter；
+//   - 存储、日志与导入仿真：InventoryStore、JournalStore、FormatImporter、FileFormatImporter；
 //   - 签名与主机信任仿真：KeySigner、HostTrust；
 //   - 扩展会话与系统端口仿真：SSHAgent、ShellProbe、Forwarder、ProcessPort、RemoteSession；
-//   - 统一 DNS、诊断与 OpenSSH 仿真：DNSResolver、DiagnosticSink、OpenSSHConfigSource；
+//   - 统一 DNS 与诊断仿真：DNSResolver、DiagnosticSink；
 //   - 虚拟时钟、终端与文件系统仿真：Clock、TerminalPort、OperatorReadFS、RemoteFS；
 //   - 多凭据库控制面路由仿真：VaultControlRouter。
 //

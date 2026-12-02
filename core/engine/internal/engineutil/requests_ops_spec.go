@@ -235,8 +235,8 @@ type (
 		Selector                algebraic.Option[playbook.TargetSelector]
 		Selection               algebraic.Option[resolver.SelectionRequest]
 		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false）
-		AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
+		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules         bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 		ExcludeNodes            []inventory.NodeID
 		ExcludeTags             []inventory.Tag
 		Command                 execution.CommandPlan
@@ -259,8 +259,8 @@ type (
 		Targets                 []ucinv.ResolvedTarget
 		Selection               algebraic.Option[resolver.SelectionRequest]
 		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false）
-		AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
+		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules         bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
 		DefaultProfile          algebraic.Option[execution.LaunchProfile]
 		Privilege               algebraic.Option[inventory.PrivilegePolicy]
 		PrivilegePasswordRef    algebraic.Option[secret.Ref]

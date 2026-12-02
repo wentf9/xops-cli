@@ -21,9 +21,11 @@ type resolvedLeafMeta struct {
 	origin               inventory.NodeOrigin
 	aliases              []inventory.Alias
 	tags                 []inventory.Tag
+	profileTags          []inventory.Tag
 	hostID               algebraic.Option[inventory.HostID]
 	hostAliases          []inventory.Alias
 	hostTags             []inventory.Tag
+	matchedAdHocProfile  algebraic.Option[inventory.ProfileID]
 	nodeExecution        algebraic.Option[execution.LaunchProfile]
 	privilege            algebraic.Option[inventory.PrivilegePolicy]
 	privilegePasswordRef algebraic.Option[secret.Ref]

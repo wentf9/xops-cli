@@ -330,11 +330,11 @@ func TestPlaybook_ExplicitResolvedTargetNodeExecutionAndPrivilegeRiskElevation(t
 	nidPriv, _ := inventory.ParseNodeID("exp-priv")
 	nidPlain, _ := inventory.ParseNodeID("exp-plain")
 	nPriv, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidPriv, HostRef: hid, IdentityRef: iid, Execution: algebraic.Some(nodeCsh),
+		ID: nidPriv, HostRef: hid, IdentityRef: algebraic.Some(iid), Execution: algebraic.Some(nodeCsh),
 		Privilege: algebraic.Some(sudoPol), PrivilegePasswordRef: algebraic.Some(privRef), Origin: inventory.NewOriginManaged(),
 	})
 	nPlain, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nidPlain, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged(),
+		ID: nidPlain, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: inventory.NewOriginManaged(),
 	})
 	graph, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident},

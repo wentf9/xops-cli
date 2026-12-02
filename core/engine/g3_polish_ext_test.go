@@ -73,7 +73,7 @@ func seedReferencedNodeAndAssertConflicts(t *testing.T, ctx context.Context, rig
 		t.Fatalf("CreateIdentity: %v", err)
 	}
 	nID, _ := inventory.ParseNodeID("node-ref")
-	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 	if _, err := rig.eng.CreateNode(ctx, engine.NodeMutationRequest{Node: nodeObj}); err != nil {
 		t.Fatalf("CreateNode: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestEngine_G3Polish_NoHiddenListNodesAuditOnBatchAndPlaybook(t *testing.T) 
 	nID, _ := inventory.ParseNodeID("web-01")
 	prof := execution.DefaultServerLaunchProfile()
 	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 		Tags: []inventory.Tag{webTag}, Execution: algebraic.Some(prof),
 	})
 	if _, err := rig.eng.CreateNode(ctx, engine.NodeMutationRequest{Node: nodeObj}); err != nil {
@@ -550,7 +550,7 @@ func TestEngine_G3Polish_PendingEnrollmentRealProbeAndCommit(t *testing.T) {
 	auth, _ := inventory.NewAuthPrivateKey(algebraic.NewNonEmpty(kpSpec), algebraic.None[inventory.KeyPassphraseBinding](), nil)
 	identObj, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idID, User: user, Auth: auth})
 	nID, _ := inventory.ParseNodeID("lb-node-1")
-	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 
 	// 1. 失败路径：StrictHostKeyChecking=yes 遇未知主机键 -> ErrHostKeyUnknown，暂存不落盘且钉住凭据自动回收。
 	pinRef, _ := secret.NewRef("vault", "pending-pin-1")

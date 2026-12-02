@@ -267,8 +267,9 @@ func CompileOptionalExecCommandPlan(planOpt algebraic.Option[execution.CommandPl
 }
 
 // ToAutoTargetNodes 将公开 ResolvedTarget 切片直接转换为 automation.TargetNode：
-// 托管及 OpenSSH 派生目标直接消费解析期快照的不可变 Tags、NodeExecution（不含 Global 兜底，避免反向遮蔽 PlaybookSettings）、
-// Privilege 与 PrivilegePasswordRef，严禁隐式二次 ListNodes 门控与幽灵审计。
+// 托管目标及命中 AdHocRules 的临时目标直接消费解析期快照的不可变 Tags、NodeExecution（含 Profiles 继承且不含 Global 兜底，
+// 避免反向遮蔽 PlaybookSettings）、Privilege 与 PrivilegePasswordRef，并按与 resolver/selection.go 对齐的策略主体集合填充
+// PolicySubjects（防止非 22 端口合成 NodeID 或大写域名绕过 guardrail.node_overrides），严禁隐式二次 ListNodes 门控与幽灵审计。
 func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -282,9 +283,15 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 		if err != nil {
 			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", t.NodeID()))
 		}
-		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: t.Plan()}
+		spec := ucauto.TargetNodeSpec{
+			NodeID:         nid,
+			PolicySubjects: buildTargetPolicySubjects(nid, t),
+			Plan:           t.Plan(),
+		}
 		if t.OriginKind().IsPersistedInventory() {
 			spec.Aliases = t.Aliases()
+		}
+		if t.OriginKind().IsPersistedInventory() || t.MatchedAdHocProfile().IsSome() {
 			spec.Tags, spec.DefaultProfile = t.EffectiveTags(), t.NodeExecution()
 			spec.Privilege, spec.PrivilegePasswordRef = t.Privilege(), t.PrivilegePasswordRef()
 		}
@@ -295,6 +302,39 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 		out = append(out, tn)
 	}
 	return out, nil
+}
+
+// buildTargetPolicySubjects 计算送入 Gate OperationBinding.NodeIDs 的策略求值主体列表（与 resolver/selection.go 对齐）：
+//   - 持久化节点（OriginManaged）恒返回 [CanonicalNodeID]；
+//   - 非持久化节点聚合合成 NodeID、小写/原始 NodeLabel、末跳 OriginalHost 与规范 EndpointHost（及可选冻结 ResolvedEndpointHost），
+//     经 security.IsValidNodeID 过滤并确定性去重，确保预解析传入 BatchExec/Playbook 的非 22 端口 AdHoc 目标不会漏命中 guardrail.node_overrides。
+func buildTargetPolicySubjects(nid inventory.NodeID, t ucinv.ResolvedTarget) []string {
+	if t.OriginKind().IsPersistedInventory() {
+		return []string{nid.String()}
+	}
+	seen := make(map[string]bool, 6)
+	out := make([]string, 0, 6)
+	appendValid := func(cand string) {
+		if cand == "" || seen[cand] || !security.IsValidNodeID(cand) {
+			return
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+	appendValid(nid.String())
+	appendValid(strings.ToLower(t.NodeID()))
+	appendValid(t.NodeID())
+	if hops := t.Plan().Hops().Slice(); len(hops) > 0 {
+		last := hops[len(hops)-1]
+		orig := last.OriginalHost().String()
+		appendValid(strings.ToLower(orig))
+		appendValid(orig)
+		appendValid(last.Endpoint().Host().String())
+		if rep, ok := last.ResolvedEndpoint().Get(); ok {
+			appendValid(rep.Host().String())
+		}
+	}
+	return out
 }
 
 func hasTransferPrivSubField(priv uctrans.PrivilegeOptions) bool {

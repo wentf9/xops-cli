@@ -15,6 +15,7 @@ import (
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -45,7 +46,7 @@ func NewForwardBindOptions(s ForwardBindOptionsSpec) (ForwardBindOptions, error)
 	return mapRes(ports.NewForwardBindOptions(s))
 }
 
-// ForwardBindOptionsFromPolicy 将已折叠四层 OpenSSH 策略投影为不可变 ForwardBindOptions，
+// ForwardBindOptionsFromPolicy 将已折叠四层选项策略投影为不可变 ForwardBindOptions，
 // 供 cmdssh 与 muxdaemon 单源复用（覆盖 GatewayPorts / StreamLocalBindUnlink / StreamLocalBindMask / AddressFamily）。
 func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ForwardBindOptions, error) {
 	return engineutil.ForwardBindOptionsFromPolicy(pol)
@@ -146,6 +147,7 @@ func NewFileLogTarget(p pathalg.RemotePath) (LogTarget, error) {
 	return mapRes(ucobs.NewFileLogTarget(p))
 }
 func NewDockerLogTarget(c string) (LogTarget, error) { return mapRes(ucobs.NewDockerLogTarget(c)) }
+func ParseAssetKind(raw string) (AssetKind, error)   { return mapRes(resolver.ParseAssetKind(raw)) }
 
 // NewApprovalSubmission 校验用户审批判定、信封 SHA-256 摘要与可选完整信封，构造公开 ApprovalSubmission。
 func NewApprovalSubmission(verdict security.Verdict, envelopeDigest security.Digest, envelope algebraic.Option[security.ApprovalEnvelope], comment string) (ApprovalSubmission, error) {
@@ -236,7 +238,6 @@ var (
 	ErrCorruptData              = engineutil.ErrCorruptData
 	ErrLimitExceeded            = engineutil.ErrLimitExceeded
 	ErrUnsupported              = engineutil.ErrUnsupported
-	ErrCanonicalizeFailed       = engineutil.ErrCanonicalizeFailed
 	ErrAmbiguousTarget          = engineutil.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = engineutil.ErrEscapeDisconnected
 )
@@ -245,7 +246,7 @@ func zeroVal[T any]() T                       { return engineutil.ZeroVal[T]() }
 func mapRes[T any](v T, err error) (T, error) { return engineutil.MapRes(v, err) }
 func mapEngineError(err error) error          { return engineutil.MapEngineError(err) }
 
-// ReferenceConflict 封装因仍被其他资产反向引用或 5 位置/Pending 凭据占用而拒绝删除的只读结构化冲突详情（零明文）；零值恒无效。
+// ReferenceConflict 封装因仍被其他资产反向引用或 6 位置/Pending 凭据占用而拒绝删除的只读结构化冲突详情（零明文）；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -256,7 +257,7 @@ type ReferenceConflict struct {
 	valid              bool
 }
 
-// ExtractReferenceConflict 从任意 Engine 返回的 error 链中提取资产反向引用或 5 位置/Pending 凭据引用冲突详情。
+// ExtractReferenceConflict 从任意 Engine 返回的 error 链中提取资产反向引用或 6 位置/Pending 凭据引用冲突详情。
 func ExtractReferenceConflict(err error) (ReferenceConflict, bool) {
 	if data, ok := engineutil.ExtractRefConflictData(err); ok {
 		return ReferenceConflict{

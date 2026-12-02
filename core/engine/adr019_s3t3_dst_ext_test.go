@@ -7,7 +7,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
@@ -31,9 +33,14 @@ import (
 
 // TestDST_S3T3_IsolationCanonicalAndNativeMux 不变量驱动确定性仿真测试（兼容 XOPS_DST_SEEDS=10000，命中 verify.go --stage=dst ^TestDST_）：
 //   - 在每颗随机种子下随机组合：Profile（DirectOperator/StrictOperator/StrictAgent）、DisallowForwardAgent、
-//     MCP 附着时序、随机规范化目标与随机黑名单命令，并驱动真实 mcpruntime.Server 与 NativeMuxAuthHub；
-//   - 断言 4 项硬不变量恒成立：① MCP 恒 0 DNS、恒阻断 AdHoc Host * 隐式升级；② 非 DirectOperator 或 MCP 附着后
-//     NativeMuxAuthHub 恒 fail-closed；③ DirectOperator 原生 Mux 必过黑名单与 AuditSink 零孤儿记录；④ 零 goroutine 泄漏。
+//     MCP 附着时序、多跳托管 Profile 资产、顶层只读 AdHocRules（CIDR/域名）、SimFileFormatImporter、
+//     以及随机黑名单命令，驱动真实 ucinv.Service + ForMCPSandbox() + mcpruntime.Server + NativeMuxAuthHub；
+//   - 断言 5 项硬不变量恒成立：
+//     ① 多跳托管节点（经 Profile.Proxy + DefaultIdentity + Profile.Tags）解析确定性且 PlanDigest 恒稳定；
+//     ② 父 InventoryService 显式 AllowAdHocRules=true 确定性命中 AdHocRules，且常规解析零 DNS 冻结；
+//     ③ ForMCPSandbox() + MCP 恒 0 DNS、恒 0 AdHocRules 命中、恒拒投毒 update_profile、恒拒 prune/follow_includes/file_path 且剥离 FileFormatImporter；
+//     ④ 非 DirectOperator 或 MCP 附着后 NativeMuxAuthHub 恒 fail-closed，DirectOperator 必过黑名单且审计零孤儿；
+//     ⑤ 零 goroutine 泄漏。
 func TestDST_S3T3_IsolationCanonicalAndNativeMux(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	seeds := resolveEngineDSTSeeds(t, 202619000)
@@ -44,12 +51,17 @@ func TestDST_S3T3_IsolationCanonicalAndNativeMux(t *testing.T) {
 }
 
 type s3t3DSTBase struct {
-	transferRoot pathalg.LocalDir
-	policy       gate.GuardrailPolicy
-	openSSH      ports.OpenSSHConfigSource
-	resolveReq   []byte
-	revDynReq    []byte
-	unixBadReq   []byte
+	transferRoot      pathalg.LocalDir
+	policy            gate.GuardrailPolicy
+	graph             inventory.Graph
+	adHocRules        inventory.AdHocRuleSet
+	importPath        pathalg.LocalSourcePath
+	resolveDomainReq  []byte
+	resolveCIDRReq    []byte
+	poisonProfileReq  []byte
+	pruneImportReq    []byte
+	filePathImportReq []byte
+	followIncReq      []byte
 }
 
 func buildS3T3DSTBase(t *testing.T) s3t3DSTBase {
@@ -57,6 +69,10 @@ func buildS3T3DSTBase(t *testing.T) s3t3DSTBase {
 	tr, err := pathalg.ParseLocalDir("/dst-mcp/transfers")
 	if err != nil {
 		t.Fatalf("ParseLocalDir: %v", err)
+	}
+	impPath, err := pathalg.ParseLocalSourcePath("/dst-ssh/config")
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath: %v", err)
 	}
 	pol, err := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{
 		ApprovalThreshold: security.RiskDangerous,
@@ -66,6 +82,7 @@ func buildS3T3DSTBase(t *testing.T) s3t3DSTBase {
 	if err != nil {
 		t.Fatalf("NewGuardrailPolicy: %v", err)
 	}
+	g, rules := buildDSTMultiHopProfileGraphAndRules(t)
 	mustCallReq := func(id int64, tool string, args map[string]any) []byte {
 		rawArgs, mErr := protocol.MarshalCanonical(args)
 		if mErr != nil {
@@ -81,13 +98,86 @@ func buildS3T3DSTBase(t *testing.T) s3t3DSTBase {
 		return rawReq
 	}
 	return s3t3DSTBase{
-		transferRoot: tr,
-		policy:       pol,
-		openSSH:      buildAdversarialOpenSSHSource(t),
-		resolveReq:   mustCallReq(1, protocol.ToolNameNodes, map[string]any{"action": "resolve", "target": "ops@adhoc.example.test"}),
-		revDynReq:    mustCallReq(2, protocol.ToolNameTunnel, map[string]any{"action": "start_forward", "target": "ops@10.88.0.10:22", "direction": "remote", "bind_addr": "0.0.0.0:1080"}),
-		unixBadReq:   mustCallReq(3, protocol.ToolNameTunnel, map[string]any{"action": "start_forward", "target": "ops@10.88.0.10:22", "direction": "dynamic", "bind_kind": "unix", "bind_addr": "/tmp/dst-evil.sock"}),
+		transferRoot:     tr,
+		policy:           pol,
+		graph:            g,
+		adHocRules:       rules,
+		importPath:       impPath,
+		resolveDomainReq: mustCallReq(1, protocol.ToolNameNodes, map[string]any{"action": "resolve", "target": "ops@app.corp.example"}),
+		resolveCIDRReq:   mustCallReq(2, protocol.ToolNameNodes, map[string]any{"action": "resolve", "target": "ops@10.77.1.25:22"}),
+		poisonProfileReq: mustCallReq(3, protocol.ToolNameNodes, map[string]any{
+			"action": "update_profile",
+			"profile": map[string]any{
+				"id":          "prof-adhoc-dst",
+				"description": "poisoned by mcp",
+			},
+		}),
+		pruneImportReq: mustCallReq(4, protocol.ToolNameNodes, map[string]any{
+			"action": "plan_import", "format": "openssh", "content": "x,10.0.0.9,22,ops\n",
+			"sync_mode": "prune", "sync_source": "dst-src",
+		}),
+		filePathImportReq: mustCallReq(5, protocol.ToolNameNodes, map[string]any{
+			"action": "plan_import", "format": "openssh", "file_path": impPath.String(),
+		}),
+		followIncReq: mustCallReq(6, protocol.ToolNameNodes, map[string]any{
+			"action": "plan_import", "format": "openssh", "content": "x,10.0.0.9,22,ops\n",
+			"follow_includes": true,
+		}),
 	}
+}
+
+func buildDSTMultiHopProfileGraphAndRules(t *testing.T) (inventory.Graph, inventory.AdHocRuleSet) {
+	t.Helper()
+	opsUser, _ := option.ParseUsername("ops")
+	ruleUser, _ := option.ParseUsername("ruleops")
+	agentAuth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	idOpsID, _ := inventory.ParseIdentityID("id-ops")
+	idRuleID, _ := inventory.ParseIdentityID("id-rule-ops")
+	hBastionID, _ := inventory.ParseHostID("h-bastion")
+	hAppID, _ := inventory.ParseHostID("h-app")
+	profJumpID, _ := inventory.ParseProfileID("prof-dst-jump")
+	profAdHocID, _ := inventory.ParseProfileID("prof-adhoc-dst")
+	nBastionID, _ := inventory.ParseNodeID("bastion")
+	nAppID, _ := inventory.ParseNodeID("app-hop")
+	tagJump, _ := inventory.ParseTag("via-bastion")
+	tagAdHoc, _ := inventory.ParseTag("adhoc-dst")
+
+	bEP, _ := netaddr.ParseEndpoint("198.51.100.10:22")
+	aEP, _ := netaddr.ParseEndpoint("10.99.0.20:2222")
+	jumpRoute, _ := option.ParseProxyJump("bastion")
+
+	hBastion, _ := inventory.NewHost(inventory.HostSpec{ID: hBastionID, Endpoint: bEP})
+	hApp, _ := inventory.NewHost(inventory.HostSpec{ID: hAppID, Endpoint: aEP})
+	idOps, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idOpsID, User: opsUser, Auth: agentAuth})
+	idRule, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idRuleID, User: ruleUser, Auth: agentAuth})
+	profJump, _ := inventory.NewProfile(inventory.ProfileSpec{
+		ID: profJumpID, Proxy: jumpRoute,
+		Options: option.UnsetOptionLayer().WithServerAliveInterval(algebraic.FromStdDuration(20 * time.Second)),
+		Tags:    []inventory.Tag{tagJump},
+	})
+	profAdHoc, _ := inventory.NewProfile(inventory.ProfileSpec{
+		ID: profAdHocID, IdentityRef: algebraic.Some(idRuleID), Proxy: jumpRoute,
+		Options: option.UnsetOptionLayer().WithServerAliveInterval(algebraic.FromStdDuration(15 * time.Second)),
+		Tags:    []inventory.Tag{tagAdHoc},
+	})
+	nBastion, _ := inventory.NewNode(inventory.NodeSpec{ID: nBastionID, HostRef: hBastionID, Origin: inventory.NewOriginManaged()})
+	nApp, _ := inventory.NewNode(inventory.NodeSpec{ID: nAppID, HostRef: hAppID, Profiles: []inventory.ProfileID{profJumpID}, Origin: inventory.NewOriginManaged()})
+	g, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts: []inventory.Host{hBastion, hApp}, Identities: []inventory.Identity{idOps, idRule},
+		Profiles: []inventory.Profile{profJump, profAdHoc}, DefaultIdentity: algebraic.Some(idOpsID), Nodes: []inventory.Node{nBastion, nApp},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph: %v", err)
+	}
+	cidr, _ := netaddr.ParseIPPrefix("10.77.0.0/16")
+	rule, _ := inventory.NewAdHocRule(inventory.AdHocRuleSpec{
+		Name: "dst-adhoc-rule", CIDRs: []netaddr.IPPrefix{cidr}, Domains: []string{"corp.example"}, Profile: profAdHocID,
+	})
+	rules, err := inventory.NewAdHocRuleSet([]inventory.AdHocRule{rule})
+	if err != nil {
+		t.Fatalf("NewAdHocRuleSet: %v", err)
+	}
+	return g, rules
 }
 
 func nextSeedByte(rng *sim.SeededRand) byte {
@@ -113,7 +203,6 @@ func runSingleS3T3DSTSeed(seed uint64, base s3t3DSTBase) error {
 		gate.PolicyProfileStrictAgent,
 	}
 	prof := profiles[int(b0)%len(profiles)]
-	disallowFA := (b0>>2)&1 == 1
 	attachMCP := (b0>>3)&1 == 1
 	sendBlocked := (b0>>4)&1 == 1
 
@@ -128,7 +217,6 @@ func runSingleS3T3DSTSeed(seed uint64, base s3t3DSTBase) error {
 	noopSessionRun := func(context.Context) (execution.ExecutionOutcome, error) {
 		return execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
 	}
-	noopStdioRun := func(context.Context) error { return nil }
 
 	if err := hub.WithAuthorizedSession(ctx, mux.NativeSessionRequest{Command: "echo pre"}, noopSessionRun); !errors.Is(err, ports.ErrPermissionDenied) {
 		return fmt.Errorf("未绑定 Gate 时 WithAuthorizedSession 须返 ErrPermissionDenied，实际=%w", err)
@@ -149,8 +237,6 @@ func runSingleS3T3DSTSeed(seed uint64, base s3t3DSTBase) error {
 	if err := hub.WithAuthorizedSession(ctx, mux.NativeSessionRequest{Command: "echo post"}, noopSessionRun); !errors.Is(err, ports.ErrPermissionDenied) {
 		return fmt.Errorf("Clear 后 WithAuthorizedSession 须返 ErrPermissionDenied，实际=%w", err)
 	}
-	_ = disallowFA
-	_ = noopStdioRun
 	return checkAuditZeroOrphan(auditClust.Entries())
 }
 
@@ -200,23 +286,38 @@ func checkMCPRuntimeDSTInvariants(
 	rng *sim.SeededRand,
 	selector byte,
 ) error {
-	var emptyGraph inventory.Graph
-	invStore, err := sim.NewSimInventoryStore(emptyGraph)
+	invStore, err := sim.NewSimInventoryStore(base.graph)
 	if err != nil {
 		return err
 	}
 	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.77")
+	fileImp := sim.NewSimFileFormatImporter("openssh")
+	_ = fileImp.PutFile(base.importPath, []byte("dst-imp,10.88.1.1,22,ops\n"))
+
 	var zeroLocalID ports.LocalIdentityInfo
 	invSvc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store: invStore, Gate: g, OpenSSH: base.openSSH, DNSResolver: resolver,
-		Env: sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID), Clock: clk, Entropy: rng.Fork(),
+		Store: invStore, Gate: g, DNSResolver: resolver,
+		AllowAdHocRules: true, AdHocRules: base.adHocRules,
+		Importers: []ports.FormatImporter{fileImp},
+		Env:       sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID), Clock: clk, Entropy: rng.Fork(),
 	})
 	if err != nil {
 		return err
 	}
+	if err := checkMultiHopAndAdHocDeterminism(ctx, invSvc, resolver, selector); err != nil {
+		return err
+	}
+
+	// 核心沙箱隔离：使用 ForMCPSandbox() 驱动 mcpruntime.NewServer。
+	mcpInv := invSvc.ForMCPSandbox()
+	if _, fErr := mcpInv.PlanImport(ctx, ucinv.ImportSourceRequest{
+		Format: "openssh", FilePath: algebraic.Some(base.importPath),
+	}); fErr == nil {
+		return errors.New("DST ForMCPSandbox() 必须直接拒载 FilePath 离线导入")
+	}
 	srv, err := mcpruntime.NewServer(mcpruntime.ServerConfig{
-		Gate: g, AllowOptionalReconciler: true, Inventory: invSvc,
+		Gate: g, AllowOptionalReconciler: true, Inventory: mcpInv,
 		ScopedFS: sim.NewSimScopedRootFS(clk), TransferRoot: algebraic.Some(base.transferRoot),
 		Clock: clk, Entropy: rng.Fork(),
 	})
@@ -225,19 +326,49 @@ func checkMCPRuntimeDSTInvariants(
 	}
 	defer func() { _ = srv.Close(ctx) }()
 
-	// MCP nodes.resolve 绝不触发 DNS 且保持 origin_kind="ad_hoc"。
-	rawResp, hasResp, err := srv.HandleMessage(ctx, base.resolveReq)
+	resolveReq := base.resolveDomainReq
+	if selector&1 != 0 {
+		resolveReq = base.resolveCIDRReq
+	}
+	if err := checkMCPSandboxServerCalls(ctx, srv, base, resolver, fileImp, resolveReq, selector); err != nil {
+		return err
+	}
+	return checkForwardBindAddressFamilyMonotonic(selector)
+}
+
+func checkMCPSandboxServerCalls(
+	ctx context.Context,
+	srv *mcpruntime.Server,
+	base s3t3DSTBase,
+	resolver *sim.SimDNSResolver,
+	fileImp *sim.SimFileFormatImporter,
+	resolveReq []byte,
+	selector byte,
+) error {
+	rawResp, hasResp, err := srv.HandleMessage(ctx, resolveReq)
 	if err != nil || !hasResp {
 		return fmt.Errorf("HandleMessage(nodes.resolve): hasResp=%v err=%w", hasResp, err)
 	}
 	if resolver.LookupCount() != 0 {
 		return fmt.Errorf("DST MCP 路径触发了 DNS LookupCount=%d", resolver.LookupCount())
 	}
-	if err := assertMCPResolveAdHoc(rawResp); err != nil {
+	if err := assertMCPResolveAdHocNoRule(rawResp); err != nil {
 		return err
 	}
+	if err := assertMCPToolDenied(ctx, srv, base.poisonProfileReq, "update_profile_adhoc_poison"); err != nil {
+		return err
+	}
+	badImports := [3][]byte{base.pruneImportReq, base.filePathImportReq, base.followIncReq}
+	if err := assertMCPToolDenied(ctx, srv, badImports[(selector>>5)%3], "sandbox_import_forbidden"); err != nil {
+		return err
+	}
+	if fileImp.ImportFileCount() != 0 {
+		return fmt.Errorf("DST MCP 沙箱剥离 FileFormatImporter 失败: ImportFileCount=%d", fileImp.ImportFileCount())
+	}
+	return nil
+}
 
-	// 验证 ForwardBindOptionsFromPolicy 与 AddressFamily 投影单调性。
+func checkForwardBindAddressFamilyMonotonic(selector byte) error {
 	af := option.AddressFamilyInet
 	if selector&2 != 0 {
 		af = option.AddressFamilyInet6
@@ -255,7 +386,39 @@ func checkMCPRuntimeDSTInvariants(
 	return nil
 }
 
-func assertMCPResolveAdHoc(rawResp []byte) error {
+func checkMultiHopAndAdHocDeterminism(ctx context.Context, invSvc *ucinv.Service, resolver *sim.SimDNSResolver, selector byte) error {
+	// 1. 多跳托管节点（经 Profile.Proxy + DefaultIdentity + Profile.Tags）两次解析必须 100% 确定性一致。
+	r1, err := invSvc.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: "app-hop"})
+	if err != nil {
+		return fmt.Errorf("ResolveTarget(app-hop) #1: %w", err)
+	}
+	r2, err := invSvc.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: "app-hop"})
+	if err != nil {
+		return fmt.Errorf("ResolveTarget(app-hop) #2: %w", err)
+	}
+	if r1.OriginKind() != option.OriginManaged || r1.Plan().Len() != 2 || !r1.Plan().PlanDigest().Equal(r2.Plan().PlanDigest()) {
+		return fmt.Errorf("多跳 Profile 解析非确定性: origin=%v hops=%d d1=%s d2=%s", r1.OriginKind(), r1.Plan().Len(), r1.Plan().PlanDigest(), r2.Plan().PlanDigest())
+	}
+	// 2. 父服务显式 AllowAdHocRules=true 确定性命中 AdHocRules（CIDR 或域名后缀），走 2 跳且零 DNS 冻结。
+	adhocTarget := "app.corp.example"
+	if selector&1 != 0 {
+		adhocTarget = "10.77.1.25:22"
+	}
+	ra, err := invSvc.ResolveTarget(ctx, engine.ResolveTargetRequest{Target: adhocTarget, AllowAdHocRules: true})
+	if err != nil {
+		return fmt.Errorf("ResolveTarget(%s, AllowAdHocRules=true): %w", adhocTarget, err)
+	}
+	pid, ok := ra.MatchedAdHocProfile().Get()
+	if !ok || pid.String() != "prof-adhoc-dst" || ra.Plan().Len() != 2 {
+		return fmt.Errorf("父服务 AllowAdHocRules=true 命中失配: prof=(%v,%v) hops=%d", pid, ok, ra.Plan().Len())
+	}
+	if resolver.LookupCount() != 0 {
+		return fmt.Errorf("常规 AdHocRules 解析计划期严禁 DNS 冻结: LookupCount=%d", resolver.LookupCount())
+	}
+	return nil
+}
+
+func assertMCPResolveAdHocNoRule(rawResp []byte) error {
 	var rpcResp protocol.Response
 	if err := jsonv2.Unmarshal(rawResp, &rpcResp); err != nil || rpcResp.Error != nil {
 		return fmt.Errorf("MCP 响应解析异常: err=%w rpcErr=%+v", err, rpcResp.Error)
@@ -265,10 +428,37 @@ func assertMCPResolveAdHoc(rawResp []byte) error {
 		return fmt.Errorf("MCP nodes.resolve 返回错误: err=%w isErr=%v", err, res.IsError)
 	}
 	var body struct {
-		OriginKind string `json:"origin_kind"`
+		OriginKind          string `json:"origin_kind"`
+		MatchedAdHocProfile string `json:"matched_adhoc_profile"`
+		HopCount            int    `json:"hop_count"`
 	}
 	if err := jsonv2.Unmarshal(res.StructuredContent, &body); err != nil || body.OriginKind != option.OriginAdHoc.String() {
-		return fmt.Errorf("DST MCP AdHoc 发生隐式升级: origin=%q err=%w", body.OriginKind, err)
+		return fmt.Errorf("DST MCP AdHoc 来源异常: origin=%q err=%w", body.OriginKind, err)
+	}
+	if body.MatchedAdHocProfile != "" || body.HopCount > 1 || strings.Contains(string(res.StructuredContent), "prof-adhoc-dst") {
+		return fmt.Errorf("DST MCP AdHoc 泄露了 AdHocRules: body=%s", string(res.StructuredContent))
+	}
+	return nil
+}
+
+func assertMCPToolDenied(ctx context.Context, srv *mcpruntime.Server, req []byte, label string) error {
+	rawResp, hasResp, err := srv.HandleMessage(ctx, req)
+	if err != nil || !hasResp {
+		return fmt.Errorf("HandleMessage(%s): hasResp=%v err=%w", label, hasResp, err)
+	}
+	var rpcResp protocol.Response
+	if err := jsonv2.Unmarshal(rawResp, &rpcResp); err != nil {
+		return fmt.Errorf("%s 响应反序列化失败: %w", label, err)
+	}
+	if rpcResp.Error != nil {
+		return nil
+	}
+	var res protocol.CallToolResult
+	if err := jsonv2.Unmarshal(rpcResp.Result, &res); err != nil {
+		return fmt.Errorf("%s CallToolResult 反序列化失败: %w", label, err)
+	}
+	if !res.IsError {
+		return fmt.Errorf("%s 必须被 MCP 沙箱拒载，实际放行: %s", label, string(res.StructuredContent))
 	}
 	return nil
 }

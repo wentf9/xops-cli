@@ -11,8 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 )
 
-// TestSynthesizeTargetNodeID_PersistedOriginsPreserveRealNodeID 验证 OriginManaged 与 OriginOpenSSHDerived
-// 在非默认端口（如 2222）下均严格保留真实 NodeID，绝不退化为 adhoc-* 绕过护栏与排除规则。
+// TestSynthesizeTargetNodeID_PersistedOriginsPreserveRealNodeID 验证 OriginManaged
+// 在非默认端口（如 2222）下严格保留真实 NodeID，而 OriginAdHoc 合成规范 adhoc 标识，绝不绕过护栏与排除规则。
 func TestSynthesizeTargetNodeID_PersistedOriginsPreserveRealNodeID(t *testing.T) {
 	ep, err := netaddr.ParseEndpoint("10.88.0.1:2222")
 	if err != nil {
@@ -40,10 +40,6 @@ func TestSynthesizeTargetNodeID_PersistedOriginsPreserveRealNodeID(t *testing.T)
 		t.Fatalf("NewSealedConnectionPlan: %v", err)
 	}
 
-	gotDerived, err := toolutil.SynthesizeTargetNodeID("prod-derived-2222", option.OriginOpenSSHDerived, connPlan)
-	if err != nil || gotDerived.String() != "prod-derived-2222" {
-		t.Fatalf("OriginOpenSSHDerived(port 2222) 应保留真实 NodeID: got=%q err=%v", gotDerived, err)
-	}
 	gotManaged, err := toolutil.SynthesizeTargetNodeID("prod-managed-2222", option.OriginManaged, connPlan)
 	if err != nil || gotManaged.String() != "prod-managed-2222" {
 		t.Fatalf("OriginManaged(port 2222) 应保留真实 NodeID: got=%q err=%v", gotManaged, err)

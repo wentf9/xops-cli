@@ -20,9 +20,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/wentf9/xops-cli/core/conc"
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -398,23 +395,6 @@ func sendChannelExitStatus(ch ssh.Channel, code uint32) {
 	var payload [4]byte
 	binary.BigEndian.PutUint32(payload[:], code)
 	_, _ = ch.SendRequest("exit-status", false, payload[:])
-}
-
-// mapOpenSSHSource 是供集成测试使用的内存 ports.OpenSSHConfigSource 桩。
-type mapOpenSSHSource struct {
-	hosts []ports.OpenSSHVirtualHost
-	tiers map[string]option.OptionLayer
-}
-
-func (m *mapOpenSSHSource) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return append([]ports.OpenSSHVirtualHost(nil), m.hosts...), nil
-}
-
-func (m *mapOpenSSHSource) ResolveTier4(_ context.Context, orig option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
-	if layer, ok := m.tiers[orig.String()]; ok {
-		return layer, nil
-	}
-	return option.UnsetOptionLayer(), nil
 }
 
 // faultInjectAuditSink 包装真实 AuditSink，按需在 AuditPhaseFinalized 注入 AuditPostWriteError，

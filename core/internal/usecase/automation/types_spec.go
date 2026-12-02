@@ -6,8 +6,8 @@
 //     评估期内存借用 CommandTexts 护栏黑名单通道与确定性排序聚合报告；严格遵循 gate.WithAuthorized 包裹 pool.WithLease、
 //     严分 OutcomeNotStarted 与 OutcomeUnknown（绝不重试并忠实上报 AuditOutcomeUnknown）并在 Gate Halted 熔断态立即拒绝执行；
 //   - Playbook vNext 判别式 AST 执行器（RunPlaybook）：穷尽分派 shell / script / copy / template / ensure 五类封闭动作，
-//     支持顶层 settings（concurrency / timeout / execution / privilege）、6 级 execution 继承链
-//     （CLI > Playbook step > Playbook settings > Node > Global > server）、StepShell/StepScript 提权与 auto 探测、
+//     支持顶层 settings（concurrency / timeout / execution / privilege）、7 级 execution 继承链
+//     （CLI > Playbook step > Playbook settings > Node > Profiles > Global > server）、StepShell/StepScript 提权与 auto 探测、
 //     普通步骤确定性安全重试（OutcomeUnknown 永不重试、EnsureFSM 幂等边界、0 time.Sleep）与 CommandTexts 黑名单校验；
 //     严格驱动纯函数 EnsureFSM 状态机与 FoldPlaybookReport 确定性折叠；两步审批绑定 100% 由显式入参确定、零门控前抽熵漂移；
 //     copy / template / script 严守双模态本地 FS 隔离（MCP 路径缺席 OperatorReadFS 即 Fail-Closed，沙箱源与输出经 ScopedRootFS），
@@ -90,7 +90,7 @@ type ServiceConfig struct {
 	SystemBus            *events.SystemBus                         // 可选：非阻塞诊断总线
 	DiagnosticSink       ports.DiagnosticSink                      // 可选：ADR-019 C3 无锁脱敏诊断输出端口（Playbook/MCP ForwardAgent 裁剪告警）
 	DisallowForwardAgent bool                                      // 可选：物理禁止 Agent 转发（MCP 视图置 true；Playbook 路径恒执行裁剪与显式拒绝）
-	DefaultExecution     algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（6 级继承链 Global 层）
+	DefaultExecution     algebraic.Option[execution.LaunchProfile] // 可选：全局默认远端启动配置（7 级继承链 Global 层）
 	DefaultConcurrency   int                                       // 可选：默认并发度（0 默认 8，上限 64）
 	MaxScriptBytes       int64                                     // 可选：脚本文件字节上限（0 默认 4 MiB，上限 16 MiB）
 	MaxTemplateBytes     int64                                     // 可选：模板文件字节上限（0 默认 4 MiB，上限 16 MiB）
@@ -200,10 +200,10 @@ func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
 type BatchExecRequest struct {
 	Targets                 []TargetNode
 	Selector                algebraic.Option[playbook.TargetSelector]
-	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：统一四级选择器与零 DNS 排除请求（优先于 Selector）
+	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：统一多目标选择器与零 DNS 排除请求（优先于 Selector）
 	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowAdHocRules         bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
 	ExcludeNodes            []inventory.NodeID
 	ExcludeTags             []inventory.Tag
 	Command                 execution.CommandPlan
@@ -370,8 +370,8 @@ type PlaybookRequest struct {
 	Targets                 []TargetNode
 	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：CLI/MCP 显式目标与排除覆写请求（强制叠加 Playbook 内置排除）
 	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowAdHocRules         bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
 	DefaultProfile          algebraic.Option[execution.LaunchProfile]
 	Privilege               algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegePasswordRef    algebraic.Option[secret.Ref]

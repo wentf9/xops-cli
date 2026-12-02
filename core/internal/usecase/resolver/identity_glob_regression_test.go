@@ -53,9 +53,9 @@ func makeStubPlanWithOrig(t *testing.T, nodeLabel, origRaw, userRaw, epRaw strin
 }
 
 // TestResolveSelection_PolicySubjectsAndNonPersistedSlotCollisions 覆盖身份三元模型与非持久化槽位防碰撞：
-//  1. 持久化节点（OriginManaged / OriginOpenSSHDerived）PolicySubjects 恒为 [CanonicalNodeID]；
-//  2. 非持久化节点 PolicySubjects 聚合并去重 [SlotNodeID, lower/raw NodeLabel, OriginalHost, CanonicalEndpointHost]；
-//  3. OpenSSH 虚拟主机不同端口（jump:22 vs jump:2222）不得同时合成为 "jump"；
+//  1. 持久化节点（OriginManaged）PolicySubjects 恒为 [CanonicalNodeID]；
+//  2. 非持久化节点（OriginAdHoc）PolicySubjects 聚合并去重 [SlotNodeID, lower/raw NodeLabel, OriginalHost, CanonicalEndpointHost]；
+//  3. 同标签非持久化主机不同端口（jump:22 vs jump:2222）不得同时合成为 "jump"，且均采用 "adhoc-" 前缀（无 "ssh-" 分支）；
 //  4. 大小写敏感 POSIX 用户名（Alice@10.9.0.1 vs alice@10.9.0.1 vs ALICE@10.9.0.1）附加确定性哈希永不碰撞；
 //  5. 不同标签解析至同一非 22 端点但不同用户时按规范端点分组触发 forceUser，永不静默碰撞丢目标。
 func TestResolveSelection_PolicySubjectsAndNonPersistedSlotCollisions(t *testing.T) {
@@ -64,7 +64,7 @@ func TestResolveSelection_PolicySubjectsAndNonPersistedSlotCollisions(t *testing
 	stub := makeIdentityCollisionStub(t)
 
 	assertPersistedPolicySubjects(t, ctx, g, stub)
-	assertOpenSSHVirtualPortDisambiguation(t, ctx, g, stub)
+	assertAdHocPortDisambiguation(t, ctx, g, stub)
 	assertCaseSensitivePOSIXUserDisambiguation(t, ctx, g, stub)
 	assertSameNon22EndpointDistinctLabelsDisambiguation(t, ctx, g, stub)
 }
@@ -75,12 +75,12 @@ func makeIdentityCollisionStub(t *testing.T) resolver.TargetResolveFunc {
 		switch spec {
 		case "web-1":
 			return resolver.ResolvedTargetSummary{NodeLabel: "web-1", OriginKind: option.OriginManaged, Plan: makeStubPlan(t, "web-1", "ops", "10.0.0.2:22", option.OriginManaged)}, nil
-		case "derived-1":
-			return resolver.ResolvedTargetSummary{NodeLabel: "derived-1", OriginKind: option.OriginOpenSSHDerived, Plan: makeStubPlan(t, "derived-1", "ops", "10.0.0.3:22", option.OriginOpenSSHDerived)}, nil
+		case "db-ops":
+			return resolver.ResolvedTargetSummary{NodeLabel: "db-ops", OriginKind: option.OriginManaged, Plan: makeStubPlan(t, "db-ops", "ops", "10.0.0.1:22", option.OriginManaged)}, nil
 		case "jump:22":
-			return resolver.ResolvedTargetSummary{NodeLabel: "jump", OriginKind: option.OriginOpenSSHVirtual, Plan: makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:22", option.OriginOpenSSHVirtual)}, nil
+			return resolver.ResolvedTargetSummary{NodeLabel: "jump", OriginKind: option.OriginAdHoc, Plan: makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:22", option.OriginAdHoc)}, nil
 		case "jump:2222":
-			return resolver.ResolvedTargetSummary{NodeLabel: "jump", OriginKind: option.OriginOpenSSHVirtual, Plan: makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:2222", option.OriginOpenSSHVirtual)}, nil
+			return resolver.ResolvedTargetSummary{NodeLabel: "jump", OriginKind: option.OriginAdHoc, Plan: makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:2222", option.OriginAdHoc)}, nil
 		case "Alice@10.9.0.1":
 			return resolver.ResolvedTargetSummary{NodeLabel: "10.9.0.1", OriginKind: option.OriginAdHoc, Plan: makeStubPlan(t, "10.9.0.1", "Alice", "10.9.0.1:22", option.OriginAdHoc)}, nil
 		case "alice@10.9.0.1":
@@ -99,7 +99,7 @@ func makeIdentityCollisionStub(t *testing.T) resolver.TargetResolveFunc {
 
 func assertPersistedPolicySubjects(t *testing.T, ctx context.Context, g inventory.Graph, stub resolver.TargetResolveFunc) {
 	t.Helper()
-	res, err := resolver.ResolveSelection(ctx, g, resolver.SelectionRequest{Targets: []string{"web-1", "derived-1"}}, stub)
+	res, err := resolver.ResolveSelection(ctx, g, resolver.SelectionRequest{Targets: []string{"web-1", "db-ops"}}, stub)
 	if err != nil || len(res.Items()) != 2 {
 		t.Fatalf("持久化节点选择失败: items=%+v err=%v", res.Items(), err)
 	}
@@ -110,7 +110,7 @@ func assertPersistedPolicySubjects(t *testing.T, ctx context.Context, g inventor
 	}
 }
 
-func assertOpenSSHVirtualPortDisambiguation(t *testing.T, ctx context.Context, g inventory.Graph, stub resolver.TargetResolveFunc) {
+func assertAdHocPortDisambiguation(t *testing.T, ctx context.Context, g inventory.Graph, stub resolver.TargetResolveFunc) {
 	t.Helper()
 	res, err := resolver.ResolveSelection(ctx, g, resolver.SelectionRequest{Targets: []string{"jump:22", "jump:2222"}}, stub)
 	if err != nil || len(res.Items()) != 2 {
@@ -120,13 +120,16 @@ func assertOpenSSHVirtualPortDisambiguation(t *testing.T, ctx context.Context, g
 		t.Fatalf("jump:22 与 jump:2222 槽位 ID 发生碰撞: %s", res.Items()[0].NodeID)
 	}
 	for _, it := range res.Items() {
+		if strings.HasPrefix(it.NodeID.String(), "ssh-") {
+			t.Fatalf("ADR-021 移除 OpenSSH 虚拟主机后不得产出 ssh- 合成前缀: %s", it.NodeID)
+		}
 		if !slices.Contains(it.PolicySubjects, "jump") || !slices.Contains(it.PolicySubjects, "10.10.1.5") || !slices.Contains(it.PolicySubjects, it.NodeID.String()) {
 			t.Fatalf("jump 槽位 %s PolicySubjects 缺少主体: %v", it.NodeID, it.PolicySubjects)
 		}
 	}
-	nidSingle2222, err := resolver.SynthesizeTargetNodeID("jump", option.OriginOpenSSHVirtual, makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:2222", option.OriginOpenSSHVirtual))
-	if err != nil || !strings.Contains(nidSingle2222.String(), "2222") {
-		t.Fatalf("非 22 端口 OpenSSH 虚拟主机必须带端口后缀: got=%q err=%v", nidSingle2222, err)
+	nidSingle2222, err := resolver.SynthesizeTargetNodeID("jump", option.OriginAdHoc, makeStubPlanWithOrig(t, "jump", "jump", "ops", "10.10.1.5:2222", option.OriginAdHoc))
+	if err != nil || !strings.HasPrefix(nidSingle2222.String(), "adhoc-") || !strings.Contains(nidSingle2222.String(), "2222") {
+		t.Fatalf("非 22 端口临时主机必须使用 adhoc- 前缀并带端口后缀: got=%q err=%v", nidSingle2222, err)
 	}
 }
 
@@ -170,8 +173,8 @@ func assertSameNon22EndpointDistinctLabelsDisambiguation(t *testing.T, ctx conte
 // TestResolveSelection_SingleSourceUTF8GlobCompleteExclusionAndWarnings 覆盖单一 UTF-8 Glob 引擎与完整排除：
 //  1. 支持 UTF-8 码点 '?'/'*' 与 '[...]' 字符类/取反，畸形字符类失败关闭返回 ErrInvalidTarget；
 //  2. 方括号 IPv6 排除（如 [2001:db8::1]:2222）不被误判为字符类通配符；
-//  3. collectSummaryNames 涵盖末跳 EndpointHost 与 OriginalHost，使 "10.10.1.*" 与 "*.prod.internal" 精确命中 OpenSSH 虚拟与规范化目标；
-//  4. 命中 OpenSSH/AdHoc 目标的排除表达式不产生误报 unmatched_exclude_node，仅真正未命中项告警；
+//  3. collectSummaryNames 涵盖末跳 EndpointHost 与 OriginalHost，使 "10.10.1.*" 与 "*.prod.internal" 精确命中临时 AdHoc 目标；
+//  4. 命中 AdHoc 目标的排除表达式不产生误报 unmatched_exclude_node，仅真正未命中项告警；
 //  5. mergePlaybookBaseSelector 绝不篡改调用方传入的切片底层数组。
 func TestResolveSelection_SingleSourceUTF8GlobCompleteExclusionAndWarnings(t *testing.T) {
 	ctx := context.Background()
@@ -181,28 +184,28 @@ func TestResolveSelection_SingleSourceUTF8GlobCompleteExclusionAndWarnings(t *te
 		switch spec {
 		case "节点-1":
 			return resolver.ResolvedTargetSummary{
-				NodeLabel: "节点-1", OriginKind: option.OriginOpenSSHVirtual,
-				Plan: makeStubPlanWithOrig(t, "节点-1", "节点-1", "ops", "10.20.0.1:22", option.OriginOpenSSHVirtual),
+				NodeLabel: "节点-1", OriginKind: option.OriginAdHoc,
+				Plan: makeStubPlanWithOrig(t, "节点-1", "节点-1", "ops", "10.20.0.1:22", option.OriginAdHoc),
 			}, nil
 		case "节点-12":
 			return resolver.ResolvedTargetSummary{
-				NodeLabel: "节点-12", OriginKind: option.OriginOpenSSHVirtual,
-				Plan: makeStubPlanWithOrig(t, "节点-12", "节点-12", "ops", "10.20.0.2:22", option.OriginOpenSSHVirtual),
+				NodeLabel: "节点-12", OriginKind: option.OriginAdHoc,
+				Plan: makeStubPlanWithOrig(t, "节点-12", "节点-12", "ops", "10.20.0.2:22", option.OriginAdHoc),
 			}, nil
 		case "virt-ip":
 			return resolver.ResolvedTargetSummary{
-				NodeLabel: "virt-ip", OriginKind: option.OriginOpenSSHVirtual,
-				Plan: makeStubPlanWithOrig(t, "virt-ip", "virt-ip", "ops", "10.10.1.9:22", option.OriginOpenSSHVirtual),
+				NodeLabel: "virt-ip", OriginKind: option.OriginAdHoc,
+				Plan: makeStubPlanWithOrig(t, "virt-ip", "virt-ip", "ops", "10.10.1.9:22", option.OriginAdHoc),
 			}, nil
 		case "app-canon":
 			return resolver.ResolvedTargetSummary{
-				NodeLabel: "app-canon", OriginKind: option.OriginOpenSSHVirtual,
-				Plan: makeStubPlanWithOrig(t, "app-canon", "app-canon", "ops", "app.prod.internal:22", option.OriginOpenSSHVirtual),
+				NodeLabel: "app-canon", OriginKind: option.OriginAdHoc,
+				Plan: makeStubPlanWithOrig(t, "app-canon", "app-canon", "ops", "app.prod.internal:22", option.OriginAdHoc),
 			}, nil
 		case "keep-1":
 			return resolver.ResolvedTargetSummary{
-				NodeLabel: "keep-1", OriginKind: option.OriginOpenSSHVirtual,
-				Plan: makeStubPlanWithOrig(t, "keep-1", "keep-1", "ops", "10.30.0.5:22", option.OriginOpenSSHVirtual),
+				NodeLabel: "keep-1", OriginKind: option.OriginAdHoc,
+				Plan: makeStubPlanWithOrig(t, "keep-1", "keep-1", "ops", "10.30.0.5:22", option.OriginAdHoc),
 			}, nil
 		case "web-1":
 			return resolver.ResolvedTargetSummary{
@@ -247,13 +250,13 @@ func TestResolveSelection_SingleSourceUTF8GlobCompleteExclusionAndWarnings(t *te
 		t.Fatalf("命中 AdHoc 目标的排除项不应误报警告: %+v", res.Warnings())
 	}
 
-	// 2. 命中 OpenSSH 虚拟目标不产生警告，仅真正未命中的拼写错误产出 1 条告警。
+	// 2. 命中 AdHoc 目标不产生警告，仅真正未命中的拼写错误产出 1 条告警。
 	resWarn, err := resolver.ResolveSelection(ctx, g, resolver.SelectionRequest{
 		Targets:      []string{"virt-ip", "keep-1"},
 		ExcludeNodes: []string{"virt-ip", "typo-missing"},
 	}, stub)
 	if err != nil || len(resWarn.Items()) != 1 || resWarn.Items()[0].NodeID.String() != "keep-1" {
-		t.Fatalf("OpenSSH 精确排除异常: items=%+v err=%v", resWarn.Items(), err)
+		t.Fatalf("AdHoc 精确排除异常: items=%+v err=%v", resWarn.Items(), err)
 	}
 	if len(resWarn.Warnings()) != 1 || resWarn.Warnings()[0].Code != "unmatched_exclude_node" || resWarn.Warnings()[0].Subject != "typo-missing" {
 		t.Fatalf("期望仅对 typo-missing 产出 1 条未命中告警，实际=%+v", resWarn.Warnings())

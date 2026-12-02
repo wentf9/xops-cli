@@ -615,7 +615,7 @@ func TestPlaybookInventoryNodePrivilegePropagation(t *testing.T) {
 	})
 	mustOK(t, err, "doasPol")
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Tags: []inventory.Tag{tag},
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: []inventory.Tag{tag},
 		Privilege: algebraic.Some(doasPol), Origin: inventory.NewOriginManaged(),
 	})
 	mustOK(t, err, "NewNode priv")
@@ -623,9 +623,11 @@ func TestPlaybookInventoryNodePrivilegePropagation(t *testing.T) {
 	mustOK(t, err, "store.Load")
 	g := snap.Graph()
 	nextG, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts:      append(g.Hosts(), host),
-		Identities: append(g.Identities(), ident),
-		Nodes:      append(g.Nodes(), node),
+		Hosts:           append(g.Hosts(), host),
+		Identities:      append(g.Identities(), ident),
+		Profiles:        g.Profiles(),
+		DefaultIdentity: g.DefaultIdentity(),
+		Nodes:           append(g.Nodes(), node),
 	})
 	mustOK(t, err, "NewGraph")
 	_, err = rig.store.CommitCAS(context.Background(), snap.Revision(), nextG)

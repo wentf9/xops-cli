@@ -197,7 +197,7 @@ func buildPrivInheritGraph(t *testing.T, passRef secret.Ref) inventory.Graph {
 		Method: inventory.PrivilegePolicySudo, NonInteractive: false,
 	})
 	node, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: idID,
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID),
 		Origin:               inventory.NewOriginManaged(),
 		Privilege:            algebraic.Some(privPol),
 		PrivilegePasswordRef: algebraic.Some(passRef),

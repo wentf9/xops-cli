@@ -25,7 +25,7 @@ type endpointExcludeRule struct {
 //   - 统一复用 core/domain/security.{ValidateGlob,MatchGlob} 单一 UTF-8 码点通配引擎（支持 '*'、'?' 与 '[...]' 字符类），非法语法严格失败关闭；
 //   - 对非通配排除项绝不调用网络 DNS，直接在托管快照上展开全部匹配节点（覆盖 Node.ID/Node.Aliases/Host.ID/Host.Aliases
 //     及同主机 IP/端口的全部兄弟节点，绝不对多用户同 IP 报错 ErrAmbiguousTarget）；
-//   - 同时生成端点/原主机谓词，精确排除 OpenSSH 虚拟与 AdHoc 目标，并跨两阶段追踪命中状态以消除误报 unmatched_exclude_node。
+//   - 同时生成端点/原主机谓词，精确排除临时 AdHoc 目标，并跨两阶段追踪命中状态以消除误报 unmatched_exclude_node。
 type exclusionSet struct {
 	managedNodeIDs map[string]bool
 	globs          []string
@@ -124,7 +124,70 @@ func (es *exclusionSet) expandRuleOnManaged(g inventory.Graph, rule endpointExcl
 
 func managedNodeMatchesGlob(g inventory.Graph, n inventory.Node, glob string) (bool, error) {
 	names := collectManagedNodeNames(g, n)
+	var effUser string
+	if u, ok := effectiveManagedNodeUser(g, n); ok {
+		effUser = u.String()
+	}
+	return matchGlobWithOptionalUser(glob, effUser, names)
+}
+
+func matchGlobWithOptionalUser(glob, effUser string, names []string) (bool, error) {
+	if userGlob, hostGlob, ok := splitUserHostGlob(glob); ok && effUser != "" {
+		uHit, err := security.MatchGlob(userGlob, effUser)
+		if err != nil {
+			return false, domi18n.WrapSentinel(ErrInvalidTarget, err)
+		}
+		if uHit {
+			hHit, hErr := anyNameMatchesGlob(hostGlob, names)
+			if hErr != nil || hHit {
+				return hHit, hErr
+			}
+		}
+	}
 	return anyNameMatchesGlob(glob, names)
+}
+
+func splitUserHostGlob(glob string) (userGlob, hostGlob string, ok bool) {
+	atIdx := findTopLevelAt(glob)
+	if atIdx <= 0 || atIdx >= len(glob)-1 {
+		return "", "", false
+	}
+	return glob[:atIdx], glob[atIdx+1:], true
+}
+
+func findTopLevelAt(glob string) int {
+	inClass, classStart, atIdx := false, 0, -1
+	for i := range len(glob) {
+		switch c := glob[i]; {
+		case inClass:
+			if c == ']' && i > classStart {
+				inClass = false
+			}
+		case c == '[':
+			inClass, classStart = true, i+1
+			if i+1 < len(glob) && (glob[i+1] == '^' || glob[i+1] == '!') {
+				classStart = i + 2
+			}
+		case c == '@':
+			if atIdx >= 0 {
+				return -1
+			}
+			atIdx = i
+		}
+	}
+	return atIdx
+}
+
+func effectiveManagedNodeUser(g inventory.Graph, n inventory.Node) (z option.Username, ok bool) {
+	effID, hasID := g.EffectiveNodeIdentity(n)
+	if !hasID {
+		return z, false
+	}
+	id, found := findIdentityByID(g, effID)
+	if !found {
+		return z, false
+	}
+	return id.User(), true
 }
 
 func collectManagedNodeNames(g inventory.Graph, n inventory.Node) []string {
@@ -169,8 +232,8 @@ func managedNodeMatchesRule(g inventory.Graph, n inventory.Node, rule endpointEx
 
 func managedNodeMatchesUserPort(g inventory.Graph, n inventory.Node, h inventory.Host, hasH bool, rule endpointExcludeRule) bool {
 	if u, hasU := rule.user.Get(); hasU {
-		id, ok := findIdentityByID(g, n.IdentityRef())
-		if !ok || !id.User().Equal(u) {
+		effUser, ok := effectiveManagedNodeUser(g, n)
+		if !ok || !effUser.Equal(u) {
 			return false
 		}
 	}
@@ -205,7 +268,7 @@ func hostMatchesRule(h inventory.Host, rule endpointExcludeRule) bool {
 	return ok && h.Endpoint().Host().Equal(ch)
 }
 
-// ExcludesManagedNode 判断托管节点是否被排除（检查已展开节点 ID 与 Node.Tags ∪ Host.Tags）。
+// ExcludesManagedNode 判断托管节点是否被排除（检查已展开节点 ID 与 Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags）。
 func (es *exclusionSet) ExcludesManagedNode(g inventory.Graph, n inventory.Node) bool {
 	if es == nil {
 		return false
@@ -216,8 +279,8 @@ func (es *exclusionSet) ExcludesManagedNode(g inventory.Graph, n inventory.Node)
 	return hasAnyTag(EffectiveNodeTags(g, n), es.excludeTags)
 }
 
-// ExcludesResolvedSummary 判断任意已解析目标（托管 / OpenSSH 虚拟 / AdHoc）是否被排除，
-// 并同步标记命中的端点排除规则，避免对实际命中 OpenSSH/AdHoc 目标的排除表达式误报 unmatched_exclude_node。
+// ExcludesResolvedSummary 判断任意已解析目标（托管 / 临时 AdHoc）是否被排除，
+// 并同步标记命中的端点排除规则，避免对实际命中 AdHoc 目标的排除表达式误报 unmatched_exclude_node。
 func (es *exclusionSet) ExcludesResolvedSummary(nodeID inventory.NodeID, s ResolvedTargetSummary) (bool, error) {
 	if es == nil {
 		return false, nil
@@ -236,8 +299,9 @@ func (es *exclusionSet) matchesAnyGlob(nodeID inventory.NodeID, s ResolvedTarget
 		return false, nil
 	}
 	names := collectSummaryNames(nodeID, s)
+	effUser := lastHopUsername(s)
 	for _, glob := range es.globs {
-		ok, err := anyNameMatchesGlob(glob, names)
+		ok, err := matchGlobWithOptionalUser(glob, effUser, names)
 		if err != nil {
 			return false, err
 		}

@@ -101,14 +101,14 @@ func buildNodesSecurityGraph(t *testing.T) inventory.Graph {
 	nDevID, _ := inventory.ParseNodeID("dev-web")
 	nDevAlias, _ := inventory.ParseAlias("dw")
 	nDev, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nDevID, HostRef: hDevID, IdentityRef: idOps, Aliases: []inventory.Alias{nDevAlias}, Origin: inventory.NewOriginManaged(),
+		ID: nDevID, HostRef: hDevID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nDevAlias}, Origin: inventory.NewOriginManaged(),
 	})
 
 	nProdID, _ := inventory.ParseNodeID("prod-web")
 	nProdAlias, _ := inventory.ParseAlias("pw")
 	hop1, _ := option.ParseProxyJump("dev-web")
 	nProd, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nProdID, HostRef: hProdID, IdentityRef: idOps, Aliases: []inventory.Alias{nProdAlias}, Proxy: hop1, Origin: inventory.NewOriginManaged(),
+		ID: nProdID, HostRef: hProdID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nProdAlias}, Proxy: hop1, Origin: inventory.NewOriginManaged(),
 	})
 
 	// prod-broken 经 prod-web -> dev-web 构成 2 跳链，在 MaxJumpDepth=1 下触发 ResolveTarget 报错，
@@ -117,7 +117,7 @@ func buildNodesSecurityGraph(t *testing.T) inventory.Graph {
 	nBrokenAlias, _ := inventory.ParseAlias("pb")
 	hop2, _ := option.ParseProxyJump("prod-web")
 	nBroken, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nBrokenID, HostRef: hProdID, IdentityRef: idOps, Aliases: []inventory.Alias{nBrokenAlias}, Proxy: hop2, Origin: inventory.NewOriginManaged(),
+		ID: nBrokenID, HostRef: hProdID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nBrokenAlias}, Proxy: hop2, Origin: inventory.NewOriginManaged(),
 	})
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
@@ -308,14 +308,14 @@ func buildAmbiguousNodesSecurityGraph(t *testing.T) inventory.Graph {
 	identDev, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idDev, User: uDev, Auth: authAg})
 
 	nProdShID, _ := inventory.ParseNodeID("prod-shared")
-	nProdSh, _ := inventory.NewNode(inventory.NodeSpec{ID: nProdShID, HostRef: hSharedID, IdentityRef: idOps, Origin: inventory.NewOriginManaged()})
+	nProdSh, _ := inventory.NewNode(inventory.NodeSpec{ID: nProdShID, HostRef: hSharedID, IdentityRef: algebraic.Some(idOps), Origin: inventory.NewOriginManaged()})
 	nDevShID, _ := inventory.ParseNodeID("dev-shared")
-	nDevSh, _ := inventory.NewNode(inventory.NodeSpec{ID: nDevShID, HostRef: hSharedID, IdentityRef: idDev, Origin: inventory.NewOriginManaged()})
+	nDevSh, _ := inventory.NewNode(inventory.NodeSpec{ID: nDevShID, HostRef: hSharedID, IdentityRef: algebraic.Some(idDev), Origin: inventory.NewOriginManaged()})
 
 	nOpenAID, _ := inventory.ParseNodeID("dev-open-a")
-	nOpenA, _ := inventory.NewNode(inventory.NodeSpec{ID: nOpenAID, HostRef: hOpenID, IdentityRef: idOps, Origin: inventory.NewOriginManaged()})
+	nOpenA, _ := inventory.NewNode(inventory.NodeSpec{ID: nOpenAID, HostRef: hOpenID, IdentityRef: algebraic.Some(idOps), Origin: inventory.NewOriginManaged()})
 	nOpenBID, _ := inventory.ParseNodeID("dev-open-b")
-	nOpenB, _ := inventory.NewNode(inventory.NodeSpec{ID: nOpenBID, HostRef: hOpenID, IdentityRef: idDev, Origin: inventory.NewOriginManaged()})
+	nOpenB, _ := inventory.NewNode(inventory.NodeSpec{ID: nOpenBID, HostRef: hOpenID, IdentityRef: algebraic.Some(idDev), Origin: inventory.NewOriginManaged()})
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts:      []inventory.Host{hShared, hOpen},

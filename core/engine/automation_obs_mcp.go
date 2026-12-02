@@ -24,7 +24,7 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 		}
 		return e.automation.BatchExec(c, ucauto.BatchExecRequest{
 			Targets: nodes, Selector: req.Selector, Selection: req.Selection, CLIOptions: req.CLIOptions,
-			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
+			AllowDNSResolve: req.AllowDNSResolve, AllowAdHocRules: req.AllowAdHocRules,
 			ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
 			Command: req.Command, ExecutionOverride: req.ExecutionOverride,
 			Privilege: req.Privilege, PrivilegeTargetUser: req.PrivilegeTargetUser,
@@ -43,7 +43,7 @@ func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (Playbook
 		}
 		return e.automation.RunPlaybook(c, ucauto.PlaybookRequest{
 			Playbook: req.Playbook, Targets: nodes, Selection: req.Selection, CLIOptions: req.CLIOptions,
-			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
+			AllowDNSResolve: req.AllowDNSResolve, AllowAdHocRules: req.AllowAdHocRules,
 			DefaultProfile: req.DefaultProfile,
 			Privilege:      req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,
 			PrivilegeTargetUser: req.PrivilegeTargetUser, PromptPrivilegePassword: req.PromptPrivilegePassword,
@@ -185,14 +185,14 @@ type MCPServer struct {
 	valid bool
 }
 
-// NewMCPServer 从 Engine 装配并登记受沙箱隔离（0 OperatorReadFS、0 ForwardAgent、0 入站原生 Mux）的 MCPServer 实例。
+// NewMCPServer 从 Engine 装配并登记受沙箱隔离（ForMCPSandbox 0 AdHocRules / 0 FileFormatImporter、0 OperatorReadFS、0 ForwardAgent、0 入站原生 Mux）的 MCPServer 实例。
 func (e *Engine) NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 	if err := e.checkReadyForChild(); err != nil {
 		return nil, err
 	}
 	inner, err := mcpruntime.NewServer(mcpruntime.ServerConfig{
 		Gate: e.gate, ReconcileAudits: e.gate.ReconcileCrashedAudits, AllowOptionalReconciler: cfg.AllowOptionalReconciler,
-		Inventory: e.inventory, Session: e.mcpSession, Transfer: e.mcpTransfer, Automation: e.mcpAutomation,
+		Inventory: e.mcpInventory, Session: e.mcpSession, Transfer: e.mcpTransfer, Automation: e.mcpAutomation,
 		Observability: e.observability, ScopedFS: e.scopedFS, DiagnosticSink: e.diagSink, TransferRoot: cfg.TransferRoot, ArtifactRoot: cfg.ArtifactRoot,
 		Clock: e.clock, Entropy: e.entropy, SystemBus: e.bus, ServerName: cfg.ServerName, ServerVersion: cfg.ServerVersion,
 		Instructions: cfg.Instructions, MaxMessageBytes: cfg.MaxMessageBytes, MaxTrackedHandles: cfg.MaxTrackedHandles,

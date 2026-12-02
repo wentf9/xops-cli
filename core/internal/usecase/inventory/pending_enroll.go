@@ -54,7 +54,7 @@ type (
 		valid      bool
 	}
 	// PendingEnrollmentLease 是仅限 WithPendingEnrollment 同步闭包内借用的首连暂存租约句柄。
-	// 锁不变式：mu 仅保护纯内存 FSM 字段，严禁在持锁态调用 probeFn、存储/Vault I/O、s.pendingMu 或 OperationStream.Emit。
+	// 锁不变式：mu 仅保护纯内存 FSM 字段，严禁在持锁态调用 probeFn、存储/Vault I/O、s.pending.mu 或 OperationStream.Emit。
 	//
 	//xops:opaque
 	//xops:failclosed

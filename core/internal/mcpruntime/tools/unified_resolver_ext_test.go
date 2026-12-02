@@ -140,7 +140,7 @@ func buildUnifiedMCPTestGraph(t *testing.T) inventory.Graph {
 	nProdID, _ := inventory.ParseNodeID("prod-db")
 	nProdAlias, _ := inventory.ParseAlias("prod-db-alias")
 	nProd, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nProdID, HostRef: hProdID, IdentityRef: idOps, Aliases: []inventory.Alias{nProdAlias}, Origin: inventory.NewOriginManaged(),
+		ID: nProdID, HostRef: hProdID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nProdAlias}, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(prod-db): %v", err)
@@ -148,7 +148,7 @@ func buildUnifiedMCPTestGraph(t *testing.T) inventory.Graph {
 	nDevID, _ := inventory.ParseNodeID("dev-box")
 	nDevAlias, _ := inventory.ParseAlias("dev-alias")
 	nDev, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nDevID, HostRef: hDevID, IdentityRef: idOps, Aliases: []inventory.Alias{nDevAlias}, Origin: inventory.NewOriginManaged(),
+		ID: nDevID, HostRef: hDevID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nDevAlias}, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(dev-box): %v", err)

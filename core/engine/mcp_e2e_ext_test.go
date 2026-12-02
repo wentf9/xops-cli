@@ -200,7 +200,7 @@ func assertEngineMCPNodesAndExec(t *testing.T, srv *engine.MCPServer) {
 	}
 	nID, _ := inventory.ParseNodeID("mcp-web")
 	nodeObj, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)

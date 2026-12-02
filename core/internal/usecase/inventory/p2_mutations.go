@@ -23,7 +23,8 @@ type (
 
 // RememberTargetResult、EnrollTOTPResult 与 EnrollChallengeResult 为不可变操作产物（零值恒无效并失败关闭）。
 type (
-	// RememberTargetResult 封装显式 CLI 首连目标记忆入库成功后的三实体与 CAS 变更摘要；零值恒无效。
+	// RememberTargetResult 封装显式 CLI 首连目标记忆入库成功后的资产产物与 CAS 变更摘要；零值恒无效。
+	// Identity 恒返回节点最终生效身份（显式创建、复用已有身份或经 Profiles/DefaultIdentity 继承的有效身份）。
 	//
 	//xops:opaque
 	//xops:failclosed
@@ -105,13 +106,13 @@ func (s *Service) UpsertManagedNodeBundle(ctx context.Context, req UpsertManaged
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.GCUnreferencedOldSecrets,
 		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
 		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
-			hosts, idents, nodes, refs, renamed, warnings, err := invmutate.ApplyManagedNodeBundleWithRename(g, req, guard)
-			return casMutationOutcome{Hosts: hosts, Idents: idents, Nodes: nodes, OldRefs: refs, Renamed: renamed, Warnings: warnings}, err
+			hosts, idents, profiles, nodes, refs, renamed, warnings, err := invmutate.ApplyManagedNodeBundleWithRename(g, req, guard)
+			return casMutationOutcome{Hosts: hosts, Idents: idents, Profiles: profiles, DefaultIdentity: g.DefaultIdentity(), Nodes: nodes, OldRefs: refs, Renamed: renamed, Warnings: warnings}, err
 		},
 	})
 }
 
-// RememberTarget 在显式 CLI 授权下将已验证主机密钥信任的 AdHoc / OpenSSHVirtual 目标建档为受管节点；
+// RememberTarget 在显式 CLI 授权下将已验证主机密钥信任的 OriginAdHoc 目标建档为受管节点；
 // 强制拒绝非显式 CLI 调用、非允许来源、未验主机密钥、任何密码/明文认证、在途租约冲突及覆写既有 NodeID，单次 CAS 原子落盘。
 func (s *Service) RememberTarget(ctx context.Context, req RememberTargetRequest) (RememberTargetResult, error) {
 	if err := invresolve.ValidateRememberTargetRequest(req); err != nil {
@@ -136,7 +137,7 @@ func (s *Service) RememberTarget(ctx context.Context, req RememberTargetRequest)
 				mErr = invmutate.CheckActiveEnrollConflict(guard.ActiveEnrollNodes, ent.Node.ID())
 			}
 			built = ent
-			return casMutationOutcome{Hosts: hosts, Idents: idents, Nodes: nodes}, mErr
+			return casMutationOutcome{Hosts: hosts, Idents: idents, Profiles: g.Profiles(), DefaultIdentity: g.DefaultIdentity(), Nodes: nodes}, mErr
 		},
 	})
 	if err != nil {
@@ -220,6 +221,9 @@ func (s *Service) buildEnrollTOTPSagaRequest(
 		Action: "enroll_totp", ScopeSummary: invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "enroll totp "+req.IdentityID.String()),
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 		MutateGraph: func(c context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
+			if err := invmutate.CheckIdentityMutationGuards(snap.Graph(), req.IdentityID, s.buildMutationGuardInput()); err != nil {
+				return invresolve.ZeroVal[inventory.Graph](), err
+			}
 			rule, err := inventory.NewRuleTOTP(meta, newRef)
 			if err != nil {
 				return invresolve.ZeroVal[inventory.Graph](), err
@@ -228,7 +232,7 @@ func (s *Service) buildEnrollTOTPSagaRequest(
 			if err != nil {
 				return invresolve.ZeroVal[inventory.Graph](), err
 			}
-			next, err := s.buildValidatedGraph(c, snap.Graph(), snap.Graph().Hosts(), idents, snap.Graph().Nodes())
+			next, err := s.buildValidatedGraph(c, snap.Graph(), snap.Graph().Hosts(), idents, snap.Graph().Profiles(), snap.Graph().DefaultIdentity(), snap.Graph().Nodes())
 			if err == nil {
 				*builtIdent, *builtRule = updated, rule
 			}
@@ -252,10 +256,13 @@ func (s *Service) EnrollChallenge(ctx context.Context, req EnrollChallengeReques
 		sum:              req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.ReplaceRule && req.GCUnreferencedOldSecrets,
 		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph, _ invmutate.GuardInput) (casMutationOutcome, error) {
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			if err := invmutate.CheckIdentityMutationGuards(g, req.IdentityID, guard); err != nil {
+				return casMutationOutcome{}, err
+			}
 			idents, nextIdent, oldRefs, mErr := invresolve.AttachChallengeRuleToGraph(g, req.IdentityID, req.Rule, req.ReplaceRule)
 			updated = nextIdent
-			return casMutationOutcome{Hosts: g.Hosts(), Idents: idents, Nodes: g.Nodes(), OldRefs: oldRefs}, mErr
+			return casMutationOutcome{Hosts: g.Hosts(), Idents: idents, Profiles: g.Profiles(), DefaultIdentity: g.DefaultIdentity(), Nodes: g.Nodes(), OldRefs: oldRefs}, mErr
 		},
 	})
 	if err != nil {

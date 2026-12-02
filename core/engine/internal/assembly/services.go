@@ -43,7 +43,8 @@ type ServicesWireInput struct {
 	Env                          ports.EnvPort
 	Terminal                     ports.TerminalPort
 	Process                      ports.ProcessPort
-	OpenSSH                      ports.OpenSSHConfigSource
+	AllowAdHocRules              bool
+	AdHocRules                   inventory.AdHocRuleSet
 	DNSResolver                  ports.DNSResolverPort
 	HasDNSOverride               bool
 	DiagnosticSink               ports.DiagnosticSink
@@ -79,9 +80,10 @@ type ServicesWireInput struct {
 	Ports                        ResolvedPorts
 }
 
-// AssembledServices 保存已完整接线的 6 大用例服务及物理沙箱隔离（0 OperatorReadFS / 0 ForwardAgent）的 MCP 视图。
+// AssembledServices 保存已完整接线的 6 大用例服务及物理沙箱隔离（0 AdHocRules / 0 FileFormatImporter / 0 OperatorReadFS / 0 ForwardAgent）的 MCP 视图。
 type AssembledServices struct {
 	Inventory     *ucinv.Service
+	MCPInventory  *ucinv.Service
 	Credential    *uccred.Service
 	Session       *ucsess.Service
 	MCPSession    *ucsess.Service
@@ -118,7 +120,8 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		}
 	}
 	if out.Inventory, err = ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: in.OpenSSH, Env: in.Env, GlobalOptions: in.GlobalOptions, DefaultExecution: in.DefaultExecution,
+		Env: in.Env, GlobalOptions: in.GlobalOptions, DefaultExecution: in.DefaultExecution,
+		AllowAdHocRules: in.AllowAdHocRules, AdHocRules: in.AdHocRules,
 		LegacyConfigDetectedPath: in.LegacyConfigDetectedPath, MaxJumpDepth: in.MaxJumpDepth,
 		Store: in.InventoryStore, Gate: in.Gate, Vault: in.Vault, VaultControl: in.VaultControl,
 		VaultControlRouter: in.VaultControlRouter,
@@ -131,6 +134,9 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		return AssembledServices{}, engineutil.WrapInitErr("inventory service", err)
 	}
 	bridge.inv.Store(out.Inventory)
+	// R-B4 核心沙箱隔离：独立派生 MCP 专用资产用例服务（共享活跃首连租约态、锁定 allowAdHocRules=false / adHocRules=empty、
+	// 保留 guardAdHocRules 阻断投毒人类 CLI、剥离全部 FileFormatImporter），严禁直接把主 CLI 的 out.Inventory 传给 MCP。
+	out.MCPInventory = out.Inventory.ForMCPSandbox()
 	sCfg := ucsess.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, DefaultExecution: in.DefaultExecution,
 		Env: in.Env, Process: in.Process, Terminal: in.Terminal, Escalator: in.Ports.Escalator, Vault: in.Vault,
@@ -192,14 +198,15 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 	if out.Automation, err = ucauto.NewService(aCfg); err != nil {
 		return engineutil.WrapInitErr("automation service", err)
 	}
-	out.MCPAutomation = out.Automation
-	if !in.DisallowForwardAgent || in.OperatorReadFS != nil || in.Interaction != nil {
-		aCfg.DisallowForwardAgent = true
-		aCfg.OperatorReadFS = nil
-		aCfg.Interaction = nil
-		if out.MCPAutomation, err = ucauto.NewService(aCfg); err != nil {
-			return engineutil.WrapInitErr("MCP sandbox automation service", err)
-		}
+	// 始终独立构造 MCP 沙箱自动化视图（严禁复用主 CLI 的 out.Inventory / out.Automation，ADR-021 R-B4）：
+	// 绑定经 ForMCPSandbox() 隔离的 out.MCPInventory，并物理锁定 DisallowForwardAgent=true / OperatorReadFS=nil / Interaction=nil。
+	mcpACfg := aCfg
+	mcpACfg.Inventory = out.MCPInventory
+	mcpACfg.DisallowForwardAgent = true
+	mcpACfg.OperatorReadFS = nil
+	mcpACfg.Interaction = nil
+	if out.MCPAutomation, err = ucauto.NewService(mcpACfg); err != nil {
+		return engineutil.WrapInitErr("MCP sandbox automation service", err)
 	}
 	out.Observability, err = ucobs.NewService(ucobs.ServiceConfig{
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Clock, Entropy: in.Entropy, Env: in.Env,

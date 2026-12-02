@@ -39,11 +39,11 @@ func buildTestGraph(t *testing.T) inventory.Graph {
 	identOps, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idOps, User: uOps, Auth: auth})
 
 	n1ID, _ := inventory.ParseNodeID("db-root")
-	n1, _ := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: h1ID, IdentityRef: idRoot, Origin: inventory.NewOriginManaged()})
+	n1, _ := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: h1ID, IdentityRef: algebraic.Some(idRoot), Origin: inventory.NewOriginManaged()})
 	n2ID, _ := inventory.ParseNodeID("db-ops")
-	n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: h1ID, IdentityRef: idOps, Origin: inventory.NewOriginManaged()})
+	n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: h1ID, IdentityRef: algebraic.Some(idOps), Origin: inventory.NewOriginManaged()})
 	n3ID, _ := inventory.ParseNodeID("web-1")
-	n3, _ := inventory.NewNode(inventory.NodeSpec{ID: n3ID, HostRef: h2ID, IdentityRef: idOps, Aliases: []inventory.Alias{nAl}, Tags: []inventory.Tag{tagWeb}, Origin: inventory.NewOriginManaged()})
+	n3, _ := inventory.NewNode(inventory.NodeSpec{ID: n3ID, HostRef: h2ID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nAl}, Tags: []inventory.Tag{tagWeb}, Origin: inventory.NewOriginManaged()})
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{h1, h2}, Identities: []inventory.Identity{identRoot, identOps}, Nodes: []inventory.Node{n1, n2, n3},

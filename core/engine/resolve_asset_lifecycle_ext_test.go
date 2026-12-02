@@ -231,7 +231,7 @@ func newBlockingResolveAssetEngine(t *testing.T) (*engine.Engine, *blockingLoadS
 	id, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: u, Auth: auth})
 	nid, _ := inventory.ParseNodeID("web-life")
 	al, _ := inventory.ParseAlias("wl")
-	n, _ := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: iid, Aliases: []inventory.Alias{al}, Origin: inventory.NewOriginManaged()})
+	n, _ := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Aliases: []inventory.Alias{al}, Origin: inventory.NewOriginManaged()})
 	graph, _ := inventory.NewGraph(inventory.GraphSpec{Hosts: []inventory.Host{h}, Identities: []inventory.Identity{id}, Nodes: []inventory.Node{n}})
 	baseStore, _ := sim.NewSimInventoryStore(graph)
 	bStore := &blockingLoadStore{inner: baseStore, entered: make(chan struct{})}
@@ -382,7 +382,7 @@ func newEngineMCPRigWithPlaybookNodes(t *testing.T) (*fullSimRig, *engine.MCPSer
 	}
 	for _, name := range []string{"web-a", "web-b", "web-blocked"} {
 		nid, _ := inventory.ParseNodeID(name)
-		n, _ := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged()})
+		n, _ := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: inventory.NewOriginManaged()})
 		if _, err := rig.eng.CreateNode(ctx, engine.NodeMutationRequest{Node: n}); err != nil {
 			t.Fatalf("CreateNode(%s): %v", name, err)
 		}

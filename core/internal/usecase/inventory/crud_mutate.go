@@ -19,15 +19,18 @@ import (
 
 // 资产 CAS 写请求与节点重命名/提醒契约类型别名（定义下沉至 invmutate）。
 type (
-	HostMutationRequest     = invmutate.HostMutationRequest
-	DeleteHostRequest       = invmutate.DeleteHostRequest
-	IdentityMutationRequest = invmutate.IdentityMutationRequest
-	DeleteIdentityRequest   = invmutate.DeleteIdentityRequest
-	NodeMutationRequest     = invmutate.NodeMutationRequest
-	DeleteNodeRequest       = invmutate.DeleteNodeRequest
-	NodeRenameRecord        = invmutate.NodeRenameRecord
-	MutationWarning         = invmutate.MutationWarning
-	RenameNodeRequest       = invmutate.RenameNodeRequest
+	HostMutationRequest       = invmutate.HostMutationRequest
+	DeleteHostRequest         = invmutate.DeleteHostRequest
+	IdentityMutationRequest   = invmutate.IdentityMutationRequest
+	DeleteIdentityRequest     = invmutate.DeleteIdentityRequest
+	ProfileMutationRequest    = invmutate.ProfileMutationRequest
+	DeleteProfileRequest      = invmutate.DeleteProfileRequest
+	SetDefaultIdentityRequest = invmutate.SetDefaultIdentityRequest
+	NodeMutationRequest       = invmutate.NodeMutationRequest
+	DeleteNodeRequest         = invmutate.DeleteNodeRequest
+	NodeRenameRecord          = invmutate.NodeRenameRecord
+	MutationWarning           = invmutate.MutationWarning
+	RenameNodeRequest         = invmutate.RenameNodeRequest
 )
 
 // RenameNodeResult 与 MutationResult 定义。
@@ -79,6 +82,9 @@ func (r RenameNodeResult) KeptOldAlias() bool      { return r.record.KeptOldAlia
 func (r RenameNodeResult) RewrittenJumpNodes() []inventory.NodeID {
 	return slices.Clone(r.record.RewrittenJumpNodes)
 }
+func (r RenameNodeResult) RewrittenJumpProfiles() []inventory.ProfileID {
+	return slices.Clone(r.record.RewrittenJumpProfiles)
+}
 func (r RenameNodeResult) RewrittenParentNodes() []inventory.NodeID {
 	return slices.Clone(r.record.RewrittenParentNodes)
 }
@@ -101,7 +107,7 @@ func (r MutationResult) RenamedNodes() []NodeRenameRecord {
 }
 func (r MutationResult) Warnings() []MutationWarning { return invmutate.CloneWarnings(r.warnings) }
 
-// Create*/Update*/RenameNode 提供经 CapMutate 鉴权、跨命名空间 Tarjan DAG 校验、护栏单调性防线与可选旧凭据安全 GC 的 CAS 写操作。
+// Create*/Update*/Upsert*/SetDefaultIdentity/RenameNode 提供经 CapMutate 鉴权、Tarjan DAG 校验、护栏单调性防线与可选旧凭据安全 GC 的 CAS 写操作。
 func (s *Service) CreateHost(ctx context.Context, req HostMutationRequest) (MutationResult, error) {
 	return s.mutateHost(ctx, req, false)
 }
@@ -114,6 +120,15 @@ func (s *Service) CreateIdentity(ctx context.Context, req IdentityMutationReques
 func (s *Service) UpdateIdentity(ctx context.Context, req IdentityMutationRequest) (MutationResult, error) {
 	return s.mutateIdentity(ctx, req, true)
 }
+func (s *Service) CreateProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return s.mutateProfile(ctx, req, invmutate.ProfileMutateCreate, "create_profile")
+}
+func (s *Service) UpdateProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return s.mutateProfile(ctx, req, invmutate.ProfileMutateUpdate, "update_profile")
+}
+func (s *Service) UpsertProfile(ctx context.Context, req ProfileMutationRequest) (MutationResult, error) {
+	return s.mutateProfile(ctx, req, invmutate.ProfileMutateUpsert, "upsert_profile")
+}
 func (s *Service) CreateNode(ctx context.Context, req NodeMutationRequest) (MutationResult, error) {
 	return s.mutateNode(ctx, req, false)
 }
@@ -121,7 +136,7 @@ func (s *Service) UpdateNode(ctx context.Context, req NodeMutationRequest) (Muta
 	return s.mutateNode(ctx, req, true)
 }
 
-// RenameNode 在单次 CapMutate（绑定 OldID 与全量重命名参数）与单次 CAS 提交中原子重命名节点并级联重写下游引用。
+// RenameNode 在单次 CapMutate（绑定 OldID 与全量重命名参数）与单次 CAS 提交中原子重命名节点并级联重写下游 Node.Proxy / Profile.Proxy / ParentNode 引用。
 func (s *Service) RenameNode(ctx context.Context, req RenameNodeRequest) (RenameNodeResult, error) {
 	var rec NodeRenameRecord
 	mut, err := s.runCASMutation(ctx, casMutationSpec{
@@ -130,14 +145,14 @@ func (s *Service) RenameNode(ctx context.Context, req RenameNodeRequest) (Rename
 		buildParams: func() (map[string]string, error) { return invmutate.RenameGateParams(req) }, sum: req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
 		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
-			nodes, records, mErr := invmutate.ApplyBatchNodeRename(g, invmutate.BatchRenameSpec{
+			nodes, profiles, records, mErr := invmutate.ApplyBatchNodeRename(g, invmutate.BatchRenameSpec{
 				Pairs: []invmutate.RenamePair{{OldID: req.OldID, NewID: req.NewID}}, KeepOldIDAsAlias: req.KeepOldIDAsAlias,
 				CascadeReferences: req.CascadeReferences, StrictPolicyDrift: req.StrictPolicyDrift, Guard: guard,
 			})
 			if mErr == nil && len(records) == 1 {
 				rec = records[0]
 			}
-			return casMutationOutcome{Hosts: g.Hosts(), Idents: g.Identities(), Nodes: nodes, Renamed: records}, mErr
+			return casMutationOutcome{Hosts: g.Hosts(), Idents: g.Identities(), Profiles: profiles, DefaultIdentity: g.DefaultIdentity(), Nodes: nodes, Renamed: records}, mErr
 		},
 	})
 	if err != nil {
@@ -180,7 +195,7 @@ func (s *Service) mutateIdentity(ctx context.Context, req IdentityMutationReques
 	})
 }
 
-// DeleteIdentity 经 CapMutate 鉴权、反向引用保护及 5 位置+Pending 凭据完整性校验后执行 CAS 删除 Identity。
+// DeleteIdentity 经 CapMutate 鉴权、反向引用保护（含 Profile/DefaultIdentity）及 6 位置+Pending 凭据完整性校验后执行 CAS 删除 Identity。
 func (s *Service) DeleteIdentity(ctx context.Context, req DeleteIdentityRequest) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: req.ID.IsValid(), label: "IdentityID", action: "delete_identity", targetID: req.ID.String(),
@@ -189,6 +204,46 @@ func (s *Service) DeleteIdentity(ctx context.Context, req DeleteIdentityRequest)
 		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
 		mutate: func(g inventory.Graph, _ invmutate.GuardInput) (casMutationOutcome, error) {
 			return invmutate.ApplyDeleteIdentity(g, req.ID)
+		},
+	})
+}
+
+func (s *Service) mutateProfile(ctx context.Context, req ProfileMutationRequest, mode invmutate.ProfileMutationMode, action string) (MutationResult, error) {
+	includeGC := mode != invmutate.ProfileMutateCreate
+	return s.runCASMutation(ctx, casMutationSpec{
+		valid: req.Profile.IsValid(), label: "Profile", action: action, targetID: req.Profile.ID().String(),
+		buildParams: func() (map[string]string, error) { return invmutate.ProfileGateParams(req, includeGC) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: includeGC && req.GCUnreferencedOldSecrets,
+		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyProfileMutation(g, req, mode, guard)
+		},
+	})
+}
+
+// DeleteProfile 经 CapMutate 鉴权、节点/adhoc_rules 反向引用保护及 6 位置+Pending 凭据完整性校验后执行 CAS 删除 Profile。
+func (s *Service) DeleteProfile(ctx context.Context, req DeleteProfileRequest) (MutationResult, error) {
+	return s.runCASMutation(ctx, casMutationSpec{
+		valid: req.ID.IsValid(), label: "ProfileID", action: "delete_profile", targetID: req.ID.String(),
+		buildParams: func() (map[string]string, error) { return invmutate.DeleteProfileGateParams(req) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
+		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyDeleteProfile(g, req.ID, guard)
+		},
+	})
+}
+
+// SetDefaultIdentity 经 CapMutate 鉴权、受影响节点护栏复核与静态全图必解身份校验后设置或清除 inventory.default_identity。
+func (s *Service) SetDefaultIdentity(ctx context.Context, req SetDefaultIdentityRequest) (MutationResult, error) {
+	id, hasID := req.IdentityID.Get()
+	targetID := invresolve.PickIf(hasID, id.String(), "none")
+	return s.runCASMutation(ctx, casMutationSpec{
+		valid: !hasID || id.IsValid(), label: "IdentityID", action: "set_default_identity", targetID: targetID,
+		buildParams: func() (map[string]string, error) { return invmutate.SetDefaultIdentityGateParams(req) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplySetDefaultIdentity(g, req.IdentityID, guard)
 		},
 	})
 }
@@ -205,7 +260,7 @@ func (s *Service) mutateNode(ctx context.Context, req NodeMutationRequest, upd b
 	})
 }
 
-// DeleteNode 经 CapMutate 鉴权、跨命名空间 ProxyJump/ParentNode/全局代理/入站 OpenSSH/在途租约与提权凭据保护后执行 CAS 删除 Node。
+// DeleteNode 经 CapMutate 鉴权、ProxyJump/Profile.Proxy/ParentNode/全局代理/在途租约与提权凭据保护后执行 CAS 删除 Node。
 func (s *Service) DeleteNode(ctx context.Context, req DeleteNodeRequest) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: req.ID.IsValid(), label: "NodeID", action: "delete_node", nodeID: req.ID.String(), targetID: req.ID.String(),
@@ -249,21 +304,10 @@ func (s *Service) execCASMutation(ctx context.Context, spec casMutationSpec) (Mu
 	if err != nil {
 		return MutationResult{}, "", err
 	}
-	vhs, err := s.ListOpenSSHVirtualHosts(ctx)
-	if err != nil {
-		return MutationResult{}, "", err
-	}
-	openSSH, err := invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), snap.Graph().Nodes())
-	if err != nil {
-		return MutationResult{}, "", err
-	}
-	mo, err := spec.mutate(snap.Graph(), s.buildMutationGuardInput(openSSH))
+	mo, err := spec.mutate(snap.Graph(), s.buildMutationGuardInput())
 	var nextGraph inventory.Graph
 	if err == nil {
-		openSSH, err = invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), mo.Nodes)
-	}
-	if err == nil {
-		nextGraph, err = s.buildValidatedGraphWithOpenSSH(ctx, snap.Graph(), mo.Hosts, mo.Idents, mo.Nodes, openSSH)
+		nextGraph, err = s.buildValidatedGraph(ctx, snap.Graph(), mo.Hosts, mo.Idents, mo.Profiles, mo.DefaultIdentity, mo.Nodes)
 	}
 	if err == nil && spec.requireSecretsUnref && len(mo.OldRefs) > 0 {
 		err = s.ensureRefsUnreferenced(nextGraph, mo.OldRefs, spec.extraPending)

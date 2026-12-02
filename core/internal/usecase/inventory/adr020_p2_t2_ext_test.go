@@ -35,14 +35,14 @@ func TestUpsertManagedNodeBundle_AtomicCASAndConflictRollback(t *testing.T) {
 	// 1. 节点引用不匹配包内 Host/Identity 必须写前拒绝。
 	badNode := mustTestNode(t, "n-bundle-bad", "h-other", "id-bundle-1", nil, nil, algebraic.None[secret.Ref](), nil)
 	if _, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: host1, Identity: id1, Node: badNode,
+		Host: host1, Identity: algebraic.Some(id1), Node: badNode,
 	}); !errors.Is(err, ucinv.ErrInvalidRequest) {
 		t.Fatalf("不匹配的 Node.HostRef 期望 ErrInvalidRequest，实际=%v", err)
 	}
 
 	// 2. 原子新建 3 实体（单次 CAS）。
 	res1, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: host1, Identity: id1, Node: node1,
+		Host: host1, Identity: algebraic.Some(id1), Node: node1,
 	})
 	if err != nil || !res1.IsValid() {
 		t.Fatalf("UpsertManagedNodeBundle(create) 失败: res=%+v err=%v", res1, err)
@@ -59,7 +59,7 @@ func TestUpsertManagedNodeBundle_AtomicCASAndConflictRollback(t *testing.T) {
 	id1Upd := mustTestIdentity(t, "id-bundle-1", "admin", authNew)
 	staleRev, _ := ports.ParseRevision("rev-stale-999")
 	if _, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: host1Upd, Identity: id1Upd, Node: node1,
+		Host: host1Upd, Identity: algebraic.Some(id1Upd), Node: node1,
 		ExpectedRevision: algebraic.Some(staleRev), GCUnreferencedOldSecrets: true,
 	}); !errors.Is(err, ports.ErrRevisionConflict) {
 		t.Fatalf("陈旧 ExpectedRevision 期望 ErrRevisionConflict，实际=%v", err)
@@ -72,7 +72,7 @@ func TestUpsertManagedNodeBundle_AtomicCASAndConflictRollback(t *testing.T) {
 
 	// 4. 传入正确 ExpectedRevision 完成原子更新与旧凭据 GC。
 	res2, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: host1Upd, Identity: id1Upd, Node: node1,
+		Host: host1Upd, Identity: algebraic.Some(id1Upd), Node: node1,
 		ExpectedRevision: algebraic.Some(snap1.Revision()), GCUnreferencedOldSecrets: true,
 	})
 	if err != nil || !res2.IsValid() || len(res2.DeletedSecrets()) != 1 || !res2.DeletedSecrets()[0].Equal(refOld) {
@@ -90,7 +90,6 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	h := newInvHarness(t, nil)
 
 	adHoc, _ := inventory.NewOriginAdHoc(algebraic.None[inventory.NodeID]())
-	openSSH, _ := inventory.NewOriginOpenSSHVirtual("prod-web", "/home/ops/.ssh/config")
 	ep, _ := netaddr.ParseEndpoint("198.51.100.55:22")
 	userOps, _ := option.ParseUsername("ops")
 	agentAuth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
@@ -115,7 +114,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 		t.Fatalf("HostKeyVerified=false 期望 ErrInvalidRequest，实际=%v", err)
 	}
 
-	// 3. OriginManaged / OriginOpenSSHDerived 必须拒绝。
+	// 3. OriginManaged 必须拒绝。
 	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: true, Origin: inventory.NewOriginManaged(),
 		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: agentAuth,
@@ -153,13 +152,14 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 		t.Fatalf("覆写既有 NodeID 期望 ErrAssetAlreadyExists，实际=%v", err)
 	}
 
-	// 7. OpenSSHVirtual 复用已有安全 Identity 建档成功。
+	// 7. AdHoc 复用已有安全 Identity 建档成功。
 	res2, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
-		ExplicitCLI: true, HostKeyVerified: true, Origin: openSSH,
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHoc,
 		NodeID: algebraic.Some(nodeID2), Endpoint: ep, ExistingIdentityRef: algebraic.Some(res1.Identity().ID()),
 	})
-	if err != nil || !res2.IsValid() || !res2.Node().IdentityRef().Equal(res1.Identity().ID()) {
-		t.Fatalf("RememberTarget(OpenSSHVirtual+ExistingIdentityRef) 失败: res=%+v err=%v", res2, err)
+	gotRef2, hasRef2 := res2.Node().IdentityRef().Get()
+	if err != nil || !res2.IsValid() || !hasRef2 || !gotRef2.Equal(res1.Identity().ID()) {
+		t.Fatalf("RememberTarget(AdHoc+ExistingIdentityRef) 失败: res=%+v err=%v", res2, err)
 	}
 
 	// 8. 省略 NodeID 对 AdHoc IP 目标生成无位置耦合的 node-<8hex>，并自动剥离 CLI port/user/proxy 冗余字段。

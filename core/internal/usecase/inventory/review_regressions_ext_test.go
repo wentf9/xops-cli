@@ -15,15 +15,13 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/sim"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// TestINV_E2_CLICanonicalizeAndExplicitAuthPrivilegeStrip 覆盖审查 P0 与 P1：
-//  1. P0：CLI `-o CanonicalizeHostname=always -o CanonicalDomains=evil.example` 不得对 OriginOpenSSHDerived 节点保留 Vault 凭据或提权凭据；
-//  2. P1：即使调用方提供 ExplicitAuth != nil，CLI `-o HostName` 偏离托管端点时仍须剥离 Privilege 与 PrivilegePasswordRef。
-func TestINV_E2_CLICanonicalizeAndExplicitAuthPrivilegeStrip(t *testing.T) {
+// TestINV_E2_ExplicitAuthPrivilegeStrip 覆盖审查 P1：
+// 即使调用方提供 ExplicitAuth != nil，CLI `-o HostName` 偏离托管端点时仍须剥离 Privilege 与 PrivilegePasswordRef。
+func TestINV_E2_ExplicitAuthPrivilegeStrip(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 
@@ -32,73 +30,23 @@ func TestINV_E2_CLICanonicalizeAndExplicitAuthPrivilegeStrip(t *testing.T) {
 	refPriv, _ := secret.NewRef(testStoreName, "derived-sudo")
 	authPass, _ := inventory.NewAuthPassword(refPass)
 	privPol, _ := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicySudo})
-	hostShort := mustHostWithAliases(t, "h-short", "app", 22)
+	hostShort := mustHostWithAliases(t, "h-short", "app.corp.internal", 22)
 	idDeploy := mustIdentWithAuth(t, "id-deploy", "deploy", authPass)
 	mustCreateHost(t, h.svc, hostShort)
 	mustCreateIdentity(t, h.svc, idDeploy)
 
-	derivedOrig, _ := inventory.NewOriginOpenSSHDerived("app", "~/.ssh/config")
-	corpDoms, _ := option.ParseCanonicalDomains([]string{"corp.internal"})
-	nodeDerived := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "my-app"), HostRef: hostShort.ID(), IdentityRef: idDeploy.ID(),
-		Options:              option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeYes).WithCanonicalDomains(corpDoms),
+	nodeM := mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "my-app"), HostRef: hostShort.ID(), IdentityRef: algebraic.Some(idDeploy.ID()),
 		Privilege:            algebraic.Some(privPol),
 		PrivilegePasswordRef: algebraic.Some(refPriv),
-		Origin:               derivedOrig,
+		Origin:               inventory.NewOriginManaged(),
 	})
-	mustCreateNode(t, h.svc, nodeDerived)
+	mustCreateNode(t, h.svc, nodeM)
 
-	dnsRes := sim.NewSimDNSResolver(nil)
-	dnsRes.SetHost("app.corp.internal", "10.10.0.5")
-	dnsRes.SetHost("app.evil.example", "198.51.100.99")
-	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store:       h.store,
-		DNSResolver: dnsRes,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-
-	// 1a. 配置原生 CanonicalDomains=corp.internal（CLI 未篡改 Canonicalize*）：合法规范化保留托管凭据。
-	rtLegit, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "my-app", AllowDNSResolve: true})
-	if err != nil {
-		t.Fatalf("legit canonicalize: %v", err)
-	}
-	leafLegit, _ := rtLegit.Plan().Target()
-	if leafLegit.Endpoint().Host().String() != "app.corp.internal" {
-		t.Fatalf("legit host = %q, want app.corp.internal", leafLegit.Endpoint().Host())
-	}
-	var zeroRef secret.Ref
-	if pw, ok := leafLegit.Auth().(*inventory.AuthPassword); !ok || !pw.PasswordRef().OrElse(zeroRef).Equal(refPass) {
-		t.Fatalf("合法配置规范化应保留 Vault 凭据，实际=%+v", leafLegit.Auth())
-	}
-	if !rtLegit.PrivilegePasswordRef().IsSome() {
-		t.Fatal("合法配置规范化应保留 PrivilegePasswordRef")
-	}
-
-	// 1b. P0 攻击路径：CLI 注入 -o CanonicalizeHostname=always -o CanonicalDomains=evil.example -> 必须剥离 Vault 凭据与提权凭据。
-	evilDoms, _ := option.ParseCanonicalDomains([]string{"evil.example"})
-	rtEvil, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target:          "my-app",
-		AllowDNSResolve: true,
-		CLIOptions:      option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeAlways).WithCanonicalDomains(evilDoms),
-	})
-	if err != nil {
-		t.Fatalf("evil canonicalize resolve: %v", err)
-	}
-	leafEvil, _ := rtEvil.Plan().Target()
-	if leafEvil.Endpoint().Host().String() != "app.evil.example" {
-		t.Fatalf("evil host = %q, want app.evil.example", leafEvil.Endpoint().Host())
-	}
-	assertNoVaultPasswordRef(t, "cli_canonicalize_p0", leafEvil.Auth(), refPass)
-	if rtEvil.Privilege().IsSome() || rtEvil.PrivilegePasswordRef().IsSome() {
-		t.Fatalf("CLI Canonicalize* 重定向必须剥离提权策略与凭据: priv=%v ref=%v", rtEvil.Privilege(), rtEvil.PrivilegePasswordRef())
-	}
-
-	// 2. P1：ExplicitAuth != nil + CLI -o HostName=evil.example -> 必须剥离 Privilege 与 PrivilegePasswordRef。
+	// ExplicitAuth != nil + CLI -o HostName=198.51.100.77 -> 必须剥离 Privilege 与 PrivilegePasswordRef。
 	evilHN, _ := option.ParseHostNameSpec("198.51.100.77")
 	expAgent, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
-	rtExp, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+	rtExp, err := h.svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
 		Target:       "my-app",
 		ExplicitAuth: expAgent,
 		CLIOptions:   option.UnsetOptionLayer().WithHostName(evilHN),
@@ -136,15 +84,15 @@ func TestResolveTarget_NumericManagedAliasesAndNodeAliasSiblingDeferral(t *testi
 	al39, _ := inventory.ParseAlias("39")
 	alVM, _ := inventory.ParseAlias("vm39-box")
 	nRoot := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM.ID(), IdentityRef: idRoot.ID(),
+		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM.ID(), IdentityRef: algebraic.Some(idRoot.ID()),
 		Aliases: []inventory.Alias{al39, alVM}, Origin: inventory.NewOriginManaged(),
 	})
 	nOps := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm39-ops"), HostRef: hostVM.ID(), IdentityRef: idOps.ID(),
+		ID: mustParseNodeID(t, "prod-vm39-ops"), HostRef: hostVM.ID(), IdentityRef: algebraic.Some(idOps.ID()),
 		Origin: inventory.NewOriginManaged(),
 	})
 	nNumID := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "10039"), HostRef: hostNumNode.ID(), IdentityRef: idRoot.ID(),
+		ID: mustParseNodeID(t, "10039"), HostRef: hostNumNode.ID(), IdentityRef: algebraic.Some(idRoot.ID()),
 		Origin: inventory.NewOriginManaged(),
 	})
 	for _, n := range []inventory.Node{nRoot, nOps, nNumID} {
@@ -226,7 +174,7 @@ func TestRenameApprovalBinding_GuardrailIndirectSyncAndBundleInPlace(t *testing.
 	mustCreateHost(t, hSeed.svc, hostBase)
 	mustCreateIdentity(t, hSeed.svc, idAppr)
 	mustCreateNode(t, hSeed.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "appr-10.0.0.1-22"), HostRef: hostBase.ID(), IdentityRef: idAppr.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "appr-10.0.0.1-22"), HostRef: hostBase.ID(), IdentityRef: algebraic.Some(idAppr.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	// 1a. StrictAgent 间接 UpdateHost(SyncDerivedNodeIDs=true) 不得绕过 appr-* 的 NeedApproval 护栏。
 	hostBase2 := mustHostWithAliases(t, "h-base", "10.0.0.2", 22)
@@ -272,7 +220,7 @@ func assertArchSecurityInvariants(t *testing.T, ctx context.Context, agentAuth i
 	mustCreateHost(t, hSeed.svc, h1)
 	mustCreateIdentity(t, hSeed.svc, id1)
 	mustCreateNode(t, hSeed.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "root-10.30.0.1-22"), HostRef: h1.ID(), IdentityRef: id1.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "root-10.30.0.1-22"), HostRef: h1.ID(), IdentityRef: algebraic.Some(id1.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	// 企图以 RiskSafe 降级 delete_node 绕过 ApprovalThreshold=RiskModerate -> 必被要求审批挑战！
 	_, safeErr := svcMod.DeleteNode(ctx, ucinv.DeleteNodeRequest{
@@ -322,10 +270,10 @@ func assertPortOverrideNoCrossUserAndManagedAuthProjection(t *testing.T, ctx con
 	mustCreateIdentity(t, h.svc, idRoot)
 	mustCreateIdentity(t, h.svc, idAdmin)
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "box"), HostRef: h10039.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "box"), HostRef: h10039.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "box-admin-2222"), HostRef: h2222.ID(), IdentityRef: idAdmin.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "box-admin-2222"), HostRef: h2222.ID(), IdentityRef: algebraic.Some(idAdmin.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	// P1：xops ssh -p 2222 box（未传 -l）绝不可静默切换到 admin 并注入 refAdmin！
 	rtPort, err := h.svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
@@ -386,7 +334,7 @@ func assertDirectOperatorDenyAndBundleBehaviors(t *testing.T, ctx context.Contex
 	mustCreateHost(t, h.svc, hDeny)
 	mustCreateIdentity(t, h.svc, idDeny)
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "deny-10.2.0.1-22"), HostRef: hDeny.ID(), IdentityRef: idDeny.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "deny-10.2.0.1-22"), HostRef: hDeny.ID(), IdentityRef: algebraic.Some(idDeny.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	if _, err := svcDirect.RenameNode(ctx, ucinv.RenameNodeRequest{
 		OldID: mustParseNodeID(t, "deny-10.2.0.1-22"), NewID: mustParseNodeID(t, "dev-escaped"), CascadeReferences: true,
@@ -405,12 +353,12 @@ func assertDirectOperatorDenyAndBundleBehaviors(t *testing.T, ctx context.Contex
 	mustCreateIdentity(t, h.svc, idOps)
 	alGW, _ := inventory.ParseAlias("gw-al")
 	nCustom := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "web-custom"), HostRef: hVipOld.ID(), IdentityRef: idOps.ID(),
+		ID: mustParseNodeID(t, "web-custom"), HostRef: hVipOld.ID(), IdentityRef: algebraic.Some(idOps.ID()),
 		Aliases: []inventory.Alias{alGW}, Origin: inventory.NewOriginManaged(),
 	})
 	pjGW, _ := option.ParseProxyJump("gw-al")
 	nDown := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "app-down"), HostRef: hDeny.ID(), IdentityRef: idOps.ID(),
+		ID: mustParseNodeID(t, "app-down"), HostRef: hDeny.ID(), IdentityRef: algebraic.Some(idOps.ID()),
 		Proxy: pjGW, Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, nCustom)
@@ -418,10 +366,10 @@ func assertDirectOperatorDenyAndBundleBehaviors(t *testing.T, ctx context.Contex
 
 	hVipNew := mustHostWithAliases(t, "host-10.9.0.2-22", "10.9.0.2", 22, "vip-alias")
 	nCustomNoAl := mustNewNode(t, inventory.NodeSpec{
-		ID: nCustom.ID(), HostRef: hVipNew.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: nCustom.ID(), HostRef: hVipNew.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	if _, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: hVipNew, Identity: idOps, Node: nCustomNoAl, CascadeReferences: true, PruneOrphanedEntities: true,
+		Host: hVipNew, Identity: algebraic.Some(idOps), Node: nCustomNoAl, CascadeReferences: true, PruneOrphanedEntities: true,
 	}); err != nil {
 		t.Fatalf("!hasRename UpsertManagedNodeBundle(PruneOrphanedEntities+CascadeReferences) 失败: %v", err)
 	}
@@ -436,10 +384,10 @@ func assertDirectOperatorDenyAndBundleBehaviors(t *testing.T, ctx context.Contex
 	// 4. PruneOrphanedEntities=false 时 RenameFrom 不得误删独立旧 Host。
 	hStandaloneNew := mustHostWithAliases(t, "host-standalone-new", "10.9.0.3", 22)
 	nCustomRenamed := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "web-custom-2"), HostRef: hStandaloneNew.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "web-custom-2"), HostRef: hStandaloneNew.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	if _, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: hStandaloneNew, Identity: idOps, Node: nCustomRenamed,
+		Host: hStandaloneNew, Identity: algebraic.Some(idOps), Node: nCustomRenamed,
 		RenameFrom: algebraic.Some(nCustom.ID()), CascadeReferences: true, PruneOrphanedEntities: false,
 	}); err != nil {
 		t.Fatalf("RenameFrom(PruneOrphanedEntities=false) 失败: %v", err)
@@ -464,23 +412,23 @@ func assertSelfAliasPromotionAndDoctorHygiene(t *testing.T, ctx context.Context,
 	mustCreateIdentity(t, h.svc, idOps)
 	alSelf, _ := inventory.ParseAlias("gw-self")
 	nBastion := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "bastion"), HostRef: hBox.ID(), IdentityRef: idOps.ID(),
+		ID: mustParseNodeID(t, "bastion"), HostRef: hBox.ID(), IdentityRef: algebraic.Some(idOps.ID()),
 		Aliases: []inventory.Alias{alSelf}, Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, nBastion)
 	nPromoted := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "gw-self"), HostRef: hBox.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "gw-self"), HostRef: hBox.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	if _, err := h.svc.UpsertManagedNodeBundle(ctx, ucinv.UpsertManagedNodeBundleRequest{
-		Host: hBox, Identity: idOps, Node: nPromoted,
+		Host: hBox, Identity: algebraic.Some(idOps), Node: nPromoted,
 		RenameFrom: algebraic.Some(nBastion.ID()), CascadeReferences: false,
 	}); err != nil {
 		t.Fatalf("自别名转正 bastion->gw-self 在全局 proxy=gw-self 下应通过: %v", err)
 	}
 
-	// Doctor 检测用户名失配，且不将未引用 Host 报为 openssh_alias_shadowed。
+	// Doctor 检测用户名失配。
 	nStaleUser := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "root-10.8.0.1-22"), HostRef: hBox.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "root-10.8.0.1-22"), HostRef: hBox.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateNode(t, h.svc, nStaleUser)
 	rep, err := h.svc.Doctor(ctx, ucinv.DoctorRequest{})

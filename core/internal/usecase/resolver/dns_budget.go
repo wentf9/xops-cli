@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	// DefaultDNSResolveBudget 是单次 ResolveTarget（跨全部 ProxyJump 跳板共享）的总 DNS 解析预算上限（ADR-019 E1）。
+	// DefaultDNSResolveBudget 是单次 ResolveTarget（跨全部 ProxyJump 跳板共享）的总 DNS 诊断/解析预算上限。
 	DefaultDNSResolveBudget = 5 * time.Second
-	// MaxCNAMEHops 是单次 CNAME 追链允许的最大跳数上限（防环与防放大，ADR-019 E1）。
+	// MaxCNAMEHops 是单次 CNAME 追链允许的最大跳数上限（防环与防放大）。
 	MaxCNAMEHops = 8
 )
 

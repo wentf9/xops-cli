@@ -416,7 +416,7 @@ func mustSeedInventoryGraph(t *testing.T) inventory.Graph {
 	mustOK(t, err, "ParseNodeID")
 	tag, err := inventory.ParseTag("web")
 	mustOK(t, err, "ParseTag")
-	node, err := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: iid, Tags: []inventory.Tag{tag}, Origin: inventory.NewOriginManaged()})
+	node, err := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: []inventory.Tag{tag}, Origin: inventory.NewOriginManaged()})
 	mustOK(t, err, "NewNode")
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{node},
@@ -830,34 +830,48 @@ func TestBatchExecInventorySelectorAndZeroValueFailClosed(t *testing.T) {
 		t.Fatalf("unexpected inventory target result: %+v", rep.Results())
 	}
 
-	// 验证显式 NodeID 选择器回退 ResolveTarget 兼容 ~/.ssh/config 虚拟主机，以及排除过滤提前生效。
-	vhHost, _ := netaddr.ParseCanonicalHost("198.51.100.77")
-	vhEP, _ := netaddr.NewEndpoint(vhHost, 22)
-	vhUser, _ := option.ParseUsername("ops")
-	vhSpecHost, _ := option.ParseHostNameSpec("198.51.100.77")
-	vhLayer := option.UnsetOptionLayer().WithHostName(vhSpecHost).WithPort(22).WithUser(vhUser)
-	vh, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "ssh-virtual-1", SourceFile: "/home/ops/.ssh/config",
-		Endpoint: algebraic.Some(vhEP), User: algebraic.Some(vhUser), Layer: vhLayer,
+	// 验证显式 NodeID 选择器在非沙箱下结合 AllowAdHocRules=true 命中顶层只读 AdHocRules -> Profile。
+	profID, _ := inventory.ParseProfileID("prof-adhoc-sel")
+	idOps, _ := inventory.ParseIdentityID("id-ops")
+	profObj, err := inventory.NewProfile(inventory.ProfileSpec{
+		ID: profID, IdentityRef: algebraic.Some(idOps),
 	})
-	mustOK(t, err, "NewOpenSSHVirtualHost")
-	invWithSSH, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store: rig.store, OpenSSH: sim.NewSimOpenSSHConfigSource(vh), Gate: rig.gate, Clock: rig.clock, Entropy: rig.rng,
+	mustOK(t, err, "NewProfile")
+	snap, err := rig.store.Load(context.Background())
+	mustOK(t, err, "store.Load")
+	g0 := snap.Graph()
+	gWithProf, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts: g0.Hosts(), Identities: g0.Identities(), Nodes: g0.Nodes(),
+		Profiles: []inventory.Profile{profObj}, DefaultIdentity: g0.DefaultIdentity(),
 	})
-	mustOK(t, err, "inventory.NewService with OpenSSH")
-	svcWithSSH, err := automation.NewService(automation.ServiceConfig{
-		Gate: rig.gate, Pool: rig.pool, Clock: rig.clock, Entropy: rig.rng, Inventory: invWithSSH,
+	mustOK(t, err, "NewGraph with profile")
+	_, err = rig.store.CommitCAS(context.Background(), snap.Revision(), gWithProf)
+	mustOK(t, err, "CommitCAS with profile")
+	rule, err := inventory.NewAdHocRule(inventory.AdHocRuleSpec{
+		Name: "test-net", Domains: []string{"adhoc.test"}, Profile: profID,
 	})
-	mustOK(t, err, "automation.NewService with OpenSSH")
-	vhNodeID, _ := inventory.ParseNodeID("ssh-virtual-1")
-	selVH, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{Nodes: []inventory.NodeID{vhNodeID}})
-	mustOK(t, err, "NewTargetSelector virtual")
-	repVH, err := svcWithSSH.BatchExec(context.Background(), automation.BatchExecRequest{
-		Selector: algebraic.Some(selVH), Command: makeCmdPlan(t, "hostname"),
+	mustOK(t, err, "NewAdHocRule")
+	rules, err := inventory.NewAdHocRuleSet([]inventory.AdHocRule{rule})
+	mustOK(t, err, "NewAdHocRuleSet")
+	invWithAdHoc, err := ucinv.NewService(ucinv.ServiceConfig{
+		Store: rig.store, Gate: rig.gate, Clock: rig.clock, Entropy: rig.rng,
+		AllowAdHocRules: true, AdHocRules: rules,
 	})
-	mustOK(t, err, "BatchExec virtual ~/.ssh/config node")
-	if repVH.SucceededCount() != 1 || repVH.Results()[0].NodeID() != vhNodeID {
-		t.Fatalf("expected virtual host resolved and executed, got %+v", repVH.Results())
+	mustOK(t, err, "inventory.NewService with AdHocRules")
+	svcWithAdHoc, err := automation.NewService(automation.ServiceConfig{
+		Gate: rig.gate, Pool: rig.pool, Clock: rig.clock, Entropy: rig.rng, Inventory: invWithAdHoc,
+	})
+	mustOK(t, err, "automation.NewService with AdHocRules")
+	adhocNodeID, err := inventory.ParseNodeID("web.adhoc.test")
+	mustOK(t, err, "ParseNodeID adhoc")
+	selAdHoc, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{Nodes: []inventory.NodeID{adhocNodeID}})
+	mustOK(t, err, "NewTargetSelector adhoc")
+	repAdHoc, err := svcWithAdHoc.BatchExec(context.Background(), automation.BatchExecRequest{
+		Selector: algebraic.Some(selAdHoc), AllowAdHocRules: true, Command: makeCmdPlan(t, "hostname"),
+	})
+	mustOK(t, err, "BatchExec AdHocRule target")
+	if repAdHoc.SucceededCount() != 1 || repAdHoc.Results()[0].NodeID() != adhocNodeID {
+		t.Fatalf("expected AdHocRule target resolved and executed, got %+v", repAdHoc.Results())
 	}
 
 	noInv := newAutoRig(t, autoRigOpts{withInventory: false})

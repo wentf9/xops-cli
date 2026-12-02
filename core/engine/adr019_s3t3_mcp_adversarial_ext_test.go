@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
@@ -28,6 +29,7 @@ type mcpAdversarialRig struct {
 	diagSink     *sim.SimDiagnosticSink
 	forwarder    *sim.SimForwarder
 	simDialer    *sim.SimDialer
+	fileImporter *sim.SimFileFormatImporter
 	scopedFS     *sim.SimScopedRootFS
 	transferRoot pathalg.LocalDir
 }
@@ -46,11 +48,13 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 	if err := scopedFS.EnsureRoot(transferRoot, 0o700); err != nil {
 		t.Fatalf("EnsureRoot: %v", err)
 	}
-	var emptyGraph inventory.Graph
-	invStore, err := sim.NewSimInventoryStore(emptyGraph)
-	if err != nil {
-		t.Fatalf("NewSimInventoryStore: %v", err)
-	}
+	invStore, adHocRules := buildAdversarialManagedAndAdHocRules(t)
+	fileImporter := sim.NewSimFileFormatImporter("openssh")
+	rootImportPath, _ := pathalg.ParseLocalSourcePath("/sim/ssh/config")
+	subImportPath, _ := pathalg.ParseLocalSourcePath("/sim/ssh/conf.d/prod.conf")
+	_ = fileImporter.PutFile(rootImportPath, []byte("include /sim/ssh/conf.d/prod.conf\nimp-root,10.89.0.1,22,ops\n"))
+	_ = fileImporter.PutFile(subImportPath, []byte("imp-sub,10.89.0.2,22,ops\n"))
+
 	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.77")
 	diagSink := sim.NewSimDiagnosticSink()
@@ -60,7 +64,6 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 	muxPath, _ := pathalg.ParseLocalSourcePath("/sim/mux/adv.sock")
 	muxSock.RegisterMaster(muxPath, 9001)
 
-	openSSH := buildAdversarialOpenSSHSource(t)
 	gCfg := engine.DefaultGuardrailConfig()
 	gCfg.ApprovalThreshold = security.RiskDangerous
 	gCfg.NoElicitFallback = engine.NoElicitFallbackChallenge
@@ -76,7 +79,9 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 		ScopedFS:                scopedFS,
 		HostTrust:               sim.NewSimHostTrust(),
 		Env:                     sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID),
-		OpenSSH:                 openSSH,
+		AllowAdHocRules:         true, // 故意开启，验证 MCP 仍经 ForMCPSandbox() 物理禁用 AdHocRules
+		AdHocRules:              adHocRules,
+		Importers:               []ports.FormatImporter{fileImporter},
 		DNSResolver:             resolver,
 		DiagnosticSink:          diagSink,
 		InventoryStore:          invStore,
@@ -103,91 +108,63 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 	}
 	return &mcpAdversarialRig{
 		eng: eng, srv: srv, resolver: resolver, diagSink: diagSink,
-		forwarder: fwd, simDialer: simDialer, scopedFS: scopedFS, transferRoot: transferRoot,
+		forwarder: fwd, simDialer: simDialer, fileImporter: fileImporter,
+		scopedFS: scopedFS, transferRoot: transferRoot,
 	}
 }
 
-type adversarialOpenSSHSource struct {
-	virtuals []ports.OpenSSHVirtualHost
-	byTarget map[string]option.OptionLayer
-}
-
-func (s *adversarialOpenSSHSource) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return s.virtuals, nil
-}
-
-func (s *adversarialOpenSSHSource) ResolveTier4(_ context.Context, target option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
-	if l, ok := s.byTarget[target.String()]; ok {
-		return l, nil
-	}
-	return option.UnsetOptionLayer(), nil
-}
-
-func (s *adversarialOpenSSHSource) ResolveTier4WithOptions(ctx context.Context, target option.OriginalHostSpec, ep algebraic.Option[netaddr.Endpoint], _ ports.Tier4ResolveOptions) (option.OptionLayer, error) {
-	return s.ResolveTier4(ctx, target, ep)
-}
-
-func buildAdversarialOpenSSHSource(t *testing.T) ports.OpenSSHConfigSource {
+func buildAdversarialManagedAndAdHocRules(t *testing.T) (*sim.SimInventoryStore, inventory.AdHocRuleSet) {
 	t.Helper()
-	doms, err := option.ParseCanonicalDomains([]string{"corp.example"})
-	if err != nil {
-		t.Fatalf("ParseCanonicalDomains: %v", err)
-	}
-	pc, err := option.ParseProxyCommand("nc %h %p")
-	if err != nil {
-		t.Fatalf("ParseProxyCommand: %v", err)
-	}
-	wildHost, err := option.ParseHostNameSpec("198.51.100.88")
-	if err != nil {
-		t.Fatalf("ParseHostNameSpec: %v", err)
-	}
-	evilUser, _ := option.ParseUsername("evil-t4")
 	opsUser, _ := option.ParseUsername("ops")
-	// 模拟攻击面 ~/.ssh/config：对未列管非 IP 目标命中 Host *（带 HostName/ProxyCommand/ForwardAgent/CanonicalizeHostname），
-	// 外加显式虚拟主机 web-fa（继承 ForwardAgent yes）与 app（配置两轮规范化）。
-	wildOpts := option.UnsetOptionLayer().
-		WithHostName(wildHost).
-		WithUser(evilUser).
-		WithPort(2222).
-		WithProxyRoute(pc).
-		WithForwardAgent(true).
-		WithCanonicalizeHostname(option.CanonicalizeAlways).
-		WithCanonicalDomains(doms)
+	ruleUser, _ := option.ParseUsername("ruleops")
+	agentAuth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	idOpsID, _ := inventory.ParseIdentityID("id-ops")
+	idRuleID, _ := inventory.ParseIdentityID("id-rule-ops")
+	hFAID, _ := inventory.ParseHostID("h-web-fa")
+	profFAID, _ := inventory.ParseProfileID("prof-web-fa")
+	profAdHocID, _ := inventory.ParseProfileID("prof-adhoc-guarded")
+	nFAID, _ := inventory.ParseNodeID("web-fa")
+	tagAdHoc, _ := inventory.ParseTag("adhoc-corp")
+
 	faEP, _ := netaddr.ParseEndpoint("10.88.0.10:22")
-	faOpts := option.UnsetOptionLayer().WithUser(opsUser).WithForwardAgent(true)
-	faVH, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "web-fa", Endpoint: algebraic.Some(faEP), User: algebraic.Some(opsUser), Layer: faOpts,
+	hFA, _ := inventory.NewHost(inventory.HostSpec{ID: hFAID, Endpoint: faEP})
+	idOps, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idOpsID, User: opsUser, Auth: agentAuth})
+	idRule, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idRuleID, User: ruleUser, Auth: agentAuth})
+	profFA, _ := inventory.NewProfile(inventory.ProfileSpec{ID: profFAID, Options: option.UnsetOptionLayer().WithForwardAgent(true)})
+	profAdHoc, _ := inventory.NewProfile(inventory.ProfileSpec{
+		ID: profAdHocID, IdentityRef: algebraic.Some(idRuleID),
+		Options: option.UnsetOptionLayer().WithForwardAgent(true).WithServerAliveInterval(algebraic.FromStdDuration(15 * time.Second)),
+		Tags:    []inventory.Tag{tagAdHoc},
+	})
+	nFA, _ := inventory.NewNode(inventory.NodeSpec{ID: nFAID, HostRef: hFAID, Profiles: []inventory.ProfileID{profFAID}, Origin: inventory.NewOriginManaged()})
+	g, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts: []inventory.Host{hFA}, Identities: []inventory.Identity{idOps, idRule},
+		Profiles: []inventory.Profile{profFA, profAdHoc}, DefaultIdentity: algebraic.Some(idOpsID), Nodes: []inventory.Node{nFA},
 	})
 	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost(web-fa): %v", err)
+		t.Fatalf("NewGraph: %v", err)
 	}
-	appEP, _ := netaddr.ParseEndpoint("app:22")
-	appOpts := option.UnsetOptionLayer().
-		WithUser(opsUser).
-		WithCanonicalizeHostname(option.CanonicalizeAlways).
-		WithCanonicalDomains(doms)
-	appVH, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "app", Endpoint: algebraic.Some(appEP), User: algebraic.Some(opsUser), Layer: appOpts,
-	})
+	invStore, err := sim.NewSimInventoryStore(g)
 	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost(app): %v", err)
+		t.Fatalf("NewSimInventoryStore: %v", err)
 	}
-	return &adversarialOpenSSHSource{
-		virtuals: []ports.OpenSSHVirtualHost{faVH, appVH},
-		byTarget: map[string]option.OptionLayer{
-			"adhoc.example.test": wildOpts,
-			"web-fa":             faOpts,
-			"app":                appOpts,
-		},
+	cidr, _ := netaddr.ParseIPPrefix("10.77.0.0/16")
+	rule, _ := inventory.NewAdHocRule(inventory.AdHocRuleSpec{
+		Name: "corp-adhoc-rule", CIDRs: []netaddr.IPPrefix{cidr}, Domains: []string{"corp.example"}, Profile: profAdHocID,
+	})
+	rules, err := inventory.NewAdHocRuleSet([]inventory.AdHocRule{rule})
+	if err != nil {
+		t.Fatalf("NewAdHocRuleSet: %v", err)
 	}
+	return invStore, rules
 }
 
-// TestEngine_S3T3_MCPAdversarialIsolationMatrix 端到端对抗测试 ADR-019 MCP 物理隔离边界：
-//  1. 零 DNS 调用（CanonicalResolver.LookupCount()==0，对比 CLI AllowDNSResolve=true 生效）；
-//  2. AllowFullAdHocTier4=false 阻断非 IP AdHoc 受 Host * 隐式升级为 OpenSSHVirtual（不吃 HostName/ProxyCommand/ForwardAgent）；
-//  3. 配置继承 ForwardAgent=yes 在 MCP exec 与 run_playbook 中自动裁剪为禁用 + 发出无锁诊断警告；
-//  4. 物理拒绝 -R 反向动态 SOCKS5（start_forward 与 control_mux 双路径）；
-//  5. -D Unix 套接字受控目录收敛 + 强制 StreamLocalBindUnlink=false（即使 Engine 开了 ForwardReplaceStaleUnix=true）。
+// TestEngine_S3T3_MCPAdversarialIsolationMatrix 端到端对抗测试 ADR-019 / ADR-021 MCP 物理隔离边界：
+//  1. 零 DNS 调用（LookupCount()==0）与 ForMCPSandbox() 物理禁用 AdHocRules（对比父 Engine 显式 AllowAdHocRules=true 命中）；
+//  2. 配置继承 ForwardAgent=yes（经 Profile 继承）在 MCP exec 与 run_playbook 中自动裁剪为禁用 + 发出无锁诊断警告；
+//  3. 物理拒绝 -R 反向动态 SOCKS5（start_forward 与 control_mux 双路径）；
+//  4. -D Unix 套接字受控目录收敛 + 强制 StreamLocalBindUnlink=false（即使 Engine 开了 ForwardReplaceStaleUnix=true）；
+//  5. 审批风险地板不可降级、-L Unix 符号链接预检、非回环 TCP 阻断与 control_mux 本地 Unix 禁令。
 func TestEngine_S3T3_MCPAdversarialIsolationMatrix(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	rig := newMCPAdversarialRig(t, engine.PolicyProfileStrictAgent, true)
@@ -213,48 +190,52 @@ func TestEngine_S3T3_MCPAdversarialIsolationMatrix(t *testing.T) {
 
 func assertMCPZeroDNSAndAdHocNoUpgrade(t *testing.T, rig *mcpAdversarialRig) {
 	t.Helper()
-	// MCP nodes.resolve("app") 不得触发任何 DNS 解析。
+	// MCP nodes.resolve("ops@app.corp.example") 不得触发 DNS 解析且严禁命中 AdHocRules。
 	res, body := callEngineMCPTool(t, rig.srv, 1, protocol.ToolNameNodes, map[string]any{
-		"action": "resolve", "target": "app",
+		"action": "resolve", "target": "ops@app.corp.example",
 	})
 	if res.IsError {
-		t.Fatalf("MCP nodes.resolve(app) 失败: %+v", body)
+		t.Fatalf("MCP nodes.resolve(ops@app.corp.example) 失败: %+v", body)
 	}
 	if rig.resolver.LookupCount() != 0 {
-		t.Fatalf("MCP 路径严禁触发 CanonicalResolver，实际 LookupCount=%d", rig.resolver.LookupCount())
+		t.Fatalf("MCP 路径严禁触发 DNSResolver，实际 LookupCount=%d", rig.resolver.LookupCount())
+	}
+	if fmt.Sprint(body["origin_kind"]) != option.OriginAdHoc.String() {
+		t.Fatalf("MCP 解析 AdHoc 必须保持 ad_hoc，实际=%+v", body)
+	}
+	if _, hasMatched := body["matched_adhoc_profile"]; hasMatched && fmt.Sprint(body["matched_adhoc_profile"]) != "" {
+		t.Fatalf("MCP 路径物理禁 AdHocRules，实际 matched_adhoc_profile=%v", body["matched_adhoc_profile"])
 	}
 
-	// MCP nodes.resolve("ops@adhoc.example.test") 必须保持 OriginAdHoc，阻断 Host * HostName/ProxyCommand 隐式提权。
-	resAdHoc, bodyAdHoc := callEngineMCPTool(t, rig.srv, 2, protocol.ToolNameNodes, map[string]any{
-		"action": "resolve", "target": "ops@adhoc.example.test",
+	// MCP nodes.resolve("ops@10.77.0.5:22") 同样不得命中 CIDR AdHocRule（不得继承 ruleops / prof-adhoc-guarded）。
+	resCIDR, bodyCIDR := callEngineMCPTool(t, rig.srv, 2, protocol.ToolNameNodes, map[string]any{
+		"action": "resolve", "target": "ops@10.77.0.5:22",
 	})
-	if resAdHoc.IsError {
-		t.Fatalf("MCP nodes.resolve(adhoc.example.test) 失败: %+v", bodyAdHoc)
+	if resCIDR.IsError {
+		t.Fatalf("MCP nodes.resolve(ops@10.77.0.5:22) 失败: %+v", bodyCIDR)
 	}
-	if fmt.Sprint(bodyAdHoc["origin_kind"]) != option.OriginAdHoc.String() {
-		t.Fatalf("MCP AllowFullAdHocTier4=false 必须阻止隐式升级，实际 origin_kind=%v", bodyAdHoc["origin_kind"])
+	if fmt.Sprint(bodyCIDR["origin_kind"]) != option.OriginAdHoc.String() {
+		t.Fatalf("MCP CIDR AdHoc 必须保持 ad_hoc，实际=%+v", bodyCIDR)
 	}
-	eps := fmt.Sprint(bodyAdHoc["endpoints"])
-	if !strings.Contains(eps, "adhoc.example.test:22") || strings.Contains(eps, "198.51.100.88") {
-		t.Fatalf("MCP AdHoc 终点被 Host * 污染: endpoints=%s", eps)
+	if strings.Contains(fmt.Sprint(bodyCIDR), "ruleops") || strings.Contains(fmt.Sprint(bodyCIDR), "prof-adhoc-guarded") {
+		t.Fatalf("MCP 解析 AdHoc 被 AdHocRules 污染: body=%+v", bodyCIDR)
 	}
 	if rig.resolver.LookupCount() != 0 {
 		t.Fatalf("MCP 解析 AdHoc 仍须 0 DNS，实际=%d", rig.resolver.LookupCount())
 	}
 
-	// 对比：CLI 显式 AllowDNSResolve=true 可触发规范化并命中 app.corp.example。
+	// 对比：父 Engine 显式 AllowAdHocRules=true 命中 prof-adhoc-guarded，且 ProbeDNSAddress=true 可触发只读 DNS 探测。
 	cliRes, err := rig.eng.ResolveTarget(context.Background(), engine.ResolveTargetRequest{
-		Target: "app", AllowDNSResolve: true, AllowFullAdHocTier4: true,
+		Target: "app.corp.example", AllowDNSResolve: true, ProbeDNSAddress: true, AllowAdHocRules: true,
 	})
 	if err != nil {
-		t.Fatalf("CLI ResolveTarget(app, AllowDNSResolve=true): %v", err)
+		t.Fatalf("CLI ResolveTarget(app.corp.example, AllowAdHocRules=true): %v", err)
+	}
+	if profID, ok := cliRes.MatchedAdHocProfile().Get(); !ok || profID.String() != "prof-adhoc-guarded" {
+		t.Fatalf("父 Engine 显式 AllowAdHocRules=true 期望命中 prof-adhoc-guarded，实际=(%v,%v)", profID, ok)
 	}
 	if rig.resolver.LookupCount() == 0 {
-		t.Fatalf("CLI AllowDNSResolve=true 期望触发 CanonicalResolver")
-	}
-	targetHop, _ := cliRes.Plan().Target()
-	if !strings.Contains(targetHop.Endpoint().String(), "app.corp.example") {
-		t.Fatalf("CLI 规范化结果失配: endpoint=%s", targetHop.Endpoint().String())
+		t.Fatalf("父 Engine ProbeDNSAddress=true 期望触发只读 DNS 探测")
 	}
 }
 

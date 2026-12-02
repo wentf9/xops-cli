@@ -15,7 +15,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/internal/sim"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -161,32 +160,30 @@ func assertRouterWriteFailClosed(t *testing.T, h *invTestHarness, router *stubVa
 	router.ctrls["offline-b"] = origB
 }
 
-// TestInventory_OpenSSHVirtualNodeExecutionIsNone 验证 OpenSSH 虚拟主机解析时 NodeExecution 恒为 None，
+// TestInventory_AdHocNodeExecutionIsNone 验证临时目标解析时 NodeExecution 恒为 None，
 // 而 DefaultProfile/EffectiveDefaultProfile 仍按 Global > server 正确回退。
-func TestInventory_OpenSSHVirtualNodeExecutionIsNone(t *testing.T) {
+func TestInventory_AdHocNodeExecutionIsNone(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	fishProf := mustLaunchProfile(t, execution.DialectFish, execution.InterpreterFish)
-	vh := mustVirtualHost(t, "ssh-virt", "198.51.100.77", 22, "virtops", option.UnsetOptionLayer())
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH:          sim.NewSimOpenSSHConfigSource(vh),
 		Env:              mustLocalEnv(t, nil),
 		DefaultExecution: algebraic.Some(fishProf),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	rt, err := svc.ResolveTarget(context.Background(), ucinv.ResolveTargetRequest{Target: "ssh-virt"})
+	rt, err := svc.ResolveTarget(context.Background(), ucinv.ResolveTargetRequest{Target: "virtops@198.51.100.77"})
 	if err != nil {
-		t.Fatalf("ResolveTarget(ssh-virt): %v", err)
+		t.Fatalf("ResolveTarget(adhoc): %v", err)
 	}
-	if rt.OriginKind() != option.OriginOpenSSHVirtual {
-		t.Fatalf("期望 OriginOpenSSHVirtual，实际=%v", rt.OriginKind())
+	if rt.OriginKind() != option.OriginAdHoc {
+		t.Fatalf("期望 OriginAdHoc，实际=%v", rt.OriginKind())
 	}
 	if rt.NodeExecution().IsSome() {
-		t.Fatalf("OpenSSHVirtual 的 NodeExecution() 必须为 None，实际=%+v", rt.NodeExecution())
+		t.Fatalf("OriginAdHoc 的 NodeExecution() 必须为 None，实际=%+v", rt.NodeExecution())
 	}
 	if p, ok := rt.DefaultProfile().Get(); !ok || !p.Equal(fishProf) || !rt.EffectiveDefaultProfile().Equal(fishProf) {
-		t.Fatalf("OpenSSHVirtual DefaultProfile/EffectiveDefaultProfile 应回退 Global(fish): got=%+v ok=%v", p, ok)
+		t.Fatalf("OriginAdHoc DefaultProfile/EffectiveDefaultProfile 应回退 Global(fish): got=%+v ok=%v", p, ok)
 	}
 	// 确认 KeyUCDoctorLegacyConfigDetected 规范英文与预期文案一致。
 	msg := domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected)
@@ -323,7 +320,7 @@ func assertEmptyAuthoritativeStoreBehavior(t *testing.T, svc *ucinv.Service) {
 
 	nidPlain, _ := inventory.ParseNodeID("node-plain")
 	plainNode, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nidPlain, HostRef: host.ID(), IdentityRef: agentID.ID(), Origin: inventory.NewOriginManaged(),
+		ID: nidPlain, HostRef: host.ID(), IdentityRef: algebraic.Some(agentID.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(plain): %v", err)
@@ -336,7 +333,7 @@ func assertEmptyAuthoritativeStoreBehavior(t *testing.T, svc *ucinv.Service) {
 	missingRef := mustParseSecretRef(t, "missing/pw")
 	nidSecret, _ := inventory.ParseNodeID("node-missing-secret")
 	secretNode, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nidSecret, HostRef: host.ID(), IdentityRef: agentID.ID(),
+		ID: nidSecret, HostRef: host.ID(), IdentityRef: algebraic.Some(agentID.ID()),
 		PrivilegePasswordRef: algebraic.Some(missingRef), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {

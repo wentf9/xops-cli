@@ -5,19 +5,40 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+// CloneGraph 按值深拷贝合法资产图，完整保留 Hosts/Identities/Profiles/DefaultIdentity/Nodes/KnownStores
+// 及各实体的 SyncSource 与自定义跳板深度（避免 > DefaultMaxJumpDepth 的合法图在持久化往返中被误拒）。
+func CloneGraph(g inventory.Graph) (out inventory.Graph, err error) {
+	if !g.IsValid() {
+		return out, inventory.ErrInvalidGraph
+	}
+	nodes := g.Nodes()
+	profiles := g.Profiles()
+	return inventory.NewGraph(inventory.GraphSpec{
+		Hosts:           g.Hosts(),
+		Identities:      g.Identities(),
+		Profiles:        profiles,
+		DefaultIdentity: g.DefaultIdentity(),
+		Nodes:           nodes,
+		KnownStores:     g.KnownStores(),
+		MaxJumpDepth:    max(inventory.DefaultMaxJumpDepth, len(nodes)+len(profiles)),
+	})
+}
+
 // ParseCSVImportBundle 解析整段 CSV 资产文本（跳过空行与 # 注释）并构造不可变 ImportBundle。
-func ParseCSVImportBundle(format string, raw []byte) (out inventory.ImportBundle, err error) {
+func ParseCSVImportBundle(format string, raw []byte) (inventory.ImportBundle, error) {
+	return ParseCSVImportBundleWithSource(format, "", "", raw)
+}
+
+// ParseCSVImportBundleWithSource 解析整段 CSV 资产文本并可选附带统一根同步作用域元数据，构造不可变 ImportBundle。
+func ParseCSVImportBundleWithSource(format, sourceKey, originFile string, raw []byte) (out inventory.ImportBundle, err error) {
 	spec := inventory.ImportBundleSpec{SourceFormat: format}
 	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
 		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			if err = AppendCSVAsset(&spec, line); err != nil {
+			if err = AppendCSVAssetWithSource(&spec, line, format, sourceKey, originFile); err != nil {
 				return out, err
 			}
 		}
@@ -26,21 +47,6 @@ func ParseCSVImportBundle(format string, raw []byte) (out inventory.ImportBundle
 		return out, ports.ErrCorruptData
 	}
 	return inventory.NewImportBundle(spec)
-}
-
-// ResolveSimTier4 按原始别名与可选规范化端点折叠匹配虚拟主机的 Tier-4 选项层。
-func ResolveSimTier4(hosts []ports.OpenSSHVirtualHost, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint]) option.OptionLayer {
-	ep, hasReqEP := endpoint.Get()
-	acc := option.UnsetOptionLayer()
-	for _, h := range hosts {
-		if h.Alias() != target.String() {
-			continue
-		}
-		if hEP, hasEP := h.Endpoint().Get(); !hasReqEP || !hasEP || hEP.Equal(ep) {
-			acc = acc.Compose(h.Layer())
-		}
-	}
-	return acc
 }
 
 // SignSimKey 对仿真密钥指纹、算法与载荷计算确定性 SHA-256 签名（零真实私钥材料）。

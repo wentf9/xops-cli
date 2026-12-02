@@ -209,8 +209,8 @@ func FormatLaunchProfile(p execution.LaunchProfile) string {
 	return d + "/" + p.Interpreter().String() + "/" + p.LoginMode().String()
 }
 
-// ResolvePlaybookProfile 按 6 级严格确定性合并律（CLI > Playbook step > Playbook settings > Node > Global > server）
-// 求解 Playbook 命令步骤生效的远端启动配置。
+// ResolvePlaybookProfile 按 7 级严格确定性合并律（CLI > Playbook step > Playbook settings > Node > Profiles > Global > server，
+// 其中 nodeProf 已承载 Node > Profiles 组合结果）求解 Playbook 命令步骤生效的远端启动配置。
 func ResolvePlaybookProfile(
 	cliProf, stepProf, settingsProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile],
 ) execution.LaunchProfile {
@@ -222,7 +222,7 @@ func ResolvePlaybookProfile(
 	return execution.DefaultServerLaunchProfile()
 }
 
-// ResolveScriptProfile 按 6 级合并律求解脚本步骤的有效启动配置：
+// ResolveScriptProfile 按 7 级合并律求解脚本步骤的有效启动配置：
 // 若最终命中 server 解释器，则按外层方言确定性升格为可执行脚本的显式解释器（默认 POSIX sh）。
 func ResolveScriptProfile(
 	cliProf, stepProf, settingsProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile],

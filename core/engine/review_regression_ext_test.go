@@ -561,7 +561,7 @@ func assertTargetMetadataAndAdHocSyntheticIDs(t *testing.T, ctx context.Context,
 	nID, _ := inventory.ParseNodeID("tagged-web")
 	webTag, _ := inventory.ParseTag("web")
 	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 		Tags: []inventory.Tag{webTag}, Execution: algebraic.Some(execution.DefaultServerLaunchProfile()),
 	})
 	if _, err := rig.eng.CreateHost(ctx, engine.HostMutationRequest{Host: hostObj}); err != nil {
@@ -846,7 +846,7 @@ func assertPhase5PendingEnrollAndGets(t *testing.T, ctx context.Context, eng *en
 	id1, _ := inventory.ParseIdentityID("enc-key-1")
 	nID, _ := inventory.ParseNodeID("enrolled-node")
 	nodeObj, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hID, IdentityRef: id1, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hID, IdentityRef: algebraic.Some(id1), Origin: inventory.NewOriginManaged(),
 	})
 	enrollRes, err := eng.WithPendingEnrollment(ctx, engine.PendingEnrollmentRequest{
 		Host: algebraic.Some(hostObj), Node: nodeObj, TTL: algebraic.FromStdDuration(time.Minute),

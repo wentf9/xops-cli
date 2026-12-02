@@ -29,13 +29,16 @@ const schemaNodes = `{
       "type": "string",
       "enum": [
         "list_hosts", "get_host", "create_host", "update_host", "delete_host",
-        "list_identities", "get_identity", "create_identity", "update_identity", "delete_identity",
+        "list_identities", "get_identity", "create_identity", "update_identity", "delete_identity", "set_default_identity",
+        "list_profiles", "get_profile", "create_profile", "update_profile", "upsert_profile", "delete_profile",
         "list_nodes", "get_node", "create_node", "update_node", "rename_node", "delete_node",
         "resolve", "validate_dag", "doctor",
         "list_import_formats", "plan_import", "apply_import"
       ]
     },
     "id": {"type": "string"},
+    "identity_id": {"type": "string"},
+    "clear": {"type": "boolean"},
     "old_id": {"type": "string"},
     "new_id": {"type": "string"},
     "keep_old_id_as_alias": {"type": "boolean"},
@@ -44,6 +47,7 @@ const schemaNodes = `{
     "target": {"type": "string"},
     "host": {"type": "object"},
     "identity": {"type": "object"},
+    "profile": {"type": "object"},
     "node": {"type": "object"},
     "expected_revision": {"type": "string"},
     "gc_unreferenced_old_secrets": {"type": "boolean"},
@@ -55,6 +59,9 @@ const schemaNodes = `{
     "source_name": {"type": "string"},
     "content": {"type": "string"},
     "bundle": {"type": "object"},
+    "sync_mode": {"type": "string", "enum": ["add_only", "upsert"]},
+    "sync_source": {"type": "string"},
+    "merge_policy": {"type": "string", "enum": ["preserve_manual", "sync_native_metadata"]},
     "dry_run": {"type": "boolean"},
     "scope_summary": {"type": "string"},
     "risk": {"type": "string", "enum": ["safe", "moderate", "dangerous"]},
@@ -300,7 +307,7 @@ type rawToolSchema struct {
 // ToolDescriptors 返回全部 7 个强类型判别式 MCP 工具的标准描述符与规范化 JSON Schema（零可变全局状态）。
 func ToolDescriptors() ([]ToolDescriptor, error) {
 	specs := []rawToolSchema{
-		{ToolNameNodes, "Inventory query, CAS CRUD, Tarjan DAG validation, read-only doctor, target resolution, and unified import.", schemaNodes},
+		{ToolNameNodes, "Inventory query, Profile/Host/Identity/Node CAS CRUD, default_identity management, Tarjan DAG validation, read-only doctor, target resolution, and sandboxed stream import/sync.", schemaNodes},
 		{ToolNameTerminalExec, "Gate-authorized remote one-shot execution, privilege escalation, two-phase shell probing, concurrent batch execution, and Playbook vNext runs.", schemaTerminalExec},
 		{ToolNameTerminalSession, "Managed persistent PTY session lifecycle across requests (open/read/write/resize/signal/inspect/close).", schemaTerminalSession},
 		{ToolNameFile, "Remote SFTP atomic file read/write, FSTAT-anchored patch, rename, directory listing, and workspace mutations (zero OperatorReadFS).", schemaFile},

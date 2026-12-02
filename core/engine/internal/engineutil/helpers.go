@@ -23,7 +23,7 @@ func MapMCPError(err error) error {
 	return MapEngineError(err)
 }
 
-// ForwardBindOptionsFromPolicy 将已折叠四层 OpenSSH 策略投影为不可变 ports.ForwardBindOptions。
+// ForwardBindOptionsFromPolicy 将已折叠四层选项策略投影为不可变 ports.ForwardBindOptions。
 func ForwardBindOptionsFromPolicy(pol option.EffectivePolicy) (ports.ForwardBindOptions, error) {
 	if !pol.IsValid() {
 		return ZeroVal[ports.ForwardBindOptions](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "EffectivePolicy"))

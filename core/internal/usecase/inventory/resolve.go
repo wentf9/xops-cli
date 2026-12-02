@@ -15,51 +15,50 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/targetparse"
 	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type (
 	resolveState struct {
 		managedIndex                       *invresolve.ManagedGraphIndex
-		virtualIndex                       map[string]ports.OpenSSHVirtualHost
 		cliJumpPolicy, cliJumpAuthFallback option.OptionLayer
 		activeStack                        map[string]bool
 		hops                               []plan.HopSpec
 		maxJumpDepth                       int
 		allowDNSResolve                    bool
-		allowFullAdHocTier4                bool
+		allowAdHocRules                    bool
 		probeDNSAddress                    bool
 		dnsBudget                          *invresolve.DNSBudget
 		trace                              domdns.ResolutionTrace
 	}
-	managedAuthBinding struct {
+	credentialScopeBinding struct {
 		endpoint netaddr.Endpoint
-		user     option.Username
+		user     algebraic.Option[option.Username]
 		auth     inventory.AuthMethod
 	}
 	resolvedHopInputs struct {
 		nodeLabel            string
 		origHost             option.OriginalHostSpec
-		t4Host               option.OriginalHostSpec
 		origin               inventory.NodeOrigin
 		aliases              []inventory.Alias
 		tags                 []inventory.Tag
+		profileTags          []inventory.Tag
 		hostID               algebraic.Option[inventory.HostID]
 		hostAliases          []inventory.Alias
 		hostTags             []inventory.Tag
+		matchedAdHocProfile  algebraic.Option[inventory.ProfileID]
 		nodeExecution        algebraic.Option[execution.LaunchProfile]
 		privilege            algebraic.Option[inventory.PrivilegePolicy]
 		privilegePasswordRef algebraic.Option[secret.Ref]
 		defaultPort          uint16
-		t1, t2, t4           option.OptionLayer
+		t1, t2, t3Profile    option.OptionLayer
 		cliOpts              option.OptionLayer
 		auth                 inventory.AuthMethod
-		managedBinding       algebraic.Option[managedAuthBinding]
+		credBinding          algebraic.Option[credentialScopeBinding]
 	}
 )
 
-// ResolveTarget 将目标规格、CLI 选项层、可选托管资产图与可选 OpenSSH 只读配置解析为不可变
-// ResolvedTarget 与多跳 Merkle plan.SealedConnectionPlan（带环路检测与跳板深度上限护栏）。
+// ResolveTarget 将目标规格、CLI 选项层、可选托管资产图与可选顶层只读 AdHocRules 解析为不可变
+// ResolvedTarget 与多跳 Merkle plan.SealedConnectionPlan（带环路检测、跳板深度上限与 INV-E2 凭据防线）。
 func (s *Service) ResolveTarget(ctx context.Context, req ResolveTargetRequest) (z ResolvedTarget, err error) {
 	if err = s.validateResolveInputs(ctx, req); err != nil {
 		return z, err
@@ -80,10 +79,10 @@ func (s *Service) resolveTargetWithIndex(ctx context.Context, managedIdx *invres
 	if err != nil {
 		return z, err
 	}
-	return s.finishResolve(ctx, parsed, managedIdx, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4, req.ProbeDNSAddress)
+	return s.finishResolve(ctx, parsed, managedIdx, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowAdHocRules, req.ProbeDNSAddress)
 }
 
-// ResolveStagedTarget 在内存叠加未落盘暂存 Host/Identity/Node 至当前资产图索引后，
+// ResolveStagedTarget 在内存叠加未落盘暂存 Host/Identity/Node（同步透传 Profiles 与 DefaultIdentity）后，
 // 复用 buildManagedHopInputs 与 expandUpstreamJumps 编译不可变多跳连接计划（严格只读、不写盘，支撑 INV-F2 首连探测）。
 func (s *Service) ResolveStagedTarget(ctx context.Context, req ResolveStagedTargetRequest) (z ResolvedTarget, err error) {
 	h, hasH := req.Host.Get()
@@ -129,22 +128,18 @@ func (s *Service) finishResolve(
 	cliOpts option.OptionLayer,
 	explicitOrigin algebraic.Option[option.OriginKind],
 	explicitAuth inventory.AuthMethod,
-	allowDNSResolve, allowFullAdHocTier4, probeDNSAddress bool,
+	allowDNSResolve, allowAdHocRules, probeDNSAddress bool,
 ) (z ResolvedTarget, err error) {
-	vhIndex, err := s.loadLegacyVirtualHostIndex(ctx)
-	if err != nil {
-		return z, err
-	}
 	dnsBudget := invresolve.NewDNSBudget(s.clock, invresolve.DefaultDNSResolveBudget)
 	defer dnsBudget.Close()
 	st := &resolveState{
-		managedIndex: managedIdx, virtualIndex: vhIndex,
+		managedIndex:  managedIdx,
 		cliJumpPolicy: targetparse.ExtractCLIJumpPolicy(cliOpts), cliJumpAuthFallback: targetparse.ExtractCLIJumpAuthFallback(cliOpts),
 		activeStack: make(map[string]bool), maxJumpDepth: s.maxJumpDepth,
-		allowDNSResolve: allowDNSResolve, allowFullAdHocTier4: allowFullAdHocTier4, probeDNSAddress: probeDNSAddress,
+		allowDNSResolve: allowDNSResolve, allowAdHocRules: allowAdHocRules, probeDNSAddress: probeDNSAddress,
 		dnsBudget: dnsBudget, trace: domdns.EmptyResolutionTrace(),
 	}
-	meta, err := s.resolveHopRecursive(ctx, st, parsed, cliOpts, explicitOrigin, explicitAuth, 0, false)
+	meta, err := s.resolveHopRecursive(ctx, st, parsed, cliOpts, explicitOrigin, explicitAuth, 0)
 	var sealed plan.SealedConnectionPlan
 	if err == nil {
 		sealed, err = plan.SealConnectionPlan(st.hops...)
@@ -153,9 +148,10 @@ func (s *Service) finishResolve(
 		return z, err
 	}
 	return resolver.NewResolvedTarget(resolver.ResolvedTargetSpec{
-		NodeID: meta.nodeLabel, Origin: meta.origin, Aliases: meta.aliases, Tags: meta.tags,
+		NodeID: meta.nodeLabel, Origin: meta.origin, Aliases: meta.aliases, Tags: meta.tags, ProfileTags: meta.profileTags,
 		HostID: meta.hostID, HostAliases: meta.hostAliases, HostTags: meta.hostTags,
-		NodeExecution: meta.nodeExecution, GlobalExecution: s.defaultExecution,
+		MatchedAdHocProfile: meta.matchedAdHocProfile,
+		NodeExecution:       meta.nodeExecution, GlobalExecution: s.defaultExecution,
 		Privilege: meta.privilege, PrivilegePasswordRef: meta.privilegePasswordRef,
 		Policy: meta.policy, Plan: sealed, Trace: st.trace,
 	}), nil
@@ -178,7 +174,7 @@ func (s *Service) validateResolveInputs(ctx context.Context, req ResolveTargetRe
 }
 
 func (s *Service) supportsExplicitOrigin(exp option.OriginKind) bool {
-	return exp == option.OriginAdHoc || exp == option.OriginOpenSSHVirtual || (s.store != nil && (exp == option.OriginManaged || exp == option.OriginOpenSSHDerived))
+	return exp == option.OriginAdHoc || (s.store != nil && exp == option.OriginManaged)
 }
 
 func (s *Service) loadManagedGraphIndex(ctx context.Context) (*invresolve.ManagedGraphIndex, error) {
@@ -190,19 +186,4 @@ func (s *Service) loadManagedGraphIndex(ctx context.Context) (*invresolve.Manage
 		return nil, err
 	}
 	return invresolve.BuildManagedGraphIndex(snap.Graph()), nil
-}
-
-func (s *Service) loadLegacyVirtualHostIndex(ctx context.Context) (map[string]ports.OpenSSHVirtualHost, error) {
-	if s.openSSH == nil {
-		return nil, nil
-	}
-	// 实现 ports.MatchingOpenSSHConfigSource 的生产源（internal/host/openssh）在单次折叠内完成字面量+通配符+Match 识别，免重复目录枚举。
-	if _, isMatcher := s.openSSH.(ports.MatchingOpenSSHConfigSource); isMatcher {
-		return nil, nil
-	}
-	hosts, err := s.openSSH.ListVirtualHosts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return invresolve.BuildVirtualHostIndex(hosts), nil
 }

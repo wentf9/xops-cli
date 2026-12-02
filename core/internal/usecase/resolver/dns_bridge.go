@@ -39,7 +39,7 @@ func (a DNSAdapter) LookupCNAME(ctx context.Context, host string) (z ports.DNSCN
 	return a.unified.LookupCNAME(ctx, host)
 }
 
-// ProbeDNSAddress 对目标逻辑主机执行非致命只读 A/AAAA 诊断探测（供 xops hosts resolve 展示全四级解析链）：
+// ProbeDNSAddress 对目标逻辑主机执行非致命只读 A/AAAA 诊断探测（供 xops hosts resolve 展示完整解析溯源链）：
 //   - 若主机本身为 IP 字面量，记录 MatchDNSLiteralIP（零网络调用）；
 //   - 若配置了 DNSAdapter，经自定义 DNS → 系统 DNS 探测并记录命中服务器、路由与 IP 列表；
 //   - 离线或解析失败时绝不中断主解析流程，仅向轨迹写入非致命 ProbeError 摘要。

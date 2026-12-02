@@ -16,7 +16,7 @@ import (
 
 const maxRawTargetBytes = 512
 
-// ParsedTarget 保存解析 [user@]host[:port] 或 OpenSSH 别名后得到的强类型原始目标要素。
+// ParsedTarget 保存解析 [user@]host[:port] 或托管节点别名后得到的强类型原始目标要素。
 type ParsedTarget struct {
 	User     algebraic.Option[option.Username]
 	OrigHost option.OriginalHostSpec
@@ -35,7 +35,7 @@ func (p ParsedTarget) InlineLayer() option.OptionLayer {
 	return layer
 }
 
-// ParseSpec 解析用户传入的目标字符串（支持 [user@]host[:port]、[ipv6][:port]、裸 IPv6 与 OpenSSH 别名），
+// ParseSpec 解析用户传入的目标字符串（支持 [user@]host[:port]、[ipv6][:port]、裸 IPv6 与符号别名），
 // 严格拒绝空串、空白、控制/格式字符、多个 '@' 与前导零/越界端口。
 func ParseSpec(raw string, invalidErr error) (ParsedTarget, error) {
 	return ParseSpecWithManaged(raw, nil, invalidErr)
@@ -196,7 +196,7 @@ func hasForbiddenTargetChars(s string) bool {
 	})
 }
 
-// ExtractCLIJumpPolicy 提取依 INV-D3 须对全部 ProxyJump 上游跳板（含虚拟与临时跳板）生效的
+// ExtractCLIJumpPolicy 提取依 INV-D3 须对全部 ProxyJump 上游跳板（含托管与临时跳板）生效的
 // CLI 安全、非交互、信任库与传输算法覆写，绝不污染目标专用 HostName/Port/User/Proxy/Forward/Session/LocalCommand。
 func ExtractCLIJumpPolicy(cli option.OptionLayer) option.OptionLayer {
 	out := option.UnsetOptionLayer().WithUserKnownHostsFiles(cli.UserKnownHostsFiles()).WithGlobalKnownHostsFiles(cli.GlobalKnownHostsFiles()).
@@ -225,9 +225,9 @@ func ExtractCLIJumpPolicy(cli option.OptionLayer) option.OptionLayer {
 	return out
 }
 
-// NormalizeNonPersistedNodeLabel 对非持久化目标（OriginAdHoc / OriginOpenSSHVirtual）的 DNS 主机名标签执行小写规范化，
+// NormalizeNonPersistedNodeLabel 对非持久化临时目标（OriginAdHoc）的 DNS 主机名标签执行小写规范化，
 // 防止调用方以大写域名（如 "PROD.EXAMPLE.COM"）绕过大小写敏感的 guardrail.node_overrides 规则；
-// IP 字面量与非 DNS OpenSSH 别名原样保留。
+// IP 字面量与非 DNS 符号别名原样保留。
 func NormalizeNonPersistedNodeLabel(origHost option.OriginalHostSpec) string {
 	if ch, ok := origHost.CanonicalHost(); ok && ch.IsDNS() {
 		return ch.String()
@@ -236,7 +236,7 @@ func NormalizeNonPersistedNodeLabel(origHost option.OriginalHostSpec) string {
 }
 
 // ExtractCLIJumpAuthFallback 仅提取供临时 AdHoc ProxyJump 跳板兜底复用的 CLI 密钥认证项，
-// 避免覆盖 OpenSSH 虚拟跳板在 ~/.ssh/config 中显式绑定的 IdentityFile/CertificateFile/IdentitiesOnly。
+// 避免覆盖托管节点跳板显式绑定的 IdentityFile/CertificateFile/IdentitiesOnly。
 func ExtractCLIJumpAuthFallback(cli option.OptionLayer) option.OptionLayer {
 	out := option.UnsetOptionLayer().WithIdentityFiles(cli.IdentityFiles()).WithCertificateFiles(cli.CertificateFiles())
 	if v, ok := cli.IdentitiesOnly().Get(); ok {

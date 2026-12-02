@@ -311,34 +311,35 @@ func assertPendingCommitPanicEntersUncertain(t *testing.T, ctx context.Context, 
 	assertInvStreamCompleted(t, ctx, stream, false, "panic", true)
 }
 
-func TestImport_CrossNamespaceOpenSSHAndCustomMaxJumpDepth(t *testing.T) {
+func TestImport_InBundleJumpChainAndCustomMaxJumpDepth(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 
-	// 1. 空库导入：bundle 内 bundle-app -> OpenSSH osh-bastion -> bundle 内 bundle-jump 必须预检与落盘双双通过！
-	oshBastion := mustVirtualHost(t, "osh-bastion", "198.51.100.200", 22, "ops", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "bundle-jump")))
-	h := newInvHarness(t, nil, oshBastion)
+	// 1. 空库导入：bundle 内 bundle-app -> bundle-mid -> bundle-jump 必须预检与落盘双双通过！
+	h := newInvHarness(t, nil)
 	hJump := mustTestHost(t, "h-bjump", "198.51.100.201", 22)
+	hMid := mustTestHost(t, "h-bmid", "198.51.100.203", 22)
 	hApp := mustTestHost(t, "h-bapp", "198.51.100.202", 22)
 	idOps := mustTestIdentity(t, "id-bops", "ops", mustAgentAuth(t))
 	nJump := mustTestNode(t, "bundle-jump", "h-bjump", "id-bops", nil, nil, algebraic.None[secret.Ref](), nil)
-	nApp := mustTestNode(t, "bundle-app", "h-bapp", "id-bops", nil, mustProxyJump(t, "osh-bastion"), algebraic.None[secret.Ref](), nil)
+	nMid := mustTestNode(t, "bundle-mid", "h-bmid", "id-bops", nil, mustProxyJump(t, "bundle-jump"), algebraic.None[secret.Ref](), nil)
+	nApp := mustTestNode(t, "bundle-app", "h-bapp", "id-bops", nil, mustProxyJump(t, "bundle-mid"), algebraic.None[secret.Ref](), nil)
 	bundle, err := inventory.NewImportBundle(inventory.ImportBundleSpec{
 		SourceFormat: "custom",
-		Hosts:        []inventory.Host{hJump, hApp},
+		Hosts:        []inventory.Host{hJump, hMid, hApp},
 		Identities:   []inventory.Identity{idOps},
-		Nodes:        []inventory.Node{nJump, nApp},
+		Nodes:        []inventory.Node{nJump, nMid, nApp},
 	})
 	if err != nil {
 		t.Fatalf("NewImportBundle: %v", err)
 	}
 	prev, err := h.svc.PlanImport(ctx, ucinv.ImportSourceRequest{Bundle: algebraic.Some(bundle)})
 	if err != nil || prev.Report().HasConflicts() {
-		t.Fatalf("空库导入跨命名空间 OpenSSH ProxyJump 不应误报冲突: conflicts=%d entries=%+v err=%v", prev.Report().ConflictCount, prev.Report().Entries, err)
+		t.Fatalf("空库导入批内 ProxyJump 链不应误报冲突: conflicts=%d entries=%+v err=%v", prev.Report().ConflictCount, prev.Report().Entries, err)
 	}
 	appRes, err := h.svc.ApplyImport(ctx, ucinv.ApplyImportRequest{Source: ucinv.ImportSourceRequest{Bundle: algebraic.Some(bundle)}})
 	if err != nil || !appRes.Applied() {
-		t.Fatalf("空库导入跨命名空间 OpenSSH ProxyJump ApplyImport 失败: err=%v", err)
+		t.Fatalf("空库导入批内 ProxyJump 链 ApplyImport 失败: err=%v", err)
 	}
 
 	// 2. 自定义 MaxJumpDepth=1：在空库上导入 2 跳链 (d-n3 -> d-n2 -> d-n1)，PlanImport 与 ApplyImport(DryRun/Apply) 均须一致报冲突！
@@ -384,8 +385,8 @@ func TestDoctorAndCRUD_ReviewRegressions(t *testing.T) {
 		t.Fatalf("无效 HostID 早退必须闭合 OperationStream: err=%v closed=%v", err, badStream.IsClosed())
 	}
 
-	// 2. ValidateDAG 遇环路时返回 ErrProxyJumpCycle 且保留 DAGReport.Cycles。
-	assertValidateDAGPreservesCycles(t, ctx, h)
+	// 2. ValidateDAG 深度超限时返回 ErrProxyJumpDepthExceeded 并保留 MaxObservedDepth。
+	assertValidateDAGDepthExceeded(t, ctx, h)
 
 	// 3. Vault==nil 时 DeleteIdentity(DeleteUnusedSecrets=true) 必须写前失败关闭返回 ErrVaultUnavailable；
 	//    Doctor(CheckVaultSecrets=true, CheckPrivateKeys=true) 且缺端口时须发出 Warn 告警。
@@ -396,14 +397,24 @@ func TestDoctorAndCRUD_ReviewRegressions(t *testing.T) {
 	assertDoctorMultiKeyVaultStatusAndPostCommitGC(t, ctx, h)
 }
 
-func assertValidateDAGPreservesCycles(t *testing.T, ctx context.Context, h *invTestHarness) {
+func assertValidateDAGDepthExceeded(t *testing.T, ctx context.Context, h *invTestHarness) {
 	t.Helper()
-	vhA := mustVirtualHost(t, "cyc-a", "198.51.100.210", 22, "ops", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "cyc-b")))
-	vhB := mustVirtualHost(t, "cyc-b", "198.51.100.211", 22, "ops", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "cyc-a")))
-	hCyc := newInvHarness(t, nil, vhA, vhB)
-	rep, err := hCyc.svc.ValidateDAG(ctx, ucinv.QueryRequest{})
-	if !errors.Is(err, inventory.ErrProxyJumpCycle) || len(rep.Cycles) == 0 {
-		t.Fatalf("ValidateDAG 遇环路必须保留 Cycles 供诊断: err=%v cycles=%v", err, rep.Cycles)
+	hDeep := newInvHarness(t, nil)
+	host := mustTestHost(t, "h-d", "198.51.100.210", 22)
+	ident := mustTestIdentity(t, "id-d", "ops", mustAgentAuth(t))
+	mustCreateHost(t, hDeep.svc, host)
+	mustCreateIdentity(t, hDeep.svc, ident)
+	mustCreateNode(t, hDeep.svc, mustTestNode(t, "dag-0", "h-d", "id-d", nil, nil, algebraic.None[secret.Ref](), nil))
+	mustCreateNode(t, hDeep.svc, mustTestNode(t, "dag-1", "h-d", "id-d", nil, mustProxyJump(t, "dag-0"), algebraic.None[secret.Ref](), nil))
+	mustCreateNode(t, hDeep.svc, mustTestNode(t, "dag-2", "h-d", "id-d", nil, mustProxyJump(t, "dag-1"), algebraic.None[secret.Ref](), nil))
+	shallowSvc, err := ucinv.NewService(ucinv.ServiceConfig{
+		Store: hDeep.store, Gate: hDeep.gate, Clock: hDeep.clock, MaxJumpDepth: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewService(shallow): %v", err)
+	}
+	if _, err := shallowSvc.ValidateDAG(ctx, ucinv.QueryRequest{}); !errors.Is(err, inventory.ErrProxyJumpDepthExceeded) {
+		t.Fatalf("ValidateDAG 深度超限期望 ErrProxyJumpDepthExceeded，实际 err=%v", err)
 	}
 	_ = h
 }

@@ -262,6 +262,7 @@ func PlanKeyFingerprintBackfills(
 			Auth:        nextAuth,
 			Description: ident.Description(),
 			Tags:        ident.Tags(),
+			SyncSource:  ident.SyncSource(),
 		})
 		if rErr != nil {
 			rep.RecordAction(NewLocalizedDoctorFixAction(DoctorFixClassKeyFingerprint, DoctorFixStatusFailed, ident.ID().String(),

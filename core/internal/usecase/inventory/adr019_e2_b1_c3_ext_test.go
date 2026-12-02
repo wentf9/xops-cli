@@ -2,7 +2,6 @@ package inventory_test
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -16,114 +15,6 @@ import (
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
-
-// TestResolveTarget_E2_DualStateOriginAdHocAndImplicitUpgradeBlock 验证 ADR-019 E2 双态 OriginAdHoc 隔离：
-//   - AllowFullAdHocTier4=false（默认/MCP）：裁剪 Tier-4 且阻断 resolve_hop.go:62-66 隐式升级为 OpenSSHVirtual；
-//   - AllowFullAdHocTier4=true（CLI）：OriginAdHoc 完整继承 Tier-4 且允许非规范通配符别名升级；
-//   - OriginManaged 在 AllowFullAdHocTier4=true 下仍严守 INV-D2 裁剪并钳位禁用规范化。
-func TestResolveTarget_E2_DualStateOriginAdHocAndImplicitUpgradeBlock(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	ctx := context.Background()
-	t4HN, _ := option.ParseHostNameSpec("198.51.100.88")
-	t4User, _ := option.ParseUsername("corpops")
-	t4ID, _ := option.ParsePathListEntries([]string{"/keys/corp_id"})
-	t4ProxyCmd, _ := option.ParseProxyCommand("nc %h %p")
-
-	t4Wildcard := option.UnsetOptionLayer().
-		WithHostName(t4HN).
-		WithUser(t4User).
-		WithPort(2222).
-		WithIdentityFiles(t4ID).
-		WithForwardAgent(true).
-		WithProxyRoute(t4ProxyCmd)
-
-	spy := &spyOpenSSHSource{
-		tiers: map[string]option.OptionLayer{
-			"evil_alias":    t4Wildcard,
-			"198.51.100.20": t4Wildcard,
-			"managed-node":  t4Wildcard,
-		},
-	}
-	h := newInvHarness(t, nil)
-	hostM := mustHostWithAliases(t, "h-e2-m", "10.60.0.1", 22)
-	idM := mustParseIdentity(t, "id-e2-m", "mgduser", mustAgentAuth(t))
-	nodeM := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "managed-node"), HostRef: hostM.ID(), IdentityRef: idM.ID(), Origin: inventory.NewOriginManaged(),
-	})
-	mustCreateHost(t, h.svc, hostM)
-	mustCreateIdentity(t, h.svc, idM)
-	mustCreateNode(t, h.svc, nodeM)
-
-	diag := sim.NewSimDiagnosticSink()
-	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: spy, Env: mustLocalEnv(t, nil),
-		Store: h.store, Gate: h.gate, Vault: h.vault, Clock: h.clock, Entropy: h.rng.Fork(),
-		DiagnosticSink: diag,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-
-	// 1. 默认/MCP（AllowFullAdHocTier4=false）：非规范别名 evil_alias 命中 Host * HostName 时严禁隐式升级，失败关闭并记诊断。
-	if _, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "evil_alias", AllowFullAdHocTier4: false,
-	}); !errors.Is(err, option.ErrInvalidEndpoint) {
-		t.Fatalf("AllowFullAdHocTier4=false 必须阻断非规范别名隐式升级，实际=%v", err)
-	}
-	if !hasDiagContaining(diag.Records(), "blocked implicit OriginAdHoc upgrade") {
-		t.Fatalf("阻断隐式升级应输出脱敏诊断记录，实际=%+v", diag.Records())
-	}
-
-	// 2. AllowFullAdHocTier4=false 下 IP 临时目标裁剪 t4（剥离 User/Port/IdentityFile/ProxyCommand/ForwardAgent）。
-	rtMCP, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "198.51.100.20", AllowFullAdHocTier4: false,
-	})
-	if err != nil {
-		t.Fatalf("ResolveTarget(MCP adhoc IP): %v", err)
-	}
-	hopMCP, _ := rtMCP.Plan().Target()
-	if hopMCP.Username().String() != "localops" || hopMCP.Endpoint().String() != "198.51.100.20:22" ||
-		hopMCP.Transport().ForwardAgent() || hopMCP.Transport().IdentityFiles().IsSet() {
-		t.Fatalf("MCP OriginAdHoc 必须裁剪 Tier-4: user=%s ep=%s fa=%v ids=%v",
-			hopMCP.Username(), hopMCP.Endpoint(), hopMCP.Transport().ForwardAgent(), hopMCP.Transport().IdentityFiles().RawItems())
-	}
-	if _, isCmd := hopMCP.Transport().ProxyRoute().(*option.ProxyCommandSpec); isCmd {
-		t.Fatal("MCP OriginAdHoc 不得继承 Tier-4 ProxyCommand")
-	}
-
-	// 3. CLI（AllowFullAdHocTier4=true）：IP 临时目标完整继承 Tier-4；非规范别名 evil_alias 允许升级为 OpenSSHVirtual。
-	rtCLI, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "198.51.100.20", AllowFullAdHocTier4: true,
-	})
-	if err != nil {
-		t.Fatalf("ResolveTarget(CLI adhoc IP): %v", err)
-	}
-	hopCLI, _ := rtCLI.Plan().Target()
-	if rtCLI.OriginKind() != option.OriginAdHoc || hopCLI.Username().String() != "corpops" ||
-		hopCLI.Endpoint().String() != "198.51.100.88:2222" || !hopCLI.Transport().ForwardAgent() || !hopCLI.Transport().IdentityFiles().IsSet() {
-		t.Fatalf("CLI OriginAdHoc 应完整继承 Tier-4: origin=%s user=%s ep=%s fa=%v",
-			rtCLI.OriginKind(), hopCLI.Username(), hopCLI.Endpoint(), hopCLI.Transport().ForwardAgent())
-	}
-	rtWild, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "evil_alias", AllowFullAdHocTier4: true,
-	})
-	if err != nil || rtWild.OriginKind() != option.OriginOpenSSHVirtual {
-		t.Fatalf("CLI AllowFullAdHocTier4=true 应允许非规范别名升级为 OriginOpenSSHVirtual: origin=%s err=%v", rtWild.OriginKind(), err)
-	}
-
-	// 4. OriginManaged 即使在 AllowFullAdHocTier4=true 下仍严守 INV-D2 裁剪。
-	rtMgd, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "managed-node", AllowFullAdHocTier4: true, AllowDNSResolve: true,
-	})
-	if err != nil {
-		t.Fatalf("ResolveTarget(managed): %v", err)
-	}
-	hopMgd, _ := rtMgd.Plan().Target()
-	if hopMgd.Username().String() != "mgduser" || hopMgd.Endpoint().String() != "10.60.0.1:22" || hopMgd.Transport().ForwardAgent() {
-		t.Fatalf("OriginManaged 绝不可被 AllowFullAdHocTier4 放宽: user=%s ep=%s fa=%v",
-			hopMgd.Username(), hopMgd.Endpoint(), hopMgd.Transport().ForwardAgent())
-	}
-}
 
 // TestResolveTarget_B1_IdentitiesOnlyAgentAndIdentityAgentMatrix 验证 ADR-019 B1：
 //   - IdentitiesOnly=yes 保留带 IdentitiesOnly=true 标志的 AuthAgent（含 .pub 硬件密钥与 CertificateFile）；
@@ -253,7 +144,7 @@ func assertB1CertOnlyAndZeroCandidateBehavior(t *testing.T, ctx context.Context,
 }
 
 // TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization 验证 C3 无锁诊断发射：
-// 覆盖来源解析、规范化、CNAME 追链与 TraceID 透传，全部记录级别在 1..3 且零敏感明文。
+// 覆盖来源解析、只读 DNS 探测（不冻结 ResolvedEndpoint）与 TraceID 透传，全部记录级别在 1..3 且零敏感明文。
 func TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	rng := sim.NewSeededRand(99)
@@ -271,7 +162,6 @@ func TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization(t *testing.T) {
 	}
 
 	res := sim.NewSimDNSResolver(nil)
-	res.SetCNAME("api.alias.internal", "api-01.prod.internal")
 	res.SetHost("api-01.prod.internal", "10.70.0.1")
 	diag := sim.NewSimDiagnosticSink()
 
@@ -281,18 +171,19 @@ func TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	cli := option.UnsetOptionLayer().
-		WithCanonicalizeHostname(option.CanonicalizeYes).
-		WithCanonicalizePermittedCNAMEs(mustPermittedCNAMEs(t, "*.alias.internal:*.prod.internal"))
-	if _, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: "ops@api.alias.internal", CLIOptions: cli, AllowDNSResolve: true, AllowFullAdHocTier4: true,
-	}); err != nil {
+	rt, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target: "ops@api-01.prod.internal", AllowDNSResolve: true, ProbeDNSAddress: true,
+	})
+	if err != nil {
 		t.Fatalf("ResolveTarget(C3): %v", err)
+	}
+	if hop, _ := rt.Plan().Target(); hop.ResolvedEndpoint().IsSome() {
+		t.Fatalf("只读 ProbeDNSAddress 不得冻结 ResolvedEndpoint: %v", hop.ResolvedEndpoint())
 	}
 
 	recs := diag.Records()
-	if len(recs) < 2 {
-		t.Fatalf("期望至少 2 条诊断记录（来源+规范化/CNAME），实际=%d (%+v)", len(recs), recs)
+	if len(recs) < 1 {
+		t.Fatalf("期望至少 1 条诊断记录，实际=%d (%+v)", len(recs), recs)
 	}
 	for _, r := range recs {
 		if !r.IsValid() || r.Level() < ports.DiagnosticLevelMin || r.Level() > ports.DiagnosticLevelMax {
@@ -303,8 +194,8 @@ func TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization(t *testing.T) {
 			t.Fatalf("诊断记录未透传上下文 TraceID: got=(%v,%v) want=%s", gotTID, hasTID, tid)
 		}
 	}
-	if !hasDiagContaining(recs, "resolved target origin=") || !hasDiagContaining(recs, "permitted CNAME chain") {
-		t.Fatalf("缺少预期的来源与 CNAME 诊断内容: %+v", recs)
+	if !hasDiagContaining(recs, "resolved target origin=") {
+		t.Fatalf("缺少预期的来源诊断内容: %+v", recs)
 	}
 }
 

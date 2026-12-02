@@ -1,10 +1,11 @@
-// Package inventory 实现 XOps v2 全量资产管理与目标解析用例服务（ADR-004 / ADR-006 / ADR-008 / ADR-009 / ADR-019）。
+// Package inventory 实现 XOps v2 全量资产管理与目标解析用例服务（ADR-004 / ADR-006 / ADR-008 / ADR-009 / ADR-019 / ADR-021）。
 //
 // 核心职责：
-//   - 目标解析 ResolveTarget：兼容 Phase 2.5 只读切片并支持托管资产、跨命名空间 ProxyJump、E1 两轮 DNS 规范化与冻结计划、E2 双态 OriginAdHoc 裁剪、B1 IdentitiesOnly 代理过滤及 C3 无锁诊断发射；
-//   - 乐观并发 CAS CRUD：写前全图 NewGraph 与跨命名空间 Tarjan SCC ProxyJump DAG 校验，严分 Durability 状态；
-//   - 删除前反向引用与 5 位置+Pending 凭据保护/有界非取消安全回收；
-//   - 统一 FormatImporter / ImportBundle 导入调度（100% 零 v1 代码）；
+//   - 3 级目标解析 ResolveTarget：本地托管资产（Node > Profiles > DefaultIdentity > Global，4 槽求解）→ 顶层只读 AdHocRules -> Profile（仅 CLI 末跳，严格 INV-E2）→ 只读 DNS 诊断探测（常规连接计划期零单 IP 冻结）；
+//   - MCP 物理沙箱隔离 ForMCPSandbox()：共享活跃首连租约状态，强制锁死 AllowAdHocRules=false、清空解析期 AdHocRules、剥离 FileFormatImporter 能力并禁止 FilePath/Prune；
+//   - 乐观并发 CAS CRUD（Host / Identity / Profile / DefaultIdentity / Node / RenameNode）：写前全图 NewGraph 与含孤立 Profile 的 Tarjan SCC ProxyJump DAG 校验，严分 Durability 状态；
+//   - 删除前反向引用（含 Profile/DefaultIdentity/AdHocRules）与 6 位置+Pending 凭据保护/有界非取消安全回收；
+//   - 统一 FormatImporter / FileFormatImporter 离线导入与声明式幂等同步调度（AddOnly / Upsert / Prune，全量节点门控与审批防重放）；
 //   - 只读零泄露 Doctor、锁外执行 I/O 的全作用域 WithPendingEnrollment（PendingEnrollFSM）与加密私钥登记（VaultSagaFSM）。
 package inventory
 
@@ -43,10 +44,10 @@ var (
 	ErrKeySignerUnavailable   = invresolve.ErrKeySignerUnavailable   // 缺少私钥签名核验端口
 	ErrInteractionUnavailable = invresolve.ErrInteractionUnavailable // 不可交互环境
 	ErrClockUnavailable       = invresolve.ErrClockUnavailable       // 缺少时钟端口
-	ErrAssetNotFound          = invresolve.ErrAssetNotFound          // 目标 Host/Identity/Node 缺失
+	ErrAssetNotFound          = invresolve.ErrAssetNotFound          // 目标 Host/Identity/Profile/Node 缺失
 	ErrAssetAlreadyExists     = invresolve.ErrAssetAlreadyExists     // 目标标识重复
 	ErrAssetStillReferenced   = invresolve.ErrAssetStillReferenced   // 存在反向资产引用
-	ErrSecretStillReferenced  = invresolve.ErrSecretStillReferenced  // 存在 5 位置/Pending 凭据引用
+	ErrSecretStillReferenced  = invresolve.ErrSecretStillReferenced  // 存在 6 位置/Pending 凭据引用
 	ErrUnknownImportFormat    = invresolve.ErrUnknownImportFormat    // 未注册 FormatImporter
 	ErrImportConflict         = invresolve.ErrImportConflict         // 导入存在冲突
 	ErrCommitNotApplied       = invresolve.ErrCommitNotApplied       // CAS 提交确认未生效
@@ -56,11 +57,10 @@ var (
 	ErrEnrollmentAborted      = invresolve.ErrEnrollmentAborted      // 首连登记中止未落盘
 	ErrEnrollmentUncertain    = invresolve.ErrEnrollmentUncertain    // 首连登记不确定终态
 	ErrKeyFingerprintMismatch = invresolve.ErrKeyFingerprintMismatch // 私钥指纹失配
-	ErrCanonicalizeFailed     = invresolve.ErrCanonicalizeFailed     // 主机名两轮 DNS 规范化失败
 	ErrAmbiguousTarget        = invresolve.ErrAmbiguousTarget        // 目标规格匹配多个托管节点存在歧义
 )
 
-// RetainedSecret 复用 credential.RetainedSecret，描述因仍存在 5 位置或 Pending 引用而被安全保留的凭据条目。
+// RetainedSecret 复用 credential.RetainedSecret，描述因仍存在 6 位置或 Pending 引用而被安全保留的凭据条目。
 type RetainedSecret = credential.RetainedSecret
 
 // AssetReferencedError、SecretReferencedError 与 AmbiguousTargetError 复用内部叶包 invresolve 的只读结构化错误定义，

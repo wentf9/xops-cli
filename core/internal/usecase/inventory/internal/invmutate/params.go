@@ -1,8 +1,10 @@
 package invmutate
 
 import (
+	"cmp"
 	jsonv2 "encoding/json/v2"
 	"strconv"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -70,7 +72,43 @@ func IdentityGateParams(req IdentityMutationRequest, isUpdate bool) (map[string]
 	return p, nil
 }
 
-// NodeGateParams 构造 CreateNode / UpdateNode 的完整规范审批参数与实体载荷摘要绑定（含 Proxy/Options/Aliases/Privilege）。
+// ProfileGateParams 构造 CreateProfile / UpdateProfile / UpsertProfile 的完整规范审批参数与载荷摘要绑定。
+func ProfileGateParams(req ProfileMutationRequest, includeGC bool) (map[string]string, error) {
+	dig, err := CanonicalPayloadDigest(req.Profile)
+	if err != nil {
+		return nil, err
+	}
+	p := map[string]string{
+		"profile_id":     req.Profile.ID().String(),
+		"payload_digest": dig,
+	}
+	if includeGC {
+		p["gc_unreferenced_old_secrets"] = strconv.FormatBool(req.GCUnreferencedOldSecrets)
+	}
+	return p, nil
+}
+
+// DeleteProfileGateParams 构造 DeleteProfile 的规范审批参数绑定（含凭据删除副作用标志）。
+func DeleteProfileGateParams(req DeleteProfileRequest) (map[string]string, error) {
+	return map[string]string{
+		"profile_id":                   req.ID.String(),
+		"delete_unused_secrets":        strconv.FormatBool(req.DeleteUnusedSecrets),
+		"require_secrets_unreferenced": strconv.FormatBool(req.RequireSecretsUnreferenced),
+	}, nil
+}
+
+// SetDefaultIdentityGateParams 构造 SetDefaultIdentity 的规范审批参数绑定（区分设置与清除语义）。
+func SetDefaultIdentityGateParams(req SetDefaultIdentityRequest) (map[string]string, error) {
+	p := map[string]string{
+		"clear": strconv.FormatBool(req.IdentityID.IsNone()),
+	}
+	if id, ok := req.IdentityID.Get(); ok {
+		p["identity_id"] = id.String()
+	}
+	return p, nil
+}
+
+// NodeGateParams 构造 CreateNode / UpdateNode 的完整规范审批参数与实体载荷摘要绑定（含 Profiles/Proxy/Options/Aliases/Privilege）。
 func NodeGateParams(req NodeMutationRequest, isUpdate bool) (map[string]string, error) {
 	dig, err := CanonicalPayloadDigest(req.Node)
 	if err != nil {
@@ -79,8 +117,10 @@ func NodeGateParams(req NodeMutationRequest, isUpdate bool) (map[string]string, 
 	p := map[string]string{
 		"node_id":        req.Node.ID().String(),
 		"host_id":        req.Node.HostRef().String(),
-		"identity_id":    req.Node.IdentityRef().String(),
 		"payload_digest": dig,
+	}
+	if iid, ok := req.Node.IdentityRef().Get(); ok {
+		p["identity_id"] = iid.String()
 	}
 	if isUpdate {
 		p["cascade_removed_alias_refs"] = strconv.FormatBool(req.CascadeRemovedAliasRefs)
@@ -112,12 +152,12 @@ func DeleteNodeGateParams(req DeleteNodeRequest) (map[string]string, error) {
 	}, nil
 }
 
-// BundleGateParams 构造 UpsertManagedNodeBundle 的完整三实体载荷摘要与全量控制标志绑定。
+// BundleGateParams 构造 UpsertManagedNodeBundle 的完整载荷摘要（Host + 可选 Identity + Node）与全量控制标志绑定。
 func BundleGateParams(req invresolve.UpsertManagedNodeBundleRequest) (map[string]string, error) {
 	dig, err := CanonicalPayloadDigest(struct {
-		Host     inventory.Host     `json:"host"`
-		Identity inventory.Identity `json:"identity"`
-		Node     inventory.Node     `json:"node"`
+		Host     inventory.Host                       `json:"host"`
+		Identity algebraic.Option[inventory.Identity] `json:"identity,omitzero"`
+		Node     inventory.Node                       `json:"node"`
 	}{Host: req.Host, Identity: req.Identity, Node: req.Node})
 	if err != nil {
 		return nil, err
@@ -125,7 +165,6 @@ func BundleGateParams(req invresolve.UpsertManagedNodeBundleRequest) (map[string
 	p := map[string]string{
 		"node_id":                     req.Node.ID().String(),
 		"host_id":                     req.Host.ID().String(),
-		"identity_id":                 req.Identity.ID().String(),
 		"sync_derived_id":             strconv.FormatBool(req.SyncDerivedID),
 		"keep_old_id_as_alias":        strconv.FormatBool(req.KeepOldIDAsAlias),
 		"cascade_refs":                strconv.FormatBool(req.CascadeReferences),
@@ -133,6 +172,9 @@ func BundleGateParams(req invresolve.UpsertManagedNodeBundleRequest) (map[string
 		"prune_orphaned_entities":     strconv.FormatBool(req.PruneOrphanedEntities),
 		"gc_unreferenced_old_secrets": strconv.FormatBool(req.GCUnreferencedOldSecrets),
 		"payload_digest":              dig,
+	}
+	if ident, ok := req.Identity.Get(); ok {
+		p["identity_id"] = ident.ID().String()
 	}
 	if from, ok := req.RenameFrom.Get(); ok {
 		p["rename_from"] = from.String()
@@ -146,6 +188,7 @@ type rememberDigestWire struct {
 	HostID              algebraic.Option[inventory.HostID]        `json:"host_id,omitzero"`
 	IdentityID          algebraic.Option[inventory.IdentityID]    `json:"identity_id,omitzero"`
 	ExistingIdentityRef algebraic.Option[inventory.IdentityID]    `json:"existing_identity_ref,omitzero"`
+	Profiles            []inventory.ProfileID                     `json:"profiles,omitzero"`
 	Endpoint            netaddr.Endpoint                          `json:"endpoint"`
 	User                algebraic.Option[option.Username]         `json:"user,omitzero"`
 	Auth                inventory.AuthMethod                      `json:"auth,omitzero"`
@@ -157,7 +200,7 @@ type rememberDigestWire struct {
 	Description         string                                    `json:"description,omitzero"`
 }
 
-// RememberGateParams 构造 RememberTarget 的完整规范意图摘要与目标参数绑定。
+// RememberGateParams 构造 RememberTarget 的完整规范意图摘要与目标参数绑定（含可选 Profiles）。
 func RememberGateParams(req invresolve.RememberTargetRequest) (map[string]string, error) {
 	var userOpt algebraic.Option[option.Username]
 	if req.User.IsValid() {
@@ -165,7 +208,7 @@ func RememberGateParams(req invresolve.RememberTargetRequest) (map[string]string
 	}
 	dig, err := CanonicalPayloadDigest(rememberDigestWire{
 		Origin: req.Origin, NodeID: req.NodeID, HostID: req.HostID, IdentityID: req.IdentityID,
-		ExistingIdentityRef: req.ExistingIdentityRef, Endpoint: req.Endpoint, User: userOpt,
+		ExistingIdentityRef: req.ExistingIdentityRef, Profiles: req.Profiles, Endpoint: req.Endpoint, User: userOpt,
 		Auth: req.Auth, Aliases: req.Aliases, Tags: req.Tags, Proxy: req.Proxy,
 		Execution: req.Execution, Options: req.Options, Description: req.Description,
 	})
@@ -185,6 +228,13 @@ func RememberGateParams(req invresolve.RememberTargetRequest) (map[string]string
 	if ref, ok := req.ExistingIdentityRef.Get(); ok {
 		p["existing_identity_ref"] = ref.String()
 	}
+	if len(req.Profiles) > 0 {
+		names := make([]string, len(req.Profiles))
+		for i, pid := range req.Profiles {
+			names[i] = pid.String()
+		}
+		p["profiles"] = strings.Join(names, ",")
+	}
 	return p, nil
 }
 
@@ -202,21 +252,50 @@ func EnrollChallengeGateParams(req invresolve.EnrollChallengeRequest) (map[strin
 	}, nil
 }
 
-// ImportGateParams 构造 ApplyImport 的规范审批参数绑定，包含已解析 ImportBundle 的完整确定性载荷摘要。
-func ImportGateParams(bundle inventory.ImportBundle, format, sourceName string, dryRun bool) (map[string]string, error) {
+// ImportGateParamsSpec 承载 ApplyImport 规范审批参数绑定所需的全部声明式同步与文件导入控制字段（ADR-021 R-B5 / INV-E4）。
+type ImportGateParamsSpec struct {
+	Format         string
+	SourceName     string
+	FilePath       string
+	SyncMode       inventory.ImportSyncMode
+	SyncScope      algebraic.Option[inventory.SyncScope]
+	MergePolicy    algebraic.Option[inventory.ImportMergePolicy]
+	FollowIncludes bool
+	DryRun         bool
+}
+
+// ImportGateParams 构造 ApplyImport 的完整规范审批参数绑定：
+// 显式锁定 sync_mode、sync_source、follow_includes、merge_policy、dry_run 与 ImportBundle 确定性载荷摘要，
+// 阻断以低危 add_only 审批令牌重放高危 upsert/prune 或换源/展开 Include 的 INV-E4 攻击。
+func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) (map[string]string, error) {
 	dig, err := CanonicalPayloadDigest(bundle)
 	if err != nil {
 		return nil, err
 	}
+	mode := spec.SyncMode
+	if mode.IsZero() {
+		mode = inventory.ImportSyncAddOnly
+	}
 	p := map[string]string{
-		"dry_run":        strconv.FormatBool(dryRun),
-		"payload_digest": dig,
+		"dry_run":         strconv.FormatBool(spec.DryRun),
+		"sync_mode":       mode.String(),
+		"follow_includes": strconv.FormatBool(spec.FollowIncludes),
+		"payload_digest":  dig,
 	}
-	if format != "" {
-		p["format"] = format
+	if fmtName := cmp.Or(strings.ToLower(strings.TrimSpace(spec.Format)), bundle.SourceFormat()); fmtName != "" {
+		p["format"] = fmtName
 	}
-	if sourceName != "" {
-		p["source_name"] = sourceName
+	if spec.SourceName != "" {
+		p["source_name"] = spec.SourceName
+	}
+	if spec.FilePath != "" {
+		p["file_path"] = spec.FilePath
+	}
+	if sc, ok := spec.SyncScope.Get(); ok && sc.IsValid() {
+		p["sync_source"] = sc.SourceKey()
+	}
+	if mp, ok := spec.MergePolicy.Get(); ok && mp.IsValid() {
+		p["merge_policy"] = mp.String()
 	}
 	return p, nil
 }

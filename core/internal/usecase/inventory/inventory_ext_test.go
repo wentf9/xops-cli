@@ -10,7 +10,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sim"
@@ -30,64 +29,6 @@ func mustLocalEnv(t *testing.T, extra map[string]string) *sim.SimEnvPort {
 		t.Fatalf("NewLocalIdentityInfo: %v", err)
 	}
 	return sim.NewSimEnvPort(extra, id)
-}
-
-func mustVirtualHost(t *testing.T, alias, hostName string, port uint16, user string, layer option.OptionLayer) ports.OpenSSHVirtualHost {
-	t.Helper()
-	layer, epOpt := applyVirtualHostEndpoint(t, layer, hostName, port)
-	layer, userOpt := applyVirtualHostUser(t, layer, user)
-	vh, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias:      alias,
-		SourceFile: "/home/localops/.ssh/config",
-		Endpoint:   epOpt,
-		User:       userOpt,
-		Proxy:      layer.Proxy(),
-		Layer:      layer,
-	})
-	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost(%q): %v", alias, err)
-	}
-	return vh
-}
-
-func applyVirtualHostEndpoint(t *testing.T, layer option.OptionLayer, hostName string, port uint16) (option.OptionLayer, algebraic.Option[netaddr.Endpoint]) {
-	t.Helper()
-	if port != 0 {
-		layer = layer.WithPort(port)
-	}
-	if hostName == "" {
-		return layer, algebraic.None[netaddr.Endpoint]()
-	}
-	hn, err := option.ParseHostNameSpec(hostName)
-	if err != nil {
-		t.Fatalf("ParseHostNameSpec(%q): %v", hostName, err)
-	}
-	layer = layer.WithHostName(hn)
-	ch, err := netaddr.ParseCanonicalHost(hostName)
-	if err != nil {
-		return layer, algebraic.None[netaddr.Endpoint]()
-	}
-	p := port
-	if p == 0 {
-		p = netaddr.DefaultSSHPort
-	}
-	ep, err := netaddr.NewEndpoint(ch, p)
-	if err != nil {
-		return layer, algebraic.None[netaddr.Endpoint]()
-	}
-	return layer, algebraic.Some(ep)
-}
-
-func applyVirtualHostUser(t *testing.T, layer option.OptionLayer, user string) (option.OptionLayer, algebraic.Option[option.Username]) {
-	t.Helper()
-	if user == "" {
-		return layer, algebraic.None[option.Username]()
-	}
-	u, err := option.ParseUsername(user)
-	if err != nil {
-		t.Fatalf("ParseUsername(%q): %v", user, err)
-	}
-	return layer.WithUser(u), algebraic.Some(u)
 }
 
 func mustProxyJump(t *testing.T, raw string) option.ProxyRoute {
@@ -152,58 +93,25 @@ func TestResolveTarget_AdHocAndTierPrecedence(t *testing.T) {
 	}
 }
 
-func TestResolveTarget_AdHocTrimsTier4PerINVD2(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	ctx := context.Background()
-	env := mustLocalEnv(t, nil)
-
-	idList, err := option.ParsePathListEntries([]string{"/etc/should-not-leak"})
-	if err != nil {
-		t.Fatalf("ParsePathListEntries: %v", err)
-	}
-	// OpenSSH 源中包含与 IP 同名的配置，显式以 OriginAdHoc 解析时必须按 INV-D2 裁剪非 Mux/Transport 项。
-	t4Layer := option.UnsetOptionLayer().
-		WithServerAliveInterval(algebraic.FromStdDuration(45 * time.Second)).
-		WithIdentityFiles(idList)
-	vh := mustVirtualHost(t, "198.51.100.20", "198.51.100.20", 22, "t4user", t4Layer)
-	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: sim.NewSimOpenSSHConfigSource(vh),
-		Env:     env,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	res, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target:         "198.51.100.20",
-		ExplicitOrigin: algebraic.Some(option.OriginAdHoc),
-	})
-	if err != nil {
-		t.Fatalf("ResolveTarget: %v", err)
-	}
-	hop, _ := res.Plan().Target()
-	if hop.Username().String() != "localops" {
-		t.Fatalf("OriginAdHoc 不得采纳 t4 User，期望 localops，实际=%s", hop.Username())
-	}
-	if hop.Transport().ServerAliveInterval().Std() != 45*time.Second {
-		t.Fatalf("OriginAdHoc 应保留 t4 Transport 选项 ServerAliveInterval=45s，实际=%v", hop.Transport().ServerAliveInterval())
-	}
-	if hop.Transport().IdentityFiles().IsSet() {
-		t.Fatalf("OriginAdHoc 不得采纳 t4 IdentityFile，实际=%v", hop.Transport().IdentityFiles().RawItems())
-	}
-}
-
-func TestResolveTarget_OpenSSHVirtualAndRecursiveProxyJump(t *testing.T) {
+func TestResolveTarget_ManagedRecursiveProxyJumpAndTokenExpand(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 	env := mustLocalEnv(t, map[string]string{"KEY_TAG": "prod"})
 	svc := mustNewDiamondJumpService(t, env)
 
-	res, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "prod_db"})
+	idTpl, err := option.ParsePathListEntries([]string{"/keys/%r_${KEY_TAG}_ed25519"})
+	if err != nil {
+		t.Fatalf("ParsePathListEntries: %v", err)
+	}
+	res, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target:     "prod_db",
+		CLIOptions: option.UnsetOptionLayer().WithIdentityFiles(idTpl),
+	})
 	if err != nil {
 		t.Fatalf("ResolveTarget(prod_db): %v", err)
 	}
-	if res.OriginKind() != option.OriginOpenSSHVirtual {
-		t.Fatalf("期望 OriginOpenSSHVirtual，实际=%s", res.OriginKind())
+	if res.OriginKind() != option.OriginManaged {
+		t.Fatalf("期望 OriginManaged，实际=%s", res.OriginKind())
 	}
 	hops := res.Plan().HopSlice()
 	if len(hops) != 3 {
@@ -221,10 +129,6 @@ func TestResolveTarget_OpenSSHVirtualAndRecursiveProxyJump(t *testing.T) {
 
 func mustNewDiamondJumpService(t *testing.T, env ports.EnvPort) *ucinv.Service {
 	t.Helper()
-	idTpl, err := option.ParsePathListEntries([]string{"/keys/%r_${KEY_TAG}_ed25519"})
-	if err != nil {
-		t.Fatalf("ParsePathListEntries: %v", err)
-	}
 	certTpl, err := option.ParsePathListEntries([]string{"/keys/%r_${KEY_TAG}_ed25519-cert.pub"})
 	if err != nil {
 		t.Fatalf("ParsePathListEntries(cert): %v", err)
@@ -233,19 +137,38 @@ func mustNewDiamondJumpService(t *testing.T, env ports.EnvPort) *ucinv.Service {
 	if err != nil {
 		t.Fatalf("ParseEnvFilter: %v", err)
 	}
-	jump1 := mustVirtualHost(t, "jump1", "198.51.100.1", 2201, "j1", option.UnsetOptionLayer())
-	jump2 := mustVirtualHost(t, "jump2", "198.51.100.2", 2202, "j2", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "jump1")))
+	h := newInvHarness(t, nil)
+	h1 := mustTestHost(t, "h-j1", "198.51.100.1", 2201)
+	h2 := mustTestHost(t, "h-j2", "198.51.100.2", 2202)
+	h3 := mustTestHost(t, "h-db", "198.51.100.3", 2203)
+	id1 := mustTestIdentity(t, "id-j1", "j1", mustAgentAuth(t))
+	id2 := mustTestIdentity(t, "id-j2", "j2", mustAgentAuth(t))
+	id3 := mustTestIdentity(t, "id-db", "deploy", mustAgentAuth(t))
+	for _, host := range []inventory.Host{h1, h2, h3} {
+		mustCreateHost(t, h.svc, host)
+	}
+	for _, ident := range []inventory.Identity{id1, id2, id3} {
+		mustCreateIdentity(t, h.svc, ident)
+	}
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "jump1"), HostRef: h1.ID(), IdentityRef: algebraic.Some(id1.ID()), Origin: inventory.NewOriginManaged(),
+	}))
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "jump2"), HostRef: h2.ID(), IdentityRef: algebraic.Some(id2.ID()),
+		Proxy: mustProxyJump(t, "jump1"), Origin: inventory.NewOriginManaged(),
+	}))
 	appLayer := option.UnsetOptionLayer().
-		WithProxyRoute(mustProxyJump(t, "jump1,jump2")).
-		WithIdentityFiles(idTpl).
 		WithCertificateFiles(certTpl).
 		WithIdentitiesOnly(true).
 		WithBatchMode(true).
 		WithSendEnv(sendEnv)
-	app := mustVirtualHost(t, "prod_db", "198.51.100.3", 2203, "deploy", appLayer)
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "prod_db"), HostRef: h3.ID(), IdentityRef: algebraic.Some(id3.ID()),
+		Proxy: mustProxyJump(t, "jump1,jump2"), Options: appLayer, Origin: inventory.NewOriginManaged(),
+	}))
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: sim.NewSimOpenSSHConfigSource(jump1, jump2, app),
-		Env:     env,
+		Store: h.store,
+		Env:   env,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -255,7 +178,6 @@ func mustNewDiamondJumpService(t *testing.T, env ports.EnvPort) *ucinv.Service {
 
 func assertExpandedPrivateKeyAuth(t *testing.T, hop plan.HopSpec) {
 	t.Helper()
-	// ADR-019 B1：IdentitiesOnly=yes 且 IdentityAgent 未禁用时编译 [AuthPrivateKey, AuthAgent(identitiesOnly=true)]。
 	comp, ok := hop.Auth().(*inventory.AuthComposite)
 	if !ok || len(comp.Methods()) != 2 {
 		t.Fatalf("期望末跳认证为 2 项 *AuthComposite([PrivateKey, Agent(identitiesOnly)])，实际=%T (%#v)", hop.Auth(), hop.Auth())
@@ -280,39 +202,55 @@ func TestResolveTarget_ProxyJumpCycleAndDepthGuard(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 	env := mustLocalEnv(t, nil)
+	h := newInvHarness(t, nil)
 
-	a := mustVirtualHost(t, "node-a", "198.51.100.11", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "node-b")))
-	b := mustVirtualHost(t, "node-b", "198.51.100.12", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "node-a")))
-	self := mustVirtualHost(t, "node-self", "198.51.100.13", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "node-self")))
+	h0 := mustTestHost(t, "h-d0", "198.51.100.30", 22)
+	h1 := mustTestHost(t, "h-d1", "198.51.100.31", 22)
+	h2 := mustTestHost(t, "h-d2", "198.51.100.32", 22)
+	h3 := mustTestHost(t, "h-d3", "198.51.100.33", 22)
+	idU := mustTestIdentity(t, "id-u", "u", mustAgentAuth(t))
+	for _, host := range []inventory.Host{h0, h1, h2, h3} {
+		mustCreateHost(t, h.svc, host)
+	}
+	mustCreateIdentity(t, h.svc, idU)
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "h0"), HostRef: h0.ID(), IdentityRef: algebraic.Some(idU.ID()), Origin: inventory.NewOriginManaged(),
+	}))
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "h1"), HostRef: h1.ID(), IdentityRef: algebraic.Some(idU.ID()),
+		Proxy: mustProxyJump(t, "h0"), Origin: inventory.NewOriginManaged(),
+	}))
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "h2"), HostRef: h2.ID(), IdentityRef: algebraic.Some(idU.ID()),
+		Proxy: mustProxyJump(t, "h1"), Origin: inventory.NewOriginManaged(),
+	}))
+	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
+		ID: mustParseNodeID(t, "h3"), HostRef: h3.ID(), IdentityRef: algebraic.Some(idU.ID()),
+		Proxy: mustProxyJump(t, "h2"), Origin: inventory.NewOriginManaged(),
+	}))
 
-	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH:      sim.NewSimOpenSSHConfigSource(a, b, self),
-		Env:          env,
-		MaxJumpDepth: 2,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	if _, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "node-a"}); !errors.Is(err, ucinv.ErrProxyJumpCycle) {
-		t.Fatalf("多跳环路期望 ErrProxyJumpCycle，实际=%v", err)
-	}
-	if _, err := svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "node-self"}); !errors.Is(err, ucinv.ErrProxyJumpCycle) {
-		t.Fatalf("自环期望 ErrProxyJumpCycle，实际=%v", err)
-	}
-
-	// 深度超过 MaxJumpDepth=2：h3 -> h2 -> h1 -> h0（深度 3）。
-	h0 := mustVirtualHost(t, "h0", "198.51.100.30", 22, "u", option.UnsetOptionLayer())
-	h1 := mustVirtualHost(t, "h1", "198.51.100.31", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "h0")))
-	h2 := mustVirtualHost(t, "h2", "198.51.100.32", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "h1")))
-	h3 := mustVirtualHost(t, "h3", "198.51.100.33", 22, "u", option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "h2")))
 	deepSvc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH:      sim.NewSimOpenSSHConfigSource(h0, h1, h2, h3),
+		Store:        h.store,
 		Env:          env,
 		MaxJumpDepth: 2,
 	})
 	if err != nil {
 		t.Fatalf("NewService(deep): %v", err)
 	}
+	// CLI -J h1 指向 h0（h1 -> h0）形成环路；CLI -J h0 指向 h0 形成自环。
+	if _, err := deepSvc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target:     "h0",
+		CLIOptions: option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "h1")),
+	}); !errors.Is(err, ucinv.ErrProxyJumpCycle) {
+		t.Fatalf("多跳环路期望 ErrProxyJumpCycle，实际=%v", err)
+	}
+	if _, err := deepSvc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
+		Target:     "h0",
+		CLIOptions: option.UnsetOptionLayer().WithProxyRoute(mustProxyJump(t, "h0")),
+	}); !errors.Is(err, ucinv.ErrProxyJumpCycle) {
+		t.Fatalf("自环期望 ErrProxyJumpCycle，实际=%v", err)
+	}
+	// 深度超过 MaxJumpDepth=2：h3 -> h2 -> h1 -> h0（深度 3）。
 	if _, err := deepSvc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "h3"}); !errors.Is(err, ucinv.ErrProxyJumpDepthExceeded) {
 		t.Fatalf("深度超限期望 ErrProxyJumpDepthExceeded，实际=%v", err)
 	}

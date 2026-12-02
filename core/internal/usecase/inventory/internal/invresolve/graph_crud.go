@@ -1,6 +1,8 @@
 package invresolve
 
 import (
+	"context"
+	"io"
 	"slices"
 	"strings"
 
@@ -8,52 +10,45 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// VirtualHostsToJumpNodes 将有效 OpenSSH 虚拟主机条目投影为用于 DAG 校验的 OpenSSHJumpNode 列表。
-func VirtualHostsToJumpNodes(vhs []ports.OpenSSHVirtualHost) ([]inventory.OpenSSHJumpNode, error) {
-	out := make([]inventory.OpenSSHJumpNode, 0, len(vhs))
-	for _, vh := range vhs {
-		if vh.IsValid() {
-			jn, err := vh.JumpNode()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, jn)
-		}
-	}
-	return out, nil
+// streamOnlyFormatImporter 是只实现 ports.FormatImporter 的窄包装器，
+// 用于 ForMCPSandbox() 在物理层彻底剥离 ports.FileFormatImporter 能力（0 匿名接口断言）。
+type streamOnlyFormatImporter struct {
+	inner ports.FormatImporter
 }
 
-// FilterReachableOpenSSHNodes 提取从托管节点 ProxyJump 边按跨命名空间规则可达的 OpenSSH 节点闭包：
-// 既完整阻断跨命名空间 Tarjan 环路、悬空跳板与间接引用删除，又避免外部未引用 ~/.ssh/config 条目死锁创建。
-func FilterReachableOpenSSHNodes(nodes []inventory.Node, all []inventory.OpenSSHJumpNode) []inventory.OpenSSHJumpNode {
-	if len(nodes) == 0 || len(all) == 0 {
+func (w streamOnlyFormatImporter) Format() string { return w.inner.Format() }
+
+func (w streamOnlyFormatImporter) Import(ctx context.Context, sourceName string, r io.Reader) (inventory.ImportBundle, error) {
+	return w.inner.Import(ctx, sourceName, r)
+}
+
+// StripFileFormatImporter 将任意 ports.FormatImporter 包装为仅实现纯流 ports.FormatImporter 的窄视图，
+// 确保经 ports.ImportFromFile 调用时恒定失败关闭返回 ports.ErrUnsupported。
+func StripFileFormatImporter(imp ports.FormatImporter) ports.FormatImporter {
+	if imp == nil {
 		return nil
 	}
-	managed, byAlias := IndexManagedNames(nodes), make(map[string]inventory.OpenSSHJumpNode, len(all))
-	for _, on := range all {
-		byAlias[on.Alias()] = on
+	if _, already := imp.(streamOnlyFormatImporter); already {
+		return imp
 	}
-	seen, queue := make(map[string]bool), make([]string, 0)
-	enqueue := func(route option.ProxyRoute, skipManaged bool) {
-		for _, h := range ProxyJumpHopHosts(route) {
-			if _, ok := byAlias[h]; ok && (!skipManaged || !managed[h]) && !seen[h] {
-				seen[h], queue = true, append(queue, h)
-			}
-		}
+	return streamOnlyFormatImporter{inner: imp}
+}
+
+// WrapStreamOnlyImporters 复制导入器注册表并将全部成员经 StripFileFormatImporter 剥离文件导入能力。
+func WrapStreamOnlyImporters(src map[string]ports.FormatImporter) map[string]ports.FormatImporter {
+	if len(src) == 0 {
+		return make(map[string]ports.FormatImporter)
 	}
-	for _, n := range nodes {
-		enqueue(n.EffectiveProxy(), true)
+	out := make(map[string]ports.FormatImporter, len(src))
+	for k, imp := range src {
+		out[k] = StripFileFormatImporter(imp)
 	}
-	for len(queue) > 0 {
-		cur := byAlias[queue[0]]
-		queue = queue[1:]
-		enqueue(cur.Proxy(), false)
-	}
-	return slices.DeleteFunc(slices.Clone(all), func(on inventory.OpenSSHJumpNode) bool { return !seen[on.Alias()] })
+	return out
 }
 
 // IndexManagedNames 构建受管节点 ID 与全部别名的只读集合。
@@ -183,62 +178,93 @@ func EnsureRefsUnreferenced(next inventory.Graph, refs []secret.Ref, pending []i
 	return nil
 }
 
-// ValidateImportSource 校验导入源（Bundle 与 Format/Reader 二选一互斥）与可选 ExpectedRevision 合法性。
-func ValidateImportSource(bundleOpt algebraic.Option[inventory.ImportBundle], format string, hasReader bool, expRev algebraic.Option[ports.Revision]) error {
-	hasBundle, hasFormat := bundleOpt.IsSome(), strings.TrimSpace(format) != ""
-	b, _ := bundleOpt.Get()
-	switch {
-	case expRev.IsSome() && !expRev.OrElse(ZeroVal[ports.Revision]()).IsValid():
+// ImportSourceSpec 承载导入源校验所需的只读参数。
+type ImportSourceSpec struct {
+	Format           string
+	HasReader        bool
+	FilePath         algebraic.Option[pathalg.LocalSourcePath]
+	FollowIncludes   bool
+	SyncMode         inventory.ImportSyncMode
+	SyncScope        algebraic.Option[inventory.SyncScope]
+	MergePolicy      algebraic.Option[inventory.ImportMergePolicy]
+	Bundle           algebraic.Option[inventory.ImportBundle]
+	ExpectedRevision algebraic.Option[ports.Revision]
+}
+
+// NormalizeImportSyncMode 将零值同步模式兼容归一化为最安全的只增模式 ImportSyncAddOnly，
+// 并对越界非法枚举值严格失败关闭。
+func NormalizeImportSyncMode(raw inventory.ImportSyncMode) (inventory.ImportSyncMode, error) {
+	if raw.IsZero() {
+		return inventory.ImportSyncAddOnly, nil
+	}
+	if !raw.IsValid() {
+		return inventory.ImportSyncInvalid, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "sync_mode"))
+	}
+	return raw, nil
+}
+
+// ValidateImportSource 校验三类互斥导入源（Bundle / Reader / FilePath）、同步模式、作用域、合并策略与可选 ExpectedRevision。
+func ValidateImportSource(spec ImportSourceSpec) (inventory.ImportSyncMode, error) {
+	mode, err := NormalizeImportSyncMode(spec.SyncMode)
+	if err != nil {
+		return inventory.ImportSyncInvalid, err
+	}
+	if err := validateImportOptionFields(spec); err != nil {
+		return inventory.ImportSyncInvalid, err
+	}
+	if err := validateImportSourceExclusivity(spec); err != nil {
+		return inventory.ImportSyncInvalid, err
+	}
+	if err := validateImportSyncScope(spec, mode); err != nil {
+		return inventory.ImportSyncInvalid, err
+	}
+	return mode, nil
+}
+
+func validateImportOptionFields(spec ImportSourceSpec) error {
+	if rev, ok := spec.ExpectedRevision.Get(); ok && !rev.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ExpectedRevision"))
-	case hasBundle && (hasFormat || hasReader):
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Bundle"), domi18n.Str("second", "Format/Reader"))
-	case hasBundle && !b.IsValid():
-		return domi18n.WrapSentinel(ErrInvalidRequest, inventory.ErrInvalidImportBundle)
-	case !hasBundle && (!hasFormat || !hasReader):
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "Bundle, (Format, Reader)"))
+	}
+	if mp, ok := spec.MergePolicy.Get(); ok && !mp.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "MergePolicy"))
+	}
+	if sc, ok := spec.SyncScope.Get(); ok && !sc.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SyncScope"))
 	}
 	return nil
 }
 
-// ReconcileImportDAGReport 基于合并后候选节点集 (existing ∪ bundleAdded) 重新计算跨命名空间可达 OpenSSH 闭包，
-// 并按 maxJumpDepth 执行权威 Tarjan DAG 校验以刷新 ImportReport 中的 proxy_dag 冲突项。
-func ReconcileImportDAGReport(report *inventory.ImportReport, existingNodes, bundleNodes []inventory.Node, allOpenSSH []inventory.OpenSSHJumpNode, maxJumpDepth int) {
-	addNodes, cleaned := make(map[string]bool), make([]inventory.ImportEntry, 0, len(report.Entries))
-	for _, e := range report.Entries {
-		if e.AssetKind == "graph" && e.AssetID == "proxy_dag" {
-			if e.Action == inventory.ImportActionConflict {
-				report.ConflictCount--
-			}
-			continue
-		}
-		if e.AssetKind == "node" && e.Action == inventory.ImportActionAdd {
-			addNodes[e.AssetID] = true
-		}
-		cleaned = append(cleaned, e)
+func validateImportSourceExclusivity(spec ImportSourceSpec) error {
+	b, hasBundle := spec.Bundle.Get()
+	fp, hasFile := spec.FilePath.Get()
+	hasFormat := strings.TrimSpace(spec.Format) != ""
+	switch {
+	case hasBundle && (hasFormat || spec.HasReader || hasFile || spec.FollowIncludes):
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Bundle"), domi18n.Str("second", "Format/Reader/FilePath"))
+	case hasBundle && !b.IsValid():
+		return domi18n.WrapSentinel(ErrInvalidRequest, inventory.ErrInvalidImportBundle)
+	case hasFile && spec.HasReader:
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "FilePath"), domi18n.Str("second", "Reader"))
+	case hasFile && (!hasFormat || !fp.IsValid()):
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "FilePath"))
+	case spec.HasReader && !hasFormat:
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "Format"))
+	case spec.HasReader && spec.FollowIncludes:
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Reader"), domi18n.Str("second", "FollowIncludes"))
+	case !hasBundle && !hasFile && !spec.HasReader:
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "Bundle, (Format, Reader), (Format, FilePath)"))
 	}
-	merged := slices.Clone(existingNodes)
-	for _, n := range bundleNodes {
-		if addNodes[n.ID().String()] {
-			merged = append(merged, n)
-		}
-	}
-	if _, dagErr := inventory.ValidateProxyDAG(merged, FilterReachableOpenSSHNodes(merged, allOpenSSH), maxJumpDepth); dagErr != nil {
-		cleaned = append(cleaned, inventory.ImportEntry{AssetKind: "graph", AssetID: "proxy_dag", Action: inventory.ImportActionConflict, Reason: dagErr.Error()})
-		report.ConflictCount++
-	}
-	report.Entries = cleaned
+	return nil
 }
 
-// MergeImportAssets 按 ImportReport 中核准的 ImportActionAdd 集合将导入包资产合并到现有资产切片中。
-func MergeImportAssets(existing inventory.Graph, bundle inventory.ImportBundle, report inventory.ImportReport) ([]inventory.Host, []inventory.Identity, []inventory.Node) {
-	add := make(map[string]bool, report.AddCount)
-	for _, e := range report.Entries {
-		if e.Action == inventory.ImportActionAdd {
-			add[e.AssetKind+":"+e.AssetID] = true
-		}
+func validateImportSyncScope(spec ImportSourceSpec, mode inventory.ImportSyncMode) error {
+	sc, hasScope := spec.SyncScope.Get()
+	if mode != inventory.ImportSyncAddOnly && !hasScope && spec.FilePath.IsNone() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvSyncScopeRequired, domi18n.Str("mode", mode.String()))
 	}
-	hosts := append(existing.Hosts(), slices.DeleteFunc(bundle.Hosts(), func(h inventory.Host) bool { return !add["host:"+h.ID().String()] })...)
-	idents := append(existing.Identities(), slices.DeleteFunc(bundle.Identities(), func(i inventory.Identity) bool { return !add["identity:"+i.ID().String()] })...)
-	nodes := append(existing.Nodes(), slices.DeleteFunc(bundle.Nodes(), func(n inventory.Node) bool { return !add["node:"+n.ID().String()] })...)
-	return hosts, idents, nodes
+	if fmtName := strings.ToLower(strings.TrimSpace(spec.Format)); hasScope && fmtName != "" && sc.Format() != fmtName {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMismatch,
+			domi18n.Str("field", "sync_scope.format"), domi18n.BoundStr("actual", sc.Format()), domi18n.BoundStr("expected", fmtName))
+	}
+	return nil
 }

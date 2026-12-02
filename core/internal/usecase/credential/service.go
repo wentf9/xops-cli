@@ -44,7 +44,7 @@ type ServiceConfig struct {
 	VaultUnlockConfigSyncer VaultUnlockConfigSyncer
 	// DefaultVaultStore 可选记录默认凭据库逻辑名称（未显式指定 Store 时供 Rewrap 配置同步与维护摘要使用）。
 	DefaultVaultStore string
-	// Store 可选注入资产配置存储端口（执行 VaultSagaFSM、5 位置引用检查与安全删除时必填）。
+	// Store 可选注入资产配置存储端口（执行 VaultSagaFSM、6 位置引用检查与安全删除时必填）。
 	Store ports.InventoryStore
 	// Interaction 可选注入交互式输入端口（执行 *Interactive 方法时必填）。
 	Interaction ports.InteractionPort

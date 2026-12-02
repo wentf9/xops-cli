@@ -8,18 +8,17 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// DoctorSeverity 与 DoctorFinding 复用 credential 包定义，保持全仓只读诊断模型与 JSON v2 往返完全统一。
+// DoctorSeverity、DoctorFinding、DoctorRequest 与 DoctorReport 统一复用 credential 与 invmutate 定义。
 type (
 	DoctorSeverity = credential.DoctorSeverity
 	DoctorFinding  = credential.DoctorFinding
+	DoctorRequest  = invmutate.DoctorRequest
+	DoctorReport   = invmutate.DoctorReport
 )
 
 // 诊断严重级别常量别名。
@@ -30,37 +29,7 @@ const (
 	DoctorSeverityError   = credential.DoctorSeverityError
 )
 
-// 只读零泄露 Doctor 契约类型定义（支持 JSON v2 往返）。
-type (
-	// DoctorRequest 描述只读零泄露资产系统诊断请求。
-	DoctorRequest struct {
-		CheckVaultSecrets, CheckPrivateKeys bool
-		LegacyConfigDetectedPath            string // 可选纯数据只读旧版配置路径覆盖提示（非空时优先于 ServiceConfig 注入值，本包禁触盘）
-		ExtraPending                        []inventory.PendingSecretRef
-		Risk                                algebraic.Option[security.RiskLevel]
-		Approval                            algebraic.Option[gate.ApprovalSubmission]
-		OperationStream                     *events.OperationStream
-	}
-	// DoctorReport 封装资产系统只读诊断报告（严禁包含任何明文机密，支持 JSON v2 往返）。
-	DoctorReport struct {
-		Healthy            bool                                `json:"healthy"`
-		Revision           algebraic.Option[ports.Revision]    `json:"revision,omitzero"`
-		VaultStatus        algebraic.Option[ports.VaultStatus] `json:"vault_status,omitzero"`
-		StoreStatuses      map[string]ports.VaultStatus        `json:"store_statuses,omitzero"`
-		HostCount          int                                 `json:"host_count"`
-		IdentityCount      int                                 `json:"identity_count"`
-		NodeCount          int                                 `json:"node_count"`
-		SecretRefCount     int                                 `json:"secret_ref_count"`
-		ActivePendingCount int                                 `json:"active_pending_count"`
-		DAGMaxDepth        int                                 `json:"dag_max_depth"`
-		ErrorCount         int                                 `json:"error_count"`
-		WarnCount          int                                 `json:"warn_count"`
-		InfoCount          int                                 `json:"info_count"`
-		Findings           []DoctorFinding                     `json:"findings,omitzero"`
-	}
-)
-
-// Doctor 经 CapInspect 鉴权执行严格只读资产诊断：核验快照、跨命名空间 Tarjan DAG、OpenSSH 别名遮蔽、
+// Doctor 经 CapInspect 鉴权执行严格只读资产诊断：核验快照、含孤立 Profile 的 Tarjan DAG、adhoc_rules 模板一致性、
 // 权威凭据存储表与可选零明文 Vault 探活（复用 credential.InspectVaultAndSecrets）、全路径私钥检查与闲置资产提示。
 func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, error) {
 	if err := invresolve.ValidateExtraPending(req.ExtraPending); err != nil {
@@ -79,22 +48,22 @@ func (s *Service) Doctor(ctx context.Context, req DoctorRequest) (DoctorReport, 
 func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []inventory.PendingSecretRef) DoctorReport {
 	rep := DoctorReport{Healthy: true, ActivePendingCount: len(pending)}
 	if legacyPath := invresolve.PickIf(strings.TrimSpace(req.LegacyConfigDetectedPath) != "", strings.TrimSpace(req.LegacyConfigDetectedPath), s.legacyConfigDetectedPath); legacyPath != "" {
-		// 仅消费上层组合根经无条件文件名级只读 Lstat 双通道探测注入的纯数据提示（覆盖仅旧配置与新旧共存场景），严禁本用例层自行访问旧版文件，并以结构化双轨消息输出。
-		addFinding(&rep, DoctorSeverityWarn, "legacy_config_detected", security.SanitizePromptText(legacyPath), domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected), nil)
+		// 仅消费上层组合根经无条件文件名级只读 Lstat 双通道探测注入的纯数据提示，严禁本用例层自行访问旧版文件，并以结构化双轨消息输出。
+		invmutate.AddDoctorFinding(&rep, DoctorSeverityWarn, "legacy_config_detected", security.SanitizePromptText(legacyPath), domi18n.NewMessage(domi18n.KeyUCDoctorLegacyConfigDetected), nil)
 	}
 	for _, p := range pending {
-		addFinding(&rep, DoctorSeverityInfo, "active_pending_secret_pin", p.Ref.String(), domi18n.NewMessage(domi18n.KeyUCDoctorPendingSecretPin, domi18n.BoundStr("owner", p.OwnerID)), nil)
+		invmutate.AddDoctorFinding(&rep, DoctorSeverityInfo, "active_pending_secret_pin", p.Ref.String(), domi18n.NewMessage(domi18n.KeyUCDoctorPendingSecretPin, domi18n.BoundStr("owner", p.OwnerID)), nil)
 	}
 	var allRefs []inventory.SecretReference
 	var graphStores []string
 	if snap, err := s.store.Load(ctx); err != nil {
-		addFinding(&rep, DoctorSeverityError, "store_load_failed", "", domi18n.NewMessage(domi18n.KeyUCDoctorStoreLoadSnap), err)
+		invmutate.AddDoctorFinding(&rep, DoctorSeverityError, "store_load_failed", "", domi18n.NewMessage(domi18n.KeyUCDoctorStoreLoadSnap), err)
 		for _, p := range pending {
 			allRefs = append(allRefs, inventory.SecretReference{Location: inventory.SecretLocPending, OwnerID: p.OwnerID, Ref: p.Ref})
 		}
 	} else {
 		g := snap.Graph()
-		rep.Revision, rep.HostCount, rep.IdentityCount, rep.NodeCount = algebraic.Some(snap.Revision()), len(g.Hosts()), len(g.Identities()), len(g.Nodes())
+		rep.Revision, rep.HostCount, rep.IdentityCount, rep.ProfileCount, rep.NodeCount = algebraic.Some(snap.Revision()), len(g.Hosts()), len(g.Identities()), len(g.Profiles()), len(g.Nodes())
 		allRefs, graphStores = g.AllSecretReferences(pending...), g.KnownStores()
 		s.doctorCheckGraphTopology(ctx, g, req.CheckPrivateKeys, &rep)
 	}
@@ -106,72 +75,21 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []in
 	rep.VaultStatus = vRes.VaultStatus
 	rep.StoreStatuses = vRes.StoreStatuses
 	for _, f := range vRes.Findings {
-		appendDoctorFinding(&rep, f)
+		invmutate.AppendDoctorFinding(&rep, f)
 	}
 	return rep
 }
 
 func (s *Service) doctorCheckGraphTopology(ctx context.Context, g inventory.Graph, checkKeys bool, rep *DoctorReport) {
-	openSSHNodes := s.doctorCheckOpenSSH(ctx, g, rep)
-	if dagRep, err := inventory.ValidateProxyDAG(g.Nodes(), openSSHNodes, s.maxJumpDepth); err != nil {
-		addFinding(rep, DoctorSeverityError, "proxy_dag_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorProxyDAGInvalid), err)
+	if dagRep, err := inventory.ValidateProxyDAG(g.Nodes(), g.Profiles(), s.maxJumpDepth); err != nil {
+		invmutate.AddDoctorFinding(rep, DoctorSeverityError, "proxy_dag_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorProxyDAGInvalid), err)
 	} else {
 		rep.DAGMaxDepth = dagRep.MaxObservedDepth
 	}
-	for _, f := range invmutate.CollectDoctorGraphFindings(g, s.globalOptions.Proxy(), openSSHNodes) {
-		addFinding(rep, DoctorSeverityWarn, f.Code, f.Subject, f.Msg, nil)
+	for _, f := range invmutate.CollectDoctorGraphFindings(g, s.globalOptions.Proxy()) {
+		invmutate.AddDoctorFinding(rep, DoctorSeverityWarn, f.Code, f.Subject, f.Msg, nil)
 	}
-	for _, rf := range invmutate.InspectGraphPrivateKeysAndUnused(ctx, g, checkKeys, s.keySigner) {
-		addFinding(rep, mapRawDoctorSeverity(rf.Severity), rf.Code, rf.Subject, rf.Msg, rf.Cause)
-	}
-}
-
-func mapRawDoctorSeverity(sev uint8) DoctorSeverity {
-	switch sev {
-	case invmutate.DoctorSevError:
-		return DoctorSeverityError
-	case invmutate.DoctorSevWarn:
-		return DoctorSeverityWarn
-	default:
-		return DoctorSeverityInfo
-	}
-}
-
-func (s *Service) doctorCheckOpenSSH(ctx context.Context, g inventory.Graph, rep *DoctorReport) []inventory.OpenSSHJumpNode {
-	if s.openSSH == nil {
-		return nil
-	}
-	vhs, err := s.openSSH.ListVirtualHosts(ctx)
-	if err != nil {
-		addFinding(rep, DoctorSeverityWarn, "openssh_source_error", "", domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHReadFailed), err)
-		return nil
-	}
-	shadowKeys := invmutate.IndexOpenSSHShadowKeys(g)
-	for _, vh := range vhs {
-		if vh.IsValid() && shadowKeys[vh.Alias()] {
-			addFinding(rep, DoctorSeverityWarn, "openssh_alias_shadowed", vh.Alias(), domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHAliasShadow), nil)
-		}
-	}
-	jns, err := invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), g.Nodes())
-	if err != nil {
-		addFinding(rep, DoctorSeverityWarn, "openssh_jump_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHJumpInvalid), err)
-		return nil
-	}
-	return jns
-}
-
-func addFinding(rep *DoctorReport, sev DoctorSeverity, code, subject string, msg domi18n.Message, cause error) {
-	appendDoctorFinding(rep, credential.NewLocalizedDoctorFinding(sev, code, subject, msg, cause))
-}
-
-func appendDoctorFinding(rep *DoctorReport, f DoctorFinding) {
-	rep.Findings = append(rep.Findings, f)
-	switch f.Severity {
-	case DoctorSeverityError:
-		rep.ErrorCount, rep.Healthy = rep.ErrorCount+1, false
-	case DoctorSeverityWarn:
-		rep.WarnCount++
-	case DoctorSeverityInfo:
-		rep.InfoCount++
+	for _, rf := range invmutate.InspectGraphPrivateKeysAndUnused(ctx, g, checkKeys, s.keySigner, s.guardAdHocRules) {
+		invmutate.AddDoctorFinding(rep, invmutate.MapRawDoctorSeverity(rf.Severity), rf.Code, rf.Subject, rf.Msg, rf.Cause)
 	}
 }

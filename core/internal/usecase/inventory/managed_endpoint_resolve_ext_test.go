@@ -44,19 +44,19 @@ func TestResolveTarget_CanonicalPlanDigestParityAndTier2Precedence(t *testing.T)
 	mustCreateIdentity(t, h.svc, idRoot)
 
 	jumpNode := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "bastion"), HostRef: hostJump.ID(), IdentityRef: idJump.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "bastion"), HostRef: hostJump.ID(), IdentityRef: algebraic.Some(idJump.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	vm39Alias, _ := inventory.ParseAlias("vm39-alias")
 	jumpRoute, _ := option.ParseProxyJump("bastion")
 	vm39Node := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM39.ID(), IdentityRef: idRoot.ID(),
+		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM39.ID(), IdentityRef: algebraic.Some(idRoot.ID()),
 		Aliases: []inventory.Alias{vm39Alias}, Proxy: jumpRoute, Origin: inventory.NewOriginManaged(),
 	})
 	vm22Node := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm22"), HostRef: hostVM22.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "prod-vm22"), HostRef: hostVM22.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	v6Node := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-v6"), HostRef: hostV6.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "prod-v6"), HostRef: hostV6.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	for _, n := range []inventory.Node{jumpNode, vm39Node, vm22Node, v6Node} {
 		mustCreateNode(t, h.svc, n)
@@ -68,7 +68,7 @@ func TestResolveTarget_CanonicalPlanDigestParityAndTier2Precedence(t *testing.T)
 
 func assertProdVM39DigestParityAndTier2Port(t *testing.T, ctx context.Context, h *invTestHarness, rootUser option.Username, refPass secret.Ref) {
 	t.Helper()
-	base, err := h.svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "prod-vm39", AllowFullAdHocTier4: true})
+	base, err := h.svc.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "prod-vm39"})
 	if err != nil {
 		t.Fatalf("baseline ResolveTarget(prod-vm39): %v", err)
 	}
@@ -79,14 +79,14 @@ func assertProdVM39DigestParityAndTier2Port(t *testing.T, ctx context.Context, h
 		name string
 		req  ucinv.ResolveTargetRequest
 	}{
-		{"node_alias", ucinv.ResolveTargetRequest{Target: "vm39-alias", AllowFullAdHocTier4: true}},
-		{"user_host_port", ucinv.ResolveTargetRequest{Target: "root@10.0.0.1:10039", AllowFullAdHocTier4: true}},
-		{"user_host_cli_port", ucinv.ResolveTargetRequest{Target: "root@10.0.0.1", CLIOptions: option.UnsetOptionLayer().WithPort(10039), AllowFullAdHocTier4: true}},
-		{"host_port_cli_user", ucinv.ResolveTargetRequest{Target: "10.0.0.1:10039", CLIOptions: option.UnsetOptionLayer().WithUser(rootUser), AllowFullAdHocTier4: true}},
-		{"host_cli_user_and_port", ucinv.ResolveTargetRequest{Target: "10.0.0.1", CLIOptions: option.UnsetOptionLayer().WithUser(rootUser).WithPort(10039), AllowFullAdHocTier4: true}},
-		{"host_port_omitted_user", ucinv.ResolveTargetRequest{Target: "10.0.0.1:10039", AllowFullAdHocTier4: true}},
-		{"host_alias", ucinv.ResolveTargetRequest{Target: "root@vm39-host", AllowFullAdHocTier4: true}},
-		{"host_id", ucinv.ResolveTargetRequest{Target: "root@h-vm39", AllowFullAdHocTier4: true}},
+		{"node_alias", ucinv.ResolveTargetRequest{Target: "vm39-alias"}},
+		{"user_host_port", ucinv.ResolveTargetRequest{Target: "root@10.0.0.1:10039"}},
+		{"user_host_cli_port", ucinv.ResolveTargetRequest{Target: "root@10.0.0.1", CLIOptions: option.UnsetOptionLayer().WithPort(10039)}},
+		{"host_port_cli_user", ucinv.ResolveTargetRequest{Target: "10.0.0.1:10039", CLIOptions: option.UnsetOptionLayer().WithUser(rootUser)}},
+		{"host_cli_user_and_port", ucinv.ResolveTargetRequest{Target: "10.0.0.1", CLIOptions: option.UnsetOptionLayer().WithUser(rootUser).WithPort(10039)}},
+		{"host_port_omitted_user", ucinv.ResolveTargetRequest{Target: "10.0.0.1:10039"}},
+		{"host_alias", ucinv.ResolveTargetRequest{Target: "root@vm39-host"}},
+		{"host_id", ucinv.ResolveTargetRequest{Target: "root@h-vm39"}},
 	}
 	for _, tc := range variants {
 		rt, rErr := h.svc.ResolveTarget(ctx, tc.req)
@@ -163,24 +163,24 @@ func TestResolveTarget_SiblingHostAliasDeferralAndDisambiguation(t *testing.T) {
 
 	// 1. 共享 Host 别名 "vm"：Node "vm" (root) + Node "vm-ops" (ops)。
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "vm"), HostRef: hostShared.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "vm"), HostRef: hostShared.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "vm-ops"), HostRef: hostShared.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "vm-ops"), HostRef: hostShared.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	// 2. FQDN 同名节点 "web.example.com" (ops:22) + 兄弟 "web-root" (root:10039)。
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "web.example.com"), HostRef: hostFQDN22.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "web.example.com"), HostRef: hostFQDN22.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "web-root"), HostRef: hostFQDN10039.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "web-root"), HostRef: hostFQDN10039.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	// 3. 同端点双节点歧义测试。
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "dup-b"), HostRef: hostDup.ID(), IdentityRef: idRoot.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "dup-b"), HostRef: hostDup.ID(), IdentityRef: algebraic.Some(idRoot.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "dup-a"), HostRef: hostDup.ID(), IdentityRef: idOps.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "dup-a"), HostRef: hostDup.ID(), IdentityRef: algebraic.Some(idOps.ID()), Origin: inventory.NewOriginManaged(),
 	}))
 
 	// ops@vm 跨过同名符号节点 "vm" 精确命中兄弟节点 "vm-ops"。

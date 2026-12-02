@@ -72,7 +72,6 @@ var (
 	ErrCorruptData              = domi18n.Sentinel(domi18n.KeyEngineCorruptData)
 	ErrLimitExceeded            = domi18n.Sentinel(domi18n.KeyEngineLimitExceeded)
 	ErrUnsupported              = domi18n.Sentinel(domi18n.KeyEngineUnsupported)
-	ErrCanonicalizeFailed       = ucinv.ErrCanonicalizeFailed
 	ErrAmbiguousTarget          = ucinv.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = ucsess.ErrEscapeDisconnected
 )

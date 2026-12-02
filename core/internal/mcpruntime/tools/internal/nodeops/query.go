@@ -3,49 +3,66 @@ package nodeops
 import (
 	"context"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
-	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// Query 执行 MCP nodes 工具的全部只读资产查询动作（list/get host、identity、node）。
+// Query 执行 MCP nodes 工具的全部只读资产查询动作（list/get host、identity、profile、node），
+// 采用显式动作枚举与 fail-closed default 拒载，并对 inv/g 执行对称非空守卫。
 func Query(
 	ctx context.Context,
 	inv *ucinv.Service,
 	g gate.Authorizer,
-	args toolutil.NodesArgs,
+	args Args,
 	qReq ucinv.QueryRequest,
 ) (protocol.CallToolResult, error) {
+	if err := requireInvGate(inv, g); err != nil {
+		return protocol.CallToolResult{}, err
+	}
 	switch args.Action {
-	case "list_hosts", "get_host":
-		return queryHost(ctx, inv, args, qReq)
-	case "list_identities", "get_identity":
-		return queryIdentity(ctx, inv, args, qReq)
+	case "list_hosts":
+		return listHosts(ctx, inv, qReq)
+	case "get_host":
+		return getHost(ctx, inv, args.ID, qReq)
+	case "list_identities":
+		return listIdentities(ctx, inv, qReq)
+	case "get_identity":
+		return getIdentity(ctx, inv, args.ID, qReq)
+	case "list_profiles":
+		return listProfiles(ctx, inv, qReq)
+	case "get_profile":
+		return getProfile(ctx, inv, args.ID, qReq)
+	case "list_nodes":
+		return listNodes(ctx, inv, qReq)
+	case "get_node":
+		return getNodeAuthorized(ctx, inv, g, args.ID, qReq)
 	default:
-		return queryNode(ctx, inv, g, args, qReq)
+		return unknownNodesAction(args.Action)
 	}
 }
 
-func queryHost(ctx context.Context, inv *ucinv.Service, args toolutil.NodesArgs, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
-	if args.Action == "list_hosts" {
-		items, rev, err := inv.ListHosts(ctx, qReq)
-		if err != nil {
-			return protocol.CallToolResult{}, err
-		}
-		return protocol.NewToolSuccessResult(struct {
-			Revision ports.Revision   `json:"revision"`
-			Hosts    []inventory.Host `json:"hosts"`
-		}{rev, items})
+func listHosts(ctx context.Context, inv *ucinv.Service, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	items, rev, err := inv.ListHosts(ctx, qReq)
+	if err != nil {
+		return protocol.CallToolResult{}, err
 	}
-	if _, err := inventory.ParseHostID(args.ID); err != nil {
+	return protocol.NewToolSuccessResult(struct {
+		Revision ports.Revision   `json:"revision"`
+		Hosts    []inventory.Host `json:"hosts"`
+	}{rev, items})
+}
+
+func getHost(ctx context.Context, inv *ucinv.Service, rawID string, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	if _, err := inventory.ParseHostID(rawID); err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 	}
-	h, rev, err := inv.LookupHost(ctx, args.ID, qReq)
+	h, rev, err := inv.LookupHost(ctx, rawID, qReq)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -55,18 +72,21 @@ func queryHost(ctx context.Context, inv *ucinv.Service, args toolutil.NodesArgs,
 	}{rev, h})
 }
 
-func queryIdentity(ctx context.Context, inv *ucinv.Service, args toolutil.NodesArgs, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
-	if args.Action == "list_identities" {
-		items, rev, err := inv.ListIdentities(ctx, qReq)
-		if err != nil {
-			return protocol.CallToolResult{}, err
-		}
-		return protocol.NewToolSuccessResult(struct {
-			Revision   ports.Revision       `json:"revision"`
-			Identities []inventory.Identity `json:"identities"`
-		}{rev, items})
+func listIdentities(ctx context.Context, inv *ucinv.Service, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	snap, err := inv.GetSnapshot(ctx, qReq)
+	if err != nil {
+		return protocol.CallToolResult{}, err
 	}
-	id, err := inventory.ParseIdentityID(args.ID)
+	g := snap.Graph()
+	return protocol.NewToolSuccessResult(struct {
+		Revision        ports.Revision                         `json:"revision"`
+		DefaultIdentity algebraic.Option[inventory.IdentityID] `json:"default_identity,omitzero"`
+		Identities      []inventory.Identity                   `json:"identities"`
+	}{snap.Revision(), g.DefaultIdentity(), g.Identities()})
+}
+
+func getIdentity(ctx context.Context, inv *ucinv.Service, rawID string, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	id, err := inventory.ParseIdentityID(rawID)
 	if err != nil {
 		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 	}
@@ -80,24 +100,41 @@ func queryIdentity(ctx context.Context, inv *ucinv.Service, args toolutil.NodesA
 	}{rev, ident})
 }
 
-func queryNode(
-	ctx context.Context,
-	inv *ucinv.Service,
-	g gate.Authorizer,
-	args toolutil.NodesArgs,
-	qReq ucinv.QueryRequest,
-) (protocol.CallToolResult, error) {
-	if args.Action == "list_nodes" {
-		items, rev, err := inv.ListNodes(ctx, qReq)
-		if err != nil {
-			return protocol.CallToolResult{}, err
-		}
-		return protocol.NewToolSuccessResult(struct {
-			Revision ports.Revision   `json:"revision"`
-			Nodes    []inventory.Node `json:"nodes"`
-		}{rev, items})
+func listProfiles(ctx context.Context, inv *ucinv.Service, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	items, rev, err := inv.ListProfiles(ctx, qReq)
+	if err != nil {
+		return protocol.CallToolResult{}, err
 	}
-	return getNodeAuthorized(ctx, inv, g, args.ID, qReq)
+	return protocol.NewToolSuccessResult(struct {
+		Revision ports.Revision      `json:"revision"`
+		Profiles []inventory.Profile `json:"profiles"`
+	}{rev, items})
+}
+
+func getProfile(ctx context.Context, inv *ucinv.Service, rawID string, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	id, err := inventory.ParseProfileID(rawID)
+	if err != nil {
+		return protocol.CallToolResult{}, domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
+	}
+	prof, rev, err := inv.GetProfile(ctx, id, qReq)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	return protocol.NewToolSuccessResult(struct {
+		Revision ports.Revision    `json:"revision"`
+		Profile  inventory.Profile `json:"profile"`
+	}{rev, prof})
+}
+
+func listNodes(ctx context.Context, inv *ucinv.Service, qReq ucinv.QueryRequest) (protocol.CallToolResult, error) {
+	items, rev, err := inv.ListNodes(ctx, qReq)
+	if err != nil {
+		return protocol.CallToolResult{}, err
+	}
+	return protocol.NewToolSuccessResult(struct {
+		Revision ports.Revision   `json:"revision"`
+		Nodes    []inventory.Node `json:"nodes"`
+	}{rev, items})
 }
 
 // getNodeAuthorized 将 MCP nodes.get_node 经单次离线预查与规范 NodeID 绑定收口进 gate.WithAuthorized[CapInspect]：
@@ -122,7 +159,7 @@ func getNodeAuthorized(
 	if preErr == nil && n.IsValid() {
 		canonID = n.ID().String()
 	}
-	gReq, err := toolutil.BuildNodesGetNodeGateRequest(rawID, canonID, qReq)
+	gReq, err := BuildNodesGetNodeGateRequest(rawID, canonID, qReq)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}

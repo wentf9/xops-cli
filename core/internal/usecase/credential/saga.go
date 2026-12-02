@@ -33,7 +33,7 @@ type VaultSagaRequest struct {
 	NewRef secret.Ref
 	// TargetStore 在 NewRef 为零值时用于自动分配 <TargetStore>/sec-<hex> 新凭据引用。
 	TargetStore string
-	// OldRef 可选指定将被替换的旧凭据引用；仅在 CAS DurabilityCommitted 且 5 位置+Pending 零引用时 GC。
+	// OldRef 可选指定将被替换的旧凭据引用；仅在 CAS DurabilityCommitted 且 6 位置+Pending 零引用时 GC。
 	OldRef algebraic.Option[secret.Ref]
 	// ResolveOldRefs 可选回调：在 gate.WithAuthorized 作用域内动态读取当前旧凭据（与 OldRef 互斥，避免门控前越权 Store.Load）。
 	ResolveOldRefs OldSecretRefsResolver
@@ -45,7 +45,7 @@ type VaultSagaRequest struct {
 	VerifyNewRef NewSecretVerifier
 	// MutateGraph 必填：基于当前快照与 newRef 构造待提交的完整已校验 inventory.Graph。
 	MutateGraph GraphMutator
-	// ExtraPending 可选附加运行期待确认凭据引用（与 Service.PendingRefs 合并参与 5 位置 GC 校验）。
+	// ExtraPending 可选附加运行期待确认凭据引用（与 Service.PendingRefs 合并参与 6 位置 GC 校验）。
 	ExtraPending []inventory.PendingSecretRef
 	// Action 可选审计动作标识（空则默认 "vault_saga"）。
 	Action          string
@@ -62,7 +62,7 @@ type InteractiveVaultSagaRequest struct {
 	Saga   VaultSagaRequest
 }
 
-// RotateSecretRequest 描述将资产图全部 5 处位置中指向 OldRef 的凭据安全轮换至 NewRef/TargetStore 的请求。
+// RotateSecretRequest 描述将资产图全部 6 处位置（含 Profile.PrivilegePasswordRef）中指向 OldRef 的凭据安全轮换至 NewRef/TargetStore 的请求。
 type RotateSecretRequest struct {
 	OldRef             secret.Ref
 	NewRef             secret.Ref
@@ -136,7 +136,7 @@ func (r SagaResult) Durability() algebraic.Option[ports.DurabilityOutcome] { ret
 // Events 返回本次 Saga 期间由纯状态机发出的脱敏领域事件防御性副本。
 func (r SagaResult) Events() []fsm.VaultSagaEvent { return slices.Clone(r.events) }
 
-// OldDeleted 报告旧凭据是否在 5 位置+Pending 零引用确认后完成回收删除。
+// OldDeleted 报告旧凭据是否在 6 位置+Pending 零引用确认后完成回收删除。
 func (r SagaResult) OldDeleted() bool {
 	if done, ok := r.State().(*fsm.VaultSagaCompleted); ok && done.IsValid() {
 		return done.OldDeleted()
@@ -164,7 +164,7 @@ func (r SagaResult) IsFailedUncertain() bool {
 
 // ExecuteVaultSaga 以借用 *secret.SecretBox 完整驱动纯函数 fsm.VaultSagaFSM：
 // 严格执行 WriteNew -> VerifyReadback(SecretBox.Equal + 可选扩展核验) -> CommitConfigCAS ->
-// CheckOldRefs(5 位置 + SecretLocPending) -> DeleteOld，对 OutcomeUnknown 与 Applied && !Durable
+// CheckOldRefs(6 位置 + SecretLocPending) -> DeleteOld，对 OutcomeUnknown 与 Applied && !Durable
 // 零重试且绝不误删凭据。
 func (s *Service) ExecuteVaultSaga(
 	ctx context.Context,
@@ -210,7 +210,7 @@ func (s *Service) ExecuteVaultSagaInteractive(ctx context.Context, req Interacti
 	return s.executeSagaAuthorized(ctx, req.Saga, algebraic.Some(req.Prompt), nil)
 }
 
-// RotateSecret 将资产图全部 5 位置中指向 req.OldRef 的引用原子轮换至新凭据，并经 VaultSagaFSM 回收旧凭据。
+// RotateSecret 将资产图全部 6 位置（含 Profile.PrivilegePasswordRef）中指向 req.OldRef 的引用原子轮换至新凭据，并经 VaultSagaFSM 回收旧凭据。
 func (s *Service) RotateSecret(
 	ctx context.Context,
 	req RotateSecretRequest,
@@ -227,7 +227,7 @@ func (s *Service) RotateSecret(
 	return s.ExecuteVaultSaga(ctx, sagaReq, newSecret)
 }
 
-// RotateSecretInteractive 通过 InteractionPort.PromptSecret 采集新机密并执行全图 5 位置轮换。
+// RotateSecretInteractive 通过 InteractionPort.PromptSecret 采集新机密并执行全图 6 位置轮换。
 func (s *Service) RotateSecretInteractive(ctx context.Context, req InteractiveRotateSecretRequest) (SagaResult, error) {
 	sagaReq, err := s.buildRotateSagaRequest(req.Rotate)
 	if err != nil {

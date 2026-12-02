@@ -16,8 +16,6 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -33,8 +31,7 @@ func TestInterfaceCompliance(t *testing.T) {
 	_ = ports.InventoryStore((*SimInventoryStore)(nil))
 	_ = ports.JournalStore((*SimJournalStore)(nil))
 	_ = ports.FormatImporter((*SimFormatImporter)(nil))
-	_ = ports.OpenSSHConfigSource((*SimOpenSSHConfigSource)(nil))
-	_ = ports.CanonicalOpenSSHConfigSource((*SimOpenSSHConfigSource)(nil))
+	_ = ports.FileFormatImporter((*SimFileFormatImporter)(nil))
 	_ = ports.ScopedRootFS((*SimScopedRootFS)(nil))
 	_ = ports.RootHandle((*simRootHandle)(nil))
 	_ = ports.PrivateFileReader((*simRootHandle)(nil))
@@ -385,7 +382,7 @@ func verifyOperatorIntermediateSymlink(t *testing.T, ctx context.Context) {
 	}
 }
 
-// TestSim_AuditMuxSignerAndSessionMinors 验证审计关闭优先与截断计数、签名未注册路径、OpenSSH 端点匹配、会话未启动 Wait 与 Mux 借用哨兵。
+// TestSim_AuditMuxSignerAndSessionMinors 验证审计关闭优先与截断计数、签名未注册路径、会话未启动 Wait 与 Mux 借用哨兵。
 func TestSim_AuditMuxSignerAndSessionMinors(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -411,37 +408,7 @@ func TestSim_AuditMuxSignerAndSessionMinors(t *testing.T) {
 		t.Fatalf("unregistered key path must return ErrNotFound, got %v", err)
 	}
 
-	verifyOpenSSHAndTransportMinors(t, ctx, rng)
-}
-
-func verifyOpenSSHAndTransportMinors(t *testing.T, ctx context.Context, rng *SeededRand) {
-	t.Helper()
-	verifyOpenSSHResolveTier4Minors(t, ctx)
 	verifySimMuxTransportMinors(t, ctx, rng)
-}
-
-func verifyOpenSSHResolveTier4Minors(t *testing.T, ctx context.Context) {
-	t.Helper()
-	epA, epB := tck.MustEndpoint(t, "10.0.0.1", 22), tck.MustEndpoint(t, "10.0.0.2", 22)
-	target, _ := option.ParseOriginalHost("web")
-	layerA := option.UnsetOptionLayer().WithForwardAgent(true)
-	layerB := option.UnsetOptionLayer().WithBatchMode(true)
-	vhA, _ := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "web", SourceFile: "/sim/cfg", Endpoint: algebraic.Some(epA), Proxy: option.NewProxyUnset(), Layer: layerA,
-	})
-	vhWild, _ := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "web", SourceFile: "/sim/cfg", Endpoint: algebraic.None[netaddr.Endpoint](), Proxy: option.NewProxyUnset(), Layer: layerB,
-	})
-	src := NewSimOpenSSHConfigSource(vhA, vhWild)
-	if got, err := src.ResolveTier4(ctx, target, algebraic.Some(epA)); err != nil || !got.ForwardAgent().IsSome() || !got.BatchMode().IsSome() {
-		t.Fatalf("matching endpoint ResolveTier4 must compose both layers: layer=%+v err=%v", got, err)
-	}
-	if got, err := src.ResolveTier4(ctx, target, algebraic.Some(epB)); err != nil || got.ForwardAgent().IsSome() || !got.BatchMode().IsSome() {
-		t.Fatalf("non-matching endpoint must only apply endpoint-agnostic layer: layer=%+v err=%v", got, err)
-	}
-	if got, err := src.ResolveTier4(ctx, target, algebraic.None[netaddr.Endpoint]()); err != nil || !got.ForwardAgent().IsSome() || !got.BatchMode().IsSome() {
-		t.Fatalf("None endpoint ResolveTier4 must compose alias layers: layer=%+v err=%v", got, err)
-	}
 }
 
 func verifySimMuxTransportMinors(t *testing.T, ctx context.Context, rng *SeededRand) {

@@ -40,11 +40,11 @@ type Engine struct {
 	lifecycle                 *assembly.OpLifecycle
 	pool                      *pool.Pool
 	gate                      *gate.Gate
-	inventory                 *ucinv.Service
+	inventory, mcpInventory   *ucinv.Service // mcpInventory 经 ForMCPSandbox() 隔离（0 AdHocRules / 0 FileFormatImporter / 保留 guardAdHocRules）
 	credential                *uccred.Service
 	session, mcpSession       *ucsess.Service  // mcpSession 物理禁止 ForwardAgent/Terminal/Interaction/Process
 	transfer, mcpTransfer     *uctrans.Service // mcpTransfer 共享活跃句柄表且物理 0 OperatorReadFS
-	automation, mcpAutomation *ucauto.Service  // mcpAutomation 物理 0 OperatorReadFS 且强制禁止 ForwardAgent
+	automation, mcpAutomation *ucauto.Service  // mcpAutomation 绑定 mcpInventory、物理 0 OperatorReadFS 且强制禁止 ForwardAgent
 	observability             *ucobs.Service
 	mcpServers                map[*MCPServer]struct{}
 	projections               map[*Projection]struct{}
@@ -113,7 +113,8 @@ func New(cfg Config) (eng *Engine, err error) {
 	if err != nil {
 		return nil, err
 	}
-	eng.inventory, eng.credential, eng.session, eng.mcpSession = svcs.Inventory, svcs.Credential, svcs.Session, svcs.MCPSession
+	eng.inventory, eng.mcpInventory, eng.credential = svcs.Inventory, svcs.MCPInventory, svcs.Credential
+	eng.session, eng.mcpSession = svcs.Session, svcs.MCPSession
 	eng.transfer, eng.mcpTransfer = svcs.Transfer, svcs.MCPTransfer
 	eng.automation, eng.mcpAutomation, eng.observability = svcs.Automation, svcs.MCPAutomation, svcs.Observability
 	eng.muxActivity.Bind(eng.session)
@@ -237,5 +238,5 @@ func (e *Engine) beginOp(ctx context.Context) (context.Context, func(), error) {
 }
 
 func (e *Engine) resolveTargetInput(ctx context.Context, in TargetInput) (ResolvedTarget, error) {
-	return e.resolveTargetForSession(ctx, in.Target, in.TargetSpec, in.CLIOptions, algebraic.None[option.OriginKind](), nil, in.AllowDNSResolve, in.AllowFullAdHocTier4)
+	return e.resolveTargetForSession(ctx, in.Target, in.TargetSpec, in.CLIOptions, algebraic.None[option.OriginKind](), nil, in.AllowDNSResolve, in.AllowAdHocRules)
 }

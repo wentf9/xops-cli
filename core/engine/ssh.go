@@ -48,7 +48,7 @@ func (e *Engine) PlanSSHPolicyActivation(policy option.EffectivePolicy, hasExpli
 	return PlanSSHPolicyActivation(policy, hasExplicitCommand)
 }
 
-// ResolveTarget 解析托管节点、AdHoc 或 OpenSSH 虚拟目标，递归展开 ProxyJump 并编译不可变 Merkle 连接计划。
+// ResolveTarget 解析托管节点或 AdHoc 目标（含 CLI 末跳 AdHocRules -> Profile），递归展开 ProxyJump 并编译不可变 Merkle 连接计划。
 func (e *Engine) ResolveTarget(ctx context.Context, req ResolveTargetRequest) (ResolvedTarget, error) {
 	return callInv(e, ctx, nil, (*ucinv.Service).ResolveTarget, req)
 }
@@ -59,11 +59,11 @@ func SynthesizeTargetNodeID(rawID string, kind option.OriginKind, connPlan plan.
 }
 
 // Exec 执行单条远端 SSH 命令（严格经 gate.WithAuthorized 包裹 pool.WithLease），
-// 接入 6 级 execution 启动配置继承链与 CommandTexts 黑名单校验，全路径确保 OperationStream 确定性 EOF。
+// 接入 7 级 execution 启动配置继承链与 CommandTexts 黑名单校验，全路径确保 OperationStream 确定性 EOF。
 func (e *Engine) Exec(ctx context.Context, req ExecRequest) (execution.ExecutionOutcome, error) {
 	defer closeStreamIfNonNil(req.OperationStream)
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
-	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return out, err
 	}
@@ -90,7 +90,7 @@ func (e *Engine) Exec(ctx context.Context, req ExecRequest) (execution.Execution
 func (e *Engine) ExecWithSpill(ctx context.Context, req ExecRequest, spill RemoteSpillSpec) (ExecSpillResult, error) {
 	defer closeStreamIfNonNil(req.OperationStream)
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
-	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return ExecSpillResult{Outcome: out}, err
 	}
@@ -126,7 +126,7 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 		fErr := domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "run_explicit_ssh_session"), domi18n.Str("state", "non_cli_path"))
 		return notStartedOutcome(execution.StartPhaseValidate, "non_cli_path", fErr), fErr
 	}
-	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, req.CLIOptions, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return out, err
 	}
@@ -161,7 +161,7 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 func (e *Engine) InteractiveSSH(ctx context.Context, req InteractiveSSHRequest) (execution.ExecutionOutcome, error) {
 	defer closeStreamIfNonNil(req.OperationStream)
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
-	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, req.ExplicitOrigin, req.ExplicitAuth, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return out, err
 	}
@@ -184,7 +184,7 @@ func (e *Engine) InteractiveSSH(ctx context.Context, req InteractiveSSHRequest) 
 // RunStdioForward 执行 `-W host:port` 标准输入输出转发（ADR-019 A3），经 CapTunnel 包裹 pool.WithLease 并正确传播半关闭。
 func (e *Engine) RunStdioForward(ctx context.Context, req StdioForwardRequest) (execution.ExecutionOutcome, error) {
 	defer closeStreamIfNonNil(req.OperationStream)
-	runCtx, cleanup, _, resolved, out, err := e.prepareSSHSession(ctx, RequestTTYUnset, req.Target, req.TargetSpec, req.CLIOptions, algebraic.None[option.OriginKind](), nil, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, _, resolved, out, err := e.prepareSSHSession(ctx, RequestTTYUnset, req.Target, req.TargetSpec, req.CLIOptions, algebraic.None[option.OriginKind](), nil, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return out, err
 	}
@@ -199,7 +199,7 @@ func (e *Engine) RunStdioForward(ctx context.Context, req StdioForwardRequest) (
 func (e *Engine) RunSubsystem(ctx context.Context, req SubsystemRequest) (execution.ExecutionOutcome, error) {
 	defer closeStreamIfNonNil(req.OperationStream)
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
-	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, algebraic.None[option.OriginKind](), nil, req.AllowDNSResolve, req.AllowFullAdHocTier4)
+	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx, req.RequestTTY, req.Target, req.TargetSpec, cliOpts, algebraic.None[option.OriginKind](), nil, req.AllowDNSResolve, req.AllowAdHocRules)
 	if err != nil {
 		return out, err
 	}
@@ -240,7 +240,7 @@ func (e *Engine) ExecLocalCommandInShell(ctx context.Context, req LocalShellComm
 		return e.session.ExecLocalCommandInShell(c, req)
 	})
 }
-func (e *Engine) prepareSSHSession(ctx context.Context, reqTTY RequestTTYMode, pre ResolvedTarget, spec string, cliOpts option.OptionLayer, origin algebraic.Option[option.OriginKind], auth inventory.AuthMethod, allowDNS, allowFullAdHoc bool) (context.Context, func(), ucsess.RequestTTYMode, ResolvedTarget, execution.ExecutionOutcome, error) {
+func (e *Engine) prepareSSHSession(ctx context.Context, reqTTY RequestTTYMode, pre ResolvedTarget, spec string, cliOpts option.OptionLayer, origin algebraic.Option[option.OriginKind], auth inventory.AuthMethod, allowDNS, allowAdHocRules bool) (context.Context, func(), ucsess.RequestTTYMode, ResolvedTarget, execution.ExecutionOutcome, error) {
 	zr := zeroVal[ResolvedTarget]()
 	runCtx, cleanup, err := e.beginOp(ctx)
 	if err != nil {
@@ -251,7 +251,7 @@ func (e *Engine) prepareSSHSession(ctx context.Context, reqTTY RequestTTYMode, p
 		cleanup()
 		return nil, nil, ucsess.RequestTTYUnset, zr, notStartedOutcome(execution.StartPhaseValidate, "invalid_request_tty", err), err
 	}
-	resolved, err := e.resolveTargetForSession(runCtx, pre, spec, cliOpts, origin, auth, allowDNS, allowFullAdHoc)
+	resolved, err := e.resolveTargetForSession(runCtx, pre, spec, cliOpts, origin, auth, allowDNS, allowAdHocRules)
 	if err != nil {
 		cleanup()
 		err = mapEngineError(err)
@@ -267,14 +267,14 @@ func (e *Engine) RunSSH(ctx context.Context, req RunSSHRequest) (execution.Execu
 	}
 	return e.InteractiveSSH(ctx, InteractiveSSHRequest{
 		Target: req.Target, TargetSpec: req.TargetSpec, CLIOptions: req.CLIOptions,
-		AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
+		AllowDNSResolve: req.AllowDNSResolve, AllowAdHocRules: req.AllowAdHocRules,
 		ExplicitOrigin: req.ExplicitOrigin, ExplicitAuth: req.ExplicitAuth,
 		Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: req.RequestTTY, Term: req.Term,
 		ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	})
 }
-func (e *Engine) resolveTargetForSession(ctx context.Context, preResolved ResolvedTarget, targetSpec string, cliOpts option.OptionLayer, explicitOrigin algebraic.Option[option.OriginKind], explicitAuth inventory.AuthMethod, allowDNS, allowFullAdHoc bool) (ResolvedTarget, error) {
+func (e *Engine) resolveTargetForSession(ctx context.Context, preResolved ResolvedTarget, targetSpec string, cliOpts option.OptionLayer, explicitOrigin algebraic.Option[option.OriginKind], explicitAuth inventory.AuthMethod, allowDNS, allowAdHocRules bool) (ResolvedTarget, error) {
 	hasPre, hasSpec := !preResolved.IsZero(), strings.TrimSpace(targetSpec) != ""
 	if hasPre == hasSpec {
 		return zeroVal[ResolvedTarget](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "Target, TargetSpec"))
@@ -287,7 +287,7 @@ func (e *Engine) resolveTargetForSession(ctx context.Context, preResolved Resolv
 	}
 	return e.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
 		Target: targetSpec, CLIOptions: cliOpts, ExplicitOrigin: explicitOrigin, ExplicitAuth: explicitAuth,
-		AllowDNSResolve: allowDNS, AllowFullAdHocTier4: allowFullAdHoc,
+		AllowDNSResolve: allowDNS, AllowAdHocRules: allowAdHocRules,
 	})
 }
 func notStartedOutcome(phase execution.StartPhase, code string, err error) execution.ExecutionOutcome {

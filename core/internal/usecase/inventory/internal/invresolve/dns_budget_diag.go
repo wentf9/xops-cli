@@ -12,9 +12,8 @@ import (
 )
 
 const (
-	// DefaultDNSResolveBudget 与 MaxCNAMEHops 复用于 core/internal/usecase/resolver 单源常量。
+	// DefaultDNSResolveBudget 复用 core/internal/usecase/resolver 单源只读 DNS 探测超时预算常量。
 	DefaultDNSResolveBudget = resolver.DefaultDNSResolveBudget
-	MaxCNAMEHops            = resolver.MaxCNAMEHops
 )
 
 // DNSBudget 复用统一解析层 core/internal/usecase/resolver.DNSBudget。

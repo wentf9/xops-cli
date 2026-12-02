@@ -22,12 +22,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports/tck"
 )
 
-// TestSim_OpenSSHCompatContracts 验证 ADR-019 新增解析器、诊断接收器、二轮折叠、Askpass 隔离、终端挂起、子系统与 Mux 快照仿真契约。
+// TestSim_OpenSSHCompatContracts 验证 ADR-019 线缆协议与运行时互操作仿真契约
+// （统一 DNS 解析器、诊断接收器、Askpass 隔离、终端挂起、子系统、ForwardAgent 与 ControlMaster Mux 快照）。
 func TestSim_OpenSSHCompatContracts(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	t.Run("DNSResolver", verifySimDNSResolver)
 	t.Run("DiagnosticSink", verifySimDiagnosticSink)
-	t.Run("CanonicalOpenSSHSource", verifySimCanonicalOpenSSHSource)
 	t.Run("InteractionAskpassB3", verifySimInteractionAskpassB3)
 	t.Run("TerminalSuspendAndNativeTTY", verifySimTerminalCompat)
 	t.Run("SessionSubsystemAndMuxInspect", verifySimSessionAndMuxInspect)
@@ -134,31 +134,6 @@ func verifySimDiagnosticSink(t *testing.T) {
 	sink.Reset()
 	if sink.Count() != 0 || sink.Dropped() != 0 {
 		t.Fatal("Reset 须清空缓冲与丢弃计数")
-	}
-}
-
-func verifySimCanonicalOpenSSHSource(t *testing.T) {
-	ctx := context.Background()
-	ep := tck.MustEndpoint(t, "10.0.1.10", 22)
-	target, _ := option.ParseOriginalHost("web")
-	vhBase, _ := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "web", SourceFile: "/sim/ssh_config", Endpoint: algebraic.Some(ep),
-		Proxy: option.NewProxyUnset(), Layer: option.UnsetOptionLayer().WithForwardAgent(true),
-	})
-	vhCanon, _ := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias: "web", SourceFile: "/sim/ssh_config", Endpoint: algebraic.Some(ep),
-		Proxy: option.NewProxyUnset(), Layer: option.UnsetOptionLayer().WithBatchMode(true),
-	})
-	src := NewSimOpenSSHConfigSource(vhBase)
-	src.SetCanonicalHosts(vhCanon)
-
-	l1, err := ports.ResolveTier4WithOptions(ctx, src, target, algebraic.Some(ep), ports.Tier4ResolveOptions{CanonicalPass: false})
-	if err != nil || !l1.ForwardAgent().IsSome() || l1.BatchMode().IsSome() || src.LastResolveOptions().CanonicalPass {
-		t.Fatalf("第一轮(CanonicalPass=false) 折叠异常: layer=%+v err=%v", l1, err)
-	}
-	l2, err := ports.ResolveTier4WithOptions(ctx, src, target, algebraic.Some(ep), ports.Tier4ResolveOptions{CanonicalPass: true})
-	if err != nil || !l2.ForwardAgent().IsSome() || !l2.BatchMode().IsSome() || !src.LastResolveOptions().CanonicalPass || src.ResolveCount() != 2 {
-		t.Fatalf("第二轮(CanonicalPass=true) 折叠异常: layer=%+v count=%d err=%v", l2, src.ResolveCount(), err)
 	}
 }
 

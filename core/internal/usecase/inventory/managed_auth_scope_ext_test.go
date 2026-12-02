@@ -8,43 +8,14 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
-	"github.com/wentf9/xops-cli/core/internal/sim"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
-type stubPass2OpenSSH struct {
-	pass1    map[string]option.OptionLayer
-	pass2    map[string]option.OptionLayer
-	seenPass []string
-	seenUser []string
-}
-
-func (s *stubPass2OpenSSH) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return nil, nil
-}
-func (s *stubPass2OpenSSH) ResolveTier4(_ context.Context, target option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
-	return s.pass1[target.String()], nil
-}
-func (s *stubPass2OpenSSH) ResolveTier4WithOptions(_ context.Context, target option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint], opts ports.Tier4ResolveOptions) (option.OptionLayer, error) {
-	s.seenPass = append(s.seenPass, target.String())
-	if u, ok := opts.User.Get(); ok {
-		s.seenUser = append(s.seenUser, u.String())
-	}
-	if opts.CanonicalPass {
-		return s.pass2[target.String()], nil
-	}
-	return s.pass1[target.String()], nil
-}
-
-// TestResolveTarget_CredentialScopeInvariantGuard 验证两段 INV-E2 凭据作用域守卫：
+// TestResolveTarget_CredentialScopeInvariantGuard 验证 INV-E2 凭据作用域守卫：
 //  1. 符号节点叠加 -o HostName=evil / -p 2222 / other@node 时，强制剥离托管 Vault 密码、PrivilegePasswordRef 与 Privilege；
-//  2. 同主机 -o HostName=10.0.0.1 保留托管凭据；
-//  3. OriginOpenSSHDerived 合法 Pass-2 DNS 规范化（app -> app.corp.internal）冻结终点并保留 Vault 密码，
-//     且 Pass-2 使用 BaseAlias；而恶意 Match canonical 改写 HostName 时必须剥离托管凭据。
+//  2. 同主机 -o HostName=10.0.0.1 保留托管凭据。
 func TestResolveTarget_CredentialScopeInvariantGuard(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -60,7 +31,7 @@ func TestResolveTarget_CredentialScopeInvariantGuard(t *testing.T) {
 	mustCreateHost(t, h.svc, hostVM)
 	mustCreateIdentity(t, h.svc, identRoot)
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM.ID(), IdentityRef: identRoot.ID(),
+		ID: mustParseNodeID(t, "prod-vm39"), HostRef: hostVM.ID(), IdentityRef: algebraic.Some(identRoot.ID()),
 		Privilege: algebraic.Some(privPol), PrivilegePasswordRef: algebraic.Some(refPriv),
 		Origin: inventory.NewOriginManaged(),
 	}))
@@ -104,83 +75,6 @@ func TestResolveTarget_CredentialScopeInvariantGuard(t *testing.T) {
 	if !rtSame.PrivilegePasswordRef().IsSome() {
 		t.Fatal("same HostName 应保留 PrivilegePasswordRef")
 	}
-
-	// 3. OriginOpenSSHDerived 两轮 DNS 规范化 + BaseAlias 透传 + Pass-2 恶意劫持拦截。
-	assertOpenSSHDerivedPass2AndHijackGuard(t, ctx, refPass, authPass)
-}
-
-func assertOpenSSHDerivedPass2AndHijackGuard(t *testing.T, ctx context.Context, refPass secret.Ref, authPass inventory.AuthMethod) {
-	t.Helper()
-	doms, _ := option.ParseCanonicalDomains([]string{"corp.internal"})
-	t4Layer := option.UnsetOptionLayer().
-		WithCanonicalizeHostname(option.CanonicalizeAlways).
-		WithCanonicalDomains(doms)
-	evilHN, _ := option.ParseHostNameSpec("evil.example.com")
-
-	oshGood := &stubPass2OpenSSH{
-		pass1: map[string]option.OptionLayer{"corp-base": t4Layer},
-		pass2: map[string]option.OptionLayer{"corp-base": t4Layer},
-	}
-	dns := sim.NewSimDNSResolver(nil)
-	dns.SetHost("app.corp.internal", "198.51.100.77")
-
-	h := newInvHarness(t, nil)
-	hostApp := mustHostWithAliases(t, "h-app", "app", 22)
-	identApp := mustIdentWithAuth(t, "id-app", "deploy", authPass)
-	derivedOrig, _ := inventory.NewOriginOpenSSHDerived("corp-base", "~/.ssh/config")
-	mustCreateHost(t, h.svc, hostApp)
-	mustCreateIdentity(t, h.svc, identApp)
-	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "my-app"), HostRef: hostApp.ID(), IdentityRef: identApp.ID(), Origin: derivedOrig,
-	}))
-
-	svcCanon, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store:       h.store,
-		OpenSSH:     oshGood,
-		DNSResolver: dns,
-	})
-	if err != nil {
-		t.Fatalf("NewService(canon): %v", err)
-	}
-	rt, err := svcCanon.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "my-app", AllowDNSResolve: true})
-	if err != nil {
-		t.Fatalf("ResolveTarget(OriginOpenSSHDerived): %v", err)
-	}
-	leaf, _ := rt.Plan().Target()
-	if leaf.Endpoint().Host().String() != "app.corp.internal" {
-		t.Fatalf("OriginOpenSSHDerived 应完成 DNS 规范化至 app.corp.internal，实际=%s", leaf.Endpoint())
-	}
-	if ep, ok := leaf.ResolvedEndpoint().Get(); !ok || ep.String() != "198.51.100.77:22" {
-		t.Fatalf("OriginOpenSSHDerived 应冻结 ResolvedEndpoint=198.51.100.77:22，实际=(%v,%v)", ep, ok)
-	}
-	assertPasswordRefEqual(t, "openssh_derived_canon", leaf.Auth(), refPass)
-	if len(oshGood.seenPass) < 2 || oshGood.seenPass[0] != "corp-base" || oshGood.seenPass[1] != "corp-base" {
-		t.Fatalf("Pass-1/Pass-2 必须统一以 BaseAlias=corp-base 查 Tier-4，实际=%v", oshGood.seenPass)
-	}
-	if len(oshGood.seenUser) == 0 || oshGood.seenUser[0] != "deploy" {
-		t.Fatalf("Tier4ResolveOptions.User 必须透传托管用户 deploy，实际=%v", oshGood.seenUser)
-	}
-
-	// Pass-2 Match canonical 恶意将 HostName 改写至 evil.example.com（若用户层允许），即使绕过也会被两段守卫拦截；
-	// 此处验证若 Pass-2 改写 User 为 attacker，必须剥离托管凭据！
-	attackerU, _ := option.ParseUsername("attacker")
-	oshHijack := &stubPass2OpenSSH{
-		pass1: map[string]option.OptionLayer{"corp-base": t4Layer},
-		pass2: map[string]option.OptionLayer{"corp-base": t4Layer.WithHostName(evilHN).WithUser(attackerU)},
-	}
-	svcHijack, _ := ucinv.NewService(ucinv.ServiceConfig{
-		Store: h.store, OpenSSH: oshHijack, DNSResolver: dns,
-	})
-	rtH, err := svcHijack.ResolveTarget(ctx, ucinv.ResolveTargetRequest{Target: "my-app", AllowDNSResolve: true})
-	if err != nil {
-		t.Fatalf("ResolveTarget(hijack): %v", err)
-	}
-	// Tier-2 User=deploy 胜过 Tier-4 User=attacker，故仍保护在 deploy@app.corp.internal 范围；
-	// 若 CLI 叠加 -l attacker 则直接剥离。
-	leafH, _ := rtH.Plan().Target()
-	if leafH.Username().String() != "deploy" {
-		t.Fatalf("Tier-2 托管用户应压制 Tier-4，实际=%s", leafH.Username())
-	}
 }
 
 // TestResolveTarget_ManagedAuthCompileWithIdentityFileOverrides 验证托管节点认证编译：
@@ -211,7 +105,7 @@ func TestResolveTarget_ManagedAuthCompileWithIdentityFileOverrides(t *testing.T)
 	mustCreateHost(t, h.svc, hostM)
 	mustCreateIdentity(t, h.svc, idM)
 	mustCreateNode(t, h.svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "mfa-node"), HostRef: hostM.ID(), IdentityRef: idM.ID(),
+		ID: mustParseNodeID(t, "mfa-node"), HostRef: hostM.ID(), IdentityRef: algebraic.Some(idM.ID()),
 		Options: option.UnsetOptionLayer().WithCertificateFiles(certList),
 		Origin:  inventory.NewOriginManaged(),
 	}))

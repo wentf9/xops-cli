@@ -31,7 +31,7 @@ func (e *Engine) CanSuspendProcessGroup() (security.Verdict, error) {
 	return mapRes(e.session.CanSuspendProcessGroup())
 }
 
-// ResolveExecutionProfile 按 6 级继承链（CLI > PlaybookStep > PlaybookSettings > Node > Global > server）
+// ResolveExecutionProfile 按 7 级继承链（CLI > PlaybookStep > PlaybookSettings > Node > Profiles > Global > server）
 // 求解最终 execution.LaunchProfile（未显式传入 Global 层时自动注入 Config.DefaultExecution）。
 func (e *Engine) ResolveExecutionProfile(spec ExecutionInheritanceSpec) (execution.LaunchProfile, error) {
 	if err := e.checkReadyForChild(); err != nil {
@@ -107,7 +107,7 @@ func (e *Engine) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExecR
 }
 
 // ProbePrivilegeMethod 经 CapInspect 鉴权探测远端可用提权工具并解析为具体三态 PrivilegeMethod（sudo > doas > su），
-// 绝不隐式激活持久化 OpenSSH 转发或命令。
+// 绝不隐式激活持久化转发或命令。
 func (e *Engine) ProbePrivilegeMethod(ctx context.Context, req ProbeShellRequest) (PrivilegeMethod, error) {
 	return runTargetOp(e, ctx, req.RemoteCall, func(c context.Context, r ResolvedTarget) (PrivilegeMethod, error) {
 		return e.session.ProbePrivilegeMethod(c, ucsess.ProbeShellRequest{

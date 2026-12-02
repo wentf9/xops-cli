@@ -159,9 +159,70 @@ func assertToolSchemaValid(t *testing.T, d protocol.ToolDescriptor, wantName str
 	if _, hasApproval := props["approval"]; !hasApproval {
 		t.Fatalf("工具 %q 缺少统一 approval 字段", d.Name)
 	}
-	if d.Name == protocol.ToolNameTerminalExec {
+	switch d.Name {
+	case protocol.ToolNameNodes:
+		assertNodesSchemaADR021(t, d.Description, props)
+	case protocol.ToolNameTerminalExec:
 		assertTerminalExecPrivilegeEnum(t, props)
 	}
+}
+
+func assertNodesSchemaADR021(t *testing.T, desc string, props map[string]any) {
+	t.Helper()
+	lowerDesc := strings.ToLower(desc)
+	for _, banned := range []string{"openssh", "tier-4", "tier4"} {
+		if strings.Contains(lowerDesc, banned) {
+			t.Fatalf("nodes 描述不得包含已废弃关键词 %q: %q", banned, desc)
+		}
+	}
+	for _, bannedProp := range []string{"follow_includes", "file_path"} {
+		if _, exists := props[bannedProp]; exists {
+			t.Fatalf("nodes Schema 严禁暴露受禁文件导入属性 %q", bannedProp)
+		}
+	}
+	actionProp, _ := props["action"].(map[string]any)
+	actions := extractStringEnum(actionProp)
+	for _, wantAct := range []string{
+		"list_profiles", "get_profile", "create_profile", "update_profile", "upsert_profile", "delete_profile",
+		"set_default_identity", "plan_import", "apply_import",
+	} {
+		if !containsStr(actions, wantAct) {
+			t.Fatalf("nodes action.enum 缺少 %q: got=%v", wantAct, actions)
+		}
+	}
+	syncProp, _ := props["sync_mode"].(map[string]any)
+	if got := extractStringEnum(syncProp); fmt.Sprint(got) != fmt.Sprint([]string{"add_only", "upsert"}) {
+		t.Fatalf("nodes sync_mode.enum 必须仅允许 [add_only upsert]（物理禁 prune），实际=%v", got)
+	}
+	mergeProp, _ := props["merge_policy"].(map[string]any)
+	if got := extractStringEnum(mergeProp); fmt.Sprint(got) != fmt.Sprint([]string{"preserve_manual", "sync_native_metadata"}) {
+		t.Fatalf("nodes merge_policy.enum 失配: got=%v", got)
+	}
+	for _, wantProp := range []string{"profile", "identity_id", "clear", "sync_source"} {
+		if _, ok := props[wantProp]; !ok {
+			t.Fatalf("nodes Schema 缺少属性 %q", wantProp)
+		}
+	}
+}
+
+func extractStringEnum(prop map[string]any) []string {
+	rawEnum, _ := prop["enum"].([]any)
+	out := make([]string, 0, len(rawEnum))
+	for _, v := range rawEnum {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func containsStr(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
 
 func assertTerminalExecPrivilegeEnum(t *testing.T, props map[string]any) {

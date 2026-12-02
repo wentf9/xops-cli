@@ -59,7 +59,7 @@ func mustProcessSpec(t *testing.T, cmd string) ports.ProcessSpec {
 	return spec
 }
 
-// TestSim_TCK_StoreAndConfig 验证资产存储、传输日志、格式导入与 OpenSSH 配置源全部通过 TCK 契约。
+// TestSim_TCK_StoreAndConfig 验证资产存储（含富图往返）、传输日志、纯流与离线文件格式导入及统一 DNS 全部通过 TCK 契约。
 func TestSim_TCK_StoreAndConfig(t *testing.T) {
 	defer tck.VerifyNoLeaks(t)
 
@@ -88,7 +88,7 @@ func TestSim_TCK_StoreAndConfig(t *testing.T) {
 		})
 	})
 
-	t.Run("OpenSSHConfigSource", runOpenSSHConfigTCK)
+	t.Run("FileFormatImporter", runFileFormatImporterTCK)
 	t.Run("DNSResolver", runDNSResolverTCK)
 }
 
@@ -148,27 +148,40 @@ func runJournalStoreTCK(t *testing.T) {
 	}
 }
 
-func runOpenSSHConfigTCK(t *testing.T) {
-	ep := tck.MustEndpoint(t, "10.10.0.5", 22)
-	target, err := option.ParseOriginalHost("prod-app")
-	if err != nil {
-		t.Fatalf("ParseOriginalHost failed: %v", err)
+func runFileFormatImporterTCK(t *testing.T) {
+	rootPath := mustParseLocalSource(t, "/sim/import/root.conf")
+	incPath := mustParseLocalSource(t, "/sim/import/conf.d/prod.conf")
+	missingPath := mustParseLocalSource(t, "/sim/import/missing.conf")
+
+	newSimFileImp := func(t *testing.T) ports.FileFormatImporter {
+		t.Helper()
+		imp := sim.NewSimFileFormatImporter("openssh")
+		if err := imp.PutFile(rootPath, []byte("# root\nedge,10.10.0.1,22,ops\ninclude "+incPath.String()+"\n")); err != nil {
+			t.Fatalf("PutFile(root): %v", err)
+		}
+		if err := imp.PutFile(incPath, []byte("prod-app,10.10.0.5,2222,deploy\n")); err != nil {
+			t.Fatalf("PutFile(inc): %v", err)
+		}
+		return imp
 	}
-	vh, err := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{
-		Alias:      "prod-app",
-		SourceFile: "/sim/ssh_config",
-		Endpoint:   algebraic.Some(ep),
-		Proxy:      option.NewProxyUnset(),
-		Layer:      option.UnsetOptionLayer(),
+
+	tck.RunFileFormatImporterSuite(t, tck.FileFormatImporterFixture{
+		NewImporter:        newSimFileImp,
+		ValidPath:          rootPath,
+		InvalidPath:        algebraic.Some(missingPath),
+		FollowIncludesPath: algebraic.Some(rootPath),
+		SyncSourceKey:      "/sim/import/root.conf",
 	})
-	if err != nil {
-		t.Fatalf("NewOpenSSHVirtualHost failed: %v", err)
+	tck.RunFormatImporterSuite(t, tck.FormatImporterFixture{
+		NewImporter:  func(t *testing.T) ports.FormatImporter { return newSimFileImp(t) },
+		ValidInput:   func() io.Reader { return strings.NewReader("web1,10.10.0.10,22,ops\n") },
+		InvalidInput: func() io.Reader { return strings.NewReader("bad-line\n") },
+		SourceName:   "sim-file-stream.conf",
+	})
+	// 纯流 SimFormatImporter 不得实现 FileFormatImporter，经 ports.ImportFromFile 必须失败关闭返回 ErrUnsupported。
+	if _, err := ports.ImportFromFile(context.Background(), sim.NewSimFormatImporter("csv"), rootPath, ports.DefaultFileImportOptions()); !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("纯流 SimFormatImporter 调用 ImportFromFile 须返回 ErrUnsupported，实际: %v", err)
 	}
-	tck.RunOpenSSHConfigSourceSuite(t, tck.OpenSSHConfigFixture{
-		NewSource:  func(*testing.T) ports.OpenSSHConfigSource { return sim.NewSimOpenSSHConfigSource(vh) },
-		TargetHost: target,
-		Endpoint:   ep,
-	})
 }
 
 // TestSim_TCK_LocalAndRemoteFS 验证 ScopedRootFS（含策略 (b) 软链）、OperatorReadFS 与 RemoteFSPort 全部通过 TCK。

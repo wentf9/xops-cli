@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -210,28 +211,48 @@ func (s *Service) mutateGraphForKeyEnroll(ctx context.Context, g inventory.Graph
 	if err == nil {
 		auth, err = inventory.NewAuthPrivateKey(algebraic.NewNonEmpty(req.KeyPath), algebraic.Some(binding), req.CertPaths)
 	}
+	idents := g.Identities()
+	idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(req.IdentityID) })
+	var syncSource algebraic.Option[inventory.SyncSource]
+	if idx >= 0 {
+		var rErr error
+		if syncSource, rErr = s.prepareKeyEnrollReplace(g, idents[idx], req, st); rErr != nil {
+			return z, rErr
+		}
+	}
 	var ident inventory.Identity
 	if err == nil {
-		ident, err = inventory.NewIdentity(inventory.IdentitySpec{ID: req.IdentityID, User: req.User, Auth: auth, Description: req.Description, Tags: req.Tags})
+		ident, err = inventory.NewIdentity(inventory.IdentitySpec{ID: req.IdentityID, User: req.User, Auth: auth, Description: req.Description, Tags: req.Tags, SyncSource: syncSource})
 	}
 	if err != nil {
 		return z, err
 	}
-	idents := g.Identities()
-	if idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(req.IdentityID) }); idx >= 0 {
-		if !req.ReplaceExisting {
-			return z, domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", req.IdentityID.String()))
-		}
-		if !slices.EqualFunc(invresolve.SecretRefsForIdentity(g, req.IdentityID), st.expectedOldRefs, secret.Ref.Equal) {
-			return z, ports.ErrRevisionConflict
-		}
+	if idx >= 0 {
 		idents[idx] = ident
 	} else {
 		idents = append(idents, ident)
 	}
-	next, err := s.buildValidatedGraph(ctx, g, g.Hosts(), idents, g.Nodes())
+	next, err := s.buildValidatedGraph(ctx, g, g.Hosts(), idents, g.Profiles(), g.DefaultIdentity(), g.Nodes())
 	if err == nil {
 		st.builtIdent = ident
 	}
 	return next, err
+}
+
+func (s *Service) prepareKeyEnrollReplace(
+	g inventory.Graph,
+	prev inventory.Identity,
+	req EnrollEncryptedPrivateKeyRequest,
+	st *keyEnrollState,
+) (algebraic.Option[inventory.SyncSource], error) {
+	if !req.ReplaceExisting {
+		return algebraic.None[inventory.SyncSource](), domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", req.IdentityID.String()))
+	}
+	if err := invmutate.CheckIdentityMutationGuards(g, req.IdentityID, s.buildMutationGuardInput()); err != nil {
+		return algebraic.None[inventory.SyncSource](), err
+	}
+	if !slices.EqualFunc(invresolve.SecretRefsForIdentity(g, req.IdentityID), st.expectedOldRefs, secret.Ref.Equal) {
+		return algebraic.None[inventory.SyncSource](), ports.ErrRevisionConflict
+	}
+	return prev.SyncSource(), nil
 }

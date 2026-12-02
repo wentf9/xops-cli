@@ -3,7 +3,6 @@ package automation_test
 import (
 	"context"
 	"errors"
-	"slices"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -24,23 +23,13 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-type stubOpenSSHJumpSource struct {
-	vhs    []ports.OpenSSHVirtualHost
-	layers map[string]option.OptionLayer
-}
-
-func (s *stubOpenSSHJumpSource) ListVirtualHosts(context.Context) ([]ports.OpenSSHVirtualHost, error) {
-	return slices.Clone(s.vhs), nil
-}
-
-func (s *stubOpenSSHJumpSource) ResolveTier4(_ context.Context, target option.OriginalHostSpec, _ algebraic.Option[netaddr.Endpoint]) (option.OptionLayer, error) {
-	if l, ok := s.layers[target.String()]; ok {
-		return l, nil
-	}
-	return option.UnsetOptionLayer(), nil
-}
-
-func newPolicyGuardAutomationRig(t *testing.T, overrides security.NodeOverrides, openSSH ports.OpenSSHConfigSource) (*ucauto.Service, *ucinv.Service, func()) {
+func newPolicyGuardAutomationRig(
+	t *testing.T,
+	overrides security.NodeOverrides,
+	graph inventory.Graph,
+	allowAdHocRules bool,
+	adHocRules inventory.AdHocRuleSet,
+) (*ucauto.Service, *ucinv.Service, func()) {
 	t.Helper()
 	clock := sim.NewSimClock(sim.DefaultBaseTime())
 	rng := sim.NewSeededRand(9901)
@@ -63,11 +52,13 @@ func newPolicyGuardAutomationRig(t *testing.T, overrides security.NodeOverrides,
 	dialer := newScriptedDialer(clock)
 	p, err := pool.NewPool(context.Background(), pool.PoolConfig{Dialer: dialer, Clock: clock, Entropy: rng.Fork(), Bus: bus})
 	mustOK(t, err, "NewPool")
-	emptyGraph, err := inventory.NewGraph(inventory.GraphSpec{})
-	mustOK(t, err, "NewGraph")
-	store, err := sim.NewSimInventoryStore(emptyGraph)
+	store, err := sim.NewSimInventoryStore(graph)
 	mustOK(t, err, "NewSimInventoryStore")
-	invSvc, err := ucinv.NewService(ucinv.ServiceConfig{OpenSSH: openSSH, Store: store, Gate: g})
+	var zeroLocalID ports.LocalIdentityInfo
+	invSvc, err := ucinv.NewService(ucinv.ServiceConfig{
+		Store: store, Gate: g, Env: sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID),
+		AllowAdHocRules: allowAdHocRules, AdHocRules: adHocRules, Clock: clock, Entropy: rng.Fork(),
+	})
 	mustOK(t, err, "NewInventoryService")
 	svc, err := ucauto.NewService(ucauto.ServiceConfig{
 		Gate: g, Pool: p, Clock: clock, Entropy: rng.Fork(), Inventory: invSvc, SystemBus: bus,
@@ -82,28 +73,51 @@ func newPolicyGuardAutomationRig(t *testing.T, overrides security.NodeOverrides,
 }
 
 // TestAutomation_PolicySubjectsEnforcedInGateNodeOverrides 验证 BatchExec 与 RunPlaybook 将全部选中目标的
-// PolicySubjects 折入 OperationBinding.NodeIDs，阻断多用户合成 ID、:2222 端口、OpenSSH 虚拟别名与大写 DNS 绕过 node_overrides。
+// PolicySubjects 折入 OperationBinding.NodeIDs，阻断多用户合成 ID、:2222 端口、AdHocRule 路由目标、托管节点别名与大写 DNS 绕过 node_overrides。
 func TestAutomation_PolicySubjectsEnforcedInGateNodeOverrides(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 
 	ruleDenyIP, _ := security.NewNodeOverrideRuleWithFloor("10.9.0.1", security.RiskSafe, security.DecisionKindDeny)
-	ruleDenyJump, _ := security.NewNodeOverrideRuleWithFloor("jump-prod", security.RiskSafe, security.DecisionKindDeny)
+	ruleDenyAdHoc, _ := security.NewNodeOverrideRuleWithFloor("10.10.1.5", security.RiskSafe, security.DecisionKindDeny)
+	ruleDenyManaged, _ := security.NewNodeOverrideRuleWithFloor("jump-prod", security.RiskSafe, security.DecisionKindDeny)
 	ruleDenyDNS, _ := security.NewNodeOverrideRuleWithFloor("prod.example.com", security.RiskSafe, security.DecisionKindDeny)
-	ov, err := security.NewNodeOverrides(ruleDenyIP, ruleDenyJump, ruleDenyDNS)
+	ov, err := security.NewNodeOverrides(ruleDenyIP, ruleDenyAdHoc, ruleDenyManaged, ruleDenyDNS)
 	mustOK(t, err, "NewNodeOverrides")
 
-	vhJump, _ := ports.NewOpenSSHVirtualHost(ports.OpenSSHVirtualHostSpec{Alias: "jump-prod", SourceFile: "/tmp/ssh"})
+	hID, _ := inventory.ParseHostID("h-jump-prod")
+	epJump, _ := netaddr.ParseEndpoint("10.10.1.6:22")
+	hostJump, err := inventory.NewHost(inventory.HostSpec{ID: hID, Endpoint: epJump})
+	mustOK(t, err, "NewHost")
+	idOps, _ := inventory.ParseIdentityID("id-ops")
 	uOps, _ := option.ParseUsername("ops")
-	hnJump, _ := option.ParseHostNameSpec("10.10.1.5")
-	osh := &stubOpenSSHJumpSource{
-		vhs: []ports.OpenSSHVirtualHost{vhJump},
-		layers: map[string]option.OptionLayer{
-			"jump-prod": option.UnsetOptionLayer().WithHostName(hnJump).WithUser(uOps),
-		},
-	}
+	authAg, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	identOps, err := inventory.NewIdentity(inventory.IdentitySpec{ID: idOps, User: uOps, Auth: authAg})
+	mustOK(t, err, "NewIdentity")
+	profID, _ := inventory.ParseProfileID("prof-jump")
+	profJump, err := inventory.NewProfile(inventory.ProfileSpec{ID: profID, IdentityRef: algebraic.Some(idOps)})
+	mustOK(t, err, "NewProfile")
+	jumpNodeID, _ := inventory.ParseNodeID("jump-prod")
+	jumpAlias, _ := inventory.ParseAlias("jump-alias")
+	jumpNode, err := inventory.NewNode(inventory.NodeSpec{
+		ID: jumpNodeID, HostRef: hID, Profiles: []inventory.ProfileID{profID},
+		Aliases: []inventory.Alias{jumpAlias}, Origin: inventory.NewOriginManaged(),
+	})
+	mustOK(t, err, "NewNode")
+	graph, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts: []inventory.Host{hostJump}, Identities: []inventory.Identity{identOps},
+		Profiles: []inventory.Profile{profJump}, Nodes: []inventory.Node{jumpNode},
+	})
+	mustOK(t, err, "NewGraph")
+	cidr, _ := netaddr.ParseIPPrefix("10.10.1.0/24")
+	adHocRule, err := inventory.NewAdHocRule(inventory.AdHocRuleSpec{
+		Name: "jump-net", CIDRs: []netaddr.IPPrefix{cidr}, Profile: profID,
+	})
+	mustOK(t, err, "NewAdHocRule")
+	adHocRules, err := inventory.NewAdHocRuleSet([]inventory.AdHocRule{adHocRule})
+	mustOK(t, err, "NewAdHocRuleSet")
 
-	svc, _, cleanup := newPolicyGuardAutomationRig(t, ov, osh)
+	svc, _, cleanup := newPolicyGuardAutomationRig(t, ov, graph, true, adHocRules)
 	defer cleanup()
 	cmdPlan := makeCmdPlan(t, "echo hi")
 
@@ -117,14 +131,22 @@ func TestAutomation_PolicySubjectsEnforcedInGateNodeOverrides(t *testing.T) {
 		t.Fatalf("BatchExec 多用户 :2222 不得绕过 10.9.0.1 Deny 规则，实际=%v", err)
 	}
 
-	// 2. BatchExec OpenSSH 虚拟主机 jump-prod:2222 不得绕过 jump-prod Deny 规则！
+	// 2. BatchExec 命中 AdHocRule 的 10.10.1.5:2222 与带别名托管节点 jump-alias 均不得绕过 node_overrides Deny 规则！
 	if _, err := svc.BatchExec(ctx, ucauto.BatchExecRequest{
 		Selection: algebraic.Some(resolver.SelectionRequest{
-			Targets: []string{"jump-prod:2222"},
+			Targets: []string{"10.10.1.5:2222"}, AllowAdHocRules: true,
 		}),
 		Command: cmdPlan,
 	}); !errors.Is(err, gate.ErrAuthorizationDenied) {
-		t.Fatalf("BatchExec jump-prod:2222 不得绕过 jump-prod Deny 规则，实际=%v", err)
+		t.Fatalf("BatchExec 命中 AdHocRule 的 10.10.1.5:2222 不得绕过 10.10.1.5 Deny 规则，实际=%v", err)
+	}
+	if _, err := svc.BatchExec(ctx, ucauto.BatchExecRequest{
+		Selection: algebraic.Some(resolver.SelectionRequest{
+			Targets: []string{"jump-alias"},
+		}),
+		Command: cmdPlan,
+	}); !errors.Is(err, gate.ErrAuthorizationDenied) {
+		t.Fatalf("BatchExec 托管节点别名 jump-alias 不得绕过 jump-prod Deny 规则，实际=%v", err)
 	}
 
 	// 3. BatchExec 大写 DNS ops@PROD.EXAMPLE.COM 不得绕过 prod.example.com Deny 规则！
@@ -137,7 +159,7 @@ func TestAutomation_PolicySubjectsEnforcedInGateNodeOverrides(t *testing.T) {
 		t.Fatalf("BatchExec 大写 DNS 不得绕过 prod.example.com Deny 规则，实际=%v", err)
 	}
 
-	// 4. RunPlaybook 同样将 PolicySubjects 折入 Gate 绑定，阻断 jump-prod:2222 绕过！
+	// 4. RunPlaybook 同样将 PolicySubjects 折入 Gate 绑定，阻断 AdHocRule 目标与别名托管节点绕过！
 	pbID, _ := playbook.ParsePlaybookID("pb-policy-guard")
 	selAll, _ := playbook.NewTargetSelector(playbook.TargetSelectorSpec{All: true})
 	stID, _ := playbook.ParseStepID("s1")
@@ -153,10 +175,18 @@ func TestAutomation_PolicySubjectsEnforcedInGateNodeOverrides(t *testing.T) {
 	if _, err := svc.RunPlaybook(ctx, ucauto.PlaybookRequest{
 		Playbook: pb,
 		Selection: algebraic.Some(resolver.SelectionRequest{
-			Targets: []string{"jump-prod:2222"},
+			Targets: []string{"10.10.1.5:2222"}, AllowAdHocRules: true,
 		}),
 	}); !errors.Is(err, gate.ErrAuthorizationDenied) {
-		t.Fatalf("RunPlaybook jump-prod:2222 不得绕过 jump-prod Deny 规则，实际=%v", err)
+		t.Fatalf("RunPlaybook AdHocRule 目标 10.10.1.5:2222 不得绕过 10.10.1.5 Deny 规则，实际=%v", err)
+	}
+	if _, err := svc.RunPlaybook(ctx, ucauto.PlaybookRequest{
+		Playbook: pb,
+		Selection: algebraic.Some(resolver.SelectionRequest{
+			Targets: []string{"jump-alias"},
+		}),
+	}); !errors.Is(err, gate.ErrAuthorizationDenied) {
+		t.Fatalf("RunPlaybook jump-alias 不得绕过 jump-prod Deny 规则，实际=%v", err)
 	}
 }
 

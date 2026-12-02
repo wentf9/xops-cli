@@ -319,7 +319,7 @@ func buildOptionalPasswordPrivilegeGraph(t *testing.T, rOld, rPrivOld secret.Ref
 	}
 	nid, _ := inventory.ParseNodeID("n-priv")
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: idStoredID,
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(idStoredID),
 		Privilege:            algebraic.Some(privPol),
 		PrivilegePasswordRef: algebraic.Some(rPrivOld),
 		Origin:               inventory.NewOriginManaged(),

@@ -14,40 +14,19 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// UpsertManagedNodeBundleRequest 描述单次 CAS 原子 Upsert 三实体（Host + Identity + Node）的写请求（ADR-020）；
-// 支持在同一次 CAS 内联动完成节点重命名（RenameFrom 或 SyncDerivedID）、下游跳板与父节点级联重写及旧独占实体清理。
-type UpsertManagedNodeBundleRequest struct {
-	Host                     inventory.Host
-	Identity                 inventory.Identity
-	Node                     inventory.Node
-	RenameFrom               algebraic.Option[inventory.NodeID]
-	SyncDerivedID            bool
-	KeepOldIDAsAlias         bool
-	CascadeReferences        bool
-	StrictPolicyDrift        bool
-	PruneOrphanedEntities    bool
-	ExpectedRevision         algebraic.Option[ports.Revision]
-	GCUnreferencedOldSecrets bool
-	ScopeSummary             string
-	Risk                     algebraic.Option[security.RiskLevel]
-	Approval                 algebraic.Option[gate.ApprovalSubmission]
-	OperationStream          *events.OperationStream
-}
-
-// RememberTargetRequest 描述显式 CLI 首连目标记忆入库请求（ADR-020）：
+// RememberTargetRequest 描述显式 CLI 首连目标记忆入库请求（ADR-020 / ADR-021 R-M5）：
 //   - ExplicitCLI 必须为 true（零值 false 失败关闭，物理不可暴露给 MCP）；
-//   - Origin 仅接受 *inventory.OriginAdHoc 或 *inventory.OriginOpenSSHVirtual；
+//   - Origin 仅接受 *inventory.OriginAdHoc；
 //   - HostKeyVerified 必须为 true；
-//   - NodeID 可选：显式指定（--alias）时严格使用并拒覆盖；省略时对 OpenSSHVirtual 沿用合法非 IP 别名，
-//     对 AdHoc 或裸 IP 目标在 CAS 内确定性分配无位置耦合 ID（node-<8hex>），避免节点改 IP/端口后 ID 失配；
-//   - 严禁包含密码/明文认证，仅允许 ExistingIdentityRef 或纯安全认证（AuthAgent / AuthPrivateKey）。
+//   - NodeID 可选：显式指定（--alias）时严格使用并拒覆盖；省略时在 CAS 内确定性分配无位置耦合 ID（node-<8hex>）；
+//   - 支持优先绑定 Profiles（例如命中 AdHocRule 的 Profile）加 IdentityRef=None，此时沿用 Profile/DefaultIdentity 有效身份且不触碰明文密码；
+//   - 若显式创建或复用 Identity，严禁包含密码/明文认证，仅允许 ExistingIdentityRef 或纯安全认证（AuthAgent / AuthPrivateKey）。
 type RememberTargetRequest struct {
 	ExplicitCLI         bool
 	HostKeyVerified     bool
@@ -56,6 +35,7 @@ type RememberTargetRequest struct {
 	HostID              algebraic.Option[inventory.HostID]
 	IdentityID          algebraic.Option[inventory.IdentityID]
 	ExistingIdentityRef algebraic.Option[inventory.IdentityID]
+	Profiles            []inventory.ProfileID
 	Endpoint            netaddr.Endpoint
 	User                option.Username
 	Auth                inventory.AuthMethod
@@ -72,49 +52,8 @@ type RememberTargetRequest struct {
 	OperationStream     *events.OperationStream
 }
 
-// ApplyManagedNodeBundle 在单次 CAS 图变换中校验并原子 Upsert Host + Identity + Node，
-// 返回更新后的三实体切片与可能被替换的旧凭据引用集合（供可选安全 GC 使用）。
-func ApplyManagedNodeBundle(
-	g inventory.Graph,
-	h inventory.Host,
-	id inventory.Identity,
-	n inventory.Node,
-) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-	if err := ValidateManagedNodeBundle(h, id, n); err != nil {
-		return nil, nil, nil, nil, err
-	}
-	hosts := upsertSliceItem(g.Hosts(), h, func(x inventory.Host) bool { return x.ID().Equal(h.ID()) })
-	idents, replacedIdent := upsertSliceItemTracked(g.Identities(), id, func(x inventory.Identity) bool { return x.ID().Equal(id.ID()) })
-	nodes, replacedNode, prevNode := upsertSliceItemWithPrev(g.Nodes(), n, func(x inventory.Node) bool { return x.ID().Equal(n.ID()) })
-	var oldRefs []secret.Ref
-	if replacedIdent {
-		oldRefs = append(oldRefs, SecretRefsForIdentity(g, id.ID())...)
-	}
-	if replacedNode {
-		oldRefs = append(oldRefs, NodePrivSecretRefs(prevNode)...)
-	}
-	return hosts, idents, nodes, DedupSortedRefs(oldRefs), nil
-}
-
-// ValidateManagedNodeBundle 校验三实体均有效、节点正确引用包内 Host/Identity 且来源为受管持久化资产（OriginManaged 或 OriginOpenSSHDerived）。
-func ValidateManagedNodeBundle(h inventory.Host, id inventory.Identity, n inventory.Node) error {
-	if !h.IsValid() || !id.IsValid() || !n.IsValid() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ManagedNodeBundle"))
-	}
-	if !n.HostRef().Equal(h.ID()) || !n.IdentityRef().Equal(id.ID()) {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvBundleRefMismatch,
-			domi18n.BoundStr("node", n.ID().String()),
-			domi18n.BoundStr("host", h.ID().String()),
-			domi18n.BoundStr("identity", id.ID().String()))
-	}
-	if !n.Origin().Kind().IsPersistedInventory() {
-		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvOriginUnsupported, domi18n.Str("origin", n.Origin().Kind().String()))
-	}
-	return nil
-}
-
 // ValidateRememberTargetRequest 严格执行 RememberTarget 的全部失败关闭安全守卫：
-// ExplicitCLI、OriginAdHoc/OriginOpenSSHVirtual、HostKeyVerified、零密码/明文认证与有效标识。
+// ExplicitCLI、OriginAdHoc、HostKeyVerified、零密码/明文认证（或纯 Profile 继承）与有效标识。
 func ValidateRememberTargetRequest(req RememberTargetRequest) error {
 	if !req.ExplicitCLI {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvRememberRequiresCLI)
@@ -148,6 +87,9 @@ func validateRememberOptionalFields(req RememberTargetRequest) error {
 	if iID, ok := req.IdentityID.Get(); ok && !iID.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "IdentityID"))
 	}
+	if err := validateRememberProfiles(req.Profiles); err != nil {
+		return err
+	}
 	if req.Proxy != nil {
 		if err := option.ValidateProxyRoute(req.Proxy); err != nil {
 			return domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Proxy"))
@@ -159,21 +101,46 @@ func validateRememberOptionalFields(req RememberTargetRequest) error {
 	return nil
 }
 
+func validateRememberProfiles(profiles []inventory.ProfileID) error {
+	if len(profiles) > inventory.MaxNodeProfiles {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonCountLimit,
+			domi18n.Str("kind", "profiles"), domi18n.Int("count", len(profiles)), domi18n.Int("limit", inventory.MaxNodeProfiles))
+	}
+	seen := make(map[inventory.ProfileID]bool, len(profiles))
+	for i, pid := range profiles {
+		if !pid.IsValid() {
+			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "Profiles"), domi18n.Int("index", i))
+		}
+		if seen[pid] {
+			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "profile"), domi18n.BoundStr("value", pid.String()))
+		}
+		seen[pid] = true
+	}
+	return nil
+}
+
 func validateRememberOrigin(origin inventory.NodeOrigin) error {
 	if origin == nil || !origin.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvRememberOriginForbid, domi18n.Str("origin", "invalid"))
 	}
 	switch origin.(type) {
-	case *inventory.OriginAdHoc, *inventory.OriginOpenSSHVirtual:
+	case *inventory.OriginAdHoc:
 		return nil
-	case *inventory.OriginManaged, *inventory.OriginOpenSSHDerived:
+	case *inventory.OriginManaged:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvRememberOriginForbid, domi18n.Str("origin", origin.Kind().String()))
 	default:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyUCInvRememberOriginForbid, domi18n.Str("origin", "unknown"))
 	}
 }
 
+func rememberUsesProfileInheritedIdentity(req RememberTargetRequest) bool {
+	return len(req.Profiles) > 0 && req.ExistingIdentityRef.IsNone() && req.Auth == nil && req.IdentityID.IsNone()
+}
+
 func validateRememberIdentitySpec(req RememberTargetRequest) error {
+	if rememberUsesProfileInheritedIdentity(req) {
+		return nil
+	}
 	if existingRef, ok := req.ExistingIdentityRef.Get(); ok {
 		if !existingRef.IsValid() {
 			return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ExistingIdentityRef"))
@@ -216,7 +183,7 @@ func IsSafeRememberAuth(auth inventory.AuthMethod) bool {
 	}
 }
 
-// RememberBuiltEntities 承载 RememberTarget 在单次 CAS 中构造的三实体产物。
+// RememberBuiltEntities 承载 RememberTarget 在单次 CAS 中构造的资产产物（Identity 为节点最终生效身份）。
 type RememberBuiltEntities struct {
 	Host     inventory.Host
 	Identity inventory.Identity
@@ -224,8 +191,8 @@ type RememberBuiltEntities struct {
 }
 
 // ApplyRememberTarget 在当前资产图上构造并追加 RememberTarget 产物：
-// 显式指定 NodeID 时严格拒绝覆写既有 NodeID（ErrAssetAlreadyExists）；省略 NodeID 时对 OpenSSHVirtual 沿用合法非 IP 别名，
-// 对 AdHoc / 裸 IP 目标确定性分配无位置耦合 ID（node-<8hex>）；自动提升 Options.Proxy 并剥离 node.options 4 项冗余字段。
+// 显式指定 NodeID 时严格拒绝覆写既有 NodeID（ErrAssetAlreadyExists）；省略 NodeID 时确定性分配无位置耦合 ID（node-<8hex>）；
+// 支持经 Profiles + IdentityRef=None 继承既有模板/默认身份，自动提升 Options.Proxy 并剥离 node.options 4 项冗余字段。
 func ApplyRememberTarget(
 	g inventory.Graph,
 	req RememberTargetRequest,
@@ -246,14 +213,14 @@ func ApplyRememberTarget(
 	if err != nil {
 		return nil, nil, nil, RememberBuiltEntities{}, err
 	}
-	idents, ident, err := mergeRememberIdentity(g.Identities(), req, nodeID, isOpaque)
+	idents, ident, identRefOpt, err := mergeRememberIdentity(g, req, nodeID, isOpaque)
 	if err != nil {
 		return nil, nil, nil, RememberBuiltEntities{}, err
 	}
 	proxy := option.ComposeProxyRoute(req.Proxy, req.Options.Proxy())
 	cleanOpts := req.Options.WithoutEntityTargetAndProxyFields()
 	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nodeID, HostRef: host.ID(), IdentityRef: ident.ID(),
+		ID: nodeID, HostRef: host.ID(), IdentityRef: identRefOpt, Profiles: req.Profiles,
 		Aliases: req.Aliases, Tags: req.Tags, Proxy: proxy,
 		Execution: req.Execution, Options: cleanOpts,
 		Origin: inventory.NewOriginManaged(), Description: req.Description,
@@ -274,15 +241,6 @@ func allocateRememberNodeID(g inventory.Graph, req RememberTargetRequest) (inven
 		}
 		return explicitID, false, nil
 	}
-	if vh, ok := req.Origin.(*inventory.OriginOpenSSHVirtual); ok && vh.IsValid() {
-		if nid, err := inventory.ParseNodeID(vh.HostPattern()); err == nil {
-			if usedNodes[nid.String()] {
-				return ZeroVal[inventory.NodeID](), false, domi18n.EF(ErrAssetAlreadyExists,
-					domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "node"), domi18n.BoundStr("value", nid.String()))
-			}
-			return nid, false, nil
-		}
-	}
 	nid, err := allocateOpaqueNodeID(g, usedNodes, req)
 	return nid, err == nil, err
 }
@@ -290,39 +248,71 @@ func allocateRememberNodeID(g inventory.Graph, req RememberTargetRequest) (inven
 func allocateOpaqueNodeID(g inventory.Graph, usedNodes map[string]bool, req RememberTargetRequest) (inventory.NodeID, error) {
 	usedHosts := indexRememberHostNames(g.Hosts())
 	usedIdents := indexRememberIdentNames(g.Identities())
-	seedUser := resolveRememberSeedUser(g.Identities(), req)
+	seedUser := resolveRememberSeedUser(g, req)
 	sum := sha256.Sum256([]byte(seedUser + "@" + req.Endpoint.String()))
 	hash8 := hex.EncodeToString(sum[:4])
+	needsNewIdent := !rememberUsesProfileInheritedIdentity(req) && req.ExistingIdentityRef.IsNone() && req.IdentityID.IsNone()
 	for seq := 1; ; seq++ {
 		suffix := hash8
 		if seq > 1 {
 			suffix = hash8 + "-" + strconv.Itoa(seq)
 		}
 		nodeCand := "node-" + suffix
-		if usedNodes[nodeCand] {
-			continue
-		}
-		if req.HostID.IsNone() && usedHosts["host-"+suffix] {
-			continue
-		}
-		if req.ExistingIdentityRef.IsNone() && req.IdentityID.IsNone() && usedIdents["id-"+suffix] {
+		if usedNodes[nodeCand] || (req.HostID.IsNone() && usedHosts["host-"+suffix]) || (needsNewIdent && usedIdents["id-"+suffix]) {
 			continue
 		}
 		return inventory.ParseNodeID(nodeCand)
 	}
 }
 
-func resolveRememberSeedUser(idents []inventory.Identity, req RememberTargetRequest) string {
+func resolveRememberSeedUser(g inventory.Graph, req RememberTargetRequest) string {
 	if req.User.IsValid() {
 		return req.User.String()
 	}
 	if existingRef, ok := req.ExistingIdentityRef.Get(); ok {
-		if idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(existingRef) }); idx >= 0 {
-			return idents[idx].User().String()
+		if id, found := findIdentityByID(g.Identities(), existingRef); found {
+			return id.User().String()
 		}
 		return existingRef.String()
 	}
+	if id, err := resolveRememberInheritedIdentity(g, req.Profiles); err == nil {
+		return id.User().String()
+	}
 	return ""
+}
+
+func findIdentityByID(idents []inventory.Identity, id inventory.IdentityID) (inventory.Identity, bool) {
+	if idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(id) }); idx >= 0 {
+		return idents[idx], true
+	}
+	return ZeroVal[inventory.Identity](), false
+}
+
+func resolveRememberInheritedIdentity(g inventory.Graph, profiles []inventory.ProfileID) (inventory.Identity, error) {
+	var effID inventory.IdentityID
+	var foundRef bool
+	for _, pid := range profiles {
+		p, ok := g.LookupProfile(pid)
+		if !ok {
+			return ZeroVal[inventory.Identity](), domi18n.EF(ErrAssetNotFound, domi18n.KeyUCInvProfileNotFound, domi18n.BoundStr("profile", pid.String()))
+		}
+		if !foundRef {
+			if iid, has := p.IdentityRef().Get(); has {
+				effID, foundRef = iid, true
+			}
+		}
+	}
+	if !foundRef {
+		effID, foundRef = g.DefaultIdentity().Get()
+	}
+	if !foundRef {
+		return ZeroVal[inventory.Identity](), domi18n.EF(inventory.ErrMissingAssetRef, domi18n.KeyInventoryNodeNoEffectiveIdentity, domi18n.BoundStr("node", "remember"))
+	}
+	ident, ok := findIdentityByID(g.Identities(), effID)
+	if !ok {
+		return ZeroVal[inventory.Identity](), domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "identity "+effID.String())
+	}
+	return ident, nil
 }
 
 func indexRememberHostNames(hosts []inventory.Host) map[string]bool {
@@ -391,65 +381,35 @@ func mergeRememberHost(hosts []inventory.Host, host inventory.Host) ([]inventory
 	return append(hosts, host), host, nil
 }
 
-func mergeRememberIdentity(idents []inventory.Identity, req RememberTargetRequest, nodeID inventory.NodeID, isOpaque bool) ([]inventory.Identity, inventory.Identity, error) {
+func mergeRememberIdentity(g inventory.Graph, req RememberTargetRequest, nodeID inventory.NodeID, isOpaque bool) ([]inventory.Identity, inventory.Identity, algebraic.Option[inventory.IdentityID], error) {
+	idents := g.Identities()
+	if rememberUsesProfileInheritedIdentity(req) {
+		ident, err := resolveRememberInheritedIdentity(g, req.Profiles)
+		return idents, ident, algebraic.None[inventory.IdentityID](), err
+	}
 	if existingRef, ok := req.ExistingIdentityRef.Get(); ok {
-		idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(existingRef) })
-		if idx < 0 {
-			return nil, ZeroVal[inventory.Identity](), domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "identity "+existingRef.String())
+		ident, found := findIdentityByID(idents, existingRef)
+		if !found {
+			return nil, ZeroVal[inventory.Identity](), algebraic.None[inventory.IdentityID](), domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "identity "+existingRef.String())
 		}
-		return idents, idents[idx], nil
+		return idents, ident, algebraic.Some(ident.ID()), nil
 	}
 	identID, hasID := req.IdentityID.Get()
 	if !hasID {
 		var err error
-		identID, err = inventory.ParseIdentityID(formatBoundedDerivedID("id-", nodeID.String(), isOpaque))
-		if err != nil {
-			return nil, ZeroVal[inventory.Identity](), err
+		if identID, err = inventory.ParseIdentityID(formatBoundedDerivedID("id-", nodeID.String(), isOpaque)); err != nil {
+			return nil, ZeroVal[inventory.Identity](), algebraic.None[inventory.IdentityID](), err
 		}
 	}
 	ident, err := inventory.NewIdentity(inventory.IdentitySpec{ID: identID, User: req.User, Auth: req.Auth, Description: req.Description, Tags: req.Tags})
 	if err != nil {
-		return nil, ZeroVal[inventory.Identity](), err
+		return nil, ZeroVal[inventory.Identity](), algebraic.None[inventory.IdentityID](), err
 	}
-	if idx := slices.IndexFunc(idents, func(i inventory.Identity) bool { return i.ID().Equal(ident.ID()) }); idx >= 0 {
-		if idents[idx].User().Equal(ident.User()) && inventory.EqualAuthMethod(idents[idx].Auth(), ident.Auth()) {
-			return idents, idents[idx], nil
+	if existing, found := findIdentityByID(idents, ident.ID()); found {
+		if existing.User().Equal(ident.User()) && inventory.EqualAuthMethod(existing.Auth(), ident.Auth()) {
+			return idents, existing, algebraic.Some(existing.ID()), nil
 		}
-		return nil, ZeroVal[inventory.Identity](), domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", ident.ID().String()))
+		return nil, ZeroVal[inventory.Identity](), algebraic.None[inventory.IdentityID](), domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", ident.ID().String()))
 	}
-	return append(idents, ident), ident, nil
-}
-
-func upsertSliceItem[T any](items []T, item T, match func(T) bool) []T {
-	if idx := slices.IndexFunc(items, match); idx >= 0 {
-		items[idx] = item
-		return items
-	}
-	return append(items, item)
-}
-
-func upsertSliceItemTracked[T any](items []T, item T, match func(T) bool) ([]T, bool) {
-	if idx := slices.IndexFunc(items, match); idx >= 0 {
-		items[idx] = item
-		return items, true
-	}
-	return append(items, item), false
-}
-
-func upsertSliceItemWithPrev[T any](items []T, item T, match func(T) bool) ([]T, bool, T) {
-	if idx := slices.IndexFunc(items, match); idx >= 0 {
-		prev := items[idx]
-		items[idx] = item
-		return items, true, prev
-	}
-	return append(items, item), false, ZeroVal[T]()
-}
-
-// DedupSortedRefs 对凭据引用切片执行确定性排序与去重。
-func DedupSortedRefs(refs []secret.Ref) []secret.Ref {
-	if len(refs) <= 1 {
-		return refs
-	}
-	slices.SortFunc(refs, secret.Ref.Compare)
-	return slices.CompactFunc(refs, secret.Ref.Equal)
+	return append(idents, ident), ident, algebraic.Some(ident.ID()), nil
 }

@@ -203,13 +203,13 @@ func assertEngineP2InventoryOps(t *testing.T, ctx context.Context, eng *engine.E
 	if err != nil {
 		t.Fatalf("NewIdentity: %v", err)
 	}
-	nodeObj, err := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: iID, Origin: inventory.NewOriginManaged()})
+	nodeObj, err := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: algebraic.Some(iID), Origin: inventory.NewOriginManaged()})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
 
 	mut, err := eng.UpsertManagedNodeBundle(ctx, engine.UpsertManagedNodeBundleRequest{
-		Host: hostObj, Identity: identObj, Node: nodeObj,
+		Host: hostObj, Identity: algebraic.Some(identObj), Node: nodeObj,
 	})
 	if err != nil || !mut.IsValid() {
 		t.Fatalf("UpsertManagedNodeBundle: mut=%+v err=%v", mut, err)

@@ -161,7 +161,7 @@ func (l *PendingEnrollmentLease) buildEnrollmentGraph(ctx context.Context, g inv
 	if err != nil {
 		return invresolve.ZeroVal[inventory.Graph](), err
 	}
-	return l.svc.buildValidatedGraph(ctx, g, hosts, idents, nodes)
+	return l.svc.buildValidatedGraph(ctx, g, hosts, idents, g.Profiles(), g.DefaultIdentity(), nodes)
 }
 
 func (l *PendingEnrollmentLease) cleanupPendingSecrets(ctx context.Context, leaseID security.OperationID, refs []secret.Ref) (fsm.SideEffectOutcome, error) {
@@ -213,11 +213,11 @@ func (l *PendingEnrollmentLease) snapshotFinal() (PendingEnrollmentResult, strin
 }
 
 func (s *Service) updatePendingPins(leaseID security.OperationID, pins []inventory.PendingSecretRef) {
-	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
 	if len(pins) == 0 {
-		delete(s.activePins, leaseID)
+		delete(s.pending.activePins, leaseID)
 		return
 	}
-	s.activePins[leaseID] = slices.Clone(pins)
+	s.pending.activePins[leaseID] = slices.Clone(pins)
 }

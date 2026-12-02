@@ -10,8 +10,8 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 )
 
-// ResolveAssetRef 在指定资产命名空间（Node / Host / Identity）内将原始 ID 或别名归约为规范实体，
-// 严格隔离 Host 与 Node 命名空间（绝不跨命名空间误命中）。
+// ResolveAssetRef 在指定资产命名空间（Node / Host / Identity / Profile）内将原始 ID 或别名归约为规范实体，
+// 严格隔离四大资产命名空间（绝不跨命名空间误命中）。
 func ResolveAssetRef(g inventory.Graph, kind AssetKind, raw string) (ResolvedAsset, error) {
 	if !kind.IsValid() {
 		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_kind"))
@@ -27,6 +27,8 @@ func ResolveAssetRef(g inventory.Graph, kind AssetKind, raw string) (ResolvedAss
 		return resolveHostAssetRef(g, key)
 	case AssetKindIdentity:
 		return resolveIdentityAssetRef(g, key)
+	case AssetKindProfile:
+		return resolveProfileAssetRef(g, key)
 	default:
 		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_kind"))
 	}
@@ -82,13 +84,21 @@ func resolveIdentityAssetRef(g inventory.Graph, key string) (ResolvedAsset, erro
 	return ResolvedAsset{}, domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "identity "+key)
 }
 
-// EffectiveNodeTags 返回托管节点聚合标签集合（Node.Tags ∪ 挂载 Host.Tags），去重后按字典序排序。
-func EffectiveNodeTags(g inventory.Graph, n inventory.Node) []inventory.Tag {
-	var hostTags []inventory.Tag
-	if h, ok := findHostByID(g, n.HostRef()); ok {
-		hostTags = h.Tags()
+func resolveProfileAssetRef(g inventory.Graph, key string) (ResolvedAsset, error) {
+	if pid, err := inventory.ParseProfileID(key); err == nil {
+		if p, ok := g.LookupProfile(pid); ok {
+			return ResolvedAsset{
+				kind: AssetKindProfile, canonicalID: p.ID().String(), matchKind: domdns.MatchNodeID,
+				profile: algebraic.Some(p), valid: true,
+			}, nil
+		}
 	}
-	return MergeSortedUniqueTags(n.Tags(), hostTags)
+	return ResolvedAsset{}, domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "profile "+key)
+}
+
+// EffectiveNodeTags 返回托管节点聚合有效标签集合（Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags），去重后按字典序排序。
+func EffectiveNodeTags(g inventory.Graph, n inventory.Node) []inventory.Tag {
+	return g.EffectiveNodeTags(n)
 }
 
 func findNodeByID(g inventory.Graph, id inventory.NodeID) (z inventory.Node, ok bool) {
@@ -120,17 +130,26 @@ func findIdentityByID(g inventory.Graph, id inventory.IdentityID) (z inventory.I
 
 // MergeSortedUniqueTags 合并两组标签并按字典序去重。
 func MergeSortedUniqueTags(a, b []inventory.Tag) []inventory.Tag {
-	if len(a) == 0 && len(b) == 0 {
+	return mergeSortedUniqueTagSlices(a, b)
+}
+
+func mergeSortedUniqueTagSlices(groups ...[]inventory.Tag) []inventory.Tag {
+	total := 0
+	for _, grp := range groups {
+		total += len(grp)
+	}
+	if total == 0 {
 		return nil
 	}
-	merged := make([]inventory.Tag, 0, len(a)+len(b))
-	merged = append(merged, a...)
-	merged = append(merged, b...)
+	merged := make([]inventory.Tag, 0, total)
+	for _, grp := range groups {
+		merged = append(merged, grp...)
+	}
 	slices.SortFunc(merged, func(x, y inventory.Tag) int { return strings.Compare(x.String(), y.String()) })
 	return slices.CompactFunc(merged, func(x, y inventory.Tag) bool { return x.Equal(y) })
 }
 
-// FilterNodesByTags 返回在 Node.Tags ∪ Host.Tags 中命中任一目标标签的托管节点。
+// FilterNodesByTags 返回在 Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags 中命中任一目标标签的托管节点。
 func FilterNodesByTags(g inventory.Graph, want []inventory.Tag) []inventory.Node {
 	if len(want) == 0 {
 		return g.Nodes()
@@ -179,6 +198,24 @@ func FilterIdentitiesByTags(g inventory.Graph, want []inventory.Tag) []inventory
 	for _, id := range g.Identities() {
 		if hasAnyTag(id.Tags(), wantSet) {
 			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// FilterProfilesByTags 返回命中任一标签的复用模板资产切片。
+func FilterProfilesByTags(g inventory.Graph, want []inventory.Tag) []inventory.Profile {
+	if len(want) == 0 {
+		return g.Profiles()
+	}
+	wantSet := make(map[string]bool, len(want))
+	for _, t := range want {
+		wantSet[t.String()] = true
+	}
+	var out []inventory.Profile
+	for _, p := range g.Profiles() {
+		if hasAnyTag(p.Tags(), wantSet) {
+			out = append(out, p)
 		}
 	}
 	return out

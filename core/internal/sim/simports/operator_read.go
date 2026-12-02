@@ -32,6 +32,25 @@ func (o *OperatorReadFS) PutFile(p pathalg.LocalSourcePath, data []byte) error {
 func (o *OperatorReadFS) PutSymlink(linkPath, targetPath pathalg.LocalSourcePath) error {
 	return o.putNode(linkPath, targetPath.IsValid(), &memtree.Node{Kind: ports.RemoteFileSymlink, Mode: fs.ModeSymlink | 0o777, Target: memtree.NormPath(targetPath.String())})
 }
+
+// RemoveFile 删除指定仿真只读文件或符号链接节点（供离线同步裁剪子文件场景使用；目录或缺失路径失败关闭）。
+func (o *OperatorReadFS) RemoveFile(p pathalg.LocalSourcePath) error {
+	if err := o.check(context.Background(), "", p.IsValid()); err != nil {
+		return err
+	}
+	o.tree.Mu.Lock()
+	defer o.tree.Mu.Unlock()
+	abs := memtree.NormPath(p.String())
+	node, ok := o.tree.Nodes[abs]
+	if !ok {
+		return ports.ErrNotFound
+	}
+	if abs == "/" || node.Kind == ports.RemoteFileDir {
+		return ports.ErrNotRegularFile
+	}
+	delete(o.tree.Nodes, abs)
+	return nil
+}
 func (o *OperatorReadFS) putNode(p pathalg.LocalSourcePath, ok bool, node *memtree.Node) error {
 	if err := o.check(context.Background(), "", p.IsValid(), ok); err != nil {
 		return err

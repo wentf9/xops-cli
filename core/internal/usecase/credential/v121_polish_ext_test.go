@@ -9,6 +9,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
@@ -404,12 +405,16 @@ func addPasswordIdentityToGraph(t *testing.T, base inventory.Graph, identID stri
 	if err != nil {
 		t.Fatalf("NewIdentity: %v", err)
 	}
+	nodes := base.Nodes()
+	profiles := base.Profiles()
 	return inventory.NewGraph(inventory.GraphSpec{
-		Hosts:        base.Hosts(),
-		Identities:   append(base.Identities(), ident),
-		Nodes:        base.Nodes(),
-		OpenSSHNodes: base.OpenSSHNodes(),
-		KnownStores:  knownStores,
+		Hosts:           base.Hosts(),
+		Identities:      append(base.Identities(), ident),
+		Profiles:        profiles,
+		DefaultIdentity: base.DefaultIdentity(),
+		Nodes:           nodes,
+		KnownStores:     knownStores,
+		MaxJumpDepth:    max(inventory.DefaultMaxJumpDepth, len(nodes)+len(profiles)),
 	})
 }
 
@@ -440,7 +445,7 @@ func buildDeepChainGraph(t *testing.T, depth int, ref secret.Ref) inventory.Grap
 			}
 		}
 		n, nErr := inventory.NewNode(inventory.NodeSpec{
-			ID: nid, HostRef: hid, IdentityRef: iid, Proxy: proxy, Origin: inventory.NewOriginManaged(),
+			ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Proxy: proxy, Origin: inventory.NewOriginManaged(),
 		})
 		if nErr != nil {
 			t.Fatalf("NewNode(%d): %v", i, nErr)

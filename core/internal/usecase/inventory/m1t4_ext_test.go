@@ -267,11 +267,11 @@ func seedJumpAndPrivNodes(t *testing.T, svc *ucinv.Service, bastionHost, appHost
 	}
 	opts := option.UnsetOptionLayer().WithForwardAgent(true).WithSendEnv(envFilt)
 	mustCreateNode(t, svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "bastion"), HostRef: bastionHost, IdentityRef: identID,
+		ID: mustParseNodeID(t, "bastion"), HostRef: bastionHost, IdentityRef: algebraic.Some(identID),
 		Options: opts, Origin: inventory.NewOriginManaged(),
 	}))
 	mustCreateNode(t, svc, mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "app-01"), HostRef: appHost, IdentityRef: identID,
+		ID: mustParseNodeID(t, "app-01"), HostRef: appHost, IdentityRef: algebraic.Some(identID),
 		Proxy: jumpRoute, Options: opts, Privilege: algebraic.Some(suPol),
 		PrivilegePasswordRef: algebraic.Some(privRef), Origin: inventory.NewOriginManaged(),
 	}))
@@ -309,7 +309,7 @@ func assertStagedPrivAndDoctorPromptAuth(t *testing.T, svc *ucinv.Service, hostI
 	ctx := context.Background()
 	autoPolicy := mustPrivPolicy(t, inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicyAuto, NonInteractive: true})
 	stagedNode := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "staged-auto"), HostRef: hostID, IdentityRef: identID,
+		ID: mustParseNodeID(t, "staged-auto"), HostRef: hostID, IdentityRef: algebraic.Some(identID),
 		Privilege: algebraic.Some(autoPolicy), Origin: inventory.NewOriginManaged(),
 	})
 	stagedRT, err := svc.ResolveStagedTarget(ctx, ucinv.ResolveStagedTargetRequest{Node: stagedNode})
@@ -377,10 +377,10 @@ func TestInventory_DefaultExecutionGlobalLayerAndDoctorLegacyHint(t *testing.T) 
 	host := mustHostWithAliases(t, "h-exec", "10.30.0.10", 22)
 	ident := mustParseIdentity(t, "id-exec", "dev", inventory.NewAuthPasswordPrompt())
 	nodeInherit := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "node-inherit"), HostRef: host.ID(), IdentityRef: ident.ID(), Origin: inventory.NewOriginManaged(),
+		ID: mustParseNodeID(t, "node-inherit"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()), Origin: inventory.NewOriginManaged(),
 	})
 	nodeOverride := mustNewNode(t, inventory.NodeSpec{
-		ID: mustParseNodeID(t, "node-csh"), HostRef: host.ID(), IdentityRef: ident.ID(),
+		ID: mustParseNodeID(t, "node-csh"), HostRef: host.ID(), IdentityRef: algebraic.Some(ident.ID()),
 		Execution: algebraic.Some(cshProf), Origin: inventory.NewOriginManaged(),
 	})
 	mustCreateHost(t, svcGlobal, host)

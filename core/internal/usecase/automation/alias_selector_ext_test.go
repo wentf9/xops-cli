@@ -31,8 +31,8 @@ func TestBatchExec_AliasSelectorPreservesMetadataAndRespectsExcludes(t *testing.
 	mustOK(t, err, "GetNode(inv-web-1)")
 	al, _ := inventory.ParseAlias("web-alias")
 	updated, err := inventory.NewNode(inventory.NodeSpec{
-		ID: orig.ID(), HostRef: orig.HostRef(), IdentityRef: orig.IdentityRef(),
-		Aliases: []inventory.Alias{al}, Tags: orig.Tags(), Origin: orig.Origin(),
+		ID: orig.ID(), HostRef: orig.HostRef(), IdentityRef: orig.IdentityRef(), Profiles: orig.Profiles(),
+		Aliases: []inventory.Alias{al}, Tags: orig.Tags(), SyncSource: orig.SyncSource(), Origin: orig.Origin(),
 	})
 	mustOK(t, err, "NewNode(with alias)")
 	_, err = rig.invSvc.UpdateNode(ctx, ucinv.NodeMutationRequest{Node: updated, ExpectedRevision: algebraic.Some(rev)})

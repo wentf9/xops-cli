@@ -1,5 +1,5 @@
 // Package credutil 提供供 core/internal/usecase/credential 内部复用的无包级状态辅助，
-// 覆盖凭据存储白名单归一化、引用去重排序、资产图 5 位置替换与权威 KnownStores 校验重建、
+// 覆盖凭据存储白名单归一化、引用去重排序、资产图 6 位置替换与权威 KnownStores 校验重建、
 // VaultSaga 错误分类、配置 CAS 持久化分类、实时 Vault 存储名聚合、强类型门控请求装配、
 // OpEmitter 操作事件发射以及基于 conc.RunScoped 的有界交互式口令提示；
 // 本包零包级可变状态、零仓内循环依赖，仅依赖领域、端口、事件、并发原语与能力门控契约。

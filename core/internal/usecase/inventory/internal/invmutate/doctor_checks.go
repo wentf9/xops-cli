@@ -2,17 +2,65 @@ package invmutate
 
 import (
 	"context"
-	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
+
+// DoctorRequest 描述只读零泄露资产系统诊断请求。
+type DoctorRequest struct {
+	CheckVaultSecrets, CheckPrivateKeys bool
+	LegacyConfigDetectedPath            string // 可选纯数据只读旧版配置路径覆盖提示（非空时优先于 ServiceConfig 注入值，本包禁触盘）
+	ExtraPending                        []inventory.PendingSecretRef
+	Risk                                algebraic.Option[security.RiskLevel]
+	Approval                            algebraic.Option[gate.ApprovalSubmission]
+	OperationStream                     *events.OperationStream
+}
+
+// DoctorReport 封装资产系统只读诊断报告（严禁包含任何明文机密，支持 JSON v2 往返）。
+type DoctorReport struct {
+	Healthy            bool                                `json:"healthy"`
+	Revision           algebraic.Option[ports.Revision]    `json:"revision,omitzero"`
+	VaultStatus        algebraic.Option[ports.VaultStatus] `json:"vault_status,omitzero"`
+	StoreStatuses      map[string]ports.VaultStatus        `json:"store_statuses,omitzero"`
+	HostCount          int                                 `json:"host_count"`
+	IdentityCount      int                                 `json:"identity_count"`
+	ProfileCount       int                                 `json:"profile_count"`
+	NodeCount          int                                 `json:"node_count"`
+	SecretRefCount     int                                 `json:"secret_ref_count"`
+	ActivePendingCount int                                 `json:"active_pending_count"`
+	DAGMaxDepth        int                                 `json:"dag_max_depth"`
+	ErrorCount         int                                 `json:"error_count"`
+	WarnCount          int                                 `json:"warn_count"`
+	InfoCount          int                                 `json:"info_count"`
+	Findings           []credential.DoctorFinding          `json:"findings,omitzero"`
+}
+
+// AddDoctorFinding 构造结构化本地化 DoctorFinding 并累加至 DoctorReport 计数。
+func AddDoctorFinding(rep *DoctorReport, sev credential.DoctorSeverity, code, subject string, msg domi18n.Message, cause error) {
+	AppendDoctorFinding(rep, credential.NewLocalizedDoctorFinding(sev, code, subject, msg, cause))
+}
+
+// AppendDoctorFinding 追加诊断项并同步更新 Healthy / ErrorCount / WarnCount / InfoCount。
+func AppendDoctorFinding(rep *DoctorReport, f credential.DoctorFinding) {
+	rep.Findings = append(rep.Findings, f)
+	switch f.Severity {
+	case credential.DoctorSeverityError:
+		rep.ErrorCount, rep.Healthy = rep.ErrorCount+1, false
+	case credential.DoctorSeverityWarn:
+		rep.WarnCount++
+	case credential.DoctorSeverityInfo:
+		rep.InfoCount++
+	}
+}
 
 // DoctorRawFinding 承载纯检查子模块产出的结构化诊断条目（Severity: 1=Info, 2=Warn, 3=Error）。
 type DoctorRawFinding struct {
@@ -27,189 +75,34 @@ const (
 	DoctorSevInfo  uint8 = 1
 	DoctorSevWarn  uint8 = 2
 	DoctorSevError uint8 = 3
-
-	// maxWildcardOpenSSHJumpExpansions 仅限制 BFS 新展开的通配符/Match OpenSSH 跳板数量（与字面量虚拟主机基数无关）。
-	maxWildcardOpenSSHJumpExpansions = 256
 )
 
-// CollectExpandedOpenSSHJumpNodes 收集全部字面量 OpenSSH 虚拟主机，并对托管节点、字面量虚拟主机与全局 options.proxy
-// 中引用到的通配符/Match OpenSSH 跳板执行有界 BFS ResolveTier4Match 展开；
-// 读写与导入路径统一经此单一真源校验，遇到上下文取消、OpenSSH 源错误或通配展开超限时均显式失败关闭（零静默截断）。
-func CollectExpandedOpenSSHJumpNodes(
-	ctx context.Context,
-	src ports.OpenSSHConfigSource,
-	globalProxy option.ProxyRoute,
-	nodeSets ...[]inventory.Node,
-) ([]inventory.OpenSSHJumpNode, error) {
-	if src == nil {
-		return nil, nil
+// MapRawDoctorSeverity 将内部诊断级别常量映射为公开 credential.DoctorSeverity。
+func MapRawDoctorSeverity(sev uint8) credential.DoctorSeverity {
+	switch sev {
+	case DoctorSevError:
+		return credential.DoctorSeverityError
+	case DoctorSevWarn:
+		return credential.DoctorSeverityWarn
+	default:
+		return credential.DoctorSeverityInfo
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	vhs, err := src.ListVirtualHosts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, src, vhs, globalProxy, nodeSets...)
 }
 
-// ExpandOpenSSHJumpNodesFromVirtualHosts 复用已读取的虚拟主机切片执行通配符 OpenSSH 跳板 BFS 展开（供 Doctor 避免重复调用 ListVirtualHosts）。
-func ExpandOpenSSHJumpNodesFromVirtualHosts(
-	ctx context.Context,
-	src ports.OpenSSHConfigSource,
-	vhs []ports.OpenSSHVirtualHost,
-	globalProxy option.ProxyRoute,
-	nodeSets ...[]inventory.Node,
-) ([]inventory.OpenSSHJumpNode, error) {
-	if src == nil {
-		return nil, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	base, err := invresolve.VirtualHostsToJumpNodes(vhs)
-	if err != nil {
-		return nil, err
-	}
-	return expandWildcardOpenSSHJumps(ctx, src, base, globalProxy, nodeSets...)
-}
-
-func expandWildcardOpenSSHJumps(
-	ctx context.Context,
-	src ports.OpenSSHConfigSource,
-	base []inventory.OpenSSHJumpNode,
-	globalProxy option.ProxyRoute,
-	nodeSets ...[]inventory.Node,
-) ([]inventory.OpenSSHJumpNode, error) {
-	matcher, ok := src.(ports.MatchingOpenSSHConfigSource)
-	if !ok {
-		return base, nil
-	}
-	known := collectKnownJumpSymbols(base, nodeSets...)
-	queued := make(map[string]bool)
-	queue := seedUnknownJumpHopQueue(base, globalProxy, known, queued, nodeSets...)
-	out := slices.Clone(base)
-	expanded := 0
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		hopName := queue[0]
-		queue = queue[1:]
-		jn, nextHops, rErr := resolveOneWildcardOpenSSHJump(ctx, matcher, hopName, known)
-		if rErr != nil {
-			return nil, rErr
-		}
-		if !jn.IsValid() {
-			continue
-		}
-		expanded++
-		if expanded > maxWildcardOpenSSHJumpExpansions {
-			return nil, domi18n.WrapS(
-				ports.ErrLimitExceeded, invresolve.ErrProxyJumpDepthExceeded,
-				domi18n.KeyUCInvPlanHopsLimit,
-				domi18n.Int("count", expanded),
-				domi18n.Int("limit", maxWildcardOpenSSHJumpExpansions),
-			)
-		}
-		out = append(out, jn)
-		queue = appendUniqueUnknownHops(queue, nextHops, known, queued)
-	}
-	return out, nil
-}
-
-func collectKnownJumpSymbols(base []inventory.OpenSSHJumpNode, nodeSets ...[]inventory.Node) map[string]bool {
-	known := make(map[string]bool, len(base)+16)
-	for _, nodes := range nodeSets {
-		for _, n := range nodes {
-			known[n.ID().String()] = true
-			for _, a := range n.Aliases() {
-				known[a.String()] = true
-			}
-		}
-	}
-	for _, j := range base {
-		known[j.Alias()] = true
-	}
-	return known
-}
-
-func seedUnknownJumpHopQueue(
-	base []inventory.OpenSSHJumpNode,
-	globalProxy option.ProxyRoute,
-	known, queued map[string]bool,
-	nodeSets ...[]inventory.Node,
-) []string {
-	var queue []string
-	for _, nodes := range nodeSets {
-		for _, n := range nodes {
-			queue = appendUniqueUnknownHops(queue, invresolve.ProxyJumpHopHosts(n.Proxy()), known, queued)
-		}
-	}
-	for _, j := range base {
-		queue = appendUniqueUnknownHops(queue, invresolve.ProxyJumpHopHosts(j.Proxy()), known, queued)
-	}
-	queue = appendUniqueUnknownHops(queue, invresolve.ProxyJumpHopHosts(globalProxy), known, queued)
-	return queue
-}
-
-func appendUniqueUnknownHops(queue, hops []string, known, queued map[string]bool) []string {
-	for _, hop := range hops {
-		if hop == "" || known[hop] || queued[hop] {
-			continue
-		}
-		queued[hop] = true
-		queue = append(queue, hop)
-	}
-	return queue
-}
-
-func resolveOneWildcardOpenSSHJump(
-	ctx context.Context,
-	matcher ports.MatchingOpenSSHConfigSource,
-	hopName string,
-	known map[string]bool,
-) (jn inventory.OpenSSHJumpNode, nextHops []string, err error) {
-	if known[hopName] {
-		return jn, nil, nil
-	}
-	known[hopName] = true
-	orig, err := option.ParseOriginalHost(hopName)
-	if err != nil {
-		// 非 OpenSSH 主机语法（如纯数字托管别名）不参与通配符 OpenSSH 匹配。
-		return jn, nil, nil
-	}
-	res, err := matcher.ResolveTier4Match(ctx, orig, algebraic.None[netaddr.Endpoint](), ports.Tier4ResolveOptions{})
-	if err != nil {
-		return jn, nil, err
-	}
-	if !res.MatchedExplicitHost() {
-		return jn, nil, nil
-	}
-	node, err := inventory.NewOpenSSHJumpNode(hopName, res.Layer().Proxy())
-	if err != nil {
-		return jn, nil, err
-	}
-	for _, nextHop := range invresolve.ProxyJumpHopHosts(res.Layer().Proxy()) {
-		if !known[nextHop] {
-			nextHops = append(nextHops, nextHop)
-		}
-	}
-	return node, nextHops, nil
-}
-
-// InspectGraphPrivateKeysAndUnused 核验资产图全部身份私钥可用性/指纹一致性（当 checkKeys=true）及闲置 Host/Identity 资产。
+// InspectGraphPrivateKeysAndUnused 核验资产图全部身份私钥可用性/指纹一致性（当 checkKeys=true）、
+// 顶层 adhoc_rules 缺失模板检查及闲置 Host/Identity/Profile 资产（Identity 与 Profile 均经全图引用反查避免误报）。
 func InspectGraphPrivateKeysAndUnused(
 	ctx context.Context,
 	g inventory.Graph,
 	checkKeys bool,
 	keySigner ports.KeySignerPort,
+	adHocRules inventory.AdHocRuleSet,
 ) []DoctorRawFinding {
 	var out []DoctorRawFinding
 	if checkKeys {
 		out = append(out, inspectGraphPrivateKeys(ctx, g, keySigner)...)
 	}
+	out = append(out, inspectAdHocRuleMissingProfiles(g, adHocRules)...)
 	for _, h := range g.Hosts() {
 		if len(g.FindHostReferences(h.ID())) == 0 {
 			out = append(out, DoctorRawFinding{Severity: DoctorSevInfo, Code: "unused_host", Subject: h.ID().String(), Msg: domi18n.NewMessage(domi18n.KeyUCDoctorUnusedHost)})
@@ -218,6 +111,37 @@ func InspectGraphPrivateKeysAndUnused(
 	for _, id := range g.Identities() {
 		if len(g.FindIdentityReferences(id.ID())) == 0 {
 			out = append(out, DoctorRawFinding{Severity: DoctorSevInfo, Code: "unused_identity", Subject: id.ID().String(), Msg: domi18n.NewMessage(domi18n.KeyUCDoctorUnusedIdentity)})
+		}
+	}
+	rulesForRef := adHocRules
+	if !rulesForRef.IsValid() {
+		rulesForRef = inventory.EmptyAdHocRuleSet()
+	}
+	for _, p := range g.Profiles() {
+		if len(g.FindProfileReferences(p.ID(), rulesForRef)) == 0 {
+			out = append(out, DoctorRawFinding{Severity: DoctorSevInfo, Code: "unused_profile", Subject: p.ID().String(), Msg: domi18n.NewMessage(domi18n.KeyUCDoctorUnusedProfile)})
+		}
+	}
+	return out
+}
+
+func inspectAdHocRuleMissingProfiles(g inventory.Graph, adHocRules inventory.AdHocRuleSet) []DoctorRawFinding {
+	if !adHocRules.IsValid() || adHocRules.Len() == 0 {
+		return nil
+	}
+	var out []DoctorRawFinding
+	for _, r := range adHocRules.Rules() {
+		if _, ok := g.LookupProfile(r.Profile()); !ok {
+			out = append(out, DoctorRawFinding{
+				Severity: DoctorSevError,
+				Code:     "adhoc_rule_missing_profile",
+				Subject:  r.Name(),
+				Msg: domi18n.NewMessage(
+					domi18n.KeyUCDoctorAdHocRuleMissingProfile,
+					domi18n.BoundStr("rule", r.Name()),
+					domi18n.BoundStr("profile", r.Profile().String()),
+				),
+			})
 		}
 	}
 	return out
