@@ -336,9 +336,9 @@ func assertDerivedAndCrossNamespaceDeleteGuard(t *testing.T, ctx context.Context
 	if err != nil || !resDerived.Policy().ForwardAgent() {
 		t.Fatalf("OriginOpenSSHDerived 应继承 BaseAlias Tier-4 ForwardAgent: err=%v fa=%v", err, resDerived.Policy().ForwardAgent())
 	}
-	// 删除被跨命名空间 app-node -> osh-bastion -> m-jump 间接引用的 m-jump 必须被 Tarjan/DAG 校验拒绝。
-	if _, err := h.svc.DeleteNode(ctx, ucinv.DeleteNodeRequest{ID: jumpID}); !errors.Is(err, inventory.ErrMissingProxyHop) {
-		t.Fatalf("被跨命名空间 OpenSSH 跳板间接引用的 m-jump 应拒绝删除，实际=%v", err)
+	// 删除被跨命名空间 OpenSSH 跳板（osh-bastion -> m-jump）引用的 m-jump 必须被入站 OpenSSH 反向引用保护拒绝。
+	if _, err := h.svc.DeleteNode(ctx, ucinv.DeleteNodeRequest{ID: jumpID}); !errors.Is(err, ucinv.ErrAssetStillReferenced) {
+		t.Fatalf("被跨命名空间 OpenSSH 跳板引用的 m-jump 应拒绝删除并返回 ErrAssetStillReferenced，实际=%v", err)
 	}
 }
 

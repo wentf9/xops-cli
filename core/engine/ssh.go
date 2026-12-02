@@ -9,9 +9,11 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 )
 
@@ -49,6 +51,11 @@ func (e *Engine) PlanSSHPolicyActivation(policy option.EffectivePolicy, hasExpli
 // ResolveTarget 解析托管节点、AdHoc 或 OpenSSH 虚拟目标，递归展开 ProxyJump 并编译不可变 Merkle 连接计划。
 func (e *Engine) ResolveTarget(ctx context.Context, req ResolveTargetRequest) (ResolvedTarget, error) {
 	return callInv(e, ctx, nil, (*ucinv.Service).ResolveTarget, req)
+}
+
+// SynthesizeTargetNodeID 为批量任务与流分配构造确定性合法的 inventory.NodeID（持久化资产恒保留真实 NodeID）。
+func SynthesizeTargetNodeID(rawID string, kind option.OriginKind, connPlan plan.SealedConnectionPlan) (inventory.NodeID, error) {
+	return mapRes(resolver.SynthesizeTargetNodeID(rawID, kind, connPlan))
 }
 
 // Exec 执行单条远端 SSH 命令（严格经 gate.WithAuthorized 包裹 pool.WithLease），

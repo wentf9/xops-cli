@@ -51,16 +51,16 @@ type Config struct {
 	KnownHostsFileName     string
 	KnownHostsMaxBytes     int64
 	HashKnownHosts         bool
-	SSHFPLookup            ports.SSHFPLookupPort
+	DNSResolver            ports.DNSResolverPort // 可选：全仓统一网络 DNS 解析端口（自定义 DNS → 系统 DNS，同时驱动拨号/转发/规范化/SSHFP）
+	HasDNSOverride         bool                  // 可选：是否启用运行期 --dns-server / XOPS_DNS_SERVERS 覆写（联动 INV-E2 凭据防线）
 
 	// 可选本机/交互/凭据/资产/传输/隧道/复用与底层拨号端口（Phase 3/4 解耦注入槽位）。
 	Env                       ports.EnvPort
 	Terminal                  ports.TerminalPort
 	Process                   ports.ProcessPort
 	OpenSSH                   ports.OpenSSHConfigSource
-	CanonicalResolver         ports.CanonicalResolverPort // 可选：只读主机名/CNAME 解析端口，供非离线 CLI 目标两轮规范化（ADR-019 E1）
-	DiagnosticSink            ports.DiagnosticSink        // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用，ADR-019 C3）
-	DisallowForwardAgent      bool                        // 可选：物理禁止 SSH Agent 转发（默认 false；strict_agent/MCP 自动强制 true，ADR-019 A2）
+	DiagnosticSink            ports.DiagnosticSink // 可选：面向 -v/-vv/-vvv 的轻量脱敏诊断通道（严禁持锁调用，ADR-019 C3）
+	DisallowForwardAgent      bool                 // 可选：物理禁止 SSH Agent 转发（默认 false；strict_agent/MCP 自动强制 true，ADR-019 A2）
 	Interaction               ports.InteractionPort
 	Vault                     ports.SecretVault
 	KeySigner                 ports.KeySignerPort // 为 nil 且已注入 OperatorReadFS/Agent 时默认装配真实 sshnet/dial.NewKeySigner
@@ -138,7 +138,7 @@ func ToPortsWireInput(cfg Config, activity *MuxActivityHub, disallowFA, allowNat
 		Clock: cfg.Clock, Entropy: cfg.Entropy, ScopedFS: cfg.ScopedFS, OperatorReadFS: cfg.OperatorReadFS,
 		HostTrust: cfg.HostTrust, KnownHostsDir: cfg.KnownHostsDir, HomeDir: cfg.HomeDir,
 		KnownHostsFileName: cfg.KnownHostsFileName, KnownHostsMaxBytes: cfg.KnownHostsMaxBytes,
-		HashKnownHosts: cfg.HashKnownHosts, SSHFPLookup: cfg.SSHFPLookup, Env: cfg.Env,
+		HashKnownHosts: cfg.HashKnownHosts, DNSResolver: cfg.DNSResolver, Env: cfg.Env,
 		Terminal: cfg.Terminal, Process: cfg.Process,
 		Interaction: cfg.Interaction, Vault: cfg.Vault, KeySigner: cfg.KeySigner, Agent: cfg.Agent,
 		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA, GlobalOptions: cfg.GlobalOptions,
@@ -165,7 +165,7 @@ func ToServicesWireInput(cfg Config, g *gate.Gate, p *pool.Pool, bus *events.Sys
 	return ServicesWireInput{
 		Gate: g, Pool: p, Bus: bus, Clock: cfg.Clock, Entropy: cfg.Entropy,
 		ScopedFS: cfg.ScopedFS, PermissionTightener: cfg.PermissionTightener, OperatorReadFS: cfg.OperatorReadFS, Env: cfg.Env, Terminal: cfg.Terminal,
-		Process: cfg.Process, OpenSSH: cfg.OpenSSH, CanonicalResolver: cfg.CanonicalResolver,
+		Process: cfg.Process, OpenSSH: cfg.OpenSSH, DNSResolver: cfg.DNSResolver, HasDNSOverride: cfg.HasDNSOverride,
 		DiagnosticSink: cfg.DiagnosticSink, DisallowForwardAgent: disallowFA,
 		Interaction: cfg.Interaction, Vault: cfg.Vault, VaultControl: cfg.VaultControl,
 		VaultControlRouter: cfg.VaultControlRouter, RequireExplicitVaultStore: cfg.RequireExplicitVaultStore,

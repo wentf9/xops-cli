@@ -675,3 +675,49 @@ func assertDetachedPolicyFwdFail(t *testing.T, ctx context.Context, polLayer opt
 		t.Fatalf("策略转发失败时回执 Ready 必须为 false，实际=%+v", receipt)
 	}
 }
+
+// TestHandshakeSpec_ValidateDNSServersFailClosed 验证 HandshakeSpec.Validate 逐项经 domdns.ParseServerSpec 校验 DNSServers：
+// 拒绝空串、空白、未拆分逗号列表及非法协议/地址，并放行合法的 UDP/TCP/DoT/DoH 服务器规格。
+func TestHandshakeSpec_ValidateDNSServersFailClosed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	validSpec := muxdaemon.HandshakeSpec{
+		Version:    muxdaemon.HandshakeVersion,
+		TargetSpec: "ops@10.0.0.1:22",
+		DNSServers: []string{
+			"1.1.1.1",
+			"tcp://10.0.0.53:5353",
+			"tls://1.1.1.1:853#cloudflare-dns.com",
+			"https://dns.quad9.net/dns-query",
+		},
+	}
+	if err := validSpec.Validate(); err != nil {
+		t.Fatalf("合法 DNSServers 应通过 Validate: %v", err)
+	}
+	raw, err := muxdaemon.MarshalHandshakeSpec(validSpec)
+	if err != nil {
+		t.Fatalf("MarshalHandshakeSpec(valid DNSServers): %v", err)
+	}
+	decoded, err := muxdaemon.UnmarshalHandshakeSpec(raw)
+	if err != nil || !slices.Equal(decoded.DNSServers, validSpec.DNSServers) {
+		t.Fatalf("HandshakeSpec DNSServers 往返失配: got=%v err=%v", decoded.DNSServers, err)
+	}
+
+	for _, bad := range [][]string{
+		{""},
+		{"   "},
+		{"1.1.1.1", ""},
+		{"1.1.1.1,8.8.8.8"},
+		{"http://1.1.1.1/dns-query"},
+		{"10.0.0.1:99999"},
+	} {
+		spec := muxdaemon.HandshakeSpec{
+			Version:    muxdaemon.HandshakeVersion,
+			TargetSpec: "ops@10.0.0.1:22",
+			DNSServers: bad,
+		}
+		if err := spec.Validate(); !errors.Is(err, muxdaemon.ErrInvalidConfig) {
+			t.Fatalf("非法 DNSServers=%q 必须 fail-closed 返回 ErrInvalidConfig，实际=%v", bad, err)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/internal/sim"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
@@ -16,20 +17,20 @@ import (
 func newS3CanonService(
 	t *testing.T,
 	openSSH ports.OpenSSHConfigSource,
-	resolver ports.CanonicalResolverPort,
+	resolver ports.DNSResolverPort,
 ) *ucinv.Service {
 	t.Helper()
 	h := newInvHarness(t, nil)
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store:             h.store,
-		Gate:              h.gate,
-		Vault:             h.vault,
-		OpenSSH:           openSSH,
-		Env:               mustLocalEnv(t, nil),
-		Clock:             h.clock,
-		Entropy:           h.rng.Fork(),
-		CanonicalResolver: resolver,
-		DiagnosticSink:    sim.NewSimDiagnosticSink(),
+		Store:          h.store,
+		Gate:           h.gate,
+		Vault:          h.vault,
+		OpenSSH:        openSSH,
+		Env:            mustLocalEnv(t, nil),
+		Clock:          h.clock,
+		Entropy:        h.rng.Fork(),
+		DNSResolver:    resolver,
+		DiagnosticSink: sim.NewSimDiagnosticSink(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -47,19 +48,24 @@ func mustS3HostNameSpec(t *testing.T, raw string) option.HostNameSpec {
 }
 
 type cnameErrOverrideResolver struct {
-	inner     ports.CanonicalResolverPort
+	inner     ports.DNSResolverPort
 	cnameErrs map[string]error
 }
 
-func (r *cnameErrOverrideResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
-	return r.inner.LookupHost(ctx, host)
+func (r *cnameErrOverrideResolver) LookupIP(ctx context.Context, host string, family option.AddressFamily) (ports.DNSIPResult, error) {
+	return r.inner.LookupIP(ctx, host, family)
 }
 
-func (r *cnameErrOverrideResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
+func (r *cnameErrOverrideResolver) LookupCNAME(ctx context.Context, host string) (ports.DNSCNAMEResult, error) {
 	if err, ok := r.cnameErrs[host]; ok {
-		return "", err
+		var zero ports.DNSCNAMEResult
+		return zero, err
 	}
 	return r.inner.LookupCNAME(ctx, host)
+}
+
+func (r *cnameErrOverrideResolver) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) (ports.DNSSSHFPResult, error) {
+	return r.inner.LookupSSHFP(ctx, host)
 }
 
 func assertUnfrozenFallbackTarget(t *testing.T, rt ucinv.ResolvedTarget, wantHost string) {
@@ -97,7 +103,7 @@ func TestCanonicalize_P1_2_CNAMEDanglingAndAddressFamilyFreeze(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("BareCNAMEDanglingAndAFMismatch", func(t *testing.T) {
-		res := sim.NewSimCanonicalResolver(nil)
+		res := sim.NewSimDNSResolver(nil)
 		res.SetCNAME("alias.a", "dead.b")
 		res.SetCNAME("dead.b", "dead.b")
 		res.SetCNAME("v6alias.a", "v6only.b")
@@ -112,7 +118,7 @@ func TestCanonicalize_P1_2_CNAMEDanglingAndAddressFamilyFreeze(t *testing.T) {
 	})
 
 	t.Run("Pass2TightensAddressFamilyToUnmatchedIP", func(t *testing.T) {
-		res := sim.NewSimCanonicalResolver(nil)
+		res := sim.NewSimDNSResolver(nil)
 		res.SetHost("web.corp.internal", "10.20.0.10")
 		spy := &canonicalSpyOpenSSH{
 			pass1Layers: map[string]option.OptionLayer{
@@ -139,7 +145,7 @@ func TestCanonicalize_P2_10_DanglingAndTransientCNAMEContinuesDomains(t *testing
 	perm := mustPermittedCNAMEs(t, "*.dom1.internal:*.dead.internal", "*.dom2.internal:*.dom2.internal")
 
 	t.Run("DanglingCNAMEOnFirstDomainFallsThroughToSecond", func(t *testing.T) {
-		res := sim.NewSimCanonicalResolver(nil)
+		res := sim.NewSimDNSResolver(nil)
 		// app.dom1.internal -> ghost.dead.internal（ghost.dead.internal 不存在，hops=1 时 LookupCNAME 返 ErrNotFound）
 		res.SetCNAME("app.dom1.internal", "ghost.dead.internal")
 		// app.dom2.internal 存在正常 A 记录
@@ -167,7 +173,7 @@ func TestCanonicalize_P2_10_DanglingAndTransientCNAMEContinuesDomains(t *testing
 	})
 
 	t.Run("TransientCNAMEMissContinuesToSecondDomain", func(t *testing.T) {
-		baseRes := sim.NewSimCanonicalResolver(nil)
+		baseRes := sim.NewSimDNSResolver(nil)
 		baseRes.SetHost("app.dom2.internal", "10.20.0.23")
 		res := &cnameErrOverrideResolver{
 			inner:     baseRes,
@@ -192,7 +198,7 @@ func TestCanonicalize_P2_10_DanglingAndTransientCNAMEContinuesDomains(t *testing
 	})
 
 	t.Run("CycleHardStopsBeforeSecondDomain", func(t *testing.T) {
-		res := sim.NewSimCanonicalResolver(nil)
+		res := sim.NewSimDNSResolver(nil)
 		res.SetCNAME("app.dom1.internal", "loop.dom1.internal")
 		res.SetCNAME("loop.dom1.internal", "app.dom1.internal")
 		res.SetHost("app.dom2.internal", "10.20.0.24")
@@ -218,7 +224,7 @@ func TestCanonicalize_P2_10_DanglingAndTransientCNAMEContinuesDomains(t *testing
 func TestCanonicalize_P2_1_Pass2MatchCanonicalHostNameOverride(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	res.SetHost("web.corp.internal", "10.1.2.3")
 
 	t.Run("Pass2NewlySetsHostName", func(t *testing.T) { verifyPass2NewlySetsHostName(t, ctx, res) })
@@ -228,7 +234,7 @@ func TestCanonicalize_P2_1_Pass2MatchCanonicalHostNameOverride(t *testing.T) {
 	t.Run("Tier1PinnedHostNameBeatsPass2Tier4", func(t *testing.T) { verifyTier1PinnedHostNameBeatsPass2(t, ctx, res) })
 }
 
-func verifyPass2NewlySetsHostName(t *testing.T, ctx context.Context, res *sim.SimCanonicalResolver) {
+func verifyPass2NewlySetsHostName(t *testing.T, ctx context.Context, res *sim.SimDNSResolver) {
 	t.Helper()
 	spy := &canonicalSpyOpenSSH{
 		pass1Layers: map[string]option.OptionLayer{
@@ -249,7 +255,7 @@ func verifyPass2NewlySetsHostName(t *testing.T, ctx context.Context, res *sim.Si
 	assertUnfrozenFallbackTarget(t, rt, "10.99.0.10")
 }
 
-func verifyPass2AliasHostNameOverride(t *testing.T, ctx context.Context, res *sim.SimCanonicalResolver) {
+func verifyPass2AliasHostNameOverride(t *testing.T, ctx context.Context, res *sim.SimDNSResolver) {
 	t.Helper()
 	p1 := option.UnsetOptionLayer().
 		WithHostName(mustS3HostNameSpec(t, "web")).
@@ -286,7 +292,7 @@ func verifyPass2AliasHostNameOverride(t *testing.T, ctx context.Context, res *si
 	}
 }
 
-func verifyTier1PinnedHostNameBeatsPass2(t *testing.T, ctx context.Context, res *sim.SimCanonicalResolver) {
+func verifyTier1PinnedHostNameBeatsPass2(t *testing.T, ctx context.Context, res *sim.SimDNSResolver) {
 	t.Helper()
 	spy := &canonicalSpyOpenSSH{
 		pass1Layers: map[string]option.OptionLayer{

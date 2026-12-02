@@ -28,11 +28,31 @@ import (
 // TargetMeta 是供纯规划/摘要/路径收集函数使用的轻量只读节点投影，与父包 TargetNode 解耦。
 type TargetMeta struct {
 	NodeID               inventory.NodeID
+	PolicySubjects       []string
 	Plan                 plan.SealedConnectionPlan
 	Tags                 []inventory.Tag
 	DefaultProfile       algebraic.Option[execution.LaunchProfile]
 	Privilege            algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegePasswordRef algebraic.Option[secret.Ref]
+}
+
+// CanonicalizePolicySubjects 规范化单目标的策略求值主体列表（恒包含规范槽位 NodeID，过滤合法 security.IsValidNodeID 并保序去重）。
+func CanonicalizePolicySubjects(nodeID inventory.NodeID, raw []string) []string {
+	seen := make(map[string]bool, 1+len(raw))
+	out := make([]string, 0, 1+len(raw))
+	if nodeID.IsValid() {
+		id := nodeID.String()
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, s := range raw {
+		if s == "" || seen[s] || !security.IsValidNodeID(s) {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // MergeStringMaps 合并基础变量表与覆盖变量表，返回新映射（双空返回 nil）。
@@ -150,24 +170,34 @@ func writeUint64BE(w io.Writer, v uint64) {
 	_, _ = w.Write(buf[:])
 }
 
-// ExtractNodeIDStrings 提取目标切片的有序节点 ID 字符串列表。
+// ExtractNodeIDStrings 提取目标集合全部节点的槽位 NodeID 与 PolicySubjects 并排序去重，
+// 供门控 OperationBinding.NodeIDs 统一执行 guardrail.node_overrides 折叠（封堵多用户合成 ID、非 22 端口与裸 IP 绕过）。
 func ExtractNodeIDStrings(targets []TargetMeta) []string {
-	out := make([]string, len(targets))
-	for i, t := range targets {
-		out[i] = t.NodeID.String()
+	out := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if t.NodeID.IsValid() {
+			out = append(out, t.NodeID.String())
+		}
+		for _, subj := range t.PolicySubjects {
+			if subj != "" && security.IsValidNodeID(subj) {
+				out = append(out, subj)
+			}
+		}
 	}
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
-// SingleTargetMeta 在仅存在单一目标节点时返回其节点 ID 与末跳端点供门控绑定填充。
-func SingleTargetMeta(targets []TargetMeta, nodeIDs []string) (string, algebraic.Option[netaddr.Endpoint]) {
+// SingleTargetMeta 在仅存在单一目标节点时返回其主槽位节点 ID 与末跳端点供门控绑定填充。
+func SingleTargetMeta(targets []TargetMeta, _ []string) (string, algebraic.Option[netaddr.Endpoint]) {
 	if len(targets) != 1 {
 		return "", algebraic.None[netaddr.Endpoint]()
 	}
+	primary := targets[0].NodeID.String()
 	if hop, ok := targets[0].Plan.Target(); ok {
-		return nodeIDs[0], algebraic.Some(hop.Endpoint())
+		return primary, algebraic.Some(hop.Endpoint())
 	}
-	return nodeIDs[0], algebraic.None[netaddr.Endpoint]()
+	return primary, algebraic.None[netaddr.Endpoint]()
 }
 
 // FormatLaunchProfile 格式化远端启动配置为确定性短串（dialect/interpreter/login_mode）。

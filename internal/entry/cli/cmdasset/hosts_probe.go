@@ -2,17 +2,16 @@ package cmdasset
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
-	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 const maxHostsProbeConcurrency = 32
@@ -29,19 +28,23 @@ func runHostsProbe(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(f.Common.JSON)
-	initOpts := rt.EffectiveInitOptions(f.Common.ConfigFile, f.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		probeClient, err := assetfmt.RequireHostProbeClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		targets, err := resolveHostsProbeTargets(ctx, runner, f)
+		targets, err := assetfmt.ResolveHostsProbeTargets(ctx, runner, f)
 		if err != nil {
-			return rt.Fail(clikit.ExitUsage, jsonOut, err)
+			code := clikit.ExitGeneral
+			if errors.Is(err, clikit.ErrUsage) || errors.Is(err, engine.ErrInvalidRequest) {
+				code = clikit.ExitUsage
+			}
+			return rt.Fail(code, jsonOut, err)
 		}
 		results := executeHostsProbe(ctx, probeClient, targets, f)
 		if f.Save {
-			applyHostsProbeSave(ctx, runner, results, f.Privilege)
+			applyHostsProbeSave(ctx, runner, results, f.CLIOpts, f.Privilege)
 		}
 		return assetfmt.RenderHostProbeReport(rt, summarizeProbeResults(results), jsonOut)
 	})
@@ -51,40 +54,6 @@ type probeRunResult struct {
 	view  assetfmt.HostProbeItemView
 	shell engine.ShellProbeResult
 	priv  engine.PrivilegeMethod
-}
-
-func resolveHostsProbeTargets(ctx context.Context, runner clikit.SessionRunner, f assetfmt.HostsProbeFlags) ([]string, error) {
-	if !f.HasBatchSelector() {
-		return []string{f.Pos[0]}, nil
-	}
-	invClient, err := assetfmt.RequireInventoryClient(runner)
-	if err != nil {
-		return nil, err
-	}
-	sel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
-		All:          f.AllNodes,
-		Nodes:        f.NodeIDs,
-		Tags:         f.Tags,
-		ExcludeNodes: f.ExcludeNodes,
-		ExcludeTags:  f.ExcludeTags,
-	})
-	if err != nil {
-		return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIExecSelectorInvalid)
-	}
-	nodes, _, err := invClient.ListNodes(ctx, engine.InventoryQueryRequest{})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		if sel.Matches(n.ID(), n.Tags()) {
-			out = append(out, n.ID().String())
-		}
-	}
-	if len(out) == 0 {
-		return nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
-	}
-	return out, nil
 }
 
 func executeHostsProbe(ctx context.Context, client clikit.HostProbeClient, targets []string, f assetfmt.HostsProbeFlags) []probeRunResult {
@@ -162,7 +131,7 @@ func failedProbeResult(target string, err error) probeRunResult {
 	return probeRunResult{view: v}
 }
 
-func applyHostsProbeSave(ctx context.Context, runner clikit.SessionRunner, results []probeRunResult, savePriv bool) {
+func applyHostsProbeSave(ctx context.Context, runner clikit.SessionRunner, results []probeRunResult, cliOpts option.OptionLayer, savePriv bool) {
 	invClient, err := assetfmt.RequireInventoryClient(runner)
 	if err != nil {
 		for i := range results {
@@ -177,21 +146,23 @@ func applyHostsProbeSave(ctx context.Context, runner clikit.SessionRunner, resul
 		if !results[i].view.OK || !results[i].shell.IsValid() {
 			continue
 		}
-		saveOneProbedNode(ctx, invClient, &results[i], savePriv)
+		saveOneProbedNode(ctx, invClient, &results[i], cliOpts, savePriv)
 	}
 }
 
-func saveOneProbedNode(ctx context.Context, invClient clikit.InventoryClient, item *probeRunResult, savePriv bool) {
-	nodeID, err := inventory.ParseNodeID(item.view.Target)
-	if err != nil {
-		return // 非托管 AdHoc 目标跳过落盘，保留探测结果
+func saveOneProbedNode(ctx context.Context, invClient clikit.InventoryClient, item *probeRunResult, cliOpts option.OptionLayer, savePriv bool) {
+	nodeID, resolved, err := resolveProbedManagedNodeID(ctx, invClient, item.view.Target, cliOpts)
+	if err != nil || !nodeID.IsValid() || !resolved.IsValid() {
+		return // 非托管 AdHoc 目标或解析失败时严格失败关闭跳过落盘，绝不绕过 INV-E2 校验
 	}
 	existing, rev, err := invClient.GetNode(ctx, nodeID, engine.InventoryQueryRequest{})
-	if err != nil {
-		return // 未托管节点不自动建档（仅托管节点 CAS 写回）
+	if err != nil || !assetfmt.IsPersistedManagedOrigin(existing.Origin().Kind()) {
+		return // 未托管节点不自动建档（仅持久化托管/派生节点 CAS 写回）
 	}
-	if existing.Origin().Kind() != option.OriginManaged {
-		return
+	h, _, hErr := invClient.GetHost(ctx, existing.HostRef(), engine.InventoryQueryRequest{})
+	id, _, iErr := invClient.GetIdentity(ctx, existing.IdentityRef(), engine.InventoryQueryRequest{})
+	if hErr != nil || iErr != nil || !assetfmt.ProbeSaveScopeMatches(resolved, h, id, cliOpts) {
+		return // INV-E2：CLI 重定向探测他机/他用户/代理时严禁覆写原托管节点持久化元数据
 	}
 	privOpt := mergeProbedPrivilege(existing.Privilege(), item.priv, savePriv)
 	updated, err := inventory.NewNode(inventory.NodeSpec{
@@ -225,6 +196,20 @@ func saveOneProbedNode(ctx context.Context, invClient clikit.InventoryClient, it
 	}
 	item.view.Saved = true
 	item.view.NewRevision = algebraic.Some(mut.Revision())
+}
+
+func resolveProbedManagedNodeID(ctx context.Context, invClient clikit.InventoryClient, rawTarget string, cliOpts option.OptionLayer) (z inventory.NodeID, zr engine.ResolvedTarget, err error) {
+	resolved, rErr := invClient.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target:              rawTarget,
+		CLIOptions:          cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+	})
+	if rErr != nil || !resolved.IsValid() || !assetfmt.IsPersistedManagedOrigin(resolved.OriginKind()) {
+		return z, zr, rErr
+	}
+	nid, pErr := inventory.ParseNodeID(resolved.NodeID())
+	return nid, resolved, pErr
 }
 
 func mergeProbedPrivilege(

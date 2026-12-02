@@ -231,16 +231,16 @@ func assertRealDialerSSHFPLookupEndToEnd(t *testing.T, ctx context.Context) {
 	if err != nil {
 		t.Fatalf("ParseCanonicalHost: %v", err)
 	}
-	sshfp := sim.NewSimSSHFPLookup()
+	sshfp := sim.NewSimDNSResolver(nil)
 	sshfp.SetRecords(hostName, rec)
 
 	// 刻意使用默认真实 KnownHostsDB + HostTrustObserver + 真实 sshnet/dial（Dialer/HostTrust 均为 nil），
-	// 验证 assembly.BuildDialerPort 将 SSHFPLookup 正确接入 dial 与 HostTrustObserver 策略透传链。
+	// 验证 assembly.BuildDialerPort 将 DNSResolver 正确接入 dial 与 HostTrustObserver 策略透传链。
 	eng, err := engine.New(engine.Config{
 		Profile: engine.PolicyProfileDirectOperator, Guardrail: engine.DefaultGuardrailConfig(),
 		Clock: rig.clk, Entropy: rig.rng.Fork(), AuditSink: rig.auditSink, Reconciler: rig.cluster,
 		ScopedFS: rig.rootFS, OperatorReadFS: rig.readFS, Env: rig.env,
-		SSHFPLookup: sshfp, DialContext: srv.dialFunc(),
+		DNSResolver: sshfp, DialContext: srv.dialFunc(),
 	})
 	if err != nil {
 		t.Fatalf("engine.New(sshfp): %v", err)

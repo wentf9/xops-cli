@@ -19,7 +19,9 @@ XOps v2 distinguishes 4 node origins to govern how Tier-4 OpenSSH config options
 1. `managed`: Native XOps-managed nodes persisted in `config.yaml`.
 2. `openssh_virtual`: Read-only virtual hosts resolved directly from `~/.ssh/config` at runtime.
 3. `openssh_derived`: Persistent nodes imported via `xops config import --format openssh`.
-4. `ad_hoc`: Ephemeral CLI `user@host[:port]` destinations not saved in inventory.
+4. `ad_hoc`: Ephemeral CLI `[user@]host[:port]` destinations that do not match any saved managed node or `~/.ssh/config` virtual host.
+
+> **Unified 4-Tier Target & DNS Resolution Layer**: All target and domain lookups converge under strict precedence: **`Local Managed Inventory (Managed) > OpenSSH Config (OpenSSH, including literal/wildcard/Match/conditional Include) > Custom DNS (UDP/TCP/DoT/DoH and split-horizon routes) > System DNS`**. Beyond node IDs and aliases, connecting via `user@host:port` (including `-l`/`-p`, canonical IPv6/DNS forms, or `Host` IDs/aliases) automatically resolves to a uniquely matching saved managed node by exact `(host, port)` and user. Mismatched ports or users never reuse credentials (`INV-E2`), and multiple matches fail closed listing all candidate node IDs. Batch selectors (`exec`, `scp`, `playbook`, `hosts probe`, MCP) evaluate `Node.Tags ∪ Host.Tags` with zero-DNS `--exclude-nodes`/`--exclude-tags` always taking highest priority, and CRUD commands (`get`, `update-host`, `update-node`, `rename-node`, `delete-node`, `delete-host`, `add-node --host`) uniformly accept aliases.
 
 ## 2. Inspect, Resolve, and Validate
 
@@ -38,9 +40,10 @@ xops hosts get web-01
 xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 
-# Resolve effective connection plan (origin, final endpoint, hop count, PlanDigest; pass --resolve-dns for two-pass DNS CanonicalizeHostname)
+# Resolve effective connection plan & 4-tier trace (DNS resolution & read-only address probe enabled by default; pass --no-dns for offline mode or --dns-server to override DNS)
 xops hosts resolve web-01
-xops hosts resolve --resolve-dns web-short
+xops hosts resolve --no-dns web-01
+xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
 # Actively probe remote shell/interpreter and optional privilege method (read-only by default; --save CAS-updates managed nodes)
@@ -85,11 +88,17 @@ xops hosts create-node --id web-01 --host h-web1 --identity id-key \
 # Create a 3-entity bundle and verify connectivity before committing via CAS (add-node aliases create-node)
 xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
 
-# Or remember a verified target directly during ssh / scp / sftp (CLI-only, zero plaintext passwords, refuses overwriting existing nodes)
+# Or remember a verified target directly during ssh / scp / sftp (CLI-only, zero plaintext passwords; omitting --alias allocates location-independent node-<8hex>)
 xops ssh --remember --alias edge-02 deploy@192.0.2.51
 
+# Atomically rename a node and cascade-rewrite downstream ProxyJump (preserving user@ and :port) and OriginAdHoc.ParentNode
+xops hosts rename-node bastion gw-01 --keep-alias --cascade-refs=true
+
+# Updating a Host IP/port emits StaleNodeIDWarning by default; pass --sync-node-ids to atomically sync derived NodeIDs and cascade jumps
+xops hosts update-host --id 10.0.0.1-10039 --address 10.0.0.2:20022 --sync-node-ids
+
 xops hosts update-node --id web-01 --host h-web1 --identity id-key \
-  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --cascade-refs --gc-old-secrets
 
 # Delete assets (referential integrity is enforced automatically)
 xops hosts delete-node web-01 --delete-unused-secrets
@@ -149,6 +158,6 @@ Tier-1: CLI flags (-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / -n / -c / -
 
 ### Three-State Origin Tier-4 Filtering (INV-D2)
 
-- **`openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc`**: Inherit the full Tier-4 (`~/.ssh/config`) option layer. When DNS resolution is enabled (`xops ssh` or `xops hosts resolve --resolve-dns`), two-pass `CanonicalizeHostname` and `Match canonical`/`!canonical` execute and freeze the canonical endpoint into `SealedConnectionPlan` to prevent approval drift.
-- **`managed` and MCP `ad_hoc`**: Under `INV-D2`, inherit only **multiplexing and transport options** from Tier-4 (`OptionClassMux ∪ OptionClassTransport`: `ControlMaster`/`ControlPath`/`ControlPersist`, timeouts, keepalives, crypto algorithms) with zero DNS canonicalization (`AllowDNSResolve=false`), and MCP physically blocks implicit upgrading of bare hosts to `openssh_virtual`—preventing broad `Host *` stanzas from altering managed nodes or AI agent auth, forwarding, or routing.
+- **`openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc`**: Inherit the full Tier-4 (`~/.ssh/config`) option layer. When DNS resolution is enabled (`xops ssh` or `xops hosts resolve`), two-pass `CanonicalizeHostname` and `Match canonical`/`!canonical` execute and freeze the canonical endpoint into `SealedConnectionPlan` to prevent approval drift.
+- **`managed` and MCP `ad_hoc`**: Under `INV-D2`, inherit only **multiplexing and transport options** from Tier-4 (`OptionClassMux ∪ OptionClassTransport`: `ControlMaster`/`ControlPath`/`ControlPersist`, timeouts, keepalives, crypto algorithms). Managed nodes resolve hostnames at dial time via the unified DNS layer (`Custom DNS -> System DNS`, including `dns.search_domains`), and run two-pass `CanonicalizeHostname` only when explicitly enabled on Tier-2 (`node.options.canonicalize_hostname`; Tier-3/Tier-4 clamped). MCP physically blocks outbound DNS canonicalization and implicit upgrading of bare hosts to `openssh_virtual`.
 - Pass `-F none` (or `--ssh-config none`) to disable Tier-4 OpenSSH config loading entirely.

@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -94,14 +95,32 @@ func (s *Service) PlanImport(ctx context.Context, req ImportSourceRequest) (Impo
 
 // ApplyImport 经 CapMutate 鉴权执行统一导入调度、冲突失败关闭、跨命名空间 Tarjan DAG 校验与 CAS 提交。
 func (s *Service) ApplyImport(ctx context.Context, req ApplyImportRequest) (ImportResult, error) {
-	if err := invresolve.ValidateImportSource(req.Source.Bundle, req.Source.Format, req.Source.Reader != nil, req.ExpectedRevision); err != nil {
+	bundle, params, err := s.prepareApplyImport(ctx, req)
+	if err != nil {
 		closeIfNonNil(req.Source.OperationStream)
 		return ImportResult{}, err
 	}
-	return runMutate(ctx, s, "apply_import", "", invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "apply inventory import"), req.Source.Risk, req.Source.Approval, req.Source.OperationStream, func(c context.Context, _ security.TraceID, _ security.OperationID) (ImportResult, string, string, error) {
+	req.Source.Bundle = algebraic.Some(bundle)
+	return runMutate(ctx, s, "apply_import", "", params, invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "apply inventory import"), req.Source.Risk, req.Source.Approval, req.Source.OperationStream, func(c context.Context, _ security.TraceID, _ security.OperationID) (ImportResult, string, string, error) {
 		res, unkCode, err := s.execApplyImport(c, req)
 		return res, unkCode, invresolve.ErrMsg(err), err
 	})
+}
+
+func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest) (bundle inventory.ImportBundle, params map[string]string, err error) {
+	if err = s.requireStoreAndGate(ctx, req.Source.Risk); err == nil {
+		err = invresolve.ValidateImportSource(req.Source.Bundle, req.Source.Format, req.Source.Reader != nil, req.ExpectedRevision)
+	}
+	if err == nil && s.gate.IsHalted() {
+		err = gate.ErrGateHalted
+	}
+	if err == nil {
+		bundle, err = s.resolveImportBundle(ctx, req.Source)
+	}
+	if err == nil {
+		params, err = invmutate.ImportGateParams(bundle, req.Source.Format, req.Source.SourceName, req.DryRun)
+	}
+	return bundle, params, err
 }
 
 func (s *Service) loadAndPlanImport(ctx context.Context, src ImportSourceRequest, expRev algebraic.Option[ports.Revision]) (snap ports.InventorySnapshot, bundle inventory.ImportBundle, report inventory.ImportReport, openSSH []inventory.OpenSSHJumpNode, err error) {
@@ -109,7 +128,7 @@ func (s *Service) loadAndPlanImport(ctx context.Context, src ImportSourceRequest
 		snap, err = s.loadSnapshotAt(ctx, expRev)
 	}
 	if err == nil {
-		openSSH, err = s.collectOpenSSHJumpNodes(ctx)
+		openSSH, err = s.collectOpenSSHJumpNodes(ctx, snap.Graph().Nodes(), bundle.Nodes())
 	}
 	var enriched inventory.Graph
 	if err == nil {

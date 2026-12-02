@@ -17,6 +17,12 @@ func lookupP3T3(id string) string {
 		return "--verify is only supported for add-node/create-node"
 	case "cli.err.hosts.bundle_incomplete":
 		return "inline bundle creation requires both --address and --user"
+	case "cli.err.hosts.update_shared_ref_conflict":
+		return "cannot inline-update shared {kind} {id} used by other nodes; specify --host/--identity or use update-{kind}"
+	case "cli.err.hosts.new_id_sync_conflict":
+		return "--new-id and --sync-id are mutually exclusive"
+	case "cli.err.hosts.rename_flag_update_only":
+		return "{flag} is only supported for update-node"
 	case "cli.err.vault.rewrap_kdf_incomplete":
 		return "--kdf-time, --kdf-memory, and --kdf-threads must all be specified together"
 	case "cli.err.vault.rewrap_kdf_mode_conflict":
@@ -61,6 +67,9 @@ func errorKeysP3T3() []string {
 		"cli.err.hosts.probe_missing_target",
 		"cli.err.hosts.verify_update_conflict",
 		"cli.err.hosts.bundle_incomplete",
+		"cli.err.hosts.update_shared_ref_conflict",
+		"cli.err.hosts.new_id_sync_conflict",
+		"cli.err.hosts.rename_flag_update_only",
 		"cli.err.vault.rewrap_kdf_incomplete",
 		"cli.err.vault.rewrap_kdf_mode_conflict",
 		"cli.err.vault.rewrap_keyfile_mode_conflict",
@@ -87,6 +96,10 @@ func displayKeysP3T3() []string {
 		"cli.hosts.probe_ok_priv",
 		"cli.hosts.probe_fail",
 		"cli.hosts.verify_enrolled",
+		"cli.hosts.rename_ok",
+		"cli.hosts.sync_rename_line",
+		"cli.hosts.policy_drift_warn",
+		"cli.hosts.stale_id_warn",
 		"cli.vault.inspect_summary",
 		"cli.vault.inspect_kdf",
 		"cli.vault.rewrap_ok",

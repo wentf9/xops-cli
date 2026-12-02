@@ -135,6 +135,8 @@ func lookupHost(id string) string {
 		return "WAL payload unmarshal, digest, or ownership verification failed"
 	case "host.store.import_warn.alias_skipped":
 		return "alias does not satisfy managed NodeID naming rules; skipped"
+	case "host.store.import_warn.ip_alias_remapped":
+		return "bare IP OpenSSH host alias {alias} was remapped to non-IP node ID {node}"
 	case "host.store.import_warn.host_unresolved":
 		return "missing resolvable HostName or valid host; skipped"
 	case "host.store.import_warn.user_missing":
@@ -368,6 +370,7 @@ func errorKeysHost() []string {
 		"host.store.wal_crc_mismatch",
 		"host.store.wal_payload_failed",
 		"host.store.import_warn.alias_skipped",
+		"host.store.import_warn.ip_alias_remapped",
 		"host.store.import_warn.host_unresolved",
 		"host.store.import_warn.user_missing",
 		"host.store.import_warn.cert_without_key_skipped",

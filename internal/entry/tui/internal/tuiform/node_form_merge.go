@@ -18,7 +18,8 @@ func MergeEditedNodeBundle(edited NodeBundle, g inventory.Graph) (NodeBundle, er
 	if !edited.IsEdit || !g.IsValid() {
 		return edited, nil
 	}
-	origNode, ok := findNodeByID(g.Nodes(), edited.Node.ID())
+	lookupID := edited.OrigNodeID.OrElse(edited.Node.ID())
+	origNode, ok := findNodeByID(g.Nodes(), lookupID)
 	if !ok {
 		return edited, nil
 	}
@@ -30,7 +31,7 @@ func MergeEditedNodeBundle(edited NodeBundle, g inventory.Graph) (NodeBundle, er
 	if err != nil {
 		return NodeBundle{}, err
 	}
-	mergedIdent, err := mergeEditedIdentity(edited, origNode, origIdent, hasOrigIdent, identShared, g.Identities())
+	mergedIdent, err := mergeEditedIdentity(edited, origNode, origHost, origIdent, hasOrigIdent, identShared, g.Identities())
 	if err != nil {
 		return NodeBundle{}, err
 	}
@@ -39,7 +40,7 @@ func MergeEditedNodeBundle(edited NodeBundle, g inventory.Graph) (NodeBundle, er
 		return NodeBundle{}, err
 	}
 	mergedNode, err := inventory.NewNode(inventory.NodeSpec{
-		ID:                   origNode.ID(),
+		ID:                   edited.Node.ID(),
 		HostRef:              mergedHost.ID(),
 		IdentityRef:          mergedIdent.ID(),
 		Aliases:              edited.Node.Aliases(),
@@ -59,6 +60,7 @@ func MergeEditedNodeBundle(edited NodeBundle, g inventory.Graph) (NodeBundle, er
 		Host:            mergedHost,
 		Identity:        mergedIdent,
 		Node:            mergedNode,
+		OrigNodeID:      algebraic.Some(origNode.ID()),
 		IsEdit:          true,
 		AuthTouched:     edited.AuthTouched,
 		PrivTouched:     edited.PrivTouched,
@@ -84,13 +86,18 @@ func mergeEditedHost(
 	aliases := origHost.Aliases()
 	if hostShared && edited.HostChanged {
 		var zeroHost inventory.Host
-		forkedID, err := allocateForkedHostID(origNode.ID().String(), allHosts)
+		forkedID, err := allocateForkedHostID(edited.Node.ID().String(), allHosts)
 		if err != nil {
 			return zeroHost, err
 		}
 		nextID = forkedID
 		// 分叉后的新 Host 不复制原 Host.Aliases，防止在 NewGraph 中触发 ErrDuplicateAssetID。
 		aliases = nil
+	} else if !hostShared {
+		if syncedID, ok := inventory.DeriveSyncedHostID(origHost.ID(), origNode.ID(), edited.Node.ID(), origHost.Endpoint(), edited.Host.Endpoint()); ok && !hostKeyTakenByOther(allHosts, origHost.ID(), syncedID) {
+			nextID = syncedID
+			aliases = filterHostAliasesNotMatching(aliases, syncedID)
+		}
 	}
 	return inventory.NewHost(inventory.HostSpec{
 		ID:          nextID,
@@ -104,6 +111,7 @@ func mergeEditedHost(
 func mergeEditedIdentity(
 	edited NodeBundle,
 	origNode inventory.Node,
+	origHost inventory.Host,
 	origIdent inventory.Identity,
 	hasOrigIdent, identShared bool,
 	allIdents []inventory.Identity,
@@ -117,11 +125,15 @@ func mergeEditedIdentity(
 	nextID := origIdent.ID()
 	if identShared && edited.IdentityChanged {
 		var zeroIdent inventory.Identity
-		forkedID, err := allocateForkedIdentityID(origNode.ID().String(), allIdents)
+		forkedID, err := allocateForkedIdentityID(edited.Node.ID().String(), allIdents)
 		if err != nil {
 			return zeroIdent, err
 		}
 		nextID = forkedID
+	} else if !identShared {
+		if syncedID, ok := inventory.DeriveSyncedIdentityID(origIdent.ID(), origNode.ID(), edited.Node.ID(), origIdent.User(), origHost.Endpoint(), edited.Identity.User(), edited.Host.Endpoint()); ok && !identityIDTaken(allIdents, syncedID) {
+			nextID = syncedID
+		}
 	}
 	nextAuth := edited.Identity.Auth()
 	if !edited.AuthTouched {
@@ -134,6 +146,46 @@ func mergeEditedIdentity(
 		Tags:        origIdent.Tags(),
 		Description: origIdent.Description(),
 	})
+}
+
+func hostKeyTakenByOther(hosts []inventory.Host, selfID, candID inventory.HostID) bool {
+	cand := candID.String()
+	for _, h := range hosts {
+		if h.ID().Equal(selfID) {
+			continue
+		}
+		if h.ID().String() == cand {
+			return true
+		}
+		for _, a := range h.Aliases() {
+			if a.String() == cand {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterHostAliasesNotMatching(aliases []inventory.Alias, id inventory.HostID) []inventory.Alias {
+	if len(aliases) == 0 {
+		return nil
+	}
+	var out []inventory.Alias
+	for _, a := range aliases {
+		if a.String() != id.String() {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func identityIDTaken(idents []inventory.Identity, id inventory.IdentityID) bool {
+	for _, it := range idents {
+		if it.ID().Equal(id) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeEditedPrivilege(
@@ -178,9 +230,12 @@ func detectSharedRefs(nodes []inventory.Node, target inventory.Node) (hostShared
 }
 
 func allocateForkedHostID(nodeID string, hosts []inventory.Host) (inventory.HostID, error) {
-	used := make(map[string]bool, len(hosts))
+	used := make(map[string]bool, len(hosts)*2)
 	for _, h := range hosts {
 		used[h.ID().String()] = true
+		for _, a := range h.Aliases() {
+			used[a.String()] = true
+		}
 	}
 	base := "host-" + nodeID
 	cand := base

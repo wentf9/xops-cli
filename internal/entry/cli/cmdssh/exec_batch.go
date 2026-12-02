@@ -8,8 +8,6 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	"github.com/wentf9/xops-cli/core/domain/option"
-	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
@@ -29,14 +27,6 @@ func runBatchExec(
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	resolvedTargets, err := resolveBatchTargets(ctx, client, parsed.Targets, parsed.CLIOpts)
-	if err != nil {
-		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
-	}
-	selOpt, err := buildBatchSelector(parsed)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, jsonOut, err)
-	}
 	priv := clikit.ToSessionPrivilegeFields(parsed.Privilege)
 	if priv.Timeout.IsSome() {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecBatchPrivTimeoutUnsupported))
@@ -44,14 +34,22 @@ func runBatchExec(
 	if priv.PromptPassword && priv.PasswordRef.IsNone() && parsed.Concurrency > 1 && !jsonOut {
 		rt.WriteErr(rt.Loc().T(i18n.KeyCLIExecBatchPromptSeqNote))
 	}
+	selReq := engine.SelectionRequest{
+		All:                 parsed.AllNodes,
+		Nodes:               parsed.Nodes,
+		Tags:                parsed.Tags,
+		Targets:             parsed.Targets,
+		ExcludeNodes:        parsed.ExcludeNodes,
+		ExcludeTags:         parsed.ExcludeTags,
+		CLIOptions:          parsed.CLIOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+	}
 	req := engine.BatchExecRequest{
-		Targets:                 resolvedTargets,
-		Selector:                selOpt,
+		Selection:               algebraic.Some(selReq),
 		CLIOptions:              parsed.CLIOpts,
 		AllowDNSResolve:         true,
 		AllowFullAdHocTier4:     true,
-		ExcludeNodes:            parsed.ExcludeNodes,
-		ExcludeTags:             parsed.ExcludeTags,
 		Command:                 cmdPlan,
 		ExecutionOverride:       execOverride,
 		Privilege:               priv.Policy,
@@ -65,43 +63,6 @@ func runBatchExec(
 	}
 	rep, runErr, streamed := executeBatchWithOptionalStream(ctx, rt, client, req, parsed.Stream && !jsonOut)
 	return sshfmt.RenderBatchExecResult(rt, rep, runErr, jsonOut, streamed)
-}
-
-func resolveBatchTargets(ctx context.Context, client clikit.AutomationClient, specs []string, cliOpts option.OptionLayer) ([]engine.ResolvedTarget, error) {
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	out := make([]engine.ResolvedTarget, 0, len(specs))
-	for _, spec := range specs {
-		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:              spec,
-			CLIOptions:          cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
-		})
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, res)
-	}
-	return out, nil
-}
-
-func buildBatchSelector(parsed execArgs) (algebraic.Option[playbook.TargetSelector], error) {
-	if !parsed.AllNodes && len(parsed.NodeIDs) == 0 && len(parsed.Tags) == 0 {
-		return algebraic.None[playbook.TargetSelector](), nil
-	}
-	sel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
-		All:          parsed.AllNodes,
-		Nodes:        parsed.NodeIDs,
-		Tags:         parsed.Tags,
-		ExcludeNodes: parsed.ExcludeNodes,
-		ExcludeTags:  parsed.ExcludeTags,
-	})
-	if err != nil {
-		return algebraic.None[playbook.TargetSelector](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIExecSelectorInvalid)
-	}
-	return algebraic.Some(sel), nil
 }
 
 // executeBatchWithOptionalStream 在开启 --stream 时通过 req.NodeStreamFactory 为每个节点创建隔离的

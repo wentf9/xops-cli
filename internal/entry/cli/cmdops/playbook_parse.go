@@ -161,7 +161,11 @@ func applyPlaybookCoreValue(name, val string, out *playbookArgs) (bool, error) {
 		out.filePath = val
 		return true, nil
 	case "target", "targets":
-		out.targets = append(out.targets, clikit.SplitCSV(val)...)
+		items, err := clikit.ParseNonEmptyCSV("--"+name, val)
+		if err != nil {
+			return true, err
+		}
+		out.targets = append(out.targets, items...)
 		return true, nil
 	case "concurrency":
 		v, err := clikit.ParsePositiveInt("--concurrency", val)

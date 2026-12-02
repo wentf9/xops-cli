@@ -12,73 +12,36 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// 资产 CAS 写请求与 MutationResult 定义。
+// 资产 CAS 写请求与节点重命名/提醒契约类型别名（定义下沉至 invmutate）。
 type (
-	// HostMutationRequest 描述创建或更新 Host 的乐观并发 CAS 写请求。
-	HostMutationRequest struct {
-		Host             inventory.Host
-		ExpectedRevision algebraic.Option[ports.Revision]
-		ScopeSummary     string
-		Risk             algebraic.Option[security.RiskLevel]
-		Approval         algebraic.Option[gate.ApprovalSubmission]
-		OperationStream  *events.OperationStream
+	HostMutationRequest     = invmutate.HostMutationRequest
+	DeleteHostRequest       = invmutate.DeleteHostRequest
+	IdentityMutationRequest = invmutate.IdentityMutationRequest
+	DeleteIdentityRequest   = invmutate.DeleteIdentityRequest
+	NodeMutationRequest     = invmutate.NodeMutationRequest
+	DeleteNodeRequest       = invmutate.DeleteNodeRequest
+	NodeRenameRecord        = invmutate.NodeRenameRecord
+	MutationWarning         = invmutate.MutationWarning
+	RenameNodeRequest       = invmutate.RenameNodeRequest
+)
+
+// RenameNodeResult 与 MutationResult 定义。
+type (
+	// RenameNodeResult 封装单次 CAS 节点重命名及级联重写完成后的不可变摘要；零值恒无效。
+	//
+	//xops:opaque
+	//xops:failclosed
+	RenameNodeResult struct {
+		record   NodeRenameRecord
+		mutation MutationResult
+		valid    bool
 	}
-	// DeleteHostRequest 描述删除 Host 的 CAS 写请求（受节点反向引用保护）。
-	DeleteHostRequest struct {
-		ID               inventory.HostID
-		ExpectedRevision algebraic.Option[ports.Revision]
-		ScopeSummary     string
-		Risk             algebraic.Option[security.RiskLevel]
-		Approval         algebraic.Option[gate.ApprovalSubmission]
-		OperationStream  *events.OperationStream
-	}
-	// IdentityMutationRequest 描述创建或更新 Identity 的 CAS 写请求（可选回收旧凭据）。
-	IdentityMutationRequest struct {
-		Identity                 inventory.Identity
-		ExpectedRevision         algebraic.Option[ports.Revision]
-		GCUnreferencedOldSecrets bool
-		ScopeSummary             string
-		Risk                     algebraic.Option[security.RiskLevel]
-		Approval                 algebraic.Option[gate.ApprovalSubmission]
-		OperationStream          *events.OperationStream
-	}
-	// DeleteIdentityRequest 描述删除 Identity 的 CAS 写请求（受反向引用及 5 位置+Pending 凭据保护）。
-	DeleteIdentityRequest struct {
-		ID                                              inventory.IdentityID
-		ExpectedRevision                                algebraic.Option[ports.Revision]
-		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
-		ExtraPending                                    []inventory.PendingSecretRef
-		ScopeSummary                                    string
-		Risk                                            algebraic.Option[security.RiskLevel]
-		Approval                                        algebraic.Option[gate.ApprovalSubmission]
-		OperationStream                                 *events.OperationStream
-	}
-	// NodeMutationRequest 描述创建或更新 Node 的 CAS 写请求（执行跨命名空间 Tarjan DAG 校验）。
-	NodeMutationRequest struct {
-		Node                     inventory.Node
-		ExpectedRevision         algebraic.Option[ports.Revision]
-		GCUnreferencedOldSecrets bool
-		ScopeSummary             string
-		Risk                     algebraic.Option[security.RiskLevel]
-		Approval                 algebraic.Option[gate.ApprovalSubmission]
-		OperationStream          *events.OperationStream
-	}
-	// DeleteNodeRequest 描述删除 Node 的 CAS 写请求（受 ProxyJump 反向引用及提权凭据保护）。
-	DeleteNodeRequest struct {
-		ID                                              inventory.NodeID
-		ExpectedRevision                                algebraic.Option[ports.Revision]
-		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
-		ExtraPending                                    []inventory.PendingSecretRef
-		ScopeSummary                                    string
-		Risk                                            algebraic.Option[security.RiskLevel]
-		Approval                                        algebraic.Option[gate.ApprovalSubmission]
-		OperationStream                                 *events.OperationStream
-	}
-	// MutationResult 封装 CAS 资产写入/删除成功后的不可变版本、持久化结论与凭据回收摘要；零值恒无效。
+	// MutationResult 封装 CAS 资产写入/删除成功后的不可变版本、持久化结论、凭据回收与联动重命名/提醒摘要；零值恒无效。
 	//
 	//xops:opaque
 	//xops:failclosed
@@ -87,19 +50,42 @@ type (
 		durability      ports.DurabilityOutcome
 		deletedSecrets  []secret.Ref
 		retainedSecrets []RetainedSecret
+		renamedNodes    []NodeRenameRecord
+		warnings        []MutationWarning
 		valid           bool
 	}
-	casMutationSpec struct {
+	casMutationOutcome = invmutate.MutationOutcome
+	casMutationSpec    struct {
 		valid, gcSecrets, requireSecretsUnref bool
 		label, action, nodeID, targetID, sum  string
+		buildParams                           func() (map[string]string, error)
 		expectedRevision                      algebraic.Option[ports.Revision]
 		extraPending                          []inventory.PendingSecretRef
 		risk                                  algebraic.Option[security.RiskLevel]
 		approval                              algebraic.Option[gate.ApprovalSubmission]
 		stream                                *events.OperationStream
-		mutate                                func(inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error)
+		mutate                                func(inventory.Graph, invmutate.GuardInput) (casMutationOutcome, error)
 	}
 )
+
+// RenameNodeResult 只读访问器（零值恒无效）。
+func (r RenameNodeResult) IsValid() bool {
+	return r.valid && r.record.OldID.IsValid() && r.record.NewID.IsValid() && r.mutation.IsValid()
+}
+func (r RenameNodeResult) IsZero() bool            { return !r.IsValid() }
+func (r RenameNodeResult) OldID() inventory.NodeID { return r.record.OldID }
+func (r RenameNodeResult) NewID() inventory.NodeID { return r.record.NewID }
+func (r RenameNodeResult) KeptOldAlias() bool      { return r.record.KeptOldAlias }
+func (r RenameNodeResult) RewrittenJumpNodes() []inventory.NodeID {
+	return slices.Clone(r.record.RewrittenJumpNodes)
+}
+func (r RenameNodeResult) RewrittenParentNodes() []inventory.NodeID {
+	return slices.Clone(r.record.RewrittenParentNodes)
+}
+func (r RenameNodeResult) PolicyDriftWarnings() []domi18n.Message {
+	return slices.Clone(r.record.PolicyDriftWarnings)
+}
+func (r RenameNodeResult) Mutation() MutationResult { return r.mutation }
 
 // MutationResult 只读访问器（零值恒无效）。
 func (r MutationResult) IsValid() bool {
@@ -110,8 +96,12 @@ func (r MutationResult) Revision() ports.Revision            { return r.revision
 func (r MutationResult) Durability() ports.DurabilityOutcome { return r.durability }
 func (r MutationResult) DeletedSecrets() []secret.Ref        { return slices.Clone(r.deletedSecrets) }
 func (r MutationResult) RetainedSecrets() []RetainedSecret   { return slices.Clone(r.retainedSecrets) }
+func (r MutationResult) RenamedNodes() []NodeRenameRecord {
+	return invmutate.CloneRenameRecords(r.renamedNodes)
+}
+func (r MutationResult) Warnings() []MutationWarning { return invmutate.CloneWarnings(r.warnings) }
 
-// Create*/Update* 提供经 CapMutate 鉴权、跨命名空间 Tarjan DAG 校验与可选旧凭据安全 GC 的乐观并发 CAS 写操作。
+// Create*/Update*/RenameNode 提供经 CapMutate 鉴权、跨命名空间 Tarjan DAG 校验、护栏单调性防线与可选旧凭据安全 GC 的 CAS 写操作。
 func (s *Service) CreateHost(ctx context.Context, req HostMutationRequest) (MutationResult, error) {
 	return s.mutateHost(ctx, req, false)
 }
@@ -131,13 +121,38 @@ func (s *Service) UpdateNode(ctx context.Context, req NodeMutationRequest) (Muta
 	return s.mutateNode(ctx, req, true)
 }
 
+// RenameNode 在单次 CapMutate（绑定 OldID 与全量重命名参数）与单次 CAS 提交中原子重命名节点并级联重写下游引用。
+func (s *Service) RenameNode(ctx context.Context, req RenameNodeRequest) (RenameNodeResult, error) {
+	var rec NodeRenameRecord
+	mut, err := s.runCASMutation(ctx, casMutationSpec{
+		valid: req.OldID.IsValid() && req.NewID.IsValid(), label: "RenameNode", action: "rename_node",
+		nodeID: req.OldID.String(), targetID: req.OldID.String() + "->" + req.NewID.String(),
+		buildParams: func() (map[string]string, error) { return invmutate.RenameGateParams(req) }, sum: req.ScopeSummary,
+		expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			nodes, records, mErr := invmutate.ApplyBatchNodeRename(g, invmutate.BatchRenameSpec{
+				Pairs: []invmutate.RenamePair{{OldID: req.OldID, NewID: req.NewID}}, KeepOldIDAsAlias: req.KeepOldIDAsAlias,
+				CascadeReferences: req.CascadeReferences, StrictPolicyDrift: req.StrictPolicyDrift, Guard: guard,
+			})
+			if mErr == nil && len(records) == 1 {
+				rec = records[0]
+			}
+			return casMutationOutcome{Hosts: g.Hosts(), Idents: g.Identities(), Nodes: nodes, Renamed: records}, mErr
+		},
+	})
+	if err != nil {
+		return RenameNodeResult{}, err
+	}
+	return RenameNodeResult{record: rec, mutation: mut, valid: true}, nil
+}
+
 func (s *Service) mutateHost(ctx context.Context, req HostMutationRequest, upd bool) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
-		valid: req.Host.IsValid(), label: "Host", action: invresolve.PickIf(upd, "update_host", "create_host"), targetID: req.Host.ID().String(),
+		valid: req.Host.IsValid(), label: "Host", action: invresolve.PickIf(upd, "update_host", "create_host"),
+		targetID: req.Host.ID().String(), buildParams: func() (map[string]string, error) { return invmutate.HostGateParams(req, upd) },
 		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			hosts, _, err := invresolve.UpsertAsset(g.Hosts(), req.Host, upd, "host", req.Host.ID().String(), func(h inventory.Host) bool { return h.ID().Equal(req.Host.ID()) })
-			return hosts, g.Identities(), g.Nodes(), nil, err
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyHostMutation(g, req, upd, guard)
 		},
 	})
 }
@@ -146,21 +161,21 @@ func (s *Service) mutateHost(ctx context.Context, req HostMutationRequest, upd b
 func (s *Service) DeleteHost(ctx context.Context, req DeleteHostRequest) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: req.ID.IsValid(), label: "HostID", action: "delete_host", targetID: req.ID.String(),
-		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			hosts, _, err := invresolve.RemoveProtectedAsset(g.Hosts(), "host", req.ID.String(), func(h inventory.Host) bool { return h.ID().Equal(req.ID) }, func() (bool, []inventory.AssetReference) { return g.CanDeleteHost(req.ID) })
-			return hosts, g.Identities(), g.Nodes(), nil, err
+		buildParams: func() (map[string]string, error) { return invmutate.DeleteHostGateParams(req) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, _ invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyDeleteHost(g, req.ID)
 		},
 	})
 }
 
 func (s *Service) mutateIdentity(ctx context.Context, req IdentityMutationRequest, upd bool) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
-		valid: req.Identity.IsValid(), label: "Identity", action: invresolve.PickIf(upd, "update_identity", "create_identity"), targetID: req.Identity.ID().String(),
+		valid: req.Identity.IsValid(), label: "Identity", action: invresolve.PickIf(upd, "update_identity", "create_identity"),
+		targetID: req.Identity.ID().String(), buildParams: func() (map[string]string, error) { return invmutate.IdentityGateParams(req, upd) },
 		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: upd && req.GCUnreferencedOldSecrets, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			idents, prev, err := invresolve.UpsertAsset(g.Identities(), req.Identity, upd, "identity", req.Identity.ID().String(), func(i inventory.Identity) bool { return i.ID().Equal(req.Identity.ID()) })
-			return g.Hosts(), idents, g.Nodes(), invresolve.SecretRefsIf(err == nil && upd, func() []secret.Ref { return invresolve.SecretRefsForIdentity(g, prev.ID()) }), err
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyIdentityMutation(g, req, upd, guard)
 		},
 	})
 }
@@ -169,35 +184,36 @@ func (s *Service) mutateIdentity(ctx context.Context, req IdentityMutationReques
 func (s *Service) DeleteIdentity(ctx context.Context, req DeleteIdentityRequest) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: req.ID.IsValid(), label: "IdentityID", action: "delete_identity", targetID: req.ID.String(),
-		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
+		buildParams: func() (map[string]string, error) { return invmutate.DeleteIdentityGateParams(req) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
 		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			idents, _, err := invresolve.RemoveProtectedAsset(g.Identities(), "identity", req.ID.String(), func(i inventory.Identity) bool { return i.ID().Equal(req.ID) }, func() (bool, []inventory.AssetReference) { return g.CanDeleteIdentity(req.ID) })
-			return g.Hosts(), idents, g.Nodes(), invresolve.SecretRefsIf(err == nil, func() []secret.Ref { return invresolve.SecretRefsForIdentity(g, req.ID) }), err
+		mutate: func(g inventory.Graph, _ invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyDeleteIdentity(g, req.ID)
 		},
 	})
 }
 
 func (s *Service) mutateNode(ctx context.Context, req NodeMutationRequest, upd bool) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
-		valid: req.Node.IsValid(), label: "Node", action: invresolve.PickIf(upd, "update_node", "create_node"), nodeID: req.Node.ID().String(), targetID: req.Node.ID().String(),
-		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: upd && req.GCUnreferencedOldSecrets, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			nodes, prev, err := invresolve.UpsertAsset(g.Nodes(), req.Node, upd, "node", req.Node.ID().String(), func(n inventory.Node) bool { return n.ID().Equal(req.Node.ID()) })
-			return g.Hosts(), g.Identities(), nodes, invresolve.SecretRefsIf(err == nil && upd, func() []secret.Ref { return invresolve.NodePrivSecretRefs(prev) }), err
+		valid: req.Node.IsValid(), label: "Node", action: invresolve.PickIf(upd, "update_node", "create_node"),
+		nodeID: req.Node.ID().String(), targetID: req.Node.ID().String(),
+		buildParams: func() (map[string]string, error) { return invmutate.NodeGateParams(req, upd) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: upd && req.GCUnreferencedOldSecrets, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyNodeMutation(g, req, upd, guard)
 		},
 	})
 }
 
-// DeleteNode 经 CapMutate 鉴权、跨命名空间 ProxyJump 反向引用与提权凭据保护后执行 CAS 删除 Node。
+// DeleteNode 经 CapMutate 鉴权、跨命名空间 ProxyJump/ParentNode/全局代理/入站 OpenSSH/在途租约与提权凭据保护后执行 CAS 删除 Node。
 func (s *Service) DeleteNode(ctx context.Context, req DeleteNodeRequest) (MutationResult, error) {
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: req.ID.IsValid(), label: "NodeID", action: "delete_node", nodeID: req.ID.String(), targetID: req.ID.String(),
-		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
+		buildParams: func() (map[string]string, error) { return invmutate.DeleteNodeGateParams(req) },
+		sum:         req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
 		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			nodes, rem, err := invresolve.RemoveProtectedAsset(g.Nodes(), "node", req.ID.String(), func(n inventory.Node) bool { return n.ID().Equal(req.ID) }, func() (bool, []inventory.AssetReference) { return g.CanDeleteNode(req.ID) })
-			return g.Hosts(), g.Identities(), nodes, invresolve.SecretRefsIf(err == nil, func() []secret.Ref { return invresolve.NodePrivSecretRefs(rem) }), err
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyDeleteNode(g, req.ID, guard)
 		},
 	})
 }
@@ -214,11 +230,15 @@ func (s *Service) runCASMutation(ctx context.Context, spec casMutationSpec) (Mut
 	default:
 		vErr = invresolve.ValidateExtraPending(spec.extraPending)
 	}
+	var params map[string]string
+	if vErr == nil && spec.buildParams != nil {
+		params, vErr = spec.buildParams()
+	}
 	if vErr != nil {
 		closeIfNonNil(spec.stream)
 		return MutationResult{}, vErr
 	}
-	return runMutate(ctx, s, spec.action, spec.nodeID, invresolve.PickIf(spec.sum != "", spec.sum, spec.action+" "+spec.targetID), spec.risk, spec.approval, spec.stream, func(c context.Context, _ security.TraceID, _ security.OperationID) (MutationResult, string, string, error) {
+	return runMutate(ctx, s, spec.action, spec.nodeID, params, invresolve.PickIf(spec.sum != "", spec.sum, spec.action+" "+spec.targetID), spec.risk, spec.approval, spec.stream, func(c context.Context, _ security.TraceID, _ security.OperationID) (MutationResult, string, string, error) {
 		res, unkCode, err := s.execCASMutation(c, spec)
 		return res, unkCode, invresolve.ErrMsg(err), err
 	})
@@ -229,23 +249,34 @@ func (s *Service) execCASMutation(ctx context.Context, spec casMutationSpec) (Mu
 	if err != nil {
 		return MutationResult{}, "", err
 	}
-	hosts, idents, nodes, refs, err := spec.mutate(snap.Graph())
+	vhs, err := s.ListOpenSSHVirtualHosts(ctx)
+	if err != nil {
+		return MutationResult{}, "", err
+	}
+	openSSH, err := invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), snap.Graph().Nodes())
+	if err != nil {
+		return MutationResult{}, "", err
+	}
+	mo, err := spec.mutate(snap.Graph(), s.buildMutationGuardInput(openSSH))
 	var nextGraph inventory.Graph
 	if err == nil {
-		nextGraph, err = s.buildValidatedGraph(ctx, snap.Graph(), hosts, idents, nodes)
+		openSSH, err = invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), mo.Nodes)
 	}
-	if err == nil && spec.requireSecretsUnref && len(refs) > 0 {
-		err = s.ensureRefsUnreferenced(nextGraph, refs, spec.extraPending)
+	if err == nil {
+		nextGraph, err = s.buildValidatedGraphWithOpenSSH(ctx, snap.Graph(), mo.Hosts, mo.Idents, mo.Nodes, openSSH)
+	}
+	if err == nil && spec.requireSecretsUnref && len(mo.OldRefs) > 0 {
+		err = s.ensureRefsUnreferenced(nextGraph, mo.OldRefs, spec.extraPending)
 	}
 	if err != nil {
 		return MutationResult{}, "", err
 	}
 	_, newRev, out, unkCode, err := s.commitGraphCAS(ctx, snap.Revision(), nextGraph, "commit_missing_revision")
-	if err != nil || !spec.gcSecrets || len(refs) == 0 {
-		return MutationResult{revision: newRev, durability: out, valid: err == nil}, unkCode, err
+	if err != nil || !spec.gcSecrets || len(mo.OldRefs) == 0 {
+		return MutationResult{revision: newRev, durability: out, renamedNodes: mo.Renamed, warnings: mo.Warnings, valid: err == nil}, unkCode, err
 	}
-	gcRes, _, gcErr := s.gcSecretsDetached(ctx, invresolve.ZeroVal[security.OperationID](), refs, spec.extraPending)
-	res := MutationResult{revision: newRev, durability: out, deletedSecrets: gcRes.Deleted, retainedSecrets: gcRes.Retained, valid: true}
+	gcRes, _, gcErr := s.gcSecretsDetached(ctx, invresolve.ZeroVal[security.OperationID](), mo.OldRefs, spec.extraPending)
+	res := MutationResult{revision: newRev, durability: out, deletedSecrets: gcRes.Deleted, retainedSecrets: gcRes.Retained, renamedNodes: mo.Renamed, warnings: mo.Warnings, valid: true}
 	return res, invresolve.PickIf(gcErr != nil, "post_commit_secret_gc_failed", ""), gcErr // 配置已生效，后置 GC 失败须上报 OutcomeUnknown
 }
 

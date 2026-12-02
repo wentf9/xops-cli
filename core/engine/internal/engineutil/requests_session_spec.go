@@ -30,7 +30,7 @@ type (
 		Target              ucinv.ResolvedTarget
 		TargetSpec          string
 		CLIOptions          option.OptionLayer
-		AllowDNSResolve     bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
+		AllowDNSResolve     bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
 		AllowFullAdHocTier4 bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
 	}
 	// CallOptions 描述风险声明、审批提交与单次操作事件流等通用调用选项。
@@ -164,7 +164,7 @@ type (
 		Target                    ucinv.ResolvedTarget
 		TargetSpec, Command, Term string
 		CLIOptions                option.OptionLayer
-		AllowDNSResolve           bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
+		AllowDNSResolve           bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
 		AllowFullAdHocTier4       bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
 		ExplicitOrigin            algebraic.Option[option.OriginKind]
 		ExplicitAuth              inventory.AuthMethod
@@ -188,7 +188,7 @@ type (
 		Target               ucinv.ResolvedTarget
 		TargetSpec, Term     string
 		CLIOptions           option.OptionLayer
-		AllowDNSResolve      bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
+		AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
 		AllowFullAdHocTier4  bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
 		ExplicitOrigin       algebraic.Option[option.OriginKind]
 		ExplicitAuth         inventory.AuthMethod
@@ -217,7 +217,7 @@ type (
 		TargetSpec, Command, Term   string
 		Subsystem                   string
 		CLIOptions                  option.OptionLayer
-		AllowDNSResolve             bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
+		AllowDNSResolve             bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false，ADR-019 E1）
 		AllowFullAdHocTier4         bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false，ADR-019 E2）
 		ExplicitOrigin              algebraic.Option[option.OriginKind]
 		ExplicitAuth                inventory.AuthMethod

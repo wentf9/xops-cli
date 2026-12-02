@@ -22,7 +22,7 @@ func runVaultEnrollTOTP(ctx context.Context, rt *clikit.Runtime, args []string) 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryEnrollClient(runner)
 		if err != nil {
@@ -53,7 +53,7 @@ func runVaultEnrollChallenge(ctx context.Context, rt *clikit.Runtime, args []str
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryEnrollClient(runner)
 		if err != nil {

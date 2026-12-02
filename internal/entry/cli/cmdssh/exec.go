@@ -29,7 +29,7 @@ func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if err != nil {
 		return rt.Fail(failCode, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		if parsed.IsBatch() {
 			return runBatchExec(ctx, scopedRT, runner, parsed, cmdPlan, execOverride, jsonOut)

@@ -57,14 +57,21 @@ var (
 	ErrEnrollmentUncertain    = invresolve.ErrEnrollmentUncertain    // 首连登记不确定终态
 	ErrKeyFingerprintMismatch = invresolve.ErrKeyFingerprintMismatch // 私钥指纹失配
 	ErrCanonicalizeFailed     = invresolve.ErrCanonicalizeFailed     // 主机名两轮 DNS 规范化失败
+	ErrAmbiguousTarget        = invresolve.ErrAmbiguousTarget        // 目标规格匹配多个托管节点存在歧义
 )
 
 // RetainedSecret 复用 credential.RetainedSecret，描述因仍存在 5 位置或 Pending 引用而被安全保留的凭据条目。
 type RetainedSecret = credential.RetainedSecret
 
-// AssetReferencedError 与 SecretReferencedError 复用内部叶包 invresolve 的只读结构化删除拒绝错误定义，
-// 分别 Unwrap 为 ErrAssetStillReferenced / ErrSecretStillReferenced 并实现 domi18n.LocalizableNode。
+// AssetReferencedError、SecretReferencedError 与 AmbiguousTargetError 复用内部叶包 invresolve 的只读结构化错误定义，
+// 分别 Unwrap 为 ErrAssetStillReferenced / ErrSecretStillReferenced / ErrAmbiguousTarget 并实现 domi18n.LocalizableNode。
 type (
 	AssetReferencedError  = invresolve.AssetReferencedError
 	SecretReferencedError = invresolve.SecretReferencedError
+	AmbiguousTargetError  = invresolve.AmbiguousTargetError
 )
+
+// AmbiguousTargetCandidates 从错误链中提取目标歧义错误携带的全部规范候选 NodeID 列表（供上层安全门控全量绑定）。
+func AmbiguousTargetCandidates(err error) ([]string, bool) {
+	return invresolve.AmbiguousTargetCandidates(err)
+}

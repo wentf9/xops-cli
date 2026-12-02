@@ -78,6 +78,8 @@ uc.doctor.unknown_auth_method: "身份使用了未知或无效的认证方式"
 uc.doctor.private_key_inspect_failed: "校验私钥（{path}）失败"
 uc.doctor.private_key_fp_mismatch: "加密私钥指纹与已配置的绑定信息不匹配"
 uc.doctor.legacy_config_detected: "检测到旧版配置文件，请运行 xops-migrate 迁移至 v2 格式"
+uc.doctor.node_id_endpoint_mismatch: "节点 ID 包含与当前目标（{endpoint}）不符的过期端点或用户片段（{token}）"
+uc.doctor.global_proxy_hop_missing: "顶层全局 options.proxy 跳板 {hop} 未匹配任何托管节点或 OpenSSH 主机"
 
 # ---- 资产管理用例（core/internal/usecase/inventory） ----
 uc.inventory.nil_context: "资产服务上下文不能为空"
@@ -147,6 +149,12 @@ uc.inventory.canon_cname_hops: "主机 {host} 的 CNAME 链超过最大 {limit} 
 uc.inventory.canon_invalid_target: "DNS 规范化为主机 {host} 返回了无效主机名 {target}"
 uc.inventory.canon_lookup_failed: "无法在已配置的域后缀或 CNAME 规则下规范化主机 {host}"
 uc.inventory.canonicalize_failed: "主机名规范化失败"
+uc.inventory.ambiguous_target: "目标规格存在歧义，匹配多个托管节点"
+uc.inventory.ambiguous_target_detail: "目标 {target} 匹配多个托管节点（{nodes}），请指定明确的节点 ID 或别名"
+uc.inventory.rename_same_id: "新节点 ID {id} 必须与原节点 ID 不同"
+uc.inventory.rename_pending_conflict: "节点 {node} 存在在途首连暂存租约，当前禁止重命名或删除"
+uc.inventory.rename_policy_drift: "将节点 {old} 重命名为 {new} 会削弱安全护栏 node_overrides 保护"
+uc.inventory.stale_node_id_hint: "节点 {node} 的 ID 与当前目标 {endpoint} 不符，建议重命名为 {suggested}"
 
 # ---- 可观测性用例（core/internal/usecase/observability） ----
 uc.observability.nil_context: "可观测性服务上下文不能为空"

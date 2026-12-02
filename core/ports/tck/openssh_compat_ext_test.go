@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 
@@ -15,48 +14,6 @@ import (
 )
 
 // 本文件通过纯内存与临时管道参考桩自测 ADR-019 新增 TCK 套件与可选扩展契约。
-
-type memCanonicalResolver struct {
-	hosts  map[string][]string
-	cnames map[string]string
-}
-
-func (r memCanonicalResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
-	if ctx == nil {
-		return nil, ports.ErrNilContext
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		return nil, ports.ErrInvalidArgument
-	}
-	addrs, ok := r.hosts[strings.ToLower(strings.TrimSuffix(host, "."))]
-	if !ok {
-		return nil, ports.ErrNotFound
-	}
-	return slices.Clone(addrs), nil
-}
-
-func (r memCanonicalResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
-	if ctx == nil {
-		return "", ports.ErrNilContext
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		return "", ports.ErrInvalidArgument
-	}
-	key := strings.ToLower(strings.TrimSuffix(host, "."))
-	if target, ok := r.cnames[key]; ok {
-		return target, nil
-	}
-	if _, ok := r.hosts[key]; ok {
-		return key, nil
-	}
-	return "", ports.ErrNotFound
-}
 
 type memDiagnosticSink struct {
 	mu      sync.Mutex
@@ -186,21 +143,8 @@ func (p memNativeTTYTerminal) WithNativeTTYFiles(ctx context.Context, fn func(st
 	return fn(r, w, w)
 }
 
-// TestTCKOpenSSHCompatSuites 自测 CanonicalResolverPort、DiagnosticSink、headless askpass 与 NativeTTYFDProvider TCK 契约。
+// TestTCKOpenSSHCompatSuites 自测 DiagnosticSink、headless askpass 与 NativeTTYFDProvider TCK 契约。
 func TestTCKOpenSSHCompatSuites(t *testing.T) {
-	tck.RunCanonicalResolverSuite(t, tck.CanonicalResolverFixture{
-		NewResolver: func(*testing.T) ports.CanonicalResolverPort {
-			return memCanonicalResolver{
-				hosts:  map[string][]string{"web.prod.internal": {"10.10.0.10"}},
-				cnames: map[string]string{"web.alias.internal": "web.prod.internal"},
-			}
-		},
-		KnownHost:     "web.prod.internal",
-		CNAMEAlias:    "web.alias.internal",
-		ExpectedCNAME: "web.prod.internal",
-		UnknownHost:   "nxdomain.invalid",
-	})
-
 	tck.RunDiagnosticSinkSuite(t, tck.DiagnosticSinkFixture{
 		NewSink: func(*testing.T) (ports.DiagnosticSink, func() []ports.DiagnosticRecord) {
 			s := &memDiagnosticSink{}

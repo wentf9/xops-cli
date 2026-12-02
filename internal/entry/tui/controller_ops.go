@@ -7,7 +7,6 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -102,12 +101,19 @@ func (c *workbenchController) runUpsertNodeBundle(ctx context.Context, req actio
 		sendMsg(ctx, c.prog, NodeMutationResultMsg{Kind: NodeMutationSave, Target: req.target, Err: err})
 		return
 	}
+	var renameFrom algebraic.Option[inventory.NodeID]
+	if origID, ok := bundle.OrigNodeID.Get(); ok && !origID.Equal(bundle.Node.ID()) {
+		renameFrom = algebraic.Some(origID)
+	}
 	res, err := im.UpsertManagedNodeBundle(ctx, engine.UpsertManagedNodeBundleRequest{
-		Host:             bundle.Host,
-		Identity:         bundle.Identity,
-		Node:             bundle.Node,
-		ExpectedRevision: tuiform.ParseOptionalRevision(req.expectedRev),
-		ScopeSummary:     "tui upsert managed node " + req.target,
+		Host:                  bundle.Host,
+		Identity:              bundle.Identity,
+		Node:                  bundle.Node,
+		RenameFrom:            renameFrom,
+		CascadeReferences:     true,
+		PruneOrphanedEntities: bundle.IsEdit,
+		ExpectedRevision:      tuiform.ParseOptionalRevision(req.expectedRev),
+		ScopeSummary:          "tui upsert managed node " + req.target,
 	})
 	c.reportHaltedIfNeeded(ctx, err)
 	if err != nil {
@@ -125,6 +131,7 @@ func (c *workbenchController) resolveMergedNodeBundle(ctx context.Context, edite
 	if !edited.IsEdit {
 		return edited, nil
 	}
+	// 无 InventorySnapshotClient 时直接沿用 NodeForm 产出的 edited（已保留 OriginOpenSSHDerived 等持久化来源）。
 	sc, ok := c.cfg.Engine.(InventorySnapshotClient)
 	if !ok {
 		return edited, nil
@@ -166,7 +173,12 @@ func (c *workbenchController) runProbeShell(ctx context.Context, target string) 
 		return
 	}
 	res, err := im.ProbeShell(ctx, engine.ProbeShellRequest{
-		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{TargetSpec: target, CLIOptions: c.cfg.CLIOptions}},
+		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{
+			TargetSpec:          target,
+			CLIOptions:          c.cfg.CLIOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		}},
 	})
 	c.reportHaltedIfNeeded(ctx, err)
 	sendMsg(ctx, c.prog, ProbeResultMsg{Target: target, Result: res, Err: err})
@@ -256,7 +268,7 @@ func (c *workbenchController) updateSingleNodeTags(
 ) (engine.Revision, error) {
 	var zeroRev engine.Revision
 	orig, ok := byID[nodeID]
-	if !ok || orig.OriginKind() != option.OriginManaged {
+	if !ok || !orig.OriginKind().IsPersistedInventory() {
 		return zeroRev, i18n.E(i18n.KeyTUIErrNodeReadOnly, i18n.BoundStr("target", nodeID), i18n.Str("origin", "unmanaged"))
 	}
 	updated, err := tuiform.CloneNodeWithTagChanges(orig, addTags, removeTags)
@@ -281,7 +293,12 @@ func (c *workbenchController) runListDockerContainers(ctx context.Context, targe
 		return
 	}
 	res, err := dc.ListDockerContainers(ctx, engine.ListDockerContainersRequest{
-		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{TargetSpec: target, CLIOptions: c.cfg.CLIOptions}},
+		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{
+			TargetSpec:          target,
+			CLIOptions:          c.cfg.CLIOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		}},
 	})
 	c.reportHaltedIfNeeded(ctx, err)
 	if err != nil {

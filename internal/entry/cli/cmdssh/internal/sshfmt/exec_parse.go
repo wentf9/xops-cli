@@ -23,9 +23,9 @@ type ExecArgs struct {
 	TTYCount       int
 	Targets        []string
 	AllNodes       bool
-	NodeIDs        []inventory.NodeID
+	Nodes          []string
 	Tags           []inventory.Tag
-	ExcludeNodes   []inventory.NodeID
+	ExcludeNodes   []string
 	ExcludeTags    []inventory.Tag
 	Concurrency    int
 	FailFast       bool
@@ -44,9 +44,14 @@ type ExecArgs struct {
 	CommandArgs    []string
 }
 
-// IsBatch 报告当前 exec 调用是否命中多节点批量路由。
+// HasInclusionSelector 报告命令行是否已显式提供任意包含型目标选择器（--all/--nodes/--tags/--targets）。
+func (a ExecArgs) HasInclusionSelector() bool {
+	return a.AllNodes || len(a.Nodes) > 0 || len(a.Tags) > 0 || len(a.Targets) > 0
+}
+
+// IsBatch 报告当前 exec 调用是否命中多节点或带排除规则的统一批量路由。
 func (a ExecArgs) IsBatch() bool {
-	return a.AllNodes || len(a.NodeIDs) > 0 || len(a.Tags) > 0 || len(a.Targets) > 1
+	return a.AllNodes || len(a.Nodes) > 0 || len(a.Tags) > 0 || len(a.Targets) > 1 || len(a.ExcludeNodes) > 0 || len(a.ExcludeTags) > 0
 }
 
 // HasActivePrivilegePolicy 报告是否显式配置了有效提权模式。
@@ -88,7 +93,7 @@ func ParseExecArgs(args []string) (ExecArgs, error) {
 
 func collectExecPositional(cur *clikit.FlagCursor, out *ExecArgs) {
 	rest := cur.Rest()
-	if !out.IsBatch() && len(out.Targets) == 0 {
+	if !out.HasInclusionSelector() {
 		out.Targets = []string{rest[0]}
 		rest = rest[1:]
 		if len(rest) > 0 && rest[0] == "--" {
@@ -177,15 +182,11 @@ func parseExecSelectorFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq
 		out.AllNodes = v
 		return true, err
 	case "target", "targets":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err == nil {
-			out.Targets = append(out.Targets, clikit.SplitCSV(raw)...)
-		}
-		return true, err
+		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.Targets)
 	case "nodes":
-		return true, appendParsedNodeIDs(cur, name, inlineVal, hasEq, &out.NodeIDs)
+		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.Nodes)
 	case "exclude-nodes":
-		return true, appendParsedNodeIDs(cur, name, inlineVal, hasEq, &out.ExcludeNodes)
+		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.ExcludeNodes)
 	case "tags":
 		return true, appendParsedTags(cur, name, inlineVal, hasEq, &out.Tags)
 	case "exclude-tags":

@@ -67,16 +67,6 @@ type TerminalPort interface {
 	CanSuspendProcessGroup() (security.Verdict, error)
 }
 
-// CanonicalResolverPort 定义只读主机名与 CNAME 解析出站端口（ADR-019 E1），
-// 由 internal/host/sys 或 core/internal/sim 实现，用于资产解析期执行有界两轮 OpenSSH 规范化。
-type CanonicalResolverPort interface {
-	LookupHost(ctx context.Context, host string) ([]string, error)
-	// LookupCNAME 查询主机名对应的规范名称（存在 CNAME 时返回下一跳或终态规范名，无 CNAME 但存在主机记录时返回主机自身规范名）。
-	// 端口输出统一去除末尾 DNS 根点 '.'（适配标准库 net.Resolver.LookupCNAME 的宿主实现须在端口边界去除末尾 '.'），
-	// 使 SimCanonicalResolver、TCK 与资产规范化调用方共享唯一无歧义契约。
-	LookupCNAME(ctx context.Context, host string) (string, error)
-}
-
 // DiagnosticSink 定义面向 -v/-vv/-vvv 诊断输出的轻量可取消只写通道（ADR-019 C3），
 // 独立于 core/events 避免扩充 Severity 枚举；调用方严禁在持有内部互斥锁期间调用 Emit，防止阻塞或死锁热路径。
 type DiagnosticSink interface {

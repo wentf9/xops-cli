@@ -73,6 +73,7 @@ var (
 	ErrLimitExceeded            = domi18n.Sentinel(domi18n.KeyEngineLimitExceeded)
 	ErrUnsupported              = domi18n.Sentinel(domi18n.KeyEngineUnsupported)
 	ErrCanonicalizeFailed       = ucinv.ErrCanonicalizeFailed
+	ErrAmbiguousTarget          = ucinv.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = ucsess.ErrEscapeDisconnected
 )
 
@@ -184,7 +185,7 @@ func engineErrorRules() []engineErrRule {
 		{uctrans.ErrScopedFSUnavailable, ErrUnsupported}, {uctrans.ErrJournalStoreUnavailable, ErrUnsupported}, {ucauto.ErrOperatorReadUnavailable, ErrUnsupported},
 		{ucauto.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrForwarderUnavailable, ErrUnsupported},
 		{ports.ErrInvalidArgument, ErrInvalidRequest}, {ports.ErrInvalidRevision, ErrInvalidRequest}, {ports.ErrInvalidTTYSize, ErrInvalidRequest},
-		{ucinv.ErrInvalidRequest, ErrInvalidRequest}, {ucinv.ErrInvalidTarget, ErrInvalidRequest}, {uccred.ErrInvalidRequest, ErrInvalidRequest},
+		{ucinv.ErrInvalidRequest, ErrInvalidRequest}, {ucinv.ErrInvalidTarget, ErrInvalidRequest}, {ucinv.ErrAmbiguousTarget, ErrInvalidRequest}, {uccred.ErrInvalidRequest, ErrInvalidRequest},
 		{ucsess.ErrInvalidRequest, ErrInvalidRequest}, {uctrans.ErrInvalidRequest, ErrInvalidRequest}, {ucauto.ErrInvalidRequest, ErrInvalidRequest},
 		{ucobs.ErrInvalidRequest, ErrInvalidRequest}, {ucobs.ErrInvalidGUIInput, ErrInvalidRequest}, {ucobs.ErrInvalidLogTarget, ErrInvalidRequest},
 	}

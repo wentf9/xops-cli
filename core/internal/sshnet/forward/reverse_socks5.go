@@ -125,7 +125,7 @@ func (f *Forwarder) resolveAndValidateReverseDNS(
 			domi18n.BoundStr("target", target.String()),
 		)
 	}
-	resolved, err := f.localResolver(ctx, lookupIPNetwork(af), host)
+	resolved, err := f.lookupReverseIPs(ctx, host)
 	if err != nil || len(resolved) == 0 {
 		return nil, socks5RepHostUnreachable, wrapReverseResolveErr(target, err)
 	}
@@ -155,6 +155,20 @@ func (f *Forwarder) resolveAndValidateReverseDNS(
 		)
 	}
 	return allowed, socks5RepSucceeded, nil
+}
+
+func (f *Forwarder) lookupReverseIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	// 无论经 DNSResolver 还是回退本地解析器，均强制查询全地址族（AddressFamilyAny / "ip"）：
+	// 先全量过 SSRF 筛查（杜绝双记录跨族 DNS 重绑定），再按目标 af 过滤，
+	// 确保仅另一地址族存在记录时统一返回 SOCKS5 0x08（AddressTypeNotSupported）。
+	if !f.hasCustomResolver && f.dnsResolver != nil {
+		res, err := f.dnsResolver.LookupIP(ctx, host, option.AddressFamilyAny)
+		if err != nil {
+			return nil, err
+		}
+		return res.Addrs(), nil
+	}
+	return f.localResolver(ctx, "ip", host)
 }
 
 func (f *Forwarder) dialResolvedReverseTarget(ctx context.Context, addrs []netip.Addr, port uint16) (net.Conn, error) {
@@ -223,17 +237,6 @@ func matchesAddressFamily(addr netip.Addr, af option.AddressFamily) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func lookupIPNetwork(af option.AddressFamily) string {
-	switch af {
-	case option.AddressFamilyInet:
-		return "ip4"
-	case option.AddressFamilyInet6:
-		return "ip6"
-	default:
-		return "ip"
 	}
 }
 

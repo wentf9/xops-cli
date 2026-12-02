@@ -73,7 +73,7 @@ func RunSFTP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if parsed.sub == "" {
 		return runSFTPInteractive(ctx, rt, parsed, jsonOut)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		return runSFTPSubcommandWithRemember(ctx, scopedRT, runner, parsed, jsonOut)
 	})
@@ -115,16 +115,16 @@ func runSFTPInteractive(ctx context.Context, rt *clikit.Runtime, parsed sftpArgs
 	if rt.Hooks.RunSFTPShell == nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, i18n.EF(clikit.ErrNotConfigured, i18n.KeyCLIHookNotConfigured, i18n.Str("hook", "RunSFTPShell")))
 	}
-	targetSpec := strings.TrimSpace(parsed.pos[0])
+	targetSpec, splitDir, splitErr := splitSFTPTargetSpec(parsed.pos[0])
+	if splitErr != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, splitErr)
+	}
 	initialDir := parsed.initialDir
-	if hostPart, dirPart, isRemote := splitSCPEndpoint(targetSpec); isRemote {
-		targetSpec = hostPart
-		if initialDir == "" {
-			initialDir = dirPart
-		}
+	if initialDir == "" && splitDir != "" {
+		initialDir = splitDir
 	}
 	return rt.WithDiagnosticSink(ctx, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, sink engine.DiagnosticSink) int {
-		initOpts := scopedRT.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+		initOpts := scopedRT.EffectiveInitOptionsFromCommon(parsed.common)
 		initOpts.DiagnosticSink = sink
 		initOpts.Quiet = parsed.diag.Quiet
 		req := buildSFTPInteractiveRequest(scopedRT, initOpts, parsed, targetSpec, initialDir)

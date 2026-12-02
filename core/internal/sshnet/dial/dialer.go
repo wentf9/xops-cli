@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -228,9 +230,12 @@ func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn,
 	emitDiag(ctx, d.diagSink, 1, "sshnet.dial", hop.Endpoint().String(),
 		fmt.Sprintf("connecting via %s to %s", network, dialEP.String()))
 	var conn net.Conn
-	if d.hasCustomDialer {
+	switch {
+	case d.hasCustomDialer:
 		conn, err = d.dialContext(ctx, network, dialEP.String())
-	} else {
+	case d.dnsResolver != nil && !dialEP.Host().IsIP():
+		conn, err = d.dialTCPViaDNSResolver(ctx, hop, dialEP.Host().String(), dialEP.Port(), tp)
+	default:
 		var nd net.Dialer
 		if !tp.TCPKeepAlive() {
 			nd.KeepAlive = -1
@@ -247,6 +252,73 @@ func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn,
 		_ = ka.SetKeepAlive(tp.TCPKeepAlive())
 	}
 	return conn, nil
+}
+
+const defaultPerIPDialFallbackCap = 5 * time.Second
+
+func (d *Dialer) dialTCPViaDNSResolver(
+	ctx context.Context,
+	hop plan.HopSpec,
+	host string,
+	port uint16,
+	tp plan.TransportPolicySpec,
+) (net.Conn, error) {
+	res, err := d.dnsResolver.LookupIP(ctx, host, tp.AddressFamily())
+	if err != nil {
+		return nil, err
+	}
+	addrs := res.Addrs()
+	if len(addrs) == 0 {
+		return nil, ports.ErrNotFound
+	}
+	emitDiag(ctx, d.diagSink, 2, "sshnet.dial", hop.Endpoint().String(),
+		fmt.Sprintf("dns resolved %s via %s (%s) -> %d addr(s)", host, res.Meta().Source().String(), res.Meta().Server(), len(addrs)))
+	return dialResolvedIPs(ctx, addrs, port, tp.TCPKeepAlive())
+}
+
+func dialResolvedIPs(ctx context.Context, addrs []netip.Addr, port uint16, keepAlive bool) (net.Conn, error) {
+	portStr := strconv.Itoa(int(port))
+	var nd net.Dialer
+	if !keepAlive {
+		nd.KeepAlive = -1
+	}
+	var lastErr error
+	for i, ip := range addrs {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attemptCtx, cancel := partialDialContext(ctx, len(addrs)-i)
+		netName := "tcp6"
+		if ip.Is4() {
+			netName = "tcp4"
+		}
+		conn, err := nd.DialContext(attemptCtx, netName, net.JoinHostPort(ip.String(), portStr))
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// partialDialContext 将剩余连接预算均衡分片给多 IP 候选地址，避免首 IP 黑洞耗尽整次 ConnectTimeout。
+func partialDialContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	if remaining <= 1 {
+		return ctx, func() {}
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return ctx, func() {}
+		}
+		slice := rem / time.Duration(remaining)
+		if slice < 250*time.Millisecond {
+			slice = min(rem, 250*time.Millisecond)
+		}
+		return context.WithTimeout(ctx, slice)
+	}
+	return context.WithTimeout(ctx, defaultPerIPDialFallbackCap)
 }
 
 // dialProxyCommand 经 E3 两阶段零 Shell 解析器（先引号感知分词与原始模板元字符拦截、

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -122,8 +123,8 @@ func assertRemapCascades(t *testing.T, plan1 transform.ConfigMigrationPlan, doc1
 	if appDTO.Proxy == nil || appDTO.Proxy.Kind != "jump" || len(appDTO.Proxy.Hops) != 2 || appDTO.Proxy.Hops[0] != "ops@"+newJumpNode+":2222" {
 		t.Fatalf("多跳 ProxyJump 级联重写异常: %+v", appDTO.Proxy)
 	}
-	if appDTO.Options == nil || appDTO.Options.Proxy == nil || len(appDTO.Options.Proxy.Hops) != 1 || appDTO.Options.Proxy.Hops[0] != newJumpNode {
-		t.Fatalf("ssh_options.proxy_jump 未联动重写: %+v", appDTO.Options)
+	if appDTO.Options != nil && appDTO.Options.Proxy != nil {
+		t.Fatalf("节点 options.proxy 必须已剥离以避免与 node.proxy 双写: %+v", appDTO.Options)
 	}
 	if _, ok := doc1.Policy.Guardrail.NodeOverrides[newAppNode]; !ok {
 		t.Fatalf("guardrail.node_overrides 未联动重写至 %q: %+v", newAppNode, doc1.Policy.Guardrail.NodeOverrides)
@@ -204,5 +205,93 @@ hosts:
 		IDOverrides: map[string]string{"host:h_a": "same_id", "host:h_b": "same_id"},
 	}); !errors.Is(err, transform.ErrTransformFailed) {
 		t.Fatalf("重复 IDOverride 必须 fail-closed 返回 ErrTransformFailed: %v", err)
+	}
+}
+
+// TestTransformConfig_BareIPv6RemapAndProxyJumpNoneWithProxyCommand 验证审查 P1：
+//  1. 裸 IPv6 旧节点/主机 ID（"::1"、"2001:db8::1"）在 cleanToASCIIBody 之前即命中裸 IP 重映射为 <prefix>_<8hex>；
+//  2. 旧节点同时设置 proxy_jump: "none" 与 ssh_options.proxy_command 时，依 RFC §3.6 代理复合代数完整透出 ProxyCommand 而非静默丢弃。
+func TestTransformConfig_BareIPv6RemapAndProxyJumpNoneWithProxyCommand(t *testing.T) {
+	const raw = `
+schema_version: 2
+hosts:
+  "::1": { address: "::1" }
+  "2001:db8::1": { address: "2001:db8::1" }
+identities:
+  ops: { user: ops, auth_type: agent }
+nodes:
+  "::1":
+    host_ref: "::1"
+    identity_ref: ops
+  "2001:db8::1":
+    host_ref: "2001:db8::1"
+    identity_ref: ops
+    proxy_jump: "none"
+    ssh_options:
+      proxy_command: "ssh -W %h:%p bastion"
+`
+	cfg, err := legacyschema.DecodeLegacyConfigYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeLegacyConfigYAML: %v", err)
+	}
+	plan, err := transform.TransformConfig(context.Background(), cfg, transform.ConfigTransformOptions{AcceptIDRemap: true})
+	if err != nil || plan.Report.HasBlocking() {
+		t.Fatalf("TransformConfig: err=%v findings=%+v", err, plan.Report.Findings)
+	}
+	doc, _ := mustDecodeV2Config(t, plan)
+	idLoopback := plan.NodeIDRemaps["::1"]
+	idV6 := plan.NodeIDRemaps["2001:db8::1"]
+	if !strings.HasPrefix(idLoopback, "node_") || !strings.HasPrefix(idV6, "node_") {
+		t.Fatalf("裸 IPv6 旧节点应重映射为 node_<8hex>，实际 loopback=%q v6=%q", idLoopback, idV6)
+	}
+	v6Node := doc.Inventory.Nodes[idV6]
+	if v6Node.Proxy == nil || v6Node.Proxy.Kind != "command" || v6Node.Proxy.Command != "ssh -W %h:%p bastion" {
+		t.Fatalf("proxy_jump=none ⊕ ssh_options.proxy_command 必须透出 ProxyCommand，实际=%+v", v6Node.Proxy)
+	}
+	if v6Node.Options != nil && v6Node.Options.Proxy != nil {
+		t.Fatalf("节点 options.proxy 必须已剥离: %+v", v6Node.Options)
+	}
+}
+
+// TestTransformConfig_DotCleanupAndDroppedNodeTargetSSHOptions 验证含 ".." 与尾随 "." 的旧节点 ID 正常收敛，
+// 且节点级 ssh_options.{hostname,port,user} 剥离时向迁移报告发射 IncompatIgnoredField 告警。
+func TestTransformConfig_DotCleanupAndDroppedNodeTargetSSHOptions(t *testing.T) {
+	const rawDots = `
+schema_version: 2
+hosts:
+  "h1": { address: "10.0.0.1" }
+identities:
+  ops: { user: ops, auth_type: agent }
+nodes:
+  "app..1":
+    host_ref: "h1"
+    identity_ref: ops
+  "web.":
+    host_ref: "h1"
+    identity_ref: ops
+    ssh_options:
+      hostname: "10.0.0.99"
+      port: 2222
+      user: "override"
+`
+	cfgDots, err := legacyschema.DecodeLegacyConfigYAML([]byte(rawDots))
+	if err != nil {
+		t.Fatalf("DecodeLegacyConfigYAML(dots): %v", err)
+	}
+	planDots, err := transform.TransformConfig(context.Background(), cfgDots, transform.ConfigTransformOptions{AcceptIDRemap: true})
+	if err != nil || planDots.Report.HasBlocking() {
+		t.Fatalf("TransformConfig(dots): err=%v findings=%+v", err, planDots.Report.Findings)
+	}
+	if planDots.NodeIDRemaps["app..1"] != "app.1" || planDots.NodeIDRemaps["web."] != "web" {
+		t.Fatalf("点号规范化异常: %+v", planDots.NodeIDRemaps)
+	}
+	ignoredCount := 0
+	for _, f := range planDots.Report.Findings {
+		if f.Category == transform.IncompatIgnoredField {
+			ignoredCount++
+		}
+	}
+	if ignoredCount < 3 {
+		t.Fatalf("节点级 ssh_options.{hostname,port,user} 剥离应产出至少 3 条 IncompatIgnoredField 告警，实得=%d findings=%+v", ignoredCount, planDots.Report.Findings)
 	}
 }

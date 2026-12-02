@@ -39,6 +39,9 @@ type (
 	policyHostTrustVerifier interface {
 		VerifyHostKeyWithPolicy(ctx context.Context, req ports.HostTrustRequest, globalKnownHosts option.KnownHostsList, verifyDNS option.VerifyHostKeyDNSMode) (ports.HostTrustCheck, error)
 	}
+	sshfpPolicyCapable interface {
+		HandlesVerifyHostKeyDNS() bool
+	}
 	hashedHostKeyRecorder interface {
 		RecordHostKeyWithHash(ctx context.Context, endpoint netaddr.Endpoint, key ports.PublicKeyInfo, knownHosts option.KnownHostsList, hashHostnames bool) error
 	}
@@ -77,6 +80,28 @@ func (o *HostTrustObserver) VerifyHostKeyWithPolicy(ctx context.Context, req por
 	}
 	o.observeCheck(chk, err)
 	return chk, err
+}
+
+// HandlesVerifyHostKeyDNS 透明委托底层主机信任库报告其是否实际执行 VerifyHostKeyDNS（SSHFP）策略核验：
+// 底层实现 HandlesVerifyHostKeyDNS() 时直接透传；仅实现 policyHostTrustVerifier 时保守返回 true 维持单次查询去重；
+// 底层为普通 ports.HostTrustPort 时返回 false，避免遮蔽 Dialer 的兜底 SSHFP 核验。
+func (o *HostTrustObserver) HandlesVerifyHostKeyDNS() bool {
+	if o == nil || o.inner == nil {
+		return false
+	}
+	if sshfpCap, ok := o.inner.(sshfpPolicyCapable); ok {
+		return sshfpCap.HandlesVerifyHostKeyDNS()
+	}
+	_, hasPolicy := o.inner.(policyHostTrustVerifier)
+	return hasPolicy
+}
+
+// ObserveHostTrustCheck 供上层拨号器在兜底 SSHFP 核验改写最终信任状态后同步更新或驱逐观测缓存。
+func (o *HostTrustObserver) ObserveHostTrustCheck(chk ports.HostTrustCheck) {
+	if o == nil {
+		return
+	}
+	o.observeCheck(chk, nil)
 }
 
 // RecordHostKey 透传记录已知主机密钥并在成功时缓存其指纹。

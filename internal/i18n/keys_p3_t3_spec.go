@@ -13,6 +13,10 @@ const (
 	KeyCLIHostsProbeOKPriv         domi18n.MessageID = "cli.hosts.probe_ok_priv"          // hosts probe 单目标成功行（含提权）
 	KeyCLIHostsProbeFail           domi18n.MessageID = "cli.hosts.probe_fail"             // hosts probe 单目标失败行
 	KeyCLIHostsVerifyEnrolled      domi18n.MessageID = "cli.hosts.verify_enrolled"        // hosts add-node --verify 入库成功行
+	KeyCLIHostsRenameOK            domi18n.MessageID = "cli.hosts.rename_ok"              // hosts rename-node 成功汇总行
+	KeyCLIHostsSyncRenameLine      domi18n.MessageID = "cli.hosts.sync_rename_line"       // hosts update-host/identity/node 联动改名明细行
+	KeyCLIHostsPolicyDriftWarn     domi18n.MessageID = "cli.hosts.policy_drift_warn"      // 重命名削弱护栏 node_overrides 警告行
+	KeyCLIHostsStaleIDWarn         domi18n.MessageID = "cli.hosts.stale_id_warn"          // 节点 ID 与目标端点/用户失配告警行
 	KeyCLIVaultInspectSummary      domi18n.MessageID = "cli.vault.inspect_summary"        // creds inspect 汇总行
 	KeyCLIVaultInspectKDF          domi18n.MessageID = "cli.vault.inspect_kdf"            // creds inspect KDF 明细行
 	KeyCLIVaultRewrapOK            domi18n.MessageID = "cli.vault.rewrap_ok"              // creds rewrap 完成摘要行
@@ -34,6 +38,9 @@ const (
 	KeyCLIHostsProbeMissingTarget         domi18n.MessageID = "cli.err.hosts.probe_missing_target"          // hosts probe 缺少目标或选择器
 	KeyCLIHostsVerifyUpdateConflict       domi18n.MessageID = "cli.err.hosts.verify_update_conflict"        // --verify 仅支持 add-node/create-node
 	KeyCLIHostsBundleIncomplete           domi18n.MessageID = "cli.err.hosts.bundle_incomplete"             // 内联三实体包需要同时提供 --address 与 --user
+	KeyCLIHostsUpdateSharedRefConflict    domi18n.MessageID = "cli.err.hosts.update_shared_ref_conflict"    // 内联更新禁止覆写被其他节点共享的主机或身份
+	KeyCLIHostsNewIDSyncConflict          domi18n.MessageID = "cli.err.hosts.new_id_sync_conflict"          // --new-id 与 --sync-id 互斥
+	KeyCLIHostsRenameFlagUpdateOnly       domi18n.MessageID = "cli.err.hosts.rename_flag_update_only"       // 重命名/级联标志仅支持 update-node
 	KeyCLIVaultRewrapKDFIncomplete        domi18n.MessageID = "cli.err.vault.rewrap_kdf_incomplete"         // --kdf-* 三元组必须同时指定
 	KeyCLIVaultRewrapKDFModeConflict      domi18n.MessageID = "cli.err.vault.rewrap_kdf_mode_conflict"      // --kdf-* 仅适用于 passphrase 模式
 	KeyCLIVaultRewrapKeyFileConflict      domi18n.MessageID = "cli.err.vault.rewrap_keyfile_mode_conflict"  // --key-file 仅适用于 key_file 模式

@@ -91,14 +91,20 @@ type DockerContainerClient interface {
 	ListDockerContainers(ctx context.Context, req engine.ListDockerContainersRequest) (engine.ListDockerContainersResult, error)
 }
 
+// OpenSSHVirtualHostClient 为支持列举只读 OpenSSH 虚拟主机别名的具名可选扩展接口（由 *engine.Engine 原生实现）。
+type OpenSSHVirtualHostClient interface {
+	ListOpenSSHVirtualHosts(ctx context.Context) ([]engine.OpenSSHVirtualHost, error)
+}
+
 // 编译期契约断言：确保 *engine.Engine 与 *engine.Projection 完整满足本包入站依赖接口。
 var (
-	_ EngineClient            = (*engine.Engine)(nil)
-	_ InventorySnapshotClient = (*engine.Engine)(nil)
-	_ InventoryMutatorClient  = (*engine.Engine)(nil)
-	_ VaultControlClient      = (*engine.Engine)(nil)
-	_ DockerContainerClient   = (*engine.Engine)(nil)
-	_ ProjectionSource        = (*engine.Projection)(nil)
+	_ EngineClient             = (*engine.Engine)(nil)
+	_ InventorySnapshotClient  = (*engine.Engine)(nil)
+	_ InventoryMutatorClient   = (*engine.Engine)(nil)
+	_ VaultControlClient       = (*engine.Engine)(nil)
+	_ DockerContainerClient    = (*engine.Engine)(nil)
+	_ OpenSSHVirtualHostClient = (*engine.Engine)(nil)
+	_ ProjectionSource         = (*engine.Projection)(nil)
 )
 
 // TerminalHooks 提供可选的宿主终端接管/释放/恢复生命周期钩子，供组合根与无头测试观测终端状态确定性收尾。

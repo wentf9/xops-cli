@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -41,32 +42,66 @@ func buildRemoteTargetDialer(transport ports.TunnelTransport, spec ports.Forward
 	}, nil
 }
 
-func (f *Forwarder) buildLocalTargetDialer(spec ports.ForwardSpec) (connDialFunc, error) {
+func (f *Forwarder) buildLocalTargetDialer(spec ports.ForwardSpec, af option.AddressFamily) (connDialFunc, error) {
 	if spec.TargetKind() == ports.ForwardEndpointUnix {
-		sockPath, err := osfs.ValidateControlSocketPath(spec.TargetAddr())
-		if err != nil {
-			return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardTargetAddrInvalid)
-		}
-		if !f.hasCustomLocalDialer {
-			// 默认本机 Unix 反向转发强制走 core/osfs.DialUnixVerified（核验对端用户凭证与安全属性）。
-			return func(ctx context.Context) (net.Conn, error) {
-				conn, _, dErr := osfs.DialUnixVerified(ctx, sockPath)
-				return conn, dErr
-			}, nil
-		}
-		native := sockPath.NativePath()
-		return func(ctx context.Context) (net.Conn, error) {
-			return f.localDialer(ctx, "unix", native)
-		}, nil
+		return f.buildLocalUnixTargetDialer(spec.TargetAddr())
 	}
 	hp, err := netaddr.ParseHostPort(spec.TargetAddr())
 	if err != nil {
 		return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardTargetAddrInvalid)
 	}
+	network, err := tcpNetworkForAddressFamily(af)
+	if err != nil {
+		return nil, err
+	}
 	target := hp.String()
+	if !f.hasCustomLocalDialer && f.dnsResolver != nil && !hp.Host().IsIP() {
+		hostStr := hp.Host().String()
+		port := hp.Port()
+		return func(ctx context.Context) (net.Conn, error) {
+			res, rErr := f.dnsResolver.LookupIP(ctx, hostStr, af)
+			if rErr != nil {
+				return nil, rErr
+			}
+			return f.dialResolvedReverseTarget(ctx, res.Addrs(), port)
+		}, nil
+	}
+	// 字面 IP、未注入 DNSResolver 或自定义本机拨号路径均统一施加生效地址族网络（tcp4/tcp6/tcp）。
 	return func(ctx context.Context) (net.Conn, error) {
-		return f.localDialer(ctx, "tcp", target)
+		return f.localDialer(ctx, network, target)
 	}, nil
+}
+
+func (f *Forwarder) buildLocalUnixTargetDialer(targetAddr string) (connDialFunc, error) {
+	sockPath, err := osfs.ValidateControlSocketPath(targetAddr)
+	if err != nil {
+		return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardTargetAddrInvalid)
+	}
+	if !f.hasCustomLocalDialer {
+		// 默认本机 Unix 反向转发强制走 core/osfs.DialUnixVerified（核验对端用户凭证与安全属性）。
+		return func(ctx context.Context) (net.Conn, error) {
+			conn, _, dErr := osfs.DialUnixVerified(ctx, sockPath)
+			return conn, dErr
+		}, nil
+	}
+	native := sockPath.NativePath()
+	return func(ctx context.Context) (net.Conn, error) {
+		return f.localDialer(ctx, "unix", native)
+	}, nil
+}
+
+func tcpNetworkForAddressFamily(af option.AddressFamily) (string, error) {
+	switch af {
+	case option.AddressFamilyAny:
+		return "tcp", nil
+	case option.AddressFamilyInet:
+		return "tcp4", nil
+	case option.AddressFamilyInet6:
+		return "tcp6", nil
+	default:
+		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
+			domi18n.Str("field", "address_family"), domi18n.Str("value", af.String()))
+	}
 }
 
 func relayAcceptedToDial(ctx context.Context, inbound net.Conn, dialTarget connDialFunc) error {

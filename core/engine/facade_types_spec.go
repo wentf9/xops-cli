@@ -7,6 +7,7 @@ import (
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -85,10 +86,22 @@ type (
 	HandleStatus               = pool.HandleStatus
 
 	ResolvedTarget                   = ucinv.ResolvedTarget
+	AssetKind                        = resolver.AssetKind
+	ResolvedAsset                    = resolver.ResolvedAsset
+	SelectionRequest                 = resolver.SelectionRequest
+	SelectionItem                    = resolver.SelectionItem
+	SelectionResult                  = resolver.SelectionResult
+	SelectionWarning                 = resolver.SelectionWarning
+	OpenSSHVirtualHost               = ports.OpenSSHVirtualHost
+	OpenSSHVirtualHostSpec           = ports.OpenSSHVirtualHostSpec
 	InventoryQueryRequest            = ucinv.QueryRequest
 	HostMutationRequest              = ucinv.HostMutationRequest
 	IdentityMutationRequest          = ucinv.IdentityMutationRequest
 	NodeMutationRequest              = ucinv.NodeMutationRequest
+	RenameNodeRequest                = ucinv.RenameNodeRequest
+	RenameNodeResult                 = ucinv.RenameNodeResult
+	NodeRenameRecord                 = ucinv.NodeRenameRecord
+	MutationWarning                  = ucinv.MutationWarning
 	InventoryDoctorRequest           = ucinv.DoctorRequest
 	SecretRefCheckRequest            = ucinv.SecretRefCheckRequest
 	PendingEnrollmentRequest         = ucinv.PendingEnrollmentRequest
@@ -322,4 +335,9 @@ const (
 	DoctorFixStatusNoOp          = uccred.DoctorFixStatusNoOp
 	DoctorFixStatusSkipped       = uccred.DoctorFixStatusSkipped
 	DoctorFixStatusFailed        = uccred.DoctorFixStatusFailed
+
+	AssetKindInvalid  = resolver.AssetKindInvalid
+	AssetKindNode     = resolver.AssetKindNode
+	AssetKindHost     = resolver.AssetKindHost
+	AssetKindIdentity = resolver.AssetKindIdentity
 )

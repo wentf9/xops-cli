@@ -80,7 +80,9 @@ type Config struct {
 	AddressFamily option.AddressFamily
 	// LocalDialer 可选覆盖反向转发（-R）与反向动态 SOCKS5 的本机目标拨号器。
 	LocalDialer DialLocalFunc
-	// LocalResolver 可选覆盖反向动态 SOCKS5（-R）的客户端本机 DNS 解析器（为空时使用 net.DefaultResolver.LookupNetIP）。
+	// DNSResolver 可选注入全仓统一网络 DNS 解析端口（供 -R 反向动态 SOCKS5 与静态 -R 域名目标遵循自定义 DNS → 系统 DNS）。
+	DNSResolver ports.DNSResolverPort
+	// LocalResolver 可选覆盖反向动态 SOCKS5（-R）的客户端本机 DNS 解析器（优先于 DNSResolver，供单测注入）。
 	LocalResolver LookupIPFunc
 	// ReverseSOCKS5MaxConns 限制单条 -R 反向动态 SOCKS5 转发的最大并发连接数（<= 0 默认 64），超限连接立即拒绝关闭。
 	ReverseSOCKS5MaxConns int
@@ -105,7 +107,9 @@ type Forwarder struct {
 	addressFamily         option.AddressFamily
 	localDialer           DialLocalFunc
 	hasCustomLocalDialer  bool
+	dnsResolver           ports.DNSResolverPort
 	localResolver         LookupIPFunc
+	hasCustomResolver     bool
 	reverseSOCKS5MaxConns int
 	socksTimeout          time.Duration
 	diagSink              ports.DiagnosticSink
@@ -120,6 +124,7 @@ func NewForwarder(cfg Config) *Forwarder {
 		dialer = (&net.Dialer{}).DialContext
 	}
 	resolver := cfg.LocalResolver
+	hasCustomRes := resolver != nil
 	if resolver == nil {
 		resolver = net.DefaultResolver.LookupNetIP
 	}
@@ -152,7 +157,9 @@ func NewForwarder(cfg Config) *Forwarder {
 		addressFamily:         af,
 		localDialer:           dialer,
 		hasCustomLocalDialer:  hasCustom,
+		dnsResolver:           cfg.DNSResolver,
 		localResolver:         resolver,
+		hasCustomResolver:     hasCustomRes,
 		reverseSOCKS5MaxConns: maxConns,
 		socksTimeout:          timeout,
 		diagSink:              cfg.DiagnosticSink,

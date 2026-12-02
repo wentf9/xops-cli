@@ -138,7 +138,7 @@ func consumePrefixPreToken(args []string, idx int, res *PreScanResult, firstErr 
 			applyJSONFlagToken(inlineVal, hasEq, res)
 			return 0
 		}
-		if !hasEq && (name == "policy" || name == "ssh-config") {
+		if !hasEq && (name == "policy" || name == "ssh-config" || name == "dns-server") {
 			return skipNextValue(args, idx)
 		}
 		return 0

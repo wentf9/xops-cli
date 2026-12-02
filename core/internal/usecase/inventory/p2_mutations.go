@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -86,39 +87,56 @@ func (r EnrollChallengeResult) Rule() inventory.ChallengeRule { return r.rule }
 func (r EnrollChallengeResult) Mutation() MutationResult      { return r.mutation }
 
 // UpsertManagedNodeBundle 在单次 CapMutate 门控与单次 CAS 提交中原子 Upsert Host + Identity + Node，
-// 完整执行跨命名空间 Tarjan DAG 与权威凭据存储表校验，冲突时整包原子回滚（不留半态）。
+// 支持可选重命名（RenameFrom/SyncDerivedID）、下游跳板与父节点级联重写、护栏单调性检验与孤儿旧独占实体清理。
 func (s *Service) UpsertManagedNodeBundle(ctx context.Context, req UpsertManagedNodeBundleRequest) (MutationResult, error) {
 	if err := invresolve.ValidateManagedNodeBundle(req.Host, req.Identity, req.Node); err != nil {
 		closeIfNonNil(req.OperationStream)
 		return MutationResult{}, err
 	}
+	if from, ok := req.RenameFrom.Get(); ok && !from.IsValid() {
+		closeIfNonNil(req.OperationStream)
+		return MutationResult{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RenameFrom"))
+	}
+	authNodeID := req.RenameFrom.OrElse(req.Node.ID()).String()
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "ManagedNodeBundle", action: "upsert_managed_node_bundle",
-		nodeID: req.Node.ID().String(), targetID: req.Node.ID().String(), sum: req.ScopeSummary,
+		nodeID: authNodeID, targetID: req.Node.ID().String(),
+		buildParams: func() (map[string]string, error) { return invmutate.BundleGateParams(req) }, sum: req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.GCUnreferencedOldSecrets,
 		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
-			return invresolve.ApplyManagedNodeBundle(g, req.Host, req.Identity, req.Node)
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			hosts, idents, nodes, refs, renamed, warnings, err := invmutate.ApplyManagedNodeBundleWithRename(g, req, guard)
+			return casMutationOutcome{Hosts: hosts, Idents: idents, Nodes: nodes, OldRefs: refs, Renamed: renamed, Warnings: warnings}, err
 		},
 	})
 }
 
 // RememberTarget 在显式 CLI 授权下将已验证主机密钥信任的 AdHoc / OpenSSHVirtual 目标建档为受管节点；
-// 强制拒绝非显式 CLI 调用、非允许来源、未验主机密钥、任何密码/明文认证及覆写既有 NodeID，单次 CAS 原子落盘。
+// 强制拒绝非显式 CLI 调用、非允许来源、未验主机密钥、任何密码/明文认证、在途租约冲突及覆写既有 NodeID，单次 CAS 原子落盘。
 func (s *Service) RememberTarget(ctx context.Context, req RememberTargetRequest) (RememberTargetResult, error) {
 	if err := invresolve.ValidateRememberTargetRequest(req); err != nil {
 		closeIfNonNil(req.OperationStream)
 		return RememberTargetResult{}, err
 	}
 	var built invresolve.RememberBuiltEntities
+	authNodeID := ""
+	targetLabel := req.Endpoint.String()
+	if nid, ok := req.NodeID.Get(); ok {
+		authNodeID = nid.String()
+		targetLabel = nid.String()
+	}
 	mut, err := s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "RememberTarget", action: "remember_target",
-		nodeID: req.NodeID.String(), targetID: req.NodeID.String(), sum: req.ScopeSummary,
+		nodeID: authNodeID, targetID: targetLabel,
+		buildParams: func() (map[string]string, error) { return invmutate.RememberGateParams(req) }, sum: req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
 			hosts, idents, nodes, ent, mErr := invresolve.ApplyRememberTarget(g, req)
+			if mErr == nil {
+				mErr = invmutate.CheckActiveEnrollConflict(guard.ActiveEnrollNodes, ent.Node.ID())
+			}
 			built = ent
-			return hosts, idents, nodes, nil, mErr
+			return casMutationOutcome{Hosts: hosts, Idents: idents, Nodes: nodes}, mErr
 		},
 	})
 	if err != nil {
@@ -229,13 +247,15 @@ func (s *Service) EnrollChallenge(ctx context.Context, req EnrollChallengeReques
 	var updated inventory.Identity
 	mut, err := s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "ChallengeRule", action: "enroll_challenge",
-		targetID: req.IdentityID.String(), sum: req.ScopeSummary,
+		targetID:         req.IdentityID.String(),
+		buildParams:      func() (map[string]string, error) { return invmutate.EnrollChallengeGateParams(req) },
+		sum:              req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.ReplaceRule && req.GCUnreferencedOldSecrets,
 		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
-		mutate: func(g inventory.Graph) ([]inventory.Host, []inventory.Identity, []inventory.Node, []secret.Ref, error) {
+		mutate: func(g inventory.Graph, _ invmutate.GuardInput) (casMutationOutcome, error) {
 			idents, nextIdent, oldRefs, mErr := invresolve.AttachChallengeRuleToGraph(g, req.IdentityID, req.Rule, req.ReplaceRule)
 			updated = nextIdent
-			return g.Hosts(), idents, g.Nodes(), oldRefs, mErr
+			return casMutationOutcome{Hosts: g.Hosts(), Idents: idents, Nodes: g.Nodes(), OldRefs: oldRefs}, mErr
 		},
 	})
 	if err != nil {

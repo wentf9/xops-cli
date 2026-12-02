@@ -22,8 +22,11 @@ type HostItem struct {
 	Endpoint                string
 	User                    string
 	Origin                  string
+	NodeOrigin              inventory.NodeOrigin // 保留原持久化节点不可变来源元数据（如 OriginOpenSSHDerived），避免缺快照客户端时退化为 OriginManaged
 	Aliases                 []string
 	Tags                    []string
+	HostAliases             []string // 仅只读展示与筛选（绝不混入 NodeForm.OpenEdit 的可编辑 Node.Aliases）
+	HostTags                []string // 仅只读展示与筛选（绝不混入 NodeForm.OpenEdit 的可编辑 Node.Tags）
 	Description             string
 	AuthMode                string
 	KeyPath                 string
@@ -32,6 +35,7 @@ type HostItem struct {
 	PrivilegeNonInteractive bool
 	IsManagedNode           bool
 	IsStandaloneHost        bool
+	IsOpenSSHVirtual        bool
 }
 
 // EffectiveTarget 返回面向 core/engine 目标解析的真实目标规格：
@@ -43,15 +47,15 @@ func (h HostItem) EffectiveTarget() string {
 	return h.NodeID
 }
 
-// CanMutate 报告该条目是否为可编辑/可删除/可批量打标的受管节点（OriginManaged）。
+// CanMutate 报告该条目是否为可编辑/可删除/可批量打标的持久化受管节点（OriginManaged / OriginOpenSSHDerived）。
 func (h HostItem) CanMutate() bool {
-	if h.IsStandaloneHost {
+	if h.IsStandaloneHost || h.IsOpenSSHVirtual {
 		return false
 	}
-	return h.IsManagedNode || h.Origin == option.OriginManaged.String()
+	return h.IsManagedNode || h.Origin == option.OriginManaged.String() || h.Origin == option.OriginOpenSSHDerived.String()
 }
 
-// MatchesFilter 判定主机条目是否匹配不区分大小写的筛选关键词。
+// MatchesFilter 判定主机条目是否匹配不区分大小写的筛选关键词（覆盖 Node/Host 别名、标签、端点与来源）。
 func (h HostItem) MatchesFilter(query string) bool {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -61,16 +65,19 @@ func (h HostItem) MatchesFilter(query string) bool {
 		strings.Contains(strings.ToLower(h.HostID), q) ||
 		strings.Contains(strings.ToLower(h.Endpoint), q) ||
 		strings.Contains(strings.ToLower(h.User), q) ||
+		strings.Contains(strings.ToLower(h.Origin), q) ||
 		strings.Contains(strings.ToLower(h.Description), q) {
 		return true
 	}
-	for _, a := range h.Aliases {
-		if strings.Contains(strings.ToLower(a), q) {
-			return true
-		}
-	}
-	for _, t := range h.Tags {
-		if strings.Contains(strings.ToLower(t), q) {
+	return containsFoldInSlice(h.Aliases, q) ||
+		containsFoldInSlice(h.Tags, q) ||
+		containsFoldInSlice(h.HostAliases, q) ||
+		containsFoldInSlice(h.HostTags, q)
+}
+
+func containsFoldInSlice(items []string, q string) bool {
+	for _, s := range items {
+		if strings.Contains(strings.ToLower(s), q) {
 			return true
 		}
 	}
@@ -127,11 +134,18 @@ func hostItemFromNode(n inventory.Node, hosts map[string]inventory.Host, idents 
 		HostID:        n.HostRef().String(),
 		IdentityID:    identID,
 		Origin:        n.OriginKind().String(),
+		NodeOrigin:    n.Origin(),
 		Description:   n.Description(),
-		IsManagedNode: n.OriginKind() == option.OriginManaged,
+		IsManagedNode: n.OriginKind().IsPersistedInventory(),
 	}
 	if h, ok := hosts[item.HostID]; ok {
 		item.Endpoint = h.Endpoint().String()
+		for _, a := range h.Aliases() {
+			item.HostAliases = append(item.HostAliases, a.String())
+		}
+		for _, t := range h.Tags() {
+			item.HostTags = append(item.HostTags, t.String())
+		}
 	}
 	if id, ok := idents[identID]; ok {
 		item.User = id.User().String()
@@ -173,6 +187,75 @@ func hostItemFromStandaloneHost(h inventory.Host) HostItem {
 		item.Tags = append(item.Tags, t.String())
 	}
 	return item
+}
+
+// BuildOpenSSHVirtualHostItems 将只读 OpenSSH 虚拟主机列表投影为严格只读 HostItem（CanMutate()==false），
+// 自动剔除已被本地托管资产（NodeID / Node.Aliases / HostID / Host.Aliases）遮蔽的同名别名，严格维护托管优先。
+func BuildOpenSSHVirtualHostItems(vhs []engine.OpenSSHVirtualHost, existing []HostItem) []HostItem {
+	if len(vhs) == 0 {
+		return nil
+	}
+	shadowed := collectShadowedNames(existing)
+	out := make([]HostItem, 0, len(vhs))
+	seen := make(map[string]bool, len(vhs))
+	for _, vh := range vhs {
+		if !vh.IsValid() {
+			continue
+		}
+		alias := strings.TrimSpace(vh.Alias())
+		if alias == "" || shadowed[alias] || seen[alias] {
+			continue
+		}
+		seen[alias] = true
+		item := HostItem{
+			NodeID:           alias,
+			TargetSpec:       alias,
+			Origin:           option.OriginOpenSSHVirtual.String(),
+			Description:      vh.SourceFile(),
+			IsOpenSSHVirtual: true,
+		}
+		if ep, ok := vh.Endpoint().Get(); ok && ep.IsValid() {
+			item.Endpoint = ep.String()
+		}
+		if u, ok := vh.User().Get(); ok && u.IsValid() {
+			item.User = u.String()
+		}
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b HostItem) int {
+		return cmp.Or(cmp.Compare(a.NodeID, b.NodeID), cmp.Compare(a.Endpoint, b.Endpoint))
+	})
+	return out
+}
+
+func collectShadowedNames(items []HostItem) map[string]bool {
+	out := make(map[string]bool, len(items)*2)
+	for _, h := range items {
+		if h.NodeID != "" {
+			out[h.NodeID] = true
+		}
+		if h.HostID != "" {
+			out[h.HostID] = true
+		}
+		for _, a := range h.Aliases {
+			out[a] = true
+		}
+		for _, a := range h.HostAliases {
+			out[a] = true
+		}
+	}
+	return out
+}
+
+// MergeHostItems 将托管主机列表与只读 OpenSSH 虚拟主机列表按“托管优先、各自有序”合并。
+func MergeHostItems(managed, virtual []HostItem) []HostItem {
+	if len(virtual) == 0 {
+		return managed
+	}
+	out := make([]HostItem, 0, len(managed)+len(virtual))
+	out = append(out, managed...)
+	out = append(out, virtual...)
+	return out
 }
 
 // extractAuthMeta 穷尽匹配封闭 AuthMethod 和类型，仅提取非敏感的表单回填元数据。

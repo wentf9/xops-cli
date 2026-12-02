@@ -2,6 +2,9 @@ package option
 
 import (
 	"slices"
+	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -41,6 +44,87 @@ func (h HopTarget) AppendText(b []byte) ([]byte, error) {
 }
 func (h HopTarget) MarshalText() ([]byte, error)  { return h.AppendText(nil) }
 func (h *HopTarget) UnmarshalText(t []byte) error { return um(h, t, ParseHopTarget) }
+
+// WithHost 返回替换跳板主机名但严格保持原 User() 与 Port() 不变的新 HopTarget（禁止借 newHost 注入 @/端口/任意 Unicode 空白；无效零值失败关闭）。
+func (h HopTarget) WithHost(newHost string) (HopTarget, error) {
+	if !h.valid || newHost == "" || strings.ContainsRune(newHost, '@') || strings.ContainsFunc(newHost, unicode.IsSpace) {
+		return HopTarget{}, ErrInvalidProxyRoute
+	}
+	var b strings.Builder
+	if h.user != "" {
+		b.WriteString(h.user)
+		b.WriteByte('@')
+	}
+	if strings.ContainsRune(newHost, ':') && !strings.HasPrefix(newHost, "[") {
+		b.WriteByte('[')
+		b.WriteString(newHost)
+		b.WriteByte(']')
+	} else {
+		b.WriteString(newHost)
+	}
+	if h.port != 0 {
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(int(h.port)))
+	}
+	rewritten, err := ParseHopTarget(b.String())
+	if err != nil || rewritten.user != h.user || rewritten.port != h.port {
+		return HopTarget{}, ErrInvalidProxyRoute
+	}
+	return rewritten, nil
+}
+
+// RewriteProxyJumpHops 按纯映射函数 rewrite 重写 *ProxyJumpChain 中的跳板主机名，
+// 完整保留每跳的 user@、:port 以及可能被遮蔽的 ProxyCommand 槽位；非跳板链原样返回 changed=false。
+func RewriteProxyJumpHops(route ProxyRoute, rewrite func(host string) (string, bool)) (ProxyRoute, bool, error) {
+	if rewrite == nil {
+		return route, false, nil
+	}
+	switch v := route.(type) {
+	case nil, *ProxyUnset, *ProxyDisabled, *ProxyCommandSpec:
+		return route, false, nil
+	case *ProxyJumpChain:
+		return rewriteJumpChainHops(v, rewrite)
+	default:
+		return nil, false, ErrInvalidProxyRoute
+	}
+}
+
+func rewriteJumpChainHops(v *ProxyJumpChain, rewrite func(host string) (string, bool)) (ProxyRoute, bool, error) {
+	if !v.IsValid() {
+		return nil, false, ErrInvalidProxyRoute
+	}
+	orig := v.hops.Slice()
+	next := make([]HopTarget, len(orig))
+	changed := false
+	for i, hop := range orig {
+		rewritten, hopChanged, err := rewriteSingleHopTarget(hop, rewrite)
+		if err != nil {
+			return nil, false, err
+		}
+		next[i] = rewritten
+		changed = changed || hopChanged
+	}
+	if !changed {
+		return v, false, nil
+	}
+	ne, err := algebraic.NonEmptyFromSlice(next)
+	if err != nil {
+		return nil, false, err
+	}
+	return &ProxyJumpChain{hops: ne, cmdSlot: v.cmdSlot, cmdValue: v.cmdValue}, true, nil
+}
+
+func rewriteSingleHopTarget(hop HopTarget, rewrite func(host string) (string, bool)) (HopTarget, bool, error) {
+	target, ok := rewrite(hop.Host())
+	if !ok || target == hop.Host() {
+		return hop, false, nil
+	}
+	rewritten, err := hop.WithHost(target)
+	if err != nil {
+		return HopTarget{}, false, err
+	}
+	return rewritten, !rewritten.Equal(hop), nil
+}
 
 // SanitizedCmd 表示经单行与安全字符校验的命令模板（ProxyCommand / LocalCommand）；零值恒无效。
 //

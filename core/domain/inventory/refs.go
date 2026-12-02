@@ -22,10 +22,13 @@ type AssetRefLocation uint8
 type SecretRefLocation uint8
 
 const (
-	AssetRefLocationInvalid AssetRefLocation = iota // 无效资产引用位置（零值失败关闭）
-	AssetRefNodeHost                                // Node.HostRef -> Host
-	AssetRefNodeIdentity                            // Node.IdentityRef -> Identity
-	AssetRefNodeProxyJump                           // Node.ProxyJump -> Node/Alias
+	AssetRefLocationInvalid  AssetRefLocation = iota // 无效资产引用位置（零值失败关闭）
+	AssetRefNodeHost                                 // Node.HostRef -> Host
+	AssetRefNodeIdentity                             // Node.IdentityRef -> Identity
+	AssetRefNodeProxyJump                            // Node.ProxyJump -> Node/Alias
+	AssetRefNodeParent                               // OriginAdHoc.ParentNode -> Node
+	AssetRefGlobalProxyJump                          // 顶层全局 options.proxy -> Node/Alias
+	AssetRefOpenSSHProxyJump                         // 只读 ~/.ssh/config ProxyJump -> Node/Alias
 )
 
 const (
@@ -40,15 +43,17 @@ const (
 
 // ParseAssetRefLocation 与 ParseSecretRefLocation 严格解析规范小写引用位置文本。
 func ParseAssetRefLocation(raw string) (AssetRefLocation, error) {
-	return invgraph.ParseEnumByName(raw, AssetRefNodeHost, AssetRefNodeProxyJump, AssetRefLocationInvalid, AssetRefLocation.String, ErrInvalidGraph)
+	return invgraph.ParseEnumByName(raw, AssetRefNodeHost, AssetRefOpenSSHProxyJump, AssetRefLocationInvalid, AssetRefLocation.String, ErrInvalidGraph)
 }
 func ParseSecretRefLocation(raw string) (SecretRefLocation, error) {
 	return invgraph.ParseEnumByName(raw, SecretLocAuthPassword, SecretLocPending, SecretLocInvalid, SecretRefLocation.String, ErrInvalidGraph)
 }
-func (l AssetRefLocation) IsValid() bool { return l >= AssetRefNodeHost && l <= AssetRefNodeProxyJump }
-func (l AssetRefLocation) IsZero() bool  { return l == AssetRefLocationInvalid }
+func (l AssetRefLocation) IsValid() bool {
+	return l >= AssetRefNodeHost && l <= AssetRefOpenSSHProxyJump
+}
+func (l AssetRefLocation) IsZero() bool { return l == AssetRefLocationInvalid }
 func (l AssetRefLocation) String() string {
-	return invgraph.EnumName(uint8(l), "invalid", "invalid", "node_host", "node_identity", "node_proxy_jump")
+	return invgraph.EnumName(uint8(l), "invalid", "invalid", "node_host", "node_identity", "node_proxy_jump", "node_parent", "global_proxy_jump", "openssh_proxy_jump")
 }
 func (l AssetRefLocation) AppendText(b []byte) ([]byte, error) {
 	return invgraph.AppendValidText(b, l.IsValid(), l.String(), ErrInvalidGraph)
@@ -73,10 +78,11 @@ func (l *SecretRefLocation) UnmarshalText(b []byte) error {
 // AssetReference、SecretReference、PendingSecretRef 与 GraphSpec 描述资产与凭据引用检查模型。
 type (
 	AssetReference struct {
-		Location AssetRefLocation `json:"location"`
-		FromNode NodeID           `json:"from_node"`
-		Target   string           `json:"target"`
-		ViaAlias string           `json:"via_alias,omitzero"`
+		Location     AssetRefLocation `json:"location"`
+		FromNode     NodeID           `json:"from_node,omitzero"`
+		FromExternal string           `json:"from_external,omitzero"`
+		Target       string           `json:"target"`
+		ViaAlias     string           `json:"via_alias,omitzero"`
 	}
 	SecretReference struct {
 		Location SecretRefLocation `json:"location"`
@@ -133,6 +139,9 @@ func NewGraph(spec GraphSpec) (Graph, error) {
 	if err != nil {
 		return Graph{}, err
 	}
+	if err := validateAdHocParentNodes(nodes); err != nil {
+		return Graph{}, err
+	}
 	maxDepth := pickIf(spec.MaxJumpDepth == 0, DefaultMaxJumpDepth, spec.MaxJumpDepth)
 	if _, err := ValidateProxyDAG(nodes, spec.OpenSSHNodes, maxDepth); err != nil {
 		return Graph{}, err
@@ -174,6 +183,30 @@ func validateAndSortNodes(raw []Node, hosts map[HostID]bool, idents map[Identity
 		func(a, b Node) int { return a.id.Compare(b.id) },
 		ErrInvalidNode, ErrMissingAssetRef,
 	)
+}
+
+func validateAdHocParentNodes(nodes []Node) error {
+	nodeSet := make(map[NodeID]bool, len(nodes))
+	for _, n := range nodes {
+		nodeSet[n.id] = true
+	}
+	for _, n := range nodes {
+		adHoc, ok := n.origin.(*OriginAdHoc)
+		if !ok {
+			continue
+		}
+		pid, hasParent := adHoc.ParentNode().Get()
+		if !hasParent {
+			continue
+		}
+		if pid.Equal(n.id) {
+			return domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "parent_node"))
+		}
+		if !nodeSet[pid] {
+			return domi18n.EF(ErrMissingAssetRef, domi18n.KeyInvNodeMissingAssetRef, domi18n.BoundStr("node", n.id.String()))
+		}
+	}
+	return nil
 }
 
 // Graph 只读访问器（全部返回防御性拷贝）。
@@ -218,7 +251,7 @@ func (g Graph) findDirectNodeRefs(idValid bool, loc AssetRefLocation, target str
 	var out []AssetReference
 	for _, n := range g.nodes {
 		if match(n) {
-			out = append(out, AssetReference{loc, n.id, target, ""})
+			out = append(out, AssetReference{Location: loc, FromNode: n.id, Target: target})
 		}
 	}
 	return out
@@ -236,15 +269,50 @@ func (g Graph) FindNodeReferences(id NodeID) []AssetReference {
 	var out []AssetReference
 	for _, n := range g.nodes {
 		appendNodeJumpRefs(n, id.String(), aliasSet, &out)
+		appendNodeParentRef(n, id, &out)
 	}
 	return out
 }
+
+// FindAliasReferences 查找全图中通过指定被移除别名（removedAliases）经 ProxyJump 引用 nodeID 的全部下游节点。
+func (g Graph) FindAliasReferences(nodeID NodeID, removedAliases []Alias) []AssetReference {
+	if !g.valid || !nodeID.IsValid() || len(removedAliases) == 0 {
+		return nil
+	}
+	removed := make(map[string]bool, len(removedAliases))
+	for _, a := range removedAliases {
+		if a.IsValid() {
+			removed[a.String()] = true
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	var out []AssetReference
+	for _, n := range g.nodes {
+		appendNodeJumpRefs(n, "", removed, &out)
+	}
+	for i := range out {
+		out[i].Target = nodeID.String()
+	}
+	return out
+}
+
 func appendNodeJumpRefs(n Node, targetID string, aliasSet map[string]bool, out *[]AssetReference) {
-	if jc, ok := n.EffectiveProxy().(*option.ProxyJumpChain); ok && jc.IsValid() {
+	if jc, ok := n.Proxy().(*option.ProxyJumpChain); ok && jc.IsValid() {
 		for _, hop := range jc.Hops().Slice() {
-			if h := hop.Host(); h == targetID || aliasSet[h] {
-				*out = append(*out, AssetReference{AssetRefNodeProxyJump, n.id, targetID, pickIf(h == targetID, "", h)})
+			h := hop.Host()
+			if (targetID != "" && h == targetID) || aliasSet[h] {
+				*out = append(*out, AssetReference{Location: AssetRefNodeProxyJump, FromNode: n.id, Target: targetID, ViaAlias: pickIf(h == targetID, "", h)})
 			}
+		}
+	}
+}
+
+func appendNodeParentRef(n Node, targetID NodeID, out *[]AssetReference) {
+	if adHoc, ok := n.origin.(*OriginAdHoc); ok {
+		if pid, has := adHoc.ParentNode().Get(); has && pid.Equal(targetID) {
+			*out = append(*out, AssetReference{Location: AssetRefNodeParent, FromNode: n.id, Target: targetID.String()})
 		}
 	}
 }

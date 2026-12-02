@@ -35,7 +35,7 @@ func RunTUI(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, i18n.EF(clikit.ErrNotConfigured, i18n.KeyCLIHookNotConfigured, i18n.Str("hook", "RunTUI")))
 	}
 	req := clikit.TUIStartRequest{
-		InitOptions:     rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy),
+		InitOptions:     rt.EffectiveInitOptionsFromCommon(parsed.common),
 		Locale:          rt.EffectiveLocale(),
 		InitialNode:     parsed.initialNode,
 		RefreshInterval: parsed.refresh,
@@ -137,7 +137,7 @@ func RunMCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	res := parsed.resolved
 	req := clikit.MCPStartRequest{
-		InitOptions:          rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy),
+		InitOptions:          rt.EffectiveInitOptionsFromCommon(parsed.common),
 		Locale:               rt.EffectiveLocale(),
 		Transport:            res.Transport.String(),
 		ListenAddr:           res.ListenAddr,

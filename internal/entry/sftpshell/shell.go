@@ -186,8 +186,10 @@ func (s *Shell) initSession(ctx context.Context) error {
 		s.resolvedTarget = s.preTarget
 	} else {
 		res, err := s.eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:     s.targetSpec,
-			CLIOptions: s.cliOptions,
+			Target:              s.targetSpec,
+			CLIOptions:          s.cliOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
 		})
 		if err != nil {
 			return err
@@ -258,7 +260,12 @@ func (s *Shell) remoteCall(stream *events.OperationStream) engine.RemoteCall {
 		}
 	}
 	return engine.RemoteCall{
-		TargetInput: engine.TargetInput{TargetSpec: s.targetSpec, CLIOptions: s.cliOptions},
+		TargetInput: engine.TargetInput{
+			TargetSpec:          s.targetSpec,
+			CLIOptions:          s.cliOptions,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+		},
 		CallOptions: engine.CallOptions{OperationStream: stream},
 	}
 }

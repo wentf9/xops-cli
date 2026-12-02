@@ -45,8 +45,8 @@ type Config struct {
 	HomeDir algebraic.Option[pathalg.LocalDir]
 	// MaxFileBytes 可选指定单个 known_hosts 文件的读取字节上限，<= 0 时默认 16 MiB。
 	MaxFileBytes int64
-	// SSHFPLookup 可选注入 DNS SSHFP 只读查询端口（仅信任 Authenticated==true 的 DNSSEC 记录）。
-	SSHFPLookup ports.SSHFPLookupPort
+	// DNSResolver 可选注入全仓统一网络 DNS 解析端口（用于 VerifyHostKeyDNS SSHFP 核验）。
+	DNSResolver ports.DNSResolverPort
 	// HashHostnames 为 true 时，RecordHostKey 以 OpenSSH |1|<salt>|<hmac-sha1> 哈希格式写入主机名。
 	HashHostnames bool
 	// Entropy 在 HashHostnames 为 true 时提供显式密码学随机字节，用于生成 20 字节哈希盐。
@@ -70,7 +70,7 @@ type KnownHostsDB struct {
 	defaultDest      pathalg.LocalRootedDest
 	homeDir          algebraic.Option[pathalg.LocalDir]
 	readLimits       ports.ReadLimits
-	sshfpLookup      ports.SSHFPLookupPort
+	dnsResolver      ports.DNSResolverPort
 	hashHostnames    bool
 	entropy          ports.Entropy
 	clock            ports.Clock
@@ -115,7 +115,7 @@ func NewKnownHostsDB(cfg Config) (*KnownHostsDB, error) {
 		defaultDest:      defaultDest,
 		homeDir:          cfg.HomeDir,
 		readLimits:       limits,
-		sshfpLookup:      cfg.SSHFPLookup,
+		dnsResolver:      cfg.DNSResolver,
 		hashHostnames:    cfg.HashHostnames,
 		entropy:          cfg.Entropy,
 		clock:            cfg.Clock,

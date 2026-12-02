@@ -328,9 +328,13 @@ type OriginalHostSpec struct {
 	canon algebraic.Option[netaddr.CanonicalHost]
 }
 
-// ParseOriginalHost 与 OriginalHostFromCanonical 构造原始主机/别名值对象。
+// ParseOriginalHost、ParseManagedOriginalHost 与 OriginalHostFromCanonical 构造原始主机/别名值对象。
 func ParseOriginalHost(raw string) (OriginalHostSpec, error) {
 	h, canon, err := optparse.ParseOriginalHostRaw(raw, ErrInvalidEndpoint)
+	return pickIf(err == nil, OriginalHostSpec{textToken{h, true}, canon}, OriginalHostSpec{}), err
+}
+func ParseManagedOriginalHost(raw string) (OriginalHostSpec, error) {
+	h, canon, err := optparse.ParseManagedOriginalHostRaw(raw, ErrInvalidEndpoint)
 	return pickIf(err == nil, OriginalHostSpec{textToken{h, true}, canon}, OriginalHostSpec{}), err
 }
 func OriginalHostFromCanonical(host netaddr.CanonicalHost) (OriginalHostSpec, error) {

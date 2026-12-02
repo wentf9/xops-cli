@@ -206,11 +206,11 @@ func runEndToEndSSHFPWiring(t *testing.T) {
 	base, _ := pathalg.ParseLocalDir(t.TempDir())
 	dir, _ := base.JoinComponent("ssh")
 	_ = osfs.NewScopedRootFS().EnsureRoot(dir, 0o700)
-	sshfp := sim.NewSimSSHFPLookup()
+	sshfp := sim.NewSimDNSResolver(nil)
 	db, err := hostkey.NewKnownHostsDB(hostkey.Config{
 		RootFS:      osfs.NewScopedRootFS(),
 		DefaultDir:  dir,
-		SSHFPLookup: sshfp,
+		DNSResolver: sshfp,
 	})
 	if err != nil {
 		t.Fatalf("NewKnownHostsDB: %v", err)

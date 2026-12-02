@@ -84,15 +84,32 @@ type RememberTargetClient interface {
 	RememberTarget(ctx context.Context, req engine.RememberTargetRequest) (engine.RememberTargetResult, error)
 }
 
+// InventoryNodeManageClient 为按别名查询节点/主机与单次 CAS 原子重命名节点的具名可选接口，
+// 保持既有 InventoryClient 零签名变更以兼容既有单测桩（*engine.Engine 原生实现）。
+type InventoryNodeManageClient interface {
+	LookupHost(ctx context.Context, idOrAlias string, req engine.InventoryQueryRequest) (inventory.Host, engine.Revision, error)
+	LookupNode(ctx context.Context, idOrAlias string, req engine.InventoryQueryRequest) (inventory.Node, engine.Revision, error)
+	RenameNode(ctx context.Context, req engine.RenameNodeRequest) (engine.RenameNodeResult, error)
+}
+
+// UnifiedResolverClient 为全仓统一资产寻址、多目标选择排除与 OpenSSH 虚拟主机列举的具名可选接口（*engine.Engine 原生实现）。
+type UnifiedResolverClient interface {
+	ResolveAssetRef(ctx context.Context, kind engine.AssetKind, idOrAlias string, req engine.InventoryQueryRequest) (engine.ResolvedAsset, engine.Revision, error)
+	ResolveSelection(ctx context.Context, req engine.SelectionRequest) (engine.SelectionResult, error)
+	ListOpenSSHVirtualHosts(ctx context.Context) ([]engine.OpenSSHVirtualHost, error)
+}
+
 // 编译期契约断言：确保 *engine.Engine 原生实现全部 P3 具名可选能力接口。
 var (
-	_ OperationStreamClient    = (*engine.Engine)(nil)
-	_ TransferBatchRelayClient = (*engine.Engine)(nil)
-	_ BatchTargetResolver      = (*engine.Engine)(nil)
-	_ InteractiveSSHClient     = (*engine.Engine)(nil)
-	_ VaultMaintenanceClient   = (*engine.Engine)(nil)
-	_ InventoryEnrollClient    = (*engine.Engine)(nil)
-	_ HostProbeClient          = (*engine.Engine)(nil)
-	_ DoctorFixClient          = (*engine.Engine)(nil)
-	_ RememberTargetClient     = (*engine.Engine)(nil)
+	_ OperationStreamClient     = (*engine.Engine)(nil)
+	_ TransferBatchRelayClient  = (*engine.Engine)(nil)
+	_ BatchTargetResolver       = (*engine.Engine)(nil)
+	_ InteractiveSSHClient      = (*engine.Engine)(nil)
+	_ VaultMaintenanceClient    = (*engine.Engine)(nil)
+	_ InventoryEnrollClient     = (*engine.Engine)(nil)
+	_ HostProbeClient           = (*engine.Engine)(nil)
+	_ DoctorFixClient           = (*engine.Engine)(nil)
+	_ RememberTargetClient      = (*engine.Engine)(nil)
+	_ InventoryNodeManageClient = (*engine.Engine)(nil)
+	_ UnifiedResolverClient     = (*engine.Engine)(nil)
 )

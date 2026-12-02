@@ -96,6 +96,22 @@ mcp:
     # token_file: ~/.xops/mcp.token
     # token_env: XOPS_MCP_TOKEN
 
+# 顶层统一 DNS 解析配置（优先级：--dns-server > XOPS_DNS_SERVERS > config.yaml dns > 系统 DNS）
+dns:
+  servers:                        # 支持 UDP（默认 :53）、tcp://、tls://（DoT，RFC 7858，可附 #sni）、https://（DoH，RFC 8484）
+    - "10.0.0.53"
+    - "tls://1.1.1.1:853#cloudflare-dns.com"
+    - "https://dns.corp.internal/dns-query"
+  routes:                         # 按域名后缀精准分流（最长标签后缀匹配，命中即权威失败关闭，绝不泄漏至其他服务器或系统 DNS）
+    - suffix: corp.internal
+      servers:
+        - "10.10.0.53:53"
+  search_domains:                 # 仅作用于单标签主机名的 A/AAAA 拨号解析，不扩展 CNAME 或多段 FQDN
+    - corp.internal
+  timeout: 3s                     # 单次 DNS 查询超时（范围 [100ms, 30s]，默认 3s）
+  fallback_to_system: true        # 全局 servers 均未命中时是否回退系统 DNS（默认 true；分流 routes 命中时强制不回退）
+  trust_ad: false                 # 是否采信应答 AD=1 标志用于 SSHFP（仅允许对 tls:///https:// 或回环 127.0.0.0/8、::1 生效）
+
 # Tier-3 XOps 全局 OpenSSH 选项层（支持完整 57 项 OpenSSH 选项）
 options:
   address_family: any             # any | inet | inet6
@@ -226,7 +242,7 @@ inventory:
 | 字段 | 类型 / 允许值 | 说明 |
 | --- | --- | --- |
 | `default_store` | `string` | 默认存储名称（若配置了 `stores`，必须为其键之一） |
-| `remember_prompted` | `always` \| `ask` \| `never` | 交互输入凭据后的默认记忆策略 |
+| `remember_prompted` | `always` \| `ask` \| `never` | 保留声明字段（经 Schema 强校验但当前版本默认零隐式写盘；显式持久化建档请使用 CLI `--remember` 或 `xops creds enroll-*`） |
 | `stores.<name>.kind` | `offline_aead` \| `os_keychain` \| `external_helper` \| `none` | 凭据后端类型（解码期严格按 `kind` 校验字段属主白名单，跨后端混填报错） |
 | `stores.<name>.path` | `string` | `offline_aead` 目录路径（默认 `~/.xops/vault`） |
 | `stores.<name>.unlock` | `passphrase` \| `key_file` | 仅 `offline_aead`：解锁模式（默认 `passphrase`；`key_file` 使用 HKDF-SHA-256 无头解锁） |
@@ -283,6 +299,20 @@ inventory:
 
 - `mcp.auth` 严格要求 `token_ref`、`token_file`、`token_env` **三选一互斥**，严禁明文 `token` 字段；生效优先级为 **`CLI flags > config.yaml mcp > 默认值`**。
 
+### `dns`（顶层统一自定义 DNS 配置）
+
+| 字段 | 类型 / 允许值 | 说明 |
+| --- | --- | --- |
+| `servers` | `[]string` | 全局自定义 DNS 服务器列表（按序轮询）：支持裸 `IP` / `IP:port` / `udp://`（自动 `TC=1` TCP 回退）、`tcp://`、`tls://host[:port][#sni]`（DoT，TLS 1.2+）、`https://host[:port][/path]`（DoH，RFC 8484，拒绝重定向与 `>65535B` 响应） |
+| `routes` | `[]RouteRule` | 分流规则列表（每项 `{ suffix, servers }`）：按标签边界最长后缀匹配（如 `corp.internal` 匹配 `web.corp.internal` 但不匹配 `badcorp.internal`），**命中即权威失败关闭**，绝不回退全局 `servers` 或系统 DNS |
+| `search_domains` | `[]string` | 仅在 `LookupIP` 单标签主机名查询时按序拼接尝试，不影响多段域名或 `CanonicalizeHostname` |
+| `timeout` | `Duration` | 单次查询超时，有效范围 `[100ms, 30s]`（默认 `3s`） |
+| `fallback_to_system` | `bool` | 未命中 `routes` 且全部 `servers` 失败/NXDOMAIN 时是否回退系统 DNS（默认 `true`） |
+| `trust_ad` | `bool` | 是否采信 DNS 应答 `AD=1` 位用于 `VerifyHostKeyDNS` SSHFP 核验（默认 `false`；即使设为 `true`，也仅对 TLS 加密传输或本机回环 IP 服务器生效） |
+
+- **运行期覆写优先级**：CLI `--dns-server <spec1,spec2>` > 环境变量 `XOPS_DNS_SERVERS` > `config.yaml` `dns:` > 系统 DNS；显式运行期覆写会清空 `routes` 以防止隐式泄露至旧分流规则，并在两轮规范化改写目标主机时自动触发 `INV-E2` 凭据剥离。
+- **全仓四级目标解析优先级**：**`本地托管资产（Managed） > OpenSSH 配置（OpenSSH） > 自定义 DNS（Custom DNS） > 系统 DNS（System DNS）`**。
+
 ### `options`（OpenSSH `OptionLayerDTO`，适用于顶层 Tier-3 与节点 Tier-2，共 57 项）
 
 - **端点与传输（8）**：`hostname`、`port`、`user`、`address_family`（`any|inet|inet6`）、`connect_timeout`、`server_alive_interval`、`server_alive_count_max`、`tcp_keep_alive`
@@ -295,13 +325,13 @@ inventory:
 
 > **诚实边界说明**：
 > - `local_forwards`/`remote_forwards`/`dynamic_forwards`/`tunnel`/`remote_command`/`local_command`/`fork_after_authentication` 仅在显式 CLI `ssh`/`tunnel`/`muxdaemon` 入口并取得对应 `gate` 能力令牌时激活，MCP/`ProbeShell`/SFTP/Playbook 绝不隐式触发。
-> - `canonicalize_*` 仅在启用 DNS 解析的 `openssh_virtual`/`openssh_derived` 与 CLI `ad_hoc` 路径下执行两轮规范化并冻结进 `SealedConnectionPlan`；`managed` 与 MCP 路径永不触发外发 DNS。
+> - `canonicalize_*` 在 `openssh_virtual`/`openssh_derived`、CLI `ad_hoc` 以及显式于节点 `node.options.canonicalize_hostname`（Tier-2）开启的 `managed` 节点路径下执行两轮规范化并冻结进 `SealedConnectionPlan`；未在 Tier-2 显式开启的 `managed` 节点（受 Tier-3/Tier-4 裁剪）与 MCP 路径不触发规范化 DNS。
 > - `tunnel: ethernet`（L2 TAP）当前明确返回 `ErrUnsupported`；L3 `point-to-point` 在 Linux/macOS 完整支持 OpenSSH 4 字节 AF 帧头互通。
 > - Windows 下为 `stream_local_bind_mask` 指定非属主掩码（允许组/其他用户位）会诚实 fail-closed 返回 `ErrUnsupported`（默认 `"0177"` 维持 Owner-Only DACL + SID 校验）。
 
 ### `inventory`（资产图关键字段）
 
-- **`inventory.hosts.<id>`**：`address`、`port`、`aliases`（字符串列表，支持多别名并参与全图唯一性校验）、`tags`、`description`。
+- **`inventory.hosts.<id>`**：`address`、`port`、`aliases`（字符串列表，支持多别名并参与全图唯一性校验与统一寻址）、`tags`（生效标签参与 `--tags`/`--exclude-tags` 与 `hosts list --tag`，与节点自身标签取并集 `Node.Tags ∪ Host.Tags`）、`description`。标识不变量 **`INV-ID1`**：`hosts` / `identities` / `nodes` 键名与全部 `aliases` 严禁为裸 IPv4/IPv6 或点分纯数字伪 IP 字面量，杜绝节点改 IP 后劫持旧 IP 流量。
 - **`inventory.identities.<id>.auth`**（封闭认证和类型）：
 
 | `kind` | 专属字段 | 约束 |
@@ -312,4 +342,4 @@ inventory:
 | `keyboard_interactive` | 必填非空 `rules` | 规则 `kind` 支持 `totp`（`totp_secret_ref`）、`secret_ref`、`command`（`command`/`args`/`timeout`）、`login_password` |
 | `composite` | 必填非空 `methods` | 组合多段子认证方法按序尝试 |
 
-- **`inventory.nodes.<id>`**：`host`、`identity`、`aliases`、`tags`、`proxy`、`execution`、`options`、`privilege`（`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }`——`prompt_pattern` **仅 `su`/`doas` 允许配置**，上限 256 字节 RE2，运行期施加 4 KiB 认证头有界窗口；`sudo`/`none`/`auto` 配置 `prompt_pattern` 失败关闭）、`privilege_password_ref`、`origin`、`description`。
+- **`inventory.nodes.<id>`**：`host`、`identity`、`aliases`、`tags`、`proxy`（节点代理唯一权威字段，持久化 `hops` 仅允许符号引用 `NodeID`/`NodeAlias`/OpenSSH 别名）、`execution`、`options`（严禁重复设置 `hostname`、`port`、`user`、`proxy`——四者由 `host`/`identity`/`node.proxy` 独占承载，顶层全局 `options` 不受此限）、`privilege`（`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }`——`prompt_pattern` **仅 `su`/`doas` 允许配置**，上限 256 字节 RE2，运行期施加 4 KiB 认证头有界窗口；`sudo`/`none`/`auto` 配置 `prompt_pattern` 失败关闭）、`privilege_password_ref`、`origin`（`OriginAdHoc.parent_node` 须指向图中存在的非自身节点）、`description`。

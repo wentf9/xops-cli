@@ -80,6 +80,7 @@ inventory.alias_conflict: "别名 {alias} 在 {first} 与 {second} 之间发生�
 inventory.hop_unknown: "节点 {node} 引用了未知跳板节点 {hop}"
 inventory.regex_compile_failed: "编译质询匹配正则表达式失败"
 inventory.node_missing_asset_ref: "节点 {node} 引用了不存在的主机或身份资产"
+inventory.node_option_forbidden: "node.options 禁止设置 {field}，请改用 host、identity 或 node.proxy 配置"
 
 # ---- 网络地址与端点（core/domain/netaddr） ----
 netaddr.invalid_host: "无效的网络主机地址"
@@ -224,3 +225,10 @@ security.escalation_reasons: "无效的作用域升级原因"
 # ---- ADR-020 Phase P1 领域凭据 OTPAuth ----
 secret.invalid_otpauth: "无效的 OTPAuth URI 规格"
 secret.invalid_base32: "无效的 RFC 4648 Base32 种子"
+
+# ---- 统一 DNS 与解析溯源领域（core/domain/dns） ----
+dns.invalid_server: "无效的 DNS 服务器规格"
+dns.invalid_route: "无效的 DNS 分流路由规则"
+dns.invalid_config: "无效的 DNS 配置"
+dns.invalid_trace: "无效的解析溯源轨迹"
+dns.nil_receiver: "反序列化接收者不能为空"

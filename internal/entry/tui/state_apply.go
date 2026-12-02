@@ -2,6 +2,7 @@ package tui
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -20,13 +21,69 @@ func (m *Model) applyInventoryLoaded(msg InventoryLoadedMsg) {
 	m.inventoryRev = msg.Revision
 	m.hosts = slices.Clone(msg.Hosts)
 	m.pruneSelectedNodes()
-	m.lastErr = nil
+	m.lastErr = msg.Warning
+	if !m.initialTargetApplied && m.initialTarget != "" {
+		if filtered := m.filteredHosts(); len(filtered) > 0 {
+			if idx := findInitialHostIndex(filtered, m.initialTarget); idx >= 0 {
+				m.selectedHost = idx
+				m.initialTargetApplied = true
+			}
+		}
+	}
 	m.clampHostSelection()
 	m.statusMsg = i18n.NewMessage(
 		i18n.KeyTUIStatusInventoryLoaded,
 		i18n.Int("count", len(m.hosts)),
 		i18n.BoundStr("rev", tuiview.PickStr(m.inventoryRev, "-")),
 	)
+}
+
+func findInitialHostIndex(hosts []HostItem, target string) int {
+	matchers := []func(HostItem) bool{
+		func(h HostItem) bool { return h.NodeID == target },
+		func(h HostItem) bool { return slices.Contains(h.Aliases, target) },
+		func(h HostItem) bool { return h.HostID == target },
+		func(h HostItem) bool { return slices.Contains(h.HostAliases, target) },
+		func(h HostItem) bool { return h.Endpoint == target || h.TargetSpec == target },
+		func(h HostItem) bool { return endpointHostMatches(h.Endpoint, target) },
+	}
+	for _, match := range matchers {
+		if idx := slices.IndexFunc(hosts, match); idx >= 0 {
+			return idx
+		}
+	}
+	return -1
+}
+
+// endpointHostMatches 将裸 IP/主机名（或方括号无端口 IPv6）与 `host:port` 端点的主机部分比对。
+func endpointHostMatches(endpoint, target string) bool {
+	if endpoint == "" || target == "" {
+		return false
+	}
+	host, ok := splitEndpointHost(endpoint)
+	if !ok {
+		return false
+	}
+	bare := strings.TrimSpace(target)
+	if strings.HasPrefix(bare, "[") && strings.HasSuffix(bare, "]") {
+		bare = bare[1 : len(bare)-1]
+	}
+	return bare != "" && strings.EqualFold(host, bare)
+}
+
+func splitEndpointHost(endpoint string) (string, bool) {
+	if strings.HasPrefix(endpoint, "[") {
+		closeIdx := strings.IndexByte(endpoint, ']')
+		if closeIdx <= 1 || closeIdx+2 >= len(endpoint) || endpoint[closeIdx+1] != ':' {
+			return "", false
+		}
+		return endpoint[1:closeIdx], true
+	}
+	colon := strings.LastIndexByte(endpoint, ':')
+	if colon <= 0 || colon+1 >= len(endpoint) || strings.IndexByte(endpoint[:colon], ':') >= 0 {
+		return "", false
+	}
+	return endpoint[:colon], true
 }
 
 func (m *Model) applyProjectionSnapshot(snap engine.ProjectionSnapshot) {

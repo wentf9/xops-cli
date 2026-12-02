@@ -78,6 +78,8 @@ uc.doctor.unknown_auth_method: "identity uses an unknown or invalid authenticati
 uc.doctor.private_key_inspect_failed: "failed to verify private key ({path})"
 uc.doctor.private_key_fp_mismatch: "encrypted private key fingerprint does not match configured binding"
 uc.doctor.legacy_config_detected: "legacy configuration file detected; run xops-migrate to migrate to v2"
+uc.doctor.node_id_endpoint_mismatch: "node ID contains stale endpoint or user token ({token}) that disagrees with current target ({endpoint})"
+uc.doctor.global_proxy_hop_missing: "global options.proxy jump hop {hop} does not match any managed node or OpenSSH host"
 
 # ---- Inventory Usecase (core/internal/usecase/inventory) ----
 uc.inventory.nil_context: "usecase/inventory: context must not be nil"
@@ -147,6 +149,12 @@ uc.inventory.canon_cname_hops: "CNAME chain for {host} exceeded maximum {limit} 
 uc.inventory.canon_invalid_target: "DNS canonicalization returned invalid hostname {target} for {host}"
 uc.inventory.canon_lookup_failed: "could not canonicalize host {host} under configured domains or CNAME rules"
 uc.inventory.canonicalize_failed: "usecase/inventory: hostname canonicalization failed"
+uc.inventory.ambiguous_target: "usecase/inventory: ambiguous target specification"
+uc.inventory.ambiguous_target_detail: "target {target} matches multiple managed nodes ({nodes}); specify an explicit node ID or alias"
+uc.inventory.rename_same_id: "new node ID {id} must differ from old node ID"
+uc.inventory.rename_pending_conflict: "node {node} has an active pending enrollment lease and cannot be renamed or deleted"
+uc.inventory.rename_policy_drift: "renaming node {old} to {new} weakens guardrail node_overrides protection"
+uc.inventory.stale_node_id_hint: "node {node} ID no longer matches target {endpoint}; consider renaming to {suggested}"
 
 # ---- Observability Usecase (core/internal/usecase/observability) ----
 uc.observability.nil_context: "usecase/observability: context must not be nil"

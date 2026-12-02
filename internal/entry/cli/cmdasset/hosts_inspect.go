@@ -33,7 +33,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 	if len(f.pos) != 1 || strings.TrimSpace(f.pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts resolve"), i18n.Int("count", 1), i18n.Str("usage", "<target>")))
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
@@ -43,6 +43,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 			Target:              f.pos[0],
 			CLIOptions:          f.cliOpts,
 			AllowDNSResolve:     f.resolveDNS,
+			ProbeDNSAddress:     f.resolveDNS,
 			AllowFullAdHocTier4: true,
 		})
 		if err != nil {
@@ -53,7 +54,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 }
 
 func parseHostsResolveFlags(args []string) (hostsResolveFlags, error) {
-	f := hostsResolveFlags{cliOpts: option.UnsetOptionLayer()}
+	f := hostsResolveFlags{cliOpts: option.UnsetOptionLayer(), resolveDNS: true}
 	cur := clikit.NewFlagCursor(args)
 	for cur.HasNext() {
 		done, err := parseHostsResolveToken(cur, &f)
@@ -83,6 +84,11 @@ func parseHostsResolveToken(cur *clikit.FlagCursor, f *hostsResolveFlags) (bool,
 		if name == "resolve-dns" {
 			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 			f.resolveDNS = v
+			return false, err
+		}
+		if name == "no-dns" {
+			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+			f.resolveDNS = !v
 			return false, err
 		}
 		return false, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
@@ -131,7 +137,7 @@ func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string)
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
@@ -165,7 +171,7 @@ func runHostsCheckSecretRefs(ctx context.Context, rt *clikit.Runtime, args []str
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {

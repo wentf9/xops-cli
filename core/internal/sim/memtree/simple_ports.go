@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -113,34 +112,6 @@ func (e *EnvPort) LookupLocalIdentity() (out ports.LocalIdentityInfo, err error)
 		return out, ports.ErrNotFound
 	}
 	return e.id, nil
-}
-
-// SSHFPLookup 实现 ports.SSHFPLookupPort 的确定性内存 DNS SSHFP 查询仿真器。
-//
-//xops:opaque
-//xops:failclosed
-type SSHFPLookup struct {
-	simpleBase
-	records map[string][]ports.SSHFPRecord
-}
-
-// NewSSHFPLookup 创建空白的 SSHFP 查询仿真器。
-func NewSSHFPLookup(notInitErr error) *SSHFPLookup {
-	return &SSHFPLookup{simpleBase: newSimpleBase(notInitErr), records: make(map[string][]ports.SSHFPRecord)}
-}
-func (s *SSHFPLookup) SetRecords(host netaddr.CanonicalHost, recs ...ports.SSHFPRecord) {
-	if host.IsValid() {
-		valid := slices.DeleteFunc(slices.Clone(recs), func(r ports.SSHFPRecord) bool { return !r.IsValid() })
-		s.withLock(func() { s.records[host.String()] = valid })
-	}
-}
-func (s *SSHFPLookup) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) ([]ports.SSHFPRecord, error) {
-	if err := s.check(ctx, "sshfp.lookup", host.IsValid()); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.records[host.String()]), nil
 }
 
 // TUNDevicePort 实现 ports.TUNDevicePort 的纯内存本机 TUN/TAP 虚拟网卡仿真器。

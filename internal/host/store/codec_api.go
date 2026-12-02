@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -19,6 +20,8 @@ type (
 	VaultConfigDTO     = yamlcodec.VaultConfigDTO
 	VaultStoreDTO      = yamlcodec.VaultStoreDTO
 	PolicyConfigDTO    = yamlcodec.PolicyConfigDTO
+	DNSConfigDTO       = yamlcodec.DNSConfigDTO
+	DNSRouteDTO        = yamlcodec.DNSRouteDTO
 	NodeOverrideDTO    = yamlcodec.NodeOverrideDTO
 	GuardrailConfigDTO = yamlcodec.GuardrailConfigDTO
 	MCPConfigDTO       = yamlcodec.MCPConfigDTO
@@ -104,4 +107,14 @@ func DecodePrivilegePolicyDTO(dto *PrivilegePolicyDTO) (algebraic.Option[invento
 // EncodePrivilegePolicyDTO 将可选不可变 inventory.PrivilegePolicy 无损编码为 YAML DTO。
 func EncodePrivilegePolicyDTO(opt algebraic.Option[inventory.PrivilegePolicy]) *PrivilegePolicyDTO {
 	return yamlcodec.EncodePrivilegePolicyDTO(opt)
+}
+
+// DecodeDNSConfigDTO 将可选 YAML DNSConfigDTO 解码为不可变 core/domain/dns.Config。
+func DecodeDNSConfigDTO(dto *DNSConfigDTO) (domdns.Config, error) {
+	return yamlcodec.DecodeDNSConfigDTO(dto)
+}
+
+// EncodeDNSConfigDTO 将不可变 core/domain/dns.Config 无损编码为 YAML DNSConfigDTO。
+func EncodeDNSConfigDTO(cfg domdns.Config) (*DNSConfigDTO, error) {
+	return yamlcodec.EncodeDNSConfigDTO(cfg)
 }

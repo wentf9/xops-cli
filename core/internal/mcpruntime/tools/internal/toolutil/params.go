@@ -24,6 +24,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -278,46 +279,7 @@ func (b *BoundedBuffer) String() string { return b.buf.String() }
 // Truncated 报告输出是否发生过截断。
 func (b *BoundedBuffer) Truncated() bool { return b.truncated }
 
-// SynthesizeTargetNodeID 为批量/Playbook 目标构造确定性合法的 inventory.NodeID：
-// 托管目标直接解析真实 NodeID；IPv6 或非默认端口 AdHoc 目标按末跳规范化端点合成无冲突合法标识。
+// SynthesizeTargetNodeID 委托全仓唯一解析层 resolver.SynthesizeTargetNodeID 构造确定性合法的 inventory.NodeID。
 func SynthesizeTargetNodeID(rawID string, kind option.OriginKind, connPlan plan.SealedConnectionPlan) (inventory.NodeID, error) {
-	if kind == option.OriginManaged {
-		return inventory.ParseNodeID(rawID)
-	}
-	hops := connPlan.Hops().Slice()
-	if len(hops) == 0 {
-		return inventory.ParseNodeID(rawID)
-	}
-	ep := hops[len(hops)-1].Endpoint()
-	if kind == option.OriginOpenSSHVirtual || ep.Port() == 22 {
-		if nid, err := inventory.ParseNodeID(rawID); err == nil {
-			return nid, nil
-		}
-	}
-	sanitized := sanitizeEndpointHostForID(ep.Host().String())
-	if len(sanitized) > 64 {
-		dig := strings.TrimPrefix(security.DigestBytes([]byte(ep.String())).String(), "sha256:")
-		sanitized = sanitized[:51] + "-" + dig[:12]
-	}
-	return inventory.ParseNodeID("adhoc-" + sanitized + "-" + strconv.Itoa(int(ep.Port())))
-}
-
-func sanitizeEndpointHostForID(host string) string {
-	var b strings.Builder
-	b.Grow(len(host))
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
-			b.WriteByte(c)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	if b.Len() == 0 {
-		return "host"
-	}
-	return b.String()
+	return resolver.SynthesizeTargetNodeID(rawID, kind, connPlan)
 }

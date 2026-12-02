@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -28,13 +29,14 @@ const (
 type ResolvedPolicyConfig struct {
 	Profile          engine.PolicyProfile
 	Guardrail        engine.GuardrailConfig
+	DNSConfig        domdns.Config
 	GlobalOptions    option.OptionLayer
 	DefaultExecution algebraic.Option[execution.LaunchProfile]
 	AuditRootDir     pathalg.LocalDir
 	AuditFileOpt     algebraic.Option[pathalg.LocalRootedDest]
 }
 
-// ResolveDocumentConfig 将持久化 YAML vNext ConfigDocument 解码为运行期全局选项、默认执行配置、
+// ResolveDocumentConfig 将持久化 YAML vNext ConfigDocument 解码为运行期统一 DNS 配置、全局选项、默认执行配置、
 // 生效 PolicyProfile、GuardrailConfig 与受控审计日志存储位置。
 func ResolveDocumentConfig(
 	doc store.ConfigDocument,
@@ -42,6 +44,10 @@ func ResolveDocumentConfig(
 	mode RuntimeMode,
 	stateDir, homeDir pathalg.LocalDir,
 ) (ResolvedPolicyConfig, error) {
+	dnsCfg, err := decodeDNSConfig(doc.DNS)
+	if err != nil {
+		return ResolvedPolicyConfig{}, err
+	}
 	globalOpts, err := decodeGlobalOptions(doc.Options)
 	if err != nil {
 		return ResolvedPolicyConfig{}, err
@@ -65,11 +71,21 @@ func ResolveDocumentConfig(
 	return ResolvedPolicyConfig{
 		Profile:          profile,
 		Guardrail:        guardrail,
+		DNSConfig:        dnsCfg,
 		GlobalOptions:    globalOpts,
 		DefaultExecution: defaultExec,
 		AuditRootDir:     auditRoot,
 		AuditFileOpt:     auditFileOpt,
 	}, nil
+}
+
+func decodeDNSConfig(dto *store.DNSConfigDTO) (domdns.Config, error) {
+	cfg, err := store.DecodeDNSConfigDTO(dto)
+	if err != nil {
+		var zero domdns.Config
+		return zero, i18n.Wrap(err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "dns"))
+	}
+	return cfg, nil
 }
 
 func decodeDefaultExecution(dto *store.LaunchProfileDTO) (algebraic.Option[execution.LaunchProfile], error) {

@@ -34,24 +34,44 @@ func ParsePlainHostOrAlias(h, full string, baseErr error) (string, error) {
 }
 
 func isNumericIPLike(h string) bool {
-	for seg := range strings.SplitSeq(h, ".") {
-		if !isNumericOrHexSeg(seg) {
-			return false
+	if strings.ContainsRune(h, '.') {
+		for seg := range strings.SplitSeq(h, ".") {
+			if !isNumericOrHexSeg(seg) {
+				return false
+			}
 		}
+		return true
 	}
-	return true
+	return isHexSeg(h) || isInetAtonDecimal(h)
 }
 
 func isNumericOrHexSeg(seg string) bool {
-	if seg == "" {
+	return seg != "" && (isHexSeg(seg) || IsAllASCIIDigits(seg))
+}
+
+func isHexSeg(seg string) bool {
+	if len(seg) <= 2 || seg[0] != '0' || (seg[1] != 'x' && seg[1] != 'X') {
 		return false
 	}
-	if len(seg) > 2 && seg[0] == '0' && (seg[1] == 'x' || seg[1] == 'X') {
-		return strings.IndexFunc(seg[2:], func(r rune) bool {
-			return (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F')
-		}) < 0
+	return strings.IndexFunc(seg[2:], func(r rune) bool {
+		return (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F')
+	}) < 0
+}
+
+// isInetAtonDecimal 与 invgraph.IsBareIPLiteral 共享单一权威边界：拦截前导零八进制与 >= 65536 的 inet_aton 大整数（如 2130706433），
+// 统一放行 1..65535 的短十进制托管节点/主机符号别名（如 "1"、"2"、"39"、"10039"；其 CanonicalHost 恒为 None 绝不可直拨）。
+func isInetAtonDecimal(h string) bool {
+	if !IsAllASCIIDigits(h) {
+		return false
 	}
-	return IsAllASCIIDigits(seg)
+	if h[0] == '0' || len(h) > 5 {
+		return true
+	}
+	n := 0
+	for i := range len(h) {
+		n = n*10 + int(h[i]-'0')
+	}
+	return n > 65535
 }
 
 // ParseHopTargetRaw 校验并规范化单个 ProxyJump 跳板目标（[user@]host[:port]），返回 (user, host, canonical, port, err)。

@@ -145,9 +145,13 @@ func ParseOptionalRevision(raw string) (algebraic.Option[engine.Revision], error
 	return algebraic.Some(rev), nil
 }
 
-// ParseTagsCSV 解析逗号分隔的资产标签列表并追加至 dst。
-func ParseTagsCSV(raw string, dst *[]inventory.Tag) error {
-	for _, item := range clikit.SplitCSV(raw) {
+// ParseTagsCSV 严格解析逗号分隔的非空资产标签列表并追加至 dst。
+func ParseTagsCSV(flagName, raw string, dst *[]inventory.Tag) error {
+	items, err := clikit.ParseNonEmptyCSV(flagName, raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
 		tag, err := inventory.ParseTag(item)
 		if err != nil {
 			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldTag)), i18n.BoundStr("value", item))
@@ -157,9 +161,13 @@ func ParseTagsCSV(raw string, dst *[]inventory.Tag) error {
 	return nil
 }
 
-// ParseAliasesCSV 解析逗号分隔的节点别名列表并追加至 dst。
-func ParseAliasesCSV(raw string, dst *[]inventory.Alias) error {
-	for _, item := range clikit.SplitCSV(raw) {
+// ParseAliasesCSV 严格解析逗号分隔的非空节点或主机别名列表并追加至 dst。
+func ParseAliasesCSV(flagName, raw string, dst *[]inventory.Alias) error {
+	items, err := clikit.ParseNonEmptyCSV(flagName, raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
 		a, err := inventory.ParseAlias(item)
 		if err != nil {
 			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldAlias)), i18n.BoundStr("value", item))
@@ -218,21 +226,4 @@ func NewVaultSecretPrompt(titleID, bodyID domi18n.MessageID, subject string) (en
 		TitleMessage: algebraic.Some(titleMsg),
 		BodyMessage:  algebraic.Some(bodyMsg),
 	})
-}
-
-// FilterNodesByTag 按精确标签名过滤节点切片；filterTag 为空时原样返回。
-func FilterNodesByTag(nodes []inventory.Node, filterTag string) []inventory.Node {
-	if filterTag == "" {
-		return nodes
-	}
-	var out []inventory.Node
-	for _, n := range nodes {
-		for _, t := range n.Tags() {
-			if t.String() == filterTag {
-				out = append(out, n)
-				break
-			}
-		}
-	}
-	return out
 }

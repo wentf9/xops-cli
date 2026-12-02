@@ -18,6 +18,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -44,8 +45,9 @@ type ServiceConfig struct {
 	Importers                []ports.FormatImporter
 	KnownStores              []string
 	DefaultEnrollTTL         algebraic.Duration
-	CanonicalResolver        ports.CanonicalResolverPort // 可选：ADR-019 E1 有界两轮 DNS 规范化解析端口（nil 时零 DNS 调用）
-	DiagnosticSink           ports.DiagnosticSink        // 可选：ADR-019 C3 无锁脱敏诊断输出接收端口（nil 时零开销）
+	DNSResolver              ports.DNSResolverPort // 可选：全仓统一网络 DNS 解析端口（自定义 DNS → 系统 DNS）
+	HasDNSOverride           bool                  // 是否启用运行期 --dns-server / XOPS_DNS_SERVERS 覆写（联动 INV-E2 凭据防线）
+	DiagnosticSink           ports.DiagnosticSink  // 可选：ADR-019 C3 无锁脱敏诊断输出接收端口（nil 时零开销）
 }
 
 // Service 是 XOps v2 全量资产管理、目标解析与首连登记用例服务；
@@ -74,10 +76,12 @@ type Service struct {
 	knownStores              []string
 	hasKnownStores           bool
 	defaultEnrollTTL         algebraic.Duration
-	canonicalResolver        ports.CanonicalResolverPort
+	dnsResolver              ports.DNSResolverPort
+	hasDNSOverride           bool
 	diagSink                 ports.DiagnosticSink
 	pendingMu                sync.Mutex
 	activePins               map[security.OperationID][]inventory.PendingSecretRef
+	activeEnrollNodes        map[security.OperationID]inventory.NodeID
 	valid                    bool
 }
 
@@ -99,7 +103,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	importers, err := invresolve.BuildImporterRegistry(cfg.Importers)
 	var knownStores []string
 	if err == nil {
-		knownStores, err = normalizeKnownStores(cfg.KnownStores)
+		knownStores, err = credential.NormalizeKnownStores(cfg.KnownStores, ErrInvalidConfig)
 	}
 	if err != nil {
 		return nil, err
@@ -111,9 +115,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		vaultControlRouter: cfg.VaultControlRouter,
 		keySigner:          cfg.KeySigner, interaction: cfg.Interaction, credSvc: cfg.Credential, clock: cfg.Clock, entropy: cfg.Entropy,
 		importers: importers, knownStores: knownStores, hasKnownStores: cfg.KnownStores != nil,
-		defaultEnrollTTL:  invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
-		canonicalResolver: cfg.CanonicalResolver, diagSink: cfg.DiagnosticSink,
-		activePins: make(map[security.OperationID][]inventory.PendingSecretRef), valid: true,
+		defaultEnrollTTL: invresolve.PickIf(cfg.DefaultEnrollTTL.IsZero(), algebraic.FromStdDuration(defaultPendingEnrollTTL), cfg.DefaultEnrollTTL),
+		dnsResolver:      cfg.DNSResolver, hasDNSOverride: cfg.HasDNSOverride,
+		diagSink:          cfg.DiagnosticSink,
+		activePins:        make(map[security.OperationID][]inventory.PendingSecretRef),
+		activeEnrollNodes: make(map[security.OperationID]inventory.NodeID), valid: true,
 	}
 	if svc.credSvc == nil && svc.gate != nil && svc.vault != nil && svc.clock != nil && svc.entropy != nil {
 		if svc.credSvc, err = credential.NewService(credential.ServiceConfig{
@@ -164,14 +170,22 @@ func (s *Service) mergePendingRefsExcluding(exclude security.OperationID, extra 
 	return out, nil
 }
 
-func (s *Service) requireStoreAndGate(ctx context.Context, risk algebraic.Option[security.RiskLevel]) error {
+func (s *Service) checkCtxReady(ctx context.Context) error {
 	switch {
 	case s == nil || !s.valid:
 		return ErrServiceNotInitialized
 	case ctx == nil:
 		return ErrNilContext
-	case ctx.Err() != nil:
+	default:
 		return ctx.Err()
+	}
+}
+
+func (s *Service) requireStoreAndGate(ctx context.Context, risk algebraic.Option[security.RiskLevel]) error {
+	if err := s.checkCtxReady(ctx); err != nil {
+		return err
+	}
+	switch {
 	case s.store == nil:
 		return ErrStoreUnavailable
 	case s.gate == nil:
@@ -200,12 +214,14 @@ func runInspect[T any](ctx context.Context, s *Service, action, summary string, 
 }
 
 //xops:syncclosure
-func runMutate[T any](ctx context.Context, s *Service, action, nodeID, summary string, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission], stream *events.OperationStream, fn func(context.Context, security.TraceID, security.OperationID) (T, string, string, error)) (out T, err error) {
+func runMutate[T any](ctx context.Context, s *Service, action, nodeID string, params map[string]string, summary string, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission], stream *events.OperationStream, fn func(context.Context, security.TraceID, security.OperationID) (T, string, string, error)) (out T, err error) {
 	defer closeIfNonNil(stream)
 	if err = s.requireStoreAndGate(ctx, risk); err != nil {
 		return out, err
 	}
-	gateReq, err := credential.BuildGateRequest[security.CapMutate](security.CapabilityMutate, toolInventory, action, nodeID, nil, risk.OrElse(security.RiskModerate), summary, approval, stream)
+	// 单调风险下界（Join-Semilattice）：资产写操作固有风险至少为 RiskModerate，调用方仅可抬升至 RiskDangerous，绝不可降级为 RiskSafe 绕过审批。
+	effRisk := security.RiskModerate.Join(risk.OrElse(security.RiskSafe))
+	gateReq, err := credential.BuildGateRequest[security.CapMutate](security.CapabilityMutate, toolInventory, action, nodeID, params, effRisk, summary, approval, stream)
 	if err != nil {
 		return out, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
@@ -218,15 +234,8 @@ func runMutate[T any](ctx context.Context, s *Service, action, nodeID, summary s
 	return out, err
 }
 
-func (s *Service) collectOpenSSHJumpNodes(ctx context.Context) ([]inventory.OpenSSHJumpNode, error) {
-	if s.openSSH == nil {
-		return nil, nil
-	}
-	vhs, err := s.openSSH.ListVirtualHosts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return invresolve.VirtualHostsToJumpNodes(vhs)
+func (s *Service) collectOpenSSHJumpNodes(ctx context.Context, nodeSets ...[]inventory.Node) ([]inventory.OpenSSHJumpNode, error) {
+	return invmutate.CollectExpandedOpenSSHJumpNodes(ctx, s.openSSH, s.globalOptions.Proxy(), nodeSets...)
 }
 
 // resolveAuthoritativeKnownStores 查询并聚合实时权威凭据存储白名单（knownStores ∪ vaultControl ∪ vaultControlRouter）：
@@ -239,23 +248,15 @@ func (s *Service) resolveAuthoritativeKnownStores(ctx context.Context, base inve
 		fallback := base.KnownStores()
 		return fallback, len(fallback) > 0, nil
 	}
-	vaultStores, err := s.collectLiveVaultKnownStores(ctx)
+	vaultStores, err := credential.CollectLiveVaultKnownStores(ctx, s.vaultControl, s.vaultControlRouter)
 	if err != nil {
-		return nil, true, err
+		return nil, true, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
 	}
 	return credential.MergeSortedUniqueStrings(s.knownStores, vaultStores), true, nil
 }
 
-func (s *Service) collectLiveVaultKnownStores(ctx context.Context) ([]string, error) {
-	out, err := credential.CollectLiveVaultKnownStores(ctx, s.vaultControl, s.vaultControlRouter)
-	if err != nil {
-		return nil, domi18n.Wrap(err, domi18n.KeyUCInvQueryStoresFailed)
-	}
-	return out, nil
-}
-
 func (s *Service) buildValidatedGraph(ctx context.Context, base inventory.Graph, hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) (inventory.Graph, error) {
-	openSSH, err := s.collectOpenSSHJumpNodes(ctx)
+	openSSH, err := s.collectOpenSSHJumpNodes(ctx, nodes)
 	if err != nil {
 		return invresolve.ZeroVal[inventory.Graph](), err
 	}
@@ -311,6 +312,18 @@ func (s *Service) commitGraphCAS(ctx context.Context, baseRev ports.Revision, ne
 	}
 }
 
-func normalizeKnownStores(raw []string) ([]string, error) {
-	return credential.NormalizeKnownStores(raw, ErrInvalidConfig)
+func (s *Service) buildMutationGuardInput(openSSH []inventory.OpenSSHJumpNode) invmutate.GuardInput {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return invmutate.BuildGuardInput(s.gate, s.globalOptions.Proxy(), openSSH, s.activeEnrollNodes)
+}
+
+func (s *Service) setActiveEnrollNode(leaseID security.OperationID, nodeID inventory.NodeID, active bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if !active || !nodeID.IsValid() {
+		delete(s.activeEnrollNodes, leaseID)
+		return
+	}
+	s.activeEnrollNodes[leaseID] = nodeID
 }

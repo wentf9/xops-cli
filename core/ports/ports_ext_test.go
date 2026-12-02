@@ -83,11 +83,12 @@ func TestCompileTimeInterfaceContracts(t *testing.T) {
 	)
 	// 编译期锚定 ADR-019 全部具名可选扩展接口，杜绝未来误改方法签名。
 	var (
-		_ ports.CanonicalResolverPort
+		_ ports.DNSResolverPort
 		_ ports.DiagnosticSink
 		_ ports.SuspendableTerminalHandle
 		_ ports.NativeTTYFDProvider
 		_ ports.CanonicalOpenSSHConfigSource
+		_ ports.MatchingOpenSSHConfigSource
 		_ ports.SecretPromptCapable
 		_ ports.SubsystemRemoteSession
 		_ ports.MuxInspectPort

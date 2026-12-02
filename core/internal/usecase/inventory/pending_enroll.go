@@ -197,10 +197,14 @@ func (s *Service) runPendingEnrollmentScope(ctx context.Context, leaseID securit
 	if err = lease.driveNew(ctx, false, func() (fsm.PendingEnrollInput, error) { return fsm.EnrollInputStage(enrollCtx) }); err != nil {
 		return res, err
 	}
+	s.setActiveEnrollNode(leaseID, req.Node.ID(), true)
 	returnedNormally := false
 	defer func() {
 		lease.finishScopeDefer(ctx, returnedNormally, &finalErr)
 		res, *unkCode, *unkDetail = lease.snapshotFinal()
+		if res.Phase() != fsm.PendingEnrollPhaseUncertain {
+			s.setActiveEnrollNode(leaseID, req.Node.ID(), false)
+		}
 		if returnedNormally && finalErr == nil && res.Phase() != fsm.PendingEnrollPhaseEnrolled {
 			finalErr = lease.terminalError(nil) // 未达 Enrolled 终态时必须失败关闭，严禁伪造成功审计与事件
 		}

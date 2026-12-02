@@ -17,6 +17,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -26,7 +27,7 @@ type terminalExecArgs struct {
 	Target          string                                           `json:"target,omitzero"`
 	Targets         []string                                         `json:"targets,omitzero"`
 	Selector        algebraic.Option[playbook.TargetSelector]        `json:"selector,omitzero"`
-	ExcludeNodes    []inventory.NodeID                               `json:"exclude_nodes,omitzero"`
+	ExcludeNodes    []string                                         `json:"exclude_nodes,omitzero"`
 	ExcludeTags     []inventory.Tag                                  `json:"exclude_tags,omitzero"`
 	Command         string                                           `json:"command,omitzero"`
 	WorkDir         string                                           `json:"work_dir,omitzero"`
@@ -214,36 +215,6 @@ func (r *Registry) execProbeShell(ctx context.Context, args terminalExecArgs, ri
 	}{resolved.NodeID(), res})
 }
 
-func (r *Registry) resolveTargetNodes(ctx context.Context, targets []string) ([]ucauto.TargetNode, error) {
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	out := make([]ucauto.TargetNode, 0, len(targets))
-	for _, raw := range targets {
-		resolved, err := r.resolveTarget(ctx, raw, option.UnsetOptionLayer())
-		if err != nil {
-			return nil, err
-		}
-		nid, nErr := SynthesizeTargetNodeID(resolved.NodeID(), resolved.OriginKind(), resolved.Plan())
-		if nErr != nil {
-			return nil, domi18n.WrapS(protocol.ErrInvalidParams, nErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "node_id"), domi18n.BoundStr("value", resolved.NodeID()))
-		}
-		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: resolved.Plan()}
-		if kind := resolved.OriginKind(); kind == option.OriginManaged || kind == option.OriginOpenSSHDerived {
-			spec.Tags = resolved.Tags()
-			spec.DefaultProfile = resolved.NodeExecution()
-			spec.Privilege = resolved.Privilege()
-			spec.PrivilegePasswordRef = resolved.PrivilegePasswordRef()
-		}
-		tn, tErr := ucauto.NewTargetNode(spec)
-		if tErr != nil {
-			return nil, domi18n.WrapSentinel(protocol.ErrInvalidParams, tErr)
-		}
-		out = append(out, tn)
-	}
-	return out, nil
-}
-
 func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission]) (protocol.CallToolResult, error) {
 	if r.automation == nil {
 		return protocol.CallToolResult{}, domi18n.EF(ErrServiceUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "AutomationService"))
@@ -255,13 +226,10 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	nodes, err := r.resolveTargetNodes(ctx, args.Targets)
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
+	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	rep, err := r.automation.BatchExec(ctx, ucauto.BatchExecRequest{
-		Targets: nodes, Selector: args.Selector, ExcludeNodes: args.ExcludeNodes, ExcludeTags: args.ExcludeTags,
-		Command: cp, Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
+		Selection: algebraic.Some(selReq),
+		Command:   cp, Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
 		Risk: risk, Approval: approval,
 	})
 	if err != nil {
@@ -278,17 +246,40 @@ func (r *Registry) execPlaybook(ctx context.Context, args terminalExecArgs, risk
 	if !ok || !pb.IsValid() {
 		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "playbook"))
 	}
-	nodes, err := r.resolveTargetNodes(ctx, args.Targets)
-	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	// MCP 路径物理不持有 OperatorReadFS，仅可选传入沙箱根 ScopedSourceRoot（来自 TransferRoot）。
+	// MCP 路径物理不持有 OperatorReadFS，统一经 ResolveSelection 透传调用方 Selector 缩窄目标并强制保留 Playbook 内置排除规则。
+	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	res, err := r.automation.RunPlaybook(ctx, ucauto.PlaybookRequest{
-		Playbook: pb, Targets: nodes, ScopedSourceRoot: r.transferRoot, Concurrency: args.Concurrency,
+		Playbook: pb, Selection: algebraic.Some(selReq), ScopedSourceRoot: r.transferRoot, Concurrency: args.Concurrency,
 		Timeout: args.Timeout, ExtraVars: args.ExtraVars, Risk: risk, Approval: approval,
 	})
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	return protocol.NewToolSuccessResult(res)
+}
+
+func buildMCPSelectionRequest(
+	selOpt algebraic.Option[playbook.TargetSelector],
+	targets, excludeNodes []string,
+	excludeTags []inventory.Tag,
+) resolver.SelectionRequest {
+	req := resolver.SelectionRequest{
+		Targets:             targets,
+		ExcludeNodes:        append([]string(nil), excludeNodes...),
+		ExcludeTags:         append([]inventory.Tag(nil), excludeTags...),
+		AllowDNSResolve:     false,
+		AllowFullAdHocTier4: false,
+	}
+	if sel, ok := selOpt.Get(); ok && sel.IsValid() {
+		req.All = sel.All()
+		for _, nid := range sel.Nodes() {
+			req.Nodes = append(req.Nodes, nid.String())
+		}
+		req.Tags = append(req.Tags, sel.Tags()...)
+		for _, ex := range sel.ExcludeNodes() {
+			req.ExcludeNodes = append(req.ExcludeNodes, ex.String())
+		}
+		req.ExcludeTags = append(req.ExcludeTags, sel.ExcludeTags()...)
+	}
+	return req
 }

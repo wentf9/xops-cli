@@ -9,11 +9,13 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -65,21 +67,104 @@ func (s *Service) GetHost(ctx context.Context, id inventory.HostID, req QueryReq
 	return getAssetByID(ctx, s, req, "host", id, id.IsValid(), inventory.Graph.Hosts, func(h inventory.Host) bool { return h.ID().Equal(id) })
 }
 
-// LookupHost 经 CapInspect 鉴权按主机 ID 或 Host.Aliases 唯一索引查询主机资产（ADR-018 Host 命名空间）。
-func (s *Service) LookupHost(ctx context.Context, idOrAlias string, req QueryRequest) (inventory.Host, ports.Revision, error) {
-	key := strings.TrimSpace(idOrAlias)
-	if key == "" {
+// ResolveAssetCanonicalID 在已通过外层停机校验后执行无副作用只读快照别名归约，供 MCP 写路径在进门控前锁定规范 ID（零幽灵审计）。
+func (s *Service) ResolveAssetCanonicalID(ctx context.Context, kind resolver.AssetKind, idOrAlias string) (string, bool, error) {
+	if s == nil || !s.valid || s.store == nil || !kind.IsValid() || strings.TrimSpace(idOrAlias) == "" {
+		return "", false, nil
+	}
+	snap, err := s.store.Load(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	ref, err := resolver.ResolveAssetRef(snap.Graph(), kind, idOrAlias)
+	if err != nil {
+		return "", false, nil
+	}
+	return ref.CanonicalID(), true, nil
+}
+
+// LookupNodeOffline 在调用方已通过外层 CapInspect 门控鉴权后，单次加载快照并按节点 ID 或别名只读查询托管节点（零嵌套门控与零双重审计）。
+func (s *Service) LookupNodeOffline(ctx context.Context, idOrAlias string) (z inventory.Node, rev ports.Revision, err error) {
+	if err = s.checkCtxReady(ctx); err != nil {
+		return z, rev, err
+	}
+	if s.store == nil {
+		return z, rev, ErrStoreUnavailable
+	}
+	if strings.TrimSpace(idOrAlias) == "" {
+		return z, rev, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_ref"))
+	}
+	snap, err := s.store.Load(ctx)
+	var ref resolver.ResolvedAsset
+	if err == nil {
+		ref, err = resolver.ResolveAssetRef(snap.Graph(), resolver.AssetKindNode, idOrAlias)
+	}
+	if err != nil {
+		return z, rev, err
+	}
+	n, _ := ref.Node().Get()
+	return n, snap.Revision(), nil
+}
+
+// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node / Host / Identity）内将 ID 或别名归约为规范实体。
+func (s *Service) ResolveAssetRef(ctx context.Context, kind resolver.AssetKind, idOrAlias string, req QueryRequest) (z resolver.ResolvedAsset, rev ports.Revision, err error) {
+	if !kind.IsValid() || strings.TrimSpace(idOrAlias) == "" {
 		closeIfNonNil(req.OperationStream)
-		return invresolve.ZeroVal[inventory.Host](), invresolve.ZeroVal[ports.Revision](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "host"))
+		return z, rev, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_ref"))
 	}
 	snap, err := s.GetSnapshot(ctx, req)
+	if err == nil {
+		z, err = resolver.ResolveAssetRef(snap.Graph(), kind, idOrAlias)
+	}
+	if err != nil {
+		return invresolve.ZeroVal[resolver.ResolvedAsset](), rev, err
+	}
+	return z, snap.Revision(), nil
+}
+
+// ListOpenSSHVirtualHosts 只读列举已配置 OpenSSH 源中的具体虚拟主机列表（未配置 OpenSSH 源时返回 nil, nil）。
+func (s *Service) ListOpenSSHVirtualHosts(ctx context.Context) ([]ports.OpenSSHVirtualHost, error) {
+	if err := s.checkCtxReady(ctx); err != nil || s.openSSH == nil {
+		return nil, err
+	}
+	return s.openSSH.ListVirtualHosts(ctx)
+}
+
+// ResolveSelection 执行全仓唯一多目标选择、并集归约、标签聚合（Node.Tags ∪ Host.Tags）与零 DNS 集合排除求值；
+// 单次快照仅执行一次 store.Load 与索引构建并复用于全部候选解析，彻底消除 N+1 读盘与快照 TOCTOU。
+func (s *Service) ResolveSelection(ctx context.Context, req resolver.SelectionRequest) (resolver.SelectionResult, error) {
+	if err := s.checkCtxReady(ctx); err != nil {
+		return invresolve.ZeroVal[resolver.SelectionResult](), err
+	}
+	var g inventory.Graph
+	var managedIdx *invresolve.ManagedGraphIndex
+	if s.store != nil {
+		snap, err := s.store.Load(ctx)
+		if err != nil {
+			return invresolve.ZeroVal[resolver.SelectionResult](), err
+		}
+		g = snap.Graph()
+		managedIdx = invresolve.BuildManagedGraphIndex(g)
+	}
+	return resolver.ResolveSelection(ctx, g, req, func(c context.Context, targetSpec string, cliOpts option.OptionLayer, allowDNS, allowFullAdHoc bool) (resolver.ResolvedTargetSummary, error) {
+		rt, err := s.resolveTargetWithIndex(c, managedIdx, ResolveTargetRequest{
+			Target: targetSpec, CLIOptions: cliOpts, AllowDNSResolve: allowDNS, AllowFullAdHocTier4: allowFullAdHoc,
+		})
+		if err != nil {
+			return resolver.ResolvedTargetSummary{}, err
+		}
+		return rt.ToSelectionSummary(targetSpec), nil
+	})
+}
+
+// LookupHost 经 CapInspect 鉴权按主机 ID 或 Host.Aliases 唯一索引查询主机资产（ADR-018 Host 命名空间）。
+func (s *Service) LookupHost(ctx context.Context, idOrAlias string, req QueryRequest) (inventory.Host, ports.Revision, error) {
+	ref, rev, err := s.ResolveAssetRef(ctx, resolver.AssetKindHost, idOrAlias, req)
 	if err != nil {
 		return invresolve.ZeroVal[inventory.Host](), invresolve.ZeroVal[ports.Revision](), err
 	}
-	if h, ok := snap.Graph().LookupHost(key); ok {
-		return h, snap.Revision(), nil
-	}
-	return invresolve.ZeroVal[inventory.Host](), invresolve.ZeroVal[ports.Revision](), domi18n.WrapSentinelDetail(ErrAssetNotFound, nil, "host "+key)
+	h, _ := ref.Host().Get()
+	return h, rev, nil
 }
 
 func (s *Service) GetIdentity(ctx context.Context, id inventory.IdentityID, req QueryRequest) (inventory.Identity, ports.Revision, error) {
@@ -88,6 +173,16 @@ func (s *Service) GetIdentity(ctx context.Context, id inventory.IdentityID, req 
 
 func (s *Service) GetNode(ctx context.Context, id inventory.NodeID, req QueryRequest) (inventory.Node, ports.Revision, error) {
 	return getAssetByID(ctx, s, req, "node", id, id.IsValid(), inventory.Graph.Nodes, func(n inventory.Node) bool { return n.ID().Equal(id) })
+}
+
+// LookupNode 经 CapInspect 鉴权按节点 ID 或 Node.Aliases 唯一索引查询托管节点资产。
+func (s *Service) LookupNode(ctx context.Context, idOrAlias string, req QueryRequest) (inventory.Node, ports.Revision, error) {
+	ref, rev, err := s.ResolveAssetRef(ctx, resolver.AssetKindNode, idOrAlias, req)
+	if err != nil {
+		return invresolve.ZeroVal[inventory.Node](), invresolve.ZeroVal[ports.Revision](), err
+	}
+	n, _ := ref.Node().Get()
+	return n, rev, nil
 }
 
 func getAssetByID[T any, ID fmt.Stringer](ctx context.Context, s *Service, req QueryRequest, kind string, id ID, idValid bool, extract func(inventory.Graph) []T, match func(T) bool) (z T, rev ports.Revision, err error) {
@@ -113,7 +208,7 @@ func (s *Service) ValidateDAG(ctx context.Context, req QueryRequest) (inventory.
 		if err != nil {
 			return inventory.DAGReport{}, err
 		}
-		openSSH, err := s.collectOpenSSHJumpNodes(c)
+		openSSH, err := s.collectOpenSSHJumpNodes(c, snap.Graph().Nodes())
 		if err != nil {
 			return inventory.DAGReport{}, err
 		}

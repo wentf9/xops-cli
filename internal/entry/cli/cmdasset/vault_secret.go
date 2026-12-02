@@ -31,7 +31,7 @@ func runVaultRefs(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -62,7 +62,7 @@ func runVaultDelete(ctx context.Context, rt *clikit.Runtime, args []string) int 
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -92,7 +92,7 @@ func runVaultGC(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -134,7 +134,7 @@ func runVaultEnrollKey(ctx context.Context, rt *clikit.Runtime, args []string) i
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
@@ -173,7 +173,7 @@ func applyEnrollKeyFlag(name, val, rawTok string, f *enrollKeyFlags) error {
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
-		return assetfmt.ParseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
 	case "expected-revision":
 		f.expRevRaw = val
 	default:

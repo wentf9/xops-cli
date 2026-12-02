@@ -58,8 +58,8 @@ func NewKeySigner(cfg KeySignerConfig) (*KeySigner, error) {
 type Config struct {
 	// HostTrust 是必填的主机密钥信任库端口（严禁缺省或降级为不校验模式）。
 	HostTrust ports.HostTrustPort
-	// SSHFPLookup 可选注入 DNS SSHFP 查询端口，当 HostTrust 未内建 SSHFP 核验且策略开启 VerifyHostKeyDNS 时作为兜底核验源。
-	SSHFPLookup ports.SSHFPLookupPort
+	// DNSResolver 可选注入全仓统一网络 DNS 解析端口（自定义 DNS → 系统 DNS），同时承载拨号期 A/AAAA 解析与 VerifyHostKeyDNS SSHFP 核验。
+	DNSResolver ports.DNSResolverPort
 	// Vault 可选注入凭据库，用于 Password、加密私钥口令及 Keyboard-Interactive 凭据/TOTP 消费。
 	Vault ports.SecretVault
 	// KeySigner 可选注入外部公钥签名器端口（仅在 ReadFS == nil 时由 Dialer 委托使用）。
@@ -94,7 +94,7 @@ type Config struct {
 //xops:failclosed
 type Dialer struct {
 	hostTrust            ports.HostTrustPort
-	sshfpLookup          ports.SSHFPLookupPort
+	dnsResolver          ports.DNSResolverPort
 	vault                ports.SecretVault
 	keySigner            ports.KeySignerPort
 	agent                ports.SSHAgentPort
@@ -126,7 +126,7 @@ func NewDialer(cfg Config) (*Dialer, error) {
 	}
 	return &Dialer{
 		hostTrust:            cfg.HostTrust,
-		sshfpLookup:          cfg.SSHFPLookup,
+		dnsResolver:          cfg.DNSResolver,
 		vault:                cfg.Vault,
 		keySigner:            cfg.KeySigner,
 		agent:                cfg.Agent,

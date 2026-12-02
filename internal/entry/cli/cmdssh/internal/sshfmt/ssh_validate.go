@@ -60,6 +60,7 @@ func (p *sshFlagParser) finish() (SSHCommandArgs, error) {
 		CLIOptions:           p.layer,
 		RequestTTY:           p.ttyMode,
 		ConfigFile:           p.common.ConfigFile,
+		DNSServers:           append([]string(nil), p.common.DNSServers...),
 		Policy:               p.common.Policy,
 		JSON:                 p.common.JSON,
 		Diag:                 p.diag,

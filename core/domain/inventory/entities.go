@@ -291,6 +291,9 @@ func validateNodeHeader(spec NodeSpec) error {
 	case option.ValidateProxyRoute(spec.Proxy) != nil || spec.Options.Validate() != nil || (hasProf && !prof.IsValid()) || (hasRef && !ref.IsValid()):
 		return domi18n.EF(ErrInvalidNode, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "node_options"))
 	}
+	if field, forbidden := spec.Options.FirstNodeForbiddenOptionField(); forbidden {
+		return domi18n.EF(ErrInvalidNode, domi18n.KeyInventoryNodeOptionForbidden, domi18n.Str("field", field))
+	}
 	return nil
 }
 
@@ -358,7 +361,7 @@ func (n Node) Proxy() option.ProxyRoute {
 	return pickIf(n.IsValid() && n.proxy != nil, option.ComposeProxyRoute(n.proxy, nil), option.ProxyRoute(option.NewProxyUnset()))
 }
 func (n Node) EffectiveProxy() option.ProxyRoute {
-	return pickIf(n.IsValid(), option.ComposeProxyRoute(n.proxy, n.options.Proxy()), option.ProxyRoute(option.NewProxyDisabled()))
+	return pickIf(n.IsValid(), n.Proxy(), option.ProxyRoute(option.NewProxyDisabled()))
 }
 func (n Node) Equal(o Node) bool {
 	return n.IsValid() && o.IsValid() && n.id.Equal(o.id) && n.hostRef.Equal(o.hostRef) && n.identityRef.Equal(o.identityRef) &&

@@ -237,6 +237,7 @@ var (
 	ErrLimitExceeded            = engineutil.ErrLimitExceeded
 	ErrUnsupported              = engineutil.ErrUnsupported
 	ErrCanonicalizeFailed       = engineutil.ErrCanonicalizeFailed
+	ErrAmbiguousTarget          = engineutil.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = engineutil.ErrEscapeDisconnected
 )
 

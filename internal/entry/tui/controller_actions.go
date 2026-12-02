@@ -121,9 +121,12 @@ func (c *workbenchController) refreshInventory(ctx context.Context) {
 			c.reportInventoryErr(ctx, err)
 			return
 		}
+		items := BuildHostItems(snap)
+		merged, warn := c.appendOpenSSHVirtualHosts(ctx, items)
 		sendMsg(ctx, c.prog, InventoryLoadedMsg{
 			Revision: snap.Revision().String(),
-			Hosts:    BuildHostItems(snap),
+			Hosts:    merged,
+			Warning:  warn,
 		})
 		return
 	}
@@ -149,10 +152,26 @@ func (c *workbenchController) refreshInventoryFallback(ctx context.Context, q en
 	if nodeRev.IsValid() {
 		rev = nodeRev
 	}
+	items := BuildHostItemsFromEntities(hosts, idents, nodes)
+	merged, warn := c.appendOpenSSHVirtualHosts(ctx, items)
 	sendMsg(ctx, c.prog, InventoryLoadedMsg{
 		Revision: rev.String(),
-		Hosts:    BuildHostItemsFromEntities(hosts, idents, nodes),
+		Hosts:    merged,
+		Warning:  warn,
 	})
+}
+
+func (c *workbenchController) appendOpenSSHVirtualHosts(ctx context.Context, managed []HostItem) ([]HostItem, error) {
+	vc, ok := c.cfg.Engine.(OpenSSHVirtualHostClient)
+	if !ok {
+		return managed, nil
+	}
+	vhs, err := vc.ListOpenSSHVirtualHosts(ctx)
+	if err != nil {
+		// ~/.ssh/config 损坏或不可读时仅发出非致命降级告警，完整保留全部托管节点可见。
+		return managed, err
+	}
+	return MergeHostItems(managed, BuildOpenSSHVirtualHostItems(vhs, managed)), nil
 }
 
 func (c *workbenchController) reportInventoryErr(ctx context.Context, err error) {
@@ -211,7 +230,12 @@ func (c *workbenchController) runMetricsBatch(
 		}
 		_, sErr := c.cfg.Engine.StreamMetrics(wCtx, engine.MetricsStreamRequest{
 			RemoteCall: engine.RemoteCall{
-				TargetInput: engine.TargetInput{TargetSpec: target, CLIOptions: c.cfg.CLIOptions},
+				TargetInput: engine.TargetInput{
+					TargetSpec:          target,
+					CLIOptions:          c.cfg.CLIOptions,
+					AllowDNSResolve:     true,
+					AllowFullAdHocTier4: true,
+				},
 				CallOptions: engine.CallOptions{OperationStream: stream},
 			},
 			Interval:     c.cfg.MetricsInterval,
@@ -273,7 +297,12 @@ func (c *workbenchController) execLogStreamInNursery(
 		defer closeStreamIfNonNil(stream)
 		req := engine.LogStreamRequest{
 			RemoteCall: engine.RemoteCall{
-				TargetInput: engine.TargetInput{TargetSpec: target, CLIOptions: c.cfg.CLIOptions},
+				TargetInput: engine.TargetInput{
+					TargetSpec:          target,
+					CLIOptions:          c.cfg.CLIOptions,
+					AllowDNSResolve:     true,
+					AllowFullAdHocTier4: true,
+				},
 				CallOptions: engine.CallOptions{OperationStream: stream},
 			},
 			Target:    logTarget,

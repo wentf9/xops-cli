@@ -186,3 +186,20 @@ func SplitCSV(raw string) []string {
 	}
 	return out
 }
+
+// ParseNonEmptyCSV 严格拆分逗号分隔的非空列表：拒绝空串、纯空白、纯逗号及包含空项的输入（如 "a,,b" 或 ",a"），
+// 失败时统一返回带 KeyCLIInvalidFlagValue 的 ErrUsage。
+func ParseNonEmptyCSV(flagName, raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, i18n.EF(ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", raw))
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			return nil, i18n.EF(ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", raw))
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}

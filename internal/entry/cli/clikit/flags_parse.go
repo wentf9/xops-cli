@@ -66,3 +66,8 @@ func ParseKeyValue(flagName, raw string) (key, val string, err error) {
 func SplitCSV(raw string) []string {
 	return optkit.SplitCSV(raw)
 }
+
+// ParseNonEmptyCSV 严格拆分逗号分隔的非空条目列表；拒绝空串、纯空白、纯逗号及空项并返回 ErrUsage。
+func ParseNonEmptyCSV(flagName, raw string) ([]string, error) {
+	return optkit.ParseNonEmptyCSV(flagName, raw)
+}

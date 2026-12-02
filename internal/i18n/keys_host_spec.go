@@ -80,6 +80,7 @@ const (
 	KeyHostStoreWALCRCMismatch           domi18n.MessageID = "host.store.wal_crc_mismatch"                     // WAL 帧 CRC32 校验和不匹配
 	KeyHostStoreWALPayloadFailed         domi18n.MessageID = "host.store.wal_payload_failed"                   // WAL 载荷反序列化、摘要或归属校验失败
 	KeyHostStoreImportWarnAlias          domi18n.MessageID = "host.store.import_warn.alias_skipped"            // OpenSSH 导入告警：别名不满足 NodeID 规则已跳过
+	KeyHostStoreImportWarnIPAliasRemap   domi18n.MessageID = "host.store.import_warn.ip_alias_remapped"        // OpenSSH 导入提示：裸 IP 别名已重映射为非 IP NodeID
 	KeyHostStoreImportWarnHost           domi18n.MessageID = "host.store.import_warn.host_unresolved"          // OpenSSH 导入告警：缺少有效 HostName 已跳过
 	KeyHostStoreImportWarnUser           domi18n.MessageID = "host.store.import_warn.user_missing"             // OpenSSH 导入告警：缺少用户名已跳过
 	KeyHostStoreImportWarnCertNoKey      domi18n.MessageID = "host.store.import_warn.cert_without_key_skipped" // OpenSSH 导入告警：无可用私钥已跳过证书

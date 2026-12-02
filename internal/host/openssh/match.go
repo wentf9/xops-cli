@@ -78,11 +78,17 @@ type evalPass struct {
 }
 
 type evalContext struct {
-	target        option.OriginalHostSpec
-	endpoint      algebraic.Option[netaddr.Endpoint]
-	localUser     string
-	pass2HostName algebraic.Option[option.HostNameSpec]
-	layer         option.OptionLayer
+	target              option.OriginalHostSpec
+	endpoint            algebraic.Option[netaddr.Endpoint]
+	overrideUser        algebraic.Option[option.Username]
+	localUser           string
+	pass2HostName       algebraic.Option[option.HostNameSpec]
+	layer               option.OptionLayer
+	hostNameExplicit    bool
+	matchedExplicitHost bool
+	matchedLiteralAlias bool
+	matchedPattern      string
+	matchedSourceFile   string
 }
 
 // evaluateDocument 按遭遇序自上而下将所有命中的 Host / Match / Include 指令折叠进同一个 t4 OptionLayer（Plan §4 #8 / ADR-019 E1）：
@@ -91,22 +97,23 @@ type evalContext struct {
 //     Match canonical 与 Match final 均可按条件匹配，Match !canonical 恒为 false；
 //     改按当前有效主机名（若有 endpoint 优先，否则使用首轮求解的 HostName）匹配 Host 与 Match host，
 //     标量项依 FirstWins 自动保底不覆写首轮胜出值。
-func (s *ConfigSource) evaluateDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint], canonicalPass bool) (option.OptionLayer, error) {
-	localUser := ""
-	if id, ok := s.localIdentity.Get(); ok {
-		localUser = id.LocalUser()
+func (s *ConfigSource) evaluateDocument(doc *parsedFile, target option.OriginalHostSpec, endpoint algebraic.Option[netaddr.Endpoint], overrideUser algebraic.Option[option.Username], canonicalPass bool) (option.OptionLayer, error) {
+	res, err := s.evaluateDocumentMatch(doc, target, endpoint, overrideUser, canonicalPass)
+	if err != nil {
+		return option.UnsetOptionLayer(), err
 	}
-	return evaluateParsedDocument(doc, target, endpoint, localUser, canonicalPass, false)
+	return res.Layer(), nil
 }
 
-func (ec *evalContext) evalFile(doc *parsedFile, parentActive bool, pass evalPass) error {
+func (ec *evalContext) evalFile(doc *parsedFile, parentActive, parentExplicit bool, pass evalPass) error {
 	if doc == nil {
 		return nil
 	}
 	active := parentActive
+	blockExplicit := parentExplicit
 	for _, stmt := range doc.stmts {
 		var err error
-		active, err = ec.evalStmt(stmt, parentActive, active, pass)
+		active, blockExplicit, err = ec.evalStmt(stmt, parentActive, active, parentExplicit, blockExplicit, pass)
 		if err != nil {
 			return err
 		}
@@ -114,19 +121,38 @@ func (ec *evalContext) evalFile(doc *parsedFile, parentActive bool, pass evalPas
 	return nil
 }
 
-func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active bool, pass evalPass) (bool, error) {
+func (ec *evalContext) evalStmt(stmt configStmt, parentActive, active, parentExplicit, blockExplicit bool, pass evalPass) (bool, bool, error) {
 	switch stmt.kind {
 	case stmtHost:
-		return ec.evalHostStmt(stmt, parentActive, pass), nil
+		matched := ec.evalHostStmt(stmt, parentActive, pass)
+		nextExplicit := false
+		if matched && !pass.useCanonHost {
+			pat, isLit, isRestr := matchRestrictivePositiveHostPattern(ec.target.String(), stmt.patterns)
+			nextExplicit = parentExplicit || isRestr
+			if nextExplicit {
+				ec.recordExplicitMatch(isLit, pat, stmt.file)
+			}
+		}
+		return matched, nextExplicit, nil
 	case stmtMatch:
-		return ec.evalMatchStmt(stmt, parentActive, pass), nil
+		matched := ec.evalMatchStmt(stmt, parentActive, pass)
+		nextExplicit := false
+		if matched && !pass.useCanonHost {
+			pat, isRestr := ec.matchRestrictiveHostCriterion(stmt.patterns, pass)
+			nextExplicit = parentExplicit || isRestr
+			if nextExplicit {
+				ec.recordExplicitMatch(false, pat, stmt.file)
+			}
+		}
+		return matched, nextExplicit, nil
 	case stmtInclude:
-		return ec.evalIncludeStmt(stmt, active, pass)
+		nextActive, err := ec.evalIncludeStmt(stmt, active, blockExplicit, pass)
+		return nextActive, blockExplicit, err
 	case stmtDirective:
-		ec.evalDirectiveStmt(stmt, active, pass)
-		return active, nil
+		ec.evalDirectiveStmt(stmt, active, blockExplicit, pass)
+		return active, blockExplicit, nil
 	default:
-		return false, i18n.EF(ErrInvalidConfig, i18n.KeyHostInvalidField, i18n.Str("field", "stmt.kind"))
+		return false, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostInvalidField, i18n.Str("field", "stmt.kind"))
 	}
 }
 
@@ -142,26 +168,33 @@ func (ec *evalContext) evalHostStmt(stmt configStmt, parentActive bool, pass eva
 	return matchHostPatternList(candidate, stmt.patterns)
 }
 
-func (ec *evalContext) evalIncludeStmt(stmt configStmt, active bool, pass evalPass) (bool, error) {
+func (ec *evalContext) evalIncludeStmt(stmt configStmt, active, blockExplicit bool, pass evalPass) (bool, error) {
 	if !active {
 		return false, nil
 	}
 	for _, child := range stmt.included {
-		if err := ec.evalFile(child, true, pass); err != nil {
+		if err := ec.evalFile(child, true, blockExplicit, pass); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
 }
 
-func (ec *evalContext) evalDirectiveStmt(stmt configStmt, active bool, pass evalPass) {
+func (ec *evalContext) evalDirectiveStmt(stmt configStmt, active, blockExplicit bool, pass evalPass) {
 	if !active || !stmt.hasParsed {
 		return
 	}
 	hadHostName := ec.layer.HostName().IsSome()
 	ec.layer = ec.layer.ApplyParsedOption(stmt.parsed)
-	if pass.canonicalPass && !hadHostName && ec.layer.HostName().IsSome() {
-		ec.pass2HostName = ec.layer.HostName()
+	if !hadHostName && ec.layer.HostName().IsSome() {
+		if pass.canonicalPass {
+			ec.pass2HostName = ec.layer.HostName()
+		}
+		// HostName 遵循 OpenSSH FirstWins：仅在 Pass-1 显式匹配块（blockExplicit==true）且无外部
+		// endpoint 覆盖时标记显式来源；Host *、顶层 HostName 或外部 endpoint 恒不置位。
+		if !pass.useCanonHost && blockExplicit && !ec.endpoint.IsSome() {
+			ec.hostNameExplicit = true
+		}
 	}
 }
 
@@ -316,10 +349,10 @@ func (ec *evalContext) evalSingleCriterion(kw, arg string, pass evalPass) (match
 	pats := strings.Split(arg, ",")
 	switch kw {
 	case "host":
-		// OpenSSH match_cfg_line 对 Match host 与 Match originalhost 均执行大小写不敏感匹配。
-		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost(pass)), lowerStrings(pats)), true
+		// OpenSSH match_cfg_line 对 Match host 与 Match originalhost 均执行大小写不敏感匹配，并对称规范化裸 IPv6 模式（含 ! 取反排除）。
+		return matchHostPatternList(strings.ToLower(ec.currentEffectiveHost(pass)), canonicalizeLowerHostPatterns(pats)), true
 	case "originalhost":
-		return matchHostPatternList(strings.ToLower(ec.target.String()), lowerStrings(pats)), true
+		return matchHostPatternList(strings.ToLower(ec.target.String()), canonicalizeLowerHostPatterns(pats)), true
 	case "user":
 		u := ec.currentEffectiveUser()
 		if u == "" {
@@ -339,10 +372,10 @@ func (ec *evalContext) evalSingleCriterion(kw, arg string, pass evalPass) (match
 	}
 }
 
-func lowerStrings(in []string) []string {
+func canonicalizeLowerHostPatterns(in []string) []string {
 	out := make([]string, len(in))
 	for i, s := range in {
-		out[i] = strings.ToLower(s)
+		out[i] = strings.ToLower(canonicalizeHostIPv6Pattern(s))
 	}
 	return out
 }
@@ -370,6 +403,9 @@ func (ec *evalContext) resolveHostNameSpec(spec option.HostNameSpec) string {
 }
 
 func (ec *evalContext) currentEffectiveUser() string {
+	if u, ok := ec.overrideUser.Get(); ok && u.IsValid() {
+		return u.String()
+	}
 	if u, ok := ec.layer.User().Get(); ok {
 		return u.String()
 	}

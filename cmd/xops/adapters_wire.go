@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
@@ -15,8 +17,8 @@ import (
 	"github.com/wentf9/xops-cli/internal/host/store"
 	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/host/sys/agent"
+	sysdns "github.com/wentf9/xops-cli/internal/host/sys/dns"
 	"github.com/wentf9/xops-cli/internal/host/sys/interact"
-	"github.com/wentf9/xops-cli/internal/host/sys/sshfp"
 	"github.com/wentf9/xops-cli/internal/host/sys/tun"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -40,8 +42,14 @@ func assembleHostAdapters(
 	a.sshAgent = agent.NewSystemAgent(agent.Spec{Env: a.env})
 	a.tunDevice = tun.NewSystemTUNDevice()
 	a.diagnosticSink = opts.DiagnosticSink
-	// 登记 Sys/Relay 阶段：停机逆序中恒处于最后释放（晚于 Audit 与 Store）。
-	stack.Add("sys", func(context.Context) error { return nil })
+	// 登记 Sys/Relay 阶段：停机逆序中恒处于最后释放（晚于 Audit 与 Store），经延迟槽位关闭统一 DNS 解析器释放连接池。
+	var closeDNS func() error
+	stack.Add("sys", func(context.Context) error {
+		if closeDNS != nil {
+			return closeDNS()
+		}
+		return nil
+	})
 
 	var localID ports.LocalIdentityInfo
 	var err error
@@ -53,6 +61,9 @@ func assembleHostAdapters(
 		return hostAdapters{}, err
 	}
 	if err = initStoreAndPolicy(ctx, opts, mode, localID, &a, stack); err != nil {
+		return hostAdapters{}, err
+	}
+	if err = initUnifiedDNSAdapter(opts, mode, &a, &closeDNS); err != nil {
 		return hostAdapters{}, err
 	}
 	return a, nil
@@ -154,7 +165,6 @@ func initModeSpecificAdapters(
 		return nil
 	}
 	a.readFS = osfs.NewOperatorReadFS()
-	a.canonicalResolver = sys.NewCanonicalResolver()
 	var err error
 	if a.term, err = buildTerminalAdapter(stdin, stdout); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompTerminalAdapter)))
@@ -166,16 +176,85 @@ func initModeSpecificAdapters(
 		Env:    a.env,
 		ReadFS: a.readFS,
 	})
-	if a.sshfpLookup, err = sshfp.NewSystemLookup(sshfp.Spec{
-		OperatorFS: a.readFS,
-		Entropy:    a.entropy,
-	}); err != nil {
-		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompSSHFPLookupAdapter)))
-	}
 	if a.openSSH, err = buildOpenSSHSource(ctx, opts.OpenSSHConfigFile, a.homeDir, localID, a.scopedFS, a.readFS); err != nil {
 		return err
 	}
 	return nil
+}
+
+// initUnifiedDNSAdapter 按「CLI --dns-server > XOPS_DNS_SERVERS > config.yaml dns: > 默认系统 DNS」优先级装配统一网络 DNS 解析层：
+// 若显式传入 CLI --dns-server 或非空白 XOPS_DNS_SERVERS 但拆分后无有效服务器条目，则严格失败关闭而不回落 config.yaml；
+// CLI 模式注入 a.readFS 支撑 Unix /etc/resolv.conf SSHFP 回退；MCP 模式强制 OperatorFS == nil 维持物理隔离。
+func initUnifiedDNSAdapter(opts cli.EngineInitOptions, mode runtimeMode, a *hostAdapters, closeDNS *func() error) error {
+	effCfg := a.policyCfg.DNSConfig
+	overrideSpecs, hasOverride, err := collectOverrideDNSServers(opts.DNSServers, a.env)
+	if err != nil {
+		return err
+	}
+	if hasOverride {
+		if effCfg, err = effCfg.WithOverrideServers(overrideSpecs); err != nil {
+			return i18n.Wrap(err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "dns"))
+		}
+		a.hasDNSOverride = true
+	}
+	var opFS ports.OperatorReadFS
+	if mode == runtimeModeCLI {
+		opFS = a.readFS
+	}
+	dnsRes, err := sysdns.NewResolver(sysdns.Spec{
+		Config:            effCfg,
+		HasExplicitConfig: true,
+		OperatorFS:        opFS,
+		Entropy:           a.entropy,
+	})
+	if err != nil {
+		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompSSHFPLookupAdapter)))
+	}
+	a.dnsResolver = dnsRes
+	*closeDNS = dnsRes.Close
+	return nil
+}
+
+func collectOverrideDNSServers(cliSpecs []string, env ports.EnvPort) ([]string, bool, error) {
+	if len(cliSpecs) > 0 {
+		specs := splitCommaDNSServers(cliSpecs)
+		if len(specs) == 0 {
+			return nil, false, i18n.WrapS(
+				engine.ErrInvalidConfig, domdns.ErrInvalidConfig,
+				i18n.KeyCmdConfigInvalidValue,
+				i18n.Str("field", "dns.servers"),
+				i18n.BoundStr("value", strings.Join(cliSpecs, ",")),
+			)
+		}
+		return specs, true, nil
+	}
+	if env != nil {
+		if raw, ok := env.LookupEnv("XOPS_DNS_SERVERS"); ok && strings.TrimSpace(raw) != "" {
+			specs := splitCommaDNSServers([]string{raw})
+			if len(specs) == 0 {
+				return nil, false, i18n.WrapS(
+					engine.ErrInvalidConfig, domdns.ErrInvalidConfig,
+					i18n.KeyCmdConfigInvalidValue,
+					i18n.Str("field", "XOPS_DNS_SERVERS"),
+					i18n.BoundStr("value", raw),
+				)
+			}
+			return specs, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func splitCommaDNSServers(in []string) []string {
+	var out []string
+	for _, item := range in {
+		for part := range strings.SplitSeq(item, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 func buildFormatImporters(localID ports.LocalIdentityInfo) ([]ports.FormatImporter, error) {

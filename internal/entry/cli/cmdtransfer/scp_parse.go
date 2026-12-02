@@ -14,12 +14,15 @@ import (
 )
 
 // splitSCPEndpoint 区分远端 `[user@]host:[path]` 与本地路径：
-//   - 保护全部 Windows 盘符路径（含绝对 `C:\...`、`C:/...` 与盘符相对 `C:foo`）不被误判为远端主机；
+//   - 保护 Windows 盘符路径（`C:\...`、盘符相对 `C:foo` 与大写 `C:/...`）不被误判为远端主机；
+//   - 允许小写单字母别名搭配远端绝对路径（如 `a:/tmp/file`）按远端主机解析；
 //   - 支持 OpenSSH 标准空路径写法 `user@host:`（自动规约为远端家目录相对路径 "."）。
 func splitSCPEndpoint(raw string) (host, remotePath string, isRemote bool) {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) >= 2 && isASCIIAlpha(trimmed[0]) && trimmed[1] == ':' {
-		return "", "", false
+		if len(trimmed) == 2 || trimmed[2] != '/' || (trimmed[0] >= 'A' && trimmed[0] <= 'Z') {
+			return "", "", false
+		}
 	}
 	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") {
 		return "", "", false
@@ -233,19 +236,15 @@ func parseSCPBoolLongFlag(name, inlineVal string, hasEq bool, out *scpArgs) (boo
 func parseSCPSelectorLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *scpArgs) (bool, error) {
 	switch name {
 	case "nodes":
-		return true, appendSCPNodeIDs(cur, name, inlineVal, hasEq, &out.nodeIDs)
+		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.nodes)
 	case "exclude-nodes":
-		return true, appendSCPNodeIDs(cur, name, inlineVal, hasEq, &out.excludeNodes)
+		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.excludeNodes)
 	case "tags":
 		return true, appendSCPTags(cur, name, inlineVal, hasEq, &out.tags)
 	case "exclude-tags":
 		return true, appendSCPTags(cur, name, inlineVal, hasEq, &out.excludeTags)
 	case "target", "targets":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err == nil {
-			out.targets = append(out.targets, clikit.SplitCSV(raw)...)
-		}
-		return true, err
+		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.targets)
 	case "src-privilege":
 		return true, parseSCPRelayPrivKind(cur, name, inlineVal, hasEq, &out.srcPrivKind)
 	case "dst-privilege":
@@ -273,18 +272,16 @@ func parseSCPRelayPrivKind(
 	return nil
 }
 
-func appendSCPNodeIDs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.NodeID) error {
+func appendSCPTargetExprs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]string) error {
 	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
 	if err != nil {
 		return err
 	}
-	for _, item := range clikit.SplitCSV(raw) {
-		id, err := inventory.ParseNodeID(item)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))
-		}
-		*dst = append(*dst, id)
+	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+	if err != nil {
+		return err
 	}
+	*dst = append(*dst, items...)
 	return nil
 }
 
@@ -293,7 +290,11 @@ func appendSCPTags(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, d
 	if err != nil {
 		return err
 	}
-	for _, item := range clikit.SplitCSV(raw) {
+	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
 		tag, err := inventory.ParseTag(item)
 		if err != nil {
 			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))

@@ -19,6 +19,7 @@ import (
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -55,10 +56,12 @@ type (
 		MaxTotalBytes                               uint64
 		ExpectedDigest                              algebraic.Option[security.Digest]
 	}
-	// BatchSCPTarget 描述多目标批量 SCP 上传的单目标解析结果与可选提权覆写（ADR-020）。
+	// BatchSCPTarget 描述多目标批量 SCP 上传的单目标解析结果、可选槽位 NodeID 与可选提权覆写（ADR-020）。
+	// 若上层已通过多目标选择消歧出合法 SlotNodeID（例如多用户非持久化目标），转换层优先沿用该槽位 ID。
 	BatchSCPTarget struct {
-		Target    ucinv.ResolvedTarget
-		Privilege uctrans.PrivilegeOptions
+		Target     ucinv.ResolvedTarget
+		SlotNodeID inventory.NodeID
+		Privilege  uctrans.PrivilegeOptions
 	}
 	// BatchSCPUploadRequest 描述多目标批量 SCP 上传请求（ADR-020）。
 	BatchSCPUploadRequest struct {
@@ -230,8 +233,9 @@ type (
 		CallOptions
 		Targets                 []ucinv.ResolvedTarget
 		Selector                algebraic.Option[playbook.TargetSelector]
+		Selection               algebraic.Option[resolver.SelectionRequest]
 		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false）
+		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false）
 		AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
 		ExcludeNodes            []inventory.NodeID
 		ExcludeTags             []inventory.Tag
@@ -253,8 +257,9 @@ type (
 		CallOptions
 		Playbook                playbook.Playbook
 		Targets                 []ucinv.ResolvedTarget
+		Selection               algebraic.Option[resolver.SelectionRequest]
 		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false）
+		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false）
 		AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false）
 		DefaultProfile          algebraic.Option[execution.LaunchProfile]
 		Privilege               algebraic.Option[inventory.PrivilegePolicy]

@@ -8,7 +8,7 @@
 //   - 启动期仅经纯内存 embed.FS 加载只读双语词库（i18n.LoadCatalog）并零触盘零 exec 探测默认语言
 //     （sys.DetectLocale），按需装配全部真实宿主出站适配器（ScopedRootFS、OperatorReadFS、YAMLInventoryStore、
 //     WALJournalStore、OpenSSH/CSV FormatImporter、OpenSSH ConfigSource、多后端 RouterVault、SystemClock/
-//     CryptoEntropy/homeAwareEnv/SystemProcess/Terminal/Interaction/SSHAgent/TUNDevice/SSHFPLookup、
+//     CryptoEntropy/homeAwareEnv/SystemProcess/Terminal/Interaction/SSHAgent/TUNDevice/DNSResolver、
 //     Audit FileSink + FileReconciler），绝不在 `xops version` 或 `--help` 路径下初始化 Engine 或触碰 `~/.xops`；
 //   - MCP 模式物理隔离：严禁向 Engine 注入 OperatorReadFS 或本地交互终端，仅暴露 ScopedRootFS 并运行 MCPServer.Prepare(ctx)；
 //   - 退出期严格遵循 Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay 逆序停机。

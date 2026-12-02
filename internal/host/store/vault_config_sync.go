@@ -96,6 +96,7 @@ func (s *YAMLInventoryStore) syncVaultUnlockModeLocked(
 		Revision:  st.doc.Revision + 1,
 		Vault:     nextVault,
 		Policy:    st.doc.Policy,
+		DNS:       st.doc.DNS,
 		Options:   st.doc.Options,
 		Execution: st.doc.Execution,
 		MCP:       st.doc.MCP,

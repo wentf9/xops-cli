@@ -364,9 +364,6 @@ func buildRichNodes(t *testing.T, h1, h2, h3 inventory.HostID, id1, id2, id3, id
 func buildFullOptionLayer(t *testing.T) option.OptionLayer {
 	t.Helper()
 	l, err := option.ParseOptionLayer(
-		"HostName %h.corp.example",
-		"Port 2244",
-		"User secops",
 		"ControlMaster autoask",
 		"ControlPath ~/.xops/cm-%C",
 		"ControlPersist 10m",
@@ -678,5 +675,61 @@ func TestStoreZeroValuesAndInvalidSpecsFailClosed(t *testing.T) {
 	}
 	if _, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{MaxImportBytes: -1}); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("负 OpenSSH MaxImportBytes 期望 ErrInvalidArgument, 实际 %v", err)
+	}
+}
+
+// TestYAMLInventoryStore_PreservesDNSSectionAcrossCommitCAS 验证顶层 dns: 配置节解码、默认值（fallback_to_system=true）
+// 及 CommitCAS 写入后完整保留绝不静默擦除。
+func TestYAMLInventoryStore_PreservesDNSSectionAcrossCommitCAS(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	rawDir, rootDir := newPrivateStoreRoot(t)
+	const initialYAML = `version: 2
+revision: 1
+dns:
+  servers:
+    - "tls://1.1.1.1:853#cloudflare-dns.com"
+    - "https://dns.quad9.net/dns-query"
+  routes:
+    - domains: ["corp.internal"]
+      servers: ["10.0.0.53:53"]
+  search_domains: ["corp.internal"]
+  timeout: "5s"
+  trust_ad: true
+inventory: {}
+`
+	if err := os.MkdirAll(rawDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rawDir, "config.yaml"), []byte(initialYAML), 0o600); err != nil {
+		t.Fatalf("WriteFile(config.yaml): %v", err)
+	}
+	st, err := store.NewYAMLInventoryStore(store.InventoryStoreSpec{
+		ScopedFS: osfs.NewScopedRootFS(), RootDir: rootDir,
+	})
+	if err != nil {
+		t.Fatalf("NewYAMLInventoryStore: %v", err)
+	}
+	snap, err := st.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, err := st.CommitCAS(ctx, snap.Revision(), tck.MustGraph(t, "dns-keep")); err != nil {
+		t.Fatalf("CommitCAS: %v", err)
+	}
+	afterRaw, err := os.ReadFile(filepath.Join(rawDir, "config.yaml"))
+	if err != nil {
+		t.Fatalf("ReadFile after CommitCAS: %v", err)
+	}
+	doc, _, err := store.DecodeConfigDocumentYAML(afterRaw)
+	if err != nil {
+		t.Fatalf("DecodeConfigDocumentYAML after CommitCAS: %v", err)
+	}
+	cfg, err := store.DecodeDNSConfigDTO(doc.DNS)
+	if err != nil {
+		t.Fatalf("DecodeDNSConfigDTO: %v", err)
+	}
+	if !cfg.FallbackToSystem() || !cfg.TrustAD() || len(cfg.Servers()) != 2 || len(cfg.Routes()) != 1 || cfg.Timeout().Std() != 5*time.Second {
+		t.Fatalf("CommitCAS 后 dns: 配置节未完整保留: %+v", doc.DNS)
 	}
 }

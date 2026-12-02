@@ -7,7 +7,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -19,13 +18,6 @@ type EnvFixture struct {
 	ExpectedValue  string
 	MissingKey     string
 	ExpectIdentity bool
-}
-
-// SSHFPLookupFixture 描述 SSHFPLookupPort 契约测试夹具。
-type SSHFPLookupFixture struct {
-	NewLookup func(t *testing.T) ports.SSHFPLookupPort
-	KnownHost netaddr.CanonicalHost
-	MinCount  int
 }
 
 // SSHAgentFixture 描述 SSHAgentPort 契约测试夹具。
@@ -68,28 +60,6 @@ func RunEnvSuite(t *testing.T, fx EnvFixture) {
 			id, err := env.LookupLocalIdentity()
 			requireNoErr(t, err, "LookupLocalIdentity")
 			requireTrue(t, id.IsValid(), "LocalIdentityInfo 必须有效")
-		}
-	})
-}
-
-// RunSSHFPLookupSuite 验证 SSHFPLookupPort 的空上下文/零主机拒绝与有效 SSHFP 记录返回契约。
-func RunSSHFPLookupSuite(t *testing.T, fx SSHFPLookupFixture) {
-	t.Helper()
-	requireTrue(t, fx.NewLookup != nil && fx.KnownHost.IsValid(), "SSHFPLookupFixture 缺少必需字段")
-	t.Run("ValidationAndLookup", func(t *testing.T) {
-		ctx := context.Background()
-		lp := fx.NewLookup(t)
-		var nilCtx context.Context
-		var zeroHost netaddr.CanonicalHost
-		_, err := lp.LookupSSHFP(nilCtx, fx.KnownHost)
-		requireErrIs(t, err, ports.ErrNilContext, "LookupSSHFP(nil ctx)")
-		_, err = lp.LookupSSHFP(ctx, zeroHost)
-		requireErr(t, err, "LookupSSHFP(zero host)")
-		recs, err := lp.LookupSSHFP(ctx, fx.KnownHost)
-		requireNoErr(t, err, "LookupSSHFP(known)")
-		requireTrue(t, len(recs) >= fx.MinCount, "LookupSSHFP 返回记录数低于夹具预期")
-		for _, r := range recs {
-			requireTrue(t, r.IsValid(), "返回的每条 SSHFPRecord 均须有效")
 		}
 	})
 }

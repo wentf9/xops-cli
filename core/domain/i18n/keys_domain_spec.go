@@ -9,6 +9,13 @@ const (
 	KeyAlgebraicNilReceiver      MessageID = "algebraic.nil_receiver"      // 反序列化接收者为 nil
 	KeyAlgebraicNilCallback      MessageID = "algebraic.nil_callback"      // 回调函数为 nil
 
+	// core/domain/dns 哨兵错误标识（5 项）。
+	KeyDNSInvalidServer MessageID = "dns.invalid_server" // DNS 服务器规格无效
+	KeyDNSInvalidRoute  MessageID = "dns.invalid_route"  // DNS 分流路由规则无效
+	KeyDNSInvalidConfig MessageID = "dns.invalid_config" // DNS 配置无效
+	KeyDNSInvalidTrace  MessageID = "dns.invalid_trace"  // 解析溯源轨迹无效
+	KeyDNSNilReceiver   MessageID = "dns.nil_receiver"   // 反序列化接收者为 nil
+
 	// core/domain/execution 哨兵与上下文错误标识（15 哨兵 + 5 上下文）。
 	KeyExecutionInvalidLaunchDialect   MessageID = "execution.invalid_launch_dialect"  // 启动方言无效
 	KeyExecutionInvalidInterpreter     MessageID = "execution.invalid_interpreter"     // 解释器无效
@@ -81,6 +88,7 @@ const (
 	KeyInventoryHopUnknown           MessageID = "inventory.hop_unknown"               // 节点引用未知跳板
 	KeyInventoryRegexCompileFailed   MessageID = "inventory.regex_compile_failed"      // 质询正则编译失败
 	KeyInvNodeMissingAssetRef        MessageID = "inventory.node_missing_asset_ref"    // 指定节点引用缺失主机或身份资产
+	KeyInventoryNodeOptionForbidden  MessageID = "inventory.node_option_forbidden"     // 托管节点 options 禁止设置实体独占字段
 
 	// core/domain/netaddr 哨兵与上下文错误标识（6 哨兵 + 10 上下文）。
 	KeyNetaddrInvalidHost       MessageID = "netaddr.invalid_host"        // 网络主机无效

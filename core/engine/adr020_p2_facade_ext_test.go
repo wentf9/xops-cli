@@ -235,13 +235,13 @@ func assertEngineP2InventoryOps(t *testing.T, ctx context.Context, eng *engine.E
 	remEp, _ := netaddr.ParseEndpoint("10.20.0.2:22")
 	adhocOrigin, _ := inventory.NewOriginAdHoc(algebraic.None[inventory.NodeID]())
 	if _, err := eng.RememberTarget(ctx, engine.RememberTargetRequest{
-		ExplicitCLI: false, Origin: adhocOrigin, HostKeyVerified: true, NodeID: remNodeID, Endpoint: remEp, User: user,
+		ExplicitCLI: false, Origin: adhocOrigin, HostKeyVerified: true, NodeID: algebraic.Some(remNodeID), Endpoint: remEp, User: user,
 		Auth: agentAuth,
 	}); !errors.Is(err, engine.ErrInvalidRequest) {
 		t.Fatalf("非显式 CLI RememberTarget 必须拒绝，实际=%v", err)
 	}
 	remRes, err := eng.RememberTarget(ctx, engine.RememberTargetRequest{
-		ExplicitCLI: true, Origin: adhocOrigin, HostKeyVerified: true, NodeID: remNodeID, Endpoint: remEp, User: user,
+		ExplicitCLI: true, Origin: adhocOrigin, HostKeyVerified: true, NodeID: algebraic.Some(remNodeID), Endpoint: remEp, User: user,
 		Auth: agentAuth,
 	})
 	if err != nil || !remRes.IsValid() {

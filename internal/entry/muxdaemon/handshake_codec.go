@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -29,6 +30,7 @@ type HandshakeSpec struct {
 	Version              uint32               `json:"version"`
 	ConfigPath           string               `json:"config_path,omitzero"`
 	SSHConfigPath        string               `json:"ssh_config_path,omitzero"`
+	DNSServers           []string             `json:"dns_servers,omitzero"`
 	PolicyProfile        string               `json:"policy_profile,omitzero"`
 	Locale               string               `json:"locale,omitzero"`
 	TargetSpec           string               `json:"target_spec"`
@@ -80,7 +82,7 @@ type DetachController interface {
 	CompleteDetach() error
 }
 
-// Validate 校验 HandshakeSpec 协议版本、目标主机、选项层、转发列表与诊断级别均合法。
+// Validate 校验 HandshakeSpec 协议版本、目标主机、选项层、自定义 DNS 服务器列表、转发列表与诊断级别均合法。
 func (s HandshakeSpec) Validate() error {
 	if s.Version != HandshakeVersion {
 		return i18n.EF(ErrHandshakeFailed, i18n.KeyMuxDaemonHandshakeVersion, i18n.Int("version", int(s.Version)))
@@ -93,6 +95,11 @@ func (s HandshakeSpec) Validate() error {
 	}
 	if err := s.CLIOptions.Validate(); err != nil {
 		return i18n.WrapS(ErrInvalidConfig, err, i18n.KeyMuxDaemonInvalidCLIOpts)
+	}
+	for i, srv := range s.DNSServers {
+		if _, err := domdns.ParseServerSpec(srv); err != nil {
+			return domi18n.WrapS(ErrInvalidConfig, err, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "dns_servers"), domi18n.Int("index", i))
+		}
 	}
 	for i, fwd := range s.Forwards {
 		if !fwd.IsValid() {

@@ -156,7 +156,8 @@ func (s *Service) buildPlaybookGateRequest(req PlaybookRequest, prep playbookPre
 	if s.enforceStrictPaths() && prep.paths.HasProbePath {
 		canonFn = s.makePlaybookCanonicalizer(req.Playbook, prep)
 	}
-	effRisk := req.Risk.OrElse(security.RiskModerate)
+	// 单调风险下界：Playbook 执行固有风险至少为 RiskModerate（含提权时抬升至 RiskDangerous），禁止调用方借 RiskSafe 降级绕过审批。
+	effRisk := security.RiskModerate.Join(req.Risk.OrElse(security.RiskSafe))
 	if prep.hasPrivilege {
 		effRisk = security.RiskDangerous.Join(effRisk)
 	}

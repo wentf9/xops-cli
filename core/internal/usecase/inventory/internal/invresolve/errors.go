@@ -1,7 +1,9 @@
 package invresolve
 
 import (
+	"errors"
 	"slices"
+	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -40,6 +42,7 @@ var (
 	ErrEnrollmentUncertain    = domi18n.Sentinel(domi18n.KeyUCInvEnrollUncertain)    // 首连登记不确定终态
 	ErrKeyFingerprintMismatch = domi18n.Sentinel(domi18n.KeyUCInvKeyFPMismatch)      // 私钥指纹失配
 	ErrCanonicalizeFailed     = domi18n.Sentinel(domi18n.KeyUCInvCanonicalizeFailed) // 主机名两轮 DNS 规范化失败
+	ErrAmbiguousTarget        = domi18n.Sentinel(domi18n.KeyUCInvAmbiguousTarget)    // 目标规格匹配多个托管节点存在歧义
 )
 
 // AssetReferencedError 与 SecretReferencedError 均为只读结构化删除拒绝错误，
@@ -62,6 +65,16 @@ type (
 		subject string
 		refs    []inventory.SecretReference
 		valid   bool
+	}
+	// AmbiguousTargetError 描述单个目标规格同时匹配多个托管节点时的结构化歧义错误，
+	// Unwrap 为 ErrAmbiguousTarget 并实现 domi18n.LocalizableNode，携带规范候选 NodeID 列表供门控全量绑定。
+	//
+	//xops:opaque
+	//xops:failclosed
+	AmbiguousTargetError struct {
+		target     string
+		candidates []string
+		valid      bool
 	}
 )
 
@@ -134,6 +147,44 @@ func (e *SecretReferencedError) LocalizableView() domi18n.ErrorNode {
 	}
 }
 func (e *SecretReferencedError) Error() string { return domi18n.CanonicalError(e) }
+
+// NewAmbiguousTargetError 构造不可变的结构化目标歧义错误，保留规范候选节点 ID 列表。
+func NewAmbiguousTargetError(target string, candidates []string) *AmbiguousTargetError {
+	clean := slices.DeleteFunc(slices.Clone(candidates), func(s string) bool { return s == "" })
+	return &AmbiguousTargetError{target: target, candidates: clean, valid: target != "" && len(clean) > 0}
+}
+
+// AmbiguousTargetError 只读访问器与 error/Unwrap/LocalizableNode 接口实现（暴露 ErrAmbiguousTarget）。
+func (e *AmbiguousTargetError) IsValid() bool {
+	return e != nil && e.valid && e.target != "" && len(e.candidates) > 0
+}
+func (e *AmbiguousTargetError) Target() string {
+	return ifValid(e, func(v *AmbiguousTargetError) string { return v.target })
+}
+func (e *AmbiguousTargetError) Candidates() []string {
+	return ifValid(e, func(v *AmbiguousTargetError) []string { return slices.Clone(v.candidates) })
+}
+func (e *AmbiguousTargetError) Unwrap() error {
+	return PickIf[error](e.IsValid(), ErrAmbiguousTarget, nil)
+}
+func (e *AmbiguousTargetError) LocalizableView() domi18n.ErrorNode {
+	if !e.IsValid() {
+		return domi18n.ErrorNode{Message: domi18n.NewMessage(domi18n.KeyUCInvAmbiguousTarget)}
+	}
+	return domi18n.ErrorNode{
+		Sentinel: ErrAmbiguousTarget,
+		Message:  domi18n.NewMessage(domi18n.KeyUCInvAmbiguousTargetDetail, domi18n.BoundStr("target", e.target), domi18n.BoundStr("nodes", strings.Join(e.candidates, ", "))),
+	}
+}
+func (e *AmbiguousTargetError) Error() string { return domi18n.CanonicalError(e) }
+
+// AmbiguousTargetCandidates 从错误链中提取目标歧义错误携带的全部规范候选 NodeID 副本。
+func AmbiguousTargetCandidates(err error) ([]string, bool) {
+	if ae, ok := errors.AsType[*AmbiguousTargetError](err); ok && ae.IsValid() {
+		return ae.Candidates(), true
+	}
+	return nil, false
+}
 
 func ifValid[R interface{ IsValid() bool }, T any](r R, fn func(R) T) T {
 	if !r.IsValid() {

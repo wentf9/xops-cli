@@ -49,6 +49,10 @@ func lookupDoctor(id string) string {
 		return "encrypted private key fingerprint does not match configured binding"
 	case "uc.doctor.legacy_config_detected":
 		return "legacy configuration file detected; run xops-migrate to migrate to v2"
+	case "uc.doctor.node_id_endpoint_mismatch":
+		return "node ID contains stale endpoint or user token ({token}) that disagrees with current target ({endpoint})"
+	case "uc.doctor.global_proxy_hop_missing":
+		return "global options.proxy jump hop {hop} does not match any managed node or OpenSSH host"
 	default:
 		return ""
 	}
@@ -79,5 +83,7 @@ func keysDoctor() []string {
 		"uc.doctor.private_key_inspect_failed",
 		"uc.doctor.private_key_fp_mismatch",
 		"uc.doctor.legacy_config_detected",
+		"uc.doctor.node_id_endpoint_mismatch",
+		"uc.doctor.global_proxy_hop_missing",
 	}
 }

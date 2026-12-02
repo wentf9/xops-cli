@@ -34,7 +34,7 @@ func RunMux(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if parsed.Sub == "start" && parsed.Daemon {
 		return runMuxStartBackground(ctx, rt, parsed, jsonOut)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		client, err := requireSSHClient(runner)
 		if err != nil {
@@ -52,7 +52,7 @@ func runMuxStartBackground(ctx context.Context, rt *clikit.Runtime, parsed muxAr
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	initOpts.Quiet = parsed.Diag.Quiet
 	res, err := rt.Hooks.SpawnDetachedMux(ctx, clikit.DetachedMuxSpawnRequest{
 		InitOptions:  initOpts,
@@ -82,7 +82,7 @@ func runMuxDaemon(ctx context.Context, rt *clikit.Runtime, parsed muxArgs, jsonO
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	initOpts.Quiet = parsed.Diag.Quiet
 	req := clikit.MuxDaemonStartRequest{
 		InitOptions:             initOpts,

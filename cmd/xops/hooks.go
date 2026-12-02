@@ -68,11 +68,13 @@ func buildTUITakeover(eng *engine.Engine, stdin io.Reader, stdout, stderr io.Wri
 			target = strings.TrimSpace(tReq.NodeID)
 		}
 		out, sshErr := eng.InteractiveSSH(tCtx, engine.InteractiveSSHRequest{
-			TargetSpec: target,
-			Stdin:      stdin,
-			Stdout:     stdout,
-			Stderr:     stderr,
-			RequestTTY: engine.RequestTTYAuto,
+			TargetSpec:          target,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
+			Stdin:               stdin,
+			Stdout:              stdout,
+			Stderr:              stderr,
+			RequestTTY:          engine.RequestTTYAuto,
 		})
 		if sshErr != nil {
 			return sshErr

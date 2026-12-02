@@ -19,7 +19,7 @@ func finalizeCNAMERewrite(
 	candidate string,
 	finalHost netaddr.CanonicalHost,
 ) (CanonicalizeOutcome, error) {
-	addrs, err := in.Budget.LookupHost(ctx, in.Resolver, finalHost.String())
+	ipRes, err := in.Budget.LookupIP(ctx, in.Resolver, finalHost.String(), option.AddressFamilyAny)
 	if err != nil {
 		if ctx.Err() != nil {
 			return CanonicalizeOutcome{}, ctx.Err()
@@ -31,18 +31,30 @@ func finalizeCNAMERewrite(
 		}
 		return handleCanonicalizeFailure(ctx, in, finalHost.String(), wrapDNSLookupError(in, finalHost.String(), err))
 	}
+	addrs := addrsToStrings(ipRes)
 	ip, hasIP := SelectResolvedIP(addrs, in.Policy.AddressFamily()).Get()
 	if !hasIP {
 		EmitDiag(ctx, in.DiagSink, 2, diagScopeCanon, finalHost.String(),
 			"CNAME target resolved no IP matching configured AddressFamily")
 		return handleCanonicalizeFailure(ctx, in, finalHost.String(), nil)
 	}
+	meta := ipRes.Meta()
 	EmitDiag(ctx, in.DiagSink, 1, diagScopeCanon, in.OrigHost.String(),
-		fmt.Sprintf("canonicalized %s -> %s via CNAME (resolved %s)", candidate, finalHost, ip))
+		fmt.Sprintf("canonicalized %s -> %s via CNAME (resolved %s via %s)", candidate, finalHost, ip, meta.Server()))
 	return CanonicalizeOutcome{
-		NeedsPass2: true, Canonicalized: true,
+		NeedsPass2: true, Canonicalized: true, ViaCNAME: true,
 		CanonicalHost: algebraic.Some(finalHost), ResolvedAddrs: addrs,
+		DNSSource: meta.Source(), DNSServer: meta.Server(), MatchedRoute: meta.MatchedRoute(),
 	}, nil
+}
+
+func addrsToStrings(res ports.DNSIPResult) []string {
+	addrs := res.Addrs()
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.String())
+	}
+	return out
 }
 
 // tracePermittedCNAMEs 在共享 DNS 预算内沿 LookupCNAME 逐跳追链（上限 MaxCNAMEHops=8 跳 + 已访问集防环），
@@ -64,10 +76,11 @@ func tracePermittedCNAMEs(
 	allHopsPermitted := true
 
 	for {
-		nextRaw, lErr := in.Budget.LookupCNAME(ctx, in.Resolver, cur.String())
+		cnRes, lErr := in.Budget.LookupCNAME(ctx, in.Resolver, cur.String())
 		if lErr != nil {
 			return handleCNAMELookupErr(ctx, in, startHost.String(), cur.String(), hops, lErr)
 		}
+		nextRaw := cnRes.Target()
 		nextHost, pErr := parseCanonicalDNSTarget(nextRaw, startHost.String())
 		if pErr != nil {
 			return cnameTraceResult{hardErr: pErr}

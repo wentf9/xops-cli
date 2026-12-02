@@ -23,7 +23,7 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 			return zeroVal[BatchExecReport](), err
 		}
 		return e.automation.BatchExec(c, ucauto.BatchExecRequest{
-			Targets: nodes, Selector: req.Selector, CLIOptions: req.CLIOptions,
+			Targets: nodes, Selector: req.Selector, Selection: req.Selection, CLIOptions: req.CLIOptions,
 			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
 			ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
 			Command: req.Command, ExecutionOverride: req.ExecutionOverride,
@@ -42,7 +42,7 @@ func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (Playbook
 			return zeroVal[PlaybookRunResult](), err
 		}
 		return e.automation.RunPlaybook(c, ucauto.PlaybookRequest{
-			Playbook: req.Playbook, Targets: nodes, CLIOptions: req.CLIOptions,
+			Playbook: req.Playbook, Targets: nodes, Selection: req.Selection, CLIOptions: req.CLIOptions,
 			AllowDNSResolve: req.AllowDNSResolve, AllowFullAdHocTier4: req.AllowFullAdHocTier4,
 			DefaultProfile: req.DefaultProfile,
 			Privilege:      req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,

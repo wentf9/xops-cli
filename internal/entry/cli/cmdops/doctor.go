@@ -51,7 +51,7 @@ func RunDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	docRT := *rt
 	docRT.SuppressLegacyHint = true
 	return docRT.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {

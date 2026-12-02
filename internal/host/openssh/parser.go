@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -163,7 +164,29 @@ func parseHostStmt(filePath string, lineNo int, key, val string) (configStmt, bo
 	if pErr != nil || len(pats) == 0 {
 		return configStmt{}, false, i18n.EF(ErrInvalidConfig, i18n.KeyHostOpenSSHInvalidClause, i18n.BoundStr("file", filePath), i18n.Int("line", lineNo), i18n.Str("clause", "Host"))
 	}
+	for i, pat := range pats {
+		pats[i] = canonicalizeHostIPv6Pattern(pat)
+	}
 	return configStmt{kind: stmtHost, file: filePath, line: lineNo, key: key, rawVal: val, patterns: pats}, true, nil
+}
+
+// canonicalizeHostIPv6Pattern 将 Host / Match host / Match originalhost 子句中不含通配符与方括号的裸 IPv6 字面量
+// （如 2001:0db8::1 或 !2001:0DB8::1）归一化为 RFC 5952 规范形式，与 option.ParseOriginalHost 对 IPv6 目标的规范化保持单一权威对齐。
+func canonicalizeHostIPv6Pattern(pat string) string {
+	neg, body := strings.HasPrefix(pat, "!"), pat
+	if neg {
+		body = pat[1:]
+	}
+	if !strings.ContainsRune(body, ':') || strings.ContainsAny(body, "[]") || hasGlobMeta(body) {
+		return pat
+	}
+	if ch, err := netaddr.ParseCanonicalHost(body); err == nil && ch.IsIPv6() {
+		if neg {
+			return "!" + ch.String()
+		}
+		return ch.String()
+	}
+	return pat
 }
 
 func parseMatchStmt(filePath string, lineNo int, key, val string) (configStmt, bool, error) {

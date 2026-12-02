@@ -19,9 +19,9 @@ type HostsProbeFlags struct {
 	Common       clikit.CommonFlags
 	CLIOpts      option.OptionLayer
 	AllNodes     bool
-	NodeIDs      []inventory.NodeID
+	Nodes        []string
 	Tags         []inventory.Tag
-	ExcludeNodes []inventory.NodeID
+	ExcludeNodes []string
 	ExcludeTags  []inventory.Tag
 	Privilege    bool
 	Save         bool
@@ -30,9 +30,19 @@ type HostsProbeFlags struct {
 	Pos          []string
 }
 
-// HasBatchSelector 报告是否指定了任一批量节点选择器。
+// HasInclusionSelector 报告是否指定了任一包含型批量节点选择器（--all/--nodes/--tags）。
+func (f HostsProbeFlags) HasInclusionSelector() bool {
+	return f.AllNodes || len(f.Nodes) > 0 || len(f.Tags) > 0
+}
+
+// HasExcludeSelector 报告是否指定了任一排除型选择器（--exclude-nodes/--exclude-tags）。
+func (f HostsProbeFlags) HasExcludeSelector() bool {
+	return len(f.ExcludeNodes) > 0 || len(f.ExcludeTags) > 0
+}
+
+// HasBatchSelector 报告是否指定了任一包含型或排除型批量节点选择器。
 func (f HostsProbeFlags) HasBatchSelector() bool {
-	return f.AllNodes || len(f.NodeIDs) > 0 || len(f.Tags) > 0 || len(f.ExcludeNodes) > 0 || len(f.ExcludeTags) > 0
+	return f.HasInclusionSelector() || f.HasExcludeSelector()
 }
 
 // ParseHostsProbeFlags 解析 `hosts probe` 全部长/短选项并校验目标互斥约束。
@@ -112,13 +122,13 @@ func applyHostsProbeValue(cur *clikit.FlagCursor, name, inlineVal string, hasEq 
 	}
 	switch name {
 	case "nodes":
-		return appendNodeIDsCSV("--nodes", val, &f.NodeIDs)
+		return appendTargetExprsCSV("--nodes", val, &f.Nodes)
 	case "exclude-nodes":
-		return appendNodeIDsCSV("--exclude-nodes", val, &f.ExcludeNodes)
+		return appendTargetExprsCSV("--exclude-nodes", val, &f.ExcludeNodes)
 	case "tags":
-		return ParseTagsCSV(val, &f.Tags)
+		return ParseTagsCSV("--tags", val, &f.Tags)
 	case "exclude-tags":
-		return ParseTagsCSV(val, &f.ExcludeTags)
+		return ParseTagsCSV("--exclude-tags", val, &f.ExcludeTags)
 	case "concurrency":
 		n, pErr := clikit.ParsePositiveInt("--concurrency", val)
 		if pErr != nil {
@@ -138,23 +148,20 @@ func applyHostsProbeValue(cur *clikit.FlagCursor, name, inlineVal string, hasEq 
 	}
 }
 
-func appendNodeIDsCSV(flagName, raw string, dst *[]inventory.NodeID) error {
-	for _, item := range clikit.SplitCSV(raw) {
-		id, err := inventory.ParseNodeID(item)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", item))
-		}
-		*dst = append(*dst, id)
+func appendTargetExprsCSV(flagName, raw string, dst *[]string) error {
+	items, err := clikit.ParseNonEmptyCSV(flagName, raw)
+	if err != nil {
+		return err
 	}
+	*dst = append(*dst, items...)
 	return nil
 }
 
 func validateHostsProbeFlags(f HostsProbeFlags) error {
-	hasBatch := f.HasBatchSelector()
-	if len(f.Pos) > 0 && hasBatch {
+	if len(f.Pos) > 0 && f.HasBatchSelector() {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeTargetConflict)
 	}
-	if len(f.Pos) == 0 && !hasBatch {
+	if len(f.Pos) == 0 && !f.HasInclusionSelector() {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeMissingTarget)
 	}
 	if len(f.Pos) > 1 {

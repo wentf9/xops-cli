@@ -19,7 +19,9 @@ XOps v2 严格区分 4 类节点来源，以确定 OpenSSH 配置层（Tier-4）
 1. `managed`：由 XOps 托管并持久化在 `config.yaml` 中的标准节点。
 2. `openssh_virtual`：运行时直接从 `~/.ssh/config` 解析的只读虚拟主机。
 3. `openssh_derived`：通过 `xops config import --format openssh` 导入生成的持久化派生节点。
-4. `ad_hoc`：命令行临时输入的 `user@host[:port]` 目标（未写入资产库）。
+4. `ad_hoc`：命令行临时输入的 `[user@]host[:port]` 目标（未命中任何已保存托管节点与 `~/.ssh/config` 虚拟主机）。
+
+> **四级统一目标与 DNS 解析层**：全仓目标与域名寻址统一收敛至固定四级优先级：**`本地托管资产（Managed） > OpenSSH 配置（OpenSSH，含字面量/通配符/Match/条件 Include） > 自定义 DNS（Custom DNS，UDP/TCP/DoT/DoH 与分流路由） > 系统 DNS（System DNS）`**。除直接按节点 ID 或节点别名连接外，使用 `user@host:port`（含 `-l` / `-p`、IPv6/DNS 规范形式或 `Host` ID/别名）连接时，解析器会自动按精确端点 `(host, port)` 与用户匹配已保存的托管节点；若端口或用户不匹配则不复用既有凭据（守 `INV-E2`）；多节点同时命中时失败关闭并列出候选节点 ID。批量选择器（`exec`/`scp`/`playbook`/`hosts probe`/MCP）统一求值 `Node.Tags ∪ Host.Tags`，且 `--exclude-nodes`/`--exclude-tags` 零 DNS 恒最高优先级生效；资产管理命令（`get`/`update-host`/`update-node`/`rename-node`/`delete-node`/`delete-host`/`add-node --host`）均支持别名寻址。
 
 ## 2. 查询、解析与诊断资产
 
@@ -38,9 +40,10 @@ xops hosts get web-01
 xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 
-# 解析目标生效连接计划（展示来源、最终端点、跳数与 PlanDigest；传 --resolve-dns 启用两轮 DNS CanonicalizeHostname 规范化）
+# 解析目标生效连接计划与四级溯源轨迹（默认启用 DNS 解析与只读地址探测；传 --no-dns 离线纯配置解析；传 --dns-server 临时覆写 DNS）
 xops hosts resolve web-01
-xops hosts resolve --resolve-dns web-short
+xops hosts resolve --no-dns web-01
+xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
 xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
 
 # 主动探测远端 Shell / 解释器与可选提权工具（默认严格只读；仅传 --save 时对受管节点 CAS 写回元数据）
@@ -85,11 +88,17 @@ xops hosts create-node --id web-01 --host h-web1 --identity id-key \
 # 一步创建三实体并在实测 SSH 首连验证通过后再原子 CAS 入库（add-node 为 create-node 别名）
 xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
 
-# 或在日常 ssh / scp / sftp 首次建连成功时直接记忆建档（仅显式 CLI 可用，零明文密码，拒绝覆盖同名节点）
+# 或在日常 ssh / scp / sftp 首次建连成功时直接记忆建档（仅显式 CLI 可用，零明文密码，省略 --alias 时自动生成与 IP/端口解耦的 node-<8hex>）
 xops ssh --remember --alias edge-02 deploy@192.0.2.51
 
+# 原子重命名节点并级联重写全部下游 ProxyJump（保留 user@ 与 :port）与 OriginAdHoc.ParentNode
+xops hosts rename-node bastion gw-01 --keep-alias --cascade-refs=true
+
+# 修改 Host IP/端口时默认不静默改名并返回过期 NodeID 提醒；传 --sync-node-ids 单次 CAS 同步派生 NodeID 与下游跳板
+xops hosts update-host --id 10.0.0.1-10039 --address 10.0.0.2:20022 --sync-node-ids
+
 xops hosts update-node --id web-01 --host h-web1 --identity id-key \
-  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --cascade-refs --gc-old-secrets
 
 # 删除资产（自动执行引用完整性检查；若仍被其他 Node 引用将拒绝删除）
 xops hosts delete-node web-01 --delete-unused-secrets
@@ -149,6 +158,6 @@ Tier-1: CLI 命令行参数（-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / 
 
 ### 三态安全隔离裁剪规则（INV-D2）
 
-- **`openssh_virtual` / `openssh_derived` 与显式 CLI `ad_hoc`**：完整继承 Tier-4（`~/.ssh/config`）的全部有效选项；启用两轮 DNS 解析时（`ssh` / `hosts resolve --resolve-dns`）支持 `CanonicalizeHostname` 与 `Match canonical`/`!canonical`，并将规范化终点冻结进不可变 `SealedConnectionPlan` 防审批漂移。
-- **`managed`（XOps 原生托管）与 MCP `ad_hoc`**：按 `INV-D2` 严格仅从 Tier-4 继承**多路复用与传输层选项**（`OptionClassMux ∪ OptionClassTransport`，如 `ControlMaster`/`ControlPath`/`ControlPersist`、超时/保活/算法），不触发 DNS 规范化（`AllowDNSResolve=false`），并在 MCP 下物理阻断裸主机隐式升级为 `openssh_virtual`，防止 `~/.ssh/config` 中宽泛的 `Host *` 规则篡改托管节点或 AI Agent 会话的认证、转发与路由。
+- **`openssh_virtual` / `openssh_derived` 与显式 CLI `ad_hoc`**：完整继承 Tier-4（`~/.ssh/config`）的全部有效选项；启用两轮 DNS 解析时（`ssh` / `hosts resolve`）支持 `CanonicalizeHostname` 与 `Match canonical`/`!canonical`，并将规范化终点冻结进不可变 `SealedConnectionPlan` 防审批漂移。
+- **`managed`（XOps 原生托管）与 MCP `ad_hoc`**：按 `INV-D2` 严格仅从 Tier-4 继承**多路复用与传输层选项**（`OptionClassMux ∪ OptionClassTransport`，如 `ControlMaster`/`ControlPath`/`ControlPersist`、超时/保活/算法）；托管节点拨号期经统一 DNS 层（`Custom DNS -> System DNS`，含 `dns.search_domains`）解析主机名，且仅当节点自身 `node.options.canonicalize_hostname`（Tier-2）显式开启时启用两轮规范化（Tier-3/Tier-4 裁剪）；MCP 下同时物理阻断外发规范化 DNS 与裸主机隐式升级为 `openssh_virtual`。
 - 若需彻底禁用 Tier-4 读取，可在全局或任意命令传入 `-F none`（或 `--ssh-config none`）。

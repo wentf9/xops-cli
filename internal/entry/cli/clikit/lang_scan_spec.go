@@ -48,7 +48,7 @@ func isSSHShortValue(ch byte) bool {
 }
 
 func isValueTakingLongFlag(cmd, name string) bool {
-	if name == "policy" || name == "ssh-config" {
+	if name == "policy" || name == "ssh-config" || name == "dns-server" {
 		return true
 	}
 	switch cmd {
@@ -132,7 +132,7 @@ func isSFTPValueLongFlag(name string) bool {
 func isHostsValueLongFlag(name string) bool {
 	switch name {
 	case "kind", "tag", "tags", "nodes", "exclude-nodes", "exclude-tags",
-		"concurrency", "timeout", "ref", "store", "id", "address", "endpoint",
+		"concurrency", "timeout", "ref", "store", "id", "new-id", "address", "endpoint",
 		"alias", "aliases", "desc", "description", "expected-revision",
 		"user", "auth-kind", "password-ref", "key-path", "cert-path",
 		"passphrase-ref", "key-fingerprint", "agent-spec",

@@ -6,18 +6,19 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetresolve"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 type nodeUpsertFlags struct {
 	common           clikit.CommonFlags
 	idRaw            string
+	newIDRaw         string
 	hostRaw          string
 	identRaw         string
 	aliases          []inventory.Alias
@@ -35,6 +36,10 @@ type nodeUpsertFlags struct {
 	expRevRaw        string
 	gcOld            bool
 	verify           bool
+	syncID           bool
+	keepAlias        bool
+	cascadeRefs      bool
+	strictDrift      bool
 	addrRaw          string
 	userRaw          string
 	authKind         string
@@ -56,35 +61,69 @@ func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	if isUpdate && f.verify {
-		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsVerifyUpdateConflict))
+	if err := validateNodeUpsertFlagMode(isUpdate, f); err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	spec, err := buildNodeOrBundleSpec(f)
+	draft, err := buildNodeOrBundleDraft(f, isUpdate)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		if f.verify || spec.hasBundle {
-			return executeNodeBundleOrVerify(ctx, rt, runner, spec, f.verify, jsonOut)
+		if f.verify || draft.HasBundle || (isUpdate && (draft.NewID.IsSome() || draft.SyncDerivedID)) {
+			return executeNodeBundleOrVerify(ctx, rt, runner, draft, isUpdate, f.verify, jsonOut)
 		}
-		client, err := assetfmt.RequireInventoryClient(runner)
-		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-		}
-		var res engine.MutationResult
-		action := "create_node"
-		if isUpdate {
-			action = "update_node"
-			res, err = client.UpdateNode(ctx, spec.nodeReq)
-		} else {
-			res, err = client.CreateNode(ctx, spec.nodeReq)
-		}
-		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-		}
-		return assetfmt.RenderMutationResult(rt, action, res, jsonOut)
+		return executeDirectNodeMutation(ctx, rt, runner, draft, isUpdate, jsonOut)
 	})
+}
+
+func executeDirectNodeMutation(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, draft assetresolve.NodeUpsertDraft, isUpdate, jsonOut bool) int {
+	client, err := assetfmt.RequireInventoryClient(runner)
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	req, err := assetresolve.BuildDirectNodeMutationRequest(ctx, runner, draft, isUpdate)
+	if err != nil {
+		return failAssetMutationErr(rt, jsonOut, err)
+	}
+	action := "create_node"
+	var res engine.MutationResult
+	if isUpdate {
+		action = "update_node"
+		res, err = client.UpdateNode(ctx, req)
+	} else {
+		res, err = client.CreateNode(ctx, req)
+	}
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	return assetfmt.RenderMutationResult(rt, action, res, jsonOut)
+}
+
+func validateNodeUpsertFlagMode(isUpdate bool, f nodeUpsertFlags) error {
+	if isUpdate && f.verify {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsVerifyUpdateConflict)
+	}
+	if strings.TrimSpace(f.newIDRaw) != "" && f.syncID {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsNewIDSyncConflict)
+	}
+	if !isUpdate {
+		for _, pair := range []struct {
+			set  bool
+			flag string
+		}{
+			{strings.TrimSpace(f.newIDRaw) != "", "--new-id"},
+			{f.syncID, "--sync-id"},
+			{f.keepAlias, "--keep-alias"},
+			{f.cascadeRefs, "--cascade-refs"},
+			{f.strictDrift, "--strict-policy-drift"},
+		} {
+			if pair.set {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsRenameFlagUpdateOnly, i18n.BoundStr("flag", pair.flag))
+			}
+		}
+	}
+	return nil
 }
 
 func parseNodeUpsertFlags(args []string) (nodeUpsertFlags, error) {
@@ -113,6 +152,22 @@ func applyNodeLongFlag(cur *clikit.FlagCursor, tok string, f *nodeUpsertFlags) e
 		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
 		f.verify = v
 		return err
+	case "sync-id":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.syncID = v
+		return err
+	case "keep-alias":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.keepAlias = v
+		return err
+	case "cascade-refs":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.cascadeRefs = v
+		return err
+	case "strict-policy-drift":
+		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+		f.strictDrift = v
+		return err
 	}
 	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
 	if err != nil {
@@ -125,14 +180,16 @@ func applyNodeFlagValue(name, val, rawTok string, f *nodeUpsertFlags) error {
 	switch name {
 	case "id":
 		f.idRaw = val
+	case "new-id":
+		f.newIDRaw = val
 	case "host":
 		f.hostRaw = val
 	case "identity":
 		f.identRaw = val
 	case "alias", "aliases":
-		return assetfmt.ParseAliasesCSV(val, &f.aliases)
+		return assetfmt.ParseAliasesCSV("--"+name, val, &f.aliases)
 	case "tag", "tags":
-		return assetfmt.ParseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
 	case "jump", "proxy-jump":
 		f.jumpRaw = val
 	case "proxy-command":
@@ -185,52 +242,50 @@ func applyNodeInlineBundleFlag(name, val, rawTok string, f *nodeUpsertFlags) err
 	return nil
 }
 
-func buildNodeMutationReq(f nodeUpsertFlags) (engine.NodeMutationRequest, error) {
+func buildNodeBaseDraft(f nodeUpsertFlags) (assetresolve.NodeUpsertDraft, error) {
 	id, err := inventory.ParseNodeID(f.idRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--id"), i18n.BoundStr("value", f.idRaw))
+		return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--id"), i18n.BoundStr("value", f.idRaw))
 	}
 	hostID, err := inventory.ParseHostID(f.hostRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--host"), i18n.BoundStr("value", f.hostRaw))
+		return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--host"), i18n.BoundStr("value", f.hostRaw))
 	}
 	identID, err := inventory.ParseIdentityID(f.identRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--identity"), i18n.BoundStr("value", f.identRaw))
+		return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--identity"), i18n.BoundStr("value", f.identRaw))
 	}
 	proxy, err := assetfmt.BuildNodeProxyRoute(f.jumpRaw, f.proxyCmdRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, err
+		return assetresolve.NodeUpsertDraft{}, err
 	}
 	profOpt, err := assetfmt.BuildOptionalNodeProfile(f.dialectRaw, f.interpRaw, f.loginRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, err
+		return assetresolve.NodeUpsertDraft{}, err
 	}
 	privPolicyOpt, err := clikit.BuildOptionalPrivilegePolicy(f.privMethodRaw, f.privNonInteract, f.privPromptPatRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, err
+		return assetresolve.NodeUpsertDraft{}, err
 	}
 	var privOpt algebraic.Option[secret.Ref]
 	if strings.TrimSpace(f.privRefRaw) != "" {
 		ref, err := secret.ParseRef(f.privRefRaw)
 		if err != nil {
-			return engine.NodeMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--priv-password-ref"), i18n.BoundStr("value", f.privRefRaw))
+			return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--priv-password-ref"), i18n.BoundStr("value", f.privRefRaw))
 		}
 		privOpt = algebraic.Some(ref)
 	}
 	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
 	if err != nil {
-		return engine.NodeMutationRequest{}, err
+		return assetresolve.NodeUpsertDraft{}, err
 	}
-	node, err := inventory.NewNode(inventory.NodeSpec{
-		ID: id, HostRef: hostID, IdentityRef: identID, Aliases: f.aliases, Tags: f.tags,
+	return assetresolve.NodeUpsertDraft{
+		RawTargetID: id, RawHostID: hostID, IdentID: identID, Aliases: f.aliases, Tags: f.tags,
 		Proxy: proxy, Execution: profOpt, Privilege: privPolicyOpt, PrivilegePasswordRef: privOpt,
-		Origin: inventory.NewOriginManaged(), Description: f.desc,
-	})
-	if err != nil {
-		return engine.NodeMutationRequest{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
-	}
-	return engine.NodeMutationRequest{Node: node, ExpectedRevision: expRev, GCUnreferencedOldSecrets: f.gcOld}, nil
+		Description: f.desc, ExpectedRevision: expRev, GCUnreferencedOldSecrets: f.gcOld,
+		SyncDerivedID: f.syncID, KeepOldIDAsAlias: f.keepAlias,
+		CascadeReferences: f.cascadeRefs, StrictPolicyDrift: f.strictDrift,
+	}, nil
 }
 
 type assetDeleteFlags struct {
@@ -262,10 +317,13 @@ func runAssetDelete(ctx context.Context, rt *clikit.Runtime, kind string, args [
 		ID: f.pos[0], ExpectedRevision: expRev,
 		DeleteUnusedSecrets: f.delUnused, RequireSecretsUnreferenced: f.reqUnref,
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+		if req, err = assetfmt.ResolveCLIDeleteAssetID(ctx, runner, kind, req); err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		res, err := dispatchDeleteAsset(ctx, client, kind, req)

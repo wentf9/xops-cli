@@ -18,3 +18,13 @@ func BuildHostItems(snap engine.InventorySnapshot) []HostItem {
 func BuildHostItemsFromEntities(hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) []HostItem {
 	return tuiform.BuildHostItemsFromEntities(hosts, idents, nodes)
 }
+
+// BuildOpenSSHVirtualHostItems 将只读 OpenSSH 虚拟主机列表投影为非遮蔽只读 HostItem。
+func BuildOpenSSHVirtualHostItems(vhs []engine.OpenSSHVirtualHost, existing []HostItem) []HostItem {
+	return tuiform.BuildOpenSSHVirtualHostItems(vhs, existing)
+}
+
+// MergeHostItems 合并托管主机列表与只读 OpenSSH 虚拟主机列表（托管优先）。
+func MergeHostItems(managed, virtual []HostItem) []HostItem {
+	return tuiform.MergeHostItems(managed, virtual)
+}

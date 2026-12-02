@@ -270,13 +270,13 @@ func TestResolveTarget_C3_DiagnosticSinkTraceAndSanitization(t *testing.T) {
 		t.Fatalf("trace.WithTrace: %v", err)
 	}
 
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	res.SetCNAME("api.alias.internal", "api-01.prod.internal")
 	res.SetHost("api-01.prod.internal", "10.70.0.1")
 	diag := sim.NewSimDiagnosticSink()
 
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Env: mustLocalEnv(t, nil), CanonicalResolver: res, DiagnosticSink: diag,
+		Env: mustLocalEnv(t, nil), DNSResolver: res, DiagnosticSink: diag,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)

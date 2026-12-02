@@ -5,8 +5,11 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 )
 
 // 节点 CRUD 表单支持的认证方式与提权策略枚举文本。
@@ -41,6 +44,7 @@ type NodeBundle struct {
 	Host            inventory.Host
 	Identity        inventory.Identity
 	Node            inventory.Node
+	OrigNodeID      algebraic.Option[inventory.NodeID]
 	IsEdit          bool
 	AuthTouched     bool
 	PrivTouched     bool
@@ -50,19 +54,22 @@ type NodeBundle struct {
 
 // NodeForm 实现 3 实体（Host + Identity + Node）新增与编辑模态表单纯状态机（零副作用）。
 type NodeForm struct {
-	active        bool
-	isEdit        bool
-	origHostID    string
-	origIdentID   string
-	origValues    [NodeFormFieldCount]string
-	focus         NodeFormField
-	values        [NodeFormFieldCount]string
-	authIdx       int
-	privIdx       int
-	submitting    bool
-	probing       bool
-	probeFeedback domi18n.Message
-	err           error
+	active           bool
+	isEdit           bool
+	origNodeID       string
+	origHostID       string
+	origIdentID      string
+	origOrigin       inventory.NodeOrigin
+	idManuallyEdited bool
+	origValues       [NodeFormFieldCount]string
+	focus            NodeFormField
+	values           [NodeFormFieldCount]string
+	authIdx          int
+	privIdx          int
+	submitting       bool
+	probing          bool
+	probeFeedback    domi18n.Message
+	err              error
 }
 
 func authModeOptions() []string {
@@ -96,8 +103,10 @@ func (f *NodeForm) OpenEdit(item HostItem) {
 	*f = NodeForm{
 		active:      true,
 		isEdit:      true,
+		origNodeID:  item.NodeID,
 		origHostID:  item.HostID,
 		origIdentID: item.IdentityID,
+		origOrigin:  resolveEditedOrigin(item),
 		focus:       NodeFieldEndpoint,
 		authIdx:     authIdx,
 		privIdx:     privIdx,
@@ -162,11 +171,11 @@ func (f *NodeForm) MarkValidationErr(err error) {
 	f.err = err
 }
 
-// ProbeTarget 推导 Ctrl+T 探测使用的目标规格（编辑态优先使用 NodeID，新建态拼装 user@endpoint）。
+// ProbeTarget 推导 Ctrl+T 探测使用的目标规格（编辑态未改动 Endpoint/User 时使用原 NodeID，新建或已改端点/用户脏态拼装实时 user@endpoint）。
 func (f *NodeForm) ProbeTarget() string {
 	nodeID := strings.TrimSpace(f.values[NodeFieldID])
-	if f.isEdit && nodeID != "" {
-		return nodeID
+	if f.isEdit && strings.TrimSpace(f.origNodeID) != "" && !f.isProbeTargetDirty() {
+		return strings.TrimSpace(f.origNodeID)
 	}
 	ep := normalizeEndpointInput(f.values[NodeFieldEndpoint])
 	if ep == "" {
@@ -177,6 +186,11 @@ func (f *NodeForm) ProbeTarget() string {
 		return user + "@" + ep
 	}
 	return ep
+}
+
+func (f *NodeForm) isProbeTargetDirty() bool {
+	return normalizeEndpointInput(f.values[NodeFieldEndpoint]) != normalizeEndpointInput(f.origValues[NodeFieldEndpoint]) ||
+		strings.TrimSpace(f.values[NodeFieldUser]) != strings.TrimSpace(f.origValues[NodeFieldUser])
 }
 
 // HandleKey 处理单个按键事件并返回模态跃迁结果。
@@ -245,12 +259,35 @@ func (f *NodeForm) editFocusedField(msg tea.KeyPressMsg) {
 		}
 		return
 	}
-	if f.isEdit && f.focus == NodeFieldID {
-		return
-	}
 	updated, changed := EditRuneText(f.values[f.focus], msg, maxFormFieldRunes)
 	if changed {
 		f.values[f.focus] = updated
 		f.err = nil
+		if f.focus == NodeFieldID {
+			f.idManuallyEdited = true
+		} else if f.isEdit && !f.idManuallyEdited && (f.focus == NodeFieldEndpoint || f.focus == NodeFieldUser) {
+			f.tryLiveSyncDerivedNodeID()
+		}
+	}
+}
+
+func (f *NodeForm) tryLiveSyncDerivedNodeID() {
+	origID, err := inventory.ParseNodeID(strings.TrimSpace(f.origNodeID))
+	if err != nil {
+		return
+	}
+	oldEP, err1 := netaddr.ParseEndpoint(normalizeEndpointInput(f.origValues[NodeFieldEndpoint]))
+	newEP, err2 := netaddr.ParseEndpoint(normalizeEndpointInput(f.values[NodeFieldEndpoint]))
+	oldU, err3 := option.ParseUsername(strings.TrimSpace(f.origValues[NodeFieldUser]))
+	newU, err4 := option.ParseUsername(strings.TrimSpace(f.values[NodeFieldUser]))
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return
+	}
+	if oldEP.Equal(newEP) && oldU.Equal(newU) {
+		f.values[NodeFieldID] = origID.String()
+		return
+	}
+	if nextID, matched := inventory.DeriveNodeIDFromTemplate(origID, oldU, oldEP, newU, newEP); matched {
+		f.values[NodeFieldID] = nextID.String()
 	}
 }

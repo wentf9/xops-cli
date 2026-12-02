@@ -171,6 +171,7 @@ func isInvalidParamsError(err error) bool {
 		errors.Is(err, ports.ErrInvalidArgument) ||
 		errors.Is(err, ucinv.ErrInvalidRequest) ||
 		errors.Is(err, ucinv.ErrInvalidTarget) ||
+		errors.Is(err, ucinv.ErrAmbiguousTarget) ||
 		errors.Is(err, ucsess.ErrInvalidRequest) ||
 		errors.Is(err, uctrans.ErrInvalidRequest) ||
 		errors.Is(err, ucauto.ErrInvalidRequest) ||

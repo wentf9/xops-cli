@@ -322,7 +322,7 @@ func assertBatchExecDisallowDNSClamp(t *testing.T, ctx context.Context, cmdPlan 
 	})
 	p, _ := pool.NewPool(ctx, pool.PoolConfig{Dialer: sim.NewSimDialer(clk, rng.Fork()), Clock: clk, Entropy: rng.Fork()})
 	defer func() { _ = p.Close() }()
-	resolver := sim.NewSimCanonicalResolver(clk)
+	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.88")
 	hID, _ := inventory.ParseHostID("h-app")
 	ep, _ := netaddr.ParseEndpoint("app:22")
@@ -340,13 +340,13 @@ func assertBatchExecDisallowDNSClamp(t *testing.T, ctx context.Context, cmdPlan 
 	doms, _ := option.ParseCanonicalDomains([]string{"corp.example"})
 	var zeroID ports.LocalIdentityInfo
 	invSvc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store:             invStore,
-		Gate:              g,
-		Env:               sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroID),
-		CanonicalResolver: resolver,
-		GlobalOptions:     option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeAlways).WithCanonicalDomains(doms),
-		Clock:             clk,
-		Entropy:           rng.Fork(),
+		Store:         invStore,
+		Gate:          g,
+		Env:           sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroID),
+		DNSResolver:   resolver,
+		GlobalOptions: option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeAlways).WithCanonicalDomains(doms),
+		Clock:         clk,
+		Entropy:       rng.Fork(),
 	})
 	if err != nil {
 		t.Fatalf("ucinv.NewService: %v", err)

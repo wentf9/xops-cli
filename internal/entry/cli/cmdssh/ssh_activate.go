@@ -102,7 +102,11 @@ func maybeAutoSpawnControlMaster(
 			return true, nil
 		}
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.ConfigFile, parsed.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
+		ConfigFile: parsed.ConfigFile,
+		DNSServers: parsed.DNSServers,
+		Policy:     parsed.Policy,
+	})
 	initOpts.Quiet = parsed.Diag.Quiet
 	if _, err := rt.Hooks.SpawnDetachedMux(ctx, clikit.DetachedMuxSpawnRequest{
 		InitOptions: initOpts, Locale: rt.EffectiveLocale(), TargetSpec: parsed.TargetSpec,

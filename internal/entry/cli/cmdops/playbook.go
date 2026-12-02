@@ -9,7 +9,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -84,19 +84,21 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := requireAutomationClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		targets, err := resolvePlaybookTargets(ctx, client, parsed.targets, parsed.cliOpts)
-		if err != nil {
-			return rt.Fail(clikit.ExitSSHError, jsonOut, err)
+		selReq := engine.SelectionRequest{
+			Targets:             parsed.targets,
+			CLIOptions:          parsed.cliOpts,
+			AllowDNSResolve:     true,
+			AllowFullAdHocTier4: true,
 		}
 		res, runErr := client.RunPlaybook(ctx, engine.PlaybookRequest{
 			Playbook:                pb,
-			Targets:                 targets,
+			Selection:               algebraic.Some(selReq),
 			CLIOptions:              parsed.cliOpts,
 			AllowDNSResolve:         true,
 			AllowFullAdHocTier4:     true,
@@ -112,26 +114,6 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 		})
 		return renderPlaybookRunResult(rt, res, runErr, jsonOut)
 	})
-}
-
-func resolvePlaybookTargets(ctx context.Context, client clikit.AutomationClient, specs []string, cliOpts option.OptionLayer) ([]engine.ResolvedTarget, error) {
-	if len(specs) == 0 {
-		return nil, nil
-	}
-	out := make([]engine.ResolvedTarget, 0, len(specs))
-	for _, spec := range specs {
-		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:              spec,
-			CLIOptions:          cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
-		})
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, res)
-	}
-	return out, nil
 }
 
 type playbookRunJSONEnvelope struct {

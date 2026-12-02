@@ -152,13 +152,13 @@ func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.Auth
 	dnsEP, _ := netaddr.ParseEndpoint("other.dns.host:2222")
 	wrongPortEP, _ := netaddr.ParseEndpoint("192.0.2.55:22")
 
-	// (a) OriginManaged 严格禁止冻结 CanonicalHost 或 ResolvedEndpoint。
+	// (a) OriginManaged 显式节点级规范化后允许合法冻结 (CanonicalHost, ResolvedEndpoint)，并拒绝畸形组合。
 	hopManaged := mustHop(t, 0, "managed-01", "bastion.corp:2222", "jump", auth, option.UnsetOptionLayer())
-	if _, err := hopManaged.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.None[netaddr.Endpoint]()); !errors.Is(err, ErrInvalidHopSpec) {
-		t.Fatalf("OriginManaged 冻结 CanonicalHost 必须拒绝，实际=%v", err)
+	if frozenManaged, err := hopManaged.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolvedEP)); err != nil || !frozenManaged.IsValid() || !frozenManaged.EffectiveDialEndpoint().Equal(resolvedEP) {
+		t.Fatalf("OriginManaged 合法冻结 CanonicalHost+ResolvedEndpoint 应通过，实际 err=%v", err)
 	}
-	if _, err := hopManaged.WithFrozenCanonical(algebraic.Some(fqdn), algebraic.Some(resolvedEP)); !errors.Is(err, ErrInvalidHopSpec) {
-		t.Fatalf("OriginManaged 冻结 CanonicalHost+ResolvedEndpoint 必须拒绝，实际=%v", err)
+	if _, err := hopManaged.WithFrozenCanonical(algebraic.None[netaddr.CanonicalHost](), algebraic.Some(resolvedEP)); !errors.Is(err, ErrInvalidHopSpec) {
+		t.Fatalf("OriginManaged 孤立 ResolvedEndpoint 必须拒绝，实际=%v", err)
 	}
 	if _, err := hopManaged.WithFrozenCanonical(algebraic.None[netaddr.CanonicalHost](), algebraic.None[netaddr.Endpoint]()); err != nil {
 		t.Fatalf("OriginManaged 空冻结调用应保持合法，实际=%v", err)
@@ -196,7 +196,55 @@ func assertFrozenCanonicalCrossFieldRejections(t *testing.T, auth inventory.Auth
 			t.Fatalf("直接篡改结构体字段(%s) 后 IsValid() 必须返回 false", tc.name)
 		}
 	}
+	assertFrozenCanonicalIPLiteralEndpointRejections(t, auth, fqdn, resolvedEP)
 	assertFrozenCanonicalJSONRejections(t, hop0Virt, fqdn, resolvedEP)
+}
+
+func assertFrozenCanonicalIPLiteralEndpointRejections(t *testing.T, auth inventory.AuthMethod, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
+	t.Helper()
+	// IP 字面量终点（IPv4 与 IPv6）严禁携带冻结 DNS CanonicalHost 或替换拨号 ResolvedEndpoint。
+	for _, tc := range []struct {
+		name   string
+		ep     string
+		origin option.OriginKind
+	}{
+		{"IPv4 OpenSSHVirtual", "192.0.2.55:2222", option.OriginOpenSSHVirtual},
+		{"IPv6 OriginManaged", "[2001:db8::55]:2222", option.OriginManaged},
+		{"IPv4 OriginAdHoc", "198.51.100.9:2222", option.OriginAdHoc},
+	} {
+		hopIP := mustHopWithOrigin(t, tc.origin, 0, "ip-node", tc.ep, "jump", auth, option.UnsetOptionLayer())
+		if _, err := hopIP.WithFrozenCanonical(algebraic.None[netaddr.CanonicalHost](), algebraic.None[netaddr.Endpoint]()); err != nil {
+			t.Fatalf("%s 空冻结调用应保持合法，实际=%v", tc.name, err)
+		}
+		combos := []struct {
+			label string
+			ch    algebraic.Option[netaddr.CanonicalHost]
+			re    algebraic.Option[netaddr.Endpoint]
+		}{
+			{"CanonicalHost only", algebraic.Some(fqdn), algebraic.None[netaddr.Endpoint]()},
+			{"CanonicalHost+ResolvedEndpoint", algebraic.Some(fqdn), algebraic.Some(resolvedEP)},
+			{"ResolvedEndpoint only", algebraic.None[netaddr.CanonicalHost](), algebraic.Some(resolvedEP)},
+		}
+		for _, cb := range combos {
+			if _, err := hopIP.WithFrozenCanonical(cb.ch, cb.re); !errors.Is(err, ErrInvalidHopSpec) {
+				t.Fatalf("%s WithFrozenCanonical(%s) 必须拒绝，实际=%v", tc.name, cb.label, err)
+			}
+			badIn := HopSpecInput{
+				HopIndex: hopIP.HopIndex(), NodeID: hopIP.NodeID(), Origin: hopIP.Origin(),
+				Endpoint: hopIP.Endpoint(), OriginalHost: hopIP.OriginalHost(),
+				CanonicalHost: cb.ch, ResolvedEndpoint: cb.re,
+				Username: hopIP.Username(), Auth: hopIP.Auth(), Transport: hopIP.Transport(),
+			}
+			if _, err := NewHopSpec(badIn); !errors.Is(err, ErrInvalidHopSpec) {
+				t.Fatalf("%s NewHopSpec(%s) 必须拒绝，实际=%v", tc.name, cb.label, err)
+			}
+			forged := hopIP
+			forged.canonicalHost, forged.resolvedEndpoint = cb.ch, cb.re
+			if forged.IsValid() {
+				t.Fatalf("%s 篡改结构体字段(%s) 后 IsValid() 必须返回 false", tc.name, cb.label)
+			}
+		}
+	}
 }
 
 func assertFrozenCanonicalJSONRejections(t *testing.T, hop0Virt HopSpec, fqdn netaddr.CanonicalHost, resolvedEP netaddr.Endpoint) {
@@ -214,8 +262,8 @@ func assertFrozenCanonicalJSONRejections(t *testing.T, hop0Virt HopSpec, fqdn ne
 		old  string
 		new  string
 	}{
-		{"OriginManaged with canonical", `"origin":"openssh_virtual"`, `"origin":"managed"`},
 		{"IP CanonicalHost", `"canonical_host":"bastion.prod.corp.local"`, `"canonical_host":"192.0.2.55"`},
+		{"IP Literal Endpoint with Frozen", `"endpoint":"bastion.corp:2222"`, `"endpoint":"192.0.2.55:2222"`},
 		{"DNS ResolvedEndpoint", `"resolved_endpoint":"192.0.2.55:2222"`, `"resolved_endpoint":"other.dns.host:2222"`},
 		{"Port drift ResolvedEndpoint", `"resolved_endpoint":"192.0.2.55:2222"`, `"resolved_endpoint":"192.0.2.55:22"`},
 		{"Orphaned ResolvedEndpoint", `"canonical_host":"bastion.prod.corp.local",`, ``},

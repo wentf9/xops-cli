@@ -5,56 +5,79 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetresolve"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-type nodeBundleSpec struct {
-	hasBundle bool
-	host      inventory.Host
-	identity  inventory.Identity
-	nodeReq   engine.NodeMutationRequest
-}
-
-func buildNodeOrBundleSpec(f nodeUpsertFlags) (nodeBundleSpec, error) {
+func buildNodeOrBundleDraft(f nodeUpsertFlags, isUpdate bool) (assetresolve.NodeUpsertDraft, error) {
 	hasAddr := strings.TrimSpace(f.addrRaw) != ""
 	hasUser := strings.TrimSpace(f.userRaw) != ""
 	if hasAddr != hasUser {
-		return nodeBundleSpec{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+		return assetresolve.NodeUpsertDraft{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
 	}
-	if !hasAddr {
-		nodeReq, err := buildNodeMutationReq(f)
-		return nodeBundleSpec{nodeReq: nodeReq}, err
+	var newIDOpt algebraic.Option[inventory.NodeID]
+	if strings.TrimSpace(f.newIDRaw) != "" {
+		nid, err := inventory.ParseNodeID(f.newIDRaw)
+		if err != nil {
+			return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--new-id"), i18n.BoundStr("value", f.newIDRaw))
+		}
+		newIDOpt = algebraic.Some(nid)
 	}
-	if strings.TrimSpace(f.hostRaw) == "" && strings.TrimSpace(f.idRaw) != "" {
-		f.hostRaw = "host-" + strings.TrimSpace(f.idRaw)
+	explicitHost := strings.TrimSpace(f.hostRaw) != ""
+	explicitIdent := strings.TrimSpace(f.identRaw) != ""
+	if hasAddr {
+		fillDefaultInlineRefs(&f, newIDOpt, explicitHost, explicitIdent)
 	}
-	if strings.TrimSpace(f.identRaw) == "" && strings.TrimSpace(f.idRaw) != "" {
-		f.identRaw = "id-" + strings.TrimSpace(f.idRaw)
-	}
-	nodeReq, err := buildNodeMutationReq(f)
+	draft, err := buildNodeBaseDraft(f)
 	if err != nil {
-		return nodeBundleSpec{}, err
+		return assetresolve.NodeUpsertDraft{}, err
 	}
+	draft.NewID = newIDOpt
+	draft.ExplicitHost = explicitHost
+	draft.ExplicitIdent = explicitIdent
+	if hasAddr {
+		if err := populateInlineBundleDraft(f, &draft); err != nil {
+			return assetresolve.NodeUpsertDraft{}, err
+		}
+	}
+	if !isUpdate {
+		if err := assetresolve.ValidateCreateDraft(draft); err != nil {
+			return assetresolve.NodeUpsertDraft{}, err
+		}
+	}
+	return draft, nil
+}
+
+func fillDefaultInlineRefs(f *nodeUpsertFlags, newIDOpt algebraic.Option[inventory.NodeID], explicitHost, explicitIdent bool) {
+	effID := strings.TrimSpace(f.idRaw)
+	if nid, ok := newIDOpt.Get(); ok {
+		effID = nid.String()
+	}
+	if effID == "" {
+		return
+	}
+	if !explicitHost {
+		f.hostRaw = "host-" + effID
+	}
+	if !explicitIdent {
+		f.identRaw = "id-" + effID
+	}
+}
+
+func populateInlineBundleDraft(f nodeUpsertFlags, draft *assetresolve.NodeUpsertDraft) error {
 	ep, err := netaddr.ParseEndpoint(f.addrRaw)
 	if err != nil {
-		return nodeBundleSpec{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--address"), i18n.BoundStr("value", f.addrRaw))
-	}
-	host, err := inventory.NewHost(inventory.HostSpec{
-		ID: nodeReq.Node.HostRef(), Endpoint: ep, Description: f.desc, Tags: f.tags,
-	})
-	if err != nil {
-		return nodeBundleSpec{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
+		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--address"), i18n.BoundStr("value", f.addrRaw))
 	}
 	user, err := option.ParseUsername(f.userRaw)
 	if err != nil {
-		return nodeBundleSpec{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--user"), i18n.BoundStr("value", f.userRaw))
+		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--user"), i18n.BoundStr("value", f.userRaw))
 	}
 	authKind := strings.ToLower(strings.TrimSpace(f.authKind))
 	if authKind == "" {
@@ -65,23 +88,22 @@ func buildNodeOrBundleSpec(f nodeUpsertFlags) (nodeBundleSpec, error) {
 		certPaths: f.certPaths, passphrase: f.passphrase, keyFP: f.keyFP, agentSpec: f.agentSpec,
 	})
 	if err != nil {
-		return nodeBundleSpec{}, err
+		return err
 	}
-	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
-		ID: nodeReq.Node.IdentityRef(), User: user, Auth: auth, Description: f.desc, Tags: f.tags,
-	})
-	if err != nil {
-		return nodeBundleSpec{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
-	}
-	return nodeBundleSpec{hasBundle: true, host: host, identity: ident, nodeReq: nodeReq}, nil
+	draft.HasBundle = true
+	draft.InlineEndpoint = ep
+	draft.InlineUser = user
+	draft.InlineAuth = auth
+	return nil
 }
 
-// executeNodeBundleOrVerify 分派单次 CAS 三实体包写入与 `--verify` 首连实测验证后原子入库（ADR-020）。
+// executeNodeBundleOrVerify 分派单次 CAS 三实体包写入、`update-node` 重命名/共享实体保护与 `--verify` 首连实测入库（ADR-020）。
 func executeNodeBundleOrVerify(
 	ctx context.Context,
 	rt *clikit.Runtime,
 	runner clikit.SessionRunner,
-	spec nodeBundleSpec,
+	draft assetresolve.NodeUpsertDraft,
+	isUpdate bool,
 	verify bool,
 	jsonOut bool,
 ) int {
@@ -90,26 +112,25 @@ func executeNodeBundleOrVerify(
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
 	if !verify {
-		res, mErr := enrollClient.UpsertManagedNodeBundle(ctx, engine.UpsertManagedNodeBundleRequest{
-			Host:                     spec.host,
-			Identity:                 spec.identity,
-			Node:                     spec.nodeReq.Node,
-			ExpectedRevision:         spec.nodeReq.ExpectedRevision,
-			GCUnreferencedOldSecrets: spec.nodeReq.GCUnreferencedOldSecrets,
-		})
+		var invClient clikit.InventoryClient
+		if isUpdate {
+			if invClient, err = assetfmt.RequireInventoryClient(runner); err != nil {
+				return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+			}
+		}
+		req, gErr := assetresolve.PrepareBundleUpsertRequest(ctx, runner, invClient, draft, isUpdate)
+		if gErr != nil {
+			return failAssetMutationErr(rt, jsonOut, gErr)
+		}
+		res, mErr := enrollClient.UpsertManagedNodeBundle(ctx, req)
 		if mErr != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, mErr)
 		}
 		return assetfmt.RenderMutationResult(rt, "upsert_managed_node_bundle", res, jsonOut)
 	}
-	pendingReq := engine.PendingEnrollmentRequest{
-		Node:             spec.nodeReq.Node,
-		ExpectedRevision: spec.nodeReq.ExpectedRevision,
-		ScopeSummary:     "verify add-node " + spec.nodeReq.Node.ID().String(),
-	}
-	if spec.hasBundle {
-		pendingReq.Host = algebraic.Some(spec.host)
-		pendingReq.Identity = algebraic.Some(spec.identity)
+	pendingReq, pReqErr := assetresolve.PreparePendingEnrollmentRequest(ctx, runner, draft)
+	if pReqErr != nil {
+		return failAssetMutationErr(rt, jsonOut, pReqErr)
 	}
 	res, pErr := enrollClient.WithPendingEnrollment(ctx, pendingReq, func(lCtx context.Context, lease *engine.PendingEnrollmentLease) error {
 		if _, prErr := lease.Probe(lCtx, func(pCtx context.Context) (inventory.KeyFingerprint, error) {

@@ -24,13 +24,12 @@ import (
 
 // 编译期接口契约断言（ADR-002 / ADR-011 / ADR-019）。
 var (
-	_ ports.Clock                 = (*sys.SystemClock)(nil)
-	_ ports.Entropy               = (*sys.CryptoEntropy)(nil)
-	_ ports.EnvPort               = (*sys.SystemEnv)(nil)
-	_ ports.ProcessPort           = (*sys.SystemProcess)(nil)
-	_ ports.TerminalPort          = (*sys.Terminal)(nil)
-	_ ports.NativeTTYFDProvider   = (*sys.Terminal)(nil)
-	_ ports.CanonicalResolverPort = (*sys.SystemCanonicalResolver)(nil)
+	_ ports.Clock               = (*sys.SystemClock)(nil)
+	_ ports.Entropy             = (*sys.CryptoEntropy)(nil)
+	_ ports.EnvPort             = (*sys.SystemEnv)(nil)
+	_ ports.ProcessPort         = (*sys.SystemProcess)(nil)
+	_ ports.TerminalPort        = (*sys.Terminal)(nil)
+	_ ports.NativeTTYFDProvider = (*sys.Terminal)(nil)
 )
 
 const (
@@ -426,13 +425,6 @@ func TestZeroValuesFailClosed(t *testing.T) {
 
 func assertOpenSSHCompatZeroValuesFailClosed(t *testing.T) {
 	t.Helper()
-	var zeroCanon sys.SystemCanonicalResolver
-	if _, err := zeroCanon.LookupHost(context.Background(), "example.com"); !errors.Is(err, ports.ErrInvalidArgument) {
-		t.Fatalf("零值 SystemCanonicalResolver.LookupHost = %v, 期望 ErrInvalidArgument", err)
-	}
-	if _, err := zeroCanon.LookupCNAME(context.Background(), "example.com"); !errors.Is(err, ports.ErrInvalidArgument) {
-		t.Fatalf("零值 SystemCanonicalResolver.LookupCNAME = %v, 期望 ErrInvalidArgument", err)
-	}
 	var zeroSpawner sys.DetachedMuxSpawner
 	if _, err := zeroSpawner.Spawn(context.Background(), sys.DetachedSpawnRequest{Payload: []byte(`{}`)}); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("零值 DetachedMuxSpawner.Spawn = %v, 期望 ErrInvalidArgument", err)

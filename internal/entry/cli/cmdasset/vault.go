@@ -75,7 +75,7 @@ func runVaultStatus(ctx context.Context, rt *clikit.Runtime, args []string) int 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -110,7 +110,7 @@ func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, 
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -164,7 +164,7 @@ func runVaultLock(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -208,7 +208,7 @@ func runVaultDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int 
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {

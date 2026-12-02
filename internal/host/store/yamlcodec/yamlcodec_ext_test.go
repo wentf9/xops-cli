@@ -63,6 +63,21 @@ inventory:
 	if _, _, err := yamlcodec.DecodeConfigDocumentYAML(badAlgo); !errors.Is(err, ports.ErrCorruptData) {
 		t.Fatalf("伪造 algo exact 判别式返回 %v, 期望 ErrCorruptData", err)
 	}
+	// 验证严苛 SSOT：nodes.<id>.options 禁止冗余 hostname/port/user/proxy（顶层 options 仍完整允许）。
+	for _, tc := range []struct {
+		name string
+		opt  string
+	}{
+		{"node_opt_hostname", "hostname: 10.0.0.9"},
+		{"node_opt_port", "port: 2222"},
+		{"node_opt_user", "user: other"},
+		{"node_opt_proxy", "proxy: { kind: disabled }"},
+	} {
+		raw := []byte("version: 2\ninventory:\n  hosts:\n    h1: { address: 192.0.2.1 }\n  identities:\n    i1: { user: ops, auth: { kind: agent } }\n  nodes:\n    n1:\n      host: h1\n      identity: i1\n      options:\n        " + tc.opt + "\n")
+		if _, _, err := yamlcodec.DecodeConfigDocumentYAML(raw); !errors.Is(err, ports.ErrCorruptData) {
+			t.Fatalf("%s 返回 %v, 期望 ErrCorruptData", tc.name, err)
+		}
+	}
 }
 
 // TestConfigExampleYAMLDecodesAndRoundTrips 验证仓库根目录 config.example.yaml 能被 yamlcodec

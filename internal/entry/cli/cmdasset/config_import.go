@@ -53,7 +53,7 @@ func runConfigFormats(ctx context.Context, rt *clikit.Runtime, args []string) in
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
@@ -85,7 +85,7 @@ func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int
 	if sourceName == "" {
 		sourceName = inferredName
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {

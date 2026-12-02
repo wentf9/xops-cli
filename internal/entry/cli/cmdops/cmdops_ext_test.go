@@ -288,3 +288,27 @@ func assertOpsUsageJSON(t *testing.T, raw []byte, args []string) {
 		t.Fatalf("命令 %v 应输出合法 JSON usage_error 信封: err=%v env=%+v raw=%q", args, err, env, string(raw))
 	}
 }
+
+func TestRunPlaybook_RejectsEmptyOrCommaOnlyTargets(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	yamlDoc := "version: 2\nid: pb1\nname: pb\non_error: fail_fast\ntarget:\n  all: true\nsteps:\n  - id: s1\n    name: s1\n    action:\n      kind: shell\n      command: echo hi\n"
+	for _, flagArgs := range [][]string{
+		{"run", "--stdin", "--target", ""},
+		{"run", "--stdin", "--target", "   "},
+		{"run", "--stdin", "--targets", ","},
+		{"run", "--stdin", "--targets", " , , "},
+		{"run", "--stdin", "--targets", "web1,,web2"},
+		{"run", "--stdin", "--target", ",web1"},
+		{"run", "--stdin", "--target", "web1,"},
+	} {
+		stub := &opsStub{}
+		rt, _, _ := newOpsRuntime(stub, yamlDoc)
+		if code := cmdops.RunPlaybook(context.Background(), rt, flagArgs); code != clikit.ExitUsage {
+			t.Fatalf("playbook %v 应返回 ExitUsage（不得回退至 all:true），实际=%d", flagArgs, code)
+		}
+		if stub.lastPlaybookReq.Playbook.IsValid() {
+			t.Fatalf("playbook %v 解析失败时严禁调用 RunPlaybook", flagArgs)
+		}
+	}
+}

@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -78,6 +81,14 @@ func (i *OpenSSHImporter) Import(ctx context.Context, sourceName string, r io.Re
 	return i.convertParsedStream(srcName, parsed)
 }
 
+type stagedOpenSSHNode struct {
+	nid  inventory.NodeID
+	vh   ports.OpenSSHVirtualHost
+	ep   netaddr.Endpoint
+	user option.Username
+	auth inventory.AuthMethod
+}
+
 func (i *OpenSSHImporter) convertParsedStream(srcName string, parsed openssh.ParsedStreamResult) (inventory.ImportBundle, error) {
 	spec := inventory.ImportBundleSpec{SourceFormat: openSSHFormatName}
 	for _, d := range parsed.Diagnostics {
@@ -87,8 +98,23 @@ func (i *OpenSSHImporter) convertParsedStream(srcName string, parsed openssh.Par
 		}
 		appendImportWarning(&spec, d.Code, d.Subject, d.Message)
 	}
+	// 两遍导入：先预占全部合法非 IP 别名避免后置字面主机（如 Host ssh-<8hex>）与重映射冲突；
+	// Pass 1 校验端点/用户/认证全通过后方记录裸 IP 重映射表（同时索引规范化 IPv6 形态），防止跳过主机污染 ProxyJump；
+	// Pass 2 将同文件内指向裸 IP 别名的 ProxyJump 级联改写为新 NodeID，并剥离 node.options 冗余主字段。
+	usedIDs := preallocateLiteralOpenSSHIDs(parsed.Hosts)
+	remappedIP := make(map[string]string)
+	staged := make([]stagedOpenSSHNode, 0, len(parsed.Hosts))
 	for _, vh := range parsed.Hosts {
-		if err := i.appendVirtualHost(&spec, srcName, vh); err != nil {
+		item, ok, err := i.stageVirtualHost(&spec, vh, usedIDs, remappedIP)
+		if err != nil {
+			return zeroVal[inventory.ImportBundle](), err
+		}
+		if ok {
+			staged = append(staged, item)
+		}
+	}
+	for _, item := range staged {
+		if err := appendDerivedOpenSSHEntities(&spec, srcName, item, remappedIP); err != nil {
 			return zeroVal[inventory.ImportBundle](), err
 		}
 	}
@@ -98,27 +124,84 @@ func (i *OpenSSHImporter) convertParsedStream(srcName string, parsed openssh.Par
 	return inventory.NewImportBundle(spec)
 }
 
-func (i *OpenSSHImporter) appendVirtualHost(spec *inventory.ImportBundleSpec, srcName string, vh ports.OpenSSHVirtualHost) error {
-	nid, err := inventory.ParseNodeID(vh.Alias())
-	if err != nil {
-		appendLocalizedImportWarning(spec, "alias_skipped", vh.Alias(), i18n.NewMessage(i18n.KeyHostStoreImportWarnAlias))
-		return nil
+func preallocateLiteralOpenSSHIDs(hosts []ports.OpenSSHVirtualHost) map[string]bool {
+	used := make(map[string]bool, len(hosts))
+	for _, vh := range hosts {
+		if nid, err := inventory.ParseNodeID(vh.Alias()); err == nil {
+			used[nid.String()] = true
+		}
+	}
+	return used
+}
+
+func (i *OpenSSHImporter) stageVirtualHost(
+	spec *inventory.ImportBundleSpec,
+	vh ports.OpenSSHVirtualHost,
+	usedIDs map[string]bool,
+	remappedIP map[string]string,
+) (stagedOpenSSHNode, bool, error) {
+	alias := vh.Alias()
+	literalNID, isLiteral := inventory.ParseNodeID(alias)
+	if isLiteral != nil && !inventory.IsBareIPLiteral(alias) {
+		appendLocalizedImportWarning(spec, "alias_skipped", alias, i18n.NewMessage(i18n.KeyHostStoreImportWarnAlias))
+		return stagedOpenSSHNode{}, false, nil
 	}
 	ep, hasEP := vh.Endpoint().Get()
 	if !hasEP || !ep.IsValid() {
-		appendLocalizedImportWarning(spec, "host_unresolved", vh.Alias(), i18n.NewMessage(i18n.KeyHostStoreImportWarnHost))
-		return nil
+		appendLocalizedImportWarning(spec, "host_unresolved", alias, i18n.NewMessage(i18n.KeyHostStoreImportWarnHost))
+		return stagedOpenSSHNode{}, false, nil
 	}
 	user, uErr := i.resolveImportUser(vh)
 	if uErr != nil {
-		appendLocalizedImportWarning(spec, "user_missing", vh.Alias(), i18n.NewMessage(i18n.KeyHostStoreImportWarnUser))
-		return nil
+		appendLocalizedImportWarning(spec, "user_missing", alias, i18n.NewMessage(i18n.KeyHostStoreImportWarnUser))
+		return stagedOpenSSHNode{}, false, nil
 	}
-	auth, err := buildOpenSSHImportAuth(spec, vh.Alias(), vh.Layer())
+	auth, err := buildOpenSSHImportAuth(spec, alias, vh.Layer())
 	if err != nil {
-		return err
+		return stagedOpenSSHNode{}, false, err
 	}
-	return appendDerivedOpenSSHEntities(spec, srcName, nid, vh, ep, user, auth)
+	nid := literalNID
+	if isLiteral != nil {
+		remapped, ok := allocateRemappedIPOpenSSHNodeID(spec, alias, usedIDs, remappedIP).Get()
+		if !ok {
+			return stagedOpenSSHNode{}, false, nil
+		}
+		nid = remapped
+	}
+	return stagedOpenSSHNode{nid: nid, vh: vh, ep: ep, user: user, auth: auth}, true, nil
+}
+
+func allocateRemappedIPOpenSSHNodeID(
+	spec *inventory.ImportBundleSpec,
+	alias string,
+	usedIDs map[string]bool,
+	remappedIP map[string]string,
+) algebraic.Option[inventory.NodeID] {
+	sum := sha256.Sum256([]byte(alias))
+	base := "ssh-" + hex.EncodeToString(sum[:4])
+	cand := base
+	for seq := 2; usedIDs[cand]; seq++ {
+		cand = base + "-" + strconv.Itoa(seq)
+	}
+	nid, err := inventory.ParseNodeID(cand)
+	if err != nil {
+		appendLocalizedImportWarning(spec, "alias_skipped", alias, i18n.NewMessage(i18n.KeyHostStoreImportWarnAlias))
+		return algebraic.None[inventory.NodeID]()
+	}
+	usedIDs[cand] = true
+	remappedIP[alias] = cand
+	if ch, cErr := netaddr.ParseCanonicalHost(alias); cErr == nil && ch.IsIP() {
+		canon := ch.String()
+		if _, exists := remappedIP[canon]; !exists {
+			remappedIP[canon] = cand
+		}
+	}
+	appendLocalizedImportWarning(spec, "ip_alias_remapped", alias, i18n.NewMessage(
+		i18n.KeyHostStoreImportWarnIPAliasRemap,
+		i18n.BoundStr("alias", alias),
+		i18n.BoundStr("node", cand),
+	))
+	return algebraic.Some(nid)
 }
 
 func (i *OpenSSHImporter) resolveImportUser(vh ports.OpenSSHVirtualHost) (option.Username, error) {
@@ -193,19 +276,29 @@ func collectLiteralSpecs[T any](
 }
 
 func appendDerivedOpenSSHEntities(
-	spec *inventory.ImportBundleSpec, srcName string, nid inventory.NodeID,
-	vh ports.OpenSSHVirtualHost, ep netaddr.Endpoint, user option.Username, auth inventory.AuthMethod,
+	spec *inventory.ImportBundleSpec, srcName string, item stagedOpenSSHNode, remappedIP map[string]string,
 ) error {
-	h, id, err := buildImportedHostIdentity(nid, ep, user, auth)
+	h, id, err := buildImportedHostIdentity(item.nid, item.ep, item.user, item.auth)
 	if err != nil {
 		return err
 	}
-	origin, err := inventory.NewOriginOpenSSHDerived(vh.Alias(), srcName)
+	origin, err := inventory.NewOriginOpenSSHDerived(item.vh.Alias(), srcName)
 	if err != nil {
 		return err
+	}
+	proxy := item.vh.Proxy()
+	if len(remappedIP) > 0 {
+		proxy, _, err = option.RewriteProxyJumpHops(proxy, func(host string) (string, bool) {
+			mapped, ok := remappedIP[host]
+			return mapped, ok
+		})
+		if err != nil {
+			return err
+		}
 	}
 	n, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: h.ID(), IdentityRef: id.ID(), Proxy: vh.Proxy(), Options: vh.Layer(), Origin: origin,
+		ID: item.nid, HostRef: h.ID(), IdentityRef: id.ID(), Proxy: proxy,
+		Options: item.vh.Layer().WithoutEntityTargetAndProxyFields(), Origin: origin,
 	})
 	if err != nil {
 		return err

@@ -316,9 +316,9 @@ func TestKnownHostsDB_HomeDirPercentDoesNotCorruptTildeTemplate(t *testing.T) {
 func TestKnownHostsDB_SymlinkRejectedAndDisabledListAndSSHFP(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	sshfp := sim.NewSimSSHFPLookup()
+	sshfp := sim.NewSimDNSResolver(nil)
 	db, dir := newTestDB(t, func(cfg *hostkey.Config) {
-		cfg.SSHFPLookup = sshfp
+		cfg.DNSResolver = sshfp
 	})
 
 	// 1. O_NOFOLLOW 软链拦截（INV-C5）。
@@ -371,7 +371,7 @@ func assertSSHFPFailClosedCases(
 	t *testing.T,
 	ctx context.Context,
 	db *hostkey.KnownHostsDB,
-	sshfp *sim.SimSSHFPLookup,
+	sshfp *sim.SimDNSResolver,
 	ep netaddr.Endpoint,
 	key ports.PublicKeyInfo,
 	disabledReq ports.HostTrustRequest,

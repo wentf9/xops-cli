@@ -10,6 +10,7 @@ cli.help.root: |
     --json                   在标准输出以规范 JSON/v2 格式输出结果
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     -F, --ssh-config <file>  指定替代的用户级 OpenSSH 配置文件（传 "none" 禁用）
+    --dns-server <spec,...>  覆写自定义 DNS 服务器（支持 UDP/TCP/tls:///https://；优先于 XOPS_DNS_SERVERS 与 config.yaml dns）
     -h, --help               显示帮助信息
     -V, --version            打印 XOps 构建版本元信息
 
@@ -244,19 +245,20 @@ cli.help.sftp: |
 cli.help.hosts: |
   用法：
     xops hosts list              [--kind nodes|hosts|identities|all] [--tag <标签>]
-    xops hosts get               [--kind node|host|identity] <id>
-    xops hosts resolve           [ssh选项] [--resolve-dns] <目标>
+    xops hosts get               [--kind node|host|identity] <id|别名>
+    xops hosts resolve           [ssh选项] [--no-dns | --resolve-dns] <目标>
     xops hosts probe             [ssh选项] (<目标> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-*] [--privilege] [--save] [--concurrency N]
     xops hosts validate-dag
     xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
     xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
-    xops hosts update-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+    xops hosts update-host       --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
     xops hosts delete-host       [--expected-revision <rev>] <id>
     xops hosts create-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [认证选项] [--expected-revision <rev>]
-    xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [认证选项] [--gc-old-secrets]
+    xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [认证选项] [--sync-node-ids] [--gc-old-secrets]
     xops hosts delete-identity   [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
     xops hosts create-node       --id <id> --host <host_id> --identity <identity_id> [--verify] [--address <host:port> --user <u>] [节点选项]
-    xops hosts update-node       --id <id> --host <host_id> --identity <identity_id> [节点选项] [--privilege <方式>] [--gc-old-secrets]
+    xops hosts update-node       --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <host_id> --identity <identity_id> [节点选项] [--privilege <方式>] [--gc-old-secrets]
+    xops hosts rename-node       [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <旧ID> <新ID>
     xops hosts delete-node       [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
   别名：

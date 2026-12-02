@@ -55,7 +55,7 @@ func runAuditReconcile(ctx context.Context, rt *clikit.Runtime, args []string) i
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(common.JSON)
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := requireReconcileClient(runner)
 		if err != nil {

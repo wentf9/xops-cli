@@ -117,15 +117,16 @@ func TestResolveTarget_E1_EligibilityZeroDNSCalls(t *testing.T) {
 	vh := mustVirtualHost(t, "virt-web", "web", 22, "virtops", option.UnsetOptionLayer().
 		WithCanonicalizeHostname(option.CanonicalizeYes).
 		WithCanonicalDomains(mustCanonDomains(t, "corp.internal")))
-	resolver := sim.NewSimCanonicalResolver(nil)
+	resolver := sim.NewSimDNSResolver(nil)
 	resolver.SetHost("web.corp.internal", "10.10.1.10")
 	resolver.SetHost("localhost.corp.internal", "10.10.1.11")
+	resolver.SetHost("adhocweb.corp.internal", "10.10.1.12")
 	diag := sim.NewSimDiagnosticSink()
 
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
 		OpenSSH: sim.NewSimOpenSSHConfigSource(vh), Env: mustLocalEnv(t, nil),
 		Store: h.store, Gate: h.gate, Vault: h.vault, Clock: h.clock, Entropy: h.rng.Fork(),
-		CanonicalResolver: resolver, DiagnosticSink: diag,
+		DNSResolver: resolver, DiagnosticSink: diag,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -135,23 +136,28 @@ func TestResolveTarget_E1_EligibilityZeroDNSCalls(t *testing.T) {
 		WithCanonicalizeHostname(option.CanonicalizeYes).
 		WithCanonicalDomains(mustCanonDomains(t, "corp.internal"))
 	cases := []struct {
-		name string
-		req  ucinv.ResolveTargetRequest
+		name       string
+		req        ucinv.ResolveTargetRequest
+		wantOrigin option.OriginKind
 	}{
-		{"OriginManaged_ignores_DNS", ucinv.ResolveTargetRequest{Target: "managed-web", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}},
-		{"MCP_OriginAdHoc_both_false", ucinv.ResolveTargetRequest{Target: "ops@web", CLIOptions: canonCLI, AllowDNSResolve: false, AllowFullAdHocTier4: false}},
-		{"MCP_OriginAdHoc_allowFull_false", ucinv.ResolveTargetRequest{Target: "ops@web", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: false}},
-		{"Offline_OpenSSHVirtual", ucinv.ResolveTargetRequest{Target: "virt-web", AllowDNSResolve: false, AllowFullAdHocTier4: true}},
-		{"Mode_No", ucinv.ResolveTargetRequest{Target: "ops@web", CLIOptions: canonCLI.WithCanonicalizeHostname(option.CanonicalizeNo), AllowDNSResolve: true, AllowFullAdHocTier4: true}},
-		{"IPv4_literal", ucinv.ResolveTargetRequest{Target: "ops@198.51.100.10", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}},
-		{"IPv6_literal", ucinv.ResolveTargetRequest{Target: "ops@[2001:db8::1]:22", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}},
-		{"Localhost_bare", ucinv.ResolveTargetRequest{Target: "ops@localhost", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}},
-		{"Localhost_sub", ucinv.ResolveTargetRequest{Target: "ops@app.localhost", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}},
+		{"OriginManaged_ignores_DNS", ucinv.ResolveTargetRequest{Target: "managed-web", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginManaged},
+		{"OriginManaged_via_endpoint_ignores_DNS", ucinv.ResolveTargetRequest{Target: "ops@web", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginManaged},
+		{"MCP_OriginAdHoc_both_false", ucinv.ResolveTargetRequest{Target: "ops@adhocweb", CLIOptions: canonCLI, AllowDNSResolve: false, AllowFullAdHocTier4: false}, option.OriginAdHoc},
+		{"MCP_OriginAdHoc_allowFull_false", ucinv.ResolveTargetRequest{Target: "ops@adhocweb", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: false}, option.OriginAdHoc},
+		{"Offline_OpenSSHVirtual", ucinv.ResolveTargetRequest{Target: "virt-web", AllowDNSResolve: false, AllowFullAdHocTier4: true}, option.OriginOpenSSHVirtual},
+		{"Mode_No", ucinv.ResolveTargetRequest{Target: "ops@adhocweb", CLIOptions: canonCLI.WithCanonicalizeHostname(option.CanonicalizeNo), AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginAdHoc},
+		{"IPv4_literal", ucinv.ResolveTargetRequest{Target: "ops@198.51.100.10", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginAdHoc},
+		{"IPv6_literal", ucinv.ResolveTargetRequest{Target: "ops@[2001:db8::1]:22", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginAdHoc},
+		{"Localhost_bare", ucinv.ResolveTargetRequest{Target: "ops@localhost", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginAdHoc},
+		{"Localhost_sub", ucinv.ResolveTargetRequest{Target: "ops@app.localhost", CLIOptions: canonCLI, AllowDNSResolve: true, AllowFullAdHocTier4: true}, option.OriginAdHoc},
 	}
 	for _, tc := range cases {
 		rt, rErr := svc.ResolveTarget(ctx, tc.req)
 		if rErr != nil {
 			t.Fatalf("%s: ResolveTarget 失败: %v", tc.name, rErr)
+		}
+		if rt.OriginKind() != tc.wantOrigin {
+			t.Fatalf("%s: OriginKind 失配: got=%s want=%s", tc.name, rt.OriginKind(), tc.wantOrigin)
 		}
 		hop, _ := rt.Plan().Target()
 		if hop.CanonicalHost().IsSome() || hop.ResolvedEndpoint().IsSome() {
@@ -179,7 +185,7 @@ func TestResolveTarget_E1_EligibilityZeroDNSCalls(t *testing.T) {
 func TestResolveTarget_E1_ProxyModesAndMaxDots(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	res.SetHost("app.corp.internal", "10.20.1.5")
 	res.SetHost("a.b.c.corp.internal", "10.20.1.6")
 	diag := sim.NewSimDiagnosticSink()
@@ -187,7 +193,7 @@ func TestResolveTarget_E1_ProxyModesAndMaxDots(t *testing.T) {
 	bastion := mustVirtualHost(t, "bastion", "198.51.100.1", 22, "jump", option.UnsetOptionLayer())
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
 		OpenSSH: sim.NewSimOpenSSHConfigSource(bastion), Env: mustLocalEnv(t, nil),
-		CanonicalResolver: res, DiagnosticSink: diag,
+		DNSResolver: res, DiagnosticSink: diag,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -235,7 +241,7 @@ func TestResolveTarget_E1_ProxyModesAndMaxDots(t *testing.T) {
 	assertMaxDotsBoundary(t, ctx, svc, res)
 }
 
-func assertMaxDotsBoundary(t *testing.T, ctx context.Context, svc *ucinv.Service, res *sim.SimCanonicalResolver) {
+func assertMaxDotsBoundary(t *testing.T, ctx context.Context, svc *ucinv.Service, res *sim.SimDNSResolver) {
 	t.Helper()
 	before := res.LookupCount()
 	dotCLI := option.UnsetOptionLayer().
@@ -287,12 +293,12 @@ func TestResolveTarget_E1_Pass2CanonicalRecomputeAndPlanDigestFreeze(t *testing.
 				WithAddressFamily(option.AddressFamilyInet6),
 		},
 	}
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	res.SetHost("web.corp.internal", "10.30.1.8", "2001:db8::8")
 	diag := sim.NewSimDiagnosticSink()
 
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: spy, Env: mustLocalEnv(t, nil), CanonicalResolver: res, DiagnosticSink: diag,
+		OpenSSH: spy, Env: mustLocalEnv(t, nil), DNSResolver: res, DiagnosticSink: diag,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -316,11 +322,11 @@ func assertSimOpenSSHCanonicalHostsPass2(t *testing.T, ctx context.Context) {
 	vhCanon := mustVirtualHost(t, "app", "", 22, "", option.UnsetOptionLayer().WithBatchMode(true))
 	src := sim.NewSimOpenSSHConfigSource(vhBase)
 	src.SetCanonicalHosts(vhCanon)
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	res.SetHost("app.corp.internal", "10.31.0.5")
 
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		OpenSSH: src, Env: mustLocalEnv(t, nil), CanonicalResolver: res,
+		OpenSSH: src, Env: mustLocalEnv(t, nil), DNSResolver: res,
 	})
 	if err != nil {
 		t.Fatalf("NewService(SimOpenSSH): %v", err)
@@ -362,7 +368,7 @@ func assertPass2CallsAndFrozenPlan(t *testing.T, spy *canonicalSpyOpenSSH, rt uc
 	}
 }
 
-func assertPlanDigestFreezeAndRoundTrip(t *testing.T, ctx context.Context, svc *ucinv.Service, res *sim.SimCanonicalResolver, rt1 ucinv.ResolvedTarget) {
+func assertPlanDigestFreezeAndRoundTrip(t *testing.T, ctx context.Context, svc *ucinv.Service, res *sim.SimDNSResolver, rt1 ucinv.ResolvedTarget) {
 	t.Helper()
 	raw, err := jsonv2.Marshal(rt1.Plan(), jsonv2.Deterministic(true))
 	if err != nil {
@@ -399,7 +405,7 @@ func assertPlanDigestFreezeAndRoundTrip(t *testing.T, ctx context.Context, svc *
 func TestResolveTarget_E1_CNAMEChainLimitCycleAndFallbackLocal(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	res := sim.NewSimCanonicalResolver(nil)
+	res := sim.NewSimDNSResolver(nil)
 	// 精确 8 跳链（h0 -> h1 -> ... -> h8）与 9 跳链（over0 -> ... -> over9）。
 	chain8 := make([]string, 9)
 	for i := range chain8 {
@@ -423,7 +429,7 @@ func TestResolveTarget_E1_CNAMEChainLimitCycleAndFallbackLocal(t *testing.T) {
 
 	diag := sim.NewSimDiagnosticSink()
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Env: mustLocalEnv(t, nil), CanonicalResolver: res, DiagnosticSink: diag,
+		Env: mustLocalEnv(t, nil), DNSResolver: res, DiagnosticSink: diag,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -509,7 +515,7 @@ func TestResolveTarget_E1_SharedFiveSecondBudgetAcrossProxyJumps(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 	clk := sim.NewSimClock(sim.DefaultBaseTime())
-	res := sim.NewSimCanonicalResolver(clk)
+	res := sim.NewSimDNSResolver(clk)
 	res.SetHost("app.corp.internal", "10.50.0.1")
 	res.SetHost("mid.corp.internal", "10.50.0.2")
 	res.SetHost("edge.corp.internal", "10.50.0.3")
@@ -527,7 +533,7 @@ func TestResolveTarget_E1_SharedFiveSecondBudgetAcrossProxyJumps(t *testing.T) {
 
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
 		OpenSSH: sim.NewSimOpenSSHConfigSource(edgeVH, midVH, appVH), Env: mustLocalEnv(t, nil),
-		Clock: clk, CanonicalResolver: res, DiagnosticSink: sim.NewSimDiagnosticSink(),
+		Clock: clk, DNSResolver: res, DiagnosticSink: sim.NewSimDiagnosticSink(),
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -572,11 +578,11 @@ func TestResolveTarget_E1_SharedFiveSecondBudgetAcrossProxyJumps(t *testing.T) {
 	assertCallerCancelOverridesFallback(t, clk, res)
 }
 
-func assertCallerCancelOverridesFallback(t *testing.T, clk *sim.SimClock, res *sim.SimCanonicalResolver) {
+func assertCallerCancelOverridesFallback(t *testing.T, clk *sim.SimClock, res *sim.SimDNSResolver) {
 	t.Helper()
 	cCtx, cancel := context.WithCancel(context.Background())
 	svc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Env: mustLocalEnv(t, nil), Clock: clk, CanonicalResolver: res,
+		Env: mustLocalEnv(t, nil), Clock: clk, DNSResolver: res,
 	})
 	if err != nil {
 		t.Fatalf("NewService(cancel): %v", err)

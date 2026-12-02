@@ -547,8 +547,8 @@ ssh_options:
 	if targetNode.Proxy == nil || !slices.Equal(targetNode.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
 		t.Fatalf("root-10.0.99.2-22 proxy.hops 未重映射至 root-10.0.0.2-22: %+v", targetNode.Proxy)
 	}
-	if targetNode.Options == nil || targetNode.Options.Proxy == nil || !slices.Equal(targetNode.Options.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
-		t.Fatalf("节点 ssh_options.proxy_jump 未重映射至 root-10.0.0.2-22: %+v", targetNode.Options)
+	if targetNode.Options != nil && targetNode.Options.Proxy != nil {
+		t.Fatalf("节点 options.proxy 必须剥离（归并至 node.proxy）: %+v", targetNode.Options)
 	}
 	if doc.Options == nil || doc.Options.Proxy == nil || !slices.Equal(doc.Options.Proxy.Hops, []string{"root-10.0.0.2-22"}) {
 		t.Fatalf("全局 ssh_options.proxy_jump 未重映射至 root-10.0.0.2-22: %+v", doc.Options)

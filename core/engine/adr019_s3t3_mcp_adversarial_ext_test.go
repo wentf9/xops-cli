@@ -24,7 +24,7 @@ import (
 type mcpAdversarialRig struct {
 	eng          *engine.Engine
 	srv          *engine.MCPServer
-	resolver     *sim.SimCanonicalResolver
+	resolver     *sim.SimDNSResolver
 	diagSink     *sim.SimDiagnosticSink
 	forwarder    *sim.SimForwarder
 	simDialer    *sim.SimDialer
@@ -51,7 +51,7 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 	if err != nil {
 		t.Fatalf("NewSimInventoryStore: %v", err)
 	}
-	resolver := sim.NewSimCanonicalResolver(clk)
+	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.77")
 	diagSink := sim.NewSimDiagnosticSink()
 	fwd := sim.NewSimForwarder()
@@ -77,7 +77,7 @@ func newMCPAdversarialRig(t *testing.T, profile engine.PolicyProfile, withSandbo
 		HostTrust:               sim.NewSimHostTrust(),
 		Env:                     sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID),
 		OpenSSH:                 openSSH,
-		CanonicalResolver:       resolver,
+		DNSResolver:             resolver,
 		DiagnosticSink:          diagSink,
 		InventoryStore:          invStore,
 		Forwarder:               fwd,

@@ -13,10 +13,9 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// SimEnvPort / SimSSHFPLookup / SimTUNDevicePort / SimSSHAgent / SimShellProbe / SimForwarder / SimForwardHandle 为纯内存仿真端口公开别名。
+// SimEnvPort / SimTUNDevicePort / SimSSHAgent / SimShellProbe / SimForwarder / SimForwardHandle 为纯内存仿真端口公开别名。
 type (
 	SimEnvPort       = memtree.EnvPort
-	SimSSHFPLookup   = memtree.SSHFPLookup
 	SimTUNDevicePort = memtree.TUNDevicePort
 	SimForwardHandle = memtree.ForwardHandle
 	SimSSHAgent      = simports.SSHAgent
@@ -28,9 +27,6 @@ type (
 func NewSimEnvPort(env map[string]string, id ports.LocalIdentityInfo) *SimEnvPort {
 	return memtree.NewEnvPort(ErrSimNotInitialized, env, id)
 }
-
-// NewSimSSHFPLookup 创建空白的 SSHFP 查询仿真器。
-func NewSimSSHFPLookup() *SimSSHFPLookup { return memtree.NewSSHFPLookup(ErrSimNotInitialized) }
 
 // NewSimTUNDevicePort 创建默认可用的纯内存本机 TUN/TAP 设备仿真器。
 func NewSimTUNDevicePort() *SimTUNDevicePort { return memtree.NewTUNDevicePort(ErrSimNotInitialized) }

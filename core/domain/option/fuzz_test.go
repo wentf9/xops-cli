@@ -128,8 +128,9 @@ func FuzzResolveEffectivePolicy(f *testing.F) {
 func verifyFuzzResolve(t *testing.T, origin OriginKind, allowFullAdHoc bool, rawEP, d1, d2, d3, d4 string) {
 	t.Helper()
 	ep, epErr := netaddr.ParseEndpoint(rawEP)
+	l1, l2 := parseFuzzLayer(d1), parseFuzzLayer(d2)
 	pol, err := ResolveEffectivePolicyWithOptions(
-		origin, ep, parseFuzzLayer(d1), parseFuzzLayer(d2), parseFuzzLayer(d3), parseFuzzLayer(d4),
+		origin, ep, l1, l2, parseFuzzLayer(d3), parseFuzzLayer(d4),
 		PolicyResolveOptions{AllowFullAdHocTier4: allowFullAdHoc},
 	)
 	if err != nil {
@@ -141,13 +142,14 @@ func verifyFuzzResolve(t *testing.T, origin OriginKind, allowFullAdHoc bool, raw
 	if !origin.IsValid() || epErr != nil || !pol.IsValid() {
 		t.Fatalf("非法输入不应求解成功: origin=%v epErr=%v", origin, epErr)
 	}
-	verifyFuzzPolicyInvariants(t, pol)
+	t2Canon, hasT2Canon := l2.CanonicalizeHostname().Get()
+	verifyFuzzPolicyInvariants(t, pol, hasT2Canon && t2Canon.IsEnabled())
 	verifyFuzzPolicyRoundTrip(t, pol)
 }
 
-func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy) {
+func verifyFuzzPolicyInvariants(t *testing.T, pol EffectivePolicy, allowManagedCanon bool) {
 	t.Helper()
-	if pol.Origin() == OriginManaged && (pol.CanonicalizeHostname() != CanonicalizeNo || !pol.CanonicalDomains().IsUnset() || !pol.CanonicalizePermittedCNAMEs().IsUnset()) {
+	if pol.Origin() == OriginManaged && !allowManagedCanon && (pol.CanonicalizeHostname() != CanonicalizeNo || !pol.CanonicalDomains().IsUnset() || !pol.CanonicalizePermittedCNAMEs().IsUnset()) {
 		t.Fatalf("OriginManaged 规范化钳位违例: mode=%v", pol.CanonicalizeHostname())
 	}
 	if !pol.PermitLocalCommand() && pol.LocalCommand().IsSome() {

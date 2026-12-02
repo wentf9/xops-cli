@@ -14,12 +14,12 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/sim"
-	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -115,47 +115,91 @@ func TestCheckExecOutcomeError_PreservesOutcomeUnknownNoRetrySemantics(t *testin
 	}
 }
 
-// TestResolveTargetNodes_PreservesNodePrivilegePasswordRefAndNodeExecution 验证 MCP terminal_exec
-// 在显式 targets 下完整保留受管与 OpenSSH 派生节点的 Privilege / PrivilegePasswordRef / NodeExecution，
-// 同时确保未配置节点级 Execution 的节点与 AdHoc 目标不被服务 Global DefaultExecution 污染。
-func TestResolveTargetNodes_PreservesNodePrivilegePasswordRefAndNodeExecution(t *testing.T) {
+// TestBuildMCPSelectionRequest_PreservesNodeMetaAndPlaybookSelector 验证 MCP terminal_exec 经
+// buildMCPSelectionRequest + ResolveSelection 完整保留受管与 OpenSSH 派生节点的
+// Privilege / PrivilegePasswordRef / NodeExecution，同时透传调用方 Selector 与排除项并物理禁 DNS/AdHoc Tier-4。
+func TestBuildMCPSelectionRequest_PreservesNodeMetaAndPlaybookSelector(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
 
 	reg, sudoPol, doasPol, privRef, nodeCshProf := mustBuildTargetNodesTestRegistry(t)
-	nodes, err := reg.resolveTargetNodes(ctx, []string{"priv-managed", "plain-managed", "priv-derived", "ops@10.20.0.99"})
+	selReq := buildMCPSelectionRequest(
+		algebraic.None[playbook.TargetSelector](),
+		[]string{"priv-managed", "plain-managed", "priv-derived", "ops@10.20.0.99"},
+		nil,
+		nil,
+	)
+	if selReq.AllowDNSResolve || selReq.AllowFullAdHocTier4 {
+		t.Fatalf("MCP SelectionRequest 必须物理禁止 DNS 与 AdHoc Tier-4: %+v", selReq)
+	}
+	selRes, err := reg.inventory.ResolveSelection(ctx, selReq)
 	if err != nil {
-		t.Fatalf("resolveTargetNodes: %v", err)
+		t.Fatalf("ResolveSelection: %v", err)
 	}
-	if len(nodes) != 4 {
-		t.Fatalf("期望解析 4 个目标节点，实际=%d", len(nodes))
+	items := selRes.Items()
+	if len(items) != 4 {
+		t.Fatalf("期望解析 4 个目标节点，实际=%d", len(items))
 	}
+	byID := make(map[string]ucinv.ResolvedTarget, len(items))
+	for _, it := range items {
+		rt, ok := it.Summary.Payload.(ucinv.ResolvedTarget)
+		if !ok {
+			t.Fatalf("SelectionItem %s 缺少 ResolvedTarget 载荷", it.NodeID)
+		}
+		byID[it.NodeID.String()] = rt
+	}
+	assertResolvedTargetMeta(t, "priv-managed", byID["priv-managed"], algebraic.Some(nodeCshProf), algebraic.Some(sudoPol), algebraic.Some(privRef), []string{"prod"})
+	assertResolvedTargetMeta(t, "plain-managed", byID["plain-managed"], algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), nil)
+	assertResolvedTargetMeta(t, "priv-derived", byID["priv-derived"], algebraic.Some(nodeCshProf), algebraic.Some(doasPol), algebraic.Some(privRef), nil)
+	assertResolvedTargetMeta(t, "adhoc", byID["adhoc-10.20.0.99-22"], algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), nil)
 
-	assertResolvedTargetNodeMeta(t, "priv-managed", nodes[0], algebraic.Some(nodeCshProf), algebraic.Some(sudoPol), algebraic.Some(privRef), []string{"prod"})
-	assertResolvedTargetNodeMeta(t, "plain-managed", nodes[1], algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), nil)
-	assertResolvedTargetNodeMeta(t, "priv-derived", nodes[2], algebraic.Some(nodeCshProf), algebraic.Some(doasPol), algebraic.Some(privRef), nil)
-	assertResolvedTargetNodeMeta(t, "adhoc", nodes[3], algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), nil)
+	// 验证 run_playbook 路径透传 args.Selector 时，可按标签缩窄范围且 Playbook 内置排除仍强制生效。
+	tagProd, _ := inventory.ParseTag("prod")
+	nidDerived, _ := inventory.ParseNodeID("priv-derived")
+	agentSel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
+		Tags:  []inventory.Tag{tagProd},
+		Nodes: []inventory.NodeID{nidDerived},
+	})
+	if err != nil {
+		t.Fatalf("NewTargetSelector(agent): %v", err)
+	}
+	pbSel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
+		All:          true,
+		ExcludeNodes: []inventory.NodeID{nidDerived},
+	})
+	if err != nil {
+		t.Fatalf("NewTargetSelector(pb): %v", err)
+	}
+	pbReq := buildMCPSelectionRequest(algebraic.Some(agentSel), nil, nil, nil)
+	pbReq.PlaybookSelector = algebraic.Some(pbSel)
+	pbRes, err := reg.inventory.ResolveSelection(ctx, pbReq)
+	if err != nil {
+		t.Fatalf("ResolveSelection(playbook selector): %v", err)
+	}
+	if len(pbRes.Items()) != 1 || pbRes.Items()[0].NodeID.String() != "priv-managed" {
+		t.Fatalf("Playbook Selector 叠加内置排除期望仅剩 priv-managed，实际=%+v", pbRes.Items())
+	}
 }
 
-func assertResolvedTargetNodeMeta(
+func assertResolvedTargetMeta(
 	t *testing.T,
 	label string,
-	got ucauto.TargetNode,
+	got ucinv.ResolvedTarget,
 	wantProf algebraic.Option[execution.LaunchProfile],
 	wantPriv algebraic.Option[inventory.PrivilegePolicy],
 	wantRef algebraic.Option[secret.Ref],
 	wantTags []string,
 ) {
 	t.Helper()
-	assertOptEqual(t, label+".NodeExecution", got.DefaultProfile(), wantProf)
+	assertOptEqual(t, label+".NodeExecution", got.NodeExecution(), wantProf)
 	assertOptEqual(t, label+".Privilege", got.Privilege(), wantPriv)
 	assertOptEqual(t, label+".PrivilegePasswordRef", got.PrivilegePasswordRef(), wantRef)
-	if len(got.Tags()) != len(wantTags) {
-		t.Fatalf("%s Tags 长度失配: got=%v want=%v", label, got.Tags(), wantTags)
+	if len(got.EffectiveTags()) != len(wantTags) {
+		t.Fatalf("%s Tags 长度失配: got=%v want=%v", label, got.EffectiveTags(), wantTags)
 	}
 	for i, w := range wantTags {
-		if got.Tags()[i].String() != w {
-			t.Fatalf("%s Tags[%d] 失配: got=%s want=%s", label, i, got.Tags()[i], w)
+		if got.EffectiveTags()[i].String() != w {
+			t.Fatalf("%s Tags[%d] 失配: got=%s want=%s", label, i, got.EffectiveTags()[i], w)
 		}
 	}
 }

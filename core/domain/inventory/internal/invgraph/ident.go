@@ -86,13 +86,30 @@ func SanitizeSingleLine(s string, maxBytes int) (string, error) {
 	return s, nil
 }
 
-// ValidateAssetIdent 校验资产标识符、别名、标签与规则名称的安全字符集约束。
+func hasInvalidAssetIdentDots(raw string) bool {
+	return raw[0] == '.' || raw[len(raw)-1] == '.' || strings.Contains(raw, "..")
+}
+
+// IsValidAssetIdent 纯布尔判定资产标识符是否满足全部字符集及可选 INV-ID1（禁 openssh: 前缀、首尾点/双点与裸 IP）约束。
+func IsValidAssetIdent(raw string, forbidOpenSSH bool) bool {
+	if raw == "" || len(raw) > MaxIDLen || HasSpaceOrForbidden(raw) || raw == "." || raw == ".." ||
+		raw[0] == '-' || strings.EqualFold(raw, "none") || strings.ContainsAny(raw, forbiddenIDChars) {
+		return false
+	}
+	if forbidOpenSSH && (hasInvalidAssetIdentDots(raw) || (len(raw) >= 8 && strings.EqualFold(raw[:8], "openssh:")) || IsBareIPLiteral(raw)) {
+		return false
+	}
+	return true
+}
+
+// ValidateAssetIdent 校验资产标识符、别名、标签与规则名称的安全字符集约束；
+// 当 forbidOpenSSH 为 true 时同时强制 INV-ID1（禁止 openssh: 前缀、首尾点/双点与裸 IP 字面量，杜绝节点改 IP 后劫持旧 IP 流量）。
 func ValidateAssetIdent(raw string, forbidOpenSSH bool, baseErr error) error {
 	if raw == "" || len(raw) > MaxIDLen || HasSpaceOrForbidden(raw) || raw == "." || raw == ".." ||
 		raw[0] == '-' || strings.EqualFold(raw, "none") || strings.ContainsAny(raw, forbiddenIDChars) {
 		return domi18n.EF(baseErr, domi18n.KeyCommonValueInvalid, domi18n.BoundStr("value", raw))
 	}
-	if forbidOpenSSH && len(raw) >= 8 && strings.EqualFold(raw[:8], "openssh:") {
+	if forbidOpenSSH && (hasInvalidAssetIdentDots(raw) || (len(raw) >= 8 && strings.EqualFold(raw[:8], "openssh:")) || IsBareIPLiteral(raw)) {
 		return domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "asset_id"), domi18n.BoundStr("value", raw))
 	}
 	return nil

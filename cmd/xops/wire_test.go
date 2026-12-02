@@ -195,7 +195,7 @@ func assertWiredCLIConfig(t *testing.T, rt *wiredRuntime) {
 	}
 	if rt.engineCfg.OperatorReadFS == nil || rt.engineCfg.Vault == nil || rt.engineCfg.VaultControl == nil ||
 		rt.engineCfg.InventoryStore == nil || rt.engineCfg.JournalStore == nil || len(rt.engineCfg.Importers) != 2 ||
-		rt.engineCfg.Agent == nil || rt.engineCfg.TUNDevice == nil || rt.engineCfg.SSHFPLookup == nil || rt.engineCfg.Interaction == nil {
+		rt.engineCfg.Agent == nil || rt.engineCfg.TUNDevice == nil || rt.engineCfg.DNSResolver == nil || rt.engineCfg.Interaction == nil {
 		t.Fatalf("CLI 模式缺少 Phase 4 真实宿主适配器装配: %+v", rt.engineCfg)
 	}
 	if rt.engineCfg.Guardrail.ApprovalThreshold != security.RiskDangerous ||
@@ -230,8 +230,11 @@ func TestWireRuntime_MCPModePhysicallyIsolatesOperatorReadFS(t *testing.T) {
 	if rt.engineCfg.OperatorReadFS != nil {
 		t.Fatal("MCP 模式严禁向 engine.Config 注入 OperatorReadFS")
 	}
-	if rt.engineCfg.Interaction != nil || rt.engineCfg.Terminal != nil || rt.engineCfg.SSHFPLookup != nil {
+	if rt.engineCfg.Interaction != nil || rt.engineCfg.Terminal != nil {
 		t.Fatal("MCP 模式严禁注入本地交互终端或 OperatorReadFS 派生适配器")
+	}
+	if rt.engineCfg.DNSResolver == nil {
+		t.Fatal("MCP 模式必须注入无 OperatorReadFS 依赖的统一 DNSResolver")
 	}
 	if rt.engineCfg.ScopedFS == nil {
 		t.Fatal("MCP 模式必须注入 ScopedRootFS")

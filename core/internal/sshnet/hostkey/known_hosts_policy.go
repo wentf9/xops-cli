@@ -13,6 +13,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+// HandlesVerifyHostKeyDNS 报告当前 KnownHostsDB 是否已注入 DNSResolver 并在 VerifyHostKeyWithPolicy 中执行 SSHFP 核验。
+// 未初始化或未注入 DNSResolver 时返回 false，以便上层拨号器在保留全局 known_hosts 校验的同时回退自身 DNSResolver 核验 SSHFP。
+func (db *KnownHostsDB) HandlesVerifyHostKeyDNS() bool {
+	return db != nil && db.valid && db.dnsResolver != nil
+}
+
 // PreferredAlgorithmsWithGlobal 同时读取用户 known_hosts（受旁路锁保护）与只读全局 global_known_hosts_file
 // （经 ScopedRootFS 拆解无锁读取，缺失时安全忽略），返回指定端点的去重有序偏好主机密钥算法列表。
 func (db *KnownHostsDB) PreferredAlgorithmsWithGlobal(
@@ -109,7 +115,7 @@ func (db *KnownHostsDB) applySSHFPPolicy(
 	verifyDNS option.VerifyHostKeyDNSMode,
 	spec *ports.HostTrustCheckSpec,
 ) error {
-	if spec.Status != ports.HostTrustUnknown || isHostCertificateAlgorithm(req.Presented().Algorithm()) || db.sshfpLookup == nil {
+	if spec.Status != ports.HostTrustUnknown || isHostCertificateAlgorithm(req.Presented().Algorithm()) || db.dnsResolver == nil {
 		return nil
 	}
 	if verifyDNS != option.VerifyHostKeyDNSYes && verifyDNS != option.VerifyHostKeyDNSAsk {

@@ -32,6 +32,12 @@ type (
 	policyHostTrustVerifier interface {
 		VerifyHostKeyWithPolicy(ctx context.Context, req ports.HostTrustRequest, globalKnownHosts option.KnownHostsList, verifyDNS option.VerifyHostKeyDNSMode) (ports.HostTrustCheck, error)
 	}
+	sshfpPolicyCapable interface {
+		HandlesVerifyHostKeyDNS() bool
+	}
+	hostTrustCheckObserver interface {
+		ObserveHostTrustCheck(chk ports.HostTrustCheck)
+	}
 	hashedHostKeyRecorder interface {
 		RecordHostKeyWithHash(ctx context.Context, endpoint netaddr.Endpoint, key ports.PublicKeyInfo, knownHosts option.KnownHostsList, hashHostnames bool) error
 	}
@@ -170,17 +176,40 @@ func (d *Dialer) enforceRekeyHostTrustCheck(hop plan.HopSpec, pub ports.PublicKe
 	}
 }
 
-func (d *Dialer) verifyHostKey(ctx context.Context, req ports.HostTrustRequest, tp plan.TransportPolicySpec) (ports.HostTrustCheck, error) {
-	// 实现 policyHostTrustVerifier 的信任库（如 KnownHostsDB）已按 VerifyHostKeyDNS 完成策略级 SSHFP 核验，
-	// 此处直接返回结果，杜绝重复触发第二次 DNS SSHFP 查询。
-	if pv, ok := d.hostTrust.(policyHostTrustVerifier); ok {
-		return pv.VerifyHostKeyWithPolicy(ctx, req, tp.GlobalKnownHostsFiles(), tp.VerifyHostKeyDNS())
+func (d *Dialer) hostTrustHandlesSSHFP() bool {
+	if sshfpCap, ok := d.hostTrust.(sshfpPolicyCapable); ok {
+		return sshfpCap.HandlesVerifyHostKeyDNS()
 	}
-	chk, err := d.hostTrust.VerifyHostKey(ctx, req)
+	_, hasPolicy := d.hostTrust.(policyHostTrustVerifier)
+	return hasPolicy
+}
+
+func (d *Dialer) verifyHostKey(ctx context.Context, req ports.HostTrustRequest, tp plan.TransportPolicySpec) (ports.HostTrustCheck, error) {
+	var (
+		chk ports.HostTrustCheck
+		err error
+	)
+	if pv, ok := d.hostTrust.(policyHostTrustVerifier); ok {
+		chk, err = pv.VerifyHostKeyWithPolicy(ctx, req, tp.GlobalKnownHostsFiles(), tp.VerifyHostKeyDNS())
+	} else {
+		chk, err = d.hostTrust.VerifyHostKey(ctx, req)
+	}
 	if err != nil {
 		return chk, err
 	}
-	return d.applyFallbackSSHFP(ctx, req, tp.VerifyHostKeyDNS(), chk)
+	// 底层信任库已实际执行 VerifyHostKeyDNS 策略核验（如已注入 DNSResolver 的 KnownHostsDB）时直接返回，
+	// 杜绝重复触发第二次 DNS SSHFP 查询；否则由 Dialer.DNSResolver 执行兜底核验并回写观测器状态。
+	if d.hostTrustHandlesSSHFP() {
+		return chk, nil
+	}
+	updated, err := d.applyFallbackSSHFP(ctx, req, tp.VerifyHostKeyDNS(), chk)
+	if err != nil {
+		return updated, err
+	}
+	if obs, ok := d.hostTrust.(hostTrustCheckObserver); ok && updated.Status() != chk.Status() {
+		obs.ObserveHostTrustCheck(updated)
+	}
+	return updated, nil
 }
 
 func (d *Dialer) applyFallbackSSHFP(
@@ -189,7 +218,7 @@ func (d *Dialer) applyFallbackSSHFP(
 	verifyDNS option.VerifyHostKeyDNSMode,
 	chk ports.HostTrustCheck,
 ) (ports.HostTrustCheck, error) {
-	if d.sshfpLookup == nil || chk.Status() != ports.HostTrustUnknown || strings.HasSuffix(req.Presented().Algorithm(), "-cert-v01@openssh.com") {
+	if d.dnsResolver == nil || chk.Status() != ports.HostTrustUnknown || strings.HasSuffix(req.Presented().Algorithm(), "-cert-v01@openssh.com") {
 		return chk, nil
 	}
 	if verifyDNS != option.VerifyHostKeyDNSYes && verifyDNS != option.VerifyHostKeyDNSAsk {
@@ -199,7 +228,7 @@ func (d *Dialer) applyFallbackSSHFP(
 	if host.IsIP() {
 		return chk, nil
 	}
-	recs, err := d.sshfpLookup.LookupSSHFP(ctx, host)
+	recs, err := d.lookupSSHFPRecords(ctx, host)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
 			return chk, nil
@@ -224,6 +253,14 @@ func (d *Dialer) applyFallbackSSHFP(
 		})
 	}
 	return chk, nil
+}
+
+func (d *Dialer) lookupSSHFPRecords(ctx context.Context, host netaddr.CanonicalHost) ([]ports.SSHFPRecord, error) {
+	res, err := d.dnsResolver.LookupSSHFP(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return res.Records(), nil
 }
 
 func (d *Dialer) recordHostKey(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo) error {

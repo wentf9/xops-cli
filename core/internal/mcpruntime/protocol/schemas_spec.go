@@ -30,12 +30,17 @@ const schemaNodes = `{
       "enum": [
         "list_hosts", "get_host", "create_host", "update_host", "delete_host",
         "list_identities", "get_identity", "create_identity", "update_identity", "delete_identity",
-        "list_nodes", "get_node", "create_node", "update_node", "delete_node",
+        "list_nodes", "get_node", "create_node", "update_node", "rename_node", "delete_node",
         "resolve", "validate_dag", "doctor",
         "list_import_formats", "plan_import", "apply_import"
       ]
     },
     "id": {"type": "string"},
+    "old_id": {"type": "string"},
+    "new_id": {"type": "string"},
+    "keep_old_id_as_alias": {"type": "boolean"},
+    "cascade_refs": {"type": "boolean"},
+    "sync_derived_node_ids": {"type": "boolean"},
     "target": {"type": "string"},
     "host": {"type": "object"},
     "identity": {"type": "object"},

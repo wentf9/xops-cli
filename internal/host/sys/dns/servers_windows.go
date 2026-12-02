@@ -1,31 +1,31 @@
 //go:build windows
 
-package sshfp
+package dns
 
 import (
 	"context"
 	"errors"
-	"net"
 	"net/netip"
 	"unsafe"
 
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
 	"golang.org/x/sys/windows"
 )
 
-func loadSystemDNSConfigOS(_ context.Context, _ ports.OperatorReadFS) (dnsSystemConfig, error) {
+func loadSystemDNSConfigOS(_ context.Context, _ ports.OperatorReadFS) (systemDNSConfig, error) {
 	flags := uint32(windows.GAA_FLAG_SKIP_UNICAST | windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_FRIENDLY_NAME)
 	buf, err := queryAdaptersBuffer(flags)
 	if err != nil {
-		return dnsSystemConfig{}, i18n.Wrap(err, i18n.KeyHostSSHFPWinAdaptersFailed)
+		return systemDNSConfig{}, i18n.Wrap(err, i18n.KeyHostSSHFPWinAdaptersFailed)
 	}
 	servers := collectWindowsDNSServers((*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])))
 	if len(servers) == 0 {
-		return dnsSystemConfig{}, i18n.EF(ports.ErrNotFound, i18n.KeyHostSSHFPNoServers)
+		return systemDNSConfig{}, i18n.EF(ports.ErrNotFound, i18n.KeyHostSSHFPNoServers)
 	}
-	// Windows 本地 DNS 桩默认不透传上游 DNSSEC AD 信任标记，保持 TrustAD=false 失败关闭。
-	return dnsSystemConfig{servers: servers, trustAD: false}, nil
+	// Windows 本地 DNS 桩默认不透传上游 DNSSEC AD 信任标记，保持 trustAD=false 失败关闭。
+	return systemDNSConfig{servers: servers, trustAD: false}, nil
 }
 
 func queryAdaptersBuffer(flags uint32) ([]byte, error) {
@@ -39,10 +39,10 @@ func queryAdaptersBuffer(flags uint32) ([]byte, error) {
 	return buf, err
 }
 
-func collectWindowsDNSServers(head *windows.IpAdapterAddresses) []string {
-	var servers []string
+func collectWindowsDNSServers(head *windows.IpAdapterAddresses) []domdns.ServerSpec {
+	var servers []domdns.ServerSpec
 	seen := make(map[string]bool)
-	for cur := head; cur != nil && len(servers) < maxDNSServers; cur = cur.Next {
+	for cur := head; cur != nil && len(servers) < maxSystemDNSServers; cur = cur.Next {
 		if cur.OperStatus != windows.IfOperStatusUp {
 			continue
 		}
@@ -51,16 +51,19 @@ func collectWindowsDNSServers(head *windows.IpAdapterAddresses) []string {
 	return servers
 }
 
-func appendAdapterDNSServers(servers []string, seen map[string]bool, head *windows.IpAdapterDnsServerAdapter) []string {
-	for dns := head; dns != nil && len(servers) < maxDNSServers; dns = dns.Next {
-		addr, ok := parseWindowsDNSAddr(&dns.Address)
+func appendAdapterDNSServers(servers []domdns.ServerSpec, seen map[string]bool, head *windows.IpAdapterDnsServerAdapter) []domdns.ServerSpec {
+	for item := head; item != nil && len(servers) < maxSystemDNSServers; item = item.Next {
+		addr, ok := parseWindowsDNSAddr(&item.Address)
 		if !ok {
 			continue
 		}
-		hp := net.JoinHostPort(addr.String(), "53")
-		if !seen[hp] {
-			seen[hp] = true
-			servers = append(servers, hp)
+		srv, err := domdns.ParseServerSpec(addr.String())
+		if err != nil {
+			continue
+		}
+		if key := srv.String(); !seen[key] {
+			seen[key] = true
+			servers = append(servers, srv)
 		}
 	}
 	return servers

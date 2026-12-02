@@ -15,6 +15,16 @@ func Lookup(id string) string {
 		return "algebraic: unmarshal receiver must not be nil"
 	case "algebraic.nil_callback":
 		return "algebraic: callback must not be nil"
+	case "dns.invalid_server":
+		return "dns: invalid DNS server specification"
+	case "dns.invalid_route":
+		return "dns: invalid DNS route rule"
+	case "dns.invalid_config":
+		return "dns: invalid DNS configuration"
+	case "dns.invalid_trace":
+		return "dns: invalid resolution trace"
+	case "dns.nil_receiver":
+		return "dns: unmarshal receiver must not be nil"
 	case "execution.invalid_launch_dialect":
 		return "execution: invalid LaunchDialect"
 	case "execution.invalid_interpreter":
@@ -149,6 +159,8 @@ func Lookup(id string) string {
 		return "failed to compile challenge regex"
 	case "inventory.node_missing_asset_ref":
 		return "inventory: node {node} references missing host or identity"
+	case "inventory.node_option_forbidden":
+		return "node.options must not set {field}; configure host, identity, or node.proxy instead"
 	case "netaddr.invalid_host":
 		return "netaddr: invalid network host"
 	case "netaddr.invalid_zone":
@@ -418,6 +430,11 @@ func AllKeys() []string {
 		"algebraic.duration_overflow",
 		"algebraic.nil_receiver",
 		"algebraic.nil_callback",
+		"dns.invalid_server",
+		"dns.invalid_route",
+		"dns.invalid_config",
+		"dns.invalid_trace",
+		"dns.nil_receiver",
 		"execution.invalid_launch_dialect",
 		"execution.invalid_interpreter",
 		"execution.invalid_login_mode",
@@ -485,6 +502,7 @@ func AllKeys() []string {
 		"inventory.hop_unknown",
 		"inventory.regex_compile_failed",
 		"inventory.node_missing_asset_ref",
+		"inventory.node_option_forbidden",
 		"netaddr.invalid_host",
 		"netaddr.invalid_zone",
 		"netaddr.invalid_port",

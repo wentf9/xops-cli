@@ -205,11 +205,11 @@ func checkMCPRuntimeDSTInvariants(
 	if err != nil {
 		return err
 	}
-	resolver := sim.NewSimCanonicalResolver(clk)
+	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.77")
 	var zeroLocalID ports.LocalIdentityInfo
 	invSvc, err := ucinv.NewService(ucinv.ServiceConfig{
-		Store: invStore, Gate: g, OpenSSH: base.openSSH, CanonicalResolver: resolver,
+		Store: invStore, Gate: g, OpenSSH: base.openSSH, DNSResolver: resolver,
 		Env: sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroLocalID), Clock: clk, Entropy: rng.Fork(),
 	})
 	if err != nil {

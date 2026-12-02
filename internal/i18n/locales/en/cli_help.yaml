@@ -10,6 +10,7 @@ cli.help.root: |
     --json                   Emit canonical JSON/v2 output on stdout
     --policy <profile>       Security policy profile: direct_operator | strict_operator | strict_agent
     -F, --ssh-config <file>  Alternative per-user OpenSSH configuration file ("none" to disable)
+    --dns-server <spec,...>  Override custom DNS servers (UDP/TCP/tls:///https://; overrides XOPS_DNS_SERVERS & config.yaml dns)
     -h, --help               Show help information
     -V, --version            Print XOps build version metadata
 
@@ -244,19 +245,20 @@ cli.help.sftp: |
 cli.help.hosts: |
   Usage:
     xops hosts list              [--kind nodes|hosts|identities|all] [--tag <tag>]
-    xops hosts get               [--kind node|host|identity] <id>
-    xops hosts resolve           [ssh-flags] [--resolve-dns] <target>
+    xops hosts get               [--kind node|host|identity] <id|alias>
+    xops hosts resolve           [ssh-flags] [--no-dns | --resolve-dns] <target>
     xops hosts probe             [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-*] [--privilege] [--save] [--concurrency N]
     xops hosts validate-dag
     xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
     xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
-    xops hosts update-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+    xops hosts update-host       --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
     xops hosts delete-host       [--expected-revision <rev>] <id>
     xops hosts create-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--expected-revision <rev>]
-    xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
+    xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
     xops hosts delete-identity   [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
     xops hosts create-node       --id <id> --host <host_id> --identity <identity_id> [--verify] [--address <host:port> --user <u>] [node-flags]
-    xops hosts update-node       --id <id> --host <host_id> --identity <identity_id> [node-flags] [--privilege <method>] [--gc-old-secrets]
+    xops hosts update-node       --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <host_id> --identity <identity_id> [node-flags] [--privilege <method>] [--gc-old-secrets]
+    xops hosts rename-node       [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <old-id> <new-id>
     xops hosts delete-node       [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
   Aliases:

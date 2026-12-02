@@ -203,11 +203,31 @@ inventory:
 		forbidZh: []string{"engine:", "usecase/inventory:", "ports:", "target resource not found"},
 	}, enLoc, zhLoc)
 
-	// 3. 真实 engine.DeleteHost(referenced) -> engine.ErrStillReferenced 包装 *ucinv.AssetReferencedError。
-	_, refErr := rt.engine.DeleteHost(ctx, engine.DeleteAssetRequest{
+	// 3. 真实 engine.DeleteHost(referenced)：StrictAgent 下先经两阶段审批确认（禁止 RiskSafe 绕过），再触发 engine.ErrStillReferenced。
+	assertRealDeleteHostStillReferencedError(t, ctx, rt.engine, enLoc, zhLoc)
+
+	// 4. 真实 MCPServer 非回环绑定拒绝 -> mcpruntime.ErrNonLoopbackAddress（完整回环说明双语校验）。
+	assertRealNonLoopbackMCPServerError(t, ctx, rt.engine, enLoc, zhLoc)
+}
+
+func assertRealDeleteHostStillReferencedError(t *testing.T, ctx context.Context, eng *engine.Engine, enLoc, zhLoc *i18n.Localizer) {
+	t.Helper()
+	_, chErr := eng.DeleteHost(ctx, engine.DeleteAssetRequest{
 		ID:           "h1",
 		ScopeSummary: "delete referenced host h1",
-		CallOptions:  engine.CallOptions{Risk: algebraic.Some(security.RiskSafe)},
+	})
+	ch, ok := engine.ExtractApprovalChallenge(chErr)
+	if !ok || !ch.IsValid() {
+		t.Fatalf("期望 DeleteHost 先触发有效 ApprovalChallenge，实际 err=%v", chErr)
+	}
+	sub, err := engine.NewApprovalSubmission(security.VerdictAllow, ch.EnvelopeDigest(), algebraic.Some(ch.Envelope()), "approve")
+	if err != nil {
+		t.Fatalf("NewApprovalSubmission: %v", err)
+	}
+	_, refErr := eng.DeleteHost(ctx, engine.DeleteAssetRequest{
+		ID:           "h1",
+		ScopeSummary: "delete referenced host h1",
+		CallOptions:  engine.CallOptions{Approval: algebraic.Some(sub)},
 	})
 	if !errors.Is(refErr, engine.ErrStillReferenced) {
 		t.Fatalf("期望 engine.ErrStillReferenced，实际=%v", refErr)
@@ -219,9 +239,6 @@ inventory:
 		wantZh:   []string{"目标资产或凭据仍被引用", "host h1 仍被"},
 		forbidZh: []string{"engine:", "usecase/inventory:", "is still referenced"},
 	}, enLoc, zhLoc)
-
-	// 4. 真实 MCPServer 非回环绑定拒绝 -> mcpruntime.ErrNonLoopbackAddress（完整回环说明双语校验）。
-	assertRealNonLoopbackMCPServerError(t, ctx, rt.engine, enLoc, zhLoc)
 }
 
 type cancelOnWriteWriter struct {

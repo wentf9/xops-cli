@@ -145,8 +145,9 @@ func assertOriginManagedClampsCanonicalize(t *testing.T) {
 	if !canonLayer.FilterForNonOpenSSHOrigin().Equal(option.UnsetOptionLayer()) {
 		t.Fatal("5 项 Canonicalize* 属 OptionClassTarget，FilterForNonOpenSSHOrigin 必须完整剔除")
 	}
+	// OriginManaged 在仅配置 Tier-3 全局 options 或 Tier-4 ~/.ssh/config 时，必须钳位禁用规范化，防多域凭据漂移。
 	polManaged, err := option.ResolveEffectivePolicy(
-		option.OriginManaged, ep, canonLayer, option.UnsetOptionLayer(), canonLayer, canonLayer,
+		option.OriginManaged, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), canonLayer, canonLayer,
 	)
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy(OriginManaged) 失败: %v", err)
@@ -156,11 +157,12 @@ func assertOriginManagedClampsCanonicalize(t *testing.T) {
 		polManaged.CanonicalizeMaxDots() != option.DefaultCanonicalizeMaxDots ||
 		!polManaged.CanonicalizeFallbackLocal() ||
 		!polManaged.CanonicalizePermittedCNAMEs().IsUnset() {
-		t.Fatalf("OriginManaged 必须钳位禁用全部规范化策略: mode=%v dom=%v dots=%d fb=%v cname=%v",
+		t.Fatalf("OriginManaged 未在节点级显式开启时必须钳位禁用全局与 Tier-4 规范化策略: mode=%v dom=%v dots=%d fb=%v cname=%v",
 			polManaged.CanonicalizeHostname(), polManaged.CanonicalDomains(), polManaged.CanonicalizeMaxDots(),
 			polManaged.CanonicalizeFallbackLocal(), polManaged.CanonicalizePermittedCNAMEs())
 	}
 	assertOriginManagedOptionsCanonicalDefaults(t, polManaged)
+	assertOriginManagedNodeOptInCanonicalize(t, ep, canonLayer)
 	raw, err := jsonv2.Marshal(polManaged, jsonv2.Deterministic(true))
 	if err != nil {
 		t.Fatalf("Marshal OriginManaged EffectivePolicy 失败: %v", err)
@@ -195,6 +197,93 @@ func assertOriginManagedOptionsCanonicalDefaults(t *testing.T, polManaged option
 	}
 	if optFB, ok := opts.CanonicalizeFallbackLocal().Get(); !ok || !optFB {
 		t.Fatalf("OriginManaged pol.Options().CanonicalizeFallbackLocal() 应为 Some(true)，实际 ok=%v fb=%v", ok, optFB)
+	}
+}
+
+func assertOriginManagedNodeOptInCanonicalize(t *testing.T, ep netaddr.Endpoint, canonLayer option.OptionLayer) {
+	t.Helper()
+	polManagedNodeOptIn, err := option.ResolveEffectivePolicy(
+		option.OriginManaged, ep, option.UnsetOptionLayer(), canonLayer, option.UnsetOptionLayer(), canonLayer,
+	)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 opt-in) 失败: %v", err)
+	}
+	if polManagedNodeOptIn.CanonicalizeHostname() != option.CanonicalizeAlways || polManagedNodeOptIn.CanonicalizeMaxDots() != 4 {
+		t.Fatalf("OriginManaged 节点级 Tier-2 显式配置应生效: mode=%v dots=%d", polManagedNodeOptIn.CanonicalizeHostname(), polManagedNodeOptIn.CanonicalizeMaxDots())
+	}
+	assertOriginManagedTightenedCanonicalizeGate(t, ep, canonLayer)
+}
+
+func assertOriginManagedTightenedCanonicalizeGate(t *testing.T, ep netaddr.Endpoint, canonLayer option.OptionLayer) {
+	t.Helper()
+	noCanon := option.UnsetOptionLayer().WithCanonicalizeHostname(option.CanonicalizeNo)
+	// 1. Tier-2 显式 CanonicalizeHostname=no 时不得被 CLI Tier-1 或 Tier-3/Tier-4 开启或泄露 CanonicalDomains。
+	polT2No, err := option.ResolveEffectivePolicy(
+		option.OriginManaged, ep, canonLayer, noCanon, canonLayer, canonLayer,
+	)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 no) 失败: %v", err)
+	}
+	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-2=no + Tier-1/3/4=always", polT2No)
+
+	// 2. 仅 CLI Tier-1 开启 CanonicalizeHostname（Tier-2 未开启）时仍必须钳位禁用。
+	polT1Only, err := option.ResolveEffectivePolicy(
+		option.OriginManaged, ep, canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(),
+	)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-1 only) 失败: %v", err)
+	}
+	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-1 only", polT1Only)
+
+	// 3. Tier-2 开启但 CLI Tier-1 显式关闭时，全部 Canonicalize* 字段钳位归零且 JSON 往返严格相等。
+	polT1Disable, err := option.ResolveEffectivePolicy(
+		option.OriginManaged, ep, noCanon, canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
+	)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged Tier-2 yes + Tier-1 no) 失败: %v", err)
+	}
+	assertCanonicalizeClampedToDefault(t, "OriginManaged Tier-2=always + Tier-1=no", polT1Disable)
+	rawDisable, err := jsonv2.Marshal(polT1Disable, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal polT1Disable 失败: %v", err)
+	}
+	var rtDisable option.EffectivePolicy
+	if err := jsonv2.Unmarshal(rawDisable, &rtDisable); err != nil || !rtDisable.Equal(polT1Disable) {
+		t.Fatalf("polT1Disable JSON 往返不一致: err=%v", err)
+	}
+
+	// 4. 反序列化携带 canonicalize_hostname=no 与非空 canonical_domains 的 OriginManaged JSON 必须钳位清除。
+	polOptIn, err := option.ResolveEffectivePolicy(
+		option.OriginManaged, ep, option.UnsetOptionLayer(), canonLayer, option.UnsetOptionLayer(), option.UnsetOptionLayer(),
+	)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(OriginManaged opt-in) 失败: %v", err)
+	}
+	rawOptIn, err := jsonv2.Marshal(polOptIn, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal polOptIn 失败: %v", err)
+	}
+	tampered := strings.Replace(string(rawOptIn), `"canonicalize_hostname":"always"`, `"canonicalize_hostname":"no"`, 1)
+	if tampered == string(rawOptIn) {
+		t.Fatal("测试夹具未命中 canonicalize_hostname 字段")
+	}
+	var decoded option.EffectivePolicy
+	if err := jsonv2.Unmarshal([]byte(tampered), &decoded); err != nil {
+		t.Fatalf("Unmarshal tampered OriginManaged 失败: %v", err)
+	}
+	assertCanonicalizeClampedToDefault(t, "JSON Unmarshal OriginManaged canonicalize_hostname=no", decoded)
+}
+
+func assertCanonicalizeClampedToDefault(t *testing.T, label string, pol option.EffectivePolicy) {
+	t.Helper()
+	if pol.CanonicalizeHostname() != option.CanonicalizeNo ||
+		!pol.CanonicalDomains().IsUnset() ||
+		pol.CanonicalizeMaxDots() != option.DefaultCanonicalizeMaxDots ||
+		!pol.CanonicalizeFallbackLocal() ||
+		!pol.CanonicalizePermittedCNAMEs().IsUnset() {
+		t.Fatalf("%s 必须钳位回默认禁用态: mode=%v dom=%v dots=%d fb=%v cname=%v",
+			label, pol.CanonicalizeHostname(), pol.CanonicalDomains(), pol.CanonicalizeMaxDots(),
+			pol.CanonicalizeFallbackLocal(), pol.CanonicalizePermittedCNAMEs())
 	}
 }
 

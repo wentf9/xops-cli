@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 )
 
 const (
@@ -34,10 +36,17 @@ func ShortHash8(raw string) string {
 // SanitizeASCIIIdent 将任意旧标识符确定性地规范化为符合 v2 安全 ASCII 字符集的候选名称。
 // 当 forSecretRef 为 true 时同步规避尾随 '.' 与 Windows DOS 保留设备主干名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）。
 func SanitizeASCIIIdent(raw, fallbackPrefix string, forSecretRef bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if !forSecretRef && isRawBareIPIdent(trimmed) {
+		return fallbackPrefix + "_" + ShortHash8(raw)
+	}
 	cleaned, nonASCIICount := cleanToASCIIBody(raw)
 	cleaned = trimIdentEdges(cleaned, forSecretRef)
 
 	if cleaned == "" {
+		return fallbackPrefix + "_" + ShortHash8(raw)
+	}
+	if !forSecretRef && inventory.IsBareIPLiteral(cleaned) {
 		return fallbackPrefix + "_" + ShortHash8(raw)
 	}
 	if needsSafePrefix(cleaned, forSecretRef) {
@@ -49,10 +58,20 @@ func SanitizeASCIIIdent(raw, fallbackPrefix string, forSecretRef bool) string {
 	if len(cleaned) > maxBaseIdentLen {
 		cleaned = trimIdentEdges(cleaned[:maxBaseIdentLen], forSecretRef)
 	}
-	if cleaned == "" || needsSafePrefix(cleaned, forSecretRef) {
+	if cleaned == "" || needsSafePrefix(cleaned, forSecretRef) || (!forSecretRef && inventory.IsBareIPLiteral(cleaned)) {
 		return fallbackPrefix + "_" + ShortHash8(raw)
 	}
 	return cleaned
+}
+
+func isRawBareIPIdent(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if len(raw) >= 2 && raw[0] == '[' && raw[len(raw)-1] == ']' {
+		raw = raw[1 : len(raw)-1]
+	}
+	return inventory.IsBareIPLiteral(raw)
 }
 
 func cleanToASCIIBody(raw string) (string, int) {
@@ -61,6 +80,9 @@ func cleanToASCIIBody(raw string) (string, int) {
 	nonASCII := 0
 	for _, r := range raw {
 		if isSafeBodyRune(r) {
+			if r == '.' && len(buf) > 0 && buf[len(buf)-1] == '.' {
+				continue
+			}
 			buf = append(buf, byte(r))
 			lastDash = false
 			continue
@@ -85,11 +107,12 @@ func isSafeStartByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func trimIdentEdges(s string, trimTrailingDot bool) string {
+// trimIdentEdges 裁剪不合规范的首部符号及尾部 '-' 与 '.'，与 invgraph.ValidateAssetIdent 首尾点约束保持单一权威对齐。
+func trimIdentEdges(s string, _ bool) string {
 	for len(s) > 0 && !isSafeStartByte(s[0]) {
 		s = s[1:]
 	}
-	for len(s) > 0 && (s[len(s)-1] == '-' || (trimTrailingDot && s[len(s)-1] == '.')) {
+	for len(s) > 0 && (s[len(s)-1] == '-' || s[len(s)-1] == '.') {
 		s = s[:len(s)-1]
 	}
 	return s
@@ -163,12 +186,19 @@ func AllocateUniqueIdent(
 			return cand, nil
 		}
 	}
-	fallback := fallbackPrefix + "_" + ShortHash8(raw)
-	if err := validate(fallback); err != nil {
-		return "", err
+	fallbackBase := fallbackPrefix + "_" + ShortHash8(raw)
+	if !used[fallbackBase] && validate(fallbackBase) == nil {
+		used[fallbackBase] = true
+		return fallbackBase, nil
 	}
-	used[fallback] = true
-	return fallback, nil
+	for seq := 2; seq <= 10000; seq++ {
+		cand := buildSuffixedCandidate(fallbackBase, "-"+strconv.Itoa(seq), forSecretRef)
+		if !used[cand] && validate(cand) == nil {
+			used[cand] = true
+			return cand, nil
+		}
+	}
+	return "", validate(fallbackBase)
 }
 
 func buildSuffixedCandidate(base, suffix string, forSecretRef bool) string {

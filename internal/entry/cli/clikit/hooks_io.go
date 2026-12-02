@@ -105,10 +105,14 @@ func (r *Runtime) Fail(exitCode int, jsonOut bool, err error) int {
 
 func (r *Runtime) writeRefConflictText(loc *i18n.Localizer, rc engine.ReferenceConflict) {
 	for _, ref := range rc.AssetReferences() {
+		fromLabel := ref.FromNode.String()
+		if fromLabel == "" {
+			fromLabel = ref.FromExternal
+		}
 		r.WriteErr(loc.T(
 			i18n.KeyCLIRefAsset,
 			i18n.Str("location", ref.Location.String()),
-			i18n.BoundStr("node", ref.FromNode.String()),
+			i18n.BoundStr("node", fromLabel),
 			i18n.BoundStr("target", ref.Target),
 		))
 	}

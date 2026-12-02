@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/host/audit"
 	"github.com/wentf9/xops-cli/internal/host/store"
+	sysdns "github.com/wentf9/xops-cli/internal/host/sys/dns"
 	"github.com/wentf9/xops-cli/internal/host/sys/interact"
 	"github.com/wentf9/xops-cli/internal/host/vault"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -61,8 +62,8 @@ type hostAdapters struct {
 	interaction              *interact.Interaction
 	sshAgent                 ports.SSHAgentPort
 	tunDevice                ports.TUNDevicePort
-	sshfpLookup              ports.SSHFPLookupPort
-	canonicalResolver        ports.CanonicalResolverPort
+	dnsResolver              *sysdns.Resolver
+	hasDNSOverride           bool
 	diagnosticSink           ports.DiagnosticSink
 	openSSH                  ports.OpenSSHConfigSource
 	invStore                 *store.YAMLInventoryStore
@@ -194,7 +195,7 @@ func wireRuntimeWithLocalizer(
 }
 
 // buildEngineConfig 将装配完成的宿主出站适配器投影为不可变 engine.Config；
-// 仅在 CLI 模式下注入 OperatorReadFS、Terminal、Interaction 与 SSHFPLookup，MCP 模式维持严格物理隔离
+// 仅在 CLI 模式下注入 OperatorReadFS、Terminal 与 Interaction，MCP 模式维持严格物理隔离（统一 DNSResolver 在双模式下按 OperatorFS 隔离注入）。
 // （Process 供托管节点 ProxyCommand 与 RuleCommand MFA 在 dial.Dialer 中消费，MCPSession 侧已在 core/engine/internal/assembly 中强制置 nil）。
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
@@ -227,6 +228,8 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		DefaultExecution:          a.policyCfg.DefaultExecution,
 		LegacyConfigDetectedPath:  a.legacyConfigDetectedPath,
 		TUNDevice:                 a.tunDevice,
+		DNSResolver:               a.dnsResolver,
+		HasDNSOverride:            a.hasDNSOverride,
 		GlobalOptions:             a.policyCfg.GlobalOptions,
 		DiagnosticSink:            a.diagnosticSink,
 	}
@@ -237,8 +240,6 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		if a.interaction != nil {
 			cfg.Interaction = a.interaction
 		}
-		cfg.SSHFPLookup = a.sshfpLookup
-		cfg.CanonicalResolver = a.canonicalResolver
 	case runtimeModeMCP:
 		cfg.DisallowForwardAgent = true
 	}

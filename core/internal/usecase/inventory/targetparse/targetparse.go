@@ -38,6 +38,13 @@ func (p ParsedTarget) InlineLayer() option.OptionLayer {
 // ParseSpec 解析用户传入的目标字符串（支持 [user@]host[:port]、[ipv6][:port]、裸 IPv6 与 OpenSSH 别名），
 // 严格拒绝空串、空白、控制/格式字符、多个 '@' 与前导零/越界端口。
 func ParseSpec(raw string, invalidErr error) (ParsedTarget, error) {
+	return ParseSpecWithManaged(raw, nil, invalidErr)
+}
+
+// ParseSpecWithManaged 在 ParseSpec 基础上支持受管符号名回退：当常规 ParseOriginalHost 因单段纯数字形态拒载时，
+// 若 isManagedSymbol 明确确认该主干精确命中当前托管资产索引（NodeID / Node.Aliases / HostID / Host.Aliases），
+// 则以 option.ParseManagedOriginalHost（CanonicalHost=None，零 AdHoc SSRF 风险）放行。
+func ParseSpecWithManaged(raw string, isManagedSymbol func(string) bool, invalidErr error) (ParsedTarget, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxRawTargetBytes || hasForbiddenTargetChars(raw) || strings.ContainsFunc(trimmed, unicode.IsSpace) {
 		return ParsedTarget{}, domi18n.EF(invalidErr, domi18n.KeyUCInvTargetMalformed, domi18n.BoundStr("target", raw), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyUCInvTargetReasonBadChars)))
@@ -46,7 +53,7 @@ func ParseSpec(raw string, invalidErr error) (ParsedTarget, error) {
 	var origHost option.OriginalHostSpec
 	var portOpt algebraic.Option[uint16]
 	if err == nil {
-		origHost, portOpt, err = parseTargetHostPort(hostPart, trimmed, invalidErr)
+		origHost, portOpt, err = parseTargetHostPort(hostPart, trimmed, isManagedSymbol, invalidErr)
 	}
 	return ParsedTarget{User: userOpt, OrigHost: origHost, Port: portOpt}, err
 }
@@ -99,7 +106,7 @@ func parseIPv6OriginalHost(raw, full string, reasonID domi18n.MessageID, invalid
 	return orig, nil
 }
 
-func parseTargetHostPort(hostPart, full string, invalidErr error) (z option.OriginalHostSpec, nonePort algebraic.Option[uint16], err error) {
+func parseTargetHostPort(hostPart, full string, isManagedSymbol func(string) bool, invalidErr error) (z option.OriginalHostSpec, nonePort algebraic.Option[uint16], err error) {
 	switch {
 	case hostPart == "":
 		return z, nonePort, domi18n.EF(invalidErr, domi18n.KeyUCInvTargetMalformed, domi18n.BoundStr("target", full), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyUCInvTargetReasonMissingHost)))
@@ -110,14 +117,14 @@ func parseTargetHostPort(hostPart, full string, invalidErr error) (z option.Orig
 	}
 	switch strings.Count(hostPart, ":") {
 	case 0:
-		orig, err := option.ParseOriginalHost(hostPart)
+		orig, err := parseOriginalHostOrManaged(hostPart, isManagedSymbol)
 		if err != nil {
 			return z, nonePort, domi18n.WrapSentinel(invalidErr, err)
 		}
 		return orig, nonePort, nil
 	case 1:
 		h, pStr, _ := strings.Cut(hostPart, ":")
-		orig, err := option.ParseOriginalHost(h)
+		orig, err := parseOriginalHostOrManaged(h, isManagedSymbol)
 		var p uint16
 		if err == nil {
 			p, err = parseStrictTargetPort(pStr)
@@ -131,6 +138,17 @@ func parseTargetHostPort(hostPart, full string, invalidErr error) (z option.Orig
 		orig, err := parseIPv6OriginalHost(hostPart, full, domi18n.KeyUCInvTargetReasonNotIPv6HP, invalidErr)
 		return orig, nonePort, err
 	}
+}
+
+func parseOriginalHostOrManaged(raw string, isManagedSymbol func(string) bool) (option.OriginalHostSpec, error) {
+	orig, err := option.ParseOriginalHost(raw)
+	if err == nil {
+		return orig, nil
+	}
+	if isManagedSymbol != nil && isManagedSymbol(raw) {
+		return option.ParseManagedOriginalHost(raw)
+	}
+	return orig, err
 }
 
 func parseBracketedTargetHostPort(hostPart, full string, invalidErr error) (z option.OriginalHostSpec, nonePort algebraic.Option[uint16], err error) {
@@ -205,6 +223,16 @@ func ExtractCLIJumpPolicy(cli option.OptionLayer) option.OptionLayer {
 		out = out.WithConnectTimeout(v)
 	}
 	return out
+}
+
+// NormalizeNonPersistedNodeLabel 对非持久化目标（OriginAdHoc / OriginOpenSSHVirtual）的 DNS 主机名标签执行小写规范化，
+// 防止调用方以大写域名（如 "PROD.EXAMPLE.COM"）绕过大小写敏感的 guardrail.node_overrides 规则；
+// IP 字面量与非 DNS OpenSSH 别名原样保留。
+func NormalizeNonPersistedNodeLabel(origHost option.OriginalHostSpec) string {
+	if ch, ok := origHost.CanonicalHost(); ok && ch.IsDNS() {
+		return ch.String()
+	}
+	return origHost.String()
 }
 
 // ExtractCLIJumpAuthFallback 仅提取供临时 AdHoc ProxyJump 跳板兜底复用的 CLI 密钥认证项，

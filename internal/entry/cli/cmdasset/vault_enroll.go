@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetresolve"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -41,7 +42,7 @@ func runVaultEnrollPassword(ctx context.Context, rt *clikit.Runtime, args []stri
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
@@ -73,7 +74,7 @@ func applyEnrollPasswordFlag(name, val, rawTok string, f *enrollPasswordFlags) e
 	case "desc", "description":
 		f.desc = val
 	case "tag", "tags":
-		return assetfmt.ParseTagsCSV(val, &f.tags)
+		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
 	case "expected-revision":
 		f.expRevRaw = val
 	default:
@@ -178,15 +179,26 @@ func runVaultSetNodePrivilege(ctx context.Context, rt *clikit.Runtime, args []st
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	req, err := buildSetNodePrivSagaReq(f)
+	rawNodeID, err := inventory.ParseNodeID(f.nodeRaw)
 	if err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--node"), i18n.BoundStr("value", f.nodeRaw)))
+	}
+	if _, err := buildSetNodePrivSagaReq(f, rawNodeID); err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+		canonNodeID, rErr := assetfmt.ResolveVaultTargetNodeID(ctx, runner, rawNodeID)
+		if rErr != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, rErr)
+		}
+		req, bErr := buildSetNodePrivSagaReq(f, canonNodeID)
+		if bErr != nil {
+			return rt.Fail(clikit.ExitUsage, jsonOut, bErr)
 		}
 		res, err := client.ExecuteVaultSagaInteractive(ctx, req)
 		return assetfmt.RenderSagaResult(rt, "set_node_privilege", res, err, jsonOut)
@@ -213,11 +225,7 @@ func parseSetNodePrivFlags(args []string) (setNodePrivFlags, error) {
 	return f, err
 }
 
-func buildSetNodePrivSagaReq(f setNodePrivFlags) (engine.InteractiveVaultSagaRequest, error) {
-	nodeID, err := inventory.ParseNodeID(f.nodeRaw)
-	if err != nil {
-		return engine.InteractiveVaultSagaRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--node"), i18n.BoundStr("value", f.nodeRaw))
-	}
+func buildSetNodePrivSagaReq(f setNodePrivFlags, nodeID inventory.NodeID) (engine.InteractiveVaultSagaRequest, error) {
 	newRef, store, err := assetfmt.ParseTargetRefOrStore(f.refRaw, f.store)
 	if err != nil {
 		return engine.InteractiveVaultSagaRequest{}, err
@@ -233,6 +241,7 @@ func buildSetNodePrivSagaReq(f setNodePrivFlags) (engine.InteractiveVaultSagaReq
 	return engine.InteractiveVaultSagaRequest{
 		Prompt: prompt,
 		Saga: engine.VaultSagaRequest{
+			NodeID:           nodeID.String(),
 			NewRef:           newRef,
 			TargetStore:      store,
 			ExpectedRevision: expRev,
@@ -248,7 +257,7 @@ func buildSetNodePrivSagaReq(f setNodePrivFlags) (engine.InteractiveVaultSagaReq
 func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref secret.Ref) (out inventory.Graph, err error) {
 	nodes := g.Nodes()
 	for i, existing := range nodes {
-		if existing.ID() != nodeID {
+		if existing.ID() != nodeID && !assetresolve.NodeHasAlias(existing, nodeID.String()) {
 			continue
 		}
 		updated, nErr := inventory.NewNode(inventory.NodeSpec{

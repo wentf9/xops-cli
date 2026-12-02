@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -12,12 +13,12 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -111,6 +112,7 @@ func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 	for i, t := range targets {
 		metas[i] = autoplan.TargetMeta{
 			NodeID:               t.nodeID,
+			PolicySubjects:       t.policySubjects,
 			Plan:                 t.plan,
 			Tags:                 t.tags,
 			DefaultProfile:       t.defaultProfile,
@@ -128,19 +130,202 @@ type targetResolveOpts struct {
 	scopeAction    string
 }
 
+type unifiedSelectionMergeInput struct {
+	selection    resolver.SelectionRequest
+	explicit     []TargetNode
+	selector     algebraic.Option[playbook.TargetSelector]
+	cliOptions   option.OptionLayer
+	excludeNodes []inventory.NodeID
+	excludeTags  []inventory.Tag
+	opts         targetResolveOpts
+}
+
 // resolvePlaybookTargets 在 Playbook 路径强制拒绝显式 ForwardAgent，并将配置继承的 ForwardAgent 裁剪为禁用并输出脱敏诊断告警（ADR-019 A2）。
 func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookRequest) ([]TargetNode, error) {
-	return s.resolveTargetsWithPolicy(ctx, req.Targets, algebraic.Some(req.Playbook.Target()), req.CLIOptions, nil, nil, targetResolveOpts{
+	opts := targetResolveOpts{
 		clipFA: true, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "playbook execution",
-	})
+	}
+	if selReq, ok := req.Selection.Get(); ok {
+		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
+			selection: selReq, explicit: req.Targets, selector: algebraic.Some(req.Playbook.Target()),
+			cliOptions: req.CLIOptions, opts: opts,
+		})
+	}
+	return s.resolveTargetsWithPolicy(ctx, req.Targets, algebraic.Some(req.Playbook.Target()), req.CLIOptions, nil, nil, opts)
 }
 
 // resolveBatchTargets 统一解析、去重、筛选并按 NodeID 确定性排序 BatchExec 目标节点集合，
 // 保证门控绑定中的 NodeIDs 与连接计划集合摘要完全由显式输入确定（零随机/map 迭代漂移）。
 func (s *Service) resolveBatchTargets(ctx context.Context, req BatchExecRequest) ([]TargetNode, error) {
-	return s.resolveTargetsWithPolicy(ctx, req.Targets, req.Selector, req.CLIOptions, req.ExcludeNodes, req.ExcludeTags, targetResolveOpts{
+	opts := targetResolveOpts{
 		clipFA: s.disallowForwardAgent, allowDNS: req.AllowDNSResolve, allowFullAdHoc: req.AllowFullAdHocTier4, scopeAction: "batch_exec",
+	}
+	if selReq, ok := req.Selection.Get(); ok {
+		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
+			selection: selReq, explicit: req.Targets, selector: req.Selector,
+			cliOptions: req.CLIOptions, excludeNodes: req.ExcludeNodes, excludeTags: req.ExcludeTags, opts: opts,
+		})
+	}
+	return s.resolveTargetsWithPolicy(ctx, req.Targets, req.Selector, req.CLIOptions, req.ExcludeNodes, req.ExcludeTags, opts)
+}
+
+func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifiedSelectionMergeInput) ([]TargetNode, error) {
+	merged, err := autoplan.MergeUnifiedSelectionRequest(autoplan.SelectionMergeSpec{
+		Selection: in.selection, Selector: in.selector, CLIOptions: in.cliOptions,
+		ExcludeNodes: in.excludeNodes, ExcludeTags: in.excludeTags,
+		ClipForwardAgent: in.opts.clipFA, DisallowForwardAgent: s.disallowForwardAgent,
+		AllowDNSResolve: in.opts.allowDNS, AllowFullAdHocTier4: in.opts.allowFullAdHoc,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if len(in.explicit) == 0 {
+		return s.resolveTargetsViaInventorySelection(ctx, merged, in.opts)
+	}
+	explicit, err := s.validateAndClipExplicitTargets(ctx, in.explicit, in.opts)
+	if err != nil {
+		return nil, err
+	}
+	survivingExplicit, err := filterExplicitTargetsWithSelection(ctx, explicit, merged)
+	if err != nil {
+		return nil, err
+	}
+	var survivingInv []TargetNode
+	if merged.All || len(merged.Nodes) > 0 || len(merged.Tags) > 0 || len(merged.Targets) > 0 {
+		invTargets, invErr := s.resolveTargetsViaInventorySelection(ctx, merged, in.opts)
+		if invErr != nil && !errors.Is(invErr, resolver.ErrNoTargets) && !errors.Is(invErr, ErrNoTargets) {
+			return nil, invErr
+		}
+		survivingInv = invTargets
+	}
+	return mergeDeduplicatedTargets(survivingExplicit, survivingInv)
+}
+
+func (s *Service) resolveTargetsViaInventorySelection(ctx context.Context, req resolver.SelectionRequest, opts targetResolveOpts) ([]TargetNode, error) {
+	if s.inventory == nil {
+		return nil, ErrInventoryUnavailable
+	}
+	selRes, err := s.inventory.ResolveSelection(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return s.selectionItemsToTargetNodes(ctx, selRes.Items(), opts)
+}
+
+func (s *Service) validateAndClipExplicitTargets(ctx context.Context, explicit []TargetNode, opts targetResolveOpts) ([]TargetNode, error) {
+	seen := make(map[inventory.NodeID]bool, len(explicit))
+	out := make([]TargetNode, len(explicit))
+	for i, t := range explicit {
+		if !t.IsValid() {
+			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
+		}
+		if seen[t.nodeID] {
+			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoDupTargetNode, domi18n.BoundStr("node", t.nodeID.String()))
+		}
+		seen[t.nodeID] = true
+		if opts.clipFA && autoplan.PlanHasForwardAgent(t.plan) {
+			autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, t.nodeID.String(), opts.scopeAction)
+			clippedPlan, cErr := t.plan.WithoutForwardAgent()
+			if cErr != nil {
+				return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
+			}
+			t.plan = clippedPlan
+		}
+		out[i] = t
+	}
+	return out, nil
+}
+
+func filterExplicitTargetsWithSelection(ctx context.Context, explicit []TargetNode, merged resolver.SelectionRequest) ([]TargetNode, error) {
+	byID := make(map[string]TargetNode, len(explicit))
+	ids := make([]string, len(explicit))
+	for i, t := range explicit {
+		id := t.nodeID.String()
+		byID[id] = t
+		ids[i] = id
+	}
+	selReq := resolver.SelectionRequest{
+		Targets:          ids,
+		ExcludeNodes:     merged.ExcludeNodes,
+		ExcludeTags:      merged.ExcludeTags,
+		PlaybookSelector: merged.PlaybookSelector,
+	}
+	res, err := resolver.ResolveSelection(ctx, autoplan.ZeroVal[inventory.Graph](), selReq, func(_ context.Context, spec string, _ option.OptionLayer, _, _ bool) (resolver.ResolvedTargetSummary, error) {
+		t, ok := byID[spec]
+		if !ok {
+			return resolver.ResolvedTargetSummary{}, resolver.ErrAssetNotFound
+		}
+		return resolver.ResolvedTargetSummary{
+			RawInput: spec, NodeLabel: t.nodeID.String(), OriginKind: option.OriginManaged,
+			Aliases: t.aliases, Tags: t.tags, Plan: t.plan, Payload: t,
+		}, nil
+	})
+	if err != nil {
+		if errors.Is(err, resolver.ErrNoTargets) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]TargetNode, 0, len(res.Items()))
+	for _, it := range res.Items() {
+		if t, ok := it.Summary.Payload.(TargetNode); ok && t.IsValid() {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func mergeDeduplicatedTargets(a, b []TargetNode) ([]TargetNode, error) {
+	seen := make(map[inventory.NodeID]bool, len(a)+len(b))
+	out := make([]TargetNode, 0, len(a)+len(b))
+	for _, group := range [2][]TargetNode{a, b} {
+		for _, t := range group {
+			if seen[t.nodeID] {
+				continue
+			}
+			seen[t.nodeID] = true
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil, ErrNoTargets
+	}
+	slices.SortFunc(out, func(x, y TargetNode) int { return x.nodeID.Compare(y.nodeID) })
+	return out, nil
+}
+
+func (s *Service) selectionItemsToTargetNodes(ctx context.Context, items []resolver.SelectionItem, opts targetResolveOpts) ([]TargetNode, error) {
+	out := make([]TargetNode, 0, len(items))
+	for _, it := range items {
+		rt, ok := it.Summary.Payload.(ucinv.ResolvedTarget)
+		if !ok || !rt.IsValid() {
+			return nil, ErrInvalidRequest
+		}
+		connPlan := rt.Plan()
+		if opts.clipFA && targetHasForwardAgent(rt) {
+			autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, it.NodeID.String(), opts.scopeAction)
+			clipped, cErr := connPlan.WithoutForwardAgent()
+			if cErr != nil {
+				return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
+			}
+			connPlan = clipped
+		}
+		tn, err := NewTargetNode(TargetNodeSpec{
+			NodeID:               it.NodeID,
+			PolicySubjects:       it.PolicySubjects,
+			Aliases:              rt.Aliases(),
+			Plan:                 connPlan,
+			Tags:                 rt.EffectiveTags(),
+			DefaultProfile:       rt.NodeExecution(),
+			Privilege:            rt.Privilege(),
+			PrivilegePasswordRef: rt.PrivilegePasswordRef(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tn)
+	}
+	return out, nil
 }
 
 func (s *Service) resolveTargetsWithPolicy(
@@ -181,7 +366,10 @@ func (s *Service) resolveTargetsWithPolicy(
 	if err != nil {
 		return nil, err
 	}
-	return filterAndSortTargets(candidates, sel, hasSel, exNodes, exTags)
+	// 显式 targets 未经 sel 筛选，需在 filterAndSortTargets 施加 sel 过滤；
+	// 来自库存选择器的候选集已由 resolveTargetsFromInventory 完成权威 sel 求值（含 Host 别名解析与 sel 排除），不再二次反杀。
+	applySelFilter := hasSel && len(explicit) > 0
+	return filterAndSortTargets(candidates, sel, applySelFilter, exNodes, exTags)
 }
 
 func (s *Service) gatherCandidateTargets(
@@ -195,125 +383,28 @@ func (s *Service) gatherCandidateTargets(
 	opts targetResolveOpts,
 ) ([]TargetNode, error) {
 	if len(explicit) > 0 {
-		out := make([]TargetNode, len(explicit))
-		for i, t := range explicit {
-			if !t.IsValid() {
-				return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
-			}
-			if opts.clipFA && autoplan.PlanHasForwardAgent(t.plan) {
-				autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, t.nodeID.String(), opts.scopeAction)
-				clippedPlan, cErr := t.plan.WithoutForwardAgent()
-				if cErr != nil {
-					return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
-				}
-				t.plan = clippedPlan
-			}
-			out[i] = t
-		}
-		return out, nil
+		return s.validateAndClipExplicitTargets(ctx, explicit, opts)
 	}
 	if !hasSel {
 		return nil, ErrNoTargets
 	}
-	return s.resolveTargetsFromInventory(ctx, sel, cliOpts, exNodes, exTags, opts)
+	selReq := autoplan.SelectionRequestFromSelector(sel, cliOpts, exNodes, exTags, opts.allowDNS, opts.allowFullAdHoc)
+	return s.resolveTargetsViaInventorySelection(ctx, selReq, opts)
 }
 
-func (s *Service) resolveTargetsFromInventory(
-	ctx context.Context,
-	sel playbook.TargetSelector,
-	cliOpts option.OptionLayer,
-	exNodes []inventory.NodeID,
-	exTags []inventory.Tag,
-	opts targetResolveOpts,
-) ([]TargetNode, error) {
-	if s.inventory == nil {
-		return nil, ErrInventoryUnavailable
+func aliasesInNodeIDs(aliases []inventory.Alias, ids []inventory.NodeID) bool {
+	if len(aliases) == 0 || len(ids) == 0 {
+		return false
 	}
-	nodes, _, err := s.inventory.ListNodes(ctx, ucinv.QueryRequest{})
-	if err != nil {
-		return nil, err
-	}
-	matched := make([]TargetNode, 0, len(nodes))
-	foundIDs := make(map[inventory.NodeID]bool, len(nodes))
-	for _, n := range nodes {
-		if !sel.Matches(n.ID(), n.Tags()) || autoplan.IsNodeExcluded(n.ID(), n.Tags(), exNodes, exTags) {
-			continue
+	for _, a := range aliases {
+		aStr := a.String()
+		for _, id := range ids {
+			if id.String() == aStr {
+				return true
+			}
 		}
-		tn, err := s.resolveSingleTargetNode(ctx, n.ID(), n.Tags(), n.Execution(), n.Privilege(), n.PrivilegePasswordRef(), cliOpts, opts)
-		if err != nil {
-			return nil, err
-		}
-		foundIDs[n.ID()] = true
-		matched = append(matched, tn)
 	}
-	return s.appendVirtualSelectorNodes(ctx, sel, foundIDs, exNodes, exTags, cliOpts, opts, matched)
-}
-
-// appendVirtualSelectorNodes 对显式节点名选择器（无 all/tags 筛选）中未命中托管表的条目回退 ResolveTarget，兼容 ~/.ssh/config 虚拟节点（ADR-004）。
-func (s *Service) appendVirtualSelectorNodes(
-	ctx context.Context,
-	sel playbook.TargetSelector,
-	foundIDs map[inventory.NodeID]bool,
-	exNodes []inventory.NodeID,
-	exTags []inventory.Tag,
-	cliOpts option.OptionLayer,
-	opts targetResolveOpts,
-	matched []TargetNode,
-) ([]TargetNode, error) {
-	if sel.All() || len(sel.Tags()) > 0 {
-		return matched, nil
-	}
-	for _, id := range sel.Nodes() {
-		if foundIDs[id] || autoplan.IsNodeExcluded(id, nil, exNodes, exTags) {
-			continue
-		}
-		tn, err := s.resolveSingleTargetNode(ctx, id, nil, algebraic.None[execution.LaunchProfile](), algebraic.None[inventory.PrivilegePolicy](), algebraic.None[secret.Ref](), cliOpts, opts)
-		if err != nil {
-			return nil, err
-		}
-		matched = append(matched, tn)
-	}
-	return matched, nil
-}
-
-func (s *Service) resolveSingleTargetNode(
-	ctx context.Context,
-	id inventory.NodeID,
-	tags []inventory.Tag,
-	execProf algebraic.Option[execution.LaunchProfile],
-	priv algebraic.Option[inventory.PrivilegePolicy],
-	privPassRef algebraic.Option[secret.Ref],
-	cliOpts option.OptionLayer,
-	opts targetResolveOpts,
-) (TargetNode, error) {
-	resolved, err := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-		Target: id.String(), CLIOptions: cliOpts,
-		AllowDNSResolve: opts.allowDNS, AllowFullAdHocTier4: opts.allowFullAdHoc,
-	})
-	if err != nil {
-		return TargetNode{}, domi18n.Wrap(err, domi18n.KeyUCAutoResolveTargetFailed, domi18n.BoundStr("target", id.String()))
-	}
-	if opts.clipFA && targetHasForwardAgent(resolved) {
-		autoplan.EmitForwardAgentClippedDiag(ctx, s.diagSink, id.String(), opts.scopeAction)
-		clipped, cErr := s.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
-			Target:              id.String(),
-			CLIOptions:          autoplan.ClipInheritedForwardAgentOption(cliOpts),
-			AllowDNSResolve:     opts.allowDNS,
-			AllowFullAdHocTier4: opts.allowFullAdHoc,
-		})
-		if cErr != nil {
-			return TargetNode{}, domi18n.Wrap(cErr, domi18n.KeyUCAutoResolveTargetFailed, domi18n.BoundStr("target", id.String()))
-		}
-		resolved = clipped
-	}
-	return NewTargetNode(TargetNodeSpec{
-		NodeID:               id,
-		Plan:                 resolved.Plan(),
-		Tags:                 tags,
-		DefaultProfile:       execProf,
-		Privilege:            priv,
-		PrivilegePasswordRef: privPassRef,
-	})
+	return false
 }
 
 func targetHasForwardAgent(resolved ucinv.ResolvedTarget) bool {
@@ -352,7 +443,7 @@ func filterAndSortTargets(candidates []TargetNode, sel playbook.TargetSelector, 
 			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoDupTargetNode, domi18n.BoundStr("node", t.nodeID.String()))
 		}
 		seen[t.nodeID] = true
-		if (hasSel && !sel.Matches(t.nodeID, t.tags)) || autoplan.IsNodeExcluded(t.nodeID, t.tags, exNodes, exTags) {
+		if (hasSel && !sel.MatchesNodeWithAliases(t.nodeID, t.aliases, t.tags)) || isTargetNodeExcluded(t, exNodes, exTags) {
 			continue
 		}
 		out = append(out, t)
@@ -362,4 +453,11 @@ func filterAndSortTargets(candidates []TargetNode, sel playbook.TargetSelector, 
 	}
 	slices.SortFunc(out, func(a, b TargetNode) int { return a.nodeID.Compare(b.nodeID) })
 	return out, nil
+}
+
+func isTargetNodeExcluded(t TargetNode, exNodes []inventory.NodeID, exTags []inventory.Tag) bool {
+	if autoplan.IsNodeExcluded(t.nodeID, t.tags, exNodes, exTags) {
+		return true
+	}
+	return aliasesInNodeIDs(t.aliases, exNodes)
 }

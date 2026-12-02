@@ -277,9 +277,9 @@ Host tpl-node
 			"line 4: Match exec block ignored (fail-closed; external commands are never executed)",
 			"第 4 行：已忽略 Match exec 代码块（失败关闭；绝不执行外部命令）",
 		},
-		"alias_skipped": {
-			"alias does not satisfy managed NodeID naming rules; skipped",
-			"别名不满足托管节点 ID 命名规则，已跳过",
+		"ip_alias_remapped": {
+			"bare IP OpenSSH host alias 2001:db8::1 was remapped to non-IP node ID ssh-5afd19e8",
+			"裸 IP OpenSSH 主机别名 2001:db8::1 已确定性重映射为非 IP 节点 ID ssh-5afd19e8",
 		},
 		"host_unresolved": {
 			"missing resolvable HostName or valid host; skipped",

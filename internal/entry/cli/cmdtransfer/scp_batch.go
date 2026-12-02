@@ -2,6 +2,7 @@ package cmdtransfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -93,18 +94,32 @@ func resolveBatchSCPTargets(
 	runner clikit.SessionRunner,
 	parsed scpArgs,
 ) ([]engine.BatchSCPTarget, int, error) {
+	if urc, ok := runner.(clikit.UnifiedResolverClient); ok {
+		return resolveBatchSCPTargetsUnified(ctx, urc, parsed)
+	}
 	resolver, ok := runner.(clikit.BatchTargetResolver)
 	if !ok {
 		return nil, clikit.ExitGeneral, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "BatchTargetResolver"))
 	}
-	specs, err := collectBatchSCPTargetSpecs(ctx, resolver, parsed)
+	specs, fallbackNodes, err := collectBatchSCPTargetSpecs(ctx, resolver, parsed)
 	if err != nil {
 		return nil, clikit.ExitUsage, err
 	}
 	if len(specs) == 0 {
 		return nil, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
 	}
+	return resolveFallbackBatchSCPTargets(ctx, resolver, parsed, specs, fallbackNodes)
+}
+
+func resolveFallbackBatchSCPTargets(
+	ctx context.Context,
+	resolver clikit.BatchTargetResolver,
+	parsed scpArgs,
+	specs []string,
+	fallbackNodes []inventory.Node,
+) ([]engine.BatchSCPTarget, int, error) {
 	out := make([]engine.BatchSCPTarget, 0, len(specs))
+	seenManaged := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
 		resolved, rErr := resolver.ResolveTarget(ctx, engine.ResolveTargetRequest{
 			Target:              spec,
@@ -115,7 +130,74 @@ func resolveBatchSCPTargets(
 		if rErr != nil {
 			return nil, clikit.ExitSSHError, rErr
 		}
+		if shouldSkipFallbackResolvedTarget(resolved, parsed, fallbackNodes, seenManaged) {
+			continue
+		}
 		out = append(out, engine.BatchSCPTarget{Target: resolved})
+	}
+	if len(out) == 0 {
+		return nil, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
+	}
+	return out, clikit.ExitOK, nil
+}
+
+func shouldSkipFallbackResolvedTarget(
+	resolved engine.ResolvedTarget,
+	parsed scpArgs,
+	fallbackNodes []inventory.Node,
+	seenManaged map[string]struct{},
+) bool {
+	if !resolved.IsValid() {
+		return false
+	}
+	if parsed.hasExclusions() && isFallbackSpecExcluded(resolved.NodeID(), fallbackNodes, parsed.excludeNodes, parsed.excludeTags) {
+		return true
+	}
+	if resolved.OriginKind().IsPersistedInventory() {
+		if _, dup := seenManaged[resolved.NodeID()]; dup {
+			return true
+		}
+		seenManaged[resolved.NodeID()] = struct{}{}
+	}
+	return false
+}
+
+func resolveBatchSCPTargetsUnified(
+	ctx context.Context,
+	urc clikit.UnifiedResolverClient,
+	parsed scpArgs,
+) ([]engine.BatchSCPTarget, int, error) {
+	selRes, err := urc.ResolveSelection(ctx, engine.SelectionRequest{
+		All:                 parsed.allNodes,
+		Nodes:               parsed.nodes,
+		Tags:                parsed.tags,
+		Targets:             parsed.targets,
+		ExcludeNodes:        parsed.excludeNodes,
+		ExcludeTags:         parsed.excludeTags,
+		CLIOptions:          parsed.cliOpts,
+		AllowDNSResolve:     true,
+		AllowFullAdHocTier4: true,
+	})
+	if err != nil {
+		if errors.Is(err, engine.ErrInvalidRequest) {
+			return nil, clikit.ExitUsage, err
+		}
+		return nil, clikit.ExitSSHError, err
+	}
+	items := selRes.Items()
+	if len(items) == 0 {
+		return nil, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
+	}
+	out := make([]engine.BatchSCPTarget, 0, len(items))
+	for _, item := range items {
+		rt, ok := item.Target()
+		if !ok {
+			continue
+		}
+		out = append(out, engine.BatchSCPTarget{Target: rt, SlotNodeID: item.NodeID})
+	}
+	if len(out) == 0 {
+		return nil, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
 	}
 	return out, clikit.ExitOK, nil
 }
@@ -124,43 +206,68 @@ func collectBatchSCPTargetSpecs(
 	ctx context.Context,
 	resolver clikit.BatchTargetResolver,
 	parsed scpArgs,
-) ([]string, error) {
+) ([]string, []inventory.Node, error) {
 	seen := make(map[string]struct{})
 	var specs []string
-	if parsed.allNodes || len(parsed.nodeIDs) > 0 || len(parsed.tags) > 0 {
-		matched, err := selectBatchInventoryNodes(ctx, resolver, parsed)
+	var nodes []inventory.Node
+	needNodes := parsed.allNodes || len(parsed.nodes) > 0 || len(parsed.tags) > 0 || (len(parsed.targets) > 0 && parsed.hasExclusions())
+	if needNodes {
+		var err error
+		nodes, _, err = resolver.ListNodes(ctx, engine.InventoryQueryRequest{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+	}
+	if parsed.allNodes || len(parsed.nodes) > 0 || len(parsed.tags) > 0 {
+		matched, err := selectBatchInventoryNodes(nodes, parsed)
+		if err != nil {
+			return nil, nil, err
 		}
 		specs = appendUniqueSpecs(specs, seen, matched)
 	}
-	return appendUniqueSpecs(specs, seen, parsed.targets), nil
+	filteredTargets := filterFallbackTargets(parsed.targets, nodes, parsed)
+	return appendUniqueSpecs(specs, seen, filteredTargets), nodes, nil
 }
 
 func selectBatchInventoryNodes(
-	ctx context.Context,
-	resolver clikit.BatchTargetResolver,
+	nodes []inventory.Node,
 	parsed scpArgs,
 ) ([]string, error) {
+	nodeIDs, err := parseFallbackNodeIDs("--nodes", parsed.nodes)
+	if err != nil {
+		return nil, err
+	}
+	excludeIDs, err := parseFallbackNodeIDs("--exclude-nodes", parsed.excludeNodes)
+	if err != nil {
+		return nil, err
+	}
 	sel, err := playbook.NewTargetSelector(playbook.TargetSelectorSpec{
 		All:          parsed.allNodes,
-		Nodes:        parsed.nodeIDs,
+		Nodes:        nodeIDs,
 		Tags:         parsed.tags,
-		ExcludeNodes: parsed.excludeNodes,
+		ExcludeNodes: excludeIDs,
 		ExcludeTags:  parsed.excludeTags,
 	})
 	if err != nil {
 		return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIExecSelectorInvalid)
 	}
-	nodes, _, err := resolver.ListNodes(ctx, engine.InventoryQueryRequest{})
-	if err != nil {
-		return nil, err
-	}
 	out := make([]string, 0, len(nodes))
 	for _, node := range nodes {
-		if sel.Matches(node.ID(), node.Tags()) {
+		if sel.MatchesNode(node) {
 			out = append(out, node.ID().String())
 		}
+	}
+	return out, nil
+}
+
+func parseFallbackNodeIDs(flag string, raw []string) ([]inventory.NodeID, error) {
+	out := make([]inventory.NodeID, 0, len(raw))
+	for _, item := range raw {
+		id, err := inventory.ParseNodeID(item)
+		if err != nil {
+			return nil, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", flag), i18n.BoundStr("value", item))
+		}
+		out = append(out, id)
 	}
 	return out, nil
 }
@@ -212,9 +319,13 @@ func allocBatchNodeStreams(
 	nodeStreams := make(map[inventory.NodeID]*events.OperationStream, len(targets))
 	streams := make([]*events.OperationStream, 0, len(targets))
 	for _, t := range targets {
-		nid, err := inventory.ParseNodeID(t.Target.NodeID())
-		if err != nil {
-			continue
+		nid := t.SlotNodeID
+		if !nid.IsValid() {
+			var err error
+			nid, err = engine.SynthesizeTargetNodeID(t.Target.NodeID(), t.Target.OriginKind(), t.Target.Plan())
+			if err != nil {
+				continue
+			}
 		}
 		if _, exists := nodeStreams[nid]; exists {
 			continue

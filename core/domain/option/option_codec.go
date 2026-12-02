@@ -310,6 +310,7 @@ func decodeEffectivePolicyWire(w effectivePolicyJSON) (EffectivePolicy, error) {
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
-	opts := applyEffectiveGates(w.Origin, w.Options.clone())
+	canonMode, hasCanonMode := w.Options.CanonicalizeHostname().Get()
+	opts := applyEffectiveGates(w.Origin, hasCanonMode && canonMode.IsEnabled(), w.Options.clone())
 	return EffectivePolicy{w.Origin, w.Endpoint, w.OriginalHost, opts, sets[0], sets[1], sets[2], sets[3], true}, nil
 }

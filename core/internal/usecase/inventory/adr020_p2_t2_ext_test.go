@@ -102,7 +102,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 1. ExplicitCLI=false 必须 fail-closed（物理禁入 MCP）。
 	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: false, HostKeyVerified: true, Origin: adHoc,
-		NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: agentAuth,
+		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: agentAuth,
 	}); !errors.Is(err, ucinv.ErrInvalidRequest) {
 		t.Fatalf("ExplicitCLI=false 期望 ErrInvalidRequest，实际=%v", err)
 	}
@@ -110,7 +110,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 2. HostKeyVerified=false 必须 fail-closed。
 	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: false, Origin: adHoc,
-		NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: agentAuth,
+		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: agentAuth,
 	}); !errors.Is(err, ucinv.ErrInvalidRequest) {
 		t.Fatalf("HostKeyVerified=false 期望 ErrInvalidRequest，实际=%v", err)
 	}
@@ -118,7 +118,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 3. OriginManaged / OriginOpenSSHDerived 必须拒绝。
 	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: true, Origin: inventory.NewOriginManaged(),
-		NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: agentAuth,
+		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: agentAuth,
 	}); !errors.Is(err, ucinv.ErrInvalidRequest) {
 		t.Fatalf("OriginManaged 期望 ErrInvalidRequest，实际=%v", err)
 	}
@@ -130,7 +130,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	for _, badAuth := range []inventory.AuthMethod{inventory.NewAuthPasswordPrompt(), pwdAuth, compBad} {
 		if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 			ExplicitCLI: true, HostKeyVerified: true, Origin: adHoc,
-			NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: badAuth,
+			NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: badAuth,
 		}); !errors.Is(err, ucinv.ErrInvalidRequest) {
 			t.Fatalf("密码认证 %T 期望 ErrInvalidRequest，实际=%v", badAuth, err)
 		}
@@ -139,7 +139,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 5. AdHoc + PrivateKey 安全建档成功（单次 CAS）。
 	res1, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: true, Origin: adHoc,
-		NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: keyAuth,
+		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: keyAuth,
 	})
 	if err != nil || !res1.IsValid() || !res1.Node().ID().Equal(nodeID1) || res1.Node().Origin().Kind() != option.OriginManaged {
 		t.Fatalf("RememberTarget(AdHoc) 失败: res=%+v err=%v", res1, err)
@@ -148,7 +148,7 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 6. 严禁覆写既有同名 NodeID（返回 ErrAssetAlreadyExists）。
 	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: true, Origin: adHoc,
-		NodeID: nodeID1, Endpoint: ep, User: userOps, Auth: agentAuth,
+		NodeID: algebraic.Some(nodeID1), Endpoint: ep, User: userOps, Auth: agentAuth,
 	}); !errors.Is(err, ucinv.ErrAssetAlreadyExists) {
 		t.Fatalf("覆写既有 NodeID 期望 ErrAssetAlreadyExists，实际=%v", err)
 	}
@@ -156,10 +156,24 @@ func TestRememberTarget_FailClosedGuardsAndAtomicCommit(t *testing.T) {
 	// 7. OpenSSHVirtual 复用已有安全 Identity 建档成功。
 	res2, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
 		ExplicitCLI: true, HostKeyVerified: true, Origin: openSSH,
-		NodeID: nodeID2, Endpoint: ep, ExistingIdentityRef: algebraic.Some(res1.Identity().ID()),
+		NodeID: algebraic.Some(nodeID2), Endpoint: ep, ExistingIdentityRef: algebraic.Some(res1.Identity().ID()),
 	})
 	if err != nil || !res2.IsValid() || !res2.Node().IdentityRef().Equal(res1.Identity().ID()) {
 		t.Fatalf("RememberTarget(OpenSSHVirtual+ExistingIdentityRef) 失败: res=%+v err=%v", res2, err)
+	}
+
+	// 8. 省略 NodeID 对 AdHoc IP 目标生成无位置耦合的 node-<8hex>，并自动剥离 CLI port/user/proxy 冗余字段。
+	epAlt, _ := ep.WithPort(10039)
+	resOpaque, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHoc,
+		Endpoint: epAlt, User: userOps, Auth: agentAuth,
+		Options: option.UnsetOptionLayer().WithPort(10039).WithUser(userOps).WithForwardAgent(true),
+	})
+	if err != nil || !resOpaque.IsValid() || inventory.IsBareIPLiteral(resOpaque.Node().ID().String()) {
+		t.Fatalf("RememberTarget(default opaque ID) 失败: res=%+v err=%v", resOpaque, err)
+	}
+	if _, forbidden := resOpaque.Node().Options().FirstNodeForbiddenOptionField(); forbidden {
+		t.Fatalf("RememberTarget 必须剥离 node.options 禁止字段: %+v", resOpaque.Node().Options())
 	}
 }
 

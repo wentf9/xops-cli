@@ -34,7 +34,7 @@ func RunTunnel(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
-	initOpts := rt.EffectiveInitOptions(parsed.Common.ConfigFile, parsed.Common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		return runTunnelWithRunner(ctx, scopedRT, runner, parsed, jsonOut, nil)
 	})

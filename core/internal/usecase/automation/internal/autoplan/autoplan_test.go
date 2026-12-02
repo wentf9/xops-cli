@@ -19,6 +19,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -317,5 +318,55 @@ func assertNodePrivilegeDigestStepBoundary(t *testing.T, connPlan plan.SealedCon
 	}
 	if d1.Equal(d2) {
 		t.Fatalf("不同节点匹配步骤分布（2+0 vs 1+1）必须产出不同摘要: %s", d1)
+	}
+}
+
+func TestExtractNodeIDStringsSingleTargetMetaAndMergeSelectionRequest(t *testing.T) {
+	connPlan := mustBuildAutoplanTestPlan(t)
+	slotID, _ := inventory.ParseNodeID("ssh-jump-2222")
+	targets := []autoplan.TargetMeta{{
+		NodeID:         slotID,
+		PolicySubjects: []string{"ssh-jump-2222", "jump", "10.50.0.1"},
+		Plan:           connPlan,
+	}}
+	gotIDs := autoplan.ExtractNodeIDStrings(targets)
+	wantIDs := []string{"10.50.0.1", "jump", "ssh-jump-2222"}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ExtractNodeIDStrings 期望=%v 实际=%v", wantIDs, gotIDs)
+	}
+	primary, epOpt := autoplan.SingleTargetMeta(targets, gotIDs)
+	if primary != "ssh-jump-2222" || epOpt.IsNone() {
+		t.Fatalf("SingleTargetMeta 应保留主槽位 ID ssh-jump-2222 而非字典序首元素: primary=%q ep=%v", primary, epOpt)
+	}
+
+	// MergeUnifiedSelectionRequest 不得篡改调用方切片，并合并顶层 ExcludeNodes / ExcludeTags / CLIOptions。
+	exOrig := make([]string, 1, 4)
+	exOrig[0] = "n-a"
+	backing := exOrig[:4]
+	backing[1] = "untouched"
+	exTopID, _ := inventory.ParseNodeID("n-b")
+	tagEx, _ := inventory.ParseTag("prod")
+	uOps, _ := option.ParseUsername("ops")
+	merged, err := autoplan.MergeUnifiedSelectionRequest(autoplan.SelectionMergeSpec{
+		Selection: resolver.SelectionRequest{
+			Targets:      []string{"t1"},
+			ExcludeNodes: exOrig,
+			CLIOptions:   option.UnsetOptionLayer().WithPort(2222),
+		},
+		CLIOptions:   option.UnsetOptionLayer().WithUser(uOps),
+		ExcludeNodes: []inventory.NodeID{exTopID},
+		ExcludeTags:  []inventory.Tag{tagEx},
+	})
+	if err != nil {
+		t.Fatalf("MergeUnifiedSelectionRequest: %v", err)
+	}
+	if backing[1] != "untouched" {
+		t.Fatalf("MergeUnifiedSelectionRequest 篡改了调用方切片: %q", backing[1])
+	}
+	if !slices.Equal(merged.ExcludeNodes, []string{"n-a", "n-b"}) || len(merged.ExcludeTags) != 1 || merged.ExcludeTags[0].String() != "prod" {
+		t.Fatalf("排除合并结果不符: nodes=%v tags=%v", merged.ExcludeNodes, merged.ExcludeTags)
+	}
+	if u, ok := merged.CLIOptions.User().Get(); !ok || u.String() != "ops" || merged.CLIOptions.Port().OrElse(0) != 2222 {
+		t.Fatalf("CLIOptions 合并结果不符: user=(%v,%v) port=%v", u, ok, merged.CLIOptions.Port())
 	}
 }

@@ -5,21 +5,21 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ProcessHandler、SimProcessPort、SimCanonicalResolver 与 SimDiagnosticSink 复用 simports 中的纯内存仿真器定义
+// ProcessHandler、SimProcessPort、SimDNSResolver 与 SimDiagnosticSink 复用 simports 中的纯内存仿真器定义
 // （//xops:opaque 与 //xops:failclosed 契约唯一归属 simports 原定义，不在别名处重复标注）。
 type (
-	ProcessHandler       = simports.ProcessHandler
-	SimProcessPort       = simports.ProcessPort
-	SimCanonicalResolver = simports.CanonicalResolver
-	SimDiagnosticSink    = simports.DiagnosticSink
+	ProcessHandler    = simports.ProcessHandler
+	SimProcessPort    = simports.ProcessPort
+	SimDNSResolver    = simports.DNSResolver
+	SimDiagnosticSink = simports.DiagnosticSink
 )
 
 // NewSimProcessPort 创建纯内存子进程仿真器（"fail"/"false" 返回退出码 1，其余默认回显 stdin）。
 func NewSimProcessPort() *SimProcessPort { return simports.NewProcessPort() }
 
-// NewSimCanonicalResolver 创建零网络确定性规范化主机/CNAME 解析仿真器（clk 可为 nil）。
-func NewSimCanonicalResolver(clk ports.Clock) *SimCanonicalResolver {
-	return simports.NewCanonicalResolver(clk)
+// NewSimDNSResolver 创建零网络确定性统一 DNS 仿真器（实现 ports.DNSResolverPort）。
+func NewSimDNSResolver(clk ports.Clock) *SimDNSResolver {
+	return simports.NewDNSResolver(clk)
 }
 
 // NewSimDiagnosticSink 创建纯内存确定性诊断接收仿真器。

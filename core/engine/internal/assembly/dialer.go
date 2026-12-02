@@ -54,7 +54,7 @@ type PortsWireInput struct {
 	KnownHostsFileName           string
 	KnownHostsMaxBytes           int64
 	HashKnownHosts               bool
-	SSHFPLookup                  ports.SSHFPLookupPort
+	DNSResolver                  ports.DNSResolverPort
 	Env                          ports.EnvPort
 	Terminal                     ports.TerminalPort
 	Process                      ports.ProcessPort
@@ -140,12 +140,12 @@ func resolveForwarderPorts(in PortsWireInput) (ports.ForwarderPort, ports.Forwar
 		return in.Forwarder, in.Forwarder
 	}
 	fwd := forward.NewForwarder(forward.Config{
-		TUNDevice: in.TUNDevice, AllowGatewayPorts: in.ForwardAllowGatewayPorts,
+		TUNDevice: in.TUNDevice, DNSResolver: in.DNSResolver, AllowGatewayPorts: in.ForwardAllowGatewayPorts,
 		ReplaceStaleUnix: in.ForwardReplaceStaleUnix, DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
 	})
 	// MCP 独立受限转发器：无论 Engine 是否放开 ForwardAllowGatewayPorts / ForwardReplaceStaleUnix，均锁定回环与禁删既有路径（ADR-019 v2.2 S3-Q1）。
 	mcpFwd := forward.NewForwarder(forward.Config{
-		TUNDevice: in.TUNDevice, GatewayPorts: option.GatewayPortsNo,
+		TUNDevice: in.TUNDevice, DNSResolver: in.DNSResolver, GatewayPorts: option.GatewayPortsNo,
 		AllowGatewayPorts: false, ReplaceStaleUnix: false,
 		DiagnosticSink: in.DiagnosticSink, Clock: in.Clock,
 	})
@@ -209,7 +209,7 @@ func buildHostTrustPort(in PortsWireInput) (*HostTrustObserver, error) {
 	}
 	db, err := hostkey.NewKnownHostsDB(hostkey.Config{
 		RootFS: in.ScopedFS, DefaultDir: khDir, DefaultFileName: in.KnownHostsFileName, HomeDir: homeOpt,
-		MaxFileBytes: in.KnownHostsMaxBytes, SSHFPLookup: in.SSHFPLookup, HashHostnames: in.HashKnownHosts,
+		MaxFileBytes: in.KnownHostsMaxBytes, DNSResolver: in.DNSResolver, HashHostnames: in.HashKnownHosts,
 		Entropy: in.Entropy, Clock: in.Clock, DiagnosticSink: in.DiagnosticSink,
 	})
 	if err != nil {
@@ -220,7 +220,7 @@ func buildHostTrustPort(in PortsWireInput) (*HostTrustObserver, error) {
 
 func buildRealDialer(in PortsWireInput, hostTrust ports.HostTrustPort, keySigner ports.KeySignerPort) (*dial.Dialer, error) {
 	d, err := dial.NewDialer(dial.Config{
-		HostTrust: hostTrust, SSHFPLookup: in.SSHFPLookup, Vault: in.Vault, KeySigner: keySigner, Agent: in.Agent,
+		HostTrust: hostTrust, DNSResolver: in.DNSResolver, Vault: in.Vault, KeySigner: keySigner, Agent: in.Agent,
 		ReadFS: in.OperatorReadFS, Process: in.Process, Interaction: in.Interaction,
 		Clock: in.Clock, Env: in.Env, DialContext: dial.DialContextFunc(in.DialContext),
 		OpenRemoteFS: sftp.Open, ClientVersion: in.ClientVersion,

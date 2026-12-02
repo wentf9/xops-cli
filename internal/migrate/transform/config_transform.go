@@ -134,56 +134,24 @@ func transformNodes(
 	out := make(map[string]yamlcodec.NodeDTO, len(legacy.Nodes))
 	hostToNodes := make(map[string][]string)
 	ambiguousByOldNode := make(map[string]map[string]bool)
+	proxyFromSSHOpts := make(map[string]bool)
 	jumpLookup := remapper.proxyJumpLookup()
 	sortedOldIDs := slices.Sorted(maps.Keys(legacy.Nodes))
 	anySuInherited := false
 	anyNonSuEscalation := false
 
 	for _, oldID := range sortedOldIDs {
-		node := legacy.Nodes[oldID]
-		newID := remapper.nodeMap[oldID]
-		hostID, oldHostID := resolveNodeHostRef(oldID, node.HostRef, remapper, rep)
-		identID := resolveNodeIdentityRef(oldID, node.IdentityRef, remapper, rep)
-
-		privRes := applyNodePrivilege(oldID, node, legacy.PasswordPromptPattern, rep)
+		dto, privRes, oldHostID, err := transformSingleNode(oldID, legacy, opts, remapper, vaultState, jumpLookup, ambiguousByOldNode, proxyFromSSHOpts, rep)
+		if err != nil {
+			return nil, nil, err
+		}
 		anySuInherited = anySuInherited || privRes.UsedGlobal
 		anyNonSuEscalation = anyNonSuEscalation || privRes.NonSuEscalation
-
-		privRef, err := vaultState.resolveSecretRef(node.PrivilegePasswordRef, SecretPurposeNodePrivilege, "nodes."+oldID+".privilege_password_ref")
-		if err != nil {
-			return nil, nil, err
-		}
-		proxyDTO, proxyIssues, proxyErr := xformutil.BuildNodeProxyDTOWithLookup(node.ProxyJump, jumpLookup)
-		recordProxyJumpAmbiguities(oldID, "nodes."+oldID+".proxy_jump", proxyIssues, ambiguousByOldNode, rep)
-		if proxyErr != nil {
-			rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldID+".proxy_jump", i18n.NewMessage(
-				i18n.KeyMigrateSchemaInvalidFieldValue,
-				i18n.BoundStr("value", node.ProxyJump),
-				i18n.Str("field", "proxy_jump"),
-				i18n.BoundStr("section", "nodes."+oldID),
-			))
-		}
-		optsDTO, optIssues, err := transformSSHOptions("nodes."+oldID+".ssh_options", node.SSHOptions, opts, jumpLookup, rep)
-		if err != nil {
-			return nil, nil, err
-		}
-		trackAmbiguousHops(oldID, optIssues, ambiguousByOldNode)
-		execDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("nodes."+oldID+".execution", node.Execution, rep))
-
-		out[newID] = yamlcodec.NodeDTO{
-			Host:                 hostID,
-			Identity:             identID,
-			Aliases:              xformutil.CollectMappedAliases(oldID, node.Alias, newID, remapper.nodeAliasMap),
-			Tags:                 xformutil.CollectMappedTags(node.Tags, remapper.tagMap),
-			Proxy:                proxyDTO,
-			Execution:            execDTO,
-			Options:              optsDTO,
-			Privilege:            privRes.DTO,
-			PrivilegePasswordRef: privRef,
-		}
-		xformutil.IndexHostToNode(hostToNodes, oldHostID, hostID, newID, legacy.Hosts, remapper.hostAliasMap)
+		newID := remapper.nodeMap[oldID]
+		out[newID] = dto
+		xformutil.IndexHostToNode(hostToNodes, oldHostID, dto.Host, newID, legacy.Hosts, remapper.hostAliasMap)
 	}
-	validateNodeProxyJumpsPlan(sortedOldIDs, remapper.nodeMap, out, ambiguousByOldNode, rep)
+	validateNodeProxyJumpsPlan(sortedOldIDs, remapper.nodeMap, out, ambiguousByOldNode, proxyFromSSHOpts, rep)
 
 	if strings.TrimSpace(legacy.PasswordPromptPattern) != "" && (!anySuInherited || anyNonSuEscalation) {
 		rep.add(SeverityWarning, IncompatIgnoredField, "password_prompt_pattern", i18n.NewMessage(
@@ -198,6 +166,73 @@ func transformNodes(
 		hostToNodes = nil
 	}
 	return out, hostToNodes, nil
+}
+
+func transformSingleNode(
+	oldID string,
+	legacy legacyschema.LegacyConfig,
+	opts ConfigTransformOptions,
+	remapper *remapState,
+	vaultState *vaultTransformState,
+	jumpLookup xformutil.ProxyJumpLookup,
+	ambiguousByOldNode map[string]map[string]bool,
+	proxyFromSSHOpts map[string]bool,
+	rep *reportBuilder,
+) (yamlcodec.NodeDTO, xformutil.NodePrivilegeOutcome, string, error) {
+	node := legacy.Nodes[oldID]
+	newID := remapper.nodeMap[oldID]
+	hostID, oldHostID := resolveNodeHostRef(oldID, node.HostRef, remapper, rep)
+	identID := resolveNodeIdentityRef(oldID, node.IdentityRef, remapper, rep)
+	privRes := applyNodePrivilege(oldID, node, legacy.PasswordPromptPattern, rep)
+	privRef, err := vaultState.resolveSecretRef(node.PrivilegePasswordRef, SecretPurposeNodePrivilege, "nodes."+oldID+".privilege_password_ref")
+	if err != nil {
+		return yamlcodec.NodeDTO{}, privRes, "", err
+	}
+	proxyDTO := buildTransformedNodeProxy(oldID, node.ProxyJump, jumpLookup, ambiguousByOldNode, rep)
+	optsDTO, optProxyRoute, optIssues, err := transformNodeSSHOptions("nodes."+oldID+".ssh_options", node.SSHOptions, opts, jumpLookup, rep)
+	if err != nil {
+		return yamlcodec.NodeDTO{}, privRes, "", err
+	}
+	mergedProxyDTO, fromSSHOpts, err := composeNodeProxyDTO(proxyDTO, optProxyRoute)
+	if err != nil {
+		return yamlcodec.NodeDTO{}, privRes, "", err
+	}
+	proxyDTO = mergedProxyDTO
+	if fromSSHOpts {
+		proxyFromSSHOpts[oldID] = true
+	}
+	trackAmbiguousHops(oldID, optIssues, ambiguousByOldNode)
+	execDTO := yamlcodec.EncodeLaunchProfileDTO(buildLaunchProfile("nodes."+oldID+".execution", node.Execution, rep))
+	return yamlcodec.NodeDTO{
+		Host:                 hostID,
+		Identity:             identID,
+		Aliases:              xformutil.CollectMappedAliases(oldID, node.Alias, newID, remapper.nodeAliasMap),
+		Tags:                 xformutil.CollectMappedTags(node.Tags, remapper.tagMap),
+		Proxy:                proxyDTO,
+		Execution:            execDTO,
+		Options:              optsDTO,
+		Privilege:            privRes.DTO,
+		PrivilegePasswordRef: privRef,
+	}, privRes, oldHostID, nil
+}
+
+func buildTransformedNodeProxy(
+	oldID, rawProxyJump string,
+	jumpLookup xformutil.ProxyJumpLookup,
+	ambiguousByOldNode map[string]map[string]bool,
+	rep *reportBuilder,
+) *yamlcodec.ProxyRouteDTO {
+	proxyDTO, proxyIssues, proxyErr := xformutil.BuildNodeProxyDTOWithLookup(rawProxyJump, jumpLookup)
+	recordProxyJumpAmbiguities(oldID, "nodes."+oldID+".proxy_jump", proxyIssues, ambiguousByOldNode, rep)
+	if proxyErr != nil {
+		rep.add(SeverityBlocking, IncompatInvalidReference, "nodes."+oldID+".proxy_jump", i18n.NewMessage(
+			i18n.KeyMigrateSchemaInvalidFieldValue,
+			i18n.BoundStr("value", rawProxyJump),
+			i18n.Str("field", "proxy_jump"),
+			i18n.BoundStr("section", "nodes."+oldID),
+		))
+	}
+	return proxyDTO
 }
 
 func applyNodePrivilege(oldNodeID string, node legacyschema.LegacyNode, globalPat string, rep *reportBuilder) xformutil.NodePrivilegeOutcome {
@@ -290,10 +325,14 @@ func trackAmbiguousHops(oldNodeID string, issues []xformutil.ProxyJumpRewriteIss
 	}
 }
 
-func validateNodeProxyJumpsPlan(sortedOldIDs []string, nodeMap map[string]string, nodesDTO map[string]yamlcodec.NodeDTO, amb map[string]map[string]bool, rep *reportBuilder) {
+func validateNodeProxyJumpsPlan(sortedOldIDs []string, nodeMap map[string]string, nodesDTO map[string]yamlcodec.NodeDTO, amb map[string]map[string]bool, proxyFromSSHOpts map[string]bool, rep *reportBuilder) {
 	violations, dagErr := xformutil.ValidateNodeProxyJumps(sortedOldIDs, nodeMap, nodesDTO, amb)
 	for _, v := range violations {
-		rep.add(SeverityBlocking, IncompatInvalidReference, v.Path, i18n.NewMessage(
+		path := v.Path
+		if proxyFromSSHOpts[v.OldNodeID] && path == "nodes."+v.OldNodeID+".proxy_jump" {
+			path = "nodes." + v.OldNodeID + ".ssh_options.proxy_jump"
+		}
+		rep.add(SeverityBlocking, IncompatInvalidReference, path, i18n.NewMessage(
 			i18n.KeyMigrateTransformInvalidRef, i18n.BoundStr("entity", "nodes."+v.OldNodeID),
 			i18n.Str("kind", "proxy_jump"), i18n.BoundStr("target", v.Target),
 		))

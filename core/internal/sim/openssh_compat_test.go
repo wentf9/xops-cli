@@ -25,7 +25,7 @@ import (
 // TestSim_OpenSSHCompatContracts 验证 ADR-019 新增解析器、诊断接收器、二轮折叠、Askpass 隔离、终端挂起、子系统与 Mux 快照仿真契约。
 func TestSim_OpenSSHCompatContracts(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Run("CanonicalResolver", verifySimCanonicalResolver)
+	t.Run("DNSResolver", verifySimDNSResolver)
 	t.Run("DiagnosticSink", verifySimDiagnosticSink)
 	t.Run("CanonicalOpenSSHSource", verifySimCanonicalOpenSSHSource)
 	t.Run("InteractionAskpassB3", verifySimInteractionAskpassB3)
@@ -34,62 +34,62 @@ func TestSim_OpenSSHCompatContracts(t *testing.T) {
 	t.Run("MuxServeOptions", verifySimMuxServeOptions)
 }
 
-func verifySimCanonicalResolver(t *testing.T) {
+func verifySimDNSResolver(t *testing.T) {
 	ctx := context.Background()
-	var zeroRes SimCanonicalResolver
-	if _, err := zeroRes.LookupHost(ctx, "app.internal"); !errors.Is(err, ErrSimNotInitialized) {
-		t.Fatalf("零值 SimCanonicalResolver.LookupHost 须失败关闭: %v", err)
+	var zeroRes SimDNSResolver
+	if _, err := zeroRes.LookupIP(ctx, "app.internal", option.AddressFamilyAny); !errors.Is(err, ErrSimNotInitialized) {
+		t.Fatalf("零值 SimDNSResolver.LookupIP 须失败关闭: %v", err)
 	}
 	if _, err := zeroRes.LookupCNAME(ctx, "app.internal"); !errors.Is(err, ErrSimNotInitialized) {
-		t.Fatalf("零值 SimCanonicalResolver.LookupCNAME 须失败关闭: %v", err)
+		t.Fatalf("零值 SimDNSResolver.LookupCNAME 须失败关闭: %v", err)
 	}
 
 	clk := NewSimClock(DefaultBaseTime())
-	res := NewSimCanonicalResolver(clk)
+	res := NewSimDNSResolver(clk)
 	res.SetHost("leaf.prod.internal", "10.1.2.3", "10.1.2.4")
 	res.SetCNAMEChain("hop1.internal", "hop2.internal", "leaf.prod.internal")
 	res.SetCNAMELoop("loop-a.internal", "loop-b.internal")
 	res.SetHostError("err.internal", ErrFaultInjected)
 
-	// 默认单跳模式：LookupCNAME 仅返回下一跳且不含末尾根点，无 CNAME 的主机记录返回自身规范名，LookupHost 沿链追查到底层地址。
-	if next, err := res.LookupCNAME(ctx, "HOP1.INTERNAL."); err != nil || next != "hop2.internal" {
-		t.Fatalf("单跳 LookupCNAME 异常: (%q, %v)", next, err)
+	// 默认单跳模式：LookupCNAME 仅返回下一跳且不含末尾根点，无 CNAME 的主机记录返回自身规范名，LookupIP 沿链追查到底层地址。
+	if next, err := res.LookupCNAME(ctx, "HOP1.INTERNAL."); err != nil || next.Target() != "hop2.internal" {
+		t.Fatalf("单跳 LookupCNAME 异常: (%q, %v)", next.Target(), err)
 	}
-	if self, err := res.LookupCNAME(ctx, "LEAF.PROD.INTERNAL."); err != nil || self != "leaf.prod.internal" {
-		t.Fatalf("无 CNAME 主机 LookupCNAME 须返回无末尾根点的规范自身: (%q, %v)", self, err)
+	if self, err := res.LookupCNAME(ctx, "LEAF.PROD.INTERNAL."); err != nil || self.Target() != "leaf.prod.internal" {
+		t.Fatalf("无 CNAME 主机 LookupCNAME 须返回无末尾根点的规范自身: (%q, %v)", self.Target(), err)
 	}
-	addrs, err := res.LookupHost(ctx, "hop1.internal")
-	if err != nil || len(addrs) != 2 || addrs[0] != "10.1.2.3" {
-		t.Fatalf("沿 CNAME 链 LookupHost 异常: (%v, %v)", addrs, err)
+	ipRes, err := res.LookupIP(ctx, "hop1.internal", option.AddressFamilyAny)
+	if err != nil || len(ipRes.Addrs()) != 2 || ipRes.Addrs()[0].String() != "10.1.2.3" {
+		t.Fatalf("沿 CNAME 链 LookupIP 异常: (%v, %v)", ipRes.Addrs(), err)
 	}
 	// 开启追链模式：LookupCNAME 返回最终规范名，环路触发 ErrLimitExceeded。
 	res.SetFollowCNAMEChain(true)
-	if leaf, err := res.LookupCNAME(ctx, "hop1.internal"); err != nil || leaf != "leaf.prod.internal" {
-		t.Fatalf("追链 LookupCNAME 异常: (%q, %v)", leaf, err)
+	if leaf, err := res.LookupCNAME(ctx, "hop1.internal"); err != nil || leaf.Target() != "leaf.prod.internal" {
+		t.Fatalf("追链 LookupCNAME 异常: (%q, %v)", leaf.Target(), err)
 	}
 	if _, err := res.LookupCNAME(ctx, "loop-a.internal"); !errors.Is(err, ports.ErrLimitExceeded) {
 		t.Fatalf("CNAME 环路须返回 ErrLimitExceeded，实际: %v", err)
 	}
-	if _, err := res.LookupHost(ctx, "loop-a.internal"); !errors.Is(err, ports.ErrLimitExceeded) {
-		t.Fatalf("LookupHost CNAME 环路须返回 ErrLimitExceeded，实际: %v", err)
+	if _, err := res.LookupIP(ctx, "loop-a.internal", option.AddressFamilyAny); !errors.Is(err, ports.ErrLimitExceeded) {
+		t.Fatalf("LookupIP CNAME 环路须返回 ErrLimitExceeded，实际: %v", err)
 	}
-	if _, err := res.LookupHost(ctx, "err.internal"); !errors.Is(err, ErrFaultInjected) {
+	if _, err := res.LookupIP(ctx, "err.internal", option.AddressFamilyAny); !errors.Is(err, ErrFaultInjected) {
 		t.Fatalf("自定义主机错误未生效: %v", err)
 	}
-	verifySimCanonicalResolverDelayAndFaults(t, ctx, clk, res)
+	verifySimDNSResolverDelayAndFaults(t, ctx, clk, res)
 }
 
-func verifySimCanonicalResolverDelayAndFaults(t *testing.T, ctx context.Context, clk *SimClock, res *SimCanonicalResolver) {
+func verifySimDNSResolverDelayAndFaults(t *testing.T, ctx context.Context, clk *SimClock, res *SimDNSResolver) {
 	t.Helper()
-	res.Faults().InjectOnce("dns.lookup_host", ErrFaultInjected)
-	if _, err := res.LookupHost(ctx, "leaf.prod.internal"); !errors.Is(err, ErrFaultInjected) {
-		t.Fatalf("dns.lookup_host 故障注入未生效: %v", err)
+	res.Faults().InjectOnce("dns.lookup", ErrFaultInjected)
+	if _, err := res.LookupIP(ctx, "leaf.prod.internal", option.AddressFamilyAny); !errors.Is(err, ErrFaultInjected) {
+		t.Fatalf("dns.lookup 故障注入未生效: %v", err)
 	}
 	res.SetLatency(25 * time.Millisecond)
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(c context.Context) error {
-			got, lErr := res.LookupHost(c, "leaf.prod.internal")
-			if lErr != nil || len(got) != 2 {
+			got, lErr := res.LookupIP(c, "leaf.prod.internal", option.AddressFamilyAny)
+			if lErr != nil || len(got.Addrs()) != 2 {
 				return errors.New("delayed lookup failed")
 			}
 			return nil
@@ -105,7 +105,7 @@ func verifySimCanonicalResolverDelayAndFaults(t *testing.T, ctx context.Context,
 		})
 	})
 	if err != nil {
-		t.Fatalf("延迟 LookupHost 失败: %v", err)
+		t.Fatalf("延迟 LookupIP 失败: %v", err)
 	}
 	if res.HostLookupCount() == 0 || res.CNAMELookupCount() == 0 || res.LookupCount() != res.HostLookupCount()+res.CNAMELookupCount() || len(res.RecordedQueries()) == 0 {
 		t.Fatalf("解析器计数/查询记录异常: host=%d cname=%d queries=%d", res.HostLookupCount(), res.CNAMELookupCount(), len(res.RecordedQueries()))

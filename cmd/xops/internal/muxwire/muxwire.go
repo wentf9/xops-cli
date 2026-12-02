@@ -52,6 +52,7 @@ func BuildDetachedMuxPayload(req cli.DetachedMuxSpawnRequest, vaultLocked bool) 
 	spec := muxdaemon.HandshakeSpec{
 		Version:              muxdaemon.HandshakeVersion,
 		SSHConfigPath:        req.InitOptions.OpenSSHConfigFile,
+		DNSServers:           append([]string(nil), req.InitOptions.DNSServers...),
 		PolicyProfile:        policyStr,
 		Locale:               locStr,
 		TargetSpec:           req.TargetSpec,
@@ -116,6 +117,7 @@ func PrepareDetachedRuntimeOptions(
 	}
 	initOpts := cli.EngineInitOptions{
 		OpenSSHConfigFile: spec.SSHConfigPath,
+		DNSServers:        append([]string(nil), spec.DNSServers...),
 		PolicyProfile:     profile,
 		Locale:            loc,
 		Quiet:             spec.Quiet,

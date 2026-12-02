@@ -8,6 +8,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -15,6 +16,7 @@ import (
 // RememberFlags 保存显式 CLI `ssh/scp/sftp --remember [--alias <name>]` 的参数解析与校验结果（ADR-020）。
 type RememberFlags struct {
 	Enabled  bool
+	AliasSet bool
 	AliasRaw string
 	NodeID   algebraic.Option[inventory.NodeID]
 }
@@ -31,6 +33,7 @@ func ParseRememberLongFlag(cur *FlagCursor, name, inlineVal string, hasEq bool, 
 		if err != nil {
 			return true, err
 		}
+		dst.AliasSet = true
 		dst.AliasRaw = strings.TrimSpace(val)
 		return true, nil
 	default:
@@ -41,12 +44,12 @@ func ParseRememberLongFlag(cur *FlagCursor, name, inlineVal string, hasEq bool, 
 // FinalizeRememberFlags 校验 `--remember` 与 `--alias` 组合合法性并解析强类型 NodeID。
 func FinalizeRememberFlags(in RememberFlags) (RememberFlags, error) {
 	if !in.Enabled {
-		if in.AliasRaw != "" {
+		if in.AliasSet || in.AliasRaw != "" {
 			return RememberFlags{}, i18n.EF(ErrUsage, i18n.KeyCLIRememberAliasRequiresFlag)
 		}
 		return in, nil
 	}
-	if in.AliasRaw != "" {
+	if in.AliasSet || in.AliasRaw != "" {
 		id, err := inventory.ParseNodeID(in.AliasRaw)
 		if err != nil {
 			return RememberFlags{}, i18n.WrapS(ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--alias"), i18n.BoundStr("value", in.AliasRaw))
@@ -84,7 +87,7 @@ func RememberConnectedTarget(
 	if err != nil {
 		return zero, err
 	}
-	req, err := buildRememberTargetReq(resolved, targetSpec, cliOpts, flags)
+	req, err := buildRememberTargetReq(resolved, cliOpts, flags)
 	if err != nil {
 		return zero, err
 	}
@@ -107,7 +110,6 @@ func RememberConnectedTarget(
 
 func buildRememberTargetReq(
 	resolved engine.ResolvedTarget,
-	targetSpec string,
 	cliOpts option.OptionLayer,
 	flags RememberFlags,
 ) (engine.RememberTargetRequest, error) {
@@ -118,24 +120,64 @@ func buildRememberTargetReq(
 	if !ok {
 		return engine.RememberTargetRequest{}, domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_hop"))
 	}
-	nodeID, err := resolveRememberNodeID(flags, resolved.NodeID(), targetSpec, hop.Endpoint().Host().String())
-	if err != nil {
-		return engine.RememberTargetRequest{}, err
-	}
 	auth := filterSafeRememberAuth(hop.Auth())
 	if auth == nil {
 		auth = hop.Auth()
+	}
+	proxy, err := canonicalizeRememberProxy(resolved)
+	if err != nil {
+		return engine.RememberTargetRequest{}, err
 	}
 	return engine.RememberTargetRequest{
 		ExplicitCLI:     true,
 		HostKeyVerified: resolved.Policy().StrictHostKeyChecking() != option.StrictHostKeyCheckingNo,
 		Origin:          resolved.Origin(),
-		NodeID:          nodeID,
+		NodeID:          flags.NodeID,
 		Endpoint:        hop.Endpoint(),
 		User:            hop.Username(),
 		Auth:            auth,
-		Options:         cliOpts,
+		Proxy:           proxy,
+		Options:         cliOpts.WithoutEntityTargetAndProxyFields(),
 	}, nil
+}
+
+// canonicalizeRememberProxy 保留 resolved.Policy().Proxy()（含 OpenSSHVirtual 继承的 ProxyJump/ProxyCommand），
+// 并按 resolved.Plan().Hops() 尾段与 ProxyJumpChain 的 1:1 位置对齐关系将已命中托管/OpenSSH 节点的跳板
+// （含同 IP 多端口/多用户、Host ID/别名与大写 FQDN）精确改写为规范符号 NodeID，确保入库通过 ValidateProxyDAG。
+func canonicalizeRememberProxy(resolved engine.ResolvedTarget) (option.ProxyRoute, error) {
+	proxy := resolved.Policy().Proxy()
+	jc, ok := proxy.(*option.ProxyJumpChain)
+	if !ok || !jc.IsValid() {
+		return proxy, nil
+	}
+	planHops := resolved.Plan().Hops().Slice()
+	jcHops := jc.Hops().Slice()
+	if len(planHops) <= len(jcHops) {
+		return proxy, nil
+	}
+	// expandUpstreamJumps 将 jcHops 展开至 planHops 末跳之前的最后 len(jcHops) 个上游槽位，按索引 1:1 对齐。
+	aligned := planHops[len(planHops)-1-len(jcHops) : len(planHops)-1]
+	pos := 0
+	rewritten, _, err := option.RewriteProxyJumpHops(jc, func(host string) (string, bool) {
+		if pos >= len(aligned) {
+			return "", false
+		}
+		ph := aligned[pos]
+		pos++
+		return canonicalizeAlignedJumpHop(ph, host)
+	})
+	return rewritten, err
+}
+
+func canonicalizeAlignedJumpHop(ph plan.HopSpec, rawHost string) (string, bool) {
+	label := ph.NodeID()
+	if label == "" || label == rawHost || inventory.IsBareIPLiteral(label) {
+		return "", false
+	}
+	if !ph.Origin().IsPersistedInventory() && ph.Origin() != option.OriginOpenSSHVirtual {
+		return "", false
+	}
+	return label, true
 }
 
 // filterSafeRememberAuth 从目标解析生成的认证链中过滤掉非 BatchMode 默认附加的惰性密码/键盘交互认证，
@@ -188,57 +230,4 @@ func collectCompositeRememberAuth(m *inventory.AuthComposite, dst *[]inventory.A
 		}
 	}
 	return true
-}
-
-func resolveRememberNodeID(flags RememberFlags, resolvedID, targetSpec, hostStr string) (out inventory.NodeID, err error) {
-	if id, ok := flags.NodeID.Get(); ok {
-		return id, nil
-	}
-	candidates := []string{
-		strings.TrimSpace(resolvedID),
-		stripTargetUserPort(targetSpec),
-		strings.TrimSpace(hostStr),
-	}
-	for _, raw := range candidates {
-		if sanitized := sanitizeNodeIDCandidate(raw); sanitized != "" {
-			if id, pErr := inventory.ParseNodeID(sanitized); pErr == nil {
-				return id, nil
-			}
-		}
-	}
-	return out, i18n.EF(ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--alias"), i18n.BoundStr("value", targetSpec))
-}
-
-func stripTargetUserPort(raw string) string {
-	s := strings.TrimSpace(raw)
-	if at := strings.LastIndexByte(s, '@'); at >= 0 {
-		s = s[at+1:]
-	}
-	if strings.HasPrefix(s, "[") {
-		if end := strings.IndexByte(s, ']'); end > 1 {
-			return s[1:end]
-		}
-	}
-	if colon := strings.LastIndexByte(s, ':'); colon > 0 && !strings.Contains(s[:colon], ":") {
-		return s[:colon]
-	}
-	return s
-}
-
-func sanitizeNodeIDCandidate(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' {
-			b.WriteByte(ch)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	return strings.Trim(b.String(), "-.")
 }

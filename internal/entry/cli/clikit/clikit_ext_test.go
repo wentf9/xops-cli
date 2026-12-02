@@ -502,3 +502,42 @@ func assertMergeAndEffectiveJSON(t *testing.T) {
 			d.Sub, d.RT.EffectiveLocale(), d.RT.EffectiveJSON(false))
 	}
 }
+
+func TestParseNonEmptyCSV_AndDNSServerMergePrecedence(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	got, err := clikit.ParseNonEmptyCSV("--targets", " web1 , web2 ")
+	if err != nil || !slices.Equal(got, []string{"web1", "web2"}) {
+		t.Fatalf("ParseNonEmptyCSV 正常解析异常: got=%v err=%v", got, err)
+	}
+	for _, bad := range []string{"", "   ", ",", " , , ", ",web1", "web1,", "web1,,web2", "1.1.1.1, ,8.8.8.8"} {
+		if items, err := clikit.ParseNonEmptyCSV("--targets", bad); !errors.Is(err, clikit.ErrUsage) {
+			t.Fatalf("ParseNonEmptyCSV(%q) 应返回 ErrUsage，实际 items=%v err=%v", bad, items, err)
+		}
+	}
+
+	// --dns-server 严格拒绝空值、纯逗号及空项（如 "1.1.1.1,,8.8.8.8"）。
+	for _, badDNS := range []string{"", " ", ",", ",,,", "1.1.1.1,,8.8.8.8", ",1.1.1.1", "1.1.1.1,"} {
+		if _, _, err := clikit.ParseGlobalPrefix([]string{"--dns-server", badDNS, "ssh", "web"}); !errors.Is(err, clikit.ErrUsage) {
+			t.Fatalf("--dns-server %q 应返回 ErrUsage，实际=%v", badDNS, err)
+		}
+	}
+
+	// MergeCommonFlags 明确文档化 --dns-server 覆盖语义：子命令指定时整组替换全局列表，未指定时继承全局列表。
+	globalCF, _, err := clikit.ParseGlobalPrefix([]string{"--dns-server", "1.1.1.1,9.9.9.9", "ssh", "web"})
+	if err != nil || !slices.Equal(globalCF.DNSServers, []string{"1.1.1.1:53", "9.9.9.9:53"}) {
+		t.Fatalf("全局 --dns-server 解析异常: cf=%+v err=%v", globalCF, err)
+	}
+	inherited := clikit.MergeCommonFlags(globalCF, clikit.CommonFlags{})
+	if !slices.Equal(inherited.DNSServers, []string{"1.1.1.1:53", "9.9.9.9:53"}) {
+		t.Fatalf("子命令未指定 --dns-server 时应继承全局列表: got=%v", inherited.DNSServers)
+	}
+	subCF, _, err := clikit.ConsumeSubcommandPrefix([]string{"--dns-server", "8.8.8.8", "list"})
+	if err != nil {
+		t.Fatalf("子命令 --dns-server 解析失败: %v", err)
+	}
+	replaced := clikit.MergeCommonFlags(globalCF, subCF)
+	if !slices.Equal(replaced.DNSServers, []string{"8.8.8.8:53"}) {
+		t.Fatalf("子命令显式 --dns-server 应整组替换全局列表: got=%v", replaced.DNSServers)
+	}
+}

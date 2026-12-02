@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
@@ -18,6 +19,7 @@ type CommonFlags struct {
 	Policy       engine.PolicyProfile
 	Locale       algebraic.Option[domi18n.Locale]
 	ConfigFile   string
+	DNSServers   []string
 	ShowHelp     bool
 }
 
@@ -50,6 +52,10 @@ func MergeCommonFlags(base, overlay CommonFlags) CommonFlags {
 	}
 	if strings.TrimSpace(overlay.ConfigFile) != "" {
 		out.ConfigFile = overlay.ConfigFile
+	}
+	// 子命令显式指定 --dns-server 时整组覆盖全局 --dns-server 列表；未指定则继承全局列表。
+	if len(overlay.DNSServers) > 0 {
+		out.DNSServers = append([]string(nil), overlay.DNSServers...)
 	}
 	if overlay.ShowHelp {
 		out.ShowHelp = true
@@ -176,9 +182,31 @@ func TryConsumeCommonLongFlag(cur *FlagCursor, cf *CommonFlags) (bool, error) {
 			return false, err
 		}
 		return true, SetConfigFile(&cf.ConfigFile, raw)
+	case "dns-server":
+		return consumeDNSServerLongFlag(cur, cf, name, inlineVal, hasEq)
 	default:
 		return false, nil
 	}
+}
+
+func consumeDNSServerLongFlag(cur *FlagCursor, cf *CommonFlags, name, inlineVal string, hasEq bool) (bool, error) {
+	cur.Next()
+	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
+	if err != nil {
+		return false, err
+	}
+	specs, err := ParseNonEmptyCSV("--dns-server", raw)
+	if err != nil {
+		return false, err
+	}
+	for _, spec := range specs {
+		parsed, pErr := domdns.ParseServerSpec(spec)
+		if pErr != nil {
+			return false, i18n.WrapS(ErrUsage, pErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--dns-server"), i18n.BoundStr("value", spec))
+		}
+		cf.DNSServers = append(cf.DNSServers, parsed.String())
+	}
+	return true, nil
 }
 
 func consumePolicyLongFlag(cur *FlagCursor, cf *CommonFlags, name, inlineVal string, hasEq bool) (bool, error) {

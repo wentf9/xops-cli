@@ -62,6 +62,8 @@ func (s *Shell) cmdRemoteShell(ctx context.Context, args []string) error {
 	} else {
 		req.TargetSpec = s.targetSpec
 		req.CLIOptions = s.cliOptions
+		req.AllowDNSResolve = true
+		req.AllowFullAdHocTier4 = true
 	}
 	if s.privilege.IsActive() {
 		req.PrivilegePolicy = s.privilege.Policy
@@ -131,6 +133,8 @@ func (s *Shell) cmdRemoteExec(ctx context.Context, args []string) error {
 	} else {
 		req.TargetSpec = s.targetSpec
 		req.CLIOptions = s.cliOptions
+		req.AllowDNSResolve = true
+		req.AllowFullAdHocTier4 = true
 	}
 	outcome, err := ext.Exec(ctx, req)
 	if err != nil {

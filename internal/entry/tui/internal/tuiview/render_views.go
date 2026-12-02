@@ -55,8 +55,8 @@ func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
 		}
 	}
 	tags := ""
-	if len(h.Tags) > 0 {
-		tags = " [" + strings.Join(h.Tags, ",") + "]"
+	if effTags := effectiveDisplayTags(h); len(effTags) > 0 {
+		tags = " [" + strings.Join(effTags, ",") + "]"
 	}
 	line := fmt.Sprintf("%s%s %-18s %-24s user=%-10s origin=%-8s%s", prefix, mark, h.NodeID, PickStr(h.Endpoint, "-"), PickStr(h.User, "-"), h.Origin, tags)
 	switch {
@@ -67,6 +67,30 @@ func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
 	default:
 		return line
 	}
+}
+
+func effectiveDisplayTags(h tuiform.HostItem) []string {
+	if len(h.HostTags) == 0 {
+		return h.Tags
+	}
+	if len(h.Tags) == 0 {
+		return h.HostTags
+	}
+	seen := make(map[string]bool, len(h.Tags)+len(h.HostTags))
+	out := make([]string, 0, len(h.Tags)+len(h.HostTags))
+	for _, t := range h.Tags {
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	for _, t := range h.HostTags {
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func renderMetricsView(loc *i18n.Localizer, snap Snapshot) string {

@@ -55,7 +55,7 @@ func ParseConfigStream(sourceName string, raw []byte, localID algebraic.Option[p
 	}
 	hosts := make([]ports.OpenSSHVirtualHost, 0, len(aliases))
 	for _, cand := range aliases {
-		layer, evalErr := evaluateParsedDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), localUser, false, true)
+		layer, evalErr := evaluateParsedDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), algebraic.None[option.Username](), localUser, false, true)
 		if evalErr != nil {
 			return ParsedStreamResult{}, evalErr
 		}
@@ -79,15 +79,33 @@ func evaluateParsedDocument(
 	doc *parsedFile,
 	target option.OriginalHostSpec,
 	endpoint algebraic.Option[netaddr.Endpoint],
+	overrideUser algebraic.Option[option.Username],
 	localUser string,
 	canonicalPass bool,
 	offlineStream bool,
 ) (option.OptionLayer, error) {
+	res, err := evaluateParsedDocumentMatch(doc, target, endpoint, overrideUser, localUser, canonicalPass, offlineStream)
+	if err != nil {
+		return option.UnsetOptionLayer(), err
+	}
+	return res.Layer(), nil
+}
+
+func evaluateParsedDocumentMatch(
+	doc *parsedFile,
+	target option.OriginalHostSpec,
+	endpoint algebraic.Option[netaddr.Endpoint],
+	overrideUser algebraic.Option[option.Username],
+	localUser string,
+	canonicalPass bool,
+	offlineStream bool,
+) (ports.OpenSSHMatchResult, error) {
 	ec := &evalContext{
-		target:    target,
-		endpoint:  endpoint,
-		localUser: localUser,
-		layer:     option.UnsetOptionLayer(),
+		target:       target,
+		endpoint:     endpoint,
+		overrideUser: overrideUser,
+		localUser:    localUser,
+		layer:        option.UnsetOptionLayer(),
 	}
 	pass1 := evalPass{
 		canonicalPass: false,
@@ -95,8 +113,8 @@ func evaluateParsedDocument(
 		passFinal:     false,
 		useCanonHost:  false,
 	}
-	if err := ec.evalFile(doc, true, pass1); err != nil {
-		return option.UnsetOptionLayer(), err
+	if err := ec.evalFile(doc, true, false, pass1); err != nil {
+		return zeroVal[ports.OpenSSHMatchResult](), err
 	}
 	if doc != nil && (doc.hasFinal || canonicalPass) {
 		pass2Canon := canonicalPass || doc.hasFinal
@@ -111,11 +129,17 @@ func evaluateParsedDocument(
 			passFinal:     doc.hasFinal,
 			useCanonHost:  true,
 		}
-		if err := ec.evalFile(doc, true, pass2); err != nil {
-			return option.UnsetOptionLayer(), err
+		if err := ec.evalFile(doc, true, false, pass2); err != nil {
+			return zeroVal[ports.OpenSSHMatchResult](), err
 		}
 	}
-	return ec.layer, nil
+	return ports.NewOpenSSHMatchResult(ports.OpenSSHMatchResultSpec{
+		Layer:               ec.layer,
+		MatchedExplicitHost: ec.matchedExplicitHost,
+		MatchedLiteralAlias: ec.matchedLiteralAlias,
+		MatchedPattern:      ec.matchedPattern,
+		SourceFile:          ec.matchedSourceFile,
+	})
 }
 
 func parseStreamBytes(sourceName string, raw []byte) (*parsedFile, []StreamDiagnostic, error) {

@@ -167,7 +167,7 @@ func (f *NodeForm) assembleBundle(
 		Aliases:     aliases,
 		Tags:        tags,
 		Privilege:   priv,
-		Origin:      inventory.NewOriginManaged(),
+		Origin:      f.resolveNodeOrigin(),
 		Description: desc,
 	})
 	if err != nil {
@@ -180,16 +180,42 @@ func (f *NodeForm) assembleBundle(
 	privTouched := !f.isEdit || f.values[NodeFieldPrivilege] != f.origValues[NodeFieldPrivilege]
 	hostChanged := !f.isEdit || normalizeEndpointInput(f.values[NodeFieldEndpoint]) != normalizeEndpointInput(f.origValues[NodeFieldEndpoint])
 	identChanged := !f.isEdit || authTouched || strings.TrimSpace(f.values[NodeFieldUser]) != strings.TrimSpace(f.origValues[NodeFieldUser])
+	var origNodeOpt algebraic.Option[inventory.NodeID]
+	if f.isEdit {
+		if oid, oErr := inventory.ParseNodeID(strings.TrimSpace(f.origNodeID)); oErr == nil {
+			origNodeOpt = algebraic.Some(oid)
+		}
+	}
 	return NodeBundle{
 		Host:            host,
 		Identity:        ident,
 		Node:            node,
+		OrigNodeID:      origNodeOpt,
 		IsEdit:          f.isEdit,
 		AuthTouched:     authTouched,
 		PrivTouched:     privTouched,
 		HostChanged:     hostChanged,
 		IdentityChanged: identChanged,
 	}, nil
+}
+
+func resolveEditedOrigin(item HostItem) inventory.NodeOrigin {
+	if item.NodeOrigin != nil && item.NodeOrigin.IsValid() && item.NodeOrigin.Kind().IsPersistedInventory() {
+		return item.NodeOrigin
+	}
+	if item.Origin == option.OriginOpenSSHDerived.String() {
+		if derived, err := inventory.NewOriginOpenSSHDerived(item.NodeID, ""); err == nil {
+			return derived
+		}
+	}
+	return inventory.NewOriginManaged()
+}
+
+func (f *NodeForm) resolveNodeOrigin() inventory.NodeOrigin {
+	if f.isEdit && f.origOrigin != nil && f.origOrigin.IsValid() && f.origOrigin.Kind().IsPersistedInventory() {
+		return f.origOrigin
+	}
+	return inventory.NewOriginManaged()
 }
 
 // CloneNodeWithTagChanges 在保留节点全部既有字段的前提下构造应用增/删标签后的新不可变 Node。

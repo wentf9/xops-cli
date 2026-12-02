@@ -17,69 +17,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
-	"github.com/wentf9/xops-cli/core/ports/tck"
 	"github.com/wentf9/xops-cli/internal/host/sys"
 	"go.uber.org/goleak"
 )
-
-type stubCanonicalBackend struct {
-	hosts  map[string][]string
-	cnames map[string]string
-}
-
-func (s stubCanonicalBackend) LookupHost(_ context.Context, host string) ([]string, error) {
-	if addrs, ok := s.hosts[host]; ok {
-		return addrs, nil
-	}
-	return nil, ports.ErrNotFound
-}
-
-func (s stubCanonicalBackend) LookupCNAME(_ context.Context, host string) (string, error) {
-	if cname, ok := s.cnames[host]; ok {
-		return cname, nil
-	}
-	return "", ports.ErrNotFound
-}
-
-// TestTCKCanonicalResolver 验证 SystemCanonicalResolver 完整通过 TCK 套件，
-// 并正确剥离 DNS 末尾根点 '.'、拒绝空白/畸形主机名及空地址列表。
-func TestTCKCanonicalResolver(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	tck.RunCanonicalResolverSuite(t, tck.CanonicalResolverFixture{
-		NewResolver: func(*testing.T) ports.CanonicalResolverPort {
-			return sys.NewCanonicalResolver(sys.WithCanonicalResolverBackend(stubCanonicalBackend{
-				hosts: map[string][]string{
-					"web.corp.internal": {"10.0.0.10"},
-				},
-				cnames: map[string]string{
-					"alias.corp.internal": "web.corp.internal.",
-				},
-			}))
-		},
-		KnownHost:     "web.corp.internal",
-		CNAMEAlias:    "alias.corp.internal",
-		ExpectedCNAME: "web.corp.internal",
-		UnknownHost:   "missing.corp.internal",
-	})
-
-	// 默认构造器（使用 net.DefaultResolver）须保持非 nil 且参数守卫严格失败关闭。
-	def := sys.NewCanonicalResolver()
-	if _, err := def.LookupCNAME(context.Background(), "   "); !errors.Is(err, ports.ErrInvalidArgument) {
-		t.Fatalf("默认解析器 LookupCNAME(blank) = %v, 期望 ErrInvalidArgument", err)
-	}
-	badRes := sys.NewCanonicalResolver(sys.WithCanonicalResolverBackend(stubCanonicalBackend{
-		hosts:  map[string][]string{"empty.example": {}},
-		cnames: map[string]string{"dot.example": ".", "double.example": "a.."},
-	}))
-	if _, err := badRes.LookupHost(context.Background(), "empty.example"); !errors.Is(err, ports.ErrNotFound) {
-		t.Fatalf("空地址结果期望 ErrNotFound，实际=%v", err)
-	}
-	for _, host := range []string{"dot.example", "double.example"} {
-		if _, err := badRes.LookupCNAME(context.Background(), host); !errors.Is(err, ports.ErrInvalidArgument) {
-			t.Fatalf("畸形 CNAME(%s) 期望 ErrInvalidArgument，实际=%v", host, err)
-		}
-	}
-}
 
 type executablePathResolver interface {
 	LookPath(file string) (string, error)

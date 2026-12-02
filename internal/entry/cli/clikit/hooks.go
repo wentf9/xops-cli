@@ -3,7 +3,6 @@ package clikit
 import (
 	"context"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -20,6 +19,8 @@ type pathalgRemotePath = pathalg.RemotePath
 type EngineInitOptions struct {
 	// OpenSSHConfigFile 为 `-F <configfile>` 指定的 OpenSSH 配置文件覆盖路径（空串沿用默认配置，"none" 禁用）。
 	OpenSSHConfigFile string
+	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表（优先于 XOPS_DNS_SERVERS 与 config.yaml dns:）。
+	DNSServers []string
 	// PolicyProfile 为 `--policy` 指定的安全策略配置档（零值 PolicyProfileInvalid 表示沿用宿主默认配置档）。
 	PolicyProfile engine.PolicyProfile
 	// Locale 为当前 CLI 生效的界面语言（供组合根同步宿主交互适配器 Localizer；零值表示沿用默认）。
@@ -148,19 +149,18 @@ func (r *Runtime) EffectiveLocale() domi18n.Locale {
 	return domi18n.LocaleEn
 }
 
-// EffectiveInitOptions 合并全局与命令级 `-F` / `--policy` 覆盖项及生效语言，生成最终 EngineInitOptions。
+// EffectiveInitOptions 合并全局与命令级 `-F` / `--policy` 覆盖项、全局 `--dns-server` 及生效语言，生成最终 EngineInitOptions。
 func (r *Runtime) EffectiveInitOptions(localCfg string, localPolicy engine.PolicyProfile) EngineInitOptions {
-	cfg := r.Global.ConfigFile
-	if strings.TrimSpace(localCfg) != "" {
-		cfg = localCfg
-	}
-	pol := r.Global.Policy
-	if localPolicy.IsValid() {
-		pol = localPolicy
-	}
+	return r.EffectiveInitOptionsFromCommon(CommonFlags{ConfigFile: localCfg, Policy: localPolicy})
+}
+
+// EffectiveInitOptionsFromCommon 合并全局与子命令级 CommonFlags（含 `-F`、`--policy` 与 `--dns-server`）生成最终 EngineInitOptions。
+func (r *Runtime) EffectiveInitOptionsFromCommon(local CommonFlags) EngineInitOptions {
+	merged := MergeCommonFlags(r.Global, local)
 	return EngineInitOptions{
-		OpenSSHConfigFile: cfg,
-		PolicyProfile:     pol,
+		OpenSSHConfigFile: merged.ConfigFile,
+		DNSServers:        append([]string(nil), merged.DNSServers...),
+		PolicyProfile:     merged.Policy,
 		Locale:            r.EffectiveLocale(),
 	}
 }

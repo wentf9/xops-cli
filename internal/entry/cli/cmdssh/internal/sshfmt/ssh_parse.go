@@ -22,6 +22,8 @@ type SSHCommandArgs struct {
 	RequestTTY engine.RequestTTYMode
 	// ConfigFile 为 `-F <configfile>` 指定的 OpenSSH 配置文件路径覆写（空串表示使用默认配置）。
 	ConfigFile string
+	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表。
+	DNSServers []string
 	// Policy 为 `--policy` 指定的策略配置档覆盖。
 	Policy engine.PolicyProfile
 	// JSON 为 true 时以确定性 JSON/v2 输出非交互命令、`-G` 或控制结果。

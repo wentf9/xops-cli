@@ -179,7 +179,7 @@ func (f *Forwarder) startRemoteForward(ctx context.Context, transport ports.Tunn
 	if spec.IsReverseDynamic() {
 		return f.startReverseDynamicForward(ctx, transport, spec, eff)
 	}
-	localDial, err := f.buildLocalTargetDialer(spec)
+	localDial, err := f.buildLocalTargetDialer(spec, eff.addressFamily)
 	if err != nil {
 		return nil, err
 	}

@@ -38,7 +38,11 @@ func runSSHBackground(ctx context.Context, rt *clikit.Runtime, parsed SSHCommand
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.ConfigFile, parsed.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
+		ConfigFile: parsed.ConfigFile,
+		DNSServers: parsed.DNSServers,
+		Policy:     parsed.Policy,
+	})
 	initOpts.Quiet = parsed.Diag.Quiet
 	subsystem, cmdArgs := sshfmt.SplitSubsystemArgs(parsed.Subsystem, parsed.CommandArgs)
 	if rt.Hooks.SpawnDetachedMux != nil {

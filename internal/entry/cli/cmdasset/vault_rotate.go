@@ -34,7 +34,7 @@ func runVaultRotate(ctx context.Context, rt *clikit.Runtime, args []string) int 
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(f.common.ConfigFile, f.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
 		if err != nil {

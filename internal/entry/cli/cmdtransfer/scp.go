@@ -32,10 +32,10 @@ type scpArgs struct {
 	quiet          bool
 	noProgress     bool
 	allNodes       bool
-	nodeIDs        []inventory.NodeID
+	nodes          []string
 	tags           []inventory.Tag
 	targets        []string
-	excludeNodes   []inventory.NodeID
+	excludeNodes   []string
 	excludeTags    []inventory.Tag
 	failFast       bool
 	symlinkPolicy  pathalg.SymlinkPolicy
@@ -53,7 +53,11 @@ type scpArgs struct {
 }
 
 func (a scpArgs) isBatch() bool {
-	return a.allNodes || len(a.nodeIDs) > 0 || len(a.tags) > 0 || len(a.targets) > 0
+	return a.allNodes || len(a.nodes) > 0 || len(a.tags) > 0 || len(a.targets) > 0
+}
+
+func (a scpArgs) hasExclusions() bool {
+	return len(a.excludeNodes) > 0 || len(a.excludeTags) > 0
 }
 
 func (a scpArgs) isQuiet() bool {
@@ -106,7 +110,7 @@ func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	if err := validateSCPRoute(parsed, srcIsRemote, dstIsRemote); err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
-	initOpts := rt.EffectiveInitOptions(parsed.common.ConfigFile, parsed.common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		if parsed.isBatch() {
 			return runBatchSCPUpload(ctx, scopedRT, runner, parsed, jsonOut)
@@ -130,13 +134,8 @@ func validateSCPRoute(parsed scpArgs, srcIsRemote, dstIsRemote bool) error {
 	if parsed.remember.Enabled && (parsed.isBatch() || isRelay) {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIRememberSCPModeConflict)
 	}
-	if !isRelay {
-		if parsed.srcPrivKind.IsSome() {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--src-privilege"))
-		}
-		if parsed.dstPrivKind.IsSome() {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--dst-privilege"))
-		}
+	if err := validateSCPRelayPrivFlags(parsed, isRelay); err != nil {
+		return err
 	}
 	if parsed.isBatch() {
 		if srcIsRemote || dstIsRemote {
@@ -146,6 +145,22 @@ func validateSCPRoute(parsed scpArgs, srcIsRemote, dstIsRemote bool) error {
 	}
 	if !srcIsRemote && !dstIsRemote {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPEndpointMismatch)
+	}
+	if parsed.hasExclusions() && srcIsRemote {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPBatchRemoteConflict)
+	}
+	return nil
+}
+
+func validateSCPRelayPrivFlags(parsed scpArgs, isRelay bool) error {
+	if isRelay {
+		return nil
+	}
+	if parsed.srcPrivKind.IsSome() {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--src-privilege"))
+	}
+	if parsed.dstPrivKind.IsSome() {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPRelayFlagConflict, i18n.Str("flag", "--dst-privilege"))
 	}
 	return nil
 }
@@ -158,6 +173,11 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, runner clikit.Session
 	remotePath, err := pathalg.ParseRemotePath(remoteRaw)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidField, i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldRemoteDestPath)), i18n.BoundStr("value", remoteRaw)))
+	}
+	if parsed.hasExclusions() {
+		if failCode, exErr := checkSingleSCPUploadExclusions(ctx, runner, parsed, targetHost); exErr != nil {
+			return rt.Fail(failCode, jsonOut, exErr)
+		}
 	}
 	req := engine.SCPUploadRequest{
 		RemoteCall: engine.RemoteCall{

@@ -10,16 +10,15 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	mcptools "github.com/wentf9/xops-cli/core/internal/mcpruntime/tools"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -279,13 +278,14 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 		if !t.IsValid() {
 			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
 		}
-		nid, err := mcptools.SynthesizeTargetNodeID(t.NodeID(), t.OriginKind(), t.Plan())
+		nid, err := resolver.SynthesizeTargetNodeID(t.NodeID(), t.OriginKind(), t.Plan())
 		if err != nil {
 			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", t.NodeID()))
 		}
 		spec := ucauto.TargetNodeSpec{NodeID: nid, Plan: t.Plan()}
-		if kind := t.OriginKind(); kind == option.OriginManaged || kind == option.OriginOpenSSHDerived {
-			spec.Tags, spec.DefaultProfile = t.Tags(), t.NodeExecution()
+		if t.OriginKind().IsPersistedInventory() {
+			spec.Aliases = t.Aliases()
+			spec.Tags, spec.DefaultProfile = t.EffectiveTags(), t.NodeExecution()
 			spec.Privilege, spec.PrivilegePasswordRef = t.Privilege(), t.PrivilegePasswordRef()
 		}
 		tn, err := ucauto.NewTargetNode(spec)
@@ -314,8 +314,8 @@ func InheritTransferPrivilege(priv uctrans.PrivilegeOptions, target ucinv.Resolv
 	return priv
 }
 
-// ToBatchSCPTargets 将公开 BatchSCPTarget 切片转换为 transfer.BatchSCPTarget（使用确定性 SynthesizeTargetNodeID，
-// 并按节点级默认继承 PrivilegePolicy 与 PrivilegePasswordRef，顶层 defaultPriv 优先于节点默认 Policy）。
+// ToBatchSCPTargets 将公开 BatchSCPTarget 切片转换为 transfer.BatchSCPTarget（优先沿用上层已消歧的合法 SlotNodeID，
+// 否则使用确定性 SynthesizeTargetNodeID；并按节点级默认继承 PrivilegePolicy 与 PrivilegePasswordRef，顶层 defaultPriv 优先于节点默认 Policy）。
 func ToBatchSCPTargets(targets []BatchSCPTarget, defaultPriv uctrans.PrivilegeOptions) ([]uctrans.BatchSCPTarget, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -325,9 +325,13 @@ func ToBatchSCPTargets(targets []BatchSCPTarget, defaultPriv uctrans.PrivilegeOp
 		if !item.Target.IsValid() {
 			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i))
 		}
-		nid, err := mcptools.SynthesizeTargetNodeID(item.Target.NodeID(), item.Target.OriginKind(), item.Target.Plan())
-		if err != nil {
-			return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", item.Target.NodeID()))
+		nid := item.SlotNodeID
+		if !nid.IsValid() {
+			var err error
+			nid, err = resolver.SynthesizeTargetNodeID(item.Target.NodeID(), item.Target.OriginKind(), item.Target.Plan())
+			if err != nil {
+				return nil, domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonIndexValueInvalid, domi18n.Str("field", "targets"), domi18n.Int("index", i), domi18n.BoundStr("value", item.Target.NodeID()))
+			}
 		}
 		priv := item.Privilege
 		if priv.Policy.IsNone() && !hasTransferPrivSubField(priv) && defaultPriv.Policy.IsSome() {

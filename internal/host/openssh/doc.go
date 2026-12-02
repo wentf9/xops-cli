@@ -91,8 +91,11 @@ type ConfigSource struct {
 	valid            bool
 }
 
-// 编译期接口契约断言（ADR-004 / ADR-019 E1）。
-var _ ports.CanonicalOpenSSHConfigSource = (*ConfigSource)(nil)
+// 编译期接口契约断言（ADR-004 / ADR-019 E1 / 统一解析层）。
+var (
+	_ ports.CanonicalOpenSSHConfigSource = (*ConfigSource)(nil)
+	_ ports.MatchingOpenSSHConfigSource  = (*ConfigSource)(nil)
+)
 
 // NewConfigSource 严格校验所有入参边界后构造只读 OpenSSH ConfigSource。
 func NewConfigSource(spec SourceSpec) (*ConfigSource, error) {
@@ -221,11 +224,44 @@ func (s *ConfigSource) ResolveTier4WithOptions(
 	if ep, hasEP := endpoint.Get(); hasEP && !ep.IsValid() {
 		return option.UnsetOptionLayer(), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "endpoint"))
 	}
+	if u, hasU := opts.User.Get(); hasU && !u.IsValid() {
+		return option.UnsetOptionLayer(), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "user"))
+	}
 	doc, exists, err := s.loadRootDocument(ctx)
 	if err != nil || !exists {
 		return option.UnsetOptionLayer(), err
 	}
-	return s.evaluateDocument(doc, target, endpoint, opts.CanonicalPass)
+	return s.evaluateDocument(doc, target, endpoint, opts.User, opts.CanonicalPass)
+}
+
+// ResolveTier4Match 实现 ports.MatchingOpenSSHConfigSource，在单次配置折叠中同步返回
+// 生效 Tier-4 选项层与 Pass-1 显式主机/通配符/Match 匹配标记（绝不因 Host */Match user 或 HostName 误提升）。
+func (s *ConfigSource) ResolveTier4Match(
+	ctx context.Context,
+	target option.OriginalHostSpec,
+	endpoint algebraic.Option[netaddr.Endpoint],
+	opts ports.Tier4ResolveOptions,
+) (ports.OpenSSHMatchResult, error) {
+	if err := s.checkReady(ctx); err != nil {
+		return zeroVal[ports.OpenSSHMatchResult](), err
+	}
+	if !target.IsValid() {
+		return zeroVal[ports.OpenSSHMatchResult](), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "target"))
+	}
+	if ep, hasEP := endpoint.Get(); hasEP && !ep.IsValid() {
+		return zeroVal[ports.OpenSSHMatchResult](), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "endpoint"))
+	}
+	if u, hasU := opts.User.Get(); hasU && !u.IsValid() {
+		return zeroVal[ports.OpenSSHMatchResult](), i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "user"))
+	}
+	doc, exists, err := s.loadRootDocument(ctx)
+	if err != nil {
+		return zeroVal[ports.OpenSSHMatchResult](), err
+	}
+	if !exists {
+		return ports.NewOpenSSHMatchResult(ports.OpenSSHMatchResultSpec{Layer: option.UnsetOptionLayer()})
+	}
+	return s.evaluateDocumentMatch(doc, target, endpoint, opts.User, opts.CanonicalPass)
 }
 
 func (s *ConfigSource) checkReady(ctx context.Context) error {
@@ -242,7 +278,7 @@ func (s *ConfigSource) checkReady(ctx context.Context) error {
 }
 
 func (s *ConfigSource) buildVirtualHost(doc *parsedFile, cand aliasCandidate) (ports.OpenSSHVirtualHost, error) {
-	layer, err := s.evaluateDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), false)
+	layer, err := s.evaluateDocument(doc, cand.origHost, algebraic.None[netaddr.Endpoint](), algebraic.None[option.Username](), false)
 	if err != nil {
 		return zeroVal[ports.OpenSSHVirtualHost](), err
 	}

@@ -483,4 +483,21 @@ func TestRenderErrorLongSegmentsRawBytesAndNestedPanicJoin(t *testing.T) {
 	if gotZh := zhLoc.RenderError(nestedJoin); gotZh != "加载国际化词库文件 p.yaml 失败：上下文已取消\n受监督并发协程发生 panic：nested-boom\n并发任务回调不能为空" {
 		t.Fatalf("zh nested Join+PanicError = %q", gotZh)
 	}
+
+	// 5. 目标歧义结构化哨兵错误双语渲染等价性校验。
+	ambSentinel := domi18n.Sentinel(domi18n.KeyUCInvAmbiguousTarget)
+	assertBilingualParity(t, enLoc, zhLoc, ambSentinel,
+		"usecase/inventory: ambiguous target specification",
+		"目标规格存在歧义，匹配多个托管节点",
+	)
+	ambErr := domi18n.EF(
+		ambSentinel,
+		domi18n.KeyUCInvAmbiguousTargetDetail,
+		domi18n.BoundStr("target", "root@10.0.0.1:10039"),
+		domi18n.BoundStr("nodes", "node-a, node-b"),
+	)
+	assertBilingualParity(t, enLoc, zhLoc, ambErr,
+		"target root@10.0.0.1:10039 matches multiple managed nodes (node-a, node-b); specify an explicit node ID or alias",
+		"目标 root@10.0.0.1:10039 匹配多个托管节点（node-a, node-b），请指定明确的节点 ID 或别名",
+	)
 }

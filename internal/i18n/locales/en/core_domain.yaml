@@ -80,6 +80,7 @@ inventory.alias_conflict: "alias {alias} conflicts between {first} and {second}"
 inventory.hop_unknown: "node {node} references unknown proxy hop {hop}"
 inventory.regex_compile_failed: "failed to compile challenge regex"
 inventory.node_missing_asset_ref: "inventory: node {node} references missing host or identity"
+inventory.node_option_forbidden: "node.options must not set {field}; configure host, identity, or node.proxy instead"
 
 # ---- Network Addresses & Endpoints (core/domain/netaddr) ----
 netaddr.invalid_host: "netaddr: invalid network host"
@@ -224,3 +225,10 @@ security.escalation_reasons: "invalid scope escalation reasons"
 # ---- ADR-020 Phase P1 Domain Secret OTPAuth ----
 secret.invalid_otpauth: "secret: invalid OTPAuth URI specification"
 secret.invalid_base32: "secret: invalid RFC 4648 Base32 seed"
+
+# ---- Unified DNS & Resolution Trace (core/domain/dns) ----
+dns.invalid_server: "dns: invalid DNS server specification"
+dns.invalid_route: "dns: invalid DNS route rule"
+dns.invalid_config: "dns: invalid DNS configuration"
+dns.invalid_trace: "dns: invalid resolution trace"
+dns.nil_receiver: "dns: unmarshal receiver must not be nil"

@@ -44,7 +44,8 @@ type ServicesWireInput struct {
 	Terminal                     ports.TerminalPort
 	Process                      ports.ProcessPort
 	OpenSSH                      ports.OpenSSHConfigSource
-	CanonicalResolver            ports.CanonicalResolverPort
+	DNSResolver                  ports.DNSResolverPort
+	HasDNSOverride               bool
 	DiagnosticSink               ports.DiagnosticSink
 	DisallowForwardAgent         bool
 	Interaction                  ports.InteractionPort
@@ -123,8 +124,9 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		VaultControlRouter: in.VaultControlRouter,
 		KeySigner:          in.Ports.KeySigner, Interaction: in.Interaction, Credential: out.Credential,
 		Clock: in.Clock, Entropy: in.Entropy, Importers: in.Importers, KnownStores: in.KnownStores,
-		DefaultEnrollTTL:  in.DefaultEnrollTTL.OrElse(engineutil.ZeroVal[algebraic.Duration]()),
-		CanonicalResolver: in.CanonicalResolver, DiagnosticSink: in.DiagnosticSink,
+		DefaultEnrollTTL: in.DefaultEnrollTTL.OrElse(engineutil.ZeroVal[algebraic.Duration]()),
+		DNSResolver:      in.DNSResolver, HasDNSOverride: in.HasDNSOverride,
+		DiagnosticSink: in.DiagnosticSink,
 	}); err != nil {
 		return AssembledServices{}, engineutil.WrapInitErr("inventory service", err)
 	}

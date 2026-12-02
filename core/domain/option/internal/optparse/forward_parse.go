@@ -242,6 +242,9 @@ func parseForwardHost(tok, full string, baseErr error) (string, error) {
 		}
 		return ch.String(), nil
 	}
+	if IsAllASCIIDigits(tok) {
+		return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "host"), domi18n.BoundStr("value", full))
+	}
 	return ParsePlainHostOrAlias(tok, full, baseErr)
 }
 

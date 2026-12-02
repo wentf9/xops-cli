@@ -1,6 +1,8 @@
 package invresolve
 
 import (
+	"slices"
+
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -10,14 +12,18 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// ManagedGraphIndex 为单次目标解析缓存只读资产图的主机、身份、节点 ID 与别名 O(1) 内存索引。
+// ManagedGraphIndex 为单次目标解析缓存只读资产图的一等 O(1) 内存索引：
+// 覆盖主机 ID/别名、身份、节点 ID/别名以及按 NodeID 预排序的主机反查与端点反查切片。
 type ManagedGraphIndex struct {
-	hosts         map[inventory.HostID]inventory.Host
-	identities    map[inventory.IdentityID]inventory.Identity
-	byID, byAlias map[string]inventory.Node
+	hosts           map[inventory.HostID]inventory.Host
+	identities      map[inventory.IdentityID]inventory.Identity
+	byID, byAlias   map[string]inventory.Node
+	hostByKey       map[string]inventory.HostID
+	nodesByHost     map[inventory.HostID][]inventory.Node
+	nodesByEndpoint map[string][]inventory.Node
 }
 
-// BuildManagedGraphIndex 从资产图快照构建目标解析内存索引。
+// BuildManagedGraphIndex 从资产图快照构建目标解析一等内存索引。
 func BuildManagedGraphIndex(g inventory.Graph) *ManagedGraphIndex {
 	idx := &ManagedGraphIndex{
 		hosts:      make(map[inventory.HostID]inventory.Host, len(g.Hosts())),
@@ -33,14 +39,12 @@ func BuildManagedGraphIndex(g inventory.Graph) *ManagedGraphIndex {
 	}
 	for _, n := range g.Nodes() {
 		idx.byID[n.ID().String()] = n
-		for _, a := range n.Aliases() {
-			idx.byAlias[a.String()] = n
-		}
 	}
+	idx.rebuildSecondaryIndexes()
 	return idx
 }
 
-// OverlayStagedEntities 在内存索引上叠加未落盘首连暂存的 Host/Identity/Node 实体（零写盘）。
+// OverlayStagedEntities 在内存索引上叠加未落盘首连暂存的 Host/Identity/Node 实体并同步重建次级索引（零写盘）。
 func OverlayStagedEntities(idx *ManagedGraphIndex, stagedHost algebraic.Option[inventory.Host], stagedIdent algebraic.Option[inventory.Identity], stagedNode inventory.Node) *ManagedGraphIndex {
 	if idx == nil {
 		idx = &ManagedGraphIndex{
@@ -57,10 +61,91 @@ func OverlayStagedEntities(idx *ManagedGraphIndex, stagedHost algebraic.Option[i
 		idx.identities[id.ID()] = id
 	}
 	idx.byID[stagedNode.ID().String()] = stagedNode
-	for _, a := range stagedNode.Aliases() {
-		idx.byAlias[a.String()] = stagedNode
-	}
+	idx.rebuildSecondaryIndexes()
 	return idx
+}
+
+func (idx *ManagedGraphIndex) rebuildSecondaryIndexes() {
+	idx.byAlias = make(map[string]inventory.Node, len(idx.byID))
+	idx.hostByKey = make(map[string]inventory.HostID, len(idx.hosts)*2)
+	idx.nodesByHost = make(map[inventory.HostID][]inventory.Node, len(idx.hosts))
+	idx.nodesByEndpoint = make(map[string][]inventory.Node, len(idx.hosts))
+
+	for _, h := range idx.hosts {
+		idx.hostByKey[h.ID().String()] = h.ID()
+		for _, a := range h.Aliases() {
+			idx.hostByKey[a.String()] = h.ID()
+		}
+	}
+	sortedNodes := make([]inventory.Node, 0, len(idx.byID))
+	for _, n := range idx.byID {
+		sortedNodes = append(sortedNodes, n)
+	}
+	slices.SortFunc(sortedNodes, func(a, b inventory.Node) int { return a.ID().Compare(b.ID()) })
+	for _, n := range sortedNodes {
+		for _, a := range n.Aliases() {
+			idx.byAlias[a.String()] = n
+		}
+		idx.nodesByHost[n.HostRef()] = append(idx.nodesByHost[n.HostRef()], n)
+		if h, ok := idx.hosts[n.HostRef()]; ok && h.IsValid() {
+			epKey := h.Endpoint().String()
+			idx.nodesByEndpoint[epKey] = append(idx.nodesByEndpoint[epKey], n)
+		}
+	}
+}
+
+// HasManagedSymbol 报告原始符号名是否精确命中当前托管资产图中的任意 NodeID、Node.Aliases、HostID 或 Host.Aliases。
+func (idx *ManagedGraphIndex) HasManagedSymbol(name string) bool {
+	if idx == nil || name == "" {
+		return false
+	}
+	if _, ok := idx.byID[name]; ok {
+		return true
+	}
+	if _, ok := idx.byAlias[name]; ok {
+		return true
+	}
+	_, ok := idx.hostByKey[name]
+	return ok
+}
+
+// ManagedCredentialScopeMatches 校验托管节点在 Pass-1 与 Pass-2 求解后是否严格保持在托管 Host/Identity 凭据作用域内（INV-E2）：
+//   - Pass-1 端点与用户必须与托管绑定完全一致；
+//   - Pass-2 端口与最终有效用户必须与托管绑定完全一致；
+//   - 若 Pass-2 主机名经规范化变为 canonHost，仅当 CLI Tier-1 未改写任何 Canonicalize* 选项且未启用运行期
+//     --dns-server / XOPS_DNS_SERVERS 覆写时方放行，彻底阻断 CLI 选项或临时 DNS 服务器诱导窃取 Vault 凭据。
+func ManagedCredentialScopeMatches(
+	boundEP netaddr.Endpoint,
+	boundUser option.Username,
+	pass1Policy, finalPolicy option.EffectivePolicy,
+	effUser option.Username,
+	canonHost algebraic.Option[netaddr.CanonicalHost],
+	cliOpts option.OptionLayer,
+	hasDNSOverride bool,
+) bool {
+	p1User, hasP1User := pass1Policy.User().Get()
+	if !hasP1User || !pass1Policy.Endpoint().Equal(boundEP) || !p1User.Equal(boundUser) {
+		return false
+	}
+	if finalPolicy.Endpoint().Port() != boundEP.Port() || !effUser.Equal(boundUser) {
+		return false
+	}
+	finalHost := finalPolicy.Endpoint().Host()
+	if finalHost.Equal(boundEP.Host()) {
+		return true
+	}
+	if cliModifiedCanonicalize(cliOpts) || hasDNSOverride {
+		return false
+	}
+	ch, hasCanon := canonHost.Get()
+	return hasCanon && finalHost.Equal(ch)
+}
+
+func cliModifiedCanonicalize(cliOpts option.OptionLayer) bool {
+	return cliOpts.CanonicalizeHostname().IsSome() ||
+		!cliOpts.CanonicalDomains().IsUnset() ||
+		cliOpts.CanonicalizeMaxDots().IsSome() ||
+		!cliOpts.CanonicalizePermittedCNAMEs().IsUnset()
 }
 
 // Lookup 按节点 ID（优先）或别名检索受管节点及其引用的 Host 与 Identity 实体。
@@ -74,6 +159,10 @@ func (idx *ManagedGraphIndex) Lookup(name string) (node inventory.Node, host inv
 	if !found {
 		return node, host, ident, false, nil
 	}
+	return idx.hydrateNode(node)
+}
+
+func (idx *ManagedGraphIndex) hydrateNode(node inventory.Node) (inventory.Node, inventory.Host, inventory.Identity, bool, error) {
 	host, okH := idx.hosts[node.HostRef()]
 	ident, okI := idx.identities[node.IdentityRef()]
 	if !okH || !okI {
@@ -122,10 +211,10 @@ func DeriveTier4CandidateEndpoint(origHost option.OriginalHostSpec, originKind o
 }
 
 // BuildNodeOrigin 为非受管跳构造封闭的 NodeOrigin 值对象（OpenSSHVirtual 或 AdHoc）。
-func BuildNodeOrigin(kind option.OriginKind, origHost option.OriginalHostSpec, vh ports.OpenSSHVirtualHost, foundVH bool) (inventory.NodeOrigin, error) {
+func BuildNodeOrigin(kind option.OriginKind, origHost option.OriginalHostSpec, sourceFile string) (inventory.NodeOrigin, error) {
 	switch kind {
 	case option.OriginOpenSSHVirtual:
-		return inventory.NewOriginOpenSSHVirtual(origHost.String(), PickIf(foundVH, vh.SourceFile(), ""))
+		return inventory.NewOriginOpenSSHVirtual(origHost.String(), sourceFile)
 	case option.OriginAdHoc:
 		return inventory.NewOriginAdHoc(algebraic.None[inventory.NodeID]())
 	default:

@@ -168,7 +168,7 @@ func runVaultMaintWithClient(
 	jsonOut bool,
 	fn func(client clikit.VaultMaintenanceClient) int,
 ) int {
-	initOpts := rt.EffectiveInitOptions(common.ConfigFile, common.Policy)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultMaintenanceClient(runner)
 		if err != nil {

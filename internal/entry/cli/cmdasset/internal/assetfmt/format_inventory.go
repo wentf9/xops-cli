@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -16,16 +17,20 @@ import (
 
 // MutationView 描述资产目录 CAS 写操作（Host/Identity/Node 增改删）的规范 JSON 输出视图。
 type MutationView struct {
-	OK              bool                     `json:"ok"`
-	Action          string                   `json:"action"`
-	Revision        engine.Revision          `json:"revision"`
-	Durability      engine.DurabilityOutcome `json:"durability"`
-	DeletedSecrets  []secret.Ref             `json:"deleted_secrets,omitzero"`
-	RetainedSecrets []engine.RetainedSecret  `json:"retained_secrets,omitzero"`
+	OK              bool                      `json:"ok"`
+	Action          string                    `json:"action"`
+	Revision        engine.Revision           `json:"revision"`
+	Durability      engine.DurabilityOutcome  `json:"durability"`
+	DeletedSecrets  []secret.Ref              `json:"deleted_secrets,omitzero"`
+	RetainedSecrets []engine.RetainedSecret   `json:"retained_secrets,omitzero"`
+	RenamedNodes    []engine.NodeRenameRecord `json:"renamed_nodes,omitzero"`
+	Warnings        []engine.MutationWarning  `json:"warnings,omitzero"`
 }
 
-// RenderMutationResult 输出资产变更结果的 JSON 或双语文本摘要。
+// RenderMutationResult 输出资产变更结果的 JSON 或双语文本摘要（含联动重命名、护栏漂移与过期 ID 提示）。
 func RenderMutationResult(rt *clikit.Runtime, action string, res engine.MutationResult, jsonOut bool) int {
+	renamed := res.RenamedNodes()
+	warnings := res.Warnings()
 	v := MutationView{
 		OK:              true,
 		Action:          action,
@@ -33,6 +38,8 @@ func RenderMutationResult(rt *clikit.Runtime, action string, res engine.Mutation
 		Durability:      res.Durability(),
 		DeletedSecrets:  res.DeletedSecrets(),
 		RetainedSecrets: res.RetainedSecrets(),
+		RenamedNodes:    renamed,
+		Warnings:        warnings,
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
@@ -42,19 +49,150 @@ func RenderMutationResult(rt *clikit.Runtime, action string, res engine.Mutation
 			i18n.BoundStr("revision", res.Revision().String()),
 			i18n.Str("durability", res.Durability().Status().String()),
 		))
+		for _, rec := range renamed {
+			_, _ = fmt.Fprintln(w, loc.T(
+				i18n.KeyCLIHostsSyncRenameLine,
+				i18n.BoundStr("old", rec.OldID.String()),
+				i18n.BoundStr("new", rec.NewID.String()),
+				i18n.Int("jumps", len(rec.RewrittenJumpNodes)),
+				i18n.Int("parents", len(rec.RewrittenParentNodes)),
+			))
+			for range rec.PolicyDriftWarnings {
+				_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIHostsPolicyDriftWarn,
+					i18n.BoundStr("old", rec.OldID.String()),
+					i18n.BoundStr("new", rec.NewID.String())))
+			}
+		}
+		for _, warn := range warnings {
+			sug := warn.SuggestedID
+			if sug == "" {
+				sug = "new-node-id"
+			}
+			_, _ = fmt.Fprintln(w, loc.T(
+				i18n.KeyCLIHostsStaleIDWarn,
+				i18n.BoundStr("node", warn.Subject),
+				i18n.BoundStr("endpoint", warn.Endpoint),
+				i18n.BoundStr("suggested", sug),
+			))
+		}
 	})
 }
 
-// RenderResolvedTarget 输出 `hosts resolve` 的目标解析结果。
+// RenderRenameNodeResult 输出 `hosts rename-node` 的单次 CAS 原子重命名及级联重写结果。
+func RenderRenameNodeResult(rt *clikit.Runtime, res engine.RenameNodeResult, jsonOut bool) int {
+	type view struct {
+		OK                   bool                     `json:"ok"`
+		Action               string                   `json:"action"`
+		OldID                inventory.NodeID         `json:"old_id"`
+		NewID                inventory.NodeID         `json:"new_id"`
+		KeptOldAlias         bool                     `json:"kept_old_alias,omitzero"`
+		RewrittenJumpNodes   []inventory.NodeID       `json:"rewritten_jump_nodes,omitzero"`
+		RewrittenParentNodes []inventory.NodeID       `json:"rewritten_parent_nodes,omitzero"`
+		PolicyDriftWarnings  []domi18n.Message        `json:"policy_drift_warnings,omitzero"`
+		Revision             engine.Revision          `json:"revision"`
+		Durability           engine.DurabilityOutcome `json:"durability"`
+	}
+	v := view{
+		OK:                   true,
+		Action:               "rename_node",
+		OldID:                res.OldID(),
+		NewID:                res.NewID(),
+		KeptOldAlias:         res.KeptOldAlias(),
+		RewrittenJumpNodes:   res.RewrittenJumpNodes(),
+		RewrittenParentNodes: res.RewrittenParentNodes(),
+		PolicyDriftWarnings:  res.PolicyDriftWarnings(),
+		Revision:             res.Mutation().Revision(),
+		Durability:           res.Mutation().Durability(),
+	}
+	loc := rt.Loc()
+	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
+		_, _ = fmt.Fprintln(w, loc.T(
+			i18n.KeyCLIHostsRenameOK,
+			i18n.BoundStr("old", v.OldID.String()),
+			i18n.BoundStr("new", v.NewID.String()),
+			i18n.BoundStr("rev", v.Revision.String()),
+			i18n.Int("jumps", len(v.RewrittenJumpNodes)),
+			i18n.Int("parents", len(v.RewrittenParentNodes)),
+			i18n.Bool("kept_alias", v.KeptOldAlias),
+		))
+		for range v.PolicyDriftWarnings {
+			_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIHostsPolicyDriftWarn,
+				i18n.BoundStr("old", v.OldID.String()),
+				i18n.BoundStr("new", v.NewID.String())))
+		}
+	})
+}
+
+// RenameNodeFlags 承载 `hosts rename-node` 解析后的强类型参数。
+type RenameNodeFlags struct {
+	Common      clikit.CommonFlags
+	KeepAlias   bool
+	CascadeRefs bool
+	StrictDrift bool
+	ExpRevRaw   string
+	Pos         []string
+}
+
+// ParseRenameNodeFlags 解析 `xops hosts rename-node <old-id> <new-id>` 标志（默认 CascadeRefs=true）。
+func ParseRenameNodeFlags(args []string) (RenameNodeFlags, error) {
+	f := RenameNodeFlags{CascadeRefs: true}
+	err := ParseLongFlags(args, &f.Common, func(cur *clikit.FlagCursor, tok string) error {
+		if strings.HasPrefix(tok, "--") {
+			name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
+			switch name {
+			case "keep-alias":
+				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+				f.KeepAlias = v
+				return pErr
+			case "cascade-refs":
+				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+				f.CascadeRefs = v
+				return pErr
+			case "strict-policy-drift":
+				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
+				f.StrictDrift = v
+				return pErr
+			case "expected-revision":
+				val, pErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
+				f.ExpRevRaw = val
+				return pErr
+			default:
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+			}
+		}
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+		}
+		f.Pos = append(f.Pos, tok)
+		return nil
+	})
+	return f, err
+}
+
+// RequireInventoryNodeManageClient 断言 runner 具备按别名查资产与原子重命名节点能力。
+func RequireInventoryNodeManageClient(runner clikit.SessionRunner) (clikit.InventoryNodeManageClient, error) {
+	c, ok := runner.(clikit.InventoryNodeManageClient)
+	if !ok {
+		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "InventoryNodeManageClient"))
+	}
+	return c, nil
+}
+
+// RenderResolvedTarget 输出 `hosts resolve` 的目标解析结果（含四级解析溯源轨迹）。
 func RenderResolvedTarget(rt *clikit.Runtime, res engine.ResolvedTarget, jsonOut bool) int {
 	targetHop, _ := res.Plan().Target()
 	type view struct {
-		OK         bool   `json:"ok"`
-		NodeID     string `json:"node_id"`
-		Origin     string `json:"origin"`
-		Endpoint   string `json:"endpoint"`
-		HopCount   int    `json:"hop_count"`
-		PlanDigest string `json:"plan_digest"`
+		OK         bool                                         `json:"ok"`
+		NodeID     string                                       `json:"node_id"`
+		Origin     string                                       `json:"origin"`
+		Endpoint   string                                       `json:"endpoint"`
+		HopCount   int                                          `json:"hop_count"`
+		PlanDigest string                                       `json:"plan_digest"`
+		Trace      algebraic.Option[domdns.ResolutionTraceView] `json:"trace,omitzero"`
+	}
+	var traceOpt algebraic.Option[domdns.ResolutionTraceView]
+	if tr := res.Trace(); tr.IsValid() {
+		traceOpt = algebraic.Some(tr.ToView())
 	}
 	v := view{
 		OK:         true,
@@ -63,6 +201,7 @@ func RenderResolvedTarget(rt *clikit.Runtime, res engine.ResolvedTarget, jsonOut
 		Endpoint:   targetHop.Endpoint().String(),
 		HopCount:   res.Plan().Len(),
 		PlanDigest: res.Plan().PlanDigest().String(),
+		Trace:      traceOpt,
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
@@ -74,6 +213,9 @@ func RenderResolvedTarget(rt *clikit.Runtime, res engine.ResolvedTarget, jsonOut
 			i18n.Int("hops", v.HopCount),
 			i18n.Str("digest", v.PlanDigest),
 		))
+		if line := FormatResolutionTraceLine(res.Trace()); line != "" {
+			_, _ = fmt.Fprintln(w, line)
+		}
 	})
 }
 

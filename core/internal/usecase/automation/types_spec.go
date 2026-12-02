@@ -35,6 +35,7 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -103,6 +104,8 @@ type NodeStreamFactory func(nodeID inventory.NodeID, traceID security.TraceID, o
 // TargetNodeSpec 是构造不可变目标节点快照 TargetNode 的显式入参规格。
 type TargetNodeSpec struct {
 	NodeID               inventory.NodeID
+	PolicySubjects       []string
+	Aliases              []inventory.Alias
 	Plan                 plan.SealedConnectionPlan
 	Tags                 []inventory.Tag
 	DefaultProfile       algebraic.Option[execution.LaunchProfile]
@@ -110,12 +113,14 @@ type TargetNodeSpec struct {
 	PrivilegePasswordRef algebraic.Option[secret.Ref]
 }
 
-// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、标签、节点默认启动配置与提权策略）；零值恒无效。
+// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、策略求值主体、标签、节点默认启动配置与提权策略）；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
 type TargetNode struct {
 	nodeID               inventory.NodeID
+	policySubjects       []string
+	aliases              []inventory.Alias
 	plan                 plan.SealedConnectionPlan
 	tags                 []inventory.Tag
 	defaultProfile       algebraic.Option[execution.LaunchProfile]
@@ -142,8 +147,12 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if err != nil {
 		return TargetNode{}, err
 	}
+	aliases := canonicalizeValidTargetAliases(spec.Aliases)
+	subjects := autoplan.CanonicalizePolicySubjects(spec.NodeID, spec.PolicySubjects)
 	return TargetNode{
 		nodeID:               spec.NodeID,
+		policySubjects:       subjects,
+		aliases:              aliases,
 		plan:                 spec.Plan,
 		tags:                 tags,
 		defaultProfile:       spec.DefaultProfile,
@@ -153,10 +162,27 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	}, nil
 }
 
+func canonicalizeValidTargetAliases(in []inventory.Alias) []inventory.Alias {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]inventory.Alias, 0, len(in))
+	for _, a := range in {
+		if a.IsValid() {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // IsValid / IsZero / 只读访问器（零值恒无效并失败关闭）。
 func (t TargetNode) IsValid() bool                   { return t.valid && t.nodeID.IsValid() && t.plan.IsValid() }
 func (t TargetNode) IsZero() bool                    { return !t.IsValid() }
 func (t TargetNode) NodeID() inventory.NodeID        { return t.nodeID }
+func (t TargetNode) PolicySubjects() []string        { return slices.Clone(t.policySubjects) }
 func (t TargetNode) Plan() plan.SealedConnectionPlan { return t.plan }
 func (t TargetNode) Tags() []inventory.Tag           { return slices.Clone(t.tags) }
 func (t TargetNode) DefaultProfile() algebraic.Option[execution.LaunchProfile] {
@@ -174,8 +200,9 @@ func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
 type BatchExecRequest struct {
 	Targets                 []TargetNode
 	Selector                algebraic.Option[playbook.TargetSelector]
+	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：统一四级选择器与零 DNS 排除请求（优先于 Selector）
 	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
 	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
 	ExcludeNodes            []inventory.NodeID
 	ExcludeTags             []inventory.Tag
@@ -341,8 +368,9 @@ func (r BatchExecReport) CanonicalJSON() ([]byte, error) {
 type PlaybookRequest struct {
 	Playbook                playbook.Playbook
 	Targets                 []TargetNode
+	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：CLI/MCP 显式目标与排除覆写请求（强制叠加 Playbook 内置排除）
 	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 CanonicalResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行主机名规范化（零值 false；MCP/DisallowForwardAgent 下强制 false）
 	AllowFullAdHocTier4     bool // 可选：允许非 IP AdHoc 受 OpenSSH 全量 Tier-4 升级（零值 false；MCP/DisallowForwardAgent 下强制 false）
 	DefaultProfile          algebraic.Option[execution.LaunchProfile]
 	Privilege               algebraic.Option[inventory.PrivilegePolicy]

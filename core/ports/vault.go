@@ -268,11 +268,6 @@ func (r SSHFPRecord) Equal(o SSHFPRecord) bool {
 	return r.IsValid() && o.IsValid() && r.s.Algorithm == o.s.Algorithm && r.s.FingerprintType == o.s.FingerprintType && r.s.Authenticated == o.s.Authenticated && bytes.Equal(r.s.Digest, o.s.Digest)
 }
 
-// SSHFPLookupPort 定义 DNS SSHFP 记录只读查询出站端口（由 internal/host/sys 实现并注入 sshnet/hostkey）。
-type SSHFPLookupPort interface {
-	LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) ([]SSHFPRecord, error)
-}
-
 // HostTrustStatus 表示远端主机密钥核验状态枚举；零值 HostTrustStatusInvalid 恒拒绝。
 //
 //xops:opaque

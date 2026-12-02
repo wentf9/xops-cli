@@ -14,6 +14,12 @@ type HopParts struct {
 	Port            uint16
 }
 
+// ParseManagedOriginalHostRaw 校验并构造已命中托管资产索引的节点/主机符号名原始主机规格：
+// 统一复用 ParseOriginalHostRaw（其与 invgraph 共享单一权威字符集边界，对短十进制编号别名如 "2"/"39"/"10039" 恒返回 CanonicalHost=None）。
+func ParseManagedOriginalHostRaw(raw string, baseErr error) (string, algebraic.Option[netaddr.CanonicalHost], error) {
+	return ParseOriginalHostRaw(raw, baseErr)
+}
+
 // ParseOriginalHostRaw 校验并规范化原始主机名、IP 或 OpenSSH 别名，同时返回可选的 CanonicalHost。
 func ParseOriginalHostRaw(raw string, baseErr error) (string, algebraic.Option[netaddr.CanonicalHost], error) {
 	var none algebraic.Option[netaddr.CanonicalHost]

@@ -188,8 +188,8 @@ func TestKnownHostsDB_RecordHostKeyWithHashPerCallAndFallbackEntropy(t *testing.
 func TestKnownHostsDB_VerifyHostKeyDNSPolicyModes(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
-	sshfp := sim.NewSimSSHFPLookup()
-	db, _ := newTestDB(t, func(cfg *hostkey.Config) { cfg.SSHFPLookup = sshfp })
+	sshfp := sim.NewSimDNSResolver(nil)
+	db, _ := newTestDB(t, func(cfg *hostkey.Config) { cfg.DNSResolver = sshfp })
 	ep := tck.MustEndpoint(t, "dns-policy.example.test", 22)
 	key := makeRealBlobKey(t, "ssh-ed25519", []byte("dns-policy-ed25519-blob"), "")
 	sum := sha256.Sum256(key.WireBlob())
@@ -281,8 +281,8 @@ func TestEvaluateSSHFPRecords_PerAlgorithmAntiDowngrade(t *testing.T) {
 	}
 
 	// 5. 端到端 KnownHostsDB.VerifyHostKeyWithPolicy 验证跨算法放行与同算法降级拦截。
-	sshfp := sim.NewSimSSHFPLookup()
-	db, _ := newTestDB(t, func(cfg *hostkey.Config) { cfg.SSHFPLookup = sshfp })
+	sshfp := sim.NewSimDNSResolver(nil)
+	db, _ := newTestDB(t, func(cfg *hostkey.Config) { cfg.DNSResolver = sshfp })
 	ep := tck.MustEndpoint(t, "multi-algo.example.test", 22)
 	reqRSA, _ := ports.NewHostTrustRequest(ports.HostTrustRequestSpec{
 		Endpoint: ep, Presented: rsaKey, Mode: option.StrictHostKeyCheckingYes,
@@ -296,5 +296,28 @@ func TestEvaluateSSHFPRecords_PerAlgorithmAntiDowngrade(t *testing.T) {
 	chkDowngrade, err := db.VerifyHostKeyWithPolicy(ctx, reqRSA, option.UnsetKnownHostsList(), option.VerifyHostKeyDNSYes)
 	if err != nil || chkDowngrade.Status() != ports.HostTrustMismatch {
 		t.Fatalf("KnownHostsDB 同算法 RSA SHA-256 + RSA SHA-1 降级须返回 Mismatch，实际 (%v, %v)", chkDowngrade.Status(), err)
+	}
+}
+
+// TestKnownHostsDB_HandlesVerifyHostKeyDNS 验证 KnownHostsDB 仅在有效初始化且注入 DNSResolver 时声明接管 SSHFP 核验。
+func TestKnownHostsDB_HandlesVerifyHostKeyDNS(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	var nilDB *hostkey.KnownHostsDB
+	if nilDB.HandlesVerifyHostKeyDNS() {
+		t.Fatal("nil KnownHostsDB 不得声明支持 VerifyHostKeyDNS")
+	}
+	var zeroDB hostkey.KnownHostsDB
+	if zeroDB.HandlesVerifyHostKeyDNS() {
+		t.Fatal("零值 KnownHostsDB 不得声明支持 VerifyHostKeyDNS")
+	}
+	dbNoDNS, _ := newTestDB(t, nil)
+	if dbNoDNS.HandlesVerifyHostKeyDNS() {
+		t.Fatal("未注入 DNSResolver 的 KnownHostsDB 必须返回 HandlesVerifyHostKeyDNS() == false")
+	}
+	dbWithDNS, _ := newTestDB(t, func(cfg *hostkey.Config) {
+		cfg.DNSResolver = sim.NewSimDNSResolver(nil)
+	})
+	if !dbWithDNS.HandlesVerifyHostKeyDNS() {
+		t.Fatal("已注入 DNSResolver 的 KnownHostsDB 必须返回 HandlesVerifyHostKeyDNS() == true")
 	}
 }

@@ -32,6 +32,12 @@ func (o OriginKind) IsValid() bool { return o >= OriginManaged && o <= OriginAdH
 func (o OriginKind) AllowsFullOpenSSHConfig() bool {
 	return o == OriginOpenSSHVirtual || o == OriginOpenSSHDerived
 }
+
+// IsPersistedInventory 报告来源类别是否为持久化存储于 config.yaml 的受管资产节点（OriginManaged 或 OriginOpenSSHDerived），
+// 作为全仓护栏、别名、批量执行、SCP 去重与探测回写的单一权威判定源。
+func (o OriginKind) IsPersistedInventory() bool {
+	return o == OriginManaged || o == OriginOpenSSHDerived
+}
 func (o OriginKind) String() string {
 	return optparse.EnumName(uint8(o), "managed", "openssh_virtual", "openssh_derived", "ad_hoc")
 }
@@ -125,7 +131,11 @@ func ResolveEffectivePolicyWithOriginalHostOptions(origin OriginKind, originalHo
 	if !allowsFullTier4(origin, opts) {
 		t4 = t4.FilterForNonOpenSSHOrigin()
 	}
-	merged := applyEffectiveGates(origin, FoldOptionLayers(t1, t2, t3, t4, DefaultOptionLayer()))
+	// OriginManaged 仅当节点自身 Tier-2（node.options）显式开启 CanonicalizeHostname（yes/always）时放行规范化；
+	// Tier-1 CLI、Tier-3 全局与 Tier-4 ~/.ssh/config 绝不隐式开启托管节点域名规范化。
+	t2Canon, hasT2Canon := t2.CanonicalizeHostname().Get()
+	allowManagedCanon := hasT2Canon && t2Canon.IsEnabled()
+	merged := applyEffectiveGates(origin, allowManagedCanon, FoldOptionLayers(t1, t2, t3, t4, DefaultOptionLayer()))
 	resolvedEP, err := resolveEffectiveEndpoint(originalHost, defaultPort, merged)
 	if err != nil {
 		return EffectivePolicy{}, err
@@ -144,8 +154,10 @@ func allowsFullTier4(origin OriginKind, opts PolicyResolveOptions) bool {
 	return origin.AllowsFullOpenSSHConfig() || (origin == OriginAdHoc && opts.AllowFullAdHocTier4)
 }
 
-func applyEffectiveGates(origin OriginKind, merged OptionLayer) OptionLayer {
-	if origin == OriginManaged {
+func applyEffectiveGates(origin OriginKind, allowManagedCanon bool, merged OptionLayer) OptionLayer {
+	// OriginManaged 严禁由 Tier-1 CLI、Tier-3 全局 options 或 Tier-4 ~/.ssh/config 隐式开启 CanonicalizeHostname，
+	// 仅当节点自身 Tier-2（node.options）显式开启且生效模式仍为启用时放行规范化，否则全部 Canonicalize* 字段钳位归零。
+	if origin == OriginManaged && (!allowManagedCanon || !merged.canon.mode.OrElse(CanonicalizeNo).IsEnabled()) {
 		merged.canon = DefaultOptionLayer().canon
 	}
 	if !merged.sf.plc.OrElse(false) {

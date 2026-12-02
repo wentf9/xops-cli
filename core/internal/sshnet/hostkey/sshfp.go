@@ -19,21 +19,21 @@ const (
 	sshfpMismatch
 )
 
-// verifyViaSSHFP 协作 ports.SSHFPLookupPort 校验 DNSSEC 已认证（Authenticated==true）的 SSHFP 记录：
+// verifyViaSSHFP 协作 ports.DNSResolverPort 校验 DNSSEC 已认证（Authenticated==true）的 SSHFP 记录：
 //   - IP 字面量不执行 DNS SSHFP 查询（遵循 RFC 4255）；
 //   - 委托单源 EvaluateSSHFPRecords 执行按公钥算法粒度的 SHA-256 防降级与冲突裁决。
 func (db *KnownHostsDB) verifyViaSSHFP(ctx context.Context, host netaddr.CanonicalHost, key ports.PublicKeyInfo) (sshfpVerdict, error) {
 	if host.IsIP() {
 		return sshfpNone, nil
 	}
-	recs, err := db.sshfpLookup.LookupSSHFP(ctx, host)
+	res, err := db.dnsResolver.LookupSSHFP(ctx, host)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
 			return sshfpNone, nil
 		}
 		return sshfpNone, err
 	}
-	matched, _, mismatch := EvaluateSSHFPRecords(key, recs)
+	matched, _, mismatch := EvaluateSSHFPRecords(key, res.Records())
 	if matched {
 		return sshfpMatched, nil
 	}

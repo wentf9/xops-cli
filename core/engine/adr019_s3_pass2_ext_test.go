@@ -93,7 +93,7 @@ func TestEngine_S3Pass2_CustomForwardAgentPropagationAndDNSFlags(t *testing.T) {
 	auditSink, _ := auditClust.NewSinkFromEntropy(rng.Fork())
 	var emptyGraph inventory.Graph
 	invStore, _ := sim.NewSimInventoryStore(emptyGraph)
-	resolver := sim.NewSimCanonicalResolver(clk)
+	resolver := sim.NewSimDNSResolver(clk)
 	resolver.SetHost("app.corp.example", "198.51.100.77")
 	capDial := &agentCaptureDialer{inner: sim.NewSimDialer(clk, rng.Fork())}
 
@@ -122,19 +122,19 @@ func TestEngine_S3Pass2_CustomForwardAgentPropagationAndDNSFlags(t *testing.T) {
 	gCfg.ApprovalThreshold = security.RiskDangerous
 	var zeroID ports.LocalIdentityInfo
 	eng, err := engine.New(engine.Config{
-		Profile:           engine.PolicyProfileDirectOperator,
-		Guardrail:         gCfg,
-		Clock:             clk,
-		Entropy:           rng.Fork(),
-		AuditSink:         auditSink,
-		ScopedFS:          sim.NewSimScopedRootFS(clk),
-		HostTrust:         sim.NewSimHostTrust(),
-		Env:               sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroID),
-		OpenSSH:           openSSH,
-		CanonicalResolver: resolver,
-		InventoryStore:    invStore,
-		Forwarder:         sim.NewSimForwarder(),
-		Dialer:            capDial,
+		Profile:        engine.PolicyProfileDirectOperator,
+		Guardrail:      gCfg,
+		Clock:          clk,
+		Entropy:        rng.Fork(),
+		AuditSink:      auditSink,
+		ScopedFS:       sim.NewSimScopedRootFS(clk),
+		HostTrust:      sim.NewSimHostTrust(),
+		Env:            sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroID),
+		OpenSSH:        openSSH,
+		DNSResolver:    resolver,
+		InventoryStore: invStore,
+		Forwarder:      sim.NewSimForwarder(),
+		Dialer:         capDial,
 	})
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -186,7 +186,7 @@ func assertCustomForwardAgentPropagated(t *testing.T, ctx context.Context, eng *
 	}
 }
 
-func assertAllowDNSResolveFlags(t *testing.T, ctx context.Context, eng *engine.Engine, resolver *sim.SimCanonicalResolver) {
+func assertAllowDNSResolveFlags(t *testing.T, ctx context.Context, eng *engine.Engine, resolver *sim.SimDNSResolver) {
 	t.Helper()
 	// 3. Carbon P1-5：AllowDNSResolve 零值 false -> 0 DNS；置 true 后 Exec 与 RunPlaybook 均触发规范化。
 	if _, err := eng.Exec(ctx, engine.ExecRequest{TargetSpec: "app", Command: "id"}); err != nil {

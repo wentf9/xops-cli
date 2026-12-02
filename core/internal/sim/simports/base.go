@@ -2,7 +2,7 @@
 //   - 存储、日志与导入仿真：InventoryStore、JournalStore、FormatImporter；
 //   - 签名与主机信任仿真：KeySigner、HostTrust；
 //   - 扩展会话与系统端口仿真：SSHAgent、ShellProbe、Forwarder、ProcessPort、RemoteSession；
-//   - OpenSSH 规范化解析与诊断仿真：CanonicalResolver、DiagnosticSink、OpenSSHConfigSource；
+//   - 统一 DNS、诊断与 OpenSSH 仿真：DNSResolver、DiagnosticSink、OpenSSHConfigSource；
 //   - 虚拟时钟、终端与文件系统仿真：Clock、TerminalPort、OperatorReadFS、RemoteFS；
 //   - 多凭据库控制面路由仿真：VaultControlRouter。
 //

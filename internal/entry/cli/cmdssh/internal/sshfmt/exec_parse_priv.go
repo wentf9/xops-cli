@@ -69,7 +69,7 @@ func parseExecPrivFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq boo
 }
 
 func finalizeExecArgs(out ExecArgs) (ExecArgs, error) {
-	if !out.IsBatch() && len(out.Targets) == 0 {
+	if !out.HasInclusionSelector() {
 		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecMissingTarget)
 	}
 	if out.HasShell {
@@ -94,18 +94,16 @@ func finalizeExecArgs(out ExecArgs) (ExecArgs, error) {
 	return out, nil
 }
 
-func appendParsedNodeIDs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.NodeID) error {
+func appendParsedTargetExprs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]string) error {
 	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
 	if err != nil {
 		return err
 	}
-	for _, item := range clikit.SplitCSV(raw) {
-		id, err := inventory.ParseNodeID(item)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))
-		}
-		*dst = append(*dst, id)
+	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+	if err != nil {
+		return err
 	}
+	*dst = append(*dst, items...)
 	return nil
 }
 
@@ -114,7 +112,11 @@ func appendParsedTags(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool
 	if err != nil {
 		return err
 	}
-	for _, item := range clikit.SplitCSV(raw) {
+	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
 		tag, err := inventory.ParseTag(item)
 		if err != nil {
 			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))

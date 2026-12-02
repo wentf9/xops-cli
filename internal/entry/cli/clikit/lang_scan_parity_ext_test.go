@@ -216,6 +216,18 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantLocale: domi18n.LocaleZh,
 		},
 		{
+			name:       "hosts_update_node_new_id_consumes_json_and_bool_preserves_lang",
+			args:       []string{"hosts", "update-node", "--id", "n1", "--new-id", "--json", "--sync-id", "--keep-alias", "--lang", "zh"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "hosts_rename_node_bools_preserve_json_and_lang",
+			args:       []string{"hosts", "rename-node", "--keep-alias", "--cascade-refs", "--json", "--lang=zh", "old1", "new1"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
 			name:     "creds_rewrap_mode_keyfile_kdf_consume_json",
 			args:     []string{"creds", "rewrap", "--mode", "--json", "--key-file", "--json", "--kdf-time", "--json"},
 			wantJSON: false,
@@ -246,6 +258,30 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			args:       []string{"doctor", "--fix", "--dry-run", "--store", "offline", "--class", "permissions,vault_prune", "--json", "--lang=zh"},
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleZh,
+		},
+		// 14. 统一 DNS 解析层：--dns-server 消费服务器列表值且不拦截远端命令参数；hosts resolve --no-dns 为布尔标志
+		{
+			name:     "global_dns_server_consumes_json_token",
+			args:     []string{"--dns-server", "--json", "ssh", "web"},
+			wantJSON: false,
+		},
+		{
+			name:       "global_dns_server_does_not_hijack_remote_ssh_flags",
+			args:       []string{"--dns-server", "10.0.0.53", "ssh", "web", "echo", "--json", "--lang=zh"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:       "ssh_subcommand_dns_server_preserves_lang_and_ignores_remote_json",
+			args:       []string{"ssh", "--dns-server", "10.0.0.53", "--lang=zh", "web", "echo", "--json"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "hosts_resolve_no_dns_boolean_flag",
+			args:       []string{"hosts", "resolve", "--no-dns", "--json", "web"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
 		},
 	}
 

@@ -169,11 +169,12 @@ func validateHopSpecInput(in HopSpecInput) error {
 }
 
 // validateFrozenCanonical 强制 E1 冻结规范化跨字段安全不变量：
-//  1. OriginManaged 严格禁止冻结 CanonicalHost 或 ResolvedEndpoint（托管资产不得偏离登记 Endpoint）；
+//  1. 仅当 Endpoint.Host() 为 DNS 主机名时允许携带冻结 CanonicalHost / ResolvedEndpoint（IP 字面量终点严禁携带规范化域名或替换拨号 IP）；
 //  2. CanonicalHost 非空时必须为合法 DNS FQDN（禁止 IP 字面量）；
 //  3. ResolvedEndpoint 非空时必须成对存在 CanonicalHost、其主机必须为解析后 IP 且端口严格等于 Endpoint.Port()。
+//     （OriginManaged 仅在节点级 Tier-2 显式开启规范化时方能产出合法冻结字段。）
 func validateFrozenCanonical(
-	origin option.OriginKind,
+	_ option.OriginKind,
 	endpoint netaddr.Endpoint,
 	canonicalHost algebraic.Option[netaddr.CanonicalHost],
 	resolvedEndpoint algebraic.Option[netaddr.Endpoint],
@@ -183,7 +184,7 @@ func validateFrozenCanonical(
 	if !hasCH && !hasRE {
 		return nil
 	}
-	if origin == option.OriginManaged {
+	if !endpoint.Host().IsDNS() {
 		return domi18n.EF(ErrInvalidHopSpec, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "canonical_host"))
 	}
 	if hasCH && (!ch.IsValid() || !ch.IsDNS()) {
@@ -196,7 +197,7 @@ func validateFrozenCanonical(
 }
 
 func isValidFrozenCanonical(
-	origin option.OriginKind,
+	_ option.OriginKind,
 	endpoint netaddr.Endpoint,
 	canonicalHost algebraic.Option[netaddr.CanonicalHost],
 	resolvedEndpoint algebraic.Option[netaddr.Endpoint],
@@ -206,7 +207,7 @@ func isValidFrozenCanonical(
 	if !hasCH && !hasRE {
 		return true
 	}
-	if origin == option.OriginManaged {
+	if !endpoint.Host().IsDNS() {
 		return false
 	}
 	if hasCH && (!ch.IsValid() || !ch.IsDNS()) {

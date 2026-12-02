@@ -233,6 +233,47 @@ func (s TargetSelector) Matches(id inventory.NodeID, nodeTags []inventory.Tag) b
 	return byNode || anyTagInSorted(nodeTags, s.tags)
 }
 
+// MatchesNode 判定托管节点（同时考量规范 NodeID、全部 Node.Aliases 与 Tags）是否命中选择器并满足排除规则；
+// 作为批量执行、Playbook、hosts probe 与批量 SCP 的唯一选择器匹配真相源（SSOT），零值失败关闭返回 false。
+func (s TargetSelector) MatchesNode(node inventory.Node) bool {
+	if !s.IsValid() || !node.IsValid() {
+		return false
+	}
+	return s.MatchesNodeWithAliases(node.ID(), node.Aliases(), node.Tags())
+}
+
+// MatchesNodeWithAliases 按规范 NodeID、可选节点别名集合与标签集合执行统一选择器与排除判定。
+func (s TargetSelector) MatchesNodeWithAliases(id inventory.NodeID, aliases []inventory.Alias, tags []inventory.Tag) bool {
+	if !s.IsValid() || !id.IsValid() {
+		return false
+	}
+	if idOrAliasesInSorted(id, aliases, s.excludeNodes) || anyTagInSorted(tags, s.excludeTags) {
+		return false
+	}
+	if s.all {
+		return true
+	}
+	return idOrAliasesInSorted(id, aliases, s.nodes) || anyTagInSorted(tags, s.tags)
+}
+
+func idOrAliasesInSorted(id inventory.NodeID, aliases []inventory.Alias, sorted []inventory.NodeID) bool {
+	if len(sorted) == 0 {
+		return false
+	}
+	if _, found := slices.BinarySearchFunc(sorted, id, inventory.NodeID.Compare); found {
+		return true
+	}
+	for _, a := range aliases {
+		aStr := a.String()
+		if _, found := slices.BinarySearchFunc(sorted, aStr, func(cand inventory.NodeID, target string) int {
+			return cmp.Compare(cand.String(), target)
+		}); found {
+			return true
+		}
+	}
+	return false
+}
+
 func anyTagInSorted(candidates, sorted []inventory.Tag) bool {
 	if len(candidates) == 0 || len(sorted) == 0 {
 		return false

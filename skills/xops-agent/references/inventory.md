@@ -33,7 +33,7 @@ Always pass `--expected-revision <rev>` from a prior `list`/`get` when avoiding 
 ```bash
 # Host (--alias / --aliases accept comma-separated multi-alias lists -> Host.aliases)
 xops hosts create-host --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --json
-xops hosts update-host --id h-web1 --address 192.0.2.11:22 --expected-revision <rev> --json
+xops hosts update-host --id h-web1 --address 192.0.2.11:22 [--sync-node-ids] --expected-revision <rev> --json
 xops hosts delete-host h-web1 --expected-revision <rev> --json
 
 # Identity (--auth-kind: agent | password | private_key)
@@ -53,11 +53,13 @@ xops hosts create-node --id web-01 --host h-web1 --identity id-key \
   --dialect posix --interpreter bash --login disabled \
   --privilege auto --priv-password-ref offline/web01-sudo --json
 xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --verify --json
-xops hosts update-node --id web-01 --host h-web1 --identity id-key \
+xops hosts update-node --id web-01 [--new-id web-02 | --sync-id] [--keep-alias] [--cascade-refs] --host h-web1 --identity id-key \
   --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets --json
+xops hosts rename-node bastion gw-01 [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] --expected-revision <rev> --json
 xops hosts delete-node web-01 --delete-unused-secrets --json
 ```
 
+- **Identifier & Schema SSOT (`INV-ID1` / `INV-E2`)**: Bare IP literals (`10.0.0.1`, `::1`, `127.1`) are forbidden as `HostID`/`IdentityID`/`NodeID`/`Alias`; `nodes.<id>.options` forbids redundant `hostname`/`port`/`user`/`proxy` (configure `host`, `identity`, `node.proxy`). CLI `--remember` without `--alias` allocates location-independent `node-<8hex>`. Under `strict_agent` (MCP), `rename_node` and `sync_derived_node_ids` fail closed (`ErrScopeEscalated`) if renaming weakens `policy.guardrail.node_overrides` protection; CLI reports `policy_drift_warnings`. `hosts get`, `hosts probe`, `exec`, `playbook`, and batch `scp` all resolve `Node.Aliases` consistently.
 - CLI-only `--remember [--alias <name>]` on `ssh`/`scp`/`sftp` saves a verified ad-hoc/OpenSSH target as a managed node after auth succeeds (zero plaintext password, refuses overwriting existing nodes, physically unavailable in MCP).
 
 - `Node.privilege` flags: `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`; rejected on `sudo`/`none`/`auto`).
@@ -86,6 +88,7 @@ cat ./hosts.csv | xops config import --format csv --stdin --json
 ## Four-Layer OpenSSH Option Precedence (57 Options)
 
 `Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults, folding all **57 supported OpenSSH options** (including the 5 `Canonicalize*` directives and 4-state `ForwardAgent`).
+- **Managed node matching**: Target resolution checks node ID / alias first, then falls back to exact `(CanonicalHost, Port)` (`INV-E2`) or `Host` ID/alias plus optional user (`user@` / `-l` / `-p`). A unique match resolves as the saved managed node (reusing its Vault auth, `ProxyJump`, options, privilege, and tags); multiple matches fail closed with `invalid_params` (`ErrAmbiguousTarget`) listing all candidate node IDs; mismatched user or port falls back to `openssh_virtual`/`ad_hoc` without leaking credentials.
 - **3-state `INV-D2` filtering**: `openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc` (`AllowFullAdHocTier4=true`) inherit full Tier-4 options (with two-pass DNS `CanonicalizeHostname` when DNS resolution is enabled, such as `xops ssh` or `xops hosts resolve --resolve-dns`). `managed` nodes and MCP `ad_hoc` (`AllowFullAdHocTier4=false`, `AllowDNSResolve=false`, blocking bare-host upgrade to `openssh_virtual`) inherit only transport & mux options from Tier-4. Pass `-F none` to disable Tier-4.
 
 ## Vault Lifecycle & Zero-Plaintext Rules (`xops creds` / `xops vault`)

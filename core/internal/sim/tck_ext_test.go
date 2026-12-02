@@ -14,7 +14,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
@@ -90,6 +89,29 @@ func TestSim_TCK_StoreAndConfig(t *testing.T) {
 	})
 
 	t.Run("OpenSSHConfigSource", runOpenSSHConfigTCK)
+	t.Run("DNSResolver", runDNSResolverTCK)
+}
+
+func runDNSResolverTCK(t *testing.T) {
+	tck.RunDNSResolverSuite(t, tck.DNSResolverFixture{
+		NewResolver: func(*testing.T) ports.DNSResolverPort {
+			r := sim.NewSimDNSResolver(sim.NewSimClock(tck.BaseTime()))
+			r.SetCustomHost("app.corp.internal", "10.20.0.1", "2001:db8::10")
+			r.SetCustomCNAME("alias.corp.internal", "app.corp.internal")
+			fp, _ := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{
+				Algorithm: 4, FingerprintType: 2, Digest: make([]byte, 32), Authenticated: true,
+			})
+			r.SetCustomSSHFP("app.corp.internal", fp)
+			return r
+		},
+		KnownHost:     "app.corp.internal",
+		ExpectIPv4:    true,
+		ExpectIPv6:    true,
+		CNAMEAlias:    "alias.corp.internal",
+		ExpectedCNAME: "app.corp.internal",
+		UnknownHost:   "missing.corp.internal",
+		SSHFPHost:     "app.corp.internal",
+	})
 }
 
 func runJournalStoreTCK(t *testing.T) {
@@ -498,21 +520,6 @@ func TestSim_TCK_SystemPorts(t *testing.T) {
 		})
 	})
 
-	t.Run("CanonicalResolver", func(t *testing.T) {
-		tck.RunCanonicalResolverSuite(t, tck.CanonicalResolverFixture{
-			NewResolver: func(*testing.T) ports.CanonicalResolverPort {
-				r := sim.NewSimCanonicalResolver(sim.NewSimClock(tck.BaseTime()))
-				r.SetHost("app.prod.internal", "10.20.0.10")
-				r.SetCNAME("app.alias.internal", "app.prod.internal")
-				return r
-			},
-			KnownHost:     "app.prod.internal",
-			CNAMEAlias:    "app.alias.internal",
-			ExpectedCNAME: "app.prod.internal",
-			UnknownHost:   "missing.prod.internal",
-		})
-	})
-
 	t.Run("DiagnosticSink", func(t *testing.T) {
 		tck.RunDiagnosticSinkSuite(t, tck.DiagnosticSinkFixture{
 			NewSink: func(*testing.T) (ports.DiagnosticSink, func() []ports.DiagnosticRecord) {
@@ -537,25 +544,6 @@ func runDownstreamPortsTCK(t *testing.T) {
 			return sim.NewSimEnvPort(map[string]string{"TERM": "xterm-256color"}, idInfo)
 		},
 		KnownKey: "TERM", ExpectedValue: "xterm-256color", MissingKey: "MISSING_VAR", ExpectIdentity: true,
-	})
-
-	host, err := netaddr.ParseCanonicalHost("sshfp.example.test")
-	if err != nil {
-		t.Fatalf("ParseCanonicalHost: %v", err)
-	}
-	rec, err := ports.NewSSHFPRecord(ports.SSHFPRecordSpec{
-		Algorithm: 4, FingerprintType: 2, Digest: bytes.Repeat([]byte{0xab}, 32), Authenticated: true,
-	})
-	if err != nil {
-		t.Fatalf("NewSSHFPRecord: %v", err)
-	}
-	tck.RunSSHFPLookupSuite(t, tck.SSHFPLookupFixture{
-		NewLookup: func(*testing.T) ports.SSHFPLookupPort {
-			lp := sim.NewSimSSHFPLookup()
-			lp.SetRecords(host, rec)
-			return lp
-		},
-		KnownHost: host, MinCount: 1,
 	})
 
 	tck.RunSSHAgentSuite(t, tck.SSHAgentFixture{

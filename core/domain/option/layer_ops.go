@@ -138,6 +138,42 @@ func (l OptionLayer) StripIntermediateHopOptions() OptionLayer {
 	return out
 }
 
+// WithoutEntityTargetAndProxyFields 剥离由托管资产主字段独占承载的 4 项字段（hostname、port、user、proxy），
+// 完整保留其余 52 项 OpenSSH 选项，供导入器、迁移器与 --remember 消除 node.options 冗余双写。
+func (l OptionLayer) WithoutEntityTargetAndProxyFields() OptionLayer {
+	out := l.clone()
+	out.host = algebraic.UnsetFirstWins[HostNameSpec]()
+	out.port = algebraic.UnsetFirstWins[uint16]()
+	out.user = algebraic.UnsetFirstWins[Username]()
+	out.proxy = nil
+	return out
+}
+
+// FirstNodeForbiddenOptionField 检测当前层是否包含托管节点 options 严禁设置的 4 项主字段之一
+// （hostname、port、user、非 ProxyUnset 的 proxy），按固定确定性顺序返回首个违规字段名。
+func (l OptionLayer) FirstNodeForbiddenOptionField() (string, bool) {
+	switch {
+	case l.host.IsSet():
+		return "hostname", true
+	case l.port.IsSet():
+		return "port", true
+	case l.user.IsSet():
+		return "user", true
+	case !isProxyUnsetOrNil(l.proxy):
+		return "proxy", true
+	default:
+		return "", false
+	}
+}
+
+func isProxyUnsetOrNil(route ProxyRoute) bool {
+	if route == nil {
+		return true
+	}
+	_, isUnset := route.(*ProxyUnset)
+	return isUnset
+}
+
 // Equal 判断两个 OptionLayer 是否代表同一总幺半群元素。
 func (l OptionLayer) Equal(o OptionLayer) bool {
 	return l.eqTMT(o) && l.eqAT(o) && l.canon.equal(o.canon) && l.sf.equal(o.sf)

@@ -7,11 +7,11 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -112,23 +112,28 @@ func (s *Service) runDoctor(ctx context.Context, req DoctorRequest, pending []in
 }
 
 func (s *Service) doctorCheckGraphTopology(ctx context.Context, g inventory.Graph, checkKeys bool, rep *DoctorReport) {
-	if dagRep, err := inventory.ValidateProxyDAG(g.Nodes(), s.doctorCheckOpenSSH(ctx, g, rep), s.maxJumpDepth); err != nil {
+	openSSHNodes := s.doctorCheckOpenSSH(ctx, g, rep)
+	if dagRep, err := inventory.ValidateProxyDAG(g.Nodes(), openSSHNodes, s.maxJumpDepth); err != nil {
 		addFinding(rep, DoctorSeverityError, "proxy_dag_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorProxyDAGInvalid), err)
 	} else {
 		rep.DAGMaxDepth = dagRep.MaxObservedDepth
 	}
-	if checkKeys {
-		s.doctorCheckPrivateKeys(ctx, g, rep)
+	for _, f := range invmutate.CollectDoctorGraphFindings(g, s.globalOptions.Proxy(), openSSHNodes) {
+		addFinding(rep, DoctorSeverityWarn, f.Code, f.Subject, f.Msg, nil)
 	}
-	for _, h := range g.Hosts() {
-		if len(g.FindHostReferences(h.ID())) == 0 {
-			addFinding(rep, DoctorSeverityInfo, "unused_host", h.ID().String(), domi18n.NewMessage(domi18n.KeyUCDoctorUnusedHost), nil)
-		}
+	for _, rf := range invmutate.InspectGraphPrivateKeysAndUnused(ctx, g, checkKeys, s.keySigner) {
+		addFinding(rep, mapRawDoctorSeverity(rf.Severity), rf.Code, rf.Subject, rf.Msg, rf.Cause)
 	}
-	for _, id := range g.Identities() {
-		if len(g.FindIdentityReferences(id.ID())) == 0 {
-			addFinding(rep, DoctorSeverityInfo, "unused_identity", id.ID().String(), domi18n.NewMessage(domi18n.KeyUCDoctorUnusedIdentity), nil)
-		}
+}
+
+func mapRawDoctorSeverity(sev uint8) DoctorSeverity {
+	switch sev {
+	case invmutate.DoctorSevError:
+		return DoctorSeverityError
+	case invmutate.DoctorSevWarn:
+		return DoctorSeverityWarn
+	default:
+		return DoctorSeverityInfo
 	}
 }
 
@@ -141,63 +146,18 @@ func (s *Service) doctorCheckOpenSSH(ctx context.Context, g inventory.Graph, rep
 		addFinding(rep, DoctorSeverityWarn, "openssh_source_error", "", domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHReadFailed), err)
 		return nil
 	}
-	managed := invresolve.IndexManagedNames(g.Nodes())
+	shadowKeys := invmutate.IndexOpenSSHShadowKeys(g)
 	for _, vh := range vhs {
-		if vh.IsValid() && managed[vh.Alias()] {
+		if vh.IsValid() && shadowKeys[vh.Alias()] {
 			addFinding(rep, DoctorSeverityWarn, "openssh_alias_shadowed", vh.Alias(), domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHAliasShadow), nil)
 		}
 	}
-	jns, err := invresolve.VirtualHostsToJumpNodes(vhs)
+	jns, err := invmutate.ExpandOpenSSHJumpNodesFromVirtualHosts(ctx, s.openSSH, vhs, s.globalOptions.Proxy(), g.Nodes())
 	if err != nil {
 		addFinding(rep, DoctorSeverityWarn, "openssh_jump_invalid", "", domi18n.NewMessage(domi18n.KeyUCDoctorOpenSSHJumpInvalid), err)
 		return nil
 	}
 	return jns
-}
-
-func (s *Service) doctorCheckPrivateKeys(ctx context.Context, g inventory.Graph, rep *DoctorReport) {
-	if s.keySigner == nil {
-		addFinding(rep, DoctorSeverityWarn, "key_signer_unavailable", "", domi18n.NewMessage(domi18n.KeyUCDoctorKeySignerUnavail), nil)
-		return
-	}
-	for _, id := range g.Identities() {
-		if err := s.inspectAuthPrivateKeys(ctx, id.ID().String(), id.Auth(), rep); err != nil {
-			addFinding(rep, DoctorSeverityError, "unknown_auth_method", id.ID().String(), domi18n.NewMessage(domi18n.KeyUCDoctorUnknownAuthMethod), err)
-		}
-	}
-}
-
-func (s *Service) inspectAuthPrivateKeys(ctx context.Context, ownerID string, auth inventory.AuthMethod, rep *DoctorReport) error {
-	switch v := auth.(type) {
-	case *inventory.AuthPrivateKey:
-		s.checkPrivateKeySet(ctx, ownerID, v, rep)
-	case *inventory.AuthComposite:
-		for _, sub := range v.Methods() {
-			if err := s.inspectAuthPrivateKeys(ctx, ownerID, sub, rep); err != nil {
-				return err
-			}
-		}
-	case *inventory.AuthPassword, *inventory.AuthAgent, *inventory.AuthKeyboardInteractive:
-	default:
-		return inventory.ErrInvalidAuthMethod
-	}
-	return nil
-}
-
-func (s *Service) checkPrivateKeySet(ctx context.Context, ownerID string, pk *inventory.AuthPrivateKey, rep *DoctorReport) {
-	pb, hasPB := pk.Passphrase().Get()
-	passOpt := invresolve.PickIf(hasPB, algebraic.Some(pb.PassphraseRef()), algebraic.None[secret.Ref]())
-	matched, inspected := !hasPB, false
-	for _, kp := range pk.KeyPaths().Slice() {
-		if fp, err := s.keySigner.InspectPrivateKeyFingerprint(ctx, kp, passOpt); err != nil {
-			addFinding(rep, DoctorSeverityError, "private_key_inspect_failed", ownerID, domi18n.NewMessage(domi18n.KeyUCDoctorPrivKeyInspectFail, domi18n.BoundStr("path", kp.String())), err)
-		} else {
-			inspected, matched = true, matched || (hasPB && fp.Equal(pb.KeyFingerprint()))
-		}
-	}
-	if hasPB && inspected && !matched {
-		addFinding(rep, DoctorSeverityError, "private_key_fingerprint_mismatch", ownerID, domi18n.NewMessage(domi18n.KeyUCDoctorPrivKeyFPMismatch), nil)
-	}
 }
 
 func addFinding(rep *DoctorReport, sev DoctorSeverity, code, subject string, msg domi18n.Message, cause error) {

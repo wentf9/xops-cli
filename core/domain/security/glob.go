@@ -20,3 +20,9 @@ func MatchGlob(pattern, target string) (bool, error) {
 func SanitizePromptText(raw string) string {
 	return secutil.SanitizePromptText(raw)
 }
+
+// IsValidNodeID 统一校验跨 NodeOverrides、OperationBinding 与 ScopeSnapshot 的节点标识符：
+// 允许长度 1..128 字节的有效可打印非空白 UTF-8，严格拒绝空白、控制字符与 Unicode Cf 格式/Bidi 字符。
+func IsValidNodeID(raw string) bool {
+	return secutil.IsValidNodeID(raw)
+}

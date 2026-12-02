@@ -96,6 +96,22 @@ mcp:
     # token_file: ~/.xops/mcp.token
     # token_env: XOPS_MCP_TOKEN
 
+# Top-level unified DNS configuration (precedence: --dns-server > XOPS_DNS_SERVERS > config.yaml dns > system DNS)
+dns:
+  servers:                        # Supports UDP (default :53), tcp://, tls:// (DoT, RFC 7858, optional #sni), https:// (DoH, RFC 8484)
+    - "10.0.0.53"
+    - "tls://1.1.1.1:853#cloudflare-dns.com"
+    - "https://dns.corp.internal/dns-query"
+  routes:                         # Split-horizon domain suffix routing (longest label-boundary suffix; authoritative fail-closed)
+    - suffix: corp.internal
+      servers:
+        - "10.10.0.53:53"
+  search_domains:                 # Applied only to single-label LookupIP queries (never CNAME or multi-label FQDNs)
+    - corp.internal
+  timeout: 3s                     # Per-query timeout in [100ms, 30s] (default 3s)
+  fallback_to_system: true        # Fallback to system DNS when global servers fail/NXDOMAIN (default true; never for matched routes)
+  trust_ad: false                 # Trust DNS AD=1 bit for SSHFP (transport-gated to tls:///https:// or loopback 127.0.0.0/8, ::1 only)
+
 # Tier-3 XOps Global OpenSSH option layer (full 57 supported OpenSSH options)
 options:
   address_family: any             # any | inet | inet6
@@ -226,7 +242,7 @@ inventory:
 | Field | Type / Values | Description |
 | --- | --- | --- |
 | `default_store` | `string` | Default store name (must exist in `stores` if `stores` is non-empty) |
-| `remember_prompted` | `always` \| `ask` \| `never` | Default policy for remembering interactively entered secrets |
+| `remember_prompted` | `always` \| `ask` \| `never` | Reserved schema-validated declaration (no implicit secret persistence in the current release; use explicit CLI `--remember` or `xops creds enroll-*`) |
 | `stores.<name>.kind` | `offline_aead` \| `os_keychain` \| `external_helper` \| `none` | Vault backend kind (strict per-kind field ownership is validated fail-closed) |
 | `stores.<name>.path` | `string` | Directory for `offline_aead` (defaults to `~/.xops/vault`) |
 | `stores.<name>.unlock` | `passphrase` \| `key_file` | `offline_aead` only: unlock mode (default `passphrase`; `key_file` uses HKDF-SHA-256 headless unlock) |
@@ -283,6 +299,20 @@ inventory:
 
 - `mcp.auth` enforces strict **1-of-3 mutual exclusion** across `token_ref`, `token_file`, and `token_env` (plaintext `token` is rejected); effective precedence is **`CLI flags > config.yaml mcp > defaults`**.
 
+### `dns` (Top-Level Unified Custom DNS Configuration)
+
+| Field | Type / Values | Description |
+| --- | --- | --- |
+| `servers` | `[]string` | Global custom DNS servers queried in order: bare `IP`, `IP:port`, `udp://` (automatic `TC=1` TCP fallback), `tcp://`, `tls://host[:port][#sni]` (DoT, TLS 1.2+), and `https://host[:port][/path]` (DoH, RFC 8484; refuses 3xx redirects and `>65535B` responses) |
+| `routes` | `[]RouteRule` | Split-horizon rules (`{ suffix, servers }`): longest label-boundary suffix match (e.g. `corp.internal` matches `web.corp.internal` but not `badcorp.internal`), **authoritative fail-closed** with zero fallback to global `servers` or system DNS |
+| `search_domains` | `[]string` | Appended in order for single-label `LookupIP` dial queries only (never expands CNAME or multi-label FQDNs) |
+| `timeout` | `Duration` | Per-query timeout in `[100ms, 30s]` (default `3s`) |
+| `fallback_to_system` | `bool` | Fall back to system DNS when no route matches and all `servers` fail/NXDOMAIN (default `true`) |
+| `trust_ad` | `bool` | Trust DNS `AD=1` bit for `VerifyHostKeyDNS` SSHFP verification (default `false`; transport-gated strictly to TLS transports or loopback IP servers) |
+
+- **Runtime override precedence**: CLI `--dns-server <spec1,spec2>` > env `XOPS_DNS_SERVERS` > `config.yaml` `dns:` > system DNS. Runtime overrides clear `routes` to prevent split-horizon leakage and trigger `INV-E2` credential stripping if Pass-2 canonicalization rewrites the destination hostname.
+- **Unified 4-tier target resolution priority**: **`Local Managed Inventory (Managed) > OpenSSH Config (OpenSSH) > Custom DNS > System DNS`**.
+
 ### `options` (OpenSSH `OptionLayerDTO` — Tier-3 global and Tier-2 per-node, 57 options)
 
 - **Endpoint & transport (8)**: `hostname`, `port`, `user`, `address_family` (`any|inet|inet6`), `connect_timeout`, `server_alive_interval`, `server_alive_count_max`, `tcp_keep_alive`
@@ -295,13 +325,13 @@ inventory:
 
 > **Honest Platform & Runtime Boundaries**:
 > - `local_forwards`, `remote_forwards`, `dynamic_forwards`, `tunnel`, `remote_command`, `local_command`, and `fork_after_authentication` activate only in explicit CLI `ssh`/`tunnel`/`muxdaemon` entrypoints with the required `gate` capability token—never implicitly in MCP, `ProbeShell`, SFTP, or Playbooks.
-> - `canonicalize_*` two-pass DNS canonicalization runs only for `openssh_virtual`, `openssh_derived`, and CLI `ad_hoc` targets when DNS resolution is enabled, freezing results into `SealedConnectionPlan`; `managed` nodes and MCP never issue outbound DNS canonicalization.
+> - `canonicalize_*` two-pass DNS canonicalization runs for `openssh_virtual`, `openssh_derived`, CLI `ad_hoc`, and `managed` nodes that explicitly opt in on Tier-2 (`node.options.canonicalize_hostname`), freezing results into `SealedConnectionPlan`; `managed` nodes without Tier-2 opt-in and MCP never run outbound DNS canonicalization.
 > - `tunnel: ethernet` (L2 TAP) explicitly fails closed with `ErrUnsupported`; L3 `point-to-point` supports OpenSSH 4-byte AF framing on Linux and macOS.
 > - On Windows, non-owner `stream_local_bind_mask` values (granting group/other bits) fail closed with `ErrUnsupported` (default `"0177"` enforces Owner-Only DACL + SID verification).
 
 ### `inventory` (Graph Entity Highlights)
 
-- **`inventory.hosts.<id>`**: `address`, `port`, `aliases` (multi-alias string slice checked for global uniqueness), `tags`, `description`.
+- **`inventory.hosts.<id>`**: `address`, `port`, `aliases` (multi-alias string slice checked for global uniqueness and unified asset lookup), `tags` (effective tags combined with node tags `Node.Tags ∪ Host.Tags` across `--tags`/`--exclude-tags` and `hosts list --tag`), `description`. Identifier invariant **`INV-ID1`**: `hosts`/`identities`/`nodes` keys and all `aliases` forbid bare IPv4/IPv6 or dotted numeric IPv4 lookalike literals to prevent stale IP hijacking after endpoint changes.
 - **`inventory.identities.<id>.auth`** (Sealed Auth Sum Type):
 
 | `kind` | Variant Fields | Invariants |
@@ -312,4 +342,4 @@ inventory:
 | `keyboard_interactive` | Required non-empty `rules` | Rule `kind`: `totp` (`totp_secret_ref`), `secret_ref`, `command` (`command`/`args`/`timeout`), `login_password` |
 | `composite` | Required non-empty `methods` | Evaluates ordered sub-methods in sequence |
 
-- **`inventory.nodes.<id>`**: `host`, `identity`, `aliases`, `tags`, `proxy`, `execution`, `options`, `privilege` (`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }` — `prompt_pattern` is **allowed only for `su` and `doas`**, max 256-byte RE2 evaluated within a bounded 4 KiB auth-header window; setting `prompt_pattern` on `sudo`/`none`/`auto` fails closed), `privilege_password_ref`, `origin`, `description`.
+- **`inventory.nodes.<id>`**: `host`, `identity`, `aliases`, `tags`, `proxy` (sole authoritative proxy route for a node; persisted `hops` use symbolic `NodeID`/`NodeAlias`/OpenSSH aliases), `execution`, `options` (strictly forbids `hostname`, `port`, `user`, and `proxy`, which are owned by `host`, `identity`, and `node.proxy`; top-level `options` still accepts all 57 directives), `privilege` (`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }` — `prompt_pattern` is **allowed only for `su` and `doas`**, max 256-byte RE2 evaluated within a bounded 4 KiB auth-header window; setting `prompt_pattern` on `sudo`/`none`/`auto` fails closed), `privilege_password_ref`, `origin` (`OriginAdHoc.parent_node` must reference an existing non-self node in the graph), `description`.

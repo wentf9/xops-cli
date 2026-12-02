@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 func callInv[A, R any](e *Engine, ctx context.Context, stream *events.OperationStream, fn func(*ucinv.Service, context.Context, A) (R, error), arg A) (R, error) {
@@ -76,6 +77,35 @@ func (e *Engine) GetIdentity(ctx context.Context, id inventory.IdentityID, req I
 func (e *Engine) GetNode(ctx context.Context, id inventory.NodeID, req InventoryQueryRequest) (inventory.Node, Revision, error) {
 	return callInvByID(e, ctx, (*ucinv.Service).GetNode, id, req)
 }
+
+// LookupNode 经 CapInspect 鉴权按节点 ID 或 Node.Aliases 唯一索引查询托管节点资产。
+func (e *Engine) LookupNode(ctx context.Context, idOrAlias string, req InventoryQueryRequest) (inventory.Node, Revision, error) {
+	return callInvByID(e, ctx, (*ucinv.Service).LookupNode, idOrAlias, req)
+}
+
+// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node/Host/Identity）内将 ID 或别名归约为规范实体。
+func (e *Engine) ResolveAssetRef(ctx context.Context, kind AssetKind, idOrAlias string, req InventoryQueryRequest) (ResolvedAsset, Revision, error) {
+	return callInvItemRev(e, ctx, req.OperationStream, func(s *ucinv.Service, c context.Context, q InventoryQueryRequest) (ResolvedAsset, Revision, error) {
+		return s.ResolveAssetRef(c, kind, idOrAlias, q)
+	}, req)
+}
+
+// ResolveSelection 执行全仓唯一多目标选择、并集归约、标签聚合（Node.Tags ∪ Host.Tags）与零 DNS 集合排除。
+func (e *Engine) ResolveSelection(ctx context.Context, req SelectionRequest) (SelectionResult, error) {
+	return callInv(e, ctx, nil, (*ucinv.Service).ResolveSelection, req)
+}
+
+// NewOpenSSHVirtualHost 校验并构造不可变只读 OpenSSH 虚拟主机视图（供入口层投影与单测复用，避免越层导入 core/ports）。
+func NewOpenSSHVirtualHost(spec OpenSSHVirtualHostSpec) (OpenSSHVirtualHost, error) {
+	return ports.NewOpenSSHVirtualHost(spec)
+}
+
+// ListOpenSSHVirtualHosts 只读列举已配置 OpenSSH 源中的具体虚拟主机列表（未配置时返回 nil, nil）。
+func (e *Engine) ListOpenSSHVirtualHosts(ctx context.Context) ([]OpenSSHVirtualHost, error) {
+	return runOp(e, ctx, func(c context.Context) ([]OpenSSHVirtualHost, error) {
+		return e.inventory.ListOpenSSHVirtualHosts(c)
+	})
+}
 func (e *Engine) ListHosts(ctx context.Context, req InventoryQueryRequest) ([]inventory.Host, Revision, error) {
 	return callInvItemRev(e, ctx, req.OperationStream, (*ucinv.Service).ListHosts, req)
 }
@@ -114,6 +144,11 @@ func (e *Engine) CreateNode(ctx context.Context, req NodeMutationRequest) (Mutat
 }
 func (e *Engine) UpdateNode(ctx context.Context, req NodeMutationRequest) (MutationResult, error) {
 	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).UpdateNode, req)
+}
+
+// RenameNode 经 CapMutate（绑定 OldID）鉴权在单次 CAS 内原子重命名节点并级联更新下游引用。
+func (e *Engine) RenameNode(ctx context.Context, req RenameNodeRequest) (RenameNodeResult, error) {
+	return callInv(e, ctx, req.OperationStream, (*ucinv.Service).RenameNode, req)
 }
 func (e *Engine) DeleteNode(ctx context.Context, req DeleteAssetRequest) (MutationResult, error) {
 	return runDeleteAsset(e, ctx, req, inventory.ParseNodeID, func(c context.Context, id inventory.NodeID) (MutationResult, error) {

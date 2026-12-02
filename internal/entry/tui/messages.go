@@ -43,10 +43,11 @@ const (
 
 // 以下为 TUI 工作台与核心流/引擎之间流转的强类型 Bubble Tea v2 消息（零明文、零裸 time.Duration）。
 type (
-	// InventoryLoadedMsg 携带异步加载的资产图快照与主机列表（或错误信息）。
+	// InventoryLoadedMsg 携带异步加载的资产图快照与主机列表（或错误信息及非致命 OpenSSH 降级告警）。
 	InventoryLoadedMsg struct {
 		Revision string
 		Hosts    []HostItem
+		Warning  error
 		Err      error
 	}
 

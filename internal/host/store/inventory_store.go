@@ -209,6 +209,7 @@ func (s *YAMLInventoryStore) commitLocked(root ports.RootHandle, expected ports.
 		Revision:  st.doc.Revision + 1,
 		Vault:     st.doc.Vault,
 		Policy:    st.doc.Policy,
+		DNS:       st.doc.DNS,
 		Options:   st.doc.Options,
 		Execution: st.doc.Execution,
 		MCP:       st.doc.MCP,
