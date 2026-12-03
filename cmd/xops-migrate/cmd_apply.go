@@ -16,12 +16,12 @@ import (
 func (rt *cliRuntime) runApply(ctx context.Context, args []string) int {
 	flags, err := parseConfigCmdFlags(args, true)
 	if err != nil {
-		return rt.fail(exitUsage, rt.jsonOut, err)
+		return rt.failSubParseError(preScanApply, args, flags.common, err)
 	}
 	if flags.showHelp {
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpApply))
-		return exitOK
+		return rt.writeSubcommandHelp(preScanApply, args, i18n.KeyMigrateCLIHelpApply)
 	}
+	rt = rt.withCommonLocale(flags.common.locale)
 	sess, resolveErr := rt.loadAndResolveConfig(ctx, flags)
 	if resolveErr != nil {
 		return rt.handleConfigResolveError(sess, resolveErr)

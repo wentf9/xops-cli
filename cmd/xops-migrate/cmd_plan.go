@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -32,12 +31,12 @@ type resolvedConfigSession struct {
 func (rt *cliRuntime) runPlan(ctx context.Context, args []string) int {
 	flags, err := parseConfigCmdFlags(args, false)
 	if err != nil {
-		return rt.fail(exitUsage, rt.jsonOut, err)
+		return rt.failSubParseError(preScanConfig, args, flags.common, err)
 	}
 	if flags.showHelp {
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpPlan))
-		return exitOK
+		return rt.writeSubcommandHelp(preScanConfig, args, i18n.KeyMigrateCLIHelpPlan)
 	}
+	rt = rt.withCommonLocale(flags.common.locale)
 	sess, resolveErr := rt.loadAndResolveConfig(ctx, flags)
 	if resolveErr != nil {
 		return rt.handleConfigResolveError(sess, resolveErr)
@@ -53,7 +52,7 @@ func (rt *cliRuntime) loadAndResolveConfig(
 	ctx context.Context,
 	flags configCmdFlags,
 ) (resolvedConfigSession, error) {
-	jsonOut := rt.effectiveJSON(flags.jsonOut, flags.jsonExplicit)
+	jsonOut := rt.effectiveJSON(flags.common)
 	sess := resolvedConfigSession{jsonOut: jsonOut}
 
 	workDir, err := rt.resolveWorkDir()

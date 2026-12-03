@@ -20,6 +20,8 @@ import (
 	"os/signal"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/sys"
@@ -62,15 +64,17 @@ type cliDeps struct {
 }
 
 type cliRuntime struct {
-	deps      cliDeps
-	stdin     io.Reader
-	stdout    io.Writer
-	stderr    io.Writer
-	env       ports.EnvPort
-	catalog   *i18n.Catalog
-	loc       *i18n.Localizer
-	jsonOut   bool
-	buildInfo buildInfo
+	deps          cliDeps
+	stdin         io.Reader
+	stdout        io.Writer
+	stderr        io.Writer
+	env           ports.EnvPort
+	catalog       *i18n.Catalog
+	defaultLocale domi18n.Locale
+	loc           *i18n.Localizer
+	jsonOut       bool
+	preJSON       algebraic.Option[bool]
+	buildInfo     buildInfo
 }
 
 type cliErrorJSON struct {
@@ -110,15 +114,17 @@ func runCLI(ctx context.Context, args []string, deps cliDeps) int {
 		effLocale = locOpt
 	}
 	rt := &cliRuntime{
-		deps:      deps,
-		stdin:     stdin,
-		stdout:    stdout,
-		stderr:    stderr,
-		env:       env,
-		catalog:   catalog,
-		loc:       catalog.For(effLocale),
-		jsonOut:   pre.jsonOut,
-		buildInfo: bInfo,
+		deps:          deps,
+		stdin:         stdin,
+		stdout:        stdout,
+		stderr:        stderr,
+		env:           env,
+		catalog:       catalog,
+		defaultLocale: defaultLocale,
+		loc:           catalog.For(effLocale),
+		jsonOut:       pre.jsonOut,
+		preJSON:       pre.jsonExplicit,
+		buildInfo:     bInfo,
 	}
 	if preErr != nil {
 		return rt.fail(exitUsage, pre.jsonOut, preErr)
@@ -129,19 +135,46 @@ func runCLI(ctx context.Context, args []string, deps cliDeps) int {
 func (rt *cliRuntime) dispatch(ctx context.Context, args []string) int {
 	gFlags, cmd, rest, err := parseGlobalArgs(args)
 	if err != nil {
-		return rt.fail(exitUsage, rt.jsonOut || gFlags.jsonOut, err)
+		return rt.failSubParseError(preScanGlobal, args, gFlags.common, err)
 	}
-	if gFlags.jsonOut {
-		rt.jsonOut = true
+	// 仅在预扫描未显式锁定 --json 时才采纳全局前缀结果，禁止 gFlags 覆写后置 --json=false（ADR-022 R-M8）。
+	if !rt.preJSON.IsSome() && gFlags.common.jsonExplicit {
+		rt.jsonOut = gFlags.common.jsonOut
 	}
-	if gFlags.showHelp || cmd == "" {
+	if gFlags.showHelp {
+		return rt.runHelp(rest)
+	}
+	if gFlags.showVersion {
+		return rt.runVersion(rest)
+	}
+	if cmd == "" {
 		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpRoot))
 		return exitOK
 	}
-	if gFlags.showVersion {
-		return rt.runVersion(nil)
+	if gFlags.hasDash {
+		if err := rt.mergePostDashPreScan(cmd, rest); err != nil {
+			return rt.fail(exitUsage, rt.jsonOut, err)
+		}
 	}
 	return rt.dispatchSubcommand(ctx, cmd, rest)
+}
+
+// mergePostDashPreScan 在根级 `--`（gFlags.hasDash）后执行第二段子命令语法感知预扫描（ADR-022 R-M15）：
+// 与阶段 1 按末次覆盖合并 `--json` 与 `--lang`；遇非法 `--lang` 按 R-M9 回退默认语种并返回错误。
+func (rt *cliRuntime) mergePostDashPreScan(cmd string, rest []string) error {
+	subPre, subErr := scanSubPreFlags(resolvePreScanMode(cmd), rest)
+	if v, ok := subPre.jsonExplicit.Get(); ok {
+		rt.jsonOut = v
+		rt.preJSON = algebraic.Some(v)
+	}
+	if subErr != nil {
+		rt.loc = rt.defaultLocalizer()
+		return subErr
+	}
+	if optLoc, ok := subPre.locale.Get(); ok && optLoc.IsValid() {
+		rt.loc = rt.localeWithOverride(algebraic.Some(optLoc))
+	}
+	return nil
 }
 
 func (rt *cliRuntime) dispatchSubcommand(ctx context.Context, cmd string, rest []string) int {
@@ -164,13 +197,13 @@ func (rt *cliRuntime) dispatchSubcommand(ctx context.Context, cmd string, rest [
 func (rt *cliRuntime) runVersion(args []string) int {
 	flags, err := parseVersionFlags(args)
 	if err != nil {
-		return rt.fail(exitUsage, rt.jsonOut, err)
+		return rt.failSubParseError(preScanSimple, args, flags.common, err)
 	}
 	if flags.showHelp {
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpVersion))
-		return exitOK
+		return rt.writeSubcommandHelp(preScanSimple, args, i18n.KeyMigrateCLIHelpVersion)
 	}
-	jsonOut := rt.effectiveJSON(flags.jsonOut, flags.jsonExplicit)
+	rt = rt.withCommonLocale(flags.common.locale)
+	jsonOut := rt.effectiveJSON(flags.common)
 	if jsonOut {
 		if err := writeCanonicalJSON(rt.stdout, newVersionView(rt.buildInfo)); err != nil {
 			return rt.fail(exitGeneral, false, err)
@@ -185,37 +218,121 @@ func (rt *cliRuntime) runVersion(args []string) int {
 	return exitOK
 }
 
+// runHelp 完整解析 `--lang`/`--json`/`--` 与帮助主题：校验非法 `--lang`、支持后置 `--lang` 末次覆盖并拦截多余主题参数（ADR-022 R-M8）。
 func (rt *cliRuntime) runHelp(args []string) int {
-	if len(args) == 0 {
+	flags, err := parseHelpFlags(args)
+	if err != nil {
+		return rt.failSubParseError(preScanSimple, args, flags.common, err)
+	}
+	rt = rt.withCommonLocale(flags.common.locale)
+	if len(flags.topics) == 0 {
 		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpRoot))
 		return exitOK
 	}
-	target := strings.TrimSpace(args[0])
-	switch target {
-	case "plan":
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpPlan))
-	case "apply":
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpApply))
-	case "playbook":
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpPlaybook))
-	case "version":
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpVersion))
-	case "help", "-h", "--help":
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpRoot))
-	default:
-		return rt.fail(exitUsage, rt.jsonOut, i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownCommand, i18n.BoundStr("cmd", target)))
+	jsonErr := rt.effectiveJSON(flags.common)
+	if len(flags.topics) > 1 {
+		return rt.fail(
+			exitUsage,
+			jsonErr,
+			i18n.EF(errCLIUsage, i18n.KeyCLIHelpTooManyTopics, i18n.BoundStr("args", strings.Join(flags.topics, " "))),
+		)
 	}
+	target := strings.TrimSpace(flags.topics[0])
+	text, ok := lookupMigrateHelpText(rt.loc, target)
+	if !ok {
+		return rt.fail(
+			exitUsage,
+			jsonErr,
+			i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownCommand, i18n.BoundStr("cmd", target)),
+		)
+	}
+	_, _ = io.WriteString(rt.stdout, text)
 	return exitOK
 }
 
-func (rt *cliRuntime) effectiveJSON(localVal, explicit bool) bool {
-	if explicit {
-		return localVal
+func lookupMigrateHelpText(loc *i18n.Localizer, target string) (string, bool) {
+	switch target {
+	case "plan":
+		return loc.T(i18n.KeyMigrateCLIHelpPlan), true
+	case "apply":
+		return loc.T(i18n.KeyMigrateCLIHelpApply), true
+	case "playbook":
+		return loc.T(i18n.KeyMigrateCLIHelpPlaybook), true
+	case "version":
+		return loc.T(i18n.KeyMigrateCLIHelpVersion), true
+	case "help":
+		return loc.T(i18n.KeyMigrateCLIHelpRoot), true
+	default:
+		return "", false
 	}
-	return rt.jsonOut || localVal
+}
+
+func (rt *cliRuntime) writeSubcommandHelp(mode preScanMode, args []string, helpKey domi18n.MessageID) int {
+	pre, err := scanSubPreFlags(mode, args)
+	if err != nil {
+		return rt.failSubParseError(mode, args, commonFlagVals{}, err)
+	}
+	_, _ = io.WriteString(rt.stdout, rt.localeWithOverride(pre.locale).T(helpKey))
+	return exitOK
+}
+
+// withCommonLocale 返回应用子命令级 `--lang` 覆盖后的 cliRuntime 浅拷贝，不修改原接收者（ADR-022 R-M15）。
+func (rt *cliRuntime) withCommonLocale(opt algebraic.Option[domi18n.Locale]) *cliRuntime {
+	loc, ok := opt.Get()
+	if !ok || !loc.IsValid() {
+		return rt
+	}
+	next := *rt
+	next.loc = rt.localeWithOverride(algebraic.Some(loc))
+	return &next
+}
+
+// failSubParseError 统一处理全部子命令解析早退报错（ADR-022 R-M15）：
+// 同步求解三态 JSON 输出模式并经无错预扫描同步有效 `--lang` 语种（受 R-M9 保护不泄露被污染前缀语种）。
+func (rt *cliRuntime) failSubParseError(mode preScanMode, args []string, local commonFlagVals, err error) int {
+	subPre := scanSubPreFlagsBestEffort(mode, args)
+	jsonOut := rt.errorJSONWithSubPre(subPre, local)
+	loc := rt.localeWithOverride(subPre.locale)
+	return rt.failWithLoc(exitUsage, jsonOut, loc, err)
+}
+
+func (rt *cliRuntime) defaultLocalizer() *i18n.Localizer {
+	if rt.defaultLocale.IsValid() && rt.catalog != nil && rt.catalog.IsValid() {
+		return rt.catalog.For(rt.defaultLocale)
+	}
+	return ensureLocalizer(rt.loc)
+}
+
+func (rt *cliRuntime) localeWithOverride(opt algebraic.Option[domi18n.Locale]) *i18n.Localizer {
+	if loc, ok := opt.Get(); ok && loc.IsValid() && rt.catalog != nil && rt.catalog.IsValid() {
+		return rt.catalog.For(loc)
+	}
+	return ensureLocalizer(rt.loc)
+}
+
+func (rt *cliRuntime) errorJSONWithSubPre(subPre preScanResult, local commonFlagVals) bool {
+	if v, ok := rt.preJSON.Get(); ok {
+		return v
+	}
+	if v, ok := subPre.jsonExplicit.Get(); ok {
+		return v
+	}
+	return rt.effectiveJSON(local)
+}
+
+func (rt *cliRuntime) effectiveJSON(local commonFlagVals) bool {
+	if local.jsonExplicit {
+		return local.jsonOut
+	}
+	return rt.jsonOut || local.jsonOut
 }
 
 func (rt *cliRuntime) fail(code int, jsonOut bool, err error) int {
+	return rt.failWithLoc(code, jsonOut, rt.loc, err)
+}
+
+func (rt *cliRuntime) failWithLoc(code int, jsonOut bool, loc *i18n.Localizer, err error) int {
+	effLoc := ensureLocalizer(loc)
 	if jsonOut {
 		payload := cliErrorJSON{
 			OK:        false,
@@ -223,11 +340,11 @@ func (rt *cliRuntime) fail(code int, jsonOut bool, err error) int {
 			Message:   err.Error(),
 		}
 		if wErr := writeCanonicalJSON(rt.stdout, payload); wErr != nil {
-			_, _ = fmt.Fprintf(rt.stderr, "xops-migrate: %s\n", rt.loc.RenderError(err))
+			_, _ = fmt.Fprintf(rt.stderr, "xops-migrate: %s\n", effLoc.RenderError(err))
 		}
 		return code
 	}
-	_, _ = fmt.Fprintf(rt.stderr, "xops-migrate: %s\n", rt.loc.RenderError(err))
+	_, _ = fmt.Fprintf(rt.stderr, "xops-migrate: %s\n", effLoc.RenderError(err))
 	return code
 }
 

@@ -28,13 +28,13 @@ type playbookConfigContext struct {
 func (rt *cliRuntime) runPlaybook(ctx context.Context, args []string) int {
 	flags, err := parsePlaybookCmdFlags(args)
 	if err != nil {
-		return rt.fail(exitUsage, rt.jsonOut, err)
+		return rt.failSubParseError(preScanPlaybook, args, flags.common, err)
 	}
 	if flags.showHelp {
-		_, _ = io.WriteString(rt.stdout, rt.loc.T(i18n.KeyMigrateCLIHelpPlaybook))
-		return exitOK
+		return rt.writeSubcommandHelp(preScanPlaybook, args, i18n.KeyMigrateCLIHelpPlaybook)
 	}
-	jsonOut := rt.effectiveJSON(flags.jsonOut, flags.jsonExplicit)
+	rt = rt.withCommonLocale(flags.common.locale)
+	jsonOut := rt.effectiveJSON(flags.common)
 
 	workDir, err := rt.resolveWorkDir()
 	if err != nil {
@@ -250,82 +250,99 @@ func indexV2NodeHostKeys(out map[string][]string, nodeID string, node store.Node
 	}
 }
 
+// parsePlaybookCmdFlags 解析 `playbook` 标志与位置输入参数：
+// 位置参数延迟至循环结束且非帮助态时按显式槽位校验，保证 `playbook a.yaml b.yaml -h` 短路帮助
+// 且杜绝空/空白位置参数被后续参数静默覆盖（ADR-022 R-M16 / R-N8）。
 func parsePlaybookCmdFlags(args []string) (playbookCmdFlags, error) {
 	var out playbookCmdFlags
-	positionalOnly := false
+	var positionals []string
 	for i := 0; i < len(args); i++ {
-		skip, stop, err := parsePlaybookArgToken(args, i, &positionalOnly, &out)
-		if err != nil {
-			return out, err
-		}
-		if stop {
-			return out, nil
-		}
-		i += skip
-	}
-	if strings.TrimSpace(out.inputPath) == "" {
-		return out, i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMissingInput, i18n.Str("cmd", "playbook"))
-	}
-	return out, nil
-}
-
-func parsePlaybookArgToken(args []string, idx int, positionalOnly *bool, out *playbookCmdFlags) (skip int, stop bool, err error) {
-	tok := args[idx]
-	if !*positionalOnly {
+		tok := args[i]
 		if tok == "--" {
-			*positionalOnly = true
-			return 0, false, nil
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			positionals = append(positionals, tok)
+			continue
 		}
 		if tok == "-h" || tok == "--help" {
 			out.showHelp = true
-			return 0, true, nil
+			return out, nil
 		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			s, err := consumePlaybookFlag(args, idx, out)
-			return s, false, err
+		skip, err := consumePlaybookFlag(args, i, &out)
+		if err != nil {
+			return out, err
 		}
+		i += skip
 	}
-	return 0, false, assignPlaybookPositional(out, tok)
+	return out, finalizePlaybookPositionals(&out, positionals)
 }
 
-func assignPlaybookPositional(out *playbookCmdFlags, arg string) error {
-	if strings.TrimSpace(out.inputPath) != "" {
-		return i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownFlag, i18n.BoundStr("flag", arg))
+func finalizePlaybookPositionals(out *playbookCmdFlags, pos []string) error {
+	if out.hasInputFlag && len(pos) > 0 {
+		return i18n.EF(errCLIUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", pos[0]))
 	}
-	out.inputPath = arg
+	if len(pos) > 1 {
+		return i18n.EF(errCLIUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", pos[1]))
+	}
+	if len(pos) == 1 {
+		if strings.TrimSpace(pos[0]) == "" {
+			return i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMissingInput, i18n.Str("cmd", "playbook"))
+		}
+		out.inputPath = pos[0]
+	}
+	if strings.TrimSpace(out.inputPath) == "" {
+		return i18n.EF(errCLIUsage, i18n.KeyMigrateCLIMissingInput, i18n.Str("cmd", "playbook"))
+	}
 	return nil
 }
 
 func consumePlaybookFlag(args []string, idx int, out *playbookCmdFlags) (int, error) {
 	tok := args[idx]
-	switch tok {
-	case "-i":
-		val, skip, err := consumeRequiredFlagValue(args, idx, "-i", "", false)
+	if strings.HasPrefix(tok, "--") {
+		return consumePlaybookLongFlag(args, idx, out)
+	}
+	return consumePlaybookShortFlag(args, idx, tok, out)
+}
+
+// consumePlaybookShortFlag 解析 playbook 短选项：支持 `-i<path>`/`-o<path>` 紧贴值与分离值，
+// 并禁止独立 `-h` 与其他短标志混写（`-hi`/`-ho`/`-hh` 报 KeyCLIShortHelpNoCluster，ADR-022 R-M8）。
+func consumePlaybookShortFlag(args []string, idx int, tok string, out *playbookCmdFlags) (int, error) {
+	cluster := tok[1:]
+	switch cluster[0] {
+	case 'i':
+		val, skip, err := consumeShortAttachedOrNext(args, idx, "-i", cluster[1:])
 		if err == nil {
 			out.inputPath = val
+			out.hasInputFlag = true
 		}
 		return skip, err
-	case "-o":
-		val, skip, err := consumeRequiredFlagValue(args, idx, "-o", "", false)
+	case 'o':
+		val, skip, err := consumeShortAttachedOrNext(args, idx, "-o", cluster[1:])
 		if err == nil {
 			out.outputPath = val
 		}
 		return skip, err
-	}
-	if !strings.HasPrefix(tok, "--") {
+	case 'h':
+		return 0, i18n.EF(errCLIUsage, i18n.KeyCLIShortHelpNoCluster, i18n.BoundStr("flag", tok))
+	default:
 		return 0, i18n.EF(errCLIUsage, i18n.KeyMigrateCLIUnknownFlag, i18n.BoundStr("flag", tok))
 	}
-	return consumePlaybookLongFlag(args, idx, out)
 }
 
 func consumePlaybookLongFlag(args []string, idx int, out *playbookCmdFlags) (int, error) {
 	tok := args[idx]
 	name, inlineVal, hasEq := splitLongFlag(tok)
+	if handled, skip, err := tryConsumeCommonLongFlag(args, idx, name, inlineVal, hasEq, &out.common); handled {
+		return skip, err
+	}
 	switch name {
 	case "input":
 		val, skip, err := consumeRequiredFlagValue(args, idx, "--input", inlineVal, hasEq)
 		if err == nil {
 			out.inputPath = val
+			out.hasInputFlag = true
 		}
 		return skip, err
 	case "output":
@@ -340,17 +357,6 @@ func consumePlaybookLongFlag(args []string, idx int, out *playbookCmdFlags) (int
 			out.configPath = val
 		}
 		return skip, err
-	case "lang":
-		_, skip, err := consumeRequiredFlagValue(args, idx, "--lang", inlineVal, hasEq)
-		return skip, err
-	case "json":
-		v, err := parseBoolFlag("--json", inlineVal, hasEq)
-		if err != nil {
-			return 0, err
-		}
-		out.jsonOut = v
-		out.jsonExplicit = true
-		return 0, nil
 	case "expand-vars", "allow-lossy":
 		v, err := parseBoolFlag("--"+name, inlineVal, hasEq)
 		if err == nil {
