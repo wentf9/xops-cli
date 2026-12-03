@@ -2,11 +2,12 @@ package sshfmt
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -49,135 +50,81 @@ func MuxSubcommandToAction(sub string) (engine.MuxControlAction, error) {
 	}
 }
 
-// ParseMuxArgs 解析 `xops mux <subcommand>` 后续参数与标志。
+// ParseMuxArgs 委托 clispec.MuxSubcommand 与 cliflag.Parse 解析 `xops mux <subcommand>` 后续参数与标志，
+// 统一支持全部 12 项动作词、11 项 OpenSSH 长别名、`-f`/`--daemon` 合一及 `--socket`/`--control-path`/`-S`；
+// 命中独立 `-h`/`--help` 时先于业务标志回放调用 clikit.ResolveHelpCommon 补扫并校验 `--lang`/`--json`（R-N7）。
 func ParseMuxArgs(sub string, args []string) (MuxArgs, error) {
+	leafSpec, ok := clispec.MuxSubcommand(sub)
+	if !ok {
+		return MuxArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "mux"), i18n.BoundStr("sub", sub))
+	}
+	parsed, err := cliflag.Parse(leafSpec, args)
+	if err != nil {
+		return MuxArgs{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(leafSpec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return MuxArgs{}, hErr
+		}
+		return MuxArgs{Sub: sub, Common: helpCommon}, nil
+	}
 	out := MuxArgs{
 		Sub:     sub,
 		CLIOpts: option.UnsetOptionLayer(),
 		TUNMode: engine.TUNModePointToPoint,
 	}
-	cur := clikit.NewFlagCursor(args)
-	var pos []string
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "--" {
-			cur.Next()
-			pos = append(pos, cur.Rest()...)
-			break
-		}
-		if tok == "-h" || tok == "--help" {
-			out.Common.ShowHelp = true
-			return out, nil
-		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			pos = append(pos, cur.Next())
-			continue
-		}
-		if err := parseMuxFlag(cur, &out); err != nil {
+	for _, occ := range parsed.Occurrences {
+		if err := applyMuxOccurrence(occ, &out); err != nil {
 			return MuxArgs{}, err
 		}
-		if out.Common.ShowHelp {
-			return out, nil
-		}
 	}
-	return finalizeMuxArgs(pos, out)
+	return finalizeMuxArgs(parsed.Positionals, out)
 }
 
-func parseMuxFlag(cur *clikit.FlagCursor, out *MuxArgs) error {
-	if strings.HasPrefix(cur.Peek(), "--") {
-		return parseMuxLongFlag(cur, out)
-	}
-	tok := cur.Next()
-	return parseMuxShortCluster(cur, tok[1:], out)
-}
-
-func parseMuxLongFlag(cur *clikit.FlagCursor, out *MuxArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.Common); err != nil || consumed {
+func applyMuxOccurrence(occ cliflag.Occurrence, out *MuxArgs) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.Common); handled || err != nil {
 		return err
 	}
-	tok := cur.Next()
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	switch name {
-	case "socket":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &out.CLIOpts); handled || err != nil {
+		return err
+	}
+	if clikit.ApplyDiagOccurrence(occ, &out.Diag) {
+		return nil
+	}
+	if handled, err := ApplyForwardOccurrence(occ, &out.Forwards, &out.RawTUNs, &out.TUNMode); handled || err != nil {
+		return err
+	}
+	return applyMuxDedicatedOccurrence(occ, out)
+}
+
+func applyMuxDedicatedOccurrence(occ cliflag.Occurrence, out *MuxArgs) error {
+	switch occ.ID {
+	case "control-path":
+		wasUnset := out.CLIOpts.Control().Path().IsUnset()
+		if err := clikit.ApplyOptionKV(&out.CLIOpts, "ControlPath", occ.Value, clikit.OccFlagLabel(occ)); err != nil {
 			return err
 		}
-		out.SocketPath = raw
-		return clikit.ApplyOptionKV(&out.CLIOpts, "ControlPath", raw, "--socket")
+		if wasUnset {
+			out.SocketPath = occ.Value
+		}
+		return nil
 	case "daemon":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.Daemon = v
-		return err
+		out.Daemon = occ.BoolVal
+		return nil
 	case "detached-handshake":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return err
-		}
-		trimmed := strings.TrimSpace(raw)
+		trimmed := strings.TrimSpace(occ.Value)
 		if trimmed == "" {
 			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMuxDetachedHandshakeEmpty)
 		}
 		out.DetachedHandshake = trimmed
 		return nil
-	case "tun-mode":
-		return ParseTUNModeLongFlag(cur, name, inlineVal, hasEq, &out.TUNMode)
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-}
-
-func parseMuxShortCluster(cur *clikit.FlagCursor, cluster string, out *MuxArgs) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		if out.Diag.ApplyShortFlag(ch) {
-			continue
-		}
-		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.CLIOpts); ok || err != nil {
-			if err != nil || consumedRest {
-				return err
-			}
-			continue
-		}
-		done, err := applyMuxDedicatedShortFlag(cur, ch, cluster[i+1:], out)
-		if err != nil || done {
-			return err
-		}
-	}
-	return nil
-}
-
-func applyMuxDedicatedShortFlag(cur *clikit.FlagCursor, ch byte, rest string, out *MuxArgs) (done bool, err error) {
-	switch ch {
-	case 'h':
-		out.Common.ShowHelp = true
-		return true, nil
-	case 'f':
-		out.Daemon = true
-		return false, nil
-	case 'S':
-		val, err := cur.ConsumeShortArg('S', rest)
-		if err != nil {
-			return true, err
-		}
-		out.SocketPath = val
-		return true, clikit.ApplyOptionKV(&out.CLIOpts, "ControlPath", val, "-S")
-	case 'L', 'R', 'D', 'w':
-		val, err := cur.ConsumeShortArg(ch, rest)
-		if err != nil {
-			return true, err
-		}
-		return true, ApplyShortForwardFlag(ch, val, &out.Forwards, &out.RawTUNs)
-	default:
-		r, _ := utf8.DecodeRuneInString(string(ch))
-		return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 }
 
 func finalizeMuxArgs(pos []string, out MuxArgs) (MuxArgs, error) {
-	if !isKnownMuxSubcommand(out.Sub) {
-		return MuxArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "mux"), i18n.BoundStr("sub", out.Sub))
-	}
 	if out.DetachedHandshake != "" && out.Sub != "daemon" {
 		return MuxArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIMuxDetachedHandshakeConflict)
 	}
@@ -196,15 +143,6 @@ func finalizeMuxArgs(pos []string, out MuxArgs) (MuxArgs, error) {
 		return MuxArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
 	}
 	return out, nil
-}
-
-func isKnownMuxSubcommand(sub string) bool {
-	switch sub {
-	case "start", "check", "status", "info", "conninfo", "channels", "forward", "cancel", "exit", "stop", "proxy", "daemon":
-		return true
-	default:
-		return false
-	}
 }
 
 func assignMuxTarget(pos []string, out *MuxArgs) error {

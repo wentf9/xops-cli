@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -22,20 +23,18 @@ import (
 func RunSSH(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := ParseSSHArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("ssh", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.SSH(), args), err)
 	}
+	rt = rt.WithCommon(parsed.Common)
 	if parsed.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, SSHHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
 	if parsed.Background {
 		return runSSHBackground(ctx, rt, parsed, parsed.CLIOptions.BatchMode().OrElse(false), jsonOut)
 	}
-	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
-		DNSServers: parsed.DNSServers,
-		Policy:     parsed.Policy,
-	})
+	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		return dispatchSSHRunner(ctx, scopedRT, runner, parsed, jsonOut)
 	})

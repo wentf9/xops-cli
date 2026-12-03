@@ -2,31 +2,34 @@ package sshfmt
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// SSHCommandArgs 保存 `xops ssh` 参数解析产出的强类型命令行参数、Tier-1（CLI）选项层与 OpenSSH 控制标志。
+// SSHCommandArgs 保存 `xops ssh` 参数解析产出的强类型命令行参数、通用标志、Tier-1（CLI）选项层与 OpenSSH 控制标志。
 type SSHCommandArgs struct {
+	// Common 承载跨命令通用标志（--json/--json=false/--policy/--lang/--dns-server/-h/--help，ADR-022 R-M3）。
+	Common clikit.CommonFlags
 	// TargetSpec 为目标连接规格（[user@]host[:port]、IPv6 或受管节点 ID/别名）。
 	TargetSpec string
 	// CommandArgs 为紧随目标之后的远端命令或子系统参数切片；为空时进入交互式 Shell。
 	CommandArgs []string
-	// CLIOptions 为按命令行出现顺序折叠的 Tier-1 OpenSSH 选项层（-p/-l/-i/-J/-o/-c/-4/-6/-A/-a/-g/-n/-e/-s/-M/-S）。
+	// CLIOptions 为按命令行出现顺序折叠的 Tier-1 OpenSSH 选项层（含 11 项 OpenSSH 可读长别名与控制标志）。
 	CLIOptions option.OptionLayer
 	// RequestTTY 为由 -t/-tt/-T 推导的伪终端分配策略（未指定时为零值 RequestTTYUnset）。
 	RequestTTY engine.RequestTTYMode
-	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表。
+	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表（与 Common.DNSServers 同步保留兼容）。
 	DNSServers []string
-	// Policy 为 `--policy` 指定的策略配置档覆盖。
+	// Policy 为 `--policy` 指定的策略配置档覆盖（与 Common.Policy 同步保留兼容）。
 	Policy engine.PolicyProfile
-	// JSON 为 true 时以确定性 JSON/v2 输出非交互命令、`-G` 或控制结果。
+	// JSON 为 true 时以确定性 JSON/v2 输出非交互命令、`-G` 或控制结果（与 Common.JSON 同步保留兼容）。
 	JSON bool
-	// Diag 保存 `-v`/`-vv`/`-vvv`/`-q` 顺序末次覆写诊断与静默状态。
+	// Diag 保存 `-v`/`--verbose`/`-q`/`--quiet` 顺序末次覆写诊断与静默状态。
 	Diag clikit.DiagnosticFlags
 	// Forwards 为由 -L/-R/-D/-w 解析产出的有序强类型转发规格列表。
 	Forwards []engine.ForwardSpec
@@ -34,7 +37,7 @@ type SSHCommandArgs struct {
 	TUNMode engine.TUNMode
 	// MuxAction 为 `-O <ctl_cmd>` 解析产出的多路复用控制动作（未指定时为零值 MuxActionInvalid）。
 	MuxAction engine.MuxControlAction
-	// ControlSocket 为 `-S <ctl_path>` 显式指定的控制套接字路径。
+	// ControlSocket 为 `-S`/`--control-path`/`--socket` 显式指定的控制套接字路径。
 	ControlSocket string
 	// MasterCount 为 `-M` 出现次数（1 对应 ControlMaster=yes，>=2 对应 ControlMaster=ask）。
 	MasterCount int
@@ -54,12 +57,11 @@ type SSHCommandArgs struct {
 	Privilege clikit.PrivilegeFlags
 	// Remember 保存显式 CLI `--remember [--alias <name>]` 首连记忆建档选项（ADR-020）。
 	Remember clikit.RememberFlags
-	// ShowHelp 为 true 时表示用户显式请求查看 `xops ssh` 帮助信息。
+	// ShowHelp 为 true 时表示用户显式请求查看 `xops ssh` 帮助信息（与 Common.ShowHelp 同步保留兼容）。
 	ShowHelp bool
 }
 
 type sshFlagParser struct {
-	cur        *clikit.FlagCursor
 	layer      option.OptionLayer
 	common     clikit.CommonFlags
 	diag       clikit.DiagnosticFlags
@@ -79,160 +81,145 @@ type sshFlagParser struct {
 	stdioFwd   string
 	subsystem  bool
 	dumpConfig bool
-	stopFlags  bool
 }
 
-// ParseSSHArgs 按 OpenSSH ssh(1) 标准短选项习惯解析 `xops ssh` 后续参数列表。
+// ParseSSHArgs 委托 cliflag.Parse(clispec.SSH(), args) 解析 `xops ssh` 参数：
+// 命中独立 `-h`/`--help` 时先于业务标志回放调用 clikit.ResolveHelpCommon 补扫并校验整条命令边界内的 `--lang`/`--json`（R-N7）；
+// 其余路径在单趟保序循环中回放通用标志、诊断、OpenSSH 选项（含 11 项长别名）、TTY、-M、转发、提权与首连记忆标志。
 func ParseSSHArgs(args []string) (SSHCommandArgs, error) {
+	spec := clispec.SSH()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return SSHCommandArgs{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return SSHCommandArgs{}, hErr
+		}
+		return SSHCommandArgs{
+			Common:     helpCommon,
+			DNSServers: append([]string(nil), helpCommon.DNSServers...),
+			Policy:     helpCommon.Policy,
+			JSON:       helpCommon.JSON,
+			ShowHelp:   true,
+		}, nil
+	}
 	p := &sshFlagParser{
-		cur:     clikit.NewFlagCursor(args),
 		layer:   option.UnsetOptionLayer(),
 		tunMode: engine.TUNModePointToPoint,
 	}
-	for p.cur.HasNext() && !p.stopFlags {
-		done, err := p.parseNextToken()
-		if err != nil {
+	for _, occ := range parsed.Occurrences {
+		if err := p.applyOccurrence(occ); err != nil {
 			return SSHCommandArgs{}, err
 		}
-		if done {
-			break
-		}
 	}
-	if p.common.ShowHelp {
-		return SSHCommandArgs{ShowHelp: true}, nil
-	}
-	return p.finish()
+	pos := make([]string, 0, len(parsed.Positionals)+len(parsed.PassThrough))
+	pos = append(pos, parsed.Positionals...)
+	pos = append(pos, parsed.PassThrough...)
+	return p.finish(pos)
 }
 
-func (p *sshFlagParser) parseNextToken() (bool, error) {
-	tok := p.cur.Peek()
-	if tok == "--" {
-		p.cur.Next()
-		p.stopFlags = true
-		return true, nil
-	}
-	if tok == "-h" || tok == "--help" {
-		p.common.ShowHelp = true
-		return true, nil
-	}
-	if !strings.HasPrefix(tok, "-") || tok == "-" {
-		return true, nil
-	}
-	if strings.HasPrefix(tok, "--") {
-		return false, p.parseLongFlag()
-	}
-	p.cur.Next()
-	return false, p.parseShortCluster(tok[1:])
-}
-
-func (p *sshFlagParser) parseLongFlag() error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(p.cur, &p.common); err != nil || consumed {
-		if p.common.ShowHelp {
-			p.stopFlags = true
-		}
+func (p *sshFlagParser) applyOccurrence(occ cliflag.Occurrence) error {
+	if handled, err := p.applySharedOccurrence(occ); handled || err != nil {
 		return err
 	}
-	tok := p.cur.Next()
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if name == "tun-mode" {
-		return ParseTUNModeLongFlag(p.cur, name, inlineVal, hasEq, &p.tunMode)
-	}
-	if handled, err := clikit.ParsePrivilegeLongFlag(p.cur, name, inlineVal, hasEq, &p.priv, false); handled || err != nil {
+	if handled, err := p.applySSHPolicyOccurrence(occ); handled || err != nil {
 		return err
 	}
-	if handled, err := clikit.ParseRememberLongFlag(p.cur, name, inlineVal, hasEq, &p.remember); handled || err != nil {
-		return err
-	}
-	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+	return p.applySSHControlOccurrence(occ)
 }
 
-func (p *sshFlagParser) parseShortCluster(cluster string) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		handled, stop, err := p.applyShortFlag(ch, cluster[i+1:])
-		if err != nil {
-			return err
-		}
-		if stop {
-			return nil
-		}
-		if !handled {
-			r, _ := utf8.DecodeRuneInString(cluster[i:])
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
-		}
+func (p *sshFlagParser) applySharedOccurrence(occ cliflag.Occurrence) (bool, error) {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &p.common); handled || err != nil {
+		return true, err
 	}
-	return nil
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &p.layer); handled || err != nil {
+		return true, err
+	}
+	if clikit.ApplyDiagOccurrence(occ, &p.diag) {
+		return true, nil
+	}
+	if handled, err := ApplyForwardOccurrence(occ, &p.forwards, &p.rawTUNs, &p.tunMode); handled || err != nil {
+		return true, err
+	}
+	if handled, err := clikit.ApplyPrivilegeOccurrence(occ, &p.priv, false); handled || err != nil {
+		return true, err
+	}
+	if clikit.ApplyRememberOccurrence(occ, &p.remember) {
+		return true, nil
+	}
+	return false, nil
 }
 
-func (p *sshFlagParser) applyShortFlag(ch byte, rest string) (handled, stop bool, err error) {
-	if ok, err := p.applyShortBoolFlag(ch); ok || err != nil {
-		return ok, p.stopFlags, err
-	}
-	if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(p.cur, ch, rest, &p.layer); ok || err != nil {
-		return ok, consumedRest, err
-	}
-	return p.applySSHExtraValueFlag(ch, rest)
-}
-
-func (p *sshFlagParser) applyShortBoolFlag(ch byte) (bool, error) {
-	if p.diag.ApplyShortFlag(ch) {
-		return true, nil
-	}
-	if ok, err := p.applyShortPolicyBoolFlag(ch); ok || err != nil {
-		return ok, err
-	}
-	switch ch {
-	case 'h':
-		p.common.ShowHelp = true
-		p.stopFlags = true
-		return true, nil
-	case 't':
-		p.ttyCount++
-		if p.ttyCount >= 2 {
-			p.ttyMode = engine.RequestTTYForce
-		} else {
-			p.ttyMode = engine.RequestTTYYes
-		}
-		return true, nil
-	case 'T':
-		p.ttyCount = 0
-		p.ttyMode = engine.RequestTTYNo
-		return true, nil
-	case 'N':
-		p.noCommand = true
-		return true, nil
-	case 'f':
-		p.background = true
-		return true, nil
-	case 'G':
-		p.dumpConfig = true
-		return true, nil
-	case 'M':
-		p.recordControlMasterFlag()
-		return true, nil
-	default:
-		return false, nil
-	}
-}
-
-func (p *sshFlagParser) applyShortPolicyBoolFlag(ch byte) (bool, error) {
-	switch ch {
-	case 'A':
+func (p *sshFlagParser) applySSHPolicyOccurrence(occ cliflag.Occurrence) (bool, error) {
+	switch occ.ID {
+	case "forward-agent":
 		p.layer = p.layer.WithForwardAgent(true)
 		return true, nil
-	case 'a':
+	case "no-forward-agent":
 		p.layer = p.layer.WithForwardAgent(false)
 		return true, nil
-	case 'g':
+	case "gateway-ports":
 		return true, clikit.ApplyOptionKV(&p.layer, "GatewayPorts", "yes", "-g")
-	case 'n':
+	case "stdin-null":
 		return true, clikit.ApplyOptionKV(&p.layer, "StdinNull", "yes", "-n")
-	case 's':
+	case "subsystem":
 		p.subsystem = true
 		return true, clikit.ApplyOptionKV(&p.layer, "SessionType", "subsystem", "-s")
+	case "escape-char":
+		return true, clikit.ApplyOptionKV(&p.layer, "EscapeChar", occ.Value, "-e")
+	case "control-path":
+		wasUnset := p.layer.Control().Path().IsUnset()
+		if err := clikit.ApplyOptionKV(&p.layer, "ControlPath", occ.Value, clikit.OccFlagLabel(occ)); err != nil {
+			return true, err
+		}
+		if wasUnset {
+			p.ctlSocket = occ.Value
+		}
+		return true, nil
 	default:
 		return false, nil
 	}
+}
+
+func (p *sshFlagParser) applySSHControlOccurrence(occ cliflag.Occurrence) error {
+	switch occ.ID {
+	case "tty":
+		p.recordTTYFlag()
+		return nil
+	case "no-tty":
+		p.ttyCount = 0
+		p.ttyMode = engine.RequestTTYNo
+		return nil
+	case "no-command":
+		p.noCommand = occ.BoolVal
+		return nil
+	case "background":
+		p.background = occ.BoolVal
+		return nil
+	case "dump-config":
+		p.dumpConfig = occ.BoolVal
+		return nil
+	case "control-master":
+		p.recordControlMasterFlag()
+		return nil
+	case "mux-control":
+		return p.applyMuxControlAction(occ.Value)
+	case "stdio-forward":
+		return p.applyStdioForwardTemplate(occ.Value)
+	default:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+	}
+}
+
+func (p *sshFlagParser) recordTTYFlag() {
+	p.ttyCount++
+	if p.ttyCount >= 2 {
+		p.ttyMode = engine.RequestTTYForce
+		return
+	}
+	p.ttyMode = engine.RequestTTYYes
 }
 
 func (p *sshFlagParser) recordControlMasterFlag() {
@@ -242,40 +229,13 @@ func (p *sshFlagParser) recordControlMasterFlag() {
 	}
 }
 
-func (p *sshFlagParser) applySSHExtraValueFlag(ch byte, rest string) (bool, bool, error) {
-	switch ch {
-	case 'L', 'R', 'D', 'O', 'S', 'W', 'w', 'e':
-		val, err := p.cur.ConsumeShortArg(ch, rest)
-		if err != nil {
-			return false, true, err
-		}
-		return true, true, p.applyExtraValue(ch, val)
-	default:
-		return false, false, nil
+func (p *sshFlagParser) applyMuxControlAction(val string) error {
+	act, err := engine.ParseMuxControlAction(val)
+	if err != nil {
+		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "-O"), i18n.BoundStr("value", val))
 	}
-}
-
-func (p *sshFlagParser) applyExtraValue(ch byte, val string) error {
-	switch ch {
-	case 'L', 'R', 'D', 'w':
-		return ApplyShortForwardFlag(ch, val, &p.forwards, &p.rawTUNs)
-	case 'e':
-		return clikit.ApplyOptionKV(&p.layer, "EscapeChar", val, "-e")
-	case 'O':
-		act, err := engine.ParseMuxControlAction(val)
-		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "-O"), i18n.BoundStr("value", val))
-		}
-		p.muxAction = act
-		return nil
-	case 'S':
-		p.ctlSocket = val
-		return clikit.ApplyOptionKV(&p.layer, "ControlPath", val, "-S")
-	case 'W':
-		return p.applyStdioForwardTemplate(val)
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.Str("flag", string(ch)))
-	}
+	p.muxAction = act
+	return nil
 }
 
 func (p *sshFlagParser) applyStdioForwardTemplate(val string) error {

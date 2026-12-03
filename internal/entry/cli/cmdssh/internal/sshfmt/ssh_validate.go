@@ -7,15 +7,12 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-func (p *sshFlagParser) finish() (SSHCommandArgs, error) {
-	if p.common.ShowHelp {
-		return SSHCommandArgs{ShowHelp: true}, nil
-	}
-	pos := p.cur.Rest()
+func (p *sshFlagParser) finish(pos []string) (SSHCommandArgs, error) {
 	if len(pos) == 0 || strings.TrimSpace(pos[0]) == "" {
 		return SSHCommandArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHMissingTarget)
 	}
@@ -55,6 +52,7 @@ func (p *sshFlagParser) finish() (SSHCommandArgs, error) {
 		explicitFA = true
 	}
 	return SSHCommandArgs{
+		Common:               p.common,
 		TargetSpec:           target,
 		CommandArgs:          cmdArgs,
 		CLIOptions:           p.layer,
@@ -261,34 +259,33 @@ func SplitSubsystemArgs(isSubsystem bool, cmdArgs []string) (subsystem string, r
 	return strings.TrimSpace(strings.Join(cmdArgs, " ")), nil
 }
 
-// ParseTUNModeLongFlag 解析 `--tun-mode` 长选项并写入 dst。
-func ParseTUNModeLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *engine.TUNMode) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	m, err := engine.ParseTUNMode(raw)
-	if err != nil {
-		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--tun-mode"), i18n.BoundStr("value", raw))
-	}
-	*dst = m
-	return nil
-}
-
-// ApplyShortForwardFlag 解析 `-L/-R/-D/-w` 转发短选项并追加至目标切片。
-func ApplyShortForwardFlag(ch byte, val string, forwards *[]engine.ForwardSpec, rawTUNs *[]string) error {
-	switch ch {
-	case 'L':
-		return AppendParsedFwd(engine.ForwardLocal, val, forwards)
-	case 'R':
-		return AppendParsedFwd(engine.ForwardRemote, val, forwards)
-	case 'D':
-		return AppendParsedFwd(engine.ForwardDynamic, val, forwards)
-	case 'w':
-		*rawTUNs = append(*rawTUNs, val)
-		return nil
+// ApplyForwardOccurrence 按单个 cliflag.Occurrence 单趟回放转发与 TUN 封装标志
+// （-L / -R / -D / -w / --tun-mode）；未命中时返回 handled=false, err=nil。
+func ApplyForwardOccurrence(
+	occ cliflag.Occurrence,
+	forwards *[]engine.ForwardSpec,
+	rawTUNs *[]string,
+	tunMode *engine.TUNMode,
+) (bool, error) {
+	switch occ.ID {
+	case "local-forward":
+		return true, AppendParsedFwd(engine.ForwardLocal, occ.Value, forwards)
+	case "remote-forward":
+		return true, AppendParsedFwd(engine.ForwardRemote, occ.Value, forwards)
+	case "dynamic-forward":
+		return true, AppendParsedFwd(engine.ForwardDynamic, occ.Value, forwards)
+	case "tun-forward":
+		*rawTUNs = append(*rawTUNs, occ.Value)
+		return true, nil
+	case "tun-mode":
+		m, err := engine.ParseTUNMode(occ.Value)
+		if err != nil {
+			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)), i18n.BoundStr("value", occ.Value))
+		}
+		*tunMode = m
+		return true, nil
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.Str("flag", string(ch)))
+		return false, nil
 	}
 }
 

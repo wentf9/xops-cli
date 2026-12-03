@@ -6,6 +6,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -21,13 +22,18 @@ func RunMux(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	rt, sub, rest := d.RT, d.Sub, d.Rest
 	parsed, err := sshfmt.ParseMuxArgs(sub, rest)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("mux", rest)), err)
+		errSpec := clispec.Mux()
+		if leafSpec, ok := clispec.MuxSubcommand(sub); ok {
+			errSpec = leafSpec
+		}
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(errSpec, rest), err)
 	}
+	rt = rt.WithCommon(parsed.Common)
 	if parsed.Common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, MuxHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
 	if parsed.Sub == "daemon" {
 		return runMuxDaemon(ctx, rt, parsed, jsonOut)
 	}

@@ -2,11 +2,12 @@ package sshfmt
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -21,101 +22,57 @@ type TunnelArgs struct {
 	TUNMode  engine.TUNMode
 }
 
-// ParseTunnelArgs 解析 `xops tunnel` 全部子动作、标志与位置参数。
+// ParseTunnelArgs 委托 cliflag.Parse(clispec.Tunnel(), args) 解析 `xops tunnel` 全部子动作、
+// 通用标志、10 项 OpenSSH 长别名、诊断与转发标志（依托 OptionalSubcommand 支持前置标志后匹配子命令与 help）；
+// 命中 `-h`/`--help` 或 `help` 子命令时先于业务标志回放委托 clikit.ResolveHelpCommon 统一补扫与校验 `--lang`/`--json`（R-N7）。
 func ParseTunnelArgs(args []string) (TunnelArgs, error) {
-	sub := ""
-	rest := args
-	switch args[0] {
-	case "start", "local", "remote", "dynamic", "tun":
-		sub = args[0]
-		rest = args[1:]
+	spec := clispec.Tunnel()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return TunnelArgs{}, err
+	}
+	if parsed.ShowHelp || parsed.Subcommand == "help" {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return TunnelArgs{}, hErr
+		}
+		return TunnelArgs{Common: helpCommon}, nil
 	}
 	out := TunnelArgs{
 		CLIOpts: option.UnsetOptionLayer(),
 		TUNMode: engine.TUNModePointToPoint,
 	}
-	cur := clikit.NewFlagCursor(rest)
-	var pos []string
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "--" {
-			cur.Next()
-			pos = append(pos, cur.Rest()...)
-			break
+	hasNonCommon := false
+	for _, occ := range parsed.Occurrences {
+		nonCommon, applyErr := applyTunnelOccurrence(occ, &out)
+		if applyErr != nil {
+			return TunnelArgs{}, applyErr
 		}
-		if tok == "-h" || tok == "--help" {
-			out.Common.ShowHelp = true
-			return out, nil
-		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			pos = append(pos, cur.Next())
-			continue
-		}
-		if err := parseTunnelFlag(cur, &out); err != nil {
-			return TunnelArgs{}, err
-		}
-		if out.Common.ShowHelp {
-			return out, nil
+		if nonCommon {
+			hasNonCommon = true
 		}
 	}
-	return finalizeTunnelArgs(sub, pos, out)
-}
-
-func parseTunnelFlag(cur *clikit.FlagCursor, out *TunnelArgs) error {
-	if strings.HasPrefix(cur.Peek(), "--") {
-		if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.Common); err != nil || consumed {
-			return err
-		}
-		tok := cur.Next()
-		name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-		if name == "tun-mode" {
-			return ParseTUNModeLongFlag(cur, name, inlineVal, hasEq, &out.TUNMode)
-		}
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	tok := cur.Next()
-	return parseTunnelShortCluster(cur, tok[1:], out)
-}
-
-func parseTunnelShortCluster(cur *clikit.FlagCursor, cluster string, out *TunnelArgs) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		rest := cluster[i+1:]
-		if out.Diag.ApplyShortFlag(ch) {
-			continue
-		}
-		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.CLIOpts); ok || err != nil {
-			if err != nil || consumedRest {
-				return err
-			}
-			continue
-		}
-		done, err := applyTunnelDedicatedShortFlag(cur, ch, rest, cluster, out)
-		if err != nil || done {
-			return err
-		}
-	}
-	return nil
-}
-
-func applyTunnelDedicatedShortFlag(cur *clikit.FlagCursor, ch byte, rest, cluster string, out *TunnelArgs) (done bool, err error) {
-	switch ch {
-	case 'h':
-		if rest != "" {
-			return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
-		}
+	if parsed.Subcommand == "" && len(parsed.Positionals) == 0 && !parsed.HasDash && !hasNonCommon {
 		out.Common.ShowHelp = true
-		return true, nil
-	case 'L', 'R', 'D', 'w':
-		val, err := cur.ConsumeShortArg(ch, rest)
-		if err != nil {
-			return true, err
-		}
-		return true, ApplyShortForwardFlag(ch, val, &out.Forwards, &out.RawTUNs)
-	default:
-		r, _ := utf8.DecodeRuneInString(string(ch))
-		return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+		return out, nil
 	}
+	return finalizeTunnelArgs(parsed.Subcommand, parsed.Positionals, out)
+}
+
+func applyTunnelOccurrence(occ cliflag.Occurrence, out *TunnelArgs) (bool, error) {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.Common); handled || err != nil {
+		return false, err
+	}
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &out.CLIOpts); handled || err != nil {
+		return true, err
+	}
+	if clikit.ApplyDiagOccurrence(occ, &out.Diag) {
+		return true, nil
+	}
+	if handled, err := ApplyForwardOccurrence(occ, &out.Forwards, &out.RawTUNs, &out.TUNMode); handled || err != nil {
+		return true, err
+	}
+	return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 }
 
 func finalizeTunnelArgs(sub string, pos []string, out TunnelArgs) (TunnelArgs, error) {
@@ -125,7 +82,8 @@ func finalizeTunnelArgs(sub string, pos []string, out TunnelArgs) (TunnelArgs, e
 	if err := AppendParsedTUNSpecs(out.TUNMode, out.RawTUNs, &out.Forwards); err != nil {
 		return TunnelArgs{}, err
 	}
-	if strings.TrimSpace(out.Target) == "" {
+	out.Target = strings.TrimSpace(out.Target)
+	if out.Target == "" {
 		return TunnelArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHMissingTarget)
 	}
 	if len(out.Forwards) == 0 {

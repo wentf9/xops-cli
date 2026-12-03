@@ -9,22 +9,24 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 // RunExec 执行 `xops exec`：自动依据目标选择路由至单机 Exec/ExecPrivileged 或多机并发 BatchExec，
-// 并完整支持 `--shell <file|->`、无位置命令非 TTY stdin 自动脚本模式及批量提权（ADR-020）。
+// 并完整支持 `--shell <file|-> -- <args...>`、`--symlink-policy`、无位置命令非 TTY stdin 自动脚本模式及批量提权（ADR-020 / ADR-022）。
 func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := parseExecArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("exec", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Exec(), args), err)
 	}
+	rt = rt.WithCommon(parsed.Common)
 	if parsed.Common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, ExecHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
 	cmdPlan, execOverride, failCode, err := buildExecCommandPlan(ctx, rt, parsed)
 	if err != nil {
 		return rt.Fail(failCode, jsonOut, err)
@@ -56,6 +58,7 @@ func runSingleExec(
 	if jsonOut {
 		stdout, stderr = &outBuf, &errBuf
 	}
+	// ADR-022 R-B8：PlanKindScript 独占远端标准输入传输脚本文本，显式置 Stdin=nil 不转发宿主 os.Stdin。
 	stdin := rt.Stdin
 	if cmdPlan.Kind() == execution.PlanKindScript {
 		stdin = nil

@@ -2,7 +2,6 @@ package sshfmt
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -10,38 +9,54 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// ExecArgs 保存 `xops exec` 参数解析产出的单机/批量执行参数、选项层、脚本路径与统一提权配置。
+// ExecArgs 保存 `xops exec` 参数解析产出的单机/批量执行参数、选项层、脚本路径、脚本参数与统一提权配置。
 type ExecArgs struct {
-	Common         clikit.CommonFlags
-	Diag           clikit.DiagnosticFlags
-	CLIOpts        option.OptionLayer
-	RequestTTY     engine.RequestTTYMode
-	TTYCount       int
-	Targets        []string
-	AllNodes       bool
-	Nodes          []string
-	Tags           []inventory.Tag
-	ExcludeNodes   []string
-	ExcludeTags    []inventory.Tag
-	Concurrency    int
-	FailFast       bool
-	Stream         bool
-	MaxOutputBytes algebraic.Option[uint64]
-	OutputDir      algebraic.Option[pathalg.LocalDir]
-	Timeout        algebraic.Option[algebraic.Duration]
-	Dialect        algebraic.Option[execution.LaunchDialect]
-	Interpreter    execution.Interpreter
-	LoginMode      execution.LoginMode
-	WorkDir        algebraic.Option[pathalg.RemotePath]
-	EnvVars        map[string]string
-	ShellPath      string
-	HasShell       bool
-	Privilege      clikit.PrivilegeFlags
-	CommandArgs    []string
+	Common           clikit.CommonFlags
+	Diag             clikit.DiagnosticFlags
+	CLIOpts          option.OptionLayer
+	RequestTTY       engine.RequestTTYMode
+	TTYCount         int
+	Targets          []string
+	AllNodes         bool
+	Nodes            []string
+	Tags             []inventory.Tag
+	ExcludeNodes     []string
+	ExcludeTags      []inventory.Tag
+	Concurrency      int
+	FailFast         bool
+	Stream           bool
+	MaxOutputBytes   algebraic.Option[uint64]
+	OutputDir        algebraic.Option[pathalg.LocalDir]
+	Timeout          algebraic.Option[algebraic.Duration]
+	Dialect          algebraic.Option[execution.LaunchDialect]
+	Interpreter      execution.Interpreter
+	LoginMode        execution.LoginMode
+	WorkDir          algebraic.Option[pathalg.RemotePath]
+	EnvVars          map[string]string
+	ShellPath        string
+	HasShell         bool
+	ScriptArgs       []string
+	SymlinkPolicy    pathalg.SymlinkPolicy
+	HasSymlinkPolicy bool
+	HasDash          bool
+	Privilege        clikit.PrivilegeFlags
+	CommandArgs      []string
+}
+
+// execParseState 在单趟 Occurrence 回放期间隔离位置目标槽位占用态与显式选择器目标，供 finalizeExecArgs 校验 R-B6 / R-M13 约束。
+type execParseState struct {
+	out             ExecArgs
+	hasPosTarget    bool
+	posTarget       string
+	explicitTargets []string
+	afterDash       []string
+	passThrough     []string
 }
 
 // HasInclusionSelector 报告命令行是否已显式提供任意包含型目标选择器（--all/--nodes/--tags/--targets）。
@@ -59,166 +74,140 @@ func (a ExecArgs) HasActivePrivilegePolicy() bool {
 	return a.Privilege.IsActive()
 }
 
-// ParseExecArgs 解析 `xops exec` 全部短选项、长选项、目标选择器与远端命令参数。
+// ParseExecArgs 委托 cliflag.Parse(clispec.Exec(), args) 解析 `xops exec` 全部标志、目标选择器、
+// 脚本模式（含 `--symlink-policy` 与 `-- <args...>`）与远端命令参数，并按原始出现顺序单趟回放。
 func ParseExecArgs(args []string) (ExecArgs, error) {
-	out := ExecArgs{
-		CLIOpts: option.UnsetOptionLayer(),
-		EnvVars: map[string]string{},
+	spec := clispec.Exec()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return ExecArgs{}, err
 	}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "--" {
-			cur.Next()
-			out.CommandArgs = cur.Rest()
-			break
+	if parsed.ShowHelp {
+		// 帮助短路优先（ADR-022 §5.2 / R-N7），委托统一有错轨道 ResolveHelpCommon 校验后置 --lang 与 --json。
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return ExecArgs{}, hErr
 		}
-		if tok == "-h" || tok == "--help" {
-			out.Common.ShowHelp = true
-			return out, nil
-		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			collectExecPositional(cur, &out)
-			break
-		}
-		if err := parseExecFlag(cur, &out); err != nil {
+		return ExecArgs{
+			CLIOpts: option.UnsetOptionLayer(),
+			Common:  helpCommon,
+		}, nil
+	}
+	st := execParseState{
+		out: ExecArgs{
+			CLIOpts: option.UnsetOptionLayer(),
+			EnvVars: map[string]string{},
+			HasDash: parsed.HasDash,
+		},
+		afterDash:   parsed.AfterDash,
+		passThrough: parsed.PassThrough,
+	}
+	if len(parsed.Positionals) > 0 {
+		st.hasPosTarget = true
+		st.posTarget = strings.TrimSpace(parsed.Positionals[0])
+	}
+	for _, occ := range parsed.Occurrences {
+		if err := applyExecOccurrence(occ, &st); err != nil {
 			return ExecArgs{}, err
 		}
-		if out.Common.ShowHelp {
-			return out, nil
-		}
 	}
-	return finalizeExecArgs(out)
+	return finalizeExecArgs(st)
 }
 
-func collectExecPositional(cur *clikit.FlagCursor, out *ExecArgs) {
-	rest := cur.Rest()
-	if !out.HasInclusionSelector() {
-		out.Targets = []string{rest[0]}
-		rest = rest[1:]
-		if len(rest) > 0 && rest[0] == "--" {
-			rest = rest[1:]
-		}
+func applyExecOccurrence(occ cliflag.Occurrence, st *execParseState) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &st.out.Common); handled || err != nil {
+		return err
 	}
-	out.CommandArgs = rest
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &st.out.CLIOpts); handled || err != nil {
+		return err
+	}
+	if clikit.ApplyDiagOccurrence(occ, &st.out.Diag) {
+		return nil
+	}
+	if handled, err := clikit.ApplyPrivilegeOccurrence(occ, &st.out.Privilege, false); handled || err != nil {
+		return err
+	}
+	return applyExecDedicatedOccurrence(occ, st)
 }
 
-func parseExecFlag(cur *clikit.FlagCursor, out *ExecArgs) error {
-	if strings.HasPrefix(cur.Peek(), "--") {
-		return parseExecLongFlag(cur, out)
+func applyExecDedicatedOccurrence(occ cliflag.Occurrence, st *execParseState) error {
+	switch occ.ID {
+	case "control-path":
+		return clikit.ApplyOptionKV(&st.out.CLIOpts, "ControlPath", occ.Value, clikit.OccFlagLabel(occ))
+	case "tty":
+		applyExecTTYOccurrence(occ.BoolVal, &st.out)
+		return nil
+	case "no-tty":
+		if occ.BoolVal {
+			st.out.TTYCount = 0
+			st.out.RequestTTY = engine.RequestTTYNo
+		}
+		return nil
 	}
-	tok := cur.Next()
-	return parseExecShortCluster(cur, tok[1:], out)
+	if handled, err := applyExecSelectorOccurrence(occ, st); handled || err != nil {
+		return err
+	}
+	if handled, err := applyExecRuntimeOccurrence(occ, st); handled || err != nil {
+		return err
+	}
+	if handled, err := applyExecPlanOccurrence(occ, st); handled || err != nil {
+		return err
+	}
+	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", occ.RawFlag))
 }
 
-func parseExecShortCluster(cur *clikit.FlagCursor, cluster string, out *ExecArgs) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		if out.Diag.ApplyShortFlag(ch) {
-			continue
-		}
-		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.CLIOpts); ok || err != nil {
-			if err != nil || consumedRest {
-				return err
-			}
-			continue
-		}
-		done, err := applyExecDedicatedShortFlag(cur, ch, cluster[i+1:], out)
-		if err != nil || done {
-			return err
-		}
-	}
-	return nil
-}
-
-func applyExecDedicatedShortFlag(cur *clikit.FlagCursor, ch byte, rest string, out *ExecArgs) (done bool, err error) {
-	switch ch {
-	case 'h':
-		out.Common.ShowHelp = true
-		return true, nil
-	case 'S':
-		val, err := cur.ConsumeShortArg('S', rest)
-		if err != nil {
-			return true, err
-		}
-		return true, clikit.ApplyOptionKV(&out.CLIOpts, "ControlPath", val, "-S")
-	case 't':
-		out.TTYCount++
-		if out.TTYCount >= 2 {
-			out.RequestTTY = engine.RequestTTYForce
-		} else {
-			out.RequestTTY = engine.RequestTTYYes
-		}
-		return false, nil
-	case 'T':
+func applyExecTTYOccurrence(enabled bool, out *ExecArgs) {
+	if !enabled {
 		out.TTYCount = 0
-		out.RequestTTY = engine.RequestTTYNo
-		return false, nil
-	default:
-		r, _ := utf8.DecodeRuneInString(string(ch))
-		return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
+		out.RequestTTY = engine.RequestTTYUnset
+		return
 	}
+	out.TTYCount++
+	if out.TTYCount >= 2 {
+		out.RequestTTY = engine.RequestTTYForce
+		return
+	}
+	out.RequestTTY = engine.RequestTTYYes
 }
 
-func parseExecLongFlag(cur *clikit.FlagCursor, out *ExecArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.Common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if handled, err := parseExecSelectorFlag(cur, name, inlineVal, hasEq, out); handled || err != nil {
-		return err
-	}
-	if handled, err := parseExecRuntimeFlag(cur, name, inlineVal, hasEq, out); handled || err != nil {
-		return err
-	}
-	return parseExecPrivFlag(cur, name, inlineVal, hasEq, tok, out)
-}
-
-func parseExecSelectorFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *ExecArgs) (bool, error) {
-	switch name {
+func applyExecSelectorOccurrence(occ cliflag.Occurrence, st *execParseState) (bool, error) {
+	label := clikit.OccFlagLabel(occ)
+	switch occ.ID {
 	case "all":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.AllNodes = v
-		return true, err
-	case "target", "targets":
-		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.Targets)
+		st.out.AllNodes = occ.BoolVal
+		return true, nil
+	case "target":
+		return true, appendParsedTargetExprs(label, occ.Value, &st.explicitTargets)
 	case "nodes":
-		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.Nodes)
+		return true, appendParsedTargetExprs(label, occ.Value, &st.out.Nodes)
 	case "exclude-nodes":
-		return true, appendParsedTargetExprs(cur, name, inlineVal, hasEq, &out.ExcludeNodes)
+		return true, appendParsedTargetExprs(label, occ.Value, &st.out.ExcludeNodes)
 	case "tags":
-		return true, appendParsedTags(cur, name, inlineVal, hasEq, &out.Tags)
+		return true, appendParsedTags(label, occ.Value, &st.out.Tags)
 	case "exclude-tags":
-		return true, appendParsedTags(cur, name, inlineVal, hasEq, &out.ExcludeTags)
+		return true, appendParsedTags(label, occ.Value, &st.out.ExcludeTags)
 	default:
 		return false, nil
 	}
 }
 
-func parseExecRuntimeFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *ExecArgs) (bool, error) {
-	switch name {
+func applyExecRuntimeOccurrence(occ cliflag.Occurrence, st *execParseState) (bool, error) {
+	switch occ.ID {
 	case "fail-fast":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.FailFast = v
-		return true, err
+		st.out.FailFast = occ.BoolVal
+		return true, nil
 	case "stream":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.Stream = v
-		return true, err
+		st.out.Stream = occ.BoolVal
+		return true, nil
 	case "concurrency", "max-output-bytes", "out-dir", "timeout", "shell":
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return true, err
-		}
-		return true, applyExecRuntimeValue(name, raw, out)
+		return true, applyExecRuntimeValue(occ.ID, occ.Value, &st.out)
 	default:
-		return parseExecPlanFlag(cur, name, inlineVal, hasEq, out)
+		return false, nil
 	}
 }
 
-func applyExecRuntimeValue(name, raw string, out *ExecArgs) error {
-	switch name {
+func applyExecRuntimeValue(id, raw string, out *ExecArgs) error {
+	switch id {
 	case "concurrency":
 		v, err := clikit.ParsePositiveInt("--concurrency", raw)
 		out.Concurrency = v

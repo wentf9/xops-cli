@@ -87,7 +87,8 @@ func TestApp_UnifiedPreScannerJSONAndHelpShortCluster(t *testing.T) {
 		})
 	}
 
-	// 2. ssh -hl --lang=fr 不得被 -l 吞掉；ssh -hl --lang=zh 必须输出简体中文帮助。
+	// 2. ssh -hl --lang=fr 不得被 -l 吞掉；ssh -hl --lang=zh 按 ADR-022 D6/R-M14 拒绝短簇混写 -h 并以中文报错，
+	// 独立 ssh -h --lang=zh 与 ssh node1 -h --lang=zh 零触盘输出简体中文帮助。
 	assertSSHShortClusterHelp(t, cat)
 }
 
@@ -97,12 +98,21 @@ func assertSSHShortClusterHelp(t *testing.T, cat *i18n.Catalog) {
 	if code := hBad.app.Run(context.Background(), []string{"ssh", "-hl", "--lang=fr"}); code != clikit.ExitUsage || hBad.stdout.Len() != 0 {
 		t.Fatalf("ssh -hl --lang=fr 期望 ExitUsage 且 stdout 空: code=%d out=%q err=%q", code, hBad.stdout.String(), hBad.stderr.String())
 	}
-	hZh := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
-	if code := hZh.app.Run(context.Background(), []string{"ssh", "-hl", "--lang=zh"}); code != clikit.ExitOK || hZh.factoryCalls != 0 {
-		t.Fatalf("ssh -hl --lang=zh 期望 ExitOK 且零触盘: code=%d calls=%d err=%q", code, hZh.factoryCalls, hZh.stderr.String())
+	hZhCluster := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
+	if code := hZhCluster.app.Run(context.Background(), []string{"ssh", "-hl", "--lang=zh"}); code != clikit.ExitUsage || hZhCluster.stdout.Len() != 0 || hZhCluster.factoryCalls != 0 {
+		t.Fatalf("ssh -hl --lang=zh 期望 ExitUsage、stdout 空且零触盘: code=%d calls=%d out=%q err=%q", code, hZhCluster.factoryCalls, hZhCluster.stdout.String(), hZhCluster.stderr.String())
 	}
-	if !strings.Contains(hZh.stdout.String(), "远端主机连接端口") {
-		t.Fatalf("ssh -hl --lang=zh 应渲染中文 SSH 帮助，实际=%q", hZh.stdout.String())
+	if !strings.Contains(hZhCluster.stderr.String(), "-h 不能与其他短标志混写于 -hl") {
+		t.Fatalf("ssh -hl --lang=zh 应渲染中文短簇禁混写错误，实际=%q", hZhCluster.stderr.String())
+	}
+	for _, helpArgs := range [][]string{{"ssh", "-h", "--lang=zh"}, {"ssh", "node1", "-h", "--lang=zh"}} {
+		hZh := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
+		if code := hZh.app.Run(context.Background(), helpArgs); code != clikit.ExitOK || hZh.factoryCalls != 0 {
+			t.Fatalf("%v 期望 ExitOK 且零触盘: code=%d calls=%d err=%q", helpArgs, code, hZh.factoryCalls, hZh.stderr.String())
+		}
+		if !strings.Contains(hZh.stdout.String(), "远端主机连接端口") {
+			t.Fatalf("%v 应渲染中文 SSH 帮助，实际=%q", helpArgs, hZh.stdout.String())
+		}
 	}
 }
 

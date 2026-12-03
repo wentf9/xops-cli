@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 )
 
@@ -14,26 +15,19 @@ func parseTunnelArgs(args []string) (tunnelArgs, error) {
 	return sshfmt.ParseTunnelArgs(args)
 }
 
-// RunTunnel 执行 `xops tunnel`（别名 `forward`），支持 start / local / remote / dynamic / tun 及 OpenSSH -L/-R/-D/-w 风格。
+// RunTunnel 执行 `xops tunnel`（别名 `forward`），支持前置 SSH/通用标志、OptionalSubcommand（start/local/remote/dynamic/tun/help）
+// 以及 OpenSSH -L/-R/-D/-w 转发规格。
 func RunTunnel(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	prefix, rest, err := clikit.ConsumeSubcommandPrefix(args)
+	parsed, err := parseTunnelArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(prefix.JSON || clikit.HasJSONFlagForCommand("tunnel", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Tunnel(), args), err)
 	}
-	rt = rt.WithPrefix(prefix)
-	if prefix.ShowHelp || len(rest) == 0 || rest[0] == "help" {
-		_, _ = io.WriteString(rt.Stdout, TunnelHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	parsed, err := parseTunnelArgs(rest)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("tunnel", rest)), err)
-	}
+	rt = rt.WithCommon(parsed.Common)
 	if parsed.Common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, TunnelHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngineDiagnostic(ctx, initOpts, parsed.Diag, clikit.ExitSSHError, jsonOut, func(scopedRT *clikit.Runtime, runner clikit.SessionRunner) int {
 		return runTunnelWithRunner(ctx, scopedRT, runner, parsed, jsonOut, nil)
