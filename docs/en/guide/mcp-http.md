@@ -62,7 +62,6 @@ xops mcp serve --transport http --listen 0.0.0.0:8080 \
 | `--max-message-bytes` / `--http-chunk-size` | Max JSON-RPC message size (default `4 MiB`) / streaming chunk size (default `1 MiB`) |
 | `--max-auth-concurrency <n>` | Maximum concurrent HTTP Bearer token verifications |
 | `--prune-superseded-journals` / `--fail-on-corrupt-journal` | Prune superseded WAL journals / fail closed on corrupt journal at startup |
-| `-F <configfile>` | Alternate OpenSSH config file (validated fail-closed if specified; `none` disables) |
 | `--policy <profile>` | Policy profile (MCP defaults to **`strict_agent`**) |
 | `--lang <en\|zh>` | Applies only to `xops mcp` CLI help and startup errors; **never affects** MCP wire tool schemas or responses (always canonical English) |
 
@@ -70,7 +69,7 @@ xops mcp serve --transport http --listen 0.0.0.0:8080 \
 
 In MCP mode, `cmd/xops` and `core/engine` physically enforce strict least-privilege isolation:
 
-1. **Zero `OperatorReadFS` (`ScopedRootFS` Only) & Sandbox Exclusion**: MCP mode sets `OperatorReadFS == nil`, `Interaction == nil`, and `Terminal == nil`. All local I/O is confined inside the `os.Root` sandboxes given by `--transfer-root` / `--artifact-root`. Startup also verifies via `osfs.IsPathWithinRoot` that **`vault.*.key_file` and `mcp.auth.token_file` are strictly outside `transfer_root` and `artifact_root`**, preventing sandboxed file tools from reading key or token files.
+1. **Zero `OperatorReadFS` (`ScopedRootFS` Only) & Sandbox Exclusion**: Via `InventoryService.ForMCPSandbox()`, MCP mode sets `OperatorReadFS == nil`, `Interaction == nil`, and `Terminal == nil`, disables `adhoc_rules` (`AllowAdHocRules=false`), and strips `FileFormatImporter` (forbidding `file_path`, `follow_includes`, `prune`, non-`SymlinkReject`, writable `sync_source`, and modifying `adhoc_rules`-referenced profiles). All local I/O is confined inside the `os.Root` sandboxes given by `--transfer-root` / `--artifact-root`. Startup also verifies via `osfs.IsPathWithinRoot` that **`vault.*.key_file` and `mcp.auth.token_file` are strictly outside `transfer_root` and `artifact_root`**, preventing sandboxed file tools from reading key or token files.
 2. **Important Note for `AuthPrivateKey`, `ssh-agent`, and Read-Only Vaults**:
    - Because `OperatorReadFS == nil`, identities configured with `kind: private_key` (`AuthPrivateKey`) **cannot load private key files directly from host disk** in MCP mode (they fail closed with `ErrSignerUnavailable`).
    - For key-based SSH authentication under MCP, load your keys into **`ssh-agent`** (`SSH_AUTH_SOCK` on Unix or the ACL-verified `\\.\pipe\openssh-ssh-agent` named pipe on Windows) and configure `kind: agent` (or include `agent` in a `composite` identity).

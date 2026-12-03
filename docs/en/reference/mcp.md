@@ -2,13 +2,13 @@
 
 The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`2024-11-05`** fallback). Every tool schema enforces `"additionalProperties": false`, returns both text blocks and canonical JSON `structuredContent`, and supports uniform `risk` hints and two-step `approval` submissions.
 
-> **Security Boundary Reminder**: MCP mode physically enforces `OperatorReadFS == nil` (`ScopedRootFS` only), wraps all Vault stores as `read_only=true` at runtime (injecting a `5m` default `unlock_idle_ttl` for `key_file` offline vaults when unset, while forbidding `key_file`/`token_file` inside `transfer_root`/`artifact_root`), and defaults to the `strict_agent` circuit-breaking profile. Use **`ssh-agent`** for private-key authentication (see [MCP Server Guide](../guide/mcp-http)).
+> **Security Boundary Reminder**: Via `InventoryService.ForMCPSandbox()`, MCP mode physically enforces `OperatorReadFS == nil` (`ScopedRootFS` only), `AllowAdHocRules=false` (top-level `adhoc_rules` disabled), and strips `FileFormatImporter`, wraps all Vault stores as `read_only=true` at runtime (injecting a `5m` default `unlock_idle_ttl` for `key_file` offline vaults when unset, while forbidding `key_file`/`token_file` inside `transfer_root`/`artifact_root`), and defaults to the `strict_agent` circuit-breaking profile. Use **`ssh-agent`** for private-key authentication (see [MCP Server Guide](../guide/mcp-http)).
 
 ## 1. Seven Discriminated Tools
 
 | Tool Name | Responsibility | Supported `action` Values |
 | --- | --- | --- |
-| `nodes` | Inventory queries, CAS CRUD, Tarjan DAG check, read-only doctor, target resolution, and unified import | `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `list_nodes`, `get_node`, `create_node`, `update_node`, `delete_node`, `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` |
+| `nodes` | Inventory queries, Profile/Host/Identity/Node CAS CRUD, default identity management, Tarjan DAG check, read-only doctor, target resolution, and sandboxed stream import/sync (29 actions) | `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `set_default_identity`, `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `upsert_profile`, `delete_profile`, `list_nodes`, `get_node`, `create_node`, `update_node`, `rename_node`, `delete_node`, `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` |
 | `terminal_exec` | Single exec, privileged exec, two-stage shell probe, concurrent batch exec, and Playbook v2 runs | `exec`, `exec_privileged`, `probe_shell`, `batch_exec`, `run_playbook` |
 | `terminal_session` | Cross-request persistent PTY managed session lifecycle | `open`, `read`, `write`, `resize`, `signal`, `inspect`, `close` |
 | `file` | Remote SFTP atomic read/write, FSTAT-anchored patch, rename, and directory mutations (0 `OperatorReadFS`) | `read`, `write`, `patch`, `stat`, `rename`, `list`, `mkdir`, `remove`, `removedir` |
@@ -20,14 +20,18 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 
 ### `nodes`
 
-- Lookup & mutation: `id`, `target`, `host`, `identity`, `node`, `expected_revision`
+- Lookup, default identity & entity payloads: `id`, `identity_id` / `clear` (mutually exclusive for `set_default_identity`), `old_id` / `new_id` / `keep_old_id_as_alias` / `cascade_refs` (for `rename_node`), `sync_derived_node_ids`, `target`, `host`, `identity`, `profile`, `node`, `expected_revision`
 - Cleanup & diagnostics: `gc_unreferenced_old_secrets`, `delete_unused_secrets`, `require_secrets_unreferenced`, `check_vault_secrets`, `check_private_keys`
-- Import: `format` (`openssh` / `csv`), `source_name`, `content` (inline payload—never reads arbitrary host paths), `bundle`, `dry_run`
+- Sandboxed stream import & sync: `format` (`openssh` / `csv`), `source_name`, `content` (inline payload—never reads arbitrary host paths), `bundle`, `sync_mode` (`add_only` default \| `upsert`; `upsert` requires `sync_source`), `sync_source`, `merge_policy` (`preserve_manual` \| `sync_native_metadata`), `dry_run`
+- **MCP Sandbox Prohibitions (ADR-021)**:
+  - `sync_source` is **read-only metadata** on manual entity CRUD (`create/update host/identity/node` reject writable `sync_source` and preserve existing values on updates);
+  - `file_path`, `follow_includes=true`, and `sync_mode=prune` (as well as non-`SymlinkReject` policies) are physically denied;
+  - Top-level `adhoc_rules` are permanently disabled in MCP, and `strict_agent`/MCP deny modifying or deleting any `Profile` referenced by `adhoc_rules` (blocking cross-boundary poisoning of human CLI sessions).
 
 ### `terminal_exec`
 
 - Targets: `target`, `targets`, `selector`, `exclude_nodes`, `exclude_tags`
-- Execution: `command`, `work_dir`, `env`, `stdin`, `timeout`, `max_output_bytes`, `pty`, `term` (propagates managed node `Node.execution` and top-level `execution:` across the 6-level inheritance chain)
+- Execution: `command`, `work_dir`, `env`, `stdin`, `timeout`, `max_output_bytes`, `pty`, `term` (propagates managed node `Node.execution`, `Profiles.execution`, and top-level `execution:` across the 7-level inheritance chain)
 - Output folding & dual-mode spill (ADR-020): `max_inline_bytes` (`1024..262144`, default `16384`), `spill_mode` (`local_artifact` (default, writes `0600` `exec-<artifact_id>.log` inside `--artifact-root` via `ScopedRootFS`; degrades to `truncate_only` if `--artifact-root` is unset) \| `remote_cache` (writes `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600` inside the same single-approval `gate`+`lease` scope) \| `truncate_only`); oversized outputs return a head+tail preview with `folded`, `total_bytes`, `total_lines`, `artifact_id`, `artifact_path`, and non-fatal `spill_error` on spill I/O failure while preserving `ExecutionOutcome`
 - Escalation: `privilege_method` (`sudo` \| `su` \| `doas` \| `auto`; omitting it inherits the target node's persisted `Node.privilege`, including `auto`/`non_interactive`/`prompt_pattern`), `target_user`, `non_interactive`, `password_ref` (omitting it inherits `Node.privilege_password_ref`; MCP always enforces `PromptPassword=false` and `strict_agent` `RiskDangerous` gating)
 - Batch & Playbook: `concurrency`, `fail_fast`, `playbook` (Playbook v2 JSON object supporting `settings`, step `privilege`, and safe `retries`/`retry_delay`), `extra_vars`, `paths`, `recursive_paths`
@@ -55,8 +59,8 @@ The XOps v2 MCP runtime negotiates protocol version **`2025-03-26`** (with **`20
 - Forwards & listing (9 actions, adds `list`): `target`, `handle` / `handle_token`, `direction` (`local` \| `remote` \| `dynamic` \| `tun`), `bind_kind` / `target_kind` (`tcp` \| `unix`), `bind_addr`, `target_addr`, `tun_mode` (`point_to_point`; `ethernet` returns `unsupported`), `tun_local_unit`, `tun_remote_unit`
 - Idempotency & managed TTL (ADR-020, for `start_forward` / `start_mux`): `request_id` (`1..128` chars, bounded 256-entry idempotency table with `specDigest` drift detection; active handles replay identically, closed handles error), `ttl_seconds` (`1..86400`, managed `conc.Nursery` auto-reclaim with audit & event logging, returning `expires_at`); `action: "list"` returns active `tunnels` (`kind`, `handle_token`, `target`, `bound_addr`, `socket_path`, `request_id`, `created_at`, `expires_at`)
 - Multiplexing: `socket_path`, `control_master`, `control_persist`, `mux_action` (`check` \| `forward` \| `cancel` \| `exit` \| `stop`)
-- **MCP Hardening Constraints (ADR-019)**:
-  - Enforces `DisallowForwardAgent=true`, `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions), `AllowFullAdHocTier4=false`, and `AllowDNSResolve=false` (zero outbound DNS canonicalization and no implicit upgrading of bare hosts to `openssh_virtual`).
+- **MCP Hardening Constraints (ADR-019 / ADR-021)**:
+  - Enforces `DisallowForwardAgent=true`, `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions), `AllowAdHocRules=false` (via `InventoryService.ForMCPSandbox()` with empty `adhoc_rules` and stripped `FileFormatImporter`), and `AllowDNSResolve=false` (read-only `resolve` performs zero outbound DNS probing).
   - Physically denies targetless `-R` reverse dynamic SOCKS5, non-loopback local TCP binds (loopback only), and local Unix forwards via `control_mux` (`mux_action=forward`).
   - Confines `-L` / `-D` local Unix sockets strictly inside `TransferRoot`/`ArtifactRoot` with forced `StreamLocalBindUnlink=no`, `ScopedRootFS` pre-checks, and kernel-level anti-symlink confinement (`osfs.ConfineRoot`).
 

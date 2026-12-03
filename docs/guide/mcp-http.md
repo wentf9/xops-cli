@@ -62,7 +62,6 @@ xops mcp serve --transport http --listen 0.0.0.0:8080 \
 | `--max-message-bytes` / `--http-chunk-size` | 单条 JSON-RPC 报文上限（默认 `4 MiB`）/ 流式分片大小（默认 `1 MiB`） |
 | `--max-auth-concurrency <n>` | HTTP Bearer Token 鉴权最大并发度 |
 | `--prune-superseded-journals` / `--fail-on-corrupt-journal` | 启动 WAL 恢复时清理过期代日志 / 遇损坏日志直接失败关闭 |
-| `-F <configfile>` | 替代 OpenSSH 配置文件（显式传入时严格检查存在性；`none` 禁用） |
 | `--policy <profile>` | 策略配置档（MCP 默认 **`strict_agent`**） |
 | `--lang <en\|zh>` | 仅作用于 `xops mcp` CLI 帮助与启动报错；**不影响** MCP 协议线上工具描述与响应（恒为规范英文） |
 
@@ -70,7 +69,7 @@ xops mcp serve --transport http --listen 0.0.0.0:8080 \
 
 XOps v2 在组合根（`cmd/xops`）与核心引擎两层为 MCP 模式实施了**物理级安全隔离**：
 
-1. **物理零 `OperatorReadFS`（仅 `ScopedRootFS`）与沙箱互斥**：MCP 运行时绝不注入 `OperatorReadFS`、`InteractionPort` 与本地 `TerminalPort`，本地文件 I/O 严格锁定在 `--transfer-root` / `--artifact-root` 的 `os.Root` 沙箱之内。启动期还会经 `osfs.IsPathWithinRoot` 强制校验 **`vault.*.key_file` 与 `mcp.auth.token_file` 绝不可位于 `transfer_root` 或 `artifact_root` 内部**，防止沙箱文件工具越权读取密钥或令牌文件。
+1. **物理零 `OperatorReadFS`（仅 `ScopedRootFS`）与沙箱互斥**：MCP 运行时经 `InventoryService.ForMCPSandbox()` 绝不注入 `OperatorReadFS`、`InteractionPort` 与本地 `TerminalPort`，同时强制关闭 `adhoc_rules`（`AllowAdHocRules=false`）并剥离 `FileFormatImporter`（禁 `file_path`、`follow_includes`、`prune` 与非 `SymlinkReject`，禁改写只读 `sync_source`，禁修改被 `adhoc_rules` 引用的 `Profile`），本地文件 I/O 严格锁定在 `--transfer-root` / `--artifact-root` 的 `os.Root` 沙箱之内。启动期还会经 `osfs.IsPathWithinRoot` 强制校验 **`vault.*.key_file` 与 `mcp.auth.token_file` 绝不可位于 `transfer_root` 或 `artifact_root` 内部**，防止沙箱文件工具越权读取密钥或令牌文件。
 2. **重要：`AuthPrivateKey` 与 `ssh-agent` / 只读 Vault 说明**：
    - 正因为 MCP 模式下 `OperatorReadFS == nil`，配置为直接读取本机磁盘私钥文件的 `kind: private_key`（`AuthPrivateKey`）身份在 MCP 中**无法从宿主机磁盘读取私钥文件**（会安全失败关闭返回 `ErrSignerUnavailable`）。
    - 在 MCP 中使用密钥认证的推荐做法：提前将私钥添加到本机 **`ssh-agent`**（Unix 通过 `SSH_AUTH_SOCK`，Windows 通过受安全 DACL 校验的 `\\.\pipe\openssh-ssh-agent` 命名管道），并为节点使用 `kind: agent` 身份（或在 `composite` 认证链中包含 `agent`）。

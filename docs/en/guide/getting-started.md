@@ -47,7 +47,7 @@ XOps v2 stores private state under `~/.xops/` by default. Override this location
 
 | Path | Purpose |
 | --- | --- |
-| `~/.xops/config.yaml` | YAML vNext (`version: 2`) configuration: vault stores, guardrail policy, global `execution:`/`mcp:`/OpenSSH options, and Host/Identity/Node inventory graph |
+| `~/.xops/config.yaml` | YAML vNext (`version: 2`) configuration: vault stores, guardrail policy, unified `dns:`, `adhoc_rules`, global `execution:`/`mcp:`/OpenSSH options, and Host/Identity/Profile/Node inventory graph |
 | `~/.xops/vault/` | Default offline AEAD vault directory (`vault.meta.json` + `items/<sha256>.enc`) |
 | `~/.xops/vault.key` | Optional 32-byte Owner-Only key file used when an `offline_aead` store enables `unlock: key_file` (must sit outside MCP sandboxes) |
 | `~/.xops/audit.jsonl` | Synchronous fail-closed JSONL audit log (configurable via `policy.guardrail.audit_log`) |
@@ -68,23 +68,23 @@ Import external definitions through the unified `xops config import` command (lo
 # List registered FormatImporter implementations (built-in: openssh, csv)
 xops config formats
 
-# 1. Preview ~/.ssh/config import plan and diagnostics without writing
-xops config import --format openssh --file ~/.ssh/config --plan
+# 1. Preview ~/.ssh/config offline recursive import/sync plan and diagnostics without writing
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --plan
 
-# 2. Apply the import once reviewed
-xops config import --format openssh --file ~/.ssh/config
+# 2. Apply the sync once reviewed
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync
 
 # Or import from CSV (strictly rejects plaintext password/passphrase/secret columns)
 xops config import --format csv --file ./hosts.csv --plan
 xops config import --format csv --file ./hosts.csv
 ```
 
-Or define assets directly from the CLI:
+Or onboard hosts in one line with `default_identity` + `quick-add`:
 
 ```bash
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --tag web
 xops hosts create-identity --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
-xops hosts create-node --id web-01 --host h-web1 --identity id-deploy --tag web
+xops hosts set-default-identity id-deploy
+xops hosts quick-add --id web-01 --tag web 192.0.2.10
 ```
 
 ## 4. Initialize the Vault (Optional for Password / Encrypted Key Workflows)
@@ -105,7 +105,7 @@ See [Credential Routing and Vault](./credentials) and [Offline Encrypted Vault](
 ## 5. First Connections and Daily Workflows
 
 ```bash
-# 1. Inspect the resolved connection plan (4-layer OpenSSH option folding)
+# 1. Inspect the resolved connection plan (3-tier resolution & 4-slot 52-option folding)
 xops hosts resolve web-01
 
 # 2. Interactive SSH session (standard OpenSSH flags supported)
@@ -130,7 +130,7 @@ Almost every command supports these uniform global flags (either before or after
 - `--lang <en|zh>`: Explicitly override the display language for this invocation (`en` English or `zh` Simplified Chinese; valid before or after the subcommand, before `--`, last-wins; see §7 below).
 - `--json`: Emit canonical deterministic JSON/v2 on `stdout` (`Deterministic(true)`), including structured error envelopes on failure.
 - `--policy <profile>`: Override the active security policy profile: `direct_operator` (CLI default), `strict` / `strict_operator`, or `strict_agent` (MCP default).
-- `-F <configfile>` (or `--ssh-config <path>`): Override the OpenSSH configuration file path (`none` disables OpenSSH config loading).
+- `--dns-server <spec,...>`: Override custom DNS servers (UDP/TCP/`tls://`/`https://`; overrides `XOPS_DNS_SERVERS` and `config.yaml` `dns:`).
 - `-h` / `--help`, `xops help <command>`: Print exact usage help for any command (like `version`, zero Engine initialization and zero disk touch).
 
 ## 7. Language Settings and Localization (`--lang` / `XOPS_LANG`)
@@ -189,7 +189,7 @@ To guarantee stable parsing for scripts, CI pipelines, and AI agents, the follow
 ## Next Steps
 
 - [Migrating from v1 to v2](./migration) — Upgrade legacy `xops_config.yaml`, offline vaults, OS keychains, and playbooks with standalone `xops-migrate`.
-- [Hosts, Inventory, and Imports](./hosts) — Learn the Host/Identity/Node graph model, Tarjan jump-DAG validation, and 4-layer 57-option OpenSSH precedence.
+- [Hosts, Profiles, and Offline Sync](./hosts) — Learn the Host/Identity/Profile/Node graph model, Tarjan jump-DAG validation, offline `--follow-includes --sync`, and 4-slot 52-option OpenSSH precedence.
 - [SSH, Tunnels, and Multiplexing](./ssh) — Configure ProxyJump, port/SOCKS5/TUN tunnels, and ControlMaster daemons.
 - [Playbooks v2, Guardrails, and Audit](./automation) — Run declarative Playbook v2 deployments with audit logging.
 - [MCP Server and HTTP Streaming](./mcp-http) or [Agent Skill Overview](./agent-skill) — Integrate XOps with AI assistants.

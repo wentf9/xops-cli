@@ -148,5 +148,5 @@
   - **禁止 `control_mux` 本地 Unix 转发**：通过 `control_mux`（`mux_action=forward`）动态追加转发时拒绝本地 Unix 路径，Agent 侧本地 Unix 转发统一走受沙箱约束的 `start_forward`。
   - **禁用 Agent 转发与入站原生 Mux**：独立 `MCPSession` 强制 `DisallowForwardAgent=true`（配置继承裁剪为禁用，显式请求直接拒绝）与 `DisallowNativeMux=true`（拒绝外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）。
   - **L2 TUN 明确不支持**：`direction=tun` 仅支持 L3 `point_to_point`（含 OpenSSH 4 字节 AF 帧头），L2 `ethernet` 返回 `unsupported`。
-  - **Tier-4 与 DNS 隔离**：MCP 下恒置 `AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`（0 外发 DNS 规范化，阻断裸主机隐式升级为 `openssh_virtual`）。
+  - **`adhoc_rules` 与只读 DNS 隔离**：MCP 下恒置 `AllowAdHocRules=false`（经 `InventoryService.ForMCPSandbox()` 物理清空 `adhoc_rules`）与 `AllowDNSResolve=false`（只读 `resolve` 零外发 DNS 探测）。
 - **认证前置提醒**：与所有 MCP 工具一致，`tunnel` 在 `OperatorReadFS == nil` 沙箱下运行，使用密钥认证的节点请通过 **`ssh-agent`** 提供签名（参见 [MCP 服务安全边界](./mcp-http)）。

@@ -5,6 +5,7 @@ package main_test
 import (
 	"bytes"
 	"context"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -332,5 +334,108 @@ func discardSOCKS5BoundAddr(t *testing.T, r io.Reader, atyp byte) {
 	}
 	if _, err := io.ReadFull(r, make([]byte, n)); err != nil {
 		t.Fatalf("读取 SOCKS5 绑定地址失败: %v", err)
+	}
+}
+
+// waitForBufferContains 轮询并发安全日志缓冲区直至出现目标子串或超时失败。
+func waitForBufferContains(t *testing.T, buf *lockedBytesBuffer, substr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if strings.Contains(buf.String(), substr) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待进程日志包含 %q 超时，当前日志:\n%s", substr, buf.String())
+		}
+		<-ticker.C
+	}
+}
+
+// normalizeSSHGDumpVal 归一化 ssh -G 输出中的布尔值别名以便与原生 OpenSSH 文本差分。
+func normalizeSSHGDumpVal(key, val string) string {
+	if key == "stricthostkeychecking" {
+		switch val {
+		case "true":
+			return "yes"
+		case "false":
+			return "no"
+		}
+	}
+	return val
+}
+
+// parseSSHConfigDump 将 OpenSSH 风格全小写 `key value` 文本解析为键到首个值的映射。
+func parseSSHConfigDump(raw string) map[string]string {
+	m := make(map[string]string)
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if _, exists := m[k]; !exists {
+			m[k] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+// assertSSHConfigDump52Options 校验文本 ssh -G 精确包含 ADR-021 全部 52 项选项且剔除 5 项 canonicalize*。
+func assertSSHConfigDump52Options(t *testing.T, refMap, gotMap map[string]string) {
+	t.Helper()
+	if len(gotMap) != 52 {
+		t.Fatalf("ADR-021 xops ssh -G 期望精确输出 52 项选项，实际=%d", len(gotMap))
+	}
+	for _, key := range []string{
+		"hostname", "port", "user", "forwardagent", "identitiesonly",
+		"stricthostkeychecking", "serveraliveinterval", "serveralivecountmax",
+	} {
+		wantVal := normalizeSSHGDumpVal(key, refMap[key])
+		gotVal := normalizeSSHGDumpVal(key, gotMap[key])
+		if wantVal != gotVal {
+			t.Fatalf("ssh -G 字段 %q 与真实 OpenSSH 失配: got=%q want=%q (raw got=%q ref=%q)",
+				key, gotVal, wantVal, gotMap[key], refMap[key])
+		}
+	}
+	for _, dropped := range []string{
+		"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots",
+		"canonicalizefallbacklocal", "canonicalizepermittedcnames",
+	} {
+		if _, exists := gotMap[dropped]; exists {
+			t.Fatalf("ADR-021 ssh -G 不应再输出已删除字段 %q", dropped)
+		}
+	}
+}
+
+// assertSSHConfigDumpJSON52 校验 `ssh -G --json` 精确输出 52 项选项、origin=ad_hoc 且零 canonicalize* 残留。
+func assertSSHConfigDumpJSON52(t *testing.T, raw string) {
+	t.Helper()
+	var parsed struct {
+		OK          bool                `json:"ok"`
+		Origin      string              `json:"origin"`
+		OptionCount int                 `json:"option_count"`
+		Entries     []map[string]any    `json:"entries"`
+		Options     map[string][]string `json:"options"`
+	}
+	if err := jsonv2.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("Unmarshal ssh -G --json 失败: %v raw=%q", err, raw)
+	}
+	if !parsed.OK || parsed.Origin != "ad_hoc" || parsed.OptionCount != 52 || len(parsed.Entries) != 52 || len(parsed.Options) != 52 {
+		t.Fatalf("ssh -G --json 52 项契约失配: ok=%v origin=%q count=%d entries=%d options=%d",
+			parsed.OK, parsed.Origin, parsed.OptionCount, len(parsed.Entries), len(parsed.Options))
+	}
+	for _, dropped := range []string{
+		"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots",
+		"canonicalizefallbacklocal", "canonicalizepermittedcnames",
+	} {
+		if _, exists := parsed.Options[dropped]; exists {
+			t.Fatalf("ssh -G --json 不应包含已删除字段 %q", dropped)
+		}
 	}
 }

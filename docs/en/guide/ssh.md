@@ -1,19 +1,19 @@
 # SSH, Tunnels, and Multiplexing
 
-XOps v2 mirrors standard OpenSSH `ssh(1)` ergonomics while backing every connection with deterministic 4-layer option resolution, a structured connection pool, and a supervised ControlMaster daemon (`muxdaemon`).
+XOps v2 mirrors standard OpenSSH `ssh(1)` ergonomics while backing every connection with deterministic native 4-slot 52-option resolution, a structured connection pool, and a supervised ControlMaster daemon (`muxdaemon`).
 
 ## 1. Interactive SSH and Single Commands (`xops ssh`)
 
 ```bash
-# Connect using a managed node alias or ~/.ssh/config host
+# Connect using a managed node ID or alias
 xops ssh web-01
 
-# Ad-hoc destination with port, user, identity file, and multi-hop ProxyJump
+# Ad-hoc destination with port, user, identity file, and multi-hop ProxyJump (CLI leaf-hop matches top-level adhoc_rules)
 xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
 xops ssh -J bastion1,bastion2 deploy@192.0.2.10
 
-# Pass OpenSSH -o overrides and alternate config (-F none disables ~/.ssh/config)
-xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 -F ~/.ssh/config.work web-01
+# Pass OpenSSH -o overrides across all 52 options
+xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 web-01
 
 # Control PTY allocation (option parsing stops at the target host so remote flags pass through untouched)
 xops ssh -t web-01 top
@@ -31,8 +31,7 @@ xops ssh --json web-01 uname -a
 | `-p <port>` / `-l <user>` | Override remote port / login username |
 | `-i <identity_file>` | Private key path (repeatable; supports `<key>-cert.pub` auto-discovery, `IdentitiesOnly=yes` agent key filtering, and lazy passphrase prompts for unenrolled encrypted keys) |
 | `-J <proxy_jump>` | Single or multi-hop jump chain (comma-separated, e.g. `jump1,jump2`) |
-| `-o <Key=Value>` | OpenSSH option override (repeatable, folded FirstWins into Tier-1 across all 57 options) |
-| `-F <configfile>` | Alternative OpenSSH config file (`none` disables) |
+| `-o <Key=Value>` | OpenSSH option override (repeatable, folded FirstWins into the CLI slot across all 52 options) |
 | `-A` / `-a` | Enable / explicitly disable SSH Agent forwarding (or pass `-o ForwardAgent=<path>` for a custom agent socket) |
 | `-g` / `-n` / `-c <ciphers>` | Allow non-loopback forwards (`GatewayPorts=yes`) / redirect stdin from null (`StdinNull=yes`) / override ciphers (`Ciphers`) |
 | `-4` / `-6` | Force IPv4 (`AddressFamily=inet`) or IPv6 (`AddressFamily=inet6`) |
@@ -45,11 +44,11 @@ xops ssh --json web-01 uname -a
 | `-S <ctl_path>` | ControlMaster socket path override (`none` disables; control subcommands use explicit `-S` literally without expanding `~`/`%C`) |
 | `-O <ctl_cmd>` | Control an active master: `check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` (`forward`/`cancel` support batch rules) |
 | `-N` / `-f` | Do not execute a remote command / cross-process background detach after authentication (supports `xops ssh -f host cmd`, `-N`, and config-level forwards across all 4 OSes) |
-| `-G` | Print the resolved 57-option configuration without connecting |
+| `-G` | Print the resolved 52-option configuration without connecting |
 | `-v` / `-vv` / `-vvv` / `-q` | Verbose sanitized diagnostics to `stderr` / quiet mode (zero pollution of `stdout` or `--json`) |
 | `--tun-mode <mode>` | `-w` tunnel mode: L3 `point_to_point` (default, OpenSSH 4-byte AF framing); L2 `ethernet` returns `unsupported` |
 | `--sudo` / `--su` / `--doas` / `--privilege <method>` | Escalate privileges for interactive PTY sessions or single remote commands (supports `--privilege-user`, `--privilege-non-interactive`, `--privilege-prompt-pattern`, `--password-ref`, `--prompt-password`) |
-| `--remember [--alias <name>]` | Save a verified ad-hoc or OpenSSH target as a managed node after authentication succeeds (CLI-only, zero plaintext passwords, refuses to overwrite existing nodes) |
+| `--remember [--alias <name>]` | Save a verified ad-hoc target as a managed node after authentication succeeds (preserves matched `adhoc_rules` profile when applicable; CLI-only, zero plaintext passwords, refuses to overwrite existing nodes) |
 | `--lang <en\|zh>` | Override display language (place before the target host and `--`; remote command arguments after the target host such as `xops ssh web mytool --lang=fr` pass through untouched) |
 
 ### Interactive Privilege Escalation (`--sudo` / `--su` / `--doas`) & `--remember`
@@ -67,9 +66,9 @@ xops ssh --remember --alias web-edge deploy@192.0.2.50
 - **Zero-Heuristic 128-bit `readyToken` Handshake**: Interactive privilege escalation wraps startup in a tiny bootstrap that prints a cryptographic 128-bit `readyToken` after authentication succeeds before `exec`ing the target login shell—eliminating fragile `PS1` prompt guessing or password-echo leaks on MOTD/NOPASSWD hosts. Against a native OpenSSH `ControlMaster`, `ControlMaster=auto/autoask` falls back cleanly to a direct connection while explicit `-S`/`ControlMaster=yes` fails closed with `unsupported` (`xops-stream-mux@xops.dev` supports escalated handshakes transparently).
 - **`--remember` Safety Boundaries**: Strictly CLI-only (physically unavailable in MCP), requires verified host-key trust (`StrictHostKeyChecking!=no`), never persists plaintext passwords, and never silently overwrites an existing managed node.
 
-### 57 OpenSSH Options & Honest Runtime/Platform Boundaries
+### 52 OpenSSH Options & Honest Runtime/Platform Boundaries
 
-The 4-layer solver folds all **57 OpenSSH options** (including the 5 `Canonicalize*` two-pass DNS directives with `Match canonical`/`!canonical`, 4-state `ForwardAgent`, `AddressFamily`, `VerifyHostKeyDNS`, `ClearAllForwardings`, `GatewayPorts`, `StreamLocalBindMask`, `StreamLocalBindUnlink`, `EscapeChar`, `ForkAfterAuthentication`, and `LocalCommand`/`PermitLocalCommand`; see [Config Schema v2 Reference](../reference/config)). Key runtime and security boundaries:
+The native 4-slot solver (`CLI > Node > Fold(Profiles) > Global > Defaults`) folds all **52 OpenSSH options** (including 4-state `ForwardAgent`, `AddressFamily`, `VerifyHostKeyDNS`, `ClearAllForwardings`, `GatewayPorts`, `StreamLocalBindMask`, `StreamLocalBindUnlink`, `EscapeChar`, `ForkAfterAuthentication`, and `LocalCommand`/`PermitLocalCommand`; the 5 legacy `Canonicalize*` directives are replaced by top-level `dns:`, see [Config Schema v2 Reference](../reference/config)). Key runtime and security boundaries:
 
 - **`EscapeChar`**: Interactive PTY sessions actively process line-start escape sequences (`~.` disconnect, `~^Z` suspend when process-group suspension `INV-E1` is safe, `~#` list active channels, `~?` localized help, `~~` literal prefix) serialized with remote output via a single-writer mux. Disable with `-e none` or `EscapeChar none`.
 - **`ForkAfterAuthentication` / `-f` & `ControlPersist`**: Cross-process background detachment works uniformly across all 4 platforms via a one-shot `0600` Owner-Only `AF_UNIX` handshake socket under `~/.xops/run/` plus `DetachSelf` (when an offline Vault is locked, detach automatically uses interactive stdin passthrough and reaps cleanly with zero zombies).

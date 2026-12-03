@@ -1,8 +1,8 @@
 # XOps v2 配置架构收敛与原生复用设计规范（ADR-021）
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [OpenSSH 兼容设计规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等设计规范（ADR-020）](./v2-feature-parity-design.md) · [本规范配套分阶段实施计划](./v2-config-convergence-implementation-plan.md)  
-> **核验基线**：统一 DNS 与解析层基线 `357e8fba`（`refactor/v2-architecture`，当前锁 `core/v1.4.0`，2026-12-02）→ 预期完工锁版 `core/v1.5.0`  
-> **文档状态**：**设计定稿（v2.1 — 已锁定全部 4 项架构拍板决策，完成双路源码对抗评审校准 `R-B1..R-B8`/`R-M1..R-M6` 与 Phase 4 实施期跨层校准 `R-B9`/`R-B10`/`R-M7`）**
+> **核验基线**：统一 DNS 与解析层基线 `357e8fba`（`refactor/v2-architecture`，原锁 `core/v1.4.0`，2026-12-02）→ Phase 4 全仓闭环 `fa478bab`（2026-12-03）→ 完工锁版 `core/v1.5.0`  
+> **文档状态**：**已实施完工（`core/v1.5.0` — v2.1，已锁定全部 4 项架构拍板决策，完成双路源码对抗评审校准 `R-B1..R-B8`/`R-M1..R-M6` 与 Phase 4 实施期跨层校准 `R-B9`/`R-B10`/`R-M7`）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让安全底线**
@@ -117,7 +117,7 @@ revision: 1
 dns:
   servers: ["10.0.0.53"]
   routes:
-    - suffix: corp.internal
+    - domains: ["corp.internal"]
       servers: ["10.10.0.53:53"]
   search_domains: ["corp.internal"]
   timeout: 3s
@@ -204,7 +204,7 @@ inventory:
 - `ContainsHost(h CanonicalHost) bool` 直接调用 `p.prefix.Contains(addr)`（**绝不调用 `addr.Unmap()`**），严格保持 IPv4 / IPv6 地址族隔离（IPv4-mapped IPv6 如 `::ffff:192.0.2.1` 归属 IPv6），带 zone IPv6 地址明确返回 `false`。
 
 ### 5.2 `core/domain/option`：52 项选项、二态 `OriginKind` 与 4 槽原生求解
-- 删除 `KeyCanonicalizeHostname`、`KeyCanonicalDomains`、`KeyCanonicalizeMaxDots`、`KeyCanonicalizeFallbackLocal`、`KeyCanonicalizePermittedCNAMEs`（总选项 57 → **52 项**，`WithoutEntityTargetAndProxyFields` 保留 48 项）；
+- 删除 `KeyCanonicalizeHostname`、`KeyCanonicalDomains`、`KeyCanonicalizeMaxDots`、`KeyCanonicalizeFallbackLocal`、`KeyCanonicalizePermittedCNAMEs`（总选项 57 → **52 项**，`WithoutEntityTargetAndProxyFields` 保留 **47 项** = 52 减 `hostname`/`port`/`user`/`proxy_jump`/`proxy_command` 5 键）；
 - `OriginKind` 收敛为 `OriginInvalid | OriginManaged | OriginAdHoc`；删除 `FilterForNonOpenSSHOrigin()`、`PolicyResolveOptions`、`allowsFullTier4`、`allowManagedCanon`；
 - 唯一求解入口签名重定义 4 层槽位：
   ```go

@@ -66,7 +66,7 @@ xops creds doctor --skip-probe --json
 # Full inventory + vault read-only check across all configured stores (offline_aead, os_keychain, external_helper):
 xops doctor --check-vault --json
 
-# Find every inventory location referencing a secret (password, passphrase, privilege, TOTP, challenge)
+# Find every inventory location referencing a secret (all 6 persisted locations: password, passphrase, node & profile privilege, TOTP, challenge)
 xops creds refs offline/web01-pass
 
 # Delete an unreferenced secret (refuses with still_referenced if still in use)
@@ -103,7 +103,7 @@ xops creds enroll-totp id-app --store offline --issuer Corp --account app@prod -
 xops creds enroll-challenge id-app --rule-kind secret_ref --pattern '(?i)passcode:' --secret-ref offline/app-otp --name otp-rule
 xops creds enroll-challenge id-app --rule-kind command --pattern '(?i)hardware token:' --command /usr/local/bin/yubi-otp --timeout 10s
 
-# 6. Atomically rotate a secret across all 5 reference locations in the inventory graph
+# 6. Atomically rotate a secret across all 6 persisted reference locations in the inventory graph (including node & profile privilege)
 xops creds rotate offline/old-pass --store offline
 xops creds rotate offline/old-pass --new-ref keychain/new-pass --expected-revision <rev>
 ```

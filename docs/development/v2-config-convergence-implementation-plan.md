@@ -2,8 +2,8 @@
 
 > **关联设计规范**：[XOps v2 配置架构收敛与原生复用设计规范（ADR-021）](./v2-config-convergence-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [本地多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **核验基线**：`357e8fba`（`refactor/v2-architecture`，锁 `core/v1.4.0`，2026-12-02）→ **已完成 Checkpoint**：Phase 0 `958c02e0` / Phase 1 `2b9d77e2` / Phase 2 `1f2e5b46` / Phase 3 `79535718` → 预期完工锁版 **`core/v1.5.0`**  
-> **计划状态**：**已定稿实施中（v2.2 — Phase 0–3 完工，Phase 4 实施期完成 `R-P1..R-P6` 编译拓扑、门禁与跨模块回补校准）**
+> **核验基线**：`357e8fba`（`refactor/v2-architecture`，原锁 `core/v1.4.0`，2026-12-02）→ **已完成 Checkpoint**：Phase 0 `958c02e0` / Phase 1 `2b9d77e2` / Phase 2 `1f2e5b46` / Phase 3 `79535718` / Phase 4 `fa478bab` → 完工锁版 **`core/v1.5.0`**  
+> **计划状态**：**已实施完工（`core/v1.5.0` — v2.2，Phase 0–4 全部闭环过闸、完成 `R-P1..R-P6` 编译拓扑/门禁/跨模块回补校准，Phase 5 E2E 回归、文档同步与锁版收口）**
 
 > [!IMPORTANT]
 > **执行铁律、分阶段闭环与锁版时机**

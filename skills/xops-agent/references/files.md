@@ -39,7 +39,7 @@ xops sftp recover --json
 xops sftp recover --local-root ./downloads --prune --json web-01 <transfer_id>
 ```
 
-All `xops sftp` subcommands accept `-P/-p/-l/-i/-J/-c/-4/-6/-v/-q/-o/-F`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server <abs_path>` (non-PTY `sudo` or passwordless `doas -n`, 7-path auto-probe), `--no-progress`, `--remember [--alias <name>]` (except `recover`), `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh ls web-01 /srv/app`), and `--json`.
+All `xops sftp` subcommands accept `-P/-p/-l/-i/-J/-c/-4/-6/-v/-q/-o`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server <abs_path>` (non-PTY `sudo` or passwordless `doas -n`, 7-path auto-probe), `--no-progress`, `--remember [--alias <name>]` (except `recover`), `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh ls web-01 /srv/app`), and `--json`.
 
 ## Parallel Resumable SCP (`xops scp`)
 

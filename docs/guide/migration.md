@@ -111,7 +111,7 @@ xops playbook validate ./deploy.v2.yaml
 
 ## 4. TTY 交互向导与非交互/CI 分层 Fail-Closed（6 类残余不兼容项）
 
-XOps v2 绝不为了兼容而弱化安全边界。在 ADR-019 补齐全部 **57/57** 项 OpenSSH 选项后，旧配置中的 5 项 `canonicalize_*` 选项（含 `CanonicalizeMaxDots <= 64`）以及自定义路径 `ForwardAgent` 均**无损直迁**、不再触发阻断；面对其余无法 1:1 映射的 **6 类**残余不兼容项，`xops-migrate` 按以下矩阵执行 TTY 交互引导或非交互/CI 失败关闭：
+XOps v2 绝不为了兼容而弱化安全边界。当前 v2 原生支持 **52 项** OpenSSH 选项（含自定义路径 `ForwardAgent` 均**无损直迁**）；原旧配置中的 5 项 `canonicalize_*` 选项已由 ADR-021 统一收敛至顶层 `dns:`（`dns.search_domains`），在迁移期降级为非阻断 `IncompatIgnoredField` 告警（引导迁移至 `dns.search_domains`，绝不阻断存量迁移）。面对无法 1:1 映射的 **6 类**残余不兼容项，`xops-migrate` 按以下矩阵执行 TTY 交互引导或非交互/CI 失败关闭：
 
 | # | 残余不兼容项 | TTY 交互向导模式 | 非交互 / CI 模式 |
 | :---: | --- | --- | --- |
@@ -120,7 +120,7 @@ XOps v2 绝不为了兼容而弱化安全边界。在 ADR-019 补齐全部 **57/
 | 3 | 含 `passphrase_ref` 但缺失 `key_fingerprint` 的加密私钥（INV-F1） | 优先免口令读取 `<key_path>.pub` 自动补算，其次通过 `legacyvault` 内存解密私钥补算；仅两者均失败时询问输入 `SHA256:...`、输入 `strip` 剥离 `passphrase_ref` 或 `abort` | 自动补算失败时默认 fail-closed 阻断；传入 `--allow-lossy` 剥离 `passphrase_ref`（保留 `key_path`）并告警 |
 | 4 | 不符合 v2 严格 ASCII 字符集的旧标识符或 `secret.Ref`（主机/身份/节点/别名/标签/存储/条目/规则名） | 展示完整重映射对照表（旧值 → 新值）并联动更新全图引用，询问确认 | 默认 fail-closed 阻断；传入 `--allow-lossy` 启用确定性重映射 |
 | 5 | 旧版 Playbook 非 `StepTemplate` 源文件内容中的 <code v-pre>{{</code> 模板、`copy`/`template` 的 `sudo: true` 或缺少配置的 `targets.hosts` | 仅含纯静态 <code v-pre>{{ .VarName }}</code> 时展示精确步骤位置并询问预展开；`copy`/`template` 启用 `sudo: true` 及未展开/未匹配 `targets.hosts` **恒为硬阻断**，绝不产出坏 Playbook | 默认 fail-closed 阻断并输出精确步骤清单；纯静态 <code v-pre>{{ .VarName }}</code> 可通过 `--allow-lossy` / `--expand-vars` 预展开，`targets.hosts` 须提供 `--config` |
-| 6 | `cache_ttl`、旧 `mcp` 细粒度内部字段、旧 `guardrail.audit_log` 与未知旧字段 | 汇总展示非阻断告警（`warning`）后自动忽略 | 默认忽略并记入结构化报告 `warning`（其中 `cache_ttl` 为守零常驻明文边界刻意丢弃） |
+| 6 | 5 项旧 `canonicalize_*`（提示迁至顶层 `dns.search_domains`）、`cache_ttl`、旧 `mcp` 细粒度内部字段、旧 `guardrail.audit_log` 与未知旧字段 | 汇总展示非阻断告警（`warning`）后自动忽略 | 默认忽略并记入结构化报告 `warning`（其中 `cache_ttl` 为守零常驻明文边界刻意丢弃） |
 
 ## 5. 安全、只读与回滚不变量
 
@@ -131,10 +131,10 @@ XOps v2 绝不为了兼容而弱化安全边界。在 ADR-019 补齐全部 **57/
 2. **独立新随机 32B `~/.xops/vault.key`**：
    - 当旧离线库使用 `unlock: key-file` 时，迁移后的 v2 `offline_aead`（`unlock: key_file`）会生成**全新独立的 32 字节加密随机 `~/.xops/vault.key`**（`0600` / Owner-Only DACL），绝不复用或共享旧 `credentials.key`。
 3. **规划期预检 + 两阶段原子落盘 + 阶段 3 引擎级 Dry-Load 自检与失败回滚**：
-   - **规划期与阶段 0 写盘前预检**：`plan` 与 `apply` 写盘前均执行同源 v2 文档往返校验，涵盖全图拓扑、ProxyJump DAG（自动联动重映射旧版默认 `user@host:port` 跳板节点 ID、拦截悬空/歧义跳板与环路）、57 项 OpenSSH 选项、Guardrail Glob、MCP `transfer_root`/`artifact_root` 沙箱互斥以及已有私钥文件权限/非软链校验；**任何校验失败均零写入拦截，绝不产出损坏 `config.yaml`**。
+   - **规划期与阶段 0 写盘前预检**：`plan` 与 `apply` 写盘前均执行同源 v2 文档往返校验，涵盖全图拓扑、ProxyJump DAG（自动联动重映射旧版默认 `user@host:port` 跳板节点 ID、拦截悬空/歧义跳板与环路）、52 项 OpenSSH 选项、Guardrail Glob、MCP `transfer_root`/`artifact_root` 沙箱互斥以及已有私钥文件权限/非软链校验；**任何校验失败均零写入拦截，绝不产出损坏 `config.yaml`**。
    - **阶段 1（凭据迁移与常量时间校验）**：初始化目标 v2 凭据库并逐条执行 `PutAndVerify` 常量时间回读核验；启用 `--overwrite` 时会先对既有独立离线 `vault/` 与 `vault.key` 执行零明文入内存的同目录原子 `Rename` 暂存；**任一凭据迁移失败立即中止、清零句柄并回滚新建产物与暂存备份，绝不进入阶段 2、绝不写出 `config.yaml`**。
    - **阶段 2（原子配置落盘）**：若启用 `--copy-known-hosts` 先核验源与目标 `known_hosts`（拒软链），并在 `--overwrite` 时快照覆盖前 `config.yaml` 与 `known_hosts`，随后以 `0600` 原子替换写出。
-   - **阶段 3（同源引擎级 Dry-Load 自检与自动回滚）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、57 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。仅在阶段 1–3 与 Vault 句柄关闭全部通过后才清理暂存备份；**任一阶段失败均自动恢复覆盖前 `config.yaml`、`known_hosts` 及暂存的独立离线 `vault/` 与 `vault.key`（首次迁移则清理新建产物，使修复后可直接不带 `--overwrite` 重跑）**，若回滚本身遇到磁盘/权限错误则以 `migrate.apply.rollback_failed` 明确报错提示排查。
+   - **阶段 3（同源引擎级 Dry-Load 自检与自动回滚）**：从磁盘重新读回刚刚写出的 `config.yaml`，完整校验资产图拓扑/DAG/别名唯一性、52 项 OpenSSH 选项、Guardrail UTF-8 Glob、MCP 沙箱互斥、非模板私钥路径常规文件权限以及目标 Vault 凭据可读性（对 `key_file` 离线库执行冷启动重读 `vault.key` 解包验签；对 `--keep-helpers-as-v2` 保留的 `external_helper` 跳过子进程探活并输出诊断提示）。仅在阶段 1–3 与 Vault 句柄关闭全部通过后才清理暂存备份；**任一阶段失败均自动恢复覆盖前 `config.yaml`、`known_hosts` 及暂存的独立离线 `vault/` 与 `vault.key`（首次迁移则清理新建产物，使修复后可直接不带 `--overwrite` 重跑）**，若回滚本身遇到磁盘/权限错误则以 `migrate.apply.rollback_failed` 明确报错提示排查。
 
 > **警告（`--overwrite` 覆盖与回滚边界）**：
 > 在已有正常 v2 状态的目标目录上使用 `--overwrite` 时，`xops-migrate` 会在 `stderr` 输出显式告警，并对既有 `config.yaml`、`known_hosts` 以及独立子目录离线 `vault/` 与 `vault.key` 执行失败回滚保护；但以下情形**无法自动回滚**：

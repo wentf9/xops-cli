@@ -10,7 +10,7 @@ function sidebar(en = false) {
       items: [
         item('安装与快速开始', 'Installation and quick start', 'guide/getting-started'),
         item('从旧版升级至 v2', 'Migrating from v1 to v2', 'guide/migration'),
-        item('主机资产与配置导入', 'Hosts, inventory, and imports', 'guide/hosts'),
+        item('主机资产、复用模板与配置同步', 'Hosts, profiles, and offline sync', 'guide/hosts'),
         item('Agent Skill 与 AI 集成概览', 'Agent Skill and AI overview', 'guide/agent-skill')
       ]
     },

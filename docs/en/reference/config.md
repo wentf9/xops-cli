@@ -62,7 +62,7 @@ policy:
         decision_floor: need_approval # allow | need_approval | deny
       "staging-*": moderate
 
-# Top-level global default execution profile (Global slot in 6-level inheritance)
+# Top-level global default execution profile (Global slot in 7-level inheritance)
 execution:
   launch_dialect: posix           # posix | fish | csh | powershell | cmd | raw
   interpreter: bash               # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
@@ -103,16 +103,27 @@ dns:
     - "tls://1.1.1.1:853#cloudflare-dns.com"
     - "https://dns.corp.internal/dns-query"
   routes:                         # Split-horizon domain suffix routing (longest label-boundary suffix; authoritative fail-closed)
-    - suffix: corp.internal
+    - domains:
+        - "corp.internal"
       servers:
         - "10.10.0.53:53"
-  search_domains:                 # Applied only to single-label LookupIP queries (never CNAME or multi-label FQDNs)
+  search_domains:                 # Applied only to single-label LookupIP dial queries (replaces the 5 removed canonicalize_* options)
     - corp.internal
   timeout: 3s                     # Per-query timeout in [100ms, 30s] (default 3s)
   fallback_to_system: true        # Fallback to system DNS when global servers fail/NXDOMAIN (default true; never for matched routes)
   trust_ad: false                 # Trust DNS AD=1 bit for SSHFP (transport-gated to tls:///https:// or loopback 127.0.0.0/8, ::1 only)
 
-# Tier-3 XOps Global OpenSSH option layer (full 57 supported OpenSSH options)
+# Top-level read-only ad-hoc auto-routing rules (CLI leaf-hop OriginAdHoc only; managed nodes immune; MCP physically disabled, allow_mcp forbidden)
+adhoc_rules:
+  - name: corp-vpc-net
+    cidrs:
+      - "10.20.0.0/16"
+      - "fd00:20::/48"
+    domains:
+      - "prod.internal"
+    profile: prod-bastion
+
+# Top-level Global OpenSSH option layer (Global slot of 4-slot solver; full 52 supported options; 5 canonicalize_* keys removed)
 options:
   address_family: any             # any | inet | inet6
   connect_timeout: 15s
@@ -122,9 +133,6 @@ options:
   strict_host_key_checking: ask   # yes | ask | accept-new | no
   hash_known_hosts: false
   verify_host_key_dns: no         # no | yes | ask
-  canonicalize_hostname: no       # no | yes | always
-  canonicalize_max_dots: 1        # 0..64
-  canonicalize_fallback_local: true
   pubkey_authentication: true
   password_authentication: true
   kbd_interactive_authentication: true
@@ -153,11 +161,34 @@ options:
     persist: "10m"
 
 inventory:
+  default_identity: id-agent      # Optional static fallback identity when neither Node nor its Profiles sets identity
   known_stores:
     - offline
     - offline_ci
     - os_keychain
     - corp_helper
+  profiles:                       # Named reusable templates (no nested profiles; acyclic by construction)
+    base-corp:
+      identity: id-agent
+      execution:
+        launch_dialect: posix
+        interpreter: bash
+        login: disabled
+      options:
+        server_alive_interval: 20s
+      tags: [corp]
+      description: "Corporate baseline defaults"
+    prod-bastion:
+      proxy:
+        kind: jump
+        hops: [bastion]
+      privilege:
+        method: sudo              # none | sudo | su | doas | auto
+        non_interactive: false
+      privilege_password_ref:
+        store: offline
+        item: web01-sudo
+      tags: [prod]
   hosts:
     h-bastion:
       address: bastion.example.com
@@ -169,6 +200,11 @@ inventory:
       aliases: [web1-ip, web1-primary]
       description: "Production web 1"
       tags: [prod, web]
+      sync_source:                # Optional declarative sync metadata from offline --sync (zero runtime disk I/O)
+        format: openssh
+        source_key: "/home/ops/.ssh/config"
+        external_id: web-01
+        origin_file: "/home/ops/.ssh/config.d/prod.conf"
   identities:
     id-agent:
       user: deploy
@@ -216,7 +252,9 @@ inventory:
       tags: [infra]
     web-01:
       host: h-web1
+      # identity is optional: statically resolved via Node > Profiles[0..k-1] > inventory.default_identity
       identity: id-key
+      profiles: [prod-bastion, base-corp] # Ordered deduplicated list (max 8), leftmost wins
       aliases: [prod-web-1]
       tags: [prod, web]
       proxy:
@@ -232,6 +270,11 @@ inventory:
       privilege_password_ref:
         store: offline
         item: web01-sudo
+      sync_source:
+        format: openssh
+        source_key: "/home/ops/.ssh/config"
+        external_id: web-01
+        origin_file: "/home/ops/.ssh/config.d/prod.conf"
       description: "Primary web server"
 ```
 
@@ -276,7 +319,7 @@ inventory:
 | `interpreter` | `server` \| `sh` \| `bash` \| `zsh` \| `fish` \| `csh` \| `tcsh` \| `powershell` \| `pwsh` \| `cmd` | Target script/command interpreter |
 | `login` | `disabled` \| `login` \| `inherit` | Login shell mode |
 
-- Follows the deterministic 6-level inheritance chain: **`CLI > Playbook step > Playbook settings > Node > Global > server`**.
+- Follows the deterministic **7-level inheritance chain**: **`CLI > Playbook step > Playbook settings > Node > Profiles > Global > server`** (across `Profiles`, the leftmost profile declaring `execution` wins).
 - **Boundary**: `csh` and `tcsh` support commands and zero-argument scripts, but scripts with non-empty `args` fail closed with `unsupported` (because `csh -s` lacks POSIX `--` positional argument injection).
 
 ### `mcp` (Persistent MCP Server Configuration)
@@ -304,35 +347,53 @@ inventory:
 | Field | Type / Values | Description |
 | --- | --- | --- |
 | `servers` | `[]string` | Global custom DNS servers queried in order: bare `IP`, `IP:port`, `udp://` (automatic `TC=1` TCP fallback), `tcp://`, `tls://host[:port][#sni]` (DoT, TLS 1.2+), and `https://host[:port][/path]` (DoH, RFC 8484; refuses 3xx redirects and `>65535B` responses) |
-| `routes` | `[]RouteRule` | Split-horizon rules (`{ suffix, servers }`): longest label-boundary suffix match (e.g. `corp.internal` matches `web.corp.internal` but not `badcorp.internal`), **authoritative fail-closed** with zero fallback to global `servers` or system DNS |
-| `search_domains` | `[]string` | Appended in order for single-label `LookupIP` dial queries only (never expands CNAME or multi-label FQDNs) |
+| `routes` | `[]DNSRouteDTO` | Split-horizon rules (`{ domains: [...], servers: [...] }`): longest label-boundary suffix match (e.g. `corp.internal` matches `web.corp.internal` but not `badcorp.internal`), **authoritative fail-closed** with zero fallback to global `servers` or system DNS |
+| `search_domains` | `[]string` | Appended in order for single-label `LookupIP` dial queries only (replaces the 5 removed `canonicalize_*` options; never expands multi-label FQDNs) |
 | `timeout` | `Duration` | Per-query timeout in `[100ms, 30s]` (default `3s`) |
 | `fallback_to_system` | `bool` | Fall back to system DNS when no route matches and all `servers` fail/NXDOMAIN (default `true`) |
 | `trust_ad` | `bool` | Trust DNS `AD=1` bit for `VerifyHostKeyDNS` SSHFP verification (default `false`; transport-gated strictly to TLS transports or loopback IP servers) |
 
-- **Runtime override precedence**: CLI `--dns-server <spec1,spec2>` > env `XOPS_DNS_SERVERS` > `config.yaml` `dns:` > system DNS. Runtime overrides clear `routes` to prevent split-horizon leakage and trigger `INV-E2` credential stripping if Pass-2 canonicalization rewrites the destination hostname.
-- **Unified 4-tier target resolution priority**: **`Local Managed Inventory (Managed) > OpenSSH Config (OpenSSH) > Custom DNS > System DNS`**.
+- **Runtime override precedence**: CLI `--dns-server <spec1,spec2>` > env `XOPS_DNS_SERVERS` > `config.yaml` `dns:` > system DNS. Runtime overrides clear `routes` to prevent split-horizon leakage and immediately trigger `INV-E2` credential stripping when the bound endpoint uses a DNS hostname.
+- **Unified 3-tier target resolution priority**: **`Local Managed Inventory (Managed) > CLI Leaf-Hop AdHoc Rules (AdHocRule) > Unified DNS (Custom DNS -> System DNS)`**. Actual connections always dial via `DNSResolverPort` with multi-IP/dual-stack failover (plan-time single-IP freezing is forbidden; `xops hosts resolve` performs read-only diagnostic probing only).
 
-### `options` (OpenSSH `OptionLayerDTO` — Tier-3 global and Tier-2 per-node, 57 options)
+### `adhoc_rules` (Top-Level Read-Only Ad-Hoc Auto-Routing Rules)
+
+| Field | Type / Values | Description |
+| --- | --- | --- |
+| `name` | `string` | Unique rule name (up to 256 rules top-level) |
+| `cidrs` | `[]string` | Literal IP CIDR prefixes (up to 64 per rule; at least one of `cidrs` or `domains` required): matches literal IPs only with strict IPv4/IPv6 address-family isolation (never calls `Unmap`; zoned IPv6 returns non-match), longest prefix `Bits()` wins, ties break by declaration order |
+| `domains` | `[]string` | Label-boundary domain suffixes (up to 64 per rule): matches the input hostname only with zero implicit reverse DNS lookup, longest suffix wins, ties break by declaration order |
+| `profile` | `ProfileID` | Named profile applied on match (must reference an existing entry in `inventory.profiles`) |
+
+- **Mandatory security boundaries**:
+  - Applies **only** to explicit CLI leaf-hop `OriginAdHoc` targets when `-o HostName` is unset; **all managed nodes (`OriginManaged`) and intermediate jump hops (`depth > 0`) are 100% immune**.
+  - **Physically disabled in MCP** and the schema forbids any `allow_mcp` field; `strict_agent` and MCP deny modifying any `Profile` referenced by `adhoc_rules` (preventing cross-boundary poisoning of human CLI sessions), and `delete-profile` refuses to delete referenced profiles.
+  - Matching a `Profile` carrying Vault credentials or `privilege_password_ref` enforces `INV-E2` credential scope binding (any `-o HostName`/`-l`/`-p`/`--dns-server` deviation strips Vault credentials), and an ad-hoc profile without `identity` **never falls back** to `inventory.default_identity`.
+
+### `options` (OpenSSH `OptionLayerDTO` — 4-Slot Solver: Global / Profile / Node, 52 Options)
+
+> **Breaking Schema Change (ADR-021)**: The 5 `canonicalize_*` options (`canonicalize_hostname`, `canonical_domains`, `canonicalize_max_dots`, `canonicalize_fallback_local`, `canonicalize_permitted_cnames`) have been removed and replaced by top-level `dns:`. Config files containing those deprecated keys fail closed under `KnownFields(true)`.
 
 - **Endpoint & transport (8)**: `hostname`, `port`, `user`, `address_family` (`any|inet|inet6`), `connect_timeout`, `server_alive_interval`, `server_alive_count_max`, `tcp_keep_alive`
 - **Proxy & mux (5)**: `proxy` (`kind: unset|disabled|jump|command` for `ProxyJump`/`ProxyCommand`), `control` (`master`, `path`, `literal_path`, `persist` for `ControlMaster`/`ControlPath`/`ControlPersist`)
 - **Algorithms (4)**: `ciphers`, `macs`, `kex_algorithms`, `host_key_algorithms` (`{ op: exact|append|remove|prepend|unset, tokens: [...] }`)
-- **Hostname canonicalization (5)**: `canonicalize_hostname` (`no|yes|always`), `canonical_domains` (`{ state: set|disabled|unset, items: [...] }`), `canonicalize_max_dots` (`0..64`), `canonicalize_fallback_local` (`bool`), `canonicalize_permitted_cnames` (`{ state: set|disabled|unset, items: [...] }`)
 - **Auth & host trust (15)**: `identity_files`, `certificate_files` (`{ state: set|disabled|unset, items: [...], terminated?: bool }`), `identity_agent`, `pubkey_authentication`, `password_authentication`, `kbd_interactive_authentication`, `identities_only`, `preferred_authentications`, `batch_mode`, `strict_host_key_checking`, `user_known_hosts_files`, `global_known_hosts_files` (`{ state, items }`), `hash_known_hosts`, `verify_host_key_dns` (`no|yes|ask`), `forward_agent` (`bool | string`: `false`/`true` or custom agent socket path)
 - **Forwards & tunnels (10)**: `local_forwards`, `remote_forwards`, `dynamic_forwards`, `gateway_ports` (`no|yes|clientspecified`), `exit_on_forward_failure`, `clear_all_forwardings`, `stream_local_bind_unlink`, `stream_local_bind_mask` (octal e.g. `"0177"`), `tunnel` (`no|point-to-point|ethernet|yes`), `tunnel_device` (e.g. `"any:any"`)
 - **Session & terminal (10)**: `request_tty` (`no|yes|force|auto`), `send_env` (`{ clear: [...], added: [...] }`), `set_env` (`[{ name, value }]`), `remote_command`, `escape_char`, `session_type` (`default|none|subsystem`), `stdin_null`, `fork_after_authentication`, `permit_local_command`, `local_command`
 
 > **Honest Platform & Runtime Boundaries**:
+> - All planes fold all **52 options** through the native **4-slot** solver: **`CLI > Node.Options > Fold(Profiles.Options) > GlobalOptions > Built-in Defaults`**. Both `nodes.<id>.options` and `profiles.<id>.options` forbid `hostname`/`port`/`user`/`proxy` (5 option keys, leaving **47 options** valid at node and profile scope).
 > - `local_forwards`, `remote_forwards`, `dynamic_forwards`, `tunnel`, `remote_command`, `local_command`, and `fork_after_authentication` activate only in explicit CLI `ssh`/`tunnel`/`muxdaemon` entrypoints with the required `gate` capability token—never implicitly in MCP, `ProbeShell`, SFTP, or Playbooks.
-> - `canonicalize_*` two-pass DNS canonicalization runs for `openssh_virtual`, `openssh_derived`, CLI `ad_hoc`, and `managed` nodes that explicitly opt in on Tier-2 (`node.options.canonicalize_hostname`), freezing results into `SealedConnectionPlan`; `managed` nodes without Tier-2 opt-in and MCP never run outbound DNS canonicalization.
 > - `tunnel: ethernet` (L2 TAP) explicitly fails closed with `ErrUnsupported`; L3 `point-to-point` supports OpenSSH 4-byte AF framing on Linux and macOS.
 > - On Windows, non-owner `stream_local_bind_mask` values (granting group/other bits) fail closed with `ErrUnsupported` (default `"0177"` enforces Owner-Only DACL + SID verification).
 
 ### `inventory` (Graph Entity Highlights)
 
-- **`inventory.hosts.<id>`**: `address`, `port`, `aliases` (multi-alias string slice checked for global uniqueness and unified asset lookup), `tags` (effective tags combined with node tags `Node.Tags ∪ Host.Tags` across `--tags`/`--exclude-tags` and `hosts list --tag`), `description`. Identifier invariant **`INV-ID1`**: `hosts`/`identities`/`nodes` keys and all `aliases` forbid bare IPv4/IPv6 or dotted numeric IPv4 lookalike literals to prevent stale IP hijacking after endpoint changes.
-- **`inventory.identities.<id>.auth`** (Sealed Auth Sum Type):
+- **`inventory.default_identity`**: Optional global fallback `IdentityID` statically resolved when neither a `Node` nor any of its `profiles` specifies `identity` (must reference an existing identity and is protected from deletion while referenced).
+- **`inventory.profiles.<id>`**: Named reusable templates carrying optional `identity`, `proxy`, `execution`, `options` (forbids `hostname`/`port`/`user`/`proxy` just like nodes), `privilege` + `privilege_password_ref` (forbids setting `privilege_password_ref` without `privilege` or with `privilege.method: none`; serves as the 6th persisted secret reference location), `tags`, and `description`. **Structurally omits `profiles`** so profile nesting is impossible and acyclic by construction; standalone `Profile.Proxy` hops are also checked for existence and `maxDepth` in Tarjan DAG validation.
+- **`inventory.hosts.<id>`**: `address`, `port`, `aliases` (multi-alias string slice checked for global uniqueness and unified asset lookup), `tags` (effective tags combine across `Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags` for `--tags`/`--exclude-tags` and `hosts list --tag`), `sync_source`, `description`. Identifier invariant **`INV-ID1`**: `hosts`/`identities`/`profiles`/`nodes` keys and all `aliases` forbid bare IPv4/IPv6 or dotted numeric IPv4 lookalike literals to prevent stale IP hijacking after endpoint changes.
+- **`sync_source` (on `hosts` / `identities` / `nodes`)**: Pure declarative metadata `{ format, source_key, external_id, origin_file? }` (zero runtime disk I/O) maintained by offline `xops config import --sync` (MCP manual entity CRUD rejects forged or rewritten `sync_source` and preserves existing values on updates).
+- **`inventory.identities.<id>`**: `user`, `auth` (Sealed Auth Sum Type), `tags`, `sync_source`, `description`:
 
 | `kind` | Variant Fields | Invariants |
 | --- | --- | --- |
@@ -342,4 +403,4 @@ inventory:
 | `keyboard_interactive` | Required non-empty `rules` | Rule `kind`: `totp` (`totp_secret_ref`), `secret_ref`, `command` (`command`/`args`/`timeout`), `login_password` |
 | `composite` | Required non-empty `methods` | Evaluates ordered sub-methods in sequence |
 
-- **`inventory.nodes.<id>`**: `host`, `identity`, `aliases`, `tags`, `proxy` (sole authoritative proxy route for a node; persisted `hops` use symbolic `NodeID`/`NodeAlias`/OpenSSH aliases), `execution`, `options` (strictly forbids `hostname`, `port`, `user`, and `proxy`, which are owned by `host`, `identity`, and `node.proxy`; top-level `options` still accepts all 57 directives), `privilege` (`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }` — `prompt_pattern` is **allowed only for `su` and `doas`**, max 256-byte RE2 evaluated within a bounded 4 KiB auth-header window; setting `prompt_pattern` on `sudo`/`none`/`auto` fails closed), `privilege_password_ref`, `origin` (`OriginAdHoc.parent_node` must reference an existing non-self node in the graph), `description`.
+- **`inventory.nodes.<id>`**: `host`, `identity` (optional—statically resolved via `Node > Profiles[0..k-1] > inventory.default_identity` to an existing identity), `profiles` (ordered deduplicated `ProfileID` list, max **8**, leftmost wins), `aliases`, `tags`, `proxy` (authoritative node proxy route; persisted `hops` accept symbolic `NodeID`/`NodeAlias` only and compose with `Profiles.Proxy` via `ComposeProxyRoute`), `execution`, `options` (strictly forbids `hostname`, `port`, `user`, and `proxy`, which are owned by `host`, `identity`, and `node.proxy`; top-level `options` still accepts all 52 directives), `privilege` (`{ method: none|sudo|su|doas|auto, non_interactive?, prompt_pattern? }` — `prompt_pattern` is **allowed only for `su` and `doas`**, max 256-byte RE2 evaluated within a bounded 4 KiB auth-header window; setting `prompt_pattern` on `sudo`/`none`/`auto` fails closed; paired atomically with `privilege_password_ref` at the first layer declaring `privilege` across `[Node, Profiles[0..k-1]]` so password refs are never mixed across layers), `privilege_password_ref`, `origin` (strictly 2-state: `managed` | `ad_hoc`, where `ad_hoc.parent_node` must reference an existing non-self node; deprecated `openssh_virtual`/`openssh_derived` kinds and fields are removed and fail closed under `KnownFields(true)`), `sync_source`, `description`.

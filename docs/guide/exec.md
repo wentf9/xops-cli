@@ -111,11 +111,11 @@ xops exec --target web-01 --target deploy@192.0.2.20 --json -- hostname
 | `--stream` | 实时将各节点输出按节点前缀流式打印 |
 | `--out-dir <dir>` | 通过 `ScopedRootFS` 将每节点 stdout/stderr 落盘到指定目录 |
 
-## 5. 启动配置矩阵（`LaunchProfile`）与 6 级继承
+## 5. 启动配置矩阵（`LaunchProfile`）与 7 级继承
 
 默认情况下，`xops exec` 使用 **`interpreter: server` + `login: inherit`** 直通模式，直接将命令载荷原样发给远端 SSH 默认 Shell，**不假设远端预装 Bash**（Alpine、macOS zsh、fish、csh/tcsh、Windows OpenSSH 均可直接工作）。
 
-全仓启动配置遵循统一 **6 级优先级**：`CLI 标志 > Playbook 步骤 > Playbook settings > 节点 Node.execution > 全局 config.yaml execution: > 内置默认（server）`。当需要显式指定解释器、登录模式或跨平台方言引用时，可使用 `--dialect`、`--interpreter`、`--login`：
+全仓启动配置遵循统一 **7 级优先级**：`CLI 标志 > Playbook 步骤 > Playbook settings > 节点 Node.execution > 复用模板 Profiles.execution > 全局 config.yaml execution: > 内置默认（server）`。当需要显式指定解释器、登录模式或跨平台方言引用时，可使用 `--dialect`、`--interpreter`、`--login`：
 
 - `--dialect`：`posix` | `fish` | `csh` | `powershell` | `cmd` | `raw`
 - `--interpreter`：`server` | `sh` | `bash` | `zsh` | `fish` | `csh` | `tcsh` | `powershell` | `pwsh` | `cmd`

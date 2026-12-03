@@ -28,11 +28,11 @@
 
 **XOps v2** is a clean-room rewritten, single-binary cross-platform SSH/SFTP operations and AI automation platform built with Go 1.27+ (`CGO_ENABLED=0`), accompanied by the standalone read-only upgrade binary **`xops-migrate`** (ADR-018):
 
-- **OpenSSH-Native CLI, Unified Privilege Escalation & 4-Layer 57-Option Resolution**: Supports full OpenSSH flags (`-p/-l/-i/-J/-L/-R/-D/-W/-w/-o/-O/-M/-S/-F/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-q/-t/-tt/-T/-N/-f`), deterministic 4-layer policy resolution (`CLI > Managed Node > XOps Global > ~/.ssh/config`) across all **57 OpenSSH options** (including 5 `Canonicalize*` two-pass DNS directives and 4-state `ForwardAgent`), interactive `ssh --sudo/--su/--doas` (128-bit random `readyToken` handshake with zero prompt guessing), `--remember [--alias]`, cross-process `-f`/`ControlPersist` detachment across all 4 OSes, Unix bidirectional `SCM_RIGHTS` native `/usr/bin/ssh` ControlMaster interop (`xops mux`), and local/remote (including reverse dynamic SOCKS5)/SOCKS5 (TCP & Unix)/StreamLocal/L3 TUN (4-byte AF framing) tunnels (`xops tunnel`).
-- **Graph Inventory, Full-Lifecycle Vault & Standalone v1 Migration**: Decouples **Host** (multi-alias `aliases`), **Identity** (optional `password_ref` for lazy interactive password prompts), and **Node** (persisted `privilege` policy & `execution`) with Tarjan jump-DAG cycle detection, `hosts probe` / `add-node --verify`, and CAS persistence in strict `version: 2` YAML (`~/.xops/config.yaml`, overridable via `XOPS_HOME`). Plaintext secrets are forbidden in both YAML and CLI flags; supports `offline_aead` (Argon2id passphrase + HKDF-SHA-256 headless `key_file` unlock, cross-platform `--kdf-helper` subprocess isolation, `creds {inspect,rewrap,reencrypt,clone,restore,prune,enroll-totp,enroll-challenge}` full lifecycle maintenance), native `os_keychain` (Windows Credential Manager / macOS Keychain / Linux Secret Service), `external_helper` (JSON v2 stdin/stdout), and `none`. Existing v1 users can upgrade safely with standalone [`xops-migrate`](docs/en/guide/migration.md).
-- **Batch Workflows, Pure-Go Interactive Workbenches & Playbook v2**: Single/batch concurrent `exec` (with batch privilege escalation, `--shell <file|->`, and non-TTY piped stdin script auto-mode), batch multi-target upload and zero-temp-file remote-to-remote streaming relay `scp` (with privileged `sftp-server` and pure-Go `stderr` progress bar), pure-Go zero-dependency `sftpshell` line editor (UTF-8/CJK width, `Ctrl+R`, Tab completion, 500-line history, `glob`/`cp`/`ll`, and engine-gated `lmkdir`/`lrm`/`lcp`/`lmv`/`!`/`shell`/`exec`), full-featured Bubble Tea v2 `tui` workbench (3-entity CRUD, `Ctrl+T` probe, multi-select batch tagging, pure `[]byte` Vault unlock/lock, color metrics bars, adaptive light/dark theme, and Docker container logs), and declarative Playbook v2 (`shell`/`script`/`copy`/`template`/`ensure`). Strict 3-state execution outcomes flag uncertain failures with `OutcomeUnknown` / `do_not_retry` and never auto-retry them.
-- **Fail-Closed Guardrails, Safe `doctor --fix`, O(1) Audit Reconciliation & Sandboxed MCP**: Capability-gated execution with all-profile `policy.guardrail.blocked_patterns` (UTF-8 Glob denylist), synchronous `audit.jsonl` logging, and O(1) startup crash-lock reconciliation; `xops doctor` is strictly read-only by default with opt-in `--fix [--dry-run] [--yes]` 4-class deterministic safe whitelist repairs; **7 strongly-typed discriminated MCP tools** over `stdio` and Bearer-authenticated Streamable HTTP (with `terminal_exec` output folding & single-lease `remote_cache`/`local_artifact` spill, `file` line-range/single-lease tree/`fuzzy_indent`, `transfer` 10 actions including sandboxed `upload`/`download`, and `tunnel` 9 actions including `list`/`request_id`/`ttl_seconds`), defaulting to `strict_agent` with `Halted` circuit breaking, forced read-only Vaults, and **zero `OperatorReadFS`**.
-- **Native Bilingual Localization & Canonical English Machine Contracts**: Embedded in-memory English (`en`) and Simplified Chinese (`zh`) catalogs (**12** mirrored YAML pairs, **1,912** bilingual keys) with zero persistence and zero disk touch on `--help`/`version`; supports global `--lang <en|zh>` and `XOPS_LANG` with deterministic precedence (`--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`, where `LC_ALL=C`/`POSIX` explicitly resolves to `en` and blocks `LANG`, and Windows queries `GetUserDefaultLocaleName`); live TUI hot-switching via uppercase **`L`** (synced with SSH takeover prompts); and invariant canonical English for all machine contracts (`--json` field names & `error_code`, `doctor`/`config import` `--json` diagnostics & `approval_challenge.reason`, all 7 MCP tools & responses, `audit.jsonl`, and OpenSSH `-O` / `mux` control output).
+- **OpenSSH Wire-Protocol Interop, Unified Privilege Escalation & 4-Slot 52-Option Resolution**: Preserves OpenSSH short-flag ergonomics (`-p/-l/-i/-J/-L/-R/-D/-W/-w/-o/-O/-M/-S/-A/-a/-g/-n/-c/-4/-6/-e/-s/-G/-v/-q/-t/-tt/-T/-N/-f`; runtime `-F` and dynamic OpenSSH node parsing are removed), solves all **52 OpenSSH options** (including 4-state `ForwardAgent`) across 4 native slots (`CLI > Node > Profiles > Global > Defaults`), and converges custom/split DNS to top-level `dns:` (`servers`/`routes`/`search_domains` + `--dns-server`) with dial-time multi-IP failover; supports interactive `ssh --sudo/--su/--doas` (128-bit random `readyToken` handshake with zero prompt guessing), `--remember [--alias]`, cross-process `-f`/`ControlPersist` detachment across all 4 OSes, Unix bidirectional `SCM_RIGHTS` native `/usr/bin/ssh` ControlMaster interop (`xops mux`), and local/remote (including reverse dynamic SOCKS5)/SOCKS5 (TCP & Unix)/StreamLocal/L3 TUN (4-byte AF framing) tunnels (`xops tunnel`).
+- **Graph Inventory, Reusable Profiles & Declarative Offline Sync**: Decouples **Host** (multi-alias `aliases`), **Identity** (optional `password_ref` for lazy interactive prompts), **Profile** (reusable non-nested templates, up to 8 ordered deduplicated per node), and **Node** (optional `identity` statically resolved via `Node > Profiles > default_identity`, persisted `privilege` & `execution`) plus top-level read-only `adhoc_rules` (CLI leaf-hop CIDR/domain routing), Tarjan jump-DAG validation (including standalone `Profile.Proxy`), `hosts quick-add` / `hosts probe` / `add-node --verify`, and CAS persistence in strict `version: 2` YAML (`~/.xops/config.yaml`, overridable via `XOPS_HOME`). External `~/.ssh/config` (with offline `--follow-includes`) and CSV sources sync idempotently via `xops config import --sync [--prune]` while preserving manual edits and protecting entities with Vault secrets. Plaintext secrets are forbidden in YAML and CLI flags; supports `offline_aead` (Argon2id passphrase + HKDF-SHA-256 headless `key_file` unlock, cross-platform `--kdf-helper` subprocess isolation, `creds {inspect,rewrap,reencrypt,clone,restore,prune,enroll-totp,enroll-challenge}` full lifecycle maintenance), native `os_keychain` (Windows Credential Manager / macOS Keychain / Linux Secret Service), `external_helper` (JSON v2 stdin/stdout), and `none`. Existing v1 users can upgrade safely with standalone [`xops-migrate`](docs/en/guide/migration.md).
+- **Batch Workflows, Pure-Go Interactive Workbenches & Playbook v2**: Single/batch concurrent `exec` (with batch privilege escalation, `--shell <file|->`, and non-TTY piped stdin script auto-mode), batch multi-target upload and zero-temp-file remote-to-remote streaming relay `scp` (with privileged `sftp-server` and pure-Go `stderr` progress bar), pure-Go zero-dependency `sftpshell` line editor (UTF-8/CJK width, `Ctrl+R`, Tab completion, 500-line history, `glob`/`cp`/`ll`, and engine-gated `lmkdir`/`lrm`/`lcp`/`lmv`/`!`/`shell`/`exec`), full-featured Bubble Tea v2 `tui` workbench (unified managed view, 3-entity node CRUD with Profile binding & inherited identity, `Ctrl+T` probe, multi-select batch tagging, pure `[]byte` Vault unlock/lock, color metrics bars, adaptive light/dark theme, and Docker container logs), and declarative Playbook v2 (`shell`/`script`/`copy`/`template`/`ensure`). Strict 3-state execution outcomes flag uncertain failures with `OutcomeUnknown` / `do_not_retry` and never auto-retry them.
+- **Fail-Closed Guardrails, Safe `doctor --fix`, O(1) Audit Reconciliation & Sandboxed MCP**: Capability-gated execution with all-profile `policy.guardrail.blocked_patterns` (UTF-8 Glob denylist), synchronous `audit.jsonl` logging, and O(1) startup crash-lock reconciliation; `xops doctor` is strictly read-only by default with opt-in `--fix [--dry-run] [--yes]` 4-class deterministic safe whitelist repairs; **7 strongly-typed discriminated MCP tools** over `stdio` and Bearer-authenticated Streamable HTTP (with `nodes` 29 actions including Profile CRUD, `set_default_identity` & sandboxed stream `upsert`, `terminal_exec` output folding & single-lease `remote_cache`/`local_artifact` spill, `file` line-range/single-lease tree/`fuzzy_indent`, `transfer` 10 actions including sandboxed `upload`/`download`, and `tunnel` 9 actions including `list`/`request_id`/`ttl_seconds`), defaulting to `strict_agent` with `Halted` circuit breaking, forced read-only Vaults, and **physically zero `OperatorReadFS`, `adhoc_rules`, file imports, or `prune`**.
+- **Native Bilingual Localization & Canonical English Machine Contracts**: Embedded in-memory English (`en`) and Simplified Chinese (`zh`) catalogs (**12** mirrored YAML pairs, **1,974** bilingual keys) with zero persistence and zero disk touch on `--help`/`version`; supports global `--lang <en|zh>` and `XOPS_LANG` with deterministic precedence (`--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`, where `LC_ALL=C`/`POSIX` explicitly resolves to `en` and blocks `LANG`, and Windows queries `GetUserDefaultLocaleName`); live TUI hot-switching via uppercase **`L`** (synced with SSH takeover prompts); and invariant canonical English for all machine contracts (`--json` field names & `error_code`, `doctor`/`config import` `--json` diagnostics & `approval_challenge.reason`, all 7 MCP tools & responses, `audit.jsonl`, and OpenSSH `-O` / `mux` control output).
 
 ---
 
@@ -59,9 +59,9 @@ git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
 ### 2. Import Existing Inventory & Run Diagnostics
 
 ```bash
-# Preview and import ~/.ssh/config (local parse only, zero remote connections; --format csv also supported)
-xops config import --format openssh --file ~/.ssh/config --plan
-xops config import --format openssh --file ~/.ssh/config
+# Preview and offline import/sync ~/.ssh/config (with --follow-includes and idempotent --sync --prune; --format csv also supported)
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --plan
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync
 
 # List managed nodes and run read-only diagnostics (DAG, vault refs, legacy coexistence probe)
 xops hosts list
@@ -90,7 +90,7 @@ xops tui
 
 ### 4. Global Flags and Bilingual Localization
 
-Almost every command supports uniform global flags before or after the subcommand: `--lang <en|zh>`, `--json` (rejected by interactive `tui` and interactive `sftp <target>`), `--policy <profile>`, `-F`/`--ssh-config <file>`, and `-h`/`--help`; `-V`/`--version` is only available at the root or before a subcommand.
+Almost every command supports uniform global flags before or after the subcommand: `--lang <en|zh>`, `--json` (rejected by interactive `tui` and interactive `sftp <target>`), `--policy <profile>`, `--dns-server <spec,...>`, and `-h`/`--help`; `-V`/`--version` is only available at the root or before a subcommand.
 
 ```bash
 # Switch display language to Simplified Chinese or English (valid before or after subcommand, before '--', last-wins, zero persistence, zero disk touch on --help/version)
@@ -110,24 +110,25 @@ xops ssh web-01 mytool --lang=fr
 
 ## 🛠️ Feature Overview
 
-### 1. Inventory Graph, Unified Import & 4-Layer OpenSSH Policy
+### 1. Inventory Graph, Reusable Profiles, Offline Sync & 4-Slot 52-Option Policy
 
 ```bash
-# Create Host, Identity, and Node with optional optimistic CAS (--expected-revision)
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --tag web
+# Define a reusable profile and default identity, then quick-add a node in one line
 xops hosts create-identity --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
-xops hosts create-node --id web-01 --host h-web1 --identity id-deploy --tag web --jump bastion
+xops hosts set-default-identity id-deploy
+xops hosts profiles add --id prod-bastion --jump bastion --privilege sudo --tag prod
+xops hosts quick-add --id web-01 --profile prod-bastion --tag web 192.0.2.10
 
-# Resolve effective connection plan (4-layer OpenSSH resolution + digest) and validate jump DAG
+# Resolve effective connection plan (3-tier resolution + 4-slot 52-option fold + digest) and validate jump DAG
 xops hosts resolve web-01 --json
 xops hosts validate-dag
 
-# Import from CSV (strictly rejects plaintext password/passphrase/secret columns)
+# Offline recursive sync from ~/.ssh/config (preserves manual edits & Vault-backed entities) or CSV import
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --prune --plan
 xops config import --format csv --file ./hosts.csv --plan
-xops config import --format csv --file ./hosts.csv
 ```
 
-- See: [Hosts, Inventory & Imports](docs/en/guide/hosts.md) · [Config Schema v2 Reference](docs/en/reference/config.md)
+- See: [Hosts, Profiles, and Offline Sync](docs/en/guide/hosts.md) · [Config Schema v2 Reference](docs/en/reference/config.md)
 
 ### 2. Zero-Plaintext Vault & Multi-Backend Routing
 

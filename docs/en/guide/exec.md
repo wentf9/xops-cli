@@ -111,11 +111,11 @@ xops exec --target web-01 --target deploy@192.0.2.20 --json -- hostname
 | `--stream` | Stream live node-prefixed stdout/stderr lines |
 | `--out-dir <dir>` | Write per-node stdout/stderr logs inside a `ScopedRootFS` directory |
 
-## 5. Launch Profile Matrix (`LaunchProfile`) & 6-Level Inheritance
+## 5. Launch Profile Matrix (`LaunchProfile`) & 7-Level Inheritance
 
 By default, `xops exec` runs in **`interpreter: server` + `login: inherit`** passthrough mode, sending the command directly to the remote SSH shell with **zero Bash prerequisite** (works cleanly on Alpine, zsh, fish, csh/tcsh, and Windows OpenSSH).
 
-Launch profiles resolve across a uniform **6-level hierarchy**: `CLI flags > Playbook step > Playbook settings > Node.execution > Global config.yaml execution: > built-in default (server)`. Override explicitly with `--dialect`, `--interpreter`, and `--login`:
+Launch profiles resolve across a uniform **7-level hierarchy**: `CLI flags > Playbook step > Playbook settings > Node.execution > Profiles.execution > Global config.yaml execution: > built-in default (server)`. Override explicitly with `--dialect`, `--interpreter`, and `--login`:
 
 - `--dialect`: `posix` | `fish` | `csh` | `powershell` | `cmd` | `raw`
 - `--interpreter`: `server` | `sh` | `bash` | `zsh` | `fish` | `csh` | `tcsh` | `powershell` | `pwsh` | `cmd`

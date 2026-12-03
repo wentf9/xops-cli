@@ -86,7 +86,7 @@ steps:
 
 ### Top-Level `settings` & Safe Step Retries
 
-- **Top-level `settings`**: Declares playbook-wide defaults for `concurrency`, `timeout`, `execution` (participating in the 6-level `LaunchProfile` precedence: `CLI > step > settings > Node > Global execution: > server`), and `privilege` (`method: none|sudo|su|doas|auto`, `non_interactive`, and `su`/`doas`-only `prompt_pattern`).
+- **Top-level `settings`**: Declares playbook-wide defaults for `concurrency`, `timeout`, `execution` (participating in the 7-level `LaunchProfile` precedence: `CLI > step > settings > Node > Profiles > Global execution: > server`), and `privilege` (`method: none|sudo|su|doas|auto`, `non_interactive`, and `su`/`doas`-only `prompt_pattern`).
 - **Safe step retries (`retries` / `retry_delay`)**:
   - `retries` (`0..255`) and `retry_delay` (default `0s`, cancellable clock-based backoff) retry only deterministic failures (`not_started` or non-zero exit); **`OutcomeUnknown` is never retried** and immediately halts with `do_not_retry`.
   - `ensure` steps follow the idempotent `EnsureFSM` loop bounded by `max_retries` and halt immediately on `OutcomeUnknown`.

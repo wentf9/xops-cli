@@ -21,8 +21,8 @@ hero:
       text: Config schema v2
       link: /en/reference/config
 features:
-  - title: OpenSSH Compatibility, Unified Privilege & Mux
-    details: Deterministic 4-layer 57-option OpenSSH resolution (Canonicalize* DNS & 4-state ForwardAgent), unified ssh/scp/sftp/batch exec privilege escalation, cross-process -f/ControlPersist detach, Unix SCM_RIGHTS native ssh interop, and -L/-R/-D/-W/StreamLocal/L3 TUN tunnels.
+  - title: OpenSSH Interop, Unified Privilege & Mux
+    details: Native 4-slot 52-option OpenSSH resolution (4-state ForwardAgent), unified DNS & reusable Profiles/AdHocRules, unified ssh/scp/sftp/batch exec privilege escalation, cross-process -f/ControlPersist detach, Unix SCM_RIGHTS native ssh interop, and -L/-R/-D/-W/StreamLocal/L3 TUN tunnels.
   - title: Zero-Plaintext Vault & Full Lifecycle Maintenance
     details: Built-in offline AEAD vault (Argon2id/key_file unlock, --kdf-helper subprocess isolation, inspect/rewrap/reencrypt/clone/restore/prune), enroll-totp/enroll-challenge, native OS keychains, and external JSON v2 helpers.
   - title: Batch Runs, Pure-Go Workbenches & Playbook v2

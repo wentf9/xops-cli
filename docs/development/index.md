@@ -46,8 +46,8 @@ npm run docs:check
 - [XOps v2 SSH 与 OpenSSH 兼容性补齐分阶段实施计划](./v2-openssh-compat-implementation-plan.md)
 - [XOps v2 剩余全功能对等与交互体验补齐设计规范（ADR-020）](./v2-feature-parity-design.md)
 - [XOps v2 剩余全功能对等与交互体验补齐分阶段实施计划](./v2-feature-parity-implementation-plan.md)
-- [XOps v2 配置架构收敛与原生复用设计规范（ADR-021，设计定稿待实施）](./v2-config-convergence-design.md)
-- [XOps v2 配置架构收敛分阶段实施计划（ADR-021，待实施）](./v2-config-convergence-implementation-plan.md)
+- [XOps v2 配置架构收敛与原生复用设计规范（ADR-021，已实施完工）](./v2-config-convergence-design.md)
+- [XOps v2 配置架构收敛分阶段实施计划（ADR-021，已实施完工）](./v2-config-convergence-implementation-plan.md)
 - [XOps v2 本地多平台测试与私有 CI 搭建指南](./v2-local-multiplatform-ci.md)
 - [文档维护指南](./docs.md)
 

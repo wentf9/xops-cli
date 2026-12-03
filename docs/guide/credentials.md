@@ -66,7 +66,7 @@ xops creds doctor --skip-probe --json
 # 全量资产+凭据只读诊断（覆盖 offline_aead / os_keychain / external_helper 等全部已配置存储）：
 xops doctor --check-vault --json
 
-# 查询某条凭据在资产图中的全部引用位置（5 类位置：密码/私钥口令/提权密码/TOTP/质询规则）
+# 查询某条凭据在资产图中的全部引用位置（6 类持久化位置：密码/私钥口令/Node 提权密码/Profile 提权密码/TOTP/质询规则）
 xops creds refs offline/web01-pass
 
 # 安全删除单条未被任何资产引用的凭据（仍被引用时拒绝删除并返回 still_referenced）
@@ -103,7 +103,7 @@ xops creds enroll-totp id-app --store offline --issuer Corp --account app@prod -
 xops creds enroll-challenge id-app --rule-kind secret_ref --pattern '(?i)passcode:' --secret-ref offline/app-otp --name otp-rule
 xops creds enroll-challenge id-app --rule-kind command --pattern '(?i)hardware token:' --command /usr/local/bin/yubi-otp --timeout 10s
 
-# 6. 原子轮换旧凭据：写入新凭据并校验 -> 全图替换全部 5 类引用位置 -> 删除旧凭据
+# 6. 原子轮换旧凭据：写入新凭据并校验 -> 全图替换全部 6 类持久化引用位置 -> 删除旧凭据
 xops creds rotate offline/old-pass --store offline
 xops creds rotate offline/old-pass --new-ref keychain/new-pass --expected-revision <rev>
 ```

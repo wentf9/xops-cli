@@ -12,8 +12,8 @@ xops tui
 xops tui --node web-01 --refresh 2s
 xops tui --no-alt-screen
 
-# Pair with an alternate OpenSSH config, strict security policy, or explicit initial language
-xops tui -F ~/.ssh/config.work --policy strict --lang zh
+# Pair with a strict security policy or explicit initial language
+xops tui --policy strict --lang zh
 ```
 
 | Flag | Description |
@@ -21,7 +21,6 @@ xops tui -F ~/.ssh/config.work --policy strict --lang zh
 | `--node <id>` | Initial focused target node ID |
 | `--refresh <duration>` | Metrics streaming refresh interval (e.g. `2s`, `5s`) |
 | `--no-alt-screen` | Disable the alternate screen buffer |
-| `-F <configfile>` | Alternate OpenSSH config file (`none` disables) |
 | `--policy <profile>` | Policy profile: `direct_operator` \| `strict` \| `strict_agent` |
 | `--lang <en\|zh>` | Initial display language on startup (otherwise auto-detected; toggle live with uppercase `L`) |
 
@@ -31,7 +30,7 @@ xops tui -F ~/.ssh/config.work --policy strict --lang zh
 
 The header displays all 5 view tabs alongside live event counters (`events`, `dropped`, `streams`):
 
-1. **`1:Hosts`**: Displays loaded hosts/nodes (ID, endpoint, user, `origin`, `[tags]`) and the current inventory revision (`rev`), supporting single-CAS 3-entity node creation and lossless-merge editing (`n`/`e`, with inline `Ctrl+T` async `ProbeShell` and `Ctrl+S`/`Enter` save), confirmed deletion (`d`), multi-select and batch tagging (`Space`/`a`/`v`/`g`), live filtering, and `Enter` interactive SSH takeover.
+1. **`1:Hosts`**: Displays all loaded managed hosts/nodes (ID, endpoint, user, `origin`, bound `profiles`, read-only `sync_source`, and effective `[tags]`), the current inventory revision (`rev`), and active `default_identity`, supporting single-CAS 3-entity node creation and lossless-merge editing (`n`/`e`, with comma-separated `Profiles` binding, optional blank SSH user to omit a direct identity and statically inherit from `Profiles` or `default_identity`, read-only display and lossless preservation of `sync_source` across edits/batch-tagging, plus inline `Ctrl+T` async `ProbeShell` and `Ctrl+S`/`Enter` save), confirmed deletion (`d`), multi-select and batch tagging (`Space`/`a`/`v`/`g`), live filtering, and `Enter` interactive SSH takeover.
 2. **`2:Metrics`**: Displays color progress bars for live CPU, memory, and disk utilization alongside 1/5/15m load averages and top processes, supporting `p`/`Space` pause/resume, `s` CPU/Mem/PID sort cycling, and `o` asc/desc order toggling.
 3. **`3:Logs`**: Streams remote log lines (default `/var/log/syslog`), opens a manual log path modal via `l` (when in Logs view), and provides a `CapInspect`-gated Docker container picker via `c` (`ListDockerContainers`; **automatic `/var/log/*.log` scanning is permanently excluded**), plus `/` search, `f` filter-only toggle, `h` highlight toggle, `n`/`N` match navigation, and explicit `[truncated]` indicators on oversized lines.
 4. **`4:Operations`**: Aggregates live operation states (`RUNNING`, `OK`, `FAILED`, `UNKNOWN`), connection pool lease activity, and system diagnostics.

@@ -1,23 +1,25 @@
-# Inventory, Imports, and Vault (XOps v2)
+# Inventory, Profiles, Offline Sync, and Vault (XOps v2)
 
-XOps v2 models inventory as a 3-entity graph (**Host**, **Identity**, **Node**) stored in strict `version: 2` YAML at `~/.xops/config.yaml` (override root directory with `XOPS_HOME`).
+XOps v2 models inventory as an immutable strongly-typed graph (**Host**, **Identity**, **Profile**, **Node**, plus optional `inventory.default_identity`) stored in strict `version: 2` YAML at `~/.xops/config.yaml` (override root directory with `XOPS_HOME`), alongside top-level unified `dns:` and read-only CLI-only `adhoc_rules`.
 
 ## Inspect, Resolve, and Diagnose
 
 ```bash
 xops hosts list --json
 xops hosts list --tag web --json
-xops hosts list --kind hosts --json        # nodes (default) | hosts | identities | all
-xops hosts get web-01 --json               # --kind node (default) | host | identity
-xops hosts resolve web-01 --json               # resolves 4-layer 57-option OpenSSH policy + hop count + PlanDigest
-xops hosts resolve --resolve-dns web-short --json # enables two-pass DNS CanonicalizeHostname resolution
-xops hosts probe web-01 --json                 # active shell/interpreter probe (read-only by default; --privilege, --save)
+xops hosts list --kind profiles --json          # nodes (default) | hosts | identities | profiles | all
+xops hosts get web-01 --json                    # --kind node (default) | host | identity | profile
+xops hosts get --kind profile prod-bastion --json
+xops hosts resolve web-01 --json                # 3-tier resolution + 4-slot 52-option OpenSSH policy + hop count + PlanDigest
+xops hosts resolve --no-dns web-01 --json       # offline config-only resolution
+xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short --json
+xops hosts probe web-01 --json                  # active shell/interpreter probe (read-only by default; --privilege, --save preserves paired Profile privilege)
 xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
-xops hosts validate-dag --json             # Tarjan jump-DAG cycle check
-xops hosts check-secret-refs --store offline --json
-xops doctor --json                         # combined strictly read-only inventory + vault health check
+xops hosts validate-dag --json                  # Tarjan jump-DAG cycle check (including standalone Profile.Proxy)
+xops hosts check-secret-refs --store offline --json # checks all 6 secret ref locations incl. Profile.PrivilegePasswordRef
+xops doctor --json                              # combined strictly read-only inventory + vault health check
 xops doctor --check-vault --check-keys --json
-xops doctor --fix --dry-run --json         # preview 4-class safe whitelist repairs (zero writes)
+xops doctor --fix --dry-run --json              # preview 4-class safe whitelist repairs (zero writes)
 xops doctor --fix --yes --class permissions,audit_reconcile,vault_prune,key_fingerprint --json
 ```
 
@@ -47,49 +49,67 @@ xops hosts update-identity --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --passphrase-ref offline/kp --key-fingerprint SHA256:... --gc-old-secrets --json
 xops hosts delete-identity id-key --delete-unused-secrets --require-unreferenced --json
 
-# Node (supports Node.execution incl. fish/csh/tcsh, persisted Node.privilege, inline 3-entity bundle & --verify)
-xops hosts create-node --id web-01 --host h-web1 --identity id-key \
-  --alias prod-web --tag prod,web --jump bastion \
+# Reusable Profiles (non-nested, acyclic; max 8 ordered deduplicated profiles per node, leftmost wins) & Default Identity
+xops hosts set-default-identity id-agent --expected-revision <rev> --json
+xops hosts set-default-identity --clear --expected-revision <rev> --json
+xops hosts profiles list [--tag <tag>] --json
+xops hosts profiles get prod-bastion --json
+xops hosts profiles add --id prod-bastion --identity id-agent --jump bastion \
+  --dialect posix --interpreter bash --login disabled \
+  --privilege sudo --priv-password-ref offline/prod-sudo --tag prod --json
+xops hosts profiles update --id prod-bastion --tag prod,managed --gc-old-secrets --json
+xops hosts profiles delete prod-bastion --delete-unused-secrets --require-unreferenced --json
+
+# Low-friction quick-add (inherits identity from --profile or default_identity when omitted; optional --verify)
+xops hosts quick-add --id web-01 --profile prod-bastion --tag web 192.0.2.10 --json
+xops hosts quick-add --profile prod-bastion --verify deploy@192.0.2.11:2222 --json
+
+# Node (--identity is optional when inherited from --profile/--profiles or default_identity; supports inline 3-entity bundle & --verify)
+xops hosts create-node --id web-01 --host h-web1 --profile prod-bastion --profile base-corp \
+  --alias prod-web --tag web \
   --dialect posix --interpreter bash --login disabled \
   --privilege auto --priv-password-ref offline/web01-sudo --json
 xops hosts add-node --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --verify --json
-xops hosts update-node --id web-01 [--new-id web-02 | --sync-id] [--keep-alias] [--cascade-refs] --host h-web1 --identity id-key \
+xops hosts update-node --id web-01 [--new-id web-02 | --sync-id] [--keep-alias] [--cascade-refs] --host h-web1 [--identity id-key] [--profiles prod-bastion,base-corp] \
   --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets --json
 xops hosts rename-node bastion gw-01 [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] --expected-revision <rev> --json
 xops hosts delete-node web-01 --delete-unused-secrets --json
 ```
 
-- **Identifier & Schema SSOT (`INV-ID1` / `INV-E2`)**: Bare IP literals (`10.0.0.1`, `::1`, `127.1`) are forbidden as `HostID`/`IdentityID`/`NodeID`/`Alias`; `nodes.<id>.options` forbids redundant `hostname`/`port`/`user`/`proxy` (configure `host`, `identity`, `node.proxy`). CLI `--remember` without `--alias` allocates location-independent `node-<8hex>`. Under `strict_agent` (MCP), `rename_node` and `sync_derived_node_ids` fail closed (`ErrScopeEscalated`) if renaming weakens `policy.guardrail.node_overrides` protection; CLI reports `policy_drift_warnings`. `hosts get`, `hosts probe`, `exec`, `playbook`, and batch `scp` all resolve `Node.Aliases` consistently.
-- CLI-only `--remember [--alias <name>]` on `ssh`/`scp`/`sftp` saves a verified ad-hoc/OpenSSH target as a managed node after auth succeeds (zero plaintext password, refuses overwriting existing nodes, physically unavailable in MCP).
+- **Identifier, Profile & Schema SSOT (`INV-ID1` / `INV-E2` / `R-M1`)**: Bare IP literals (`10.0.0.1`, `::1`, `127.1`) are forbidden as `HostID`/`IdentityID`/`ProfileID`/`NodeID`/`Alias`; both `nodes.<id>.options` and `profiles.<id>.options` forbid redundant `hostname`/`port`/`user`/`proxy` (leaving 47 options valid at node/profile scope). `(Privilege, PrivilegePasswordRef)` is selected atomically as a pair from the first layer declaring `privilege` across `[Node, Profiles[0..k-1]]`, and `hosts probe --privilege --save` fails closed instead of silently severing an inherited profile password ref. `rename-node` cascades both `Node.Proxy` and `Profile.Proxy`; under `strict_agent` (MCP), `rename_node` and `sync_derived_node_ids` fail closed (`ErrScopeEscalated`) if renaming weakens `policy.guardrail.node_overrides`. `hosts get`, `hosts probe`, `exec`, `playbook`, and batch `scp` all resolve `Node.Aliases` and `Node.Tags ∪ Union(Profiles[i].Tags) ∪ Host.Tags` consistently.
+- CLI-only `--remember [--alias <name>]` on `ssh`/`scp`/`sftp` saves a verified ad-hoc target as a managed node after auth succeeds (when matched via `adhoc_rules`, preserves `profiles: [<matched>]` without implicitly falling back to `default_identity`; zero plaintext password, refuses overwriting existing nodes, physically unavailable in MCP).
 
 - `Node.privilege` flags: `--privilege <none|sudo|su|doas|auto>`, `--privilege-non-interactive`, and `--privilege-prompt-pattern <re2>` (RE2 `<= 256B`, allowed **only** for `su`/`doas`; rejected on `sudo`/`none`/`auto`).
 - Encrypted private keys require **paired** `--passphrase-ref` and `--key-fingerprint` (INV-F1). Prefer `xops creds enroll-key` so XOps verifies decryption and computes the fingerprint automatically.
 - Deletions enforce referential integrity and fail closed with `still_referenced` (including `reference_conflict` details in JSON) if another entity still depends on the target.
 
-## Unified Config Import (`xops config import`)
+## Offline Config Import & Idempotent Sync (`xops config import`)
 
-XOps v2 supports `openssh` and `csv` importers (zero v1 config reading):
+XOps v2 supports `openssh` and `csv` importers via `FormatImporter` / `FileFormatImporter` (zero v1 config reading):
 
 ```bash
 xops config formats --json
 
-# Preview conflicts, DAG validity, and warnings without writing
-xops config import --format openssh --file ~/.ssh/config --plan --json
-xops config import --format openssh --file ~/.ssh/config --json
+# Offline OpenSSH recursive import & idempotent sync (--follow-includes requires local --file, CLI only)
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --plan --json
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --json
 
-# Dry-run or apply CSV import (headerless: alias,address,port,user; or header-driven)
+# Sync + two-phase safe prune vanished same-source managed assets (protects Vault-backed entities; empty source fails closed)
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --prune --sync-source corp-ssh --symlink-policy reject --plan --json
+
+# Dry-run or apply CSV import (--stdin is mutually exclusive with --file; supports --sync [--prune])
 xops config import --format csv --file ./hosts.csv --dry-run --json
 cat ./hosts.csv | xops config import --format csv --stdin --json
 ```
 
-- **OpenSSH**: Pure in-memory parse; does not open remote connections or follow `Include` files on disk (emits structured `ImportWarning`s); produces `openssh_derived` nodes.
+- **OpenSSH**: Offline parse (no remote connections); `--follow-includes` expands `Include` files recursively on local `--file` with cross-file diagnostic aggregation (legacy `Canonicalize*`, `Match canonical`, `Match exec` emit non-fatal warnings). Produces standard `managed` nodes stamped with read-only `sync_source` (`format`, `source_key`, `external_id`, `origin_file`). `--symlink-policy` defaults strictly to `reject` (pass `follow_operator_source` only for explicitly trusted symlinked sources). `--sync` preserves manual `tags`/`aliases`/`profiles`/`execution`/`privilege`/`description` and manually rebound `identity`; `--prune` runs two-phase pruning and marks any entity carrying a Vault `SecretRef` as `Conflict` (`entity_has_vault_secrets`).
 - **CSV**: Allowed headers: `name`/`alias`/`id`/`node`/`node_id`, `host`/`address`/`hostname`, `port`, `user`/`username`, `key_path`/`key_paths`/`identity_file`, `cert_path`/`cert_paths`/`certificate_file`, `proxy_jump`/`jump`, `aliases`, `tags`, `description`/`desc` (`;` separates multi-value cells). **Any plaintext secret column** (`password`, `passwd`, `pass`, `passphrase`, `secret`, `token`, `private_key`, `key_content`, `totp_secret`, `sudo_password`, `privilege_password`) fails closed immediately.
 
-## Four-Layer OpenSSH Option Precedence (57 Options)
+## Native 4-Slot 52-Option Precedence & 3-Tier Resolution
 
-`Tier-1 (CLI flags)` > `Tier-2 (Node options)` > `Tier-3 (config.yaml top-level options)` > `Tier-4 (~/.ssh/config or -F <file>)` > built-in defaults, folding all **57 supported OpenSSH options** (including the 5 `Canonicalize*` directives and 4-state `ForwardAgent`).
-- **Managed node matching**: Target resolution checks node ID / alias first, then falls back to exact `(CanonicalHost, Port)` (`INV-E2`) or `Host` ID/alias plus optional user (`user@` / `-l` / `-p`). A unique match resolves as the saved managed node (reusing its Vault auth, `ProxyJump`, options, privilege, and tags); multiple matches fail closed with `invalid_params` (`ErrAmbiguousTarget`) listing all candidate node IDs; mismatched user or port falls back to `openssh_virtual`/`ad_hoc` without leaking credentials.
-- **3-state `INV-D2` filtering**: `openssh_virtual`, `openssh_derived`, and explicit CLI `ad_hoc` (`AllowFullAdHocTier4=true`) inherit full Tier-4 options (with two-pass DNS `CanonicalizeHostname` when DNS resolution is enabled, such as `xops ssh` or `xops hosts resolve --resolve-dns`). `managed` nodes and MCP `ad_hoc` (`AllowFullAdHocTier4=false`, `AllowDNSResolve=false`, blocking bare-host upgrade to `openssh_virtual`) inherit only transport & mux options from Tier-4. Pass `-F none` to disable Tier-4.
+`Slot 1 (CLI flags)` > `Slot 2 (Node options)` > `Slot 3 (Fold(Node.Profiles.Options), or MatchedAdHocRule.Profile.Options on CLI leaf-hop ad_hoc)` > `Slot 4 (config.yaml top-level options)` > built-in defaults, folding all **52 supported OpenSSH options** (including 4-state `ForwardAgent`; runtime `~/.ssh/config`, `-F`/`--ssh-config`, `openssh_virtual`/`openssh_derived`, and the 5 `Canonicalize*` directives have been removed in favor of `profiles`, `adhoc_rules`, and top-level `dns:`).
+- **3-tier target resolution**: **`Managed > CLI Leaf-Hop AdHocRule > Unified DNS (Custom DNS -> System DNS)`**. Target resolution checks node ID / alias first, then falls back to exact `(CanonicalHost, Port)` (`INV-E2`) or `Host` ID/alias plus optional user (`user@` / `-l` / `-p`). A unique match resolves as the saved managed node (reusing its effective `Identity`, `Profiles`, `ProxyJump`, options, privilege, and tags); multiple matches fail closed with `invalid_params` (`ErrAmbiguousTarget`); mismatched user or port falls back to `ad_hoc` without leaking credentials.
+- **`adhoc_rules` & `INV-E2` safety**: Top-level read-only `adhoc_rules` match literal IPs (CIDR, strict AF isolation) or domain suffixes (label boundary, zero reverse DNS) **only** for explicit CLI leaf-hop `ad_hoc` targets when `-o HostName` is unset. Any `-o HostName`/`-l`/`-p`/`--dns-server` deviation strips Vault credentials (`INV-E2`), and unmatched profile identities never fall back to `default_identity`. Managed nodes and intermediate hops are immune; MCP physically disables `adhoc_rules`.
 
 ## Vault Lifecycle & Zero-Plaintext Rules (`xops creds` / `xops vault`)
 
@@ -146,8 +166,16 @@ xops-migrate apply --non-interactive --yes --json
 xops doctor --check-vault --json
 ```
 
-- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Prefer migrating into a fresh `--target-dir` (or backing up existing v2 state) over `--overwrite`: while `--overwrite` stashes existing `config.yaml`, `known_hosts`, and isolated offline `vault/` + `vault.key` for failure rollback, OS keychain writes, in-place vaults sharing `--target-dir`, and hard process crashes cannot be rolled back automatically. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`). With ADR-019 (57/57 OpenSSH options), all 5 `canonicalize_*` options and custom-path `ForwardAgent` migrate losslessly, leaving **6 residual incompatibility classes** handled via TTY wizard or explicit flags.
+- **Agent guardrail**: Never auto-pass `--allow-lossy`, `--overwrite`, or `--yes` before showing `xops-migrate plan --json` findings to the human operator and receiving explicit approval. Prefer migrating into a fresh `--target-dir` (or backing up existing v2 state) over `--overwrite`: while `--overwrite` stashes existing `config.yaml`, `known_hosts`, and isolated offline `vault/` + `vault.key` for failure rollback, OS keychain writes, in-place vaults sharing `--target-dir`, and hard process crashes cannot be rolled back automatically. Legacy Schema v1 (`secret.key`/`xops_passwords.json`) is rejected fail-closed (`legacy_schema_v1_unsupported`). All **52** v2 OpenSSH options (including custom-path `ForwardAgent`) migrate losslessly, while the 5 retired `canonicalize_*` directives downgrade to non-blocking `IncompatIgnoredField` warnings (guiding migration to `dns.search_domains`), leaving **6 residual incompatibility classes** handled via TTY wizard or explicit flags.
 
-## MCP Equivalent (`nodes` tool)
+## MCP Equivalent (`nodes` tool — 29 Actions)
 
-In MCP mode, use `nodes` with `action`: `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `list_nodes`, `get_node`, `create_node`, `update_node`, `delete_node`, `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` (import uses inline `content` or `bundle`, never host file paths). Tool descriptions, schemas, and responses remain invariant canonical English regardless of `--lang` or `XOPS_LANG`.
+In MCP mode (backed by `InventoryService.ForMCPSandbox()`), use `nodes` with `action`:
+- **Hosts / Identities / Nodes**: `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `set_default_identity` (`identity_id` or `clear`), `list_nodes`, `get_node`, `create_node`, `update_node`, `rename_node`, `delete_node`.
+- **Profiles**: `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `upsert_profile`, `delete_profile`.
+- **Inspect & Sandboxed Import/Sync**: `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` (uses inline `content` or `bundle`, supports `sync_mode`: `add_only` | `upsert`, `sync_source` [required for `upsert`], and `merge_policy`: `preserve_manual` | `sync_native_metadata`).
+- **MCP Physical Prohibitions (ADR-021)**:
+  - `sync_source` is **read-only** on manual CRUD (`create/update host/identity/node` reject writable `sync_source` and preserve existing values on update).
+  - `file_path`, `follow_includes=true`, `sync_mode=prune`, and non-`SymlinkReject` policies are **physically denied** (zero `OperatorReadFS`, `FileFormatImporter` stripped).
+  - Top-level `adhoc_rules` are permanently disabled (`AllowAdHocRules=false`), and `strict_agent`/MCP **deny modifying or deleting any `Profile` referenced by `adhoc_rules`** (blocking cross-boundary poisoning of human CLI sessions).
+  - Tool descriptions, schemas, and responses remain invariant canonical English regardless of `--lang` or `XOPS_LANG`.

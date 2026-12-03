@@ -21,8 +21,8 @@ hero:
       text: 配置 Schema v2
       link: /reference/config
 features:
-  - title: OpenSSH 兼容、统一提权与多路复用
-    details: 四层 57 项 OpenSSH 选项求解（含 Canonicalize* 两轮 DNS 与 4 态 ForwardAgent）、交互式 ssh/scp/sftp/批量 exec 提权、跨进程 -f/ControlPersist 守护、Unix 双向 SCM_RIGHTS 原生 ssh 互操作与 -L/-R/-D/-W/StreamLocal/L3 TUN 转发。
+  - title: OpenSSH 互操作、统一提权与多路复用
+    details: 原生 4 槽 52 项 OpenSSH 选项求解（含 4 态 ForwardAgent）、统一 DNS 分流与 Profiles/AdHocRules、交互式 ssh/scp/sftp/批量 exec 提权、跨进程 -f/ControlPersist 守护、Unix 双向 SCM_RIGHTS 原生 ssh 互操作与 -L/-R/-D/-W/StreamLocal/L3 TUN 转发。
   - title: 零明文加密凭据库与全生命周期运维
     details: 内置离线 AEAD 加密库（Argon2id/key_file 双解锁、--kdf-helper 子进程隔离与 inspect/rewrap/reencrypt/clone/restore/prune 全运维）、enroll-totp/enroll-challenge、三平台原生钥匙串与外部 JSON v2 凭据助手。
   - title: 批量并发、纯 Go 交互工作台与 Playbook v2

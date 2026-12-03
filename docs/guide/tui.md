@@ -12,8 +12,8 @@ xops tui
 xops tui --node web-01 --refresh 2s
 xops tui --no-alt-screen
 
-# 搭配替代 OpenSSH 配置、严格安全档或显式初始界面语言
-xops tui -F ~/.ssh/config.work --policy strict --lang zh
+# 搭配严格安全档或显式初始界面语言
+xops tui --policy strict --lang zh
 ```
 
 | 标志 | 说明 |
@@ -21,7 +21,6 @@ xops tui -F ~/.ssh/config.work --policy strict --lang zh
 | `--node <id>` | 启动时初始聚焦的目标节点 ID |
 | `--refresh <duration>` | 实时主机指标采样刷新间隔（如 `2s`、`5s`） |
 | `--no-alt-screen` | 禁用终端交替屏幕缓冲区 |
-| `-F <configfile>` | 替代 OpenSSH 配置文件路径（传 `none` 禁用） |
 | `--policy <profile>` | 策略配置档：`direct_operator` \| `strict` \| `strict_agent` |
 | `--lang <en\|zh>` | 指定启动时的初始界面语言（未指定时按环境优先级探测；进入后可按大写 `L` 随时热切） |
 
@@ -31,7 +30,7 @@ xops tui -F ~/.ssh/config.work --policy strict --lang zh
 
 顶部状态栏实时展示 5 个视图标签以及全局事件计数（`events`、`dropped`、`streams`）：
 
-1. **`1:Hosts`（资产管理与节点视图）**：列出当前加载的全部主机/节点（ID、端点、用户名、来源 `origin` 与标签 `[tags]`）及当前配置修订号（`rev`）；支持单次 CAS 3 实体新建/无损合并编辑（`n`/`e`，表单内支持 `Ctrl+T` 异步 `ProbeShell` 探测、`Ctrl+S`/`Enter` 保存）、确认删除（`d`）、多选与批量标签（`Space`/`a`/`v`/`g`）、实时过滤与 `Enter` 一键接管进入交互式 SSH。
+1. **`1:Hosts`（资产管理与节点视图）**：列出当前加载的全部托管主机/节点（ID、端点、用户名、来源 `origin`、已绑定 `profiles`、只读同步源 `sync_source` 与有效标签 `[tags]`）、当前配置修订号（`rev`）及全局 `default_identity`；支持单次 CAS 3 实体新建/无损合并编辑（`n`/`e`，支持绑定逗号分隔的 `Profiles`、留空 SSH 用户名以省略直接身份并从 `Profiles` 或 `default_identity` 静态继承、只读展示并在编辑/批量打标时无损保留 `sync_source`，表单内支持 `Ctrl+T` 异步 `ProbeShell` 探测、`Ctrl+S`/`Enter` 保存）、确认删除（`d`）、多选与批量标签（`Space`/`a`/`v`/`g`）、实时过滤与 `Enter` 一键接管进入交互式 SSH。
 2. **`2:Metrics`（实时主机指标视图）**：以彩色进度条展示选中节点的实时 CPU、内存与磁盘使用率，以及 1/5/15 分钟负载与 Top 进程列表，支持 `p`/`Space` 暂停/恢复采样、`s` 切换 CPU/Mem/PID 排序、`o` 切换升降序。
 3. **`3:Logs`（实时日志流与 Docker 容器日志视图）**：流式查看远端日志（默认 `/var/log/syslog`），在日志视图按 `l` 手动输入远端日志路径、按 `c` 打开受控 `CapInspect` Docker 容器选择器（`ListDockerContainers`，**永久不执行 `/var/log/*.log` 自动扫描**）；支持 `/` 搜索、`f` 仅显示匹配行、`h` 高亮与 `n`/`N` 匹配项跳转，超长行明确标记 `[truncated]`。
 4. **`4:Operations`（操作、连接池与诊断投影视图）**：实时聚合单次操作状态（`RUNNING` / `OK` / `FAILED` / `UNKNOWN`）、连接池租约事件与系统诊断告警。

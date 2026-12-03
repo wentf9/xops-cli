@@ -86,7 +86,7 @@ steps:
 
 ### 顶层 `settings` 与步骤级安全重试
 
-- **顶层 `settings`**：统一声明 Playbook 级默认 `concurrency`、`timeout`、`execution`（参与 6 级 `LaunchProfile` 继承：`CLI > 步骤 > settings > Node > 全局 execution: > server`）与 `privilege`（`method: none|sudo|su|doas|auto`、`non_interactive`、以及仅限 `su`/`doas` 的 `prompt_pattern`）。
+- **顶层 `settings`**：统一声明 Playbook 级默认 `concurrency`、`timeout`、`execution`（参与 7 级 `LaunchProfile` 继承：`CLI > 步骤 > settings > Node > Profiles > 全局 execution: > server`）与 `privilege`（`method: none|sudo|su|doas|auto`、`non_interactive`、以及仅限 `su`/`doas` 的 `prompt_pattern`）。
 - **步骤级安全重试（`retries` / `retry_delay`）**：
   - `retries`（`0..255`）与 `retry_delay`（默认 `0s`，使用时钟可取消退避）仅在确认可安全重放的失败（如 `not_started` 或非零退出）下触发；**一旦进入 `OutcomeUnknown`（不确定远端是否已执行），系统立即中止重试并标记 `do_not_retry`**。
   - `ensure` 步骤遵循幂等状态机（`EnsureFSM`），每次收敛循环受 `max_retries` 约束且遇 `OutcomeUnknown` 立刻停机。

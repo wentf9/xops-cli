@@ -37,7 +37,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 | Flag | Description |
 | --- | --- |
-| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` / `-F` | Standard OpenSSH connection and diagnostic options (uppercase `-P` sets port) |
+| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` | Standard OpenSSH connection and diagnostic options (uppercase `-P` sets port) |
 | `-p` / `--preserve` | Preserve modification times (and permissions on upload) |
 | `-r` / `--recursive` | Recursive transfer (recursive upload requires `--symlink-policy=reject` and uses `ScopedRootFS`; remote relay rejects self-copy and overlapping subtrees) |
 | `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | Batch multi-target upload selectors (positional args become `<local_src> <remote_dest>`; `-I`/`--ifile` permanently rejected) |

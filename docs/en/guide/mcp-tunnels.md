@@ -148,5 +148,5 @@ For subsequent `probe_mux` or `control_mux` calls, **an explicit `socket_path` i
   - **No Local Unix via `control_mux`**: Adding forwards via `control_mux` (`mux_action=forward`) denies local Unix sockets; agents must use sandbox-enforced `start_forward` for local Unix binds.
   - **Agent Forwarding & Inbound Native Mux Disabled**: Dedicated `MCPSession` enforces `DisallowForwardAgent=true` (inherited config values are trimmed to disabled; explicit requests are rejected) and `DisallowNativeMux=true` (blocks inbound `/usr/bin/ssh` `SCM_RIGHTS` sessions).
   - **L2 TUN Unsupported**: `direction=tun` supports L3 `point_to_point` (with OpenSSH 4-byte AF framing); L2 `ethernet` returns `unsupported`.
-  - **Tier-4 & DNS Isolation**: MCP enforces `AllowFullAdHocTier4=false` and `AllowDNSResolve=false` (zero outbound DNS canonicalization and no implicit upgrading of bare hosts to `openssh_virtual`).
+  - **`adhoc_rules` & Read-Only DNS Isolation**: MCP enforces `AllowAdHocRules=false` (empty `adhoc_rules` via `InventoryService.ForMCPSandbox()`) and `AllowDNSResolve=false` (zero outbound DNS probing in read-only `resolve`).
 - **Auth Prerequisite**: Like all MCP tools, `tunnel` operates with `OperatorReadFS == nil`; preload private keys into **`ssh-agent`** (see [MCP Server Security Boundary](./mcp-http)).

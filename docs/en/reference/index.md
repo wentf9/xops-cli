@@ -11,7 +11,7 @@ Accepted before or inside subcommand arguments (`-V`/`--version` is root/prefix-
 | `--lang <en\|zh>` | Override the display language for this invocation (accepted before or after subcommands, last-wins, zero persistence, zero disk touch on `--help`/`version`); command-aware scanning stops at `--` and at the first positional argument of `ssh`/`exec` so remote arguments pass through untouched; invalid or missing values fail closed with exit code `2` (`usage_error`) |
 | `--json` (accepts `=true\|false`) | Emit canonical deterministic JSON/v2 (`Deterministic(true)`) on `stdout`; rejected by interactive `tui` and interactive `sftp <target>` |
 | `--policy <profile>` | Policy profile: `direct_operator` (CLI default) \| `strict` / `strict_operator` \| `strict_agent` (MCP default) |
-| `-F <configfile>` / `--ssh-config <file>` | Alternative per-user OpenSSH configuration file (`none` disables) |
+| `--dns-server <spec,...>` | Override custom DNS servers (UDP/TCP/`tls://`/`https://`; overrides `XOPS_DNS_SERVERS` and `config.yaml` `dns:`) |
 | `-h` / `--help` | Show root or subcommand help (never initializes Engine or touches disk) |
 | `-V` / `--version` | Print build version metadata (root/prefix-only; never initializes Engine or touches disk) |
 
@@ -23,14 +23,14 @@ Accepted before or inside subcommand arguments (`-V`/`--version` is root/prefix-
 | `exec` | — | Single-target or batch concurrent execution, batch privilege escalation (`--sudo`/`--su`/`--doas`), and `--shell <file\|->` / piped stdin scripts |
 | `scp` | — | Resumable parallel chunked file/directory transfers: single upload/download, batch multi-target upload, and zero-temp remote-to-remote streaming relay (with `--sudo` and pure-Go progress bar) |
 | `sftp` | — | Pure-Go line-editor interactive SFTP shell or 17 single-shot atomic remote SFTP subcommands (including `get`/`put` and `--sudo`) |
-| `hosts` | `host`, `inventory` | Inventory queries, target resolution, active probing (`probe`), verify-before-save (`add-node --verify`), Tarjan DAG validation, secret ref checks, and CAS CRUD |
+| `hosts` | `host`, `inventory` | Inventory queries, target resolution, active probing (`probe`), quick-add (`quick-add`), reusable profiles (`profiles`), default identity (`set-default-identity`), verify-before-save (`add-node --verify`), Tarjan DAG validation, secret ref checks, and CAS CRUD |
 | `creds` | `cred`, `vault` | Vault lifecycle (`init`/`unlock`/`lock`/`status`), offline maintenance (`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`), interactive enrollment (`enroll-key`/`enroll-password`/`enroll-totp`/`enroll-challenge`/`set-node-privilege`), rotation, and safe GC |
 | `tunnel` | `forward` | Dedicated local (`-L`), remote (`-R`), dynamic SOCKS5 (`-D`), StreamLocal, and TUN (`-w`) forwarding |
 | `mux` | — | OpenSSH-compatible ControlMaster multiplexing and `muxdaemon` lifecycle |
 | `playbook` | `play` | Offline validation (`validate`) and execution (`run`) of declarative Playbook v2 (YAML/JSON) |
 | `doctor` | — | Combined inventory and vault health diagnostics (strictly read-only by default; opt-in `--fix [--dry-run] [--yes]` 4-class deterministic safe whitelist repairs) |
 | `audit` | — | O(1) crash-lock reconciliation (`reconcile`) and local `audit.jsonl` queries (`list`/`tail`/`inspect`) |
-| `config` | — | List registered import formats (`formats`) and import external configs (`import --format openssh\|csv`) |
+| `config` | — | List registered import formats (`formats`) and offline import/sync external configs (`import --format openssh\|csv --follow-includes --sync --prune`) |
 | `mcp` | — | Start the built-in 7-tool sandboxed MCP server (`stdio` or Streamable HTTP) |
 | `tui` | — | Launch the full-featured Bubble Tea v2 terminal workbench (3-entity CRUD, batch tags, pure `[]byte` Vault unlock/lock, color metrics bars, Docker container logs, adaptive theme, uppercase `L` EN/ZH toggle) |
 | `version` | `-V`, `--version` | Print version, commit, build time, and Go toolchain metadata without Engine init |
@@ -46,7 +46,7 @@ xops ssh [flags] [user@]host [command [args...]]
   -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (repeatable)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>
+  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T
   --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
@@ -64,7 +64,7 @@ xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-fl
 xops exec [flags] <target> [--] <command [args...]>
 xops exec [flags] --shell <file|-> <target>
 xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
-  SSH:       -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -F <cfg>  -v/-q  -t/-T
+  SSH:       -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -v/-q  -t/-T
   Batch:     --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
   Script:    --shell <file|-> (pre-target flag, <= 1 MiB; empty positional args + non-TTY piped stdin auto-enters
              script mode; positional command preserves stdin passthrough; -I/--ifile permanently unsupported)
@@ -85,7 +85,7 @@ xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
 xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
 xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o  -F
+  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o
   --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast (-I/--ifile permanently unsupported)
   --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
   --symlink-policy reject|contained_relative|follow_operator_source
@@ -102,21 +102,35 @@ xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|re
 ### `hosts`, `creds`, `config`
 
 ```text
-xops hosts list [--kind nodes|hosts|identities|all] [--tag <tag>]
-xops hosts get [--kind node|host|identity] <id>
-xops hosts resolve [ssh-flags] [--resolve-dns] <target>
+xops hosts list [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
+xops hosts get [--kind node|host|identity|profile] <id|alias>
+xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
 xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
-xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+xops hosts quick-add [--id <id>] [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>] [user@]host[:port]
+xops hosts set-default-identity (<identity_id> | --clear) [--expected-revision <rev>]
+xops hosts profiles list [--tag <tag>]
+xops hosts profiles get <id>
+xops hosts profiles add|create --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>]
+                               [--dialect <d>] [--interpreter <i>] [--login <m>]
+                               [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                               [--tag <t>...] [--desc <d>] [--expected-revision <rev>]
+xops hosts profiles update     --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>]
+                               [--dialect <d>] [--interpreter <i>] [--login <m>]
+                               [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                               [--tag <t>...] [--desc <d>] [--gc-old-secrets] [--expected-revision <rev>]
+xops hosts profiles delete [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
 xops hosts delete-host [--expected-revision <rev>] <id>
-xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
+xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
 xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-xops hosts add-node|create-node --id <id> --host <h> --identity <i> [--verify] [--address <host:port> --user <u> [--auth-kind <k>] ...]
-xops hosts update-node          --id <id> --host <h> --identity <i> [--address <host:port> --user <u> [--auth-kind <k>] ...]
+xops hosts add-node|create-node --id <id> --host <h> [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--verify] [--address <host:port> [--user <u>] [--auth-kind <k>] ...]
+xops hosts update-node          --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <h> [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--address <host:port> [--user <u>] [--auth-kind <k>] ...]
                                 [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
-                                   [--dialect <d>] [--interpreter <i>] [--login <m>]
-                                   [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                                [--dialect <d>] [--interpreter <i>] [--login <m>]
+                                [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>] [--gc-old-secrets]
+xops hosts rename-node [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <old-id> <new-id>
 xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
 xops creds status|init|unlock|lock [--store <store>]
@@ -137,7 +151,7 @@ xops creds restore --src <dir> [--store <store>] [--force]
 xops creds prune [--store <store>] [--dry-run]
 
 xops config formats
-xops config import --format openssh|csv [--file <path> | --stdin] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
+xops config import --format openssh|csv [--file <path> | --stdin] [--follow-includes] [--sync] [--prune] [--sync-source <key>] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
 ```
 
 ### `playbook`, `doctor`, `audit`, `mcp`, `tui`
@@ -210,9 +224,10 @@ Standard `error_code` values: `usage_error`, `engine_halted`, `approval_required
 | Variable | Purpose |
 | --- | --- |
 | `XOPS_HOME` | Override default `~/.xops` state directory (`config.yaml`, `vault/`, `audit.jsonl`, `run/`, `journals/`) |
+| `XOPS_DNS_SERVERS` | Override custom DNS server list (comma-separated; lower precedence than `--dns-server`, higher than `config.yaml` `dns:`) |
 | `XOPS_LANG` | Override default display language (`en` \| `zh`; never persisted to `~/.xops/config.yaml`, zero disk touch on `--help`/`version`); lower precedence than `--lang`, higher than POSIX locale variables |
 | `LC_ALL` / `LC_MESSAGES` / `LANG` | POSIX locale detection chain (evaluated in this order; GNU `LANGUAGE` is intentionally ignored); `LC_ALL=C` / `POSIX` (including `.UTF-8` suffixes) explicitly resolves to `en` and blocks lower-priority `LANG` |
-| `HOME` / `USERPROFILE` | User home directory (resolves `~/.ssh/config` and default `~/.xops`) |
+| `HOME` / `USERPROFILE` | User home directory (resolves default `~/.xops` and `~/` path expansion) |
 | `SSH_AUTH_SOCK` | Unix `ssh-agent` socket path (Windows automatically uses ACL-verified `\\.\pipe\openssh-ssh-agent`) |
 | `DBUS_SESSION_BUS_ADDRESS` | D-Bus session bus address for Linux `os_keychain` (Secret Service) |
 

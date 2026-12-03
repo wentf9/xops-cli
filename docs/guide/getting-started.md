@@ -47,7 +47,7 @@ XOps v2 默认使用 `~/.xops/` 作为私有状态根目录，可通过环境变
 
 | 路径 | 用途 |
 | --- | --- |
-| `~/.xops/config.yaml` | YAML vNext（`version: 2`）主配置文件：凭据存储、护栏策略、全局 `execution:`/`mcp:`/OpenSSH 选项与 Host/Identity/Node 资产图 |
+| `~/.xops/config.yaml` | YAML vNext（`version: 2`）主配置文件：凭据存储、护栏策略、统一 `dns:`、`adhoc_rules`、全局 `execution:`/`mcp:`/OpenSSH 选项与 Host/Identity/Profile/Node 资产图 |
 | `~/.xops/vault/` | 默认离线加密凭据库目录（`vault.meta.json` + `items/<sha256>.enc`） |
 | `~/.xops/vault.key` | 可选 32 字节 Owner-Only 密钥文件（当 `offline_aead` 启用 `unlock: key_file` 时使用，须位于 MCP 沙箱外） |
 | `~/.xops/audit.jsonl` | 同步 Fail-Closed JSONL 审计日志（路径可在 `policy.guardrail.audit_log` 覆写） |
@@ -68,23 +68,23 @@ XOps v2 通过统一 `xops config import` 导入外部配置（纯本地读取�
 # 查看已注册的导入格式（内置 openssh、csv）
 xops config formats
 
-# 1. 先预览 ~/.ssh/config 导入计划与告警（不落盘）
-xops config import --format openssh --file ~/.ssh/config --plan
+# 1. 先预览 ~/.ssh/config 离线递归导入/同步计划与告警（不落盘）
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync --plan
 
-# 2. 确认无误后正式导入
-xops config import --format openssh --file ~/.ssh/config
+# 2. 确认无误后正式同步落盘
+xops config import --format openssh --file ~/.ssh/config --follow-includes --sync
 
 # 或从 CSV 批量导入（严格拒绝明文 password/passphrase/secret 列）
 xops config import --format csv --file ./hosts.csv --plan
 xops config import --format csv --file ./hosts.csv
 ```
 
-也可以直接使用命令行声明式创建资产：
+也可以直接使用默认身份 + 复用模板与 `quick-add` 一行建档：
 
 ```bash
-xops hosts create-host --id h-web1 --address 192.0.2.10:22 --tag web
 xops hosts create-identity --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
-xops hosts create-node --id web-01 --host h-web1 --identity id-deploy --tag web
+xops hosts set-default-identity id-deploy
+xops hosts quick-add --id web-01 --tag web 192.0.2.10
 ```
 
 ## 4. 初始化凭据库（如需密码或加密私钥口令）
@@ -105,7 +105,7 @@ xops doctor
 ## 5. 首次连接与常用工作流
 
 ```bash
-# 1. 预览目标的最终连接计划（四层 OpenSSH 选项折叠结果）
+# 1. 预览目标的最终连接计划（3 级目标解析 + 4 槽 52 项选项折叠结果）
 xops hosts resolve web-01
 
 # 2. 交互式 SSH 登录（兼容标准 OpenSSH 标志）
@@ -130,7 +130,7 @@ xops tui
 - `--lang <en|zh>`：显式指定本次运行的界面显示语言（`en` 英文、`zh` 简体中文，可置于子命令前或后、`--` 之前，末次覆盖；详见下方 §7）。
 - `--json`：在 `stdout` 输出规范确定性 JSON/v2（开启 `Deterministic(true)`）；报错时输出统一结构化错误信封。
 - `--policy <profile>`：指定本次运行的安全策略配置档：`direct_operator`（CLI 默认）、`strict` / `strict_operator`、`strict_agent`（MCP 默认）。
-- `-F <configfile>`（或 `--ssh-config <path>`）：覆写 OpenSSH 配置文件路径；传入 `none` 可禁用 OpenSSH 配置读取。
+- `--dns-server <spec,...>`：覆写自定义 DNS 服务器（支持 UDP/TCP/`tls://`/`https://`；优先于 `XOPS_DNS_SERVERS` 与 `config.yaml` `dns:`）。
 - `-h` / `--help`、`xops help <command>`：查看任意命令精确帮助（与 `version` 一样零引擎初始化、零触盘）。
 
 ## 7. 语言设置与国际化（`--lang` / `XOPS_LANG`）
@@ -189,7 +189,7 @@ xops exec --lang zh web-01 -- echo --lang=fr
 ## 下一步
 
 - [从旧版升级至 v2](./migration) — 使用独立 `xops-migrate` 二进制迁移旧版 `xops_config.yaml`、离线库、系统钥匙串与 Playbook。
-- [主机资产与配置导入](./hosts) — 深入了解 Host/Identity/Node 三实体图、Tarjan 跳板 DAG 校验与四层 57 项 OpenSSH 优先级。
+- [主机资产、复用模板与配置同步](./hosts) — 深入了解 Host/Identity/Profile/Node 资产图、Tarjan 跳板 DAG 校验、离线 `--follow-includes --sync` 与 4 槽 52 项 OpenSSH 优先级。
 - [SSH、隧道与多路复用](./ssh) — 使用跳板机、端口转发、SOCKS5、TUN 与 ControlMaster 守护进程。
 - [Playbook v2、护栏与审计](./automation) — 编排声明式多节点部署与安全审批审计。
 - [MCP 服务与 HTTP 流式传输](./mcp-http) 或 [Agent Skill 概览](./agent-skill) — 将 XOps 接入 AI 助手。

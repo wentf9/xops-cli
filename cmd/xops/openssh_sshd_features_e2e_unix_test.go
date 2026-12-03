@@ -108,22 +108,6 @@ func assertRealSSHDirectStdioForward(t *testing.T, sb *realSSHDSandbox, binPath 
 	}
 }
 
-func waitForBufferContains(t *testing.T, buf *lockedBytesBuffer, substr string, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if strings.Contains(buf.String(), substr) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("等待进程日志包含 %q 超时，当前日志:\n%s", substr, buf.String())
-		}
-		<-ticker.C
-	}
-}
-
 func assertRealSSHReverseDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPath string) {
 	iso := newShortIsolatedEnv(t)
 	knownHosts := sb.writeKnownHostLine(t, iso)
@@ -349,7 +333,8 @@ inventory:
         server_alive_count_max: 4
 `)
 
-	// 同时调用真实 /usr/bin/ssh -G 与 xops ssh -G，白名单归一化比对关键已建模字段，并确认 52 项输出不含已废弃 canonicalize*。
+	// 同时调用真实 /usr/bin/ssh -G 与 xops ssh -G，白名单归一化比对关键已建模字段，
+	// 严格验证 52 项完整展开、5 项 canonicalize* 彻底移除以及 xops 侧拒载 -F/--ssh-config。
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	refOut, refErr, refCode, err := runCmdWithEnv(ctx, iso.env, nil, sb.tools.sshBin, "-F", cfgPath, "-G", "10.0.0.42")
@@ -360,55 +345,25 @@ inventory:
 	if err != nil || gotCode != 0 {
 		t.Fatalf("xops ssh -G 失败: code=%d err=%v stderr=%q", gotCode, err, gotErr)
 	}
+	assertSSHConfigDump52Options(t, parseSSHConfigDump(refOut), parseSSHConfigDump(gotOut))
 
-	refMap := parseSSHConfigDump(refOut)
-	gotMap := parseSSHConfigDump(gotOut)
-	for _, key := range []string{
-		"hostname", "port", "user", "forwardagent", "identitiesonly",
-		"stricthostkeychecking", "serveraliveinterval", "serveralivecountmax",
+	// 验证 --json 输出精确报告 52 项选项且同样剔除 5 项 canonicalize*。
+	jsonOut, jsonErr, jsonCode, err := runCompiledXops(binPath, iso.env, nil, "ssh", "-p", "2222", "-G", "--json", "10.0.0.42")
+	if err != nil || jsonCode != 0 {
+		t.Fatalf("xops ssh -G --json 失败: code=%d err=%v stderr=%q", jsonCode, err, jsonErr)
+	}
+	assertSSHConfigDumpJSON52(t, jsonOut)
+
+	// 验证 ADR-021 彻底移除 xops 侧运行期 -F / --ssh-config（立即返回用法退出码 2）。
+	for _, badArgs := range [][]string{
+		{"ssh", "-F", cfgPath, "-G", "10.0.0.42"},
+		{"ssh", "--ssh-config", cfgPath, "-G", "10.0.0.42"},
 	} {
-		wantVal := normalizeSSHGDumpVal(key, refMap[key])
-		gotVal := normalizeSSHGDumpVal(key, gotMap[key])
-		if wantVal != gotVal {
-			t.Fatalf("ssh -G 字段 %q 与真实 OpenSSH 10.6p2 失配: got=%q want=%q (raw got=%q ref=%q)",
-				key, gotVal, wantVal, gotMap[key], refMap[key])
+		_, bErr, bCode, err := runCompiledXops(binPath, iso.env, nil, badArgs...)
+		if err != nil || bCode != 2 {
+			t.Fatalf("ADR-021 xops 侧参数 %v 必须返回用法退出码 2: code=%d err=%v stderr=%q", badArgs, bCode, err, bErr)
 		}
 	}
-	for _, dropped := range []string{"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots", "canonicalizefallbacklocal", "canonicalizepermittedcnames"} {
-		if _, exists := gotMap[dropped]; exists {
-			t.Fatalf("ADR-021 ssh -G 不应再输出已删除字段 %q", dropped)
-		}
-	}
-}
-
-func normalizeSSHGDumpVal(key, val string) string {
-	if key == "stricthostkeychecking" {
-		switch val {
-		case "true":
-			return "yes"
-		case "false":
-			return "no"
-		}
-	}
-	return val
-}
-
-func parseSSHConfigDump(raw string) map[string]string {
-	m := make(map[string]string)
-	for line := range strings.SplitSeq(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
-		}
-		if _, exists := m[k]; !exists {
-			m[k] = strings.TrimSpace(v)
-		}
-	}
-	return m
 }
 
 func assertRealSSHAskpassAndVaultIsolation(t *testing.T, sb *realSSHDSandbox, binPath string) {

@@ -37,7 +37,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 | 标志 | 说明 |
 | --- | --- |
-| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` / `-F` | 标准 OpenSSH 连接与诊断选项（注意端口为大写 `-P`） |
+| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` | 标准 OpenSSH 连接与诊断选项（注意端口为大写 `-P`） |
 | `-p` / `--preserve` | 保留文件修改时间（上传同时保留权限位） |
 | `-r` / `--recursive` | 递归传输目录（递归上传强制 `--symlink-policy=reject` 并走 `ScopedRootFS` 沙箱；远端直转拒绝自拷贝与目录子树重叠） |
 | `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | 批量多目标上传选择器（位置参数为 `<local_src> <remote_dest>`；永久拒绝 `-I`/`--ifile`） |

@@ -2,13 +2,13 @@
 
 XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-11-05`**），所有工具 Schema 均开启 `"additionalProperties": false`，返回同时包含文本块与规范 JSON `structuredContent`，且全部工具支持统一的 `risk` 声明与两步审批回执 `approval`。
 
-> **安全边界提示**：MCP 模式下 `OperatorReadFS == nil`（仅暴露基于 `os.Root` 的 `ScopedRootFS`），所有 Vault 后端运行期强制包装为 `read_only=true`（`key_file` 离线库未设 `unlock_idle_ttl` 时默认注入 `5m` 有界自动锁库 TTL，且 `key_file`/`token_file` 严禁落于 `transfer_root`/`artifact_root` 沙箱内），默认启用 `strict_agent` 熔断档。私钥认证请通过 **`ssh-agent`** 提供（详见 [MCP 服务指南](../guide/mcp-http)）。
+> **安全边界提示**：MCP 模式经 `InventoryService.ForMCPSandbox()` 物理强制 `OperatorReadFS == nil`（仅暴露基于 `os.Root` 的 `ScopedRootFS`）、`AllowAdHocRules=false`（顶层 `adhoc_rules` 物理不可用）并剥离 `FileFormatImporter`，所有 Vault 后端运行期强制包装为 `read_only=true`（`key_file` 离线库未设 `unlock_idle_ttl` 时默认注入 `5m` 有界自动锁库 TTL，且 `key_file`/`token_file` 严禁落于 `transfer_root`/`artifact_root` 沙箱内），默认启用 `strict_agent` 熔断档。私钥认证请通过 **`ssh-agent`** 提供（详见 [MCP 服务指南](../guide/mcp-http)）。
 
 ## 1. 7 大判别式工具一览
 
 | 工具名 | 职责 | 支持的 `action` 枚举 |
 | --- | --- | --- |
-| `nodes` | 资产查询、CAS CRUD、Tarjan DAG 校验、只读诊断、目标解析与统一导入 | `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `list_nodes`, `get_node`, `create_node`, `update_node`, `delete_node`, `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` |
+| `nodes` | 资产查询、Profile/Host/Identity/Node CAS CRUD、默认身份管理、Tarjan DAG 校验、只读诊断、目标解析与沙箱流式导入/同步（29 动作） | `list_hosts`, `get_host`, `create_host`, `update_host`, `delete_host`, `list_identities`, `get_identity`, `create_identity`, `update_identity`, `delete_identity`, `set_default_identity`, `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `upsert_profile`, `delete_profile`, `list_nodes`, `get_node`, `create_node`, `update_node`, `rename_node`, `delete_node`, `resolve`, `validate_dag`, `doctor`, `list_import_formats`, `plan_import`, `apply_import` |
 | `terminal_exec` | 单次执行、提权执行、两阶段 Shell 探测、并发批量执行与 Playbook v2 运行 | `exec`, `exec_privileged`, `probe_shell`, `batch_exec`, `run_playbook` |
 | `terminal_session` | 跨请求持久 PTY 受管会话生命周期管理 | `open`, `read`, `write`, `resize`, `signal`, `inspect`, `close` |
 | `file` | 远端 SFTP 原子读写、FSTAT 锚定补丁、重命名与目录变更（0 `OperatorReadFS`） | `read`, `write`, `patch`, `stat`, `rename`, `list`, `mkdir`, `remove`, `removedir` |
@@ -20,14 +20,18 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 
 ### `nodes`
 
-- 标识与载荷：`id`、`target`、`host`、`identity`、`node`、`expected_revision`
+- 标识、默认身份与实体载荷：`id`、`identity_id` / `clear`（供 `set_default_identity` 互斥二选一）、`old_id` / `new_id` / `keep_old_id_as_alias` / `cascade_refs`（供 `rename_node`）、`sync_derived_node_ids`、`target`、`host`、`identity`、`profile`、`node`、`expected_revision`
 - 清理与诊断：`gc_unreferenced_old_secrets`、`delete_unused_secrets`、`require_secrets_unreferenced`、`check_vault_secrets`、`check_private_keys`
-- 导入：`format`（`openssh` / `csv`）、`source_name`、`content`（内联文本，不读取宿主机路径）、`bundle`、`dry_run`
+- 沙箱流式导入与同步：`format`（`openssh` / `csv`）、`source_name`、`content`（内联文本，绝不读取宿主机文件）、`bundle`、`sync_mode`（`add_only` 默认 \| `upsert`，`upsert` 必填 `sync_source`）、`sync_source`、`merge_policy`（`preserve_manual` \| `sync_native_metadata`）、`dry_run`
+- **MCP 沙箱物理禁区（ADR-021）**：
+  - `sync_source` 在手工资产 CRUD（`create/update host/identity/node`）中为**只读元数据**（传入即拒，更新时自动保留既有 `sync_source`）；
+  - 物理拒载 `file_path`、`follow_includes=true` 与 `sync_mode=prune`（且不接受非 `SymlinkReject` 策略）；
+  - 顶层 `adhoc_rules` 在 MCP 下恒禁用，且 `strict_agent`/MCP 禁止修改或删除被 `adhoc_rules` 引用的 `Profile`（阻断跨界投毒人类 CLI）。
 
 ### `terminal_exec`
 
 - 目标与选择：`target`、`targets`、`selector`、`exclude_nodes`、`exclude_tags`
-- 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`（透传受管节点 `Node.execution` 与顶层 `execution:` 6 级执行继承链）
+- 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`（透传受管节点 `Node.execution`、`Profiles.execution` 与顶层 `execution:` 7 级执行继承链）
 - 输出折叠与双轨落盘（ADR-020）：`max_inline_bytes`（`1024..262144`，默认 `16384`）、`spill_mode`（`local_artifact`（默认，经 `ScopedRootFS` 写 `--artifact-root` 下 `exec-<artifact_id>.log` `0600`；未配置 `--artifact-root` 自动降级 `truncate_only`）\| `remote_cache`（在同一 `gate`+`lease` 单次审批作用域内写 `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600`）\| `truncate_only`）；超限时返回头尾折叠预览、`folded`、`total_bytes`、`total_lines`、`artifact_id`、`artifact_path`，后置落盘失败降级为非致命 `spill_error` 保留原始 `ExecutionOutcome`
 - 提权：`privilege_method`（`sudo` \| `su` \| `doas` \| `auto`；省略时自动继承目标节点持久化 `Node.privilege` 含 `method=auto`/`non_interactive`/`prompt_pattern`）、`target_user`、`non_interactive`、`password_ref`（省略时继承节点 `privilege_password_ref`；MCP 边界恒保持 `PromptPassword=false` 并经 `strict_agent` `RiskDangerous` 门控审批）
 - 批处理与 Playbook：`concurrency`、`fail_fast`、`playbook`（Playbook v2 JSON 对象，支持 `settings`、步骤 `privilege` 与安全重试 `retries`/`retry_delay`）、`extra_vars`、`paths`、`recursive_paths`
@@ -55,8 +59,8 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 - 转发与列表（9 动作，新增 `list`）：`target`、`handle` / `handle_token`、`direction`（`local` \| `remote` \| `dynamic` \| `tun`）、`bind_kind` / `target_kind`（`tcp` \| `unix`）、`bind_addr`、`target_addr`、`tun_mode`（`point_to_point`；`ethernet` 返回 `unsupported`）、`tun_local_unit`、`tun_remote_unit`
 - 幂等与自动回收（ADR-020，适用于 `start_forward` / `start_mux`）：`request_id`（`1..128` 字符，有界 256 条幂等表，校验 `specDigest` 防参数漂移；活跃句柄重放返回同一句柄，已关闭句柄返回错误）、`ttl_seconds`（`1..86400`，托管 `conc.Nursery` 到期自动停止并记录审计与事件，返回 `expires_at`）；`action: "list"` 返回全部活跃隧道的 `tunnels` 清单（含 `kind`/`handle_token`/`target`/`bound_addr`/`socket_path`/`request_id`/`created_at`/`expires_at`）
 - 多路复用参数：`socket_path`、`control_master`、`control_persist`、`mux_action`（`check` \| `forward` \| `cancel` \| `exit` \| `stop`）
-- **MCP 物理隔离与加固约束（ADR-019）**：
-  - `DisallowForwardAgent=true`（禁用 Agent 转发）、`DisallowNativeMux=true`（禁用外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）、`AllowFullAdHocTier4=false` 与 `AllowDNSResolve=false`（0 外发 DNS 规范化，阻断裸主机隐式升级为 `openssh_virtual`）；
+- **MCP 物理隔离与加固约束（ADR-019 / ADR-021）**：
+  - `DisallowForwardAgent=true`（禁用 Agent 转发）、`DisallowNativeMux=true`（禁用外部 `/usr/bin/ssh` 入站 `SCM_RIGHTS` 会话）、`AllowAdHocRules=false`（经 `InventoryService.ForMCPSandbox()` 物理清空 `adhoc_rules` 并剥离 `FileFormatImporter`）与 `AllowDNSResolve=false`（只读 `resolve` 不触发外发 DNS 探测）；
   - 物理拒绝 `-R` 反向动态 SOCKS5、非回环本地 TCP 监听（仅允许显式回环地址）与 `control_mux`（`mux_action=forward`）本地 Unix 转发；
   - `-L` / `-D` 本地 Unix 套接字严格限制在 `TransferRoot`/`ArtifactRoot` 沙箱目录内，强制 `StreamLocalBindUnlink=no` 并施加 `ScopedRootFS` 预检 + 内核级防软链约束（`osfs.ConfineRoot`）。
 

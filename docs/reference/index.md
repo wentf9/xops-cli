@@ -11,7 +11,7 @@
 | `--lang <en\|zh>` | 显式指定本次运行的界面显示语言（支持前置/后置与末次覆盖，不持久化、`--help`/`version` 零触盘）；命令感知扫描在 `--` 及 `ssh`/`exec` 首个位置参数处停止以透传远端参数；非法或缺值以退出码 `2`（`usage_error`）失败关闭 |
 | `--json`（支持 `=true\|false`） | 在 `stdout` 输出规范确定性 JSON/v2（`Deterministic(true)`）；交互式 `tui` 与交互式 `sftp <target>` 拒绝 `--json` |
 | `--policy <profile>` | 安全策略配置档：`direct_operator`（CLI 默认）\| `strict` / `strict_operator` \| `strict_agent`（MCP 默认） |
-| `-F <configfile>` / `--ssh-config <file>` | 替代每用户 OpenSSH 配置文件（传 `none` 禁用） |
+| `--dns-server <spec,...>` | 覆写自定义 DNS 服务器（支持 UDP/TCP/`tls://`/`https://`；优先于 `XOPS_DNS_SERVERS` 与 `config.yaml` `dns:`） |
 | `-h` / `--help` | 显示根帮助或子命令帮助（不初始化 Engine、零触盘） |
 | `-V` / `--version` | 输出构建版本元信息（仅支持根级/子命令前调用，不初始化 Engine、零触盘） |
 
@@ -23,14 +23,14 @@
 | `exec` | — | 单目标或批量并发命令、批量提权（`--sudo`/`--su`/`--doas`）与 `--shell <file\|->` / 管道 stdin 脚本执行 |
 | `scp` | — | 并行分片可续传文件/目录传输：单目标上传/下载、批量多目标上传与双远端零本地落盘流式直转（支持 `--sudo` 与纯 Go 进度条） |
 | `sftp` | — | 纯 Go 行编辑器交互式 SFTP Shell 或 17 个单步原子远端 SFTP 子命令（含 `get`/`put` 与 `--sudo`） |
-| `hosts` | `host`, `inventory` | 资产图查询、目标解析、主动探测（`probe`）、首连验证入库（`add-node --verify`）、Tarjan DAG 校验、凭据引用检查与 CAS CRUD |
+| `hosts` | `host`, `inventory` | 资产图查询、目标解析、主动探测（`probe`）、快捷建档（`quick-add`）、复用模板（`profiles`）、默认身份（`set-default-identity`）、首连验证入库（`add-node --verify`）、Tarjan DAG 校验、凭据引用检查与 CAS CRUD |
 | `creds` | `cred`, `vault` | 凭据库初始化/解锁/锁定、离线库运维（`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`）、交互录入（`enroll-key`/`enroll-password`/`enroll-totp`/`enroll-challenge`/`set-node-privilege`）、轮换与安全 GC |
 | `tunnel` | `forward` | 独立本地（`-L`）、远端（`-R`）、动态 SOCKS5（`-D`）、StreamLocal 与 TUN（`-w`）转发管理 |
 | `mux` | — | OpenSSH 兼容 ControlMaster 多路复用控制与 `muxdaemon` 守护管理 |
 | `playbook` | `play` | 声明式 Playbook v2（YAML/JSON）离线校验（`validate`）与编排执行（`run`） |
 | `doctor` | — | 整合资产图与凭据库的健康诊断（默认严格只读；支持 `--fix [--dry-run] [--yes]` 4 类确定性安全白名单修复） |
 | `audit` | — | 跨进程崩溃锁 O(1) 对账（`reconcile`）与本地 `audit.jsonl` 查询（`list`/`tail`/`inspect`） |
-| `config` | — | 列出注册导入格式（`formats`）与导入外部配置（`import --format openssh\|csv`） |
+| `config` | — | 列出注册导入格式（`formats`）与离线导入/幂等同步外部配置（`import --format openssh\|csv --follow-includes --sync --prune`） |
 | `mcp` | — | 启动内置 7 工具沙箱 MCP 服务端（`stdio` 或 Streamable HTTP） |
 | `tui` | — | 启动全功能 Bubble Tea v2 终端工作台（3 实体 CRUD、多选标签、纯 `[]byte` Vault 加解锁、彩色监控进度条、Docker 容器日志、明暗自适应与大写 `L` 热切中英文） |
 | `version` | `-V`, `--version` | 输出版本、Commit、构建时间与 Go 工具链元信息（零 Engine 初始化） |
@@ -46,7 +46,7 @@ xops ssh [flags] [user@]host [command [args...]]
   -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (可重复)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T  -F <cfg>
+  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T
   --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
@@ -64,7 +64,7 @@ xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-fl
 xops exec [flags] <target> [--] <command [args...]>
 xops exec [flags] --shell <file|-> <target>
 xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
-  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -F <cfg>  -v/-q  -t/-T
+  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -v/-q  -t/-T
   批量控制: --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
   脚本输入: --shell <file|->（目标主机前前置标志，<= 1 MiB；无位置命令且 stdin 非 TTY 时自动进入 stdin 脚本模式；
             存在位置命令时保持 stdin 透传契约；永久禁 -I/--ifile）
@@ -85,7 +85,7 @@ xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
 xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
 xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o  -F
+  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o
   --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast（永久禁 -I/--ifile）
   --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
   --symlink-policy reject|contained_relative|follow_operator_source
@@ -102,21 +102,35 @@ xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|re
 ### `hosts`、`creds`、`config`
 
 ```text
-xops hosts list [--kind nodes|hosts|identities|all] [--tag <tag>]
-xops hosts get [--kind node|host|identity] <id>
-xops hosts resolve [ssh-flags] [--resolve-dns] <target>
+xops hosts list [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
+xops hosts get [--kind node|host|identity|profile] <id|alias>
+xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
 xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
-xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+xops hosts quick-add [--id <id>] [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>] [user@]host[:port]
+xops hosts set-default-identity (<identity_id> | --clear) [--expected-revision <rev>]
+xops hosts profiles list [--tag <tag>]
+xops hosts profiles get <id>
+xops hosts profiles add|create --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>]
+                               [--dialect <d>] [--interpreter <i>] [--login <m>]
+                               [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                               [--tag <t>...] [--desc <d>] [--expected-revision <rev>]
+xops hosts profiles update     --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>]
+                               [--dialect <d>] [--interpreter <i>] [--login <m>]
+                               [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                               [--tag <t>...] [--desc <d>] [--gc-old-secrets] [--expected-revision <rev>]
+xops hosts profiles delete [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+xops hosts create-host|update-host --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
 xops hosts delete-host [--expected-revision <rev>] <id>
-xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--gc-old-secrets]
+xops hosts create-identity|update-identity --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
 xops hosts delete-identity [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-xops hosts add-node|create-node --id <id> --host <h> --identity <i> [--verify] [--address <host:port> --user <u> [--auth-kind <k>] ...]
-xops hosts update-node          --id <id> --host <h> --identity <i> [--address <host:port> --user <u> [--auth-kind <k>] ...]
+xops hosts add-node|create-node --id <id> --host <h> [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--verify] [--address <host:port> [--user <u>] [--auth-kind <k>] ...]
+xops hosts update-node          --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <h> [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--address <host:port> [--user <u>] [--auth-kind <k>] ...]
                                 [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
-                                   [--dialect <d>] [--interpreter <i>] [--login <m>]
-                                   [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
+                                [--dialect <d>] [--interpreter <i>] [--login <m>]
+                                [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>] [--gc-old-secrets]
+xops hosts rename-node [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <old-id> <new-id>
 xops hosts delete-node [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
 xops creds status|init|unlock|lock [--store <store>]
@@ -137,7 +151,7 @@ xops creds restore --src <dir> [--store <store>] [--force]
 xops creds prune [--store <store>] [--dry-run]
 
 xops config formats
-xops config import --format openssh|csv [--file <path> | --stdin] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
+xops config import --format openssh|csv [--file <path> | --stdin] [--follow-includes] [--sync] [--prune] [--sync-source <key>] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
 ```
 
 ### `playbook`、`doctor`、`audit`、`mcp`、`tui`
@@ -210,9 +224,10 @@ xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
 | 变量 | 用途 |
 | --- | --- |
 | `XOPS_HOME` | 覆盖默认状态目录 `~/.xops`（影响 `config.yaml`、`vault/`、`audit.jsonl`、`run/`、`journals/`） |
+| `XOPS_DNS_SERVERS` | 覆写自定义 DNS 服务器列表（逗号分隔；优先级低于 `--dns-server`、高于 `config.yaml` `dns:`） |
 | `XOPS_LANG` | 覆盖默认界面显示语言（`en` \| `zh`，不持久化至 `~/.xops/config.yaml`、`--help`/`version` 零触盘）；优先级低于 `--lang`、高于 POSIX 区域变量 |
 | `LC_ALL` / `LC_MESSAGES` / `LANG` | POSIX 区域语言探测链路（按此序回退，刻意忽略 GNU `LANGUAGE`）；`LC_ALL=C` / `POSIX`（含 `.UTF-8` 后缀）显式解析为 `en` 并阻断低优先级 `LANG` |
-| `HOME` / `USERPROFILE` | 用户主目录（决定 `~/.ssh/config` 与默认 `~/.xops` 位置） |
+| `HOME` / `USERPROFILE` | 用户主目录（决定默认 `~/.xops` 位置以及 `~/` 路径展开） |
 | `SSH_AUTH_SOCK` | Unix 下 `ssh-agent` 套接字路径（Windows 自动连接受验 `\\.\pipe\openssh-ssh-agent`） |
 | `DBUS_SESSION_BUS_ADDRESS` | Linux `os_keychain`（Secret Service）连接 D-Bus 会话总线地址 |
 

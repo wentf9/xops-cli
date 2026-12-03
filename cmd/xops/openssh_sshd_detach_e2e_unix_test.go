@@ -11,9 +11,14 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/wentf9/xops-cli/internal/entry/muxdaemon"
 )
 
 func testRealOpenSSHDetachAndVault(t *testing.T, sb *realSSHDSandbox, binPath string) {
+	t.Run("HandshakeProtocolV2_RejectsV1AndSSHConfigPath", func(t *testing.T) {
+		assertMuxHandshakeProtocolV2(t)
+	})
 	t.Run("DashF_RemoteCommandAndSocketCleanup", func(t *testing.T) {
 		assertDetachRemoteCommand(t, sb, binPath)
 	})
@@ -26,6 +31,37 @@ func testRealOpenSSHDetachAndVault(t *testing.T, sb *realSSHDSandbox, binPath st
 	t.Run("DashF_LockedOfflineVaultInteractivePTYDetach", func(t *testing.T) {
 		assertDetachLockedOfflineVaultPTY(t, sb, binPath)
 	})
+	t.Run("DashF_AdHocRuleProfileLockedVaultPTYDetach", func(t *testing.T) {
+		assertDetachAdHocRuleProfileVaultPTY(t, sb, binPath)
+	})
+}
+
+// assertMuxHandshakeProtocolV2 校验脱离握手协议已升至 HandshakeVersion == 2，
+// 严格拒载 v1 载荷与含废弃 ssh_config_path 字段的旧版载荷，同时验证合法 v2 载荷无损往返。
+func assertMuxHandshakeProtocolV2(t *testing.T) {
+	t.Helper()
+	if muxdaemon.HandshakeVersion != 2 {
+		t.Fatalf("ADR-021 脱离握手协议版本必须为 2，实际=%d", muxdaemon.HandshakeVersion)
+	}
+	if _, err := muxdaemon.UnmarshalHandshakeSpec([]byte(`{"version":1,"target_spec":"127.0.0.1"}`)); err == nil {
+		t.Fatal("v1 握手载荷必须 fail-closed 拒载")
+	}
+	if _, err := muxdaemon.UnmarshalHandshakeSpec([]byte(`{"version":2,"target_spec":"127.0.0.1","ssh_config_path":"/tmp/old"}`)); err == nil {
+		t.Fatal("包含已删除 ssh_config_path 的握手载荷必须 fail-closed 拒载")
+	}
+	raw, err := muxdaemon.MarshalHandshakeSpec(muxdaemon.HandshakeSpec{
+		Version:           muxdaemon.HandshakeVersion,
+		TargetSpec:        "127.0.0.1",
+		MasterOnly:        true,
+		InteractiveDetach: true,
+	})
+	if err != nil {
+		t.Fatalf("MarshalHandshakeSpec(v2): %v", err)
+	}
+	got, err := muxdaemon.UnmarshalHandshakeSpec(raw)
+	if err != nil || got.Version != 2 || got.TargetSpec != "127.0.0.1" || !got.InteractiveDetach {
+		t.Fatalf("UnmarshalHandshakeSpec(v2) 往返失配: got=%+v err=%v", got, err)
+	}
 }
 
 func assertDetachRemoteCommand(t *testing.T, sb *realSSHDSandbox, binPath string) {
@@ -220,8 +256,118 @@ inventory:
 	ensureNoHandshakeSocketsLeft(t, iso)
 }
 
-func testRealOpenSSHTUNPrivilegeHonesty(t *testing.T) {
+// assertDetachAdHocRuleProfileVaultPTY 端到端实测 ADR-021 脱离后台握手命中顶层 adhoc_rules Profile 时的 Vault 凭据预解锁：
+// 末跳目标 127.0.0.1 不在 nodes 中，由 adhoc_rules CIDR 命中 prof_adhoc_jump 并注入需锁定离线 Vault 解锁的托管跳板 bastion_vault，
+// 验证 muxwire(AllowAdHocRules:true) 在脱离前台 PTY 前交互解锁离线库、经跳板登录真实 sshd 并建立可复用 ControlMaster。
+func assertDetachAdHocRuleProfileVaultPTY(t *testing.T, sb *realSSHDSandbox, binPath string) {
+	iso := newShortIsolatedEnv(t)
+	knownHosts := sb.writeKnownHostLine(t, iso)
+	ctlSock := shortE2EMuxSocketPath(t, "adhocvd.sock")
+
+	const masterPass = "VaultAdHocDetach!Master#2026"
+	seedPassphraseOfflineVault(t, iso, "vault_adhoc", "off_adhoc", masterPass, "bastion_key_pass", sb.encPass)
+
+	encPubRaw := mustReadTrimmedFile(t, sb.encKey+".pub")
+	encPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(encPubRaw))
+	if err != nil {
+		t.Fatalf("解析加密私钥公钥失败: %v", err)
+	}
+	encFP := ssh.FingerprintSHA256(encPub)
+
+	cfgYAML := fmt.Sprintf(`version: 2
+vault:
+  default_store: off_adhoc
+  stores:
+    off_adhoc:
+      kind: offline_aead
+      path: vault_adhoc
+      unlock: passphrase
+      prompt_timeout: 15s
+      unlock_timeout: 15s
+policy:
+  cli_default: direct_operator
+options:
+  strict_host_key_checking: "yes"
+  user_known_hosts_files:
+    state: set
+    items:
+      - %q
+  identities_only: true
+adhoc_rules:
+  - name: loopback-via-vault-bastion
+    cidrs:
+      - 127.0.0.1/32
+    profile: prof_adhoc_jump
+inventory:
+  known_stores:
+    - off_adhoc
+  hosts:
+    h_bastion:
+      address: 127.0.0.1
+      port: %s
+  identities:
+    id_bastion_vault:
+      user: %s
+      auth:
+        kind: private_key
+        key_paths:
+          - %q
+        passphrase_ref:
+          store: off_adhoc
+          item: bastion_key_pass
+        key_fingerprint: %q
+  profiles:
+    prof_adhoc_jump:
+      proxy:
+        kind: jump
+        hops:
+          - bastion_vault
+  nodes:
+    bastion_vault:
+      host: h_bastion
+      identity: id_bastion_vault
+`, filepath.ToSlash(knownHosts), sb.port, sb.tools.username, filepath.ToSlash(sb.encKey), encFP)
+	writeXopsConfigYAML(t, iso, cfgYAML)
+
+	argv := []string{
+		binPath, "ssh", "-M", "-N", "-f", "-S", ctlSock,
+		"-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"127.0.0.1",
+	}
+	out, code := runInRealPTY(t, sb.tools.python3Bin, iso.env, 24, 80, "", 0, 0, ":", masterPass+"\n", argv)
+	if code != 0 {
+		t.Fatalf("命中 AdHocRule Profile 锁定离线 Vault 交互式 PTY 脱离失败: code=%d output=%q", code, out)
+	}
+	t.Cleanup(func() {
+		_, _, _, _ = runCompiledXops(binPath, iso.env, nil,
+			"ssh", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username, "-O", "exit", "127.0.0.1",
+		)
+	})
+
+	waitForUnixSocket(t, ctlSock, 10*time.Second)
+	stdout, stderr, checkCode, checkErr := runCompiledXops(binPath, iso.env, nil,
+		"ssh", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username, "127.0.0.1", "echo adhoc-vault-detach-ok",
+	)
+	if checkErr != nil || checkCode != 0 || strings.TrimSpace(stdout) != "adhoc-vault-detach-ok" {
+		t.Fatalf("AdHocRule Profile Vault 预解锁脱离后的主控复用失败: code=%d err=%v stdout=%q stderr=%q",
+			checkCode, checkErr, stdout, stderr)
+	}
+	ensureNoHandshakeSocketsLeft(t, iso)
+}
+
+func testRealOpenSSHTUNPrivilegeHonesty(t *testing.T, binPath string) {
+	iso := newShortIsolatedEnv(t)
+	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
+		"ssh", "-o", "Tunnel=point-to-point", "-o", "TunnelDevice=0:0", "-G", "127.0.0.1",
+	)
+	if err != nil || code != 0 {
+		t.Fatalf("TUN 选项 ssh -G 展开失败: code=%d err=%v stderr=%q", code, err, stderr)
+	}
+	got := parseSSHConfigDump(stdout)
+	if got["tunnel"] != "point-to-point" || got["tunneldevice"] != "0:0" {
+		t.Fatalf("TUN 选项展开失配: tunnel=%q tunneldevice=%q", got["tunnel"], got["tunneldevice"])
+	}
 	if os.Geteuid() != 0 {
-		t.Skip("当前测试进程为非特权用户（无 CAP_NET_ADMIN），跳过真实 /dev/net/tun 内核设备创建；TUN 4B OpenBSD AF 帧与零合并流式协议已由单元测试、FuzzTUNFrame 与小窗口仿真全量覆盖")
+		t.Skip("当前测试进程为非特权用户（无 CAP_NET_ADMIN），跳过真实 /dev/net/tun 内核设备创建；TUN 选项策略已通过编译二进制实测，4B OpenBSD AF 帧与零合并流式协议已由单元测试、FuzzTUNFrame 与小窗口仿真全量覆盖")
 	}
 }

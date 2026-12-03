@@ -1,19 +1,19 @@
 # SSH、隧道与多路复用
 
-XOps v2 在命令体验上对齐 OpenSSH `ssh(1)`，同时基于纯函数四层策略求解、结构化并发连接池与受监督多路复用守护（`muxdaemon`）提供跨平台一致的连接、转发与复用能力。
+XOps v2 在命令体验上对齐 OpenSSH `ssh(1)`，同时基于纯函数原生 4 槽 52 项策略求解、结构化并发连接池与受监督多路复用守护（`muxdaemon`）提供跨平台一致的连接、转发与复用能力。
 
 ## 1. 交互式 SSH 与单次命令（`xops ssh`）
 
 ```bash
-# 使用资产节点别名或 ~/.ssh/config 虚拟主机登录
+# 使用托管资产节点 ID 或别名登录
 xops ssh web-01
 
-# 临时直连地址或覆写端口、用户、私钥与跳板链
+# 临时直连地址或覆写端口、用户、私钥与跳板链（CLI 末跳自动匹配顶层 adhoc_rules）
 xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
 xops ssh -J bastion1,bastion2 deploy@192.0.2.10
 
-# 传递 OpenSSH -o 选项与替代配置文件（-F none 禁用 ~/.ssh/config）
-xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 -F ~/.ssh/config.work web-01
+# 传递 OpenSSH -o 选项覆盖（全部 52 项）与自定义 DNS 覆写
+xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 web-01
 
 # 分配或禁用伪终端执行远端命令（遇到首个位置参数后，后续 -flag 完整透传给远端命令）
 xops ssh -t web-01 top
@@ -31,8 +31,7 @@ xops ssh --json web-01 uname -a
 | `-p <port>` / `-l <user>` | 覆写远端端口 / 登录用户名 |
 | `-i <identity_file>` | 指定私钥文件（可重复；支持 `<key>-cert.pub` 自动发现、`IdentitiesOnly=yes` 配合 agent 公钥过滤及未入库加密私钥惰性口令提示） |
 | `-J <proxy_jump>` | 单级或多级跳板链（逗号分隔，如 `jump1,jump2`） |
-| `-o <Key=Value>` | OpenSSH 选项覆盖（可重复，按 FirstWins 折叠入 Tier-1，支持全部 57 项选项） |
-| `-F <configfile>` | 替代 OpenSSH 配置文件路径（传 `none` 禁用） |
+| `-o <Key=Value>` | OpenSSH 选项覆盖（可重复，按 FirstWins 折叠入 CLI 槽位，支持全部 52 项选项） |
 | `-A` / `-a` | 启用 / 显式禁用 SSH Agent 转发（亦可经 `-o ForwardAgent=<path>` 指定自定义 agent 套接字路径） |
 | `-g` / `-n` / `-c <ciphers>` | 允许非回环端口转发（`GatewayPorts=yes`） / 重定向 stdin 至空设备（`StdinNull=yes`） / 指定加密算法列表（`Ciphers`） |
 | `-4` / `-6` | 强制仅使用 IPv4（`AddressFamily=inet`）或 IPv6（`AddressFamily=inet6`） |
@@ -45,11 +44,11 @@ xops ssh --json web-01 uname -a
 | `-S <ctl_path>` | 指定 ControlPath 控制套接字路径（传 `none` 禁用；控制子命令按字面路径匹配，不展开 `~`/`%C`） |
 | `-O <ctl_cmd>` | 控制活跃 ControlMaster：`check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels`（`forward`/`cancel` 支持单次批量） |
 | `-N` / `-f` | 不执行远端命令 / 认证后跨进程脱离后台运行（支持 `xops ssh -f host cmd`、`-N` 与配置级转发，四平台同构） |
-| `-G` | 输出目标的 57 项生效 OpenSSH 配置（不建立网络连接） |
+| `-G` | 输出目标的 52 项生效 OpenSSH 配置（不建立网络连接） |
 | `-v` / `-vv` / `-vvv` / `-q` | 分级输出脱敏诊断日志至 `stderr` / 静默模式（零污染 `stdout` 及 `--json` 输出） |
 | `--tun-mode <mode>` | `-w` 隧道模式：L3 `point_to_point`（默认，OpenSSH 4 字节 AF 帧头）；L2 `ethernet` 当前返回 `unsupported` |
 | `--sudo` / `--su` / `--doas` / `--privilege <method>` | 以提权方式进入交互式 Shell 或执行单条命令（支持 `--privilege-user`、`--privilege-non-interactive`、`--privilege-prompt-pattern`、`--password-ref`、`--prompt-password`） |
-| `--remember [--alias <name>]` | 连接与主机密钥验证成功后，将临时/OpenSSH 目标记忆建档为受管节点（仅 CLI 可用，零明文密码，拒绝覆盖同名受管节点） |
+| `--remember [--alias <name>]` | 连接与主机密钥验证成功后，将临时目标记忆建档为受管节点（命中 `adhoc_rules` 时优先保留模板绑定，仅 CLI 可用，零明文密码，拒绝覆盖同名受管节点） |
 | `--lang <en\|zh>` | 显式覆盖界面语言（须置于目标主机与 `--` 之前；目标主机后的远端命令参数如 `xops ssh web mytool --lang=fr` 会原样透传，不被误拦截） |
 
 ### 交互式提权（`--sudo` / `--su` / `--doas`）与首连记忆（`--remember`）
@@ -67,9 +66,9 @@ xops ssh --remember --alias web-edge deploy@192.0.2.50
 - **零启发式 128-bit `readyToken` 握手**：交互式提权统一通过短引导器在认证完成后输出加密随机 `readyToken` 再 `exec` 目标登录 Shell，彻底避免因自定义 `PS1` 或 MOTD 伪造提示符导致挂起或明文口令回显泄露；若目标启用了原生 OpenSSH `ControlMaster`，`ControlMaster=auto/autoask` 会自动回退直连，显式 `-S`/`ControlMaster=yes` 则失败关闭返回 `unsupported`（XOps 自研 `xops-stream-mux@xops.dev` 完整支持提权握手）。
 - **`--remember` 安全边界**：仅允许在显式 CLI 中使用（MCP 物理禁用），必须通过主机密钥核验（`StrictHostKeyChecking!=no`），绝不落盘明文密码，且不会静默覆盖已有同名受管节点。
 
-### 57 项 OpenSSH 选项与运行时诚实边界
+### 52 项 OpenSSH 选项与运行时诚实边界
 
-四层求解器完整支持全部 **57 项** OpenSSH 选项（含 5 项 `Canonicalize*` 两轮 DNS 规范化与 `Match canonical`/`!canonical`、4 态 `ForwardAgent`、`AddressFamily`、`VerifyHostKeyDNS`、`ClearAllForwardings`、`GatewayPorts`、`StreamLocalBindMask`、`StreamLocalBindUnlink`、`EscapeChar`、`ForkAfterAuthentication`、`LocalCommand`/`PermitLocalCommand` 等；完整键名见 [配置 Schema v2 参考](../reference/config)）。关键运行时与安全边界如下：
+原生 4 槽求解器（`CLI > Node > Fold(Profiles) > Global > Default`）完整支持全部 **52 项** OpenSSH 选项（含 4 态 `ForwardAgent`、`AddressFamily`、`VerifyHostKeyDNS`、`ClearAllForwardings`、`GatewayPorts`、`StreamLocalBindMask`、`StreamLocalBindUnlink`、`EscapeChar`、`ForkAfterAuthentication`、`LocalCommand`/`PermitLocalCommand` 等；原 5 项 `Canonicalize*` 已由顶层统一 `dns:` 取代，完整键名见 [配置 Schema v2 参考](../reference/config)）。关键运行时与安全边界如下：
 
 - **`EscapeChar`**：交互式 PTY 会话实时拦截行首转义序列（`~.` 终止会话、`~^Z` 在满足进程组挂起条件 `INV-E1` 时挂起、`~#` 列出活跃通道、`~?` 输出本地化帮助、`~~` 发送字面前缀），并与远端输出单写者串行化；可通过 `-e none` 或 `EscapeChar none` 关闭。
 - **`ForkAfterAuthentication` / `-f` 与 `ControlPersist`**：通过 `~/.xops/run/` 下一次性 `0600` Owner-Only `AF_UNIX` 握手套接字 + `DetachSelf` 实现四平台同构跨进程后台脱离（离线 Vault 处于锁定时自动切换交互式脱离以便采集解锁口令，且父进程确定性回收防僵尸）。
@@ -116,7 +115,7 @@ XOps v2 同时支持跨平台 `xops-stream-mux@xops.dev` 与 Unix 双向原生 O
 ```bash
 # 1. 启动 ControlMaster（-f 认证后跨进程脱离后台运行；--daemon 在当前前台运行供 systemd/容器托管）
 xops ssh -M -f -N -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
-# 若目标在 config.yaml 或 ~/.ssh/config 启用了 ControlMaster=auto 与 ControlPersist，普通 xops ssh 会自动拉起后台 Master：
+# 若目标在 config.yaml（节点、Profile 或全局 options）启用了 ControlMaster=auto 与 ControlPersist，普通 xops ssh 会自动拉起后台 Master：
 xops ssh web-01 uptime
 
 # 2. 检查主控连接存活状态、连接元信息与活跃通道列表（显式 -S 传具体字面路径；配置了 options.control.path 时可省略 -S）

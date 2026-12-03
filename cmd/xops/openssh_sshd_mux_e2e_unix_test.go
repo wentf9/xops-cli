@@ -16,8 +16,9 @@ import (
 	"go.uber.org/goleak"
 )
 
-// TestRealOpenSSH 在完全隔离的本地临时 sshd 沙箱中执行 ADR-019 v2.2 真实 OpenSSH 双向互操作与端到端验收：
-//   - 0 真实用户主机，0 读取/修改宿主 ~/.ssh，全部密钥/配置/套接字位于 t.TempDir() 并在 t.Cleanup 中回收；
+// TestRealOpenSSH 在完全隔离的本地临时 sshd 沙箱中执行 ADR-019 / ADR-021 真实 OpenSSH 双向互操作与端到端验收：
+//   - 0 真实用户主机，0 读取/修改宿主 ~/.ssh，0 处 xops 侧 -F/--ssh-config，全部密钥/配置/套接字位于 t.TempDir() 并在 t.Cleanup 中回收；
+//   - 覆盖 Unix SCM_RIGHTS 原生 mux（HandshakeVersion == 2）、52 项 ssh -G、-f 脱离（含 AdHocRule Profile Vault 预解锁）、ControlPersist、TUN 与 ForwardAgent；
 //   - 仅当本机缺失 sshd/ssh/ssh-keygen/ssh-agent 工具链时跳过；具备完整工具链的 Unix 宿主机全部实跑通过。
 func TestRealOpenSSH(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -42,7 +43,7 @@ func TestRealOpenSSH(t *testing.T) {
 		testRealOpenSSHDetachAndVault(t, sb, binPath)
 	})
 	t.Run("TUN_PrivilegeCheck", func(t *testing.T) {
-		testRealOpenSSHTUNPrivilegeHonesty(t)
+		testRealOpenSSHTUNPrivilegeHonesty(t, binPath)
 	})
 }
 
