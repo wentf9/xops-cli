@@ -428,7 +428,7 @@ Host *
 }
 
 // TestMatchNegatedUnknownUserFailClosedAndParseStream 验证未知用户下 Match !user / !localuser 严格失败关闭，
-// 以及纯内存 ParseConfigStream 复用同源解析器产出虚拟主机与结构化诊断告警。
+// 以及纯内存 ParseConfigStream 复用同源解析器产出离线 `ParsedHost` 与结构化诊断告警。
 func TestMatchNegatedUnknownUserFailClosedAndParseStream(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dir := t.TempDir()

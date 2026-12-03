@@ -25,7 +25,7 @@ type (
 		Policy     *PolicyConfigDTO   `yaml:"policy,omitempty"`
 		DNS        *DNSConfigDTO      `yaml:"dns,omitempty"`         // 顶层统一 DNS 解析配置（自定义服务器/分流路由/搜索域）
 		AdHocRules []AdHocRuleDTO     `yaml:"adhoc_rules,omitempty"` // 顶层只读 AdHoc 匹配规则（仅 CLI 末跳生效，MCP 物理禁用）
-		Options    *OptionLayerDTO    `yaml:"options,omitempty"`     // Tier-3 XOpsGlobal OpenSSH 选项层（52 项）
+		Options    *OptionLayerDTO    `yaml:"options,omitempty"`     // 顶层全局 Global OpenSSH 选项层（52 项，4 槽策略折叠 Global 槽位）
 		Execution  *LaunchProfileDTO  `yaml:"execution,omitempty"`   // 顶层全局默认执行配置（7 级继承链 Global 槽位）
 		MCP        *MCPConfigDTO      `yaml:"mcp,omitempty"`         // 持久化 MCP Server 运行与 Bearer 鉴权配置
 		Inventory  InventoryConfigDTO `yaml:"inventory"`

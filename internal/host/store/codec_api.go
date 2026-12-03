@@ -72,7 +72,7 @@ func EncodeInventoryGraphDTO(g inventory.Graph) (InventoryConfigDTO, error) {
 	return yamlcodec.EncodeInventoryGraphDTO(g)
 }
 
-// DecodeOptionLayerDTO 将 YAML vNext OptionLayerDTO 解码为不可变 option.OptionLayer（供 Tier-3 全局选项装配）。
+// DecodeOptionLayerDTO 将 YAML vNext OptionLayerDTO 解码为不可变 option.OptionLayer（供顶层 Global 全局选项装配）。
 func DecodeOptionLayerDTO(dto *OptionLayerDTO) (option.OptionLayer, error) {
 	return yamlcodec.DecodeOptionLayerDTO(dto)
 }

@@ -12,7 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// targetPolicyResolver 抽象单次目标解析及其折叠后的三层策略读取（ADR-021：CLI > Node > Profiles）；
+// targetPolicyResolver 抽象单次目标解析及其 4 槽策略折叠结果读取（ADR-021：CLI > Node > Fold(Profiles) > Global > Default）；
 // 生产路径直接委托 clikit.SSHClient.ResolveTarget，包内白盒测试可注入真实 option.EffectivePolicy。
 type targetPolicyResolver func(ctx context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, option.EffectivePolicy, error)
 
@@ -27,7 +27,7 @@ type sshLaunchContext struct {
 	bindOpts    algebraic.Option[engine.ForwardBindOptions]
 }
 
-// tunnelLaunchContext 封装 `xops tunnel` 拨号前已折叠过滤的目标、转发清单与三层绑定参数。
+// tunnelLaunchContext 封装 `xops tunnel` 拨号前已折叠过滤的目标、转发清单与 4 槽策略折叠绑定参数。
 type tunnelLaunchContext struct {
 	rc       engine.RemoteCall
 	forwards []engine.ForwardSpec
@@ -44,11 +44,11 @@ func resolveViaSSHClient(client clikit.SSHClient) targetPolicyResolver {
 	}
 }
 
-// prepareSSHLaunchContext 在 StartControlMaster、任何 StartForward 与会话拨号之前完成 ADR-021 三层策略折叠与前置校验：
+// prepareSSHLaunchContext 在 StartControlMaster、任何 StartForward 与会话拨号之前完成 ADR-021 4 槽策略折叠与前置校验：
 //  1. 显式 CLI 路径默认启用 AllowDNSResolve=true 与 AllowAdHocRules=true（ADR-021 R-B4）；
 //  2. 立即调用 engine.PlanSSHPolicyActivation 与会话类型校验（放行 SessionTypeSubsystem 与 ForkAfterAuth）；
 //  3. 依据 ClearAllForwardings 过滤 CLI 端口/Unix 转发（保留 -w TUN），并前置校验 -N 空转发与 --json 交互冲突；
-//  4. 经 engine.ForwardBindOptionsFromPolicy 构造覆盖 ADR-021 三层（CLI > Node > Profiles）的 ForwardBindOptions（非 SSHClient 桩回退 CLI 层）。
+//  4. 经 engine.ForwardBindOptionsFromPolicy 构造覆盖 ADR-021 4 槽策略折叠（CLI > Node > Fold(Profiles) > Global > Default）的 ForwardBindOptions（非 SSHClient 桩回退 CLI 层）。
 func prepareSSHLaunchContext(
 	ctx context.Context,
 	runner clikit.SessionRunner,
@@ -192,7 +192,7 @@ func validateLaunchSessionType(st option.SessionTypeMode, hasExplicitCmd, hasKee
 }
 
 // prepareTunnelLaunchContext 为 `xops tunnel` 在启动任何转发前先解析目标策略、
-// 按 ClearAllForwardings 过滤非 TUN 转发并经 ForwardBindOptionsFromPolicy 构造三层绑定参数。
+// 按 ClearAllForwardings 过滤非 TUN 转发并经 ForwardBindOptionsFromPolicy 构造 4 槽策略折叠绑定参数。
 func prepareTunnelLaunchContext(
 	ctx context.Context,
 	client clikit.SSHClient,
