@@ -2,7 +2,7 @@
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [OpenSSH 兼容设计规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等设计规范（ADR-020）](./v2-feature-parity-design.md) · [配置架构收敛设计规范（ADR-021）](./v2-config-convergence-design.md) · [本规范配套分阶段实施计划](./v2-cli-argparser-implementation-plan.md)  
 > **核验基线**：`2165b785`（`refactor/v2-architecture`，原锁 `core/v1.5.0`，2026-12-03）→ 计划随核心缺陷根治发版 **`core/v1.5.1`**  
-> **文档状态**：**v1.2（Phase 0 源码对抗评审与架构裁决修订；累计闭环 `R-B1..R-B8` / `R-M1..R-M12` / `R-N1..R-N5`）**
+> **文档状态**：**v1.3（Phase 2 源码对抗评审与架构裁决修订；累计闭环 `R-B1..R-B8` / `R-M1..R-M14` / `R-N1..R-N7`）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让边界**
@@ -51,18 +51,18 @@
 
 ---
 
-## 2. 双路源码对抗评审与 Phase 0 架构裁决校准记录（v1.1 → v1.2）
+## 2. 源码对抗评审与分阶段架构裁决校准记录（v1.1 → v1.3）
 
-设计定稿与 Phase 0 实施审查经两路独立源码对抗评审（v1.1）及 Phase 0 独立代码审查与架构师裁决（v1.2），累计检出并闭环 **`8` 项 `[Blocker]`（`R-B1..R-B8`）**、**`12` 项 `[Major]`（`R-M1..R-M12`）** 与 **`5` 项 `[Minor]`（`R-N1..R-N5`）**：
+设计定稿及 Phase 0 / Phase 2 实施审查经双路独立源码对抗评审（v1.1）、Phase 0 独立代码审查与架构师裁决（v1.2）及 Phase 2 独立代码审查与架构师裁决（v1.3），累计检出并闭环 **`8` 项 `[Blocker]`（`R-B1..R-B8`）**、**`14` 项 `[Major]`（`R-M1..R-M14`）** 与 **`7` 项 `[Minor]`（`R-N1..R-N7`）**：
 
 | 编号 | 级别 | 源码实证隐患 | 最终定稿裁决 |
 | :---: | :---: | :--- | :--- |
 | **`R-B1`** | `Blocker` | `core/internal/usecase/automation/batch_lease.go:57-61` 为 `PlanKindScript` 填 `streams.Stdin`，而 `remotesess/io.go:40-49`、`nativemux/client_session_unix.go:200-209`、`muxstream/session_server.go:113-126` 再次前置拼接 `cmd.StdinPayload()`，致真实 `sshd` 批量脚本执行两遍；`automation_ext_test.go:163-175` 与 `sim/memtree/remote_session.go:82-110` 漏读 `StdinPayload`。 | 新增 **Phase 0 前置核心修复**：`batch_lease.go` 传 `Stdin: nil` 对齐 `session_exec.go`/`batch_priv.go`，修正 `automation_ext_test.go` 与 `memtree/remote_session.go`，并由 v1.2 **`R-B8`** 扩展为全仓统一的 `PlanKindScript` 独占 stdin 契约；`P4-T1` 用真实 `sshd`（直连与 mux）实测批量 `--shell -- args` 仅执行一次，发版 `core/v1.5.1` 过 `--gowork-off`。 |
 | **`R-B2`** | `Blocker` | 初稿写 `--symlink-policy <reject\|follow>`，与 `core/domain/pathalg/symlink.go:40-51`（仅认 `reject\|contained_relative\|follow_operator_source`）及全仓 4 命令（`config import`/`playbook`/`scp`/`sftp`）冲突。 | 统一规范值为 **`reject\|follow_operator_source`**（调 `pathalg.ParseSymlinkPolicy` 并对 `SymlinkContainedRelative` 显式报 `KeyCLIInvalidFlagValueEnum`）。 |
 | **`R-B3`** | `Blocker` | `tools/xopsvet/analyzers/failclosed/error_swallow.go:53-68` 禁止裸 `bool` 函数（`HasJSONFlag*`）调返回 `(PreScanResult, error)` 的函数并丢错。 | `cliflag` 拆分双接口：`PreScan`/`PreScanCommand`（返 `(PreScanResult, error)`）与 `PreScanBestEffort`/`PreScanCommandBestEffort`（纯值无 `error`，专供 `HasJSONFlag*`/`effectiveJSONForCommand`/`applySubcommandPrefix`）。 |
-| **`R-B4`** | `Blocker` | `hosts_probe.go:28` 传伪键 `"hosts:probe"`，且 40+ 处叶命令报错早退传「父名 + 已剥离 2/3 级动作词的 `args`」；分层 `clispec` 后父节点无叶标志，会将 `--desc --json` 误判为 `JSON=true`。 | 新增 `clikit.HasJSONFlagForSpec(spec cliflag.CommandSpec, args []string) bool`，所有叶命令报错早退传精确叶 `CommandSpec`；保留 `HasJSONFlagForCommand` 兼容顶层与测试（支持 `":"` 路径查找）。 |
+| **`R-B4`** | `Blocker` | `hosts_probe.go:28` 传伪键 `"hosts:probe"`，且 40+ 处叶命令报错早退传「父名 + 已剥离 2/3 级动作词的 `args`」；分层 `clispec` 后父节点无叶标志，会将 `--desc --json` 误判为 `JSON=true`。 | 新增 `clikit.HasJSONFlagForSpec(spec cliflag.CommandSpec, args []string) bool`，所有叶命令报错早退传精确叶 `CommandSpec`；保留 `HasJSONFlagForCommand` 兼容顶层与测试（支持 `":"` 路径查找；含 `*Runtime` 的解析早退于 v1.3 `R-N6` 进一步升级为 `(*Runtime).EffectiveJSONForSpec`）。 |
 | **`R-B5`** | `Blocker` | `RootPrefix()` 启 `ShowHelp` 短路会打坏 `xops --help ssh`、`--help --lang zh`、`-V --lang zh`、`ssh -hl --lang=zh`；`StopAtFirstPositional` 未定义剩余切片归属；`help` 短路 `-h` 会打坏 `xops help ssh -h`；未知根前缀影响 `clikit_ext_test.go:122`。 | ① `PreScan` 永不在 `-h`/`--help`/`-V`/`--version` 短路退出（根级路由入 `help`/`version`，子命令仅中止当前簇/token 继续扫至边界）；② `StopAtFirstPositional` 剩余切片（含触发词）恒入 `Parsed.PassThrough`；③ `RootPrefix` 不吞 `-h`/`--help`/`-V`/`--version` 与未知根前缀（保 `app.go:250` 与 `clikit_ext_test.go:122,362`）；④ `help` 跳过 `-h`/`--help` 保留主题。 |
-| **`R-B6`** | `Blocker` | `StopExecAware` 单布尔 `hasInc` + 扫描期粘滞冲突在 `--all --all=false web cmd`、`--nodes n1 --all --all=false cmd`、`web --all --all=false cmd` 下出错；且 `--exclude-nodes web1 -- uname -a` 提升 `AfterDash[0]` 为 `posTarget` 会向主机 `"uname"` 拨号并破坏 `unified_exec_ext_test.go:38`。 | ① 拆状态 `hasAll bool` + `hasOtherInc bool`（`hasInc := hasAll \|\| hasOtherInc`）；② 取消扫描期粘滞冲突，由 `finalizeExecArgs` 按最终生效状态判互斥；③ 仅当 `!hasShell && !hasInc && !hasExclude && posTarget == ""` 时允许 `-- -weird-host cmd` 提升首词，有 `--exclude-*` 或 `--shell` 时报 `KeyCLIExecMissingTarget`。 |
+| **`R-B6`** | `Blocker` | `StopExecAware` 单布尔 `hasInc` + 扫描期粘滞冲突在 `--all --all=false web cmd`、`--nodes n1 --all --all=false cmd`、`web --all --all=false cmd` 下出错；且 `--exclude-nodes web1 -- uname -a` 提升 `AfterDash[0]` 为 `posTarget` 会向主机 `"uname"` 拨号并破坏 `unified_exec_ext_test.go:38`。 | ① 拆状态 `hasAll bool` + `hasOtherInc bool`（`hasInc := hasAll \|\| hasOtherInc`）；② 取消扫描期粘滞冲突，由 `finalizeExecArgs` 按最终生效状态判互斥；③ 仅当 `!hasShell && !hasInc && !hasExclude && !hasPosTarget` 时允许 `-- -weird-host cmd` 提升非空白首词，有 `--exclude-*` 或 `--shell` 时报 `KeyCLIExecMissingTarget`（位置槽位态与空白校验由 v1.3 `R-M13` 补强为显式 `hasPosTarget bool` + `strings.TrimSpace`）。 |
 | **`R-B7`** | `Blocker` | `scripts/ci/verify.go:325` 将 `--pkg` 作为单个 argv 传给 `go test`，带空格多包字符串必失败。 | G0 拆为独立单包调用（`--pkg=./internal/i18n/...` + `--pkg=./internal/entry/cli/cliflag/...`）；G1 用 `--pkg=./internal/entry/cli/...`。 |
 | **`R-M1`** | `Major` | `OptionalSubcommand` 缺父标志继承、单次跃迁禁重入（`sftp ls ls /etc`）、内置 `help` 动作词（`sftp.go:248`）与 `PreScan` 未知命令回退规则；漏列 `hosts`（`ls`/`show`/`profile`/`create-*`）、`hosts profiles`（`ls`/`show`/`rm`）、`vault`（第 21 词 `rm`）、`mux`（`-f`/`--daemon` 合并）。 | 补齐 4 条 `OptionalSubcommand` 铁律与 `PreScan` 未知命令回退规则；`clispec` 完整登记全部子命令与别名并由 `ValidateSpec` 验父子 0 冲突。 |
 | **`R-M2`** | `Major` | `PreScan` 短簇遇未知字符（`-zp --json`、`-vzl --lang=zh`）未规定立即中止本簇，会误吞后续标志。 | 固化 `PreScan` 短簇 4 步表：已知带值（含 `-lh` 紧贴值）→ `'h'` 中止 → 已知布尔继续 → **未知字符立即中止本簇返回 0**。 |
@@ -78,6 +78,10 @@
 | **`R-M10`** | `Major` | `v1.2`：`PreScan*` / `PreScan*BestEffort` 入口与子命令进入未校验 `StopPolicy.IsValid()`，零值规格遇首个位置词前误扫 `--json`/`--lang`；且 `consumeLong` 在查 `index.longs` 前硬编码拦截 `"lang"`/`"json"`，绕过 `CommandSpec` 注册表并存在未校验 `"help"` 吞参隐患。 | ① `PreScan*` 全入口与子命令进入强制校验 `StopPolicy.IsValid()`，非法置 `specInvalid = true` 立即中止并清零返 `PreScanResult{}`（有错轨道返错）；② `consumeLong` 先显式跳过 `name == "help"`（防吞参分叉），再查 `def, ok := index.longs[name]` 门控匹配 `FlagValue` `"lang"` 与 `FlagBool` `"json"`（遵守 `!hasEq \|\| !def.NoValueEq`）；③ 要求 `clispec` 所有允许前缀 `--lang`/`--json` 的父节点显式声明 `AllowCommon: true`。 |
 | **`R-M11`** | `Major` | `v1.2`：`ValidateSpec` 未封禁非常规 `"help"` 声明（如 `Kind: FlagValue` 致 `Parse` 短路而 `PreScan` 吞参分叉）；未禁止 `OptionalSubcommand` 子节点携带下级 `Subcommands` 或嵌套 `OptionalSubcommand`；运行期 `tryEnterOptionalSubcommand` 遇 `!sub.StopPolicy.IsValid()` 静默沿用父策略。 | ① `ValidateSpec` 限制长名/别名 `"help"` 仅允许唯一规范声明（`ID=="help" && Long=="help" && len(Aliases)==0 && len(Shorts)==0 && Kind==FlagBool && NoValueEq && Role==FlagRoleNone`）；② `validateSubcommands` 在父节点 `OptionalSubcommand==true` 时拒绝子节点带 `Subcommands` 或 `OptionalSubcommand==true`；③ 运行期跃迁（`tryEnterOptionalSubcommand` / `preScanner.stepPositional`）遇 `!sub.StopPolicy.IsValid()` 立即 fail-closed 报错/置 `specInvalid`。 |
 | **`R-M12`** | `Major` | `v1.2`：`autoplan.EffectiveBatchCommand` 直接依赖 `ResolvePlaybookProfile` 会静默跳过无效零值 `Some(LaunchProfile{})` 并穿透至 `globalProf`，弱于 `sessplan.ResolveEffectiveCommand`（`command_policy.go:79`）的 fail-closed 契约。 | `autoplan.EffectiveBatchCommand` 入口对非空 `overrideProf`/`nodeProf`/`globalProf` 显式校验 `IsValid()`，遇到非法零值 `Some(LaunchProfile{})` 立即 fail-closed 返回 `ErrInvalidRequest` 并补齐 `script_dialect_test.go` 负向单测。 |
+| **`R-M13`** | `Major` | `v1.3` Phase 2 审查检出：§5.2 与 `sshfmt/exec_parse.go:50-57,102-104`、`exec_parse_priv.go:141-163` 用字符串零值 `posTarget == ""` 重载「未传入位置目标槽位」与「传入空串位置参数」，且未对位置目标及 `--` 首词执行 `strings.TrimSpace` 校验；导致 `xops exec "" -- rm -rf /tmp/x` 将 `"rm"` 误提升为目标主机、`xops exec "" --nodes n1 reboot` 绕过 `KeyCLIExecPosTargetConflictSelector`、`xops exec "   " id` / `exec -- "" id` / `exec -- "   " id` 解析期放行空白目标。 | `execParseState` 增显式 `hasPosTarget bool`（`len(parsed.Positionals) > 0` 置 `true` 并存 `strings.TrimSpace(parsed.Positionals[0])`）；`resolveExecTargets` 严守三步序：① `hasPosTarget && hasFinalInc` 无条件报 `KeyCLIExecPosTargetConflictSelector`；② `hasPosTarget && posTarget == ""` 立即报 `KeyCLIExecMissingTarget`（物理阻断落入 `--` 提升）；③ `!hasPosTarget` 允许提升分支须验 `len(afterDash) > 0 && strings.TrimSpace(afterDash[0]) != ""`，否则报 `KeyCLIExecMissingTarget`；顺带将 `tunnel_parse.go:83` 的 `out.Target` 做 `strings.TrimSpace` 归一化。 |
+| **`R-M14`** | `Major` | `v1.3` Phase 2 审查检出：`P2-T1` 将 `xops ssh` 切入 `cliflag` 后按 D6 / §7.2(1) 正确将 `ssh -hl --lang=zh` 收紧为 `ExitUsage` 中文报错，但原实施计划将该断言更新延后至 `P3-T3`，且 Gate G2 仅测 `./internal/entry/cli/cmdssh/...`，导致 `go test ./internal/entry/cli/...` 失败于 `cli_i18n_r2_ext_test.go:101`，破坏 Phase 2 提交可二分性（commit-level bisectability）。 | 将 `cli_i18n_r2_ext_test.go:90-107`（`assertSSHShortClusterHelp`）前置至 `P2-T1` 同步更新（断言 `ssh -hl --lang=zh` 返 `ExitUsage` + 中文报错，并补 `ssh -h --lang=zh` 与 `ssh node1 -h --lang=zh` 返 `ExitOK` 零触盘中文帮助），`:349-363`（`hosts list`）仍留 Phase 3 由 `P3-T3` 在 Gate G3 前同步收口；**Gate G2 升格为** `verify.go --stage=xopsvet` + `verify.go --stage=root --pkg=./internal/entry/cli/...`（覆盖 CLI 全部 13 包）。 |
+| **`R-N6`** | `Minor` | `v1.3` Phase 2 审查检出：`clikit.HasJSONFlagForSpec(spec, args) bool` 将三态 `algebraic.Option[bool]`（`None \| Some(false) \| Some(true)`）投影为二态 `bool`；当直调 `RunSSH`/`RunExec`/`RunTunnel` 等入口且 `rt.Global.JSON=true`、`rt.PreScannedJSON=None` 时，`rt.EffectiveJSON(HasJSONFlagForSpec(...))` 遇 `--json=false --badflag` 退化为 `Global.JSON \|\| false = true`，丢失显式关闭覆盖语义。 | 在 `clikit/lang_scan.go` 导出权威方法 **`(*Runtime).EffectiveJSONForSpec(spec cliflag.CommandSpec, args []string) bool`**（优先级 `PreScannedJSON > PreScanCommandBestEffort(spec, args).JSONExplicit > r.EffectiveJSON(false)`，nil-safe 且满足 `xopsvet/failclosed`），私有 `effectiveJSONForCommand` 收缩为 1 行委托；全仓 Phase 2 / Phase 3 全部含 `*Runtime` 的解析早退统一改调 `rt.EffectiveJSONForSpec(spec, args)`，保留 `HasJSONFlagForSpec` 仅作无 `Runtime` 上下文或测试用的纯无状态单切片探测辅助。 |
+| **`R-N7`** | `Minor` | `v1.3` Phase 2 审查检出：直调帮助路径存在三处分叉——① `ssh`/`tunnel` 在 `-h` 短路后未回扫后置 `--lang`，致 `ssh -h --lang zh` 输出英文帮助；② `exec` 与 `clikit/hooks.go:148-154`（`PrepareSubcommand` 帮助分支经 `applySubcommandPrefix`）调无错 `PreScanCommandBestEffort`，吞掉 `--lang fr -h` / `mux help --lang fr` 的非法语种错误；③ `ssh`/`tunnel`/`mux` 将业务 `Occurrences` 回放置于 `if parsed.ShowHelp` 之前，致 `ssh --port abc -h` 报错而非短路帮助。 | 在 `clikit/lang_scan.go` 新增统一纯函数 **`ResolveHelpCommon(spec cliflag.CommandSpec, args []string, base CommonFlags) (CommonFlags, error)`**（经有错轨道 `cliflag.PreScanCommand(spec, args)` 补扫并校验整条命令边界内的 `--lang` 与 `--json`）；全仓命令解析器须在 `cliflag.Parse` 返回后、回放业务 `Occurrences` **之前**检查 `parsed.ShowHelp`（`OptionalSubcommand` 含 `parsed.Subcommand == "help"`）并调用 `ResolveHelpCommon`；`PrepareSubcommand` 帮助分支同步经 `ResolveHelpCommon` 收口，保证直调与 `App.Run` 100% 等价。 |
 
 ---
 
@@ -98,7 +102,7 @@ flowchart TD
     CLIFLAG["internal/entry/cli/cliflag\n(6小文件: 声明式词法/解析/预扫描内核 + 标志组 + ErrUsage)"]
     CLISPEC["internal/entry/cli/clispec\n(全量 16 顶层命令与 2/3 级子命令静态 CommandSpec 单一事实源)"]
     OPTKIT["internal/entry/cli/clikit/internal/optkit\n(复用 cliflag.ErrUsage + SSHOpts/Privilege/Profile/绑定器)"]
-    CLIKIT["internal/entry/cli/clikit\n(Runtime + ScanPreFlags/HasJSONFlagForSpec 委托 cliflag)"]
+    CLIKIT["internal/entry/cli/clikit\n(Runtime + ScanPreFlags/EffectiveJSONForSpec/ResolveHelpCommon 委托 cliflag)"]
     CMDS["cmdssh / cmdtransfer / cmdasset / cmdops\n(调用 cliflag.Parse(clispec.Xxx(), args) + 单趟有序绑定)"]
     APP["internal/entry/cli\n(App.Run 根分发 + help / version)"]
     MIG["cmd/xops-migrate (ADR-018 物理隔离)\n(main.go + flags.go + cmd_playbook.go 同步对齐)"]
@@ -124,7 +128,7 @@ flowchart TD
 1. **`cliflag` 零向上依赖**：仅导入 Go 标准库、`core/domain/{algebraic,i18n}` 与 `internal/i18n`，不依赖 `clikit`、`core/engine` 或任何 `cmd*`；拆分为 6 个小文件（`doc.go`/`spec.go`/`lex.go`/`parse.go`/`prescan.go`/`groups.go`，`R-N3`），确保每文件 `<= 300 LOC`、`gocognit <= 15`；
 2. **`clispec` 零业务逻辑、零可变包级 `var`**：全部 `CommandSpec` 由纯函数按需返回，严格满足 `xopsvet/noimplicit`；
 3. **单一权威哨兵 `ErrUsage`**：`cliflag.ErrUsage = i18n.Sentinel(i18n.KeyCLIUsage)`，`optkit.ErrUsage = cliflag.ErrUsage`，`clikit.ErrUsage = optkit.ErrUsage`（经 `noimplicit/pkgvars.go:196-263` 实证放行）；
-4. **`lang_scan_spec.go` 物理删除**：`clikit.ScanPreFlags` / `HasJSONFlag` / `HasJSONFlagForCommand` / `HasJSONFlagForSpec` 全部委托 `cliflag.PreScan*` / `PreScan*BestEffort`。
+4. **`lang_scan_spec.go` 物理删除**：`clikit.ScanPreFlags` / `(*Runtime).EffectiveJSONForSpec` / `ResolveHelpCommon` / `HasJSONFlag` / `HasJSONFlagForCommand` / `HasJSONFlagForSpec` 全部委托 `cliflag.PreScan*` / `PreScan*BestEffort`（含 `*Runtime` 的解析早退统一调用 `rt.EffectiveJSONForSpec` 保留三态 `JSONExplicit`，帮助短路统一经 `clikit.ResolveHelpCommon` 收口；`HasJSONFlagForSpec` 仅用于无 `Runtime` 上下文或测试，落实 `R-N6` / `R-N7`）。
 
 ---
 
@@ -204,7 +208,7 @@ type CommandSpec struct {
 }
 ```
 
-### 4.2 词法结果与双轨 `PreScan` API（落实 `R-B3` / `R-B5` / `R-M9` / `R-M10`）
+### 4.2 词法结果与双轨 `PreScan` API（落实 `R-B3` / `R-B5` / `R-M9` / `R-M10` / `R-N6` / `R-N7`）
 
 ```go
 // Occurrence 按原始从左到右出现顺序记录每次已匹配标志，支撑单趟保序回放（R-M4/R-N1）。
@@ -230,13 +234,13 @@ type Parsed struct {
 	DashPos     int          // `--` 在位置序列中的索引（HasDash=false 时为 -1）
 }
 
-// PreScan / PreScanCommand 校验 `--lang` 与规格 StopPolicy 合法性并返回准确 JSON 状态（供 ScanPreFlags / ScanLangFlag）。
+// PreScan / PreScanCommand 校验 `--lang` 与规格 StopPolicy 合法性并返回准确 JSON 状态（供 ScanPreFlags / ScanLangFlag / ResolveHelpCommon，R-N7）。
 func PreScan(root CommandSpec, args []string) (PreScanResult, error)
 func PreScanCommand(spec CommandSpec, args []string) (PreScanResult, error)
 
 // PreScanBestEffort / PreScanCommandBestEffort 为纯值无 error 尽力预扫描（严格满足 xopsvet/failclosed，R-B3），
 // 与 PreScan / PreScanCommand 共享同一收口语义并无条件满足值等价（R-M9/R-M10），
-// 专供 clikit.HasJSONFlag / HasJSONFlagForCommand / HasJSONFlagForSpec / effectiveJSONForCommand 调用。
+// 专供 clikit.(*Runtime).EffectiveJSONForSpec / HasJSONFlag / HasJSONFlagForCommand / HasJSONFlagForSpec 调用（R-N6）。
 func PreScanBestEffort(root CommandSpec, args []string) PreScanResult
 func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
 ```
@@ -269,13 +273,14 @@ func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
    - **内置 `help` 子词与空参帮助**：`sftp` 与 `tunnel` 的 `Subcommands` 显式纳入 `help` 动作词（保 `xops sftp -P 2222 help` 输出帮助）；无位置参数且未命中子命令（如 `xops sftp --lang zh`、`xops tunnel --lang zh`）由业务入口判空打印帮助并返回 `ExitOK`；
    - **单跳静态封顶与运行期 `StopPolicy` 校验（`R-M11`）**：`ValidateSpec` 在父节点 `OptionalSubcommand == true` 时强制拒绝任一子命令声明下级 `Subcommands`（`len(sub.Subcommands) > 0`）或嵌套 `OptionalSubcommand == true`（从静态校验彻底消除单跳运行期静默丢弃孙级子树）；运行期跃迁（`parse.go:tryEnterOptionalSubcommand` 与 `prescan.go:stepPositional`）遇 `!sub.StopPolicy.IsValid()` 立即 fail-closed 报错/置 `specInvalid`，严禁静默沿用父节点策略；
    - **保留名 `"help"` 规范声明约束（`R-M11`）**：`ValidateSpec` 限制全树长名或别名 `"help"` 仅允许匹配唯一规范布尔描述符（`ID == "help" && Long == "help" && len(Aliases) == 0 && len(Shorts) == 0 && Kind == FlagBool && NoValueEq && Role == FlagRoleNone`），彻底杜绝非常规 `FlagValue` `"help"` 导致 `Parse`（抢先短路）与 `PreScan`（按值吞参）语义分叉。
-4. **`PreScan` 精确同步规则（落实 `R-B5` / `R-M1` / `R-M2` / `R-M9` / `R-M10`）**：
+4. **`PreScan` 精确同步、早退 JSON 与帮助收口规则（落实 `R-B4` / `R-B5` / `R-M1` / `R-M2` / `R-M9` / `R-M10` / `R-N6` / `R-N7`）**：
    - **永不在 `-h`/`--help`/`-V`/`--version` 短路退出**：根级将 `-h`/`--help` 路由进 `help`、`--version`/`-V` 路由进 `version` 继续扫后置 `--lang`/`--json`；子命令内遇 `-h`/`--help` 仅结束当前短簇/当前 token，继续扫描同边界内后续 `--lang`/`--json`；
    - **`index.longs` 门控与 `"help"` 防吞参（`R-M10`）**：`consumeLong` 先显式拦截 `name == "help"` 直接返回 0（防未校验 spec 声明 `FlagValue` `"help"` 误吞下参），随后强制查询 `def, ok := index.longs[name]`：仅当 `ok` 且匹配已注册的 `FlagValue` `"lang"` 或 `FlagBool` `"json"`（遵守 `!hasEq || !def.NoValueEq`）时方生效，严禁绕过 `CommandSpec` 注册表硬编码识别；据此，`clispec` 中所有允许前缀 `--lang`/`--json` 的父节点（`Root`/`hosts`/`hosts profiles`/`creds`/`config`/`playbook`/`audit`/`mux`/`sftp`/`tunnel`/`mcp` 等）必须显式声明 `AllowCommon: true`；
    - **入口/子命令 `StopPolicy` 失败关闭与双轨等价（`R-M9` / `R-M10`）**：入口或子命令跃迁发现 `!StopPolicy.IsValid()` 立即中止并清零返 `PreScanResult{}`；`--lang` 缺值/非法时有错轨道与 `*BestEffort` 轨道均无条件清零 `Locale = None`；
    - **短选项簇 4 步表（`R-M2`）**：已知带值短标（余串为紧贴值返回 0，簇尾跳下参返回 1）→ `'h'` 立即中止本簇返回 0 → 已知布尔/计数短标继续 → **未知短字符立即中止本簇返回 0**（杜绝 `-zp --json`、`-vzl --lang=zh` 误吞）；
    - **未知子命令回退（`R-M1`）**：在根级或非 `OptionalSubcommand` 的多级命令中遇到未知命令词时，不提前中止，回退至通用 `--lang`/`--json` 扫描至 `--`（保 `xops unknown --lang zh --json` 契约）；
-   - **多级子命令与 `HasJSONFlagForSpec`（`R-B4`）**：`PreScan` 自动沿 `Subcommands` 树递归下钻（含 3 级 `hosts -> profiles -> add`）；已剥离子命令词的叶命令错误早退一律调 `clikit.HasJSONFlagForSpec(leafSpec, args)`，彻底消灭伪键 `"hosts:probe"` 与剥离/未剥离混用。
+   - **多级子命令与 `(*Runtime).EffectiveJSONForSpec`（`R-B4` / `R-N6`）**：`PreScan` 自动沿 `Subcommands` 树递归下钻（含 3 级 `hosts -> profiles -> add`）；所有含 `*Runtime` 的顶层与叶命令解析早退一律调 `rt.EffectiveJSONForSpec(spec, args)`（按 `PreScannedJSON > PreScanCommandBestEffort(spec, args).JSONExplicit > r.EffectiveJSON(false)` 精确保留三态 `JSONExplicit`，彻底消灭伪键 `"hosts:probe"` 与 `Global.JSON=true` + `--json=false` 覆盖丢失；私有 `effectiveJSONForCommand` 收缩为 1 行委托）；`clikit.HasJSONFlagForSpec(spec, args)` 仅保留用于无 `*Runtime` 上下文或测试的纯无状态单切片探测；
+   - **帮助短路前置收口与 `ResolveHelpCommon`（`R-N7`）**：全仓命令解析器须在 `cliflag.Parse` 返回后、回放业务 `Occurrences` **之前**优先检查 `parsed.ShowHelp`（`OptionalSubcommand` 含 `parsed.Subcommand == "help"`），统一调用 `clikit.ResolveHelpCommon(spec cliflag.CommandSpec, args []string, base CommonFlags) (CommonFlags, error)`（经有错轨道 `cliflag.PreScanCommand(spec, args)` 补扫并校验整条命令边界内的 `--lang` 与 `--json`，支持后置 `--lang` 末次覆盖且对非法/缺值 `--lang` 返回 `ErrUsage`）；`(*Runtime).PrepareSubcommand` 帮助分支同步经 `ResolveHelpCommon` 收口，保障业务标志校验不阻断合法 `-h`（如 `ssh --port abc -h`）且直调路径与 `App.Run` 100% 等价。
 
 ---
 
@@ -298,32 +303,34 @@ func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
 | `xops ssh -vh node1` / `xops ssh -hl --lang=zh` | — | **Fail-Closed `ErrUsage`**（`KeyCLIShortHelpNoCluster`） | — | 簇遇 `h` 止，捕获 `Locale=zh` 报中文错 |
 | `xops ssh -lh node1` | `node1` | `User="h"`（`-l` 紧贴值） | `nil` | `-l` 吃紧贴值，正常 |
 
-### 5.2 `xops exec`（`StopExecAware`）校准后状态机与定型规则（落实 `R-B2` / `R-B6`）
+### 5.2 `xops exec`（`StopExecAware`）校准后状态机与定型规则（落实 `R-B2` / `R-B6` / `R-M13` / `R-N7`）
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Scanning: hasAll=false, hasOtherInc=false, hasShell=false, posTarget=""
+    [*] --> Scanning: hasAll=false, hasOtherInc=false, hasShell=false, hasPosTarget=false
     Scanning --> Scanning: 合法标志 (按 Role 更新 hasAll=BoolVal / hasOtherInc=true / hasShell=true; 不设粘滞冲突; Exclusion 交 finalizeExecArgs)
-    Scanning --> HelpShortCircuit: 独立 -h 或 --help
+    Scanning --> HelpShortCircuit: 独立 -h 或 --help (经 ResolveHelpCommon 补扫校验 --lang/--json)
     Scanning --> ErrorFailClosed: 未知标志 / -h 混写 / 缺值
-    Scanning --> Scanning: 位置词 tok 且 !(hasAll||hasOtherInc) && posTarget=="" -> posTarget=tok
-    Scanning --> ErrorScriptNeedsDash: 位置词 tok 且 (hasAll||hasOtherInc||posTarget!="") && hasShell
-    Scanning --> PassThroughCmd: 位置词 tok 且 (hasAll||hasOtherInc||posTarget!="") && !hasShell -> PassThrough=rest
+    Scanning --> Scanning: 位置词 tok 且 !(hasAll||hasOtherInc) && !hasPosTarget -> hasPosTarget=true, posTarget=TrimSpace(tok)
+    Scanning --> ErrorScriptNeedsDash: 位置词 tok 且 (hasAll||hasOtherInc||hasPosTarget) && hasShell
+    Scanning --> PassThroughCmd: 位置词 tok 且 (hasAll||hasOtherInc||hasPosTarget) && !hasShell -> PassThrough=rest
     Scanning --> DashTerminated: 遇到 "--" -> HasDash=true, AfterDash=rest
     DashTerminated --> Finalize
     PassThroughCmd --> Finalize
     Scanning --> Finalize: EOF
 ```
 
-> 注：`StopExecAware` 扫描期仅追踪 `hasAll`/`hasOtherInc`/`hasShell` 与 `posTarget`；`FlagRoleExclusionSelector`（`--exclude-nodes`/`--exclude-tags`）不改变扫描转移，而是随 `Occurrences` 完整保留并交由下游 `finalizeExecArgs` 计算最终 `hasExclude` 以阻断 `--exclude-* -- cmd` 首词误提升（`R-B6`）。
+> 注：`StopExecAware` 扫描期追踪显式位置槽位占用态 `hasPosTarget`（`len(Positionals) > 0` / `seenTarget`）与 `hasAll`/`hasOtherInc`/`hasShell`，严禁以空串 `posTarget == ""` 混用「未传位置目标」与「传入空串/空白位置目标」（`R-M13`）；`FlagRoleExclusionSelector`（`--exclude-nodes`/`--exclude-tags`）不改变扫描转移，而是随 `Occurrences` 完整保留并交由下游 `finalizeExecArgs` 计算最终 `hasExclude` 以阻断 `--exclude-* -- cmd` 首词误提升（`R-B6`）。
 
 **`finalizeExecArgs` 确定性校验（按精确顺序，严格 Fail-Closed）**：
 
-1. **帮助短路优先**：`ShowHelp == true` 立即返回帮助；
-2. **位置目标与包含型选择器互斥（`R-B6`）**：在 `ExecArgs` 内将位置目标 `posTarget` 与显式 `--target`/`--targets`（`explicitTargets`）分离保存；若 `posTarget != ""` 且最终生效状态 `(out.AllNodes || len(out.Nodes)>0 || len(out.Tags)>0 || len(explicitTargets)>0)` 为真 → 返回 `ErrUsage`（`KeyCLIExecPosTargetConflictSelector`）；校验通过后再将 `posTarget` 并入 `out.Targets`；
-3. **非空目标与 `--` 后首词规则（`R-B6`）**：
-   - 若 `!HasShell && HasDash && !hasFinalInc && !hasExclude && posTarget == ""`：若 `len(AfterDash) == 0` 报 `KeyCLIExecMissingTarget`；否则允许 `xops exec -- -weird-host uname -a`（取 `posTarget = AfterDash[0]`、`CommandArgs = AfterDash[1:]`）；
-   - 其余情形（含存在 `--exclude-nodes`/`--exclude-tags` 而无包含目标，或处于 `--shell` 模式）只要 `!hasFinalInc && posTarget == ""` → **一律报 `KeyCLIExecMissingTarget`**（杜绝 `xops exec --exclude-nodes web1 -- uname -a` 将 `uname` 误拨号为主机，保护 `unified_exec_ext_test.go:38`）；
+1. **帮助短路优先（`R-N7`）**：`cliflag.Parse` 返回 `parsed.ShowHelp == true` 时，在回放业务 `Occurrences` **之前**立即调用 `clikit.ResolveHelpCommon(clispec.Exec(), args, clikit.CommonFlags{})` 补扫并校验整条命令边界内的 `--lang`/`--json`（非法/缺值 `--lang` 返回 `ErrUsage`，合法时返回帮助）；
+2. **显式位置目标槽位、选择器互斥与空白拒收（`R-B6` / `R-M13`）**：`execParseState` 维护显式 `hasPosTarget bool`（`len(parsed.Positionals) > 0` 时置 `true` 并存 `posTarget = strings.TrimSpace(parsed.Positionals[0])`），与显式 `--target`/`--targets`（`explicitTargets`）分离保存；`resolveExecTargets` 按精确顺序执行：
+   - ① 若 `hasPosTarget && hasFinalInc`（其中 `hasFinalInc := out.AllNodes || len(out.Nodes)>0 || len(out.Tags)>0 || len(explicitTargets)>0`）→ 无条件返回 `ErrUsage`（`KeyCLIExecPosTargetConflictSelector`，阻断 `xops exec "" --nodes n1 reboot` 绕过互斥校验）；
+   - ② 若 `hasPosTarget`：若 `posTarget == ""` 立即返回 `KeyCLIExecMissingTarget`（物理阻断 `xops exec "" -- rm -rf /tmp/x` 落入 `--` 首词提升并拒收 `xops exec "   " id`）；否则将 `posTarget` 写入 `out.Targets` 并以 `PassThrough` 作为远端命令切片；
+3. **无位置目标时的 `--` 首词提升与非空目标规则（`R-B6` / `R-M13`）**：仅当 `!hasPosTarget` 时进入：
+   - 若 `!HasShell && HasDash && !hasFinalInc && !hasExclude`：须校验 `len(AfterDash) > 0` 且 `trimmed := strings.TrimSpace(AfterDash[0]) != ""`（否则一律报 `KeyCLIExecMissingTarget`，拦截 `xops exec -- "" id` 与 `xops exec -- "   " id`），通过时允许 `xops exec -- -weird-host uname -a`（取 `Targets = [trimmed]`、`CommandArgs = AfterDash[1:]`）；
+   - 其余情形（含存在 `--exclude-nodes`/`--exclude-tags` 而无包含目标，或处于 `--shell` 模式）只要 `!hasFinalInc` → **一律报 `KeyCLIExecMissingTarget`**（杜绝 `xops exec --exclude-nodes web1 -- uname -a` 将 `uname` 误拨号为主机，保护 `unified_exec_ext_test.go:38`）；
 4. **脚本模式（`HasShell == true`）**：
    - `ShellPath` 去空白为空 → `KeyCLIInvalidFlagValue(--shell)`；
    - `RequestTTY == Yes/Force` → `KeyCLIExecScriptNoPTY`；
@@ -394,33 +401,33 @@ stateDiagram-v2
 
 **单趟有序回放铁律（`R-M4`）**：所有命令绑定器必须在**同一趟** `for _, occ := range parsed.Occurrences` 循环中按原始出现顺序回放全部 SSH、诊断、TTY（`-t`/`-T`）、`-M` 与 `-o` 选项，严格保持 OpenSSH First-Wins（`-p`/`-l`/`-J`/`-o`/`-M`）与末次状态转移（`-v`/`-q`/`-t`/`-T`/`-A`/`-a`/`--json`/`--lang`）语义无损。
 
-### 6.2 全部 16 顶层命令（含完整别名）与 `cmd/xops-migrate` 清单（落实 `R-M1` / `R-M4` / `R-M8`）
+### 6.2 全部 16 顶层命令（含完整别名）与 `cmd/xops-migrate` 清单（落实 `R-M1` / `R-M4` / `R-M8` / `R-M13` / `R-N6` / `R-N7`）
 
 | 顶层命令（含别名） | 子命令与别名（源码全量核验） | `StopPolicy` | 关键改造要点 |
 | :--- | :--- | :--- | :--- |
 | **根级前缀**（`app.go`） | `RootPrefix()`（`DisableHelpShort: true, StopOnUnknownFlag: true`） | `StopAtFirstPositional` | 剩余切片入 `PassThrough`；`-h`/`--help`/`-V`/`--version` 与未知根前缀保持 `app.go` 原路由，`PreScan` 永不短路 |
-| **`help`**, **`version`** | 1 级（`help` 设 `DisableHelpShort: true`） | `StopAtDash` | `help` 跳过 `-h`/`--help` 保留主题（保 `xops help ssh -h`）；`version` 仅允 `--json`/`--lang`/`--help`/`-h` |
-| **`ssh`** | 1 级 | `StopAfterTargetBeforeCommand` | 目标后本地标志 + 11 长别名 + `SSHCommandArgs.Common`（`R-M3`）+ 单趟回放 + 独立 `-h` |
-| **`exec`** | 1 级 | `StopExecAware` | 目标后标志 + 11 长别名 + `--shell <file\|-> -- <args...>` + `--symlink-policy <reject\|follow_operator_source>` + `R-B6` 互斥/防误提升 |
-| **`tunnel`**（`forward`） | 可选 2 级：`start`/`local`/`remote`/`dynamic`/`tun`/`help` | `StopAtDash` | `OptionalSubcommand`（父标志继承，修 `tunnel -p 2222 local ...`）+ 10 长别名 + 独立 `-h` |
-| **`mux`** | 2 级（12 词：`start`/`check`/`status`/`info`/`conninfo`/`channels`/`forward`/`cancel`/`exit`/`stop`/`proxy`/`daemon`） | `StopAtDash` | 11 长别名 + `-f`/`--daemon` 合一 + `HasJSONFlagForSpec` |
-| **`scp`** | 1 级 | `StopAtDash` | 10 长别名 + `--quiet`/`-q` 合一 + `-I`/`--ifile` 定为 `FlagValue` 并在绑定器报 `KeyCLISCPIFileForbidden` |
-| **`sftp`** | 可选 2 级（17 动作词 + `help`：`ls`/`stat`/`cat`/`read`/`write`/`patch`/`mkdir`/`mv`/`rename`/`rm`/`rmdir`/`chmod`/`realpath`/`readlink`/`recover`/`get`/`put`/`help`） | `StopAtDash` | `OptionalSubcommand`（单次跃迁、`--` 后禁用、父标志继承）+ 10 长别名 + `--quiet`/`-q` 合一 |
-| **`hosts`**（`host`/`inventory`） | 2 级：`list`（`ls`）、`get`（`show`）、`resolve`、`probe`、`validate-dag`、`check-secret-refs`、`quick-add`、`set-default-identity`、`add-host`（`create-host`）、`update-host`、`delete-host`、`add-identity`（`create-identity`）、`update-identity`、`delete-identity`、`add-node`（`create-node`）、`update-node`、`rename-node`、`delete-node`；<br>3 级：`profiles`（`profile`）→ `list`（`ls`）、`get`（`show`）、`add`（`create`）、`update`、`delete`（`rm`） | `StopAtDash` | 精确按叶注册（`probe` 布尔 `--privilege` vs `add-node` 带值 `--privilege`）；`resolve`/`probe` 补 8 长别名；全叶切 `HasJSONFlagForSpec` 消 `"hosts:probe"` 伪键 |
-| **`creds`**（`cred`/`vault`） | 2 级（21 动作词：`status`/`init`/`unlock`/`lock`/`doctor`/`refs`/`delete`（`rm`）/`gc`/`enroll-key`/`enroll-password`/`set-node-privilege`/`rotate`/`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`/`enroll-totp`/`enroll-challenge`） | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `HasJSONFlagForSpec` + `--` 与独立 `-h` |
-| **`config`** | 2 级：`formats`, `import` | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `HasJSONFlagForSpec` + `--` 与独立 `-h` |
-| **`playbook`**（`play`） | 2 级：`validate`, `run` | `StopAtDash` | 补 8 SSH 长别名 + 独立 `PlaybookPrivilegeFlagDefs()`（6 项窄子集，`R-M4`）+ `--` 与独立 `-h` |
-| **`doctor`** | 1 级（含 `-y`/`--yes`） | `StopAtDash` | 迁入 `cliflag.Parse` + `--` 与独立 `-h` |
-| **`audit`** | 2 级：`reconcile`, `list`, `tail`, `inspect` | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `HasJSONFlagForSpec` + `--` 与独立 `-h` |
-| **`mcp`** | 可选 2 级：`serve` | `StopAtDash` | `OptionalSubcommand` + `--` 与独立 `-h` |
-| **`tui`** | 1 级 | `StopAtDash` | 迁入 `cliflag.Parse` + `--` 与独立 `-h` |
+| **`help`**, **`version`** | 1 级（`help` 设 `DisableHelpShort: true`） | `StopAtDash` | `help` 跳过 `-h`/`--help` 保留主题（保 `xops help ssh -h`）；`version` 仅允 `--json`/`--lang`/`--help`/`-h`（早退/帮助对齐 `EffectiveJSONForSpec` + `ResolveHelpCommon`） |
+| **`ssh`** | 1 级 | `StopAfterTargetBeforeCommand` | 目标后本地标志 + 11 长别名 + `SSHCommandArgs.Common`（`R-M3`）+ 单趟回放 + 独立 `-h`（`EffectiveJSONForSpec` + `ResolveHelpCommon`） |
+| **`exec`** | 1 级 | `StopExecAware` | 目标后标志 + 11 长别名 + `--shell <file\|-> -- <args...>` + `--symlink-policy <reject\|follow_operator_source>` + `R-B6`/`R-M13` 显式槽位互斥/防误提升/空白校验 + `EffectiveJSONForSpec` + `ResolveHelpCommon` |
+| **`tunnel`**（`forward`） | 可选 2 级：`start`/`local`/`remote`/`dynamic`/`tun`/`help` | `StopAtDash` | `OptionalSubcommand`（父标志继承，修 `tunnel -p 2222 local ...`）+ 10 长别名 + `Target` `TrimSpace` 归一化 + 独立 `-h`（`EffectiveJSONForSpec` + `ResolveHelpCommon`） |
+| **`mux`** | 2 级（12 词：`start`/`check`/`status`/`info`/`conninfo`/`channels`/`forward`/`cancel`/`exit`/`stop`/`proxy`/`daemon`） | `StopAtDash` | 11 长别名 + `-f`/`--daemon` 合一 + `EffectiveJSONForSpec` + `ResolveHelpCommon` |
+| **`scp`** | 1 级 | `StopAtDash` | 10 长别名 + `--quiet`/`-q` 合一 + `-I`/`--ifile` 定为 `FlagValue` 并在绑定器报 `KeyCLISCPIFileForbidden` + `EffectiveJSONForSpec` + `ResolveHelpCommon` |
+| **`sftp`** | 可选 2 级（17 动作词 + `help`：`ls`/`stat`/`cat`/`read`/`write`/`patch`/`mkdir`/`mv`/`rename`/`rm`/`rmdir`/`chmod`/`realpath`/`readlink`/`recover`/`get`/`put`/`help`） | `StopAtDash` | `OptionalSubcommand`（单次跃迁、`--` 后禁用、父标志继承）+ 10 长别名 + `--quiet`/`-q` 合一 + `EffectiveJSONForSpec` + `ResolveHelpCommon` |
+| **`hosts`**（`host`/`inventory`） | 2 级：`list`（`ls`）、`get`（`show`）、`resolve`、`probe`、`validate-dag`、`check-secret-refs`、`quick-add`、`set-default-identity`、`add-host`（`create-host`）、`update-host`、`delete-host`、`add-identity`（`create-identity`）、`update-identity`、`delete-identity`、`add-node`（`create-node`）、`update-node`、`rename-node`、`delete-node`；<br>3 级：`profiles`（`profile`）→ `list`（`ls`）、`get`（`show`）、`add`（`create`）、`update`、`delete`（`rm`） | `StopAtDash` | 精确按叶注册（`probe` 布尔 `--privilege` vs `add-node` 带值 `--privilege`）；`resolve`/`probe` 补 8 长别名；全叶切 `EffectiveJSONForSpec` + `ResolveHelpCommon` 消 `"hosts:probe"` 伪键 |
+| **`creds`**（`cred`/`vault`） | 2 级（21 动作词：`status`/`init`/`unlock`/`lock`/`doctor`/`refs`/`delete`（`rm`）/`gc`/`enroll-key`/`enroll-password`/`set-node-privilege`/`rotate`/`inspect`/`rewrap`/`reencrypt`/`clone`/`restore`/`prune`/`enroll-totp`/`enroll-challenge`） | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`config`** | 2 级：`formats`, `import` | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`playbook`**（`play`） | 2 级：`validate`, `run` | `StopAtDash` | 补 8 SSH 长别名 + 独立 `PlaybookPrivilegeFlagDefs()`（6 项窄子集，`R-M4`）+ `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`doctor`** | 1 级（含 `-y`/`--yes`） | `StopAtDash` | 迁入 `cliflag.Parse` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`audit`** | 2 级：`reconcile`, `list`, `tail`, `inspect` | `StopAtDash` | 全叶迁入 `cliflag.Parse` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`mcp`** | 可选 2 级：`serve` | `StopAtDash` | `OptionalSubcommand` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
+| **`tui`** | 1 级 | `StopAtDash` | 迁入 `cliflag.Parse` + `EffectiveJSONForSpec` + `ResolveHelpCommon` + `--` 与独立 `-h` |
 | **`cmd/xops-migrate`** | 1 级：`plan`/`apply`/`playbook`/`version`/`help`（ADR-018 隔离） | 本地对齐 | 修 `main.go` 3 处缺陷（`gFlags.jsonOut` 覆写、`-V --badflag` 丢 `rest`、`runHelp` 标志解析）+ `flags.go` `scanPreFlags` 短簇/布尔文法收敛/`--`/独立 `-h` + `cmd_playbook.go` `-i<path>`/`-o<path>` 紧贴值（`R-M8`） |
 
-> **多级父节点 `AllowCommon` 显式声明铁律（`R-M10`）**：因 `PreScan*` 严格按 `index.longs` 门控识别 `--lang`/`--json`，`clispec` 中所有允许在子命令词之前书写通用前缀标志的父节点（`Root`/`hosts`/`hosts profiles`/`creds`/`config`/`playbook`/`audit`/`mux`/`sftp`/`tunnel`/`mcp` 等）均须显式设置 `AllowCommon: true`。
+> **多级父节点 `AllowCommon` 显式声明与全 16 命令早退/帮助统一铁律（`R-M10` / `R-N6` / `R-N7`）**：① 因 `PreScan*` 严格按 `index.longs` 门控识别 `--lang`/`--json`，`clispec` 中所有允许在子命令词之前书写通用前缀标志的父节点（`Root`/`hosts`/`hosts profiles`/`creds`/`config`/`playbook`/`audit`/`mux`/`sftp`/`tunnel`/`mcp` 等）均须显式设置 `AllowCommon: true`；② 全部 16 命令（含所有 2/3 级叶命令）的含 `*Runtime` 解析早退一律调用 `rt.EffectiveJSONForSpec(spec, args)`，帮助短路（含 `OptionalSubcommand` 的 `"help"`）一律在业务 `Occurrences` 回放之前调用 `clikit.ResolveHelpCommon(spec, args, base)`，多级入口 `PrepareSubcommand` 帮助分支同步经 `ResolveHelpCommon` 收口。
 
 ---
 
-## 7. 国际化（`internal/i18n`）与既有行为变更清单（落实 `R-M5` / `R-M7`）
+## 7. 国际化（`internal/i18n`）与既有行为变更清单（落实 `R-M5` / `R-M7` / `R-M14`）
 
 ### 7.1 新增 4 个 Root 错误键（精确 5 文件同步，全仓词条 `1,974 -> 1,978`）
 
@@ -441,17 +448,17 @@ stateDiagram-v2
 
 ### 7.2 全部有意演进的既有测试与契约点（5 处全量登记）
 
-1. **`ssh -hl --lang=zh`（[`internal/entry/cli/cli_i18n_r2_ext_test.go:101`](../../internal/entry/cli/cli_i18n_r2_ext_test.go#L101)）**：由旧短路 `ExitOK` 收紧为 `ExitUsage`（因 `PreScan` 遇簇内 `h` 中止不吞 `--lang=zh`，以中文输出 `-h` 禁混写错误）；同步补 `ssh -h --lang=zh` 与 `ssh node1 -h --lang=zh` 返回 `ExitOK` 正向用例；
+1. **`ssh -hl --lang=zh`（[`internal/entry/cli/cli_i18n_r2_ext_test.go:90-107`](../../internal/entry/cli/cli_i18n_r2_ext_test.go#L90-L107)，`R-M14`）**：由旧短路 `ExitOK` 收紧为 `ExitUsage`（因 `PreScan` 遇簇内 `h` 中止不吞 `--lang=zh`，以中文输出 `-h` 禁混写错误）；同步补 `ssh -h --lang=zh` 与 `ssh node1 -h --lang=zh` 返回 `ExitOK` 零触盘中文帮助正向用例，且**随 Phase 2 `P2-T1` 同步更新**以保证 Phase 2 落库时 CLI 全 13 包可二分全绿；
 2. **`ssh ... web --json`（[`internal/entry/cli/clikit/lang_scan_parity_ext_test.go:143`](../../internal/entry/cli/clikit/lang_scan_parity_ext_test.go#L143)）**：由 `wantJSON=false` 演进为 `wantJSON=true`（目标后、远端命令前属本地选项；补 `web echo --json` 保持 `false` 对照）；
 3. **`ssh --remember --alias --json web --alias x --json`（[`internal/entry/cli/clikit/lang_scan_parity_ext_test.go:187`](../../internal/entry/cli/clikit/lang_scan_parity_ext_test.go#L187)，`R-M7`）**：同上，目标 `web` 后、远端命令前 `--alias x --json` 属本地选项，`wantJSON` 演进为 `true`（补 `web uname --alias x --json` 保持 `false` 对照）；
-4. **`hosts --lang en list --lang zh --badflag`（[`internal/entry/cli/cli_i18n_r2_ext_test.go:349-363`](../../internal/entry/cli/cli_i18n_r2_ext_test.go#L349-L363)，`R-M7`）**：旧 `assetfmt.ConsumeValueLongFlag` 对未知 `--badflag` 误报缺值（`KeyCLIMissingLongValue`），统一后纠正为 `KeyCLIUnknownLongFlag`（同步更新断言并另增 `--kind` 缺值测试）；
+4. **`hosts --lang en list --lang zh --badflag`（[`internal/entry/cli/cli_i18n_r2_ext_test.go:349-363`](../../internal/entry/cli/cli_i18n_r2_ext_test.go#L349-L363)，`R-M7` / `R-M14`）**：旧 `assetfmt.ConsumeValueLongFlag` 对未知 `--badflag` 误报缺值（`KeyCLIMissingLongValue`），统一后纠正为 `KeyCLIUnknownLongFlag`（同步更新断言并另增 `--kind` 缺值测试，随 Phase 3 `P3-T2` 迁移 `hosts list` 翻转并由 `P3-T3` 在 Gate G3 前同步收口）；
 5. **布尔长标志 `=t`/`=f` 收敛**：统一收敛至 `true/1/yes` 与 `false/0/no`（`cliflag` 与 `cmd/xops-migrate/flags.go` 一致）；`version`/`help` 对未知长标志返回 `KeyCLIUnknownLongFlag`（`version` 保留多余位置参数返 `KeyCLIVersionInvalidArg` 以保错误键不死）。
 
 ---
 
 ## 8. 安全不变量与对抗边界核查
 
-1. **零误拦远端命令与零静默远端投毒**：远端命令一旦开始或越过 `--`，`PreScan` 与 `Parse` 同步停止；远端命令起点前任何未知 `-...` token 恒 Fail-Closed 报 `ErrUsage`；存在 `--exclude-*` 而无包含选择器时严禁把 `--` 后首个远端命令词提升为主机目标（`R-B6`）。
+1. **零误拦远端命令与零静默远端投毒**：远端命令一旦开始或越过 `--`，`PreScan` 与 `Parse` 同步停止；远端命令起点前任何未知 `-...` token 恒 Fail-Closed 报 `ErrUsage`；存在 `--exclude-*` 而无包含选择器时严禁把 `--` 后首个远端命令词提升为主机目标（`R-B6`）；`exec` 以显式 `hasPosTarget bool` + `strings.TrimSpace` 隔离空串/空白目标，物理阻断 `xops exec "" -- cmd` 首词误提升与 `xops exec "" --nodes n1 cmd` 选择器互斥绕过（`R-M13`）。
 2. **`PlanKindScript` 独占远端标准输入、零双发与防未审计脚本代码注入（`R-B1` / `R-B8`）**：
    - 全仓从用例层 5 入口（`gate.WithAuthorized` 门控前，0 拨号/0 审计/0 审批）至 `core/ports`/TCK、全部 3 条传输适配器（`remotesess`/`nativemux`/`muxstream`）、`priv.Escalator` 与 `sim` 统一禁止将未审计/未签名的 `streams.Stdin` 或 `StdinPipe()` 拼接进 `PlanKindScript`（彻底删除 `io.MultiReader(scriptBody, userStdin)`），严防任意标准输入被远端解释器作为可执行脚本代码注入执行；
    - `muxstream` 服务端对脚本会话按需不建 `io.Pipe()`（传无类型 nil `inR`），对越权发送的非空 `SessMsgStdinData` 帧立即 fail-closed 关闭会话返回 `ports.ErrInvalidArgument`（0 死锁、0 `goleak`）；
