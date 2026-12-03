@@ -6,6 +6,7 @@
 //     全部经 //xops:canonicalhash 由 xopsvet/digestcover 在编译期静态验证 WriteCanonical 100% 全字段覆盖；
 //   - SealedConnectionPlan：不可变多跳 Merkle 链式连接计划，上游任意跳板变动均必然级联刷新全部下游
 //     HopDigest 与 PlanDigest，保障连接池缓存隔离与共享堡垒机前缀安全复用（INV-C1 / ADR-009）；
+//   - TargetPolicyBinding：目标调度槽位（SlotID）与授权策略主体集（PolicySubjects）的不可变单源投影；
 //   - ManagedHandle[K]：按封闭句柄类别 K 参数化的世代句柄（id、gen>=1、planDigest、binding、valid），
 //     零值失败关闭，阻断跨类别、陈旧世代或绑定漂移重放。
 package plan

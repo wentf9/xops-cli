@@ -251,6 +251,32 @@ func (o NodeOverrides) EvaluateBatch(baseThreshold, opRisk RiskLevel, nodeIDs ..
 	return acc
 }
 
+// EvaluateBinding 按 OperationBinding 的单目标/多目标语义对节点覆盖格求值（INV-E3 唯一真源）：
+// 无效覆盖格、无效绑定或非法风险/阈值严格失败关闭返回 *DecisionDeny；
+// NodeIDs 为空时委托 EvaluateNode(baseThreshold, opRisk, binding.NodeID())（允许单节点放宽）；
+// NodeIDs 非空时合并可选主 NodeID 与 NodeIDs 委托 EvaluateBatch（始终从全局阈值起步单调折叠）。
+func (o NodeOverrides) EvaluateBinding(baseThreshold, opRisk RiskLevel, binding OperationBinding) GuardrailDecision {
+	if !o.IsValid() {
+		return NewDecisionDenyWithCode("invalid_overrides", "node overrides set is uninitialized or invalid")
+	}
+	if !binding.IsValid() {
+		return NewDecisionDenyWithCode("invalid_binding", "operation binding is uninitialized or invalid")
+	}
+	if !baseThreshold.IsValid() || !opRisk.IsValid() {
+		return EvaluateThreshold(opRisk, baseThreshold)
+	}
+	if len(binding.nodeIDs) == 0 {
+		return o.EvaluateNode(baseThreshold, opRisk, binding.nodeID)
+	}
+	if binding.nodeID == "" {
+		return o.EvaluateBatch(baseThreshold, opRisk, binding.nodeIDs...)
+	}
+	all := make([]string, 0, len(binding.nodeIDs)+1)
+	all = append(all, binding.nodeID)
+	all = append(all, binding.nodeIDs...)
+	return o.EvaluateBatch(baseThreshold, opRisk, all...)
+}
+
 func decisionFromFloor(floor DecisionKind, opRisk RiskLevel) GuardrailDecision {
 	switch floor {
 	case DecisionKindAllow:

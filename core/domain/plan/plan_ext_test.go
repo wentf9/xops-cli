@@ -98,3 +98,35 @@ func TestExternalPlanContract(t *testing.T) {
 		t.Fatalf("外部包 ManagedHandle JSON 往返失败: err=%v", err)
 	}
 }
+
+// TestExternalTargetPolicyBindingContract 验证外部包调用 TargetPolicyBinding 派生、绑定与合并契约。
+func TestExternalTargetPolicyBindingContract(t *testing.T) {
+	ep, _ := netaddr.ParseEndpoint("192.0.2.99:22")
+	pol, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer(), option.UnsetOptionLayer())
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy 失败: %v", err)
+	}
+	user, _ := option.ParseUsername("ops")
+	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	hop, err := plan.NewHopSpecFromAuth(0, "prod-01", user, auth, pol)
+	if err != nil {
+		t.Fatalf("NewHopSpecFromAuth 失败: %v", err)
+	}
+	sealed, err := plan.SealConnectionPlan(hop)
+	if err != nil {
+		t.Fatalf("SealConnectionPlan 失败: %v", err)
+	}
+	tb, err := plan.DeriveTargetPolicyBinding("", sealed)
+	if err != nil || !tb.IsValid() || tb.SlotID() != "prod-01" || tb.GateNodeIDs() != nil {
+		t.Fatalf("外部包 DeriveTargetPolicyBinding 异常: tb=%+v err=%v", tb, err)
+	}
+	boundSpec, err := plan.BindPlanTarget(sealed, "", security.OperationBindingSpec{
+		Capability: security.CapabilityTunnel, Tool: "tunnel", Action: "start",
+	})
+	if err != nil || boundSpec.NodeID != "prod-01" || boundSpec.NodeIDs != nil {
+		t.Fatalf("外部包 BindPlanTarget 异常: spec=%+v err=%v", boundSpec, err)
+	}
+	if merged, err := plan.MergePolicySubjects(tb); err != nil || len(merged) != 1 || merged[0] != "prod-01" {
+		t.Fatalf("外部包 MergePolicySubjects 异常: merged=%v err=%v", merged, err)
+	}
+}

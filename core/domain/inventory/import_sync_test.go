@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -408,5 +409,101 @@ func TestSyncConflictsIdempotencyAndProfilePruneGuards(t *testing.T) {
 	idemRep, err := PlanImportWithOptions(existing, idemBundle, ImportPlanOptions{SyncMode: ImportSyncUpsert, SyncScope: scope})
 	if err != nil || idemRep.HasChanges() || idemRep.HasConflicts() || idemRep.UnchangedCount != 3 {
 		t.Fatalf("幂等 Upsert 期望 0 变更 0 冲突 3 Unchanged，实际 err=%v rep=%+v", err, idemRep)
+	}
+}
+
+func assertAffectedIDs(t *testing.T, got []NodeID, want []string) {
+	t.Helper()
+	actual := make([]string, len(got))
+	for i, id := range got {
+		actual[i] = id.String()
+	}
+	if !slices.Equal(actual, want) {
+		t.Fatalf("AffectedNodeIDs 期望 %v，实际 %v", want, actual)
+	}
+}
+
+func TestComputeImportPlanAddOnlyAffectedNodeIDs(t *testing.T) {
+	ep1, _ := netaddr.ParseEndpoint("10.80.0.1:22")
+	ep2, _ := netaddr.ParseEndpoint("10.80.0.2:22")
+	u, _ := option.ParseUsername("ops")
+	ag, _ := NewAuthAgent(algebraic.None[AgentSpec]())
+	alTaken, _ := ParseAlias("taken-alias")
+	mkN := func(id string, h HostID, ident IdentityID, al ...Alias) Node {
+		n, _ := NewNode(NodeSpec{ID: mustNodeIDTest(t, id), HostRef: h, IdentityRef: algebraic.Some(ident), Aliases: al, Origin: NewOriginManaged()})
+		return n
+	}
+	hKeep, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-keep"), Endpoint: ep1})
+	idKeep, _ := NewIdentity(IdentitySpec{ID: mustIdentIDTest(t, "id-keep"), User: u, Auth: ag})
+	nKeep, nAnchor := mkN("n-keep", hKeep.ID(), idKeep.ID()), mkN("n-anchor", hKeep.ID(), idKeep.ID(), alTaken)
+	existing, _ := NewGraph(GraphSpec{Hosts: []Host{hKeep}, Identities: []Identity{idKeep}, Nodes: []Node{nKeep, nAnchor}})
+
+	sameBundle, _ := NewImportBundle(ImportBundleSpec{SourceFormat: "openssh", Hosts: []Host{hKeep}, Identities: []Identity{idKeep}, Nodes: []Node{nKeep}})
+	if sameRes, err := ComputeImportPlan(existing, sameBundle, ImportPlanOptions{SyncMode: ImportSyncAddOnly}); err != nil {
+		t.Fatalf("ComputeImportPlan(AddOnly same): %v", err)
+	} else {
+		assertAffectedIDs(t, sameRes.AffectedNodeIDs, []string{})
+	}
+	hNew, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-new"), Endpoint: ep2})
+	bundle, err := NewImportBundle(ImportBundleSpec{
+		SourceFormat: "openssh", Hosts: []Host{hKeep, hNew}, Identities: []Identity{idKeep},
+		Nodes: []Node{mkN("z-add", hNew.ID(), idKeep.ID()), mkN("a-add", hNew.ID(), idKeep.ID()), nKeep, mkN("n-conflict", hNew.ID(), idKeep.ID(), alTaken)},
+	})
+	if err != nil {
+		t.Fatalf("NewImportBundle(addonly): %v", err)
+	}
+	res, err := ComputeImportPlan(existing, bundle, ImportPlanOptions{SyncMode: ImportSyncAddOnly})
+	if err != nil {
+		t.Fatalf("ComputeImportPlan(AddOnly): %v", err)
+	}
+	assertAffectedIDs(t, res.AffectedNodeIDs, []string{"a-add", "z-add"})
+}
+
+func TestComputeImportPlanSyncAffectedNodeIDsClosureAndRollback(t *testing.T) {
+	scopeKey := "/home/ops/.ssh/config"
+	scope := mustScopeOpt(t, "openssh", scopeKey)
+	ep1, _ := netaddr.ParseEndpoint("10.81.0.1:22")
+	ep2, _ := netaddr.ParseEndpoint("10.81.0.2:22")
+	uA, _ := option.ParseUsername("alice")
+	uB, _ := option.ParseUsername("bob")
+	ag, _ := NewAuthAgent(algebraic.None[AgentSpec]())
+	alH, _ := ParseAlias("anchor-h")
+	alN, _ := ParseAlias("anchor-n")
+	ss := func(ext string) algebraic.Option[SyncSource] { return mustSyncSrc(t, "openssh", scopeKey, ext, "") }
+	mkN := func(id string, h HostID, ident IdentityID, src algebraic.Option[SyncSource], al ...Alias) Node {
+		n, _ := NewNode(NodeSpec{ID: mustNodeIDTest(t, id), HostRef: h, IdentityRef: algebraic.Some(ident), Aliases: al, Origin: NewOriginManaged(), SyncSource: src})
+		return n
+	}
+	hAnchor, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-anchor"), Endpoint: ep1, Aliases: []Alias{alH}})
+	hStatic, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-static"), Endpoint: ep1, SyncSource: ss("h-static")})
+	hUpd, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-upd"), Endpoint: ep1, SyncSource: ss("h-upd")})
+	idStatic, _ := NewIdentity(IdentitySpec{ID: mustIdentIDTest(t, "id-static"), User: uA, Auth: ag, SyncSource: ss("id-static")})
+	idUpd, _ := NewIdentity(IdentitySpec{ID: mustIdentIDTest(t, "id-upd"), User: uA, Auth: ag, SyncSource: ss("id-upd")})
+	nAnchor := mkN("n-anchor", hAnchor.ID(), idStatic.ID(), algebraic.None[SyncSource](), alN)
+	nStay, nUpd := mkN("n-stay", hStatic.ID(), idStatic.ID(), ss("n-stay")), mkN("n-upd", hStatic.ID(), idStatic.ID(), ss("n-upd"))
+	nIndHost, nIndIdent := mkN("n-ind-host", hUpd.ID(), idStatic.ID(), ss("n-ind-host")), mkN("n-ind-ident", hStatic.ID(), idUpd.ID(), ss("n-ind-ident"))
+	existing, _ := NewGraph(GraphSpec{Hosts: []Host{hAnchor, hStatic, hUpd}, Identities: []Identity{idStatic, idUpd}, Nodes: []Node{nAnchor, nStay, nUpd, nIndHost, nIndIdent, mkN("n-prune", hStatic.ID(), idStatic.ID(), ss("n-prune"))}})
+
+	hUpdInc, _ := NewHost(HostSpec{ID: hUpd.ID(), Endpoint: ep2, SyncSource: ss("h-upd")})
+	hBadInc, _ := NewHost(HostSpec{ID: mustHostIDTest(t, "h-bad"), Endpoint: ep2, Aliases: []Alias{alH}, SyncSource: ss("h-bad")})
+	idUpdInc, _ := NewIdentity(IdentitySpec{ID: idUpd.ID(), User: uB, Auth: ag, SyncSource: ss("id-upd")})
+	nAdd := mkN("n-add", hStatic.ID(), idStatic.ID(), ss("n-add"))
+	bundle, err := NewImportBundle(ImportBundleSpec{
+		SourceFormat: "openssh", Hosts: []Host{hStatic, hUpdInc, hBadInc}, Identities: []Identity{idStatic, idUpdInc},
+		Nodes: []Node{nStay, mkN("n-upd", hStatic.ID(), idUpd.ID(), ss("n-upd")), nIndHost, nIndIdent, nAdd, mkN("n-rolled-alias", hStatic.ID(), idStatic.ID(), ss("n-rolled-alias"), alN), mkN("n-rolled-host", hBadInc.ID(), idStatic.ID(), ss("n-rolled-host"))},
+	})
+	if err != nil {
+		t.Fatalf("NewImportBundle(sync): %v", err)
+	}
+	res, err := ComputeImportPlan(existing, bundle, ImportPlanOptions{SyncMode: ImportSyncPrune, SyncScope: scope})
+	if err != nil || !hasImportConflict(res.Report, "node", "n-rolled-alias", "alias_collision:n-anchor") || !hasImportConflict(res.Report, "node", "n-rolled-host", "dangling_host_or_identity_ref") {
+		t.Fatalf("SyncPrune 回滚断言失败: err=%v entries=%+v", err, res.Report.Entries)
+	}
+	assertAffectedIDs(t, res.AffectedNodeIDs, []string{"n-add", "n-ind-host", "n-ind-ident", "n-prune", "n-upd"})
+	upsertBundle, _ := NewImportBundle(ImportBundleSpec{SourceFormat: "openssh", Hosts: []Host{hStatic}, Identities: []Identity{idStatic}, Nodes: []Node{nAdd}})
+	if upRes, err := ComputeImportPlan(existing, upsertBundle, ImportPlanOptions{SyncMode: ImportSyncUpsert, SyncScope: scope}); err != nil {
+		t.Fatalf("ComputeImportPlan(SyncUpsert): %v", err)
+	} else {
+		assertAffectedIDs(t, upRes.AffectedNodeIDs, []string{"n-add"})
 	}
 }

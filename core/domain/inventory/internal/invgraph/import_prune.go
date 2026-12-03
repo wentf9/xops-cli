@@ -240,19 +240,62 @@ func ExecutePhaseOneNodePrune[N any, K comparable](
 	return pruned
 }
 
-// CollectAffectedNodeKeys 汇总全部直接更新/裁剪及间接引用已更新 Host/Identity 的现有节点主键并按 cmpKey 排序。
+// CollectCommittedAddKeys 从终态待决同步操作切片中收集全部未回滚的新增实体主键集合。
+func CollectCommittedAddKeys[T any, K comparable](pending []PendingSyncOp[T, K]) map[K]bool {
+	var out map[K]bool
+	for i := range pending {
+		if pending[i].IsAdd && !pending[i].Rolled {
+			if out == nil {
+				out = make(map[K]bool)
+			}
+			out[pending[i].Key] = true
+		}
+	}
+	return out
+}
+
+// CollectMatchingKeys 从 items 中收集所有满足 match 的实体主键，严格去重并按 cmpKey 排序；无命中时返回 nil。
+func CollectMatchingKeys[T any, K comparable](items []T, keyOf func(T) K, match func(T) bool, cmpKey func(K, K) int) []K {
+	var seen map[K]bool
+	var out []K
+	for _, item := range items {
+		if !match(item) {
+			continue
+		}
+		k := keyOf(item)
+		if seen == nil {
+			seen = make(map[K]bool)
+		}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, cmpKey)
+	return out
+}
+
+func addTrueKeys[K comparable](dst map[K]bool, sets ...map[K]bool) {
+	for _, set := range sets {
+		for k, ok := range set {
+			if ok {
+				dst[k] = true
+			}
+		}
+	}
+}
+
+// CollectAffectedNodeKeys 汇总全部新增、直接更新/裁剪及间接引用已更新 Host/Identity 的受影响节点主键，严格去重并按 cmpKey 排序。
 func CollectAffectedNodeKeys[N any, NK, HK, IK comparable](
 	existingNodes []N, keyOf func(N) NK, hostOf func(N) HK,
 	directIdentOf func(N) (IK, bool), effIdentOf func(N) (IK, bool), cmpKey func(NK, NK) int,
-	updH map[HK]bool, updI map[IK]bool, updN, prunedN map[NK]bool,
+	updH map[HK]bool, updI map[IK]bool, addedN, updN, prunedN map[NK]bool,
 ) []NK {
-	aff := make(map[NK]bool, len(updN)+len(prunedN))
-	for id := range updN {
-		aff[id] = true
-	}
-	for id := range prunedN {
-		aff[id] = true
-	}
+	aff := make(map[NK]bool, len(addedN)+len(updN)+len(prunedN))
+	addTrueKeys(aff, addedN, updN, prunedN)
 	for _, n := range existingNodes {
 		nk := keyOf(n)
 		if updH[hostOf(n)] {

@@ -21,7 +21,7 @@ type ImportPlanOptions struct {
 	MergePolicy       algebraic.Option[ImportMergePolicy] // 可选显式合并策略；None 时按格式自动选择（csv 同步原生列，其余保留人工字段）
 }
 
-// ImportPlanResult 承载 ComputeImportPlan 产出的确定性报告、合并后资产切片及受影响现有节点列表（供 ApplyImport 门控校验）。
+// ImportPlanResult 承载 ComputeImportPlan 产出的确定性报告、合并后资产切片及全部受影响节点列表（含新增、更新、裁剪及间接引用节点，供 ApplyImport 门控校验）。
 type ImportPlanResult struct {
 	Report          ImportReport
 	Hosts           []Host
@@ -39,7 +39,7 @@ func PlanImportWithOptions(existing Graph, bundle ImportBundle, opts ImportPlanO
 	return res.Report, nil
 }
 
-// ComputeImportPlan 执行与 PlanImportWithOptions 同源的声明式合并规划，同时产出合并后资产切片与直接/间接变更节点列表。
+// ComputeImportPlan 执行与 PlanImportWithOptions 同源的声明式合并规划，同时产出合并后资产切片与完整受影响节点闭包（新增/更新/裁剪/间接引用）。
 func ComputeImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanOptions) (ImportPlanResult, error) {
 	scope, mergePol, maxDepth, err := validateImportPlanInputs(existing, bundle, opts)
 	if err != nil {
@@ -102,14 +102,20 @@ func bundleSourcesMatchScope(b ImportBundle, scope SyncScope) bool {
 
 func computeAddOnlyImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanOptions, maxDepth int) ImportPlanResult {
 	report := ImportReport{SourceFormat: bundle.sourceFormat, Warnings: bundle.Warnings()}
-	addedH, addedI := make(map[string]bool), make(map[string]bool)
+	addedH, addedI, addedN := make(map[string]bool), make(map[string]bool), make(map[string]bool)
 	emit := func(d invgraph.ImportEntryData) {
 		act := mapImportAction(d.Action)
 		appendImportEntry(&report, ImportEntry{AssetKind: d.AssetKind, AssetID: d.AssetID, Action: act, Reason: d.Reason})
-		if act == ImportActionAdd && d.AssetKind == "host" {
+		if act != ImportActionAdd {
+			return
+		}
+		switch d.AssetKind {
+		case "host":
 			addedH[d.AssetID] = true
-		} else if act == ImportActionAdd && d.AssetKind == "identity" {
+		case "identity":
 			addedI[d.AssetID] = true
+		case "node":
+			addedN[d.AssetID] = true
 		}
 	}
 	availH := invgraph.ClassifyHostImport(existing.hosts, bundle.hosts, Host.ID, HostID.String, func(h Host) []string { return aliasStrings(h.aliases) }, Host.Equal, emit)
@@ -122,7 +128,8 @@ func computeAddOnlyImportPlan(existing Graph, bundle ImportBundle, opts ImportPl
 	hosts := invgraph.AppendAddedSorted(existing.hosts, bundle.hosts, func(h Host) bool { return addedH[h.id.String()] }, func(a, b Host) int { return a.id.Compare(b.id) })
 	idents := invgraph.AppendAddedSorted(existing.identities, bundle.identities, func(i Identity) bool { return addedI[i.id.String()] }, func(a, b Identity) int { return a.id.Compare(b.id) })
 	slices.SortFunc(mergedNodes, func(a, b Node) int { return a.id.Compare(b.id) })
-	return ImportPlanResult{Report: report, Hosts: hosts, Identities: idents, Nodes: mergedNodes}
+	aff := invgraph.CollectMatchingKeys(bundle.nodes, Node.ID, func(n Node) bool { return addedN[n.id.String()] }, NodeID.Compare)
+	return ImportPlanResult{Report: report, Hosts: hosts, Identities: idents, Nodes: mergedNodes, AffectedNodeIDs: aff}
 }
 
 func computeSyncImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanOptions, scope SyncScope, pol ImportMergePolicy, maxDepth int) ImportPlanResult {
@@ -169,8 +176,9 @@ func computeSyncImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanO
 	fIdents := invgraph.MapValuesSorted(idents, func(a, b Identity) int { return a.id.Compare(b.id) })
 	fNodes := invgraph.MapValuesSorted(nodes, func(a, b Node) int { return a.id.Compare(b.id) })
 	finalizeImportReport(existing, bundle, opts, fNodes, maxDepth, &report)
+	addedN := invgraph.CollectCommittedAddKeys(nPend)
 	aff := invgraph.CollectAffectedNodeKeys(existing.nodes, Node.ID, Node.HostRef,
-		func(n Node) (IdentityID, bool) { return n.identityRef.Get() }, existing.EffectiveNodeIdentity, NodeID.Compare, updH, updI, updN, prunedN)
+		func(n Node) (IdentityID, bool) { return n.identityRef.Get() }, existing.EffectiveNodeIdentity, NodeID.Compare, updH, updI, addedN, updN, prunedN)
 	return ImportPlanResult{Report: report, Hosts: fHosts, Identities: fIdents, Nodes: fNodes, AffectedNodeIDs: aff}
 }
 
