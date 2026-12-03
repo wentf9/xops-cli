@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"unicode"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
@@ -31,10 +30,11 @@ var (
 //   - DNS-over-HTTPS（默认端口 443，默认路径 /dns-query）："https://dns.quad9.net/dns-query"、"https://1.1.1.1/dns-query"
 //
 // 安全不变量：
-//   - 严禁明文 http://、userinfo@ 凭据、查询参数 ?、空白与控制字符；
+//   - 严禁明文 http://、userinfo@ 凭据、查询参数 ?、非法 UTF-8、空白、控制字符、Unicode 格式/双向控制字符（Cf）及行/段分隔符；
+//   - 显式端口统一经 netaddr.ParsePort 校验（值域 [1, 65535] 且严禁前导零）；
 //   - DoT/DoH 严禁携带 IPv6 %zone 区段标识（防 TLS SNI/IP SAN 校验失配与无效 DoH URL）；
 //   - #sni 仅允许用于 tls://，且必须为合法 DNS 域名（禁空、禁 IP、禁通配符）；
-//   - 路径仅允许用于 https://，必须以 '/' 开头，严格校验 %XX 转义并禁止原始或解码后的 ".." 段及转义分隔/控制字符。
+//   - 路径仅允许用于 https://，必须以 '/' 开头，对原始路径及 %XX 解码结果双重执行文本安全校验，禁止 "."/".." 穿越段及原始或解码后的分隔/空白/控制/Cf 字符。
 //
 //xops:opaque
 //xops:failclosed
@@ -49,7 +49,7 @@ type ServerSpec struct {
 
 // ParseServerSpec 解析并规范化单条自定义 DNS 服务器规格。
 func ParseServerSpec(raw string) (ServerSpec, error) {
-	if raw == "" || len(raw) > maxServerSpecLen || hasWhitespaceOrControl(raw) {
+	if raw == "" || len(raw) > maxServerSpecLen || netaddr.HasForbiddenTextChar(raw) {
 		return ServerSpec{}, invalidServerErr(raw)
 	}
 	transport, rest, err := parseServerScheme(raw)
@@ -141,7 +141,7 @@ func splitAndValidateDoHPath(rest string, transport TransportKind, raw string) (
 }
 
 func validateDoHPath(path, raw string) error {
-	if len(path) == 0 || len(path) > maxDoHPathLen || path[0] != '/' {
+	if len(path) == 0 || len(path) > maxDoHPathLen || path[0] != '/' || netaddr.HasForbiddenTextChar(path) {
 		return invalidServerErr(raw)
 	}
 	for seg := range strings.SplitSeq(path[1:], "/") {
@@ -152,16 +152,17 @@ func validateDoHPath(path, raw string) error {
 	return nil
 }
 
-// isValidDoHPathSegment 校验单段 DoH 路径：拒绝原始或百分号解码后的 ".." 穿越段、非法 %XX 转义及转义后的分隔/控制字符。
+// isValidDoHPathSegment 校验单段 DoH 路径：对原始段与百分号解码结果双重调用 netaddr.HasForbiddenTextChar，
+// 拒绝 "."/".." 穿越段、非法 %XX 转义以及原始或解码后的分隔、空白、控制与 Unicode 格式字符（Cf）。
 func isValidDoHPathSegment(seg string) bool {
-	if seg == ".." || strings.ContainsAny(seg, "\\?#") {
+	if netaddr.HasForbiddenTextChar(seg) || seg == "." || seg == ".." || strings.ContainsAny(seg, "/\\?#") {
 		return false
 	}
 	if !strings.ContainsRune(seg, '%') {
 		return true
 	}
 	decoded, ok := decodePercentSegment(seg)
-	if !ok || decoded == ".." {
+	if !ok || netaddr.HasForbiddenTextChar(decoded) || decoded == "." || decoded == ".." {
 		return false
 	}
 	return !strings.ContainsAny(decoded, "/\\?#")
@@ -182,14 +183,14 @@ func decodePercentSegment(seg string) (string, bool) {
 		if !ok1 || !ok2 {
 			return "", false
 		}
-		v := (hi << 4) | lo
-		if v < 0x20 || v == 0x7f {
-			return "", false
-		}
-		buf = append(buf, v)
+		buf = append(buf, (hi<<4)|lo)
 		i += 2
 	}
-	return string(buf), true
+	decoded := string(buf)
+	if netaddr.HasForbiddenTextChar(decoded) {
+		return "", false
+	}
+	return decoded, true
 }
 
 func fromHexByte(c byte) (byte, bool) {
@@ -217,9 +218,9 @@ func parseServerHostPort(authority string, defaultPort uint16, raw string) (neta
 		return parseBracketedServerHostPort(authority, defaultPort, raw)
 	}
 	if hostStr, portStr, hasColon := strings.Cut(authority, ":"); hasColon {
-		port, err := parseStrictPort(portStr, raw)
+		port, err := netaddr.ParsePort(portStr)
 		if err != nil {
-			return zeroVal[netaddr.CanonicalHost](), 0, err
+			return zeroVal[netaddr.CanonicalHost](), 0, invalidServerErr(raw)
 		}
 		ch, err := netaddr.ParseCanonicalHost(hostStr)
 		if err != nil {
@@ -251,27 +252,11 @@ func parseBracketedServerHostPort(authority string, defaultPort uint16, raw stri
 	if !strings.HasPrefix(tail, ":") {
 		return zeroVal[netaddr.CanonicalHost](), 0, invalidServerErr(raw)
 	}
-	port, err := parseStrictPort(tail[1:], raw)
+	port, err := netaddr.ParsePort(tail[1:])
 	if err != nil {
-		return zeroVal[netaddr.CanonicalHost](), 0, err
+		return zeroVal[netaddr.CanonicalHost](), 0, invalidServerErr(raw)
 	}
 	return ch, port, nil
-}
-
-func parseStrictPort(portStr, raw string) (uint16, error) {
-	if portStr == "" || len(portStr) > 5 {
-		return 0, invalidServerErr(raw)
-	}
-	for i := range len(portStr) {
-		if portStr[i] < '0' || portStr[i] > '9' {
-			return 0, invalidServerErr(raw)
-		}
-	}
-	v, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil || v == 0 {
-		return 0, invalidServerErr(raw)
-	}
-	return uint16(v), nil
 }
 
 func defaultPortForTransport(t TransportKind) uint16 {
@@ -283,15 +268,6 @@ func defaultPortForTransport(t TransportKind) uint16 {
 	default:
 		return DefaultPortUDPOrTCP
 	}
-}
-
-func hasWhitespaceOrControl(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
 }
 
 func invalidServerErr(raw string) error {

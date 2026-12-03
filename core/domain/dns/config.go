@@ -47,21 +47,19 @@ func (r RouteRule) IsZero() bool          { return !r.IsValid() }
 func (r RouteRule) Domains() []string     { return pickIf(r.IsValid(), slices.Clone(r.domains), nil) }
 func (r RouteRule) Servers() []ServerSpec { return pickIf(r.IsValid(), slices.Clone(r.servers), nil) }
 
-// MatchDomain 返回与规范主机名 host 按标签边界匹配的最长域名后缀及长度；未命中返回 ("", 0)。
+// MatchDomain 返回与规范主机名 host 按标签边界匹配的最长域名后缀及长度；未命中或 host 畸形返回 ("", 0)。
 func (r RouteRule) MatchDomain(host string) (string, int) {
 	if !r.IsValid() {
 		return "", 0
 	}
-	h := normalizeLookupDomain(host)
-	if h == "" {
+	h, ok := normalizeMatchDomain(host)
+	if !ok {
 		return "", 0
 	}
 	best := ""
 	for _, dom := range r.domains {
-		if h == dom || strings.HasSuffix(h, "."+dom) {
-			if len(dom) > len(best) {
-				best = dom
-			}
+		if (h == dom || strings.HasSuffix(h, "."+dom)) && len(dom) > len(best) {
+			best = dom
 		}
 	}
 	return best, len(best)
@@ -237,8 +235,13 @@ func normalizeDomainListPreserveOrder(raw []string, sentinel error, field string
 	return out, nil
 }
 
+const (
+	maxMatchDomainLen = 253
+	maxMatchLabelLen  = 63
+)
+
 func normalizeDNSZoneName(raw string, sentinel error, field string) (string, error) {
-	if raw == "" || hasWhitespaceOrControl(raw) {
+	if raw == "" || netaddr.HasForbiddenTextChar(raw) {
 		return "", domi18n.EF(sentinel, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", field), domi18n.BoundStr("value", raw))
 	}
 	trimmed := strings.TrimSuffix(raw, ".")
@@ -252,9 +255,57 @@ func normalizeDNSZoneName(raw string, sentinel error, field string) (string, err
 	return ch.String(), nil
 }
 
-func normalizeLookupDomain(host string) string {
-	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return h
+// normalizeMatchDomain 以纯字符与标签扫描严格校验并规范化用于路由匹配的域名：
+// 拒绝空串、非法文本字符（非 UTF-8/空白/控制/Cf/行分隔符）、前导 '.'、中间 '..'、多尾点、
+// 空标签、超 63B 标签、超 253B 总长、首尾 '-' 及非法标签字符，并折叠为 ASCII 小写无尾点形式。
+func normalizeMatchDomain(host string) (string, bool) {
+	if host == "" || netaddr.HasForbiddenTextChar(host) {
+		return "", false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > maxMatchDomainLen || trimmed[0] == '.' || trimmed[len(trimmed)-1] == '.' {
+		return "", false
+	}
+	buf := make([]byte, len(trimmed))
+	start := 0
+	for i := 0; i <= len(trimmed); i++ {
+		if i < len(trimmed) && trimmed[i] != '.' {
+			continue
+		}
+		if !writeNormalizedMatchLabel(buf[start:i], trimmed[start:i]) {
+			return "", false
+		}
+		if i < len(trimmed) {
+			buf[i] = '.'
+		}
+		start = i + 1
+	}
+	return string(buf), true
+}
+
+func writeNormalizedMatchLabel(dst []byte, label string) bool {
+	if len(label) == 0 || len(label) > maxMatchLabelLen || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		folded, ok := foldDNSLabelByte(label[i])
+		if !ok {
+			return false
+		}
+		dst[i] = folded
+	}
+	return true
+}
+
+func foldDNSLabelByte(c byte) (byte, bool) {
+	switch {
+	case c >= 'A' && c <= 'Z':
+		return c + ('a' - 'A'), true
+	case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-':
+		return c, true
+	default:
+		return 0, false
+	}
 }
 
 func (c Config) IsValid() bool {
@@ -319,14 +370,7 @@ func (c Config) WithOverrideServers(rawSpecs []string) (Config, error) {
 		}
 		parsed = append(parsed, s)
 	}
-	return NewConfig(ConfigSpec{
-		Servers:          parsed,
-		Routes:           nil,
-		SearchDomains:    base.SearchDomains(),
-		Timeout:          algebraic.Some(base.Timeout()),
-		FallbackToSystem: base.FallbackToSystem(),
-		TrustAD:          base.TrustAD(),
-	})
+	return base.WithOverrideServerSpecs(parsed)
 }
 
 // Equal 执行值语义相等判定；任一无效恒返回 false。

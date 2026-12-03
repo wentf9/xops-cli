@@ -61,7 +61,7 @@ func (k HostKind) String() string {
 //   - DNS 主机名遵循 RFC 1123 并折叠为 ASCII 小写，且末段标签强制包含至少一个 ASCII 字母并拒绝
 //     POSIX/WinSock inet_aton 十六进制 IPv4 形式（0x[0-9a-f]+），彻底阻断 "999.999.999.999"、"127.1"、
 //     "0177.0.0.1"、"0x7f000001"、"0x7f.0.0.0x1" 等畸形数字伪装主机名绕过 IP 解析；
-//   - 严禁静默裁剪首尾空白，任何空白、控制字符或 Unicode 行分隔符一律失败关闭拒绝；
+//   - 严禁静默裁剪首尾空白，任何非法 UTF-8、空白、控制字符、Unicode 格式/双向控制字符（Cf）或行/段分隔符一律失败关闭拒绝；
 //   - 零值恒无效（IsValid() == false），且 Equal 对无效值恒返回 false。
 //
 //xops:opaque
@@ -87,7 +87,7 @@ func CanonicalHostFromAddr(addr netip.Addr) (CanonicalHost, error) {
 }
 
 // ParseCanonicalHost 校验并规范化输入主机字符串（支持 IPv4、裸 IPv6、方括号包裹的 [IPv6] 与 RFC 1123 主机名）。
-// 方括号仅允许包裹合法 IPv6 字面量（禁止 [192.0.2.1] 或 [example.com]）；拒绝一切空白与控制字符。
+// 方括号仅允许包裹合法 IPv6 字面量（禁止 [192.0.2.1] 或 [example.com]）；拒绝一切非法 UTF-8、空白、控制字符、Unicode 格式字符（Cf）与行/段分隔符。
 func ParseCanonicalHost(raw string) (CanonicalHost, error) {
 	if raw == "" {
 		return CanonicalHost{}, domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "host"))
@@ -289,16 +289,22 @@ func (h *CanonicalHost) UnmarshalText(text []byte) error {
 	return nil
 }
 
-func hasForbiddenHostChar(s string) bool {
+// HasForbiddenTextChar 报告文本 s 是否包含非法 UTF-8 字节序列或危险文本字符
+// （任意空白字符、控制字符、Unicode 格式/双向控制字符 Cf 以及行/段分隔符 U+2028/U+2029）。
+func HasForbiddenTextChar(s string) bool {
 	if !utf8.ValidString(s) {
 		return true
 	}
 	for _, r := range s {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\u2028' || r == '\u2029' {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
 			return true
 		}
 	}
 	return false
+}
+
+func hasForbiddenHostChar(s string) bool {
+	return HasForbiddenTextChar(s)
 }
 
 func validateAndFoldRFC1123Hostname(raw string) (string, error) {

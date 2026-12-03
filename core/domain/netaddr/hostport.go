@@ -79,16 +79,16 @@ func buildHostPort(hostPart, portPart string) (HostPort, error) {
 	if err != nil {
 		return HostPort{}, domi18n.WrapSentinel(ErrInvalidHostPort, err)
 	}
-	port, err := parseStrictPort(portPart)
+	port, err := ParsePort(portPart)
 	if err != nil {
 		return HostPort{}, domi18n.WrapSentinel(ErrInvalidHostPort, err)
 	}
 	return HostPort{host: host, port: port}, nil
 }
 
-// parseStrictPort 严格解析十进制端口号：仅接受无前导零的纯 ASCII 数字，且值必须落于 [1, 65535]。
-// 拒绝 "0"、"022"（阻断八进制歧义）、"+22"、"-1" 与非 ASCII 数字。
-func parseStrictPort(raw string) (uint16, error) {
+// ParsePort 严格解析十进制端口号：仅接受无前导零的纯 ASCII 数字，且值必须落于 [1, 65535]。
+// 拒绝 ""、"0"、"022"（阻断八进制歧义）、"+22"、"-1"、"65536" 及任何非 ASCII 数字，失败统一返回包装 ErrInvalidPort 的错误。
+func ParsePort(raw string) (uint16, error) {
 	if raw == "" {
 		return 0, domi18n.EF(ErrInvalidPort, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "port"))
 	}

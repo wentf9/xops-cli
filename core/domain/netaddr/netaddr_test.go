@@ -406,6 +406,24 @@ func FuzzParseEndpoint(f *testing.F) {
 	})
 }
 
+func FuzzParsePort(f *testing.F) {
+	for _, seed := range []string{"1", "22", "53", "65535", "", "0", "022", "+22", "-1", "65536"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		port, err := ParsePort(raw)
+		if err != nil {
+			if port != 0 || !errors.Is(err, ErrInvalidPort) {
+				t.Fatalf("ParsePort(%q) 错误或返回值异常: port=%d err=%v", raw, port, err)
+			}
+			return
+		}
+		if port == 0 || raw == "" || raw[0] == '0' {
+			t.Fatalf("ParsePort(%q) = %d 违反严格端口不变量", raw, port)
+		}
+	})
+}
+
 func maxValidHostname253() string {
 	l63 := strings.Repeat("a", 63)
 	l61 := strings.Repeat("b", 61)
