@@ -1,7 +1,6 @@
 package tuiform
 
 import (
-	"net"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -23,7 +22,7 @@ func (f *NodeForm) BuildBundle() (NodeBundle, error) {
 	if err != nil {
 		return NodeBundle{}, err
 	}
-	ep, err := netaddr.ParseEndpoint(normalizeEndpointInput(f.values[NodeFieldEndpoint]))
+	ep, err := netaddr.ParseEndpoint(strings.TrimSpace(f.values[NodeFieldEndpoint]))
 	if err != nil {
 		return NodeBundle{}, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "endpoint"))
 	}
@@ -252,7 +251,7 @@ func (f *NodeForm) finalizeBundleFlags(
 	authTouched := !f.isEdit || (curUser != "" && (f.values[NodeFieldAuthMode] != f.origValues[NodeFieldAuthMode] ||
 		strings.TrimSpace(f.values[NodeFieldCredential]) != strings.TrimSpace(f.origValues[NodeFieldCredential])))
 	privTouched := !f.isEdit || f.values[NodeFieldPrivilege] != f.origValues[NodeFieldPrivilege]
-	hostChanged := !f.isEdit || normalizeEndpointInput(f.values[NodeFieldEndpoint]) != normalizeEndpointInput(f.origValues[NodeFieldEndpoint])
+	hostChanged := !f.isEdit || !endpointsInputEqual(f.values[NodeFieldEndpoint], f.origValues[NodeFieldEndpoint])
 	identChanged := !f.isEdit || authTouched || curUser != origUser
 	profilesTouched := !f.isEdit || !slices.Equal(SplitCSV(f.values[NodeFieldProfiles]), SplitCSV(f.origValues[NodeFieldProfiles]))
 	var origNodeOpt algebraic.Option[inventory.NodeID]
@@ -316,17 +315,6 @@ func ParseOptionalRevision(raw string) algebraic.Option[engine.Revision] {
 		return algebraic.None[engine.Revision]()
 	}
 	return algebraic.Some(rev)
-}
-
-func normalizeEndpointInput(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if _, _, err := net.SplitHostPort(s); err == nil {
-		return s
-	}
-	return net.JoinHostPort(strings.Trim(s, "[]"), "22")
 }
 
 func splitGroupTag(tags []string) (group string, rest []string) {

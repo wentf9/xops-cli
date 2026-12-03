@@ -204,7 +204,7 @@ func (f *NodeForm) ProbeTarget() string {
 	if f.isEdit && strings.TrimSpace(f.origNodeID) != "" && !f.isProbeTargetDirty() {
 		return strings.TrimSpace(f.origNodeID)
 	}
-	ep := normalizeEndpointInput(f.values[NodeFieldEndpoint])
+	ep := formatProbeEndpoint(f.values[NodeFieldEndpoint])
 	if ep == "" {
 		return nodeID
 	}
@@ -216,7 +216,7 @@ func (f *NodeForm) ProbeTarget() string {
 }
 
 func (f *NodeForm) isProbeTargetDirty() bool {
-	return normalizeEndpointInput(f.values[NodeFieldEndpoint]) != normalizeEndpointInput(f.origValues[NodeFieldEndpoint]) ||
+	return !endpointsInputEqual(f.values[NodeFieldEndpoint], f.origValues[NodeFieldEndpoint]) ||
 		strings.TrimSpace(f.values[NodeFieldUser]) != strings.TrimSpace(f.origValues[NodeFieldUser])
 }
 
@@ -303,8 +303,8 @@ func (f *NodeForm) tryLiveSyncDerivedNodeID() {
 	if err != nil {
 		return
 	}
-	oldEP, err1 := netaddr.ParseEndpoint(normalizeEndpointInput(f.origValues[NodeFieldEndpoint]))
-	newEP, err2 := netaddr.ParseEndpoint(normalizeEndpointInput(f.values[NodeFieldEndpoint]))
+	oldEP, err1 := netaddr.ParseEndpoint(strings.TrimSpace(f.origValues[NodeFieldEndpoint]))
+	newEP, err2 := netaddr.ParseEndpoint(strings.TrimSpace(f.values[NodeFieldEndpoint]))
 	oldU, err3 := option.ParseUsername(strings.TrimSpace(f.origValues[NodeFieldUser]))
 	newU, err4 := option.ParseUsername(strings.TrimSpace(f.values[NodeFieldUser]))
 	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {

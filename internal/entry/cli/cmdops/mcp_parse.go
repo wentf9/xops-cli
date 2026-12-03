@@ -159,16 +159,29 @@ func applyMCPEndpointOrAuthFlag(name, val string, o *mcpcmd.LaunchOptions) (bool
 		o.ArtifactRoot = algebraic.Some(d)
 		return true, nil
 	case "allowed-origin":
-		o.HTTPAllowedOrigins = append(o.HTTPAllowedOrigins, clikit.SplitCSV(val)...)
-		o.HTTPAllowedOriginsSet = true
-		return true, nil
+		return true, appendOptionalCSVAllowlist("--allowed-origin", val, &o.HTTPAllowedOrigins, &o.HTTPAllowedOriginsSet)
 	case "allowed-host":
-		o.HTTPAllowedHosts = append(o.HTTPAllowedHosts, clikit.SplitCSV(val)...)
-		o.HTTPAllowedHostsSet = true
-		return true, nil
+		return true, appendOptionalCSVAllowlist("--allowed-host", val, &o.HTTPAllowedHosts, &o.HTTPAllowedHostsSet)
 	default:
 		return false, nil
 	}
+}
+
+// appendOptionalCSVAllowlist 解析可显式置空（仅精确空串 "" 用于清空 YAML 白名单）的严格 CSV 白名单标志；
+// 任意非空输入（含纯空白、纯逗号或空项如 "a,,b"）一律经 clikit.ParseNonEmptyCSV 失败关闭拒绝。
+func appendOptionalCSVAllowlist(flagName, val string, dst *[]string, setFlag *bool) error {
+	if val == "" {
+		*dst = nil
+		*setFlag = true
+		return nil
+	}
+	items, err := clikit.ParseNonEmptyCSV(flagName, val)
+	if err != nil {
+		return err
+	}
+	*dst = append(*dst, items...)
+	*setFlag = true
+	return nil
 }
 
 func applyMCPLimitFlag(name, val, rawTok string, o *mcpcmd.LaunchOptions) error {

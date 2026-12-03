@@ -6,6 +6,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -13,48 +14,129 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// splitSCPEndpoint 区分远端 `[user@]host:[path]` 与本地路径：
-//   - 保护 Windows 盘符路径（`C:\...`、盘符相对 `C:foo` 与大写 `C:/...`）不被误判为远端主机；
-//   - 允许小写单字母别名搭配远端绝对路径（如 `a:/tmp/file`）按远端主机解析；
-//   - 支持 OpenSSH 标准空路径写法 `user@host:`（自动规约为远端家目录相对路径 "."）。
-func splitSCPEndpoint(raw string) (host, remotePath string, isRemote bool) {
-	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) >= 2 && isASCIIAlpha(trimmed[0]) && trimmed[1] == ':' {
-		if len(trimmed) == 2 || trimmed[2] != '/' || (trimmed[0] >= 'A' && trimmed[0] <= 'Z') {
-			return "", "", false
-		}
-	}
-	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") {
-		return "", "", false
-	}
-	if idx := findRemoteColon(trimmed); idx > 0 {
-		if idx+1 == len(trimmed) {
-			return trimmed[:idx], ".", true
-		}
-		return trimmed[:idx], trimmed[idx+1:], true
-	}
-	return "", "", false
+type scpRoute struct {
+	srcHost     string
+	srcRemote   string
+	dstHost     string
+	dstRemote   string
+	srcIsRemote bool
+	dstIsRemote bool
 }
 
-func findRemoteColon(s string) int {
-	inBracket := false
-	for i := range len(s) {
-		switch s[i] {
-		case '[':
-			inBracket = true
-		case ']':
-			inBracket = false
-		case '/', '\\':
-			if !inBracket {
-				return -1
-			}
-		case ':':
-			if !inBracket {
-				return i
-			}
+func resolveSCPRoute(parsed scpArgs) (scpRoute, error) {
+	srcHost, srcRemote, srcIsRemote, err := splitSCPEndpoint(parsed.srcRaw)
+	if err != nil {
+		return scpRoute{}, err
+	}
+	dstHost, dstRemote, dstIsRemote, err := splitSCPEndpoint(parsed.dstRaw)
+	if err != nil {
+		return scpRoute{}, err
+	}
+	if err := validateSCPRoute(parsed, srcIsRemote, dstIsRemote); err != nil {
+		return scpRoute{}, err
+	}
+	return scpRoute{
+		srcHost:     srcHost,
+		srcRemote:   srcRemote,
+		dstHost:     dstHost,
+		dstRemote:   dstRemote,
+		srcIsRemote: srcIsRemote,
+		dstIsRemote: dstIsRemote,
+	}, nil
+}
+
+// splitSCPEndpoint 区分远端 `[managed:][user@]host:[path]` 与本地路径，并严格拦截畸形/歧义远端规格：
+//   - 保护 Windows 盘符路径（`C:\...`、盘符相对 `C:foo` 与大写 `C:/...`）及显式本地前缀（`/`、`./`、`../`、`\`）不被误判为远端主机；
+//   - 允许小写单字母别名搭配远端绝对路径（如 `a:/tmp/file`）按远端主机解析；
+//   - 复用同包无括号 IPv6 与方括号校验，失败关闭返回 ErrUsage 拦截 `2001:db8::1:/tmp/a`、`2001:db8::/tmp/a`、`[::1:/tmp`、`[10.0.0.1]:/tmp`、`[::1]/tmp`、`user@:/tmp`；
+//   - 支持 OpenSSH 标准空路径写法 `user@host:` 与 `[::1]:`（自动规约为远端家目录相对路径 "."）。
+func splitSCPEndpoint(raw string) (host, remotePath string, isRemote bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if isExplicitLocalSCPPath(trimmed) || firstPathSepBeforeColonOrBracket(trimmed) {
+		return "", "", false, nil
+	}
+	nsPrefix, body := stripSCPNamespacePrefix(trimmed)
+	userPrefix, afterUser := splitSFTPUserPrefix(body)
+	prefix := nsPrefix + userPrefix
+	if strings.HasPrefix(afterUser, "[") {
+		return splitSCPBracketedEndpoint(trimmed, nsPrefix, prefix, afterUser)
+	}
+	return splitSCPUnbracketedEndpoint(trimmed, nsPrefix, prefix, afterUser)
+}
+
+func isExplicitLocalSCPPath(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+		if len(s) == 2 || s[2] != '/' || (s[0] >= 'A' && s[0] <= 'Z') {
+			return true
 		}
 	}
-	return -1
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, `\`)
+}
+
+// firstPathSepBeforeColonOrBracket 报告 s 是否在任何 ':' 或 '[' 之前先出现路径分隔符 '/' 或 '\'（即明确为相对本地路径）。
+func firstPathSepBeforeColonOrBracket(s string) bool {
+	for i := range len(s) {
+		switch s[i] {
+		case '/', '\\':
+			return true
+		case ':', '[':
+			return false
+		}
+	}
+	return false
+}
+
+func stripSCPNamespacePrefix(s string) (prefix, body string) {
+	if rest, ok := strings.CutPrefix(s, "managed:"); ok && rest != "" && !strings.HasPrefix(rest, "/") {
+		return "managed:", rest
+	}
+	return "", s
+}
+
+func splitSCPBracketedEndpoint(raw, nsPrefix, prefix, afterUser string) (string, string, bool, error) {
+	closeIdx := strings.IndexByte(afterUser, ']')
+	if closeIdx < 0 {
+		if nsPrefix != "" || strings.Contains(afterUser, ":") {
+			return "", "", false, invalidTargetErr(raw)
+		}
+		return "", "", false, nil
+	}
+	bracketHost := afterUser[:closeIdx+1]
+	tail := afterUser[closeIdx+1:]
+	if strings.HasPrefix(tail, ":") {
+		ch, err := netaddr.ParseCanonicalHost(bracketHost)
+		if err != nil || !ch.IsIPv6() {
+			return "", "", false, invalidTargetErr(raw)
+		}
+		return prefix + bracketHost, nonEmptySFTPDir(tail[1:]), true, nil
+	}
+	if nsPrefix != "" || strings.Contains(afterUser, ":") {
+		return "", "", false, invalidTargetErr(raw)
+	}
+	return "", "", false, nil
+}
+
+func splitSCPUnbracketedEndpoint(raw, nsPrefix, prefix, afterUser string) (string, string, bool, error) {
+	if parseUnbracketedIPv6Opt(afterUser).IsSome() {
+		return "", "", false, invalidTargetErr(raw)
+	}
+	if err := rejectUnbracketedIPv6Prefix(raw, afterUser); err != nil {
+		return "", "", false, err
+	}
+	hostPart, pathPart, hasColon := strings.Cut(afterUser, ":")
+	if !hasColon {
+		if nsPrefix != "" {
+			return "", "", false, invalidTargetErr(raw)
+		}
+		return "", "", false, nil
+	}
+	if hostPart == "" || strings.ContainsAny(hostPart, "[]/\\") {
+		return "", "", false, invalidTargetErr(raw)
+	}
+	return prefix + hostPart, nonEmptySFTPDir(pathPart), true, nil
 }
 
 func isASCIIAlpha(b byte) bool {

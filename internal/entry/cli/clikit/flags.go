@@ -172,15 +172,11 @@ func consumeDNSServerLongFlag(cur *FlagCursor, cf *CommonFlags, name, inlineVal 
 	if err != nil {
 		return false, err
 	}
-	specs, err := ParseNonEmptyCSV("--dns-server", raw)
+	specs, err := domdns.ParseServerSpecsCSV(raw)
 	if err != nil {
-		return false, err
+		return false, i18n.WrapS(ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--dns-server"), i18n.BoundStr("value", raw))
 	}
-	for _, spec := range specs {
-		parsed, pErr := domdns.ParseServerSpec(spec)
-		if pErr != nil {
-			return false, i18n.WrapS(ErrUsage, pErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--dns-server"), i18n.BoundStr("value", spec))
-		}
+	for _, parsed := range specs {
 		cf.DNSServers = append(cf.DNSServers, parsed.String())
 	}
 	return true, nil

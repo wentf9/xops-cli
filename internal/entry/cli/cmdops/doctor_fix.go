@@ -57,10 +57,9 @@ func consumeDoctorFixClasses(cur *clikit.FlagCursor, name, inlineVal string, has
 	if err != nil {
 		return err
 	}
-	items := clikit.SplitCSV(raw)
-	if len(items) == 0 {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum,
-			i18n.Str("flag", "--class"), i18n.Str("allowed", "permissions|audit_reconcile|vault_prune|key_fingerprint"), i18n.BoundStr("value", raw))
+	items, err := clikit.ParseNonEmptyCSV("--class", raw)
+	if err != nil {
+		return err
 	}
 	for _, item := range items {
 		cls, pErr := engine.ParseDoctorFixClass(item)

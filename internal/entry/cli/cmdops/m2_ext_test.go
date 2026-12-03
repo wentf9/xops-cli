@@ -281,12 +281,34 @@ func assertMCPConflictAndInvalidFlags(t *testing.T, zhLoc *i18n.Localizer) {
 		{"serve", "--public-url", "ftp://bad.example.com"},
 		{"serve", "--max-sessions", "0"},
 		{"serve", "--max-message-bytes", "-1"},
+		{"serve", "--allowed-origin", "   "},
+		{"serve", "--allowed-origin", ","},
+		{"serve", "--allowed-origin", "https://a.test,,https://b.test"},
+		{"serve", "--allowed-origin", ",https://a.test"},
+		{"serve", "--allowed-origin", "https://a.test,"},
+		{"serve", "--allowed-host", "   "},
+		{"serve", "--allowed-host", ","},
+		{"serve", "--allowed-host", "a.test,,b.test"},
+		{"serve", "--allowed-host", ",a.test"},
+		{"serve", "--allowed-host", "a.test,"},
 	} {
 		rtBad, _, _ := newOpsRuntime(&opsStub{}, "")
 		rtBad.Hooks.RunMCP = func(context.Context, clikit.MCPStartRequest) error { return nil }
 		if code := cmdops.RunMCP(context.Background(), rtBad, bad); code != clikit.ExitUsage {
 			t.Fatalf("非法 mcp 参数 %v 应返回 ExitUsage，实际=%d", bad, code)
 		}
+	}
+
+	// 精确空串 "" 保留显式清空 YAML 白名单契约（HTTPAllowedOriginsSet / HTTPAllowedHostsSet = true 且列表为空）。
+	var clearReq clikit.MCPStartRequest
+	rtClear, _, errClear := newOpsRuntime(&opsStub{}, "")
+	rtClear.Hooks.RunMCP = func(_ context.Context, req clikit.MCPStartRequest) error { clearReq = req; return nil }
+	if code := cmdops.RunMCP(context.Background(), rtClear, []string{"serve", "--allowed-origin=", "--allowed-host", ""}); code != clikit.ExitOK {
+		t.Fatalf("精确空串清空 allowlist 应返回 ExitOK: code=%d stderr=%q", code, errClear.String())
+	}
+	if !clearReq.Overrides.HTTPAllowedOriginsSet || len(clearReq.Overrides.HTTPAllowedOrigins) != 0 ||
+		!clearReq.Overrides.HTTPAllowedHostsSet || len(clearReq.Overrides.HTTPAllowedHosts) != 0 {
+		t.Fatalf("精确空串清空 allowlist 契约失配: %+v", clearReq.Overrides)
 	}
 }
 

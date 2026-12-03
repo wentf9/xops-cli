@@ -170,17 +170,20 @@ func initModeSpecificAdapters(
 }
 
 // initUnifiedDNSAdapter 按「CLI --dns-server > XOPS_DNS_SERVERS > config.yaml dns: > 默认系统 DNS」优先级装配统一网络 DNS 解析层：
-// 若显式传入 CLI --dns-server 或非空白 XOPS_DNS_SERVERS 但拆分后无有效服务器条目，则严格失败关闭而不回落 config.yaml；
+// 若显式传入 CLI --dns-server 或非空白 XOPS_DNS_SERVERS 但存在空段或非法服务器规格，则经 domdns.ParseServerSpecList 严格失败关闭而不回落 config.yaml；
 // CLI 模式注入 a.readFS 支撑 Unix /etc/resolv.conf SSHFP 回退；MCP 模式强制 OperatorFS == nil 维持物理隔离。
 func initUnifiedDNSAdapter(opts cli.EngineInitOptions, mode runtimeMode, a *hostAdapters, closeDNS *func() error) error {
 	effCfg := a.policyCfg.DNSConfig
+	if !effCfg.IsValid() {
+		effCfg = domdns.DefaultConfig()
+	}
 	overrideSpecs, hasOverride, err := collectOverrideDNSServers(opts.DNSServers, a.env)
 	if err != nil {
 		return err
 	}
 	if hasOverride {
-		if effCfg, err = effCfg.WithOverrideServers(overrideSpecs); err != nil {
-			return i18n.Wrap(err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "dns"))
+		if effCfg, err = effCfg.WithOverrideServerSpecs(overrideSpecs); err != nil {
+			return i18n.WrapS(engine.ErrInvalidConfig, err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "dns"))
 		}
 		a.hasDNSOverride = true
 	}
@@ -202,12 +205,16 @@ func initUnifiedDNSAdapter(opts cli.EngineInitOptions, mode runtimeMode, a *host
 	return nil
 }
 
-func collectOverrideDNSServers(cliSpecs []string, env ports.EnvPort) ([]string, bool, error) {
+// collectOverrideDNSServers 按 CLI > XOPS_DNS_SERVERS 优先级解析运行期覆盖 DNS 服务器规格：
+//   - XOPS_DNS_SERVERS 整体为空或纯空白时视为未设置并回落 config.yaml；
+//   - 任何显式 CLI 切片或非纯空白环境变量一律委托 domdns.ParseServerSpecList 严格校验，
+//     拒绝空段（如 "1.1.1.1,,8.8.8.8" / ","）及非法规格并返回同时匹配 engine.ErrInvalidConfig 与 domdns.ErrInvalidConfig 的错误。
+func collectOverrideDNSServers(cliSpecs []string, env ports.EnvPort) ([]domdns.ServerSpec, bool, error) {
 	if len(cliSpecs) > 0 {
-		specs := splitCommaDNSServers(cliSpecs)
-		if len(specs) == 0 {
+		specs, err := domdns.ParseServerSpecList(cliSpecs)
+		if err != nil {
 			return nil, false, i18n.WrapS(
-				engine.ErrInvalidConfig, domdns.ErrInvalidConfig,
+				engine.ErrInvalidConfig, err,
 				i18n.KeyCmdConfigInvalidValue,
 				i18n.Str("field", "dns.servers"),
 				i18n.BoundStr("value", strings.Join(cliSpecs, ",")),
@@ -217,10 +224,10 @@ func collectOverrideDNSServers(cliSpecs []string, env ports.EnvPort) ([]string, 
 	}
 	if env != nil {
 		if raw, ok := env.LookupEnv("XOPS_DNS_SERVERS"); ok && strings.TrimSpace(raw) != "" {
-			specs := splitCommaDNSServers([]string{raw})
-			if len(specs) == 0 {
+			specs, err := domdns.ParseServerSpecList([]string{raw})
+			if err != nil {
 				return nil, false, i18n.WrapS(
-					engine.ErrInvalidConfig, domdns.ErrInvalidConfig,
+					engine.ErrInvalidConfig, err,
 					i18n.KeyCmdConfigInvalidValue,
 					i18n.Str("field", "XOPS_DNS_SERVERS"),
 					i18n.BoundStr("value", raw),
@@ -230,18 +237,6 @@ func collectOverrideDNSServers(cliSpecs []string, env ports.EnvPort) ([]string, 
 		}
 	}
 	return nil, false, nil
-}
-
-func splitCommaDNSServers(in []string) []string {
-	var out []string
-	for _, item := range in {
-		for part := range strings.SplitSeq(item, ",") {
-			if s := strings.TrimSpace(part); s != "" {
-				out = append(out, s)
-			}
-		}
-	}
-	return out
 }
 
 // buildFormatImporters 构造 OpenSSH 与 CSV 导入器（ADR-021 §5.5 / R-B4 / R-B9）：

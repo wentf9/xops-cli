@@ -1,7 +1,6 @@
 package optkit
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -248,32 +247,23 @@ func joinTCPHostPort(hostRaw, portRaw string, allowZeroPort bool) (string, error
 	case "*":
 		host = "0.0.0.0"
 	}
-	portNum, err := strconv.ParseUint(strings.TrimSpace(portRaw), 10, 16)
-	if err != nil || (!allowZeroPort && portNum == 0) {
-		return "", i18n.EF(ErrUsage, i18n.KeyCLIForwardInvalidPort, i18n.BoundStr("port", portRaw))
+	ch, err := netaddr.ParseCanonicalHost(host)
+	if err != nil {
+		return "", i18n.WrapS(ErrUsage, err, i18n.KeyCLIForwardInvalidSpec, i18n.BoundStr("spec", hostRaw))
 	}
-	if portNum == 0 {
-		ch, err := netaddr.ParseCanonicalHost(host)
-		if err != nil {
-			return "", err
-		}
-		if strings.Contains(ch.String(), ":") && !strings.HasPrefix(ch.String(), "[") {
-			return "[" + ch.String() + "]:0", nil
-		}
-		return ch.String() + ":0", nil
+	portTrim := strings.TrimSpace(portRaw)
+	if allowZeroPort && portTrim == "0" {
+		return ch.Bracketed() + ":0", nil
 	}
-	hp, err := netaddr.ParseHostPort(formatHostPortCandidate(host, uint16(portNum)))
+	portNum, err := netaddr.ParsePort(portTrim)
+	if err != nil {
+		return "", i18n.WrapS(ErrUsage, err, i18n.KeyCLIForwardInvalidPort, i18n.BoundStr("port", portRaw))
+	}
+	hp, err := netaddr.NewHostPort(ch, portNum)
 	if err != nil {
 		return "", err
 	}
 	return hp.String(), nil
-}
-
-func formatHostPortCandidate(host string, port uint16) string {
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-		return fmt.Sprintf("[%s]:%d", host, port)
-	}
-	return fmt.Sprintf("%s:%d", host, port)
 }
 
 func isUnixSocketSpec(s string) bool {

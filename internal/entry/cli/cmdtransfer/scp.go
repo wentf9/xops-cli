@@ -105,9 +105,8 @@ func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
-	srcHost, srcRemote, srcIsRemote := splitSCPEndpoint(parsed.srcRaw)
-	dstHost, dstRemote, dstIsRemote := splitSCPEndpoint(parsed.dstRaw)
-	if err := validateSCPRoute(parsed, srcIsRemote, dstIsRemote); err != nil {
+	route, err := resolveSCPRoute(parsed)
+	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
@@ -115,17 +114,17 @@ func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		if parsed.isBatch() {
 			return runBatchSCPUpload(ctx, scopedRT, runner, parsed, jsonOut)
 		}
-		if srcIsRemote && dstIsRemote {
-			return runSCPRelay(ctx, scopedRT, runner, parsed, srcHost, srcRemote, dstHost, dstRemote, jsonOut)
+		if route.srcIsRemote && route.dstIsRemote {
+			return runSCPRelay(ctx, scopedRT, runner, parsed, route.srcHost, route.srcRemote, route.dstHost, route.dstRemote, jsonOut)
 		}
 		client, err := requireTransferClient(runner)
 		if err != nil {
 			return scopedRT.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		if dstIsRemote {
-			return runSCPUpload(ctx, scopedRT, runner, client, parsed, parsed.srcRaw, dstHost, dstRemote, jsonOut)
+		if route.dstIsRemote {
+			return runSCPUpload(ctx, scopedRT, runner, client, parsed, parsed.srcRaw, route.dstHost, route.dstRemote, jsonOut)
 		}
-		return runSCPDownload(ctx, scopedRT, runner, client, parsed, srcHost, srcRemote, parsed.dstRaw, jsonOut)
+		return runSCPDownload(ctx, scopedRT, runner, client, parsed, route.srcHost, route.srcRemote, parsed.dstRaw, jsonOut)
 	})
 }
 

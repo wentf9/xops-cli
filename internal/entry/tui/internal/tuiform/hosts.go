@@ -63,22 +63,41 @@ func (h HostItem) CanMutate() bool {
 }
 
 // MatchesFilter 判定主机条目是否匹配不区分大小写的筛选关键词
-// （覆盖节点/主机/有效身份 ID、别名、有效标签含 Profile.Tags、复用模板、同步来源、端点、用户名与描述）。
+// （覆盖节点/主机/有效身份 ID、别名、有效标签含 Profile.Tags、复用模板、同步来源、端点、用户名与描述，
+// 并在既有子串未命中时补充 RFC 5952 IPv6 / RFC 1123 规范主机与端点等价匹配）。
 func (h HostItem) MatchesFilter(query string) bool {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
 		return true
 	}
+	q := strings.ToLower(trimmed)
 	if containsAnyFold(q, h.NodeID, h.HostID, h.IdentityID, h.EffectiveIdentityID,
 		h.Endpoint, h.User, h.Origin, h.SyncSourceLabel, h.Description) {
 		return true
 	}
-	return containsFoldInSlice(h.Aliases, q) ||
+	if containsFoldInSlice(h.Aliases, q) ||
 		containsFoldInSlice(h.Tags, q) ||
 		containsFoldInSlice(h.EffectiveTags, q) ||
 		containsFoldInSlice(h.Profiles, q) ||
 		containsFoldInSlice(h.HostAliases, q) ||
-		containsFoldInSlice(h.HostTags, q)
+		containsFoldInSlice(h.HostTags, q) {
+		return true
+	}
+	return endpointMatchesFilterQuery(h.Endpoint, trimmed)
+}
+
+func endpointMatchesFilterQuery(endpoint, query string) bool {
+	ep, ok := parseEndpointOpt(endpoint).Get()
+	if !ok {
+		return false
+	}
+	if hp, hpOK := parseHostPortOpt(query).Get(); hpOK {
+		return ep.HostPort().Equal(hp)
+	}
+	if ch, chOK := parseCanonicalHostOpt(query).Get(); chOK {
+		return ep.Host().Equal(ch)
+	}
+	return false
 }
 
 func containsAnyFold(q string, fields ...string) bool {

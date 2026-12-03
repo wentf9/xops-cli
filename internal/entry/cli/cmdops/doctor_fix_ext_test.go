@@ -95,6 +95,16 @@ func TestDoctorReadOnlyPreservedAndFixFlagsGuarded(t *testing.T) {
 	if stub.fixCalled {
 		t.Fatal("缺少 --yes 确认时绝不可调用 DoctorFix")
 	}
+
+	// --class 严格走 ParseNonEmptyCSV：拒绝空串、纯空白、纯逗号与空项（如 permissions,,vault_prune）。
+	for _, badClass := range []string{"", "   ", ",", "permissions,,vault_prune", ",permissions", "permissions,"} {
+		if code := cmdops.RunDoctor(context.Background(), rt, []string{"--fix", "--dry-run", "--class", badClass}); code != clikit.ExitUsage {
+			t.Fatalf("doctor --fix --class %q 期望 ExitUsage，实际=%d", badClass, code)
+		}
+		if stub.fixCalled {
+			t.Fatalf("非法 --class %q 绝不可调用 DoctorFix", badClass)
+		}
+	}
 }
 
 func TestDoctorFixDryRunAndLocalizedOutput(t *testing.T) {
