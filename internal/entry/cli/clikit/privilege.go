@@ -2,6 +2,7 @@ package clikit
 
 import (
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 )
 
@@ -10,6 +11,11 @@ type PrivilegeFlags = optkit.PrivilegeFlags
 
 // SessionPrivilegeFields 封装面向 InteractiveSSH / ExplicitSSHSession / BatchExec 的统一提权字段投影。
 type SessionPrivilegeFields = optkit.SessionPrivilegeFields
+
+// ApplyPrivilegeOccurrence 按单个 cliflag.Occurrence 单趟回放统一提权标志族及可选 --sftp-server。
+func ApplyPrivilegeOccurrence(occ cliflag.Occurrence, dst *PrivilegeFlags, allowSFTPServer bool) (bool, error) {
+	return optkit.ApplyPrivilegeOccurrence(occ, dst, allowSFTPServer)
+}
 
 // ParsePrivilegeLongFlag 解析统一提权长选项族及可选 --sftp-server。
 func ParsePrivilegeLongFlag(

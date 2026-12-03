@@ -78,15 +78,15 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleInvalid,
 		},
-		// 6. mux --detached-handshake 消费套接字路径参数
+		// 6. mux daemon --detached-handshake 消费套接字路径参数（mux 为二级命令，须经动作词进入子命令规格）
 		{
 			name:     "mux_detached_handshake_consumes_json_token",
-			args:     []string{"mux", "--detached-handshake", "--json", "web"},
+			args:     []string{"mux", "daemon", "--detached-handshake", "--json", "web"},
 			wantJSON: false,
 		},
 		{
 			name:       "mux_detached_handshake_valid",
-			args:       []string{"mux", "--json", "--detached-handshake", "/tmp/h.sock", "web"},
+			args:       []string{"mux", "daemon", "--json", "--detached-handshake", "/tmp/h.sock", "web"},
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleInvalid,
 		},
@@ -132,7 +132,7 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			args:     []string{"exec", "web", "echo", "--shell", "--json", "--lang=zh"},
 			wantJSON: false,
 		},
-		// 9. P3-T2: ssh 统一提权带值标志消费值，且在首个位置参数后立即停止
+		// 9. P3-T2 / ADR-022 D1: ssh 统一提权带值标志消费值；目标主机后、远端命令前仍为本地标志，遇远端命令词立即停止
 		{
 			name:     "ssh_privilege_user_consumes_json_token",
 			args:     []string{"ssh", "--privilege-user", "--json", "web"},
@@ -141,6 +141,12 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 		{
 			name:       "ssh_privilege_timeout_and_ref_with_lang",
 			args:       []string{"ssh", "--sudo", "--privilege-password-ref", "offline/pw", "--privilege-timeout", "30s", "--lang=zh", "web", "--json"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "ssh_privilege_timeout_remote_cmd_json_ignored",
+			args:       []string{"ssh", "--sudo", "--privilege-password-ref", "offline/pw", "--privilege-timeout", "30s", "--lang=zh", "web", "echo", "--json"},
 			wantJSON:   false,
 			wantLocale: domi18n.LocaleZh,
 		},
@@ -181,10 +187,15 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleZh,
 		},
-		// 12. P3-T3: ssh/scp/sftp --remember --alias 消费参数值，ssh 在首个位置参数后停止不拦截远端参数
+		// 12. P3-T3 / ADR-022 D1 & R-M7: ssh/scp/sftp --remember --alias 消费值；ssh 目标后远端命令前仍为本地选项，远端命令起点起停止
 		{
 			name:     "ssh_remember_alias_consumes_json_token",
 			args:     []string{"ssh", "--remember", "--alias", "--json", "web", "--alias", "x", "--json"},
+			wantJSON: true,
+		},
+		{
+			name:     "ssh_remember_alias_remote_cmd_json_ignored",
+			args:     []string{"ssh", "--remember", "--alias", "--json", "web", "uname", "--alias", "x", "--json"},
 			wantJSON: false,
 		},
 		{
@@ -333,6 +344,69 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			args:       []string{"config", "import", "--format", "openssh", "--follow-includes", "--sync", "--prune", "--sync-source", "work-ssh", "--json", "--lang=zh", "/tmp/ssh.cfg"},
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleZh,
+		},
+		// 16. ADR-022 P1-T2: 目标后本地标志、exec 批量选择器动态边界、短簇未知中止（R-M2）、OpenSSH 长别名与 3 级 hosts profiles
+		{
+			name:       "ssh_post_target_lang_and_json_stop_before_remote",
+			args:       []string{"ssh", "web", "--lang=zh", "--json", "uname", "--json=false", "--lang=en"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "exec_post_target_lang_and_json_stop_before_remote",
+			args:       []string{"exec", "web", "--lang=zh", "--json", "echo", "--json=false", "--lang=en"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "exec_all_selector_stops_at_first_positional_cmd",
+			args:     []string{"exec", "--all", "echo", "--json", "--lang=zh"},
+			wantJSON: false,
+		},
+		{
+			name:       "exec_all_false_restores_positional_target",
+			args:       []string{"exec", "--all", "--all=false", "web", "--json", "--lang=zh", "id", "--json=false"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "ssh_unknown_short_cluster_aborts_without_swallowing_json",
+			args:     []string{"ssh", "-zp", "--json", "web"},
+			wantJSON: true,
+		},
+		{
+			name:       "ssh_mixed_unknown_short_cluster_aborts_without_swallowing_lang",
+			args:       []string{"ssh", "-vzl", "--lang=zh", "web"},
+			wantJSON:   false,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "ssh_openssh_long_aliases_consume_values",
+			args:     []string{"ssh", "--port", "--json", "--user", "--json", "--identity-file", "--json", "--proxy-jump", "--json", "--option", "--json", "--cipher", "--json", "--control-path", "--json", "--socket", "--json", "web"},
+			wantJSON: false,
+		},
+		{
+			name:       "ssh_openssh_bool_long_aliases_preserve_json_and_lang",
+			args:       []string{"ssh", "--ipv4", "--ipv6", "--verbose", "--quiet", "--json", "--lang=zh", "web"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "hosts_profile_create_desc_consumes_json",
+			args:     []string{"hosts", "profile", "create", "--desc", "--json", "prod"},
+			wantJSON: false,
+		},
+		{
+			name:       "hosts_profiles_ls_and_rm_preserve_json_and_lang",
+			args:       []string{"hosts", "profiles", "ls", "--json", "--lang=zh"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "hosts_profile_rm_preserves_json",
+			args:       []string{"hosts", "profile", "rm", "--json", "prod"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
 		},
 	}
 

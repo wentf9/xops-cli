@@ -4,8 +4,14 @@ import (
 	"io/fs"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 )
+
+// OccFlagLabel 返回 Occurrence 对应的规范标志显示标签（短标形如 "-p"，长标剥离 "=value" 形如 "--port"）。
+func OccFlagLabel(occ cliflag.Occurrence) string {
+	return optkit.OccFlagLabel(occ)
+}
 
 // SplitLongFlag 将 `--name` 或 `--name=value` 拆分为 (name, value, hasInlineValue)。
 func SplitLongFlag(raw string) (name, val string, hasEq bool) {
@@ -17,7 +23,7 @@ func ParseLongFlagName(raw string) (name, val string, hasEq, isLong bool) {
 	return optkit.ParseLongFlagName(raw)
 }
 
-// ParseOptionalBool 解析布尔标志（无 `=value` 默认 true；有 `=value` 仅接受 true/false）。
+// ParseOptionalBool 解析布尔标志（无 `=value` 默认 true；有 `=value` 仅接受 true/1/yes 与 false/0/no）。
 func ParseOptionalBool(name, inlineVal string, hasEq bool) (bool, error) {
 	return optkit.ParseOptionalBool(name, inlineVal, hasEq)
 }

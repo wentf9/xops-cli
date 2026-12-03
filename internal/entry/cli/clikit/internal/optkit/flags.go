@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -63,41 +64,38 @@ func (c *FlagCursor) ConsumeLongValue(name, inlineVal string, hasEq bool) (strin
 	return c.Next(), nil
 }
 
+// OccFlagLabel 返回 Occurrence 对应的规范标志显示标签（短标形如 "-p"，长标剥离 "=value" 形如 "--port"），
+// 专供错误诊断字段 BoundStr("flag", label) 精确回显触发错误的短标、长名或长别名。
+func OccFlagLabel(occ cliflag.Occurrence) string {
+	if occ.IsShort && occ.Short != 0 {
+		return "-" + string(occ.Short)
+	}
+	if name, _, _, ok := cliflag.ParseLongFlagName(occ.RawFlag); ok {
+		return "--" + name
+	}
+	if occ.RawFlag != "" {
+		return occ.RawFlag
+	}
+	if occ.ID != "" {
+		return "--" + occ.ID
+	}
+	return ""
+}
+
 // SplitLongFlag 将 `--name` 或 `--name=value` 拆分为 (name, value, hasInlineValue)。
 func SplitLongFlag(raw string) (name, val string, hasEq bool) {
-	body := strings.TrimPrefix(raw, "--")
-	if k, v, ok := strings.Cut(body, "="); ok {
-		return k, v, true
-	}
-	return body, "", false
+	return cliflag.SplitLongFlag(raw)
 }
 
 // ParseLongFlagName 严格校验 raw 以 `--` 开头且名称非空后拆分 (name, val, hasEq, isLong)；
 // 拒绝把裸位置词或单横线选项误判为长选项。
 func ParseLongFlagName(raw string) (name, val string, hasEq, isLong bool) {
-	if !strings.HasPrefix(raw, "--") || len(raw) <= 2 {
-		return "", "", false, false
-	}
-	name, val, hasEq = SplitLongFlag(raw)
-	if name == "" {
-		return "", "", false, false
-	}
-	return name, val, hasEq, true
+	return cliflag.ParseLongFlagName(raw)
 }
 
-// ParseOptionalBool 解析布尔标志（无 `=value` 默认 true；有 `=value` 仅接受 true/false）。
+// ParseOptionalBool 解析布尔标志（无 `=value` 默认 true；有 `=value` 仅接受 true/1/yes 与 false/0/no）。
 func ParseOptionalBool(name, inlineVal string, hasEq bool) (bool, error) {
-	if !hasEq {
-		return true, nil
-	}
-	switch strings.ToLower(strings.TrimSpace(inlineVal)) {
-	case "true", "1", "yes":
-		return true, nil
-	case "false", "0", "no":
-		return false, nil
-	default:
-		return false, i18n.EF(ErrUsage, i18n.KeyCLIInvalidBoolFlag, i18n.BoundStr("flag", name), i18n.BoundStr("value", inlineVal))
-	}
+	return cliflag.ParseOptionalBool(name, inlineVal, hasEq)
 }
 
 // ParsePositiveInt 解析严格正整数参数。

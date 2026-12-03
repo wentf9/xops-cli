@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -70,6 +71,41 @@ func (f PrivilegeFlags) HasAnyInput() bool {
 		strings.TrimSpace(f.SFTPServerRaw) != ""
 }
 
+// ApplyPrivilegeOccurrence 按单个 cliflag.Occurrence 单趟回放统一提权标志族及可选 --sftp-server；
+// 未命中（或 allowSFTPServer=false 遇 sftp-server）时返回 handled=false, err=nil。
+func ApplyPrivilegeOccurrence(occ cliflag.Occurrence, dst *PrivilegeFlags, allowSFTPServer bool) (bool, error) {
+	if dst == nil {
+		return false, nil
+	}
+	switch occ.ID {
+	case "sudo":
+		applyPrivilegeShortcut(engine.PrivilegeMethodSudo, "--sudo", occ.BoolVal, dst)
+		return true, nil
+	case "su":
+		applyPrivilegeShortcut(engine.PrivilegeMethodSu, "--su", occ.BoolVal, dst)
+		return true, nil
+	case "doas":
+		applyPrivilegeShortcut(engine.PrivilegeMethodDoas, "--doas", occ.BoolVal, dst)
+		return true, nil
+	case "privilege-non-interactive":
+		dst.NonInteractive = occ.BoolVal
+		return true, nil
+	case "prompt-password":
+		dst.PromptPassword = occ.BoolVal
+		return true, nil
+	case "privilege", "privilege-prompt-pattern", "privilege-user", "privilege-password-ref", "privilege-timeout":
+		return true, applyPrivilegeValueWithLabel(occ.ID, OccFlagLabel(occ), occ.Value, dst)
+	case "sftp-server":
+		if !allowSFTPServer {
+			return false, nil
+		}
+		dst.SFTPServerRaw = occ.Value
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 // ParsePrivilegeLongFlag 解析统一提权长选项族（--sudo/--su/--doas/--privilege/--privilege-user/--sudo-user/
 // --privilege-password-ref/--password-ref/--prompt-password/--privilege-non-interactive/--non-interactive/
 // --privilege-prompt-pattern/--privilege-timeout 以及可选 --sftp-server）。
@@ -105,17 +141,24 @@ func parsePrivilegeShortcutFlag(name, inlineVal string, hasEq bool, dst *Privile
 	if err != nil {
 		return true, err
 	}
-	if !v {
-		return true, nil
+	applyPrivilegeShortcut(method, "--"+name, v, dst)
+	return true, nil
+}
+
+func applyPrivilegeShortcut(method engine.PrivilegeMethod, flagName string, enabled bool, dst *PrivilegeFlags) {
+	if !enabled {
+		if dst.Shortcut == method && dst.ShortcutConflictA == "" {
+			dst.Shortcut = engine.PrivilegeMethodInvalid
+			dst.ShortcutFlag = ""
+		}
+		return
 	}
-	flagName := "--" + name
 	if dst.Shortcut.IsValid() && dst.Shortcut != method && dst.ShortcutConflictA == "" {
 		dst.ShortcutConflictA = dst.ShortcutFlag
 		dst.ShortcutConflictB = flagName
 	}
 	dst.Shortcut = method
 	dst.ShortcutFlag = flagName
-	return true, nil
 }
 
 func parsePrivilegeBoolFlag(name, inlineVal string, hasEq bool, dst *PrivilegeFlags) (bool, error) {
@@ -151,7 +194,7 @@ func parsePrivilegeValueFlag(
 		if err != nil {
 			return true, err
 		}
-		return true, applyPrivilegeValue(name, raw, dst)
+		return true, applyPrivilegeValueWithLabel(name, "--"+name, raw, dst)
 	case "sftp-server":
 		if !allowSFTPServer {
 			return false, nil
@@ -167,7 +210,7 @@ func parsePrivilegeValueFlag(
 	}
 }
 
-func applyPrivilegeValue(name, raw string, dst *PrivilegeFlags) error {
+func applyPrivilegeValueWithLabel(name, flagLabel, raw string, dst *PrivilegeFlags) error {
 	switch name {
 	case "privilege":
 		dst.MethodRaw = raw
@@ -178,11 +221,11 @@ func applyPrivilegeValue(name, raw string, dst *PrivilegeFlags) error {
 	case "privilege-password-ref", "password-ref":
 		ref, err := secret.ParseRef(raw)
 		if err != nil {
-			return i18n.WrapS(ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", raw))
+			return i18n.WrapS(ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", flagLabel), i18n.BoundStr("value", raw))
 		}
 		dst.PasswordRef = algebraic.Some(ref)
 	case "privilege-timeout":
-		d, err := ParsePositiveDuration("--privilege-timeout", raw)
+		d, err := ParsePositiveDuration(flagLabel, raw)
 		if err != nil {
 			return err
 		}

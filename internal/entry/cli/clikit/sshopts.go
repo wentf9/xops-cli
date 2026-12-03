@@ -3,8 +3,14 @@ package clikit
 import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 )
+
+// ApplyCommonSSHOccurrence 按单个 cliflag.Occurrence 单趟回放 8 项通用 OpenSSH 标志（R-M4）。
+func ApplyCommonSSHOccurrence(occ cliflag.Occurrence, layer *option.OptionLayer) (bool, error) {
+	return optkit.ApplyCommonSSHOccurrence(occ, layer)
+}
 
 // ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-c/-4/-6）。
 func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer) (handled, consumedRest bool, err error) {

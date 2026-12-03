@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -20,6 +21,24 @@ type RememberFlags struct {
 	AliasSet bool
 	AliasRaw string
 	NodeID   algebraic.Option[inventory.NodeID]
+}
+
+// ApplyRememberOccurrence 按单个 cliflag.Occurrence 单趟回放 `--remember` 与 `--alias` 标志。
+func ApplyRememberOccurrence(occ cliflag.Occurrence, dst *RememberFlags) bool {
+	if dst == nil {
+		return false
+	}
+	switch occ.ID {
+	case "remember":
+		dst.Enabled = occ.BoolVal
+		return true
+	case "alias":
+		dst.AliasSet = true
+		dst.AliasRaw = strings.TrimSpace(occ.Value)
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseRememberLongFlag 解析 `--remember` 与 `--alias <name>` 长选项；未命中时返回 handled=false。

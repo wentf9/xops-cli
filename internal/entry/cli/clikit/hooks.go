@@ -102,6 +102,26 @@ func (r *Runtime) WithPrefix(prefix CommonFlags) *Runtime {
 	return &cp
 }
 
+// WithCommon 返回浅拷贝的 Runtime，将叶命令最终解析的 CommonFlags 合并至副本（不修改原 Runtime，R-M3）：
+//   - 与 WithPrefix 保留外层权威语种不同，WithCommon 允许叶命令的显式 local.Locale 更新副本 Localizer；
+//   - 当副本尚未锁定 PreScannedJSON 且 local 显式声明了 `--json=true|false` 时，同步锁定 PreScannedJSON。
+func (r *Runtime) WithCommon(local CommonFlags) *Runtime {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Global = MergeCommonFlags(r.Global, local)
+	if loc, ok := local.Locale.Get(); ok && loc.IsValid() {
+		if resolved := resolvePrefixLocalizer(cp.Catalog, loc); resolved != nil {
+			cp.Localizer = resolved
+		}
+	}
+	if cp.PreScannedJSON.IsNone() && local.JSONExplicit.IsSome() {
+		cp.PreScannedJSON = local.JSONExplicit
+	}
+	return &cp
+}
+
 // SubcommandDispatch 保存多级命令前置通用标志消费与二级动作词提取的分发结果。
 type SubcommandDispatch struct {
 	RT       *Runtime
@@ -111,7 +131,8 @@ type SubcommandDispatch struct {
 	Handled  bool
 }
 
-// PrepareSubcommand 在多级子命令入口统一消费前置通用标志并合并至副本 Runtime。
+// PrepareSubcommand 在多级子命令入口统一消费前置通用标志并合并至副本 Runtime；
+// 遇 `--` 时保留 `--` 于 Rest 首位并锁定 JSON 边界，防止直调路径误把 `--` 后的 `--json` 当作 CLI 选项（R-M3）。
 func (r *Runtime) PrepareSubcommand(
 	cmd string,
 	args []string,
@@ -130,6 +151,9 @@ func (r *Runtime) PrepareSubcommand(
 			_, _ = io.WriteString(next.Stdout, helpText(next.Loc()))
 		}
 		return SubcommandDispatch{ExitCode: ExitOK, Handled: true}
+	}
+	if rem[0] == "--" {
+		return SubcommandDispatch{RT: next, Sub: rem[0], Rest: rem}
 	}
 	return SubcommandDispatch{RT: next, Sub: rem[0], Rest: rem[1:]}
 }
@@ -152,13 +176,22 @@ func (r *Runtime) EffectiveInitOptions(localPolicy engine.PolicyProfile) EngineI
 	return r.EffectiveInitOptionsFromCommon(CommonFlags{Policy: localPolicy})
 }
 
-// EffectiveInitOptionsFromCommon 合并全局与子命令级 CommonFlags（含 `--policy` 与 `--dns-server`）生成最终 EngineInitOptions。
+// EffectiveInitOptionsFromCommon 合并全局与子命令级 CommonFlags（含 `--policy`、`--dns-server` 与 `--lang`）
+// 生成最终 EngineInitOptions；优先采用合并后的有效 merged.Locale，未指定时回退 r.EffectiveLocale()（R-M3）。
 func (r *Runtime) EffectiveInitOptionsFromCommon(local CommonFlags) EngineInitOptions {
-	merged := MergeCommonFlags(r.Global, local)
+	var base CommonFlags
+	if r != nil {
+		base = r.Global
+	}
+	merged := MergeCommonFlags(base, local)
+	loc := r.EffectiveLocale()
+	if ml, ok := merged.Locale.Get(); ok && ml.IsValid() {
+		loc = ml
+	}
 	return EngineInitOptions{
 		DNSServers:    append([]string(nil), merged.DNSServers...),
 		PolicyProfile: merged.Policy,
-		Locale:        r.EffectiveLocale(),
+		Locale:        loc,
 	}
 }
 
@@ -171,6 +204,23 @@ func (r *Runtime) EffectiveJSON(localJSON bool) bool {
 		return v
 	}
 	return r.Global.JSON || localJSON
+}
+
+// EffectiveJSONFromCommon 计算当前命令结合叶级 CommonFlags 后的最终 `--json` 输出开关（R-M3）：
+// 优先采用全局预扫描锁定的 PreScannedJSON；否则允许叶级显式 `--json=false` 覆写 Global.JSON。
+func (r *Runtime) EffectiveJSONFromCommon(local CommonFlags) bool {
+	if r != nil {
+		if v, ok := r.PreScannedJSON.Get(); ok {
+			return v
+		}
+	}
+	if v, ok := local.JSONExplicit.Get(); ok {
+		return v
+	}
+	if r == nil {
+		return local.JSON
+	}
+	return r.Global.JSON || local.JSON
 }
 
 // IsStdinTTY 报告当前标准输入是否为交互终端；未注入 StdinIsTTY 钩子时严格失败关闭返回 false。

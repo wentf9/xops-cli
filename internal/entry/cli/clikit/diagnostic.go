@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -20,9 +21,10 @@ const (
 	defaultDiagBackpressure = 5 * time.Millisecond
 )
 
-// DiagnosticFlags 追踪命令行 `-v` / `-vv` / `-vvv` 与 `-q` 标志的确定性末次覆写状态（ADR-019 C3）：
-//   - `-q` 将 Quiet 置为 true 且 Verbosity 归零；
-//   - 后续 `-v` 将 Quiet 置为 false 并递增 Verbosity（封顶 engine.DiagnosticLevelMax = 3）。
+// DiagnosticFlags 追踪命令行 `-v/--verbose` 与 `-q/--quiet` 标志的确定性末次覆写状态（ADR-019 C3 / ADR-022 R-M4）：
+//   - `-q`/`--quiet` 将 Quiet 置为 true 且 Verbosity 归零，`--quiet=false` 经 ClearQuiet 取消静默；
+//   - `-v`/`--verbose` 将 Quiet 置为 false 并递增 Verbosity（封顶 engine.DiagnosticLevelMax = 3），
+//     `--verbose=false` 经 ResetVerbose 将 Verbosity 归零。
 type DiagnosticFlags struct {
 	Verbosity uint8
 	Quiet     bool
@@ -36,10 +38,51 @@ func (f *DiagnosticFlags) AddVerbose() {
 	}
 }
 
+// ResetVerbose 将诊断详细级别归零（供 `--verbose=false` 单趟回放调用，不影响 Quiet 状态）。
+func (f *DiagnosticFlags) ResetVerbose() {
+	if f == nil {
+		return
+	}
+	f.Verbosity = 0
+}
+
 // SetQuiet 启用静默模式并将早先的 `-v` 详细级别归零。
 func (f *DiagnosticFlags) SetQuiet() {
 	f.Quiet = true
 	f.Verbosity = 0
+}
+
+// ClearQuiet 取消静默模式（供 `--quiet=false` 单趟回放调用，不影响既有 Verbosity 状态）。
+func (f *DiagnosticFlags) ClearQuiet() {
+	if f == nil {
+		return
+	}
+	f.Quiet = false
+}
+
+// ApplyDiagOccurrence 按单个 cliflag.Occurrence 单趟回放 `-v/--verbose` 与 `-q/--quiet` 标志（R-M4）。
+func ApplyDiagOccurrence(occ cliflag.Occurrence, dst *DiagnosticFlags) bool {
+	if dst == nil {
+		return false
+	}
+	switch occ.ID {
+	case "verbose":
+		if occ.BoolVal {
+			dst.AddVerbose()
+		} else {
+			dst.ResetVerbose()
+		}
+		return true
+	case "quiet":
+		if occ.BoolVal {
+			dst.SetQuiet()
+		} else {
+			dst.ClearQuiet()
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // ApplyShortFlag 尝试消费 `-v` 或 `-q` 短标志；命中时更新状态并返回 true。
