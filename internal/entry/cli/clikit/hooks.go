@@ -132,6 +132,7 @@ type SubcommandDispatch struct {
 }
 
 // PrepareSubcommand 在多级子命令入口统一消费前置通用标志并合并至副本 Runtime；
+// 命中帮助出口（-h/--help/空参/help）时经 ResolveHelpCommon 统一补扫并校验整条命令边界内的 `--lang` 与 `--json`（R-N7）；
 // 遇 `--` 时保留 `--` 于 Rest 首位并锁定 JSON 边界，防止直调路径误把 `--` 后的 `--json` 当作 CLI 选项（R-M3）。
 func (r *Runtime) PrepareSubcommand(
 	cmd string,
@@ -145,17 +146,34 @@ func (r *Runtime) PrepareSubcommand(
 			Handled:  true,
 		}
 	}
-	next := r.applySubcommandPrefix(cmd, args, prefix)
 	if prefix.ShowHelp || len(rem) == 0 || rem[0] == "help" {
-		if helpText != nil {
-			_, _ = io.WriteString(next.Stdout, helpText(next.Loc()))
-		}
-		return SubcommandDispatch{ExitCode: ExitOK, Handled: true}
+		return r.finishSubcommandHelp(cmd, args, prefix, helpText)
 	}
+	next := r.applySubcommandPrefix(cmd, args, prefix)
 	if rem[0] == "--" {
 		return SubcommandDispatch{RT: next, Sub: rem[0], Rest: rem}
 	}
 	return SubcommandDispatch{RT: next, Sub: rem[0], Rest: rem[1:]}
+}
+
+func (r *Runtime) finishSubcommandHelp(
+	cmd string,
+	args []string,
+	prefix CommonFlags,
+	helpText func(*i18n.Localizer) string,
+) SubcommandDispatch {
+	helpCommon, hErr := ResolveHelpCommon(resolveCommandSpecForPreScan(cmd), args, prefix)
+	if hErr != nil {
+		return SubcommandDispatch{
+			ExitCode: r.Fail(ExitUsage, r.effectiveJSONForCommand(cmd, args), hErr),
+			Handled:  true,
+		}
+	}
+	next := r.WithCommon(helpCommon)
+	if helpText != nil && next != nil {
+		_, _ = io.WriteString(next.Stdout, helpText(next.Loc()))
+	}
+	return SubcommandDispatch{ExitCode: ExitOK, Handled: true}
 }
 
 // EffectiveLocale 返回当前运行期生效的显示语言标识（优先 Localizer，其次 Global.Locale，回退 LocaleEn）。

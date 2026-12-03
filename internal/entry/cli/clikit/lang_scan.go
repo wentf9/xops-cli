@@ -31,6 +31,8 @@ func ScanLangFlag(args []string) (algebraic.Option[domi18n.Locale], error) {
 
 // HasJSONFlagForSpec 在精确命令/子命令规格 spec 上下文内，通过 cliflag.PreScanCommandBestEffort
 // 判断 args 是否声明了 CLI `--json`（兼容 `--json=true/false` 末次生效，R-B3/R-B4）。
+// 仅适用于无 *Runtime 上下文或测试用的纯无状态单切片探测；含 *Runtime 的命令解析早退应统一使用
+// (*Runtime).EffectiveJSONForSpec，以完整保留 Global.JSON=true 下 `--json=false` 的三态覆写语义（R-N6）。
 func HasJSONFlagForSpec(spec cliflag.CommandSpec, args []string) bool {
 	return cliflag.PreScanCommandBestEffort(spec, args).JSON
 }
@@ -91,15 +93,42 @@ func (r *Runtime) applySubcommandPrefix(cmd string, args []string, prefix Common
 	return next
 }
 
-func (r *Runtime) effectiveJSONForCommand(cmd string, args []string) bool {
+// EffectiveJSONForSpec 在精确命令/子命令规格 spec 上下文内计算解析报错早退路径的最终 `--json` 开关（ADR-022 R-N6）：
+// 优先采用外层已锁定的 PreScannedJSON；否则经无错 PreScanCommandBestEffort 读取三态 JSONExplicit 覆写 Global.JSON，
+// 未显式声明时安全回退至 r.EffectiveJSON(false)（对 nil *Runtime 亦安全）。
+func (r *Runtime) EffectiveJSONForSpec(spec cliflag.CommandSpec, args []string) bool {
 	if r != nil {
 		if v, ok := r.PreScannedJSON.Get(); ok {
 			return v
 		}
 	}
-	subPre := cliflag.PreScanCommandBestEffort(resolveCommandSpecForPreScan(cmd), args)
+	subPre := cliflag.PreScanCommandBestEffort(spec, args)
 	if v, ok := subPre.JSONExplicit.Get(); ok {
 		return v
 	}
 	return r.EffectiveJSON(false)
+}
+
+func (r *Runtime) effectiveJSONForCommand(cmd string, args []string) bool {
+	return r.EffectiveJSONForSpec(resolveCommandSpecForPreScan(cmd), args)
+}
+
+// ResolveHelpCommon 在命令解析命中帮助短路（parsed.ShowHelp 或 OptionalSubcommand `"help"`）或
+// PrepareSubcommand 帮助出口时，经有错轨道 cliflag.PreScanCommand(spec, args) 统一补扫并校验整条命令边界内的
+// `--lang` 与 `--json`（ADR-022 R-N7），使直调路径与 App.Run 在后置 `--lang` 末次覆盖及非法语种失败关闭上 100% 一致。
+func ResolveHelpCommon(spec cliflag.CommandSpec, args []string, base CommonFlags) (CommonFlags, error) {
+	pre, err := cliflag.PreScanCommand(spec, args)
+	if err != nil {
+		return CommonFlags{}, err
+	}
+	out := base
+	out.ShowHelp = true
+	if pre.Locale.IsSome() {
+		out.Locale = pre.Locale
+	}
+	if pre.JSONExplicit.IsSome() {
+		out.JSON = pre.JSON
+		out.JSONExplicit = pre.JSONExplicit
+	}
+	return out, nil
 }
