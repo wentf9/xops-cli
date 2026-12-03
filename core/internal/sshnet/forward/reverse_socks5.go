@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/dialaddr"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -58,7 +58,7 @@ func (f *Forwarder) serveReverseSOCKS5Conn(ctx context.Context, client net.Conn,
 		}
 		return err
 	}
-	outbound, err := f.dialResolvedReverseTarget(dialCtx, addrs, target.Port())
+	outbound, err := f.dialResolvedReverseTarget(dialCtx, addrs, target.Port(), af)
 	if err != nil {
 		if ctx.Err() == nil {
 			_ = f.writeSOCKS5ReplyBounded(ctx, client, mapReverseDialErrToSOCKS5Rep(err))
@@ -98,7 +98,7 @@ func (f *Forwarder) validateLiteralReverseIP(
 			domi18n.BoundStr("target", target.String()),
 		)
 	}
-	if !matchesAddressFamily(addr, af) {
+	if !dialaddr.MatchesAddressFamily(addr, af) {
 		f.emitDiag(ctx, 2, diagScopeReverseSOCKS5,
 			fmt.Sprintf("reverse SOCKS5 target %s rejected by AddressFamily=%s", target.String(), af.String()))
 		return nil, socks5RepAddrUnsupported, domi18n.EF(
@@ -108,7 +108,7 @@ func (f *Forwarder) validateLiteralReverseIP(
 			domi18n.Str("family", af.String()),
 		)
 	}
-	return []netip.Addr{addr.Unmap()}, socks5RepSucceeded, nil
+	return []netip.Addr{addr}, socks5RepSucceeded, nil
 }
 
 func (f *Forwarder) resolveAndValidateReverseDNS(
@@ -140,8 +140,8 @@ func (f *Forwarder) resolveAndValidateReverseDNS(
 				domi18n.BoundStr("target", target.String()),
 			)
 		}
-		if matchesAddressFamily(ip, af) {
-			allowed = append(allowed, ip.Unmap())
+		if dialaddr.MatchesAddressFamily(ip, af) {
+			allowed = append(allowed, ip)
 		}
 	}
 	if len(allowed) == 0 {
@@ -171,21 +171,19 @@ func (f *Forwarder) lookupReverseIPs(ctx context.Context, host string) ([]netip.
 	return f.localResolver(ctx, "ip", host)
 }
 
-func (f *Forwarder) dialResolvedReverseTarget(ctx context.Context, addrs []netip.Addr, port uint16) (net.Conn, error) {
-	portStr := strconv.Itoa(int(port))
+func (f *Forwarder) dialResolvedReverseTarget(ctx context.Context, addrs []netip.Addr, port uint16, af option.AddressFamily) (net.Conn, error) {
+	targets, err := dialaddr.NormalizeAndFilter(addrs, af)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
-	for _, ip := range addrs {
-		network := "tcp6"
-		if ip.Is4() {
-			network = "tcp4"
-		}
-		// 仅使用已通过 SSRF 校验的解析 IP 直连，严禁把域名再次传给拨号器引发二次 DNS 解析重绑定。
-		dialAddr := net.JoinHostPort(ip.String(), portStr)
-		conn, err := f.localDialer(ctx, network, dialAddr)
-		if err == nil {
+	for _, target := range targets {
+		// 仅使用已通过地址族校验与 Unmap 归一化的解析 IP 直连，严禁把域名再次传给拨号器引发二次 DNS 解析重绑定。
+		conn, dErr := f.localDialer(ctx, target.Network(), target.JoinHostPort(port))
+		if dErr == nil {
 			return conn, nil
 		}
-		lastErr = err
+		lastErr = dErr
 		if ctx.Err() != nil {
 			break
 		}
@@ -221,23 +219,7 @@ func isDeniedReverseSOCKS5IP(addr netip.Addr) bool {
 }
 
 func isDeniedReverseSOCKS5Hostname(host string) bool {
-	return host == "localhost" || strings.HasSuffix(host, ".localhost")
-}
-
-func matchesAddressFamily(addr netip.Addr, af option.AddressFamily) bool {
-	if !addr.IsValid() {
-		return false
-	}
-	switch af {
-	case option.AddressFamilyInet:
-		return addr.Is4()
-	case option.AddressFamilyInet6:
-		return addr.Is6() && !addr.Is4In6()
-	case option.AddressFamilyAny, option.AddressFamilyUnset:
-		return true
-	default:
-		return false
-	}
+	return host == "localhost" || host == "localhost.localdomain" || strings.HasSuffix(host, ".localhost")
 }
 
 func wrapReverseResolveErr(target netaddr.HostPort, err error) error {

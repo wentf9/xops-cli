@@ -1,5 +1,8 @@
 // Package dns 实现 XOps v2 纯 Go、零三方依赖的统一网络 DNS 解析层（ports.DNSResolverPort）：
 //   - 统一汇聚自定义 DNS（按域分流 routes → 全局 servers）与系统 DNS（fallback_to_system）两级网络解析；
+//   - 以五态错误代数（queryOutcome：Hit / Absence / HardError / InvalidInput / Canceled）保真主层硬错、
+//     短路非法入参/取消并杜绝 SSHFP 无系统服务器时静默降级覆盖硬错；
+//   - 以不可变 dnsQueryName 完整校验 RFC 1123/文本安全并向 SystemBackend 保真根锚定尾点 '.'；
 //   - 原生支持 UDP（收到 TC=1 自动回退 TCP）、显式 TCP、DoT（tls://，RFC 7858）与 DoH（https://，RFC 8484）；
 //   - 统一承接 A/AAAA（拨号与规范化）、CNAME（含 NODATA 返自身）与 SSHFP（含传输门控 DNSSEC AD 校验）；
 //   - 全包遵循 CGO_ENABLED=0 跨平台、零裸 go（并发经 core/conc.RunWait）、零隐式全局状态与 MCP 物理隔离（绝不隐式构造 OperatorReadFS）。

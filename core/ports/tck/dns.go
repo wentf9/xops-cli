@@ -57,6 +57,12 @@ func runDNSGuardChecks(t *testing.T, res ports.DNSResolverPort, knownHost string
 	requireErr(t, err, "LookupIP(empty)")
 	_, err = res.LookupCNAME(ctx, "bad host")
 	requireErr(t, err, "LookupCNAME(whitespace)")
+	for _, malformed := range []string{"app..example", ".example"} {
+		_, err = res.LookupIP(ctx, malformed, option.AddressFamilyAny)
+		requireErrIs(t, err, ports.ErrInvalidArgument, "LookupIP(malformed)")
+		_, err = res.LookupCNAME(ctx, malformed)
+		requireErrIs(t, err, ports.ErrInvalidArgument, "LookupCNAME(malformed)")
+	}
 	var zeroHost netaddr.CanonicalHost
 	_, err = res.LookupSSHFP(ctx, zeroHost)
 	requireErrIs(t, err, ports.ErrInvalidArgument, "LookupSSHFP(zero)")

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -13,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/dialaddr"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -50,23 +52,33 @@ func (f *Forwarder) buildLocalTargetDialer(spec ports.ForwardSpec, af option.Add
 	if err != nil {
 		return nil, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyForwardTargetAddrInvalid)
 	}
-	network, err := tcpNetworkForAddressFamily(af)
+	network, err := dialaddr.TCPNetworkForFamily(af)
 	if err != nil {
 		return nil, err
 	}
-	target := hp.String()
-	if !f.hasCustomLocalDialer && f.dnsResolver != nil && !hp.Host().IsIP() {
-		hostStr := hp.Host().String()
-		port := hp.Port()
-		return func(ctx context.Context) (net.Conn, error) {
-			res, rErr := f.dnsResolver.LookupIP(ctx, hostStr, af)
-			if rErr != nil {
-				return nil, rErr
-			}
-			return f.dialResolvedReverseTarget(ctx, res.Addrs(), port)
-		}, nil
+	port := hp.Port()
+	if !f.hasCustomLocalDialer {
+		if addr, isIP := hp.Host().Addr(); isIP {
+			// 默认本机字面 IP 拨号统一经 dialaddr.NormalizeAndFilter 施加严格地址族过滤与 Unmap，
+			// 彻底阻断 [::ffff:127.0.0.1]:port 在 -6/-4 下绕过约束或在 Any 下错绑 tcp6。
+			literalAddrs := []netip.Addr{addr}
+			return func(ctx context.Context) (net.Conn, error) {
+				return f.dialResolvedReverseTarget(ctx, literalAddrs, port, af)
+			}, nil
+		}
+		if f.dnsResolver != nil {
+			hostStr := hp.Host().String()
+			return func(ctx context.Context) (net.Conn, error) {
+				res, rErr := f.dnsResolver.LookupIP(ctx, hostStr, af)
+				if rErr != nil {
+					return nil, rErr
+				}
+				return f.dialResolvedReverseTarget(ctx, res.Addrs(), port, af)
+			}, nil
+		}
 	}
-	// 字面 IP、未注入 DNSResolver 或自定义本机拨号路径均统一施加生效地址族网络（tcp4/tcp6/tcp）。
+	// 自定义本机拨号回调或未注入 DNSResolver 的域名路径统一透传生效地址族网络（tcp4/tcp6/tcp）。
+	target := hp.String()
 	return func(ctx context.Context) (net.Conn, error) {
 		return f.localDialer(ctx, network, target)
 	}, nil
@@ -88,20 +100,6 @@ func (f *Forwarder) buildLocalUnixTargetDialer(targetAddr string) (connDialFunc,
 	return func(ctx context.Context) (net.Conn, error) {
 		return f.localDialer(ctx, "unix", native)
 	}, nil
-}
-
-func tcpNetworkForAddressFamily(af option.AddressFamily) (string, error) {
-	switch af {
-	case option.AddressFamilyAny:
-		return "tcp", nil
-	case option.AddressFamilyInet:
-		return "tcp4", nil
-	case option.AddressFamilyInet6:
-		return "tcp6", nil
-	default:
-		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
-			domi18n.Str("field", "address_family"), domi18n.Str("value", af.String()))
-	}
 }
 
 func relayAcceptedToDial(ctx context.Context, inbound net.Conn, dialTarget connDialFunc) error {

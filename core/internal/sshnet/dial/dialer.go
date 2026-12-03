@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/chanconn"
+	"github.com/wentf9/xops-cli/core/internal/sshnet/dialaddr"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -206,23 +206,10 @@ func (d *Dialer) dialUnderlyingConn(ctx context.Context, hop plan.HopSpec, paren
 
 type tcpKeepAliveSetter interface{ SetKeepAlive(bool) error }
 
-func dialTCPNetwork(af option.AddressFamily) (string, error) {
-	switch af {
-	case option.AddressFamilyAny:
-		return "tcp", nil
-	case option.AddressFamilyInet:
-		return "tcp4", nil
-	case option.AddressFamilyInet6:
-		return "tcp6", nil
-	default:
-		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
-			domi18n.Str("field", "address_family"), domi18n.Str("value", af.String()))
-	}
-}
-
 func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn, error) {
 	tp := hop.Transport()
-	network, err := dialTCPNetwork(tp.AddressFamily())
+	af := tp.AddressFamily()
+	network, err := dialaddr.TCPNetworkForFamily(af)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +220,10 @@ func (d *Dialer) dialDirectTCP(ctx context.Context, hop plan.HopSpec) (net.Conn,
 	switch {
 	case d.hasCustomDialer:
 		conn, err = d.dialContext(ctx, network, dialEP.String())
-	case d.dnsResolver != nil && !dialEP.Host().IsIP():
+	case dialEP.Host().IsIP():
+		addr, _ := dialEP.Host().Addr()
+		conn, err = dialResolvedIPs(ctx, []netip.Addr{addr}, dialEP.Port(), af, tp.TCPKeepAlive())
+	case d.dnsResolver != nil:
 		conn, err = d.dialTCPViaDNSResolver(ctx, hop, dialEP.Host().String(), dialEP.Port(), tp)
 	default:
 		var nd net.Dialer
@@ -273,31 +263,30 @@ func (d *Dialer) dialTCPViaDNSResolver(
 	}
 	emitDiag(ctx, d.diagSink, 2, "sshnet.dial", hop.Endpoint().String(),
 		fmt.Sprintf("dns resolved %s via %s (%s) -> %d addr(s)", host, res.Meta().Source().String(), res.Meta().Server(), len(addrs)))
-	return dialResolvedIPs(ctx, addrs, port, tp.TCPKeepAlive())
+	return dialResolvedIPs(ctx, addrs, port, tp.AddressFamily(), tp.TCPKeepAlive())
 }
 
-func dialResolvedIPs(ctx context.Context, addrs []netip.Addr, port uint16, keepAlive bool) (net.Conn, error) {
-	portStr := strconv.Itoa(int(port))
+func dialResolvedIPs(ctx context.Context, addrs []netip.Addr, port uint16, af option.AddressFamily, keepAlive bool) (net.Conn, error) {
+	targets, err := dialaddr.NormalizeAndFilter(addrs, af)
+	if err != nil {
+		return nil, err
+	}
 	var nd net.Dialer
 	if !keepAlive {
 		nd.KeepAlive = -1
 	}
 	var lastErr error
-	for i, ip := range addrs {
+	for i, target := range targets {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		attemptCtx, cancel := partialDialContext(ctx, len(addrs)-i)
-		netName := "tcp6"
-		if ip.Is4() {
-			netName = "tcp4"
-		}
-		conn, err := nd.DialContext(attemptCtx, netName, net.JoinHostPort(ip.String(), portStr))
+		attemptCtx, cancel := partialDialContext(ctx, len(targets)-i)
+		conn, dErr := nd.DialContext(attemptCtx, target.Network(), target.JoinHostPort(port))
 		cancel()
-		if err == nil {
+		if dErr == nil {
 			return conn, nil
 		}
-		lastErr = err
+		lastErr = dErr
 	}
 	return nil, lastErr
 }

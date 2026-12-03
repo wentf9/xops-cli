@@ -4,11 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"errors"
 	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 	"sync/atomic"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -21,7 +19,7 @@ import (
 
 // Resolver 实现全仓统一网络 DNS 端口 ports.DNSResolverPort（自定义 DNS → 系统 DNS），
 // 支持权威按域分流（routes 严格失败关闭防泄漏）、全局自定义服务器、单标签 search_domains、
-// 传输门控 DNSSEC AD 与同步零泄漏 Close()；零值恒失败关闭。
+// 五态错误代数保真根因、根锚定查询名保真、传输门控 DNSSEC AD 与同步零泄漏 Close()；零值恒失败关闭。
 //
 //xops:opaque
 //xops:failclosed
@@ -89,112 +87,117 @@ func (r *Resolver) Close() error {
 
 // ipQueryStep 表示显式 IP 查询计划中的单个候选步骤及其权威分流锁定状态。
 type ipQueryStep struct {
-	host          string
+	name          dnsQueryName
 	routeServers  []domdns.ServerSpec
 	matchedRoute  string
 	authoritative bool
 }
 
-// LookupIP 按显式查询计划解析 IP 地址：
+// LookupIP 按显式查询计划与五态错误代数解析 IP 地址：
 //   - 若原始主机名命中权威分流 routes，则锁定权威路由并严格失败关闭，不展开 search_domains 且绝不泄漏公网/系统 DNS；
-//   - 若为非根锚定（无尾点 '.'）单标签主机且配置了 search_domains，按 [host+"."+dom..., host] 顺序优先解析内部搜索域；
-//   - 其余情况按「全局 servers → 系统 DNS（fallback_to_system）」解析，所有外层循环均以调用方取消与截止时间守卫（callerContextErr）作为终止边界。
+//   - 若为非根锚定（无尾点 '.'）单标签主机且配置了 search_domains，按 [host+"."+dom..., host] 顺序优先解析内部搜索域
+//     （超 253B 候选安全跳过，已展开候选显式根锚定防 OS 二次追加搜索域）；
+//   - 其余情况按「全局 servers → 系统 DNS（fallback_to_system）」执行五态半格合并，
+//     保真主层硬错不被系统 NXDOMAIN 覆盖，所有外层循环均以调用方取消与截止时间守卫（callerContextErr）为终止边界。
 func (r *Resolver) LookupIP(ctx context.Context, host string, family option.AddressFamily) (z ports.DNSIPResult, err error) {
-	q, err := r.prepareHostQuery(ctx, host)
-	if err != nil {
+	if err = r.checkOpen(ctx); err != nil {
 		return z, err
 	}
 	if !family.IsSet() {
 		return z, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "address_family"))
 	}
-	if !q.rootAnchored {
-		if addr, pErr := netip.ParseAddr(q.host); pErr == nil {
-			return literalIPResult(q.host, addr, family)
-		}
+	in, err := parseLookupIPInput(host)
+	if err != nil {
+		return z, err
 	}
-	return r.executeIPQueryPlan(ctx, r.buildIPQueryPlan(q), family)
+	if in.isIP {
+		return literalIPResult(in.literal.String(), in.literal, family)
+	}
+	return r.executeIPQueryPlan(ctx, r.buildIPQueryPlan(in.name), family)
 }
 
-func (r *Resolver) buildIPQueryPlan(q preparedHost) []ipQueryStep {
+func (r *Resolver) buildIPQueryPlan(q dnsQueryName) []ipQueryStep {
 	// 1. 原始主机名若直接命中权威分流路由，锁定 authoritative=true，绝不拼接 search_domains 或泄漏公网/系统 DNS。
-	if routeSrvs, routeDom, matched := r.cfg.RouteServersFor(q.host); matched {
+	if routeSrvs, routeDom, matched := r.cfg.RouteServersFor(q.WireName()); matched {
 		return []ipQueryStep{{
-			host:          q.host,
+			name:          q,
 			routeServers:  routeSrvs,
 			matchedRoute:  routeDom,
 			authoritative: true,
 		}}
 	}
 	// 2. 非根锚定单标签非 localhost 主机在配置了 search_domains 时，按 [host+"."+dom..., host] 排序，
-	// 确保内部搜索域优先于裸主机名命中公网/系统 DNS。
+	// 确保内部搜索域优先于裸主机名命中公网/系统 DNS；拼接超 253B 的候选经 withSearchDomain 安全跳过。
 	searchDomains := r.cfg.SearchDomains()
-	if q.rootAnchored || strings.ContainsRune(q.host, '.') || isLocalhostName(q.host) || len(searchDomains) == 0 {
-		return []ipQueryStep{{host: q.host}}
+	if q.IsRootAnchored() || !q.IsSingleLabel() || isLocalhostName(q.WireName()) || len(searchDomains) == 0 {
+		return []ipQueryStep{{name: q}}
 	}
 	steps := make([]ipQueryStep, 0, len(searchDomains)+1)
 	for _, dom := range searchDomains {
-		cand := q.host + "." + dom
-		routeSrvs, routeDom, matched := r.cfg.RouteServersFor(cand)
+		cand := q.withSearchDomain(dom)
+		if !cand.IsValid() {
+			continue
+		}
+		routeSrvs, routeDom, matched := r.cfg.RouteServersFor(cand.WireName())
 		steps = append(steps, ipQueryStep{
-			host:          cand,
+			name:          cand,
 			routeServers:  routeSrvs,
 			matchedRoute:  routeDom,
 			authoritative: matched,
 		})
 	}
-	steps = append(steps, ipQueryStep{host: q.host})
+	steps = append(steps, ipQueryStep{name: q})
 	return steps
 }
 
-func (r *Resolver) executeIPQueryPlan(ctx context.Context, steps []ipQueryStep, family option.AddressFamily) (z ports.DNSIPResult, err error) {
-	var lastErr error
+func (r *Resolver) executeIPQueryPlan(ctx context.Context, steps []ipQueryStep, family option.AddressFamily) (ports.DNSIPResult, error) {
+	var acc queryOutcome[ports.DNSIPResult]
 	for _, step := range steps {
 		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+			return zeroVal[ports.DNSIPResult](), ctxErr
 		}
-		res, cErr := r.executeIPQueryStep(ctx, step, family)
-		if cErr == nil {
-			return res, nil
-		}
+		out := r.executeIPQueryStep(ctx, step, family)
 		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+			return zeroVal[ports.DNSIPResult](), ctxErr
 		}
-		// 若候选命中权威分流路由且发生非 ErrNotFound 故障（超时/SERVFAIL/损坏报文），立即失败关闭停止推进，防泄漏至公网/系统 DNS。
-		if step.authoritative && !errors.Is(cErr, ports.ErrNotFound) {
-			return z, cErr
+		if shouldStopChain(out.kind) {
+			return out.toResult()
 		}
-		if lastErr == nil || !errors.Is(cErr, ports.ErrNotFound) {
-			lastErr = cErr
+		// 若候选命中权威分流路由且发生非 Absence 故障（超时/SERVFAIL/损坏报文），立即失败关闭停止推进，防泄漏至公网/系统 DNS。
+		if step.authoritative && out.kind != outcomeAbsence {
+			return out.toResult()
 		}
+		acc = joinNonHit(acc, out)
 	}
-	if lastErr != nil {
-		return z, lastErr
+	if acc.kind == outcomeInvalid {
+		return zeroVal[ports.DNSIPResult](), ports.ErrNotFound
 	}
-	return z, ports.ErrNotFound
+	return acc.toResult()
 }
 
-func (r *Resolver) executeIPQueryStep(ctx context.Context, step ipQueryStep, family option.AddressFamily) (z ports.DNSIPResult, err error) {
+func (r *Resolver) executeIPQueryStep(ctx context.Context, step ipQueryStep, family option.AddressFamily) queryOutcome[ports.DNSIPResult] {
 	// 1. 权威按域分流路由：一旦命中则严格失败关闭，绝不回落公网 servers 或系统 DNS。
 	if step.authoritative {
-		return r.lookupIPOnServers(ctx, step.host, family, step.routeServers, step.matchedRoute)
+		return r.lookupIPOnServers(ctx, step.name, family, step.routeServers, step.matchedRoute)
 	}
 	// 2. 全局自定义 DNS 服务器列表。
 	if srvs := r.cfg.Servers(); len(srvs) > 0 {
-		res, sErr := r.lookupIPOnServers(ctx, step.host, family, srvs, "")
-		if sErr == nil || !r.cfg.FallbackToSystem() {
-			return res, sErr
+		primary := r.lookupIPOnServers(ctx, step.name, family, srvs, "")
+		if shouldStopChain(primary.kind) || !r.cfg.FallbackToSystem() {
+			return primary
 		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
-		}
-	} else if !r.cfg.FallbackToSystem() {
-		return r.lookupLocalhostOrFailClosed(step.host, family)
+		fallback := r.lookupIPSystem(ctx, step.name, family)
+		return combineFallbackOutcome(primary, fallback)
+	}
+	if !r.cfg.FallbackToSystem() {
+		return r.lookupLocalhostOrFailClosed(ctx, step.name, family)
 	}
 	// 3. 系统 DNS 回退。
-	return r.lookupIPSystem(ctx, step.host, family)
+	return r.lookupIPSystem(ctx, step.name, family)
 }
 
-func (r *Resolver) lookupLocalhostOrFailClosed(host string, family option.AddressFamily) (z ports.DNSIPResult, err error) {
+func (r *Resolver) lookupLocalhostOrFailClosed(ctx context.Context, q dnsQueryName, family option.AddressFamily) queryOutcome[ports.DNSIPResult] {
+	host := q.WireName()
 	if isLocalhostName(host) {
 		var addrs []netip.Addr
 		if family == option.AddressFamilyAny || family == option.AddressFamilyInet {
@@ -203,92 +206,105 @@ func (r *Resolver) lookupLocalhostOrFailClosed(host string, family option.Addres
 		if family == option.AddressFamilyAny || family == option.AddressFamilyInet6 {
 			addrs = append(addrs, netip.IPv6Loopback())
 		}
-		meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: host})
+		meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{
+			Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: host,
+		})
 		if mErr != nil {
-			return z, mErr
+			return classifyOutcome[ports.DNSIPResult](ctx, mErr)
 		}
-		return ports.NewDNSIPResult(addrs, meta)
+		res, rErr := ports.NewDNSIPResult(addrs, meta)
+		if rErr != nil {
+			return classifyOutcome[ports.DNSIPResult](ctx, rErr)
+		}
+		return hitOutcome(res)
 	}
-	return z, i18n.EF(ports.ErrNotFound, i18n.KeyHostSSHFPNoServers)
+	return absenceOutcome[ports.DNSIPResult](i18n.EF(ports.ErrNotFound, i18n.KeyHostSSHFPNoServers), false)
 }
 
 func (r *Resolver) lookupIPOnServers(
 	ctx context.Context,
-	host string,
+	q dnsQueryName,
 	family option.AddressFamily,
 	servers []domdns.ServerSpec,
 	matchedRoute string,
-) (z ports.DNSIPResult, err error) {
-	var lastErr error
-	for _, srv := range servers {
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+) queryOutcome[ports.DNSIPResult] {
+	host := q.WireName()
+	return runOnServers(ctx, servers, func(c context.Context, srv domdns.ServerSpec) queryOutcome[ports.DNSIPResult] {
+		addrsOut := r.queryServerIPs(c, srv, host, family)
+		if addrsOut.kind != outcomeHit {
+			return transferNonHit[ports.DNSIPResult](addrsOut)
 		}
-		addrs, qErr := r.queryServerIPs(ctx, srv, host, family)
-		if qErr == nil && len(addrs) > 0 {
-			meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{
-				Source: domdns.DNSSourceCustom, Server: srv.String(), CanonicalName: host, MatchedRoute: matchedRoute,
-			})
-			if mErr != nil {
-				return z, mErr
-			}
-			return ports.NewDNSIPResult(addrs, meta)
+		meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{
+			Source: domdns.DNSSourceCustom, Server: srv.String(), CanonicalName: host, MatchedRoute: matchedRoute,
+		})
+		if mErr != nil {
+			return classifyOutcome[ports.DNSIPResult](c, mErr)
 		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+		res, rErr := ports.NewDNSIPResult(addrsOut.value, meta)
+		if rErr != nil {
+			return classifyOutcome[ports.DNSIPResult](c, rErr)
 		}
-		if qErr != nil && !errors.Is(qErr, ports.ErrNotFound) {
-			lastErr = qErr
-		}
-	}
-	if lastErr != nil {
-		return z, lastErr
-	}
-	return z, ports.ErrNotFound
+		return hitOutcome(res)
+	})
 }
 
-func (r *Resolver) queryServerIPs(ctx context.Context, srv domdns.ServerSpec, host string, family option.AddressFamily) ([]netip.Addr, error) {
+func (r *Resolver) queryServerIPs(ctx context.Context, srv domdns.ServerSpec, host string, family option.AddressFamily) queryOutcome[[]netip.Addr] {
 	switch family {
 	case option.AddressFamilyInet:
-		return r.querySingleFamilyOnServer(ctx, srv, host, dnsTypeA)
+		return r.querySingleFamilyOutcome(ctx, srv, host, dnsTypeA)
 	case option.AddressFamilyInet6:
-		addrs, err := r.querySingleFamilyOnServer(ctx, srv, host, dnsTypeAAAA)
-		return filterPureIPv6(addrs), err
+		out := r.querySingleFamilyOutcome(ctx, srv, host, dnsTypeAAAA)
+		if out.kind != outcomeHit {
+			return out
+		}
+		pure := filterPureIPv6(out.value)
+		if len(pure) == 0 {
+			return absenceOutcome[[]netip.Addr](ports.ErrNotFound, false)
+		}
+		return hitOutcome(pure)
 	default:
 		return r.queryDualFamilyOnServer(ctx, srv, host)
 	}
 }
 
-func (r *Resolver) queryDualFamilyOnServer(ctx context.Context, srv domdns.ServerSpec, host string) ([]netip.Addr, error) {
-	var v4, v6 []netip.Addr
-	var err4, err6 error
+func (r *Resolver) queryDualFamilyOnServer(ctx context.Context, srv domdns.ServerSpec, host string) queryOutcome[[]netip.Addr] {
+	var o4, o6 queryOutcome[[]netip.Addr]
 	_ = conc.RunWait(ctx, func(wCtx context.Context, n *conc.Nursery) error {
 		_ = n.Go(func(c context.Context) error {
-			v4, err4 = r.querySingleFamilyOnServer(c, srv, host, dnsTypeA)
+			o4 = r.querySingleFamilyOutcome(c, srv, host, dnsTypeA)
 			return nil
 		})
 		_ = n.Go(func(c context.Context) error {
-			v6, err6 = r.querySingleFamilyOnServer(c, srv, host, dnsTypeAAAA)
+			o6 = r.querySingleFamilyOutcome(c, srv, host, dnsTypeAAAA)
 			return nil
 		})
 		return nil
 	})
-	merged := make([]netip.Addr, 0, len(v4)+len(v6))
-	merged = append(merged, v4...)
-	merged = append(merged, v6...)
-	if len(merged) > 0 {
-		return merged, nil
-	}
 	if ctxErr := callerContextErr(ctx); ctxErr != nil {
-		return nil, ctxErr
+		return canceledOutcome[[]netip.Addr](ctxErr)
 	}
-	if err4 != nil && !errors.Is(err4, ports.ErrNotFound) {
-		return nil, err4
+	var merged []netip.Addr
+	if o4.kind == outcomeHit {
+		merged = append(merged, o4.value...)
 	}
-	if err6 != nil && !errors.Is(err6, ports.ErrNotFound) {
-		return nil, err6
+	if o6.kind == outcomeHit {
+		merged = append(merged, o6.value...)
 	}
-	return nil, ports.ErrNotFound
+	if len(merged) > 0 {
+		return hitOutcome(merged)
+	}
+	return joinNonHit(o4, o6)
+}
+
+func (r *Resolver) querySingleFamilyOutcome(ctx context.Context, srv domdns.ServerSpec, host string, qtype uint16) queryOutcome[[]netip.Addr] {
+	addrs, err := r.querySingleFamilyOnServer(ctx, srv, host, qtype)
+	if err != nil {
+		return classifyOutcome[[]netip.Addr](ctx, err)
+	}
+	if len(addrs) == 0 {
+		return absenceOutcome[[]netip.Addr](ports.ErrNotFound, false)
+	}
+	return hitOutcome(addrs)
 }
 
 func (r *Resolver) querySingleFamilyOnServer(ctx context.Context, srv domdns.ServerSpec, host string, qtype uint16) ([]netip.Addr, error) {
@@ -324,9 +340,9 @@ func (r *Resolver) querySingleFamilyOnServer(ctx context.Context, srv domdns.Ser
 	return nil, i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostSSHFPCNAMETooDeep, i18n.BoundStr("host", host))
 }
 
-func (r *Resolver) lookupIPSystem(ctx context.Context, host string, family option.AddressFamily) (z ports.DNSIPResult, err error) {
+func (r *Resolver) lookupIPSystem(ctx context.Context, q dnsQueryName, family option.AddressFamily) queryOutcome[ports.DNSIPResult] {
 	if ctxErr := callerContextErr(ctx); ctxErr != nil {
-		return z, ctxErr
+		return canceledOutcome[ports.DNSIPResult](ctxErr)
 	}
 	network := "ip"
 	switch family {
@@ -335,17 +351,23 @@ func (r *Resolver) lookupIPSystem(ctx context.Context, host string, family optio
 	case option.AddressFamilyInet6:
 		network = "ip6"
 	}
-	rawAddrs, err := r.systemBackend.LookupNetIP(ctx, network, host)
+	rawAddrs, err := r.systemBackend.LookupNetIP(ctx, network, q.SystemName())
 	if err != nil {
-		return z, mapSystemDNSError(ctx, err)
+		return classifyOutcome[ports.DNSIPResult](ctx, mapSystemDNSError(ctx, err))
 	}
 	addrs := filterSystemAddrs(rawAddrs, family)
 	if len(addrs) == 0 {
-		return z, ports.ErrNotFound
+		return absenceOutcome[ports.DNSIPResult](ports.ErrNotFound, false)
 	}
-	meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: host})
+	meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{
+		Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: q.WireName(),
+	})
 	if mErr != nil {
-		return z, mErr
+		return classifyOutcome[ports.DNSIPResult](ctx, mErr)
 	}
-	return ports.NewDNSIPResult(addrs, meta)
+	res, rErr := ports.NewDNSIPResult(addrs, meta)
+	if rErr != nil {
+		return classifyOutcome[ports.DNSIPResult](ctx, rErr)
+	}
+	return hitOutcome(res)
 }

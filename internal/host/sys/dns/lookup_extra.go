@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"unicode"
 
 	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -18,64 +17,63 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// LookupCNAME 按「权威分流 routes → 全局 servers → 系统 DNS」查询 CNAME；
-// 严格不应用 search_domains；仅 NXDOMAIN 返回 ErrNotFound，NODATA 返回主机自身规范名。
+// LookupCNAME 按「权威分流 routes → 全局 servers → 系统 DNS」与五态错误代数查询 CNAME：
+// 严格不应用 search_domains；向 SystemBackend 完整保真根锚定尾点 '.'；
+// 仅 NXDOMAIN 归入 Absence，NODATA 返回主机自身规范名，主层硬错绝不被系统 NXDOMAIN 覆盖。
 func (r *Resolver) LookupCNAME(ctx context.Context, host string) (z ports.DNSCNAMEResult, err error) {
-	q, err := r.prepareHostQuery(ctx, host)
+	if err = r.checkOpen(ctx); err != nil {
+		return z, err
+	}
+	q, err := parseDNSQueryName(host)
 	if err != nil {
 		return z, err
 	}
-	normHost := q.host
-	if routeSrvs, routeDom, matched := r.cfg.RouteServersFor(normHost); matched {
-		return r.lookupCNAMEOnServers(ctx, normHost, routeSrvs, routeDom)
+	if routeSrvs, routeDom, matched := r.cfg.RouteServersFor(q.WireName()); matched {
+		return r.lookupCNAMEOnServers(ctx, q, routeSrvs, routeDom).toResult()
 	}
 	if srvs := r.cfg.Servers(); len(srvs) > 0 {
-		res, sErr := r.lookupCNAMEOnServers(ctx, normHost, srvs, "")
-		if sErr == nil || !r.cfg.FallbackToSystem() {
-			return res, sErr
+		primary := r.lookupCNAMEOnServers(ctx, q, srvs, "")
+		if shouldStopChain(primary.kind) || !r.cfg.FallbackToSystem() {
+			return primary.toResult()
 		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
-		}
-	} else if !r.cfg.FallbackToSystem() {
+		fallback := r.lookupCNAMESystem(ctx, q)
+		return combineFallbackOutcome(primary, fallback).toResult()
+	}
+	if !r.cfg.FallbackToSystem() {
 		return z, i18n.EF(ports.ErrNotFound, i18n.KeyHostSSHFPNoServers)
 	}
-	return r.lookupCNAMESystem(ctx, normHost)
+	return r.lookupCNAMESystem(ctx, q).toResult()
 }
 
-func (r *Resolver) lookupCNAMEOnServers(ctx context.Context, host string, servers []domdns.ServerSpec, matchedRoute string) (z ports.DNSCNAMEResult, err error) {
-	var lastErr error
-	for _, srv := range servers {
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
-		}
-		res, hit, qErr := r.queryCNAMEOnServer(ctx, srv, host, matchedRoute)
-		if hit {
-			return res, nil
-		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
-		}
-		if qErr != nil && !errors.Is(qErr, ports.ErrNotFound) {
-			lastErr = qErr
-		}
-	}
-	if lastErr != nil {
-		return z, lastErr
-	}
-	return z, ports.ErrNotFound
+func (r *Resolver) lookupCNAMEOnServers(
+	ctx context.Context,
+	q dnsQueryName,
+	servers []domdns.ServerSpec,
+	matchedRoute string,
+) queryOutcome[ports.DNSCNAMEResult] {
+	return runOnServers(ctx, servers, func(c context.Context, srv domdns.ServerSpec) queryOutcome[ports.DNSCNAMEResult] {
+		return r.queryCNAMEOnServer(c, srv, q, matchedRoute)
+	})
 }
 
-func (r *Resolver) queryCNAMEOnServer(ctx context.Context, srv domdns.ServerSpec, host, matchedRoute string) (z ports.DNSCNAMEResult, hit bool, err error) {
+func (r *Resolver) queryCNAMEOnServer(
+	ctx context.Context,
+	srv domdns.ServerSpec,
+	q dnsQueryName,
+	matchedRoute string,
+) queryOutcome[ports.DNSCNAMEResult] {
+	host := q.WireName()
 	msg, qErr := r.exchangeDNS(ctx, srv, host, dnsTypeCNAME)
 	if qErr != nil {
-		return z, false, qErr
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, qErr)
 	}
 	if msg.rcode == dnsRcodeNXDomain {
-		return z, false, ports.ErrNotFound
+		return absenceOutcome[ports.DNSCNAMEResult](ports.ErrNotFound, false)
 	}
 	if msg.rcode != dnsRcodeOK {
-		return z, false, i18n.EF(ports.ErrDialFailed, i18n.KeyHostSSHFPDNSRcode, i18n.BoundStr("server", srv.String()), i18n.Int("rcode", int(msg.rcode)))
+		return hardErrorOutcome[ports.DNSCNAMEResult](
+			i18n.EF(ports.ErrDialFailed, i18n.KeyHostSSHFPDNSRcode, i18n.BoundStr("server", srv.String()), i18n.Int("rcode", int(msg.rcode))),
+		)
 	}
 	target := extractFirstCNAME(msg.answers, host)
 	if target == "" {
@@ -86,33 +84,45 @@ func (r *Resolver) queryCNAMEOnServer(ctx context.Context, srv domdns.ServerSpec
 		Source: domdns.DNSSourceCustom, Server: srv.String(), CanonicalName: host, MatchedRoute: matchedRoute,
 	})
 	if mErr != nil {
-		return z, false, mErr
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, mErr)
 	}
 	res, rErr := ports.NewDNSCNAMEResult(target, meta)
-	return res, rErr == nil, rErr
+	if rErr != nil {
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, rErr)
+	}
+	return hitOutcome(res)
 }
 
-func (r *Resolver) lookupCNAMESystem(ctx context.Context, host string) (z ports.DNSCNAMEResult, err error) {
+func (r *Resolver) lookupCNAMESystem(ctx context.Context, q dnsQueryName) queryOutcome[ports.DNSCNAMEResult] {
 	if ctxErr := callerContextErr(ctx); ctxErr != nil {
-		return z, ctxErr
+		return canceledOutcome[ports.DNSCNAMEResult](ctxErr)
 	}
-	raw, err := r.systemBackend.LookupCNAME(ctx, host)
+	raw, err := r.systemBackend.LookupCNAME(ctx, q.SystemName())
 	if err != nil {
-		return z, mapSystemDNSError(ctx, err)
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, mapSystemDNSError(ctx, err))
 	}
-	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
-	if norm == "" {
-		return z, ports.ErrNotFound
+	parsed, pErr := parseDNSQueryName(raw)
+	if pErr != nil {
+		// 系统后端返回的 CNAME 目标畸形时按报文损坏处理，严禁混同为调用方 ErrInvalidArgument。
+		return hardErrorOutcome[ports.DNSCNAMEResult](i18n.EF(ports.ErrCorruptData, i18n.KeyHostSSHFPDNSWireMalformed))
 	}
-	meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: host})
+	meta, mErr := ports.NewDNSLookupMeta(ports.DNSLookupMetaSpec{
+		Source: domdns.DNSSourceSystem, Server: "system", CanonicalName: q.WireName(),
+	})
 	if mErr != nil {
-		return z, mErr
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, mErr)
 	}
-	return ports.NewDNSCNAMEResult(norm, meta)
+	res, rErr := ports.NewDNSCNAMEResult(parsed.WireName(), meta)
+	if rErr != nil {
+		return classifyOutcome[ports.DNSCNAMEResult](ctx, rErr)
+	}
+	return hitOutcome(res)
 }
 
-// LookupSSHFP 按「权威分流 routes → 全局 servers → 系统 DNS（绝不继承 dns.trust_ad）」查询 SSHFP；
-// 严格不应用 search_domains，IP 字面量直接返回空切片。
+// LookupSSHFP 按「权威分流 routes → 全局 servers → 系统 DNS（绝不继承 dns.trust_ad）」与五态错误代数查询 SSHFP：
+// 严格不应用 search_domains，IP 字面量直接返回空切片；
+// 仅当全链路终态为无硬错的 outcomeAbsence 且 noSystemServers=true（如无自定义硬错且 MCP opFS==nil 或无系统 DNS）时
+// 才在最外层返回空结果，彻底杜绝自定义 DNS 硬错被静默降级为空记录。
 func (r *Resolver) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) (z ports.DNSSSHFPResult, err error) {
 	if err = r.checkOpen(ctx); err != nil {
 		return z, err
@@ -124,33 +134,47 @@ func (r *Resolver) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) 
 		return makeEmptySSHFP(domdns.DNSSourceSystem, "system", host.String(), "")
 	}
 	name := host.String()
+	final := r.executeSSHFPQuery(ctx, name)
+	if final.kind == outcomeAbsence && final.noSystemServers {
+		return makeEmptySSHFP(domdns.DNSSourceSystem, "system", name, "")
+	}
+	return final.toResult()
+}
+
+func (r *Resolver) executeSSHFPQuery(ctx context.Context, name string) queryOutcome[ports.DNSSSHFPResult] {
 	if routeSrvs, routeDom, matched := r.cfg.RouteServersFor(name); matched {
 		return r.lookupSSHFPOnServers(ctx, name, routeSrvs, domdns.DNSSourceCustom, routeDom, r.cfg.EffectiveTrustADFor)
 	}
 	if srvs := r.cfg.Servers(); len(srvs) > 0 {
-		res, sErr := r.lookupSSHFPOnServers(ctx, name, srvs, domdns.DNSSourceCustom, "", r.cfg.EffectiveTrustADFor)
-		if sErr == nil || !r.cfg.FallbackToSystem() {
-			return res, sErr
+		primary := r.lookupSSHFPOnServers(ctx, name, srvs, domdns.DNSSourceCustom, "", r.cfg.EffectiveTrustADFor)
+		if shouldStopChain(primary.kind) || !r.cfg.FallbackToSystem() {
+			return primary
 		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+		fallback := r.lookupSSHFPSystem(ctx, name)
+		return combineFallbackOutcome(primary, fallback)
+	}
+	if !r.cfg.FallbackToSystem() {
+		res, err := makeEmptySSHFP(domdns.DNSSourceCustom, "custom", name, "")
+		if err != nil {
+			return classifyOutcome[ports.DNSSSHFPResult](ctx, err)
 		}
-	} else if !r.cfg.FallbackToSystem() {
-		return makeEmptySSHFP(domdns.DNSSourceCustom, "custom", name, "")
+		return hitOutcome(res)
 	}
 	return r.lookupSSHFPSystem(ctx, name)
 }
 
-func (r *Resolver) lookupSSHFPSystem(ctx context.Context, name string) (z ports.DNSSSHFPResult, err error) {
+func (r *Resolver) lookupSSHFPSystem(ctx context.Context, name string) queryOutcome[ports.DNSSSHFPResult] {
 	if ctxErr := callerContextErr(ctx); ctxErr != nil {
-		return z, ctxErr
+		return canceledOutcome[ports.DNSSSHFPResult](ctxErr)
 	}
 	sysCfg, err := loadSystemDNSConfigOS(ctx, r.opFS)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
-			return makeEmptySSHFP(domdns.DNSSourceSystem, "system", name, "")
+			// 无可用系统 DNS 服务器（含 Unix MCP opFS==nil、空 resolv.conf、Windows 无 DNS 网卡）标记为 Absence，
+			// 绝不在内部捏造为 outcomeHit，确保外层五态半格合并能如实保真主层硬错。
+			return absenceOutcome[ports.DNSSSHFPResult](err, true)
 		}
-		return z, err
+		return classifyOutcome[ports.DNSSSHFPResult](ctx, err)
 	}
 	// 系统 DNS 回退绝不继承全局 dns.trust_ad，仅受 OS 自身配置且限定环回服务器信任 AD。
 	trustFn := func(srv domdns.ServerSpec) bool { return sysCfg.trustAD && srv.IsLoopbackIP() }
@@ -164,28 +188,18 @@ func (r *Resolver) lookupSSHFPOnServers(
 	src domdns.DNSSourceKind,
 	matchedRoute string,
 	trustADFn func(domdns.ServerSpec) bool,
-) (z ports.DNSSSHFPResult, err error) {
-	var lastErr error
-	for _, srv := range servers {
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
+) queryOutcome[ports.DNSSSHFPResult] {
+	return runOnServers(ctx, servers, func(c context.Context, srv domdns.ServerSpec) queryOutcome[ports.DNSSSHFPResult] {
+		recs, qErr := r.querySSHFPChainOnServer(c, srv, host, trustADFn(srv))
+		if qErr != nil {
+			return classifyOutcome[ports.DNSSSHFPResult](c, qErr)
 		}
-		recs, qErr := r.querySSHFPChainOnServer(ctx, srv, host, trustADFn(srv))
-		if qErr == nil {
-			return buildSSHFPHitResult(src, srv, host, matchedRoute, recs)
+		res, bErr := buildSSHFPHitResult(src, srv, host, matchedRoute, recs)
+		if bErr != nil {
+			return classifyOutcome[ports.DNSSSHFPResult](c, bErr)
 		}
-		if ctxErr := callerContextErr(ctx); ctxErr != nil {
-			return z, ctxErr
-		}
-		// 统一 NXDOMAIN（ErrNotFound）语义：继续探测后续服务器并在全量未命中时返回 ErrNotFound 以触发系统回退。
-		if !errors.Is(qErr, ports.ErrNotFound) {
-			lastErr = qErr
-		}
-	}
-	if lastErr != nil {
-		return z, lastErr
-	}
-	return z, ports.ErrNotFound
+		return hitOutcome(res)
+	})
 }
 
 func buildSSHFPHitResult(src domdns.DNSSourceKind, srv domdns.ServerSpec, host, matchedRoute string, recs []ports.SSHFPRecord) (z ports.DNSSSHFPResult, err error) {
@@ -240,40 +254,6 @@ func (r *Resolver) checkOpen(ctx context.Context) error {
 		return ports.ErrNilContext
 	}
 	return callerContextErr(ctx)
-}
-
-type preparedHost struct {
-	host         string
-	rootAnchored bool
-}
-
-func (r *Resolver) prepareHostQuery(ctx context.Context, host string) (preparedHost, error) {
-	if err := r.checkOpen(ctx); err != nil {
-		return preparedHost{}, err
-	}
-	if host == "" || hasBadHostChar(host) {
-		return preparedHost{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "host"), domi18n.BoundStr("value", host))
-	}
-	lower := strings.ToLower(host)
-	rootAnchored := strings.HasSuffix(lower, ".")
-	norm := strings.TrimSuffix(lower, ".")
-	if norm == "" {
-		return preparedHost{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "host"))
-	}
-	// 拒绝连续多尾点（如 "app.."、".."），避免静默吞掉非法域名后缀。
-	if strings.HasSuffix(norm, ".") {
-		return preparedHost{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "host"), domi18n.BoundStr("value", host))
-	}
-	return preparedHost{host: norm, rootAnchored: rootAnchored}, nil
-}
-
-func hasBadHostChar(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
 }
 
 func literalIPResult(host string, addr netip.Addr, family option.AddressFamily) (z ports.DNSIPResult, err error) {

@@ -3,8 +3,6 @@ package simports
 import (
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -75,13 +73,53 @@ func (r *DNSResolver) RecordedQueries() []string {
 	return r.Queries()
 }
 
+const (
+	maxSimDNSHostLen  = 253
+	maxSimDNSLabelLen = 63
+)
+
+// normalizeDNSHost 对齐生产 DNS 解析器与 netaddr.HasForbiddenTextChar 严格校验并规范化仿真主机名：
+// 拒绝空串、非法 UTF-8/空白/控制/Unicode Cf/行段分隔符、裸根点、多尾点、前导 '.'、中间 ".."、
+// 超 63B 标签、超 253B 总长、首尾 '-' 及非法标签字符，并折叠为 ASCII 小写无尾点形式。
 func normalizeDNSHost(raw string) (string, bool) {
-	s := strings.TrimSuffix(strings.TrimSpace(raw), ".")
-	if s == "" || len(s) > 255 || !utf8.ValidString(s) {
+	if raw == "" || netaddr.HasForbiddenTextChar(raw) {
 		return "", false
 	}
-	if strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+	trimmed := strings.TrimSuffix(raw, ".")
+	if trimmed == "" || len(trimmed) > maxSimDNSHostLen || trimmed[0] == '.' || trimmed[len(trimmed)-1] == '.' {
 		return "", false
 	}
-	return strings.ToLower(s), true
+	buf := make([]byte, len(trimmed))
+	start := 0
+	for i := 0; i <= len(trimmed); i++ {
+		if i < len(trimmed) && trimmed[i] != '.' {
+			continue
+		}
+		if !writeNormalizedSimLabel(buf[start:i], trimmed[start:i]) {
+			return "", false
+		}
+		if i < len(trimmed) {
+			buf[i] = '.'
+		}
+		start = i + 1
+	}
+	return string(buf), true
+}
+
+func writeNormalizedSimLabel(dst []byte, label string) bool {
+	if len(label) == 0 || len(label) > maxSimDNSLabelLen || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			dst[i] = c + ('a' - 'A')
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-':
+			dst[i] = c
+		default:
+			return false
+		}
+	}
+	return true
 }
