@@ -431,7 +431,7 @@ func TestTransfer_PrivilegedSFTP_VaultPromptAndRestrictions(t *testing.T) {
 	remoteFile := mustRemotePath(t, "/etc/app.conf")
 	mustWriteRemote(t, rfs, "/etc/app.conf", []byte("secret-cfg=1\n"))
 
-	pl := mustTestPlan(t, "198.51.100.42")
+	pl := mustTestPlanForNode(t, "web-01", "198.51.100.42")
 	sudoPol := mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)
 
 	// Step 1: 提权 ReadFile 抬升至 RiskDangerous 并触发两步审批挑战。
@@ -539,7 +539,7 @@ func TestTransfer_BatchSCPUpload_ConcurrentSequentialAndFailFast(t *testing.T) {
 		nid, nErr := inventory.ParseNodeID(item.id)
 		requireNoErr(t, nErr, "ParseNodeID")
 		requireNoErr(t, rig.dialer.rfsForHost(item.ip).MkdirAll(ctx, mustRemotePath(t, "/opt"), 0o755), "MkdirAll /opt")
-		targets = append(targets, transfer.BatchSCPTarget{NodeID: nid, Plan: mustTestPlan(t, item.ip)})
+		targets = append(targets, transfer.BatchSCPTarget{NodeID: nid, Plan: mustTestPlanForNode(t, item.id, item.ip)})
 	}
 	dest := mustRemotePath(t, "/opt/app.bin")
 
@@ -591,8 +591,8 @@ func TestTransfer_RelayRemoteTransfer_AndCopyRemoteFile(t *testing.T) {
 
 	srcRFS := rig.dialer.rfsForHost("198.51.100.21")
 	dstRFS := rig.dialer.rfsForHost("198.51.100.22")
-	srcPlan := mustTestPlan(t, "198.51.100.21")
-	dstPlan := mustTestPlan(t, "198.51.100.22")
+	srcPlan := mustTestPlanForNode(t, "src-1", "198.51.100.21")
+	dstPlan := mustTestPlanForNode(t, "dst-1", "198.51.100.22")
 
 	data := bytes.Repeat([]byte("relay-stream-data-"), 5000)
 	sum := sha256.Sum256(data)
@@ -691,7 +691,7 @@ func TestTransfer_StatTree_SingleLeaseBFSAndFilters(t *testing.T) {
 	}
 	requireNoErr(t, rfs.PutSymlink(mustRemotePath(t, "/srv/linkdir"), "/ext"), "PutSymlink")
 
-	pl := mustTestPlan(t, "198.51.100.42")
+	pl := mustTestPlanForNode(t, "web-01", "198.51.100.42")
 	before := rig.dialer.openRFSCalls.Load()
 	res, err := rig.svc.StatTree(ctx, transfer.StatTreeRequest{
 		CallBase:       transfer.CallBase{Plan: pl, NodeID: "web-01"},
@@ -819,7 +819,7 @@ func TestTransfer_PatchFile_FuzzyIndentAndConflictLines(t *testing.T) {
 		transfer.TextEditOptions{FuzzyIndent: true},
 	)
 	requireNoErr(t, err, "NewTextEditWithOptions")
-	pl := mustTestPlan(t, "198.51.100.42")
+	pl := mustTestPlanForNode(t, "web-01", "198.51.100.42")
 	_, err = rig.svc.PatchFile(ctx, transfer.PatchFileRequest{
 		CallBase: transfer.CallBase{Plan: pl, NodeID: "web-01"},
 		Path:     target,

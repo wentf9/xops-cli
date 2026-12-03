@@ -76,7 +76,7 @@ func (s *Service) ListDockerContainers(ctx context.Context, req ListDockerContai
 	}
 	nodeID := resolveNodeID(base.hop, req.NodeID)
 	cmd := obsprobe.FormatDockerPSCommand(req.IncludeStopped)
-	gateReq, err := buildListDockerGateRequest(req, base.hop, nodeID, maxItems, cmd)
+	gateReq, err := buildListDockerGateRequest(req, nodeID, maxItems, cmd)
 	if err != nil {
 		return ListDockerContainersResult{}, err
 	}
@@ -140,18 +140,14 @@ func (s *Service) validateListDockerRequest(ctx context.Context, req ListDockerC
 
 func buildListDockerGateRequest(
 	req ListDockerContainersRequest,
-	hop plan.HopSpec,
 	nodeID string,
 	maxItems int,
 	cmd string,
 ) (gate.GateRequest[security.CapInspect], error) {
-	return newObsGateReq[security.CapInspect](security.OperationBindingSpec{
+	return newObsGateReq[security.CapInspect](req.Plan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityInspect,
 		Tool:       toolObservability,
 		Action:     "list_docker_containers",
-		NodeID:     nodeID,
-		Endpoint:   algebraic.Some(hop.Endpoint()),
-		PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
 		Parameters: map[string]string{
 			"include_stopped": strconv.FormatBool(req.IncludeStopped),
 			"max_containers":  strconv.Itoa(maxItems),

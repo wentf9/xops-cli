@@ -74,11 +74,12 @@ type ResolvedTarget struct {
 	privilegePasswordRef                algebraic.Option[secret.Ref]
 	policy                              option.EffectivePolicy
 	plan                                plan.SealedConnectionPlan
+	policyBinding                       plan.TargetPolicyBinding
 	trace                               domdns.ResolutionTrace
 	valid                               bool
 }
 
-// NewResolvedTarget 校验核心必填字段并构造不可变 ResolvedTarget。
+// NewResolvedTarget 校验核心必填字段与目标策略主体绑定不变量并构造不可变 ResolvedTarget。
 func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 	if spec.NodeID == "" || spec.Origin == nil || !spec.Origin.IsValid() || !spec.Policy.IsValid() || !spec.Plan.IsValid() {
 		return ResolvedTarget{}
@@ -87,6 +88,10 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 		return ResolvedTarget{}
 	}
 	if spec.MatchedAdHocProfileProvidesIdentity && spec.MatchedAdHocProfile.IsNone() {
+		return ResolvedTarget{}
+	}
+	tb, err := plan.DeriveTargetPolicyBinding(spec.NodeID, spec.Plan)
+	if err != nil {
 		return ResolvedTarget{}
 	}
 	return ResolvedTarget{
@@ -106,13 +111,14 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 		privilegePasswordRef:                spec.PrivilegePasswordRef,
 		policy:                              spec.Policy,
 		plan:                                spec.Plan,
+		policyBinding:                       tb,
 		trace:                               spec.Trace,
 		valid:                               true,
 	}
 }
 
 func (r ResolvedTarget) IsValid() bool {
-	if !r.valid || r.nodeID == "" || r.origin == nil || !r.origin.IsValid() || !r.policy.IsValid() || !r.plan.IsValid() {
+	if !r.valid || r.nodeID == "" || r.origin == nil || !r.origin.IsValid() || !r.policy.IsValid() || !r.plan.IsValid() || !r.policyBinding.IsValid() {
 		return false
 	}
 	if pid, ok := r.matchedAdHocProfile.Get(); ok && !pid.IsValid() {
@@ -125,6 +131,20 @@ func (r ResolvedTarget) NodeID() string                  { return r.nodeID }
 func (r ResolvedTarget) Origin() inventory.NodeOrigin    { return r.origin }
 func (r ResolvedTarget) Policy() option.EffectivePolicy  { return r.policy }
 func (r ResolvedTarget) Plan() plan.SealedConnectionPlan { return r.plan }
+
+// PolicyBinding 返回目标的不可变调度槽位与授权策略主体绑定投影；零值恒返回无效零绑定。
+func (r ResolvedTarget) PolicyBinding() plan.TargetPolicyBinding {
+	var zero plan.TargetPolicyBinding
+	return pickIf(r.IsValid(), r.policyBinding, zero)
+}
+
+// PolicySubjects 返回送入 Gate node_overrides 求值的完整授权策略主体防御性拷贝；无效零值返回 nil。
+func (r ResolvedTarget) PolicySubjects() []string {
+	if !r.IsValid() {
+		return nil
+	}
+	return r.policyBinding.PolicySubjects()
+}
 func (r ResolvedTarget) Aliases() []inventory.Alias {
 	return pickIf(r.IsValid(), slices.Clone(r.aliases), nil)
 }

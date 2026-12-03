@@ -17,5 +17,6 @@ func TestFailClosed(t *testing.T) {
 		"example.com/consumer",
 		"example.com/errswallow",
 		"example.com/zerocheck",
+		"example.com/bindingguard",
 	)
 }

@@ -29,12 +29,16 @@ type GateReqInput struct {
 	Stream                  *events.OperationStream
 }
 
-// BuildGateReq 基于规划参数构造 OperationBinding 与对应能力的 gate.GateRequest[C]。
+// BuildGateReq 基于规划参数经 plan.BindPlanTarget 统一回填槽位、策略主体、端点与计划摘要并构造 gate.GateRequest[C]。
 func BuildGateReq[C security.Capability](in GateReqInput) (gate.GateRequest[C], error) {
-	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityKindOf[C](), Tool: "ssh", Action: in.Action, NodeID: in.NodeID, Endpoint: algebraic.Some(in.TargetHop.Endpoint()),
-		CanonicalPaths: in.Paths, RecursivePaths: in.RecursivePaths, CommandDigest: in.CmdDigest, PlanDigest: algebraic.Some(in.Plan.PlanDigest().SecurityDigest()), Parameters: in.Params,
+	boundSpec, err := plan.BindPlanTarget(in.Plan, in.NodeID, security.OperationBindingSpec{
+		Capability: security.CapabilityKindOf[C](), Tool: "ssh", Action: in.Action,
+		CanonicalPaths: in.Paths, RecursivePaths: in.RecursivePaths, CommandDigest: in.CmdDigest, Parameters: in.Params,
 	})
+	if err != nil {
+		return ZeroVal[gate.GateRequest[C]](), err
+	}
+	binding, err := security.NewOperationBinding(boundSpec)
 	if err != nil {
 		return ZeroVal[gate.GateRequest[C]](), err
 	}

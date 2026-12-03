@@ -14,6 +14,7 @@ import (
 // DisallowNativeMux 默认 false；ForwardBindOptions 为 None 时继承适配器最严默认策略。
 type MuxServeOptionsSpec struct {
 	NodeID              string
+	TargetBinding       algebraic.Option[plan.TargetPolicyBinding]
 	Endpoint            netaddr.Endpoint
 	PlanDigest          algebraic.Option[plan.PlanDigest]
 	User                algebraic.Option[option.Username]
@@ -54,12 +55,23 @@ func NewMuxServeOptions(spec MuxServeOptionsSpec) (MuxServeOptions, error) {
 	if err != nil {
 		return MuxServeOptions{}, err
 	}
+	if tb, ok := spec.TargetBinding.Get(); ok {
+		if !tb.IsValid() || (nodeID != "" && nodeID != tb.SlotID()) {
+			return MuxServeOptions{}, pc.FieldErr(ErrInvalidArgument, "target_binding")
+		}
+		if nodeID == "" {
+			nodeID = tb.SlotID()
+		}
+	}
 	spec.NodeID = nodeID
 	spec.HopCount = normHops
 	return MuxServeOptions{s: spec, valid: true}, nil
 }
 
 func (o MuxServeOptions) IsValid() bool {
+	if tb, ok := o.s.TargetBinding.Get(); ok && (!tb.IsValid() || (o.s.NodeID != "" && o.s.NodeID != tb.SlotID())) {
+		return false
+	}
 	fb, hasFB := o.s.ForwardBindOptions.Get()
 	return pc.IsValidMuxServeOptions(
 		o.valid, o.s.PlanDigest, o.s.User, o.s.HopCount, o.s.Persist,
@@ -69,6 +81,11 @@ func (o MuxServeOptions) IsValid() bool {
 func (o MuxServeOptions) IsZero() bool { return !o.IsValid() }
 func (o MuxServeOptions) NodeID() string {
 	return pc.OrZero(o.IsValid(), o.s.NodeID)
+}
+
+// TargetBinding 返回可选目标策略主体绑定投影（用于入站原生 OpenSSH Mux 授权透传完整 PolicySubjects）；无效零值返回 None。
+func (o MuxServeOptions) TargetBinding() algebraic.Option[plan.TargetPolicyBinding] {
+	return pc.OrZero(o.IsValid(), o.s.TargetBinding)
 }
 func (o MuxServeOptions) Endpoint() netaddr.Endpoint {
 	return pc.OrZero(o.IsValid(), o.s.Endpoint)
@@ -101,6 +118,7 @@ func (o MuxServeOptions) Equal(other MuxServeOptions) bool {
 	epEq := (o.s.Endpoint.IsZero() && other.s.Endpoint.IsZero()) || o.s.Endpoint.Equal(other.s.Endpoint)
 	return o.IsValid() && other.IsValid() &&
 		o.s.NodeID == other.s.NodeID && epEq &&
+		pc.OptEqualFunc(o.s.TargetBinding, other.s.TargetBinding, plan.TargetPolicyBinding.Equal) &&
 		pc.OptEqualFunc(o.s.PlanDigest, other.s.PlanDigest, plan.PlanDigest.Equal) &&
 		pc.OptEqualFunc(o.s.User, other.s.User, option.Username.Equal) &&
 		o.s.HopCount == other.s.HopCount &&

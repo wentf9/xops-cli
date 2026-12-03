@@ -20,24 +20,26 @@ var _ ports.MuxServeOptionsPort = (*MuxSocket)(nil)
 
 // NativeSessionRequest 描述入站原生 OpenSSH MUX_C_NEW_SESSION 的授权校验与目标身份绑定上下文（ADR-019 D3 / v2.2 S3-Q3）。
 type NativeSessionRequest struct {
-	NodeID     string
-	Endpoint   algebraic.Option[netaddr.Endpoint]
-	PlanDigest algebraic.Option[plan.PlanDigest]
-	Command    string
-	Subsystem  bool
-	WantTTY    bool
-	WantAgent  bool
-	Term       string
-	Env        map[string]string
+	NodeID        string
+	TargetBinding algebraic.Option[plan.TargetPolicyBinding]
+	Endpoint      algebraic.Option[netaddr.Endpoint]
+	PlanDigest    algebraic.Option[plan.PlanDigest]
+	Command       string
+	Subsystem     bool
+	WantTTY       bool
+	WantAgent     bool
+	Term          string
+	Env           map[string]string
 }
 
 // NativeStdioFwdRequest 描述入站原生 OpenSSH MUX_C_NEW_STDIO_FWD 的授权校验与目标身份绑定上下文（ADR-019 D3 / v2.2 S3-Q3）。
 type NativeStdioFwdRequest struct {
-	NodeID     string
-	Endpoint   algebraic.Option[netaddr.Endpoint]
-	PlanDigest algebraic.Option[plan.PlanDigest]
-	Host       string
-	Port       uint16
+	NodeID        string
+	TargetBinding algebraic.Option[plan.TargetPolicyBinding]
+	Endpoint      algebraic.Option[netaddr.Endpoint]
+	PlanDigest    algebraic.Option[plan.PlanDigest]
+	Host          string
+	Port          uint16
 }
 
 // NativeSessionScopeFunc 定义入站原生 OpenSSH MUX_C_NEW_SESSION 的同步作用域授权回调（ADR-019 v2.2 S3-Q3）：
@@ -62,6 +64,7 @@ type NativeStdioFwdScopeFunc func(
 
 type resolvedServeState struct {
 	nodeID             string
+	targetBinding      algebraic.Option[plan.TargetPolicyBinding]
 	endpoint           netaddr.Endpoint
 	planDigest         algebraic.Option[plan.PlanDigest]
 	masterMeta         MasterMeta
@@ -107,9 +110,10 @@ func (m *MuxSocket) defaultServeState() resolvedServeState {
 
 func (m *MuxSocket) resolveServeState(opts ports.MuxServeOptions) resolvedServeState {
 	return resolvedServeState{
-		nodeID:     opts.NodeID(),
-		endpoint:   opts.Endpoint(),
-		planDigest: opts.PlanDigest(),
+		nodeID:        opts.NodeID(),
+		targetBinding: opts.TargetBinding(),
+		endpoint:      opts.Endpoint(),
+		planDigest:    opts.PlanDigest(),
 		masterMeta: MasterMeta{
 			User:     opts.User(),
 			HopCount: opts.HopCount(),

@@ -6,9 +6,10 @@ import (
 	"strconv"
 	"strings"
 
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
-	"github.com/wentf9/xops-cli/core/domain/security"
 )
 
 // ResolveSelection 执行全仓唯一多目标选择与排除求值代数：
@@ -32,8 +33,11 @@ func ResolveSelection(
 	if resolveFn == nil {
 		return SelectionResult{}, ErrInvalidRequest
 	}
-	eff := mergePlaybookBaseSelector(req)
-	exSet, err := compileExclusionSet(g, eff.ExcludeNodes, eff.ExcludeTags)
+	eff, err := mergePlaybookBaseSelector(req)
+	if err != nil {
+		return SelectionResult{}, err
+	}
+	exSet, err := compileExclusionSet(g, eff.ExcludeNodes, eff.ExcludeTags, nil)
 	if err != nil {
 		return SelectionResult{}, err
 	}
@@ -51,10 +55,13 @@ func ResolveSelection(
 	return SelectionResult{items: items, warnings: exSet.unmatchedWarnings(), valid: true}, nil
 }
 
-func mergePlaybookBaseSelector(req SelectionRequest) SelectionRequest {
+func mergePlaybookBaseSelector(req SelectionRequest) (SelectionRequest, error) {
 	pbSel, hasPB := req.PlaybookSelector.Get()
-	if !hasPB || !pbSel.IsValid() {
-		return req
+	if !hasPB {
+		return req, nil
+	}
+	if !pbSel.IsValid() {
+		return SelectionRequest{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PlaybookSelector"))
 	}
 	out := req
 	out.Nodes = slices.Clone(req.Nodes)
@@ -69,12 +76,13 @@ func mergePlaybookBaseSelector(req SelectionRequest) SelectionRequest {
 		}
 		out.Tags = append(out.Tags, pbSel.Tags()...)
 	}
-	// Playbook 内置排除规则恒强制叠加生效，绝不可被 CLI/MCP --target 绕过。
+	// Playbook 内置排除规则恒强制叠加生效并走规范去重并半格，绝不可被 CLI/MCP --target 绕过。
 	for _, exID := range pbSel.ExcludeNodes() {
 		out.ExcludeNodes = append(out.ExcludeNodes, exID.String())
 	}
-	out.ExcludeTags = append(out.ExcludeTags, pbSel.ExcludeTags()...)
-	return out
+	out.ExcludeNodes = CanonicalizeExcludeExprs(out.ExcludeNodes)
+	out.ExcludeTags = MergeSortedUniqueTags(out.ExcludeTags, pbSel.ExcludeTags())
+	return out, nil
 }
 
 func collectSelectionCandidates(
@@ -193,10 +201,15 @@ func dedupExcludeAndSort(candidates []ResolvedTargetSummary, exSet *exclusionSet
 		if excluded || seenKey[nid.String()] {
 			continue
 		}
+		tb, err := plan.DeriveTargetPolicyBinding(nid.String(), s.Plan)
+		if err != nil {
+			return nil, err
+		}
 		seenKey[nid.String()] = true
 		items = append(items, SelectionItem{
 			NodeID:         nid,
-			PolicySubjects: buildPolicySubjects(nid, s),
+			TargetBinding:  tb,
+			PolicySubjects: tb.PolicySubjects(),
 			Summary:        s,
 		})
 	}
@@ -276,39 +289,6 @@ func lastHopUsername(s ResolvedTargetSummary) string {
 		return ""
 	}
 	return hops[len(hops)-1].Username().String()
-}
-
-// buildPolicySubjects 计算送入 Gate OperationBinding.NodeIDs 的策略求值主体列表：
-//   - 持久化节点（OriginManaged）恒返回 [CanonicalNodeID]；
-//   - 非持久化节点聚合 SlotNodeID、小写/原始 NodeLabel、末跳 OriginalHost 与规范 EndpointHost（及可选冻结 ResolvedEndpointHost），
-//     全部经 security.IsValidNodeID 过滤并确定性去重，防止多用户合成 ID、非 22 端口或大写域名绕过 guardrail.node_overrides。
-func buildPolicySubjects(nid inventory.NodeID, s ResolvedTargetSummary) []string {
-	if s.OriginKind.IsPersistedInventory() {
-		return []string{nid.String()}
-	}
-	seen := make(map[string]bool, 6)
-	out := make([]string, 0, 6)
-	appendValidSubject := func(cand string) {
-		if cand == "" || seen[cand] || !security.IsValidNodeID(cand) {
-			return
-		}
-		seen[cand] = true
-		out = append(out, cand)
-	}
-	appendValidSubject(nid.String())
-	appendValidSubject(strings.ToLower(s.NodeLabel))
-	appendValidSubject(s.NodeLabel)
-	if hops := s.Plan.Hops().Slice(); len(hops) > 0 {
-		last := hops[len(hops)-1]
-		orig := last.OriginalHost().String()
-		appendValidSubject(strings.ToLower(orig))
-		appendValidSubject(orig)
-		appendValidSubject(last.Endpoint().Host().String())
-		if rep, ok := last.ResolvedEndpoint().Get(); ok {
-			appendValidSubject(rep.Host().String())
-		}
-	}
-	return out
 }
 
 // IsValidPlaybookSelector 保留给需要显式校验 playbook.TargetSelector 有效性的调用点。

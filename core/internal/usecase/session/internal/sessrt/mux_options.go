@@ -47,8 +47,13 @@ func BuildMuxServeOptions(in MuxServeOptionsInput) (ports.MuxServeOptions, sessp
 	if u := in.TargetHop.Username(); u.IsValid() {
 		userOpt = algebraic.Some(u)
 	}
+	targetBinding, err := plan.DeriveTargetPolicyBinding(in.NodeID, in.Plan)
+	if err != nil {
+		return sessplan.ZeroVal[ports.MuxServeOptions](), faRes, domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
+	}
 	opts, err := ports.NewMuxServeOptions(ports.MuxServeOptionsSpec{
-		NodeID:              in.NodeID,
+		NodeID:              targetBinding.SlotID(),
+		TargetBinding:       algebraic.Some(targetBinding),
 		Endpoint:            in.TargetHop.Endpoint(),
 		PlanDigest:          algebraic.Some(in.Plan.PlanDigest()),
 		User:                userOpt,

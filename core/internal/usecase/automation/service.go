@@ -186,12 +186,18 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 	if err != nil {
 		return nil, err
 	}
+	callerHasInc := autoplan.HasCallerSelectionInclusion(in.selection)
+	if !callerHasInc {
+		if outerSel, hasOuter := in.selector.Get(); hasOuter {
+			explicit = filterExplicitByOuterSelector(explicit, outerSel)
+		}
+	}
 	survivingExplicit, err := filterExplicitTargetsWithSelection(ctx, explicit, merged)
 	if err != nil {
 		return nil, err
 	}
 	var survivingInv []TargetNode
-	if merged.All || len(merged.Nodes) > 0 || len(merged.Tags) > 0 || len(merged.Targets) > 0 {
+	if callerHasInc {
 		invTargets, invErr := s.resolveTargetsViaInventorySelection(ctx, merged, in.opts)
 		if invErr != nil && !errors.Is(invErr, resolver.ErrNoTargets) && !errors.Is(invErr, ErrNoTargets) {
 			return nil, invErr
@@ -199,6 +205,16 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 		survivingInv = invTargets
 	}
 	return mergeDeduplicatedTargets(survivingExplicit, survivingInv)
+}
+
+func filterExplicitByOuterSelector(explicit []TargetNode, outerSel playbook.TargetSelector) []TargetNode {
+	out := make([]TargetNode, 0, len(explicit))
+	for _, t := range explicit {
+		if outerSel.MatchesNodeWithAliases(t.nodeID, t.aliases, t.tags) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (s *Service) resolveTargetsViaInventorySelection(ctx context.Context, req resolver.SelectionRequest, opts targetResolveOpts) ([]TargetNode, error) {
@@ -242,38 +258,20 @@ func (s *Service) validateAndClipExplicitTargets(ctx context.Context, explicit [
 }
 
 func filterExplicitTargetsWithSelection(ctx context.Context, explicit []TargetNode, merged resolver.SelectionRequest) ([]TargetNode, error) {
-	byID := make(map[string]TargetNode, len(explicit))
-	ids := make([]string, len(explicit))
+	summaries := make([]resolver.ExplicitTargetSummary, len(explicit))
 	for i, t := range explicit {
-		id := t.nodeID.String()
-		byID[id] = t
-		ids[i] = id
-	}
-	selReq := resolver.SelectionRequest{
-		Targets:          ids,
-		ExcludeNodes:     merged.ExcludeNodes,
-		ExcludeTags:      merged.ExcludeTags,
-		PlaybookSelector: merged.PlaybookSelector,
-	}
-	res, err := resolver.ResolveSelection(ctx, autoplan.ZeroVal[inventory.Graph](), selReq, func(_ context.Context, spec string, _ option.OptionLayer, _, _ bool) (resolver.ResolvedTargetSummary, error) {
-		t, ok := byID[spec]
-		if !ok {
-			return resolver.ResolvedTargetSummary{}, resolver.ErrAssetNotFound
+		summaries[i] = resolver.ExplicitTargetSummary{
+			NodeID: t.nodeID, Aliases: t.aliases, HostID: t.hostID, HostAliases: t.hostAliases,
+			Tags: t.tags, Plan: t.plan, Payload: t,
 		}
-		return resolver.ResolvedTargetSummary{
-			RawInput: spec, NodeLabel: t.nodeID.String(), OriginKind: option.OriginManaged,
-			Aliases: t.aliases, Tags: t.tags, Plan: t.plan, Payload: t,
-		}, nil
-	})
+	}
+	surviving, err := resolver.FilterExplicitSummaries(ctx, summaries, merged.ExcludeNodes, merged.ExcludeTags)
 	if err != nil {
-		if errors.Is(err, resolver.ErrNoTargets) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	out := make([]TargetNode, 0, len(res.Items()))
-	for _, it := range res.Items() {
-		if t, ok := it.Summary.Payload.(TargetNode); ok && t.IsValid() {
+	out := make([]TargetNode, 0, len(surviving))
+	for _, it := range surviving {
+		if t, ok := it.Payload.(TargetNode); ok && t.IsValid() {
 			out = append(out, t)
 		}
 	}
@@ -319,6 +317,8 @@ func (s *Service) selectionItemsToTargetNodes(ctx context.Context, items []resol
 			NodeID:               it.NodeID,
 			PolicySubjects:       it.PolicySubjects,
 			Aliases:              rt.Aliases(),
+			HostID:               rt.HostID(),
+			HostAliases:          rt.HostAliases(),
 			Plan:                 connPlan,
 			Tags:                 rt.EffectiveTags(),
 			DefaultProfile:       rt.NodeExecution(),

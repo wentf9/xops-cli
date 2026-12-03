@@ -3,7 +3,6 @@
 package targetparse
 
 import (
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -127,7 +126,7 @@ func parseTargetHostPort(hostPart, full string, isManagedSymbol func(string) boo
 		orig, err := parseOriginalHostOrManaged(h, isManagedSymbol)
 		var p uint16
 		if err == nil {
-			p, err = parseStrictTargetPort(pStr)
+			p, err = netaddr.ParsePort(pStr)
 		}
 		if err != nil {
 			return z, nonePort, domi18n.WrapSentinel(invalidErr, err)
@@ -167,27 +166,11 @@ func parseBracketedTargetHostPort(hostPart, full string, invalidErr error) (z op
 	if rest[0] != ':' {
 		return z, nonePort, domi18n.EF(invalidErr, domi18n.KeyUCInvTargetMalformed, domi18n.BoundStr("target", full), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyUCInvTargetReasonBadSuffix)))
 	}
-	p, err := parseStrictTargetPort(rest[1:])
+	p, err := netaddr.ParsePort(rest[1:])
 	if err != nil {
 		return z, nonePort, domi18n.WrapSentinel(invalidErr, err)
 	}
 	return orig, algebraic.Some(p), nil
-}
-
-func parseStrictTargetPort(raw string) (uint16, error) {
-	if raw == "" || raw[0] == '0' {
-		return 0, domi18n.E(domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "port"), domi18n.BoundStr("value", raw))
-	}
-	for i := range len(raw) {
-		if raw[i] < '0' || raw[i] > '9' {
-			return 0, domi18n.E(domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "port"), domi18n.BoundStr("value", raw))
-		}
-	}
-	v, err := strconv.ParseUint(raw, 10, 16)
-	if err != nil || v == 0 {
-		return 0, domi18n.E(domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "port"), domi18n.BoundStr("value", raw))
-	}
-	return uint16(v), nil
 }
 
 func hasForbiddenTargetChars(s string) bool {

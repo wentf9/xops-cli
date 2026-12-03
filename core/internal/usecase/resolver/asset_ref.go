@@ -11,24 +11,26 @@ import (
 )
 
 // ResolveAssetRef 在指定资产命名空间（Node / Host / Identity / Profile）内将原始 ID 或别名归约为规范实体，
-// 严格隔离四大资产命名空间（绝不跨命名空间误命中）。
+// 严格隔离四大资产命名空间（绝不跨命名空间误命中）且严禁静默裁剪首尾空白（空白不对称即 Fail-Closed 拒载）。
 func ResolveAssetRef(g inventory.Graph, kind AssetKind, raw string) (ResolvedAsset, error) {
 	if !kind.IsValid() {
 		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_kind"))
 	}
-	key := strings.TrimSpace(raw)
-	if key == "" {
+	if raw == "" {
 		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "id"))
+	}
+	if strings.TrimSpace(raw) != raw {
+		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "id"))
 	}
 	switch kind {
 	case AssetKindNode:
-		return resolveNodeAssetRef(g, key)
+		return resolveNodeAssetRef(g, raw)
 	case AssetKindHost:
-		return resolveHostAssetRef(g, key)
+		return resolveHostAssetRef(g, raw)
 	case AssetKindIdentity:
-		return resolveIdentityAssetRef(g, key)
+		return resolveIdentityAssetRef(g, raw)
 	case AssetKindProfile:
-		return resolveProfileAssetRef(g, key)
+		return resolveProfileAssetRef(g, raw)
 	default:
 		return ResolvedAsset{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_kind"))
 	}

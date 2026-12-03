@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -124,9 +123,12 @@ func BuildRelayGateReq(
 	strictPaths bool,
 	canonFnFactory func(mkBinding func(cp, rp []string) (security.OperationBinding, error)) gate.CanonicalizeFunc,
 ) (gate.GateRequest[security.CapTransfer], error) {
-	nodeIDs := []string{prep.SrcNodeID, prep.DstNodeID}
-	slices.Sort(nodeIDs)
-	nodeIDs = slices.Compact(nodeIDs)
+	srcBind, e1 := plan.DeriveTargetPolicyBinding(prep.SrcNodeID, req.SrcPlan)
+	dstBind, e2 := plan.DeriveTargetPolicyBinding(prep.DstNodeID, req.DstPlan)
+	nodeIDs, e3 := plan.MergePolicySubjects(srcBind, dstBind)
+	if err := xfrcore.FirstErr(e1, e2, e3); err != nil {
+		return xfrcore.ZeroVal[gate.GateRequest[security.CapTransfer]](), domi18n.WrapSentinel(xfrcore.ErrInvalidRequest, err)
+	}
 	planDig := xfrcore.DigestRelayPlans(req.SrcPlan, req.DstPlan)
 	params := map[string]string{
 		"src_node":        prep.SrcNodeID,

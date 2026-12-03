@@ -106,6 +106,8 @@ type TargetNodeSpec struct {
 	NodeID               inventory.NodeID
 	PolicySubjects       []string
 	Aliases              []inventory.Alias
+	HostID               algebraic.Option[inventory.HostID]
+	HostAliases          []inventory.Alias
 	Plan                 plan.SealedConnectionPlan
 	Tags                 []inventory.Tag
 	DefaultProfile       algebraic.Option[execution.LaunchProfile]
@@ -113,7 +115,7 @@ type TargetNodeSpec struct {
 	PrivilegePasswordRef algebraic.Option[secret.Ref]
 }
 
-// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、策略求值主体、标签、节点默认启动配置与提权策略）；零值恒无效。
+// TargetNode 表示经校验的不可变目标节点执行快照（含 Merkle 连接计划、策略求值主体、托管主机标识与别名、标签、节点默认启动配置与提权策略）；零值恒无效。
 //
 //xops:opaque
 //xops:failclosed
@@ -121,6 +123,8 @@ type TargetNode struct {
 	nodeID               inventory.NodeID
 	policySubjects       []string
 	aliases              []inventory.Alias
+	hostID               algebraic.Option[inventory.HostID]
+	hostAliases          []inventory.Alias
 	plan                 plan.SealedConnectionPlan
 	tags                 []inventory.Tag
 	defaultProfile       algebraic.Option[execution.LaunchProfile]
@@ -129,10 +133,14 @@ type TargetNode struct {
 	valid                bool
 }
 
-// NewTargetNode 校验节点标识、Merkle 连接计划、标签、可选启动配置与提权策略并构造不可变 TargetNode。
+// NewTargetNode 校验节点标识、Merkle 连接计划、可选托管主机标识、标签、可选启动配置与提权策略并构造不可变 TargetNode；
+// 强制经 plan.DeriveTargetPolicyBinding 补算完整授权策略主体并与显式传入 PolicySubjects 求并，消除直调遗漏风险。
 func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if !spec.NodeID.IsValid() || !spec.Plan.IsValid() {
 		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.NodeID/Plan"))
+	}
+	if hid, ok := spec.HostID.Get(); ok && !hid.IsValid() {
+		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.HostID"))
 	}
 	if prof, ok := spec.DefaultProfile.Get(); ok && !prof.IsValid() {
 		return TargetNode{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetNode.DefaultProfile"))
@@ -147,12 +155,22 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if err != nil {
 		return TargetNode{}, err
 	}
+	tb, err := plan.DeriveTargetPolicyBinding(spec.NodeID.String(), spec.Plan)
+	if err != nil {
+		return TargetNode{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
+	}
 	aliases := canonicalizeValidTargetAliases(spec.Aliases)
-	subjects := autoplan.CanonicalizePolicySubjects(spec.NodeID, spec.PolicySubjects)
+	hostAliases := canonicalizeValidTargetAliases(spec.HostAliases)
+	mergedSubjects := make([]string, 0, len(tb.PolicySubjects())+len(spec.PolicySubjects))
+	mergedSubjects = append(mergedSubjects, tb.PolicySubjects()...)
+	mergedSubjects = append(mergedSubjects, spec.PolicySubjects...)
+	subjects := autoplan.CanonicalizePolicySubjects(spec.NodeID, mergedSubjects)
 	return TargetNode{
 		nodeID:               spec.NodeID,
 		policySubjects:       subjects,
 		aliases:              aliases,
+		hostID:               spec.HostID,
+		hostAliases:          hostAliases,
 		plan:                 spec.Plan,
 		tags:                 tags,
 		defaultProfile:       spec.DefaultProfile,
@@ -179,10 +197,16 @@ func canonicalizeValidTargetAliases(in []inventory.Alias) []inventory.Alias {
 }
 
 // IsValid / IsZero / 只读访问器（零值恒无效并失败关闭）。
-func (t TargetNode) IsValid() bool                   { return t.valid && t.nodeID.IsValid() && t.plan.IsValid() }
-func (t TargetNode) IsZero() bool                    { return !t.IsValid() }
-func (t TargetNode) NodeID() inventory.NodeID        { return t.nodeID }
-func (t TargetNode) PolicySubjects() []string        { return slices.Clone(t.policySubjects) }
+func (t TargetNode) IsValid() bool            { return t.valid && t.nodeID.IsValid() && t.plan.IsValid() }
+func (t TargetNode) IsZero() bool             { return !t.IsValid() }
+func (t TargetNode) NodeID() inventory.NodeID { return t.nodeID }
+func (t TargetNode) PolicySubjects() []string { return slices.Clone(t.policySubjects) }
+func (t TargetNode) HostID() algebraic.Option[inventory.HostID] {
+	return autoplan.PickIf(t.IsValid(), t.hostID, algebraic.None[inventory.HostID]())
+}
+func (t TargetNode) HostAliases() []inventory.Alias {
+	return autoplan.PickIf(t.IsValid(), slices.Clone(t.hostAliases), nil)
+}
 func (t TargetNode) Plan() plan.SealedConnectionPlan { return t.plan }
 func (t TargetNode) Tags() []inventory.Tag           { return slices.Clone(t.tags) }
 func (t TargetNode) DefaultProfile() algebraic.Option[execution.LaunchProfile] {

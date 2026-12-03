@@ -39,7 +39,7 @@ func (s *Service) StreamLogs(ctx context.Context, req LogStreamRequest) (LogStre
 		return LogStreamResult{}, err
 	}
 	nodeID := resolveNodeID(prep.hop, req.NodeID)
-	gateReq, err := s.buildLogGateRequest(req, prep.hop, nodeID, prep.tailN, prep.cmd)
+	gateReq, err := s.buildLogGateRequest(req, nodeID, prep.tailN, prep.cmd)
 	if err != nil {
 		return LogStreamResult{}, err
 	}
@@ -103,24 +103,27 @@ func (s *Service) validateLogRequest(ctx context.Context, req LogStreamRequest) 
 	return logReqPrepared{posixCallBase: base, tailN: tailN, maxBytes: maxBytes, cmd: cmd}, nil
 }
 
-func (s *Service) buildLogGateRequest(req LogStreamRequest, hop plan.HopSpec, nodeID string, tailN int, cmd string) (gate.GateRequest[security.CapInspect], error) {
+func (s *Service) buildLogGateRequest(req LogStreamRequest, nodeID string, tailN int, cmd string) (gate.GateRequest[security.CapInspect], error) {
 	var paths []string
 	targetDesc := req.Target.Container()
 	if req.Target.Kind() == LogTargetFile {
 		targetDesc = req.Target.FilePath().String()
 		paths = []string{targetDesc}
 	}
-	bindSpec := security.OperationBindingSpec{
+	bindSpec, err := plan.BindPlanTarget(req.Plan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityInspect, Tool: toolObservability, Action: "stream_logs",
-		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), CanonicalPaths: paths,
-		PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
-		Parameters: map[string]string{"target_kind": req.Target.Kind().String(), "target": targetDesc, "tail_lines": strconv.Itoa(tailN), "follow": strconv.FormatBool(req.Follow)},
+		CanonicalPaths: paths,
+		Parameters:     map[string]string{"target_kind": req.Target.Kind().String(), "target": targetDesc, "tail_lines": strconv.Itoa(tailN), "follow": strconv.FormatBool(req.Follow)},
+	})
+	if err != nil {
+		return zeroVal[gate.GateRequest[security.CapInspect]](), err
 	}
 	var canonFn gate.CanonicalizeFunc
 	if s.enforceStrictPaths() && req.Target.Kind() == LogTargetFile {
+		// baseSpec 已由 plan.BindPlanTarget 回填 NodeID/NodeIDs/Endpoint/PlanDigest，Round-2 规范化完整保留策略主体集。
 		canonFn = s.makeLogFileCanonicalizer(req.Plan, bindSpec, req.Target.FilePath())
 	}
-	return newObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, cmdtexts.FromRawScript(cmd), canonFn, req.Approval, req.OperationStream)
+	return newBoundObsGateReq[security.CapInspect](bindSpec, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream %s logs %s on %s", req.Target.Kind(), targetDesc, nodeID), paths, cmdtexts.FromRawScript(cmd), canonFn, req.Approval, req.OperationStream)
 }
 
 func (s *Service) makeLogFileCanonicalizer(connPlan plan.SealedConnectionPlan, baseSpec security.OperationBindingSpec, target pathalg.RemotePath) gate.CanonicalizeFunc {
@@ -168,7 +171,7 @@ func (s *Service) StreamMetrics(ctx context.Context, req MetricsStreamRequest) (
 		return MetricsStreamResult{}, err
 	}
 	nodeID := resolveNodeID(prep.hop, req.NodeID)
-	gateReq, err := buildMetricsGateRequest(req, prep.hop, nodeID, prep)
+	gateReq, err := buildMetricsGateRequest(req, nodeID, prep)
 	if err != nil {
 		return MetricsStreamResult{}, err
 	}
@@ -216,10 +219,9 @@ func (s *Service) validateMetricsRequest(ctx context.Context, req MetricsStreamR
 	return p, nil
 }
 
-func buildMetricsGateRequest(req MetricsStreamRequest, hop plan.HopSpec, nodeID string, p metricsReqPrepared) (gate.GateRequest[security.CapInspect], error) {
-	return newObsGateReq[security.CapInspect](security.OperationBindingSpec{
+func buildMetricsGateRequest(req MetricsStreamRequest, nodeID string, p metricsReqPrepared) (gate.GateRequest[security.CapInspect], error) {
+	return newObsGateReq[security.CapInspect](req.Plan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityInspect, Tool: toolObservability, Action: "stream_metrics",
-		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
 		Parameters: map[string]string{"interval": p.interval.String(), "max_samples": strconv.Itoa(p.maxSamples), "top_processes": strconv.Itoa(p.topN), "sort_by": p.sortBy.String()},
 	}, req.Risk.OrElse(security.RiskSafe), fmt.Sprintf("stream metrics (%d samples) on %s", p.maxSamples, nodeID), nil, cmdtexts.FromRawScript(p.script), nil, req.Approval, req.OperationStream)
 }

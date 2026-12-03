@@ -107,13 +107,28 @@ func verifyMuxServeOptionsInvalidSpecs(t *testing.T) {
 		zeroPD   plan.PlanDigest
 		zeroUser option.Username
 		zeroFB   ports.ForwardBindOptions
+		zeroTB   plan.TargetPolicyBinding
 	)
+	host, _ := netaddr.ParseCanonicalHost("10.0.0.1")
+	ep, _ := netaddr.NewEndpoint(host, 22)
+	uOps, _ := option.ParseUsername("ops")
+	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	unset := option.UnsetOptionLayer()
+	pol, _ := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset, unset, unset, unset)
+	hop, _ := plan.NewHopSpecFromAuth(0, "prod-web-01", uOps, auth, pol)
+	validTB, _ := plan.DeriveTargetPolicyBindingFromHop("prod-web-01", hop)
+	// 自动由 TargetBinding.SlotID() 回填空 NodeID 且 Equal/TargetBinding 访问器一致。
+	if fromTB, err := ports.NewMuxServeOptions(ports.MuxServeOptionsSpec{TargetBinding: algebraic.Some(validTB)}); err != nil || fromTB.NodeID() != "prod-web-01" || !fromTB.TargetBinding().OrElse(zeroTB).Equal(validTB) {
+		t.Fatalf("TargetBinding 自动回填 NodeID 失配: opts=%+v err=%v", fromTB, err)
+	}
 	badSpecs := []ports.MuxServeOptionsSpec{
 		{ForwardAgentEnabled: false, ForwardAgentBound: algebraic.Some(ag)},
 		{ForwardAgentEnabled: true, ForwardAgentBound: algebraic.Some(agNone)},
 		{ForwardAgentEnabled: true, ForwardAgentBound: algebraic.Some(zeroAg)},
 		{HopCount: 65},
 		{NodeID: "bad node id"},
+		{TargetBinding: algebraic.Some(zeroTB)},
+		{NodeID: "other-node", TargetBinding: algebraic.Some(validTB)},
 		{PlanDigest: algebraic.Some(zeroPD)},
 		{User: algebraic.Some(zeroUser)},
 		{ForwardBindOptions: algebraic.Some(zeroFB)},

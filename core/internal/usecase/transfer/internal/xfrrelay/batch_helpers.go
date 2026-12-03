@@ -25,14 +25,16 @@ type BatchSCPTarget struct {
 	Privilege xfrcore.PrivilegeOptions
 }
 
-// PreparedBatchTarget 保存校验并排序后的单目标批量 SCP 规划快照。
+// PreparedBatchTarget 保存校验并排序后的单目标批量 SCP 规划快照与不可变策略主体绑定投影。
 type PreparedBatchTarget struct {
-	NodeID inventory.NodeID
-	Plan   plan.SealedConnectionPlan
-	Priv   xfrcore.ResolvedTransferPrivilege
+	NodeID  inventory.NodeID
+	Plan    plan.SealedConnectionPlan
+	Binding plan.TargetPolicyBinding
+	Priv    xfrcore.ResolvedTransferPrivilege
 }
 
-// PrepareBatchTargets 校验、去重并按 NodeID 字典序排序批量 SCP 目标集合，同时求解各目标生效提权策略。
+// PrepareBatchTargets 校验、去重并按 NodeID 字典序排序批量 SCP 目标集合，强制经 plan.DeriveTargetPolicyBinding
+// 派生每目标授权策略主体绑定，并同步求解各目标生效提权策略。
 func PrepareBatchTargets(
 	pp xfrcore.PrivilegePorts,
 	rawTargets []BatchSCPTarget,
@@ -52,6 +54,10 @@ func PrepareBatchTargets(
 			return nil, false, domi18n.EF(xfrcore.ErrInvalidRequest, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "target"), domi18n.BoundStr("value", t.NodeID.String()))
 		}
 		seen[t.NodeID] = true
+		binding, err := plan.DeriveTargetPolicyBinding(t.NodeID.String(), t.Plan)
+		if err != nil {
+			return nil, false, domi18n.WrapSentinel(xfrcore.ErrInvalidRequest, err)
+		}
 		effPriv := t.Privilege
 		if effPriv.Policy.IsNone() {
 			effPriv = defaultPriv
@@ -61,7 +67,7 @@ func PrepareBatchTargets(
 			return nil, false, err
 		}
 		hasPriv = hasPriv || resPriv.Active
-		out = append(out, PreparedBatchTarget{NodeID: t.NodeID, Plan: t.Plan, Priv: resPriv})
+		out = append(out, PreparedBatchTarget{NodeID: t.NodeID, Plan: t.Plan, Binding: binding, Priv: resPriv})
 	}
 	slices.SortFunc(out, func(a, b PreparedBatchTarget) int { return a.NodeID.Compare(b.NodeID) })
 	return out, hasPriv, nil
@@ -81,18 +87,23 @@ type BatchGateInput struct {
 	OperationStream *events.OperationStream
 }
 
-// BuildBatchSCPGateReq 构造绑定全目标 NodeIDs 与聚合 PlanDigest 的单份 CapTransfer 门控请求。
+// BuildBatchSCPGateReq 构造绑定全目标策略主体 NodeIDs 与聚合 PlanDigest（按 1-to-1 调度槽位摘要）的单份 CapTransfer 门控请求。
 func BuildBatchSCPGateReq(
 	in BatchGateInput,
 	strictPaths bool,
 	canonFactory func(mkBinding func(cp, rp []string) (security.OperationBinding, error)) gate.CanonicalizeFunc,
 ) (gate.GateRequest[security.CapTransfer], error) {
-	nodeIDs := make([]string, len(in.Targets))
+	slotIDs := make([]string, len(in.Targets))
 	plans := make([]plan.SealedConnectionPlan, len(in.Targets))
+	bindings := make([]plan.TargetPolicyBinding, len(in.Targets))
 	for i, t := range in.Targets {
-		nodeIDs[i], plans[i] = t.NodeID.String(), t.Plan
+		slotIDs[i], plans[i], bindings[i] = t.NodeID.String(), t.Plan, t.Binding
 	}
-	planDig := xfrcore.DigestBatchPlans(nodeIDs, plans)
+	policyNodeIDs, err := plan.MergePolicySubjects(bindings...)
+	if err != nil {
+		return xfrcore.ZeroVal[gate.GateRequest[security.CapTransfer]](), domi18n.WrapSentinel(xfrcore.ErrInvalidRequest, err)
+	}
+	planDig := xfrcore.DigestBatchPlans(slotIDs, plans)
 	params := map[string]string{
 		"node_count":       strconv.Itoa(len(in.Targets)),
 		"node_concurrency": strconv.Itoa(in.NodeConcurrency),
@@ -110,7 +121,7 @@ func BuildBatchSCPGateReq(
 	mkBinding := func(cp, rp []string) (security.OperationBinding, error) {
 		return security.NewOperationBinding(security.OperationBindingSpec{
 			Capability: security.CapabilityTransfer, Tool: "scp", Action: "batch_upload",
-			NodeIDs: nodeIDs, CanonicalPaths: cp, RecursivePaths: rp,
+			NodeIDs: policyNodeIDs, CanonicalPaths: cp, RecursivePaths: rp,
 			PlanDigest: algebraic.Some(planDig), Parameters: params,
 		})
 	}

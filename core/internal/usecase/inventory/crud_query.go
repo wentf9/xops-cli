@@ -87,9 +87,9 @@ func (s *Service) GetProfile(ctx context.Context, id inventory.ProfileID, req Qu
 	return z, invresolve.ZeroVal[ports.Revision](), domi18n.EF(ErrAssetNotFound, domi18n.KeyUCInvProfileNotFound, domi18n.BoundStr("profile", id.String()))
 }
 
-// ResolveAssetCanonicalID 在已通过外层停机校验后执行无副作用只读快照别名归约，供 MCP 写路径在进门控前锁定规范 ID（零幽灵审计）。
+// ResolveAssetCanonicalID 在已通过外层停机校验后执行无副作用只读快照别名归约，供 MCP 写路径在进门控前锁定规范 ID（零幽灵审计，严拒首尾空白）。
 func (s *Service) ResolveAssetCanonicalID(ctx context.Context, kind resolver.AssetKind, idOrAlias string) (string, bool, error) {
-	if s == nil || !s.valid || s.store == nil || !kind.IsValid() || strings.TrimSpace(idOrAlias) == "" {
+	if s == nil || !s.valid || s.store == nil || !kind.IsValid() || idOrAlias == "" || strings.TrimSpace(idOrAlias) != idOrAlias {
 		return "", false, nil
 	}
 	snap, err := s.store.Load(ctx)
@@ -110,7 +110,7 @@ func (s *Service) lookupAssetOffline(ctx context.Context, kind resolver.AssetKin
 	if s.store == nil {
 		return z, rev, ErrStoreUnavailable
 	}
-	if strings.TrimSpace(idOrAlias) == "" {
+	if idOrAlias == "" || strings.TrimSpace(idOrAlias) != idOrAlias {
 		return z, rev, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_ref"))
 	}
 	snap, err := s.store.Load(ctx)
@@ -153,9 +153,9 @@ func (s *Service) LookupIdentityOffline(ctx context.Context, idOrAlias string) (
 	return ident, rev, nil
 }
 
-// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node / Host / Identity / Profile）内将 ID 或别名归约为规范实体。
+// ResolveAssetRef 经 CapInspect 鉴权在指定命名空间（Node / Host / Identity / Profile）内将 ID 或别名归约为规范实体（严拒首尾空白）。
 func (s *Service) ResolveAssetRef(ctx context.Context, kind resolver.AssetKind, idOrAlias string, req QueryRequest) (z resolver.ResolvedAsset, rev ports.Revision, err error) {
-	if !kind.IsValid() || strings.TrimSpace(idOrAlias) == "" {
+	if !kind.IsValid() || idOrAlias == "" || strings.TrimSpace(idOrAlias) != idOrAlias {
 		closeIfNonNil(req.OperationStream)
 		return z, rev, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "asset_ref"))
 	}
@@ -167,6 +167,18 @@ func (s *Service) ResolveAssetRef(ctx context.Context, kind resolver.AssetKind, 
 		return invresolve.ZeroVal[resolver.ResolvedAsset](), rev, err
 	}
 	return z, snap.Revision(), nil
+}
+
+// ResolveTargetAuthSubjectsOffline 在外层停机校验后单次只读加载资产快照并委托 resolver.ResolveTargetAuthSubjects 反查目标策略主体；
+// 未初始化、无存储或读盘失败时自动退化为空图纯语法提取（零嵌套门控与零存在性泄露）。
+func (s *Service) ResolveTargetAuthSubjectsOffline(ctx context.Context, rawTarget string) resolver.TargetAuthResolution {
+	var g inventory.Graph
+	if s != nil && s.valid && s.store != nil && ctx != nil && ctx.Err() == nil {
+		if snap, err := s.store.Load(ctx); err == nil {
+			g = snap.Graph()
+		}
+	}
+	return resolver.ResolveTargetAuthSubjects(g, rawTarget)
 }
 
 // ResolveSelection 执行全仓唯一多目标选择、并集归约、标签聚合（Node.Tags ∪ Union(Profiles.Tags) ∪ Host.Tags）与零 DNS 集合排除求值；

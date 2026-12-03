@@ -11,7 +11,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -57,7 +56,7 @@ func (s *Service) ExecuteGUI(ctx context.Context, req GUIExecRequest) (GUIExecRe
 		return GUIExecResult{}, err
 	}
 	nodeID := resolveNodeID(prep.hop, req.NodeID)
-	gateReq, err := buildGUIGateRequest(req, prep.hop, nodeID, prep.script)
+	gateReq, err := buildGUIGateRequest(req, nodeID, prep.script)
 	if err != nil {
 		return GUIExecResult{}, err
 	}
@@ -153,12 +152,11 @@ func defaultGUIRisk(spec GUIActionSpec) security.RiskLevel {
 		return security.RiskModerate
 	}
 }
-func buildGUIGateRequest(req GUIExecRequest, hop plan.HopSpec, nodeID, script string) (gate.GateRequest[security.CapExecute], error) {
+func buildGUIGateRequest(req GUIExecRequest, nodeID, script string) (gate.GateRequest[security.CapExecute], error) {
 	cmdDigest := security.DigestFromSHA256(sha256.Sum256([]byte("xops.observability.gui_script.v1\x00" + script)))
-	return newObsGateReq[security.CapExecute](security.OperationBindingSpec{
+	return newObsGateReq[security.CapExecute](req.Plan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityExecute, Tool: toolObservability, Action: "gui_" + req.Spec.Action.String(),
-		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), CommandDigest: algebraic.Some(cmdDigest),
-		PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()), Parameters: buildGUIBindingParams(req),
+		CommandDigest: algebraic.Some(cmdDigest), Parameters: buildGUIBindingParams(req),
 	}, req.Risk.OrElse(defaultGUIRisk(req.Spec)), buildGUIScopeSummary(req, nodeID), nil, cmdtexts.FromRawScript(script), nil, req.Approval, req.OperationStream)
 }
 func buildGUIBindingParams(req GUIExecRequest) map[string]string {

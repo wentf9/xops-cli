@@ -123,10 +123,10 @@ func BuildBatchMuxForwardGateParams(action ports.MuxControlAction, specs []ports
 	return extra, risk
 }
 
-// BuildBatchMuxItemBinding 为批量 -O forward/cancel 中的单条提交或 LIFO 回滚构造逐条 OperationBinding。
+// BuildBatchMuxItemBinding 为批量 -O forward/cancel 中的单条提交或 LIFO 回滚经 plan.BindPlanTarget 构造逐条 OperationBinding。
 func BuildBatchMuxItemBinding(
 	connPlan plan.SealedConnectionPlan,
-	targetHop plan.HopSpec,
+	_ plan.HopSpec,
 	nodeID string,
 	sockPath pathalg.LocalSourcePath,
 	wireAction ports.MuxControlAction,
@@ -140,15 +140,16 @@ func BuildBatchMuxItemBinding(
 		"action":      wireAction.String(),
 	}
 	AppendForwardSpecBindingParams(params, spec, "forward_direction", "tun_local", "tun_remote")
-	return security.NewOperationBinding(security.OperationBindingSpec{
+	boundSpec, err := plan.BindPlanTarget(connPlan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityTunnel,
 		Tool:       "ssh",
 		Action:     auditAction,
-		NodeID:     nodeID,
-		Endpoint:   algebraic.Some(targetHop.Endpoint()),
-		PlanDigest: algebraic.Some(connPlan.PlanDigest().SecurityDigest()),
 		Parameters: params,
 	})
+	if err != nil {
+		return ZeroVal[security.OperationBinding](), err
+	}
+	return security.NewOperationBinding(boundSpec)
 }
 
 // FormatMuxConnInfoDetail 将只读 MuxConnInfo 快照格式化为紧凑规范英文摘要，供 ControlMux(-O conninfo) 填充响应明细。

@@ -136,7 +136,15 @@ func (s *Service) validatePOSIXCall(ctx context.Context, connPlan plan.SealedCon
 	return posixCallBase{hop: hop, prof: prof, hasProf: hasProf}, nil
 }
 
-func newObsGateReq[C security.Capability](spec security.OperationBindingSpec, risk security.RiskLevel, summary string, paths, cmdTexts []string, canon gate.CanonicalizeFunc, appr algebraic.Option[gate.ApprovalSubmission], st *events.OperationStream) (gate.GateRequest[C], error) {
+func newObsGateReq[C security.Capability](connPlan plan.SealedConnectionPlan, nodeID string, spec security.OperationBindingSpec, risk security.RiskLevel, summary string, paths, cmdTexts []string, canon gate.CanonicalizeFunc, appr algebraic.Option[gate.ApprovalSubmission], st *events.OperationStream) (gate.GateRequest[C], error) {
+	boundSpec, err := plan.BindPlanTarget(connPlan, nodeID, spec)
+	if err != nil {
+		return zeroVal[gate.GateRequest[C]](), err
+	}
+	return newBoundObsGateReq[C](boundSpec, risk, summary, paths, cmdTexts, canon, appr, st)
+}
+
+func newBoundObsGateReq[C security.Capability](spec security.OperationBindingSpec, risk security.RiskLevel, summary string, paths, cmdTexts []string, canon gate.CanonicalizeFunc, appr algebraic.Option[gate.ApprovalSubmission], st *events.OperationStream) (gate.GateRequest[C], error) {
 	binding, err := security.NewOperationBinding(spec)
 	if err != nil {
 		return zeroVal[gate.GateRequest[C]](), err

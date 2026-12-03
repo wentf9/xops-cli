@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 
 	"github.com/wentf9/xops-cli/core/conc"
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
@@ -37,7 +36,7 @@ func (s *Service) OpenGUISession(ctx context.Context, req OpenGUISessionRequest)
 		return GUISessionInfo{}, err
 	}
 	nodeID := resolveNodeID(prep.hop, req.NodeID)
-	gateReq, err := buildGUISessionGateRequest(req, prep.hop, nodeID, prep.bindHost, prep.fwdSpec.BindAddr(), prep.remoteDesc, prep.nonLoopback)
+	gateReq, err := buildGUISessionGateRequest(req, nodeID, prep.bindHost, prep.fwdSpec.BindAddr(), prep.remoteDesc, prep.nonLoopback)
 	if err != nil {
 		return GUISessionInfo{}, err
 	}
@@ -67,10 +66,9 @@ func (s *Service) OpenGUISession(ctx context.Context, req OpenGUISessionRequest)
 	return GUISessionInfo{handle: handle, kind: req.Spec.Kind, display: req.Spec.DisplayNum, boundAddr: boundAddr, remoteEnd: prep.remoteDesc, valid: true}, nil
 }
 
-func buildGUISessionGateRequest(req OpenGUISessionRequest, hop plan.HopSpec, nodeID, bindHost, bindAddr, remoteDesc string, nonLoopback bool) (gate.GateRequest[security.CapTunnel], error) {
-	return newObsGateReq[security.CapTunnel](security.OperationBindingSpec{
+func buildGUISessionGateRequest(req OpenGUISessionRequest, nodeID, bindHost, bindAddr, remoteDesc string, nonLoopback bool) (gate.GateRequest[security.CapTunnel], error) {
+	return newObsGateReq[security.CapTunnel](req.Plan, nodeID, security.OperationBindingSpec{
 		Capability: security.CapabilityTunnel, Tool: toolObservability, Action: "gui_session_open",
-		NodeID: nodeID, Endpoint: algebraic.Some(hop.Endpoint()), PlanDigest: algebraic.Some(req.Plan.PlanDigest().SecurityDigest()),
 		Parameters: map[string]string{
 			"kind": req.Spec.Kind.String(), "display": strconv.Itoa(req.Spec.DisplayNum),
 			"bind_host": bindHost, "bind_port": strconv.FormatUint(uint64(req.Spec.LocalBindPort), 10),

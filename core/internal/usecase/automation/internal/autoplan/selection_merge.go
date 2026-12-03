@@ -24,8 +24,20 @@ type SelectionMergeSpec struct {
 	AllowAdHocRules      bool
 }
 
+// HasDirectSelectionInclusion 报告 SelectionRequest 是否包含调用方直接指定的正向包含条件（All/Nodes/Tags/Targets）。
+func HasDirectSelectionInclusion(req resolver.SelectionRequest) bool {
+	return req.All || len(req.Nodes) > 0 || len(req.Tags) > 0 || len(req.Targets) > 0
+}
+
+// HasCallerSelectionInclusion 报告调用方原始 SelectionRequest 是否指定了任意正向包含条件
+// （直接 All/Nodes/Tags/Targets 或内嵌 PlaybookSelector），用于与外层 Playbook/BatchExec 默认选择器解耦。
+func HasCallerSelectionInclusion(req resolver.SelectionRequest) bool {
+	return HasDirectSelectionInclusion(req) || req.PlaybookSelector.IsSome()
+}
+
 // MergeUnifiedSelectionRequest 将顶层 ExcludeNodes、ExcludeTags、Selector、非空 CLIOptions 与 DNS/AdHocRules 开关
-// 无损合并进全新的 resolver.SelectionRequest 副本（克隆全部切片，绝不篡改调用方输入），执行 ForwardAgent 与合法性校验，
+// 按左偏包含覆写（调用方已有 PlaybookSelector 绝不被外层宽选择器覆写）与排除并半格（排序去重幂等）
+// 无损合并进全新的 resolver.SelectionRequest 副本（克隆全部切片，绝不篡改调用方输入），
 // 并在 DisallowForwardAgent=true（MCP 沙箱视图）下强制将 AllowDNSResolve 与 AllowAdHocRules 钳位关断为 false（ADR-021 R-B4）。
 func MergeUnifiedSelectionRequest(in SelectionMergeSpec) (resolver.SelectionRequest, error) {
 	if err := validateUnifiedCLIOptions(in.Selection.CLIOptions, in.CLIOptions, in.ClipForwardAgent); err != nil {
@@ -39,21 +51,35 @@ func MergeUnifiedSelectionRequest(in SelectionMergeSpec) (resolver.SelectionRequ
 	if err != nil {
 		return resolver.SelectionRequest{}, err
 	}
+	selExTags, err := CanonicalizeTags(in.Selection.ExcludeTags)
+	if err != nil {
+		return resolver.SelectionRequest{}, err
+	}
+	pbSel, hasPB := in.Selection.PlaybookSelector.Get()
+	if hasPB && !pbSel.IsValid() {
+		return resolver.SelectionRequest{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PlaybookSelector"))
+	}
 	sel, hasSel := in.Selector.Get()
 	if hasSel && !sel.IsValid() {
 		return resolver.SelectionRequest{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "TargetSelector"))
 	}
 	out := cloneSelectionSlices(in.Selection)
+	out.ExcludeTags = selExTags
 	for _, ex := range exNodes {
 		out.ExcludeNodes = append(out.ExcludeNodes, ex.String())
 	}
 	out.ExcludeTags = append(out.ExcludeTags, exTags...)
+	if hasPB {
+		out = appendSelectorExcludes(out, pbSel)
+	}
 	out.CLIOptions = in.Selection.CLIOptions.Compose(in.CLIOptions)
 	out.AllowDNSResolve = !in.DisallowForwardAgent && (in.Selection.AllowDNSResolve || in.AllowDNSResolve)
 	out.AllowAdHocRules = !in.DisallowForwardAgent && (in.Selection.AllowAdHocRules || in.AllowAdHocRules)
 	if hasSel {
 		out = applyMergedPlaybookSelector(out, sel)
 	}
+	out.ExcludeNodes = resolver.CanonicalizeExcludeExprs(out.ExcludeNodes)
+	out.ExcludeTags = resolver.MergeSortedUniqueTags(out.ExcludeTags, nil)
 	return out, nil
 }
 
@@ -67,14 +93,22 @@ func cloneSelectionSlices(in resolver.SelectionRequest) resolver.SelectionReques
 	return out
 }
 
-func applyMergedPlaybookSelector(out resolver.SelectionRequest, sel playbook.TargetSelector) resolver.SelectionRequest {
-	if prevPB, hasPrev := out.PlaybookSelector.Get(); hasPrev && prevPB.IsValid() {
-		for _, ex := range prevPB.ExcludeNodes() {
-			out.ExcludeNodes = append(out.ExcludeNodes, ex.String())
-		}
-		out.ExcludeTags = append(out.ExcludeTags, prevPB.ExcludeTags()...)
+func appendSelectorExcludes(out resolver.SelectionRequest, sel playbook.TargetSelector) resolver.SelectionRequest {
+	for _, ex := range sel.ExcludeNodes() {
+		out.ExcludeNodes = append(out.ExcludeNodes, ex.String())
 	}
-	out.PlaybookSelector = algebraic.Some(sel)
+	out.ExcludeTags = append(out.ExcludeTags, sel.ExcludeTags()...)
+	return out
+}
+
+// applyMergedPlaybookSelector 实现左偏包含覆写与排除单调并半格：
+// 若 out.PlaybookSelector 已有调用方窄选择器，绝不覆写其包含条件，仅吸收外层 sel 的排除集；
+// 仅当 out.PlaybookSelector 为 None 时承接 sel 并同步吸收其排除集。
+func applyMergedPlaybookSelector(out resolver.SelectionRequest, sel playbook.TargetSelector) resolver.SelectionRequest {
+	out = appendSelectorExcludes(out, sel)
+	if out.PlaybookSelector.IsNone() {
+		out.PlaybookSelector = algebraic.Some(sel)
+	}
 	return out
 }
 

@@ -32,6 +32,7 @@ type muxServerState struct {
 	upstream           ports.TransportConn
 	forwarder          ports.ForwarderPort
 	nodeID             string
+	targetBinding      algebraic.Option[plan.TargetPolicyBinding]
 	endpoint           netaddr.Endpoint
 	planDigest         algebraic.Option[plan.PlanDigest]
 	masterMeta         MasterMeta
@@ -130,6 +131,7 @@ func (m *MuxSocket) serveResolved(
 		upstream:           upstream,
 		forwarder:          forwarder,
 		nodeID:             cfg.nodeID,
+		targetBinding:      cfg.targetBinding,
 		endpoint:           cfg.endpoint,
 		planDigest:         cfg.planDigest,
 		masterMeta:         cfg.masterMeta,

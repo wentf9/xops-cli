@@ -180,10 +180,11 @@ type SelectionWarning struct {
 
 // SelectionItem 表示经统一选择器归约、去重、排序与排除后胜出的单个目标节点：
 //   - NodeID 为当前批量集合内无碰撞且满足 128 字节约束的槽位标识（持久化节点恒为规范 NodeID）；
-//   - PolicySubjects 为送入 Gate OperationBinding.NodeIDs 的策略求值主体列表：
-//     持久化节点为 [CanonicalNodeID]，非持久化节点包含去重后的 [SlotNodeID, lower/raw NodeLabel, OriginalHost, CanonicalEndpointHost]（均经 security.IsValidNodeID 过滤）。
+//   - TargetBinding 为由 plan.DeriveTargetPolicyBinding 派生的不可变槽位与授权策略主体绑定投影；
+//   - PolicySubjects 为 TargetBinding.PolicySubjects() 兼容投影，供既有下游消费。
 type SelectionItem struct {
 	NodeID         inventory.NodeID
+	TargetBinding  plan.TargetPolicyBinding
 	PolicySubjects []string
 	Summary        ResolvedTargetSummary
 }

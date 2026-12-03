@@ -514,6 +514,11 @@ func mustLocalSource(t *testing.T, raw string) pathalg.LocalSourcePath {
 }
 func mustTestPlan(t *testing.T, host string) plan.SealedConnectionPlan {
 	t.Helper()
+	return mustTestPlanForNode(t, "node-transfer-1", host)
+}
+
+func mustTestPlanForNode(t *testing.T, nodeID, host string) plan.SealedConnectionPlan {
+	t.Helper()
 	ch, err := netaddr.ParseCanonicalHost(host)
 	requireNoErr(t, err, "ParseCanonicalHost")
 	ep, err := netaddr.NewEndpoint(ch, 22)
@@ -525,7 +530,7 @@ func mustTestPlan(t *testing.T, host string) plan.SealedConnectionPlan {
 	unset := option.UnsetOptionLayer()
 	eff, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset, unset, unset, unset)
 	requireNoErr(t, err, "ResolveEffectivePolicy")
-	hop, err := plan.NewHopSpecFromAuth(0, "node-transfer-1", u, auth, eff)
+	hop, err := plan.NewHopSpecFromAuth(0, nodeID, u, auth, eff)
 	requireNoErr(t, err, "NewHopSpecFromAuth")
 	pl, err := plan.SealConnectionPlan(hop)
 	requireNoErr(t, err, "SealConnectionPlan")

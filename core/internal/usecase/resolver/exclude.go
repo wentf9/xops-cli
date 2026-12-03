@@ -33,7 +33,7 @@ type exclusionSet struct {
 	excludeTags    map[string]bool
 }
 
-func compileExclusionSet(g inventory.Graph, rawNodes []string, excludeTags []inventory.Tag) (*exclusionSet, error) {
+func compileExclusionSet(g inventory.Graph, rawNodes []string, excludeTags []inventory.Tag, extraManagedSym func(string) bool) (*exclusionSet, error) {
 	es := &exclusionSet{
 		managedNodeIDs: make(map[string]bool),
 		excludeTags:    make(map[string]bool, len(excludeTags)),
@@ -43,24 +43,26 @@ func compileExclusionSet(g inventory.Graph, rawNodes []string, excludeTags []inv
 			es.excludeTags[t.String()] = true
 		}
 	}
+	seenExpr := make(map[string]bool, len(rawNodes))
 	for _, raw := range rawNodes {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if trimmed == "" || seenExpr[trimmed] {
 			continue
 		}
-		if err := es.addExcludeExpr(g, trimmed); err != nil {
+		seenExpr[trimmed] = true
+		if err := es.addExcludeExpr(g, trimmed, extraManagedSym); err != nil {
 			return nil, err
 		}
 	}
 	return es, nil
 }
 
-func (es *exclusionSet) addExcludeExpr(g inventory.Graph, expr string) error {
+func (es *exclusionSet) addExcludeExpr(g inventory.Graph, expr string, extraManagedSym func(string) bool) error {
 	if strings.ContainsAny(expr, "*?") {
 		return es.addGlobExcludeExpr(g, expr)
 	}
 	parsed, err := targetparse.ParseSpecWithManaged(expr, func(sym string) bool {
-		return hasManagedSymbolInGraph(g, sym)
+		return hasManagedSymbolInGraph(g, sym) || (extraManagedSym != nil && extraManagedSym(sym))
 	}, ErrInvalidTarget)
 	if err != nil {
 		// 支持不含 '*'/'?' 但使用 '[...]' 字符类的通配模式（如 web-[12]、prod-[a-z]），

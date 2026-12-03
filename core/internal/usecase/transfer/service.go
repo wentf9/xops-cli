@@ -223,13 +223,18 @@ func buildGateRequest[C security.Capability](s *Service, spec authOpSpec, capKin
 	return gate.NewGateRequest[C](gate.GateRequestSpec[C]{Binding: binding, Risk: effRisk, ScopeSummary: spec.summary, Paths: pathStrs, RecursivePaths: recStrs, Canonicalize: canonFn, Approval: spec.base.Approval, OperationStream: spec.base.OperationStream})
 }
 func buildOperationBinding(capKind security.CapabilityKind, spec authOpSpec, nodeID string, canonicalPaths, recursivePaths []string) (security.OperationBinding, error) {
-	bSpec := security.OperationBindingSpec{Capability: capKind, Tool: spec.tool, Action: spec.action, NodeID: nodeID, CanonicalPaths: canonicalPaths, RecursivePaths: recursivePaths, Parameters: spec.params}
-	if spec.targetHop.IsValid() {
-		bSpec.Endpoint = algebraic.Some(spec.targetHop.Endpoint())
+	bSpec := security.OperationBindingSpec{
+		Capability: capKind, Tool: spec.tool, Action: spec.action,
+		CanonicalPaths: canonicalPaths, RecursivePaths: recursivePaths, Parameters: spec.params,
 	}
 	if spec.base.Plan.IsValid() {
-		bSpec.PlanDigest = algebraic.Some(spec.base.Plan.PlanDigest().SecurityDigest())
+		bound, err := plan.BindPlanTarget(spec.base.Plan, nodeID, bSpec)
+		if err != nil {
+			return xfrcore.ZeroVal[security.OperationBinding](), err
+		}
+		return security.NewOperationBinding(bound)
 	}
+	bSpec.NodeID = nodeID
 	return security.NewOperationBinding(bSpec)
 }
 func (s *Service) emitDiagnostic(opID algebraic.Option[security.OperationID], sev events.Severity, code, msg string, attrs map[string]string) {

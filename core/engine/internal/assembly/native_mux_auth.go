@@ -129,6 +129,11 @@ func (h *NativeMuxAuthHub) WithAuthorizedStdioFwd(
 }
 
 func buildNativeSessionGateReq(req mux.NativeSessionRequest) (gate.GateRequest[security.CapExecute], error) {
+	var zero gate.GateRequest[security.CapExecute]
+	nodeID, nodeIDs, err := resolveNativeMuxTarget(req.NodeID, req.TargetBinding)
+	if err != nil {
+		return zero, err
+	}
 	action := nativeSessionAction(req)
 	params := map[string]string{
 		"want_tty":   strconv.FormatBool(req.WantTTY),
@@ -148,14 +153,14 @@ func buildNativeSessionGateReq(req mux.NativeSessionRequest) (gate.GateRequest[s
 		Capability:    security.CapabilityExecute,
 		Tool:          "mux_native",
 		Action:        action,
-		NodeID:        req.NodeID,
+		NodeID:        nodeID,
+		NodeIDs:       nodeIDs,
 		Endpoint:      req.Endpoint,
 		PlanDigest:    toSecurityPlanDigest(req.PlanDigest),
 		CommandDigest: cmdDig,
 		Parameters:    params,
 	})
 	if err != nil {
-		var zero gate.GateRequest[security.CapExecute]
 		return zero, err
 	}
 	risk := security.RiskModerate
@@ -172,6 +177,10 @@ func buildNativeSessionGateReq(req mux.NativeSessionRequest) (gate.GateRequest[s
 
 func buildNativeStdioGateReq(req mux.NativeStdioFwdRequest) (gate.GateRequest[security.CapTunnel], error) {
 	var zero gate.GateRequest[security.CapTunnel]
+	nodeID, nodeIDs, err := resolveNativeMuxTarget(req.NodeID, req.TargetBinding)
+	if err != nil {
+		return zero, err
+	}
 	ch, err := netaddr.ParseCanonicalHost(req.Host)
 	if err != nil {
 		return zero, err
@@ -185,7 +194,8 @@ func buildNativeStdioGateReq(req mux.NativeStdioFwdRequest) (gate.GateRequest[se
 		Capability: security.CapabilityTunnel,
 		Tool:       "mux_native",
 		Action:     "native_stdio_forward",
-		NodeID:     req.NodeID,
+		NodeID:     nodeID,
+		NodeIDs:    nodeIDs,
 		Endpoint:   req.Endpoint,
 		PlanDigest: toSecurityPlanDigest(req.PlanDigest),
 		Parameters: map[string]string{"target_addr": target},
@@ -198,6 +208,20 @@ func buildNativeStdioGateReq(req mux.NativeStdioFwdRequest) (gate.GateRequest[se
 		Risk:         security.RiskModerate,
 		ScopeSummary: "native mux stdio forward " + target,
 	})
+}
+
+func resolveNativeMuxTarget(rawNodeID string, tbOpt algebraic.Option[plan.TargetPolicyBinding]) (string, []string, error) {
+	tb, hasTB := tbOpt.Get()
+	if !hasTB {
+		return rawNodeID, nil, nil
+	}
+	if !tb.IsValid() {
+		return "", nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_binding"))
+	}
+	if rawNodeID != "" && rawNodeID != tb.SlotID() {
+		return "", nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonMismatch, domi18n.Str("field", "node_id"), domi18n.BoundStr("actual", rawNodeID), domi18n.BoundStr("expected", tb.SlotID()))
+	}
+	return tb.SlotID(), tb.GateNodeIDs(), nil
 }
 
 func toSecurityPlanDigest(pdOpt algebraic.Option[plan.PlanDigest]) algebraic.Option[security.Digest] {
