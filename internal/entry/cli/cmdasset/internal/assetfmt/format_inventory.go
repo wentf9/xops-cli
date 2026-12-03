@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -133,49 +134,31 @@ type RenameNodeFlags struct {
 	Pos         []string
 }
 
-// ParseRenameNodeFlags 解析 `xops hosts rename-node <old-id> <new-id>` 标志（默认 CascadeRefs=true）。
+// ParseRenameNodeFlags 委托 cliflag.Parse(HostsLeafSpec("rename-node"), args) 解析 `xops hosts rename-node <old-id> <new-id>` 标志（默认 CascadeRefs=true）。
 func ParseRenameNodeFlags(args []string) (RenameNodeFlags, error) {
 	f := RenameNodeFlags{CascadeRefs: true}
-	err := ParseLongFlags(args, &f.Common, func(cur *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "--") {
-			name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-			switch name {
-			case "keep-alias":
-				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-				f.KeepAlias = v
-				return pErr
-			case "cascade-refs":
-				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-				f.CascadeRefs = v
-				return pErr
-			case "strict-policy-drift":
-				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-				f.StrictDrift = v
-				return pErr
-			case "expected-revision":
-				val, pErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
-				f.ExpRevRaw = val
-				return pErr
-			default:
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-			}
+	pos, err := ParseSpecFlags(HostsLeafSpec("rename-node"), args, true, &f.Common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "keep-alias":
+			f.KeepAlias = occ.BoolVal
+		case "cascade-refs":
+			f.CascadeRefs = occ.BoolVal
+		case "strict-policy-drift":
+			f.StrictDrift = occ.BoolVal
+		case "expected-revision":
+			f.ExpRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		f.Pos = append(f.Pos, tok)
 		return nil
 	})
+	f.Pos = pos
 	return f, err
 }
 
 // RequireInventoryNodeManageClient 断言 runner 具备按别名查资产与原子重命名节点能力。
 func RequireInventoryNodeManageClient(runner clikit.SessionRunner) (clikit.InventoryNodeManageClient, error) {
-	c, ok := runner.(clikit.InventoryNodeManageClient)
-	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "InventoryNodeManageClient"))
-	}
-	return c, nil
+	return requireRunnerCap[clikit.InventoryNodeManageClient](runner, "InventoryNodeManageClient")
 }
 
 // RenderResolvedTarget 输出 `hosts resolve` 的目标解析结果（含三级解析溯源轨迹与可选 AdHocRule 命中模板）。

@@ -3,11 +3,11 @@ package cmdasset
 import (
 	"context"
 	"errors"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetprof"
@@ -27,15 +27,17 @@ type hostUpsertFlags struct {
 }
 
 func runHostUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string) int {
-	f, err := parseHostUpsertFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	subName := "add-host"
+	if isUpdate {
+		subName = "update-host"
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
+	spec := assetfmt.HostsLeafSpec(subName)
+	f, err := parseHostUpsertFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	draft, err := buildHostUpsertDraft(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -90,32 +92,30 @@ func failAssetMutationErr(rt *clikit.Runtime, jsonOut bool, err error) int {
 	return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 }
 
-func parseHostUpsertFlags(args []string) (hostUpsertFlags, error) {
+func parseHostUpsertFlags(spec cliflag.CommandSpec, args []string) (hostUpsertFlags, error) {
 	var f hostUpsertFlags
-	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "sync-node-ids", &f.syncNodeIDs, func(name, val, rawTok string) error {
-		return applyHostFlagValue(name, val, rawTok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "sync-node-ids":
+			f.syncNodeIDs = occ.BoolVal
+		case "id":
+			f.idRaw = occ.Value
+		case "address":
+			f.addrRaw = occ.Value
+		case "alias":
+			return assetfmt.ParseAliasesCSV(clikit.OccFlagLabel(occ), occ.Value, &f.aliases)
+		case "desc":
+			f.desc = occ.Value
+		case "tag":
+			return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.tags)
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+		return nil
 	})
 	return f, err
-}
-
-func applyHostFlagValue(name, val, rawTok string, f *hostUpsertFlags) error {
-	switch name {
-	case "id":
-		f.idRaw = val
-	case "address", "endpoint":
-		f.addrRaw = val
-	case "alias", "aliases":
-		return assetfmt.ParseAliasesCSV("--"+name, val, &f.aliases)
-	case "desc", "description":
-		f.desc = val
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
-	case "expected-revision":
-		f.expRevRaw = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-	}
-	return nil
 }
 
 func buildHostUpsertDraft(f hostUpsertFlags) (assetresolve.HostUpsertDraft, error) {
@@ -138,15 +138,17 @@ func buildHostUpsertDraft(f hostUpsertFlags) (assetresolve.HostUpsertDraft, erro
 }
 
 func runIdentityUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string) int {
-	f, err := assetprof.ParseIdentityUpsertFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	subName := "add-identity"
+	if isUpdate {
+		subName = "update-identity"
 	}
-	if f.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
+	spec := assetfmt.HostsLeafSpec(subName)
+	f, err := assetprof.ParseIdentityUpsertFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.Common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	jsonOut := rt.EffectiveJSON(f.Common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := assetprof.BuildIdentityMutationRequest(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)

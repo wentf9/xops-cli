@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -45,107 +46,58 @@ func (f HostsProbeFlags) HasBatchSelector() bool {
 	return f.HasInclusionSelector() || f.HasExcludeSelector()
 }
 
-// ParseHostsProbeFlags 解析 `hosts probe` 全部长/短选项并校验目标互斥约束。
+// ParseHostsProbeFlags 委托 cliflag.Parse(HostsLeafSpec("probe"), args) 解析 `hosts probe` 全部标志
+// （含 8 项 OpenSSH 长别名与布尔 `--privilege`），单趟保序回放并校验目标互斥与非空约束。
 func ParseHostsProbeFlags(args []string) (HostsProbeFlags, error) {
 	f := HostsProbeFlags{CLIOpts: option.UnsetOptionLayer(), Concurrency: 5}
-	err := ParseLongFlags(args, &f.Common, func(cur *clikit.FlagCursor, tok string) error {
-		return applyHostsProbeToken(cur, tok, &f)
+	pos, err := ParseSpecFlags(HostsLeafSpec("probe"), args, true, &f.Common, func(occ cliflag.Occurrence) error {
+		return applyHostsProbeOccurrence(occ, &f)
 	})
 	if err != nil || f.Common.ShowHelp {
 		return f, err
 	}
-	if err := validateHostsProbeFlags(f); err != nil {
+	f.Pos = pos
+	if err := validateHostsProbeFlags(&f); err != nil {
 		return HostsProbeFlags{}, err
 	}
 	return f, nil
 }
 
-func applyHostsProbeToken(cur *clikit.FlagCursor, tok string, f *HostsProbeFlags) error {
-	if !strings.HasPrefix(tok, "-") || tok == "-" {
-		f.Pos = append(f.Pos, tok)
-		return nil
-	}
-	if !strings.HasPrefix(tok, "--") {
-		return applyResolveShortFlags(cur, tok[1:], &f.CLIOpts, &f.Common)
-	}
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if handled, err := applyHostsProbeBool(name, inlineVal, hasEq, f); handled || err != nil {
+func applyHostsProbeOccurrence(occ cliflag.Occurrence, f *HostsProbeFlags) error {
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &f.CLIOpts); handled || err != nil {
 		return err
 	}
-	return applyHostsProbeValue(cur, name, inlineVal, hasEq, tok, f)
-}
-
-func applyResolveShortFlags(cur *clikit.FlagCursor, cluster string, layer *option.OptionLayer, common *clikit.CommonFlags) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		if ch == 'h' {
-			common.ShowHelp = true
-			return nil
-		}
-		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer)
+	switch occ.ID {
+	case "all":
+		f.AllNodes = occ.BoolVal
+	case "privilege":
+		f.Privilege = occ.BoolVal
+	case "save":
+		f.Save = occ.BoolVal
+	case "nodes":
+		return appendTargetExprsCSV("--nodes", occ.Value, &f.Nodes)
+	case "exclude-nodes":
+		return appendTargetExprsCSV("--exclude-nodes", occ.Value, &f.ExcludeNodes)
+	case "tags":
+		return ParseTagsCSV("--tags", occ.Value, &f.Tags)
+	case "exclude-tags":
+		return ParseTagsCSV("--exclude-tags", occ.Value, &f.ExcludeTags)
+	case "concurrency":
+		n, err := clikit.ParsePositiveInt("--concurrency", occ.Value)
 		if err != nil {
 			return err
 		}
-		if !handled {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(ch)))
-		}
-		if consumedRest {
-			return nil
-		}
-	}
-	return nil
-}
-
-func applyHostsProbeBool(name, inlineVal string, hasEq bool, f *HostsProbeFlags) (bool, error) {
-	switch name {
-	case "all":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.AllNodes = v
-		return true, err
-	case "privilege":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.Privilege = v
-		return true, err
-	case "save":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.Save = v
-		return true, err
-	default:
-		return false, nil
-	}
-}
-
-func applyHostsProbeValue(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, rawTok string, f *HostsProbeFlags) error {
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	switch name {
-	case "nodes":
-		return appendTargetExprsCSV("--nodes", val, &f.Nodes)
-	case "exclude-nodes":
-		return appendTargetExprsCSV("--exclude-nodes", val, &f.ExcludeNodes)
-	case "tags":
-		return ParseTagsCSV("--tags", val, &f.Tags)
-	case "exclude-tags":
-		return ParseTagsCSV("--exclude-tags", val, &f.ExcludeTags)
-	case "concurrency":
-		n, pErr := clikit.ParsePositiveInt("--concurrency", val)
-		if pErr != nil {
-			return pErr
-		}
 		f.Concurrency = n
-		return nil
 	case "timeout":
-		d, dErr := clikit.ParsePositiveDuration("--timeout", val)
-		if dErr != nil {
-			return dErr
+		d, err := clikit.ParsePositiveDuration("--timeout", occ.Value)
+		if err != nil {
+			return err
 		}
 		f.Timeout = algebraic.Some(d)
-		return nil
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return UnknownFlagErr(occ)
 	}
+	return nil
 }
 
 func appendTargetExprsCSV(flagName, raw string, dst *[]string) error {
@@ -157,15 +109,20 @@ func appendTargetExprsCSV(flagName, raw string, dst *[]string) error {
 	return nil
 }
 
-func validateHostsProbeFlags(f HostsProbeFlags) error {
+func validateHostsProbeFlags(f *HostsProbeFlags) error {
 	if len(f.Pos) > 0 && f.HasBatchSelector() {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeTargetConflict)
 	}
-	if len(f.Pos) == 0 && !f.HasInclusionSelector() {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeMissingTarget)
-	}
 	if len(f.Pos) > 1 {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts probe"), i18n.Int("count", 1), i18n.Str("usage", "<target>"))
+	}
+	if len(f.Pos) == 1 {
+		f.Pos[0] = strings.TrimSpace(f.Pos[0])
+		if f.Pos[0] == "" {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeMissingTarget)
+		}
+	} else if !f.HasInclusionSelector() {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsProbeMissingTarget)
 	}
 	if err := f.CLIOpts.Validate(); err != nil {
 		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
@@ -173,22 +130,24 @@ func validateHostsProbeFlags(f HostsProbeFlags) error {
 	return nil
 }
 
-// ParseUint32Flag 解析正整数 uint32 标志（用于 Argon2id --kdf-time / --kdf-memory）。
-func ParseUint32Flag(flagName, raw string) (uint32, error) {
-	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 32)
+func parsePositiveUintFlag(flagName, raw string, bitSize int) (uint64, error) {
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, bitSize)
 	if err != nil || v == 0 {
 		return 0, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidPositiveInt, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", raw))
 	}
-	return uint32(v), nil
+	return v, nil
+}
+
+// ParseUint32Flag 解析正整数 uint32 标志（用于 Argon2id --kdf-time / --kdf-memory）。
+func ParseUint32Flag(flagName, raw string) (uint32, error) {
+	v, err := parsePositiveUintFlag(flagName, raw, 32)
+	return uint32(v), err
 }
 
 // ParseUint8Flag 解析正整数 uint8 标志（用于 Argon2id --kdf-threads）。
 func ParseUint8Flag(flagName, raw string) (uint8, error) {
-	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 8)
-	if err != nil || v == 0 {
-		return 0, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidPositiveInt, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", raw))
-	}
-	return uint8(v), nil
+	v, err := parsePositiveUintFlag(flagName, raw, 8)
+	return uint8(v), err
 }
 
 // BuildChallengeRule 按 --rule-kind 与对应参数构造不可变封闭和类型 inventory.ChallengeRule。

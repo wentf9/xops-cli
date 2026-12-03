@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -18,102 +19,94 @@ type EnrollTOTPParsed struct {
 	Prompt engine.SecretPromptRequest
 }
 
-// ParseEnrollTOTPArgs 解析 `creds enroll-totp <identity> ...` 并构造强类型请求与采密提示（零明文 CLI 参数）。
-func ParseEnrollTOTPArgs(args []string) (EnrollTOTPParsed, error) {
-	var common clikit.CommonFlags
-	var idRaw, refRaw, store, issuer, account, algoRaw, ruleName, pattern, instrPat, expRevRaw string
-	var pos []string
-	var digits int
-	var period int64
-	var replace bool
-	err := ParseLongFlags(args, &common, func(cur *clikit.FlagCursor, tok string) error {
-		if !strings.HasPrefix(tok, "-") {
-			pos = append(pos, tok)
-			return nil
-		}
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if !isLong {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		if name == "replace" {
-			v, bErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			replace = v
-			return bErr
-		}
-		val, vErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if vErr != nil {
-			return vErr
-		}
-		return applyTOTPValueFlag(name, val, tok, &idRaw, &refRaw, &store, &issuer, &account, &algoRaw, &ruleName, &pattern, &instrPat, &expRevRaw, &digits, &period)
-	})
-	if err != nil || common.ShowHelp {
-		return EnrollTOTPParsed{Common: common}, err
-	}
-	req, prompt, err := buildEnrollTOTPRequest(pos, idRaw, refRaw, store, issuer, account, algoRaw, digits, period, ruleName, pattern, instrPat, replace, expRevRaw)
-	return EnrollTOTPParsed{Common: common, Req: req, Prompt: prompt}, err
+type enrollTOTPState struct {
+	common   clikit.CommonFlags
+	pos      []string
+	idRaw    string
+	refRaw   string
+	store    string
+	issuer   string
+	account  string
+	algoRaw  string
+	ruleName string
+	pattern  string
+	instrPat string
+	expRev   string
+	digits   int
+	period   int64
+	replace  bool
 }
 
-func applyTOTPValueFlag(
-	name, val, rawTok string,
-	idRaw, refRaw, store, issuer, account, algoRaw, ruleName, pattern, instrPat, expRevRaw *string,
-	digits *int, period *int64,
-) error {
-	switch name {
-	case "id", "identity-id":
-		*idRaw = val
-	case "ref", "new-ref":
-		*refRaw = val
+// ParseEnrollTOTPArgs 委托 cliflag.Parse(VaultLeafSpec("enroll-totp"), args) 解析 `creds enroll-totp <identity> ...`（零明文 CLI 参数）。
+func ParseEnrollTOTPArgs(args []string) (EnrollTOTPParsed, error) {
+	var st enrollTOTPState
+	pos, err := ParseSpecFlags(VaultLeafSpec("enroll-totp"), args, true, &st.common, func(occ cliflag.Occurrence) error {
+		return applyTOTPOccurrence(occ, &st)
+	})
+	if err != nil || st.common.ShowHelp {
+		return EnrollTOTPParsed{Common: st.common}, err
+	}
+	st.pos = pos
+	req, prompt, err := buildEnrollTOTPRequest(st)
+	return EnrollTOTPParsed{Common: st.common, Req: req, Prompt: prompt}, err
+}
+
+func applyTOTPOccurrence(occ cliflag.Occurrence, st *enrollTOTPState) error {
+	switch occ.ID {
+	case "replace":
+		st.replace = occ.BoolVal
+	case "id":
+		st.idRaw = occ.Value
+	case "ref":
+		st.refRaw = occ.Value
 	case "store":
-		*store = val
+		st.store = occ.Value
 	case "issuer":
-		*issuer = val
+		st.issuer = occ.Value
 	case "account":
-		*account = val
+		st.account = occ.Value
 	case "algorithm":
-		*algoRaw = val
+		st.algoRaw = occ.Value
 	case "digits":
-		n, err := clikit.ParsePositiveInt("--digits", val)
-		*digits = n
+		n, err := clikit.ParsePositiveInt("--digits", occ.Value)
+		st.digits = n
 		return err
 	case "period":
-		n, err := clikit.ParseNonNegInt64("--period", val)
-		*period = n
+		n, err := clikit.ParseNonNegInt64("--period", occ.Value)
+		st.period = n
 		return err
 	case "name":
-		*ruleName = val
+		st.ruleName = occ.Value
 	case "pattern":
-		*pattern = val
+		st.pattern = occ.Value
 	case "instruction-pattern":
-		*instrPat = val
+		st.instrPat = occ.Value
 	case "expected-revision":
-		*expRevRaw = val
+		st.expRev = occ.Value
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }
 
-func buildEnrollTOTPRequest(
-	pos []string, idRaw, refRaw, storeRaw, issuer, account, algoRaw string,
-	digits int, period int64, ruleName, pattern, instrPat string, replace bool, expRevRaw string,
-) (req engine.EnrollTOTPRequest, prompt engine.SecretPromptRequest, err error) {
-	identID, err := ResolveMFAIdentityID("creds enroll-totp", pos, idRaw)
+func buildEnrollTOTPRequest(st enrollTOTPState) (req engine.EnrollTOTPRequest, prompt engine.SecretPromptRequest, err error) {
+	identID, err := ResolveMFAIdentityID("creds enroll-totp", st.pos, st.idRaw)
 	if err != nil {
 		return req, prompt, err
 	}
-	newRef, store, err := ParseOptionalRefOrDefaultStore(refRaw, storeRaw)
+	newRef, store, err := ParseOptionalRefOrDefaultStore(st.refRaw, st.store)
 	if err != nil {
 		return req, prompt, err
 	}
 	var algo secret.OTPAuthAlgorithm
-	if strings.TrimSpace(algoRaw) != "" {
-		algo, err = secret.ParseOTPAuthAlgorithm(algoRaw)
+	if strings.TrimSpace(st.algoRaw) != "" {
+		algo, err = secret.ParseOTPAuthAlgorithm(st.algoRaw)
 		if err != nil {
 			return req, prompt, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValueEnum,
-				i18n.Str("flag", "--algorithm"), i18n.Str("allowed", "SHA1|SHA256|SHA512"), i18n.BoundStr("value", algoRaw))
+				i18n.Str("flag", "--algorithm"), i18n.Str("allowed", "SHA1|SHA256|SHA512"), i18n.BoundStr("value", st.algoRaw))
 		}
 	}
-	expRev, err := ParseOptionalRevision(expRevRaw)
+	expRev, err := ParseOptionalRevision(st.expRev)
 	if err != nil {
 		return req, prompt, err
 	}
@@ -123,9 +116,9 @@ func buildEnrollTOTPRequest(
 	}
 	req = engine.EnrollTOTPRequest{
 		IdentityID: identID, TargetStore: store, NewRef: newRef,
-		OTPAuthSpec:      secret.OTPAuthSpec{Issuer: issuer, Account: account, Algorithm: algo, Digits: digits, Period: period},
-		RuleMeta:         inventory.ChallengeRuleMeta{Name: ruleName, PromptPattern: pattern, InstructionPattern: instrPat},
-		ReplaceRule:      replace,
+		OTPAuthSpec:      secret.OTPAuthSpec{Issuer: st.issuer, Account: st.account, Algorithm: algo, Digits: st.digits, Period: st.period},
+		RuleMeta:         inventory.ChallengeRuleMeta{Name: st.ruleName, PromptPattern: st.pattern, InstructionPattern: st.instrPat},
+		ReplaceRule:      st.replace,
 		ExpectedRevision: expRev,
 		ScopeSummary:     "enroll totp " + identID.String(),
 	}
@@ -138,106 +131,95 @@ type EnrollChallengeParsed struct {
 	Req    engine.EnrollChallengeRequest
 }
 
-// ParseEnrollChallengeArgs 解析 `creds enroll-challenge <identity> ...` 并构造强类型 EnrollChallengeRequest。
-func ParseEnrollChallengeArgs(args []string) (EnrollChallengeParsed, error) {
-	var common clikit.CommonFlags
-	var idRaw, ruleKindRaw, ruleName, pattern, instrPat, secretRefRaw, commandRaw, expRevRaw string
-	var pos, cmdArgs []string
-	var timeout algebraic.Option[algebraic.Duration]
-	var replace, gcOld bool
-	err := ParseLongFlags(args, &common, func(cur *clikit.FlagCursor, tok string) error {
-		if !strings.HasPrefix(tok, "-") {
-			pos = append(pos, tok)
-			return nil
-		}
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if !isLong {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		switch name {
-		case "replace":
-			v, bErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			replace = v
-			return bErr
-		case "gc-old-secrets":
-			v, bErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			gcOld = v
-			return bErr
-		}
-		val, vErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if vErr != nil {
-			return vErr
-		}
-		return applyChallengeFlag(name, val, tok, &idRaw, &ruleKindRaw, &ruleName, &pattern, &instrPat, &secretRefRaw, &commandRaw, &expRevRaw, &cmdArgs, &timeout)
-	})
-	if err != nil || common.ShowHelp {
-		return EnrollChallengeParsed{Common: common}, err
-	}
-	req, err := buildChallengeReq(pos, idRaw, ruleKindRaw, ruleName, pattern, instrPat, secretRefRaw, commandRaw, cmdArgs, timeout, replace, gcOld, expRevRaw)
-	return EnrollChallengeParsed{Common: common, Req: req}, err
+type enrollChallengeState struct {
+	common    clikit.CommonFlags
+	pos       []string
+	idRaw     string
+	ruleKind  string
+	ruleName  string
+	pattern   string
+	instrPat  string
+	secretRef string
+	command   string
+	cmdArgs   []string
+	timeout   algebraic.Option[algebraic.Duration]
+	expRev    string
+	replace   bool
+	gcOld     bool
 }
 
-func applyChallengeFlag(
-	name, val, rawTok string,
-	idRaw, ruleKindRaw, ruleName, pattern, instrPat, secretRefRaw, commandRaw, expRevRaw *string,
-	cmdArgs *[]string, timeout *algebraic.Option[algebraic.Duration],
-) error {
-	switch name {
-	case "id", "identity-id":
-		*idRaw = val
+// ParseEnrollChallengeArgs 委托 cliflag.Parse(VaultLeafSpec("enroll-challenge"), args) 解析 `creds enroll-challenge <identity> ...`。
+func ParseEnrollChallengeArgs(args []string) (EnrollChallengeParsed, error) {
+	var st enrollChallengeState
+	pos, err := ParseSpecFlags(VaultLeafSpec("enroll-challenge"), args, true, &st.common, func(occ cliflag.Occurrence) error {
+		return applyChallengeOccurrence(occ, &st)
+	})
+	if err != nil || st.common.ShowHelp {
+		return EnrollChallengeParsed{Common: st.common}, err
+	}
+	st.pos = pos
+	req, err := buildChallengeReq(st)
+	return EnrollChallengeParsed{Common: st.common, Req: req}, err
+}
+
+func applyChallengeOccurrence(occ cliflag.Occurrence, st *enrollChallengeState) error {
+	switch occ.ID {
+	case "replace":
+		st.replace = occ.BoolVal
+	case "gc-old-secrets":
+		st.gcOld = occ.BoolVal
+	case "id":
+		st.idRaw = occ.Value
 	case "rule-kind":
-		*ruleKindRaw = val
+		st.ruleKind = occ.Value
 	case "name":
-		*ruleName = val
+		st.ruleName = occ.Value
 	case "pattern":
-		*pattern = val
+		st.pattern = occ.Value
 	case "instruction-pattern":
-		*instrPat = val
-	case "secret-ref", "ref":
-		*secretRefRaw = val
+		st.instrPat = occ.Value
+	case "secret-ref":
+		st.secretRef = occ.Value
 	case "command":
-		*commandRaw = val
+		st.command = occ.Value
 	case "arg":
-		*cmdArgs = append(*cmdArgs, val)
+		st.cmdArgs = append(st.cmdArgs, occ.Value)
 	case "timeout":
-		d, err := clikit.ParsePositiveDuration("--timeout", val)
+		d, err := clikit.ParsePositiveDuration("--timeout", occ.Value)
 		if err == nil {
-			*timeout = algebraic.Some(d)
+			st.timeout = algebraic.Some(d)
 		}
 		return err
 	case "expected-revision":
-		*expRevRaw = val
+		st.expRev = occ.Value
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }
 
-func buildChallengeReq(
-	pos []string, idRaw, ruleKindRaw, ruleName, pattern, instrPat, secretRefRaw, commandRaw string,
-	cmdArgs []string, timeout algebraic.Option[algebraic.Duration], replace, gcOld bool, expRevRaw string,
-) (engine.EnrollChallengeRequest, error) {
-	identID, err := ResolveMFAIdentityID("creds enroll-challenge", pos, idRaw)
+func buildChallengeReq(st enrollChallengeState) (engine.EnrollChallengeRequest, error) {
+	identID, err := ResolveMFAIdentityID("creds enroll-challenge", st.pos, st.idRaw)
 	if err != nil {
 		return engine.EnrollChallengeRequest{}, err
 	}
-	if strings.TrimSpace(ruleKindRaw) == "" {
+	if strings.TrimSpace(st.ruleKind) == "" {
 		return engine.EnrollChallengeRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIMissingRequiredFlag, i18n.Str("cmd", "creds enroll-challenge"), i18n.Str("flag", "--rule-kind"))
 	}
-	if strings.TrimSpace(pattern) == "" {
+	if strings.TrimSpace(st.pattern) == "" {
 		return engine.EnrollChallengeRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIMissingRequiredFlag, i18n.Str("cmd", "creds enroll-challenge"), i18n.Str("flag", "--pattern"))
 	}
-	meta := inventory.ChallengeRuleMeta{Name: ruleName, PromptPattern: pattern, InstructionPattern: instrPat}
-	rule, err := BuildChallengeRule(ruleKindRaw, meta, secretRefRaw, commandRaw, cmdArgs, timeout)
+	meta := inventory.ChallengeRuleMeta{Name: st.ruleName, PromptPattern: st.pattern, InstructionPattern: st.instrPat}
+	rule, err := BuildChallengeRule(st.ruleKind, meta, st.secretRef, st.command, st.cmdArgs, st.timeout)
 	if err != nil {
 		return engine.EnrollChallengeRequest{}, err
 	}
-	expRev, err := ParseOptionalRevision(expRevRaw)
+	expRev, err := ParseOptionalRevision(st.expRev)
 	if err != nil {
 		return engine.EnrollChallengeRequest{}, err
 	}
 	return engine.EnrollChallengeRequest{
-		IdentityID: identID, Rule: rule, ReplaceRule: replace, GCUnreferencedOldSecrets: gcOld,
+		IdentityID: identID, Rule: rule, ReplaceRule: st.replace, GCUnreferencedOldSecrets: st.gcOld,
 		ExpectedRevision: expRev, ScopeSummary: "enroll challenge " + identID.String(),
 	}, nil
 }

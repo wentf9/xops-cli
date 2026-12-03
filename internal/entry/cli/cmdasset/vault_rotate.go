@@ -2,10 +2,10 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -21,15 +21,13 @@ type rotateSecretFlags struct {
 
 // runVaultRotate 通过 RotateSecretInteractive 交互式采集新机密并将资产图全部 5 处位置中的旧引用安全轮换至新引用。
 func runVaultRotate(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseRotateSecretFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("rotate")
+	f, err := parseRotateSecretFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := buildRotateSecretReq(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -45,32 +43,27 @@ func runVaultRotate(ctx context.Context, rt *clikit.Runtime, args []string) int 
 	})
 }
 
-func parseRotateSecretFlags(args []string) (rotateSecretFlags, error) {
+func parseRotateSecretFlags(spec cliflag.CommandSpec, args []string) (rotateSecretFlags, error) {
 	var f rotateSecretFlags
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		if !strings.HasPrefix(tok, "-") {
-			f.pos = append(f.pos, tok)
-			return nil
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "new-ref":
+			f.newRefRaw = occ.Value
+		case "store":
+			f.store = occ.Value
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
-		return assetfmt.ConsumeValueLongFlag(cur, tok, func(name, val, rawTok string) error {
-			switch name {
-			case "new-ref":
-				f.newRefRaw = val
-			case "store":
-				f.store = val
-			case "expected-revision":
-				f.expRevRaw = val
-			default:
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-			}
-			return nil
-		})
+		return nil
 	})
+	f.pos = pos
 	return f, err
 }
 
 func buildRotateSecretReq(f rotateSecretFlags) (engine.InteractiveRotateSecretRequest, error) {
-	if len(f.pos) != 1 {
+	if len(f.pos) != 1 || strings.TrimSpace(f.pos[0]) == "" {
 		return engine.InteractiveRotateSecretRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "vault rotate"), i18n.Int("count", 1), i18n.Str("usage", "<store>/<item>"))
 	}
 	oldRef, err := assetfmt.ParseSecretRefField(f.pos[0])

@@ -2,12 +2,12 @@ package assetprof
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -15,15 +15,13 @@ import (
 
 // RunHostsSetDefaultIdentity 执行 `xops hosts set-default-identity (<identity_id> | --clear) [--expected-revision <rev>]`。
 func RunHostsSetDefaultIdentity(ctx context.Context, rt *clikit.Runtime, args []string, helpText func(*i18n.Localizer) string) int {
-	f, err := parseDefaultIdentityFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("set-default-identity")
+	f, err := parseDefaultIdentityFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, helpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, helpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	identOpt, expRev, err := validateDefaultIdentityFlags(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -51,35 +49,25 @@ type defaultIdentityFlags struct {
 	pos       []string
 }
 
-func parseDefaultIdentityFlags(args []string) (defaultIdentityFlags, error) {
+func parseDefaultIdentityFlags(spec cliflag.CommandSpec, args []string) (defaultIdentityFlags, error) {
 	var f defaultIdentityFlags
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "--") {
-			name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-			switch name {
-			case "clear":
-				v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-				f.clear = v
-				return pErr
-			case "expected-revision":
-				val, pErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
-				f.expRevRaw = val
-				return pErr
-			default:
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-			}
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "clear":
+			f.clear = occ.BoolVal
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		f.pos = append(f.pos, tok)
 		return nil
 	})
+	f.pos = pos
 	return f, err
 }
 
 func validateDefaultIdentityFlags(f defaultIdentityFlags) (algebraic.Option[inventory.IdentityID], algebraic.Option[engine.Revision], error) {
-	if (f.clear && len(f.pos) > 0) || (!f.clear && len(f.pos) != 1) {
+	if (f.clear && len(f.pos) > 0) || (!f.clear && (len(f.pos) != 1 || strings.TrimSpace(f.pos[0]) == "")) {
 		return algebraic.None[inventory.IdentityID](), algebraic.None[engine.Revision](), i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsDefaultIdentityUsage)
 	}
 	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)

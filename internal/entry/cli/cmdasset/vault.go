@@ -2,12 +2,13 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -61,20 +62,18 @@ func RunVault(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	case "enroll-challenge":
 		return runVaultEnrollChallenge(ctx, rt, rest)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "vault"), i18n.BoundStr("sub", sub)))
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Vault(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "vault"), i18n.BoundStr("sub", sub)))
 	}
 }
 
 func runVaultStatus(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, store, err := parseVaultStoreFlag(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("status")
+	common, store, err := parseVaultStoreFlag(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
@@ -97,15 +96,13 @@ func runVaultInitOrUnlock(ctx context.Context, rt *clikit.Runtime, isInit bool, 
 	if isInit {
 		sub = "init"
 	}
-	common, store, err := parseVaultStoreFlag(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec(sub)
+	common, store, err := parseVaultStoreFlag(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := buildInteractiveVaultReq(sub, store, isInit)
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -155,15 +152,13 @@ func buildInteractiveVaultReq(sub, store string, isInit bool) (engine.Interactiv
 }
 
 func runVaultLock(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, store, err := parseVaultStoreFlag(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("lock")
+	common, store, err := parseVaultStoreFlag(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
@@ -181,33 +176,39 @@ func runVaultLock(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	})
 }
 
-func parseVaultStoreFlag(args []string) (clikit.CommonFlags, string, error) {
+func parseVaultStoreFlag(spec cliflag.CommandSpec, args []string) (clikit.CommonFlags, string, error) {
 	var common clikit.CommonFlags
 	var store string
-	err := assetfmt.ParseValueLongFlags(args, &common, func(name, val, rawTok string) error {
-		if name == "store" {
-			trimmed := strings.TrimSpace(val)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, func(occ cliflag.Occurrence) error {
+		if occ.ID == "store" {
+			trimmed := strings.TrimSpace(occ.Value)
 			if trimmed == "" {
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--store"), i18n.BoundStr("value", val))
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--store"), i18n.BoundStr("value", occ.Value))
 			}
 			store = trimmed
 			return nil
 		}
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	})
 	return common, store, err
 }
 
 func runVaultDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, skipProbe, err := parseVaultDoctorFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("doctor")
+	var common clikit.CommonFlags
+	skipProbe := false
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, func(occ cliflag.Occurrence) error {
+		if occ.ID == "skip-probe" {
+			skipProbe = occ.BoolVal
+			return nil
+		}
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+	})
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireVaultClient(runner)
@@ -220,19 +221,4 @@ func runVaultDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int 
 		}
 		return assetfmt.RenderVaultDoctor(rt, rep, jsonOut)
 	})
-}
-
-func parseVaultDoctorFlags(args []string) (clikit.CommonFlags, bool, error) {
-	var common clikit.CommonFlags
-	skipProbe := false
-	err := assetfmt.ParseLongFlags(args, &common, func(_ *clikit.FlagCursor, tok string) error {
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if isLong && name == "skip-probe" {
-			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			skipProbe = v
-			return err
-		}
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	})
-	return common, skipProbe, err
 }

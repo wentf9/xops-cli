@@ -354,22 +354,24 @@ func assertMultiLevelLastWinsHelp(t *testing.T, cat *i18n.Catalog) {
 
 func assertMultiLevelLastWinsRuntimeAndDirectFallback(t *testing.T, cat *i18n.Catalog) {
 	t.Helper()
-	// 1. 运行期语法错误必须按后置 --lang 渲染对应语言诊断，证实 rt.Loc() 与 rt.EffectiveLocale() 同样服从末次覆盖。
-	hBadZh := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
-	code := hBadZh.app.Run(context.Background(), []string{"hosts", "--lang", "en", "list", "--lang", "zh", "--badflag"})
-	if code != clikit.ExitUsage || hBadZh.stdout.Len() != 0 ||
-		!strings.Contains(hBadZh.stderr.String(), "选项 --badflag 缺少参数值") ||
-		strings.Contains(hBadZh.stderr.String(), "requires a value") {
-		t.Fatalf("hosts --lang en list --lang zh --badflag 应输出中文用法错误: code=%d out=%q err=%q",
-			code, hBadZh.stdout.String(), hBadZh.stderr.String())
-	}
-	hBadEn := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
-	codeEn := hBadEn.app.Run(context.Background(), []string{"hosts", "--lang", "zh", "list", "--lang", "en", "--badflag"})
-	if codeEn != clikit.ExitUsage || hBadEn.stdout.Len() != 0 ||
-		!strings.Contains(hBadEn.stderr.String(), "requires a value") ||
-		strings.Contains(hBadEn.stderr.String(), "缺少参数值") {
-		t.Fatalf("hosts --lang zh list --lang en --badflag 应输出英文用法错误: code=%d out=%q err=%q",
-			codeEn, hBadEn.stdout.String(), hBadEn.stderr.String())
+	// 1. 运行期语法错误（未知选项 KeyCLIUnknownLongFlag 与缺值 KeyCLIMissingLongValue）必须按后置 --lang 渲染对应语言诊断。
+	for _, tc := range []struct {
+		args   []string
+		want   string
+		forbid string
+	}{
+		{[]string{"hosts", "--lang", "en", "list", "--lang", "zh", "--badflag"}, "未知选项 --badflag", "unknown option"},
+		{[]string{"hosts", "--lang", "zh", "list", "--lang", "en", "--badflag"}, "unknown option --badflag", "未知选项"},
+		{[]string{"hosts", "--lang", "en", "list", "--lang", "zh", "--kind"}, "选项 --kind 缺少参数值", "requires a value"},
+		{[]string{"hosts", "--lang", "zh", "list", "--lang", "en", "--kind"}, "option --kind requires a value", "缺少参数值"},
+	} {
+		hBad := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
+		code := hBad.app.Run(context.Background(), tc.args)
+		errText := hBad.stderr.String()
+		if code != clikit.ExitUsage || hBad.stdout.Len() != 0 || !strings.Contains(errText, tc.want) || strings.Contains(errText, tc.forbid) {
+			t.Fatalf("args=%v 期望 ExitUsage 且 stderr 含 %q（不含 %q）: code=%d out=%q err=%q",
+				tc.args, tc.want, tc.forbid, code, hBad.stdout.String(), errText)
+		}
 	}
 
 	// 2. 实际执行命令时透传给 EngineFactory 的 InitOptions.Locale 也必须服从后置 --lang 末次覆盖。

@@ -6,6 +6,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -16,34 +17,34 @@ type VaultRewrapParsed struct {
 	Req    engine.InteractiveVaultRewrapRequest
 }
 
-// ParseVaultRewrapArgs 解析 `creds rewrap` 全部选项并构造交互式 Rewrap 请求。
+// ParseVaultRewrapArgs 委托 cliflag.Parse(VaultLeafSpec("rewrap"), args) 解析 `creds rewrap` 并构造交互式 Rewrap 请求。
 func ParseVaultRewrapArgs(rt *clikit.Runtime, args []string) (VaultRewrapParsed, error) {
 	var common clikit.CommonFlags
 	var store, modeRaw, keyFileRaw string
 	var kdfTime, kdfMemory uint32
 	var kdfThreads uint8
-	err := ParseValueLongFlags(args, &common, func(name, val, rawTok string) error {
-		switch name {
+	_, err := ParseSpecFlags(VaultLeafSpec("rewrap"), args, false, &common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
 		case "store":
-			store = strings.TrimSpace(val)
+			store = strings.TrimSpace(occ.Value)
 		case "mode":
-			modeRaw = strings.TrimSpace(val)
+			modeRaw = strings.TrimSpace(occ.Value)
 		case "key-file":
-			keyFileRaw = strings.TrimSpace(val)
+			keyFileRaw = strings.TrimSpace(occ.Value)
 		case "kdf-time":
-			v, pErr := ParseUint32Flag("--kdf-time", val)
+			v, pErr := ParseUint32Flag("--kdf-time", occ.Value)
 			kdfTime = v
 			return pErr
 		case "kdf-memory":
-			v, pErr := ParseUint32Flag("--kdf-memory", val)
+			v, pErr := ParseUint32Flag("--kdf-memory", occ.Value)
 			kdfMemory = v
 			return pErr
 		case "kdf-threads":
-			v, pErr := ParseUint8Flag("--kdf-threads", val)
+			v, pErr := ParseUint8Flag("--kdf-threads", occ.Value)
 			kdfThreads = v
 			return pErr
 		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
 		return nil
 	})
@@ -157,25 +158,28 @@ type VaultReencryptParsed struct {
 	Req    engine.InteractiveVaultReencryptRequest
 }
 
-// ParseVaultReencryptArgs 解析 `creds reencrypt` 参数并构造交互式 DEK 轮换请求。
+// ParseVaultReencryptArgs 委托 cliflag.Parse(VaultLeafSpec("reencrypt"), args) 解析 `creds reencrypt` 并构造 DEK 轮换请求。
 func ParseVaultReencryptArgs(args []string) (VaultReencryptParsed, error) {
 	var common clikit.CommonFlags
 	var store string
 	var dryRun bool
 	var expGen algebraic.Option[uint64]
-	err := ParseLongFlagsWithBool(args, &common, "dry-run", &dryRun, func(name, val, rawTok string) error {
-		switch name {
+	_, err := ParseSpecFlags(VaultLeafSpec("reencrypt"), args, false, &common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "dry-run":
+			dryRun = occ.BoolVal
+			return nil
 		case "store":
-			store = strings.TrimSpace(val)
+			store = strings.TrimSpace(occ.Value)
 			return nil
 		case "expected-generation":
-			n, pErr := clikit.ParseNonNegUint64("--expected-generation", val)
+			n, pErr := clikit.ParseNonNegUint64("--expected-generation", occ.Value)
 			if pErr == nil {
 				expGen = algebraic.Some(n)
 			}
 			return pErr
 		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
 	})
 	if err != nil || common.ShowHelp {
@@ -208,17 +212,19 @@ type VaultDirOpParsed struct {
 	BoolFlag bool
 }
 
-// ParseVaultDirOpArgs 解析 `creds clone`（--dest / --overwrite）或 `creds restore`（--src / --force）参数。
-func ParseVaultDirOpArgs(args []string, dirFlag, boolFlag string) (VaultDirOpParsed, error) {
+// ParseVaultDirOpArgs 委托 cliflag.Parse(spec, args) 解析 `creds clone`（--dest / --overwrite）或 `creds restore`（--src / --force）。
+func ParseVaultDirOpArgs(spec cliflag.CommandSpec, args []string, dirFlag, boolFlag string) (VaultDirOpParsed, error) {
 	var out VaultDirOpParsed
-	err := ParseLongFlagsWithBool(args, &out.Common, boolFlag, &out.BoolFlag, func(name, val, rawTok string) error {
-		switch name {
+	_, err := ParseSpecFlags(spec, args, false, &out.Common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
 		case "store":
-			out.Store = strings.TrimSpace(val)
+			out.Store = strings.TrimSpace(occ.Value)
 		case dirFlag:
-			out.DirRaw = strings.TrimSpace(val)
+			out.DirRaw = strings.TrimSpace(occ.Value)
+		case boolFlag:
+			out.BoolFlag = occ.BoolVal
 		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
 		return nil
 	})

@@ -2,12 +2,13 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetprof"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -54,53 +55,41 @@ func RunHosts(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	case "delete-node":
 		return runAssetDelete(ctx, rt, "node", rest)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "hosts"), i18n.BoundStr("sub", sub)))
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Hosts(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "hosts"), i18n.BoundStr("sub", sub)))
 	}
-}
-
-type hostsListFlags struct {
-	common    clikit.CommonFlags
-	kind      string
-	filterTag string
 }
 
 func runHostsList(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseHostsListFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("list")
+	var common clikit.CommonFlags
+	kind, filterTag := "nodes", ""
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "kind":
+			kind = strings.ToLower(strings.TrimSpace(occ.Value))
+		case "tag":
+			filterTag = strings.TrimSpace(occ.Value)
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+		return nil
+	})
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
+	rt, jsonOut := lr.RT, lr.JSONOut
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		if f.kind == "profiles" || f.kind == "profile" {
-			return assetprof.ExecuteListProfiles(ctx, rt, runner, f.filterTag, jsonOut)
+		if kind == "profiles" || kind == "profile" {
+			return assetprof.ExecuteListProfiles(ctx, rt, runner, filterTag, jsonOut)
 		}
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return executeHostsList(ctx, rt, client, f.kind, f.filterTag, jsonOut)
+		return executeHostsList(ctx, rt, client, kind, filterTag, jsonOut)
 	})
-}
-
-func parseHostsListFlags(args []string) (hostsListFlags, error) {
-	f := hostsListFlags{kind: "nodes"}
-	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
-		switch name {
-		case "kind":
-			f.kind = strings.ToLower(strings.TrimSpace(val))
-		case "tag":
-			f.filterTag = strings.TrimSpace(val)
-		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-		}
-		return nil
-	})
-	return f, err
 }
 
 func executeHostsList(ctx context.Context, rt *clikit.Runtime, client clikit.InventoryClient, kind, filterTag string, jsonOut bool) int {
@@ -155,57 +144,36 @@ func executeHostsListNodes(ctx context.Context, rt *clikit.Runtime, client cliki
 	return assetfmt.RenderNodesList(rt, rev, assetfmt.FilterNodesByEffectiveTag(emptyGraph, nodes, hosts, filterTag), jsonOut)
 }
 
-type hostsGetFlags struct {
-	common clikit.CommonFlags
-	kind   string
-	pos    []string
-}
-
 func runHostsGet(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseHostsGetFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("get")
+	var common clikit.CommonFlags
+	kind := "node"
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &common, func(occ cliflag.Occurrence) error {
+		if occ.ID == "kind" {
+			kind = strings.ToLower(strings.TrimSpace(occ.Value))
+			return nil
+		}
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+	})
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	if len(f.pos) != 1 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts get"), i18n.Int("count", 1), i18n.Str("usage", "<id>")))
 	}
-	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
+	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		if f.kind == "profile" {
-			return assetprof.ExecuteGetProfile(ctx, rt, runner, f.pos[0], jsonOut)
+		if kind == "profile" {
+			return assetprof.ExecuteGetProfile(ctx, rt, runner, pos[0], jsonOut)
 		}
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return executeHostsGet(ctx, rt, runner, client, f.kind, f.pos[0], jsonOut)
+		return executeHostsGet(ctx, rt, runner, client, kind, pos[0], jsonOut)
 	})
-}
-
-func parseHostsGetFlags(args []string) (hostsGetFlags, error) {
-	f := hostsGetFlags{kind: "node"}
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-			if !isLong || name != "kind" {
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-			}
-			val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-			if err != nil {
-				return err
-			}
-			f.kind = strings.ToLower(strings.TrimSpace(val))
-			return nil
-		}
-		f.pos = append(f.pos, tok)
-		return nil
-	})
-	return f, err
 }
 
 func executeHostsGet(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, client clikit.InventoryClient, kind, rawID string, jsonOut bool) int {
@@ -258,16 +226,14 @@ func renderGetHost(ctx context.Context, rt *clikit.Runtime, runner clikit.Sessio
 }
 
 func runHostsRenameNode(ctx context.Context, rt *clikit.Runtime, args []string) int {
+	spec := assetfmt.HostsLeafSpec("rename-node")
 	f, err := assetfmt.ParseRenameNodeFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.Common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.Common.JSON)
-	if len(f.Pos) != 2 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(f.Pos) != 2 || strings.TrimSpace(f.Pos[0]) == "" || strings.TrimSpace(f.Pos[1]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts rename-node"), i18n.Int("count", 2), i18n.Str("usage", "<old-id> <new-id>")))
 	}
 	oldID, err := inventory.ParseNodeID(f.Pos[0])

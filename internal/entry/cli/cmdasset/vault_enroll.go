@@ -2,13 +2,13 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetresolve"
@@ -29,15 +29,13 @@ type enrollPasswordFlags struct {
 
 // runVaultEnrollPassword 通过 ExecuteVaultSagaInteractive 交互式采集口令并原子写入密码认证 Identity（零明文 CLI 参数）。
 func runVaultEnrollPassword(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseEnrollPasswordFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("enroll-password")
+	f, err := parseEnrollPasswordFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := buildEnrollPasswordSagaReq(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -53,34 +51,32 @@ func runVaultEnrollPassword(ctx context.Context, rt *clikit.Runtime, args []stri
 	})
 }
 
-func parseEnrollPasswordFlags(args []string) (enrollPasswordFlags, error) {
+func parseEnrollPasswordFlags(spec cliflag.CommandSpec, args []string) (enrollPasswordFlags, error) {
 	var f enrollPasswordFlags
-	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "replace", &f.replace, func(name, val, rawTok string) error {
-		return applyEnrollPasswordFlag(name, val, rawTok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "replace":
+			f.replace = occ.BoolVal
+		case "id":
+			f.idRaw = occ.Value
+		case "user":
+			f.userRaw = occ.Value
+		case "ref":
+			f.refRaw = occ.Value
+		case "store":
+			f.store = occ.Value
+		case "desc":
+			f.desc = occ.Value
+		case "tag":
+			return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.tags)
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+		return nil
 	})
 	return f, err
-}
-
-func applyEnrollPasswordFlag(name, val, rawTok string, f *enrollPasswordFlags) error {
-	switch name {
-	case "id", "identity-id":
-		f.idRaw = val
-	case "user":
-		f.userRaw = val
-	case "ref":
-		f.refRaw = val
-	case "store":
-		f.store = val
-	case "desc", "description":
-		f.desc = val
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
-	case "expected-revision":
-		f.expRevRaw = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-	}
-	return nil
 }
 
 func buildEnrollPasswordSagaReq(f enrollPasswordFlags) (engine.InteractiveVaultSagaRequest, error) {
@@ -176,15 +172,13 @@ type setNodePrivFlags struct {
 
 // runVaultSetNodePrivilege 通过 ExecuteVaultSagaInteractive 交互式采集提权密码并原子绑定至目标 Node。
 func runVaultSetNodePrivilege(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseSetNodePrivFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("set-node-privilege")
+	f, err := parseSetNodePrivFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	rawNodeID, err := inventory.ParseNodeID(f.nodeRaw)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--node"), i18n.BoundStr("value", f.nodeRaw)))
@@ -211,20 +205,20 @@ func runVaultSetNodePrivilege(ctx context.Context, rt *clikit.Runtime, args []st
 	})
 }
 
-func parseSetNodePrivFlags(args []string) (setNodePrivFlags, error) {
+func parseSetNodePrivFlags(spec cliflag.CommandSpec, args []string) (setNodePrivFlags, error) {
 	var f setNodePrivFlags
-	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
-		switch name {
-		case "node", "node-id":
-			f.nodeRaw = val
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "node":
+			f.nodeRaw = occ.Value
 		case "ref":
-			f.refRaw = val
+			f.refRaw = occ.Value
 		case "store":
-			f.store = val
+			f.store = occ.Value
 		case "expected-revision":
-			f.expRevRaw = val
+			f.expRevRaw = occ.Value
 		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
 		return nil
 	})

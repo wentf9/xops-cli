@@ -84,15 +84,16 @@ func formatUnlockModeSuffix(st engine.VaultStatus) string {
 	return ""
 }
 
+type vaultActionView struct {
+	OK     bool   `json:"ok"`
+	Action string `json:"action"`
+	Store  string `json:"store,omitzero"`
+}
+
 // RenderVaultActionOK 输出 `vault init` / `vault unlock`（含可选 `--store`）成功结果。
 func RenderVaultActionOK(rt *clikit.Runtime, sub, store string, jsonOut bool) int {
-	type view struct {
-		OK     bool   `json:"ok"`
-		Action string `json:"action"`
-		Store  string `json:"store,omitzero"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_" + sub, Store: store}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultActionView{OK: true, Action: "vault_" + sub, Store: store}, func(w io.Writer) {
 		if store != "" {
 			_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIVaultActionStoreOK, i18n.Str("action", sub), i18n.BoundStr("store", store)))
 			return
@@ -103,13 +104,8 @@ func RenderVaultActionOK(rt *clikit.Runtime, sub, store string, jsonOut bool) in
 
 // RenderVaultLocked 输出 `vault lock`（含可选 `--store`）成功结果。
 func RenderVaultLocked(rt *clikit.Runtime, store string, jsonOut bool) int {
-	type view struct {
-		OK     bool   `json:"ok"`
-		Action string `json:"action"`
-		Store  string `json:"store,omitzero"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_lock", Store: store}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultActionView{OK: true, Action: "vault_lock", Store: store}, func(w io.Writer) {
 		if store != "" {
 			_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIVaultLockedStore, i18n.BoundStr("store", store)))
 			return

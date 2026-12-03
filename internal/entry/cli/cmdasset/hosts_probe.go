@@ -3,7 +3,6 @@ package cmdasset
 import (
 	"context"
 	"errors"
-	"io"
 	"slices"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -23,15 +22,13 @@ const maxHostsProbeConcurrency = 32
 // runHostsProbe 执行 `xops hosts probe [target] [--all|--nodes|--tags] [--exclude-*] [--privilege] [--save] [--concurrency N] [--json]`：
 // 默认只读调用 Engine.ProbeShell（及可选 ProbePrivilegeMethod），仅在显式指定 `--save` 时对受管节点 CAS 写回探测元数据。
 func runHostsProbe(ctx context.Context, rt *clikit.Runtime, args []string) int {
+	spec := assetfmt.HostsLeafSpec("probe")
 	f, err := assetfmt.ParseHostsProbeFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts:probe", args)), err)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.Common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.Common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		probeClient, err := assetfmt.RequireHostProbeClient(runner)

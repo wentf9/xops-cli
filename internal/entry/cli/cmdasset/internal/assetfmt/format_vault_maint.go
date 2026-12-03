@@ -10,16 +10,17 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
+type vaultReportView[T any] struct {
+	OK     bool   `json:"ok"`
+	Action string `json:"action"`
+	Store  string `json:"store,omitzero"`
+	Report T      `json:"report"`
+}
+
 // RenderVaultInspect 输出 `creds inspect` 只读离线凭据库元数据与完整性体检报告。
 func RenderVaultInspect(rt *clikit.Runtime, store string, rep engine.VaultInspectReport, jsonOut bool) int {
-	type view struct {
-		OK     bool                      `json:"ok"`
-		Action string                    `json:"action"`
-		Store  string                    `json:"store,omitzero"`
-		Report engine.VaultInspectReport `json:"report"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_inspect", Store: store, Report: rep}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultReportView[engine.VaultInspectReport]{OK: true, Action: "vault_inspect", Store: store, Report: rep}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultInspectSummary,
 			i18n.Uint64("version", uint64(rep.FormatVersion())),
@@ -77,14 +78,8 @@ func RenderVaultRewrap(rt *clikit.Runtime, res engine.VaultRewrapCallResult, jso
 
 // RenderVaultReencrypt 输出 `creds reencrypt` 全量 DEK 轮换结果。
 func RenderVaultReencrypt(rt *clikit.Runtime, store string, rep engine.VaultReencryptReport, jsonOut bool) int {
-	type view struct {
-		OK     bool                        `json:"ok"`
-		Action string                      `json:"action"`
-		Store  string                      `json:"store,omitzero"`
-		Report engine.VaultReencryptReport `json:"report"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_reencrypt", Store: store, Report: rep}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultReportView[engine.VaultReencryptReport]{OK: true, Action: "vault_reencrypt", Store: store, Report: rep}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultReencryptOK,
 			i18n.Uint64("from", rep.PreviousGeneration()),
@@ -97,14 +92,8 @@ func RenderVaultReencrypt(rt *clikit.Runtime, store string, rep engine.VaultReen
 
 // RenderVaultClone 输出 `creds clone` 快照克隆结果。
 func RenderVaultClone(rt *clikit.Runtime, store string, rep engine.VaultCloneReport, jsonOut bool) int {
-	type view struct {
-		OK     bool                    `json:"ok"`
-		Action string                  `json:"action"`
-		Store  string                  `json:"store,omitzero"`
-		Report engine.VaultCloneReport `json:"report"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_clone", Store: store, Report: rep}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultReportView[engine.VaultCloneReport]{OK: true, Action: "vault_clone", Store: store, Report: rep}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultCloneOK,
 			i18n.BoundStr("dest", rep.DestDir().String()),
@@ -117,14 +106,8 @@ func RenderVaultClone(rt *clikit.Runtime, store string, rep engine.VaultCloneRep
 
 // RenderVaultRestore 输出 `creds restore` 备份恢复结果。
 func RenderVaultRestore(rt *clikit.Runtime, store string, rep engine.VaultRestoreReport, jsonOut bool) int {
-	type view struct {
-		OK     bool                      `json:"ok"`
-		Action string                    `json:"action"`
-		Store  string                    `json:"store,omitzero"`
-		Report engine.VaultRestoreReport `json:"report"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_restore", Store: store, Report: rep}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultReportView[engine.VaultRestoreReport]{OK: true, Action: "vault_restore", Store: store, Report: rep}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultRestoreOK,
 			i18n.BoundStr("src", rep.SourceDir().String()),
@@ -137,14 +120,8 @@ func RenderVaultRestore(rt *clikit.Runtime, store string, rep engine.VaultRestor
 
 // RenderVaultPrune 输出 `creds prune` 孤儿暂存清理结果。
 func RenderVaultPrune(rt *clikit.Runtime, store string, rep engine.VaultPruneReport, jsonOut bool) int {
-	type view struct {
-		OK     bool                    `json:"ok"`
-		Action string                  `json:"action"`
-		Store  string                  `json:"store,omitzero"`
-		Report engine.VaultPruneReport `json:"report"`
-	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Action: "vault_prune", Store: store, Report: rep}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, vaultReportView[engine.VaultPruneReport]{OK: true, Action: "vault_prune", Store: store, Report: rep}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIVaultPruneOK,
 			i18n.Bool("dry_run", rep.DryRun()),
@@ -154,6 +131,13 @@ func RenderVaultPrune(rt *clikit.Runtime, store string, rep engine.VaultPruneRep
 			i18n.Uint64("bytes", rep.ReclaimedBytes()),
 		))
 	})
+}
+
+func optionalRevDisplay(rev engine.Revision) (algebraic.Option[engine.Revision], string) {
+	if !rev.IsValid() {
+		return algebraic.None[engine.Revision](), ""
+	}
+	return algebraic.Some(rev), rev.String()
 }
 
 // RenderEnrollTOTP 输出 `creds enroll-totp` 原子入库与 RuleTOTP 挂载结果。
@@ -169,23 +153,12 @@ func RenderEnrollTOTP(rt *clikit.Runtime, res engine.EnrollTOTPResult, jsonOut b
 	}
 	ruleName, pattern := "", ""
 	if r := res.Rule(); r != nil {
-		ruleName = r.Name()
-		pattern = r.PromptPattern()
+		ruleName, pattern = r.Name(), r.PromptPattern()
 	}
-	var revOpt algebraic.Option[engine.Revision]
-	revStr := ""
-	if rev := res.Revision(); rev.IsValid() {
-		revOpt = algebraic.Some(rev)
-		revStr = rev.String()
-	}
+	revOpt, revStr := optionalRevDisplay(res.Revision())
 	v := view{
-		OK:            true,
-		Action:        "enroll_totp",
-		IdentityID:    res.Identity().ID().String(),
-		SecretRef:     res.SecretRef().String(),
-		RuleName:      ruleName,
-		PromptPattern: pattern,
-		Revision:      revOpt,
+		OK: true, Action: "enroll_totp", IdentityID: res.Identity().ID().String(), SecretRef: res.SecretRef().String(),
+		RuleName: ruleName, PromptPattern: pattern, Revision: revOpt,
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
@@ -211,24 +184,12 @@ func RenderEnrollChallenge(rt *clikit.Runtime, res engine.EnrollChallengeResult,
 	}
 	ruleKind, ruleName, pattern := "", "", ""
 	if r := res.Rule(); r != nil {
-		ruleKind = r.Kind().String()
-		ruleName = r.Name()
-		pattern = r.PromptPattern()
+		ruleKind, ruleName, pattern = r.Kind().String(), r.Name(), r.PromptPattern()
 	}
-	var revOpt algebraic.Option[engine.Revision]
-	revStr := ""
-	if rev := res.Mutation().Revision(); rev.IsValid() {
-		revOpt = algebraic.Some(rev)
-		revStr = rev.String()
-	}
+	revOpt, revStr := optionalRevDisplay(res.Mutation().Revision())
 	v := view{
-		OK:            true,
-		Action:        "enroll_challenge",
-		IdentityID:    res.Identity().ID().String(),
-		RuleKind:      ruleKind,
-		RuleName:      ruleName,
-		PromptPattern: pattern,
-		Revision:      revOpt,
+		OK: true, Action: "enroll_challenge", IdentityID: res.Identity().ID().String(), RuleKind: ruleKind,
+		RuleName: ruleName, PromptPattern: pattern, Revision: revOpt,
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, v, func(w io.Writer) {

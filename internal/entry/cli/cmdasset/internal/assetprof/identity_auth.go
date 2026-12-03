@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -38,63 +39,64 @@ type IdentityUpsertFlags struct {
 	SyncNodeIDs bool
 }
 
-// ParseIdentityUpsertFlags 解析 `hosts add-identity` / `hosts update-identity` 的全部长标志与认证选项。
-func ParseIdentityUpsertFlags(args []string) (IdentityUpsertFlags, error) {
+// ParseIdentityUpsertFlags 按调用方透传的精确叶规格 spec 委托 cliflag.Parse 解析 `hosts add-identity` / `hosts update-identity` 的全部标志与认证选项（R-N9）。
+func ParseIdentityUpsertFlags(spec cliflag.CommandSpec, args []string) (IdentityUpsertFlags, error) {
 	f := IdentityUpsertFlags{Auth: AuthMethodFlags{AuthKind: "agent"}}
-	err := assetfmt.ParseLongFlags(args, &f.Common, func(cur *clikit.FlagCursor, tok string) error {
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if !isLong {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		if name == "gc-old-secrets" {
-			v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			f.GCOld = v
-			return pErr
-		}
-		if name == "sync-node-ids" {
-			v, pErr := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			f.SyncNodeIDs = v
-			return pErr
-		}
-		val, cErr := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if cErr != nil {
-			return cErr
-		}
-		return applyIdentityFlagValue(name, val, tok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.Common, func(occ cliflag.Occurrence) error {
+		return applyIdentityOccurrence(occ, &f)
 	})
 	return f, err
 }
 
-func applyIdentityFlagValue(name, val, rawTok string, f *IdentityUpsertFlags) error {
-	switch name {
+func applyIdentityOccurrence(occ cliflag.Occurrence, f *IdentityUpsertFlags) error {
+	if applyAuthMethodOccurrence(occ, &f.Auth, true) {
+		return nil
+	}
+	switch occ.ID {
+	case "gc-old-secrets":
+		f.GCOld = occ.BoolVal
+	case "sync-node-ids":
+		f.SyncNodeIDs = occ.BoolVal
 	case "id":
-		f.IDRaw = val
+		f.IDRaw = occ.Value
 	case "user":
-		f.UserRaw = val
-	case "auth-kind":
-		f.Auth.AuthKind = strings.ToLower(strings.TrimSpace(val))
-	case "password-ref":
-		f.Auth.PassRefRaw = val
-	case "key-path":
-		f.Auth.KeyPaths = append(f.Auth.KeyPaths, val)
-	case "cert-path":
-		f.Auth.CertPaths = append(f.Auth.CertPaths, val)
-	case "passphrase-ref":
-		f.Auth.Passphrase = val
-	case "key-fingerprint":
-		f.Auth.KeyFP = val
-	case "agent-spec":
-		f.Auth.AgentSpec = val
-	case "desc", "description":
-		f.Desc = val
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.Tags)
+		f.UserRaw = occ.Value
+	case "desc":
+		f.Desc = occ.Value
+	case "tag":
+		return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.Tags)
 	case "expected-revision":
-		f.ExpRevRaw = val
+		f.ExpRevRaw = occ.Value
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
+}
+
+func applyAuthMethodOccurrence(occ cliflag.Occurrence, auth *AuthMethodFlags, normalizeKind bool) bool {
+	switch occ.ID {
+	case "auth-kind":
+		if normalizeKind {
+			auth.AuthKind = strings.ToLower(strings.TrimSpace(occ.Value))
+		} else {
+			auth.AuthKind = occ.Value
+		}
+	case "password-ref":
+		auth.PassRefRaw = occ.Value
+	case "key-path":
+		auth.KeyPaths = append(auth.KeyPaths, occ.Value)
+	case "cert-path":
+		auth.CertPaths = append(auth.CertPaths, occ.Value)
+	case "passphrase-ref":
+		auth.Passphrase = occ.Value
+	case "key-fingerprint":
+		auth.KeyFP = occ.Value
+	case "agent-spec":
+		auth.AgentSpec = occ.Value
+	default:
+		return false
+	}
+	return true
 }
 
 // BuildIdentityMutationRequest 校验身份参数并构造不可变 engine.IdentityMutationRequest。

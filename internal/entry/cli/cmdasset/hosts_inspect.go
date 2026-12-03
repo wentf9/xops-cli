@@ -2,12 +2,11 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -21,18 +20,17 @@ type hostsResolveFlags struct {
 }
 
 func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseHostsResolveFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("resolve")
+	f, err := parseHostsResolveFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	if len(f.pos) != 1 || strings.TrimSpace(f.pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts resolve"), i18n.Int("count", 1), i18n.Str("usage", "<target>")))
 	}
+	target := strings.TrimSpace(f.pos[0])
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
@@ -40,7 +38,7 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:          f.pos[0],
+			Target:          target,
 			CLIOptions:      f.cliOpts,
 			AllowDNSResolve: f.resolveDNS,
 			ProbeDNSAddress: f.resolveDNS,
@@ -53,90 +51,41 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 	})
 }
 
-func parseHostsResolveFlags(args []string) (hostsResolveFlags, error) {
+func parseHostsResolveFlags(spec cliflag.CommandSpec, args []string) (hostsResolveFlags, error) {
 	f := hostsResolveFlags{cliOpts: option.UnsetOptionLayer(), resolveDNS: true}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		done, err := parseHostsResolveToken(cur, &f)
-		if err != nil {
-			return f, err
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &f.common, func(occ cliflag.Occurrence) error {
+		if handled, sErr := clikit.ApplyCommonSSHOccurrence(occ, &f.cliOpts); handled || sErr != nil {
+			return sErr
 		}
-		if done || f.common.ShowHelp {
-			break
+		switch occ.ID {
+		case "resolve-dns":
+			f.resolveDNS = occ.BoolVal
+		case "no-dns":
+			f.resolveDNS = !occ.BoolVal
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
+		return nil
+	})
+	if err != nil || f.common.ShowHelp {
+		return f, err
 	}
+	if vErr := f.cliOpts.Validate(); vErr != nil {
+		return hostsResolveFlags{}, i18n.WrapS(clikit.ErrUsage, vErr, i18n.KeyCLIInvalidOptionLayer)
+	}
+	f.pos = pos
 	return f, nil
 }
 
-func parseHostsResolveToken(cur *clikit.FlagCursor, f *hostsResolveFlags) (bool, error) {
-	tok := cur.Peek()
-	if tok == "--" {
-		cur.Next()
-		f.pos = append(f.pos, cur.Rest()...)
-		return true, nil
-	}
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &f.common); err != nil || consumed {
-		return false, err
-	}
-	if strings.HasPrefix(tok, "--") {
-		cur.Next()
-		name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-		if name == "resolve-dns" {
-			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			f.resolveDNS = v
-			return false, err
-		}
-		if name == "no-dns" {
-			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			f.resolveDNS = !v
-			return false, err
-		}
-		return false, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	if strings.HasPrefix(tok, "-") && tok != "-" {
-		cur.Next()
-		return false, parseResolveShortCluster(cur, tok[1:], &f.cliOpts, &f.common)
-	}
-	f.pos = append(f.pos, cur.Next())
-	return false, nil
-}
-
-func parseResolveShortCluster(cur *clikit.FlagCursor, cluster string, layer *option.OptionLayer, common *clikit.CommonFlags) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		if ch == 'h' {
-			if cluster[i+1:] != "" {
-				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", cluster))
-			}
-			common.ShowHelp = true
-			return nil
-		}
-		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer)
-		if err != nil {
-			return err
-		}
-		if handled {
-			if consumedRest {
-				return nil
-			}
-			continue
-		}
-		r, _ := utf8.DecodeRuneInString(cluster[i:])
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
-	}
-	return nil
-}
-
 func runHostsValidateDAG(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := assetfmt.ParseCommonOnly(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("validate-dag")
+	var common clikit.CommonFlags
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
@@ -158,15 +107,24 @@ type secretRefCheckFlags struct {
 }
 
 func runHostsCheckSecretRefs(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseSecretRefCheckFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("check-secret-refs")
+	var f secretRefCheckFlags
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "ref":
+			f.refRaw = occ.Value
+		case "store":
+			f.storeID = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+		return nil
+	})
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := assetfmt.BuildSecretRefCheckReq(f.refRaw, f.storeID)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -183,20 +141,4 @@ func runHostsCheckSecretRefs(ctx context.Context, rt *clikit.Runtime, args []str
 		}
 		return assetfmt.RenderSecretRefCheck(rt, refs, jsonOut)
 	})
-}
-
-func parseSecretRefCheckFlags(args []string) (secretRefCheckFlags, error) {
-	var f secretRefCheckFlags
-	err := assetfmt.ParseValueLongFlags(args, &f.common, func(name, val, rawTok string) error {
-		switch name {
-		case "ref":
-			f.refRaw = val
-		case "store":
-			f.storeID = val
-		default:
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-		}
-		return nil
-	})
-	return f, err
 }

@@ -2,10 +2,10 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetprof"
@@ -14,15 +14,17 @@ import (
 )
 
 func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string) int {
-	f, err := assetprof.ParseNodeUpsertFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	subName := "add-node"
+	if isUpdate {
+		subName = "update-node"
 	}
-	if f.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
+	spec := assetfmt.HostsLeafSpec(subName)
+	f, err := assetprof.ParseNodeUpsertFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.Common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	jsonOut := rt.EffectiveJSON(f.Common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	if err := assetprof.ValidateNodeUpsertFlagMode(isUpdate, f); err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
@@ -71,16 +73,14 @@ type assetDeleteFlags struct {
 }
 
 func runAssetDelete(ctx context.Context, rt *clikit.Runtime, kind string, args []string) int {
-	f, err := parseAssetDeleteFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("delete-" + kind)
+	f, err := parseAssetDeleteFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, HostsHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, HostsHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	if len(f.pos) != 1 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(f.pos) != 1 || strings.TrimSpace(f.pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "delete-"+kind), i18n.Int("count", 1), i18n.Str("usage", "<id>")))
 	}
 	expRev, err := assetfmt.ParseOptionalRevision(f.expRevRaw)
@@ -108,39 +108,23 @@ func runAssetDelete(ctx context.Context, rt *clikit.Runtime, kind string, args [
 	})
 }
 
-func parseAssetDeleteFlags(args []string) (assetDeleteFlags, error) {
+func parseAssetDeleteFlags(spec cliflag.CommandSpec, args []string) (assetDeleteFlags, error) {
 	var f assetDeleteFlags
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "--") {
-			return applyAssetDeleteLongFlag(cur, tok, &f)
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		case "delete-unused-secrets":
+			f.delUnused = occ.BoolVal
+		case "require-unreferenced":
+			f.reqUnref = occ.BoolVal
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		f.pos = append(f.pos, tok)
 		return nil
 	})
+	f.pos = pos
 	return f, err
-}
-
-func applyAssetDeleteLongFlag(cur *clikit.FlagCursor, tok string, f *assetDeleteFlags) error {
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	switch name {
-	case "expected-revision":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		f.expRevRaw = val
-		return err
-	case "delete-unused-secrets":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.delUnused = v
-		return err
-	case "require-unreferenced":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.reqUnref = v
-		return err
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
 }
 
 func dispatchDeleteAsset(ctx context.Context, client clikit.InventoryClient, kind string, req engine.DeleteAssetRequest) (engine.MutationResult, error) {

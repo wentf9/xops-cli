@@ -10,29 +10,17 @@ import (
 
 // RequireVaultMaintenanceClient 将 SessionRunner 断言为离线凭据库运维能力接口，缺失时失败关闭。
 func RequireVaultMaintenanceClient(runner clikit.SessionRunner) (clikit.VaultMaintenanceClient, error) {
-	c, ok := runner.(clikit.VaultMaintenanceClient)
-	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "VaultMaintenanceClient"))
-	}
-	return c, nil
+	return requireRunnerCap[clikit.VaultMaintenanceClient](runner, "VaultMaintenanceClient")
 }
 
 // RequireInventoryEnrollClient 将 SessionRunner 断言为三实体包写入、首连验证暂存与 MFA 登记能力接口，缺失时失败关闭。
 func RequireInventoryEnrollClient(runner clikit.SessionRunner) (clikit.InventoryEnrollClient, error) {
-	c, ok := runner.(clikit.InventoryEnrollClient)
-	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "InventoryEnrollClient"))
-	}
-	return c, nil
+	return requireRunnerCap[clikit.InventoryEnrollClient](runner, "InventoryEnrollClient")
 }
 
 // RequireHostProbeClient 将 SessionRunner 断言为远端 Shell/提权探测能力接口，缺失时失败关闭。
 func RequireHostProbeClient(runner clikit.SessionRunner) (clikit.HostProbeClient, error) {
-	c, ok := runner.(clikit.HostProbeClient)
-	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "HostProbeClient"))
-	}
-	return c, nil
+	return requireRunnerCap[clikit.HostProbeClient](runner, "HostProbeClient")
 }
 
 // ResolveLocalDirPath 将 CLI 目录标志解析为合法 pathalg.LocalDir（相对路径经注入 ResolveWorkDir 锚定，零 os/filepath 导入）。

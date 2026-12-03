@@ -2,29 +2,28 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 func runVaultRefs(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, pos, err := assetfmt.ParsePositionalArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("refs")
+	var common clikit.CommonFlags
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
-	if len(pos) != 1 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "vault refs"), i18n.Int("count", 1), i18n.Str("usage", "<store>/<item>")))
 	}
 	ref, err := assetfmt.ParseSecretRefField(pos[0])
@@ -46,16 +45,15 @@ func runVaultRefs(ctx context.Context, rt *clikit.Runtime, args []string) int {
 }
 
 func runVaultDelete(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, pos, err := assetfmt.ParsePositionalArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("delete")
+	var common clikit.CommonFlags
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
-	if len(pos) != 1 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "vault delete"), i18n.Int("count", 1), i18n.Str("usage", "<store>/<item>")))
 	}
 	ref, err := assetfmt.ParseSecretRefField(pos[0])
@@ -76,15 +74,14 @@ func runVaultDelete(ctx context.Context, rt *clikit.Runtime, args []string) int 
 }
 
 func runVaultGC(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, pos, err := assetfmt.ParsePositionalArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("gc")
+	var common clikit.CommonFlags
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	if len(pos) == 0 {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountAtLeast, i18n.Str("cmd", "vault gc"), i18n.Int("count", 1), i18n.Str("usage", "<store>/<item>...")))
 	}
@@ -121,15 +118,13 @@ type enrollKeyFlags struct {
 }
 
 func runVaultEnrollKey(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	f, err := parseEnrollKeyFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	spec := assetfmt.VaultLeafSpec("enroll-key")
+	f, err := parseEnrollKeyFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := buildEnrollKeyRequest(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -148,38 +143,36 @@ func runVaultEnrollKey(ctx context.Context, rt *clikit.Runtime, args []string) i
 	})
 }
 
-func parseEnrollKeyFlags(args []string) (enrollKeyFlags, error) {
+func parseEnrollKeyFlags(spec cliflag.CommandSpec, args []string) (enrollKeyFlags, error) {
 	var f enrollKeyFlags
-	err := assetfmt.ParseLongFlagsWithBool(args, &f.common, "replace", &f.replace, func(name, val, rawTok string) error {
-		return applyEnrollKeyFlag(name, val, rawTok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		switch occ.ID {
+		case "replace":
+			f.replace = occ.BoolVal
+		case "id":
+			f.idRaw = occ.Value
+		case "user":
+			f.userRaw = occ.Value
+		case "key":
+			f.keyRaw = occ.Value
+		case "cert":
+			f.certPaths = append(f.certPaths, occ.Value)
+		case "store":
+			f.store = occ.Value
+		case "fingerprint":
+			f.fpRaw = occ.Value
+		case "desc":
+			f.desc = occ.Value
+		case "tag":
+			return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.tags)
+		case "expected-revision":
+			f.expRevRaw = occ.Value
+		default:
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+		return nil
 	})
 	return f, err
-}
-
-func applyEnrollKeyFlag(name, val, rawTok string, f *enrollKeyFlags) error {
-	switch name {
-	case "id", "identity-id":
-		f.idRaw = val
-	case "user":
-		f.userRaw = val
-	case "key", "key-path":
-		f.keyRaw = val
-	case "cert", "cert-path":
-		f.certPaths = append(f.certPaths, val)
-	case "store":
-		f.store = val
-	case "fingerprint":
-		f.fpRaw = val
-	case "desc", "description":
-		f.desc = val
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
-	case "expected-revision":
-		f.expRevRaw = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
-	}
-	return nil
 }
 
 func buildEnrollKeyRequest(f enrollKeyFlags) (engine.EnrollEncryptedPrivateKeyRequest, error) {

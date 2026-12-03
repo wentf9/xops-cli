@@ -1,12 +1,13 @@
 // Package assetfmt 为 cmdasset 提供无环、无状态的 CLI 参数解析、领域值构造与结果格式化辅助。
 //
 // 核心架构边界（LayerEntry）：
-//   - 仅依赖标准库、core/domain/**、core/engine、internal/entry/cli/clikit 与 internal/i18n；
+//   - 仅依赖标准库、core/domain/**、core/engine、internal/entry/cli/{cliflag,clikit,clispec} 与 internal/i18n；
 //   - 严禁导入 internal/host/**、core/osfs、core/ports 或回指 cmdasset；
 //   - 全包零 init()、零可变包级 var、零裸 go、零 os.Exit、零 //nolint:。
 package assetfmt
 
 import (
+	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -14,122 +15,143 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// RequireInventoryClient 将 SessionRunner 断言为资产目录客户端能力，缺失时失败关闭。
-func RequireInventoryClient(runner clikit.SessionRunner) (clikit.InventoryClient, error) {
-	c, ok := runner.(clikit.InventoryClient)
+func requireRunnerCap[T any](runner clikit.SessionRunner, capName string) (zero T, err error) {
+	c, ok := runner.(T)
 	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "InventoryClient"))
+		return zero, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", capName))
 	}
 	return c, nil
+}
+
+// RequireInventoryClient 将 SessionRunner 断言为资产目录客户端能力，缺失时失败关闭。
+func RequireInventoryClient(runner clikit.SessionRunner) (clikit.InventoryClient, error) {
+	return requireRunnerCap[clikit.InventoryClient](runner, "InventoryClient")
 }
 
 // RequireVaultClient 将 SessionRunner 断言为凭据库客户端能力，缺失时失败关闭。
 func RequireVaultClient(runner clikit.SessionRunner) (clikit.VaultClient, error) {
-	c, ok := runner.(clikit.VaultClient)
-	if !ok {
-		return nil, i18n.EF(clikit.ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "VaultClient"))
-	}
-	return c, nil
+	return requireRunnerCap[clikit.VaultClient](runner, "VaultClient")
 }
 
-// ParseLongFlags 统一驱动含公共长参数与 `-h` 的无状态标志扫描循环，遇到帮助标记立即短路，
-// 并将剩余令牌委托给 handle 处理。
-func ParseLongFlags(args []string, common *clikit.CommonFlags, handle func(cur *clikit.FlagCursor, tok string) error) error {
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() && !common.ShowHelp {
-		if err := stepLongFlag(cur, common, handle); err != nil {
+// UnknownFlagErr 返回针对未知标志 Occurrence 的规范 ErrUsage 用法错误。
+func UnknownFlagErr(occ cliflag.Occurrence) error {
+	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+}
+
+// LeafSpec 在父命令规格 parent 下按规范名或别名查找叶命令规格；未命中时安全回退至 parent。
+func LeafSpec(parent cliflag.CommandSpec, sub string) cliflag.CommandSpec {
+	if leaf, ok := cliflag.FindSubcommand(parent, sub); ok {
+		return leaf
+	}
+	return parent
+}
+
+// HostsLeafSpec 返回 `xops hosts` 下指定二级子命令的精确 cliflag.CommandSpec（支持别名）。
+func HostsLeafSpec(sub string) cliflag.CommandSpec { return LeafSpec(clispec.Hosts(), sub) }
+
+// HostsProfilesLeafSpec 返回 `xops hosts profiles` 下指定三级子命令的精确 cliflag.CommandSpec（支持别名）。
+func HostsProfilesLeafSpec(sub string) cliflag.CommandSpec {
+	return LeafSpec(clispec.HostsProfiles(), sub)
+}
+
+// VaultLeafSpec 返回 `xops creds`/`xops vault` 下指定二级子命令的精确 cliflag.CommandSpec（支持别名）。
+func VaultLeafSpec(sub string) cliflag.CommandSpec { return LeafSpec(clispec.Vault(), sub) }
+
+// ConfigLeafSpec 返回 `xops config` 下指定二级子命令的精确 cliflag.CommandSpec。
+func ConfigLeafSpec(sub string) cliflag.CommandSpec { return LeafSpec(clispec.Config(), sub) }
+
+// ParseSpecFlags 委托 cliflag.Parse(spec, args) 解析叶命令标志并统一处理帮助短路（ADR-022 R-N7）：
+//   - 命中独立 `-h`/`--help` 时先于业务回放调用 clikit.ResolveHelpCommon 补扫并校验 `--lang`/`--json`；
+//   - 单趟按原始出现顺序先回放 CommonFlags，再将命令专属标志交由 apply 回调处理；
+//   - allowPos 为 false 时拒绝任意位置参数（含 `--` 后位置词），保持严格失败关闭。
+func ParseSpecFlags(
+	spec cliflag.CommandSpec,
+	args []string,
+	allowPos bool,
+	common *clikit.CommonFlags,
+	apply func(occ cliflag.Occurrence) error,
+) ([]string, error) {
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return nil, hErr
+		}
+		*common = helpCommon
+		return nil, nil
+	}
+	if err := replaySpecOccurrences(parsed.Occurrences, common, apply); err != nil {
+		return nil, err
+	}
+	if !allowPos && len(parsed.Positionals) > 0 {
+		return nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", parsed.Positionals[0]))
+	}
+	return parsed.Positionals, nil
+}
+
+func replaySpecOccurrences(occs []cliflag.Occurrence, common *clikit.CommonFlags, apply func(cliflag.Occurrence) error) error {
+	for _, occ := range occs {
+		handled, err := clikit.ApplyCommonOccurrence(occ, common)
+		if err != nil {
+			return err
+		}
+		if handled {
+			continue
+		}
+		if apply == nil {
+			return UnknownFlagErr(occ)
+		}
+		if err := apply(occ); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func stepLongFlag(cur *clikit.FlagCursor, common *clikit.CommonFlags, handle func(cur *clikit.FlagCursor, tok string) error) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, common); err != nil || consumed {
-		return err
-	}
-	tok := cur.Next()
-	if tok == "-h" {
-		common.ShowHelp = true
-		return nil
-	}
-	return handle(cur, tok)
+// LeafParseResult 承载叶命令解析收口后的运行期副本、最终 JSON 输出开关与早退状态。
+type LeafParseResult struct {
+	RT       *clikit.Runtime
+	JSONOut  bool
+	ExitCode int
+	Handled  bool
 }
 
-// ParseCommonOnly 仅接受公共长参数与 `-h`，拒绝任何位置参数或未知标志。
-func ParseCommonOnly(args []string) (clikit.CommonFlags, error) {
-	var common clikit.CommonFlags
-	err := ParseLongFlags(args, &common, func(_ *clikit.FlagCursor, tok string) error {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	})
-	return common, err
-}
-
-// ParsePositionalArgs 解析公共长参数、`-h` 与普通位置参数，拒绝未识别的 `-` 前缀标志。
-func ParsePositionalArgs(args []string) (clikit.CommonFlags, []string, error) {
-	var common clikit.CommonFlags
-	var pos []string
-	err := ParseLongFlags(args, &common, func(_ *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		pos = append(pos, tok)
-		return nil
-	})
-	if err != nil {
-		return common, nil, err
-	}
-	return common, pos, nil
-}
-
-// ParseValueLongFlags 解析仅含公共长参数与键值长标志的参数序列，逐项经 apply 分发。
-func ParseValueLongFlags(args []string, common *clikit.CommonFlags, apply func(name, val, rawTok string) error) error {
-	return ParseLongFlags(args, common, func(cur *clikit.FlagCursor, tok string) error {
-		return ConsumeValueLongFlag(cur, tok, apply)
-	})
-}
-
-// ConsumeValueLongFlag 校验单个令牌为规范长标志并消费其值，随后交由 apply 落入目标结构体。
-func ConsumeValueLongFlag(cur *clikit.FlagCursor, tok string, apply func(name, val, rawTok string) error) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return apply(name, val, tok)
-}
-
-// ParseLongFlagsWithBool 解析含公共长参数、单个可选布尔长标志及若干键值长标志的参数序列。
-func ParseLongFlagsWithBool(
+// FinishLeafParse 统一收口叶命令解析结果（ADR-022 R-N6/R-N7）：
+//   - parseErr != nil 时通过 rt.EffectiveJSONForSpec(spec, args) 按三态 JSON 覆盖输出用法错误；
+//   - 正常路径经 rt.WithCommon(common) 绑定局部语言与 JSON 覆盖，优先处理帮助短路，
+//     并返回经 EffectiveJSONFromCommon 计算后的最终 JSONOut 开关。
+func FinishLeafParse(
+	rt *clikit.Runtime,
+	spec cliflag.CommandSpec,
 	args []string,
-	common *clikit.CommonFlags,
-	boolFlag string,
-	boolDst *bool,
-	apply func(name, val, rawTok string) error,
-) error {
-	return ParseLongFlags(args, common, func(cur *clikit.FlagCursor, tok string) error {
-		name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-		if !isLong {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+	common clikit.CommonFlags,
+	parseErr error,
+	helpText func(*i18n.Localizer) string,
+) LeafParseResult {
+	if parseErr != nil {
+		return LeafParseResult{
+			RT:       rt,
+			ExitCode: rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), parseErr),
+			Handled:  true,
 		}
-		if name == boolFlag {
-			v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-			*boolDst = v
-			return err
+	}
+	nextRT := rt.WithCommon(common)
+	if common.ShowHelp {
+		if helpText != nil && nextRT != nil {
+			_, _ = io.WriteString(nextRT.Stdout, helpText(nextRT.Loc()))
 		}
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return err
-		}
-		return apply(name, val, tok)
-	})
+		return LeafParseResult{RT: nextRT, ExitCode: clikit.ExitOK, Handled: true}
+	}
+	return LeafParseResult{RT: nextRT, JSONOut: nextRT.EffectiveJSONFromCommon(common)}
 }
 
 // ParseOptionalRevision 解析可选 `--expected-revision` CAS 版本号参数。

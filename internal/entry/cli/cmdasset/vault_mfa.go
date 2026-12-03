@@ -2,7 +2,6 @@ package cmdasset
 
 import (
 	"context"
-	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -13,15 +12,13 @@ import (
 // runVaultEnrollTOTP 执行 `creds enroll-totp <identity> ...`：
 // 严格通过 WithPromptedSecret 交互式采密（零明文 CLI 参数），调用 Engine.EnrollTOTP 经 VaultSagaFSM 原子入库。
 func runVaultEnrollTOTP(ctx context.Context, rt *clikit.Runtime, args []string) int {
+	spec := assetfmt.VaultLeafSpec("enroll-totp")
 	parsed, err := assetfmt.ParseEnrollTOTPArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, parsed.Common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if parsed.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryEnrollClient(runner)
@@ -44,15 +41,13 @@ func runVaultEnrollTOTP(ctx context.Context, rt *clikit.Runtime, args []string) 
 // runVaultEnrollChallenge 执行 `creds enroll-challenge <identity> ...`：
 // 构造强类型封闭 inventory.ChallengeRule 并经 Engine.EnrollChallenge 单次 CAS 挂载至目标身份。
 func runVaultEnrollChallenge(ctx context.Context, rt *clikit.Runtime, args []string) int {
+	spec := assetfmt.VaultLeafSpec("enroll-challenge")
 	parsed, err := assetfmt.ParseEnrollChallengeArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("vault", args)), err)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, parsed.Common, err, VaultHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if parsed.Common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, VaultHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(parsed.Common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryEnrollClient(runner)

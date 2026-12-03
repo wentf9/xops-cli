@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -48,20 +49,19 @@ func RunConfig(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	case "formats":
 		return runConfigFormats(ctx, rt, rest)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("config", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "config"), i18n.BoundStr("sub", sub)))
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Config(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "config"), i18n.BoundStr("sub", sub)))
 	}
 }
 
 func runConfigFormats(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	common, err := assetfmt.ParseCommonOnly(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("config", args)), err)
+	spec := assetfmt.ConfigLeafSpec("formats")
+	var common clikit.CommonFlags
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, ConfigHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, ConfigHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := assetfmt.RequireInventoryClient(runner)
@@ -73,15 +73,13 @@ func runConfigFormats(ctx context.Context, rt *clikit.Runtime, args []string) in
 }
 
 func runConfigImport(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	parsed, err := parseImportArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("config", args)), err)
+	spec := assetfmt.ConfigLeafSpec("import")
+	parsed, err := parseImportArgs(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, parsed.common, err, ConfigHelpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if parsed.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, ConfigHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	req, err := buildConfigImportRequest(ctx, rt, parsed)
 	if err != nil {
 		code := clikit.ExitGeneral
@@ -247,20 +245,42 @@ func pickNonEmpty(primary, fallback string) string {
 	return fallback
 }
 
-func parseImportArgs(args []string) (importArgs, error) {
+func parseImportArgs(spec cliflag.CommandSpec, args []string) (importArgs, error) {
 	out := importArgs{symlinkPolicy: pathalg.SymlinkReject}
-	if err := assetfmt.ParseLongFlags(args, &out.common, func(cur *clikit.FlagCursor, tok string) error {
-		return parseImportToken(cur, tok, &out)
-	}); err != nil {
-		return importArgs{}, err
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &out.common, func(occ cliflag.Occurrence) error {
+		return applyImportOccurrence(occ, &out)
+	})
+	if err != nil || out.common.ShowHelp {
+		return out, err
 	}
-	if out.common.ShowHelp {
-		return out, nil
+	if err := assignImportPositional(pos, &out); err != nil {
+		return importArgs{}, err
 	}
 	if err := validateImportArgs(out); err != nil {
 		return importArgs{}, err
 	}
 	return out, nil
+}
+
+func assignImportPositional(pos []string, out *importArgs) error {
+	if len(pos) == 0 {
+		return nil
+	}
+	if out.explicitFile {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", pos[0]))
+	}
+	if len(pos) > 1 {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", pos[1]))
+	}
+	if strings.TrimSpace(pos[0]) == "" {
+		return i18n.EF(
+			clikit.ErrUsage, i18n.KeyCLIInvalidField,
+			i18n.Msg("field", i18n.NewMessage(i18n.KeyCLIFieldLocalFilePath)),
+			i18n.BoundStr("value", pos[0]),
+		)
+	}
+	out.filePath = pos[0]
+	return nil
 }
 
 func validateImportArgs(out importArgs) error {
@@ -283,86 +303,39 @@ func validateImportArgs(out importArgs) error {
 	return nil
 }
 
-func parseImportToken(cur *clikit.FlagCursor, tok string, out *importArgs) error {
-	if strings.HasPrefix(tok, "--") {
-		return parseImportLongFlag(cur, tok, out)
-	}
-	if strings.HasPrefix(tok, "-") && tok != "-" {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", strings.TrimPrefix(tok, "-")))
-	}
-	if out.filePath == "" && !out.explicitFile {
-		out.filePath = tok
-		return nil
-	}
-	return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", tok))
-}
-
-func parseImportLongFlag(cur *clikit.FlagCursor, rawTok string, out *importArgs) error {
-	name, inlineVal, hasEq := clikit.SplitLongFlag(rawTok)
-	if handled, err := applyImportBoolFlag(name, inlineVal, hasEq, out); handled || err != nil {
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyImportValueFlag(name, val, rawTok, out)
-}
-
-func applyImportBoolFlag(name, inlineVal string, hasEq bool, out *importArgs) (bool, error) {
-	switch name {
+func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
+	switch occ.ID {
 	case "plan":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.planOnly = v
-		return true, err
+		out.planOnly = occ.BoolVal
 	case "dry-run":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.dryRun = v
-		return true, err
+		out.dryRun = occ.BoolVal
 	case "follow-includes":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.followIncludes = v
-		return true, err
+		out.followIncludes = occ.BoolVal
 	case "sync":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.syncMode = v
-		return true, err
+		out.syncMode = occ.BoolVal
 	case "prune":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.prune = v
-		return true, err
+		out.prune = occ.BoolVal
 	case "stdin":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil && v {
-			out.explicitStdin = true
-		}
-		return true, err
-	default:
-		return false, nil
-	}
-}
-
-func applyImportValueFlag(name, val, rawTok string, out *importArgs) error {
-	switch name {
+		out.explicitStdin = occ.BoolVal
 	case "format":
-		out.format = strings.ToLower(strings.TrimSpace(val))
+		out.format = strings.ToLower(strings.TrimSpace(occ.Value))
 	case "file":
-		out.filePath = val
+		out.filePath = occ.Value
 		out.explicitFile = true
 	case "source-name":
-		out.sourceName = val
+		out.sourceName = occ.Value
 	case "sync-source":
-		out.syncSource = val
+		out.syncSource = occ.Value
 	case "expected-revision":
-		out.expRevRaw = val
+		out.expRevRaw = occ.Value
 	case "symlink-policy":
-		p, err := pathalg.ParseSymlinkPolicy(val)
+		p, err := pathalg.ParseSymlinkPolicy(occ.Value)
 		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--symlink-policy"), i18n.BoundStr("value", val))
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--symlink-policy"), i18n.BoundStr("value", occ.Value))
 		}
 		out.symlinkPolicy = p
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }

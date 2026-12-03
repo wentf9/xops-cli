@@ -3,7 +3,6 @@ package assetprof
 import (
 	"context"
 	"errors"
-	"io"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -11,7 +10,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -41,9 +42,9 @@ func RequireInventoryProfileClient(runner clikit.SessionRunner) (clikit.Inventor
 	return c, nil
 }
 
-// RunHostsProfiles 执行 `xops hosts profiles {list|get|add|create|update|delete}` 子命令族。
+// RunHostsProfiles 执行 `xops hosts profiles {list|ls|get|show|add|create|update|delete|rm}` 三级子命令族。
 func RunHostsProfiles(ctx context.Context, rt *clikit.Runtime, args []string, helpText func(*i18n.Localizer) string) int {
-	d := rt.PrepareSubcommand("hosts", args, helpText)
+	d := rt.PrepareSubcommand("hosts:profiles", args, helpText)
 	if d.Handled {
 		return d.ExitCode
 	}
@@ -60,28 +61,26 @@ func RunHostsProfiles(ctx context.Context, rt *clikit.Runtime, args []string, he
 	case "delete", "rm":
 		return runProfileDelete(ctx, rt, rest, helpText)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "hosts profiles"), i18n.BoundStr("sub", sub)))
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.HostsProfiles(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "hosts profiles"), i18n.BoundStr("sub", sub)))
 	}
 }
 
 func runProfilesList(ctx context.Context, rt *clikit.Runtime, args []string, helpText func(*i18n.Localizer) string) int {
+	spec := assetfmt.HostsProfilesLeafSpec("list")
 	var common clikit.CommonFlags
 	var filterTag string
-	err := assetfmt.ParseValueLongFlags(args, &common, func(name, val, rawTok string) error {
-		if name == "tag" {
-			filterTag = strings.TrimSpace(val)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &common, func(occ cliflag.Occurrence) error {
+		if occ.ID == "tag" {
+			filterTag = strings.TrimSpace(occ.Value)
 			return nil
 		}
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	})
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, helpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, helpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		return ExecuteListProfiles(ctx, rt, runner, filterTag, jsonOut)
@@ -89,16 +88,15 @@ func runProfilesList(ctx context.Context, rt *clikit.Runtime, args []string, hel
 }
 
 func runProfilesGet(ctx context.Context, rt *clikit.Runtime, args []string, helpText func(*i18n.Localizer) string) int {
-	common, pos, err := assetfmt.ParsePositionalArgs(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsProfilesLeafSpec("get")
+	var common clikit.CommonFlags
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &common, nil)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, common, err, helpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, helpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
-	if len(pos) != 1 {
+	rt, jsonOut := lr.RT, lr.JSONOut
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "hosts profiles get"), i18n.Int("count", 1), i18n.Str("usage", "<id>")))
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
@@ -136,29 +134,31 @@ type profileUpsertFlags struct {
 }
 
 func runProfileUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args []string, helpText func(*i18n.Localizer) string) int {
-	f, err := parseProfileUpsertFlags(isUpdate, args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	subName := "add"
+	if isUpdate {
+		subName = "update"
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, helpText(rt.Loc()))
-		return clikit.ExitOK
+	spec := assetfmt.HostsProfilesLeafSpec(subName)
+	f, err := parseProfileUpsertFlags(spec, isUpdate, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, helpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
-	spec, expRev, err := buildProfileSpec(f, isUpdate)
+	rt, jsonOut := lr.RT, lr.JSONOut
+	specObj, expRev, err := buildProfileSpec(f, isUpdate)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	var profile inventory.Profile
 	if !isUpdate {
-		profile, err = inventory.NewProfile(spec)
+		profile, err = inventory.NewProfile(specObj)
 		if err != nil {
 			return rt.Fail(clikit.ExitUsage, jsonOut, domi18n.WrapSentinel(clikit.ErrUsage, err))
 		}
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		return executeProfileUpsert(ctx, rt, runner, f, spec, profile, expRev, isUpdate, jsonOut)
+		return executeProfileUpsert(ctx, rt, runner, f, specObj, profile, expRev, isUpdate, jsonOut)
 	})
 }
 
@@ -302,82 +302,64 @@ func mergeProfilePrivilegeForUpdate(
 	return algebraic.Some(pol), nil
 }
 
-func parseProfileUpsertFlags(isUpdate bool, args []string) (profileUpsertFlags, error) {
+func parseProfileUpsertFlags(spec cliflag.CommandSpec, isUpdate bool, args []string) (profileUpsertFlags, error) {
 	var f profileUpsertFlags
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		return applyProfileLongFlag(isUpdate, cur, tok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.common, func(occ cliflag.Occurrence) error {
+		return applyProfileOccurrence(isUpdate, occ, &f)
 	})
 	return f, err
 }
 
-func applyProfileLongFlag(isUpdate bool, cur *clikit.FlagCursor, tok string, f *profileUpsertFlags) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-	}
-	switch name {
+func applyProfileOccurrence(isUpdate bool, occ cliflag.Occurrence, f *profileUpsertFlags) error {
+	switch occ.ID {
 	case "gc-old-secrets":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.gcOld = v
-		return err
+		f.gcOld = occ.BoolVal
 	case "privilege-non-interactive":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.privNonInteract = v
+		f.privNonInteract = occ.BoolVal
 		f.explicitPrivNonInteract = true
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyProfileFlagValue(isUpdate, name, val, tok, f)
-}
-
-func applyProfileFlagValue(isUpdate bool, name, val, rawTok string, f *profileUpsertFlags) error {
-	switch name {
 	case "id":
-		f.idRaw = val
+		f.idRaw = occ.Value
 	case "identity":
-		f.identRaw = val
+		f.identRaw = occ.Value
 		f.explicitIdent = true
-	case "jump", "proxy-jump":
-		f.jumpRaw = val
+	case "jump":
+		f.jumpRaw = occ.Value
 		f.explicitProxy = true
 	case "proxy-command":
-		f.proxyCmdRaw = val
+		f.proxyCmdRaw = occ.Value
 		f.explicitProxy = true
 	case "dialect":
-		f.dialectRaw = val
+		f.dialectRaw = occ.Value
 		f.explicitExec = true
 	case "interpreter":
-		f.interpRaw = val
+		f.interpRaw = occ.Value
 		f.explicitExec = true
 	case "login":
-		f.loginRaw = val
+		f.loginRaw = occ.Value
 		f.explicitExec = true
 	case "privilege":
-		f.privMethodRaw = val
+		f.privMethodRaw = occ.Value
 		f.explicitPrivMethod = true
 	case "privilege-prompt-pattern":
-		f.privPromptPatRaw = val
+		f.privPromptPatRaw = occ.Value
 		f.explicitPrivPromptPat = true
 	case "priv-password-ref":
-		f.privRefRaw = val
+		f.privRefRaw = occ.Value
 		f.explicitPrivRef = true
-	case "tag", "tags":
+	case "tag":
 		f.explicitTags = true
-		if isUpdate && strings.TrimSpace(val) == "" {
+		if isUpdate && strings.TrimSpace(occ.Value) == "" {
 			f.tags = nil
 			return nil
 		}
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
-	case "desc", "description":
-		f.desc = val
+		return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.tags)
+	case "desc":
+		f.desc = occ.Value
 		f.explicitDesc = true
 	case "expected-revision":
-		f.expRevRaw = val
+		f.expRevRaw = occ.Value
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }

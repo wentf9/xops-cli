@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetresolve"
@@ -38,15 +39,13 @@ type quickAddFlags struct {
 
 // RunHostsQuickAdd 执行 `xops hosts quick-add [options] [user@]host[:port]` 低摩擦快捷建档命令（ADR-021 R-B7）。
 func RunHostsQuickAdd(ctx context.Context, rt *clikit.Runtime, args []string, helpText func(*i18n.Localizer) string) int {
-	f, err := parseQuickAddFlags(args)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("hosts", args)), err)
+	spec := assetfmt.HostsLeafSpec("quick-add")
+	f, err := parseQuickAddFlags(spec, args)
+	lr := assetfmt.FinishLeafParse(rt, spec, args, f.common, err, helpText)
+	if lr.Handled {
+		return lr.ExitCode
 	}
-	if f.common.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, helpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	jsonOut := rt.EffectiveJSON(f.common.JSON)
+	rt, jsonOut := lr.RT, lr.JSONOut
 	draft, err := buildQuickAddDraft(f)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
@@ -156,75 +155,38 @@ func renderQuickAddResult(rt *clikit.Runtime, draft assetresolve.NodeUpsertDraft
 	})
 }
 
-func parseQuickAddFlags(args []string) (quickAddFlags, error) {
+func parseQuickAddFlags(spec cliflag.CommandSpec, args []string) (quickAddFlags, error) {
 	var f quickAddFlags
-	err := assetfmt.ParseLongFlags(args, &f.common, func(cur *clikit.FlagCursor, tok string) error {
-		if strings.HasPrefix(tok, "--") {
-			return applyQuickAddLongFlag(cur, tok, &f)
-		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
-		}
-		f.pos = append(f.pos, tok)
-		return nil
+	pos, err := assetfmt.ParseSpecFlags(spec, args, true, &f.common, func(occ cliflag.Occurrence) error {
+		return applyQuickAddOccurrence(occ, &f)
 	})
+	f.pos = pos
 	return f, err
 }
 
-func applyQuickAddLongFlag(cur *clikit.FlagCursor, tok string, f *quickAddFlags) error {
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if name == "verify" {
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.verify = v
-		return err
+func applyQuickAddOccurrence(occ cliflag.Occurrence, f *quickAddFlags) error {
+	if applyAuthMethodOccurrence(occ, &f.auth, false) {
+		return nil
 	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyQuickAddFlagValue(name, val, tok, f)
-}
-
-func applyQuickAddFlagValue(name, val, rawTok string, f *quickAddFlags) error {
-	switch name {
-	case "id", "name":
-		f.idRaw = val
+	switch occ.ID {
+	case "verify":
+		f.verify = occ.BoolVal
+	case "id":
+		f.idRaw = occ.Value
 	case "identity":
-		f.identRaw = val
-	case "profile", "profiles":
-		return ParseProfileIDsCSV("--"+name, val, &f.profiles)
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.tags)
-	case "alias", "aliases":
-		return assetfmt.ParseAliasesCSV("--"+name, val, &f.aliases)
-	case "desc", "description":
-		f.desc = val
+		f.identRaw = occ.Value
+	case "profile":
+		return ParseProfileIDsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.profiles)
+	case "tag":
+		return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.tags)
+	case "alias":
+		return assetfmt.ParseAliasesCSV(clikit.OccFlagLabel(occ), occ.Value, &f.aliases)
+	case "desc":
+		f.desc = occ.Value
 	case "expected-revision":
-		f.expRevRaw = val
+		f.expRevRaw = occ.Value
 	default:
-		return applyQuickAddAuthFlag(name, val, rawTok, &f.auth)
-	}
-	return nil
-}
-
-func applyQuickAddAuthFlag(name, val, rawTok string, auth *AuthMethodFlags) error {
-	switch name {
-	case "auth-kind":
-		auth.AuthKind = val
-	case "password-ref":
-		auth.PassRefRaw = val
-	case "key-path":
-		auth.KeyPaths = append(auth.KeyPaths, val)
-	case "cert-path":
-		auth.CertPaths = append(auth.CertPaths, val)
-	case "passphrase-ref":
-		auth.Passphrase = val
-	case "key-fingerprint":
-		auth.KeyFP = val
-	case "agent-spec":
-		auth.AgentSpec = val
-	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }

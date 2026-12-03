@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -69,124 +70,85 @@ func ValidateNodeUpsertFlagMode(isUpdate bool, f NodeUpsertFlags) error {
 	return nil
 }
 
-// ParseNodeUpsertFlags 解析 `hosts add-node` / `hosts update-node` 的全部长标志、布尔开关与内联三实体参数。
-func ParseNodeUpsertFlags(args []string) (NodeUpsertFlags, error) {
+// ParseNodeUpsertFlags 按调用方透传的精确叶规格 spec 委托 cliflag.Parse 解析 `hosts add-node` / `hosts update-node` 的全部长标志、布尔开关与内联三实体参数（R-N9）。
+func ParseNodeUpsertFlags(spec cliflag.CommandSpec, args []string) (NodeUpsertFlags, error) {
 	var f NodeUpsertFlags
-	err := assetfmt.ParseLongFlags(args, &f.Common, func(cur *clikit.FlagCursor, tok string) error {
-		return applyNodeLongFlag(cur, tok, &f)
+	_, err := assetfmt.ParseSpecFlags(spec, args, false, &f.Common, func(occ cliflag.Occurrence) error {
+		return applyNodeOccurrence(occ, &f)
 	})
 	return f, err
 }
 
-func applyNodeLongFlag(cur *clikit.FlagCursor, tok string, f *NodeUpsertFlags) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(tok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok))
+func applyNodeOccurrence(occ cliflag.Occurrence, f *NodeUpsertFlags) error {
+	if applyNodeBoolOccurrence(occ, f) || applyAuthMethodOccurrence(occ, &f.Auth, false) {
+		return nil
 	}
-	switch name {
-	case "gc-old-secrets":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.GCOld = v
-		return err
-	case "privilege-non-interactive":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.PrivNonInteract = v
-		return err
-	case "verify":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.Verify = v
-		return err
-	case "sync-id":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.SyncID = v
-		return err
-	case "keep-alias":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.KeepAlias = v
-		return err
-	case "cascade-refs":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.CascadeRefs = v
-		return err
-	case "strict-policy-drift":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		f.StrictDrift = v
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	return applyNodeFlagValue(name, val, tok, f)
-}
-
-func applyNodeFlagValue(name, val, rawTok string, f *NodeUpsertFlags) error {
-	switch name {
+	switch occ.ID {
 	case "id":
-		f.IDRaw = val
+		f.IDRaw = occ.Value
 	case "new-id":
-		f.NewIDRaw = val
+		f.NewIDRaw = occ.Value
 	case "host":
-		f.HostRaw = val
+		f.HostRaw = occ.Value
 	case "identity":
-		f.IdentRaw = val
-	case "profile", "profiles":
-		if err := ParseProfileIDsCSV("--"+name, val, &f.Profiles); err != nil {
+		f.IdentRaw = occ.Value
+	case "profile":
+		if err := ParseProfileIDsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.Profiles); err != nil {
 			return err
 		}
 		f.ExplicitProfiles = true
-	case "alias", "aliases":
-		return assetfmt.ParseAliasesCSV("--"+name, val, &f.Aliases)
-	case "tag", "tags":
-		return assetfmt.ParseTagsCSV("--"+name, val, &f.Tags)
-	case "jump", "proxy-jump":
-		f.JumpRaw = val
+	case "alias":
+		return assetfmt.ParseAliasesCSV(clikit.OccFlagLabel(occ), occ.Value, &f.Aliases)
+	case "tag":
+		return assetfmt.ParseTagsCSV(clikit.OccFlagLabel(occ), occ.Value, &f.Tags)
+	case "jump":
+		f.JumpRaw = occ.Value
 	case "proxy-command":
-		f.ProxyCmdRaw = val
+		f.ProxyCmdRaw = occ.Value
 	case "dialect":
-		f.DialectRaw = val
+		f.DialectRaw = occ.Value
 	case "interpreter":
-		f.InterpRaw = val
+		f.InterpRaw = occ.Value
 	case "login":
-		f.LoginRaw = val
+		f.LoginRaw = occ.Value
 	case "privilege":
-		f.PrivMethodRaw = val
+		f.PrivMethodRaw = occ.Value
 	case "privilege-prompt-pattern":
-		f.PrivPromptPatRaw = val
+		f.PrivPromptPatRaw = occ.Value
 	case "priv-password-ref":
-		f.PrivRefRaw = val
-	case "desc", "description":
-		f.Desc = val
+		f.PrivRefRaw = occ.Value
+	case "desc":
+		f.Desc = occ.Value
 	case "expected-revision":
-		f.ExpRevRaw = val
+		f.ExpRevRaw = occ.Value
+	case "address":
+		f.AddrRaw = occ.Value
+	case "user":
+		f.UserRaw = occ.Value
 	default:
-		return applyNodeInlineBundleFlag(name, val, rawTok, f)
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return nil
 }
 
-func applyNodeInlineBundleFlag(name, val, rawTok string, f *NodeUpsertFlags) error {
-	switch name {
-	case "address", "endpoint":
-		f.AddrRaw = val
-	case "user":
-		f.UserRaw = val
-	case "auth-kind":
-		f.Auth.AuthKind = val
-	case "password-ref":
-		f.Auth.PassRefRaw = val
-	case "key-path":
-		f.Auth.KeyPaths = append(f.Auth.KeyPaths, val)
-	case "cert-path":
-		f.Auth.CertPaths = append(f.Auth.CertPaths, val)
-	case "passphrase-ref":
-		f.Auth.Passphrase = val
-	case "key-fingerprint":
-		f.Auth.KeyFP = val
-	case "agent-spec":
-		f.Auth.AgentSpec = val
+func applyNodeBoolOccurrence(occ cliflag.Occurrence, f *NodeUpsertFlags) bool {
+	switch occ.ID {
+	case "gc-old-secrets":
+		f.GCOld = occ.BoolVal
+	case "privilege-non-interactive":
+		f.PrivNonInteract = occ.BoolVal
+	case "verify":
+		f.Verify = occ.BoolVal
+	case "sync-id":
+		f.SyncID = occ.BoolVal
+	case "keep-alias":
+		f.KeepAlias = occ.BoolVal
+	case "cascade-refs":
+		f.CascadeRefs = occ.BoolVal
+	case "strict-policy-drift":
+		f.StrictDrift = occ.BoolVal
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return false
 	}
-	return nil
+	return true
 }
