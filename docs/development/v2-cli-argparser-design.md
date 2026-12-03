@@ -2,13 +2,13 @@
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [OpenSSH 兼容设计规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等设计规范（ADR-020）](./v2-feature-parity-design.md) · [配置架构收敛设计规范（ADR-021）](./v2-config-convergence-design.md) · [本规范配套分阶段实施计划](./v2-cli-argparser-implementation-plan.md)  
 > **核验基线**：`2165b785`（`refactor/v2-architecture`，原锁 `core/v1.5.0`，2026-12-03）→ 计划随核心缺陷根治发版 **`core/v1.5.1`**  
-> **文档状态**：**v1.1（已完成双路独立源码对抗评审校准 `R-B1..R-B7` / `R-M1..R-M8` / `R-N1..R-N5`，待确认后进入 Phase 0 实施）**
+> **文档状态**：**v1.2（Phase 0 源码对抗评审与架构裁决修订；累计闭环 `R-B1..R-B8` / `R-M1..R-M12` / `R-N1..R-N5`）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让边界**
-> 本规范执行**CLI 解析层架构级统一重构**、**`xops exec` 本地脚本位置参数闭环**及双路评审检出的 **2 项 `core/` 脚本执行链根治修复**（`R-B1` 批量脚本双发 + `R-M6` 非 POSIX 外层方言继承），严格恪守既有工程宪法：
+> 本规范执行**CLI 解析层架构级统一重构**、**`xops exec` 本地脚本位置参数闭环**及双路/Phase 0 对抗评审检出的 **`core/` 脚本执行链根治修复**（`R-B1`/`R-B8` 批量脚本双发与全仓 `PlanKindScript` 独占标准输入契约、`R-M6`/`R-M12` 非 POSIX 外层方言继承与非法零值配置失败关闭），严格恪守既有工程宪法：
 > 1. **0 新增三方依赖**：不引入 `cobra`/`pflag` 或任何新外部库，在 `internal/entry/cli` 下构建纯 Go 声明式命令/标志元数据解析引擎（`cliflag` + `clispec`）；
-> 2. **0 `CommandPlan` 摘要与序列化契约破坏**：`xops exec --shell <file|-> -- <args...>` 100% 复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>` + stdin 投递）；`core/` 仅做两处无破坏生产缺陷修复（`R-B1`/`R-M6`），完工后发 `core/v1.5.1` Tag 并过 `--gowork-off` 全量验收；
+> 2. **0 `CommandPlan` 摘要与序列化契约破坏、0 导出签名变更**：`xops exec --shell <file|-> -- <args...>` 100% 复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>` + stdin 投递）；`core/` 仅做无破坏缺陷修复与独占 stdin 契约对齐（`R-B1`/`R-B8`/`R-M6`/`R-M12`，`core/domain/execution` 0 改动、`core/ports` 与 `core/engine` 导出签名 0 变更、mux 线协议维持 `HandshakeVersion=2`），完工后发 `core/v1.5.1` Tag 并过 `--gowork-off` 全量验收；
 > 3. **0 `xopsvet` 护栏放宽**：新建包 `internal/entry/cli/cliflag` 与 `internal/entry/cli/clispec` 按 [`tools/xopsvet/internal/vetutil/pkgclass.go:140`](../../tools/xopsvet/internal/vetutil/pkgclass.go#L140) 原生归属 `LayerEntry`，全包 0 `init()`、0 可变包级 `var`（Schema 全部采用纯函数返回）、0 `//nolint:`、0 `os`/`filepath` 导入、单包 prod `<= 3,000 LOC`、逻辑单文件 `<= 500 LOC`（`*_spec.go <= 800 LOC`）、`gocognit <= 15`；
 > 4. **严守 ADR-018 / ADR-021 既有安全红线**：永久不恢复运行期 `-F`/`--ssh-config`、`-I`/`--ifile`、`--host` 与明文凭据参数；`cmd/xops-migrate` 保持 ADR-018 编译期隔离（不导入 `internal/entry/**`），在自身解析层同步对齐词法行为并修复 3 处现存耦合缺陷（`R-M8`）。
 
@@ -44,20 +44,20 @@
 | :---: | :--- | :--- |
 | **D1** | **`ssh` / `exec` 目标后标志定界** | 目标主机之后继续解析已知本地标志，直至遇到首个远端命令词或 `--` 才停止；远端命令起点之前的未知 `-` 标志 **fail-closed 报 `ErrUsage`**；远端命令一旦开始或越过 `--`，后续全部 token 原样透传。 |
 | **D2** | **`exec --shell` 脚本参数与目标互斥** | `--shell <file\|->` 模式下脚本参数**强制经 `--` 分隔**（无 `--` 的多余位置参数报明确用法错）；无 `--shell` 时 `--` 后仍视为远端命令（保护 `cat data \| xops exec node1 -- grep -v x`），且显式 `--` 后为空必报缺命令错；位置目标与包含型批量选择器（`--all`/`--nodes`/`--tags`/`--target(s)`）**严格互斥**；管道 stdin 脚本传参须显式写 `--shell - -- <args...>`。 |
-| **D3** | **脚本远端执行、`$1..$N` 与核心根治** | 统一复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 的 stdin 投递契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>`，最大 1 MiB、零 `ARG_MAX` 风险、零改 `CommandPlan` 摘要）；一并根治 `R-B1`（`BatchExec` 脚本双发）与 `R-M6`（脚本外层方言自动继承 `Node > Global`）并发版 `core/v1.5.1`。 |
+| **D3** | **脚本远端执行、`$1..$N` 与核心根治** | 统一复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 的 stdin 投递契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>`，最大 1 MiB、零 `ARG_MAX` 风险、零改 `CommandPlan` 摘要）；一并根治 `R-B1`/`R-B8`（消除 `BatchExec` 脚本双发并在全仓确立 `PlanKindScript` 独占远端标准输入契约，CLI `exec --shell <file>` 明确不转发宿主 `os.Stdin`）与 `R-M6`/`R-M12`（脚本外层方言自动继承 `Node > Global` 与 `autoplan` 非法零值配置失败关闭）并发版 `core/v1.5.1`。 |
 | **D4** | **统一架构载体与覆盖范围** | 纯 Go 0 新增三方依赖，在 `internal/entry/cli` 建声明式 `cliflag` + `clispec` 单一事实源，同时驱动 `ScanPreFlags` 与全部 16 个 `xops` 命令（彻底删除 `lang_scan_spec.go`）；`cmd/xops-migrate` 保持 ADR-018 编译期隔离并在自身解析层对齐语义。 |
 | **D5** | **OpenSSH 长选项别名粒度** | 远程命令统一补齐通用 SSH/诊断/控制套接字长别名：`--port`（`-p`/`-P`）、`--user`（`-l`，避开既有 `--login`）、`--identity`/`--identity-file`（`-i`）、`--jump`/`--proxy-jump`（`-J`）、`--option`（`-o`）、`--cipher`（`-c`）、`--ipv4`（`-4`）、`--ipv6`（`-6`）、`--verbose`（`-v`）、`--quiet`（`-q`）、`--control-path`/`--socket`（`-S`）；其余专有控制开关维持原生 OpenSSH 短选项。 |
 | **D6** | **`-h` 规则与 `exec --symlink-policy`** | `-h` 仅在非远端命令区生效（含 `xops ssh node1 -h` 显示本地帮助，`xops ssh node1 ls -h` 透传远端），且**严禁与其他短标志混写**（`-vh`/`-hl`/`-hh` 报用法错；带值短标志的紧贴值如 `-lh` 除外）；`exec` 补齐 `--symlink-policy <reject\|follow_operator_source>`（默认 `reject`，严格对齐 `pathalg.ParseSymlinkPolicy` 与全仓 4 命令，仅 `--shell <file>` 本地文件生效），保持 `CLI > #! shebang > sh` 解释器推导优先级。 |
 
 ---
 
-## 2. 双路源码对抗评审校准记录（v1.1）
+## 2. 双路源码对抗评审与 Phase 0 架构裁决校准记录（v1.1 → v1.2）
 
-设计定稿前经两路独立源码对抗评审（架构边界/`xopsvet`/状态机视角 + 全量 16 命令契约/`exec` 核心执行链/全测试扫描视角），检出并闭环 **`7` 项 `[Blocker]`（`R-B1..R-B7`）**、**`8` 项 `[Major]`（`R-M1..R-M8`）** 与 **`5` 项 `[Minor]`（`R-N1..R-N5`）**：
+设计定稿与 Phase 0 实施审查经两路独立源码对抗评审（v1.1）及 Phase 0 独立代码审查与架构师裁决（v1.2），累计检出并闭环 **`8` 项 `[Blocker]`（`R-B1..R-B8`）**、**`12` 项 `[Major]`（`R-M1..R-M12`）** 与 **`5` 项 `[Minor]`（`R-N1..R-N5`）**：
 
 | 编号 | 级别 | 源码实证隐患 | 最终定稿裁决 |
 | :---: | :---: | :--- | :--- |
-| **`R-B1`** | `Blocker` | `core/internal/usecase/automation/batch_lease.go:57-61` 为 `PlanKindScript` 填 `streams.Stdin`，而 `remotesess/io.go:40-49`、`nativemux/client_session_unix.go:200-209`、`muxstream/session_server.go:113-126` 再次前置拼接 `cmd.StdinPayload()`，致真实 `sshd` 批量脚本执行两遍；`automation_ext_test.go:163-175` 与 `sim/memtree/remote_session.go:82-110` 漏读 `StdinPayload`。 | 新增 **Phase 0 前置核心修复**：`batch_lease.go` 传 `Stdin: nil` 对齐 `session_exec.go`/`batch_priv.go`，修正 `automation_ext_test.go` 与 `memtree/remote_session.go`，P4-T1 用真实 `sshd` 实测批量 `--shell -- args` 仅执行一次，发版 `core/v1.5.1` 过 `--gowork-off`。 |
+| **`R-B1`** | `Blocker` | `core/internal/usecase/automation/batch_lease.go:57-61` 为 `PlanKindScript` 填 `streams.Stdin`，而 `remotesess/io.go:40-49`、`nativemux/client_session_unix.go:200-209`、`muxstream/session_server.go:113-126` 再次前置拼接 `cmd.StdinPayload()`，致真实 `sshd` 批量脚本执行两遍；`automation_ext_test.go:163-175` 与 `sim/memtree/remote_session.go:82-110` 漏读 `StdinPayload`。 | 新增 **Phase 0 前置核心修复**：`batch_lease.go` 传 `Stdin: nil` 对齐 `session_exec.go`/`batch_priv.go`，修正 `automation_ext_test.go` 与 `memtree/remote_session.go`，并由 v1.2 **`R-B8`** 扩展为全仓统一的 `PlanKindScript` 独占 stdin 契约；`P4-T1` 用真实 `sshd`（直连与 mux）实测批量 `--shell -- args` 仅执行一次，发版 `core/v1.5.1` 过 `--gowork-off`。 |
 | **`R-B2`** | `Blocker` | 初稿写 `--symlink-policy <reject\|follow>`，与 `core/domain/pathalg/symlink.go:40-51`（仅认 `reject\|contained_relative\|follow_operator_source`）及全仓 4 命令（`config import`/`playbook`/`scp`/`sftp`）冲突。 | 统一规范值为 **`reject\|follow_operator_source`**（调 `pathalg.ParseSymlinkPolicy` 并对 `SymlinkContainedRelative` 显式报 `KeyCLIInvalidFlagValueEnum`）。 |
 | **`R-B3`** | `Blocker` | `tools/xopsvet/analyzers/failclosed/error_swallow.go:53-68` 禁止裸 `bool` 函数（`HasJSONFlag*`）调返回 `(PreScanResult, error)` 的函数并丢错。 | `cliflag` 拆分双接口：`PreScan`/`PreScanCommand`（返 `(PreScanResult, error)`）与 `PreScanBestEffort`/`PreScanCommandBestEffort`（纯值无 `error`，专供 `HasJSONFlag*`/`effectiveJSONForCommand`/`applySubcommandPrefix`）。 |
 | **`R-B4`** | `Blocker` | `hosts_probe.go:28` 传伪键 `"hosts:probe"`，且 40+ 处叶命令报错早退传「父名 + 已剥离 2/3 级动作词的 `args`」；分层 `clispec` 后父节点无叶标志，会将 `--desc --json` 误判为 `JSON=true`。 | 新增 `clikit.HasJSONFlagForSpec(spec cliflag.CommandSpec, args []string) bool`，所有叶命令报错早退传精确叶 `CommandSpec`；保留 `HasJSONFlagForCommand` 兼容顶层与测试（支持 `":"` 路径查找）。 |
@@ -73,6 +73,11 @@
 | **`R-M7`** | `Major` | §6.2 漏列 `lang_scan_parity_ext_test.go:187`（`ssh ... web --alias x --json`）与 `cli_i18n_r2_ext_test.go:349-363`（旧 `ConsumeValueLongFlag` 对 `--badflag` 误报缺值）。 | 全部补入 §6.2 变更清单并同步更新测试。 |
 | **`R-M8`** | `Major` | `P3-T4` 漏 `cmd/xops-migrate/main.go:134-209` 3 处缺陷（`gFlags.jsonOut` 覆写 `pre.jsonOut=false`、`-V --badflag` 丢 `rest`、`runHelp` 不解析 `--lang`/`--json`）及 `flags.go:75-77` `scanPreFlags` 短簇对齐。 | `P3-T4` 纳入 `cmd/xops-migrate/main.go` 全部 3 处修复与 `flags.go` 预扫描/布尔/终止符对齐。 |
 | **`R-N1..N5`** | `Minor` | 枚举缺 `//xops:failclosed`、`{flag}` 须用 `BoundStr`、`cliflag` 需拆 6 小文件防 `gocognit > 15`、`openssh_sshd_mux_e2e_unix_test.go` 已 498 LOC、`Argv` 字符边界测试。 | 全部固化至 §3、§4 与实施计划 P0–P4 验收项。 |
+| **`R-B8`** | `Blocker` | `v1.2` Phase 0 审查检出：`R-B1` 仅在 `sim/memtree/remote_session.go` 单点拒 `PlanKindScript` + 非空 `streams.Stdin`，而 `muxstream/session_server.go:73,110,126` 无条件建 `io.Pipe()` 传 `streams.Stdin` 致 `muxstream -> sim` 脚本路径失败；且 `remotesess`/`nativemux`/`priv` 仍以 `io.MultiReader(scriptBody, userStdin)` 拼接未审计 `userStdin` 并被远端解释器作为脚本代码执行，`session` 5 入口亦未在门控前拦截。 | **全仓统一确立 `PlanKindScript` 独占远端 stdin 契约（方案 A，补全 `R-B1`；0 改线协议、0 改 `ports`/`engine` 导出签名、0 改 `CommandPlan` 摘要）**：`core/ports` 文档与 `tck` 双套件、`session` 5 入口（门控前 fail-closed）、`remotesess`/`nativemux`/`muxstream`/`priv`/`sim` 全链路统一拒绝 `PlanKindScript + non-nil Stdin / StdinPipe()` 并删 `io.MultiReader`；`muxstream` 客户端保 `SessMsgStdinEOF` 兼容 `v1.5.0` daemon，服务端按需延迟建 `io.Pipe()`（传无类型 nil `inR`、幂等忽略 `SessMsgStdinEOF`、拒越权非空 `SessMsgStdinData`）；CLI `exec --shell <file>` 显式置 `Stdin: nil` 不转发宿主 `os.Stdin`。 |
+| **`R-M9`** | `Major` | `v1.2`：`cliflag.PreScanBestEffort` / `PreScanCommandBestEffort` 将 `--lang` 错误标记耦合于 `firstErr *error`，无错轨道丢失污染状态，导致 `--lang` 缺值/非法（如 `--lang=zh --lang=fr`）时未清空 `Locale`，与 `PreScan` / `PreScanCommand` 失败关闭语义漂移。 | `preScanCtx` 独立维护 `langInvalid bool`（与 `firstErr *error` 解耦），统一收口函数在 `langInvalid == true` 时对双轨一并清零 `res.Locale = None`，严格保证无条件值等价 `best == res`；`FuzzParseAndPreScan` 去除 `if err == nil` 放宽，无条件断言 `res == best` 及 `Parse`/`PreScan` `Locale` 一致。 |
+| **`R-M10`** | `Major` | `v1.2`：`PreScan*` / `PreScan*BestEffort` 入口与子命令进入未校验 `StopPolicy.IsValid()`，零值规格遇首个位置词前误扫 `--json`/`--lang`；且 `consumeLong` 在查 `index.longs` 前硬编码拦截 `"lang"`/`"json"`，绕过 `CommandSpec` 注册表并存在未校验 `"help"` 吞参隐患。 | ① `PreScan*` 全入口与子命令进入强制校验 `StopPolicy.IsValid()`，非法置 `specInvalid = true` 立即中止并清零返 `PreScanResult{}`（有错轨道返错）；② `consumeLong` 先显式跳过 `name == "help"`（防吞参分叉），再查 `def, ok := index.longs[name]` 门控匹配 `FlagValue` `"lang"` 与 `FlagBool` `"json"`（遵守 `!hasEq \|\| !def.NoValueEq`）；③ 要求 `clispec` 所有允许前缀 `--lang`/`--json` 的父节点显式声明 `AllowCommon: true`。 |
+| **`R-M11`** | `Major` | `v1.2`：`ValidateSpec` 未封禁非常规 `"help"` 声明（如 `Kind: FlagValue` 致 `Parse` 短路而 `PreScan` 吞参分叉）；未禁止 `OptionalSubcommand` 子节点携带下级 `Subcommands` 或嵌套 `OptionalSubcommand`；运行期 `tryEnterOptionalSubcommand` 遇 `!sub.StopPolicy.IsValid()` 静默沿用父策略。 | ① `ValidateSpec` 限制长名/别名 `"help"` 仅允许唯一规范声明（`ID=="help" && Long=="help" && len(Aliases)==0 && len(Shorts)==0 && Kind==FlagBool && NoValueEq && Role==FlagRoleNone`）；② `validateSubcommands` 在父节点 `OptionalSubcommand==true` 时拒绝子节点带 `Subcommands` 或 `OptionalSubcommand==true`；③ 运行期跃迁（`tryEnterOptionalSubcommand` / `preScanner.stepPositional`）遇 `!sub.StopPolicy.IsValid()` 立即 fail-closed 报错/置 `specInvalid`。 |
+| **`R-M12`** | `Major` | `v1.2`：`autoplan.EffectiveBatchCommand` 直接依赖 `ResolvePlaybookProfile` 会静默跳过无效零值 `Some(LaunchProfile{})` 并穿透至 `globalProf`，弱于 `sessplan.ResolveEffectiveCommand`（`command_policy.go:79`）的 fail-closed 契约。 | `autoplan.EffectiveBatchCommand` 入口对非空 `overrideProf`/`nodeProf`/`globalProf` 显式校验 `IsValid()`，遇到非法零值 `Some(LaunchProfile{})` 立即 fail-closed 返回 `ErrInvalidRequest` 并补齐 `script_dialect_test.go` 负向单测。 |
 
 ---
 
@@ -89,7 +94,7 @@
 
 ```mermaid
 flowchart TD
-    CORE["core/v1.5.1 (R-B1 batch_lease 修复 + R-M6 脚本外层方言继承)"]
+    CORE["core/v1.5.1 (R-B1/R-B8 全仓PlanKindScript独占stdin + R-M6/R-M12 脚本外层方言继承与零值校验)"]
     CLIFLAG["internal/entry/cli/cliflag\n(6小文件: 声明式词法/解析/预扫描内核 + 标志组 + ErrUsage)"]
     CLISPEC["internal/entry/cli/clispec\n(全量 16 顶层命令与 2/3 级子命令静态 CommandSpec 单一事实源)"]
     OPTKIT["internal/entry/cli/clikit/internal/optkit\n(复用 cliflag.ErrUsage + SSHOpts/Privilege/Profile/绑定器)"]
@@ -167,8 +172,9 @@ const (
 	// StopAfterTargetBeforeCommand 适用于 `ssh`：允许目标主机前与目标主机后继续解析已知本地标志，
 	// 直到遇到第二个非标志位置参数（远端命令起点）或 `--` 才停止，剩余 token 原样归入 PassThrough。
 	StopAfterTargetBeforeCommand
-	// StopExecAware 适用于 `exec`：通过独立的 hasAll / hasOtherInc / hasExclude / hasShell 状态协同判定
-	// 目标槽位、远端命令起点、`--` 脚本参数边界与冲突（R-B6）。
+	// StopExecAware 适用于 `exec`：扫描期维护独立的 hasAll / hasOtherInc / hasShell 状态（无粘滞冲突），
+	// 协同判定目标槽位、远端命令起点与 `--` 脚本参数边界；FlagRoleExclusionSelector 随 Occurrences
+	// 保留，交由下游 finalizeExecArgs 复核 `--` 首词防误提升（R-B6）。
 	StopExecAware
 )
 
@@ -198,7 +204,7 @@ type CommandSpec struct {
 }
 ```
 
-### 4.2 词法结果与双轨 `PreScan` API（落实 `R-B3` / `R-B5`）
+### 4.2 词法结果与双轨 `PreScan` API（落实 `R-B3` / `R-B5` / `R-M9` / `R-M10`）
 
 ```go
 // Occurrence 按原始从左到右出现顺序记录每次已匹配标志，支撑单趟保序回放（R-M4/R-N1）。
@@ -224,15 +230,20 @@ type Parsed struct {
 	DashPos     int          // `--` 在位置序列中的索引（HasDash=false 时为 -1）
 }
 
-// PreScan / PreScanCommand 校验 `--lang` 合法性并返回准确 JSON 状态（供 ScanPreFlags / ScanLangFlag）。
+// PreScan / PreScanCommand 校验 `--lang` 与规格 StopPolicy 合法性并返回准确 JSON 状态（供 ScanPreFlags / ScanLangFlag）。
 func PreScan(root CommandSpec, args []string) (PreScanResult, error)
 func PreScanCommand(spec CommandSpec, args []string) (PreScanResult, error)
 
 // PreScanBestEffort / PreScanCommandBestEffort 为纯值无 error 尽力预扫描（严格满足 xopsvet/failclosed，R-B3），
+// 与 PreScan / PreScanCommand 共享同一收口语义并无条件满足值等价（R-M9/R-M10），
 // 专供 clikit.HasJSONFlag / HasJSONFlagForCommand / HasJSONFlagForSpec / effectiveJSONForCommand 调用。
 func PreScanBestEffort(root CommandSpec, args []string) PreScanResult
 func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
 ```
+
+**双轨 `PreScan` 失败关闭与值等价契约（`R-M9` / `R-M10`）**：
+- **无条件值等价（`R-M9`）**：对任意输入 `args`（含 `--lang` 缺值、非法语种或前后覆盖如 `--lang=zh --lang=fr`），恒满足 `PreScanBestEffort(root, args) == res`（其中 `res, _ := PreScan(root, args)`）与 `PreScanCommandBestEffort(spec, args) == res`（其中 `res, _ := PreScanCommand(spec, args)`）。底层 `preScanCtx` 将 `langInvalid bool` 与 `specInvalid bool` 同 `firstErr *error` 彻底解耦，双轨共用统一收口函数：凡 `langInvalid == true` 一律清零 `res.Locale = None`。
+- **无效 `StopPolicy` 失败关闭（`R-M10`）**：`PreScan*` 与 `PreScan*BestEffort` 在顶层入口及进入任一子命令（`dispatchSub` / `OptionalSubcommand`）时必须校验 `StopPolicy.IsValid()`；一旦非法即置 `specInvalid = true`、立即中止扫描并清空返回零值 `PreScanResult{}`（有错轨道同步返错），杜绝零值 `CommandSpec` 在遇到首个位置词前误扫 `--json`/`--lang`。
 
 ### 4.3 统一词法、短簇、`OptionalSubcommand` 与 `PreScan` 规则
 
@@ -251,13 +262,17 @@ func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
      2. 再判 `ch == 'h'`：此时必有 `len(cluster) > 1` 且此前皆为布尔/计数短标（如 `-hl`、`-vh`、`-thl`、`-hh`），**严格 Fail-Closed 返回 `KeyCLIShortHelpNoCluster`**（`i18n.BoundStr("flag", tok)`，`R-N2`）；
      3. 再查 `ch` 是否为本命令**已知 `FlagBool`/`FlagCount` 短标**：发射 `Occurrence{BoolVal: true}`，继续下一字节；
      4. 否则解码首 UTF-8 rune 报 `KeyCLIUnknownShortFlag`。
-3. **`OptionalSubcommand` 四条铁律（落实 `R-M1`）**：
+3. **`OptionalSubcommand` 与 `ValidateSpec` 静态/运行期铁律（落实 `R-M1` / `R-M11`）**：
    - **单次跃迁禁重入**：遇 `--` 前的首个位置词命中 `Subcommands`（含其别名）时，记录规范 `Subcommand` 并**单次跃迁**至子命令视图，后续位置词绝不再次触发子命令匹配（保证 `xops sftp ls ls /etc` 中第 2 个 `ls` 作为主机名）；
    - **`--` 后永不触发**：如 `xops sftp -- ls`、`xops sftp -- help` 将 `ls`/`help` 视为目标主机名；
    - **父级标志继承**：命中可选子命令后，后续标志解析同时可见「父级 `Flags` ∪ 子命令 `Flags`」，由 `ValidateSpec` 静态强制父子 0 名称/短字符冲突；
-   - **内置 `help` 子词与空参帮助**：`sftp` 与 `tunnel` 的 `Subcommands` 显式纳入 `help` 动作词（保 `xops sftp -P 2222 help` 输出帮助）；无位置参数且未命中子命令（如 `xops sftp --lang zh`、`xops tunnel --lang zh`）由业务入口判空打印帮助并返回 `ExitOK`。
-4. **`PreScan` 精确同步规则（落实 `R-B5` / `R-M1` / `R-M2`）**：
+   - **内置 `help` 子词与空参帮助**：`sftp` 与 `tunnel` 的 `Subcommands` 显式纳入 `help` 动作词（保 `xops sftp -P 2222 help` 输出帮助）；无位置参数且未命中子命令（如 `xops sftp --lang zh`、`xops tunnel --lang zh`）由业务入口判空打印帮助并返回 `ExitOK`；
+   - **单跳静态封顶与运行期 `StopPolicy` 校验（`R-M11`）**：`ValidateSpec` 在父节点 `OptionalSubcommand == true` 时强制拒绝任一子命令声明下级 `Subcommands`（`len(sub.Subcommands) > 0`）或嵌套 `OptionalSubcommand == true`（从静态校验彻底消除单跳运行期静默丢弃孙级子树）；运行期跃迁（`parse.go:tryEnterOptionalSubcommand` 与 `prescan.go:stepPositional`）遇 `!sub.StopPolicy.IsValid()` 立即 fail-closed 报错/置 `specInvalid`，严禁静默沿用父节点策略；
+   - **保留名 `"help"` 规范声明约束（`R-M11`）**：`ValidateSpec` 限制全树长名或别名 `"help"` 仅允许匹配唯一规范布尔描述符（`ID == "help" && Long == "help" && len(Aliases) == 0 && len(Shorts) == 0 && Kind == FlagBool && NoValueEq && Role == FlagRoleNone`），彻底杜绝非常规 `FlagValue` `"help"` 导致 `Parse`（抢先短路）与 `PreScan`（按值吞参）语义分叉。
+4. **`PreScan` 精确同步规则（落实 `R-B5` / `R-M1` / `R-M2` / `R-M9` / `R-M10`）**：
    - **永不在 `-h`/`--help`/`-V`/`--version` 短路退出**：根级将 `-h`/`--help` 路由进 `help`、`--version`/`-V` 路由进 `version` 继续扫后置 `--lang`/`--json`；子命令内遇 `-h`/`--help` 仅结束当前短簇/当前 token，继续扫描同边界内后续 `--lang`/`--json`；
+   - **`index.longs` 门控与 `"help"` 防吞参（`R-M10`）**：`consumeLong` 先显式拦截 `name == "help"` 直接返回 0（防未校验 spec 声明 `FlagValue` `"help"` 误吞下参），随后强制查询 `def, ok := index.longs[name]`：仅当 `ok` 且匹配已注册的 `FlagValue` `"lang"` 或 `FlagBool` `"json"`（遵守 `!hasEq || !def.NoValueEq`）时方生效，严禁绕过 `CommandSpec` 注册表硬编码识别；据此，`clispec` 中所有允许前缀 `--lang`/`--json` 的父节点（`Root`/`hosts`/`hosts profiles`/`creds`/`config`/`playbook`/`audit`/`mux`/`sftp`/`tunnel`/`mcp` 等）必须显式声明 `AllowCommon: true`；
+   - **入口/子命令 `StopPolicy` 失败关闭与双轨等价（`R-M9` / `R-M10`）**：入口或子命令跃迁发现 `!StopPolicy.IsValid()` 立即中止并清零返 `PreScanResult{}`；`--lang` 缺值/非法时有错轨道与 `*BestEffort` 轨道均无条件清零 `Locale = None`；
    - **短选项簇 4 步表（`R-M2`）**：已知带值短标（余串为紧贴值返回 0，簇尾跳下参返回 1）→ `'h'` 立即中止本簇返回 0 → 已知布尔/计数短标继续 → **未知短字符立即中止本簇返回 0**（杜绝 `-zp --json`、`-vzl --lang=zh` 误吞）；
    - **未知子命令回退（`R-M1`）**：在根级或非 `OptionalSubcommand` 的多级命令中遇到未知命令词时，不提前中止，回退至通用 `--lang`/`--json` 扫描至 `--`（保 `xops unknown --lang zh --json` 契约）；
    - **多级子命令与 `HasJSONFlagForSpec`（`R-B4`）**：`PreScan` 自动沿 `Subcommands` 树递归下钻（含 3 级 `hosts -> profiles -> add`）；已剥离子命令词的叶命令错误早退一律调 `clikit.HasJSONFlagForSpec(leafSpec, args)`，彻底消灭伪键 `"hosts:probe"` 与剥离/未剥离混用。
@@ -287,8 +302,8 @@ func PreScanCommandBestEffort(spec CommandSpec, args []string) PreScanResult
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Scanning: hasAll=false, hasOtherInc=false, hasExclude=false, hasShell=false, posTarget=""
-    Scanning --> Scanning: 合法标志 (按 Role 更新 hasAll=BoolVal / hasOtherInc=true / hasExclude=true / hasShell=true; 不设粘滞冲突)
+    [*] --> Scanning: hasAll=false, hasOtherInc=false, hasShell=false, posTarget=""
+    Scanning --> Scanning: 合法标志 (按 Role 更新 hasAll=BoolVal / hasOtherInc=true / hasShell=true; 不设粘滞冲突; Exclusion 交 finalizeExecArgs)
     Scanning --> HelpShortCircuit: 独立 -h 或 --help
     Scanning --> ErrorFailClosed: 未知标志 / -h 混写 / 缺值
     Scanning --> Scanning: 位置词 tok 且 !(hasAll||hasOtherInc) && posTarget=="" -> posTarget=tok
@@ -299,6 +314,8 @@ stateDiagram-v2
     PassThroughCmd --> Finalize
     Scanning --> Finalize: EOF
 ```
+
+> 注：`StopExecAware` 扫描期仅追踪 `hasAll`/`hasOtherInc`/`hasShell` 与 `posTarget`；`FlagRoleExclusionSelector`（`--exclude-nodes`/`--exclude-tags`）不改变扫描转移，而是随 `Occurrences` 完整保留并交由下游 `finalizeExecArgs` 计算最终 `hasExclude` 以阻断 `--exclude-* -- cmd` 首词误提升（`R-B6`）。
 
 **`finalizeExecArgs` 确定性校验（按精确顺序，严格 Fail-Closed）**：
 
@@ -319,21 +336,33 @@ stateDiagram-v2
    - `len(CommandArgs) > 0` → `PlanKindCommand`（保留 `strings.Join(CommandArgs, " ")` 与管道 stdin 透传）；
    - `len(CommandArgs) == 0 && !HasDash` → 保持 ADR-020 状态 4/5（非 TTY 管道 stdin 自动零参脚本，TTY 报 `KeyCLIExecMissingCommand`）。
 
-### 5.3 核心脚本执行链根治设计（`core/v1.5.1`，`R-B1` + `R-M6`）
+### 5.3 核心脚本执行链根治设计（`core/v1.5.1`，`R-B1` + `R-B8` + `R-M6` + `R-M12`）
 
-#### (1) `R-B1`：`BatchExec` / Playbook `script` 消除双发脚本正文
-- **改动**：[`core/internal/usecase/automation/batch_lease.go:57-61`](../../core/internal/usecase/automation/batch_lease.go#L57-L61) 删除 `if payload, hasStdin := cmd.StdinPayload(); hasStdin { stdin = strings.NewReader(payload) }`，在 `sess.Start(ctx, cmd, ports.ExecStreams{Stdin: nil, ...})` 中严格传 `Stdin: nil`，使 `ports.RemoteSession.Start` 对 `PlanKindScript` 唯一负责通过 `cmd.StdinPayload()` 投递一次脚本文本（与单机 [`cmdssh/exec.go:60-62`](../../internal/entry/cli/cmdssh/exec.go#L60-L62)、批量提权 [`batch_priv.go:207-212`](../../core/internal/usecase/automation/batch_priv.go#L207-L212) 及全部 3 种传输层实现 100% 契约统一）；
-- **仿真与测试桩对齐**：同步更新 [`core/internal/usecase/automation/automation_ext_test.go:163-175`](../../core/internal/usecase/automation/automation_ext_test.go#L163-L175)（`scriptedSession.Start`）与 [`core/internal/sim/memtree/remote_session.go:82-110`](../../core/internal/sim/memtree/remote_session.go#L82-L110)，对 `PlanKindScript` 从 `cmd.StdinPayload()` 消费一次并校验 `streams.Stdin == nil`（防止未来回归双发）。
+#### (1) `R-B1` + `R-B8`：`BatchExec` 消除双发与全仓 `PlanKindScript` 独占远端标准输入契约
+- **第一性原理与全仓统一契约**：全部 4 类 `PlanKindScript` 解释器（`sh/bash/zsh -s`、`fish`/`source -`、`csh/tcsh -s`、`pwsh -Command -`）均持续读取远端 stdin 至 EOF 并作为**可执行脚本源码**求值；`streams.Stdin` 不参与 `CommandPlan.Digest()`、`CommandTexts` 黑名单、`ApprovalEnvelope` 签名与 `audit.jsonl` 审计。传输层与提权层曾以 `io.MultiReader(scriptBody, userStdin)` 拼接 `userStdin`，不仅使任意额外 stdin 成为未审计的远端（乃至 root 提权）脚本代码，也掩盖了 `batch_lease.go` 双发缺陷。因此全仓统一确立 **`PlanKindScript` 独占远端标准输入**不变量（**0 改 `CommandPlan` 摘要、0 改 `core/ports`/`core/engine` 导出签名、0 改 mux 线协议、0 新增 Core i18n 键**）：凡 `cmd.StdinPayload()` 为真，调用方严禁传入非空 `streams.Stdin` 或预先获取 `StdinPipe()`。
+- **端口契约与 TCK（`core/ports` + `core/ports/tck`）**：
+  - 同步 [`core/ports/transport.go:138-152`](../../core/ports/transport.go#L138-L152)（`RemoteSession`）与 [`core/ports/session.go:194-200`](../../core/ports/session.go#L194-L200)（`PrivilegeEscalationPort`）GoDoc 契约：明确 `PlanKindScript` 遇非空 `streams.Stdin` 或已取 `StdinPipe()` 须返回 `ports.ErrInvalidArgument`；
+  - 在 [`core/ports/tck/internal/tcktransport/dialer.go`](../../core/ports/tck/internal/tcktransport/dialer.go)（`RunDialerSuite`）、[`core/ports/tck/downstream_session.go`](../../core/ports/tck/downstream_session.go)（`RunPrivilegeEscalationSuite`）与 [`core/ports/tck/transport_audit_system_ext_test.go`](../../core/ports/tck/transport_audit_system_ext_test.go)（`memRemoteSession.Start`）增补独占 stdin 契约套件断言（`Stdin: nil` 正常执行，传非空 `streams.Stdin` 或已取 `StdinPipe()` 均返回 `ports.ErrInvalidArgument`）。
+- **用例层门控前 Fail-Closed（`core/internal/usecase/{automation,session}`）**：
+  - **批量路径（`R-B1`）**：[`core/internal/usecase/automation/batch_lease.go:57-61`](../../core/internal/usecase/automation/batch_lease.go#L57-L61) 删除重复构造 `streams.Stdin` 的代码，对 `PlanKindScript` 传 `Stdin: nil`（与 `batch_priv.go:207`、`playbook_privilege.go:141` 对齐），并同步更新 [`core/internal/usecase/automation/automation_ext_test.go`](../../core/internal/usecase/automation/automation_ext_test.go)（`scriptedSession.Start`）；
+  - **单机/提权 5 入口（`R-B8`）**：在 [`core/internal/usecase/session/internal/sessplan/options.go`](../../core/internal/usecase/session/internal/sessplan/options.go) 新增 `ValidateScriptStdin(cmd, hasStdin)`（复用已有 `domi18n.KeyCommonMutuallyExclusive("PlanKindScript", "Stdin")` 包装 `ErrInvalidRequest`），在 [`core/internal/usecase/session/internal/sesspriv/plan.go`](../../core/internal/usecase/session/internal/sesspriv/plan.go) 为 `PrivilegePlanInput` 增 `HasStdin bool`；在 `gate.WithAuthorized` **之前**全量拦截 5 条入口——`session/service.go:Exec`、`session/remote_spill.go:ExecWithSpill`、`session/escalate.go:ExecPrivileged`、`session/remote_spill.go:ExecPrivilegedWithSpill` 与 `session/ssh_policy.go:prepareExplicitSSHSession`（须严格置于 `if data.StdinNull { stdin = nil }` 之后以放行 `-n`/`StdinNull=yes`），拒发时 0 拨号、0 审计、0 审批（`OutcomeNotStarted(StartPhaseValidate, "invalid_script_stdin", err)`）。
+- **传输层 3 适配器、提权器与仿真全对齐（`core/internal/{sshnet,sim}`）**：
+  - `dial/remotesess/{session.go,io.go}` 与 `mux/nativemux/client_session_unix.go`：`beginStart` 在锁内拒绝 `hasScript && (streams.Stdin != nil || stdinTaken)` 返 `ports.ErrInvalidArgument`，彻底删除 `io.MultiReader`；
+  - `mux/muxstream/session_client.go`：`beginStart` 同款拒绝，但**保留 `closeEmptyStdin = true` 发送 `SessMsgStdinEOF`**（确保 `v1.5.1` 客户端连入运行中的 `v1.5.0` mux daemon 时可闭合旧 daemon 的 `io.Pipe()`，防止远端 `sh -s` 永久挂死）；
+  - `mux/muxstream/session_server.go`：维持 `HandshakeVersion=2` 零线协议变更；`claimAndStartRemoteSession`/`startExecOnUpstream` **先解码 `cmd` 再按需决定是否创建 `io.Pipe()`**——`hasScript` 时不建管道，传严格无类型 nil `var inR io.Reader` 给上游（严禁 `(*io.PipeReader)(nil)` typed-nil 陷阱）；帧泵参数收敛为具体指针 `*io.PipeWriter`，以统一 nil-safe `closeStdin()` 替代各处直接关闭；`SessMsgStdinEOF` 在 `stdinW == nil` 时幂等忽略（兼容 `v1.5.0` 客户端与 `closeEmptyStdin=true`）；`SessMsgStdinData` 在 `len(data) > 0 && stdinW == nil` 时 fail-closed 立即终止会话（`_ = sess.Close(); return true, ports.ErrInvalidArgument`），触发 `sessCtx` 取消与 `conc.RunScoped` 确定性回收（0 死锁、0 `goleak`）；
+  - `sshnet/priv/escalator.go`（`validateCall`）与 `sim/session_ext.go`（`SimPrivilegeEscalator.RunPrivileged`）：在 `OpenSession` 前拒绝 `hasScript && streams.Stdin != nil` 返 `ports.ErrInvalidArgument`，`buildPostReadyStdin` 删除 `io.MultiReader`，同步迁移 `priv_ext_test.go` 与 `race_regression_ext_test.go` 并补齐负向断言；[`core/internal/sim/memtree/remote_session.go`](../../core/internal/sim/memtree/remote_session.go) 对 `PlanKindScript` 从 `cmd.StdinPayload()` 消费一次并拒绝 `streams.Stdin != nil` 及已取 `StdinPipe()`。
+- **CLI 宿主标准输入边界契约（[`internal/entry/cli/cmdssh/exec.go:59-62`](../../internal/entry/cli/cmdssh/exec.go#L59-L62)）**：
+  - `xops exec --shell <file>` 独占远端标准输入传输脚本文本，**不转发宿主 `os.Stdin` 数据**（CLI 显式置 `stdin = nil`，严禁按 `!IsStdinTTY()` 拒绝，保护 CI/cron/`< /dev/null`/`while read h; do xops exec --shell ...; done < hosts.txt` 自动化循环，并使单机与批量 `--shell` 行为 100% 对等）；向脚本传参须经 `-- <args...>`，透传标准输入请使用无 `--shell` 的普通远端命令（如 `cat data | xops exec node1 -- grep foo`）。
 
-#### (2) `R-M6`：单机/批量 `PlanKindScript` 自动继承 `Node > Global` 外层方言（0 改 `CommandPlan` 摘要）
+#### (2) `R-M6` + `R-M12`：单机/批量 `PlanKindScript` 自动继承 `Node > Global` 外层方言与非法零值配置失败关闭（0 改 `CommandPlan` 摘要）
 - **Core 单机路径（[`core/internal/usecase/session/internal/sessplan/command_policy.go:69-88`](../../core/internal/usecase/session/internal/sessplan/command_policy.go#L69-L88)）**：
   - `ResolveEffectiveCommand(cmd, override, node, global)` 在 `override.IsNone() && cmd.Kind() == execution.PlanKindScript` 时：
     - `resolved` 已由 `ResolveLaunchProfile(Node, Global)` 校验并求解；
     - 若 `d := resolved.Dialect(); d.IsValid() && d != execution.DialectUnknown && d != cmd.Profile().Dialect()`，调用 **`cmd.WithOuterDialect(d)`**（保留脚本解释器、`LoginMode`、`Command`、`Argv`、`WorkDir`、`Env`、超时与输出上限，按目标外层方言重新安全转义，不兼容组合如 `bash` 脚本落于 `cmd.exe` 节点时 fail-closed 返回 `ErrUnsupportedExecutionCombination`）；
     - 否则保持 `cmd` 不变。
-- **Core 批量路径（[`core/internal/usecase/automation/internal/autoplan/plan.go:316-339`](../../core/internal/usecase/automation/internal/autoplan/plan.go#L316-L339)）**：
-  - `effectiveBatchScriptMode(base, overrideProf, nodeProf, globalProf)` 替换第 332 行不可达死分支 `base.Profile().Dialect() == DialectUnknown`：
-    - 当 `overrideProf.IsNone()` 时，求解 `eff := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)`；若 `d := eff.Dialect(); d.IsValid() && d != execution.DialectUnknown && d != base.Profile().Dialect()`，调用 **`base.WithOuterDialect(d)`**；否则返回 `base`。
+- **Core 批量路径（[`core/internal/usecase/automation/internal/autoplan/plan.go:285-340`](../../core/internal/usecase/automation/internal/autoplan/plan.go#L285-L340)）**：
+  - **`R-M12` 入口失败关闭**：`EffectiveBatchCommand` 入口对非空 `overrideProf`/`nodeProf`/`globalProf` 显式校验 `IsValid()`，遇到非法零值 `Some(LaunchProfile{})` 立即 fail-closed 返回 `ErrInvalidRequest`（与 `sessplan.ResolveEffectiveCommand` 对齐，杜绝静默跳过并穿透至 `globalProf`），并补齐 `script_dialect_test.go` 负向单测；
+  - **`R-M6` 外层方言继承**：`effectiveBatchScriptMode(base, overrideProf, nodeProf, globalProf)` 替换不可达死分支 `base.Profile().Dialect() == DialectUnknown`：当 `overrideProf.IsNone()` 时，求解 `eff := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)`；若 `d := eff.Dialect(); d.IsValid() && d != execution.DialectUnknown && d != base.Profile().Dialect()`，调用 **`base.WithOuterDialect(d)`**；否则返回 `base`。
 - **CLI 脚本构建路径（[`internal/entry/cli/cmdssh/exec_script.go:25-140`](../../internal/entry/cli/cmdssh/exec_script.go#L25-L140)）**：
   - 脚本模式下不再在读取脚本前无脑调用 `BuildOptionalLaunchProfile`（修复 `--dialect csh --shell bash.sh` 丢弃 `#!/bin/bash`）：
     1. 先解析脚本首行 `#!` shebang（`parseShebangLaunchProfile(scriptText)`）；
@@ -387,6 +416,8 @@ stateDiagram-v2
 | **`tui`** | 1 级 | `StopAtDash` | 迁入 `cliflag.Parse` + `--` 与独立 `-h` |
 | **`cmd/xops-migrate`** | 1 级：`plan`/`apply`/`playbook`/`version`/`help`（ADR-018 隔离） | 本地对齐 | 修 `main.go` 3 处缺陷（`gFlags.jsonOut` 覆写、`-V --badflag` 丢 `rest`、`runHelp` 标志解析）+ `flags.go` `scanPreFlags` 短簇/布尔文法收敛/`--`/独立 `-h` + `cmd_playbook.go` `-i<path>`/`-o<path>` 紧贴值（`R-M8`） |
 
+> **多级父节点 `AllowCommon` 显式声明铁律（`R-M10`）**：因 `PreScan*` 严格按 `index.longs` 门控识别 `--lang`/`--json`，`clispec` 中所有允许在子命令词之前书写通用前缀标志的父节点（`Root`/`hosts`/`hosts profiles`/`creds`/`config`/`playbook`/`audit`/`mux`/`sftp`/`tunnel`/`mcp` 等）均须显式设置 `AllowCommon: true`。
+
 ---
 
 ## 7. 国际化（`internal/i18n`）与既有行为变更清单（落实 `R-M5` / `R-M7`）
@@ -421,9 +452,12 @@ stateDiagram-v2
 ## 8. 安全不变量与对抗边界核查
 
 1. **零误拦远端命令与零静默远端投毒**：远端命令一旦开始或越过 `--`，`PreScan` 与 `Parse` 同步停止；远端命令起点前任何未知 `-...` token 恒 Fail-Closed 报 `ErrUsage`；存在 `--exclude-*` 而无包含选择器时严禁把 `--` 后首个远端命令词提升为主机目标（`R-B6`）。
-2. **脚本参数零 Shell 注入、零双发与全链审计**：
-   - `ScriptArgs` 逐项传入 `CommandPlanSpec.Argv`（绝不做 `strings.Join`），按目标外层方言（含自动从 `Node > Global` 重投影的 `csh`/`fish`，`R-M6`）安全引用；
-   - `BatchExec` 修复 `batch_lease.go` 双发后（`R-B1`），单机/批量/提权/Mux 四路严格投递一次 `StdinPayload()`；
+2. **`PlanKindScript` 独占远端标准输入、零双发与防未审计脚本代码注入（`R-B1` / `R-B8`）**：
+   - 全仓从用例层 5 入口（`gate.WithAuthorized` 门控前，0 拨号/0 审计/0 审批）至 `core/ports`/TCK、全部 3 条传输适配器（`remotesess`/`nativemux`/`muxstream`）、`priv.Escalator` 与 `sim` 统一禁止将未审计/未签名的 `streams.Stdin` 或 `StdinPipe()` 拼接进 `PlanKindScript`（彻底删除 `io.MultiReader(scriptBody, userStdin)`），严防任意标准输入被远端解释器作为可执行脚本代码注入执行；
+   - `muxstream` 服务端对脚本会话按需不建 `io.Pipe()`（传无类型 nil `inR`），对越权发送的非空 `SessMsgStdinData` 帧立即 fail-closed 关闭会话返回 `ports.ErrInvalidArgument`（0 死锁、0 `goleak`）；
+   - `BatchExec` 修复 `batch_lease.go` 双发后，单机/批量/提权/Mux 四路严格投递一次 `StdinPayload()`；CLI `xops exec --shell <file>` 显式置 `Stdin: nil` 不转发宿主 `os.Stdin`。
+3. **脚本参数零 Shell 注入、非法配置失败关闭与全链审计（`R-B2` / `R-M6` / `R-M12`）**：
+   - `ScriptArgs` 逐项传入 `CommandPlanSpec.Argv`（绝不做 `strings.Join`），按目标外层方言（含自动从 `Node > Global` 重投影的 `csh`/`fish`，`R-M6`）安全引用；`sessplan` 与 `autoplan` 双端对非法零值 `Some(LaunchProfile{})` 入口 fail-closed 返回 `ErrInvalidRequest`（`R-M12`）；
    - 脚本文本与 `Argv` 同时经 [`core/internal/usecase/internal/cmdtexts`](../../core/internal/usecase/internal/cmdtexts/cmdtexts.go) 参与 `blocked_patterns` 扫描、审批摘要计算与 `audit.jsonl` 留痕；
    - `--symlink-policy` 默认 `SymlinkReject`，仅显式 `follow_operator_source` 且 `--shell <file>` 时放行只读源文件软链（受 `OperatorReadFS` 1 MiB 有界保护），MCP 物理隔离。
-3. **跨层静态守护**：`clispec_test.go` 全树 `ValidateSpec` 校验 0 重复标志/短标、0 注册 `'h'`、0 父子冲突、0 无效零值枚举、顶层与多级子命令全闭合；`FuzzParseAndPreScan` 校验 `Parse` 与 `PreScan` 边界一致性与 0 panic。
+4. **跨层静态与 Fuzz 守护（`R-M9` / `R-M10` / `R-M11`）**：`clispec_test.go` 全树 `ValidateSpec` 校验 0 重复标志/短标、0 注册 `'h'`、保留名 `"help"` 仅允许规范 `FlagBool + NoValueEq` 声明、`OptionalSubcommand` 严禁嵌套子命令、0 父子冲突、0 无效零值枚举、顶层与多级子命令全闭合；`PreScan*` 强制 `StopPolicy.IsValid()` 失败关闭与 `index.longs` 门控；`FuzzParseAndPreScan` 无条件校验双轨值等价 `res == best`、`Parse`/`PreScan` `Locale` 及边界一致性与 0 panic。
