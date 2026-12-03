@@ -2,7 +2,6 @@ package cmdtransfer
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
@@ -10,7 +9,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -143,41 +144,38 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+// parseSCPArgs 委托 cliflag.Parse(clispec.SCP(), args) 解析 `xops scp` 全部标志与位置参数（ADR-022）：
+//   - 命中独立 `-h`/`--help` 时于业务 Occurrences 回放前委托 clikit.ResolveHelpCommon 补扫并校验 `--lang`/`--json`（R-N7）；
+//   - 在单趟 Occurrences 循环中按原始顺序回放全部通用/SSH（10 项长别名）/诊断（-q 与 --quiet 合一）/批量/提权/首连记忆与传输标志（R-M4）；
+//   - `-I`/`--ifile` 经 FlagValue 消费后于绑定器严格返回 KeyCLISCPIFileForbidden 拒绝，且空串/纯空白源或目标端点在解析期零触盘失败关闭（R-M17）。
 func parseSCPArgs(args []string) (scpArgs, error) {
+	spec := clispec.SCP()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return scpArgs{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return scpArgs{}, hErr
+		}
+		return scpArgs{common: helpCommon}, nil
+	}
 	out := scpArgs{
 		cliOpts:       option.UnsetOptionLayer(),
 		expandIntoDir: true, // 对齐 OpenSSH scp 习惯（单层 INV-B4 展开到远端已有目录，可通过 --expand-into-dir=false 关闭）
 		symlinkPolicy: pathalg.SymlinkReject,
 	}
-	cur := clikit.NewFlagCursor(args)
-	var pos []string
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "--" {
-			cur.Next()
-			pos = append(pos, cur.Rest()...)
-			break
-		}
-		if tok == "-h" || tok == "--help" {
-			out.common.ShowHelp = true
-			return out, nil
-		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			pos = append(pos, cur.Next())
-			continue
-		}
-		if err := parseSCPFlag(cur, &out); err != nil {
+	for _, occ := range parsed.Occurrences {
+		if err := applySCPOccurrence(occ, &out); err != nil {
 			return scpArgs{}, err
 		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
 	}
-	return finalizeSCPArgs(out, pos)
+	return finalizeSCPArgs(out, parsed.Positionals)
 }
 
 func finalizeSCPArgs(out scpArgs, pos []string) (scpArgs, error) {
-	if len(pos) != 2 {
+	if len(pos) != 2 || strings.TrimSpace(pos[0]) == "" || strings.TrimSpace(pos[1]) == "" {
 		return scpArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "scp"), i18n.Int("count", 2), i18n.Str("usage", "<source> <dest>"))
 	}
 	out.srcRaw, out.dstRaw = pos[0], pos[1]
@@ -203,163 +201,94 @@ func finalizeSCPArgs(out scpArgs, pos []string) (scpArgs, error) {
 	return out, nil
 }
 
-func parseSCPFlag(cur *clikit.FlagCursor, out *scpArgs) error {
-	if strings.HasPrefix(cur.Peek(), "--") {
-		return parseSCPLongFlag(cur, out)
-	}
-	tok := cur.Next()
-	return parseSCPShortCluster(cur, tok[1:], out)
-}
-
-func parseSCPShortCluster(cur *clikit.FlagCursor, cluster string, out *scpArgs) error {
-	for i := 0; i < len(cluster); i++ {
-		ch := cluster[i]
-		switch ch {
-		case 'h':
-			out.common.ShowHelp = true
-			return nil
-		case 'I':
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPIFileForbidden)
-		case 'r':
-			out.recursive = true
-		case 'p':
-			out.preserve = true
-		case 'P':
-			val, err := cur.ConsumeShortArg('P', cluster[i+1:])
-			if err != nil {
-				return err
-			}
-			return clikit.ApplyOptionKV(&out.cliOpts, "Port", val, "-P")
-		case 'v', 'q':
-			out.diag.ApplyShortFlag(ch)
-		case 'l', 'i', 'J', 'o', 'c', '4', '6':
-			_, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts)
-			if err != nil {
-				return err
-			}
-			if consumedRest {
-				return nil
-			}
-		default:
-			r, _ := utf8.DecodeRuneInString(cluster[i:])
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownShortFlag, i18n.BoundStr("flag", string(r)))
-		}
-	}
-	return nil
-}
-
-func parseSCPLongFlag(cur *clikit.FlagCursor, out *scpArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
+func applySCPOccurrence(occ cliflag.Occurrence, out *scpArgs) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.common); handled || err != nil {
 		return err
 	}
-	tok := cur.Next()
-	name, inlineVal, hasEq := clikit.SplitLongFlag(tok)
-	if name == "ifile" {
+	if handled, err := clikit.ApplyCommonSSHOccurrence(occ, &out.cliOpts); handled || err != nil {
+		return err
+	}
+	if clikit.ApplyDiagOccurrence(occ, &out.diag) {
+		return nil
+	}
+	if handled, err := clikit.ApplyPrivilegeOccurrence(occ, &out.priv, true); handled || err != nil {
+		return err
+	}
+	if clikit.ApplyRememberOccurrence(occ, &out.remember) {
+		return nil
+	}
+	return applySCPCustomOccurrence(occ, out)
+}
+
+func applySCPCustomOccurrence(occ cliflag.Occurrence, out *scpArgs) error {
+	if occ.ID == "ifile" {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLISCPIFileForbidden)
 	}
-	if handled, err := parseSCPBoolLongFlag(name, inlineVal, hasEq, out); handled || err != nil {
+	if applySCPBoolOccurrence(occ, out) {
+		return nil
+	}
+	if handled, err := applySCPSelectorOccurrence(occ, out); handled || err != nil {
 		return err
 	}
-	if handled, err := parseSCPSelectorLongFlag(cur, name, inlineVal, hasEq, out); handled || err != nil {
-		return err
-	}
-	if handled, err := clikit.ParsePrivilegeLongFlag(cur, name, inlineVal, hasEq, &out.priv, true); handled || err != nil {
-		return err
-	}
-	if handled, err := clikit.ParseRememberLongFlag(cur, name, inlineVal, hasEq, &out.remember); handled || err != nil {
-		return err
-	}
-	return parseSCPValueLongFlag(cur, name, inlineVal, hasEq, tok, out)
+	return applySCPValueOccurrence(occ, out)
 }
 
-func parseSCPBoolLongFlag(name, inlineVal string, hasEq bool, out *scpArgs) (bool, error) {
-	switch name {
+func applySCPBoolOccurrence(occ cliflag.Occurrence, out *scpArgs) bool {
+	switch occ.ID {
 	case "recursive":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.recursive = v
-		return true, err
+		out.recursive = occ.BoolVal
 	case "preserve":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.preserve = v
-		return true, err
+		out.preserve = occ.BoolVal
 	case "resume":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.resume = v
-		return true, err
+		out.resume = occ.BoolVal
 	case "no-clobber":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.noClobber = v
-		return true, err
+		out.noClobber = occ.BoolVal
 	case "expand-into-dir":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.expandIntoDir = v
-		return true, err
+		out.expandIntoDir = occ.BoolVal
 	case "all":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.allNodes = v
-		return true, err
+		out.allNodes = occ.BoolVal
 	case "fail-fast":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.failFast = v
-		return true, err
+		out.failFast = occ.BoolVal
 	case "no-progress":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.noProgress = v
-		return true, err
-	case "quiet":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.quiet = v
-		return true, err
+		out.noProgress = occ.BoolVal
 	default:
-		return false, nil
+		return false
 	}
+	return true
 }
 
-func parseSCPSelectorLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, out *scpArgs) (bool, error) {
-	switch name {
+func applySCPSelectorOccurrence(occ cliflag.Occurrence, out *scpArgs) (bool, error) {
+	switch occ.ID {
 	case "nodes":
-		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.nodes)
+		return true, appendSCPTargetExprs("--nodes", occ.Value, &out.nodes)
 	case "exclude-nodes":
-		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.excludeNodes)
+		return true, appendSCPTargetExprs("--exclude-nodes", occ.Value, &out.excludeNodes)
 	case "tags":
-		return true, appendSCPTags(cur, name, inlineVal, hasEq, &out.tags)
+		return true, appendSCPTags("--tags", occ.Value, &out.tags)
 	case "exclude-tags":
-		return true, appendSCPTags(cur, name, inlineVal, hasEq, &out.excludeTags)
-	case "target", "targets":
-		return true, appendSCPTargetExprs(cur, name, inlineVal, hasEq, &out.targets)
+		return true, appendSCPTags("--exclude-tags", occ.Value, &out.excludeTags)
+	case "target":
+		return true, appendSCPTargetExprs(clikit.OccFlagLabel(occ), occ.Value, &out.targets)
 	case "src-privilege":
-		return true, parseSCPRelayPrivKind(cur, name, inlineVal, hasEq, &out.srcPrivKind)
+		return true, parseSCPRelayPrivKind("--src-privilege", occ.Value, &out.srcPrivKind)
 	case "dst-privilege":
-		return true, parseSCPRelayPrivKind(cur, name, inlineVal, hasEq, &out.dstPrivKind)
+		return true, parseSCPRelayPrivKind("--dst-privilege", occ.Value, &out.dstPrivKind)
 	default:
 		return false, nil
 	}
 }
 
-func parseSCPRelayPrivKind(
-	cur *clikit.FlagCursor,
-	name, inlineVal string,
-	hasEq bool,
-	dst *algebraic.Option[inventory.PrivilegePolicyKind],
-) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
+func parseSCPRelayPrivKind(flagName, raw string, dst *algebraic.Option[inventory.PrivilegePolicyKind]) error {
 	k, err := inventory.ParsePrivilegePolicyKind(raw)
 	if err != nil {
-		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValueEnum, i18n.BoundStr("flag", "--"+name), i18n.Str("allowed", "none|sudo|su|doas|auto"), i18n.BoundStr("value", raw))
+		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValueEnum, i18n.BoundStr("flag", flagName), i18n.Str("allowed", "none|sudo|su|doas|auto"), i18n.BoundStr("value", raw))
 	}
 	*dst = algebraic.Some(k)
 	return nil
 }
 
-func appendSCPTargetExprs(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]string) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+func appendSCPTargetExprs(flagName, raw string, dst *[]string) error {
+	items, err := clikit.ParseNonEmptyCSV(flagName, raw)
 	if err != nil {
 		return err
 	}
@@ -367,65 +296,69 @@ func appendSCPTargetExprs(cur *clikit.FlagCursor, name, inlineVal string, hasEq 
 	return nil
 }
 
-func appendSCPTags(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]inventory.Tag) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	items, err := clikit.ParseNonEmptyCSV("--"+name, raw)
+func appendSCPTags(flagName, raw string, dst *[]inventory.Tag) error {
+	items, err := clikit.ParseNonEmptyCSV(flagName, raw)
 	if err != nil {
 		return err
 	}
 	for _, item := range items {
 		tag, err := inventory.ParseTag(item)
 		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", "--"+name), i18n.BoundStr("value", item))
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.BoundStr("flag", flagName), i18n.BoundStr("value", item))
 		}
 		*dst = append(*dst, tag)
 	}
 	return nil
 }
 
-func parseSCPValueLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, rawTok string, out *scpArgs) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	switch name {
+func applySCPValueOccurrence(occ cliflag.Occurrence, out *scpArgs) (err error) {
+	switch occ.ID {
 	case "symlink-policy":
-		p, pErr := pathalg.ParseSymlinkPolicy(raw)
-		if pErr != nil {
-			return i18n.WrapS(clikit.ErrUsage, pErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--symlink-policy"), i18n.BoundStr("value", raw))
-		}
-		out.symlinkPolicy = p
+		out.symlinkPolicy, err = parseTransferSymlinkPolicyFlag(occ.Value)
 	case "local-root":
-		d, dErr := pathalg.ParseLocalDir(raw)
-		if dErr != nil {
-			return i18n.WrapS(clikit.ErrUsage, dErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--local-root"), i18n.BoundStr("value", raw))
-		}
-		out.localRoot = algebraic.Some(d)
+		out.localRoot, err = parseTransferLocalRootFlag(occ.Value)
 	case "perm":
-		mode, mErr := clikit.ParseOctalPerm("--perm", raw)
+		mode, mErr := clikit.ParseOctalPerm("--perm", occ.Value)
 		if mErr != nil {
 			return mErr
 		}
 		out.perm = algebraic.Some(mode)
 	case "chunk-size":
-		out.chunkSize, err = clikit.ParseNonNegInt64("--chunk-size", raw)
+		out.chunkSize, err = clikit.ParseNonNegInt64("--chunk-size", occ.Value)
 	case "concurrency":
-		out.concurrency, err = clikit.ParsePositiveInt("--concurrency", raw)
+		out.concurrency, err = clikit.ParsePositiveInt("--concurrency", occ.Value)
 	case "max-files":
-		out.maxFiles, err = clikit.ParsePositiveInt("--max-files", raw)
+		out.maxFiles, err = clikit.ParsePositiveInt("--max-files", occ.Value)
 	case "max-bytes":
-		out.maxTotalBytes, err = clikit.ParseNonNegUint64("--max-bytes", raw)
+		out.maxTotalBytes, err = clikit.ParseNonNegUint64("--max-bytes", occ.Value)
 	case "expected-digest":
-		dig, dErr := security.ParseDigest(raw)
-		if dErr != nil {
-			return i18n.WrapS(clikit.ErrUsage, dErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--expected-digest"), i18n.BoundStr("value", raw))
-		}
-		out.expectedDigest = algebraic.Some(dig)
+		out.expectedDigest, err = parseTransferExpectedDigestFlag(occ.Value)
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 	return err
+}
+
+func parseTransferSymlinkPolicyFlag(raw string) (pathalg.SymlinkPolicy, error) {
+	p, err := pathalg.ParseSymlinkPolicy(raw)
+	if err != nil {
+		return pathalg.SymlinkReject, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--symlink-policy"), i18n.BoundStr("value", raw))
+	}
+	return p, nil
+}
+
+func parseTransferLocalRootFlag(raw string) (algebraic.Option[pathalg.LocalDir], error) {
+	d, err := pathalg.ParseLocalDir(raw)
+	if err != nil {
+		return algebraic.None[pathalg.LocalDir](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--local-root"), i18n.BoundStr("value", raw))
+	}
+	return algebraic.Some(d), nil
+}
+
+func parseTransferExpectedDigestFlag(raw string) (algebraic.Option[security.Digest], error) {
+	dig, err := security.ParseDigest(raw)
+	if err != nil {
+		return algebraic.None[security.Digest](), i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--expected-digest"), i18n.BoundStr("value", raw))
+	}
+	return algebraic.Some(dig), nil
 }

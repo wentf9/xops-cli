@@ -15,6 +15,7 @@ import (
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -29,7 +30,6 @@ type scpArgs struct {
 	expandIntoDir  bool
 	noClobber      bool
 	resume         bool
-	quiet          bool
 	noProgress     bool
 	allNodes       bool
 	nodes          []string
@@ -61,7 +61,7 @@ func (a scpArgs) hasExclusions() bool {
 }
 
 func (a scpArgs) isQuiet() bool {
-	return a.quiet || a.diag.Quiet
+	return a.diag.Quiet
 }
 
 type scpUploadView struct {
@@ -94,17 +94,18 @@ type scpDownloadView struct {
 	ModTimePreserved  bool                              `json:"mod_time_preserved,omitzero"`
 }
 
-// RunSCP 执行 `xops scp`，依据批量选择器与源/目标 `host:path` 归属分派至批量上传、远端直转或单机上传/下载（ADR-020）。
+// RunSCP 执行 `xops scp`，依据批量选择器与源/目标 `host:path` 归属分派至批量上传、远端直转或单机上传/下载（ADR-020 / ADR-022）。
 func RunSCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := parseSCPArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("scp", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.SCP(), args), err)
 	}
+	rt = rt.WithCommon(parsed.common)
 	if parsed.common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, SCPHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.common)
 	route, err := resolveSCPRoute(parsed)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)

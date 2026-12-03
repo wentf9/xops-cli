@@ -113,7 +113,6 @@ func sftpToSCPArgs(parsed sftpArgs) scpArgs {
 		expandIntoDir:  true,
 		noClobber:      parsed.noClobber,
 		resume:         parsed.resume,
-		quiet:          parsed.quiet,
 		noProgress:     parsed.noProgress,
 		symlinkPolicy:  parsed.symlinkPolicy,
 		localRoot:      parsed.localRoot,
