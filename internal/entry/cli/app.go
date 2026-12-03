@@ -8,7 +8,9 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdops"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh"
@@ -179,26 +181,78 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		effectiveLocale = loc
 	}
 	rt.Localizer = a.catalog.For(effectiveLocale)
-	global, rest, err := clikit.ParseGlobalPrefix(args)
+	prefixParsed, global, err := parseCommonSpecArgs(clispec.RootPrefix(), args)
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, pre.JSON, err)
 	}
-	global.Locale = algebraic.Some(effectiveLocale)
-	rt.Global = global
-	rt.PreScannedJSON = algebraic.Some(pre.JSON)
+	rest := prefixParsed.PassThrough
 	if len(rest) == 0 {
 		writeRootHelp(a.stdout, rt.Loc())
 		return clikit.ExitOK
 	}
 	cmd, subArgs := rest[0], rest[1:]
-	switch cmd {
-	case "-h", "--help", "help":
-		return a.runHelp(rt, subArgs)
-	case "version", "-V", "--version":
-		return a.runVersion(rt, subArgs)
-	default:
-		return a.dispatchCommand(ctx, rt, cmd, subArgs)
+	finalJSON := pre.JSON
+	if prefixParsed.HasDash {
+		var subErr error
+		effectiveLocale, finalJSON, subErr = mergePostDashPreScan(cmd, subArgs, effectiveLocale, finalJSON)
+		if subErr != nil {
+			// R-M9/R-M15: 第二段 --lang 非法时回退至宿主默认语种，严禁泄露前缀语种。
+			rt.Localizer = a.catalog.For(a.defaultLocale)
+			return rt.Fail(clikit.ExitUsage, finalJSON, subErr)
+		}
+		rt.Localizer = a.catalog.For(effectiveLocale)
 	}
+	global.Locale = algebraic.Some(effectiveLocale)
+	rt.Global = global
+	rt.PreScannedJSON = algebraic.Some(finalJSON)
+	return a.routeCommand(ctx, rt, prefixParsed.HasDash, cmd, subArgs)
+}
+
+func (a *App) routeCommand(ctx context.Context, rt *clikit.Runtime, hasDash bool, cmd string, subArgs []string) int {
+	if !hasDash {
+		switch cmd {
+		case "-h", "--help":
+			return a.runHelp(rt, subArgs)
+		case "-V", "--version":
+			return a.runVersion(rt, subArgs)
+		}
+	}
+	return a.dispatchCommand(ctx, rt, cmd, subArgs)
+}
+
+func unknownFallbackSpec() cliflag.CommandSpec {
+	return cliflag.CommandSpec{
+		Name:        "fallback",
+		StopPolicy:  cliflag.StopAtDash,
+		AllowCommon: true,
+	}
+}
+
+// mergePostDashPreScan 在根级 `--` 剥离后对字面子命令及其独立选项空间执行第二段 PreScan，
+// 并按末次覆盖语义合并至根级预扫描结果（ADR-022 R-M15）；严禁映射 `-h`/`--help`/`-V`/`--version` 快捷开关。
+func mergePostDashPreScan(
+	cmd string,
+	subArgs []string,
+	baseLocale domi18n.Locale,
+	baseJSON bool,
+) (domi18n.Locale, bool, error) {
+	subSpec, ok := cliflag.FindSubcommand(clispec.Root(), cmd)
+	if !ok {
+		subSpec = unknownFallbackSpec()
+	}
+	subPre, subErr := cliflag.PreScanCommand(subSpec, subArgs)
+	finalJSON := baseJSON
+	if v, hasExplicit := subPre.JSONExplicit.Get(); hasExplicit {
+		finalJSON = v
+	}
+	if subErr != nil {
+		return baseLocale, finalJSON, subErr
+	}
+	effLocale := baseLocale
+	if loc, hasLoc := subPre.Locale.Get(); hasLoc && loc.IsValid() {
+		effLocale = loc
+	}
+	return effLocale, finalJSON, nil
 }
 
 func (a *App) newRuntime(global clikit.CommonFlags, locale domi18n.Locale) *clikit.Runtime {
@@ -217,12 +271,20 @@ func (a *App) newRuntime(global clikit.CommonFlags, locale domi18n.Locale) *clik
 }
 
 func (a *App) dispatchCommand(ctx context.Context, rt *clikit.Runtime, cmd string, subArgs []string) int {
-	switch cmd {
+	sub, ok := cliflag.FindSubcommand(clispec.Root(), cmd)
+	if !ok {
+		return failUnknownCommand(rt, cmd, subArgs)
+	}
+	switch sub.Name {
+	case "help":
+		return a.runHelp(rt, subArgs)
+	case "version":
+		return a.runVersion(rt, subArgs)
 	case "ssh":
 		return cmdssh.RunSSH(ctx, rt, subArgs)
 	case "exec":
 		return cmdssh.RunExec(ctx, rt, subArgs)
-	case "tunnel", "forward":
+	case "tunnel":
 		return cmdssh.RunTunnel(ctx, rt, subArgs)
 	case "mux":
 		return cmdssh.RunMux(ctx, rt, subArgs)
@@ -230,13 +292,13 @@ func (a *App) dispatchCommand(ctx context.Context, rt *clikit.Runtime, cmd strin
 		return cmdtransfer.RunSCP(ctx, rt, subArgs)
 	case "sftp":
 		return cmdtransfer.RunSFTP(ctx, rt, subArgs)
-	case "hosts", "host", "inventory":
+	case "hosts":
 		return cmdasset.RunHosts(ctx, rt, subArgs)
-	case "creds", "cred", "vault":
+	case "creds":
 		return cmdasset.RunVault(ctx, rt, subArgs)
 	case "config":
 		return cmdasset.RunConfig(ctx, rt, subArgs)
-	case "playbook", "play":
+	case "playbook":
 		return cmdops.RunPlaybook(ctx, rt, subArgs)
 	case "doctor":
 		return cmdops.RunDoctor(ctx, rt, subArgs)
@@ -247,16 +309,47 @@ func (a *App) dispatchCommand(ctx context.Context, rt *clikit.Runtime, cmd strin
 	case "tui":
 		return cmdops.RunTUI(ctx, rt, subArgs)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand(cmd, subArgs)), i18n.EF(ErrUsage, i18n.KeyCLIUnknownCommand, i18n.BoundStr("cmd", cmd)))
+		return failUnknownCommand(rt, cmd, subArgs)
 	}
 }
 
-func (a *App) runHelp(rt *clikit.Runtime, args []string) int {
-	jsonErrMode := rt.EffectiveJSON(clikit.HasJSONFlagForCommand("help", args))
-	topics, err := parseHelpArgs(args)
+func failUnknownCommand(rt *clikit.Runtime, cmd string, subArgs []string) int {
+	return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(unknownFallbackSpec(), subArgs), i18n.EF(ErrUsage, i18n.KeyCLIUnknownCommand, i18n.BoundStr("cmd", cmd)))
+}
+
+// parseCommonSpecArgs 委托 cliflag.Parse 解析仅接受通用标志的根级规格（RootPrefix / Help / Version，R-B5）：
+// 命中独立 `-h`/`--help`（且未设 DisableHelpShort）时先经 clikit.ResolveHelpCommon 收口 `--lang`/`--json`（R-N7）。
+func parseCommonSpecArgs(spec cliflag.CommandSpec, args []string) (cliflag.Parsed, clikit.CommonFlags, error) {
+	parsed, err := cliflag.Parse(spec, args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, jsonErrMode, err)
+		return cliflag.Parsed{}, clikit.CommonFlags{}, err
 	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		return parsed, helpCommon, hErr
+	}
+	var cf clikit.CommonFlags
+	for _, occ := range parsed.Occurrences {
+		handled, applyErr := clikit.ApplyCommonOccurrence(occ, &cf)
+		if applyErr != nil {
+			return cliflag.Parsed{}, clikit.CommonFlags{}, applyErr
+		}
+		if !handled {
+			return cliflag.Parsed{}, clikit.CommonFlags{}, i18n.EF(ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+	}
+	return parsed, cf, nil
+}
+
+func (a *App) runHelp(rt *clikit.Runtime, args []string) int {
+	spec := clispec.Help()
+	parsed, cf, err := parseCommonSpecArgs(spec, args)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), err)
+	}
+	rt = rt.WithCommon(cf)
+	jsonErrMode := rt.EffectiveJSONFromCommon(cf)
+	topics := parsed.Positionals
 	if len(topics) == 0 {
 		writeRootHelp(a.stdout, rt.Loc())
 		return clikit.ExitOK
@@ -272,56 +365,22 @@ func (a *App) runHelp(rt *clikit.Runtime, args []string) int {
 	return clikit.ExitOK
 }
 
-func parseHelpArgs(args []string) ([]string, error) {
-	var cf clikit.CommonFlags
-	var topics []string
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "--" {
-			cur.Next()
-			topics = append(topics, cur.Rest()...)
-			break
-		}
-		if tok == "-h" {
-			cur.Next()
-			continue
-		}
-		if name, _, _, isLong := clikit.ParseLongFlagName(tok); isLong && (name == "lang" || name == "help" || name == "json") {
-			if _, err := clikit.TryConsumeCommonLongFlag(cur, &cf); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		topics = append(topics, cur.Next())
-	}
-	return topics, nil
-}
-
 // runVersion 仅渲染显式注入的 BuildInfo（支持 --json / --lang / --help），绝不初始化 Engine 或触碰任何本地状态目录。
 func (a *App) runVersion(rt *clikit.Runtime, args []string) int {
-	var cf clikit.CommonFlags
-	jsonErrMode := rt.EffectiveJSON(clikit.HasJSONFlagForCommand("version", args))
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		tok := cur.Peek()
-		if tok == "-h" || tok == "--help" {
-			writeVersionHelp(a.stdout, rt.Loc())
-			return clikit.ExitOK
-		}
-		if name, _, _, isLong := clikit.ParseLongFlagName(tok); isLong && (name == "json" || name == "lang" || name == "help") {
-			if _, err := clikit.TryConsumeCommonLongFlag(cur, &cf); err != nil {
-				return rt.Fail(clikit.ExitUsage, jsonErrMode, err)
-			}
-			if cf.ShowHelp {
-				writeVersionHelp(a.stdout, rt.Loc())
-				return clikit.ExitOK
-			}
-			continue
-		}
-		return rt.Fail(clikit.ExitUsage, jsonErrMode, i18n.EF(ErrUsage, i18n.KeyCLIVersionInvalidArg, i18n.BoundStr("arg", tok)))
+	spec := clispec.Version()
+	parsed, cf, err := parseCommonSpecArgs(spec, args)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), err)
 	}
-	jsonOut := rt.EffectiveJSON(cf.JSON)
+	rt = rt.WithCommon(cf)
+	if cf.ShowHelp {
+		writeVersionHelp(a.stdout, rt.Loc())
+		return clikit.ExitOK
+	}
+	jsonOut := rt.EffectiveJSONFromCommon(cf)
+	if len(parsed.Positionals) > 0 {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(ErrUsage, i18n.KeyCLIVersionInvalidArg, i18n.BoundStr("arg", parsed.Positionals[0])))
+	}
 	return rt.WriteResult(jsonOut, NewVersionView(a.buildInfo), func(w io.Writer) {
 		_, _ = io.WriteString(w, FormatVersionLocalized(rt.Loc(), a.buildInfo))
 	})

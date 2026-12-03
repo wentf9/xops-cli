@@ -8,7 +8,9 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -21,40 +23,63 @@ func RunAudit(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return d.ExitCode
 	}
 	rt, sub, rest := d.RT, d.Sub, d.Rest
-	switch sub {
+	leafSpec, ok := cliflag.FindSubcommand(clispec.Audit(), sub)
+	if !ok {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Audit(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "audit"), i18n.BoundStr("sub", sub)))
+	}
+	switch leafSpec.Name {
 	case "reconcile":
-		return runAuditReconcile(ctx, rt, rest)
+		return runAuditReconcile(ctx, rt, leafSpec, rest)
 	case "list", "tail":
-		return runAuditQuery(ctx, rt, sub, rest)
+		return runAuditQuery(ctx, rt, leafSpec, rest)
 	case "inspect":
-		return runAuditInspect(ctx, rt, rest)
+		return runAuditInspect(ctx, rt, leafSpec, rest)
 	default:
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", rest)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "audit"), i18n.BoundStr("sub", sub)))
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Audit(), rest), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownSubcommand, i18n.Str("cmd", "audit"), i18n.BoundStr("sub", sub)))
 	}
 }
 
-func runAuditReconcile(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	var common clikit.CommonFlags
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &common); err != nil || consumed {
-			if err != nil {
-				return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), err)
-			}
-			continue
-		}
-		tok := cur.Next()
-		if tok == "-h" {
-			common.ShowHelp = true
-			break
-		}
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", tok)))
+// parseAuditCommonOnly 委托 cliflag.Parse 解析仅接受跨命令通用标志的 audit 子命令（reconcile / inspect）；
+// 命中独立 `-h`/`--help` 时先于回放调用 clikit.ResolveHelpCommon 收口 `--lang`/`--json`（R-N7）。
+func parseAuditCommonOnly(spec cliflag.CommandSpec, args []string) (clikit.CommonFlags, []string, error) {
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return clikit.CommonFlags{}, nil, err
 	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return clikit.CommonFlags{}, nil, hErr
+		}
+		return helpCommon, nil, nil
+	}
+	var common clikit.CommonFlags
+	for _, occ := range parsed.Occurrences {
+		handled, applyErr := clikit.ApplyCommonOccurrence(occ, &common)
+		if applyErr != nil {
+			return clikit.CommonFlags{}, nil, applyErr
+		}
+		if !handled {
+			return clikit.CommonFlags{}, nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+		}
+	}
+	return common, parsed.Positionals, nil
+}
+
+func runAuditReconcile(ctx context.Context, rt *clikit.Runtime, spec cliflag.CommandSpec, args []string) int {
+	common, pos, err := parseAuditCommonOnly(spec, args)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), err)
+	}
+	rt = rt.WithCommon(common)
 	if common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, AuditHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(common)
+	if len(pos) > 0 {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", pos[0])))
+	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
 		client, err := requireReconcileClient(runner)
@@ -77,69 +102,78 @@ func runAuditReconcile(ctx context.Context, rt *clikit.Runtime, args []string) i
 	})
 }
 
-func runAuditQuery(ctx context.Context, rt *clikit.Runtime, sub string, args []string) int {
-	var common clikit.CommonFlags
-	req := clikit.AuditQueryRequest{Limit: defaultAuditListLimit, Tail: sub == "tail"}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &common); err != nil || consumed {
-			if err != nil {
-				return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), err)
-			}
-			continue
-		}
-		tok := cur.Next()
-		if tok == "-h" {
-			common.ShowHelp = true
-			break
-		}
-		if err := parseAuditQueryFlag(cur, tok, &req); err != nil {
-			return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), err)
-		}
+func runAuditQuery(ctx context.Context, rt *clikit.Runtime, spec cliflag.CommandSpec, args []string) int {
+	common, req, err := parseAuditQueryArgs(spec, args)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), err)
 	}
+	rt = rt.WithCommon(common)
 	if common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, AuditHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(common)
 	return executeAuditRead(ctx, rt, req, jsonOut)
 }
 
-func parseAuditQueryFlag(cur *clikit.FlagCursor, rawTok string, req *clikit.AuditQueryRequest) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(rawTok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", rawTok))
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
+func parseAuditQueryArgs(spec cliflag.CommandSpec, args []string) (clikit.CommonFlags, clikit.AuditQueryRequest, error) {
+	parsed, err := cliflag.Parse(spec, args)
 	if err != nil {
+		return clikit.CommonFlags{}, clikit.AuditQueryRequest{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return clikit.CommonFlags{}, clikit.AuditQueryRequest{}, hErr
+		}
+		return helpCommon, clikit.AuditQueryRequest{}, nil
+	}
+	var common clikit.CommonFlags
+	req := clikit.AuditQueryRequest{Limit: defaultAuditListLimit, Tail: spec.Name == "tail"}
+	for _, occ := range parsed.Occurrences {
+		if err := applyAuditQueryOccurrence(occ, &common, &req); err != nil {
+			return clikit.CommonFlags{}, clikit.AuditQueryRequest{}, err
+		}
+	}
+	if len(parsed.Positionals) > 0 {
+		return clikit.CommonFlags{}, clikit.AuditQueryRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", parsed.Positionals[0]))
+	}
+	return common, req, nil
+}
+
+func applyAuditQueryOccurrence(occ cliflag.Occurrence, common *clikit.CommonFlags, req *clikit.AuditQueryRequest) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, common); handled || err != nil {
 		return err
 	}
-	switch name {
+	switch occ.ID {
 	case "limit":
-		req.Limit, err = clikit.ParsePositiveInt("--limit", val)
+		limit, err := clikit.ParsePositiveInt("--limit", occ.Value)
+		req.Limit = limit
 		return err
 	case "phase":
-		return setValidatedAuditPhase(&req.Phase, val)
+		return setValidatedAuditPhase(&req.Phase, occ.Value)
 	case "outcome":
-		return setValidatedAuditOutcome(&req.Outcome, val)
+		return setValidatedAuditOutcome(&req.Outcome, occ.Value)
 	case "node":
-		req.NodeID = strings.TrimSpace(val)
+		req.NodeID = strings.TrimSpace(occ.Value)
+		return nil
 	case "op-id":
-		id, err := security.ParseOperationID(val)
+		id, err := security.ParseOperationID(occ.Value)
 		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--op-id"), i18n.BoundStr("value", val))
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--op-id"), i18n.BoundStr("value", occ.Value))
 		}
 		req.OperationID = algebraic.Some(id)
+		return nil
 	case "trace-id":
-		id, err := security.ParseTraceID(val)
+		id, err := security.ParseTraceID(occ.Value)
 		if err != nil {
-			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--trace-id"), i18n.BoundStr("value", val))
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--trace-id"), i18n.BoundStr("value", occ.Value))
 		}
 		req.TraceID = algebraic.Some(id)
+		return nil
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
-	return nil
 }
 
 func setValidatedAuditPhase(dst *string, raw string) error {
@@ -164,32 +198,17 @@ func setValidatedAuditOutcome(dst *string, raw string) error {
 	}
 }
 
-func runAuditInspect(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	var common clikit.CommonFlags
-	var pos []string
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &common); err != nil || consumed {
-			if err != nil {
-				return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), err)
-			}
-			continue
-		}
-		tok := cur.Next()
-		if tok == "-h" {
-			common.ShowHelp = true
-			break
-		}
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("audit", args)), i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", tok)))
-		}
-		pos = append(pos, tok)
+func runAuditInspect(ctx context.Context, rt *clikit.Runtime, spec cliflag.CommandSpec, args []string) int {
+	common, pos, err := parseAuditCommonOnly(spec, args)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(spec, args), err)
 	}
+	rt = rt.WithCommon(common)
 	if common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, AuditHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(common)
 	if len(pos) != 1 {
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIArgCountExact, i18n.Str("cmd", "audit inspect"), i18n.Int("count", 1), i18n.Str("usage", "<operation_id>")))
 	}

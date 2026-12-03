@@ -10,6 +10,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -23,40 +24,31 @@ type doctorFixView struct {
 	Report engine.DoctorFixReport `json:"report"`
 }
 
-func applyDoctorFixLongFlag(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, rawTok string, out *doctorArgs) error {
-	switch name {
+func applyDoctorFixOccurrence(occ cliflag.Occurrence, out *doctorArgs) error {
+	switch occ.ID {
 	case "fix":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.fix = v
-		return err
+		out.fix = occ.BoolVal
+		return nil
 	case "dry-run":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.dryRun = v
-		return err
+		out.dryRun = occ.BoolVal
+		return nil
 	case "yes":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.yes = v
-		return err
+		out.yes = occ.BoolVal
+		return nil
 	case "store":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.store = strings.TrimSpace(val)
-		return err
+		out.store = strings.TrimSpace(occ.Value)
+		return nil
 	case "class":
-		return consumeDoctorFixClasses(cur, name, inlineVal, hasEq, &out.classes)
+		return appendDoctorFixClasses(occ.Value, &out.classes)
 	case "expected-revision":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.expRevRaw = strings.TrimSpace(val)
-		return err
+		out.expRevRaw = strings.TrimSpace(occ.Value)
+		return nil
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 }
 
-func consumeDoctorFixClasses(cur *clikit.FlagCursor, name, inlineVal string, hasEq bool, dst *[]engine.DoctorFixClass) error {
-	raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
+func appendDoctorFixClasses(raw string, dst *[]engine.DoctorFixClass) error {
 	items, err := clikit.ParseNonEmptyCSV("--class", raw)
 	if err != nil {
 		return err

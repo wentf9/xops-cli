@@ -12,7 +12,9 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -44,13 +46,14 @@ type doctorAggregateView struct {
 func RunDoctor(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := parseDoctorArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("doctor", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.Doctor(), args), err)
 	}
+	rt = rt.WithCommon(parsed.common)
 	if parsed.common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, DoctorHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.common)
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	docRT := *rt
 	docRT.SuppressLegacyHint = true
@@ -244,16 +247,29 @@ func renderDoctorFindingMessage(eff *i18n.Localizer, f engine.DoctorFinding) str
 	return security.SanitizePromptText(f.Message)
 }
 
+// parseDoctorArgs 委托 clispec.Doctor() 与 cliflag.Parse 解析 `xops doctor` 参数（含 `-y`/`--yes` 与修复参数）；
+// 命中独立 `-h`/`--help` 时先于业务标志回放调用 clikit.ResolveHelpCommon 收口 `--lang`/`--json`（R-N7）。
 func parseDoctorArgs(args []string) (doctorArgs, error) {
+	spec := clispec.Doctor()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return doctorArgs{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return doctorArgs{}, hErr
+		}
+		return doctorArgs{common: helpCommon}, nil
+	}
 	out := doctorArgs{scope: "all"}
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseDoctorToken(cur, &out); err != nil {
+	for _, occ := range parsed.Occurrences {
+		if err := applyDoctorOccurrence(occ, &out); err != nil {
 			return doctorArgs{}, err
 		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
+	}
+	if len(parsed.Positionals) > 0 {
+		return doctorArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", parsed.Positionals[0]))
 	}
 	if err := validateDoctorFixFlags(out); err != nil {
 		return doctorArgs{}, err
@@ -261,52 +277,28 @@ func parseDoctorArgs(args []string) (doctorArgs, error) {
 	return out, nil
 }
 
-func parseDoctorToken(cur *clikit.FlagCursor, out *doctorArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
+func applyDoctorOccurrence(occ cliflag.Occurrence, out *doctorArgs) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.common); handled || err != nil {
 		return err
 	}
-	tok := cur.Next()
-	if tok == "-h" {
-		out.common.ShowHelp = true
-		return nil
-	}
-	if tok == "-y" {
-		out.yes = true
-		return nil
-	}
-	return applyDoctorLongFlag(cur, tok, out)
-}
-
-func applyDoctorLongFlag(cur *clikit.FlagCursor, rawTok string, out *doctorArgs) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(rawTok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", rawTok))
-	}
-	switch name {
+	switch occ.ID {
 	case "scope":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return err
-		}
-		s := strings.ToLower(strings.TrimSpace(val))
+		s := strings.ToLower(strings.TrimSpace(occ.Value))
 		if s != "all" && s != "inventory" && s != "vault" {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--scope"), i18n.Str("allowed", "all|inventory|vault"), i18n.BoundStr("value", val))
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--scope"), i18n.Str("allowed", "all|inventory|vault"), i18n.BoundStr("value", occ.Value))
 		}
 		out.scope = s
 		return nil
 	case "check-vault":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.checkVault = v
-		return err
+		out.checkVault = occ.BoolVal
+		return nil
 	case "check-keys":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.checkKeys = v
-		return err
+		out.checkKeys = occ.BoolVal
+		return nil
 	case "skip-vault-probe":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.skipVaultProbe = v
-		return err
+		out.skipVaultProbe = occ.BoolVal
+		return nil
 	default:
-		return applyDoctorFixLongFlag(cur, name, inlineVal, hasEq, rawTok, out)
+		return applyDoctorFixOccurrence(occ, out)
 	}
 }

@@ -7,7 +7,9 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/entry/mcpcmd"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -18,20 +20,30 @@ type mcpArgs struct {
 	resolved  mcpcmd.ResolvedLaunchOptions
 }
 
+// parseMCPArgs 委托 clispec.MCP() 与 cliflag.Parse 解析 `xops mcp [serve]` 参数
+// （依托 OptionalSubcommand 单次跃迁识别可选 `serve` 子命令并继承全部父标志，R-M1）；
+// 命中独立 `-h`/`--help` 时先于业务标志回放调用 clikit.ResolveHelpCommon 收口 `--lang`/`--json`（R-N7）。
 func parseMCPArgs(args []string) (mcpArgs, error) {
-	var out mcpArgs
-	rest := args
-	if len(rest) > 0 && rest[0] == "serve" {
-		rest = rest[1:]
+	spec := clispec.MCP()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return mcpArgs{}, err
 	}
-	cur := clikit.NewFlagCursor(rest)
-	for cur.HasNext() {
-		if err := parseMCPToken(cur, &out); err != nil {
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return mcpArgs{}, hErr
+		}
+		return mcpArgs{common: helpCommon}, nil
+	}
+	var out mcpArgs
+	for _, occ := range parsed.Occurrences {
+		if err := applyMCPOccurrence(occ, &out); err != nil {
 			return mcpArgs{}, err
 		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
+	}
+	if len(parsed.Positionals) > 0 {
+		return mcpArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", parsed.Positionals[0]))
 	}
 	if err := validateMCPTokenSourceExclusivity(out.overrides.Auth); err != nil {
 		return mcpArgs{}, err
@@ -61,107 +73,81 @@ func validateMCPTokenSourceExclusivity(auth mcpcmd.AuthSource) error {
 	return nil
 }
 
-func parseMCPToken(cur *clikit.FlagCursor, out *mcpArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
+func applyMCPOccurrence(occ cliflag.Occurrence, out *mcpArgs) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.common); handled || err != nil {
 		return err
 	}
-	tok := cur.Next()
-	if tok == "-h" {
-		out.common.ShowHelp = true
+	if applyMCPBoolOccurrence(occ, &out.overrides) {
 		return nil
 	}
-	return parseMCPLongFlag(cur, tok, out)
+	if handled, err := applyMCPEndpointOrAuthOccurrence(occ, &out.overrides); handled || err != nil {
+		return err
+	}
+	return applyMCPLimitOccurrence(occ, &out.overrides)
 }
 
-func parseMCPLongFlag(cur *clikit.FlagCursor, rawTok string, out *mcpArgs) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(rawTok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", rawTok))
-	}
-	if handled, err := applyMCPBoolFlag(name, inlineVal, hasEq, &out.overrides); handled || err != nil {
-		return err
-	}
-	val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-	if err != nil {
-		return err
-	}
-	if handled, err := applyMCPEndpointOrAuthFlag(name, val, &out.overrides); handled || err != nil {
-		return err
-	}
-	return applyMCPLimitFlag(name, val, rawTok, &out.overrides)
-}
-
-func applyMCPBoolFlag(name, inlineVal string, hasEq bool, o *mcpcmd.LaunchOptions) (bool, error) {
-	switch name {
+func applyMCPBoolOccurrence(occ cliflag.Occurrence, o *mcpcmd.LaunchOptions) bool {
+	switch occ.ID {
 	case "allow-non-loopback":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil {
-			o.AllowNonLoopbackHTTP = algebraic.Some(v)
-		}
-		return true, err
+		o.AllowNonLoopbackHTTP = algebraic.Some(occ.BoolVal)
+		return true
 	case "prune-superseded-journals":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil {
-			o.PruneSupersededJournals = algebraic.Some(v)
-		}
-		return true, err
+		o.PruneSupersededJournals = algebraic.Some(occ.BoolVal)
+		return true
 	case "fail-on-corrupt-journal":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		if err == nil {
-			o.FailOnCorruptJournal = algebraic.Some(v)
-		}
-		return true, err
+		o.FailOnCorruptJournal = algebraic.Some(occ.BoolVal)
+		return true
 	default:
-		return false, nil
+		return false
 	}
 }
 
-func applyMCPEndpointOrAuthFlag(name, val string, o *mcpcmd.LaunchOptions) (bool, error) {
-	switch name {
+func applyMCPEndpointOrAuthOccurrence(occ cliflag.Occurrence, o *mcpcmd.LaunchOptions) (bool, error) {
+	switch occ.ID {
 	case "transport":
-		tk, err := mcpcmd.ParseTransportKind(val)
+		tk, err := mcpcmd.ParseTransportKind(occ.Value)
 		if err != nil {
-			return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--transport"), i18n.Str("allowed", "stdio|http"), i18n.BoundStr("value", val))
+			return true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--transport"), i18n.Str("allowed", "stdio|http"), i18n.BoundStr("value", occ.Value))
 		}
 		o.Transport = algebraic.Some(tk)
 		return true, nil
 	case "listen":
-		o.ListenAddr = algebraic.Some(strings.TrimSpace(val))
+		o.ListenAddr = algebraic.Some(strings.TrimSpace(occ.Value))
 		return true, nil
 	case "public-url":
-		o.PublicURL = algebraic.Some(strings.TrimSpace(val))
+		o.PublicURL = algebraic.Some(strings.TrimSpace(occ.Value))
 		return true, nil
 	case "token-ref":
-		ref, err := secret.ParseRef(val)
+		ref, err := secret.ParseRef(occ.Value)
 		if err != nil {
-			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--token-ref"), i18n.BoundStr("value", val))
+			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--token-ref"), i18n.BoundStr("value", occ.Value))
 		}
 		o.Auth.TokenRef = algebraic.Some(ref)
 		return true, nil
 	case "token-file":
-		o.Auth.TokenFile = algebraic.Some(strings.TrimSpace(val))
+		o.Auth.TokenFile = algebraic.Some(strings.TrimSpace(occ.Value))
 		return true, nil
 	case "token-env":
-		o.Auth.TokenEnv = algebraic.Some(strings.TrimSpace(val))
+		o.Auth.TokenEnv = algebraic.Some(strings.TrimSpace(occ.Value))
 		return true, nil
 	case "transfer-root":
-		d, err := pathalg.ParseLocalDir(val)
+		d, err := pathalg.ParseLocalDir(occ.Value)
 		if err != nil {
-			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--transfer-root"), i18n.BoundStr("value", val))
+			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--transfer-root"), i18n.BoundStr("value", occ.Value))
 		}
 		o.TransferRoot = algebraic.Some(d)
 		return true, nil
 	case "artifact-root":
-		d, err := pathalg.ParseLocalDir(val)
+		d, err := pathalg.ParseLocalDir(occ.Value)
 		if err != nil {
-			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--artifact-root"), i18n.BoundStr("value", val))
+			return true, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--artifact-root"), i18n.BoundStr("value", occ.Value))
 		}
 		o.ArtifactRoot = algebraic.Some(d)
 		return true, nil
 	case "allowed-origin":
-		return true, appendOptionalCSVAllowlist("--allowed-origin", val, &o.HTTPAllowedOrigins, &o.HTTPAllowedOriginsSet)
+		return true, appendOptionalCSVAllowlist("--allowed-origin", occ.Value, &o.HTTPAllowedOrigins, &o.HTTPAllowedOriginsSet)
 	case "allowed-host":
-		return true, appendOptionalCSVAllowlist("--allowed-host", val, &o.HTTPAllowedHosts, &o.HTTPAllowedHostsSet)
+		return true, appendOptionalCSVAllowlist("--allowed-host", occ.Value, &o.HTTPAllowedHosts, &o.HTTPAllowedHostsSet)
 	default:
 		return false, nil
 	}
@@ -184,51 +170,51 @@ func appendOptionalCSVAllowlist(flagName, val string, dst *[]string, setFlag *bo
 	return nil
 }
 
-func applyMCPLimitFlag(name, val, rawTok string, o *mcpcmd.LaunchOptions) error {
-	switch name {
+func applyMCPLimitOccurrence(occ cliflag.Occurrence, o *mcpcmd.LaunchOptions) error {
+	switch occ.ID {
 	case "header-timeout":
-		d, err := clikit.ParsePositiveDuration("--header-timeout", val)
+		d, err := clikit.ParsePositiveDuration("--header-timeout", occ.Value)
 		if err == nil {
 			o.HTTPReadHeaderTimeout = algebraic.Some(d)
 		}
 		return err
 	case "shutdown-timeout":
-		d, err := clikit.ParsePositiveDuration("--shutdown-timeout", val)
+		d, err := clikit.ParsePositiveDuration("--shutdown-timeout", occ.Value)
 		if err == nil {
 			o.HTTPShutdownTimeout = algebraic.Some(d)
 		}
 		return err
 	case "max-sessions":
-		v, err := clikit.ParsePositiveInt("--max-sessions", val)
+		v, err := clikit.ParsePositiveInt("--max-sessions", occ.Value)
 		if err == nil {
 			o.MaxHTTPSessions = algebraic.Some(v)
 		}
 		return err
 	case "max-tracked-handles":
-		v, err := clikit.ParsePositiveInt("--max-tracked-handles", val)
+		v, err := clikit.ParsePositiveInt("--max-tracked-handles", occ.Value)
 		if err == nil {
 			o.MaxTrackedHandles = algebraic.Some(v)
 		}
 		return err
 	case "max-message-bytes":
-		v, err := clikit.ParsePositiveInt64("--max-message-bytes", val)
+		v, err := clikit.ParsePositiveInt64("--max-message-bytes", occ.Value)
 		if err == nil {
 			o.MaxMessageBytes = algebraic.Some(v)
 		}
 		return err
 	case "http-chunk-size":
-		v, err := clikit.ParsePositiveInt64("--http-chunk-size", val)
+		v, err := clikit.ParsePositiveInt64("--http-chunk-size", occ.Value)
 		if err == nil {
 			o.HTTPChunkSize = algebraic.Some(v)
 		}
 		return err
 	case "max-auth-concurrency":
-		v, err := clikit.ParsePositiveInt("--max-auth-concurrency", val)
+		v, err := clikit.ParsePositiveInt("--max-auth-concurrency", occ.Value)
 		if err == nil {
 			o.MaxAuthConcurrency = algebraic.Some(v)
 		}
 		return err
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 }

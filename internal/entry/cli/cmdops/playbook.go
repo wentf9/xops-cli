@@ -14,7 +14,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -29,13 +31,18 @@ func RunPlaybook(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	rt, sub, rest := d.RT, d.Sub, d.Rest
 	parsed, err := parsePlaybookArgs(sub, rest)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("playbook", rest)), err)
+		errSpec := clispec.Playbook()
+		if leafSpec, ok := cliflag.FindSubcommand(errSpec, sub); ok {
+			errSpec = leafSpec
+		}
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(errSpec, rest), err)
 	}
+	rt = rt.WithCommon(parsed.common)
 	if parsed.common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, PlaybookHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.common)
 	raw, sourceName, err := rt.ReadLocalInput(ctx, parsed.filePath, parsed.symlinkPolicy, maxPlaybookFileBytes)
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)

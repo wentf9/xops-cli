@@ -6,7 +6,9 @@ import (
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -21,13 +23,14 @@ type tuiArgs struct {
 func RunTUI(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	parsed, err := parseTUIArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("tui", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.TUI(), args), err)
 	}
+	rt = rt.WithCommon(parsed.common)
 	if parsed.common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, TUIHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.common)
 	if jsonOut {
 		return rt.Fail(clikit.ExitUsage, true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "tui")))
 	}
@@ -50,81 +53,67 @@ func RunTUI(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	return clikit.ExitOK
 }
 
+// parseTUIArgs 委托 clispec.TUI() 与 cliflag.Parse 解析 `xops tui` 参数；
+// 命中独立 `-h`/`--help` 时先于业务标志回放调用 clikit.ResolveHelpCommon 收口 `--lang`/`--json`（R-N7）。
 func parseTUIArgs(args []string) (tuiArgs, error) {
+	spec := clispec.TUI()
+	parsed, err := cliflag.Parse(spec, args)
+	if err != nil {
+		return tuiArgs{}, err
+	}
+	if parsed.ShowHelp {
+		helpCommon, hErr := clikit.ResolveHelpCommon(spec, args, clikit.CommonFlags{})
+		if hErr != nil {
+			return tuiArgs{}, hErr
+		}
+		return tuiArgs{common: helpCommon}, nil
+	}
 	var out tuiArgs
-	cur := clikit.NewFlagCursor(args)
-	for cur.HasNext() {
-		if err := parseTUIToken(cur, &out); err != nil {
+	for _, occ := range parsed.Occurrences {
+		if err := applyTUIOccurrence(occ, &out); err != nil {
 			return tuiArgs{}, err
 		}
-		if out.common.ShowHelp {
-			return out, nil
-		}
+	}
+	if len(parsed.Positionals) > 0 {
+		return tuiArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", parsed.Positionals[0]))
 	}
 	return out, nil
 }
 
-func parseTUIToken(cur *clikit.FlagCursor, out *tuiArgs) error {
-	if consumed, err := clikit.TryConsumeCommonLongFlag(cur, &out.common); err != nil || consumed {
+func applyTUIOccurrence(occ cliflag.Occurrence, out *tuiArgs) error {
+	if handled, err := clikit.ApplyCommonOccurrence(occ, &out.common); handled || err != nil {
 		return err
 	}
-	tok := cur.Next()
-	if tok == "-h" {
-		out.common.ShowHelp = true
-		return nil
-	}
-	return applyTUILongFlag(cur, tok, out)
-}
-
-func applyTUILongFlag(cur *clikit.FlagCursor, rawTok string, out *tuiArgs) error {
-	name, inlineVal, hasEq, isLong := clikit.ParseLongFlagName(rawTok)
-	if !isLong {
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnexpectedArg, i18n.BoundStr("arg", rawTok))
-	}
-	switch name {
+	switch occ.ID {
 	case "node":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		out.initialNode = strings.TrimSpace(val)
-		return err
+		out.initialNode = strings.TrimSpace(occ.Value)
+		return nil
 	case "refresh":
-		val, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return err
-		}
-		d, err := clikit.ParsePositiveDuration("--refresh", val)
+		d, err := clikit.ParsePositiveDuration("--refresh", occ.Value)
 		if err == nil {
 			out.refresh = algebraic.Some(d)
 		}
 		return err
 	case "no-alt-screen":
-		v, err := clikit.ParseOptionalBool(name, inlineVal, hasEq)
-		out.noAltScreen = v
-		return err
+		out.noAltScreen = occ.BoolVal
+		return nil
 	default:
-		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", rawTok))
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
 	}
 }
 
 // RunMCP 解析 `xops mcp [serve]` 参数并通过组合根注入的 AppConfig.RunMCP 回调启动 MCP 宿主入口（未注入严格失败关闭）。
 func RunMCP(ctx context.Context, rt *clikit.Runtime, args []string) int {
-	prefix, rest, err := clikit.ConsumeSubcommandPrefix(args)
+	parsed, err := parseMCPArgs(args)
 	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(prefix.JSON || clikit.HasJSONFlagForCommand("mcp", args)), err)
+		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSONForSpec(clispec.MCP(), args), err)
 	}
-	rt = rt.WithPrefix(prefix)
-	if prefix.ShowHelp {
-		_, _ = io.WriteString(rt.Stdout, MCPHelpText(rt.Loc()))
-		return clikit.ExitOK
-	}
-	parsed, err := parseMCPArgs(rest)
-	if err != nil {
-		return rt.Fail(clikit.ExitUsage, rt.EffectiveJSON(clikit.HasJSONFlagForCommand("mcp", rest)), err)
-	}
+	rt = rt.WithCommon(parsed.common)
 	if parsed.common.ShowHelp {
 		_, _ = io.WriteString(rt.Stdout, MCPHelpText(rt.Loc()))
 		return clikit.ExitOK
 	}
-	jsonOut := rt.EffectiveJSON(parsed.common.JSON)
+	jsonOut := rt.EffectiveJSONFromCommon(parsed.common)
 	if rt.Hooks.RunMCP == nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, i18n.EF(clikit.ErrNotConfigured, i18n.KeyCLIHookNotConfigured, i18n.Str("hook", "RunMCP")))
 	}
