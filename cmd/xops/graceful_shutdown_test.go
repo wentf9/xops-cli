@@ -190,7 +190,7 @@ func assertGracefulCancelTunnel(t *testing.T, homeDir, xopsHome pathalg.LocalDir
 	err = conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(context.Context) error {
 			args := []string{
-				"tunnel", "--json", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+				"tunnel", "--json", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 				"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 				"-L", "127.0.0.1:0:10.99.0.1:8080", "127.0.0.1",
 			}

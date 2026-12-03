@@ -15,8 +15,6 @@ func lookupCmdAndLabels(id string) string {
 		return "failed to resolve {target}"
 	case "cmd.err.invalid_dir_path":
 		return "invalid {target} path {path}"
-	case "cmd.err.openssh_config_unreadable":
-		return "cannot read OpenSSH config file {path}"
 	case "cmd.err.takeover_invalid_outcome":
 		return "interactive ssh takeover returned invalid outcome"
 	case "cmd.err.takeover_not_started":
@@ -93,6 +91,10 @@ func lookupCmdAndLabels(id string) string {
 		return "alias"
 	case "cli.field.secret_ref":
 		return "secret ref"
+	case "cli.field.profile_id":
+		return "profile ID"
+	case "cli.field.sync_source":
+		return "sync source"
 	case "cmd.target.audit_log_dir":
 		return "policy.guardrail.audit_log dir"
 	case "cmd.target.audit_log_file":
@@ -103,12 +105,6 @@ func lookupCmdAndLabels(id string) string {
 		return "home directory"
 	case "cmd.target.default_state_dir":
 		return "default state directory"
-	case "cmd.target.default_ssh_dir":
-		return "default .ssh directory"
-	case "cmd.target.default_ssh_config":
-		return "default ssh config"
-	case "cmd.target.openssh_config":
-		return "OpenSSH config"
 	case "cmd.target.initial_remote_dir":
 		return "initial remote dir"
 	case "cmd.target.working_dir":
@@ -161,8 +157,6 @@ func lookupCmdAndLabels(id string) string {
 		return "os_keychain vault {name}"
 	case "cmd.comp.external_helper_vault":
 		return "external_helper vault {name}"
-	case "cmd.comp.canonical_resolver":
-		return "canonical resolver"
 	case "cmd.comp.detached_mux_spawner":
 		return "detached mux spawner"
 	default:
@@ -178,7 +172,6 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.err.env_not_initialized",
 		"cmd.err.resolve_dir_failed",
 		"cmd.err.invalid_dir_path",
-		"cmd.err.openssh_config_unreadable",
 		"cmd.err.takeover_invalid_outcome",
 		"cmd.err.takeover_not_started",
 		"cmd.err.takeover_outcome_unknown",
@@ -217,14 +210,13 @@ func errorKeysCmdAndLabels() []string {
 		"cli.field.tag",
 		"cli.field.alias",
 		"cli.field.secret_ref",
+		"cli.field.profile_id",
+		"cli.field.sync_source",
 		"cmd.target.audit_log_dir",
 		"cmd.target.audit_log_file",
 		"cmd.target.local_identity",
 		"cmd.target.home_dir",
 		"cmd.target.default_state_dir",
-		"cmd.target.default_ssh_dir",
-		"cmd.target.default_ssh_config",
-		"cmd.target.openssh_config",
 		"cmd.target.initial_remote_dir",
 		"cmd.target.working_dir",
 		"cmd.target.default_vault_dir",
@@ -251,7 +243,6 @@ func errorKeysCmdAndLabels() []string {
 		"cmd.comp.offline_aead_vault",
 		"cmd.comp.os_keychain_vault",
 		"cmd.comp.external_helper_vault",
-		"cmd.comp.canonical_resolver",
 		"cmd.comp.detached_mux_spawner",
 	}
 }

@@ -20,6 +20,13 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 		i18n.BoundStr("rev", PickStr(snap.InventoryRev, "-")),
 	)
 	b.WriteString(snap.Theme.Section.Render(title))
+	if snap.DefaultIdentity != "" {
+		b.WriteByte(' ')
+		b.WriteString(snap.Theme.Muted.Render(loc.T(
+			i18n.KeyTUIHostsDefaultIdentity,
+			i18n.BoundStr("identity", SanitizeLogLine(snap.DefaultIdentity)),
+		)))
+	}
 	if nSel := len(snap.SelectedNodeIDs); nSel > 0 {
 		b.WriteByte(' ')
 		b.WriteString(snap.Theme.MultiSelected.Render(loc.T(i18n.KeyTUIHostsSelectedCount, i18n.Int("count", nSel))))
@@ -32,7 +39,7 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 	maxRows := max(snap.Height-8, 5)
 	start, end := tuiform.VisibleWindow(snap.SelectedHost, len(hosts), maxRows)
 	for i := start; i < end; i++ {
-		b.WriteString(renderHostRow(snap, hosts[i], i == snap.SelectedHost))
+		b.WriteString(renderHostRow(loc, snap, hosts[i], i == snap.SelectedHost))
 		if i+1 < end {
 			b.WriteByte('\n')
 		}
@@ -40,7 +47,7 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 	return b.String()
 }
 
-func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
+func renderHostRow(loc *i18n.Localizer, snap Snapshot, h tuiform.HostItem, isCursor bool) string {
 	prefix := "  "
 	if isCursor {
 		prefix = "> "
@@ -54,11 +61,8 @@ func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
 			mark = "[ ]"
 		}
 	}
-	tags := ""
-	if effTags := effectiveDisplayTags(h); len(effTags) > 0 {
-		tags = " [" + strings.Join(effTags, ",") + "]"
-	}
-	line := fmt.Sprintf("%s%s %-18s %-24s user=%-10s origin=%-8s%s", prefix, mark, h.NodeID, PickStr(h.Endpoint, "-"), PickStr(h.User, "-"), h.Origin, tags)
+	line := fmt.Sprintf("%s%s %-18s %-24s user=%-10s origin=%-8s%s",
+		prefix, mark, h.NodeID, PickStr(h.Endpoint, "-"), PickStr(h.User, "-"), h.Origin, formatHostRowExtras(loc, h))
 	switch {
 	case isCursor:
 		return snap.Theme.Selected.Render(line)
@@ -69,7 +73,34 @@ func renderHostRow(snap Snapshot, h tuiform.HostItem, isCursor bool) string {
 	}
 }
 
+func formatHostRowExtras(loc *i18n.Localizer, h tuiform.HostItem) string {
+	var extra strings.Builder
+	if len(h.Profiles) > 0 {
+		extra.WriteByte(' ')
+		extra.WriteString(loc.T(
+			i18n.KeyTUIHostsProfilesLabel,
+			i18n.BoundStr("profiles", SanitizeLogLine(strings.Join(h.Profiles, ","))),
+		))
+	}
+	if h.SyncSourceLabel != "" {
+		extra.WriteByte(' ')
+		extra.WriteString(loc.T(
+			i18n.KeyTUIHostsSyncSource,
+			i18n.BoundStr("source", SanitizeLogLine(h.SyncSourceLabel)),
+		))
+	}
+	if effTags := effectiveDisplayTags(h); len(effTags) > 0 {
+		extra.WriteString(" [")
+		extra.WriteString(SanitizeLogLine(strings.Join(effTags, ",")))
+		extra.WriteByte(']')
+	}
+	return extra.String()
+}
+
 func effectiveDisplayTags(h tuiform.HostItem) []string {
+	if len(h.EffectiveTags) > 0 {
+		return h.EffectiveTags
+	}
 	if len(h.HostTags) == 0 {
 		return h.Tags
 	}

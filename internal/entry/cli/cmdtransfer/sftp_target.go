@@ -9,7 +9,7 @@ import (
 )
 
 // splitSFTPTargetSpec 通过自左向右词法扫描区分交互式 `xops sftp` 目标规格与可选远端初始目录：
-//  1. 剥离可选显式命名空间前缀（`managed:` / `openssh:`）与可选 `user@` 前缀；
+//  1. 剥离可选显式命名空间前缀（`managed:`）与可选 `user@` 前缀；
 //  2. 自左向右解析主机与可选 `:port`：
 //     - 方括号 IPv6：`[ipv6]`、`[ipv6]:port`、`[ipv6]:<dir>`、`[ipv6]:port:<dir>`（目录自身允许含 `:`）；
 //     - 纯无括号 IPv6 字面量（`fe80::1`、`fe80::1%eth0`）保持原样，无初始目录；
@@ -28,14 +28,10 @@ func splitSFTPTargetSpec(raw string) (targetSpec, initialDir string, err error) 
 }
 
 func stripSFTPNamespacePrefix(s string) (prefix, body string) {
-	switch {
-	case strings.HasPrefix(s, "managed:"):
-		return "managed:", s[len("managed:"):]
-	case strings.HasPrefix(s, "openssh:"):
-		return "openssh:", s[len("openssh:"):]
-	default:
-		return "", s
+	if rest, ok := strings.CutPrefix(s, "managed:"); ok {
+		return "managed:", rest
 	}
+	return "", s
 }
 
 func splitSFTPUserPrefix(body string) (userPrefix, afterUser string) {

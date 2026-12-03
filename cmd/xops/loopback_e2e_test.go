@@ -519,22 +519,8 @@ func TestE2E_CompiledBinarySSHExecFlagsAuditAndShell(t *testing.T) {
 		t.Fatalf("场景 2 流输出失配: stdout=%q stderr=%q", stdout2, stderr2)
 	}
 
-	// 场景 3：-F <configfile> 显式 OpenSSH 虚拟主机配置覆写端到端链路。
-	cfgText := "Host loopback-alias\n" +
-		"  HostName 127.0.0.1\n" +
-		"  Port " + portStr + "\n" +
-		"  User cfguser\n" +
-		"  IdentityFile \"" + filepath.ToSlash(keyPath) + "\"\n" +
-		"  IdentitiesOnly yes\n" +
-		"  StrictHostKeyChecking yes\n"
-	cfgPath := writeRootFile(t, iso.homeDir, "custom_ssh_config", []byte(cfgText))
-	stdout3, stderr3, code3, err := runCompiledXops(
-		binPath, iso.env, nil,
-		"ssh", "-F", cfgPath, "loopback-alias", "echo", "hello", "world",
-	)
-	if err != nil || code3 != 0 || stderr3 != "" || stdout3 != "exec:echo hello world\n" {
-		t.Fatalf("场景 3 (-F 虚拟主机) 失败: code=%d err=%v stdout=%q stderr=%q", code3, err, stdout3, stderr3)
-	}
+	// 场景 3：离线导入 OpenSSH 配置为原生托管节点后直接执行（ADR-021 移除运行期 -F，收敛至 config import + config.yaml）。
+	assertLoopbackImportedOpenSSHNodeExec(t, binPath, iso, portStr, keyPath)
 
 	// 场景 4：管道/交互式 Shell 往返（-T 禁用 PTY，确定性 stdin/stdout 往返与正常退出 0）。
 	stdout4, stderr4, code4, err := runCompiledXops(
@@ -555,11 +541,37 @@ func TestE2E_CompiledBinarySSHExecFlagsAuditAndShell(t *testing.T) {
 		t.Fatalf("场景 4 Shell 输出失配: %q", stdout4)
 	}
 
-	// 验证真实服务端收到了所有 4 次认证用户，且审计日志完整闭合（Authorized+Finalized）与 run/*.lock 干净排空。
+	// 验证真实服务端收到了所有 4 次认证用户，且审计日志完整闭合（Authorized+Finalized，含 1 次 config import + 4 次 SSH）与 run/*.lock 干净排空。
 	if users := srv.usersSnapshot(); len(users) != 4 || users[2] != "cfguser" {
 		t.Fatalf("服务端认证用户序列异常: %v", users)
 	}
-	assertAuditLogAndCleanLocks(t, iso.xopsHome, 4)
+	assertAuditLogAndCleanLocks(t, iso.xopsHome, 5)
+}
+
+func assertLoopbackImportedOpenSSHNodeExec(t *testing.T, binPath string, iso isolatedTestEnv, portStr, keyPath string) {
+	t.Helper()
+	cfgText := "Host loopback-alias\n" +
+		"  HostName 127.0.0.1\n" +
+		"  Port " + portStr + "\n" +
+		"  User cfguser\n" +
+		"  IdentityFile \"" + filepath.ToSlash(keyPath) + "\"\n" +
+		"  IdentitiesOnly yes\n" +
+		"  StrictHostKeyChecking yes\n"
+	cfgPath := writeRootFile(t, iso.homeDir, "custom_ssh_config", []byte(cfgText))
+	impOut, impErr, impCode, err := runCompiledXops(
+		binPath, iso.env, nil,
+		"config", "import", "--format", "openssh", "--file", cfgPath,
+	)
+	if err != nil || impCode != 0 {
+		t.Fatalf("场景 3 (离线导入 OpenSSH 配置) 失败: code=%d err=%v stdout=%q stderr=%q", impCode, err, impOut, impErr)
+	}
+	stdout3, stderr3, code3, err := runCompiledXops(
+		binPath, iso.env, nil,
+		"ssh", "loopback-alias", "echo", "hello", "world",
+	)
+	if err != nil || code3 != 0 || stderr3 != "" || stdout3 != "exec:echo hello world\n" {
+		t.Fatalf("场景 3 (导入后托管节点执行) 失败: code=%d err=%v stdout=%q stderr=%q", code3, err, stdout3, stderr3)
+	}
 }
 
 func assertAuditLogAndCleanLocks(t *testing.T, xopsHome pathalg.LocalDir, wantOps int) {
@@ -736,7 +748,7 @@ func assertCrashedOpReconciled(t *testing.T, xopsHome pathalg.LocalDir, deadOpID
 	assertNoRemainingLocks(t, xopsHome)
 }
 
-func TestE2E_CompiledBinaryConfigFileFlagFailClosedAndNone(t *testing.T) {
+func TestE2E_CompiledBinaryRemovedConfigFileFlagAndZeroRuntimeOpenSSH(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	binPath := buildCompiledXops(t, "-X 'main.buildVersion=v2.5.0-e2e'")
@@ -748,7 +760,7 @@ func TestE2E_CompiledBinaryConfigFileFlagFailClosedAndNone(t *testing.T) {
 	keyPath := writeRootFile(t, iso.sshDir, "id_e2e", keyPEM)
 	portStr := srv.portString(t)
 
-	// 1. 显式 -F <不存在文件> 必须严格失败关闭：退出码 255、stderr 提及配置路径、0 次 SSH 拨号、0 审计落盘。
+	// 1. ADR-021 移除运行期 -F/--ssh-config 参数：传入 -F 必须立即以用法错误失败关闭、0 次 SSH 拨号、0 审计落盘。
 	missingCfg := filepath.Join(filepath.FromSlash(iso.homeDir.String()), "missing_strict.cfg")
 	stdout, stderr, code, err := runCompiledXops(
 		binPath, iso.env, nil,
@@ -762,27 +774,26 @@ func TestE2E_CompiledBinaryConfigFileFlagFailClosedAndNone(t *testing.T) {
 		"127.0.0.1",
 		"echo", "should-not-run",
 	)
-	if err != nil || code != 255 || stdout != "" {
-		t.Fatalf("缺失显式 -F 必须返回退出码 255 且无 stdout: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
+	if err != nil || code != 2 || stdout != "" {
+		t.Fatalf("已移除的 -F 必须返回用法退出码 2 且无 stdout: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "missing_strict.cfg") {
-		t.Fatalf("缺失显式 -F stderr 应包含配置路径，实际=%q", stderr)
+	if !strings.Contains(stderr, "-F") {
+		t.Fatalf("已移除的 -F stderr 应指明未知短选项 -F，实际=%q", stderr)
 	}
 	if dials := srv.dialsSnapshot(); dials != 0 {
-		t.Fatalf("缺失显式 -F 禁止建立任何 SSH 连接，实际拨号=%d", dials)
+		t.Fatalf("无效 -F 参数禁止建立任何 SSH 连接，实际拨号=%d", dials)
 	}
 	auditPath := filepath.Join(filepath.FromSlash(iso.xopsHome.String()), "audit.jsonl")
 	if _, statErr := os.Stat(auditPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("缺失显式 -F 应在初始化 AuditSink/Engine 前即拒绝，statErr=%v", statErr)
+		t.Fatalf("用法参数拒绝应在初始化 AuditSink/Engine 前即返回，statErr=%v", statErr)
 	}
 
-	// 2. 在默认 ~/.ssh/config 写入非法指令，再以 `-F none` 显式禁用加载，证明完全未读取默认配置且正常执行。
+	// 2. 在默认 ~/.ssh/config 写入非法语法，不传任何屏蔽开关直接执行 ssh，证明运行期 0 触盘 ~/.ssh/config 且正常执行。
 	poisonCfg := "Host *\n  BrokenUnclosedQuote \"never-closed\n"
 	writeRootFile(t, iso.sshDir, "config", []byte(poisonCfg))
 	stdout2, stderr2, code2, err := runCompiledXops(
 		binPath, iso.env, nil,
 		"ssh",
-		"-F", "none",
 		"-p", portStr,
 		"-l", "deploy",
 		"-i", keyPath,
@@ -793,10 +804,10 @@ func TestE2E_CompiledBinaryConfigFileFlagFailClosedAndNone(t *testing.T) {
 		"show-env",
 	)
 	if err != nil || code2 != 0 || stderr2 != "" || stdout2 != "user=deploy\nXOPS_E2E_ENV=hello-v2\n" {
-		t.Fatalf("-F none 禁用配置执行失败: code=%d err=%v stdout=%q stderr=%q", code2, err, stdout2, stderr2)
+		t.Fatalf("无 ~/.ssh/config 运行期加载执行失败: code=%d err=%v stdout=%q stderr=%q", code2, err, stdout2, stderr2)
 	}
 	if dials := srv.dialsSnapshot(); dials != 1 {
-		t.Fatalf("-F none 应精确拨号 1 次，实际=%d", dials)
+		t.Fatalf("应精确拨号 1 次，实际=%d", dials)
 	}
 	assertAuditLogAndCleanLocks(t, iso.xopsHome, 1)
 }

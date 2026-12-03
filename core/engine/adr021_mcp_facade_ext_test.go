@@ -101,6 +101,10 @@ func assertADR021MCPImportSandboxAndStreamUpsert(t *testing.T, rig *mcpAdversari
 		{"apply_file_path", map[string]any{
 			"action": "apply_import", "format": "openssh", "file_path": "/sim/ssh/config",
 		}},
+		{"plan_symlink_policy", map[string]any{
+			"action": "plan_import", "format": "openssh", "content": "s1,10.89.1.1,22,ops\n",
+			"symlink_policy": "follow_operator_source",
+		}},
 	}
 	for i, tc := range badCases {
 		res, body := callEngineMCPTool(t, rig.srv, int64(510+i), protocol.ToolNameNodes, tc.args)
@@ -282,6 +286,26 @@ func assertADR021ParentEngineFileImportAndPruneSync(t *testing.T, rig *mcpAdvers
 	}
 	if _, _, err := rig.eng.GetNode(ctx, subNID, engine.InventoryQueryRequest{}); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatalf("裁剪后 GetNode(imp-sub) 期望 ErrNotFound，实际=%v", err)
+	}
+	assertADR021ParentEngineImportSymlinkPolicy(t, ctx, rig, rootPath)
+}
+
+func assertADR021ParentEngineImportSymlinkPolicy(t *testing.T, ctx context.Context, rig *mcpAdversarialRig, rootPath pathalg.LocalSourcePath) {
+	t.Helper()
+	// 3. R-B9：Engine.ImportRequest.SymlinkPolicy 透传校验（默认 SymlinkReject 拒绝软链，SymlinkFollowOperatorSource 放行）。
+	linkPath, _ := pathalg.ParseLocalSourcePath("/sim/ssh/config-link")
+	if err := rig.fileImporter.PutSymlink(linkPath, rootPath); err != nil {
+		t.Fatalf("PutSymlink: %v", err)
+	}
+	if _, err := rig.eng.PlanImport(ctx, engine.ImportRequest{
+		Format: "openssh", FilePath: algebraic.Some(linkPath),
+	}); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("Engine PlanImport(symlink, 默认 SymlinkReject) 期望 ports.ErrSymlinkRejected，实际=%v", err)
+	}
+	if prevLink, err := rig.eng.PlanImport(ctx, engine.ImportRequest{
+		Format: "openssh", FilePath: algebraic.Some(linkPath), SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
+	}); err != nil || !prevLink.IsValid() {
+		t.Fatalf("Engine PlanImport(symlink, SymlinkFollowOperatorSource) 应成功: prev=%+v err=%v", prevLink, err)
 	}
 }
 

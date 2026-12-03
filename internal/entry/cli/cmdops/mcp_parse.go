@@ -70,13 +70,6 @@ func parseMCPToken(cur *clikit.FlagCursor, out *mcpArgs) error {
 		out.common.ShowHelp = true
 		return nil
 	}
-	if strings.HasPrefix(tok, "-F") {
-		val, err := cur.ConsumeShortArg('F', tok[2:])
-		if err != nil {
-			return err
-		}
-		return clikit.SetConfigFile(&out.common.ConfigFile, val)
-	}
 	return parseMCPLongFlag(cur, tok, out)
 }
 

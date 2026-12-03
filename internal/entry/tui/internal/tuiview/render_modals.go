@@ -69,6 +69,13 @@ func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot) string {
 		b.WriteByte('\n')
 		b.WriteString(style.Render(fmt.Sprintf("%s%-26s: %s", prefix, label, val)))
 	}
+	if syncLabel := nf.SyncSourceLabel(); syncLabel != "" {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.Muted.Render(fmt.Sprintf("  %-26s: %s",
+			loc.T(i18n.KeyTUIModalNodeFieldSyncSource),
+			SanitizeLogLine(syncLabel),
+		)))
+	}
 	if fb := nf.ProbeFeedback(); fb.IsValid() {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.Success.Render(loc.Render(fb)))
@@ -77,6 +84,8 @@ func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot) string {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(nf.Err())))
 	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeOptionalIdentityHint)))
 	b.WriteByte('\n')
 	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeHint)))
 	return snap.Theme.ModalBorder.Render(b.String())
@@ -102,6 +111,8 @@ func nodeFormFieldLabelKey(f tuiform.NodeFormField) domi18n.MessageID {
 		return i18n.KeyTUIModalNodeFieldGroup
 	case tuiform.NodeFieldPrivilege:
 		return i18n.KeyTUIModalNodeFieldPrivilege
+	case tuiform.NodeFieldProfiles:
+		return i18n.KeyTUIModalNodeFieldProfiles
 	default:
 		return i18n.KeyTUIModalNodeFieldDesc
 	}

@@ -16,11 +16,9 @@ func isValueTakingShortFlag(cmd string, ch byte) bool {
 	case "mux":
 		return isCommonSSHShortValue(ch) || ch == 'S' || ch == 'L' || ch == 'R' || ch == 'D' || ch == 'w'
 	case "scp":
-		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'F' || ch == 'c' || ch == 'I'
+		return ch == 'P' || ch == 'l' || ch == 'i' || ch == 'J' || ch == 'o' || ch == 'c' || ch == 'I'
 	case "sftp":
 		return ch == 'P' || isCommonSSHShortValue(ch)
-	case "config", "tui", "mcp", "creds", "cred", "vault", "audit":
-		return ch == 'F'
 	default:
 		return false
 	}
@@ -28,7 +26,7 @@ func isValueTakingShortFlag(cmd string, ch byte) bool {
 
 func isCommonSSHShortValue(ch byte) bool {
 	switch ch {
-	case 'p', 'l', 'i', 'J', 'o', 'F', 'c':
+	case 'p', 'l', 'i', 'J', 'o', 'c':
 		return true
 	default:
 		return false
@@ -48,7 +46,7 @@ func isSSHShortValue(ch byte) bool {
 }
 
 func isValueTakingLongFlag(cmd, name string) bool {
-	if name == "policy" || name == "ssh-config" || name == "dns-server" {
+	if name == "policy" || name == "dns-server" {
 		return true
 	}
 	switch cmd {
@@ -132,11 +130,11 @@ func isSFTPValueLongFlag(name string) bool {
 func isHostsValueLongFlag(name string) bool {
 	switch name {
 	case "kind", "tag", "tags", "nodes", "exclude-nodes", "exclude-tags",
-		"concurrency", "timeout", "ref", "store", "id", "new-id", "address", "endpoint",
+		"concurrency", "timeout", "ref", "store", "id", "new-id", "name", "address", "endpoint",
 		"alias", "aliases", "desc", "description", "expected-revision",
 		"user", "auth-kind", "password-ref", "key-path", "cert-path",
 		"passphrase-ref", "key-fingerprint", "agent-spec",
-		"host", "identity", "jump", "proxy-jump", "proxy-command",
+		"host", "identity", "profile", "profiles", "jump", "proxy-jump", "proxy-command",
 		"dialect", "interpreter", "login", "priv-password-ref",
 		"privilege", "privilege-prompt-pattern":
 		return true
@@ -163,7 +161,7 @@ func isVaultValueLongFlag(name string) bool {
 func isOpsOrConfigValueLongFlag(cmd, name string) bool {
 	switch cmd {
 	case "config":
-		return name == "format" || name == "file" || name == "source-name" || name == "expected-revision" || name == "symlink-policy"
+		return name == "format" || name == "file" || name == "source-name" || name == "sync-source" || name == "expected-revision" || name == "symlink-policy"
 	case "playbook", "play":
 		return isPlaybookValueLongFlag(name)
 	case "doctor":

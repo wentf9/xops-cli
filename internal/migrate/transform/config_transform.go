@@ -17,7 +17,7 @@ import (
 // TransformConfig 执行纯函数无副作用配置转换，将旧版 Schema v2（LegacyConfig）转换为 XOps v2 ConfigMigrationPlan：
 //   - 确定性重映射不合规的旧资产/存储/凭据标识符并级联更新全图引用；
 //   - 按 INV-F1 优先级补算私钥公钥指纹（Manual -> .pub -> 委派解密 -> Blocking/剥离）；
-//   - 映射全部 5 种凭据库、6 种认证方式、6 态 SudoMode 与 prompt_pattern 下推、52+5 OpenSSH 选项、护栏、执行环境与 MCP；
+//   - 映射全部 5 种凭据库、6 种认证方式、6 态 SudoMode 与 prompt_pattern 下推、52 支持 + 5 忽略 OpenSSH 选项、护栏、执行环境与 MCP；
 //   - 所有残余不兼容项与忽略告警均结构化汇总至 Plan.Report（不直接中断规划，供向导确认或 CI 阻断裁决）。
 func TransformConfig(
 	ctx context.Context,

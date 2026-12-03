@@ -65,6 +65,14 @@ func (i *FileFormatImporter) PutFile(p pathalg.LocalSourcePath, data []byte) err
 	return i.readFS.PutFile(p, data)
 }
 
+// PutSymlink 在关联的纯内存只读文件系统中注册测试符号链接夹具。
+func (i *FileFormatImporter) PutSymlink(linkPath, targetPath pathalg.LocalSourcePath) error {
+	if err := i.check(context.Background(), "", linkPath.IsValid(), targetPath.IsValid()); err != nil {
+		return err
+	}
+	return i.readFS.PutSymlink(linkPath, targetPath)
+}
+
 // RemoveFile 从关联的纯内存只读文件系统中移除指定源文件（用于模拟 Include 子文件删除后的 --prune 同步）。
 func (i *FileFormatImporter) RemoveFile(p pathalg.LocalSourcePath) error {
 	if err := i.check(context.Background(), "", p.IsValid()); err != nil {
@@ -134,6 +142,7 @@ func (i *FileFormatImporter) ImportFile(
 		importer:       i,
 		rootKey:        rootKey,
 		followIncludes: opts.FollowIncludes(),
+		symlinkPolicy:  opts.SymlinkPolicy(),
 		inStack:        make(map[string]bool),
 		done:           make(map[string]bool),
 		spec:           inventory.ImportBundleSpec{SourceFormat: i.format},
@@ -151,6 +160,7 @@ type fileIncludeState struct {
 	importer       *FileFormatImporter
 	rootKey        string
 	followIncludes bool
+	symlinkPolicy  pathalg.SymlinkPolicy
 	inStack        map[string]bool
 	done           map[string]bool
 	spec           inventory.ImportBundleSpec
@@ -168,7 +178,7 @@ func (s *fileIncludeState) parseFile(ctx context.Context, curPath pathalg.LocalS
 		return nil
 	}
 	var raw []byte
-	err := s.importer.readFS.WithOperatorRead(ctx, curPath, pathalg.SymlinkFollowOperatorSource, func(r ports.BoundedReadHandle, _ int64) error {
+	err := s.importer.readFS.WithOperatorRead(ctx, curPath, s.symlinkPolicy, func(r ports.BoundedReadHandle, _ int64) error {
 		var rErr error
 		raw, rErr = io.ReadAll(r)
 		return rErr

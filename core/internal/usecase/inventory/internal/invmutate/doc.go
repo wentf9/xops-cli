@@ -155,12 +155,13 @@ type (
 		Approval                                        algebraic.Option[gate.ApprovalSubmission]
 		OperationStream                                 *events.OperationStream
 	}
-	// ImportSourceRequest 描述格式无关导入与声明式同步源请求（支持直接 ImportBundle、只读流 Reader 或离线本地 FilePath）。
+	// ImportSourceRequest 描述格式无关导入与声明式同步源请求（支持直接 ImportBundle、只读流 Reader 或离线本地 FilePath，ADR-021 / R-B9）。
 	ImportSourceRequest struct {
 		Format, SourceName string
 		Reader             io.Reader
 		FilePath           algebraic.Option[pathalg.LocalSourcePath]
 		FollowIncludes     bool
+		SymlinkPolicy      pathalg.SymlinkPolicy
 		SyncMode           inventory.ImportSyncMode
 		SyncScope          algebraic.Option[inventory.SyncScope]
 		MergePolicy        algebraic.Option[inventory.ImportMergePolicy]

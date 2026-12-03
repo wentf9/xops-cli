@@ -283,6 +283,57 @@ func TestPreScanAndParserConsistencyTable(t *testing.T) {
 			wantJSON:   true,
 			wantLocale: domi18n.LocaleInvalid,
 		},
+		// 15. ADR-021 P4-T1: 移除 -F/--ssh-config，新增 hosts --profile/--profiles/--name 与 config --sync-source（及布尔开关 --clear/--follow-includes/--sync/--prune）
+		{
+			name:       "removed_short_F_no_longer_consumes_json",
+			args:       []string{"hosts", "-F", "--json", "list"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:       "removed_ssh_config_no_longer_consumes_json",
+			args:       []string{"--ssh-config", "--json", "hosts", "list"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleInvalid,
+		},
+		{
+			name:     "hosts_quick_add_profile_consumes_json_token",
+			args:     []string{"hosts", "quick-add", "--profile", "--json", "10.0.0.1"},
+			wantJSON: false,
+		},
+		{
+			name:     "hosts_quick_add_profiles_consumes_json_token",
+			args:     []string{"hosts", "quick-add", "--profiles", "--json", "10.0.0.1"},
+			wantJSON: false,
+		},
+		{
+			name:     "hosts_quick_add_name_consumes_json_token",
+			args:     []string{"hosts", "quick-add", "--name", "--json", "10.0.0.1"},
+			wantJSON: false,
+		},
+		{
+			name:       "hosts_add_node_profile_with_json_and_lang",
+			args:       []string{"hosts", "add-node", "--id", "n1", "--host", "h1", "--profile", "prod", "--json", "--lang=zh"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:       "hosts_set_default_identity_clear_boolean_preserves_json_and_lang",
+			args:       []string{"hosts", "set-default-identity", "--clear", "--json", "--lang=zh"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
+		{
+			name:     "config_import_sync_source_consumes_json_token",
+			args:     []string{"config", "import", "--sync-source", "--json", "--format", "csv", "--stdin"},
+			wantJSON: false,
+		},
+		{
+			name:       "config_import_sync_prune_follow_includes_booleans_preserve_json_and_lang",
+			args:       []string{"config", "import", "--format", "openssh", "--follow-includes", "--sync", "--prune", "--sync-source", "work-ssh", "--json", "--lang=zh", "/tmp/ssh.cfg"},
+			wantJSON:   true,
+			wantLocale: domi18n.LocaleZh,
+		},
 	}
 
 	for _, tc := range cases {
@@ -320,10 +371,9 @@ func TestShortClusterNoSwallow_TrailingFlagParity(t *testing.T) {
 	cur := clikit.NewFlagCursor([]string{"-4A", "-p", "2222", "web"})
 	cur.Next() // 消费 -4A
 	var layer option.OptionLayer
-	var cfgFile string
 
 	// 消费 -4：handled=true, consumedRest=false
-	handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, '4', "A", &layer, &cfgFile)
+	handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, '4', "A", &layer)
 	if err != nil || !handled || consumedRest {
 		t.Fatalf("-4 handled=%v consumedRest=%v err=%v", handled, consumedRest, err)
 	}
@@ -335,7 +385,7 @@ func TestShortClusterNoSwallow_TrailingFlagParity(t *testing.T) {
 	// 消费 -c cipher：handled=true, consumedRest=true
 	curCipher := clikit.NewFlagCursor([]string{"-c", "aes256-gcm@openssh.com"})
 	curCipher.Next()
-	handled, consumedRest, err = clikit.ApplyCommonSSHShortOption(curCipher, 'c', "", &layer, &cfgFile)
+	handled, consumedRest, err = clikit.ApplyCommonSSHShortOption(curCipher, 'c', "", &layer)
 	if err != nil || !handled || !consumedRest {
 		t.Fatalf("-c handled=%v consumedRest=%v err=%v", handled, consumedRest, err)
 	}

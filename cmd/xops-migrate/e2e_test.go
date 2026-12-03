@@ -196,7 +196,7 @@ func verifyKeyFileV2ArtifactsAndDoctor(t *testing.T, xopsBin, targetDir string, 
 	assertVaultSecretEquals(t, v2Vault, "offline", "sudo_pw", "xops-test-sudo-secret-02")
 
 	// 实机调用真实 cmd/xops doctor --json，验证 Engine.InventoryDoctor + VaultDoctor 0 错误！
-	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--check-vault", "--json")
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "doctor", "--check-vault", "--json")
 	if docErr != nil {
 		t.Fatalf("真实 xops doctor 失败: %v\noutput=%s", docErr, docOut)
 	}
@@ -302,7 +302,7 @@ func verifyPromptV2VaultAndDoctor(t *testing.T, xopsBin, targetDir, legacyPass, 
 	assertVaultSecretEquals(t, v2Vault, "offline", "db_su_pw", "xops-test-db-su-02")
 
 	// 实机调用真实 cmd/xops doctor --scope=inventory --json 验证 0 错误。
-	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--scope", "inventory", "--json")
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "doctor", "--scope", "inventory", "--json")
 	if docErr != nil {
 		t.Fatalf("prompt_case 真实 xops doctor(inventory) 失败: %v\noutput=%s", docErr, docOut)
 	}
@@ -329,8 +329,10 @@ func TestE2E3_ComplexSchemaV2_CIFailClosed_Flags_AndTTY(t *testing.T) {
 		t.Fatalf("读 complex_schema_v2 失败: %v", err)
 	}
 	decoded, err := legacyschema.DecodeLegacyConfigYAML(rawCfg)
-	if err != nil || len(decoded.SSHOptions.Keys()) != 57 {
-		t.Fatalf("complex_schema_v2 应完整包含 57 项 ssh_options: err=%v count=%d", err, len(decoded.SSHOptions.Keys()))
+	if err != nil || len(decoded.SSHOptions.Keys()) != 57 ||
+		len(decoded.SSHOptions.SupportedKeys()) != 52 || len(decoded.SSHOptions.CanonicalizeKeys()) != 5 {
+		t.Fatalf("complex_schema_v2 应包含 57 项旧 ssh_options（52 支持 + 5 canonicalize_*）: err=%v all=%d sup=%d canon=%d",
+			err, len(decoded.SSHOptions.Keys()), len(decoded.SSHOptions.SupportedKeys()), len(decoded.SSHOptions.CanonicalizeKeys()))
 	}
 
 	// 1. 无参数非交互 CI 模式必须 Fail-Closed 并输出完整 --json 阻断报告（且本地已自动推导 .pub 与加密私钥指纹）。
@@ -533,7 +535,7 @@ nodes:
 		t.Fatalf("proxy.hops 应重映射为 [root-10.0.0.2-22]: %+v", got)
 	}
 
-	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--check-vault", "--json")
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "doctor", "--check-vault", "--json")
 	if docErr != nil {
 		t.Fatalf("迁移后真实 xops doctor 失败: %v\noutput=%s", docErr, docOut)
 	}
@@ -589,7 +591,7 @@ nodes:
 			t.Fatalf("迁移失败绝不可残留 %q: stat=%v", rel, statErr)
 		}
 	}
-	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "-F", "none", "doctor", "--scope", "inventory", "--json")
+	docOut, docErr := runRealXopsCommand(t, xopsBin, targetDir, "doctor", "--scope", "inventory", "--json")
 	if docErr != nil {
 		t.Fatalf("迁移阻断后真实 xops doctor 应保持健康无损坏错误: %v\noutput=%s", docErr, docOut)
 	}

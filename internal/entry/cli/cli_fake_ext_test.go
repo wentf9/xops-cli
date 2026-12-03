@@ -663,7 +663,7 @@ func sampleAssets() (inventory.Host, inventory.Identity, inventory.Node) {
 	id, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth})
 	nid, _ := inventory.ParseNodeID("web-1")
 	n, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Tags: []inventory.Tag{tagProd}, Origin: inventory.NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: []inventory.Tag{tagProd}, Origin: inventory.NewOriginManaged(),
 	})
 	return h, id, n
 }

@@ -145,13 +145,13 @@ func assertSSHJSONAndMuxControl(t *testing.T) {
 		t.Fatalf("ssh -O proxy 失败: code=%d out=%q", code, hProxy.stdout.String())
 	}
 
-	// 3) -W 路由至 RunStdioForward 并透传原始模板（含 %h:%p）与 AllowDNSResolve/AllowFullAdHocTier4。
+	// 3) -W 路由至 RunStdioForward 并透传原始模板（含 %h:%p）与 AllowDNSResolve/AllowAdHocRules。
 	hW := newFullAppHarness(t, nil, nil)
 	if code := hW.app.Run(context.Background(), []string{"ssh", "-W", "%h:%p", "--json", "bastion"}); code != 0 {
 		t.Fatalf("ssh -W 路由失败: code=%d stderr=%q", code, hW.stderr.String())
 	}
 	if !hW.eng.hasCall("RunStdioForward") || hW.eng.lastStdioReq.TargetTemplate != "%h:%p" ||
-		!hW.eng.lastStdioReq.AllowDNSResolve || !hW.eng.lastStdioReq.AllowFullAdHocTier4 {
+		!hW.eng.lastStdioReq.AllowDNSResolve || !hW.eng.lastStdioReq.AllowAdHocRules {
 		t.Fatalf("ssh -W 请求字段失配: %+v", hW.eng.lastStdioReq)
 	}
 }

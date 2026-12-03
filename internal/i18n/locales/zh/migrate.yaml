@@ -68,6 +68,7 @@ migrate.transform.ignored_cache_ttl: "存储 {store} 的 cache_ttl={value} 在 v
 migrate.transform.ignored_mcp_field: "旧版 mcp 配置项 {field} 在 v2 中将被忽略"
 migrate.transform.ignored_unknown_field: "分节 {section} 中的未知旧版字段 {field} 不会带入 v2"
 migrate.transform.ignored_audit_log: "旧版 guardrail.audit_log={path} 将原位保留且不带入 v2，以确保新版审计日志哈希链独立完整"
+migrate.transform.ignored_canonicalize: "分节 {section} 中的旧版 ssh_options 选项 {option} 在 v2 中将被忽略；请改用顶层 dns.search_domains 配置"
 migrate.transform.fingerprint_derived: "已从 {source} 为身份 {identity} 补算公钥指纹 {fingerprint}"
 migrate.transform.invalid_ref: "实体 {entity} 引用了未定义的 {kind} {target}"
 migrate.transform.ambiguous_ref: "实体 {entity} 引用的 {kind} {target} 在旧配置中被多个定义共享且存在歧义"

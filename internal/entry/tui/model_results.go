@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -54,45 +55,14 @@ func (m *Model) toggleCurrentNodeSelection() {
 
 func (m *Model) toggleSelectAllVisibleNodes() {
 	m.ensureSelectedNodesMap()
-	visible := m.filteredHosts()
-	allSelected, managedCount := true, 0
-	for _, h := range visible {
-		if !h.CanMutate() {
-			continue
-		}
-		managedCount++
-		if !m.selectedNodes[h.NodeID] {
-			allSelected = false
-		}
+	if tuiform.ToggleSelectAllVisible(m.selectedNodes, m.filteredHosts()) {
+		m.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusSelectionUpdated, i18n.Int("count", len(m.selectedNodes)))
 	}
-	if managedCount == 0 {
-		return
-	}
-	for _, h := range visible {
-		if !h.CanMutate() {
-			continue
-		}
-		if allSelected {
-			delete(m.selectedNodes, h.NodeID)
-		} else {
-			m.selectedNodes[h.NodeID] = true
-		}
-	}
-	m.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusSelectionUpdated, i18n.Int("count", len(m.selectedNodes)))
 }
 
 func (m *Model) invertVisibleNodeSelection() {
 	m.ensureSelectedNodesMap()
-	for _, h := range m.filteredHosts() {
-		if !h.CanMutate() {
-			continue
-		}
-		if m.selectedNodes[h.NodeID] {
-			delete(m.selectedNodes, h.NodeID)
-		} else {
-			m.selectedNodes[h.NodeID] = true
-		}
-	}
+	tuiform.InvertVisibleSelection(m.selectedNodes, m.filteredHosts())
 	m.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusSelectionUpdated, i18n.Int("count", len(m.selectedNodes)))
 }
 

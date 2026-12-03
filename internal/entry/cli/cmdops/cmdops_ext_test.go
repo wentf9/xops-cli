@@ -244,17 +244,23 @@ func TestRunAuditDoctorTUIAndMCP_StrictValidation(t *testing.T) {
 		assertOpsUsageJSON(t, outBad.Bytes(), bad)
 	}
 
-	// 2) tui 拒绝 --json，支持紧凑 -F/path，拒绝裸词/未知单横杠；mcp 同样校验。
+	// 2) tui 拒绝 --json、-F 与裸词/未知单横杠；mcp 同样校验。
 	var gotTUI clikit.TUIStartRequest
 	var gotMCP clikit.MCPStartRequest
 	rtSub, _, errSub := newOpsRuntime(&opsStub{}, "")
 	rtSub.Hooks.RunTUI = func(_ context.Context, req clikit.TUIStartRequest) error { gotTUI = req; return nil }
 	rtSub.Hooks.RunMCP = func(_ context.Context, req clikit.MCPStartRequest) error { gotMCP = req; return nil }
-	if code := cmdops.RunTUI(context.Background(), rtSub, []string{"-F/tmp/tui.cfg", "--node", "web-1"}); code != 0 || gotTUI.InitOptions.OpenSSHConfigFile != "/tmp/tui.cfg" {
-		t.Fatalf("tui -F/tmp/tui.cfg 失败: code=%d cfg=%q stderr=%q", code, gotTUI.InitOptions.OpenSSHConfigFile, errSub.String())
+	if code := cmdops.RunTUI(context.Background(), rtSub, []string{"--policy", "strict_operator", "--node", "web-1"}); code != 0 || gotTUI.InitOptions.PolicyProfile != engine.PolicyProfileStrictOperator || gotTUI.InitialNode != "web-1" {
+		t.Fatalf("tui --policy/--node 失败: code=%d got=%+v stderr=%q", code, gotTUI, errSub.String())
 	}
-	if code := cmdops.RunMCP(context.Background(), rtSub, []string{"serve", "-F/tmp/mcp.cfg", "--transport", "stdio"}); code != 0 || gotMCP.InitOptions.OpenSSHConfigFile != "/tmp/mcp.cfg" {
-		t.Fatalf("mcp -F/tmp/mcp.cfg 失败: code=%d cfg=%q stderr=%q", code, gotMCP.InitOptions.OpenSSHConfigFile, errSub.String())
+	if code := cmdops.RunMCP(context.Background(), rtSub, []string{"serve", "--policy", "strict_agent", "--transport", "stdio"}); code != 0 || gotMCP.InitOptions.PolicyProfile != engine.PolicyProfileStrictAgent {
+		t.Fatalf("mcp --policy/--transport 失败: code=%d got=%+v stderr=%q", code, gotMCP, errSub.String())
+	}
+	if code := cmdops.RunTUI(context.Background(), rtSub, []string{"-F", "/tmp/tui.cfg", "--node", "web-1"}); code != clikit.ExitUsage {
+		t.Fatalf("tui -F 必须返回 ExitUsage，实际=%d", code)
+	}
+	if code := cmdops.RunMCP(context.Background(), rtSub, []string{"serve", "-F", "/tmp/mcp.cfg"}); code != clikit.ExitUsage {
+		t.Fatalf("mcp -F 必须返回 ExitUsage，实际=%d", code)
 	}
 
 	for _, fn := range []struct {

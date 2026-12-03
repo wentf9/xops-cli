@@ -153,10 +153,10 @@ func UnlockInteractiveVaults(
 
 func resolveTargetReferencedStores(ctx context.Context, eng InteractiveVaultEngine, spec muxdaemon.HandshakeSpec) []string {
 	resolved, rErr := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target:              spec.TargetSpec,
-		CLIOptions:          spec.CLIOptions,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          spec.TargetSpec,
+		CLIOptions:      spec.CLIOptions,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if rErr != nil {
 		return nil

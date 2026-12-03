@@ -40,11 +40,11 @@ func runHostsResolve(ctx context.Context, rt *clikit.Runtime, args []string) int
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		res, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:              f.pos[0],
-			CLIOptions:          f.cliOpts,
-			AllowDNSResolve:     f.resolveDNS,
-			ProbeDNSAddress:     f.resolveDNS,
-			AllowFullAdHocTier4: true,
+			Target:          f.pos[0],
+			CLIOptions:      f.cliOpts,
+			AllowDNSResolve: f.resolveDNS,
+			ProbeDNSAddress: f.resolveDNS,
+			AllowAdHocRules: true,
 		})
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -111,7 +111,7 @@ func parseResolveShortCluster(cur *clikit.FlagCursor, cluster string, layer *opt
 			common.ShowHelp = true
 			return nil
 		}
-		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer, &common.ConfigFile)
+		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer)
 		if err != nil {
 			return err
 		}

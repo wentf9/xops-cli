@@ -133,7 +133,7 @@ func parseMuxShortCluster(cur *clikit.FlagCursor, cluster string, out *MuxArgs) 
 		if out.Diag.ApplyShortFlag(ch) {
 			continue
 		}
-		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.CLIOpts, &out.Common.ConfigFile); ok || err != nil {
+		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.CLIOpts); ok || err != nil {
 			if err != nil || consumedRest {
 				return err
 			}

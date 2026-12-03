@@ -29,9 +29,9 @@ type sshConfigDumpView struct {
 	Options      map[string][]string `json:"options"`
 }
 
-// BuildSSHConfigDumpEntries 按 option.RegisteredOptionSpecs 确定性顺序构造全部 57 项建模 OpenSSH 选项展开视图。
+// BuildSSHConfigDumpEntries 按 option.RegisteredOptionSpecs 确定性顺序构造全部 52 项建模 OpenSSH 选项展开视图。
 func BuildSSHConfigDumpEntries(pol option.EffectivePolicy) []ConfigDumpEntry {
-	entries := make([]ConfigDumpEntry, 0, 57)
+	entries := make([]ConfigDumpEntry, 0, 52)
 	entries = appendTargetDumpEntries(entries, pol)
 	entries = appendMuxDumpEntries(entries, pol)
 	entries = appendTransportDumpEntries(entries, pol)
@@ -84,25 +84,12 @@ func appendTargetDumpEntries(entries []ConfigDumpEntry, pol option.EffectivePoli
 		userVal = u.String()
 	}
 	proxyJump, proxyCmd := formatProxyRouteDump(pol.Proxy())
-	canonDomains := "none"
-	if d := pol.CanonicalDomains(); d.IsSet() {
-		canonDomains = d.String()
-	}
-	canonCNAMEs := "none"
-	if c := pol.CanonicalizePermittedCNAMEs(); c.IsSet() {
-		canonCNAMEs = c.String()
-	}
 	return append(entries,
 		scalarEntry("hostname", pol.Endpoint().Host().String()),
 		scalarEntry("port", strconv.FormatUint(uint64(pol.Endpoint().Port()), 10)),
 		scalarEntry("user", userVal),
 		scalarEntry("proxyjump", proxyJump),
 		scalarEntry("proxycommand", proxyCmd),
-		scalarEntry("canonicalizehostname", nonEmptyOr(pol.CanonicalizeHostname().String(), "no")),
-		scalarEntry("canonicaldomains", canonDomains),
-		scalarEntry("canonicalizemaxdots", strconv.Itoa(pol.CanonicalizeMaxDots())),
-		scalarEntry("canonicalizefallbacklocal", yesNo(pol.CanonicalizeFallbackLocal())),
-		scalarEntry("canonicalizepermittedcnames", canonCNAMEs),
 	)
 }
 

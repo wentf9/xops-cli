@@ -18,7 +18,8 @@ type Finding struct {
 	Message      domi18n.Message
 }
 
-// TransformSSHOptions 将旧版 57 项 OpenSSH 选项解析并编码为 v2 OptionLayerDTO，同时返回跳板歧义与告警。
+// TransformSSHOptions 将旧版 57 项 OpenSSH 选项中的 52 项 v2 支持选项解析并编码为 v2 OptionLayerDTO，
+// 将已移除的 5 项 canonicalize_* 降级为非阻塞忽略告警（提示改用 dns.search_domains），同时返回跳板歧义与告警。
 func TransformSSHOptions(
 	scope string,
 	legacyOpts *legacyschema.LegacySSHOptions,
@@ -164,6 +165,19 @@ func applyOptionEntry(
 	entry legacyschema.LegacySSHOptionValue,
 	lookup xformutil.ProxyJumpLookup,
 ) (option.OptionLayer, []xformutil.ProxyJumpRewriteIssue, []Finding) {
+	// ADR-021 拍板决策 #4：旧版 5 项 canonicalize_* 在 v2 已移除并收敛至顶层 dns.search_domains，
+	// 迁移期统一降级为非阻塞 IncompatIgnoredField 告警，绝不阻断存量配置迁移。
+	if entry.Canonicalize || legacyschema.IsCanonicalizeOption(entry.CanonicalKey) {
+		return layer, nil, []Finding{{
+			IgnoredField: true,
+			Path:         scope + "." + entry.CanonicalKey,
+			Message: i18n.NewMessage(
+				i18n.KeyMigrateTransformIgnoredCanonicalize,
+				i18n.BoundStr("option", entry.CanonicalKey),
+				i18n.BoundStr("section", scope),
+			),
+		}}
+	}
 	next, issues, err := xformutil.ApplyLegacySSHOptionWithLookup(layer, entry, lookup)
 	var findings []Finding
 	for _, iss := range issues {

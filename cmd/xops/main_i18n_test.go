@@ -272,8 +272,7 @@ func TestWireRuntimeWithLocalizer_KeepsInteractionAndMCPIsolation(t *testing.T) 
 
 	// CLI 模式保留具体 *interact.Interaction 句柄并绑定至 engine.Config.Interaction。
 	rt, err := wireRuntimeWithLocalizer(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		Locale:            domi18n.LocaleZh,
+		Locale: domi18n.LocaleZh,
 	}, runtimeModeCLI, strings.NewReader(""), io.Discard, catalog.For(domi18n.LocaleZh))
 	if err != nil {
 		t.Fatalf("wireRuntimeWithLocalizer(CLI): %v", err)
@@ -411,7 +410,7 @@ func assertSFTPShellAndShutdownErrors(
 	t.Helper()
 	// 1. runSFTPShellSubEntry 校验初始远端目录失败时返回结构化错误且逆序释放全部运行锁。
 	sftpErr := runSFTPShellSubEntry(ctx, cli.SFTPShellStartRequest{
-		InitOptions: cli.EngineInitOptions{OpenSSHConfigFile: "none"},
+		InitOptions: cli.EngineInitOptions{},
 		Locale:      domi18n.LocaleZh,
 		TargetSpec:  "127.0.0.1",
 		InitialDir:  "bad\x00dir",

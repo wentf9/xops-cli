@@ -16,6 +16,8 @@ type NodeUpsertFlags struct {
 	NewIDRaw         string
 	HostRaw          string
 	IdentRaw         string
+	Profiles         []inventory.ProfileID
+	ExplicitProfiles bool
 	Aliases          []inventory.Alias
 	Tags             []inventory.Tag
 	JumpRaw          string
@@ -128,6 +130,11 @@ func applyNodeFlagValue(name, val, rawTok string, f *NodeUpsertFlags) error {
 		f.HostRaw = val
 	case "identity":
 		f.IdentRaw = val
+	case "profile", "profiles":
+		if err := ParseProfileIDsCSV("--"+name, val, &f.Profiles); err != nil {
+			return err
+		}
+		f.ExplicitProfiles = true
 	case "alias", "aliases":
 		return assetfmt.ParseAliasesCSV("--"+name, val, &f.Aliases)
 	case "tag", "tags":

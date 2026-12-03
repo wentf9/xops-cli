@@ -65,7 +65,7 @@ func assertNativePOSIXShellExec(t *testing.T, shellName, shellBin, keyPath strin
 	defer srv.Close()
 
 	baseArgs := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "SendEnv=XOPS_NATIVE_ENV",
 	}
@@ -99,7 +99,7 @@ func assertNativeFishRawExec(t *testing.T, fishBin, keyPath string, pub ssh.Publ
 	defer srv.Close()
 
 	baseArgs := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "SendEnv=XOPS_NATIVE_ENV",
 		"--dialect", "raw", "--interpreter", "server",
@@ -127,7 +127,7 @@ func TestRegress_NativeUnixShellsProbeRealSubprocess(t *testing.T) {
 	keyPath := spWriteTestKey(t, homeDir, "id_native_probe", keyPEM)
 
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestRegress_NativeUnixFakeSudoAndSuInRealShell(t *testing.T) {
 	defer srv.Close()
 
 	common := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 	}
 

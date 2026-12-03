@@ -142,6 +142,7 @@ func renderDoctorText(loc *i18n.Localizer, w io.Writer, view doctorAggregateView
 			i18n.Bool("healthy", inv.Healthy),
 			i18n.Int("hosts", inv.HostCount),
 			i18n.Int("identities", inv.IdentityCount),
+			i18n.Int("profiles", inv.ProfileCount),
 			i18n.Int("nodes", inv.NodeCount),
 			i18n.Int("dag_depth", inv.DAGMaxDepth),
 			i18n.Int("errors", inv.ErrorCount),

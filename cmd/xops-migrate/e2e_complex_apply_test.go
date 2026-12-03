@@ -332,6 +332,16 @@ func assertComplexApplyJSONReport(t *testing.T, reportJSON []byte) {
 	}) {
 		t.Fatalf("期望包含 guardrail.audit_log 忽略告警: %+v", rep.Findings)
 	}
+	canonWarnings := 0
+	for _, f := range rep.Findings {
+		if f.Severity.String() == "warning" && f.Category.String() == "ignored_field" &&
+			f.ErrorCode == "migrate.transform.ignored_canonicalize" {
+			canonWarnings++
+		}
+	}
+	if canonWarnings != 5 {
+		t.Fatalf("期望 5 条 canonicalize_* 非阻塞忽略告警，实得 %d: %+v", canonWarnings, rep.Findings)
+	}
 }
 
 func assertComplexConfigInvariants(t *testing.T, srcDir string, doc store.ConfigDocument, expectHelperKept bool) {
@@ -391,7 +401,7 @@ func assertComplexRealXopsDoctor(t *testing.T, xopsBin, srcDir, targetDir, helpe
 	t.Helper()
 
 	runDoctor := func(extraArgs ...string) {
-		args := []string{"-F", "none", "doctor", "--scope", scope, "--check-vault", "--json"}
+		args := []string{"doctor", "--scope", scope, "--check-vault", "--json"}
 		args = append(args, extraArgs...)
 		out, err := execRealDoctorFromUnrelatedDir(t, xopsBin, targetDir, helperFile, args)
 		if err != nil {

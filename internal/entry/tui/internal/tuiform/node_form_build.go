@@ -16,9 +16,10 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// BuildBundle 校验全部表单字段并构造强类型不可变 3 实体（Host + Identity + Node）。
+// BuildBundle 校验全部表单字段并构造强类型不可变原子资产包（Host + 可选 Identity + Node）。
+// 当 SSH User 留空时省略直接 Identity（Identity=None / Node.IdentityRef=None），由核心静态从 Profiles 或 Graph.DefaultIdentity 继承。
 func (f *NodeForm) BuildBundle() (NodeBundle, error) {
-	nodeID, hostID, identID, err := f.parseEntityIDs()
+	nodeID, hostID, err := f.parseNodeAndHostIDs()
 	if err != nil {
 		return NodeBundle{}, err
 	}
@@ -26,11 +27,8 @@ func (f *NodeForm) BuildBundle() (NodeBundle, error) {
 	if err != nil {
 		return NodeBundle{}, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "endpoint"))
 	}
-	user, err := option.ParseUsername(strings.TrimSpace(f.values[NodeFieldUser]))
-	if err != nil {
-		return NodeBundle{}, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "user"))
-	}
-	auth, err := f.buildAuthMethod()
+	desc := strings.TrimSpace(f.values[NodeFieldDescription])
+	identOpt, identRefOpt, err := f.buildOptionalIdentity(nodeID, desc)
 	if err != nil {
 		return NodeBundle{}, err
 	}
@@ -38,21 +36,24 @@ func (f *NodeForm) BuildBundle() (NodeBundle, error) {
 	if err != nil {
 		return NodeBundle{}, err
 	}
+	profiles, err := f.parseProfiles()
+	if err != nil {
+		return NodeBundle{}, err
+	}
 	priv, err := f.buildPrivilegePolicy()
 	if err != nil {
 		return NodeBundle{}, err
 	}
-	return f.assembleBundle(nodeID, hostID, identID, ep, user, auth, aliases, tags, priv)
+	return f.assembleBundle(nodeID, hostID, ep, identOpt, identRefOpt, profiles, aliases, tags, priv, desc)
 }
 
-func (f *NodeForm) parseEntityIDs() (nodeID inventory.NodeID, hostID inventory.HostID, identID inventory.IdentityID, err error) {
+func (f *NodeForm) parseNodeAndHostIDs() (nodeID inventory.NodeID, hostID inventory.HostID, err error) {
 	var zeroNode inventory.NodeID
 	var zeroHost inventory.HostID
-	var zeroIdent inventory.IdentityID
 	rawNodeID := strings.TrimSpace(f.values[NodeFieldID])
 	nodeID, err = inventory.ParseNodeID(rawNodeID)
 	if err != nil {
-		return zeroNode, zeroHost, zeroIdent, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "node_id"))
+		return zeroNode, zeroHost, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "node_id"))
 	}
 	rawHostID := strings.TrimSpace(f.origHostID)
 	if rawHostID == "" {
@@ -60,17 +61,51 @@ func (f *NodeForm) parseEntityIDs() (nodeID inventory.NodeID, hostID inventory.H
 	}
 	hostID, err = inventory.ParseHostID(rawHostID)
 	if err != nil {
-		return zeroNode, zeroHost, zeroIdent, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "host_id"))
+		return zeroNode, zeroHost, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "host_id"))
+	}
+	return nodeID, hostID, nil
+}
+
+func (f *NodeForm) buildOptionalIdentity(
+	nodeID inventory.NodeID,
+	desc string,
+) (algebraic.Option[inventory.Identity], algebraic.Option[inventory.IdentityID], error) {
+	rawUser := strings.TrimSpace(f.values[NodeFieldUser])
+	if rawUser == "" {
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](), nil
+	}
+	user, err := option.ParseUsername(rawUser)
+	if err != nil {
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](),
+			i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "user"))
+	}
+	auth, err := f.buildAuthMethod()
+	if err != nil {
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](), err
 	}
 	rawIdentID := strings.TrimSpace(f.origIdentID)
+	var syncSource algebraic.Option[inventory.SyncSource]
 	if rawIdentID == "" {
 		rawIdentID = "id-" + nodeID.String()
+	} else if f.isEdit {
+		syncSource = f.origIdentSyncSource
 	}
-	identID, err = inventory.ParseIdentityID(rawIdentID)
+	identID, err := inventory.ParseIdentityID(rawIdentID)
 	if err != nil {
-		return zeroNode, zeroHost, zeroIdent, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "identity_id"))
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](),
+			i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "identity_id"))
 	}
-	return nodeID, hostID, identID, nil
+	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
+		ID:          identID,
+		User:        user,
+		Auth:        auth,
+		SyncSource:  syncSource,
+		Description: desc,
+	})
+	if err != nil {
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](), err
+	}
+	return algebraic.Some(ident), algebraic.Some(identID), nil
 }
 
 func (f *NodeForm) buildAuthMethod() (inventory.AuthMethod, error) {
@@ -116,6 +151,27 @@ func (f *NodeForm) parseAliasesAndTags() ([]inventory.Alias, []inventory.Tag, er
 	return aliases, tags, nil
 }
 
+func (f *NodeForm) parseProfiles() ([]inventory.ProfileID, error) {
+	raw := SplitCSV(f.values[NodeFieldProfiles])
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]inventory.ProfileID, 0, len(raw))
+	for _, s := range raw {
+		pid, err := inventory.ParseProfileID(s)
+		if err != nil {
+			return nil, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "profiles"))
+		}
+		if !slices.ContainsFunc(out, pid.Equal) {
+			out = append(out, pid)
+		}
+	}
+	if len(out) > inventory.MaxNodeProfiles {
+		return nil, i18n.E(i18n.KeyTUIErrNodeFormField, i18n.Str("field", "profiles"))
+	}
+	return out, nil
+}
+
 func (f *NodeForm) buildPrivilegePolicy() (algebraic.Option[inventory.PrivilegePolicy], error) {
 	choice := strings.TrimSpace(f.values[NodeFieldPrivilege])
 	if choice == "" || choice == "none" {
@@ -143,31 +199,39 @@ func (f *NodeForm) buildPrivilegePolicy() (algebraic.Option[inventory.PrivilegeP
 func (f *NodeForm) assembleBundle(
 	nodeID inventory.NodeID,
 	hostID inventory.HostID,
-	identID inventory.IdentityID,
 	ep netaddr.Endpoint,
-	user option.Username,
-	auth inventory.AuthMethod,
+	identOpt algebraic.Option[inventory.Identity],
+	identRefOpt algebraic.Option[inventory.IdentityID],
+	profiles []inventory.ProfileID,
 	aliases []inventory.Alias,
 	tags []inventory.Tag,
 	priv algebraic.Option[inventory.PrivilegePolicy],
+	desc string,
 ) (NodeBundle, error) {
-	desc := strings.TrimSpace(f.values[NodeFieldDescription])
-	host, err := inventory.NewHost(inventory.HostSpec{ID: hostID, Endpoint: ep, Description: desc})
-	if err != nil {
-		return NodeBundle{}, err
+	var hostSync, nodeSync algebraic.Option[inventory.SyncSource]
+	if f.isEdit {
+		hostSync = f.origHostSyncSource
+		nodeSync = f.origNodeSyncSource
 	}
-	ident, err := inventory.NewIdentity(inventory.IdentitySpec{ID: identID, User: user, Auth: auth, Description: desc})
+	host, err := inventory.NewHost(inventory.HostSpec{
+		ID:          hostID,
+		Endpoint:    ep,
+		SyncSource:  hostSync,
+		Description: desc,
+	})
 	if err != nil {
 		return NodeBundle{}, err
 	}
 	node, err := inventory.NewNode(inventory.NodeSpec{
 		ID:          nodeID,
 		HostRef:     hostID,
-		IdentityRef: identID,
+		IdentityRef: identRefOpt,
+		Profiles:    profiles,
 		Aliases:     aliases,
 		Tags:        tags,
 		Privilege:   priv,
-		Origin:      f.resolveNodeOrigin(),
+		Origin:      inventory.NewOriginManaged(),
+		SyncSource:  nodeSync,
 		Description: desc,
 	})
 	if err != nil {
@@ -175,11 +239,22 @@ func (f *NodeForm) assembleBundle(
 	}
 	f.submitting = true
 	f.err = nil
-	authTouched := !f.isEdit || f.values[NodeFieldAuthMode] != f.origValues[NodeFieldAuthMode] ||
-		strings.TrimSpace(f.values[NodeFieldCredential]) != strings.TrimSpace(f.origValues[NodeFieldCredential])
+	return f.finalizeBundleFlags(host, identOpt, node), nil
+}
+
+func (f *NodeForm) finalizeBundleFlags(
+	host inventory.Host,
+	identOpt algebraic.Option[inventory.Identity],
+	node inventory.Node,
+) NodeBundle {
+	origUser := strings.TrimSpace(f.origValues[NodeFieldUser])
+	curUser := strings.TrimSpace(f.values[NodeFieldUser])
+	authTouched := !f.isEdit || (curUser != "" && (f.values[NodeFieldAuthMode] != f.origValues[NodeFieldAuthMode] ||
+		strings.TrimSpace(f.values[NodeFieldCredential]) != strings.TrimSpace(f.origValues[NodeFieldCredential])))
 	privTouched := !f.isEdit || f.values[NodeFieldPrivilege] != f.origValues[NodeFieldPrivilege]
 	hostChanged := !f.isEdit || normalizeEndpointInput(f.values[NodeFieldEndpoint]) != normalizeEndpointInput(f.origValues[NodeFieldEndpoint])
-	identChanged := !f.isEdit || authTouched || strings.TrimSpace(f.values[NodeFieldUser]) != strings.TrimSpace(f.origValues[NodeFieldUser])
+	identChanged := !f.isEdit || authTouched || curUser != origUser
+	profilesTouched := !f.isEdit || !slices.Equal(SplitCSV(f.values[NodeFieldProfiles]), SplitCSV(f.origValues[NodeFieldProfiles]))
 	var origNodeOpt algebraic.Option[inventory.NodeID]
 	if f.isEdit {
 		if oid, oErr := inventory.ParseNodeID(strings.TrimSpace(f.origNodeID)); oErr == nil {
@@ -188,7 +263,7 @@ func (f *NodeForm) assembleBundle(
 	}
 	return NodeBundle{
 		Host:            host,
-		Identity:        ident,
+		Identity:        identOpt,
 		Node:            node,
 		OrigNodeID:      origNodeOpt,
 		IsEdit:          f.isEdit,
@@ -196,29 +271,11 @@ func (f *NodeForm) assembleBundle(
 		PrivTouched:     privTouched,
 		HostChanged:     hostChanged,
 		IdentityChanged: identChanged,
-	}, nil
+		ProfilesTouched: profilesTouched,
+	}
 }
 
-func resolveEditedOrigin(item HostItem) inventory.NodeOrigin {
-	if item.NodeOrigin != nil && item.NodeOrigin.IsValid() && item.NodeOrigin.Kind().IsPersistedInventory() {
-		return item.NodeOrigin
-	}
-	if item.Origin == option.OriginOpenSSHDerived.String() {
-		if derived, err := inventory.NewOriginOpenSSHDerived(item.NodeID, ""); err == nil {
-			return derived
-		}
-	}
-	return inventory.NewOriginManaged()
-}
-
-func (f *NodeForm) resolveNodeOrigin() inventory.NodeOrigin {
-	if f.isEdit && f.origOrigin != nil && f.origOrigin.IsValid() && f.origOrigin.Kind().IsPersistedInventory() {
-		return f.origOrigin
-	}
-	return inventory.NewOriginManaged()
-}
-
-// CloneNodeWithTagChanges 在保留节点全部既有字段的前提下构造应用增/删标签后的新不可变 Node。
+// CloneNodeWithTagChanges 在保留节点全部既有字段（含 Profiles、SyncSource 与可选 IdentityRef）的前提下构造应用增/删标签后的新不可变 Node。
 func CloneNodeWithTagChanges(orig inventory.Node, addTags, removeTags []inventory.Tag) (inventory.Node, error) {
 	nextTags := make([]inventory.Tag, 0, len(orig.Tags())+len(addTags))
 	for _, t := range orig.Tags() {
@@ -235,6 +292,7 @@ func CloneNodeWithTagChanges(orig inventory.Node, addTags, removeTags []inventor
 		ID:                   orig.ID(),
 		HostRef:              orig.HostRef(),
 		IdentityRef:          orig.IdentityRef(),
+		Profiles:             orig.Profiles(),
 		Aliases:              orig.Aliases(),
 		Tags:                 nextTags,
 		Proxy:                orig.Proxy(),
@@ -243,6 +301,7 @@ func CloneNodeWithTagChanges(orig inventory.Node, addTags, removeTags []inventor
 		Privilege:            orig.Privilege(),
 		PrivilegePasswordRef: orig.PrivilegePasswordRef(),
 		Origin:               orig.Origin(),
+		SyncSource:           orig.SyncSource(),
 		Description:          orig.Description(),
 	})
 }

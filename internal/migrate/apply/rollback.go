@@ -16,7 +16,7 @@ type createdKeyFile struct {
 }
 
 // prevalidateApplyDocument 在阶段 1 任何目标写盘之前，先在内存中以与 xops 主程序同源的解码与校验链路
-// 预检即将落盘的 config.yaml（全图拓扑、ProxyJump DAG、别名唯一性、57 项选项、Guardrail Glob、
+// 预检即将落盘的 config.yaml（全图拓扑、ProxyJump DAG、别名唯一性、52 项选项、Guardrail Glob、
 // ValidateSecretStores 与已有私钥文件权限/非软链），任一不合规则零写入立即 fail-closed 返回 ErrDryLoadFailed。
 func prevalidateApplyDocument(env resolvedApplyEnv, encodedYAML []byte) error {
 	doc, graph, err := store.DecodeConfigDocumentYAML(encodedYAML)

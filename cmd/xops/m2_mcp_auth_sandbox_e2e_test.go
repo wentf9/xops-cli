@@ -287,7 +287,7 @@ func testMCPLIFOShutdownOrderDirect(t *testing.T) {
 		"    token_file: '" + strings.ReplaceAll(tokPath, "'", "''") + "'\n"
 	writeConfigYAML(t, xopsHome, cfgYAML)
 
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeMCP, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeMCP, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(MCP): %v", err)
 	}

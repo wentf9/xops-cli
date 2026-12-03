@@ -39,7 +39,6 @@ func runSSHBackground(ctx context.Context, rt *clikit.Runtime, parsed SSHCommand
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
-		ConfigFile: parsed.ConfigFile,
 		DNSServers: parsed.DNSServers,
 		Policy:     parsed.Policy,
 	})
@@ -91,10 +90,10 @@ func runSSHMuxControl(ctx context.Context, rt *clikit.Runtime, runner clikit.Ses
 	req := engine.MuxControlRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          parsed.TargetSpec,
-				CLIOptions:          parsed.CLIOptions,
-				AllowDNSResolve:     true,
-				AllowFullAdHocTier4: true,
+				TargetSpec:      parsed.TargetSpec,
+				CLIOptions:      parsed.CLIOptions,
+				AllowDNSResolve: true,
+				AllowAdHocRules: true,
 			},
 		},
 		SocketPath: sockOpt,
@@ -194,10 +193,10 @@ func resolveMuxExitOnForwardFailure(ctx context.Context, client clikit.SSHClient
 		return false, nil
 	}
 	resolved, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target:              targetSpec,
-		CLIOptions:          cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          targetSpec,
+		CLIOptions:      cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		return false, err

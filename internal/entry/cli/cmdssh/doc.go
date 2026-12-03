@@ -3,7 +3,7 @@
 //
 // 核心架构与安全不变量：
 //   - 极薄入站适配：零业务逻辑、零 internal/host/** 导入、零 core/osfs 或 core/ports 导入、零 os.Exit；
-//   - 全量保留 OpenSSH 标准短选项肌肉记忆（-p/-l/-i/-J/-L/-R/-D/-o/-O/-M/-S/-F/-t/-T/-N/-f/-W/-w）；
+//   - 全量保留 OpenSSH 标准短选项肌肉记忆（-p/-l/-i/-J/-L/-R/-D/-o/-O/-M/-S/-t/-T/-N/-f/-W/-w）；
 //   - 全部并发等待与流消费严格受 core/conc.Nursery 监督（0 裸 go、0 time.Sleep 同步、0 goleak）；
 //   - 所有 JSON 输出均经 encoding/json/v2 Deterministic(true) 规范编码且严禁裸 time.Duration。
 package cmdssh

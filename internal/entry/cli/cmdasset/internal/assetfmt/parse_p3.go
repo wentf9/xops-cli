@@ -82,7 +82,7 @@ func applyResolveShortFlags(cur *clikit.FlagCursor, cluster string, layer *optio
 			common.ShowHelp = true
 			return nil
 		}
-		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer, &common.ConfigFile)
+		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], layer)
 		if err != nil {
 			return err
 		}

@@ -283,14 +283,14 @@ options:
 	}
 	// 已保存节点 verified-1 使用 user@host:port 直连（不传 -i）时自动命中托管节点并复用其持久化私钥认证。
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "deploy@127.0.0.1:"+portStr, "echo saved-ok",
+		"ssh", "deploy@127.0.0.1:"+portStr, "echo saved-ok",
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, "exec:echo saved-ok") {
 		t.Fatalf("S9 已保存节点 user@host:port 直连失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	// 同主机未建档的新用户 ops@127.0.0.1:<port> 仍走 AdHoc，经 --remember --alias rem-s9 建档为新托管节点。
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "-p", portStr, "-l", "ops", "-i", keyPath,
+		"ssh", "-p", portStr, "-l", "ops", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--remember", "--alias", "rem-s9", "127.0.0.1", "echo rem-ok",
 	)

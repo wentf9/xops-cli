@@ -88,11 +88,11 @@ func assertForwardFlagSpecCase(t *testing.T, dir engine.ForwardDirection, raw, w
 func TestParseGlobalPrefixAndPolicyValidation(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	flags, rest, err := clikit.ParseGlobalPrefix([]string{"--json", "--policy", "strict_agent", "-F/tmp/ssh.cfg", "hosts", "list"})
+	flags, rest, err := clikit.ParseGlobalPrefix([]string{"--json", "--policy", "strict_agent", "hosts", "list"})
 	if err != nil {
 		t.Fatalf("ParseGlobalPrefix 失败: %v", err)
 	}
-	if !flags.JSON || flags.Policy != engine.PolicyProfileStrictAgent || flags.ConfigFile != "/tmp/ssh.cfg" {
+	if !flags.JSON || flags.Policy != engine.PolicyProfileStrictAgent {
 		t.Fatalf("全局标志解析异常: %+v", flags)
 	}
 	if len(rest) != 2 || rest[0] != "hosts" || rest[1] != "list" {
@@ -102,8 +102,11 @@ func TestParseGlobalPrefixAndPolicyValidation(t *testing.T) {
 	if _, _, err := clikit.ParseGlobalPrefix([]string{"--policy=nonexistent", "ssh", "web"}); !errors.Is(err, clikit.ErrUsage) {
 		t.Fatalf("非法 --policy 应返回 ErrUsage，实际=%v", err)
 	}
-	if _, _, err := clikit.ParseGlobalPrefix([]string{"-F"}); !errors.Is(err, clikit.ErrUsage) {
-		t.Fatalf("缺少 -F 参数应返回 ErrUsage，实际=%v", err)
+	if _, _, err := clikit.ParseGlobalPrefix([]string{"--policy"}); !errors.Is(err, clikit.ErrUsage) {
+		t.Fatalf("缺少 --policy 参数应返回 ErrUsage，实际=%v", err)
+	}
+	if _, restCfg, err := clikit.ParseGlobalPrefix([]string{"--ssh-config", "/tmp/ssh.cfg", "ssh", "web"}); err != nil || len(restCfg) != 4 || restCfg[0] != "--ssh-config" {
+		t.Fatalf("已移除的 --ssh-config 不得被全局前缀消费: rest=%v err=%v", restCfg, err)
 	}
 }
 
@@ -363,7 +366,8 @@ func TestScanPreFlags_CommandAwareJSONAndShortClusterHelp(t *testing.T) {
 		{"ssh_bad_short_remote_json", []string{"ssh", "-z", "web", "mytool", "--json"}, false},
 		{"exec_bad_short_remote_json", []string{"exec", "-z", "web", "mytool", "--json"}, false},
 		{"hosts_desc_val_json", []string{"hosts", "create-host", "--desc", "--json"}, false},
-		{"creds_F_val_json", []string{"creds", "-F", "--json", "status"}, false},
+		{"hosts_profile_val_json", []string{"hosts", "quick-add", "--profile", "--json", "10.0.0.1"}, false},
+		{"config_sync_source_val_json", []string{"config", "import", "--sync-source", "--json", "--format", "csv", "--stdin"}, false},
 		{"ssh_short_hl_bad_lang", []string{"ssh", "-hl", "--lang=fr"}, true},
 		{"ssh_short_thl_bad_lang", []string{"ssh", "-thl", "--lang=fr"}, true},
 	}
@@ -402,11 +406,11 @@ func TestScanPreFlags_CommandAwareJSONAndShortClusterHelp(t *testing.T) {
 func TestConsumeSubcommandPrefixAndWithPrefix(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	prefix, rest, err := clikit.ConsumeSubcommandPrefix([]string{"--lang", "zh", "--json", "--policy", "strict_agent", "-F", "/tmp/ssh.cfg", "list", "--kind", "all"})
+	prefix, rest, err := clikit.ConsumeSubcommandPrefix([]string{"--lang", "zh", "--json", "--policy", "strict_agent", "list", "--kind", "all"})
 	if err != nil {
 		t.Fatalf("ConsumeSubcommandPrefix 失败: %v", err)
 	}
-	if !prefix.JSON || prefix.Policy != engine.PolicyProfileStrictAgent || prefix.ConfigFile != "/tmp/ssh.cfg" ||
+	if !prefix.JSON || prefix.Policy != engine.PolicyProfileStrictAgent ||
 		prefix.Locale.OrElse(domi18n.LocaleInvalid) != domi18n.LocaleZh {
 		t.Fatalf("前置通用标志解析异常: %+v", prefix)
 	}
@@ -426,7 +430,7 @@ func TestConsumeSubcommandPrefixAndWithPrefix(t *testing.T) {
 	baseRT := &clikit.Runtime{Catalog: cat, Localizer: cat.For(domi18n.LocaleEn)}
 	nextRT := baseRT.WithPrefix(prefix)
 	if nextRT.EffectiveLocale() != domi18n.LocaleZh || !nextRT.EffectiveJSON(false) ||
-		nextRT.EffectiveInitOptions("", engine.PolicyProfileInvalid).PolicyProfile != engine.PolicyProfileStrictAgent {
+		nextRT.EffectiveInitOptions(engine.PolicyProfileInvalid).PolicyProfile != engine.PolicyProfileStrictAgent {
 		t.Fatalf("WithPrefix 未正确合并前置通用标志: next=%+v", nextRT)
 	}
 	if baseRT.EffectiveLocale() != domi18n.LocaleEn || baseRT.EffectiveJSON(false) {

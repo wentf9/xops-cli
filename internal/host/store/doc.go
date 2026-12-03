@@ -92,7 +92,8 @@ type JournalStoreSpec struct {
 	MaxFileBytes int64
 }
 
-// CSVImporterSpec 是构造 CSVImporter（ports.FileFormatImporter）的显式入参规格。
+// CSVImporterSpec 是构造 CSVImporter（ports.FileFormatImporter）的显式入参规格（ADR-006 / ADR-021 §5.5 / R-B9）。
+// ImportFile 的符号链接策略统一由单次请求的 ports.FileImportOptions.SymlinkPolicy() 控制（零值最严 SymlinkReject），构造期不设静态策略。
 type CSVImporterSpec struct {
 	// MaxImportBytes 限制单次导入流或本地 CSV 文件最大读取字节数（0 使用默认 8 MiB，负数或超上限失败关闭）。
 	MaxImportBytes int64
@@ -100,11 +101,10 @@ type CSVImporterSpec struct {
 	DefaultPort uint16
 	// ReadFS 可选注入操作员本地只读文件端口（仅 CLI 模式注入以启用 ImportFile；未注入时 ImportFile 返回 ports.ErrUnsupported）。
 	ReadFS ports.OperatorReadFS
-	// SymlinkPolicy 控制 ImportFile 读取本地 CSV 文件时的符号链接策略（零值为最严 SymlinkReject）。
-	SymlinkPolicy pathalg.SymlinkPolicy
 }
 
-// OpenSSHImporterSpec 是构造 OpenSSHImporter（ports.FileFormatImporter）的显式入参规格（ADR-021 §5.5）。
+// OpenSSHImporterSpec 是构造 OpenSSHImporter（ports.FileFormatImporter）的显式入参规格（ADR-021 §5.5 / R-B9）。
+// ImportFile 的符号链接策略统一由单次请求的 ports.FileImportOptions.SymlinkPolicy() 控制并透传至根文件及全部递归 Include 文件，构造期不设静态策略。
 type OpenSSHImporterSpec struct {
 	// MaxImportBytes 限制流式导入及离线单文件最大读取字节数（0 分别使用流默认 8 MiB / 文件默认 4 MiB，负数或超上限失败关闭）。
 	MaxImportBytes int64
@@ -120,8 +120,6 @@ type OpenSSHImporterSpec struct {
 	HomeDir string
 	// IncludeBaseDir 可选覆盖相对 Include 路径的解析基准目录（未提供时回退至根文件路径所在目录）。
 	IncludeBaseDir algebraic.Option[pathalg.LocalDir]
-	// SymlinkPolicy 控制 ImportFile 读取本地配置文件时的符号链接策略（零值为最严 SymlinkReject）。
-	SymlinkPolicy pathalg.SymlinkPolicy
 	// MaxTotalBytes 可选限制 ImportFile 跨根文件及全部 Include 文件累计读取总字节数（0 使用 openssh 默认值，硬上限 64 MiB）。
 	MaxTotalBytes int64
 	// MaxIncludeDepth 可选限制 ImportFile 递归 Include 最大嵌套深度（0 使用 openssh 默认值，硬上限 32）。

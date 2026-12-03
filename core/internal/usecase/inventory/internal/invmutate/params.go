@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 )
@@ -252,7 +253,7 @@ func EnrollChallengeGateParams(req invresolve.EnrollChallengeRequest) (map[strin
 	}, nil
 }
 
-// ImportGateParamsSpec 承载 ApplyImport 规范审批参数绑定所需的全部声明式同步与文件导入控制字段（ADR-021 R-B5 / INV-E4）。
+// ImportGateParamsSpec 承载 ApplyImport 规范审批参数绑定所需的全部声明式同步与文件导入控制字段（ADR-021 R-B5 / R-B9 / INV-E4）。
 type ImportGateParamsSpec struct {
 	Format         string
 	SourceName     string
@@ -261,13 +262,17 @@ type ImportGateParamsSpec struct {
 	SyncScope      algebraic.Option[inventory.SyncScope]
 	MergePolicy    algebraic.Option[inventory.ImportMergePolicy]
 	FollowIncludes bool
+	SymlinkPolicy  pathalg.SymlinkPolicy
 	DryRun         bool
 }
 
 // ImportGateParams 构造 ApplyImport 的完整规范审批参数绑定：
-// 显式锁定 sync_mode、sync_source、follow_includes、merge_policy、dry_run 与 ImportBundle 确定性载荷摘要，
-// 阻断以低危 add_only 审批令牌重放高危 upsert/prune 或换源/展开 Include 的 INV-E4 攻击。
+// 显式锁定 sync_mode、sync_source、follow_includes、symlink_policy、merge_policy、dry_run 与 ImportBundle 确定性载荷摘要，
+// 阻断以低危 add_only/reject 审批令牌重放高危 upsert/prune、换源、展开 Include 或跟随符号链接的 INV-E4 攻击。
 func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) (map[string]string, error) {
+	if !spec.SymlinkPolicy.IsValid() {
+		return nil, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "symlink_policy"))
+	}
 	dig, err := CanonicalPayloadDigest(bundle)
 	if err != nil {
 		return nil, err
@@ -280,6 +285,7 @@ func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) 
 		"dry_run":         strconv.FormatBool(spec.DryRun),
 		"sync_mode":       mode.String(),
 		"follow_includes": strconv.FormatBool(spec.FollowIncludes),
+		"symlink_policy":  spec.SymlinkPolicy.String(),
 		"payload_digest":  dig,
 	}
 	if fmtName := cmp.Or(strings.ToLower(strings.TrimSpace(spec.Format)), bundle.SourceFormat()); fmtName != "" {

@@ -11,8 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-F/-c/-4/-6）。
-func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer, cfgFile *string) (handled, consumedRest bool, err error) {
+// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-c/-4/-6）。
+func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer) (handled, consumedRest bool, err error) {
 	switch flagChar {
 	case '4':
 		*layer = layer.WithAddressFamily(option.AddressFamilyInet)
@@ -20,18 +20,18 @@ func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string,
 	case '6':
 		*layer = layer.WithAddressFamily(option.AddressFamilyInet6)
 		return true, false, nil
-	case 'p', 'l', 'i', 'J', 'o', 'F', 'c':
+	case 'p', 'l', 'i', 'J', 'o', 'c':
 		val, err := cur.ConsumeShortArg(flagChar, remainder)
 		if err != nil {
 			return true, true, err
 		}
-		return true, true, applySSHValueFlag(flagChar, val, layer, cfgFile)
+		return true, true, applySSHValueFlag(flagChar, val, layer)
 	default:
 		return false, false, nil
 	}
 }
 
-func applySSHValueFlag(flagChar byte, val string, layer *option.OptionLayer, cfgFile *string) error {
+func applySSHValueFlag(flagChar byte, val string, layer *option.OptionLayer) error {
 	switch flagChar {
 	case 'p':
 		return ApplyOptionKV(layer, "Port", val, "-p")
@@ -43,8 +43,6 @@ func applySSHValueFlag(flagChar byte, val string, layer *option.OptionLayer, cfg
 		return ApplyIdentityFile(layer, val)
 	case 'o':
 		return ApplyRawOption(layer, val)
-	case 'F':
-		return SetConfigFile(cfgFile, val)
 	case 'c':
 		return ApplyOptionKV(layer, "Ciphers", val, "-c")
 	default:

@@ -60,9 +60,9 @@ func TestTUITakeover_RealEngineInteractiveSSH(t *testing.T) {
 	srv := startInteractiveShellSSHServer(t, clientSigner.PublicKey())
 	defer srv.Close()
 
-	cfgPath := writeTakeoverSSHConfig(t, homeDir, srv.port, keyPEM)
+	writeTakeoverManagedConfig(t, homeDir, xopsHome, srv.port, keyPEM)
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: cfgPath}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
@@ -177,7 +177,7 @@ func TestSSHBackgroundForward_PureForwardWithoutControlPath(t *testing.T) {
 	err := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(context.Context) error {
 			args := []string{
-				"ssh", "-f", "-N", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+				"ssh", "-f", "-N", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 				"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 				"-L", "127.0.0.1:0:10.99.0.2:9090", "127.0.0.1",
 			}
@@ -289,23 +289,41 @@ func writeTakeoverKeyFile(t *testing.T, homeDir pathalg.LocalDir, name string, k
 	return filepath.Join(filepath.FromSlash(sshDir.String()), name)
 }
 
-func writeTakeoverSSHConfig(t *testing.T, homeDir pathalg.LocalDir, port string, keyPEM []byte) string {
+func writeTakeoverManagedConfig(t *testing.T, homeDir, xopsHome pathalg.LocalDir, port string, keyPEM []byte) {
 	t.Helper()
 	keyPath := writeTakeoverKeyFile(t, homeDir, "id_takeover", keyPEM)
-	sshDir, _ := homeDir.JoinComponent(".ssh")
-	cfgContent := fmt.Sprintf("Host tui-box\n  HostName 127.0.0.1\n  Port %s\n  User deploy\n  IdentityFile %s\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n",
-		port, filepath.ToSlash(keyPath))
-	cfgRel, _ := pathalg.ParseLocalRootedDest("takeover_config")
+	cfgYAML := fmt.Sprintf(`version: 2
+revision: 1
+options:
+  identities_only: true
+  strict_host_key_checking: accept-new
+inventory:
+  hosts:
+    h-tui-box:
+      address: 127.0.0.1
+      port: %s
+  identities:
+    id-tui-box:
+      user: deploy
+      auth:
+        kind: private_key
+        key_paths:
+          - %q
+  nodes:
+    tui-box:
+      host: h-tui-box
+      identity: id-tui-box
+`, port, filepath.ToSlash(keyPath))
+	cfgRel, _ := pathalg.ParseLocalRootedDest("config.yaml")
 	rootFS := osfs.NewScopedRootFS()
-	if err := rootFS.WithRoot(sshDir, func(root ports.RootHandle) error {
+	if err := rootFS.WithRoot(xopsHome, func(root ports.RootHandle) error {
 		return root.AtomicReplace(cfgRel, 0o600, func(w io.Writer) error {
-			_, wErr := io.WriteString(w, cfgContent)
+			_, wErr := io.WriteString(w, cfgYAML)
 			return wErr
 		})
 	}); err != nil {
-		t.Fatalf("写入 takeover_config 失败: %v", err)
+		t.Fatalf("写入 takeover config.yaml 失败: %v", err)
 	}
-	return filepath.Join(filepath.FromSlash(sshDir.String()), "takeover_config")
 }
 
 type interactiveShellSSHServer struct {

@@ -59,18 +59,18 @@ func runSCPRelay(
 	}
 	req := engine.RelayRemoteTransferRequest{
 		SrcTarget: engine.TargetInput{
-			TargetSpec:          srcHost,
-			CLIOptions:          parsed.cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      srcHost,
+			CLIOptions:      parsed.cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		},
 		SrcPath:      srcPath,
 		SrcPrivilege: srcPriv,
 		DstTarget: engine.TargetInput{
-			TargetSpec:          dstHost,
-			CLIOptions:          parsed.cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      dstHost,
+			CLIOptions:      parsed.cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		},
 		DstPath:        dstPath,
 		DstPrivilege:   dstPriv,

@@ -205,14 +205,16 @@ func TestResolveConfigPlanTTYGuardrail(t *testing.T) {
 		t.Fatalf("拒绝护栏收紧必须返回 ErrCanceled: %v", err)
 	}
 
-	// 5 项 canonicalize_* 已在 v2 原生支持直迁，因此不再作为阻断项触发 TTY 询问。
+	// 5 项 canonicalize_* 在 ADR-021 下已降级为非阻塞 IncompatIgnoredField 告警，不触发 TTY 阻断询问。
 	cCfg := mustDecodeConfig(t, "schema_version: 2\nssh_options:\n  canonicalize_hostname: \"yes\"\n")
 	cOut, err := wizard.ResolveConfigPlan(context.Background(), wizard.ConfigWizardRequest{
 		Legacy: cCfg, Interactive: true, Prompter: &stubPrompter{interactive: true},
 		Out: &bytes.Buffer{}, Localizer: enLoc,
 	})
-	if err != nil || cOut.Plan.Report.HasBlocking() {
-		t.Fatalf("canonicalize_* 不应产生阻断项: err=%v report=%+v", err, cOut.Plan.Report)
+	if err != nil || cOut.Plan.Report.HasBlocking() || cOut.Plan.Report.WarningCount() != 1 ||
+		cOut.Plan.Report.Findings[0].Category != transform.IncompatIgnoredField ||
+		cOut.Plan.Report.Findings[0].Message.ID() != i18n.KeyMigrateTransformIgnoredCanonicalize {
+		t.Fatalf("canonicalize_* 应降级为非阻塞 IncompatIgnoredField 告警: err=%v report=%+v", err, cOut.Plan.Report)
 	}
 }
 

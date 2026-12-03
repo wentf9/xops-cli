@@ -63,6 +63,7 @@ type Snapshot struct {
 	FilterActive       bool
 	FilterQuery        string
 	InventoryRev       string
+	DefaultIdentity    string
 	TotalHosts         int
 	FilteredHosts      []tuiform.HostItem
 	SelectedHost       int

@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -25,19 +26,20 @@ const (
 	RuntimeModeMCP
 )
 
-// ResolvedPolicyConfig 保存从持久化 ConfigDocument 解码并归并后的生效策略、选项层与审计落盘位置。
+// ResolvedPolicyConfig 保存从持久化 ConfigDocument 解码并归并后的生效策略、统一 DNS、顶层只读 AdHoc 规则、选项层与审计落盘位置。
 type ResolvedPolicyConfig struct {
 	Profile          engine.PolicyProfile
 	Guardrail        engine.GuardrailConfig
 	DNSConfig        domdns.Config
+	AdHocRules       inventory.AdHocRuleSet
 	GlobalOptions    option.OptionLayer
 	DefaultExecution algebraic.Option[execution.LaunchProfile]
 	AuditRootDir     pathalg.LocalDir
 	AuditFileOpt     algebraic.Option[pathalg.LocalRootedDest]
 }
 
-// ResolveDocumentConfig 将持久化 YAML vNext ConfigDocument 解码为运行期统一 DNS 配置、全局选项、默认执行配置、
-// 生效 PolicyProfile、GuardrailConfig 与受控审计日志存储位置。
+// ResolveDocumentConfig 将持久化 YAML vNext ConfigDocument 解码为运行期统一 DNS 配置、顶层只读 AdHoc 规则、
+// 全局选项、默认执行配置、生效 PolicyProfile、GuardrailConfig 与受控审计日志存储位置。
 func ResolveDocumentConfig(
 	doc store.ConfigDocument,
 	cliOverride engine.PolicyProfile,
@@ -45,6 +47,10 @@ func ResolveDocumentConfig(
 	stateDir, homeDir pathalg.LocalDir,
 ) (ResolvedPolicyConfig, error) {
 	dnsCfg, err := decodeDNSConfig(doc.DNS)
+	if err != nil {
+		return ResolvedPolicyConfig{}, err
+	}
+	adHocRules, err := decodeAdHocRules(doc.AdHocRules)
 	if err != nil {
 		return ResolvedPolicyConfig{}, err
 	}
@@ -72,11 +78,20 @@ func ResolveDocumentConfig(
 		Profile:          profile,
 		Guardrail:        guardrail,
 		DNSConfig:        dnsCfg,
+		AdHocRules:       adHocRules,
 		GlobalOptions:    globalOpts,
 		DefaultExecution: defaultExec,
 		AuditRootDir:     auditRoot,
 		AuditFileOpt:     auditFileOpt,
 	}, nil
+}
+
+func decodeAdHocRules(dtos []store.AdHocRuleDTO) (inventory.AdHocRuleSet, error) {
+	rules, err := store.DecodeAdHocRulesDTO(dtos)
+	if err != nil {
+		return inventory.EmptyAdHocRuleSet(), i18n.Wrap(err, i18n.KeyCmdConfigDecodeFailed, i18n.Str("field", "adhoc_rules"))
+	}
+	return rules, nil
 }
 
 func decodeDNSConfig(dto *store.DNSConfigDTO) (domdns.Config, error) {

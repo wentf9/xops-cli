@@ -35,7 +35,7 @@ func assertDetachRemoteCommand(t *testing.T, sb *realSSHDSandbox, binPath string
 
 	// xops ssh -f <host> <cmd>：认证成功后父进程立即以 0 退出，子进程在后台完成远端命令后自然退出，零握手套接字残留。
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-f", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-f", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", fmt.Sprintf("sleep 0.2 && echo detached-cmd-ok > %s", marker),
 	)
@@ -66,15 +66,21 @@ func assertDetachConfigOnlyForward(t *testing.T, sb *realSSHDSandbox, binPath st
   LocalForward %s %s
 `, sb.port, sb.tools.username, sb.userKey, knownHosts, ctlSock, fwdAddr, echoAddr)
 	cfgPath := writeRootFile(t, iso.sshDir, "cfgfwd_config", []byte(cfgText))
+	impOut, impErr, impCode, err := runCompiledXops(binPath, iso.env, nil,
+		"config", "import", "--format", "openssh", "--file", cfgPath,
+	)
+	if err != nil || impCode != 0 {
+		t.Fatalf("离线导入 cfgfwd 配置失败: code=%d err=%v stdout=%q stderr=%q", impCode, err, impOut, impErr)
+	}
 
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-f", "-N", "-F", cfgPath, "cfgfwd",
+		"ssh", "-f", "-N", "cfgfwd",
 	)
 	if err != nil || code != 0 {
 		t.Fatalf("配置级 LocalForward + ssh -f -N 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	t.Cleanup(func() {
-		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-F", cfgPath, "-O", "exit", "cfgfwd")
+		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-O", "exit", "cfgfwd")
 	})
 
 	waitForUnixSocket(t, ctlSock, 10*time.Second)
@@ -100,27 +106,33 @@ func assertControlPersistAutoDetach(t *testing.T, sb *realSSHDSandbox, binPath s
   ControlPersist 30s
 `, sb.port, sb.tools.username, sb.userKey, knownHosts, ctlSock)
 	cfgPath := writeRootFile(t, iso.sshDir, "persist_config", []byte(cfgText))
+	impOut, impErr, impCode, err := runCompiledXops(binPath, iso.env, nil,
+		"config", "import", "--format", "openssh", "--file", cfgPath,
+	)
+	if err != nil || impCode != 0 {
+		t.Fatalf("离线导入 persistbox 配置失败: code=%d err=%v stdout=%q stderr=%q", impCode, err, impOut, impErr)
+	}
 
 	// 1. 首次普通 xops ssh 命令触发 ControlMaster=auto + ControlPersist 自动后台拉起。
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", cfgPath, "persistbox", "echo persist-first-ok",
+		"ssh", "persistbox", "echo persist-first-ok",
 	)
 	if err != nil || code != 0 || strings.TrimSpace(stdout) != "persist-first-ok" {
 		t.Fatalf("ControlMaster=auto+ControlPersist 首次命令失败: code=%d err=%v stdout=%q stderr=%q",
 			code, err, stdout, stderr)
 	}
 	t.Cleanup(func() {
-		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-F", cfgPath, "-O", "exit", "persistbox")
+		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-O", "exit", "persistbox")
 	})
 
 	// 2. 套接字保持存活，-O check 与二次复用均通过。
 	waitForUnixSocket(t, ctlSock, 5*time.Second)
-	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil, "ssh", "-F", cfgPath, "-O", "check", "persistbox")
+	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil, "ssh", "-O", "check", "persistbox")
 	if err != nil || code != 0 {
 		t.Fatalf("ControlPersist 后台主控 -O check 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", cfgPath, "persistbox", "echo persist-reuse-ok",
+		"ssh", "persistbox", "echo persist-reuse-ok",
 	)
 	if err != nil || code != 0 || strings.TrimSpace(stdout) != "persist-reuse-ok" {
 		t.Fatalf("ControlPersist 二次复用失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
@@ -188,18 +200,18 @@ inventory:
 
 	// 在真实 PTY 中执行 xops ssh -M -N -f -S <ctl> vault_node：
 	// 子进程经 req.Stdin 透传交互提示解锁离线 Vault，使用 Vault 中口令解密 encKey 并认证真实 sshd，随后完成脱离！
-	argv := []string{binPath, "ssh", "-M", "-N", "-f", "-F", "none", "-S", ctlSock, "vault_node"}
+	argv := []string{binPath, "ssh", "-M", "-N", "-f", "-S", ctlSock, "vault_node"}
 	out, code := runInRealPTY(t, sb.tools.python3Bin, iso.env, 24, 80, "", 0, 0, ":", masterPass+"\n", argv)
 	if code != 0 {
 		t.Fatalf("锁定离线 Vault 交互式 PTY 脱离失败: code=%d output=%q", code, out)
 	}
 	t.Cleanup(func() {
-		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-F", "none", "-S", ctlSock, "-O", "exit", "vault_node")
+		_, _, _, _ = runCompiledXops(binPath, iso.env, nil, "ssh", "-S", ctlSock, "-O", "exit", "vault_node")
 	})
 
 	waitForUnixSocket(t, ctlSock, 10*time.Second)
 	stdout, stderr, checkCode, checkErr := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "-S", ctlSock, "vault_node", "echo vault-detach-reuse-ok",
+		"ssh", "-S", ctlSock, "vault_node", "echo vault-detach-reuse-ok",
 	)
 	if checkErr != nil || checkCode != 0 || strings.TrimSpace(stdout) != "vault-detach-reuse-ok" {
 		t.Fatalf("锁定离线 Vault 脱离后的主控复用失败: code=%d err=%v stdout=%q stderr=%q",

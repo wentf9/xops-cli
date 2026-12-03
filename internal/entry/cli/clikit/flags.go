@@ -11,14 +11,13 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// CommonFlags 聚合所有命令统一支持的跨命令选项（--json / --policy / --lang / -F / -h）。
+// CommonFlags 聚合所有命令统一支持的跨命令选项（--json / --policy / --lang / --dns-server / -h）。
 type CommonFlags struct {
 	JSON bool
 	// JSONExplicit 记录当前词法域内是否显式指定了 `--json` / `--json=true|false`（None 表示未显式声明，便于跨层末次覆盖）。
 	JSONExplicit algebraic.Option[bool]
 	Policy       engine.PolicyProfile
 	Locale       algebraic.Option[domi18n.Locale]
-	ConfigFile   string
 	DNSServers   []string
 	ShowHelp     bool
 }
@@ -50,9 +49,6 @@ func MergeCommonFlags(base, overlay CommonFlags) CommonFlags {
 	if overlay.Locale.IsSome() {
 		out.Locale = overlay.Locale
 	}
-	if strings.TrimSpace(overlay.ConfigFile) != "" {
-		out.ConfigFile = overlay.ConfigFile
-	}
 	// 子命令显式指定 --dns-server 时整组覆盖全局 --dns-server 列表；未指定则继承全局列表。
 	if len(overlay.DNSServers) > 0 {
 		out.DNSServers = append([]string(nil), overlay.DNSServers...)
@@ -64,7 +60,7 @@ func MergeCommonFlags(base, overlay CommonFlags) CommonFlags {
 }
 
 // ConsumeSubcommandPrefix 在多级命令族的二级子命令动作词之前消费前置跨命令通用标志
-// （--lang / --json / --policy / --ssh-config / -F / -h / --help）。
+// （--lang / --json / --policy / --dns-server / -h / --help）。
 func ConsumeSubcommandPrefix(args []string) (CommonFlags, []string, error) {
 	var cf CommonFlags
 	cur := NewFlagCursor(args)
@@ -92,7 +88,7 @@ func ConsumeSubcommandPrefix(args []string) (CommonFlags, []string, error) {
 	return cf, cur.Rest(), nil
 }
 
-// ParseGlobalPrefix 解析出现在子命令之前的全局前置标志（--json / --policy / --lang / --ssh-config / -F / -h / --help / -V / --version）。
+// ParseGlobalPrefix 解析出现在子命令之前的全局前置标志（--json / --policy / --lang / --dns-server / -h / --help / -V / --version）。
 func ParseGlobalPrefix(args []string) (CommonFlags, []string, error) {
 	var cf CommonFlags
 	cur := NewFlagCursor(args)
@@ -129,25 +125,13 @@ func applyPreScannedJSON(cf *CommonFlags, args []string) {
 }
 
 func consumeGlobalPrefixToken(cur *FlagCursor, cf *CommonFlags) (bool, error) {
-	tok := cur.Peek()
-	if strings.HasPrefix(tok, "--") {
+	if strings.HasPrefix(cur.Peek(), "--") {
 		return TryConsumeCommonLongFlag(cur, cf)
-	}
-	if tok == "-F" || strings.HasPrefix(tok, "-F") {
-		cur.Next()
-		val, err := cur.ConsumeShortArg('F', tok[2:])
-		if err != nil {
-			return false, err
-		}
-		if err := SetConfigFile(&cf.ConfigFile, val); err != nil {
-			return false, err
-		}
-		return true, nil
 	}
 	return false, nil
 }
 
-// TryConsumeCommonLongFlag 尝试解析统一长选项（--json / --policy / --lang / --ssh-config / --help）。
+// TryConsumeCommonLongFlag 尝试解析统一长选项（--json / --policy / --lang / --dns-server / --help）。
 func TryConsumeCommonLongFlag(cur *FlagCursor, cf *CommonFlags) (bool, error) {
 	tok := cur.Peek()
 	if !strings.HasPrefix(tok, "--") || tok == "--" {
@@ -175,13 +159,6 @@ func TryConsumeCommonLongFlag(cur *FlagCursor, cf *CommonFlags) (bool, error) {
 		return consumePolicyLongFlag(cur, cf, name, inlineVal, hasEq)
 	case "lang":
 		return consumeLangLongFlag(cur, cf, name, inlineVal, hasEq)
-	case "ssh-config":
-		cur.Next()
-		raw, err := cur.ConsumeLongValue(name, inlineVal, hasEq)
-		if err != nil {
-			return false, err
-		}
-		return true, SetConfigFile(&cf.ConfigFile, raw)
 	case "dns-server":
 		return consumeDNSServerLongFlag(cur, cf, name, inlineVal, hasEq)
 	default:

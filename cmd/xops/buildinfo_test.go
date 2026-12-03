@@ -64,7 +64,7 @@ func TestResolveBuildInfo_PrecedenceAndFallback(t *testing.T) {
 	}
 }
 
-func TestResolveHostDirsAndOpenSSHConfigPath(t *testing.T) {
+func TestResolveHostDirsAndTildeExpand(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	tmpRoot := t.TempDir()
@@ -118,20 +118,9 @@ func TestResolveHostDirsAndOpenSSHConfigPath(t *testing.T) {
 		t.Fatalf("默认状态目录=%s，期望 %s", defaultStateDir, wantDefaultState)
 	}
 
-	// 3. 验证默认 ~/.ssh/config 与 ~/ 展开路径解析。
-	defCfg, err := resolveOpenSSHConfigPath("", homeDir)
-	if err != nil {
-		t.Fatalf("resolveOpenSSHConfigPath 默认失败: %v", err)
-	}
-	if defCfg.Base() != "config" {
-		t.Fatalf("默认配置路径=%s，期望以 config 结尾", defCfg)
-	}
-	tildeCfg, err := resolveOpenSSHConfigPath("~/alt/ssh_config", homeDir)
-	if err != nil {
-		t.Fatalf("resolveOpenSSHConfigPath(~/) 失败: %v", err)
-	}
-	if tildeCfg.Base() != "ssh_config" || tildeCfg.Dir().String() != wantHome.String()+"/alt" {
-		t.Fatalf("波浪号展开路径=%s，期望 %s/alt/ssh_config", tildeCfg, wantHome)
+	// 3. 验证 ~/ 前缀展开路径解析（ADR-021 移除运行期 ~/.ssh/config 加载，仅保留通用目录/路径辅助）。
+	if got := expandTildePrefix("~/alt/path", homeDir); got != wantHome.String()+"/alt/path" {
+		t.Fatalf("波浪号展开路径=%s，期望 %s/alt/path", got, wantHome)
 	}
 }
 

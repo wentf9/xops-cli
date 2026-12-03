@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -19,19 +20,20 @@ type PreparedImportSource struct {
 	SyncScope      algebraic.Option[inventory.SyncScope]
 	MergePolicy    algebraic.Option[inventory.ImportMergePolicy]
 	FollowIncludes bool
+	SymlinkPolicy  pathalg.SymlinkPolicy
 	Format         string
 	SourceName     string
 	FilePath       string
 }
 
-// ValidateImportRequest 校验导入源请求并按 strictAgentOrMCP 标志拦截受禁的 FilePath/FollowIncludes 与 ImportSyncPrune。
+// ValidateImportRequest 校验导入源请求并按 strictAgentOrMCP 标志拦截受禁的 FilePath/FollowIncludes/SymlinkPolicy 与 ImportSyncPrune。
 func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[ports.Revision], strictAgentOrMCP bool) (inventory.ImportSyncMode, error) {
 	mode, err := invresolve.NormalizeImportSyncMode(req.SyncMode)
 	if err != nil {
 		return inventory.ImportSyncInvalid, err
 	}
 	if strictAgentOrMCP {
-		if req.FilePath.IsSome() || req.FollowIncludes {
+		if req.FilePath.IsSome() || req.FollowIncludes || req.SymlinkPolicy != pathalg.SymlinkReject {
 			return inventory.ImportSyncInvalid, domi18n.EF(gate.ErrAuthorizationDenied, domi18n.KeyUCInvImportFileForbidden)
 		}
 		if mode == inventory.ImportSyncPrune {
@@ -40,7 +42,7 @@ func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[port
 	}
 	return invresolve.ValidateImportSource(invresolve.ImportSourceSpec{
 		Format: req.Format, HasReader: req.Reader != nil, FilePath: req.FilePath,
-		FollowIncludes: req.FollowIncludes, SyncMode: mode, SyncScope: req.SyncScope,
+		FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy, SyncMode: mode, SyncScope: req.SyncScope,
 		MergePolicy: req.MergePolicy, Bundle: req.Bundle, ExpectedRevision: expRev,
 	})
 }
@@ -54,8 +56,8 @@ func ResolveImportBundle(
 ) (PreparedImportSource, error) {
 	prep := PreparedImportSource{
 		SyncMode: mode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
-		FollowIncludes: req.FollowIncludes, Format: strings.ToLower(strings.TrimSpace(req.Format)),
-		SourceName: req.SourceName,
+		FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
+		Format: strings.ToLower(strings.TrimSpace(req.Format)), SourceName: req.SourceName,
 	}
 	if b, ok := req.Bundle.Get(); ok {
 		prep.Bundle = b
@@ -100,7 +102,7 @@ func loadBundleFromImporter(ctx context.Context, imp ports.FormatImporter, req I
 		syncKey = sc.SourceKey()
 	}
 	fileOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
-		FollowIncludes: req.FollowIncludes, SyncSourceKey: syncKey,
+		FollowIncludes: req.FollowIncludes, SyncSourceKey: syncKey, SymlinkPolicy: req.SymlinkPolicy,
 	})
 	if err != nil {
 		return invresolve.ZeroVal[inventory.ImportBundle](), domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)

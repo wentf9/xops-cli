@@ -35,21 +35,21 @@ func runBatchExec(
 		rt.WriteErr(rt.Loc().T(i18n.KeyCLIExecBatchPromptSeqNote))
 	}
 	selReq := engine.SelectionRequest{
-		All:                 parsed.AllNodes,
-		Nodes:               parsed.Nodes,
-		Tags:                parsed.Tags,
-		Targets:             parsed.Targets,
-		ExcludeNodes:        parsed.ExcludeNodes,
-		ExcludeTags:         parsed.ExcludeTags,
-		CLIOptions:          parsed.CLIOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		All:             parsed.AllNodes,
+		Nodes:           parsed.Nodes,
+		Tags:            parsed.Tags,
+		Targets:         parsed.Targets,
+		ExcludeNodes:    parsed.ExcludeNodes,
+		ExcludeTags:     parsed.ExcludeTags,
+		CLIOptions:      parsed.CLIOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	}
 	req := engine.BatchExecRequest{
 		Selection:               algebraic.Some(selReq),
 		CLIOptions:              parsed.CLIOpts,
 		AllowDNSResolve:         true,
-		AllowFullAdHocTier4:     true,
+		AllowAdHocRules:         true,
 		Command:                 cmdPlan,
 		ExecutionOverride:       execOverride,
 		Privilege:               priv.Policy,

@@ -9,7 +9,6 @@ cli.help.root: |
     --lang <zh|en>           Display language: zh | en (overrides XOPS_LANG / locale env; valid before or after command, before '--')
     --json                   Emit canonical JSON/v2 output on stdout
     --policy <profile>       Security policy profile: direct_operator | strict_operator | strict_agent
-    -F, --ssh-config <file>  Alternative per-user OpenSSH configuration file ("none" to disable)
     --dns-server <spec,...>  Override custom DNS servers (UDP/TCP/tls:///https://; overrides XOPS_DNS_SERVERS & config.yaml dns)
     -h, --help               Show help information
     -V, --version            Print XOps build version metadata
@@ -19,14 +18,14 @@ cli.help.root: |
     exec                Execute a single or batch command across one or more target nodes
     scp                 Upload or download files over parallel SFTP/SCP transfer
     sftp                Launch interactive SFTP shell or execute a single remote SFTP operation
-    hosts               Manage inventory hosts, identities, nodes, DAG validation & secret refs
+    hosts               Manage inventory hosts, identities, profiles, nodes, quick-add & DAG validation
     creds, vault        Manage encrypted credential vault lifecycle, diagnostics & safe GC
     tunnel, forward     Start local (-L), remote (-R), dynamic SOCKS5 (-D), or TUN (-w) forwards
     mux                 Control OpenSSH-compatible ControlMaster multiplexers
     playbook            Validate or run declarative v2 automation playbooks (YAML/JSON)
     doctor              Run inventory and credential vault health diagnostics
     audit               Reconcile crashed audit locks or inspect local audit log records
-    config              Inspect registered import formats or import external configurations
+    config              Inspect registered import formats or offline import/sync external configurations
     mcp                 Start the Model Context Protocol (MCP) server (stdio or Streamable HTTP)
     tui                 Launch the interactive Bubble Tea v2 terminal workbench
     version             Print XOps build version metadata without initializing Engine state
@@ -58,7 +57,7 @@ cli.help.ssh: |
     -n                     Redirect stdin from null (StdinNull=yes)
     -e <char|none>         Set escape character for interactive PTY sessions (default '~')
     -s                     Invoke remote command as an SSH subsystem (SessionType=subsystem)
-    -G                     Print effective expanded SSH configuration (57 keys) and exit without dialing
+    -G                     Print effective expanded SSH configuration (52 keys) and exit without dialing
     -L <[bind:]port:host:port | unix:...>  Local port or StreamLocal forwarding (repeatable)
     -R <[bind:]port[:host:port] | unix:...>  Remote port, reverse dynamic SOCKS5, or StreamLocal forwarding (repeatable)
     -D <[bind:]port | /unix.sock>  Dynamic SOCKS5 forwarding over TCP or Unix socket (repeatable)
@@ -74,10 +73,9 @@ cli.help.ssh: |
     -T                     Disable pseudo-terminal allocation
     -v                     Increase diagnostic verbosity on stderr (-vv / -vvv; overrides earlier -q)
     -q                     Quiet mode (suppresses diagnostic output; overrides earlier -v)
-    -F, --ssh-config <file>  Alternative per-user OpenSSH configuration file ("none" to disable)
     --tun-mode <mode>      TUN forwarding mode: point_to_point (default) | ethernet
     --sudo / --su / --doas  Elevate privileges (or --privilege <auto|sudo|su|doas|none>)
-    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target as managed node (zero plaintext password)
+    --remember [--alias <name>]  Save verified ad-hoc target as managed node (zero plaintext password)
     --policy <profile>     Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>         Display language: zh | en
     --json                 Emit canonical JSON/v2 output (non-interactive commands, -G & mux control)
@@ -90,7 +88,7 @@ cli.help.exec: |
     xops exec [flags] [--shell <file|->] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <command [args...]>]
 
   Flags:
-    -p/-l/-i/-J/-c/-4/-6/-S/-o/-F/-t/-T  Standard OpenSSH connection, mux socket, and TTY flags
+    -p/-l/-i/-J/-c/-4/-6/-S/-o/-t/-T  Standard OpenSSH connection, mux socket, and TTY flags
     -v / -q                   Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --all                     Target all managed inventory nodes (batch mode)
     --nodes <id,...>          Select managed nodes by ID (repeatable, batch mode)
@@ -135,7 +133,7 @@ cli.help.tunnel: |
     forward
 
   Flags:
-    -p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
+    -p/-l/-i/-J/-c/-4/-6/-o  Standard OpenSSH connection options
     -L / -R / -D / -w        OpenSSH forwarding specifications (repeatable; supports -D /unix.sock and reverse dynamic -R)
     -v / -q                  Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --tun-mode <mode>        TUN mode: point_to_point | ethernet
@@ -158,7 +156,7 @@ cli.help.mux: |
     xops mux daemon       [ssh-flags] [-S <socket>] [--detached-handshake <sock>] [-L/-R/-D/-w ...] [<target>]
 
   Flags:
-    -p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
+    -p/-l/-i/-J/-c/-4/-6/-o  Standard OpenSSH connection options
     -L / -R / -D / -w        OpenSSH forwarding specifications (repeatable)
     -v / -q                  Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --tun-mode <mode>        TUN forwarding mode: point_to_point (default) | ethernet
@@ -188,7 +186,6 @@ cli.help.scp: |
     -4 / -6                    Force IPv4 or IPv6 addresses only
     -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     -o <Key=Value>             OpenSSH option override (repeatable)
-    -F, --ssh-config <file>    Alternative per-user OpenSSH configuration file
     --all / --nodes / --tags / --target  Batch upload target selectors (--exclude-nodes / --exclude-tags / --fail-fast)
     --resume                   Resume interrupted transfer with digest verification
     --no-clobber               Refuse to overwrite existing destination file
@@ -204,7 +201,7 @@ cli.help.scp: |
     --expected-digest <sha256> Verify content SHA-256 digest
     --sudo / --doas / --privilege <mode>  Transfer via privileged sftp-server (optional --sftp-server <path>)
     --src-privilege <mode> / --dst-privilege <mode>  Per-side privilege mode for remote-to-remote relay
-    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target after single-target transfer
+    --remember [--alias <name>]  Save verified ad-hoc target after single-target transfer
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     --json                     Emit canonical JSON/v2 transfer report
@@ -230,13 +227,13 @@ cli.help.sftp: |
     xops sftp recover  [ssh-flags] [--local-root <dir>] [--prune] [<target> <transfer_id>]
 
   Flags:
-    -P/-p/-l/-i/-J/-c/-4/-6/-o/-F  Standard OpenSSH connection options
+    -P/-p/-l/-i/-J/-c/-4/-6/-o  Standard OpenSSH connection options
     -v / -q                    Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
     --no-history               Disable interactive SFTP shell history persistence
     --no-progress              Disable interactive stderr progress bar rendering for get/put
     --symlink-policy <policy>  Symlink policy for 'sftp write --file': reject | contained_relative | follow_operator_source
     --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (optional --sftp-server <path>)
-    --remember [--alias <name>]  Save verified ad-hoc/OpenSSH target after successful SFTP operation
+    --remember [--alias <name>]  Save verified ad-hoc target after successful SFTP operation
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     --json                     Emit canonical JSON/v2 output
@@ -244,25 +241,36 @@ cli.help.sftp: |
 
 cli.help.hosts: |
   Usage:
-    xops hosts list              [--kind nodes|hosts|identities|all] [--tag <tag>]
-    xops hosts get               [--kind node|host|identity] <id|alias>
-    xops hosts resolve           [ssh-flags] [--no-dns | --resolve-dns] <target>
-    xops hosts probe             [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-*] [--privilege] [--save] [--concurrency N]
+    xops hosts list                 [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
+    xops hosts get                  [--kind node|host|identity|profile] <id|alias>
+    xops hosts resolve              [ssh-flags] [--no-dns | --resolve-dns] <target>
+    xops hosts probe                [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-*] [--privilege] [--save] [--concurrency N]
     xops hosts validate-dag
-    xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
-    xops hosts create-host       --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
-    xops hosts update-host       --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
-    xops hosts delete-host       [--expected-revision <rev>] <id>
-    xops hosts create-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--expected-revision <rev>]
-    xops hosts update-identity   --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
-    xops hosts delete-identity   [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
-    xops hosts create-node       --id <id> --host <host_id> --identity <identity_id> [--verify] [--address <host:port> --user <u>] [node-flags]
-    xops hosts update-node       --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <host_id> --identity <identity_id> [node-flags] [--privilege <method>] [--gc-old-secrets]
-    xops hosts rename-node       [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <old-id> <new-id>
-    xops hosts delete-node       [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+    xops hosts check-secret-refs    (--ref <store/item> | --store <store_id>)
+    xops hosts quick-add            [--id <id>] [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>] [user@]host[:port]
+    xops hosts set-default-identity (<identity_id> | --clear) [--expected-revision <rev>]
+    xops hosts profiles list        [--tag <tag>]
+    xops hosts profiles get         <id>
+    xops hosts profiles add|create  --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>] [--dialect <d>] [--interpreter <i>] [--login <m>] [--privilege <m>] [--priv-password-ref <s/i>] [--tag <t>...] [--desc <d>] [--expected-revision <rev>]
+    xops hosts profiles update      --id <id> [--identity <id>] [--jump <hops>] [--proxy-command <cmd>] [--dialect <d>] [--interpreter <i>] [--login <m>] [--privilege <m>] [--priv-password-ref <s/i>] [--tag <t>...] [--desc <d>] [--gc-old-secrets] [--expected-revision <rev>]
+    xops hosts profiles delete      [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+    xops hosts create-host          --id <id> --address <host:port> [--alias <a>...] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+    xops hosts update-host          --id <id> --address <host:port> [--alias <a>...] [--sync-node-ids] [--desc <d>] [--tag <t>] [--expected-revision <rev>]
+    xops hosts delete-host          [--expected-revision <rev>] <id>
+    xops hosts create-identity      --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--expected-revision <rev>]
+    xops hosts update-identity      --id <id> --user <u> --auth-kind agent|password|private_key [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
+    xops hosts delete-identity      [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+    xops hosts add-node|create-node --id <id> --host <host_id> [--identity <identity_id>] [--profile <id>...] [--profiles <id,...>] [--verify] [--address <host:port> [--user <u>]] [node-flags]
+    xops hosts update-node          --id <id> [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] --host <host_id> [--identity <identity_id>] [--profile <id>...] [--profiles <id,...>] [node-flags] [--privilege <method>] [--gc-old-secrets]
+    xops hosts rename-node          [--keep-alias] [--cascade-refs=true|false] [--strict-policy-drift] [--expected-revision <rev>] <old-id> <new-id>
+    xops hosts delete-node          [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
   Aliases:
     host, inventory
+
+  Notes:
+    --identity is optional on add-node/create-node/update-node/quick-add when inherited from --profile/--profiles or inventory.default_identity.
+    --profile <id> (repeatable) and --profiles <id,...> attach up to 8 ordered, deduplicated reusable profiles (leftmost wins).
 
   Common Flags:
     --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
@@ -305,12 +313,16 @@ cli.help.vault: |
 cli.help.config: |
   Usage:
     xops config formats
-    xops config import --format <format> [--file <path> | --stdin] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
+    xops config import --format <format> [--file <path> | --stdin] [--follow-includes] [--sync] [--prune] [--sync-source <key>] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
 
   Flags:
     --format <format>            Registered FormatImporter name (e.g. openssh, csv)
     --file <path>                Input file path (read via OperatorReadFS hook; "-" for stdin)
     --stdin                      Read import payload from stdin
+    --follow-includes            Expand OpenSSH Include directives offline from --file (CLI only; requires local --file)
+    --sync                       Declarative idempotent sync (upsert matching same-source managed assets while preserving manual fields)
+    --prune                      Two-phase safe prune of vanished same-source managed assets (requires --sync; protects entities with Vault secrets)
+    --sync-source <key>          Canonical root sync scope key (defaults to normalized root file path or --source-name)
     --plan                       Run read-only PlanImport conflict/DAG preview without writing
     --dry-run                    Run ApplyImport in dry-run mode without persisting
     --expected-revision <rev>    Optional CAS expected revision token
@@ -330,7 +342,7 @@ cli.help.playbook: |
     play
 
   Flags:
-    -p/-l/-i/-J/-o/-F          Standard OpenSSH connection options
+    -p/-l/-i/-J/-o             Standard OpenSSH connection options
     --file <path>              Playbook vNext (version: 2) YAML or JSON file ("-" for stdin)
     --stdin                    Read Playbook document from stdin
     --target <spec,...>        Explicit target specs overriding selector (repeatable)
@@ -416,7 +428,6 @@ cli.help.mcp: |
     --max-auth-concurrency <n> Maximum concurrent bearer token verifications
     --prune-superseded-journals  Prune superseded transfer WAL journals on startup
     --fail-on-corrupt-journal  Fail MCP startup when corrupt WAL journals are detected
-    -F, --ssh-config <file>    Alternative OpenSSH configuration file
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     -h, --help                 Show this help message
@@ -429,7 +440,6 @@ cli.help.tui: |
     --node <id>              Initial focused node ID
     --refresh <duration>     Metrics/projection refresh interval (e.g. 2s)
     --no-alt-screen          Disable alternate screen buffer
-    -F, --ssh-config <file>  Alternative OpenSSH configuration file
     --policy <profile>       Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>           Display language: zh | en
     -h, --help               Show this help message

@@ -21,12 +21,12 @@ func checkSingleSCPUploadExclusions(
 ) (int, error) {
 	if urc, ok := runner.(clikit.UnifiedResolverClient); ok {
 		selRes, err := urc.ResolveSelection(ctx, engine.SelectionRequest{
-			Targets:             []string{targetHost},
-			ExcludeNodes:        parsed.excludeNodes,
-			ExcludeTags:         parsed.excludeTags,
-			CLIOptions:          parsed.cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			Targets:         []string{targetHost},
+			ExcludeNodes:    parsed.excludeNodes,
+			ExcludeTags:     parsed.excludeTags,
+			CLIOptions:      parsed.cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		})
 		if err != nil {
 			if errors.Is(err, engine.ErrInvalidRequest) {
@@ -60,10 +60,10 @@ func checkSingleSCPUploadFallback(
 		return clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIExecSelectorInvalid)
 	}
 	resolved, err := resolver.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target:              targetHost,
-		CLIOptions:          parsed.cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          targetHost,
+		CLIOptions:      parsed.cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		return clikit.ExitSSHError, err

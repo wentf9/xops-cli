@@ -25,7 +25,8 @@ import (
 //   - Origin 仅接受 *inventory.OriginAdHoc；
 //   - HostKeyVerified 必须为 true；
 //   - NodeID 可选：显式指定（--alias）时严格使用并拒覆盖；省略时在 CAS 内确定性分配无位置耦合 ID（node-<8hex>）；
-//   - 支持优先绑定 Profiles（例如命中 AdHocRule 的 Profile）加 IdentityRef=None，此时沿用 Profile/DefaultIdentity 有效身份且不触碰明文密码；
+//   - 支持优先绑定 Profiles（例如命中 AdHocRule 的 Profile）加 IdentityRef=None，此时仅沿用所绑定 Profiles 自身声明的有效身份
+//     （要求 User/Auth 均未显式传入且绝不隐式回落 Graph.DefaultIdentity，ADR-021 R-B10）且不触碰明文密码；
 //   - 若显式创建或复用 Identity，严禁包含密码/明文认证，仅允许 ExistingIdentityRef 或纯安全认证（AuthAgent / AuthPrivateKey）。
 type RememberTargetRequest struct {
 	ExplicitCLI         bool
@@ -134,7 +135,7 @@ func validateRememberOrigin(origin inventory.NodeOrigin) error {
 }
 
 func rememberUsesProfileInheritedIdentity(req RememberTargetRequest) bool {
-	return len(req.Profiles) > 0 && req.ExistingIdentityRef.IsNone() && req.Auth == nil && req.IdentityID.IsNone()
+	return len(req.Profiles) > 0 && req.ExistingIdentityRef.IsNone() && req.IdentityID.IsNone() && !req.User.IsValid() && req.Auth == nil
 }
 
 func validateRememberIdentitySpec(req RememberTargetRequest) error {
@@ -192,7 +193,7 @@ type RememberBuiltEntities struct {
 
 // ApplyRememberTarget 在当前资产图上构造并追加 RememberTarget 产物：
 // 显式指定 NodeID 时严格拒绝覆写既有 NodeID（ErrAssetAlreadyExists）；省略 NodeID 时确定性分配无位置耦合 ID（node-<8hex>）；
-// 支持经 Profiles + IdentityRef=None 继承既有模板/默认身份，自动提升 Options.Proxy 并剥离 node.options 4 项冗余字段。
+// 支持经 Profiles + IdentityRef=None 继承所绑定模板自身声明的既有身份（绝不隐式回落 Graph.DefaultIdentity，ADR-021 R-B10），自动提升 Options.Proxy 并剥离 node.options 4 项冗余字段。
 func ApplyRememberTarget(
 	g inventory.Graph,
 	req RememberTargetRequest,
@@ -288,6 +289,8 @@ func findIdentityByID(idents []inventory.Identity, id inventory.IdentityID) (inv
 	return ZeroVal[inventory.Identity](), false
 }
 
+// resolveRememberInheritedIdentity 仅在 req.Profiles 有序列表中查找首个声明 IdentityRef 的模板身份；
+// 依据 ADR-021 R-B3 / R-B10，OriginAdHoc 连接期绝不使用 Graph.DefaultIdentity，故此处严禁隐式回落默认身份。
 func resolveRememberInheritedIdentity(g inventory.Graph, profiles []inventory.ProfileID) (inventory.Identity, error) {
 	var effID inventory.IdentityID
 	var foundRef bool
@@ -301,9 +304,6 @@ func resolveRememberInheritedIdentity(g inventory.Graph, profiles []inventory.Pr
 				effID, foundRef = iid, true
 			}
 		}
-	}
-	if !foundRef {
-		effID, foundRef = g.DefaultIdentity().Get()
 	}
 	if !foundRef {
 		return ZeroVal[inventory.Identity](), domi18n.EF(inventory.ErrMissingAssetRef, domi18n.KeyInventoryNodeNoEffectiveIdentity, domi18n.BoundStr("node", "remember"))

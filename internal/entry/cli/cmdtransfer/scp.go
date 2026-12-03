@@ -182,10 +182,10 @@ func runSCPUpload(ctx context.Context, rt *clikit.Runtime, runner clikit.Session
 	req := engine.SCPUploadRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          targetHost,
-				CLIOptions:          parsed.cliOpts,
-				AllowDNSResolve:     true,
-				AllowFullAdHocTier4: true,
+				TargetSpec:      targetHost,
+				CLIOptions:      parsed.cliOpts,
+				AllowDNSResolve: true,
+				AllowAdHocRules: true,
 			},
 		},
 		Privilege:      clikit.ToTransferPrivilegeOptions(parsed.priv),
@@ -259,10 +259,10 @@ func runSCPDownload(ctx context.Context, rt *clikit.Runtime, runner clikit.Sessi
 	req := engine.SCPDownloadRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          targetHost,
-				CLIOptions:          parsed.cliOpts,
-				AllowDNSResolve:     true,
-				AllowFullAdHocTier4: true,
+				TargetSpec:      targetHost,
+				CLIOptions:      parsed.cliOpts,
+				AllowDNSResolve: true,
+				AllowAdHocRules: true,
 			},
 		},
 		Privilege:      clikit.ToTransferPrivilegeOptions(parsed.priv),

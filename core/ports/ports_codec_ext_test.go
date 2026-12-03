@@ -81,15 +81,15 @@ func TestStoreAndLocalFSJSONCodecs(t *testing.T) {
 func verifyFileImportOptionsCodecs(t *testing.T) {
 	t.Helper()
 	var zeroOpts ports.FileImportOptions
-	if zeroOpts.IsValid() || !zeroOpts.IsZero() || zeroOpts.FollowIncludes() || zeroOpts.SyncSourceKey() != "" {
-		t.Fatalf("零值 FileImportOptions 必须 fail-closed 无效: %+v", zeroOpts)
+	if zeroOpts.IsValid() || !zeroOpts.IsZero() || zeroOpts.FollowIncludes() || zeroOpts.SyncSourceKey() != "" || zeroOpts.SymlinkPolicy() != pathalg.SymlinkReject {
+		t.Fatalf("零值 FileImportOptions 必须 fail-closed 无效且 SymlinkPolicy 返 SymlinkReject: %+v", zeroOpts)
 	}
 	if _, err := jsonv2.Marshal(zeroOpts, jsonv2.Deterministic(true)); err == nil {
 		t.Fatal("零值 FileImportOptions Marshal 必须失败关闭")
 	}
 	defOpts := ports.DefaultFileImportOptions()
 	emptyOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{})
-	if err != nil || !defOpts.IsValid() || defOpts.IsZero() || defOpts.FollowIncludes() || defOpts.SyncSourceKey() != "" || !defOpts.Equal(emptyOpts) {
+	if err != nil || !defOpts.IsValid() || defOpts.IsZero() || defOpts.FollowIncludes() || defOpts.SyncSourceKey() != "" || defOpts.SymlinkPolicy() != pathalg.SymlinkReject || !defOpts.Equal(emptyOpts) {
 		t.Fatalf("DefaultFileImportOptions/空规格构造异常: def=%+v empty=%+v err=%v", defOpts, emptyOpts, err)
 	}
 	rawDef, err := jsonv2.Marshal(defOpts, jsonv2.Deterministic(true))
@@ -103,13 +103,14 @@ func verifyFileImportOptionsCodecs(t *testing.T) {
 	fullOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
 		FollowIncludes: true,
 		SyncSourceKey:  "  /home/ops/.ssh/config  ",
+		SymlinkPolicy:  pathalg.SymlinkFollowOperatorSource,
 	})
-	if err != nil || !fullOpts.FollowIncludes() || fullOpts.SyncSourceKey() != "/home/ops/.ssh/config" || fullOpts.Equal(defOpts) {
+	if err != nil || !fullOpts.FollowIncludes() || fullOpts.SyncSourceKey() != "/home/ops/.ssh/config" || fullOpts.SymlinkPolicy() != pathalg.SymlinkFollowOperatorSource || fullOpts.Equal(defOpts) {
 		t.Fatalf("NewFileImportOptions(full) 异常: (%+v, %v)", fullOpts, err)
 	}
 	rawFull, err := jsonv2.Marshal(fullOpts, jsonv2.Deterministic(true))
-	if err != nil {
-		t.Fatalf("FileImportOptions(full) Marshal 失败: %v", err)
+	if err != nil || !strings.Contains(string(rawFull), `"symlink_policy":"follow_operator_source"`) {
+		t.Fatalf("FileImportOptions(full) Marshal 失败或缺少 symlink_policy: raw=%s err=%v", rawFull, err)
 	}
 	var gotFull ports.FileImportOptions
 	if err := jsonv2.Unmarshal(rawFull, &gotFull); err != nil || !gotFull.Equal(fullOpts) {
@@ -120,6 +121,10 @@ func verifyFileImportOptionsCodecs(t *testing.T) {
 
 func verifyFileImportOptionsRejections(t *testing.T) {
 	t.Helper()
+	relOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{SymlinkPolicy: pathalg.SymlinkContainedRelative})
+	if err != nil || relOpts.SymlinkPolicy() != pathalg.SymlinkContainedRelative || relOpts.Equal(ports.DefaultFileImportOptions()) {
+		t.Fatalf("SymlinkContainedRelative 构造或 Equal 异常: (%+v, %v)", relOpts, err)
+	}
 	maxKey := strings.Repeat("k", 1024)
 	if okMax, mErr := ports.NewFileImportOptions(ports.FileImportOptionsSpec{SyncSourceKey: maxKey}); mErr != nil || okMax.SyncSourceKey() != maxKey {
 		t.Fatalf("1024B SyncSourceKey 须放行: err=%v", mErr)
@@ -129,7 +134,7 @@ func verifyFileImportOptionsRejections(t *testing.T) {
 			t.Fatalf("非法 SyncSourceKey #%d 须返回 ErrInvalidArgument，实际: %v", i, bErr)
 		}
 	}
-	for _, badJSON := range []string{`null`, `{"sync_source_key":"   "}`, `{"sync_source_key":"bad\nkey"}`, `{"follow_includes":true,"extra":1}`} {
+	for _, badJSON := range []string{`null`, `{"sync_source_key":"   "}`, `{"sync_source_key":"bad\nkey"}`, `{"symlink_policy":"bogus"}`, `{"symlink_policy":""}`, `{"symlink_policy":1}`, `{"follow_includes":true,"extra":1}`} {
 		var dst ports.FileImportOptions
 		if uErr := jsonv2.Unmarshal([]byte(badJSON), &dst); uErr == nil || dst.IsValid() {
 			t.Fatalf("FileImportOptions 须拒绝非法 JSON %s，实际 err=%v valid=%v", badJSON, uErr, dst.IsValid())

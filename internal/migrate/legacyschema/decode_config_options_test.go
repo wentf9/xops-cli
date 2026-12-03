@@ -19,7 +19,7 @@ func TestAll57LegacySSHOptionsClassificationAndDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("全部 57 项 ssh_options 解码失败: %v", err)
 	}
-	if len(cfg.SSHOptions.Keys()) != 57 || len(cfg.SSHOptions.SupportedKeys()) != 57 ||
+	if len(cfg.SSHOptions.Keys()) != 57 || len(cfg.SSHOptions.SupportedKeys()) != 52 ||
 		len(cfg.SSHOptions.CanonicalizeKeys()) != 5 || len(cfg.SSHOptions.TargetDirectiveKeys()) != 4 {
 		t.Fatalf("解码后分组计数错误: all=%d sup=%d canon=%d target=%d",
 			len(cfg.SSHOptions.Keys()), len(cfg.SSHOptions.SupportedKeys()),
@@ -28,6 +28,12 @@ func TestAll57LegacySSHOptionsClassificationAndDecoding(t *testing.T) {
 	for _, ck := range legacyschema.CanonicalizeOptionKeys() {
 		if !legacyschema.IsCanonicalizeOption(ck) {
 			t.Fatalf("IsCanonicalizeOption(%q) 期望 true", ck)
+		}
+		if spec, ok := legacyschema.LookupLegacySSHOption(ck); !ok || spec.SupportedInV2 {
+			t.Fatalf("canonicalize 选项 %q 应标记 SupportedInV2=false: ok=%v spec=%+v", ck, ok, spec)
+		}
+		if val, ok := cfg.SSHOptions.Get(ck); !ok || val.SupportedInV2 || !val.Canonicalize {
+			t.Fatalf("已解码 canonicalize 选项 %q 分类异常: ok=%v val=%+v", ck, ok, val)
 		}
 	}
 }
@@ -50,7 +56,7 @@ func buildAndCheck57SSHOptionsYAML(t *testing.T, specs []legacyschema.SSHOptionS
 			b.WriteString("  " + spec.CanonicalKey + ": \"val\"\n")
 		}
 	}
-	if supported != 57 || canonicalize != 5 || target != 4 {
+	if supported != 52 || canonicalize != 5 || target != 4 {
 		t.Fatalf("57 项分类计数错误: supported=%d canonicalize=%d target=%d", supported, canonicalize, target)
 	}
 	return b.String()

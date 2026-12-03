@@ -178,30 +178,36 @@ func RequireInventoryNodeManageClient(runner clikit.SessionRunner) (clikit.Inven
 	return c, nil
 }
 
-// RenderResolvedTarget 输出 `hosts resolve` 的目标解析结果（含四级解析溯源轨迹）。
+// RenderResolvedTarget 输出 `hosts resolve` 的目标解析结果（含三级解析溯源轨迹与可选 AdHocRule 命中模板）。
 func RenderResolvedTarget(rt *clikit.Runtime, res engine.ResolvedTarget, jsonOut bool) int {
 	targetHop, _ := res.Plan().Target()
 	type view struct {
-		OK         bool                                         `json:"ok"`
-		NodeID     string                                       `json:"node_id"`
-		Origin     string                                       `json:"origin"`
-		Endpoint   string                                       `json:"endpoint"`
-		HopCount   int                                          `json:"hop_count"`
-		PlanDigest string                                       `json:"plan_digest"`
-		Trace      algebraic.Option[domdns.ResolutionTraceView] `json:"trace,omitzero"`
+		OK                  bool                                         `json:"ok"`
+		NodeID              string                                       `json:"node_id"`
+		Origin              string                                       `json:"origin"`
+		Endpoint            string                                       `json:"endpoint"`
+		HopCount            int                                          `json:"hop_count"`
+		PlanDigest          string                                       `json:"plan_digest"`
+		MatchedAdHocProfile string                                       `json:"matched_adhoc_profile,omitzero"`
+		Trace               algebraic.Option[domdns.ResolutionTraceView] `json:"trace,omitzero"`
 	}
 	var traceOpt algebraic.Option[domdns.ResolutionTraceView]
 	if tr := res.Trace(); tr.IsValid() {
 		traceOpt = algebraic.Some(tr.ToView())
 	}
+	matchedProf := ""
+	if pid, ok := res.MatchedAdHocProfile().Get(); ok {
+		matchedProf = pid.String()
+	}
 	v := view{
-		OK:         true,
-		NodeID:     res.NodeID(),
-		Origin:     res.OriginKind().String(),
-		Endpoint:   targetHop.Endpoint().String(),
-		HopCount:   res.Plan().Len(),
-		PlanDigest: res.Plan().PlanDigest().String(),
-		Trace:      traceOpt,
+		OK:                  true,
+		NodeID:              res.NodeID(),
+		Origin:              res.OriginKind().String(),
+		Endpoint:            targetHop.Endpoint().String(),
+		HopCount:            res.Plan().Len(),
+		PlanDigest:          res.Plan().PlanDigest().String(),
+		MatchedAdHocProfile: matchedProf,
+		Trace:               traceOpt,
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, v, func(w io.Writer) {
@@ -247,16 +253,19 @@ func RenderSecretRefCheck(rt *clikit.Runtime, refs []inventory.SecretReference, 
 	})
 }
 
-// RenderNodesList 输出 `hosts list --kind nodes` 列表结果。
+// RenderNodesList 输出 `hosts list --kind nodes` 列表结果（适配可选 IdentityRef 与 Profiles）。
 func RenderNodesList(rt *clikit.Runtime, rev engine.Revision, nodes []inventory.Node, jsonOut bool) int {
 	type view struct {
 		OK       bool             `json:"ok"`
 		Revision engine.Revision  `json:"revision"`
 		Nodes    []inventory.Node `json:"nodes"`
 	}
+	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Nodes: nodes}, func(w io.Writer) {
 		for _, n := range nodes {
-			_, _ = fmt.Fprintf(w, "%-20s host=%-18s identity=%-18s origin=%s%s\n", n.ID(), n.HostRef(), n.IdentityRef(), n.OriginKind(), formatNodePrivSuffix(n))
+			_, _ = fmt.Fprintf(w, "%-20s host=%-18s identity=%-18s origin=%s%s%s\n",
+				n.ID(), n.HostRef(), formatOptionalNodeIdentity(loc, n.IdentityRef()), n.OriginKind(),
+				formatNodeProfilesSuffix(n), formatNodePrivSuffix(n))
 		}
 	})
 }
@@ -289,61 +298,89 @@ func RenderIdentitiesList(rt *clikit.Runtime, rev engine.Revision, idents []inve
 	})
 }
 
-// RenderAllAssetsList 输出 `hosts list --kind all` 完整资产快照结果。
+// RenderAllAssetsList 输出 `hosts list --kind all` 完整资产快照结果（含 Profiles 与 DefaultIdentity）。
 func RenderAllAssetsList(rt *clikit.Runtime, snap engine.InventorySnapshot, jsonOut bool) int {
 	g := snap.Graph()
+	return renderAllAssetsView(rt, snap.Revision(), g.Hosts(), g.Identities(), g.Profiles(), g.Nodes(), g.DefaultIdentity(), jsonOut)
+}
+
+func renderAllAssetsView(
+	rt *clikit.Runtime,
+	rev engine.Revision,
+	hosts []inventory.Host,
+	idents []inventory.Identity,
+	profiles []inventory.Profile,
+	nodes []inventory.Node,
+	defIdent algebraic.Option[inventory.IdentityID],
+	jsonOut bool,
+) int {
 	type view struct {
-		OK         bool                 `json:"ok"`
-		Revision   engine.Revision      `json:"revision"`
-		Hosts      []inventory.Host     `json:"hosts"`
-		Identities []inventory.Identity `json:"identities"`
-		Nodes      []inventory.Node     `json:"nodes"`
+		OK              bool                                   `json:"ok"`
+		Revision        engine.Revision                        `json:"revision"`
+		DefaultIdentity algebraic.Option[inventory.IdentityID] `json:"default_identity,omitzero"`
+		Hosts           []inventory.Host                       `json:"hosts"`
+		Identities      []inventory.Identity                   `json:"identities"`
+		Profiles        []inventory.Profile                    `json:"profiles,omitzero"`
+		Nodes           []inventory.Node                       `json:"nodes"`
 	}
 	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Revision: snap.Revision(), Hosts: g.Hosts(), Identities: g.Identities(), Nodes: g.Nodes()}, func(w io.Writer) {
+	return rt.WriteResult(jsonOut, view{
+		OK: true, Revision: rev, DefaultIdentity: defIdent,
+		Hosts: hosts, Identities: idents, Profiles: profiles, Nodes: nodes,
+	}, func(w io.Writer) {
 		_, _ = fmt.Fprintln(w, loc.T(
 			i18n.KeyCLIHostsAllSummary,
-			i18n.BoundStr("revision", snap.Revision().String()),
-			i18n.Int("hosts", len(g.Hosts())),
-			i18n.Int("identities", len(g.Identities())),
-			i18n.Int("nodes", len(g.Nodes())),
+			i18n.BoundStr("revision", rev.String()),
+			i18n.Int("hosts", len(hosts)),
+			i18n.Int("identities", len(idents)),
+			i18n.Int("profiles", len(profiles)),
+			i18n.Int("nodes", len(nodes)),
+			i18n.BoundStr("default_identity", formatDefaultIdentityValue(defIdent)),
 		))
 	})
 }
 
-// RenderGetNode 输出单个节点详情。
+// RenderGetNode 输出单个节点详情（适配可选 IdentityRef、Profiles 与可选 SyncSource）。
 func RenderGetNode(rt *clikit.Runtime, rev engine.Revision, item inventory.Node, jsonOut bool) int {
 	type view struct {
 		OK       bool            `json:"ok"`
 		Revision engine.Revision `json:"revision"`
 		Node     inventory.Node  `json:"node"`
 	}
+	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Node: item}, func(w io.Writer) {
-		_, _ = fmt.Fprintf(w, "node=%s host=%s identity=%s origin=%s%s revision=%s\n", item.ID(), item.HostRef(), item.IdentityRef(), item.OriginKind(), formatNodePrivSuffix(item), rev)
+		_, _ = fmt.Fprintf(w, "node=%s host=%s identity=%s origin=%s%s%s revision=%s\n",
+			item.ID(), item.HostRef(), formatOptionalNodeIdentity(loc, item.IdentityRef()),
+			item.OriginKind(), formatNodeProfilesSuffix(item), formatNodePrivSuffix(item), rev)
+		writeSyncSourceLine(loc, w, item.SyncSource())
 	})
 }
 
-// RenderGetHost 输出单个主机详情。
+// RenderGetHost 输出单个主机详情（含可选 SyncSource）。
 func RenderGetHost(rt *clikit.Runtime, rev engine.Revision, item inventory.Host, jsonOut bool) int {
 	type view struct {
 		OK       bool            `json:"ok"`
 		Revision engine.Revision `json:"revision"`
 		Host     inventory.Host  `json:"host"`
 	}
+	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Host: item}, func(w io.Writer) {
 		_, _ = fmt.Fprintf(w, "host=%s endpoint=%s%s revision=%s\n", item.ID(), item.Endpoint(), formatHostAliasesSuffix(item), rev)
+		writeSyncSourceLine(loc, w, item.SyncSource())
 	})
 }
 
-// RenderGetIdentity 输出单个身份详情。
+// RenderGetIdentity 输出单个身份详情（含可选 SyncSource）。
 func RenderGetIdentity(rt *clikit.Runtime, rev engine.Revision, item inventory.Identity, jsonOut bool) int {
 	type view struct {
 		OK       bool               `json:"ok"`
 		Revision engine.Revision    `json:"revision"`
 		Identity inventory.Identity `json:"identity"`
 	}
+	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{OK: true, Revision: rev, Identity: item}, func(w io.Writer) {
 		_, _ = fmt.Fprintf(w, "identity=%s user=%s auth=%s revision=%s\n", item.ID(), item.User(), formatAuthSummary(item.Auth()), rev)
+		writeSyncSourceLine(loc, w, item.SyncSource())
 	})
 }
 
@@ -384,81 +421,5 @@ func formatAuthSummary(auth inventory.AuthMethod) string {
 		return v.Kind().String()
 	default:
 		return inventory.AuthMethodKindInvalid.String()
-	}
-}
-
-// RenderImportFormats 输出 `config formats` 支持的导入格式清单。
-func RenderImportFormats(rt *clikit.Runtime, formats []string, jsonOut bool) int {
-	type view struct {
-		OK      bool     `json:"ok"`
-		Formats []string `json:"formats"`
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, Formats: formats}, func(w io.Writer) {
-		if len(formats) == 0 {
-			_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIConfigNoFormats))
-			return
-		}
-		for _, f := range formats {
-			_, _ = fmt.Fprintf(w, "%s\n", f)
-		}
-	})
-}
-
-// RenderImportPlan 输出 `config import --plan` 预检报告。
-func RenderImportPlan(rt *clikit.Runtime, preview engine.ImportPreview, jsonOut bool) int {
-	rep := preview.Report()
-	type view struct {
-		OK           bool                   `json:"ok"`
-		BaseRevision engine.Revision        `json:"base_revision"`
-		Report       inventory.ImportReport `json:"report"`
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{OK: true, BaseRevision: preview.BaseRevision(), Report: rep}, func(w io.Writer) {
-		RenderImportReportText(loc, w, i18n.KeyCLIConfigImportLabelPlan, preview.BaseRevision(), false, rep)
-	})
-}
-
-// RenderImportApply 输出 `config import` 执行落盘报告。
-func RenderImportApply(rt *clikit.Runtime, res engine.ImportResult, jsonOut bool) int {
-	rep := res.Report()
-	type view struct {
-		OK         bool                                       `json:"ok"`
-		Applied    bool                                       `json:"applied"`
-		Revision   engine.Revision                            `json:"revision"`
-		Durability algebraic.Option[engine.DurabilityOutcome] `json:"durability,omitzero"`
-		Report     inventory.ImportReport                     `json:"report"`
-	}
-	loc := rt.Loc()
-	return rt.WriteResult(jsonOut, view{
-		OK: true, Applied: res.Applied(), Revision: res.Revision(), Durability: res.Durability(), Report: rep,
-	}, func(w io.Writer) {
-		RenderImportReportText(loc, w, i18n.KeyCLIConfigImportLabelImport, res.Revision(), res.Applied(), rep)
-	})
-}
-
-// RenderImportReportText 以双语文本渲染导入摘要、变更明细与双轨告警列表。
-func RenderImportReportText(loc *i18n.Localizer, w io.Writer, labelKey domi18n.MessageID, rev engine.Revision, applied bool, rep inventory.ImportReport) {
-	eff := clikit.EnsureLocalizer(loc)
-	_, _ = fmt.Fprintln(w, eff.T(
-		i18n.KeyCLIConfigImportSummary,
-		i18n.BoundStr("label", eff.T(labelKey)),
-		i18n.BoundStr("format", rep.SourceFormat),
-		i18n.BoundStr("revision", rev.String()),
-		i18n.Bool("applied", applied),
-		i18n.Int("add", rep.AddCount),
-		i18n.Int("unchanged", rep.UnchangedCount),
-		i18n.Int("conflict", rep.ConflictCount),
-		i18n.Int("warnings", len(rep.Warnings)),
-	))
-	for _, entry := range rep.Entries {
-		_, _ = fmt.Fprintf(w, "  [%s] %s/%s %s\n", entry.Action, entry.AssetKind, entry.AssetID, entry.Reason)
-	}
-	for _, warn := range rep.Warnings {
-		msgText := warn.Message()
-		if msg, ok := warn.LocalizedMessage().Get(); ok && msg.IsValid() {
-			msgText = eff.Render(msg)
-		}
-		_, _ = fmt.Fprintln(w, eff.T(i18n.KeyCLIConfigImportWarnLine, i18n.BoundStr("code", warn.Code()), i18n.BoundStr("subject", warn.Subject()), i18n.BoundStr("message", msgText)))
 	}
 }

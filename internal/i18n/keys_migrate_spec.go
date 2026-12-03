@@ -73,6 +73,7 @@ const (
 	KeyMigrateTransformIgnoredMCPField       domi18n.MessageID = "migrate.transform.ignored_mcp_field"          // 忽略旧版 mcp 细粒度超时警告
 	KeyMigrateTransformIgnoredUnknownField   domi18n.MessageID = "migrate.transform.ignored_unknown_field"      // 忽略旧版未知字段警告
 	KeyMigrateTransformIgnoredAuditLog       domi18n.MessageID = "migrate.transform.ignored_audit_log"          // 旧 guardrail.audit_log 原位保留不带入 v2 警告
+	KeyMigrateTransformIgnoredCanonicalize   domi18n.MessageID = "migrate.transform.ignored_canonicalize"       // 忽略已移除的旧版 canonicalize_* 选项并提示迁移至 dns.search_domains
 	KeyMigrateTransformFingerprintDerived    domi18n.MessageID = "migrate.transform.fingerprint_derived"        // 本地成功补算公钥指纹提示
 	KeyMigrateTransformInvalidRef            domi18n.MessageID = "migrate.transform.invalid_ref"                // 实体引用了未定义资产或存储
 	KeyMigrateTransformAmbiguousRef          domi18n.MessageID = "migrate.transform.ambiguous_ref"              // 实体引用了跨旧定义共享的歧义别名

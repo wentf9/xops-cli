@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -155,7 +156,7 @@ func buildDAGStubNode(
 	return inventory.NewNode(inventory.NodeSpec{
 		ID:          nid,
 		HostRef:     dummyHost,
-		IdentityRef: dummyIdent,
+		IdentityRef: algebraic.Some(dummyIdent),
 		Aliases:     aliases,
 		Proxy:       proxyRoute,
 		Options:     optsLayer,

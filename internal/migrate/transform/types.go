@@ -53,7 +53,7 @@ const (
 	IncompatPlaybookSudoCopy IncompatCategory = "playbook_sudo_copy"
 	// IncompatPlaybookHostsTarget 表示旧 Playbook targets.hosts 缺少配置上下文或未匹配任何托管节点。
 	IncompatPlaybookHostsTarget IncompatCategory = "playbook_hosts_target"
-	// IncompatIgnoredField 表示非阻断忽略项（cache_ttl、旧 mcp 细粒度内部超时、未知字段或不支持的 prompt_pattern）。
+	// IncompatIgnoredField 表示非阻断忽略项（cache_ttl、canonicalize_*、旧 mcp 超时、未知字段或不支持的 prompt_pattern）。
 	IncompatIgnoredField IncompatCategory = "ignored_field"
 	// IncompatInvalidReference 表示旧实体引用了未定义资产/存储，或字段取值无法无损表达为合法 v2 实体。
 	IncompatInvalidReference IncompatCategory = "invalid_reference"

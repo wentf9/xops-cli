@@ -43,6 +43,7 @@ type Model struct {
 	theme                tuitheme.Theme
 	actions              chan<- actionRequest
 	inventoryRev         string
+	defaultIdentity      string
 	hosts                []HostItem
 	selectedHost         int
 	selectedNodes        map[string]bool
@@ -166,6 +167,7 @@ func (m Model) loc() *i18n.Localizer { return m.catalog.For(resolveLocale(m.loca
 // ActiveView / FilterQuery / GateHalted / HasUnknownOutcome / PendingTakeover 等提供只读状态访问器。
 func (m Model) ActiveView() ViewKind                                { return m.activeView }
 func (m Model) FilterQuery() string                                 { return m.filterQuery }
+func (m Model) DefaultIdentity() string                             { return m.defaultIdentity }
 func (m Model) GateHalted() bool                                    { return m.gateHalted }
 func (m Model) HasUnknownOutcome() bool                             { return m.hasUnknownOut }
 func (m Model) MetricsActive() bool                                 { return m.metricsActive }

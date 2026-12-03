@@ -7,8 +7,8 @@ import (
 
 // 旧版 OpenSSH 全部 57 项规范 snake_case 键常量
 // （核验自 feat/openssh-compatibility:core/ssh/ssh_options.go：
-// 53 项 ssh_options 登记项（全量 53 项 v2 均支持，含 5 项 canonicalize_*）+
-// 4 项目标级指令（port/user/hostname/proxy_jump），合计 57 项均已完全支持）。
+// 53 项 ssh_options 登记项（其中 48 项 v2 支持，5 项 canonicalize_* 已在 ADR-021 移除并在迁移期降级为非阻塞忽略告警）+
+// 4 项目标级指令（port/user/hostname/proxy_jump），合计 57 项旧版识别项，其中 52 项 v2 原生支持）。
 const (
 	OptionControlMaster                = "control_master"
 	OptionControlPath                  = "control_path"
@@ -99,11 +99,11 @@ func AllLegacySSHOptionSpecs() []SSHOptionSpec {
 		{CanonicalKey: OptionGlobalKnownHostsFile, OpenSSHName: "GlobalKnownHostsFile", SupportedInV2: true},
 		{CanonicalKey: OptionHashKnownHosts, OpenSSHName: "HashKnownHosts", SupportedInV2: true},
 		{CanonicalKey: OptionVerifyHostKeyDNS, OpenSSHName: "VerifyHostKeyDNS", SupportedInV2: true},
-		{CanonicalKey: OptionCanonicalizeHostname, OpenSSHName: "CanonicalizeHostname", SupportedInV2: true, Canonicalize: true},
-		{CanonicalKey: OptionCanonicalDomains, OpenSSHName: "CanonicalDomains", SupportedInV2: true, Canonicalize: true},
-		{CanonicalKey: OptionCanonicalizeMaxDots, OpenSSHName: "CanonicalizeMaxDots", SupportedInV2: true, Canonicalize: true},
-		{CanonicalKey: OptionCanonicalizeFallbackLocal, OpenSSHName: "CanonicalizeFallbackLocal", SupportedInV2: true, Canonicalize: true},
-		{CanonicalKey: OptionCanonicalizePermittedCNAMEs, OpenSSHName: "CanonicalizePermittedCNAMEs", SupportedInV2: true, Canonicalize: true},
+		{CanonicalKey: OptionCanonicalizeHostname, OpenSSHName: "CanonicalizeHostname", SupportedInV2: false, Canonicalize: true},
+		{CanonicalKey: OptionCanonicalDomains, OpenSSHName: "CanonicalDomains", SupportedInV2: false, Canonicalize: true},
+		{CanonicalKey: OptionCanonicalizeMaxDots, OpenSSHName: "CanonicalizeMaxDots", SupportedInV2: false, Canonicalize: true},
+		{CanonicalKey: OptionCanonicalizeFallbackLocal, OpenSSHName: "CanonicalizeFallbackLocal", SupportedInV2: false, Canonicalize: true},
+		{CanonicalKey: OptionCanonicalizePermittedCNAMEs, OpenSSHName: "CanonicalizePermittedCNAMEs", SupportedInV2: false, Canonicalize: true},
 		{CanonicalKey: OptionIdentityFile, OpenSSHName: "IdentityFile", SupportedInV2: true, MultiValue: true},
 		{CanonicalKey: OptionCertificateFile, OpenSSHName: "CertificateFile", SupportedInV2: true, MultiValue: true},
 		{CanonicalKey: OptionIdentityAgent, OpenSSHName: "IdentityAgent", SupportedInV2: true},

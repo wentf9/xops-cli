@@ -63,7 +63,7 @@ func TestE2E_CompiledBinarySCPAndSFTP(t *testing.T) {
 	// 1. sftp write + read + stat + ls 单步命令。
 	stdout, stderr, code, err := runCompiledXops(
 		binPath, iso.env, strings.NewReader("hello-sftp-v2"),
-		"sftp", "write", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"sftp", "write", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--create-parents", "127.0.0.1", "/srv/hello.txt",
 	)
@@ -72,7 +72,7 @@ func TestE2E_CompiledBinarySCPAndSFTP(t *testing.T) {
 	}
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, nil,
-		"sftp", "read", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"sftp", "read", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"127.0.0.1", "/srv/hello.txt",
 	)
@@ -84,7 +84,7 @@ func TestE2E_CompiledBinarySCPAndSFTP(t *testing.T) {
 	shellIn := strings.NewReader("pwd\nls /srv\ncat /srv/hello.txt\nlpwd\nlls\nexit\n")
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, shellIn,
-		"sftp", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"sftp", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"127.0.0.1",
 	)
@@ -103,7 +103,7 @@ func TestE2E_CompiledBinarySCPAndSFTP(t *testing.T) {
 	}
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, nil,
-		"scp", "-F", "none", "-P", portStr, "-i", keyPath,
+		"scp", "-P", portStr, "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"--symlink-policy", "follow_operator_source",
 		srcLocal, "deploy@127.0.0.1:/srv/up.txt",
@@ -113,7 +113,7 @@ func TestE2E_CompiledBinarySCPAndSFTP(t *testing.T) {
 	}
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, nil,
-		"scp", "-F", "none", "-P", portStr, "-i", keyPath,
+		"scp", "-P", portStr, "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"--local-root", xferDir,
 		"deploy@127.0.0.1:/srv/up.txt", "down.txt",
@@ -143,7 +143,7 @@ func TestE2E_CompiledBinaryTunnelLocalForward(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath,
-		"tunnel", "--json", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"tunnel", "--json", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-L", "127.0.0.1:0:10.99.0.1:8080", "127.0.0.1",
 	)
@@ -211,7 +211,7 @@ func TestE2E_CompiledBinaryMuxDaemonReuseAndFinitePersist(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	daemonCmd := exec.CommandContext(ctx, binPath,
-		"mux", "daemon", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"mux", "daemon", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "ControlPersist=30s", "-S", sockPath, "127.0.0.1",
 	)
@@ -235,7 +235,7 @@ func TestE2E_CompiledBinaryMuxDaemonReuseAndFinitePersist(t *testing.T) {
 	// 1. mux check 报告存活。
 	stdout, stderr, code, err := runCompiledXops(
 		binPath, iso.env, nil,
-		"mux", "check", "-F", "none", "-p", portStr, "-l", "deploy", "-S", sockPath, "127.0.0.1",
+		"mux", "check", "-p", portStr, "-l", "deploy", "-S", sockPath, "127.0.0.1",
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, "master running") {
 		terminateChildOnEarlyFailure(daemonCmd, cancel)
@@ -247,7 +247,7 @@ func TestE2E_CompiledBinaryMuxDaemonReuseAndFinitePersist(t *testing.T) {
 	dialsBefore := srv.dialCount.Load()
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, nil,
-		"ssh", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"ssh", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ControlMaster=auto", "-o", "ControlPath="+sockPath,
 		"127.0.0.1", "via-mux-daemon",
@@ -266,7 +266,7 @@ func TestE2E_CompiledBinaryMuxDaemonReuseAndFinitePersist(t *testing.T) {
 	// 3. mux exit 优雅终止守护进程并验证退出码 0。
 	stdout, stderr, code, err = runCompiledXops(
 		binPath, iso.env, nil,
-		"mux", "exit", "-F", "none", "-p", portStr, "-l", "deploy", "-S", sockPath, "127.0.0.1",
+		"mux", "exit", "-p", portStr, "-l", "deploy", "-S", sockPath, "127.0.0.1",
 	)
 	if err != nil || code != 0 {
 		terminateChildOnEarlyFailure(daemonCmd, cancel)
@@ -282,7 +282,7 @@ func TestE2E_CompiledBinaryMuxDaemonReuseAndFinitePersist(t *testing.T) {
 	idleCtx, idleCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer idleCancel()
 	idleCmd := exec.CommandContext(idleCtx, binPath,
-		"mux", "daemon", "-F", "none", "-p", portStr, "-l", "deploy", "-i", keyPath,
+		"mux", "daemon", "-p", portStr, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ControlPersist=1s", "-S", idleSock, "127.0.0.1",
 	)

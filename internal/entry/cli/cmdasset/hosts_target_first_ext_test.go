@@ -76,10 +76,6 @@ func (s *targetFirstStub) ResolveAssetRef(_ context.Context, kind engine.AssetKi
 	return res, rev, nil
 }
 
-func (s *targetFirstStub) ListOpenSSHVirtualHosts(_ context.Context) ([]engine.OpenSSHVirtualHost, error) {
-	return nil, nil
-}
-
 func (s *targetFirstStub) ResolveSelection(_ context.Context, _ engine.SelectionRequest) (res engine.SelectionResult, err error) {
 	if s.selErr != nil {
 		return res, s.selErr
@@ -101,12 +97,12 @@ func newTargetFirstFixture(t *testing.T, shareHost bool) (*clikit.Runtime, *targ
 	n1ID, _ := inventory.ParseNodeID("n1")
 	n1Al, _ := inventory.ParseAlias("n1-alias")
 	n1, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: n1ID, HostRef: hID, IdentityRef: idID, Aliases: []inventory.Alias{n1Al}, Origin: inventory.NewOriginManaged(),
+		ID: n1ID, HostRef: hID, IdentityRef: algebraic.Some(idID), Aliases: []inventory.Alias{n1Al}, Origin: inventory.NewOriginManaged(),
 	})
 	nodes := []inventory.Node{n1}
 	if shareHost {
 		n2ID, _ := inventory.ParseNodeID("n2")
-		n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+		n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 		nodes = append(nodes, n2)
 	}
 	g, err := inventory.NewGraph(inventory.GraphSpec{

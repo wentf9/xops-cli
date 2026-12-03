@@ -96,6 +96,11 @@ func assertMCPSandboxAdHocAndImportLocks(t *testing.T, ctx context.Context, host
 	}); !isErrWithKey(err, gate.ErrAuthorizationDenied, domi18n.KeyUCInvImportFileForbidden) {
 		t.Fatalf("MCP ApplyImport(FollowIncludes) 期望 KeyUCInvImportFileForbidden，实际=%v", err)
 	}
+	if _, err := mcpSvc.PlanImport(ctx, ucinv.ImportSourceRequest{
+		Format: "openssh", Reader: strings.NewReader("a,10.0.0.1,22,ops\n"), SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
+	}); !isErrWithKey(err, gate.ErrAuthorizationDenied, domi18n.KeyUCInvImportFileForbidden) {
+		t.Fatalf("MCP PlanImport(SymlinkFollowOperatorSource) 期望 KeyUCInvImportFileForbidden，实际=%v", err)
+	}
 	scope, _ := inventory.NewSyncScope("openssh", "stream-src")
 	if _, err := mcpSvc.PlanImport(ctx, ucinv.ImportSourceRequest{
 		Format: "openssh", Reader: strings.NewReader("a,10.0.0.1,22,ops\n"),
@@ -480,4 +485,87 @@ func mustParseIdentityID(t *testing.T, raw string) inventory.IdentityID {
 		t.Fatalf("ParseIdentityID(%q): %v", raw, err)
 	}
 	return id
+}
+
+// TestADR021_R_B10_RememberNoDefaultIdentityFallback 验证 R-B10 记忆入库身份保真契约：
+//  1. 即使存在 Graph.DefaultIdentity，当 req.Profiles 均未声明 IdentityRef 且未提供显式 User/Auth 时，
+//     RememberTarget 必须严格失败关闭返回 inventory.ErrMissingAssetRef（KeyInventoryNodeNoEffectiveIdentity），绝不隐式回落 DefaultIdentity；
+//  2. 传入 Profiles + 显式 User 但 Auth==nil 时必须拒绝（KeyUCInvRememberAuthForbidden），绝不静默丢弃 User；
+//  3. 传入无 IdentityRef 的 Profile 同时显式提供 User + 安全 Auth 时，准确落盘 Node.Profiles=[pNoIdent] + Node.IdentityRef=Some(新身份)，绝不误绑 DefaultIdentity；
+//  4. Profiles 多模板中后续模板声明 IdentityRef 时可跳过无身份模板正常继承，且显式 ExistingIdentityRef 仍可显式复用默认身份。
+func TestADR021_R_B10_RememberNoDefaultIdentityFallback(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	h := newInvHarness(t, nil)
+
+	idDef := mustIdentWithAuth(t, "id-def-forbid", "ops-default", mustAgentAuth(t))
+	idProf := mustIdentWithAuth(t, "id-prof-bound", "deploy-prof", mustAgentAuth(t))
+	mustCreateIdentity(t, h.svc, idDef)
+	mustCreateIdentity(t, h.svc, idProf)
+	if _, err := h.svc.SetDefaultIdentity(ctx, ucinv.SetDefaultIdentityRequest{IdentityID: algebraic.Some(idDef.ID())}); err != nil {
+		t.Fatalf("SetDefaultIdentity: %v", err)
+	}
+
+	pNoIdent := mustNewProfile(t, inventory.ProfileSpec{
+		ID:      mustParseProfileID(t, "p-no-ident"),
+		Options: option.UnsetOptionLayer().WithServerAliveCountMax(4),
+	})
+	pWithIdent := mustNewProfile(t, inventory.ProfileSpec{
+		ID:          mustParseProfileID(t, "p-with-ident"),
+		IdentityRef: algebraic.Some(idProf.ID()),
+	})
+	mustCreateProfile(t, h.svc, pNoIdent)
+	mustCreateProfile(t, h.svc, pWithIdent)
+
+	adHocOrig, _ := inventory.NewOriginAdHoc(algebraic.None[inventory.NodeID]())
+	ep1, _ := netaddr.ParseEndpoint("10.61.0.1:22")
+	uAlice, _ := option.ParseUsername("alice")
+
+	// 1. 无 IdentityRef 的 Profile + 存在 DefaultIdentity -> 严禁回落 DefaultIdentity，失败关闭返回 ErrMissingAssetRef。
+	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHocOrig,
+		Endpoint: ep1, Profiles: []inventory.ProfileID{pNoIdent.ID()},
+	}); !isErrWithKey(err, inventory.ErrMissingAssetRef, domi18n.KeyInventoryNodeNoEffectiveIdentity) {
+		t.Fatalf("无 IdentityRef 模板不得隐式回落 DefaultIdentity，期望 KeyInventoryNodeNoEffectiveIdentity，实际=%v", err)
+	}
+
+	// 2. 传 Profiles + 显式 User 但 Auth==nil -> 必须拒绝，严禁静默丢弃 User。
+	if _, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHocOrig,
+		Endpoint: ep1, Profiles: []inventory.ProfileID{pWithIdent.ID()}, User: uAlice,
+	}); !isErrWithKey(err, ucinv.ErrInvalidRequest, domi18n.KeyUCInvRememberAuthForbidden) {
+		t.Fatalf("Profiles + User + Auth==nil 期望 KeyUCInvRememberAuthForbidden，实际=%v", err)
+	}
+
+	// 3. 无 IdentityRef 模板 + 显式 User(alice) + AuthAgent -> 精确绑定 Profiles=[pNoIdent] 与新建 alice 身份。
+	resExplicit, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHocOrig,
+		NodeID: algebraic.Some(mustParseNodeID(t, "rem-alice-prof")), Endpoint: ep1,
+		Profiles: []inventory.ProfileID{pNoIdent.ID()}, User: uAlice, Auth: mustAgentAuth(t),
+	})
+	if err != nil || !resExplicit.IsValid() || resExplicit.Identity().User().String() != "alice" ||
+		resExplicit.Identity().ID().Equal(idDef.ID()) || !resExplicit.Node().IdentityRef().IsSome() ||
+		len(resExplicit.Node().Profiles()) != 1 || !resExplicit.Node().Profiles()[0].Equal(pNoIdent.ID()) {
+		t.Fatalf("无 IdentityRef 模板带显式 User/Auth 记忆入库失配: res=%+v err=%v", resExplicit, err)
+	}
+
+	// 4. 多模板 [pNoIdent, pWithIdent] 跳过无身份模板继承 pWithIdent；显式 ExistingIdentityRef 仍允许复用 idDef。
+	ep2, _ := netaddr.ParseEndpoint("10.61.0.2:22")
+	resSecond, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHocOrig,
+		NodeID: algebraic.Some(mustParseNodeID(t, "rem-second-prof")), Endpoint: ep2,
+		Profiles: []inventory.ProfileID{pNoIdent.ID(), pWithIdent.ID()},
+	})
+	if err != nil || !resSecond.IsValid() || resSecond.Node().IdentityRef().IsSome() || !resSecond.Identity().ID().Equal(idProf.ID()) {
+		t.Fatalf("多模板继承后续含 IdentityRef 模板失配: res=%+v err=%v", resSecond, err)
+	}
+	ep3, _ := netaddr.ParseEndpoint("10.61.0.3:22")
+	resRef, err := h.svc.RememberTarget(ctx, ucinv.RememberTargetRequest{
+		ExplicitCLI: true, HostKeyVerified: true, Origin: adHocOrig,
+		NodeID: algebraic.Some(mustParseNodeID(t, "rem-explicit-ref")), Endpoint: ep3,
+		Profiles: []inventory.ProfileID{pNoIdent.ID()}, ExistingIdentityRef: algebraic.Some(idDef.ID()),
+	})
+	if err != nil || !resRef.IsValid() || !resRef.Identity().ID().Equal(idDef.ID()) || !resRef.Node().IdentityRef().IsSome() {
+		t.Fatalf("显式 ExistingIdentityRef 复用失配: res=%+v err=%v", resRef, err)
+	}
 }

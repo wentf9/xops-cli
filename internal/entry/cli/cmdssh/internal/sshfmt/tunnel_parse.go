@@ -84,7 +84,7 @@ func parseTunnelShortCluster(cur *clikit.FlagCursor, cluster string, out *Tunnel
 		if out.Diag.ApplyShortFlag(ch) {
 			continue
 		}
-		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.CLIOpts, &out.Common.ConfigFile); ok || err != nil {
+		if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.CLIOpts); ok || err != nil {
 			if err != nil || consumedRest {
 				return err
 			}

@@ -128,6 +128,8 @@ func lookupMigrate(id string) string {
 		return "unknown legacy field {field} in {section} will not be carried over to v2"
 	case "migrate.transform.ignored_audit_log":
 		return "legacy guardrail.audit_log={path} is kept in place and omitted in v2 to keep the new audit hash chain isolated"
+	case "migrate.transform.ignored_canonicalize":
+		return "legacy ssh_options {option} in {section} is ignored in v2; configure top-level dns.search_domains instead"
 	case "migrate.transform.fingerprint_derived":
 		return "derived key_fingerprint {fingerprint} for identity {identity} from {source}"
 	case "migrate.transform.invalid_ref":
@@ -259,6 +261,7 @@ func errorKeysMigrate() []string {
 		"migrate.transform.ignored_mcp_field",
 		"migrate.transform.ignored_unknown_field",
 		"migrate.transform.ignored_audit_log",
+		"migrate.transform.ignored_canonicalize",
 		"migrate.transform.fingerprint_derived",
 		"migrate.transform.invalid_ref",
 		"migrate.transform.ambiguous_ref",

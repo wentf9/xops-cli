@@ -33,7 +33,6 @@ func RunSSH(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return runSSHBackground(ctx, rt, parsed, parsed.CLIOptions.BatchMode().OrElse(false), jsonOut)
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
-		ConfigFile: parsed.ConfigFile,
 		DNSServers: parsed.DNSServers,
 		Policy:     parsed.Policy,
 	})
@@ -86,10 +85,10 @@ func runSSHConfigDump(
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
 	resolved, _, err := resolveFn(ctx, engine.ResolveTargetRequest{
-		Target:              parsed.TargetSpec,
-		CLIOptions:          cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          parsed.TargetSpec,
+		CLIOptions:      cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		return rt.Fail(clikit.ExitSSHError, jsonOut, err)
@@ -113,10 +112,10 @@ func runSSHStdioForward(ctx context.Context, rt *clikit.Runtime, runner clikit.S
 	outcome, runErr := compat.RunStdioForward(ctx, engine.StdioForwardRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          parsed.TargetSpec,
-				CLIOptions:          parsed.CLIOptions,
-				AllowDNSResolve:     true,
-				AllowFullAdHocTier4: true,
+				TargetSpec:      parsed.TargetSpec,
+				CLIOptions:      parsed.CLIOptions,
+				AllowDNSResolve: true,
+				AllowAdHocRules: true,
 			},
 		},
 		TargetTemplate: parsed.StdioForward,
@@ -252,7 +251,7 @@ func runFallbackSSHSession(
 		TargetSpec:           launch.rc.TargetSpec,
 		CLIOptions:           launch.rc.CLIOptions,
 		AllowDNSResolve:      true,
-		AllowFullAdHocTier4:  true,
+		AllowAdHocRules:      true,
 		CommandArgs:          parsed.CommandArgs,
 		Stdin:                rt.Stdin,
 		Stdout:               stdout,
@@ -313,7 +312,7 @@ func runFallbackPrivilegedSSHSession(
 		TargetSpec:           launch.rc.TargetSpec,
 		CLIOptions:           launch.rc.CLIOptions,
 		AllowDNSResolve:      true,
-		AllowFullAdHocTier4:  true,
+		AllowAdHocRules:      true,
 		Stdin:                rt.Stdin,
 		Stdout:               stdout,
 		Stderr:               stderr,
@@ -355,7 +354,7 @@ func runPolicyActivatedSSHSession(
 		TargetSpec:                  launch.rc.TargetSpec,
 		CLIOptions:                  launch.rc.CLIOptions,
 		AllowDNSResolve:             true,
-		AllowFullAdHocTier4:         true,
+		AllowAdHocRules:             true,
 		Policy:                      algebraic.Some(launch.policy),
 		Subsystem:                   subsystem,
 		CommandArgs:                 cmdArgs,

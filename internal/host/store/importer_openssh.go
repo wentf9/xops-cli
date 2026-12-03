@@ -23,9 +23,10 @@ import (
 const openSSHFormatName = "openssh"
 
 // OpenSSHImporter 实现 ports.FileFormatImporter（Import + ImportFile），复用 internal/host/openssh
-// 纯离线只读内核将 OpenSSH ssh_config(5) 转换为格式无关 inventory.ImportBundle（ADR-021 §5.5 / R-B8）：
+// 纯离线只读内核将 OpenSSH ssh_config(5) 转换为格式无关 inventory.ImportBundle（ADR-021 §5.5 / R-B8 / R-B9）：
 //   - 流式 Import 100% 零磁盘访问，sourceName 非空时附带 SyncSource，为空时保持 SyncSource=None 适配无作用域 AddOnly；
-//   - 离线文件 ImportFile 仅在显式注入 ReadFS 时启用（支持 FollowIncludes 跨文件诊断聚合与根作用域 SourceKey）；
+//   - 离线文件 ImportFile 仅在显式注入 ReadFS 时启用（支持 FollowIncludes 跨文件诊断聚合与根作用域 SourceKey，
+//     并按单次请求严格执行 opts.SymlinkPolicy() 覆盖根文件与全部递归 Include 读取）；
 //     未注入 ReadFS（如 MCP 沙箱）严格失败关闭返回包装 ports.ErrUnsupported 的错误；
 //   - 全部节点产出 OriginManaged（零 OriginOpenSSHDerived），为裸 IP 重映射 ssh-<8hex> 与普通主机保持确定性 ExternalID；
 //   - 空源（0 可导入节点）恒失败关闭，严禁静默产出空包导致同步清空资产。
@@ -44,11 +45,10 @@ type OpenSSHImporter struct {
 	scopedFS         ports.ScopedRootFS
 	homeDir          string
 	includeBaseDir   algebraic.Option[pathalg.LocalDir]
-	symlinkPolicy    pathalg.SymlinkPolicy
 	valid            bool
 }
 
-// NewOpenSSHImporter 校验字节/递归上限、可选 LocalIdentity/DefaultUser/IncludeBaseDir 与软链策略后构造 OpenSSHImporter。
+// NewOpenSSHImporter 校验字节/递归上限及可选 LocalIdentity/DefaultUser/IncludeBaseDir 后构造 OpenSSHImporter。
 func NewOpenSSHImporter(spec OpenSSHImporterSpec) (*OpenSSHImporter, error) {
 	maxBytes, err := normalizeBoundedLimit(spec.MaxImportBytes, defaultMaxImportBytes, maxAllowedImportBytes, "MaxImportBytes")
 	if err != nil {
@@ -69,7 +69,6 @@ func NewOpenSSHImporter(spec OpenSSHImporterSpec) (*OpenSSHImporter, error) {
 		scopedFS:         spec.ScopedFS,
 		homeDir:          strings.TrimSpace(spec.HomeDir),
 		includeBaseDir:   spec.IncludeBaseDir,
-		symlinkPolicy:    spec.SymlinkPolicy,
 		valid:            true,
 	}, nil
 }
@@ -83,9 +82,6 @@ func validateOpenSSHFileSpecOptions(spec OpenSSHImporterSpec) error {
 	}
 	if base, ok := spec.IncludeBaseDir.Get(); ok && !base.IsValid() {
 		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "IncludeBaseDir"))
-	}
-	if !spec.SymlinkPolicy.IsValid() {
-		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "SymlinkPolicy"))
 	}
 	if err := validateOptionalBoundedLimit64(spec.MaxTotalBytes, maxAllowedOpenSSHTotalBytes, "MaxTotalBytes"); err != nil {
 		return err
@@ -126,7 +122,8 @@ func (i *OpenSSHImporter) Import(ctx context.Context, sourceName string, r io.Re
 	return i.convertParsedResult(syncKey, algebraic.None[pathalg.LocalSourcePath](), parsed)
 }
 
-// ImportFile 离线只读解析本机 OpenSSH 配置文件（支持可选递归 Include 与跨文件诊断聚合）；
+// ImportFile 离线只读解析本机 OpenSSH 配置文件（支持可选递归 Include 与跨文件诊断聚合，
+// 并按请求级 opts.SymlinkPolicy() 校验根文件及全部递归 Include 文件读取）；
 // 未注入 OperatorReadFS 时严格失败关闭返回包装 ports.ErrUnsupported 的错误。
 func (i *OpenSSHImporter) ImportFile(
 	ctx context.Context,
@@ -143,7 +140,7 @@ func (i *OpenSSHImporter) ImportFile(
 		LocalIdentity:    i.localIdentity,
 		ReadFS:           i.readFS,
 		ScopedFS:         i.scopedFS,
-		SymlinkPolicy:    i.symlinkPolicy,
+		SymlinkPolicy:    opts.SymlinkPolicy(),
 		FollowIncludes:   opts.FollowIncludes(),
 		MaxFileBytes:     i.fileMaxBytes,
 		MaxTotalBytes:    i.maxTotalBytes,

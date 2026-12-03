@@ -29,7 +29,7 @@ func TestNodeForm_EditUnlockIDLiveDerivedSyncAndProbeDirty(t *testing.T) {
 	ident, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idID, User: user, Auth: auth})
 
 	gwID, _ := inventory.ParseNodeID("bastion")
-	gwNode, _ := inventory.NewNode(inventory.NodeSpec{ID: gwID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+	gwNode, _ := inventory.NewNode(inventory.NodeSpec{ID: gwID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 	nID, _ := inventory.ParseNodeID("root-10.0.0.1-10039")
 	pj, _ := option.ParseProxyJump("bastion")
 	// 单独独占 Host 与 Identity 以便验证派生 ID 同步。
@@ -38,7 +38,7 @@ func TestNodeForm_EditUnlockIDLiveDerivedSyncAndProbeDirty(t *testing.T) {
 	idSoloID, _ := inventory.ParseIdentityID("id-solo")
 	idSolo, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idSoloID, User: user, Auth: auth})
 	node, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: nID, HostRef: hSoloID, IdentityRef: idSoloID, Proxy: pj, Origin: inventory.NewOriginManaged(),
+		ID: nID, HostRef: hSoloID, IdentityRef: algebraic.Some(idSoloID), Proxy: pj, Origin: inventory.NewOriginManaged(),
 	})
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{host, hSolo}, Identities: []inventory.Identity{ident, idSolo}, Nodes: []inventory.Node{gwNode, node},

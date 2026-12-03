@@ -99,6 +99,15 @@ func applyIdentityFlagValue(name, val, rawTok string, f *IdentityUpsertFlags) er
 
 // BuildIdentityMutationRequest 校验身份参数并构造不可变 engine.IdentityMutationRequest。
 func BuildIdentityMutationRequest(f IdentityUpsertFlags) (engine.IdentityMutationRequest, error) {
+	return BuildIdentityMutationRequestWithSyncSource(f, algebraic.None[inventory.SyncSource]())
+}
+
+// BuildIdentityMutationRequestWithSyncSource 校验身份参数并透传既有 SyncSource（供 update-identity 保留同步来源），
+// 构造不可变 engine.IdentityMutationRequest。
+func BuildIdentityMutationRequestWithSyncSource(
+	f IdentityUpsertFlags,
+	syncSource algebraic.Option[inventory.SyncSource],
+) (engine.IdentityMutationRequest, error) {
 	id, err := inventory.ParseIdentityID(f.IDRaw)
 	if err != nil {
 		return engine.IdentityMutationRequest{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--id"), i18n.BoundStr("value", f.IDRaw))
@@ -115,7 +124,9 @@ func BuildIdentityMutationRequest(f IdentityUpsertFlags) (engine.IdentityMutatio
 	if err != nil {
 		return engine.IdentityMutationRequest{}, err
 	}
-	ident, err := inventory.NewIdentity(inventory.IdentitySpec{ID: id, User: user, Auth: auth, Description: f.Desc, Tags: f.Tags})
+	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
+		ID: id, User: user, Auth: auth, Description: f.Desc, Tags: f.Tags, SyncSource: syncSource,
+	})
 	if err != nil {
 		return engine.IdentityMutationRequest{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
 	}

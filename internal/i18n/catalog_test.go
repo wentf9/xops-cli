@@ -392,19 +392,32 @@ func assertHelpTextValid(t *testing.T, locale string, id domi18n.MessageID, text
 func assertCLIHelpFlagCoverage(t *testing.T, locale string, loc *Localizer) {
 	t.Helper()
 	rootText := loc.T(KeyCLIHelpRoot)
-	if !strings.Contains(rootText, "--ssh-config") || !strings.Contains(rootText, "'--'") {
-		t.Errorf("%s cli.help.root 缺少 --ssh-config 或 --lang 位置说明", locale)
+	if !strings.Contains(rootText, "--dns-server") || !strings.Contains(rootText, "'--'") {
+		t.Errorf("%s cli.help.root 缺少 --dns-server 或 --lang 位置说明", locale)
 	}
-	muxText := loc.T(KeyCLIHelpMux)
-	for _, token := range []string{"check|status", "-L / -R / -D / -w", "--tun-mode <mode>"} {
-		if !strings.Contains(muxText, token) {
-			t.Errorf("%s cli.help.mux 缺少 %q", locale, token)
+	assertHelpTokensAbsent(t, locale, "cli.help.root", rootText, "--ssh-config", "-F,")
+	assertHelpTokensPresent(t, locale, "cli.help.mux", loc.T(KeyCLIHelpMux), "check|status", "-L / -R / -D / -w", "--tun-mode <mode>")
+	assertHelpTokensPresent(t, locale, "cli.help.sftp", loc.T(KeyCLIHelpSFTP), "--symlink-policy <policy>", "--no-history")
+	assertHelpTokensPresent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "52")
+	assertHelpTokensAbsent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "--ssh-config", "57")
+	assertHelpTokensPresent(t, locale, "cli.help.config", loc.T(KeyCLIHelpConfig), "--follow-includes", "--sync", "--prune", "--sync-source")
+	assertHelpTokensPresent(t, locale, "cli.help.hosts", loc.T(KeyCLIHelpHosts), "quick-add", "profiles", "set-default-identity", "--profile", "--profiles")
+}
+
+func assertHelpTokensPresent(t *testing.T, locale, key, text string, tokens ...string) {
+	t.Helper()
+	for _, token := range tokens {
+		if !strings.Contains(text, token) {
+			t.Errorf("%s %s 缺少 %q", locale, key, token)
 		}
 	}
-	sftpHelp := loc.T(KeyCLIHelpSFTP)
-	for _, token := range []string{"--symlink-policy <policy>", "--no-history"} {
-		if !strings.Contains(sftpHelp, token) {
-			t.Errorf("%s cli.help.sftp 缺少 %q", locale, token)
+}
+
+func assertHelpTokensAbsent(t *testing.T, locale, key, text string, tokens ...string) {
+	t.Helper()
+	for _, token := range tokens {
+		if strings.Contains(text, token) {
+			t.Errorf("%s %s 不得残留已移除选项 %q", locale, key, token)
 		}
 	}
 }
@@ -445,9 +458,18 @@ func assertM2SampleErrorRendering(t *testing.T, enLoc, zhLoc *Localizer) {
 		EF(Sentinel(KeySFTPSyntax), KeySFTPPasteTooLarge, Int("max", 65536)),
 		EF(Sentinel(KeySFTPSyntax), KeySFTPGlobLimitExceeded, BoundStr("pattern", "*.log"), Int("max", 1000)),
 		E(KeySFTPRemoteExecNotStarted, BoundStr("phase", "dial"), BoundStr("code", "auth_failed")),
-		E(KeyTUIErrNodeReadOnly, BoundStr("target", "ssh-alias"), Str("origin", "openssh")),
+		E(KeyTUIErrNodeReadOnly, BoundStr("target", "host-1"), Str("origin", "host")),
 		Wrap(E(KeyTUIErrBatchTagEmpty), KeyTUIErrBatchTag),
 		Wrap(E(KeyTUIErrDockerListUnsupported), KeyTUIErrDockerList, BoundStr("target", "app-01")),
+		EF(Sentinel(KeyCLIUsage), KeyCLIConfigImportPruneRequiresSync),
+		EF(Sentinel(KeyCLIUsage), KeyCLIConfigImportFollowIncludesNeedsFile),
+		EF(Sentinel(KeyCLIUsage), KeyCLIConfigImportSyncSourceRequired),
+		EF(Sentinel(KeyCLIUsage), KeyCLIHostsDefaultIdentityUsage),
+		EF(Sentinel(KeyCLIUsage), KeyCLIHostsQuickAddMissingTarget),
+		EF(Sentinel(KeyCLIUsage), KeyCLIHostsQuickAddInvalidTarget, BoundStr("target", "bad://host")),
+		EF(Sentinel(KeyCLIUsage), KeyCLIHostsQuickAddIdentityConflict),
+		EF(Sentinel(KeyCLIUsage), KeyCLIInvalidField, Msg("field", NewMessage(KeyCLIFieldProfileID)), BoundStr("value", "bad/prof")),
+		EF(Sentinel(KeyCLIUsage), KeyCLIInvalidField, Msg("field", NewMessage(KeyCLIFieldSyncSource)), BoundStr("value", "")),
 	}
 	for _, e := range sampleErrs {
 		gotEn := enLoc.RenderError(e)
@@ -485,8 +507,58 @@ func assertNestedFieldAndDisplayContracts(t *testing.T, enLoc, zhLoc *Localizer)
 		t.Errorf("配置导入告警行渲染异常: en=%q zh=%q", warnEn, warnZh)
 	}
 	if enLoc.T(KeyCLIExecStatusOK) != "ok" || zhLoc.T(KeyCLIExecStatusOK) != "成功" ||
-		enLoc.T(KeyCLIConfigImportLabelPlan) != "plan" || zhLoc.T(KeyCLIConfigImportLabelPlan) != "预检计划" {
+		enLoc.T(KeyCLIConfigImportLabelPlan) != "plan" || zhLoc.T(KeyCLIConfigImportLabelPlan) != "预检计划" ||
+		enLoc.T(KeyCLIConfigImportLabelSync) != "sync" || zhLoc.T(KeyCLIConfigImportLabelSync) != "同步" {
 		t.Error("CLI 展示标签中英文渲染异常")
+	}
+	assertADR021DisplayTemplates(t, enLoc, zhLoc)
+}
+
+func assertADR021DisplayTemplates(t *testing.T, enLoc, zhLoc *Localizer) {
+	t.Helper()
+	samples := []struct {
+		id     domi18n.MessageID
+		params []domi18n.Param
+	}{
+		{KeyCLIConfigImportSummary, []domi18n.Param{
+			Str("label", "sync"), Str("format", "openssh"), Str("revision", "r2"), Bool("applied", true),
+			Int("add", 1), Int("update", 2), Int("prune", 3), Int("unchanged", 4), Int("conflict", 0), Int("warnings", 1),
+		}},
+		{KeyCLIHostsAllSummary, []domi18n.Param{
+			Str("revision", "r3"), Int("hosts", 2), Int("identities", 1), Int("profiles", 2), Int("nodes", 3), Str("default_identity", "id-ops"),
+		}},
+		{KeyCLIDoctorInventory, []domi18n.Param{
+			Bool("healthy", true), Int("hosts", 2), Int("identities", 1), Int("profiles", 2), Int("nodes", 3), Int("dag_depth", 1), Int("errors", 0), Int("warns", 0),
+		}},
+		{KeyCLIHostsProfilesEmpty, nil},
+		{KeyCLIHostsProfileRow, []domi18n.Param{
+			Str("id", "prod"), Str("identity", "id-ops"), Str("proxy", "jump:bastion"), Str("privilege", "sudo"), Str("tags", "corp"),
+		}},
+		{KeyCLIHostsProfileDetail, []domi18n.Param{
+			Str("id", "prod"), Str("identity", "id-ops"), Str("proxy", "jump:bastion"), Str("execution", "posix/bash"),
+			Str("privilege", "sudo"), Str("tags", "corp"), Str("description", "prod profile"), Str("revision", "r4"),
+		}},
+		{KeyCLIHostsProfileCreated, []domi18n.Param{Str("id", "prod"), Str("revision", "r4"), Str("durability", "durable")}},
+		{KeyCLIHostsProfileUpdated, []domi18n.Param{Str("id", "prod"), Str("revision", "r5"), Str("durability", "durable")}},
+		{KeyCLIHostsProfileDeleted, []domi18n.Param{Str("id", "prod"), Str("revision", "r6"), Str("durability", "durable")}},
+		{KeyCLIHostsDefaultIdentitySet, []domi18n.Param{Str("identity", "id-ops"), Str("revision", "r7"), Str("durability", "durable")}},
+		{KeyCLIHostsDefaultIdentityCleared, []domi18n.Param{Str("revision", "r8"), Str("durability", "durable")}},
+		{KeyCLIHostsQuickAdded, []domi18n.Param{Str("node", "web-01"), Str("host", "h-web-01"), Str("identity", "id-ops"), Str("revision", "r9")}},
+		{KeyCLIHostsSyncSourceLine, []domi18n.Param{Str("format", "openssh"), BoundStr("source_key", "/home/ops/.ssh/config"), Str("external_id", "web-01")}},
+		{KeyCLIHostsIdentityInherited, nil},
+		{KeyTUIHostsDefaultIdentity, []domi18n.Param{Str("identity", "id-ops")}},
+		{KeyTUIHostsProfilesLabel, []domi18n.Param{Str("profiles", "prod,base")}},
+		{KeyTUIHostsSyncSource, []domi18n.Param{Str("source", "openssh")}},
+		{KeyTUIModalNodeFieldProfiles, nil},
+		{KeyTUIModalNodeFieldSyncSource, nil},
+		{KeyTUIModalNodeOptionalIdentityHint, nil},
+	}
+	for _, s := range samples {
+		enText := enLoc.T(s.id, s.params...)
+		zhText := zhLoc.T(s.id, s.params...)
+		if enText == "" || zhText == "" || strings.ContainsAny(enText, "{}") || strings.ContainsAny(zhText, "{}") {
+			t.Errorf("ADR-021 展示键 %q 渲染异常或存在占位符残留: en=%q zh=%q", s.id, enText, zhText)
+		}
 	}
 }
 

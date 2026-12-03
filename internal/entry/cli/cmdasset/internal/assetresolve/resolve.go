@@ -6,52 +6,59 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// ResolveCanonicalHostID 将主机 ID 或别名解析为规范 HostID；
-// 当 allowNotFound 为 true（如内联 update-node 显式指定全新 --host）时，未命中原样回退至 raw。
-func ResolveCanonicalHostID(ctx context.Context, runner clikit.SessionRunner, raw inventory.HostID, allowNotFound bool) (inventory.HostID, bool, error) {
+// ResolveCanonicalHost 将主机 ID 或别名解析为完整既有 Host 与规范 HostID；
+// 当 allowNotFound 为 true（如内联 update-node 显式指定全新 --host）时，未命中返回零值 Host 并原样回退至 raw。
+func ResolveCanonicalHost(ctx context.Context, runner clikit.SessionRunner, raw inventory.HostID, allowNotFound bool) (zero inventory.Host, canonID inventory.HostID, matched bool, err error) {
 	if urc, ok := runner.(clikit.UnifiedResolverClient); ok {
 		return resolveHostViaUnified(ctx, urc, raw, allowNotFound)
 	}
-	mgr, ok := runner.(clikit.InventoryNodeManageClient)
-	if !ok {
-		return raw, false, nil
+	if mgr, ok := runner.(clikit.InventoryNodeManageClient); ok {
+		return resolveHostViaLegacyMgr(ctx, mgr, raw, allowNotFound)
 	}
-	return resolveHostViaLegacyMgr(ctx, mgr, raw, allowNotFound)
+	return zero, raw, false, nil
 }
 
-func resolveHostViaUnified(ctx context.Context, urc clikit.UnifiedResolverClient, raw inventory.HostID, allowNotFound bool) (inventory.HostID, bool, error) {
-	resolved, _, err := urc.ResolveAssetRef(ctx, engine.AssetKindHost, raw.String(), engine.InventoryQueryRequest{})
-	if err != nil {
-		return fallbackHostNotFound(raw, allowNotFound, err)
+// ResolveCanonicalHostID 将主机 ID 或别名解析为规范 HostID；
+// 当 allowNotFound 为 true（如内联 update-node 显式指定全新 --host）时，未命中原样回退至 raw。
+func ResolveCanonicalHostID(ctx context.Context, runner clikit.SessionRunner, raw inventory.HostID, allowNotFound bool) (inventory.HostID, bool, error) {
+	_, canonID, matched, err := ResolveCanonicalHost(ctx, runner, raw, allowNotFound)
+	return canonID, matched, err
+}
+
+func resolveHostViaUnified(ctx context.Context, urc clikit.UnifiedResolverClient, raw inventory.HostID, allowNotFound bool) (zero inventory.Host, canonID inventory.HostID, matched bool, err error) {
+	resolved, _, rErr := urc.ResolveAssetRef(ctx, engine.AssetKindHost, raw.String(), engine.InventoryQueryRequest{})
+	if rErr != nil {
+		return fallbackHostNotFound(raw, allowNotFound, rErr)
 	}
 	if h, valid := resolved.Host().Get(); valid && h.IsValid() {
-		return h.ID(), true, nil
+		return h, h.ID(), true, nil
 	}
-	return raw, false, nil
+	return zero, raw, false, nil
 }
 
-func resolveHostViaLegacyMgr(ctx context.Context, mgr clikit.InventoryNodeManageClient, raw inventory.HostID, allowNotFound bool) (inventory.HostID, bool, error) {
-	h, _, err := mgr.LookupHost(ctx, raw.String(), engine.InventoryQueryRequest{})
-	if err != nil {
-		return fallbackHostNotFound(raw, allowNotFound, err)
+func resolveHostViaLegacyMgr(ctx context.Context, mgr clikit.InventoryNodeManageClient, raw inventory.HostID, allowNotFound bool) (zero inventory.Host, canonID inventory.HostID, matched bool, err error) {
+	h, _, lErr := mgr.LookupHost(ctx, raw.String(), engine.InventoryQueryRequest{})
+	if lErr != nil {
+		return fallbackHostNotFound(raw, allowNotFound, lErr)
 	}
 	if h.IsValid() {
-		return h.ID(), true, nil
+		return h, h.ID(), true, nil
 	}
-	return raw, false, nil
+	return zero, raw, false, nil
 }
 
-func fallbackHostNotFound(raw inventory.HostID, allowNotFound bool, err error) (inventory.HostID, bool, error) {
+func fallbackHostNotFound(raw inventory.HostID, allowNotFound bool, err error) (zero inventory.Host, canonID inventory.HostID, matched bool, retErr error) {
 	if allowNotFound && errors.Is(err, engine.ErrNotFound) {
-		return raw, false, nil
+		return zero, raw, false, nil
 	}
-	return raw, false, err
+	return zero, raw, false, err
 }
 
 // ResolveCanonicalNode 将节点 ID 或别名解析为完整既有 Node 与规范 NodeID，供先定位目标再构造实体使用。
@@ -118,7 +125,13 @@ func FindNodeByIDOrAlias(nodes []inventory.Node, target inventory.NodeID) (inven
 }
 
 // CheckInlineSharedRefConflict 校验内联更新模式下目标 Host/Identity 是否被其他节点共享（零静默污染兄弟节点）。
-func CheckInlineSharedRefConflict(nodes []inventory.Node, selfID inventory.NodeID, hostID inventory.HostID, identID inventory.IdentityID) error {
+func CheckInlineSharedRefConflict(
+	nodes []inventory.Node,
+	selfID inventory.NodeID,
+	hostID inventory.HostID,
+	identID algebraic.Option[inventory.IdentityID],
+) error {
+	wantIdent, hasIdent := identID.Get()
 	for _, n := range nodes {
 		if n.ID().Equal(selfID) {
 			continue
@@ -126,22 +139,47 @@ func CheckInlineSharedRefConflict(nodes []inventory.Node, selfID inventory.NodeI
 		if n.HostRef().Equal(hostID) {
 			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsUpdateSharedRefConflict, i18n.Str("kind", "host"), i18n.BoundStr("id", hostID.String()))
 		}
-		if n.IdentityRef().Equal(identID) {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsUpdateSharedRefConflict, i18n.Str("kind", "identity"), i18n.BoundStr("id", identID.String()))
+		if hasIdent {
+			if nIdent, ok := n.IdentityRef().Get(); ok && nIdent.Equal(wantIdent) {
+				return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsUpdateSharedRefConflict, i18n.Str("kind", "identity"), i18n.BoundStr("id", wantIdent.String()))
+			}
 		}
 	}
 	return nil
 }
 
-// HasInlineTargetOverride 报告目标输入是否携带内联 `user@` 或 `:port` 覆写（先剥离可选 managed:/openssh: 前缀）。
+// CheckInlineSharedRefConflictInGraph 在完整资产图可用时同步检查其他节点直接引用、Profile.IdentityRef 与 Graph.DefaultIdentity 共享冲突。
+func CheckInlineSharedRefConflictInGraph(
+	g inventory.Graph,
+	selfID inventory.NodeID,
+	hostID inventory.HostID,
+	identID algebraic.Option[inventory.IdentityID],
+) error {
+	if err := CheckInlineSharedRefConflict(g.Nodes(), selfID, hostID, identID); err != nil {
+		return err
+	}
+	wantIdent, hasIdent := identID.Get()
+	if !hasIdent || !g.IsValid() {
+		return nil
+	}
+	if defID, ok := g.DefaultIdentity().Get(); ok && defID.Equal(wantIdent) {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsUpdateSharedRefConflict, i18n.Str("kind", "identity"), i18n.BoundStr("id", wantIdent.String()))
+	}
+	for _, p := range g.Profiles() {
+		if pIdent, ok := p.IdentityRef().Get(); ok && pIdent.Equal(wantIdent) {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsUpdateSharedRefConflict, i18n.Str("kind", "identity"), i18n.BoundStr("id", wantIdent.String()))
+		}
+	}
+	return nil
+}
+
+// HasInlineTargetOverride 报告目标输入是否携带内联 `user@` 或 `:port` 覆写（先剥离可选 managed: 前缀）。
 func HasInlineTargetOverride(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return false
 	}
 	if rest, ok := strings.CutPrefix(s, "managed:"); ok {
-		s = rest
-	} else if rest, ok := strings.CutPrefix(s, "openssh:"); ok {
 		s = rest
 	}
 	if strings.Contains(s, "@") {

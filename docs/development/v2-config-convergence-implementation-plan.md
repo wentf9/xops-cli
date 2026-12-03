@@ -2,8 +2,8 @@
 
 > **关联设计规范**：[XOps v2 配置架构收敛与原生复用设计规范（ADR-021）](./v2-config-convergence-design.md)  
 > **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [本地多平台 CI 指南](./v2-local-multiplatform-ci.md)  
-> **核验基线**：`357e8fba`（`refactor/v2-architecture`，锁 `core/v1.4.0`，2026-12-02）→ **Phase 0 完工提交**：`958c02e0` → 预期完工锁版 **`core/v1.5.0`**  
-> **计划状态**：**已定稿实施中（v2.1 — Phase 0 完工，经独立架构师完成 R-P1..R-P5 编译拓扑与门禁校准）**
+> **核验基线**：`357e8fba`（`refactor/v2-architecture`，锁 `core/v1.4.0`，2026-12-02）→ **已完成 Checkpoint**：Phase 0 `958c02e0` / Phase 1 `2b9d77e2` / Phase 2 `1f2e5b46` / Phase 3 `79535718` → 预期完工锁版 **`core/v1.5.0`**  
+> **计划状态**：**已定稿实施中（v2.2 — Phase 0–3 完工，Phase 4 实施期完成 `R-P1..R-P6` 编译拓扑、门禁与跨模块回补校准）**
 
 > [!IMPORTANT]
 > **执行铁律、分阶段闭环与锁版时机**
@@ -16,17 +16,18 @@
 
 ## 1. 阶段依赖拓扑与实施期门禁校准（Phase 0 – Phase 5，6 道硬门禁 + 锁版里程碑）
 
-### 实施期门禁与编译拓扑校准记录（v2.1 — R-P1..R-P5）
+### 实施期门禁与编译拓扑校准记录（v2.2 — R-P1..R-P6）
 
-> Phase 0（`958c02e0`）完工后，经独立架构师基于源码与 `scripts/ci/verify.go` 实证复核，对 Phase 1–4 的编译闭环门禁、真实 Go 导入 DAG 与遗漏测试文件完成如下校准（**0 设计偏离、0 门禁放宽、0 兼容垫片、0 改 `verify.go`**；[`v2-config-convergence-design.md`](./v2-config-convergence-design.md) 无需修改）：
+> 实施期经独立架构师基于源码与 `scripts/ci/verify.go` 实证复核，完成 Phase 1–4 编译拓扑/门禁校准（`R-P1..R-P5`，0 改 `verify.go`）及 Phase 4 评审熔断触发的跨模块安全契约回补校准（`R-P6`，同步将 `R-B9`/`R-B10`/`R-M7` 落盘 [`v2-config-convergence-design.md`](./v2-config-convergence-design.md) `v2.1`；全量校准均满足 **0 偏离 4 项用户决策、0 门禁放宽、0 兼容垫片、0 改 `verify.go`**）：
 
-| 编号 | 实证问题 | 校准裁决（0 设计偏离、0 门禁放宽、0 兼容垫片、0 改 `verify.go`） |
+| 编号 | 实证问题 | 校准裁决（0 偏离用户决策、0 门禁放宽、0 兼容垫片、0 改 `verify.go`） |
 | :---: | :--- | :--- |
 | **R-P1** | `verify.go --stage=core`（`:301-328,364-373`）强制对整个 `core/...` 跑 `build`/`xopsvet`/`golangci-lint`，Phase 1 破坏 `core/internal/**` + `core/engine/**` 82+ 文件导致 G1 无法执行 `--stage=core`。 | **Gate G1** 校准为 `verify.go --stage=xopsvet` + `core/` 五大底层闭环包（`./domain/... ./ports/... ./events/... ./osfs/... ./conc/...`）的 `GOWORK=off` 全量构建、`xopsvet`、`golangci-lint`、`-race -shuffle=on -count=1`、三平台交叉校验及 Option Fuzz；全量 `verify.go --stage=core` 在 **Gate G2**（Phase 2 闭环整个 `core/`）执行。 |
 | **R-P2** | `verify.go --stage=cross`（`:330-361`）默认在 `go.work` 下同时构建 `root`（85 文件待 Phase 3–4 适配）；且 `core/v1.4.0` 早于 `357e8fba`（缺 `core/domain/dns`），`--gowork-off` 在 Phase 5 `LOCK` 前物理不可用。 | **Gate G2** 在 `verify.go --stage=core` + `--stage=dst` 基础上，直接对 `core/` 执行与 `verify.go` 等价的 `windows/darwin/freebsd`（`GOWORK=off, CGO_ENABLED=0`）交叉构建、`xopsvet` 与 `golangci-lint`；全三模块 `verify.go --stage=cross` 统一在 **Gate G3**（Phase 4 闭环 `root`）执行。 |
 | **R-P3** | 原 Mermaid 将 Phase 1/2/3 子任务画为并行，与真实 Go 导入 DAG 冲突（`invval` 依 `netaddr`/`option`、`ports` 依 `inventory`、`usecase/inventory` 依 `credential`+`resolver`、`usecase/automation` 依 `inventory`、`store` 依 `openssh`）。 | 修正内部拓扑为：Phase 1 串行 `P1-T1 -> P1-T2 -> P1-T3`；Phase 2 三波次 `Wave 2A(credential ∥ resolver ∥ sim ∥ sshnet/dial 测试) -> Wave 2B(usecase/inventory) -> Wave 2C(automation -> mcpruntime -> engine)`；Phase 3 串行 `P3-T0(i18n Core+Host 同步) -> P3-T1(openssh) -> P3-T2(store+yamlcodec)`；Phase 4 `Wave 4A(i18n 新键) -> Wave 4B(entry/cli+sftp+mux ∥ tui ∥ migrate) -> Wave 4C(cmd/xops + 删 6 旧 Root 键)`。 |
 | **R-P4** | `internal/host/{openssh,store,yamlcodec}` 导入 `internal/i18n`（Phase 3 需新 `host.*` 键），且 `internal/i18n/catalog_test.go` 校验与 `core/domain/i18n` 100% 双射；同时原计划缺失 Phase 3 独立门禁。 | 拆分 `internal/i18n`：Phase 3 前置 `P3-T0` 完成 Core YAML 同步 + 新增 `host.*` 键，并新增 **Gate G2.5** 验证 `./internal/i18n/... ./internal/host/...` 全量构建、`xopsvet`、`golangci-lint`、`-race -shuffle=on -count=1` 与三平台交叉校验；Phase 4 收尾删 6 个废弃 Root 键并合流至 **Gate G3**。 |
 | **R-P5** | 源码实证发现 3 处遗漏编译受影响测试：`core/domain/plan/{adr019_s1_test.go,fuzz_test.go,plan_test.go}`、`core/domain/playbook/policy_matches_node_test.go:17`、`core/internal/sshnet/dial/adr019_e3_a2_c1_c3_ext_test.go:138,153`。 | 分别显式归属至 `P1-T1`、`P1-T2` 与 `Phase 2 Wave 2A`，确保 `Gate G1` 与 `Gate G2` 零意外编译失败。 |
+| **R-P6** | Phase 4 独立评审熔断暴露 3 项跨模块安全与契约缺口：请求级 `SymlinkPolicy` 全链路缺失导致 `--file` 静默 Fail-Open（`R-B9`）、`--remember` 命中 `AdHocRule` Profile 时缺认证提供标记且 Core 隐式回落 `Graph.DefaultIdentity`（`R-B10`）、`hosts probe --privilege --save` 未对齐 R-M1 成对原子提权语义（`R-M7`）。 | 须在 Phase 4 收口前按严格单向依赖顺序分步完成跨模块回补并逐级重跑硬门禁，严禁跨序或跳闸：① **Step 1（`core/` 闭环）**：在 `portval`/`tck`/`sim`/`usecase/{resolver,inventory}`/`engine` 落地 `R-B9`/`R-B10` 并重跑 **`Gate G2`**（`verify.go --stage=xopsvet` + `--stage=core` + `core/` 三平台交叉 + `--stage=dst --dst-seeds=10000`）；② **Step 2（`internal/host/store` 适配闭环）**：从 `OpenSSHImporterSpec`/`CSVImporterSpec` 移除构造期静态 `SymlinkPolicy`、严格执行请求级 `opts.SymlinkPolicy()`、补齐 TCK `SymlinkPath` 与根/子 Include 软链回归并同步落盘设计/计划文档（`v2.1`/`v2.2`），重跑 **`Gate G2.5`** + `npm run docs:check`；③ **Step 3（`internal/i18n` + `internal/entry/cli` + `cmd/xops` 收口）**：注册 `KeyCLIHostsProbeSavePrivProfileConflict`、落地 `R-B9`/`R-B10`/`R-M7` 入口与组合根修正并合并 Phase 4 本地缺陷修复，最终重跑 **`Gate G3`**（`verify.go --stage=all/cross/dst` + 专项 `-race -shuffle=on -count=1`）并交独立复审二轮放行。 |
 
 ### 阶段依赖拓扑图
 

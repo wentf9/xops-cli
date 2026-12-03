@@ -7,26 +7,34 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 )
 
 // HostItem 是从 core/engine InventorySnapshot 投影出的不可变主机/节点行视图，
-// 同时携带编辑表单所需的只读认证与提权元数据（绝不包含任何明文凭据）。
+// 同时携带编辑表单所需的只读认证、模板、同步来源与提权元数据（绝不包含任何明文凭据）。
 type HostItem struct {
 	NodeID                  string
 	TargetSpec              string
 	HostID                  string
-	IdentityID              string
+	IdentityID              string // 节点直接绑定的 IdentityID；空串表示省略直接身份并由 Profiles/DefaultIdentity 继承
+	EffectiveIdentityID     string // 经 Graph.EffectiveNodeIdentity 求解后的生效 IdentityID
+	IdentityInherited       bool   // true 表示 Node.IdentityRef 为 None（静态继承自 Profiles 或 Graph.DefaultIdentity）
 	Endpoint                string
-	User                    string
+	User                    string // 生效身份对应的 SSH 用户名（经 EffectiveNodeIdentity 解析）
 	Origin                  string
-	NodeOrigin              inventory.NodeOrigin // 保留原持久化节点不可变来源元数据（如 OriginOpenSSHDerived），避免缺快照客户端时退化为 OriginManaged
+	Profiles                []string // 节点绑定的有序去重复用模板 ID 列表（可编辑）
 	Aliases                 []string
-	Tags                    []string
+	Tags                    []string // 仅节点自身可编辑标签（绝不混入 Host.Tags 或 Profile.Tags）
+	EffectiveTags           []string // 经 Graph.EffectiveNodeTags 求解的有效标签并集（含 Node/Profile/Host 标签，只读展示与筛选）
 	HostAliases             []string // 仅只读展示与筛选（绝不混入 NodeForm.OpenEdit 的可编辑 Node.Aliases）
 	HostTags                []string // 仅只读展示与筛选（绝不混入 NodeForm.OpenEdit 的可编辑 Node.Tags）
+	SyncSourceLabel         string   // 只读声明式同步来源展示摘要（运行期零触盘）
+	NodeSyncSource          algebraic.Option[inventory.SyncSource]
+	HostSyncSource          algebraic.Option[inventory.SyncSource]
+	IdentSyncSource         algebraic.Option[inventory.SyncSource]
 	Description             string
 	AuthMode                string
 	KeyPath                 string
@@ -35,7 +43,6 @@ type HostItem struct {
 	PrivilegeNonInteractive bool
 	IsManagedNode           bool
 	IsStandaloneHost        bool
-	IsOpenSSHVirtual        bool
 }
 
 // EffectiveTarget 返回面向 core/engine 目标解析的真实目标规格：
@@ -47,32 +54,40 @@ func (h HostItem) EffectiveTarget() string {
 	return h.NodeID
 }
 
-// CanMutate 报告该条目是否为可编辑/可删除/可批量打标的持久化受管节点（OriginManaged / OriginOpenSSHDerived）。
+// CanMutate 报告该条目是否为可编辑/可删除/可批量打标的持久化受管节点（OriginManaged）。
 func (h HostItem) CanMutate() bool {
-	if h.IsStandaloneHost || h.IsOpenSSHVirtual {
+	if h.IsStandaloneHost {
 		return false
 	}
-	return h.IsManagedNode || h.Origin == option.OriginManaged.String() || h.Origin == option.OriginOpenSSHDerived.String()
+	return h.IsManagedNode || h.Origin == option.OriginManaged.String()
 }
 
-// MatchesFilter 判定主机条目是否匹配不区分大小写的筛选关键词（覆盖 Node/Host 别名、标签、端点与来源）。
+// MatchesFilter 判定主机条目是否匹配不区分大小写的筛选关键词
+// （覆盖节点/主机/有效身份 ID、别名、有效标签含 Profile.Tags、复用模板、同步来源、端点、用户名与描述）。
 func (h HostItem) MatchesFilter(query string) bool {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
 		return true
 	}
-	if strings.Contains(strings.ToLower(h.NodeID), q) ||
-		strings.Contains(strings.ToLower(h.HostID), q) ||
-		strings.Contains(strings.ToLower(h.Endpoint), q) ||
-		strings.Contains(strings.ToLower(h.User), q) ||
-		strings.Contains(strings.ToLower(h.Origin), q) ||
-		strings.Contains(strings.ToLower(h.Description), q) {
+	if containsAnyFold(q, h.NodeID, h.HostID, h.IdentityID, h.EffectiveIdentityID,
+		h.Endpoint, h.User, h.Origin, h.SyncSourceLabel, h.Description) {
 		return true
 	}
 	return containsFoldInSlice(h.Aliases, q) ||
 		containsFoldInSlice(h.Tags, q) ||
+		containsFoldInSlice(h.EffectiveTags, q) ||
+		containsFoldInSlice(h.Profiles, q) ||
 		containsFoldInSlice(h.HostAliases, q) ||
 		containsFoldInSlice(h.HostTags, q)
+}
+
+func containsAnyFold(q string, fields ...string) bool {
+	for _, s := range fields {
+		if s != "" && strings.Contains(strings.ToLower(s), q) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFoldInSlice(items []string, q string) bool {
@@ -84,17 +99,50 @@ func containsFoldInSlice(items []string, q string) bool {
 	return false
 }
 
-// BuildHostItems 将核心资产图快照投影为确定性排序的主机/节点视图列表。
+// FormatSyncSource 将可选声明式同步来源格式化为只读展示摘要（运行期零触盘）；缺失或无效时返回空串。
+func FormatSyncSource(opt algebraic.Option[inventory.SyncSource]) string {
+	s, ok := opt.Get()
+	if !ok || !s.IsValid() {
+		return ""
+	}
+	base := s.Format() + ":" + s.SourceKey()
+	if s.ExternalID() != "" {
+		base += "#" + s.ExternalID()
+	}
+	if s.OriginFile() != "" && s.OriginFile() != s.SourceKey() {
+		base += " (" + s.OriginFile() + ")"
+	}
+	return base
+}
+
+// BuildHostItems 将核心资产图快照投影为确定性排序的主机/节点视图列表（完整求解 Profiles 与 DefaultIdentity）。
 func BuildHostItems(snap engine.InventorySnapshot) []HostItem {
 	if !snap.IsValid() {
 		return nil
 	}
-	g := snap.Graph()
-	return BuildHostItemsFromEntities(g.Hosts(), g.Identities(), g.Nodes())
+	return BuildHostItemsFromGraph(snap.Graph())
 }
 
-// BuildHostItemsFromEntities 从资产实体切片构造确定性排序的主机/节点视图列表。
+// BuildHostItemsFromGraph 将完整不可变资产图投影为确定性排序的主机/节点视图列表，
+// 统一经 Graph.EffectiveNodeIdentity 与 Graph.EffectiveNodeTags（含 Profile.Tags）解析生效字段。
+func BuildHostItemsFromGraph(g inventory.Graph) []HostItem {
+	if !g.IsValid() {
+		return nil
+	}
+	return buildHostItemsCore(algebraic.Some(g), g.Hosts(), g.Identities(), g.Nodes())
+}
+
+// BuildHostItemsFromEntities 从资产实体切片构造确定性排序的主机/节点视图列表（无完整 Graph 时的兼容回退路径）。
 func BuildHostItemsFromEntities(hosts []inventory.Host, idents []inventory.Identity, nodes []inventory.Node) []HostItem {
+	return buildHostItemsCore(algebraic.None[inventory.Graph](), hosts, idents, nodes)
+}
+
+func buildHostItemsCore(
+	gOpt algebraic.Option[inventory.Graph],
+	hosts []inventory.Host,
+	idents []inventory.Identity,
+	nodes []inventory.Node,
+) []HostItem {
 	hostMap := make(map[string]inventory.Host, len(hosts))
 	for _, h := range hosts {
 		hostMap[h.ID().String()] = h
@@ -107,7 +155,7 @@ func BuildHostItemsFromEntities(hosts []inventory.Host, idents []inventory.Ident
 	referencedHosts := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
 		referencedHosts[n.HostRef().String()] = true
-		items = append(items, hostItemFromNode(n, hostMap, identMap))
+		items = append(items, hostItemFromNode(gOpt, n, hostMap, identMap))
 	}
 	for _, h := range hosts {
 		if referencedHosts[h.ID().String()] {
@@ -125,35 +173,79 @@ func BuildHostItemsFromEntities(hosts []inventory.Host, idents []inventory.Ident
 	return items
 }
 
-func hostItemFromNode(n inventory.Node, hosts map[string]inventory.Host, idents map[string]inventory.Identity) HostItem {
+func hostItemFromNode(
+	gOpt algebraic.Option[inventory.Graph],
+	n inventory.Node,
+	hosts map[string]inventory.Host,
+	idents map[string]inventory.Identity,
+) HostItem {
 	nodeID := n.ID().String()
-	identID := n.IdentityRef().String()
 	item := HostItem{
-		NodeID:        nodeID,
-		TargetSpec:    nodeID,
-		HostID:        n.HostRef().String(),
-		IdentityID:    identID,
-		Origin:        n.OriginKind().String(),
-		NodeOrigin:    n.Origin(),
-		Description:   n.Description(),
-		IsManagedNode: n.OriginKind().IsPersistedInventory(),
+		NodeID:          nodeID,
+		TargetSpec:      nodeID,
+		HostID:          n.HostRef().String(),
+		Origin:          n.OriginKind().String(),
+		SyncSourceLabel: FormatSyncSource(n.SyncSource()),
+		NodeSyncSource:  n.SyncSource(),
+		Description:     n.Description(),
+		IsManagedNode:   n.OriginKind().IsPersistedInventory(),
 	}
-	if h, ok := hosts[item.HostID]; ok {
-		item.Endpoint = h.Endpoint().String()
-		for _, a := range h.Aliases() {
-			item.HostAliases = append(item.HostAliases, a.String())
-		}
-		for _, t := range h.Tags() {
-			item.HostTags = append(item.HostTags, t.String())
+	populateHostItemHostMeta(&item, hosts)
+	populateHostItemIdentity(&item, gOpt, n, idents)
+	populateHostItemNodeSlices(&item, gOpt, n)
+	return item
+}
+
+func populateHostItemHostMeta(item *HostItem, hosts map[string]inventory.Host) {
+	h, ok := hosts[item.HostID]
+	if !ok {
+		return
+	}
+	item.Endpoint = h.Endpoint().String()
+	item.HostSyncSource = h.SyncSource()
+	for _, a := range h.Aliases() {
+		item.HostAliases = append(item.HostAliases, a.String())
+	}
+	for _, t := range h.Tags() {
+		item.HostTags = append(item.HostTags, t.String())
+	}
+}
+
+func populateHostItemIdentity(
+	item *HostItem,
+	gOpt algebraic.Option[inventory.Graph],
+	n inventory.Node,
+	idents map[string]inventory.Identity,
+) {
+	directID, hasDirect := n.IdentityRef().Get()
+	if hasDirect {
+		item.IdentityID = directID.String()
+	} else {
+		item.IdentityInherited = true
+	}
+	effIDStr := item.IdentityID
+	if g, ok := gOpt.Get(); ok && g.IsValid() {
+		if effID, found := g.EffectiveNodeIdentity(n); found {
+			effIDStr = effID.String()
 		}
 	}
-	if id, ok := idents[identID]; ok {
+	item.EffectiveIdentityID = effIDStr
+	if id, ok := idents[effIDStr]; ok {
 		item.User = id.User().String()
-		item.AuthMode, item.KeyPath, item.PasswordRef = extractAuthMeta(id.Auth())
+		if hasDirect {
+			item.AuthMode, item.KeyPath, item.PasswordRef = extractAuthMeta(id.Auth())
+			item.IdentSyncSource = id.SyncSource()
+		}
 	}
+}
+
+func populateHostItemNodeSlices(item *HostItem, gOpt algebraic.Option[inventory.Graph], n inventory.Node) {
 	if priv, ok := n.Privilege().Get(); ok && priv.IsValid() {
 		item.PrivilegeMethod = priv.Method().String()
 		item.PrivilegeNonInteractive = priv.NonInteractive()
+	}
+	for _, p := range n.Profiles() {
+		item.Profiles = append(item.Profiles, p.String())
 	}
 	for _, a := range n.Aliases() {
 		item.Aliases = append(item.Aliases, a.String())
@@ -161,7 +253,24 @@ func hostItemFromNode(n inventory.Node, hosts map[string]inventory.Host, idents 
 	for _, t := range n.Tags() {
 		item.Tags = append(item.Tags, t.String())
 	}
-	return item
+	if g, ok := gOpt.Get(); ok && g.IsValid() {
+		for _, t := range g.EffectiveNodeTags(n) {
+			item.EffectiveTags = append(item.EffectiveTags, t.String())
+		}
+		return
+	}
+	item.EffectiveTags = mergeSortedUniqueTags(item.Tags, item.HostTags)
+}
+
+func mergeSortedUniqueTags(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func hostItemFromStandaloneHost(h inventory.Host) HostItem {
@@ -177,6 +286,8 @@ func hostItemFromStandaloneHost(h inventory.Host) HostItem {
 		HostID:           id,
 		Endpoint:         ep,
 		Origin:           "host",
+		SyncSourceLabel:  FormatSyncSource(h.SyncSource()),
+		HostSyncSource:   h.SyncSource(),
 		Description:      h.Description(),
 		IsStandaloneHost: true,
 	}
@@ -186,76 +297,8 @@ func hostItemFromStandaloneHost(h inventory.Host) HostItem {
 	for _, t := range h.Tags() {
 		item.Tags = append(item.Tags, t.String())
 	}
+	item.EffectiveTags = slices.Clone(item.Tags)
 	return item
-}
-
-// BuildOpenSSHVirtualHostItems 将只读 OpenSSH 虚拟主机列表投影为严格只读 HostItem（CanMutate()==false），
-// 自动剔除已被本地托管资产（NodeID / Node.Aliases / HostID / Host.Aliases）遮蔽的同名别名，严格维护托管优先。
-func BuildOpenSSHVirtualHostItems(vhs []engine.OpenSSHVirtualHost, existing []HostItem) []HostItem {
-	if len(vhs) == 0 {
-		return nil
-	}
-	shadowed := collectShadowedNames(existing)
-	out := make([]HostItem, 0, len(vhs))
-	seen := make(map[string]bool, len(vhs))
-	for _, vh := range vhs {
-		if !vh.IsValid() {
-			continue
-		}
-		alias := strings.TrimSpace(vh.Alias())
-		if alias == "" || shadowed[alias] || seen[alias] {
-			continue
-		}
-		seen[alias] = true
-		item := HostItem{
-			NodeID:           alias,
-			TargetSpec:       alias,
-			Origin:           option.OriginOpenSSHVirtual.String(),
-			Description:      vh.SourceFile(),
-			IsOpenSSHVirtual: true,
-		}
-		if ep, ok := vh.Endpoint().Get(); ok && ep.IsValid() {
-			item.Endpoint = ep.String()
-		}
-		if u, ok := vh.User().Get(); ok && u.IsValid() {
-			item.User = u.String()
-		}
-		out = append(out, item)
-	}
-	slices.SortFunc(out, func(a, b HostItem) int {
-		return cmp.Or(cmp.Compare(a.NodeID, b.NodeID), cmp.Compare(a.Endpoint, b.Endpoint))
-	})
-	return out
-}
-
-func collectShadowedNames(items []HostItem) map[string]bool {
-	out := make(map[string]bool, len(items)*2)
-	for _, h := range items {
-		if h.NodeID != "" {
-			out[h.NodeID] = true
-		}
-		if h.HostID != "" {
-			out[h.HostID] = true
-		}
-		for _, a := range h.Aliases {
-			out[a] = true
-		}
-		for _, a := range h.HostAliases {
-			out[a] = true
-		}
-	}
-	return out
-}
-
-// MergeHostItems 将托管主机列表与只读 OpenSSH 虚拟主机列表按“托管优先、各自有序”合并。
-func MergeHostItems(managed, virtual []HostItem) []HostItem {
-	if len(virtual) == 0 {
-		return managed
-	}
-	out := make([]HostItem, 0, len(managed)+len(virtual))
-	out = append(out, managed...)
-	out = append(out, virtual...)
-	return out
 }
 
 // extractAuthMeta 穷尽匹配封闭 AuthMethod 和类型，仅提取非敏感的表单回填元数据。

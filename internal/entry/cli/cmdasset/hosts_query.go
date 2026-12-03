@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetfmt"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdasset/internal/assetprof"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -32,6 +33,12 @@ func RunHosts(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return runHostsValidateDAG(ctx, rt, rest)
 	case "check-secret-refs":
 		return runHostsCheckSecretRefs(ctx, rt, rest)
+	case "quick-add":
+		return assetprof.RunHostsQuickAdd(ctx, rt, rest, HostsHelpText)
+	case "profiles", "profile":
+		return assetprof.RunHostsProfiles(ctx, rt, rest, HostsHelpText)
+	case "set-default-identity":
+		return assetprof.RunHostsSetDefaultIdentity(ctx, rt, rest, HostsHelpText)
 	case "add-host", "create-host", "update-host":
 		return runHostUpsert(ctx, rt, sub == "update-host", rest)
 	case "delete-host":
@@ -69,6 +76,9 @@ func runHostsList(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	jsonOut := rt.EffectiveJSON(f.common.JSON)
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		if f.kind == "profiles" || f.kind == "profile" {
+			return assetprof.ExecuteListProfiles(ctx, rt, runner, f.filterTag, jsonOut)
+		}
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -116,7 +126,7 @@ func executeHostsList(ctx context.Context, rt *clikit.Runtime, client clikit.Inv
 		}
 		return assetfmt.RenderFilteredAllAssetsList(rt, snap, filterTag, jsonOut)
 	default:
-		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--kind"), i18n.Str("allowed", "nodes|hosts|identities|all"), i18n.BoundStr("value", kind)))
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--kind"), i18n.Str("allowed", "nodes|hosts|identities|profiles|all"), i18n.BoundStr("value", kind)))
 	}
 }
 
@@ -128,7 +138,7 @@ func executeHostsListNodes(ctx context.Context, rt *clikit.Runtime, client cliki
 		}
 		if snap.IsValid() {
 			g := snap.Graph()
-			return assetfmt.RenderNodesList(rt, snap.Revision(), assetfmt.FilterNodesByEffectiveTag(g.Nodes(), g.Hosts(), filterTag), jsonOut)
+			return assetfmt.RenderNodesList(rt, snap.Revision(), assetfmt.FilterNodesByEffectiveTag(g, g.Nodes(), g.Hosts(), filterTag), jsonOut)
 		}
 	}
 	nodes, rev, err := client.ListNodes(ctx, engine.InventoryQueryRequest{})
@@ -141,7 +151,8 @@ func executeHostsListNodes(ctx context.Context, rt *clikit.Runtime, client cliki
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 	}
-	return assetfmt.RenderNodesList(rt, rev, assetfmt.FilterNodesByEffectiveTag(nodes, hosts, filterTag), jsonOut)
+	var emptyGraph inventory.Graph
+	return assetfmt.RenderNodesList(rt, rev, assetfmt.FilterNodesByEffectiveTag(emptyGraph, nodes, hosts, filterTag), jsonOut)
 }
 
 type hostsGetFlags struct {
@@ -165,6 +176,9 @@ func runHostsGet(ctx context.Context, rt *clikit.Runtime, args []string) int {
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
+		if f.kind == "profile" {
+			return assetprof.ExecuteGetProfile(ctx, rt, runner, f.pos[0], jsonOut)
+		}
 		client, err := assetfmt.RequireInventoryClient(runner)
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
@@ -203,7 +217,7 @@ func executeHostsGet(ctx context.Context, rt *clikit.Runtime, runner clikit.Sess
 	case "identity":
 		return renderGetIdentity(ctx, rt, client, rawID, jsonOut)
 	default:
-		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--kind"), i18n.Str("allowed", "node|host|identity"), i18n.BoundStr("value", kind)))
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum, i18n.Str("flag", "--kind"), i18n.Str("allowed", "node|host|identity|profile"), i18n.BoundStr("value", kind)))
 	}
 }
 

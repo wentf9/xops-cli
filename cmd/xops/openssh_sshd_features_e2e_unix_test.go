@@ -49,7 +49,7 @@ func assertRealSSHForwardAgentMatrix(t *testing.T, sb *realSSHDSandbox, binPath 
 
 	env := mergeEnv(iso.env, map[string]string{"SSH_AUTH_SOCK": defaultAgent})
 	common := []string{
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts,
 	}
 
@@ -81,7 +81,7 @@ func assertRealSSHCertificateAuth(t *testing.T, sb *realSSHDSandbox, binPath str
 	// certKey.pub 未写入 authorized_keys，仅 CA 公钥配置在 TrustedUserCAKeys；
 	// 仅当 xops 自动发现同目录 <key>-cert.pub 并在 IdentitiesOnly=yes 下呈递真实证书时方可通过 OpenSSH 10.6p2 认证。
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.certKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.certKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", "echo cert-auth-ok",
 	)
@@ -99,7 +99,7 @@ func assertRealSSHDirectStdioForward(t *testing.T, sb *realSSHDSandbox, binPath 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	stdout, stderr, code, err := runCmdWithEnv(ctx, iso.env, strings.NewReader("direct-stdio-payload\n"),
-		binPath, "ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		binPath, "ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-W", echoAddr, "127.0.0.1",
 	)
@@ -133,7 +133,7 @@ func assertRealSSHReverseDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPat
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath,
-		"ssh", "-v", "-N", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-v", "-N", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-R", revAddr, "127.0.0.1",
 	)
@@ -171,7 +171,7 @@ func assertRealSSHUnixDynamicSOCKS5(t *testing.T, sb *realSSHDSandbox, binPath s
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath,
-		"ssh", "-N", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-N", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-D", socksPath, "127.0.0.1",
 	)
@@ -209,7 +209,7 @@ func assertRealSSHSubsystemSFTP(t *testing.T, sb *realSSHDSandbox, binPath strin
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath,
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-s", "127.0.0.1", "sftp",
 	)
@@ -250,7 +250,7 @@ func assertRealSSHSubsystemSFTP(t *testing.T, sb *realSSHDSandbox, binPath strin
 	// 2. xops sftp write + read 实测真实 internal-sftp。
 	remoteFile := filepath.ToSlash(filepath.Join(sb.sftpDir, "direct-sftp.txt"))
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, strings.NewReader("real-sshd-internal-sftp"),
-		"sftp", "write", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"sftp", "write", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", remoteFile,
 	)
@@ -258,7 +258,7 @@ func assertRealSSHSubsystemSFTP(t *testing.T, sb *realSSHDSandbox, binPath strin
 		t.Fatalf("直连 sftp write 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"sftp", "read", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"sftp", "read", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", remoteFile,
 	)
@@ -286,7 +286,7 @@ func assertRealSSHDiagVerbosityAndQuiet(t *testing.T, sb *realSSHDSandbox, binPa
 	iso := newShortIsolatedEnv(t)
 	knownHosts := sb.writeKnownHostLine(t, iso)
 	base := []string{
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts,
 	}
 
@@ -321,26 +321,42 @@ Host 10.0.0.*
   ForwardAgent yes
   IdentitiesOnly yes
   StrictHostKeyChecking yes
-
-Match canonical host *.example.invalid
-  User canon-user
-
-Match !canonical host 10.0.0.42
   ServerAliveInterval 15
-
-Match final host 10.0.0.42
   ServerAliveCountMax 4
 `
 	cfgPath := writeRootFile(t, iso.sshDir, "diff_config", []byte(cfgText))
+	// ADR-021：xops 通过顶层 adhoc_rules + inventory.profiles 实现 CIDR 自动路由与选项继承（0 运行期 OpenSSH 解析）。
+	writeXopsConfigYAML(t, iso, `version: 2
+revision: 1
+adhoc_rules:
+  - name: netops-cidr
+    cidrs: ["10.0.0.0/24"]
+    profile: netops-prof
+inventory:
+  identities:
+    id-netops:
+      user: netops
+      auth:
+        kind: agent
+  profiles:
+    netops-prof:
+      identity: id-netops
+      options:
+        forward_agent: true
+        identities_only: true
+        strict_host_key_checking: "yes"
+        server_alive_interval: 15s
+        server_alive_count_max: 4
+`)
 
-	// 同时调用真实 /usr/bin/ssh -G 与 xops ssh -G，白名单归一化比对关键已建模字段。
+	// 同时调用真实 /usr/bin/ssh -G 与 xops ssh -G，白名单归一化比对关键已建模字段，并确认 52 项输出不含已废弃 canonicalize*。
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	refOut, refErr, refCode, err := runCmdWithEnv(ctx, iso.env, nil, sb.tools.sshBin, "-F", cfgPath, "-G", "10.0.0.42")
 	if err != nil || refCode != 0 {
 		t.Fatalf("真实 ssh -G 失败: code=%d err=%v stderr=%q", refCode, err, refErr)
 	}
-	gotOut, gotErr, gotCode, err := runCompiledXops(binPath, iso.env, nil, "ssh", "-F", cfgPath, "-G", "10.0.0.42")
+	gotOut, gotErr, gotCode, err := runCompiledXops(binPath, iso.env, nil, "ssh", "-p", "2222", "-G", "10.0.0.42")
 	if err != nil || gotCode != 0 {
 		t.Fatalf("xops ssh -G 失败: code=%d err=%v stderr=%q", gotCode, err, gotErr)
 	}
@@ -356,6 +372,11 @@ Match final host 10.0.0.42
 		if wantVal != gotVal {
 			t.Fatalf("ssh -G 字段 %q 与真实 OpenSSH 10.6p2 失配: got=%q want=%q (raw got=%q ref=%q)",
 				key, gotVal, wantVal, gotMap[key], refMap[key])
+		}
+	}
+	for _, dropped := range []string{"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots", "canonicalizefallbacklocal", "canonicalizepermittedcnames"} {
+		if _, exists := gotMap[dropped]; exists {
+			t.Fatalf("ADR-021 ssh -G 不应再输出已删除字段 %q", dropped)
 		}
 	}
 }
@@ -408,7 +429,7 @@ func assertRealSSHAskpassAndVaultIsolation(t *testing.T, sb *realSSHDSandbox, bi
 		"DISPLAY":             ":0",
 	})
 	stdout, stderr, code, err := runCompiledXops(binPath, askEnv, nil,
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.encKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.encKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", "echo askpass-auth-ok",
 	)
@@ -463,7 +484,7 @@ policy:
 	// 1. 命中 blocked_patterns 的 LocalCommand 在拨号前被拦截（标记文件绝不被创建）。
 	blockedMarker := filepath.Join(t.TempDir(), "blocked.marker")
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-o", "PermitLocalCommand=yes",
 		"-o", fmt.Sprintf("LocalCommand=/bin/sh -c 'echo blocked_local_hook > %s'", blockedMarker),
@@ -480,7 +501,7 @@ policy:
 	// 2. 合法 LocalCommand 在认证通过后执行并正确展开 %h/%p/%r（XOps LocalCommand 为零 Shell 执行，显式调 /bin/sh -c 写标记文件）。
 	okMarker := filepath.Join(t.TempDir(), "ok.marker")
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"ssh", "-F", "none", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
+		"ssh", "-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-o", "PermitLocalCommand=yes",
 		"-o", fmt.Sprintf("LocalCommand=/bin/sh -c 'echo \"%%r@%%h:%%p\" > %s'", okMarker),

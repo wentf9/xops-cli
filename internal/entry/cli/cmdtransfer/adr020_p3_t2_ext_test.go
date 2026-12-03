@@ -151,7 +151,7 @@ func makeTestNode(t *testing.T, idRaw, tagRaw string) inventory.Node {
 	iid, _ := inventory.ParseIdentityID("i-" + idRaw)
 	tag, _ := inventory.ParseTag(tagRaw)
 	n, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Tags: []inventory.Tag{tag}, Origin: inventory.NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: []inventory.Tag{tag}, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)

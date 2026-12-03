@@ -391,7 +391,7 @@ nodes:
 		t.Fatalf("DecodeLegacyConfigYAML 失败: %v", err)
 	}
 
-	// 默认 CI 模式：仅护栏收紧项阻断，5 项 canonicalize_* 已原生支持直迁因此不阻断。
+	// 默认 CI 模式：仅护栏收紧项阻断，5 项 canonicalize_* 降级为非阻塞 IncompatIgnoredField 告警，绝不阻断存量迁移。
 	planBlock, err := transform.TransformConfig(context.Background(), legacy, transform.ConfigTransformOptions{})
 	if err != nil {
 		t.Fatalf("TransformConfig 失败: %v", err)
@@ -411,31 +411,40 @@ nodes:
 		t.Fatalf("BlockingError 必须包装 ErrTransformFailed: %v", planBlock.Report.BlockingError())
 	}
 
-	// 分项同意（向导确认）降为 Warning，且产出合法收紧后的 v2 文档（含 5 项直迁 canonicalize_* 选项）。
+	// 分项同意（向导确认）降为 Warning，且产出合法收紧后的 v2 文档（6 项 canonicalize_* 全部降级为非阻塞忽略告警）。
 	planConsent, err := transform.TransformConfig(context.Background(), legacy, transform.ConfigTransformOptions{
 		AcceptGuardrailTighten: true,
 	})
 	if err != nil {
 		t.Fatalf("TransformConfig(consent) 失败: %v", err)
 	}
-	if planConsent.Report.HasBlocking() || planConsent.Report.WarningCount() != 2 {
-		t.Fatalf("分项同意后应 0 阻断且 2 告警: %+v", planConsent.Report.Findings)
+	if planConsent.Report.HasBlocking() || planConsent.Report.WarningCount() != 8 {
+		t.Fatalf("分项同意后应 0 阻断且 8 告警(2 护栏 + 6 canonicalize): %+v", planConsent.Report.Findings)
 	}
+	assertCanonicalizeIgnoredWarnings(t, planConsent.Report, []string{
+		"nodes.n1.ssh_options.canonicalize_hostname",
+		"ssh_options.canonical_domains",
+		"ssh_options.canonicalize_fallback_local",
+		"ssh_options.canonicalize_hostname",
+		"ssh_options.canonicalize_max_dots",
+		"ssh_options.canonicalize_permitted_cnames",
+	})
 	doc, _ := mustDecodeV2Config(t, planConsent)
 	if doc.Policy.Guardrail.NoElicitFallback != "challenge" {
 		t.Fatalf("no_elicit_fallback 必须收紧为 challenge: %q", doc.Policy.Guardrail.NoElicitFallback)
 	}
-	if doc.Options == nil || doc.Options.CanonicalizeHostname != "yes" {
-		t.Fatalf("全局 canonicalize_hostname 未无损直迁: %+v", doc.Options)
+	if doc.Options == nil || doc.Options.ConnectTimeout == nil || doc.Options.ConnectTimeout.Std().Seconds() != 5 {
+		t.Fatalf("全局有效选项 connect_timeout 应保留: %+v", doc.Options)
 	}
-	if doc.Inventory.Nodes["n1"].Options == nil || doc.Inventory.Nodes["n1"].Options.CanonicalizeHostname != "always" {
-		t.Fatalf("节点 canonicalize_hostname 未无损直迁: %+v", doc.Inventory.Nodes["n1"].Options)
+	if doc.Inventory.Nodes["n1"].Options != nil {
+		t.Fatalf("仅含 canonicalize_* 的节点选项层应整体剥离为空: %+v", doc.Inventory.Nodes["n1"].Options)
 	}
+	assertNoCanonicalizeKeysInV2YAML(t, planConsent)
 	assertReportBilingual(t, planConsent.Report)
 }
 
-func TestTransformConfigAll57SupportedSSHOptions(t *testing.T) {
-	// 覆盖 57 项支持选项代表集群（连接/信任/认证/转发/会话/4项TargetDirective/5项Canonicalize）往返。
+func TestTransformConfigAll57LegacySSHOptions(t *testing.T) {
+	// 覆盖旧版全 57 项选项代表集群（52 项 v2 支持选项无损往返 + 5 项 canonicalize_* 降级为非阻塞告警）。
 	const legacyYAML = `
 schema_version: 2
 hosts:
@@ -513,14 +522,120 @@ nodes:
 		t.Fatalf("TransformConfig 失败: %v", err)
 	}
 	if plan.Report.HasBlocking() {
-		t.Fatalf("57 项支持选项不应阻断: %+v", plan.Report.Findings)
+		t.Fatalf("52 项支持选项 + 5 项 canonicalize_* 均不应阻断: %+v", plan.Report.Findings)
 	}
 	doc, _ := mustDecodeV2Config(t, plan)
 	if doc.Inventory.Nodes["n1"].Options == nil || doc.Inventory.Nodes["n1"].Options.Control == nil {
-		t.Fatalf("节点 57 项选项层丢失: %+v", doc.Inventory.Nodes["n1"].Options)
+		t.Fatalf("节点 52 项支持选项层丢失: %+v", doc.Inventory.Nodes["n1"].Options)
 	}
-	if doc.Inventory.Nodes["n1"].Options.CanonicalizeHostname != "yes" {
-		t.Fatalf("节点 canonicalize_hostname 未无损直迁: %+v", doc.Inventory.Nodes["n1"].Options)
+	assertCanonicalizeIgnoredWarnings(t, plan.Report, []string{
+		"nodes.n1.ssh_options.canonical_domains",
+		"nodes.n1.ssh_options.canonicalize_fallback_local",
+		"nodes.n1.ssh_options.canonicalize_hostname",
+		"nodes.n1.ssh_options.canonicalize_max_dots",
+		"nodes.n1.ssh_options.canonicalize_permitted_cnames",
+	})
+	assertNoCanonicalizeKeysInV2YAML(t, plan)
+	assertReportBilingual(t, plan.Report)
+}
+
+// TestTransformConfigCanonicalizeDowngradedToNonBlockingWarning 专项回归测试（ADR-021 拍板决策 #4）：
+// 验证 5 项旧版 canonicalize_*（含 snake_case 与 OpenSSH PascalCase 写法）在全局与节点级均降级为非阻塞
+// IncompatIgnoredField（KeyMigrateTransformIgnoredCanonicalize，提示迁移至顶层 dns.search_domains），
+// 且产出的 v2 config.yaml 零残留废弃键并通过严格 yamlcodec.DecodeConfigDocumentYAML 解码。
+func TestTransformConfigCanonicalizeDowngradedToNonBlockingWarning(t *testing.T) {
+	const legacyYAML = `
+schema_version: 2
+ssh_options:
+  canonicalize_hostname: "yes"
+  canonical_domains: "corp.internal prod.internal"
+  canonicalize_max_dots: 2
+  canonicalize_fallback_local: "no"
+  canonicalize_permitted_cnames: "*.a.internal:*.b.internal"
+  server_alive_interval: 30
+hosts:
+  h1: { address: 10.20.0.10 }
+identities:
+  id1: { user: ops, auth_type: agent }
+nodes:
+  n1:
+    host_ref: h1
+    identity_ref: id1
+    ssh_options:
+      CanonicalizeHostname: "always"
+      CanonicalDomains: "edge.internal"
+      CanonicalizeMaxDots: "1"
+      CanonicalizeFallbackLocal: "yes"
+      CanonicalizePermittedCNAMEs: "*.edge.internal:*.svc.internal"
+`
+	legacy, err := legacyschema.DecodeLegacyConfigYAML([]byte(legacyYAML))
+	if err != nil {
+		t.Fatalf("DecodeLegacyConfigYAML 失败: %v", err)
+	}
+	plan, err := transform.TransformConfig(context.Background(), legacy, transform.ConfigTransformOptions{})
+	if err != nil {
+		t.Fatalf("TransformConfig 失败: %v", err)
+	}
+	if plan.Report.HasBlocking() || plan.Report.WarningCount() != 10 {
+		t.Fatalf("10 条 canonicalize_* 应 0 阻断且产出 10 条非阻塞告警: %+v", plan.Report.Findings)
+	}
+	assertCanonicalizeIgnoredWarnings(t, plan.Report, []string{
+		"nodes.n1.ssh_options.canonical_domains",
+		"nodes.n1.ssh_options.canonicalize_fallback_local",
+		"nodes.n1.ssh_options.canonicalize_hostname",
+		"nodes.n1.ssh_options.canonicalize_max_dots",
+		"nodes.n1.ssh_options.canonicalize_permitted_cnames",
+		"ssh_options.canonical_domains",
+		"ssh_options.canonicalize_fallback_local",
+		"ssh_options.canonicalize_hostname",
+		"ssh_options.canonicalize_max_dots",
+		"ssh_options.canonicalize_permitted_cnames",
+	})
+	doc, _ := mustDecodeV2Config(t, plan)
+	if doc.Options == nil || doc.Options.ServerAliveInterval == nil || doc.Options.ServerAliveInterval.Std().Seconds() != 30 {
+		t.Fatalf("全局非 canonicalize 选项应无损保留: %+v", doc.Options)
+	}
+	if doc.Inventory.Nodes["n1"].Options != nil {
+		t.Fatalf("纯 canonicalize 节点选项层应清空: %+v", doc.Inventory.Nodes["n1"].Options)
+	}
+	assertNoCanonicalizeKeysInV2YAML(t, plan)
+	assertReportBilingual(t, plan.Report)
+}
+
+func assertCanonicalizeIgnoredWarnings(t *testing.T, rep transform.MigrationReport, wantPaths []string) {
+	t.Helper()
+	enLoc, zhLoc := mustLocalizers(t)
+	var gotPaths []string
+	for _, f := range rep.Findings {
+		if f.Message.ID() != i18n.KeyMigrateTransformIgnoredCanonicalize {
+			continue
+		}
+		if f.Severity != transform.SeverityWarning || f.Category != transform.IncompatIgnoredField {
+			t.Fatalf("canonicalize_* 诊断级别或分类错误: %+v", f)
+		}
+		if !strings.Contains(enLoc.Render(f.Message), "dns.search_domains") ||
+			!strings.Contains(zhLoc.Render(f.Message), "dns.search_domains") {
+			t.Fatalf("canonicalize_* 告警须中英双语提示迁移至 dns.search_domains: en=%q zh=%q",
+				enLoc.Render(f.Message), zhLoc.Render(f.Message))
+		}
+		gotPaths = append(gotPaths, f.Path)
+	}
+	slices.Sort(gotPaths)
+	slices.Sort(wantPaths)
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("canonicalize_* 忽略告警路径不匹配: got=%v want=%v", gotPaths, wantPaths)
+	}
+}
+
+func assertNoCanonicalizeKeysInV2YAML(t *testing.T, plan transform.ConfigMigrationPlan) {
+	t.Helper()
+	raw, err := plan.EncodeConfigYAML()
+	if err != nil {
+		t.Fatalf("EncodeConfigYAML 失败: %v", err)
+	}
+	text := strings.ToLower(string(raw))
+	if strings.Contains(text, "canonicalize") || strings.Contains(text, "canonical_domains") {
+		t.Fatalf("生成的 v2 config.yaml 严禁残留 canonicalize_* 键:\n%s", raw)
 	}
 }
 

@@ -56,7 +56,7 @@ func testRealOpenSSHOutboundMux(t *testing.T, sb *realSSHDSandbox, binPath strin
 
 	// 启动真实 /usr/bin/ssh -M -N OpenSSH ControlMaster（启用 -A）。
 	masterCmd := exec.Command(sb.tools.sshBin,
-		"-vv", "-F", "none", "-M", "-N", "-A", "-S", ctlSock,
+		"-vv", "-M", "-N", "-A", "-S", ctlSock,
 		"-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes",
@@ -79,7 +79,7 @@ func testRealOpenSSHOutboundMux(t *testing.T, sb *realSSHDSandbox, binPath strin
 	waitForUnixSocket(t, ctlSock, 10*time.Second)
 
 	baseArgs := []string{
-		"-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts,
 	}
 
@@ -150,7 +150,7 @@ func assertOutboundStdioAndSFTP(
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	stdout, stderr, code, err := runCmdWithEnv(ctx, env, strings.NewReader("stdio-via-openssh-master\n"),
-		binPath, "ssh", "-F", "none", "-S", ctlSock,
+		binPath, "ssh", "-S", ctlSock,
 		"-p", sb.port, "-l", sb.tools.username,
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"-W", echoAddr, "127.0.0.1",
@@ -162,7 +162,7 @@ func assertOutboundStdioAndSFTP(
 	// 2. SFTP over OpenSSH Master (NEW_SESSION subsystem=sftp)。
 	remoteFile := filepath.ToSlash(filepath.Join(sb.sftpDir, "via-openssh-master.txt"))
 	stdout, stderr, code, err = runCompiledXops(binPath, env, strings.NewReader("sftp-over-master-payload"),
-		"sftp", "write", "-F", "none", "-p", sb.port, "-l", sb.tools.username,
+		"sftp", "write", "-p", sb.port, "-l", sb.tools.username,
 		"-o", "ControlPath="+ctlSock, "-o", "ControlMaster=auto",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", remoteFile,
@@ -171,7 +171,7 @@ func assertOutboundStdioAndSFTP(
 		t.Fatalf("Outbound SFTP write 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, env, nil,
-		"sftp", "read", "-F", "none", "-p", sb.port, "-l", sb.tools.username,
+		"sftp", "read", "-p", sb.port, "-l", sb.tools.username,
 		"-o", "ControlPath="+ctlSock, "-o", "ControlMaster=auto",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 		"127.0.0.1", remoteFile,
@@ -255,7 +255,7 @@ policy:
 
 	// 启动脱离态 xops ControlMaster（启用 -A，直连模式）。
 	stdout, stderr, code, err := runCompiledXops(binPath, env, nil,
-		"ssh", "-M", "-N", "-f", "-A", "-F", "none", "-S", ctlSock,
+		"ssh", "-M", "-N", "-f", "-A", "-S", ctlSock,
 		"-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
@@ -266,7 +266,7 @@ policy:
 	}
 	t.Cleanup(func() {
 		_, _, _, _ = runCompiledXops(binPath, env, nil,
-			"ssh", "-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+			"ssh", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 			"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 			"-O", "exit", "127.0.0.1",
 		)
@@ -275,7 +275,7 @@ policy:
 	ensureNoHandshakeSocketsLeft(t, iso)
 
 	sshArgs := []string{
-		"-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "ControlMaster=no", "-o", "StrictHostKeyChecking=yes",
 		"-o", "UserKnownHostsFile=" + knownHosts,
 	}
@@ -345,7 +345,7 @@ func assertXOpsNativeMuxInspectAndBatchForwards(
 ) {
 	t.Helper()
 	base := []string{
-		"ssh", "-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"ssh", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts,
 	}
 	// -O check / conninfo / channels
@@ -387,7 +387,7 @@ func assertInboundMasterWithDisabledAgent(t *testing.T, sb *realSSHDSandbox, bin
 
 	// 以 -a 启动 Master（禁止代理转发）。
 	stdout, stderr, code, err := runCompiledXops(binPath, env, nil,
-		"ssh", "-M", "-N", "-f", "-a", "-F", "none", "-S", ctlSock,
+		"ssh", "-M", "-N", "-f", "-a", "-S", ctlSock,
 		"-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
@@ -398,7 +398,7 @@ func assertInboundMasterWithDisabledAgent(t *testing.T, sb *realSSHDSandbox, bin
 	}
 	t.Cleanup(func() {
 		_, _, _, _ = runCompiledXops(binPath, env, nil,
-			"ssh", "-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+			"ssh", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 			"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+knownHosts,
 			"-O", "exit", "127.0.0.1",
 		)
@@ -409,7 +409,7 @@ func assertInboundMasterWithDisabledAgent(t *testing.T, sb *realSSHDSandbox, bin
 	defer cancel()
 	noAuthEnv := mergeEnv(iso.env, map[string]string{"SSH_AUTH_SOCK": ""})
 	stdout, stderr, code, err = runCmdWithEnv(ctx, noAuthEnv, nil, sb.tools.sshBin,
-		"-F", "none", "-A", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"-A", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "BatchMode=yes", "-o", "PubkeyAuthentication=no",
 		"-o", "ControlMaster=no", "-o", "StrictHostKeyChecking=yes",
 		"-o", "UserKnownHostsFile="+knownHosts,
@@ -419,7 +419,7 @@ func assertInboundMasterWithDisabledAgent(t *testing.T, sb *realSSHDSandbox, bin
 		t.Fatalf("Master -a 下必须拒绝 -A 乘客并阻断回退执行: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCmdWithEnv(ctx, noAuthEnv, nil, sb.tools.sshBin,
-		"-F", "none", "-a", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"-a", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "BatchMode=yes", "-o", "PubkeyAuthentication=no",
 		"-o", "ControlMaster=no", "-o", "StrictHostKeyChecking=yes",
 		"-o", "UserKnownHostsFile="+knownHosts,
@@ -438,7 +438,7 @@ func assertInboundStrictOperatorDenied(t *testing.T, sb *realSSHDSandbox, binPat
 
 	// strict_operator 下启动 ControlMaster 需要一次交互式操作员审批（经真实 PTY 回复 approve）。
 	startArgv := []string{
-		binPath, "ssh", "-M", "-N", "-f", "-F", "none", "-S", ctlSock,
+		binPath, "ssh", "-M", "-N", "-f", "-S", ctlSock,
 		"-p", sb.port, "-l", sb.tools.username, "-i", sb.userKey,
 		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts,
@@ -452,7 +452,7 @@ func assertInboundStrictOperatorDenied(t *testing.T, sb *realSSHDSandbox, binPat
 		ctxClean, cancelClean := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelClean()
 		_, _, _, _ = runCmdWithEnv(ctxClean, iso.env, nil, sb.tools.sshBin,
-			"-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+			"-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 			"-O", "exit", "127.0.0.1",
 		)
 	})
@@ -462,7 +462,7 @@ func assertInboundStrictOperatorDenied(t *testing.T, sb *realSSHDSandbox, binPat
 	defer cancel()
 	noAuthEnv := mergeEnv(iso.env, map[string]string{"SSH_AUTH_SOCK": ""})
 	stdout, stderr, code, err := runCmdWithEnv(ctx, noAuthEnv, nil, sb.tools.sshBin,
-		"-F", "none", "-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
+		"-S", ctlSock, "-p", sb.port, "-l", sb.tools.username,
 		"-o", "BatchMode=yes", "-o", "PubkeyAuthentication=no",
 		"-o", "ControlMaster=no", "-o", "StrictHostKeyChecking=yes",
 		"-o", "UserKnownHostsFile="+knownHosts,

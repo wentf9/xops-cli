@@ -205,7 +205,7 @@ func (e *Engine) ApplyImport(ctx context.Context, req ImportRequest) (ImportResu
 func toImportSourceReq(req ImportRequest) ucinv.ImportSourceRequest {
 	return ucinv.ImportSourceRequest{
 		Format: req.Format, SourceName: req.SourceName, Reader: req.Reader,
-		FilePath: req.FilePath, FollowIncludes: req.FollowIncludes,
+		FilePath: req.FilePath, FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
 		SyncMode: req.SyncMode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
 		Bundle: req.Bundle, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}

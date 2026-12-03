@@ -201,7 +201,6 @@ func TestParseSSHArgs_AllOpenSSHFlagsAndSeparator(t *testing.T) {
 		"-o", "SendEnv LANG LC_ALL LC_TIME",
 		"-o", "SendEnv -LC_TIME",
 		"-tt",
-		"-F", "/tmp/custom_ssh_config",
 		"--",
 		"app.internal",
 		"echo", "-n", "--raw-flag",
@@ -211,6 +210,9 @@ func TestParseSSHArgs_AllOpenSSHFlagsAndSeparator(t *testing.T) {
 	}
 	assertParsedSSHBase(t, parsed)
 	assertParsedSSHTier1Options(t, parsed.CLIOptions)
+	if _, err := cli.ParseSSHArgs([]string{"-F", "/tmp/custom_ssh_config", "app.internal"}); !errors.Is(err, cli.ErrUsage) {
+		t.Fatalf("已移除的 ssh -F 必须返回 ErrUsage，实际=%v", err)
+	}
 }
 
 func assertParsedSSHBase(t *testing.T, parsed cli.SSHCommandArgs) {
@@ -223,9 +225,6 @@ func assertParsedSSHBase(t *testing.T, parsed cli.SSHCommandArgs) {
 	}
 	if parsed.RequestTTY != engine.RequestTTYForce {
 		t.Fatalf("RequestTTY=%v，期望 RequestTTYForce", parsed.RequestTTY)
-	}
-	if parsed.ConfigFile != "/tmp/custom_ssh_config" {
-		t.Fatalf("ConfigFile=%q，期望 /tmp/custom_ssh_config", parsed.ConfigFile)
 	}
 }
 
@@ -386,15 +385,15 @@ func runExitMappingCase(t *testing.T, tc exitMappingCase) {
 		}, nil
 	}
 	app, _, stderr := mustNewApp(t, cli.BuildInfo{}, factory, strings.NewReader("in"))
-	code := app.Run(context.Background(), []string{"ssh", "-F", "/tmp/my.cfg", "-p", "2202", "alice@127.0.0.1", "uptime"})
+	code := app.Run(context.Background(), []string{"ssh", "--policy", "strict_operator", "-p", "2202", "alice@127.0.0.1", "uptime"})
 	if code != tc.wantCode {
 		t.Fatalf("退出码=%d，期望=%d stderr=%q", code, tc.wantCode, stderr.String())
 	}
 	if !closeCalled {
 		t.Fatalf("必须调用 EngineHandle.Close 完成资源关闭")
 	}
-	if gotOpts.OpenSSHConfigFile != "/tmp/my.cfg" {
-		t.Fatalf("OpenSSHConfigFile=%q，期望 /tmp/my.cfg", gotOpts.OpenSSHConfigFile)
+	if gotOpts.PolicyProfile != engine.PolicyProfileStrictOperator {
+		t.Fatalf("PolicyProfile=%v，期望 strict_operator", gotOpts.PolicyProfile)
 	}
 	if tc.wantStderrPart != "" && !strings.Contains(stderr.String(), tc.wantStderrPart) {
 		t.Fatalf("stderr=%q 未包含 %q", stderr.String(), tc.wantStderrPart)

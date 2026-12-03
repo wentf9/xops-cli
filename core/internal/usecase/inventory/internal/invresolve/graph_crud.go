@@ -184,6 +184,7 @@ type ImportSourceSpec struct {
 	HasReader        bool
 	FilePath         algebraic.Option[pathalg.LocalSourcePath]
 	FollowIncludes   bool
+	SymlinkPolicy    pathalg.SymlinkPolicy
 	SyncMode         inventory.ImportSyncMode
 	SyncScope        algebraic.Option[inventory.SyncScope]
 	MergePolicy      algebraic.Option[inventory.ImportMergePolicy]
@@ -222,6 +223,9 @@ func ValidateImportSource(spec ImportSourceSpec) (inventory.ImportSyncMode, erro
 }
 
 func validateImportOptionFields(spec ImportSourceSpec) error {
+	if !spec.SymlinkPolicy.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "SymlinkPolicy"))
+	}
 	if rev, ok := spec.ExpectedRevision.Get(); ok && !rev.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ExpectedRevision"))
 	}
@@ -238,8 +242,9 @@ func validateImportSourceExclusivity(spec ImportSourceSpec) error {
 	b, hasBundle := spec.Bundle.Get()
 	fp, hasFile := spec.FilePath.Get()
 	hasFormat := strings.TrimSpace(spec.Format) != ""
+	nonDefaultSymlink := spec.SymlinkPolicy != pathalg.SymlinkReject
 	switch {
-	case hasBundle && (hasFormat || spec.HasReader || hasFile || spec.FollowIncludes):
+	case hasBundle && (hasFormat || spec.HasReader || hasFile || spec.FollowIncludes || nonDefaultSymlink):
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Bundle"), domi18n.Str("second", "Format/Reader/FilePath"))
 	case hasBundle && !b.IsValid():
 		return domi18n.WrapSentinel(ErrInvalidRequest, inventory.ErrInvalidImportBundle)
@@ -251,6 +256,8 @@ func validateImportSourceExclusivity(spec ImportSourceSpec) error {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "Format"))
 	case spec.HasReader && spec.FollowIncludes:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Reader"), domi18n.Str("second", "FollowIncludes"))
+	case spec.HasReader && nonDefaultSymlink:
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Reader"), domi18n.Str("second", "SymlinkPolicy"))
 	case !hasBundle && !hasFile && !spec.HasReader:
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonOneOfRequired, domi18n.Str("options", "Bundle, (Format, Reader), (Format, FilePath)"))
 	}

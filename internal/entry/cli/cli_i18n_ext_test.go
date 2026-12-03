@@ -154,7 +154,8 @@ func assertScanLangIgnoresValueAndRemoteArgs(t *testing.T) {
 		{"ssh", "-tl", "--lang", "web", "hostname"},
 		{"ssh", "-o", "SetEnv=--lang=fr", "web", "hostname"},
 		{"ssh", "--", "--lang=fr"},
-		{"-F", "--lang", "ssh", "web", "id"},
+		{"hosts", "quick-add", "--profile", "--lang", "10.0.0.1"},
+		{"config", "import", "--sync-source", "--lang", "--format", "csv", "--stdin"},
 	} {
 		locOpt, err := clikit.ScanLangFlag(rawArgs)
 		if err != nil || locOpt.IsSome() {
@@ -175,7 +176,6 @@ func assertSSHRemotePassthrough(t *testing.T, cat *i18n.Catalog) {
 		{"remote_eq_fr", []string{"ssh", "web", "mytool", "--lang=fr"}, []string{"mytool", "--lang=fr"}, domi18n.LocaleEn, "web"},
 		{"remote_sep_zh", []string{"ssh", "web", "mytool", "--lang", "zh"}, []string{"mytool", "--lang", "zh"}, domi18n.LocaleEn, "web"},
 		{"short_o_identity_val", []string{"ssh", "-o", "IdentityFile=/tmp/--lang=fr", "web", "hostname"}, []string{"hostname"}, domi18n.LocaleEn, "web"},
-		{"global_F_val", []string{"-F", "--lang", "ssh", "web", "id"}, []string{"id"}, domi18n.LocaleEn, "web"},
 		{"ssh_prefix_lang_zh", []string{"ssh", "--lang", "zh", "web", "uname", "--lang=fr"}, []string{"uname", "--lang=fr"}, domi18n.LocaleZh, "web"},
 	}
 	for _, tc := range sshPassthrough {

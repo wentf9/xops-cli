@@ -34,22 +34,23 @@ type ResolveStagedTargetRequest struct {
 
 // ResolvedTargetSpec 是构造不可变 ResolvedTarget 的显式入参。
 type ResolvedTargetSpec struct {
-	NodeID               string
-	Origin               inventory.NodeOrigin
-	Aliases              []inventory.Alias
-	Tags                 []inventory.Tag
-	ProfileTags          []inventory.Tag
-	HostID               algebraic.Option[inventory.HostID]
-	HostAliases          []inventory.Alias
-	HostTags             []inventory.Tag
-	MatchedAdHocProfile  algebraic.Option[inventory.ProfileID]
-	NodeExecution        algebraic.Option[execution.LaunchProfile]
-	GlobalExecution      algebraic.Option[execution.LaunchProfile]
-	Privilege            algebraic.Option[inventory.PrivilegePolicy]
-	PrivilegePasswordRef algebraic.Option[secret.Ref]
-	Policy               option.EffectivePolicy
-	Plan                 plan.SealedConnectionPlan
-	Trace                domdns.ResolutionTrace
+	NodeID                              string
+	Origin                              inventory.NodeOrigin
+	Aliases                             []inventory.Alias
+	Tags                                []inventory.Tag
+	ProfileTags                         []inventory.Tag
+	HostID                              algebraic.Option[inventory.HostID]
+	HostAliases                         []inventory.Alias
+	HostTags                            []inventory.Tag
+	MatchedAdHocProfile                 algebraic.Option[inventory.ProfileID]
+	MatchedAdHocProfileProvidesIdentity bool
+	NodeExecution                       algebraic.Option[execution.LaunchProfile]
+	GlobalExecution                     algebraic.Option[execution.LaunchProfile]
+	Privilege                           algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegePasswordRef                algebraic.Option[secret.Ref]
+	Policy                              option.EffectivePolicy
+	Plan                                plan.SealedConnectionPlan
+	Trace                               domdns.ResolutionTrace
 }
 
 // ResolvedTarget 封装目标解析产出的不可变目标标识、来源、托管元数据快照、生效策略、解析溯源轨迹与多跳 Merkle 连接计划；零值恒无效。
@@ -57,23 +58,24 @@ type ResolvedTargetSpec struct {
 //xops:opaque
 //xops:failclosed
 type ResolvedTarget struct {
-	nodeID               string
-	origin               inventory.NodeOrigin
-	aliases              []inventory.Alias
-	tags                 []inventory.Tag
-	profileTags          []inventory.Tag
-	hostID               algebraic.Option[inventory.HostID]
-	hostAliases          []inventory.Alias
-	hostTags             []inventory.Tag
-	matchedAdHocProfile  algebraic.Option[inventory.ProfileID]
-	nodeExecution        algebraic.Option[execution.LaunchProfile]
-	globalExecution      algebraic.Option[execution.LaunchProfile]
-	privilege            algebraic.Option[inventory.PrivilegePolicy]
-	privilegePasswordRef algebraic.Option[secret.Ref]
-	policy               option.EffectivePolicy
-	plan                 plan.SealedConnectionPlan
-	trace                domdns.ResolutionTrace
-	valid                bool
+	nodeID                              string
+	origin                              inventory.NodeOrigin
+	aliases                             []inventory.Alias
+	tags                                []inventory.Tag
+	profileTags                         []inventory.Tag
+	hostID                              algebraic.Option[inventory.HostID]
+	hostAliases                         []inventory.Alias
+	hostTags                            []inventory.Tag
+	matchedAdHocProfile                 algebraic.Option[inventory.ProfileID]
+	matchedAdHocProfileProvidesIdentity bool
+	nodeExecution                       algebraic.Option[execution.LaunchProfile]
+	globalExecution                     algebraic.Option[execution.LaunchProfile]
+	privilege                           algebraic.Option[inventory.PrivilegePolicy]
+	privilegePasswordRef                algebraic.Option[secret.Ref]
+	policy                              option.EffectivePolicy
+	plan                                plan.SealedConnectionPlan
+	trace                               domdns.ResolutionTrace
+	valid                               bool
 }
 
 // NewResolvedTarget 校验核心必填字段并构造不可变 ResolvedTarget。
@@ -84,24 +86,28 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 	if pid, ok := spec.MatchedAdHocProfile.Get(); ok && !pid.IsValid() {
 		return ResolvedTarget{}
 	}
+	if spec.MatchedAdHocProfileProvidesIdentity && spec.MatchedAdHocProfile.IsNone() {
+		return ResolvedTarget{}
+	}
 	return ResolvedTarget{
-		nodeID:               spec.NodeID,
-		origin:               spec.Origin,
-		aliases:              slices.Clone(spec.Aliases),
-		tags:                 slices.Clone(spec.Tags),
-		profileTags:          slices.Clone(spec.ProfileTags),
-		hostID:               spec.HostID,
-		hostAliases:          slices.Clone(spec.HostAliases),
-		hostTags:             slices.Clone(spec.HostTags),
-		matchedAdHocProfile:  spec.MatchedAdHocProfile,
-		nodeExecution:        spec.NodeExecution,
-		globalExecution:      spec.GlobalExecution,
-		privilege:            spec.Privilege,
-		privilegePasswordRef: spec.PrivilegePasswordRef,
-		policy:               spec.Policy,
-		plan:                 spec.Plan,
-		trace:                spec.Trace,
-		valid:                true,
+		nodeID:                              spec.NodeID,
+		origin:                              spec.Origin,
+		aliases:                             slices.Clone(spec.Aliases),
+		tags:                                slices.Clone(spec.Tags),
+		profileTags:                         slices.Clone(spec.ProfileTags),
+		hostID:                              spec.HostID,
+		hostAliases:                         slices.Clone(spec.HostAliases),
+		hostTags:                            slices.Clone(spec.HostTags),
+		matchedAdHocProfile:                 spec.MatchedAdHocProfile,
+		matchedAdHocProfileProvidesIdentity: spec.MatchedAdHocProfileProvidesIdentity,
+		nodeExecution:                       spec.NodeExecution,
+		globalExecution:                     spec.GlobalExecution,
+		privilege:                           spec.Privilege,
+		privilegePasswordRef:                spec.PrivilegePasswordRef,
+		policy:                              spec.Policy,
+		plan:                                spec.Plan,
+		trace:                               spec.Trace,
+		valid:                               true,
 	}
 }
 
@@ -112,7 +118,7 @@ func (r ResolvedTarget) IsValid() bool {
 	if pid, ok := r.matchedAdHocProfile.Get(); ok && !pid.IsValid() {
 		return false
 	}
-	return true
+	return !r.matchedAdHocProfileProvidesIdentity || r.matchedAdHocProfile.IsSome()
 }
 func (r ResolvedTarget) IsZero() bool                    { return !r.IsValid() }
 func (r ResolvedTarget) NodeID() string                  { return r.nodeID }
@@ -140,6 +146,12 @@ func (r ResolvedTarget) HostID() algebraic.Option[inventory.HostID] {
 }
 func (r ResolvedTarget) MatchedAdHocProfile() algebraic.Option[inventory.ProfileID] {
 	return pickIf(r.IsValid(), r.matchedAdHocProfile, algebraic.None[inventory.ProfileID]())
+}
+
+// MatchedAdHocProfileProvidesIdentity 报告命中的 AdHocRule Profile 是否实际提供了本次连接的认证身份
+// （仅当命中含 IdentityRef 的模板、通过 INV-E2 且未被 ExplicitAuth 或 CLI IdentityFile 覆写时为 true；零值恒返回 false）。
+func (r ResolvedTarget) MatchedAdHocProfileProvidesIdentity() bool {
+	return r.IsValid() && r.matchedAdHocProfile.IsSome() && r.matchedAdHocProfileProvidesIdentity
 }
 func (r ResolvedTarget) NodeExecution() algebraic.Option[execution.LaunchProfile] {
 	return pickIf(r.IsValid(), r.nodeExecution, algebraic.None[execution.LaunchProfile]())

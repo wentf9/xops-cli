@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	// HandshakeVersion 为父子进程一次性 AF_UNIX 脱离握手的当前协议版本号（ADR-019 D1）。
-	HandshakeVersion uint32 = 1
+	// HandshakeVersion 为父子进程一次性 AF_UNIX 脱离握手的当前协议版本号（ADR-019 D1；ADR-021 移除了 ssh_config_path 升至 v2）。
+	HandshakeVersion uint32 = 2
 	// MaxHandshakePayloadBytes 限制单帧握手 JSON 载荷的最大字节数（256 KiB，与 internal/host/sys 对齐）。
 	MaxHandshakePayloadBytes = 256 << 10
 )
@@ -29,7 +29,6 @@ const (
 type HandshakeSpec struct {
 	Version              uint32               `json:"version"`
 	ConfigPath           string               `json:"config_path,omitzero"`
-	SSHConfigPath        string               `json:"ssh_config_path,omitzero"`
 	DNSServers           []string             `json:"dns_servers,omitzero"`
 	PolicyProfile        string               `json:"policy_profile,omitzero"`
 	Locale               string               `json:"locale,omitzero"`
@@ -146,7 +145,7 @@ func UnmarshalHandshakeSpec(raw []byte) (HandshakeSpec, error) {
 		return HandshakeSpec{}, err
 	}
 	var spec HandshakeSpec
-	if err := jsonv2.Unmarshal(raw, &spec); err != nil {
+	if err := jsonv2.Unmarshal(raw, &spec, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return HandshakeSpec{}, i18n.WrapS(ErrHandshakeFailed, err, i18n.KeyMuxDaemonHandshakeDecode)
 	}
 	if err := spec.Validate(); err != nil {
@@ -169,7 +168,7 @@ func UnmarshalHandshakeReceipt(raw []byte) (HandshakeReceipt, error) {
 		return HandshakeReceipt{}, err
 	}
 	var receipt HandshakeReceipt
-	if err := jsonv2.Unmarshal(raw, &receipt); err != nil {
+	if err := jsonv2.Unmarshal(raw, &receipt, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return HandshakeReceipt{}, i18n.WrapS(ErrHandshakeFailed, err, i18n.KeyMuxDaemonHandshakeDecode)
 	}
 	if err := receipt.Validate(); err != nil {

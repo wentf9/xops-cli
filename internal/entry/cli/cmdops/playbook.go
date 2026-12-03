@@ -91,17 +91,17 @@ func executePlaybookRun(ctx context.Context, rt *clikit.Runtime, parsed playbook
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
 		selReq := engine.SelectionRequest{
-			Targets:             parsed.targets,
-			CLIOptions:          parsed.cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			Targets:         parsed.targets,
+			CLIOptions:      parsed.cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		}
 		res, runErr := client.RunPlaybook(ctx, engine.PlaybookRequest{
 			Playbook:                pb,
 			Selection:               algebraic.Some(selReq),
 			CLIOptions:              parsed.cliOpts,
 			AllowDNSResolve:         true,
-			AllowFullAdHocTier4:     true,
+			AllowAdHocRules:         true,
 			DefaultProfile:          profOpt,
 			Privilege:               privOpt,
 			PrivilegePasswordRef:    parsed.privPassRef,

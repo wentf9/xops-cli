@@ -131,7 +131,7 @@ func (c *workbenchController) resolveMergedNodeBundle(ctx context.Context, edite
 	if !edited.IsEdit {
 		return edited, nil
 	}
-	// 无 InventorySnapshotClient 时直接沿用 NodeForm 产出的 edited（已保留 OriginOpenSSHDerived 等持久化来源）。
+	// 无 InventorySnapshotClient 时直接沿用 NodeForm 产出的 edited（已保留 Profiles、SyncSource 与可选 IdentityRef）。
 	sc, ok := c.cfg.Engine.(InventorySnapshotClient)
 	if !ok {
 		return edited, nil
@@ -174,10 +174,10 @@ func (c *workbenchController) runProbeShell(ctx context.Context, target string) 
 	}
 	res, err := im.ProbeShell(ctx, engine.ProbeShellRequest{
 		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{
-			TargetSpec:          target,
-			CLIOptions:          c.cfg.CLIOptions,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      target,
+			CLIOptions:      c.cfg.CLIOptions,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		}},
 	})
 	c.reportHaltedIfNeeded(ctx, err)
@@ -294,10 +294,10 @@ func (c *workbenchController) runListDockerContainers(ctx context.Context, targe
 	}
 	res, err := dc.ListDockerContainers(ctx, engine.ListDockerContainersRequest{
 		RemoteCall: engine.RemoteCall{TargetInput: engine.TargetInput{
-			TargetSpec:          target,
-			CLIOptions:          c.cfg.CLIOptions,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      target,
+			CLIOptions:      c.cfg.CLIOptions,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		}},
 	})
 	c.reportHaltedIfNeeded(ctx, err)

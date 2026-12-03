@@ -178,6 +178,7 @@ func TestSimFileFormatImporter_IncludesSyncScopeAndGuardrails(t *testing.T) {
 	bInc := verifyFollowIncludesAndSyncOrigin(t, ctx, imp, rootPath, subPath, syncKey)
 	verifySyncPruneAfterSubfileRemoval(t, ctx, imp, rootPath, subPath, syncKey, bInc)
 	verifyIncludeLoopEmptyAndStreamSync(t, ctx, imp, syncKey)
+	verifyFileImporterSymlinkPolicy(t, ctx)
 	verifyStatelessStreamImportSyncSource(t, ctx)
 }
 
@@ -305,6 +306,43 @@ func verifySyncPruneAfterSubfileRemoval(
 	})
 	if err != nil || res.Report.HasConflicts() || res.Report.PruneCount != 3 || len(res.Nodes) != 1 || res.Nodes[0].ID().String() != "bastion" {
 		t.Fatalf("删除子文件后两阶段 Prune 结果异常: report=%+v nodes=%d err=%v", res.Report, len(res.Nodes), err)
+	}
+}
+
+func verifyFileImporterSymlinkPolicy(t *testing.T, ctx context.Context) {
+	t.Helper()
+	imp := sim.NewSimFileFormatImporter("openssh")
+	rootPath := mustParseLocalSource(t, "/sim/sym/root.conf")
+	realSub := mustParseLocalSource(t, "/sim/sym/real-sub.conf")
+	linkSub := mustParseLocalSource(t, "/sim/sym/link-sub.conf")
+	linkRoot := mustParseLocalSource(t, "/sim/sym/link-root.conf")
+	_ = imp.PutFile(realSub, []byte("sub-node,10.50.0.2,22,ops\n"))
+	_ = imp.PutSymlink(linkSub, realSub)
+	_ = imp.PutFile(rootPath, []byte("root-node,10.50.0.1,22,ops\ninclude "+linkSub.String()+"\n"))
+	_ = imp.PutSymlink(linkRoot, rootPath)
+
+	// 根文件软链：默认 SymlinkReject 拒绝，SymlinkFollowOperatorSource 放行。
+	if _, err := imp.ImportFile(ctx, linkRoot, ports.DefaultFileImportOptions()); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("根软链在 SymlinkReject 下须返回 ErrSymlinkRejected，实际: %v", err)
+	}
+	followOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
+		FollowIncludes: true,
+		SymlinkPolicy:  pathalg.SymlinkFollowOperatorSource,
+	})
+	if err != nil {
+		t.Fatalf("NewFileImportOptions(follow): %v", err)
+	}
+	// Include 子文件软链：FollowIncludes=true + SymlinkReject 拒绝，SymlinkFollowOperatorSource 放行两节点。
+	rejectIncOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{FollowIncludes: true})
+	if err != nil {
+		t.Fatalf("NewFileImportOptions(reject+inc): %v", err)
+	}
+	if _, err := imp.ImportFile(ctx, rootPath, rejectIncOpts); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("Include 软链在 SymlinkReject 下须返回 ErrSymlinkRejected，实际: %v", err)
+	}
+	bFollow, err := imp.ImportFile(ctx, linkRoot, followOpts)
+	if err != nil || len(bFollow.Nodes()) != 2 {
+		t.Fatalf("SymlinkFollowOperatorSource 下根+子软链须成功导入 2 节点: nodes=%d err=%v", len(bFollow.Nodes()), err)
 	}
 }
 

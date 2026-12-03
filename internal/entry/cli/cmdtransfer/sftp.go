@@ -186,7 +186,7 @@ func isSFTPSubcommand(tok string) bool {
 	}
 }
 
-// parseSFTPArgs 在跳过全部前置通用标志与 SSH 选项（-P/-p/-l/-i/-J/-o/-F 等）后的首个非选项位置词上识别 SFTP 子命令，
+// parseSFTPArgs 在跳过全部前置通用标志与 SSH 选项（-P/-p/-l/-i/-J/-o 等）后的首个非选项位置词上识别 SFTP 子命令，
 // 防止 `xops sftp --lang zh ls web /tmp` 或 `xops sftp -P 2222 ls web /tmp` 静默误路由为拨号名为 "ls" 的交互主机；
 // 显式 `--` 之后的全部参数均按普通位置参数保留，不触发子命令识别。
 func parseSFTPArgs(args []string) (sftpArgs, error) {
@@ -287,8 +287,8 @@ func parseSFTPShortCluster(cur *clikit.FlagCursor, cluster string, out *sftpArgs
 			out.recursive = true
 		case 'v', 'q':
 			out.diag.ApplyShortFlag(ch)
-		case 'p', 'l', 'i', 'J', 'o', 'F', 'c', '4', '6':
-			_, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts, &out.common.ConfigFile)
+		case 'p', 'l', 'i', 'J', 'o', 'c', '4', '6':
+			_, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, rest, &out.cliOpts)
 			if err != nil {
 				return err
 			}
@@ -461,10 +461,10 @@ func parseSFTPTransferTuningFlag(cur *clikit.FlagCursor, name, inlineVal string,
 func sftpRemoteCall(target string, cliOpts option.OptionLayer) engine.RemoteCall {
 	return engine.RemoteCall{
 		TargetInput: engine.TargetInput{
-			TargetSpec:          target,
-			CLIOptions:          cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      target,
+			CLIOptions:      cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		},
 	}
 }

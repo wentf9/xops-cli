@@ -2,7 +2,7 @@
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [OpenSSH 兼容设计规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等设计规范（ADR-020）](./v2-feature-parity-design.md) · [本规范配套分阶段实施计划](./v2-config-convergence-implementation-plan.md)  
 > **核验基线**：统一 DNS 与解析层基线 `357e8fba`（`refactor/v2-architecture`，当前锁 `core/v1.4.0`，2026-12-02）→ 预期完工锁版 `core/v1.5.0`  
-> **文档状态**：**设计定稿（v2.0 — 已锁定全部 4 项架构拍板决策并完成双路独立源码对抗评审校准，待进入 Phase 0 实施）**
+> **文档状态**：**设计定稿（v2.1 — 已锁定全部 4 项架构拍板决策，完成双路源码对抗评审校准 `R-B1..R-B8`/`R-M1..R-M6` 与 Phase 4 实施期跨层校准 `R-B9`/`R-B10`/`R-M7`）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让安全底线**
@@ -46,9 +46,9 @@
 
 ---
 
-## 2. 双路源码对抗评审校准记录（v2.0）
+## 2. 双路源码对抗评审与实施期校准记录（v2.1）
 
-设计定稿前经两路独立源码对抗评审（安全不变量/循环依赖/`xopsvet` 视角 + DNS/离线同步/全仓边界用例视角），共定位并闭环 **8 项 `[Blocker]`** 与 **6 项 `[Major]`**：
+设计定稿前经两路独立源码对抗评审（安全不变量/循环依赖/`xopsvet` 视角 + DNS/离线同步/全仓边界用例视角），定位并闭环 **8 项 `[Blocker]`**（`R-B1..R-B8`）与 **6 项 `[Major]`**（`R-M1..R-M6`）；Phase 4 独立评审熔断后追加跨层契约与安全校准 **1 项 `[Blocker]`**（`R-B9`）与 **2 项 `[Major]`**（`R-B10`、`R-M7`），合计 17 项均严格遵循 §1.3 已锁定的 4 项用户决策：
 
 | 编号 | 级别 | 源码实证隐患 | 最终定稿裁决 |
 | :---: | :---: | :--- | :--- |
@@ -66,6 +66,9 @@
 | **R-M4** | `Major` | `MatchAdHocRule` 缺合法 `ResolutionTier`（`trace.go:38-44`）；删除 `canonicalize_cname.go` 后 `MatchDNSCNAME`/`AppendCanonicalDNSTrace` 成死代码。 | `ResolutionTier` 定为 `TierManaged \| TierAdHocRule \| TierCustomDNS \| TierSystemDNS`；同步删除 `MatchDNSCNAME` 与 `AppendCanonicalDNSTrace`。 |
 | **R-M5** | `Major` | `xops ssh <adhoc> --remember` 命中含 Vault 认证的 `AdHocRule` Profile 时会被 `IsSafeRememberAuth` 拒载；`RememberTargetResult.IsValid()` 硬要求 `r.identity.IsValid()`。 | `ResolvedTarget` 透出 `MatchedAdHocProfile Option[ProfileID]` 供 `--remember` 优先绑定 `Profiles: [matched]` + `IdentityRef: None`；`RememberTargetResult.Identity` 适配可选或有效 Identity。 |
 | **R-M6** | `Major` | 遗漏 `assetfmt.FilterNodesByEffectiveTag`、`format_inventory.go`、`tuiform.hostItemFromNode`/`filter.go`、`muxwire/vault_filter.go`、`muxdaemon/handshake_codec.go`、`cmd/xops-migrate/e2e*_test.go`（`"-F", "none"`）、`clikit/lang_scan_spec.go`。 | 全部纳入 Phase 4 改造明细；`HandshakeVersion` 升 `1 -> 2`；`Doctor` 增 `ProfileCount`/`unused_profile`/`adhoc_rule_missing_profile` 及 `FindIdentityReferences` 防误报。 |
+| **R-B9** | `Blocker` | `ports.FileImportOptionsSpec` 与 `engine.ImportRequest` 缺失请求级 `SymlinkPolicy`，迫使 `OpenSSHImporterSpec`/`CSVImporterSpec` 持有构造期静态策略且 `cmd/xops/adapters_wire.go` 硬编码 `SymlinkFollowOperatorSource`，导致 CLI `--file` 路径静默丢弃 `--symlink-policy` 且 `simports.FileFormatImporter` 硬编码放行软链，形成全链路 Fail-Open。 | `ports.FileImportOptionsSpec`、`engine.ImportRequest`、`invmutate.ImportSourceRequest` 与 `ImportGateParamsSpec` 统一承载请求级 `SymlinkPolicy`（零值 `SymlinkReject`，`INV-E4` 审批参数恒定绑定 `"symlink_policy"`，MCP 与流/包互斥路径禁非 `SymlinkReject`）；移除 `OpenSSHImporterSpec`/`CSVImporterSpec` 静态策略字段与 `adapters_wire.go` 硬编码 `SymlinkFollowOperatorSource`；`tck.RunFileFormatImporterSuite`（`SymlinkPath`）与 `sim.FileFormatImporter` 同步强制校验请求级软链策略。 |
+| **R-B10** | `Major` | `ResolvedTarget` 仅暴露 `MatchedAdHocProfile` 未表达该 Profile 是否实际提供本次认证身份，`invresolve.resolveRememberInheritedIdentity` 隐式回落 `Graph.DefaultIdentity` 违反 R-B3，`rememberUsesProfileInheritedIdentity` 未校验 `!req.User.IsValid()`，导致 `clikit/remember.go` 靠试错重试触发身份错绑与门控/审计污染。 | `ResolvedTarget` 新增 `MatchedAdHocProfileProvidesIdentity() bool`（构造与 `IsValid()` 强制不变量 `!provides \|\| MatchedAdHocProfile.IsSome()`，仅命中含 `IdentityRef` 模板、通过 `INV-E2` 未被剥离且无 `ExplicitAuth`/CLI `IdentityFile` 覆写时为 `true`）；Core `RememberTarget`（`resolveRememberInheritedIdentity`）彻底禁止隐式回落 `Graph.DefaultIdentity` 且收紧 `rememberUsesProfileInheritedIdentity` 要求 `!req.User.IsValid()`；`clikit/remember.go` 去除试错重试，单次精确提交。 |
+| **R-M7** | `Major` | `hosts probe --privilege --save` 未对齐 R-M1 成对原子提权语义：当节点 `Privilege == None` 继承 Profile 提权与 `PrivilegePasswordRef` 时直接写入 `Node.Privilege` 会静默切断模板密码引用；且已有节点从 `su` 探测切换为 `sudo` 时未按 `AllowsPromptPattern()` 清理旧 `PromptPattern` 并吞错。 | `hosts probe --privilege --save` 严格对齐 R-M1 成对原子提权语义：节点已有 `Privilege` 时仅在 `cur.Method() == probedKind && probedKind.AllowsPromptPattern()` 保留 `PromptPattern`（零吞错）；节点 `Privilege == None` 继承 Profile 提权时，探测方法与模板一致则保持 `Node.Privilege == None` 不遮蔽模板；不一致且节点无自有 `PrivilegePasswordRef` 但模板持有 `PrivilegePasswordRef` 时失败关闭报错（`KeyCLIHostsProbeSavePrivProfileConflict`），杜绝静默断链或跨层拼接。 |
 
 ---
 
@@ -247,23 +250,25 @@ inventory:
    - `invmutate.GuardInput` 持有 `AdHocRules`：`DeleteProfile` 拒删被 `adhoc_rules` 引用的 Profile；`strict_agent`/MCP 下的 `UpdateProfile` 一律拒绝修改被 `adhoc_rules` 引用的 Profile，阻断跨界投毒人类 CLI；
    - `UpdateIdentity`、`UpdateProfile`、`SetDefaultIdentity` 全量按 `EffectiveIdentityRef` 计算受影响节点并执行 `CheckAffectedNodesMutationGuard`。
 
-### 5.5 离线导入器与声明式幂等同步（R-B5 / R-B8）
+### 5.5 离线导入器与声明式幂等同步（R-B5 / R-B8 / R-B9）
 
-1. **`ports.FileFormatImporter` 具名可选扩展**：
+1. **`ports.FileFormatImporter` 具名可选扩展与请求级 `SymlinkPolicy`**：
    ```go
    type FileFormatImporter interface {
        FormatImporter
        ImportFile(ctx context.Context, path pathalg.LocalSourcePath, opts FileImportOptions) (inventory.ImportBundle, error)
    }
    ```
-   - CLI 下向 `OpenSSHImporter` 注入 `OperatorReadFS` + `ScopedRootFS` + `HomeDir` 支撑 `--follow-includes`；MCP 下为 `nil`，调用即返 `ports.ErrUnsupported`。
+   - `FileImportOptions.SymlinkPolicy()` 为离线文件读取符号链接策略的单一事实源：零值即最严失败关闭 **`SymlinkReject`**（`DefaultFileImportOptions()` 同步满足该零值语义，且 `FileImportOptionsSpec.SymlinkPolicy` 采用 `omitzero` 编解码），由 `ImportFile` 统一透传至根文件与全部递归 Include 文件读取；`OpenSSHImporterSpec`/`CSVImporterSpec` 与组合根均不持有构造期静态 `SymlinkPolicy`；MCP 沙箱与流/包导入互斥路径严禁非 `SymlinkReject` 请求；
+   - CLI 下向 `OpenSSHImporter` 注入 `OperatorReadFS` + `ScopedRootFS` + `HomeDir` 支撑 `--follow-includes`（`CSVImporter` 注入 `OperatorReadFS`）；MCP 下为 `nil`，调用即返 `ports.ErrUnsupported`；
+   - `tck.FileFormatImporterFixture` 提供可选 `SymlinkPath`，非空时 `tck.RunFileFormatImporterSuite` 强制校验 `DefaultFileImportOptions()`（`SymlinkReject`）返回 `ports.ErrSymlinkRejected` 而 `SymlinkFollowOperatorSource` 返回有效 `ImportBundle`（与 `sim.FileFormatImporter` 及宿主 `OpenSSHImporter`/`CSVImporter` 契约全量对齐）；
    - `openssh.ParseConfigFile` 跨全部 Include 文件聚合 `[]StreamDiagnostic`，遇原配置 `Canonicalize*`/`Match canonical`/`Match exec` 发射结构化非致命告警；空源导入恒 fail-closed，严禁清空已有资产。
 2. **同步语义与两阶段安全裁剪（`ImportSyncMode`: `Invalid | AddOnly | Upsert | Prune`）**：
    - `SyncSource{Format, SourceKey, ExternalID, OriginFile}` 中 `SourceKey` 恒为规范根同步作用域（`--sync-source` 或规范根路径），`OriginFile` 仅为展示字段；
    - 同源匹配优先按 `(Format, SourceKey, ExternalID)` 匹配（保证裸 IP 重映射 `ssh-<8hex>` 与重命名节点稳定对账），再回退 ID；
    - `Update`（格式感知）：仅针对匹配同源实体，人工实体恒标 `Conflict`；OpenSSH 同步无条件保留用户手工维护的 `Node` `Tags`/`Aliases`/`Profiles`/`Execution`/`Privilege`/`PrivilegePasswordRef`/`Description` 及用户手工改绑的 `IdentityRef`；遇已被人工节点共享引用的同源 `Host`/`Identity` 标 `Conflict` 防串改；CSV 同步兼容原生 `tags`/`aliases`/`description` 列；
    - `Prune` 两阶段序：先对 `Nodes` 判裁剪（校验 `GlobalProxy`/`ActiveEnrollNodes`/非裁剪 `Node.Proxy`/`Profile.Proxy`/`OriginAdHoc.ParentNode`），再在**剪后节点图**上对 `Hosts`/`Identities` 判裁剪（保护 `Profiles`/`DefaultIdentity`）；**任何携带 Vault `SecretRef` 的待裁剪或待降级 `Identity`/`Node` 强制标 `Conflict`（`"entity_has_vault_secrets"`）**；
-   - 门控绑定：`ImportGateParams` 绑定 `sync_mode`/`sync_source`/`follow_includes`；`execApplyImport` 对所有直接/间接 `Update`/`Prune` 节点执行 `CheckAffectedNodesMutationGuard` 与 `CheckDeleteNodeGuards`，MCP 禁 `Prune`。
+   - 门控绑定：`ImportGateParams` 恒定绑定 `sync_mode`/`sync_source`/`follow_includes`/`symlink_policy`（`INV-E4` 防审批令牌跨软链策略重放）；`execApplyImport` 对所有直接/间接 `Update`/`Prune` 节点执行 `CheckAffectedNodesMutationGuard` 与 `CheckDeleteNodeGuards`，MCP 禁 `Prune` 与非 `SymlinkReject`。
 
 ### 5.6 统一 DNS 与拨号职责划界（R-B2 / R-M4）
 

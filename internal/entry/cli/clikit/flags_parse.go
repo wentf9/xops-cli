@@ -17,11 +17,6 @@ func ParseLongFlagName(raw string) (name, val string, hasEq, isLong bool) {
 	return optkit.ParseLongFlagName(raw)
 }
 
-// SetConfigFile 校验并写入 OpenSSH `-F` 配置文件覆写路径（拒绝纯空白字符串）。
-func SetConfigFile(dst *string, raw string) error {
-	return optkit.SetConfigFile(dst, raw)
-}
-
 // ParseOptionalBool 解析布尔标志（无 `=value` 默认 true；有 `=value` 仅接受 true/false）。
 func ParseOptionalBool(name, inlineVal string, hasEq bool) (bool, error) {
 	return optkit.ParseOptionalBool(name, inlineVal, hasEq)

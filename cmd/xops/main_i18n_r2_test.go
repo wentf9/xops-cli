@@ -61,17 +61,13 @@ func assertCmdXopsTargetLabels(
 	_, _, _, idErr := resolveHostDirs(failingEnv{base: sys.NewSystemEnv()})
 	assertPureBilingual(t, "local_identity", idErr, enLoc, zhLoc, "local identity", "本机身份")
 
-	// 2. resolveOpenSSHConfigPath -> KeyCmdTargetOpenSSHConfig
-	_, sshCfgErr := resolveOpenSSHConfigPath("bad\x00cfg", homeDir)
-	assertPureBilingual(t, "openssh_config", sshCfgErr, enLoc, zhLoc, "OpenSSH config", "OpenSSH 配置")
-
-	// 3. splitAbsoluteAuditLocation -> KeyCmdTargetAuditLogFile
+	// 2. splitAbsoluteAuditLocation -> KeyCmdTargetAuditLogFile
 	_, _, audFileErr := splitAbsoluteAuditLocation("/tmp/bad\x00audit.jsonl")
 	assertPureBilingual(t, "audit_log_file", audFileErr, enLoc, zhLoc, "policy.guardrail.audit_log file", "policy.guardrail.audit_log 文件")
 
-	// 4. runSFTPShellSubEntry -> KeyCmdTargetInitialRemoteDir
+	// 3. runSFTPShellSubEntry -> KeyCmdTargetInitialRemoteDir
 	sftpErr := runSFTPShellSubEntry(ctx, cli.SFTPShellStartRequest{
-		InitOptions: cli.EngineInitOptions{OpenSSHConfigFile: "none"},
+		InitOptions: cli.EngineInitOptions{},
 		Locale:      domi18n.LocaleZh,
 		TargetSpec:  "127.0.0.1",
 		InitialDir:  "bad\x00dir",

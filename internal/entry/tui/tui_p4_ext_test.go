@@ -16,7 +16,6 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
-	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
@@ -38,7 +37,9 @@ type fullP4FakeEngine struct {
 	updateNodeReqs   []engine.NodeMutationRequest
 	deleteReqs       []engine.DeleteAssetRequest
 	probeTargets     []string
+	probeAllowAdHoc  bool
 	dockerTargets    []string
+	dockerAllowAdHoc bool
 	lastLogTarget    engine.LogTarget
 	vaultDoneCh      chan string
 	upsertDoneCh     chan string
@@ -65,7 +66,7 @@ func newFullP4FakeEngine(t *testing.T) *fullP4FakeEngine {
 	n2ID, _ := inventory.ParseNodeID("web-02")
 	tagOld, _ := inventory.ParseTag("legacy")
 	n2, _ := inventory.NewNode(inventory.NodeSpec{
-		ID: n2ID, HostRef: h2ID, IdentityRef: base.idents[0].ID(),
+		ID: n2ID, HostRef: h2ID, IdentityRef: algebraic.Some(base.idents[0].ID()),
 		Tags: []inventory.Tag{tagOld}, Origin: inventory.NewOriginManaged(),
 	})
 	base.hosts = append(base.hosts, h2)
@@ -144,6 +145,7 @@ func (f *fullP4FakeEngine) DeleteNode(_ context.Context, req engine.DeleteAssetR
 func (f *fullP4FakeEngine) ProbeShell(_ context.Context, req engine.ProbeShellRequest) (engine.ShellProbeResult, error) {
 	f.opMu.Lock()
 	f.probeTargets = append(f.probeTargets, req.TargetSpec)
+	f.probeAllowAdHoc = req.AllowAdHocRules
 	f.opMu.Unlock()
 	f.probeDoneCh <- req.TargetSpec
 	return zeroVal[engine.ShellProbeResult](), nil
@@ -152,6 +154,7 @@ func (f *fullP4FakeEngine) ProbeShell(_ context.Context, req engine.ProbeShellRe
 func (f *fullP4FakeEngine) ListDockerContainers(_ context.Context, req engine.ListDockerContainersRequest) (engine.ListDockerContainersResult, error) {
 	f.opMu.Lock()
 	f.dockerTargets = append(f.dockerTargets, req.TargetSpec)
+	f.dockerAllowAdHoc = req.AllowAdHocRules
 	f.opMu.Unlock()
 	f.dockerListDoneCh <- req.TargetSpec
 	return zeroVal[engine.ListDockerContainersResult](), nil
@@ -245,15 +248,15 @@ func TestModel_MetricsProgressBarsPauseAndSortPIDOrder(t *testing.T) {
 func TestModel_HostsMultiSelectReadOnlyRejectConflictAndBilingualModals(t *testing.T) {
 	cat := mustLoadCatalog(t)
 	hosts := buildSampleInventoryItems(t)
-	// 追加一个只读 OpenSSHVirtual 节点验证防修改与防多选守卫。
+	// 追加一个只读独立 Host（Origin:"host"）验证防修改与防多选守卫（保留 KeyTUIErrNodeReadOnly 拦截）。
 	hosts = append(hosts, tui.HostItem{
-		NodeID: "ssh-cfg-01", TargetSpec: "ssh-cfg-01", HostID: "h-v", Endpoint: "10.9.0.1:22",
-		User: "ops", Origin: option.OriginOpenSSHVirtual.String(), IsManagedNode: false,
+		NodeID: "bare-host-01", TargetSpec: "10.9.0.1:22", HostID: "bare-host-01", Endpoint: "10.9.0.1:22",
+		Origin: "host", IsManagedNode: false, IsStandaloneHost: true,
 	})
 	m := tui.NewModel(tui.ModelOptions{InitialView: tui.ViewHosts, InitialWidth: 120, InitialHeight: 36, Catalog: cat, Locale: domi18n.LocaleEn})
 	m = sendMsgToModel(m, tui.InventoryLoadedMsg{Revision: "rev-5", Hosts: hosts})
 
-	// Space 多选第一个托管节点 db-01，a 全选全部托管节点（跳过只读节点），v 反选清空。
+	// Space 多选第一个托管节点 db-01，a 全选全部托管节点（跳过只读独立 Host），v 反选清空。
 	m = pressKey(m, tea.KeyPressMsg{Code: tea.KeySpace, Text: " "})
 	if got := m.SelectedNodeIDs(); !slices.Equal(got, []string{"db-01"}) {
 		t.Fatalf("Space 单选失配: got=%v", got)
@@ -267,16 +270,16 @@ func TestModel_HostsMultiSelectReadOnlyRejectConflictAndBilingualModals(t *testi
 		t.Fatalf("全选后按 v 反选应清空: got=%v", m.SelectedNodeIDs())
 	}
 
-	// 移动光标到只读 OpenSSHVirtual 节点，按 e/d 均不得打开编辑/删除弹窗。
+	// 移动光标到只读独立 Host，按 e/d 均不得打开编辑/删除弹窗，且渲染 KeyTUIErrNodeReadOnly 提示。
 	m = pressKey(m, tea.KeyPressMsg{Code: 'j', Text: "j"})
 	m = pressKey(m, tea.KeyPressMsg{Code: 'j', Text: "j"})
 	m = pressKey(m, tea.KeyPressMsg{Code: 'e', Text: "e"})
-	if m.NodeFormActive() {
-		t.Fatalf("只读 OpenSSHVirtual 节点不得打开编辑表单")
+	if m.NodeFormActive() || !strings.Contains(m.View().Content, "read-only") {
+		t.Fatalf("只读独立 Host 不得打开编辑表单且应展示只读错误:\n%s", m.View().Content)
 	}
 	m = pressKey(m, tea.KeyPressMsg{Code: 'd', Text: "d"})
 	if m.ConfirmModalActive() {
-		t.Fatalf("只读 OpenSSHVirtual 节点不得打开删除确认弹窗")
+		t.Fatalf("只读独立 Host 不得打开删除确认弹窗")
 	}
 
 	// 新建表单遭遇 CAS 冲突（ErrRevisionConflict）时必须保留表单与输入内容，且大写 L 切换语言不崩。
@@ -444,6 +447,10 @@ func assertP4ControllerRecordedState(t *testing.T, eng *fullP4FakeEngine) {
 	}
 	if len(eng.updateNodeReqs) != 2 || eng.lockCalls != 1 || eng.unlockKeyCalls != 1 {
 		t.Fatalf("控制操作计数异常: update=%d lock=%d keyfile=%d", len(eng.updateNodeReqs), eng.lockCalls, eng.unlockKeyCalls)
+	}
+	if !eng.probeAllowAdHoc || !eng.dockerAllowAdHoc {
+		t.Fatalf("ProbeShell 与 ListDockerContainers 必须置正向 AllowAdHocRules=true: probe=%v docker=%v",
+			eng.probeAllowAdHoc, eng.dockerAllowAdHoc)
 	}
 }
 

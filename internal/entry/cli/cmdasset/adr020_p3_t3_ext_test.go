@@ -224,7 +224,7 @@ func mustManagedNode(t *testing.T, id string, tags ...string) inventory.Node {
 		parsedTags = append(parsedTags, tg)
 	}
 	n, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Tags: parsedTags, Origin: inventory.NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: parsedTags, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode 失败: %v", err)

@@ -91,8 +91,8 @@ func TestHostsCLI_AliasGetSyncFlagsAndSharedInlineProtection(t *testing.T) {
 	n1ID, _ := inventory.ParseNodeID("n1")
 	n1Al, _ := inventory.ParseAlias("n1-alias")
 	n2ID, _ := inventory.ParseNodeID("n2")
-	n1, _ := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: hID, IdentityRef: idID, Aliases: []inventory.Alias{n1Al}, Origin: inventory.NewOriginManaged()})
-	n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+	n1, _ := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: hID, IdentityRef: algebraic.Some(idID), Aliases: []inventory.Alias{n1Al}, Origin: inventory.NewOriginManaged()})
+	n2, _ := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 	g, err := inventory.NewGraph(inventory.GraphSpec{
 		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{n1, n2},
 	})

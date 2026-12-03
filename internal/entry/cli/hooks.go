@@ -10,7 +10,7 @@ import (
 type (
 	// SessionRunner 定义 CLI 入站层驱动核心 SSH 执行与关闭的最小引擎契约（*engine.Engine 原生实现）。
 	SessionRunner = clikit.SessionRunner
-	// EngineInitOptions 描述 CLI 命令按需初始化核心引擎时透传给组合根的只读覆盖项（含 -F 与 --policy）。
+	// EngineInitOptions 描述 CLI 命令按需初始化核心引擎时透传给组合根的只读覆盖项（含 --policy 与 --dns-server）。
 	EngineInitOptions = clikit.EngineInitOptions
 	// EngineHandle 封装按需创建的运行期引擎及其确定性逆序关闭回调。
 	EngineHandle = clikit.EngineHandle
@@ -59,6 +59,8 @@ type (
 	OperatorFileReader = clikit.OperatorFileReader
 	// WorkDirResolver 为组合根注入的当前工作目录解析钩子，避免入口层直接调用 os.Getwd。
 	WorkDirResolver = clikit.WorkDirResolver
+	// HomeDirResolver 为组合根注入的用户主目录解析钩子，避免入口层直接调用 os.UserHomeDir。
+	HomeDirResolver = clikit.HomeDirResolver
 
 	// SSHCommandArgs 描述 `xops ssh` 解析后的强类型参数与 OpenSSH CLI 选项覆盖层。
 	SSHCommandArgs = cmdssh.SSHCommandArgs

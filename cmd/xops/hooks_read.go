@@ -169,6 +169,14 @@ func resolveWorkDir() (pathalg.LocalDir, error) {
 	return pathalg.ParseLocalDir(abs)
 }
 
+// newHomeDirResolver 构造按需经受控 EnvPort 解析用户主目录的钩子（零 os.UserHomeDir，零启动期触盘）。
+func newHomeDirResolver(env ports.EnvPort) cli.HomeDirResolver {
+	return func() (pathalg.LocalDir, error) {
+		homeDir, _, _, err := resolveHostDirs(env)
+		return homeDir, err
+	}
+}
+
 func envMapToSlice(env ports.EnvPort) []string {
 	if env == nil {
 		return nil

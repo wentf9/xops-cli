@@ -95,7 +95,7 @@ func parsePlaybookShortCluster(cur *clikit.FlagCursor, cluster string, out *play
 			out.common.ShowHelp = true
 			return nil
 		}
-		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts, &out.common.ConfigFile)
+		handled, consumedRest, err := clikit.ApplyCommonSSHShortOption(cur, ch, cluster[i+1:], &out.cliOpts)
 		if err != nil {
 			return err
 		}

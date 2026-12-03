@@ -60,7 +60,8 @@ func TestNodeUpsertFlagsValidationAndInlineBundleDraft(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildNodeOrBundleDraft 失败: %v", err)
 	}
-	if !draft.HasBundle || draft.RawHostID.String() != "host-web-1" || draft.IdentID.String() != "id-web-1" ||
+	identID, hasIdent := draft.IdentID.Get()
+	if !draft.HasBundle || draft.RawHostID.String() != "host-web-1" || !hasIdent || identID.String() != "id-web-1" ||
 		draft.InlineEndpoint.Port() != 2222 || draft.InlineUser.String() != "ops" {
 		t.Fatalf("内联建档草稿推导异常: %+v", draft)
 	}
@@ -74,5 +75,58 @@ func TestNodeUpsertFlagsValidationAndInlineBundleDraft(t *testing.T) {
 	}
 	if _, err := assetprof.BuildNodeOrBundleDraft(assetprof.NodeUpsertFlags{IDRaw: "web-1", AddrRaw: "192.0.2.10:22"}, false); !errors.Is(err, clikit.ErrUsage) {
 		t.Fatalf("仅传 --address 缺 --user 期望 ErrUsage, 实际=%v", err)
+	}
+
+	assertNodeInlineModeAlignmentAndAuthReject(t)
+}
+
+func assertNodeInlineModeAlignmentAndAuthReject(t *testing.T) {
+	t.Helper()
+	// Minor #2 回归：放行 `add-node --address ... --identity <existing>` 与仅改地址的 `update-node --id x --address ...`。
+	addReuseFlags, err := assetprof.ParseNodeUpsertFlags([]string{"--id", "web-reuse", "--address", "192.0.2.20:22", "--identity", "id-existing"})
+	if err != nil {
+		t.Fatalf("ParseNodeUpsertFlags(add reuse): %v", err)
+	}
+	addReuseDraft, err := assetprof.BuildNodeOrBundleDraft(addReuseFlags, false)
+	if err != nil {
+		t.Fatalf("add-node --address --identity <existing> 必须放行: %v", err)
+	}
+	if !addReuseDraft.HasBundle || addReuseDraft.HasInlineIdentity || !addReuseDraft.ExplicitIdent {
+		t.Fatalf("add-node --address --identity 草稿状态异常: %+v", addReuseDraft)
+	}
+	if gotID, ok := addReuseDraft.IdentID.Get(); !ok || gotID.String() != "id-existing" {
+		t.Fatalf("复用身份 ID 失配: ok=%v got=%s", ok, gotID)
+	}
+
+	updAddrFlags, err := assetprof.ParseNodeUpsertFlags([]string{"--id", "web-1", "--address", "192.0.2.30:2222"})
+	if err != nil {
+		t.Fatalf("ParseNodeUpsertFlags(update addr only): %v", err)
+	}
+	updAddrDraft, err := assetprof.BuildNodeOrBundleDraft(updAddrFlags, true)
+	if err != nil {
+		t.Fatalf("仅改地址的 update-node --id x --address 必须放行: %v", err)
+	}
+	if !updAddrDraft.HasBundle || updAddrDraft.HasInlineIdentity || updAddrDraft.ExplicitIdent || updAddrDraft.InlineEndpoint.Port() != 2222 {
+		t.Fatalf("仅改地址 update-node 草稿状态异常: %+v", updAddrDraft)
+	}
+
+	// Minor #2 回归：无 `--user` 时传任意 `--auth-*` 参数均必须返回 ErrUsage（严禁静默丢弃）。
+	for _, tc := range []struct {
+		name     string
+		isUpdate bool
+		args     []string
+	}{
+		{"add_profile_with_auth_kind", false, []string{"--id", "n1", "--address", "10.0.0.1:22", "--profile", "prod", "--auth-kind", "agent"}},
+		{"add_identity_with_key_path", false, []string{"--id", "n2", "--address", "10.0.0.1:22", "--identity", "id-1", "--key-path", "/tmp/k"}},
+		{"update_addr_with_password_ref", true, []string{"--id", "n3", "--address", "10.0.0.1:22", "--password-ref", "offline/pw"}},
+		{"direct_host_with_auth_kind", false, []string{"--id", "n4", "--host", "h1", "--auth-kind", "password"}},
+	} {
+		parsed, pErr := assetprof.ParseNodeUpsertFlags(tc.args)
+		if pErr != nil {
+			t.Fatalf("ParseNodeUpsertFlags(%s): %v", tc.name, pErr)
+		}
+		if _, dErr := assetprof.BuildNodeOrBundleDraft(parsed, tc.isUpdate); !errors.Is(dErr, clikit.ErrUsage) {
+			t.Fatalf("%s 无 --user 传 --auth-* 期望 ErrUsage，实际=%v", tc.name, dErr)
+		}
 	}
 }

@@ -22,11 +22,11 @@ import (
 
 const csvFormatName = "csv"
 
-// CSVImporter 实现 ports.FileFormatImporter（Import + ImportFile），将规范 CSV 清单流或本地文件解析为格式无关 inventory.ImportBundle（ADR-006 / ADR-021）：
+// CSVImporter 实现 ports.FileFormatImporter（Import + ImportFile），将规范 CSV 清单流或本地文件解析为格式无关 inventory.ImportBundle（ADR-006 / ADR-021 / R-B9）：
 //   - 同时支持带规范表头的 CSV（alias/name, address/host, port, user, key_path, cert_path, proxy_jump, aliases, tags, description）
 //     与无表头 4 列紧凑格式（alias,address,port,user）；
 //   - 严格拒绝任何明文密码/机密列（password/passwd/passphrase/secret/token/private_key/totp_secret）；
-//   - 流式 Import 按 sourceName 推导可选 SyncSource（空串保持 None），离线文件 ImportFile 仅在注入 ReadFS 时启用；
+//   - 流式 Import 按 sourceName 推导可选 SyncSource（空串保持 None），离线文件 ImportFile 仅在注入 ReadFS 时启用并严格执行请求级 opts.SymlinkPolicy()；
 //   - 100% 零 v1 代码、零裸 os.*、零 nolint 抑制指令。
 //
 //xops:opaque
@@ -35,18 +35,14 @@ type CSVImporter struct {
 	maxImportBytes int64
 	defaultPort    uint16
 	readFS         ports.OperatorReadFS
-	symlinkPolicy  pathalg.SymlinkPolicy
 	valid          bool
 }
 
-// NewCSVImporter 校验读取字节上限、默认端口与软链策略后构造 CSVImporter。
+// NewCSVImporter 校验读取字节上限与默认端口后构造 CSVImporter。
 func NewCSVImporter(spec CSVImporterSpec) (*CSVImporter, error) {
 	maxBytes, err := normalizeBoundedLimit(spec.MaxImportBytes, defaultMaxImportBytes, maxAllowedImportBytes, "MaxImportBytes")
 	if err != nil {
 		return nil, err
-	}
-	if !spec.SymlinkPolicy.IsValid() {
-		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "SymlinkPolicy"))
 	}
 	defPort := spec.DefaultPort
 	if defPort == 0 {
@@ -56,7 +52,6 @@ func NewCSVImporter(spec CSVImporterSpec) (*CSVImporter, error) {
 		maxImportBytes: maxBytes,
 		defaultPort:    defPort,
 		readFS:         spec.ReadFS,
-		symlinkPolicy:  spec.SymlinkPolicy,
 		valid:          true,
 	}, nil
 }
@@ -84,7 +79,7 @@ func (i *CSVImporter) Import(ctx context.Context, sourceName string, r io.Reader
 	return i.parseCSVBytes(ctx, raw, syncKey, syncKey)
 }
 
-// ImportFile 通过注入的 OperatorReadFS 有界读取本地 CSV 文件并附带规范根 SyncSource；
+// ImportFile 通过注入的 OperatorReadFS 按请求级 opts.SymlinkPolicy() 有界读取本地 CSV 文件并附带规范根 SyncSource；
 // 未注入 ReadFS 时严格失败关闭返回包装 ports.ErrUnsupported 的错误。
 func (i *CSVImporter) ImportFile(
 	ctx context.Context,
@@ -94,7 +89,7 @@ func (i *CSVImporter) ImportFile(
 	if err := validateImportFileArgs(ctx, i != nil && i.valid, "CSVImporter", csvFormatName, i.readFS, path, opts); err != nil {
 		return zeroVal[inventory.ImportBundle](), err
 	}
-	raw, err := readBoundedOperatorFile(ctx, i.readFS, path, i.symlinkPolicy, i.maxImportBytes)
+	raw, err := readBoundedOperatorFile(ctx, i.readFS, path, opts.SymlinkPolicy(), i.maxImportBytes)
 	if err != nil {
 		return zeroVal[inventory.ImportBundle](), err
 	}

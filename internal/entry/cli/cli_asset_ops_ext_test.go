@@ -270,11 +270,14 @@ func TestApp_GlobalFlagsVersionJSONAndAllHelpTopics(t *testing.T) {
 		t.Fatalf("version/help/非法全局标志绝不应调用 EngineFactory，实际=%d", h.factoryCalls)
 	}
 
-	// 4) 全局 --policy + -F 正确透传到 EngineInitOptions。
-	if code := h.app.Run(context.Background(), []string{"--policy", "direct_operator", "-F", "/tmp/global.cfg", "ssh", "web", "id"}); code != 0 {
-		t.Fatalf("全局 --policy/-F 透传失败: code=%d stderr=%q", code, h.stderr.String())
+	// 4) 全局 --policy 正确透传到 EngineInitOptions；已移除的 -F 返回 ExitUsage。
+	if code := h.app.Run(context.Background(), []string{"--policy", "direct_operator", "ssh", "web", "id"}); code != 0 {
+		t.Fatalf("全局 --policy 透传失败: code=%d stderr=%q", code, h.stderr.String())
 	}
-	if h.lastInitOpts.PolicyProfile != engine.PolicyProfileDirectOperator || h.lastInitOpts.OpenSSHConfigFile != "/tmp/global.cfg" {
+	if h.lastInitOpts.PolicyProfile != engine.PolicyProfileDirectOperator {
 		t.Fatalf("EngineInitOptions 失配: %+v", h.lastInitOpts)
+	}
+	if code := h.app.Run(context.Background(), []string{"-F", "/tmp/global.cfg", "ssh", "web", "id"}); code != 2 {
+		t.Fatalf("已移除的全局 -F 必须返回 ExitUsage(2)，实际=%d", code)
 	}
 }

@@ -65,7 +65,6 @@ type hostAdapters struct {
 	dnsResolver              *sysdns.Resolver
 	hasDNSOverride           bool
 	diagnosticSink           ports.DiagnosticSink
-	openSSH                  ports.OpenSSHConfigSource
 	invStore                 *store.YAMLInventoryStore
 	journalStore             *store.WALJournalStore
 	importers                []ports.FormatImporter
@@ -135,7 +134,8 @@ func wireRuntime(
 }
 
 // wireRuntimeWithLocalizer 统一装配全部真实宿主适配器与核心引擎，并将可选 Localizer 注入宿主交互适配器。
-// MCP 模式严格保证 engine.Config.OperatorReadFS == nil、Interaction == nil，且将对账交由 MCPServer.Prepare(ctx) 统一执行。
+// MCP 模式严格保证 engine.Config.OperatorReadFS == nil、Terminal == nil、Interaction == nil 与 AllowAdHocRules == false，
+// 且将对账交由 MCPServer.Prepare(ctx) 统一执行。
 func wireRuntimeWithLocalizer(
 	ctx context.Context,
 	opts cli.EngineInitOptions,
@@ -195,7 +195,9 @@ func wireRuntimeWithLocalizer(
 }
 
 // buildEngineConfig 将装配完成的宿主出站适配器投影为不可变 engine.Config；
-// 仅在 CLI 模式下注入 OperatorReadFS、Terminal 与 Interaction，MCP 模式维持严格物理隔离（统一 DNSResolver 在双模式下按 OperatorFS 隔离注入）。
+// 仅在 CLI 模式下注入 OperatorReadFS、Terminal、Interaction 并正向置 AllowAdHocRules=true，
+// MCP 模式维持严格物理隔离（AllowAdHocRules=false、DisallowForwardAgent=true、零 OperatorReadFS/Terminal/Interaction，
+// 顶层只读 AdHocRules 仍透传至核心供 InventoryService.ForMCPSandbox 保留防跨界投毒守卫；统一 DNSResolver 在双模式下按 OperatorFS 隔离注入）。
 // （Process 供托管节点 ProxyCommand 与 RuleCommand MFA 在 dial.Dialer 中消费，MCPSession 侧已在 core/engine/internal/assembly 中强制置 nil）。
 func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	cfg := engine.Config{
@@ -209,7 +211,7 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 		HomeDir:                   algebraic.Some(a.homeDir),
 		Env:                       a.env,
 		Process:                   a.proc,
-		OpenSSH:                   a.openSSH,
+		AdHocRules:                a.policyCfg.AdHocRules,
 		Vault:                     a.vault.router,
 		VaultControl:              a.vault.control,
 		VaultControlRouter:        a.vault.controlRouter,
@@ -237,10 +239,12 @@ func buildEngineConfig(a hostAdapters, mode runtimeMode) engine.Config {
 	case runtimeModeCLI:
 		cfg.OperatorReadFS = a.readFS
 		cfg.Terminal = a.term
+		cfg.AllowAdHocRules = true
 		if a.interaction != nil {
 			cfg.Interaction = a.interaction
 		}
 	case runtimeModeMCP:
+		cfg.AllowAdHocRules = false
 		cfg.DisallowForwardAgent = true
 	}
 	return cfg

@@ -176,7 +176,7 @@ func mustGraphEntry(t *testing.T, id, hostAddr string, auth inventory.AuthMethod
 	node, err := inventory.NewNode(inventory.NodeSpec{
 		ID:                   nid,
 		HostRef:              hid,
-		IdentityRef:          iid,
+		IdentityRef:          algebraic.Some(iid),
 		Proxy:                proxy,
 		Options:              option.UnsetOptionLayer(),
 		Privilege:            privOpt,
@@ -285,17 +285,19 @@ func TestCollectReferencedVaultStores_AllAuthVariantsAndZeroRef(t *testing.T) {
 }
 
 type fakeInteractiveVaultEngine struct {
-	resolved      engine.ResolvedTarget
-	controlled    []string
-	statuses      map[string]ports.VaultStatus
-	statusErrs    map[string]error
-	unlockErrs    map[string]error
-	statusCalls   []string
-	unlockCalls   []string
-	unlockOnValid bool
+	resolved       engine.ResolvedTarget
+	controlled     []string
+	statuses       map[string]ports.VaultStatus
+	statusErrs     map[string]error
+	unlockErrs     map[string]error
+	statusCalls    []string
+	unlockCalls    []string
+	unlockOnValid  bool
+	lastResolveReq engine.ResolveTargetRequest
 }
 
-func (f *fakeInteractiveVaultEngine) ResolveTarget(context.Context, engine.ResolveTargetRequest) (engine.ResolvedTarget, error) {
+func (f *fakeInteractiveVaultEngine) ResolveTarget(_ context.Context, req engine.ResolveTargetRequest) (engine.ResolvedTarget, error) {
+	f.lastResolveReq = req
 	return f.resolved, nil
 }
 func (f *fakeInteractiveVaultEngine) ControlledStores() []string {
@@ -513,5 +515,78 @@ func assertUnlockPropagatesErrors(t *testing.T, ctx context.Context, inter stubI
 				t.Fatalf("失败后严禁继续或重复提示，实际 unlockCalls=%v", eng.unlockCalls)
 			}
 		})
+	}
+}
+
+func mustAdHocRuleEngine(t *testing.T) (*engine.Engine, inventory.ProfileID) {
+	t.Helper()
+	identID, _ := inventory.ParseIdentityID("id-adhoc-pw")
+	user, _ := option.ParseUsername("adhocops")
+	pwAuth, _ := inventory.NewAuthPassword(mustRef(t, "adhocstore/login_pw"))
+	ident, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: identID, User: user, Auth: pwAuth})
+	profID, _ := inventory.ParseProfileID("prof-adhoc-10")
+	prof, _ := inventory.NewProfile(inventory.ProfileSpec{ID: profID, IdentityRef: algebraic.Some(identID)})
+	g, err := inventory.NewGraph(inventory.GraphSpec{
+		Identities: []inventory.Identity{ident}, Profiles: []inventory.Profile{prof}, KnownStores: []string{"adhocstore"},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph: %v", err)
+	}
+	cidr, _ := netaddr.ParseIPPrefix("10.99.0.0/16")
+	rule, _ := inventory.NewAdHocRule(inventory.AdHocRuleSpec{
+		Name: "corp-10", CIDRs: []netaddr.IPPrefix{cidr}, Profile: profID,
+	})
+	ruleSet, _ := inventory.NewAdHocRuleSet([]inventory.AdHocRule{rule})
+	entropy := sys.NewCryptoEntropy()
+	pid, _ := ports.NewProcessInstanceIDFrom(entropy)
+	sink := noopAuditSink{procID: pid}
+	homeDir, _ := pathalg.ParseLocalDir(t.TempDir())
+	eng, err := engine.New(engine.Config{
+		Profile: engine.PolicyProfileDirectOperator, Guardrail: engine.DefaultGuardrailConfig(),
+		Clock: sys.NewSystemClock(), Entropy: entropy, AuditSink: sink, Reconciler: sink,
+		ScopedFS: osfs.NewScopedRootFS(), HomeDir: algebraic.Some(homeDir),
+		InventoryStore: memInvStore{graph: g}, AllowAdHocRules: true, AdHocRules: ruleSet,
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	return eng, profID
+}
+
+// TestResolveAndCollectVaultStores_AllowsAdHocRules 验证 muxwire 后台拉起目标解析正向置位 AllowAdHocRules: true（ADR-021 R-B4），
+// 能够命中顶层只读 adhoc_rules -> Profile -> Password Identity 并完整收集其引用的凭据库名称。
+func TestResolveAndCollectVaultStores_AllowsAdHocRules(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	ctx := context.Background()
+	eng, profID := mustAdHocRuleEngine(t)
+	defer func() { _ = eng.Close(ctx) }()
+
+	resolved, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target: "10.99.1.5", AllowDNSResolve: true, AllowAdHocRules: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(10.99.1.5): %v", err)
+	}
+	if matchedProf, ok := resolved.MatchedAdHocProfile().Get(); !ok || !matchedProf.Equal(profID) {
+		t.Fatalf("期望命中 AdHocRule 模板 %s，实际 ok=%v matched=%s", profID, ok, matchedProf)
+	}
+	if stores := muxwire.CollectReferencedVaultStores(resolved); !slices.Equal(stores, []string{"adhocstore"}) {
+		t.Fatalf("AdHocRule 命中的密码凭据库必须被收集，期望 [adhocstore]，实际=%v", stores)
+	}
+	unlockedSt, _ := ports.NewVaultStatus(ports.VaultStatusSpec{State: ports.VaultStateUnlocked})
+	fakeEng := &fakeInteractiveVaultEngine{
+		resolved: resolved, controlled: []string{"adhocstore"},
+		statuses: map[string]ports.VaultStatus{"adhocstore": unlockedSt},
+	}
+	spec := muxdaemon.HandshakeSpec{Version: muxdaemon.HandshakeVersion, TargetSpec: "10.99.1.5", InteractiveDetach: true}
+	if err := muxwire.UnlockInteractiveVaults(ctx, fakeEng, stubInteraction{canInteract: true}, spec, []string{"adhocstore"}, false); err != nil {
+		t.Fatalf("UnlockInteractiveVaults(fake): %v", err)
+	}
+	if !fakeEng.lastResolveReq.AllowAdHocRules || !fakeEng.lastResolveReq.AllowDNSResolve {
+		t.Fatalf("muxwire 必须正向置位 AllowAdHocRules=true & AllowDNSResolve=true，实际=%+v", fakeEng.lastResolveReq)
+	}
+	if err := muxwire.UnlockInteractiveVaults(ctx, eng, stubInteraction{canInteract: true}, spec, []string{"adhocstore"}, false); err != nil {
+		t.Fatalf("UnlockInteractiveVaults(AdHocRule): %v", err)
 	}
 }

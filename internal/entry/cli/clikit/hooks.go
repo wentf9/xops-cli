@@ -17,8 +17,6 @@ type pathalgRemotePath = pathalg.RemotePath
 
 // EngineInitOptions 描述 CLI 按需初始化核心引擎时透传给组合根的只读覆盖参数。
 type EngineInitOptions struct {
-	// OpenSSHConfigFile 为 `-F <configfile>` 指定的 OpenSSH 配置文件覆盖路径（空串沿用默认配置，"none" 禁用）。
-	OpenSSHConfigFile string
 	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表（优先于 XOPS_DNS_SERVERS 与 config.yaml dns:）。
 	DNSServers []string
 	// PolicyProfile 为 `--policy` 指定的安全策略配置档（零值 PolicyProfileInvalid 表示沿用宿主默认配置档）。
@@ -149,19 +147,18 @@ func (r *Runtime) EffectiveLocale() domi18n.Locale {
 	return domi18n.LocaleEn
 }
 
-// EffectiveInitOptions 合并全局与命令级 `-F` / `--policy` 覆盖项、全局 `--dns-server` 及生效语言，生成最终 EngineInitOptions。
-func (r *Runtime) EffectiveInitOptions(localCfg string, localPolicy engine.PolicyProfile) EngineInitOptions {
-	return r.EffectiveInitOptionsFromCommon(CommonFlags{ConfigFile: localCfg, Policy: localPolicy})
+// EffectiveInitOptions 合并全局与命令级 `--policy` 覆盖项、全局 `--dns-server` 及生效语言，生成最终 EngineInitOptions。
+func (r *Runtime) EffectiveInitOptions(localPolicy engine.PolicyProfile) EngineInitOptions {
+	return r.EffectiveInitOptionsFromCommon(CommonFlags{Policy: localPolicy})
 }
 
-// EffectiveInitOptionsFromCommon 合并全局与子命令级 CommonFlags（含 `-F`、`--policy` 与 `--dns-server`）生成最终 EngineInitOptions。
+// EffectiveInitOptionsFromCommon 合并全局与子命令级 CommonFlags（含 `--policy` 与 `--dns-server`）生成最终 EngineInitOptions。
 func (r *Runtime) EffectiveInitOptionsFromCommon(local CommonFlags) EngineInitOptions {
 	merged := MergeCommonFlags(r.Global, local)
 	return EngineInitOptions{
-		OpenSSHConfigFile: merged.ConfigFile,
-		DNSServers:        append([]string(nil), merged.DNSServers...),
-		PolicyProfile:     merged.Policy,
-		Locale:            r.EffectiveLocale(),
+		DNSServers:    append([]string(nil), merged.DNSServers...),
+		PolicyProfile: merged.Policy,
+		Locale:        r.EffectiveLocale(),
 	}
 }
 

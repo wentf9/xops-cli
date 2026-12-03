@@ -190,6 +190,9 @@ type OperatorFileReader func(ctx context.Context, path pathalg.LocalSourcePath, 
 // WorkDirResolver 为由组合根注入的当前工作目录解析钩子，避免入口层直接调用 os.Getwd。
 type WorkDirResolver func() (pathalg.LocalDir, error)
 
+// HomeDirResolver 为由组合根注入的用户主目录解析钩子（经受控 EnvPort 解析），避免入口层直接调用 os.UserHomeDir。
+type HomeDirResolver func() (pathalg.LocalDir, error)
+
 // SubEntryHooks 汇总由组合根显式注入的可选子入口启动器与宿主只读钩子（nil 一律失败关闭）。
 type SubEntryHooks struct {
 	RunTUI           TUIRunner
@@ -200,6 +203,7 @@ type SubEntryHooks struct {
 	ReadAuditLog     AuditLogReader
 	ReadOperatorFile OperatorFileReader
 	ResolveWorkDir   WorkDirResolver
+	ResolveHomeDir   HomeDirResolver
 	StdinIsTTY       func() bool
 	StderrIsTTY      func() bool
 }

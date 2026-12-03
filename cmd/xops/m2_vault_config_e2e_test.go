@@ -87,7 +87,7 @@ execution:
 
 func assertM2CLIVaultExecutionAndGuardrail(t *testing.T, ctx context.Context) {
 	t.Helper()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
@@ -166,7 +166,7 @@ func assertM2CLIDefaultExecutionAndBlockedPatterns(t *testing.T, ctx context.Con
 
 func assertM2MCPReadOnlyVaultAndDefaultIdleTTL(t *testing.T, ctx context.Context) {
 	t.Helper()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeMCP, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeMCP, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(MCP): %v", err)
 	}

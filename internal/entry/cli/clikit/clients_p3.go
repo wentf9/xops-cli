@@ -92,14 +92,25 @@ type InventoryNodeManageClient interface {
 	RenameNode(ctx context.Context, req engine.RenameNodeRequest) (engine.RenameNodeResult, error)
 }
 
-// UnifiedResolverClient 为全仓统一资产寻址、多目标选择排除与 OpenSSH 虚拟主机列举的具名可选接口（*engine.Engine 原生实现）。
+// UnifiedResolverClient 为全仓统一资产寻址与多目标选择排除的具名可选接口（*engine.Engine 原生实现）。
 type UnifiedResolverClient interface {
 	ResolveAssetRef(ctx context.Context, kind engine.AssetKind, idOrAlias string, req engine.InventoryQueryRequest) (engine.ResolvedAsset, engine.Revision, error)
 	ResolveSelection(ctx context.Context, req engine.SelectionRequest) (engine.SelectionResult, error)
-	ListOpenSSHVirtualHosts(ctx context.Context) ([]engine.OpenSSHVirtualHost, error)
 }
 
-// 编译期契约断言：确保 *engine.Engine 原生实现全部 P3 具名可选能力接口。
+// InventoryProfileClient 为 ADR-021 复用模板 Profile CRUD 与资产图默认兜底身份设置的具名可选接口，
+// 保持既有 InventoryClient 零签名变更以兼容全部既有单测桩（*engine.Engine 原生实现）。
+type InventoryProfileClient interface {
+	GetProfile(ctx context.Context, id inventory.ProfileID, req engine.InventoryQueryRequest) (inventory.Profile, engine.Revision, error)
+	ListProfiles(ctx context.Context, req engine.InventoryQueryRequest) ([]inventory.Profile, engine.Revision, error)
+	CreateProfile(ctx context.Context, req engine.ProfileMutationRequest) (engine.MutationResult, error)
+	UpdateProfile(ctx context.Context, req engine.ProfileMutationRequest) (engine.MutationResult, error)
+	UpsertProfile(ctx context.Context, req engine.ProfileMutationRequest) (engine.MutationResult, error)
+	DeleteProfile(ctx context.Context, req engine.DeleteAssetRequest) (engine.MutationResult, error)
+	SetDefaultIdentity(ctx context.Context, req engine.SetDefaultIdentityRequest) (engine.MutationResult, error)
+}
+
+// 编译期契约断言：确保 *engine.Engine 原生实现全部 P3/P4 具名可选能力接口。
 var (
 	_ OperationStreamClient     = (*engine.Engine)(nil)
 	_ TransferBatchRelayClient  = (*engine.Engine)(nil)
@@ -112,4 +123,5 @@ var (
 	_ RememberTargetClient      = (*engine.Engine)(nil)
 	_ InventoryNodeManageClient = (*engine.Engine)(nil)
 	_ UnifiedResolverClient     = (*engine.Engine)(nil)
+	_ InventoryProfileClient    = (*engine.Engine)(nil)
 )

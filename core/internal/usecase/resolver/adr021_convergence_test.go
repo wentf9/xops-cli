@@ -350,6 +350,28 @@ func assertResolvedTargetProfileTagsAndAdHocProfile(t *testing.T, fx adr021Fixtu
 	if pid, ok := rt.MatchedAdHocProfile().Get(); !ok || !pid.Equal(fx.profDeploy) {
 		t.Fatalf("MatchedAdHocProfile 失配: pid=%v ok=%v", pid, ok)
 	}
+	if rt.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatal("未置位 MatchedAdHocProfileProvidesIdentity 时必须返回 false")
+	}
+	rtProv := resolver.NewResolvedTarget(resolver.ResolvedTargetSpec{
+		NodeID: "10.20.0.9", Origin: adHocOrig,
+		MatchedAdHocProfile: algebraic.Some(fx.profDeploy), MatchedAdHocProfileProvidesIdentity: true,
+		Policy: pol, Plan: cp,
+	})
+	if !rtProv.IsValid() || !rtProv.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatalf("合法命中含身份模板的 ResolvedTarget 须有效且 MatchedAdHocProfileProvidesIdentity()==true: valid=%v", rtProv.IsValid())
+	}
+	var zeroRT resolver.ResolvedTarget
+	if zeroRT.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatal("零值 ResolvedTarget.MatchedAdHocProfileProvidesIdentity 必须返回 false")
+	}
+	badProvidesWithoutProf := resolver.NewResolvedTarget(resolver.ResolvedTargetSpec{
+		NodeID: "10.20.0.9", Origin: adHocOrig,
+		MatchedAdHocProfileProvidesIdentity: true, Policy: pol, Plan: cp,
+	})
+	if badProvidesWithoutProf.IsValid() || badProvidesWithoutProf.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatal("未命中 MatchedAdHocProfile 时置位 MatchedAdHocProfileProvidesIdentity 必须 fail-closed 返回零值 ResolvedTarget")
+	}
 	var zeroProfID inventory.ProfileID
 	badRT := resolver.NewResolvedTarget(resolver.ResolvedTargetSpec{
 		NodeID: "10.20.0.9", Origin: adHocOrig,

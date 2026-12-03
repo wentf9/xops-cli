@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	pc "github.com/wentf9/xops-cli/core/ports/internal/portscheck"
 )
 
@@ -182,11 +183,13 @@ func (s JournalGenerationSnapshot) Equal(o JournalGenerationSnapshot) bool {
 		((s.err == nil && o.err == nil) || (s.err != nil && o.err != nil && s.err.Error() == o.err.Error()))
 }
 
-// FileImportOptionsSpec 是构造不可变 FileImportOptions 的显式入参规格（ADR-021 §5.5）。
-// 零值代表最严默认策略：FollowIncludes=false（不展开本地 Include）、SyncSourceKey=""（由导入器按规范根路径推导同步作用域键）。
+// FileImportOptionsSpec 是构造不可变 FileImportOptions 的显式入参规格（ADR-021 §5.5 / R-B9）。
+// 零值代表最严默认策略：FollowIncludes=false（不展开本地 Include）、SyncSourceKey=""（由导入器按规范根路径推导同步作用域键）、
+// SymlinkPolicy=SymlinkReject（拒绝根文件及任意递归 Include 路径上的符号链接）。
 type FileImportOptionsSpec struct {
-	FollowIncludes bool   `json:"follow_includes,omitzero"`
-	SyncSourceKey  string `json:"sync_source_key,omitzero"`
+	FollowIncludes bool                  `json:"follow_includes,omitzero"`
+	SyncSourceKey  string                `json:"sync_source_key,omitzero"`
+	SymlinkPolicy  pathalg.SymlinkPolicy `json:"symlink_policy,omitzero"`
 }
 
 // FileImportOptions 封装面向 FileFormatImporter.ImportFile 的离线本地文件导入不可变选项；
@@ -199,14 +202,18 @@ type FileImportOptions struct {
 	valid bool
 }
 
-// DefaultFileImportOptions 返回最严合法默认离线文件导入选项（FollowIncludes=false、SyncSourceKey=""）。
+// DefaultFileImportOptions 返回最严合法默认离线文件导入选项（FollowIncludes=false、SyncSourceKey=""、SymlinkPolicy=SymlinkReject）。
 func DefaultFileImportOptions() FileImportOptions {
 	return FileImportOptions{valid: true}
 }
 
 // NewFileImportOptions 校验离线文件导入选项并构造不可变 FileImportOptions。
-// SyncSourceKey 留空表示按规范根路径生成同步作用域键；非空时裁剪首尾空白并拒绝纯空白、控制/Bidi 字符、非法 UTF-8 及超长输入（> 1024B）。
+// SyncSourceKey 留空表示按规范根路径生成同步作用域键；非空时裁剪首尾空白并拒绝纯空白、控制/Bidi 字符、非法 UTF-8 及超长输入（> 1024B）；
+// SymlinkPolicy 须为已登记的合法策略枚举值（零值 SymlinkReject 为最严默认策略）。
 func NewFileImportOptions(spec FileImportOptionsSpec) (FileImportOptions, error) {
+	if !spec.SymlinkPolicy.IsValid() {
+		return FileImportOptions{}, pc.FieldErr(ErrInvalidArgument, "symlink_policy")
+	}
 	key, err := pc.ValidateOptionalSyncSourceKey(spec.SyncSourceKey, ErrInvalidArgument)
 	if err != nil {
 		return FileImportOptions{}, err
@@ -214,10 +221,13 @@ func NewFileImportOptions(spec FileImportOptionsSpec) (FileImportOptions, error)
 	spec.SyncSourceKey = key
 	return FileImportOptions{s: spec, valid: true}, nil
 }
-func (o FileImportOptions) IsValid() bool         { return o.valid }
+func (o FileImportOptions) IsValid() bool         { return o.valid && o.s.SymlinkPolicy.IsValid() }
 func (o FileImportOptions) IsZero() bool          { return !o.IsValid() }
 func (o FileImportOptions) FollowIncludes() bool  { return o.IsValid() && o.s.FollowIncludes }
 func (o FileImportOptions) SyncSourceKey() string { return pc.OrZero(o.IsValid(), o.s.SyncSourceKey) }
+func (o FileImportOptions) SymlinkPolicy() pathalg.SymlinkPolicy {
+	return pc.OrZero(o.IsValid(), o.s.SymlinkPolicy)
+}
 func (o FileImportOptions) Equal(other FileImportOptions) bool {
 	return o.IsValid() && other.IsValid() && o.s == other.s
 }

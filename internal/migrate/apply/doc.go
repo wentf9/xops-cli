@@ -12,7 +12,7 @@
 //   - 阶段 2（原子提交与可选只读拷贝）：若 CopyKnownHosts=true 先校验源与目标 known_hosts（Lstat 拒绝符号链接），
 //     在 Overwrite=true 时快照覆盖前 config.yaml 与 known_hosts，随后以 0o600 原子写出 config.yaml 与 known_hosts；
 //   - 阶段 3（同源引擎级 Dry-Load 自检与失败回滚）：从磁盘回读刚写出的 config.yaml，复用 internal/host/store 同源解码器校验
-//     全图拓扑、DAG 无环、别名唯一、57 项 OptionLayer、Guardrail Glob、MCP 沙箱互斥、私钥路径安全自检与 ValidateSecretStores，
+//     全图拓扑、DAG 无环、别名唯一、52 项 OptionLayer、Guardrail Glob、MCP 沙箱互斥、私钥路径安全自检与 ValidateSecretStores，
 //     并逐条在目标 v2 Vault 中核验凭据可读性（对 --keep-helpers-as-v2 保留的 external_helper 仅校配置与引用合法性，
 //     跳过 v2 运行期探活并输出结构化升级诊断告警）；全部校验与句柄关闭均通过后清理暂存备份；
 //     任一失败自动恢复覆盖前 config.yaml、known_hosts 与暂存的独立离线 vault/、vault.key（系统钥匙串写入或与 TargetDir 同路径的离线库不可自动回滚），

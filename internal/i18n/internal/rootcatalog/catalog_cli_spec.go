@@ -51,8 +51,6 @@ func lookupCLI(id string) string {
 		return "unknown option {flag}"
 	case "cli.err.unexpected_arg":
 		return "unexpected argument {arg}"
-	case "cli.err.empty_config_file":
-		return "-F config file path must not be empty"
 	case "cli.err.invalid_bool_flag":
 		return "invalid boolean value {value} for --{flag}"
 	case "cli.err.invalid_positive_int":
@@ -201,6 +199,20 @@ func lookupCLI(id string) string {
 		return "playbook YAML aliases are not allowed"
 	case "cli.err.mcp_token_sources_exclusive":
 		return "--token-ref, --token-file, and --token-env are mutually exclusive"
+	case "cli.err.config.prune_requires_sync":
+		return "--prune requires --sync"
+	case "cli.err.config.follow_includes_requires_file":
+		return "--follow-includes requires a local --file path (not --stdin)"
+	case "cli.err.config.sync_source_required":
+		return "--sync with --stdin requires --sync-source or --source-name"
+	case "cli.err.hosts.default_identity_usage":
+		return "hosts set-default-identity requires either <identity_id> or --clear (not both)"
+	case "cli.err.hosts.quick_add_missing_target":
+		return "hosts quick-add requires a target [user@]host[:port]"
+	case "cli.err.hosts.quick_add_invalid_target":
+		return "invalid quick-add target {target} (expected [user@]host[:port])"
+	case "cli.err.hosts.quick_add_identity_conflict":
+		return "--identity cannot be combined with inline user or auth options"
 	default:
 		return ""
 	}
@@ -232,7 +244,6 @@ func errorKeysCLI() []string {
 		"cli.err.unknown_short_flag",
 		"cli.err.unknown_long_flag",
 		"cli.err.unexpected_arg",
-		"cli.err.empty_config_file",
 		"cli.err.invalid_bool_flag",
 		"cli.err.invalid_positive_int",
 		"cli.err.invalid_nonneg_int",
@@ -307,6 +318,13 @@ func errorKeysCLI() []string {
 		"cli.err.playbook_yaml_dup_key",
 		"cli.err.playbook_yaml_no_alias",
 		"cli.err.mcp_token_sources_exclusive",
+		"cli.err.config.prune_requires_sync",
+		"cli.err.config.follow_includes_requires_file",
+		"cli.err.config.sync_source_required",
+		"cli.err.hosts.default_identity_usage",
+		"cli.err.hosts.quick_add_missing_target",
+		"cli.err.hosts.quick_add_invalid_target",
+		"cli.err.hosts.quick_add_identity_conflict",
 	}
 }
 
@@ -370,12 +388,24 @@ func displayKeysCLI() []string {
 		"cli.config.import_summary",
 		"cli.config.import_label.plan",
 		"cli.config.import_label.import",
+		"cli.config.import_label.sync",
 		"cli.config.import_warn_line",
 		"cli.hosts.resolved",
 		"cli.hosts.dag_valid",
 		"cli.hosts.found_refs",
 		"cli.hosts.mutation_ok",
 		"cli.hosts.all_summary",
+		"cli.hosts.profiles_empty",
+		"cli.hosts.profile_row",
+		"cli.hosts.profile_detail",
+		"cli.hosts.profile_created",
+		"cli.hosts.profile_updated",
+		"cli.hosts.profile_deleted",
+		"cli.hosts.default_identity_set",
+		"cli.hosts.default_identity_cleared",
+		"cli.hosts.quick_added",
+		"cli.hosts.sync_source_line",
+		"cli.hosts.identity_inherited",
 		"cli.vault.status",
 		"cli.vault.status_detail",
 		"cli.vault.store_status",

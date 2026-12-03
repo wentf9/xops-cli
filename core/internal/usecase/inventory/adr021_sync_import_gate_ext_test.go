@@ -18,11 +18,12 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/sim"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// TestADR021_ImportGateParamsAntiReplayINVE4 验证 ImportGateParams 对 sync_mode / sync_source / follow_includes / dry_run 的强绑定，
-// 防止 INV-E4 审批重放（获批 add_only 不得重放 upsert，获批 scopeA 不得重放 scopeB，获批 follow_includes=false 不得重放 true）。
+// TestADR021_ImportGateParamsAntiReplayINVE4 验证 ImportGateParams 对 sync_mode / sync_source / follow_includes / symlink_policy / dry_run 的强绑定，
+// 防止 INV-E4 审批重放（获批 add_only 不得重放 upsert，获批 scopeA 不得重放 scopeB，获批 follow_includes=false 不得重放 true，获批 reject 不得重放 follow_operator_source）。
 func TestADR021_ImportGateParamsAntiReplayINVE4(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -101,6 +102,11 @@ func TestADR021_ImportGateParamsAntiReplayINVE4(t *testing.T) {
 		{"tamper_follow_includes", func(sub gate.ApprovalSubmission) ucinv.ApplyImportRequest {
 			return ucinv.ApplyImportRequest{Source: ucinv.ImportSourceRequest{
 				Format: "openssh", FilePath: algebraic.Some(rootPath), SyncMode: inventory.ImportSyncAddOnly, SyncScope: algebraic.Some(scopeA), FollowIncludes: true, Approval: algebraic.Some(sub),
+			}}
+		}},
+		{"tamper_symlink_policy", func(sub gate.ApprovalSubmission) ucinv.ApplyImportRequest {
+			return ucinv.ApplyImportRequest{Source: ucinv.ImportSourceRequest{
+				Format: "openssh", FilePath: algebraic.Some(rootPath), SyncMode: inventory.ImportSyncAddOnly, SyncScope: algebraic.Some(scopeA), SymlinkPolicy: pathalg.SymlinkFollowOperatorSource, Approval: algebraic.Some(sub),
 			}}
 		}},
 		{"tamper_dry_run", func(sub gate.ApprovalSubmission) ucinv.ApplyImportRequest {
@@ -322,5 +328,89 @@ func TestADR021_PlanTimeNoDNSFreezeAndReadOnlyProbe(t *testing.T) {
 	_ = mustResolveOK(t, mcpSvc, ucinv.ResolveTargetRequest{Target: "ops@app.corp.internal", AllowDNSResolve: true, ProbeDNSAddress: true})
 	if res.LookupCount() != beforeMCP {
 		t.Fatalf("ForMCPSandbox 不得发起任何 DNS 探测: before=%d after=%d", beforeMCP, res.LookupCount())
+	}
+}
+
+// TestADR021_R_B9_ImportSymlinkPolicyContract 验证 R-B9 请求级 SymlinkPolicy 全链路闭环：
+//  1. ImportGateParams 恒定写入 "symlink_policy" 参数键（含默认 "reject" 与 "follow_operator_source"）；
+//  2. PlanImport 在 Bundle / Reader 路径拒绝非 SymlinkReject；
+//  3. FilePath 根软链与递归 Include 软链在默认 SymlinkReject 下返 ports.ErrSymlinkRejected，
+//     在显式 SymlinkFollowOperatorSource 下透传并成功落盘。
+func TestADR021_R_B9_ImportSymlinkPolicyContract(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	fileImp := sim.NewSimFileFormatImporter("openssh")
+	rootPath, _ := pathalg.ParseLocalSourcePath("/home/ops/.ssh/real_root.conf")
+	rootLink, _ := pathalg.ParseLocalSourcePath("/home/ops/.ssh/link_root.conf")
+	subReal, _ := pathalg.ParseLocalSourcePath("/home/ops/.ssh/real_sub.conf")
+	subLink, _ := pathalg.ParseLocalSourcePath("/home/ops/.ssh/link_sub.conf")
+	_ = fileImp.PutFile(subReal, []byte("sub-1,10.31.0.2,22,ops\n"))
+	_ = fileImp.PutSymlink(subLink, subReal)
+	_ = fileImp.PutFile(rootPath, []byte("root-1,10.31.0.1,22,ops\ninclude "+subLink.String()+"\n"))
+	_ = fileImp.PutSymlink(rootLink, rootPath)
+
+	h := newInvHarness(t, []ports.FormatImporter{fileImp})
+	assertImportSymlinkPolicyValidationAndGateParams(t, ctx, h.svc)
+	assertImportSymlinkPolicyFileExecution(t, ctx, h.svc, rootPath, rootLink)
+}
+
+func assertImportSymlinkPolicyValidationAndGateParams(t *testing.T, ctx context.Context, svc *ucinv.Service) {
+	t.Helper()
+	b, err := inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: "openssh"})
+	if err != nil {
+		t.Fatalf("NewImportBundle: %v", err)
+	}
+	defParams, err := invmutate.ImportGateParams(b, invmutate.ImportGateParamsSpec{})
+	if err != nil || defParams["symlink_policy"] != "reject" {
+		t.Fatalf("ImportGateParams 默认须恒定写入 symlink_policy=reject: params=%+v err=%v", defParams, err)
+	}
+	folParams, err := invmutate.ImportGateParams(b, invmutate.ImportGateParamsSpec{SymlinkPolicy: pathalg.SymlinkFollowOperatorSource})
+	if err != nil || folParams["symlink_policy"] != "follow_operator_source" {
+		t.Fatalf("ImportGateParams 须写入 symlink_policy=follow_operator_source: params=%+v err=%v", folParams, err)
+	}
+
+	badReqs := []struct {
+		name string
+		req  ucinv.ImportSourceRequest
+	}{
+		{"bundle_follow", ucinv.ImportSourceRequest{Bundle: algebraic.Some(b), SymlinkPolicy: pathalg.SymlinkFollowOperatorSource}},
+		{"bundle_contained", ucinv.ImportSourceRequest{Bundle: algebraic.Some(b), SymlinkPolicy: pathalg.SymlinkContainedRelative}},
+		{"reader_follow", ucinv.ImportSourceRequest{Format: "openssh", Reader: strings.NewReader("a,10.0.0.1,22,ops\n"), SymlinkPolicy: pathalg.SymlinkFollowOperatorSource}},
+		{"reader_contained", ucinv.ImportSourceRequest{Format: "openssh", Reader: strings.NewReader("a,10.0.0.1,22,ops\n"), SymlinkPolicy: pathalg.SymlinkContainedRelative}},
+	}
+	for _, tc := range badReqs {
+		if _, err := svc.PlanImport(ctx, tc.req); !errors.Is(err, ucinv.ErrInvalidRequest) {
+			t.Fatalf("%s: PlanImport 期望 ErrInvalidRequest，实际=%v", tc.name, err)
+		}
+	}
+}
+
+func assertImportSymlinkPolicyFileExecution(t *testing.T, ctx context.Context, svc *ucinv.Service, rootPath, rootLink pathalg.LocalSourcePath) {
+	t.Helper()
+	// 1. 根软链：默认 SymlinkReject 拒载；SymlinkFollowOperatorSource 成功预检。
+	if _, err := svc.PlanImport(ctx, ucinv.ImportSourceRequest{
+		Format: "openssh", FilePath: algebraic.Some(rootLink),
+	}); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("根软链默认 SymlinkReject 期望 ports.ErrSymlinkRejected，实际=%v", err)
+	}
+	// 2. Include 软链：FollowIncludes=true + 默认 SymlinkReject 拒载。
+	if _, err := svc.PlanImport(ctx, ucinv.ImportSourceRequest{
+		Format: "openssh", FilePath: algebraic.Some(rootPath), FollowIncludes: true,
+	}); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("Include 软链默认 SymlinkReject 期望 ports.ErrSymlinkRejected，实际=%v", err)
+	}
+	// 3. 显式 SymlinkFollowOperatorSource + FollowIncludes=true 穿透根软链与子软链并成功落盘 2 节点。
+	res, err := svc.ApplyImport(ctx, ucinv.ApplyImportRequest{
+		Source: ucinv.ImportSourceRequest{
+			Format: "openssh", FilePath: algebraic.Some(rootLink),
+			FollowIncludes: true, SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
+		},
+	})
+	if err != nil || !res.Applied() || res.Report().AddCount == 0 {
+		t.Fatalf("SymlinkFollowOperatorSource 导入软链源应成功: res=%+v err=%v", res, err)
+	}
+	if _, _, err := svc.GetNode(ctx, mustParseNodeID(t, "sub-1"), ucinv.QueryRequest{}); err != nil {
+		t.Fatalf("跟随软链 Include 导入的子节点 sub-1 应已入库: err=%v", err)
 	}
 }

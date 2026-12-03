@@ -14,12 +14,16 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// BuildNodeOrBundleDraft 校验节点及可选三实体内联参数，推导默认内联引用并构造 assetresolve.NodeUpsertDraft。
+// BuildNodeOrBundleDraft 校验节点及可选内联资产包参数（支持省略 --identity 由 Profiles/DefaultIdentity 继承），
+// 推导默认内联引用并构造 assetresolve.NodeUpsertDraft。
 func BuildNodeOrBundleDraft(f NodeUpsertFlags, isUpdate bool) (assetresolve.NodeUpsertDraft, error) {
 	hasAddr := strings.TrimSpace(f.AddrRaw) != ""
 	hasUser := strings.TrimSpace(f.UserRaw) != ""
-	if hasAddr != hasUser {
-		return assetresolve.NodeUpsertDraft{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+	hasAuth := hasQuickAddInlineAuth(f.Auth)
+	explicitHost := strings.TrimSpace(f.HostRaw) != ""
+	explicitIdent := strings.TrimSpace(f.IdentRaw) != ""
+	if err := validateNodeInlineMode(isUpdate, hasAddr, hasUser, hasAuth, explicitIdent, len(f.Profiles) > 0); err != nil {
+		return assetresolve.NodeUpsertDraft{}, err
 	}
 	var newIDOpt algebraic.Option[inventory.NodeID]
 	if strings.TrimSpace(f.NewIDRaw) != "" {
@@ -29,10 +33,8 @@ func BuildNodeOrBundleDraft(f NodeUpsertFlags, isUpdate bool) (assetresolve.Node
 		}
 		newIDOpt = algebraic.Some(nid)
 	}
-	explicitHost := strings.TrimSpace(f.HostRaw) != ""
-	explicitIdent := strings.TrimSpace(f.IdentRaw) != ""
 	if hasAddr {
-		fillDefaultInlineRefs(&f, newIDOpt, explicitHost, explicitIdent)
+		fillDefaultInlineRefs(&f, newIDOpt, explicitHost, explicitIdent, hasUser)
 	}
 	draft, err := buildNodeBaseDraft(f)
 	if err != nil {
@@ -42,7 +44,7 @@ func BuildNodeOrBundleDraft(f NodeUpsertFlags, isUpdate bool) (assetresolve.Node
 	draft.ExplicitHost = explicitHost
 	draft.ExplicitIdent = explicitIdent
 	if hasAddr {
-		if err := populateInlineBundleDraft(f, &draft); err != nil {
+		if err := populateInlineBundleDraft(f, hasUser, &draft); err != nil {
 			return assetresolve.NodeUpsertDraft{}, err
 		}
 	}
@@ -54,6 +56,22 @@ func BuildNodeOrBundleDraft(f NodeUpsertFlags, isUpdate bool) (assetresolve.Node
 	return draft, nil
 }
 
+// validateNodeInlineMode 与 assetresolve/mutate_bundle.go 能力对齐：
+//   - 放行 `add-node --address ... --identity <existing>`、`add-node --address ... --profile ...` 及仅改地址的 `update-node --id x --address ...`；
+//   - 拦截缺少 `--user` 却携带任意 `--auth-*` 认证参数（杜绝静默丢弃）、仅传 `--user` 缺 `--address` 及新建态无身份/模板来源的裸 `--address`。
+func validateNodeInlineMode(isUpdate, hasAddr, hasUser, hasAuth, explicitIdent, hasProfiles bool) error {
+	if !hasUser && hasAuth {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+	}
+	if hasUser && !hasAddr {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+	}
+	if hasAddr && !hasUser && !isUpdate && !hasProfiles && !explicitIdent {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+	}
+	return nil
+}
+
 func buildNodeBaseDraft(f NodeUpsertFlags) (assetresolve.NodeUpsertDraft, error) {
 	id, err := inventory.ParseNodeID(f.IDRaw)
 	if err != nil {
@@ -63,9 +81,13 @@ func buildNodeBaseDraft(f NodeUpsertFlags) (assetresolve.NodeUpsertDraft, error)
 	if err != nil {
 		return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--host"), i18n.BoundStr("value", f.HostRaw))
 	}
-	identID, err := inventory.ParseIdentityID(f.IdentRaw)
-	if err != nil {
-		return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--identity"), i18n.BoundStr("value", f.IdentRaw))
+	var identOpt algebraic.Option[inventory.IdentityID]
+	if strings.TrimSpace(f.IdentRaw) != "" {
+		identID, iErr := inventory.ParseIdentityID(f.IdentRaw)
+		if iErr != nil {
+			return assetresolve.NodeUpsertDraft{}, i18n.WrapS(clikit.ErrUsage, iErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--identity"), i18n.BoundStr("value", f.IdentRaw))
+		}
+		identOpt = algebraic.Some(identID)
 	}
 	proxy, err := assetfmt.BuildNodeProxyRoute(f.JumpRaw, f.ProxyCmdRaw)
 	if err != nil {
@@ -92,7 +114,9 @@ func buildNodeBaseDraft(f NodeUpsertFlags) (assetresolve.NodeUpsertDraft, error)
 		return assetresolve.NodeUpsertDraft{}, err
 	}
 	return assetresolve.NodeUpsertDraft{
-		RawTargetID: id, RawHostID: hostID, IdentID: identID, Aliases: f.Aliases, Tags: f.Tags,
+		RawTargetID: id, RawHostID: hostID, IdentID: identOpt,
+		Profiles: f.Profiles, ExplicitProfiles: f.ExplicitProfiles,
+		Aliases: f.Aliases, Tags: f.Tags,
 		Proxy: proxy, Execution: profOpt, Privilege: privPolicyOpt, PrivilegePasswordRef: privOpt,
 		Description: f.Desc, ExpectedRevision: expRev, GCUnreferencedOldSecrets: f.GCOld,
 		SyncDerivedID: f.SyncID, KeepOldIDAsAlias: f.KeepAlias,
@@ -100,7 +124,7 @@ func buildNodeBaseDraft(f NodeUpsertFlags) (assetresolve.NodeUpsertDraft, error)
 	}, nil
 }
 
-func fillDefaultInlineRefs(f *NodeUpsertFlags, newIDOpt algebraic.Option[inventory.NodeID], explicitHost, explicitIdent bool) {
+func fillDefaultInlineRefs(f *NodeUpsertFlags, newIDOpt algebraic.Option[inventory.NodeID], explicitHost, explicitIdent, hasUser bool) {
 	effID := strings.TrimSpace(f.IDRaw)
 	if nid, ok := newIDOpt.Get(); ok {
 		effID = nid.String()
@@ -111,15 +135,20 @@ func fillDefaultInlineRefs(f *NodeUpsertFlags, newIDOpt algebraic.Option[invento
 	if !explicitHost {
 		f.HostRaw = "host-" + effID
 	}
-	if !explicitIdent {
+	if hasUser && !explicitIdent {
 		f.IdentRaw = "id-" + effID
 	}
 }
 
-func populateInlineBundleDraft(f NodeUpsertFlags, draft *assetresolve.NodeUpsertDraft) error {
+func populateInlineBundleDraft(f NodeUpsertFlags, hasUser bool, draft *assetresolve.NodeUpsertDraft) error {
 	ep, err := netaddr.ParseEndpoint(f.AddrRaw)
 	if err != nil {
 		return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--address"), i18n.BoundStr("value", f.AddrRaw))
+	}
+	draft.HasBundle = true
+	draft.InlineEndpoint = ep
+	if !hasUser {
+		return nil
 	}
 	user, err := option.ParseUsername(f.UserRaw)
 	if err != nil {
@@ -134,8 +163,7 @@ func populateInlineBundleDraft(f NodeUpsertFlags, draft *assetresolve.NodeUpsert
 	if err != nil {
 		return err
 	}
-	draft.HasBundle = true
-	draft.InlineEndpoint = ep
+	draft.HasInlineIdentity = true
 	draft.InlineUser = user
 	draft.InlineAuth = auth
 	return nil

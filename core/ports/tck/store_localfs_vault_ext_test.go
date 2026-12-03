@@ -250,7 +250,8 @@ func (memFormatImporter) Import(ctx context.Context, _ string, r io.Reader) (inv
 }
 
 type memFileFormatImporter struct {
-	validPath pathalg.LocalSourcePath
+	validPath   pathalg.LocalSourcePath
+	symlinkPath pathalg.LocalSourcePath
 }
 
 func (memFileFormatImporter) Format() string { return "openssh" }
@@ -276,6 +277,12 @@ func (m memFileFormatImporter) ImportFile(ctx context.Context, path pathalg.Loca
 	}
 	if !path.IsValid() || !opts.IsValid() {
 		return zero[inventory.ImportBundle](), ports.ErrInvalidArgument
+	}
+	if m.symlinkPath.IsValid() && path.Equal(m.symlinkPath) {
+		if !opts.SymlinkPolicy().AllowsOperatorFollow() {
+			return zero[inventory.ImportBundle](), ports.ErrSymlinkRejected
+		}
+		return inventory.NewImportBundle(inventory.ImportBundleSpec{SourceFormat: "openssh"})
 	}
 	if !path.Equal(m.validPath) {
 		return zero[inventory.ImportBundle](), ports.ErrNotFound
@@ -1038,12 +1045,17 @@ func TestTCKStoreAndImporterSuites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	symlinkCfg, err := pathalg.ParseLocalSourcePath("/etc/ssh/tck_symlink_config")
+	if err != nil {
+		t.Fatal(err)
+	}
 	tck.RunFileFormatImporterSuite(t, tck.FileFormatImporterFixture{
 		NewImporter: func(*testing.T) ports.FileFormatImporter {
-			return memFileFormatImporter{validPath: validCfg}
+			return memFileFormatImporter{validPath: validCfg, symlinkPath: symlinkCfg}
 		},
 		ValidPath:   validCfg,
 		InvalidPath: algebraic.Some(missingCfg),
+		SymlinkPath: algebraic.Some(symlinkCfg),
 	})
 }
 

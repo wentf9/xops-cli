@@ -68,6 +68,7 @@ migrate.transform.ignored_cache_ttl: "store {store} cache_ttl={value} is ignored
 migrate.transform.ignored_mcp_field: "legacy mcp setting {field} is ignored in v2"
 migrate.transform.ignored_unknown_field: "unknown legacy field {field} in {section} will not be carried over to v2"
 migrate.transform.ignored_audit_log: "legacy guardrail.audit_log={path} is kept in place and omitted in v2 to keep the new audit hash chain isolated"
+migrate.transform.ignored_canonicalize: "legacy ssh_options {option} in {section} is ignored in v2; configure top-level dns.search_domains instead"
 migrate.transform.fingerprint_derived: "derived key_fingerprint {fingerprint} for identity {identity} from {source}"
 migrate.transform.invalid_ref: "entity {entity} references undefined {kind} {target}"
 migrate.transform.ambiguous_ref: "entity {entity} references ambiguous {kind} {target} shared by multiple legacy definitions"

@@ -254,7 +254,7 @@ func assertKeychainDefaultRequiresStoreCase(t *testing.T, cfgYAML, sideStore str
 	ctx := context.Background()
 	_, xopsHome := setupIsolatedRootEnv(t)
 	writeConfigYAML(t, xopsHome, cfgYAML)
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime: %v", err)
 	}
@@ -278,7 +278,7 @@ func testMultiOfflineWithoutDefaultRequiresStore(t *testing.T) {
 	_, xopsHome := setupIsolatedRootEnv(t)
 	ctx := context.Background()
 	writeConfigYAML(t, xopsHome, "version: 2\nvault:\n  stores:\n    off_a:\n      kind: offline_aead\n      path: vault_a\n    off_b:\n      kind: offline_aead\n      path: vault_b\n")
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime: %v", err)
 	}
@@ -329,7 +329,7 @@ vault:
 `
 	writeConfigYAML(t, xopsHome, cfgYAML)
 
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestM2Fix_LegacyConfigCoexistenceAndLstatSymlinkIgnored(t *testing.T) {
 	}
 	wantLegacy := joinLocalDirDestString(xopsHome, mustRootedDest(t, legacyConfigFileName))
 
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(coexistence): %v", err)
 	}
@@ -406,7 +406,7 @@ func TestM2Fix_LegacyConfigCoexistenceAndLstatSymlinkIgnored(t *testing.T) {
 	}
 	assertCoexistenceDoctorFinding(t, rep, wantLegacy)
 
-	handle, err := wireEngine(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, strings.NewReader(""), io.Discard, nil, domi18n.LocaleEn)
+	handle, err := wireEngine(ctx, cli.EngineInitOptions{}, strings.NewReader(""), io.Discard, nil, domi18n.LocaleEn)
 	if err != nil {
 		t.Fatalf("wireEngine(coexistence): %v", err)
 	}
@@ -463,7 +463,7 @@ func assertPrepareMCPLaunchRejectsDanglingTokenSymlink(t *testing.T) {
 	}
 	setupIsolatedRootEnv(t)
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeMCP, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeMCP, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(MCP): %v", err)
 	}

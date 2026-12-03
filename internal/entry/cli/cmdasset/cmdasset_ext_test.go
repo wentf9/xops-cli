@@ -219,13 +219,16 @@ func TestCmdAsset_StrictFlagValidationAndNonPOSIXNodeProfile(t *testing.T) {
 		t.Fatalf("Node LaunchProfile 失配: ok=%v lp=%v", ok, lp)
 	}
 
-	// 2) config import 支持紧凑 -F/path 并在语法错误时拒绝非法单横杠与裸词。
+	// 2) config import 支持 --stdin --plan，并拒绝已移除的 -F 与非法单横杠/裸词。
 	rtImp, _, errImp := newAssetRuntime(stub, "host,ip\nweb,10.0.0.1\n")
-	if code := cmdasset.RunConfig(context.Background(), rtImp, []string{"import", "-F/tmp/ssh.cfg", "--format", "csv", "--stdin", "--plan"}); code != 0 {
-		t.Fatalf("config import -F/tmp/ssh.cfg 失败: code=%d stderr=%q", code, errImp.String())
+	if code := cmdasset.RunConfig(context.Background(), rtImp, []string{"import", "--policy", "strict_operator", "--format", "csv", "--stdin", "--plan"}); code != 0 {
+		t.Fatalf("config import --stdin --plan 失败: code=%d stderr=%q", code, errImp.String())
 	}
-	if stub.lastInitOpts.OpenSSHConfigFile != "/tmp/ssh.cfg" {
-		t.Fatalf("紧凑 -F 参数未透传: %q", stub.lastInitOpts.OpenSSHConfigFile)
+	if stub.lastInitOpts.PolicyProfile != engine.PolicyProfileStrictOperator {
+		t.Fatalf("--policy 参数未透传: %v", stub.lastInitOpts.PolicyProfile)
+	}
+	if code := cmdasset.RunConfig(context.Background(), rtImp, []string{"import", "-F/tmp/ssh.cfg", "--format", "csv", "--stdin", "--plan"}); code != clikit.ExitUsage {
+		t.Fatalf("config import 已移除的 -F 应返回 ExitUsage，实际=%d", code)
 	}
 
 	// 3) 全部解析器严格拒绝裸词与非法单横杠，并在携带 --json 时返回规范 ErrorEnvelope。

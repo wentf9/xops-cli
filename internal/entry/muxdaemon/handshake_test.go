@@ -721,3 +721,24 @@ func TestHandshakeSpec_ValidateDNSServersFailClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestHandshakeVersion2_RejectsV1AndLegacySSHConfigPath 验证 ADR-021 握手协议升版（1 -> 2）：
+//   - HandshakeVersion 常量恒等于 2；
+//   - 严格拒绝 version=1 的旧版 HandshakeSpec 与 HandshakeReceipt；
+//   - 严格拒绝携带已删除字段 `ssh_config_path` 的未知字段载荷。
+func TestHandshakeVersion2_RejectsV1AndLegacySSHConfigPath(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	if muxdaemon.HandshakeVersion != 2 {
+		t.Fatalf("HandshakeVersion 必须升级为 2，实际=%d", muxdaemon.HandshakeVersion)
+	}
+	if _, err := muxdaemon.UnmarshalHandshakeSpec([]byte(`{"version":1,"target_spec":"web-1"}`)); !errors.Is(err, muxdaemon.ErrHandshakeFailed) {
+		t.Fatalf("v1 HandshakeSpec 必须 fail-closed 返回 ErrHandshakeFailed，实际=%v", err)
+	}
+	if _, err := muxdaemon.UnmarshalHandshakeSpec([]byte(`{"version":2,"target_spec":"web-1","ssh_config_path":"/tmp/ssh.cfg"}`)); err == nil {
+		t.Fatalf("携带已删除字段 ssh_config_path 的 HandshakeSpec 必须报错拒载")
+	}
+	if _, err := muxdaemon.UnmarshalHandshakeReceipt([]byte(`{"version":1,"ready":true,"pid":42}`)); !errors.Is(err, muxdaemon.ErrHandshakeFailed) {
+		t.Fatalf("v1 HandshakeReceipt 必须 fail-closed 返回 ErrHandshakeFailed，实际=%v", err)
+	}
+}

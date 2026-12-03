@@ -19,7 +19,7 @@ const (
 	AuthModePasswordRef    = "password_ref"
 	AuthModePasswordPrompt = "password_prompt"
 
-	NodeFormFieldCount = 10
+	NodeFormFieldCount = 11
 	maxFormFieldRunes  = 256
 )
 
@@ -36,13 +36,15 @@ const (
 	NodeFieldTags
 	NodeFieldGroup
 	NodeFieldPrivilege
+	NodeFieldProfiles
 	NodeFieldDescription
 )
 
-// NodeBundle 承载 3 实体表单校验通过后构造的原子资产包（Host + Identity + Node）以及编辑态字段变更标记。
+// NodeBundle 承载 3 实体表单校验通过后构造的原子资产包（Host + 可选 Identity + Node）以及编辑态字段变更标记；
+// 当用户留空 SSH User 以从 Profiles 或 Graph.DefaultIdentity 继承身份时，Identity 为 None。
 type NodeBundle struct {
 	Host            inventory.Host
-	Identity        inventory.Identity
+	Identity        algebraic.Option[inventory.Identity]
 	Node            inventory.Node
 	OrigNodeID      algebraic.Option[inventory.NodeID]
 	IsEdit          bool
@@ -50,26 +52,30 @@ type NodeBundle struct {
 	PrivTouched     bool
 	HostChanged     bool
 	IdentityChanged bool
+	ProfilesTouched bool
 }
 
-// NodeForm 实现 3 实体（Host + Identity + Node）新增与编辑模态表单纯状态机（零副作用）。
+// NodeForm 实现 3 实体（Host + 可选 Identity + Node）新增与编辑模态表单纯状态机（零副作用）。
 type NodeForm struct {
-	active           bool
-	isEdit           bool
-	origNodeID       string
-	origHostID       string
-	origIdentID      string
-	origOrigin       inventory.NodeOrigin
-	idManuallyEdited bool
-	origValues       [NodeFormFieldCount]string
-	focus            NodeFormField
-	values           [NodeFormFieldCount]string
-	authIdx          int
-	privIdx          int
-	submitting       bool
-	probing          bool
-	probeFeedback    domi18n.Message
-	err              error
+	active              bool
+	isEdit              bool
+	origNodeID          string
+	origHostID          string
+	origIdentID         string
+	origNodeSyncSource  algebraic.Option[inventory.SyncSource]
+	origHostSyncSource  algebraic.Option[inventory.SyncSource]
+	origIdentSyncSource algebraic.Option[inventory.SyncSource]
+	syncSourceLabel     string
+	idManuallyEdited    bool
+	origValues          [NodeFormFieldCount]string
+	focus               NodeFormField
+	values              [NodeFormFieldCount]string
+	authIdx             int
+	privIdx             int
+	submitting          bool
+	probing             bool
+	probeFeedback       domi18n.Message
+	err                 error
 }
 
 func authModeOptions() []string {
@@ -80,7 +86,7 @@ func privilegeOptions() []string {
 	return []string{"none", "sudo", "sudo-nopass", "doas", "doas-nopass", "su", "auto"}
 }
 
-// OpenCreate 打开空白新建托管节点表单。
+// OpenCreate 打开空白新建托管节点表单（留空 SSH User 可直接继承 Profiles 或 DefaultIdentity）。
 func (f *NodeForm) OpenCreate() {
 	*f = NodeForm{
 		active: true,
@@ -90,38 +96,58 @@ func (f *NodeForm) OpenCreate() {
 	f.values[NodeFieldPrivilege] = privilegeOptions()[0]
 }
 
-// OpenEdit 使用已有托管节点 HostItem 预填充编辑表单（保留既有 HostID 与 IdentityID）。
+// OpenEdit 使用已有托管节点 HostItem 预填充编辑表单（保留既有 HostID、可选 IdentityID、Profiles 与只读 SyncSource）。
 func (f *NodeForm) OpenEdit(item HostItem) {
 	group, otherTags := splitGroupTag(item.Tags)
 	authIdx := max(slices.Index(authModeOptions(), item.AuthMode), 0)
 	privLabel := formatPrivilegeOption(item.PrivilegeMethod, item.PrivilegeNonInteractive)
 	privIdx := max(slices.Index(privilegeOptions(), privLabel), 0)
-	cred := item.KeyPath
-	if item.AuthMode == AuthModePasswordRef {
-		cred = item.PasswordRef
+	origIdentID, userVal, cred := resolveEditableIdentityFields(item)
+	if item.IdentityInherited {
+		authIdx = 0
+	}
+	syncLabel := item.SyncSourceLabel
+	if syncLabel == "" {
+		syncLabel = FormatSyncSource(item.NodeSyncSource)
 	}
 	*f = NodeForm{
-		active:      true,
-		isEdit:      true,
-		origNodeID:  item.NodeID,
-		origHostID:  item.HostID,
-		origIdentID: item.IdentityID,
-		origOrigin:  resolveEditedOrigin(item),
-		focus:       NodeFieldEndpoint,
-		authIdx:     authIdx,
-		privIdx:     privIdx,
+		active:              true,
+		isEdit:              true,
+		origNodeID:          item.NodeID,
+		origHostID:          item.HostID,
+		origIdentID:         origIdentID,
+		origNodeSyncSource:  item.NodeSyncSource,
+		origHostSyncSource:  item.HostSyncSource,
+		origIdentSyncSource: item.IdentSyncSource,
+		syncSourceLabel:     syncLabel,
+		focus:               NodeFieldEndpoint,
+		authIdx:             authIdx,
+		privIdx:             privIdx,
 	}
 	f.values[NodeFieldID] = item.NodeID
 	f.values[NodeFieldEndpoint] = item.Endpoint
-	f.values[NodeFieldUser] = item.User
+	f.values[NodeFieldUser] = userVal
 	f.values[NodeFieldAuthMode] = authModeOptions()[authIdx]
 	f.values[NodeFieldCredential] = cred
 	f.values[NodeFieldAliases] = strings.Join(item.Aliases, ",")
 	f.values[NodeFieldTags] = strings.Join(otherTags, ",")
 	f.values[NodeFieldGroup] = group
 	f.values[NodeFieldPrivilege] = privilegeOptions()[privIdx]
+	f.values[NodeFieldProfiles] = strings.Join(item.Profiles, ",")
 	f.values[NodeFieldDescription] = item.Description
 	f.origValues = f.values
+}
+
+func resolveEditableIdentityFields(item HostItem) (origIdentID, userVal, cred string) {
+	if item.IdentityInherited {
+		// 继承身份节点保持 SSH User 留空，防止编辑其他字段时静默覆盖可选 Node.IdentityRef=None。
+		return "", "", ""
+	}
+	cred = item.KeyPath
+	if item.AuthMode == AuthModePasswordRef {
+		cred = item.PasswordRef
+	}
+	return item.IdentityID, item.User, cred
 }
 
 // Close 关闭表单并清理瞬时错误态。
@@ -137,6 +163,7 @@ func (f *NodeForm) Active() bool                     { return f != nil && f.acti
 func (f *NodeForm) IsEdit() bool                     { return f != nil && f.isEdit }
 func (f *NodeForm) Focus() NodeFormField             { return f.focus }
 func (f *NodeForm) Value(field NodeFormField) string { return f.values[field] }
+func (f *NodeForm) SyncSourceLabel() string          { return f.syncSourceLabel }
 func (f *NodeForm) Submitting() bool                 { return f != nil && f.submitting }
 func (f *NodeForm) Probing() bool                    { return f != nil && f.probing }
 func (f *NodeForm) ProbeFeedback() domi18n.Message   { return f.probeFeedback }
@@ -171,7 +198,7 @@ func (f *NodeForm) MarkValidationErr(err error) {
 	f.err = err
 }
 
-// ProbeTarget 推导 Ctrl+T 探测使用的目标规格（编辑态未改动 Endpoint/User 时使用原 NodeID，新建或已改端点/用户脏态拼装实时 user@endpoint）。
+// ProbeTarget 推导 Ctrl+T 探测使用的目标规格（编辑态未改动 Endpoint/User 时使用原 NodeID，新建或已改端点/用户脏态拼装实时 [user@]endpoint）。
 func (f *NodeForm) ProbeTarget() string {
 	nodeID := strings.TrimSpace(f.values[NodeFieldID])
 	if f.isEdit && strings.TrimSpace(f.origNodeID) != "" && !f.isProbeTargetDirty() {

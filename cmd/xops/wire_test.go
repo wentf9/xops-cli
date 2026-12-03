@@ -149,7 +149,7 @@ inventory:
 	}
 
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
@@ -169,8 +169,7 @@ inventory:
 
 	// 验证显式 CLI --policy 覆写优先于 config.yaml cli_default。
 	rt2, err := wireRuntime(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		PolicyProfile:     engine.PolicyProfileDirectOperator,
+		PolicyProfile: engine.PolicyProfileDirectOperator,
 	}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI override): %v", err)
@@ -192,6 +191,9 @@ func assertWiredCLIConfig(t *testing.T, rt *wiredRuntime) {
 	}
 	if rt.engineCfg.Profile != engine.PolicyProfileStrictOperator {
 		t.Fatalf("未传 --policy 时应采用 config.yaml cli_default=strict，实际=%s", rt.engineCfg.Profile)
+	}
+	if !rt.engineCfg.AllowAdHocRules {
+		t.Fatal("CLI 模式必须正向置 AllowAdHocRules == true")
 	}
 	if rt.engineCfg.OperatorReadFS == nil || rt.engineCfg.Vault == nil || rt.engineCfg.VaultControl == nil ||
 		rt.engineCfg.InventoryStore == nil || rt.engineCfg.JournalStore == nil || len(rt.engineCfg.Importers) != 2 ||
@@ -227,24 +229,7 @@ func TestWireRuntime_MCPModePhysicallyIsolatesOperatorReadFS(t *testing.T) {
 		}
 	}()
 
-	if rt.engineCfg.OperatorReadFS != nil {
-		t.Fatal("MCP 模式严禁向 engine.Config 注入 OperatorReadFS")
-	}
-	if rt.engineCfg.Interaction != nil || rt.engineCfg.Terminal != nil {
-		t.Fatal("MCP 模式严禁注入本地交互终端或 OperatorReadFS 派生适配器")
-	}
-	if rt.engineCfg.DNSResolver == nil {
-		t.Fatal("MCP 模式必须注入无 OperatorReadFS 依赖的统一 DNSResolver")
-	}
-	if rt.engineCfg.ScopedFS == nil {
-		t.Fatal("MCP 模式必须注入 ScopedRootFS")
-	}
-	if rt.engineCfg.Profile != engine.PolicyProfileStrictAgent {
-		t.Fatalf("MCP 模式默认策略配置档应为 StrictAgent，实际=%s", rt.engineCfg.Profile)
-	}
-	if rt.reconciled {
-		t.Fatal("MCP 模式应由 MCPServer.Prepare(ctx) 统一执行启动对账与 WAL 恢复，不应重复执行")
-	}
+	assertWiredMCPIsolation(t, ctx, rt)
 
 	srv, err := rt.engine.NewMCPServer(engine.MCPConfig{ServerName: "xops-mcp", ServerVersion: "2.0.0"})
 	if err != nil {
@@ -256,6 +241,50 @@ func TestWireRuntime_MCPModePhysicallyIsolatesOperatorReadFS(t *testing.T) {
 	}
 	if err := srv.Close(ctx); err != nil {
 		t.Fatalf("MCPServer.Close: %v", err)
+	}
+}
+
+func assertWiredMCPIsolation(t *testing.T, ctx context.Context, rt *wiredRuntime) {
+	t.Helper()
+	if rt.engineCfg.OperatorReadFS != nil {
+		t.Fatal("MCP 模式严禁向 engine.Config 注入 OperatorReadFS")
+	}
+	if rt.engineCfg.AllowAdHocRules {
+		t.Fatal("MCP 模式严禁开启 AllowAdHocRules")
+	}
+	if !rt.engineCfg.DisallowForwardAgent {
+		t.Fatal("MCP 模式必须强制 DisallowForwardAgent == true")
+	}
+	if rt.engineCfg.Interaction != nil || rt.engineCfg.Terminal != nil {
+		t.Fatal("MCP 模式严禁注入本地交互终端或 OperatorReadFS 派生适配器")
+	}
+	if rt.engineCfg.DNSResolver == nil || rt.engineCfg.ScopedFS == nil {
+		t.Fatal("MCP 模式必须注入无 OperatorReadFS 依赖的统一 DNSResolver 与 ScopedRootFS")
+	}
+	if rt.engineCfg.Profile != engine.PolicyProfileStrictAgent || rt.reconciled {
+		t.Fatalf("MCP 模式默认策略/对账态失配: profile=%s reconciled=%v", rt.engineCfg.Profile, rt.reconciled)
+	}
+	assertMCPImportersRejectImportFile(t, ctx, rt.engineCfg.Importers)
+}
+
+func assertMCPImportersRejectImportFile(t *testing.T, ctx context.Context, importers []ports.FormatImporter) {
+	t.Helper()
+	dummyPath, err := pathalg.ParseLocalSourcePath(filepath.Join(t.TempDir(), "blocked.cfg"))
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath: %v", err)
+	}
+	fileOpts, err := ports.NewFileImportOptions(ports.FileImportOptionsSpec{})
+	if err != nil {
+		t.Fatalf("NewFileImportOptions: %v", err)
+	}
+	for _, imp := range importers {
+		fi, ok := imp.(ports.FileFormatImporter)
+		if !ok {
+			continue
+		}
+		if _, fErr := fi.ImportFile(ctx, dummyPath, fileOpts); !errors.Is(fErr, ports.ErrUnsupported) {
+			t.Fatalf("MCP 模式导入器 %q 必须以 ReadFS==nil 拒绝 ImportFile，实际 err=%v", imp.Format(), fErr)
+		}
 	}
 }
 
@@ -433,7 +462,7 @@ func assertWireRuntimeSubpathLockPlacement(t *testing.T, xopsHome pathalg.LocalD
 		t.Fatalf("写入 config.yaml 失败: %v", err)
 	}
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(stateDir subpath audit_log): %v", err)
 	}

@@ -1,6 +1,7 @@
 package tuiform_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,10 +56,10 @@ func TestSanitizeLogLineAndFilterLogs_FullANSI8BitBidiAndInvalidUTF8(t *testing.
 
 // TestNodeForm_CtrlSSubmitsAndEditMergePreservesAllFieldsAndForksSharedEntities 验证：
 //  1. NodeForm 支持 Ctrl+S 提交；
-//  2. 编辑态未改认证/提权时，MergeEditedNodeBundle 100% 保留 Host.{Aliases,Tags,Description}、
-//     Identity.{Tags,Description}、AuthPrivateKey（含 INV-F1 KeyPassphraseBinding/CertPaths/KeyPaths[1:]）、
-//     AuthKeyboardInteractive（TOTP/Challenge 规则）、Node.{Proxy,Execution,Options,Privilege.PromptPattern,PrivilegePasswordRef}；
-//  3. 当 Host/Identity 被兄弟节点共享且编辑修改了 Endpoint/User 时，自动分叉为新实体 ID，绝不污染兄弟节点。
+//  2. 编辑态未改认证/提权时，MergeEditedNodeBundle 100% 保留 Host.{Aliases,Tags,Description,SyncSource}、
+//     Identity.{Tags,Description,SyncSource}、AuthPrivateKey（含 INV-F1 KeyPassphraseBinding/CertPaths/KeyPaths[1:]）、
+//     AuthKeyboardInteractive（TOTP/Challenge 规则）、Node.{Profiles,SyncSource,Proxy,Execution,Options,Privilege.PromptPattern,PrivilegePasswordRef}；
+//  3. 当 Host/Identity 被兄弟节点共享且编辑修改了 Endpoint/User 时，自动分叉为新实体 ID（清零新实体 Aliases/SyncSource），绝不污染兄弟节点。
 func TestNodeForm_CtrlSSubmitsAndEditMergePreservesAllFieldsAndForksSharedEntities(t *testing.T) {
 	// 1) Ctrl+S 提交检查
 	var nf tuiform.NodeForm
@@ -67,9 +68,9 @@ func TestNodeForm_CtrlSSubmitsAndEditMergePreservesAllFieldsAndForksSharedEntiti
 		t.Fatalf("NodeForm 按 Ctrl+S 期望 ModalSubmitted，实际=%v", got)
 	}
 
-	// 2) 构造携带完整高级字段且被 node-1 / node-2 共享 Host/Identity 的资产图
+	// 2) 构造携带完整高级字段（含 Profiles 与三实体 SyncSource）且被 node-1 / node-2 共享 Host/Identity 的资产图
 	graph, n1, n2 := buildRichSharedGraph(t)
-	items := tuiform.BuildHostItemsFromEntities(graph.Hosts(), graph.Identities(), graph.Nodes())
+	items := tuiform.BuildHostItemsFromGraph(graph)
 	var item1 tuiform.HostItem
 	for _, it := range items {
 		if it.NodeID == n1.ID().String() {
@@ -78,10 +79,10 @@ func TestNodeForm_CtrlSSubmitsAndEditMergePreservesAllFieldsAndForksSharedEntiti
 		}
 	}
 
-	// 2a) 仅修改 Description：auth/priv/host/ident 均未改动 -> 100% 无损保留且保持共享引用不变。
+	// 2a) 仅修改 Description：auth/priv/host/ident/profiles 均未改动 -> 100% 无损保留且保持共享引用与 SyncSource 不变。
 	assertEditDescPreservesAllFields(t, &nf, item1, n1, graph)
 
-	// 2b) 修改共享 Host 的 Endpoint 与共享 Identity 的 User -> 必须分叉为新 HostID（无重复 Alias）与新 IdentityID，不污染兄弟 node-2！
+	// 2b) 修改共享 Host 的 Endpoint 与共享 Identity 的 User -> 必须分叉为新 HostID（无重复 Alias/SyncSource）与新 IdentityID，不污染兄弟 node-2！
 	assertEditSharedForksEntities(t, &nf, item1, n2, graph)
 
 	// 2c) 验证 AuthKeyboardInteractive（TOTP）在编辑其他字段时 100% 保留。
@@ -103,27 +104,46 @@ func assertEditDescPreservesAllFields(t *testing.T, nf *tuiform.NodeForm, item1 
 	if err != nil {
 		t.Fatalf("MergeEditedNodeBundle(desc): %v", err)
 	}
-	if merged1.Host.ID() != n1.HostRef() || merged1.Identity.ID() != n1.IdentityRef() {
-		t.Fatalf("未修改 Host/Identity 时不应分叉 ID: host=%s ident=%s", merged1.Host.ID(), merged1.Identity.ID())
+	assertMergedHostAndIdentityPreserved(t, merged1, n1)
+	assertMergedNodeAdvancedFieldsPreserved(t, merged1.Node, n1)
+}
+
+func assertMergedHostAndIdentityPreserved(t *testing.T, merged tuiform.NodeBundle, n1 inventory.Node) {
+	t.Helper()
+	mIdent, hasIdent := merged.Identity.Get()
+	n1IdentID, _ := n1.IdentityRef().Get()
+	if !hasIdent || merged.Host.ID() != n1.HostRef() || !mIdent.ID().Equal(n1IdentID) {
+		t.Fatalf("未修改 Host/Identity 时不应分叉 ID: host=%s hasIdent=%v ident=%s", merged.Host.ID(), hasIdent, mIdent.ID())
 	}
-	if len(merged1.Host.Aliases()) != 1 || len(merged1.Host.Tags()) != 1 || merged1.Host.Description() != "shared-host-desc" {
-		t.Fatalf("Host 未编辑字段丢失: aliases=%v tags=%v desc=%q", merged1.Host.Aliases(), merged1.Host.Tags(), merged1.Host.Description())
+	if len(merged.Host.Aliases()) != 1 || len(merged.Host.Tags()) != 1 || merged.Host.Description() != "shared-host-desc" || merged.Host.SyncSource().IsNone() {
+		t.Fatalf("Host 未编辑字段或 SyncSource 丢失: aliases=%v tags=%v desc=%q sync=%v",
+			merged.Host.Aliases(), merged.Host.Tags(), merged.Host.Description(), merged.Host.SyncSource())
 	}
-	pk, ok := merged1.Identity.Auth().(*inventory.AuthPrivateKey)
+	if mIdent.SyncSource().IsNone() {
+		t.Fatalf("Identity.SyncSource 丢失")
+	}
+	pk, ok := mIdent.Auth().(*inventory.AuthPrivateKey)
 	if !ok || pk.Passphrase().IsNone() || len(pk.KeyPaths().Slice()) != 2 || len(pk.CertPaths()) != 1 {
-		t.Fatalf("AuthPrivateKey INV-F1/多密钥/证书字段丢失: %#v", merged1.Identity.Auth())
+		t.Fatalf("AuthPrivateKey INV-F1/多密钥/证书字段丢失: %#v", mIdent.Auth())
 	}
-	if p1, ok1 := merged1.Node.Proxy().(*option.ProxyCommandSpec); !ok1 || p1.Command().String() != "nc %h %p" {
-		t.Fatalf("Node Proxy 字段丢失: %#v", merged1.Node.Proxy())
+}
+
+func assertMergedNodeAdvancedFieldsPreserved(t *testing.T, got, want inventory.Node) {
+	t.Helper()
+	if !slices.Equal(got.Profiles(), want.Profiles()) || !algebraic.EqualOption(got.SyncSource(), want.SyncSource()) {
+		t.Fatalf("Node Profiles/SyncSource 丢失: profs=%v sync=%v", got.Profiles(), got.SyncSource())
 	}
-	if !algebraic.EqualOption(merged1.Node.Execution(), n1.Execution()) ||
-		!merged1.Node.Options().Equal(n1.Options()) ||
-		!algebraic.EqualOption(merged1.Node.PrivilegePasswordRef(), n1.PrivilegePasswordRef()) {
+	if p1, ok1 := got.Proxy().(*option.ProxyCommandSpec); !ok1 || p1.Command().String() != "nc %h %p" {
+		t.Fatalf("Node Proxy 字段丢失: %#v", got.Proxy())
+	}
+	if !algebraic.EqualOption(got.Execution(), want.Execution()) ||
+		!got.Options().Equal(want.Options()) ||
+		!algebraic.EqualOption(got.PrivilegePasswordRef(), want.PrivilegePasswordRef()) {
 		t.Fatalf("Node 高级字段（Execution/Options/PrivilegePasswordRef）丢失")
 	}
-	priv, ok := merged1.Node.Privilege().Get()
+	priv, ok := got.Privilege().Get()
 	if !ok || priv.PromptPattern().IsNone() {
-		t.Fatalf("Privilege.PromptPattern 丢失: %+v", merged1.Node.Privilege())
+		t.Fatalf("Privilege.PromptPattern 丢失: %+v", got.Privilege())
 	}
 }
 
@@ -146,25 +166,49 @@ func assertEditSharedForksEntities(t *testing.T, nf *tuiform.NodeForm, item1 tui
 	if err != nil {
 		t.Fatalf("MergeEditedNodeBundle(shared): %v", err)
 	}
-	if merged2.Host.ID() == n2.HostRef() || merged2.Identity.ID() == n2.IdentityRef() {
-		t.Fatalf("修改共享实体后必须分叉新 ID 以保护兄弟节点: host=%s ident=%s", merged2.Host.ID(), merged2.Identity.ID())
+	mIdent, hasIdent := merged2.Identity.Get()
+	n2IdentID, _ := n2.IdentityRef().Get()
+	if !hasIdent || merged2.Host.ID() == n2.HostRef() || mIdent.ID().Equal(n2IdentID) {
+		t.Fatalf("修改共享实体后必须分叉新 ID 以保护兄弟节点: host=%s hasIdent=%v ident=%s", merged2.Host.ID(), hasIdent, mIdent.ID())
 	}
-	if len(merged2.Host.Aliases()) != 0 {
-		t.Fatalf("分叉出的 Host 不得复制原 Host.Aliases 防止重复冲突: %v", merged2.Host.Aliases())
+	if len(merged2.Host.Aliases()) != 0 || merged2.Host.SyncSource().IsSome() {
+		t.Fatalf("分叉出的 Host 不得复制原 Host.Aliases 或 SyncSource: aliases=%v sync=%v", merged2.Host.Aliases(), merged2.Host.SyncSource())
 	}
-	if _, ok := merged2.Identity.Auth().(*inventory.AuthPrivateKey); !ok {
+	if mIdent.SyncSource().IsSome() {
+		t.Fatalf("分叉出的 Identity 不得复制原 SyncSource: %v", mIdent.SyncSource())
+	}
+	if _, ok := mIdent.Auth().(*inventory.AuthPrivateKey); !ok {
 		t.Fatalf("仅改 User 未动认证时必须保留原 AuthPrivateKey（含 INV-F1）")
 	}
 }
 
 func buildRichSharedGraph(t *testing.T) (inventory.Graph, inventory.Node, inventory.Node) {
 	t.Helper()
+	hSync, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format: "openssh", SourceKey: "/etc/ssh/corp.conf", ExternalID: "shared-host", OriginFile: "/etc/ssh/conf.d/core.conf",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncSource(host): %v", err)
+	}
+	idSync, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format: "openssh", SourceKey: "/etc/ssh/corp.conf", ExternalID: "shared-ident",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncSource(ident): %v", err)
+	}
+	nSync, err := inventory.NewSyncSource(inventory.SyncSourceSpec{
+		Format: "openssh", SourceKey: "/etc/ssh/corp.conf", ExternalID: "node-1", OriginFile: "/etc/ssh/conf.d/core.conf",
+	})
+	if err != nil {
+		t.Fatalf("NewSyncSource(node): %v", err)
+	}
 	hID, _ := inventory.ParseHostID("h-shared")
 	hAlias, _ := inventory.ParseAlias("shared-alias")
 	hTag, _ := inventory.ParseTag("tier-core")
 	ep, _ := netaddr.ParseEndpoint("10.10.0.1:22")
 	host, err := inventory.NewHost(inventory.HostSpec{
-		ID: hID, Endpoint: ep, Aliases: []inventory.Alias{hAlias}, Tags: []inventory.Tag{hTag}, Description: "shared-host-desc",
+		ID: hID, Endpoint: ep, Aliases: []inventory.Alias{hAlias}, Tags: []inventory.Tag{hTag},
+		SyncSource: algebraic.Some(hSync), Description: "shared-host-desc",
 	})
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
@@ -185,10 +229,17 @@ func buildRichSharedGraph(t *testing.T) (inventory.Graph, inventory.Node, invent
 	}
 	idTag, _ := inventory.ParseTag("id-tag")
 	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
-		ID: idID, User: user, Auth: authPK, Tags: []inventory.Tag{idTag}, Description: "shared-id-desc",
+		ID: idID, User: user, Auth: authPK, Tags: []inventory.Tag{idTag},
+		SyncSource: algebraic.Some(idSync), Description: "shared-id-desc",
 	})
 	if err != nil {
 		t.Fatalf("NewIdentity: %v", err)
+	}
+	pID, _ := inventory.ParseProfileID("corp-base")
+	pTag, _ := inventory.ParseTag("profile-corp")
+	prof, err := inventory.NewProfile(inventory.ProfileSpec{ID: pID, Tags: []inventory.Tag{pTag}})
+	if err != nil {
+		t.Fatalf("NewProfile: %v", err)
 	}
 	n1ID, _ := inventory.ParseNodeID("node-1")
 	n2ID, _ := inventory.ParseNodeID("node-2")
@@ -218,22 +269,24 @@ func buildRichSharedGraph(t *testing.T) (inventory.Graph, inventory.Node, invent
 	}
 	optLayer := option.UnsetOptionLayer().WithForwardAgent(true)
 	n1, err := inventory.NewNode(inventory.NodeSpec{
-		ID: n1ID, HostRef: hID, IdentityRef: idID,
-		Proxy: proxyCmd, Execution: algebraic.Some(launchProf), Options: optLayer,
+		ID: n1ID, HostRef: hID, IdentityRef: algebraic.Some(idID),
+		Profiles: []inventory.ProfileID{pID},
+		Proxy:    proxyCmd, Execution: algebraic.Some(launchProf), Options: optLayer,
 		Privilege: algebraic.Some(privPol), PrivilegePasswordRef: algebraic.Some(privPassRef),
-		Origin: inventory.NewOriginManaged(), Description: "node-1-desc",
+		Origin: inventory.NewOriginManaged(), SyncSource: algebraic.Some(nSync), Description: "node-1-desc",
 	})
 	if err != nil {
 		t.Fatalf("NewNode(n1): %v", err)
 	}
 	n2, err := inventory.NewNode(inventory.NodeSpec{
-		ID: n2ID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged(),
+		ID: n2ID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(n2): %v", err)
 	}
 	g, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{n1, n2},
+		Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident},
+		Profiles: []inventory.Profile{prof}, Nodes: []inventory.Node{n1, n2},
 	})
 	if err != nil {
 		t.Fatalf("NewGraph: %v", err)
@@ -253,12 +306,12 @@ func assertKeyboardInteractivePreservedOnEdit(t *testing.T) {
 	kbi, _ := inventory.NewAuthKeyboardInteractive(algebraic.NewNonEmpty[inventory.ChallengeRule](rule))
 	ident, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idID, User: user, Auth: kbi})
 	nID, _ := inventory.ParseNodeID("mfa-node")
-	node, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: idID, Origin: inventory.NewOriginManaged()})
+	node, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idID), Origin: inventory.NewOriginManaged()})
 	g, err := inventory.NewGraph(inventory.GraphSpec{Hosts: []inventory.Host{host}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{node}})
 	if err != nil {
 		t.Fatalf("NewGraph(mfa): %v", err)
 	}
-	items := tuiform.BuildHostItemsFromEntities(g.Hosts(), g.Identities(), g.Nodes())
+	items := tuiform.BuildHostItemsFromGraph(g)
 	var nf tuiform.NodeForm
 	nf.OpenEdit(items[0])
 	edited, err := nf.BuildBundle()
@@ -269,7 +322,11 @@ func assertKeyboardInteractivePreservedOnEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MergeEditedNodeBundle(mfa): %v", err)
 	}
-	if _, ok := merged.Identity.Auth().(*inventory.AuthKeyboardInteractive); !ok {
-		t.Fatalf("编辑 MFA 节点未改动认证时不得降级 AuthKeyboardInteractive: %T", merged.Identity.Auth())
+	mIdent, ok := merged.Identity.Get()
+	if !ok {
+		t.Fatalf("编辑 MFA 节点未改动用户名时不得丢失 Identity")
+	}
+	if _, ok := mIdent.Auth().(*inventory.AuthKeyboardInteractive); !ok {
+		t.Fatalf("编辑 MFA 节点未改动认证时不得降级 AuthKeyboardInteractive: %T", mIdent.Auth())
 	}
 }

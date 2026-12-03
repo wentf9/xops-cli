@@ -81,7 +81,7 @@ func TestParity_SSHDSFTPShellPTYAndHistory(t *testing.T) {
 		{promptEnter, "exit\n"},
 	}
 	out, code := runScriptedPTY(t, tools.python3Bin, iso.env, steps, []string{
-		binPath, "sftp", "-F", "none", "node-a",
+		binPath, "sftp", "node-a",
 	})
 	if code != 0 {
 		t.Fatalf("S5 sftpshell PTY 失败: code=%d out=%q", code, out)
@@ -109,7 +109,7 @@ func TestParity_SSHDSFTPShellPTYAndHistory(t *testing.T) {
 		{"> ", "pwd\n"},
 		{"> ", "exit\n"},
 	}, []string{
-		binPath, "sftp", "-F", "none", "--no-history", "node-a",
+		binPath, "sftp", "--no-history", "node-a",
 	})
 	if codeNH != 0 {
 		t.Fatalf("S5 --no-history 失败: code=%d out=%q", codeNH, outNH)
@@ -187,7 +187,7 @@ func TestParity_SSHDDockerContainersAndTUISmoke(t *testing.T) {
 		{"node-a", "L"},
 		{"主机", "q"},
 	}, []string{
-		binPath, "tui", "-F", "none", "--no-alt-screen",
+		binPath, "tui", "--no-alt-screen",
 	})
 	if tuiCode != 0 {
 		t.Fatalf("S6 xops tui --no-alt-screen PTY 冒烟失败: code=%d out=%q", tuiCode, tuiOut)

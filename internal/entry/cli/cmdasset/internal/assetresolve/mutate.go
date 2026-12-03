@@ -2,6 +2,7 @@ package assetresolve
 
 import (
 	"context"
+	"errors"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -37,15 +38,25 @@ func BuildCreateHostRequest(d HostUpsertDraft) (engine.HostMutationRequest, erro
 	return engine.HostMutationRequest{Host: host, SyncDerivedNodeIDs: d.SyncNodeIDs, ExpectedRevision: d.ExpectedRev}, nil
 }
 
-// BuildUpdateHostRequest 先将 `--id`（含主机别名）解析为规范 HostID，再剔除规范 ID 自引用并构造更新请求。
+// BuildUpdateHostRequest 先将 `--id`（含主机别名）解析为既有 Host 与规范 HostID，
+// 完整保留 orig.SyncSource() 并剔除规范 ID 自引用后构造更新请求。
 func BuildUpdateHostRequest(ctx context.Context, runner clikit.SessionRunner, d HostUpsertDraft) (engine.HostMutationRequest, error) {
-	canonID, matched, err := ResolveCanonicalHostID(ctx, runner, d.RawID, false)
+	origHost, canonID, matched, err := ResolveCanonicalHost(ctx, runner, d.RawID, false)
 	if err != nil {
 		return engine.HostMutationRequest{}, err
 	}
+	if !origHost.IsValid() {
+		if origHost, err = fetchExistingHostForUpdate(ctx, runner, canonID); err != nil {
+			return engine.HostMutationRequest{}, err
+		}
+	}
 	aliases := FilterCanonicalAlias(d.Aliases, canonID.String(), matched && !canonID.Equal(d.RawID))
+	var syncSource algebraic.Option[inventory.SyncSource]
+	if origHost.IsValid() {
+		syncSource = origHost.SyncSource()
+	}
 	host, err := inventory.NewHost(inventory.HostSpec{
-		ID: canonID, Endpoint: d.Endpoint, Aliases: aliases, Description: d.Description, Tags: d.Tags,
+		ID: canonID, Endpoint: d.Endpoint, Aliases: aliases, Description: d.Description, Tags: d.Tags, SyncSource: syncSource,
 	})
 	if err != nil {
 		return engine.HostMutationRequest{}, domi18n.WrapSentinel(clikit.ErrUsage, err)
@@ -53,20 +64,38 @@ func BuildUpdateHostRequest(ctx context.Context, runner clikit.SessionRunner, d 
 	return engine.HostMutationRequest{Host: host, SyncDerivedNodeIDs: d.SyncNodeIDs, ExpectedRevision: d.ExpectedRev}, nil
 }
 
-// NodeUpsertDraft 保存已通过纯语法校验、尚未绑定规范 NodeID/HostID 的节点变更或三实体内联草稿。
+func fetchExistingHostForUpdate(ctx context.Context, runner clikit.SessionRunner, id inventory.HostID) (zero inventory.Host, err error) {
+	inv, ok := runner.(clikit.InventoryClient)
+	if !ok {
+		return zero, nil
+	}
+	h, _, gErr := inv.GetHost(ctx, id, engine.InventoryQueryRequest{})
+	if gErr != nil {
+		if errors.Is(gErr, engine.ErrNotFound) {
+			return zero, nil
+		}
+		return zero, gErr
+	}
+	return h, nil
+}
+
+// NodeUpsertDraft 保存已通过纯语法校验、尚未绑定规范 NodeID/HostID 的节点变更或内联资产包草稿。
 type NodeUpsertDraft struct {
 	RawTargetID              inventory.NodeID
 	NewID                    algebraic.Option[inventory.NodeID]
 	RawHostID                inventory.HostID
 	ExplicitHost             bool
-	IdentID                  inventory.IdentityID
+	IdentID                  algebraic.Option[inventory.IdentityID]
 	ExplicitIdent            bool
+	Profiles                 []inventory.ProfileID
+	ExplicitProfiles         bool
 	Aliases                  []inventory.Alias
 	Tags                     []inventory.Tag
 	Proxy                    option.ProxyRoute
 	Execution                algebraic.Option[execution.LaunchProfile]
 	Privilege                algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegePasswordRef     algebraic.Option[secret.Ref]
+	SyncSource               algebraic.Option[inventory.SyncSource]
 	Description              string
 	ExpectedRevision         algebraic.Option[engine.Revision]
 	GCUnreferencedOldSecrets bool
@@ -75,27 +104,75 @@ type NodeUpsertDraft struct {
 	CascadeReferences        bool
 	StrictPolicyDrift        bool
 	HasBundle                bool
+	HasInlineIdentity        bool
 	InlineEndpoint           netaddr.Endpoint
 	InlineUser               option.Username
 	InlineAuth               inventory.AuthMethod
 }
 
-// ValidateCreateDraft 在进入引擎前校验新建节点（含可选内联三实体）的领域约束。
+type resolvedNodeFields struct {
+	identID    algebraic.Option[inventory.IdentityID]
+	profiles   []inventory.ProfileID
+	origin     inventory.NodeOrigin
+	syncSource algebraic.Option[inventory.SyncSource]
+	options    option.OptionLayer
+}
+
+func createNodeFields(d NodeUpsertDraft) resolvedNodeFields {
+	return resolvedNodeFields{
+		identID:    d.IdentID,
+		profiles:   d.Profiles,
+		origin:     inventory.NewOriginManaged(),
+		syncSource: d.SyncSource,
+		options:    option.UnsetOptionLayer(),
+	}
+}
+
+func updateNodeFields(d NodeUpsertDraft, orig inventory.Node) resolvedNodeFields {
+	out := resolvedNodeFields{
+		identID:    d.IdentID,
+		profiles:   d.Profiles,
+		origin:     pickNodeOrigin(orig),
+		syncSource: d.SyncSource,
+		options:    option.UnsetOptionLayer(),
+	}
+	if !orig.IsValid() {
+		return out
+	}
+	if !d.ExplicitIdent {
+		out.identID = orig.IdentityRef()
+	}
+	if !d.ExplicitProfiles {
+		out.profiles = orig.Profiles()
+	}
+	if out.syncSource.IsNone() {
+		out.syncSource = orig.SyncSource()
+	}
+	out.options = orig.Options()
+	return out
+}
+
+// ValidateCreateDraft 在进入引擎前校验新建节点（含可选内联资产包）的领域约束。
 func ValidateCreateDraft(d NodeUpsertDraft) error {
-	if _, err := buildNodeEntity(d, d.RawTargetID, d.RawHostID, d.IdentID, d.Aliases, inventory.NewOriginManaged()); err != nil {
+	if _, err := buildNodeEntity(d, d.RawTargetID, d.RawHostID, d.Aliases, createNodeFields(d)); err != nil {
 		return err
 	}
 	if !d.HasBundle {
 		return nil
 	}
-	if _, err := buildInlineHostEntity(d, d.RawHostID); err != nil {
+	if _, err := buildInlineHostEntity(d, d.RawHostID, algebraic.None[inventory.Host]()); err != nil {
 		return err
 	}
-	_, err := buildInlineIdentityEntity(d, d.IdentID)
+	if !d.HasInlineIdentity {
+		return nil
+	}
+	identID, _ := d.IdentID.Get()
+	_, err := buildInlineIdentityEntity(d, identID, algebraic.None[inventory.Identity]())
 	return err
 }
 
-// BuildDirectNodeMutationRequest 为非内联直接 CRUD 构造请求：先解析主机别名与（更新态）节点别名，再构造不可变 Node。
+// BuildDirectNodeMutationRequest 为非内联直接 CRUD 构造请求：先解析主机别名与（更新态）节点别名，
+// 完整保留原节点的 Profiles、SyncSource、Options 与可选 IdentityRef，再构造不可变 Node。
 func BuildDirectNodeMutationRequest(
 	ctx context.Context,
 	runner clikit.SessionRunner,
@@ -108,7 +185,7 @@ func BuildDirectNodeMutationRequest(
 	}
 	targetID := d.RawTargetID
 	aliases := d.Aliases
-	var origin inventory.NodeOrigin = inventory.NewOriginManaged()
+	fields := createNodeFields(d)
 	if isUpdate {
 		origNode, canonNodeID, matched, rErr := ResolveCanonicalNode(ctx, runner, d.RawTargetID)
 		if rErr != nil {
@@ -116,9 +193,9 @@ func BuildDirectNodeMutationRequest(
 		}
 		targetID = canonNodeID
 		aliases = FilterCanonicalAlias(d.Aliases, canonNodeID.String(), matched && !canonNodeID.Equal(d.RawTargetID))
-		origin = pickNodeOrigin(origNode)
+		fields = updateNodeFields(d, origNode)
 	}
-	node, err := buildNodeEntity(d, targetID, canonHostID, d.IdentID, aliases, origin)
+	node, err := buildNodeEntity(d, targetID, canonHostID, aliases, fields)
 	if err != nil {
 		return engine.NodeMutationRequest{}, err
 	}
@@ -130,8 +207,8 @@ func BuildDirectNodeMutationRequest(
 	}, nil
 }
 
-// PreparePendingEnrollmentRequest 为 `hosts add-node --verify` 构造待核验注册请求：
-// 非内联模式先将 `--host <host-alias>` 解析为规范 HostID 再构造 Node。
+// PreparePendingEnrollmentRequest 为 `hosts add-node --verify` / `hosts quick-add --verify` 构造待核验注册请求：
+// 非内联模式先将 `--host <host-alias>` 解析为规范 HostID 再构造 Node（支持可选 Identity）。
 func PreparePendingEnrollmentRequest(
 	ctx context.Context,
 	runner clikit.SessionRunner,
@@ -145,7 +222,7 @@ func PreparePendingEnrollmentRequest(
 		}
 		hostID = canonHostID
 	}
-	node, err := buildNodeEntity(d, d.RawTargetID, hostID, d.IdentID, d.Aliases, inventory.NewOriginManaged())
+	node, err := buildNodeEntity(d, d.RawTargetID, hostID, d.Aliases, createNodeFields(d))
 	if err != nil {
 		return engine.PendingEnrollmentRequest{}, err
 	}
@@ -155,180 +232,44 @@ func PreparePendingEnrollmentRequest(
 		ScopeSummary:     "verify add-node " + node.ID().String(),
 	}
 	if d.HasBundle {
-		host, hErr := buildInlineHostEntity(d, hostID)
+		host, hErr := buildInlineHostEntity(d, hostID, algebraic.None[inventory.Host]())
 		if hErr != nil {
 			return engine.PendingEnrollmentRequest{}, hErr
 		}
-		ident, iErr := buildInlineIdentityEntity(d, d.IdentID)
-		if iErr != nil {
-			return engine.PendingEnrollmentRequest{}, iErr
-		}
 		req.Host = algebraic.Some(host)
-		req.Identity = algebraic.Some(ident)
+		if d.HasInlineIdentity {
+			identID, _ := d.IdentID.Get()
+			ident, iErr := buildInlineIdentityEntity(d, identID, algebraic.None[inventory.Identity]())
+			if iErr != nil {
+				return engine.PendingEnrollmentRequest{}, iErr
+			}
+			req.Identity = algebraic.Some(ident)
+		}
 	}
 	return req, nil
-}
-
-// PrepareBundleUpsertRequest 为新建内联包或更新态（内联 / --sync-id / --new-id）构造三实体 CAS 请求：
-// 更新态先定位原节点规范 ID 并解析主机别名，再执行共享实体防覆盖检查并构造实体。
-func PrepareBundleUpsertRequest(
-	ctx context.Context,
-	runner clikit.SessionRunner,
-	invClient clikit.InventoryClient,
-	d NodeUpsertDraft,
-	isUpdate bool,
-) (engine.UpsertManagedNodeBundleRequest, error) {
-	if !isUpdate {
-		return buildCreateBundleReq(d)
-	}
-	nodes, _, err := invClient.ListNodes(ctx, engine.InventoryQueryRequest{})
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	origNode, found := FindNodeByIDOrAlias(nodes, d.RawTargetID)
-	if !found {
-		return engine.UpsertManagedNodeBundleRequest{}, domi18n.WrapSentinelDetail(engine.ErrNotFound, nil, "node "+d.RawTargetID.String())
-	}
-	targetID, renameFrom, aliases := resolveBundleUpdateNodeTarget(d, origNode)
-	if !d.HasBundle {
-		return buildNonInlineUpdateBundleReq(ctx, runner, invClient, d, origNode, targetID, renameFrom, aliases)
-	}
-	return buildInlineUpdateBundleReq(ctx, runner, nodes, d, origNode, targetID, renameFrom, aliases)
-}
-
-func buildCreateBundleReq(d NodeUpsertDraft) (engine.UpsertManagedNodeBundleRequest, error) {
-	host, err := buildInlineHostEntity(d, d.RawHostID)
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	ident, err := buildInlineIdentityEntity(d, d.IdentID)
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	node, err := buildNodeEntity(d, d.RawTargetID, d.RawHostID, d.IdentID, d.Aliases, inventory.NewOriginManaged())
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	return assembleBundleReq(d, host, ident, node, algebraic.None[inventory.NodeID]()), nil
-}
-
-func resolveBundleUpdateNodeTarget(d NodeUpsertDraft, origNode inventory.Node) (inventory.NodeID, algebraic.Option[inventory.NodeID], []inventory.Alias) {
-	if newID, hasRename := d.NewID.Get(); hasRename {
-		return newID, algebraic.Some(origNode.ID()), d.Aliases
-	}
-	resolvedFromAlias := !origNode.ID().Equal(d.RawTargetID)
-	return origNode.ID(), algebraic.None[inventory.NodeID](), FilterCanonicalAlias(d.Aliases, origNode.ID().String(), resolvedFromAlias)
-}
-
-func buildNonInlineUpdateBundleReq(
-	ctx context.Context,
-	runner clikit.SessionRunner,
-	invClient clikit.InventoryClient,
-	d NodeUpsertDraft,
-	origNode inventory.Node,
-	targetID inventory.NodeID,
-	renameFrom algebraic.Option[inventory.NodeID],
-	aliases []inventory.Alias,
-) (engine.UpsertManagedNodeBundleRequest, error) {
-	canonHostID, _, err := ResolveCanonicalHostID(ctx, runner, d.RawHostID, false)
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	host, _, err := invClient.GetHost(ctx, canonHostID, engine.InventoryQueryRequest{})
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	ident, _, err := invClient.GetIdentity(ctx, d.IdentID, engine.InventoryQueryRequest{})
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	node, err := buildNodeEntity(d, targetID, canonHostID, d.IdentID, aliases, pickNodeOrigin(origNode))
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	return assembleBundleReq(d, host, ident, node, renameFrom), nil
-}
-
-func buildInlineUpdateBundleReq(
-	ctx context.Context,
-	runner clikit.SessionRunner,
-	nodes []inventory.Node,
-	d NodeUpsertDraft,
-	origNode inventory.Node,
-	targetID inventory.NodeID,
-	renameFrom algebraic.Option[inventory.NodeID],
-	aliases []inventory.Alias,
-) (engine.UpsertManagedNodeBundleRequest, error) {
-	hostID := origNode.HostRef()
-	if d.ExplicitHost {
-		canonHostID, _, err := ResolveCanonicalHostID(ctx, runner, d.RawHostID, true)
-		if err != nil {
-			return engine.UpsertManagedNodeBundleRequest{}, err
-		}
-		hostID = canonHostID
-	}
-	identID := origNode.IdentityRef()
-	if d.ExplicitIdent {
-		identID = d.IdentID
-	}
-	if err := CheckInlineSharedRefConflict(nodes, origNode.ID(), hostID, identID); err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	host, err := buildInlineHostEntity(d, hostID)
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	ident, err := buildInlineIdentityEntity(d, identID)
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	node, err := buildNodeEntity(d, targetID, hostID, identID, aliases, pickNodeOrigin(origNode))
-	if err != nil {
-		return engine.UpsertManagedNodeBundleRequest{}, err
-	}
-	return assembleBundleReq(d, host, ident, node, renameFrom), nil
-}
-
-func assembleBundleReq(
-	d NodeUpsertDraft,
-	host inventory.Host,
-	ident inventory.Identity,
-	node inventory.Node,
-	renameFrom algebraic.Option[inventory.NodeID],
-) engine.UpsertManagedNodeBundleRequest {
-	return engine.UpsertManagedNodeBundleRequest{
-		Host:                     host,
-		Identity:                 ident,
-		Node:                     node,
-		RenameFrom:               renameFrom,
-		SyncDerivedID:            d.SyncDerivedID,
-		KeepOldIDAsAlias:         d.KeepOldIDAsAlias,
-		CascadeReferences:        d.CascadeReferences,
-		StrictPolicyDrift:        d.StrictPolicyDrift,
-		ExpectedRevision:         d.ExpectedRevision,
-		GCUnreferencedOldSecrets: d.GCUnreferencedOldSecrets,
-	}
 }
 
 func buildNodeEntity(
 	d NodeUpsertDraft,
 	nodeID inventory.NodeID,
 	hostID inventory.HostID,
-	identID inventory.IdentityID,
 	aliases []inventory.Alias,
-	origin inventory.NodeOrigin,
+	fields resolvedNodeFields,
 ) (zero inventory.Node, err error) {
 	node, err := inventory.NewNode(inventory.NodeSpec{
 		ID:                   nodeID,
 		HostRef:              hostID,
-		IdentityRef:          identID,
+		IdentityRef:          fields.identID,
+		Profiles:             fields.profiles,
 		Aliases:              aliases,
 		Tags:                 d.Tags,
 		Proxy:                d.Proxy,
 		Execution:            d.Execution,
+		Options:              fields.options,
 		Privilege:            d.Privilege,
 		PrivilegePasswordRef: d.PrivilegePasswordRef,
-		Origin:               origin,
+		Origin:               fields.origin,
+		SyncSource:           fields.syncSource,
 		Description:          d.Description,
 	})
 	if err != nil {
@@ -337,20 +278,29 @@ func buildNodeEntity(
 	return node, nil
 }
 
-func buildInlineHostEntity(d NodeUpsertDraft, hostID inventory.HostID) (zero inventory.Host, err error) {
-	host, err := inventory.NewHost(inventory.HostSpec{
+func buildInlineHostEntity(d NodeUpsertDraft, hostID inventory.HostID, origHostOpt algebraic.Option[inventory.Host]) (zero inventory.Host, err error) {
+	spec := inventory.HostSpec{
 		ID: hostID, Endpoint: d.InlineEndpoint, Description: d.Description, Tags: d.Tags,
-	})
+	}
+	if origHost, ok := origHostOpt.Get(); ok && origHost.IsValid() {
+		spec.Aliases = origHost.Aliases()
+		spec.SyncSource = origHost.SyncSource()
+	}
+	host, err := inventory.NewHost(spec)
 	if err != nil {
 		return zero, domi18n.WrapSentinel(clikit.ErrUsage, err)
 	}
 	return host, nil
 }
 
-func buildInlineIdentityEntity(d NodeUpsertDraft, identID inventory.IdentityID) (zero inventory.Identity, err error) {
-	ident, err := inventory.NewIdentity(inventory.IdentitySpec{
+func buildInlineIdentityEntity(d NodeUpsertDraft, identID inventory.IdentityID, origIdentOpt algebraic.Option[inventory.Identity]) (zero inventory.Identity, err error) {
+	spec := inventory.IdentitySpec{
 		ID: identID, User: d.InlineUser, Auth: d.InlineAuth, Description: d.Description, Tags: d.Tags,
-	})
+	}
+	if origIdent, ok := origIdentOpt.Get(); ok && origIdent.IsValid() {
+		spec.SyncSource = origIdent.SyncSource()
+	}
+	ident, err := inventory.NewIdentity(spec)
 	if err != nil {
 		return zero, domi18n.WrapSentinel(clikit.ErrUsage, err)
 	}

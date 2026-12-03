@@ -1,13 +1,10 @@
 package main
 
 import (
-	"context"
 	"strings"
 
-	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
-	"github.com/wentf9/xops-cli/internal/host/openssh"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -15,8 +12,6 @@ const (
 	xopsHomeEnvKey       = "XOPS_HOME"
 	xopsConfigDirEnvKey  = "XOPS_CONFIG_DIR"
 	defaultStateDirName  = ".xops"
-	defaultSSHDirName    = ".ssh"
-	defaultSSHConfigName = "config"
 	legacyConfigFileName = "xops_config.yaml"
 )
 
@@ -97,61 +92,6 @@ func resolveHostDirs(env ports.EnvPort) (homeDir, stateDir pathalg.LocalDir, loc
 		return homeDir, stateDir, localID, i18n.Wrap(err, i18n.KeyCmdResolveDirFailed, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetDefaultStateDir)))
 	}
 	return homeDir, stateDir, localID, nil
-}
-
-func buildOpenSSHSource(
-	ctx context.Context,
-	overridePath string,
-	homeDir pathalg.LocalDir,
-	localID ports.LocalIdentityInfo,
-	scopedFS ports.ScopedRootFS,
-	readFS ports.OperatorReadFS,
-) (ports.OpenSSHConfigSource, error) {
-	trimmed := strings.TrimSpace(overridePath)
-	if strings.EqualFold(trimmed, "none") {
-		return nil, nil
-	}
-	cfgPath, err := resolveOpenSSHConfigPath(trimmed, homeDir)
-	if err != nil {
-		return nil, err
-	}
-	if trimmed != "" {
-		// 显式 `-F <configfile>` 严格失败关闭：文件不存在、为目录或不可读时立即拒绝，
-		// 绝不静默退化为忽略安全选项（默认 ~/.ssh/config 仍保持可选）。
-		if err := readFS.WithOperatorRead(ctx, cfgPath, pathalg.SymlinkFollowOperatorSource, func(ports.BoundedReadHandle, int64) error {
-			return nil
-		}); err != nil {
-			return nil, i18n.Wrap(err, i18n.KeyCmdOpenSSHConfigUnreadable, i18n.BoundStr("path", overridePath))
-		}
-	}
-	return openssh.NewConfigSource(openssh.SourceSpec{
-		ConfigPath:    cfgPath,
-		HomeDir:       homeDir.String(),
-		LocalIdentity: algebraic.Some(localID),
-		Reader:        readFS,
-		ScopedFS:      scopedFS,
-		SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
-	})
-}
-
-func resolveOpenSSHConfigPath(override string, homeDir pathalg.LocalDir) (pathalg.LocalSourcePath, error) {
-	if override == "" {
-		sshDir, err := homeDir.JoinComponent(defaultSSHDirName)
-		if err != nil {
-			return zeroVal[pathalg.LocalSourcePath](), i18n.Wrap(err, i18n.KeyCmdResolveDirFailed, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetDefaultSSHDir)))
-		}
-		joined, err := sshDir.JoinComponent(defaultSSHConfigName)
-		if err != nil {
-			return zeroVal[pathalg.LocalSourcePath](), i18n.Wrap(err, i18n.KeyCmdResolveDirFailed, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetDefaultSSHConfig)))
-		}
-		return pathalg.ParseLocalSourcePath(joined.String())
-	}
-	expanded := expandTildePrefix(override, homeDir)
-	p, err := pathalg.ParseLocalSourcePath(expanded)
-	if err != nil {
-		return zeroVal[pathalg.LocalSourcePath](), i18n.Wrap(err, i18n.KeyCmdInvalidDirPath, i18n.Msg("target", i18n.NewMessage(i18n.KeyCmdTargetOpenSSHConfig)), i18n.BoundStr("path", override))
-	}
-	return p, nil
 }
 
 // detectLegacyConfigPath 经 ScopedRootFS 对 XOPS_HOME（stateDir）与旧环境变量 XOPS_CONFIG_DIR（若设置且合法）

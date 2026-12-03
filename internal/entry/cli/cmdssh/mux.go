@@ -106,10 +106,10 @@ func runMuxDaemon(ctx context.Context, rt *clikit.Runtime, parsed muxArgs, jsonO
 func dispatchMuxAction(ctx context.Context, rt *clikit.Runtime, runner clikit.SessionRunner, client clikit.SSHClient, parsed muxArgs, jsonOut bool) int {
 	rc := engine.RemoteCall{
 		TargetInput: engine.TargetInput{
-			TargetSpec:          parsed.Target,
-			CLIOptions:          parsed.CLIOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			TargetSpec:      parsed.Target,
+			CLIOptions:      parsed.CLIOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		},
 	}
 	if parsed.Sub == "start" {

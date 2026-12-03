@@ -46,7 +46,7 @@ func TestRegress_ShellDialectInterpreterAndQuotingMatrix(t *testing.T) {
 	defer srv.Close()
 
 	baseArgs := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "SendEnv=XOPS_REGRESS_ENV",
 	}
@@ -204,7 +204,7 @@ func TestRegress_ShellProbeCompatibilityMatrix(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime: %v", err)
 	}
@@ -344,7 +344,7 @@ func assertSudoExternalHelperSuccessAndNonceUniqueness(
 	defer srv.Close()
 
 	baseArgs := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--sudo", "--privilege-user", "opsadmin", "--password-ref", "extvault/sudo-pass",
 		"127.0.0.1", "--", "id",
@@ -391,7 +391,7 @@ func assertPrivWrongPassNonTTYAndRawDialectDenied(
 	defer srv.Close()
 
 	common := []string{
-		"exec", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 	}
 	// 1. sudo 错误口令：严格失败关闭、0 次命令执行、JSON outcome_kind=not_started、0 泄露。
@@ -456,7 +456,7 @@ func assertPrivPostReadyOutcomeUnknownAndDrop(
 	err := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(context.Context) error {
 			args := []string{
-				"exec", "-F", "none", "-p", hangSrv.port, "-l", "deploy", "-i", keyPath,
+				"exec", "-p", hangSrv.port, "-l", "deploy", "-i", keyPath,
 				"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 				"--sudo", "--password-ref", "extvault/sudo-pass", "127.0.0.1", "--", "long-op",
 			}
@@ -480,7 +480,7 @@ func assertPrivPostReadyOutcomeUnknownAndDrop(
 	// 2. --json 模式下通过 --timeout 触发就绪后超时，验证 do_not_retry:true 与 outcome_kind:"unknown"。
 	var jsonOut, jsonErr bytes.Buffer
 	timeoutArgs := []string{
-		"exec", "--json", "--timeout", "250ms", "-F", "none", "-p", hangSrv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "--json", "--timeout", "250ms", "-p", hangSrv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 		"--sudo", "--password-ref", "extvault/sudo-pass", "127.0.0.1", "--", "long-op",
 	}
@@ -504,7 +504,7 @@ func assertPrivPostReadyOutcomeUnknownAndDrop(
 	defer dropSrv.Close()
 	var dropOut, dropErr bytes.Buffer
 	dropArgs := []string{
-		"exec", "-F", "none", "-p", dropSrv.port, "-l", "deploy", "-i", keyPath,
+		"exec", "-p", dropSrv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--sudo", "--password-ref", "extvault/sudo-pass", "127.0.0.1", "--", "drop-op",
 	}
@@ -560,7 +560,7 @@ func assertOfflineVaultAndInteractivePromptEscalation(
 	code1 := runCLIWithInjectedVaultAndInteraction(
 		t, ctx, offVault, nil, &out1, &err1,
 		[]string{
-			"exec", "-F", "none", "-p", suSrv.port, "-l", "deploy", "-i", keyPath,
+			"exec", "-p", suSrv.port, "-l", "deploy", "-i", keyPath,
 			"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 			"--su", "--password-ref", "offline/su-pass", "127.0.0.1", "--", "id",
 		},
@@ -588,7 +588,7 @@ func assertOfflineVaultAndInteractivePromptEscalation(
 	code2 := runCLIWithInjectedVaultAndInteraction(
 		t, ctx, offVault, inter, &out2, &err2,
 		[]string{
-			"exec", "-F", "none", "-p", sudoSrv.port, "-l", "deploy", "-i", keyPath,
+			"exec", "-p", sudoSrv.port, "-l", "deploy", "-i", keyPath,
 			"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 			"--sudo", "--prompt-password", "127.0.0.1", "--", "id",
 		},
@@ -611,7 +611,7 @@ func assertOfflineVaultAndInteractivePromptEscalation(
 	code3 := runCLIWithInjectedVaultAndInteraction(
 		t, ctx, offVault, suInter, &out3, &err3,
 		[]string{
-			"exec", "-F", "none", "-p", suSrv.port, "-l", "deploy", "-i", keyPath,
+			"exec", "-p", suSrv.port, "-l", "deploy", "-i", keyPath,
 			"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
 			"--su", "--prompt-password", "127.0.0.1", "--", "id",
 		},
@@ -701,7 +701,7 @@ func TestRegress_CompiledBinaryShellAndSudoVaultE2E(t *testing.T) {
 	})
 	defer shellSrv.Close()
 	shCmd := exec.Command(
-		binPath, "exec", "-F", "none", "-p", shellSrv.port, "-l", "deploy", "-i", keyPath,
+		binPath, "exec", "-p", shellSrv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--dialect", "posix", "--interpreter", "sh", "127.0.0.1", "--", "echo 'compiled ok'",
 	)
@@ -717,7 +717,7 @@ func TestRegress_CompiledBinaryShellAndSudoVaultE2E(t *testing.T) {
 	defer srv.Close()
 
 	runCmd := exec.Command(
-		binPath, "exec", "--json", "-F", "none", "-p", srv.port, "-l", "deploy", "-i", keyPath,
+		binPath, "exec", "--json", "-p", srv.port, "-l", "deploy", "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"--sudo", "--password-ref", "extvault/bin-sudo", "127.0.0.1", "--", "id",
 	)

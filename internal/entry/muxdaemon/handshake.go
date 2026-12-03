@@ -387,7 +387,7 @@ func runPostDetachCommand(
 		TargetSpec:                  plan.rc.TargetSpec,
 		CLIOptions:                  plan.rc.CLIOptions,
 		AllowDNSResolve:             true,
-		AllowFullAdHocTier4:         true,
+		AllowAdHocRules:             true,
 		Policy:                      polOpt,
 		Subsystem:                   cfg.Subsystem,
 		CommandArgs:                 cfg.CommandArgs,

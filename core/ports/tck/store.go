@@ -40,6 +40,8 @@ type FileFormatImporterFixture struct {
 	InvalidPath algebraic.Option[pathalg.LocalSourcePath]
 	// FollowIncludesPath 指定带本地 Include 的源文件路径（可选；未设时复用 ValidPath 校验 FollowIncludes=true）。
 	FollowIncludesPath algebraic.Option[pathalg.LocalSourcePath]
+	// SymlinkPath 指定指向合法源文件的本地符号链接路径（可选；非空时验证默认 SymlinkReject 拒绝而 SymlinkFollowOperatorSource 放行）。
+	SymlinkPath algebraic.Option[pathalg.LocalSourcePath]
 	// SyncSourceKey 指定用于校验显式同步作用域键透传的非空键（为空时默认 "tck-sync-source"）。
 	SyncSourceKey string
 }
@@ -264,5 +266,21 @@ func RunFileFormatImporterSuite(t *testing.T, fx FileFormatImporterFixture) {
 			requireErr(t, err, "ImportFile(invalid path)")
 		}
 	})
+	if symPath, ok := fx.SymlinkPath.Get(); ok {
+		t.Run("SymlinkPolicyEnforcement", func(t *testing.T) {
+			requireTrue(t, symPath.IsValid(), "SymlinkPath 必须有效")
+			imp := fx.NewImporter(t)
+			fmtName := imp.Format()
+			_, err := imp.ImportFile(context.Background(), symPath, ports.DefaultFileImportOptions())
+			requireErrIs(t, err, ports.ErrSymlinkRejected, "DefaultFileImportOptions(SymlinkReject) 必须拒绝符号链接")
+			followOpts, oErr := ports.NewFileImportOptions(ports.FileImportOptionsSpec{
+				SymlinkPolicy: pathalg.SymlinkFollowOperatorSource,
+			})
+			requireNoErr(t, oErr, "NewFileImportOptions(SymlinkFollowOperatorSource)")
+			bundle, err := imp.ImportFile(context.Background(), symPath, followOpts)
+			requireNoErr(t, err, "ImportFile(SymlinkFollowOperatorSource)")
+			requireTrue(t, bundle.IsValid() && bundle.SourceFormat() == fmtName, "SymlinkFollowOperatorSource 导入结果须有效且 SourceFormat 一致")
+		})
+	}
 }
 func graphsEqual(a, b inventory.Graph) bool { return tckutil.GraphsEqual(a, b) }

@@ -33,7 +33,7 @@ func TestParity_SSHDSudoInteractivePTY(t *testing.T) {
 	out, code := runScriptedPTY(t, tools.python3Bin, iso.env, [][2]string{
 		{"XOPS_PRIV_READY>", "echo S1_REF_ELEV=$XOPS_FAKE_SUDO_USER; exit\n"},
 	}, []string{
-		binPath, "ssh", "-F", "none", "--sudo", "--password-ref", "off_priv/sudo_pw", "node-a",
+		binPath, "ssh", "--sudo", "--password-ref", "off_priv/sudo_pw", "node-a",
 	})
 	if code != 0 || !strings.Contains(out, "S1_REF_ELEV=root") {
 		t.Fatalf("S1 ssh --sudo --password-ref 失败: code=%d out=%q", code, out)
@@ -47,7 +47,7 @@ func TestParity_SSHDSudoInteractivePTY(t *testing.T) {
 		{":", paritySudoPass + "\n"},
 		{"XOPS_PRIV_READY>", "echo S1_PROMPT_ELEV=$XOPS_FAKE_SUDO_USER; exit\n"},
 	}, []string{
-		binPath, "ssh", "-F", "none", "--sudo", "--privilege-user", "ops", "--prompt-password", "node-a",
+		binPath, "ssh", "--sudo", "--privilege-user", "ops", "--prompt-password", "node-a",
 	})
 	if codePrompt != 0 || !strings.Contains(outPrompt, "S1_PROMPT_ELEV=ops") {
 		t.Fatalf("S1 ssh --sudo --prompt-password 失败: code=%d out=%q", codePrompt, outPrompt)
@@ -87,7 +87,7 @@ func TestParity_SSHDSudoSFTPAndSCP(t *testing.T) {
 
 	// 1. scp --sudo 上传（自动 7 路径探测 sftp-server，抗 MOTD 噪音）。
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--no-progress", "--sudo", "--password-ref", "off_priv/sudo_pw",
+		"scp", "--no-progress", "--sudo", "--password-ref", "off_priv/sudo_pw",
 		upLocal, "node-a:"+remoteFile,
 	)
 	if err != nil || code != 0 {
@@ -99,7 +99,7 @@ func TestParity_SSHDSudoSFTPAndSCP(t *testing.T) {
 
 	// 2. scp --sudo --sftp-server 下载。
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--no-progress", "--sudo", "--password-ref", "off_priv/sudo_pw",
+		"scp", "--no-progress", "--sudo", "--password-ref", "off_priv/sudo_pw",
 		"--sftp-server", sftpServer, "--local-root", localDir,
 		"node-a:"+remoteFile, "downloaded.txt",
 	)
@@ -113,14 +113,14 @@ func TestParity_SSHDSudoSFTPAndSCP(t *testing.T) {
 	// 3. sftp write --sudo 与 sftp read --sudo。
 	remoteSFTP := filepath.Join(sb.workDir, "s2_sftp_rw.txt")
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, strings.NewReader("s2-sftp-sudo-body"),
-		"sftp", "write", "-F", "none", "--sudo", "--password-ref", "off_priv/sudo_pw",
+		"sftp", "write", "--sudo", "--password-ref", "off_priv/sudo_pw",
 		"--sftp-server", sftpServer, "node-a", remoteSFTP,
 	)
 	if err != nil || code != 0 {
 		t.Fatalf("S2 sftp write --sudo 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"sftp", "read", "-F", "none", "--sudo", "--password-ref", "off_priv/sudo_pw",
+		"sftp", "read", "--sudo", "--password-ref", "off_priv/sudo_pw",
 		"node-a", remoteSFTP,
 	)
 	if err != nil || code != 0 || stdout != "s2-sftp-sudo-body" {
@@ -153,7 +153,7 @@ func TestParity_SSHDSCPBatchAndRelay(t *testing.T) {
 
 	// 1. --nodes node-a,node-b --json 批量上传。
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--nodes", "node-a,node-b", "--json", srcFile, remoteBatch,
+		"scp", "--nodes", "node-a,node-b", "--json", srcFile, remoteBatch,
 	)
 	if err != nil || code != 0 {
 		t.Fatalf("S3 scp --nodes 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
@@ -170,7 +170,7 @@ func TestParity_SSHDSCPBatchAndRelay(t *testing.T) {
 	// 2. --tags canary --json 精确命中 node-b。
 	remoteTag := filepath.Join(sb.workDir, "tag_out.txt")
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--tags", "canary", "--json", srcFile, remoteTag,
+		"scp", "--tags", "canary", "--json", srcFile, remoteTag,
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, `"node-b"`) || strings.Contains(stdout, `"node-a"`) {
 		t.Fatalf("S3 scp --tags canary 失配: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
@@ -179,7 +179,7 @@ func TestParity_SSHDSCPBatchAndRelay(t *testing.T) {
 	// 3. 远端到远端纯内存流式直转（node-a -> node-b）+ 同节点同路径自拷贝拒绝。
 	remoteRelayed := filepath.Join(sb.workDir, "relayed_out.txt")
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--json", "node-a:"+remoteBatch, "node-b:"+remoteRelayed,
+		"scp", "--json", "node-a:"+remoteBatch, "node-b:"+remoteRelayed,
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, `"direction":"relay"`) {
 		t.Fatalf("S3 远端直转失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
@@ -188,7 +188,7 @@ func TestParity_SSHDSCPBatchAndRelay(t *testing.T) {
 		t.Fatalf("S3 直转落盘内容失配: got=%q err=%v", string(got), rErr)
 	}
 	_, _, selfCode, selfErr := runCompiledXops(binPath, iso.env, nil,
-		"scp", "-F", "none", "--json", "node-a:"+remoteBatch, "node-a:"+remoteBatch,
+		"scp", "--json", "node-a:"+remoteBatch, "node-a:"+remoteBatch,
 	)
 	if selfErr != nil || selfCode == 0 {
 		t.Fatalf("S3 同端点同路径自拷贝必须被拒绝: code=%d err=%v", selfCode, selfErr)
@@ -215,7 +215,7 @@ func TestParity_SSHDExecBatchPrivAndScript(t *testing.T) {
 	// 1. 并发批量 exec --sudo --password-ref --concurrency 2 --out-dir --json。
 	outDir := filepath.Join(t.TempDir(), "batch-out")
 	stdout, stderr, code, err := runCompiledXops(binPath, iso.env, nil,
-		"exec", "-F", "none", "--nodes", "node-a,node-b", "--sudo", "--password-ref", "off_priv/sudo_pw",
+		"exec", "--nodes", "node-a,node-b", "--sudo", "--password-ref", "off_priv/sudo_pw",
 		"--concurrency", "2", "--out-dir", outDir, "--json", "--", `printf 'BATCH_ELEV=%s' "$XOPS_FAKE_SUDO_USER"`,
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, `"succeeded_count":2`) {
@@ -232,7 +232,7 @@ func TestParity_SSHDExecBatchPrivAndScript(t *testing.T) {
 	outSeq, codeSeq := runScriptedPTY(t, tools.python3Bin, iso.env, [][2]string{
 		{":", paritySudoPass + "\n"},
 	}, []string{
-		binPath, "exec", "-F", "none", "--nodes", "node-a,node-b", "--sudo", "--prompt-password",
+		binPath, "exec", "--nodes", "node-a,node-b", "--sudo", "--prompt-password",
 		"--concurrency", "2", "--", `printf 'SEQ_ELEV=%s\n' "$XOPS_FAKE_SUDO_USER"`,
 	})
 	if codeSeq != 0 || strings.Count(outSeq, "SEQ_ELEV=root") != 2 {
@@ -245,7 +245,7 @@ func TestParity_SSHDExecBatchPrivAndScript(t *testing.T) {
 		t.Fatalf("WriteFile(s4_script.sh): %v", err)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
-		"exec", "-F", "none", "--shell", scriptFile, "node-a",
+		"exec", "--shell", scriptFile, "node-a",
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, "S4_FILE_SCRIPT=42") {
 		t.Fatalf("S4 --shell <file> 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
@@ -253,13 +253,13 @@ func TestParity_SSHDExecBatchPrivAndScript(t *testing.T) {
 
 	// 4. 非 TTY 管道 stdin 自动脚本 vs 位置命令 stdin 透传。
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, strings.NewReader("echo S4_PIPE_AUTO_SCRIPT\n"),
-		"exec", "-F", "none", "node-a",
+		"exec", "node-a",
 	)
 	if err != nil || code != 0 || !strings.Contains(stdout, "S4_PIPE_AUTO_SCRIPT") {
 		t.Fatalf("S4 管道自动脚本失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, strings.NewReader("S4_STDIN_PASSTHROUGH\n"),
-		"exec", "-F", "none", "node-a", "--", "cat",
+		"exec", "node-a", "--", "cat",
 	)
 	if err != nil || code != 0 || strings.TrimSpace(stdout) != "S4_STDIN_PASSTHROUGH" {
 		t.Fatalf("S4 位置命令 stdin 透传失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)

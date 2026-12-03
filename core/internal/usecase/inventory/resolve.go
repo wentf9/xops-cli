@@ -36,24 +36,25 @@ type (
 		auth     inventory.AuthMethod
 	}
 	resolvedHopInputs struct {
-		nodeLabel            string
-		origHost             option.OriginalHostSpec
-		origin               inventory.NodeOrigin
-		aliases              []inventory.Alias
-		tags                 []inventory.Tag
-		profileTags          []inventory.Tag
-		hostID               algebraic.Option[inventory.HostID]
-		hostAliases          []inventory.Alias
-		hostTags             []inventory.Tag
-		matchedAdHocProfile  algebraic.Option[inventory.ProfileID]
-		nodeExecution        algebraic.Option[execution.LaunchProfile]
-		privilege            algebraic.Option[inventory.PrivilegePolicy]
-		privilegePasswordRef algebraic.Option[secret.Ref]
-		defaultPort          uint16
-		t1, t2, t3Profile    option.OptionLayer
-		cliOpts              option.OptionLayer
-		auth                 inventory.AuthMethod
-		credBinding          algebraic.Option[credentialScopeBinding]
+		nodeLabel                           string
+		origHost                            option.OriginalHostSpec
+		origin                              inventory.NodeOrigin
+		aliases                             []inventory.Alias
+		tags                                []inventory.Tag
+		profileTags                         []inventory.Tag
+		hostID                              algebraic.Option[inventory.HostID]
+		hostAliases                         []inventory.Alias
+		hostTags                            []inventory.Tag
+		matchedAdHocProfile                 algebraic.Option[inventory.ProfileID]
+		matchedAdHocProfileProvidesIdentity bool
+		nodeExecution                       algebraic.Option[execution.LaunchProfile]
+		privilege                           algebraic.Option[inventory.PrivilegePolicy]
+		privilegePasswordRef                algebraic.Option[secret.Ref]
+		defaultPort                         uint16
+		t1, t2, t3Profile                   option.OptionLayer
+		cliOpts                             option.OptionLayer
+		auth                                inventory.AuthMethod
+		credBinding                         algebraic.Option[credentialScopeBinding]
 	}
 )
 
@@ -150,8 +151,9 @@ func (s *Service) finishResolve(
 	return resolver.NewResolvedTarget(resolver.ResolvedTargetSpec{
 		NodeID: meta.nodeLabel, Origin: meta.origin, Aliases: meta.aliases, Tags: meta.tags, ProfileTags: meta.profileTags,
 		HostID: meta.hostID, HostAliases: meta.hostAliases, HostTags: meta.hostTags,
-		MatchedAdHocProfile: meta.matchedAdHocProfile,
-		NodeExecution:       meta.nodeExecution, GlobalExecution: s.defaultExecution,
+		MatchedAdHocProfile:                 meta.matchedAdHocProfile,
+		MatchedAdHocProfileProvidesIdentity: meta.matchedAdHocProfileProvidesIdentity,
+		NodeExecution:                       meta.nodeExecution, GlobalExecution: s.defaultExecution,
 		Privilege: meta.privilege, PrivilegePasswordRef: meta.privilegePasswordRef,
 		Policy: meta.policy, Plan: sealed, Trace: st.trace,
 	}), nil

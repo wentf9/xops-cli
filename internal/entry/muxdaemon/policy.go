@@ -11,8 +11,8 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-// applyDaemonPolicy 在启动 ControlMaster 与转发前解析目标四层策略（启用 AllowDNSResolve 与 AllowFullAdHocTier4），
-// 按 ClearAllForwardings 过滤非 TUN 转发（保留 -w TUN）并构造覆盖 Tier-1..4 的 ForwardBindOptions；
+// applyDaemonPolicy 在启动 ControlMaster 与转发前解析目标策略（启用 AllowDNSResolve 与 AllowAdHocRules），
+// 按 ClearAllForwardings 过滤非 TUN 转发（保留 -w TUN）并构造覆盖 4 槽策略层的 ForwardBindOptions；
 // 同步保留显式 ControlMaster=no / ControlPath=none 约束，当过滤后既无剩余转发也无可用主控时在拨号前 fail-closed。
 func applyDaemonPolicy(ctx context.Context, backend daemonBackend, cfg Config, plan *muxStartPlan) error {
 	_, err := applyDaemonPolicyResolved(ctx, backend, cfg, plan)
@@ -22,7 +22,7 @@ func applyDaemonPolicy(ctx context.Context, backend daemonBackend, cfg Config, p
 func applyDaemonPolicyResolved(ctx context.Context, backend daemonBackend, cfg Config, plan *muxStartPlan) (pol option.EffectivePolicy, err error) {
 	if plan.rc.Target.IsZero() {
 		plan.rc.AllowDNSResolve = true
-		plan.rc.AllowFullAdHocTier4 = true
+		plan.rc.AllowAdHocRules = true
 	}
 	pol, err = resolveDaemonPolicy(ctx, backend, cfg, plan)
 	if err != nil {
@@ -119,10 +119,10 @@ func resolveDaemonPolicy(
 		return pol, nil
 	}
 	resolved, resolvedPol, err := resolver.ResolveTargetPolicy(ctx, engine.ResolveTargetRequest{
-		Target:              plan.rc.TargetSpec,
-		CLIOptions:          plan.rc.CLIOptions,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          plan.rc.TargetSpec,
+		CLIOptions:      plan.rc.CLIOptions,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		return pol, err

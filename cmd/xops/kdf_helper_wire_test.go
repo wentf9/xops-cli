@@ -219,7 +219,7 @@ func TestWireRuntime_ADR020EngineConfigFieldsAndMCPProcessIsolation(t *testing.T
 	ctx := context.Background()
 
 	// CLI 模式：验证 VaultUnlockConfigSyncer / DefaultVaultStore / Doctor* 全量接线。
-	cliRT, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	cliRT, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
@@ -253,7 +253,7 @@ func TestWireRuntime_ADR020EngineConfigFieldsAndMCPProcessIsolation(t *testing.T
 
 	// MCP 模式：严守物理隔离（OperatorReadFS / Interaction / Terminal 全 nil 且 DisallowForwardAgent==true），
 	// 同时保留 Process 供托管节点 ProxyCommand 与 RuleCommand MFA 在 dial.Dialer 中消费（MCPSession.Process 已在 assembly 中置 nil）。
-	mcpRT, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeMCP, strings.NewReader(""), io.Discard)
+	mcpRT, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeMCP, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(MCP): %v", err)
 	}
@@ -276,7 +276,7 @@ func TestRememberConnectedTarget_RealEngineDefaultAdHocAndStrictHostKeyCheckingN
 	t.Setenv("USERPROFILE", tmpHome)
 
 	ctx := context.Background()
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}

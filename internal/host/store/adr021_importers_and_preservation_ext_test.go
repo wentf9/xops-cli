@@ -49,6 +49,7 @@ func TestTCKFileFormatImporterSuite_OpenSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	symPath := tryCreateSymlinkSource(t, rootRaw, filepath.Join(dir, "config.link"))
 	tck.RunFileFormatImporterSuite(t, tck.FileFormatImporterFixture{
 		NewImporter: func(t *testing.T) ports.FileFormatImporter {
 			imp, iErr := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{
@@ -64,6 +65,7 @@ func TestTCKFileFormatImporterSuite_OpenSSH(t *testing.T) {
 		ValidPath:          validPath,
 		InvalidPath:        algebraic.Some(missingPath),
 		FollowIncludesPath: algebraic.Some(validPath),
+		SymlinkPath:        symPath,
 		SyncSourceKey:      "tck-openssh-root",
 	})
 }
@@ -84,6 +86,7 @@ func TestTCKFileFormatImporterSuite_CSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	symPath := tryCreateSymlinkSource(t, csvRaw, filepath.Join(dir, "fleet.link.csv"))
 	tck.RunFileFormatImporterSuite(t, tck.FileFormatImporterFixture{
 		NewImporter: func(t *testing.T) ports.FileFormatImporter {
 			imp, iErr := store.NewCSVImporter(store.CSVImporterSpec{
@@ -96,6 +99,7 @@ func TestTCKFileFormatImporterSuite_CSV(t *testing.T) {
 		},
 		ValidPath:     validPath,
 		InvalidPath:   algebraic.Some(missingPath),
+		SymlinkPath:   symPath,
 		SyncSourceKey: "tck-csv-root",
 	})
 }
@@ -474,16 +478,163 @@ func assertOpenSSHFileFailClosedEdges(t *testing.T, ctx context.Context, imp *st
 		t.Fatalf("循环 Include 返回 %v, 期望同时匹配 ErrCorruptData 与 ErrIncludeCycle", err)
 	}
 
-	// 4. 符号链接默认 SymlinkReject 失败关闭。
-	if runtime.GOOS != "windows" {
-		symFile := filepath.Join(dir, "sym.conf")
-		if err := os.Symlink(emptyFile, symFile); err == nil {
-			symPath, _ := pathalg.ParseLocalSourcePath(symFile)
-			if _, err := imp.ImportFile(ctx, symPath, defOpts); !errors.Is(err, ports.ErrSymlinkRejected) {
-				t.Fatalf("符号链接 ImportFile 返回 %v, 期望 ErrSymlinkRejected", err)
-			}
+	// 4. 符号链接默认 SymlinkReject 失败关闭（在解析空源前即被拦截）。
+	if symPath, ok := tryCreateSymlinkSource(t, emptyFile, filepath.Join(dir, "sym.conf")).Get(); ok {
+		if _, err := imp.ImportFile(ctx, symPath, defOpts); !errors.Is(err, ports.ErrSymlinkRejected) {
+			t.Fatalf("符号链接 ImportFile 返回 %v, 期望 ErrSymlinkRejected", err)
 		}
 	}
+}
+
+// TestImporters_RequestScopedSymlinkPolicy 验证 ADR-021 R-B9 请求级 SymlinkPolicy 单一事实源：
+// 同一个 OpenSSHImporter / CSVImporter 实例在零构造期静态策略下，按单次请求的 FileImportOptions.SymlinkPolicy()：
+//   - 默认 SymlinkReject 与 SymlinkContainedRelative 严格拒载根文件与递归 Include（直连/通配符）符号链接并返回 ports.ErrSymlinkRejected；
+//   - SymlinkFollowOperatorSource 显式放行根文件及子 Include 符号链接并完整导入全部预期节点。
+func TestImporters_RequestScopedSymlinkPolicy(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	verifyOpenSSHRequestScopedSymlinkPolicy(t, ctx)
+	verifyCSVRequestScopedSymlinkPolicy(t, ctx)
+}
+
+func verifyOpenSSHRequestScopedSymlinkPolicy(t *testing.T, ctx context.Context) {
+	t.Helper()
+	dir := t.TempDir()
+	globDir := filepath.Join(dir, "symconf.d")
+	if err := os.MkdirAll(globDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realSub := filepath.Join(dir, "real-sub.conf")
+	realGlob := filepath.Join(dir, "real-glob.conf")
+	directRootRaw := filepath.Join(dir, "root-direct.conf")
+	globRootRaw := filepath.Join(dir, "root-glob.conf")
+	bothRootRaw := filepath.Join(dir, "root-both.conf")
+	writeTestFiles(t, map[string]string{
+		realSub:       "Host sub-node\n  HostName 198.51.100.20\n  User deploy\n",
+		realGlob:      "Host glob-node\n  HostName 198.51.100.30\n  User ops\n",
+		directRootRaw: "Include link-sub.conf\nHost root-node\n  HostName 198.51.100.10\n  User root\n",
+		globRootRaw:   "Include symconf.d/*.conf\nHost root-node\n  HostName 198.51.100.10\n  User root\n",
+		bothRootRaw:   "Include link-sub.conf\nInclude symconf.d/*.conf\nHost root-node\n  HostName 198.51.100.10\n  User root\n",
+	})
+	if _, ok := tryCreateSymlinkSource(t, realSub, filepath.Join(dir, "link-sub.conf")).Get(); !ok {
+		return
+	}
+	if _, ok := tryCreateSymlinkSource(t, realGlob, filepath.Join(globDir, "01-link.conf")).Get(); !ok {
+		return
+	}
+	linkRoot, ok := tryCreateSymlinkSource(t, bothRootRaw, filepath.Join(dir, "link-root.conf")).Get()
+	if !ok {
+		return
+	}
+
+	imp, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{
+		ReadFS:   osfs.NewOperatorReadFS(),
+		ScopedFS: osfs.NewScopedRootFS(),
+		HomeDir:  dir,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSSHImporter: %v", err)
+	}
+	directRoot := mustLocalSourcePath(t, directRootRaw)
+	globRoot := mustLocalSourcePath(t, globRootRaw)
+
+	// 1. 根文件符号链接：默认 SymlinkReject / ContainedRelative 拒绝，FollowOperatorSource 放行（FollowIncludes=false 仅 1 节点）。
+	assertImportFileSymlinkMatrix(t, ctx, imp, linkRoot, false, []string{"root-node"})
+	// 2. 直连 Include 子文件符号链接：FollowIncludes=true 下 SymlinkReject / ContainedRelative 拒绝，FollowOperatorSource 放行 2 节点。
+	assertImportFileSymlinkMatrix(t, ctx, imp, directRoot, true, []string{"root-node", "sub-node"})
+	// 3. 通配符 Include 子文件符号链接：FollowIncludes=true 下 SymlinkReject / ContainedRelative 拒绝，FollowOperatorSource 放行 2 节点。
+	assertImportFileSymlinkMatrix(t, ctx, imp, globRoot, true, []string{"root-node", "glob-node"})
+	// 4. 根文件 + 全部递归子 Include 均为符号链接：SymlinkReject 拒绝，FollowOperatorSource 放行全部 3 节点。
+	assertImportFileSymlinkMatrix(t, ctx, imp, linkRoot, true, []string{"root-node", "sub-node", "glob-node"})
+}
+
+func verifyCSVRequestScopedSymlinkPolicy(t *testing.T, ctx context.Context) {
+	t.Helper()
+	dir := t.TempDir()
+	csvRaw := filepath.Join(dir, "fleet.csv")
+	if err := os.WriteFile(csvRaw, []byte("name,address,port,user\napp-01,192.0.2.10,22,deploy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkCSV, ok := tryCreateSymlinkSource(t, csvRaw, filepath.Join(dir, "fleet-link.csv")).Get()
+	if !ok {
+		return
+	}
+	imp, err := store.NewCSVImporter(store.CSVImporterSpec{ReadFS: osfs.NewOperatorReadFS()})
+	if err != nil {
+		t.Fatalf("NewCSVImporter: %v", err)
+	}
+	assertImportFileSymlinkMatrix(t, ctx, imp, linkCSV, false, []string{"app-01"})
+}
+
+func assertImportFileSymlinkMatrix(
+	t *testing.T,
+	ctx context.Context,
+	imp ports.FileFormatImporter,
+	src pathalg.LocalSourcePath,
+	followIncludes bool,
+	wantNodes []string,
+) {
+	t.Helper()
+	rejectOpts := mustFileImportOptions(t, ports.FileImportOptionsSpec{FollowIncludes: followIncludes})
+	if _, err := imp.ImportFile(ctx, src, rejectOpts); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("%s(%s) SymlinkReject 返回 %v, 期望 ErrSymlinkRejected", imp.Format(), src, err)
+	}
+	containedOpts := mustFileImportOptions(t, ports.FileImportOptionsSpec{
+		FollowIncludes: followIncludes,
+		SymlinkPolicy:  pathalg.SymlinkContainedRelative,
+	})
+	if _, err := imp.ImportFile(ctx, src, containedOpts); !errors.Is(err, ports.ErrSymlinkRejected) {
+		t.Fatalf("%s(%s) SymlinkContainedRelative 返回 %v, 期望 ErrSymlinkRejected", imp.Format(), src, err)
+	}
+	followOpts := mustFileImportOptions(t, ports.FileImportOptionsSpec{
+		FollowIncludes: followIncludes,
+		SymlinkPolicy:  pathalg.SymlinkFollowOperatorSource,
+	})
+	bundle, err := imp.ImportFile(ctx, src, followOpts)
+	if err != nil {
+		t.Fatalf("%s(%s) SymlinkFollowOperatorSource 失败: %v", imp.Format(), src, err)
+	}
+	gotNodes := make([]string, 0, len(bundle.Nodes()))
+	for _, n := range bundle.Nodes() {
+		gotNodes = append(gotNodes, n.ID().String())
+	}
+	slices.Sort(gotNodes)
+	wantSorted := slices.Clone(wantNodes)
+	slices.Sort(wantSorted)
+	if !slices.Equal(gotNodes, wantSorted) {
+		t.Fatalf("%s(%s) SymlinkFollowOperatorSource 导入节点=%v, 期望=%v", imp.Format(), src, gotNodes, wantSorted)
+	}
+}
+
+func mustFileImportOptions(t *testing.T, spec ports.FileImportOptionsSpec) ports.FileImportOptions {
+	t.Helper()
+	opts, err := ports.NewFileImportOptions(spec)
+	if err != nil {
+		t.Fatalf("NewFileImportOptions(%+v): %v", spec, err)
+	}
+	return opts
+}
+
+func mustLocalSourcePath(t *testing.T, raw string) pathalg.LocalSourcePath {
+	t.Helper()
+	p, err := pathalg.ParseLocalSourcePath(raw)
+	if err != nil {
+		t.Fatalf("ParseLocalSourcePath(%q): %v", raw, err)
+	}
+	return p
+}
+
+// tryCreateSymlinkSource 构造指向 target 的符号链接并解析为 LocalSourcePath；
+// 非 Windows 平台创建失败直接中止测试，无软链特权的 Windows 环境返回 None 以平滑跳过。
+func tryCreateSymlinkSource(t *testing.T, target, link string) algebraic.Option[pathalg.LocalSourcePath] {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			return algebraic.None[pathalg.LocalSourcePath]()
+		}
+		t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+	}
+	return algebraic.Some(mustLocalSourcePath(t, link))
 }
 
 // TestCSVImporter_FileImportAndFormatAwareSync 验证 CSVImporter.ImportFile 及其原生 tags/aliases/description 列格式感知同步。

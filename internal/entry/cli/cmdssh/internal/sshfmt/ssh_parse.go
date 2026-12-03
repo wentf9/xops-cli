@@ -12,7 +12,7 @@ import (
 
 // SSHCommandArgs 保存 `xops ssh` 参数解析产出的强类型命令行参数、Tier-1（CLI）选项层与 OpenSSH 控制标志。
 type SSHCommandArgs struct {
-	// TargetSpec 为目标连接规格（[user@]host[:port]、IPv6 或 OpenSSH 虚拟主机别名）。
+	// TargetSpec 为目标连接规格（[user@]host[:port]、IPv6 或受管节点 ID/别名）。
 	TargetSpec string
 	// CommandArgs 为紧随目标之后的远端命令或子系统参数切片；为空时进入交互式 Shell。
 	CommandArgs []string
@@ -20,8 +20,6 @@ type SSHCommandArgs struct {
 	CLIOptions option.OptionLayer
 	// RequestTTY 为由 -t/-tt/-T 推导的伪终端分配策略（未指定时为零值 RequestTTYUnset）。
 	RequestTTY engine.RequestTTYMode
-	// ConfigFile 为 `-F <configfile>` 指定的 OpenSSH 配置文件路径覆写（空串表示使用默认配置）。
-	ConfigFile string
 	// DNSServers 为 `--dns-server` 指定的运行期自定义 DNS 服务器覆盖列表。
 	DNSServers []string
 	// Policy 为 `--policy` 指定的策略配置档覆盖。
@@ -50,7 +48,7 @@ type SSHCommandArgs struct {
 	ExplicitForwardAgent bool
 	// Subsystem 为 `-s` 显式请求以 RFC 4254 subsystem 模式运行。
 	Subsystem bool
-	// DumpConfig 为 `-G` 显式请求零拨号输出展开后的 57 项生效策略。
+	// DumpConfig 为 `-G` 显式请求零拨号输出展开后的 52 项生效策略。
 	DumpConfig bool
 	// Privilege 保存统一提权长选项族的解析与定型结果（ADR-020）。
 	Privilege clikit.PrivilegeFlags
@@ -170,7 +168,7 @@ func (p *sshFlagParser) applyShortFlag(ch byte, rest string) (handled, stop bool
 	if ok, err := p.applyShortBoolFlag(ch); ok || err != nil {
 		return ok, p.stopFlags, err
 	}
-	if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(p.cur, ch, rest, &p.layer, &p.common.ConfigFile); ok || err != nil {
+	if ok, consumedRest, err := clikit.ApplyCommonSSHShortOption(p.cur, ch, rest, &p.layer); ok || err != nil {
 		return ok, consumedRest, err
 	}
 	return p.applySSHExtraValueFlag(ch, rest)

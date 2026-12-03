@@ -9,6 +9,8 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
@@ -59,5 +61,43 @@ func TestLocalizeBatchNodeStatus_Bilingual(t *testing.T) {
 	}
 	if got := sshfmt.LocalizeBatchNodeStatus(zhLoc, zeroNR); got != "失败" {
 		t.Fatalf("ZH 零值 BatchNodeResult 状态期望 失败，实际=%q", got)
+	}
+}
+
+func TestSSHConfigDump_Exactly52KeysWithoutCanonicalize(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	ep, err := netaddr.ParseEndpoint("10.0.0.10:2222")
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	unset := option.UnsetOptionLayer()
+	pol, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset, unset, unset, unset)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy: %v", err)
+	}
+	entries := sshfmt.BuildSSHConfigDumpEntries(pol)
+	if len(entries) != 52 {
+		t.Fatalf("ssh -G 展开配置条目数期望 52 项（ADR-021 移除 5 项 Canonicalize*），实际=%d", len(entries))
+	}
+	forbidden := map[string]bool{
+		"canonicaldomains":            true,
+		"canonicalizefallbacklocal":   true,
+		"canonicalizehostname":        true,
+		"canonicalizemaxdots":         true,
+		"canonicalizepermittedcnames": true,
+	}
+	seen := make(map[string][]string, len(entries))
+	for _, entry := range entries {
+		if forbidden[entry.Key] {
+			t.Fatalf("ssh -G 不得再包含已废弃键 %q", entry.Key)
+		}
+		seen[entry.Key] = entry.Values
+	}
+	if got := seen["hostname"]; len(got) != 1 || got[0] != "10.0.0.10" {
+		t.Fatalf("hostname 期望 [10.0.0.10]，实际=%v", got)
+	}
+	if got := seen["port"]; len(got) != 1 || got[0] != "2222" {
+		t.Fatalf("port 期望 [2222]，实际=%v", got)
 	}
 }

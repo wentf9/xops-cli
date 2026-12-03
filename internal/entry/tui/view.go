@@ -46,6 +46,7 @@ func (m Model) viewSnapshot() tuiview.Snapshot {
 		FilterActive:       m.filterActive,
 		FilterQuery:        m.filterQuery,
 		InventoryRev:       m.inventoryRev,
+		DefaultIdentity:    m.defaultIdentity,
 		TotalHosts:         len(m.hosts),
 		FilteredHosts:      m.filteredHosts(),
 		SelectedHost:       m.selectedHost,

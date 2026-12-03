@@ -64,16 +64,16 @@ func runSingleExec(
 		return runPrivilegedExec(ctx, rt, client, parsed, cmdPlan, execOverride, stdin, stdout, stderr, &outBuf, &errBuf, jsonOut)
 	}
 	outcome, runErr := client.Exec(ctx, engine.ExecRequest{
-		TargetSpec:          parsed.Targets[0],
-		CLIOptions:          parsed.CLIOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
-		CommandPlan:         algebraic.Some(cmdPlan),
-		ExecutionOverride:   execOverride,
-		Stdin:               stdin,
-		Stdout:              stdout,
-		Stderr:              stderr,
-		RequestTTY:          parsed.RequestTTY,
+		TargetSpec:        parsed.Targets[0],
+		CLIOptions:        parsed.CLIOpts,
+		AllowDNSResolve:   true,
+		AllowAdHocRules:   true,
+		CommandPlan:       algebraic.Some(cmdPlan),
+		ExecutionOverride: execOverride,
+		Stdin:             stdin,
+		Stdout:            stdout,
+		Stderr:            stderr,
+		RequestTTY:        parsed.RequestTTY,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 }
@@ -98,10 +98,10 @@ func runPrivilegedExec(
 	req := engine.PrivilegeExecRequest{
 		RemoteCall: engine.RemoteCall{
 			TargetInput: engine.TargetInput{
-				TargetSpec:          parsed.Targets[0],
-				CLIOptions:          parsed.CLIOpts,
-				AllowDNSResolve:     true,
-				AllowFullAdHocTier4: true,
+				TargetSpec:      parsed.Targets[0],
+				CLIOptions:      parsed.CLIOpts,
+				AllowDNSResolve: true,
+				AllowAdHocRules: true,
 			},
 		},
 		ExecutionOverride: execOverride,

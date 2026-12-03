@@ -70,18 +70,20 @@ func (s *Service) resolveHopRecursive(
 		})
 	}
 	matchedProf := invresolve.PickIf(stripped, algebraic.None[inventory.ProfileID](), hopIn.matchedAdHocProfile)
+	matchedProfProvidesIdent := !stripped && matchedProf.IsSome() && hopIn.matchedAdHocProfileProvidesIdentity
 	return resolvedLeafMeta{
 		nodeLabel: hopIn.nodeLabel, origin: hopIn.origin, aliases: hopIn.aliases, tags: hopIn.tags, profileTags: hopIn.profileTags,
 		hostID: hopIn.hostID, hostAliases: hopIn.hostAliases, hostTags: hopIn.hostTags,
-		matchedAdHocProfile: matchedProf, nodeExecution: hopIn.nodeExecution,
-		privilege: priv, privilegePasswordRef: privRef, policy: policy,
+		matchedAdHocProfile: matchedProf, matchedAdHocProfileProvidesIdentity: matchedProfProvidesIdent,
+		nodeExecution: hopIn.nodeExecution,
+		privilege:     priv, privilegePasswordRef: privRef, policy: policy,
 	}, nil
 }
 
-// resolveScopedHopAuth 在四槽策略求解之后执行精确 INV-E2 凭据作用域守卫（ADR-021 R-B3）：
+// resolveScopedHopAuth 在四槽策略求解之后执行精确 INV-E2 凭据作用域守卫（ADR-021 R-B3 / R-B10）：
 //   - 覆盖托管节点与携带凭据/提权密码的 AdHocRule -> Profile 两条路径；
 //   - 任何主机/端口/用户偏离、无基线绑定用户或 DNS 目标叠加运行期 --dns-server 覆写均立即剥离 Vault 认证与提权密码，
-//     并返回 stripped=true 以同步清零 MatchedAdHocProfile（阻断 --remember 持久化提权）；
+//     并返回 stripped=true 以同步清零 MatchedAdHocProfile 与 MatchedAdHocProfileProvidesIdentity（阻断 --remember 持久化提权与错绑）；
 //   - 即使调用方提供 ExplicitAuth != nil，作用域偏离时亦强制剥离 PrivilegePasswordRef 与持久化提权配置。
 func (s *Service) resolveScopedHopAuth(
 	ctx context.Context,
@@ -224,6 +226,10 @@ func (s *Service) buildAdHocHopInputs(
 	in.t3Profile = matched.Layer
 	in.profileTags = matched.Profile.Tags()
 	in.matchedAdHocProfile = algebraic.Some(matched.Profile.ID())
+	in.matchedAdHocProfileProvidesIdentity = matched.Identity.IsSome() &&
+		explicitAuth == nil &&
+		!cliOpts.IdentityFiles().IsSet() &&
+		!cliOpts.IdentityFiles().IsDisabled()
 	in.nodeExecution = matched.Profile.Execution()
 	in.privilege = matched.Profile.Privilege()
 	in.privilegePasswordRef = matched.Profile.PrivilegePasswordRef()

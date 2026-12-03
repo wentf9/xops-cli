@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/engine"
@@ -60,7 +61,8 @@ func FinalizeRememberFlags(in RememberFlags) (RememberFlags, error) {
 }
 
 // RememberConnectedTarget 在显式 CLI ssh/scp/sftp 真实建连与认证成功后，调用 Engine.RememberTarget
-// 将已验证主机密钥信任的 AdHoc / OpenSSHVirtual 目标建档为受管节点（零明文密码、拒覆写同名节点）。
+// 将已验证主机密钥信任的 AdHoc 目标建档为受管节点（零明文密码、拒覆写同名节点；按 ADR-021 R-M5 / R-B10 单次确定性提交：
+// 仅当 MatchedAdHocProfileProvidesIdentity 为 true 时省略 User/Auth 继承模板身份，否则显式绑定实际连通用户与安全认证）。
 func RememberConnectedTarget(
 	ctx context.Context,
 	rt *Runtime,
@@ -79,19 +81,15 @@ func RememberConnectedTarget(
 		return zero, i18n.EF(ErrUnsupportedRunner, i18n.KeyCLICapabilityRequired, i18n.Str("capability", "RememberTargetClient"))
 	}
 	resolved, err := client.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target:              targetSpec,
-		CLIOptions:          cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		Target:          targetSpec,
+		CLIOptions:      cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		return zero, err
 	}
-	req, err := buildRememberTargetReq(resolved, cliOpts, flags)
-	if err != nil {
-		return zero, err
-	}
-	res, err := client.RememberTarget(ctx, req)
+	res, err := executeRememberTarget(ctx, client, resolved, cliOpts, flags)
 	if err != nil {
 		return zero, err
 	}
@@ -108,41 +106,110 @@ func RememberConnectedTarget(
 	return res, nil
 }
 
-func buildRememberTargetReq(
-	resolved engine.ResolvedTarget,
-	cliOpts option.OptionLayer,
-	flags RememberFlags,
-) (engine.RememberTargetRequest, error) {
+type rememberResolvedParts struct {
+	origin                         inventory.NodeOrigin
+	endpoint                       netaddr.Endpoint
+	user                           option.Username
+	auth                           inventory.AuthMethod
+	hostKeyVerified                bool
+	proxy                          option.ProxyRoute
+	matchedProfile                 algebraic.Option[inventory.ProfileID]
+	matchedProfileProvidesIdentity bool
+}
+
+func extractRememberParts(resolved engine.ResolvedTarget, cliOpts option.OptionLayer) (rememberResolvedParts, error) {
 	if !resolved.IsValid() {
-		return engine.RememberTargetRequest{}, domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "resolved_target"))
+		return rememberResolvedParts{}, domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "resolved_target"))
 	}
 	hop, ok := resolved.Plan().Target()
 	if !ok {
-		return engine.RememberTargetRequest{}, domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_hop"))
+		return rememberResolvedParts{}, domi18n.EF(engine.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_hop"))
 	}
-	auth := filterSafeRememberAuth(hop.Auth())
-	if auth == nil {
-		auth = hop.Auth()
-	}
-	proxy, err := canonicalizeRememberProxy(resolved)
+	matchedProf := resolved.MatchedAdHocProfile()
+	proxy, err := rememberProxyForTarget(resolved, cliOpts, matchedProf.IsSome())
 	if err != nil {
-		return engine.RememberTargetRequest{}, err
+		return rememberResolvedParts{}, err
 	}
-	return engine.RememberTargetRequest{
-		ExplicitCLI:     true,
-		HostKeyVerified: resolved.Policy().StrictHostKeyChecking() != option.StrictHostKeyCheckingNo,
-		Origin:          resolved.Origin(),
-		NodeID:          flags.NodeID,
-		Endpoint:        hop.Endpoint(),
-		User:            hop.Username(),
-		Auth:            auth,
-		Proxy:           proxy,
-		Options:         cliOpts.WithoutEntityTargetAndProxyFields(),
+	return rememberResolvedParts{
+		origin:                         resolved.Origin(),
+		endpoint:                       hop.Endpoint(),
+		user:                           hop.Username(),
+		auth:                           hop.Auth(),
+		hostKeyVerified:                resolved.Policy().StrictHostKeyChecking() != option.StrictHostKeyCheckingNo,
+		proxy:                          proxy,
+		matchedProfile:                 matchedProf,
+		matchedProfileProvidesIdentity: resolved.MatchedAdHocProfileProvidesIdentity(),
 	}, nil
 }
 
-// canonicalizeRememberProxy 保留 resolved.Policy().Proxy()（含 OpenSSHVirtual 继承的 ProxyJump/ProxyCommand），
-// 并按 resolved.Plan().Hops() 尾段与 ProxyJumpChain 的 1:1 位置对齐关系将已命中托管/OpenSSH 节点的跳板
+func executeRememberTarget(
+	ctx context.Context,
+	client RememberTargetClient,
+	resolved engine.ResolvedTarget,
+	cliOpts option.OptionLayer,
+	flags RememberFlags,
+) (res engine.RememberTargetResult, err error) {
+	parts, err := extractRememberParts(resolved, cliOpts)
+	if err != nil {
+		return res, err
+	}
+	return submitRememberParts(ctx, client, parts, cliOpts, flags)
+}
+
+func submitRememberParts(
+	ctx context.Context,
+	client RememberTargetClient,
+	parts rememberResolvedParts,
+	cliOpts option.OptionLayer,
+	flags RememberFlags,
+) (engine.RememberTargetResult, error) {
+	return client.RememberTarget(ctx, buildRememberReqFromParts(parts, cliOpts, flags))
+}
+
+// buildRememberReqFromParts 按 ADR-021 R-B10（S1–S6 全矩阵）单次确定性构造 RememberTargetRequest：
+// 仅当命中的 AdHocRule 模板实际提供了本次连接身份（matchedProfileProvidesIdentity == true）时省略 User/Auth；
+// 其余场景（无模板、模板无 IdentityRef、INV-E2 剥离或 CLI 认证覆写）均显式携带实际连通的 User 与安全 Auth，零试错重试。
+func buildRememberReqFromParts(
+	parts rememberResolvedParts,
+	cliOpts option.OptionLayer,
+	flags RememberFlags,
+) engine.RememberTargetRequest {
+	req := engine.RememberTargetRequest{
+		ExplicitCLI:     true,
+		HostKeyVerified: parts.hostKeyVerified,
+		Origin:          parts.origin,
+		NodeID:          flags.NodeID,
+		Endpoint:        parts.endpoint,
+		Proxy:           parts.proxy,
+		Options:         cliOpts.WithoutEntityTargetAndProxyFields(),
+	}
+	if matchedProf, hasProf := parts.matchedProfile.Get(); hasProf {
+		req.Profiles = []inventory.ProfileID{matchedProf}
+		if parts.matchedProfileProvidesIdentity {
+			return req
+		}
+	}
+	auth := filterSafeRememberAuth(parts.auth)
+	if auth == nil {
+		auth = parts.auth
+	}
+	req.User = parts.user
+	req.Auth = auth
+	return req
+}
+
+func rememberProxyForTarget(resolved engine.ResolvedTarget, cliOpts option.OptionLayer, hasMatchedProfile bool) (option.ProxyRoute, error) {
+	if hasMatchedProfile {
+		cliProxy := cliOpts.Proxy()
+		if cliProxy == nil || option.EqualProxyRoute(cliProxy, option.NewProxyUnset()) {
+			return nil, nil
+		}
+	}
+	return canonicalizeRememberProxy(resolved)
+}
+
+// canonicalizeRememberProxy 保留 resolved.Policy().Proxy()，
+// 并按 resolved.Plan().Hops() 尾段与 ProxyJumpChain 的 1:1 位置对齐关系将已命中托管节点的跳板
 // （含同 IP 多端口/多用户、Host ID/别名与大写 FQDN）精确改写为规范符号 NodeID，确保入库通过 ValidateProxyDAG。
 func canonicalizeRememberProxy(resolved engine.ResolvedTarget) (option.ProxyRoute, error) {
 	proxy := resolved.Policy().Proxy()
@@ -174,7 +241,7 @@ func canonicalizeAlignedJumpHop(ph plan.HopSpec, rawHost string) (string, bool) 
 	if label == "" || label == rawHost || inventory.IsBareIPLiteral(label) {
 		return "", false
 	}
-	if !ph.Origin().IsPersistedInventory() && ph.Origin() != option.OriginOpenSSHVirtual {
+	if !ph.Origin().IsPersistedInventory() {
 		return "", false
 	}
 	return label, true

@@ -8,7 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/migrate/transform/internal/xformutil"
 )
 
-// transformSSHOptions 将旧版 57 项 OpenSSH 选项解析校验并编码至 v2 OptionLayerDTO，
+// transformSSHOptions 将旧版 52 项支持选项编码至 OptionLayerDTO、5 项 canonicalize_* 降级告警，
 // 同时对 proxy_jump 内的跳板主机名联动执行全图重映射并将发现写入迁移报告。
 func transformSSHOptions(
 	scope string,

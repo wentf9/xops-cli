@@ -7,6 +7,7 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
@@ -25,9 +26,6 @@ var _ clikit.UnifiedResolverClient = (*unifiedBatchSCPStub)(nil)
 
 func (s *unifiedBatchSCPStub) ResolveAssetRef(_ context.Context, _ engine.AssetKind, _ string, _ engine.InventoryQueryRequest) (res engine.ResolvedAsset, rev engine.Revision, err error) {
 	return res, rev, nil
-}
-func (s *unifiedBatchSCPStub) ListOpenSSHVirtualHosts(_ context.Context) ([]engine.OpenSSHVirtualHost, error) {
-	return nil, nil
 }
 func (s *unifiedBatchSCPStub) ResolveSelection(_ context.Context, req engine.SelectionRequest) (res engine.SelectionResult, err error) {
 	s.selCalled = true
@@ -57,7 +55,6 @@ func TestRunSFTP_InteractiveTargetSpecSplitting(t *testing.T) {
 		{"fe80::1%eth0", "fe80::1%eth0", ""},
 		{"[::1]:2222", "[::1]:2222", ""},
 		{"managed:web", "managed:web", ""},
-		{"openssh:prod-1", "openssh:prod-1", ""},
 		{"user@host:/var/log", "user@host", "/var/log"},
 		{"user@host:/tmp/backup:2026", "user@host", "/tmp/backup:2026"},
 		{"user@host:logs", "user@host", "logs"},
@@ -237,7 +234,7 @@ func mustTestNode(t *testing.T, id string, tags ...string) inventory.Node {
 		parsed = append(parsed, tg)
 	}
 	n, err := inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: hid, IdentityRef: iid, Tags: parsed, Origin: inventory.NewOriginManaged(),
+		ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Tags: parsed, Origin: inventory.NewOriginManaged(),
 	})
 	if err != nil {
 		t.Fatalf("NewNode(%s): %v", id, err)

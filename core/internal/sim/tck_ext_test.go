@@ -151,6 +151,7 @@ func runJournalStoreTCK(t *testing.T) {
 func runFileFormatImporterTCK(t *testing.T) {
 	rootPath := mustParseLocalSource(t, "/sim/import/root.conf")
 	incPath := mustParseLocalSource(t, "/sim/import/conf.d/prod.conf")
+	symPath := mustParseLocalSource(t, "/sim/import/root-link.conf")
 	missingPath := mustParseLocalSource(t, "/sim/import/missing.conf")
 
 	newSimFileImp := func(t *testing.T) ports.FileFormatImporter {
@@ -162,6 +163,9 @@ func runFileFormatImporterTCK(t *testing.T) {
 		if err := imp.PutFile(incPath, []byte("prod-app,10.10.0.5,2222,deploy\n")); err != nil {
 			t.Fatalf("PutFile(inc): %v", err)
 		}
+		if err := imp.PutSymlink(symPath, rootPath); err != nil {
+			t.Fatalf("PutSymlink(root-link): %v", err)
+		}
 		return imp
 	}
 
@@ -170,6 +174,7 @@ func runFileFormatImporterTCK(t *testing.T) {
 		ValidPath:          rootPath,
 		InvalidPath:        algebraic.Some(missingPath),
 		FollowIncludesPath: algebraic.Some(rootPath),
+		SymlinkPath:        algebraic.Some(symPath),
 		SyncSourceKey:      "/sim/import/root.conf",
 	})
 	tck.RunFormatImporterSuite(t, tck.FormatImporterFixture{

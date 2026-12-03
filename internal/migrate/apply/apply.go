@@ -53,7 +53,7 @@ type applyState struct {
 //     key_file 模式生成全新 32B vault.key；passphrase 模式空仓亦强制 Init）并逐条迁移与常量时间回读校验；
 //     阶段 1 任意失败立即中止、清零已打开 Vault 句柄并回滚本次新建产物及暂存备份，绝不写出 config.yaml；
 //   - 阶段 2 先校验源与目标 known_hosts（拒软链）并在 Overwrite=true 时快照覆盖前 config.yaml / known_hosts，再以 0o600 原子写出；
-//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、57 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验；
+//   - 阶段 3 回读磁盘 config.yaml 跑通全图拓扑、52 项选项、Guardrail Glob、MCP 沙箱互斥、私钥安全自检、ValidateSecretStores 与凭据核验；
 //     阶段 2/3 或句柄关闭任一失败自动恢复覆盖前 config.yaml、known_hosts 及暂存的离线 vault/ 与 vault.key，
 //     仅在全部校验与句柄关闭均通过后清理暂存备份；回滚自身的任何故障经 errors.Join 如实暴露。
 func Apply(ctx context.Context, req ApplyRequest) (res ApplyResult, retErr error) {

@@ -368,15 +368,15 @@ func assertAdHocRuleOptInAndMatching(
 		mustResolveOK(t, svcClosed, ucinv.ResolveTargetRequest{Target: "10.20.1.5", AllowAdHocRules: true}),
 		mustResolveOK(t, svcOpen, ucinv.ResolveTargetRequest{Target: "10.20.1.5", AllowAdHocRules: false}),
 	} {
-		if rt.MatchedAdHocProfile().IsSome() || rt.Plan().Len() != 1 {
-			t.Fatalf("未双正向放行时绝不可命中 AdHocRule: prof=%v hops=%d", rt.MatchedAdHocProfile(), rt.Plan().Len())
+		if rt.MatchedAdHocProfile().IsSome() || rt.MatchedAdHocProfileProvidesIdentity() || rt.Plan().Len() != 1 {
+			t.Fatalf("未双正向放行时绝不可命中 AdHocRule: prof=%v prov=%v hops=%d", rt.MatchedAdHocProfile(), rt.MatchedAdHocProfileProvidesIdentity(), rt.Plan().Len())
 		}
 	}
 
-	// 2. CIDR 最长前缀命中 p-narrow（合成 User/Proxy/Options/Priv/Tags + Trace TierAdHocRule）。
+	// 2. CIDR 最长前缀命中 p-narrow（合成 User/Proxy/Options/Priv/Tags + Trace TierAdHocRule + ProvidesIdentity=true）。
 	rtNarrow := mustResolveOK(t, svcOpen, ucinv.ResolveTargetRequest{Target: "10.20.1.5", AllowAdHocRules: true})
-	if mp, ok := rtNarrow.MatchedAdHocProfile().Get(); !ok || !mp.Equal(pNarrowID) {
-		t.Fatalf("期望 MatchedAdHocProfile=p-narrow，实际=(%v,%v)", mp, ok)
+	if mp, ok := rtNarrow.MatchedAdHocProfile().Get(); !ok || !mp.Equal(pNarrowID) || !rtNarrow.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatalf("期望 MatchedAdHocProfile=p-narrow 且 ProvidesIdentity=true，实际=(%v,%v,%v)", mp, ok, rtNarrow.MatchedAdHocProfileProvidesIdentity())
 	}
 	leafN, _ := rtNarrow.Plan().Target()
 	if rtNarrow.Plan().Len() != 2 || leafN.Username().String() != "corpops" || leafN.Transport().ServerAliveInterval().Std() != 25*time.Second {
@@ -390,10 +390,10 @@ func assertAdHocRuleOptInAndMatching(
 		t.Fatalf("缺少 TierAdHocRule/MatchAdHocRule 追踪步: %+v", rtNarrow.Trace().Steps())
 	}
 
-	// 3. p-broad 无 IdentityRef，绝不可回落 Graph.DefaultIdentity（必须使用 localops 且无 Vault 密码）。
+	// 3. p-broad 无 IdentityRef，绝不可回落 Graph.DefaultIdentity（必须使用 localops、无 Vault 密码且 ProvidesIdentity=false）。
 	rtBroad := mustResolveOK(t, svcOpen, ucinv.ResolveTargetRequest{Target: "10.20.2.9", AllowAdHocRules: true})
-	if mp, ok := rtBroad.MatchedAdHocProfile().Get(); !ok || !mp.Equal(pBroadID) {
-		t.Fatalf("期望 MatchedAdHocProfile=p-broad，实际=(%v,%v)", mp, ok)
+	if mp, ok := rtBroad.MatchedAdHocProfile().Get(); !ok || !mp.Equal(pBroadID) || rtBroad.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatalf("期望 MatchedAdHocProfile=p-broad 且 ProvidesIdentity=false，实际=(%v,%v,%v)", mp, ok, rtBroad.MatchedAdHocProfileProvidesIdentity())
 	}
 	leafB, _ := rtBroad.Plan().Target()
 	if leafB.Username().String() != "localops" {
@@ -433,24 +433,24 @@ func assertAdHocRuleINVE2AndDepthZero(t *testing.T, ctx context.Context, svcOpen
 		rt := mustResolveOK(t, svcOpen, tc.req)
 		leaf, _ := rt.Plan().Target()
 		assertNoVaultPasswordRef(t, tc.name, leaf.Auth(), refPass)
-		if rt.Privilege().IsSome() || rt.PrivilegePasswordRef().IsSome() || rt.MatchedAdHocProfile().IsSome() {
-			t.Fatalf("%s: INV-E2 必须剥离提权策略、提权密码并清零 MatchedAdHocProfile: priv=%v ref=%v prof=%v",
-				tc.name, rt.Privilege(), rt.PrivilegePasswordRef(), rt.MatchedAdHocProfile())
+		if rt.Privilege().IsSome() || rt.PrivilegePasswordRef().IsSome() || rt.MatchedAdHocProfile().IsSome() || rt.MatchedAdHocProfileProvidesIdentity() {
+			t.Fatalf("%s: INV-E2 必须剥离提权策略、提权密码并清零 MatchedAdHocProfile/ProvidesIdentity: priv=%v ref=%v prof=%v prov=%v",
+				tc.name, rt.Privilege(), rt.PrivilegePasswordRef(), rt.MatchedAdHocProfile(), rt.MatchedAdHocProfileProvidesIdentity())
 		}
 	}
 
-	// 3. DNS 域名规则 + HasDNSOverride=true 剥离 Vault 凭据并清零 MatchedAdHocProfile；IP 规则 + HasDNSOverride=true 保留！
+	// 3. DNS 域名规则 + HasDNSOverride=true 剥离 Vault 凭据并清零 MatchedAdHocProfile/ProvidesIdentity；IP 规则 + HasDNSOverride=true 保留！
 	rtDNS := mustResolveOK(t, svcDNSOv, ucinv.ResolveTargetRequest{Target: "db01.db.prod.internal", AllowAdHocRules: true})
 	leafDNS, _ := rtDNS.Plan().Target()
 	assertNoVaultPasswordRef(t, "adhoc_dns_override_strip", leafDNS.Auth(), refPass)
-	if rtDNS.Privilege().IsSome() || rtDNS.PrivilegePasswordRef().IsSome() || rtDNS.MatchedAdHocProfile().IsSome() {
-		t.Fatal("HasDNSOverride=true 下 DNS AdHocRule 必须剥离提权凭据并清零 MatchedAdHocProfile")
+	if rtDNS.Privilege().IsSome() || rtDNS.PrivilegePasswordRef().IsSome() || rtDNS.MatchedAdHocProfile().IsSome() || rtDNS.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatal("HasDNSOverride=true 下 DNS AdHocRule 必须剥离提权凭据并清零 MatchedAdHocProfile/ProvidesIdentity")
 	}
 	rtIP := mustResolveOK(t, svcDNSOv, ucinv.ResolveTargetRequest{Target: "10.20.1.5", AllowAdHocRules: true})
 	leafIP, _ := rtIP.Plan().Target()
 	assertPasswordRefEqual(t, "adhoc_ip_override_kept", leafIP.Auth(), refPass)
-	if !rtIP.MatchedAdHocProfile().IsSome() {
-		t.Fatal("HasDNSOverride=true 下字面 IP AdHocRule 应保留 MatchedAdHocProfile")
+	if !rtIP.MatchedAdHocProfile().IsSome() || !rtIP.MatchedAdHocProfileProvidesIdentity() {
+		t.Fatal("HasDNSOverride=true 下字面 IP AdHocRule 应保留 MatchedAdHocProfile 与 ProvidesIdentity")
 	}
 
 	// 4. depth > 0 中间跳（-J 10.20.1.5）绝不触发 AdHocRules（不套用 p-narrow 的 corp-bastion 跳板与 corpops 用户）。
@@ -488,4 +488,108 @@ func hasTraceStep(tr domdns.ResolutionTrace, tier domdns.ResolutionTier, kind do
 		}
 	}
 	return false
+}
+
+// TestADR021_R_B10_MatchedAdHocProfileProvidesIdentityMatrix 验证 R-B10 全部 6 类场景矩阵（S1–S6）：
+//   - S1：未命中 AdHocRule -> MatchedAdHocProfile=None, ProvidesIdentity=false；
+//   - S2：命中含 IdentityRef 的模板且无认证覆写 -> MatchedAdHocProfile=Some, ProvidesIdentity=true；
+//   - S3：命中无 IdentityRef 的模板（无 DefaultIdentity） -> MatchedAdHocProfile=Some, ProvidesIdentity=false；
+//   - S4：命中无 IdentityRef 的模板（存在 DefaultIdentity） -> MatchedAdHocProfile=Some, ProvidesIdentity=false；
+//   - S5：命中含 IdentityRef 的模板但被 INV-E2 剥离（如 -l / :port） -> MatchedAdHocProfile=None, ProvidesIdentity=false；
+//   - S6：命中含 IdentityRef 的模板但被 CLI -i / -o IdentityFile=none / ExplicitAuth 覆写认证 -> MatchedAdHocProfile=Some, ProvidesIdentity=false。
+func TestADR021_R_B10_MatchedAdHocProfileProvidesIdentityMatrix(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	h := newInvHarness(t, nil)
+
+	refPass := mustTestRef(t, "rb10-vault-pw")
+	authPass, _ := inventory.NewAuthPassword(refPass)
+	idProf := mustIdentWithAuth(t, "id-rb10-prof", "profuser", authPass)
+	idDef := mustIdentWithAuth(t, "id-rb10-def", "defuser", mustAgentAuth(t))
+	mustCreateIdentity(t, h.svc, idProf)
+	mustCreateIdentity(t, h.svc, idDef)
+
+	pWithIdent := mustNewProfile(t, inventory.ProfileSpec{
+		ID:          mustParseProfileID(t, "p-rb10-ident"),
+		IdentityRef: algebraic.Some(idProf.ID()),
+	})
+	pNoIdent := mustNewProfile(t, inventory.ProfileSpec{
+		ID:      mustParseProfileID(t, "p-rb10-noident"),
+		Options: option.UnsetOptionLayer().WithServerAliveCountMax(5),
+	})
+	mustCreateProfile(t, h.svc, pWithIdent)
+	mustCreateProfile(t, h.svc, pNoIdent)
+
+	rules := mustNewAdHocRuleSet(t,
+		inventory.AdHocRuleSpec{Name: "r-ident", CIDRs: []netaddr.IPPrefix{mustParseIPPrefix(t, "10.91.1.0/24")}, Profile: pWithIdent.ID()},
+		inventory.AdHocRuleSpec{Name: "r-noident", CIDRs: []netaddr.IPPrefix{mustParseIPPrefix(t, "10.91.2.0/24")}, Profile: pNoIdent.ID()},
+	)
+	svc, err := ucinv.NewService(ucinv.ServiceConfig{
+		Store: h.store, Env: mustLocalEnv(t, nil), AllowAdHocRules: true, AdHocRules: rules,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// S3：无 DefaultIdentity 时命中 pNoIdent。
+	assertProvidesIdentityState(t, "S3_no_ident_no_default",
+		mustResolveOK(t, svc, ucinv.ResolveTargetRequest{Target: "10.91.2.5", AllowAdHocRules: true}),
+		algebraic.Some(pNoIdent.ID()), false)
+
+	// 设置 Graph.DefaultIdentity 后继续验证 S1/S2/S4/S5/S6。
+	if _, err := h.svc.SetDefaultIdentity(ctx, ucinv.SetDefaultIdentityRequest{IdentityID: algebraic.Some(idDef.ID())}); err != nil {
+		t.Fatalf("SetDefaultIdentity: %v", err)
+	}
+	assertProvidesIdentityMatrixWithDefault(t, svc, pWithIdent.ID(), pNoIdent.ID())
+}
+
+func assertProvidesIdentityMatrixWithDefault(t *testing.T, svc *ucinv.Service, pWithIdentID, pNoIdentID inventory.ProfileID) {
+	t.Helper()
+	keyEntry, err := option.ParsePathEntry("~/.ssh/custom_rb10")
+	if err != nil {
+		t.Fatalf("ParsePathEntry: %v", err)
+	}
+	keyList, err := option.NewPathList(keyEntry)
+	if err != nil {
+		t.Fatalf("NewPathList: %v", err)
+	}
+	cliCustomKey := option.UnsetOptionLayer().WithIdentityFiles(keyList)
+	cliIdentNone := option.UnsetOptionLayer().WithIdentityFiles(option.DisabledPathList())
+
+	cases := []struct {
+		name         string
+		req          ucinv.ResolveTargetRequest
+		wantProf     algebraic.Option[inventory.ProfileID]
+		wantProvides bool
+	}{
+		{"S1_no_match", ucinv.ResolveTargetRequest{Target: "10.91.9.5", AllowAdHocRules: true}, algebraic.None[inventory.ProfileID](), false},
+		{"S2_match_with_ident", ucinv.ResolveTargetRequest{Target: "10.91.1.5", AllowAdHocRules: true}, algebraic.Some(pWithIdentID), true},
+		{"S4_no_ident_with_default", ucinv.ResolveTargetRequest{Target: "10.91.2.5", AllowAdHocRules: true}, algebraic.Some(pNoIdentID), false},
+		{"S5_inve2_stripped_user", ucinv.ResolveTargetRequest{Target: "other@10.91.1.5", AllowAdHocRules: true}, algebraic.None[inventory.ProfileID](), false},
+		{"S5_inve2_stripped_port", ucinv.ResolveTargetRequest{Target: "10.91.1.5:2222", AllowAdHocRules: true}, algebraic.None[inventory.ProfileID](), false},
+		{"S6a_cli_identity_file_override", ucinv.ResolveTargetRequest{Target: "10.91.1.5", AllowAdHocRules: true, CLIOptions: cliCustomKey}, algebraic.Some(pWithIdentID), false},
+		{"S6b_cli_identity_file_none", ucinv.ResolveTargetRequest{Target: "10.91.1.5", AllowAdHocRules: true, CLIOptions: cliIdentNone}, algebraic.Some(pWithIdentID), false},
+		{"S6c_explicit_auth_override", ucinv.ResolveTargetRequest{Target: "10.91.1.5", AllowAdHocRules: true, ExplicitAuth: mustAgentAuth(t)}, algebraic.Some(pWithIdentID), false},
+	}
+	for _, tc := range cases {
+		assertProvidesIdentityState(t, tc.name, mustResolveOK(t, svc, tc.req), tc.wantProf, tc.wantProvides)
+	}
+}
+
+func assertProvidesIdentityState(
+	t *testing.T,
+	label string,
+	rt ucinv.ResolvedTarget,
+	wantProf algebraic.Option[inventory.ProfileID],
+	wantProvides bool,
+) {
+	t.Helper()
+	gotP, gotHas := rt.MatchedAdHocProfile().Get()
+	wantP, wantHas := wantProf.Get()
+	if gotHas != wantHas || (gotHas && !gotP.Equal(wantP)) {
+		t.Fatalf("%s: MatchedAdHocProfile=(%v,%v), want=(%v,%v)", label, gotP, gotHas, wantP, wantHas)
+	}
+	if rt.MatchedAdHocProfileProvidesIdentity() != wantProvides {
+		t.Fatalf("%s: MatchedAdHocProfileProvidesIdentity=%v, want=%v", label, rt.MatchedAdHocProfileProvidesIdentity(), wantProvides)
+	}
 }

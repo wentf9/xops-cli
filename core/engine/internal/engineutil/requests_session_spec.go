@@ -54,6 +54,7 @@ type (
 		Reader                           io.Reader
 		FilePath                         algebraic.Option[pathalg.LocalSourcePath]
 		FollowIncludes                   bool
+		SymlinkPolicy                    pathalg.SymlinkPolicy
 		SyncMode                         inventory.ImportSyncMode
 		SyncScope                        algebraic.Option[inventory.SyncScope]
 		MergePolicy                      algebraic.Option[inventory.ImportMergePolicy]

@@ -56,8 +56,8 @@ func assembleHostAdapters(
 	if a.homeDir, a.stateDir, localID, err = resolveHostDirs(a.env); err != nil {
 		return hostAdapters{}, err
 	}
-	// 先校验模式相关入口前置约束（含显式 `-F <configfile>` 存在性校验），避免配置错误时提前触碰 audit 目录。
-	if err = initModeSpecificAdapters(ctx, opts, mode, localID, stdin, stdout, loc, &a); err != nil {
+	// 先按运行模式装配受控本机交互与操作员读取端口（MCP 模式物理零注入），避免配置错误时提前触碰 audit 目录。
+	if err = initModeSpecificAdapters(mode, stdin, stdout, loc, &a); err != nil {
 		return hostAdapters{}, err
 	}
 	if err = initStoreAndPolicy(ctx, opts, mode, localID, &a, stack); err != nil {
@@ -115,7 +115,7 @@ func initStoreAndPolicy(
 	}); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompWALJournalStore)))
 	}
-	if a.importers, err = buildFormatImporters(localID); err != nil {
+	if a.importers, err = buildFormatImporters(mode, localID, a.homeDir, a.scopedFS, a.readFS); err != nil {
 		return err
 	}
 	if a.auditSink, a.reconciler, err = buildAuditAdapters(
@@ -144,24 +144,14 @@ func initStoreAndPolicy(
 }
 
 func initModeSpecificAdapters(
-	ctx context.Context,
-	opts cli.EngineInitOptions,
 	mode runtimeMode,
-	localID ports.LocalIdentityInfo,
 	stdin io.Reader,
 	stdout io.Writer,
 	loc *i18n.Localizer,
 	a *hostAdapters,
 ) error {
-	if mode == runtimeModeMCP {
-		// MCP 严格沙箱边界：物理不注入 OperatorReadFS、Interaction 与本地 TTY 终端，仅暴露 ScopedRootFS。
-		if trimmed := strings.TrimSpace(opts.OpenSSHConfigFile); trimmed != "" && !strings.EqualFold(trimmed, "none") {
-			openSSH, err := buildOpenSSHSource(ctx, trimmed, a.homeDir, localID, a.scopedFS, osfs.NewOperatorReadFS())
-			if err != nil {
-				return err
-			}
-			a.openSSH = openSSH
-		}
+	if mode != runtimeModeCLI {
+		// 非 CLI 模式（含 MCP 严格沙箱边界）：物理不注入 OperatorReadFS、Interaction 与本地 TTY 终端，仅暴露 ScopedRootFS。
 		return nil
 	}
 	a.readFS = osfs.NewOperatorReadFS()
@@ -176,9 +166,6 @@ func initModeSpecificAdapters(
 		Env:    a.env,
 		ReadFS: a.readFS,
 	})
-	if a.openSSH, err = buildOpenSSHSource(ctx, opts.OpenSSHConfigFile, a.homeDir, localID, a.scopedFS, a.readFS); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -257,14 +244,32 @@ func splitCommaDNSServers(in []string) []string {
 	return out
 }
 
-func buildFormatImporters(localID ports.LocalIdentityInfo) ([]ports.FormatImporter, error) {
-	openSSHImp, err := store.NewOpenSSHImporter(store.OpenSSHImporterSpec{
+// buildFormatImporters 构造 OpenSSH 与 CSV 导入器（ADR-021 §5.5 / R-B4 / R-B9）：
+// 仅在显式 CLI 模式下向 OpenSSHImporter 注入 ReadFS/ScopedFS/HomeDir 并向 CSVImporter 注入 ReadFS，
+// 符号链接策略完全由每次导入请求的 FileImportOptions.SymlinkPolicy 驱动（零值默认 SymlinkReject，组合根零硬编码放行）；
+// MCP 与未知模式严格维持纯流无盘形态（ReadFS == nil），离线文件导入物理不可达。
+func buildFormatImporters(
+	mode runtimeMode,
+	localID ports.LocalIdentityInfo,
+	homeDir pathalg.LocalDir,
+	scopedFS ports.ScopedRootFS,
+	readFS ports.OperatorReadFS,
+) ([]ports.FormatImporter, error) {
+	openSSHSpec := store.OpenSSHImporterSpec{
 		LocalIdentity: algebraic.Some(localID),
-	})
+	}
+	csvSpec := store.CSVImporterSpec{}
+	if mode == runtimeModeCLI {
+		openSSHSpec.ReadFS = readFS
+		openSSHSpec.ScopedFS = scopedFS
+		openSSHSpec.HomeDir = homeDir.String()
+		csvSpec.ReadFS = readFS
+	}
+	openSSHImp, err := store.NewOpenSSHImporter(openSSHSpec)
 	if err != nil {
 		return nil, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOpenSSHImporter)))
 	}
-	csvImp, err := store.NewCSVImporter(store.CSVImporterSpec{})
+	csvImp, err := store.NewCSVImporter(csvSpec)
 	if err != nil {
 		return nil, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompCSVImporter)))
 	}

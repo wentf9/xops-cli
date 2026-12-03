@@ -290,11 +290,11 @@ func buildSampleInventoryItems(t *testing.T) []tui.HostItem {
 	n1ID, _ := inventory.ParseNodeID("db-01")
 	n2ID, _ := inventory.ParseNodeID("web-01")
 	tagProd, _ := inventory.ParseTag("prod")
-	n1, err := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: h1ID, IdentityRef: idKey, Tags: []inventory.Tag{tagProd}, Origin: inventory.NewOriginManaged()})
+	n1, err := inventory.NewNode(inventory.NodeSpec{ID: n1ID, HostRef: h1ID, IdentityRef: algebraic.Some(idKey), Tags: []inventory.Tag{tagProd}, Origin: inventory.NewOriginManaged()})
 	if err != nil {
 		t.Fatalf("NewNode n1: %v", err)
 	}
-	n2, err := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: h2ID, IdentityRef: idKey, Origin: inventory.NewOriginManaged()})
+	n2, err := inventory.NewNode(inventory.NodeSpec{ID: n2ID, HostRef: h2ID, IdentityRef: algebraic.Some(idKey), Origin: inventory.NewOriginManaged()})
 	if err != nil {
 		t.Fatalf("NewNode n2: %v", err)
 	}

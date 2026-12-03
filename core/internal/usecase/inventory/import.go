@@ -88,7 +88,7 @@ func (s *Service) PlanImport(ctx context.Context, req ImportSourceRequest) (Impo
 	})
 }
 
-// ApplyImport 经 CapMutate 鉴权（绑定 sync_mode/sync_source/follow_includes/payload_digest 防 INV-E4 重放）执行导入/同步预检、
+// ApplyImport 经 CapMutate 鉴权（绑定 sync_mode/sync_source/follow_includes/symlink_policy/payload_digest 防 INV-E4 重放）执行导入/同步预检、
 // 全量受影响节点门控与删节点保护校验及 CAS 提交。
 func (s *Service) ApplyImport(ctx context.Context, req ApplyImportRequest) (ImportResult, error) {
 	prep, params, err := s.prepareApplyImport(ctx, req)
@@ -119,7 +119,7 @@ func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest
 	params, err = invmutate.ImportGateParams(prep.Bundle, invmutate.ImportGateParamsSpec{
 		Format: prep.Format, SourceName: prep.SourceName, FilePath: prep.FilePath,
 		SyncMode: prep.SyncMode, SyncScope: prep.SyncScope, MergePolicy: prep.MergePolicy,
-		FollowIncludes: prep.FollowIncludes, DryRun: req.DryRun,
+		FollowIncludes: prep.FollowIncludes, SymlinkPolicy: prep.SymlinkPolicy, DryRun: req.DryRun,
 	})
 	return prep, params, err
 }

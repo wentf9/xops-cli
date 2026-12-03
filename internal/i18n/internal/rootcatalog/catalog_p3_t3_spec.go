@@ -13,6 +13,8 @@ func lookupP3T3(id string) string {
 		return "hosts probe cannot combine positional target with batch selectors (--all/--nodes/--tags)"
 	case "cli.err.hosts.probe_missing_target":
 		return "hosts probe requires a target or batch selector (--all/--nodes/--tags)"
+	case "cli.err.hosts.probe_save_priv_profile_conflict":
+		return "cannot save probed privilege {probed} for node {node}: conflicts with inherited privilege {inherited} (password ref {ref}) from profile {profile}; update the profile or configure node privilege and password ref explicitly"
 	case "cli.err.hosts.verify_update_conflict":
 		return "--verify is only supported for add-node/create-node"
 	case "cli.err.hosts.bundle_incomplete":
@@ -65,6 +67,7 @@ func errorKeysP3T3() []string {
 		"cli.err.remember.scp_mode_conflict",
 		"cli.err.hosts.probe_target_conflict",
 		"cli.err.hosts.probe_missing_target",
+		"cli.err.hosts.probe_save_priv_profile_conflict",
 		"cli.err.hosts.verify_update_conflict",
 		"cli.err.hosts.bundle_incomplete",
 		"cli.err.hosts.update_shared_ref_conflict",

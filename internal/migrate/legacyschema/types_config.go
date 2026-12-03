@@ -368,7 +368,7 @@ func (o *LegacySSHOptions) Keys() []string {
 	return out
 }
 
-// SupportedKeys 按字典序返回当前块中 v2 原生支持（57 项内）的规范键。
+// SupportedKeys 按字典序返回当前块中 v2 原生支持（52 项内）的规范键。
 func (o *LegacySSHOptions) SupportedKeys() []string {
 	if o == nil || len(o.Entries) == 0 {
 		return nil

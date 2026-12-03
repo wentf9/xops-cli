@@ -25,22 +25,46 @@ func executeNodeBundleOrVerify(
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
 	if !verify {
-		var invClient clikit.InventoryClient
-		if isUpdate {
-			if invClient, err = assetfmt.RequireInventoryClient(runner); err != nil {
-				return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-			}
-		}
-		req, gErr := assetresolve.PrepareBundleUpsertRequest(ctx, runner, invClient, draft, isUpdate)
-		if gErr != nil {
-			return failAssetMutationErr(rt, jsonOut, gErr)
-		}
-		res, mErr := enrollClient.UpsertManagedNodeBundle(ctx, req)
-		if mErr != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, mErr)
-		}
-		return assetfmt.RenderMutationResult(rt, "upsert_managed_node_bundle", res, jsonOut)
+		return executeNodeBundleUpsert(ctx, rt, runner, enrollClient, draft, isUpdate, jsonOut)
 	}
+	return executeNodePendingEnroll(ctx, rt, runner, enrollClient, draft, jsonOut)
+}
+
+func executeNodeBundleUpsert(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	enrollClient clikit.InventoryEnrollClient,
+	draft assetresolve.NodeUpsertDraft,
+	isUpdate bool,
+	jsonOut bool,
+) int {
+	var invClient clikit.InventoryClient
+	var err error
+	if isUpdate || (draft.IdentID.IsSome() && !draft.HasInlineIdentity) {
+		if invClient, err = assetfmt.RequireInventoryClient(runner); err != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+	}
+	req, gErr := assetresolve.PrepareBundleUpsertRequest(ctx, runner, invClient, draft, isUpdate)
+	if gErr != nil {
+		return failAssetMutationErr(rt, jsonOut, gErr)
+	}
+	res, mErr := enrollClient.UpsertManagedNodeBundle(ctx, req)
+	if mErr != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, mErr)
+	}
+	return assetfmt.RenderMutationResult(rt, "upsert_managed_node_bundle", res, jsonOut)
+}
+
+func executeNodePendingEnroll(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	enrollClient clikit.InventoryEnrollClient,
+	draft assetresolve.NodeUpsertDraft,
+	jsonOut bool,
+) int {
 	pendingReq, pReqErr := assetresolve.PreparePendingEnrollmentRequest(ctx, runner, draft)
 	if pReqErr != nil {
 		return failAssetMutationErr(rt, jsonOut, pReqErr)

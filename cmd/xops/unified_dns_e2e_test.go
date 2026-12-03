@@ -116,17 +116,17 @@ func decodeTestQName(msg []byte, off int) (string, int, bool) {
 	return "", 0, false
 }
 
-// TestUnifiedDNSResolution_FourTierPriorityAndOverrideE2E 端到端贯穿真实 YAMLInventoryStore、
-// 真实 OpenSSH ConfigSource（含字面量与通配符 Host prod-*）与真实回环 UDP 自定义 DNS 服务器，验证：
-//  1. 严格四级优先级：Managed > OpenSSH > Custom DNS > System DNS；
-//  2. Managed 节点 ID / 节点别名 / Host 别名均命中 TierManaged 并遮蔽同名 OpenSSH 块；
-//  3. OpenSSH 通配符块（Host prod-*）与字面量块均命中 TierOpenSSH；
+// TestUnifiedDNSResolution_ThreeTierPriorityAndOverrideE2E 端到端贯穿真实 YAMLInventoryStore、
+// 顶层只读 adhoc_rules / profiles 与真实回环 UDP 自定义 DNS 服务器，验证 ADR-021 收敛后的解析优先级：
+//  1. 严格优先级：Managed > AdHocRule > Custom DNS > System DNS；
+//  2. Managed 节点 ID / 节点别名 / Host 别名均命中 TierManaged（并忽略同名 ~/.ssh/config）；
+//  3. CLI 模式命中顶层 adhoc_rules（CIDR 与域名后缀）并继承对应 Profile，MCP 模式物理禁用 AdHocRules；
 //  4. 自定义 DNS（config.yaml dns:）与 CLI --dns-server 覆写优先级（CLI > XOPS_DNS_SERVERS > config.yaml dns）；
-//  5. 统一选择器 ResolveSelection 聚合 Node.Tags ∪ Host.Tags 且零 DNS 排除规则最高优先。
-func TestUnifiedDNSResolution_FourTierPriorityAndOverrideE2E(t *testing.T) {
+//  5. 统一选择器 ResolveSelection 聚合 Node.Tags ∪ Profile.Tags ∪ Host.Tags 且零 DNS 排除规则最高优先。
+func TestUnifiedDNSResolution_ThreeTierPriorityAndOverrideE2E(t *testing.T) {
 	t.Cleanup(func() { goleak.VerifyNone(t) })
 	ctx := context.Background()
-	homeDir, xopsHome := setupIsolatedRootEnv(t)
+	_, xopsHome := setupIsolatedRootEnv(t)
 
 	cfgDNSAddr := startLoopbackDNSServer(t, map[string]netip.Addr{
 		"app.corp.internal": netip.MustParseAddr("10.77.0.1"),
@@ -135,49 +135,45 @@ func TestUnifiedDNSResolution_FourTierPriorityAndOverrideE2E(t *testing.T) {
 		"app.corp.internal": netip.MustParseAddr("10.88.0.2"),
 	})
 
-	// 写入真实 ~/.ssh/config：含同名遮蔽块 prod-web、通配符块 prod-* 与纯 OpenSSH 块 ssh-only。
-	sshDir := filepath.Join(homeDir.String(), ".ssh")
-	if err := os.MkdirAll(sshDir, 0o700); err != nil {
-		t.Fatalf("MkdirAll(.ssh): %v", err)
-	}
-	sshCfgPath := filepath.Join(sshDir, "config")
-	sshCfg := strings.Join([]string{
-		"Host prod-web",
-		"  HostName 198.51.100.250",
-		"  User wrong-openssh-user",
-		"Host prod-*",
-		"  HostName 198.51.100.40",
-		"  User ops-wild",
-		"Host ssh-only",
-		"  HostName 198.51.100.77",
-		"  User ssh-user",
-		"",
-	}, "\n")
-	if err := os.WriteFile(sshCfgPath, []byte(sshCfg), 0o600); err != nil {
-		t.Fatalf("WriteFile(.ssh/config): %v", err)
-	}
-
-	// 写入真实 ~/.xops/config.yaml：配置顶层 dns: 与托管三实体（含 Node/Host 别名与 Host 标签）。
-	cfgYAML := "version: 2\nrevision: 1\ndns:\n  servers:\n    - \"" + cfgDNSAddr + "\"\n  fallback_to_system: false\n  timeout: 2s\ninventory:\n  hosts:\n    h-web:\n      address: 10.90.0.1\n      port: 22\n      aliases: [h-web-alias]\n      tags: [host-tier-a]\n  identities:\n    id-deploy:\n      user: deploy\n      auth:\n        kind: agent\n  nodes:\n    prod-web:\n      host: h-web\n      identity: id-deploy\n      aliases: [web-alias]\n      tags: [node-web]\n"
+	// 写入真实 ~/.xops/config.yaml：配置顶层 dns:、adhoc_rules: 与托管资产（含 profiles / 别名 / Host 标签）。
+	cfgYAML := "version: 2\nrevision: 1\ndns:\n  servers:\n    - \"" + cfgDNSAddr + "\"\n  fallback_to_system: false\n  timeout: 2s\nadhoc_rules:\n  - name: prod-canary-cidr\n    cidrs: [\"198.51.100.0/24\"]\n    domains: [\"canary.internal\"]\n    profile: prof-adhoc\ninventory:\n  profiles:\n    prof-adhoc:\n      identity: id-adhoc\n      tags: [prof-tier-b]\n  hosts:\n    h-web:\n      address: 10.90.0.1\n      port: 22\n      aliases: [h-web-alias]\n      tags: [host-tier-a]\n  identities:\n    id-deploy:\n      user: deploy\n      auth:\n        kind: agent\n    id-adhoc:\n      user: ops-adhoc\n      auth:\n        kind: agent\n  nodes:\n    prod-web:\n      host: h-web\n      identity: id-deploy\n      aliases: [web-alias]\n      tags: [node-web]\n"
 	if err := os.WriteFile(filepath.Join(xopsHome.String(), "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("WriteFile(config.yaml): %v", err)
 	}
 
-	// 1) 默认 config.yaml dns: 装配，验证四级穿透与优先级。
-	rt, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: sshCfgPath}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	// 1) 默认 config.yaml dns: + adhoc_rules: 装配，验证 CLI 三级穿透与优先级。
+	rt, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
 	defer func() { _ = rt.Close(ctx) }()
 
-	assertFourTierManagedAndOpenSSH(t, ctx, rt.engine)
-	assertFourTierCustomDNSAndSelection(t, ctx, rt.engine)
+	assertManagedAndAdHocRules(t, ctx, rt.engine)
+	assertCustomDNSAndSelection(t, ctx, rt.engine)
 
-	// 2) CLI --dns-server 覆写优先级高于 XOPS_DNS_SERVERS 与 config.yaml dns:（应命中 10.88.0.2）。
+	// 2) MCP 模式物理关闭 AllowAdHocRules：相同 CIDR 目标不得命中 adhoc_rules。
+	rtMCP, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeMCP, strings.NewReader(""), io.Discard)
+	if err != nil {
+		t.Fatalf("wireRuntime(MCP): %v", err)
+	}
+	defer func() { _ = rtMCP.Close(ctx) }()
+	if rtMCP.engineCfg.AllowAdHocRules {
+		t.Fatal("MCP 模式必须强制 AllowAdHocRules == false")
+	}
+	resMCP, err := rtMCP.engine.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target: "deploy@198.51.100.40", AllowAdHocRules: true,
+	})
+	if err != nil {
+		t.Fatalf("MCP ResolveTarget(198.51.100.40) 失败: %v", err)
+	}
+	if resMCP.MatchedAdHocProfile().IsSome() || resMCP.Trace().PrimaryTier() == domdns.TierAdHocRule {
+		t.Fatalf("MCP 模式严禁命中 AdHocRules: profile=%v tier=%s", resMCP.MatchedAdHocProfile(), resMCP.Trace().PrimaryTier())
+	}
+
+	// 3) CLI --dns-server 覆写优先级高于 XOPS_DNS_SERVERS 与 config.yaml dns:（应命中 10.88.0.2）。
 	t.Setenv("XOPS_DNS_SERVERS", cfgDNSAddr)
 	rtCLI, err := wireRuntime(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: sshCfgPath,
-		DNSServers:        []string{overrideDNSAddr},
+		DNSServers: []string{overrideDNSAddr},
 	}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI --dns-server): %v", err)
@@ -186,11 +182,11 @@ func TestUnifiedDNSResolution_FourTierPriorityAndOverrideE2E(t *testing.T) {
 	assertResolvedCustomDNSAddr(t, ctx, rtCLI.engine, "app.corp.internal", "10.88.0.2")
 }
 
-func assertFourTierManagedAndOpenSSH(t *testing.T, ctx context.Context, eng *engine.Engine) {
+func assertManagedAndAdHocRules(t *testing.T, ctx context.Context, eng *engine.Engine) {
 	t.Helper()
 	for _, spec := range []string{"prod-web", "web-alias", "h-web-alias"} {
 		res, rErr := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target: spec, AllowDNSResolve: true, AllowFullAdHocTier4: true,
+			Target: spec, AllowDNSResolve: true, AllowAdHocRules: true,
 		})
 		if rErr != nil {
 			t.Fatalf("ResolveTarget(%q) 失败: %v", spec, rErr)
@@ -199,30 +195,30 @@ func assertFourTierManagedAndOpenSSH(t *testing.T, ctx context.Context, eng *eng
 			t.Fatalf("ResolveTarget(%q) 未命中 Managed 层: node=%s origin=%s tier=%s", spec, res.NodeID(), res.OriginKind(), res.Trace().PrimaryTier())
 		}
 	}
-	resWild, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target: "prod-canary", AllowDNSResolve: true, AllowFullAdHocTier4: true,
+	resAdHoc, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
+		Target: "198.51.100.40", AllowDNSResolve: true, AllowAdHocRules: true,
 	})
-	if err != nil || resWild.OriginKind() != option.OriginOpenSSHVirtual || resWild.Trace().PrimaryTier() != domdns.TierOpenSSH {
-		t.Fatalf("通配符 OpenSSH 块 prod-canary 解析失配: origin=%s tier=%s err=%v", resWild.OriginKind(), resWild.Trace().PrimaryTier(), err)
+	if err != nil || resAdHoc.OriginKind() != option.OriginAdHoc || resAdHoc.Trace().PrimaryTier() != domdns.TierAdHocRule {
+		t.Fatalf("CIDR AdHocRule 198.51.100.40 解析失配: origin=%s tier=%s err=%v", resAdHoc.OriginKind(), resAdHoc.Trace().PrimaryTier(), err)
 	}
-	hopWild, _ := resWild.Plan().Target()
-	if hopWild.Endpoint().Host().String() != "198.51.100.40" || hopWild.Username().String() != "ops-wild" {
-		t.Fatalf("通配符 OpenSSH 块端点/用户失配: ep=%s user=%s", hopWild.Endpoint(), hopWild.Username())
+	hopAdHoc, _ := resAdHoc.Plan().Target()
+	if hopAdHoc.Endpoint().Host().String() != "198.51.100.40" || hopAdHoc.Username().String() != "ops-adhoc" {
+		t.Fatalf("CIDR AdHocRule 端点/用户失配: ep=%s user=%s", hopAdHoc.Endpoint(), hopAdHoc.Username())
 	}
 }
 
-func assertFourTierCustomDNSAndSelection(t *testing.T, ctx context.Context, eng *engine.Engine) {
+func assertCustomDNSAndSelection(t *testing.T, ctx context.Context, eng *engine.Engine) {
 	t.Helper()
 	assertResolvedCustomDNSAddr(t, ctx, eng, "app.corp.internal", "10.77.0.1")
 	hostTag, _ := inventory.ParseTag("host-tier-a")
 	selHit, err := eng.ResolveSelection(ctx, engine.SelectionRequest{
-		Tags: []inventory.Tag{hostTag}, AllowDNSResolve: true, AllowFullAdHocTier4: true,
+		Tags: []inventory.Tag{hostTag}, AllowDNSResolve: true, AllowAdHocRules: true,
 	})
 	if err != nil || len(selHit.Items()) != 1 || selHit.Items()[0].NodeID.String() != "prod-web" {
 		t.Fatalf("ResolveSelection(Host.Tags=host-tier-a) 失配: items=%+v err=%v", selHit.Items(), err)
 	}
 	if _, err := eng.ResolveSelection(ctx, engine.SelectionRequest{
-		Tags: []inventory.Tag{hostTag}, ExcludeNodes: []string{"web-alias"}, AllowDNSResolve: true, AllowFullAdHocTier4: true,
+		Tags: []inventory.Tag{hostTag}, ExcludeNodes: []string{"web-alias"}, AllowDNSResolve: true, AllowAdHocRules: true,
 	}); err == nil {
 		t.Fatal("ExcludeNodes 按别名 web-alias 应排除 prod-web 并返回无目标错误")
 	}
@@ -231,7 +227,7 @@ func assertFourTierCustomDNSAndSelection(t *testing.T, ctx context.Context, eng 
 func assertResolvedCustomDNSAddr(t *testing.T, ctx context.Context, eng *engine.Engine, target, wantIP string) {
 	t.Helper()
 	res, err := eng.ResolveTarget(ctx, engine.ResolveTargetRequest{
-		Target: target, AllowDNSResolve: true, ProbeDNSAddress: true, AllowFullAdHocTier4: true,
+		Target: target, AllowDNSResolve: true, ProbeDNSAddress: true, AllowAdHocRules: true,
 	})
 	if err != nil {
 		t.Fatalf("ResolveTarget(%q) 失败: %v", target, err)
@@ -266,23 +262,21 @@ func TestUnifiedDNSOverride_EmptyOrCommaOnlyFailsClosed(t *testing.T) {
 	// 1. XOPS_DNS_SERVERS=",,," 与 " , , " 必须 fail-closed 返回 ErrInvalidConfig。
 	for _, badEnv := range []string{",,,", " , , "} {
 		t.Setenv("XOPS_DNS_SERVERS", badEnv)
-		assertWireRuntimeDNSOverrideFails(t, ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, "XOPS_DNS_SERVERS="+badEnv)
+		assertWireRuntimeDNSOverrideFails(t, ctx, cli.EngineInitOptions{}, "XOPS_DNS_SERVERS="+badEnv)
 	}
 
 	// 2. CLI opts.DNSServers 为 [""] 或 [",,,"] 时必须 fail-closed（即使 XOPS_DNS_SERVERS 合法）。
 	t.Setenv("XOPS_DNS_SERVERS", cfgDNSAddr)
 	for _, badCLI := range [][]string{{""}, {"   "}, {",,,"}, {"", " , "}} {
 		assertWireRuntimeDNSOverrideFails(t, ctx, cli.EngineInitOptions{
-			OpenSSHConfigFile: "none",
-			DNSServers:        badCLI,
+			DNSServers: badCLI,
 		}, "opts.DNSServers")
 	}
 
 	// 3. 合法 CLI --dns-server 优先于损坏的 XOPS_DNS_SERVERS=",,,"。
 	t.Setenv("XOPS_DNS_SERVERS", ",,,")
 	rtCLI, err := wireRuntime(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		DNSServers:        []string{cliDNSAddr},
+		DNSServers: []string{cliDNSAddr},
 	}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("合法 CLI --dns-server 应覆盖损坏的 XOPS_DNS_SERVERS: %v", err)
@@ -292,7 +286,7 @@ func TestUnifiedDNSOverride_EmptyOrCommaOnlyFailsClosed(t *testing.T) {
 
 	// 4. 空白 XOPS_DNS_SERVERS="" 视为未设置，正常回落 config.yaml。
 	t.Setenv("XOPS_DNS_SERVERS", "   ")
-	rtFallback, err := wireRuntime(ctx, cli.EngineInitOptions{OpenSSHConfigFile: "none"}, runtimeModeCLI, strings.NewReader(""), io.Discard)
+	rtFallback, err := wireRuntime(ctx, cli.EngineInitOptions{}, runtimeModeCLI, strings.NewReader(""), io.Discard)
 	if err != nil {
 		t.Fatalf("空白 XOPS_DNS_SERVERS 应回落 config.yaml: %v", err)
 	}

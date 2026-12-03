@@ -73,13 +73,6 @@ func parseTUIToken(cur *clikit.FlagCursor, out *tuiArgs) error {
 		out.common.ShowHelp = true
 		return nil
 	}
-	if strings.HasPrefix(tok, "-F") {
-		val, err := cur.ConsumeShortArg('F', tok[2:])
-		if err != nil {
-			return err
-		}
-		return clikit.SetConfigFile(&out.common.ConfigFile, val)
-	}
 	return applyTUILongFlag(cur, tok, out)
 }
 

@@ -96,4 +96,12 @@ const (
 	KeyTUIStatusLogsNoMatch          domi18n.MessageID = "tui.status.logs_no_match"          // 日志无匹配提示
 	KeyTUIStatusDockerLoaded         domi18n.MessageID = "tui.status.docker_loaded"          // Docker 容器列表加载完成提示
 	KeyTUIHelpExtended               domi18n.MessageID = "tui.help.extended"                 // 扩展工作台快捷键帮助说明
+
+	// ADR-021 统一资产视图与简化节点表单新增展示键（仅登记于 rootcatalog/tui.AllKeys()）。
+	KeyTUIHostsDefaultIdentity          domi18n.MessageID = "tui.hosts.default_identity"            // 主机视图顶栏默认身份徽章
+	KeyTUIHostsProfilesLabel            domi18n.MessageID = "tui.hosts.profiles_label"              // 主机视图节点绑定模板标签
+	KeyTUIHostsSyncSource               domi18n.MessageID = "tui.hosts.sync_source"                 // 主机视图节点同步来源标签
+	KeyTUIModalNodeFieldProfiles        domi18n.MessageID = "tui.modal.node.field_profiles"         // 节点表单复用模板字段标签
+	KeyTUIModalNodeFieldSyncSource      domi18n.MessageID = "tui.modal.node.field_sync_source"      // 节点表单只读同步来源字段标签
+	KeyTUIModalNodeOptionalIdentityHint domi18n.MessageID = "tui.modal.node.optional_identity_hint" // 节点表单可选身份继承提示
 )

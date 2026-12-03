@@ -5,7 +5,7 @@
 //     判别式 AST 与 cmdops.DecodePlaybookDocument 契约的 Playbook 迁移规划（PlaybookMigrationPlan）；
 //   - 全量覆盖设计规范 §5.3 的 7 类残余不兼容项分类、CI fail-closed 阻断与分项同意重跑机制、
 //     确定性 ASCII 标识符与 secret.Ref 重映射级联、INV-F1 免口令 .pub 与委派解密指纹补算、
-//     6 态 SudoMode 与 52+5 OpenSSH 选项映射，以及 Playbook 静态模板与提权防损扫描。
+//     6 态 SudoMode 与 52 支持 + 5 忽略 OpenSSH 选项映射，以及 Playbook 静态模板与提权防损扫描。
 //
 // 安全与依赖边界：
 //   - 严守 LayerMigrate 静态护栏：外部库仅依赖 go.yaml.in/yaml/v3 与 golang.org/x/crypto/ssh；

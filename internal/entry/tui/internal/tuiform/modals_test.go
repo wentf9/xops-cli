@@ -102,6 +102,8 @@ func TestNodeForm_CreateEditValidationAndProbeTarget(t *testing.T) {
 	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab}) // Privilege -> right x2 -> sudo-nopass
 	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyRight})
 	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyRight})
+	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab}) // Profiles
+	typeText(func(k tea.KeyPressMsg) { nf.HandleKey(k) }, "prod-bastion,base-corp")
 	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab}) // Description
 	typeText(func(k tea.KeyPressMsg) { nf.HandleKey(k) }, "primary api")
 
@@ -117,8 +119,12 @@ func TestNodeForm_CreateEditValidationAndProbeTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildBundle 失败: %v", err)
 	}
-	if bundle.Node.ID().String() != "api-01" || bundle.Host.Endpoint().String() != "10.20.0.5:22" || bundle.Identity.User().String() != "deploy" {
-		t.Fatalf("三实体核心字段失配: node=%s ep=%s user=%s", bundle.Node.ID(), bundle.Host.Endpoint(), bundle.Identity.User())
+	ident, hasIdent := bundle.Identity.Get()
+	if !hasIdent || bundle.Node.ID().String() != "api-01" || bundle.Host.Endpoint().String() != "10.20.0.5:22" || ident.User().String() != "deploy" {
+		t.Fatalf("三实体核心字段失配: node=%s ep=%s hasIdent=%v user=%s", bundle.Node.ID(), bundle.Host.Endpoint(), hasIdent, ident.User())
+	}
+	if gotProfs := bundle.Node.Profiles(); len(gotProfs) != 2 || gotProfs[0].String() != "prod-bastion" || gotProfs[1].String() != "base-corp" {
+		t.Fatalf("Profiles 顺序或内容失配: %v", gotProfs)
 	}
 	if bundle.Node.OriginKind() != option.OriginManaged {
 		t.Fatalf("新建节点来源期望 managed，实际=%s", bundle.Node.OriginKind())
@@ -128,11 +134,12 @@ func TestNodeForm_CreateEditValidationAndProbeTarget(t *testing.T) {
 		t.Fatalf("提权策略期望 sudo non-interactive，实际 has=%v priv=%v", hasPriv, priv)
 	}
 
-	// 编辑回填：保留既有 HostID/IdentityID、分离 group- 标签且锁定 NodeID 只读。
-	items := tuiform.BuildHostItemsFromEntities([]inventory.Host{bundle.Host}, []inventory.Identity{bundle.Identity}, []inventory.Node{bundle.Node})
+	// 编辑回填：保留既有 HostID/IdentityID、Profiles 与分离 group- 标签。
+	items := tuiform.BuildHostItemsFromEntities([]inventory.Host{bundle.Host}, []inventory.Identity{ident}, []inventory.Node{bundle.Node})
 	nf.OpenEdit(items[0])
-	if !nf.IsEdit() || nf.Value(tuiform.NodeFieldGroup) != "backend" || nf.ProbeTarget() != "api-01" {
-		t.Fatalf("OpenEdit 回填异常: edit=%v group=%q probe=%q", nf.IsEdit(), nf.Value(tuiform.NodeFieldGroup), nf.ProbeTarget())
+	if !nf.IsEdit() || nf.Value(tuiform.NodeFieldGroup) != "backend" || nf.Value(tuiform.NodeFieldProfiles) != "prod-bastion,base-corp" || nf.ProbeTarget() != "api-01" {
+		t.Fatalf("OpenEdit 回填异常: edit=%v group=%q profiles=%q probe=%q",
+			nf.IsEdit(), nf.Value(tuiform.NodeFieldGroup), nf.Value(tuiform.NodeFieldProfiles), nf.ProbeTarget())
 	}
 	// 验证无效表单字段返回结构化 KeyTUIErrNodeFormField。
 	nf.OpenCreate()

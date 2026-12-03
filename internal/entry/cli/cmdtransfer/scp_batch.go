@@ -122,10 +122,10 @@ func resolveFallbackBatchSCPTargets(
 	seenManaged := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
 		resolved, rErr := resolver.ResolveTarget(ctx, engine.ResolveTargetRequest{
-			Target:              spec,
-			CLIOptions:          parsed.cliOpts,
-			AllowDNSResolve:     true,
-			AllowFullAdHocTier4: true,
+			Target:          spec,
+			CLIOptions:      parsed.cliOpts,
+			AllowDNSResolve: true,
+			AllowAdHocRules: true,
 		})
 		if rErr != nil {
 			return nil, clikit.ExitSSHError, rErr
@@ -168,15 +168,15 @@ func resolveBatchSCPTargetsUnified(
 	parsed scpArgs,
 ) ([]engine.BatchSCPTarget, int, error) {
 	selRes, err := urc.ResolveSelection(ctx, engine.SelectionRequest{
-		All:                 parsed.allNodes,
-		Nodes:               parsed.nodes,
-		Tags:                parsed.tags,
-		Targets:             parsed.targets,
-		ExcludeNodes:        parsed.excludeNodes,
-		ExcludeTags:         parsed.excludeTags,
-		CLIOptions:          parsed.cliOpts,
-		AllowDNSResolve:     true,
-		AllowFullAdHocTier4: true,
+		All:             parsed.allNodes,
+		Nodes:           parsed.nodes,
+		Tags:            parsed.tags,
+		Targets:         parsed.targets,
+		ExcludeNodes:    parsed.excludeNodes,
+		ExcludeTags:     parsed.excludeTags,
+		CLIOptions:      parsed.cliOpts,
+		AllowDNSResolve: true,
+		AllowAdHocRules: true,
 	})
 	if err != nil {
 		if errors.Is(err, engine.ErrInvalidRequest) {

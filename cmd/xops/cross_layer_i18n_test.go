@@ -68,7 +68,7 @@ func assertRealDomainErrors(t *testing.T, enLoc, zhLoc *i18n.Localizer) {
 	nid, _ := inventory.ParseNodeID("web-1")
 	hid, _ := inventory.ParseHostID("missing-host")
 	iid, _ := inventory.ParseIdentityID("missing-ident")
-	node, err := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: iid, Origin: inventory.NewOriginManaged()})
+	node, err := inventory.NewNode(inventory.NodeSpec{ID: nid, HostRef: hid, IdentityRef: algebraic.Some(iid), Origin: inventory.NewOriginManaged()})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
 	}
@@ -156,8 +156,7 @@ inventory:
 	}
 
 	rt, err := wireRuntimeWithLocalizer(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		Locale:            domi18n.LocaleZh,
+		Locale: domi18n.LocaleZh,
 	}, runtimeModeMCP, strings.NewReader(""), io.Discard, zhLoc)
 	if err != nil {
 		t.Fatalf("wireRuntimeWithLocalizer(MCP): %v", err)
@@ -277,8 +276,7 @@ func assertRealGateOutcomeErrorViaStreamLogs(
 	}
 
 	rt, err := wireRuntimeWithLocalizer(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		Locale:            domi18n.LocaleZh,
+		Locale: domi18n.LocaleZh,
 	}, runtimeModeCLI, strings.NewReader(""), io.Discard, zhLoc)
 	if err != nil {
 		t.Fatalf("wireRuntimeWithLocalizer(CLI): %v", err)

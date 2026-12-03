@@ -38,8 +38,9 @@ func IsPersistedManagedOrigin(kind option.OriginKind) bool {
 }
 
 // ProbeSaveScopeMatches 在 `hosts probe --save` 写回受管节点前校验 INV-E2 作用域不变量：
-// 若 CLI `-o HostName` / `-p` / `-l` / `-J` / `-o ProxyJump` / `-o ProxyCommand` / `-o Canonicalize*`
-// 重定向探测路径或偏离持久化 Host/Identity 的端点/用户，严格失败关闭阻断覆写原托管节点元数据。
+// 若 CLI `-o HostName` / `-p` / `-l` / `-J` / `-o ProxyJump` / `-o ProxyCommand`
+// 重定向探测路径或偏离持久化 Host/Identity（含经 Profiles/DefaultIdentity 解析的有效身份）的端点/用户，
+// 严格失败关闭阻断覆写原托管节点元数据。
 func ProbeSaveScopeMatches(resolved engine.ResolvedTarget, host inventory.Host, ident inventory.Identity, cliOpts option.OptionLayer) bool {
 	if !resolved.IsValid() || !host.IsValid() || !ident.IsValid() {
 		return false
@@ -55,17 +56,7 @@ func ProbeSaveScopeMatches(resolved engine.ResolvedTarget, host inventory.Host, 
 	if !hasUser || !effUser.Equal(ident.User()) {
 		return false
 	}
-	if pol.Endpoint().Host().Equal(host.Endpoint().Host()) {
-		return true
-	}
-	if resolved.OriginKind() != option.OriginOpenSSHDerived {
-		return false
-	}
-	return cliOpts.HostName().IsNone() &&
-		cliOpts.CanonicalizeHostname().IsNone() &&
-		cliOpts.CanonicalDomains().IsUnset() &&
-		cliOpts.CanonicalizeMaxDots().IsNone() &&
-		cliOpts.CanonicalizePermittedCNAMEs().IsUnset()
+	return pol.Endpoint().Host().Equal(host.Endpoint().Host())
 }
 
 func hasCLIProxyOverride(route option.ProxyRoute) bool {

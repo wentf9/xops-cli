@@ -118,7 +118,7 @@ func buildEnrollPasswordSagaReq(f enrollPasswordFlags) (engine.InteractiveVaultS
 	}, nil
 }
 
-// upsertPasswordIdentityInGraph 在资产图快照中原子新增或替换密码认证 Identity，并保留全部既有元数据与 KnownStores。
+// upsertPasswordIdentityInGraph 在资产图快照中原子新增或替换密码认证 Identity，并完整保留 Profiles、DefaultIdentity、SyncSource 与 KnownStores。
 func upsertPasswordIdentityInGraph(
 	g inventory.Graph,
 	id inventory.IdentityID,
@@ -132,31 +132,37 @@ func upsertPasswordIdentityInGraph(
 	if aErr != nil {
 		return out, aErr
 	}
-	ident, iErr := inventory.NewIdentity(inventory.IdentitySpec{ID: id, User: user, Auth: auth, Description: desc, Tags: tags})
-	if iErr != nil {
-		return out, iErr
-	}
 	idents := g.Identities()
-	replaced := false
+	matchIdx := -1
+	var preservedSync algebraic.Option[inventory.SyncSource]
 	for i, existing := range idents {
 		if existing.ID() == id {
 			if !replace {
 				return out, i18n.EF(engine.ErrAlreadyExists, i18n.KeyCLIVaultIdentityExists, i18n.BoundStr("id", id.String()))
 			}
-			idents[i] = ident
-			replaced = true
+			matchIdx = i
+			preservedSync = existing.SyncSource()
 			break
 		}
 	}
-	if !replaced {
+	ident, iErr := inventory.NewIdentity(inventory.IdentitySpec{
+		ID: id, User: user, Auth: auth, Description: desc, Tags: tags, SyncSource: preservedSync,
+	})
+	if iErr != nil {
+		return out, iErr
+	}
+	if matchIdx >= 0 {
+		idents[matchIdx] = ident
+	} else {
 		idents = append(idents, ident)
 	}
 	return inventory.NewGraph(inventory.GraphSpec{
-		Hosts:        g.Hosts(),
-		Identities:   idents,
-		Nodes:        g.Nodes(),
-		OpenSSHNodes: g.OpenSSHNodes(),
-		KnownStores:  g.KnownStores(),
+		Hosts:           g.Hosts(),
+		Identities:      idents,
+		Profiles:        g.Profiles(),
+		DefaultIdentity: g.DefaultIdentity(),
+		Nodes:           g.Nodes(),
+		KnownStores:     g.KnownStores(),
 	})
 }
 
@@ -253,7 +259,7 @@ func buildSetNodePrivSagaReq(f setNodePrivFlags, nodeID inventory.NodeID) (engin
 	}, nil
 }
 
-// bindNodePrivilegeInGraph 在资产图快照中原子更新目标 Node 的提权密码引用，并保留全部其他属性与元数据。
+// bindNodePrivilegeInGraph 在资产图快照中原子更新目标 Node 的提权密码引用，并完整保留 Profiles、DefaultIdentity、可选 IdentityRef 与 SyncSource。
 func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref secret.Ref) (out inventory.Graph, err error) {
 	nodes := g.Nodes()
 	for i, existing := range nodes {
@@ -264,6 +270,7 @@ func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref se
 			ID:                   existing.ID(),
 			HostRef:              existing.HostRef(),
 			IdentityRef:          existing.IdentityRef(),
+			Profiles:             existing.Profiles(),
 			Aliases:              existing.Aliases(),
 			Tags:                 existing.Tags(),
 			Proxy:                existing.Proxy(),
@@ -272,6 +279,7 @@ func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref se
 			Privilege:            existing.Privilege(),
 			PrivilegePasswordRef: algebraic.Some(ref),
 			Origin:               existing.Origin(),
+			SyncSource:           existing.SyncSource(),
 			Description:          existing.Description(),
 		})
 		if nErr != nil {
@@ -279,11 +287,12 @@ func bindNodePrivilegeInGraph(g inventory.Graph, nodeID inventory.NodeID, ref se
 		}
 		nodes[i] = updated
 		return inventory.NewGraph(inventory.GraphSpec{
-			Hosts:        g.Hosts(),
-			Identities:   g.Identities(),
-			Nodes:        nodes,
-			OpenSSHNodes: g.OpenSSHNodes(),
-			KnownStores:  g.KnownStores(),
+			Hosts:           g.Hosts(),
+			Identities:      g.Identities(),
+			Profiles:        g.Profiles(),
+			DefaultIdentity: g.DefaultIdentity(),
+			Nodes:           nodes,
+			KnownStores:     g.KnownStores(),
 		})
 	}
 	return out, i18n.EF(engine.ErrNotFound, i18n.KeyCLIVaultNodeNotFound, i18n.BoundStr("id", nodeID.String()))

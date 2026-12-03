@@ -103,7 +103,6 @@ func maybeAutoSpawnControlMaster(
 		}
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(clikit.CommonFlags{
-		ConfigFile: parsed.ConfigFile,
 		DNSServers: parsed.DNSServers,
 		Policy:     parsed.Policy,
 	})

@@ -16,7 +16,7 @@ type PreScanResult struct {
 }
 
 // ScanPreFlags 以统一的命令与选项语法感知状态机预扫描命令行中的 `--lang` 与 `--json`（末次覆盖语义）：
-//   - 全局前置区跳过已知带值选项的值 token（-F / --policy / --ssh-config），遇 `--` 立即停止；
+//   - 全局前置区跳过已知带值选项的值 token（--policy / --dns-server），遇 `--` 立即停止；
 //   - 进入 `ssh` 或 `exec` 子命令后，跳过对应带值短/长选项的值 token（支持短选项簇、`-h` 立即短路与紧贴参数），
 //     一旦遇到 `--` 或首个位置参数（目标主机或远端命令起点）立即停止，彻底避免误拦远端命令自带的 `--lang` 或 `--json`；
 //   - 进入其余子命令后，跳过对应带值选项的值 token，扫描 `--` 之前全部位置以同时支持前置、中置与后置 `--lang` / `--json`；
@@ -138,13 +138,10 @@ func consumePrefixPreToken(args []string, idx int, res *PreScanResult, firstErr 
 			applyJSONFlagToken(inlineVal, hasEq, res)
 			return 0
 		}
-		if !hasEq && (name == "policy" || name == "ssh-config" || name == "dns-server") {
+		if !hasEq && (name == "policy" || name == "dns-server") {
 			return skipNextValue(args, idx)
 		}
 		return 0
-	}
-	if tok == "-F" {
-		return skipNextValue(args, idx)
 	}
 	return 0
 }

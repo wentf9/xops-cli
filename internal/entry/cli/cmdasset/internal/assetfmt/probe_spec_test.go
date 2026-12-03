@@ -34,14 +34,13 @@ func TestProbeSpecFromSelectionItem_PreservesInlineOverrides(t *testing.T) {
 		{"managed_inline_port", option.OriginManaged, "web-1:2222", "web-1", "web-1:2222"},
 		{"managed_ns_inline_port", option.OriginManaged, "managed:web-1:2222", "web-1", "managed:web-1:2222"},
 		{"managed_ipv6_port", option.OriginManaged, "[::1]:2222", "web-1", "[::1]:2222"},
-		{"derived_inline_user", option.OriginOpenSSHDerived, "root@web-alias", "web-1", "root@web-alias"},
 		{"managed_plain_id", option.OriginManaged, "web-1", "web-1", "web-1"},
 		{"managed_plain_alias", option.OriginManaged, "web-alias", "web-1", "web-1"},
 		{"managed_plain_ns", option.OriginManaged, "managed:web-alias", "web-1", "web-1"},
 		{"managed_bare_ipv6", option.OriginManaged, "fe80::1", "web-1", "web-1"},
 		{"managed_empty_raw", option.OriginManaged, "", "web-1", "web-1"},
 		{"adhoc_raw", option.OriginAdHoc, "ops@10.0.0.9:2222", "10.0.0.9", "ops@10.0.0.9:2222"},
-		{"openssh_virtual_label", option.OriginOpenSSHVirtual, "", "prod-bastion", "prod-bastion"},
+		{"adhoc_label_fallback", option.OriginAdHoc, "", "prod-bastion", "prod-bastion"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

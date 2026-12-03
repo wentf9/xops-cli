@@ -25,24 +25,26 @@ import (
 )
 
 type fakeEngineClient struct {
-	mu               sync.Mutex
-	hosts            []inventory.Host
-	idents           []inventory.Identity
-	nodes            []inventory.Node
-	rev              engine.Revision
-	bus              *events.SystemBus
-	halted           bool
-	nilOpStream      bool
-	listCalledCh     chan struct{}
-	metricsStart     chan string
-	logsStart        chan string
-	streamBlock      bool
-	lastMaxSamples   int
-	metricsCalls     int
-	lastLogHasOutput bool
-	lastLogHasStream bool
-	onMetrics        func(ctx context.Context, req engine.MetricsStreamRequest) (engine.MetricsStreamResult, error)
-	onLogs           func(ctx context.Context, req engine.LogStreamRequest) (engine.LogStreamResult, error)
+	mu                    sync.Mutex
+	hosts                 []inventory.Host
+	idents                []inventory.Identity
+	nodes                 []inventory.Node
+	rev                   engine.Revision
+	bus                   *events.SystemBus
+	halted                bool
+	nilOpStream           bool
+	listCalledCh          chan struct{}
+	metricsStart          chan string
+	logsStart             chan string
+	streamBlock           bool
+	lastMaxSamples        int
+	metricsCalls          int
+	lastMetricsAllowAdHoc bool
+	lastLogsAllowAdHoc    bool
+	lastLogHasOutput      bool
+	lastLogHasStream      bool
+	onMetrics             func(ctx context.Context, req engine.MetricsStreamRequest) (engine.MetricsStreamResult, error)
+	onLogs                func(ctx context.Context, req engine.LogStreamRequest) (engine.LogStreamResult, error)
 }
 
 func zeroVal[T any]() (z T) { return z }
@@ -103,6 +105,7 @@ func (f *fakeEngineClient) StreamMetrics(ctx context.Context, req engine.Metrics
 	}
 	f.mu.Lock()
 	f.lastMaxSamples = req.MaxSamples
+	f.lastMetricsAllowAdHoc = req.AllowAdHocRules
 	f.metricsCalls++
 	f.mu.Unlock()
 	if f.metricsStart != nil {
@@ -136,6 +139,7 @@ func (f *fakeEngineClient) StreamLogs(ctx context.Context, req engine.LogStreamR
 	f.mu.Lock()
 	f.lastLogHasOutput = req.Output != nil
 	f.lastLogHasStream = req.OperationStream != nil
+	f.lastLogsAllowAdHoc = req.AllowAdHocRules
 	f.mu.Unlock()
 	if f.logsStart != nil {
 		select {
@@ -236,7 +240,7 @@ func newSampleFakeEngine(t *testing.T) *fakeEngineClient {
 	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
 	ident, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idKey, User: user, Auth: auth})
 	nID, _ := inventory.ParseNodeID("app-01")
-	n, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: idKey, Origin: inventory.NewOriginManaged()})
+	n, _ := inventory.NewNode(inventory.NodeSpec{ID: nID, HostRef: hID, IdentityRef: algebraic.Some(idKey), Origin: inventory.NewOriginManaged()})
 	rev, _ := engine.ParseRevision("rev-1")
 	bus, err := events.NewSystemBus(events.SystemBusConfig{DefaultSubscriberBuffer: 16})
 	if err != nil {
@@ -430,9 +434,17 @@ func TestRun_MetricsMaxSamplesLogsSinglePathAndTakeoverRestore_ZeroLeaks(t *test
 	if runErr := <-runErrCh; runErr != nil {
 		t.Fatalf("正常退出期望 nil，实际=%v", runErr)
 	}
+	assertMetricsLogsAndHooksState(t, eng, &mu, hookSeq)
+}
+
+func assertMetricsLogsAndHooksState(t *testing.T, eng *fakeEngineClient, mu *sync.Mutex, hookSeq []string) {
+	t.Helper()
 	eng.mu.Lock()
-	maxSamples, metricsCalls, hasOut, hasStream := eng.lastMaxSamples, eng.metricsCalls, eng.lastLogHasOutput, eng.lastLogHasStream
+	maxSamples, metricsCalls, hasOut, hasStream, metricsAdHoc, logsAdHoc := eng.lastMaxSamples, eng.metricsCalls, eng.lastLogHasOutput, eng.lastLogHasStream, eng.lastMetricsAllowAdHoc, eng.lastLogsAllowAdHoc
 	eng.mu.Unlock()
+	if !metricsAdHoc || !logsAdHoc {
+		t.Fatalf("TUI 显式指标与日志流必须置正向 AllowAdHocRules=true: metrics=%v logs=%v", metricsAdHoc, logsAdHoc)
+	}
 	if maxSamples != 10000 || metricsCalls != 1 {
 		t.Fatalf("runMetricsStream 期望 MaxSamples=10000 且接管后按 s 不重复启动流，实际 maxSamples=%d calls=%d", maxSamples, metricsCalls)
 	}

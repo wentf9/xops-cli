@@ -6,9 +6,9 @@ import (
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit/internal/optkit"
 )
 
-// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-F/-c/-4/-6）。
-func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer, cfgFile *string) (handled, consumedRest bool, err error) {
-	return optkit.ApplyCommonSSHShortOption(cur, flagChar, remainder, layer, cfgFile)
+// ApplyCommonSSHShortOption 解析各远程命令共用的 OpenSSH 短选项（-p/-l/-i/-J/-o/-c/-4/-6）。
+func ApplyCommonSSHShortOption(cur *FlagCursor, flagChar byte, remainder string, layer *option.OptionLayer) (handled, consumedRest bool, err error) {
+	return optkit.ApplyCommonSSHShortOption(cur, flagChar, remainder, layer)
 }
 
 // ApplyOptionKV 使用 core/domain/option 严格解析单条 OpenSSH 键值指令并按序折叠入 Tier-1 选项层。

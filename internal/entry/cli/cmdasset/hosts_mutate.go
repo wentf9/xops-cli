@@ -153,21 +153,56 @@ func runIdentityUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, a
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(runner clikit.SessionRunner) int {
-		client, err := assetfmt.RequireInventoryClient(runner)
-		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-		}
-		var res engine.MutationResult
-		action := "create_identity"
-		if isUpdate {
-			action = "update_identity"
-			res, err = client.UpdateIdentity(ctx, req)
-		} else {
-			res, err = client.CreateIdentity(ctx, req)
-		}
-		if err != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
-		}
-		return assetfmt.RenderMutationResult(rt, action, res, jsonOut)
+		return executeIdentityUpsert(ctx, rt, runner, f, req, isUpdate, jsonOut)
 	})
+}
+
+func executeIdentityUpsert(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	runner clikit.SessionRunner,
+	f assetprof.IdentityUpsertFlags,
+	req engine.IdentityMutationRequest,
+	isUpdate bool,
+	jsonOut bool,
+) int {
+	client, err := assetfmt.RequireInventoryClient(runner)
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	if !isUpdate {
+		res, cErr := client.CreateIdentity(ctx, req)
+		if cErr != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, cErr)
+		}
+		return assetfmt.RenderMutationResult(rt, "create_identity", res, jsonOut)
+	}
+	updReq, uErr := preserveIdentitySyncSourceForUpdate(ctx, client, f, req)
+	if uErr != nil {
+		return failAssetMutationErr(rt, jsonOut, uErr)
+	}
+	res, err := client.UpdateIdentity(ctx, updReq)
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	return assetfmt.RenderMutationResult(rt, "update_identity", res, jsonOut)
+}
+
+func preserveIdentitySyncSourceForUpdate(
+	ctx context.Context,
+	client clikit.InventoryClient,
+	f assetprof.IdentityUpsertFlags,
+	req engine.IdentityMutationRequest,
+) (engine.IdentityMutationRequest, error) {
+	orig, _, gErr := client.GetIdentity(ctx, req.Identity.ID(), engine.InventoryQueryRequest{})
+	if gErr != nil {
+		if errors.Is(gErr, engine.ErrNotFound) {
+			return req, nil
+		}
+		return engine.IdentityMutationRequest{}, gErr
+	}
+	if !orig.IsValid() || orig.SyncSource().IsNone() {
+		return req, nil
+	}
+	return assetprof.BuildIdentityMutationRequestWithSyncSource(f, orig.SyncSource())
 }

@@ -239,7 +239,7 @@ inventory:
 func assertRunProcessDoctorBilingualAndJSON(t *testing.T) {
 	t.Helper()
 	// 1. xops --lang zh doctor：中文标题、中文诊断正文、中文凭据库说明，零英文诊断句子泄露。
-	codeZh, outZh, errZh := runCLIInProc("--lang", "zh", "--ssh-config", "none", "doctor")
+	codeZh, outZh, errZh := runCLIInProc("--lang", "zh", "doctor")
 	if codeZh != 0 || errZh != "" {
 		t.Fatalf("zh doctor 失败: code=%d stderr=%q stdout=%q", codeZh, errZh, outZh)
 	}
@@ -248,7 +248,7 @@ func assertRunProcessDoctorBilingualAndJSON(t *testing.T) {
 			"系统诊断",
 			"资产清单：",
 			"[提示] unused_host（h-unused）：该主机资产未被任何节点引用",
-			"[提示] unused_identity（i-unused）：该身份资产未被任何节点引用",
+			"[提示] unused_identity（i-unused）：该身份资产未被任何节点、模板（Profile）或默认身份（default_identity）引用",
 			"[警告] vault_uninitialized（offline）：凭据库尚未初始化",
 			"存储 offline：状态=uninitialized",
 			"凭据库：",
@@ -261,7 +261,7 @@ func assertRunProcessDoctorBilingualAndJSON(t *testing.T) {
 	)
 
 	// 2. xops --lang zh --json doctor：机器 JSON 契约保持 100% 规范纯英文，无汉字、无 json:"-" 字段。
-	codeJSON, outJSON, errJSON := runCLIInProc("--lang", "zh", "--ssh-config", "none", "--json", "doctor")
+	codeJSON, outJSON, errJSON := runCLIInProc("--lang", "zh", "--json", "doctor")
 	if codeJSON != 0 || errJSON != "" {
 		t.Fatalf("zh --json doctor 失败: code=%d stderr=%q stdout=%q", codeJSON, errJSON, outJSON)
 	}
@@ -270,7 +270,7 @@ func assertRunProcessDoctorBilingualAndJSON(t *testing.T) {
 	}
 	assertEnglishCleanText(t, "zh doctor --json", outJSON, []string{
 		"Host is not referenced by any Node",
-		"Identity is not referenced by any Node",
+		"Identity is not referenced by any Node, Profile, or default_identity",
 		"vault is not initialized",
 	})
 	var parsed map[string]any
@@ -308,12 +308,12 @@ Host app-1
 		[]string{
 			"预检计划",
 			"[警告]",
-			"纯流式导入已跳过 Include",
+			"未启用 follow_includes，已跳过 Include",
 			"已忽略 Match exec 代码块",
 			"直接导入已跳过不受支持的 IdentityFile 项",
 		},
 		[]string{
-			"skipped in stream-only import",
+			"skipped because follow_includes is disabled",
 			"Match exec block ignored",
 			"skipped unsupported IdentityFile",
 		},
@@ -329,7 +329,7 @@ Host app-1
 		t.Fatalf("zh --json config import --plan 失败: code=%d stderr=%q stdout=%q", codeJSON, errJSON, outJSON)
 	}
 	assertEnglishCleanText(t, "zh config import --json", outJSON, []string{
-		"skipped in stream-only import",
+		"skipped because follow_includes is disabled",
 		"Match exec block ignored",
 		"skipped unsupported IdentityFile",
 	})
@@ -434,8 +434,7 @@ func runApprovalChallengeCrossLayerSuite(
 ) {
 	t.Helper()
 	rt, err := wireRuntimeWithLocalizer(ctx, cli.EngineInitOptions{
-		OpenSSHConfigFile: "none",
-		Locale:            domi18n.LocaleZh,
+		Locale: domi18n.LocaleZh,
 	}, runtimeModeMCP, strings.NewReader(""), io.Discard, zhLoc)
 	if err != nil {
 		t.Fatalf("wireRuntimeWithLocalizer(MCP): %v", err)
