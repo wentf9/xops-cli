@@ -45,6 +45,8 @@ func lookupCLI(id string) string {
 		return "option --{flag} requires a value"
 	case "cli.err.help_no_value":
 		return "--help does not accept a value"
+	case "cli.err.short_help_no_cluster":
+		return "-h cannot be combined with other short flags in {flag}"
 	case "cli.err.unknown_short_flag":
 		return "unknown short option -{flag}"
 	case "cli.err.unknown_long_flag":
@@ -167,6 +169,12 @@ func lookupCLI(id string) string {
 		return "failed to build command plan"
 	case "cli.err.exec_selector_invalid":
 		return "invalid target selector"
+	case "cli.err.exec.script_args_require_dash":
+		return "script arguments with --shell must be passed after '--'"
+	case "cli.err.exec.pos_target_conflict_selector":
+		return "positional target cannot be combined with --all/--nodes/--tags/--targets"
+	case "cli.err.exec.symlink_policy_requires_file":
+		return "--symlink-policy can only be used with --shell <file>"
 	case "cli.err.scp_endpoint_mismatch":
 		return "scp requires one local path and one [user@]host:<remote_path> endpoint"
 	case "cli.err.scp_download_symlink_policy":
@@ -241,6 +249,7 @@ func errorKeysCLI() []string {
 		"cli.err.missing_short_value",
 		"cli.err.missing_long_value",
 		"cli.err.help_no_value",
+		"cli.err.short_help_no_cluster",
 		"cli.err.unknown_short_flag",
 		"cli.err.unknown_long_flag",
 		"cli.err.unexpected_arg",
@@ -302,6 +311,9 @@ func errorKeysCLI() []string {
 		"cli.err.exec_privilege_conflict",
 		"cli.err.exec_plan_failed",
 		"cli.err.exec_selector_invalid",
+		"cli.err.exec.script_args_require_dash",
+		"cli.err.exec.pos_target_conflict_selector",
+		"cli.err.exec.symlink_policy_requires_file",
 		"cli.err.scp_endpoint_mismatch",
 		"cli.err.scp_download_symlink_policy",
 		"cli.err.scp_recursive_symlink_policy",

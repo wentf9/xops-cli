@@ -6,7 +6,10 @@
 //   - 所有导出类型与函数由父包 clikit 原样别名或薄包装重导出，保持对外 API 100% 不变。
 package optkit
 
-import "github.com/wentf9/xops-cli/internal/i18n"
+import (
+	"github.com/wentf9/xops-cli/internal/entry/cli/cliflag"
+	"github.com/wentf9/xops-cli/internal/i18n"
+)
 
 // 规范进程退出码常量，与父包 clikit 保持逐一一致。
 const (
@@ -22,8 +25,8 @@ const (
 	ExitSignalBase = 128
 )
 
-// ErrUsage 为父包 clikit.ErrUsage 共享的不可变语法错误哨兵。
-var ErrUsage = i18n.Sentinel(i18n.KeyCLIUsage)
+// ErrUsage 跨包只读重导出 cliflag.ErrUsage，与父包 clikit.ErrUsage 共享唯一权威不可变语法错误哨兵。
+var ErrUsage = cliflag.ErrUsage
 
 // EnsureLocalizer 返回可用的不可变 Localizer；当 loc 为 nil 或无效时从内置词库回退英文。
 func EnsureLocalizer(loc *i18n.Localizer) *i18n.Localizer {

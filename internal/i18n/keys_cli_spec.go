@@ -144,6 +144,7 @@ const (
 	KeyCLIMissingShortValue      domi18n.MessageID = "cli.err.missing_short_value"       // 短选项缺少参数值
 	KeyCLIMissingLongValue       domi18n.MessageID = "cli.err.missing_long_value"        // 长选项缺少参数值
 	KeyCLIHelpNoValue            domi18n.MessageID = "cli.err.help_no_value"             // --help 不接受参数值
+	KeyCLIShortHelpNoCluster     domi18n.MessageID = "cli.err.short_help_no_cluster"     // 独立 -h 禁止与其他短标志混写
 	KeyCLIUnknownShortFlag       domi18n.MessageID = "cli.err.unknown_short_flag"        // 未知短选项
 	KeyCLIUnknownLongFlag        domi18n.MessageID = "cli.err.unknown_long_flag"         // 未知长选项或参数
 	KeyCLIUnexpectedArg          domi18n.MessageID = "cli.err.unexpected_arg"            // 多余位置参数
@@ -209,6 +210,9 @@ const (
 	KeyCLIExecPrivilegeConflict               domi18n.MessageID = "cli.err.exec_privilege_conflict"              // --privilege 与 --sudo/--su/--doas 冲突
 	KeyCLIExecPlanFailed                      domi18n.MessageID = "cli.err.exec_plan_failed"                     // 构造 CommandPlan 失败
 	KeyCLIExecSelectorInvalid                 domi18n.MessageID = "cli.err.exec_selector_invalid"                // 目标选择器非法
+	KeyCLIExecScriptArgsRequireDash           domi18n.MessageID = "cli.err.exec.script_args_require_dash"        // --shell 脚本参数必须置于 '--' 之后
+	KeyCLIExecPosTargetConflictSelector       domi18n.MessageID = "cli.err.exec.pos_target_conflict_selector"    // 位置目标参数与包含型批量选择器互斥
+	KeyCLIExecSymlinkPolicyRequiresFile       domi18n.MessageID = "cli.err.exec.symlink_policy_requires_file"    // --symlink-policy 仅可与 --shell <file> 配合使用
 	KeyCLISCPEndpointMismatch                 domi18n.MessageID = "cli.err.scp_endpoint_mismatch"                // scp 源与目标须一端本地一端远端
 	KeyCLISCPDownloadSymlinkPolicy            domi18n.MessageID = "cli.err.scp_download_symlink_policy"          // scp 下载软链策略受限
 	KeyCLISCPRecursiveSymlinkPolicy           domi18n.MessageID = "cli.err.scp_recursive_symlink_policy"         // 递归上传软链策略受限
