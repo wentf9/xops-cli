@@ -98,7 +98,7 @@ type ipQueryStep struct {
 // LookupIP 按显式查询计划解析 IP 地址：
 //   - 若原始主机名命中权威分流 routes，则锁定权威路由并严格失败关闭，不展开 search_domains 且绝不泄漏公网/系统 DNS；
 //   - 若为非根锚定（无尾点 '.'）单标签主机且配置了 search_domains，按 [host+"."+dom..., host] 顺序优先解析内部搜索域；
-//   - 其余情况按「全局 servers → 系统 DNS（fallback_to_system）」解析，所有外层循环均以调用方 ctx.Err() 作为终止守卫。
+//   - 其余情况按「全局 servers → 系统 DNS（fallback_to_system）」解析，所有外层循环均以调用方取消与截止时间守卫（callerContextErr）作为终止边界。
 func (r *Resolver) LookupIP(ctx context.Context, host string, family option.AddressFamily) (z ports.DNSIPResult, err error) {
 	q, err := r.prepareHostQuery(ctx, host)
 	if err != nil {
@@ -149,14 +149,14 @@ func (r *Resolver) buildIPQueryPlan(q preparedHost) []ipQueryStep {
 func (r *Resolver) executeIPQueryPlan(ctx context.Context, steps []ipQueryStep, family option.AddressFamily) (z ports.DNSIPResult, err error) {
 	var lastErr error
 	for _, step := range steps {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		res, cErr := r.executeIPQueryStep(ctx, step, family)
 		if cErr == nil {
 			return res, nil
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		// 若候选命中权威分流路由且发生非 ErrNotFound 故障（超时/SERVFAIL/损坏报文），立即失败关闭停止推进，防泄漏至公网/系统 DNS。
@@ -184,7 +184,7 @@ func (r *Resolver) executeIPQueryStep(ctx context.Context, step ipQueryStep, fam
 		if sErr == nil || !r.cfg.FallbackToSystem() {
 			return res, sErr
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 	} else if !r.cfg.FallbackToSystem() {
@@ -221,7 +221,7 @@ func (r *Resolver) lookupIPOnServers(
 ) (z ports.DNSIPResult, err error) {
 	var lastErr error
 	for _, srv := range servers {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		addrs, qErr := r.queryServerIPs(ctx, srv, host, family)
@@ -234,7 +234,7 @@ func (r *Resolver) lookupIPOnServers(
 			}
 			return ports.NewDNSIPResult(addrs, meta)
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		if qErr != nil && !errors.Is(qErr, ports.ErrNotFound) {
@@ -279,7 +279,7 @@ func (r *Resolver) queryDualFamilyOnServer(ctx context.Context, srv domdns.Serve
 	if len(merged) > 0 {
 		return merged, nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := callerContextErr(ctx); ctxErr != nil {
 		return nil, ctxErr
 	}
 	if err4 != nil && !errors.Is(err4, ports.ErrNotFound) {
@@ -325,6 +325,9 @@ func (r *Resolver) querySingleFamilyOnServer(ctx context.Context, srv domdns.Ser
 }
 
 func (r *Resolver) lookupIPSystem(ctx context.Context, host string, family option.AddressFamily) (z ports.DNSIPResult, err error) {
+	if ctxErr := callerContextErr(ctx); ctxErr != nil {
+		return z, ctxErr
+	}
 	network := "ip"
 	switch family {
 	case option.AddressFamilyInet:

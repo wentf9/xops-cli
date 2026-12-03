@@ -34,19 +34,7 @@ type tuiAntiErasureObserver struct {
 	*engine.Engine
 	mu          sync.Mutex
 	savedNodeID string
-	loadedCh    chan struct{}
 	savedCh     chan struct{}
-}
-
-func (o *tuiAntiErasureObserver) GetInventorySnapshot(ctx context.Context, req engine.InventoryQueryRequest) (engine.InventorySnapshot, error) {
-	snap, err := o.Engine.GetInventorySnapshot(ctx, req)
-	if err == nil {
-		select {
-		case o.loadedCh <- struct{}{}:
-		default:
-		}
-	}
-	return snap, err
 }
 
 func (o *tuiAntiErasureObserver) UpsertManagedNodeBundle(ctx context.Context, req engine.UpsertManagedNodeBundleRequest) (engine.MutationResult, error) {
@@ -67,6 +55,43 @@ func (o *tuiAntiErasureObserver) SavedNodeID() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.savedNodeID
+}
+
+// tuiOutputObserver 为无头 tui.Run 提供并发安全的渲染输出观测缓冲，以事件驱动屏障等待真实 View 帧落出（零 time.Sleep）。
+type tuiOutputObserver struct {
+	mu       sync.Mutex
+	buf      strings.Builder
+	notifyCh chan struct{}
+}
+
+func (o *tuiOutputObserver) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	n, err := o.buf.Write(p)
+	o.mu.Unlock()
+	select {
+	case o.notifyCh <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (o *tuiOutputObserver) waitContains(t *testing.T, needle string, timeout time.Duration, label string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		o.mu.Lock()
+		matched := strings.Contains(o.buf.String(), needle)
+		o.mu.Unlock()
+		if matched {
+			return
+		}
+		select {
+		case <-o.notifyCh:
+		case <-timer.C:
+			t.Fatalf("等待 %s 超时（未在 TUI 渲染输出中观测到 %q）", label, needle)
+		}
+	}
 }
 
 // TestADR021_AntiErasure_RotateDoctorEnrollAndTUIE2E 覆盖 R-B6 全仓防静默擦除清单 #2/#3/#4/#5/#9：
@@ -409,29 +434,28 @@ func assertAntiErasureStep4And5Enrolls(
 
 func assertAntiErasureStep9TUINodeFormEdit(t *testing.T, ctx context.Context, eng *engine.Engine, xopsHome pathalg.LocalDir, exp antiErasureExpectation) {
 	t.Helper()
-	obs := &tuiAntiErasureObserver{
-		Engine:   eng,
-		loadedCh: make(chan struct{}, 8),
-		savedCh:  make(chan struct{}, 4),
-	}
+	obs := &tuiAntiErasureObserver{Engine: eng, savedCh: make(chan struct{}, 4)}
+	outObs := &tuiOutputObserver{notifyCh: make(chan struct{}, 1)}
 
 	// 驱动真实 tui.Run 对列表中带 Profiles+SyncSource+PrivilegePasswordRef 的 node-sync 打开编辑表单并提交保存：
-	// 节点列表按 NodeID 升序为 [bastion-old, node-pending, node-sync]，按两次 j 定位至 node-sync -> e 打开表单 -> Enter 提交。
+	// 启用无头确定性渲染（TERM=dumb + NO_COLOR=1）并以真实 View 输出为同步屏障，消除后台加载与 Update 消费间的时序竞态。
 	extMsgs := make(chan tea.Msg, 32)
 	runErrCh := make(chan error, 1)
 
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			runErrCh <- tui.Run(tCtx, tui.Config{
-				Engine: obs, Output: io.Discard, DisableInput: true, DisableRenderer: true,
-				DisableAltScreen: true, DisableSignalHandler: true, ExternalMsgs: extMsgs,
+				Engine: obs, Output: outObs, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
+				InitialWidth: 120, InitialHeight: 40, ExternalMsgs: extMsgs,
 			})
 			return nil
 		}); gErr != nil {
 			return gErr
 		}
-		driveTUIEditNodeSyncAndWait(t, obs, extMsgs)
-		extMsgs <- tea.KeyPressMsg{Code: 'q', Text: "q"}
+		driveTUIEditNodeSyncAndWait(t, obs, outObs, extMsgs)
+		// 使用 ctrl+c 无条件退出，避免在 NodeMutationResultMsg 关闭表单前的窗口期吞掉 q 键。
+		extMsgs <- tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
 		close(extMsgs)
 		return nil
 	})
@@ -447,13 +471,16 @@ func assertAntiErasureStep9TUINodeFormEdit(t *testing.T, ctx context.Context, en
 	assertAntiErasureDiskInvariants(t, ctx, xopsHome, "step9_tui_node_form_merge", exp)
 }
 
-func driveTUIEditNodeSyncAndWait(t *testing.T, obs *tuiAntiErasureObserver, extMsgs chan<- tea.Msg) {
+func driveTUIEditNodeSyncAndWait(t *testing.T, obs *tuiAntiErasureObserver, outObs *tuiOutputObserver, extMsgs chan<- tea.Msg) {
 	t.Helper()
-	waitCh(t, obs.loadedCh, 5*time.Second, "TUI 首屏资产加载")
-	// 同步投递定位、打开编辑表单与确认提交按键，经通道等待真实 UpsertManagedNodeBundle 落盘完成。
+	// 屏障 1：等待渲染输出包含 node-sync，确认 InventoryLoadedMsg 已被 Bubble Tea Update 消费且首屏主机列表就绪。
+	outObs.waitContains(t, "node-sync", 8*time.Second, "TUI 首屏主机列表渲染")
+	// 节点列表按 NodeID 升序为 [bastion-old, node-pending, node-sync]，按两次 j 定位至 node-sync 后按 e 打开编辑弹窗。
 	extMsgs <- tea.KeyPressMsg{Code: 'j', Text: "j"}
 	extMsgs <- tea.KeyPressMsg{Code: 'j', Text: "j"}
 	extMsgs <- tea.KeyPressMsg{Code: 'e', Text: "e"}
+	// 屏障 2：等待节点编辑弹窗（目标 node-sync）完成渲染后再按 Enter 提交，杜绝任何平台调度抖动。
+	outObs.waitContains(t, "Edit Managed Node — node-sync", 8*time.Second, "TUI node-sync 编辑弹窗渲染")
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeyEnter}
 	waitCh(t, obs.savedCh, 8*time.Second, "TUI 编辑表单 UpsertManagedNodeBundle 保存")
 }

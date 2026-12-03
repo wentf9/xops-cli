@@ -34,7 +34,7 @@ func (r *Resolver) LookupCNAME(ctx context.Context, host string) (z ports.DNSCNA
 		if sErr == nil || !r.cfg.FallbackToSystem() {
 			return res, sErr
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 	} else if !r.cfg.FallbackToSystem() {
@@ -46,14 +46,14 @@ func (r *Resolver) LookupCNAME(ctx context.Context, host string) (z ports.DNSCNA
 func (r *Resolver) lookupCNAMEOnServers(ctx context.Context, host string, servers []domdns.ServerSpec, matchedRoute string) (z ports.DNSCNAMEResult, err error) {
 	var lastErr error
 	for _, srv := range servers {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		res, hit, qErr := r.queryCNAMEOnServer(ctx, srv, host, matchedRoute)
 		if hit {
 			return res, nil
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		if qErr != nil && !errors.Is(qErr, ports.ErrNotFound) {
@@ -93,6 +93,9 @@ func (r *Resolver) queryCNAMEOnServer(ctx context.Context, srv domdns.ServerSpec
 }
 
 func (r *Resolver) lookupCNAMESystem(ctx context.Context, host string) (z ports.DNSCNAMEResult, err error) {
+	if ctxErr := callerContextErr(ctx); ctxErr != nil {
+		return z, ctxErr
+	}
 	raw, err := r.systemBackend.LookupCNAME(ctx, host)
 	if err != nil {
 		return z, mapSystemDNSError(ctx, err)
@@ -129,7 +132,7 @@ func (r *Resolver) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) 
 		if sErr == nil || !r.cfg.FallbackToSystem() {
 			return res, sErr
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 	} else if !r.cfg.FallbackToSystem() {
@@ -139,6 +142,9 @@ func (r *Resolver) LookupSSHFP(ctx context.Context, host netaddr.CanonicalHost) 
 }
 
 func (r *Resolver) lookupSSHFPSystem(ctx context.Context, name string) (z ports.DNSSSHFPResult, err error) {
+	if ctxErr := callerContextErr(ctx); ctxErr != nil {
+		return z, ctxErr
+	}
 	sysCfg, err := loadSystemDNSConfigOS(ctx, r.opFS)
 	if err != nil {
 		if errors.Is(err, ports.ErrNotFound) {
@@ -161,14 +167,14 @@ func (r *Resolver) lookupSSHFPOnServers(
 ) (z ports.DNSSSHFPResult, err error) {
 	var lastErr error
 	for _, srv := range servers {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		recs, qErr := r.querySSHFPChainOnServer(ctx, srv, host, trustADFn(srv))
 		if qErr == nil {
 			return buildSSHFPHitResult(src, srv, host, matchedRoute, recs)
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := callerContextErr(ctx); ctxErr != nil {
 			return z, ctxErr
 		}
 		// 统一 NXDOMAIN（ErrNotFound）语义：继续探测后续服务器并在全量未命中时返回 ErrNotFound 以触发系统回退。
@@ -233,7 +239,7 @@ func (r *Resolver) checkOpen(ctx context.Context) error {
 	if ctx == nil {
 		return ports.ErrNilContext
 	}
-	return ctx.Err()
+	return callerContextErr(ctx)
 }
 
 type preparedHost struct {
@@ -316,7 +322,7 @@ func filterSystemAddrs(addrs []netip.Addr, family option.AddressFamily) []netip.
 }
 
 func mapSystemDNSError(ctx context.Context, err error) error {
-	if cErr := ctx.Err(); cErr != nil {
+	if cErr := callerContextErr(ctx); cErr != nil {
 		return cErr
 	}
 	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok && dnsErr.IsNotFound {

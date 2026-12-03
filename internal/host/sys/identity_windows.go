@@ -11,6 +11,9 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
+// lookupLocalIdentityOS 查询 Windows 本机主机名、归一化用户名、SID 与主目录；
+// 对 user.Current().Username 与 %USERNAME% 统一经 normalizeWindowsLocalUser 剥离 DOMAIN\ 前缀，
+// 避免下游 option.ParseUsername 因反斜杠拒绝 Windows 本机默认用户名。
 func lookupLocalIdentityOS() (ports.LocalIdentityInfo, error) {
 	host, err := os.Hostname()
 	if err != nil {
@@ -18,13 +21,13 @@ func lookupLocalIdentityOS() (ports.LocalIdentityInfo, error) {
 	}
 	var username, uid, home string
 	if cur, uErr := user.Current(); uErr == nil && cur != nil {
-		username = strings.TrimSpace(cur.Username)
+		username = normalizeWindowsLocalUser(cur.Username)
 		uid = strings.TrimSpace(cur.Uid)
 		home = strings.TrimSpace(cur.HomeDir)
 	}
 	if username == "" {
 		if envUser, ok := os.LookupEnv("USERNAME"); ok {
-			username = strings.TrimSpace(envUser)
+			username = normalizeWindowsLocalUser(envUser)
 		}
 	}
 	if home == "" {

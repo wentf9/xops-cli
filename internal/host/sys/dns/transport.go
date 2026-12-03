@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"time"
 
 	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -62,7 +63,7 @@ func cloneTLSConfig(base *tls.Config, serverName string) *tls.Config {
 
 // exchangeDNS 在单台服务器上执行指定协议的 DNS 报文交互；
 // 每次尝试生成独立随机 txid 并隔离单次尝试超时 tryCtx 与调用方 ctx 生命周期：
-// 若调用方 ctx 已取消/超时直接返回 ctx.Err()；若仅单次尝试超时则返回包装 ports.ErrDialFailed 的
+// 若调用方 ctx 已取消或已到达截止时间直接返回调用方上下文错误；若仅单次尝试超时则返回包装 ports.ErrDialFailed 的
 // 非 DeadlineExceeded 尝试错误，使上层多服务器故障切换与 fallback_to_system 正常推进。
 // 非 SSHFP 查询若遇到 FORMERR/NOTIMP 则自动降级无 EDNS0 重试一次。
 func (r *Resolver) exchangeDNS(
@@ -71,17 +72,23 @@ func (r *Resolver) exchangeDNS(
 	qname string,
 	qtype uint16,
 ) (parsedDNSMessage, error) {
+	if outerErr := callerContextErr(ctx); outerErr != nil {
+		return parsedDNSMessage{}, outerErr
+	}
 	tryCtx, cancel := context.WithTimeout(ctx, r.cfg.Timeout().Std())
 	defer cancel()
 
 	msg, err := r.exchangeSingleMode(tryCtx, srv, qname, qtype, true)
 	if err == nil && qtype != dnsTypeSSHFP && (msg.rcode == dnsRcodeFormErr || msg.rcode == dnsRcodeNotImp) {
+		if outerErr := callerContextErr(ctx); outerErr != nil {
+			return parsedDNSMessage{}, outerErr
+		}
 		retryMsg, retryErr := r.exchangeSingleMode(tryCtx, srv, qname, qtype, false)
 		if retryErr == nil {
 			retryMsg.ad = false // 无 EDNS0 DO=1 响应严禁信任 AD
 			return retryMsg, nil
 		}
-		if outerErr := ctx.Err(); outerErr != nil {
+		if outerErr := callerContextErr(ctx); outerErr != nil {
 			return parsedDNSMessage{}, outerErr
 		}
 	}
@@ -91,13 +98,14 @@ func (r *Resolver) exchangeDNS(
 	return msg, nil
 }
 
-// mapAttemptError 将单次尝试超时（tryCtx 过期但外层 ctx 未取消）收敛为非 DeadlineExceeded 的
-// ports.ErrDialFailed，避免外层故障切换与系统回退被误判为调用方整体超时而提前中断。
+// mapAttemptError 将单次尝试超时（tryCtx 过期但外层 ctx 未取消且未到达截止时间）收敛为非 DeadlineExceeded 的
+// ports.ErrDialFailed，避免外层故障切换与系统回退被误判为调用方整体超时而提前中断；
+// 若外层 ctx 已取消或已过截止时间（含 netpoll 定时器先于 context 取消回调唤醒的竞态窗口），立即透传调用方上下文错误。
 func mapAttemptError(outerCtx, tryCtx context.Context, err error) error {
-	if outerErr := outerCtx.Err(); outerErr != nil {
+	if outerErr := callerContextErr(outerCtx); outerErr != nil {
 		return outerErr
 	}
-	if tryCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+	if callerContextErr(tryCtx) != nil || errors.Is(err, context.DeadlineExceeded) {
 		return domi18n.EF(ports.ErrDialFailed, domi18n.KeyCommonTimeout)
 	}
 	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
@@ -157,6 +165,9 @@ func (r *Resolver) exchangeUDPWithTCPFallback(
 	msg, err := parseDNSResponse(raw, txid, qname, qtype, true)
 	if err != nil || !msg.truncated {
 		return msg, err
+	}
+	if cErr := callerContextErr(ctx); cErr != nil {
+		return parsedDNSMessage{}, cErr
 	}
 	// UDP 收到 TC=1 截断时自动生成新 txid 经 TCP 重试，且 TCP 响应严禁再次截断。
 	tcpTxID, err := r.nextTxID()
@@ -304,8 +315,25 @@ func bindContextClose(ctx context.Context, conn net.Conn) func() {
 	}
 }
 
+// callerContextErr 检查上下文是否已取消或已到达截止时间。
+// 当 conn.SetDeadline(dl) 与 context.WithTimeout 共用截止时间 dl 时，netpoll 定时器可能先于
+// context 取消回调唤醒并返回 i/o timeout；在 ctx.Err() 尚为 nil 时基于单调时钟核验 ctx.Deadline()，
+// 确保调用方截止时间到达后立即返回 context.DeadlineExceeded，绝不继续切上游或回退系统 DNS。
+func callerContextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func mapCancelOrErr(ctx context.Context, err error) error {
-	if cErr := ctx.Err(); cErr != nil {
+	if cErr := callerContextErr(ctx); cErr != nil {
 		return cErr
 	}
 	return err
