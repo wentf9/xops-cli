@@ -24,14 +24,15 @@ const (
 	maxAuditTargetParamBytes = 128
 )
 
-// BuildNodesResolveGateRequest 校验 nodes.resolve 目标并绑定已归约的规范 NodeID 或歧义候选集合：
-//   - 当 candidateNodeIDs 非空时，主 NodeID 置空并绑定全部合法候选至 NodeIDs（Parameters/ScopeSummary 绝不泄露候选清单）；
-//   - 当目标既无候选集合又不满足 security.IsValidNodeID（超 128 字节或含空白/控制字符）时，
-//     使用安全有界占位 NodeID "invalid-target" 与脱敏截断参数送入 Gate，保证探测行为必经审计；
-//   - 正常托管/别名/端点目标绑定规范 NodeID，杜绝别名/端点/Host 别名绕过 guardrail.node_overrides。
+// BuildNodesResolveGateRequest 校验 nodes.resolve 目标并绑定已归约的规范 NodeID 或授权策略主体集合：
+//   - resolvedOK == true 时写入 target 与 resolved_node_id，ScopeSummary="resolve target "+boundNode（多策略主体 AdHoc 同步填充 NodeIDs）；
+//   - resolvedOK == false（失败/歧义/离线反查路径）恒仅写入 {"target": safeTarget} 且 ScopeSummary="resolve target "+safeTarget
+//     （绝不泄露 resolved_node_id 或候选清单，保持零存在性预言机）；
+//   - 当目标既无合法策略主体又不符合 security.IsValidNodeID 时，以安全有界占位 "invalid-target" 送入 Gate 审计。
 func BuildNodesResolveGateRequest(
 	rawTarget, canonicalNodeID string,
 	candidateNodeIDs []string,
+	resolvedOK bool,
 	qReq ucinv.QueryRequest,
 ) (gate.GateRequest[security.CapInspect], error) {
 	zero := toolutil.ZeroVal[gate.GateRequest[security.CapInspect]]()
@@ -46,18 +47,23 @@ func BuildNodesResolveGateRequest(
 		Tool:       protocol.ToolNameNodes,
 		Action:     "resolve",
 	}
-	scopeSummary := ""
+	var boundNode string
 	if len(validCands) > 0 {
 		spec.NodeIDs = validCands
-		spec.Parameters = map[string]string{"target": safeTarget}
-		scopeSummary = "resolve target " + safeTarget
+		if trimmedCanon := strings.TrimSpace(canonicalNodeID); trimmedCanon != "" {
+			boundNode = normalizeBoundNodeID(trimmedCanon, target)
+			spec.NodeID = boundNode
+		}
 	} else {
-		boundNode := normalizeBoundNodeID(canonicalNodeID, target)
+		boundNode = normalizeBoundNodeID(canonicalNodeID, target)
 		spec.NodeID = boundNode
-		spec.Parameters = map[string]string{"target": safeTarget, "resolved_node_id": boundNode}
-		scopeSummary = "resolve target " + boundNode
 	}
-	return buildInspectGateRequest(spec, scopeSummary, qReq)
+	if resolvedOK && boundNode != "" {
+		spec.Parameters = map[string]string{"target": safeTarget, "resolved_node_id": boundNode}
+		return buildInspectGateRequest(spec, "resolve target "+boundNode, qReq)
+	}
+	spec.Parameters = map[string]string{"target": safeTarget}
+	return buildInspectGateRequest(spec, "resolve target "+safeTarget, qReq)
 }
 
 // BuildNodesGetNodeGateRequest 构造 nodes.get_node 的 CapInspect 门控请求，绑定归约后的规范 NodeID，

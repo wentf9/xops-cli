@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 
@@ -125,7 +126,11 @@ type playbookRunJSONEnvelope struct {
 
 func renderPlaybookRunResult(rt *clikit.Runtime, res engine.PlaybookRunResult, runErr error, jsonOut bool) int {
 	if !res.IsValid() {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, runErr)
+		exitCode := clikit.ExitGeneral
+		if errors.Is(runErr, engine.ErrInvalidRequest) {
+			exitCode = clikit.ExitUsage
+		}
+		return rt.Fail(exitCode, jsonOut, runErr)
 	}
 	loc := rt.Loc()
 	rep := res.Report()

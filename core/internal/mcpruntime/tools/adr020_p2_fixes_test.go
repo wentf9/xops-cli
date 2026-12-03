@@ -36,7 +36,7 @@ func assertClosedRegistryRejectsStartAndNoNursery(t *testing.T) {
 	h.reg.CloseEphemeralHandles(ctx)
 
 	th := mustTestTunnelHandle(t, h.rng, 1)
-	meta := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, target: "n1", nodeID: "n1", requestID: "req-closed"}
+	meta := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, target: "n1", targetBinding: mustTestManagedPolicyBinding(t, "n1"), requestID: "req-closed"}
 	if err := h.reg.registerForwardAndTTL(ctx, th, meta, 30, protocol.CallToolResult{}, nil); !errors.Is(err, ports.ErrClosed) {
 		t.Fatalf("关闭后 registerForwardAndTTL 期望 ErrClosed，实际=%v", err)
 	}
@@ -75,7 +75,7 @@ func assertStrictSafePolicyStillPublishesTTLBusEvent(t *testing.T) {
 	reg.mu.Lock()
 	reg.tunnelHandles[tok] = h
 	meta := &tunnelMetaRecord{
-		kind: toolutil.TunnelKindForward, handleToken: tok, target: "n1", nodeID: "n1",
+		kind: toolutil.TunnelKindForward, handleToken: tok, target: "n1", targetBinding: mustTestManagedPolicyBinding(t, "n1"),
 		traceID: toolutil.DeriveTunnelTTLTraceID(ctx, tok),
 	}
 	reg.tunnelMeta[tok] = meta

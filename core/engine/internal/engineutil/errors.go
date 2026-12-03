@@ -14,13 +14,10 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
 	ucauto "github.com/wentf9/xops-cli/core/internal/usecase/automation"
 	uccred "github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
-	ucobs "github.com/wentf9/xops-cli/core/internal/usecase/observability"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
-	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -74,6 +71,8 @@ var (
 	ErrUnsupported              = domi18n.Sentinel(domi18n.KeyEngineUnsupported)
 	ErrAmbiguousTarget          = ucinv.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = ucsess.ErrEscapeDisconnected
+	ErrNoTargets                = ucauto.ErrNoTargets
+	ErrAuditPostWrite           = ports.ErrAuditPostWrite
 )
 
 // ZeroVal 返回任意类型 T 的零值。
@@ -151,80 +150,52 @@ func ExtractRefConflictData(err error) (RefConflictData, bool) {
 	return RefConflictData{}, false
 }
 
-type engineErrRule struct{ src, pub error }
-
-func engineErrorRules() []engineErrRule {
-	return []engineErrRule{
-		{gate.ErrGateHalted, ErrEngineHalted}, {pool.ErrGateHalted, ErrEngineHalted}, {ports.ErrAuditHalted, ErrEngineHalted},
-		{gate.ErrReconcilerUnavailable, ErrReconcilerUnavailable},
-		{gate.ErrApprovalRequired, ErrApprovalRequired}, {gate.ErrApprovalRejected, ErrApprovalRejected},
-		{gate.ErrAuthorizationDenied, ErrAuthorizationDenied}, {ports.ErrPermissionDenied, ErrAuthorizationDenied},
-		{gate.ErrScopeEscalated, ErrScopeEscalated}, {ucsess.ErrEscalationScopeChanged, ErrScopeEscalated},
-		{ports.ErrVaultLocked, ErrVaultLocked}, {ports.ErrSecretNotFound, ErrSecretNotFound},
-		{ucinv.ErrVaultUnavailable, ErrVaultUnavailable}, {uccred.ErrVaultControlUnavailable, ErrVaultUnavailable},
-		{ports.ErrRevisionConflict, ErrRevisionConflict}, {ucinv.ErrImportConflict, ErrImportConflict},
-		{ucinv.ErrAssetStillReferenced, ErrStillReferenced}, {ucinv.ErrSecretStillReferenced, ErrStillReferenced}, {uccred.ErrSecretStillReferenced, ErrStillReferenced},
-		{ucinv.ErrUncertainDurability, ErrUncertainDurability}, {uccred.ErrUncertainDurability, ErrUncertainDurability}, {ucauto.ErrUncertainDurability, ErrUncertainDurability},
-		{ucinv.ErrCommitOutcomeUnknown, ErrOutcomeUnknown}, {ucinv.ErrEnrollmentUncertain, ErrOutcomeUnknown}, {uccred.ErrSagaUncertain, ErrOutcomeUnknown}, {uccred.ErrVaultConfigSyncFailed, ErrOutcomeUnknown},
-		{uctrans.ErrUncertainCommit, ErrOutcomeUnknown}, {ucauto.ErrUncertainOutcome, ErrOutcomeUnknown}, {ucobs.ErrUncertainOutcome, ErrOutcomeUnknown},
-		{ports.ErrNotFound, ErrNotFound}, {ucinv.ErrAssetNotFound, ErrNotFound}, {uctrans.ErrTransferNotFound, ErrNotFound},
-		{ports.ErrAlreadyExists, ErrAlreadyExists}, {ucinv.ErrAssetAlreadyExists, ErrAlreadyExists},
-		{ports.ErrAuthFailed, ErrAuthFailed}, {ports.ErrHostKeyUnknown, ErrHostKeyUnknown}, {ports.ErrHostKeyMismatch, ErrHostKeyMismatch},
-		{ports.ErrHostKeyRevoked, ErrHostKeyRevoked}, {ports.ErrDialFailed, ErrDialFailed},
-		{ports.ErrRemoteAnchorMismatch, ErrRemoteAnchorMismatch}, {ports.ErrRemoteIsDir, ErrRemoteIsDir}, {ports.ErrNotRegularFile, ErrNotRegularFile},
-		{uctrans.ErrPatchConflict, ErrPatchConflict}, {uctrans.ErrDigestMismatch, ErrDigestMismatch},
-		{ports.ErrSymlinkRejected, ErrSymlinkRejected}, {uctrans.ErrSymlinkPolicyDenied, ErrSymlinkRejected}, {ucauto.ErrSymlinkPolicyDenied, ErrSymlinkRejected}, {ucobs.ErrSymlinkPolicyDenied, ErrSymlinkRejected},
-		{ucsess.ErrControlMasterDisabled, ErrControlMasterDisabled}, {ports.ErrMuxUnavailable, ErrMuxUnavailable}, {ucsess.ErrMuxMasterUnavailable, ErrMuxUnavailable},
-		{pool.ErrHandleNotFound, ErrHandleNotFound}, {pool.ErrHandleRevoked, ErrHandleRevoked}, {pool.ErrLeaseRevoked, ErrHandleRevoked},
-		{ports.ErrInteractionUnavailable, ErrInteractionUnavailable}, {ucinv.ErrInteractionUnavailable, ErrInteractionUnavailable}, {uccred.ErrInteractionUnavailable, ErrInteractionUnavailable},
-		{ports.ErrInteractionCanceled, ErrInteractionCanceled},
-		{ports.ErrCorruptData, ErrCorruptData}, {uctrans.ErrCorruptJournal, ErrCorruptData}, {ports.ErrLimitExceeded, ErrLimitExceeded},
-		{ports.ErrUnsupported, ErrUnsupported}, {ucsess.ErrPortUnavailable, ErrUnsupported}, {uctrans.ErrOperatorReadUnavailable, ErrUnsupported},
-		{uccred.ErrVaultMaintenanceUnavailable, ErrUnsupported}, {uccred.ErrDoctorFixUnavailable, ErrUnsupported},
-		{uctrans.ErrScopedFSUnavailable, ErrUnsupported}, {uctrans.ErrJournalStoreUnavailable, ErrUnsupported}, {ucauto.ErrOperatorReadUnavailable, ErrUnsupported},
-		{ucauto.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrScopedFSUnavailable, ErrUnsupported}, {ucobs.ErrForwarderUnavailable, ErrUnsupported},
-		{ports.ErrInvalidArgument, ErrInvalidRequest}, {ports.ErrInvalidRevision, ErrInvalidRequest}, {ports.ErrInvalidTTYSize, ErrInvalidRequest},
-		{ucinv.ErrInvalidRequest, ErrInvalidRequest}, {ucinv.ErrInvalidTarget, ErrInvalidRequest}, {ucinv.ErrAmbiguousTarget, ErrInvalidRequest}, {uccred.ErrInvalidRequest, ErrInvalidRequest},
-		{ucsess.ErrInvalidRequest, ErrInvalidRequest}, {uctrans.ErrInvalidRequest, ErrInvalidRequest}, {ucauto.ErrInvalidRequest, ErrInvalidRequest},
-		{ucobs.ErrInvalidRequest, ErrInvalidRequest}, {ucobs.ErrInvalidGUIInput, ErrInvalidRequest}, {ucobs.ErrInvalidLogTarget, ErrInvalidRequest},
-	}
+type engineErrRule struct {
+	src         error
+	pub         error
+	preserveSrc bool // true 表示粗粒度上卷：仅绑定 pub 哨兵链而不加入 SuppressedSentinels，保留源中英文诊断文案
 }
 
 type engineErrGroup struct {
-	pub  error
-	srcs []error
+	pub        error
+	suppressed []error
 }
 
-func addEngineErrGroup(groups []engineErrGroup, pub, src error) []engineErrGroup {
+func addEngineErrGroup(groups []engineErrGroup, pub, src error, preserveSrc bool) []engineErrGroup {
 	for i := range groups {
 		if errors.Is(groups[i].pub, pub) {
-			if !slices.ContainsFunc(groups[i].srcs, func(s error) bool { return errors.Is(s, src) && errors.Is(src, s) }) {
-				groups[i].srcs = append(groups[i].srcs, src)
+			if !preserveSrc && !slices.ContainsFunc(groups[i].suppressed, func(s error) bool { return errors.Is(s, src) && errors.Is(src, s) }) {
+				groups[i].suppressed = append(groups[i].suppressed, src)
 			}
 			return groups
 		}
 	}
-	return append(groups, engineErrGroup{pub: pub, srcs: []error{src}})
+	var suppressed []error
+	if !preserveSrc {
+		suppressed = []error{src}
+	}
+	return append(groups, engineErrGroup{pub: pub, suppressed: suppressed})
 }
 
 // MapEngineError 按目标门面哨兵分组收集全部命中的底层源哨兵（保首次命中序），
-// 并逆序经 domi18n.WrapSentinel 封装以完整保留错误链与结构化无损折叠渲染。
+// 同义规则将源哨兵写入 SuppressedSentinels 消除重复头段，粗粒度上卷规则（preserveSrc=true）
+// 保留源哨兵完整中英文诊断文案并维持 enLoc.RenderError(err) == err.Error()。
 func MapEngineError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var groups []engineErrGroup
 	if ch, isCh := errors.AsType[*gate.ApprovalChallengeError](err); isCh && ch != nil && ch.IsValid() && !errors.Is(err, ErrApprovalRequired) {
-		groups = addEngineErrGroup(groups, ErrApprovalRequired, gate.ErrApprovalRequired)
+		groups = addEngineErrGroup(groups, ErrApprovalRequired, gate.ErrApprovalRequired, false)
 	}
 	for _, r := range engineErrorRules() {
 		if errors.Is(err, r.src) && !errors.Is(err, r.pub) {
-			groups = addEngineErrGroup(groups, r.pub, r.src)
+			groups = addEngineErrGroup(groups, r.pub, r.src, r.preserveSrc)
 		}
 	}
 	out := err
 	for i := len(groups) - 1; i >= 0; i-- {
-		out = domi18n.WrapSentinel(groups[i].pub, out, groups[i].srcs...)
+		out = domi18n.WrapSentinel(groups[i].pub, out, groups[i].suppressed...)
 	}
 	return out
 }

@@ -240,6 +240,8 @@ var (
 	ErrUnsupported              = engineutil.ErrUnsupported
 	ErrAmbiguousTarget          = engineutil.ErrAmbiguousTarget
 	ErrEscapeDisconnected       = engineutil.ErrEscapeDisconnected
+	ErrNoTargets                = engineutil.ErrNoTargets
+	ErrAuditPostWrite           = engineutil.ErrAuditPostWrite
 )
 
 func zeroVal[T any]() T                       { return engineutil.ZeroVal[T]() }

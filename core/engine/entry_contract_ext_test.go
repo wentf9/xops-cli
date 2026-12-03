@@ -340,6 +340,7 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		engine.ErrNotRegularFile, engine.ErrPatchConflict, engine.ErrDigestMismatch, engine.ErrSymlinkRejected,
 		engine.ErrCorruptData, engine.ErrLimitExceeded, engine.ErrUnsupported,
 		engine.ErrAmbiguousTarget, engine.ErrEscapeDisconnected,
+		engine.ErrNoTargets, engine.ErrAuditPostWrite,
 	}
 	assertEnumSet(t, "engine.Err*", sentinels...)
 	if ch, ok := engine.ExtractApprovalChallenge(nil); ok || ch.IsValid() {

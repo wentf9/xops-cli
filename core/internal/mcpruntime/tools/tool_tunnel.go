@@ -77,7 +77,7 @@ func (r *Registry) tunnelStartForward(
 	if sErr != nil {
 		return protocol.CallToolResult{}, sErr
 	}
-	return r.recordForwardStartResult(ctx, args.Target, resolved.NodeID(), reqID, ttlSec, info, lease)
+	return r.recordForwardStartResult(ctx, args.Target, resolved.PolicyBinding(), reqID, ttlSec, info, lease)
 }
 
 func (r *Registry) validateTunnelStartControls(args toolutil.TunnelArgs) (string, uint64, error) {
@@ -123,7 +123,7 @@ func (r *Registry) prepareForwardStart(
 }
 
 func (r *Registry) recordForwardStartResult(
-	ctx context.Context, target, nodeID, reqID string, ttlSec uint64, info ucsess.ForwardInfo, lease *tunnelIdemLease,
+	ctx context.Context, target string, targetBinding plan.TargetPolicyBinding, reqID string, ttlSec uint64, info ucsess.ForwardInfo, lease *tunnelIdemLease,
 ) (protocol.CallToolResult, error) {
 	createdAt, expiresAt, expiresStr := toolutil.ComputeTunnelTimestamps(r.clock, ttlSec)
 	specCopy := info.Spec()
@@ -133,7 +133,7 @@ func (r *Registry) recordForwardStartResult(
 		return protocol.CallToolResult{}, err
 	}
 	meta := &tunnelMetaRecord{
-		kind: toolutil.TunnelKindForward, target: target, nodeID: nodeID, spec: &specCopy,
+		kind: toolutil.TunnelKindForward, target: target, targetBinding: targetBinding, spec: &specCopy,
 		boundAddr: info.BoundAddr(), createdAt: createdAt, expiresAt: expiresAt, requestID: reqID,
 	}
 	if regErr := r.registerForwardAndTTL(ctx, info.Handle(), meta, ttlSec, res, lease); regErr != nil {
@@ -204,11 +204,11 @@ func (r *Registry) tunnelStartMux(
 	if sErr != nil {
 		return protocol.CallToolResult{}, sErr
 	}
-	return r.recordMuxStartResult(ctx, args.Target, resolved.NodeID(), reqID, ttlSec, info, lease)
+	return r.recordMuxStartResult(ctx, args.Target, resolved.PolicyBinding(), reqID, ttlSec, info, lease)
 }
 
 func (r *Registry) recordMuxStartResult(
-	ctx context.Context, target, nodeID, reqID string, ttlSec uint64, info ucsess.ControlMasterInfo, lease *tunnelIdemLease,
+	ctx context.Context, target string, targetBinding plan.TargetPolicyBinding, reqID string, ttlSec uint64, info ucsess.ControlMasterInfo, lease *tunnelIdemLease,
 ) (protocol.CallToolResult, error) {
 	createdAt, expiresAt, expiresStr := toolutil.ComputeTunnelTimestamps(r.clock, ttlSec)
 	h, hasHandle := info.Handle().Get()
@@ -224,7 +224,7 @@ func (r *Registry) recordMuxStartResult(
 		return protocol.CallToolResult{}, err
 	}
 	meta := &tunnelMetaRecord{
-		kind: toolutil.TunnelKindMux, target: target, nodeID: nodeID, socketPath: info.SocketPath().String(),
+		kind: toolutil.TunnelKindMux, target: target, targetBinding: targetBinding, socketPath: info.SocketPath().String(),
 		reusedExisting: info.ReusedExisting(), createdAt: createdAt, expiresAt: expiresAt, requestID: reqID,
 	}
 	if regErr := r.registerMuxAndTTL(ctx, hasHandle, h, meta, ttlSec, info.SocketPath().String(), res, lease); regErr != nil {

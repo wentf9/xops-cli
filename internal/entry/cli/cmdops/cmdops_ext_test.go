@@ -11,6 +11,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
@@ -316,5 +317,30 @@ func TestRunPlaybook_RejectsEmptyOrCommaOnlyTargets(t *testing.T) {
 		if stub.lastPlaybookReq.Playbook.IsValid() {
 			t.Fatalf("playbook %v 解析失败时严禁调用 RunPlaybook", flagArgs)
 		}
+	}
+}
+
+func TestRunPlaybook_InvalidResultExitCodeMapping(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	yamlDoc := "version: 2\nid: pb-err\nname: pb\non_error: fail_fast\ntarget:\n  all: true\nsteps:\n  - id: s1\n    name: s1\n    action:\n      kind: shell\n      command: echo hi\n"
+
+	// 1) 无效 PlaybookRunResult 且匹配 engine.ErrInvalidRequest（含 ErrNoTargets）必须返回 ExitUsage(2) 与 no_targets。
+	stubNoTargets := &opsStub{runPlaybookErr: domi18n.WrapSentinel(engine.ErrInvalidRequest, engine.ErrNoTargets)}
+	rtUsage, outUsage, _ := newOpsRuntime(stubNoTargets, yamlDoc)
+	code := cmdops.RunPlaybook(context.Background(), rtUsage, []string{"run", "--stdin", "--json"})
+	if code != clikit.ExitUsage {
+		t.Fatalf("Playbook ErrNoTargets 期望 ExitUsage(2)，实际=%d out=%q", code, outUsage.String())
+	}
+	var env clikit.ErrorEnvelope
+	if err := jsonv2.Unmarshal(outUsage.Bytes(), &env); err != nil || env.OK || env.ErrorCode != "no_targets" {
+		t.Fatalf("Playbook ErrNoTargets JSON 信封失配: err=%v env=%+v raw=%q", err, env, outUsage.String())
+	}
+
+	// 2) 非 ErrInvalidRequest 错误保持 ExitGeneral(1)。
+	stubGen := &opsStub{runPlaybookErr: engine.ErrDialFailed}
+	rtGen, outGen, _ := newOpsRuntime(stubGen, yamlDoc)
+	if code := cmdops.RunPlaybook(context.Background(), rtGen, []string{"run", "--stdin", "--json"}); code != clikit.ExitGeneral {
+		t.Fatalf("Playbook 通用运行错误期望 ExitGeneral(1)，实际=%d out=%q", code, outGen.String())
 	}
 }

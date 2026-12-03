@@ -2,6 +2,7 @@ package sshfmt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -93,7 +94,11 @@ func drainStreamOutput(
 // RenderBatchExecResult 按 JSON 或本地化文本模式渲染多节点批量执行报告，并返回对应退出码。
 func RenderBatchExecResult(rt *clikit.Runtime, rep engine.BatchExecReport, runErr error, jsonOut, streamed bool) int {
 	if !rep.IsValid() {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, runErr)
+		exitCode := clikit.ExitGeneral
+		if errors.Is(runErr, engine.ErrInvalidRequest) {
+			exitCode = clikit.ExitUsage
+		}
+		return rt.Fail(exitCode, jsonOut, runErr)
 	}
 	code := clikit.ExitOK
 	if runErr != nil || rep.FailedCount() > 0 || rep.UnknownCount() > 0 || rep.NotStartedCount() > 0 {

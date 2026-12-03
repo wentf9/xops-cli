@@ -3,7 +3,6 @@ package nodeops
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -144,7 +143,6 @@ func setDefaultIdentity(
 
 func parseDefaultIdentityTarget(rawID string, clearFlag bool) (algebraic.Option[inventory.IdentityID], error) {
 	hasRaw := rawID != ""
-	trimmed := strings.TrimSpace(rawID)
 	switch {
 	case clearFlag && hasRaw:
 		return algebraic.None[inventory.IdentityID](), domi18n.EF(
@@ -159,7 +157,7 @@ func parseDefaultIdentityTarget(rawID string, clearFlag bool) (algebraic.Option[
 			domi18n.Str("options", "identity_id, clear"),
 		)
 	}
-	id, err := inventory.ParseIdentityID(trimmed)
+	id, err := inventory.ParseIdentityID(rawID)
 	if err != nil {
 		return algebraic.None[inventory.IdentityID](), domi18n.WrapSentinel(protocol.ErrInvalidParams, err)
 	}

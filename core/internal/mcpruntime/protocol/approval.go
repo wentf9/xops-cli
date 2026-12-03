@@ -100,16 +100,28 @@ func classifyGateAndApprovalError(err error, msg string) (int, ToolErrorPayload,
 	return 0, ToolErrorPayload{}, false
 }
 
+func matchesAnyError(err error, targets ...error) bool {
+	for _, target := range targets {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func isAuthorizationFailure(err error) bool {
-	return errors.Is(err, gate.ErrAuthorizationDenied) ||
-		errors.Is(err, gate.ErrApprovalRequired) ||
-		errors.Is(err, gate.ErrApprovalRejected) ||
-		errors.Is(err, gate.ErrApprovalExpired) ||
-		errors.Is(err, gate.ErrApprovalReplayed) ||
-		errors.Is(err, gate.ErrApprovalMismatch) ||
-		errors.Is(err, gate.ErrApprovalInvalidated) ||
-		errors.Is(err, gate.ErrScopeEscalated) ||
-		errors.Is(err, gate.ErrPendingLimitExceeded)
+	return matchesAnyError(err,
+		gate.ErrAuthorizationDenied,
+		gate.ErrApprovalRequired,
+		gate.ErrApprovalRejected,
+		gate.ErrApprovalExpired,
+		gate.ErrApprovalReplayed,
+		gate.ErrApprovalMismatch,
+		gate.ErrApprovalInvalidated,
+		gate.ErrScopeEscalated,
+		gate.ErrPendingLimitExceeded,
+		ucsess.ErrEscalationScopeChanged,
+	)
 }
 
 func classifyUncertainError(err error, msg string) (int, ToolErrorPayload, bool) {
@@ -118,15 +130,17 @@ func classifyUncertainError(err error, msg string) (int, ToolErrorPayload, bool)
 		return CodeUncertainOutcome, ToolErrorPayload{
 			Code: "transfer_uncertain_commit", Message: msg, Uncertain: true,
 		}, true
-	case errors.Is(err, ErrOutcomeUnknown) ||
-		errors.Is(err, ucauto.ErrUncertainOutcome) ||
-		errors.Is(err, ucauto.ErrUncertainDurability) ||
-		errors.Is(err, ucobs.ErrUncertainOutcome) ||
-		errors.Is(err, ucinv.ErrUncertainDurability) ||
-		errors.Is(err, ucinv.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, uccred.ErrUncertainDurability) ||
-		errors.Is(err, uccred.ErrSagaUncertain) ||
-		errors.Is(err, ucinv.ErrEnrollmentUncertain):
+	case matchesAnyError(err,
+		ErrOutcomeUnknown,
+		ucauto.ErrUncertainOutcome,
+		ucauto.ErrUncertainDurability,
+		ucobs.ErrUncertainOutcome,
+		ucinv.ErrUncertainDurability,
+		ucinv.ErrCommitOutcomeUnknown,
+		uccred.ErrUncertainDurability,
+		uccred.ErrSagaUncertain,
+		ucinv.ErrEnrollmentUncertain,
+	):
 		return CodeUncertainOutcome, ToolErrorPayload{
 			Code: "uncertain_outcome", Message: msg, Uncertain: true,
 		}, true
@@ -143,20 +157,26 @@ func classifyDomainAndPortError(err error, msg string) (int, ToolErrorPayload) {
 		return CodeInvalidParams, ToolErrorPayload{Code: "invalid_chunk_offset", Message: msg}
 	case errors.Is(err, fsm.ErrTransferSizeExceeded):
 		return CodeInvalidParams, ToolErrorPayload{Code: "transfer_size_exceeded", Message: msg}
+	case errors.Is(err, ucauto.ErrNoTargets):
+		return CodeInvalidParams, ToolErrorPayload{Code: "no_targets", Message: msg}
 	case isInvalidParamsError(err):
 		return CodeInvalidParams, ToolErrorPayload{Code: "invalid_params", Message: msg}
 	case errors.Is(err, ErrToolNotFound):
 		return CodeMethodNotFound, ToolErrorPayload{Code: "tool_not_found", Message: msg}
-	case errors.Is(err, uctrans.ErrPatchConflict):
+	case matchesAnyError(err, uctrans.ErrPatchConflict, uctrans.ErrPatchNoMatch, uctrans.ErrPatchAmbiguous):
 		return CodeInvalidState, ToolErrorPayload{Code: "patch_conflict", Message: msg}
 	case errors.Is(err, uctrans.ErrDigestMismatch):
 		return CodeInvalidState, ToolErrorPayload{Code: "digest_mismatch", Message: msg}
 	case isInvalidStateError(err):
 		return CodeInvalidState, ToolErrorPayload{Code: "invalid_state", Message: msg}
-	case errors.Is(err, uctrans.ErrSymlinkPolicyDenied):
+	case matchesAnyError(err,
+		uctrans.ErrSymlinkPolicyDenied,
+		ucauto.ErrSymlinkPolicyDenied,
+		ucobs.ErrSymlinkPolicyDenied,
+		ports.ErrSymlinkRejected,
+	):
 		return CodeAuthorizationDenied, ToolErrorPayload{Code: "symlink_policy_denied", Message: msg}
-	case errors.Is(err, uctrans.ErrOperatorReadUnavailable) ||
-		errors.Is(err, ucauto.ErrOperatorReadUnavailable):
+	case matchesAnyError(err, uctrans.ErrOperatorReadUnavailable, ucauto.ErrOperatorReadUnavailable):
 		return CodeAuthorizationDenied, ToolErrorPayload{Code: "sandbox_policy_denied", Message: msg}
 	default:
 		return CodeInternalError, ToolErrorPayload{Code: "execution_error", Message: msg}
@@ -164,28 +184,40 @@ func classifyDomainAndPortError(err error, msg string) (int, ToolErrorPayload) {
 }
 
 func isInvalidParamsError(err error) bool {
-	return errors.Is(err, ErrInvalidParams) ||
-		errors.Is(err, ErrInvalidApproval) ||
-		errors.Is(err, ErrInvalidJSONRPC) ||
-		errors.Is(err, ErrInvalidMCPMessage) ||
-		errors.Is(err, ports.ErrInvalidArgument) ||
-		errors.Is(err, ucinv.ErrInvalidRequest) ||
-		errors.Is(err, ucinv.ErrInvalidTarget) ||
-		errors.Is(err, ucinv.ErrAmbiguousTarget) ||
-		errors.Is(err, ucsess.ErrInvalidRequest) ||
-		errors.Is(err, uctrans.ErrInvalidRequest) ||
-		errors.Is(err, ucauto.ErrInvalidRequest) ||
-		errors.Is(err, ucobs.ErrInvalidRequest) ||
-		errors.Is(err, ucobs.ErrInvalidGUIInput)
+	return matchesAnyError(err,
+		ErrInvalidParams,
+		ErrInvalidApproval,
+		ErrInvalidJSONRPC,
+		ErrInvalidMCPMessage,
+		ports.ErrInvalidArgument,
+		ucinv.ErrInvalidRequest,
+		ucinv.ErrInvalidTarget,
+		ucinv.ErrAmbiguousTarget,
+		ucinv.ErrMissingUsername,
+		ucinv.ErrProxyJumpCycle,
+		ucinv.ErrProxyJumpDepthExceeded,
+		ucinv.ErrUnsupportedOrigin,
+		ucinv.ErrUnknownImportFormat,
+		ucsess.ErrInvalidRequest,
+		uctrans.ErrInvalidRequest,
+		uctrans.ErrTransferHandleMismatch,
+		ucauto.ErrInvalidRequest,
+		ucauto.ErrTemplateRender,
+		ucobs.ErrInvalidRequest,
+		ucobs.ErrInvalidGUIInput,
+		ucobs.ErrInvalidLogTarget,
+	)
 }
 
 func isInvalidStateError(err error) bool {
-	return errors.Is(err, ports.ErrNotFound) ||
-		errors.Is(err, ucinv.ErrAssetNotFound) ||
-		errors.Is(err, uctrans.ErrTransferNotFound) ||
-		errors.Is(err, ucsess.ErrPTYClosed) ||
-		errors.Is(err, fsm.ErrIllegalTransition) ||
-		errors.Is(err, uctrans.ErrCorruptJournal)
+	return matchesAnyError(err,
+		ports.ErrNotFound,
+		ucinv.ErrAssetNotFound,
+		uctrans.ErrTransferNotFound,
+		ucsess.ErrPTYClosed,
+		fsm.ErrIllegalTransition,
+		uctrans.ErrCorruptJournal,
+	)
 }
 
 // SanitizeErrorMessage 对外暴露统一的提示注入净化与长度截断函数，供 MCP 传输层脱敏错误输出。

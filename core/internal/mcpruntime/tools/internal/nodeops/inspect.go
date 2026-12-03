@@ -53,10 +53,9 @@ func Inspect(
 
 // resolveAuthorized 将 MCP nodes.resolve 收口进 gate.WithAuthorized[CapInspect]：
 //   - 先查 IsHalted() 阻断熔断后越权只读探测；
-//   - 离线预解析一次（覆盖 NodeID / Node.Aliases / Host.ID / Host.Aliases / Endpoint），以规范 NodeID 绑定门控；
-//   - 预解析命中歧义错误时绑定全部候选 NodeIDs（主 NodeID 置空，不泄露候选清单，任一候选被拒即 fail-closed）；
-//   - 其余报错若可离线归约至托管节点规范 ID 则绑定规范 ID；非法或超长目标仍经安全占位 ID 进 Gate 审计；
-//   - 闭包直接返回同一离线快照或原始错误（零 TOCTOU、零存在性预言机）。
+//   - 离线预解析一次（覆盖 NodeID / Node.Aliases / Host.ID / Host.Aliases / Endpoint），成功路径直接消费 TargetPolicyBinding；
+//   - 预解析失败时优先提取歧义候选，否则经 ResolveTargetAuthSubjectsOffline 按四态（ManagedSingle / ManagedMultiple / NonManaged / Invalid）绑定授权主体；
+//   - 失败与歧义路径严禁在 Parameters/ScopeSummary 中写入 resolved_node_id 或候选清单，保持零存在性预言机与零 TOCTOU。
 func resolveAuthorized(
 	ctx context.Context,
 	inv *ucinv.Service,
@@ -76,8 +75,9 @@ func resolveAuthorized(
 		return protocol.CallToolResult{}, domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "target"))
 	}
 	preResolved, preErr := resolveFn(ctx, trimmed, option.UnsetOptionLayer())
+	resolvedOK := preErr == nil && preResolved.IsValid()
 	authNodeID, authNodeIDs := resolveAuthBinding(ctx, inv, trimmed, preResolved, preErr)
-	gReq, err := BuildNodesResolveGateRequest(trimmed, authNodeID, authNodeIDs, qReq)
+	gReq, err := BuildNodesResolveGateRequest(trimmed, authNodeID, authNodeIDs, resolvedOK, qReq)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -97,18 +97,41 @@ func resolveAuthBinding(
 	preErr error,
 ) (string, []string) {
 	if preErr == nil && preResolved.IsValid() {
-		return preResolved.NodeID(), nil
+		return resolveSuccessAuthBinding(preResolved)
 	}
 	if cands, ok := ucinv.AmbiguousTargetCandidates(preErr); ok && len(cands) > 0 {
 		return "", cands
 	}
-	if canon, ok, err := inv.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, trimmed); err == nil && ok {
-		return canon, nil
+	return resolveOfflineAuthBinding(inv.ResolveTargetAuthSubjectsOffline(ctx, trimmed))
+}
+
+func resolveSuccessAuthBinding(preResolved ucinv.ResolvedTarget) (string, []string) {
+	tb := preResolved.PolicyBinding()
+	if !tb.IsValid() {
+		return preResolved.NodeID(), nil
 	}
-	if alt := ExtractTargetAliasCandidate(trimmed); alt != "" && alt != trimmed {
-		if canon, ok, err := inv.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, alt); err == nil && ok {
-			return canon, nil
+	if tb.Origin() == option.OriginManaged {
+		return tb.SlotID(), nil
+	}
+	if gateIDs := tb.GateNodeIDs(); len(gateIDs) > 0 {
+		return tb.SlotID(), gateIDs
+	}
+	return tb.SlotID(), nil
+}
+
+func resolveOfflineAuthBinding(authRes resolver.TargetAuthResolution) (string, []string) {
+	switch authRes.Kind() {
+	case resolver.TargetAuthSubjectManagedSingle:
+		return authRes.PrimaryID(), nil
+	case resolver.TargetAuthSubjectManagedMultiple:
+		return "", authRes.Subjects()
+	case resolver.TargetAuthSubjectNonManaged:
+		subs := authRes.Subjects()
+		if len(subs) == 1 && subs[0] == authRes.PrimaryID() {
+			return authRes.PrimaryID(), nil
 		}
+		return authRes.PrimaryID(), subs
+	default:
+		return invalidTargetNodePlaceholder, nil
 	}
-	return trimmed, nil
 }

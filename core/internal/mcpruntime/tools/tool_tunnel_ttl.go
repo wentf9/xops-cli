@@ -37,7 +37,7 @@ type tunnelMetaRecord struct {
 	kind           string
 	handleToken    string
 	target         string
-	nodeID         string
+	targetBinding  plan.TargetPolicyBinding
 	spec           *ports.ForwardSpec
 	boundAddr      string
 	socketPath     string
@@ -267,7 +267,7 @@ func (r *Registry) scheduleTunnelTTLLocked(meta *tunnelMetaRecord, ttlSec uint64
 	}
 	stopCh := make(chan struct{})
 	meta.ttlStopCh = stopCh
-	kind, tok, reqID, nodeID, tid := meta.kind, meta.handleToken, meta.requestID, meta.nodeID, meta.traceID
+	kind, tok, reqID, targetBinding, tid := meta.kind, meta.handleToken, meta.requestID, meta.targetBinding, meta.traceID
 	// 同步注册定时器，确保返回前已在真实时钟或 SimClock 上完成挂表，消除调度竞态。
 	timer := r.clock.NewTimer(time.Duration(ttlSec) * time.Second)
 	if err := r.ttlNursery.Go(func(nCtx context.Context) error {
@@ -278,7 +278,7 @@ func (r *Registry) scheduleTunnelTTLLocked(meta *tunnelMetaRecord, ttlSec uint64
 		case <-stopCh:
 			return nil
 		case <-timer.C():
-			r.expireTunnelHandle(nCtx, kind, tok, reqID, nodeID, ttlSec, tid)
+			r.expireTunnelHandle(nCtx, kind, tok, reqID, targetBinding, ttlSec, tid)
 			return nil
 		}
 	}); err != nil {
@@ -290,7 +290,8 @@ func (r *Registry) scheduleTunnelTTLLocked(meta *tunnelMetaRecord, ttlSec uint64
 
 func (r *Registry) expireTunnelHandle(
 	ctx context.Context,
-	kind, tok, reqID, nodeID string,
+	kind, tok, reqID string,
+	targetBinding plan.TargetPolicyBinding,
 	ttlSec uint64,
 	origTraceID security.TraceID,
 ) {
@@ -327,7 +328,7 @@ func (r *Registry) expireTunnelHandle(
 		return
 	}
 	toolutil.StopExpiredTunnelSession(ctx, r.session, hasFwd, fwdH, hasMux, muxH)
-	toolutil.RecordTunnelTTLExpiry(ctx, r.gate, r.bus, r.clock, func() uint64 { return r.diagSeq.Add(1) }, kind, tok, nodeID, ttlSec, origTraceID)
+	toolutil.RecordTunnelTTLExpiry(ctx, r.gate, r.bus, r.clock, func() uint64 { return r.diagSeq.Add(1) }, kind, tok, targetBinding, ttlSec, origTraceID)
 }
 
 // detachTunnelTimersLocked 取消全部活跃隧道 TTL 定时器并将活跃幂等记录标记为终态关闭，

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
@@ -205,7 +206,12 @@ func runOpStream[T any](e *Engine, ctx context.Context, stream *events.Operation
 		return zeroVal[T](), err
 	}
 	defer cleanup()
-	return mapRes(fn(runCtx))
+	v, runErr := fn(runCtx)
+	mapped := mapEngineError(runErr)
+	if mapped != nil && e.gate.IsHalted() && errors.Is(mapped, ports.ErrAuditPostWrite) && !errors.Is(mapped, ErrEngineHalted) {
+		mapped = domi18n.WrapSentinel(ErrEngineHalted, mapped)
+	}
+	return v, mapped
 }
 
 //xops:syncclosure

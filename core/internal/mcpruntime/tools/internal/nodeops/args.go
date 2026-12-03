@@ -95,7 +95,7 @@ func rewriteAssetPayloadIDAndAliases(
 		return raw, nil
 	}
 	rawID := extractRawObjectID(obj)
-	if rawID == "" {
+	if rawID == "" || strings.TrimSpace(rawID) != rawID {
 		return raw, nil
 	}
 	canon, ok, err := resolveFn(rawID)
@@ -129,7 +129,7 @@ func extractRawObjectID(obj map[string]jsontext.Value) string {
 	if err := jsonv2.Unmarshal([]byte(idVal), &rawID); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(rawID)
+	return rawID
 }
 
 func stripCanonicalAliasJSON(raw jsontext.Value, canon string) jsontext.Value {
@@ -155,18 +155,4 @@ func stripCanonicalAliasJSON(raw jsontext.Value, canon string) jsontext.Value {
 		return raw
 	}
 	return jsontext.Value(enc)
-}
-
-// ExtractTargetAliasCandidate 从目标输入剥离可选 managed: 命名空间前缀与 user@ 覆写前缀，
-// 供预解析失败后离线补查托管节点规范 ID。
-func ExtractTargetAliasCandidate(trimmed string) string {
-	s := trimmed
-	const managedPrefix = "managed:"
-	if len(s) >= len(managedPrefix) && strings.EqualFold(s[:len(managedPrefix)], managedPrefix) {
-		s = strings.TrimSpace(s[len(managedPrefix):])
-	}
-	if _, after, hasAt := strings.Cut(s, "@"); hasAt && strings.TrimSpace(after) != "" {
-		s = strings.TrimSpace(after)
-	}
-	return s
 }

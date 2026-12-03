@@ -101,3 +101,25 @@ func TestSSHConfigDump_Exactly52KeysWithoutCanonicalize(t *testing.T) {
 		t.Fatalf("port 期望 [2222]，实际=%v", got)
 	}
 }
+
+func TestRenderBatchExecResult_InvalidReportExitCodeMapping(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var stdout, stderr bytes.Buffer
+	rt := &clikit.Runtime{Stdout: &stdout, Stderr: &stderr}
+	var zeroRep engine.BatchExecReport
+
+	// 1) 无效报告且匹配 engine.ErrInvalidRequest（含 ErrNoTargets 上卷）必须返回 ExitUsage(2) 且 JSON 输出 no_targets。
+	noTargetsErr := i18n.WrapSentinel(engine.ErrInvalidRequest, engine.ErrNoTargets)
+	code := sshfmt.RenderBatchExecResult(rt, zeroRep, noTargetsErr, true, false)
+	if code != clikit.ExitUsage || !strings.Contains(stdout.String(), `"error_code":"no_targets"`) {
+		t.Fatalf("ErrNoTargets 批量执行无效报告期望 ExitUsage(2) + no_targets，实际 code=%d stdout=%q", code, stdout.String())
+	}
+
+	// 2) 非 ErrInvalidRequest 通用错误保持 ExitGeneral(1)。
+	stdout.Reset()
+	stderr.Reset()
+	if code := sshfmt.RenderBatchExecResult(rt, zeroRep, engine.ErrDialFailed, true, false); code != clikit.ExitGeneral {
+		t.Fatalf("通用错误期望 ExitGeneral(1)，实际=%d", code)
+	}
+}

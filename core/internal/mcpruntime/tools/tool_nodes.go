@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"encoding/json/jsontext"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -246,15 +245,23 @@ func (r *Registry) nodesRename(ctx context.Context, args nodesArgs, risk algebra
 }
 
 func (r *Registry) resolveMCPNodeID(ctx context.Context, raw string) (inventory.NodeID, error) {
-	if canon, ok, err := r.inventory.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, raw); err == nil && ok {
+	parsed, err := inventory.ParseNodeID(raw)
+	if err != nil {
+		return toolutil.ZeroVal[inventory.NodeID](), err
+	}
+	if canon, ok, rErr := r.inventory.ResolveAssetCanonicalID(ctx, resolver.AssetKindNode, raw); rErr == nil && ok {
 		return inventory.ParseNodeID(canon)
 	}
-	return inventory.ParseNodeID(strings.TrimSpace(raw))
+	return parsed, nil
 }
 
 func (r *Registry) resolveMCPHostID(ctx context.Context, raw string) (inventory.HostID, error) {
-	if canon, ok, err := r.inventory.ResolveAssetCanonicalID(ctx, resolver.AssetKindHost, raw); err == nil && ok {
+	parsed, err := inventory.ParseHostID(raw)
+	if err != nil {
+		return toolutil.ZeroVal[inventory.HostID](), err
+	}
+	if canon, ok, rErr := r.inventory.ResolveAssetCanonicalID(ctx, resolver.AssetKindHost, raw); rErr == nil && ok {
 		return inventory.ParseHostID(canon)
 	}
-	return inventory.ParseHostID(strings.TrimSpace(raw))
+	return parsed, nil
 }

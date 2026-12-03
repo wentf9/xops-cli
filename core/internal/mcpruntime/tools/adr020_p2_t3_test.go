@@ -15,6 +15,8 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -319,6 +321,30 @@ func assertTunnelTTLExpireAudited(t *testing.T, entries []ports.AuditEntry) {
 	t.Fatal("TTL 到期必须向 AuditSink 写入 CapTunnel ttl_expire 审计记录")
 }
 
+func mustTestManagedPolicyBinding(t *testing.T, nodeID string) plan.TargetPolicyBinding {
+	t.Helper()
+	ep, err := netaddr.ParseEndpoint("10.0.0.1:22")
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	unset := option.UnsetOptionLayer()
+	pol, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset, unset, unset, unset)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy: %v", err)
+	}
+	user, _ := option.ParseUsername("ops")
+	auth, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	hop, err := plan.NewHopSpecFromAuth(0, nodeID, user, auth, pol)
+	if err != nil {
+		t.Fatalf("NewHopSpecFromAuth: %v", err)
+	}
+	tb, err := plan.DeriveTargetPolicyBindingFromHop(nodeID, hop)
+	if err != nil {
+		t.Fatalf("DeriveTargetPolicyBindingFromHop: %v", err)
+	}
+	return tb
+}
+
 func TestP2T3_TunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	h := newP2ToolHarness(t, false)
@@ -335,11 +361,12 @@ func TestP2T3_TunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
 	}
 	tok := fwdH.String()
 	now := h.clk.Now().UTC()
+	n1Binding := mustTestManagedPolicyBinding(t, "n1")
 
 	h.reg.mu.Lock()
 	h.reg.tunnelHandles[tok] = fwdH
 	meta := &tunnelMetaRecord{
-		kind: toolutil.TunnelKindForward, handleToken: tok, target: "n1", nodeID: "n1",
+		kind: toolutil.TunnelKindForward, handleToken: tok, target: "n1", targetBinding: n1Binding,
 		spec: &spec, boundAddr: "127.0.0.1:8080", createdAt: now, expiresAt: now.Add(30 * time.Second),
 		requestID: "req-ttl-1",
 	}
@@ -372,7 +399,7 @@ func TestP2T3_TunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
 	fwdH2 := mustTestTunnelHandle(t, h.rng, 2)
 	h.reg.mu.Lock()
 	h.reg.tunnelHandles[fwdH2.String()] = fwdH2
-	meta2 := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, handleToken: fwdH2.String(), target: "n1", nodeID: "n1"}
+	meta2 := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, handleToken: fwdH2.String(), target: "n1", targetBinding: n1Binding}
 	h.reg.tunnelMeta[fwdH2.String()] = meta2
 	if err := h.reg.scheduleTunnelTTLLocked(meta2, 3600); err != nil {
 		h.reg.mu.Unlock()

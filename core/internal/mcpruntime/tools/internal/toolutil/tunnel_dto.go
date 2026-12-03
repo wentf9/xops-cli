@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -143,13 +144,18 @@ func FormatOptionalUTC(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-// BuildTunnelTTLExpireGateRequest 构造隧道 TTL 到期回收的 CapTunnel / RiskSafe 审计门控请求。
-func BuildTunnelTTLExpireGateRequest(kind, tok, nodeID string, ttlSec uint64) (gate.GateRequest[security.CapTunnel], error) {
+// BuildTunnelTTLExpireGateRequest 构造隧道 TTL 到期回收的 CapTunnel / RiskSafe 审计门控请求，
+// 透传不可变 TargetPolicyBinding 的 SlotID 与 GateNodeIDs() 以防止非 22 端口/大写域名绕过 node_overrides。
+func BuildTunnelTTLExpireGateRequest(kind, tok string, targetBinding plan.TargetPolicyBinding, ttlSec uint64) (gate.GateRequest[security.CapTunnel], error) {
+	if !targetBinding.IsValid() {
+		return ZeroVal[gate.GateRequest[security.CapTunnel]](), domi18n.EF(protocol.ErrInvalidParams, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "target_binding"))
+	}
 	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
 		Capability: security.CapabilityKindOf[security.CapTunnel](),
 		Tool:       protocol.ToolNameTunnel,
 		Action:     "ttl_expire",
-		NodeID:     nodeID,
+		NodeID:     targetBinding.SlotID(),
+		NodeIDs:    targetBinding.GateNodeIDs(),
 		Parameters: map[string]string{
 			"kind":         kind,
 			"handle_token": tok,
@@ -197,13 +203,13 @@ func BuildTunnelTTLExpiredEvent(
 	})
 }
 
-// CanAutoRecordTunnelTTLAudit 判断给定门控策略对 nodeID 的 RiskSafe TTL 清理记录是否可直接放行（无需交互审批且不被拒绝）；
-// 当策略要求对 RiskSafe 或该节点审批时返回 false，避免后台 TTL 清理制造孤儿 pending approval challenge 或阻塞诊断事件发射。
-func CanAutoRecordTunnelTTLAudit(pol gate.GuardrailPolicy, nodeID string) bool {
-	if !pol.IsValid() {
+// CanAutoRecordTunnelTTLAudit 判断给定门控策略对 targetBinding 全部策略主体的 RiskSafe TTL 清理记录是否可直接放行（无需交互审批且不被拒绝）；
+// 任一主体命中拒绝/审批或绑定无效时返回 false，避免后台 TTL 清理制造孤儿 pending approval challenge 或绕过 node_overrides。
+func CanAutoRecordTunnelTTLAudit(pol gate.GuardrailPolicy, targetBinding plan.TargetPolicyBinding) bool {
+	if !pol.IsValid() || !targetBinding.IsValid() {
 		return false
 	}
-	switch pol.NodeOverrides().EvaluateNode(pol.ApprovalThreshold(), security.RiskSafe, nodeID).(type) {
+	switch pol.NodeOverrides().EvaluateBatch(pol.ApprovalThreshold(), security.RiskSafe, targetBinding.PolicySubjects()...).(type) {
 	case *security.DecisionAllow:
 		return true
 	case *security.DecisionNeedApproval, *security.DecisionDeny:
@@ -244,20 +250,21 @@ func StopExpiredTunnelSession(
 	}
 }
 
-// RecordTunnelTTLExpiry 在策略允许免审批时补记 CapTunnel ttl_expire 审计，并无条件向 SystemBus 发射 tunnel_ttl_expired 诊断事件。
+// RecordTunnelTTLExpiry 在策略允许免审批时补记 CapTunnel ttl_expire 审计（绑定完整策略主体），并无条件向 SystemBus 发射 tunnel_ttl_expired 诊断事件。
 func RecordTunnelTTLExpiry(
 	ctx context.Context,
 	g gate.Authorizer,
 	bus *events.SystemBus,
 	clk ports.Clock,
 	nextSeq func() uint64,
-	kind, tok, nodeID string,
+	kind, tok string,
+	targetBinding plan.TargetPolicyBinding,
 	ttlSec uint64,
 	origTraceID security.TraceID,
 ) {
 	emitTID := origTraceID
-	if CanAutoRecordTunnelTTLAudit(g.Policy(), nodeID) {
-		if gReq, err := BuildTunnelTTLExpireGateRequest(kind, tok, nodeID, ttlSec); err == nil {
+	if CanAutoRecordTunnelTTLAudit(g.Policy(), targetBinding) {
+		if gReq, err := BuildTunnelTTLExpireGateRequest(kind, tok, targetBinding, ttlSec); err == nil {
 			_ = gate.WithAuthorized[security.CapTunnel](ctx, g, gReq, func(_ context.Context, auth gate.Authorized[security.CapTunnel]) error {
 				if auth.TraceID().IsValid() {
 					emitTID = auth.TraceID()
@@ -272,7 +279,7 @@ func RecordTunnelTTLExpiry(
 	if !emitTID.IsValid() {
 		emitTID = DeriveTunnelTTLTraceID(ctx, tok)
 	}
-	if ev, evErr := BuildTunnelTTLExpiredEvent(emitTID, clk.Now(), nextSeq(), kind, tok, nodeID, ttlSec); evErr == nil {
+	if ev, evErr := BuildTunnelTTLExpiredEvent(emitTID, clk.Now(), nextSeq(), kind, tok, targetBinding.SlotID(), ttlSec); evErr == nil {
 		_ = bus.Publish(ev)
 	}
 }
