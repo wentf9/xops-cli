@@ -164,6 +164,15 @@ func (s *scriptedSession) Start(ctx context.Context, cmd execution.CommandPlan, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// PlanKindScript 载荷必须由 Start 经 cmd.StdinPayload() 唯一消费，严格拒绝调用方通过 streams.Stdin 重复传入。
+	if payload, hasScript := cmd.StdinPayload(); hasScript {
+		if streams.Stdin != nil {
+			return ports.ErrInvalidArgument
+		}
+		s.cmd, s.streams = cmd, streams
+		s.stdin = []byte(payload)
+		return nil
+	}
 	s.cmd, s.streams = cmd, streams
 	if streams.Stdin != nil {
 		var err error

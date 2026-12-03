@@ -96,6 +96,9 @@ func (s *Service) Exec(ctx context.Context, req ExecRequest) (execution.Executio
 	if err := sessplan.ValidateScriptTTY(effCmd, sessplan.TTYMode(req.RequestTTY)); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_script_tty", err), err
 	}
+	if err := sessplan.ValidateScriptStdin(effCmd, req.Stdin != nil); err != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_script_stdin", err), err
+	}
 	return s.executeSession(ctx, sessionRunSpec{
 		plan: req.Plan, command: algebraic.Some(effCmd), action: "exec", nodeID: req.NodeID, term: req.Term,
 		stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY,

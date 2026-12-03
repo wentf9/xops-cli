@@ -138,10 +138,15 @@ type ExecStreams struct {
 // RemoteSession 表示单条 SSH 通道上建立的远端命令或交互式 Shell 会话（隔离 x/crypto/ssh.Session）。
 // StdinPipe / StdoutPipe / StderrPipe 须在 Start / StartShell 前获取且分别与非空 ExecStreams.{Stdin,Stdout,Stderr} 互斥，
 // 支撑 TerminalHandle.Relay 双向流中继与 sshnet/priv 随机 -p 提权握手（含 PROTOCOL.mux v4）。
+// PlanKindScript 独占远端标准输入契约（ADR-022 R-B1/R-B8）：当 cmd.StdinPayload() 为真时，
+// Start 唯一消费 cmd.StdinPayload() 作为远端脚本源码输入，调用方严禁传入非空 streams.Stdin 或提前借出 StdinPipe()，
+// 否则 Start 须在启动前失败关闭返回 ErrInvalidArgument（严禁拼接未审计 userStdin）。
 type RemoteSession interface {
 	StdinPipe() (io.WriteCloser, error)
 	StdoutPipe() (io.Reader, error)
 	StderrPipe() (io.Reader, error)
+	// Start 启动不可变 CommandPlan 执行；对 PlanKindScript 独占消费 cmd.StdinPayload()，
+	// 遇非空 streams.Stdin 或已借出 StdinPipe() 必须失败关闭返回 ErrInvalidArgument。
 	Start(ctx context.Context, cmd execution.CommandPlan, streams ExecStreams) error
 	// StartShell 启动远端交互式 Shell 会话（可选 PTY 与环境变量统一由 streams.PTY / streams.Env 承载）。
 	StartShell(ctx context.Context, streams ExecStreams) error

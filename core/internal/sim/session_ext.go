@@ -89,7 +89,10 @@ func (p *SimPrivilegeEscalator) RunPrivileged(
 	streams ports.ExecStreams,
 ) (execution.ExecutionOutcome, error) {
 	passValid := password == nil || password.IsValid()
-	if err := p.check(ctx, "priv.run", opener != nil, req.IsValid(), passValid); err != nil {
+	// PlanKindScript 独占远端标准输入，严禁在打开会话前携带非空 streams.Stdin（与 sshnet/priv 契约对齐）。
+	_, hasScript := req.Command().StdinPayload()
+	scriptStdinOK := !hasScript || streams.Stdin == nil
+	if err := p.check(ctx, "priv.run", opener != nil, req.IsValid(), passValid, scriptStdinOK); err != nil {
 		return nil, err
 	}
 	var needPass bool
@@ -99,17 +102,8 @@ func (p *SimPrivilegeEscalator) RunPrivileged(
 		needPass, wantHash, customOut = p.requirePass, p.passHash, p.outcome
 		p.lastPromptPattern = req.PromptPattern()
 	})
-	if needPass {
-		if req.NonInteractive() || password == nil {
-			return nil, ports.ErrAuthFailed
-		}
-		gotHash, err := hashSecretBox(password)
-		if err != nil {
-			return nil, err
-		}
-		if subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) != 1 {
-			return nil, ports.ErrAuthFailed
-		}
+	if err := verifySimPrivPassword(needPass, req.NonInteractive(), wantHash, password); err != nil {
+		return nil, err
 	}
 	sess, err := opener.OpenSession(ctx)
 	if err != nil {
@@ -127,4 +121,27 @@ func (p *SimPrivilegeEscalator) RunPrivileged(
 		return customOut, nil
 	}
 	return out, nil
+}
+
+// verifySimPrivPassword 校验可选提权口令哈希（参数级 //xops:borrowed 静态审计零逃逸）。
+func verifySimPrivPassword(
+	needPass, nonInteractive bool,
+	wantHash [32]byte,
+	//xops:borrowed
+	password *secret.SecretBox,
+) error {
+	if !needPass {
+		return nil
+	}
+	if nonInteractive || password == nil {
+		return ports.ErrAuthFailed
+	}
+	gotHash, err := hashSecretBox(password)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) != 1 {
+		return ports.ErrAuthFailed
+	}
+	return nil
 }

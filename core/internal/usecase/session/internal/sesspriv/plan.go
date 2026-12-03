@@ -26,6 +26,7 @@ type PrivilegePlanInput struct {
 	PromptPassword    bool
 	LexicalScope      algebraic.Option[security.ScopeSnapshot]
 	RequestTTY        sessplan.TTYMode
+	HasStdin          bool
 	HasVault          bool
 	CanInteract       bool
 }
@@ -53,6 +54,9 @@ func ResolvePrivilegePlan(in PrivilegePlanInput) (ResolvedPrivilegePlan, error) 
 		return ResolvedPrivilegePlan{}, err
 	}
 	if err := sessplan.ValidateScriptTTY(resolved.Command, in.RequestTTY); err != nil {
+		return ResolvedPrivilegePlan{}, err
+	}
+	if err := sessplan.ValidateScriptStdin(resolved.Command, in.HasStdin); err != nil {
 		return ResolvedPrivilegePlan{}, err
 	}
 	if lex, ok := in.LexicalScope.Get(); ok && !lex.IsValid() {

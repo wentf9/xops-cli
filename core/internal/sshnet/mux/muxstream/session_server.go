@@ -21,6 +21,16 @@ type startedSessionIO struct {
 	stderrR io.Reader
 }
 
+// closeStdin 以 nil-safe 方式关闭按需创建的服务端标准输入管道两端（PlanKindScript 未建管道时为空操作）。
+func (ioSet startedSessionIO) closeStdin() {
+	if ioSet.stdinR != nil {
+		_ = ioSet.stdinR.Close()
+	}
+	if ioSet.stdinW != nil {
+		_ = ioSet.stdinW.Close()
+	}
+}
+
 // ServeSessionBridge 在服务端将单条 AF_UNIX 帧流桥接至上游 ports.RemoteSession，
 // 全程受 core/conc.Nursery 与 chanconn.RunWithAbortWatchdog 监督（0 裸 go，零泄漏）。
 func ServeSessionBridge(ctx context.Context, conn net.Conn, sess ports.RemoteSession) {
@@ -52,10 +62,7 @@ func ServeSessionBridgeWithPolicy(ctx context.Context, conn net.Conn, sess ports
 		GracefulHalfClose(conn, DefaultHalfCloseDrainTimeout)
 		return
 	}
-	defer func() {
-		_ = ioSet.stdinR.Close()
-		_ = ioSet.stdinW.Close()
-	}()
+	defer ioSet.closeStdin()
 	if err := fw.Write(SessMsgStarted, AppendStr(AppendU32(nil, 1), "")); err != nil {
 		return
 	}
@@ -68,27 +75,30 @@ func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, m
 	if err := FirstErr(e1, e2); err != nil {
 		return startedSessionIO{}, err
 	}
-	// 通过 io.Pipe 将复用 stdin 经 ExecStreams.Stdin 注入，兼顾普通命令、PlanKindScript、StartShell 与 StartSubsystem（避免 StdinPipe 冲突）；
-	// 同时将 inR 交由 runSessionPumps 统一托管关闭，确保远端进程不读 stdin 提前退出时绝不阻塞 stdinW.Write。
-	inR, inW := io.Pipe()
 	rd := NewReader(body)
-	var startErr error
+	var (
+		inR      *io.PipeReader
+		inW      *io.PipeWriter
+		startErr error
+	)
 	switch msgType {
 	case SessMsgStartExec:
-		startErr = startExecOnUpstream(ctx, sess, &rd, inR, resolveAgent)
+		inR, inW, startErr = startExecOnUpstream(ctx, sess, &rd, resolveAgent)
 	case SessMsgStartShell:
+		inR, inW = io.Pipe()
 		startErr = startShellOnUpstream(ctx, sess, &rd, inR, resolveAgent)
 	case SessMsgStartSubsystem:
+		inR, inW = io.Pipe()
 		startErr = startSubsystemOnUpstream(ctx, sess, &rd, inR, resolveAgent)
 	default:
 		startErr = domi18n.EF(ports.ErrCorruptData, domi18n.KeyMuxUnexpectedFrame, domi18n.Str("actual", fmt.Sprintf("%#x", msgType)), domi18n.Str("expected", "SessMsgStart"))
 	}
+	ioSet := startedSessionIO{stdinR: inR, stdinW: inW, stdoutR: stdoutR, stderrR: stderrR}
 	if startErr != nil {
-		_ = inR.Close()
-		_ = inW.Close()
+		ioSet.closeStdin()
 		return startedSessionIO{}, startErr
 	}
-	return startedSessionIO{stdinR: inR, stdinW: inW, stdoutR: stdoutR, stderrR: stderrR}, nil
+	return ioSet, nil
 }
 
 func decodeUpstreamStreams(rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) (ports.ExecStreams, error) {
@@ -110,20 +120,30 @@ func decodeUpstreamStreams(rd *Reader, inR io.Reader, resolveAgent SessionAgentR
 	return ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env, ForwardAgent: effAgent}, nil
 }
 
-func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
+func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, resolveAgent SessionAgentResolver) (*io.PipeReader, *io.PipeWriter, error) {
 	rawCmd, err := rd.ReadBytes()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	cmd, err := DecodeCommandPlan(rawCmd)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
+	// PlanKindScript 独占远端标准输入，严禁创建 io.Pipe()，并必须向 decodeUpstreamStreams 传入无类型 nil io.Reader（杜绝 Go typed-nil 陷阱）。
+	var (
+		inR      *io.PipeReader
+		inW      *io.PipeWriter
+		streamIn io.Reader
+	)
+	if _, hasScript := cmd.StdinPayload(); !hasScript {
+		inR, inW = io.Pipe()
+		streamIn = inR
+	}
+	streams, err := decodeUpstreamStreams(rd, streamIn, resolveAgent)
 	if err != nil {
-		return err
+		return inR, inW, err
 	}
-	return sess.Start(ctx, cmd, streams)
+	return inR, inW, sess.Start(ctx, cmd, streams)
 }
 
 func startShellOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
@@ -159,8 +179,7 @@ func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, se
 	_ = conc.RunScoped(sessCtx, func(wCtx context.Context, n *conc.Nursery) error {
 		_ = n.Go(func(c context.Context) error {
 			<-c.Done()
-			_ = ioSet.stdinR.Close()
-			_ = ioSet.stdinW.Close()
+			ioSet.closeStdin()
 			_ = sess.Close()
 			_ = conn.Close()
 			return nil
@@ -168,7 +187,11 @@ func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, se
 		clientReadDone := make(chan struct{})
 		_ = n.Go(func(c context.Context) error {
 			defer close(clientReadDone)
-			defer func() { _ = ioSet.stdinW.Close() }()
+			defer func() {
+				if ioSet.stdinW != nil {
+					_ = ioSet.stdinW.Close()
+				}
+			}()
 			pumpClientSessionFrames(c, conn, fw, sess, ioSet.stdinW, cancel)
 			return nil
 		})
@@ -187,7 +210,9 @@ func runSessionPumps(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, se
 		})
 		outcome, waitErr := sess.Wait(wCtx)
 		// 远端进程已退出，立即关闭 stdinR 以解阻任何仍在等待的 stdinW.Write（防快速退出命令不读 stdin 死锁）。
-		_ = ioSet.stdinR.Close()
+		if ioSet.stdinR != nil {
+			_ = ioSet.stdinR.Close()
+		}
 		// 优先无延迟等待上游自然关闭输出管道；若上游（如仿真 StartShell/StartSubsystem）仅在 Close 后释放管道，
 		// 在有界排空窗口后主动关闭上游会话防止永久死锁。
 		waitOutputDrain(wCtx, outDone, sess)
@@ -245,7 +270,7 @@ func pumpRemoteOutputFrames(fw *SyncFrameWriter, src io.Reader, dataType, eofTyp
 	}
 }
 
-func pumpClientSessionFrames(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, sess ports.RemoteSession, stdinW io.WriteCloser, cancel context.CancelFunc) {
+func pumpClientSessionFrames(ctx context.Context, conn net.Conn, fw *SyncFrameWriter, sess ports.RemoteSession, stdinW *io.PipeWriter, cancel context.CancelFunc) {
 	for {
 		msgType, body, err := ReadPacket(conn)
 		if err != nil {
@@ -259,17 +284,16 @@ func pumpClientSessionFrames(ctx context.Context, conn net.Conn, fw *SyncFrameWr
 	}
 }
 
-func handleSingleSessionFrame(ctx context.Context, fw *SyncFrameWriter, sess ports.RemoteSession, stdinW io.WriteCloser, msgType uint32, body []byte) (bool, error) {
+func handleSingleSessionFrame(ctx context.Context, fw *SyncFrameWriter, sess ports.RemoteSession, stdinW *io.PipeWriter, msgType uint32, body []byte) (bool, error) {
 	rd := NewReader(body)
 	switch msgType {
 	case SessMsgStdinData:
-		if data, err := rd.ReadBytes(); err != nil {
-			return false, err
-		} else if len(data) > 0 {
-			_, _ = stdinW.Write(data)
-		}
+		return handleSessionStdinDataFrame(sess, stdinW, &rd)
 	case SessMsgStdinEOF:
-		_ = stdinW.Close()
+		// PlanKindScript 会话未建立 stdin 管道（stdinW==nil），幂等忽略客户端兼容发出的 EOF 帧。
+		if stdinW != nil {
+			_ = stdinW.Close()
+		}
 	case SessMsgResizePTY:
 		handleSessionResizeFrame(ctx, fw, sess, &rd)
 	case SessMsgSignal:
@@ -278,6 +302,23 @@ func handleSingleSessionFrame(ctx context.Context, fw *SyncFrameWriter, sess por
 		_ = sess.Close()
 		return true, nil
 	}
+	return false, nil
+}
+
+func handleSessionStdinDataFrame(sess ports.RemoteSession, stdinW *io.PipeWriter, rd *Reader) (bool, error) {
+	data, err := rd.ReadBytes()
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		return false, nil
+	}
+	// PlanKindScript 会话独占远端标准输入（stdinW==nil），客户端强发非空数据帧须立即 fail-closed 终止会话。
+	if stdinW == nil {
+		_ = sess.Close()
+		return true, ports.ErrInvalidArgument
+	}
+	_, _ = stdinW.Write(data)
 	return false, nil
 }
 

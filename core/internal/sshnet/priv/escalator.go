@@ -78,6 +78,10 @@ func (e *Escalator) validateCall(
 	if ptyReq, ok := streams.PTY.Get(); ok && !ptyReq.IsValid() {
 		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PTYRequest"))
 	}
+	// PlanKindScript 独占远端标准输入，严禁在打开会话前携带非空 streams.Stdin（防止未审计脚本代码注入）。
+	if _, hasScript := req.Command().StdinPayload(); hasScript && streams.Stdin != nil {
+		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "PlanKindScript"), domi18n.Str("second", "Stdin"))
+	}
 	return nil
 }
 
@@ -259,14 +263,13 @@ func spawnWaitDriver(
 	})
 }
 
+// buildPostReadyStdin 构造提权就绪帧后的标准输入数据源；
+// PlanKindScript 独占远端标准输入（仅投递脚本载荷，非空 streams.Stdin 已在 validateCall 拦截，严禁 MultiReader 拼接）。
 func buildPostReadyStdin(scriptBody string, hasScript bool, userStdin io.Reader) io.Reader {
 	if !hasScript {
 		return userStdin
 	}
-	if userStdin == nil {
-		return strings.NewReader(scriptBody)
-	}
-	return io.MultiReader(strings.NewReader(scriptBody), userStdin)
+	return strings.NewReader(scriptBody)
 }
 
 func waitReadersOrCancel(ctx context.Context, readersDone <-chan struct{}) {

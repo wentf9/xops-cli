@@ -240,8 +240,8 @@ func (s *Session) Start(ctx context.Context, cmd execution.CommandPlan, streams 
 	if err != nil {
 		return domi18n.WrapSentinel(ports.ErrInvalidArgument, err)
 	}
-	stdinSrc := buildCommandStdinReader(cmd, streams.Stdin)
-	return s.launchSession(ctx, streams, cmd.MaxOutputBytes(), stdinSrc, true, func() error {
+	stdinSrc, hasScript := buildCommandStdinReader(cmd, streams.Stdin)
+	return s.launchSession(ctx, streams, cmd.MaxOutputBytes(), stdinSrc, hasScript, true, func() error {
 		return s.requestExecStart(rendered)
 	})
 }
@@ -251,7 +251,7 @@ func (s *Session) StartShell(ctx context.Context, streams ports.ExecStreams) err
 	if err := checkSessionStartArgs(ctx, streams); err != nil {
 		return err
 	}
-	return s.launchSession(ctx, streams, 0, streams.Stdin, false, func() error {
+	return s.launchSession(ctx, streams, 0, streams.Stdin, false, false, func() error {
 		return s.requestShellStart()
 	})
 }
@@ -264,7 +264,7 @@ func (s *Session) StartSubsystem(ctx context.Context, subsystem string, streams 
 	if !isValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
-	return s.launchSession(ctx, streams, 0, streams.Stdin, true, func() error {
+	return s.launchSession(ctx, streams, 0, streams.Stdin, false, true, func() error {
 		return s.requestSubsystemStart(subsystem)
 	})
 }
@@ -305,10 +305,10 @@ func (s *Session) launchSession(
 	streams ports.ExecStreams,
 	maxOutputBytes uint64,
 	stdinSrc io.Reader,
-	closeEmptyStdin bool,
+	hasScript, closeEmptyStdin bool,
 	startOp func() error,
 ) error {
-	inTaken, outTaken, errTaken, err := s.beginStart(streams, stdinSrc != nil)
+	inTaken, outTaken, errTaken, err := s.beginStart(streams, stdinSrc != nil, hasScript)
 	if err != nil {
 		return err
 	}
@@ -338,7 +338,7 @@ func (s *Session) launchSession(
 	return nil
 }
 
-func (s *Session) beginStart(streams ports.ExecStreams, hasStdinSrc bool) (inTaken, outTaken, errTaken bool, err error) {
+func (s *Session) beginStart(streams ports.ExecStreams, hasStdinSrc, hasScript bool) (inTaken, outTaken, errTaken bool, err error) {
 	if s == nil || !s.valid {
 		return false, false, false, ports.ErrClosed
 	}
@@ -348,6 +348,10 @@ func (s *Session) beginStart(streams ports.ExecStreams, hasStdinSrc bool) (inTak
 		return false, false, false, ports.ErrClosed
 	}
 	if s.starting || s.started.Load() {
+		return false, false, false, ports.ErrInvalidArgument
+	}
+	// PlanKindScript 独占远端标准输入，严禁携带非空 streams.Stdin 或与 StdinPipe 混用。
+	if hasScript && (streams.Stdin != nil || s.stdinPipeTaken) {
 		return false, false, false, ports.ErrInvalidArgument
 	}
 	if (s.stdinPipeTaken && hasStdinSrc) || (s.stdoutPipeTaken && streams.Stdout != nil) || (s.stderrPipeTaken && streams.Stderr != nil) {

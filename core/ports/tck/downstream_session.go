@@ -3,9 +3,11 @@ package tck
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -92,6 +94,7 @@ func RunPrivilegeEscalationSuite(t *testing.T, fx PrivilegeEscalationFixture) {
 				out, rErr := esc.RunPrivileged(ctx, opener, req, good, ports.ExecStreams{Stdout: &outBuf})
 				requireNoErr(t, rErr, "RunPrivileged(correct pass)")
 				requireTrue(t, out != nil && out.IsValid(), "RunPrivileged 须返回有效 ExecutionOutcome")
+				verifyPrivilegeScriptStdinContract(t, ctx, esc, opener, good)
 				return nil
 			}), "correct pass")
 			return
@@ -99,7 +102,40 @@ func RunPrivilegeEscalationSuite(t *testing.T, fx PrivilegeEscalationFixture) {
 		out, err := esc.RunPrivileged(ctx, opener, req, nil, ports.ExecStreams{})
 		requireNoErr(t, err, "RunPrivileged(passwordless)")
 		requireTrue(t, out != nil && out.IsValid(), "RunPrivileged 须返回有效 ExecutionOutcome")
+		verifyPrivilegeScriptStdinContract(t, ctx, esc, opener, nil)
 	})
+}
+
+// verifyPrivilegeScriptStdinContract 验证 ADR-022 R-B8 提权脚本独占 stdin 契约：
+// PlanKindScript 携带非空 streams.Stdin 必须返回 ErrInvalidArgument，Stdin: nil 正常执行完成。
+func verifyPrivilegeScriptStdinContract(
+	t *testing.T,
+	ctx context.Context,
+	esc ports.PrivilegeEscalationPort,
+	opener ports.SessionOpener,
+	//xops:borrowed
+	pass *secret.SecretBox,
+) {
+	t.Helper()
+	shProf, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeDisabled)
+	requireNoErr(t, err, "POSIXLaunchProfile(sh)")
+	scriptCmd, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindScript,
+		Profile: shProf,
+		Command: "echo tck-priv-script\n",
+	})
+	requireNoErr(t, err, "NewCommandPlan(priv script)")
+	scriptReq, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+		Method:  ports.PrivilegeMethodSudo,
+		Command: scriptCmd,
+	})
+	requireNoErr(t, err, "NewPrivilegeRequest(script)")
+	_, dupErr := esc.RunPrivileged(ctx, opener, scriptReq, pass, ports.ExecStreams{Stdin: strings.NewReader("extra")})
+	requireErrIs(t, dupErr, ports.ErrInvalidArgument, "PlanKindScript 提权携带非空 streams.Stdin 须返回 ErrInvalidArgument")
+	var outBuf bytes.Buffer
+	out, okErr := esc.RunPrivileged(ctx, opener, scriptReq, pass, ports.ExecStreams{Stdout: &outBuf})
+	requireNoErr(t, okErr, "RunPrivileged(script, Stdin=nil)")
+	requireTrue(t, out != nil && out.IsValid(), "RunPrivileged(script) 须返回有效 ExecutionOutcome")
 }
 
 // RunShellProbeSuite 验证 ShellProbePort 空参数拦截与已校验 LaunchProfile 产出契约。

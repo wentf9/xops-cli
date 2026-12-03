@@ -194,8 +194,11 @@ func (r PrivilegeRequest) Equal(o PrivilegeRequest) bool {
 // PrivilegeEscalationPort 定义远端提权执行（sudo/su/doas）出站端口（P3-T2 <-> P4-T1 sshnet/priv）。
 // 仅 sshnet/priv 与 sim 列入明文消费白名单；RunPrivileged 无回调参数，password 由 secretbox Rule 1
 // 与具体实现上的参数级 //xops:borrowed 共同强制零逃逸（严禁跨调用留存 opener 或 password）。
+// PlanKindScript 独占标准输入契约（ADR-022 R-B8）：当 req.Command().StdinPayload() 为真时，
+// 提权器在就绪帧后唯一投递脚本载荷，调用方严禁传入非空 streams.Stdin，否则须在 OpenSession 前返回 ErrInvalidArgument。
 type PrivilegeEscalationPort interface {
-	// RunPrivileged 通过 opener 打开远端会话并按 req 执行提权命令，流向 streams 并返回封闭 ExecutionOutcome。
+	// RunPrivileged 通过 opener 打开远端会话并按 req 执行提权命令，流向 streams 并返回封闭 ExecutionOutcome；
+	// 对 PlanKindScript 携带非空 streams.Stdin 必须在打开会话前失败关闭返回 ErrInvalidArgument。
 	RunPrivileged(ctx context.Context, opener SessionOpener, req PrivilegeRequest, password *secret.SecretBox, streams ExecStreams) (execution.ExecutionOutcome, error)
 }
 

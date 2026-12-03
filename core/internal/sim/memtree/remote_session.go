@@ -19,7 +19,7 @@ type SessionFaultConfig struct {
 	WaitErr  error
 }
 
-// RemoteSession 实现 ports.RemoteSession，支持前置管道获取及与 ExecStreams 互斥校验。
+// RemoteSession 实现 ports.RemoteSession，支持前置管道获取、与 ExecStreams 互斥校验及脚本载荷单次消费。
 //
 //xops:opaque
 //xops:failclosed
@@ -30,6 +30,8 @@ type RemoteSession struct {
 	initialized                       bool
 	started, closed                   atomic.Bool
 	stdinPipe, stdoutPipe, stderrPipe *StreamPipe
+	scriptStdin                       string
+	hasScriptStdin                    bool
 }
 
 // NewRemoteSession 构造绑定至底层连接探活回调与故障配置的纯内存远端会话。
@@ -79,6 +81,33 @@ func (s *RemoteSession) BeginStartLocked(streams ports.ExecStreams) error {
 	return nil
 }
 
+func (s *RemoteSession) beginExecLocked(streams ports.ExecStreams, scriptPayload string, hasScript bool) (*StreamPipe, *StreamPipe, error) {
+	if hasScript && s.stdinPipe != nil {
+		return nil, nil, ports.ErrInvalidArgument
+	}
+	if err := s.BeginStartLocked(streams); err != nil {
+		return nil, nil, err
+	}
+	if hasScript {
+		s.scriptStdin = scriptPayload
+		s.hasScriptStdin = true
+	}
+	return s.stdoutPipe, s.stderrPipe, nil
+}
+
+func (s *RemoteSession) emitConfiguredOutput(stdout io.Writer, outPipe, errPipe *StreamPipe) {
+	payload := cmp.Or(s.cfg.Output, "tck-ok\n")
+	if outPipe != nil {
+		_, _ = io.WriteString(outPipe, payload)
+		_ = outPipe.Close()
+	} else if stdout != nil {
+		_, _ = io.WriteString(stdout, payload)
+	}
+	if errPipe != nil {
+		_ = errPipe.Close()
+	}
+}
+
 func (s *RemoteSession) Start(ctx context.Context, cmd execution.CommandPlan, streams ports.ExecStreams) error {
 	if err := s.checkOpen(ctx, true); err != nil {
 		return err
@@ -89,24 +118,34 @@ func (s *RemoteSession) Start(ctx context.Context, cmd execution.CommandPlan, st
 	if !cmd.IsValid() {
 		return ports.ErrInvalidArgument
 	}
+	scriptPayload, hasScript := cmd.StdinPayload()
+	// PlanKindScript 的脚本载荷必须由 Start 经 cmd.StdinPayload() 唯一消费，
+	// 严格拒绝调用方通过 streams.Stdin 重复传入（与真实传输层契约一致，防止脚本双发）。
+	if hasScript && streams.Stdin != nil {
+		return ports.ErrInvalidArgument
+	}
 	s.mu.Lock()
-	err := s.BeginStartLocked(streams)
-	outPipe, errPipe := s.stdoutPipe, s.stderrPipe
+	outPipe, errPipe, err := s.beginExecLocked(streams, scriptPayload, hasScript)
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	payload := cmp.Or(s.cfg.Output, "tck-ok\n")
-	if outPipe != nil {
-		_, _ = io.WriteString(outPipe, payload)
-		_ = outPipe.Close()
-	} else if streams.Stdout != nil {
-		_, _ = io.WriteString(streams.Stdout, payload)
-	}
-	if errPipe != nil {
-		_ = errPipe.Close()
-	}
+	s.emitConfiguredOutput(streams.Stdout, outPipe, errPipe)
 	return nil
+}
+
+// LastScriptStdin 返回最近一次 PlanKindScript 启动时由 Start 唯一消费的脚本标准输入载荷；
+// 未初始化、未启动或非脚本执行计划时严格失败关闭返回 ("", false)。
+func (s *RemoteSession) LastScriptStdin() (string, bool) {
+	if s == nil || !s.initialized {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasScriptStdin {
+		return "", false
+	}
+	return s.scriptStdin, true
 }
 
 func (s *RemoteSession) StartShell(ctx context.Context, streams ports.ExecStreams) error {

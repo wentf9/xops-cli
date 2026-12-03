@@ -279,9 +279,16 @@ func ResolvePlaybookTimeout(reqTimeout algebraic.Option[algebraic.Duration], set
 }
 
 // EffectiveBatchCommand 按 ExecutionOverride > Node > Global > server 优先级派生节点级命令/脚本计划：
+//   - 入口先全量校验所有非空可选配置（overrideProf/nodeProf/globalProf）的 IsValid()，非法零值立即失败关闭（ADR-022 R-M12）；
 //   - PlanKindCommand：显式 ExecutionOverride 压过 Node/Global，否则仅当 base 为 server 默认配置时按继承链派生；
-//   - PlanKindScript：拒绝 PTY，若需改写配置则经 ResolveScriptProfile 升格 server 解释器，或当 base 外层方言未知时继承节点外层方言。
+//   - PlanKindScript：拒绝 PTY；显式 ExecutionOverride 经 ResolveScriptProfile 覆写配置（并将 server 升格为显式脚本解释器），
+//     无覆写时若 Node > Global 指定了与 base 不同的有效外层启动方言，自动经 WithOuterDialect 重投影外层方言（保留脚本解释器与 Argv，不兼容组合失败关闭）。
 func EffectiveBatchCommand(base execution.CommandPlan, overrideProf, nodeProf, globalProf algebraic.Option[execution.LaunchProfile]) (execution.CommandPlan, error) {
+	for _, cand := range [...]algebraic.Option[execution.LaunchProfile]{overrideProf, nodeProf, globalProf} {
+		if p, ok := cand.Get(); ok && !p.IsValid() {
+			return ZeroVal[execution.CommandPlan](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "LaunchProfile"))
+		}
+	}
 	switch base.Kind() {
 	case execution.PlanKindCommand:
 		return effectiveBatchCommandMode(base, overrideProf, nodeProf, globalProf)
@@ -329,11 +336,11 @@ func effectiveBatchScriptMode(base execution.CommandPlan, overrideProf, nodeProf
 			MaxOutputBytes: algebraic.Some(base.MaxOutputBytes()), PTY: false,
 		})
 	}
-	if base.Profile().Dialect() == execution.DialectUnknown {
-		eff := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
-		if eff.Dialect().IsValid() && eff.Dialect() != execution.DialectUnknown {
-			return base.WithOuterDialect(eff.Dialect())
-		}
+	// 无显式 ExecutionOverride 时，按 Node > Global 求解节点外层方言并自动重投影，
+	// 完整保留脚本解释器与位置参数 Argv，且在落入不兼容节点方言（如 cmd）时失败关闭。
+	eff := ResolvePlaybookProfile(none, none, none, nodeProf, globalProf)
+	if d := eff.Dialect(); d.IsValid() && d != execution.DialectUnknown && d != base.Profile().Dialect() {
+		return base.WithOuterDialect(d)
 	}
 	return base, nil
 }

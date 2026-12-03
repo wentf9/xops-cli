@@ -468,10 +468,20 @@ func testScriptStdinOrderAndStdoutRace(t *testing.T) {
 		Method:  ports.PrivilegeMethodSudo,
 		Command: scriptPlan,
 	})
+	// 1. PlanKindScript 携带非空 streams.Stdin 须在打开会话前 fail-closed 返回 ErrInvalidArgument。
+	if err := secret.WithBytes([]byte("pw-script"), func(box *secret.SecretBox) error {
+		_, rErr := esc.RunPrivileged(context.Background(), &scriptedOpener{session: sess}, req, box, ports.ExecStreams{
+			Stdin: strings.NewReader("USER_DATA"),
+		})
+		return rErr
+	}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("PlanKindScript 提权携带非空 Stdin 期望 ErrInvalidArgument，实际 %v", err)
+	}
+
+	// 2. PlanKindScript(Stdin: nil) 仅在就绪帧后写入脚本正文，且口令与脚本严格隔离。
 	var stdout bytes.Buffer
 	err := secret.WithBytes([]byte("pw-script"), func(box *secret.SecretBox) error {
 		_, rErr := esc.RunPrivileged(context.Background(), &scriptedOpener{session: sess}, req, box, ports.ExecStreams{
-			Stdin:  strings.NewReader("USER_DATA"),
 			Stdout: &stdout,
 		})
 		return rErr
@@ -482,7 +492,7 @@ func testScriptStdinOrderAndStdoutRace(t *testing.T) {
 	if preReadyStdin != "pw-script\n" {
 		t.Fatalf("就绪前 stdin 须仅包含提权口令，实际 %q", preReadyStdin)
 	}
-	if gotStdin := sess.stdin.snapshot(); gotStdin != "pw-script\nSCRIPT_BODY;USER_DATA" {
+	if gotStdin := sess.stdin.snapshot(); gotStdin != "pw-script\nSCRIPT_BODY;" {
 		t.Fatalf("stdin 投递顺序异常: got=%q", gotStdin)
 	}
 	if stdout.String() != "script-done\n" {

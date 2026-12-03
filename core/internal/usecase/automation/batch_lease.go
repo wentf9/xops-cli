@@ -3,7 +3,6 @@ package automation
 import (
 	"context"
 	"io"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -54,11 +53,9 @@ func (s *Service) runCommandInLease(ctx context.Context, lease *pool.Lease, targ
 		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), false, err
 	}
 	defer func() { _ = sess.Close() }()
-	var stdin io.Reader
-	if payload, hasStdin := cmd.StdinPayload(); hasStdin {
-		stdin = strings.NewReader(payload)
-	}
-	if err := sess.Start(ctx, cmd, ports.ExecStreams{Stdin: stdin, Stdout: stdout, Stderr: stderr, Env: autoplan.FilterSendEnv(targetHop, s.env)}); err != nil {
+	// PlanKindScript 的脚本载荷由 ports.RemoteSession.Start 经 cmd.StdinPayload() 唯一投递一次，
+	// 此处严禁经 streams.Stdin 重复传入，防止真实 SSH/Mux 传输层前置拼接造成脚本双发执行。
+	if err := sess.Start(ctx, cmd, ports.ExecStreams{Stdin: nil, Stdout: stdout, Stderr: stderr, Env: autoplan.FilterSendEnv(targetHop, s.env)}); err != nil {
 		return autoplan.MakeNotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), false, err
 	}
 	waitOut, waitErr := sess.Wait(ctx)

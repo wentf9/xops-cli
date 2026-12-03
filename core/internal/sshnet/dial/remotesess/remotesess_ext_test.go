@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/internal/sshnet/dial/remotesess"
@@ -259,6 +261,75 @@ func TestSession_ForwardAgentCancelRaceConflictAndPostActivateFail(t *testing.T)
 	_ = n.Close()
 	if revoked.Load() != 1 {
 		t.Fatalf("迟到返回的 ForwardAgent revoke 闭包必须恰好执行 1 次以杜绝 epoch 泄漏，实际 %d", revoked.Load())
+	}
+}
+
+// TestSession_PlanKindScriptExclusiveStdin 验证 ADR-022 R-B8：
+// remotesess.Session.Start 对 PlanKindScript 独占远端标准输入，拒绝非空 streams.Stdin 与 StdinPipe 混用，
+// 仅在 Stdin: nil 时正常启动且不破坏被拒会话的后续合法重试或关闭。
+func TestSession_PlanKindScriptExclusiveStdin(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	cli, closePair := newLoopbackSSHClient(t)
+	defer closePair()
+
+	n, err := conc.NewNursery(ctx)
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Close() }()
+
+	shProf, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeDisabled)
+	if err != nil {
+		t.Fatalf("POSIXLaunchProfile: %v", err)
+	}
+	scriptCmd, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindScript,
+		Profile: shProf,
+		Command: "echo remotesess-script\n",
+	})
+	if err != nil {
+		t.Fatalf("NewCommandPlan(script): %v", err)
+	}
+
+	// 1. PlanKindScript 携带非空 streams.Stdin 必须在启动前返回 ErrInvalidArgument，且不污染会话状态。
+	sshSess1, err := cli.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession(1): %v", err)
+	}
+	sess1, err := remotesess.New(n, func() bool { return true }, sshSess1)
+	if err != nil {
+		t.Fatalf("remotesess.New(1): %v", err)
+	}
+	if sErr := sess1.Start(ctx, scriptCmd, ports.ExecStreams{Stdin: strings.NewReader("extra")}); !errors.Is(sErr, ports.ErrInvalidArgument) {
+		t.Fatalf("PlanKindScript + 非空 Stdin 期望 ErrInvalidArgument，实际 %v", sErr)
+	}
+	// 被拒后未置 starting，使用 Stdin: nil 重试应成功启动。
+	if sErr := sess1.Start(ctx, scriptCmd, ports.ExecStreams{}); sErr != nil {
+		t.Fatalf("PlanKindScript(Stdin=nil) 启动失败: %v", sErr)
+	}
+	if err := sess1.Close(); err != nil {
+		t.Fatalf("sess1.Close: %v", err)
+	}
+
+	// 2. 已借出 StdinPipe 后启动 PlanKindScript 必须返回 ErrInvalidArgument。
+	sshSess2, err := cli.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession(2): %v", err)
+	}
+	sess2, err := remotesess.New(n, func() bool { return true }, sshSess2)
+	if err != nil {
+		t.Fatalf("remotesess.New(2): %v", err)
+	}
+	if _, pErr := sess2.StdinPipe(); pErr != nil {
+		t.Fatalf("StdinPipe: %v", pErr)
+	}
+	if sErr := sess2.Start(ctx, scriptCmd, ports.ExecStreams{}); !errors.Is(sErr, ports.ErrInvalidArgument) {
+		t.Fatalf("StdinPipe + PlanKindScript 期望 ErrInvalidArgument，实际 %v", sErr)
+	}
+	if err := sess2.Close(); err != nil {
+		t.Fatalf("sess2.Close: %v", err)
 	}
 }
 

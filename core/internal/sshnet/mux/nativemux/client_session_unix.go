@@ -149,8 +149,8 @@ func (s *RemoteSession) Start(ctx context.Context, cmd execution.CommandPlan, st
 	if err != nil {
 		return domi18n.WrapSentinel(ports.ErrInvalidArgument, err)
 	}
-	stdinSrc := buildCmdStdin(cmd, streams.Stdin)
-	return s.launch(ctx, rendered, false, streams, cmd.MaxOutputBytes(), stdinSrc, true)
+	stdinSrc, hasScript := buildCmdStdin(cmd, streams.Stdin)
+	return s.launch(ctx, rendered, false, streams, cmd.MaxOutputBytes(), stdinSrc, hasScript, true)
 }
 
 // StartShell 经原生 OpenSSH MUX_C_NEW_SESSION 启动交互式或非交互式远端 Shell。
@@ -158,7 +158,7 @@ func (s *RemoteSession) StartShell(ctx context.Context, streams ports.ExecStream
 	if err := validateStartArgs(ctx, streams); err != nil {
 		return err
 	}
-	return s.launch(ctx, "", false, streams, 0, streams.Stdin, false)
+	return s.launch(ctx, "", false, streams, 0, streams.Stdin, false, false)
 }
 
 // StartSubsystem 实现 ports.SubsystemRemoteSession，经原生 MUX_C_NEW_SESSION(subsystem=true) 启动远端子系统。
@@ -169,7 +169,7 @@ func (s *RemoteSession) StartSubsystem(ctx context.Context, subsystem string, st
 	if !muxstream.IsValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
-	return s.launch(ctx, subsystem, true, streams, 0, streams.Stdin, true)
+	return s.launch(ctx, subsystem, true, streams, 0, streams.Stdin, false, true)
 }
 
 func validateStartArgs(ctx context.Context, streams ports.ExecStreams) error {
@@ -197,18 +197,17 @@ func validateStartArgs(ctx context.Context, streams ports.ExecStreams) error {
 	return nil
 }
 
-func buildCmdStdin(cmd execution.CommandPlan, userStdin io.Reader) io.Reader {
+// buildCmdStdin 构造远端命令的标准输入数据源并报告是否为 PlanKindScript；
+// PlanKindScript 独占远端标准输入，严禁经 io.MultiReader 拼接未审计 userStdin（非空 streams.Stdin 由 beginStart 拦截）。
+func buildCmdStdin(cmd execution.CommandPlan, userStdin io.Reader) (io.Reader, bool) {
 	body, hasScript := cmd.StdinPayload()
 	if !hasScript {
-		return userStdin
+		return userStdin, false
 	}
-	if userStdin == nil {
-		return strings.NewReader(body)
-	}
-	return io.MultiReader(strings.NewReader(body), userStdin)
+	return strings.NewReader(body), true
 }
 
-func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, hasStdin bool) error {
+func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, hasStdin, hasScript bool) error {
 	if s == nil || !s.valid {
 		return ports.ErrClosed
 	}
@@ -220,7 +219,7 @@ func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, h
 	if s.starting || s.started.Load() {
 		return ports.ErrInvalidArgument
 	}
-	if (s.stdinTaken && hasStdin) || (s.stdoutTaken && streams.Stdout != nil) || (s.stderrTaken && streams.Stderr != nil) {
+	if s.hasStreamConflict(streams, hasStdin, hasScript) {
 		return ports.ErrInvalidArgument
 	}
 	if err := s.checkNativePTYPreconditions(streams, hasStdin); err != nil {
@@ -228,6 +227,14 @@ func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, h
 	}
 	s.starting, s.stdoutDst, s.stderrDst, s.maxOutputBytes = true, streams.Stdout, streams.Stderr, maxBytes
 	return nil
+}
+
+// hasStreamConflict 校验 PlanKindScript 独占标准输入契约及各流句柄与预借管道的互斥关系（须在持有 s.mu 时调用）。
+func (s *RemoteSession) hasStreamConflict(streams ports.ExecStreams, hasStdin, hasScript bool) bool {
+	if hasScript && (streams.Stdin != nil || s.stdinTaken) {
+		return true
+	}
+	return (s.stdinTaken && hasStdin) || (s.stdoutTaken && streams.Stdout != nil) || (s.stderrTaken && streams.Stderr != nil)
 }
 
 func (s *RemoteSession) checkNativePTYPreconditions(streams ports.ExecStreams, hasStdin bool) error {
@@ -266,8 +273,8 @@ func applyNativeReadDeadline(ctx context.Context, conn *net.UnixConn) {
 	_ = conn.SetReadDeadline(time.Time{})
 }
 
-func (s *RemoteSession) launch(ctx context.Context, cmdStr string, subsystem bool, streams ports.ExecStreams, maxBytes uint64, stdinSrc io.Reader, closeEmptyStdin bool) error {
-	if err := s.beginStart(streams, maxBytes, stdinSrc != nil); err != nil {
+func (s *RemoteSession) launch(ctx context.Context, cmdStr string, subsystem bool, streams ports.ExecStreams, maxBytes uint64, stdinSrc io.Reader, hasScript, closeEmptyStdin bool) error {
+	if err := s.beginStart(streams, maxBytes, stdinSrc != nil, hasScript); err != nil {
 		return err
 	}
 	var err error

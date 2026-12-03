@@ -113,6 +113,44 @@ func verifyRemoteSessionLifecycle(t *testing.T, ctx context.Context, conn ports.
 	tckutil.RequireErr(t, pErr, "StartShell 后获取 StdinPipe 必须拒绝")
 	tckutil.RequireNoErr(t, shellSess.Close(), "RemoteSession(shell).Close")
 	verifyRemoteSessionPipes(t, ctx, conn, cmdText)
+	verifyRemoteSessionScriptStdinContract(t, ctx, conn)
+}
+
+// verifyRemoteSessionScriptStdinContract 验证 ADR-022 R-B1/R-B8：
+// PlanKindScript 独占远端标准输入，非空 ExecStreams.Stdin 或预先借出 StdinPipe 均须返回 ErrInvalidArgument，
+// 仅 Stdin: nil 时正常启动并完成执行。
+func verifyRemoteSessionScriptStdinContract(t *testing.T, ctx context.Context, conn ports.TransportConn) {
+	t.Helper()
+	shProf, err := execution.POSIXLaunchProfile(execution.InterpreterSH, execution.LoginModeDisabled)
+	tckutil.RequireNoErr(t, err, "POSIXLaunchProfile(sh)")
+	scriptCmd, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindScript,
+		Profile: shProf,
+		Command: "echo tck-script\n",
+	})
+	tckutil.RequireNoErr(t, err, "NewCommandPlan(script)")
+
+	sDup, err := conn.OpenSession(ctx)
+	tckutil.RequireNoErr(t, err, "OpenSession(script-dup)")
+	tckutil.RequireErrIs(t, sDup.Start(ctx, scriptCmd, ports.ExecStreams{Stdin: strings.NewReader("extra")}), ports.ErrInvalidArgument, "PlanKindScript 携带非空 ExecStreams.Stdin 须返回 ErrInvalidArgument")
+	tckutil.RequireNoErr(t, sDup.Close(), "Close(script-dup)")
+
+	sPipe, err := conn.OpenSession(ctx)
+	tckutil.RequireNoErr(t, err, "OpenSession(script-pipe)")
+	_, err = sPipe.StdinPipe()
+	tckutil.RequireNoErr(t, err, "StdinPipe(script-pipe)")
+	tckutil.RequireErrIs(t, sPipe.Start(ctx, scriptCmd, ports.ExecStreams{}), ports.ErrInvalidArgument, "PlanKindScript 与 StdinPipe 混用须返回 ErrInvalidArgument")
+	tckutil.RequireNoErr(t, sPipe.Close(), "Close(script-pipe)")
+
+	sOK, err := conn.OpenSession(ctx)
+	tckutil.RequireNoErr(t, err, "OpenSession(script-ok)")
+	var outBuf bytes.Buffer
+	tckutil.RequireNoErr(t, sOK.Start(ctx, scriptCmd, ports.ExecStreams{Stdout: &outBuf}), "Start(script, Stdin=nil)")
+	out, err := sOK.Wait(ctx)
+	tckutil.RequireNoErr(t, err, "Wait(script-ok)")
+	completed, ok := out.(*execution.OutcomeCompleted)
+	tckutil.RequireTrue(t, ok && completed.Succeeded(), "PlanKindScript(Stdin=nil) 须成功完成")
+	tckutil.RequireNoErr(t, sOK.Close(), "Close(script-ok)")
 }
 
 // verifyRemoteSessionPipes 验证 RemoteSession 标准管道的单次获取、与 ExecStreams 互斥及启动/关闭后拒绝契约。

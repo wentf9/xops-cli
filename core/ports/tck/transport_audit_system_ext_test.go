@@ -177,8 +177,15 @@ func (s *memRemoteSession) Start(ctx context.Context, cmd execution.CommandPlan,
 	if !cmd.IsValid() {
 		return ports.ErrInvalidArgument
 	}
+	_, hasScript := cmd.StdinPayload()
+	if hasScript && streams.Stdin != nil {
+		return ports.ErrInvalidArgument
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if hasScript && s.stdinP {
+		return ports.ErrInvalidArgument
+	}
 	if err := s.checkStartStreams(streams); err != nil {
 		return err
 	}

@@ -65,7 +65,9 @@ func ApplyInheritedLaunchProfile(cmd execution.CommandPlan, target execution.Lau
 	})
 }
 
-// ResolveEffectiveCommand 按“显式 override > 命令已携带非默认配置 > Node > Global > server”顺序求解最终 CommandPlan。
+// ResolveEffectiveCommand 按“显式 override > 命令已携带非默认配置 > Node > Global > server”顺序求解最终 CommandPlan；
+// 当 override 为空且命令为 PlanKindScript 时，若 Node > Global 指定了与当前不同的有效外层启动方言，
+// 自动经 cmd.WithOuterDialect(d) 重投影外层方言（完整保留脚本解释器与 Argv，并按目标外层方言转义；不兼容组合失败关闭）。
 func ResolveEffectiveCommand(
 	cmd execution.CommandPlan,
 	override, node, global algebraic.Option[execution.LaunchProfile],
@@ -80,6 +82,12 @@ func ResolveEffectiveCommand(
 	}
 	if override.IsSome() {
 		return ApplyInheritedLaunchProfile(cmd, resolved)
+	}
+	if cmd.Kind() == execution.PlanKindScript {
+		if d := resolved.Dialect(); d.IsValid() && d != execution.DialectUnknown && d != cmd.Profile().Dialect() {
+			return cmd.WithOuterDialect(d)
+		}
+		return cmd, nil
 	}
 	if !cmd.Profile().Equal(execution.DefaultServerLaunchProfile()) {
 		return cmd, nil

@@ -159,6 +159,7 @@ func (s *RemoteSession) Start(ctx context.Context, cmd execution.CommandPlan, st
 	}
 	body := s.appendSessionAttrs(AppendBytes(nil, cmdJSON), streams)
 	_, hasScript := cmd.StdinPayload()
+	// 保持 closeEmptyStdin=true（Stdin==nil 时仍发 1 枚 SessMsgStdinEOF），兼容尚未升级的 v1.5.0 ControlMaster 服务端。
 	return s.launch(ctx, SessMsgStartExec, body, streams, cmd.MaxOutputBytes(), streams.Stdin, hasScript, true)
 }
 
@@ -233,7 +234,7 @@ func checkSessionCtxAndPTY(ctx context.Context, streams ports.ExecStreams) error
 }
 
 func (s *RemoteSession) launch(ctx context.Context, msgType uint32, body []byte, streams ports.ExecStreams, maxBytes uint64, stdinSrc io.Reader, hasScript, closeEmptyStdin bool) error {
-	if err := s.beginStart(streams, maxBytes, stdinSrc != nil || hasScript); err != nil {
+	if err := s.beginStart(streams, maxBytes, stdinSrc != nil || hasScript, hasScript); err != nil {
 		return err
 	}
 	// 启动握手受 chanconn.RunWithAbortWatchdog 监督，确保对端黑洞时 ctx 取消立即 O(1) 解阻。
@@ -262,7 +263,7 @@ func (s *RemoteSession) launch(ctx context.Context, msgType uint32, body []byte,
 	return nil
 }
 
-func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, hasStdinSrc bool) error {
+func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, hasStdinSrc, hasScript bool) error {
 	if s == nil || !s.valid {
 		return ports.ErrClosed
 	}
@@ -272,6 +273,10 @@ func (s *RemoteSession) beginStart(streams ports.ExecStreams, maxBytes uint64, h
 		return ports.ErrClosed
 	}
 	if s.starting || s.started.Load() {
+		return ports.ErrInvalidArgument
+	}
+	// PlanKindScript 独占远端标准输入，严禁携带非空 streams.Stdin 或与 StdinPipe 混用。
+	if hasScript && (streams.Stdin != nil || s.stdinTaken) {
 		return ports.ErrInvalidArgument
 	}
 	if (s.stdinTaken && hasStdinSrc) || (s.stdoutTaken && streams.Stdout != nil) || (s.stderrTaken && streams.Stderr != nil) {

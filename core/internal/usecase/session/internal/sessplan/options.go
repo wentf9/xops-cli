@@ -107,6 +107,15 @@ func ValidateScriptTTY(cmd execution.CommandPlan, tty TTYMode) error {
 	return nil
 }
 
+// ValidateScriptStdin 拒绝脚本流模式（PlanKindScript）携带额外非空标准输入（ADR-022 R-B8），
+// 在门控与拨号前失败关闭返回 ErrInvalidRequest，杜绝未审计 stdin 被拼接为远端脚本代码。
+func ValidateScriptStdin(cmd execution.CommandPlan, hasStdin bool) error {
+	if cmd.Kind() == execution.PlanKindScript && hasStdin {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "PlanKindScript"), domi18n.Str("second", "Stdin"))
+	}
+	return nil
+}
+
 // ResolvePTYTerm 按显式参数 > 环境变量 TERM > 默认 xterm-256color 顺序确定终端类型。
 func ResolvePTYTerm(explicit string, env ports.EnvPort) string {
 	if explicit != "" {

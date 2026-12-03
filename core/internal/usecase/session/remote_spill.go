@@ -40,6 +40,9 @@ func (s *Service) ExecWithSpill(ctx context.Context, req ExecRequest, spill Remo
 	if err := sessplan.ValidateScriptTTY(effCmd, sessplan.TTYMode(req.RequestTTY)); err != nil {
 		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_script_tty", err)}, err
 	}
+	if err := sessplan.ValidateScriptStdin(effCmd, req.Stdin != nil); err != nil {
+		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_script_stdin", err)}, err
+	}
 	_, nodeID, err := sessplan.ResolvePlanTargetAndNode(req.Plan, req.NodeID)
 	if err != nil {
 		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_plan", err)}, err

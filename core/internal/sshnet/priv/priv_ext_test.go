@@ -592,10 +592,20 @@ func testScriptIsolation(t *testing.T) {
 		Method:  ports.PrivilegeMethodSudo,
 		Command: scriptPlan,
 	})
+	// 1. PlanKindScript 携带非空 streams.Stdin 必须在打开会话前失败关闭返回 ErrInvalidArgument。
+	if err := secret.WithBytes([]byte("pw-only"), func(box *secret.SecretBox) error {
+		_, rErr := esc.RunPrivileged(ctx, conn, req, box, ports.ExecStreams{
+			Stdin: strings.NewReader("+USER_STDIN"),
+		})
+		return rErr
+	}); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("PlanKindScript 提权携带非空 Stdin 期望 ErrInvalidArgument，实际 %v", err)
+	}
+
+	// 2. PlanKindScript(Stdin: nil) 在就绪帧后仅投递脚本载荷，无口令污染且零额外拼接。
 	var stdout bytes.Buffer
 	err := secret.WithBytes([]byte("pw-only"), func(box *secret.SecretBox) error {
 		_, rErr := esc.RunPrivileged(ctx, conn, req, box, ports.ExecStreams{
-			Stdin:  strings.NewReader("+USER_STDIN"),
 			Stdout: &stdout,
 		})
 		return rErr
@@ -603,8 +613,25 @@ func testScriptIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("脚本提权失败: %v", err)
 	}
-	if stdout.String() != "SCRIPT_PAYLOAD_BODY+USER_STDIN" {
-		t.Fatalf("脚本正文须在就绪帧后无污染投递，实际 %q", stdout.String())
+	if stdout.String() != "SCRIPT_PAYLOAD_BODY" {
+		t.Fatalf("脚本正文须在就绪帧后无污染单次投递，实际 %q", stdout.String())
+	}
+
+	// 3. PlanKindCommand 携带非空 streams.Stdin 仍在就绪帧后正常透传。
+	cmdReq, _ := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
+		Method:  ports.PrivilegeMethodSudo,
+		Command: tck.MustCommandPlan(t, "cat"),
+	})
+	var cmdOut bytes.Buffer
+	err = secret.WithBytes([]byte("pw-only"), func(box *secret.SecretBox) error {
+		_, rErr := esc.RunPrivileged(ctx, conn, cmdReq, box, ports.ExecStreams{
+			Stdin:  strings.NewReader("CMD_USER_STDIN"),
+			Stdout: &cmdOut,
+		})
+		return rErr
+	})
+	if err != nil || cmdOut.String() != "CMD_USER_STDIN" {
+		t.Fatalf("PlanKindCommand 提权 post-ready Stdin 透传异常: stdout=%q err=%v", cmdOut.String(), err)
 	}
 }
 

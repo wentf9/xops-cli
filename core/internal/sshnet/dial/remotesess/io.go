@@ -37,15 +37,14 @@ func (p *idempotentStdinPipe) Close() error {
 	return p.closeErr
 }
 
-func buildCommandStdinReader(cmd execution.CommandPlan, userStdin io.Reader) io.Reader {
+// buildCommandStdinReader 为命令计划构造标准输入数据源并报告是否为 PlanKindScript；
+// PlanKindScript 独占远端标准输入，严禁拼接未审计 userStdin（非空 streams.Stdin 由 beginStart 失败关闭拦截）。
+func buildCommandStdinReader(cmd execution.CommandPlan, userStdin io.Reader) (io.Reader, bool) {
 	scriptBody, hasScript := cmd.StdinPayload()
 	if !hasScript {
-		return userStdin
+		return userStdin, false
 	}
-	if userStdin == nil {
-		return strings.NewReader(scriptBody)
-	}
-	return io.MultiReader(strings.NewReader(scriptBody), userStdin)
+	return strings.NewReader(scriptBody), true
 }
 
 type outputPumpTarget struct {

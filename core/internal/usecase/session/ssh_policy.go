@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"io"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -200,9 +201,9 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 			return sessionRunSpec{}, err
 		}
 	}
-	stdin := req.Stdin
-	if data.StdinNull {
-		stdin = nil
+	stdin, err := resolveExplicitSessionStdin(req.Stdin, data.StdinNull, cmdOpt)
+	if err != nil {
+		return sessionRunSpec{}, err
 	}
 	return sessionRunSpec{
 		plan: req.Plan, command: cmdOpt, subsystem: subsystem, action: action, nodeID: req.NodeID, term: req.Term, summary: summary,
@@ -220,4 +221,17 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 		privilegeTimeout:            req.PrivilegeTimeout,
 		risk:                        req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	}, nil
+}
+
+// resolveExplicitSessionStdin 先执行 -n/StdinNull 置空，再对 PlanKindScript 校验不得携带非空标准输入（ADR-022 R-B8）。
+func resolveExplicitSessionStdin(raw io.Reader, stdinNull bool, cmdOpt algebraic.Option[execution.CommandPlan]) (io.Reader, error) {
+	if stdinNull {
+		raw = nil
+	}
+	if cmd, ok := cmdOpt.Get(); ok {
+		if err := sessplan.ValidateScriptStdin(cmd, raw != nil); err != nil {
+			return nil, err
+		}
+	}
+	return raw, nil
 }

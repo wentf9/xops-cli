@@ -79,6 +79,7 @@ func (s *Service) resolvePrivilegeCall(ctx context.Context, req PrivilegeExecReq
 		PromptPassword:    req.PromptPassword,
 		LexicalScope:      req.LexicalScope,
 		RequestTTY:        sessplan.TTYMode(req.RequestTTY),
+		HasStdin:          req.Stdin != nil,
 		HasVault:          s.cfg.Vault != nil,
 		CanInteract:       s.cfg.Interaction != nil && s.cfg.Interaction.CanInteract(),
 	})
