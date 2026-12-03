@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -88,40 +89,37 @@ func (s *Service) PlanImport(ctx context.Context, req ImportSourceRequest) (Impo
 	})
 }
 
-// ApplyImport 经 CapMutate 鉴权（绑定 sync_mode/sync_source/follow_includes/symlink_policy/payload_digest 防 INV-E4 重放）执行导入/同步预检、
-// 全量受影响节点门控与删节点保护校验及 CAS 提交。
+// ApplyImport 经 CapMutate 鉴权（严苛优先绑定入站节点集与 sync_mode/sync_source/follow_includes/symlink_policy/payload_digest 防 INV-E4 重放）
+// 执行导入/同步预检、全量受影响节点基线守恒与删节点保护校验及 CAS 提交。
 func (s *Service) ApplyImport(ctx context.Context, req ApplyImportRequest) (ImportResult, error) {
-	prep, params, err := s.prepareApplyImport(ctx, req)
+	prep, target, params, err := s.prepareApplyImport(ctx, req)
 	if err != nil {
 		closeIfNonNil(req.Source.OperationStream)
 		return ImportResult{}, err
 	}
-	return runMutate(ctx, s, "apply_import", "", params, invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "apply inventory import"), req.Source.Risk, req.Source.Approval, req.Source.OperationStream, func(c context.Context, _ security.TraceID, _ security.OperationID) (ImportResult, string, string, error) {
-		res, unkCode, err := s.execApplyImport(c, req, prep)
+	return runMutate(ctx, s, "apply_import", target, params, invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "apply inventory import"), req.Source.Risk, req.Source.Approval, req.Source.OperationStream, func(c context.Context, guard invmutate.GuardInput) (ImportResult, string, string, error) {
+		res, unkCode, err := s.execApplyImport(c, req, prep, guard)
 		return res, unkCode, invresolve.ErrMsg(err), err
 	})
 }
 
-func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest) (prep invmutate.PreparedImportSource, params map[string]string, err error) {
+func (s *Service) prepareApplyImport(ctx context.Context, req ApplyImportRequest) (prep invmutate.PreparedImportSource, target credential.GateTargetBinding, params map[string]string, err error) {
 	if err = s.requireStoreAndGate(ctx, req.Source.Risk); err != nil {
-		return prep, nil, err
+		return prep, target, nil, err
 	}
 	mode, err := invmutate.ValidateImportRequest(req.Source, req.ExpectedRevision, s.isStrictAgentOrMCP())
 	if err != nil {
-		return prep, nil, err
+		return prep, target, nil, err
 	}
 	if s.gate.IsHalted() {
-		return prep, nil, gate.ErrGateHalted
+		return prep, target, nil, gate.ErrGateHalted
 	}
 	if prep, err = invmutate.ResolveImportBundle(ctx, s.importers, req.Source, mode); err != nil {
-		return prep, nil, err
+		return prep, target, nil, err
 	}
-	params, err = invmutate.ImportGateParams(prep.Bundle, invmutate.ImportGateParamsSpec{
-		Format: prep.Format, SourceName: prep.SourceName, FilePath: prep.FilePath,
-		SyncMode: prep.SyncMode, SyncScope: prep.SyncScope, MergePolicy: prep.MergePolicy,
-		FollowIncludes: prep.FollowIncludes, SymlinkPolicy: prep.SymlinkPolicy, DryRun: req.DryRun,
-	})
-	return prep, params, err
+	effRisk := credential.EnforceMinRisk(security.RiskModerate, req.Source.Risk)
+	params, target, err = invmutate.BuildImportGateBinding(prep, s.gate.Policy(), effRisk, req.DryRun)
+	return prep, target, params, err
 }
 
 func (s *Service) planImportOnGraph(ctx context.Context, g inventory.Graph, prep invmutate.PreparedImportSource) (inventory.ImportPlanResult, error) {
@@ -140,7 +138,7 @@ func (s *Service) planImportOnGraph(ctx context.Context, g inventory.Graph, prep
 	})
 }
 
-func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest, prep invmutate.PreparedImportSource) (ImportResult, string, error) {
+func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest, prep invmutate.PreparedImportSource, guard invmutate.GuardInput) (ImportResult, string, error) {
 	snap, err := s.loadSnapshotAt(ctx, req.ExpectedRevision)
 	if err != nil {
 		return ImportResult{}, "", err
@@ -153,14 +151,20 @@ func (s *Service) execApplyImport(ctx context.Context, req ApplyImportRequest, p
 	if planRes.Report.HasConflicts() {
 		return baseRes, "", domi18n.EF(ErrImportConflict, domi18n.KeyUCInvImportConflicts, domi18n.Int("count", planRes.Report.ConflictCount))
 	}
-	if req.DryRun || !planRes.Report.HasChanges() {
+	if !planRes.Report.HasChanges() {
 		return baseRes, "", nil
 	}
-	if err := invmutate.CheckImportAffectedNodeGuards(snap.Graph(), planRes, s.buildMutationGuardInput()); err != nil {
+	if err := invmutate.CheckImportAffectedNodeGuards(snap.Graph(), planRes, guard); err != nil {
 		return baseRes, "", err
+	}
+	if req.DryRun {
+		return baseRes, "", nil
 	}
 	nextGraph, err := s.buildValidatedGraph(ctx, snap.Graph(), planRes.Hosts, planRes.Identities, snap.Graph().Profiles(), snap.Graph().DefaultIdentity(), planRes.Nodes)
 	if err != nil {
+		return baseRes, "", err
+	}
+	if err := credential.CheckGraphMutationBaseline(snap.Graph(), nextGraph, nil, guard.Baseline); err != nil {
 		return baseRes, "", err
 	}
 	_, newRev, out, unkCode, err := s.commitGraphCAS(ctx, snap.Revision(), nextGraph, "import_missing_revision")

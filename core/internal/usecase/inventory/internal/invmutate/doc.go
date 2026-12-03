@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -177,12 +178,25 @@ type (
 		DryRun           bool
 		ScopeSummary     string
 	}
+	// PendingEnrollmentRequest 描述「先验证后入库」首连暂存租约的授权请求参数。
+	PendingEnrollmentRequest struct {
+		Host             algebraic.Option[inventory.Host]
+		Identity         algebraic.Option[inventory.Identity]
+		Node             inventory.Node
+		PinnedRefs       []secret.Ref
+		ExtraPending     []inventory.PendingSecretRef
+		ExpectedRevision algebraic.Option[ports.Revision]
+		TTL              algebraic.Duration
+		ScopeSummary     string
+		Risk             algebraic.Option[security.RiskLevel]
+		Approval         algebraic.Option[gate.ApprovalSubmission]
+		OperationStream  *events.OperationStream
+	}
 )
 
-// GuardInput 封装单次变更前置安全检查所需的门控配置档、护栏策略、全局代理、只读 adhoc_rules、MCP 沙箱标记与活跃首连目标节点集合。
+// GuardInput 封装单次变更前置安全检查所需的不可变外层门控基线、全局代理、只读 adhoc_rules、MCP 沙箱标记与活跃首连目标节点集合。
 type GuardInput struct {
-	Profile           gate.PolicyProfileKind
-	Policy            gate.GuardrailPolicy
+	Baseline          gate.AuthorizedBaseline
 	GlobalProxy       option.ProxyRoute
 	AdHocRules        inventory.AdHocRuleSet
 	ActiveEnrollNodes map[inventory.NodeID]bool

@@ -123,6 +123,9 @@ func commitDoctorFingerprintGraph(
 	if err != nil {
 		return algebraic.None[execution.ExecutionOutcome](), err
 	}
+	if err := credutil.CheckGraphMutationBaseline(snap.Graph(), nextGraph, nil, auth.Baseline()); err != nil {
+		return algebraic.None[execution.ExecutionOutcome](), err
+	}
 	status, newRev, _, _, commitErr := credutil.CommitGraphCAS(ctx, deps.Store, snap.Revision(), nextGraph)
 	switch status {
 	case fsm.DurabilityCommitted:

@@ -85,12 +85,38 @@ func (a Authorized[C]) Binding() security.OperationBinding {
 	return policyeval.ValidOrZero(a.IsValid(), a.binding)
 }
 
-// Profile / Risk 返回签发本证明时的策略配置档与最终风险等级；无效或已吊销时返回失败关闭零值。
+// Profile / Risk / Decision 返回签发本证明时的策略配置档、最终风险等级与最终授权决策类别；
+// 无效或已吊销时返回失败关闭零值（Decision 返回 DecisionKindDeny）。
 func (a Authorized[C]) Profile() PolicyProfileKind {
 	return policyeval.ValidOrZero(a.IsValid(), a.profile)
 }
 func (a Authorized[C]) Risk() security.RiskLevel {
 	return policyeval.ValidOrZero(a.IsValid(), a.risk)
+}
+func (a Authorized[C]) Decision() security.DecisionKind {
+	return policyeval.ValidOrZero(a.IsValid(), a.decision)
+}
+
+// Baseline 将活跃未吊销的能力证明投影为不可变纯值基线快照 AuthorizedBaseline，
+// 仅保留策略配置档、护栏策略、操作绑定、最终风险与授权决策（不暴露 revoked 指针或 Authorizer，零借用逃逸）；
+// 当证明无效、已吊销、底层策略无效或决策为 Deny 时严格失败关闭返回零值无效基线。
+func (a Authorized[C]) Baseline() AuthorizedBaseline {
+	if !a.IsValid() || a.owner == nil {
+		return AuthorizedBaseline{}
+	}
+	pol := a.owner.Policy()
+	dec := a.Decision()
+	if !pol.IsValid() || !dec.IsValid() || dec == security.DecisionKindDeny {
+		return AuthorizedBaseline{}
+	}
+	return AuthorizedBaseline{
+		profile:  a.Profile(),
+		policy:   pol,
+		binding:  a.Binding(),
+		risk:     a.Risk(),
+		decision: dec,
+		valid:    true,
+	}
 }
 
 // ReportOutcome 允许受权回调向 WithAuthorized 上报强类型 execution.ExecutionOutcome，

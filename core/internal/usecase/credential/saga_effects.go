@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential/internal/credutil"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -73,6 +74,7 @@ func (s *Service) runEffectCommitConfigCAS(
 	ctx context.Context,
 	newRef secret.Ref,
 	req VaultSagaRequest,
+	baseline gate.AuthorizedBaseline,
 	rs *sagaRunState,
 ) (fsm.VaultSagaInput, error) {
 	snap, err := s.store.Load(ctx)
@@ -86,6 +88,12 @@ func (s *Service) runEffectCommitConfigCAS(
 	}
 	nextGraph, err := s.buildNextSagaGraph(ctx, snap, newRef, req.MutateGraph)
 	if err != nil {
+		rs.causeErr = err
+		return fsm.VaultInputCommitCASResult(fsm.DurabilityNotApplied, err.Error())
+	}
+	// 在任意 VaultSaga 配置 CAS 落盘前机械执行物理图差分闭包与外层授权基线守恒复核，
+	// 拦截时返回 DurabilityNotApplied 驱动状态机进入 CompensateDeleteNew 零孤儿补偿。
+	if err := credutil.CheckGraphMutationBaseline(snap.Graph(), nextGraph, nil, baseline); err != nil {
 		rs.causeErr = err
 		return fsm.VaultInputCommitCASResult(fsm.DurabilityNotApplied, err.Error())
 	}

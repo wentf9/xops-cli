@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -141,6 +142,9 @@ func (l *PendingEnrollmentLease) executeCommitCAS(ctx context.Context) (st fsm.D
 	var nextGraph inventory.Graph
 	if err == nil {
 		nextGraph, err = l.buildEnrollmentGraph(ctx, snap.Graph())
+	}
+	if err == nil {
+		err = credential.CheckGraphMutationBaseline(snap.Graph(), nextGraph, nil, l.baseline)
 	}
 	if err != nil {
 		return fsm.DurabilityNotApplied, newRev, out, "", err

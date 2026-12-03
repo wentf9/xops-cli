@@ -2,6 +2,7 @@ package credutil
 
 import (
 	"context"
+	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -14,21 +15,97 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-// BuildGateRequest 构造强类型 GateRequest[C]，供 credential 与 inventory 用例共享统一能力绑定与门控装配。
-func BuildGateRequest[C security.Capability](
+// GateTargetBinding 封装门控 OperationBinding 的目标节点绑定模式（全局 / 单节点 / 多节点集合），
+// 防止多目标或批量操作误填为单节点绑定而触发单节点放宽规则；零值恒无效并严格失败关闭。
+//
+//xops:opaque
+//xops:failclosed
+type GateTargetBinding struct {
+	nodeID  string
+	nodeIDs []string
+	valid   bool
+}
+
+// GlobalGateTarget 构造不绑定具体节点的全局门控目标（NodeID=""，NodeIDs=nil）。
+func GlobalGateTarget() GateTargetBinding { return GateTargetBinding{valid: true} }
+
+// SingleNodeGateTarget 构造精确单节点门控目标（NodeID=nodeID，NodeIDs=nil）；空串返回无效零值。
+func SingleNodeGateTarget(nodeID string) GateTargetBinding {
+	if nodeID == "" {
+		return GateTargetBinding{}
+	}
+	return GateTargetBinding{nodeID: nodeID, valid: true}
+}
+
+// MultiNodeGateTarget 构造多目标/批量门控目标（NodeID=""，NodeIDs=nodeIDs）：
+// 即使仅含单节点亦走批量全局阈值折叠，绝不触发单节点放宽；空切片返回无效零值（空集合须使用 GlobalGateTarget）。
+func MultiNodeGateTarget(nodeIDs ...string) GateTargetBinding {
+	if len(nodeIDs) == 0 {
+		return GateTargetBinding{}
+	}
+	return GateTargetBinding{nodeIDs: slices.Clone(nodeIDs), valid: true}
+}
+
+// IsValid 报告目标绑定是否经合法构造器初始化。
+func (t GateTargetBinding) IsValid() bool { return t.valid }
+
+// IsZero 报告目标绑定是否为无效零值。
+func (t GateTargetBinding) IsZero() bool { return !t.valid }
+
+// NodeID 返回主单目标节点 ID；全局/多目标或无效零值返回空串。
+func (t GateTargetBinding) NodeID() string {
+	if !t.valid {
+		return ""
+	}
+	return t.nodeID
+}
+
+// NodeIDs 返回多目标节点切片防御性拷贝；全局/单目标或无效零值返回 nil。
+func (t GateTargetBinding) NodeIDs() []string {
+	if !t.valid || len(t.nodeIDs) == 0 {
+		return nil
+	}
+	return slices.Clone(t.nodeIDs)
+}
+
+// EnforceMinRisk 按风险并半格（Join-Semilattice）施加单调风险下界：
+// 调用方仅可抬升有效风险（如 RiskModerate -> RiskDangerous），绝不可传入 RiskSafe 降级绕过审批；
+// 若 minRisk 或显式 reqRisk 无效，则严格失败关闭返回 security.RiskUnknown。
+func EnforceMinRisk(minRisk security.RiskLevel, reqRisk algebraic.Option[security.RiskLevel]) security.RiskLevel {
+	if !minRisk.IsValid() {
+		return security.RiskUnknown
+	}
+	r, ok := reqRisk.Get()
+	if !ok {
+		return minRisk
+	}
+	if !r.IsValid() {
+		return security.RiskUnknown
+	}
+	return minRisk.Join(r)
+}
+
+// BuildGateRequestWithTarget 按显式目标绑定模式 GateTargetBinding 构造强类型 GateRequest[C]；
+// 无效零值 target 严格失败关闭返回 ErrInvalidRequest。
+func BuildGateRequestWithTarget[C security.Capability](
 	capKind security.CapabilityKind,
-	tool, action, nodeID string,
+	tool, action string,
+	target GateTargetBinding,
 	params map[string]string,
 	risk security.RiskLevel,
 	summary string,
 	approval algebraic.Option[gate.ApprovalSubmission],
 	stream *events.OperationStream,
 ) (gate.GateRequest[C], error) {
+	if !target.IsValid() {
+		return zeroVal[gate.GateRequest[C]](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GateTargetBinding"))
+	}
 	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
 		Capability: capKind,
 		Tool:       tool,
 		Action:     action,
-		NodeID:     nodeID,
+		NodeID:     target.NodeID(),
+		NodeIDs:    target.NodeIDs(),
 		Parameters: params,
 	})
 	if err != nil {
@@ -41,6 +118,24 @@ func BuildGateRequest[C security.Capability](
 		Approval:        approval,
 		OperationStream: stream,
 	})
+}
+
+// BuildGateRequest 构造强类型 GateRequest[C]，供 credential 与 inventory 用例共享统一能力绑定与门控装配
+// （薄包装：空 nodeID 映射为 GlobalGateTarget，非空映射为 SingleNodeGateTarget）。
+func BuildGateRequest[C security.Capability](
+	capKind security.CapabilityKind,
+	tool, action, nodeID string,
+	params map[string]string,
+	risk security.RiskLevel,
+	summary string,
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+) (gate.GateRequest[C], error) {
+	target := GlobalGateTarget()
+	if nodeID != "" {
+		target = SingleNodeGateTarget(nodeID)
+	}
+	return BuildGateRequestWithTarget[C](capKind, tool, action, target, params, risk, summary, approval, stream)
 }
 
 // ReportOutcomeUnknown 在写路径结果未知或半提交时向 Gate 上报 execution.OutcomeUnknown 并返回对应的 Option 供终态事件复用。

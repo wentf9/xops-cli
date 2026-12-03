@@ -13,9 +13,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/credential"
+	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invmutate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -24,20 +24,8 @@ import (
 type (
 	// PendingProbeFunc 定义首连暂存阶段执行远端主机公钥探测与认证验证的回调函数。
 	PendingProbeFunc func(ctx context.Context) (inventory.KeyFingerprint, error)
-	// PendingEnrollmentRequest 描述「先验证后入库」首连暂存租约的授权请求参数。
-	PendingEnrollmentRequest struct {
-		Host             algebraic.Option[inventory.Host]
-		Identity         algebraic.Option[inventory.Identity]
-		Node             inventory.Node
-		PinnedRefs       []secret.Ref
-		ExtraPending     []inventory.PendingSecretRef
-		ExpectedRevision algebraic.Option[ports.Revision]
-		TTL              algebraic.Duration
-		ScopeSummary     string
-		Risk             algebraic.Option[security.RiskLevel]
-		Approval         algebraic.Option[gate.ApprovalSubmission]
-		OperationStream  *events.OperationStream
-	}
+	// PendingEnrollmentRequest 描述「先验证后入库」首连暂存租约的授权请求参数（类型别名下沉至 invmutate）。
+	PendingEnrollmentRequest = invmutate.PendingEnrollmentRequest
 	// PendingEnrollmentResult 封装首连暂存租约终结后的不可变结果快照；零值恒无效。
 	//
 	//xops:opaque
@@ -62,6 +50,7 @@ type (
 		mu                      sync.Mutex
 		svc                     *Service
 		req                     PendingEnrollmentRequest
+		baseline                gate.AuthorizedBaseline
 		state                   fsm.PendingEnrollState
 		emitter                 *credential.OpEmitter
 		revision                algebraic.Option[ports.Revision]
@@ -135,8 +124,13 @@ func (s *Service) WithPendingEnrollment(ctx context.Context, req PendingEnrollme
 	if err := s.validatePendingEnrollRequest(ctx, req, fn); err != nil {
 		return res, err
 	}
+	params, err := invmutate.PendingEnrollGateParams(req)
+	if err != nil {
+		return res, err
+	}
 	summary := invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "pending enrollment "+req.Node.ID().String())
-	gateReq, err := credential.BuildGateRequest[security.CapMutate](security.CapabilityMutate, toolInventory, "pending_enrollment", req.Node.ID().String(), nil, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
+	effRisk := credential.EnforceMinRisk(security.RiskModerate, req.Risk)
+	gateReq, err := credential.BuildGateRequestWithTarget[security.CapMutate](security.CapabilityMutate, toolInventory, "pending_enrollment", credential.SingleNodeGateTarget(req.Node.ID().String()), params, effRisk, summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return res, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
@@ -157,7 +151,7 @@ func (s *Service) WithPendingEnrollment(ctx context.Context, req PendingEnrollme
 		var unkCode, unkDetail string
 		// 在 defer 中向 Gate 上报 OutcomeUnknown，确保 CommitCAS 期间 panic 展开时仍向审计账本写入 AuditOutcomeUnknown。
 		defer func() { outcomeOpt = credential.ReportOutcomeUnknown(auth, unkCode, unkDetail) }()
-		res, runErr = s.runPendingEnrollmentScope(c, auth.OperationID(), req, emitter, &unkCode, &unkDetail, fn)
+		res, runErr = s.runPendingEnrollmentScope(c, auth.OperationID(), auth.Baseline(), req, emitter, &unkCode, &unkDetail, fn)
 		return runErr
 	})
 	returnedNormally = true
@@ -185,7 +179,7 @@ func (s *Service) validatePendingEnrollRequest(ctx context.Context, req PendingE
 	}
 }
 
-func (s *Service) runPendingEnrollmentScope(ctx context.Context, leaseID security.OperationID, req PendingEnrollmentRequest, emitter *credential.OpEmitter, unkCode, unkDetail *string, fn func(context.Context, *PendingEnrollmentLease) error) (res PendingEnrollmentResult, finalErr error) {
+func (s *Service) runPendingEnrollmentScope(ctx context.Context, leaseID security.OperationID, baseline gate.AuthorizedBaseline, req PendingEnrollmentRequest, emitter *credential.OpEmitter, unkCode, unkDetail *string, fn func(context.Context, *PendingEnrollmentLease) error) (res PendingEnrollmentResult, finalErr error) {
 	enrollCtx, err := fsm.NewPendingEnrollContext(fsm.PendingEnrollContextSpec{
 		LeaseID: leaseID, TargetNode: req.Node.ID(), PinnedRefs: req.PinnedRefs,
 		StagedAt: s.clock.Now().UTC().Round(0), TTL: invresolve.PickIf(req.TTL.IsZero(), s.defaultEnrollTTL, req.TTL),
@@ -193,7 +187,7 @@ func (s *Service) runPendingEnrollmentScope(ctx context.Context, leaseID securit
 	if err != nil {
 		return res, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
-	lease := &PendingEnrollmentLease{svc: s, req: req, state: fsm.NewPendingEnrollState(), emitter: emitter, valid: true}
+	lease := &PendingEnrollmentLease{svc: s, req: req, baseline: baseline, state: fsm.NewPendingEnrollState(), emitter: emitter, valid: true}
 	if err = lease.driveNew(ctx, false, func() (fsm.PendingEnrollInput, error) { return fsm.EnrollInputStage(enrollCtx) }); err != nil {
 		return res, err
 	}

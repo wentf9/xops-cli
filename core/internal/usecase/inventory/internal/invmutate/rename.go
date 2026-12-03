@@ -24,7 +24,7 @@ func ApplyBatchNodeRename(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	driftMap, err := CheckGuardrailRenamePolicy(spec.Guard.Profile, spec.Guard.Policy, spec.Pairs, spec.StrictPolicyDrift, spec.IndirectSync)
+	driftMap, err := CheckGuardrailRenamePolicy(spec.Guard, spec.Pairs, spec.StrictPolicyDrift, spec.IndirectSync)
 	if err != nil {
 		return nil, nil, nil, err
 	}

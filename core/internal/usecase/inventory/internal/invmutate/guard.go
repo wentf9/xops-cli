@@ -11,21 +11,19 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
 )
 
-// IsStrictAgentOrMCP 报告当前写路径是否处于 MCP 沙箱或严格代理配置档（无效配置档失败关闭视同最严）。
+// IsStrictAgentOrMCP 报告当前写路径是否处于 MCP 沙箱或严格代理配置档（无效基线/配置档失败关闭视同最严）。
 func (g GuardInput) IsStrictAgentOrMCP() bool {
-	return g.MCPSandbox || g.Profile == gate.PolicyProfileStrictAgent || !g.Profile.IsValid()
+	p := g.Baseline.Profile()
+	return g.MCPSandbox || p == gate.PolicyProfileStrictAgent || !p.IsValid()
 }
 
-// CheckGuardrailRenamePolicy 对全部拟重命名节点对执行 Guardrail NodeOverrides 单调性核查（严格失败关闭）：
-//   - 无效 GuardrailPolicy 在存在待重命名节点对时立即返回 gate.ErrAuthorizationDenied；
-//   - 无效 PolicyProfileKind 视作最严 strict_agent 处理；
-//   - 任何配置档下均禁止通过改名逃离显式 decision_floor=deny（oldDenied && weakened）或经间接 Host/Identity 同步改名受 deny 保护节点；
-//   - strict_agent 下任意 oldDenied 或 weakened 均返回 gate.ErrScopeEscalated；
-//   - 启用护栏审批的配置档（strict_agent / strict_operator）下，间接 Host/Identity 同步严禁绕过节点级审批直接改名需审批节点；
-//   - 非严格代理模式下仅在非 deny 护栏减弱时返回结构化告警（当 strictDrift=true 时亦阻断）。
+// CheckGuardrailRenamePolicy 对全部拟重命名节点对执行「重命名全风险谱单调律（定理 2）」（严格失败关闭）：
+//   - 无效 AuthorizedBaseline 在存在待重命名节点对时立即返回 gate.ErrAuthorizationDenied；
+//   - 全 Profile（含 DirectOperator）无条件阻断 newDenied，以及 oldDenied && (strictAgent || weakened || indirectSync)；
+//   - 强制审批 Profile（EnforcesGuardrailThresholds || !Profile.IsValid）以真实 EvaluateBatch(u, v) > BaselineRank() 阻断越权；
+//   - 护栏减弱（weakened）在 strict_agent 或 strictDrift=true 下阻断，其余情形返回结构化告警。
 func CheckGuardrailRenamePolicy(
-	profile gate.PolicyProfileKind,
-	pol gate.GuardrailPolicy,
+	guard GuardInput,
 	pairs []RenamePair,
 	strictDrift bool,
 	indirectSync bool,
@@ -33,125 +31,104 @@ func CheckGuardrailRenamePolicy(
 	if len(pairs) == 0 {
 		return nil, nil
 	}
-	if !pol.IsValid() {
-		return nil, domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GuardrailPolicy")))
+	if !guard.Baseline.IsValid() {
+		return nil, domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "AuthorizedBaseline")))
 	}
-	overrides := pol.NodeOverrides()
-	base := pol.ApprovalThreshold()
-	globalModRank := decisionStrictnessRank(security.EvaluateThreshold(security.RiskModerate, base))
+	pol := guard.Baseline.Policy()
+	overrides, base := pol.NodeOverrides(), pol.ApprovalThreshold()
+	profile := guard.Baseline.Profile()
 	strictAgent := profile == gate.PolicyProfileStrictAgent || !profile.IsValid()
-	enforcesApproval := profile.EnforcesGuardrailThresholds()
+	enforcesApproval := profile.EnforcesGuardrailThresholds() || !profile.IsValid()
+	baselineRank := guard.Baseline.BaselineRank()
+	authRisk := guard.Baseline.Risk()
 	out := make(map[inventory.NodeID][]domi18n.Message)
 	for _, p := range pairs {
-		weakened, oldDenied, oldModRank := evaluateRenameGuardrailPair(overrides, base, p.OldID.String(), p.NewID.String())
-		if mustBlockGuardrailRename(strictAgent, enforcesApproval, strictDrift, indirectSync, weakened, oldDenied, oldModRank, globalModRank) {
-			return nil, domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyUCInvRenamePolicyDrift,
-				domi18n.BoundStr("old", p.OldID.String()),
-				domi18n.BoundStr("new", p.NewID.String()))
+		u, v := p.OldID.String(), p.NewID.String()
+		weakened, oldDenied, newDenied := evaluateRenameGuardrailPair(overrides, base, u, v)
+		pairReqRank := decisionStrictnessRank(overrides.EvaluateBatch(base, authRisk, u, v))
+		if err := classifyRenameBlockError(u, v, strictAgent, enforcesApproval, strictDrift, indirectSync, weakened, oldDenied, newDenied, pairReqRank, baselineRank); err != nil {
+			return nil, err
 		}
 		if weakened {
 			out[p.OldID] = append(out[p.OldID], domi18n.NewMessage(
 				domi18n.KeyUCInvRenamePolicyDrift,
-				domi18n.BoundStr("old", p.OldID.String()),
-				domi18n.BoundStr("new", p.NewID.String()),
+				domi18n.BoundStr("old", u),
+				domi18n.BoundStr("new", v),
 			))
 		}
 	}
 	return out, nil
 }
 
-func mustBlockGuardrailRename(strictAgent, enforcesApproval, strictDrift, indirectSync, weakened, oldDenied bool, oldModRank, globalModRank int) bool {
-	if strictAgent && (oldDenied || weakened) {
-		return true
+func classifyRenameBlockError(
+	u, v string,
+	strictAgent, enforcesApproval, strictDrift, indirectSync, weakened, oldDenied, newDenied bool,
+	pairReqRank, baselineRank uint8,
+) error {
+	if newDenied || (oldDenied && (strictAgent || weakened || indirectSync)) {
+		return domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyUCInvRenamePolicyDrift,
+			domi18n.BoundStr("old", u), domi18n.BoundStr("new", v)))
 	}
-	if oldDenied && (weakened || indirectSync) {
-		return true
+	if (enforcesApproval && pairReqRank > baselineRank) || (weakened && (strictAgent || strictDrift)) {
+		return domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyUCInvRenamePolicyDrift,
+			domi18n.BoundStr("old", u), domi18n.BoundStr("new", v))
 	}
-	// 仅当目标节点受额外 NodeOverrides 抬升至高于全局基线的审批级别（oldModRank > globalModRank）时，
-	// 才拦截间接 Host/Identity 同步；普通节点在默认 ApprovalThreshold=RiskModerate 下已由 Gate 对 update_host/update_identity 完成审批。
-	if indirectSync && enforcesApproval && oldModRank > globalModRank {
-		return true
-	}
-	return weakened && strictDrift
+	return nil
 }
 
-func evaluateRenameGuardrailPair(overrides security.NodeOverrides, base security.RiskLevel, oldID, newID string) (weakened, oldDenied bool, oldModRank int) {
+func evaluateRenameGuardrailPair(overrides security.NodeOverrides, base security.RiskLevel, oldID, newID string) (weakened, oldDenied, newDenied bool) {
 	for _, risk := range [3]security.RiskLevel{security.RiskSafe, security.RiskModerate, security.RiskDangerous} {
-		oldDec := overrides.EvaluateNode(base, risk, oldID)
-		newDec := overrides.EvaluateNode(base, risk, newID)
-		oldRank := decisionStrictnessRank(oldDec)
-		newRank := decisionStrictnessRank(newDec)
-		if risk == security.RiskModerate {
-			oldModRank = oldRank
-		}
+		oldRank := decisionStrictnessRank(overrides.EvaluateNode(base, risk, oldID))
+		newRank := decisionStrictnessRank(overrides.EvaluateNode(base, risk, newID))
 		if oldRank == 3 {
 			oldDenied = true
+		}
+		if newRank == 3 {
+			newDenied = true
 		}
 		if newRank < oldRank {
 			weakened = true
 		}
 	}
-	return weakened, oldDenied, oldModRank
+	return weakened, oldDenied, newDenied
 }
 
-func decisionStrictnessRank(dec security.GuardrailDecision) int {
+func decisionStrictnessRank(dec security.GuardrailDecision) uint8 {
 	if dec == nil || !dec.IsValid() {
 		return 3
 	}
-	switch dec.(type) {
-	case *security.DecisionAllow:
-		return 1
-	case *security.DecisionNeedApproval:
-		return 2
-	case *security.DecisionDeny:
-		return 3
-	default:
-		return 3
-	}
+	return dec.Kind().StrictnessRank()
 }
 
-// EvalNode 按护栏策略与全局基准审批阈值评估指定节点在给定操作风险下的决策；无效策略严格失败关闭。
-func (g GuardInput) EvalNode(risk security.RiskLevel, nodeID string) (security.GuardrailDecision, error) {
-	if !g.Policy.IsValid() {
-		return nil, domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GuardrailPolicy")))
+// CheckAffectedNodeIDsGuard 对一组受影响节点 ID 委托外层授权基线执行门控基线守恒复核。
+func CheckAffectedNodeIDsGuard(ids []inventory.NodeID, guard GuardInput) error {
+	if len(ids) == 0 {
+		return guard.Baseline.CheckEffectNodes()
 	}
-	return g.Policy.NodeOverrides().EvaluateNode(g.Policy.ApprovalThreshold(), risk, nodeID), nil
+	raw := make([]string, len(ids))
+	for i, id := range ids {
+		raw[i] = id.String()
+	}
+	return guard.Baseline.CheckEffectNodes(raw...)
 }
 
-// CheckAffectedNodesMutationGuard 在间接更新 Host / Identity / Profile / DefaultIdentity 或执行声明式 Sync Update/Prune 时，
-// 对资产图中全部受影响节点逐一调用 guard.EvalNode 执行失败关闭护栏复核：
-//   - 任意受影响节点在 RiskModerate 下评估为 Deny（或无效决策）时，无论何种配置档均返回 ErrAuthorizationDenied（同时匹配 ErrScopeEscalated）；
-//   - 在强制审批配置档（strict_agent / strict_operator 或无效配置档）下，若任意受影响节点经 NodeOverrides 抬升至高于全局基线的审批级别，
-//     因外层门控未绑定该节点 ID，必须失败关闭返回 gate.ErrScopeEscalated 阻断绕过。
+// CheckAffectedNodesMutationGuard 在间接更新 Host / Identity / Profile / DefaultIdentity 或共享资产包变更时，
+// 将全部受影响节点委托 guard.Baseline.CheckEffectNodes 按门控基线守恒定理复核。
 func CheckAffectedNodesMutationGuard(affected []inventory.Node, guard GuardInput) error {
 	if len(affected) == 0 {
-		return nil
+		return guard.Baseline.CheckEffectNodes()
 	}
-	if !guard.Policy.IsValid() {
-		return domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "GuardrailPolicy")))
+	raw := make([]string, len(affected))
+	for i, n := range affected {
+		raw[i] = n.ID().String()
 	}
-	globalModRank := decisionStrictnessRank(security.EvaluateThreshold(security.RiskModerate, guard.Policy.ApprovalThreshold()))
-	enforcesApproval := guard.Profile.EnforcesGuardrailThresholds() || !guard.Profile.IsValid()
-	for _, n := range affected {
-		dec, err := guard.EvalNode(security.RiskModerate, n.ID().String())
-		if err != nil {
-			return err
-		}
-		rank := decisionStrictnessRank(dec)
-		if rank == 3 {
-			return domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyGateReasonNodeOverrideDeny))
-		}
-		if enforcesApproval && rank > globalModRank {
-			return domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyGateReasonNodeOverrideAppr)
-		}
-	}
-	return nil
+	return guard.Baseline.CheckEffectNodes(raw...)
 }
 
-// CheckImportAffectedNodeGuards 对 ComputeImportPlan 产出的全部直接/间接 Update 与 Prune 节点执行护栏复核与删节点保护（ADR-021 R-B5），
-// 并在 strict_agent/MCP 下阻断篡改被 adhoc_rules Profile 引用的 Identity。
+// CheckImportAffectedNodeGuards 对 ComputeImportPlan 产出的全部受影响节点闭包（含新增、更新、裁剪与间接引用）
+// 执行门控基线守恒复核与删节点保护（ADR-021 R-B5 / P1-6），并在 strict_agent/MCP 下阻断篡改被 adhoc_rules Profile 引用的 Identity。
 func CheckImportAffectedNodeGuards(g inventory.Graph, planRes inventory.ImportPlanResult, guard GuardInput) error {
-	if err := checkImportAffectedNodesList(g, planRes.AffectedNodeIDs, guard); err != nil {
+	if err := checkImportAffectedNodesList(planRes.AffectedNodeIDs, guard); err != nil {
 		return err
 	}
 	if err := checkImportUpdatedIdentityAdHocGuards(g, planRes.Report.Entries, guard); err != nil {
@@ -160,22 +137,27 @@ func CheckImportAffectedNodeGuards(g inventory.Graph, planRes inventory.ImportPl
 	return checkImportPrunedNodesGuards(g, planRes.Report.Entries, guard)
 }
 
-// CheckIdentityAdHocProfileGuard 在 strict_agent / MCP 下阻断修改正被顶层 adhoc_rules 引用 Profile 所绑定的 Identity，
-// 防止 AI/沙箱经间接篡改 Identity 跨界投毒人类 CLI 的 AdHocRules 解析。
-func CheckIdentityAdHocProfileGuard(g inventory.Graph, identID inventory.IdentityID, guard GuardInput) error {
-	if !guard.IsStrictAgentOrMCP() || !identID.IsValid() {
+// CheckIdentityAdHocProfile 在 strict_agent / MCP 下阻断修改正被顶层 adhoc_rules 引用 Profile 所绑定的 Identity，
+// 防止 AI/沙箱经间接篡改 Identity 跨界投毒人类 CLI 的 AdHocRules 解析（供 VaultSaga 写路径与常规写路径共同复用）。
+func CheckIdentityAdHocProfile(g inventory.Graph, identID inventory.IdentityID, rules inventory.AdHocRuleSet, strictAgentOrMCP bool) error {
+	if !strictAgentOrMCP || !identID.IsValid() || !rules.IsValid() {
 		return nil
 	}
 	for _, p := range g.Profiles() {
-		if pid, has := p.IdentityRef().Get(); has && pid.Equal(identID) && len(guard.AdHocRules.ReferencesProfile(p.ID())) > 0 {
+		if pid, has := p.IdentityRef().Get(); has && pid.Equal(identID) && len(rules.ReferencesProfile(p.ID())) > 0 {
 			return domi18n.EF(gate.ErrAuthorizationDenied, domi18n.KeyUCInvAdHocRuleProfileProtected, domi18n.BoundStr("profile", p.ID().String()))
 		}
 	}
 	return nil
 }
 
+// CheckIdentityAdHocProfileGuard 在 GuardInput 上下文下阻断修改正被顶层 adhoc_rules 引用 Profile 所绑定的 Identity。
+func CheckIdentityAdHocProfileGuard(g inventory.Graph, identID inventory.IdentityID, guard GuardInput) error {
+	return CheckIdentityAdHocProfile(g, identID, guard.AdHocRules, guard.IsStrictAgentOrMCP())
+}
+
 // CheckIdentityMutationGuards 对目标 Identity 统一执行 adhoc_rules Profile 防投毒与全量受影响节点护栏复核，
-// 供 UpdateIdentity、EnrollTOTP、EnrollChallenge 与 EnrollEncryptedPrivateKeyIdentity(ReplaceExisting) 对称复用。
+// 供 UpdateIdentity 与 EnrollChallenge 对称复用。
 func CheckIdentityMutationGuards(g inventory.Graph, identID inventory.IdentityID, guard GuardInput) error {
 	if err := CheckIdentityAdHocProfileGuard(g, identID, guard); err != nil {
 		return err
@@ -202,21 +184,8 @@ func checkImportUpdatedIdentityAdHocGuards(g inventory.Graph, entries []inventor
 	return nil
 }
 
-func checkImportAffectedNodesList(g inventory.Graph, ids []inventory.NodeID, guard GuardInput) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	nodeByID := make(map[inventory.NodeID]inventory.Node, len(g.Nodes()))
-	for _, n := range g.Nodes() {
-		nodeByID[n.ID()] = n
-	}
-	affected := make([]inventory.Node, 0, len(ids))
-	for _, id := range ids {
-		if n, ok := nodeByID[id]; ok {
-			affected = append(affected, n)
-		}
-	}
-	return CheckAffectedNodesMutationGuard(affected, guard)
+func checkImportAffectedNodesList(ids []inventory.NodeID, guard GuardInput) error {
+	return CheckAffectedNodeIDsGuard(ids, guard)
 }
 
 func checkImportPrunedNodesGuards(g inventory.Graph, entries []inventory.ImportEntry, guard GuardInput) error {
@@ -266,9 +235,9 @@ func CheckExternalNodeReferences(
 	return invresolve.NewAssetReferencedError("node", targetID.String(), refs)
 }
 
-// BuildGuardInput 组装变更前置护栏检查输入（克隆活跃首连租约映射并提取 Gate 配置档、护栏策略与只读 adhoc_rules）。
+// BuildGuardInput 基于活跃未吊销的外层授权基线组装变更前置护栏检查输入（克隆活跃首连租约映射并注入只读 adhoc_rules）。
 func BuildGuardInput(
-	g gate.Authorizer,
+	baseline gate.AuthorizedBaseline,
 	globalProxy option.ProxyRoute,
 	adHocRules inventory.AdHocRuleSet,
 	active map[security.OperationID]inventory.NodeID,
@@ -277,10 +246,7 @@ func BuildGuardInput(
 	if !adHocRules.IsValid() {
 		adHocRules = inventory.EmptyAdHocRuleSet()
 	}
-	in := GuardInput{GlobalProxy: globalProxy, AdHocRules: adHocRules, MCPSandbox: mcpSandbox}
-	if g != nil {
-		in.Profile, in.Policy = g.Profile(), g.Policy()
-	}
+	in := GuardInput{Baseline: baseline, GlobalProxy: globalProxy, AdHocRules: adHocRules, MCPSandbox: mcpSandbox}
 	if len(active) > 0 {
 		in.ActiveEnrollNodes = make(map[inventory.NodeID]bool, len(active))
 		for _, nid := range active {

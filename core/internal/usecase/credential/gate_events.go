@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -30,7 +31,8 @@ func (s *Service) runVaultControlMutation(
 		defaultSummary = action + " " + resolvedStore
 	}
 	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, defaultSummary)
-	gateReq, err := buildMutateGateRequest(action, "", params, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
+	effRisk := credutil.EnforceMinRisk(security.RiskModerate, req.Risk)
+	gateReq, err := buildMutateGateRequest(action, "", params, effRisk, summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
@@ -111,6 +113,37 @@ func (s *Service) validateInteractiveControlCall(ctx context.Context, req Intera
 	return ctrl, resolvedStore, nil
 }
 
+// GateTargetBinding 封装门控 OperationBinding 的目标节点绑定模式（全局 / 单节点 / 多节点集合，类型别名下沉至 credutil）。
+type GateTargetBinding = credutil.GateTargetBinding
+
+// GlobalGateTarget / SingleNodeGateTarget / MultiNodeGateTarget 构造强类型门控目标绑定（薄转发至 credutil）。
+func GlobalGateTarget() GateTargetBinding { return credutil.GlobalGateTarget() }
+func SingleNodeGateTarget(nodeID string) GateTargetBinding {
+	return credutil.SingleNodeGateTarget(nodeID)
+}
+func MultiNodeGateTarget(nodeIDs ...string) GateTargetBinding {
+	return credutil.MultiNodeGateTarget(nodeIDs...)
+}
+
+// EnforceMinRisk 按风险并半格施加单调风险下界，阻断调用方传 RiskSafe 降级绕过审批（薄转发至 credutil）。
+func EnforceMinRisk(minRisk security.RiskLevel, reqRisk algebraic.Option[security.RiskLevel]) security.RiskLevel {
+	return credutil.EnforceMinRisk(minRisk, reqRisk)
+}
+
+// BuildGateRequestWithTarget 按显式目标绑定模式 GateTargetBinding 构造强类型 GateRequest[C]（薄转发至 credutil）。
+func BuildGateRequestWithTarget[C security.Capability](
+	capKind security.CapabilityKind,
+	tool, action string,
+	target GateTargetBinding,
+	params map[string]string,
+	risk security.RiskLevel,
+	summary string,
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+) (gate.GateRequest[C], error) {
+	return credutil.BuildGateRequestWithTarget[C](capKind, tool, action, target, params, risk, summary, approval, stream)
+}
+
 // BuildGateRequest 构造强类型 GateRequest[C]，供 credential 与 inventory 用例共享统一能力绑定与门控装配
 // （薄转发至 credutil.BuildGateRequest）。
 func BuildGateRequest[C security.Capability](
@@ -123,6 +156,20 @@ func BuildGateRequest[C security.Capability](
 	stream *events.OperationStream,
 ) (gate.GateRequest[C], error) {
 	return credutil.BuildGateRequest[C](capKind, tool, action, nodeID, params, risk, summary, approval, stream)
+}
+
+// DiffGraphAffectedNodeIDs 计算资产图 before -> after 的完整物理效应受影响节点闭包（薄转发至 credutil）。
+func DiffGraphAffectedNodeIDs(before, after inventory.Graph, extraNodes ...inventory.NodeID) []inventory.NodeID {
+	return credutil.DiffGraphAffectedNodeIDs(before, after, extraNodes...)
+}
+
+// CheckGraphMutationBaseline 在 CommitCAS 前对全图差分效应闭包执行外层授权基线守恒复核（薄转发至 credutil）。
+func CheckGraphMutationBaseline(
+	before, after inventory.Graph,
+	extraNodes []inventory.NodeID,
+	baseline gate.AuthorizedBaseline,
+) error {
+	return credutil.CheckGraphMutationBaseline(before, after, extraNodes, baseline)
 }
 
 // ReportOutcomeUnknown 在写路径结果未知或半提交时向 Gate 上报 execution.OutcomeUnknown 并返回对应的 Option 供终态事件复用

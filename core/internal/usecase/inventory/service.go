@@ -258,20 +258,20 @@ func runInspect[T any](ctx context.Context, s *Service, action, summary string, 
 }
 
 //xops:syncclosure
-func runMutate[T any](ctx context.Context, s *Service, action, nodeID string, params map[string]string, summary string, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission], stream *events.OperationStream, fn func(context.Context, security.TraceID, security.OperationID) (T, string, string, error)) (out T, err error) {
+func runMutate[T any](ctx context.Context, s *Service, action string, target credential.GateTargetBinding, params map[string]string, summary string, risk algebraic.Option[security.RiskLevel], approval algebraic.Option[gate.ApprovalSubmission], stream *events.OperationStream, fn func(context.Context, invmutate.GuardInput) (T, string, string, error)) (out T, err error) {
 	defer closeIfNonNil(stream)
 	if err = s.requireStoreAndGate(ctx, risk); err != nil {
 		return out, err
 	}
 	// 单调风险下界（Join-Semilattice）：资产写操作固有风险至少为 RiskModerate，调用方仅可抬升至 RiskDangerous，绝不可降级为 RiskSafe 绕过审批。
-	effRisk := security.RiskModerate.Join(risk.OrElse(security.RiskSafe))
-	gateReq, err := credential.BuildGateRequest[security.CapMutate](security.CapabilityMutate, toolInventory, action, nodeID, params, effRisk, summary, approval, stream)
+	effRisk := credential.EnforceMinRisk(security.RiskModerate, risk)
+	gateReq, err := credential.BuildGateRequestWithTarget[security.CapMutate](security.CapabilityMutate, toolInventory, action, target, params, effRisk, summary, approval, stream)
 	if err != nil {
 		return out, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
 	err = gate.WithAuthorized[security.CapMutate](ctx, s.gate, gateReq, func(c context.Context, auth gate.Authorized[security.CapMutate]) (rErr error) {
 		var unkCode, unkDetail string
-		out, unkCode, unkDetail, rErr = fn(c, auth.TraceID(), auth.OperationID())
+		out, unkCode, unkDetail, rErr = fn(c, s.buildMutationGuardInput(auth.Baseline()))
 		_ = credential.ReportOutcomeUnknown(auth, unkCode, unkDetail)
 		return rErr
 	})
@@ -349,10 +349,10 @@ func (s *Service) commitGraphCAS(ctx context.Context, baseRev ports.Revision, ne
 	}
 }
 
-func (s *Service) buildMutationGuardInput() invmutate.GuardInput {
+func (s *Service) buildMutationGuardInput(baseline gate.AuthorizedBaseline) invmutate.GuardInput {
 	s.pending.mu.Lock()
 	defer s.pending.mu.Unlock()
-	return invmutate.BuildGuardInput(s.gate, s.globalOptions.Proxy(), s.guardAdHocRules, s.pending.activeEnrollNodes, s.mcpSandbox)
+	return invmutate.BuildGuardInput(baseline, s.globalOptions.Proxy(), s.guardAdHocRules, s.pending.activeEnrollNodes, s.mcpSandbox)
 }
 
 func (s *Service) snapshotActiveEnrollNodes() map[inventory.NodeID]bool {

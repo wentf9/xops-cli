@@ -248,7 +248,7 @@ func (s *Service) prepareKeyEnrollReplace(
 	if !req.ReplaceExisting {
 		return algebraic.None[inventory.SyncSource](), domi18n.EF(ErrAssetAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", req.IdentityID.String()))
 	}
-	if err := invmutate.CheckIdentityMutationGuards(g, req.IdentityID, s.buildMutationGuardInput()); err != nil {
+	if err := invmutate.CheckIdentityAdHocProfile(g, req.IdentityID, s.guardAdHocRules, s.isStrictAgentOrMCP()); err != nil {
 		return algebraic.None[inventory.SyncSource](), err
 	}
 	if !slices.EqualFunc(invresolve.SecretRefsForIdentity(g, req.IdentityID), st.expectedOldRefs, secret.Ref.Equal) {

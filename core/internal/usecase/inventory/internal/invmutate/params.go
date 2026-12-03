@@ -3,6 +3,7 @@ package invmutate
 import (
 	"cmp"
 	jsonv2 "encoding/json/v2"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -302,6 +303,45 @@ func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) 
 	}
 	if mp, ok := spec.MergePolicy.Get(); ok && mp.IsValid() {
 		p["merge_policy"] = mp.String()
+	}
+	return p, nil
+}
+
+// PendingEnrollGateParams 构造 WithPendingEnrollment 的完整载荷承诺摘要与目标参数绑定（防 INV-E4 审批掉包）。
+func PendingEnrollGateParams(req PendingEnrollmentRequest) (map[string]string, error) {
+	pinned := make([]string, 0, len(req.PinnedRefs))
+	for _, r := range req.PinnedRefs {
+		if !r.IsValid() {
+			return nil, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PinnedRefs"))
+		}
+		pinned = append(pinned, r.String())
+	}
+	slices.Sort(pinned)
+	pinned = slices.Compact(pinned)
+	dig, err := CanonicalPayloadDigest(struct {
+		Host       algebraic.Option[inventory.Host]     `json:"host,omitzero"`
+		Identity   algebraic.Option[inventory.Identity] `json:"identity,omitzero"`
+		Node       inventory.Node                       `json:"node"`
+		PinnedRefs []string                             `json:"pinned_refs,omitzero"`
+	}{Host: req.Host, Identity: req.Identity, Node: req.Node, PinnedRefs: pinned})
+	if err != nil {
+		return nil, err
+	}
+	p := map[string]string{
+		"node_id":        req.Node.ID().String(),
+		"host_id":        req.Node.HostRef().String(),
+		"payload_digest": dig,
+	}
+	if h, ok := req.Host.Get(); ok {
+		p["host_id"] = h.ID().String()
+	}
+	if ident, ok := req.Identity.Get(); ok {
+		p["identity_id"] = ident.ID().String()
+	} else if iid, ok := req.Node.IdentityRef().Get(); ok {
+		p["identity_id"] = iid.String()
+	}
+	if len(pinned) > 0 {
+		p["pinned_refs"] = strings.Join(pinned, ",")
 	}
 	return p, nil
 }

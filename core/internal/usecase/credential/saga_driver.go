@@ -39,7 +39,8 @@ func (s *Service) executeSagaAuthorized(
 	targetLabel := pickIf(req.NewRef.IsValid(), req.NewRef.String(), req.TargetStore)
 	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, action+" "+targetLabel)
 	params := credutil.BuildSagaGateParams(req.NewRef, req.TargetStore, req.OldRef)
-	gateReq, err := buildMutateGateRequest(action, req.NodeID, params, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
+	effRisk := credutil.EnforceMinRisk(security.RiskModerate, req.Risk)
+	gateReq, err := buildMutateGateRequest(action, req.NodeID, params, effRisk, summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return SagaResult{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
@@ -172,6 +173,7 @@ func (s *Service) driveVaultSaga(
 		return SagaResult{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
 
+	baseline := auth.Baseline()
 	rs := &sagaRunState{cur: initSt}
 	nextIn := fsm.VaultInputStart()
 	for range maxVaultSagaSteps {
@@ -185,7 +187,7 @@ func (s *Service) driveVaultSaga(
 		if len(effs) != 1 {
 			return SagaResult{}, domi18n.WrapSentinel(ErrSagaUncertain, domi18n.E(domi18n.KeyUCCredSagaEffectCount, domi18n.Str("state", rs.cur.Kind().String()), domi18n.Int("expected", 1), domi18n.Int("actual", len(effs))))
 		}
-		nextIn, err = s.execSagaEffect(ctx, effs[0], req, newSecret, rs)
+		nextIn, err = s.execSagaEffect(ctx, effs[0], req, newSecret, baseline, rs)
 		if err != nil {
 			return SagaResult{}, err
 		}
@@ -239,6 +241,7 @@ func (s *Service) execSagaEffect(
 	req VaultSagaRequest,
 	//xops:borrowed
 	newSecret *secret.SecretBox,
+	baseline gate.AuthorizedBaseline,
 	rs *sagaRunState,
 ) (fsm.VaultSagaInput, error) {
 	switch eff.Kind() {
@@ -247,7 +250,7 @@ func (s *Service) execSagaEffect(
 	case fsm.VaultEffectVerifyReadback:
 		return s.runEffectVerifyReadback(ctx, eff.Ref(), newSecret, req.VerifyNewRef, rs)
 	case fsm.VaultEffectCommitConfigCAS:
-		return s.runEffectCommitConfigCAS(ctx, eff.Ref(), req, rs)
+		return s.runEffectCommitConfigCAS(ctx, eff.Ref(), req, baseline, rs)
 	case fsm.VaultEffectCheckOldRefs:
 		// CheckOldRefs 仅在 CommitConfigCAS 持久提交后执行，须与外部取消隔离以保证正常收尾回收。
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupEffectTimeout)

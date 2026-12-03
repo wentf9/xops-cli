@@ -117,9 +117,10 @@ func (s *Service) DeleteSecret(ctx context.Context, req DeleteSecretRequest) err
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Ref"))
 	}
 	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, "delete secret "+req.Ref.String())
+	effRisk := credutil.EnforceMinRisk(security.RiskDangerous, req.Risk)
 	gateReq, err := buildMutateGateRequest(
 		"vault_delete_secret", "", map[string]string{"secret_ref": req.Ref.String()},
-		req.Risk.OrElse(security.RiskDangerous), summary, req.Approval, req.OperationStream,
+		effRisk, summary, req.Approval, req.OperationStream,
 	)
 	if err != nil {
 		return domi18n.WrapSentinel(ErrInvalidRequest, err)
@@ -162,7 +163,8 @@ func (s *Service) GCUnreferencedSecrets(ctx context.Context, req GCUnreferencedR
 		return GCUnreferencedResult{}, err
 	}
 	summary := pickIf(req.ScopeSummary != "", req.ScopeSummary, fmt.Sprintf("gc %d candidate secrets", len(candidates)))
-	gateReq, err := buildMutateGateRequest("vault_gc_secrets", "", nil, req.Risk.OrElse(security.RiskModerate), summary, req.Approval, req.OperationStream)
+	effRisk := credutil.EnforceMinRisk(security.RiskModerate, req.Risk)
+	gateReq, err := buildMutateGateRequest("vault_gc_secrets", "", nil, effRisk, summary, req.Approval, req.OperationStream)
 	if err != nil {
 		return GCUnreferencedResult{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}

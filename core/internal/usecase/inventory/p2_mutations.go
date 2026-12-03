@@ -98,10 +98,13 @@ func (s *Service) UpsertManagedNodeBundle(ctx context.Context, req UpsertManaged
 		closeIfNonNil(req.OperationStream)
 		return MutationResult{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RenameFrom"))
 	}
-	authNodeID := req.RenameFrom.OrElse(req.Node.ID()).String()
+	target := credential.SingleNodeGateTarget(req.Node.ID().String())
+	if from, ok := req.RenameFrom.Get(); ok && !from.Equal(req.Node.ID()) {
+		target = credential.MultiNodeGateTarget(from.String(), req.Node.ID().String())
+	}
 	return s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "ManagedNodeBundle", action: "upsert_managed_node_bundle",
-		nodeID: authNodeID, targetID: req.Node.ID().String(),
+		target: target, targetID: req.Node.ID().String(),
 		buildParams: func() (map[string]string, error) { return invmutate.BundleGateParams(req) }, sum: req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.GCUnreferencedOldSecrets,
 		risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
@@ -120,15 +123,15 @@ func (s *Service) RememberTarget(ctx context.Context, req RememberTargetRequest)
 		return RememberTargetResult{}, err
 	}
 	var built invresolve.RememberBuiltEntities
-	authNodeID := ""
+	target := credential.GlobalGateTarget()
 	targetLabel := req.Endpoint.String()
 	if nid, ok := req.NodeID.Get(); ok {
-		authNodeID = nid.String()
+		target = credential.SingleNodeGateTarget(nid.String())
 		targetLabel = nid.String()
 	}
 	mut, err := s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "RememberTarget", action: "remember_target",
-		nodeID: authNodeID, targetID: targetLabel,
+		target: target, targetID: targetLabel,
 		buildParams: func() (map[string]string, error) { return invmutate.RememberGateParams(req) }, sum: req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, risk: req.Risk, approval: req.Approval, stream: req.OperationStream,
 		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
@@ -221,7 +224,7 @@ func (s *Service) buildEnrollTOTPSagaRequest(
 		Action: "enroll_totp", ScopeSummary: invresolve.PickIf(req.ScopeSummary != "", req.ScopeSummary, "enroll totp "+req.IdentityID.String()),
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 		MutateGraph: func(c context.Context, snap ports.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
-			if err := invmutate.CheckIdentityMutationGuards(snap.Graph(), req.IdentityID, s.buildMutationGuardInput()); err != nil {
+			if err := invmutate.CheckIdentityAdHocProfile(snap.Graph(), req.IdentityID, s.guardAdHocRules, s.isStrictAgentOrMCP()); err != nil {
 				return invresolve.ZeroVal[inventory.Graph](), err
 			}
 			rule, err := inventory.NewRuleTOTP(meta, newRef)
@@ -251,7 +254,7 @@ func (s *Service) EnrollChallenge(ctx context.Context, req EnrollChallengeReques
 	var updated inventory.Identity
 	mut, err := s.runCASMutation(ctx, casMutationSpec{
 		valid: true, label: "ChallengeRule", action: "enroll_challenge",
-		targetID:         req.IdentityID.String(),
+		target: credential.GlobalGateTarget(), targetID: req.IdentityID.String(),
 		buildParams:      func() (map[string]string, error) { return invmutate.EnrollChallengeGateParams(req) },
 		sum:              req.ScopeSummary,
 		expectedRevision: req.ExpectedRevision, gcSecrets: req.ReplaceRule && req.GCUnreferencedOldSecrets,

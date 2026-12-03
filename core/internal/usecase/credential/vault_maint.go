@@ -266,7 +266,7 @@ func runVaultMaintMutation[T any](
 	stream *events.OperationStream,
 	run func(authCtx context.Context, auth gate.Authorized[security.CapMutate]) (T, algebraic.Option[execution.ExecutionOutcome], error),
 ) (out T, gateErr error) {
-	effRisk := risk.OrElse(security.RiskDangerous).Join(security.RiskDangerous)
+	effRisk := credutil.EnforceMinRisk(security.RiskDangerous, risk)
 	gateReq, err := buildMutateGateRequest(action, "", params, effRisk, summary, approval, stream)
 	if err != nil {
 		return out, domi18n.WrapSentinel(ErrInvalidRequest, err)

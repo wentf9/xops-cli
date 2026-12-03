@@ -252,7 +252,7 @@ func FoldDecision(
 	anyProtected bool,
 	blockedHit bool,
 ) security.GuardrailDecision {
-	ovDec := evaluateBindingOverrides(approvalThreshold, nodeOverrides, binding, effRisk)
+	ovDec := nodeOverrides.EvaluateBinding(approvalThreshold, effRisk, binding)
 	var dec security.GuardrailDecision
 	switch profile {
 	case ProfileDirectOperator:
@@ -272,20 +272,6 @@ func FoldDecision(
 		dec = security.JoinDecisions(dec, security.NewDecisionDenyWithCode("verdict_denied", "security verdict denied"))
 	}
 	return dec
-}
-
-func evaluateBindingOverrides(threshold security.RiskLevel, overrides security.NodeOverrides, binding security.OperationBinding, effRisk security.RiskLevel) security.GuardrailDecision {
-	nodes := binding.NodeIDs()
-	primary := binding.NodeID()
-	if len(nodes) == 0 {
-		return overrides.EvaluateNode(threshold, effRisk, primary)
-	}
-	all := make([]string, 0, len(nodes)+1)
-	if primary != "" {
-		all = append(all, primary)
-	}
-	all = append(all, nodes...)
-	return overrides.EvaluateBatch(threshold, effRisk, all...)
 }
 
 // DirectOperatorBaseDecision 在 DirectOperator 模式下保留显式 Deny，将其余审批/放行折叠为允许。
