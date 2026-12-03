@@ -48,6 +48,8 @@ npm run docs:check
 - [XOps v2 剩余全功能对等与交互体验补齐分阶段实施计划](./v2-feature-parity-implementation-plan.md)
 - [XOps v2 配置架构收敛与原生复用设计规范（ADR-021，已实施完工）](./v2-config-convergence-design.md)
 - [XOps v2 配置架构收敛分阶段实施计划（ADR-021，已实施完工）](./v2-config-convergence-implementation-plan.md)
+- [XOps v2 统一命令行解析架构与 `exec` 脚本参数执行设计规范（ADR-022，v1.1 待评审）](./v2-cli-argparser-design.md)
+- [XOps v2 统一命令行解析架构与 `exec` 脚本参数执行分阶段实施计划（ADR-022，v1.1 待评审）](./v2-cli-argparser-implementation-plan.md)
 - [XOps v2 本地多平台测试与私有 CI 搭建指南](./v2-local-multiplatform-ci.md)
 - [文档维护指南](./docs.md)
 

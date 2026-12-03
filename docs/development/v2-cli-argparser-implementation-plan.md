@@ -1,0 +1,177 @@
+# XOps v2 统一命令行解析架构与 `exec` 脚本参数执行分阶段实施计划（ADR-022）
+
+> **关联设计规范**：[XOps v2 统一命令行解析架构与 `exec` 脚本参数执行设计规范（ADR-022，v1.1）](./v2-cli-argparser-design.md)  
+> **关联工程宪法**：[AGENTS.md](../../AGENTS.md) · [Architecture RFC](./v2-architecture-rfc.md) · [OpenSSH 兼容规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等规范（ADR-020）](./v2-feature-parity-design.md) · [配置收敛规范（ADR-021）](./v2-config-convergence-design.md)  
+> **核验基线**：`2165b785`（`refactor/v2-architecture`，原锁 `core/v1.5.0`，2026-12-03）→ 计划随 `R-B1`/`R-M6` 核心根治锁版 **`core/v1.5.1`**  
+> **计划状态**：**v1.1（已完成双路源码对抗评审校准 `R-B1..R-B7` / `R-M1..R-M8` / `R-N1..R-N5`，待确认后按 Phase 0–4 执行）**
+
+> [!IMPORTANT]
+> **执行铁律与零破坏边界**
+> 1. 全流程严守 **Go 1.27+**（`CGO_ENABLED=0`）、0 新增三方依赖、三模块 0 `replace`、外层不设 `GOWORK=off`（由 [`scripts/ci/verify.go`](../../scripts/ci/verify.go) 按模块局部管控）、0 改动 `tools/xopsvet`、0 `CommandPlan` 摘要/序列化格式变更、非特权包与全仓测试 0 `//nolint:`；
+> 2. **核心缺陷随 Phase 0 前置根治，延后至 Phase 4 实测收敛后锁版 `core/v1.5.1`**：Phase 0 `P0-T0` 修复 `R-B1`（`BatchExec` 批量脚本双发）与 `R-M6`（单机/批量 `PlanKindScript` 自动继承 `Node > Global` 外层方言），开发期经 `go.work` 联调验收，待 `P4-T1` 真实 `sshd` 端到端全绿后再经用户确认打 `core/v1.5.1` Tag、锁根 `go.mod` 并通过 `--gowork-off` 终验；
+> 3. 严格遵守体量与复杂度上限：单包 prod `<= 3,000 LOC`、逻辑单文件 `<= 500 LOC`、声明式 `*_spec.go <= 800 LOC`、`gocognit <= 15`，所有新建/改动逻辑配齐简体中文注释；临界包（`cmdasset`/`assetfmt`/`cmdtransfer`）逐阶段保持 `< 3,000 LOC`。
+
+---
+
+## 1. 阶段依赖拓扑与门禁总览（Phase 0 – Phase 4，5 道硬门禁 + `core/v1.5.1` 锁版）
+
+```mermaid
+flowchart TD
+    P0T0["P0-T0: core/ 根治 R-B1(batch_lease脚本双发) + R-M6(sessplan/autoplan脚本外层方言继承)"] --> G0A["verify --stage=core + --stage=dst"]
+    P0T1["P0-T1: internal/i18n 精确5文件注册4新错误键 (catalog_cli_spec.go + cli.yaml)"] --> P0T2["P0-T2: 新建 internal/entry/cli/cliflag (6小文件 + BestEffort双轨 + Fuzz)"]
+    G0A --> G0{"Gate G0: xopsvet + core + 单包 root(i18n / cliflag) + Fuzz"}
+    P0T2 --> G0
+
+    G0 --> P1T1["P1-T1: 新建 internal/entry/cli/clispec (全16命令+全部2/3级别名+Playbook窄提权组)"]
+    P1T1 --> P1T2["P1-T2: clikit 切 cliflag.PreScan* + 删 lang_scan_spec.go + HasJSONFlagForSpec + diagnostic/hooks修复"]
+    P1T2 --> G1{"Gate G1: xopsvet + verify --stage=root --pkg=./internal/entry/cli/..."}
+
+    G1 --> P2T1["P2-T1: cmdssh/ssh 迁入 cliflag (目标后标志 + 11长别名 + SSHCommandArgs.Common + 单趟回放)"]
+    G1 --> P2T2["P2-T2: cmdssh/exec 迁入 cliflag (R-B2/R-B6/R-M6 + --shell -- args + Argv边界)"]
+    G1 --> P2T3["P2-T3: cmdssh/tunnel + mux 迁入 cliflag (OptionalSubcommand+help + -f/--daemon + HasJSONFlagForSpec)"]
+    P2T1 --> G2{"Gate G2: xopsvet + verify --stage=root --pkg=./internal/entry/cli/cmdssh/..."}
+    P2T2 --> G2
+    P2T3 --> G2
+
+    G2 --> P3T1["P3-T1: cmdtransfer (scp/sftp) 迁入 cliflag + --quiet/-q统一 + OptionalSubcommand+help"]
+    G2 --> P3T2["P3-T2: cmdasset (hosts/creds/config + 3级profiles) 迁入 cliflag + 全叶 HasJSONFlagForSpec"]
+    G2 --> P3T3["P3-T3: cmdops (playbook/doctor/audit/mcp/tui) + cli/app.go 迁入 cliflag (R-B5/R-M7)"]
+    G2 --> P3T4["P3-T4: cmd/xops-migrate (ADR-018隔离: main.go 3缺陷 + flags.go/cmd_playbook.go对齐, R-M8)"]
+    P3T1 --> G3{"Gate G3: verify.go --stage=all 全仓三模块绿灯"}
+    P3T2 --> G3
+    P3T3 --> G3
+    P3T4 --> G3
+
+    G3 --> P4T1["P4-T1: 新建 cmd/xops/openssh_sshd_argparser_e2e_unix_test.go 真实 sshd E2E (R-N4)"]
+    P4T1 --> LOCK{"锁版里程碑: 用户确认后打 core/v1.5.1 Tag + 锁根 go.mod"}
+    LOCK --> P4T2["P4-T2: cli_help.yaml(不写rootcatalog) + 双语文档/Skill + RFC/feature-diff/AGENTS.md(1978词条)"]
+    P4T2 --> P4T3["P4-T3: 全量包 LOC / 单文件<=500 / gocognit<=15 / 0 nolint 复检"]
+    P4T3 --> G4{"Gate G4: verify(all+cross+dst [--gowork-off]) + docs:check/build + test_ci_changes"}
+```
+
+---
+
+## 2. 包容量基线与目标体量账本（基线 `2165b785` 实测）
+
+| 包路径 | 当前 prod LOC | ADR-022 改造后预期 | 控制策略（上限 `3,000 LOC`） |
+| :--- | :---: | :---: | :--- |
+| `core/internal/usecase/automation` | — | 净减 ~4 LOC | `batch_lease.go` 删除重复 `StdinPayload` 构造 |
+| `core/internal/usecase/automation/internal/autoplan` | — | 净增 ~4 LOC | `plan.go` 替换死分支 `DialectUnknown` 继承节点外层方言 |
+| `core/internal/usecase/session/internal/sessplan` | — | 净增 ~8 LOC | `command_policy.go` 对 `PlanKindScript` 重投影 `Node > Global` 外层方言 |
+| `internal/entry/cli/cliflag`（新建） | 0 | ~800 | 拆 6 小文件：`doc.go`/`spec.go`/`lex.go`/`parse.go`/`prescan.go`/`groups.go`，每文件 `<= 300 LOC`（`R-N3`） |
+| `internal/entry/cli/clispec`（新建） | 0 | ~1,150 | 拆 5 声明文件：`root_spec.go`/`ssh_spec.go`/`transfer_spec.go`/`asset_spec.go`/`ops_spec.go`，每文件 `<= 400 LOC` |
+| `internal/entry/cli/clikit` | 2,628 | ~2,380 | 删 `lang_scan_spec.go`（-201）+ 瘦身 `lang_scan.go`（-170）+ 新增 `HasJSONFlagForSpec`/`WithCommon`/`diagnostic.go` 2 方法 |
+| `internal/entry/cli/clikit/internal/optkit` | 1,228 | ~1,330 | `ErrUsage = cliflag.ErrUsage`；新增统一 `Occurrence` 绑定函数 |
+| `internal/entry/cli/cmdssh` | 1,976 | ~2,020 | `exec_script.go` 透传 `Argv`/`--symlink-policy` + `R-M6` 先 `#!` 后叠 `--dialect` |
+| `internal/entry/cli/cmdssh/internal/sshfmt` | 2,216 | ~2,100 | 删 4 套手写循环，切 `cliflag.Parse` + 单趟有序回放 |
+| `internal/entry/cli/cmdtransfer` | 2,850 | ~2,680 | 删 `scp_parse.go`/`sftp.go` 手写词法与短簇循环（余量 150 → 320 LOC） |
+| `internal/entry/cli/cmdasset` | 2,891 | ~2,720 | 删重复扫描样板 + 切 `HasJSONFlagForSpec`（余量 109 → 280 LOC） |
+| `internal/entry/cli/cmdasset/internal/assetfmt` | 2,894 | ~2,750 | 收敛 `ParseLongFlags` 家族样板（余量 106 → 250 LOC） |
+| `internal/entry/cli/cmdasset/internal/assetprof` | 1,848 | ~1,800 | 切 `cliflag.Parse` + `HasJSONFlagForSpec` |
+| `internal/entry/cli/cmdops` | 1,726 | ~1,650 | 合并 5 套手写游标循环 + 切 `HasJSONFlagForSpec` |
+| `internal/entry/cli` | 579 | ~560 | `app.go` 切 `clispec`（保留 `RootPrefix`/`help` 路由契约） |
+| `cmd/xops-migrate` | 2,301 | ~2,380 | ADR-018 隔离；补修 `main.go` 3 缺陷 + `flags.go`/`cmd_playbook.go` 对齐 |
+
+---
+
+## 3. 分阶段详细工作包与验收标准
+
+### Phase 0：核心脚本链路根治、错误词条注册与 `cliflag` 核心引擎
+
+| 任务 ID | 工作包内容 | 目标路径 | 验收重点 |
+| :--- | :--- | :--- | :--- |
+| **`P0-T0`** | **核心 `PlanKindScript` 双缺陷根治（`R-B1` + `R-M6`，0 改 `CommandPlan` 摘要）**：<br>① `R-B1`：移除 `core/internal/usecase/automation/batch_lease.go:57-60` 中重复构造 `streams.Stdin` 的代码，对 `PlanKindScript` 传 `Stdin: nil`；同步修正 `core/internal/usecase/automation/automation_ext_test.go:163-175`（`scriptedSession.Start`）与 `core/internal/sim/memtree/remote_session.go:82-110`，由 `Start` 唯一消费 `cmd.StdinPayload()` 并断言 `streams.Stdin == nil`；<br>② `R-M6`：更新 `core/internal/usecase/session/internal/sessplan/command_policy.go:69-88`（`ResolveEffectiveCommand`）与 `core/internal/usecase/automation/internal/autoplan/plan.go:316-339`（`effectiveBatchScriptMode`），在 `PlanKindScript && override.IsNone()` 时，若 `Node > Global` 指定了非默认有效 `Dialect`，自动调用 `cmd.WithOuterDialect(d)` 保留脚本解释器与 `Argv` 并按目标外层方言转义。 | `core/internal/usecase/automation/{batch_lease.go,automation_ext_test.go}`, `core/internal/usecase/automation/internal/autoplan/plan.go`, `core/internal/usecase/session/internal/sessplan/command_policy.go`, `core/internal/sim/memtree/remote_session.go` | 新增单机与批量 `PlanKindScript + Argv` 在 `csh`/`fish` 节点自动重投影与不兼容 `cmd` 节点 fail-closed 单测；新增 `batch_lease` 校验 `streams.Stdin == nil` 单测；`verify.go --stage=core` 与 `--stage=dst` 全绿。 |
+| **`P0-T1`** | **精确 5 文件注册 4 个新 Root i18n 错误键（`R-M5`）**：在 `internal/i18n/keys_cli_spec.go`、`internal/i18n/internal/rootcatalog/catalog_cli_spec.go`（`lookupCLI` 与 `errorKeysCLI()` 两处）、`internal/i18n/locales/en/cli.yaml`、`internal/i18n/locales/zh/cli.yaml`、`internal/i18n/keys_bijection_test.go` 新增 `KeyCLIShortHelpNoCluster`、`KeyCLIExecScriptArgsRequireDash`、`KeyCLIExecPosTargetConflictSelector`、`KeyCLIExecSymlinkPolicyRequiresFile`（不碰 `cli_help.yaml` 与 `rootcatalog` 展示键隔离红线）。 | `internal/i18n/{keys_cli_spec.go,keys_bijection_test.go,locales/{en,zh}/cli.yaml}`, `internal/i18n/internal/rootcatalog/catalog_cli_spec.go` | `internal/i18n` 双射与回退校验全绿；`i18nguard` 规则 1–5 零违例。 |
+| **`P0-T2`** | **构建纯 Go 声明式解析内核 `internal/entry/cli/cliflag`（6 小文件，`R-B3`/`R-B5`/`R-B6`/`R-M1`/`R-M2`/`R-N1..N3`）**：<br>① `doc.go` & `spec.go`：权威哨兵 `ErrUsage`、`//xops:failclosed` 枚举（`FlagKind`/`FlagRole` 含 `FlagRoleExclusionSelector`/`StopPolicy`）、`FlagDef`（含 `NoValueEq`）、`CommandSpec`（含 `DisableHelpShort`/`StopOnUnknownFlag`/`OptionalSubcommand`）、`Occurrence`/`Parsed`/`PreScanResult`、`ValidateSpec`（验 0 重复、0 注册 `'h'`、0 父子冲突、0 非法零值）；<br>② `lex.go` & `parse.go`：长选项（`true/1/yes`/`false/0/no`、`NoValueEq`）、OpenSSH 短簇与紧贴值（不剥离 `=`）、独立 `-h` 禁混写（`KeyCLIShortHelpNoCluster` 强制 `BoundStr`）、`OptionalSubcommand` 单次跃迁+父标志继承+`--` 后禁用、4 种 `StopPolicy`（`StopAtFirstPositional` 剩余入 `PassThrough`、`StopExecAware` 拆 `hasAll`/`hasOtherInc`/`hasExclude`/`hasShell` 无粘滞冲突）；<br>③ `prescan.go`：提供双轨 API `PreScan`/`PreScanCommand` 与无 `error` 的 `PreScanBestEffort`/`PreScanCommandBestEffort`（满足 `failclosed`），永不在 `-h`/`--help`/`-V`/`--version` 短路退出、严格执行短簇 4 步表（遇未知短标立即中止本簇返回 0）、支持未知命令词回退扫描至 `--`；<br>④ `groups.go`：纯函数零全局 `var` 标志组（`CommonFlagDefs`、`HelpOnlyCommonFlagDefs`、`CommonSSHFlagDefs`、`DiagFlagDefs`、`ControlSocketFlagDefs`、`PrivilegeFlagDefs`、`PlaybookPrivilegeFlagDefs`、`RememberFlagDefs`、`SelectorFlagDefs`）；<br>⑤ 将 `clikit/internal/optkit/doc.go:26` 的 `ErrUsage` 改为 `cliflag.ErrUsage`。 | `internal/entry/cli/cliflag/{doc,spec,lex,parse,prescan,groups}.go`, `internal/entry/cli/clikit/internal/optkit/doc.go` | 覆盖全部 4 种 `StopPolicy`、`-zp --json`/`-lh`/`-hl`/`-vh`、`--all --all=false`、`OptionalSubcommand` 单次跃迁与 `PreScan` 一致性矩阵测试；新增 `FuzzParseAndPreScan` 验 0 panic 及远端命令区零误拦；每文件 `<= 300 LOC`、`gocognit <= 15`。 |
+
+**Gate G0**（按 `R-B7` 使用单包 `--pkg` 语法）：
+```bash
+go run ./scripts/ci/verify.go --stage=xopsvet
+go run ./scripts/ci/verify.go --stage=core
+go run ./scripts/ci/verify.go --stage=dst --dst-seeds=2000
+go run ./scripts/ci/verify.go --stage=root --pkg=./internal/i18n/...
+go run ./scripts/ci/verify.go --stage=root --pkg=./internal/entry/cli/cliflag/...
+go test -fuzz=FuzzParseAndPreScan -fuzztime=5s ./internal/entry/cli/cliflag
+```
+
+---
+
+### Phase 1：`clispec` 全量命令单一事实源与 `clikit` 预扫描/跨层合并修复
+
+| 任务 ID | 工作包内容 | 目标路径 | 验收重点 |
+| :--- | :--- | :--- | :--- |
+| **`P1-T1`** | **声明全量 16 顶层命令与全部 2/3 级子命令 `clispec`（`R-M1`/`R-M4`）**：<br>① `root_spec.go`：`Root()`、`RootPrefix()`（`DisableHelpShort: true, StopOnUnknownFlag: true`）、`Help()`（`DisableHelpShort: true`）、`Version()`；<br>② `ssh_spec.go`：`SSH()`（`StopAfterTargetBeforeCommand` + 11 长别名 + `--ipv4`/`--ipv6` `NoValueEq: true`）、`Exec()`（`StopExecAware` + 11 长别名 + `RoleInclusionSelector`/`RoleExclusionSelector`/`RoleScriptMode` + `--symlink-policy`）、`Tunnel()`（`OptionalSubcommand` 含 `help` + 10 长别名）、`Mux()`（12 子命令 + 11 长别名 + `-f`/`--daemon` 合一）；<br>③ `transfer_spec.go`：`SCP()`（10 长别名 + `-I`/`--ifile` `FlagValue`）、`SFTP()`（`OptionalSubcommand` 17 子命令 + `help` + 10 长别名）；<br>④ `asset_spec.go`：`Hosts()`（补齐 `ls`/`show`/`profile`/`create-*` 及 3 级 `profiles` 的 `ls`/`show`/`rm`；精准区分 `probe` 布尔 `--privilege` 与 `add-node` 带值 `--privilege`；`resolve`/`probe` 补 8 长别名）、`Vault()`（21 动作词含 `rm`）、`Config()`（`formats`/`import`）；<br>⑤ `ops_spec.go`：`Playbook()`（`validate`/`run` + 8 长别名 + 独立 6 项 `PlaybookPrivilegeFlagDefs()`）、`Doctor()`（含 `-y`/`--yes`）、`Audit()`（4 子命令）、`MCP()`（`OptionalSubcommand: serve`）、`TUI()`；<br>⑥ `clispec_test.go`：递归 `ValidateSpec` 全树校验（0 冲突、0 非法零值、0 注册 `'h'`、全别名闭合）。 | `internal/entry/cli/clispec/**` | `clispec_test.go` 全绿；纯函数 0 可变包级 `var`；每文件 `<= 400 LOC`。 |
+| **`P1-T2`** | **`clikit` 预扫描切换、删除 `lang_scan_spec.go` 与跨层合并修复（`R-B3`/`R-B4`/`R-M3`/`R-M4`/`R-M7`）**：<br>① 重写 `clikit/lang_scan.go` 全面委托 `cliflag.PreScan*` 与 `PreScan*BestEffort`，**物理删除 `clikit/lang_scan_spec.go`**；新增 `clikit.HasJSONFlagForSpec(spec, args)` 并使 `HasJSONFlagForCommand` 支持 `":"` 路径查找兼容既有调用方；<br>② 修复 `clikit/diagnostic.go` 新增 `ResetVerbose()` 与 `ClearQuiet()`；修复 `clikit/hooks.go` 新增 `WithCommon(local)`、`EffectiveJSONFromCommon(local)`（支持直调路径下 `--json=false` 覆盖 `Global.JSON`），修复 `EffectiveInitOptionsFromCommon` 优先采用 `merged.Locale`，修复 `ConsumeSubcommandPrefix`/`PrepareSubcommand` 遇 `--` 透传隔离防误判 JSON；<br>③ 在 `optkit` + `clikit` 新增按 `cliflag.Occurrence` 单趟有序回放的标准绑定器（`ApplyCommonOccurrence`、`ApplyCommonSSHOccurrence`、`ApplyDiagOccurrence`、`ApplyPrivilegeOccurrence`、`ApplyRememberOccurrence`）；<br>④ 更新 `clikit/lang_scan_parity_ext_test.go`（按 D1/`R-M7` 更新 `:143` 与 `:187` 并补全远端对照用例、目标后 `--lang`/`--json`、`-zp --json`、长别名与 3 级 `hosts profiles` 表驱动测试）。 | `internal/entry/cli/clikit/**` | `lang_scan_spec.go` 已物理删除；`clikit` prod LOC `< 2,420`；`clikit` 全套测试全绿。 |
+
+**Gate G1**（按 `R-B7` 使用有效单包路径）：
+```bash
+go run ./scripts/ci/verify.go --stage=xopsvet
+go run ./scripts/ci/verify.go --stage=root --pkg=./internal/entry/cli/...
+```
+
+---
+
+### Phase 2：`cmdssh` 全量迁移与 `exec --shell -- <args...>` 闭环
+
+| 任务 ID | 工作包内容 | 目标路径 | 验收重点 |
+| :--- | :--- | :--- | :--- |
+| **`P2-T1`** | **`xops ssh` 迁移至 `cliflag`（`R-M3`/`R-M4`）**：重写 `sshfmt/ssh_parse.go` 委托 `cliflag.Parse(clispec.SSH(), args)`；为 `SSHCommandArgs` 补齐 `Common clikit.CommonFlags`（保留旧字段兼容）；在**单趟** `for _, occ := range parsed.Occurrences` 中按出现顺序回放 `Common`/`Diag`/`CLIOptions`/`TTY`/`-M`/`Forwards`/`Privilege`/`Remember`；`ssh_run.go` 切 `HasJSONFlagForSpec(clispec.SSH(), args)` 与 `WithCommon`/`EffectiveJSONFromCommon`。 | `internal/entry/cli/cmdssh/ssh_run.go`, `internal/entry/cli/cmdssh/internal/sshfmt/{ssh_parse,ssh_validate}.go` | 覆盖 `ssh node1 -vvv`、`ssh node1 -p2222 uname -a`、`ssh node1 -G --json`、`ssh node1 -- -z`、`ssh -- -host cmd`、`-M -o ControlMaster=no -M`、`-v -q -v`、11 长别名与 `-vh`/`-hl` 拒绝。 |
+| **`P2-T2`** | **`xops exec` 迁移至 `cliflag` 并闭环 `--shell <file\|-> -- <args...>`、`--symlink-policy` 与 `R-M6`**：<br>① `sshfmt/exec_parse.go` & `exec_parse_priv.go`：`ExecArgs` 增 `ScriptArgs []string`、`SymlinkPolicy pathalg.SymlinkPolicy`、`HasSymlinkPolicy bool`、`HasDash bool`，分离 `posTarget` 与 `explicitTargets`；严格落实 `R-B2`（`--symlink-policy <reject\|follow_operator_source>`）与 `R-B6`（互斥、`--exclude-* -- cmd` 禁误提升、显式 `--` 禁空命令）；<br>② `cmdssh/exec_script.go`：脚本模式下先读 `#!` shebang 再叠 `--interpreter`/`--dialect`/`--login`，仅当 `parsed.Dialect.IsSome()` 时设 `outOverride = Some(prof)`（未传 `--dialect` 传 `None` 由 `core` `R-M6` 自动继承 `Node > Global` 外层方言）；将 `parsed.SymlinkPolicy`（默认 `SymlinkReject`）传入 `rt.ReadLocalInput`，将 `parsed.ScriptArgs` 原样传入 `execution.CommandPlanSpec.Argv`；<br>③ `cmdssh/exec.go` & `exec_batch.go`：切 `HasJSONFlagForSpec(clispec.Exec(), args)` 与 `WithCommon`/`EffectiveJSONFromCommon`，验证单机 `Exec`/`ExecPrivileged` 与批量 `BatchExec`（普通+提权）全链路透传 `Argv`。 | `internal/entry/cli/cmdssh/internal/sshfmt/exec_parse*.go`, `internal/entry/cli/cmdssh/exec*.go` | 覆盖单机/批量/提权 `--shell <file\|-> -- <args...>`（含 `""` 空参、含空格/单引号/`\n`/`-v`/`--flag`、NUL 拒绝、>1024 参拒绝，`R-N5`）；`--dialect csh --shell bash.sh` 保 `#!/bin/bash`；`--all --all=false`、`--exclude-nodes web1 -- uname -a`、`cat data \| exec node1 -- grep -v x`、csh 脚本带参拒绝与 `--symlink-policy` 校验。 |
+| **`P2-T3`** | **`xops tunnel` 与 `xops mux` 迁移至 `cliflag`**：重写 `sshfmt/{tunnel,mux}_parse.go` 与 `cmdssh/{tunnel,mux}.go`；`tunnel` 经 `OptionalSubcommand`（含 `help`）修复 `tunnel -p 2222 local ...`；`mux` 合并 `-f`/`--daemon`、`--socket`/`--control-path` 并切 `HasJSONFlagForSpec`。 | `internal/entry/cli/cmdssh/{tunnel,mux}.go`, `internal/entry/cli/cmdssh/internal/sshfmt/{tunnel,mux}_parse.go` | `tunnel` 前置 SSH 短/长标志 + 可选子命令 + 空参帮助测试；`mux` 全部 12 动作词与长别名回归全绿。 |
+
+**Gate G2**：
+```bash
+go run ./scripts/ci/verify.go --stage=xopsvet
+go run ./scripts/ci/verify.go --stage=root --pkg=./internal/entry/cli/cmdssh/...
+```
+
+---
+
+### Phase 3：其余全部 `xops` 命令与 `cmd/xops-migrate` 全面统一
+
+| 任务 ID | 工作包内容 | 目标路径 | 验收重点 |
+| :--- | :--- | :--- | :--- |
+| **`P3-T1`** | **`cmdtransfer`（`scp` / `sftp`）迁移至 `cliflag`**：重写 `scp_parse.go` 与 `sftp.go`；补 10 项 OpenSSH 长别名；统一 `--quiet` 与 `-q`（同步设 `diag.Quiet` 与静音进度条）；`scp` `-I`/`--ifile` 按 `FlagValue` 并在绑定器报 `KeyCLISCPIFileForbidden`；`sftp` 经 `OptionalSubcommand`（含 `help`、`--` 后禁子命令、单次跃迁禁重入 `sftp ls ls /etc`）切 `HasJSONFlagForSpec`。 | `internal/entry/cli/cmdtransfer/{scp_parse,scp,sftp}.go` | `cmdtransfer` prod LOC `< 2,750`；`scp`/`sftp` 全套回归 + 长别名/目标后选项/`sftp -P 2222 help`/`sftp -- help`/`sftp ls ls /etc` 测试全绿。 |
+| **`P3-T2`** | **`cmdasset`（`hosts` / `creds` / `config`）迁移至 `cliflag`（`R-B4`）**：将 `hosts`（含 `resolve`/`probe` 8 项 SSH 长别名与 3 级 `profiles`）、`creds`/`vault`（21 动作词）、`config`（`formats`/`import`）全面迁移至 `cliflag.Parse`；**全部 30+ 处叶命令报错早退改用 `HasJSONFlagForSpec(leafSpec, args)`，彻底消除 `"hosts:probe"` 伪键**；收敛 `assetfmt/parse*.go` 样板代码。 | `internal/entry/cli/cmdasset/**` | `cmdasset` 与 `assetfmt` prod LOC 双双回落至 `< 2,800`；全套资产/凭据/导入测试通过，新增 `--`、`hosts probe/resolve` 长别名与 3 级 `hosts profile ls` 测试。 |
+| **`P3-T3`** | **`cmdops`（`playbook` / `doctor` / `audit` / `mcp` / `tui`）与 `internal/entry/cli/app.go` 迁移（`R-B5`/`R-M4`/`R-M7`）**：<br>① `playbook` 迁入 `clispec.Playbook()`（8 项 SSH 长别名 + 6 项 `PlaybookPrivilegeFlagDefs()`）；`doctor`/`audit`/`mcp`/`tui` 全迁 `cliflag.Parse` + `HasJSONFlagForSpec`；<br>② `app.go` 根前缀（`RootPrefix` 保留 `xops --help ssh`、`--help --lang zh`、`-V --lang zh` 与未知根前缀路由）、`help`（保留 `xops help ssh -h`）与 `version`（多余位置参数保留 `KeyCLIVersionInvalidArg`）接入 `clispec`；<br>③ 同步更新 `cli_i18n_r2_ext_test.go:101`（`-hl` 禁混写中文报错 + `-h` 正向用例）与 `:349-363`（`--badflag` 报 `KeyCLIUnknownLongFlag` + 补 `--kind` 缺值测试）；新增校验 `App.dispatchCommand` 与 `clispec.Root()` 100% 闭合的单元测试。 | `internal/entry/cli/cmdops/**`, `internal/entry/cli/{app.go,cli_i18n_r2_ext_test.go}` | `internal/entry/cli/...` 全包测试通过；`clikit_ext_test.go:122,362`、`cli_i18n_ext_test.go:34-40`、`unified_exec_ext_test.go:38` 全绿。 |
+| **`P3-T4`** | **`cmd/xops-migrate` 本地解析对齐与缺陷修复（ADR-018 隔离，`R-M8`）**：<br>① 修复 `cmd/xops-migrate/main.go:134-209` 3 处缺陷（`gFlags.jsonOut` 覆写 `pre.jsonOut=false`、`-V --badflag` 丢弃 `rest`、`runHelp` 解析 `--lang`/`--json`/`--` 与多余参数）；<br>② 修复 `cmd/xops-migrate/flags.go`：`scanPreFlags` 对齐 `-i<path>`/`-o<path>` 与 `-h` 短簇、`parseVersionFlags`/`parseConfigCmdFlags` 补 `--` 与独立 `-h` 禁混写、布尔文法收敛至 `true/1/yes`/`false/0/no`；<br>③ `cmd_playbook.go` 补 `-i<path>`/`-o<path>` 紧贴值与独立 `-h` 禁混写。 | `cmd/xops-migrate/{main.go,flags.go,cmd_playbook.go,cmd_test.go}` | `xopsvet/archbound` 验证 `LayerCmdMigrate` 零越界；`cmd/xops-migrate` 全套单测与 E2E 全绿。 |
+
+**Gate G3**：
+```bash
+go run ./scripts/ci/verify.go --stage=all
+```
+
+---
+
+### Phase 4：真实 `sshd` 端到端回归、`core/v1.5.1` 锁版、文档/Skill 同步与全门禁收官
+
+| 任务 ID | 工作包内容 | 目标路径 | 验收重点 |
+| :--- | :--- | :--- | :--- |
+| **`P4-T1`** | **真实 `sshd` E2E 回归验证（独立新文件，`R-N4`）**：新建 `cmd/xops/openssh_sshd_argparser_e2e_unix_test.go`（`//go:build unix`，确保 `openssh_sshd_mux_e2e_unix_test.go` 维持 `<= 500 LOC`），接入 `TestRealOpenSSH` 实测：<br>① `xops ssh node1 -vvv`（stderr debug3 诊断）、`xops ssh node1 --port <p> --user <u> echo ok`、`xops ssh node1 -G --json`；<br>② 单机与批量 `xops exec --shell <local.sh> node1 -- "hello world" "-v" "a'b"`、`xops exec --nodes n1,n2 --shell <local.sh> -- arg1 arg2`（**显式验证 `R-B1` 每节点脚本严格仅执行一次**）与 `cat script.sh \| xops exec --shell - node1 -- arg1 arg2`，实测远端精确还原 `$1`/`$2`/`$3`/`$#`；<br>③ `xops exec --shell <symlink.sh> node1` 默认 `SymlinkReject` 拒绝与 `--symlink-policy follow_operator_source`（`R-B2`）成功执行实测。 | `cmd/xops/openssh_sshd_argparser_e2e_unix_test.go`, `cmd/xops/openssh_sshd_mux_e2e_unix_test.go` | 真实本地环回 `sshd` `-race -shuffle=on -count=1` 实测全绿。 |
+| **`LOCK`** | **`core/v1.5.1` 锁版里程碑**（待 `P4-T1` 收敛且经用户确认后执行）：对 `core/` 打本地 `core/v1.5.1` Tag，更新根 `go.mod` 锁定 `github.com/wentf9/xops-cli/core v1.5.1`，执行 `--gowork-off` 三模块独立验收（绝不未经授权 `git push`）。 | `go.mod` | `verify.go --stage=all --gowork-off` 全绿。 |
+| **`P4-T2`** | **帮助文案、双语用户文档、Skill 与架构文档同步（`R-M5`）**：<br>① 仅更新 `internal/i18n/locales/{en,zh}/cli_help.yaml`（**严禁将帮助文案写入 `rootcatalog`**，保留 `catalog_test.go:379-405` 全部锚点并增补 `--port`/`--symlink-policy` 断言）；<br>② 同步双语用户文档（`docs/reference/index.md`、`docs/en/reference/index.md`、`docs/guide/**`、`docs/en/guide/**`）与 `skills/xops-agent/**`；<br>③ 同步更新 `docs/development/v2-architecture-rfc.md`（登记 ADR-022）、`docs/development/v2-feature-diff.md`、`AGENTS.md`（更新 `internal/entry/cli` 结构、锁版 `core/v1.5.1` 与全仓双语词条总数 **`1,974 -> 1,978`** = Core 1,008 + Root 970）及本规范/计划状态。 | `internal/i18n/locales/{en,zh}/cli_help.yaml`, `internal/i18n/catalog_test.go`, `docs/**`, `skills/xops-agent/**`, `AGENTS.md` | `npm run docs:check`、`npm run docs:build`、`internal/i18n` 双射与锚点校验全绿；所有源码简体中文注释同步完毕。 |
+| **`P4-T3`** | **全量体量与复杂度复检**：核查全仓改动包 prod `<= 3,000 LOC`、逻辑单文件 `<= 500 LOC`、`*_spec.go <= 800 LOC`、`gocognit <= 15`、0 `//nolint:`、0 `replace`。 | 全仓复检 | 全部工程红线 0 违例。 |
+
+**Gate G4（最终收官全量门禁）**：
+```bash
+go run ./scripts/ci/verify.go --stage=all
+go run ./scripts/ci/verify.go --stage=cross
+go run ./scripts/ci/verify.go --stage=dst
+# 锁定 core/v1.5.1 后追加：
+go run ./scripts/ci/verify.go --stage=all --gowork-off
+npm run docs:check
+npm run docs:build
+python3 -m unittest discover -s scripts -p test_ci_changes.py -v
+```
+
+---
+
+## 4. 风险清单与缓解措施
+
+| 风险项 | 潜在影响 | 缓解措施 |
+| :--- | :--- | :--- |
+| **`R-B1` `batch_lease.go` 改动波及仿真/单测桩** | `automation_ext_test.go` 或 `sim` 断言失败 | `P0-T0` 同步更新 `scriptedSession.Start` 与 `memtree/remote_session.go` 从 `cmd.StdinPayload()` 读源并断言 `streams.Stdin == nil`，随后在 `P4-T1` 真实 `sshd` 实测双保险。 |
+| **`cmdasset`/`assetfmt`/`cmdtransfer` 临界包超 3,000 LOC** | 触发体量硬红线 | 核心引擎与静态表落位 `cliflag`/`clispec`；既有包先删手写循环再接声明式调用，逐 Phase 核查 LOC。 |
+| **`cliflag` 复杂函数超 `gocognit <= 15`** | `golangci-lint` 失败 | 按 `R-N3` 拆 6 小文件，每函数 `<= 35 LOC`；`StopPolicy` 与短簇 4 步表采用独立小状态机函数。 |
+| **`PreScan` 与 `Parse` 发生细微语义分叉** | 错误输出 `--json` 或 `--lang` 错判 | 共用 `clispec` 树与同一词法子函数，叶命令统一走 `HasJSONFlagForSpec`，由 `FuzzParseAndPreScan` + `lang_scan_parity_ext_test.go` 双重守门。 |
+| **跨平台差异（Windows 路径与四平台交叉）** | 交叉编译或 `xopsvet` 告警 | `cliflag`/`clispec` 纯内存零 `os`/`filepath`；本地脚本路径沿用 `OperatorReadFS`，终验过 `verify.go --stage=cross` 四平台门禁。 |
