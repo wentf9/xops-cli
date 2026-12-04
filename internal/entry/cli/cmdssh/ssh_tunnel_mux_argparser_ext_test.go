@@ -23,15 +23,16 @@ import (
 
 type argparserSSHStub struct {
 	sshStub
-	lastRunSSHReq  engine.RunSSHRequest
-	lastResolveReq engine.ResolveTargetRequest
-	resolveCalls   int
-	lastMuxReq     engine.MuxControlRequest
-	lastProbeReq   engine.MuxControlRequest
-	lastProxyReq   engine.MuxControlRequest
-	muxStartCalls  int
-	connInfoCalls  int
-	channelsCalls  int
+	lastRunSSHReq        engine.RunSSHRequest
+	lastResolveReq       engine.ResolveTargetRequest
+	resolveCalls         int
+	lastMuxReq           engine.MuxControlRequest
+	lastProbeReq         engine.MuxControlRequest
+	lastProxyReq         engine.MuxControlRequest
+	muxStartCalls        int
+	onStartControlMaster func()
+	connInfoCalls        int
+	channelsCalls        int
 }
 
 var _ clikit.MuxInspectClient = (*argparserSSHStub)(nil)
@@ -58,7 +59,11 @@ func (s *argparserSSHStub) ResolveTarget(_ context.Context, req engine.ResolveTa
 func (s *argparserSSHStub) StartControlMaster(_ context.Context, _ engine.ControlMasterRequest) (info engine.ControlMasterInfo, err error) {
 	s.mu.Lock()
 	s.muxStartCalls++
+	hook := s.onStartControlMaster
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return info, nil
 }
 
@@ -242,10 +247,10 @@ func TestRunTunnel_PrefixSubcommandHelpAndJSONOverride(t *testing.T) {
 	}
 
 	// 1. tunnel --port/--user 前置标志 + local 子命令。
-	stub := &argparserSSHStub{}
-	rt, _, stderr, _ := newArgparserRuntime(stub, cat, false)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	stub := &argparserSSHStub{sshStub: sshStub{onStartForward: cancel}}
+	rt, _, stderr, _ := newArgparserRuntime(stub, cat, false)
 	if code := cmdssh.RunTunnel(ctx, rt, []string{"--port", "2222", "--user", "alice", "local", "web", "8080:127.0.0.1:80"}); code != clikit.ExitOK {
 		t.Fatalf("tunnel --port 2222 --user alice local 失败: code=%d stderr=%q", code, stderr.String())
 	}
@@ -268,10 +273,10 @@ func TestRunTunnel_PrefixSubcommandHelpAndJSONOverride(t *testing.T) {
 	}
 
 	// 3. --json=false 覆写 Global.JSON=true；-L --json 不误判 JSON。
-	stubText := &argparserSSHStub{}
-	rtText, outText, errText, _ := newArgparserRuntime(stubText, cat, true)
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()
+	stubText := &argparserSSHStub{sshStub: sshStub{onStartForward: cancel2}}
+	rtText, outText, errText, _ := newArgparserRuntime(stubText, cat, true)
 	if code := cmdssh.RunTunnel(ctx2, rtText, []string{"--json=false", "-L", "8080:127.0.0.1:80", "web"}); code != clikit.ExitOK {
 		t.Fatalf("tunnel --json=false 失败: code=%d stderr=%q", code, errText.String())
 	}
@@ -340,10 +345,10 @@ func assertRunMuxDaemonAndJSONOverride(t *testing.T, cat *i18n.Catalog) {
 		t.Fatalf("SpawnDetachedMux 请求失配: %+v", gotSpawn)
 	}
 
-	stubFg := &argparserSSHStub{}
-	rtFg, _, errFg, _ := newArgparserRuntime(stubFg, cat, false)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	stubFg := &argparserSSHStub{onStartControlMaster: cancel}
+	rtFg, _, errFg, _ := newArgparserRuntime(stubFg, cat, false)
 	if code := cmdssh.RunMux(ctx, rtFg, []string{"start", "-f", "--daemon=false", "web"}); code != clikit.ExitOK || stubFg.muxStartCalls != 1 {
 		t.Fatalf("mux start -f --daemon=false 应走前台 start: code=%d calls=%d stderr=%q", code, stubFg.muxStartCalls, errFg.String())
 	}

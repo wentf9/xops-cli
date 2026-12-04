@@ -27,12 +27,13 @@ import (
 )
 
 type sshStub struct {
-	mu           sync.Mutex
-	lastExecReq  engine.ExecRequest
-	lastBatchReq engine.BatchExecRequest
-	lastFwdReqs  []engine.StartForwardRequest
-	stopFwdErr   error
-	batchExecFn  func(context.Context, engine.BatchExecRequest) (engine.BatchExecReport, error)
+	mu             sync.Mutex
+	lastExecReq    engine.ExecRequest
+	lastBatchReq   engine.BatchExecRequest
+	lastFwdReqs    []engine.StartForwardRequest
+	onStartForward func()
+	stopFwdErr     error
+	batchExecFn    func(context.Context, engine.BatchExecRequest) (engine.BatchExecReport, error)
 }
 
 var (
@@ -65,7 +66,11 @@ func (s *sshStub) ProbeShell(_ context.Context, _ engine.ProbeShellRequest) (res
 func (s *sshStub) StartForward(_ context.Context, req engine.StartForwardRequest) (info engine.ForwardInfo, err error) {
 	s.mu.Lock()
 	s.lastFwdReqs = append(s.lastFwdReqs, req)
+	hook := s.onStartForward
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return info, nil
 }
 func (s *sshStub) InspectForward(_ context.Context, _ plan.ManagedHandle[plan.KindTunnel]) (st engine.ForwardStatus, err error) {
@@ -236,10 +241,10 @@ func TestRunSSH_TunnelPortToUnixAndJSONErrors(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	// 1) 2 段 `8080:/var/run/app.sock` 端口至远端 Unix 套接字转发解析与单一合法 JSON 输出。
-	stubFwd := &sshStub{}
-	rtFwd, outFwd, errFwd := newSSHRuntime(stubFwd)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	stubFwd := &sshStub{onStartForward: cancel}
+	rtFwd, outFwd, errFwd := newSSHRuntime(stubFwd)
 	if code := cmdssh.RunTunnel(ctx, rtFwd, []string{"-L", "8080:/var/run/app.sock", "--json", "web"}); code != clikit.ExitOK {
 		t.Fatalf("tunnel 2 段 port:unix_socket 应正常退出: code=%d stderr=%q", code, errFwd.String())
 	}

@@ -25,6 +25,7 @@ type prepStub struct {
 	mu                sync.Mutex
 	masterCalls       int
 	fwdReqs           []engine.StartForwardRequest
+	onStartForward    func()
 	activateCalls     int
 	activateErr       error
 	explicitCalls     int
@@ -64,7 +65,11 @@ func (s *prepStub) ProbeShell(context.Context, engine.ProbeShellRequest) (res en
 func (s *prepStub) StartForward(_ context.Context, req engine.StartForwardRequest) (info engine.ForwardInfo, err error) {
 	s.mu.Lock()
 	s.fwdReqs = append(s.fwdReqs, req)
+	hook := s.onStartForward
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return info, nil
 }
 func (s *prepStub) InspectForward(context.Context, plan.ManagedHandle[plan.KindTunnel]) (st engine.ForwardStatus, err error) {
@@ -264,10 +269,10 @@ func TestPrepareSSHAndTunnel_ClearAllForwardingsAndTier2BindOptions(t *testing.T
 	if err != nil {
 		t.Fatalf("ParseSSHArgs(mixed): %v", err)
 	}
-	stubMixed := &prepStub{}
-	rtMixed, _, errMixed := newPrepRuntime()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	stubMixed := &prepStub{onStartForward: cancel}
+	rtMixed, _, errMixed := newPrepRuntime()
 	if code := dispatchSSHRunnerWith(ctx, rtMixed, stubMixed, parsedMixed, false, staticPolicyResolver(polClear)); code != clikit.ExitOK {
 		t.Fatalf("ssh -N ClearAllForwardings+TUN 失败: code=%d stderr=%q", code, errMixed.String())
 	}
@@ -321,10 +326,10 @@ func assertTier2BindOptionsOnSSHAndTunnel(t *testing.T, polClear option.Effectiv
 	if err != nil {
 		t.Fatalf("parseTunnelArgs: %v", err)
 	}
-	stubTun := &prepStub{}
-	rtTun, _, errTun := newPrepRuntime()
-	ctxTun, cancelTun := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctxTun, cancelTun := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelTun()
+	stubTun := &prepStub{onStartForward: cancelTun}
+	rtTun, _, errTun := newPrepRuntime()
 	if code := runTunnelWithRunner(ctxTun, rtTun, stubTun, parsedTun, false, staticPolicyResolver(polBind)); code != clikit.ExitOK {
 		t.Fatalf("tunnel -L Tier-2 BindOptions 失败: code=%d stderr=%q", code, errTun.String())
 	}

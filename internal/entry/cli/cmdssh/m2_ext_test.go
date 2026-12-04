@@ -184,10 +184,10 @@ func TestRunSSH_M2ForwardBindOptionsAndPolicyActivation(t *testing.T) {
 
 func assertTunnelBindOptions(t *testing.T) {
 	t.Helper()
-	stub := &m2SSHStub{}
-	rt, _, stderr := newM2SSHRuntime(stub, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	stub := &m2SSHStub{sshStub: sshStub{onStartForward: cancel}}
+	rt, _, stderr := newM2SSHRuntime(stub, nil)
 	code := cmdssh.RunTunnel(ctx, rt, []string{
 		"-o", "GatewayPorts=yes",
 		"-o", "StreamLocalBindUnlink=yes",

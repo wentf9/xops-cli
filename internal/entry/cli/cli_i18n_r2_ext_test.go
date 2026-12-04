@@ -237,16 +237,24 @@ func assertMultiLevelPrefixExec(t *testing.T, cat *i18n.Catalog) {
 	assertMultiLevelPrefixOpsExec(t, cat)
 }
 
-// cancelOnForwardEngine 在 StartForward 首次执行并记录后确定性触发回调（取消前台隧道上下文），
-// 消除慢速平台及 Windows -race 下固定短超时抢跑竞态。
+// cancelOnForwardEngine 在累计记录到第 cancelAfter 次（默认 1 次）StartForward 后确定性触发回调（取消前台隧道上下文），
+// 消除慢速平台及 Windows/FreeBSD -race 下固定短超时抢跑竞态。
 type cancelOnForwardEngine struct {
 	*fakeFullEngine
+	cancelAfter    int
 	onStartForward func()
 }
 
 func (e *cancelOnForwardEngine) StartForward(ctx context.Context, req engine.StartForwardRequest) (engine.ForwardInfo, error) {
 	info, err := e.fakeFullEngine.StartForward(ctx, req)
-	if e.onStartForward != nil {
+	threshold := e.cancelAfter
+	if threshold <= 0 {
+		threshold = 1
+	}
+	e.mu.Lock()
+	count := len(e.lastFwdReqs)
+	e.mu.Unlock()
+	if e.onStartForward != nil && count >= threshold {
 		e.onStartForward()
 	}
 	return info, err

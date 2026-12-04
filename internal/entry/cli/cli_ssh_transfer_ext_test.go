@@ -182,8 +182,7 @@ func assertSSHDaemonAndNoCommand(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_ = hKeep.app.Run(cancelCtx, []string{"ssh", "-N", "-M", "-L", "8080:db:5432", "web"})
-	hKeep2 := newFullAppHarness(t, nil, nil)
-	runCtx, stopRun := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	hKeep2, runCtx, stopRun := newForwardCancelHarness(t, 1)
 	defer stopRun()
 	if code := hKeep2.app.Run(runCtx, []string{"ssh", "-N", "-M", "-L", "8080:db:5432", "web"}); code != 0 {
 		t.Fatalf("ssh -N -M -L 在 ctx 取消时应正常退出 0: code=%d stderr=%q", code, hKeep2.stderr.String())
@@ -191,6 +190,24 @@ func assertSSHDaemonAndNoCommand(t *testing.T) {
 	if !hKeep2.eng.hasCall("StartControlMaster") || !hKeep2.eng.hasCall("StartForward") {
 		t.Fatalf("ssh -N -M -L 未启动控制主进程或转发: calls=%v", hKeep2.eng.calls)
 	}
+}
+
+// newForwardCancelHarness 构造带 5s 兜底超时并在第 cancelAfter 次 StartForward 记录后确定性取消上下文的测试夹具。
+func newForwardCancelHarness(t *testing.T, cancelAfter int) (*appHarness, context.Context, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	eng := &cancelOnForwardEngine{
+		fakeFullEngine: &fakeFullEngine{},
+		cancelAfter:    cancelAfter,
+		onStartForward: cancel,
+	}
+	h := newFullAppHarness(t, func(cfg *cli.AppConfig) {
+		cfg.EngineFactory = func(_ context.Context, _ cli.EngineInitOptions) (cli.EngineHandle, error) {
+			return cli.EngineHandle{Runner: eng}, nil
+		}
+	}, nil)
+	h.eng = eng.fakeFullEngine
+	return h, ctx, cancel
 }
 
 func TestApp_ExecSinglePrivilegedAndBatchStream(t *testing.T) {
@@ -260,8 +277,7 @@ func TestApp_ExecSinglePrivilegedAndBatchStream(t *testing.T) {
 func TestApp_TunnelAndMuxCommands(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	h := newFullAppHarness(t, nil, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	h, ctx, cancel := newForwardCancelHarness(t, 3)
 	defer cancel()
 	if code := h.app.Run(ctx, []string{"tunnel", "-L", "8080:app:80", "-D", "1080", "-w", "0:1", "--tun-mode", "ethernet", "bastion"}); code != 0 {
 		t.Fatalf("tunnel 多转发失败: code=%d stderr=%q", code, h.stderr.String())
@@ -271,8 +287,7 @@ func TestApp_TunnelAndMuxCommands(t *testing.T) {
 	}
 
 	// 验证 tunnel 显式子命令形式及 mux 各动作。
-	hDyn := newFullAppHarness(t, nil, nil)
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	hDyn, ctx2, cancel2 := newForwardCancelHarness(t, 1)
 	defer cancel2()
 	if code := hDyn.app.Run(ctx2, []string{"forward", "dynamic", "bastion", "1080"}); code != 0 || len(hDyn.eng.lastFwdReqs) != 1 {
 		t.Fatalf("forward dynamic 失败: code=%d fwds=%d", code, len(hDyn.eng.lastFwdReqs))
