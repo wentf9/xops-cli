@@ -6,11 +6,11 @@ cli.help.root: |
     xops [全局选项] <命令> [选项] [参数...]
 
   全局选项：
-    --lang <zh|en>           界面语言：zh | en（覆盖 XOPS_LANG 与系统区域环境变量；可置于命令前或命令后、'--' 之前）
-    --json                   在标准输出以规范 JSON/v2 格式输出结果
+    --lang <zh|en>           界面语言：zh | en（覆盖 XOPS_LANG 与系统区域环境变量；可置于命令前或命令后、远端命令或 '--' 之前）
+    --json[=bool]            在标准输出以规范 JSON/v2 格式输出结果（布尔值接受 true|1|yes|false|0|no）
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     --dns-server <spec,...>  覆写自定义 DNS 服务器（支持 UDP/TCP/tls:///https://；优先于 XOPS_DNS_SERVERS 与 config.yaml dns）
-    -h, --help               显示帮助信息
+    -h, --help               显示帮助信息（独立 -h 不得与其他短标志混写）
     -V, --version            打印 XOps 构建版本元信息
 
   命令：
@@ -31,7 +31,10 @@ cli.help.root: |
     version             打印 XOps 构建版本元信息（不初始化引擎状态）
     help                显示指定命令的详细帮助
 
-  运行 'xops <命令> --help' 或 'xops help <命令>' 查看各子命令完整说明。
+  说明：
+    使用 '--' 终止选项解析；独立 '-h' 不得与其他短标志混写（如 '-vh'）；布尔 '--flag=val' 仅接受 true|1|yes 或 false|0|no。
+    ssh 与 exec 允许在目标主机前后书写已知本地标志，直至首个远端命令词或 '--'。
+    运行 'xops <命令> --help' 或 'xops help <命令>' 查看各子命令完整说明。
 
 cli.help.version: |
   用法：
@@ -41,59 +44,65 @@ cli.help.version: |
 
 cli.help.ssh: |
   用法：
-    xops ssh [选项] [user@]host [命令 [参数...]]
+    xops ssh [选项] [user@]host [本地选项] [--] [命令 [参数...]]
 
   选项：
-    -p <port>              远端主机连接端口
-    -l <user>              远端登录用户名
-    -i <identity_file>     公钥认证所用的私钥文件路径（可重复指定）
-    -J <proxy_jump>        跳板机链路（如 jump1,jump2）
-    -c <cipher_spec>       加密算法列表覆盖（Ciphers）
-    -4                     强制仅使用 IPv4（AddressFamily=inet）
-    -6                     强制仅使用 IPv6（AddressFamily=inet6）
-    -A                     启用 SSH Agent 转发（ForwardAgent=yes）
-    -a                     禁用 SSH Agent 转发（ForwardAgent=no）
-    -g                     允许远端主机连接本地转发端口（GatewayPorts=yes）
-    -n                     重定向标准输入为空（StdinNull=yes）
-    -e <char|none>         设置交互式 PTY 会话转义字符（默认 '~'）
-    -s                     以 SSH 子系统方式启动远端命令（SessionType=subsystem）
-    -G                     展开并打印生效的 52 项 SSH 配置且零拨号退出
+    -p, --port <port>                远端主机连接端口
+    -l, --user <user>                远端登录用户名
+    -i, --identity, --identity-file <file>  公钥认证所用的私钥文件路径（可重复指定）
+    -J, --jump, --proxy-jump <hops>  跳板机链路（如 jump1,jump2）
+    -c, --cipher <cipher_spec>       加密算法列表覆盖（Ciphers）
+    -4, --ipv4                       强制仅使用 IPv4（AddressFamily=inet；拒绝 =value）
+    -6, --ipv6                       强制仅使用 IPv6（AddressFamily=inet6；拒绝 =value）
+    -A                               启用 SSH Agent 转发（ForwardAgent=yes）
+    -a                               禁用 SSH Agent 转发（ForwardAgent=no）
+    -g                               允许远端主机连接本地转发端口（GatewayPorts=yes）
+    -n                               重定向标准输入为空（StdinNull=yes）
+    -e <char|none>                   设置交互式 PTY 会话转义字符（默认 '~'）
+    -s                               以 SSH 子系统方式启动远端命令（SessionType=subsystem）
+    -G                               展开并打印生效的 52 项 SSH 配置且零拨号退出
     -L <[bind:]port:host:port | unix:...>  本地端口或 StreamLocal 转发（可重复指定）
     -R <[bind:]port[:host:port] | unix:...>  远端端口、反向动态 SOCKS5 或 StreamLocal 转发（可重复指定）
-    -D <[bind:]port | /unix.sock>  TCP 或 Unix 套接字动态 SOCKS5 转发（可重复指定）
-    -w <local[:remote]>    TUN/TAP 虚拟网卡隧道转发（可重复指定）
-    -W <host:port>         标准输入/输出转发目标（支持 %h:%p 模板）
-    -o <Key=Value>         OpenSSH 选项覆盖（可重复指定）
-    -M                     将连接置于 ControlMaster 主控模式（-MM 为确认模式）
-    -S <ctl_path>          ControlMaster 控制套接字路径（传 "none" 禁用）
-    -O <ctl_cmd>           控制活跃主控（check|forward|cancel|exit|stop|proxy|conninfo|channels）
-    -N                     不执行远端命令（常与 -L/-R/-D/-w/-M 配合使用）
-    -f                     认证后转入后台脱离运行（支持转发、-N、-M 或远端命令）
-    -t                     强制分配伪终端（-tt 在本地无 TTY 时仍强制分配）
-    -T                     禁用伪终端分配
-    -v                     在 stderr 输出详细诊断日志（-vv / -vvv；覆盖先前的 -q）
-    -q                     静默模式（抑制诊断输出；覆盖先前的 -v）
-    --tun-mode <mode>      TUN 转发封装模式：point_to_point（默认）| ethernet
-    --sudo / --su / --doas  启用远端提权（或 --privilege <auto|sudo|su|doas|none>）
-    --remember [--alias <name>]  连接成功后将已验主机密钥的临时目标记忆建档为受管节点（零明文密码）
-    --policy <profile>     安全策略配置档：direct_operator | strict_operator | strict_agent
-    --lang <zh|en>         界面语言：zh | en
-    --json                 以规范 JSON/v2 输出（仅适用于非交互命令、-G 与多路复用控制）
-    -h, --help             显示此帮助信息
+    -D <[bind:]port | /unix.sock>    TCP 或 Unix 套接字动态 SOCKS5 转发（可重复指定）
+    -w <local[:remote]>              TUN/TAP 虚拟网卡隧道转发（可重复指定）
+    -W <host:port>                   标准输入/输出转发目标（支持 %h:%p 模板）
+    -o, --option <Key=Value>         OpenSSH 选项覆盖（可重复指定）
+    -M                               将连接置于 ControlMaster 主控模式（-MM 为确认模式）
+    -S, --control-path, --socket <path>  ControlMaster 控制套接字路径（传 "none" 禁用）
+    -O <ctl_cmd>                     控制活跃主控（check|forward|cancel|exit|stop|proxy|conninfo|channels）
+    -N                               不执行远端命令（常与 -L/-R/-D/-w/-M 配合使用）
+    -f                               认证后转入后台脱离运行（支持转发、-N、-M 或远端命令）
+    -t                               强制分配伪终端（-tt 在本地无 TTY 时仍强制分配）
+    -T                               禁用伪终端分配
+    -v, --verbose                    在 stderr 输出详细诊断日志（-vv / -vvv；--verbose=false 归零；覆盖先前的 -q）
+    -q, --quiet                      静默模式（抑制诊断输出；--quiet=false 清除；覆盖先前的 -v）
+    --tun-mode <mode>                TUN 转发封装模式：point_to_point（默认）| ethernet
+    --sudo / --su / --doas           启用远端提权（或 --privilege <auto|sudo|su|doas|none>）
+    --remember [--alias <name>]      连接成功后将已验主机密钥的临时目标记忆建档为受管节点（零明文密码）
+    --policy <profile>               安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>                   界面语言：zh | en
+    --json                           以规范 JSON/v2 输出（仅适用于非交互命令、-G 与多路复用控制）
+    -h, --help                       显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    支持在 [user@]host 前后书写已知本地选项（如 'xops ssh node1 -vvv'）；远端命令起点前的未知标志严格报错。
+    遇到首个远端命令词或 '--' 后停止选项解析，后续参数原样透传给远端。
 
 cli.help.exec: |
   用法：
-    xops exec [选项] <目标> [--] <命令 [参数...]>
-    xops exec [选项] --shell <file|-> <目标>       # 执行本地脚本文件或 stdin（'-'）
-    xops exec [选项] [--shell <file|->] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <命令 [参数...]>]
+    xops exec [选项] <目标> [本地选项] [--] <命令 [参数...]>
+    xops exec [选项] --shell <file|-> <目标> [本地选项] [-- <args...>]
+    xops exec [选项] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--] <命令 [参数...]>
+    xops exec [选项] --shell <file|-> (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <args...>]
 
   选项：
-    -p/-l/-i/-J/-c/-4/-6/-S/-o/-t/-T  标准 OpenSSH 连接、主控套接字与伪终端选项
-    -v / -q                   在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -S/--control-path/--socket, -t/-T  主控套接字与伪终端选项
+    -v/--verbose, -q/--quiet  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --all                     选中全部受管资产节点（批量模式）
     --nodes <id,...>          按节点 ID 选择受管节点（可重复指定，批量模式）
     --tags <tag,...>          按标签选择受管节点（可重复指定，批量模式）
-    --target <spec,...>       显式指定目标连接规格（可重复指定）
+    --target <spec,...>       显式指定目标连接规格（可重复指定；别名 --targets）
     --exclude-nodes <id,...>  批量模式下排除指定节点 ID
     --exclude-tags <tag,...>  批量模式下排除指定标签
     --concurrency <n>         批量模式最大并发节点数
@@ -102,8 +111,9 @@ cli.help.exec: |
     --out-dir <dir>           将各节点 stdout/stderr 写入 ScopedRootFS 沙箱目录
     --max-output-bytes <n>    单节点最大捕获输出字节数
     --timeout <duration>      单命令执行超时时长（如 30s、5m）
-    --shell <file|->          通过远端 Shell 执行本地脚本文件或 stdin（'-'，与位置命令及 PTY 互斥）
-    --dialect <dialect>       启动方言：posix | fish | csh | powershell | cmd | raw
+    --shell <file|->          通过远端 Shell 执行本地脚本文件或 stdin（'-'）；脚本参数须经 '-- <args...>' 传递（--shell <file> 独占远端标准输入传输脚本正文且不转发本机标准输入；与位置命令及 PTY 互斥）
+    --symlink-policy <policy> 本地 --shell <file> 软链策略：reject（默认）| follow_operator_source
+    --dialect <dialect>       外层启动方言覆盖：posix | fish | csh | powershell | cmd | raw（--shell 省略时保留 #! 解释器并自动继承 Node > Profiles > Global 外层方言）
     --interpreter <interp>    解释器：server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
     --login <mode>            登录模式：disabled | login | inherit
     --workdir <remote_path>   远端工作目录
@@ -119,28 +129,32 @@ cli.help.exec: |
     --policy <profile>        安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>            界面语言：zh | en
     --json                    以规范 JSON/v2 输出
-    -h, --help                显示此帮助信息
+    -h, --help                显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    支持在 <目标> 前后书写已知本地选项（含 --shell），直至首个远端命令词或 '--'。
+    位置目标与 --all/--nodes/--tags/--target(s) 严格互斥；如需向远端命令透传本机标准输入，请省略 --shell。
 
 cli.help.tunnel: |
   用法：
-    xops tunnel [start] [ssh选项] (-L|-R|-D|-w <规格>)... <目标>
-    xops tunnel local   [ssh选项] <目标> <[bind:]port:host:port>
-    xops tunnel remote  [ssh选项] <目标> <[bind:]port:host:port>
-    xops tunnel dynamic [ssh选项] <目标> <[bind:]port>
-    xops tunnel tun     [ssh选项] [--tun-mode point_to_point|ethernet] <目标> <local[:remote]>
+    xops tunnel [ssh选项] [start] [ssh选项] (-L|-R|-D|-w <规格>)... <目标>
+    xops tunnel [ssh选项] local   [ssh选项] <目标> <[bind:]port:host:port>
+    xops tunnel [ssh选项] remote  [ssh选项] <目标> <[bind:]port:host:port>
+    xops tunnel [ssh选项] dynamic [ssh选项] <目标> <[bind:]port>
+    xops tunnel [ssh选项] tun     [ssh选项] [--tun-mode point_to_point|ethernet] <目标> <local[:remote]>
 
   别名：
     forward
 
   选项：
-    -p/-l/-i/-J/-c/-4/-6/-o  标准 OpenSSH 连接选项
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
     -L / -R / -D / -w        OpenSSH 转发规格（可重复指定；支持 -D /unix.sock 与反向动态 -R）
-    -v / -q                  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    -v/--verbose, -q/--quiet  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --tun-mode <mode>        TUN 模式：point_to_point | ethernet
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>           界面语言：zh | en
     --json                   以规范 JSON/v2 输出摘要
-    -h, --help               显示此帮助信息
+    -h, --help               显示此帮助信息（独立 -h 不得与其他短标志混写）
 
 cli.help.mux: |
   用法：
@@ -156,17 +170,17 @@ cli.help.mux: |
     xops mux daemon       [ssh选项] [-S <socket>] [--detached-handshake <sock>] [-L/-R/-D/-w ...] [<目标>]
 
   选项：
-    -p/-l/-i/-J/-c/-4/-6/-o  标准 OpenSSH 连接选项
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
     -L / -R / -D / -w        OpenSSH 转发规格（可重复指定）
-    -v / -q                  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    -v/--verbose, -q/--quiet  在 stderr 输出详细诊断（-vv/-vvv）或静默模式
     --tun-mode <mode>        TUN 转发封装模式：point_to_point（默认）| ethernet
-    -S, --socket <path>      覆盖 ControlMaster 控制套接字路径
+    -S, --control-path, --socket <path>  覆盖 ControlMaster 控制套接字路径
     -f, --daemon             移交至后台 muxdaemon 守护进程运行
     --detached-handshake <sock>  后台 muxdaemon 脱离启动内部 AF_UNIX 握手套接字路径
     --policy <profile>       安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>           界面语言：zh | en
     --json                   以规范 JSON/v2 输出
-    -h, --help               显示此帮助信息
+    -h, --help               显示此帮助信息（独立 -h 不得与其他短标志混写）
 
 cli.help.scp: |
   用法：
@@ -176,16 +190,16 @@ cli.help.scp: |
     xops scp [选项] [user@]host1:<源路径> [user@]host2:<目标路径>
 
   选项：
-    -P <port>                  远端主机连接端口
+    -P, --port <port>          远端主机连接端口
     -p, --preserve             保留文件修改时间与权限位
     -r, --recursive            递归复制整个目录树
-    -l <user>                  远端登录用户名
-    -i <identity_file>         认证所用私钥文件路径（可重复指定）
-    -J <proxy_jump>            跳板机链路
-    -c <cipher_spec>           加密算法列表覆盖（Ciphers）
-    -4 / -6                    强制仅使用 IPv4 或 IPv6
-    -v / -q                    在 stderr 输出详细诊断（-vv/-vvv）或静默模式
-    -o <Key=Value>             OpenSSH 选项覆盖（可重复指定）
+    -l, --user <user>          远端登录用户名
+    -i, --identity, --identity-file <file>  认证所用私钥文件路径（可重复指定）
+    -J, --jump, --proxy-jump <hops>  跳板机链路
+    -c, --cipher <cipher_spec> 加密算法列表覆盖（Ciphers）
+    -4, --ipv4 / -6, --ipv6    强制仅使用 IPv4 或 IPv6（拒绝 =value）
+    -v, --verbose / -q, --quiet  在 stderr 输出详细诊断（-vv/-vvv）或静默模式（同时静音诊断与进度条）
+    -o, --option <Key=Value>   OpenSSH 选项覆盖（可重复指定）
     --all / --nodes / --tags / --target  批量上传目标选择器（支持 --exclude-nodes / --exclude-tags / --fail-fast）
     --resume                   校验摘要后断点续传未完成传输
     --no-clobber               拒绝覆盖已存在的目标文件
@@ -205,30 +219,30 @@ cli.help.scp: |
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>             界面语言：zh | en
     --json                     以规范 JSON/v2 输出传输报告
-    -h, --help                 显示此帮助信息
+    -h, --help                 显示此帮助信息（独立 -h 不得与其他短标志混写）
 
 cli.help.sftp: |
   用法：
     xops sftp [ssh选项] [--dir <远端目录>] [--no-history] <目标>
-    xops sftp ls       [ssh选项] <目标> <远端路径>
-    xops sftp stat     [ssh选项] [--follow-symlinks] <目标> <远端路径>
-    xops sftp read|cat [ssh选项] [--max-bytes N] <目标> <远端路径>
-    xops sftp get      [ssh选项] [-r] [--resume] [--no-clobber] [--no-progress] <目标> <远端源> <本地目标>
-    xops sftp put      [ssh选项] [-r] [--resume] [--no-clobber] [--no-progress] <目标> <本地源> <远端目标>
-    xops sftp write    [ssh选项] [--file <本地路径>|-] [--symlink-policy <策略>] [--perm 0644] [--no-clobber] [--create-parents] <目标> <远端路径>
-    xops sftp patch    [ssh选项] --old <旧文本> --new <新文本> [--all] <目标> <远端路径>
-    xops sftp mkdir    [ssh选项] [--perm 0755] <目标> <远端路径>
-    xops sftp mv|rename [ssh选项] [--no-clobber] <目标> <旧路径> <新路径>
-    xops sftp rm       [ssh选项] <目标> <远端路径>
-    xops sftp rmdir    [ssh选项] <目标> <远端路径>
-    xops sftp chmod    [ssh选项] <目标> <八进制权限> <远端路径>
-    xops sftp realpath [ssh选项] <目标> <远端路径>
-    xops sftp readlink [ssh选项] <目标> <远端路径>
-    xops sftp recover  [ssh选项] [--local-root <目录>] [--prune] [<目标> <传输ID>]
+    xops sftp [ssh选项] ls       [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] stat     [ssh选项] [--follow-symlinks] <目标> <远端路径>
+    xops sftp [ssh选项] read|cat [ssh选项] [--max-bytes N] <目标> <远端路径>
+    xops sftp [ssh选项] get      [ssh选项] [-r] [--resume] [--no-clobber] [--no-progress] <目标> <远端源> <本地目标>
+    xops sftp [ssh选项] put      [ssh选项] [-r] [--resume] [--no-clobber] [--no-progress] <目标> <本地源> <远端目标>
+    xops sftp [ssh选项] write    [ssh选项] [--file <本地路径>|-] [--symlink-policy <策略>] [--perm 0644] [--no-clobber] [--create-parents] <目标> <远端路径>
+    xops sftp [ssh选项] patch    [ssh选项] --old <旧文本> --new <新文本> [--all] <目标> <远端路径>
+    xops sftp [ssh选项] mkdir    [ssh选项] [--perm 0755] <目标> <远端路径>
+    xops sftp [ssh选项] mv|rename [ssh选项] [--no-clobber] <目标> <旧路径> <新路径>
+    xops sftp [ssh选项] rm       [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] rmdir    [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] chmod    [ssh选项] <目标> <八进制权限> <远端路径>
+    xops sftp [ssh选项] realpath [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] readlink [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] recover  [ssh选项] [--local-root <目录>] [--prune] [<目标> <传输ID>]
 
   选项：
-    -P/-p/-l/-i/-J/-c/-4/-6/-o  标准 OpenSSH 连接选项
-    -v / -q                    在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    -P/-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -v/--verbose, -q/--quiet   在 stderr 输出详细诊断（-vv/-vvv）或静默模式（同时静音诊断与进度条）
     --no-history               禁用交互式 SFTP Shell 命令历史持久化
     --no-progress              禁用 get/put 的 stderr 交互式传输进度条渲染
     --symlink-policy <policy>  sftp write --file 软链策略：reject | contained_relative | follow_operator_source
@@ -237,7 +251,10 @@ cli.help.sftp: |
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>             界面语言：zh | en
     --json                     以规范 JSON/v2 输出
-    -h, --help                 显示此帮助信息
+    -h, --help                 显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    SSH 与诊断选项可置于可选子命令之前（如 'xops sftp --port 2222 ls web-01 /etc'）；'--' 之后不匹配子命令（如 'xops sftp -- ls' 连接主机 'ls'）。
 
 cli.help.hosts: |
   用法：
@@ -269,6 +286,7 @@ cli.help.hosts: |
     host, inventory
 
   说明：
+    resolve/probe [ssh选项]：-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option。
     在 add-node / create-node / update-node / quick-add 中，当可通过 --profile / --profiles 或 inventory.default_identity 继承身份时，--identity 可省略。
     --profile <id>（可重复）与 --profiles <id,...> 最多绑定 8 个有序去重的复用模板（左侧优先级高于右侧）。
 
@@ -342,7 +360,7 @@ cli.help.playbook: |
     play
 
   选项：
-    -p/-l/-i/-J/-o             标准 OpenSSH 连接选项
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
     --file <path>              Playbook vNext（version: 2）YAML 或 JSON 文件（"-" 表示标准输入）
     --stdin                    从标准输入读取 Playbook 文档
     --target <spec,...>        显式覆盖目标节点列表（可重复指定）

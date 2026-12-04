@@ -127,11 +127,13 @@ xops tui
 
 Almost every command supports these uniform global flags (either before or after the subcommand):
 
-- `--lang <en|zh>`: Explicitly override the display language for this invocation (`en` English or `zh` Simplified Chinese; valid before or after the subcommand, before `--`, last-wins; see §7 below).
-- `--json`: Emit canonical deterministic JSON/v2 on `stdout` (`Deterministic(true)`), including structured error envelopes on failure.
+- `--lang <en|zh>`: Explicitly override the display language for this invocation (`en` English or `zh` Simplified Chinese; valid before or after the subcommand, before the remote command or `--`, last-wins; see §7 below).
+- `--json[=true|1|yes|false|0|no]`: Emit canonical deterministic JSON/v2 on `stdout` (`Deterministic(true)`), including structured error envelopes on failure.
 - `--policy <profile>`: Override the active security policy profile: `direct_operator` (CLI default), `strict` / `strict_operator`, or `strict_agent` (MCP default).
 - `--dns-server <spec,...>`: Override custom DNS servers (UDP/TCP/`tls://`/`https://`; overrides `XOPS_DNS_SERVERS` and `config.yaml` `dns:`).
-- `-h` / `--help`, `xops help <command>`: Print exact usage help for any command (like `version`, zero Engine initialization and zero disk touch).
+- `-h` / `--help`, `xops help <command>`: Print exact usage help for any command (like `version`, zero Engine initialization and zero disk touch; standalone `-h` cannot be combined in short flag clusters).
+
+> **Uniform Parsing Rules**: `ssh` and `exec` accept known local flags before or after `<target>` (such as `xops ssh web-01 -vvv` or `xops exec web-01 --shell ./check.sh -- arg1`) until the first remote command token or `--`; remote commands support readable OpenSSH long aliases (`--port`, `--user`, `--identity`, `--proxy-jump`, `--option`, `--cipher`, `--ipv4`, `--ipv6`, `--verbose`, `--quiet`, `--control-path`); boolean `--flag=val` accepts only `true/1/yes` or `false/0/no`.
 
 ## 7. Language Settings and Localization (`--lang` / `XOPS_LANG`)
 
@@ -153,7 +155,7 @@ Startup performs zero subprocess calls (no `os/exec`) and zero disk I/O, resolvi
 
 - **POSIX Override Semantics**: `LC_ALL=C` or `LC_ALL=POSIX` (including codeset/modifier suffixes such as `C.UTF-8`) explicitly resolves to `en` and **blocks** lower-priority `LANG` (for example, `LC_ALL=C LANG=zh_CN.UTF-8` resolves to `en`). The GNU `LANGUAGE` colon-separated list is intentionally ignored.
 - **Fail-Closed CLI Flag vs. Safe Env Fallback**: An invalid or missing `--lang` value (such as `--lang fr` or `--lang C`) fails closed immediately with exit code `2` (`usage_error`), zero Engine init, and zero disk touch, rendering the error in the detected environment locale. By contrast, an unrecognized non-empty environment/OS locale tag safely falls back to `en` and stops fallthrough.
-- **Command-Aware Scanning & Remote Passthrough**: `--lang` is accepted before or after a subcommand (including multi-level commands like `xops hosts --lang zh list` or `xops hosts list --lang zh`), uses **last-wins** semantics, and stops at `--`. For `xops ssh` and `xops exec`, scanning stops at the first positional argument (target host) or `--`, so remote command arguments such as `xops ssh web-01 mytool --lang=fr` are passed through untouched.
+- **Command-Aware Scanning & Remote Passthrough**: `--lang` is accepted before or after a subcommand (including multi-level commands like `xops hosts --lang zh list` or `xops hosts list --lang zh`), uses **last-wins** semantics, and stops at `--` (a root-level `--` triggers a second-stage pre-scan over subcommand arguments). For `xops ssh` and `xops exec`, scanning continues recognizing known local flags after the target host (e.g. `xops ssh web-01 -G --json --lang zh`) and stops at the first remote command token or `--`, so remote command arguments such as `xops ssh web-01 mytool --lang=fr` are passed through untouched.
 
 ### Examples
 

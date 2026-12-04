@@ -115,12 +115,12 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. Execute playbook (--var, --target, --concurrency, --timeout, --scoped-root, --dialect/--interpreter/--login, --privilege*)
+# 2. Execute playbook (supports all 8 OpenSSH long aliases --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option, plus --var, --target, --concurrency, --timeout, --scoped-root, --dialect/--interpreter/--login, --privilege*, and '--')
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
-xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle \
+xops play run deploy.yaml --target web-01 --port 2222 --scoped-root ./release-bundle \
   --privilege auto --privilege-password-ref offline/web01-sudo --json
 
-# 3. Read playbook from stdin (--stdin or -)
+# 3. Read playbook from stdin (--stdin or '-'; positional <file> is mutually exclusive with an active --file/--stdin, --file and --stdin use last-wins override, blank paths are rejected, and --stdin=false clears an earlier --stdin)
 cat deploy.yaml | xops playbook validate --stdin --json
 cat deploy.yaml | xops playbook run --stdin --policy strict
 ```

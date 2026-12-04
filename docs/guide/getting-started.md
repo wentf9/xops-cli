@@ -127,11 +127,13 @@ xops tui
 
 几乎所有命令均支持统一的前置或子命令级全局选项：
 
-- `--lang <en|zh>`：显式指定本次运行的界面显示语言（`en` 英文、`zh` 简体中文，可置于子命令前或后、`--` 之前，末次覆盖；详见下方 §7）。
-- `--json`：在 `stdout` 输出规范确定性 JSON/v2（开启 `Deterministic(true)`）；报错时输出统一结构化错误信封。
+- `--lang <en|zh>`：显式指定本次运行的界面显示语言（`en` 英文、`zh` 简体中文，可置于子命令前或后、远端命令或 `--` 之前，末次覆盖；详见下方 §7）。
+- `--json[=true|1|yes|false|0|no]`：在 `stdout` 输出规范确定性 JSON/v2（开启 `Deterministic(true)`）；报错时输出统一结构化错误信封。
 - `--policy <profile>`：指定本次运行的安全策略配置档：`direct_operator`（CLI 默认）、`strict` / `strict_operator`、`strict_agent`（MCP 默认）。
 - `--dns-server <spec,...>`：覆写自定义 DNS 服务器（支持 UDP/TCP/`tls://`/`https://`；优先于 `XOPS_DNS_SERVERS` 与 `config.yaml` `dns:`）。
-- `-h` / `--help`、`xops help <command>`：查看任意命令精确帮助（与 `version` 一样零引擎初始化、零触盘）。
+- `-h` / `--help`、`xops help <command>`：查看任意命令精确帮助（与 `version` 一样零引擎初始化、零触盘；独立 `-h` 严禁与其他短标志混写）。
+
+> **统一解析约定**：`ssh` 与 `exec` 支持在目标主机之后继续书写已知本地标志（如 `xops ssh web-01 -vvv`、`xops exec web-01 --shell ./check.sh -- arg1`），遇首个远端命令词或 `--` 停止；远程命令同步提供 `--port`/`--user`/`--identity`/`--proxy-jump`/`--option`/`--cipher`/`--ipv4`/`--ipv6`/`--verbose`/`--quiet`/`--control-path` 等可读长别名；布尔 `--flag=val` 统一仅接受 `true/1/yes` 与 `false/0/no`。
 
 ## 7. 语言设置与国际化（`--lang` / `XOPS_LANG`）
 
@@ -153,7 +155,7 @@ XOps v2 内置纯内存 `embed.FS` **英文（`en`）与简体中文（`zh`）**
 
 - **POSIX 覆盖语义**：`LC_ALL=C`、`LC_ALL=POSIX`（含 `.UTF-8` 等后缀，如 `C.UTF-8`）显式解析为 `en` 并**阻断**更低优先级的 `LANG`（例如 `LC_ALL=C LANG=zh_CN.UTF-8` 结果为英文）；刻意忽略 GNU `LANGUAGE` 列表。
 - **失败关闭与容错差异**：显式传入非法或缺值的 `--lang`（如 `--lang fr`、`--lang C`）会立即以退出码 `2`（`usage_error`）失败关闭（零引擎初始化、零触盘），并按环境探测语种渲染报错；环境变量或系统区域中的未知非空标签则会安全回退为 `en` 并阻断继续穿透。
-- **命令感知扫描与透传保护**：`--lang` 可写在子命令前、子命令后（多级命令族如 `xops hosts --lang zh list` 或 `xops hosts list --lang zh` 均支持），遵循**末次覆盖**并在 `--` 处停止扫描。对于 `xops ssh` 与 `xops exec`，预扫描遇到首个位置参数（目标主机）或 `--` 即停止，因此远端命令自带的参数（如 `xops ssh web-01 mytool --lang=fr`）绝不会被误拦截。
+- **命令感知扫描与透传保护**：`--lang` 可写在子命令前、子命令后（多级命令族如 `xops hosts --lang zh list` 或 `xops hosts list --lang zh` 均支持），遵循**末次覆盖**并在 `--` 处停止扫描（根级 `--` 后会自动对子命令区执行二段预扫描）。对于 `xops ssh` 与 `xops exec`，预扫描在目标主机之后仍会继续识别已知本地标志（如 `xops ssh web-01 -G --json --lang zh`），直至遇到首个远端命令词或 `--` 才停止，因此远端命令自带的参数（如 `xops ssh web-01 mytool --lang=fr`）绝不会被误拦截。
 
 ### 常用示例
 

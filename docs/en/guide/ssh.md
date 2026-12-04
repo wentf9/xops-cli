@@ -8,48 +8,49 @@ XOps v2 mirrors standard OpenSSH `ssh(1)` ergonomics while backing every connect
 # Connect using a managed node ID or alias
 xops ssh web-01
 
-# Ad-hoc destination with port, user, identity file, and multi-hop ProxyJump (CLI leaf-hop matches top-level adhoc_rules)
+# Ad-hoc destination with port, user, identity file, and multi-hop ProxyJump (supports OpenSSH short flags, readable long aliases, and post-target local flags)
 xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
-xops ssh -J bastion1,bastion2 deploy@192.0.2.10
+xops ssh web-01 -vvv
+xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# Pass OpenSSH -o overrides across all 52 options
-xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 web-01
+# Pass OpenSSH -o/--option overrides across all 52 options
+xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
 
-# Control PTY allocation (option parsing stops at the target host so remote flags pass through untouched)
+# Control PTY allocation (known local flags continue parsing after the target host until the first remote command token or --, after which all tokens pass through untouched)
 xops ssh -t web-01 top
 xops ssh -tt web-01 htop
-xops ssh -T web-01 uname -a
+xops ssh web-01 -T uname -a
 
-# Non-interactive command with canonical JSON/v2 output
-xops ssh --json web-01 uname -a
+# Non-interactive command with canonical JSON/v2 output (accepted before or after target)
+xops ssh web-01 --json uname -a
 ```
 
-### Supported OpenSSH Flags
+### Supported OpenSSH Flags & Readable Long Aliases
 
 | Flag | Description |
 | --- | --- |
-| `-p <port>` / `-l <user>` | Override remote port / login username |
-| `-i <identity_file>` | Private key path (repeatable; supports `<key>-cert.pub` auto-discovery, `IdentitiesOnly=yes` agent key filtering, and lazy passphrase prompts for unenrolled encrypted keys) |
-| `-J <proxy_jump>` | Single or multi-hop jump chain (comma-separated, e.g. `jump1,jump2`) |
-| `-o <Key=Value>` | OpenSSH option override (repeatable, folded FirstWins into the CLI slot across all 52 options) |
+| `-p` / `--port <port>`, `-l` / `--user <user>` | Override remote port / login username |
+| `-i` / `--identity` / `--identity-file <file>` | Private key path (repeatable; supports `<key>-cert.pub` auto-discovery, `IdentitiesOnly=yes` agent key filtering, and lazy passphrase prompts for unenrolled encrypted keys) |
+| `-J` / `--jump` / `--proxy-jump <hops>` | Single or multi-hop jump chain (comma-separated, e.g. `jump1,jump2`) |
+| `-o` / `--option <Key=Value>` | OpenSSH option override (repeatable, folded FirstWins into the CLI slot across all 52 options) |
 | `-A` / `-a` | Enable / explicitly disable SSH Agent forwarding (or pass `-o ForwardAgent=<path>` for a custom agent socket) |
-| `-g` / `-n` / `-c <ciphers>` | Allow non-loopback forwards (`GatewayPorts=yes`) / redirect stdin from null (`StdinNull=yes`) / override ciphers (`Ciphers`) |
-| `-4` / `-6` | Force IPv4 (`AddressFamily=inet`) or IPv6 (`AddressFamily=inet6`) |
+| `-g` / `-n` / `-c` / `--cipher <ciphers>` | Allow non-loopback forwards (`GatewayPorts=yes`) / redirect stdin from null (`StdinNull=yes`) / override ciphers (`Ciphers`) |
+| `-4` / `--ipv4`, `-6` / `--ipv6` | Force IPv4 (`AddressFamily=inet`) or IPv6 (`AddressFamily=inet6`); long aliases reject `=value` |
 | `-t` / `-tt` / `-T` | Request PTY / force PTY even without local TTY / disable PTY |
 | `-e <char\|none>` | Set or disable the interactive escape prefix (default `~`; supports `~.` terminate, `~^Z` suspend, `~#` active channels, `~?` help, `~~` literal prefix) |
 | `-s` | Invoke the remote argument as an SSH subsystem (e.g. `xops ssh -s web-01 sftp`) |
 | `-L` / `-R` / `-D` / `-w` | Local, remote (including `-R [bind:]port` reverse dynamic SOCKS5), dynamic SOCKS5 (including `-D /path.sock` Unix sockets), and L3 TUN forwarding (repeatable) |
 | `-W <host:port>` | Stdio forwarding (with delayed `%h`/`%p` expansion and half-close; usable directly as `ProxyCommand`) |
 | `-M` / `-MM` | Enable ControlMaster (`-M` = `yes`, `-MM` = `ask`) |
-| `-S <ctl_path>` | ControlMaster socket path override (`none` disables; control subcommands use explicit `-S` literally without expanding `~`/`%C`) |
+| `-S` / `--control-path` / `--socket <ctl_path>` | ControlMaster socket path override (`none` disables; control subcommands use explicit `-S` literally without expanding `~`/`%C`) |
 | `-O <ctl_cmd>` | Control an active master: `check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` (`forward`/`cancel` support batch rules) |
 | `-N` / `-f` | Do not execute a remote command / cross-process background detach after authentication (supports `xops ssh -f host cmd`, `-N`, and config-level forwards across all 4 OSes) |
-| `-G` | Print the resolved 52-option configuration without connecting |
-| `-v` / `-vv` / `-vvv` / `-q` | Verbose sanitized diagnostics to `stderr` / quiet mode (zero pollution of `stdout` or `--json`) |
+| `-G` | Print the resolved 52-option configuration without connecting (supports `xops ssh web-01 -G --json`) |
+| `-v` / `--verbose` (`-vv`/`-vvv`), `-q` / `--quiet` | Verbose sanitized diagnostics to `stderr` (`--verbose=false` resets) / quiet mode (`--quiet=false` clears; zero pollution of `stdout` or `--json`) |
 | `--tun-mode <mode>` | `-w` tunnel mode: L3 `point_to_point` (default, OpenSSH 4-byte AF framing); L2 `ethernet` returns `unsupported` |
 | `--sudo` / `--su` / `--doas` / `--privilege <method>` | Escalate privileges for interactive PTY sessions or single remote commands (supports `--privilege-user`, `--privilege-non-interactive`, `--privilege-prompt-pattern`, `--password-ref`, `--prompt-password`) |
 | `--remember [--alias <name>]` | Save a verified ad-hoc target as a managed node after authentication succeeds (preserves matched `adhoc_rules` profile when applicable; CLI-only, zero plaintext passwords, refuses to overwrite existing nodes) |
-| `--lang <en\|zh>` | Override display language (place before the target host and `--`; remote command arguments after the target host such as `xops ssh web mytool --lang=fr` pass through untouched) |
+| `--lang <en\|zh>` | Override display language (accepted before or after the target host, before the remote command or `--`; remote command arguments such as `xops ssh web-01 mytool --lang=fr` pass through untouched; standalone `-h` cannot be combined in short clusters) |
 
 ### Interactive Privilege Escalation (`--sudo` / `--su` / `--doas`) & `--remember`
 
@@ -79,11 +80,12 @@ The native 4-slot solver (`CLI > Node > Fold(Profiles) > Global > Defaults`) fol
 
 ## 2. SSH Tunnels and Port Forwarding (`xops tunnel` / `xops forward`)
 
-In addition to `xops ssh -N -L/-R/-D/-w/-W`, XOps v2 provides a dedicated `xops tunnel` (alias `forward`) command with structured `--json` readiness summaries and deterministic shutdown cleanup:
+In addition to `xops ssh -N -L/-R/-D/-w/-W`, XOps v2 provides a dedicated `xops tunnel` (alias `forward`) command that accepts SSH and diagnostic flags (including the 10 long aliases `--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--option`, `--cipher`, `--ipv4`, `--ipv6`, `--verbose`, `--quiet`) before or after optional subcommands (`start`/`local`/`remote`/`dynamic`/`tun`/`help`), with structured `--json` readiness summaries and deterministic shutdown cleanup:
 
 ```bash
-# Local port forward (-L): local 127.0.0.1:18080 -> remote 127.0.0.1:80
+# Local port forward (-L): SSH flags may precede or follow the optional subcommand
 xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel --port 2222 local web-01 127.0.0.1:18080:127.0.0.1:80
 
 # Remote port forward (-R): remote 127.0.0.1:9000 -> local 127.0.0.1:3000
 xops tunnel remote worker-01 127.0.0.1:9000:127.0.0.1:3000
@@ -110,7 +112,7 @@ xops tunnel tun --tun-mode point_to_point gateway-01 0:0
 
 ## 3. ControlMaster Multiplexing and Daemon (`xops mux`)
 
-XOps v2 supports both cross-platform `xops-stream-mux@xops.dev` and Unix bidirectional native OpenSSH `PROTOCOL.mux` v4 (`SCM_RIGHTS`) interop via `xops ssh -M/-S/-O/-f` or `xops mux`:
+XOps v2 supports both cross-platform `xops-stream-mux@xops.dev` and Unix bidirectional native OpenSSH `PROTOCOL.mux` v4 (`SCM_RIGHTS`) interop via `xops ssh -M/-S/-O/-f` or `xops mux` (all `mux` subcommands accept all 11 OpenSSH/diagnostic/control-socket long aliases, including `-S`/`--control-path`/`--socket` and `-f`/`--daemon`):
 
 ```bash
 # 1. Start a ControlMaster (-f detaches cross-process after auth; use --daemon to run in the foreground under systemd/containers)

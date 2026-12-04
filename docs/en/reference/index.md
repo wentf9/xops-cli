@@ -8,19 +8,29 @@ Accepted before or inside subcommand arguments (`-V`/`--version` is root/prefix-
 
 | Flag | Description |
 | --- | --- |
-| `--lang <en\|zh>` | Override the display language for this invocation (accepted before or after subcommands, last-wins, zero persistence, zero disk touch on `--help`/`version`); command-aware scanning stops at `--` and at the first positional argument of `ssh`/`exec` so remote arguments pass through untouched; invalid or missing values fail closed with exit code `2` (`usage_error`) |
-| `--json` (accepts `=true\|false`) | Emit canonical deterministic JSON/v2 (`Deterministic(true)`) on `stdout`; rejected by interactive `tui` and interactive `sftp <target>` |
+| `--lang <en\|zh>` | Override the display language for this invocation (accepted before or after subcommands, last-wins, zero persistence, zero disk touch on `--help`/`version`); command-aware scanning stops at `--` and at the first remote command token of `ssh`/`exec` (allowing post-target local flags such as `xops ssh node1 -vvv --lang zh`) so remote arguments pass through untouched; invalid or missing values fail closed with exit code `2` (`usage_error`) |
+| `--json` (accepts `=true\|1\|yes\|false\|0\|no`) | Emit canonical deterministic JSON/v2 (`Deterministic(true)`) on `stdout`; rejected by interactive `tui` and interactive `sftp <target>` |
 | `--policy <profile>` | Policy profile: `direct_operator` (CLI default) \| `strict` / `strict_operator` \| `strict_agent` (MCP default) |
 | `--dns-server <spec,...>` | Override custom DNS servers (UDP/TCP/`tls://`/`https://`; overrides `XOPS_DNS_SERVERS` and `config.yaml` `dns:`) |
-| `-h` / `--help` | Show root or subcommand help (never initializes Engine or touches disk) |
-| `-V` / `--version` | Print build version metadata (root/prefix-only; never initializes Engine or touches disk) |
+| `-h` / `--help` | Show root or subcommand help (never initializes Engine or touches disk); standalone `-h` cannot be combined in short flag clusters (e.g. `-vh`/`-hl` fail closed with exit code `2`; attached values of value-taking flags such as `-lh` remain valid), and `--help` rejects `=value` |
+| `-V` / `--version` | Print build version metadata (root/prefix-only, disabled after root `--`; never initializes Engine or touches disk) |
+
+### Uniform CLI Parsing Rules (ADR-022)
+
+All 16 top-level `xops` commands and nested subcommands share one declarative argument parsing contract:
+
+- **Post-target local flags (`ssh` / `exec`)**: Known local flags may appear before or after `<target>` (for example `xops ssh node1 -vvv`, `xops ssh node1 --port 2222 uname -a`, `xops exec node1 --shell ./check.sh -- arg1`); unknown `-` flags before the remote command or `--` fail closed with exit code `2`, while everything from the first remote command token or after `--` passes through untouched.
+- **Readable OpenSSH long aliases**: All 9 remote commands (`ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, `playbook`, `hosts resolve`, `hosts probe`) accept `--port` (`-p`; `-P` on `scp`, `-P`/`-p` on `sftp`), `--user` (`-l`), `--identity`/`--identity-file` (`-i`), `--jump`/`--proxy-jump` (`-J`), `--option` (`-o`), `--cipher` (`-c`), `--ipv4` (`-4`, rejects `=value`), and `--ipv6` (`-6`, rejects `=value`); `ssh`/`exec`/`scp`/`sftp`/`tunnel`/`mux` additionally accept `--verbose` (`-v`, `=false` resets) and `--quiet` (`-q`, `=false` clears and also silences progress bars on `scp`/`sftp`); `ssh`/`exec`/`mux` additionally accept `--control-path`/`--socket` (`-S`).
+- **Standalone `-h` & `--` option terminator**: `-h` must stand alone and cannot be combined in short clusters (such as `-vh`, `-hl`, `-hh`); `--` terminates option parsing for the current command level (a root-level `--` ends root flags and root `-h`/`-V` shortcuts, treats the next token as a literal subcommand, and runs a second-stage `--lang`/`--json` pre-scan over subcommand arguments).
+- **Strict boolean grammar**: Long boolean flags accepting `=value` accept only case-insensitive `true`/`1`/`yes` and `false`/`0`/`no` (rejecting ambiguous `=t`/`=f`); `--help`, `--ipv4`, and `--ipv6` reject `=value`.
+- **Pre-subcommand flags for optional subcommands (`tunnel` / `sftp` / `mcp`)**: SSH, diagnostic, and common flags may precede optional subcommands (e.g. `xops tunnel -p 2222 local web-01 8080:127.0.0.1:80`, `xops sftp --port 2222 ls web-01 /etc`); optional subcommand matching occurs at most once (`xops sftp ls ls /etc` treats the second `ls` as target host) and is disabled after `--` (`xops sftp -- ls` connects to host `ls`).
 
 ## Top-Level Commands
 
 | Command | Aliases | Purpose |
 | --- | --- | --- |
 | `ssh` | — | Interactive SSH shell (with `--sudo`/`--su`/`--doas` escalation & `--remember`), single command, `-L/-R/-D/-w` forwarding, or `-M/-S/-O/-f` mux control |
-| `exec` | — | Single-target or batch concurrent execution, batch privilege escalation (`--sudo`/`--su`/`--doas`), and `--shell <file\|->` / piped stdin scripts |
+| `exec` | — | Single-target or batch concurrent execution, batch privilege escalation (`--sudo`/`--su`/`--doas`), and `--shell <file\|-> -- <args...>` / piped stdin scripts |
 | `scp` | — | Resumable parallel chunked file/directory transfers: single upload/download, batch multi-target upload, and zero-temp remote-to-remote streaming relay (with `--sudo` and pure-Go progress bar) |
 | `sftp` | — | Pure-Go line-editor interactive SFTP shell or 17 single-shot atomic remote SFTP subcommands (including `get`/`put` and `--sudo`) |
 | `hosts` | `host`, `inventory` | Inventory queries, target resolution, active probing (`probe`), quick-add (`quick-add`), reusable profiles (`profiles`), default identity (`set-default-identity`), verify-before-save (`add-node --verify`), Tarjan DAG validation, secret ref checks, and CAS CRUD |
@@ -41,35 +51,44 @@ Accepted before or inside subcommand arguments (`-V`/`--version` is root/prefix-
 ### `ssh`, `tunnel`, `mux`
 
 ```text
-xops ssh [flags] [user@]host [command [args...]]
-  -p <port>  -l <user>  -i <key> (repeatable)  -J <jumps>  -o <K=V> (repeatable)
-  -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
+xops ssh [flags] [user@]host [local-flags] [--] [command [args...]]
+  -p|--port <port>  -l|--user <user>  -i|--identity|--identity-file <key> (repeatable)
+  -J|--jump|--proxy-jump <jumps>  -o|--option <K=V> (repeatable)  -c|--cipher <ciphers>  -4|--ipv4 / -6|--ipv6
+  -A / -a  -g  -n  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (repeatable)  --tun-mode point_to_point|ethernet
-  -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T
+  -M (-MM)  -S|--control-path|--socket <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
+  -N  -f  -G  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
   --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
   --remember [--alias <name>]  --policy <p>  --lang <zh|en>  --json
 
-xops tunnel [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
-xops tunnel local|remote|dynamic|tun [ssh-flags] <target> <spec>
+xops tunnel [ssh-flags] [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
+xops tunnel [ssh-flags] local|remote|dynamic|tun [ssh-flags] <target> <spec>
+  # Supports all 10 OpenSSH/diagnostic long aliases (--port/--user/--identity/--identity-file/--jump/--proxy-jump/--option/--cipher/--ipv4/--ipv6/--verbose/--quiet)
 
-xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
+xops mux start|check|status|info|conninfo|channels|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S|--control-path|--socket <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
 ```
 
 ### `exec`
 
 ```text
-xops exec [flags] <target> [--] <command [args...]>
-xops exec [flags] --shell <file|-> <target>
-xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
-  SSH:       -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -v/-q  -t/-T
+xops exec [flags] <target> [local-flags] [--] <command [args...]>
+xops exec [flags] --shell <file|-> <target> [local-flags] [-- <args...>]
+xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--] <command [args...]>
+xops exec [flags] --shell <file|-> (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <args...>]
+  SSH:       -S|--control-path|--socket <ctl_path>  -p|--port <port>  -l|--user <user>
+             -i|--identity|--identity-file <key>  -J|--jump|--proxy-jump <jumps>
+             -c|--cipher  -4|--ipv4 / -6|--ipv6  -o|--option <K=V>  -v|--verbose / -q|--quiet  -t/-T
   Batch:     --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
-  Script:    --shell <file|-> (pre-target flag, <= 1 MiB; empty positional args + non-TTY piped stdin auto-enters
-             script mode; positional command preserves stdin passthrough; -I/--ifile permanently unsupported)
+             # Positional <target> is mutually exclusive with --all/--nodes/--tags/--target(s)
+  Script:    --shell <file|-> (accepted before or after <target>, <= 1 MiB; pass script args after '-- <args...>';
+             --shell <file> uses remote stdin exclusively for the script body and does not forward host stdin;
+             --symlink-policy reject|follow_operator_source applies to local --shell <file> only, default reject;
+             empty positional args + no '--' + non-TTY piped stdin auto-enters script mode;
+             positional command preserves stdin passthrough; -I/--ifile permanently unsupported)
   Plan:      --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
-             --dialect posix|fish|csh|powershell|cmd|raw
+             --dialect posix|fish|csh|powershell|cmd|raw (omitted in --shell preserves #! and auto-inherits Node > Profiles > Global outer dialect)
              --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
              --login disabled|login|inherit
   Escalate:  --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
@@ -85,7 +104,8 @@ xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
 xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
 xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o
+  -P|--port <port>  -p|--preserve  -r|--recursive  -l|--user  -i|--identity|--identity-file
+  -J|--jump|--proxy-jump  -c|--cipher  -4|--ipv4 / -6|--ipv6  -v|--verbose / -q|--quiet  -o|--option
   --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast (-I/--ifile permanently unsupported)
   --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
   --symlink-policy reject|contained_relative|follow_operator_source
@@ -96,16 +116,18 @@ xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
   --src-privilege <mode>  --dst-privilege <mode>  --remember [--alias <name>]
 
 xops sftp [ssh-flags] [--dir <remote_dir>] [--no-history] [--no-progress] [--sudo|--doas|--privilege <mode>] [--sftp-server <path>] [--remember [--alias <name>]] <target>
-xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+xops sftp [ssh-flags] ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+  # Port accepts -P/-p/--port; supports all 10 OpenSSH/diagnostic long aliases (-q/--quiet silences diagnostics & progress bar); '--' disables optional subcommand matching
 ```
 
 ### `hosts`, `creds`, `config`
 
 ```text
-xops hosts list [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
-xops hosts get [--kind node|host|identity|profile] <id|alias>
+xops hosts list|ls [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
+xops hosts get|show [--kind node|host|identity|profile] <id|alias>
 xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
 xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
+  # resolve/probe [ssh-flags] accept all 8 OpenSSH short/long flags: -p/--port -l/--user -i/--identity/--identity-file -J/--jump/--proxy-jump -c/--cipher -4/--ipv4 -6/--ipv6 -o/--option
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
 xops hosts quick-add [--id <id>] [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>] [user@]host[:port]
@@ -159,6 +181,7 @@ xops config import --format openssh|csv [--file <path> | --stdin] [--follow-incl
 ```text
 xops playbook validate (<file> | --file <file> | --stdin) [--json]
 xops playbook run [flags] (<file> | --file <file> | --stdin)
+  -p|--port  -l|--user  -i|--identity|--identity-file  -J|--jump|--proxy-jump  -c|--cipher  -4|--ipv4 / -6|--ipv6  -o|--option
   --target <spec,...>  --concurrency <n>  --timeout <dur>  --var <K=V>  --scoped-root <dir>
   --symlink-policy <p>  --dialect <d>  --interpreter <i>  --login <m>
   --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
@@ -189,7 +212,7 @@ xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
 
 ### Standalone Migration Binary (`xops-migrate`)
 
-To upgrade from legacy `xops_config.yaml` (legacy Schema v2) to XOps v2, use the standalone **`xops-migrate`** binary (`plan`, `apply`, `playbook`, `version`, `help`). See [Migrating from Legacy (v1) to XOps v2](../guide/migration) for complete flags and safety invariants.
+To upgrade from legacy `xops_config.yaml` (legacy Schema v2) to XOps v2, use the standalone **`xops-migrate`** binary (`plan`, `apply`, `playbook`, `version`, `help`), which aligns its isolated parser (ADR-018) with `xops` on `--` option termination (including two-stage pre-scan after root `--`), standalone `-h` enforcement, and `true/1/yes`|`false/0/no` boolean grammar. See [Migrating from Legacy (v1) to XOps v2](../guide/migration) for complete flags and safety invariants.
 
 ## Exit Codes
 

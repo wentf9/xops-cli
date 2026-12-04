@@ -4,7 +4,7 @@ XOps v2 explicitly distinguishes **local `os.Root` sandboxed atomic semantics** 
 
 ## 1. Parallel Resumable Transfers (`xops scp`)
 
-`xops scp` supports four transfer modes (single upload, single download, batch multi-target upload, and zero-temp-file remote-to-remote streaming relay), complete with a pure-Go ANSI progress bar rendered strictly to `stderr` (automatically silenced on `--json`, `-q`, `--no-progress`, or non-TTY `stderr`):
+`xops scp` supports four transfer modes (single upload, single download, batch multi-target upload, and zero-temp-file remote-to-remote streaming relay), complete with a pure-Go ANSI progress bar rendered strictly to `stderr` (automatically silenced on `--json`, `-q`/`--quiet`, `--no-progress`, or non-TTY `stderr`):
 
 ```bash
 # Upload a local file to a remote directory or exact file path
@@ -37,7 +37,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 | Flag | Description |
 | --- | --- |
-| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` | Standard OpenSSH connection and diagnostic options (uppercase `-P` sets port) |
+| `-P` / `--port <port>`, `-l` / `--user`, `-i` / `--identity` / `--identity-file`, `-J` / `--jump` / `--proxy-jump`, `-c` / `--cipher`, `-4` / `--ipv4`, `-6` / `--ipv6`, `-v` / `--verbose`, `-q` / `--quiet`, `-o` / `--option` | Standard OpenSSH connection & diagnostic options with readable long aliases (uppercase `-P` sets port; `-q`/`--quiet` silences both diagnostics and the progress bar; `--ipv4`/`--ipv6` reject `=value`) |
 | `-p` / `--preserve` | Preserve modification times (and permissions on upload) |
 | `-r` / `--recursive` | Recursive transfer (recursive upload requires `--symlink-policy=reject` and uses `ScopedRootFS`; remote relay rejects self-copy and overlapping subtrees) |
 | `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | Batch multi-target upload selectors (positional args become `<local_src> <remote_dest>`; `-I`/`--ifile` permanently rejected) |
@@ -52,7 +52,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 ## 2. Single-Shot Remote SFTP Operations (`xops sftp <op>`)
 
-Perform 17 atomic remote filesystem operations without requiring a remote shell (`ls`, `stat`, `read`, `cat`, `get`, `put`, `write`, `patch`, `mkdir`, `mv`, `rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`; all support `--lang <en|zh>`, `--json`, `--policy`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server`, and `--remember [--alias]` (except `recover`)):
+Perform 17 atomic remote filesystem operations without requiring a remote shell (`ls`, `stat`, `read`, `cat`, `get`, `put`, `write`, `patch`, `mkdir`, `mv`, `rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`; all accept the 10 OpenSSH/diagnostic long aliases `-P`/`-p`/`--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--cipher`, `--ipv4`/`--ipv6`, `--option`, `--verbose`, `-q`/`--quiet` [also silencing progress bars], plus `--lang <en|zh>`, `--json`, `--policy`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server`, and `--remember [--alias]` [except `recover`]). SSH, diagnostic, and common flags may precede optional subcommands (for example `xops sftp --port 2222 ls web-01 /srv/app`); subcommand matching happens at most once and is disabled after `--` (`xops sftp -- ls` connects to a host named `ls`):
 
 ```bash
 # Listing, stat, realpath, and symlink inspection

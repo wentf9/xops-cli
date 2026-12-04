@@ -4,7 +4,7 @@ XOps v2 的文件与传输体系区分**本地 `os.Root` 强沙箱原子语义**
 
 ## 1. 并行可续传文件传输（`xops scp`）
 
-`xops scp` 支持四种传输形态（单目标上传、单目标下载、批量多目标上传、双远端纯内存流式直转），并内置仅输出到 `stderr` 的纯 Go ANSI 进度条（遇 `--json`、`-q`、`--no-progress` 或非 TTY 自动静默）：
+`xops scp` 支持四种传输形态（单目标上传、单目标下载、批量多目标上传、双远端纯内存流式直转），并内置仅输出到 `stderr` 的纯 Go ANSI 进度条（遇 `--json`、`-q`/`--quiet`、`--no-progress` 或非 TTY 自动静默）：
 
 ```bash
 # 上传单个本地文件到远端目录或精确文件路径
@@ -37,7 +37,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 | 标志 | 说明 |
 | --- | --- |
-| `-P <port>` / `-l` / `-i` / `-J` / `-c` / `-4` / `-6` / `-v` / `-q` / `-o` | 标准 OpenSSH 连接与诊断选项（注意端口为大写 `-P`） |
+| `-P` / `--port <port>`、`-l` / `--user`、`-i` / `--identity` / `--identity-file`、`-J` / `--jump` / `--proxy-jump`、`-c` / `--cipher`、`-4` / `--ipv4`、`-6` / `--ipv6`、`-v` / `--verbose`、`-q` / `--quiet`、`-o` / `--option` | 标准 OpenSSH 连接与诊断选项及其长别名（注意端口短标为大写 `-P`；`-q`/`--quiet` 同步静音诊断与进度条；`--ipv4`/`--ipv6` 拒绝 `=value`） |
 | `-p` / `--preserve` | 保留文件修改时间（上传同时保留权限位） |
 | `-r` / `--recursive` | 递归传输目录（递归上传强制 `--symlink-policy=reject` 并走 `ScopedRootFS` 沙箱；远端直转拒绝自拷贝与目录子树重叠） |
 | `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | 批量多目标上传选择器（位置参数为 `<local_src> <remote_dest>`；永久拒绝 `-I`/`--ifile`） |
@@ -52,7 +52,7 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 
 ## 2. 单步远端 SFTP 子命令（`xops sftp <op>`）
 
-无需打开交互终端或依赖远端 Shell，直接执行 17 个原子远端文件操作（`ls`/`stat`/`read`/`cat`/`get`/`put`/`write`/`patch`/`mkdir`/`mv`/`rename`/`rm`/`rmdir`/`chmod`/`realpath`/`readlink`/`recover`，全部支持 `--lang <en|zh>`、`--json`、`--policy`、`--sudo`/`--doas`/`--privilege*`/`--sftp-server` 与 `--remember [--alias]`（`recover` 除外））：
+无需打开交互终端或依赖远端 Shell，直接执行 17 个原子远端文件操作（`ls`/`stat`/`read`/`cat`/`get`/`put`/`write`/`patch`/`mkdir`/`mv`/`rename`/`rm`/`rmdir`/`chmod`/`realpath`/`readlink`/`recover`，全部支持 10 项 OpenSSH/诊断长别名 `-P`/`-p`/`--port`、`--user`、`--identity`/`--identity-file`、`--jump`/`--proxy-jump`、`--cipher`、`--ipv4`/`--ipv6`、`--option`、`--verbose`、`-q`/`--quiet`（同步静音进度条），以及 `--lang <en|zh>`、`--json`、`--policy`、`--sudo`/`--doas`/`--privilege*`/`--sftp-server` 与 `--remember [--alias]`（`recover` 除外））。SSH、诊断与通用标志可置于可选子命令之前（例如 `xops sftp --port 2222 ls web-01 /srv/app`）；可选子命令仅匹配一次，且越过 `--` 后不再匹配子命令（如 `xops sftp -- ls` 连接名为 `ls` 的主机）：
 
 ```bash
 # 目录列举、元数据与软链检查

@@ -1,13 +1,14 @@
 # 命令执行与批量并发
 
-`xops exec` 统一处理单目标远端命令、单目标与批量受控提权（`sudo`/`su`/`doas`）、脚本执行（`--shell <file|->` 与管道 stdin 脚本）以及多节点并发批量执行，并在全部路径上严格落实启动配置校验与三态执行结果追踪。
+`xops exec` 统一处理单目标远端命令、单目标与批量受控提权（`sudo`/`su`/`doas`）、脚本执行（`--shell <file|-> -- <args...>` 与管道 stdin 脚本）以及多节点并发批量执行，并在全部路径上严格落实启动配置校验与三态执行结果追踪。
 
 ## 1. 单目标命令执行
 
 ```bash
-# 基本用法（支持 -- 分隔远端命令中的 -flag）
+# 基本用法（支持目标主机前后书写已知本地标志及 OpenSSH 长别名，用 -- 分隔远端命令中的 -flag）
 xops exec web-01 -- uname -a
-xops exec -p 2222 -l deploy -J bastion 192.0.2.10 -- df -h
+xops exec web-01 -vvv uname -a
+xops exec --port 2222 --user deploy --proxy-jump bastion 192.0.2.10 -- df -h
 
 # 设置工作目录、环境变量、超时与最大捕获字节数
 xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes 1048576 web-01 -- ./healthcheck.sh
@@ -16,10 +17,10 @@ xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes
 xops exec -t web-01 -- top -b -n 1
 
 # 规范 JSON/v2 输出（含 exit_code、outcome_kind、stdout、stderr、do_not_retry）
-xops exec --json web-01 -- hostname
+xops exec web-01 --json -- hostname
 ```
 
-> 默认最大捕获输出上限为 **4 MiB**（可配置上限 **64 MiB**），单条命令文本上限 **1 MiB**。超过上限时返回结果中会显式标记 `truncated: true`。此外，`--lang <en|zh>` 与 `--json` 须置于 `<target>` 及 `--` 之前，远端命令自带参数（如 `xops exec --lang zh web-01 -- echo --lang=fr`）会原样透传；`--json` 输出中的结构字段名、`outcome_kind`、`do_not_retry` 与 `error_code` 恒为规范英文。
+> 默认最大捕获输出上限为 **4 MiB**（可配置上限 **64 MiB**），单条命令文本上限 **1 MiB**。超过上限时返回结果中会显式标记 `truncated: true`。已知本地标志（含 `--lang <en|zh>`、`--json`、`--shell` 与全部 11 项 OpenSSH/诊断/控制套接字长别名 `--port`/`--user`/`--identity`/`--identity-file`/`--jump`/`--proxy-jump`/`--option`/`--cipher`/`--ipv4`/`--ipv6`/`--verbose`/`--quiet`/`--control-path`/`--socket`）可写在 `<target>` 之前或之后，直至首个远端命令词或 `--`；远端命令起点前的未知 `-` 标志严格以退出码 `2` 失败关闭，进入远端命令或越过 `--` 后全部参数（如 `xops exec --lang zh web-01 -- echo --lang=fr`）原样透传；独立 `-h` 不可与其他短标志混写。`--json` 输出中的结构字段名、`outcome_kind`、`do_not_retry` 与 `error_code` 恒为规范英文。
 
 ## 2. 受控提权执行（单目标与批量）
 
@@ -49,34 +50,42 @@ xops exec --doas --prompt-password web-01 -- id
 - **`--privilege-prompt-pattern` 边界**：仅允许在 `su` 与 `doas` 下使用（`sudo`/`none`/`auto` 拒绝）；须为合法 RE2 正则（长度 `<= 256` 字节），仅在有界 **4 KiB** 认证首部窗口内匹配且受 `readyToken` 优先约束。
 - **批量提权并发契约**：在批量模式下使用 `--password-ref`、节点持久化 `privilege_password_ref` 或 `--privilege-non-interactive` 时，完整享受 `--concurrency N` 并发度；使用 `--prompt-password`（未指定 `--password-ref`）时，一次读取口令并在同步回调内以**单协程顺序循环（有效并发 = 1）**逐节点执行，严守 `SecretBox` 单协程零逃逸不变量。
 
-## 3. 脚本执行（`--shell <file|->` 与管道 stdin 模式）
+## 3. 脚本执行（`--shell <file|-> -- <args...>` 与管道 stdin 模式）
 
-`xops exec` 支持执行本地脚本文件或从标准输入管道直接读取脚本文本（受 **1 MiB** 上限约束，自动解析首行可选 `#!` shebang 推导解释器，并与批量选择器及提权完全兼容）：
+`xops exec` 支持执行本地脚本文件或从标准输入管道直接读取脚本文本（受 **1 MiB** 上限约束，自动解析首行可选 `#!` shebang 推导解释器，支持通过 `-- <args...>` 安全传递位置参数 `$1..$N`，并与批量选择器及提权完全兼容）：
 
 ```bash
-# 执行本地脚本文件（--shell 须置于目标主机之前，与位置命令和 -t/-tt PTY 互斥）
+# 执行本地脚本文件（--shell 可置于目标主机前后，与位置命令和 -t/-tt PTY 互斥；脚本位置参数须置于 '--' 之后）
 xops exec --shell ./scripts/check.sh web-01
-xops exec --tags web --concurrency 5 --shell ./scripts/check.sh
+xops exec web-01 --shell ./scripts/deploy.sh -- "release v2" --dry-run
+xops exec --tags web --concurrency 5 --shell ./scripts/deploy.sh -- prod canary
 
-# 显式从 stdin 读取脚本（--shell -）
-cat ./scripts/check.sh | xops exec --shell - web-01
+# 允许只读跟随操作员本地脚本源文件软链（默认 --symlink-policy reject 拒绝软链；仅对 --shell <file> 生效）
+xops exec --shell ./scripts/current.sh --symlink-policy follow_operator_source web-01 -- --check
 
-# 省略位置命令且 stdin 为管道（非 TTY）时自动进入 stdin 脚本模式
+# 显式从 stdin 读取脚本并传递脚本参数（--shell - -- <args...>）
+cat ./scripts/deploy.sh | xops exec --shell - web-01 -- arg1 "arg 2"
+
+# 省略位置命令且无 '--'、stdin 为管道（非 TTY）时自动进入零参 stdin 脚本模式
 printf '#!/usr/bin/env bash\nuname -a\n' | xops exec --tags web
 
 # 存在位置命令时，100% 保持既有 stdin 透传给远端命令的行为（不会被当作脚本）
 cat ./data.txt | xops exec web-01 -- grep ERROR
 ```
 
-| `--shell` 标志 | 位置命令 | `stdin` 是否 TTY | 行为 |
+| `--shell` 标志 | `--` / 位置命令 | `stdin` 是否 TTY | 行为 |
 | --- | --- | --- | --- |
-| `--shell <path>` | 必须为空 | 任意 | 经 `OperatorReadFS` 读取本地脚本（`<= 1 MiB`）按脚本模式执行 |
-| `--shell -` | 必须为空 | 任意 | 读取 `stdin` 至 EOF（`<= 1 MiB`）按脚本模式执行 |
-| 未指定 | **非空** | 非 TTY（管道） | 保持既有命令模式，将 `stdin` 透传给远端命令标准输入 |
-| 未指定 | **为空** | 非 TTY（管道） | 自动进入 `stdin` 脚本模式（空输入报退出码 `2`） |
-| 未指定 | **为空** | TTY | 报用法错误（退出码 `2`） |
+| `--shell <path>` | 无位置命令；可选 `-- <args...>` | 任意（**不转发宿主 `stdin`**） | 经 `OperatorReadFS` 读取本地脚本（`<= 1 MiB`，默认 `--symlink-policy reject`）并独占远端 `stdin` 投递脚本正文，`--` 后参数原样传为 `$1..$N` |
+| `--shell -` | 无位置命令；可选 `-- <args...>` | 任意 | 读取本机 `stdin` 至 EOF（`<= 1 MiB`）作为脚本正文按脚本模式执行，`--` 后参数原样传为 `$1..$N` |
+| 未指定 | **非空位置命令**（含 `-- <cmd>`） | 非 TTY（管道） | 保持既有命令模式，将本机 `stdin` 透传给远端命令标准输入 |
+| 未指定 | **无位置命令且无 `--`** | 非 TTY（管道） | 自动进入零参 `stdin` 脚本模式（空输入或显式空 `--` 报退出码 `2`） |
+| 未指定 | **无位置命令** | TTY | 报用法错误（退出码 `2`） |
 
-> **说明**：`-I` / `--ifile` 主机列表文件永久不支持；多目标请统一使用 `--all`/`--nodes`/`--tags`/`--exclude-*` 或 `xops config import`。
+> **关键安全与语法契约**：
+> - **独占远端标准输入（不转发宿主 `stdin`）**：`xops exec --shell <file>` 将远端标准输入独占用于传输脚本文本，**不会把本机 `os.Stdin` 追加转发给远端解释器**（防止未审计标准输入被当作脚本代码执行，同时也兼容 CI/cron 与 `while read h; do xops exec --shell ...; done < hosts.txt` 管道循环）。向脚本传参请使用 `-- <args...>`；如需将本机数据流透传给远端标准输入，请省略 `--shell` 使用普通远端命令（如 `cat ./data.txt | xops exec web-01 -- grep ERROR`）。
+> - **目标互斥与防误提升**：位置目标 `<target>` 与包含型批量选择器（`--all`/`--nodes`/`--tags`/`--target`/`--targets`）严格互斥；仅指定 `--exclude-nodes`/`--exclude-tags` 而无包含目标时，`--` 后的命令词不会被误提升为目标主机。
+> - **`--symlink-policy` 边界**：仅接受 `reject`（默认）或 `follow_operator_source`，且仅允许与本地 `--shell <file>` 配合使用（搭配 `--shell -` 或非脚本模式报退出码 `2`）。
+> - **永久禁 `-I` / `--ifile`**：主机列表文件永久不支持；多目标请统一使用 `--all`/`--nodes`/`--tags`/`--exclude-*` 或 `xops config import`。
 
 ## 4. 多节点并发批量执行
 
@@ -132,7 +141,9 @@ xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Service | Selec
 xops exec --dialect cmd --interpreter cmd win-01 -- 'ver'
 ```
 
-> 若仅提供其中部分参数，CLI 会依据兼容性矩阵自动推导其余默认值（如仅传 `--interpreter bash` 自动补全 `dialect=posix, login=disabled`）；对不合法组合（如 `sh` + `login=login` 或 `raw` + 非 `server`）立即返回退出码 `2`（`usage_error`）。此外，Playbook `script` 动作使用 `csh` / `tcsh` 且携带非空 `args` 时会明确失败关闭（`ErrUnsupportedExecutionCombination`）。
+> 若仅提供其中部分参数，CLI 会依据兼容性矩阵自动推导其余默认值（如仅传 `--interpreter bash` 自动补全 `dialect=posix, login=disabled`）；对不合法组合（如 `sh` + `login=login` 或 `raw` + 非 `server`）立即返回退出码 `2`（`usage_error`）。
+>
+> **脚本模式外层方言自动继承**：在 `xops exec --shell` 模式下，脚本解释器遵循 `CLI --interpreter > #! shebang > sh`（仅传 `--dialect` 时按方言取默认解释器）；**省略 `--dialect` 时**，系统保留脚本的 `#!` 解释器并自动按 `Node.execution > Profiles.execution > Global execution:` 重投影外层登录 Shell 方言（因此对 `csh`/`fish` 登录壳节点免手写 `--dialect` 即可安全执行 `#!/bin/bash` 带参脚本）；显式传入 `--dialect` 仅锁定外层方言而不会丢弃 `#!` 解释器。此外，无论是 `xops exec --shell` 还是 Playbook `script` 动作，使用 `csh` / `tcsh` 解释器并携带非空位置参数时均会明确失败关闭（`ErrUnsupportedExecutionCombination`）。
 
 ## 6. 三态执行结果与退出码规范
 

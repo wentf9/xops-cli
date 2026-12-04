@@ -76,10 +76,10 @@ xops playbook validate ./deploy.v2.yaml
 
 | Flag | Description |
 | --- | --- |
-| `--lang <zh\|en>` | Override display language (same precedence as `xops`: `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`) |
-| `--json` | Emit canonical deterministic JSON/v2 output on `stdout` |
-| `-h` / `--help` | Show root or subcommand help (pure in-memory, zero disk touch) |
-| `-V` / `--version` | Print `xops-migrate` version, commit, build time, and Go toolchain metadata (pure in-memory, zero disk touch) |
+| `--lang <zh\|en>` | Override display language (same precedence as `xops`: `--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`; last-wins before/after subcommands and after root `--`) |
+| `--json[=bool]` | Emit canonical deterministic JSON/v2 output on `stdout` (boolean values accept only `true\|1\|yes` or `false\|0\|no`) |
+| `-h` / `--help` | Show root or subcommand help (pure in-memory, zero disk touch; standalone `-h` cannot be combined in short clusters, `--help` rejects `=value`) |
+| `-V` / `--version` | Print `xops-migrate` version, commit, build time, and Go toolchain metadata (disabled as shortcut after root `--`; pure in-memory, zero disk touch) |
 
 ### Subcommands and Flags
 
@@ -106,6 +106,7 @@ xops playbook validate ./deploy.v2.yaml
 | `version` | `[--json] [--lang <zh\|en>]` | Print build version metadata (pure in-memory, zero disk touch) |
 | `help` | `[plan\|apply\|playbook\|version]` | Show help for a specific subcommand |
 
+- **CLI Parsing Alignment (ADR-022)**: While preserving strict ADR-018 compile-time isolation, `xops-migrate` aligns with `xops` on `--` option termination (root-level `--` ends root flags and `-h`/`-V` shortcuts while running two-stage `--lang`/`--json` pre-scanning over subcommand args), standalone `-h` enforcement (clusters like `-hy`/`-hi` fail closed with exit code `2`), `true/1/yes`|`false/0/no` boolean grammar, attached short values on `playbook` (`-i<path>`/`-o<path>`), fail-closed rejection of empty/whitespace inputs, and trailing `-h`/`--help` short-circuiting ahead of positional count checks.
 - **Exit Codes**: `0` success, `1` general/blocked/canceled/apply/dry-load failure, `2` CLI usage error.
 - **JSON `error_code` Values**: `legacy_schema_v1_unsupported`, `unsupported_schema_version`, `invalid_legacy_config`, `invalid_legacy_playbook`, `migration_blocked`, `migration_canceled`, `target_exists`, `phase1_failed`, `phase2_failed`, `dry_load_failed`, `usage_error`, `not_found`, `migration_error`.
 

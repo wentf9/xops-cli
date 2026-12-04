@@ -39,7 +39,7 @@ xops sftp recover --json
 xops sftp recover --local-root ./downloads --prune --json web-01 <transfer_id>
 ```
 
-All `xops sftp` subcommands accept `-P/-p/-l/-i/-J/-c/-4/-6/-v/-q/-o`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server <abs_path>` (non-PTY `sudo` or passwordless `doas -n`, 7-path auto-probe), `--no-progress`, `--remember [--alias <name>]` (except `recover`), `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh ls web-01 /srv/app`), and `--json`.
+All `xops sftp` subcommands accept `-P/-p/--port`, `-l/--user`, `-i/--identity/--identity-file`, `-J/--jump/--proxy-jump`, `-c/--cipher`, `-4/--ipv4`, `-6/--ipv6`, `-v/--verbose`, `-q/--quiet` (silences both diagnostics and progress bars), `-o/--option`, `--sudo`/`--doas`/`--privilege*`/`--sftp-server <abs_path>` (non-PTY `sudo` or passwordless `doas -n`, 7-path auto-probe), `--no-progress`, `--remember [--alias <name>]` (except `recover`), `--policy`, `--lang <en|zh>` (valid before or after the subcommand verb before `--`, e.g. `xops sftp --lang zh --port 2222 ls web-01 /srv/app`), and `--json`. SSH/diagnostic/common flags may precede optional subcommands (single transition; disabled after `--`, so `xops sftp -- ls` connects to host `ls`); standalone `-h` cannot be combined in short clusters, and empty/whitespace targets fail closed with exit code `2` before engine init.
 
 ## Parallel Resumable SCP (`xops scp`)
 
@@ -64,8 +64,8 @@ xops scp -r --local-root ./downloads --max-files 500 --max-bytes 1073741824 --js
 ```
 
 Key `xops scp` safety constraints:
-- Port flag is uppercase **`-P <port>`** (`-p` / `--preserve` preserves mtimes and modes).
-- **Progress bar**: pure-Go ANSI progress renders only to `stderr` and auto-silences on `--json`, `-q`, `--no-progress`, or non-TTY.
+- Port flag is uppercase **`-P` / `--port <port>`** (`-p` / `--preserve` preserves mtimes and modes); also accepts all other OpenSSH/diagnostic long aliases (`--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--cipher`, `--ipv4`, `--ipv6`, `--option`, `--verbose`, `--quiet`), `--` option termination, standalone `-h`, and zero-touch fail-closed validation on empty/whitespace endpoints.
+- **Progress bar**: pure-Go ANSI progress renders only to `stderr` and auto-silences on `--json`, `-q`/`--quiet`, `--no-progress`, or non-TTY.
 - **Symlink policies** (`--symlink-policy`): `reject` (strict default), `contained_relative`, `follow_operator_source`.
   - Recursive upload (`-r`) requires `--symlink-policy=reject` and anchors inside `ScopedRootFS`.
   - Downloads permit only `reject` or `contained_relative`.

@@ -44,13 +44,13 @@ xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 xops hosts get --kind profile prod-bastion
 
-# Resolve effective connection plan & 3-tier trace (read-only DNS probe enabled by default; pass --no-dns for offline mode or --dns-server to override DNS)
+# Resolve effective connection plan & 3-tier trace (read-only DNS probe enabled by default; pass --no-dns for offline mode or --dns-server to override DNS; supports all 8 OpenSSH long aliases)
 xops hosts resolve web-01
 xops hosts resolve --no-dns web-01
 xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
-xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
+xops hosts resolve --proxy-jump bastion --port 2222 deploy@192.0.2.10 --json
 
-# Actively probe remote shell/interpreter and optional privilege method (read-only by default; --save CAS-updates managed nodes while preserving paired atomic Profile privilege semantics)
+# Actively probe remote shell/interpreter and optional privilege method (read-only by default; supports all 8 OpenSSH long aliases; --save CAS-updates managed nodes while preserving paired atomic Profile privilege semantics)
 xops hosts probe web-01
 xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
 
@@ -215,7 +215,7 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, XOps v2 solves all **52 OpenSSH options** through a single pure monoid solver across 4 native slots (FirstWins semantics, including 4-state `ForwardAgent`; see [Config Schema v2 Reference](../reference/config) for the full option list and semantics):
 
 ```text
-Slot 1: CLI flags (-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / -n / -c / -4 / -6 / -e / -s / -W)
+Slot 1: CLI flags (-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W)
    > Slot 2: Managed node options (inventory.nodes.<id>.options; always empty for ad_hoc)
       > Slot 3: Profile options (Fold(Node.Profiles.Options) for managed; MatchedRule.Profile.Options for CLI leaf-hop ad_hoc; always empty in MCP)
          > Slot 4: XOps global options (top-level options in config.yaml)

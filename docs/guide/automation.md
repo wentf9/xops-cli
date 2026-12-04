@@ -115,12 +115,12 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. 运行 Playbook（支持 --var、--target、--concurrency、--timeout、--scoped-root、--dialect/--interpreter/--login 及 --privilege* 覆写）
+# 2. 运行 Playbook（支持 8 项 OpenSSH 长别名 --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option，以及 --var、--target、--concurrency、--timeout、--scoped-root、--dialect/--interpreter/--login、--privilege* 与 '--' 分隔符）
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
-xops play run deploy.yaml --target web-01 --scoped-root ./release-bundle \
+xops play run deploy.yaml --target web-01 --port 2222 --scoped-root ./release-bundle \
   --privilege auto --privilege-password-ref offline/web01-sudo --json
 
-# 3. 从标准输入读取 Playbook（--stdin 或 -）
+# 3. 从标准输入读取 Playbook（--stdin 或 '-'；位置参数 <file> 与生效中的 --file/--stdin 互斥，--file 与 --stdin 互为末次覆盖，拒绝空白路径，支持 --stdin=false 撤销先前 --stdin）
 cat deploy.yaml | xops playbook validate --stdin --json
 cat deploy.yaml | xops playbook run --stdin --policy strict
 ```

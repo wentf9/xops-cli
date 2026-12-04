@@ -8,48 +8,49 @@ XOps v2 在命令体验上对齐 OpenSSH `ssh(1)`，同时基于纯函数原生 
 # 使用托管资产节点 ID 或别名登录
 xops ssh web-01
 
-# 临时直连地址或覆写端口、用户、私钥与跳板链（CLI 末跳自动匹配顶层 adhoc_rules）
+# 临时直连地址或覆写端口、用户、私钥与跳板链（支持 OpenSSH 短选项与可读长别名，以及目标主机后书写本地选项）
 xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
-xops ssh -J bastion1,bastion2 deploy@192.0.2.10
+xops ssh web-01 -vvv
+xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# 传递 OpenSSH -o 选项覆盖（全部 52 项）与自定义 DNS 覆写
-xops ssh -o ConnectTimeout=10 -o ServerAliveInterval=30 web-01
+# 传递 OpenSSH -o/--option 选项覆盖（全部 52 项）与自定义 DNS 覆写
+xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
 
-# 分配或禁用伪终端执行远端命令（遇到首个位置参数后，后续 -flag 完整透传给远端命令）
+# 分配或禁用伪终端执行远端命令（支持目标主机后继续解析已知本地标志，直至首个远端命令词或 -- 后完整透传给远端）
 xops ssh -t web-01 top
 xops ssh -tt web-01 htop
-xops ssh -T web-01 uname -a
+xops ssh web-01 -T uname -a
 
-# 非交互命令可附加 --json 输出规范 JSON/v2 结果
-xops ssh --json web-01 uname -a
+# 非交互命令可附加 --json 输出规范 JSON/v2 结果（目标主机前后均可）
+xops ssh web-01 --json uname -a
 ```
 
-### 常用 OpenSSH 兼容标志
+### 常用 OpenSSH 兼容标志与可读长别名
 
 | 标志 | 说明 |
 | --- | --- |
-| `-p <port>` / `-l <user>` | 覆写远端端口 / 登录用户名 |
-| `-i <identity_file>` | 指定私钥文件（可重复；支持 `<key>-cert.pub` 自动发现、`IdentitiesOnly=yes` 配合 agent 公钥过滤及未入库加密私钥惰性口令提示） |
-| `-J <proxy_jump>` | 单级或多级跳板链（逗号分隔，如 `jump1,jump2`） |
-| `-o <Key=Value>` | OpenSSH 选项覆盖（可重复，按 FirstWins 折叠入 CLI 槽位，支持全部 52 项选项） |
+| `-p` / `--port <port>`、`-l` / `--user <user>` | 覆写远端端口 / 登录用户名 |
+| `-i` / `--identity` / `--identity-file <file>` | 指定私钥文件（可重复；支持 `<key>-cert.pub` 自动发现、`IdentitiesOnly=yes` 配合 agent 公钥过滤及未入库加密私钥惰性口令提示） |
+| `-J` / `--jump` / `--proxy-jump <hops>` | 单级或多级跳板链（逗号分隔，如 `jump1,jump2`） |
+| `-o` / `--option <Key=Value>` | OpenSSH 选项覆盖（可重复，按 FirstWins 折叠入 CLI 槽位，支持全部 52 项选项） |
 | `-A` / `-a` | 启用 / 显式禁用 SSH Agent 转发（亦可经 `-o ForwardAgent=<path>` 指定自定义 agent 套接字路径） |
-| `-g` / `-n` / `-c <ciphers>` | 允许非回环端口转发（`GatewayPorts=yes`） / 重定向 stdin 至空设备（`StdinNull=yes`） / 指定加密算法列表（`Ciphers`） |
-| `-4` / `-6` | 强制仅使用 IPv4（`AddressFamily=inet`）或 IPv6（`AddressFamily=inet6`） |
+| `-g` / `-n` / `-c` / `--cipher <ciphers>` | 允许非回环端口转发（`GatewayPorts=yes`） / 重定向 stdin 至空设备（`StdinNull=yes`） / 指定加密算法列表（`Ciphers`） |
+| `-4` / `--ipv4`、`-6` / `--ipv6` | 强制仅使用 IPv4（`AddressFamily=inet`）或 IPv6（`AddressFamily=inet6`）；长别名拒绝 `=value` |
 | `-t` / `-tt` / `-T` | 请求 PTY / 即使本地无 TTY 仍强制分配 PTY / 禁用 PTY |
 | `-e <char\|none>` | 设置或禁用交互式本地转义前缀字符（默认 `~`，支持 `~.` 断连、`~^Z` 挂起、`~#` 活跃通道、`~?` 帮助、`~~` 字面发送） |
 | `-s` | 将远端参数作为 SSH Subsystem 启动（如 `xops ssh -s web-01 sftp`） |
 | `-L` / `-R` / `-D` / `-w` | 本地转发、远端转发（含 `-R [bind:]port` 反向动态 SOCKS5）、动态 SOCKS5（含 `-D /path.sock` Unix 套接字）、L3 TUN 转发（均可重复） |
 | `-W <host:port>` | Stdio 转发（支持 `%h`/`%p` 延迟展开与半关闭，可直接用作 `ProxyCommand`） |
 | `-M` / `-MM` | 启用 ControlMaster（`-M` = `yes`，`-MM` = `ask`） |
-| `-S <ctl_path>` | 指定 ControlPath 控制套接字路径（传 `none` 禁用；控制子命令按字面路径匹配，不展开 `~`/`%C`） |
+| `-S` / `--control-path` / `--socket <ctl_path>` | 指定 ControlPath 控制套接字路径（传 `none` 禁用；控制子命令按字面路径匹配，不展开 `~`/`%C`） |
 | `-O <ctl_cmd>` | 控制活跃 ControlMaster：`check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels`（`forward`/`cancel` 支持单次批量） |
 | `-N` / `-f` | 不执行远端命令 / 认证后跨进程脱离后台运行（支持 `xops ssh -f host cmd`、`-N` 与配置级转发，四平台同构） |
-| `-G` | 输出目标的 52 项生效 OpenSSH 配置（不建立网络连接） |
-| `-v` / `-vv` / `-vvv` / `-q` | 分级输出脱敏诊断日志至 `stderr` / 静默模式（零污染 `stdout` 及 `--json` 输出） |
+| `-G` | 输出目标的 52 项生效 OpenSSH 配置（不建立网络连接；支持 `xops ssh web-01 -G --json`） |
+| `-v` / `--verbose`（`-vv`/`-vvv`）、`-q` / `--quiet` | 分级输出脱敏诊断日志至 `stderr`（`--verbose=false` 归零） / 静默模式（`--quiet=false` 清除；零污染 `stdout` 及 `--json` 输出） |
 | `--tun-mode <mode>` | `-w` 隧道模式：L3 `point_to_point`（默认，OpenSSH 4 字节 AF 帧头）；L2 `ethernet` 当前返回 `unsupported` |
 | `--sudo` / `--su` / `--doas` / `--privilege <method>` | 以提权方式进入交互式 Shell 或执行单条命令（支持 `--privilege-user`、`--privilege-non-interactive`、`--privilege-prompt-pattern`、`--password-ref`、`--prompt-password`） |
 | `--remember [--alias <name>]` | 连接与主机密钥验证成功后，将临时目标记忆建档为受管节点（命中 `adhoc_rules` 时优先保留模板绑定，仅 CLI 可用，零明文密码，拒绝覆盖同名受管节点） |
-| `--lang <en\|zh>` | 显式覆盖界面语言（须置于目标主机与 `--` 之前；目标主机后的远端命令参数如 `xops ssh web mytool --lang=fr` 会原样透传，不被误拦截） |
+| `--lang <en\|zh>` | 显式覆盖界面语言（可置于目标主机前或目标主机后、远端命令或 `--` 之前；远端命令参数如 `xops ssh web-01 mytool --lang=fr` 原样透传，独立 `-h` 不得与其他短标志混写） |
 
 ### 交互式提权（`--sudo` / `--su` / `--doas`）与首连记忆（`--remember`）
 
@@ -79,11 +80,12 @@ xops ssh --remember --alias web-edge deploy@192.0.2.50
 
 ## 2. SSH 隧道与转发（`xops tunnel` / `xops forward`）
 
-除通过 `xops ssh -N -L/-R/-D/-w/-W` 启动外，XOps v2 提供专用 `xops tunnel`（别名 `forward`）命令族，支持统一 `--json` 就绪摘要与干净信号退出清理：
+除通过 `xops ssh -N -L/-R/-D/-w/-W` 启动外，XOps v2 提供专用 `xops tunnel`（别名 `forward`）命令族，支持在可选子命令（`start`/`local`/`remote`/`dynamic`/`tun`/`help`）之前或之后书写 SSH 与诊断标志（含 `--port`/`--user`/`--identity`/`--proxy-jump`/`--option`/`--cipher`/`--ipv4`/`--ipv6`/`--verbose`/`--quiet` 长别名），以及统一 `--json` 就绪摘要与干净信号退出清理：
 
 ```bash
-# 本地端口转发（-L）：本地 127.0.0.1:18080 -> 远端 127.0.0.1:80
+# 本地端口转发（-L）：支持在子命令前或后传递 SSH 选项
 xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel --port 2222 local web-01 127.0.0.1:18080:127.0.0.1:80
 
 # 远端端口转发（-R）：远端 127.0.0.1:9000 -> 本地 127.0.0.1:3000
 xops tunnel remote worker-01 127.0.0.1:9000:127.0.0.1:3000
@@ -110,7 +112,7 @@ xops tunnel tun --tun-mode point_to_point gateway-01 0:0
 
 ## 3. ControlMaster 多路复用与后台守护（`xops mux`）
 
-XOps v2 同时支持跨平台 `xops-stream-mux@xops.dev` 与 Unix 双向原生 OpenSSH `PROTOCOL.mux` v4（`SCM_RIGHTS`）互操作，可通过 `xops ssh -M/-S/-O/-f` 或专用 `xops mux` 命令操作：
+XOps v2 同时支持跨平台 `xops-stream-mux@xops.dev` 与 Unix 双向原生 OpenSSH `PROTOCOL.mux` v4（`SCM_RIGHTS`）互操作，可通过 `xops ssh -M/-S/-O/-f` 或专用 `xops mux` 命令操作（全部 `mux` 子命令同步支持 11 项 OpenSSH/诊断/控制套接字长别名，含 `-S`/`--control-path`/`--socket` 与 `-f`/`--daemon`）：
 
 ```bash
 # 1. 启动 ControlMaster（-f 认证后跨进程脱离后台运行；--daemon 在当前前台运行供 systemd/容器托管）

@@ -76,10 +76,10 @@ xops playbook validate ./deploy.v2.yaml
 
 | 选项 | 说明 |
 | --- | --- |
-| `--lang <zh\|en>` | 显式指定界面显示语言（与 `xops` 同源优先级：`--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`） |
-| `--json` | 在 `stdout` 输出规范确定性 JSON/v2 结构化结果 |
-| `-h` / `--help` | 显示根帮助或子命令帮助（纯内存执行，零触盘） |
-| `-V` / `--version` | 输出 `xops-migrate` 版本、提交哈希、构建时间与 Go 工具链信息（纯内存执行，零触盘） |
+| `--lang <zh\|en>` | 显式指定界面显示语言（与 `xops` 同源优先级：`--lang > XOPS_LANG > LC_ALL > LC_MESSAGES > LANG > OS Locale > en`；支持子命令前后及根级 `--` 后末次覆盖） |
+| `--json[=bool]` | 在 `stdout` 输出规范确定性 JSON/v2 结构化结果（布尔值仅接受 `true\|1\|yes` 与 `false\|0\|no`） |
+| `-h` / `--help` | 显示根帮助或子命令帮助（纯内存执行，零触盘；独立 `-h` 禁与其他短标志混写，`--help` 拒绝 `=value`） |
+| `-V` / `--version` | 输出 `xops-migrate` 版本、提交哈希、构建时间与 Go 工具链信息（根级 `--` 之后不触发快捷路由；纯内存执行，零触盘） |
 
 ### 子命令与专属标志
 
@@ -106,6 +106,7 @@ xops playbook validate ./deploy.v2.yaml
 | `version` | `[--json] [--lang <zh\|en>]` | 输出构建版本元数据（纯内存零触盘） |
 | `help` | `[plan\|apply\|playbook\|version]` | 显示指定子命令帮助文档 |
 
+- **CLI 解析对齐（ADR-022）**：在严守 ADR-018 编译期隔离边界的同时，`xops-migrate` 与 `xops` 统一了 `--` 选项终止符（根级 `--` 结束根前缀与 `-h`/`-V` 快捷开关并对子命令区执行二段 `--lang`/`--json` 预扫描）、独立 `-h` 禁短簇混写（如 `-hy`/`-hi` 报退出码 `2`）、`true/1/yes`|`false/0/no` 布尔文法、`playbook` 短标紧贴值（`-i<path>`/`-o<path>`）与空/空白值零静默失败关闭，且后置 `-h`/`--help` 优先于位置参数个数校验短路输出帮助。
 - **退出码**：`0` 成功、`1` 运行期/阻断/取消/落盘/自检失败、`2` 命令行参数语法错误。
 - **JSON 错误码（`error_code`）**：`legacy_schema_v1_unsupported`、`unsupported_schema_version`、`invalid_legacy_config`、`invalid_legacy_playbook`、`migration_blocked`、`migration_canceled`、`target_exists`、`phase1_failed`、`phase2_failed`、`dry_load_failed`、`usage_error`、`not_found`、`migration_error`。
 

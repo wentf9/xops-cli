@@ -18,7 +18,7 @@ xops exec --dialect powershell --interpreter pwsh --json win-01 -- 'Get-Service 
 xops exec --dialect cmd --interpreter cmd --json win-01 -- 'ver'
 ```
 
-Always put XOps flags (`--json`, `--policy`, `--lang <en|zh>`, `-S <ctl_path>`, etc.) before `<target>` and separate remote flags with `--`; pre-scanning stops at `<target>` or `--`, so remote arguments such as `--lang=fr` pass through untouched. Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` script actions with non-empty `args` fail closed (`ErrUnsupportedExecutionCombination`).
+Known XOps flags (`--json`, `--policy`, `--lang <en|zh>`, `-S`/`--control-path`/`--socket <ctl_path>`, and all 11 OpenSSH/diagnostic long aliases `--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--option`, `--cipher`, `--ipv4`, `--ipv6`, `--verbose`, `--quiet`, `--control-path`/`--socket`) work before or after `<target>` until the first remote command token or `--`; unknown `-` flags before the remote command fail closed with exit code `2`, while everything from the remote command or after `--` (e.g. `--lang=fr`) passes through untouched. Standalone `-h` cannot be combined in short clusters; boolean `--flag=val` accepts only `true|1|yes` or `false|0|no` (`--ipv4`/`--ipv6` reject `=value`). Default capture limit is 4 MiB (max 64 MiB); command length limit is 1 MiB. Note: `csh`/`tcsh` scripts (in both `xops exec --shell` and Playbook `script` actions) with non-empty arguments fail closed (`ErrUnsupportedExecutionCombination`).
 
 ### Privilege Escalation (Single Target & Batch)
 
@@ -42,22 +42,28 @@ xops exec --doas --prompt-password web-01 -- id
 - Batch `xops exec` supports full `--concurrency N` with `--password-ref`, persisted node `privilege_password_ref`, or `--privilege-non-interactive`; batch `--prompt-password` prompts once and runs sequentially in a single goroutine (`0 n.Go`) to uphold `SecretBox` single-goroutine isolation.
 - Interactive `xops ssh --sudo|--su|--doas|--privilege <method>` (human TTY only) uses a 128-bit cryptographic `readyToken` bootstrap handshake with zero prompt guessing.
 
-## Script Execution (`--shell <file|->` & Piped Stdin)
+## Script Execution (`--shell <file|-> -- <args...>` & Piped Stdin)
 
 ```bash
-# Pre-target --shell <file|-> reads <= 1 MiB script (auto-detects #! shebang; mutually exclusive with positional command and PTY)
+# --shell <file|-> works before or after <target>, reads <= 1 MiB script (auto-detects #! shebang; mutually exclusive with positional command and PTY)
+# Pass positional script args ($1..$N) strictly after '--'
 xops exec --shell ./scripts/check.sh --json web-01
-xops exec --tags web --concurrency 5 --shell ./scripts/check.sh --json
-cat ./scripts/check.sh | xops exec --shell - --json web-01
+xops exec web-01 --shell ./scripts/deploy.sh --json -- "release v2" --dry-run
+xops exec --tags web --concurrency 5 --shell ./scripts/deploy.sh --json -- prod canary
+xops exec --shell ./scripts/link.sh --symlink-policy follow_operator_source --json web-01 -- arg1
+cat ./scripts/deploy.sh | xops exec --shell - --json web-01 -- arg1 "arg 2"
 
-# Empty positional command + non-TTY piped stdin automatically enters script mode
+# Empty positional command + no '--' + non-TTY piped stdin automatically enters zero-arg script mode
 printf '#!/usr/bin/env bash\nuname -a\n' | xops exec --tags web --json
 
 # Positional command ALWAYS preserves stdin passthrough (never treated as script)
 cat ./data.txt | xops exec --json web-01 -- grep ERROR
 ```
 
-`-I`/`--ifile` host list files are permanently unsupported.
+- **Exclusive remote stdin (`R-B8`)**: `xops exec --shell <file>` reserves remote stdin exclusively for delivering the script body and **never forwards host `os.Stdin`** (preventing un-audited stdin injection and keeping CI/pipe loops safe). Pass inputs via `-- <args...>`; to forward host stdin to a remote command, omit `--shell`.
+- **`--symlink-policy <reject|follow_operator_source>`**: Defaults strictly to `reject`; valid **only** with a local file `--shell <file>` (rejected with `--shell -` or non-script invocations).
+- **Automatic outer dialect inheritance (`R-M6`)**: In `--shell` mode, omitting `--dialect` keeps the `#!` shebang interpreter and automatically inherits the target's outer launch dialect (`Node > Profiles > Global`); passing `--dialect` explicitly locks the outer dialect without discarding `#!`.
+- **Target mutual exclusion & `--` safety**: Positional `<target>` is strictly mutually exclusive with `--all`/`--nodes`/`--tags`/`--target(s)`; `--exclude-*` without an inclusion selector never promotes `--`'s first token as a host; explicit `--` with empty command in non-script mode fails closed; `-I`/`--ifile` host list files are permanently unsupported.
 
 ## Concurrent Batch Execution (`xops exec`)
 
@@ -129,7 +135,7 @@ Step action kinds: `shell`, `script`, `copy`, `template`, `ensure` (no nested `e
 # Offline AST/schema validation (zero Engine init, zero network)
 xops playbook validate deploy.yaml --json
 
-# Run playbook (supports --target, --var, --concurrency, --timeout, --scoped-root, --symlink-policy, --dialect/--interpreter/--login, --privilege*, --privilege-user, --privilege-password-ref, --prompt-privilege-password, --policy)
+# Run playbook (supports 8 OpenSSH long aliases --port/--user/--identity/--identity-file/--jump/--proxy-jump/--cipher/--ipv4/--ipv6/--option, plus --target, --var, --concurrency, --timeout, --scoped-root, --symlink-policy, --dialect/--interpreter/--login, --privilege*, --privilege-user, --privilege-password-ref, --prompt-privilege-password, --policy, and '--')
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 2 --privilege auto --privilege-password-ref offline/web01-sudo --json
 cat deploy.yaml | xops playbook run --stdin --policy strict --json
 ```

@@ -7,8 +7,9 @@ XOps v2 provides dedicated `xops tunnel` (alias `forward`) and `xops mux` comman
 Start foreground tunnels in a managed process/session whose handle you retain while the forward is needed:
 
 ```bash
-# Local TCP port forward (-L): local 127.0.0.1:18080 -> remote 127.0.0.1:80
+# Local TCP port forward (-L): SSH/diagnostic flags may precede or follow optional subcommands (start/local/remote/dynamic/tun/help)
 xops tunnel local --json web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel --port 2222 local --json web-01 127.0.0.1:18080:127.0.0.1:80
 
 # Remote TCP port forward (-R): remote 127.0.0.1:9000 -> local 127.0.0.1:3000
 xops tunnel remote --json worker-01 127.0.0.1:9000:127.0.0.1:3000
@@ -38,7 +39,7 @@ xops ssh -G web-01
 - Default to explicit loopback binds (`127.0.0.1`); expose broader interfaces only when explicitly authorized.
 - Remember "local" is the host/container running `xops`. Verify end-to-end application reachability (e.g. HTTP or DB probe), not merely TCP port acceptance.
 - Stop temporary tunnels by signaling only the exact owned process (`SIGINT`/`SIGTERM` triggers clean reverse-order teardown) and verify the listener is closed.
-- For `xops ssh`, place `--lang <en|zh>`, `--json`, `-v`/`-q`, and other local flags before the target host or `--`; remote arguments after `<target>` (such as `xops ssh web-01 mytool --lang=fr`) pass through untouched. `-v`/`-vv`/`-vvv`/`-q` write exclusively to `stderr` and never pollute `--json` `stdout`.
+- For `xops ssh`, known local flags (`--lang <en|zh>`, `--json`, `-v`/`--verbose`, `-q`/`--quiet`, and all OpenSSH long aliases `--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--option`, `--cipher`, `--ipv4`, `--ipv6`, `--control-path`/`--socket`) work before or after `<target>` (e.g. `xops ssh web-01 -vvv`, `xops ssh web-01 --port 2222 -G --json`) until the first remote command token or `--`; unknown `-` flags before the remote command fail closed with exit code `2`, while remote arguments (such as `xops ssh web-01 mytool --lang=fr` or `xops ssh web-01 ls -h`) pass through untouched. Standalone `-h` cannot be combined in short clusters; `-v`/`--verbose` and `-q`/`--quiet` write exclusively to `stderr` and never pollute `--json` `stdout`. `xops tunnel` accepts the 10 OpenSSH/diagnostic long aliases before or after optional subcommands; `xops mux` accepts all 11 long aliases (including `-S`/`--control-path`/`--socket` and `-f`/`--daemon`).
 - **52 OpenSSH options & runtime/platform boundaries**: Native 4-slot folding (`CLI > Node > Fold(Profiles) > Global > Defaults`) across all **52** options (including 4-state `ForwardAgent`, `-A/-a/-g/-n/-c/-4/-6/-e/-s/-W/-G/-v/-q`; runtime `-F` and the 5 `Canonicalize*` directives are removed in favor of top-level `dns:`). Interactive PTY supports live `EscapeChar` (`~.`/`~^Z` with `INV-E1`/`~#`/`~?`/`~~`); `LocalCommand` & `ProxyCommand` use zero-shell tokenize-then-expand execution (`LocalCommand` disallowed in MCP/intermediate hops); `SSH_ASKPASS` applies only to SSH auth and host-key confirmation (never Vault unlock or `PromptApproval`); `StreamLocalBindMask` defaults to `"0177"` Owner-Only DACL on Windows and fails closed with `unsupported` (`ErrUnsupported`) if any non-owner bit is set; L2 TUN `ethernet` returns `unsupported`.
 
 ## ControlMaster Multiplexing (`xops mux` & `xops ssh -M/-S/-O/-f`)

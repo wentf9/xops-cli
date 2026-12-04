@@ -396,12 +396,29 @@ func assertCLIHelpFlagCoverage(t *testing.T, locale string, loc *Localizer) {
 		t.Errorf("%s cli.help.root 缺少 --dns-server 或 --lang 位置说明", locale)
 	}
 	assertHelpTokensAbsent(t, locale, "cli.help.root", rootText, "--ssh-config", "-F,")
-	assertHelpTokensPresent(t, locale, "cli.help.mux", loc.T(KeyCLIHelpMux), "check|status", "-L / -R / -D / -w", "--tun-mode <mode>")
-	assertHelpTokensPresent(t, locale, "cli.help.sftp", loc.T(KeyCLIHelpSFTP), "--symlink-policy <policy>", "--no-history")
-	assertHelpTokensPresent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "52")
+	assertHelpTokensPresent(t, locale, "cli.help.mux", loc.T(KeyCLIHelpMux), "check|status", "-L / -R / -D / -w", "--tun-mode <mode>", "--port", "--control-path")
+	assertHelpTokensPresent(t, locale, "cli.help.sftp", loc.T(KeyCLIHelpSFTP), "--symlink-policy <policy>", "--no-history", "--port", "--quiet")
+	assertHelpTokensPresent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "52", "--port", "--user", "--proxy-jump", "--control-path", "--verbose", "--quiet")
 	assertHelpTokensAbsent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "--ssh-config", "57")
+	assertHelpTokensPresent(t, locale, "cli.help.exec", loc.T(KeyCLIHelpExec), "--port", "--symlink-policy <policy>", "follow_operator_source", "-- <args...>")
+	assertExecHelpStdinContract(t, locale, loc.T(KeyCLIHelpExec))
+	assertHelpTokensPresent(t, locale, "cli.help.tunnel", loc.T(KeyCLIHelpTunnel), "--port", "--proxy-jump")
+	assertHelpTokensPresent(t, locale, "cli.help.scp", loc.T(KeyCLIHelpSCP), "--port", "--quiet")
+	assertHelpTokensPresent(t, locale, "cli.help.playbook", loc.T(KeyCLIHelpPlaybook), "--port", "--proxy-jump")
 	assertHelpTokensPresent(t, locale, "cli.help.config", loc.T(KeyCLIHelpConfig), "--follow-includes", "--sync", "--prune", "--sync-source")
-	assertHelpTokensPresent(t, locale, "cli.help.hosts", loc.T(KeyCLIHelpHosts), "quick-add", "profiles", "set-default-identity", "--profile", "--profiles")
+	assertHelpTokensPresent(t, locale, "cli.help.hosts", loc.T(KeyCLIHelpHosts), "quick-add", "profiles", "set-default-identity", "--profile", "--profiles", "--port")
+}
+
+// assertExecHelpStdinContract 校验 exec 帮助文案明确记录 R-B8 独占远端标准输入（不转发本机标准输入）与 -- <args...> 传参说明。
+func assertExecHelpStdinContract(t *testing.T, locale, execText string) {
+	t.Helper()
+	want := "does not forward host stdin"
+	if locale == "zh" {
+		want = "不转发本机标准输入"
+	}
+	if !strings.Contains(execText, want) {
+		t.Errorf("%s cli.help.exec 缺少 --shell <file> 不转发本机标准输入契约说明 %q", locale, want)
+	}
 }
 
 func assertHelpTokensPresent(t *testing.T, locale, key, text string, tokens ...string) {

@@ -1,13 +1,14 @@
 # Command Execution and Batch Runs
 
-`xops exec` handles single-target remote commands, single-target and batch privilege escalation (`sudo`/`su`/`doas`), script execution (`--shell <file|->` and piped stdin scripts), and concurrent multi-node batch execution with strict launch-profile validation and 3-state execution outcome tracking.
+`xops exec` handles single-target remote commands, single-target and batch privilege escalation (`sudo`/`su`/`doas`), script execution (`--shell <file|-> -- <args...>` and piped stdin scripts), and concurrent multi-node batch execution with strict launch-profile validation and 3-state execution outcome tracking.
 
 ## 1. Single-Target Execution
 
 ```bash
-# Basic usage (use -- to separate remote flags cleanly)
+# Basic usage (known local flags and OpenSSH long aliases work before or after <target>; use -- to separate remote flags)
 xops exec web-01 -- uname -a
-xops exec -p 2222 -l deploy -J bastion 192.0.2.10 -- df -h
+xops exec web-01 -vvv uname -a
+xops exec --port 2222 --user deploy --proxy-jump bastion 192.0.2.10 -- df -h
 
 # Specify working directory, environment overrides, timeout, and output cap
 xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes 1048576 web-01 -- ./healthcheck.sh
@@ -16,10 +17,10 @@ xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes
 xops exec -t web-01 -- top -b -n 1
 
 # Emit canonical JSON/v2 output (exit_code, outcome_kind, stdout, stderr, do_not_retry)
-xops exec --json web-01 -- hostname
+xops exec web-01 --json -- hostname
 ```
 
-> Captured output defaults to **4 MiB** (configurable up to **64 MiB**) and command text is capped at **1 MiB**. Truncated captures explicitly set `truncated: true`. Place `--lang <en|zh>` and `--json` before `<target>` and `--` so remote command flags (e.g. `xops exec --lang zh web-01 -- echo --lang=fr`) pass through untouched; `--json` keys, `outcome_kind`, `do_not_retry`, and `error_code` remain invariant canonical English.
+> Captured output defaults to **4 MiB** (configurable up to **64 MiB**) and command text is capped at **1 MiB**. Truncated captures explicitly set `truncated: true`. Known local flags—including `--lang <en|zh>`, `--json`, `--shell`, and all 11 OpenSSH/diagnostic/control-socket long aliases (`--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--option`, `--cipher`, `--ipv4`, `--ipv6`, `--verbose`, `--quiet`, `--control-path`/`--socket`)—may appear before or after `<target>` until the first remote command token or `--`. Unknown `-` flags before the remote command fail closed with exit code `2`, while all tokens starting at the remote command or after `--` (e.g. `xops exec --lang zh web-01 -- echo --lang=fr`) pass through untouched; standalone `-h` cannot be combined in short clusters. `--json` keys, `outcome_kind`, `do_not_retry`, and `error_code` remain invariant canonical English.
 
 ## 2. Privilege Escalation (Single Target & Batch)
 
@@ -49,34 +50,42 @@ xops exec --doas --prompt-password web-01 -- id
 - **`--privilege-prompt-pattern` Boundary**: Allowed **only** for `su` and `doas` (rejected on `sudo`/`none`/`auto`); must be a valid RE2 pattern (`<= 256` bytes), evaluated strictly within a bounded **4 KiB** auth-header window where `readyToken` takes precedence.
 - **Batch Escalation Concurrency Contract**: Batch runs using `--password-ref`, persisted node `privilege_password_ref`, or `--privilege-non-interactive` execute at full `--concurrency N`; batch runs using `--prompt-password` (without `--password-ref`) prompt once and execute sequentially in a single goroutine (`effective concurrency = 1`) to uphold the single-goroutine `SecretBox` invariant with zero TTY contention.
 
-## 3. Script Execution (`--shell <file|->` and Piped Stdin)
+## 3. Script Execution (`--shell <file|-> -- <args...>` and Piped Stdin)
 
-`xops exec` can run local script files or piped stdin scripts (capped at **1 MiB**, with automatic `#!` shebang interpreter detection, compatible with batch selectors and privilege escalation):
+`xops exec` can run local script files or piped stdin scripts (capped at **1 MiB**, with automatic `#!` shebang interpreter detection, safe positional arguments `$1..$N` via `-- <args...>`, and full compatibility with batch selectors and privilege escalation):
 
 ```bash
-# Run a local script file (--shell must appear before the target; mutually exclusive with positional command and -t/-tt PTY)
+# Run a local script file (--shell works before or after <target>; mutually exclusive with positional command and -t/-tt PTY; pass script args after '--')
 xops exec --shell ./scripts/check.sh web-01
-xops exec --tags web --concurrency 5 --shell ./scripts/check.sh
+xops exec web-01 --shell ./scripts/deploy.sh -- "release v2" --dry-run
+xops exec --tags web --concurrency 5 --shell ./scripts/deploy.sh -- prod canary
 
-# Explicitly read script text from stdin (--shell -)
-cat ./scripts/check.sh | xops exec --shell - web-01
+# Allow following an operator-owned local script symlink (default --symlink-policy is reject; valid only with --shell <file>)
+xops exec --shell ./scripts/current.sh --symlink-policy follow_operator_source web-01 -- --check
 
-# Auto-enter stdin script mode when positional command is omitted and stdin is piped (non-TTY)
+# Explicitly read script text from stdin and pass script arguments (--shell - -- <args...>)
+cat ./scripts/deploy.sh | xops exec --shell - web-01 -- arg1 "arg 2"
+
+# Auto-enter zero-arg stdin script mode when positional command and '--' are omitted and stdin is piped (non-TTY)
 printf '#!/usr/bin/env bash\nuname -a\n' | xops exec --tags web
 
 # Preserve standard stdin passthrough whenever a positional command is given
 cat ./data.txt | xops exec web-01 -- grep ERROR
 ```
 
-| `--shell` Flag | Positional Command | `stdin` Is TTY? | Effective Behavior |
+| `--shell` Flag | `--` / Positional Command | `stdin` Is TTY? | Effective Behavior |
 | --- | --- | --- | --- |
-| `--shell <path>` | Must be empty | Any | Reads local script via `OperatorReadFS` (`<= 1 MiB`) and executes in script mode |
-| `--shell -` | Must be empty | Any | Reads `stdin` until EOF (`<= 1 MiB`) and executes in script mode |
-| Omitted | **Non-empty** | Non-TTY (piped) | Preserves standard command mode and forwards `stdin` to the remote command |
-| Omitted | **Empty** | Non-TTY (piped) | Auto-enters `stdin` script mode (empty input returns exit code `2`) |
+| `--shell <path>` | No positional command; optional `-- <args...>` | Any (**host `stdin` is NOT forwarded**) | Reads local script via `OperatorReadFS` (`<= 1 MiB`, default `--symlink-policy reject`) and uses remote `stdin` exclusively to stream the script body; arguments after `--` become `$1..$N` |
+| `--shell -` | No positional command; optional `-- <args...>` | Any | Reads local `stdin` until EOF (`<= 1 MiB`) as the script body; arguments after `--` become `$1..$N` |
+| Omitted | **Non-empty positional command** (including `-- <cmd>`) | Non-TTY (piped) | Preserves standard command mode and forwards host `stdin` to the remote command |
+| Omitted | **Empty and no `--`** | Non-TTY (piped) | Auto-enters zero-arg `stdin` script mode (empty input or an empty trailing `--` returns exit code `2`) |
 | Omitted | **Empty** | TTY | Fails closed with usage error (exit code `2`) |
 
-> **Note**: `-I` / `--ifile` host list files are permanently unsupported; use `--all`/`--nodes`/`--tags`/`--exclude-*` or `xops config import`.
+> **Key Safety & Syntax Contracts**:
+> - **Exclusive Remote Stdin (No Host `stdin` Forwarding)**: `xops exec --shell <file>` reserves remote `stdin` exclusively to deliver the script body and **never forwards host `os.Stdin`** to the remote interpreter (preventing un-audited stdin bytes from executing as script code while keeping CI/cron and `while read h; do xops exec --shell ...; done < hosts.txt` loops safe). Pass script inputs via `-- <args...>`; to pipe host data into a remote command's stdin, omit `--shell` and run a normal remote command (e.g. `cat ./data.txt | xops exec web-01 -- grep ERROR`).
+> - **Target Mutual Exclusion & Safe `--` Handling**: A positional `<target>` cannot be combined with inclusion selectors (`--all`, `--nodes`, `--tags`, `--target`/`--targets`); when only `--exclude-nodes`/`--exclude-tags` are given without an inclusion target, the first token after `--` is never promoted to a host target.
+> - **`--symlink-policy` Boundary**: Accepts only `reject` (default) or `follow_operator_source` and is valid only with a local file `--shell <file>` (rejected with `--shell -` or non-script invocations).
+> - **`-I` / `--ifile` Permanently Unsupported**: Use `--all`/`--nodes`/`--tags`/`--exclude-*` or `xops config import`.
 
 ## 4. Concurrent Batch Execution
 
@@ -132,7 +141,9 @@ xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Service | Selec
 xops exec --dialect cmd --interpreter cmd win-01 -- 'ver'
 ```
 
-> Partially specified profiles are completed deterministically (e.g. `--interpreter bash` implies `dialect=posix, login=disabled`). Invalid combinations (such as `sh` with `login=login`, or `raw` with a non-`server` interpreter) fail closed with exit code `2` (`usage_error`). In Playbook `script` actions, `csh` / `tcsh` with non-empty `args` fails closed (`ErrUnsupportedExecutionCombination`).
+> Partially specified profiles are completed deterministically (e.g. `--interpreter bash` implies `dialect=posix, login=disabled`). Invalid combinations (such as `sh` with `login=login`, or `raw` with a non-`server` interpreter) fail closed with exit code `2` (`usage_error`).
+>
+> **Automatic Outer Dialect Inheritance in Script Mode**: In `xops exec --shell`, interpreter resolution follows `CLI --interpreter > #! shebang > sh` (or the dialect's default interpreter when only `--dialect` is passed). When `--dialect` is **omitted**, XOps keeps the `#!` interpreter and automatically re-projects the outer login-shell dialect from `Node.execution > Profiles.execution > Global execution:` (so `#!/bin/bash` scripts with `-- <args...>` run safely on `csh`/`fish` login-shell nodes without needing `--dialect`); passing `--dialect` explicitly locks the outer dialect without discarding `#!`. In both `xops exec --shell` and Playbook `script` actions, `csh` / `tcsh` with non-empty arguments fails closed (`ErrUnsupportedExecutionCombination`).
 
 ## 6. Three-State Execution Outcomes & Exit Codes
 

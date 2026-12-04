@@ -8,19 +8,29 @@
 
 | 选项 | 说明 |
 | --- | --- |
-| `--lang <en\|zh>` | 显式指定本次运行的界面显示语言（支持前置/后置与末次覆盖，不持久化、`--help`/`version` 零触盘）；命令感知扫描在 `--` 及 `ssh`/`exec` 首个位置参数处停止以透传远端参数；非法或缺值以退出码 `2`（`usage_error`）失败关闭 |
-| `--json`（支持 `=true\|false`） | 在 `stdout` 输出规范确定性 JSON/v2（`Deterministic(true)`）；交互式 `tui` 与交互式 `sftp <target>` 拒绝 `--json` |
+| `--lang <en\|zh>` | 显式指定本次运行的界面显示语言（支持前置/后置与末次覆盖，不持久化、`--help`/`version` 零触盘）；命令感知扫描在 `--` 以及 `ssh`/`exec` 首个远端命令词处停止（支持在 `<target>` 之后书写本地标志如 `xops ssh node1 -vvv --lang zh`），远端命令参数原样透传；非法或缺值以退出码 `2`（`usage_error`）失败关闭 |
+| `--json`（支持 `=true\|1\|yes\|false\|0\|no`） | 在 `stdout` 输出规范确定性 JSON/v2（`Deterministic(true)`）；交互式 `tui` 与交互式 `sftp <target>` 拒绝 `--json` |
 | `--policy <profile>` | 安全策略配置档：`direct_operator`（CLI 默认）\| `strict` / `strict_operator` \| `strict_agent`（MCP 默认） |
 | `--dns-server <spec,...>` | 覆写自定义 DNS 服务器（支持 UDP/TCP/`tls://`/`https://`；优先于 `XOPS_DNS_SERVERS` 与 `config.yaml` `dns:`） |
-| `-h` / `--help` | 显示根帮助或子命令帮助（不初始化 Engine、零触盘） |
-| `-V` / `--version` | 输出构建版本元信息（仅支持根级/子命令前调用，不初始化 Engine、零触盘） |
+| `-h` / `--help` | 显示根帮助或子命令帮助（不初始化 Engine、零触盘）；独立 `-h` 严禁与其他短标志混写（如 `-vh`/`-hl` 报退出码 `2`，带值短标紧贴值如 `-lh` 除外），`--help` 拒绝 `=value` |
+| `-V` / `--version` | 输出构建版本元信息（仅支持根级/子命令前调用，根级 `--` 之后不触发快捷路由；不初始化 Engine、零触盘） |
+
+### 统一参数解析规则（ADR-022）
+
+全部 16 个 `xops` 顶层命令及多级子命令共享同一声明式参数解析规范：
+
+- **目标后本地标志（`ssh` / `exec`）**：已知本地标志可写在目标主机之前或之后（例如 `xops ssh node1 -vvv`、`xops ssh node1 --port 2222 uname -a`、`xops exec node1 --shell ./check.sh -- arg1`）；远端命令起点或 `--` 之前的未知 `-` 标志严格以退出码 `2` 失败关闭，进入远端命令或越过 `--` 后全部参数原样透传。
+- **OpenSSH 可读长别名**：全部 9 个远程命令（`ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux`、`playbook`、`hosts resolve`、`hosts probe`）统一支持 `--port`（`-p`；`scp` `-P`、`sftp` `-P`/`-p`）、`--user`（`-l`）、`--identity`/`--identity-file`（`-i`）、`--jump`/`--proxy-jump`（`-J`）、`--option`（`-o`）、`--cipher`（`-c`）、`--ipv4`（`-4`，禁 `=value`）、`--ipv6`（`-6`，禁 `=value`）；`ssh`/`exec`/`scp`/`sftp`/`tunnel`/`mux` 另支持 `--verbose`（`-v`，`=false` 归零）与 `--quiet`（`-q`，`=false` 清除且在 `scp`/`sftp` 同步静音进度条）；`ssh`/`exec`/`mux` 另支持 `--control-path`/`--socket`（`-S`）。
+- **独立 `-h` 与 `--` 选项终止符**：`-h` 仅允许独立书写，混写于短标志簇（如 `-vh`、`-hl`、`-hh`）一律失败关闭；`--` 终止当前层级的选项解析（根级 `--` 终止根前缀选项与根快捷开关 `-h`/`-V`，其后首词按字面子命令查表并执行子命令区 `--lang`/`--json` 二段预扫描）。
+- **统一布尔文法**：所有支持 `=value` 的布尔长标志仅接受大小写不敏感的 `true`/`1`/`yes` 与 `false`/`0`/`no`（拒绝 `=t`/`=f` 等歧义简写）；`--help`/`--ipv4`/`--ipv6` 禁止 `=value`。
+- **可选子命令前置标志（`tunnel` / `sftp` / `mcp`）**：SSH、诊断及通用标志可置于可选子命令之前（如 `xops tunnel -p 2222 local web-01 8080:127.0.0.1:80`、`xops sftp --port 2222 ls web-01 /etc`）；可选子命令仅匹配一次（`xops sftp ls ls /etc` 中第 2 个 `ls` 作为目标主机），越过 `--` 后不再匹配子命令（`xops sftp -- ls` 连接名为 `ls` 的主机）。
 
 ## 顶层命令总览
 
 | 命令 | 别名 | 说明 |
 | --- | --- | --- |
 | `ssh` | — | 交互式登录（支持 `--sudo`/`--su`/`--doas` 提权与 `--remember`）、执行单条命令、建立 `-L/-R/-D/-w` 转发或 `-M/-S/-O/-f` 多路复用 |
-| `exec` | — | 单目标或批量并发命令、批量提权（`--sudo`/`--su`/`--doas`）与 `--shell <file\|->` / 管道 stdin 脚本执行 |
+| `exec` | — | 单目标或批量并发命令、批量提权（`--sudo`/`--su`/`--doas`）与 `--shell <file\|-> -- <args...>` / 管道 stdin 脚本执行 |
 | `scp` | — | 并行分片可续传文件/目录传输：单目标上传/下载、批量多目标上传与双远端零本地落盘流式直转（支持 `--sudo` 与纯 Go 进度条） |
 | `sftp` | — | 纯 Go 行编辑器交互式 SFTP Shell 或 17 个单步原子远端 SFTP 子命令（含 `get`/`put` 与 `--sudo`） |
 | `hosts` | `host`, `inventory` | 资产图查询、目标解析、主动探测（`probe`）、快捷建档（`quick-add`）、复用模板（`profiles`）、默认身份（`set-default-identity`）、首连验证入库（`add-node --verify`）、Tarjan DAG 校验、凭据引用检查与 CAS CRUD |
@@ -41,35 +51,43 @@
 ### `ssh`、`tunnel`、`mux`
 
 ```text
-xops ssh [flags] [user@]host [command [args...]]
-  -p <port>  -l <user>  -i <key> (可重复)  -J <jumps>  -o <K=V> (可重复)
-  -A / -a  -g  -n  -c <ciphers>  -4 / -6  -e <char|none>  -s  -W <host:port>
+xops ssh [flags] [user@]host [local-flags] [--] [command [args...]]
+  -p|--port <port>  -l|--user <user>  -i|--identity|--identity-file <key> (可重复)
+  -J|--jump|--proxy-jump <jumps>  -o|--option <K=V> (可重复)  -c|--cipher <ciphers>  -4|--ipv4 / -6|--ipv6
+  -A / -a  -g  -n  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (可重复)  --tun-mode point_to_point|ethernet
-  -M (-MM)  -S <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v (-vv/-vvv)  -q  -t (-tt)  -T
+  -M (-MM)  -S|--control-path|--socket <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
+  -N  -f  -G  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
   --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
   --remember [--alias <name>]  --policy <p>  --lang <zh|en>  --json
 
-xops tunnel [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
-xops tunnel local|remote|dynamic|tun [ssh-flags] <target> <spec>
+xops tunnel [ssh-flags] [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
+xops tunnel [ssh-flags] local|remote|dynamic|tun [ssh-flags] <target> <spec>
+  # 支持 10 项 OpenSSH/诊断长别名（--port/--user/--identity/--identity-file/--jump/--proxy-jump/--option/--cipher/--ipv4/--ipv6/--verbose/--quiet）
 
-xops mux start|check|info|channels|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
+xops mux start|check|status|info|conninfo|channels|forward|cancel|exit|stop|proxy|daemon [ssh-flags] [-S|--control-path|--socket <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
 ```
 
 ### `exec`
 
 ```text
-xops exec [flags] <target> [--] <command [args...]>
-xops exec [flags] --shell <file|-> <target>
-xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--shell <file|-> | -- <command [args...]>]
-  SSH 控制: -S <ctl_path>  -p <port>  -l <user>  -i <key>  -J <jumps>  -c  -4/-6  -o <K=V>  -v/-q  -t/-T
+xops exec [flags] <target> [local-flags] [--] <command [args...]>
+xops exec [flags] --shell <file|-> <target> [local-flags] [-- <args...>]
+xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--] <command [args...]>
+xops exec [flags] --shell <file|-> (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <args...>]
+  SSH 控制: -S|--control-path|--socket <ctl_path>  -p|--port <port>  -l|--user <user>
+            -i|--identity|--identity-file <key>  -J|--jump|--proxy-jump <jumps>
+            -c|--cipher  -4|--ipv4 / -6|--ipv6  -o|--option <K=V>  -v|--verbose / -q|--quiet  -t/-T
   批量控制: --exclude-nodes  --exclude-tags  --concurrency <n>  --fail-fast  --stream  --out-dir <dir>
-  脚本输入: --shell <file|->（目标主机前前置标志，<= 1 MiB；无位置命令且 stdin 非 TTY 时自动进入 stdin 脚本模式；
+            # 位置目标 <target> 与 --all/--nodes/--tags/--target(s) 严格互斥
+  脚本输入: --shell <file|->（目标主机前后均可，<= 1 MiB；脚本位置参数须置于 '-- <args...>' 后；
+            --shell <file> 独占远端标准输入传输脚本文本且不转发本机 stdin；--symlink-policy reject|follow_operator_source
+            仅对本地 --shell <file> 生效，默认 reject；无位置命令、无 '--' 且 stdin 非 TTY 时自动进入 stdin 脚本模式；
             存在位置命令时保持 stdin 透传契约；永久禁 -I/--ifile）
   执行计划: --timeout <dur>  --max-output-bytes <n>  --workdir <remote_path>  --env <K=V>
-            --dialect posix|fish|csh|powershell|cmd|raw
+            --dialect posix|fish|csh|powershell|cmd|raw（--shell 省略时保留 #! 并自动继承 Node > Profiles > Global 外层方言）
             --interpreter server|sh|bash|zsh|fish|csh|tcsh|powershell|pwsh|cmd
             --login disabled|login|inherit
   统一提权: --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
@@ -85,7 +103,8 @@ xops scp [flags] <local_src> [user@]host:<remote_dest>
 xops scp [flags] [user@]host:<remote_src> <local_dest>
 xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
 xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
-  -P <port>  -p|--preserve  -r|--recursive  -l  -i  -J  -c  -4/-6  -v/-q  -o
+  -P|--port <port>  -p|--preserve  -r|--recursive  -l|--user  -i|--identity|--identity-file
+  -J|--jump|--proxy-jump  -c|--cipher  -4|--ipv4 / -6|--ipv6  -v|--verbose / -q|--quiet  -o|--option
   --all  --nodes <id,...>  --tags <t,...>  --target <t>  --exclude-nodes  --exclude-tags  --fail-fast（永久禁 -I/--ifile）
   --resume  --no-clobber  --no-progress  --expand-into-dir[=bool]
   --symlink-policy reject|contained_relative|follow_operator_source
@@ -96,16 +115,18 @@ xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
   --src-privilege <mode>  --dst-privilege <mode>  --remember [--alias <name>]
 
 xops sftp [ssh-flags] [--dir <remote_dir>] [--no-history] [--no-progress] [--sudo|--doas|--privilege <mode>] [--sftp-server <path>] [--remember [--alias <name>]] <target>
-xops sftp ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+xops sftp [ssh-flags] ls|stat|read|cat|get|put|write|patch|mkdir|mv|rename|rm|rmdir|chmod|realpath|readlink|recover [flags] ...
+  # 端口同时支持 -P/-p/--port；支持 10 项 OpenSSH/诊断长别名（-q/--quiet 同步静音诊断与进度条）；'--' 之后不匹配可选子命令
 ```
 
 ### `hosts`、`creds`、`config`
 
 ```text
-xops hosts list [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
-xops hosts get [--kind node|host|identity|profile] <id|alias>
+xops hosts list|ls [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
+xops hosts get|show [--kind node|host|identity|profile] <id|alias>
 xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
 xops hosts probe [ssh-flags] (<target> | --all | --nodes <id,...> | --tags <t,...>) [--exclude-nodes <id,...>] [--exclude-tags <t,...>] [--privilege] [--save] [--concurrency N] [--timeout <dur>]
+  # resolve/probe 的 [ssh-flags] 均支持 8 项 OpenSSH 短/长标志：-p/--port -l/--user -i/--identity/--identity-file -J/--jump/--proxy-jump -c/--cipher -4/--ipv4 -6/--ipv6 -o/--option
 xops hosts validate-dag
 xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
 xops hosts quick-add [--id <id>] [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>] [user@]host[:port]
@@ -159,6 +180,7 @@ xops config import --format openssh|csv [--file <path> | --stdin] [--follow-incl
 ```text
 xops playbook validate (<file> | --file <file> | --stdin) [--json]
 xops playbook run [flags] (<file> | --file <file> | --stdin)
+  -p|--port  -l|--user  -i|--identity|--identity-file  -J|--jump|--proxy-jump  -c|--cipher  -4|--ipv4 / -6|--ipv6  -o|--option
   --target <spec,...>  --concurrency <n>  --timeout <dur>  --var <K=V>  --scoped-root <dir>
   --symlink-policy <p>  --dialect <d>  --interpreter <i>  --login <m>
   --privilege none|sudo|su|doas|auto  --privilege-non-interactive  --privilege-prompt-pattern <regex>
@@ -189,7 +211,7 @@ xops tui [--node <id>] [--refresh <duration>] [--no-alt-screen] [--lang <en|zh>]
 
 ### 独立迁移二进制（`xops-migrate`）
 
-从旧版 `xops_config.yaml`（旧 Schema v2）升级至 XOps v2 时，请使用独立发布的 **`xops-migrate`** 二进制（`plan`、`apply`、`playbook`、`version`、`help`），完整标志与安全边界请参阅 [从旧版（v1）升级至 v2 迁移指南](../guide/migration)。
+从旧版 `xops_config.yaml`（旧 Schema v2）升级至 XOps v2 时，请使用独立发布的 **`xops-migrate`** 二进制（`plan`、`apply`、`playbook`、`version`、`help`），其在 ADR-018 编译期隔离边界内与 `xops` 同步对齐了 `--` 选项终止符（含根级 `--` 两段预扫描）、独立 `-h` 禁混写与 `true/1/yes`|`false/0/no` 布尔文法；完整标志与安全边界请参阅 [从旧版（v1）升级至 v2 迁移指南](../guide/migration)。
 
 ## 退出码规范
 

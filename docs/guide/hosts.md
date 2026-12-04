@@ -44,13 +44,13 @@ xops hosts get --kind host h-web1 --json
 xops hosts get --kind identity id-deploy
 xops hosts get --kind profile prod-bastion
 
-# 解析目标生效连接计划与 3 级溯源轨迹（默认启用只读 DNS 地址探针；传 --no-dns 离线纯配置解析；传 --dns-server 临时覆写 DNS）
+# 解析目标生效连接计划与 3 级溯源轨迹（默认启用只读 DNS 地址探针；传 --no-dns 离线纯配置解析；传 --dns-server 临时覆写 DNS；支持 8 项 OpenSSH 长别名）
 xops hosts resolve web-01
 xops hosts resolve --no-dns web-01
 xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
-xops hosts resolve -J bastion -p 2222 deploy@192.0.2.10 --json
+xops hosts resolve --proxy-jump bastion --port 2222 deploy@192.0.2.10 --json
 
-# 主动探测远端 Shell / 解释器与可选提权工具（默认严格只读；--save 对受管节点 CAS 写回元数据，严格守 Profile 提权成对原子语义，不静默切断模板提权密码引用）
+# 主动探测远端 Shell / 解释器与可选提权工具（默认严格只读；支持 8 项 OpenSSH 长别名；--save 对受管节点 CAS 写回元数据，严格守 Profile 提权成对原子语义，不静默切断模板提权密码引用）
 xops hosts probe web-01
 xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
 
@@ -215,7 +215,7 @@ web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 当执行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 或 `hosts resolve` 时，XOps v2 使用唯一纯函数求解器按原生 **4 槽**优先级折叠全部 **52 项** OpenSSH 选项（FirstWins 幺半群，含 4 态 `ForwardAgent`；完整键名与语义见 [配置 Schema v2 参考](../reference/config)）：
 
 ```text
-Slot 1: CLI 命令行参数（-p / -l / -i / -J / -o / -M / -S / -A / -a / -g / -n / -c / -4 / -6 / -e / -s / -W）
+Slot 1: CLI 命令行参数（-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W）
    > Slot 2: 托管节点自身 options（inventory.nodes.<id>.options；ad_hoc 目标恒为空）
       > Slot 3: 复用模板 options（托管节点为 Fold(Node.Profiles.Options)；CLI 末跳 ad_hoc 命中 adhoc_rules 时为 MatchedRule.Profile.Options；MCP 下恒为空）
          > Slot 4: XOps 全局选项（config.yaml 顶层 options）
