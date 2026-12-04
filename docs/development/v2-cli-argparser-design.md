@@ -1,14 +1,14 @@
 # XOps v2 统一命令行解析架构与 `exec` 脚本参数执行设计规范（ADR-022）
 
 > **关联架构文档**：[工程宪法（AGENTS.md）](../../AGENTS.md) · [XOps v2 全新架构定稿规范（RFC）](./v2-architecture-rfc.md) · [OpenSSH 兼容设计规范（ADR-019）](./v2-openssh-compat-design.md) · [全功能对等设计规范（ADR-020）](./v2-feature-parity-design.md) · [配置架构收敛设计规范（ADR-021）](./v2-config-convergence-design.md) · [本规范配套分阶段实施计划](./v2-cli-argparser-implementation-plan.md)  
-> **核验基线**：`2165b785`（`refactor/v2-architecture`，原锁 `core/v1.5.0`，2026-12-03）→ 计划随核心缺陷根治发版 **`core/v1.5.1`**  
-> **文档状态**：**v1.4（Phase 3 源码对抗评审与架构裁决修订；累计闭环 `R-B1..R-B8` / `R-M1..R-M17` / `R-N1..R-N9`）**
+> **核验基线**：`2165b785`（`refactor/v2-architecture`，原锁 `core/v1.5.0`，2026-12-03）→ Phase 4 真实 `sshd` E2E 与核心打标 `c8f744f3` → 根模块锁版 `34db4cc3`（2026-12-04，锁版 **`core/v1.5.1`**）  
+> **文档状态**：**v1.4（已实施完工，锁版 `core/v1.5.1`；Phase 0–4 全量闭环并累计收口 `R-B1..R-B8` / `R-M1..R-M17` / `R-N1..R-N9`）**
 
 > [!IMPORTANT]
 > **架构宪法与零退让边界**
 > 本规范执行**CLI 解析层架构级统一重构**、**`xops exec` 本地脚本位置参数闭环**及双路/Phase 0 对抗评审检出的 **`core/` 脚本执行链根治修复**（`R-B1`/`R-B8` 批量脚本双发与全仓 `PlanKindScript` 独占标准输入契约、`R-M6`/`R-M12` 非 POSIX 外层方言继承与非法零值配置失败关闭），严格恪守既有工程宪法：
 > 1. **0 新增三方依赖**：不引入 `cobra`/`pflag` 或任何新外部库，在 `internal/entry/cli` 下构建纯 Go 声明式命令/标志元数据解析引擎（`cliflag` + `clispec`）；
-> 2. **0 `CommandPlan` 摘要与序列化契约破坏、0 导出签名变更**：`xops exec --shell <file|-> -- <args...>` 100% 复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>` + stdin 投递）；`core/` 仅做无破坏缺陷修复与独占 stdin 契约对齐（`R-B1`/`R-B8`/`R-M6`/`R-M12`，`core/domain/execution` 0 改动、`core/ports` 与 `core/engine` 导出签名 0 变更、mux 线协议维持 `HandshakeVersion=2`），完工后发 `core/v1.5.1` Tag 并过 `--gowork-off` 全量验收；
+> 2. **0 `CommandPlan` 摘要与序列化契约破坏、0 导出签名变更**：`xops exec --shell <file|-> -- <args...>` 100% 复用 `core/domain/execution` 既有 `PlanKindScript` + `Argv` 契约（POSIX `<interp> [-l] -s -- <args>`、Fish `source - <args>`、PowerShell `& { ... } <args>` + stdin 投递）；`core/` 仅做无破坏缺陷修复与独占 stdin 契约对齐（`R-B1`/`R-B8`/`R-M6`/`R-M12`，`core/domain/execution` 0 改动、`core/ports` 与 `core/engine` 导出签名 0 变更、mux 线协议维持 `HandshakeVersion=2`），已正式打标 `core/v1.5.1`（`c8f744f3`）并锁定根 `go.mod`（`34db4cc3`），收官由 `--gowork-off` 全量验收；
 > 3. **0 `xopsvet` 护栏放宽**：新建包 `internal/entry/cli/cliflag` 与 `internal/entry/cli/clispec` 按 [`tools/xopsvet/internal/vetutil/pkgclass.go:140`](../../tools/xopsvet/internal/vetutil/pkgclass.go#L140) 原生归属 `LayerEntry`，全包 0 `init()`、0 可变包级 `var`（Schema 全部采用纯函数返回）、0 `//nolint:`、0 `os`/`filepath` 导入、单包 prod `<= 3,000 LOC`、逻辑单文件 `<= 500 LOC`（`*_spec.go <= 800 LOC`）、`gocognit <= 15`；
 > 4. **严守 ADR-018 / ADR-021 既有安全红线**：永久不恢复运行期 `-F`/`--ssh-config`、`-I`/`--ifile`、`--host` 与明文凭据参数；`cmd/xops-migrate` 保持 ADR-018 编译期隔离（不导入 `internal/entry/**`），在自身解析层同步对齐词法行为、根级 `--` 两段预扫描与空白/延迟校验，并修复 3 处现存耦合缺陷（`R-M8`/`R-M15`/`R-M16`/`R-N8`）。
 
@@ -21,22 +21,22 @@
 经全量盘点 `internal/entry/cli/**`、`cmd/xops-migrate` 与 `core/internal/usecase/{session,automation}`，当前体系存在 6 类结构性缺陷：
 
 1. **解析逻辑高度碎片化且语义漂移**：
-   - 仅有底层字符游标 [`clikit/internal/optkit/flags.go:FlagCursor`](../../internal/entry/cli/clikit/internal/optkit/flags.go#L13) 与 `CommonFlags`，16 个顶层命令及数十个二级/三级子命令各自手写 `for cur.HasNext()` 解析循环（共 25+ 处分散循环）；
-   - **`--` 选项终止符支持残缺**：`ssh`/`exec`/`tunnel`/`mux`/`scp`/`sftp`/`hosts resolve` 处理了 `--`，但 [`assetfmt.ParseLongFlags`](../../internal/entry/cli/cmdasset/internal/assetfmt/parse.go#L41)、[`cmdops/playbook_parse.go`](../../internal/entry/cli/cmdops/playbook_parse.go#L64)、[`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go#L249)、[`cmdops/audit.go`](../../internal/entry/cli/cmdops/audit.go#L38)、[`cmdops/mcp_parse.go`](../../internal/entry/cli/cmdops/mcp_parse.go#L27)、[`cmdops/subentry.go`](../../internal/entry/cli/cmdops/subentry.go#L55) 均未统一处理 `--`；
+   - 仅有底层字符游标 [`clikit/internal/optkit/flags.go`](../../internal/entry/cli/clikit/internal/optkit/flags.go)（`FlagCursor`）与 `CommonFlags`，16 个顶层命令及数十个二级/三级子命令各自手写 `for cur.HasNext()` 解析循环（共 25+ 处分散循环）；
+   - **`--` 选项终止符支持残缺**：`ssh`/`exec`/`tunnel`/`mux`/`scp`/`sftp`/`hosts resolve` 处理了 `--`，但 [`assetfmt/parse.go`](../../internal/entry/cli/cmdasset/internal/assetfmt/parse.go)（`ParseLongFlags`，基线 `2165b785` 原位置 `:41`）、[`cmdops/playbook_parse.go`](../../internal/entry/cli/cmdops/playbook_parse.go)（原 `:64`）、[`cmdops/doctor.go`](../../internal/entry/cli/cmdops/doctor.go)（原 `:249`）、[`cmdops/audit.go`](../../internal/entry/cli/cmdops/audit.go)（原 `:38`）、[`cmdops/mcp_parse.go`](../../internal/entry/cli/cmdops/mcp_parse.go)（原 `:27`）、[`cmdops/subentry.go`](../../internal/entry/cli/cmdops/subentry.go)（原 `:55`）均未统一处理 `--`；
    - **`-h` 在短选项簇内行为分裂**：`ssh`/`exec`/`scp`/`hosts probe` 允许 `-hl`/`-vh` 静默短路帮助，而 `tunnel`/`sftp`/`playbook`/`hosts resolve` 在 `-h` 后跟其他字符时拒绝（且对 `-vh` 仍未拦截）；
-   - **`tunnel` 可选二级子命令漏跳 SSH 前置选项**：[`sshfmt/tunnel_parse.go:28`](../../internal/entry/cli/cmdssh/internal/sshfmt/tunnel_parse.go#L28) 仅检查 `args[0]`，导致 `xops tunnel -p 2222 local web 8080:127.0.0.1:80` 解析失败。
+   - **`tunnel` 可选二级子命令漏跳 SSH 前置选项**：[`sshfmt/tunnel_parse.go`](../../internal/entry/cli/cmdssh/internal/sshfmt/tunnel_parse.go)（基线 `2165b785` 原位置 `:28`）仅检查 `args[0]`，导致 `xops tunnel -p 2222 local web 8080:127.0.0.1:80` 解析失败。
 2. **`ssh` / `exec` 不支持目标主机之后书写本地选项**：
-   - [`sshfmt/ssh_parse.go:118`](../../internal/entry/cli/cmdssh/internal/sshfmt/ssh_parse.go#L118) 与 [`sshfmt/exec_parse.go:80`](../../internal/entry/cli/cmdssh/internal/sshfmt/exec_parse.go#L80) 遇到**第一个**非 `-` 位置参数（即目标主机 `node1`）就无条件 `break` 停止标志解析；
+   - [`sshfmt/ssh_parse.go`](../../internal/entry/cli/cmdssh/internal/sshfmt/ssh_parse.go)（基线 `2165b785` 原位置 `:118`）与 [`sshfmt/exec_parse.go`](../../internal/entry/cli/cmdssh/internal/sshfmt/exec_parse.go)（原 `:80`）遇到**第一个**非 `-` 位置参数（即目标主机 `node1`）就无条件 `break` 停止标志解析；
    - 导致 `xops ssh node1 -vvv`、`xops ssh node1 -p 2222`、`xops ssh node1 -G --json`、`xops exec node1 -vvv uname -a`、`xops exec node1 --shell deploy.sh` 全部将本地标志误当作远端命令执行。
 3. **预扫描器与正式解析器双份维护，天然易漂移**：
-   - [`clikit/lang_scan_spec.go`](../../internal/entry/cli/clikit/lang_scan_spec.go) 手工镜像维护所有子命令的带值短/长标志清单（201 LOC），且 [`clikit/lang_scan.go:149`](../../internal/entry/cli/clikit/lang_scan.go#L149) `scanSSHOrExecPre` 遇首个位置参数即止，导致 `xops ssh node1 --json`、`xops ssh node1 --lang zh -vvv` 预扫描失效；
-   - [`clikit/lang_scan.go:219`](../../internal/entry/cli/clikit/lang_scan.go#L219) 接受 `--json=t/f`，而 [`optkit/flags.go:93`](../../internal/entry/cli/clikit/internal/optkit/flags.go#L93) 仅接受 `true/1/yes/false/0/no`。
+   - `internal/entry/cli/clikit/lang_scan_spec.go`（基线 `2165b785`，已于 `P1-T2` 物理删除）手工镜像维护所有子命令的带值短/长标志清单（201 LOC），且 [`clikit/lang_scan.go`](../../internal/entry/cli/clikit/lang_scan.go)（基线 `2165b785` 原位置 `:149`）`scanSSHOrExecPre` 遇首个位置参数即止，导致 `xops ssh node1 --json`、`xops ssh node1 --lang zh -vvv` 预扫描失效；
+   - [`clikit/lang_scan.go`](../../internal/entry/cli/clikit/lang_scan.go)（基线 `2165b785` 原位置 `:219`）接受 `--json=t/f`，而 [`optkit/flags.go`](../../internal/entry/cli/clikit/internal/optkit/flags.go)（原 `:93`）仅接受 `true/1/yes/false/0/no`。
 4. **OpenSSH 常用短选项缺乏可读长别名**：远程命令仅接受 `-p`/`-l`/`-i`/`-J`/`-o`/`-c`/`-4`/`-6`/`-v`/`-q`/`-S` 短选项，缺乏统一可读长别名。
 5. **`xops exec --shell <file|->` 缺失脚本位置参数与符号链接策略入口**：
-   - [`sshfmt/exec_parse_priv.go:79`](../../internal/entry/cli/cmdssh/internal/sshfmt/exec_parse_priv.go#L79) 禁止 `--shell` 附带任何参数，且 [`cmdssh/exec_script.go:85`](../../internal/entry/cli/cmdssh/exec_script.go#L85) 硬编码 `SymlinkReject` 未暴露 `--symlink-policy`。
+   - [`sshfmt/exec_parse_priv.go`](../../internal/entry/cli/cmdssh/internal/sshfmt/exec_parse_priv.go)（基线 `2165b785` 原位置 `:79`）禁止 `--shell` 附带任何参数，且 [`cmdssh/exec_script.go`](../../internal/entry/cli/cmdssh/exec_script.go)（原 `:85`）硬编码 `SymlinkReject` 未暴露 `--symlink-policy`。
 6. **核心脚本批量执行与非 POSIX 外层方言潜伏缺陷（双路对抗评审实证检出）**：
-   - **批量脚本双发（`R-B1`）**：[`core/internal/usecase/automation/batch_lease.go:57-61`](../../core/internal/usecase/automation/batch_lease.go#L57-L61) 对 `PlanKindScript` 预先将 `cmd.StdinPayload()` 填入 `streams.Stdin`，随后真实传输层（[`remotesess/io.go:40-49`](../../core/internal/sshnet/dial/remotesess/io.go#L40-L49)、[`nativemux/client_session_unix.go:200-209`](../../core/internal/sshnet/mux/nativemux/client_session_unix.go#L200-L209)、[`muxstream/session_server.go:113-126`](../../core/internal/sshnet/mux/muxstream/session_server.go#L113-L126)）再次前置拼接 `cmd.StdinPayload()`，导致真实 `sshd` 批量执行脚本正文被运行**两遍**；
-   - **脚本外层方言继承断裂（`R-M6`）**：[`cmdssh/exec_script.go:121`](../../internal/entry/cli/cmdssh/exec_script.go#L121) 遇 `--dialect`-only 会覆盖丢弃 `#!` shebang 且将 shebang 误标为显式 `ExecutionOverride`；[`sessplan/command_policy.go:84-86`](../../core/internal/usecase/session/internal/sessplan/command_policy.go#L84-L86) 与 [`autoplan/plan.go:332`](../../core/internal/usecase/automation/internal/autoplan/plan.go#L332) 永远不会为 `PlanKindScript` 按 `Node.Execution` / `Global` 重投影外层方言（导致对 `csh`/`fish` 登录壳节点执行 POSIX 脚本带参时发生 `!` 历史展开或引号崩坏）。
+   - **批量脚本双发（`R-B1`）**：[`core/internal/usecase/automation/batch_lease.go`](../../core/internal/usecase/automation/batch_lease.go)（基线 `2165b785` 原位置 `:57-61`）对 `PlanKindScript` 预先将 `cmd.StdinPayload()` 填入 `streams.Stdin`，随后真实传输层（[`remotesess/io.go`](../../core/internal/sshnet/dial/remotesess/io.go) 原 `:40-49`、[`nativemux/client_session_unix.go`](../../core/internal/sshnet/mux/nativemux/client_session_unix.go) 原 `:200-209`、[`muxstream/session_server.go`](../../core/internal/sshnet/mux/muxstream/session_server.go) 原 `:113-126`）再次前置拼接 `cmd.StdinPayload()`，导致真实 `sshd` 批量执行脚本正文被运行**两遍**；
+   - **脚本外层方言继承断裂（`R-M6`）**：[`cmdssh/exec_script.go`](../../internal/entry/cli/cmdssh/exec_script.go)（基线 `2165b785` 原位置 `:121`）遇 `--dialect`-only 会覆盖丢弃 `#!` shebang 且将 shebang 误标为显式 `ExecutionOverride`；[`sessplan/command_policy.go`](../../core/internal/usecase/session/internal/sessplan/command_policy.go)（原 `:84-86`）与 [`autoplan/plan.go`](../../core/internal/usecase/automation/internal/autoplan/plan.go)（原 `:332`）永远不会为 `PlanKindScript` 按 `Node.Execution` / `Global` 重投影外层方言（导致对 `csh`/`fish` 登录壳节点执行 POSIX 脚本带参时发生 `!` 历史展开或引号崩坏）。
 
 ### 1.2 已锁定用户决策清单（3 轮 grill-me + 对抗评审确认）
 
@@ -94,10 +94,11 @@
 
 ### 3.1 包体量约束与解耦设计
 
-基线 `2165b785` 实测关键 CLI 包 prod LOC 如下：
-- `internal/entry/cli/clikit`：**2,628 LOC**（余量 372 LOC）
-- `internal/entry/cli/cmdasset`：**2,891 LOC**（余量 109 LOC）、`cmdasset/internal/assetfmt`：**2,894 LOC**（余量 106 LOC）
-- `internal/entry/cli/cmdtransfer`：**2,850 LOC**（余量 150 LOC）
+基线 `2165b785` → 完工实测（`34db4cc3`）关键 CLI 包 prod LOC 如下：
+- `internal/entry/cli/cliflag`（新建）：**1,293 LOC**（6 文件均 `<= 293 LOC`）、`internal/entry/cli/clispec`（新建）：**833 LOC**（5 `*_spec.go` 均 `<= 303 LOC`）
+- `internal/entry/cli/clikit`：`2,628` → **2,461 LOC**（余量 539 LOC）
+- `internal/entry/cli/cmdasset`：`2,891` → **2,708 LOC**（余量 292 LOC）、`cmdasset/internal/assetfmt`：`2,894` → **2,791 LOC**（余量 209 LOC）
+- `internal/entry/cli/cmdtransfer`：`2,850` → **2,663 LOC**（余量 337 LOC）
 
 为避免触碰 3,000 LOC 红线并彻底打破 `clikit` 与 `cmd*` 之间的循环依赖，引入两个无环纯内存叶包（原生归属 `LayerEntry`，0 改动 `tools/xopsvet`）：
 
