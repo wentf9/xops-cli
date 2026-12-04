@@ -237,6 +237,21 @@ func assertMultiLevelPrefixExec(t *testing.T, cat *i18n.Catalog) {
 	assertMultiLevelPrefixOpsExec(t, cat)
 }
 
+// cancelOnForwardEngine 在 StartForward 首次执行并记录后确定性触发回调（取消前台隧道上下文），
+// 消除慢速平台及 Windows -race 下固定短超时抢跑竞态。
+type cancelOnForwardEngine struct {
+	*fakeFullEngine
+	onStartForward func()
+}
+
+func (e *cancelOnForwardEngine) StartForward(ctx context.Context, req engine.StartForwardRequest) (engine.ForwardInfo, error) {
+	info, err := e.fakeFullEngine.StartForward(ctx, req)
+	if e.onStartForward != nil {
+		e.onStartForward()
+	}
+	return info, err
+}
+
 func assertMultiLevelPrefixOpsExec(t *testing.T, cat *i18n.Catalog) {
 	t.Helper()
 	hMux := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
@@ -248,10 +263,19 @@ func assertMultiLevelPrefixOpsExec(t *testing.T, cat *i18n.Catalog) {
 	if code := hPB.app.Run(context.Background(), []string{"playbook", "--lang", "zh", "validate", "--stdin"}); code != clikit.ExitOK || hPB.factoryCalls != 0 || !strings.Contains(hPB.stdout.String(), "Playbook 校验通过") {
 		t.Fatalf("playbook --lang zh validate 失败: code=%d calls=%d out=%q err=%q", code, hPB.factoryCalls, hPB.stdout.String(), hPB.stderr.String())
 	}
-	hTun := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
-	tunCtx, tunCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	tunCtx, tunCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer tunCancel()
-	if code := hTun.app.Run(tunCtx, []string{"tunnel", "--lang", "zh", "local", "web", "8080:127.0.0.1:80"}); code != clikit.ExitOK || !hTun.eng.hasCall("StartForward") {
+	tunEng := &cancelOnForwardEngine{
+		fakeFullEngine: &fakeFullEngine{},
+		onStartForward: tunCancel,
+	}
+	hTun := newFullAppHarness(t, func(cfg *cli.AppConfig) {
+		cfg.Catalog = cat
+		cfg.EngineFactory = func(_ context.Context, _ cli.EngineInitOptions) (cli.EngineHandle, error) {
+			return cli.EngineHandle{Runner: tunEng}, nil
+		}
+	}, nil)
+	if code := hTun.app.Run(tunCtx, []string{"tunnel", "--lang", "zh", "local", "web", "8080:127.0.0.1:80"}); code != clikit.ExitOK || !tunEng.hasCall("StartForward") {
 		t.Fatalf("tunnel --lang zh local 失败: code=%d out=%q err=%q", code, hTun.stdout.String(), hTun.stderr.String())
 	}
 }

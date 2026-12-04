@@ -366,21 +366,38 @@ type ptyPrequeuedResult struct {
 }
 
 // runPTYPrequeuedInput 在真实控制终端中预写入待读取输入字节至从端缓冲队列（主端全程保持打开），
-// 执行目标命令并在其退出后非阻塞读取剩余未消费字节，用于验证 `-n` 绝不抢占本机 PTY 标准输入。
+// 由独立会话首进程持有控制终端并拉起目标子进程，在子进程退出后、会话首进程退出前通过 select + 非阻塞读排空
+// 剩余未消费字节（避免 macOS/FreeBSD 会话首进程退出触发控制终端 vnode 吊销导致 ENOTTY/EOF），
+// 用于验证 `-n` 绝不抢占本机 PTY 标准输入。
 func runPTYPrequeuedInput(t *testing.T, python3Bin string, env []string, prequeued string, argv []string) ptyPrequeuedResult {
 	t.Helper()
 	if python3Bin == "" {
 		t.Skip("本机缺少 python3，跳过真实 PTY 驱动测试")
 	}
 	script := `
-import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+from contextlib import suppress
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
 
-prequeued = sys.argv[1]
-cmd = sys.argv[2:]
+def close_quiet(*fds):
+    for fd in fds:
+        with suppress(OSError):
+            os.close(fd)
+
+def drain(fd, timeout):
+    out = bytearray()
+    while select.select([fd], [], [], timeout)[0]:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+    return out
+
+prequeued, cmd = sys.argv[1], sys.argv[2:]
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-keep_slave = os.dup(slave)
-
 orig_attr = termios.tcgetattr(slave)
 noecho = list(orig_attr)
 noecho[3] = noecho[3] & ~termios.ECHO
@@ -389,68 +406,78 @@ if prequeued:
     os.write(master, prequeued.encode("utf-8"))
 termios.tcsetattr(slave, termios.TCSANOW, orig_attr)
 
-def preexec():
-    os.setsid()
-    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+rem_r, rem_w = os.pipe()
+ack_r, ack_w = os.pipe()
+sess_pid = os.fork()
+if sess_pid == 0:
+    close_quiet(master, rem_r, ack_w)
+    exit_code = 0
+    try:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        rc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True).wait()
+        with suppress(OSError):
+            os.set_blocking(slave, False)
+        rem_buf = drain(slave, 0)
+        meta = json.dumps({"rc": rc, "remaining_input": rem_buf.decode("utf-8", errors="replace")}).encode("utf-8")
+        view = memoryview(meta)
+        while view:
+            view = view[os.write(rem_w, view):]
+    except Exception as exc:
+        with suppress(OSError):
+            os.write(rem_w, json.dumps({"error": repr(exc)}).encode("utf-8"))
+        exit_code = 1
+    finally:
+        close_quiet(rem_w)
+        with suppress(OSError):
+            os.read(ack_r, 1)
+        close_quiet(ack_r, slave)
+        os._exit(exit_code)
 
-proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=preexec, close_fds=True)
-os.close(slave)
-
-buf = bytearray()
-timed_out = False
+close_quiet(slave, rem_w, ack_r)
+buf, meta_buf, timed_out, master_open = bytearray(), bytearray(), False, True
 deadline = time.monotonic() + 20.0
 while True:
     rem = deadline - time.monotonic()
     if rem <= 0:
         timed_out = True
-        proc.kill()
+        for fn in (os.killpg, os.kill):
+            with suppress(OSError):
+                fn(sess_pid, signal.SIGKILL)
         break
-    r, _, _ = select.select([master], [], [], min(0.05, rem))
+    watch = ([master] if master_open else []) + [rem_r]
+    r, _, _ = select.select(watch, [], [], min(0.05, rem))
     if master in r:
         try:
             chunk = os.read(master, 4096)
         except OSError:
-            break
+            chunk = b""
+        if chunk:
+            buf.extend(chunk)
+        else:
+            master_open = False
+    if rem_r in r:
+        chunk = os.read(rem_r, 4096)
         if not chunk:
             break
-        buf.extend(chunk)
-    elif proc.poll() is not None:
-        break
+        meta_buf.extend(chunk)
 
-while True:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if master not in r:
-        break
-    try:
-        chunk = os.read(master, 4096)
-    except OSError:
-        break
-    if not chunk:
-        break
-    buf.extend(chunk)
-
-rc = proc.wait(timeout=5)
-flags = fcntl.fcntl(keep_slave, fcntl.F_GETFL)
-fcntl.fcntl(keep_slave, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-rem_buf = bytearray()
-while True:
-    try:
-        chunk = os.read(keep_slave, 4096)
-    except OSError:
-        break
-    if not chunk:
-        break
-    rem_buf.extend(chunk)
-
-os.close(keep_slave)
-os.close(master)
-payload = {
+if not timed_out and master_open:
+    buf.extend(drain(master, 0.05))
+close_quiet(ack_w, rem_r)
+os.waitpid(sess_pid, 0)
+close_quiet(master)
+meta = json.loads(meta_buf.decode("utf-8")) if meta_buf else {"rc": -9, "remaining_input": ""}
+if "error" in meta:
+    sys.stderr.write(meta["error"] + "\n")
+    sys.exit(1)
+rc = meta["rc"]
+sys.stdout.write(json.dumps({
     "output": buf.decode("utf-8", errors="replace"),
-    "remaining_input": rem_buf.decode("utf-8", errors="replace"),
+    "remaining_input": meta["remaining_input"],
     "code": rc if rc >= 0 else 128 - rc,
     "timed_out": timed_out,
-}
-sys.stdout.write(json.dumps(payload))
+}))
 sys.stdout.flush()
 `
 	pyArgs := append([]string{"-c", script, prequeued}, argv...)
