@@ -86,13 +86,17 @@ func (rc *playbookRunContext) waitRetryDelay(ctx context.Context, delayOpt algeb
 func (rc *playbookRunContext) dispatchStepAction(ctx context.Context, target TargetNode, step playbook.Step, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
 	switch act := step.Action().(type) {
 	case *playbook.StepShell:
-		return rc.runShellAction(ctx, target, act, nodeEmitter)
+		out, err := rc.runShellAction(ctx, target, act, nodeEmitter)
+		return autoplan.MapOutcomeToStepStatus(out, err, playbook.StepStatusChanged)
 	case *playbook.StepScript:
-		return rc.runScriptAction(ctx, target, act, nodeEmitter)
+		out, err := rc.runScriptAction(ctx, target, act, nodeEmitter)
+		return autoplan.MapOutcomeToStepStatus(out, err, playbook.StepStatusChanged)
 	case *playbook.StepCopy:
-		return rc.runCopyAction(ctx, target, act)
+		out, err := rc.runCopyAction(ctx, target, act)
+		return autoplan.MapOutcomeToStepStatus(out, err, playbook.StepStatusChanged)
 	case *playbook.StepTemplate:
-		return rc.runTemplateAction(ctx, target, act)
+		out, err := rc.runTemplateAction(ctx, target, act)
+		return autoplan.MapOutcomeToStepStatus(out, err, playbook.StepStatusChanged)
 	case *playbook.StepEnsure:
 		return rc.runEnsureAction(ctx, target, step.ID(), act, nodeEmitter)
 	default:
@@ -100,24 +104,24 @@ func (rc *playbookRunContext) dispatchStepAction(ctx context.Context, target Tar
 	}
 }
 
-func (rc *playbookRunContext) runShellAction(ctx context.Context, target TargetNode, act *playbook.StepShell, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) runShellAction(ctx context.Context, target TargetNode, act *playbook.StepShell, nodeEmitter *autoplan.StreamEmitter) (execution.ExecutionOutcome, error) {
 	prof := autoplan.ResolvePlaybookProfile(rc.prep.cliProfile, act.Profile(), rc.prep.settingsProfile, target.defaultProfile, rc.prep.globalProfile)
 	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
 		Kind: execution.PlanKindCommand, Profile: prof,
 		Command: act.Command(), WorkDir: act.WorkDir(), Env: act.Env(), Timeout: act.Timeout(),
 	})
 	if err != nil {
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_shell_plan", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_shell_plan", err), err
 	}
 	privOpt := autoplan.ResolveEffectivePrivilege(rc.prep.cliPrivilege, act.Privilege(), rc.prep.settingsPrivilege, target.privilege)
-	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter, playbook.StepStatusChanged)
+	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter)
 }
 
-func (rc *playbookRunContext) runScriptAction(ctx context.Context, target TargetNode, act *playbook.StepScript, nodeEmitter *autoplan.StreamEmitter) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) runScriptAction(ctx context.Context, target TargetNode, act *playbook.StepScript, nodeEmitter *autoplan.StreamEmitter) (execution.ExecutionOutcome, error) {
 	raw, ok := rc.sources[autoplan.SourceCacheKey(act.Source(), act.SymlinkPolicy())]
 	if !ok {
 		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoSnapshotMissing, domi18n.Str("kind", "script"), domi18n.BoundStr("source", act.Source().String()))
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_script", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_script", err), err
 	}
 	prof := autoplan.ResolveScriptProfile(rc.prep.cliProfile, act.Profile(), rc.prep.settingsProfile, target.defaultProfile, rc.prep.globalProfile)
 	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
@@ -125,10 +129,10 @@ func (rc *playbookRunContext) runScriptAction(ctx context.Context, target Target
 		Argv: act.Args(), WorkDir: act.WorkDir(), Env: act.Env(), Timeout: act.Timeout(),
 	})
 	if err != nil {
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_script_plan", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_script_plan", err), err
 	}
 	privOpt := autoplan.ResolveEffectivePrivilege(rc.prep.cliPrivilege, act.Privilege(), rc.prep.settingsPrivilege, target.privilege)
-	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter, playbook.StepStatusChanged)
+	return rc.runCommandPlanForStep(ctx, target, cmdPlan, privOpt, nodeEmitter)
 }
 
 func (rc *playbookRunContext) runCommandPlanForStep(
@@ -137,55 +141,49 @@ func (rc *playbookRunContext) runCommandPlanForStep(
 	cmdPlan execution.CommandPlan,
 	privOpt algebraic.Option[inventory.PrivilegePolicy],
 	nodeEmitter *autoplan.StreamEmitter,
-	successStatus playbook.StepStatus,
-) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+) (execution.ExecutionOutcome, error) {
 	execCtx, cancel := autoplan.ApplyOptionalTimeout(ctx, cmdPlan.Timeout())
 	defer cancel()
 	outW := autoplan.NewBoundedCaptureWriter(execCtx, nodeEmitter, events.OutputStreamStdout, cmdPlan.MaxOutputBytes())
 	errW := autoplan.NewBoundedCaptureWriter(execCtx, nodeEmitter, events.OutputStreamStderr, cmdPlan.MaxOutputBytes())
-	var outcome execution.ExecutionOutcome
-	var execErr error
 	if priv, ok := privOpt.Get(); ok && autoplan.HasActivePrivilege(privOpt) {
-		outcome, execErr = rc.execPrivilegedCommandWithLease(execCtx, target, cmdPlan, priv, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
-	} else {
-		outcome, execErr = rc.svc.execCommandWithLease(execCtx, target.plan, cmdPlan, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
+		return rc.execPrivilegedCommandWithLease(execCtx, target, cmdPlan, priv, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
 	}
-	return autoplan.MapOutcomeToStepStatus(outcome, execErr, successStatus)
+	return rc.svc.execCommandWithLease(execCtx, target.plan, cmdPlan, rc.authBinding, rc.svc.enforceStrictPaths(), outW, errW)
 }
 
-func (rc *playbookRunContext) runCopyAction(ctx context.Context, target TargetNode, act *playbook.StepCopy) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) runCopyAction(ctx context.Context, target TargetNode, act *playbook.StepCopy) (execution.ExecutionOutcome, error) {
 	payload, ok := rc.sources[autoplan.SourceCacheKey(act.Source(), act.SymlinkPolicy())]
 	if !ok {
 		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoSnapshotMissing, domi18n.Str("kind", "copy"), domi18n.BoundStr("source", act.Source().String()))
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_copy_source", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_copy_source", err), err
 	}
 	return rc.writeRemoteStepPayload(ctx, target, act.Dest(), act.Mode(), act.Overwrite(), act.Atomic(), payload)
 }
 
-func (rc *playbookRunContext) runTemplateAction(ctx context.Context, target TargetNode, act *playbook.StepTemplate) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) runTemplateAction(ctx context.Context, target TargetNode, act *playbook.StepTemplate) (execution.ExecutionOutcome, error) {
 	rawTmpl, ok := rc.sources[autoplan.SourceCacheKey(act.Source(), act.SymlinkPolicy())]
 	if !ok {
 		err := domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoSnapshotMissing, domi18n.Str("kind", "template"), domi18n.BoundStr("source", act.Source().String()))
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_template_source", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "missing_template_source", err), err
 	}
 	rendered, err := autoplan.RenderPlaybookTemplate(string(rawTmpl), autoplan.MergeStringMaps(rc.prep.vars, act.Vars()), rc.svc.maxTemplateBytes)
 	if err != nil {
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "template_render_failed", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "template_render_failed", err), err
 	}
 	return rc.writeRemoteStepPayload(ctx, target, act.Dest(), act.Mode(), act.Overwrite(), act.Atomic(), rendered)
 }
 
-func (rc *playbookRunContext) writeRemoteStepPayload(ctx context.Context, target TargetNode, dest pathalg.RemotePath, modeOpt algebraic.Option[playbook.FileMode], overwrite, atomicWrite bool, payload []byte) (playbook.StepStatus, execution.ExecutionOutcome, string) {
+func (rc *playbookRunContext) writeRemoteStepPayload(ctx context.Context, target TargetNode, dest pathalg.RemotePath, modeOpt algebraic.Option[playbook.FileMode], overwrite, atomicWrite bool, payload []byte) (execution.ExecutionOutcome, error) {
 	perm, err := autoplan.ResolveStepFilePerm(modeOpt)
 	if err != nil {
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_file_mode", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_file_mode", err), err
 	}
 	writeSpec, err := ports.NewRemoteWriteSpec(ports.RemoteWriteSpecInput{Perm: perm, NoClobber: !overwrite, AtomicRename: atomicWrite})
 	if err != nil {
-		return playbook.StepStatusFailed, autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_write_spec", err), err.Error()
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_write_spec", err), err
 	}
-	outcome, writeErr := rc.execRemoteWriteWithLease(ctx, target.plan, dest, writeSpec, payload)
-	return autoplan.MapOutcomeToStepStatus(outcome, writeErr, playbook.StepStatusChanged)
+	return rc.execRemoteWriteWithLease(ctx, target.plan, dest, writeSpec, payload)
 }
 
 // execRemoteWriteWithLease 在 pool.WithLease 作用域内校验远端目标未漂移出授权范围后写入远端文件，

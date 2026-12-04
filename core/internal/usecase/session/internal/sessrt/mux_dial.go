@@ -130,6 +130,45 @@ func PrepareSessionMuxOrPlan(
 	return nil, connPlan, nil
 }
 
+// PreparePrivilegedStreamTransport 在提权交互/Raw-TTY 模式下执行原生 OpenSSH ControlMaster 兼容预检：
+// 若被动附着命中 DirectTTYRemoteSession（UsesDirectNativeTTY==true），ControlMaster=auto/autoask 关闭 muxConn
+// 并经 WithoutLeafControlPolicy 回退至独立池租约；显式 ControlMaster=yes 或 -S 失败关闭返回 ports.ErrUnsupported。
+func PreparePrivilegedStreamTransport(
+	ctx context.Context,
+	muxPort ports.MuxSocketPort,
+	env ports.EnvPort,
+	interaction ports.InteractionPort,
+	connPlan plan.SealedConnectionPlan,
+	targetHop plan.HopSpec,
+	forwardAgent algebraic.Option[inventory.AgentSpec],
+	wantPTY bool,
+) (ports.TransportConn, plan.SealedConnectionPlan, error) {
+	muxConn, leasePlan, err := PrepareSessionMuxOrPlan(ctx, muxPort, env, interaction, connPlan, targetHop, forwardAgent)
+	if err != nil || muxConn == nil || !wantPTY {
+		return muxConn, leasePlan, err
+	}
+	sess, pErr := muxConn.OpenSession(ctx)
+	if pErr != nil {
+		_ = muxConn.Close()
+		return nil, connPlan, pErr
+	}
+	isDirect := ports.UsesDirectNativeTTY(sess)
+	_ = sess.Close()
+	if !isDirect {
+		return muxConn, leasePlan, nil
+	}
+	_ = muxConn.Close()
+	eff := targetHop.Transport().ControlPolicy().EffectiveMaster()
+	if eff == option.ControlMasterAuto || eff == option.ControlMasterAutoAsk {
+		directPlan, dErr := connPlan.WithoutLeafControlPolicy()
+		if dErr != nil {
+			return nil, connPlan, dErr
+		}
+		return nil, directPlan, nil
+	}
+	return nil, connPlan, domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessPrivDirectTTYUnsupported)
+}
+
 // DialVerifiedMuxConn 经 MuxSocketPort.DialMux 附着活跃 ControlMaster 并核验 (HopDigest, Endpoint) 与 ForwardAgent 兼容性。
 func DialVerifiedMuxConn(
 	ctx context.Context,

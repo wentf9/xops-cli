@@ -173,12 +173,13 @@ func spawnPostReadyStdinPump(
 
 func copyPostReadyStdin(ctx context.Context, dst io.WriteCloser, src io.Reader) error {
 	buf := make([]byte, copyChunkBytes)
+	cr, _ := src.(ports.ContextReader)
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		n, rErr := src.Read(buf)
-		if n > 0 {
+		n, rErr := readPostReadyStdinChunk(ctx, src, cr, buf)
+		if n > 0 && ctx.Err() == nil {
 			if _, wErr := dst.Write(buf[:n]); wErr != nil {
 				return nil
 			}
@@ -187,6 +188,13 @@ func copyPostReadyStdin(ctx context.Context, dst io.WriteCloser, src io.Reader) 
 			return nil
 		}
 	}
+}
+
+func readPostReadyStdinChunk(ctx context.Context, src io.Reader, cr ports.ContextReader, buf []byte) (int, error) {
+	if cr != nil {
+		return cr.ReadContext(ctx, buf)
+	}
+	return src.Read(buf)
 }
 
 func (e *Escalator) startHandshakeTimer() (<-chan time.Time, func()) {

@@ -123,6 +123,9 @@ func finalizeExecArgs(st execParseState) (ExecArgs, error) {
 	if err := finalizeExecShellOrCommand(&st, commandArgs); err != nil {
 		return ExecArgs{}, err
 	}
+	if st.out.Common.JSON && IsRequestTTYEnabled(st.out.RequestTTY) {
+		return ExecArgs{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "exec"))
+	}
 	priv, err := clikit.FinalizePrivilegeFlags(st.out.Privilege)
 	if err != nil {
 		return ExecArgs{}, err

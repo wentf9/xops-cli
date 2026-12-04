@@ -121,7 +121,7 @@ func (s *Service) Interactive(ctx context.Context, req InteractiveRequest) (exec
 		escapeChar: req.EscapeChar, escapeHelpText: req.EscapeHelpText,
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent, explicitForwardAgent: req.ExplicitForwardAgent,
 		privilegePolicy: req.PrivilegePolicy, privilegeTargetUser: req.PrivilegeTargetUser,
-		privilegePasswordRef: req.PasswordRef, promptPassword: req.PromptPassword, privilegeTimeout: req.PrivilegeTimeout,
+		privilegePasswordRef: req.PasswordRef, promptMode: req.PromptMode, privilegeTimeout: req.PrivilegeTimeout,
 		risk: req.Risk, approval: req.Approval, operationStream: req.OperationStream, summary: "interactive shell",
 	}
 	if resolved, streamPort, pErr := s.resolveInteractivePrivilege(spec); pErr != nil {

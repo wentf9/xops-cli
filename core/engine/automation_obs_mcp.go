@@ -28,7 +28,7 @@ func (e *Engine) BatchExec(ctx context.Context, req BatchExecRequest) (BatchExec
 			ExcludeNodes: req.ExcludeNodes, ExcludeTags: req.ExcludeTags,
 			Command: req.Command, ExecutionOverride: req.ExecutionOverride,
 			Privilege: req.Privilege, PrivilegeTargetUser: req.PrivilegeTargetUser,
-			PrivilegePasswordRef: req.PrivilegePasswordRef, PromptPrivilegePassword: req.PromptPrivilegePassword,
+			PrivilegePasswordRef: req.PrivilegePasswordRef, PrivilegePromptMode: req.PrivilegePromptMode,
 			Concurrency: req.Concurrency, MaxOutputBytes: req.MaxOutputBytes, OutputDir: req.OutputDir, FailFast: req.FailFast,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})
@@ -46,7 +46,7 @@ func (e *Engine) RunPlaybook(ctx context.Context, req PlaybookRequest) (Playbook
 			AllowDNSResolve: req.AllowDNSResolve, AllowAdHocRules: req.AllowAdHocRules,
 			DefaultProfile: req.DefaultProfile,
 			Privilege:      req.Privilege, PrivilegePasswordRef: req.PrivilegePasswordRef,
-			PrivilegeTargetUser: req.PrivilegeTargetUser, PromptPrivilegePassword: req.PromptPrivilegePassword,
+			PrivilegeTargetUser: req.PrivilegeTargetUser, PrivilegePromptMode: req.PrivilegePromptMode,
 			ScopedSourceRoot: req.ScopedSourceRoot, Concurrency: req.Concurrency, Timeout: req.Timeout, ExtraVars: req.ExtraVars,
 			Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream, NodeStreams: req.NodeStreams, NodeStreamFactory: req.NodeStreamFactory,
 		})

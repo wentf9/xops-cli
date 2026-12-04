@@ -6,13 +6,10 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessapi"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
-	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // RemoteSpillSpec / RemoteSpillResult / ExecSpillResult 重导出同租约远端输出落盘规格与结果。
@@ -92,7 +89,7 @@ func (s *Service) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExec
 	if err != nil {
 		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_spill_spec", err)}, err
 	}
-	gateReq, err := s.buildPrivilegedSpillGateReq(req, resolved, targetHop, nodeID)
+	gateReq, err := sesspriv.BuildPrivilegedSpillGateReq(s.cfg.Gate.Policy(), s.cfg.Pool, req, resolved, targetHop, nodeID)
 	if err != nil {
 		code := "invalid_binding"
 		if errors.Is(err, ErrEscalationScopeChanged) {
@@ -113,26 +110,4 @@ func (s *Service) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExec
 		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr)}, gateErr
 	}
 	return ExecSpillResult{Outcome: out, Spill: spillRes}, gateErr
-}
-
-func (s *Service) buildPrivilegedSpillGateReq(
-	req PrivilegeExecRequest,
-	resolved sesspriv.ResolvedPrivilegePlan,
-	targetHop plan.HopSpec,
-	nodeID string,
-) (gate.GateRequest[security.CapExecute], error) {
-	paths := append(append([]string(nil), req.Paths...), sesspriv.RemoteSpillLexicalPlaceholder)
-	recPaths := append(append([]string(nil), req.RecursivePaths...), sesspriv.RemoteSpillLexicalPlaceholder)
-	return sesspriv.BuildPrivilegeGateRequest(sesspriv.PrivilegeGateInput{
-		Policy: s.cfg.Gate.Policy(), Plan: req.Plan, Privilege: resolved.Concrete.OrElse(sessplan.ZeroVal[ports.PrivilegeRequest]()),
-		MethodLabel: resolved.MethodLabel, Command: resolved.Command, TargetUser: resolved.TargetUser, NonInteractive: resolved.NonInteractive,
-		PasswordRef: req.PasswordRef, PromptPassword: req.PromptPassword, PromptPattern: resolved.PromptPattern, PrivilegeTimeout: resolved.Timeout,
-		TargetHop: targetHop, NodeID: nodeID, Paths: paths, RecursivePaths: recPaths,
-		LexicalScope: req.LexicalScope, Risk: req.Risk, Canonicalize: req.Canonicalize,
-		WrapCanonicalize: func(baseBinding security.OperationBinding, inner gate.CanonicalizeFunc) gate.CanonicalizeFunc {
-			return sesspriv.MakeRemoteSpillCanonicalizer(s.cfg.Pool, req.Plan, baseBinding, inner)
-		},
-		Approval: req.Approval, Stream: req.OperationStream,
-		ExtraParams: map[string]string{"spill_mode": "remote_cache"},
-	})
 }

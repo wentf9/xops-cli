@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/privpass"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -20,7 +21,7 @@ type PrivilegeOptions struct {
 	Policy         algebraic.Option[inventory.PrivilegePolicy]
 	TargetUser     algebraic.Option[option.Username]
 	PasswordRef    algebraic.Option[secret.Ref]
-	PromptPassword bool
+	PromptMode     ports.PrivilegePromptMode
 	Timeout        algebraic.Option[algebraic.Duration]
 	SFTPServerPath algebraic.Option[pathalg.RemotePath]
 }
@@ -45,14 +46,36 @@ type ResolvedTransferPrivilege struct {
 	MethodLabel    string
 	NonInteractive bool
 	PasswordRef    algebraic.Option[secret.Ref]
-	PromptPassword bool
+	PromptMode     ports.PrivilegePromptMode
 }
 
-// ResolveTransferPrivilege 校验 SFTP 提权选项、限定 sudo/doas -n 与口令来源并构造不可变 PrivilegeStreamRequest。
+// ValidateTransferPrivilegeOptions 校验提权选项本身的纯语法与字段不变量（不检查运行时出站端口依赖），
+// 供批量操作在请求级默认策略可能被全部目标覆写时做前置校验；每个实际生效目标仍须经 ResolveTransferPrivilege 验证端口就绪。
+func ValidateTransferPrivilegeOptions(priv PrivilegeOptions) error {
+	_, err := parseTransferPrivilege(priv)
+	return err
+}
+
+// ResolveTransferPrivilege 校验 SFTP 提权选项、限定 sudo/doas -n 与口令来源并构造不可变 PrivilegeStreamRequest，
+// 同时验证运行期所需出站端口（PrivilegedRemoteFSPort/SecretVault/InteractionPort）均已就绪。
 func ResolveTransferPrivilege(pp PrivilegePorts, priv PrivilegeOptions) (ResolvedTransferPrivilege, error) {
+	resolved, err := parseTransferPrivilege(priv)
+	if err != nil || !resolved.Active {
+		return resolved, err
+	}
+	if err := validateTransferPrivilegePorts(pp, resolved); err != nil {
+		return ResolvedTransferPrivilege{}, err
+	}
+	return resolved, nil
+}
+
+func parseTransferPrivilege(priv PrivilegeOptions) (ResolvedTransferPrivilege, error) {
+	if !priv.PromptMode.IsZero() && !priv.PromptMode.IsValid() {
+		return ResolvedTransferPrivilege{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Privilege.PromptMode"))
+	}
 	pol, hasPol := priv.Policy.Get()
 	if !hasPol {
-		if priv.TargetUser.IsSome() || priv.PasswordRef.IsSome() || priv.PromptPassword || priv.Timeout.IsSome() || priv.SFTPServerPath.IsSome() {
+		if priv.TargetUser.IsSome() || priv.PasswordRef.IsSome() || priv.PromptMode == ports.PrivilegePromptForce || priv.Timeout.IsSome() || priv.SFTPServerPath.IsSome() {
 			return ResolvedTransferPrivilege{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "Privilege.Policy"))
 		}
 		return ResolvedTransferPrivilege{}, nil
@@ -61,23 +84,20 @@ func ResolveTransferPrivilege(pp PrivilegePorts, priv PrivilegeOptions) (Resolve
 		return ResolvedTransferPrivilege{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "Privilege.Policy"))
 	}
 	if pol.Method() == inventory.PrivilegePolicyNone {
-		if priv.PasswordRef.IsSome() || priv.PromptPassword {
+		if priv.PasswordRef.IsSome() || priv.PromptMode == ports.PrivilegePromptForce {
 			return ResolvedTransferPrivilege{}, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_password_source"))
 		}
 		return ResolvedTransferPrivilege{}, nil
 	}
-	return resolveActiveTransferPrivilege(pp, priv, pol)
+	return parseActiveTransferPrivilege(priv, pol)
 }
 
-func resolveActiveTransferPrivilege(pp PrivilegePorts, priv PrivilegeOptions, pol inventory.PrivilegePolicy) (ResolvedTransferPrivilege, error) {
-	if pp.PrivRemoteFS == nil {
-		return ResolvedTransferPrivilege{}, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "PrivilegedRemoteFSPort"))
-	}
+func parseActiveTransferPrivilege(priv PrivilegeOptions, pol inventory.PrivilegePolicy) (ResolvedTransferPrivilege, error) {
 	method, err := mapSFTPPrivilegeMethod(pol)
 	if err != nil {
 		return ResolvedTransferPrivilege{}, err
 	}
-	if err := validateTransferSecretSource(pp, priv, pol.NonInteractive()); err != nil {
+	if err := validateTransferSecretSourceSyntax(priv, pol.NonInteractive()); err != nil {
 		return ResolvedTransferPrivilege{}, err
 	}
 	streamReq, err := ports.NewPrivilegeStreamRequest(ports.PrivilegeStreamRequestSpec{
@@ -89,7 +109,7 @@ func resolveActiveTransferPrivilege(pp PrivilegePorts, priv PrivilegeOptions, po
 	}
 	return ResolvedTransferPrivilege{
 		Active: true, StreamReq: streamReq, MethodLabel: method.String(),
-		NonInteractive: pol.NonInteractive(), PasswordRef: priv.PasswordRef, PromptPassword: priv.PromptPassword,
+		NonInteractive: pol.NonInteractive(), PasswordRef: priv.PasswordRef, PromptMode: priv.PromptMode.Effective(),
 	}, nil
 }
 
@@ -109,50 +129,30 @@ func mapSFTPPrivilegeMethod(pol inventory.PrivilegePolicy) (ports.PrivilegeMetho
 	}
 }
 
-func validateTransferSecretSource(pp PrivilegePorts, priv PrivilegeOptions, nonInteractive bool) error {
+func validateTransferSecretSourceSyntax(priv PrivilegeOptions, nonInteractive bool) error {
 	ref, hasRef := priv.PasswordRef.Get()
-	if (hasRef && !ref.IsValid()) || (hasRef && priv.PromptPassword) || (priv.PromptPassword && nonInteractive) {
+	forcePrompt := priv.PromptMode == ports.PrivilegePromptForce
+	if (hasRef && !ref.IsValid()) || (hasRef && forcePrompt) || (forcePrompt && nonInteractive) {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_password_source"))
-	}
-	if nonInteractive {
-		return nil
-	}
-	if hasRef && pp.Vault == nil {
-		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
-	}
-	if !hasRef && priv.PromptPassword && (pp.Interaction == nil || !pp.Interaction.CanInteract()) {
-		return domi18n.EF(ports.ErrInteractionUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InteractionPort"))
 	}
 	return nil
 }
 
-// WithTransferPrivilegePassword 在 pool.WithLease 之外借用提权口令 *secret.SecretBox（0 明文消费，杜绝 LeaseScope 泄漏）。
-//
-//xops:syncclosure
-//xops:borrowed
-func WithTransferPrivilegePassword(
-	ctx context.Context,
-	pp PrivilegePorts,
-	resolved ResolvedTransferPrivilege,
-	nodeID string,
-	fn func(passBox *secret.SecretBox) error,
-) error {
-	if !resolved.Active || resolved.NonInteractive || (!resolved.PasswordRef.IsSome() && !resolved.PromptPassword) {
-		return fn(nil)
+func validateTransferPrivilegePorts(pp PrivilegePorts, resolved ResolvedTransferPrivilege) error {
+	if pp.PrivRemoteFS == nil {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "PrivilegedRemoteFSPort"))
 	}
-	if ref, hasRef := resolved.PasswordRef.Get(); hasRef {
-		return pp.Vault.WithSecret(ctx, ref, func(box *secret.SecretBox) error { return fn(box) })
+	if resolved.NonInteractive {
+		return nil
 	}
-	tMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeTitle)
-	bMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeBody, domi18n.BoundStr("method", resolved.MethodLabel), domi18n.BoundStr("node", nodeID))
-	promptReq, err := ports.NewSecretPromptRequest(ports.SecretPromptRequestSpec{
-		Title: tMsg.Canonical(), Prompt: bMsg.Canonical(), Subject: nodeID,
-		TitleMessage: algebraic.Some(tMsg), BodyMessage: algebraic.Some(bMsg),
-	})
-	if err != nil {
-		return err
+	hasRef := resolved.PasswordRef.IsSome()
+	if hasRef && pp.Vault == nil {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
 	}
-	return pp.Interaction.PromptSecret(ctx, promptReq, func(box *secret.SecretBox) error { return fn(box) })
+	if !hasRef && resolved.PromptMode == ports.PrivilegePromptForce && (pp.Interaction == nil || !pp.Interaction.CanInteract()) {
+		return domi18n.EF(ports.ErrInteractionUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InteractionPort"))
+	}
+	return nil
 }
 
 // OpenRemoteFSOnLease 在已借用连接池租约上按提权配置打开常规或提权 RemoteFSPort。
@@ -179,7 +179,8 @@ func OpenRemoteFSOnLease(
 	return privRemoteFS.WithPrivilegedRemoteFS(ctx, lease, resolved.StreamReq, passBox, fn)
 }
 
-// WithResolvedRemoteFS 在租约外按需借用提权口令并在池租约内打开对应 RemoteFSPort。
+// WithResolvedRemoteFS 在租约外按需借用提权口令（含 sudo/doas 登录密码自动复用与按需交互提示），
+// 并在池租约内打开对应 RemoteFSPort。
 //
 //xops:syncclosure
 func WithResolvedRemoteFS(
@@ -191,15 +192,58 @@ func WithResolvedRemoteFS(
 	nodeID string,
 	fn func(context.Context, ports.RemoteFSPort) error,
 ) error {
+	return WithResolvedRemoteFSPolicy(ctx, p, pp, connPlan, resolved, nodeID, false, fn).Err
+}
+
+// WithResolvedRemoteFSPolicy 在租约外按统一提权口令策略打开常规或提权 RemoteFSPort，
+// 并返回 privpass.ExecuteResult[struct{}] 供批量上传（并发与异构顺序非强制阶段）识别需主协程延迟交互提示的目标。
+//
+//xops:syncclosure
+func WithResolvedRemoteFSPolicy(
+	ctx context.Context,
+	p *pool.Pool,
+	pp PrivilegePorts,
+	connPlan plan.SealedConnectionPlan,
+	resolved ResolvedTransferPrivilege,
+	nodeID string,
+	deferPrompt bool,
+	fn func(context.Context, ports.RemoteFSPort) error,
+) privpass.ExecuteResult[struct{}] {
 	if !resolved.Active {
-		return p.WithLease(ctx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
+		err := p.WithLease(ctx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
 			return OpenRemoteFSOnLease(leaseCtx, pp.PrivRemoteFS, lease, resolved, nil, fn)
 		})
+		return privpass.ExecuteResult[struct{}]{Err: err, ErrFromAttempt: true}
 	}
-	return WithTransferPrivilegePassword(ctx, pp, resolved, nodeID, func(passBox *secret.SecretBox) error {
-		return p.WithLease(ctx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
-			return OpenRemoteFSOnLease(leaseCtx, pp.PrivRemoteFS, lease, resolved, passBox, fn)
+	targetHop, _ := connPlan.Target()
+	method := resolved.StreamReq.Method()
+	spec := privpass.Spec{
+		Sources: privpass.CredentialSources{
+			RequestRef: resolved.PasswordRef,
+			PromptMode: resolved.PromptMode,
+			TargetHop:  targetHop,
+		},
+		NonInteractive:     resolved.NonInteractive,
+		AllowLoginFallback: privpass.MethodAllowsLoginFallback(method),
+		DeferPrompt:        deferPrompt,
+		MethodLabel:        resolved.MethodLabel,
+		NodeID:             nodeID,
+		Vault:              pp.Vault,
+		Interaction:        pp.Interaction,
+	}
+	return privpass.Execute[struct{}](ctx, spec, func(passBox *secret.SecretBox, in privpass.AttemptInput) privpass.AttemptResult[struct{}] {
+		var effBox *secret.SecretBox
+		if privpass.ShouldUseBoxForMethod(method, in.LoginFallbackOnly) {
+			effBox = passBox
+		}
+		var enteredFn bool
+		err := p.WithLease(ctx, connPlan, func(leaseCtx context.Context, lease *pool.Lease) error {
+			return OpenRemoteFSOnLease(leaseCtx, pp.PrivRemoteFS, lease, resolved, effBox, func(rfsCtx context.Context, rfs ports.RemoteFSPort) error {
+				enteredFn = true
+				return fn(rfsCtx, rfs)
+			})
 		})
+		return privpass.AttemptResult[struct{}]{ProbedMethod: method, Unretryable: enteredFn, Err: err}
 	})
 }
 
@@ -221,7 +265,7 @@ func AppendPrivilegeBindingParams(params map[string]string, prefix string, priv 
 		passRef = "ref:" + ref.String()
 	}
 	params[prefix+"privilege_password_ref"] = passRef
-	params[prefix+"privilege_prompt_password"] = strconv.FormatBool(priv.PromptPassword)
+	params[prefix+"privilege_prompt_mode"] = priv.PromptMode.BindingString()
 	if sp, ok := priv.SFTPServerPath.Get(); ok && sp.IsValid() {
 		params[prefix+"sftp_server_path"] = sp.String()
 	}

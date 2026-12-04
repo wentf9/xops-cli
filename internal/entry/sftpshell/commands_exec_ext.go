@@ -69,7 +69,7 @@ func (s *Shell) cmdRemoteShell(ctx context.Context, args []string) error {
 		req.PrivilegePolicy = s.privilege.Policy
 		req.PrivilegeTargetUser = s.privilege.TargetUser
 		req.PasswordRef = s.privilege.PasswordRef
-		req.PromptPassword = s.privilege.PromptPassword
+		req.PromptMode = s.privilege.PromptMode
 		req.PrivilegeTimeout = s.privilege.Timeout
 	}
 	outcome, err := ext.InteractiveSSH(ctx, req)
@@ -104,17 +104,17 @@ func (s *Shell) cmdRemoteExec(ctx context.Context, args []string) error {
 			return cErr
 		}
 		outcome, eErr := ext.ExecPrivileged(ctx, engine.PrivilegeExecRequest{
-			RemoteCall:     s.remoteCall(nil),
-			Policy:         s.privilege.Policy,
-			Command:        algebraic.Some(cp),
-			TargetUser:     s.privilege.TargetUser,
-			Timeout:        s.privilege.Timeout,
-			PasswordRef:    s.privilege.PasswordRef,
-			PromptPassword: s.privilege.PromptPassword,
-			Stdin:          nil,
-			Stdout:         s.stdout,
-			Stderr:         s.stderr,
-			RequestTTY:     engine.RequestTTYNo,
+			RemoteCall:  s.remoteCall(nil),
+			Policy:      s.privilege.Policy,
+			Command:     algebraic.Some(cp),
+			TargetUser:  s.privilege.TargetUser,
+			Timeout:     s.privilege.Timeout,
+			PasswordRef: s.privilege.PasswordRef,
+			PromptMode:  s.privilege.PromptMode,
+			Stdin:       nil,
+			Stdout:      s.stdout,
+			Stderr:      s.stderr,
+			RequestTTY:  engine.RequestTTYNo,
 		})
 		if eErr != nil {
 			return eErr

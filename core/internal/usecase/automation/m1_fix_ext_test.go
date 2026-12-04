@@ -103,7 +103,7 @@ func TestAutomation_MultiArgArgvAndStepScriptSourceBypassBlocked(t *testing.T) {
 }
 
 // TestPlaybook_PrivilegeApprovalBindingTamperRejected 验证 buildPlaybookBinding 全维度提权审批防篡改：
-// Round-1 批准 target_user=app + refA 后，Round-2 篡改为 target_user=root / None / refB / PromptPassword / 节点提权策略变更均确定性拒绝。
+// Round-1 批准 target_user=app + refA 后，Round-2 篡改为 target_user=root / None / refB / PrivilegePromptMode / 节点提权策略变更均确定性拒绝。
 func TestPlaybook_PrivilegeApprovalBindingTamperRejected(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	simEsc := sim.NewSimPrivilegeEscalator()
@@ -176,6 +176,16 @@ func TestPlaybook_PrivilegeApprovalBindingTamperRejected(t *testing.T) {
 				return automation.PlaybookRequest{
 					Playbook: pb, Targets: []automation.TargetNode{nodeSudo},
 					PrivilegeTargetUser: algebraic.Some(userApp), PrivilegePasswordRef: algebraic.Some(refB), Approval: algebraic.Some(sub),
+				}
+			},
+		},
+		{
+			name: "prompt_mode_mutated",
+			req: func(sub gate.ApprovalSubmission) automation.PlaybookRequest {
+				return automation.PlaybookRequest{
+					Playbook: pb, Targets: []automation.TargetNode{nodeSudo},
+					PrivilegeTargetUser: algebraic.Some(userApp), PrivilegePasswordRef: algebraic.Some(refA),
+					PrivilegePromptMode: ports.PrivilegePromptDeny, Approval: algebraic.Some(sub),
 				}
 			},
 		},

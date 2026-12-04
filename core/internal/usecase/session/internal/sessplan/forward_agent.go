@@ -1,6 +1,8 @@
 package sessplan
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -79,6 +81,32 @@ func IsDefaultAgentSpec(spec inventory.AgentSpec) bool {
 func IsCustomAgentSpec(opt algebraic.Option[inventory.AgentSpec]) bool {
 	ag, ok := opt.Get()
 	return ok && ag.IsValid() && !IsDefaultAgentSpec(ag)
+}
+
+// IsDisabledAgentSpec 报告 AgentSpec 是否为禁用占位关键字（"none"，大小写不敏感）。
+func IsDisabledAgentSpec(spec inventory.AgentSpec) bool {
+	return spec.IsValid() && strings.EqualFold(strings.TrimSpace(spec.String()), "none")
+}
+
+// AppendForwardAgentParams 将启用态 SSH Agent 转发及其目标套接字身份写入 OperationBinding.Parameters：
+// 禁用或无效规格不写入键；默认环境代理记 forward_agent_socket="default"；
+// 自定义套接字路径记 forward_agent_socket="sha256:<hex>"（零本地路径明文泄露），
+// 确保 None、default、/sockA、/sockB 的 OperationBinding.Digest() 严格互异，防止 Round-2 审批重放。
+func AppendForwardAgentParams(params map[string]string, agent algebraic.Option[inventory.AgentSpec]) {
+	if params == nil {
+		return
+	}
+	fa, ok := agent.Get()
+	if !ok || !fa.IsValid() || IsDisabledAgentSpec(fa) {
+		return
+	}
+	params["forward_agent"] = "enabled"
+	if IsDefaultAgentSpec(fa) {
+		params["forward_agent_socket"] = "default"
+		return
+	}
+	sum := sha256.Sum256([]byte(fa.String()))
+	params["forward_agent_socket"] = "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // ResolveHopDefaultForwardAgent 基于密封跳板的 TransportPolicySpec 推导默认 Agent 转发规格，

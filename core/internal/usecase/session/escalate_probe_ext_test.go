@@ -320,11 +320,11 @@ func TestSessionExecPrivileged_MethodsVaultAndInteractivePassword(t *testing.T) 
 		t.Fatalf("锁定凭据库期望 ErrVaultLocked，实际=%v", err)
 	}
 
-	// 3. su + 交互式 PromptPassword 成功；doas + NonInteractive 跳过口令借用。
+	// 3. su + 交互式 PromptMode=Force 成功；doas + NonInteractive 跳过口令借用。
 	rig.interaction.SetReplies("", []byte("s3cr3t-pass"))
 	out, err = rig.svc.ExecPrivileged(context.Background(), ucsess.PrivilegeExecRequest{
 		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSu, "whoami", "postgres", false),
-		PromptPassword: true,
+		PromptMode: ports.PrivilegePromptForce,
 	})
 	if err != nil {
 		t.Fatalf("ExecPrivileged(su+prompt): %v", err)
@@ -348,14 +348,31 @@ func assertPrivilegeConflictRejections(t *testing.T, rig *fullSessionRig, pl pla
 	t.Helper()
 	if _, err := rig.svc.ExecPrivileged(context.Background(), ucsess.PrivilegeExecRequest{
 		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "", false),
-		PasswordRef: algebraic.Some(goodRef), PromptPassword: true,
+		PasswordRef: algebraic.Some(goodRef), PromptMode: ports.PrivilegePromptForce,
 	}); !errors.Is(err, ucsess.ErrInvalidRequest) {
-		t.Fatalf("PasswordRef+PromptPassword 期望 ErrInvalidRequest，实际=%v", err)
+		t.Fatalf("PasswordRef+PrivilegePromptForce 期望 ErrInvalidRequest，实际=%v", err)
 	}
 	if _, err := rig.svc.ExecPrivileged(context.Background(), ucsess.PrivilegeExecRequest{
-		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "", true), PromptPassword: true,
+		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "", true), PromptMode: ports.PrivilegePromptForce,
 	}); !errors.Is(err, ucsess.ErrInvalidRequest) {
-		t.Fatalf("NonInteractive+PromptPassword 期望 ErrInvalidRequest，实际=%v", err)
+		t.Fatalf("NonInteractive+PrivilegePromptForce 期望 ErrInvalidRequest，实际=%v", err)
+	}
+	// PrivilegePromptDeny 允许与 NonInteractive、PasswordRef 或空口令任意组合。
+	if outDeny, err := rig.svc.ExecPrivileged(context.Background(), ucsess.PrivilegeExecRequest{
+		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodDoas, "uname", "", true),
+		PasswordRef: algebraic.Some(goodRef), PromptMode: ports.PrivilegePromptDeny,
+	}); err != nil {
+		t.Fatalf("NonInteractive+PasswordRef+PrivilegePromptDeny 应允许执行，实际=%v", err)
+	} else {
+		assertSucceededOutcome(t, outDeny)
+	}
+	if outDenyEmpty, err := rig.svc.ExecPrivileged(context.Background(), ucsess.PrivilegeExecRequest{
+		Plan: pl, Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "", false),
+		PromptMode: ports.PrivilegePromptDeny,
+	}); err != nil {
+		t.Fatalf("空凭据+PrivilegePromptDeny（免密主机）应允许执行，实际=%v", err)
+	} else {
+		assertSucceededOutcome(t, outDenyEmpty)
 	}
 	shProf, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
 		Dialect: algebraic.Some(execution.DialectPOSIX), Interpreter: execution.InterpreterSH, Login: execution.LoginModeInherit,

@@ -161,6 +161,15 @@ func takeOnceApproval(approval algebraic.Option[gate.ApprovalSubmission], consum
 	return approval
 }
 
+func mcpTransferCallBase(binding tools.TransferBinding, approval algebraic.Option[gate.ApprovalSubmission]) uctrans.CallBase {
+	return uctrans.CallBase{
+		Plan:      binding.Plan(),
+		NodeID:    binding.NodeID(),
+		Privilege: uctrans.PrivilegeOptions{PromptMode: ports.PrivilegePromptDeny},
+		Approval:  approval,
+	}
+}
+
 func (s *Server) writeOneUploadChunk(
 	r *http.Request,
 	binding tools.TransferBinding,
@@ -173,7 +182,7 @@ func (s *Server) writeOneUploadChunk(
 		return 0, fsm.TransferKindInvalid, ErrMessageTooLarge
 	}
 	chunkRes, err := s.registry.TransferService().WriteTransferChunk(r.Context(), uctrans.WriteTransferChunkRequest{
-		CallBase: uctrans.CallBase{Plan: binding.Plan(), NodeID: binding.NodeID(), Approval: approval},
+		CallBase: mcpTransferCallBase(binding, approval),
 		Handle:   binding.Handle(),
 		Offset:   offset,
 		Data:     chunk,
@@ -203,7 +212,7 @@ func (s *Server) maybeCommitHTTPUpload(
 		return false, algebraic.None[security.Digest](), lastState, nil
 	}
 	cRes, cErr := s.registry.TransferService().CommitTransfer(r.Context(), uctrans.CommitTransferRequest{
-		CallBase: uctrans.CallBase{Plan: binding.Plan(), NodeID: binding.NodeID(), Approval: approval},
+		CallBase: mcpTransferCallBase(binding, approval),
 		Handle:   binding.Handle(),
 	})
 	// 仅在 CommitTransfer 真正进入终态并释放槽位（cErr==nil 或 cRes.TransferID.IsValid()）或 Gate 已熔断时摘除绑定，
@@ -236,7 +245,7 @@ func (s *Server) handleHTTPStreamDownload(w http.ResponseWriter, r *http.Request
 	}
 	// 先探测实时状态：已在 Verifying（例如上次 GET 拉取完分片后因 CommitTransfer 挑战 428 返回）则跳过拉取直进 CommitTransfer；
 	// 拉取阶段恒传 Approval: None，严禁将 commit 审批回执错喂给 PullTransferChunk。
-	unapprovedBase := uctrans.CallBase{Plan: binding.Plan(), NodeID: binding.NodeID()}
+	unapprovedBase := mcpTransferCallBase(binding, algebraic.None[gate.ApprovalSubmission]())
 	snap, inspErr := s.registry.TransferService().InspectTransfer(r.Context(), uctrans.InspectTransferRequest{
 		CallBase:   unapprovedBase,
 		TransferID: binding.TransferID(),
@@ -252,7 +261,7 @@ func (s *Server) handleHTTPStreamDownload(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	commitBase := uctrans.CallBase{Plan: binding.Plan(), NodeID: binding.NodeID(), Approval: approvalOpt}
+	commitBase := mcpTransferCallBase(binding, approvalOpt)
 	commitRes, cErr := s.registry.TransferService().CommitTransfer(r.Context(), uctrans.CommitTransferRequest{
 		CallBase: commitBase,
 		Handle:   binding.Handle(),

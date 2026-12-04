@@ -33,4 +33,10 @@ func TestOutOfRangePortvalEnumsFailClosedWithoutPanic(t *testing.T) {
 	assertOutOfRangePortvalEnum(t, "VaultUnlockMode", VaultUnlockMode(99), VaultUnlockMode(255))
 	assertOutOfRangePortvalEnum(t, "PrivilegeMethod", PrivilegeMethod(99), PrivilegeMethod(255))
 	assertOutOfRangePortvalEnum(t, "PrivilegeStreamMode", PrivilegeStreamMode(99), PrivilegeStreamMode(255))
+	assertOutOfRangePortvalEnum(t, "PrivilegePromptMode", PrivilegePromptMode(99), PrivilegePromptMode(255))
+	for _, bad := range []PrivilegePromptMode{PrivilegePromptMode(99), PrivilegePromptMode(255)} {
+		if bad.IsZero() || bad.Effective() != PrivilegePromptDeny || bad.BindingString() != "deny" {
+			t.Fatalf("越界 PrivilegePromptMode(%d) 须 fail-closed 为 deny: eff=%v bind=%q", bad, bad.Effective(), bad.BindingString())
+		}
+	}
 }

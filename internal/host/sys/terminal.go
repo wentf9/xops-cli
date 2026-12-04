@@ -61,30 +61,25 @@ var (
 
 // NewSystemTerminal 构造绑定至当前进程 os.Stdin、os.Stdout 与可选 os.Stderr 的真实本机终端适配器。
 func NewSystemTerminal() *Terminal {
-	inter, _ := probeFileInteractive(os.Stdin, os.Stdout)
 	return &Terminal{
 		inFile:      os.Stdin,
 		outFile:     os.Stdout,
 		errFile:     os.Stderr,
-		interactive: inter,
+		interactive: probeFileInteractive(os.Stdin, os.Stdout),
 		isFileMode:  true,
 		valid:       true,
 	}
 }
 
-// NewFileTerminal 构造绑定至指定本机文件句柄（如独立 PTY 从端或控制台句柄）的终端适配器。
+// NewFileTerminal 构造绑定至指定本机文件句柄（如独立 PTY 从端、OS 管道或控制台句柄）的终端适配器。
 func NewFileTerminal(in, out *os.File) (*Terminal, error) {
 	if in == nil || out == nil {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostNilDependency, i18n.Str("field", "in/out"))
 	}
-	inter, err := probeFileInteractive(in, out)
-	if err != nil {
-		return nil, err
-	}
 	return &Terminal{
 		inFile:      in,
 		outFile:     out,
-		interactive: inter,
+		interactive: probeFileInteractive(in, out),
 		isFileMode:  true,
 		valid:       true,
 	}, nil
@@ -167,6 +162,107 @@ func (t *Terminal) WithNativeTTYFiles(ctx context.Context, fn func(stdin, stdout
 	runtime.KeepAlive(ttyOut)
 	runtime.KeepAlive(ttyErr)
 	return err
+}
+
+// WrapCancelableStdin 实现 ports.TerminalPort.WrapCancelableStdin：
+// 在同步作用域内将精确绑定于宿主可阻塞流式输入句柄（控制终端 TTY、OS 管道/FIFO 或套接字）的 src 包装为实现 ports.ContextReader 的可取消只读流（不切换 raw mode）；
+// 仅核验单端 inFile 类型（即便 stdout 重定向至管道亦精准生效），对 nil、普通磁盘文件、未绑定句柄或内存流零开销原样透传；
+// 退出前唤醒并等待全部在途读取收敛后再释放底层取消句柄。
+//
+//xops:syncclosure
+func (t *Terminal) WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(stdin io.Reader) error) error {
+	if err := t.checkCancelableStdinArgs(ctx, fn == nil); err != nil {
+		return err
+	}
+	if src == nil {
+		return fn(nil)
+	}
+	if t.shouldWrapCancelableFile(src) {
+		return t.wrapCancelableFile(ctx, fn)
+	}
+	if t.shouldWrapCancelableStream(src) {
+		return t.wrapCancelableStream(ctx, fn)
+	}
+	return fn(src)
+}
+
+func (t *Terminal) checkCancelableStdinArgs(ctx context.Context, fnNil bool) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if fnNil {
+		return ports.ErrNilCallback
+	}
+	if t == nil || !t.valid {
+		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostNotInitialized, i18n.Str("component", "Terminal"))
+	}
+	return ctx.Err()
+}
+
+func (t *Terminal) shouldWrapCancelableFile(src io.Reader) bool {
+	if !t.isFileMode || t.inFile == nil {
+		return false
+	}
+	f, ok := src.(*os.File)
+	return ok && f == t.inFile && isCancelableInputFileOS(t.inFile)
+}
+
+func (t *Terminal) shouldWrapCancelableStream(src io.Reader) bool {
+	if t.isFileMode || !t.interactive || t.streamIn == nil || t.unblockFn == nil {
+		return false
+	}
+	return sameReaderIdentity(src, t.streamIn)
+}
+
+func probeFileInteractive(in, out *os.File) bool {
+	return probeStreamFileTTYOS(in).isTTY && probeStreamFileTTYOS(out).isTTY
+}
+
+// cancelableInputProbe 承载单输入句柄是否为可阻塞流式 OS 句柄的探测结论；零值恒为非流式（fail-closed）。
+type cancelableInputProbe struct {
+	cancelable bool
+}
+
+// isCancelableInputFileOS 仅针对单个 *os.File 探测其是否为可阻塞流式 OS 输入句柄（控制终端、管道/FIFO 或套接字），
+// 普通磁盘文件与无效句柄失败关闭返回 false。
+func isCancelableInputFileOS(f *os.File) bool {
+	return probeCancelableInputFileOS(f).cancelable
+}
+
+// wrapCancelableFile 在同步作用域内为绑定的流式 OS 输入句柄装配平台可取消 ContextReader，
+// 退出时严格按「唤醒 -> 排空父 ctx 监听 -> 等待在途读取收敛并关闭句柄」顺序清理。
+//
+//xops:syncclosure
+func (t *Terminal) wrapCancelableFile(ctx context.Context, fn func(stdin io.Reader) error) error {
+	localIn, unblock, closeReader, err := newCancelableFileReaderOS(t.inFile)
+	if err != nil {
+		return err
+	}
+	stopParent := watchAfterCancel(ctx, unblock)
+	defer func() {
+		unblock()
+		stopParent()
+		closeReader()
+	}()
+	return fn(localIn)
+}
+
+// wrapCancelableStream 在同步作用域内为携带 UnblockInput 回调的交互式流终端装配 ports.ContextReader，
+// 退出时严格按「唤醒 -> 排空父 ctx 监听 -> 等待在途读取收敛」顺序清理，供无头环境与跨平台 TCK 校验取消语义。
+//
+//xops:syncclosure
+func (t *Terminal) wrapCancelableStream(ctx context.Context, fn func(stdin io.Reader) error) error {
+	r := &streamCancelableReader{
+		src:     t.streamIn,
+		unblock: t.unblockFn,
+	}
+	stopParent := watchAfterCancel(ctx, r.stop)
+	defer func() {
+		r.stop()
+		stopParent()
+		r.close()
+	}()
+	return fn(r)
 }
 
 // WithRawTerminal 进入原始终端/ConPTY 模式，在同步作用域内借出带失效哨兵与窗口监听的 TerminalHandle，

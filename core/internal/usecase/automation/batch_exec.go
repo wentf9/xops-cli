@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -20,12 +21,27 @@ import (
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/privpass"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type batchJob struct {
 	index  int
 	target TargetNode
 	stream *events.OperationStream
+}
+
+// batchRunContext 封装单次已授权批量执行的共享不可变快照与取消协调器（绝不持有 SecretBox 或 context）。
+type batchRunContext struct {
+	svc         *Service
+	req         BatchExecRequest
+	results     []BatchNodeResult
+	concurrency int
+	maxOut      uint64
+	authBinding security.OperationBinding
+	traceID     security.TraceID
+	opID        security.OperationID
+	cancelRun   context.CancelCauseFunc
 }
 
 // BatchExec 在 core/conc.Nursery（RunWait）有界并发监督下对多节点执行同一不可变 CommandPlan：
@@ -63,8 +79,9 @@ func (s *Service) validateAndPrepareBatch(ctx context.Context, req BatchExecRequ
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	hasPriv := autoplan.BatchUsesPrivilege(toTargetMetas(targets), req.Privilege)
-	if err := s.validateBatchPrivilegePorts(req, targets, hasPriv); err != nil {
+	metas := toTargetMetas(targets)
+	hasPriv := autoplan.BatchUsesPrivilege(metas, req.Privilege)
+	if err := s.validateBatchPrivilegePorts(req, metas, hasPriv); err != nil {
 		return nil, 0, 0, err
 	}
 	return targets, concurrency, maxOut, nil
@@ -83,7 +100,7 @@ func (s *Service) validateBatchRequestFields(ctx context.Context, req BatchExecR
 	if r, ok := req.Risk.Get(); ok && !r.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "RiskLevel"))
 	}
-	if err := autoplan.ValidateBatchPrivilegeOptionals(req.Privilege, req.PrivilegeTargetUser, req.PrivilegePasswordRef, req.PromptPrivilegePassword); err != nil {
+	if err := autoplan.ValidateBatchPrivilegeOptionals(req.Privilege, req.PrivilegeTargetUser, req.PrivilegePasswordRef, req.PrivilegePromptMode); err != nil {
 		return err
 	}
 	if outDir, hasOut := req.OutputDir.Get(); hasOut {
@@ -103,7 +120,7 @@ func buildBatchBinding(req BatchExecRequest, targets []TargetNode, concurrency i
 		Targets: toTargetMetas(targets), Concurrency: concurrency, FailFast: req.FailFast,
 		OutputDir: req.OutputDir, ExecutionOverride: req.ExecutionOverride, CommandDigest: cmdDigest,
 		CLIPrivilege: req.Privilege, TargetUser: req.PrivilegeTargetUser,
-		PasswordRef: req.PrivilegePasswordRef, PromptPassword: req.PromptPrivilegePassword,
+		PasswordRef: req.PrivilegePasswordRef, PromptMode: req.PrivilegePromptMode,
 	}, paths)
 }
 
@@ -200,29 +217,46 @@ func (s *Service) runBatchWorkers(ctx context.Context, req BatchExecRequest, tar
 	results := make([]BatchNodeResult, len(targets))
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
-	hasPriv := autoplan.BatchUsesPrivilege(toTargetMetas(targets), req.Privilege)
+	rc := &batchRunContext{
+		svc: s, req: req, results: results, concurrency: concurrency, maxOut: maxOut,
+		authBinding: authBinding, traceID: traceID, opID: opID, cancelRun: cancelRun,
+	}
 	var runErr error
-	if hasPriv && req.PromptPrivilegePassword && req.PrivilegePasswordRef.IsNone() {
-		runErr = s.runBatchSequentialPrompt(runCtx, req, jobs, results, maxOut, authBinding, traceID, opID, cancelRun)
+	if autoplan.BatchNeedsForcedPrompt(toTargetMetas(targets), req.Privilege, req.PrivilegePasswordRef, req.PrivilegePromptMode) {
+		runErr = rc.runForcedPrompt(ctx, runCtx, jobs)
 	} else {
-		jobsCh := make(chan batchJob, len(jobs))
-		for _, job := range jobs {
-			jobsCh <- job
-		}
-		close(jobsCh)
-		runErr = conc.RunWait(runCtx, func(_ context.Context, n *conc.Nursery) error {
-			for range min(concurrency, len(targets)) {
-				if gErr := n.Go(func(workerCtx context.Context) error {
-					return s.consumeBatchJobs(workerCtx, req, jobsCh, results, maxOut, authBinding, traceID, opID, cancelRun)
-				}); gErr != nil {
-					return gErr
-				}
-			}
-			return nil
-		})
+		runErr = rc.runConcurrentWorkers(ctx, runCtx, jobs)
 	}
 	fillMissingBatchResults(targets, results, runCtx, runErr, s.gate.IsHalted())
 	return results, runErr
+}
+
+func (rc *batchRunContext) runConcurrentWorkers(ctx, runCtx context.Context, jobs []batchJob) error {
+	jobsCh := make(chan batchJob, len(jobs))
+	for _, job := range jobs {
+		jobsCh <- job
+	}
+	close(jobsCh)
+	var defMu sync.Mutex
+	var deferred []deferredBatchJob
+	runErr := conc.RunWait(runCtx, func(_ context.Context, n *conc.Nursery) error {
+		for range min(rc.concurrency, len(jobs)) {
+			if gErr := n.Go(func(workerCtx context.Context) error {
+				return rc.consumeJobs(workerCtx, jobsCh, &defMu, &deferred)
+			}); gErr != nil {
+				return gErr
+			}
+		}
+		return nil
+	})
+	if runErr != nil {
+		rc.cancelRun(runErr)
+	}
+	if len(deferred) > 0 {
+		promptErr := rc.runGroupedPromptJobs(ctx, runCtx, deferred)
+		runErr = autoplan.FirstErr(runErr, promptErr)
+	}
+	return runErr
 }
 
 func prepareBatchJobs(targets []TargetNode, prebound map[inventory.NodeID]*events.OperationStream, factory NodeStreamFactory, traceID security.TraceID, opID security.OperationID) ([]batchJob, []*events.OperationStream, error) {
@@ -244,100 +278,116 @@ func prepareBatchJobs(targets []TargetNode, prebound map[inventory.NodeID]*event
 	return jobs, created, nil
 }
 
-func (s *Service) consumeBatchJobs(ctx context.Context, req BatchExecRequest, jobsCh <-chan batchJob, results []BatchNodeResult, maxOut uint64, authBinding security.OperationBinding, traceID security.TraceID, opID security.OperationID, cancelRun context.CancelCauseFunc) error {
+func (s *Service) startBatchNodeStream(ctx context.Context, job batchJob, summary string, traceID security.TraceID, opID security.OperationID) *autoplan.BatchNodeStreamGuard {
+	return autoplan.StartBatchNodeStream(ctx, job.stream, s.clock, job.target.nodeID, job.target.plan.PlanDigest(), summary, traceID, opID)
+}
+
+func finishBatchNodeStream(ctx context.Context, guard *autoplan.BatchNodeStreamGuard, res BatchNodeResult) BatchNodeResult {
+	guard.Finish(ctx, res.outcome, res.IsValid(), res.Succeeded(), res.IsOutcomeUnknown(), res.errMsg)
+	return res
+}
+
+type concurrentBatchOutcome struct {
+	res      BatchNodeResult
+	deferred deferredBatchJob
+	needDef  bool
+}
+
+type batchNodeAttempt struct {
+	res         BatchNodeResult
+	needPrompt  bool
+	methodLabel string
+	retryGroup  privpass.PromptGroup
+}
+
+func (rc *batchRunContext) consumeJobs(ctx context.Context, jobsCh <-chan batchJob, defMu *sync.Mutex, deferred *[]deferredBatchJob) error {
 	for job := range jobsCh {
-		res := s.execBatchNode(ctx, req, job, maxOut, authBinding, traceID, opID)
-		results[job.index] = res
-		if s.gate.IsHalted() {
-			cancelRun(gate.ErrGateHalted)
-		} else if req.FailFast && !res.Succeeded() {
-			cancelRun(autoplan.FirstErr(res.err, ErrBatchFailed))
+		out := rc.tryConcurrentNode(ctx, job)
+		if out.needDef {
+			defMu.Lock()
+			*deferred = append(*deferred, out.deferred)
+			defMu.Unlock()
+			continue
 		}
+		rc.results[job.index] = out.res
+		rc.maybeCancel(out.res)
 	}
 	return nil
 }
 
-func (s *Service) execBatchNode(ctx context.Context, req BatchExecRequest, job batchJob, maxOut uint64, authBinding security.OperationBinding, traceID security.TraceID, opID security.OperationID) BatchNodeResult {
-	return s.execBatchNodeWithPass(ctx, req, job, maxOut, authBinding, traceID, opID, nil, false)
-}
-
-func (s *Service) execBatchNodeWithPass(
-	ctx context.Context,
-	req BatchExecRequest,
-	job batchJob,
-	maxOut uint64,
-	authBinding security.OperationBinding,
-	traceID security.TraceID,
-	opID security.OperationID,
-	//xops:borrowed
-	sharedPass *secret.SecretBox,
-	useSharedPass bool,
-) BatchNodeResult {
-	// LIFO 顺序：先注册 CloseStream，再注册 EmitCompleted，确保节点回调 panic 时仍先发射终态事件再确定性 EOF。
-	defer autoplan.CloseStream(job.stream)
-	startedAt := s.clock.Now().UTC().Round(0)
-	emitter := autoplan.NewStreamEmitter(job.stream, s.clock, traceID, opID, algebraic.Some(job.target.nodeID), security.CapabilityExecute)
-	emitter.EmitStarted(ctx, "batch_exec_node", algebraic.Some(job.target.plan.PlanDigest()), req.Command.RedactedSummary())
-
-	var res BatchNodeResult
-	panicked := true
+func (rc *batchRunContext) tryConcurrentNode(ctx context.Context, job batchJob) concurrentBatchOutcome {
+	guard := rc.svc.startBatchNodeStream(ctx, job, rc.req.Command.RedactedSummary(), rc.traceID, rc.opID)
+	handedOff := false
 	defer func() {
-		if panicked {
-			emitter.EmitCompleted(ctx, startedAt, nil, false, "operation_panicked", "batch node execution panicked")
-			return
+		if !handedOff {
+			guard.FinishOnPanic(ctx)
 		}
-		code, msg := autoplan.BatchNodeCompletedMeta(res.IsValid(), res.Succeeded(), res.IsOutcomeUnknown(), res.errMsg)
-		emitter.EmitCompleted(ctx, startedAt, res.outcome, res.Succeeded(), code, msg)
 	}()
-
-	res = s.runSingleNodeCommand(ctx, req, job.target, maxOut, authBinding, emitter, startedAt, sharedPass, useSharedPass)
-	panicked = false
-	return res
+	att := rc.runSingleNode(ctx, job.target, guard.Emitter(), guard.StartedAt(), nil, false, ports.PrivilegeMethodInvalid)
+	if att.needPrompt {
+		handedOff = true
+		return concurrentBatchOutcome{
+			deferred: deferredBatchJob{job: job, guard: guard, methodLabel: att.methodLabel, retryGroup: att.retryGroup},
+			needDef:  true,
+		}
+	}
+	return concurrentBatchOutcome{res: finishBatchNodeStream(ctx, guard, att.res)}
 }
 
-func (s *Service) runSingleNodeCommand(
-	ctx context.Context,
-	req BatchExecRequest,
-	target TargetNode,
-	maxOut uint64,
-	authBinding security.OperationBinding,
-	emitter *autoplan.StreamEmitter,
-	startedAt time.Time,
+func (rc *batchRunContext) execNodeWithPass(ctx, runCtx context.Context, job batchJob,
 	//xops:borrowed
-	sharedPass *secret.SecretBox,
-	useSharedPass bool,
+	sharedPass *secret.SecretBox, useSharedPass bool, forcedMethod ports.PrivilegeMethod,
 ) BatchNodeResult {
+	guard := rc.svc.startBatchNodeStream(ctx, job, rc.req.Command.RedactedSummary(), rc.traceID, rc.opID)
+	defer guard.FinishOnPanic(ctx)
+	att := rc.runSingleNode(runCtx, job.target, guard.Emitter(), guard.StartedAt(), sharedPass, useSharedPass, forcedMethod)
+	return finishBatchNodeStream(ctx, guard, att.res)
+}
+
+func (rc *batchRunContext) runSingleNode(ctx context.Context, target TargetNode, emitter *autoplan.StreamEmitter, startedAt time.Time,
+	//xops:borrowed
+	sharedPass *secret.SecretBox, useSharedPass bool, forcedMethod ports.PrivilegeMethod,
+) batchNodeAttempt {
+	s, req := rc.svc, rc.req
 	if s.gate.IsHalted() {
-		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted, s.clock.Since(startedAt))
+		return batchNodeAttempt{res: makeNotStartedBatchResult(target.nodeID, execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted, s.clock.Since(startedAt))}
 	}
 	if err := ctx.Err(); err != nil {
-		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", autoplan.FirstErr(context.Cause(ctx), err), s.clock.Since(startedAt))
+		return batchNodeAttempt{res: makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "canceled", autoplan.FirstErr(context.Cause(ctx), err), s.clock.Since(startedAt))}
 	}
 	cmdPlan, err := autoplan.EffectiveBatchCommand(req.Command, req.ExecutionOverride, target.defaultProfile, s.defaultExecution)
 	if err != nil {
-		return makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "invalid_node_profile", err, s.clock.Since(startedAt))
+		return batchNodeAttempt{res: makeNotStartedBatchResult(target.nodeID, execution.StartPhaseValidate, "invalid_node_profile", err, s.clock.Since(startedAt))}
 	}
 	execCtx, cancel := autoplan.ApplyOptionalTimeout(ctx, cmdPlan.Timeout())
 	defer cancel()
-	outW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStdout, maxOut)
-	errW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStderr, maxOut)
+	outW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStdout, rc.maxOut)
+	errW := autoplan.NewBoundedCaptureWriter(execCtx, emitter, events.OutputStreamStderr, rc.maxOut)
 	var outcome execution.ExecutionOutcome
 	var execErr error
 	effPriv := autoplan.ResolveBatchNodePrivilege(req.Privilege, target.privilege)
 	if pol, hasPriv := effPriv.Get(); hasPriv && autoplan.HasActivePrivilege(effPriv) {
-		outcome, execErr = s.execBatchPrivilegedWithLease(execCtx, req, target, cmdPlan, pol, authBinding, s.enforceStrictPaths(), outW, errW, sharedPass, useSharedPass)
+		privRes := s.execBatchPrivilegedWithLease(execCtx, req, target, cmdPlan, pol, rc.authBinding, s.enforceStrictPaths(), outW, errW, sharedPass, useSharedPass, forcedMethod)
+		if privRes.needPrompt {
+			return batchNodeAttempt{
+				needPrompt:  true,
+				methodLabel: privRes.methodLabel,
+				retryGroup:  privRes.retryGroup,
+			}
+		}
+		outcome, execErr = privRes.outcome, privRes.err
 	} else {
-		outcome, execErr = s.execCommandWithLease(execCtx, target.plan, cmdPlan, authBinding, s.enforceStrictPaths(), outW, errW)
+		outcome, execErr = s.execCommandWithLease(execCtx, target.plan, cmdPlan, rc.authBinding, s.enforceStrictPaths(), outW, errW)
 	}
 	stdout, outTrunc := outW.Snapshot()
 	stderr, errTrunc := errW.Snapshot()
-	stdoutFile, stderrFile, writeErr := s.writeNodeOutputsIfConfigured(req.OutputDir, target.nodeID, stdout, stderr)
+	stdoutFile, stderrFile, writeErr := autoplan.WriteBatchNodeOutputs(s.scopedFS, req.OutputDir, defaultOutFilePerm, target.nodeID, stdout, stderr)
 	finalErr := autoplan.FirstErr(execErr, writeErr)
-	return BatchNodeResult{
+	return batchNodeAttempt{res: BatchNodeResult{
 		nodeID: target.nodeID, outcome: outcome, stdout: stdout, stderr: stderr,
 		truncated:  outTrunc || errTrunc || autoplan.OutcomeTruncated(outcome),
 		duration:   algebraic.FromStdDuration(max(s.clock.Since(startedAt), 0)),
 		stdoutFile: stdoutFile, stderrFile: stderrFile,
 		errMsg: autoplan.ErrString(finalErr, ""), err: finalErr, valid: true,
-	}
+	}}
 }

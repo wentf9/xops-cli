@@ -13,8 +13,9 @@ xops exec --port 2222 --user deploy --proxy-jump bastion 192.0.2.10 -- df -h
 # Specify working directory, environment overrides, timeout, and output cap
 xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes 1048576 web-01 -- ./healthcheck.sh
 
-# Allocate (-t / -tt) or disable (-T) a pseudo-terminal
-xops exec -t web-01 -- top -b -n 1
+# Allocate (-t / -tt) or disable (-T) a pseudo-terminal (policy-level -o RequestTTY=yes and persisted request_tty: yes apply only to xops ssh)
+xops exec -t web-01 -- top
+xops exec -tt web-01 -- htop
 
 # Emit canonical JSON/v2 output (exit_code, outcome_kind, stdout, stderr, do_not_retry)
 xops exec web-01 --json -- hostname
@@ -39,16 +40,24 @@ xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --pass
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo web-01 -- id
 xops exec --privilege none web-01 -- id
 
-# Prompt interactively for the privilege password (zero plaintext CLI flags; sequential single-goroutine in batch mode)
+# Interactive privilege password (zero plaintext CLI flags; interactive terminals also prompt on demand without --prompt-password while keeping NOPASSWD zero-prompt)
+xops exec --sudo web-01 -- cat /etc/shadow
 xops exec --sudo --prompt-password web-01 -- cat /etc/shadow
 xops exec --nodes web-01,web-02 --sudo --prompt-password -- systemctl status nginx
-xops exec --su --prompt-password web-01 -- id
-xops exec --doas --prompt-password web-01 -- id
+xops exec --su web-01 -- id
+xops exec --doas web-01 -- id
+
+# Interactive Raw-TTY privileged single command (-t / -tt support live keyboard input, resize, and ~. escapes; for policy-level RequestTTY use xops ssh)
+xops exec -t --sudo web-01 -- top
+xops exec -tt --sudo web-01 -- less /var/log/syslog
 ```
 
+- **Automatic Login-Password Reuse & On-Demand Prompt**: Unless `--privilege-non-interactive` is set, privilege credentials resolve in order: `explicit --password-ref > explicit --prompt-password > node/profile privilege_password_ref > target-hop Vault login password fallback (only for sudo, doas, and auto resolved to sudo/doas, strictly guarded by INV-E2; never for su)`. When no Vault secret applies, XOps tries passwordless escalation first (zero prompts on `NOPASSWD`/root hosts) and automatically prompts interactively on demand (reusing the pooled SSH connection) only when the remote actually asks for a password or rejects the implicit login-password fallback in an interactive terminal (non-TTY, `BatchMode=yes`, and MCP always fail closed without prompting; explicit `--password-ref` / `privilege_password_ref` failures never fall back).
+- **Strict Separation of Policy/Permission & Missing-TTY Denials**: Policy or permission rejections (such as not being in `sudoers`, `is not allowed to execute`, or `operation not permitted`, mapped to `ErrPermissionDenied` and classified as `not_started`) and missing-TTY errors (such as `a tty is required`, `must be run from a terminal`, or `requiretty`, mapped to `ErrUnsupported`) are strictly distinguished from password rejection—they fail closed immediately without triggering spurious re-prompts.
+- **Native Raw-TTY Privileged Commands & Clean Cancellable Stdin**: Running `xops exec -t --sudo <target> -- <cmd>` (or with `-tt`) routes over a native Raw-TTY privileged stream (128-bit `readyToken` handshake) with full keyboard input, window resize synchronization, and `~.` escape handling (policy-level `-o RequestTTY=yes|force` and persisted `request_tty: yes|force` apply only to `xops ssh`, not `xops exec`). Both non-TTY/piped `stdin` forwarding and interactive TTY commands (via cancellable terminal stdin, even when `stdout` is redirected to a pipe) exit cleanly as soon as the remote command finishes without hanging.
 - **Persisted Node Privilege Policy**: When a managed node configures `privilege` (`method` / `non_interactive` / `prompt_pattern`) and/or `privilege_password_ref` in `config.yaml` (via `xops hosts create-node`/`update-node --privilege ...` and `xops creds set-node-privilege --node <id> --store <store>`), `xops exec` inherits them automatically unless overridden; pass `--privilege none` to explicitly opt out for a single invocation.
 - **`--privilege-prompt-pattern` Boundary**: Allowed **only** for `su` and `doas` (rejected on `sudo`/`none`/`auto`); must be a valid RE2 pattern (`<= 256` bytes), evaluated strictly within a bounded **4 KiB** auth-header window where `readyToken` takes precedence.
-- **Batch Escalation Concurrency Contract**: Batch runs using `--password-ref`, persisted node `privilege_password_ref`, or `--privilege-non-interactive` execute at full `--concurrency N`; batch runs using `--prompt-password` (without `--password-ref`) prompt once and execute sequentially in a single goroutine (`effective concurrency = 1`) to uphold the single-goroutine `SecretBox` invariant with zero TTY contention.
+- **Batch Escalation Concurrency & Mixed-Method Grouping Contract**: Batch runs using `--password-ref`, persisted node `privilege_password_ref`, automatic login-password fallback (`sudo`/`doas`), or `--privilege-non-interactive` execute at full `--concurrency N`; explicit `--prompt-password` (without `--password-ref`) prompts once and runs sequentially in a single goroutine (`effective concurrency = 1`); in concurrent batches without `--prompt-password`, any password-less nodes requiring a password are deferred until concurrent workers finish and then prompted in the main goroutine grouped separately by credential domain (`sudo`/`doas` user-password group before `su` target-password group) for sequential retry over pooled connections—preventing user passwords from being fed to `su` while upholding the single-goroutine `SecretBox` invariant with zero TTY contention.
 
 ## 3. Script Execution (`--shell <file|-> -- <args...>` and Piped Stdin)
 

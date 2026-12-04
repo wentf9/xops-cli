@@ -114,7 +114,7 @@ const (
 	KeyGateReasonInvalidAuditEvent    MessageID = "gate.reason.invalid_audit_event"        // 规范原因：审计事件无效
 	KeyGateReasonBlockedCommand       MessageID = "gate.reason.blocked_command"            // 规范原因：命令命中黑名单模式
 
-	// core/internal/sshnet/** 哨兵、sftpStatusError 与协议上下文错误标识（2 哨兵 + 105 上下文）。
+	// core/internal/sshnet/** 哨兵、sftpStatusError 与协议上下文错误标识（2 哨兵 + 112 上下文）。
 	KeyPrivHandshakeEnded           MessageID = "sshnet.priv.handshake_ended_before_ready" // 提权就绪帧到达前远端结束输出
 	KeyProbeFailed                  MessageID = "sshnet.probe.failed"                      // 远端 Shell 探测失败（哨兵）
 	KeyDialParentRequired           MessageID = "sshnet.dial.parent_required"              // 多跳连接缺少活跃父跳板
@@ -199,6 +199,8 @@ const (
 	KeyPrivHandshakeTimeout         MessageID = "sshnet.priv.handshake_timeout"            // 等待远端提权握手超时
 	KeyPrivPasswordRequired         MessageID = "sshnet.priv.password_required"            // 远端提权需要口令
 	KeyPrivAuthRejected             MessageID = "sshnet.priv.auth_rejected"                // 远端提权认证被拒绝
+	KeyPrivPermissionDenied         MessageID = "sshnet.priv.permission_denied"            // 远端提权被策略或权限拒绝
+	KeyPrivTTYRequired              MessageID = "sshnet.priv.tty_required"                 // 远端提权需要控制终端（TTY）
 	KeyPrivTokenGenFailed           MessageID = "sshnet.priv.token_gen_failed"             // 生成提权握手令牌失败
 	KeyPrivBuildCmdFailed           MessageID = "sshnet.priv.build_cmd_failed"             // 构建提权执行命令失败
 	KeyPrivQuoteArgFailed           MessageID = "sshnet.priv.quote_arg_failed"             // 转义提权命令参数失败

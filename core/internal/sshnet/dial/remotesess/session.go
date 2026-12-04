@@ -65,12 +65,14 @@ type Session struct {
 	errBridgeW      *io.PipeWriter
 	bridgesDone     chan struct{}
 
-	outMu         sync.Mutex
-	discardOutput bool
-	ioErrMu       sync.Mutex
-	ioErr         error
-	pumpsDone     chan struct{}
-	stdinCancel   context.CancelFunc
+	outMu           sync.Mutex
+	discardOutput   bool
+	ioErrMu         sync.Mutex
+	ioErr           error
+	pumpsDone       chan struct{}
+	stdinDone       chan struct{}
+	stdinCancel     context.CancelFunc
+	stdinCancelable bool
 
 	started   atomic.Bool
 	truncated atomic.Bool
@@ -118,6 +120,7 @@ func New(lifeNursery *conc.Nursery, isAlive func() bool, sshSess *ssh.Session) (
 		stdoutPipe:  outPipe,
 		stderrPipe:  errPipe,
 		pumpsDone:   done,
+		stdinDone:   done,
 		bridgesDone: done,
 		exitDone:    done,
 		valid:       true,
@@ -161,6 +164,7 @@ func NewFromChannel(
 		exitCh:      exitCh,
 		exitDone:    exitDone,
 		pumpsDone:   done,
+		stdinDone:   done,
 		bridgesDone: done,
 		valid:       true,
 	}
@@ -330,11 +334,20 @@ func (s *Session) launchSession(
 		_ = s.Close()
 		return startErr
 	}
-	s.started.Store(true)
 	if err := s.startIOPumps(streams, maxOutputBytes, stdinSrc, closeEmptyStdin, inTaken, outTaken, errTaken); err != nil {
 		_ = s.Close()
 		return err
 	}
+	// 在全部 I/O 泵就绪后与 Close() 共享 s.mu 原子发布 started，
+	// 防止 Start 与并发 Close 交错时回滚遗漏或在已关闭会话上返回 nil。
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		_ = s.Close()
+		return ports.ErrClosed
+	}
+	s.started.Store(true)
+	s.mu.Unlock()
 	return nil
 }
 

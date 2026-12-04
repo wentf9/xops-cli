@@ -115,10 +115,11 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. Execute playbook (supports all 8 OpenSSH long aliases --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option, plus --var, --target, --concurrency, --timeout, --scoped-root, --dialect/--interpreter/--login, --privilege*, and '--')
+# 2. Execute playbook (supports all 8 OpenSSH long aliases --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option, plus --var, --target, --concurrency, --timeout, --scoped-root, --dialect/--interpreter/--login, --privilege*, --privilege-password-ref, --prompt-privilege-password, and '--')
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
 xops play run deploy.yaml --target web-01 --port 2222 --scoped-root ./release-bundle \
   --privilege auto --privilege-password-ref offline/web01-sudo --json
+xops playbook run deploy.yaml --privilege sudo --prompt-privilege-password
 
 # 3. Read playbook from stdin (--stdin or '-'; positional <file> is mutually exclusive with an active --file/--stdin, --file and --stdin use last-wins override, blank paths are rejected, and --stdin=false clears an earlier --stdin)
 cat deploy.yaml | xops playbook validate --stdin --json
@@ -126,6 +127,14 @@ cat deploy.yaml | xops playbook run --stdin --policy strict
 ```
 
 > If any step enters `OutcomeUnknown`, the CLI exits non-zero and warns you to inspect actual remote state rather than blindly retrying. To convert legacy v1 playbooks into v2 YAML, run `xops-migrate playbook` (see [Migrating from v1 to v2](./migration)).
+
+### Privilege Credential Precedence & Concurrent Prompting
+
+- **Single 4-Level Precedence (`xops playbook run`)**: Whenever step, `settings.privilege`, or CLI `--privilege` escalation is active without `non_interactive: true` / `--privilege-non-interactive`, credentials resolve strictly in order:
+  `explicit --privilege-password-ref > explicit --prompt-privilege-password > node/profile privilege_password_ref > target-hop INV-E2-guarded Vault login password fallback (only for sudo, doas, and auto resolved to sudo/doas; never for su)`.
+  Passing `--prompt-privilege-password` explicitly overrides a persisted node `privilege_password_ref`; failures on explicit or node refs—as well as policy/permission denials (e.g., not in `sudoers`) or missing-TTY rejections (`requiretty`)—fail closed immediately without falling back to a prompt.
+- **Concurrent Per-Node Serialized Prompting (`PromptGuard`) & Non-Interactive Fail-Closed**: During concurrent multi-node playbook runs without a static secret, XOps attempts passwordless escalation first (`NOPASSWD`/root succeeds with zero prompts). In interactive terminals, if concurrent nodes require an on-demand password prompt (or the implicit login-password fallback is rejected), a shared **`PromptGuard`** serializes terminal prompts one node at a time to eliminate TTY contention while keeping all secret retrieval outside pool leases and upholding single-goroutine `SecretBox` isolation. In non-TTY sessions, `BatchMode=yes`, or MCP (`PrivilegePromptDeny` with `Interaction == nil`), prompting is strictly disabled and fails closed.
+- **Comparison with Batch `xops exec` Deferred Prompt Grouping**: Unlike Playbook's per-node `PromptGuard` serialization, concurrent batch `xops exec` finishes non-prompting workers first and defers password-needing nodes to the main goroutine, grouping mixed methods separately (`sudo`/`doas` user-password group vs. `su` target-password group) with a single prompt per group (see [Command Execution and Batch Runs](./exec)).
 
 ## 2. Security Guardrails (`PolicyProfile` & `policy.guardrail`)
 

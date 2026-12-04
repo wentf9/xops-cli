@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -21,6 +23,9 @@ type TerminalFixture struct {
 	NewTerminal func(t *testing.T) ports.TerminalPort
 	// NewBlockingInputTerminal 可选返回本机输入读端持续阻塞直至 Relay 终止的交互终端，用于验证远端先 EOF 不挂死与零泄漏。
 	NewBlockingInputTerminal func(t *testing.T) ports.TerminalPort
+	// NewCancelableStdinTerminal 可选返回“终端实例 + 绑定于其控制 TTY 的阻塞标准输入源”，
+	// 用于验证 WrapCancelableStdin 将真实控制 TTY 包装为 ports.ContextReader 并在 ctx 取消时确定性唤醒。
+	NewCancelableStdinTerminal func(t *testing.T) (ports.TerminalPort, io.Reader)
 	// ExpectInteractive 指示待测终端是否处于交互式 TTY 状态。
 	ExpectInteractive bool
 	// ExerciseSuspend 显式置为 true 时才在 WithRawTerminal 内调用 SuspendableTerminalHandle.Suspend()；
@@ -57,6 +62,10 @@ func RunTerminalSuite(t *testing.T, fx TerminalFixture) {
 			verifyTerminalHalfCloseAndRemoteEOF(t, fx)
 		}
 		verifyTerminalOptionalExtensions(t, term)
+	})
+	t.Run("WrapCancelableStdin", func(t *testing.T) {
+		defer tckutil.VerifyNoLeaks(t)
+		verifyTerminalWrapCancelableStdin(t, fx)
 	})
 	if fx.ExpectInteractive && fx.VerifyConcurrentWrite {
 		t.Run("ConcurrentWriteDuringRelay", func(t *testing.T) {
@@ -145,4 +154,66 @@ func verifyTerminalOptionalExtensions(t *testing.T, term ports.TerminalPort) {
 		tckutil.RequireNoErr(t, err, "WithNativeTTYFiles")
 		tckutil.RequireTrue(t, sawStdInOutNonNil, "WithNativeTTYFiles 回调不得传入 nil 的 stdin 或 stdout")
 	}
+}
+
+// verifyTerminalWrapCancelableStdin 验证 TerminalPort.WrapCancelableStdin 的参数守卫、
+// 非 TTY 流零开销原样透传、回调错误透传以及可选阻塞控制 TTY 的 ctx 取消唤醒契约。
+func verifyTerminalWrapCancelableStdin(t *testing.T, fx TerminalFixture) {
+	t.Helper()
+	ctx := context.Background()
+	term := fx.NewTerminal(t)
+	var nilCtx context.Context
+	noop := func(io.Reader) error { return nil }
+	tckutil.RequireErrIs(t, term.WrapCancelableStdin(nilCtx, strings.NewReader("x"), noop), ports.ErrNilContext, "WrapCancelableStdin(nil ctx)")
+	tckutil.RequireErrIs(t, term.WrapCancelableStdin(ctx, strings.NewReader("x"), nil), ports.ErrNilCallback, "WrapCancelableStdin(nil fn)")
+
+	var sawNil bool
+	tckutil.RequireNoErr(t, term.WrapCancelableStdin(ctx, nil, func(stdin io.Reader) error {
+		sawNil = stdin == nil
+		return nil
+	}), "WrapCancelableStdin(nil src)")
+	tckutil.RequireTrue(t, sawNil, "WrapCancelableStdin(nil src) 须原样透传 nil")
+
+	nonTTY := strings.NewReader("tck-non-tty-stdin")
+	var gotNonTTY string
+	var sameReader bool
+	tckutil.RequireNoErr(t, term.WrapCancelableStdin(ctx, nonTTY, func(stdin io.Reader) error {
+		sameReader = stdin == nonTTY
+		raw, err := io.ReadAll(stdin)
+		if err != nil {
+			return err
+		}
+		gotNonTTY = string(raw)
+		return nil
+	}), "WrapCancelableStdin(non-TTY)")
+	tckutil.RequireTrue(t, sameReader && gotNonTTY == "tck-non-tty-stdin", "非 TTY 输入流须零开销原样透传且内容完整")
+
+	sentinel := errors.New("tck wrap cancelable stdin sentinel")
+	tckutil.RequireErrIs(t, term.WrapCancelableStdin(ctx, strings.NewReader("x"), func(io.Reader) error { return sentinel }), sentinel, "WrapCancelableStdin 须透传回调错误")
+
+	if fx.NewCancelableStdinTerminal != nil {
+		verifyBlockingCancelableStdin(t, fx.NewCancelableStdinTerminal)
+	}
+}
+
+func verifyBlockingCancelableStdin(t *testing.T, newPair func(t *testing.T) (ports.TerminalPort, io.Reader)) {
+	t.Helper()
+	term, ttySrc := newPair(t)
+	tckutil.RequireTrue(t, term != nil && ttySrc != nil, "NewCancelableStdinTerminal 返回的终端与源读端均不得为 nil")
+	err := term.WrapCancelableStdin(context.Background(), ttySrc, func(stdin io.Reader) error {
+		cr, ok := stdin.(ports.ContextReader)
+		tckutil.RequireTrue(t, ok, "绑定真实 TTY 的 WrapCancelableStdin 须提供 ports.ContextReader")
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		var buf [16]byte
+		_, cErr := cr.ReadContext(canceledCtx, buf[:])
+		tckutil.RequireErrIs(t, cErr, context.Canceled, "已取消 ctx 调用 ReadContext 须返回 context.Canceled")
+
+		readCtx, cancelTimeout := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancelTimeout()
+		_, tErr := cr.ReadContext(readCtx, buf[:])
+		tckutil.RequireErrIs(t, tErr, context.DeadlineExceeded, "阻塞 TTY 在 ctx 超时取消时须确定性唤醒返回 context.DeadlineExceeded")
+		return nil
+	})
+	tckutil.RequireNoErr(t, err, "WrapCancelableStdin(blocking TTY)")
 }

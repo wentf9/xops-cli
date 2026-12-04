@@ -210,7 +210,7 @@ func allDeclaredCoreKeys() []MessageID {
 		KeyMuxHandshakeFailed, KeyMuxAliveCheckFailed, KeyMuxSessionCheckFailed, KeyMuxRawSubsysUnsup,
 		KeyMuxPacketTooLarge, KeyMuxCapNotNegotiated, KeyMuxForwardAgentDisallowed, KeyMuxForwardAgentMismatch,
 		KeyMuxTUNFrameInvalid, KeyMuxNativePTYRequiresTTY, KeyPrivDialectPOSIXOnly, KeyPrivHandshakeTimeout, KeyPrivPasswordRequired,
-		KeyPrivAuthRejected, KeyPrivTokenGenFailed, KeyPrivBuildCmdFailed, KeyPrivQuoteArgFailed,
+		KeyPrivAuthRejected, KeyPrivPermissionDenied, KeyPrivTTYRequired, KeyPrivTokenGenFailed, KeyPrivBuildCmdFailed, KeyPrivQuoteArgFailed,
 		KeyPrivMethodUnsupported, KeyPrivWritePasswordFailed, KeyPrivSFTPRequiresSudoOrNoPass, KeyPrivStreamPTYRequired,
 		KeyPrivStreamPTYForbidden, KeyPrivStreamReadyNotFound, KeyProbeNoDialect, KeyProbeNoInterpreter,
 		KeyProbeFrameInvalid, KeyProbeStage2DialectUnsup, KeyProbeStage2EnumFailed, KeyProbeOutputLimit,

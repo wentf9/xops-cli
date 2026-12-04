@@ -55,16 +55,23 @@ xops ssh web-01 --json uname -a
 ### Interactive Privilege Escalation (`--sudo` / `--su` / `--doas`) & `--remember`
 
 ```bash
-# Interactive escalated PTY shell (using a Vault secret ref or interactive prompt; zero plaintext flags)
+# Interactive escalated PTY shell (sudo/doas automatically reuse the node's Vault login password when no privilege secret is set; interactive terminals prompt on demand if needed while keeping NOPASSWD zero-prompt)
+xops ssh --sudo web-01
 xops ssh --sudo --password-ref offline/web01-sudo web-01
-xops ssh --sudo --prompt-password web-01
-xops ssh --doas --privilege-user postgres --prompt-password web-01
+xops ssh --doas --privilege-user postgres web-01
+xops ssh --su --prompt-password web-01
+
+# Interactive Raw-TTY privileged single command (-t / -tt, -o RequestTTY=yes, or persisted request_tty: yes all support live keyboard input, resize, and ~. escapes)
+xops ssh -t --sudo web-01 top
+xops ssh -o RequestTTY=yes --sudo web-01 less /var/log/syslog
 
 # Connect to a new host and save it as a managed node after host-key verification and auth succeed
 xops ssh --remember --alias web-edge deploy@192.0.2.50
 ```
 
-- **Zero-Heuristic 128-bit `readyToken` Handshake**: Interactive privilege escalation wraps startup in a tiny bootstrap that prints a cryptographic 128-bit `readyToken` after authentication succeeds before `exec`ing the target login shell—eliminating fragile `PS1` prompt guessing or password-echo leaks on MOTD/NOPASSWD hosts. Against a native OpenSSH `ControlMaster`, `ControlMaster=auto/autoask` falls back cleanly to a direct connection while explicit `-S`/`ControlMaster=yes` fails closed with `unsupported` (`xops-stream-mux@xops.dev` supports escalated handshakes transparently).
+- **Zero-Heuristic 128-bit `readyToken` Handshake & Native Raw-TTY Privileged Commands**: Both interactive escalated shells and `xops ssh -t --sudo <target> <cmd>` (as well as privileged single commands with `-tt`, `-o RequestTTY=yes|force`, or persisted `request_tty: yes|force`) run over a native Raw-TTY privileged stream using a tiny bootstrap that emits a cryptographic 128-bit `readyToken` after authentication before launching the login shell or command—delivering full keyboard input, window resize synchronization, and line-start escape sequences (`~.` disconnect, etc.) while eliminating fragile `PS1` guessing or password-echo leaks. Against a native OpenSSH `ControlMaster`, `ControlMaster=auto/autoask` falls back cleanly to a direct connection while explicit `-S`/`ControlMaster=yes` fails closed with `unsupported` (`xops-stream-mux@xops.dev` supports escalated handshakes transparently).
+- **Cancellable Terminal Stdin & Clean Pipe/TTY Exit**: Both non-TTY/piped `stdin` forwarding and interactive TTY commands (including `-o RequestTTY=yes` / persisted `request_tty: yes` and commands whose `stdout` is piped) use cancellable terminal stdin so the client exits cleanly as soon as the remote command finishes without hanging.
+- **Credential Precedence & Hard-Denial Isolation**: Privilege credentials resolve in order `explicit --password-ref > explicit --prompt-password > node/profile privilege_password_ref > target-hop INV-E2-guarded Vault login password fallback (only for sudo/doas and auto resolved to sudo/doas; never for su)`, trying passwordless first when no secret applies and prompting on demand in interactive TTYs (non-TTY, `BatchMode=yes`, and MCP always fail closed with zero prompts). Policy/permission denials (e.g., not in `sudoers` / `not allowed to execute` → `ErrPermissionDenied`) and missing-TTY denials (e.g., `requiretty` / `a tty is required` → `ErrUnsupported`) are strictly separated from password rejection and fail closed immediately without spurious re-prompting.
 - **`--remember` Safety Boundaries**: Strictly CLI-only (physically unavailable in MCP), requires verified host-key trust (`StrictHostKeyChecking!=no`), never persists plaintext passwords, and never silently overwrites an existing managed node.
 
 ### 52 OpenSSH Options & Honest Runtime/Platform Boundaries

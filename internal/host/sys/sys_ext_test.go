@@ -363,6 +363,21 @@ func TestTCKTerminalInteractiveAndNonInteractive(t *testing.T) {
 				}
 				return term
 			},
+			NewCancelableStdinTerminal: func(t *testing.T) (ports.TerminalPort, io.Reader) {
+				blk := newBlockingStreamReader()
+				var out bytes.Buffer
+				term, tErr := sys.NewStreamTerminal(sys.StreamTerminalSpec{
+					In:           blk,
+					Out:          &out,
+					Interactive:  true,
+					SizeFn:       func() (ports.TerminalSize, error) { return szBase, nil },
+					UnblockInput: blk.Unblock,
+				})
+				if tErr != nil {
+					t.Fatalf("NewStreamTerminal(cancelable-stdin) 失败: %v", tErr)
+				}
+				return term, blk
+			},
 			ExpectInteractive:     true,
 			ExpectedRelayInput:    "local-input-ok",
 			ExpectResizeCount:     1,
@@ -416,6 +431,9 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	}
 	if err := zeroTerm.WithNativeTTYFiles(context.Background(), func(_, _, _ *ports.NativeTTYFile) error { return nil }); !errors.Is(err, ports.ErrUnsupported) {
 		t.Fatalf("零值 Terminal.WithNativeTTYFiles = %v, 期望 ErrUnsupported", err)
+	}
+	if err := zeroTerm.WrapCancelableStdin(context.Background(), strings.NewReader("x"), func(io.Reader) error { return nil }); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 Terminal.WrapCancelableStdin = %v, 期望 ErrInvalidArgument", err)
 	}
 	if _, err := zeroProc.LookPath("sh"); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("零值 SystemProcess.LookPath = %v, 期望 ErrInvalidArgument", err)

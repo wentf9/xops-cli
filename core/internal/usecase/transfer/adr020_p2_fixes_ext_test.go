@@ -276,9 +276,9 @@ func TestP2Fix_FuzzyIndent_DifferentOldAndNewBase(t *testing.T) {
 }
 
 // TestP2Fix_BatchSCPUpload_PerTargetPromptOverrideDigestAndSingleRound2Prompt 验证：
-//  1. 单目标 PromptPassword 生效且保留另一目标的 PasswordRef 不被共享口令覆写；
+//  1. 单目标 PrivilegePromptForce 生效且保留另一目标的 PasswordRef 不被共享口令覆写；
 //  2. 目标级提权覆写进入 node_privileges_digest（修改目标提权使审批摘要变化）；
-//  3. strict_agent 多目标顺序 PromptPassword 在 Round-2 规范化阶段仅弹 1 次口令（非 N 次）。
+//  3. strict_agent 多目标顺序 PrivilegePromptForce 在 Round-2 规范化阶段仅弹 1 次口令（非 N 次）。
 func TestP2Fix_BatchSCPUpload_PerTargetPromptOverrideDigestAndSingleRound2Prompt(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -304,13 +304,13 @@ func TestP2Fix_BatchSCPUpload_PerTargetPromptOverrideDigestAndSingleRound2Prompt
 	t2 := transfer.BatchSCPTarget{
 		NodeID: n2, Plan: mustTwoHopPlan(t, "10.0.0.1", "10.0.4.2", "n2"),
 		Privilege: transfer.PrivilegeOptions{
-			Policy: algebraic.Some(mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)), PromptPassword: true,
+			Policy: algebraic.Some(mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)), PromptMode: ports.PrivilegePromptForce,
 		},
 	}
 	t3 := transfer.BatchSCPTarget{
 		NodeID: n3, Plan: mustTwoHopPlan(t, "10.0.0.1", "10.0.4.3", "n3"),
 		Privilege: transfer.PrivilegeOptions{
-			Policy: algebraic.Some(mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)), PromptPassword: true,
+			Policy: algebraic.Some(mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)), PromptMode: ports.PrivilegePromptForce,
 		},
 	}
 	for _, host := range []string{"10.0.4.1", "10.0.4.2", "10.0.4.3"} {
@@ -327,14 +327,14 @@ func TestP2Fix_BatchSCPUpload_PerTargetPromptOverrideDigestAndSingleRound2Prompt
 	_, chErr1 := rig.svc.BatchSCPUpload(ctx, req)
 	sub1 := mustP2ApprovalSub(t, chErr1)
 	if prompts := rig.inter.promptCalls.Load(); prompts != 1 {
-		t.Fatalf("Round-2 规范化对多目标 PromptPassword 应仅提示 1 次，实际=%d", prompts)
+		t.Fatalf("Round-2 规范化对多目标 PrivilegePromptForce 应仅提示 1 次，实际=%d", prompts)
 	}
 
 	// 修改目标级提权后原审批凭据必须被拒绝（node_privileges_digest 变更）。
 	reqMut := req
 	t2Mut := t2
 	t2Mut.Privilege.Policy = algebraic.Some(mustSudoPrivPolicy(t, inventory.PrivilegePolicyDoas, true))
-	t2Mut.Privilege.PromptPassword = false
+	t2Mut.Privilege.PromptMode = ports.PrivilegePromptUnset
 	reqMut.Targets = []transfer.BatchSCPTarget{t1, t2Mut, t3}
 	reqMut.Approval = algebraic.Some(sub1)
 	if _, err := rig.svc.BatchSCPUpload(ctx, reqMut); err == nil {

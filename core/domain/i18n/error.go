@@ -319,6 +319,36 @@ func ErrorID(err error) (MessageID, bool) {
 	return errchain.FindFirst(err, maxErrorInspectNodes, inspectNodeMessageID)
 }
 
+// HasErrorID 按广度优先顺序沿错误链检查是否存在与 target 匹配的结构化节点或哨兵（带环路节点上限）。
+func HasErrorID(err error, target MessageID) bool {
+	if err == nil || !target.IsValid() {
+		return false
+	}
+	_, ok := errchain.FindFirst(err, maxErrorInspectNodes, func(cur error) (struct{}, bool) {
+		if matchesNodeMessageID(cur, target) {
+			return struct{}{}, true
+		}
+		return struct{}{}, false
+	})
+	return ok
+}
+
+func matchesNodeMessageID(cur error, target MessageID) bool {
+	view, ok := InspectNode(cur)
+	if !ok {
+		return false
+	}
+	if view.Message.IsValid() && view.Message.ID() == target {
+		return true
+	}
+	if view.Sentinel != nil {
+		if sv, sok := InspectNode(view.Sentinel); sok && sv.Message.IsValid() && sv.Message.ID() == target {
+			return true
+		}
+	}
+	return false
+}
+
 func inspectNodeMessageID(cur error) (MessageID, bool) {
 	view, ok := InspectNode(cur)
 	if !ok {

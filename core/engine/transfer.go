@@ -5,11 +5,12 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 func callBaseOf(r ResolvedTarget, o CallOptions, priv uctrans.PrivilegeOptions) uctrans.CallBase {
-	if priv.Policy.IsSome() && priv.PasswordRef.IsNone() && !priv.PromptPassword {
-		priv.PasswordRef = r.PrivilegePasswordRef()
+	if priv.IsActive() {
+		priv.PasswordRef = ports.ResolveEffectivePrivilegePasswordRef(priv.PasswordRef, priv.PromptMode, r.PrivilegePasswordRef())
 	}
 	return uctrans.CallBase{Plan: r.Plan(), NodeID: r.NodeID(), Privilege: priv, Risk: o.Risk, Approval: o.Approval, OperationStream: o.OperationStream}
 }

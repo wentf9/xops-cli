@@ -15,7 +15,8 @@ import (
 //   - method/mode 必须有效；可选 targetUser 有效；可选 timeout 严格为正；
 //   - outerDialect 允许零值（默认继承 POSIX）或有效 LaunchDialect；
 //   - PromptPattern 仅限 su/doas 且为 1..256B 合法 RE2；
-//   - SFTPServerPath 仅限 SFTPServer 模式，须为有效绝对 RemotePath 且禁止空白与 Shell 元字符。
+//   - SFTPServerPath 仅限 SFTPServer 模式，须为有效绝对 RemotePath 且禁止空白与 Shell 元字符；
+//   - Command 仅限 Command 模式，须为有效非脚本 CommandPlan；InteractiveShell 与 SFTPServer 禁止携带 Command。
 func ValidatePrivilegeStreamRequestFields(
 	methodCode uint8,
 	methodValid bool,
@@ -25,6 +26,7 @@ func ValidatePrivilegeStreamRequestFields(
 	timeout algebraic.Option[algebraic.Duration],
 	promptPattern algebraic.Option[string],
 	sftpServerPath algebraic.Option[pathalg.RemotePath],
+	command algebraic.Option[execution.CommandPlan],
 	outerDialect execution.LaunchDialect,
 	baseErr error,
 ) error {
@@ -34,7 +36,10 @@ func ValidatePrivilegeStreamRequestFields(
 	if err := validatePrivPromptPattern(methodCode, promptPattern, baseErr); err != nil {
 		return err
 	}
-	return validateSFTPServerPath(modeCode, sftpServerPath, baseErr)
+	if err := validateSFTPServerPath(modeCode, sftpServerPath, baseErr); err != nil {
+		return err
+	}
+	return validatePrivStreamCommand(modeCode, command, baseErr)
 }
 
 func validatePrivStreamBase(
@@ -100,6 +105,31 @@ func HasSFTPPathUnsafeChars(raw string) bool {
 	return false
 }
 
+func validatePrivStreamCommand(modeCode uint8, command algebraic.Option[execution.CommandPlan], baseErr error) error {
+	cmd, hasCmd := command.Get()
+	if modeCode != PrivilegeStreamModeCommandCode {
+		if hasCmd {
+			return domi18n.EF(baseErr, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_stream_command"))
+		}
+		return nil
+	}
+	if !hasCmd {
+		return domi18n.EF(baseErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "command"))
+	}
+	if !cmd.IsValid() || cmd.Kind() == execution.PlanKindScript {
+		return FieldErr(baseErr, "command")
+	}
+	return nil
+}
+
+func isValidPrivStreamCommand(modeCode uint8, command algebraic.Option[execution.CommandPlan]) bool {
+	cmd, hasCmd := command.Get()
+	if modeCode == PrivilegeStreamModeCommandCode {
+		return hasCmd && cmd.IsValid() && cmd.Kind() != execution.PlanKindScript
+	}
+	return !hasCmd
+}
+
 // IsValidPrivilegeStreamFields 核验 PrivilegeStreamRequest 结构体不变量。
 func IsValidPrivilegeStreamFields(
 	valid bool,
@@ -111,6 +141,7 @@ func IsValidPrivilegeStreamFields(
 	timeout algebraic.Option[algebraic.Duration],
 	promptPattern algebraic.Option[string],
 	sftpServerPath algebraic.Option[pathalg.RemotePath],
+	command algebraic.Option[execution.CommandPlan],
 	outerDialect execution.LaunchDialect,
 ) bool {
 	if !valid || !methodValid || !modeValid {
@@ -133,7 +164,7 @@ func IsValidPrivilegeStreamFields(
 			return false
 		}
 	}
-	return true
+	return isValidPrivStreamCommand(modeCode, command)
 }
 
 // ValidateVaultKDFParams 校验 Argon2id KDF 三元组参数必须全部严格为正整数。

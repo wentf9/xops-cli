@@ -148,9 +148,21 @@ const (
 	PrivilegeStreamModeInvalidCode uint8 = iota
 	PrivilegeStreamModeInteractiveShellCode
 	PrivilegeStreamModeSFTPServerCode
+	PrivilegeStreamModeCommandCode
 
 	PrivilegeStreamModeMinValidCode = PrivilegeStreamModeInteractiveShellCode
-	PrivilegeStreamModeMaxValidCode = PrivilegeStreamModeSFTPServerCode
+	PrivilegeStreamModeMaxValidCode = PrivilegeStreamModeCommandCode
+)
+
+// PrivilegePromptMode 底层连续编码与有效边界常量，由 portval.PrivilegePromptMode 单源派生。
+const (
+	PrivilegePromptUnsetCode uint8 = iota
+	PrivilegePromptOnDemandCode
+	PrivilegePromptForceCode
+	PrivilegePromptDenyCode
+
+	PrivilegePromptMinValidCode = PrivilegePromptOnDemandCode
+	PrivilegePromptMaxValidCode = PrivilegePromptDenyCode
 )
 
 // SSHFPType 底层连续编码（RFC 4255 / RFC 6594：1=SHA-1，2=SHA-256），供 DNS SSHFP 摘要长度校验使用。
@@ -322,6 +334,24 @@ func PrivilegeStreamModeName(code uint8) string {
 		PrivilegeStreamModeInvalidCode:          "invalid",
 		PrivilegeStreamModeInteractiveShellCode: "interactive_shell",
 		PrivilegeStreamModeSFTPServerCode:       "sftp_server",
+		PrivilegeStreamModeCommandCode:          "command",
 	}
 	return lookupKeyedName(code, names[:])
+}
+
+// PrivilegePromptModeName 返回 PrivilegePromptMode 底层编码对应的规范小写名称；
+// 零值返回 "unset"，越界非法值返回 "invalid"。
+func PrivilegePromptModeName(code uint8) string {
+	switch code {
+	case PrivilegePromptUnsetCode:
+		return "unset"
+	case PrivilegePromptOnDemandCode:
+		return "auto"
+	case PrivilegePromptForceCode:
+		return "force"
+	case PrivilegePromptDenyCode:
+		return "deny"
+	default:
+		return "invalid"
+	}
 }

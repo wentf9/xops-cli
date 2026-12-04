@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -127,8 +128,17 @@ func (e *Escalator) validateStreamCall(
 }
 
 func applyOptionalStreamTimeout(ctx context.Context, req ports.PrivilegeStreamRequest) (context.Context, context.CancelFunc) {
+	var chosen time.Duration
 	if d, ok := req.Timeout().Get(); ok && d.IsPositive() {
-		return context.WithTimeout(ctx, d.Std())
+		chosen = d.Std()
+	}
+	if cmd, ok := req.Command().Get(); ok {
+		if d, hasT := cmd.Timeout().Get(); hasT && d.IsPositive() && (chosen == 0 || d.Std() < chosen) {
+			chosen = d.Std()
+		}
+	}
+	if chosen > 0 {
+		return context.WithTimeout(ctx, chosen)
 	}
 	return context.WithCancel(ctx)
 }

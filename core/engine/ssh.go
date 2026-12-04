@@ -15,6 +15,7 @@ import (
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 	"github.com/wentf9/xops-cli/core/internal/usecase/resolver"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // ResolveTargetRequest / ExecRequest / InteractiveSSHRequest / RunSSHRequest / ExplicitSSHSessionRequest 描述 SSH 目标解析、命令执行、交互会话与显式 CLI 策略会话请求。
@@ -141,8 +142,8 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 	}
 	pol := req.Policy.OrElse(resolved.Policy())
 	passRef := req.PasswordRef
-	if req.PrivilegePolicy.IsSome() && passRef.IsNone() && !req.PromptPassword {
-		passRef = resolved.PrivilegePasswordRef()
+	if isActivePrivilegePolicy(req.PrivilegePolicy) {
+		passRef = ports.ResolveEffectivePrivilegePasswordRef(req.PasswordRef, req.PromptMode, resolved.PrivilegePasswordRef())
 	}
 	return mapRes(e.session.RunExplicitSSHSession(runCtx, ucsess.ExplicitSSHSessionRequest{
 		ExplicitCLI: req.ExplicitCLI, Plan: resolved.Plan(), Policy: pol, ExplicitCommand: explicitCmd, Subsystem: req.Subsystem,
@@ -152,7 +153,7 @@ func (e *Engine) RunExplicitSSHSession(ctx context.Context, req ExplicitSSHSessi
 		ExecutePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
 		OnStarted:                   req.OnStarted,
 		PrivilegePolicy:             req.PrivilegePolicy, PrivilegeTargetUser: req.PrivilegeTargetUser,
-		PasswordRef: passRef, PromptPassword: req.PromptPassword, PrivilegeTimeout: req.PrivilegeTimeout,
+		PasswordRef: passRef, PromptMode: req.PromptMode, PrivilegeTimeout: req.PrivilegeTimeout,
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
 }
@@ -168,15 +169,16 @@ func (e *Engine) InteractiveSSH(ctx context.Context, req InteractiveSSHRequest) 
 	defer cleanup()
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
 	passRef := req.PasswordRef
-	if req.PrivilegePolicy.IsSome() && passRef.IsNone() && !req.PromptPassword {
-		passRef = resolved.PrivilegePasswordRef()
+	if isActivePrivilegePolicy(req.PrivilegePolicy) {
+		passRef = ports.ResolveEffectivePrivilegePasswordRef(req.PasswordRef, req.PromptMode, resolved.PrivilegePasswordRef())
 	}
+	escOpt, escHelp := resolveSessionEscapeChar(resolved, req.EscapeChar, req.EscapeHelpText)
 	return mapRes(e.session.Interactive(runCtx, ucsess.InteractiveRequest{
 		Plan: resolved.Plan(), NodeID: resolved.NodeID(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
-		RequestTTY: ttyMode, Term: req.Term, EscapeChar: req.EscapeChar, EscapeHelpText: req.EscapeHelpText,
+		RequestTTY: ttyMode, Term: req.Term, EscapeChar: escOpt, EscapeHelpText: escHelp,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
 		PrivilegePolicy: req.PrivilegePolicy, PrivilegeTargetUser: req.PrivilegeTargetUser,
-		PasswordRef: passRef, PromptPassword: req.PromptPassword, PrivilegeTimeout: req.PrivilegeTimeout,
+		PasswordRef: passRef, PromptMode: req.PromptMode, PrivilegeTimeout: req.PrivilegeTimeout,
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
 }
@@ -205,10 +207,11 @@ func (e *Engine) RunSubsystem(ctx context.Context, req SubsystemRequest) (execut
 	}
 	defer cleanup()
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	escOpt, escHelp := resolveSessionEscapeChar(resolved, req.EscapeChar, req.EscapeHelpText)
 	return mapRes(e.session.RunSubsystem(runCtx, ucsess.SubsystemRequest{
 		Plan: resolved.Plan(), Subsystem: req.Subsystem, NodeID: resolved.NodeID(), Term: req.Term, ExtraEnv: req.ExtraEnv,
 		Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode,
-		EscapeChar: req.EscapeChar, EscapeHelpText: req.EscapeHelpText,
+		EscapeChar: escOpt, EscapeHelpText: escHelp,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
 		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}))
@@ -290,6 +293,33 @@ func (e *Engine) resolveTargetForSession(ctx context.Context, preResolved Resolv
 		AllowDNSResolve: allowDNS, AllowAdHocRules: allowAdHocRules,
 	})
 }
+
+// resolveSessionEscapeChar 在请求未显式覆盖 EscapeChar 时继承目标生效策略的 EscapeChar；
+// 若策略继承了非默认转义字符（如 `^` 或 `none`），同时清空面向默认 `~` 预渲染的 EscapeHelpText，
+// 避免交互会话帮助文本与实际生效转义符失配。
+func resolveSessionEscapeChar(
+	resolved ResolvedTarget,
+	reqEsc algebraic.Option[option.EscapeCharSpec],
+	reqHelp string,
+) (algebraic.Option[option.EscapeCharSpec], string) {
+	if reqEsc.IsSome() || !resolved.Policy().IsValid() {
+		return reqEsc, reqHelp
+	}
+	polEsc := resolved.Policy().EscapeChar()
+	if !polEsc.IsValid() {
+		return reqEsc, reqHelp
+	}
+	if !polEsc.Equal(option.DefaultEscapeCharSpec()) {
+		return algebraic.Some(polEsc), ""
+	}
+	return algebraic.Some(polEsc), reqHelp
+}
+
+func isActivePrivilegePolicy(polOpt algebraic.Option[inventory.PrivilegePolicy]) bool {
+	pol, ok := polOpt.Get()
+	return ok && pol.IsValid() && pol.Method() != inventory.PrivilegePolicyNone
+}
+
 func notStartedOutcome(phase execution.StartPhase, code string, err error) execution.ExecutionOutcome {
 	return engineutil.NotStartedOutcome(phase, code, err)
 }

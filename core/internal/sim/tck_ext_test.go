@@ -505,6 +505,11 @@ func TestSim_TCK_SystemPorts(t *testing.T) {
 				tp.SetBlockInputAfterData(true)
 				return tp
 			},
+			NewCancelableStdinTerminal: func(*testing.T) (ports.TerminalPort, io.Reader) {
+				tp := sim.NewSimTerminalPort(true, 100, 32)
+				tp.SetBlockInputAfterData(true)
+				return tp, tp.TTYStdin()
+			},
 			ExpectInteractive:     true,
 			ExerciseSuspend:       true,
 			ExpectedRelayInput:    "local-input-ok",

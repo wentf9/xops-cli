@@ -2,18 +2,14 @@ package transfer
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/plan"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrcore"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrrelay"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/remotecanon"
@@ -126,7 +122,7 @@ func (s *Service) canonicalizeRelay(
 	return gate.CanonicalizeResult{Binding: canBind, Paths: cp, RecursivePaths: rp}, err
 }
 
-// withRelayRemoteFS 先在池租约外按确定性嵌套序（src 外包 dst）借用提权口令，再经 WithMultiLease 打开双端 RemoteFSPort。
+// withRelayRemoteFS 委托至 xfrrelay.WithRelayRemoteFS，在租约外按 src->dst 确定性序借用提权口令并打开双端 RemoteFSPort。
 //
 //xops:syncclosure
 func (s *Service) withRelayRemoteFS(
@@ -135,23 +131,7 @@ func (s *Service) withRelayRemoteFS(
 	prep xfrrelay.PreparedRelay,
 	fn func(ctx context.Context, srcRFS, dstRFS ports.RemoteFSPort) error,
 ) error {
-	pp := s.privPorts()
-	return xfrcore.WithTransferPrivilegePassword(ctx, pp, prep.SrcPriv, prep.SrcNodeID, func(srcPass *secret.SecretBox) error {
-		return xfrcore.WithTransferPrivilegePassword(ctx, pp, prep.DstPriv, prep.DstNodeID, func(dstPass *secret.SecretBox) error {
-			plans := []plan.SealedConnectionPlan{req.SrcPlan, req.DstPlan}
-			err := s.pool.WithMultiLease(ctx, plans, func(leaseCtx context.Context, leases []*pool.Lease) error {
-				return xfrcore.OpenRemoteFSOnLease(leaseCtx, s.privRemoteFS, leases[0], prep.SrcPriv, srcPass, func(sCtx context.Context, srcRFS ports.RemoteFSPort) error {
-					return xfrcore.OpenRemoteFSOnLease(sCtx, s.privRemoteFS, leases[1], prep.DstPriv, dstPass, func(dCtx context.Context, dstRFS ports.RemoteFSPort) error {
-						return fn(dCtx, srcRFS, dstRFS)
-					})
-				})
-			})
-			if err != nil && prep.SharedHop && errors.Is(err, pool.ErrPoolCapacityExceeded) {
-				return domi18n.WrapS(pool.ErrPoolCapacityExceeded, err, domi18n.KeyUCTransferRelayHopCapacity)
-			}
-			return err
-		})
-	})
+	return xfrrelay.WithRelayRemoteFS(ctx, s.pool, s.privPorts(), req, prep, fn)
 }
 
 // CopyRemoteFile 在单条连接租约内执行同主机远端文件流式拷贝（sftpshell cp）：

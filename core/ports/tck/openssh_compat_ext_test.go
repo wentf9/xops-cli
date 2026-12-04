@@ -2,6 +2,7 @@ package tck_test
 
 import (
 	"context"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -174,6 +175,13 @@ func TestTCKOpenSSHCompatSuites(t *testing.T) {
 				memTerminalPort: memTerminalPort{size: ttySize},
 				onSuspend:       func() { suspendCalls++ },
 			}
+		},
+		NewCancelableStdinTerminal: func(*testing.T) (ports.TerminalPort, io.Reader) {
+			blk := &memBlockingTTYReader{done: make(chan struct{})}
+			return memNativeTTYTerminal{
+				memTerminalPort: memTerminalPort{size: ttySize, cancelableSrc: blk},
+				onSuspend:       func() { suspendCalls++ },
+			}, blk
 		},
 		ExpectInteractive: true,
 	})

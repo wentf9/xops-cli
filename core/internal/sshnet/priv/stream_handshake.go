@@ -158,7 +158,7 @@ func (c *promptScanCursor) appendPreReady(data []byte) error {
 	return nil
 }
 
-// runPTYHandshakeScanner 在 InteractiveShell 模式下读取合并 PTY 的 stdoutPipe：
+// runPTYHandshakeScanner 在 InteractiveShell 与 Command PTY 模式下读取合并 PTY 的 stdoutPipe：
 // 128-bit readyMarker 因果支配前置 MOTD/Password: 伪造文本；命中 readyMarker 后立刻保存尾部残余并退出，
 // 确保退出前绝不再对 stdoutPipe 发起任何 Read（零争抢）。
 func runPTYHandshakeScanner(ctx context.Context, src io.Reader, state *streamHandshakeState) error {
@@ -410,21 +410,21 @@ func classifyStreamHandshakeErr(
 		return ctxErr
 	}
 	if errors.Is(err, ports.ErrAuthFailed) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, ports.ErrUnsupported) || errors.Is(err, ports.ErrNotFound) {
+		errors.Is(err, ports.ErrUnsupported) || errors.Is(err, ports.ErrNotFound) ||
+		errors.Is(err, ports.ErrPermissionDenied) {
 		return err
 	}
 	diag := state.diagText()
-	if req.Mode() == ports.PrivilegeStreamModeSFTPServer {
-		if state.notFoundFlag.Load() || (state.tokens.notFoundMarker != "" && strings.Contains(diag, state.tokens.notFoundMarker)) {
-			return domi18n.EF(ports.ErrNotFound, domi18n.KeyTransferSFTPServerNotFound)
-		}
-		if isRequireTTYDiagnostic(diag) {
-			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivSFTPRequiresSudoOrNoPass)
-		}
+	isSFTP := req.Mode() == ports.PrivilegeStreamModeSFTPServer
+	if isSFTP && (state.notFoundFlag.Load() || (state.tokens.notFoundMarker != "" && strings.Contains(diag, state.tokens.notFoundMarker))) {
+		return domi18n.EF(ports.ErrNotFound, domi18n.KeyTransferSFTPServerNotFound)
+	}
+	if classified := classifyPreReadyDiagnostic(req.Method(), diag, isSFTP); classified != nil {
+		return classified
 	}
 	if errors.Is(err, errStreamReadyNotFound) {
-		if sentAttempts > 0 || req.NonInteractive() || isAuthRejectionDiagnostic(diag) {
-			return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivAuthRejected)
+		if authErr := classifyPreReadyAuthEnded(diag, sentAttempts, req.NonInteractive()); authErr != nil {
+			return authErr
 		}
 		return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivStreamReadyNotFound)
 	}

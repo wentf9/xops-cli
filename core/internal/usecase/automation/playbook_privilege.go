@@ -11,9 +11,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/privpass"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -27,23 +27,36 @@ type probedNodePrivilege struct {
 }
 
 // validatePlaybookPrivilegePorts 在门控前校验需要提权执行的 Playbook 所需出站端口是否齐备（Fail-Closed）。
-func (s *Service) validatePlaybookPrivilegePorts(req PlaybookRequest, hasPrivilege bool) error {
+func (s *Service) validatePlaybookPrivilegePorts(
+	req PlaybookRequest,
+	targets []autoplan.TargetMeta,
+	settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+	hasPrivilege bool,
+) error {
 	if !hasPrivilege {
 		return nil
 	}
 	if s.escalator == nil {
 		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "PrivilegeEscalationPort"))
 	}
-	if req.PrivilegePasswordRef.IsSome() && s.vault == nil {
+	if autoplan.PlaybookNeedsVault(req.Playbook, targets, req.Privilege, settingsPriv, req.PrivilegePasswordRef, req.PrivilegePromptMode) && s.vault == nil {
 		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
 	}
-	if req.PromptPrivilegePassword && (s.interaction == nil || !s.interaction.CanInteract()) {
+	if autoplan.PlaybookNeedsForcedPrompt(req.Playbook, targets, req.Privilege, settingsPriv, req.PrivilegePasswordRef, req.PrivilegePromptMode) && (s.interaction == nil || !s.interaction.CanInteract()) {
 		return domi18n.EF(ports.ErrInteractionUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InteractionPort"))
 	}
 	return nil
 }
 
-// execPrivilegedCommandWithLease 在 pool.WithLease 外完成提权口令作用域借用（防 LeaseScope 泄漏），
+// playbookPrivAttempt 承载单次 Playbook 提权尝试在租约内产生的执行结果与阶段标记，
+// 供泛型 privpass.Execute 收口后与 ErrFromAttempt 配合保证 outcome 与 err 零脱节。
+type playbookPrivAttempt struct {
+	outcome         execution.ExecutionOutcome
+	enteredLease    bool
+	escalatorCalled bool
+}
+
+// execPrivilegedCommandWithLease 在 pool.WithLease 外通过四槽 privpass.CredentialSources 求解提权口令（防 LeaseScope 泄漏），
 // 并在租约内执行 WorkDir TOCTOU 复核、外层方言探测重投影、auto 提权探测与 RunPrivileged 调用。
 func (rc *playbookRunContext) execPrivilegedCommandWithLease(
 	ctx context.Context,
@@ -63,44 +76,59 @@ func (rc *playbookRunContext) execPrivilegedCommandWithLease(
 		err := domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "PrivilegeEscalationPort"))
 		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "escalator_unavailable", err), err
 	}
-	passRef := rc.resolvePrivilegePasswordRef(target)
-	var outcome execution.ExecutionOutcome
-	var enteredPool, enteredLease, escalatorCalled bool
-	runErr := rc.withPrivilegePassword(ctx, target.nodeID, policy, passRef, func(passBox *secret.SecretBox) error {
-		enteredPool = true
-		return rc.svc.pool.WithLease(ctx, target.plan, func(leaseCtx context.Context, lease *pool.Lease) error {
-			enteredLease = true
+	spec := privpass.Spec{
+		Sources: privpass.CredentialSources{
+			RequestRef: rc.req.PrivilegePasswordRef,
+			PromptMode: rc.req.PrivilegePromptMode,
+			NodeRef:    target.privilegePasswordRef,
+			TargetHop:  targetHop,
+		},
+		NonInteractive:     policy.NonInteractive(),
+		AllowLoginFallback: privpass.PolicyAllowsLoginFallback(policy),
+		MethodLabel:        policy.Method().String(),
+		NodeID:             target.nodeID.String(),
+		Vault:              rc.svc.vault,
+		Interaction:        rc.svc.interaction,
+		PromptGuard:        rc.promptMu,
+	}
+	execRes := privpass.Execute[playbookPrivAttempt](ctx, spec, func(passBox *secret.SecretBox, in privpass.AttemptInput) privpass.AttemptResult[playbookPrivAttempt] {
+		var att playbookPrivAttempt
+		var probed ports.PrivilegeMethod
+		var unretryable bool
+		leaseErr := rc.svc.pool.WithLease(ctx, target.plan, func(leaseCtx context.Context, lease *pool.Lease) error {
+			att.enteredLease = true
 			var err error
-			outcome, escalatorCalled, err = rc.runPrivilegedInLease(
-				leaseCtx, lease, target.nodeID, targetHop, cmd, policy, passBox, authBinding, verifyWorkDir, stdout, stderr,
+			att.outcome, att.escalatorCalled, probed, err = rc.runPrivilegedInLease(
+				leaseCtx, lease, target.nodeID, targetHop, cmd, policy, passBox, in.LoginFallbackOnly, authBinding, verifyWorkDir, stdout, stderr,
 			)
+			if !att.escalatorCalled || att.outcome == nil || att.outcome.Kind() != execution.OutcomeKindNotStarted {
+				unretryable = true
+			}
 			return err
 		})
+		if !att.enteredLease {
+			unretryable = true
+		}
+		return privpass.AttemptResult[playbookPrivAttempt]{
+			Value:        att,
+			ProbedMethod: probed,
+			Unretryable:  unretryable,
+			Err:          leaseErr,
+		}
 	})
-	return finalizePrivilegedOutcome(ctx, outcome, runErr, enteredPool, enteredLease, escalatorCalled)
+	return finalizePlaybookPrivResult(ctx, execRes)
 }
 
-func finalizePrivilegedOutcome(
+func finalizePlaybookPrivResult(
 	ctx context.Context,
-	outcome execution.ExecutionOutcome,
-	runErr error,
-	enteredPool, enteredLease, escalatorCalled bool,
+	execRes privpass.ExecuteResult[playbookPrivAttempt],
 ) (execution.ExecutionOutcome, error) {
-	if !escalatorCalled {
-		err := autoplan.FirstErr(runErr, ctx.Err(), ports.ErrClosed)
-		if outcome == nil || !outcome.IsValid() {
-			phase, code := execution.StartPhaseRequestRejected, "privilege_prestart_failed"
-			if enteredPool && !enteredLease {
-				phase, code = execution.StartPhaseDial, "lease_failed"
-			}
-			outcome = autoplan.MakeNotStartedOutcome(phase, code, err)
-		}
-		return outcome, err
+	if !execRes.ErrFromAttempt {
+		err := autoplan.FirstErr(execRes.Err, ctx.Err(), ports.ErrClosed)
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseRequestRejected, "privilege_prestart_failed", err), err
 	}
-	if outcome == nil || !outcome.IsValid() {
-		return autoplan.ClassifyPrivilegeOutcome(ctx, nil, runErr), runErr
-	}
-	return outcome, runErr
+	att := execRes.Value
+	return autoplan.FinalizePrivilegedOutcome(ctx, att.outcome, execRes.Err, true, att.enteredLease, att.escalatorCalled)
 }
 
 func (rc *playbookRunContext) runPrivilegedInLease(
@@ -112,20 +140,21 @@ func (rc *playbookRunContext) runPrivilegedInLease(
 	policy inventory.PrivilegePolicy,
 	//xops:borrowed
 	passBox *secret.SecretBox,
+	loginFallbackOnly bool,
 	authBinding security.OperationBinding,
 	verifyWorkDir bool,
 	stdout, stderr io.Writer,
-) (execution.ExecutionOutcome, bool, error) {
+) (execution.ExecutionOutcome, bool, ports.PrivilegeMethod, error) {
 	if err := verifyCommandWorkDirInLease(ctx, lease, authBinding, verifyWorkDir, cmd.WorkDir()); err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseAuthorize, "workdir_scope_escalated", err), false, ports.PrivilegeMethodInvalid, err
 	}
 	cmd, err := rc.reprojectPrivilegeCommandInLease(ctx, lease, nodeID, cmd)
 	if err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_dialect_failed", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_dialect_failed", err), false, ports.PrivilegeMethodInvalid, err
 	}
 	method, err := rc.resolvePrivilegeMethodInLease(ctx, lease, nodeID, policy)
 	if err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_method_failed", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseSessionOpen, "privilege_method_failed", err), false, ports.PrivilegeMethodInvalid, err
 	}
 	privReq, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
 		Method:         method,
@@ -136,15 +165,19 @@ func (rc *playbookRunContext) runPrivilegedInLease(
 		PromptPattern:  policy.PromptPattern(),
 	})
 	if err != nil {
-		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_privilege_request", err), false, err
+		return autoplan.MakeNotStartedOutcome(execution.StartPhaseValidate, "invalid_privilege_request", err), false, method, err
+	}
+	var effBox *secret.SecretBox
+	if privpass.ShouldUseBoxForMethod(method, loginFallbackOnly) {
+		effBox = passBox
 	}
 	streams := ports.ExecStreams{
 		Stdout: stdout,
 		Stderr: stderr,
 		Env:    autoplan.FilterSendEnv(targetHop, rc.svc.env),
 	}
-	out, runErr := rc.svc.escalator.RunPrivileged(ctx, lease, privReq, passBox, streams)
-	return autoplan.ClassifyPrivilegeOutcome(ctx, out, runErr), true, runErr
+	out, runErr := rc.svc.escalator.RunPrivileged(ctx, lease, privReq, effBox, streams)
+	return autoplan.ClassifyPrivilegeOutcome(ctx, out, runErr), true, method, runErr
 }
 
 // reprojectPrivilegeCommandInLease 对未知外层方言且注入 ShellProbe 的节点按 NodeID 缓存探测一次外层方言，
@@ -208,51 +241,6 @@ func (rc *playbookRunContext) resolveOuterDialectInLease(
 	return dialect, nil
 }
 
-func (rc *playbookRunContext) resolvePrivilegePasswordRef(target TargetNode) algebraic.Option[secret.Ref] {
-	if rc.req.PrivilegePasswordRef.IsSome() {
-		return rc.req.PrivilegePasswordRef
-	}
-	return target.privilegePasswordRef
-}
-
-// withPrivilegePassword 在同步作用域闭包内借用可选提权口令 *secret.SecretBox 并透传至回调（0 明文消费）。
-//
-//xops:syncclosure
-//xops:borrowed
-func (rc *playbookRunContext) withPrivilegePassword(
-	ctx context.Context,
-	nodeID inventory.NodeID,
-	policy inventory.PrivilegePolicy,
-	passRef algebraic.Option[secret.Ref],
-	fn func(passBox *secret.SecretBox) error,
-) error {
-	if policy.NonInteractive() {
-		return fn(nil)
-	}
-	if ref, hasRef := passRef.Get(); hasRef {
-		if rc.svc.vault == nil {
-			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
-		}
-		return rc.svc.vault.WithSecret(ctx, ref, func(box *secret.SecretBox) error { return fn(box) })
-	}
-	if !rc.req.PromptPrivilegePassword {
-		return fn(nil)
-	}
-	if rc.svc.interaction == nil || !rc.svc.interaction.CanInteract() {
-		return domi18n.EF(ports.ErrInteractionUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InteractionPort"))
-	}
-	tMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeTitle)
-	bMsg := domi18n.NewMessage(domi18n.KeyInteractPrivilegeBody, domi18n.BoundStr("method", policy.Method().String()), domi18n.BoundStr("node", nodeID.String()))
-	promptReq, err := ports.NewSecretPromptRequest(ports.SecretPromptRequestSpec{
-		Title: tMsg.Canonical(), Prompt: bMsg.Canonical(), Subject: nodeID.String(),
-		TitleMessage: algebraic.Some(tMsg), BodyMessage: algebraic.Some(bMsg),
-	})
-	if err != nil {
-		return err
-	}
-	return rc.svc.interaction.PromptSecret(ctx, promptReq, func(box *secret.SecretBox) error { return fn(box) })
-}
-
 // resolvePrivilegeMethodInLease 将持久化 PrivilegePolicy 解析为具体三态 ports.PrivilegeMethod（sudo/su/doas）；
 // method==auto 时在当前租约内执行跨壳统一只读探测（sudo > doas > su）并按节点缓存成功结果。
 func (rc *playbookRunContext) resolvePrivilegeMethodInLease(
@@ -273,7 +261,7 @@ func (rc *playbookRunContext) resolvePrivilegeMethodInLease(
 	if cached.hasAutoMethod && cached.autoMethod.IsValid() {
 		return cached.autoMethod, nil
 	}
-	probed, err := probePlaybookAutoPrivilege(ctx, lease)
+	probed, err := autoplan.ProbeAutoPrivilegeMethod(ctx, lease)
 	if err != nil {
 		return ports.PrivilegeMethodInvalid, err
 	}
@@ -283,39 +271,4 @@ func (rc *playbookRunContext) resolvePrivilegeMethodInLease(
 	rc.probedPriv[nodeID] = cur
 	rc.probedPrivMu.Unlock()
 	return probed, nil
-}
-
-func probePlaybookAutoPrivilege(ctx context.Context, lease *pool.Lease) (ports.PrivilegeMethod, error) {
-	probePlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
-		Kind:           execution.PlanKindCommand,
-		Profile:        execution.DefaultServerLaunchProfile(),
-		Command:        autoplan.PrivilegeAutoProbeCommand,
-		MaxOutputBytes: algebraic.Some(autoplan.MaxPrivilegeProbeOutputBytes),
-	})
-	if err != nil {
-		return ports.PrivilegeMethodInvalid, err
-	}
-	sess, err := lease.OpenSession(ctx)
-	if err != nil {
-		return ports.PrivilegeMethodInvalid, err
-	}
-	defer func() { _ = sess.Close() }()
-	outW := autoplan.NewBoundedCaptureWriter(ctx, nil, events.OutputStreamStdout, autoplan.MaxPrivilegeProbeOutputBytes)
-	if err := sess.Start(ctx, probePlan, ports.ExecStreams{Stdout: outW}); err != nil {
-		return ports.PrivilegeMethodInvalid, err
-	}
-	waitOut, waitErr := sess.Wait(ctx)
-	if waitErr != nil {
-		return ports.PrivilegeMethodInvalid, waitErr
-	}
-	comp, ok := waitOut.(*execution.OutcomeCompleted)
-	if !ok || !comp.Succeeded() {
-		return ports.PrivilegeMethodInvalid, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_auto"))
-	}
-	rawOut, _ := outW.Snapshot()
-	method, ok := autoplan.ParseAutoProbePrivilegeMethod(string(rawOut))
-	if !ok {
-		return ports.PrivilegeMethodInvalid, domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "privilege_auto"))
-	}
-	return method, nil
 }

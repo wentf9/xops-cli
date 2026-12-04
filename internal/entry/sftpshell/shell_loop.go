@@ -69,7 +69,7 @@ func (s *Shell) classifyInteractiveReadErr(ctx context.Context, err error) (bool
 }
 
 // readOneInteractiveLine 在单次 WithRaw 同步作用域内调用 lineedit.ReadLine 读取单行输入并在返回前无条件退出 raw 模式。
-// 若 Tab 补全命中未缓存远端目录，必先退场 WithRaw 恢复 cooked 终端再以 2s 有界超时拉取目录（--sudo --prompt-password 时直接跳过），
+// 若 Tab 补全命中未缓存远端目录，必先退场 WithRaw 恢复 cooked 终端再以 2s 有界超时拉取目录（PrivilegePromptForce 强制提示模式直接跳过），
 // 填充缓存后携带原 (buf, cursor) 重新进入 WithRaw，彻底杜绝原始终端下的 InteractionPort 死锁。
 func (s *Shell) readOneInteractiveLine(ctx context.Context) (lineedit.Result, error) {
 	var (
@@ -106,8 +106,8 @@ func (s *Shell) readOneInteractiveLine(ctx context.Context) (lineedit.Result, er
 
 // prefetchRemoteCompleteCooked 仅在退场 raw 模式后的 cooked 终端下执行短超时远端目录列举并写入补全缓存。
 func (s *Shell) prefetchRemoteCompleteCooked(ctx context.Context, dir string) {
-	if s.privilege.PromptPassword {
-		// --sudo --prompt-password 绝不在 Tab 补全时触发提权口令交互，写入空缓存占位避免重复退场。
+	if s.privilege.PromptMode == engine.PrivilegePromptForce {
+		// 显式强制提示提权口令（--prompt-password / PrivilegePromptForce）绝不在 Tab 补全时触发交互，写入空缓存占位避免重复退场。
 		s.completer.PutRemoteCache(dir, nil)
 		return
 	}
@@ -241,6 +241,9 @@ func allShellCommands() []string {
 	}
 }
 
+// listRemoteForComplete 为 Tab 补全预取远端目录条目：直接复用会话 s.remoteCall(nil)
+// （保留连接池热连接且零重复 DNS/配置解析，同时兼容 TargetSpec 与预解析 Target 双启动模式），
+// 并在提权选项副本上显式置 PromptMode=PrivilegePromptDeny，物理阻断任何按需提权弹窗与锁库/拒密降级弹窗。
 func (s *Shell) listRemoteForComplete(ctx context.Context, dir string) ([]complete.Entry, error) {
 	target := s.remoteDir
 	if dir != "" {
@@ -250,9 +253,11 @@ func (s *Shell) listRemoteForComplete(ctx context.Context, dir string) ([]comple
 			return nil, err
 		}
 	}
+	priv := s.privilege
+	priv.PromptMode = engine.PrivilegePromptDeny
 	res, err := s.eng.ListRemoteDir(ctx, engine.RemotePathOpRequest{
 		RemoteCall: s.remoteCall(nil),
-		Privilege:  s.privilege,
+		Privilege:  priv,
 		Path:       target,
 	})
 	if err != nil {

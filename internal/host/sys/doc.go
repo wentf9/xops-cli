@@ -3,7 +3,7 @@
 //   - ports.Entropy（基于 crypto/rand 的并发安全密码学熵源）
 //   - ports.EnvPort（只读环境变量与本机主机/用户/UID/主目录快照）
 //   - ports.ProcessPort 与 LookPath（受控子进程执行、进程组/Windows JobObject 清理、stdio 管道连接与防 PATH TOCTOU 解析）
-//   - ports.TerminalPort / SuspendableTerminalHandle / NativeTTYFDProvider（可重入 raw/cooked 切换、SIGTSTP/SIGCONT 挂起、原生控制 TTY FD 借出与 writeMu 并发写安全中继）
+//   - ports.TerminalPort / SuspendableTerminalHandle / NativeTTYFDProvider（可重入 raw/cooked 切换、SIGTSTP/SIGCONT 挂起、原生控制 TTY FD 借出、WrapCancelableStdin 可取消 ContextReader 包装与 writeMu 并发写安全中继）
 //   - DetachedMuxSpawner / DetachController / ConnectDetachedHandshake（基于 core/osfs 一次性 Owner-Only AF_UNIX 握手套接字与 OpenNullDevice 的四平台同构跨进程后台化与防僵尸回收）
 //
 // 本包是全仓唯一获准直接调用 os.Getenv / os/exec / PTY 原语的白名单包，但仍严格恪守：

@@ -157,7 +157,7 @@ func TestExecSingle_InheritsNodeExecutionWithoutGlobalShadowing(t *testing.T) {
 
 // TestExecPrivileged_InheritsNodeExecutionPrivilegeAndPasswordRef 验证 MCP terminal_exec action=exec_privileged
 // 与 Engine.ExecPrivileged 对齐：继承 Node.Execution、Node.Privilege（含 auto/non_interactive/prompt_pattern）与
-// Node.PrivilegePasswordRef，支持显式 privilege_method="auto" 及全参数覆写，并恒保持 PromptPassword=false。
+// Node.PrivilegePasswordRef，支持显式 privilege_method="auto" 及全参数覆写，并恒保持 PromptMode=PrivilegePromptDeny。
 func TestExecPrivileged_InheritsNodeExecutionPrivilegeAndPasswordRef(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	fx := mustBuildExecAlignFixture(t)
@@ -177,8 +177,8 @@ func assertExecPrivInheritAutoAndSuPattern(t *testing.T, fx execAlignFixture) {
 	if err != nil {
 		t.Fatalf("buildExecPrivilegedRequest(fish-auto): %v", err)
 	}
-	if reqAuto.Privilege.IsValid() || reqAuto.PromptPassword || !reqAuto.Command.IsSome() {
-		t.Fatalf("节点策略继承路径应走 Policy+Command 且 PromptPassword=false: %+v", reqAuto)
+	if reqAuto.Privilege.IsValid() || reqAuto.PromptMode != ports.PrivilegePromptDeny || !reqAuto.Command.IsSome() {
+		t.Fatalf("节点策略继承路径应走 Policy+Command 且 PromptMode=Deny: %+v", reqAuto)
 	}
 	assertOptEqual(t, "auto.NodeExecution", reqAuto.NodeExecution, algebraic.Some(fx.nodeFish))
 	assertOptEqual(t, "auto.Policy", reqAuto.Policy, algebraic.Some(fx.autoPol))
@@ -196,8 +196,8 @@ func assertExecPrivInheritAutoAndSuPattern(t *testing.T, fx execAlignFixture) {
 	assertOptEqual(t, "su.NodeExecution", reqSu.NodeExecution, algebraic.Some(fx.nodeFish))
 	assertOptEqual(t, "su.Policy", reqSu.Policy, algebraic.Some(fx.suPatPol))
 	assertOptEqual(t, "su.PasswordRef", reqSu.PasswordRef, algebraic.Some(fx.nodeRef))
-	if reqSu.PromptPassword {
-		t.Fatalf("MCP exec_privileged 必须恒 PromptPassword=false")
+	if reqSu.PromptMode != ports.PrivilegePromptDeny {
+		t.Fatalf("MCP exec_privileged 必须恒 PromptMode=Deny，实际=%v", reqSu.PromptMode)
 	}
 
 	suNIArgs := mustDecodeTerminalExecArgs(t, `{"action":"exec_privileged","target":"fish-su-pat","command":"whoami","non_interactive":true}`)
@@ -224,8 +224,8 @@ func assertExecPrivExplicitAutoAndOverrides(t *testing.T, fx execAlignFixture) {
 	}
 	wantPlainAuto, _ := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicyAuto})
 	assertOptEqual(t, "plainAuto.Policy", reqPlainAuto.Policy, algebraic.Some(wantPlainAuto))
-	if reqPlainAuto.Privilege.IsValid() || !reqPlainAuto.Command.IsSome() || reqPlainAuto.PromptPassword {
-		t.Fatalf("显式 auto 必须构造 Policy+Command 且 PromptPassword=false: %+v", reqPlainAuto)
+	if reqPlainAuto.Privilege.IsValid() || !reqPlainAuto.Command.IsSome() || reqPlainAuto.PromptMode != ports.PrivilegePromptDeny {
+		t.Fatalf("显式 auto 必须构造 Policy+Command 且 PromptMode=Deny: %+v", reqPlainAuto)
 	}
 
 	// 2. 显式 privilege_method="auto" + non_interactive=false 覆盖 fish-auto 节点的 non_interactive=true。
@@ -246,8 +246,8 @@ func assertExecPrivExplicitAutoAndOverrides(t *testing.T, fx execAlignFixture) {
 	if !reqOvr.Privilege.IsValid() || reqOvr.Privilege.Method() != ports.PrivilegeMethodSudo || !reqOvr.Privilege.NonInteractive() {
 		t.Fatalf("显式 sudo 覆写未生成合法 PrivilegeRequest: %+v", reqOvr.Privilege)
 	}
-	if reqOvr.Policy.IsSome() || reqOvr.Command.IsSome() || reqOvr.PromptPassword {
-		t.Fatalf("显式具体提权方式不得同时填充 Policy/Command 或开启 PromptPassword: %+v", reqOvr)
+	if reqOvr.Policy.IsSome() || reqOvr.Command.IsSome() || reqOvr.PromptMode != ports.PrivilegePromptDeny {
+		t.Fatalf("显式具体提权方式不得同时填充 Policy/Command 且必须保持 PromptMode=Deny: %+v", reqOvr)
 	}
 	assertOptEqual(t, "ovr.NodeExecution", reqOvr.NodeExecution, algebraic.Some(fx.nodeFish))
 	assertOptEqual(t, "ovr.PasswordRef", reqOvr.PasswordRef, algebraic.Some(ovrRef))
@@ -285,4 +285,16 @@ func assertExecPrivInvalidParamsFailClosed(t *testing.T, fx execAlignFixture) {
 		t.Fatalf("buildExecPrivilegedRequest(priv-none): %v", err)
 	}
 	assertOptEqual(t, "none.Policy", reqNone.Policy, algebraic.Some(fx.nonePol))
+	if reqNone.PromptMode != ports.PrivilegePromptDeny {
+		t.Fatalf("MCP exec_privileged(priv-none) 必须保持 PromptMode=Deny，实际=%v", reqNone.PromptMode)
+	}
+
+	// MCP file/transfer CallBase 纵深防御：恒设置 Privilege.PromptMode=PrivilegePromptDeny 且 Policy=None。
+	base, err := fx.reg.buildTransferCallBase(ctx, "fish-auto", algebraic.None[security.RiskLevel](), algebraic.None[protocol.ApprovalSubmissionDTO]())
+	if err != nil {
+		t.Fatalf("buildTransferCallBase(fish-auto): %v", err)
+	}
+	if base.Privilege.Policy.IsSome() || base.Privilege.PromptMode != ports.PrivilegePromptDeny {
+		t.Fatalf("MCP transfer CallBase 必须显式置 PromptMode=Deny 且不激活提权策略: %+v", base.Privilege)
+	}
 }

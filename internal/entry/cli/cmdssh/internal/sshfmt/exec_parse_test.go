@@ -336,6 +336,22 @@ func assertExecScriptAndSymlinkPolicyErrors(t *testing.T) {
 	if _, err := sshfmt.ParseExecArgs([]string{"-t", "-T", "--shell", "/scripts/a.sh", "node1"}); err != nil {
 		t.Fatalf("-t -T 末次取消 PTY 应允许脚本模式: %v", err)
 	}
+	// --json 与 -t/-tt 互斥，防止 Raw-TTY 污染 JSON stdout；-T 与 --json=false 覆写放行。
+	for _, args := range [][]string{
+		{"--json", "-t", "node1", "--", "id"},
+		{"--json", "-tt", "--sudo", "node1", "--", "id"},
+	} {
+		_, err := sshfmt.ParseExecArgs(args)
+		assertExecUsageErrorID(t, strings.Join(args, " "), err, rooti18n.KeyCLIInteractiveNoJSON)
+	}
+	for _, okArgs := range [][]string{
+		{"--json", "-t", "-T", "node1", "--", "id"},
+		{"-t", "--json", "--json=false", "node1", "--", "id"},
+	} {
+		if _, err := sshfmt.ParseExecArgs(okArgs); err != nil {
+			t.Fatalf("exec(%v) 应放行: %v", okArgs, err)
+		}
+	}
 }
 
 func assertExecUsageErrorID(t *testing.T, label string, err error, wantID domi18n.MessageID) {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -111,6 +112,62 @@ func verifyPrivilegedStreamContract(t *testing.T, fx PrivilegedStreamFixture) {
 
 	sentinel := errors.New("tck stream callback sentinel")
 	requireErrIs(t, runWithPass(func(context.Context, ports.PrivilegedStreamHandle) error { return sentinel }), sentinel, "回调错误须原样透传")
+
+	verifyPrivilegedCommandStreamContract(t, ctx, fx, port, opener, ptySize, streams)
+}
+
+func verifyPrivilegedCommandStreamContract(
+	t *testing.T,
+	ctx context.Context,
+	fx PrivilegedStreamFixture,
+	port ports.PrivilegedStreamPort,
+	opener ports.SessionOpener,
+	ptySize ports.TerminalSize,
+	streams ports.ExecStreams,
+) {
+	t.Helper()
+	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindCommand,
+		Profile: execution.DefaultServerLaunchProfile(),
+		Command: "id",
+	})
+	requireNoErr(t, err, "NewCommandPlan(command stream)")
+	cmdReq, err := ports.NewPrivilegeStreamRequest(ports.PrivilegeStreamRequestSpec{
+		Method:  ports.PrivilegeMethodSudo,
+		Mode:    ports.PrivilegeStreamModeCommand,
+		Command: algebraic.Some(cmdPlan),
+	})
+	requireNoErr(t, err, "NewPrivilegeStreamRequest(command)")
+
+	noop := func(context.Context, ports.PrivilegedStreamHandle) error { return nil }
+	_, err = port.WithPrivilegedStream(ctx, opener, cmdReq, nil, ports.ExecStreams{}, noop)
+	requireErrIs(t, err, ports.ErrInvalidArgument, "Command 模式缺少 PTY 须返回 ErrInvalidArgument")
+
+	var captured ports.PrivilegedStreamHandle
+	invoke := func(pass *secret.SecretBox) error {
+		out, rErr := port.WithPrivilegedStream(ctx, opener, cmdReq, pass, streams, func(cbCtx context.Context, stream ports.PrivilegedStreamHandle) error {
+			captured = stream
+			requireTrue(t, stream != nil && stream.Stdin() != nil && stream.Stdout() != nil, "Command 流句柄与 Stdin/Stdout 不得为 nil")
+			requireNoErr(t, stream.ResizePTY(cbCtx, ptySize), "Command ResizePTY")
+			requireNoErr(t, stream.Signal(cbCtx, "TERM"), "Command Signal")
+			return nil
+		})
+		if rErr == nil {
+			requireTrue(t, out != nil && out.IsValid(), "Command WithPrivilegedStream 须返回有效 ExecutionOutcome")
+		}
+		return rErr
+	}
+	if fx.RequirePassword {
+		passStr := fx.CorrectPassword
+		if passStr == "" {
+			passStr = TestSecretTokenA
+		}
+		requireNoErr(t, secret.WithBytes([]byte(passStr), invoke), "WithPrivilegedStream(command with pass)")
+	} else {
+		requireNoErr(t, invoke(nil), "WithPrivilegedStream(command passwordless)")
+	}
+	requireTrue(t, captured != nil, "Command 模式回调应执行")
+	assertPrivilegedStreamRevoked(t, ctx, captured, ptySize)
 }
 
 func assertPrivilegedStreamRevoked(t *testing.T, ctx context.Context, captured ports.PrivilegedStreamHandle, ptySize ports.TerminalSize) {
@@ -145,6 +202,18 @@ func verifyPrivilegedRemoteFSContract(t *testing.T, fx PrivilegedStreamFixture) 
 		Mode:   ports.PrivilegeStreamModeInteractiveShell,
 	})
 	requireNoErr(t, err, "NewPrivilegeStreamRequest(shell)")
+	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindCommand,
+		Profile: execution.DefaultServerLaunchProfile(),
+		Command: "id",
+	})
+	requireNoErr(t, err, "NewCommandPlan(command)")
+	cmdReq, err := ports.NewPrivilegeStreamRequest(ports.PrivilegeStreamRequestSpec{
+		Method:  ports.PrivilegeMethodSudo,
+		Mode:    ports.PrivilegeStreamModeCommand,
+		Command: algebraic.Some(cmdPlan),
+	})
+	requireNoErr(t, err, "NewPrivilegeStreamRequest(command)")
 	rootPath, err := pathalg.ParseRemotePath("/")
 	requireNoErr(t, err, "ParseRemotePath(/)")
 
@@ -155,6 +224,7 @@ func verifyPrivilegedRemoteFSContract(t *testing.T, fx PrivilegedStreamFixture) 
 	requireErr(t, rfsPort.WithPrivilegedRemoteFS(ctx, nil, sftpReq, nil, noop), "nil opener")
 	requireErr(t, rfsPort.WithPrivilegedRemoteFS(ctx, opener, zeroReq, nil, noop), "zero req")
 	requireErrIs(t, rfsPort.WithPrivilegedRemoteFS(ctx, opener, shellReq, nil, noop), ports.ErrInvalidArgument, "InteractiveShell mode rejected")
+	requireErrIs(t, rfsPort.WithPrivilegedRemoteFS(ctx, opener, cmdReq, nil, noop), ports.ErrInvalidArgument, "Command mode rejected")
 	requireErrIs(t, rfsPort.WithPrivilegedRemoteFS(ctx, opener, sftpReq, nil, nil), ports.ErrNilCallback, "nil fn")
 
 	var captured ports.RemoteFSPort

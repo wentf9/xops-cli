@@ -13,7 +13,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/foundation/trace"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -285,4 +287,29 @@ func EmitDiagnostic(ctx context.Context, sink ports.DiagnosticSink, level uint8,
 	if err == nil {
 		sink.Emit(ctx, rec)
 	}
+}
+
+// BuildLocalCommandGateReq 构造 ADR-019 C2 本机 LocalCommand 预授权阶段的 CapExecute 门控请求（风险恒抬升至 RiskDangerous）。
+func BuildLocalCommandGateReq(
+	connPlan plan.SealedConnectionPlan,
+	targetHop plan.HopSpec,
+	nodeID string,
+	lcPlan LocalCommandPlan,
+	risk algebraic.Option[security.RiskLevel],
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+) (gate.GateRequest[security.CapExecute], error) {
+	return BuildGateReq[security.CapExecute](GateReqInput{
+		Plan:         connPlan,
+		TargetHop:    targetHop,
+		NodeID:       nodeID,
+		Action:       "local_command",
+		Summary:      "local_command " + lcPlan.FrozenExecPath,
+		Risk:         security.RiskDangerous.Join(risk.OrElse(security.RiskSafe)),
+		CmdDigest:    algebraic.Some(lcPlan.BindingDigest),
+		CommandTexts: lcPlan.PreCheckTexts,
+		Params:       map[string]string{"user": targetHop.Username().String(), "local_command_exec": lcPlan.FrozenExecPath},
+		Approval:     approval,
+		Stream:       stream,
+	})
 }

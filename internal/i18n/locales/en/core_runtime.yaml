@@ -198,6 +198,8 @@ sshnet.priv.dialect_posix_only: "privilege escalation only supports POSIX dialec
 sshnet.priv.handshake_timeout: "timed out waiting for remote privilege escalation handshake"
 sshnet.priv.password_required: "remote privilege escalation requires a password"
 sshnet.priv.auth_rejected: "remote privilege escalation authentication rejected"
+sshnet.priv.permission_denied: "remote privilege escalation denied by policy or permissions"
+sshnet.priv.tty_required: "remote privilege escalation requires a controlling TTY"
 sshnet.priv.token_gen_failed: "failed to generate privilege handshake tokens"
 sshnet.priv.build_cmd_failed: "failed to build privilege escalation command"
 sshnet.priv.quote_arg_failed: "failed to quote privilege escalation argument"
@@ -224,7 +226,7 @@ sshnet.sftp.remote_size_limit: "remote file or stream size {size} exceeds limit 
 
 # ---- ADR-020 Phase P1 SSHNet Privileged Stream & SFTP ----
 sshnet.priv.sftp_requires_sudo_or_nopass: "privileged SFTP without PTY requires sudo or non-interactive doas"
-sshnet.priv.stream_pty_required: "privileged interactive shell stream requires PTY"
+sshnet.priv.stream_pty_required: "privileged interactive stream requires PTY"
 sshnet.priv.stream_pty_forbidden: "privileged SFTP stream must not allocate PTY"
 sshnet.priv.stream_ready_not_found: "privileged stream exited before ready frame arrived"
 sshnet.sftp.privileged_stream_failed: "failed to establish privileged SFTP stream"

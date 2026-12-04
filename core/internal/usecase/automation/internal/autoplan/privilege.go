@@ -108,10 +108,10 @@ type PlaybookPrivilegeBindingSpec struct {
 	SettingsPrivilege algebraic.Option[inventory.PrivilegePolicy]
 	TargetUser        algebraic.Option[option.Username]
 	PasswordRef       algebraic.Option[secret.Ref]
-	PromptPassword    bool
+	PromptMode        ports.PrivilegePromptMode
 }
 
-// AppendPlaybookPrivilegeBindingParams 将 Playbook 提权目标用户、脱敏口令引用、交互提示位与
+// AppendPlaybookPrivilegeBindingParams 将 Playbook 提权目标用户、脱敏口令引用、交互提示策略与
 // 按 NodeID 升序计算的节点/步骤提权策略摘要写入 OperationBinding.Parameters，防 Round-1/Round-2 审批篡改。
 func AppendPlaybookPrivilegeBindingParams(params map[string]string, spec PlaybookPrivilegeBindingSpec) error {
 	digest, err := DigestNodePrivilegePolicies(
@@ -130,7 +130,7 @@ func AppendPlaybookPrivilegeBindingParams(params map[string]string, spec Playboo
 	}
 	params["privilege_target_user"] = targetUser
 	params["privilege_password_ref"] = passRef
-	params["prompt_privilege_password"] = strconv.FormatBool(spec.PromptPassword)
+	params["privilege_prompt_mode"] = spec.PromptMode.BindingString()
 	params["node_privilege_digest"] = digest.String()
 	return nil
 }
@@ -280,6 +280,88 @@ func actionUsesPrivilegeOnNode(
 	default:
 		return false
 	}
+}
+
+// PlaybookNeedsVault 报告 Playbook 提权执行中是否至少有一个目标节点按全仓唯一优先序
+// （RequestRef > PromptMode==Force > NodeRef）需要从 SecretVault 借用显式口令引用。
+func PlaybookNeedsVault(
+	pb playbook.Playbook,
+	targets []TargetMeta,
+	cliPriv, settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+	cliPassRef algebraic.Option[secret.Ref],
+	promptMode ports.PrivilegePromptMode,
+) bool {
+	steps := pb.StepSlice()
+	for _, target := range targets {
+		if ports.ResolveEffectivePrivilegePasswordRef(cliPassRef, promptMode, target.PrivilegePasswordRef).IsNone() {
+			continue
+		}
+		if nodeStepsNeedInteractivePrivilege(steps, target, cliPriv, settingsPriv) {
+			return true
+		}
+	}
+	return false
+}
+
+// PlaybookNeedsForcedPrompt 报告 Playbook 在 PrivilegePromptForce 下是否至少有一个匹配步骤/节点
+// 实际需要强制交互提权提示（无请求级显式口令引用，且生效提权启用且非 NonInteractive）。
+func PlaybookNeedsForcedPrompt(
+	pb playbook.Playbook,
+	targets []TargetMeta,
+	cliPriv, settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+	cliPassRef algebraic.Option[secret.Ref],
+	promptMode ports.PrivilegePromptMode,
+) bool {
+	if promptMode != ports.PrivilegePromptForce || cliPassRef.IsSome() {
+		return false
+	}
+	steps := pb.StepSlice()
+	for _, target := range targets {
+		if nodeStepsNeedInteractivePrivilege(steps, target, cliPriv, settingsPriv) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeStepsNeedInteractivePrivilege(
+	steps []playbook.Step,
+	target TargetMeta,
+	cliPriv, settingsPriv algebraic.Option[inventory.PrivilegePolicy],
+) bool {
+	for _, st := range steps {
+		if !st.MatchesTags(target.Tags) {
+			continue
+		}
+		if actionNeedsInteractivePrivilege(st.Action(), cliPriv, settingsPriv, target.Privilege) {
+			return true
+		}
+	}
+	return false
+}
+
+func actionNeedsInteractivePrivilege(
+	act playbook.StepAction,
+	cliPriv, settingsPriv, nodePriv algebraic.Option[inventory.PrivilegePolicy],
+) bool {
+	switch v := act.(type) {
+	case *playbook.StepShell:
+		return isInteractiveActivePrivilege(ResolveEffectivePrivilege(cliPriv, v.Privilege(), settingsPriv, nodePriv))
+	case *playbook.StepScript:
+		return isInteractiveActivePrivilege(ResolveEffectivePrivilege(cliPriv, v.Privilege(), settingsPriv, nodePriv))
+	case *playbook.StepCopy, *playbook.StepTemplate:
+		return false
+	case *playbook.StepEnsure:
+		return actionNeedsInteractivePrivilege(v.Check(), cliPriv, settingsPriv, nodePriv) ||
+			actionNeedsInteractivePrivilege(v.Action(), cliPriv, settingsPriv, nodePriv)
+	default:
+		return false
+	}
+}
+
+func isInteractiveActivePrivilege(opt algebraic.Option[inventory.PrivilegePolicy]) bool {
+	pol, ok := opt.Get()
+	return ok && HasActivePrivilege(opt) && !pol.NonInteractive()
 }
 
 // ClassifyPrivilegeOutcome 对提权端口返回结果实施失败关闭分类：

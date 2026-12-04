@@ -4,6 +4,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports/portval"
 )
@@ -25,6 +26,12 @@ const (
 	PrivilegeStreamModeInvalid          = portval.PrivilegeStreamModeInvalid
 	PrivilegeStreamModeInteractiveShell = portval.PrivilegeStreamModeInteractiveShell
 	PrivilegeStreamModeSFTPServer       = portval.PrivilegeStreamModeSFTPServer
+	PrivilegeStreamModeCommand          = portval.PrivilegeStreamModeCommand
+
+	PrivilegePromptUnset    = portval.PrivilegePromptUnset
+	PrivilegePromptOnDemand = portval.PrivilegePromptOnDemand
+	PrivilegePromptForce    = portval.PrivilegePromptForce
+	PrivilegePromptDeny     = portval.PrivilegePromptDeny
 )
 
 // 下述类型别名与构造转发函数完整重导出子包 core/ports/portval，
@@ -66,6 +73,7 @@ type (
 	VaultUnlockMode            = portval.VaultUnlockMode
 	PrivilegeMethod            = portval.PrivilegeMethod
 	PrivilegeStreamMode        = portval.PrivilegeStreamMode
+	PrivilegePromptMode        = portval.PrivilegePromptMode
 	PrivilegeStreamRequestSpec = portval.PrivilegeStreamRequestSpec
 	PrivilegeStreamRequest     = portval.PrivilegeStreamRequest
 
@@ -178,6 +186,16 @@ func ParsePrivilegeMethod(s string) (PrivilegeMethod, error) {
 }
 func ParsePrivilegeStreamMode(s string) (PrivilegeStreamMode, error) {
 	return portval.ParsePrivilegeStreamMode(s)
+}
+func ParsePrivilegePromptMode(s string) (PrivilegePromptMode, error) {
+	return portval.ParsePrivilegePromptMode(s)
+}
+func ResolveEffectivePrivilegePasswordRef(
+	reqRef algebraic.Option[secret.Ref],
+	promptMode PrivilegePromptMode,
+	nodeRef algebraic.Option[secret.Ref],
+) algebraic.Option[secret.Ref] {
+	return portval.ResolveEffectivePrivilegePasswordRef(reqRef, promptMode, nodeRef)
 }
 func NewPrivilegeStreamRequest(spec PrivilegeStreamRequestSpec) (PrivilegeStreamRequest, error) {
 	return portval.NewPrivilegeStreamRequest(spec)

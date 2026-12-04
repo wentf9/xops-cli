@@ -7,6 +7,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
@@ -27,6 +28,9 @@ func RunExec(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
+	if jsonOut && sshfmt.IsRequestTTYEnabled(parsed.RequestTTY) {
+		return rt.Fail(clikit.ExitUsage, true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "exec")))
+	}
 	cmdPlan, execOverride, failCode, err := buildExecCommandPlan(ctx, rt, parsed)
 	if err != nil {
 		return rt.Fail(failCode, jsonOut, err)
@@ -58,7 +62,9 @@ func runSingleExec(
 	if jsonOut {
 		stdout, stderr = &outBuf, &errBuf
 	}
-	// ADR-022 R-B8：PlanKindScript 独占远端标准输入传输脚本文本，显式置 Stdin=nil 不转发宿主 os.Stdin。
+	// ADR-022 R-B8：PlanKindScript 独占远端标准输入传输脚本文本，显式置 Stdin=nil 不转发宿主 os.Stdin；
+	// 其余单次命令（含 -t/-tt 及提权命令）均原样透传 rt.Stdin，
+	// 由核心会话层按需经 TerminalPort.WrapCancelableStdin 管控可取消终端输入。
 	stdin := rt.Stdin
 	if cmdPlan.Kind() == execution.PlanKindScript {
 		stdin = nil
@@ -109,12 +115,19 @@ func runPrivilegedExec(
 		},
 		ExecutionOverride: execOverride,
 		PasswordRef:       priv.PasswordRef,
-		PromptPassword:    priv.PromptPassword,
+		PromptMode:        priv.PromptMode,
 		Stdin:             stdin,
 		Stdout:            stdout,
 		Stderr:            stderr,
 		RequestTTY:        parsed.RequestTTY,
 	}
+	// 仅在命令行显式传入 -o EscapeChar 时覆盖 req.EscapeChar，以保留引擎层对节点/Profile/全局策略 EscapeChar 的继承；
+	// 同时始终基于命令行或默认转义符在展示边界预渲染本地化 EscapeHelpText（若策略继承非默认转义符，引擎层会自动清空防失配）。
+	escSpec := parsed.CLIOpts.EscapeChar().OrElse(option.DefaultEscapeCharSpec())
+	if esc, ok := parsed.CLIOpts.EscapeChar().Get(); ok {
+		req.EscapeChar = algebraic.Some(esc)
+	}
+	req.EscapeHelpText = sshfmt.RenderEscapeHelp(rt.Loc(), escSpec)
 	if parsed.Privilege.IsPlainShortcut() {
 		privReq, pErr := engine.NewPrivilegeRequest(engine.PrivilegeRequestSpec{
 			Method:     parsed.Privilege.Shortcut,

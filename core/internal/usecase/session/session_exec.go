@@ -6,7 +6,6 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
@@ -15,7 +14,6 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
-	"github.com/wentf9/xops-cli/core/internal/usecase/internal/cmdtexts"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
@@ -44,7 +42,7 @@ type sessionRunSpec struct {
 	privilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
 	privilegeTargetUser         algebraic.Option[option.Username]
 	privilegePasswordRef        algebraic.Option[secret.Ref]
-	promptPassword              bool
+	promptMode                  ports.PrivilegePromptMode
 	privilegeTimeout            algebraic.Option[algebraic.Duration]
 	spillPlan                   sesspriv.ResolvedSpillPlan
 	spillCap                    *sesspriv.SpillCaptureBuffer
@@ -67,7 +65,11 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
 	}
-	gateReq, timeoutOpt, err := s.buildSessionGateReq(spec, targetHop, nodeID, faRes)
+	gateReq, timeoutOpt, err := sesspriv.BuildSessionGateReq(sesspriv.SessionGateInput{
+		Pool: s.cfg.Pool, Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary,
+		Command: spec.command, Subsystem: spec.subsystem, ForwardAgent: faRes, SpillEnabled: spec.spillPlan.Enabled,
+		Risk: spec.risk, Approval: spec.approval, OperationStream: spec.operationStream,
+	})
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
 	}
@@ -97,57 +99,6 @@ func (s *Service) resolveSessionForwardAgent(ctx context.Context, spec sessionRu
 		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, res.DiagnosticMsg)
 	}
 	return res, err
-}
-
-func (s *Service) buildSessionGateReq(spec sessionRunSpec, targetHop plan.HopSpec, nodeID string, faRes sessplan.ForwardAgentResolution) (gate.GateRequest[security.CapExecute], algebraic.Option[algebraic.Duration], error) {
-	var cmdDigOpt algebraic.Option[security.Digest]
-	var timeoutOpt algebraic.Option[algebraic.Duration]
-	var cmdTexts []string
-	if cmd, hasCmd := spec.command.Get(); hasCmd {
-		dig, dErr := cmd.Digest()
-		if dErr != nil {
-			return sessplan.ZeroVal[gate.GateRequest[security.CapExecute]](), timeoutOpt, dErr
-		}
-		cmdDigOpt, timeoutOpt, cmdTexts = algebraic.Some(dig), cmd.Timeout(), cmdtexts.FromCommandPlan(cmd)
-	} else if spec.subsystem != "" {
-		cmdTexts = []string{spec.subsystem}
-	}
-	effRisk := security.RiskModerate.Join(spec.risk.OrElse(security.RiskSafe))
-	if faRes.ElevateDangerous {
-		effRisk = effRisk.Join(security.RiskDangerous)
-	}
-	params := map[string]string{"user": targetHop.Username().String()}
-	if spec.subsystem != "" {
-		params["subsystem"] = spec.subsystem
-	}
-	if faRes.Enabled {
-		params["forward_agent"] = "enabled"
-	}
-	var spillPaths []string
-	if spec.spillPlan.Enabled {
-		params["spill_mode"] = "remote_cache"
-		spillPaths = []string{sesspriv.RemoteSpillLexicalPlaceholder}
-	}
-	req, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
-		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary, Risk: effRisk,
-		CmdDigest: cmdDigOpt, CommandTexts: cmdTexts, Params: params, Paths: spillPaths, RecursivePaths: spillPaths, Approval: spec.approval, Stream: spec.operationStream,
-	})
-	if err != nil || !spec.spillPlan.Enabled {
-		return req, timeoutOpt, err
-	}
-	canFn := sesspriv.MakeRemoteSpillCanonicalizer(s.cfg.Pool, spec.plan, req.Binding(), nil)
-	spillReq, sErr := gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
-		Binding:         req.Binding(),
-		Risk:            req.Risk(),
-		ScopeSummary:    req.ScopeSummary(),
-		Paths:           spillPaths,
-		RecursivePaths:  spillPaths,
-		CommandTexts:    cmdTexts,
-		Canonicalize:    canFn,
-		Approval:        spec.approval,
-		OperationStream: spec.operationStream,
-	})
-	return spillReq, timeoutOpt, sErr
 }
 
 func (s *Service) runLeasedSession(
@@ -206,7 +157,7 @@ func (s *Service) runSessionWithOpener(
 		return sessplan.NotStartedOutcome(execution.StartPhaseSessionOpen, "open_session_failed", err), err
 	}
 	defer func() { _ = sess.Close() }()
-	starter, isShell, cmdPTY, sErr := buildSessionStarter(sess, spec)
+	starter, isShell, cmdPTY, sErr := sessrt.BuildSessionStarter(sess, spec.subsystem, spec.command)
 	if sErr != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "subsystem_unsupported", sErr), sErr
 	}
@@ -222,22 +173,38 @@ func (s *Service) runSessionWithOpener(
 			OnStarted: spec.onStarted,
 		})
 	}
-	return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, decision.RequestPTY, spec.onStarted)
+	return s.runStreamSessionWithCancelableStdin(ctx, sess, starter, termName, sendEnv, forwardAgent, spec, emitter, decision.RequestPTY)
 }
 
-func buildSessionStarter(sess ports.RemoteSession, spec sessionRunSpec) (starter sessrt.SessionStarter, isShell, cmdPTY bool, err error) {
-	if spec.subsystem != "" {
-		subSess, ok := sess.(ports.SubsystemRemoteSession)
-		if !ok {
-			return nil, false, false, domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem"))
-		}
-		subName := spec.subsystem
-		return func(c context.Context, streams ports.ExecStreams) error {
-			return subSess.StartSubsystem(c, subName, streams)
-		}, false, false, nil
+// runStreamSessionWithCancelableStdin 在非原始终端流模式下按需通过 TerminalPort.WrapCancelableStdin
+// 包装真实控制终端标准输入，使远端退出或取消时可确定性唤醒底层阻塞读取而不影响管道或策略 RequestTTY。
+func (s *Service) runStreamSessionWithCancelableStdin(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	starter sessrt.SessionStarter,
+	termName string,
+	sendEnv map[string]string,
+	forwardAgent algebraic.Option[inventory.AgentSpec],
+	spec sessionRunSpec,
+	emitter *sessplan.OperationEmitter,
+	wantPTY bool,
+) (execution.ExecutionOutcome, error) {
+	if s.cfg.Terminal == nil || spec.stdin == nil {
+		return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
 	}
-	if cmd, hasCmd := spec.command.Get(); hasCmd {
-		return func(c context.Context, streams ports.ExecStreams) error { return sess.Start(c, cmd, streams) }, false, cmd.PTY(), nil
+	var (
+		outcome execution.ExecutionOutcome
+		entered bool
+	)
+	wrapErr := s.cfg.Terminal.WrapCancelableStdin(ctx, spec.stdin, func(stdin io.Reader) error {
+		entered = true
+		var runErr error
+		outcome, runErr = sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
+		return runErr
+	})
+	if !entered {
+		err := sessplan.FirstNonNilErr(wrapErr, ctx.Err(), ports.ErrClosed)
+		return sessplan.NotStartedOutcome(execution.StartPhaseSessionOpen, "cancelable_stdin_failed", err), err
 	}
-	return sess.StartShell, true, false, nil
+	return outcome, wrapErr
 }

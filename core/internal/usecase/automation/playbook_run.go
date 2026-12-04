@@ -28,6 +28,7 @@ type playbookRunContext struct {
 	batchEmitter *autoplan.StreamEmitter
 	probedPrivMu sync.Mutex
 	probedPriv   map[inventory.NodeID]probedNodePrivilege
+	promptMu     *conc.CtxMutex
 	aborted      atomic.Bool
 	valid        bool
 }

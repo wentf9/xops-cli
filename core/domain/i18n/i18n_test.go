@@ -449,3 +449,24 @@ func TestInteractCoreKeysAndCanonicalFallbacks(t *testing.T) {
 		t.Fatalf("带横幅 SSH 质询消息渲染异常: valid=%v text=%q", bannerMsg.IsValid(), bannerMsg.Canonical())
 	}
 }
+
+func TestHasErrorID(t *testing.T) {
+	if HasErrorID(nil, KeyPrivPasswordRequired) || HasErrorID(E(KeyPrivPasswordRequired), MessageIDInvalid) {
+		t.Fatal("nil 错误或非法目标 MessageID 必须返回 false")
+	}
+	direct := EF(Sentinel(KeyPortsAuthFailed), KeyPrivPasswordRequired)
+	if !HasErrorID(direct, KeyPrivPasswordRequired) || !HasErrorID(direct, KeyPortsAuthFailed) {
+		t.Fatalf("单层结构化错误 HasErrorID 失败: %v", direct)
+	}
+	wrapped := Wrap(direct, KeyCommonInvalidArgument)
+	if !HasErrorID(wrapped, KeyPrivPasswordRequired) || !HasErrorID(wrapped, KeyCommonInvalidArgument) {
+		t.Fatalf("多层包装错误链 HasErrorID 失败: %v", wrapped)
+	}
+	if HasErrorID(wrapped, KeyPrivAuthRejected) {
+		t.Fatal("错误链中不存在的 MessageID 不应误匹配")
+	}
+	joined := errors.Join(errors.New("plain"), wrapped)
+	if !HasErrorID(joined, KeyPrivPasswordRequired) {
+		t.Fatalf("errors.Join 错误链 HasErrorID 失败: %v", joined)
+	}
+}

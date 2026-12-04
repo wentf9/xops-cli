@@ -7,7 +7,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
-	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -73,39 +72,4 @@ func verifyCommandWorkDirInLease(ctx context.Context, lease *pool.Lease, binding
 	}
 	defer func() { _ = rfs.Close() }()
 	return autoplan.VerifyRemotePathAuthorized(ctx, true, rfs, binding, wd)
-}
-
-func (s *Service) writeNodeOutputsIfConfigured(
-	outDirOpt algebraic.Option[pathalg.LocalDir],
-	nodeID inventory.NodeID,
-	stdout, stderr []byte,
-) (algebraic.Option[pathalg.LocalRootedDest], algebraic.Option[pathalg.LocalRootedDest], error) {
-	noneDest := algebraic.None[pathalg.LocalRootedDest]()
-	outDir, hasOut := outDirOpt.Get()
-	if !hasOut {
-		return noneDest, noneDest, nil
-	}
-	// 加固定非保留前缀 "node-"，防止合法 NodeID（如 con/nul/aux/com1）触发 Windows 保留设备名拒绝。
-	outDest, e1 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stdout.log")
-	errDest, e2 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stderr.log")
-	if err := autoplan.FirstErr(e1, e2); err != nil {
-		return noneDest, noneDest, err
-	}
-	writeBytes := func(w io.Writer, data []byte) error {
-		if len(data) == 0 {
-			return nil
-		}
-		_, err := w.Write(data)
-		return err
-	}
-	err := s.scopedFS.WithRoot(outDir, func(root ports.RootHandle) error {
-		if wErr := root.AtomicReplace(outDest, defaultOutFilePerm, func(w io.Writer) error { return writeBytes(w, stdout) }); wErr != nil {
-			return wErr
-		}
-		return root.AtomicReplace(errDest, defaultOutFilePerm, func(w io.Writer) error { return writeBytes(w, stderr) })
-	})
-	if err != nil {
-		return noneDest, noneDest, err
-	}
-	return algebraic.Some(outDest), algebraic.Some(errDest), nil
 }

@@ -45,6 +45,12 @@ func (k PrivilegePolicyKind) IsZero() bool { return k == PrivilegePolicyInvalid 
 func (k PrivilegePolicyKind) AllowsPromptPattern() bool {
 	return k == PrivilegePolicySu || k == PrivilegePolicyDoas
 }
+
+// AllowsLoginPasswordFallback 报告该具体持久化提权方式是否验证当前登录用户口令，
+// 从而允许在未配置独立提权凭据时自动复用节点登录密码（仅 sudo 与 doas 允许；su 认证目标用户口令，严禁复用）。
+func (k PrivilegePolicyKind) AllowsLoginPasswordFallback() bool {
+	return k == PrivilegePolicySudo || k == PrivilegePolicyDoas
+}
 func (k PrivilegePolicyKind) String() string {
 	return invgraph.EnumName(uint8(k), "invalid", "invalid", "none", "sudo", "su", "doas", "auto")
 }

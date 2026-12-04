@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/wentf9/xops-cli/core/domain/security"
@@ -27,6 +28,7 @@ type TerminalPort struct {
 	suspendCount     atomic.Uint64
 	inData           []byte
 	blockInput       bool
+	ttyStdin         *simTTYStdinSource
 	outBuf           bytes.Buffer
 	resizes          []ports.TerminalSize
 }
@@ -132,6 +134,115 @@ func (t *TerminalPort) WithNativeTTYFiles(ctx context.Context, fn func(stdin, st
 		return err
 	}
 	return ports.ErrUnsupported
+}
+
+// TTYStdin 返回绑定于该仿真终端控制 TTY 的标准输入源；在交互态终端下传入 WrapCancelableStdin 时，
+// 会被包装为实现 ports.ContextReader 的可取消只读流（配合 SetInput/SetBlockInputAfterData 供测试与 TCK 校验）。
+func (t *TerminalPort) TTYStdin() io.Reader {
+	if !t.ok() {
+		return nil
+	}
+	var src *simTTYStdinSource
+	t.withLock(func() {
+		if t.ttyStdin == nil {
+			t.ttyStdin = &simTTYStdinSource{port: t}
+		}
+		src = t.ttyStdin
+	})
+	return src
+}
+
+// WrapCancelableStdin 实现 ports.TerminalPort.WrapCancelableStdin：在同步作用域内将精确绑定于
+// 该仿真控制终端（TTYStdin）的输入源包装为支持 ports.ContextReader 的可取消读端（不切换 raw mode），
+// 对 nil、非交互终端或非绑定流零开销原样透传，退出前唤醒并收敛所有在途读取。
+//
+//xops:syncclosure
+func (t *TerminalPort) WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(stdin io.Reader) error) error {
+	if err := t.checkFn(ctx, fn != nil, "term.cancelable_stdin"); err != nil {
+		return err
+	}
+	if src == nil {
+		return fn(nil)
+	}
+	var interactive bool
+	var bound *simTTYStdinSource
+	var inSnap []byte
+	var blockInput bool
+	t.withLock(func() {
+		interactive, bound = t.interactive, t.ttyStdin
+		if interactive && bound != nil {
+			inSnap, blockInput = bytes.Clone(t.inData), t.blockInput
+		}
+	})
+	ttySrc, isBound := src.(*simTTYStdinSource)
+	if !interactive || !isBound || bound == nil || ttySrc != bound {
+		return fn(src)
+	}
+	wrapped := &cancelableStdinReader{
+		scopeDone:  ctx.Done(),
+		inR:        bytes.NewReader(inSnap),
+		blockInput: blockInput,
+		stopCh:     make(chan struct{}),
+	}
+	defer wrapped.close()
+	return fn(wrapped)
+}
+
+// simTTYStdinSource 标识精确绑定于指定 TerminalPort 的仿真控制终端标准输入源。
+type simTTYStdinSource struct {
+	port *TerminalPort
+}
+
+func (s *simTTYStdinSource) Read(_ []byte) (int, error) { return 0, io.EOF }
+
+// cancelableStdinReader 实现 io.Reader 与 ports.ContextReader，在同步作用域内零协程支持 ctx 取消唤醒。
+type cancelableStdinReader struct {
+	scopeDone  <-chan struct{}
+	mu         sync.Mutex
+	inR        *bytes.Reader
+	blockInput bool
+	stopCh     chan struct{}
+	closeOnce  sync.Once
+	closed     atomic.Bool
+}
+
+func (r *cancelableStdinReader) close() {
+	r.closed.Store(true)
+	r.closeOnce.Do(func() { close(r.stopCh) })
+}
+
+func (r *cancelableStdinReader) Read(p []byte) (int, error) {
+	return r.readWithDone(nil, nil, p)
+}
+
+func (r *cancelableStdinReader) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if ctx == nil {
+		return 0, ports.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.readWithDone(ctx.Done(), ctx.Err, p)
+}
+
+func (r *cancelableStdinReader) readWithDone(reqDone <-chan struct{}, reqErr func() error, p []byte) (int, error) {
+	if r == nil || r.closed.Load() {
+		return 0, io.EOF
+	}
+	r.mu.Lock()
+	n, err := r.inR.Read(p)
+	r.mu.Unlock()
+	if n > 0 || err != io.EOF || !r.blockInput {
+		return n, err
+	}
+	select {
+	case <-reqDone:
+		return 0, reqErr()
+	case <-r.scopeDone:
+		return 0, io.EOF
+	case <-r.stopCh:
+		return 0, io.EOF
+	}
 }
 
 // terminalHandle 包装 memtree.TerminalHandle 并额外实现具名可选接口 ports.SuspendableTerminalHandle。

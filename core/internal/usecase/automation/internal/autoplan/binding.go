@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // PlaybookOptionals 汇集 Playbook 请求级可选覆写字段，供门控前统一 Fail-Closed 校验。
@@ -23,10 +24,10 @@ type PlaybookOptionals struct {
 	Privilege        algebraic.Option[inventory.PrivilegePolicy]
 	PasswordRef      algebraic.Option[secret.Ref]
 	TargetUser       algebraic.Option[option.Username]
-	PromptPassword   bool
+	PromptMode       ports.PrivilegePromptMode
 }
 
-// ValidatePlaybookOptionals 校验 Playbook 请求级可选字段合法性，并拒绝交互式提权口令与显式口令引用或非交互提权策略并存。
+// ValidatePlaybookOptionals 校验 Playbook 请求级可选字段合法性，拒绝越界 PromptMode 及强制交互与显式口令引用或非交互策略冲突。
 func ValidatePlaybookOptionals(in PlaybookOptionals) error {
 	if p, ok := in.DefaultProfile.Get(); ok && !p.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "DefaultProfile"))
@@ -54,7 +55,10 @@ func validatePlaybookPrivilegeOptionals(in PlaybookOptionals) error {
 	if user, ok := in.TargetUser.Get(); ok && !user.IsValid() {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegeTargetUser"))
 	}
-	if in.PromptPassword && (in.PasswordRef.IsSome() || (hasPriv && priv.NonInteractive())) {
+	if !in.PromptMode.IsZero() && !in.PromptMode.IsValid() {
+		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePromptMode"))
+	}
+	if in.PromptMode == ports.PrivilegePromptForce && (in.PasswordRef.IsSome() || (hasPriv && priv.NonInteractive())) {
 		return domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_password_source"))
 	}
 	return nil
@@ -75,7 +79,7 @@ type PlaybookBindingInput struct {
 	SettingsPrivilege algebraic.Option[inventory.PrivilegePolicy]
 	TargetUser        algebraic.Option[option.Username]
 	PasswordRef       algebraic.Option[secret.Ref]
-	PromptPassword    bool
+	PromptMode        ports.PrivilegePromptMode
 	ScopedSourceRoot  algebraic.Option[pathalg.LocalDir]
 	Timeout           algebraic.Option[algebraic.Duration]
 }
@@ -107,7 +111,7 @@ func BuildPlaybookBinding(in PlaybookBindingInput, paths []string) (security.Ope
 	}
 	if err := AppendPlaybookPrivilegeBindingParams(params, PlaybookPrivilegeBindingSpec{
 		Playbook: pb, Targets: in.Targets, CLIPrivilege: in.CLIPrivilege, SettingsPrivilege: in.SettingsPrivilege,
-		TargetUser: in.TargetUser, PasswordRef: in.PasswordRef, PromptPassword: in.PromptPassword,
+		TargetUser: in.TargetUser, PasswordRef: in.PasswordRef, PromptMode: in.PromptMode,
 	}); err != nil {
 		return ZeroVal[security.OperationBinding](), err
 	}
@@ -141,7 +145,7 @@ type BatchBindingInput struct {
 	CLIPrivilege      algebraic.Option[inventory.PrivilegePolicy]
 	TargetUser        algebraic.Option[option.Username]
 	PasswordRef       algebraic.Option[secret.Ref]
-	PromptPassword    bool
+	PromptMode        ports.PrivilegePromptMode
 }
 
 // BuildBatchBinding 由排序后目标节点、连接计划摘要、命令摘要、提权策略与显式参数编译 CapExecute 批量 exec 操作绑定。
@@ -161,7 +165,7 @@ func BuildBatchBinding(in BatchBindingInput, paths []string) (security.Operation
 	}
 	AppendBatchPrivilegeBindingParams(params, BatchPrivilegeBindingSpec{
 		Targets: in.Targets, CLIPrivilege: in.CLIPrivilege, TargetUser: in.TargetUser,
-		PasswordRef: in.PasswordRef, PromptPassword: in.PromptPassword,
+		PasswordRef: in.PasswordRef, PromptMode: in.PromptMode,
 	})
 	planDigest, err := DigestTargetPlans(in.Targets)
 	if err != nil {

@@ -115,10 +115,11 @@ steps:
 xops playbook validate deploy.yaml
 xops playbook validate deploy.yaml --json
 
-# 2. 运行 Playbook（支持 8 项 OpenSSH 长别名 --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option，以及 --var、--target、--concurrency、--timeout、--scoped-root、--dialect/--interpreter/--login、--privilege* 与 '--' 分隔符）
+# 2. 运行 Playbook（支持 8 项 OpenSSH 长别名 --port/--user/--identity/--proxy-jump/--cipher/--ipv4/--ipv6/--option，以及 --var、--target、--concurrency、--timeout、--scoped-root、--dialect/--interpreter/--login、--privilege*、--privilege-password-ref、--prompt-privilege-password 与 '--' 分隔符）
 xops playbook run deploy.yaml --var app_port=8081 --concurrency 3
 xops play run deploy.yaml --target web-01 --port 2222 --scoped-root ./release-bundle \
   --privilege auto --privilege-password-ref offline/web01-sudo --json
+xops playbook run deploy.yaml --privilege sudo --prompt-privilege-password
 
 # 3. 从标准输入读取 Playbook（--stdin 或 '-'；位置参数 <file> 与生效中的 --file/--stdin 互斥，--file 与 --stdin 互为末次覆盖，拒绝空白路径，支持 --stdin=false 撤销先前 --stdin）
 cat deploy.yaml | xops playbook validate --stdin --json
@@ -126,6 +127,14 @@ cat deploy.yaml | xops playbook run --stdin --policy strict
 ```
 
 > 若 Playbook 运行报告中包含 `OutcomeUnknown` 步骤，CLI 将返回非零退出码并明确警示检查远端状态后再决定后续操作，严禁自动重试不确定变更。如需将旧版 Playbook 转换为 v2 YAML，请使用 `xops-migrate playbook`（详见 [从旧版升级至 v2](./migration)）。
+
+### 提权口令解析优先级与并发交互契约
+
+- **唯一 4 级口令优先级（`xops playbook run`）**：当步骤、`settings.privilege` 或 CLI `--privilege` 启用提权且未启用 `non_interactive: true` / `--privilege-non-interactive` 时，凭据严格按以下顺序求解：
+  `显式 --privilege-password-ref > 显式 --prompt-privilege-password > 节点/模板 privilege_password_ref > 目标跳 Vault 登录密码自动复用（仅限 sudo、doas 及 auto 探测为 sudo/doas，经 INV-E2 作用域校验；su 严禁复用登录密码）`。
+  即使节点已配置 `privilege_password_ref`，显式传入 `--prompt-privilege-password` 也会优先采用交互输入；显式/节点引用认证失败、以及策略/权限硬拒绝（如不在 `sudoers` 或缺少控制终端 `requiretty`）均立即失败关闭，绝不降级弹窗。
+- **并发按需提示串行化（`PromptGuard`）与非交互失败关闭**：多节点并发运行 Playbook 且无适用静态密码时，先尝试免密（`NOPASSWD`/root 零弹窗通过）；在交互式终端中，当并发节点触发按需提权口令询问（或隐式复用的登录密码被远端拒绝）时，共享 **`PromptGuard`** 互斥守卫将按节点串行化终端提示，杜绝多协程抢占 TTY 与提示交错，且全部取密位于连接池租约之外，严守 `SecretBox` 单协程零逃逸不变量。在非 TTY、`BatchMode=yes` 或 MCP（显式 `PrivilegePromptDeny` 且 `Interaction == nil`）下严格零弹窗失败关闭。
+- **与批量 `xops exec` 的延迟提示分组区分**：与 Playbook 按节点经 `PromptGuard` 串行按需提示不同，多节点批量 `xops exec` 在并发阶段不中断工作协程，而是将确需交互口令的节点延迟到主协程汇合后，按提权方法分组（`sudo`/`doas` 用户口令组与 `su` 目标用户口令组分开）各提示一次并顺序重试（详见 [命令执行与批量并发](./exec)）。
 
 ## 2. 安全护栏策略（`PolicyProfile` & `policy.guardrail`）
 

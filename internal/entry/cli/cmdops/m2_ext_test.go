@@ -173,6 +173,9 @@ func TestRunPlaybook_M2PrivilegeAndFishTcshFlags(t *testing.T) {
 	if lp, ok := stubTcsh.lastPlaybookReq.DefaultProfile.Get(); !ok || lp.Dialect() != execution.DialectCsh || lp.Interpreter() != execution.InterpreterTcsh {
 		t.Fatalf("tcsh DefaultProfile 失配: ok=%v lp=%v", ok, lp)
 	}
+	if stubTcsh.lastPlaybookReq.PrivilegePromptMode != engine.PrivilegePromptUnset {
+		t.Fatalf("未传 --prompt-privilege-password 时 PrivilegePromptMode 期望 Unset，实际=%v", stubTcsh.lastPlaybookReq.PrivilegePromptMode)
+	}
 	for _, bad := range [][]string{
 		{"run", "--stdin", "--privilege", "none", "--privilege-non-interactive"},
 		{"run", "--stdin", "--privilege", "sudo", "--privilege-prompt-pattern", "^Pass:"},
@@ -200,8 +203,8 @@ func assertPlaybookM2Request(t *testing.T, req engine.PlaybookRequest) {
 	if ref, ok := req.PrivilegePasswordRef.Get(); !ok || ref.String() != "offline/sudo" {
 		t.Fatalf("PrivilegePasswordRef 失配: ok=%v ref=%s", ok, ref)
 	}
-	if !req.PromptPrivilegePassword {
-		t.Fatal("PromptPrivilegePassword 期望 true")
+	if req.PrivilegePromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("PrivilegePromptMode 期望 PrivilegePromptForce，实际=%v", req.PrivilegePromptMode)
 	}
 }
 

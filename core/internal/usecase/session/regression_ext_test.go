@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -37,6 +38,13 @@ func (f *failingTerminalPort) Size() (ports.TerminalSize, error) {
 //xops:borrowed
 func (f *failingTerminalPort) WithRawTerminal(context.Context, func(ports.TerminalHandle) error) error {
 	return f.err
+}
+
+// WrapCancelableStdin 在同步作用域内将输入流原样透传给回调。
+//
+//xops:syncclosure
+func (f *failingTerminalPort) WrapCancelableStdin(_ context.Context, src io.Reader, fn func(stdin io.Reader) error) error {
+	return fn(src)
 }
 func (f *failingTerminalPort) CanSuspendProcessGroup() (security.Verdict, error) {
 	return security.VerdictDeny, ports.ErrUnsupported

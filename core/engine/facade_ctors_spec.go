@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -99,6 +100,21 @@ func NewLocalizedDoctorFixAction(class DoctorFixClass, status DoctorFixStatus, s
 }
 func ParsePrivilegeStreamMode(s string) (PrivilegeStreamMode, error) {
 	return mapRes(ports.ParsePrivilegeStreamMode(s))
+}
+
+// ParsePrivilegePromptMode 解析提权口令交互提示模式（auto/force/deny）。
+func ParsePrivilegePromptMode(s string) (PrivilegePromptMode, error) {
+	return mapRes(ports.ParsePrivilegePromptMode(s))
+}
+
+// ResolveEffectivePrivilegePasswordRef 按全仓唯一优先序（RequestRef > PromptMode==Force > NodeRef）
+// 求解生效的显式提权凭据引用。
+func ResolveEffectivePrivilegePasswordRef(
+	reqRef algebraic.Option[secret.Ref],
+	promptMode PrivilegePromptMode,
+	nodeRef algebraic.Option[secret.Ref],
+) algebraic.Option[secret.Ref] {
+	return ports.ResolveEffectivePrivilegePasswordRef(reqRef, promptMode, nodeRef)
 }
 func NewPrivilegeStreamRequest(s PrivilegeStreamRequestSpec) (PrivilegeStreamRequest, error) {
 	return mapRes(ports.NewPrivilegeStreamRequest(s))

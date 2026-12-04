@@ -244,3 +244,25 @@ func RunStreamSession(
 	}
 	return sess.Wait(ctx)
 }
+
+// BuildSessionStarter 按会话目标（子系统、单命令或交互式 Shell）构造统一启动闭包与 PTY 特征标志。
+func BuildSessionStarter(
+	sess ports.RemoteSession,
+	subsystem string,
+	cmdOpt algebraic.Option[execution.CommandPlan],
+) (starter SessionStarter, isShell, cmdPTY bool, err error) {
+	if subsystem != "" {
+		subSess, ok := sess.(ports.SubsystemRemoteSession)
+		if !ok {
+			return nil, false, false, domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem"))
+		}
+		subName := subsystem
+		return func(c context.Context, streams ports.ExecStreams) error {
+			return subSess.StartSubsystem(c, subName, streams)
+		}, false, false, nil
+	}
+	if cmd, hasCmd := cmdOpt.Get(); hasCmd {
+		return func(c context.Context, streams ports.ExecStreams) error { return sess.Start(c, cmd, streams) }, false, cmd.PTY(), nil
+	}
+	return sess.StartShell, true, false, nil
+}

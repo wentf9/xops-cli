@@ -14,21 +14,23 @@ import (
 
 // PrivilegePlanInput 封装提权执行请求的纯规划求解与校验输入（零 Service 运行态依赖）。
 type PrivilegePlanInput struct {
-	Privilege         ports.PrivilegeRequest
-	Policy            algebraic.Option[inventory.PrivilegePolicy]
-	Command           algebraic.Option[execution.CommandPlan]
-	TargetUser        algebraic.Option[option.Username]
-	Timeout           algebraic.Option[algebraic.Duration]
-	NodeExecution     algebraic.Option[execution.LaunchProfile]
-	ExecutionOverride algebraic.Option[execution.LaunchProfile]
-	DefaultExecution  algebraic.Option[execution.LaunchProfile]
-	PasswordRef       algebraic.Option[secret.Ref]
-	PromptPassword    bool
-	LexicalScope      algebraic.Option[security.ScopeSnapshot]
-	RequestTTY        sessplan.TTYMode
-	HasStdin          bool
-	HasVault          bool
-	CanInteract       bool
+	Privilege            ports.PrivilegeRequest
+	Policy               algebraic.Option[inventory.PrivilegePolicy]
+	Command              algebraic.Option[execution.CommandPlan]
+	TargetUser           algebraic.Option[option.Username]
+	Timeout              algebraic.Option[algebraic.Duration]
+	NodeExecution        algebraic.Option[execution.LaunchProfile]
+	ExecutionOverride    algebraic.Option[execution.LaunchProfile]
+	DefaultExecution     algebraic.Option[execution.LaunchProfile]
+	PasswordRef          algebraic.Option[secret.Ref]
+	PromptMode           ports.PrivilegePromptMode
+	LexicalScope         algebraic.Option[security.ScopeSnapshot]
+	ForwardAgent         algebraic.Option[inventory.AgentSpec]
+	DisallowForwardAgent bool
+	RequestTTY           sessplan.TTYMode
+	HasStdin             bool
+	HasVault             bool
+	CanInteract          bool
 }
 
 // ResolvedPrivilegePlan 保存提权执行请求归一化后的不可变规划结果（支持具体三态与 method=auto）。
@@ -44,8 +46,11 @@ type ResolvedPrivilegePlan struct {
 }
 
 // ResolvePrivilegePlan 归一化具体 PrivilegeRequest 或节点 PrivilegePolicy（含 method=auto），
-// 并完成外层方言、脚本/TTY 互斥、LexicalScope 与口令来源的纯校验。
+// 并完成 ForwardAgent 合法性/禁转策略、外层方言、脚本/TTY 互斥、LexicalScope 与口令来源的纯校验。
 func ResolvePrivilegePlan(in PrivilegePlanInput) (ResolvedPrivilegePlan, error) {
+	if err := validatePrivilegeForwardAgent(in.ForwardAgent, in.DisallowForwardAgent); err != nil {
+		return ResolvedPrivilegePlan{}, err
+	}
 	resolved, err := buildResolvedPrivilegePlan(in)
 	if err != nil {
 		return ResolvedPrivilegePlan{}, err
@@ -62,7 +67,7 @@ func ResolvePrivilegePlan(in PrivilegePlanInput) (ResolvedPrivilegePlan, error) 
 	if lex, ok := in.LexicalScope.Get(); ok && !lex.IsValid() {
 		return ResolvedPrivilegePlan{}, domi18n.WrapSentinel(sessplan.ErrEscalationScopeChanged, domi18n.E(domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "LexicalScope")))
 	}
-	if err := validatePrivilegeSecretSource(in.PasswordRef, in.PromptPassword, resolved.NonInteractive, in.HasVault, in.CanInteract); err != nil {
+	if err := validatePrivilegeSecretSource(in.PasswordRef, in.PromptMode, resolved.NonInteractive, in.HasVault, in.CanInteract); err != nil {
 		return ResolvedPrivilegePlan{}, err
 	}
 	return resolved, nil
@@ -163,16 +168,34 @@ func mapPrivilegePolicyMethod(m inventory.PrivilegePolicyKind) (ports.PrivilegeM
 	}
 }
 
-func validatePrivilegeSecretSource(passwordRef algebraic.Option[secret.Ref], promptPassword, nonInteractive, hasVault, canInteract bool) error {
+func validatePrivilegeForwardAgent(faOpt algebraic.Option[inventory.AgentSpec], disallow bool) error {
+	fa, ok := faOpt.Get()
+	if !ok {
+		return nil
+	}
+	if !fa.IsValid() || sessplan.IsDisabledAgentSpec(fa) {
+		return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardAgent"))
+	}
+	if disallow {
+		return domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessForwardAgentDisallowed)
+	}
+	return nil
+}
+
+func validatePrivilegeSecretSource(passwordRef algebraic.Option[secret.Ref], promptMode ports.PrivilegePromptMode, nonInteractive, hasVault, canInteract bool) error {
+	if !promptMode.IsZero() && !promptMode.IsValid() {
+		return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PromptMode"))
+	}
+	forcePrompt := promptMode == ports.PrivilegePromptForce
 	ref, hasRef := passwordRef.Get()
-	if (hasRef && !ref.IsValid()) || (hasRef && promptPassword) || (promptPassword && nonInteractive) {
+	if (hasRef && !ref.IsValid()) || (hasRef && forcePrompt) || (forcePrompt && nonInteractive) {
 		return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_source"))
 	}
 	if !nonInteractive {
 		if hasRef && !hasVault {
 			return domi18n.EF(sessplan.ErrPortUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "SecretVault"))
 		}
-		if !hasRef && promptPassword && !canInteract {
+		if !hasRef && forcePrompt && !canInteract {
 			return domi18n.EF(ports.ErrInteractionUnavailable, domi18n.KeyCommonMissingDep, domi18n.Str("component", "InteractionPort"))
 		}
 	}

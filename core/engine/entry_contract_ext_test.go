@@ -110,6 +110,21 @@ func assertEntryCoreAuthAndTerminalConstructors(t *testing.T) {
 	requireEntryEq(t, "ParseVaultState", vs, err, engine.VaultStateUnlocked)
 	pm, err := engine.ParsePrivilegeMethod("sudo")
 	requireEntryEq(t, "ParsePrivilegeMethod", pm, err, engine.PrivilegeMethodSudo)
+	ppm, err := engine.ParsePrivilegePromptMode("force")
+	requireEntryEq(t, "ParsePrivilegePromptMode", ppm, err, engine.PrivilegePromptForce)
+	psm, err := engine.ParsePrivilegeStreamMode("command")
+	requireEntryEq(t, "ParsePrivilegeStreamMode", psm, err, engine.PrivilegeStreamModeCommand)
+	nodeRef := requireEntryValid(t, "ParseRef(node)", func() (secret.Ref, error) { return secret.ParseRef("vault/node-priv") })
+	reqRef := requireEntryValid(t, "ParseRef(req)", func() (secret.Ref, error) { return secret.ParseRef("vault/req-priv") })
+	if got := engine.ResolveEffectivePrivilegePasswordRef(algebraic.None[secret.Ref](), engine.PrivilegePromptForce, algebraic.Some(nodeRef)); got.IsSome() {
+		t.Fatalf("Force 必须压制节点 PrivilegePasswordRef，实际=%+v", got)
+	}
+	if got, ok := engine.ResolveEffectivePrivilegePasswordRef(algebraic.Some(reqRef), engine.PrivilegePromptForce, algebraic.Some(nodeRef)).Get(); !ok || !got.Equal(reqRef) {
+		t.Fatalf("显式 RequestRef 优先级最高，实际=(%+v, %v)", got, ok)
+	}
+	if got, ok := engine.ResolveEffectivePrivilegePasswordRef(algebraic.None[secret.Ref](), engine.PrivilegePromptDeny, algebraic.Some(nodeRef)).Get(); !ok || !got.Equal(nodeRef) {
+		t.Fatalf("Deny 未指定 RequestRef 时应保留节点 PrivilegePasswordRef，实际=(%+v, %v)", got, ok)
+	}
 	cmd := requireEntryValid(t, "NewCommandPlan", func() (execution.CommandPlan, error) {
 		return execution.NewCommandPlan(execution.CommandPlanSpec{Kind: execution.PlanKindCommand, Profile: execution.DefaultServerLaunchProfile(), Command: "id"})
 	})
@@ -221,6 +236,8 @@ func assertEntryCoreEnumSwitches(t *testing.T) {
 	t.Helper()
 	assertEnumSet(t, "VaultState", engine.VaultStateInvalid, engine.VaultStateUninitialized, engine.VaultStateLocked, engine.VaultStateUnlocked)
 	assertEnumSet(t, "PrivilegeMethod", engine.PrivilegeMethodInvalid, engine.PrivilegeMethodSudo, engine.PrivilegeMethodSu, engine.PrivilegeMethodDoas)
+	assertEnumSet(t, "PrivilegeStreamMode", engine.PrivilegeStreamModeInvalid, engine.PrivilegeStreamModeInteractiveShell, engine.PrivilegeStreamModeSFTPServer, engine.PrivilegeStreamModeCommand)
+	assertEnumSet(t, "PrivilegePromptMode", engine.PrivilegePromptUnset, engine.PrivilegePromptOnDemand, engine.PrivilegePromptForce, engine.PrivilegePromptDeny)
 	assertEnumSet(t, "ForwardDirection", engine.ForwardDirectionInvalid, engine.ForwardLocal, engine.ForwardRemote, engine.ForwardDynamic, engine.ForwardTUN)
 	assertEnumSet(t, "ForwardEndpointKind", engine.ForwardEndpointInvalid, engine.ForwardEndpointTCP, engine.ForwardEndpointUnix)
 	assertEnumSet(t, "TUNMode", engine.TUNModeInvalid, engine.TUNModePointToPoint, engine.TUNModeEthernet)
@@ -258,6 +275,8 @@ func TestEntryContract_ReturnSubtypesSentinelsAndEntrySignatures(t *testing.T) {
 		_ engine.ProcessResult
 		_ engine.DiagnosticEvent
 		_ engine.DiagnosticSink
+		_ engine.ContextReader
+		_ engine.PrivilegePromptMode
 		_ engine.HandleStatus
 		_ engine.ResolvedTarget
 		_ engine.MutationResult

@@ -132,13 +132,17 @@ func classifyEscalationErr(
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if errors.Is(err, ports.ErrAuthFailed) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ports.ErrAuthFailed) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ports.ErrPermissionDenied) || errors.Is(err, ports.ErrUnsupported) {
 		return err
 	}
 	if errors.Is(err, errHandshakeEndedBeforeReady) {
 		diag := state.diagText()
-		if sentAttempts > 0 || req.NonInteractive() || isAuthRejectionDiagnostic(diag) {
-			return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivAuthRejected)
+		if classified := classifyPreReadyDiagnostic(req.Method(), diag, false); classified != nil {
+			return classified
+		}
+		if authErr := classifyPreReadyAuthEnded(diag, sentAttempts, req.NonInteractive()); authErr != nil {
+			return authErr
 		}
 		return domi18n.WrapSentinel(ports.ErrAuthFailed, err)
 	}

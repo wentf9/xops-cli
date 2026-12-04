@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine/internal/engineutil"
 	ucsess "github.com/wentf9/xops-cli/core/internal/usecase/session"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 func callSess[A, R any](e *Engine, ctx context.Context, fn func(*ucsess.Service, context.Context, A) (R, error), arg A) (R, error) {
@@ -40,8 +41,31 @@ func (e *Engine) ResolveExecutionProfile(spec ExecutionInheritanceSpec) (executi
 	return mapRes(e.session.ResolveExecutionProfile(spec))
 }
 
+// buildSessionPrivilegeExecRequest 归一化单目标提权执行请求：继承节点提权策略、默认执行配置与策略级转义字符，
+// 并按全仓唯一优先序（RequestRef > PromptMode==Force > NodeRef）求解显式提权口令引用。
+func buildSessionPrivilegeExecRequest(resolved ResolvedTarget, ttyMode ucsess.RequestTTYMode, req PrivilegeExecRequest) ucsess.PrivilegeExecRequest {
+	policy, nodeExec := req.Policy, req.NodeExecution
+	if !req.Privilege.IsValid() && policy.IsNone() {
+		policy = resolved.Privilege()
+	}
+	passRef := ports.ResolveEffectivePrivilegePasswordRef(req.PasswordRef, req.PromptMode, resolved.PrivilegePasswordRef())
+	if nodeExec.IsNone() {
+		nodeExec = resolved.NodeExecution()
+	}
+	escChar, escHelp := resolveSessionEscapeChar(resolved, req.EscapeChar, req.EscapeHelpText)
+	return ucsess.PrivilegeExecRequest{
+		Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
+		TargetUser: req.TargetUser, Timeout: req.Timeout, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
+		NodeID: resolved.NodeID(), Term: req.Term, PasswordRef: passRef, PromptMode: req.PromptMode,
+		Paths: req.Paths, RecursivePaths: req.RecursivePaths, Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
+		RequestTTY: ttyMode, EscapeChar: escChar, EscapeHelpText: escHelp,
+		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+	}
+}
+
 // ExecPrivileged 执行远端提权命令（支持具体 sudo/su/doas 与节点 PrivilegePolicy 含 method=auto 求解），
-// 自动按需继承目标节点提权策略、提权口令引用与默认执行配置，全路径确保 OperationStream 确定性 EOF。
+// 自动按需继承目标节点提权策略、按全仓唯一优先序求解提权口令引用（无独立提权口令且为 sudo/doas 时由核心用例自动回退节点登录密码引用，
+// 并按 PromptMode 决策交互提示策略）与默认执行配置，全路径确保 OperationStream 确定性 EOF。
 func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (execution.ExecutionOutcome, error) {
 	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (execution.ExecutionOutcome, error) {
 		ttyMode, err := engineutil.RequestTTYToSession(req.RequestTTY)
@@ -53,23 +77,7 @@ func (e *Engine) ExecPrivileged(ctx context.Context, req PrivilegeExecRequest) (
 			err = mapEngineError(err)
 			return notStartedOutcome(execution.StartPhaseValidate, "resolve_target_failed", err), err
 		}
-		policy, passRef, nodeExec := req.Policy, req.PasswordRef, req.NodeExecution
-		if !req.Privilege.IsValid() && policy.IsNone() {
-			policy = resolved.Privilege()
-		}
-		if passRef.IsNone() && !req.PromptPassword {
-			passRef = resolved.PrivilegePasswordRef()
-		}
-		if nodeExec.IsNone() {
-			nodeExec = resolved.NodeExecution()
-		}
-		return e.session.ExecPrivileged(c, ucsess.PrivilegeExecRequest{
-			Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
-			TargetUser: req.TargetUser, Timeout: req.Timeout, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
-			NodeID: resolved.NodeID(), Term: req.Term, PasswordRef: passRef, PromptPassword: req.PromptPassword,
-			Paths: req.Paths, RecursivePaths: req.RecursivePaths, Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
-			RequestTTY: ttyMode, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
-		})
+		return e.session.ExecPrivileged(c, buildSessionPrivilegeExecRequest(resolved, ttyMode, req))
 	})
 }
 
@@ -86,23 +94,7 @@ func (e *Engine) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExecR
 			err = mapEngineError(err)
 			return ExecSpillResult{Outcome: notStartedOutcome(execution.StartPhaseValidate, "resolve_target_failed", err)}, err
 		}
-		policy, passRef, nodeExec := req.Policy, req.PasswordRef, req.NodeExecution
-		if !req.Privilege.IsValid() && policy.IsNone() {
-			policy = resolved.Privilege()
-		}
-		if passRef.IsNone() && !req.PromptPassword {
-			passRef = resolved.PrivilegePasswordRef()
-		}
-		if nodeExec.IsNone() {
-			nodeExec = resolved.NodeExecution()
-		}
-		return e.session.ExecPrivilegedWithSpill(c, ucsess.PrivilegeExecRequest{
-			Plan: resolved.Plan(), Privilege: req.Privilege, Policy: policy, Command: req.Command,
-			TargetUser: req.TargetUser, Timeout: req.Timeout, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
-			NodeID: resolved.NodeID(), Term: req.Term, PasswordRef: passRef, PromptPassword: req.PromptPassword,
-			Paths: req.Paths, RecursivePaths: req.RecursivePaths, Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
-			RequestTTY: ttyMode, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
-		}, spill)
+		return e.session.ExecPrivilegedWithSpill(c, buildSessionPrivilegeExecRequest(resolved, ttyMode, req), spill)
 	})
 }
 

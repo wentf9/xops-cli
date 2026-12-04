@@ -49,6 +49,7 @@ type (
 	VaultPruneReportSpec       = ports.VaultPruneReportSpec
 	VaultPruneReport           = ports.VaultPruneReport
 	PrivilegeStreamMode        = ports.PrivilegeStreamMode
+	PrivilegePromptMode        = ports.PrivilegePromptMode
 	PrivilegeStreamRequestSpec = ports.PrivilegeStreamRequestSpec
 	PrivilegeStreamRequest     = ports.PrivilegeStreamRequest
 	ForwardSpec                = ports.ForwardSpec
@@ -76,6 +77,7 @@ type (
 	PrivilegeRequest           = ports.PrivilegeRequest
 	ShellProbeResult           = ports.ShellProbeResult
 	TerminalSize               = ports.TerminalSize
+	ContextReader              = ports.ContextReader
 	RemoteFileType             = ports.RemoteFileType
 	RemoteFileStat             = ports.RemoteFileStat
 	RemoteFileAnchor           = ports.RemoteFileAnchor
@@ -317,6 +319,12 @@ const (
 	PrivilegeStreamModeInvalid          = ports.PrivilegeStreamModeInvalid
 	PrivilegeStreamModeInteractiveShell = ports.PrivilegeStreamModeInteractiveShell
 	PrivilegeStreamModeSFTPServer       = ports.PrivilegeStreamModeSFTPServer
+	PrivilegeStreamModeCommand          = ports.PrivilegeStreamModeCommand
+
+	PrivilegePromptUnset    = ports.PrivilegePromptUnset
+	PrivilegePromptOnDemand = ports.PrivilegePromptOnDemand
+	PrivilegePromptForce    = ports.PrivilegePromptForce
+	PrivilegePromptDeny     = ports.PrivilegePromptDeny
 
 	LocalFsOpInvalid = uctrans.LocalFsOpInvalid
 	LocalFsOpMkdir   = uctrans.LocalFsOpMkdir

@@ -69,6 +69,13 @@ func validateSimPrivStreamMode(req ports.PrivilegeStreamRequest, streams ports.E
 		if streams.PTY.IsNone() {
 			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivStreamPTYRequired)
 		}
+	case ports.PrivilegeStreamModeCommand:
+		if streams.PTY.IsNone() {
+			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivStreamPTYRequired)
+		}
+		if req.Command().IsNone() {
+			return ports.ErrInvalidArgument
+		}
 	case ports.PrivilegeStreamModeSFTPServer:
 		if streams.PTY.IsSome() {
 			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivStreamPTYForbidden)
@@ -98,14 +105,14 @@ func (p *SimPrivilegeEscalator) verifyStreamPassword(
 		return customOut, nil
 	}
 	if req.NonInteractive() || password == nil {
-		return nil, ports.ErrAuthFailed
+		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivPasswordRequired)
 	}
 	gotHash, err := hashSecretBox(password)
 	if err != nil {
 		return nil, err
 	}
 	if subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) != 1 {
-		return nil, ports.ErrAuthFailed
+		return nil, domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivAuthRejected)
 	}
 	return customOut, nil
 }

@@ -97,7 +97,43 @@ func validateSSHFlagCombinations(p *sshFlagParser, cmdArgs []string) error {
 	if err := validateSSHCmdArgConflicts(p, cmdArgs); err != nil {
 		return err
 	}
-	return validateSSHMutualExclusions(p)
+	if err := validateSSHMutualExclusions(p); err != nil {
+		return err
+	}
+	return validateSSHJSONTTYConflict(p)
+}
+
+func validateSSHJSONTTYConflict(p *sshFlagParser) error {
+	if !p.common.JSON || p.dumpConfig || p.noCommand || p.background || p.muxAction.IsValid() || p.stdioFwd != "" {
+		return nil
+	}
+	if IsEffectiveSSHTTYEnabled(p.ttyMode, p.layer.RequestTTY().OrElse(option.RequestTTYUnset)) {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh"))
+	}
+	return nil
+}
+
+// IsRequestTTYEnabled 报告显式 CLI RequestTTYMode 是否会强制或按需请求分配远端 PTY（-t / -tt）。
+func IsRequestTTYEnabled(mode engine.RequestTTYMode) bool {
+	return mode == engine.RequestTTYYes || mode == engine.RequestTTYForce
+}
+
+// IsEffectiveSSHTTYEnabled 计算 CLI 显式 -t/-tt/-T 与策略 RequestTTY 折叠后是否会请求分配远端 PTY：
+// 非零 CLI 标志优先覆盖策略值（例如 -T 覆盖 RequestTTY=yes）；未指定 CLI 标志时按策略值判定。
+func IsEffectiveSSHTTYEnabled(cliMode engine.RequestTTYMode, polMode option.RequestTTYMode) bool {
+	if !cliMode.IsZero() {
+		return IsRequestTTYEnabled(cliMode)
+	}
+	return polMode == option.RequestTTYYes || polMode == option.RequestTTYForce
+}
+
+// HasExplicitSSHJSONTTYConflict 报告已解析的非控制面 `xops ssh` 参数是否通过 CLI 显式请求了 PTY（-t/-tt 或 -o RequestTTY=yes|force），
+// 在启用 `--json`（含全局前置 `--json`）时与 JSON 输出互斥。
+func HasExplicitSSHJSONTTYConflict(args SSHCommandArgs) bool {
+	if args.DumpConfig || args.NoCommand || args.Background || args.MuxAction.IsValid() || args.StdioForward != "" {
+		return false
+	}
+	return IsEffectiveSSHTTYEnabled(args.RequestTTY, args.CLIOptions.RequestTTY().OrElse(option.RequestTTYUnset))
 }
 
 func validateSSHCmdArgConflicts(p *sshFlagParser, cmdArgs []string) error {

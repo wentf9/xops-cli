@@ -31,9 +31,13 @@ type Emitter struct {
 }
 
 // NewEmitter 构造绑定受权追踪/操作标识的事件发射器；stream 为 nil 时返回 nil 发射器。
+// 当 stream 已绑定有效的 TraceID/OperationID（例如批量逐节点独立事件流）时，优先对齐流自身标识防 ErrOperationMismatch。
 func NewEmitter(stream *events.OperationStream, clock ports.Clock, traceID security.TraceID, opID security.OperationID, capKind security.CapabilityKind, nodeLabel string) *Emitter {
 	if stream == nil {
 		return nil
+	}
+	if stream.TraceID().IsValid() && stream.OperationID().IsValid() {
+		traceID, opID = stream.TraceID(), stream.OperationID()
 	}
 	nid, err := inventory.ParseNodeID(nodeLabel)
 	return &Emitter{stream: stream, clock: clock, traceID: traceID, opID: opID, capability: capKind, nodeID: PickIf(err == nil, algebraic.Some(nid), algebraic.None[inventory.NodeID]())}
@@ -104,7 +108,16 @@ func ClassifyErrorCode(err error) string {
 	for _, m := range [...]struct {
 		t error
 		c string
-	}{{ErrUncertainCommit, "uncertain_commit"}, {ErrCorruptJournal, "corrupt_journal"}, {ports.ErrRemoteAnchorMismatch, "remote_anchor_mismatch"}, {ErrPatchConflict, "patch_conflict"}, {ports.ErrAuditPostWrite, "audit_post_write_failed"}, {gate.ErrGateHalted, "gate_halted"}, {gate.ErrScopeEscalated, "scope_escalated"}} {
+	}{
+		{ErrUncertainCommit, "uncertain_commit"},
+		{ErrCorruptJournal, "corrupt_journal"},
+		{ports.ErrRemoteAnchorMismatch, "remote_anchor_mismatch"},
+		{ErrPatchConflict, "patch_conflict"},
+		{ports.ErrAuditPostWrite, "audit_post_write_failed"},
+		{gate.ErrGateHalted, "gate_halted"},
+		{gate.ErrScopeEscalated, "scope_escalated"},
+		{gate.ErrOperationPanicked, "operation_panicked"},
+	} {
 		if errors.Is(err, m.t) {
 			return m.c
 		}

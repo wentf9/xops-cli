@@ -33,7 +33,7 @@ XOps v2 MCP 运行时优先协商协议版本 **`2025-03-26`**（兼容 **`2024-
 - 目标与选择：`target`、`targets`、`selector`、`exclude_nodes`、`exclude_tags`
 - 命令与控制：`command`、`work_dir`、`env`、`stdin`、`timeout`、`max_output_bytes`、`pty`、`term`（透传受管节点 `Node.execution`、`Profiles.execution` 与顶层 `execution:` 7 级执行继承链）
 - 输出折叠与双轨落盘（ADR-020）：`max_inline_bytes`（`1024..262144`，默认 `16384`）、`spill_mode`（`local_artifact`（默认，经 `ScopedRootFS` 写 `--artifact-root` 下 `exec-<artifact_id>.log` `0600`；未配置 `--artifact-root` 自动降级 `truncate_only`）\| `remote_cache`（在同一 `gate`+`lease` 单次审批作用域内写 `<$HOME>/.cache/xops-mcp/exec-<artifact_id>.log` `0600`）\| `truncate_only`）；超限时返回头尾折叠预览、`folded`、`total_bytes`、`total_lines`、`artifact_id`、`artifact_path`，后置落盘失败降级为非致命 `spill_error` 保留原始 `ExecutionOutcome`
-- 提权：`privilege_method`（`sudo` \| `su` \| `doas` \| `auto`；省略时自动继承目标节点持久化 `Node.privilege` 含 `method=auto`/`non_interactive`/`prompt_pattern`）、`target_user`、`non_interactive`、`password_ref`（省略时继承节点 `privilege_password_ref`；MCP 边界恒保持 `PromptPassword=false` 并经 `strict_agent` `RiskDangerous` 门控审批）
+- 提权：`privilege_method`（`sudo` \| `su` \| `doas` \| `auto`；省略时自动继承目标节点持久化 `Node.privilege` 含 `method=auto`/`non_interactive`/`prompt_pattern`）、`target_user`、`non_interactive`、`password_ref`（省略时继承节点 `privilege_password_ref`；MCP 边界恒强制 `PrivilegePromptDeny` 零交互弹窗并经 `strict_agent` `RiskDangerous` 门控审批）
 - 批处理与 Playbook：`concurrency`、`fail_fast`、`playbook`（Playbook v2 JSON 对象，支持 `settings`、步骤 `privilege` 与安全重试 `retries`/`retry_delay`）、`extra_vars`、`paths`、`recursive_paths`
 
 ### `terminal_session`

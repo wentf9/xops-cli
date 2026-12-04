@@ -26,7 +26,7 @@ import (
 )
 
 // TestSession_ExecPrivileged_Round2TamperRejected 验证 ExecPrivileged 两步审批全维度绑定：
-// OperationBinding.Parameters 精确包含脱敏 privilege_password_ref、prompt_password、prompt_pattern(SHA-256)
+// OperationBinding.Parameters 精确包含脱敏 privilege_password_ref、privilege_prompt_mode、prompt_pattern(SHA-256)
 // 与 privilege_timeout；Round-2 篡改任一维度均被 gate.ErrApprovalMismatch 确定性拒绝且 0 执行。
 func TestSession_ExecPrivileged_Round2TamperRejected(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -59,15 +59,15 @@ func TestSession_ExecPrivileged_Round2TamperRejected(t *testing.T) {
 	params := chErr.Envelope().Binding().Parameters()
 	sumA := sha256.Sum256([]byte(patA))
 	wantPatHash := "sha256:" + hex.EncodeToString(sumA[:])
-	if params["privilege_password_ref"] != "ref:"+refA.String() || params["prompt_password"] != "false" ||
+	if params["privilege_password_ref"] != "ref:"+refA.String() || params["privilege_prompt_mode"] != "auto" ||
 		params["prompt_pattern"] != wantPatHash || params["privilege_timeout"] != "30s" {
 		t.Fatalf("ExecPrivileged 绑定参数失配: got=%v", params)
 	}
 
-	// 默认值参数核验（none / false / default / default）。
+	// 默认值参数核验（none / auto / default / default）。
 	_, defErr := rig.svc.ExecPrivileged(ctx, ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq})
 	defParams := mustExtractChallengeErr(t, defErr).Envelope().Binding().Parameters()
-	if defParams["privilege_password_ref"] != "none" || defParams["prompt_password"] != "false" ||
+	if defParams["privilege_password_ref"] != "none" || defParams["privilege_prompt_mode"] != "auto" ||
 		defParams["prompt_pattern"] != "default" || defParams["privilege_timeout"] != "default" {
 		t.Fatalf("ExecPrivileged 默认绑定参数失配: got=%v", defParams)
 	}
@@ -99,9 +99,14 @@ func TestSession_ExecPrivileged_Round2TamperRejected(t *testing.T) {
 			r2Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq, PasswordRef: algebraic.Some(refB)},
 		},
 		{
-			name:  "PromptPasswordFalseToTrue",
+			name:  "PromptModeAutoToForce",
 			r1Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq},
-			r2Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq, PromptPassword: true},
+			r2Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq, PromptMode: ports.PrivilegePromptForce},
+		},
+		{
+			name:  "PromptModeAutoToDeny",
+			r1Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq},
+			r2Req: ucsess.PrivilegeExecRequest{Plan: pl, Privilege: sudoReq, PromptMode: ports.PrivilegePromptDeny},
 		},
 		{
 			name:  "PromptPatternDefaultToCustom",

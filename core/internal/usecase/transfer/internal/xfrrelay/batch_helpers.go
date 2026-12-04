@@ -16,6 +16,7 @@ import (
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrcore"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // BatchSCPTarget 描述批量 SCP 上传的单个目标节点与密封连接计划。
@@ -58,10 +59,7 @@ func PrepareBatchTargets(
 		if err != nil {
 			return nil, false, domi18n.WrapSentinel(xfrcore.ErrInvalidRequest, err)
 		}
-		effPriv := t.Privilege
-		if effPriv.Policy.IsNone() {
-			effPriv = defaultPriv
-		}
+		effPriv := mergeBatchTargetPrivilege(t.Privilege, defaultPriv)
 		resPriv, err := xfrcore.ResolveTransferPrivilege(pp, effPriv)
 		if err != nil {
 			return nil, false, err
@@ -71,6 +69,33 @@ func PrepareBatchTargets(
 	}
 	slices.SortFunc(out, func(a, b PreparedBatchTarget) int { return a.NodeID.Compare(b.NodeID) })
 	return out, hasPriv, nil
+}
+
+// mergeBatchTargetPrivilege 合并单目标与请求级批量提权选项：
+//   - 当目标未显式设置 Policy 且无冲突子字段（TargetUser/PasswordRef/Timeout/SFTPServerPath/Force/越界 PromptMode）时，
+//     继承请求级 defaultPriv，同时保留目标显式设置的非零 PromptMode（如单目标覆写 Deny）；
+//   - 当请求级声明 PrivilegePromptDeny 且合并后目标 PromptMode 仍为零值（Unset）时，
+//     即便目标覆写了 Policy 或其他子字段，依然强制继承 PrivilegePromptDeny，阻断意外交互弹窗。
+func mergeBatchTargetPrivilege(itemPriv, defaultPriv xfrcore.PrivilegeOptions) xfrcore.PrivilegeOptions {
+	effPriv := itemPriv
+	if effPriv.Policy.IsNone() && !hasBatchPrivSubField(effPriv) {
+		itemMode := effPriv.PromptMode
+		effPriv = defaultPriv
+		if !itemMode.IsZero() {
+			effPriv.PromptMode = itemMode
+		}
+	}
+	if effPriv.PromptMode.IsZero() && defaultPriv.PromptMode == ports.PrivilegePromptDeny {
+		effPriv.PromptMode = ports.PrivilegePromptDeny
+	}
+	return effPriv
+}
+
+func hasBatchPrivSubField(p xfrcore.PrivilegeOptions) bool {
+	if !p.PromptMode.IsZero() && (!p.PromptMode.IsValid() || p.PromptMode == ports.PrivilegePromptForce) {
+		return true
+	}
+	return p.TargetUser.IsSome() || p.PasswordRef.IsSome() || p.Timeout.IsSome() || p.SFTPServerPath.IsSome()
 }
 
 // BatchGateInput 封装构建批量 SCP 单份聚合审批门控请求所需的纯输入。
@@ -163,7 +188,7 @@ func digestBatchTargetPrivileges(targets []PreparedBatchTarget) string {
 		if ref, ok := t.Priv.PasswordRef.Get(); ok {
 			passRef = ref.String()
 		}
-		_, _ = fmt.Fprintf(h, "%s|%s|%t|%s|%t|%s\n", t.Priv.MethodLabel, user, t.Priv.NonInteractive, passRef, t.Priv.PromptPassword, sftpBin)
+		_, _ = fmt.Fprintf(h, "%s|%s|%t|%s|%s|%s\n", t.Priv.MethodLabel, user, t.Priv.NonInteractive, passRef, t.Priv.PromptMode.BindingString(), sftpBin)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

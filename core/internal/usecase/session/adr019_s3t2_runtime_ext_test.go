@@ -322,18 +322,19 @@ func (s *s3SubsystemSession) StartSubsystem(_ context.Context, subsystem string,
 
 // recordingTermPort 精确记录事件顺序、控制 CanSuspendProcessGroup 与 SuspendableTerminalHandle 行为。
 type recordingTermPort struct {
-	mu             sync.Mutex
-	interactive    bool
-	canSuspend     security.Verdict
-	suspendSupport bool
-	suspendCalls   int
-	relayCalled    bool
-	events         []string
-	resizeCh       chan ports.TerminalSize
-	inputChunks    [][]byte
-	outputBuf      bytes.Buffer
-	size           ports.TerminalSize
-	onEnterRaw     func()
+	mu                  sync.Mutex
+	interactive         bool
+	canSuspend          security.Verdict
+	suspendSupport      bool
+	suspendCalls        int
+	relayCalled         bool
+	wrapCancelableCalls int
+	events              []string
+	resizeCh            chan ports.TerminalSize
+	inputChunks         [][]byte
+	outputBuf           bytes.Buffer
+	size                ports.TerminalSize
+	onEnterRaw          func()
 }
 
 func newRecordingTermPort(t *testing.T, interactive bool) *recordingTermPort {
@@ -385,6 +386,22 @@ func (p *recordingTermPort) WithRawTerminal(ctx context.Context, fn func(term po
 	p.events = append(p.events, "exit_raw")
 	p.mu.Unlock()
 	return err
+}
+
+// WrapCancelableStdin 记录调用次数并将输入流透传至同步回调。
+//
+//xops:syncclosure
+func (p *recordingTermPort) WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(stdin io.Reader) error) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	p.mu.Lock()
+	p.wrapCancelableCalls++
+	p.mu.Unlock()
+	return fn(src)
 }
 
 type recordingTermHandle struct {

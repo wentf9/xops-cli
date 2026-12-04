@@ -92,6 +92,7 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	if faRes.ElevateDangerous {
 		baseRisk = baseRisk.Join(security.RiskDangerous)
 		extra = map[string]string{"forward_agent": "enabled"}
+		sessplan.AppendForwardAgentParams(extra, faRes.AgentSpec)
 	}
 	gateReq, err := sessplan.BuildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, baseRisk, extra, req.Approval, req.OperationStream)
 	if err != nil {

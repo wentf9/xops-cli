@@ -159,8 +159,8 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 	if err != nil {
 		return TargetNode{}, domi18n.WrapSentinel(ErrInvalidRequest, err)
 	}
-	aliases := canonicalizeValidTargetAliases(spec.Aliases)
-	hostAliases := canonicalizeValidTargetAliases(spec.HostAliases)
+	aliases := autoplan.CanonicalizeValidAliases(spec.Aliases)
+	hostAliases := autoplan.CanonicalizeValidAliases(spec.HostAliases)
 	mergedSubjects := make([]string, 0, len(tb.PolicySubjects())+len(spec.PolicySubjects))
 	mergedSubjects = append(mergedSubjects, tb.PolicySubjects()...)
 	mergedSubjects = append(mergedSubjects, spec.PolicySubjects...)
@@ -178,22 +178,6 @@ func NewTargetNode(spec TargetNodeSpec) (TargetNode, error) {
 		privilegePasswordRef: spec.PrivilegePasswordRef,
 		valid:                true,
 	}, nil
-}
-
-func canonicalizeValidTargetAliases(in []inventory.Alias) []inventory.Alias {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]inventory.Alias, 0, len(in))
-	for _, a := range in {
-		if a.IsValid() {
-			out = append(out, a)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // IsValid / IsZero / 只读访问器（零值恒无效并失败关闭）。
@@ -222,29 +206,29 @@ func (t TargetNode) PrivilegePasswordRef() algebraic.Option[secret.Ref] {
 // BatchExecRequest 描述并发批量 exec 用例的强类型输入（P3-T4）。
 // Targets 与 Selector 可组合使用：两者并存时先按 Selector 筛选 Targets；仅提供 Selector 时经 Inventory 解析。
 type BatchExecRequest struct {
-	Targets                 []TargetNode
-	Selector                algebraic.Option[playbook.TargetSelector]
-	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：统一多目标选择器与零 DNS 排除请求（优先于 Selector）
-	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	AllowAdHocRules         bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
-	ExcludeNodes            []inventory.NodeID
-	ExcludeTags             []inventory.Tag
-	Command                 execution.CommandPlan
-	ExecutionOverride       algebraic.Option[execution.LaunchProfile]
-	Privilege               algebraic.Option[inventory.PrivilegePolicy] // 可选：CLI 级提权覆写（高优先级于节点级 Privilege）
-	PrivilegeTargetUser     algebraic.Option[option.Username]           // 可选：提权目标用户（默认 root）
-	PrivilegePasswordRef    algebraic.Option[secret.Ref]                // 可选：共享提权口令引用（各工作协程独立借用，支持完整并发）
-	PromptPrivilegePassword bool                                        // 可选：交互式提权口令（无 PasswordRef 时在 PromptSecret 闭包内 0 n.Go 顺序循环）
-	Concurrency             int
-	MaxOutputBytes          uint64
-	OutputDir               algebraic.Option[pathalg.LocalDir]
-	FailFast                bool
-	Risk                    algebraic.Option[security.RiskLevel]
-	Approval                algebraic.Option[gate.ApprovalSubmission]
-	OperationStream         *events.OperationStream
-	NodeStreams             map[inventory.NodeID]*events.OperationStream
-	NodeStreamFactory       NodeStreamFactory
+	Targets              []TargetNode
+	Selector             algebraic.Option[playbook.TargetSelector]
+	Selection            algebraic.Option[resolver.SelectionRequest] // 可选：统一多目标选择器与零 DNS 排除请求（优先于 Selector）
+	CLIOptions           option.OptionLayer
+	AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowAdHocRules      bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
+	ExcludeNodes         []inventory.NodeID
+	ExcludeTags          []inventory.Tag
+	Command              execution.CommandPlan
+	ExecutionOverride    algebraic.Option[execution.LaunchProfile]
+	Privilege            algebraic.Option[inventory.PrivilegePolicy] // 可选：CLI 级提权覆写（高优先级于节点级 Privilege）
+	PrivilegeTargetUser  algebraic.Option[option.Username]           // 可选：提权目标用户（默认 root）
+	PrivilegePasswordRef algebraic.Option[secret.Ref]                // 可选：共享提权口令引用（各工作协程独立借用，支持完整并发）
+	PrivilegePromptMode  ports.PrivilegePromptMode                   // 可选：提权口令交互提示策略（零值按需交互；Force 优先于节点 ref，非提权/NonInteractive 在 PromptSecret 外并发，需密节点按认证域分组 0 n.Go 顺序循环；Deny 严禁弹窗）
+	Concurrency          int
+	MaxOutputBytes       uint64
+	OutputDir            algebraic.Option[pathalg.LocalDir]
+	FailFast             bool
+	Risk                 algebraic.Option[security.RiskLevel]
+	Approval             algebraic.Option[gate.ApprovalSubmission]
+	OperationStream      *events.OperationStream
+	NodeStreams          map[inventory.NodeID]*events.OperationStream
+	NodeStreamFactory    NodeStreamFactory
 }
 
 // BatchNodeResult 表示批量 exec 单个节点的不可变执行结果快照；零值恒无效。
@@ -390,26 +374,26 @@ func (r BatchExecReport) CanonicalJSON() ([]byte, error) {
 // PlaybookRequest 描述 Playbook vNext 判别式 AST 执行用例的强类型输入（P3-T4 / M1-T4）。
 // 请求级 DefaultProfile、Concurrency、Timeout 与 Privilege 作为 CLI 覆写层，严格高于 Playbook settings / step / Node / Global。
 type PlaybookRequest struct {
-	Playbook                playbook.Playbook
-	Targets                 []TargetNode
-	Selection               algebraic.Option[resolver.SelectionRequest] // 可选：CLI/MCP 显式目标与排除覆写请求（强制叠加 Playbook 内置排除）
-	CLIOptions              option.OptionLayer
-	AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
-	AllowAdHocRules         bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
-	DefaultProfile          algebraic.Option[execution.LaunchProfile]
-	Privilege               algebraic.Option[inventory.PrivilegePolicy]
-	PrivilegePasswordRef    algebraic.Option[secret.Ref]
-	PrivilegeTargetUser     algebraic.Option[option.Username]
-	PromptPrivilegePassword bool
-	ScopedSourceRoot        algebraic.Option[pathalg.LocalDir]
-	Concurrency             int
-	Timeout                 algebraic.Option[algebraic.Duration]
-	ExtraVars               map[string]string
-	Risk                    algebraic.Option[security.RiskLevel]
-	Approval                algebraic.Option[gate.ApprovalSubmission]
-	OperationStream         *events.OperationStream
-	NodeStreams             map[inventory.NodeID]*events.OperationStream
-	NodeStreamFactory       NodeStreamFactory
+	Playbook             playbook.Playbook
+	Targets              []TargetNode
+	Selection            algebraic.Option[resolver.SelectionRequest] // 可选：CLI/MCP 显式目标与排除覆写请求（强制叠加 Playbook 内置排除）
+	CLIOptions           option.OptionLayer
+	AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false；MCP/DisallowForwardAgent 下强制 false）
+	AllowAdHocRules      bool // 可选：正向失败关闭开关，允许末跳 OriginAdHoc 命中顶层只读 adhoc_rules（零值 false；MCP/DisallowForwardAgent 下强制 false，ADR-021 R-B4）
+	DefaultProfile       algebraic.Option[execution.LaunchProfile]
+	Privilege            algebraic.Option[inventory.PrivilegePolicy]
+	PrivilegePasswordRef algebraic.Option[secret.Ref]
+	PrivilegeTargetUser  algebraic.Option[option.Username]
+	PrivilegePromptMode  ports.PrivilegePromptMode // 可选：提权口令交互提示策略（Unset/OnDemand/Force/Deny）
+	ScopedSourceRoot     algebraic.Option[pathalg.LocalDir]
+	Concurrency          int
+	Timeout              algebraic.Option[algebraic.Duration]
+	ExtraVars            map[string]string
+	Risk                 algebraic.Option[security.RiskLevel]
+	Approval             algebraic.Option[gate.ApprovalSubmission]
+	OperationStream      *events.OperationStream
+	NodeStreams          map[inventory.NodeID]*events.OperationStream
+	NodeStreamFactory    NodeStreamFactory
 }
 
 // PlaybookRunResult 封装 Playbook 执行的不可变折叠报表与元状态；零值恒无效。

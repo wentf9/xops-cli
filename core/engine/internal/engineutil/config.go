@@ -312,18 +312,51 @@ func ToAutoTargetNodes(targets []ucinv.ResolvedTarget) ([]ucauto.TargetNode, err
 }
 
 func hasTransferPrivSubField(priv uctrans.PrivilegeOptions) bool {
-	return priv.TargetUser.IsSome() || priv.PasswordRef.IsSome() || priv.PromptPassword || priv.SFTPServerPath.IsSome() || priv.Timeout.IsSome()
+	return priv.TargetUser.IsSome() ||
+		priv.PasswordRef.IsSome() ||
+		priv.PromptMode == ports.PrivilegePromptForce ||
+		(!priv.PromptMode.IsZero() && !priv.PromptMode.IsValid()) ||
+		priv.SFTPServerPath.IsSome() ||
+		priv.Timeout.IsSome()
 }
 
 // InheritTransferPrivilege 为远端直转/批量 SCP 继承节点级提权策略与密码引用（ADR-020 v1.2 §2.2.2）：
-// 仅当调用方未显式设置 Policy 且无冲突子字段时继承节点 Policy（显式 PrivilegePolicyNone 仍可退出）；
-// 当生效提权且未指定 PasswordRef/PromptPassword 时继承节点 PrivilegePasswordRef。
+// 仅当调用方未显式设置 Policy 且无冲突子字段时继承节点 Policy（显式 PrivilegePolicyNone 仍可退出；
+// PromptMode 为 Unset/OnDemand/Deny 不阻塞继承或非提权调用，仅 Force 与越界值计为显式子字段）；
+// 当生效提权时按全仓唯一优先序（RequestRef > PromptMode==Force > NodeRef）求解提权口令引用。
 func InheritTransferPrivilege(priv uctrans.PrivilegeOptions, target ucinv.ResolvedTarget) uctrans.PrivilegeOptions {
 	if priv.Policy.IsNone() && !hasTransferPrivSubField(priv) {
 		priv.Policy = target.Privilege()
 	}
-	if priv.IsActive() && priv.PasswordRef.IsNone() && !priv.PromptPassword {
-		priv.PasswordRef = target.PrivilegePasswordRef()
+	if priv.IsActive() {
+		priv.PasswordRef = ports.ResolveEffectivePrivilegePasswordRef(priv.PasswordRef, priv.PromptMode, target.PrivilegePasswordRef())
+	}
+	return priv
+}
+
+func resolveBatchTargetPrivilege(itemPriv, defaultPriv uctrans.PrivilegeOptions, target ucinv.ResolvedTarget) uctrans.PrivilegeOptions {
+	priv := itemPriv
+	switch {
+	case priv.Policy.IsNone() && !hasTransferPrivSubField(priv):
+		priv = applyDefaultBatchPrivilege(priv, defaultPriv)
+	case priv.PromptMode.IsZero() && defaultPriv.PromptMode == ports.PrivilegePromptDeny:
+		// 即使目标项显式设置了 Policy 或子字段，请求级 PrivilegePromptDeny 仍须下传，防止静默退回 OnDemand 交互弹窗。
+		priv.PromptMode = ports.PrivilegePromptDeny
+	}
+	return InheritTransferPrivilege(priv, target)
+}
+
+func applyDefaultBatchPrivilege(priv, defaultPriv uctrans.PrivilegeOptions) uctrans.PrivilegeOptions {
+	if defaultPriv.Policy.IsSome() {
+		itemMode := priv.PromptMode
+		priv = defaultPriv
+		if !itemMode.IsZero() {
+			priv.PromptMode = itemMode
+		}
+		return priv
+	}
+	if priv.PromptMode.IsZero() && defaultPriv.PromptMode.IsValid() && defaultPriv.PromptMode != ports.PrivilegePromptForce {
+		priv.PromptMode = defaultPriv.PromptMode
 	}
 	return priv
 }
@@ -350,11 +383,7 @@ func ToBatchSCPTargets(targets []BatchSCPTarget, defaultPriv uctrans.PrivilegeOp
 		if _, err := plan.DeriveTargetPolicyBinding(nid.String(), item.Target.Plan()); err != nil {
 			return nil, domi18n.WrapSentinel(ErrInvalidRequest, err)
 		}
-		priv := item.Privilege
-		if priv.Policy.IsNone() && !hasTransferPrivSubField(priv) && defaultPriv.Policy.IsSome() {
-			priv = defaultPriv
-		}
-		priv = InheritTransferPrivilege(priv, item.Target)
+		priv := resolveBatchTargetPrivilege(item.Privilege, defaultPriv, item.Target)
 		out = append(out, uctrans.BatchSCPTarget{
 			NodeID:    nid,
 			Plan:      item.Target.Plan(),

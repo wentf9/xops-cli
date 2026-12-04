@@ -55,6 +55,12 @@ type TerminalHandle interface {
 	Relay(ctx context.Context, remoteIn io.Writer, remoteOut io.Reader, onResize func(ctx context.Context, size TerminalSize) error) error
 }
 
+// ContextReader 是 io.Reader 的具名可选扩展接口，支持在 ctx 取消时确定性唤醒底层阻塞读取（0 孤儿协程）。
+type ContextReader interface {
+	io.Reader
+	ReadContext(ctx context.Context, p []byte) (int, error)
+}
+
 // TerminalPort 定义本机 PTY / Windows ConPTY 控制台与进程组挂起判定出站端口（仅由 internal/host/sys 或 sim 实现）。
 type TerminalPort interface {
 	IsInteractive() bool
@@ -63,6 +69,11 @@ type TerminalPort interface {
 	//xops:syncclosure
 	//xops:borrowed
 	WithRawTerminal(ctx context.Context, fn func(term TerminalHandle) error) error
+	// WrapCancelableStdin 在同步作用域内将精确绑定于宿主可阻塞流式输入句柄（控制终端 TTY、OS 管道/FIFO、套接字）的 src
+	// 包装为支持 ContextReader 的可取消只读流（不切换 raw mode），对普通磁盘文件、未绑定句柄及内存流零开销原样透传；
+	// 退出前唤醒并收敛所有在途读取。
+	//xops:syncclosure
+	WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(stdin io.Reader) error) error
 	// CanSuspendProcessGroup 执行 POSIX 孤儿进程组安全挂起判定（INV-E1：任何错误失败关闭返回 VerdictDeny + error）。
 	CanSuspendProcessGroup() (security.Verdict, error)
 }

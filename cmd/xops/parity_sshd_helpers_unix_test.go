@@ -357,3 +357,112 @@ sys.exit(rc if rc >= 0 else 128 - rc)
 	}
 	return out, code
 }
+
+type ptyPrequeuedResult struct {
+	Output         string `json:"output"`
+	RemainingInput string `json:"remaining_input"`
+	Code           int    `json:"code"`
+	TimedOut       bool   `json:"timed_out"`
+}
+
+// runPTYPrequeuedInput 在真实控制终端中预写入待读取输入字节至从端缓冲队列（主端全程保持打开），
+// 执行目标命令并在其退出后非阻塞读取剩余未消费字节，用于验证 `-n` 绝不抢占本机 PTY 标准输入。
+func runPTYPrequeuedInput(t *testing.T, python3Bin string, env []string, prequeued string, argv []string) ptyPrequeuedResult {
+	t.Helper()
+	if python3Bin == "" {
+		t.Skip("本机缺少 python3，跳过真实 PTY 驱动测试")
+	}
+	script := `
+import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+
+prequeued = sys.argv[1]
+cmd = sys.argv[2:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+keep_slave = os.dup(slave)
+
+orig_attr = termios.tcgetattr(slave)
+noecho = list(orig_attr)
+noecho[3] = noecho[3] & ~termios.ECHO
+termios.tcsetattr(slave, termios.TCSANOW, noecho)
+if prequeued:
+    os.write(master, prequeued.encode("utf-8"))
+termios.tcsetattr(slave, termios.TCSANOW, orig_attr)
+
+def preexec():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=preexec, close_fds=True)
+os.close(slave)
+
+buf = bytearray()
+timed_out = False
+deadline = time.monotonic() + 20.0
+while True:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        timed_out = True
+        proc.kill()
+        break
+    r, _, _ = select.select([master], [], [], min(0.05, rem))
+    if master in r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    elif proc.poll() is not None:
+        break
+
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if master not in r:
+        break
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf.extend(chunk)
+
+rc = proc.wait(timeout=5)
+flags = fcntl.fcntl(keep_slave, fcntl.F_GETFL)
+fcntl.fcntl(keep_slave, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+rem_buf = bytearray()
+while True:
+    try:
+        chunk = os.read(keep_slave, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    rem_buf.extend(chunk)
+
+os.close(keep_slave)
+os.close(master)
+payload = {
+    "output": buf.decode("utf-8", errors="replace"),
+    "remaining_input": rem_buf.decode("utf-8", errors="replace"),
+    "code": rc if rc >= 0 else 128 - rc,
+    "timed_out": timed_out,
+}
+sys.stdout.write(json.dumps(payload))
+sys.stdout.flush()
+`
+	pyArgs := append([]string{"-c", script, prequeued}, argv...)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	out, errOut, code, runErr := runCmdWithEnv(ctx, env, nil, python3Bin, pyArgs...)
+	if runErr != nil || code != 0 {
+		t.Fatalf("python3 PTY 预排队输入驱动失败: code=%d err=%v stdout=%q stderr=%q", code, runErr, out, errOut)
+	}
+	var res ptyPrequeuedResult
+	if uErr := jsonv2.Unmarshal([]byte(out), &res); uErr != nil {
+		t.Fatalf("解码 PTY 预排队输入结果失败: err=%v raw=%q", uErr, out)
+	}
+	return res
+}

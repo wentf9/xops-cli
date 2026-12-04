@@ -931,7 +931,43 @@ func (h *memTerminalHandle) Relay(ctx context.Context, remoteIn io.Writer, remot
 	return nil
 }
 
-type memTerminalPort struct{ size ports.TerminalSize }
+type memBlockingTTYReader struct {
+	done chan struct{}
+}
+
+func (r *memBlockingTTYReader) Read([]byte) (int, error) {
+	<-r.done
+	return 0, io.EOF
+}
+
+type memCancelableReader struct {
+	src  io.Reader
+	done <-chan struct{}
+}
+
+func (r memCancelableReader) Read(p []byte) (int, error) {
+	return r.src.Read(p)
+}
+
+func (r memCancelableReader) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if ctx == nil {
+		return 0, ports.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-r.done:
+		return 0, io.EOF
+	}
+}
+
+type memTerminalPort struct {
+	size          ports.TerminalSize
+	cancelableSrc *memBlockingTTYReader
+}
 
 func (p memTerminalPort) IsInteractive() bool               { return true }
 func (p memTerminalPort) Size() (ports.TerminalSize, error) { return p.size, nil }
@@ -948,6 +984,18 @@ func (p memTerminalPort) WithRawTerminal(ctx context.Context, fn func(ports.Term
 	h := &memTerminalHandle{size: p.size, resize: make(chan ports.TerminalSize)}
 	defer close(h.resize)
 	return fn(h)
+}
+func (p memTerminalPort) WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(io.Reader) error) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	if p.cancelableSrc != nil && src == p.cancelableSrc {
+		return fn(memCancelableReader{src: src, done: p.cancelableSrc.done})
+	}
+	return fn(src)
 }
 
 type memInteractionPort struct {
@@ -1106,7 +1154,11 @@ func TestTCKTransportAuditAndSystemSuites(t *testing.T) {
 		t.Fatal(err)
 	}
 	tck.RunTerminalSuite(t, tck.TerminalFixture{
-		NewTerminal:       func(*testing.T) ports.TerminalPort { return memTerminalPort{size: ttySize} },
+		NewTerminal: func(*testing.T) ports.TerminalPort { return memTerminalPort{size: ttySize} },
+		NewCancelableStdinTerminal: func(*testing.T) (ports.TerminalPort, io.Reader) {
+			blk := &memBlockingTTYReader{done: make(chan struct{})}
+			return memTerminalPort{size: ttySize, cancelableSrc: blk}, blk
+		},
 		ExpectInteractive: true,
 	})
 

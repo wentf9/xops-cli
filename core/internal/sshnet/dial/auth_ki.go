@@ -348,22 +348,5 @@ func matchChallengeRule(rules []inventory.ChallengeRule, instruction, prompt str
 }
 
 func findLoginPasswordRef(m inventory.AuthMethod) algebraic.Option[secret.Ref] {
-	if m == nil || !m.IsValid() {
-		return algebraic.None[secret.Ref]()
-	}
-	switch v := m.(type) {
-	case *inventory.AuthPassword:
-		return v.PasswordRef()
-	case *inventory.AuthComposite:
-		for _, sub := range v.Methods() {
-			if ref := findLoginPasswordRef(sub); ref.IsSome() {
-				return ref
-			}
-		}
-		return algebraic.None[secret.Ref]()
-	case *inventory.AuthPrivateKey, *inventory.AuthAgent, *inventory.AuthKeyboardInteractive:
-		return algebraic.None[secret.Ref]()
-	default:
-		return algebraic.None[secret.Ref]()
-	}
+	return inventory.ExtractLoginPasswordRef(m)
 }

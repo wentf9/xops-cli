@@ -1029,7 +1029,7 @@ func TestSession_StructuredPromptMessages(t *testing.T) {
 	rig.escalator.SetRequiredPassword([]byte("priv-pass-ok"))
 	pl := mustTestPlan(t, "LANG")
 	if _, err := rig.svc.ExecPrivileged(ctx, ucsess.PrivilegeExecRequest{
-		Plan: pl, NodeID: "web-01", Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "root", false), PromptPassword: true,
+		Plan: pl, NodeID: "web-01", Privilege: mustPrivilegeReq(t, ports.PrivilegeMethodSudo, "id", "root", false), PromptMode: ports.PrivilegePromptForce,
 	}); err != nil {
 		t.Fatalf("ExecPrivileged: %v", err)
 	}

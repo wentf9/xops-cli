@@ -225,6 +225,30 @@ func (a *AuthComposite) Methods() []AuthMethod {
 	return getValid(a, func(v *AuthComposite) []AuthMethod { return v.methods.Slice() })
 }
 
+// ExtractLoginPasswordRef 从封闭 AuthMethod 中按声明顺序递归提取首个持久化登录密码引用
+// （仅匹配携带有效 PasswordRef 的 *AuthPassword，支持 *AuthComposite 嵌套展开）；
+// 交互式无引用口令、私钥、Agent、KeyboardInteractive 或无效值均返回 None。
+func ExtractLoginPasswordRef(m AuthMethod) algebraic.Option[secret.Ref] {
+	if m == nil || !m.IsValid() {
+		return algebraic.None[secret.Ref]()
+	}
+	switch v := m.(type) {
+	case *AuthPassword:
+		return v.PasswordRef()
+	case *AuthComposite:
+		for _, sub := range v.Methods() {
+			if ref := ExtractLoginPasswordRef(sub); ref.IsSome() {
+				return ref
+			}
+		}
+		return algebraic.None[secret.Ref]()
+	case *AuthPrivateKey, *AuthAgent, *AuthKeyboardInteractive:
+		return algebraic.None[secret.Ref]()
+	default:
+		return algebraic.None[secret.Ref]()
+	}
+}
+
 // EqualAuthMethod 严格按值比对两个 AuthMethod 是否均有效且结构完全等价。
 func EqualAuthMethod(a, b AuthMethod) bool {
 	if a == nil || b == nil || !a.IsValid() || !b.IsValid() {

@@ -171,6 +171,10 @@ func lookupSSHNet(id string) string {
 		return "remote privilege escalation requires a password"
 	case "sshnet.priv.auth_rejected":
 		return "remote privilege escalation authentication rejected"
+	case "sshnet.priv.permission_denied":
+		return "remote privilege escalation denied by policy or permissions"
+	case "sshnet.priv.tty_required":
+		return "remote privilege escalation requires a controlling TTY"
 	case "sshnet.priv.token_gen_failed":
 		return "failed to generate privilege handshake tokens"
 	case "sshnet.priv.build_cmd_failed":
@@ -184,7 +188,7 @@ func lookupSSHNet(id string) string {
 	case "sshnet.priv.sftp_requires_sudo_or_nopass":
 		return "privileged SFTP without PTY requires sudo or non-interactive doas"
 	case "sshnet.priv.stream_pty_required":
-		return "privileged interactive shell stream requires PTY"
+		return "privileged interactive stream requires PTY"
 	case "sshnet.priv.stream_pty_forbidden":
 		return "privileged SFTP stream must not allocate PTY"
 	case "sshnet.priv.stream_ready_not_found":
@@ -318,6 +322,8 @@ func keysSSHNet() []string {
 		"sshnet.priv.handshake_timeout",
 		"sshnet.priv.password_required",
 		"sshnet.priv.auth_rejected",
+		"sshnet.priv.permission_denied",
+		"sshnet.priv.tty_required",
 		"sshnet.priv.token_gen_failed",
 		"sshnet.priv.build_cmd_failed",
 		"sshnet.priv.quote_arg_failed",

@@ -78,12 +78,14 @@ type (
 		NodeExecution         algebraic.Option[execution.LaunchProfile]
 		ExecutionOverride     algebraic.Option[execution.LaunchProfile]
 		PasswordRef           algebraic.Option[secret.Ref]
-		PromptPassword        bool
+		PromptMode            ports.PrivilegePromptMode
 		Paths, RecursivePaths []string
 		Stdin                 io.Reader
 		Stdout, Stderr        io.Writer
 		RequestTTY            RequestTTYMode
 		Term                  string
+		EscapeChar            algebraic.Option[option.EscapeCharSpec]
+		EscapeHelpText        string
 	}
 	// ActivateSSHForwardsRequest 描述显式 CLI ssh 边界持久化转发与 TUN 激活请求。
 	ActivateSSHForwardsRequest struct {
@@ -209,7 +211,7 @@ type (
 		PrivilegePolicy      algebraic.Option[inventory.PrivilegePolicy]
 		PrivilegeTargetUser  algebraic.Option[option.Username]
 		PasswordRef          algebraic.Option[secret.Ref]
-		PromptPassword       bool
+		PromptMode           ports.PrivilegePromptMode
 		PrivilegeTimeout     algebraic.Option[algebraic.Duration]
 		Risk                 algebraic.Option[security.RiskLevel]
 		Approval             algebraic.Option[gate.ApprovalSubmission]
@@ -243,7 +245,7 @@ type (
 		PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
 		PrivilegeTargetUser         algebraic.Option[option.Username]
 		PasswordRef                 algebraic.Option[secret.Ref]
-		PromptPassword              bool
+		PromptMode                  ports.PrivilegePromptMode
 		PrivilegeTimeout            algebraic.Option[algebraic.Duration]
 		Risk                        algebraic.Option[security.RiskLevel]
 		Approval                    algebraic.Option[gate.ApprovalSubmission]

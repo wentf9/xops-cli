@@ -59,6 +59,15 @@ func (m *mockNativeTTYTerminal) CanSuspendProcessGroup() (security.Verdict, erro
 func (m *mockNativeTTYTerminal) WithRawTerminal(_ context.Context, _ func(ports.TerminalHandle) error) error {
 	return ports.ErrUnsupported
 }
+func (m *mockNativeTTYTerminal) WrapCancelableStdin(ctx context.Context, src io.Reader, fn func(io.Reader) error) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
+	return fn(src)
+}
 func (m *mockNativeTTYTerminal) WithNativeTTYFiles(ctx context.Context, fn func(stdin, stdout, stderr *ports.NativeTTYFile) error) error {
 	if ctx == nil {
 		return ports.ErrNilContext

@@ -119,7 +119,7 @@ func (s *Session) waitChannelSession(ctx context.Context) (execution.ExecutionOu
 		s.abortWaitOnCancel()
 		return s.buildWaitOutcome(ctx, ctx.Err(), nil)
 	}
-	s.cancelStdin()
+	s.cancelAndDrainStdin()
 	return s.buildChannelOutcome(ctx, res, s.firstIOErr())
 }
 
@@ -135,7 +135,7 @@ func (s *Session) waitLegacySession(ctx context.Context) (execution.ExecutionOut
 			return s.buildWaitOutcome(ctx, ctx.Err(), nil)
 		}
 		s.revokeAgentEpoch()
-		s.cancelStdin()
+		s.cancelAndDrainStdin()
 		return s.buildWaitOutcome(ctx, nil, s.firstIOErr())
 	}
 	_, waitErr := chanconn.RunMultiplexedOp(ctx, s.lifeNursery, func() (struct{}, error) {
@@ -152,7 +152,7 @@ func (s *Session) waitLegacySession(ctx context.Context) (execution.ExecutionOut
 		s.abortWaitOnCancel()
 		return s.buildWaitOutcome(ctx, ctx.Err(), nil)
 	}
-	s.cancelStdin()
+	s.cancelAndDrainStdin()
 	return s.buildWaitOutcome(ctx, waitErr, s.firstIOErr())
 }
 
@@ -162,6 +162,17 @@ func (s *Session) abortWaitOnCancel() {
 	s.closeBridgeWriters()
 	s.cancelStdin()
 	s.closeUnderlying()
+	if s.isStdinCancelable() {
+		chanconn.WaitBounded(s.currentStdinDone(), chanconn.CloseGraceTimeout)
+	}
+}
+
+// cancelAndDrainStdin 取消标准输入泵；当输入源实现 ports.ContextReader 时在有界宽限内等待泵协程收敛（零孤儿协程）。
+func (s *Session) cancelAndDrainStdin() {
+	s.cancelStdin()
+	if s.isStdinCancelable() {
+		chanconn.WaitBounded(s.currentStdinDone(), chanconn.CloseGraceTimeout)
+	}
 }
 
 func (s *Session) buildChannelOutcome(ctx context.Context, res channelExitResult, ioErr error) (execution.ExecutionOutcome, error) {
@@ -308,6 +319,9 @@ func (s *Session) Close() error {
 		}
 		chanconn.WaitBounded(s.currentPumpsDone(), chanconn.CloseGraceTimeout)
 		chanconn.WaitBounded(s.currentBridgesDone(), chanconn.CloseGraceTimeout)
+		if s.isStdinCancelable() {
+			chanconn.WaitBounded(s.currentStdinDone(), chanconn.CloseGraceTimeout)
+		}
 		chanconn.WaitBounded(s.exitDone, chanconn.CloseGraceTimeout)
 		if s.hooks.OnClose != nil {
 			s.hooks.OnClose()

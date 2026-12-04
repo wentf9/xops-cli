@@ -122,15 +122,7 @@ func (s *Service) ExecuteLocalCommand(ctx context.Context, req LocalCommandReque
 	if err != nil {
 		return sessplan.ZeroVal[ports.ProcessResult](), err
 	}
-	gateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
-		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Action: "local_command",
-		Summary:      "local_command " + lcPlan.FrozenExecPath,
-		Risk:         security.RiskDangerous.Join(req.Risk.OrElse(security.RiskSafe)),
-		CmdDigest:    algebraic.Some(lcPlan.BindingDigest),
-		CommandTexts: lcPlan.PreCheckTexts,
-		Params:       map[string]string{"user": targetHop.Username().String(), "local_command_exec": lcPlan.FrozenExecPath},
-		Approval:     req.Approval, Stream: req.OperationStream,
-	})
+	gateReq, err := sessplan.BuildLocalCommandGateReq(req.Plan, targetHop, nodeID, lcPlan, req.Risk, req.Approval, req.OperationStream)
 	if err != nil {
 		return sessplan.ZeroVal[ports.ProcessResult](), err
 	}
@@ -234,15 +226,7 @@ func (s *Service) preparePostAuthLocalCommand(ctx context.Context, spec sessionR
 	if err != nil {
 		return postAuthLocalCmd{}, err
 	}
-	lcGateReq, err := sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
-		Plan: spec.plan, TargetHop: targetHopLC, NodeID: nodeIDLC, Action: "local_command",
-		Summary:      "local_command " + lcPlan.FrozenExecPath,
-		Risk:         security.RiskDangerous.Join(spec.risk.OrElse(security.RiskSafe)),
-		CmdDigest:    algebraic.Some(lcPlan.BindingDigest),
-		CommandTexts: lcPlan.PreCheckTexts,
-		Params:       map[string]string{"user": targetHopLC.Username().String(), "local_command_exec": lcPlan.FrozenExecPath},
-		Approval:     algebraic.None[gate.ApprovalSubmission](),
-	})
+	lcGateReq, err := sessplan.BuildLocalCommandGateReq(spec.plan, targetHopLC, nodeIDLC, lcPlan, spec.risk, algebraic.None[gate.ApprovalSubmission](), nil)
 	if err != nil {
 		return postAuthLocalCmd{}, err
 	}

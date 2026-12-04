@@ -130,8 +130,9 @@ func (e *Escalator) executeEscalation(
 		return nil, err
 	}
 	startStreams := ports.ExecStreams{
-		PTY: streams.PTY,
-		Env: streams.Env,
+		PTY:          streams.PTY,
+		Env:          streams.Env,
+		ForwardAgent: streams.ForwardAgent,
 	}
 	if err := sess.Start(runCtx, wrappedPlan, startStreams); err != nil {
 		return nil, err

@@ -10,20 +10,24 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // InteractivePrivilegeInput 封装交互式提权会话（ssh --sudo/--su/--doas）的纯规划校验输入。
 type InteractivePrivilegeInput struct {
-	Policy         algebraic.Option[inventory.PrivilegePolicy]
-	TargetUser     algebraic.Option[option.Username]
-	PasswordRef    algebraic.Option[secret.Ref]
-	PromptPassword bool
-	Timeout        algebraic.Option[algebraic.Duration]
-	HasVault       bool
-	CanInteract    bool
+	Policy      algebraic.Option[inventory.PrivilegePolicy]
+	TargetUser  algebraic.Option[option.Username]
+	PasswordRef algebraic.Option[secret.Ref]
+	PromptMode  ports.PrivilegePromptMode
+	Timeout     algebraic.Option[algebraic.Duration]
+	HasVault    bool
+	CanInteract bool
 }
 
 // ResolvedInteractivePrivilege 保存交互式提权会话归一化后的不可变规划快照。
@@ -34,18 +38,21 @@ type ResolvedInteractivePrivilege struct {
 	MethodLabel    string
 	TargetUser     algebraic.Option[option.Username]
 	PasswordRef    algebraic.Option[secret.Ref]
-	PromptPassword bool
+	PromptMode     ports.PrivilegePromptMode
 	PromptPattern  algebraic.Option[string]
 	Timeout        algebraic.Option[algebraic.Duration]
 	NonInteractive bool
 }
 
 // ResolveInteractivePrivilege 校验交互式会话的可选提权参数；
-// 当 Policy 为 None 或 PrivilegePolicyNone 时返回 Active=false（保持零值非提权 100% 兼容）。
+// 先执行 PromptMode 越界失败关闭校验，当 Policy 为 None 或 PrivilegePolicyNone 时仅允许非 Force 提示策略并返 Active=false。
 func ResolveInteractivePrivilege(in InteractivePrivilegeInput) (ResolvedInteractivePrivilege, error) {
+	if !in.PromptMode.IsZero() && !in.PromptMode.IsValid() {
+		return ResolvedInteractivePrivilege{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PromptMode"))
+	}
 	pol, hasPol := in.Policy.Get()
 	if !hasPol {
-		if in.TargetUser.IsSome() || in.PasswordRef.IsSome() || in.PromptPassword || in.Timeout.IsSome() {
+		if in.TargetUser.IsSome() || in.PasswordRef.IsSome() || in.PromptMode == ports.PrivilegePromptForce || in.Timeout.IsSome() {
 			return ResolvedInteractivePrivilege{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "PrivilegePolicy"))
 		}
 		return ResolvedInteractivePrivilege{}, nil
@@ -54,7 +61,7 @@ func ResolveInteractivePrivilege(in InteractivePrivilegeInput) (ResolvedInteract
 		return ResolvedInteractivePrivilege{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePolicy"))
 	}
 	if pol.Method() == inventory.PrivilegePolicyNone {
-		if in.PasswordRef.IsSome() || in.PromptPassword {
+		if in.PasswordRef.IsSome() || in.PromptMode == ports.PrivilegePromptForce {
 			return ResolvedInteractivePrivilege{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_source"))
 		}
 		return ResolvedInteractivePrivilege{}, nil
@@ -69,7 +76,7 @@ func resolveActiveInteractivePrivilege(in InteractivePrivilegeInput, pol invento
 	if d, ok := in.Timeout.Get(); ok && !d.IsPositive() {
 		return ResolvedInteractivePrivilege{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "PrivilegeTimeout"))
 	}
-	if err := validatePrivilegeSecretSource(in.PasswordRef, in.PromptPassword, pol.NonInteractive(), in.HasVault, in.CanInteract); err != nil {
+	if err := validatePrivilegeSecretSource(in.PasswordRef, in.PromptMode, pol.NonInteractive(), in.HasVault, in.CanInteract); err != nil {
 		return ResolvedInteractivePrivilege{}, err
 	}
 	method, isAuto, err := mapPrivilegePolicyMethod(pol.Method())
@@ -87,7 +94,7 @@ func resolveActiveInteractivePrivilege(in InteractivePrivilegeInput, pol invento
 		MethodLabel:    label,
 		TargetUser:     in.TargetUser,
 		PasswordRef:    in.PasswordRef,
-		PromptPassword: in.PromptPassword,
+		PromptMode:     in.PromptMode,
 		PromptPattern:  pol.PromptPattern(),
 		Timeout:        in.Timeout,
 		NonInteractive: pol.NonInteractive(),
@@ -107,9 +114,31 @@ func AppendInteractivePrivilegeParams(params map[string]string, res ResolvedInte
 	params["target_user"] = targetUser
 	params["non_interactive"] = strconv.FormatBool(res.NonInteractive)
 	params["privilege_password_ref"] = formatPrivilegePasswordRef(res.PasswordRef)
-	params["prompt_password"] = strconv.FormatBool(res.PromptPassword)
+	params["privilege_prompt_mode"] = res.PromptMode.BindingString()
 	params["prompt_pattern"] = formatPrivilegePromptPattern(res.PromptPattern)
 	params["privilege_timeout"] = formatPrivilegeTimeout(res.Timeout)
+}
+
+// BuildPrivilegedInteractiveGateReq 构造交互式提权 Shell 会话的 CapExecute 门控请求（风险恒抬升至 RiskDangerous）。
+func BuildPrivilegedInteractiveGateReq(
+	connPlan plan.SealedConnectionPlan,
+	targetHop plan.HopSpec,
+	nodeID string,
+	risk algebraic.Option[security.RiskLevel],
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+	forwardAgent algebraic.Option[inventory.AgentSpec],
+	resolved ResolvedInteractivePrivilege,
+) (gate.GateRequest[security.CapExecute], error) {
+	effRisk := security.RiskDangerous.Join(risk.OrElse(security.RiskSafe))
+	params := map[string]string{"user": targetHop.Username().String()}
+	sessplan.AppendForwardAgentParams(params, forwardAgent)
+	AppendInteractivePrivilegeParams(params, resolved)
+	return sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
+		Plan: connPlan, TargetHop: targetHop, NodeID: nodeID, Action: "shell_privileged",
+		Summary: resolved.MethodLabel + ": interactive shell", Risk: effRisk,
+		Params: params, Approval: approval, Stream: stream,
+	})
 }
 
 // MaterializeInteractiveStreamRequest 在已建立会话打开器上按需探测 auto 提权方法与外层方言，
@@ -247,4 +276,11 @@ func CheckLeaseDirectNativeTTY(
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "direct_native_tty_unsupported", uErr), uErr
 	}
 	return nil, nil
+}
+
+// LeafControlPolicyEnabled 报告租约连接计划末跳是否仍启用 ControlPolicy，
+// 用于避免经 WithoutLeafControlPolicy 回退至直连池租约后执行多余的 DirectTTY 探测。
+func LeafControlPolicyEnabled(leasePlan plan.SealedConnectionPlan) bool {
+	leaf, ok := leasePlan.Target()
+	return ok && leaf.Transport().ControlPolicy().IsEnabled()
 }

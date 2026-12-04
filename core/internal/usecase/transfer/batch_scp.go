@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -12,14 +13,11 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
-	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
-	"github.com/wentf9/xops-cli/core/internal/pool"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrcore"
 	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/internal/xfrrelay"
-	"github.com/wentf9/xops-cli/core/internal/usecase/transfer/remotecanon"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -71,13 +69,14 @@ type preparedBatchSCP struct {
 	nodeConcurrency int
 	baseParams      uploadExecParams
 	hasPrivilege    bool
-	seqPromptPriv   xfrcore.ResolvedTransferPrivilege
-	useSeqPrompt    bool
+	nonForcedIdx    []int
+	forcedGroups    []xfrrelay.ForcedBatchGroup
 }
 
 // BatchSCPUpload 在单份聚合 gate.WithAuthorized[CapTransfer] 授权下并发向多个节点上传同一本地源（ADR-020）：
-//   - 常规/PasswordRef/免密提权模式经 conc.RunWait 有界并发执行，支持 --fail-fast；
-//   - 交互式 --prompt-password（无 PasswordRef）在 PromptSecret 回调内严格单协程顺序循环（0 n.Go），严守 SecretBox 不变量。
+//   - 常规/PasswordRef/免密/按需提权模式经 conc.RunWait 有界并发执行（需交互目标延迟至主协程按 PromptGroup 分组重试），支持 --fail-fast；
+//   - 含显式 PrivilegePromptForce（无 PasswordRef 且非 NonInteractive）时，非强制目标先置于 PromptSecret 之外以 deferPrompt=true 执行，
+//     并将需交互口令的按需目标与同 PromptGroup 强制目标合并，每组仅在单次 PromptSecret 同步闭包内严格单协程顺序循环（0 n.Go），严守 SecretBox 不变量。
 func (s *Service) BatchSCPUpload(ctx context.Context, req BatchSCPUploadRequest) (BatchSCPUploadReport, error) {
 	defer closeBatchNodeStreams(req.OperationStream, req.NodeStreams)
 	prep, err := s.validateBatchSCPUpload(ctx, req)
@@ -129,35 +128,19 @@ func (s *Service) validateBatchSCPUpload(ctx context.Context, req BatchSCPUpload
 	perm, e3 := resolvePerm(req.Perm, defaultRemoteFilePerm)
 	renameSpec, e4 := ports.NewRemoteRenameSpec(ports.RemoteRenameSpecInput{NoClobber: req.NoClobber})
 	targets, hasPriv, e5 := xfrrelay.PrepareBatchTargets(s.privPorts(), req.Targets, req.Privilege)
-	reqPriv, e6 := xfrcore.ResolveTransferPrivilege(s.privPorts(), req.Privilege)
+	e6 := xfrcore.ValidateTransferPrivilegeOptions(req.Privilege)
 	if err := xfrcore.FirstErr(e0, e1, e2, e3, e4, e5, e6); err != nil {
 		return preparedBatchSCP{}, err
 	}
-	seqPriv, useSeq := resolveBatchSeqPrompt(reqPriv, targets)
+	nonForcedIdx, forcedGroups := xfrrelay.PartitionForcedBatchTargets(targets)
 	return preparedBatchSCP{
 		targets: targets, nodeConcurrency: nodeConc, hasPrivilege: hasPriv,
-		seqPromptPriv: seqPriv, useSeqPrompt: useSeq,
+		nonForcedIdx: nonForcedIdx, forcedGroups: forcedGroups,
 		baseParams: uploadExecParams{
 			req: sampleReq, renameSpec: renameSpec, perm: perm, applyPerm: req.PreserveMode || req.Perm.IsSome(),
 			chunkSize: cs, concurrency: chunkConc, maxFiles: maxFiles, maxBytes: maxBytes,
 		},
 	}, nil
-}
-
-func needsInteractivePrompt(p xfrcore.ResolvedTransferPrivilege) bool {
-	return p.Active && p.PromptPassword && p.PasswordRef.IsNone() && !p.NonInteractive
-}
-
-func resolveBatchSeqPrompt(reqPriv xfrcore.ResolvedTransferPrivilege, targets []xfrrelay.PreparedBatchTarget) (xfrcore.ResolvedTransferPrivilege, bool) {
-	if needsInteractivePrompt(reqPriv) {
-		return reqPriv, true
-	}
-	for _, t := range targets {
-		if needsInteractivePrompt(t.Priv) {
-			return t.Priv, true
-		}
-	}
-	return xfrcore.ResolvedTransferPrivilege{}, false
 }
 
 func (s *Service) canonicalizeBatchSCP(
@@ -168,55 +151,13 @@ func (s *Service) canonicalizeBatchSCP(
 	mkBinding func(cp, rp []string) (security.OperationBinding, error),
 ) (gate.CanonicalizeResult, error) {
 	pathSet := map[string]struct{}{}
-	var canonErr error
-	if prep.useSeqPrompt {
-		canonErr = xfrcore.WithTransferPrivilegePassword(ctx, s.privPorts(), prep.seqPromptPriv, "batch", func(passBox *secret.SecretBox) error {
-			return s.canonicalizeBatchSCPTargets(ctx, req.RemoteDest, prep.targets, expandBase, pathSet, passBox, true)
-		})
-	} else {
-		canonErr = s.canonicalizeBatchSCPTargets(ctx, req.RemoteDest, prep.targets, expandBase, pathSet, nil, false)
-	}
-	if canonErr != nil {
-		return gate.CanonicalizeResult{}, canonErr
+	if err := xfrrelay.CanonicalizeBatchTargets(ctx, s.pool, s.privPorts(), req.RemoteDest, prep.targets, expandBase, pathSet, canonSentinels()); err != nil {
+		return gate.CanonicalizeResult{}, err
 	}
 	all := slices.Sorted(maps.Keys(pathSet))
 	cp, rp := xfrcore.PickIf(req.Recursive, nil, all), xfrcore.PickIf(req.Recursive, all, nil)
 	canBind, err := mkBinding(cp, rp)
 	return gate.CanonicalizeResult{Binding: canBind, Paths: cp, RecursivePaths: rp}, err
-}
-
-func (s *Service) canonicalizeBatchSCPTargets(
-	ctx context.Context,
-	remoteDest pathalg.RemotePath,
-	targets []xfrrelay.PreparedBatchTarget,
-	expandBase string,
-	pathSet map[string]struct{},
-	//xops:borrowed
-	sharedPass *secret.SecretBox,
-	useShared bool,
-) error {
-	sent := canonSentinels()
-	for _, t := range targets {
-		collectFn := func(leaseCtx context.Context, rfs ports.RemoteFSPort) error {
-			res, rErr := remotecanon.ResolveCanonicalList(leaseCtx, rfs, []pathalg.RemotePath{remoteDest}, expandBase, nil, sent)
-			for _, p := range res {
-				pathSet[p] = struct{}{}
-			}
-			return rErr
-		}
-		var err error
-		if useShared && needsInteractivePrompt(t.Priv) {
-			err = s.pool.WithLease(ctx, t.Plan, func(leaseCtx context.Context, lease *pool.Lease) error {
-				return xfrcore.OpenRemoteFSOnLease(leaseCtx, s.privRemoteFS, lease, t.Priv, sharedPass, collectFn)
-			})
-		} else {
-			err = xfrcore.WithResolvedRemoteFS(ctx, s.pool, s.privPorts(), t.Plan, t.Priv, t.NodeID.String(), collectFn)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Service) executeBatchSCP(ctx context.Context, req BatchSCPUploadRequest, prep preparedBatchSCP, gateReq gate.GateRequest[security.CapTransfer]) (BatchSCPUploadReport, error) {
@@ -256,128 +197,143 @@ func (s *Service) dispatchBatchSCPWorkers(
 	traceID security.TraceID,
 	opID security.OperationID,
 ) ([]BatchSCPNodeResult, error) {
-	if prep.useSeqPrompt {
-		return s.dispatchBatchSCPSequential(ctx, req, prep, binding, traceID, opID)
-	}
-	return s.dispatchBatchSCPConcurrent(ctx, req, prep, binding, traceID, opID)
-}
-
-func (s *Service) dispatchBatchSCPSequential(
-	ctx context.Context,
-	req BatchSCPUploadRequest,
-	prep preparedBatchSCP,
-	binding security.OperationBinding,
-	traceID security.TraceID,
-	opID security.OperationID,
-) ([]BatchSCPNodeResult, error) {
-	results := make([]BatchSCPNodeResult, len(prep.targets))
-	// 严格遵守 SecretBox 单协程不变量与 linearlease：在 PromptSecret 同步闭包内 0 n.Go 顺序循环。
-	err := xfrcore.WithTransferPrivilegePassword(ctx, s.privPorts(), prep.seqPromptPriv, "batch", func(passBox *secret.SecretBox) error {
-		var abortErr error
-		for i, t := range prep.targets {
-			if abortErr != nil {
-				results[i] = BatchSCPNodeResult{NodeID: t.NodeID, Err: abortErr, ErrMsg: xfrcore.ErrText(abortErr)}
-				continue
-			}
-			results[i] = s.runOneBatchSCPNode(ctx, req, prep, t, binding, traceID, opID, passBox, true)
-			if req.FailFast && results[i].Err != nil {
-				abortErr = results[i].Err
-			}
-		}
-		return nil
-	})
-	return results, err
-}
-
-func (s *Service) dispatchBatchSCPConcurrent(
-	ctx context.Context,
-	req BatchSCPUploadRequest,
-	prep preparedBatchSCP,
-	binding security.OperationBinding,
-	traceID security.TraceID,
-	opID security.OperationID,
-) ([]BatchSCPNodeResult, error) {
 	results := make([]BatchSCPNodeResult, len(prep.targets))
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
+	var runErr error
+	if len(prep.forcedGroups) > 0 {
+		runErr = s.dispatchBatchSCPSequential(ctx, runCtx, cancelRun, req, prep, results, binding, traceID, opID)
+	} else {
+		runErr = s.dispatchBatchSCPConcurrent(ctx, runCtx, cancelRun, req, prep, results, binding, traceID, opID)
+	}
+	fillMissingBatchSCPResults(prep.targets, results, runCtx, runErr)
+	return results, runErr
+}
+
+func (s *Service) dispatchBatchSCPSequential(
+	ctx, runCtx context.Context,
+	cancelRun context.CancelCauseFunc,
+	req BatchSCPUploadRequest,
+	prep preparedBatchSCP,
+	results []BatchSCPNodeResult,
+	binding security.OperationBinding,
+	traceID security.TraceID,
+	opID security.OperationID,
+) error {
+	// 非强制目标先在 PromptSecret 闭包之外以 deferPrompt=true 执行，避免 SecretBox 在非提权/免密目标上滞留；
+	// 需交互口令的按需目标收集至 deferred，与同认证域 PrivilegePromptForce 目标合并后统一单次提示并顺序执行。
+	deferred := make([]xfrrelay.DeferredBatchTarget, 0, len(prep.targets))
+	defer func() {
+		xfrrelay.FinishDeferredOnPanic(ctx, deferred)
+	}()
+	for _, idx := range prep.nonForcedIdx {
+		if runCtx.Err() != nil {
+			abortErr := xfrcore.FirstErr(context.Cause(runCtx), runCtx.Err())
+			results[idx] = BatchSCPNodeResult{NodeID: prep.targets[idx].NodeID, Err: abortErr, ErrMsg: xfrcore.ErrText(abortErr)}
+			continue
+		}
+		out := s.tryDeferredBatchSCPNode(runCtx, req, prep, idx, binding, traceID, opID)
+		if out.needDef {
+			deferred = append(deferred, out.deferred)
+			continue
+		}
+		results[idx] = out.res
+		if req.FailFast && out.res.Err != nil {
+			cancelRun(out.res.Err)
+		}
+	}
+	deferred = xfrrelay.AppendForcedBatchTargets(deferred, prep.forcedGroups)
+	return s.retryDeferredBatchSCPNodes(ctx, runCtx, cancelRun, req, prep, deferred, results, binding, traceID, opID)
+}
+
+func (s *Service) dispatchBatchSCPConcurrent(
+	ctx, runCtx context.Context,
+	cancelRun context.CancelCauseFunc,
+	req BatchSCPUploadRequest,
+	prep preparedBatchSCP,
+	results []BatchSCPNodeResult,
+	binding security.OperationBinding,
+	traceID security.TraceID,
+	opID security.OperationID,
+) error {
 	idxCh := make(chan int, len(prep.targets))
 	for i := range prep.targets {
 		idxCh <- i
 	}
 	close(idxCh)
-	worker := func(wCtx context.Context) error {
-		for idx := range idxCh {
-			results[idx] = s.runOneBatchSCPNode(wCtx, req, prep, prep.targets[idx], binding, traceID, opID, nil, false)
-			if req.FailFast && results[idx].Err != nil {
-				cancelRun(results[idx].Err)
-			}
-		}
-		return nil
-	}
+	var defMu sync.Mutex
+	var deferred []xfrrelay.DeferredBatchTarget
+	defer func() {
+		defMu.Lock()
+		snap := slices.Clone(deferred)
+		defMu.Unlock()
+		xfrrelay.FinishDeferredOnPanic(ctx, snap)
+	}()
 	runErr := conc.RunWait(runCtx, func(_ context.Context, n *conc.Nursery) error {
 		for range min(prep.nodeConcurrency, len(prep.targets)) {
-			if gErr := n.Go(worker); gErr != nil {
+			if gErr := n.Go(func(wCtx context.Context) error {
+				s.consumeBatchSCPIndices(wCtx, req, prep, idxCh, results, binding, traceID, opID, cancelRun, &defMu, &deferred)
+				return nil
+			}); gErr != nil {
 				return gErr
 			}
 		}
 		return nil
 	})
-	return results, runErr
+	if runErr != nil {
+		cancelRun(runErr)
+	}
+	if len(deferred) > 0 {
+		promptErr := s.retryDeferredBatchSCPNodes(ctx, runCtx, cancelRun, req, prep, deferred, results, binding, traceID, opID)
+		runErr = xfrcore.FirstErr(runErr, promptErr)
+	}
+	return runErr
 }
 
-func (s *Service) runOneBatchSCPNode(
-	ctx context.Context,
+func (s *Service) consumeBatchSCPIndices(
+	wCtx context.Context,
 	req BatchSCPUploadRequest,
 	prep preparedBatchSCP,
-	t xfrrelay.PreparedBatchTarget,
+	idxCh <-chan int,
+	results []BatchSCPNodeResult,
 	binding security.OperationBinding,
 	traceID security.TraceID,
 	opID security.OperationID,
-	//xops:borrowed
-	sharedPass *secret.SecretBox,
-	useSharedPass bool,
-) BatchSCPNodeResult {
-	nodeStream := req.NodeStreams[t.NodeID]
-	defer closeStream(nodeStream)
-	startedAt := s.clock.Now().UTC().Round(0)
-	emitter := xfrcore.NewEmitter(nodeStream, s.clock, traceID, opID, security.CapabilityTransfer, t.NodeID.String())
-	emitter.EmitBuilt(ctx, func(m events.EventMeta) (events.Event, error) {
-		return events.NewOperationStartedEvent(events.OperationStartedSpec{Meta: m, Capability: security.CapabilityTransfer, Tool: "scp", Action: "upload", PlanDigest: algebraic.Some(t.Plan.PlanDigest()), Summary: "scp upload -> " + req.RemoteDest.String()})
-	})
-	var upRes SCPUploadResult
-	var runErr error
-	defer func() { emitter.EmitCompleted(ctx, startedAt, runErr) }()
-	if ctx.Err() != nil {
-		runErr = xfrcore.FirstErr(context.Cause(ctx), ctx.Err())
-		return BatchSCPNodeResult{NodeID: t.NodeID, Duration: algebraic.FromStdDuration(max(s.clock.Since(startedAt), 0)), Err: runErr, ErrMsg: xfrcore.ErrText(runErr)}
-	}
-	params := prep.baseParams
-	params.transferID, params.startedAt = opID, startedAt
-	execOnRFS := func(rfsCtx context.Context, rfs ports.RemoteFSPort) error {
-		if req.Recursive {
-			upRes, runErr = s.executeRecursiveSCPUpload(rfsCtx, binding, rfs, emitter, params)
-		} else {
-			upRes, runErr = s.executeSingleSCPUpload(rfsCtx, binding, rfs, emitter, params)
+	cancelRun context.CancelCauseFunc,
+	defMu *sync.Mutex,
+	deferred *[]xfrrelay.DeferredBatchTarget,
+) {
+	for idx := range idxCh {
+		out := s.tryDeferredBatchSCPNode(wCtx, req, prep, idx, binding, traceID, opID)
+		if out.needDef {
+			defMu.Lock()
+			*deferred = append(*deferred, out.deferred)
+			defMu.Unlock()
+			continue
 		}
-		return runErr
+		results[idx] = out.res
+		if req.FailFast && out.res.Err != nil {
+			cancelRun(out.res.Err)
+		}
 	}
-	if useSharedPass && needsInteractivePrompt(t.Priv) {
-		runErr = s.pool.WithLease(ctx, t.Plan, func(leaseCtx context.Context, lease *pool.Lease) error {
-			return xfrcore.OpenRemoteFSOnLease(leaseCtx, s.privRemoteFS, lease, t.Priv, sharedPass, execOnRFS)
-		})
-	} else {
-		runErr = xfrcore.WithResolvedRemoteFS(ctx, s.pool, s.privPorts(), t.Plan, t.Priv, t.NodeID.String(), execOnRFS)
-	}
-	return BatchSCPNodeResult{
-		NodeID: t.NodeID, Result: upRes, Duration: algebraic.FromStdDuration(max(s.clock.Since(startedAt), 0)),
-		Err: runErr, ErrMsg: xfrcore.PickIf(runErr != nil, xfrcore.ErrText(runErr), ""),
+}
+
+// fillMissingBatchSCPResults 在顺序或并发调度收口后回填任何未落盘的零值槽位（如提示取消、FailFast 中止或并发协程 panic），
+// 防止未填充槽位流向 foldBatchSCPReport 被误计为成功或导致下游 --json 序列化失败。
+func fillMissingBatchSCPResults(targets []xfrrelay.PreparedBatchTarget, results []BatchSCPNodeResult, runCtx context.Context, runErr error) {
+	fillErr := xfrcore.FirstErr(runErr, context.Cause(runCtx), runCtx.Err(), ports.ErrClosed)
+	errMsg := xfrcore.ErrText(fillErr)
+	for i, t := range targets {
+		if !results[i].NodeID.IsValid() {
+			results[i] = BatchSCPNodeResult{NodeID: t.NodeID, Err: fillErr, ErrMsg: errMsg}
+		}
 	}
 }
 
 func foldBatchSCPReport(results []BatchSCPNodeResult, dur algebraic.Duration) BatchSCPUploadReport {
 	var succ, fail int
 	for _, r := range results {
-		if r.Err == nil {
+		if r.NodeID.IsValid() && r.Err == nil {
 			succ++
 		} else {
 			fail++

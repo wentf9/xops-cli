@@ -65,7 +65,13 @@ func (r *Registry) buildTransferCallBase(ctx context.Context, target string, ris
 	if err != nil {
 		return uctrans.CallBase{}, err
 	}
-	return uctrans.CallBase{Plan: resolved.Plan(), NodeID: resolved.NodeID(), Risk: riskRaw, Approval: approval}, nil
+	return uctrans.CallBase{
+		Plan:      resolved.Plan(),
+		NodeID:    resolved.NodeID(),
+		Privilege: uctrans.PrivilegeOptions{PromptMode: ports.PrivilegePromptDeny},
+		Risk:      riskRaw,
+		Approval:  approval,
+	}, nil
 }
 
 // CloseEphemeralHandles 在独立关闭 MCP Server 时尽力释放追踪中的非持久化活跃句柄（PTY/Forward/GUI/Mux），

@@ -55,16 +55,23 @@ xops ssh web-01 --json uname -a
 ### 交互式提权（`--sudo` / `--su` / `--doas`）与首连记忆（`--remember`）
 
 ```bash
-# 交互式提权登录（使用 Vault 凭据或交互口令，零明文 CLI 参数）
+# 交互式提权登录（sudo/doas 未单独指定提权凭据时自动复用节点 Vault 登录密码；无密码且远端需密时在交互终端自动按需询问，免密 sudoers 零弹窗）
+xops ssh --sudo web-01
 xops ssh --sudo --password-ref offline/web01-sudo web-01
-xops ssh --sudo --prompt-password web-01
-xops ssh --doas --privilege-user postgres --prompt-password web-01
+xops ssh --doas --privilege-user postgres web-01
+xops ssh --su --prompt-password web-01
+
+# 交互式 Raw-TTY 提权单命令（-t / -tt、-o RequestTTY=yes 或节点持久化 request_tty: yes 均完整支持键盘输入、窗口缩放与 ~. 转义）
+xops ssh -t --sudo web-01 top
+xops ssh -o RequestTTY=yes --sudo web-01 less /var/log/syslog
 
 # 首次连接临时目标并在认证与主机密钥确认成功后自动保存为受管节点
 xops ssh --remember --alias web-edge deploy@192.0.2.50
 ```
 
-- **零启发式 128-bit `readyToken` 握手**：交互式提权统一通过短引导器在认证完成后输出加密随机 `readyToken` 再 `exec` 目标登录 Shell，彻底避免因自定义 `PS1` 或 MOTD 伪造提示符导致挂起或明文口令回显泄露；若目标启用了原生 OpenSSH `ControlMaster`，`ControlMaster=auto/autoask` 会自动回退直连，显式 `-S`/`ControlMaster=yes` 则失败关闭返回 `unsupported`（XOps 自研 `xops-stream-mux@xops.dev` 完整支持提权握手）。
+- **零启发式 128-bit `readyToken` 握手与原生 Raw-TTY 提权单命令**：交互式提权 Shell 及 `xops ssh -t --sudo <target> <cmd>`（以及通过 `-tt`、`-o RequestTTY=yes|force` 或配置级 `request_tty: yes|force` 启用 PTY 的提权单命令）统一走原生 Raw-TTY 提权流，经短引导器在认证完成后输出加密随机 `readyToken` 再启动目标登录 Shell 或命令，完整支持实时键盘输入、窗口尺寸同步与行首转义序列（如 `~.` 断连），并杜绝自定义 `PS1`/MOTD 误判或口令回显泄露；若目标启用了原生 OpenSSH `ControlMaster`，`ControlMaster=auto/autoask` 会自动回退直连，显式 `-S`/`ControlMaster=yes` 则失败关闭返回 `unsupported`（XOps 自研 `xops-stream-mux@xops.dev` 完整支持提权握手）。
+- **可取消终端输入与管道 `stdin` 干净退出**：无论是非 TTY 管道 `stdin` 透传，还是交互终端下（含 `-o RequestTTY=yes` / 持久化 `request_tty: yes` 与 `stdout` 重定向管道）运行的普通/提权单命令，均借助可取消终端输入契约在远端进程结束后即时收敛退出，绝不挂起。
+- **凭据优先级与硬拒绝精准隔离**：提权口令按 `显式 --password-ref > 显式 --prompt-password > 节点/模板 privilege_password_ref > 目标跳 Vault 登录密码自动复用（仅 sudo/doas 及 auto 探测为 sudo/doas，经 INV-E2 校验；su 严禁复用）` 求解，无凭据时先试免密并在交互终端按需询问（非 TTY、`BatchMode=yes` 与 MCP 恒零弹窗失败关闭）。策略/权限硬拒绝（如不在 `sudoers` / `not allowed to execute` → `ErrPermissionDenied`）与缺少控制终端（如 `requiretty` / `a tty is required` → `ErrUnsupported`）均严格区分于口令认证失败，立即失败关闭、不触发无效二次弹窗。
 - **`--remember` 安全边界**：仅允许在显式 CLI 中使用（MCP 物理禁用），必须通过主机密钥核验（`StrictHostKeyChecking!=no`），绝不落盘明文密码，且不会静默覆盖已有同名受管节点。
 
 ### 52 项 OpenSSH 选项与运行时诚实边界

@@ -91,6 +91,27 @@ func assertSSHDashAndHelpBoundaries(t *testing.T) {
 	}
 	_, err = sshfmt.ParseSSHArgs([]string{"node1", "-z"})
 	assertUsageErrID(t, "ssh node1 -z", err, rooti18n.KeyCLIUnknownShortFlag)
+	// 7. --json 与 -t/-tt/-o RequestTTY=yes|force 互斥；-T、-G、--json=false 放行。
+	for _, bad := range [][]string{
+		{"--json", "-t", "node1", "id"},
+		{"--json", "-tt", "--sudo", "node1", "id"},
+		{"--json", "-o", "RequestTTY=yes", "node1", "id"},
+		{"--json", "-o", "RequestTTY=force", "node1", "id"},
+	} {
+		_, jErr := sshfmt.ParseSSHArgs(bad)
+		assertUsageErrID(t, "ssh "+bad[1], jErr, rooti18n.KeyCLIInteractiveNoJSON)
+	}
+	for _, okArgs := range [][]string{
+		{"--json", "-T", "-o", "RequestTTY=yes", "node1", "id"},
+		{"--json", "-t", "-T", "node1", "id"},
+		{"-G", "--json", "-t", "node1"},
+		{"-G", "--json", "-o", "RequestTTY=yes", "node1"},
+		{"--json", "--json=false", "-t", "node1", "id"},
+	} {
+		if _, oErr := sshfmt.ParseSSHArgs(okArgs); oErr != nil {
+			t.Fatalf("ssh(%v) 应放行: %v", okArgs, oErr)
+		}
+	}
 }
 
 func TestParseSSHArgs_AllLongAliasesAndSinglePassOrder(t *testing.T) {

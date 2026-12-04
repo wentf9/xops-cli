@@ -119,7 +119,7 @@ func (h *terminalHandle) Relay(
 	triggerUnblock := func() {
 		unblockOnce.Do(unblock)
 	}
-	stopParent := context.AfterFunc(ctx, triggerUnblock)
+	stopParent := watchAfterCancel(ctx, triggerUnblock)
 	defer stopParent()
 
 	remoteDone := make(chan struct{})
@@ -128,7 +128,7 @@ func (h *terminalHandle) Relay(
 		closeRemoteDoneOnce.Do(func() { close(remoteDone) })
 	}
 	return conc.RunScoped(ctx, func(scopeCtx context.Context, n *conc.Nursery) error {
-		stopScope := context.AfterFunc(scopeCtx, triggerUnblock)
+		stopScope := watchAfterCancel(scopeCtx, triggerUnblock)
 		defer stopScope()
 		defer func() {
 			markRemoteDone()

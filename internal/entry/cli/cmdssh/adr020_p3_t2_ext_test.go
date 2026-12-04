@@ -3,6 +3,7 @@ package cmdssh_test
 import (
 	"bytes"
 	"context"
+	jsonv2 "encoding/json/v2"
 	"io"
 	"strings"
 	"testing"
@@ -11,21 +12,32 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh"
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 type p3SSHStub struct {
 	m2SSHStub
+	lastSSHReq         engine.RunSSHRequest
 	lastInteractiveReq engine.InteractiveSSHRequest
 	lastExplicitReq    engine.ExplicitSSHSessionRequest
 	interactiveCalls   int
 }
 
 var _ clikit.InteractiveSSHClient = (*p3SSHStub)(nil)
+
+func (s *p3SSHStub) RunSSH(_ context.Context, req engine.RunSSHRequest) (execution.ExecutionOutcome, error) {
+	s.mu.Lock()
+	s.lastSSHReq = req
+	s.mu.Unlock()
+	out, _ := execution.NewOutcomeCompleted(execution.NewExitCode(0), false)
+	return out, nil
+}
 
 func (s *p3SSHStub) InteractiveSSH(_ context.Context, req engine.InteractiveSSHRequest) (execution.ExecutionOutcome, error) {
 	s.mu.Lock()
@@ -150,14 +162,14 @@ func TestRunExec_P3BatchPrivilegeAndPromptSequentialNote(t *testing.T) {
 		t.Fatalf("BatchExecRequest.PrivilegeTargetUser 失配: ok=%v u=%s", ok, u)
 	}
 
-	// 2) 批量 --sudo --prompt-password --concurrency 4 须透传 PromptPrivilegePassword 并在 stderr 提示顺序执行
+	// 2) 批量 --sudo --prompt-password --concurrency 4 须透传 PrivilegePromptForce 并在 stderr 提示顺序执行
 	stubPrompt := &p3SSHStub{}
 	rtPrompt, _, errPrompt := newP3Runtime(stubPrompt, "", true, nil)
 	_ = cmdssh.RunExec(context.Background(), rtPrompt, []string{
 		"--nodes", "web-1,web-2", "--sudo", "--prompt-password", "--concurrency", "4", "--", "whoami",
 	})
-	if !stubPrompt.lastBatchReq.PromptPrivilegePassword {
-		t.Fatal("PromptPrivilegePassword 必须为 true")
+	if stubPrompt.lastBatchReq.PrivilegePromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("PrivilegePromptMode 必须为 PrivilegePromptForce，实际=%v", stubPrompt.lastBatchReq.PrivilegePromptMode)
 	}
 	if errPrompt.Len() == 0 {
 		t.Fatal("--prompt-password + --concurrency > 1 应向 stderr 输出顺序执行提示")
@@ -250,5 +262,206 @@ func assertExecScriptConflicts(t *testing.T, files map[string][]byte) {
 		if c := cmdssh.RunExec(context.Background(), rtBad, tc.args); c != clikit.ExitUsage {
 			t.Fatalf("case %s 应返回 ExitUsage，实际=%d", tc.name, c)
 		}
+	}
+}
+
+func TestRunExecAndSSH_PreserveStdinOnTTYAndProjectPromptMode(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	files := map[string][]byte{
+		"/scripts/deploy.sh": []byte("#!/bin/sh\necho hi\n"),
+	}
+	assertExecPreservesStdinAndPromptMode(t, files)
+	assertSSHFallbackPreservesStdinAndPromptMode(t)
+}
+
+func assertExecPreservesStdinAndPromptMode(t *testing.T, files map[string][]byte) {
+	t.Helper()
+	// 1) 交互 TTY 下常规单次 exec 完整透传 rt.Stdin（不再被入口层截断）。
+	stubPlain := &p3SSHStub{}
+	rtPlain, _, errPlain := newP3Runtime(stubPlain, "tty-input", true, nil)
+	if c := cmdssh.RunExec(context.Background(), rtPlain, []string{"web", "--", "id"}); c != clikit.ExitOK {
+		t.Fatalf("exec TTY 常规命令失败: code=%d stderr=%q", c, errPlain.String())
+	}
+	if stubPlain.lastExecReq.Stdin != rtPlain.Stdin {
+		t.Fatal("交互 TTY 下常规 exec 必须原样保留 rt.Stdin")
+	}
+
+	// 2) 交互 TTY 下 -t --sudo 单次命令保留 rt.Stdin，且默认 PromptMode 为 Unset。
+	stubRawPriv := &p3SSHStub{}
+	rtRawPriv, _, errRawPriv := newP3Runtime(stubRawPriv, "tty-input", true, nil)
+	if c := cmdssh.RunExec(context.Background(), rtRawPriv, []string{"-t", "--sudo", "web", "--", "cat"}); c != clikit.ExitOK {
+		t.Fatalf("exec -t --sudo 失败: code=%d stderr=%q", c, errRawPriv.String())
+	}
+	if stubRawPriv.lastPrivReq.Stdin != rtRawPriv.Stdin {
+		t.Fatal("exec -t --sudo 必须原样保留 rt.Stdin")
+	}
+	if stubRawPriv.lastPrivReq.PromptMode != engine.PrivilegePromptUnset {
+		t.Fatalf("未传 --prompt-password 时 PromptMode = %v, want Unset", stubRawPriv.lastPrivReq.PromptMode)
+	}
+
+	// 3) --sudo --prompt-password 透传 PrivilegePromptForce 并保留 rt.Stdin。
+	stubForce := &p3SSHStub{}
+	rtForce, _, errForce := newP3Runtime(stubForce, "tty-input", true, nil)
+	if c := cmdssh.RunExec(context.Background(), rtForce, []string{"--sudo", "--prompt-password", "web", "--", "id"}); c != clikit.ExitOK {
+		t.Fatalf("exec --sudo --prompt-password 失败: code=%d stderr=%q", c, errForce.String())
+	}
+	if stubForce.lastPrivReq.Stdin != rtForce.Stdin || stubForce.lastPrivReq.PromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("exec --sudo --prompt-password 失配: stdinMatch=%v mode=%v", stubForce.lastPrivReq.Stdin == rtForce.Stdin, stubForce.lastPrivReq.PromptMode)
+	}
+
+	// 4) ADR-022 R-B8：PlanKindScript（含提权脚本）依然强制 Stdin=nil。
+	stubScript := &p3SSHStub{}
+	rtScript, _, errScript := newP3Runtime(stubScript, "unused", true, files)
+	if c := cmdssh.RunExec(context.Background(), rtScript, []string{"--sudo", "--shell", "/scripts/deploy.sh", "web"}); c != clikit.ExitOK {
+		t.Fatalf("exec --sudo --shell 失败: code=%d stderr=%q", c, errScript.String())
+	}
+	if stubScript.lastPrivReq.Stdin != nil {
+		t.Fatal("PlanKindScript 提权执行仍必须将 Stdin 置为 nil")
+	}
+}
+
+func assertSSHFallbackPreservesStdinAndPromptMode(t *testing.T) {
+	t.Helper()
+	// 1) ssh -o RequestTTY=yes <host> <cmd>（TTY 下回退 RunSSH 路径）原样保留 rt.Stdin。
+	stubReqTTY := &p3SSHStub{}
+	rtReqTTY, _, errReqTTY := newP3Runtime(stubReqTTY, "tty-input", true, nil)
+	if c := cmdssh.RunSSH(context.Background(), rtReqTTY, []string{"-o", "RequestTTY=yes", "web", "cat"}); c != clikit.ExitOK {
+		t.Fatalf("ssh -o RequestTTY=yes 失败: code=%d stderr=%q", c, errReqTTY.String())
+	}
+	if stubReqTTY.lastSSHReq.Stdin != rtReqTTY.Stdin {
+		t.Fatal("ssh -o RequestTTY=yes 必须原样保留 rt.Stdin")
+	}
+
+	// 2) ssh -t --sudo --prompt-password <host> <cmd>（回退 ExecPrivileged 路径）保留 rt.Stdin 并投影 Force。
+	stubPrivCmd := &p3SSHStub{}
+	rtPrivCmd, _, errPrivCmd := newP3Runtime(stubPrivCmd, "tty-input", true, nil)
+	if c := cmdssh.RunSSH(context.Background(), rtPrivCmd, []string{"-t", "--sudo", "--prompt-password", "web", "cat"}); c != clikit.ExitOK {
+		t.Fatalf("ssh -t --sudo --prompt-password 命令失败: code=%d stderr=%q", c, errPrivCmd.String())
+	}
+	if stubPrivCmd.lastPrivReq.Stdin != rtPrivCmd.Stdin || stubPrivCmd.lastPrivReq.PromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("ssh 提权命令透传失配: stdinMatch=%v mode=%v", stubPrivCmd.lastPrivReq.Stdin == rtPrivCmd.Stdin, stubPrivCmd.lastPrivReq.PromptMode)
+	}
+
+	// 3) ssh --sudo --prompt-password <host>（回退 InteractiveSSH 路径）保留 rt.Stdin 并投影 Force。
+	stubPrivShell := &p3SSHStub{}
+	rtPrivShell, _, errPrivShell := newP3Runtime(stubPrivShell, "tty-input", true, nil)
+	if c := cmdssh.RunSSH(context.Background(), rtPrivShell, []string{"--sudo", "--prompt-password", "web"}); c != clikit.ExitOK {
+		t.Fatalf("ssh --sudo --prompt-password 交互失败: code=%d stderr=%q", c, errPrivShell.String())
+	}
+	if stubPrivShell.lastInteractiveReq.Stdin != rtPrivShell.Stdin || stubPrivShell.lastInteractiveReq.PromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("ssh 提权交互透传失配: stdinMatch=%v mode=%v", stubPrivShell.lastInteractiveReq.Stdin == rtPrivShell.Stdin, stubPrivShell.lastInteractiveReq.PromptMode)
+	}
+}
+
+func TestRunExecAndSSH_JSONRejectsTTYAndForwardsPrivilegeEscapeChar(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	assertJSONRejectsTTYCommands(t)
+	assertPrivCommandForwardsEscapeChar(t)
+}
+
+func assertJSONRejectsTTYCommands(t *testing.T) {
+	t.Helper()
+	cases := []struct {
+		name       string
+		globalJSON bool
+		run        func(context.Context, *clikit.Runtime, []string) int
+		args       []string
+	}{
+		{"exec_json_t_sudo", false, cmdssh.RunExec, []string{"--json", "-t", "--sudo", "web", "--", "id"}},
+		{"exec_json_tt", false, cmdssh.RunExec, []string{"--json", "-tt", "web", "--", "id"}},
+		{"exec_global_json_t_sudo", true, cmdssh.RunExec, []string{"-t", "--sudo", "web", "--", "id"}},
+		{"ssh_json_t", false, cmdssh.RunSSH, []string{"--json", "-t", "web", "id"}},
+		{"ssh_json_t_sudo", false, cmdssh.RunSSH, []string{"--json", "-t", "--sudo", "web", "id"}},
+		{"ssh_global_json_t", true, cmdssh.RunSSH, []string{"-t", "web", "id"}},
+	}
+	for _, tc := range cases {
+		rt, stdout, stderr := newP3Runtime(&p3SSHStub{}, "", true, nil)
+		rt.Global.JSON = tc.globalJSON
+		rt.EngineFactory = func(context.Context, clikit.EngineInitOptions) (clikit.EngineHandle, error) {
+			t.Fatalf("%s 应在入口期直接拒绝，不得触发 EngineFactory", tc.name)
+			return clikit.EngineHandle{}, nil
+		}
+		if code := tc.run(context.Background(), rt, tc.args); code != clikit.ExitUsage {
+			t.Fatalf("%s 期望 ExitUsage，实际=%d stdout=%q stderr=%q", tc.name, code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("%s JSON 模式下 stderr 应为空，实际=%q", tc.name, stderr.String())
+		}
+		var env clikit.ErrorEnvelope
+		if err := jsonv2.Unmarshal(stdout.Bytes(), &env); err != nil || env.OK || env.ErrorCode != "usage_error" {
+			t.Fatalf("%s 期望合法 JSON usage_error: err=%v env=%+v raw=%q", tc.name, err, env, stdout.String())
+		}
+	}
+}
+
+func assertPrivCommandForwardsEscapeChar(t *testing.T) {
+	t.Helper()
+	stubExec := &p3SSHStub{}
+	rtExec, _, errExec := newP3Runtime(stubExec, "in", true, nil)
+	if code := cmdssh.RunExec(context.Background(), rtExec, []string{"-t", "-o", "EscapeChar=none", "--sudo", "web", "--", "id"}); code != clikit.ExitOK {
+		t.Fatalf("exec -t -o EscapeChar=none --sudo 失败: code=%d stderr=%q", code, errExec.String())
+	}
+	if esc, ok := stubExec.lastPrivReq.EscapeChar.Get(); !ok || !esc.IsDisabled() {
+		t.Fatalf("exec -o EscapeChar=none 必须透传 EscapeChar: ok=%v esc=%v", ok, esc)
+	}
+
+	stubSSH := &p3SSHStub{}
+	rtSSH, _, errSSH := newP3Runtime(stubSSH, "in", true, nil)
+	if code := cmdssh.RunSSH(context.Background(), rtSSH, []string{"-e", "^a", "-t", "--sudo", "web", "id"}); code != clikit.ExitOK {
+		t.Fatalf("ssh -e ^a -t --sudo 失败: code=%d stderr=%q", code, errSSH.String())
+	}
+	if esc, ok := stubSSH.lastPrivReq.EscapeChar.Get(); !ok || esc.String() != "^A" || !strings.Contains(stubSSH.lastPrivReq.EscapeHelpText, "^A.") {
+		t.Fatalf("ssh -e ^a 提权命令必须透传 EscapeChar 与 EscapeHelpText: ok=%v esc=%v help=%q", ok, esc, stubSSH.lastPrivReq.EscapeHelpText)
+	}
+
+	assertPrivExecDefaultLocalizedEscapeHelp(t)
+}
+
+func assertPrivExecDefaultLocalizedEscapeHelp(t *testing.T) {
+	t.Helper()
+	cat, err := i18n.LoadCatalog()
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	wantZhDefault := cat.For(domi18n.LocaleZh).T(i18n.KeyCLISSHEscapeHelp, i18n.BoundStr("esc", "~"))
+	wantEnDefault := cat.For(domi18n.LocaleEn).T(i18n.KeyCLISSHEscapeHelp, i18n.BoundStr("esc", "~"))
+
+	// 未显式传 -o EscapeChar 时，--lang zh -t --sudo 保持 EscapeChar=None 以允许策略继承，同时预渲染中文默认 `~` 帮助文本。
+	stubZh := &p3SSHStub{}
+	rtZh, _, errZh := newP3Runtime(stubZh, "in", true, nil)
+	rtZh.Catalog = cat
+	if code := cmdssh.RunExec(context.Background(), rtZh, []string{"--lang", "zh", "-t", "--sudo", "web", "--", "id"}); code != clikit.ExitOK {
+		t.Fatalf("exec --lang zh -t --sudo 失败: code=%d stderr=%q", code, errZh.String())
+	}
+	if stubZh.lastPrivReq.EscapeChar.IsSome() {
+		t.Fatalf("未传 -o EscapeChar 时应保持 EscapeChar=None 以继承策略，实际=%v", stubZh.lastPrivReq.EscapeChar)
+	}
+	if stubZh.lastPrivReq.EscapeHelpText != wantZhDefault || stubZh.lastPrivReq.EscapeHelpText == wantEnDefault {
+		t.Fatalf("exec --lang zh -t --sudo 必须填充中文默认转义帮助: got=%q want=%q", stubZh.lastPrivReq.EscapeHelpText, wantZhDefault)
+	}
+
+	// 显式 -o EscapeChar=none 时不生成转义帮助文本。
+	stubNone := &p3SSHStub{}
+	rtNone, _, errNone := newP3Runtime(stubNone, "in", true, nil)
+	rtNone.Catalog = cat
+	if code := cmdssh.RunExec(context.Background(), rtNone, []string{"--lang", "zh", "-t", "-o", "EscapeChar=none", "--sudo", "web", "--", "id"}); code != clikit.ExitOK {
+		t.Fatalf("exec --lang zh -t -o EscapeChar=none --sudo 失败: code=%d stderr=%q", code, errNone.String())
+	}
+	if stubNone.lastPrivReq.EscapeHelpText != "" {
+		t.Fatalf("EscapeChar=none 时 EscapeHelpText 应为空，实际=%q", stubNone.lastPrivReq.EscapeHelpText)
+	}
+
+	// 显式 -o EscapeChar=^a 时透传 EscapeChar 与中文 `^A` 帮助文本。
+	wantZhCtrlA := cat.For(domi18n.LocaleZh).T(i18n.KeyCLISSHEscapeHelp, i18n.BoundStr("esc", "^A"))
+	stubCtrlA := &p3SSHStub{}
+	rtCtrlA, _, errCtrlA := newP3Runtime(stubCtrlA, "in", true, nil)
+	rtCtrlA.Catalog = cat
+	if code := cmdssh.RunExec(context.Background(), rtCtrlA, []string{"--lang", "zh", "-t", "-o", "EscapeChar=^a", "--sudo", "web", "--", "id"}); code != clikit.ExitOK {
+		t.Fatalf("exec --lang zh -t -o EscapeChar=^a --sudo 失败: code=%d stderr=%q", code, errCtrlA.String())
+	}
+	if esc, ok := stubCtrlA.lastPrivReq.EscapeChar.Get(); !ok || esc.String() != "^A" || stubCtrlA.lastPrivReq.EscapeHelpText != wantZhCtrlA {
+		t.Fatalf("exec --lang zh -o EscapeChar=^a 失配: ok=%v esc=%v help=%q", ok, esc, stubCtrlA.lastPrivReq.EscapeHelpText)
 	}
 }

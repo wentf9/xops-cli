@@ -16,32 +16,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func probeSingleFileTTYUnix(f *os.File) (bool, error) {
+// probeCancelableInputFileOS 探测 Unix 输入文件是否为可阻塞流式句柄（真实 TTY，或 POSIX lseek 返回 ESPIPE 的管道/FIFO/套接字），
+// 排除普通磁盘文件与无效/已关闭句柄（fail-closed）；不触碰 os.Stat/unix.Fstat，严守 osboundary。
+func probeCancelableInputFileOS(f *os.File) cancelableInputProbe {
 	if f == nil {
-		return false, nil
+		return cancelableInputProbe{}
 	}
-	_, err := unix.IoctlGetTermios(int(f.Fd()), ioctlReadTermios)
-	runtime.KeepAlive(f)
-	return err == nil, nil
-}
-
-func probeFileInteractive(in, out *os.File) (bool, error) {
-	inOK, err := probeSingleFileTTYUnix(in)
-	if err != nil || !inOK {
-		return false, err
+	if probeStreamFileTTYOS(f).isTTY {
+		return cancelableInputProbe{cancelable: true}
 	}
-	return probeSingleFileTTYUnix(out)
+	_, err := f.Seek(0, io.SeekCurrent)
+	return cancelableInputProbe{cancelable: errors.Is(err, unix.ESPIPE)}
 }
 
 // resolveNativeTTYFilesOS 在 Unix 实时核验控制终端文件句柄：stdin/stdout 须为真实 TTY，
 // stderr 仅当非 nil 且为真实 TTY 时透传，否则返回 nil；全程零锁保证 WithRawTerminal 内可安全重入（ADR-019 D3）。
 func resolveNativeTTYFilesOS(in, out, errFile *os.File) (*ports.NativeTTYFile, *ports.NativeTTYFile, *ports.NativeTTYFile, error) {
-	inter, err := probeFileInteractive(in, out)
-	if err != nil || !inter {
+	if !probeFileInteractive(in, out) {
 		return nil, nil, nil, ports.ErrUnsupported
 	}
 	var ttyErr *ports.NativeTTYFile
-	if errOK, _ := probeSingleFileTTYUnix(errFile); errOK {
+	if probeStreamFileTTYOS(errFile).isTTY {
 		ttyErr = errFile
 	}
 	return in, out, ttyErr, nil
@@ -218,81 +213,5 @@ func watchResizeOS(ctx context.Context, in, out *os.File, dst chan ports.Termina
 				pushLatestResize(dst, sz)
 			}
 		}
-	}
-}
-
-// unixCancelableFileReader 基于 self-pipe + unix.Poll 实现可立即唤醒的终端输入读取，
-// 消除传统阻塞 os.Stdin.Read 导致远端退出后孤儿读协程泄漏问题。
-type unixCancelableFileReader struct {
-	in        *os.File
-	wakeR     *os.File
-	wakeW     *os.File
-	unblockDo sync.Once
-	closeDo   sync.Once
-}
-
-func newCancelableFileReaderOS(in *os.File) (io.Reader, func(), func(), error) {
-	wakeR, wakeW, err := os.Pipe()
-	if err != nil {
-		return nil, nil, nil, i18n.Wrap(err, i18n.KeyHostSysCancelHandleFailed)
-	}
-	r := &unixCancelableFileReader{in: in, wakeR: wakeR, wakeW: wakeW}
-	return r, r.unblock, r.close, nil
-}
-
-func (r *unixCancelableFileReader) unblock() {
-	r.unblockDo.Do(func() { _ = r.wakeW.Close() })
-}
-
-func (r *unixCancelableFileReader) close() {
-	r.unblock()
-	r.closeDo.Do(func() { _ = r.wakeR.Close() })
-}
-
-func (r *unixCancelableFileReader) Read(p []byte) (int, error) {
-	inFD, wakeFD := int32(r.in.Fd()), int32(r.wakeR.Fd())
-	fds := []unix.PollFd{
-		{Fd: inFD, Events: unix.POLLIN},
-		{Fd: wakeFD, Events: unix.POLLIN},
-	}
-	for {
-		_, err := unix.Poll(fds, -1)
-		runtime.KeepAlive(r.in)
-		runtime.KeepAlive(r.wakeR)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		// 优先响应取消唤醒管道，确保远端退出或上下文取消后即使本地输入有缓冲字节也能确定性立即收敛。
-		if fds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLNVAL) != 0 {
-			return 0, errInputCanceled
-		}
-		// 显式包含 unix.POLLNVAL，避免 inFD 失效/关闭时 unix.Poll 立即返回却无人消费引发 100% CPU 空转。
-		if fds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
-			n, rErr := readFDUnix(r.in, p)
-			if errors.Is(rErr, unix.EAGAIN) || errors.Is(rErr, unix.EWOULDBLOCK) {
-				continue
-			}
-			return n, rErr
-		}
-	}
-}
-
-func readFDUnix(f *os.File, p []byte) (int, error) {
-	for {
-		n, err := unix.Read(int(f.Fd()), p)
-		runtime.KeepAlive(f)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		if n == 0 {
-			return 0, io.EOF
-		}
-		return n, nil
 	}
 }

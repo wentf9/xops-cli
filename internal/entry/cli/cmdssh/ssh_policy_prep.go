@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/entry/cli/cmdssh/internal/sshfmt"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -113,7 +114,8 @@ func buildFallbackSSHLaunchContext(parsed SSHCommandArgs, jsonOut bool) (sshLaun
 	if parsed.NoCommand && len(cliForwards) == 0 && parsed.MasterCount == 0 {
 		return sshLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLISSHNoCmdRequiresForward)
 	}
-	if !parsed.NoCommand && jsonOut && len(parsed.CommandArgs) == 0 && !parsed.Subsystem {
+	if !parsed.NoCommand && jsonOut &&
+		((len(parsed.CommandArgs) == 0 && !parsed.Subsystem) || sshfmt.HasExplicitSSHJSONTTYConflict(parsed)) {
 		return sshLaunchContext{}, clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh"))
 	}
 	bindOpts, err := buildCLIForwardBindOptions(parsed.CLIOptions)
@@ -156,11 +158,25 @@ func validateSSHLaunchPreconditions(
 	if err := validateLaunchSessionType(sshPlan.SessionType(), hasExplicitCmd, hasKeepAlive); err != nil {
 		return clikit.ExitSSHError, err
 	}
-	if jsonOut && !hasExplicitCmd && sshPlan.RemoteCommand().IsNone() &&
-		sshPlan.SessionType() != option.SessionTypeNone && sshPlan.SessionType() != option.SessionTypeSubsystem {
+	if jsonOut && hasSSHJSONInteractiveConflict(parsed, pol, sshPlan, hasExplicitCmd) {
 		return clikit.ExitUsage, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh"))
 	}
 	return clikit.ExitOK, nil
+}
+
+func hasSSHJSONInteractiveConflict(
+	parsed SSHCommandArgs,
+	pol option.EffectivePolicy,
+	sshPlan engine.SSHPolicyPlan,
+	hasExplicitCmd bool,
+) bool {
+	if sshPlan.SessionType() == option.SessionTypeNone {
+		return false
+	}
+	if !hasExplicitCmd && sshPlan.RemoteCommand().IsNone() && sshPlan.SessionType() != option.SessionTypeSubsystem {
+		return true
+	}
+	return sshfmt.IsEffectiveSSHTTYEnabled(parsed.RequestTTY, pol.RequestTTY())
 }
 
 func validateForkAfterAuthPreconditions(

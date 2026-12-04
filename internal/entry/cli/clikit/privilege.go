@@ -42,3 +42,8 @@ func ToTransferPrivilegeOptions(f PrivilegeFlags) engine.TransferPrivilegeOption
 func ToSessionPrivilegeFields(f PrivilegeFlags) SessionPrivilegeFields {
 	return optkit.ToSessionPrivilegeFields(f)
 }
+
+// PromptModeFromBool 将命令行显式询问提权密码开关投影为 engine.PrivilegePromptMode（启用时为 Force，否则为 Unset）。
+func PromptModeFromBool(force bool) engine.PrivilegePromptMode {
+	return optkit.PromptModeFromBool(force)
+}

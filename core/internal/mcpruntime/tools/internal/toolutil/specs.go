@@ -120,14 +120,15 @@ func parseOptionalTargetUser(raw string) (algebraic.Option[option.Username], err
 }
 
 func resolvePrivilegePasswordRef(explicit string, nodeFallback algebraic.Option[secret.Ref]) (algebraic.Option[secret.Ref], error) {
-	if explicit == "" {
-		return nodeFallback, nil
+	var reqRef algebraic.Option[secret.Ref]
+	if explicit != "" {
+		ref, err := secret.ParseRef(explicit)
+		if err != nil {
+			return algebraic.None[secret.Ref](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
+		}
+		reqRef = algebraic.Some(ref)
 	}
-	ref, err := secret.ParseRef(explicit)
-	if err != nil {
-		return algebraic.None[secret.Ref](), domi18n.WrapS(protocol.ErrInvalidParams, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "password_ref"))
-	}
-	return algebraic.Some(ref), nil
+	return ports.ResolveEffectivePrivilegePasswordRef(reqRef, ports.PrivilegePromptDeny, nodeFallback), nil
 }
 
 func compileInheritedPrivilegePolicy(

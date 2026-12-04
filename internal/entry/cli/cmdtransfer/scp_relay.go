@@ -140,7 +140,7 @@ func buildRelayEndpointPrivilege(
 		Policy:         polOpt,
 		TargetUser:     base.TargetUser,
 		PasswordRef:    base.PasswordRef,
-		PromptPassword: base.PromptPassword,
+		PromptMode:     base.PromptMode(),
 		Timeout:        base.Timeout,
 		SFTPServerPath: base.SFTPServer,
 	}, nil

@@ -9,6 +9,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 )
 
@@ -46,8 +47,23 @@ func TestPrivilegeFlags_UnifiedParseAndProjections(t *testing.T) {
 	}
 	assertTransferPrivilegeProjection(t, pf)
 	sess := clikit.ToSessionPrivilegeFields(pf)
-	if sess.Policy.IsNone() || sess.TargetUser.IsNone() || sess.PasswordRef.IsNone() || sess.Timeout.IsNone() {
+	if sess.Policy.IsNone() || sess.TargetUser.IsNone() || sess.PasswordRef.IsNone() || sess.Timeout.IsNone() || sess.PromptMode != engine.PrivilegePromptUnset {
 		t.Fatalf("unexpected session privilege projection: %+v", sess)
+	}
+
+	// 验证 --prompt-password 投影为 engine.PrivilegePromptForce，未设置时投影为 engine.PrivilegePromptUnset。
+	pfPrompt, err := parsePrivSlice([]string{"--sudo", "--prompt-password"}, false)
+	if err != nil {
+		t.Fatalf("parse --sudo --prompt-password failed: %v", err)
+	}
+	if clikit.PromptModeFromBool(true) != engine.PrivilegePromptForce || clikit.PromptModeFromBool(false) != engine.PrivilegePromptUnset {
+		t.Fatal("PromptModeFromBool 投影契约失配")
+	}
+	if got := clikit.ToSessionPrivilegeFields(pfPrompt).PromptMode; got != engine.PrivilegePromptForce {
+		t.Fatalf("SessionPrivilegeFields.PromptMode = %v, want PrivilegePromptForce", got)
+	}
+	if got := clikit.ToTransferPrivilegeOptions(pfPrompt).PromptMode; got != engine.PrivilegePromptForce {
+		t.Fatalf("TransferPrivilegeOptions.PromptMode = %v, want PrivilegePromptForce", got)
 	}
 }
 
@@ -71,6 +87,9 @@ func assertTransferPrivilegeProjection(t *testing.T, pf clikit.PrivilegeFlags) {
 	}
 	if sp, ok := xfr.SFTPServerPath.Get(); !ok || sp.String() != "/usr/libexec/openssh/sftp-server" {
 		t.Fatalf("unexpected SFTPServerPath: ok=%v sp=%s", ok, sp)
+	}
+	if xfr.PromptMode != engine.PrivilegePromptUnset {
+		t.Fatalf("unexpected PromptMode: got=%v want=PrivilegePromptUnset", xfr.PromptMode)
 	}
 }
 

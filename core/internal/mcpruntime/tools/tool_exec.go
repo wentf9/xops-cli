@@ -148,8 +148,9 @@ func (r *Registry) execPrivileged(ctx context.Context, args terminalExecArgs, ri
 }
 
 // buildExecPrivilegedRequest 解析目标并与 Engine.ExecPrivileged 对齐构造提权执行请求：
-// 透传节点级 NodeExecution，缺省时继承节点持久化 Privilege（含 method=auto/non_interactive/prompt_pattern）与 PrivilegePasswordRef，
-// 同时严格保持 PromptPassword=false（MCP 无 InteractionPort 且恒经 strict_agent RiskDangerous 门控审批）。
+// 透传节点级 NodeExecution，缺省时继承节点持久化 Privilege（含 method=auto/non_interactive/prompt_pattern）与 PrivilegePasswordRef
+// （无独立提权口令且实际方法为 sudo/doas 时，下游 session 用例自动回退至已通过 INV-E2 校验的目标跳登录密码引用），
+// 同时严格保持 PromptMode=ports.PrivilegePromptDeny（类型级纵深隔离，与 MCP InteractionPort==nil 及 strict_agent 审批双重兜底）。
 func (r *Registry) buildExecPrivilegedRequest(
 	ctx context.Context,
 	args terminalExecArgs,
@@ -184,7 +185,7 @@ func (r *Registry) buildExecPrivilegedRequest(
 		NodeID:         resolved.NodeID(),
 		Term:           args.Term,
 		PasswordRef:    spec.PasswordRef,
-		PromptPassword: false, // MCP 边界恒禁止交互式口令提示
+		PromptMode:     ports.PrivilegePromptDeny, // MCP 边界纵深防御：类型级显式禁止交互式口令提示
 		Paths:          args.Paths,
 		RecursivePaths: args.RecursivePaths,
 		Stdin:          toolutil.OptionalStringReader(args.Stdin),
@@ -229,7 +230,8 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	rep, err := r.automation.BatchExec(ctx, ucauto.BatchExecRequest{
 		Selection: algebraic.Some(selReq), AllowDNSResolve: false, AllowAdHocRules: false,
-		Command: cp, Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
+		Command: cp, PrivilegePromptMode: ports.PrivilegePromptDeny,
+		Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
 		Risk: risk, Approval: approval,
 	})
 	if err != nil {
@@ -250,7 +252,8 @@ func (r *Registry) execPlaybook(ctx context.Context, args terminalExecArgs, risk
 	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
 	res, err := r.automation.RunPlaybook(ctx, ucauto.PlaybookRequest{
 		Playbook: pb, Selection: algebraic.Some(selReq), AllowDNSResolve: false, AllowAdHocRules: false,
-		ScopedSourceRoot: r.transferRoot, Concurrency: args.Concurrency,
+		PrivilegePromptMode: ports.PrivilegePromptDeny,
+		ScopedSourceRoot:    r.transferRoot, Concurrency: args.Concurrency,
 		Timeout: args.Timeout, ExtraVars: args.ExtraVars, Risk: risk, Approval: approval,
 	})
 	if err != nil {

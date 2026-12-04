@@ -173,18 +173,69 @@ func hasPartialTail(data []byte, prefix string) bool {
 	return false
 }
 
-func isAuthRejectionDiagnostic(diag string) bool {
+// isPermissionPolicyDeniedDiagnostic 识别远端提权因策略/权限硬拒绝（非口令错误）中止的诊断特征。
+// "operation not permitted"（POSIX EPERM）仅在 doas 协议下视为策略拒绝，避免 su/sudo
+// 登录壳初始化阶段的 ulimit/mesg 告警误把口令错误归类为权限拒绝从而阻断按需重弹窗。
+func isPermissionPolicyDeniedDiagnostic(method ports.PrivilegeMethod, diag string) bool {
+	lower := strings.ToLower(diag)
+	for _, needle := range [...]string{
+		"not in the sudoers",
+		"is not allowed to execute",
+		"may not run sudo",
+		"not allowed to run",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	if method == ports.PrivilegeMethodDoas {
+		return strings.Contains(lower, "doas: operation not permitted") ||
+			(strings.Contains(lower, "operation not permitted") && !isPasswordRejectedDiagnostic(diag))
+	}
+	return false
+}
+
+// isRequireTTYDiagnostic 识别远端 sudo/su 在无 TTY 环境下因 Defaults requiretty 或缺少终端拒绝提权的诊断特征。
+func isRequireTTYDiagnostic(diag string) bool {
+	lower := strings.ToLower(diag)
+	for _, needle := range [...]string{
+		"a tty is required",
+		"a terminal is required",
+		"must be run from a terminal",
+		"no tty present",
+		"sorry, you must have a tty",
+		"you must have a tty to run sudo",
+		"requiretty",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPasswordRequiredDiagnostic 识别远端提权在未提交口令时明确要求输入口令的诊断特征。
+func isPasswordRequiredDiagnostic(diag string) bool {
+	lower := strings.ToLower(diag)
+	for _, needle := range [...]string{
+		"a password is required",
+		"password is required",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPasswordRejectedDiagnostic 识别远端提权明确因口令校验失败中止的诊断特征（排除策略/权限、缺 TTY 与纯缺密提示）。
+func isPasswordRejectedDiagnostic(diag string) bool {
 	lower := strings.ToLower(diag)
 	for _, needle := range [...]string{
 		"sorry, try again",
 		"incorrect password",
 		"authentication failure",
-		"a password is required",
-		"password is required",
-		"not in the sudoers",
 		"authentication failed",
-		"operation not permitted",
-		"permission denied",
 		"incorrect passphrase",
 	} {
 		if strings.Contains(lower, needle) {
@@ -192,4 +243,34 @@ func isAuthRejectionDiagnostic(diag string) bool {
 		}
 	}
 	return false
+}
+
+// classifyPreReadyDiagnostic 在就绪帧前对非口令硬拒绝诊断进行严格分类：
+// 策略/权限拒绝映射为 ErrPermissionDenied，缺 TTY 环境拒绝映射为 ErrUnsupported（SFTP 模式保留专用提示），
+// 均严格优先于口令拒绝与缺密判定，避免上游按口令错误触发无效重弹窗。
+func classifyPreReadyDiagnostic(method ports.PrivilegeMethod, diag string, isSFTP bool) error {
+	if isPermissionPolicyDeniedDiagnostic(method, diag) {
+		return domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyPrivPermissionDenied)
+	}
+	if isRequireTTYDiagnostic(diag) {
+		if isSFTP {
+			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivSFTPRequiresSudoOrNoPass)
+		}
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivTTYRequired)
+	}
+	return nil
+}
+
+// classifyPreReadyAuthEnded 在排除策略/缺 TTY 硬拒绝后对未就绪早退执行口令错误分类：
+// 已提交口令、显式 NonInteractive 或命中口令校验失败特征归类为 KeyPrivAuthRejected；
+// 未提交口令且允许交互时命中“需要口令”诊断归类为 KeyPrivPasswordRequired，以便上游触发按需提示；
+// 其余未知早退返回 nil，由调用方按路径保留原始哨兵。
+func classifyPreReadyAuthEnded(diag string, sentAttempts int, nonInteractive bool) error {
+	if sentAttempts > 0 || nonInteractive || isPasswordRejectedDiagnostic(diag) {
+		return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivAuthRejected)
+	}
+	if isPasswordRequiredDiagnostic(diag) {
+		return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivPasswordRequired)
+	}
+	return nil
 }

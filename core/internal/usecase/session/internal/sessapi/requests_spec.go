@@ -74,7 +74,7 @@ type InteractiveRequest struct {
 	PrivilegePolicy      algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegeTargetUser  algebraic.Option[option.Username]
 	PasswordRef          algebraic.Option[secret.Ref]
-	PromptPassword       bool
+	PromptMode           ports.PrivilegePromptMode
 	PrivilegeTimeout     algebraic.Option[algebraic.Duration]
 	Risk                 algebraic.Option[security.RiskLevel]
 	Approval             algebraic.Option[gate.ApprovalSubmission]
@@ -87,7 +87,7 @@ type InteractiveRequest struct {
 //   - 直接传入具体三态 PrivilegeRequest（优先生效）；
 //   - Privilege 留零值并传入 Policy（Node.privilege，支持 none/sudo/su/doas/auto + NonInteractive + su/doas PromptPattern）与 Command。
 //
-// 提权口令严禁以明文字节传递，仅允许经 Vault PasswordRef 或交互 PromptPassword 在同步闭包内借用传递。
+// 提权口令严禁以明文字节传递，仅允许经 Vault PasswordRef 或交互 PromptMode 在同步闭包内借用传递。
 type PrivilegeExecRequest struct {
 	Plan                  plan.SealedConnectionPlan
 	Privilege             ports.PrivilegeRequest
@@ -99,7 +99,7 @@ type PrivilegeExecRequest struct {
 	ExecutionOverride     algebraic.Option[execution.LaunchProfile]
 	NodeID, Term          string
 	PasswordRef           algebraic.Option[secret.Ref]
-	PromptPassword        bool
+	PromptMode            ports.PrivilegePromptMode
 	Paths, RecursivePaths []string
 	LexicalScope          algebraic.Option[security.ScopeSnapshot]
 	Canonicalize          gate.CanonicalizeFunc
@@ -109,6 +109,8 @@ type PrivilegeExecRequest struct {
 	ForwardAgent          algebraic.Option[inventory.AgentSpec]
 	OnStarted             func() error
 	RequestTTY            RequestTTYMode
+	EscapeChar            algebraic.Option[option.EscapeCharSpec] // 可选：Raw-TTY 提权单命令转义字符策略（None 时默认 ~）
+	EscapeHelpText        string                                  // 可选：CLI 边界经 internal/i18n 预渲染的本地化 ~? 帮助文本
 	Risk                  algebraic.Option[security.RiskLevel]
 	Approval              algebraic.Option[gate.ApprovalSubmission]
 	OperationStream       *events.OperationStream
@@ -222,7 +224,7 @@ type ExplicitSSHSessionRequest struct {
 	PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegeTargetUser         algebraic.Option[option.Username]
 	PasswordRef                 algebraic.Option[secret.Ref]
-	PromptPassword              bool
+	PromptMode                  ports.PrivilegePromptMode
 	PrivilegeTimeout            algebraic.Option[algebraic.Duration]
 	Risk                        algebraic.Option[security.RiskLevel]
 	Approval                    algebraic.Option[gate.ApprovalSubmission]

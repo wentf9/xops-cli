@@ -13,8 +13,9 @@ xops exec --port 2222 --user deploy --proxy-jump bastion 192.0.2.10 -- df -h
 # 设置工作目录、环境变量、超时与最大捕获字节数
 xops exec --workdir /srv/app --env APP_ENV=prod --timeout 30s --max-output-bytes 1048576 web-01 -- ./healthcheck.sh
 
-# 强制分配 PTY（-t / -tt）或禁用 PTY（-T）
-xops exec -t web-01 -- top -b -n 1
+# 强制分配 PTY（-t / -tt）或禁用 PTY（-T；策略级 -o RequestTTY=yes 与持久化 request_tty: yes 仅适用于 xops ssh）
+xops exec -t web-01 -- top
+xops exec -tt web-01 -- htop
 
 # 规范 JSON/v2 输出（含 exit_code、outcome_kind、stdout、stderr、do_not_retry）
 xops exec web-01 --json -- hostname
@@ -39,16 +40,24 @@ xops exec --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --pass
 xops exec --sudo --privilege-user postgres --password-ref offline/web01-sudo web-01 -- id
 xops exec --privilege none web-01 -- id
 
-# 交互式输入提权口令（零明文 CLI 标志；批量模式下自动以单协程顺序执行，避免 TTY 抢占）
+# 交互式输入提权口令（零明文 CLI 标志；无需密码引用时交互终端下也会按需自动询问，免密 sudoers 零弹窗）
+xops exec --sudo web-01 -- cat /etc/shadow
 xops exec --sudo --prompt-password web-01 -- cat /etc/shadow
 xops exec --nodes web-01,web-02 --sudo --prompt-password -- systemctl status nginx
-xops exec --su --prompt-password web-01 -- id
-xops exec --doas --prompt-password web-01 -- id
+xops exec --su web-01 -- id
+xops exec --doas web-01 -- id
+
+# 交互式 Raw-TTY 提权单命令（-t / -tt 完整支持键盘输入、窗口缩放与 ~. 转义；策略级 RequestTTY 请使用 xops ssh）
+xops exec -t --sudo web-01 -- top
+xops exec -tt --sudo web-01 -- less /var/log/syslog
 ```
 
+- **提权口令自动解析与按需交互**：在未启用 `--privilege-non-interactive` 时按 `显式 --password-ref > 显式 --prompt-password > 节点/模板 privilege_password_ref > 登录密码自动复用（仅 sudo / doas 及 auto 探测为 sudo/doas，经 INV-E2 作用域校验；su 严禁复用）` 依次求解。无可用密码引用时先尝试免密（免密 sudoers / root 零弹窗通过），仅当远端确实要求口令（或隐式复用的登录密码被远端拒绝）且处于交互终端（非 `BatchMode=yes`、非 MCP）时自动弹出交互式密码询问并复用热连接完成提权；显式 `--password-ref` 与节点 `privilege_password_ref` 失败不降级。
+- **策略/权限与缺 TTY 硬拒绝精准隔离**：远端策略/权限拒绝（例如不在 `sudoers`、`is not allowed to execute`、`operation not permitted` 等，映射为 `ErrPermissionDenied` 并归类为 `not_started`）与缺少控制终端（例如 `a tty is required`、`must be run from a terminal`、`requiretty`，映射为 `ErrUnsupported`）均严格区分于口令认证失败，立即失败关闭，绝不误触发二次密码提示。
+- **原生 Raw-TTY 提权单命令与可取消标准输入**：使用 `xops exec -t --sudo <target> -- <cmd>`（或 `-tt`）运行提权单命令时，直接经原生 Raw-TTY 提权流（128-bit `readyToken` 握手）中继，完整支持实时键盘输入、窗口尺寸同步与 `~.` 本地转义（策略级 `-o RequestTTY=yes|force` 与持久化 `request_tty: yes|force` 仅作用于 `xops ssh`，不继承到 `xops exec`）；普通与提权非 Raw-TTY 命令均完整透传管道/文件 `stdin`，并在交互终端下依托可取消终端输入契约（即便 `stdout` 重定向至管道）于远端命令退出后即时干净收敛，绝不挂起。
 - **节点级持久化提权策略**：若目标节点已在 `config.yaml` 中配置 `privilege`（`method` / `non_interactive` / `prompt_pattern`）与/或 `privilege_password_ref`（可通过 `xops hosts create-node`/`update-node --privilege ...` 与 `xops creds set-node-privilege --node <id> --store <store>` 设置），未传 CLI 标志时会自动继承生效；传入 `--privilege none` 可显式禁用本次提权。
 - **`--privilege-prompt-pattern` 边界**：仅允许在 `su` 与 `doas` 下使用（`sudo`/`none`/`auto` 拒绝）；须为合法 RE2 正则（长度 `<= 256` 字节），仅在有界 **4 KiB** 认证首部窗口内匹配且受 `readyToken` 优先约束。
-- **批量提权并发契约**：在批量模式下使用 `--password-ref`、节点持久化 `privilege_password_ref` 或 `--privilege-non-interactive` 时，完整享受 `--concurrency N` 并发度；使用 `--prompt-password`（未指定 `--password-ref`）时，一次读取口令并在同步回调内以**单协程顺序循环（有效并发 = 1）**逐节点执行，严守 `SecretBox` 单协程零逃逸不变量。
+- **批量提权并发与混合方法分组重试契约**：在批量模式下使用 `--password-ref`、节点持久化 `privilege_password_ref`、自动复用登录密码（`sudo`/`doas`）或 `--privilege-non-interactive` 时，完整享受 `--concurrency N` 并发度；显式使用 `--prompt-password`（未指定 `--password-ref`）时一次读取口令并在同步回调内以**单协程顺序循环（有效并发 = 1）**逐节点执行；未传 `--prompt-password` 的并发批量中若有部分无密码节点需要口令，并发阶段先完成其余节点，再在主协程按凭据域分组（`sudo`/`doas` 用户口令组优先于 `su` 目标用户口令组）分别单次交互提示并顺序复用热连接重试，杜绝混合批次将用户口令错喂给 `su`，同时严守 `SecretBox` 单协程零逃逸不变量。
 
 ## 3. 脚本执行（`--shell <file|-> -- <args...>` 与管道 stdin 模式）
 

@@ -231,47 +231,47 @@ type (
 	// BatchExecRequest 描述多节点批量命令执行请求。
 	BatchExecRequest struct {
 		CallOptions
-		Targets                 []ucinv.ResolvedTarget
-		Selector                algebraic.Option[playbook.TargetSelector]
-		Selection               algebraic.Option[resolver.SelectionRequest]
-		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
-		AllowAdHocRules         bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
-		ExcludeNodes            []inventory.NodeID
-		ExcludeTags             []inventory.Tag
-		Command                 execution.CommandPlan
-		ExecutionOverride       algebraic.Option[execution.LaunchProfile]
-		Privilege               algebraic.Option[inventory.PrivilegePolicy]
-		PrivilegeTargetUser     algebraic.Option[option.Username]
-		PrivilegePasswordRef    algebraic.Option[secret.Ref]
-		PromptPrivilegePassword bool
-		Concurrency             int
-		MaxOutputBytes          uint64
-		OutputDir               algebraic.Option[pathalg.LocalDir]
-		FailFast                bool
-		NodeStreams             map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory       ucauto.NodeStreamFactory
+		Targets              []ucinv.ResolvedTarget
+		Selector             algebraic.Option[playbook.TargetSelector]
+		Selection            algebraic.Option[resolver.SelectionRequest]
+		CLIOptions           option.OptionLayer
+		AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules      bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
+		ExcludeNodes         []inventory.NodeID
+		ExcludeTags          []inventory.Tag
+		Command              execution.CommandPlan
+		ExecutionOverride    algebraic.Option[execution.LaunchProfile]
+		Privilege            algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegeTargetUser  algebraic.Option[option.Username]
+		PrivilegePasswordRef algebraic.Option[secret.Ref]
+		PrivilegePromptMode  ports.PrivilegePromptMode
+		Concurrency          int
+		MaxOutputBytes       uint64
+		OutputDir            algebraic.Option[pathalg.LocalDir]
+		FailFast             bool
+		NodeStreams          map[inventory.NodeID]*events.OperationStream
+		NodeStreamFactory    ucauto.NodeStreamFactory
 	}
 	// PlaybookRequest 描述 Playbook 多节点编排执行请求。
 	PlaybookRequest struct {
 		CallOptions
-		Playbook                playbook.Playbook
-		Targets                 []ucinv.ResolvedTarget
-		Selection               algebraic.Option[resolver.SelectionRequest]
-		CLIOptions              option.OptionLayer
-		AllowDNSResolve         bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
-		AllowAdHocRules         bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
-		DefaultProfile          algebraic.Option[execution.LaunchProfile]
-		Privilege               algebraic.Option[inventory.PrivilegePolicy]
-		PrivilegePasswordRef    algebraic.Option[secret.Ref]
-		PrivilegeTargetUser     algebraic.Option[option.Username]
-		PromptPrivilegePassword bool
-		ScopedSourceRoot        algebraic.Option[pathalg.LocalDir]
-		Concurrency             int
-		Timeout                 algebraic.Option[algebraic.Duration]
-		ExtraVars               map[string]string
-		NodeStreams             map[inventory.NodeID]*events.OperationStream
-		NodeStreamFactory       ucauto.NodeStreamFactory
+		Playbook             playbook.Playbook
+		Targets              []ucinv.ResolvedTarget
+		Selection            algebraic.Option[resolver.SelectionRequest]
+		CLIOptions           option.OptionLayer
+		AllowDNSResolve      bool // 可选：允许经 ports.DNSResolverPort 执行网络 DNS 解析（零值 false）
+		AllowAdHocRules      bool // 可选：正向失败关闭开关，允许 CLI 末跳 AdHoc 命中顶层只读 adhoc_rules（零值 false，ADR-021 R-B4）
+		DefaultProfile       algebraic.Option[execution.LaunchProfile]
+		Privilege            algebraic.Option[inventory.PrivilegePolicy]
+		PrivilegePasswordRef algebraic.Option[secret.Ref]
+		PrivilegeTargetUser  algebraic.Option[option.Username]
+		PrivilegePromptMode  ports.PrivilegePromptMode
+		ScopedSourceRoot     algebraic.Option[pathalg.LocalDir]
+		Concurrency          int
+		Timeout              algebraic.Option[algebraic.Duration]
+		ExtraVars            map[string]string
+		NodeStreams          map[inventory.NodeID]*events.OperationStream
+		NodeStreamFactory    ucauto.NodeStreamFactory
 	}
 	// MetricsStreamRequest 描述远端主机指标流采集请求。
 	MetricsStreamRequest struct {

@@ -8,6 +8,8 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -177,4 +179,41 @@ func isForbiddenShellMeta(c byte) bool {
 	default:
 		return false
 	}
+}
+
+// BuildLocalShellGateReq 构造 sftpshell !/lexec 受控本机零 Shell 命令的 CapExecute 门控请求（风险恒抬升至 RiskDangerous）。
+func BuildLocalShellGateReq(
+	lcPlan LocalShellCommandPlan,
+	nodeID string,
+	risk algebraic.Option[security.RiskLevel],
+	approval algebraic.Option[gate.ApprovalSubmission],
+	stream *events.OperationStream,
+) (gate.GateRequest[security.CapExecute], error) {
+	params := map[string]string{"local_command_exec": lcPlan.FrozenExecPath}
+	var paths []string
+	if wd, ok := lcPlan.WorkDir.Get(); ok && wd.IsValid() {
+		params["work_dir"] = wd.String()
+		paths = []string{wd.String()}
+	}
+	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
+		Capability:     security.CapabilityExecute,
+		Tool:           "sftpshell",
+		Action:         "local_shell_command",
+		NodeID:         nodeID,
+		CanonicalPaths: paths,
+		CommandDigest:  algebraic.Some(lcPlan.BindingDigest),
+		Parameters:     params,
+	})
+	if err != nil {
+		return ZeroVal[gate.GateRequest[security.CapExecute]](), err
+	}
+	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
+		Binding:         binding,
+		Risk:            security.RiskDangerous.Join(risk.OrElse(security.RiskSafe)),
+		ScopeSummary:    "local_shell_command " + lcPlan.FrozenExecPath,
+		Paths:           paths,
+		CommandTexts:    lcPlan.CheckTexts,
+		Approval:        approval,
+		OperationStream: stream,
+	})
 }

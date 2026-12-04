@@ -31,6 +31,9 @@ func RunSSH(ctx context.Context, rt *clikit.Runtime, args []string) int {
 		return clikit.ExitOK
 	}
 	jsonOut := rt.EffectiveJSONFromCommon(parsed.Common)
+	if jsonOut && sshfmt.HasExplicitSSHJSONTTYConflict(parsed) {
+		return rt.Fail(clikit.ExitUsage, true, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInteractiveNoJSON, i18n.Str("mode", "ssh")))
+	}
 	if parsed.Background {
 		return runSSHBackground(ctx, rt, parsed, parsed.CLIOptions.BatchMode().OrElse(false), jsonOut)
 	}
@@ -286,6 +289,7 @@ func runFallbackPrivilegedSSHSession(
 		if cErr != nil {
 			return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, cErr, i18n.KeyCLIExecPlanFailed))
 		}
+		escSpec := parsed.CLIOptions.EscapeChar().OrElse(option.DefaultEscapeCharSpec())
 		outcome, runErr := client.ExecPrivileged(ctx, engine.PrivilegeExecRequest{
 			RemoteCall:     launch.rc,
 			Policy:         priv.Policy,
@@ -293,11 +297,13 @@ func runFallbackPrivilegedSSHSession(
 			TargetUser:     priv.TargetUser,
 			Timeout:        priv.Timeout,
 			PasswordRef:    priv.PasswordRef,
-			PromptPassword: priv.PromptPassword,
+			PromptMode:     priv.PromptMode,
 			Stdin:          rt.Stdin,
 			Stdout:         stdout,
 			Stderr:         stderr,
 			RequestTTY:     parsed.RequestTTY,
+			EscapeChar:     algebraic.Some(escSpec),
+			EscapeHelpText: sshfmt.RenderEscapeHelp(rt.Loc(), escSpec),
 		})
 		return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
 	}
@@ -322,7 +328,7 @@ func runFallbackPrivilegedSSHSession(
 		PrivilegePolicy:      priv.Policy,
 		PrivilegeTargetUser:  priv.TargetUser,
 		PasswordRef:          priv.PasswordRef,
-		PromptPassword:       priv.PromptPassword,
+		PromptMode:           priv.PromptMode,
 		PrivilegeTimeout:     priv.Timeout,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)
@@ -367,7 +373,7 @@ func runPolicyActivatedSSHSession(
 		PrivilegePolicy:             priv.Policy,
 		PrivilegeTargetUser:         priv.TargetUser,
 		PasswordRef:                 priv.PasswordRef,
-		PromptPassword:              priv.PromptPassword,
+		PromptMode:                  priv.PromptMode,
 		PrivilegeTimeout:            priv.Timeout,
 	})
 	return sshfmt.FinishExecOutcome(rt, outcome, runErr, outBuf.String(), errBuf.String(), jsonOut)

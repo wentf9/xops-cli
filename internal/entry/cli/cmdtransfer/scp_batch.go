@@ -62,7 +62,7 @@ func runBatchSCPUpload(
 		return rt.Fail(failCode, jsonOut, err)
 	}
 	priv := clikit.ToTransferPrivilegeOptions(parsed.priv)
-	if priv.PromptPassword && priv.PasswordRef.IsNone() && parsed.concurrency > 1 && !jsonOut {
+	if priv.PromptMode == engine.PrivilegePromptForce && priv.PasswordRef.IsNone() && parsed.concurrency > 1 && !jsonOut {
 		rt.WriteErr(rt.Loc().T(i18n.KeyCLIExecBatchPromptSeqNote))
 	}
 	req := engine.BatchSCPUploadRequest{

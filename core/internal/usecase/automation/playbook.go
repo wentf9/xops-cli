@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -18,27 +19,28 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/automation/internal/autoplan"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type playbookPrepared struct {
-	targets                 []TargetNode
-	concurrency             int
-	vars                    map[string]string
-	varsDigest              security.Digest
-	paths                   autoplan.PlaybookPathInventory
-	cliProfile              algebraic.Option[execution.LaunchProfile]
-	settingsProfile         algebraic.Option[execution.LaunchProfile]
-	globalProfile           algebraic.Option[execution.LaunchProfile]
-	cliPrivilege            algebraic.Option[inventory.PrivilegePolicy]
-	settingsPrivilege       algebraic.Option[inventory.PrivilegePolicy]
-	privilegeTargetUser     algebraic.Option[option.Username]
-	privilegePasswordRef    algebraic.Option[secret.Ref]
-	promptPrivilegePassword bool
-	hasPrivilege            bool
-	scriptSources           map[string][]byte
-	commandTexts            []string
-	scopedSourceRoot        algebraic.Option[pathalg.LocalDir]
-	timeout                 algebraic.Option[algebraic.Duration]
+	targets              []TargetNode
+	concurrency          int
+	vars                 map[string]string
+	varsDigest           security.Digest
+	paths                autoplan.PlaybookPathInventory
+	cliProfile           algebraic.Option[execution.LaunchProfile]
+	settingsProfile      algebraic.Option[execution.LaunchProfile]
+	globalProfile        algebraic.Option[execution.LaunchProfile]
+	cliPrivilege         algebraic.Option[inventory.PrivilegePolicy]
+	settingsPrivilege    algebraic.Option[inventory.PrivilegePolicy]
+	privilegeTargetUser  algebraic.Option[option.Username]
+	privilegePasswordRef algebraic.Option[secret.Ref]
+	privilegePromptMode  ports.PrivilegePromptMode
+	hasPrivilege         bool
+	scriptSources        map[string][]byte
+	commandTexts         []string
+	scopedSourceRoot     algebraic.Option[pathalg.LocalDir]
+	timeout              algebraic.Option[algebraic.Duration]
 }
 
 // RunPlaybook 执行声明式 Playbook vNext 不可变 AST（P3-T4 / M1-T4）：
@@ -101,7 +103,7 @@ func (s *Service) buildPlaybookPrepared(
 	}
 	metas := toTargetMetas(targets)
 	hasPriv := autoplan.PlaybookUsesPrivilege(req.Playbook, metas, req.Privilege, settingsPriv)
-	if err := s.validatePlaybookPrivilegePorts(req, hasPriv); err != nil {
+	if err := s.validatePlaybookPrivilegePorts(req, metas, settingsPriv, hasPriv); err != nil {
 		return playbookPrepared{}, err
 	}
 	scriptSources, err := s.sourceLoader().PreloadPlaybookScriptSources(ctx, req.Playbook, metas, req.ScopedSourceRoot)
@@ -118,24 +120,24 @@ func (s *Service) buildPlaybookPrepared(
 		return playbookPrepared{}, err
 	}
 	return playbookPrepared{
-		targets:                 targets,
-		concurrency:             concurrency,
-		vars:                    vars,
-		varsDigest:              autoplan.DigestStringMap(autoplan.VarsDigestDomainTag, vars),
-		paths:                   paths,
-		cliProfile:              req.DefaultProfile,
-		settingsProfile:         settingsExec,
-		globalProfile:           s.defaultExecution,
-		cliPrivilege:            req.Privilege,
-		settingsPrivilege:       settingsPriv,
-		privilegeTargetUser:     req.PrivilegeTargetUser,
-		privilegePasswordRef:    req.PrivilegePasswordRef,
-		promptPrivilegePassword: req.PromptPrivilegePassword,
-		hasPrivilege:            hasPriv,
-		scriptSources:           scriptSources,
-		commandTexts:            cmdTexts,
-		scopedSourceRoot:        req.ScopedSourceRoot,
-		timeout:                 autoplan.ResolvePlaybookTimeout(req.Timeout, settingsOpt),
+		targets:              targets,
+		concurrency:          concurrency,
+		vars:                 vars,
+		varsDigest:           autoplan.DigestStringMap(autoplan.VarsDigestDomainTag, vars),
+		paths:                paths,
+		cliProfile:           req.DefaultProfile,
+		settingsProfile:      settingsExec,
+		globalProfile:        s.defaultExecution,
+		cliPrivilege:         req.Privilege,
+		settingsPrivilege:    settingsPriv,
+		privilegeTargetUser:  req.PrivilegeTargetUser,
+		privilegePasswordRef: req.PrivilegePasswordRef,
+		privilegePromptMode:  req.PrivilegePromptMode,
+		hasPrivilege:         hasPriv,
+		scriptSources:        scriptSources,
+		commandTexts:         cmdTexts,
+		scopedSourceRoot:     req.ScopedSourceRoot,
+		timeout:              autoplan.ResolvePlaybookTimeout(req.Timeout, settingsOpt),
 	}, nil
 }
 
@@ -143,7 +145,7 @@ func validatePlaybookOptionals(req PlaybookRequest) error {
 	return autoplan.ValidatePlaybookOptionals(autoplan.PlaybookOptionals{
 		DefaultProfile: req.DefaultProfile, Timeout: req.Timeout, Risk: req.Risk, ScopedSourceRoot: req.ScopedSourceRoot,
 		Privilege: req.Privilege, PasswordRef: req.PrivilegePasswordRef, TargetUser: req.PrivilegeTargetUser,
-		PromptPassword: req.PromptPrivilegePassword,
+		PromptMode: req.PrivilegePromptMode,
 	})
 }
 
@@ -180,7 +182,7 @@ func buildPlaybookBinding(pb playbook.Playbook, prep playbookPrepared, paths []s
 		HasFileWrite: prep.paths.HasFileWrite, HasPrivilege: prep.hasPrivilege, Concurrency: prep.concurrency,
 		CLIProfile: prep.cliProfile, SettingsProfile: prep.settingsProfile, GlobalProfile: prep.globalProfile,
 		CLIPrivilege: prep.cliPrivilege, SettingsPrivilege: prep.settingsPrivilege, TargetUser: prep.privilegeTargetUser,
-		PasswordRef: prep.privilegePasswordRef, PromptPassword: prep.promptPrivilegePassword,
+		PasswordRef: prep.privilegePasswordRef, PromptMode: prep.privilegePromptMode,
 		ScopedSourceRoot: prep.scopedSourceRoot, Timeout: prep.timeout,
 	}, paths)
 }
@@ -240,7 +242,8 @@ func (s *Service) executeAuthorizedPlaybook(
 		rc := &playbookRunContext{
 			svc: s, req: req, prep: prep, sources: sources,
 			authBinding: auth.Binding(), traceID: auth.TraceID(), opID: auth.OperationID(),
-			batchEmitter: emitter, probedPriv: make(map[inventory.NodeID]probedNodePrivilege), valid: true,
+			batchEmitter: emitter, probedPriv: make(map[inventory.NodeID]probedNodePrivilege),
+			promptMu: conc.NewCtxMutex(), valid: true,
 		}
 		records, aborted, runErr := rc.runAllNodes(runCtx)
 		rep, foldErr := playbook.FoldPlaybookReport(req.Playbook, records)

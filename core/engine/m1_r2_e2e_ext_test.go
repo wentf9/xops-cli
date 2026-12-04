@@ -149,7 +149,7 @@ func TestEngine_M1R2_OpenGUISessionNonLoopbackRealForwarderE2E(t *testing.T) {
 }
 
 // TestEngine_M1R2_ExecPrivilegedApprovalTamperRejectedE2E 端到端验证 Engine.ExecPrivileged 在
-// StrictAgent 两步审批下，Round-2 篡改 PasswordRef / PromptPassword / PromptPattern / Timeout
+// StrictAgent 两步审批下，Round-2 篡改 PasswordRef / PromptMode / PromptPattern / Timeout
 // 均被确定性拒绝且零提权执行，仅未篡改的合法回执经真实 sshnet/priv 执行成功。
 func TestEngine_M1R2_ExecPrivilegedApprovalTamperRejectedE2E(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -197,7 +197,7 @@ func TestEngine_M1R2_ExecPrivilegedApprovalTamperRejectedE2E(t *testing.T) {
 		engine.PrivilegeExecRequest{RemoteCall: rc, Privilege: sudoReq, PasswordRef: algebraic.Some(refB)},
 		"PasswordRef(refA->refB)")
 
-	// 2. 篡改 PromptPassword：Round-1 签发 prompt_password=false 挑战，Round-2 开启交互并翻转 PromptPassword=true，
+	// 2. 篡改 PromptMode：Round-1 签发 privilege_prompt_mode=auto 挑战，Round-2 分别翻转至 Force 与 Deny，
 	// 确认绕过前置交互校验后仍被 Gate 摘要绑定确定性拒绝（gate.ErrApprovalMismatch）。
 	_, r1PromptErr := strictEng.ExecPrivileged(ctx, engine.PrivilegeExecRequest{RemoteCall: rc, Privilege: sudoReq})
 	subPrompt := mustApproveEngineChallenge(t, r1PromptErr)
@@ -205,12 +205,16 @@ func TestEngine_M1R2_ExecPrivilegedApprovalTamperRejectedE2E(t *testing.T) {
 	rcPromptR2 := rc
 	rcPromptR2.Approval = algebraic.Some(subPrompt)
 	outPrompt, r2PromptErr := strictEng.ExecPrivileged(ctx, engine.PrivilegeExecRequest{
-		RemoteCall: rcPromptR2, Privilege: sudoReq, PromptPassword: true,
+		RemoteCall: rcPromptR2, Privilege: sudoReq, PromptMode: engine.PrivilegePromptForce,
 	})
 	toggleInt.interactive.Store(false)
 	if !errors.Is(r2PromptErr, gate.ErrApprovalMismatch) || outPrompt.Kind() != execution.OutcomeKindNotStarted {
-		t.Fatalf("ExecPrivileged Round-2 篡改 PromptPassword(false->true) 期望 gate.ErrApprovalMismatch + NotStarted，实际 out=%#v err=%v", outPrompt, r2PromptErr)
+		t.Fatalf("ExecPrivileged Round-2 篡改 PromptMode(auto->force) 期望 gate.ErrApprovalMismatch + NotStarted，实际 out=%#v err=%v", outPrompt, r2PromptErr)
 	}
+	assertExecPrivTamperRejected(t, ctx, strictEng,
+		engine.PrivilegeExecRequest{RemoteCall: rc, Privilege: sudoReq},
+		engine.PrivilegeExecRequest{RemoteCall: rc, Privilege: sudoReq, PromptMode: engine.PrivilegePromptDeny},
+		"PromptMode(auto->deny)")
 
 	// 3. 篡改 PromptPattern：默认 -> 自定义正则 与 正则 A -> 正则 B 均必须确定性拒绝。
 	suDefault, _ := inventory.NewPrivilegePolicy(inventory.PrivilegePolicySpec{Method: inventory.PrivilegePolicySu})
@@ -371,7 +375,7 @@ func assertLoopbackPortRoundTrip(t *testing.T, ctx context.Context, boundAddr, s
 	roundTripLoopbackForward(t, ctx, net.JoinHostPort("127.0.0.1", port), send, want)
 }
 
-// toggleInteractionPort 支持测试动态切换 CanInteract() 状态，验证两步挑战签发后 Round-2 篡改 PromptPassword 仍被 Gate 拦截。
+// toggleInteractionPort 支持测试动态切换 CanInteract() 状态，验证两步挑战签发后 Round-2 篡改 PromptMode 仍被 Gate 拦截。
 type toggleInteractionPort struct {
 	inner       *sim.SimInteractionPort
 	interactive atomic.Bool

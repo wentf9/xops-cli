@@ -12,6 +12,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/privpass"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -127,10 +128,35 @@ func ClassifyPrivilegeOutcome(ctx context.Context, out execution.ExecutionOutcom
 	if runErr == nil {
 		return sessplan.OutcomeForAbortedRun(ctx, domi18n.E(domi18n.KeyCommonFieldEmpty, domi18n.Str("field", "outcome")))
 	}
-	if slices.ContainsFunc([]error{ports.ErrAuthFailed, ports.ErrVaultLocked, ports.ErrSecretNotFound, ports.ErrInteractionUnavailable, ports.ErrInteractionCanceled, ports.ErrInvalidArgument, ports.ErrUnsupported}, func(t error) bool { return errors.Is(runErr, t) }) {
+	if slices.ContainsFunc([]error{
+		ports.ErrAuthFailed,
+		ports.ErrPermissionDenied,
+		ports.ErrVaultLocked,
+		ports.ErrSecretNotFound,
+		ports.ErrInteractionUnavailable,
+		ports.ErrInteractionCanceled,
+		ports.ErrInvalidArgument,
+		ports.ErrUnsupported,
+	}, func(t error) bool { return errors.Is(runErr, t) }) {
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "privilege_prestart_failed", runErr)
 	}
 	return sessplan.OutcomeForAbortedRun(ctx, runErr)
+}
+
+// PreparePrivilegedStreamPTY 解析终端名称并按需预查终端尺寸构造提权流会话的可选 ports.PTYRequest。
+func PreparePrivilegedStreamPTY(
+	termPort ports.TerminalPort,
+	env ports.EnvPort,
+	reqTerm string,
+	wantPTY bool,
+) (string, algebraic.Option[ports.PTYRequest], error) {
+	termName := sessplan.ResolvePTYTerm(reqTerm, env)
+	var initSize ports.TerminalSize
+	if wantPTY && termPort != nil {
+		initSize, _ = termPort.Size()
+	}
+	ptyOpt, err := sessplan.PrepareOptionalPTY(wantPTY, termName, initSize)
+	return termName, ptyOpt, err
 }
 
 // BuildPrivilegeStreams 构造提权执行所需的标准流、可选 PTY 与 SendEnv 环境变量集合。
@@ -146,7 +172,7 @@ func BuildPrivilegeStreams(
 	stdout, stderr io.Writer,
 	emitter *sessplan.OperationEmitter,
 ) (ports.ExecStreams, error) {
-	localInteractive := termPort != nil && termPort.IsInteractive()
+	localInteractive := stdin != nil && termPort != nil && termPort.IsInteractive()
 	wantPTY := sessplan.ResolveTTYDecision(reqTTY, false, cmd.PTY(), localInteractive).RequestPTY
 	var sz ports.TerminalSize
 	if wantPTY && localInteractive {
@@ -163,4 +189,28 @@ func BuildPrivilegeStreams(
 		PTY:    ptyOpt,
 		Env:    sessplan.FilterSendEnv(targetHop, env),
 	}, nil
+}
+
+// ConcreteAllowsLoginFallback 报告显式具体三态提权请求是否允许隐式复用登录密码（仅 sudo 与 doas）。
+func ConcreteAllowsLoginFallback(opt algebraic.Option[ports.PrivilegeRequest]) bool {
+	priv, ok := opt.Get()
+	return ok && privpass.MethodAllowsLoginFallback(priv.Method())
+}
+
+// WillRetryPrivilegeAttempt 精确判定当前单轮提权失败是否会触发 privpass 自动弹窗重试；
+// 用于在 ExecPrivilegedWithSpill 中仅抑制真实中间轮落盘，避免非重试型启动前失败漏落盘。
+func WillRetryPrivilegeAttempt(in privpass.AttemptInput, unretryable bool, err error) bool {
+	return in.WillRetryOnAuth && !unretryable && (privpass.IsPasswordRequired(err) || (in.LoginFallbackOnly && privpass.IsAuthRejected(err)))
+}
+
+// RunOptionalHookOnce 保证可选钩子在跨口令重试的多轮尝试中最多成功执行一次。
+func RunOptionalHookOnce(fn func() error, ran *bool) error {
+	if *ran {
+		return nil
+	}
+	err := sessplan.CallOptionalHook(fn)
+	if err == nil {
+		*ran = true
+	}
+	return err
 }

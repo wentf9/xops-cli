@@ -1,11 +1,20 @@
 package autoplan
 
 import (
+	"context"
 	"fmt"
+	"sync/atomic"
+	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
+	"github.com/wentf9/xops-cli/core/domain/security"
+	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 // ClassifyBatchRunError 按优先级折叠批量 exec 终态错误：OutcomeUnknown / 运行错误 / Gate Halted 优先，
@@ -65,4 +74,70 @@ func PlaybookStopDecision(pol playbook.OnErrorPolicy, stepID playbook.StepID, ou
 	default:
 		return true, false, "aborted due to invalid on_error policy"
 	}
+}
+
+// BatchNodeStreamGuard 统一托管单个批量节点 OperationStream 的完整生命周期：
+// 构造时发射 OperationStartedEvent，经幂等 Finish 发射唯一一次 OperationCompletedEvent 并闭合流，
+// 经 FinishOnPanic 在并发与分组提示两阶段 panic 兜底发射 operation_panicked 终态事件并闭合流。
+type BatchNodeStreamGuard struct {
+	stream    *events.OperationStream
+	emitter   *StreamEmitter
+	startedAt time.Time
+	finished  atomic.Bool
+}
+
+// StartBatchNodeStream 创建节点流发射器、发射 OperationStartedEvent 并返回幂等终态守卫。
+func StartBatchNodeStream(
+	ctx context.Context,
+	stream *events.OperationStream,
+	clock ports.Clock,
+	nodeID inventory.NodeID,
+	planDigest plan.PlanDigest,
+	summary string,
+	traceID security.TraceID,
+	opID security.OperationID,
+) *BatchNodeStreamGuard {
+	startedAt := clock.Now().UTC().Round(0)
+	emitter := NewStreamEmitter(stream, clock, traceID, opID, algebraic.Some(nodeID), security.CapabilityExecute)
+	emitter.EmitStarted(ctx, "batch_exec_node", algebraic.Some(planDigest), summary)
+	return &BatchNodeStreamGuard{stream: stream, emitter: emitter, startedAt: startedAt}
+}
+
+// Emitter 返回该节点流绑定的事件发射器。
+func (g *BatchNodeStreamGuard) Emitter() *StreamEmitter {
+	if g == nil {
+		return nil
+	}
+	return g.emitter
+}
+
+// StartedAt 返回节点流启动时间戳。
+func (g *BatchNodeStreamGuard) StartedAt() time.Time {
+	if g == nil {
+		return time.Time{}
+	}
+	return g.startedAt
+}
+
+// IsFinished 报告本节点流是否已发射终态事件并闭合。
+func (g *BatchNodeStreamGuard) IsFinished() bool { return g != nil && g.finished.Load() }
+
+// Finish 幂等发射单节点终态 OperationCompletedEvent 并闭合流，保证每个节点流至多发射 1 次终态事件。
+func (g *BatchNodeStreamGuard) Finish(ctx context.Context, outcome execution.ExecutionOutcome, valid, succeeded, outcomeUnknown bool, errMsg string) {
+	if g == nil || !g.finished.CompareAndSwap(false, true) {
+		return
+	}
+	code, msg := BatchNodeCompletedMeta(valid, succeeded, outcomeUnknown, errMsg)
+	g.emitter.EmitCompleted(ctx, g.startedAt, outcome, succeeded, code, msg)
+	CloseStream(g.stream)
+}
+
+// FinishOnPanic 在尚未调用 Finish 时幂等发射 operation_panicked 终态事件并闭合流；
+// 已通过 Finish 正常结束的节点调用本方法为空操作，供并发与分组提示阶段统一 defer 兜底。
+func (g *BatchNodeStreamGuard) FinishOnPanic(ctx context.Context) {
+	if g == nil || !g.finished.CompareAndSwap(false, true) {
+		return
+	}
+	g.emitter.EmitCompleted(ctx, g.startedAt, nil, false, "operation_panicked", "batch node execution panicked")
+	CloseStream(g.stream)
 }

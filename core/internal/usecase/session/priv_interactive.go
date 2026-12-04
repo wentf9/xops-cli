@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/pool"
+	"github.com/wentf9/xops-cli/core/internal/usecase/internal/privpass"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sesspriv"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessrt"
@@ -22,13 +23,13 @@ import (
 
 func (s *Service) resolveInteractivePrivilege(spec sessionRunSpec) (sesspriv.ResolvedInteractivePrivilege, ports.PrivilegedStreamPort, error) {
 	resolved, err := sesspriv.ResolveInteractivePrivilege(sesspriv.InteractivePrivilegeInput{
-		Policy:         spec.privilegePolicy,
-		TargetUser:     spec.privilegeTargetUser,
-		PasswordRef:    spec.privilegePasswordRef,
-		PromptPassword: spec.promptPassword,
-		Timeout:        spec.privilegeTimeout,
-		HasVault:       s.cfg.Vault != nil,
-		CanInteract:    s.cfg.Interaction != nil && s.cfg.Interaction.CanInteract(),
+		Policy:      spec.privilegePolicy,
+		TargetUser:  spec.privilegeTargetUser,
+		PasswordRef: spec.privilegePasswordRef,
+		PromptMode:  spec.promptMode,
+		Timeout:     spec.privilegeTimeout,
+		HasVault:    s.cfg.Vault != nil,
+		CanInteract: s.cfg.Interaction != nil && s.cfg.Interaction.CanInteract(),
 	})
 	if err != nil || !resolved.Active {
 		return resolved, nil, err
@@ -67,7 +68,7 @@ func (s *Service) runPrivilegedInteractiveSession(
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
 	}
-	gateReq, err := buildPrivilegedInteractiveGateReq(spec, targetHop, nodeID, faRes, resolved)
+	gateReq, err := sesspriv.BuildPrivilegedInteractiveGateReq(spec.plan, targetHop, nodeID, spec.risk, spec.approval, spec.operationStream, faRes.AgentSpec, resolved)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
 	}
@@ -81,63 +82,51 @@ func (s *Service) runPrivilegedInteractiveSession(
 	return out, gateErr
 }
 
-func buildPrivilegedInteractiveGateReq(
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	nodeID string,
-	faRes sessplan.ForwardAgentResolution,
-	resolved sesspriv.ResolvedInteractivePrivilege,
-) (gate.GateRequest[security.CapExecute], error) {
-	effRisk := security.RiskDangerous.Join(spec.risk.OrElse(security.RiskSafe))
-	params := map[string]string{"user": targetHop.Username().String()}
-	if faRes.Enabled {
-		params["forward_agent"] = "enabled"
+// privInteractiveAttempt 保存单次交互提权尝试的结果，随 privpass.Execute 泛型返回确保与最终错误严格一致。
+type privInteractiveAttempt struct {
+	outcome execution.ExecutionOutcome
+}
+
+// privInteractiveCtx 聚合交互式提权会话各阶段共享的非借用只读上下文（严禁存放 //xops:borrowed 句柄或 SecretBox）。
+type privInteractiveCtx struct {
+	spec             sessionRunSpec
+	targetHop        plan.HopSpec
+	nodeID           string
+	forwardAgent     algebraic.Option[inventory.AgentSpec]
+	resolved         sesspriv.ResolvedInteractivePrivilege
+	streamPort       ports.PrivilegedStreamPort
+	emitter          *sessplan.OperationEmitter
+	onConnected      func() error
+	connectedHookRan bool
+}
+
+func interactiveAttemptErr(out execution.ExecutionOutcome, probed ports.PrivilegeMethod, err error) privpass.AttemptResult[privInteractiveAttempt] {
+	return privpass.AttemptResult[privInteractiveAttempt]{
+		Value: privInteractiveAttempt{outcome: out}, ProbedMethod: probed, Unretryable: true, Err: err,
 	}
-	sesspriv.AppendInteractivePrivilegeParams(params, resolved)
-	return sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
-		Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: "shell_privileged",
-		Summary: resolved.MethodLabel + ": interactive shell", Risk: effRisk,
-		Params: params, Approval: spec.approval, Stream: spec.operationStream,
-	})
 }
 
 func (s *Service) runAuthorizedPrivilegedInteractive(
-	ctx context.Context,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	nodeID string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	resolved sesspriv.ResolvedInteractivePrivilege,
-	streamPort ports.PrivilegedStreamPort,
-	emitter *sessplan.OperationEmitter,
-	postLC postAuthLocalCmd,
+	ctx context.Context, spec sessionRunSpec, targetHop plan.HopSpec, nodeID string,
+	forwardAgent algebraic.Option[inventory.AgentSpec], resolved sesspriv.ResolvedInteractivePrivilege,
+	streamPort ports.PrivilegedStreamPort, emitter *sessplan.OperationEmitter, postLC postAuthLocalCmd,
 ) (execution.ExecutionOutcome, error) {
-	if postLC.active {
-		return s.runPrivInteractiveWithPostLC(ctx, spec, targetHop, nodeID, forwardAgent, resolved, streamPort, emitter, postLC)
+	ic := &privInteractiveCtx{
+		spec: spec, targetHop: targetHop, nodeID: nodeID, forwardAgent: forwardAgent,
+		resolved: resolved, streamPort: streamPort, emitter: emitter,
 	}
-	return s.runPrivInteractiveWithPassword(ctx, spec, targetHop, nodeID, forwardAgent, resolved, streamPort, emitter, nil)
-}
-
-func (s *Service) runPrivInteractiveWithPostLC(
-	ctx context.Context,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	nodeID string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	resolved sesspriv.ResolvedInteractivePrivilege,
-	streamPort ports.PrivilegedStreamPort,
-	emitter *sessplan.OperationEmitter,
-	lc postAuthLocalCmd,
-) (execution.ExecutionOutcome, error) {
+	if !postLC.active {
+		return s.runPrivInteractiveWithPassword(ctx, ic)
+	}
 	var outcome execution.ExecutionOutcome
-	_, lcEntered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), lc.nodeID, "local_command", lc.gateReq, nil, false,
+	_, lcEntered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), postLC.nodeID, "local_command", postLC.gateReq, nil, false,
 		func(lcAuthCtx context.Context, _ security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			onConnected := func() error {
-				_, rErr := s.runAuthorizedLocalCommand(lcAuthCtx, LocalCommandRequest{ExplicitCLI: true, TunnelDevice: "NONE"}, lc.plan)
+			ic.onConnected = func() error {
+				_, rErr := s.runAuthorizedLocalCommand(lcAuthCtx, LocalCommandRequest{ExplicitCLI: true, TunnelDevice: "NONE"}, postLC.plan)
 				return rErr
 			}
 			var runErr error
-			outcome, runErr = s.runPrivInteractiveWithPassword(ctx, spec, targetHop, nodeID, forwardAgent, resolved, streamPort, emitter, onConnected)
+			outcome, runErr = s.runPrivInteractiveWithPassword(ctx, ic)
 			return outcome, runErr
 		})
 	if !lcEntered {
@@ -146,112 +135,65 @@ func (s *Service) runPrivInteractiveWithPostLC(
 	return outcome, gateErr
 }
 
-func (s *Service) runPrivInteractiveWithPassword(
-	ctx context.Context,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	nodeID string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	resolved sesspriv.ResolvedInteractivePrivilege,
-	streamPort ports.PrivilegedStreamPort,
-	emitter *sessplan.OperationEmitter,
-	onConnected func() error,
-) (execution.ExecutionOutcome, error) {
-	var outcome execution.ExecutionOutcome
-	var enteredTransport bool
-	runErr := s.withPasswordSource(ctx, resolved.PasswordRef, resolved.PromptPassword, resolved.MethodLabel, resolved.NonInteractive, nodeID, func(passBox *secret.SecretBox) error {
-		enteredTransport = true
-		var err error
-		outcome, err = s.dispatchPrivilegedInteractiveTransport(ctx, spec, targetHop, nodeID, forwardAgent, resolved, streamPort, passBox, emitter, onConnected)
-		return err
-	})
-	if !enteredTransport {
-		err := sessplan.FirstNonNilErr(runErr, ctx.Err(), ports.ErrClosed)
-		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "privilege_prestart_failed", err), err
+func (s *Service) runPrivInteractiveWithPassword(ctx context.Context, ic *privInteractiveCtx) (execution.ExecutionOutcome, error) {
+	privSpec := privpass.Spec{
+		Sources:            privpass.CredentialSources{RequestRef: ic.resolved.PasswordRef, PromptMode: ic.resolved.PromptMode, TargetHop: ic.targetHop},
+		NonInteractive:     ic.resolved.NonInteractive,
+		AllowLoginFallback: ic.resolved.IsAuto || privpass.MethodAllowsLoginFallback(ic.resolved.Method),
+		MethodLabel:        ic.resolved.MethodLabel,
+		NodeID:             ic.nodeID,
+		Vault:              s.cfg.Vault,
+		Interaction:        s.cfg.Interaction,
 	}
-	return outcome, runErr
+	execRes := privpass.Execute(ctx, privSpec, func(passBox *secret.SecretBox, in privpass.AttemptInput) privpass.AttemptResult[privInteractiveAttempt] {
+		return s.dispatchPrivilegedInteractiveTransport(ctx, ic, passBox, in.LoginFallbackOnly)
+	})
+	if !execRes.ErrFromAttempt {
+		return sesspriv.FinalizePrestartPrivilegeOutcome(false, false, nil, sessplan.FirstNonNilErr(execRes.Err, ctx.Err(), ports.ErrClosed))
+	}
+	return execRes.Value.outcome, execRes.Err
 }
 
 func (s *Service) dispatchPrivilegedInteractiveTransport(
-	ctx context.Context,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	nodeID string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	resolved sesspriv.ResolvedInteractivePrivilege,
-	streamPort ports.PrivilegedStreamPort,
+	ctx context.Context, ic *privInteractiveCtx,
 	//xops:borrowed
-	passBox *secret.SecretBox,
-	emitter *sessplan.OperationEmitter,
-	onConnected func() error,
-) (execution.ExecutionOutcome, error) {
+	passBox *secret.SecretBox, loginFallbackOnly bool,
+) privpass.AttemptResult[privInteractiveAttempt] {
 	localInteractive := s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive()
-	decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(spec.requestTTY), true, false, localInteractive)
-	muxConn, leasePlan, prepErr := s.preparePrivilegedInteractiveTransport(ctx, spec.plan, targetHop, forwardAgent, decision.RequestPTY)
+	decision := sessplan.ResolveTTYDecision(sessplan.TTYMode(ic.spec.requestTTY), true, false, localInteractive)
+	muxConn, leasePlan, prepErr := sessrt.PreparePrivilegedStreamTransport(ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, ic.spec.plan, ic.targetHop, ic.forwardAgent, decision.RequestPTY)
 	if prepErr != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), prepErr
+		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), ports.PrivilegeMethodInvalid, prepErr)
 	}
 	if muxConn != nil {
 		defer func() { _ = muxConn.Close() }()
 		if s.cfg.Gate.IsHalted() || s.cfg.Pool.IsHalted() {
-			return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted), gate.ErrGateHalted
+			return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "gate_halted", gate.ErrGateHalted), ports.PrivilegeMethodInvalid, gate.ErrGateHalted)
 		}
 		var channels ports.ActiveChannelSnapshotProvider
 		if prov, ok := muxConn.(ports.ActiveChannelSnapshotProvider); ok {
 			channels = prov
 		}
-		return s.runPrivilegedInteractiveOnOpener(ctx, muxConn, channels, spec, targetHop, nodeID, forwardAgent, decision, resolved, streamPort, passBox, emitter, onConnected)
+		return s.runPrivilegedInteractiveOnOpener(ctx, muxConn, channels, ic, decision, passBox, loginFallbackOnly)
 	}
-	var outcome execution.ExecutionOutcome
+	var res privpass.AttemptResult[privInteractiveAttempt]
 	var enteredLease bool
 	leaseErr := s.cfg.Pool.WithLease(ctx, leasePlan, func(leaseCtx context.Context, lease *pool.Lease) error {
 		enteredLease = true
-		if out, err := sesspriv.CheckLeaseDirectNativeTTY(leaseCtx, lease, decision.RequestPTY && targetHop.Transport().ControlPolicy().IsEnabled()); err != nil {
-			outcome = out
+		if out, err := sesspriv.CheckLeaseDirectNativeTTY(leaseCtx, lease, decision.RequestPTY && sesspriv.LeafControlPolicyEnabled(leasePlan)); err != nil {
+			res = interactiveAttemptErr(out, ports.PrivilegeMethodInvalid, err)
 			return err
 		}
-		var err error
-		outcome, err = s.runPrivilegedInteractiveOnOpener(leaseCtx, lease, lease, spec, targetHop, nodeID, forwardAgent, decision, resolved, streamPort, passBox, emitter, onConnected)
-		return err
+		res = s.runPrivilegedInteractiveOnOpener(leaseCtx, lease, lease, ic, decision, passBox, loginFallbackOnly)
+		return res.Err
 	})
 	if !enteredLease {
-		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), leaseErr
+		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseDial, "lease_failed", leaseErr), ports.PrivilegeMethodInvalid, leaseErr)
 	}
-	return outcome, leaseErr
-}
-
-// preparePrivilegedInteractiveTransport 在提权交互 PTY 模式下执行原生 OpenSSH ControlMaster 兼容预检：
-// 若被动附着命中 DirectTTYRemoteSession（UsesDirectNativeTTY==true），ControlMaster=auto/autoask 关闭 muxConn
-// 并经 WithoutLeafControlPolicy 回退至独立池租约；显式 ControlMaster=yes 或 -S 失败关闭返回 ports.ErrUnsupported。
-func (s *Service) preparePrivilegedInteractiveTransport(
-	ctx context.Context,
-	connPlan plan.SealedConnectionPlan,
-	targetHop plan.HopSpec,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
-	wantPTY bool,
-) (ports.TransportConn, plan.SealedConnectionPlan, error) {
-	muxConn, leasePlan, err := s.prepareSessionTransport(ctx, connPlan, targetHop, forwardAgent)
-	if err != nil || muxConn == nil || !wantPTY {
-		return muxConn, leasePlan, err
+	if res.Err == nil && leaseErr != nil {
+		res.Err, res.Unretryable = leaseErr, true
 	}
-	isDirect, pErr := sesspriv.ProbeOpenerDirectNativeTTY(ctx, muxConn)
-	if pErr != nil {
-		_ = muxConn.Close()
-		return nil, connPlan, pErr
-	}
-	if !isDirect {
-		return muxConn, leasePlan, nil
-	}
-	_ = muxConn.Close()
-	eff := targetHop.Transport().ControlPolicy().EffectiveMaster()
-	if eff == option.ControlMasterAuto || eff == option.ControlMasterAutoAsk {
-		directPlan, dErr := connPlan.WithoutLeafControlPolicy()
-		if dErr != nil {
-			return nil, connPlan, dErr
-		}
-		return nil, directPlan, nil
-	}
-	return nil, connPlan, domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessPrivDirectTTYUnsupported)
+	return res
 }
 
 func (s *Service) runPrivilegedInteractiveOnOpener(
@@ -259,83 +201,72 @@ func (s *Service) runPrivilegedInteractiveOnOpener(
 	//xops:borrowed
 	opener ports.SessionOpener,
 	channels ports.ActiveChannelSnapshotProvider,
-	spec sessionRunSpec,
-	targetHop plan.HopSpec,
-	hostLabel string,
-	forwardAgent algebraic.Option[inventory.AgentSpec],
+	ic *privInteractiveCtx,
 	decision sessplan.TTYDecision,
-	resolved sesspriv.ResolvedInteractivePrivilege,
-	streamPort ports.PrivilegedStreamPort,
 	//xops:borrowed
 	passBox *secret.SecretBox,
-	emitter *sessplan.OperationEmitter,
-	onConnected func() error,
-) (execution.ExecutionOutcome, error) {
-	if onConnected != nil {
-		if err := onConnected(); err != nil {
-			return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "local_command_failed", err), err
-		}
+	loginFallbackOnly bool,
+) privpass.AttemptResult[privInteractiveAttempt] {
+	if err := sesspriv.RunOptionalHookOnce(ic.onConnected, &ic.connectedHookRan); err != nil {
+		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "local_command_failed", err), ports.PrivilegeMethodInvalid, err)
 	}
-	privStreamReq, err := sesspriv.MaterializeInteractiveStreamRequest(ctx, s.cfg.ShellProbe, opener, resolved)
+	privStreamReq, err := sesspriv.MaterializeInteractiveStreamRequest(ctx, s.cfg.ShellProbe, opener, ic.resolved)
 	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "privilege_auto_unavailable", err), err
+		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "privilege_auto_unavailable", err), ports.PrivilegeMethodInvalid, err)
 	}
-	termName := sessplan.ResolvePTYTerm(spec.term, s.cfg.Env)
-	var initSize ports.TerminalSize
-	if decision.RequestPTY && s.cfg.Terminal != nil {
-		initSize, _ = s.cfg.Terminal.Size()
-	}
-	ptyOpt, err := sessplan.PrepareOptionalPTY(decision.RequestPTY, termName, initSize)
+	probedMethod := privStreamReq.Method()
+	termName, ptyOpt, err := sesspriv.PreparePrivilegedStreamPTY(s.cfg.Terminal, s.cfg.Env, ic.spec.term, decision.RequestPTY)
 	if err != nil {
-		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_pty", err), err
+		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_pty", err), probedMethod, err)
 	}
-	sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(targetHop, s.cfg.Env), spec.extraEnv)
-	escSpec := spec.escapeChar.OrElse(option.DefaultEscapeCharSpec())
-	streams := ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: forwardAgent}
-
-	var escapedDisconnect bool
+	sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(ic.targetHop, s.cfg.Env), ic.spec.extraEnv)
 	rawCfg := sessrt.RawSessionConfig{
-		TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
-		ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
-		OnStarted: spec.onStarted,
+		TermName: termName, SendEnv: sendEnv, StderrDst: ic.spec.stderr, Emitter: ic.emitter, WantPTY: decision.RequestPTY,
+		ForwardAgent: ic.forwardAgent, EscapeChar: ic.spec.escapeChar.OrElse(option.DefaultEscapeCharSpec()),
+		EscapeHelpText: ic.spec.escapeHelpText, HostLabel: ic.nodeID, OnStarted: ic.spec.onStarted,
 	}
-	out, runErr := streamPort.WithPrivilegedStream(ctx, opener, privStreamReq, passBox, streams, func(cbCtx context.Context, stream ports.PrivilegedStreamHandle) error {
-		return s.relayPreparedAndAwaitExit(cbCtx, channels, stream, decision.UseRawTerminal, rawCfg, spec, emitter, &escapedDisconnect)
-	})
-	if escapedDisconnect || errors.Is(runErr, sessplan.ErrEscapeDisconnected) {
-		escOut, _ := execution.NewOutcomeCompleted(execution.NewExitCode(255), false)
-		return escOut, nil
+	out, unretryable, runErr := s.runPrivilegedStreamOnOpener(
+		ctx, opener, channels, ic.streamPort, privStreamReq, passBox, loginFallbackOnly,
+		ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: ic.forwardAgent}, decision.UseRawTerminal, rawCfg, ic.spec, ic.emitter,
+	)
+	return privpass.AttemptResult[privInteractiveAttempt]{
+		Value: privInteractiveAttempt{outcome: out}, ProbedMethod: probedMethod, Unretryable: unretryable, Err: runErr,
 	}
-	return sesspriv.ClassifyPrivilegeOutcome(ctx, out, runErr), runErr
 }
 
-// relayPreparedAndAwaitExit 在 WithPrivilegedStream 同步回调内完成交互中继并等待远端 exit-status 收敛：
-// 中继在 stdout/stderr 收到 EOF 时即返回，此时 sshd 的 exit-status 控制帧可能尚未抵达，
-// 显式等待 stream.Wait 可避免外层 teardown 提前中止 Wait 误报 OutcomeUnknown。
-func (s *Service) relayPreparedAndAwaitExit(
-	cbCtx context.Context,
-	channels ports.ActiveChannelSnapshotProvider,
+// runPrivilegedStreamOnOpener 在已建立会话打开器上调用 WithPrivilegedStream 并驱动 sessrt.RelayPreparedAndAwaitExit
+// （非原始终端模式下当 Terminal!=nil && stdin!=nil 时经 WrapCancelableStdin 包装标准输入），
+// 统一映射 ~. 优雅断连（退出码 255）与启动前/后结果分类，返回 (outcome, unretryable, err)。
+func (s *Service) runPrivilegedStreamOnOpener(
+	ctx context.Context,
 	//xops:borrowed
-	stream ports.PrivilegedStreamHandle,
+	opener ports.SessionOpener,
+	channels ports.ActiveChannelSnapshotProvider,
+	streamPort ports.PrivilegedStreamPort,
+	privStreamReq ports.PrivilegeStreamRequest,
+	//xops:borrowed
+	passBox *secret.SecretBox,
+	loginFallbackOnly bool,
+	streams ports.ExecStreams,
 	useRawTerminal bool,
 	rawCfg sessrt.RawSessionConfig,
 	spec sessionRunSpec,
 	emitter *sessplan.OperationEmitter,
-	escapedDisconnect *bool,
-) error {
-	var rErr error
-	if useRawTerminal {
-		*escapedDisconnect, rErr = sessrt.RelayPreparedStream(cbCtx, channels, stream, s.cfg.Terminal, rawCfg)
-		if *escapedDisconnect {
-			_ = stream.Signal(context.WithoutCancel(cbCtx), "HUP")
-			return sessplan.ErrEscapeDisconnected
-		}
-	} else {
-		rErr = sessrt.RelayPreparedStreamIO(cbCtx, stream, spec.stdin, spec.stdout, spec.stderr, emitter, spec.onStarted)
+) (execution.ExecutionOutcome, bool, error) {
+	var effBox *secret.SecretBox
+	if privpass.ShouldUseBoxForMethod(privStreamReq.Method(), loginFallbackOnly) {
+		effBox = passBox
 	}
-	if rErr != nil {
-		return rErr
+	var escapedDisconnect, enteredCallback bool
+	out, runErr := streamPort.WithPrivilegedStream(ctx, opener, privStreamReq, effBox, streams, func(cbCtx context.Context, stream ports.PrivilegedStreamHandle) error {
+		enteredCallback = true
+		return sessrt.RelayPreparedAndAwaitExit(cbCtx, channels, stream, s.cfg.Terminal, useRawTerminal, rawCfg, spec.stdin, spec.stdout, spec.stderr, emitter, spec.onStarted, &escapedDisconnect)
+	})
+	if escapedDisconnect || errors.Is(runErr, sessplan.ErrEscapeDisconnected) {
+		escOut, _ := execution.NewOutcomeCompleted(execution.NewExitCode(255), false)
+		return escOut, true, nil
 	}
-	_, waitErr := stream.Wait(cbCtx)
-	return waitErr
+	classified := sesspriv.ClassifyPrivilegeOutcome(ctx, out, runErr)
+	unretryable := enteredCallback || classified.Kind() != execution.OutcomeKindNotStarted
+	return classified, unretryable, runErr
 }

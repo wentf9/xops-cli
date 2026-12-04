@@ -72,6 +72,11 @@ func (p *raceTermPort) WithRawTerminal(_ context.Context, fn func(term ports.Ter
 	return fn(p.handle)
 }
 
+//xops:syncclosure
+func (p *raceTermPort) WrapCancelableStdin(_ context.Context, src io.Reader, fn func(stdin io.Reader) error) error {
+	return fn(src)
+}
+
 type raceRemoteSession struct {
 	inR, outR, errR *io.PipeReader
 	inW, outW, errW *io.PipeWriter

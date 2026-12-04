@@ -431,3 +431,49 @@ func assertPrivilegePolicyNodeRoundTrip(t *testing.T) {
 		t.Fatalf("解码后 Node.Privilege 失配: ok=%v got=%+v", ok, gotPol)
 	}
 }
+
+func TestExtractLoginPasswordRefAndAllowsLoginPasswordFallback(t *testing.T) {
+	if !PrivilegePolicySudo.AllowsLoginPasswordFallback() || !PrivilegePolicyDoas.AllowsLoginPasswordFallback() {
+		t.Fatal("sudo 与 doas 必须允许登录密码回退")
+	}
+	for _, k := range []PrivilegePolicyKind{PrivilegePolicyInvalid, PrivilegePolicyNone, PrivilegePolicySu, PrivilegePolicyAuto} {
+		if k.AllowsLoginPasswordFallback() {
+			t.Fatalf("提权策略 %s 不得静态允许登录密码回退", k)
+		}
+	}
+	assertExtractLoginPasswordRefMatrix(t)
+}
+
+func assertExtractLoginPasswordRefMatrix(t *testing.T) {
+	t.Helper()
+	if ExtractLoginPasswordRef(nil).IsSome() || ExtractLoginPasswordRef(NewAuthPasswordPrompt()).IsSome() {
+		t.Fatal("nil 或无引用交互密码必须返回 None")
+	}
+	agentAuth, err := NewAuthAgent(algebraic.None[AgentSpec]())
+	if err != nil {
+		t.Fatalf("NewAuthAgent: %v", err)
+	}
+	if ExtractLoginPasswordRef(agentAuth).IsSome() {
+		t.Fatal("AuthAgent 必须返回 None")
+	}
+	ref1, _ := secret.ParseRef("vault/login-1")
+	ref2, _ := secret.ParseRef("vault/login-2")
+	pw1, err := NewAuthPassword(ref1)
+	if err != nil {
+		t.Fatalf("NewAuthPassword(ref1): %v", err)
+	}
+	pw2, err := NewAuthPassword(ref2)
+	if err != nil {
+		t.Fatalf("NewAuthPassword(ref2): %v", err)
+	}
+	if got, ok := ExtractLoginPasswordRef(pw1).Get(); !ok || !got.Equal(ref1) {
+		t.Fatalf("直接 AuthPassword 提取失配: ok=%v got=%v", ok, got)
+	}
+	comp, err := NewAuthComposite(algebraic.NewNonEmpty[AuthMethod](agentAuth, NewAuthPasswordPrompt(), pw1, pw2))
+	if err != nil {
+		t.Fatalf("NewAuthComposite: %v", err)
+	}
+	if got, ok := ExtractLoginPasswordRef(comp).Get(); !ok || !got.Equal(ref1) {
+		t.Fatalf("AuthComposite 应按声明顺序提取首个有效登录密码引用: ok=%v got=%v", ok, got)
+	}
+}

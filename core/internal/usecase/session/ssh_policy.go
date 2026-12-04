@@ -138,9 +138,10 @@ func (s *Service) runPrivilegedExplicitCommand(ctx context.Context, req Explicit
 		Plan: req.Plan, Policy: req.PrivilegePolicy, Command: algebraic.Some(cmd),
 		TargetUser: req.PrivilegeTargetUser, Timeout: req.PrivilegeTimeout, NodeExecution: req.NodeExecution,
 		ExecutionOverride: req.ExecutionOverride, NodeID: req.NodeID, Term: req.Term,
-		PasswordRef: req.PasswordRef, PromptPassword: req.PromptPassword, ExtraEnv: spec.extraEnv,
+		PasswordRef: req.PasswordRef, PromptMode: req.PromptMode, ExtraEnv: spec.extraEnv,
 		ForwardAgent: faRes.AgentSpec, OnStarted: spec.onStarted, Stdin: spec.stdin, Stdout: req.Stdout,
-		Stderr: req.Stderr, RequestTTY: spec.requestTTY, Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
+		Stderr: req.Stderr, RequestTTY: spec.requestTTY, EscapeChar: spec.escapeChar, EscapeHelpText: spec.escapeHelpText,
+		Risk: req.Risk, Approval: req.Approval, OperationStream: req.OperationStream,
 	}
 	if !postLC.active {
 		return s.ExecPrivileged(ctx, privReq)
@@ -217,7 +218,7 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 		privilegePolicy:             req.PrivilegePolicy,
 		privilegeTargetUser:         req.PrivilegeTargetUser,
 		privilegePasswordRef:        req.PasswordRef,
-		promptPassword:              req.PromptPassword,
+		promptMode:                  req.PromptMode,
 		privilegeTimeout:            req.PrivilegeTimeout,
 		risk:                        req.Risk, approval: req.Approval, operationStream: req.OperationStream,
 	}, nil

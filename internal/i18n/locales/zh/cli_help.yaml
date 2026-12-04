@@ -77,7 +77,8 @@ cli.help.ssh: |
     -v, --verbose                    在 stderr 输出详细诊断日志（-vv / -vvv；--verbose=false 归零；覆盖先前的 -q）
     -q, --quiet                      静默模式（抑制诊断输出；--quiet=false 清除；覆盖先前的 -v）
     --tun-mode <mode>                TUN 转发封装模式：point_to_point（默认）| ethernet
-    --sudo / --su / --doas           启用远端提权（或 --privilege <auto|sudo|su|doas|none>）
+    --sudo / --su / --doas           启用远端提权（或 --privilege <auto|sudo|su|doas|none>；可选 --privilege-user、--privilege-prompt-pattern）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用）或非交互快速失败
     --remember [--alias <name>]      连接成功后将已验主机密钥的临时目标记忆建档为受管节点（零明文密码）
     --policy <profile>               安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>                   界面语言：zh | en
@@ -125,7 +126,7 @@ cli.help.exec: |
     --privilege-user <user>   提权目标用户（如 root）
     --privilege-timeout <dur> 单目标提权执行超时时长（如 30s）
     --password-ref <s/i>      提权密码的凭据库引用
-    --prompt-password         交互式提示输入提权密码
+    --prompt-password         强制交互式提示输入提权密码（覆盖节点 privilege_password_ref 与登录密码自动复用）
     --policy <profile>        安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>            界面语言：zh | en
     --json                    以规范 JSON/v2 输出
@@ -213,7 +214,8 @@ cli.help.scp: |
     --max-files <n>            递归传输允许的最大文件数
     --max-bytes <n>            传输允许的最大总字节数
     --expected-digest <sha256> 校验内容 SHA-256 摘要
-    --sudo / --doas / --privilege <mode>  经提权 sftp-server 传输（可选 --sftp-server <path>）
+    --sudo / --doas / --privilege <mode>  经提权 sftp-server 传输（可选 --sftp-server <path>、--privilege-user）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用）或非交互快速失败
     --src-privilege <mode> / --dst-privilege <mode>  双远端直转中继源/目标端独立提权模式
     --remember [--alias <name>]  单目标传输成功后将已验临时目标记忆建档为受管节点
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
@@ -246,7 +248,8 @@ cli.help.sftp: |
     --no-history               禁用交互式 SFTP Shell 命令历史持久化
     --no-progress              禁用 get/put 的 stderr 交互式传输进度条渲染
     --symlink-policy <policy>  sftp write --file 软链策略：reject | contained_relative | follow_operator_source
-    --sudo / --doas / --privilege <mode>  经提权 sftp-server 运行（可选 --sftp-server <path>）
+    --sudo / --doas / --privilege <mode>  经提权 sftp-server 运行（可选 --sftp-server <path>、--privilege-user）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用）或非交互快速失败
     --remember [--alias <name>]  操作成功后将已验临时目标记忆建档为受管节点
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>             界面语言：zh | en
@@ -377,7 +380,7 @@ cli.help.playbook: |
     --privilege-prompt-pattern <regex>  su/doas 自定义密码提示正则（<= 256 字节）
     --privilege-user <user>    提权目标用户（如 root）
     --privilege-password-ref <s/i>  提权密码凭据库引用
-    --prompt-privilege-password  交互式提示输入提权密码
+    --prompt-privilege-password  强制交互式提示输入提权密码（覆盖节点 privilege_password_ref 与登录密码自动复用）
     --policy <profile>         安全策略配置档：direct_operator | strict_operator | strict_agent
     --lang <zh|en>             界面语言：zh | en
     --json                     以规范 JSON/v2 输出执行报告

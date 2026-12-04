@@ -37,11 +37,24 @@ type PrivilegeFlags struct {
 
 // SessionPrivilegeFields 封装面向 InteractiveSSH / ExplicitSSHSession / BatchExec 的统一提权字段投影。
 type SessionPrivilegeFields struct {
-	Policy         algebraic.Option[inventory.PrivilegePolicy]
-	TargetUser     algebraic.Option[option.Username]
-	PasswordRef    algebraic.Option[secret.Ref]
-	PromptPassword bool
-	Timeout        algebraic.Option[algebraic.Duration]
+	Policy      algebraic.Option[inventory.PrivilegePolicy]
+	TargetUser  algebraic.Option[option.Username]
+	PasswordRef algebraic.Option[secret.Ref]
+	PromptMode  engine.PrivilegePromptMode
+	Timeout     algebraic.Option[algebraic.Duration]
+}
+
+// PromptModeFromBool 将命令行显式询问提权密码开关投影为 engine.PrivilegePromptMode（启用时为 Force，否则为 Unset）。
+func PromptModeFromBool(force bool) engine.PrivilegePromptMode {
+	if force {
+		return engine.PrivilegePromptForce
+	}
+	return engine.PrivilegePromptUnset
+}
+
+// PromptMode 将 --prompt-password 命令行选项投影为 engine.PrivilegePromptMode。
+func (f PrivilegeFlags) PromptMode() engine.PrivilegePromptMode {
+	return PromptModeFromBool(f.PromptPassword)
 }
 
 // IsActive 报告当前提权标志是否启用了有效且非 none 的提权策略。
@@ -327,7 +340,7 @@ func ToTransferPrivilegeOptions(f PrivilegeFlags) engine.TransferPrivilegeOption
 		Policy:         f.Policy,
 		TargetUser:     f.TargetUser,
 		PasswordRef:    f.PasswordRef,
-		PromptPassword: f.PromptPassword,
+		PromptMode:     f.PromptMode(),
 		Timeout:        f.Timeout,
 		SFTPServerPath: f.SFTPServer,
 	}
@@ -336,10 +349,10 @@ func ToTransferPrivilegeOptions(f PrivilegeFlags) engine.TransferPrivilegeOption
 // ToSessionPrivilegeFields 将定型后的 PrivilegeFlags 投影为 SSH 会话与批量执行共享的提权字段组。
 func ToSessionPrivilegeFields(f PrivilegeFlags) SessionPrivilegeFields {
 	return SessionPrivilegeFields{
-		Policy:         f.Policy,
-		TargetUser:     f.TargetUser,
-		PasswordRef:    f.PasswordRef,
-		PromptPassword: f.PromptPassword,
-		Timeout:        f.Timeout,
+		Policy:      f.Policy,
+		TargetUser:  f.TargetUser,
+		PasswordRef: f.PasswordRef,
+		PromptMode:  f.PromptMode(),
+		Timeout:     f.Timeout,
 	}
 }

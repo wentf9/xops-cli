@@ -457,14 +457,14 @@ func TestTransfer_PrivilegedSFTP_VaultPromptAndRestrictions(t *testing.T) {
 		t.Fatalf("expected WithPrivilegedRemoteFS invoked")
 	}
 
-	// 验证 PromptPassword 路径与 su / 交互式 doas 拒绝。
+	// 验证 PrivilegePromptForce 路径与 su / 交互式 doas 拒绝。
 	rigDirect, cleanupDirect := newP2XfrRig(t, p2XfrRigOpts{sudoPass: pass})
 	defer cleanupDirect()
 	mustWriteRemote(t, rigDirect.dialer.rfsForHost("198.51.100.42"), "/etc/app.conf", []byte("ok"))
 	if _, err := rigDirect.svc.Stat(ctx, transfer.StatRequest{
 		CallBase: transfer.CallBase{
 			Plan: pl, NodeID: "web-01",
-			Privilege: transfer.PrivilegeOptions{Policy: algebraic.Some(sudoPol), PromptPassword: true},
+			Privilege: transfer.PrivilegeOptions{Policy: algebraic.Some(sudoPol), PromptMode: ports.PrivilegePromptForce},
 		},
 		Path: remoteFile,
 	}); err != nil {
@@ -516,7 +516,7 @@ func TestTransfer_WithoutOperatorReadFS_AlwaysBlocksLocalFsOp(t *testing.T) {
 }
 
 // TestTransfer_BatchSCPUpload_ConcurrentSequentialAndFailFast 验证批量 SCP 上传：
-// 1) 并发多节点上传与每节点事件流；2) PromptPassword 单次提示严格顺序（0 n.Go）；3) --fail-fast 熔断。
+// 1) 并发多节点上传与每节点事件流；2) PrivilegePromptForce 单次提示严格顺序（0 n.Go）；3) --fail-fast 熔断。
 func TestTransfer_BatchSCPUpload_ConcurrentSequentialAndFailFast(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -558,11 +558,11 @@ func TestTransfer_BatchSCPUpload_ConcurrentSequentialAndFailFast(t *testing.T) {
 		t.Fatalf("expected node stream closed after batch upload")
 	}
 
-	// Case 2: PromptPassword 严格顺序循环且仅提示 1 次。
+	// Case 2: PrivilegePromptForce 严格顺序循环且仅提示 1 次。
 	sudoPol := mustSudoPrivPolicy(t, inventory.PrivilegePolicySudo, false)
 	repSeq, err := rig.svc.BatchSCPUpload(ctx, transfer.BatchSCPUploadRequest{
 		Targets: targets, Source: srcSpec, RemoteDest: mustRemotePath(t, "/opt/priv.bin"),
-		Privilege: transfer.PrivilegeOptions{Policy: algebraic.Some(sudoPol), PromptPassword: true},
+		Privilege: transfer.PrivilegeOptions{Policy: algebraic.Some(sudoPol), PromptMode: ports.PrivilegePromptForce},
 	})
 	requireNoErr(t, err, "BatchSCPUpload sequential prompt")
 	if repSeq.SucceededCount != 3 || rig.inter.promptCalls.Load() != 1 {

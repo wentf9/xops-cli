@@ -41,7 +41,7 @@ func generateStreamTokens(entropy ports.Entropy, mode ports.PrivilegeStreamMode)
 		readyHex: readyHex,
 	}
 	switch mode {
-	case ports.PrivilegeStreamModeInteractiveShell:
+	case ports.PrivilegeStreamModeInteractiveShell, ports.PrivilegeStreamModeCommand:
 		toks.readyMarker = base.ready
 	case ports.PrivilegeStreamModeSFTPServer:
 		toks.readyMarker = sftpReadyPrefix + readyHex + "\n"
@@ -57,6 +57,14 @@ func validateStreamRequestMode(req ports.PrivilegeStreamRequest, streams ports.E
 	case ports.PrivilegeStreamModeInteractiveShell:
 		if streams.PTY.IsNone() {
 			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivStreamPTYRequired)
+		}
+		return nil
+	case ports.PrivilegeStreamModeCommand:
+		if streams.PTY.IsNone() {
+			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyPrivStreamPTYRequired)
+		}
+		if req.Command().IsNone() {
+			return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "command"))
 		}
 		return nil
 	case ports.PrivilegeStreamModeSFTPServer:
@@ -93,10 +101,11 @@ func compileStreamPromptPattern(req ports.PrivilegeStreamRequest) (*regexp.Regex
 
 // buildStreamEscalationPlan 按提权流模式与外层启动方言生成不可变 CommandPlan：
 //   - InteractiveShell：统一包装 /bin/sh -c 先向 stderr 输出 128-bit readyToken 再 exec 登录 Shell（零提示符猜测）；
+//   - Command：先向 stderr 输出 128-bit readyToken 再执行按 POSIX 重投影的单条命令，复用 Raw-TTY 提权流通道；
 //   - SFTPServer：校验显式路径或按 7 处标准路径探测 sftp-server，紧邻 exec 前向 stdout 输出单行 READY 帧。
 func buildStreamEscalationPlan(req ports.PrivilegeStreamRequest, tokens streamTokens) (execution.CommandPlan, error) {
 	var zero execution.CommandPlan
-	outerDialect := req.OuterDialect()
+	outerDialect := resolveStreamOuterDialect(req)
 	if !isSupportedPrivDialect(outerDialect) {
 		return zero, domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivDialectPOSIXOnly, domi18n.Str("dialect", outerDialect.String()))
 	}
@@ -119,10 +128,22 @@ func buildStreamEscalationPlan(req ports.PrivilegeStreamRequest, tokens streamTo
 	return plan, nil
 }
 
+func resolveStreamOuterDialect(req ports.PrivilegeStreamRequest) execution.LaunchDialect {
+	if d := req.OuterDialect(); d != execution.DialectUnknown {
+		return d
+	}
+	if cmd, ok := req.Command().Get(); ok {
+		return cmd.Profile().Dialect()
+	}
+	return execution.DialectUnknown
+}
+
 func buildStreamInnerBody(req ports.PrivilegeStreamRequest, tokens streamTokens) (string, error) {
 	switch req.Mode() {
 	case ports.PrivilegeStreamModeInteractiveShell:
 		return buildInteractiveShellBody(tokens)
+	case ports.PrivilegeStreamModeCommand:
+		return buildCommandStreamBody(req, tokens)
 	case ports.PrivilegeStreamModeSFTPServer:
 		return buildSFTPServerBody(req, tokens)
 	default:
@@ -136,6 +157,25 @@ func buildInteractiveShellBody(tokens streamTokens) (string, error) {
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
 	return `printf '%s' ` + qReady + ` >&2; exec "${SHELL:-/bin/sh}" -l`, nil
+}
+
+func buildCommandStreamBody(req ports.PrivilegeStreamRequest, tokens streamTokens) (string, error) {
+	cmd, ok := req.Command().Get()
+	if !ok || !cmd.IsValid() {
+		return "", domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "command"))
+	}
+	if d := cmd.Profile().Dialect(); !isSupportedPrivDialect(d) {
+		return "", domi18n.EF(ports.ErrUnsupported, domi18n.KeyPrivDialectPOSIXOnly, domi18n.Str("dialect", d.String()))
+	}
+	innerCmd, err := renderInnerPOSIXCommand(cmd)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivBuildCmdFailed)
+	}
+	qReady, err := execution.QuotePOSIX(tokens.readyMarker)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+	}
+	return `printf '%s' ` + qReady + ` >&2; ` + innerCmd, nil
 }
 
 func buildSFTPServerBody(req ports.PrivilegeStreamRequest, tokens streamTokens) (string, error) {
@@ -235,21 +275,4 @@ func appendOptionalUserAndBody(
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
 	return prefix + " -- /bin/sh -c " + qElevBody, nil
-}
-
-// isRequireTTYDiagnostic 识别远端 sudo/su 在无 TTY 环境下因 Defaults requiretty 或缺少终端拒绝提权的诊断特征。
-func isRequireTTYDiagnostic(diag string) bool {
-	lower := strings.ToLower(diag)
-	for _, needle := range [...]string{
-		"sorry, you must have a tty",
-		"you must have a tty to run sudo",
-		"no tty present",
-		"must be run from a terminal",
-		"requiretty",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
 }

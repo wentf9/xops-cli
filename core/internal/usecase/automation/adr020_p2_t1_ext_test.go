@@ -129,7 +129,7 @@ func makeScriptPlan(t *testing.T, dialect execution.LaunchDialect, interp execut
 // TestAutomation_BatchExec_PrivilegeConcurrentAndRiskApproval 验证批量提权并发与审批边界：
 // 1) Vault PasswordRef 并发提权自动抬升 RiskDangerous 并过两步审批；
 // 2) 节点级继承提权策略与非提权节点混合并发执行；
-// 3) 拒绝 PasswordRef + PromptPrivilegePassword 冲突与 NonInteractive + PromptPrivilegePassword 冲突。
+// 3) 拒绝 PasswordRef + PrivilegePromptForce 冲突与 NonInteractive + PrivilegePromptForce 冲突，允许 PrivilegePromptDeny 与任意合法配置组合。
 func TestAutomation_BatchExec_PrivilegeConcurrentAndRiskApproval(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()
@@ -168,15 +168,15 @@ func TestAutomation_BatchExec_PrivilegeConcurrentAndRiskApproval(t *testing.T) {
 	// 冲突参数必须被拒绝。
 	if _, err := rig.svc.BatchExec(ctx, automation.BatchExecRequest{
 		Targets: targets, Command: cmd, Privilege: algebraic.Some(sudoPol),
-		PrivilegePasswordRef: algebraic.Some(ref), PromptPrivilegePassword: true,
+		PrivilegePasswordRef: algebraic.Some(ref), PrivilegePromptMode: ports.PrivilegePromptForce,
 	}); !errors.Is(err, automation.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest for ref+prompt conflict, got %v", err)
+		t.Fatalf("expected ErrInvalidRequest for ref+force conflict, got %v", err)
 	}
 	sudoNoPass := mustBatchPrivPolicy(t, inventory.PrivilegePolicySudo, true)
 	if _, err := rig.svc.BatchExec(ctx, automation.BatchExecRequest{
-		Targets: targets, Command: cmd, Privilege: algebraic.Some(sudoNoPass), PromptPrivilegePassword: true,
+		Targets: targets, Command: cmd, Privilege: algebraic.Some(sudoNoPass), PrivilegePromptMode: ports.PrivilegePromptForce,
 	}); !errors.Is(err, automation.ErrInvalidRequest) {
-		t.Fatalf("expected ErrInvalidRequest for non_interactive+prompt conflict, got %v", err)
+		t.Fatalf("expected ErrInvalidRequest for non_interactive+force conflict, got %v", err)
 	}
 
 	// Step 1: 抬升 RiskDangerous 触发审批挑战。
@@ -205,7 +205,7 @@ func TestAutomation_BatchExec_PrivilegeConcurrentAndRiskApproval(t *testing.T) {
 	}
 }
 
-// TestAutomation_BatchExec_PrivilegeSequentialPromptAndFailFast 验证 PromptPrivilegePassword 路径：
+// TestAutomation_BatchExec_PrivilegeSequentialPromptAndFailFast 验证 PrivilegePromptForce 路径：
 // 严守 SecretBox 单协程不变量——仅提示 1 次、严格顺序执行（peakActive == 1，0 n.Go）并支持 --fail-fast。
 func TestAutomation_BatchExec_PrivilegeSequentialPromptAndFailFast(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -235,7 +235,7 @@ func TestAutomation_BatchExec_PrivilegeSequentialPromptAndFailFast(t *testing.T)
 	sudoPol := mustBatchPrivPolicy(t, inventory.PrivilegePolicySudo, false)
 	rep, err := rig.svc.BatchExec(ctx, automation.BatchExecRequest{
 		Targets: targets, Command: makeCmdPlan(t, "whoami"), Concurrency: 3,
-		Privilege: algebraic.Some(sudoPol), PromptPrivilegePassword: true,
+		Privilege: algebraic.Some(sudoPol), PrivilegePromptMode: ports.PrivilegePromptForce,
 	})
 	mustOK(t, err, "BatchExec sequential prompt")
 	if rep.SucceededCount() != 3 || prompt.calls.Load() != 1 || esc.peakActive.Load() != 1 {
@@ -249,7 +249,7 @@ func TestAutomation_BatchExec_PrivilegeSequentialPromptAndFailFast(t *testing.T)
 	esc.mu.Unlock()
 	repFF, err := rig.svc.BatchExec(ctx, automation.BatchExecRequest{
 		Targets: targets, Command: makeCmdPlan(t, "whoami"), Concurrency: 3, FailFast: true,
-		Privilege: algebraic.Some(sudoPol), PromptPrivilegePassword: true,
+		Privilege: algebraic.Some(sudoPol), PrivilegePromptMode: ports.PrivilegePromptForce,
 	})
 	if err == nil || repFF.SucceededCount() != 1 || repFF.FailedCount() != 2 || esc.calls != 2 {
 		t.Fatalf("expected FailFast stop after call 2 (err!=nil succ=1 fail=2 calls=2), got err=%v succ=%d fail=%d calls=%d", err, repFF.SucceededCount(), repFF.FailedCount(), esc.calls)

@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -21,7 +22,7 @@ func TestPrivilegeStreamModeCodec(t *testing.T) {
 	if _, err := zeroMode.MarshalText(); !errors.Is(err, ports.ErrInvalidArgument) {
 		t.Fatalf("零值 MarshalText = %v", err)
 	}
-	for _, raw := range []string{"interactive_shell", "sftp_server"} {
+	for _, raw := range []string{"interactive_shell", "sftp_server", "command"} {
 		m, err := ports.ParsePrivilegeStreamMode(raw)
 		if err != nil || !m.IsValid() || m.String() != raw {
 			t.Fatalf("ParsePrivilegeStreamMode(%q) = (%v, %v)", raw, m, err)
@@ -33,6 +34,99 @@ func TestPrivilegeStreamModeCodec(t *testing.T) {
 		var dec ports.PrivilegeStreamMode
 		if err := dec.UnmarshalText(b); err != nil || dec != m {
 			t.Fatalf("UnmarshalText(%q) = (%v, %v)", b, dec, err)
+		}
+	}
+}
+
+func TestPrivilegePromptModeCodecAndEffective(t *testing.T) {
+	var zeroMode ports.PrivilegePromptMode
+	if zeroMode.IsValid() || !zeroMode.IsZero() || zeroMode.String() != "unset" ||
+		zeroMode.Effective() != ports.PrivilegePromptOnDemand || zeroMode.BindingString() != "auto" {
+		t.Fatalf("零值 PrivilegePromptMode 语义异常: %v", zeroMode)
+	}
+	if _, err := zeroMode.MarshalText(); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 MarshalText = %v, 期望 ErrInvalidArgument", err)
+	}
+	if _, err := zeroMode.AppendText(nil); !errors.Is(err, ports.ErrInvalidArgument) {
+		t.Fatalf("零值 AppendText = %v, 期望 ErrInvalidArgument", err)
+	}
+	var nilMode *ports.PrivilegePromptMode
+	if err := nilMode.UnmarshalText([]byte("auto")); !errors.Is(err, ports.ErrNilReceiver) {
+		t.Fatalf("nil UnmarshalText = %v, 期望 ErrNilReceiver", err)
+	}
+	assertPrivilegePromptModeValidRoundTrip(t)
+	assertPrivilegePromptModeRejections(t)
+}
+
+func assertPrivilegePromptModeValidRoundTrip(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		raw  string
+		want ports.PrivilegePromptMode
+	}{
+		{"auto", ports.PrivilegePromptOnDemand},
+		{"force", ports.PrivilegePromptForce},
+		{"deny", ports.PrivilegePromptDeny},
+	} {
+		m, err := ports.ParsePrivilegePromptMode(tc.raw)
+		if err != nil || m != tc.want || !m.IsValid() || m.IsZero() || m.Effective() != tc.want || m.String() != tc.raw || m.BindingString() != tc.raw {
+			t.Fatalf("ParsePrivilegePromptMode(%q) = (%v, %v)", tc.raw, m, err)
+		}
+		b, err := m.MarshalText()
+		if err != nil || string(b) != tc.raw {
+			t.Fatalf("MarshalText(%v) = (%q, %v)", m, b, err)
+		}
+		var dec ports.PrivilegePromptMode
+		if err := dec.UnmarshalText(b); err != nil || dec != m {
+			t.Fatalf("UnmarshalText(%q) = (%v, %v)", b, dec, err)
+		}
+	}
+}
+
+func assertPrivilegePromptModeRejections(t *testing.T) {
+	t.Helper()
+	for _, bad := range []string{"", "unset", "invalid", "yes", "true", "on_demand"} {
+		if _, err := ports.ParsePrivilegePromptMode(bad); !errors.Is(err, ports.ErrInvalidArgument) {
+			t.Fatalf("ParsePrivilegePromptMode(%q) = %v, 期望 ErrInvalidArgument", bad, err)
+		}
+		dst := ports.PrivilegePromptForce
+		if err := dst.UnmarshalText([]byte(bad)); !errors.Is(err, ports.ErrInvalidArgument) || !dst.IsZero() {
+			t.Fatalf("UnmarshalText(%q) 须失败并重置零值: dst=%v err=%v", bad, dst, err)
+		}
+	}
+}
+
+func TestResolveEffectivePrivilegePasswordRef(t *testing.T) {
+	reqRef, err := secret.ParseRef("vault/req-pass")
+	if err != nil {
+		t.Fatalf("ParseRef(req): %v", err)
+	}
+	nodeRef, err := secret.ParseRef("vault/node-pass")
+	if err != nil {
+		t.Fatalf("ParseRef(node): %v", err)
+	}
+	none := algebraic.None[secret.Ref]()
+	cases := []struct {
+		name string
+		req  algebraic.Option[secret.Ref]
+		mode ports.PrivilegePromptMode
+		node algebraic.Option[secret.Ref]
+		want algebraic.Option[secret.Ref]
+	}{
+		{"RequestWinsOverForceAndNode", algebraic.Some(reqRef), ports.PrivilegePromptForce, algebraic.Some(nodeRef), algebraic.Some(reqRef)},
+		{"RequestWinsOverDeny", algebraic.Some(reqRef), ports.PrivilegePromptDeny, algebraic.Some(nodeRef), algebraic.Some(reqRef)},
+		{"ForceSuppressesNodeRef", none, ports.PrivilegePromptForce, algebraic.Some(nodeRef), none},
+		{"UnsetFallsBackToNodeRef", none, ports.PrivilegePromptUnset, algebraic.Some(nodeRef), algebraic.Some(nodeRef)},
+		{"OnDemandFallsBackToNodeRef", none, ports.PrivilegePromptOnDemand, algebraic.Some(nodeRef), algebraic.Some(nodeRef)},
+		{"DenyStillUsesNodeRef", none, ports.PrivilegePromptDeny, algebraic.Some(nodeRef), algebraic.Some(nodeRef)},
+		{"AllNoneReturnsNone", none, ports.PrivilegePromptOnDemand, none, none},
+	}
+	for _, tc := range cases {
+		got := ports.ResolveEffectivePrivilegePasswordRef(tc.req, tc.mode, tc.node)
+		gotV, gotOK := got.Get()
+		wantV, wantOK := tc.want.Get()
+		if gotOK != wantOK || (gotOK && !gotV.Equal(wantV)) {
+			t.Fatalf("%s: got=(%v,%v), want=(%v,%v)", tc.name, gotV, gotOK, wantV, wantOK)
 		}
 	}
 }
@@ -63,7 +157,59 @@ func TestPrivilegeStreamRequestValidationAndJSON(t *testing.T) {
 		t.Fatalf("NewPrivilegeStreamRequest 失败: %v", err)
 	}
 	assertP1JSONRoundTrip(t, req, ports.PrivilegeStreamRequest.Equal)
+	assertPrivStreamCommandMode(t, user, sftpBin)
 	assertPrivStreamRequestRejections(t, sftpBin)
+}
+
+func assertPrivStreamCommandMode(t *testing.T, user option.Username, sftpBin pathalg.RemotePath) {
+	t.Helper()
+	cmdPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindCommand,
+		Profile: execution.DefaultServerLaunchProfile(),
+		Command: "vim /etc/hosts",
+	})
+	if err != nil {
+		t.Fatalf("NewCommandPlan(command): %v", err)
+	}
+	shProf, err := execution.NewLaunchProfile(execution.LaunchProfileSpec{
+		Dialect:     algebraic.Some(execution.DialectPOSIX),
+		Interpreter: execution.InterpreterSH,
+		Login:       execution.LoginModeInherit,
+	})
+	if err != nil {
+		t.Fatalf("NewLaunchProfile: %v", err)
+	}
+	scriptPlan, err := execution.NewCommandPlan(execution.CommandPlanSpec{
+		Kind:    execution.PlanKindScript,
+		Profile: shProf,
+		Command: "echo hi",
+	})
+	if err != nil {
+		t.Fatalf("NewCommandPlan(script): %v", err)
+	}
+	cmdReq, err := ports.NewPrivilegeStreamRequest(ports.PrivilegeStreamRequestSpec{
+		Method:     ports.PrivilegeMethodSudo,
+		Mode:       ports.PrivilegeStreamModeCommand,
+		TargetUser: algebraic.Some(user),
+		Command:    algebraic.Some(cmdPlan),
+	})
+	if err != nil || !cmdReq.IsValid() || cmdReq.Mode() != ports.PrivilegeStreamModeCommand || cmdReq.Command().IsNone() {
+		t.Fatalf("NewPrivilegeStreamRequest(command) 失败: req=%+v err=%v", cmdReq, err)
+	}
+	assertP1JSONRoundTrip(t, cmdReq, ports.PrivilegeStreamRequest.Equal)
+	var zeroCmd execution.CommandPlan
+	for _, badSpec := range []ports.PrivilegeStreamRequestSpec{
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeCommand},
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeCommand, Command: algebraic.Some(zeroCmd)},
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeCommand, Command: algebraic.Some(scriptPlan)},
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeCommand, Command: algebraic.Some(cmdPlan), SFTPServerPath: algebraic.Some(sftpBin)},
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeInteractiveShell, Command: algebraic.Some(cmdPlan)},
+		{Method: ports.PrivilegeMethodSudo, Mode: ports.PrivilegeStreamModeSFTPServer, Command: algebraic.Some(cmdPlan)},
+	} {
+		if _, err := ports.NewPrivilegeStreamRequest(badSpec); !errors.Is(err, ports.ErrInvalidArgument) {
+			t.Fatalf("非法 Command 模式规格 %+v 应返回 ErrInvalidArgument, 实际=%v", badSpec, err)
+		}
+	}
 }
 
 func assertPrivStreamRequestRejections(t *testing.T, sftpBin pathalg.RemotePath) {

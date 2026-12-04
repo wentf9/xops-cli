@@ -82,7 +82,14 @@ func (s *Session) startClaimedOutputBridges(outTaken, errTaken bool) error {
 		return nil
 	}
 	done := make(chan struct{})
+	// 与 Close() 共享 s.mu 建立严格全序：若 Close 已置位 s.closed 则在启动桥接协程前中止，
+	// 防止 Close() 漏等后发桥接协程导致孤儿泄漏。
 	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		close(done)
+		return ports.ErrClosed
+	}
 	s.bridgesDone = done
 	s.mu.Unlock()
 	var rem atomic.Int32
@@ -184,7 +191,14 @@ func (s *Session) startOutputPumps(targets []outputPumpTarget, maxOutputBytes ui
 	}
 	var budget atomic.Uint64
 	done := make(chan struct{})
+	// 与 Close() 共享 s.mu 建立严格全序：若 Close 已置位 s.closed 则在启动输出泵前中止，
+	// 防止 Close() 漏等后发输出泵导致孤儿泄漏或 Start 在已关闭会话上返回 nil。
 	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		close(done)
+		return ports.ErrClosed
+	}
 	s.pumpsDone = done
 	s.mu.Unlock()
 	var rem atomic.Int32
@@ -238,13 +252,27 @@ func (s *Session) startStdinPump(stdinSrc io.Reader, closeEmptyStdin, inTaken bo
 		return nil
 	}
 	inCtx, cancel := context.WithCancel(context.Background())
+	_, cancelable := stdinSrc.(ports.ContextReader)
+	done := make(chan struct{})
+	// 与 Close() 共享 s.mu 建立严格全序：若 Close 已置位 s.closed 则在启动协程前立即中止，
+	// 防止 Close() 的 closeOnce 漏取消 stdinCancel 导致 ContextReader 读泵孤儿泄漏。
 	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		close(done)
+		cancel()
+		return ports.ErrClosed
+	}
 	s.stdinCancel = cancel
+	s.stdinDone = done
+	s.stdinCancelable = cancelable
 	s.mu.Unlock()
 	if err := s.lifeNursery.Go(func(context.Context) error {
+		defer close(done)
 		defer cancel()
 		return copyStdinToPipe(inCtx, s.stdinPipe, stdinSrc)
 	}); err != nil {
+		close(done)
 		cancel()
 		return ports.ErrClosed
 	}
@@ -287,6 +315,18 @@ func (s *Session) currentPumpsDone() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pumpsDone
+}
+
+func (s *Session) currentStdinDone() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stdinDone
+}
+
+func (s *Session) isStdinCancelable() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stdinCancelable
 }
 
 // copyBoundedOutput 排空远端输出流至 EOF：
@@ -360,12 +400,13 @@ func sliceWithinOutputBudget(data []byte, maxBytes uint64, used *atomic.Uint64, 
 func copyStdinToPipe(ctx context.Context, dst io.WriteCloser, src io.Reader) error {
 	defer func() { _ = dst.Close() }()
 	buf := make([]byte, sessionCopyBufferBytes)
+	cr, _ := src.(ports.ContextReader)
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		n, rErr := src.Read(buf)
-		if n > 0 {
+		n, rErr := readStdinChunk(ctx, src, cr, buf)
+		if n > 0 && ctx.Err() == nil {
 			if _, wErr := dst.Write(buf[:n]); wErr != nil {
 				return nil
 			}
@@ -374,4 +415,11 @@ func copyStdinToPipe(ctx context.Context, dst io.WriteCloser, src io.Reader) err
 			return nil
 		}
 	}
+}
+
+func readStdinChunk(ctx context.Context, src io.Reader, cr ports.ContextReader, buf []byte) (int, error) {
+	if cr != nil {
+		return cr.ReadContext(ctx, buf)
+	}
+	return src.Read(buf)
 }

@@ -22,6 +22,8 @@ xops scp web-01:/srv/backup.tar.gz web-02:/srv/restore/backup.tar.gz
 xops scp --src-privilege sudo --dst-privilege sudo --password-ref offline/fleet-sudo web-01:/etc/app.conf web-02:/etc/app.conf
 
 # 经提权 sftp-server 读写受限路径（非 PTY 限定 sudo 或免密 doas -n，支持 7 路径自动探测或 --sftp-server）
+# --sudo 未显式传 --password-ref 时自动复用目标跳 Vault 登录密码，无凭据时先试免密并在交互终端按需询问
+xops scp --sudo ./nginx.conf web-01:/etc/nginx/nginx.conf
 xops scp --sudo --password-ref offline/web01-sudo ./nginx.conf web-01:/etc/nginx/nginx.conf
 
 # 下载远端文件或目录到本机（默认自动锚定至 ScopedRootFS 沙箱）
@@ -49,6 +51,12 @@ xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release
 | `--expected-digest <sha256>` | 验证内容 SHA-256 摘要，不匹配则失败关闭 |
 | `--sudo` / `--doas` / `--privilege*` / `--sftp-server <abs_path>` | 非 PTY 提权 `sftp-server`（支持 `--password-ref`/`--prompt-password`/`--privilege-user`/`--privilege-non-interactive`；中继另支持 `--src-privilege` / `--dst-privilege`） |
 | `--remember [--alias <name>]` | 单目标传输成功后将已验主机密钥的目标记忆建档为受管节点（零明文密码） |
+
+### 提权口令解析、批量与双端中继契约
+
+- **统一提权口令优先序（单目标 `scp` / 单步 `sftp` / 交互 SFTP Shell 共用）**：未启用 `--privilege-non-interactive` 时，按 `显式 --password-ref > 显式 --prompt-password > 节点/模板 privilege_password_ref > 目标跳 Vault 登录密码自动复用（经 INV-E2 作用域校验，适用于 --sudo / --privilege auto）` 求解（非 PTY SFTP 提权仅支持 `sudo` 与免密 `doas -n`，不支持 `su`）。无可用密码引用时先尝试免密（`NOPASSWD` / root 零弹窗通过），仅当远端确实要求口令（或隐式复用的登录密码被拒绝）且处于交互终端（非 `BatchMode=yes`、非 MCP）时才自动按需弹窗并复用连接池热连接；显式 `--password-ref` / 节点 `privilege_password_ref` 失败及策略/权限硬拒绝（如不在 sudoers）均立即失败关闭、不降级弹窗。
+- **批量多目标上传提权契约**：使用 `--password-ref`、节点 `privilege_password_ref`、自动复用登录密码或 `--privilege-non-interactive` 时，批量 `xops scp` 完整享受 `--concurrency N` 并发度；显式 `--prompt-password`（无 `--password-ref`）一次提示后在主协程单协程顺序上传；未传 `--prompt-password` 的并发批量中，并发阶段先完成免密与已有凭据节点，再将确需交互口令的节点延迟聚合到主协程单次提示并顺序复用热连接重试，严守 `SecretBox` 单协程零逃逸不变量。
+- **双远端流式直转（Relay）确定性 `src -> dst` 顺序**：`xops scp <src>:<path> <dst>:<path>` 在任一端或双端启用提权（含 `--src-privilege` / `--dst-privilege`）时，严格在连接池租约外按 **`src -> dst`** 确定性顺序解析并校验凭据——即使目标端指定了显式强制提示（`--prompt-password`）而源端处于试探轮次，也先探通源端再按需提示目标端，确保双端保序且每端最多弹窗 1 次，进入数据流阶段后不可重试。
 
 ## 2. 单步远端 SFTP 子命令（`xops sftp <op>`）
 
@@ -87,6 +95,8 @@ xops sftp recover --json
 xops sftp recover --prune web-01 <transfer_id>
 ```
 
+> 单步 `xops sftp` 子命令的 `--sudo` / `--doas` / `--privilege*` 完整遵循上文 `xops scp` 统一提权口令优先序：自动复用目标跳经 `INV-E2` 校验的 Vault 登录密码，无可用凭据时先尝试免密，仅在交互终端下按需弹窗并复用连接池热连接（非 TTY、`BatchMode=yes` 与 MCP 恒零弹窗失败关闭）。
+
 ## 3. 交互式 SFTP Shell（`xops sftp <target>`）
 
 直接传入目标主机（可选 `--dir <remote_dir>`、`<target>:<remote_dir>`、`--no-history`、`--no-progress`、`--sudo`/`--doas`/`--privilege*`、`--sftp-server`、`--remember [--alias]`）进入交互式 SFTP Shell：
@@ -94,12 +104,14 @@ xops sftp recover --prune web-01 <transfer_id>
 ```bash
 xops sftp web-01
 xops sftp --dir /srv/app web-01
+xops sftp --sudo web-01:/etc/nginx
 xops sftp --sudo --prompt-password --no-history web-01:/etc/nginx
 ```
 
 ### 纯 Go 行编辑器与交互特性
 
 - **零外部依赖行编辑器**：原生支持 UTF-8 与 CJK 宽字符列宽编辑、Bracketed Paste（粘贴换行绝不自动执行命令）、`Ctrl+R` 反向历史增量检索、命令/远端/本地路径 Tab 补全，以及动态清洗后的 `sftp:<cwd>> ` 提示符。
+- **提权复用与 Tab 补全严格零弹窗**：以 `--sudo` 进入交互式 SFTP Shell 时，常规远端文件操作完整沿用上述提权口令解析策略（自动复用目标跳 `INV-E2` Vault 登录密码、无凭据时免密优先并在交互终端按需询问）；而远端路径 **Tab 补全**恒在退场 raw 模式后的 cooked 终端下**直接复用连接池热连接**并强制 `PrivilegePromptDeny` 零弹窗边界（显式 `--prompt-password` 时直接跳过远端补全；即使隐式登录密码被拒或 Vault 处于锁定态也绝不弹出密码提示），杜绝中断行编辑或击穿连接池。
 - **持久化历史与批处理**：交互模式自动持久化最多 **500 行**历史至 `~/.xops_sftp_history`（`0600`，空格开头行自动忽略不落盘，传入 `--no-history` 可禁用）；非 TTY 管道输入自动以批处理模式运行并遇错即停。
 - **优雅中断与双语**：交互式 SFTP Shell 拒绝 `--json`，自动继承 `--lang <en|zh>` / `XOPS_LANG`；执行慢传输命令时按 `Ctrl+C` 仅取消当前命令并安全返回提示符，同时内置 `stderr` 进度条与目标覆写交互确认（`-f` 可跳过确认）。
 

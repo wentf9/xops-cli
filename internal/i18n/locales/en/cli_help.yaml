@@ -77,7 +77,8 @@ cli.help.ssh: |
     -v, --verbose                    Increase diagnostic verbosity on stderr (-vv / -vvv; --verbose=false resets; overrides earlier -q)
     -q, --quiet                      Quiet mode (suppresses diagnostic output; --quiet=false clears; overrides earlier -v)
     --tun-mode <mode>                TUN forwarding mode: point_to_point (default) | ethernet
-    --sudo / --su / --doas           Elevate privileges (or --privilege <auto|sudo|su|doas|none>)
+    --sudo / --su / --doas           Elevate privileges (or --privilege <auto|sudo|su|doas|none>; optional --privilege-user, --privilege-prompt-pattern)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or fail-fast
     --remember [--alias <name>]      Save verified ad-hoc target as managed node (zero plaintext password)
     --policy <profile>               Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>                   Display language: zh | en
@@ -125,7 +126,7 @@ cli.help.exec: |
     --privilege-user <user>   Target escalation user (e.g. root)
     --privilege-timeout <dur> Single-target privilege escalation timeout (e.g. 30s)
     --password-ref <s/i>      Vault secret reference for privilege password
-    --prompt-password         Prompt interactively for privilege password
+    --prompt-password         Force interactive privilege password prompt (overrides node privilege_password_ref and login-password reuse)
     --policy <profile>        Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>            Display language: zh | en
     --json                    Emit canonical JSON/v2 output
@@ -213,7 +214,8 @@ cli.help.scp: |
     --max-files <n>            Maximum files for recursive transfer
     --max-bytes <n>            Maximum total bytes for transfer
     --expected-digest <sha256> Verify content SHA-256 digest
-    --sudo / --doas / --privilege <mode>  Transfer via privileged sftp-server (optional --sftp-server <path>)
+    --sudo / --doas / --privilege <mode>  Transfer via privileged sftp-server (optional --sftp-server <path>, --privilege-user)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or fail-fast
     --src-privilege <mode> / --dst-privilege <mode>  Per-side privilege mode for remote-to-remote relay
     --remember [--alias <name>]  Save verified ad-hoc target after single-target transfer
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
@@ -246,7 +248,8 @@ cli.help.sftp: |
     --no-history               Disable interactive SFTP shell history persistence
     --no-progress              Disable interactive stderr progress bar rendering for get/put
     --symlink-policy <policy>  Symlink policy for 'sftp write --file': reject | contained_relative | follow_operator_source
-    --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (optional --sftp-server <path>)
+    --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (optional --sftp-server <path>, --privilege-user)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or fail-fast
     --remember [--alias <name>]  Save verified ad-hoc target after successful SFTP operation
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
@@ -377,7 +380,7 @@ cli.help.playbook: |
     --privilege-prompt-pattern <regex>  Custom prompt regex for su/doas (<= 256 bytes)
     --privilege-user <user>    Target privilege escalation user (e.g. root)
     --privilege-password-ref <s/i>  Vault secret reference for privilege password
-    --prompt-privilege-password  Prompt interactively for privilege password
+    --prompt-privilege-password  Force interactive privilege password prompt (overrides node privilege_password_ref and login-password reuse)
     --policy <profile>         Policy profile: direct_operator | strict_operator | strict_agent
     --lang <zh|en>             Display language: zh | en
     --json                     Emit canonical JSON/v2 report

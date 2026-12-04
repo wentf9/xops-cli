@@ -3,7 +3,6 @@ package automation
 import (
 	"context"
 	"errors"
-	"slices"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -189,7 +188,7 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 	callerHasInc := autoplan.HasCallerSelectionInclusion(in.selection)
 	if !callerHasInc {
 		if outerSel, hasOuter := in.selector.Get(); hasOuter {
-			explicit = filterExplicitByOuterSelector(explicit, outerSel)
+			explicit = autoplan.FilterTargetsBySelector(explicit, outerSel, targetNodeFilterMeta)
 		}
 	}
 	survivingExplicit, err := filterExplicitTargetsWithSelection(ctx, explicit, merged)
@@ -204,17 +203,13 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 		}
 		survivingInv = invTargets
 	}
-	return mergeDeduplicatedTargets(survivingExplicit, survivingInv)
+	return autoplan.MergeDeduplicatedTargets(survivingExplicit, survivingInv, targetNodeID)
 }
 
-func filterExplicitByOuterSelector(explicit []TargetNode, outerSel playbook.TargetSelector) []TargetNode {
-	out := make([]TargetNode, 0, len(explicit))
-	for _, t := range explicit {
-		if outerSel.MatchesNodeWithAliases(t.nodeID, t.aliases, t.tags) {
-			out = append(out, t)
-		}
-	}
-	return out
+func targetNodeID(t TargetNode) inventory.NodeID { return t.nodeID }
+
+func targetNodeFilterMeta(t TargetNode) (inventory.NodeID, []inventory.Alias, []inventory.Tag) {
+	return t.nodeID, t.aliases, t.tags
 }
 
 func (s *Service) resolveTargetsViaInventorySelection(ctx context.Context, req resolver.SelectionRequest, opts targetResolveOpts) ([]TargetNode, error) {
@@ -275,25 +270,6 @@ func filterExplicitTargetsWithSelection(ctx context.Context, explicit []TargetNo
 			out = append(out, t)
 		}
 	}
-	return out, nil
-}
-
-func mergeDeduplicatedTargets(a, b []TargetNode) ([]TargetNode, error) {
-	seen := make(map[inventory.NodeID]bool, len(a)+len(b))
-	out := make([]TargetNode, 0, len(a)+len(b))
-	for _, group := range [2][]TargetNode{a, b} {
-		for _, t := range group {
-			if seen[t.nodeID] {
-				continue
-			}
-			seen[t.nodeID] = true
-			out = append(out, t)
-		}
-	}
-	if len(out) == 0 {
-		return nil, ErrNoTargets
-	}
-	slices.SortFunc(out, func(x, y TargetNode) int { return x.nodeID.Compare(y.nodeID) })
 	return out, nil
 }
 
@@ -371,10 +347,10 @@ func (s *Service) resolveTargetsWithPolicy(
 	if err != nil {
 		return nil, err
 	}
-	// 显式 targets 未经 sel 筛选，需在 filterAndSortTargets 施加 sel 过滤；
+	// 显式 targets 未经 sel 筛选，需在 FilterAndSortTargets 施加 sel 过滤；
 	// 来自库存选择器的候选集已由 resolveTargetsViaInventorySelection 完成权威 sel 求值（含 Host 别名解析、Profile.Tags 与 sel 排除），不再二次反杀。
 	applySelFilter := hasSel && len(explicit) > 0
-	return filterAndSortTargets(candidates, sel, applySelFilter, exNodes, exTags)
+	return autoplan.FilterAndSortTargets(candidates, sel, applySelFilter, exNodes, exTags, targetNodeFilterMeta)
 }
 
 func (s *Service) gatherCandidateTargets(
@@ -395,21 +371,6 @@ func (s *Service) gatherCandidateTargets(
 	}
 	selReq := autoplan.SelectionRequestFromSelector(sel, cliOpts, exNodes, exTags, opts.allowDNS, opts.allowAdHocRules)
 	return s.resolveTargetsViaInventorySelection(ctx, selReq, opts)
-}
-
-func aliasesInNodeIDs(aliases []inventory.Alias, ids []inventory.NodeID) bool {
-	if len(aliases) == 0 || len(ids) == 0 {
-		return false
-	}
-	for _, a := range aliases {
-		aStr := a.String()
-		for _, id := range ids {
-			if id.String() == aStr {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func targetHasForwardAgent(resolved ucinv.ResolvedTarget) bool {
@@ -438,31 +399,4 @@ func (s *Service) canonicalizeNodeRemotePaths(ctx context.Context, connPlan plan
 		}
 		return nil
 	})
-}
-
-func filterAndSortTargets(candidates []TargetNode, sel playbook.TargetSelector, hasSel bool, exNodes []inventory.NodeID, exTags []inventory.Tag) ([]TargetNode, error) {
-	seen := make(map[inventory.NodeID]bool, len(candidates))
-	out := make([]TargetNode, 0, len(candidates))
-	for _, t := range candidates {
-		if seen[t.nodeID] {
-			return nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoDupTargetNode, domi18n.BoundStr("node", t.nodeID.String()))
-		}
-		seen[t.nodeID] = true
-		if (hasSel && !sel.MatchesNodeWithAliases(t.nodeID, t.aliases, t.tags)) || isTargetNodeExcluded(t, exNodes, exTags) {
-			continue
-		}
-		out = append(out, t)
-	}
-	if len(out) == 0 {
-		return nil, ErrNoTargets
-	}
-	slices.SortFunc(out, func(a, b TargetNode) int { return a.nodeID.Compare(b.nodeID) })
-	return out, nil
-}
-
-func isTargetNodeExcluded(t TargetNode, exNodes []inventory.NodeID, exTags []inventory.Tag) bool {
-	if autoplan.IsNodeExcluded(t.nodeID, t.tags, exNodes, exTags) {
-		return true
-	}
-	return aliasesInNodeIDs(t.aliases, exNodes)
 }

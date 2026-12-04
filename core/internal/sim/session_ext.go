@@ -7,6 +7,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/internal/sim/memtree"
 	"github.com/wentf9/xops-cli/core/internal/sim/simports"
@@ -134,14 +135,14 @@ func verifySimPrivPassword(
 		return nil
 	}
 	if nonInteractive || password == nil {
-		return ports.ErrAuthFailed
+		return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivPasswordRequired)
 	}
 	gotHash, err := hashSecretBox(password)
 	if err != nil {
 		return err
 	}
 	if subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) != 1 {
-		return ports.ErrAuthFailed
+		return domi18n.EF(ports.ErrAuthFailed, domi18n.KeyPrivAuthRejected)
 	}
 	return nil
 }

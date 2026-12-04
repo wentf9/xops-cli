@@ -3,10 +3,12 @@ package autoplan
 import (
 	"context"
 	"io"
+	"io/fs"
 	"maps"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -198,4 +200,42 @@ func (l LocalSourceLoader) readLocalSourceBounded(ctx context.Context, src patha
 		return rErr
 	})
 	return data, err
+}
+
+// WriteBatchNodeOutputs 在配置了 ScopedRootFS 输出目录时将单节点 stdout/stderr 原子落盘，
+// 文件名加固定非保留前缀 "node-" 以防合法 NodeID（如 con/nul/aux/com1）触发 Windows 保留设备名拒绝。
+func WriteBatchNodeOutputs(
+	scopedFS ports.ScopedRootFS,
+	outDirOpt algebraic.Option[pathalg.LocalDir],
+	perm fs.FileMode,
+	nodeID inventory.NodeID,
+	stdout, stderr []byte,
+) (algebraic.Option[pathalg.LocalRootedDest], algebraic.Option[pathalg.LocalRootedDest], error) {
+	noneDest := algebraic.None[pathalg.LocalRootedDest]()
+	outDir, hasOut := outDirOpt.Get()
+	if !hasOut {
+		return noneDest, noneDest, nil
+	}
+	outDest, e1 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stdout.log")
+	errDest, e2 := pathalg.ParseLocalRootedDest("node-" + nodeID.String() + ".stderr.log")
+	if err := FirstErr(e1, e2); err != nil {
+		return noneDest, noneDest, err
+	}
+	writeBytes := func(w io.Writer, data []byte) error {
+		if len(data) == 0 {
+			return nil
+		}
+		_, err := w.Write(data)
+		return err
+	}
+	err := scopedFS.WithRoot(outDir, func(root ports.RootHandle) error {
+		if wErr := root.AtomicReplace(outDest, perm, func(w io.Writer) error { return writeBytes(w, stdout) }); wErr != nil {
+			return wErr
+		}
+		return root.AtomicReplace(errDest, perm, func(w io.Writer) error { return writeBytes(w, stderr) })
+	})
+	if err != nil {
+		return noneDest, noneDest, err
+	}
+	return algebraic.Some(outDest), algebraic.Some(errDest), nil
 }

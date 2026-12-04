@@ -29,7 +29,7 @@ func (s *Service) ExecLocalCommandInShell(ctx context.Context, req LocalShellCom
 	if err != nil {
 		return sessplan.ZeroVal[ports.ProcessResult](), err
 	}
-	gateReq, err := buildLocalShellGateReq(req, lcPlan, nodeID)
+	gateReq, err := sessplan.BuildLocalShellGateReq(lcPlan, nodeID, req.Risk, req.Approval, req.OperationStream)
 	if err != nil {
 		return sessplan.ZeroVal[ports.ProcessResult](), err
 	}
@@ -72,36 +72,6 @@ func (s *Service) prepareLocalShellCommandCall(ctx context.Context, req LocalShe
 		nodeID = "local"
 	}
 	return lcPlan, nodeID, nil
-}
-
-func buildLocalShellGateReq(req LocalShellCommandRequest, lcPlan sessplan.LocalShellCommandPlan, nodeID string) (gate.GateRequest[security.CapExecute], error) {
-	params := map[string]string{"local_command_exec": lcPlan.FrozenExecPath}
-	var paths []string
-	if wd, ok := lcPlan.WorkDir.Get(); ok && wd.IsValid() {
-		params["work_dir"] = wd.String()
-		paths = []string{wd.String()}
-	}
-	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
-		Capability:     security.CapabilityExecute,
-		Tool:           "sftpshell",
-		Action:         "local_shell_command",
-		NodeID:         nodeID,
-		CanonicalPaths: paths,
-		CommandDigest:  algebraic.Some(lcPlan.BindingDigest),
-		Parameters:     params,
-	})
-	if err != nil {
-		return sessplan.ZeroVal[gate.GateRequest[security.CapExecute]](), err
-	}
-	return gate.NewGateRequest[security.CapExecute](gate.GateRequestSpec[security.CapExecute]{
-		Binding:         binding,
-		Risk:            security.RiskDangerous.Join(req.Risk.OrElse(security.RiskSafe)),
-		ScopeSummary:    "local_shell_command " + lcPlan.FrozenExecPath,
-		Paths:           paths,
-		CommandTexts:    lcPlan.CheckTexts,
-		Approval:        req.Approval,
-		OperationStream: req.OperationStream,
-	})
 }
 
 func (s *Service) runAuthorizedLocalShellCommand(authCtx context.Context, req LocalShellCommandRequest, lcPlan sessplan.LocalShellCommandPlan) (ports.ProcessResult, error) {

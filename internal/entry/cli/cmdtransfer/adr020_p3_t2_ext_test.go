@@ -271,9 +271,23 @@ func TestRunSCP_P3BatchUploadAndRemoteRelay(t *testing.T) {
 	}
 
 	// 2) 双远端直转（relay）+ --src-privilege / --dst-privilege + progressui
+	assertRemoteRelayPrivilege(t)
+
+	// 3) 批量 scp 与双远端 relay 透传 --prompt-password -> PrivilegePromptForce（批量 concurrency>1 同步提示顺序执行）。
+	assertBatchAndRelayPromptMode(t, stub.nodes)
+
+	// 非中继路径传入 --src-privilege / --dst-privilege 必须拒载
+	rtBadRelay, _, _ := newP3TransferRuntime(&p3TransferStub{}, false)
+	if c := cmdtransfer.RunSCP(context.Background(), rtBadRelay, []string{"--src-privilege", "sudo", "/tmp/a", "web:/tmp/a"}); c != clikit.ExitUsage {
+		t.Fatalf("非中继路径 --src-privilege 应返回 ExitUsage，实际=%d", c)
+	}
+}
+
+func assertRemoteRelayPrivilege(t *testing.T) {
+	t.Helper()
 	stubRelay := &p3TransferStub{emitProgress: true}
 	rtRelay, outRelay, errRelay := newP3TransferRuntime(stubRelay, true)
-	code = cmdtransfer.RunSCP(context.Background(), rtRelay, []string{
+	code := cmdtransfer.RunSCP(context.Background(), rtRelay, []string{
 		"--src-privilege", "sudo", "--dst-privilege", "doas", "--non-interactive",
 		"--sftp-server", "/usr/libexec/sftp-server",
 		"host-a:/var/log/a.log", "host-b:/tmp/a.log",
@@ -289,14 +303,39 @@ func TestRunSCP_P3BatchUploadAndRemoteRelay(t *testing.T) {
 	if !okS || srcPol.Method() != inventory.PrivilegePolicySudo || !okD || dstPol.Method() != inventory.PrivilegePolicyDoas || !dstPol.NonInteractive() {
 		t.Fatalf("relay 提权失配: src=(%v,%v) dst=(%v,%v)", okS, srcPol, okD, dstPol)
 	}
+	if stubRelay.lastRelayReq.SrcPrivilege.PromptMode != engine.PrivilegePromptUnset || stubRelay.lastRelayReq.DstPrivilege.PromptMode != engine.PrivilegePromptUnset {
+		t.Fatalf("relay 未传 --prompt-password 时 PromptMode 应为 Unset: src=%v dst=%v",
+			stubRelay.lastRelayReq.SrcPrivilege.PromptMode, stubRelay.lastRelayReq.DstPrivilege.PromptMode)
+	}
 	if !strings.Contains(errRelay.String(), "100%") || strings.Contains(outRelay.String(), "\x1b[K") {
 		t.Fatalf("relay 进度条应仅输出至 stderr: stderr=%q stdout=%q", errRelay.String(), outRelay.String())
 	}
+}
 
-	// 非中继路径传入 --src-privilege / --dst-privilege 必须拒载
-	rtBadRelay, _, _ := newP3TransferRuntime(&p3TransferStub{}, false)
-	if c := cmdtransfer.RunSCP(context.Background(), rtBadRelay, []string{"--src-privilege", "sudo", "/tmp/a", "web:/tmp/a"}); c != clikit.ExitUsage {
-		t.Fatalf("非中继路径 --src-privilege 应返回 ExitUsage，实际=%d", c)
+func assertBatchAndRelayPromptMode(t *testing.T, nodes []inventory.Node) {
+	t.Helper()
+	stubBatchPrompt := &p3TransferStub{nodes: nodes}
+	rtBatchPrompt, _, errBatchPrompt := newP3TransferRuntime(stubBatchPrompt, false)
+	if c := cmdtransfer.RunSCP(context.Background(), rtBatchPrompt, []string{
+		"--nodes", "web-1,web-2", "--sudo", "--prompt-password", "--concurrency", "3", "/tmp/app.bin", "/srv/app.bin",
+	}); c != clikit.ExitOK {
+		t.Fatalf("批量 scp --prompt-password 失败: code=%d stderr=%q", c, errBatchPrompt.String())
+	}
+	if stubBatchPrompt.lastBatchReq.Privilege.PromptMode != engine.PrivilegePromptForce || errBatchPrompt.Len() == 0 {
+		t.Fatalf("批量 scp --prompt-password 失配: mode=%v stderr=%q", stubBatchPrompt.lastBatchReq.Privilege.PromptMode, errBatchPrompt.String())
+	}
+	stubRelayPrompt := &p3TransferStub{}
+	rtRelayPrompt, _, errRelayPrompt := newP3TransferRuntime(stubRelayPrompt, false)
+	if c := cmdtransfer.RunSCP(context.Background(), rtRelayPrompt, []string{
+		"--src-privilege", "sudo", "--dst-privilege", "sudo", "--prompt-password",
+		"host-a:/var/log/a.log", "host-b:/tmp/a.log",
+	}); c != clikit.ExitOK {
+		t.Fatalf("relay --prompt-password 失败: code=%d stderr=%q", c, errRelayPrompt.String())
+	}
+	if stubRelayPrompt.lastRelayReq.SrcPrivilege.PromptMode != engine.PrivilegePromptForce ||
+		stubRelayPrompt.lastRelayReq.DstPrivilege.PromptMode != engine.PrivilegePromptForce {
+		t.Fatalf("relay --prompt-password 应投影为 PrivilegePromptForce: src=%v dst=%v",
+			stubRelayPrompt.lastRelayReq.SrcPrivilege.PromptMode, stubRelayPrompt.lastRelayReq.DstPrivilege.PromptMode)
 	}
 }
 
