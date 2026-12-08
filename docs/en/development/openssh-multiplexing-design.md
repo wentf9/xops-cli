@@ -35,7 +35,7 @@ To ensure deep interoperability with modern DevOps ecosystems (including Ansible
 | :--- | :--- |
 | OpenSSH `PROTOCOL.mux` version 4 binary wire encoding/decoding | Supporting deprecated protocol versions 1–3 |
 | Full support in `xops ssh` for `-M` (single master), `-M -M` (confirmation master), `-S`, `-o`, and `-O` | Providing simulated sockets on legacy Windows versions lacking `AF_UNIX` (prior to Windows 10 1803) |
-| `-O` control commands: `check`, `exit`, `stop`, `forward`, `cancel`, `proxy`, `conninfo`, `channels` | Supporting stateless control commands without an active master process |
+| `-O` control commands: `check`, `exit`, `stop`, `forward`, `cancel`, `proxy`, `proxy-stream`, `conninfo`, `channels` | Supporting stateless control commands without an active master process |
 | `ControlMaster` modes: `no`, `yes`, `ask`, `auto`, `autoask` | Bypassing local OS file permissions to create world-writable sockets |
 | `ControlPath` token expansion: `%%`, `%h`, `%p`, `%r`, `%n`, `%u`, `%l`, `%L`, `%i`, `%d`, `%j`, `%C` (SHA-1 hash), `~`, and `${ENV}` | Allowing unchecked paths that exceed OS `sockaddr_un` limits (108/104 bytes) |
 | `ControlPersist` support: `no`, `yes`/`0` (indefinite), duration syntax (`10m`, `1h`, `600s`, `1d`, `1w`), and idle timeout termination | Guaranteeing socket survival across kernel OOM kills or host power loss |
@@ -61,10 +61,10 @@ flowchart TD
     end
 
     subgraph ConfigAdapter["pkg/adapter/ & pkg/config/ (Resolution & Configuration)"]
-        Adapter["pkg/adapter/ssh_adapter.go\n(ResolveControl: 4-Tier Precedence)"]
+        Adapter["pkg/adapter/ssh_adapter.go & policy_solver.go\n(4-Tier Policy & Proxy/Control Resolution)"]
         CfgRepo["pkg/config/repository.go\n(Configuration Snapshot)"]
-        OpenSSHParser["pkg/config/openssh.go\n(Parse ControlMaster/Path/Persist)"]
-        Models["pkg/models/types.go & pkg/config/schema_v2.go\n(Node.Control, Schema V2 CAS Hash)"]
+        OpenSSHParser["pkg/config/openssh.go & openssh_parser.go\n(Parse OpenSSH Config & SSHOptions)"]
+        Models["pkg/models/types.go & pkg/config/schema_v2.go\n(Node.SSHOptions, Schema V2 CAS Hash)"]
     end
 
     subgraph EnvDiscovery["internal/sshenv/ (Host Context)"]
@@ -77,9 +77,12 @@ flowchart TD
         MuxProto["core/ssh/mux_protocol.go\n(PROTOCOL.mux v4 Framing & Codecs)"]
         MuxClient["core/ssh/mux_client.go\n(DialMuxClient, AliveCheck, Proxy, Forward)"]
         MuxProxy["core/ssh/mux_proxy_conn.go\n(muxProxySSHConn -> cryptoSSH.Conn)"]
-        MuxServer["core/ssh/mux_server.go\n(MuxServer, IdleTimer, PeerUID, Dispatcher)"]
+        MuxServer["core/ssh/mux_server.go\n(MuxServer, muxPhase FSM, Dispatcher)"]
+        MuxFwdTable["core/ssh/mux_forward_table.go\n(muxForwardTable, Forward Lifecycle & Barriers)"]
+        MuxRelay["core/ssh/mux_proxy_relay.go\n(proxySessionState, Packet & Flow Relay)"]
         MuxUnix["core/ssh/mux_rights_unix.go\n(bindAndLinkSocket, SCM_RIGHTS, SO_PEERCRED)"]
-        MuxOther["core/ssh/mux_rights_other.go\n(Windows AF_UNIX Direct Bind)"]
+        MuxWindows["core/ssh/mux_rights_windows.go\n(Windows AF_UNIX Direct Bind)"]
+        MuxOther["core/ssh/mux_rights_other.go\n(Unsupported Platform Fail-Closed Stub)"]
     end
 
     SSHCmd --> SSHFlag
@@ -103,6 +106,7 @@ flowchart TD
     Connector --> MuxServer
     MuxServer --> MuxProto
     MuxServer --> MuxUnix
+    MuxServer --> MuxWindows
     MuxServer --> MuxOther
     MuxClient --> MuxProto
     MuxClient --> MuxProxy
@@ -262,7 +266,7 @@ For internal CLI sessions (`ssh`, `scp`, `sftp`, `exec`, `play`), `xops-cli` pri
    }
    ```
 6. The client constructs `*cryptoSSH.Client` using `cryptoSSH.NewClient(proxyConn, chans, reqs)`. This client is completely transparent to upper-layer services (SFTP subsystem clients, interactive PTY requests, environment variable passing, probe dialect caches) with zero feature degradation.
-7. **Flow control and channel ordering** (`core/ssh/mux_server.go:proxySessionState`):
+7. **Flow control and channel ordering** (`core/ssh/mux_proxy_relay.go:proxySessionState`):
    - The master-to-client direction honours the receive window and maximum packet size the client advertised in its channel open. Every data packet reserves its exact size through `clientFlowWindow.reserve` first and the credit is refunded by `SSH_MSG_CHANNEL_WINDOW_ADJUST`. Ignoring the window makes `x/crypto` fail the whole multiplexed connection with `ssh: remote side wrote too much` once 2 MiB is outstanding, which large downloads and high-throughput commands would hit.
    - The client-to-master direction never blocks the read loop: client data is queued per channel (`orderedQueue`) and written to the remote channel by a dedicated relay goroutine, which credits the client window only after the write succeeded. Relaying inline would let one channel whose remote end stopped reading stdin stall the shared read loop, and with it every other channel on the master (including `-O` queries and new sessions).
    - Global requests (`tcpip-forward`, keepalive probes) also go through one ordered worker: RFC 4254 global replies carry no request ID, so concurrent replies would be paired with the wrong request.
@@ -276,7 +280,7 @@ To maintain full compatibility with system-native `/usr/bin/ssh` connecting to a
 - **Descriptor receive contract**: OpenSSH's `mm_send_fd` transmits one descriptor per control message, so `recvFDs` accumulates until the request is satisfied instead of assuming one `recvmsg` carries them all. Receiving is bounded (5s, `passengerFDReceiveTimeout`), every descriptor is marked `FD_CLOEXEC` immediately, and descriptors beyond the requested count are closed rather than handed to the caller.
 - **Single ownership**: `recvFiles` hands each descriptor to an `*os.File` and only `File.Close()` may release it afterwards. A handler must never `unix.Close` the same descriptor number again: the second close can hit an unrelated descriptor a concurrent goroutine has since reused. `MUX_C_NEW_STDIO_FWD` returns only after both copy directions exit, so deferred cleanup cannot race an in-flight write.
 - **`MUX_C_NEW_STDIO_FWD`**: Encodes `connect_port` as `uint32` per `PROTOCOL.mux` v4; receives 2 file descriptors (stdin and stdout), establishing bidirectional streaming over `Client.Dial("tcp", host:port)` and calling `CloseWrite()` on local stdin EOF while draining remote output.
-- **Cross-Platform Fallback**: On Windows (`core/ssh/mux_rights_other.go`), because Winsock `AF_UNIX` does not support Unix file descriptor passing (`SCM_RIGHTS`), passenger requests are rejected with a clear diagnostic directing clients to use `MUX_C_PROXY`.
+- **Cross-Platform Fallback**: On Windows (`core/ssh/mux_rights_windows.go`), because Winsock `AF_UNIX` does not support Unix file descriptor passing (`SCM_RIGHTS`), passenger requests are rejected with a clear diagnostic directing clients to use `MUX_C_PROXY`; platforms other than Linux/macOS/FreeBSD/Windows (`!linux && !darwin && !freebsd && !windows`) fail closed via the stub in `core/ssh/mux_rights_other.go`.
 
 ### 3.4 Resource Limits & DOS Defense
 
@@ -315,8 +319,10 @@ Even with `0600` file permissions, local root or users with elevated capabilitie
 - **Linux** (`mux_peer_linux.go`): Queries peer credentials via `unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)`.
 - **macOS / FreeBSD** (`mux_peer_darwin.go` / `mux_peer_freebsd.go`): Queries peer credentials via `unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)`.
 - **Validation**: The master verifies that the peer UID matches the expected local user UID. Any mismatch causes immediate connection termination with an audit entry and `ErrUnauthorizedPeer`.
-- **Client-side parity**: `DialMuxClient` / `DialMuxProxyStream` / `DialControlProxy` run the same `checkPeerUID` before the handshake and require the master endpoint to belong to the effective local UID (default `localPeerUID()`) or `0` (root). Without it, any local user could win the race for a socket path in a shared directory such as `/tmp` and impersonate the master to collect commands, privilege passwords, and transferred data. `WithExpectedPeerUID` only changes the expectation and can never disable the check: `0` means "expect root", so a client running as root also rejects a socket planted by another user (treating `0` as "skip the check" allowed exactly that hijack). Only platforms without peer credentials (Windows) make `checkPeerUID` a no-op.
-- **Windows** (`mux_rights_other.go`): Because Windows AF_UNIX relies on NTFS security descriptors (DACLs) and lacks `SO_PEERCRED`, `localPeerUID()` returns `0` and peer UID checks are safely bypassed on this platform.
+- **Client-side parity**: `DialMuxClient` / `DialMuxProxyStream` / `DialControlProxy` run the same `checkPeerUID` before the handshake, requiring the master endpoint to belong to the effective local UID (default `localPeerUID()`) or `0` (root) on Unix, and verifying the peer process token user SID equals the current user on Windows. Without it, any local user could win the race for a socket path in a shared directory such as `/tmp` and impersonate the master to collect commands, privilege passwords, and transferred data. `WithExpectedPeerUID` only changes the expectation and can never disable the check: `0` means "expect root", so a client running as root also rejects a socket planted by another user (treating `0` as "skip the check" allowed exactly that hijack).
+- **Windows** (`mux_rights_windows.go` + `core/winsec`):
+  - **Directory & Socket NTFS DACLs**: `bindAndLinkSocket` enforces the `sockaddr_un` path-length bound first, then delegates to `fsx.BindSocketSlot` (`core/fsx/fsx_windows.go`), which calls `winsec.EnsureOwnerOnlyDirectory` to create missing control directories with a protected DACL (`SE_DACL_PROTECTED`, granting `GENERIC_ALL` exclusively to the current user SID and `SYSTEM`). Pre-existing directories are verified as real non-reparse directories owned by a trusted principal with a strictly owner-only DACL (rejecting any non-zero access bit for untrusted principals); non-compliant directories fail closed with `ErrInsecureControlDir` without mutating existing permissions. After binding the socket under the directory lock, handle-based `winsec.HardenSocketOwnerOnlyByHandle` (`SetSecurityInfo`) applies a protected owner-only DACL and `winsec.VerifyOwnerOnlySocketByHandle` (`GetSecurityInfo`) verifies it as defense-in-depth without path-based TOCTOU races.
+  - **Bidirectional Peer SID Verification**: `checkPeerUID` queries the connected `AF_UNIX` peer PID via `WSAIoctl(SIO_AF_UNIX_GETPEERPID)` and verifies via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `OpenProcessToken` + `TokenUser` that the peer's user SID equals the current user's SID. Any failure fails closed with `ErrUnauthorizedPeer`, and an unsupported IOCTL on older Windows builds additionally wraps `ErrUnsupportedMuxPlatform` (a narrow PID-reuse race exists if the peer exits before `OpenProcess`, though any reusing process must still belong to the same user). Platforms other than Linux/macOS/FreeBSD/Windows (`!linux && !darwin && !freebsd && !windows`) fail closed via `mux_rights_other.go`.
 - **Master-side default**: `StartMuxServer` falls back to `localPeerUID()` (the effective UID on Unix) when `Environment.LocalUID` is missing or unparseable, so a host that forgets to inject its context can never silently disable the master-side credential check; an explicit `LocalUID` still wins. `Connector` derives its client-side expectation from the same `expectedPeerUIDFromEnvironment`, so both ends agree even when a host injects a UID that differs from the effective one (containers).
 
 ### 4.4 Stale Socket Detection and Safe Unlinking
@@ -331,7 +337,7 @@ If a prior master crashed abnormally (`kill -9` or power failure), an inactive s
 
 ### 5.1 4-Tier Resolution Precedence
 
-`pkg/adapter/ssh_adapter.go:ResolveSSHOptions` (and `ResolveControl` derived from it) evaluates OpenSSH client options and multiplexing configurations strictly according to the following precedence:
+`pkg/adapter/policy_solver.go:Resolve` (producing an immutable `EffectivePolicy`) evaluates OpenSSH client options and multiplexing configurations strictly according to the following precedence:
 
 $$\text{Tier 1 (CLI Session Overrides)} > \text{Tier 2 (Node Config)} > \text{Tier 3 (Global Defaults)} > \text{Tier 4 (OpenSSH Config)}$$
 
@@ -407,15 +413,18 @@ nodes:
       tcp_keep_alive: "yes"
 ```
 
-- **Supported OpenSSH Options Registry (`core/ssh/ssh_options.go`, 19 options isolated by `OptionClass`)**:
+- **Supported OpenSSH Options Registry (`core/ssh/ssh_options.go`, 53 options across 7 `OptionClass` categories resolved by `pkg/adapter/policy_solver.go`)**:
   - **Multiplexing (`OptionClassMux`)**: `control_master` (`ControlMaster`), `control_path` (`ControlPath`), `control_persist` (`ControlPersist`)
-  - **Transport & Algorithms (`OptionClassTransport`)**: `connect_timeout` (`ConnectTimeout`), `server_alive_interval` (`ServerAliveInterval`), `server_alive_count_max` (`ServerAliveCountMax`), `tcp_keep_alive` (`TCPKeepAlive`), `host_key_algorithms` (`HostKeyAlgorithms`), `ciphers` (`Ciphers`), `macs` (`MACs`), `kex_algorithms` (`KexAlgorithms`; all supporting full list, `+` append, `^` prepend, and `-` remove modifiers)
-  - **Authentication Control (`OptionClassAuth`)**: `pubkey_authentication` (`PubkeyAuthentication`), `password_authentication` (`PasswordAuthentication`), `kbd_interactive_authentication` (`KbdInteractiveAuthentication` / `ChallengeResponseAuthentication`), `identities_only` (`IdentitiesOnly`), `preferred_authentications` (`PreferredAuthentications`), `batch_mode` (`BatchMode`)
-  - **Host Key Trust (`OptionClassTrust`)**: `strict_host_key_checking` (`StrictHostKeyChecking`: `yes`/`ask`/`accept-new`/`no`/`off`), `user_known_hosts_file` (`UserKnownHostsFile`)
+  - **Transport & Algorithms (`OptionClassTransport`)**: `address_family` (`AddressFamily`), `connect_timeout` (`ConnectTimeout`), `server_alive_interval` (`ServerAliveInterval`), `server_alive_count_max` (`ServerAliveCountMax`), `tcp_keep_alive` (`TCPKeepAlive`), `canonicalize_hostname` (`CanonicalizeHostname`), `canonical_domains` (`CanonicalDomains`), `canonicalize_max_dots` (`CanonicalizeMaxDots`), `canonicalize_fallback_local` (`CanonicalizeFallbackLocal`), `canonicalize_permitted_cnames` (`CanonicalizePermittedCNAMEs`), `host_key_algorithms` (`HostKeyAlgorithms`), `ciphers` (`Ciphers`), `macs` (`MACs`), `kex_algorithms` (`KexAlgorithms`) (algorithm lists support full replacement, `+` append, `^` prepend, and `-` remove modifiers)
+  - **Authentication Control (`OptionClassAuth`)**: `identity_file` (`IdentityFile`), `certificate_file` (`CertificateFile`), `identity_agent` (`IdentityAgent`), `pubkey_authentication` (`PubkeyAuthentication`), `password_authentication` (`PasswordAuthentication`), `kbd_interactive_authentication` (`KbdInteractiveAuthentication` / `ChallengeResponseAuthentication`), `identities_only` (`IdentitiesOnly`), `preferred_authentications` (`PreferredAuthentications`), `batch_mode` (`BatchMode`)
+  - **Host Key Trust (`OptionClassTrust`)**: `strict_host_key_checking` (`StrictHostKeyChecking`: `yes`/`ask`/`accept-new`/`no`/`off`), `user_known_hosts_file` (`UserKnownHostsFile`), `global_known_hosts_file` (`GlobalKnownHostsFile`), `hash_known_hosts` (`HashKnownHosts`), `verify_host_key_dns` (`VerifyHostKeyDNS`)
+  - **Forwarding (`OptionClassForward`)**: `exit_on_forward_failure` (`ExitOnForwardFailure`), `clear_all_forwardings` (`ClearAllForwardings`), `forward_agent` (`ForwardAgent`), `gateway_ports` (`GatewayPorts`), `stream_local_bind_unlink` (`StreamLocalBindUnlink`), `stream_local_bind_mask` (`StreamLocalBindMask`), `tunnel` (`Tunnel`), `tunnel_device` (`TunnelDevice`), `local_forward` (`LocalForward`), `remote_forward` (`RemoteForward`), `dynamic_forward` (`DynamicForward`)
+  - **Session Behavior (`OptionClassSession`)**: `fork_after_authentication` (`ForkAfterAuthentication`), `stdin_null` (`StdinNull`), `session_type` (`SessionType`), `request_tty` (`RequestTTY`), `send_env` (`SendEnv`), `set_env` (`SetEnv`), `remote_command` (`RemoteCommand`), `escape_char` (`EscapeChar`)
+  - **Local Command Execution (`OptionClassLocalExec`)**: `proxy_command` (`ProxyCommand`), `local_command` (`LocalCommand`), `permit_local_command` (`PermitLocalCommand`)
 - **Trust & Inheritance Boundaries**:
-  - `OptionClassTrust` options are **never inherited from `~/.ssh/config` (Tier 4)**; they are accepted only from CLI `-o` (Tier 1) and explicit `xops` configuration (Tier 2 / Tier 3). When a remote host key has changed (`known_hosts` mismatch) and `StrictHostKeyChecking=no` is explicitly set, XOps follows OpenSSH native semantics by disabling password and keyboard-interactive authentication (allowing only public-key authentication) to prevent credential disclosure.
-  - Managed `xops` nodes only inherit `OptionClassMux` and `OptionClassTransport` from Tier 4 (`~/.ssh/config`), and `ParseOpenSSHHosts` persists only those two classes when importing nodes.
-  - MCP Host and credential-verification paths pass `WithHostTrustOverrides(false)` and `WithControlMultiplexing(false)`, stripping `OptionClassTrust` and `OptionClassMux` to preserve fail-closed host key verification.
+  - Security-sensitive `OptionClassTrust` directives (`StrictHostKeyChecking`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `VerifyHostKeyDNS`) are **never inherited from `~/.ssh/config` (Tier 4)**; they are accepted only from CLI `-o` (Tier 1) and explicit `xops` configuration (Tier 2 / Tier 3). Only `HashKnownHosts=yes` (`yes`/`true`) supports one-way Tier-4 hardening inheritance. When a remote host key has changed (`known_hosts` mismatch) and `StrictHostKeyChecking=no` is explicitly set, XOps follows OpenSSH native semantics by disabling password and keyboard-interactive authentication (allowing only public-key authentication) to prevent credential disclosure.
+  - Managed `xops` nodes only inherit `OptionClassMux` and `OptionClassTransport` (plus one-way `HashKnownHosts=yes`) from Tier 4 (`~/.ssh/config`), and `ParseOpenSSHHosts` persists only multiplexing and transport-safe options when importing nodes.
+  - MCP Host and credential-verification paths (`adapter.VerifyConnection`) share the single `adapter.WithStrictIsolation()` preset (combining `WithNonInteractive(true)`, `WithControlMultiplexing(false)`, `WithHostTrustOverrides(false)`, `WithSessionAndForwardOptions(false)`, and `WithLocalExecution(false)`) to strip trust overrides, multiplexing, session/forwarding options, and local command execution, preserving a fail-closed isolation boundary.
 - **CAS Versioning**: `SSHOptions` participates in the `NodeRef` CAS content hash (`pkg/config/repository.go:nodeEntityVersion`), so a change invalidates dependent optimistic-concurrency preconditions for that node. `nodeAuthVersion` stays scoped to authentication material.
 
 ---
@@ -430,7 +439,7 @@ nodes:
   - `-M`: Enable master mode (equivalent to `-o ControlMaster=yes`).
   - `-M -M` (repeated): Enable confirmation master mode (equivalent to `-o ControlMaster=ask`).
   - `-S <path>`: Specify control socket path (or `-S none` to disable connection sharing).
-  - `-o Key=Value`: Pass OpenSSH client options (supports `Port`, `User`, `IdentityFile`, `ProxyJump`, and all 19 `ssh_options` listed in section 5.5, case-insensitively in either `PascalCase` or `snake_case`).
+  - `-o Key=Value`: Pass OpenSSH client options (supports `Port`, `User`, `HostName`, `ProxyJump`, and all 53 `ssh_options` listed in section 5.5, case-insensitively in either `PascalCase` or `snake_case`).
   - `-O <ctl_cmd>`: Send control command to active master.
 - **`xops scp`, `xops sftp`, `xops exec`**:
   - Register `-S` and `-o` flags.
@@ -447,14 +456,22 @@ nodes:
 | `check` | Verify if master is alive and return PID | `Master running (pid=<pid>)` | 0 |
 | `exit` | Request master to disconnect and exit | `Exit request sent.` | 0 |
 | `stop` | Request master to stop listening on socket while retaining existing sessions; a master with nothing to drain retires immediately | `Stop listening request sent.` | 0 |
-| `forward` | Request dynamic/local/remote port forwarding on master (`-L`, `-R`, `-D`) | `Allocated port <port>...` / `Forwarding request sent.` | 0 |
+| `forward` | Request dynamic/local/remote port forwarding on master (`-L`, `-R`, `-D`) | Dynamic port allocation (`-R 0:...`) outputs `<port>` to stdout; stderr prints `Forwarding request sent.` | 0 |
 | `cancel` | Cancel an existing port forwarding on master (`-L`, `-R`, `-D`) | `Forwarding cancel request sent.` | 0 |
 | `proxy` | Align with OpenSSH `-O proxy` semantics: connect to the active master via `MUX_C_PROXY` and execute the requested remote command or session over the multiplexed connection (requires a target `<host>` or `--host <host>`) | Remote command/session stdout & stderr | Remote exit status (255 on socket/proxy/validation failure) |
 | `proxy-stream` | (Extension) Transition current stdio to a raw `MUX_C_PROXY` bidirectional byte-stream pipe with the master (`<host>` may be omitted when `-S` is specified) | Binary stdio stream | 0 |
 | `conninfo` | (Extension) Query master connection metadata | Connection summary text | 0 |
 | `channels` | (Extension) Query active open channels on master | Channel list text | 0 |
 
-### 6.3 Strict Error Formatting and Exit Code Propagation
+### 6.3 Read-Only Resolution Contract for `-O` Queries
+
+`-O` queries target an already-running master and must never produce configuration side effects:
+
+- Configuration is loaded exclusively through a read-only `config.Provider` (`cmd/ssh_control.go:loadReadOnlyControlProvider`) paired with `cmd/ssh_option_flag.go:resolveControlSessionLookup` for read-only connection snapshots, never invoking `Repository.WithPendingNode` or any persistence writeback path; commands such as `-O check` never rewrite `xops_config.yaml` even under policies like `remember=always`.
+- Target lookup uses `ResolveSelector` and read-only `ResolveTarget`: ambiguous selectors (`AmbiguousNodeError`) and missing targets return exit code `255` immediately instead of silently degrading to an empty node.
+- `ControlPath` tokens (`%h/%p/%r/%j/%C`) are always expanded against the **resolved connection target** (`cmd/ssh_option_flag.go:controlSocketPath`), matching `Connector.buildTargetContext`; even when `-S` is supplied explicitly, target resolution runs first so invoking `-O` by node alias never derives a socket path different from the active master.
+
+### 6.4 Strict Error Formatting and Exit Code Propagation
 
 OpenSSH control commands observe strict conventions:
 1. **Exit Code Specification**: Returns `0` on success, and strictly `255` on any failure (missing socket, connection refused, master error, invalid arguments). Flag-level failures behave the same: `-O restart`, `-O check -M`, `-O check -S none`, and `-O` with an invalid `-o` all return `ControlExitError{Code: 255}` before any socket is contacted, and the top-level handler prints the message once in plain text (the `Reported` marker prevents double printing).
@@ -483,14 +500,15 @@ OpenSSH control commands observe strict conventions:
 
 ### 7.2 Foreground Session Protection & Idle State Machine
 
-`core/ssh/mux_server.go` maintains thread-safe state management:
-1. **Active Session Counter (`activeSessions atomic.Int32`)**:
+`core/ssh/mux_server.go` and `core/ssh/mux_forward_table.go` maintain an explicit lifecycle FSM (`muxPhase`: `Running` / `HandoffReserved` / `StoppingListen` / `ShuttingDown` / `Closed`) serialized under a single `idleMu` mutex:
+1. **Active Session Counter (`activeSessions int32`, protected by `idleMu`)**:
    - Starting a foreground master invokes `srv.AddForegroundSession()`, setting count to 1.
    - Incoming passenger or proxy clients increment the counter.
    - While `activeSessions > 0`, the idle timer is held inactive.
-2. **Session Release & Idle Trigger**:
-   - When a client disconnects and `removeActiveSession()` drops `activeSessions` to 0:
-     - If `Persist` is disabled: master immediately executes graceful shutdown (`s.Shutdown()`).
+2. **Session Release & Single Transition Exit (`onWorkCountChangedLocked`)**:
+   - Whenever a client disconnects, a forward stream finishes, or `CancelHandoff()` / `-O stop` settles and all active work reaches 0, `onWorkCountChangedLocked()` evaluates the next phase:
+     - If in `StoppingListen`: transitions to `ShuttingDown` and triggers `s.Shutdown()`.
+     - If `Persist` is disabled and a session had been admitted: triggers `s.Shutdown()`.
      - If `Persist` is indefinite: master remains running with no timer scheduled.
      - If `Persist` specifies a duration: starts `time.Timer` tracked by generation counter (`idleGen`).
 3. **Generation Counter Race Protection (TOCTOU Defense)**:
@@ -511,16 +529,16 @@ Multiplexing configuration only matters while a master is alive, so ownership mu
    - **The connector is itself an active session**: `maybeStartMasterListener` creates the master with `MuxMasterOptions.InitialActiveSessions = 1` and keeps that reference until `ReleaseMaster` or `CloseAll`. Without it, a `ControlPersist=30s` master arms its idle timer at creation and cuts off `sftp`/`scp`/`exec`/`play` (and jump hosts) that run longer than that window; with `ControlPersist=no`, another client disconnecting drops `activeSessions` to 0 and kills them the same way.
    - **`ReleaseMaster` drops the reference without stopping the master**: the handoff uses it to make the master idle-eligible. The master stays in `Connector.masters`, so `CloseAll` still cleans up when the handoff fails, and a repeated release cannot drive the counter negative.
 2. **A `-N` process holds its master until shutdown**: `xops ssh -M -N` (including the `-f -N` child) retains the single foreground-session reference acquired by `Connector` (`InitialActiveSessions = 1`) and waits on `select { <-runCtx.Done(); <-srv.Wait() }` in `runConnectedSession`, avoiding double-counting (`activeSessions == 2`) while ensuring the first client disconnect never kills the `-N` process.
-3. **One-shot and interactive sessions hand the master to a background daemon**: when `ControlPersist` is enabled and the foreground session ends, `SshOptions.handoffPersistentMaster` releases and shuts down every master started by this `Connector` (including intermediate `ProxyJump` masters) to free the sockets, re-execs a child marked `XOPS_CLI_SSH_MUX_DAEMON=1` and `XOPS_CLI_SSH_BG_CHILD=1` that only serves the control socket (forced `-N`, empty command, `--*-stdin` reads skipped, stdio on `/dev/null`), then confirms the new master within a bounded `waitForControlSocket` (10s). A failed handoff writes a stderr warning and never changes the exit status of the command that already ran.
-   - **No handoff** for a `-N` process (it already owns the master, so a second fork would duplicate it), for the `-f` background child, for the daemon itself (`XOPS_CLI_SSH_MUX_DAEMON=1`), for **implicit Tier 4 (`~/.ssh/config`) configurations** (`ControlConfig.ImplicitTier4 == true`: when multiplexing comes solely from `~/.ssh/config` without explicit CLI flags or `xops` Node/Global configuration, existing sockets are reused transparently during the command, but no detached background daemon is spawned on command exit), or when the session was cancelled (Ctrl-C / context cancellation): reviving the master there would resurrect what the operator just stopped. For `ControlMaster=ask/autoask`, the detached daemon starts with `-o ControlMaster=ask` and a `SessionConfirmer` that invokes `SSH_ASKPASS` (or system `ssh-askpass` when `DISPLAY`/`WAYLAND_DISPLAY` is set), failing closed if no askpass program is available or if confirmation is denied.
-   - **Isolation for credential verification and MCP**: Credential verification (`adapter.VerifyConnection`) and MCP Host runtime connectors explicitly pass `adapter.WithControlMultiplexing(false)` so they never attach to or create external control sockets on disk, guaranteeing that credential checks always perform a real authentication handshake and MCP sessions remain isolated.
+3. **One-shot and interactive sessions hand the master to a background daemon**: when `ControlPersist` is enabled and the foreground session ends, `SshOptions.handoffPersistentMaster` releases and shuts down every master started by this `Connector` (including intermediate `ProxyJump` masters) to free the sockets, then re-execs a detached daemon child authenticated via the hidden anonymous pipe-FD flag `--mux-daemon-spec-fd` (FD `3` via `cmd.ExtraFiles` on Unix, FD `0` via stdin on Windows) delivering a bounded, versioned JSON `MuxDaemonSpec`. The daemon child only serves the control socket (forced `-N`, empty command, `--*-stdin` reads skipped, stdout/stderr and Unix stdin on `/dev/null`); `-f` background children authenticate separately via the mutually exclusive `--bg-child-spec-fd` anonymous pipe delivering a `bgChildSpec` token, so neither mode relies on inherited environment markers. Finally, the parent confirms the new master within a bounded `waitForControlSocket` (10s). A failed handoff writes a stderr warning and never changes the exit status of the command that already ran.
+   - **No handoff** for a `-N` process (it already owns the master, so a second fork would duplicate it), for the `-f` background child (`--bg-child-spec-fd`), for the daemon itself (`--mux-daemon-spec-fd`), for sessions with an active `ProxyCommand` (bound to a single local subprocess proxy stream rather than replayable in a detached daemon), for **implicit Tier 4 (`~/.ssh/config`) configurations** (`ControlConfig.ImplicitTier4 == true`: when multiplexing comes solely from `~/.ssh/config` without explicit CLI flags or `xops` Node/Global configuration, existing sockets are reused transparently during the command, but no detached background daemon is spawned on command exit), or when the session was cancelled (Ctrl-C / context cancellation): reviving the master there would resurrect what the operator just stopped. When transferring `MuxDaemonSpec`, `ControlPathLiteral: true` preserves the pre-expanded socket path verbatim (such as an IPv6 `%zone` suffix or literal `${VAR}`) so the daemon child never re-expands tokens. For `ControlMaster=ask/autoask`, the detached daemon starts with `-o ControlMaster=ask` and a `SessionConfirmer` that invokes `SSH_ASKPASS` (or system `ssh-askpass` when `DISPLAY`/`WAYLAND_DISPLAY` is set), failing closed if no askpass program is available or if confirmation is denied.
+   - **Isolation for credential verification and MCP**: Credential verification (`adapter.VerifyConnection`) and MCP Host runtime connectors share `adapter.WithStrictIsolation()` to disable external control-socket reuse/creation, host-trust overrides, session/forwarding options, and local command execution, guaranteeing that credential checks always perform a real authentication handshake and MCP sessions remain isolated.
    - **One-time credentials are never handed off**: a session that used `--otp` does not start a daemon. The code was already consumed by the parent; replaying it in the child cannot succeed and can trip server-side MFA lockouts.
    - **An early daemon exit no longer stalls the shell**: the parent watches the child with `cmd.Wait()`, so `waitForControlSocket` returns and warns as soon as the child dies instead of waiting out the 10s readiness timeout.
    - **The daemon must not hold a foreground session**: a bounded `ControlPersist=10m` relies on the idle timer expiring. The daemon calls `Connector.ReleaseMaster` right after connecting, so `activeSessions` returns to 0 and the idle timer arms normally; keeping the reference like a foreground process would leave `activeSessions > 0` forever, so the timer never fires and the process leaks. A `-N` foreground master is the opposite case and must be counted, otherwise the first client disconnect kills it.
    - **The handoff releases the connector reference first**: `handoffPersistentMaster` calls `Connector.ReleaseMaster` before `PrepareHandoff()`; otherwise the master never reports "no active sessions" and the transfer is always refused.
    - **Handoff drains external users before reserving the master**: when a foreground command (`ssh`/`scp`/`sftp`/`exec`) finishes, `drainOwnedMasters` (`MuxServer.WaitForDrain`) first waits for any attached secondary client sessions or `-O forward` listeners to finish while the connector still holds its foreground reference (preventing premature idle timeouts), then calls `Connector.ReleaseMaster` and `MuxServer.PrepareHandoff()` to atomically reserve the master (rejecting new `addActiveSession` and `-O forward` requests, with `CancelHandoff` rolling back partial reservations across multi-hop jump chains). If `-O stop`/`-O exit` was received, the master drains and exits without spawning a daemon, never cutting off active users or resurrecting a stopped master.
 4. **The `-f` parent must not claim the socket**: `runParentDaemon` only validates connectivity and tunnels and builds its connector with a **node-scoped** `SessionControlOptions{Path: "none"}` (`disableSessionControlForParent`), leaving `ControlPath` to the background child. It must be node-scoped because `buildAdapterOptions` may already have registered a session `-M/-S/-o` override for that node, and a node override outranks the global default, so `WithGlobalSessionControl` would be ignored. Otherwise the parent binds the socket, closes its client, and exits while the child attaches to a master that is about to disappear.
-5. **A jump-chained target is reused before its chain is built**: `Connector.connectPlan` first tries the cached transport and any active control master for the final target (`reuseJumpChainedTarget`). On a hit the bastion is never dialed or re-authenticated (including its OTP/MFA factors). Cached intermediate hops are still probed first so a bastion that stopped answering while it keeps forwarding cannot be hidden by the target's own probe.
+5. **A jump-chained target is reused before its chain is built**: `Connector.connectPlan` first checks whether every hop's Merkle `HopDigest` hits with consistent parent/child `RootConn` generations (pure predicate `canReuseCachedChain`), or attaches to an active control master on disk for the final target. On a hit the bastion is never dialed or re-authenticated (including its OTP/MFA factors). Cached intermediate hops are still probed first so a bastion that stopped answering while it keeps forwarding cannot be hidden by the target's own probe.
 6. **`-M` never degrades into a passenger, while explicit `-S` allows attaching to an existing master**: when `-M` or `-o ControlMaster=yes/ask` is passed on the CLI, or when `ControlMaster=yes/ask` is set in configuration without `-S` on the CLI, a live master on the path is not reused as a proxy; the command dials its own connection and the later bind reports the conflict (matching OpenSSH's "socket already exists, disabling multiplexing"). When `-S <path>` is explicitly passed on the CLI without `-M` or `-o ControlMaster=yes/ask`, `ControlConfig.AllowReuse = true` allows attaching to and reusing an active master on that socket (or starting a master if the socket does not exist).
 7. **`ControlMaster=ask/autoask` aligns with OpenSSH `SSH_ASKPASS` confirmation**: `MuxServerOptions.AskConfirmation` plus `ConfirmSession`, injected through `Connector.WithSessionConfirmer` (the CLI uses its `InteractionHandler`). Matching OpenSSH `mux_master_confirm` (`read_passphrase(..., RP_USE_ASKPASS)`), confirmation is delegated exclusively to `SSH_ASKPASS` without falling back to the local terminal (preventing any contention with an active interactive shell), and supports `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE` (`never`/`prefer`/`force`), `SSH_ASKPASS_PROMPT=confirm`, `DISPLAY`, and `WAYLAND_DISPLAY`. On Windows, in addition to native PE binaries and `.bat`/`.cmd` scripts, `buildAskpassCommand` resolves `#!` shebang scripts (such as `.sh` helpers and extensionless Git-for-Windows `ssh-askpass` / `git-gui--askpass` scripts, discovering Git/MSYS2 POSIX shells while skipping WSL `bash.exe` launcher stubs), `.ps1` PowerShell scripts, and MSYS paths, searching only absolute `PATH` directories for bare command names to prevent current-directory hijacking. A missing askpass program, a failing prompt, or a refusal always yields `MUX_S_PERMISSION_DENIED`; there is no silent admission.
 

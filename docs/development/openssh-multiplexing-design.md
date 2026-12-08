@@ -35,7 +35,7 @@ OpenSSH 原生通过连接多路复用（Connection Multiplexing，基于 `-M`�
 | :--- | :--- |
 | OpenSSH `PROTOCOL.mux` 版本 4 二进制协议编解码 | 兼容历史已被废弃的 Version 1–3 废弃协议 |
 | `xops ssh` 完整支持 `-M`（单 master）、`-M -M`（确认 master）、`-S`、`-o`、`-O` | 在未安装原生 `AF_UNIX` 的古董 Windows（Win10 1803 之前）上提供模拟套接字 |
-| `-O` 控制指令支持：`check`、`exit`、`stop`、`forward`、`cancel`、`proxy`、`conninfo`、`channels` | 支持无需 Master 存在的无状态控制指令 |
+| `-O` 控制指令支持：`check`、`exit`、`stop`、`forward`、`cancel`、`proxy`、`proxy-stream`、`conninfo`、`channels` | 支持无需 Master 存在的无状态控制指令 |
 | `ControlMaster` 模式支持：`no`、`yes`、`ask`、`auto`、`autoask` | 绕过本地系统文件权限体系创建全局可写的公开控制套接字 |
 | `ControlPath` 令牌展开：`%%`, `%h`, `%p`, `%r`, `%n`, `%u`, `%l`, `%L`, `%i`, `%d`, `%j`, `%C`（SHA-1 哈希）及 `~`、`${ENV}` | 允许未经校验的任意超长路径（突破 OS `sockaddr_un` 108/104 字节上限） |
 | `ControlPersist` 支持：`no`、`yes`/`0`（永久驻留）、时间格式（`10m`, `1h`, `600s`, `1d`, `1w` 等）及空闲超时自动退出 | 保证不受操作系统 OOM 杀进程或宿主意外断电影响的套接字存续 |
@@ -61,10 +61,10 @@ flowchart TD
     end
 
     subgraph ConfigAdapter["pkg/adapter/ & pkg/config/ (Resolution & Configuration)"]
-        Adapter["pkg/adapter/ssh_adapter.go\n(ResolveControl: 4-Tier Precedence)"]
+        Adapter["pkg/adapter/ssh_adapter.go & policy_solver.go\n(4-Tier Policy & Proxy/Control Resolution)"]
         CfgRepo["pkg/config/repository.go\n(Configuration Snapshot)"]
-        OpenSSHParser["pkg/config/openssh.go\n(Parse ControlMaster/Path/Persist)"]
-        Models["pkg/models/types.go & pkg/config/schema_v2.go\n(Node.Control, Schema V2 CAS Hash)"]
+        OpenSSHParser["pkg/config/openssh.go & openssh_parser.go\n(Parse OpenSSH Config & SSHOptions)"]
+        Models["pkg/models/types.go & pkg/config/schema_v2.go\n(Node.SSHOptions, Schema V2 CAS Hash)"]
     end
 
     subgraph EnvDiscovery["internal/sshenv/ (Host Context)"]
@@ -77,9 +77,12 @@ flowchart TD
         MuxProto["core/ssh/mux_protocol.go\n(PROTOCOL.mux v4 Framing & Codecs)"]
         MuxClient["core/ssh/mux_client.go\n(DialMuxClient, AliveCheck, Proxy, Forward)"]
         MuxProxy["core/ssh/mux_proxy_conn.go\n(muxProxySSHConn -> cryptoSSH.Conn)"]
-        MuxServer["core/ssh/mux_server.go\n(MuxServer, IdleTimer, PeerUID, Dispatcher)"]
+        MuxServer["core/ssh/mux_server.go\n(MuxServer, muxPhase FSM, Dispatcher)"]
+        MuxFwdTable["core/ssh/mux_forward_table.go\n(muxForwardTable, Forward Lifecycle & Barriers)"]
+        MuxRelay["core/ssh/mux_proxy_relay.go\n(proxySessionState, Packet & Flow Relay)"]
         MuxUnix["core/ssh/mux_rights_unix.go\n(bindAndLinkSocket, SCM_RIGHTS, SO_PEERCRED)"]
-        MuxOther["core/ssh/mux_rights_other.go\n(Windows AF_UNIX Direct Bind)"]
+        MuxWindows["core/ssh/mux_rights_windows.go\n(Windows AF_UNIX Direct Bind)"]
+        MuxOther["core/ssh/mux_rights_other.go\n(Unsupported Platform Fail-Closed Stub)"]
     end
 
     SSHCmd --> SSHFlag
@@ -103,6 +106,7 @@ flowchart TD
     Connector --> MuxServer
     MuxServer --> MuxProto
     MuxServer --> MuxUnix
+    MuxServer --> MuxWindows
     MuxServer --> MuxOther
     MuxClient --> MuxProto
     MuxClient --> MuxProxy
@@ -262,7 +266,7 @@ const (
    }
    ```
 6. 调用 `cryptoSSH.NewClient(proxyConn, chans, reqs)` 构筑完备的 `*cryptoSSH.Client`。此对象对上层逻辑（如 SFTP 客户端创建、Interactive PTY 请求、环境变量注入、Probe 方言探测缓存）完全透明，无任何行为差异。
-7. **流量控制与通道保序**（`core/ssh/mux_server.go:proxySessionState`）：
+7. **流量控制与通道保序**（`core/ssh/mux_proxy_relay.go:proxySessionState`）：
    - 下行方向严格遵循客户端在通道 open 中声明的接收窗口与最大包长。Master 在发送每个数据包前先 `clientFlowWindow.reserve` 精确预留额度，并在 `SSH_MSG_CHANNEL_WINDOW_ADJUST` 中归还额度；忽略该窗口会让客户端 `x/crypto` 在 2 MiB 后以 `ssh: remote side wrote too much` 终止整条复用连接（大文件下载/高吞吐命令才会暴露）。
    - 上行方向不阻塞读循环：客户端数据经每通道 `orderedQueue` 交给专属 relay goroutine 写入远端通道，仅在写入成功后才回窗口额度。否则一个远端不再读取 stdin 的通道会占住共享读循环，导致同一 Master 上所有其他通道（含 `-O` 查询与新会话）一起挂死。
    - 全局请求（`tcpip-forward`、keepalive 等）同样经有序列化 worker 转发：RFC 4254 的全局回复不携带请求 ID，并发回复会把结果错配到别的请求。
@@ -276,7 +280,7 @@ const (
 - **描述符接收契约**：OpenSSH `mm_send_fd` 每个描述符单独发送一条控制消息，因此 `recvFDs` 必须循环累加直到收满，不能假设一次 `recvmsg` 携带全部 fd；接收上限为 5s（`passengerFDReceiveTimeout`），每个 fd 立即 `SetFD(FD_CLOEXEC)`，超出请求数量的 fd 直接关闭而不是交给调用方。
 - **单一所有权**：接收到的 fd 由 `recvFiles` 交给 `*os.File`，此后只能通过 `File.Close()` 释放。handler 不得再次 `unix.Close` 同一 fd 编号——第二次关闭可能命中并发 goroutine 刚复用的无关描述符；`MUX_C_NEW_STDIO_FWD` 在两个方向的复制都退出后才返回，避免 deferred 清理与在途写竞态。
 - **`MUX_C_NEW_STDIO_FWD`**：`connect_port` 遵循 `PROTOCOL.mux` v4 编码为 `uint32`；接收 2 个文件描述符（输入与输出），通过 Master 的 `Client.Dial("tcp", host:port)` 进行流式转发，并在本地输入 EOF 时调用半关闭 `CloseWrite()` 等待远端响应排空。
-- **跨平台降级**：在 Windows 平台（`core/ssh/mux_rights_other.go`），由于 Windows 的 Winsock `AF_UNIX` 不支持文件描述符传递机制（fd passing / `SCM_RIGHTS`），若接收到 Passenger 模式请求，服务安全拒绝并明确提示使用 `MUX_C_PROXY`。
+- **跨平台降级**：在 Windows 平台（`core/ssh/mux_rights_windows.go`），由于 Windows 的 Winsock `AF_UNIX` 不支持文件描述符传递机制（fd passing / `SCM_RIGHTS`），若接收到 Passenger 模式请求，服务安全拒绝并明确提示使用 `MUX_C_PROXY`；除 Linux/macOS/FreeBSD/Windows 外的其余平台（`!linux && !darwin && !freebsd && !windows`）在 `core/ssh/mux_rights_other.go` 中以 fail-closed 桩安全拒绝。
 
 ### 3.4 资源限制与 DOS 防护
 
@@ -315,8 +319,10 @@ const (
 - **Linux** (`mux_peer_linux.go`)：通过 `unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)` 获取连入客户端的进程凭据 `ucred.Uid`。
 - **macOS / FreeBSD** (`mux_peer_darwin.go` / `mux_peer_freebsd.go`)：通过 `unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)` 获取 `xucred.Uid`。
 - **校验逻辑**：Master 校验连入对端的 UID 必须与期望 UID（当前执行用户 UID）完全一致；若不匹配立即切断连接并记录安全审计日志，返回 `ErrUnauthorizedPeer`。
-- **客户端侧同等校验**：`DialMuxClient` / `DialMuxProxyStream` / `DialControlProxy` 在握手前调用同一个 `checkPeerUID`，要求 Master 端 UID 等于本进程有效 UID（默认 `localPeerUID()`）或 `0`（root）。否则任何本地用户在 `/tmp` 等共享目录抢先创建同名套接字，即可冒充 Master 收取受害者的命令、提权口令与传输内容。`WithExpectedPeerUID` 只能改期望的 UID，不能关闭校验：`0` 表示“期望对端是 root”，因此以 root 运行的客户端同样会拒绝普通用户预先植入的套接字（先前把 `0` 当作“跳过校验”会让 root 会话被劫持）。仅缺少对端凭据能力的平台（Windows）由 `checkPeerUID` 自身 no-op。
-- **Windows** (`mux_rights_other.go`)：由于 Windows AF_UNIX 依赖 NTFS 安全描述符（DACL）隔离用户安全边界且不支持 `SO_PEERCRED`，因此在此平台上 `localPeerUID()` 返回 `0` 并安全跳过 UID 检查。
+- **客户端侧同等校验**：`DialMuxClient` / `DialMuxProxyStream` / `DialControlProxy` 在握手前调用同一个 `checkPeerUID`，在 Unix 上要求 Master 端 UID 等于本进程有效 UID（默认 `localPeerUID()`）或 `0`（root），在 Windows 上校验对端进程令牌用户 SID 与当前用户一致。否则任何本地用户在 `/tmp` 或共享目录抢先创建同名套接字，即可冒充 Master 收取受害者的命令、提权口令与传输内容。`WithExpectedPeerUID` 只能改期望的 UID，不能关闭校验：`0` 表示“期望对端是 root”，因此以 root 运行的客户端同样会拒绝普通用户预先植入的套接字（先前把 `0` 当作“跳过校验”会让 root 会话被劫持）。
+- **Windows** (`mux_rights_windows.go` + `core/winsec`)：
+  - **目录与套接字 NTFS DACL**：`bindAndLinkSocket` 先校验 `sockaddr_un` 路径长度上限，再经 `fsx.BindSocketSlot`（`core/fsx/fsx_windows.go`）调用 `winsec.EnsureOwnerOnlyDirectory` 对缺失的控制目录逐级创建受保护 DACL（`SE_DACL_PROTECTED`，仅授予当前用户 SID 与 `SYSTEM` `GENERIC_ALL`）；对已存在目录仅校验非 reparse point/非设备、受信任所有者与严格 owner-only DACL（拒绝任何非受信任主体的任意访问位），不通过则 fail-closed 返回 `ErrInsecureControlDir`，**不自动修改既有目录权限**。在目录锁下绑定套接字后，通过基于句柄的 `winsec.HardenSocketOwnerOnlyByHandle`（`SetSecurityInfo`）施加受保护 owner-only DACL，并通过 `winsec.VerifyOwnerOnlySocketByHandle`（`GetSecurityInfo`）复验作为纵深防御，避免基于路径的 TOCTOU 竞争。
+  - **双向对端 SID 校验**：`checkPeerUID` 通过 `WSAIoctl(SIO_AF_UNIX_GETPEERPID)` 查询已连接 `AF_UNIX` 套接字的对端 PID，经 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `OpenProcessToken` + `TokenUser` 校验其用户 SID 必须等于当前进程用户 SID；任一步骤失败均 fail-closed 返回 `ErrUnauthorizedPeer`，若 IOCTL 不支持（如早期 Windows 10）同时包装 `ErrUnsupportedMuxPlatform`（存在极窄的 PID 复用时间窗，但新进程仍须同用户才可通过校验）。除 Linux/macOS/FreeBSD/Windows 外的其余平台（`!linux && !darwin && !freebsd && !windows`）由 `mux_rights_other.go` fail-closed 拒绝。
 - **服务端默认值**：`StartMuxServer` 在 `Environment.LocalUID` 缺失或无法解析时回退到 `localPeerUID()`（Unix 下即有效 UID），绝不因宿主漏注入宿主上下文而静默关闭 Master 侧校验；显式 `LocalUID` 仍优先。`Connector` 用同一个 `expectedPeerUIDFromEnvironment` 派生客户端侧期望值，使容器等注入 UID 与有效 UID 不一致时两端仍然一致。
 
 ### 4.4 僵死套接字（Stale Socket）探测与清理
@@ -331,7 +337,7 @@ const (
 
 ### 5.1 4 层继承优先级
 
-`pkg/adapter/ssh_adapter.go:ResolveSSHOptions`（以及基于其派生的 `ResolveControl`）严格按以下优先级由高到低解析 OpenSSH 客户端选项与连接共享配置：
+`pkg/adapter/policy_solver.go:Resolve`（统一产出不可变 `EffectivePolicy`）严格按以下优先级由高到低解析 OpenSSH 客户端选项与连接共享配置：
 
 $$\text{Tier 1 (CLI Session Overrides)} > \text{Tier 2 (Node Config)} > \text{Tier 3 (Global Defaults)} > \text{Tier 4 (OpenSSH Config)}$$
 
@@ -407,15 +413,18 @@ nodes:
       tcp_keep_alive: "yes"
 ```
 
-- **受支持的 OpenSSH 选项注册表（`core/ssh/ssh_options.go`，共 19 项，按 `OptionClass` 分类隔离）**：
+- **受支持的 OpenSSH 选项注册表（`core/ssh/ssh_options.go`，共 53 项，划分为 7 个 `OptionClass` 分类由 `pkg/adapter/policy_solver.go` 按层裁决）**：
   - **多路复用 (`OptionClassMux`)**：`control_master` (`ControlMaster`), `control_path` (`ControlPath`), `control_persist` (`ControlPersist`)
-  - **传输与算法 (`OptionClassTransport`)**：`connect_timeout` (`ConnectTimeout`), `server_alive_interval` (`ServerAliveInterval`), `server_alive_count_max` (`ServerAliveCountMax`), `tcp_keep_alive` (`TCPKeepAlive`), `host_key_algorithms` (`HostKeyAlgorithms`), `ciphers` (`Ciphers`), `macs` (`MACs`), `kex_algorithms` (`KexAlgorithms`；均支持完整列表、`+` 追加、`^` 前置、`-` 移除语法)
-  - **认证控制 (`OptionClassAuth`)**：`pubkey_authentication` (`PubkeyAuthentication`), `password_authentication` (`PasswordAuthentication`), `kbd_interactive_authentication` (`KbdInteractiveAuthentication` / `ChallengeResponseAuthentication`), `identities_only` (`IdentitiesOnly`), `preferred_authentications` (`PreferredAuthentications`), `batch_mode` (`BatchMode`)
-  - **主机密钥信任 (`OptionClassTrust`)**：`strict_host_key_checking` (`StrictHostKeyChecking`: `yes`/`ask`/`accept-new`/`no`/`off`), `user_known_hosts_file` (`UserKnownHostsFile`)
+  - **传输与算法 (`OptionClassTransport`)**：`address_family` (`AddressFamily`), `connect_timeout` (`ConnectTimeout`), `server_alive_interval` (`ServerAliveInterval`), `server_alive_count_max` (`ServerAliveCountMax`), `tcp_keep_alive` (`TCPKeepAlive`), `canonicalize_hostname` (`CanonicalizeHostname`), `canonical_domains` (`CanonicalDomains`), `canonicalize_max_dots` (`CanonicalizeMaxDots`), `canonicalize_fallback_local` (`CanonicalizeFallbackLocal`), `canonicalize_permitted_cnames` (`CanonicalizePermittedCNAMEs`), `host_key_algorithms` (`HostKeyAlgorithms`), `ciphers` (`Ciphers`), `macs` (`MACs`), `kex_algorithms` (`KexAlgorithms`)（算法列表均支持完整替换、`+` 追加、`^` 前置、`-` 移除语法）
+  - **认证控制 (`OptionClassAuth`)**：`identity_file` (`IdentityFile`), `certificate_file` (`CertificateFile`), `identity_agent` (`IdentityAgent`), `pubkey_authentication` (`PubkeyAuthentication`), `password_authentication` (`PasswordAuthentication`), `kbd_interactive_authentication` (`KbdInteractiveAuthentication` / `ChallengeResponseAuthentication`), `identities_only` (`IdentitiesOnly`), `preferred_authentications` (`PreferredAuthentications`), `batch_mode` (`BatchMode`)
+  - **主机密钥信任 (`OptionClassTrust`)**：`strict_host_key_checking` (`StrictHostKeyChecking`: `yes`/`ask`/`accept-new`/`no`/`off`), `user_known_hosts_file` (`UserKnownHostsFile`), `global_known_hosts_file` (`GlobalKnownHostsFile`), `hash_known_hosts` (`HashKnownHosts`), `verify_host_key_dns` (`VerifyHostKeyDNS`)
+  - **转发 (`OptionClassForward`)**：`exit_on_forward_failure` (`ExitOnForwardFailure`), `clear_all_forwardings` (`ClearAllForwardings`), `forward_agent` (`ForwardAgent`), `gateway_ports` (`GatewayPorts`), `stream_local_bind_unlink` (`StreamLocalBindUnlink`), `stream_local_bind_mask` (`StreamLocalBindMask`), `tunnel` (`Tunnel`), `tunnel_device` (`TunnelDevice`), `local_forward` (`LocalForward`), `remote_forward` (`RemoteForward`), `dynamic_forward` (`DynamicForward`)
+  - **会话行为 (`OptionClassSession`)**：`fork_after_authentication` (`ForkAfterAuthentication`), `stdin_null` (`StdinNull`), `session_type` (`SessionType`), `request_tty` (`RequestTTY`), `send_env` (`SendEnv`), `set_env` (`SetEnv`), `remote_command` (`RemoteCommand`), `escape_char` (`EscapeChar`)
+  - **本地命令执行 (`OptionClassLocalExec`)**：`proxy_command` (`ProxyCommand`), `local_command` (`LocalCommand`), `permit_local_command` (`PermitLocalCommand`)
 - **信任与继承边界**：
-  - `OptionClassTrust` 选项**不从 `~/.ssh/config`（Tier 4）继承**，仅接受来自 CLI `-o`（Tier 1）与 `xops` 显式配置（Tier 2 / Tier 3）；当主机指纹发生变更（`known_hosts` 不匹配）且显式指定 `StrictHostKeyChecking=no` 时，遵循 OpenSSH 原生语义自动禁用密码与键盘交互认证（仅允许公钥认证），防止凭据泄露给中间人。
-  - 已纳管的 `xops` 节点在回退查询 Tier 4 (`~/.ssh/config`) 时仅继承 `OptionClassMux` 与 `OptionClassTransport`；`ParseOpenSSHHosts` 导入节点时同样仅持久化这两类选项。
-  - MCP Host 与凭据校验路径显式启用 `WithHostTrustOverrides(false)` 与 `WithControlMultiplexing(false)`，剥离 `OptionClassTrust` 与 `OptionClassMux`，保持 fail-closed 主机密钥校验。
+  - `OptionClassTrust` 中安全敏感指令（`StrictHostKeyChecking`、`UserKnownHostsFile`、`GlobalKnownHostsFile`、`VerifyHostKeyDNS`）**不从 `~/.ssh/config`（Tier 4）继承**，仅接受来自 CLI `-o`（Tier 1）与 `xops` 显式配置（Tier 2 / Tier 3）；仅 `HashKnownHosts=yes`（`yes`/`true`）支持单向 Tier-4 安全加强继承。当主机指纹发生变更（`known_hosts` 不匹配）且显式指定 `StrictHostKeyChecking=no` 时，遵循 OpenSSH 原生语义自动禁用密码与键盘交互认证（仅允许公钥认证），防止凭据泄露给中间人。
+  - 已纳管的 `xops` 节点在回退查询 Tier 4 (`~/.ssh/config`) 时仅继承 `OptionClassMux` 与 `OptionClassTransport`（外加单向 `HashKnownHosts=yes`）；`ParseOpenSSHHosts` 导入节点时仅持久化复用与传输安全选项。
+  - MCP Host 与凭据校验路径（`adapter.VerifyConnection`）统一调用单一预设 `adapter.WithStrictIsolation()`（组合 `WithNonInteractive(true)`、`WithControlMultiplexing(false)`、`WithHostTrustOverrides(false)`、`WithSessionAndForwardOptions(false)` 与 `WithLocalExecution(false)`），全面剥离信任覆写、连接复用、会话转发与本地命令执行选项，保持 fail-closed 隔离边界。
 - **CAS 版本哈希**：`SSHOptions` 纳入 `nodeEntityVersion`（`NodeRef`）的 CAS 内容哈希计算（`pkg/config/repository.go:nodeEntityVersion`），配置变更自动使依赖该节点的上层 `NodeRef` 乐观并发校验失效；认证机密版本 `nodeAuthVersion` 仍只覆盖认证材料。
 
 ---
@@ -430,7 +439,7 @@ nodes:
   - `-M`：启用 Master 模式（相当于 `-o ControlMaster=yes`）。
   - `-M -M`（重复指定）：启用确认 Master 模式（相当于 `-o ControlMaster=ask`）。
   - `-S <path>`：指定控制套接字路径（或 `-S none` 显式禁用连接共享）。
-  - `-o Key=Value`：传递 OpenSSH 客户端选项（支持 `Port`、`User`、`IdentityFile`、`ProxyJump` 以及第 5.5 节列出的全部 19 项 `ssh_options` 选项，大小写不敏感并同时支持 `PascalCase` 与 `snake_case`）。
+  - `-o Key=Value`：传递 OpenSSH 客户端选项（支持 `Port`、`User`、`HostName`、`ProxyJump` 以及第 5.5 节列出的全部 53 项 `ssh_options` 选项，大小写不敏感并同时支持 `PascalCase` 与 `snake_case`）。
   - `-O <ctl_cmd>`：向正在运行的 Master 进程发送控制指令。
 - **`xops scp`、`xops sftp`、`xops exec`**：
   - 注册 `-S` 与 `-o` 参数。
@@ -447,7 +456,7 @@ nodes:
 | `check` | 查询 Master 进程是否存活并获取其 PID | `Master running (pid=<pid>)` | 0 |
 | `exit` | 请求 Master 进程立即切断连接并退出 | `Exit request sent.` | 0 |
 | `stop` | 请求 Master 停止监听新连接，但保留既有会话；没有会话需要排空时立即退出 | `Stop listening request sent.` | 0 |
-| `forward` | 在活动 Master 上动态增加本地/远程/动态端口转发（配合 `-L`、`-R`、`-D`） | `Allocated port <port>...` / `Forwarding request sent.` | 0 |
+| `forward` | 在活动 Master 上动态增加本地/远程/动态端口转发（配合 `-L`、`-R`、`-D`） | `-R 0:...` 动态分配端口输出到 stdout（如 `<port>`）；stderr 输出 `Forwarding request sent.` | 0 |
 | `cancel` | 取消活动 Master 上的指定端口转发（配合 `-L`、`-R`、`-D`） | `Forwarding cancel request sent.` | 0 |
 | `proxy` | 对齐 OpenSSH `-O proxy` 语义：通过 `MUX_C_PROXY` 连接活动 Master 并在该复用连接上执行请求的远程命令或交互会话（需指定目标 `<host>` 或 `--host <host>`） | 远程命令或会话的标准输出/错误输出 | 远程命令退出码（连接或校验失败为 255） |
 | `proxy-stream` | （扩展指令）将当前进程标准输入输出切换为与 Master 的原始 `MUX_C_PROXY` 二进制字节流管道（指定 `-S` 时可省略 `<host>`） | 二进制标准输入输出流转发 | 0 |
@@ -458,8 +467,8 @@ nodes:
 
 `-O` 是"对既有 Master 的查询"，不得产生任何配置副作用：
 
-- 配置通过只读 `config.Provider` 加载（`cmd/ssh_control.go:loadReadOnlyControlProvider`），绝不走 `Repository.PrepareNodeContext` 或任何持久化路径；`-O check` 不会因为 `remember=always` 之类策略改写 `xops_config.yaml`。
-- 目标解析使用 `ResolveSelector`，歧义（`AmbiguousNodeError`）与未找到一律返回退出码 `255`，不再静默降级为空节点。
+- 配置通过只读 `config.Provider` 加载（`cmd/ssh_control.go:loadReadOnlyControlProvider`），结合 `cmd/ssh_option_flag.go:resolveControlSessionLookup` 解析只读连接快照，绝不走 `Repository.WithPendingNode` 或任何持久化写回路径；`-O check` 等查询不会因 `remember=always` 改写 `xops_config.yaml`。
+- 目标解析使用 `ResolveSelector` 与只读 `ResolveTarget`，歧义（`AmbiguousNodeError`）与未找到一律返回退出码 `255`，不再静默降级为空节点。
 - `ControlPath` 令牌（`%h/%p/%r/%j/%C`）始终基于**解析后的连接目标**展开（`cmd/ssh_option_flag.go:controlSocketPath`），与 `Connector.buildTargetContext` 完全一致；即使显式传入 `-S`，也先解析节点再展开，避免用户用节点别名调用时算出与 Master 实际路径不同的套接字。
 
 ### 6.4 严格错误格式与退出码传递
@@ -491,14 +500,15 @@ OpenSSH 客户端对控制指令有明确的行业契约：
 
 ### 7.2 前台会话保护与空闲超时状态机
 
-`core/ssh/mux_server.go` 内部维护了并发安全的状态机：
-1. **活跃会话计数器 (`activeSessions atomic.Int32`)**：
+`core/ssh/mux_server.go` 与 `core/ssh/mux_forward_table.go` 在单一 `idleMu` 互斥锁下维护显式生命周期状态机（`muxPhase`：`Running` / `HandoffReserved` / `StoppingListen` / `ShuttingDown` / `Closed`）：
+1. **活跃会话计数器 (`activeSessions int32`，由 `idleMu` 保护)**：
    - 启动前台 Master（如交互式终端）时，调用 `srv.AddForegroundSession()`，会话数设为 1。
    - 连入 Passenger 或 Proxy 客户端时，会话数相应自增。
    - 只要 `activeSessions > 0`，空闲定时器处于绝对停止状态，绝不会发生会话中途断开。
-2. **会话释放与倒计时触发**：
-   - 当客户端退出调用 `removeActiveSession()` 使 `activeSessions` 归零时：
-     - 若 `Persist` 未启用：Master 立即触发优雅停机（`s.Shutdown()`）。
+2. **会话释放与统一状态出口 (`onWorkCountChangedLocked`)**：
+   - 当客户端退出、转发流关闭或 `CancelHandoff()` / `-O stop` 释放引用并使会话与转发均归零时，统一经 `onWorkCountChangedLocked()` 决策：
+     - 若处于 `StoppingListen`：直接转为 `ShuttingDown` 并触发优雅停机（`s.Shutdown()`）。
+     - 若 `Persist` 未启用且曾有过会话：触发优雅停机（`s.Shutdown()`）。
      - 若 `Persist` 为无限期（`indefinite=true`）：Master 保持运行，不设定时器。
      - 若 `Persist` 为指定时长：使用代际递增计数器（`idleGen`）启动 `time.Timer`。
 3. **竞态防范 (Generation-based TOCTOU Protection)**：
@@ -519,16 +529,16 @@ OpenSSH 客户端对控制指令有明确的行业契约：
    - **Connector 自身就是一个活跃会话**：`maybeStartMasterListener` 以 `MuxMasterOptions.InitialActiveSessions = 1` 创建 Master，直到 `ReleaseMaster` 或 `CloseAll` 才释放。没有这份引用时，`ControlPersist=30s` 的 Master 会在创建瞬间启动空闲定时器，`sftp`/`scp`/`exec`/`play`（以及跳板节点）运行超过该时长就会被自己的 Master 掐断；`ControlPersist=no` 时，另一个客户端断开也会把 `activeSessions` 降到 0 并触发同样的误杀。
    - **`ReleaseMaster` 只释放引用、不停机**：交接前用它把 Master 变为"可空闲"，Master 仍留在 `Connector.masters` 中，交接失败时 `CloseAll` 依旧负责收尾，重复调用也不会把计数减成负数。
 2. **`-N` 进程持有 Master 直到停机**：`xops ssh -M -N`（含 `-f -N` 子进程）直接保留 `Connector` 创建 Master 时持有的唯一前台会话引用（`InitialActiveSessions = 1`），并在 `runConnectedSession` 中等待 `select { <-runCtx.Done(); <-srv.Wait() }`，既避免重复计数（`activeSessions == 2`），也防止空闲倒计时或首个客户端断开误杀 `-N` 进程。
-3. **一次性/交互会话结束后交接给后台守护**：当 `ControlPersist` 启用且前台会话（命令或交互 Shell）结束时，`SshOptions.handoffPersistentMaster` 先释放并关闭本 `Connector` 启动的全部 Master（含 `ProxyJump` 跳板节点 Master）以释放套接字，再以 `XOPS_CLI_SSH_MUX_DAEMON=1` + `XOPS_CLI_SSH_BG_CHILD=1` re-exec 一个只服务控制套接字的子进程（强制 `-N`、清空命令、跳过 `--*-stdin` 读取、标准流指向 `/dev/null`），最后在 `waitForControlSocket` 的有界等待（10s）内确认新 Master 可用。交接失败只写 stderr 警告，不改变已执行命令的退出状态。
-   - **不交接的场景**：`-N` 进程本身持有 Master（无需二次 fork）、`-f` 后台子进程、守护子进程自身（`XOPS_CLI_SSH_MUX_DAEMON=1`）、**仅来自 Tier 4 (`~/.ssh/config`) 的隐式复用配置**（`ControlConfig.ImplicitTier4 == true`，当用户未在 CLI 参数或 `xops` Node/Global 配置中显式声明复用时，允许透明复用既有套接字，但在单次命令退出时不静默拉起长生命周期后台守护进程），以及会话被取消（`Ctrl-C`/context 取消）——后者若再拉起守护进程，等于复活用户刚刚停止的连接。对于 `ControlMaster=ask/autoask`，后台守护进程以 `-o ControlMaster=ask` 启动并挂载 `SessionConfirmer`，脱离终端后通过 `SSH_ASKPASS`（或 `DISPLAY`/`WAYLAND_DISPLAY` 下的系统 `ssh-askpass`）弹窗确认；若无可用 `ssh-askpass` 或用户拒绝则 fail-closed 拒绝该次复用请求。
-   - **安全与凭据校验隔离**：凭据有效性验证（`adapter.VerifyConnection`）与 MCP Host 运行时连接器显式调用 `adapter.WithControlMultiplexing(false)` 禁用外部控制套接字复用与创建，确保凭据校验始终对远端执行真实认证握手，且受控的 MCP 会话不会跨边界复用或暴露本地共享套接字。
+3. **一次性/交互会话结束后交接给后台守护**：当 `ControlPersist` 启用且前台会话（命令或交互 Shell）结束时，`SshOptions.handoffPersistentMaster` 先释放并关闭本 `Connector` 启动的全部 Master（含 `ProxyJump` 跳板节点 Master）以释放套接字，再通过匿名管道文件描述符标志 `--mux-daemon-spec-fd`（Unix 经 `cmd.ExtraFiles` 传入 FD `3`、Windows 经 `stdin` 传入 FD `0`）传递有界版本化 JSON `MuxDaemonSpec`，re-exec 一个只服务控制套接字的守护子进程（强制 `-N`、清空命令、跳过 `--*-stdin` 读取，标准输出/错误及 Unix 下的标准输入指向 `/dev/null`；`-f` 后台子进程则使用互斥的 `--bg-child-spec-fd` 匿名管道传递 `bgChildSpec` 令牌，均不依赖易被继承伪造的环境变量），最后在 `waitForControlSocket` 的有界等待（10s）内确认新 Master 可用。交接失败只写 stderr 警告，不改变已执行命令的退出状态。
+   - **不交接的场景**：`-N` 进程本身持有 Master（无需二次 fork）、`-f` 后台子进程（`--bg-child-spec-fd`）、守护子进程自身（`--mux-daemon-spec-fd`）、启用了活跃 `ProxyCommand` 的会话（本地子进程代理与单次交互流绑定，不脱离重放）、**仅来自 Tier 4 (`~/.ssh/config`) 的隐式复用配置**（`ControlConfig.ImplicitTier4 == true`，当用户未在 CLI 参数或 `xops` Node/Global 配置中显式声明复用时，允许透明复用既有套接字，但在单次命令退出时不静默拉起长生命周期后台守护进程），以及会话被取消（`Ctrl-C`/context 取消）——后者若再拉起守护进程，等于复活用户刚刚停止的连接。交接传递 `MuxDaemonSpec` 时通过 `ControlPathLiteral: true` 原样保留父进程已展开的套接字路径（如包含 IPv6 `%zone` 或字面 `${VAR}`），避免守护子进程二次令牌展开。对于 `ControlMaster=ask/autoask`，后台守护进程以 `-o ControlMaster=ask` 启动并挂载 `SessionConfirmer`，脱离终端后通过 `SSH_ASKPASS`（或 `DISPLAY`/`WAYLAND_DISPLAY` 下的系统 `ssh-askpass`）弹窗确认；若无可用 `ssh-askpass` 或用户拒绝则 fail-closed 拒绝该次复用请求。
+   - **安全与凭据校验隔离**：凭据有效性验证（`adapter.VerifyConnection`）与 MCP Host 运行时连接器统一调用 `adapter.WithStrictIsolation()` 禁用外部控制套接字复用/创建、主机信任覆写、会话转发选项与本地命令执行，确保凭据校验始终对远端执行真实认证握手，且受控的 MCP 会话不会跨边界复用或暴露本地共享套接字。
    - **一次性凭据不交接**：使用 `--otp` 的会话不会拉起守护进程——该验证码已被父进程消费，子进程重放必然失败并可能触发服务端 MFA 失败锁定。
    - **守护进程早退不再阻塞**：父进程通过 `cmd.Wait()` 监听子进程退出，`waitForControlSocket` 一旦发现子进程先于套接字就绪退出就立刻返回并告警，而不是空等满 10 秒就绪超时。
    - **守护进程不占用前台会话计数**：`ControlPersist=10m` 等有界持久化必须让空闲定时器正常到期退出；守护进程启动连接后立即 `Connector.ReleaseMaster` 放弃自己那份引用，`activeSessions` 因此归零，空闲定时器正常布防。若守护进程像前台进程一样保留引用，`activeSessions` 恒大于 0，空闲定时器永不触发，进程将永久泄漏。`-N` 前台主进程则相反，必须计入前台会话，否则首个客户端断开就会误杀它。
    - **交接前先释放引用**：`handoffPersistentMaster` 在 `PrepareHandoff()` 之前调用 `Connector.ReleaseMaster`，否则 Master 永远不满足"无活跃会话"，交接必定被拒。
    - **仅在 Master 排空外部用户后交接**：前台会话（`ssh`/`scp`/`sftp`/`exec`）退出时先通过 `drainOwnedMasters`（`MuxServer.WaitForDrain`）等待附属在该 Master 上的其他客户端会话与 `-O forward` 转发排空（期间保留 Connector 的前台引用防止空闲计时器早退），随后调用 `Connector.ReleaseMaster` 与 `MuxServer.PrepareHandoff()` 原子预占（此后 `addActiveSession` 与 `-O forward` 一律拒绝；多跳链路中任一跳预占失败则通过 `CancelHandoff` 回滚）；若已收到 `-O stop`/`-O exit` 则排空后直接退出，绝不切断正在使用该套接字的其他进程，也不会把用户刚刚停止的 Master 重新拉起。
 4. **`-f` 父进程不得抢占套接字**：`runParentDaemon` 只做连通性与隧道预校验，构建 Connector 时以**节点级** `SessionControlOptions{Path: "none"}`（`disableSessionControlForParent`）强制禁用共享，由后台子进程独占 `ControlPath`。为什么必须是节点级：`buildAdapterOptions` 可能已为该节点注入会话级 `-M/-S/-o` 覆盖，而节点级覆盖优先于全局默认，用 `WithGlobalSessionControl` 会失效。否则父进程会先绑定套接字、随即 `client.Close()` 退出，子进程只能连入一个即将消失的 Master。
-5. **跳板链目标优先复用**：`Connector.connectPlan` 在构建 ProxyJump 链之前，先对最终目标尝试缓存复用与既有 Master 附着（`reuseJumpChainedTarget`）。命中时完全不再拨号、认证跳板机；否则每次复用都要对跳板机重新认证（含 OTP/MFA）。链上已缓存的中间跳仍会先做健康探测，避免“跳板已停止应答但其转发仍在工作”被目标自身探测掩盖。
+5. **跳板链目标优先复用**：`Connector.connectPlan` 在构建 ProxyJump 链之前，基于完整链路每跳的 Merkle `HopDigest` 与父子 `RootConn` 代际一致性判定（纯函数 `canReuseCachedChain`）优先复用已缓存链路，或附着到目标节点已有的 ControlMaster 套接字。命中时完全不再拨号、认证跳板机；否则每次复用都要对跳板机重新认证（含 OTP/MFA）。链上已缓存的中间跳仍会先做健康探测，避免“跳板已停止应答但其转发仍在工作”被目标自身探测掩盖。
 6. **`-M` 不降级为从属客户端，显式 `-S` 允许附着既有 Master**：当命令行显式指定 `-M`、`-o ControlMaster=yes/ask`，或配置文件单独设置 `ControlMaster=yes/ask` 且命令行未指定 `-S` 时，探测到已有存活 Master 不再作为 Proxy 客户端复用，而是继续建立自己的独立连接并由后续绑定报告冲突（对齐 OpenSSH"已存在控制套接字则禁用复用"的行为）；若命令行显式传入 `-S <path>`（且未同时传入 `-M` 或 `-o ControlMaster=yes/ask`），则 `ControlConfig.AllowReuse = true`，优先附着并复用该套接字上的既有 Master（若套接字不存在则按合并后的 `ControlMaster` 策略创建 Master）。
 7. **`ControlMaster=ask/autoask` 对齐 OpenSSH `SSH_ASKPASS` 确认机制**：`MuxServerOptions.AskConfirmation` + `ConfirmSession` 由 `Connector.WithSessionConfirmer` 注入（CLI 使用 `cmd.InteractionHandler`）。对齐 OpenSSH `mux_master_confirm`（`read_passphrase(..., RP_USE_ASKPASS)`），确认操作完全交由 `SSH_ASKPASS` 外部程序执行，不向本地终端回退（从而彻底避免与前台交互 Shell 争抢终端输入输出），完整支持 `SSH_ASKPASS`、`SSH_ASKPASS_REQUIRE`（`never`/`prefer`/`force`）、`SSH_ASKPASS_PROMPT=confirm`、`DISPLAY` 与 `WAYLAND_DISPLAY` 环境变量。在 Windows 上除原生 PE 可执行文件与 `.bat`/`.cmd` 外，还兼容解析 `#!` shebang 脚本（如 Git for Windows 附带的无扩展名 `ssh-askpass` / `git-gui--askpass` 与 `.sh` 脚本，自动发现非 WSL 桩的 Git/MSYS2 POSIX Shell）以及 `.ps1` 脚本与 MSYS 路径，仅对绝对 `PATH` 目录检索裸命令名以阻断当前目录劫持。无可用 `SSH_ASKPASS`、确认报错或用户拒绝一律返回 `MUX_S_PERMISSION_DENIED`，绝不静默放行。
 
