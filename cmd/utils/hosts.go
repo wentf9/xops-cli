@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -8,7 +9,35 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/wentf9/xops-cli/core/fsx"
 )
+
+const maxHostFileBytes int64 = 16 * 1024 * 1024 // 16 MiB
+
+func readBoundedHostListFile(path, label string, maxBytes int64) ([]byte, error) {
+	// User CLI input files (--host-file / --csv) follow symlinks like standard
+	// POSIX tools while fsx.ReadAllBounded opens handle-first without
+	// Stat-then-Open and rejects directories, FIFOs, devices, and oversized files.
+	data, err := fsx.ReadAllBounded(path, fsx.Limits{MaxBytes: maxBytes}, fsx.FollowSymlinks())
+	if err == nil {
+		return data, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%s %q not found: %w", label, path, err)
+	}
+	if errors.Is(err, fsx.ErrTooLarge) {
+		return nil, fmt.Errorf("%s %q exceeds maximum size of %d bytes: %w", label, path, maxBytes, err)
+	}
+	if errors.Is(err, fsx.ErrNonRegular) {
+		// Post-rejection diagnostic only (handle open already failed closed).
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return nil, fmt.Errorf("%s %q is a directory, expected a regular file: %w", label, path, err)
+		}
+		return nil, fmt.Errorf("%s %q must be a regular file: %w", label, path, err)
+	}
+	return nil, fmt.Errorf("read %s %q failed: %w", label, path, err)
+}
 
 // HostInfo 存储从CSV或参数中解析出的主机信息
 type HostInfo struct {
@@ -31,20 +60,12 @@ func ReadCSVFile(path string) (hosts []HostInfo, err error) {
 		path = filepath.Join(wd, path)
 	}
 
-	file, err := os.Open(path)
+	data, err := readBoundedHostListFile(path, "csv file", maxHostFileBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("csv file %q not found: %w", path, err)
-		}
-		return nil, fmt.Errorf("open csv file %q failed: %w", path, err)
+		return nil, err
 	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close csv file %q failed: %w", path, closeErr))
-		}
-	}()
 
-	reader := csv.NewReader(file)
+	reader := csv.NewReader(bytes.NewReader(data))
 	// 允许不一致的列数（可选，视CSV规范而定）
 	reader.FieldsPerRecord = -1
 
@@ -104,16 +125,20 @@ func ParseHosts(ip, hostFile, csvFile string) ([]HostInfo, error) {
 				hosts = append(hosts, strings.TrimSpace(p))
 			}
 		} else if hostFile != "" {
-			file, err := os.ReadFile(hostFile)
+			file, err := readBoundedHostListFile(hostFile, "host file", maxHostFileBytes)
 			if err != nil {
 				return nil, fmt.Errorf("read host file %s failed: %w", hostFile, err)
 			}
 			lines := strings.Split(string(file), "\n")
-			for _, line := range lines {
-				line = strings.TrimSpace(line)
-				if line != "" {
-					hosts = append(hosts, line)
+			for i, line := range lines {
+				if i == 0 {
+					line = strings.TrimPrefix(line, "\uFEFF")
 				}
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				hosts = append(hosts, line)
 			}
 		}
 		for _, host := range hosts {
@@ -187,7 +212,7 @@ func parseHostRecord(record []string, mapping csvHostMapping) (HostInfo, bool, e
 		return HostInfo{}, false, fmt.Errorf("host field is required")
 	}
 
-	host, port, err := ParseHost(hostStr)
+	inlineUser, host, port, err := ParseAddr(hostStr)
 	if err != nil {
 		return HostInfo{}, false, fmt.Errorf("parse host %q failed: %w", hostStr, err)
 	}
@@ -200,11 +225,16 @@ func parseHostRecord(record []string, mapping csvHostMapping) (HostInfo, bool, e
 		port = p
 	}
 
+	user := getVal(mapping.user)
+	if user == "" {
+		user = inlineUser
+	}
+
 	return HostInfo{
 		Host:       host,
 		Port:       port,
 		Alias:      getVal(mapping.alias),
-		User:       getVal(mapping.user),
+		User:       user,
 		Password:   getVal(mapping.pass),
 		KeyPath:    getVal(mapping.key),
 		Passphrase: getVal(mapping.keyPass),

@@ -41,9 +41,55 @@ type privilegeExchange struct {
 	terminalToken                     string
 	terminalReady                     chan struct{}
 	terminalOnce                      sync.Once
+	escapeFilter                      *escapeFilterWriter
+	restoreErr                        error
+	abort                             context.CancelFunc
+	localOut                          io.Writer
 	interpreter                       Interpreter
 	launchDialect                     LaunchDialect
 	commandPreview                    string // Setup-owned; populated by the same wrapper as the actual invocation.
+}
+
+type exchangeLocalOutWriter struct {
+	exchange *privilegeExchange
+	target   io.Writer
+}
+
+func (w *exchangeLocalOutWriter) Write(p []byte) (int, error) {
+	if w == nil || w.target == nil {
+		return len(p), nil
+	}
+	w.exchange.outputMu.Lock()
+	defer w.exchange.outputMu.Unlock()
+	return w.target.Write(p)
+}
+
+func (e *privilegeExchange) setEscapeFilter(filter *escapeFilterWriter) {
+	e.mu.Lock()
+	e.escapeFilter = filter
+	e.mu.Unlock()
+}
+
+func (e *privilegeExchange) escapeDisconnected() bool {
+	e.mu.Lock()
+	filter := e.escapeFilter
+	e.mu.Unlock()
+	return filter != nil && filter.Disconnected()
+}
+
+func (e *privilegeExchange) recordTerminalRestoreError(err error) {
+	if err == nil {
+		return
+	}
+	e.mu.Lock()
+	e.restoreErr = errors.Join(e.restoreErr, err)
+	e.mu.Unlock()
+}
+
+func (e *privilegeExchange) terminalRestoreError() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.restoreErr
 }
 
 func newPrivilegeExchange(c *Client, mode SudoMode, force bool, interp ...Interpreter) *privilegeExchange {
@@ -338,20 +384,21 @@ func (c *Client) runPrivilegeAttempt(ctx context.Context, mode SudoMode, command
 	if err != nil {
 		return err
 	}
+	releaseAgent := func() {}
+	defer func() { releaseAgent() }()
 	defer func() { retErr = errors.Join(retErr, c.closeSessionBounded(session)) }()
+	untrackSession := c.trackActiveSession("client-session (privilege)")
+	defer untrackSession()
+	releaseAgent, err = c.enableSessionAgentForward(ctx, session)
+	if err != nil {
+		return err
+	}
+	if err := c.applySessionEnv(ctx, session); err != nil {
+		return err
+	}
 	exchange.session = session
-	if mode == SudoModeSu || terminal != nil {
-		width, height := 40, 80
-		ptyType := "xterm"
-		if terminal != nil {
-			width, height = terminal.width, terminal.height
-			ptyType = "xterm-256color"
-		}
-		if err := c.sessionRequest(ctx, session, "privilege pty", func() error {
-			return session.RequestPty(ptyType, height, width, cryptoSSH.TerminalModes{cryptoSSH.ECHO: 0})
-		}); err != nil {
-			return fmt.Errorf("request su terminal: %w", err)
-		}
+	if err := c.requestPrivilegeTerminalPty(ctx, session, mode, terminal); err != nil {
+		return err
 	}
 	pipe, err := session.StdinPipe()
 	if err != nil {
@@ -363,6 +410,7 @@ func (c *Client) runPrivilegeAttempt(ctx context.Context, mode SudoMode, command
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	hasStderr := stderr != nil
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -385,6 +433,12 @@ func (c *Client) runPrivilegeAttempt(ctx context.Context, mode SudoMode, command
 			cancelOuterOutput()
 		}
 	}
+	localOutTarget := stderr
+	if !hasStderr {
+		localOutTarget = stdout
+	}
+	exchange.abort = abort
+	exchange.localOut = &exchangeLocalOutWriter{exchange: exchange, target: localOutTarget}
 	pattern := regexp.MustCompile(regexp.QuoteMeta(exchange.promptToken))
 	if mode == SudoModeSu {
 		pattern = c.passwordPromptRegex()
@@ -409,6 +463,24 @@ func (c *Client) runPrivilegeAttempt(ctx context.Context, mode SudoMode, command
 	_ = diagnostic.flush()
 	flushErr := exchange.writeErr
 	return exchange.finish(ctx, privilegeOutcome{waitErr: waitErr, inputErr: inputErr, closeErr: closeErr, flushErr: flushErr, outputFailed: out.failed || diagnostic.failed})
+}
+
+func (c *Client) requestPrivilegeTerminalPty(ctx context.Context, session *cryptoSSH.Session, mode SudoMode, terminal *privilegeTerminal) error {
+	if mode != SudoModeSu && terminal == nil {
+		return nil
+	}
+	width, height := 40, 80
+	ptyType := "xterm"
+	if terminal != nil {
+		width, height = terminal.width, terminal.height
+		ptyType = "xterm-256color"
+	}
+	if err := c.sessionRequest(ctx, session, "privilege pty", func() error {
+		return session.RequestPty(ptyType, height, width, cryptoSSH.TerminalModes{cryptoSSH.ECHO: 0})
+	}); err != nil {
+		return fmt.Errorf("request su terminal: %w", err)
+	}
+	return nil
 }
 
 func (e *privilegeExchange) waitSession(session *cryptoSSH.Session, out, diagnostic *privilegeFrameWriter) error {
@@ -556,9 +628,26 @@ type privilegeOutcome struct {
 	outputFailed                          bool
 }
 
+func (e *privilegeExchange) finishEscapeDisconnect(ctx context.Context) (error, bool) {
+	if !e.escapeDisconnected() || ctx.Err() != nil {
+		return nil, false
+	}
+	var confirmErr error
+	if e.started() && e.passwordSent {
+		if e.material != nil {
+			e.material.verified = true
+		}
+		confirmErr = e.client.confirmPrivilege(ctx, e.material)
+	}
+	return errors.Join(ErrEscapeDisconnect, e.terminalRestoreError(), confirmErr), true
+}
+
 func (e *privilegeExchange) finish(ctx context.Context, o privilegeOutcome) error {
 	if !e.started() {
 		e.client.observePrivilege(e.mode, "elevation_not_confirmed", 1, 0)
+	}
+	if escErr, ok := e.finishEscapeDisconnect(ctx); ok {
+		return escErr
 	}
 	waitErr := e.interactiveWaitError(o.waitErr)
 	result := errors.Join(o.flushErr, waitErr, o.inputErr, o.closeErr)

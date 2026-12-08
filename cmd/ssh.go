@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
-	"os/exec"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,43 +18,76 @@ import (
 	"github.com/wentf9/xops-cli/cmd/utils"
 	corelog "github.com/wentf9/xops-cli/core/log"
 	"github.com/wentf9/xops-cli/core/ssh"
+	"github.com/wentf9/xops-cli/core/verdict"
 	"github.com/wentf9/xops-cli/pkg/adapter"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/i18n"
 	"github.com/wentf9/xops-cli/pkg/logger"
-	"github.com/wentf9/xops-cli/pkg/models"
 )
 
 type SshOptions struct {
-	interaction        *cliInteractionHandler
-	diagnostic         sshDiagnosticOptions
-	diagnostics        corelog.DiagnosticObserver
-	control            SSHControlFlags
-	Host               string
-	Port               uint16
-	User               string
-	Password           string
-	PasswordStdin      bool
-	OTP                string
-	OTPStdin           bool
-	IdentityFile       string
-	Passphrase         string
-	PassphraseStdin    bool
-	Remember           string
-	Sudo               bool
-	Alias              string
-	JumpHost           string
-	Tags               []string
-	LocalForwards      []string
-	RemoteForwards     []string
-	NoCmd              bool
-	DynamicForward     string
-	BgRun              bool
-	StdinRedirect      bool
-	args               []string
-	dashIdx            int
-	parsedArgs         bool
-	appliedGeneralOpts bool
+	interaction            *cliInteractionHandler
+	diagnostic             sshDiagnosticOptions
+	diagnostics            corelog.DiagnosticObserver
+	control                SSHControlFlags
+	Host                   string
+	originalHost           string
+	expandHost             string
+	canonicalized          bool
+	canonicalResolver      config.CanonicalResolver
+	syncedTargetHosts      bool
+	HostName               string
+	cliHostName            string
+	nonHostArgs            bool
+	Port                   uint16
+	User                   string
+	Password               string
+	PasswordStdin          bool
+	OTP                    string
+	OTPStdin               bool
+	IdentityFile           string
+	IdentityFiles          []string
+	identityFromCLIOptions bool
+	CipherSpec             string
+	Passphrase             string
+	PassphraseStdin        bool
+	Remember               string
+	Sudo                   bool
+	Alias                  string
+	JumpHost               string
+	Tags                   []string
+	LocalForwards          []string
+	RemoteForwards         []string
+	NoCmd                  bool
+	Subsystem              bool
+	EscapeCharSpec         string
+	ForwardAgentSpec       string
+	GatewayPorts           bool
+	DynamicForward         string
+	DynamicForwards        []string
+	StdioForward           string
+	stdioForwardSet        bool
+	TunnelDevice           string
+	tunnelDeviceSet        bool
+	DisableTTY             bool
+	ForceTTYCount          int
+	cliTTYMode             ssh.RequestTTYMode
+	cliTunnelMode          string
+	cliTunnelLockedByW     bool
+	BgRun                  bool
+	StdinRedirect          bool
+	args                   []string
+	dashIdx                int
+	parsedArgs             bool
+	appliedGeneralOpts     bool
+	stdinRedirected        bool
+	isParentValidation     bool
+	muxDaemonSpecFD        int
+	muxDaemonMode          bool
+	bgChildSpecFD          int
+	bgChildMode            bool
+	preserveDaemonSelector bool
+	hostFromPositional     bool
 
 	Target config.ConnectionTarget
 
@@ -62,16 +95,20 @@ type SshOptions struct {
 	stdinScript  bool
 	NoLoginShell bool
 
-	execution     execExecutionOptions
-	commandPlan   *ssh.CommandPlan
-	targetNodeIDs []string
+	execution           execExecutionOptions
+	commandPlan         *ssh.CommandPlan
+	effectiveSSHOptions *ssh.Options
+	resolvedTarget      *ssh.TargetContext
+	targetNodeIDs       []string
 }
 
 func NewSshOptions() *SshOptions {
 	return &SshOptions{
-		Sudo:         false,
-		NoLoginShell: false,
-		dashIdx:      -1,
+		Sudo:            false,
+		NoLoginShell:    false,
+		dashIdx:         -1,
+		muxDaemonSpecFD: -1,
+		bgChildSpecFD:   -1,
 	}
 }
 
@@ -99,17 +136,22 @@ func newCmdSshWithOptions(o *SshOptions) *cobra.Command {
 	// OpenSSH-compatible flags
 	cmd.Flags().Uint16VarP(&o.Port, "port", "p", 0, i18n.T("flag_port"))
 	cmd.Flags().StringVarP(&o.User, "login", "l", "", i18n.T("flag_login"))
-	cmd.Flags().StringVarP(&o.IdentityFile, "identity", "i", "", i18n.T("flag_identity"))
+	cmd.Flags().StringArrayVarP(&o.IdentityFiles, "identity", "i", nil, i18n.T("flag_identity"))
+	cmd.Flags().StringVarP(&o.CipherSpec, "cipher", "c", "", i18n.T("flag_ssh_cipher"))
 	cmd.Flags().StringVarP(&o.JumpHost, "jump", "J", "", i18n.T("flag_jump"))
-	cmd.Flags().StringSliceVarP(&o.LocalForwards, "local-forward", "L", []string{}, i18n.T("flag_local_forward"))
-	cmd.Flags().StringSliceVarP(&o.RemoteForwards, "remote-forward", "R", []string{}, i18n.T("flag_remote_forward"))
+	cmd.Flags().StringArrayVarP(&o.LocalForwards, "local-forward", "L", []string{}, i18n.T("flag_local_forward"))
+	cmd.Flags().StringArrayVarP(&o.RemoteForwards, "remote-forward", "R", []string{}, i18n.T("flag_remote_forward"))
 	cmd.Flags().BoolVarP(&o.NoCmd, "no-cmd", "N", false, i18n.T("flag_no_cmd"))
-	cmd.Flags().StringVarP(&o.DynamicForward, "dynamic-forward", "D", "", i18n.T("flag_dynamic_forward"))
+	cmd.Flags().BoolVarP(&o.Subsystem, "subsystem", "s", false, i18n.T("flag_ssh_subsystem"))
+	cmd.Flags().StringVarP(&o.EscapeCharSpec, "escape-char", "e", "", i18n.T("flag_ssh_escape_char"))
+	cmd.Flags().VarP(&addressFamilyFlagValue{target: &o.ForwardAgentSpec, value: "yes"}, "forward-agent", "A", i18n.T("flag_ssh_forward_agent"))
+	cmd.Flags().VarP(&addressFamilyFlagValue{target: &o.ForwardAgentSpec, value: "no"}, "no-forward-agent", "a", i18n.T("flag_ssh_no_forward_agent"))
+	o.registerForwardAndSessionFlags(cmd)
 	cmd.Flags().BoolVarP(&o.BgRun, "background", "f", false, i18n.T("flag_background"))
 	cmd.Flags().BoolVarP(&o.StdinRedirect, "stdin-redirect", "n", false, i18n.T("flag_stdin_redirect"))
 
 	// xops-enhanced flags (long-form only, no short flags to avoid OpenSSH conflicts)
-	cmd.Flags().StringVar(&o.Host, "host", "", i18n.T("flag_host"))
+	registerSelectorFlag(cmd.Flags(), &o.Host, "host", "", i18n.T("flag_host"))
 	cmd.Flags().BoolVar(&o.PasswordStdin, "password-stdin", false, i18n.T("flag_password_stdin"))
 	cmd.Flags().BoolVar(&o.PassphraseStdin, "passphrase-stdin", false, i18n.T("flag_passphrase_stdin"))
 	cmd.Flags().StringVar(&o.OTP, "otp", "", i18n.T("flag_otp"))
@@ -117,75 +159,287 @@ func newCmdSshWithOptions(o *SshOptions) *cobra.Command {
 	cmd.Flags().StringVar(&o.Remember, "remember", "", i18n.T("flag_remember"))
 	cmd.Flags().BoolVar(&o.Sudo, "sudo", false, i18n.T("flag_sudo"))
 	cmd.Flags().StringVar(&o.Alias, "alias", "", i18n.T("flag_alias"))
-	cmd.Flags().StringSliceVar(&o.Tags, "tag", []string{}, i18n.T("flag_tag"))
+	registerSelectorSliceFlag(cmd.Flags(), &o.Tags, "tag", i18n.T("flag_tag"))
 	o.execution.register(cmd)
 	cmd.Flags().BoolVar(&o.NoLoginShell, "no-login", false, i18n.T("flag_exec_no_login"))
+	cmd.Flags().IntVar(&o.muxDaemonSpecFD, muxDaemonSpecFDFlag, -1, "")
+	_ = cmd.Flags().MarkHidden(muxDaemonSpecFDFlag)
+	cmd.Flags().IntVar(&o.bgChildSpecFD, bgChildSpecFDFlag, -1, "")
+	_ = cmd.Flags().MarkHidden(bgChildSpecFDFlag)
 
 	cmd.MarkFlagsMutuallyExclusive("otp", "otp-stdin")
 
 	return cmd
 }
 
+func (o *SshOptions) readSecretsFromStdin() (bool, error) {
+	return readCLISecretsFromStdin(o)
+}
+
+// canonicalIdentityFileSlice normalizes a CLI identity-file list through
+// core/ssh.PathList so the first "none" sentinel truncates subsequent entries
+// while preserving the sentinel for downstream cross-tier merging.
+func canonicalIdentityFileSlice(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	pl, err := ssh.ParsePathListItems(keys)
+	if err != nil {
+		return slices.Clone(keys)
+	}
+	if pl.IsUnset() {
+		return nil
+	}
+	return strings.Split(pl.String(), "\n")
+}
+
+func (o *SshOptions) syncIdentityFiles() {
+	if o == nil {
+		return
+	}
+	if len(o.IdentityFiles) > 0 {
+		o.IdentityFiles = canonicalIdentityFileSlice(o.IdentityFiles)
+		if o.IdentityFile == "" && config.ValidatePersistableIdentityPath(o.IdentityFiles[0]) == nil {
+			o.IdentityFile = o.IdentityFiles[0]
+		}
+	} else if o.IdentityFile != "" {
+		o.IdentityFiles = canonicalIdentityFileSlice([]string{o.IdentityFile})
+	}
+}
+
+func (o *SshOptions) effectiveIdentityFiles() []string {
+	if o == nil {
+		return nil
+	}
+	o.syncIdentityFiles()
+	if len(o.IdentityFiles) > 0 {
+		return append([]string(nil), o.IdentityFiles...)
+	}
+	if o.IdentityFile != "" {
+		return []string{o.IdentityFile}
+	}
+	return nil
+}
+
+// normalizeCLIIdentityPath converts plain relative or ~/ paths to absolute paths
+// while preserving "none" and token/env-bearing patterns (%d, ${VAR}) for core/ssh.
+func normalizeCLIIdentityPath(raw string) string {
+	setting, err := ssh.ParseIdentityPathSetting(raw, true)
+	if err != nil {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		// Preserve invalid syntax/control chars verbatim so downstream core/ssh
+		// option validation fails closed instead of mangling or dropping the entry.
+		return raw
+	}
+	switch {
+	case setting.Unset():
+		return ""
+	case setting.Disabled():
+		return strings.TrimSpace(raw)
+	case setting.IsTemplate():
+		return setting.Raw
+	default:
+		return utils.ToAbsolutePath(setting.Raw)
+	}
+}
+
+func (o *SshOptions) absIdentityFiles() []string {
+	keys := o.effectiveIdentityFiles()
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if norm := normalizeCLIIdentityPath(k); norm != "" {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func (o *SshOptions) effectiveCLIJumpHost() string {
+	if o == nil {
+		return ""
+	}
+	return o.JumpHost
+}
+
+func (o *SshOptions) controlSessionOptions() (adapter.SessionControlOptions, error) {
+	sessionOpts, err := o.control.ToSessionControlOptionsWithJump(o.effectiveCLIJumpHost())
+	if err != nil {
+		return sessionOpts, err
+	}
+	if o.identityFromCLIOptions && sessionOpts.Options != nil {
+		sessionOpts.Options.Delete(ssh.OptionIdentityFile)
+	}
+	return sessionOpts, nil
+}
+
+func (o *SshOptions) originalHostForExpansion() string {
+	if o == nil {
+		return ""
+	}
+	if o.originalHost != "" {
+		return o.originalHost
+	}
+	if s := strings.TrimSpace(o.Target.Selector); s != "" {
+		return config.UnwrapOpenSSHSelector(s)
+	}
+	if s := strings.TrimSpace(o.Host); s != "" && !strings.Contains(s, ",") {
+		return config.UnwrapOpenSSHSelector(s)
+	}
+	if !o.nonHostArgs && len(o.args) > 0 {
+		if _, h, _, err := utils.ParseAddr(o.args[0]); err == nil && h != "" {
+			return config.UnwrapOpenSSHSelector(h)
+		}
+		return strings.TrimSpace(o.args[0])
+	}
+	return ""
+}
+
+func (o *SshOptions) effectiveHostName() (string, error) {
+	if o == nil {
+		return "", nil
+	}
+	if strings.TrimSpace(o.expandHost) != "" {
+		return o.effectiveHostNameForHost(o.expandHost)
+	}
+	return o.effectiveHostNameForHost(o.originalHostForExpansion())
+}
+
+func (o *SshOptions) syncResolvedTargetHosts(provider config.ConfigProvider) {
+	if o == nil || provider == nil {
+		return
+	}
+	connTarget := effectiveConnectionTarget(o, "")
+	selector := strings.TrimSpace(connTarget.Selector)
+	if selector == "" {
+		return
+	}
+	hasPresetOriginal := o.canonicalized || (o.originalHost != "" && !o.syncedTargetHosts)
+	resolved, err := config.ResolveTarget(provider, connTarget)
+	origHost, expandHost := resolveTargetOriginalAndExpandHosts(
+		hasPresetOriginal,
+		o.originalHost,
+		selector,
+		resolved,
+		err == nil,
+	)
+	o.syncedTargetHosts = true
+	if (!o.isMuxDaemon() && !hasPresetOriginal) || o.originalHost == "" {
+		o.originalHost = origHost
+	}
+	if expandHost != "" {
+		o.expandHost = expandHost
+	}
+}
+
+func (o *SshOptions) effectiveHostNameForHost(host string) (string, error) {
+	if o == nil {
+		return "", nil
+	}
+	if o.cliHostName != "" {
+		base := strings.TrimSpace(host)
+		if base == "" {
+			base = o.originalHostForExpansion()
+		}
+		expanded, err := ssh.ExpandHostName(o.cliHostName, base)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(expanded), "]"), "["), nil
+	}
+	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(o.HostName), "]"), "["), nil
+}
+
 func (o *SshOptions) Complete(cmd *cobra.Command, args []string) error {
 	o.args = args
 	o.dashIdx = -1
 	o.parsedArgs = false
+	o.hostFromPositional = false
 	o.appliedGeneralOpts = false
 	var flags *pflag.FlagSet
 	if cmd != nil {
 		flags = cmd.Flags()
 		o.dashIdx = cmd.ArgsLenAtDash()
 	}
+	o.control.ctlCmdSet = flags != nil && flags.Changed("control-command")
+	if flags != nil && flags.Changed(muxDaemonSpecFDFlag) {
+		if flags.Changed(bgChildSpecFDFlag) {
+			return fmt.Errorf("--%s and --%s are mutually exclusive", muxDaemonSpecFDFlag, bgChildSpecFDFlag)
+		}
+		spec, err := readMuxDaemonSpecFromFD(o.muxDaemonSpecFD)
+		if err != nil {
+			return err
+		}
+		return o.applyMuxDaemonSpec(spec)
+	}
+	if flags != nil && flags.Changed(bgChildSpecFDFlag) {
+		if _, err := readBgChildSpecFromFD(o.bgChildSpecFD); err != nil {
+			return o.control.controlUsageError(err)
+		}
+		o.bgChildMode = true
+	}
 	if err := ApplyGeneralOptions(o, o.control.Options, flags); err != nil {
 		return o.control.controlUsageError(err)
 	}
-	if isMuxDaemonChild() {
+	if err := validateExplicitZeroPort(flags); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	if _, err := o.toSessionControlOptions(); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	isChild := o.isBackgroundChild()
+	ctlCmd := strings.ToLower(strings.TrimSpace(o.control.CtlCmd))
+	if o.isMuxDaemon() || isChild || (ctlCmd != "" && ctlCmd != "proxy") {
+		o.PasswordStdin = false
+		o.PassphraseStdin = false
+		o.OTPStdin = false
+	}
+	if o.isMuxDaemon() {
 		// The detached master daemon re-executes the original command line, but it
 		// only serves the control socket. Normalize before Complete reads stdin:
 		// with stdio on /dev/null a --password-stdin read would fail the child and
 		// silently break ControlPersist.
-		o.PasswordStdin = false
-		o.PassphraseStdin = false
-		o.OTPStdin = false
-		o.NoCmd = true
-		o.Command = ""
-		o.stdinScript = false
+		o.normalizeForMuxDaemon()
 		o.StdinRedirect = true
 		return nil
 	}
 	o.execution.capturePresence(cmd)
-	hadCredentialStdin := o.OTPStdin || o.PasswordStdin || o.PassphraseStdin
-	if o.OTP != "" && o.OTPStdin {
-		return errors.New(i18n.T("err_otp_mutually_exclusive"))
+	return o.completeStdinAndScriptInput(isChild, ctlCmd)
+}
+
+func (o *SshOptions) completeStdinAndScriptInput(isChild bool, ctlCmd string) error {
+	if isChild || (ctlCmd != "" && ctlCmd != "proxy") {
+		return nil
 	}
-	if o.OTPStdin {
-		otp, err := utils.ReadSecretLineFromStdin()
-		if err != nil {
-			return fmt.Errorf("read otp from stdin: %w", err)
-		}
-		o.OTP = otp
-		o.OTPStdin = false
+	if err := o.validateCompleteStdinCredentials(); err != nil {
+		return o.control.controlUsageError(err)
 	}
-	if o.PasswordStdin {
-		pwd, err := utils.ReadSecretFromStdin()
-		if err != nil {
-			return fmt.Errorf("read password from stdin: %w", err)
-		}
-		o.Password = pwd
+	hadCredentialStdin, err := o.readSecretsFromStdin()
+	if err != nil {
+		return o.control.controlUsageError(err)
 	}
-	if o.PassphraseStdin {
-		pass, err := utils.ReadSecretFromStdin()
-		if err != nil {
-			return fmt.Errorf("read passphrase from stdin: %w", err)
-		}
-		o.Passphrase = pass
-	}
-	ctlCmd := strings.ToLower(strings.TrimSpace(o.control.CtlCmd))
-	if !o.StdinRedirect && !hadCredentialStdin && (ctlCmd == "" || ctlCmd == "proxy") {
-		stat, err := os.Stdin.Stat()
-		if err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
+	if !o.effectiveStdinNull() && !o.effectiveNoCmd() && !hadCredentialStdin && o.StdioForward == "" && !o.Subsystem {
+		if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
 			o.stdinScript = true
 		}
+	}
+	return nil
+}
+
+func (o *SshOptions) validateCompleteStdinCredentials() error {
+	bgRun, bgErr := o.effectiveBgRunChecked()
+	if bgErr != nil {
+		return bgErr
+	}
+	if bgRun && (o.PasswordStdin || o.PassphraseStdin || o.OTPStdin || o.OTP != "") {
+		return errors.New("background mode (-f) cannot be combined with stdin or one-time credential flags (--password-stdin, --passphrase-stdin, --otp, --otp-stdin); configure key/agent auth or persistent credentials instead")
+	}
+	if o.PasswordStdin || o.PassphraseStdin || o.OTPStdin {
+		return o.Validate()
 	}
 	return nil
 }
@@ -222,8 +476,12 @@ func (o *SshOptions) parseTarget(allowMissingHost bool) error {
 			return err
 		}
 		finalHost, finalUser, hasUser, finalPort, hasPort = applyParsedAddr(finalHost, finalUser, hasUser, finalPort, hasPort, h, u, p)
-	} else if finalHost != "" && !strings.HasPrefix(finalHost, config.OpenSSHNodePrefix) {
-		if u, h, p, err := utils.ParseAddr(finalHost); err == nil && h != "" {
+	} else if finalHost != "" && !o.preserveDaemonSelector {
+		u, h, p, err := utils.ParseAddr(finalHost)
+		if err != nil {
+			return err
+		}
+		if h != "" {
 			finalHost, finalUser, hasUser, finalPort, hasPort = applyParsedAddr("", finalUser, hasUser, finalPort, hasPort, h, u, p)
 		}
 	}
@@ -234,23 +492,49 @@ func (o *SshOptions) parseTarget(allowMissingHost bool) error {
 
 	selector := finalHost
 	trimmedRaw := strings.TrimSpace(rawSelector)
-	if isMuxDaemonChild() && strings.Contains(trimmedRaw, "@") && strings.Contains(trimmedRaw, ":") {
+	if o.isMuxDaemon() && strings.Contains(trimmedRaw, "@") && strings.Contains(trimmedRaw, ":") {
 		selector = trimmedRaw
 	}
 
-	hasJump := o.JumpHost != "" || isMuxDaemonChild()
+	proxyJump, hasJump := o.effectiveTargetProxyJump()
+	if o.isMuxDaemon() {
+		hasJump = true
+		if proxyJump == "" {
+			proxyJump = "none"
+		}
+	}
+	targetOrig := o.resolveTargetOriginalHost(selector)
 
 	o.Target = config.ConnectionTarget{
 		Selector:     selector,
 		RawSelector:  trimmedRaw,
+		OriginalHost: targetOrig,
 		User:         finalUser,
 		HasUser:      hasUser,
 		Port:         finalPort,
 		HasPort:      hasPort,
-		ProxyJump:    o.JumpHost,
+		ProxyJump:    proxyJump,
 		HasProxyJump: hasJump,
 	}
 	return nil
+}
+
+func (o *SshOptions) resolveTargetOriginalHost(selector string) string {
+	if targetOrig := strings.TrimSpace(o.Target.OriginalHost); targetOrig != "" {
+		return targetOrig
+	}
+	if o.canonicalized && o.originalHost != "" {
+		return o.originalHost
+	}
+	if o.isMuxDaemon() {
+		if orig := strings.TrimSpace(o.originalHost); orig != "" && !strings.ContainsAny(orig, "@:") {
+			cleanSelector := strings.TrimSpace(config.UnwrapOpenSSHSelector(selector))
+			if !strings.EqualFold(orig, cleanSelector) {
+				return orig
+			}
+		}
+	}
+	return ""
 }
 
 func applyParsedAddr(finalHost, finalUser string, hasUser bool, finalPort uint16, hasPort bool, h, u string, p uint16) (string, string, bool, uint16, bool) {
@@ -269,7 +553,7 @@ func applyParsedAddr(finalHost, finalUser string, hasUser bool, finalPort uint16
 }
 
 func (o *SshOptions) ensureGeneralOptionsApplied() error {
-	if o.appliedGeneralOpts || len(o.control.Options) == 0 {
+	if o == nil || o.appliedGeneralOpts || len(o.control.Options) == 0 {
 		return nil
 	}
 	return ApplyGeneralOptions(o, o.control.Options, nil)
@@ -286,20 +570,20 @@ func (o *SshOptions) ensureArgsParsed() error {
 	// When no --host flag was given, the first positional argument is always
 	// the target host (including `xops ssh -- host cmd`).
 	commandArgs := o.args
-	if o.Host == "" && len(commandArgs) > 0 {
+	fromPositional := o.Host == "" && len(commandArgs) > 0
+	if fromPositional {
 		commandArgs = commandArgs[1:]
 	}
 	if err := o.parseArgs(); err != nil {
 		return err
 	}
 	o.parsedArgs = true
-	if isMuxDaemonChild() {
+	o.hostFromPositional = fromPositional
+	if o.isMuxDaemon() {
 		// parseArgs rebuilds the target from the preserved positional arguments, so
 		// the daemon normalization above must be re-applied before the command
 		// boundary is turned back into an executable command.
-		o.NoCmd = true
-		o.Command = ""
-		o.stdinScript = false
+		o.normalizeForMuxDaemon()
 		commandArgs = nil
 	}
 	if o.Command == "" && len(commandArgs) > 0 {
@@ -318,36 +602,238 @@ func (o *SshOptions) Validate() error {
 	if err := o.control.Validate(); err != nil {
 		return err
 	}
-	if isMuxDaemonChild() {
+	if o.isMuxDaemon() {
 		// Validate runs after Complete and would otherwise rebuild a command from
 		// the preserved positional arguments that the daemon must never execute.
-		o.NoCmd = true
-		o.Command = ""
-		o.stdinScript = false
+		o.normalizeForMuxDaemon()
 	}
-	if o.OTP != "" && o.OTPStdin {
-		return errors.New(i18n.T("err_otp_mutually_exclusive"))
-	}
-	if err := utils.ValidateRememberPolicy(o.Remember); err != nil {
-		return err
+	if err := validateCommonSSHBaseOptions(o); err != nil {
+		return o.control.controlUsageError(err)
 	}
 	if err := o.ensureArgsParsed(); err != nil {
 		return o.control.controlUsageError(err)
 	}
-	if o.BgRun && !o.NoCmd {
-		return errors.New(i18n.T("ssh_err_background_requires_nocmd"))
-	}
-	if o.BgRun && (o.OTP != "" || o.OTPStdin) {
-		return fmt.Errorf("background mode (-f) cannot be combined with one-time --otp or --otp-stdin; configure persistent identity otp instead")
-	}
-	if strings.Contains(o.Alias, "@") || strings.Contains(o.Alias, ":") {
-		return errors.New(i18n.T("ssh_err_alias_invalid"))
+	if err := o.validateForwardAndSessionFlags(); err != nil {
+		return o.control.controlUsageError(err)
 	}
 	ctlCmd := strings.ToLower(strings.TrimSpace(o.control.CtlCmd))
 	if ctlCmd != "" && ctlCmd != "proxy" {
+		if o.effectiveBgRun() {
+			return o.control.controlUsageError(fmt.Errorf("background mode (-f / ForkAfterAuthentication) cannot be combined with control command -O %s", ctlCmd))
+		}
 		return nil
 	}
-	return o.prepareCommandPlan()
+	if err := o.validateBackgroundFlags(); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	if err := o.prepareCommandPlan(); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	return nil
+}
+
+func (o *SshOptions) validateBackgroundCredentialInvariants() error {
+	if !o.effectiveBgRun() {
+		return nil
+	}
+	if o.PasswordStdin || o.PassphraseStdin || o.Password != "" || o.Passphrase != "" {
+		return errors.New("background mode (-f) cannot be combined with stdin or inline password/passphrase authentication; configure key/agent auth or persistent credentials instead")
+	}
+	if o.OTP != "" || o.OTPStdin {
+		return errors.New("background mode (-f) cannot be combined with one-time --otp or --otp-stdin; configure persistent identity otp instead")
+	}
+	return nil
+}
+
+func (o *SshOptions) validateBackgroundFlags() error {
+	if !o.effectiveBgRun() {
+		return nil
+	}
+	if err := o.validateBackgroundCredentialInvariants(); err != nil {
+		return err
+	}
+	if !o.effectiveNoCmd() && o.Command == "" && !o.stdinScript {
+		hasRemoteCmd, err := o.hasNonEmptyRemoteCommand()
+		if err != nil {
+			return err
+		}
+		if hasRemoteCmd {
+			return nil
+		}
+		allowed, err := o.canConfigSupplyBackgroundSession()
+		if err != nil {
+			return err
+		}
+		if allowed.Allowed() {
+			return nil
+		}
+		return errors.New(i18n.T("ssh_err_background_requires_nocmd"))
+	}
+	return nil
+}
+
+func (o *SshOptions) canConfigSupplyBackgroundSession() (verdict.Verdict, error) {
+	if o == nil || o.isMuxDaemon() {
+		return verdict.Deny, nil
+	}
+	sessionOpts, err := o.toSessionControlOptions()
+	if err != nil {
+		return verdict.Deny, err
+	}
+	cliSessionTypeLocked := false
+	cliRemoteCmdLocked := false
+	if cliOpts := sessionOpts.ToSSHOptions(); cliOpts != nil {
+		cliSessionTypeLocked = strings.TrimSpace(cliOpts.Get(ssh.OptionSessionType)) != ""
+		cliRemoteCmdLocked = strings.TrimSpace(cliOpts.Get(ssh.OptionRemoteCommand)) != ""
+	}
+	if cliSessionTypeLocked && cliRemoteCmdLocked {
+		return verdict.Deny, nil
+	}
+	provider, err := o.loadBackgroundSessionProbeProvider()
+	if err != nil {
+		return verdict.Deny, err
+	}
+	if provider == nil {
+		return verdict.Deny, nil
+	}
+	ok, err := o.probeTargetBackgroundSession(provider, sessionOpts, cliSessionTypeLocked, cliRemoteCmdLocked)
+	if err != nil {
+		return verdict.Deny, err
+	}
+	if ok {
+		return verdict.Allow, nil
+	}
+	return verdict.Deny, nil
+}
+
+func (o *SshOptions) loadBackgroundSessionProbeProvider() (config.ConfigProvider, error) {
+	var cfg *config.Configuration
+	configPath, keyPath, pathErr := utils.GetConfigFilePath()
+	if pathErr != nil {
+		return nil, fmt.Errorf("get config file path failed: %w", pathErr)
+	}
+	if _, statErr := os.Stat(configPath); statErr == nil {
+		loaded, loadErr := config.NewDefaultStore(configPath, keyPath).Load()
+		if loadErr != nil {
+			return nil, fmt.Errorf("%s: %w", i18n.T("ssh_err_load_config"), loadErr)
+		}
+		cfg = loaded
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat config file %q: %w", configPath, statErr)
+	}
+	cfgFile := strings.TrimSpace(o.control.ConfigFile)
+	if cfgFile != "" {
+		var base config.ConfigProvider
+		if cfg != nil {
+			base = config.NewProviderWithoutOpenSSH(cfg)
+		}
+		return config.WithOpenSSHConfigOverride(base, cfgFile)
+	}
+	return config.NewProviderWithBrokenOpenSSHFallback(cfg), nil
+}
+
+func (o *SshOptions) probeTargetBackgroundSession(
+	provider config.ConfigProvider,
+	sessionOpts adapter.SessionControlOptions,
+	cliSessionTypeLocked, cliRemoteCmdLocked bool,
+) (bool, error) {
+	probe := *o
+	connTarget := effectiveConnectionTarget(&probe, "")
+	nodeID := ""
+	matchedSavedNode := false
+	if strings.TrimSpace(connTarget.Selector) != "" {
+		resolved, err := config.ResolveTarget(provider, connTarget)
+		if err != nil {
+			if !errors.Is(err, config.ErrNodeNotFound) {
+				return false, err
+			}
+		} else {
+			matchedSavedNode = isResolvedSavedNode(resolved)
+			nodeID = resolvedControlLookupNodeID(resolved)
+		}
+	}
+	if probe.probeCandidateBackgroundSession(provider, nodeID, connTarget, sessionOpts, cliSessionTypeLocked, cliRemoteCmdLocked) {
+		return true, nil
+	}
+	rawHost := strings.TrimSpace(connTarget.Selector)
+	if rawHost == "" || matchedSavedNode || config.IsOpenSSHNodeID(rawHost) {
+		return false, nil
+	}
+	for _, fqdn := range config.CanonicalDomainCandidatesWithOptions(provider, rawHost, probe.control.Options, probe.effectiveCLIJumpHost()) {
+		candProbe := *o
+		candProbe.canonicalized = true
+		candProbe.originalHost = rawHost
+		candProbe.expandHost = rawHost
+		candProbe.Host = fqdn
+		candProbe.Target.Selector = fqdn
+		candProbe.Target.OriginalHost = rawHost
+		if hasActiveCLIHostName(candProbe.cliHostName, candProbe.HostName) {
+			candProbe.cliHostName = fqdn
+			candProbe.HostName = fqdn
+		}
+		candTarget := effectiveConnectionTarget(&candProbe, "")
+		candNodeID := config.OpenSSHNodePrefix + fqdn
+		resolved, err := config.ResolveTarget(provider, candTarget)
+		if err != nil {
+			if !errors.Is(err, config.ErrNodeNotFound) {
+				return false, err
+			}
+		} else if id := resolvedControlLookupNodeID(resolved); id != "" {
+			candNodeID = id
+		}
+		if candProbe.probeCandidateBackgroundSession(provider, candNodeID, candTarget, sessionOpts, cliSessionTypeLocked, cliRemoteCmdLocked) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hasControlProbeSessionAuth(auth adapter.SessionAuth) bool {
+	return auth.ProxyJump != "" || auth.OriginalHost != "" || auth.CanonicalHost != "" ||
+		auth.HostName != "" || auth.User != "" || auth.Port > 0
+}
+
+func (o *SshOptions) probeCandidateBackgroundSession(
+	provider config.ConfigProvider,
+	nodeID string,
+	connTarget config.ConnectionTarget,
+	sessionOpts adapter.SessionControlOptions,
+	cliSessionTypeLocked, cliRemoteCmdLocked bool,
+) bool {
+	target, err := controlTarget(o, provider, nodeID)
+	if err != nil {
+		return false
+	}
+	lookupKey, sessionAuth := resolveControlSessionLookup(o, provider, nodeID, connTarget, target)
+	var adpOpts []adapter.Option
+	if lookupKey != "" && hasControlProbeSessionAuth(sessionAuth) {
+		adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(lookupKey, sessionAuth))
+	}
+	pol, err := adapter.NewSSHAdapter(provider, adpOpts...).Resolve(context.Background(), adapter.ResolveRequest{
+		NodeID:         lookupKey,
+		SessionControl: &sessionOpts,
+	})
+	if err != nil {
+		return false
+	}
+	eff := pol.Options()
+	if eff == nil {
+		return false
+	}
+	if !cliSessionTypeLocked && eff.SessionType() == ssh.SessionTypeNone {
+		return true
+	}
+	if !cliRemoteCmdLocked {
+		if rc := strings.TrimSpace(eff.Get(ssh.OptionRemoteCommand)); rc != "" && !ssh.IsNoneValue(rc) {
+			return true
+		}
+	}
+	canonMode := strings.TrimSpace(eff.Get(ssh.OptionCanonicalizeHostname))
+	if (canonMode == ssh.CanonicalizeHostnameYes || canonMode == ssh.CanonicalizeHostnameAlways) &&
+		strings.TrimSpace(eff.Get(ssh.OptionCanonicalizePermittedCNAMEs)) != "" {
+		return true
+	}
+	return false
 }
 
 func (o *SshOptions) Run() error {
@@ -356,35 +842,22 @@ func (o *SshOptions) Run() error {
 
 // RunContext starts the SSH operation and propagates caller cancellation.
 func (o *SshOptions) RunContext(ctx context.Context) (err error) {
+	if err := o.ensureGeneralOptionsApplied(); err != nil {
+		return err
+	}
 	if o.control.CtlCmd != "" {
 		return ExecuteControlCommand(ctx, o)
 	}
 
-	isChild := os.Getenv(sshBackgroundChildEnv) == "true"
-	if isMuxDaemonChild() {
+	isChild := o.isBackgroundChild()
+	if o.isMuxDaemon() {
 		// A detached multiplexing daemon serves the control socket only. It must
 		// never re-run the command or read the terminal the parent handed over.
-		o.NoCmd = true
-		o.Command = ""
-		o.stdinScript = false
+		o.normalizeForMuxDaemon()
 		o.StdinRedirect = true
 	}
 
-	// -n 功能：如果是非后台运行或已是后台子进程，且指定了 -n，直接重定向标准输入到 /dev/null
-	if o.StdinRedirect && (!o.BgRun || isChild) {
-		devNull, err := os.Open(os.DevNull)
-		if err != nil {
-			return fmt.Errorf("open %s for SSH stdin failed: %w", os.DevNull, err)
-		}
-		oldStdin := os.Stdin
-		os.Stdin = devNull
-		defer func() {
-			os.Stdin = oldStdin
-			if closeErr := devNull.Close(); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close SSH stdin redirect failed: %w", closeErr))
-			}
-		}()
-	}
+	ecBg := o.effectiveBgRun()
 
 	observer, finishDiagnostics, diagnosticErr := o.startDiagnostics(ctx)
 	if diagnosticErr != nil {
@@ -395,7 +868,7 @@ func (o *SshOptions) RunContext(ctx context.Context) (err error) {
 		o.diagnostics = nil
 		err = errors.Join(err, finishDiagnostics())
 	}()
-	if o.BgRun && !isChild {
+	if ecBg && !isChild {
 		return o.runParentDaemon(ctx)
 	}
 
@@ -413,15 +886,71 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 		return fmt.Errorf("%s: %w", i18n.T("ssh_err_load_config"), err)
 	}
 
-	provider, err := config.NewRepository(cfg, configStore)
+	repo, err := config.NewRepository(cfg, configStore)
 	if err != nil {
 		return fmt.Errorf("create configuration repository: %w", err)
 	}
-
-	nodeID, _, err := o.resolveNode(ctx, provider)
+	provider, err := config.WithOpenSSHConfigOverride(repo, o.control.ConfigFile)
 	if err != nil {
 		return err
 	}
+
+	return o.runParentDaemonWithProvider(ctx, cfg, provider)
+}
+
+func (o *SshOptions) runParentDaemonWithProvider(ctx context.Context, cfg *config.Configuration, provider config.ConfigProvider) error {
+	return o.withValidatedConnectionNode(ctx, provider, func(lease config.PendingLease) error {
+		if err := o.validateBackgroundProxyCommand(provider, lease.NodeID()); err != nil {
+			return err
+		}
+		return o.runParentDaemonWithLease(ctx, cfg, provider, lease)
+	})
+}
+
+func (o *SshOptions) validateBackgroundProxyCommand(provider config.ConfigProvider, nodeID string) error {
+	if o == nil || !o.effectiveBgRun() {
+		return nil
+	}
+	hasProxy, err := o.hasActiveProxyCommandInPath(provider, nodeID, nil)
+	if err != nil {
+		return fmt.Errorf("verify background mode (-f) ProxyCommand failed: %w", err)
+	}
+	if hasProxy {
+		return fmt.Errorf("background mode (-f) cannot be combined with ProxyCommand")
+	}
+	return nil
+}
+
+func (o *SshOptions) validatePostResolutionSessionInvariants() error {
+	if o.effectiveStdinNull() || o.effectiveNoCmd() {
+		o.stdinScript = false
+	}
+	if err := o.validateSubsystemFlags(); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	if o.effectiveNoCmd() && o.StdioForward == "" && o.Command != "" {
+		return o.control.controlUsageError(errors.New(i18n.T("ssh_err_nocmd_with_command")))
+	}
+	if o.effectiveBgRun() && o.StdioForward != "" {
+		return o.control.controlUsageError(errors.New(i18n.T("ssh_err_stdio_forward_with_bg")))
+	}
+	if err := o.validateBackgroundCredentialInvariants(); err != nil {
+		return o.control.controlUsageError(err)
+	}
+	if o.effectiveBgRun() && !o.effectiveNoCmd() && o.Command == "" && !o.stdinScript {
+		hasRemoteCmd, err := o.hasNonEmptyRemoteCommand()
+		if err != nil {
+			return o.control.controlUsageError(err)
+		}
+		if !hasRemoteCmd {
+			return o.control.controlUsageError(errors.New(i18n.T("ssh_err_background_requires_nocmd")))
+		}
+	}
+	return nil
+}
+
+func (o *SshOptions) runParentDaemonWithLease(ctx context.Context, cfg *config.Configuration, provider config.ConfigProvider, lease config.PendingLease) (err error) {
+	nodeID := lease.NodeID()
 	adpOpts, optErr := o.buildAdapterOptions(nodeID, cfg, provider)
 	if optErr != nil {
 		return optErr
@@ -432,11 +961,14 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 	// registered a node-level session override, and a node override outranks the
 	// global default used by other nodes.
 	adpOpts = append(adpOpts, disableSessionControlForParent(nodeID))
-	var connector *ssh.Connector
-	if isMuxDaemonChild() {
-		connector = newNonInteractiveConnector(provider, adpOpts, ssh.WithSessionConfirmer(o.interaction), ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
+	var (
+		connector *ssh.Connector
+		adp       *adapter.SSHAdapter
+	)
+	if o.isMuxDaemon() {
+		connector, adp = newNonInteractiveConnectorAndAdapter(provider, adpOpts, ssh.WithSessionConfirmer(o.interaction), ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
 	} else {
-		connector = newCLIConnectorWithAdapterOptions(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
+		connector, adp = newCLIConnectorAndAdapter(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
 	}
 	var connectorClosed bool
 	defer func() {
@@ -449,6 +981,11 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 		promptErr := promptPressEnterIfTUI(os.Stdin, os.Stdout)
 		return errors.Join(sshConnectionError(nodeID, err), promptErr)
 	}
+	if finalizeErr := adp.FinalizePendingConnection(ctx, lease, client); finalizeErr != nil {
+		_ = connector.EvictClient(client)
+		promptErr := promptPressEnterIfTUI(os.Stdin, os.Stdout)
+		return errors.Join(sshConnectionError(nodeID, finalizeErr), promptErr)
+	}
 
 	// 无论如何，在 runParentDaemon 退出时，或者有任何 panic 发生时，确保 client 必被关闭
 	var clientClosed bool
@@ -459,9 +996,14 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 			}
 		}
 	}()
+	if lcErr := runPostAuthLocalCommand(ctx, client, o.effectiveSSHOptions, os.Stderr, o.isBackgroundChild()); lcErr != nil {
+		return lcErr
+	}
 
 	// Validation tunnels own their child context. Closing them must leave the
 	// command-owned output context alive until auxiliary output has flushed.
+	o.isParentValidation = true
+	defer func() { o.isParentValidation = false }()
 	tunnels, err := o.startTunnels(ctx, nil, client)
 	if err != nil {
 		return err
@@ -480,16 +1022,18 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 	}
 	connectorClosed = true
 
+	return spawnBackgroundSSHChild()
+}
+
+func spawnBackgroundSSHChild() (err error) {
 	// 启动后台子进程
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
 	}
-	cmd := exec.Command(exe, os.Args[1:]...)
-	cmd.Env = append(os.Environ(), sshBackgroundChildEnv+"=true")
 
-	// 子进程的 stdin/stdout/stderr 均重定向到 /dev/null
-	devNull, err := os.Open(os.DevNull)
+	// 子进程的 stdin/stdout/stderr 均重定向到 /dev/null（Windows 下 stdin 为 spec 匿名管道）
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0) //nolint:forbidigo // open os.DevNull for detached child stdio redirection
 	if err != nil {
 		return fmt.Errorf("failed to open /dev/null: %w", err)
 	}
@@ -498,70 +1042,120 @@ func (o *SshOptions) runParentDaemon(ctx context.Context) (err error) {
 			err = errors.Join(err, fmt.Errorf("close SSH daemon stdio redirect failed: %w", closeErr))
 		}
 	}()
-	cmd.Stdin = devNull
-	cmd.Stdout = devNull
-	cmd.Stderr = devNull
 
-	if err := startDaemonProcess(cmd); err != nil {
+	if _, err := startBackgroundSSHCommand(exe, os.Args[1:], devNull); err != nil {
 		return fmt.Errorf("failed to start background daemon: %w", err)
 	}
 
 	return nil
 }
 
-func (o *SshOptions) buildAdapterOptions(nodeID string, cfg *config.Configuration, repository *config.Repository) ([]adapter.Option, error) {
+func (o *SshOptions) buildAdapterOptions(nodeID string, cfg *config.Configuration, repository config.ConfigProvider) ([]adapter.Option, error) {
 	if o.interaction == nil {
 		o.interaction = newCLIInteractionHandler()
 	}
-	shouldRemember, adpOpts := o.interaction.rememberOptions(utils.EffectiveRememberPolicy(o.Remember, cfg), cfg)
-	if isMuxDaemonChild() {
+	policy := utils.EffectiveRememberPolicy(o.Remember, cfg)
+	shouldRemember, adpOpts := o.interaction.rememberOptions(policy, cfg)
+	isChild := o.isBackgroundChild()
+	suppressConfirm := policy == utils.RememberPolicyNever || o.isMuxDaemon() || isChild
+	if o.isMuxDaemon() {
 		shouldRemember = false
-		adpOpts = append(adpOpts, adapter.WithNonInteractive(true))
+		adpOpts = append(adpOpts, adapter.WithNonInteractive(true), adapter.WithSessionOptions(false))
+	} else if isChild {
+		shouldRemember = false
+		adpOpts = append(adpOpts, adapter.WithNonInteractive(true), adapter.WithCredentialRecording(false))
+	} else {
+		adpOpts = append(adpOpts, adapter.WithLocalExecution(true))
+	}
+	if suppressConfirm {
+		adpOpts = append(adpOpts, adapter.WithSuppressNodeConfirmation(true))
 	}
 	// The global policy also covers ProxyJump nodes. The target-specific override
 	// below carries its explicit session material without leaking it to jumps.
-	adpOpts = append(adpOpts, adapter.WithGlobalSessionAuth(adapter.SessionAuth{Remember: shouldRemember}))
+	adpOpts = append(adpOpts, adapter.WithGlobalSessionAuth(adapter.SessionAuth{
+		Remember:                 shouldRemember,
+		SuppressNodeConfirmation: suppressConfirm,
+	}))
 	proxyJumpOverride := o.JumpHost
-	if proxyJumpOverride == "" && isMuxDaemonChild() {
+	if proxyJumpOverride == "" && o.isMuxDaemon() {
 		proxyJumpOverride = "none"
+	}
+	o.syncResolvedTargetHosts(repository)
+	hostNameOverride, hostErr := o.effectiveHostName()
+	if hostErr != nil {
+		return nil, hostErr
+	}
+	absKeys := o.absIdentityFiles()
+	firstKey := normalizeCLIIdentityPath(o.IdentityFile)
+	if firstKey == "" && len(absKeys) > 0 {
+		firstKey = absKeys[0]
 	}
 	// 总是注入 SessionAuthOverride（即使密码为空），以便 UpdateAuth / UpdateSudo
 	// 能根据 Remember 策略决定是否将交互提示获得的密码回写配置，而不是绕过策略检查。
+	_, canonHost := canonicalControlOriginAndHost(o)
 	adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(nodeID, adapter.SessionAuth{
-		Password:   o.Password,
-		Passphrase: o.Passphrase,
-		KeyPath:    utils.ToAbsolutePath(o.IdentityFile),
-		Remember:   shouldRemember,
-		OTP:        o.OTP,
-		ProxyJump:  proxyJumpOverride,
+		Password:                 o.Password,
+		Passphrase:               o.Passphrase,
+		KeyPath:                  firstKey,
+		KeyPaths:                 absKeys,
+		HostName:                 hostNameOverride,
+		OriginalHost:             o.originalHost,
+		CanonicalHost:            canonHost,
+		Remember:                 shouldRemember,
+		SuppressNodeConfirmation: suppressConfirm,
+		OTP:                      o.OTP,
+		ProxyJump:                proxyJumpOverride,
 	}))
 	if reg, regErr := utils.GetCredentialRegistry(cfg); regErr != nil {
 		return nil, fmt.Errorf("initialize credential resolver: %w", regErr)
 	} else if reg != nil {
 		adpOpts = append(adpOpts, adapter.WithCredentialSource(reg))
 	}
-	if shouldRemember {
-		adpOpts = append(adpOpts, enrollmentProbeOption())
-		if o.execution.enabled() || o.execution.noLoginSet {
-			adpOpts = append(adpOpts, adapter.WithEnrollmentProbeExclusions(nodeID))
-		}
-		persistence, err := o.interaction.automaticPersistenceOptions(repository, cfg)
-		if err != nil {
-			return nil, err
-		}
-		adpOpts = append(adpOpts, persistence...)
-	}
-
-	// Session Control Overrides (Tier 1)
-	sessionCtrlOpts, err := o.control.ToSessionControlOptions()
-	if err != nil {
+	if err := o.appendRememberPersistenceOptions(&adpOpts, nodeID, cfg, repository, shouldRemember); err != nil {
 		return nil, err
 	}
-	if !sessionCtrlOpts.IsEmpty() {
-		adpOpts = append(adpOpts, adapter.WithSessionControlOverride(nodeID, sessionCtrlOpts))
+
+	if err := o.appendSessionControlOverrides(&adpOpts, nodeID); err != nil {
+		return nil, err
 	}
 
 	return adpOpts, nil
+}
+
+func (o *SshOptions) appendRememberPersistenceOptions(adpOpts *[]adapter.Option, nodeID string, cfg *config.Configuration, repository config.ConfigProvider, shouldRemember bool) error {
+	repo, isRepo := repository.(*config.Repository)
+	if !isRepo {
+		*adpOpts = append(*adpOpts, adapter.WithCredentialRecording(false), adapter.WithSuppressNodeConfirmation(true))
+		return nil
+	}
+	if !shouldRemember {
+		return nil
+	}
+	*adpOpts = append(*adpOpts, enrollmentProbeOption())
+	if o.execution.enabled() || o.execution.noLoginSet || o.StdioForward != "" || o.Subsystem {
+		*adpOpts = append(*adpOpts, adapter.WithEnrollmentProbeExclusions(nodeID))
+	}
+	persistence, err := o.interaction.automaticPersistenceOptions(repo, cfg)
+	if err != nil {
+		return err
+	}
+	*adpOpts = append(*adpOpts, persistence...)
+	return nil
+}
+
+func (o *SshOptions) appendSessionControlOverrides(adpOpts *[]adapter.Option, nodeID string) error {
+	sessionCtrlOpts, err := o.toSessionControlOptions()
+	if err != nil {
+		return err
+	}
+	if sessionCtrlOpts.IsEmpty() {
+		return nil
+	}
+	if globalCtrl := sessionCtrlOpts.ConnectionWideOptions(); !globalCtrl.IsEmpty() {
+		*adpOpts = append(*adpOpts, adapter.WithGlobalSessionControl(globalCtrl))
+	}
+	*adpOpts = append(*adpOpts, adapter.WithSessionControlOverride(nodeID, sessionCtrlOpts))
+	return nil
 }
 
 // disableSessionControlForParent stops a -f parent from claiming the control
@@ -578,7 +1172,7 @@ func disableSessionControlForParent(nodeID string) adapter.Option {
 // getActiveMuxServer returns the in-process master serving this node, if any. The
 // control path must be expanded from the resolved connection target, exactly as
 // Connector.buildTargetContext does, otherwise %h/%p/%r/%C expand differently.
-func (o *SshOptions) getActiveMuxServer(ctx context.Context, provider *config.Repository, nodeID string) *ssh.MuxServer {
+func (o *SshOptions) getActiveMuxServer(ctx context.Context, provider config.ConfigProvider, nodeID string) *ssh.MuxServer {
 	expandedPath, err := controlSocketPath(o, provider, nodeID)
 	if err != nil || expandedPath == "" {
 		return nil
@@ -589,50 +1183,397 @@ func (o *SshOptions) getActiveMuxServer(ctx context.Context, provider *config.Re
 // handoffPersistentMaster releases this process's master and starts a detached
 // master so ControlPersist survives the session, matching OpenSSH behavior for a
 // command or interactive shell that finished.
-func (o *SshOptions) handoffPersistentMaster(ctx context.Context, connector *ssh.Connector, provider *config.Repository, nodeID string) error {
-	if isMuxDaemonChild() || o.BgRun {
-		// This process owns the master for its whole lifetime.
-		return nil
-	}
-	if o.NoCmd {
-		// A -N process holds the master until it stops; there is nothing to hand
-		// over, and spawning a second daemon would duplicate the master.
-		return nil
+func (o *SshOptions) shouldSkipMasterHandoff(ctx context.Context, connector *ssh.Connector, provider config.ConfigProvider, nodeID string) (bool, error) {
+	if o.isMuxDaemon() || o.effectiveBgRun() || o.effectiveNoCmd() {
+		return true, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
 		// The session was interrupted (Ctrl-C/cancellation). Reviving the master
 		// would resurrect what the user just stopped.
-		return nil
+		return true, nil
 	}
-	if err := drainOwnedMasters(ctx, connector); err != nil {
-		return nil
+	if err := drainOwnedMastersWithProvider(ctx, provider, connector); err != nil {
+		return true, err
 	}
 	if o.OTP != "" {
 		// A one-time code was already consumed by this process. Re-playing it in
 		// the daemon cannot succeed and may trip server-side MFA lockouts.
 		logger.DefaultLogger().Debugf("mux: skipping master handoff because a one-time password was used")
+		return true, nil
+	}
+	hasProxy, err := o.hasActiveProxyCommandInPath(provider, nodeID, connector)
+	if err != nil {
+		logger.DefaultLogger().Debugf("mux: skipping master handoff because ProxyCommand check failed: %v", err)
+		return true, err
+	}
+	if hasProxy {
+		// Detached --mux-daemon runs with localExecution disabled; keep ProxyCommand
+		// masters in foreground instead of handing off to a daemon that cannot re-dial.
+		logger.DefaultLogger().Debugf("mux: skipping master handoff because ProxyCommand is active")
+		return true, nil
+	}
+	return false, nil
+}
+
+func (o *SshOptions) hasActiveProxyCommandInPath(provider config.ConfigProvider, nodeID string, connector *ssh.Connector) (bool, error) {
+	return o.hasActiveProxyCommandInPathForTarget(provider, nodeID, connector, isTargetControlNode(o, nodeID))
+}
+
+func (o *SshOptions) hasActiveProxyCommandInPathForTarget(
+	provider config.ConfigProvider,
+	nodeID string,
+	connector *ssh.Connector,
+	isTarget bool,
+) (bool, error) {
+	sessionCtrlOpts, hasDirectProxy, err := o.resolveProxyCommandCheckSessionOptions()
+	if err != nil {
+		return true, err
+	}
+	if isTarget && hasDirectProxy {
+		return true, nil
+	}
+	if provider == nil {
+		return false, nil
+	}
+	checker, err := o.buildProxyCommandPathChecker(provider, nodeID, isTarget, sessionCtrlOpts)
+	if err != nil {
+		return true, err
+	}
+	if hasProxy, err := checker.checkNode(nodeID, isTarget); err != nil || hasProxy {
+		return true, err
+	}
+	if nodeID == "" && isTarget {
+		jumpChain, err := o.effectiveProxyJumpChain(provider, "")
+		if err != nil {
+			return true, err
+		}
+		for _, hop := range strings.Split(jumpChain, ",") {
+			if hasProxy, err := checker.checkNode(hop, false); err != nil || hasProxy {
+				return true, err
+			}
+		}
+	}
+	return checker.checkConnectorMasters(connector)
+}
+
+func (o *SshOptions) resolveProxyCommandCheckSessionOptions() (adapter.SessionControlOptions, bool, error) {
+	if o == nil {
+		return adapter.SessionControlOptions{}, false, nil
+	}
+	parsed, err := o.toSessionControlOptions()
+	if err != nil {
+		return adapter.SessionControlOptions{}, true, err
+	}
+	if o.effectiveSSHOptions != nil && o.effectiveSSHOptions.ActiveProxyCommand() != "" {
+		return parsed, true, nil
+	}
+	if opts := parsed.ToSSHOptions(); opts != nil && opts.ActiveProxyCommand() != "" {
+		return parsed, true, nil
+	}
+	return parsed, false, nil
+}
+
+func (o *SshOptions) buildProxyCommandPathChecker(
+	provider config.ConfigProvider,
+	nodeID string,
+	isTarget bool,
+	sessionCtrlOpts adapter.SessionControlOptions,
+) (*proxyCommandPathChecker, error) {
+	adpOpts := []adapter.Option{adapter.WithLocalExecution(true)}
+	if o != nil && isTarget && nodeID != "" {
+		o.syncResolvedTargetHosts(provider)
+		hostNameOverride, hostErr := o.effectiveHostName()
+		if hostErr != nil {
+			return nil, hostErr
+		}
+		origHost, canonHost := canonicalControlOriginAndHost(o)
+		if origHost == "" {
+			origHost = strings.TrimSpace(o.originalHost)
+		}
+		sessUser := firstNonEmptyControlValue(o.User, o.Target.User)
+		var sessPort uint16
+		if o.Port > 0 {
+			sessPort = o.Port
+		} else if o.Target.HasPort && o.Target.Port > 0 {
+			sessPort = o.Target.Port
+		}
+		if o.resolvedTarget != nil {
+			if sessUser == "" && strings.TrimSpace(o.resolvedTarget.User) != "" {
+				sessUser = strings.TrimSpace(o.resolvedTarget.User)
+			}
+			if sessPort == 0 && o.resolvedTarget.Port > 0 && o.resolvedTarget.Port <= math.MaxUint16 {
+				sessPort = uint16(o.resolvedTarget.Port)
+			}
+		}
+		auth := adapter.SessionAuth{
+			HostName:      strings.TrimSpace(hostNameOverride),
+			User:          strings.TrimSpace(sessUser),
+			Port:          sessPort,
+			ProxyJump:     o.JumpHost,
+			OriginalHost:  origHost,
+			CanonicalHost: canonHost,
+		}
+		if hasControlProbeSessionAuth(auth) {
+			adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(nodeID, auth))
+		}
+	}
+	targetNodeID := ""
+	if isTarget {
+		targetNodeID = strings.TrimSpace(nodeID)
+	}
+	return &proxyCommandPathChecker{
+		opts:            o,
+		provider:        provider,
+		adp:             adapter.NewSSHAdapter(provider, adpOpts...),
+		sessionCtrlOpts: sessionCtrlOpts,
+		targetNodeID:    targetNodeID,
+		visited:         make(map[string]struct{}),
+	}, nil
+}
+
+type proxyCommandPathChecker struct {
+	opts            *SshOptions
+	provider        config.ConfigProvider
+	adp             *adapter.SSHAdapter
+	sessionCtrlOpts adapter.SessionControlOptions
+	targetNodeID    string
+	visited         map[string]struct{}
+}
+
+func (c *proxyCommandPathChecker) checkNode(id string, isTarget bool) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, nil
+	}
+	if _, seen := c.visited[id]; seen {
+		return false, nil
+	}
+	c.visited[id] = struct{}{}
+	ctrlOpts := c.sessionCtrlOpts.ConnectionWideOptions()
+	if isTarget {
+		ctrlOpts = c.sessionCtrlOpts
+	}
+	pol, err := c.adp.Resolve(context.Background(), adapter.ResolveRequest{
+		NodeID:         id,
+		SessionControl: &ctrlOpts,
+		ResolveProxy:   true,
+	})
+	if err != nil {
+		// Fail closed: if effective policy resolution fails, treat as unsafe to detach/handoff.
+		return true, err
+	}
+	if opts := pol.Options(); opts != nil && opts.ActiveProxyCommand() != "" {
+		return true, nil
+	}
+	if pol.Proxy().Kind() != ssh.ProxyJump {
+		return false, nil
+	}
+	jumpChain := pol.EffectiveJump()
+	for _, hop := range strings.Split(jumpChain, ",") {
+		if hasProxy, hopErr := c.checkNode(hop, false); hopErr != nil || hasProxy {
+			return true, hopErr
+		}
+	}
+	return false, nil
+}
+
+func (c *proxyCommandPathChecker) checkConnectorMasters(connector *ssh.Connector) (bool, error) {
+	if connector == nil {
+		return false, nil
+	}
+	for _, m := range connector.Masters() {
+		if m == nil {
+			continue
+		}
+		if hasProxy, err := c.checkOwnedMaster(connector, m); err != nil || hasProxy {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+func (c *proxyCommandPathChecker) checkOwnedMaster(connector *ssh.Connector, m *ssh.MuxServer) (bool, error) {
+	if ownedID := strings.TrimSpace(connector.MasterNodeID(m)); ownedID != "" {
+		effectiveOwnedID := normalizeOwnedMasterNodeID(c.provider, ownedID, m)
+		isTarget := c.targetNodeID != "" && (ownedID == c.targetNodeID || effectiveOwnedID == c.targetNodeID)
+		return c.checkNode(effectiveOwnedID, isTarget)
+	}
+	if resolvedID := resolveMasterNodeID(c.provider, m); resolvedID != "" {
+		isTarget := c.targetNodeID != "" && resolvedID == c.targetNodeID
+		if hasProxy, err := c.checkNode(resolvedID, isTarget); err != nil || hasProxy {
+			return true, err
+		}
+		if c.provider != nil {
+			if snap, err := c.provider.ResolveConnection(resolvedID); err == nil && !isOpenSSHProvenance(snap.Provenance) {
+				return false, nil
+			}
+		}
+	}
+	targetHost := strings.TrimSpace(m.Target().OriginalHost)
+	if targetHost == "" {
+		return false, nil
+	}
+	if hasProxy, err := c.checkNode(targetHost, false); err != nil || hasProxy {
+		return true, err
+	}
+	if !config.IsOpenSSHNodeID(targetHost) {
+		return c.checkNode(config.OpenSSHNodePrefix+targetHost, false)
+	}
+	return false, nil
+}
+
+func (o *SshOptions) effectiveProxyJumpChain(provider config.ConfigProvider, nodeID string) (string, error) {
+	if jump, hasJump := o.effectiveTargetProxyJump(); hasJump {
+		ps, err := ssh.ParseProxyJump(jump)
+		if err != nil {
+			return "", err
+		}
+		targets, ok := ps.JumpTargets()
+		if !ok {
+			return "", nil
+		}
+		if provider == nil {
+			return strings.Join(targets, ","), nil
+		}
+		resolved, err := provider.ResolveProxyJumpChain(jump)
+		if err != nil {
+			return "", err
+		}
+		return resolved, nil
+	}
+	if nodeID != "" && provider != nil {
+		snap, err := provider.ResolveConnection(nodeID)
+		if err != nil {
+			if errors.Is(err, config.ErrNodeNotFound) {
+				return "", nil
+			}
+			return "", err
+		}
+		rawJump := strings.TrimSpace(snap.Node.ProxyJump)
+		if rawJump == "" || snap.Provenance.IsUnpersistedOpenSSH() {
+			return rawJump, nil
+		}
+		ps, err := ssh.ParseProxyJump(snap.Node.ProxyJump)
+		if err != nil {
+			return "", err
+		}
+		if ps.Kind() != ssh.ProxyJump {
+			return "", nil
+		}
+		return provider.ResolveProxyJumpChain(rawJump)
+	}
+	return "", nil
+}
+
+func (o *SshOptions) handoffPersistentMaster(ctx context.Context, connector *ssh.Connector, provider config.ConfigProvider, nodeID string) error {
+	if skip, err := o.shouldSkipMasterHandoff(ctx, connector, provider, nodeID); err != nil || skip {
 		return nil
 	}
 	if nodeID != "" && len(o.targetNodeIDs) == 0 {
 		o.targetNodeIDs = []string{nodeID}
 	}
 	var master *ssh.MuxServer
-	expandedPath, err := controlSocketPath(o, provider, nodeID)
+	var cfgProvider config.ConfigProvider
+	if provider != nil {
+		cfgProvider = provider
+	}
+	expandedPath, err := controlSocketPath(o, cfgProvider, nodeID)
 	if err == nil && expandedPath != "" {
 		master = ssh.GetActiveMuxServer(expandedPath)
 	}
-	if master == nil && connector != nil {
-		for _, m := range connector.Masters() {
-			if m.Target().OriginalHost == nodeID || nodeID == "" {
-				master = m
-				break
+	if isMasterClosed(master) && connector != nil {
+		master = findOwnedMasterForNode(connector, nodeID)
+	}
+	if !canHandoffMaster(master) {
+		return o.handoffConnectorMasters(ctx, provider, connector)
+	}
+	handoffNodeID := resolvePersistentHandoffNodeID(provider, connector, master, nodeID)
+	rawOwnedID := nodeID
+	if connector != nil {
+		if ownedID := strings.TrimSpace(connector.MasterNodeID(master)); ownedID != "" {
+			rawOwnedID = ownedID
+		}
+	}
+	o.recordTargetHandoffNodeID(nodeID, handoffNodeID)
+	return o.handoffMasterInstanceWithProviderAndRawNode(ctx, provider, connector, master, handoffNodeID, rawOwnedID)
+}
+
+func isMasterClosed(m *ssh.MuxServer) bool {
+	if m == nil {
+		return true
+	}
+	select {
+	case <-m.Wait():
+		return true
+	default:
+		return false
+	}
+}
+
+func isMasterDeadOrStopped(m *ssh.MuxServer) bool {
+	return m == nil || m.StoppedListening() || isMasterClosed(m)
+}
+
+func findOwnedMasterForNode(connector *ssh.Connector, nodeID string) *ssh.MuxServer {
+	if connector == nil {
+		return nil
+	}
+	masters := connector.Masters()
+	if nodeID != "" {
+		for i := len(masters) - 1; i >= 0; i-- {
+			m := masters[i]
+			if !isMasterClosed(m) && strings.TrimSpace(connector.MasterNodeID(m)) == nodeID {
+				return m
 			}
 		}
 	}
-	if !canHandoffMaster(master) {
-		return o.handoffConnectorMasters(ctx, connector)
+	cleanNodeID, _ := config.OpenSSHOriginalHost(nodeID)
+	for i := len(masters) - 1; i >= 0; i-- {
+		m := masters[i]
+		if isMasterClosed(m) {
+			continue
+		}
+		orig := m.Target().OriginalHost
+		if orig == nodeID || (cleanNodeID != "" && orig == cleanNodeID) || nodeID == "" {
+			return m
+		}
 	}
-	return o.handoffMasterInstance(ctx, connector, master, nodeID)
+	return nil
+}
+
+func resolvePersistentHandoffNodeID(provider config.ConfigProvider, connector *ssh.Connector, master *ssh.MuxServer, nodeID string) string {
+	handoffNodeID := strings.TrimSpace(nodeID)
+	resolvedID := resolveOwnedMasterNodeID(provider, connector, master)
+	if resolvedID == "" {
+		return handoffNodeID
+	}
+	if connector != nil && strings.TrimSpace(connector.MasterNodeID(master)) != "" {
+		return resolvedID
+	}
+	if handoffNodeID == "" {
+		return resolvedID
+	}
+	if !config.IsOpenSSHNodeID(handoffNodeID) && config.IsOpenSSHNodeID(resolvedID) {
+		if provider != nil {
+			if snap, err := provider.ResolveConnection(handoffNodeID); err == nil && !isOpenSSHProvenance(snap.Provenance) {
+				return handoffNodeID
+			}
+		}
+		return resolvedID
+	}
+	return handoffNodeID
+}
+
+func (o *SshOptions) recordTargetHandoffNodeID(rawNodeID, handoffNodeID string) {
+	if o == nil || handoffNodeID == "" || handoffNodeID == rawNodeID || len(o.targetNodeIDs) == 0 {
+		return
+	}
+	if rawNodeID != "" && !slices.Contains(o.targetNodeIDs, rawNodeID) {
+		return
+	}
+	if !slices.Contains(o.targetNodeIDs, handoffNodeID) {
+		o.targetNodeIDs = append(o.targetNodeIDs, handoffNodeID)
+	}
 }
 
 func canHandoffMaster(master *ssh.MuxServer) bool {
@@ -649,7 +1590,7 @@ func canHandoffMaster(master *ssh.MuxServer) bool {
 
 // handoffConnectorMasters drains and hands off any persistent multiplexing
 // masters started by connector during scp, sftp, or exec operations.
-func (o *SshOptions) handoffConnectorMasters(ctx context.Context, connector *ssh.Connector) error {
+func (o *SshOptions) handoffConnectorMasters(ctx context.Context, provider config.ConfigProvider, connector *ssh.Connector) error {
 	if connector == nil {
 		return nil
 	}
@@ -657,55 +1598,653 @@ func (o *SshOptions) handoffConnectorMasters(ctx context.Context, connector *ssh
 	if len(masters) == 0 {
 		return nil
 	}
-	if isMuxDaemonChild() || o.BgRun || o.NoCmd {
+	if o.isMuxDaemon() || o.effectiveBgRun() || o.effectiveNoCmd() {
 		return nil
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil
 	}
-	if err := drainOwnedMasters(ctx, connector); err != nil {
+	if err := drainOwnedMastersWithProvider(ctx, provider, connector); err != nil {
 		return nil
 	}
 	if o.OTP != "" {
 		logger.DefaultLogger().Debugf("mux: skipping master handoff because a one-time password was used")
 		return nil
 	}
-	jumps := persistentJumpHops(masters)
+	jumps := persistentJumpHopsWithProvider(connector, provider, masters)
 	var firstErr error
 	for _, m := range masters {
 		if !canHandoffMaster(m) {
 			continue
 		}
-		nodeID := m.Target().OriginalHost
-		if nodeID != "" && jumps[nodeID] {
+		rawOwnedID := strings.TrimSpace(connector.MasterNodeID(m))
+		nodeID := resolveOwnedMasterNodeID(provider, connector, m)
+		if isSuppressedJumpMaster(jumps, rawOwnedID, nodeID) {
 			continue
 		}
-		if err := o.handoffMasterInstance(ctx, connector, m, nodeID); err != nil && firstErr == nil {
+		if rawOwnedID != "" {
+			o.recordTargetHandoffNodeID(rawOwnedID, nodeID)
+		}
+		hasProxy, proxyErr := o.hasActiveProxyCommandForMaster(provider, rawOwnedID, nodeID)
+		if proxyErr != nil {
+			logger.DefaultLogger().Debugf("mux: skipping master handoff because ProxyCommand check failed: %v", proxyErr)
+			continue
+		}
+		if hasProxy {
+			logger.DefaultLogger().Debugf("mux: skipping master handoff because ProxyCommand is active")
+			continue
+		}
+		if err := o.handoffMasterInstanceWithProviderAndRawNode(ctx, provider, connector, m, nodeID, rawOwnedID); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-func persistentJumpHops(masters []*ssh.MuxServer) map[string]bool {
-	jumps := make(map[string]bool, len(masters))
-	for _, m := range masters {
-		if !canHandoffMaster(m) {
-			continue
+func parseJumpHopSpec(spec string) (user, host string, port uint16, hasExplicit bool) {
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return "", "", 0, false
+	}
+	unwrapped, _ := config.TrimOpenSSHNodePrefix(trimmed)
+	u, h, p, err := utils.ParseAddr(unwrapped)
+	if err != nil {
+		clean, _ := config.OpenSSHOriginalHost(trimmed)
+		return "", clean, 0, false
+	}
+	return u, h, p, u != "" || p != 0
+}
+
+func jumpMasterMatchesKeys(jumps map[string]bool, id string, explicit bool) bool {
+	if id == "" {
+		return false
+	}
+	if jumps[id] {
+		return true
+	}
+	if unwrapped, ok := config.TrimOpenSSHNodePrefix(id); ok && unwrapped != "" && jumps[config.OpenSSHNodePrefix+unwrapped] {
+		return true
+	}
+	if explicit {
+		return false
+	}
+	clean, ok := config.OpenSSHOriginalHost(id)
+	return ok && (jumps[clean] || jumps[config.OpenSSHNodePrefix+clean])
+}
+
+func isSuppressedJumpMaster(jumps map[string]bool, rawOwnedID, resolvedNodeID string) bool {
+	if len(jumps) == 0 {
+		return false
+	}
+	_, _, _, rawExplicit := parseJumpHopSpec(rawOwnedID)
+	if jumpMasterMatchesKeys(jumps, rawOwnedID, rawExplicit) {
+		return true
+	}
+	if resolvedNodeID == "" || (config.IsOpenSSHNodeID(rawOwnedID) && rawExplicit) {
+		return false
+	}
+	_, _, _, resExplicit := parseJumpHopSpec(resolvedNodeID)
+	return jumpMasterMatchesKeys(jumps, resolvedNodeID, resExplicit)
+}
+
+func (o *SshOptions) isTargetMasterNode(rawOwnedID, resolvedNodeID string) bool {
+	if o == nil {
+		return false
+	}
+	if len(o.targetNodeIDs) == 0 {
+		return true
+	}
+	raw := strings.TrimSpace(rawOwnedID)
+	resolved := strings.TrimSpace(resolvedNodeID)
+	if raw == "" && resolved == "" {
+		return true
+	}
+	if resolved != "" && slices.Contains(o.targetNodeIDs, resolved) {
+		return true
+	}
+	if raw != "" && slices.Contains(o.targetNodeIDs, raw) {
+		return true
+	}
+	return false
+}
+
+func (o *SshOptions) hasActiveProxyCommandForMaster(provider config.ConfigProvider, rawOwnedID, resolvedNodeID string) (bool, error) {
+	isTarget := o.isTargetMasterNode(rawOwnedID, resolvedNodeID)
+	hasProxy, err := o.hasActiveProxyCommandInPathForTarget(provider, resolvedNodeID, nil, isTarget)
+	if err != nil || hasProxy {
+		return true, err
+	}
+	if rawOwnedID != "" && rawOwnedID != resolvedNodeID {
+		return o.hasActiveProxyCommandInPathForTarget(provider, rawOwnedID, nil, isTarget)
+	}
+	return false, nil
+}
+
+func resolveOwnedMasterNodeID(provider config.ConfigProvider, connector *ssh.Connector, m *ssh.MuxServer) string {
+	if m == nil {
+		return ""
+	}
+	if connector != nil {
+		if ownedID := strings.TrimSpace(connector.MasterNodeID(m)); ownedID != "" {
+			return normalizeOwnedMasterNodeID(provider, ownedID, m)
 		}
-		if j := m.Target().JumpHost; j != "" {
-			for hop := range strings.SplitSeq(j, ",") {
-				hop = strings.TrimSpace(hop)
-				if hop != "" {
-					jumps[hop] = true
+	}
+	return resolveMasterNodeID(provider, m)
+}
+
+func isOpenSSHProvenance(prov config.NodeProvenance) bool {
+	return prov == config.ProvenanceOpenSSHVirtual || prov == config.ProvenanceOpenSSHDerived
+}
+
+func resolveOpenSSHProvenanceMetadata(provider config.ConfigProvider, candidateID string) (alias, canon string, isOpenSSH bool) {
+	if provider == nil || candidateID == "" {
+		return "", "", false
+	}
+	snap, err := provider.ResolveConnection(candidateID)
+	if err != nil || !isOpenSSHProvenance(snap.Provenance) {
+		return "", "", false
+	}
+	alias = strings.TrimSpace(snap.Node.OpenSSHAlias)
+	canon = strings.TrimSpace(snap.Node.CanonicalHost)
+	if alias == "" {
+		if src, ok := provider.(interface{ NodeOpenSSHAlias(string) string }); ok {
+			alias = strings.TrimSpace(src.NodeOpenSSHAlias(candidateID))
+		}
+	}
+	if canon == "" {
+		if src, ok := provider.(interface{ NodeCanonicalHost(string) string }); ok {
+			canon = strings.TrimSpace(src.NodeCanonicalHost(candidateID))
+		}
+	}
+	return alias, canon, true
+}
+
+func normalizeOwnedMasterNodeID(provider config.ConfigProvider, ownedID string, m *ssh.MuxServer) string {
+	if config.IsOpenSSHNodeID(ownedID) {
+		return normalizeOwnedOpenSSHMasterNodeID(provider, ownedID, m)
+	}
+	if provider == nil {
+		if m != nil {
+			if canon := strings.TrimSpace(m.Target().CanonicalHost); canon != "" {
+				orig := strings.TrimSpace(m.Target().OriginalHost)
+				if orig == "" || !strings.EqualFold(orig, canon) {
+					return config.OpenSSHNodePrefix + canon
+				}
+			}
+		}
+		return ownedID
+	}
+	alias, canon, isOpenSSH := resolveOpenSSHProvenanceMetadata(provider, ownedID)
+	if !isOpenSSH {
+		return ownedID
+	}
+	if canon == "" && m != nil {
+		canon = strings.TrimSpace(m.Target().CanonicalHost)
+	}
+	if alias != "" {
+		if canon != "" && !strings.EqualFold(alias, canon) {
+			return config.OpenSSHNodePrefix + canon
+		}
+		return config.OpenSSHNodePrefix + alias
+	}
+	if canon != "" {
+		return config.OpenSSHNodePrefix + canon
+	}
+	return ownedID
+}
+
+func normalizeOwnedOpenSSHMasterNodeID(provider config.ConfigProvider, ownedID string, m *ssh.MuxServer) string {
+	alias := resolveNodeOpenSSHAlias(provider, ownedID)
+	canon := resolveNodeCanonicalHost(provider, ownedID)
+	if canon == "" && m != nil {
+		canon = strings.TrimSpace(m.Target().CanonicalHost)
+	}
+	orig := alias
+	if orig == "" && m != nil {
+		orig = strings.TrimSpace(m.Target().OriginalHost)
+	}
+	if canon != "" && orig != "" && !strings.EqualFold(orig, canon) {
+		return config.OpenSSHNodePrefix + canon
+	}
+	if alias != "" {
+		return config.OpenSSHNodePrefix + alias
+	}
+	if unwrapped, ok := config.TrimOpenSSHNodePrefix(ownedID); ok && unwrapped != "" {
+		return config.OpenSSHNodePrefix + unwrapped
+	}
+	return ownedID
+}
+
+func resolveNodeOpenSSHAlias(provider config.ConfigProvider, nodeID string) string {
+	if provider == nil || nodeID == "" {
+		return ""
+	}
+	if snap, err := provider.ResolveConnection(nodeID); err == nil {
+		if alias := strings.TrimSpace(snap.Node.OpenSSHAlias); alias != "" {
+			return alias
+		}
+	}
+	if src, ok := provider.(interface{ NodeOpenSSHAlias(string) string }); ok {
+		return strings.TrimSpace(src.NodeOpenSSHAlias(nodeID))
+	}
+	return ""
+}
+
+func resolvePendingOpenSSHAlias(provider config.ConfigProvider, candidateID string) string {
+	alias, _, ok := resolveOpenSSHProvenanceMetadata(provider, candidateID)
+	if !ok {
+		return ""
+	}
+	return alias
+}
+
+func resolveNodeCanonicalHost(provider config.ConfigProvider, nodeID string) string {
+	if provider == nil || nodeID == "" {
+		return ""
+	}
+	if snap, err := provider.ResolveConnection(nodeID); err == nil {
+		if canon := strings.TrimSpace(snap.Node.CanonicalHost); canon != "" {
+			return canon
+		}
+	}
+	if src, ok := provider.(interface{ NodeCanonicalHost(string) string }); ok {
+		return strings.TrimSpace(src.NodeCanonicalHost(nodeID))
+	}
+	return ""
+}
+
+func resolvePendingCanonicalHost(provider config.ConfigProvider, candidateID string) string {
+	_, canon, ok := resolveOpenSSHProvenanceMetadata(provider, candidateID)
+	if !ok {
+		return ""
+	}
+	return canon
+}
+
+func resolveNonOpenSSHMasterNodeID(provider config.ConfigProvider, orig, canonical, targetHost, user string, port uint16) string {
+	if provider == nil {
+		return ""
+	}
+	if savedID := resolveSavedMasterNodeID(provider, orig, targetHost, user, port); savedID != "" {
+		return savedID
+	}
+	if canonical != "" && !strings.EqualFold(canonical, orig) {
+		if savedID := resolveSavedMasterNodeID(provider, canonical, targetHost, user, port); savedID != "" {
+			return savedID
+		}
+	}
+	if targetHost != "" && user != "" {
+		compositeID := config.FormatNodeID(user, targetHost, port)
+		if snap, err := provider.ResolveConnection(compositeID); err == nil {
+			if isOpenSSHProvenance(snap.Provenance) {
+				return ""
+			}
+			if savedMasterNodeMatches(snap, targetHost, user, port) {
+				return compositeID
+			}
+			return ""
+		}
+		if savedID := resolveSavedMasterNodeID(provider, targetHost, targetHost, user, port); savedID != "" {
+			return savedID
+		}
+	}
+	return ""
+}
+
+func resolveMasterNodeID(provider config.ConfigProvider, m *ssh.MuxServer) string {
+	if m == nil {
+		return ""
+	}
+	t := m.Target()
+	orig := strings.TrimSpace(t.OriginalHost)
+	targetHost := cleanMuxHost(t.Host)
+	port := t.Port
+	if port <= 0 {
+		port = 22
+	}
+	canonical := strings.TrimSpace(t.CanonicalHost)
+	if nonOpenSSHID := resolveNonOpenSSHMasterNodeID(provider, orig, canonical, targetHost, t.User, uint16(port)); nonOpenSSHID != "" {
+		return nonOpenSSHID
+	}
+	if canonical != "" && (orig == "" || !strings.EqualFold(orig, canonical)) {
+		return config.OpenSSHNodePrefix + canonical
+	}
+	if provider != nil && orig != "" {
+		if id := resolveMasterNodeIDFromOriginalHost(provider, orig, targetHost, t.User, uint16(port)); id != "" {
+			return id
+		}
+	}
+	if targetHost != "" {
+		if t.User != "" {
+			compositeID := config.FormatNodeID(t.User, targetHost, uint16(port))
+			if alias := resolvePendingOpenSSHAlias(provider, compositeID); alias != "" {
+				if canon := resolvePendingCanonicalHost(provider, compositeID); canon != "" && !strings.EqualFold(alias, canon) {
+					return config.OpenSSHNodePrefix + canon
+				}
+				return config.OpenSSHNodePrefix + alias
+			}
+			return compositeID
+		}
+		return targetHost
+	}
+	return orig
+}
+
+func sameMasterHostEndpoint(snapAddr string, snapPort uint16, targetHost string, targetPort uint16) bool {
+	effSnapPort := int(snapPort)
+	if effSnapPort == 0 {
+		effSnapPort = 22
+	}
+	if targetPort != 0 {
+		snapEp, err1 := ssh.NewEndpoint(snapAddr, effSnapPort)
+		targetEp, err2 := ssh.NewEndpoint(targetHost, int(targetPort))
+		return err1 == nil && err2 == nil && snapEp.Equal(targetEp)
+	}
+	snapEp, err1 := ssh.NewEndpoint(snapAddr, effSnapPort)
+	targetEp, err2 := ssh.NewEndpoint(targetHost, effSnapPort)
+	return err1 == nil && err2 == nil && snapEp.HostEqual(targetEp)
+}
+
+func collectSavedMasterCandidates(provider config.ConfigProvider, orig, user string, port uint16) []string {
+	var candidates []string
+	addCand := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !config.IsOpenSSHNodeID(id) && !slices.Contains(candidates, id) {
+			candidates = append(candidates, id)
+		}
+	}
+	if _, ok := provider.GetNode(orig); ok {
+		addCand(orig)
+	}
+	if aliasID := provider.FindAlias(orig); aliasID != "" {
+		addCand(aliasID)
+	}
+	if selID, err := provider.ResolveSelector(orig); err == nil && selID != "" {
+		addCand(selID)
+	}
+	if user != "" || port != 0 {
+		if res, err := config.ResolveTarget(provider, config.ConnectionTarget{
+			Selector: orig,
+			User:     user,
+			HasUser:  user != "",
+			Port:     port,
+			HasPort:  port != 0,
+		}); err == nil && res.MatchedNodeID != "" && !config.IsOpenSSHNodeID(res.BaseNodeID) {
+			addCand(res.MatchedNodeID)
+		}
+	}
+	return candidates
+}
+
+func savedMasterNodeMatches(snap config.ConnectionSnapshot, targetHost, user string, port uint16) bool {
+	if snap.Provenance.IsUnpersistedOpenSSH() {
+		return false
+	}
+	if targetHost != "" && !sameMasterHostEndpoint(snap.Host.Address, snap.Host.Port, targetHost, port) {
+		return false
+	}
+	snapUser := strings.TrimSpace(snap.Identity.User)
+	if snapUser == "" {
+		snapUser = defaultLocalUser()
+	}
+	if user != "" && snapUser != "" && snapUser != user {
+		return false
+	}
+	snapPort := snap.Host.Port
+	if snapPort == 0 {
+		snapPort = 22
+	}
+	if port != 0 && snapPort != port {
+		return false
+	}
+	return true
+}
+
+func resolveSavedMasterNodeID(provider config.ConfigProvider, orig, targetHost, user string, port uint16) string {
+	orig = strings.TrimSpace(orig)
+	if provider == nil || orig == "" || config.IsOpenSSHNodeID(orig) {
+		return ""
+	}
+	for _, candID := range collectSavedMasterCandidates(provider, orig, user, port) {
+		snap, err := provider.ResolveConnection(candID)
+		if err == nil && savedMasterNodeMatches(snap, targetHost, user, port) {
+			return candID
+		}
+	}
+	return ""
+}
+
+func resolveMasterNodeIDFromOriginalHost(provider config.ConfigProvider, orig, targetHost, user string, port uint16) string {
+	if savedID := resolveSavedMasterNodeID(provider, orig, targetHost, user, port); savedID != "" {
+		return savedID
+	}
+	cleanOrig := config.UnwrapOpenSSHSelector(orig)
+	if cleanOrig == "" {
+		return ""
+	}
+	if user != "" {
+		if id := resolveMasterNodeIDViaUserPending(provider, cleanOrig, targetHost, user, port); id != "" {
+			return id
+		}
+	}
+	if id := resolveMasterConcreteCanonicalNodeID(provider, cleanOrig, targetHost, port); id != "" {
+		return id
+	}
+	return resolveMasterVirtualOpenSSHNodeID(provider, cleanOrig, targetHost, user, port)
+}
+
+func resolveMasterNodeIDViaUserPending(provider config.ConfigProvider, cleanOrig, targetHost, user string, port uint16) string {
+	altID := config.OpenSSHNodePrefix + config.FormatNodeID(user, cleanOrig, port)
+	if alias := resolvePendingOpenSSHAlias(provider, altID); alias != "" {
+		if canon := resolvePendingCanonicalHost(provider, altID); canon != "" && !strings.EqualFold(alias, canon) {
+			return config.OpenSSHNodePrefix + canon
+		}
+		return config.OpenSSHNodePrefix + alias
+	}
+	if targetHost != "" {
+		targetPendingID := config.FormatNodeID(user, targetHost, port)
+		if alias, canon, ok := resolveOpenSSHProvenanceMetadata(provider, targetPendingID); ok {
+			if canon != "" && strings.EqualFold(alias, cleanOrig) {
+				return config.OpenSSHNodePrefix + canon
+			}
+			if alias != "" && strings.EqualFold(alias, cleanOrig) {
+				return config.OpenSSHNodePrefix + alias
+			}
+		}
+	}
+	return ""
+}
+
+func resolveMasterConcreteCanonicalNodeID(provider config.ConfigProvider, cleanOrig, targetHost string, port uint16) string {
+	if targetHost != "" {
+		canonID := config.OpenSSHNodePrefix + targetHost
+		if canon := resolveNodeCanonicalHost(provider, canonID); canon != "" && strings.EqualFold(resolveNodeOpenSSHAlias(provider, canonID), cleanOrig) {
+			return config.OpenSSHNodePrefix + canon
+		}
+	}
+	parser := providerOpenSSHParser(provider)
+	if parser == nil || targetHost == "" {
+		return ""
+	}
+	var candHosts []string
+	if ep, err := ssh.NewEndpoint(targetHost, int(port)); err == nil {
+		candHosts = append(candHosts, parser.FindConcreteHostsByAddress(ep)...)
+		if port != 0 {
+			for _, extra := range parser.FindConcreteHostsByHost(ep) {
+				if !slices.Contains(candHosts, extra) {
+					candHosts = append(candHosts, extra)
 				}
 			}
 		}
 	}
+	candHosts = append(candHosts, config.CanonicalDomainCandidates(provider, cleanOrig)...)
+	for _, cand := range candHosts {
+		candID := config.OpenSSHNodePrefix + cand
+		if canon := resolveNodeCanonicalHost(provider, candID); canon != "" && strings.EqualFold(canon, cand) && strings.EqualFold(resolveNodeOpenSSHAlias(provider, candID), cleanOrig) {
+			return config.OpenSSHNodePrefix + canon
+		}
+	}
+	return ""
+}
+
+func resolveMasterVirtualOpenSSHNodeID(provider config.ConfigProvider, cleanOrig, targetHost, user string, port uint16) string {
+	if provider == nil || cleanOrig == "" {
+		return ""
+	}
+	if targetHost != "" && user != "" {
+		compositeID := config.FormatNodeID(user, targetHost, port)
+		if snap, err := provider.ResolveConnection(compositeID); err == nil && !isOpenSSHProvenance(snap.Provenance) {
+			return ""
+		}
+	}
+	parser := providerOpenSSHParser(provider)
+	if parser == nil || !parser.HasHost(cleanOrig) {
+		return ""
+	}
+	_, vhost, _, err := parser.GetVirtualNode(cleanOrig)
+	if err != nil {
+		return ""
+	}
+	if targetHost == "" || sameMasterHostEndpoint(vhost.Address, 0, targetHost, 0) {
+		return config.OpenSSHNodePrefix + cleanOrig
+	}
+	if user != "" && vhost.Address != "" {
+		pendingID := config.FormatNodeID(user, cleanMuxHost(vhost.Address), port)
+		if alias := resolvePendingOpenSSHAlias(provider, pendingID); alias != "" {
+			if canon := resolvePendingCanonicalHost(provider, pendingID); canon != "" && !strings.EqualFold(alias, canon) {
+				return config.OpenSSHNodePrefix + canon
+			}
+			return config.OpenSSHNodePrefix + alias
+		}
+	}
+	return ""
+}
+
+func providerOpenSSHParser(provider config.ConfigProvider) *config.OpenSSHParser {
+	if provider == nil {
+		return nil
+	}
+	if src, ok := provider.(interface{ GetOpenSSHParser() *config.OpenSSHParser }); ok {
+		return src.GetOpenSSHParser()
+	}
+	return nil
+}
+
+func cleanMuxHost(h string) string {
+	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+}
+
+func resolveJumpHopConnection(provider config.ConfigProvider, hop string, hasExplicit bool) (config.ConnectionSnapshot, bool) {
+	if provider == nil || hop == "" {
+		return config.ConnectionSnapshot{}, false
+	}
+	unwrapped, _ := config.TrimOpenSSHNodePrefix(hop)
+	candidates := []string{hop, config.OpenSSHNodePrefix + unwrapped}
+	if !hasExplicit {
+		if cleanHop, ok := config.OpenSSHOriginalHost(hop); ok && cleanHop != "" {
+			candidates = append(candidates, cleanHop)
+		}
+		if selID, err := provider.ResolveSelector(unwrapped); err == nil && selID != "" {
+			candidates = append(candidates, selID)
+		}
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if snap, err := provider.ResolveConnection(cand); err == nil {
+			return snap, true
+		}
+	}
+	return config.ConnectionSnapshot{}, false
+}
+
+func addPersistentJumpHopKeys(jumps map[string]bool, hop string, hasExplicit bool) {
+	jumps[hop] = true
+	unwrapped, _ := config.TrimOpenSSHNodePrefix(hop)
+	if unwrapped != "" {
+		jumps[unwrapped] = true
+		jumps[config.OpenSSHNodePrefix+unwrapped] = true
+	}
+	if !hasExplicit {
+		if cleanHop, ok := config.OpenSSHOriginalHost(hop); ok && cleanHop != "" {
+			jumps[cleanHop] = true
+			jumps[config.OpenSSHNodePrefix+cleanHop] = true
+		}
+	}
+}
+
+func persistentJumpHops(masters []*ssh.MuxServer) map[string]bool {
+	return persistentJumpHopsWithProvider(nil, nil, masters)
+}
+
+func persistentJumpHopsWithProvider(connector *ssh.Connector, provider config.ConfigProvider, masters []*ssh.MuxServer) map[string]bool {
+	jumps := make(map[string]bool, len(masters))
+	for _, m := range masters {
+		if !canHandoffMaster(m) || m.Target().JumpHost == "" {
+			continue
+		}
+		collectPersistentJumpHopsForTarget(jumps, connector, provider, m, masters)
+	}
 	return jumps
 }
 
+func collectPersistentJumpHopsForTarget(
+	jumps map[string]bool,
+	connector *ssh.Connector,
+	provider config.ConfigProvider,
+	targetMaster *ssh.MuxServer,
+	masters []*ssh.MuxServer,
+) {
+	byHost := indexJumpChainMasters(connector, targetMaster, masters)
+	visitedHops := make(map[string]bool)
+	queue := []string{targetMaster.Target().JumpHost}
+	for len(queue) > 0 {
+		raw := queue[0]
+		queue = queue[1:]
+		for hop := range strings.SplitSeq(raw, ",") {
+			hop = strings.TrimSpace(hop)
+			if hop == "" || visitedHops[hop] {
+				continue
+			}
+			visitedHops[hop] = true
+			_, _, _, hasExplicit := parseJumpHopSpec(hop)
+			addPersistentJumpHopKeys(jumps, hop, hasExplicit)
+			hopMaster, nextJump := lookupJumpHopMaster(connector, byHost, provider, hop, hasExplicit)
+			if hopMaster != nil && connector != nil {
+				if ownedID := strings.TrimSpace(connector.MasterNodeID(hopMaster)); ownedID != "" {
+					jumps[ownedID] = true
+				}
+			}
+			if nextJump != "" {
+				queue = append(queue, nextJump)
+			}
+		}
+	}
+}
+
 func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.Connector, master *ssh.MuxServer, nodeID string) error {
+	return o.handoffMasterInstanceWithProvider(ctx, nil, connector, master, nodeID)
+}
+
+func (o *SshOptions) handoffMasterInstanceWithProvider(
+	ctx context.Context,
+	provider config.ConfigProvider,
+	connector *ssh.Connector,
+	master *ssh.MuxServer,
+	nodeID string,
+) error {
+	return o.handoffMasterInstanceWithProviderAndRawNode(ctx, provider, connector, master, nodeID, nodeID)
+}
+
+func (o *SshOptions) handoffMasterInstanceWithProviderAndRawNode(
+	ctx context.Context,
+	provider config.ConfigProvider,
+	connector *ssh.Connector,
+	master *ssh.MuxServer,
+	nodeID string,
+	rawNodeID string,
+) error {
 	if master == nil || !master.PersistEnabled() {
 		return nil
 	}
@@ -724,7 +2263,7 @@ func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.C
 	if expandedPath == "" {
 		return nil
 	}
-	ready, err := waitAndReleaseMastersForHandoff(ctx, connector, master, expandedPath)
+	ready, err := waitAndReleaseMastersForHandoffWithProvider(ctx, connector, provider, master, expandedPath)
 	if err != nil || !ready {
 		return err
 	}
@@ -733,7 +2272,7 @@ func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.C
 	if err != nil {
 		return fmt.Errorf("resolve executable for multiplexing daemon failed: %w", err)
 	}
-	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0) //nolint:forbidigo // open os.DevNull for detached multiplexing daemon stdio redirection
 	if err != nil {
 		return fmt.Errorf("open %s for multiplexing daemon failed: %w", os.DevNull, err)
 	}
@@ -743,12 +2282,9 @@ func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.C
 		}
 	}()
 
-	cmd := exec.Command(exe, o.muxDaemonArgs(nodeID, expandedPath, master)...)
-	cmd.Env = append(os.Environ(), sshMuxDaemonEnv+"=true", sshBackgroundChildEnv+"=true")
-	cmd.Stdin = devNull
-	cmd.Stdout = devNull
-	cmd.Stderr = devNull
-	if err := startDaemonProcess(cmd); err != nil {
+	spec := o.buildMuxDaemonSpecWithRawNode(provider, nodeID, rawNodeID, expandedPath, master)
+	cmd, err := startMuxDaemonCommand(exe, spec, devNull)
+	if err != nil {
 		return fmt.Errorf("start multiplexing daemon failed: %w", err)
 	}
 	// The child re-authenticates on its own. Interactive-only credentials cannot
@@ -763,9 +2299,19 @@ func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.C
 
 	// The command already finished, so a slow or unauthenticated daemon must not
 	// be reported as a command failure. Report it and keep the exit status.
-	if err := waitForControlSocket(ctx, expandedPath, 10*time.Second, daemonExited); err != nil {
+	expectedPID := 0
+	if cmd.Process != nil {
+		expectedPID = cmd.Process.Pid
+	}
+	if err := waitForControlSocketPID(ctx, expandedPath, 10*time.Second, daemonExited, expectedPID); err != nil {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
+			killTimer := time.NewTimer(2 * time.Second)
+			select {
+			case <-daemonExited:
+			case <-killTimer.C:
+			}
+			killTimer.Stop()
 		}
 		logger.DefaultLogger().Debugf("mux: persistent master handoff on %q failed: %v", expandedPath, err)
 		if _, writeErr := fmt.Fprintf(os.Stderr, "warning: connection sharing master could not be kept alive on %s: %v\n", expandedPath, err); writeErr != nil {
@@ -775,22 +2321,37 @@ func (o *SshOptions) handoffMasterInstance(ctx context.Context, connector *ssh.C
 	return nil
 }
 
-func waitAndReleaseMastersForHandoff(ctx context.Context, connector *ssh.Connector, master *ssh.MuxServer, expandedPath string) (bool, error) {
+func waitAndReleaseMastersForHandoffWithProvider(
+	ctx context.Context,
+	connector *ssh.Connector,
+	provider config.ConfigProvider,
+	master *ssh.MuxServer,
+	expandedPath string,
+) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
-		if err := drainOwnedMasters(ctx, connector); err != nil {
+		if isMasterDeadOrStopped(master) {
 			return false, nil
 		}
-		if master.StoppedListening() {
+		if _, ok := collectLiveJumpMastersForHandoff(connector, provider, master); !ok {
 			return false, nil
 		}
-		ready, err := releaseMastersForHandoff(connector, master, expandedPath)
+		if err := drainOwnedMastersWithProvider(ctx, provider, connector); err != nil {
+			return false, nil
+		}
+		if isMasterDeadOrStopped(master) {
+			return false, nil
+		}
+		ready, terminalAbort, err := releaseMastersForHandoffWithProvider(connector, provider, master, expandedPath)
 		if err != nil {
 			return false, err
 		}
 		if ready {
 			return true, nil
 		}
-		if connector == nil || master.StoppedListening() {
+		if terminalAbort || connector == nil || isMasterDeadOrStopped(master) {
 			return false, nil
 		}
 		select {
@@ -798,7 +2359,7 @@ func waitAndReleaseMastersForHandoff(ctx context.Context, connector *ssh.Connect
 			return false, nil
 		case <-master.Wait():
 			return false, nil
-		default:
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
@@ -807,13 +2368,22 @@ func waitAndReleaseMastersForHandoff(ctx context.Context, connector *ssh.Connect
 // on masters started by connector to finish before the foreground process tears
 // down its transport or hands the control socket over to a daemon.
 func drainOwnedMasters(ctx context.Context, connector *ssh.Connector) error {
+	return drainOwnedMastersWithProvider(ctx, nil, connector)
+}
+
+func drainOwnedMastersWithProvider(ctx context.Context, provider config.ConfigProvider, connector *ssh.Connector) error {
 	if connector == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for _, m := range connector.Masters() {
+	masters := connector.Masters()
+	for i := len(masters) - 1; i >= 0; i-- {
+		m := masters[i]
+		if m == nil || isMasterClosed(m) {
+			continue
+		}
 		maxSessions := int32(0)
 		if connector.HasMasterSession(m) {
 			maxSessions = 1
@@ -822,308 +2392,348 @@ func drainOwnedMasters(ctx context.Context, connector *ssh.Connector) error {
 			return err
 		}
 		if m.StoppedListening() {
-			connector.ReleaseMaster(m)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-m.Wait():
+			if err := retireStoppedOwnedMaster(ctx, provider, connector, m, masters, masters[i+1:]); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-func (o *SshOptions) muxDaemonArgs(nodeID string, expandedPath string, master *ssh.MuxServer) []string {
-	targetHost, port, user := o.resolveMuxDaemonTarget(nodeID, master)
-	args := []string{"ssh", "-N", "--host", targetHost, "-S", expandedPath}
-	if port != 0 {
-		args = append(args, "-p", strconv.Itoa(port))
-	}
-	if user != "" {
-		args = append(args, "-l", user)
-	}
-	if keyPath := o.resolveMuxDaemonIdentityFile(nodeID, master); keyPath != "" {
-		args = append(args, "-i", keyPath)
-	}
-	jumpHost := o.JumpHost
-	if master != nil {
-		jumpHost = master.Target().JumpHost
-		if jumpHost == "" && strings.EqualFold(strings.TrimSpace(o.JumpHost), "none") {
-			jumpHost = "none"
-		}
-	}
-	if jumpHost != "" {
-		args = append(args, "-J", jumpHost)
-	}
-	args = append(args, "--remember", "never")
-	if o.shouldPassIdentityFile(nodeID, master) {
-		for _, opt := range o.control.Options {
-			if master != nil && isTargetSpecificOption(opt) {
-				continue
-			}
-			args = append(args, "-o", opt)
-		}
-	}
-	masterMode := ssh.ControlMasterYes
-	if master != nil {
-		if ctrl := master.Target().Control; ctrl != nil {
-			if ctrl.Persist != "" {
-				args = append(args, "-o", "ControlPersist="+ctrl.Persist)
-			}
-			if ctrl.Master == ssh.ControlMasterAsk || ctrl.Master == ssh.ControlMasterAutoAsk {
-				masterMode = ssh.ControlMasterAsk
-			}
-		}
-	}
-	// Force an explicit master mode (yes or ask) on the detached daemon so it
-	// never attaches as a passenger to a competing master while preserving
-	// confirmation semantics across ControlPersist handoff.
-	args = append(args, "-o", "ControlMaster="+string(masterMode))
-	return args
-}
-
-func (o *SshOptions) resolveMuxDaemonIdentityFile(nodeID string, master *ssh.MuxServer) string {
-	if o.IdentityFile != "" && o.shouldPassIdentityFile(nodeID, master) {
-		return o.IdentityFile
-	}
-	if master != nil && master.Target().KeyPath != "" {
-		if o.IdentityFile == "" || len(o.targetNodeIDs) > 0 || master.Target().KeyPath != utils.ToAbsolutePath(o.IdentityFile) {
-			return master.Target().KeyPath
-		}
-	}
-	return ""
-}
-
-func (o *SshOptions) shouldPassIdentityFile(nodeID string, master *ssh.MuxServer) bool {
-	if master == nil {
-		return true
-	}
-	if o.JumpHost != "" && master.Target().JumpHost == "" {
-		return false
-	}
-	if len(o.targetNodeIDs) > 0 {
-		return matchesAnyTargetNodeID(nodeID, master, o.targetNodeIDs)
-	}
-	if o.Port > 0 && master.Target().Port > 0 && int(o.Port) != master.Target().Port {
-		return false
-	}
-	if o.User != "" && master.Target().User != "" && o.User != master.Target().User {
-		return false
-	}
-	if o.JumpHost != "" && isMasterInJumpSpec(nodeID, master, o.JumpHost) {
-		return false
-	}
-	if o.Host != "" || o.Target.Selector != "" {
-		return matchesTargetSelector(nodeID, master, o.Host, o.Target.Selector)
-	}
-	return true
-}
-
-func isMasterInJumpSpec(nodeID string, master *ssh.MuxServer, jumpSpec string) bool {
-	for hop := range strings.SplitSeq(jumpSpec, ",") {
-		hop = strings.TrimSpace(hop)
-		if hop == "" {
+func retireStoppedOwnedMaster(
+	ctx context.Context,
+	provider config.ConfigProvider,
+	connector *ssh.Connector,
+	m *ssh.MuxServer,
+	allMasters []*ssh.MuxServer,
+	innerMasters []*ssh.MuxServer,
+) error {
+	var deps []*ssh.MuxServer
+	for _, dep := range innerMasters {
+		if dep == nil || isMasterClosed(dep) {
 			continue
 		}
-		if matchesTargetSelector(nodeID, master, hop, hop) {
-			return true
+		if slices.Contains(jumpChainMastersWithProvider(connector, provider, dep, allMasters), m) {
+			deps = append(deps, dep)
 		}
 	}
-	return false
+	connector.ReleaseMaster(m)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.Wait():
+	}
+	for _, dep := range deps {
+		connector.ReleaseMaster(dep)
+		_ = dep.Shutdown()
+	}
+	return nil
 }
 
-func matchesAnyTargetNodeID(nodeID string, master *ssh.MuxServer, targetIDs []string) bool {
-	candidates := []string{
-		strings.TrimSpace(nodeID),
-		strings.TrimPrefix(strings.TrimSpace(nodeID), config.OpenSSHNodePrefix),
-	}
-	if master != nil {
-		orig := strings.TrimSpace(master.Target().OriginalHost)
-		candidates = append(candidates,
-			orig,
-			strings.TrimPrefix(orig, config.OpenSSHNodePrefix),
-		)
-	}
-	for _, tid := range targetIDs {
-		want := strings.TrimSpace(tid)
-		if want == "" {
-			continue
-		}
-		cleanWant := strings.TrimPrefix(want, config.OpenSSHNodePrefix)
-		for _, c := range candidates {
-			if c != "" && (c == want || c == cleanWant) {
-				return true
-			}
-		}
-	}
-	return false
+type postAuthLocalRunner interface {
+	RunPostAuthLocalCommand(ctx context.Context) error
 }
 
-func matchesTargetSelector(nodeID string, master *ssh.MuxServer, host, selector string) bool {
-	candidates := []string{
-		strings.TrimSpace(nodeID),
-		strings.TrimPrefix(strings.TrimSpace(nodeID), config.OpenSSHNodePrefix),
+func runPostAuthLocalCommand(ctx context.Context, client postAuthLocalRunner, effOpts *ssh.Options, stderr io.Writer, isChild bool) error {
+	if isChild || client == nil || effOpts == nil {
+		return nil
 	}
-	if master != nil {
-		orig := strings.TrimSpace(master.Target().OriginalHost)
-		candidates = append(candidates,
-			orig,
-			strings.TrimPrefix(orig, config.OpenSSHNodePrefix),
-			strings.TrimSpace(master.Target().Host),
-		)
+	if !effOpts.PermitLocalCommand() {
+		return nil
 	}
-	for _, want := range []string{strings.TrimSpace(host), strings.TrimSpace(selector)} {
-		if want == "" {
-			continue
+	cmd := strings.TrimSpace(effOpts.LocalCommand())
+	if cmd == "" || cmd == "none" {
+		return nil
+	}
+	if err := client.RunPostAuthLocalCommand(ctx); err != nil {
+		if exitOnFail, _ := effOpts.ExitOnForwardFailure(); exitOnFail {
+			return fmt.Errorf("LocalCommand failed: %w", err)
 		}
-		cleanWant := strings.TrimPrefix(want, config.OpenSSHNodePrefix)
-		for _, c := range candidates {
-			if c != "" && (c == want || c == cleanWant) {
-				return true
-			}
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "Warning: LocalCommand failed: %v\n", err)
 		}
 	}
-	return false
-}
-
-func isTargetSpecificOption(opt string) bool {
-	key, _, ok := strings.Cut(strings.TrimSpace(opt), "=")
-	if !ok {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "port", "user", "proxyjump", "identityfile":
-		return true
-	default:
-		return false
-	}
-}
-
-func (o *SshOptions) resolveMuxDaemonTarget(nodeID string, master *ssh.MuxServer) (host string, port int, user string) {
-	rawSelector := nodeID
-	if rawSelector == "" && master != nil {
-		rawSelector = master.Target().OriginalHost
-	}
-	if rawSelector == "" {
-		rawSelector = o.Host
-	}
-	host = strings.TrimPrefix(rawSelector, config.OpenSSHNodePrefix)
-	if host == "" && master != nil {
-		host = master.Target().Host
-	}
-	if master != nil && master.Target().Port > 0 {
-		port = master.Target().Port
-	} else {
-		port = int(o.Port)
-	}
-	if master != nil && master.Target().User != "" {
-		user = master.Target().User
-	} else {
-		user = o.User
-	}
-	return host, port, user
+	return nil
 }
 
 // jumpChainMasters returns the subset of ownedMasters that belong to targetMaster's
 // transitive ProxyJump chain so multi-host handoffs never shut down unrelated
 // target masters.
-func jumpChainMasters(targetMaster *ssh.MuxServer, ownedMasters []*ssh.MuxServer) []*ssh.MuxServer {
+func jumpChainMasters(connector *ssh.Connector, targetMaster *ssh.MuxServer, ownedMasters []*ssh.MuxServer) []*ssh.MuxServer {
+	return jumpChainMastersWithProvider(connector, nil, targetMaster, ownedMasters)
+}
+
+func jumpChainMastersWithProvider(
+	connector *ssh.Connector,
+	provider config.ConfigProvider,
+	targetMaster *ssh.MuxServer,
+	ownedMasters []*ssh.MuxServer,
+) []*ssh.MuxServer {
 	if targetMaster == nil || len(ownedMasters) == 0 {
 		return nil
 	}
-	byHost := make(map[string]*ssh.MuxServer, len(ownedMasters))
-	for _, m := range ownedMasters {
-		if m == nil || m == targetMaster {
-			continue
-		}
-		if host := strings.TrimSpace(m.Target().OriginalHost); host != "" {
-			byHost[host] = m
-		}
-		if host := strings.TrimSpace(m.Target().Host); host != "" {
-			byHost[host] = m
-		}
-	}
+	byHost := indexJumpChainMasters(connector, targetMaster, ownedMasters)
 	var chain []*ssh.MuxServer
 	seen := make(map[*ssh.MuxServer]bool)
+	visitedHops := make(map[string]bool)
 	queue := []string{targetMaster.Target().JumpHost}
 	for len(queue) > 0 {
 		raw := queue[0]
 		queue = queue[1:]
 		for hop := range strings.SplitSeq(raw, ",") {
 			hop = strings.TrimSpace(hop)
-			if hop == "" {
+			if hop == "" || visitedHops[hop] {
 				continue
 			}
-			if hopMaster, ok := byHost[hop]; ok && !seen[hopMaster] {
+			visitedHops[hop] = true
+			_, _, _, hasExplicit := parseJumpHopSpec(hop)
+			hopMaster, nextJump := lookupJumpHopMaster(connector, byHost, provider, hop, hasExplicit)
+			if hopMaster != nil && !seen[hopMaster] {
 				seen[hopMaster] = true
 				chain = append(chain, hopMaster)
-				if next := hopMaster.Target().JumpHost; next != "" {
-					queue = append(queue, next)
-				}
+			}
+			if nextJump != "" {
+				queue = append(queue, nextJump)
 			}
 		}
 	}
 	return chain
 }
 
+func lookupJumpHopMaster(
+	connector *ssh.Connector,
+	byHost map[string]*ssh.MuxServer,
+	provider config.ConfigProvider,
+	hop string,
+	hasExplicit bool,
+) (*ssh.MuxServer, string) {
+	unwrapped, _ := config.TrimOpenSSHNodePrefix(hop)
+	candidates := []string{hop, unwrapped, config.OpenSSHNodePrefix + unwrapped}
+	if !hasExplicit {
+		if cleanHop, isOpenSSH := config.OpenSSHOriginalHost(hop); isOpenSSH && cleanHop != "" {
+			candidates = append(candidates, cleanHop, config.OpenSSHNodePrefix+cleanHop)
+		}
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if hopMaster, ok := byHost[cand]; ok && hopMaster != nil {
+			return hopMaster, strings.TrimSpace(hopMaster.Target().JumpHost)
+		}
+	}
+	snap, resolved := resolveJumpHopConnection(provider, hop, hasExplicit)
+	if !resolved {
+		return nil, ""
+	}
+	if snap.Node.SSHOptions != nil && strings.EqualFold(snap.Node.SSHOptions.Get(ssh.OptionControlMaster), "no") {
+		return nil, strings.TrimSpace(snap.Node.ProxyJump)
+	}
+	if snap.Identity.User != "" && snap.Host.Address != "" && snap.Host.Port > 0 {
+		compKey := config.FormatNodeID(snap.Identity.User, cleanMuxHost(snap.Host.Address), snap.Host.Port)
+		if hopMaster, ok := byHost[compKey]; ok && hopMaster != nil {
+			ownedID := ""
+			if connector != nil {
+				ownedID = strings.TrimSpace(connector.MasterNodeID(hopMaster))
+			}
+			if ownedID == "" || ownedID == compKey {
+				nextJump := strings.TrimSpace(hopMaster.Target().JumpHost)
+				if nextJump == "" {
+					nextJump = strings.TrimSpace(snap.Node.ProxyJump)
+				}
+				return hopMaster, nextJump
+			}
+		}
+	}
+	return nil, strings.TrimSpace(snap.Node.ProxyJump)
+}
+
+func indexJumpChainMasters(connector *ssh.Connector, targetMaster *ssh.MuxServer, ownedMasters []*ssh.MuxServer) map[string]*ssh.MuxServer {
+	byHost := make(map[string]*ssh.MuxServer, len(ownedMasters)*2)
+	for _, m := range ownedMasters {
+		if m == nil || m == targetMaster {
+			continue
+		}
+		indexSingleJumpChainMaster(byHost, connector, m)
+	}
+	return byHost
+}
+
+func indexSingleJumpChainMaster(byHost map[string]*ssh.MuxServer, connector *ssh.Connector, m *ssh.MuxServer) {
+	var ownedExplicit bool
+	if connector != nil {
+		if ownedID := strings.TrimSpace(connector.MasterNodeID(m)); ownedID != "" {
+			byHost[ownedID] = m
+			_, _, _, ownedExplicit = parseJumpHopSpec(ownedID)
+			unwrapped, _ := config.TrimOpenSSHNodePrefix(ownedID)
+			if unwrapped != "" {
+				byHost[unwrapped] = m
+				byHost[config.OpenSSHNodePrefix+unwrapped] = m
+			}
+			if !ownedExplicit {
+				if cleanID, ok := config.OpenSSHOriginalHost(ownedID); ok && cleanID != "" {
+					byHost[cleanID] = m
+					byHost[config.OpenSSHNodePrefix+cleanID] = m
+				}
+			}
+		}
+	}
+	t := m.Target()
+	if orig := strings.TrimSpace(t.OriginalHost); orig != "" {
+		cleanOrig := config.UnwrapOpenSSHSelector(orig)
+		if cleanOrig != "" && t.User != "" && t.Port > 0 {
+			comp := config.FormatNodeID(t.User, cleanOrig, uint16(t.Port))
+			byHost[comp] = m
+			byHost[config.OpenSSHNodePrefix+comp] = m
+		}
+		if !ownedExplicit {
+			byHost[orig] = m
+		}
+	}
+	if host := strings.TrimSpace(t.Host); host != "" {
+		if t.User != "" && t.Port > 0 {
+			byHost[config.FormatNodeID(t.User, cleanMuxHost(host), uint16(t.Port))] = m
+		}
+		if !ownedExplicit {
+			byHost[host] = m
+		}
+	}
+}
+
 // releaseMastersForHandoff drops the connector's active-session references,
 // reserves the target and any intermediate jump masters for handoff, and shuts
 // them down so the detached daemon can claim the control sockets cleanly.
 func releaseMastersForHandoff(connector *ssh.Connector, master *ssh.MuxServer, expandedPath string) (bool, error) {
-	var jumpMasters []*ssh.MuxServer
-	var released []*ssh.MuxServer
-	if connector != nil {
-		if !connector.OwnsMaster(master) {
-			return false, nil
-		}
-		if connector.HasMasterSession(master) && connector.ReleaseMaster(master) {
-			released = append(released, master)
-		}
-		jumpMasters = jumpChainMasters(master, connector.Masters())
+	ready, _, err := releaseMastersForHandoffWithProvider(connector, nil, master, expandedPath)
+	return ready, err
+}
+
+func collectLiveJumpMastersForHandoff(
+	connector *ssh.Connector,
+	provider config.ConfigProvider,
+	master *ssh.MuxServer,
+) (jumpMasters []*ssh.MuxServer, ok bool) {
+	if connector == nil {
+		return nil, true
 	}
-	restoreReleased := func() {
-		if connector == nil {
-			return
+	if !connector.OwnsMaster(master) {
+		return nil, false
+	}
+	jumpMasters = jumpChainMastersWithProvider(connector, provider, master, connector.Masters())
+	for _, m := range jumpMasters {
+		if isMasterDeadOrStopped(m) {
+			return nil, false
 		}
-		for _, m := range released {
-			connector.AcquireMaster(m)
+	}
+	return jumpMasters, true
+}
+
+func rollbackHandoffReservation(connector *ssh.Connector, reserved, released []*ssh.MuxServer) {
+	for _, r := range reserved {
+		r.CancelHandoff()
+	}
+	if connector == nil {
+		return
+	}
+	for _, m := range released {
+		connector.AcquireMaster(m)
+	}
+}
+
+func reserveJumpMasterForHandoff(
+	connector *ssh.Connector,
+	m *ssh.MuxServer,
+	reserved, released *[]*ssh.MuxServer,
+) (ok bool, deadOrStopped bool) {
+	// Connector-owned non-persistent masters trigger immediate async Shutdown() inside
+	// RemoveForegroundSession() when activeSessions reaches 0 (causing PrepareHandoff
+	// to fail with s.shuttingDown == true and tearing down active forwards). Reserve
+	// them atomically with maxSessions=1 while keeping the foreground session ref
+	// until commit.
+	if !m.PersistEnabled() && connector != nil && connector.HasMasterSession(m) {
+		if !m.PrepareHandoffWithSessions(1) {
+			return false, isMasterDeadOrStopped(m)
 		}
+		*reserved = append(*reserved, m)
+		return true, false
+	}
+	if connector != nil && connector.HasMasterSession(m) && connector.ReleaseMaster(m) {
+		*released = append(*released, m)
+	}
+	if !m.PrepareHandoff() {
+		return false, isMasterDeadOrStopped(m)
+	}
+	*reserved = append(*reserved, m)
+	return true, false
+}
+
+func releaseMastersForHandoffWithProvider(
+	connector *ssh.Connector,
+	provider config.ConfigProvider,
+	master *ssh.MuxServer,
+	expandedPath string,
+) (ready bool, terminalAbort bool, err error) {
+	if isMasterDeadOrStopped(master) {
+		return false, true, nil
+	}
+	jumpMasters, ok := collectLiveJumpMastersForHandoff(connector, provider, master)
+	if !ok {
+		return false, true, nil
+	}
+	var released []*ssh.MuxServer
+	if connector != nil && connector.HasMasterSession(master) && connector.ReleaseMaster(master) {
+		released = append(released, master)
 	}
 	if !master.PrepareHandoff() {
-		restoreReleased()
+		rollbackHandoffReservation(connector, nil, released)
+		if isMasterDeadOrStopped(master) {
+			return false, true, nil
+		}
 		logger.DefaultLogger().Debugf("mux: not handing off master on %q while it is busy or stopping", expandedPath)
-		return false, nil
+		return false, false, nil
 	}
 	reserved := []*ssh.MuxServer{master}
 	for _, m := range jumpMasters {
-		if !m.PersistEnabled() {
-			continue
-		}
-		if connector != nil && connector.HasMasterSession(m) && connector.ReleaseMaster(m) {
-			released = append(released, m)
-		}
-		if !m.PrepareHandoff() {
-			for _, r := range reserved {
-				r.CancelHandoff()
+		jumpOK, jumpDead := reserveJumpMasterForHandoff(connector, m, &reserved, &released)
+		if !jumpOK {
+			rollbackHandoffReservation(connector, reserved, released)
+			if jumpDead || isMasterDeadOrStopped(master) {
+				return false, true, nil
 			}
-			restoreReleased()
 			logger.DefaultLogger().Debugf("mux: not handing off master on %q while jump master %q is busy or stopping", expandedPath, m.ControlPath())
-			return false, nil
+			return false, false, nil
 		}
-		reserved = append(reserved, m)
 	}
-	if err := master.Shutdown(); err != nil {
-		return false, fmt.Errorf("release control socket before daemon handoff failed: %w", err)
+	if !master.CommitHandoffReady() {
+		rollbackHandoffReservation(connector, reserved, released)
+		return false, true, nil
 	}
 	for _, m := range jumpMasters {
+		if m != nil && !m.CommitHandoffReady() {
+			rollbackHandoffReservation(connector, reserved, released)
+			return false, true, nil
+		}
+	}
+	if err := master.Shutdown(); err != nil {
+		rollbackHandoffReservation(connector, reserved[1:], released)
+		return false, false, fmt.Errorf("release control socket before daemon handoff failed: %w", err)
+	}
+	for _, m := range jumpMasters {
+		if connector != nil && connector.HasMasterSession(m) {
+			connector.ReleaseMaster(m)
+		}
 		_ = m.Shutdown()
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // waitForControlSocket blocks until a master answers on path, the deadline
 // elapses, the caller cancels, or the daemon process we are waiting for exits.
 func waitForControlSocket(ctx context.Context, path string, timeout time.Duration, daemonExited <-chan struct{}) error {
+	return waitForControlSocketPID(ctx, path, timeout, daemonExited, 0)
+}
+
+func waitForControlSocketPID(ctx context.Context, path string, timeout time.Duration, daemonExited <-chan struct{}, expectedPID int) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	daemonExitErr := func() error {
@@ -1145,11 +2755,16 @@ func waitForControlSocket(ctx context.Context, path string, timeout time.Duratio
 		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		client, err := ssh.DialMuxClient(probeCtx, path)
 		if err == nil {
-			_, lastErr = client.AliveCheck(probeCtx)
+			var pid uint32
+			pid, lastErr = client.AliveCheck(probeCtx)
 			_ = client.Close()
 			if lastErr == nil {
-				cancel()
-				return nil
+				if expectedPID > 0 && int(pid) != expectedPID {
+					lastErr = fmt.Errorf("control socket %q answered by pid %d, expected daemon pid %d", path, pid, expectedPID)
+				} else {
+					cancel()
+					return nil
+				}
 			}
 		} else {
 			lastErr = err
@@ -1185,95 +2800,224 @@ func waitForControlSocket(ctx context.Context, path string, timeout time.Duratio
 // controlSocketPollInterval bounds how long the handoff waits between probes.
 const controlSocketPollInterval = 100 * time.Millisecond
 
-func (o *SshOptions) runConnection(ctx context.Context, isChild bool) (err error) {
+func (o *SshOptions) loadConfigRepository() (*config.Repository, *config.Configuration, error) {
 	configPath, keyPath, pathErr := utils.GetConfigFilePath()
 	if pathErr != nil {
-		return fmt.Errorf("get config file path failed: %w", pathErr)
+		return nil, nil, fmt.Errorf("get config file path failed: %w", pathErr)
 	}
 	configStore := config.NewDefaultStore(configPath, keyPath)
 	cfg, err := configStore.Load()
 	if err != nil {
-		return fmt.Errorf("%s: %w", i18n.T("ssh_err_load_config"), err)
+		return nil, nil, fmt.Errorf("%s: %w", i18n.T("ssh_err_load_config"), err)
 	}
-
 	provider, err := config.NewRepository(cfg, configStore)
 	if err != nil {
-		return fmt.Errorf("create configuration repository: %w", err)
+		return nil, nil, fmt.Errorf("create configuration repository: %w", err)
 	}
-
-	nodeID, _, err := o.resolveNode(ctx, provider)
-	if err != nil {
-		return err
-	}
-	adpOpts, optErr := o.buildAdapterOptions(nodeID, cfg, provider)
-	if optErr != nil {
-		return optErr
-	}
-	var connector *ssh.Connector
-	if isMuxDaemonChild() {
-		connector = newNonInteractiveConnector(provider, adpOpts, ssh.WithSessionConfirmer(o.interaction), ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
-	} else {
-		connector = newCLIConnectorWithAdapterOptions(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
-	}
-	defer func() {
-		joinConnectorCloseError(&err, connector)
-	}()
-	client, err := connector.Connect(ctx, nodeID)
-	if err != nil {
-		if isChild {
-			// 子进程静默退出或记录错误，不进行交互式阻塞
-			return sshConnectionError(nodeID, err)
-		}
-		promptErr := promptPressEnterIfTUI(os.Stdin, os.Stdout)
-		return errors.Join(sshConnectionError(nodeID, err), promptErr)
-	}
-	defer func() {
-		if closeErr := client.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close SSH client failed: %w", closeErr))
-		}
-	}()
-	// Setup background context for tunnels and execution (runs until SigInt or command exit)
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-
-	// Keep a persistent master alive across the process boundary. Registered
-	// here so it runs after tunnels are closed but before the client and
-	// connector are torn down, and it never changes the command's exit status.
-	// Pass the outer ctx (not runCtx) so that normal tunnel closure does not
-	// look like user cancellation to handoffPersistentMaster.
-	defer func() {
-		if handoffErr := o.handoffPersistentMaster(ctx, connector, provider, nodeID); handoffErr != nil {
-			logger.DefaultLogger().Debugf("mux: master handoff failed: %v", handoffErr)
-		}
-	}()
-
-	// Keep output on the command context while tunnels own their child context.
-	tunnels, err := o.startTunnels(ctx, runCancel, client)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := tunnels.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("stop SSH tunnels failed: %w", closeErr))
-		}
-	}()
-
-	return o.runConnectedSession(runCtx, connector, client, provider, nodeID, tunnels, isChild)
+	return provider, cfg, nil
 }
 
-func (o *SshOptions) runConnectedSession(runCtx context.Context, connector *ssh.Connector, client *ssh.Client, provider *config.Repository, nodeID string, tunnels *sshTunnelGroup, isChild bool) error {
+func (o *SshOptions) connectClient(ctx context.Context, connector *ssh.Connector, nodeID string, isChild bool) (*ssh.Client, error) {
+	client, err := connector.Connect(ctx, nodeID)
+	if err != nil {
+		if isChild || o.StdioForward != "" || o.Subsystem {
+			// 子进程或 -W 标准流转发静默退出或记录错误，不污染二进制 stdout
+			return nil, sshConnectionError(nodeID, err)
+		}
+		promptErr := promptPressEnterIfTUI(os.Stdin, os.Stdout)
+		return nil, errors.Join(sshConnectionError(nodeID, err), promptErr)
+	}
+	return client, nil
+}
+
+func (o *SshOptions) maybeRedirectStdinNull() (func() error, error) {
+	if !o.effectiveStdinNull() || o.stdinRedirected {
+		return func() error { return nil }, nil
+	}
+	devNull, devErr := os.Open(os.DevNull) //nolint:forbidigo // open os.DevNull for SSH -n stdin redirection
+	if devErr != nil {
+		return nil, fmt.Errorf("open %s for SSH stdin failed: %w", os.DevNull, devErr)
+	}
+	oldStdin := os.Stdin
+	os.Stdin = devNull
+	o.stdinRedirected = true
+	return func() error {
+		os.Stdin = oldStdin
+		o.stdinRedirected = false
+		if closeErr := devNull.Close(); closeErr != nil {
+			return fmt.Errorf("close SSH stdin redirect failed: %w", closeErr)
+		}
+		return nil
+	}, nil
+}
+
+func (o *SshOptions) isNodeConfirmationSuppressed(cfg *config.Configuration, provider config.ConfigProvider) bool {
+	if _, isRepo := provider.(*config.Repository); !isRepo {
+		return true
+	}
+	policy := utils.EffectiveRememberPolicy(o.Remember, cfg)
+	return policy == utils.RememberPolicyNever || o.isMuxDaemon() || o.isBackgroundChild()
+}
+
+func (o *SshOptions) withValidatedConnectionNode(ctx context.Context, provider config.ConfigProvider, fn func(config.PendingLease) error) error {
+	req, err := o.buildPendingEnsureOptions(ctx, provider)
+	if err != nil {
+		return err
+	}
+	return config.WithPendingNode(ctx, provider, req, func(lease config.PendingLease) error {
+		if _, err := o.resolveAndCacheSessionOptions(provider, lease.NodeID()); err != nil {
+			return err
+		}
+		if err := o.validatePostResolutionSessionInvariants(); err != nil {
+			return err
+		}
+		return fn(lease)
+	})
+}
+
+func (o *SshOptions) newConnectionConnectorAndAdapter(cfg *config.Configuration, provider config.ConfigProvider, nodeID string, isChild bool) (*ssh.Connector, *adapter.SSHAdapter, error) {
+	adpOpts, err := o.buildAdapterOptions(nodeID, cfg, provider)
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.isMuxDaemon() || isChild {
+		connector, adp := newNonInteractiveConnectorAndAdapter(provider, adpOpts, ssh.WithSessionConfirmer(o.interaction), ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
+		return connector, adp, nil
+	}
+	connector, adp := newCLIConnectorAndAdapter(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()), ssh.WithDiagnostics(o.diagnostics))
+	return connector, adp, nil
+}
+
+func (o *SshOptions) runConnection(ctx context.Context, isChild bool) (err error) {
+	repo, cfg, err := o.loadConfigRepository()
+	if err != nil {
+		return err
+	}
+	provider, err := config.WithOpenSSHConfigOverride(repo, o.control.ConfigFile)
+	if err != nil {
+		return err
+	}
+	return o.runConnectionWithProvider(ctx, cfg, provider, isChild)
+}
+
+func (o *SshOptions) runConnectionWithProvider(ctx context.Context, cfg *config.Configuration, provider config.ConfigProvider, isChild bool) error {
+	return o.withValidatedConnectionNode(ctx, provider, func(lease config.PendingLease) (err error) {
+		nodeID := lease.NodeID()
+		if !isChild && !o.isMuxDaemon() && o.effectiveBgRun() {
+			if err := o.validateBackgroundProxyCommand(provider, nodeID); err != nil {
+				return err
+			}
+			return o.runParentDaemonWithLease(ctx, cfg, provider, lease)
+		}
+		connector, adp, err := o.newConnectionConnectorAndAdapter(cfg, provider, nodeID, isChild)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			joinConnectorCloseError(&err, connector)
+		}()
+		client, err := o.connectClient(ctx, connector, nodeID, isChild)
+		if err != nil {
+			return err
+		}
+		if finalizeErr := adp.FinalizePendingConnection(ctx, lease, client); finalizeErr != nil {
+			_ = connector.EvictClient(client)
+			promptErr := promptPressEnterIfTUI(os.Stdin, os.Stdout)
+			return errors.Join(sshConnectionError(nodeID, finalizeErr), promptErr)
+		}
+		defer func() {
+			if closeErr := client.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close SSH client failed: %w", closeErr))
+			}
+		}()
+		if lcErr := runPostAuthLocalCommand(ctx, client, o.effectiveSSHOptions, os.Stderr, isChild); lcErr != nil {
+			return lcErr
+		}
+		// Setup background context for tunnels and execution (runs until SigInt or command exit)
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+
+		// Keep a persistent master alive across the process boundary. Registered
+		// here so it runs after tunnels are closed but before the client and
+		// connector are torn down, and it never changes the command's exit status.
+		// Pass the outer ctx (not runCtx) so that normal tunnel closure does not
+		// look like user cancellation to handoffPersistentMaster.
+		defer func() {
+			if handoffErr := o.handoffPersistentMaster(ctx, connector, provider, nodeID); handoffErr != nil {
+				logger.DefaultLogger().Debugf("mux: master handoff failed: %v", handoffErr)
+			}
+		}()
+
+		// Keep output on the command context while tunnels own their child context.
+		tunnels, err := o.startTunnels(ctx, runCancel, client)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := tunnels.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("stop SSH tunnels failed: %w", closeErr))
+			}
+		}()
+
+		restoreStdin, err := o.maybeRedirectStdinNull()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if restoreErr := restoreStdin(); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}()
+
+		return o.runConnectedSession(runCtx, connector, client, provider, nodeID, tunnels, isChild)
+	})
+}
+
+func (o *SshOptions) runConnectedSession(runCtx context.Context, connector *ssh.Connector, client *ssh.Client, provider config.ConfigProvider, nodeID string, tunnels *sshTunnelGroup, isChild bool) error {
 	master := o.getActiveMuxServer(runCtx, provider, nodeID)
-	if isMuxDaemonChild() {
+	if isMasterClosed(master) && connector != nil {
+		master = findOwnedMasterForNode(connector, nodeID)
+	}
+	if o.isMuxDaemon() {
 		if err := prepareMuxDaemonSession(connector, master, nodeID); err != nil {
 			return err
 		}
 	}
-	if o.NoCmd {
+	if o.StdioForward != "" {
+		destHost, destPort, err := ssh.ParseStdioForward(o.StdioForward)
+		if err != nil {
+			return err
+		}
+		return client.ForwardStdio(runCtx, destHost, destPort, os.Stdin, os.Stdout)
+	}
+	if o.effectiveNoCmd() {
 		return o.runNoCmdSession(runCtx, connector, client, master, nodeID, tunnels, isChild)
+	}
+
+	if o.Subsystem {
+		return client.RunSubsystemWithIO(runCtx, strings.TrimSpace(o.Command), os.Stdin, os.Stdout, os.Stderr, o.subsystemAllocatePTY(os.Stdin))
 	}
 
 	if o.Command != "" || o.stdinScript {
 		return o.runCommand(runCtx, client, o.Command)
+	}
+
+	var target ssh.TargetContext
+	if o.resolvedTarget != nil {
+		target = *o.resolvedTarget
+	} else {
+		var targetErr error
+		target, targetErr = controlTarget(o, provider, nodeID)
+		if targetErr != nil {
+			return targetErr
+		}
+	}
+	rc, rcErr := o.resolveEffectiveRemoteCommand(target)
+	if rcErr != nil {
+		return rcErr
+	}
+	if rc != "" {
+		return o.runCommand(runCtx, client, rc)
 	}
 
 	return o.runShell(runCtx, client)
@@ -1291,7 +3035,7 @@ func (o *SshOptions) runNoCmdSession(runCtx context.Context, connector *ssh.Conn
 	// A non-daemon -N master keeps the foreground-session reference acquired
 	// by Connector until the operator stops it, and drops that reference on
 	// -O stop so the process exits once any client sessions drain.
-	if master != nil && !isMuxDaemonChild() {
+	if master != nil && !o.isMuxDaemon() {
 		master.ReleaseForegroundOnStop()
 	}
 	var masterWait <-chan struct{}
@@ -1302,7 +3046,7 @@ func (o *SshOptions) runNoCmdSession(runCtx context.Context, connector *ssh.Conn
 	case <-runCtx.Done():
 	case <-masterWait:
 	}
-	if isMuxDaemonChild() && runCtx.Err() == nil && connector != nil {
+	if o.isMuxDaemon() && runCtx.Err() == nil && connector != nil {
 		_ = client.Close()
 		waitForDaemonJumpMasters(runCtx, connector, master)
 	}
@@ -1339,14 +3083,27 @@ func waitForDaemonJumpMasters(ctx context.Context, connector *ssh.Connector, tar
 	}
 }
 
-// isMuxDaemonChild reports whether this process is the detached master daemon
-// started by handoffPersistentMaster.
-func isMuxDaemonChild() bool {
-	return os.Getenv(sshMuxDaemonEnv) == "true"
+func (o *SshOptions) isMuxDaemon() bool {
+	return o != nil && o.muxDaemonMode
+}
+
+func (o *SshOptions) isBackgroundChild() bool {
+	return o != nil && (o.bgChildMode || o.muxDaemonMode)
 }
 
 func sshConnectionError(nodeID string, err error) error {
 	return fmt.Errorf("[%s] %s: %w", nodeID, i18n.T("ssh_connection_failed_label"), err)
+}
+
+func passthroughOrWrapShellError(err error) error {
+	var exitReported interface {
+		ExitCode() int
+		AlreadyReported() bool
+	}
+	if errors.As(err, &exitReported) && exitReported.AlreadyReported() {
+		return err
+	}
+	return fmt.Errorf("%s: %w", i18n.T("ssh_err_shell"), err)
 }
 
 func (o *SshOptions) runShell(ctx context.Context, client *ssh.Client) error {
@@ -1354,70 +3111,129 @@ func (o *SshOptions) runShell(ctx context.Context, client *ssh.Client) error {
 		if err := client.ShellWithSudo(ctx); err != nil {
 			return fmt.Errorf("%s: %w", i18n.T("sudo_exec_failed"), err)
 		}
-	} else {
-		if err := client.Shell(ctx); err != nil {
-			return fmt.Errorf("%s: %w", i18n.T("ssh_err_shell"), err)
+		return nil
+	}
+	switch o.effectiveRequestTTY() {
+	case ssh.RequestTTYNo:
+		if err := o.runPipedShellWithStreams(ctx, client, os.Stdin, os.Stdout, os.Stderr); err != nil {
+			return passthroughOrWrapShellError(err)
 		}
+		return nil
+	case ssh.RequestTTYForce:
+		if _, isTerm := isLocalTerminal(os.Stdin); !isTerm {
+			if err := client.RunShellWithRemotePTY(ctx, os.Stdin, os.Stdout, os.Stderr); err != nil {
+				return passthroughOrWrapShellError(err)
+			}
+			return nil
+		}
+	}
+	if err := client.Shell(ctx); err != nil {
+		return passthroughOrWrapShellError(err)
 	}
 	return nil
 }
 
 // parseForwardArg parses standard SSH forward argument limits.
-// Expected format: [bind_address:]port:host:hostport
-// E.g: 8080:localhost:80 -> bind_address="127.0.0.1", port="8080", host="localhost", hostport="80"
+// Supports both [bind_address:]port:host:hostport and "[bind_address:]port host:hostport".
 func parseForwardArg(arg string) (bindAddr, destAddr string, err error) {
-	parts := splitTunnels(arg)
-	if len(parts) < 3 || len(parts) > 4 {
-		return "", "", fmt.Errorf("invalid forward format '%s', expected [bind_address:]port:host:hostport", arg)
+	spec, err := ssh.ParseForwardSpec(arg)
+	if err != nil {
+		return "", "", err
 	}
-	destPort := parts[len(parts)-1]
-	destHost := strings.Trim(parts[len(parts)-2], "[]")
-	destAddr = net.JoinHostPort(destHost, destPort)
-
-	if len(parts) == 3 {
-		bindAddr = net.JoinHostPort("127.0.0.1", parts[0])
-	} else {
-		bindHost := strings.Trim(parts[0], "[]")
-		bindAddr = net.JoinHostPort(bindHost, parts[1])
-	}
-	return bindAddr, destAddr, nil
+	return spec.BindAddr, spec.DestAddr, nil
 }
 
-func splitTunnels(s string) []string {
-	var parts []string
-	var current string
-	inBracket := false
-	for _, r := range s {
-		if r == '[' {
-			inBracket = true
-			current += string(r)
-		} else if r == ']' {
-			inBracket = false
-			current += string(r)
-		} else if r == ':' && !inBracket {
-			parts = append(parts, current)
-			current = ""
-		} else {
-			current += string(r)
+func hasActiveCLIHostName(cliHostName, hostName string) bool {
+	if h := strings.TrimSpace(cliHostName); h != "" && !ssh.IsNoneValue(h) {
+		return true
+	}
+	if h := strings.TrimSpace(hostName); h != "" && !ssh.IsNoneValue(h) {
+		return true
+	}
+	return false
+}
+
+func (o *SshOptions) applyHostnameCanonicalization(ctx context.Context, provider config.ConfigProvider, resolver config.CanonicalResolver) error {
+	if o == nil || provider == nil || o.isMuxDaemon() || o.canonicalized {
+		return nil
+	}
+	host := strings.TrimSpace(o.Target.Selector)
+	if host == "" {
+		host = strings.TrimSpace(o.Host)
+	}
+	if host == "" || config.IsOpenSSHNodeID(host) {
+		return nil
+	}
+	var matchedSavedNode bool
+	connTarget := effectiveConnectionTarget(o, "")
+	resolved, err := config.ResolveTarget(provider, connTarget)
+	if err != nil {
+		if !errors.Is(err, config.ErrNodeNotFound) {
+			return fmt.Errorf("resolve target %q failed: %w", connTarget.Selector, err)
 		}
+	} else {
+		matchedSavedNode = isResolvedSavedNode(resolved)
 	}
-	parts = append(parts, current)
-	return parts
+	if resolver == nil {
+		resolver = o.canonicalResolver
+	}
+	res, err := config.CanonicalizeHost(ctx, config.CanonicalizeInput{
+		Provider:         provider,
+		Host:             host,
+		RawCLIOptions:    o.control.Options,
+		CLIProxyJump:     o.effectiveCLIJumpHost(),
+		MatchedSavedNode: matchedSavedNode,
+		Resolver:         resolver,
+	})
+	if err != nil {
+		return err
+	}
+	if !res.Canonicalized {
+		return nil
+	}
+	o.canonicalized = true
+	o.originalHost = res.OriginalHost
+	o.expandHost = res.OriginalHost
+	o.Host = res.CanonicalHost
+	o.Target.Selector = res.CanonicalHost
+	o.Target.OriginalHost = res.OriginalHost
+	if hasActiveCLIHostName(o.cliHostName, o.HostName) {
+		o.cliHostName = res.CanonicalHost
+		o.HostName = res.CanonicalHost
+	}
+	return nil
 }
 
-func (o *SshOptions) resolveNode(ctx context.Context, provider *config.Repository) (string, bool, error) {
+func (o *SshOptions) buildPendingEnsureOptions(ctx context.Context, provider config.ConfigProvider) (config.EnsureNodeOptions, error) {
+	if err := o.ensureGeneralOptionsApplied(); err != nil {
+		return config.EnsureNodeOptions{}, err
+	}
+	o.syncIdentityFiles()
+	if jump, hasJump := o.effectiveTargetProxyJump(); hasJump && (!o.Target.HasProxyJump || o.Target.ProxyJump != jump) {
+		o.Target.ProxyJump = jump
+		o.Target.HasProxyJump = true
+	}
+	if err := o.applyHostnameCanonicalization(ctx, provider, nil); err != nil {
+		return config.EnsureNodeOptions{}, err
+	}
+	o.syncResolvedTargetHosts(provider)
+
 	var defaultUser string
 	if !o.Target.HasUser {
 		var err error
 		defaultUser, err = utils.GetCurrentUser()
 		if err != nil {
-			return "", false, fmt.Errorf("get current user failed: %w", err)
+			return config.EnsureNodeOptions{}, fmt.Errorf("get current user failed: %w", err)
 		}
 	}
+	var snap *config.Configuration
+	if provider != nil {
+		snap = provider.Snapshot()
+	}
+	stageUpdate := !o.isNodeConfirmationSuppressed(snap, provider)
+	shouldRemember := utils.EffectiveRememberPolicy(o.Remember, snap) == utils.RememberPolicyAlways
 
-	shouldRemember := !isMuxDaemonChild() && utils.EffectiveRememberPolicy(o.Remember, provider.Snapshot()) == utils.RememberPolicyAlways
-
-	res, err := provider.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	return config.EnsureNodeOptions{
 		Target:       o.Target,
 		DefaultUser:  defaultUser,
 		Password:     "",
@@ -1425,15 +3241,16 @@ func (o *SshOptions) resolveNode(ctx context.Context, provider *config.Repositor
 		Passphrase:   "",
 		Alias:        o.Alias,
 		Tags:         o.Tags,
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if res.Created || isMuxDaemonChild() {
-		return res.NodeID, res.Created, nil
-	}
-	updated, err := update(ctx, res.NodeID, o, provider, shouldRemember)
-	return res.NodeID, updated, err
+		ExistingUpdate: config.PendingNodeUpdate{
+			Enabled:      stageUpdate,
+			JumpHost:     o.JumpHost,
+			Alias:        o.Alias,
+			Tags:         o.Tags,
+			RememberAuth: shouldRemember,
+			HasPassword:  o.Password != "",
+			IdentityFile: o.IdentityFile,
+		},
+	}, nil
 }
 
 type sshTunnelGroup struct {
@@ -1509,182 +3326,161 @@ func (g *sshTunnelGroup) reportReady(ctx context.Context, target io.Writer, node
 	return nil
 }
 
+func (o *SshOptions) attachTunnelDiagnostics(ctx context.Context, group *sshTunnelGroup, stderr io.Writer) error {
+	if diagnostics, ok := o.diagnostics.(*sshDiagnostics); ok && diagnostics != nil {
+		group.stderr = diagnostics
+		return nil
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	var gates []chan struct{}
+	if o.interaction != nil {
+		gates = append(gates, o.interaction.promptGate)
+	}
+	output, err := newSSHDiagnostics(ctx, stderr, 0, gates...)
+	if err != nil {
+		return err
+	}
+	group.stderr, group.ownsStderr = output, true
+	return nil
+}
+
+func (g *sshTunnelGroup) registerForward(forward *ssh.Forward, setupErr error, exitOnFailure bool) error {
+	if setupErr != nil {
+		if !exitOnFailure {
+			g.stderr.message(logger.Yellow(fmt.Sprintf("warning: %v", setupErr)) + "\n")
+			return nil
+		}
+		return setupErr
+	}
+	g.Add(forward)
+	return nil
+}
+
+func startLocalForwards(tunnelCtx context.Context, group *sshTunnelGroup, client *ssh.Client, fwdCfg sessionForwardConfig, commonOpts []ssh.ForwardOption) error {
+	for _, spec := range fwdCfg.localForwards {
+		opts := append([]ssh.ForwardOption{
+			ssh.WithForwardErrorHandler(func(err error) {
+				group.stderr.message(logger.Red(fmt.Sprintf("ssh local forward connection failed: %v", err)) + "\n")
+			}),
+		}, commonOpts...)
+		forward, err := client.LocalForwardEndpoint(tunnelCtx, spec.Bind, spec.Dest, fwdCfg.gatewayPorts, opts...)
+		if err != nil {
+			err = fmt.Errorf("setup local forward failed: %w", err)
+		}
+		if fatalErr := group.registerForward(forward, err, fwdCfg.exitOnForwardFailure); fatalErr != nil {
+			return fatalErr
+		}
+	}
+	return nil
+}
+
+func startRemoteForwards(tunnelCtx context.Context, group *sshTunnelGroup, client *ssh.Client, fwdCfg sessionForwardConfig, commonOpts []ssh.ForwardOption, reportAllocPort bool) error {
+	for _, spec := range fwdCfg.remoteForwards {
+		opts := append([]ssh.ForwardOption{
+			ssh.WithForwardErrorHandler(func(err error) {
+				group.stderr.message(logger.Red(fmt.Sprintf("ssh remote forward connection failed: %v", err)) + "\n")
+			}),
+		}, commonOpts...)
+		forward, err := client.RemoteForwardEndpoint(tunnelCtx, spec, opts...)
+		if err != nil {
+			err = fmt.Errorf("setup remote forward failed: %w", err)
+		}
+		if fatalErr := group.registerForward(forward, err, fwdCfg.exitOnForwardFailure); fatalErr != nil {
+			return fatalErr
+		}
+		if err == nil && reportAllocPort && !spec.Bind.IsUnix() && spec.Bind.Port == 0 && forward != nil && forward.Addr() != nil {
+			_, portStr, splitErr := net.SplitHostPort(forward.Addr().String())
+			if splitErr == nil && portStr != "" && portStr != "0" {
+				targetDesc := spec.Dest.String()
+				if spec.IsDynamic {
+					targetDesc = "dynamic"
+				}
+				group.stderr.message(fmt.Sprintf("Allocated port %s for remote forward to %s\n", portStr, targetDesc))
+			}
+		}
+	}
+	return nil
+}
+
+func startDynamicForwards(tunnelCtx context.Context, group *sshTunnelGroup, client *ssh.Client, fwdCfg sessionForwardConfig, commonOpts []ssh.ForwardOption) error {
+	for _, ep := range fwdCfg.dynamicForwards {
+		opts := append([]ssh.ForwardOption{
+			ssh.WithForwardErrorHandler(func(err error) {
+				group.stderr.message(logger.Red(fmt.Sprintf("ssh SOCKS5 forward connection failed: %v", err)) + "\n")
+			}),
+		}, commonOpts...)
+		forward, err := client.DynamicForwardEndpoint(tunnelCtx, ep, fwdCfg.gatewayPorts, opts...)
+		if err != nil {
+			err = fmt.Errorf("setup SOCKS5 proxy failed: %w", err)
+		}
+		if fatalErr := group.registerForward(forward, err, fwdCfg.exitOnForwardFailure); fatalErr != nil {
+			return fatalErr
+		}
+	}
+	return nil
+}
+
+func startConfiguredForwards(tunnelCtx context.Context, group *sshTunnelGroup, client *ssh.Client, fwdCfg sessionForwardConfig, reportAllocPort bool) error {
+	commonOpts := []ssh.ForwardOption{
+		ssh.WithStreamLocalBindMask(fwdCfg.streamLocalBindMask),
+		ssh.WithStreamLocalBindUnlink(fwdCfg.streamLocalBindUnlink),
+	}
+	if err := startLocalForwards(tunnelCtx, group, client, fwdCfg, commonOpts); err != nil {
+		return err
+	}
+	if err := startRemoteForwards(tunnelCtx, group, client, fwdCfg, commonOpts, reportAllocPort); err != nil {
+		return err
+	}
+	if err := startDynamicForwards(tunnelCtx, group, client, fwdCfg, commonOpts); err != nil {
+		return err
+	}
+	if fwdCfg.hasTunnelDevice {
+		forward, err := client.TunnelDeviceForward(tunnelCtx, fwdCfg.tunnelMode, fwdCfg.tunnelDevice, ssh.WithForwardErrorHandler(func(err error) {
+			group.stderr.message(logger.Red(fmt.Sprintf("ssh tunnel device forward failed: %v", err)) + "\n")
+		}))
+		if err != nil {
+			err = fmt.Errorf("setup tunnel device forward failed: %w", err)
+		}
+		if fatalErr := group.registerForward(forward, err, fwdCfg.exitOnForwardFailure); fatalErr != nil {
+			return fatalErr
+		}
+	}
+	return nil
+}
+
 func (o *SshOptions) startTunnels(ctx context.Context, cancelParent context.CancelFunc, client *ssh.Client) (*sshTunnelGroup, error) {
+	return o.startTunnelsWithStderr(ctx, cancelParent, client, os.Stderr)
+}
+
+func (o *SshOptions) startTunnelsWithStderr(ctx context.Context, cancelParent context.CancelFunc, client *ssh.Client, stderr io.Writer) (*sshTunnelGroup, error) {
 	group, tunnelCtx := newSSHTunnelGroup(ctx, cancelParent)
 	fail := func(err error) (*sshTunnelGroup, error) {
 		return nil, errors.Join(err, group.Close())
 	}
-	hasForwards := len(o.LocalForwards) > 0 || len(o.RemoteForwards) > 0 || o.DynamicForward != ""
+	fwdCfg, err := o.resolveSessionForwardConfig()
+	if err != nil {
+		return fail(err)
+	}
+	hasForwards := len(fwdCfg.localForwards) > 0 ||
+		len(fwdCfg.remoteForwards) > 0 ||
+		len(fwdCfg.dynamicForwards) > 0 ||
+		fwdCfg.hasTunnelDevice
 	if hasForwards {
-		if diagnostics, ok := o.diagnostics.(*sshDiagnostics); ok && diagnostics != nil {
-			group.stderr = diagnostics
-		} else {
-			var gates []chan struct{}
-			if o.interaction != nil {
-				gates = append(gates, o.interaction.promptGate)
-			}
-			output, err := newSSHDiagnostics(ctx, os.Stderr, 0, gates...)
-			if err != nil {
-				return fail(err)
-			}
-			group.stderr, group.ownsStderr = output, true
+		if err := o.attachTunnelDiagnostics(ctx, group, stderr); err != nil {
+			return fail(err)
 		}
 	}
-	if o.NoCmd || hasForwards {
+	if o.effectiveNoCmd() || hasForwards {
 		group.addWait(func() error { return client.Wait(tunnelCtx) })
 	}
-	// Connection failures stay visible even without verbose logging, but callbacks
-	// only enqueue: a failed stderr must never hold up Forward.Wait or cancellation.
-	for _, lArg := range o.LocalForwards {
-		bAddr, dAddr, err := parseForwardArg(lArg)
-		if err != nil {
-			return fail(err)
-		}
-		forward, err := client.LocalForward(tunnelCtx, bAddr, dAddr, ssh.WithForwardErrorHandler(func(err error) {
-			group.stderr.message(logger.Red(fmt.Sprintf("ssh local forward connection failed: %v", err)) + "\n")
-		}))
-		if err != nil {
-			return fail(fmt.Errorf("setup local forward failed: %w", err))
-		}
-		group.Add(forward)
-	}
-	for _, rArg := range o.RemoteForwards {
-		bAddr, dAddr, err := parseForwardArg(rArg)
-		if err != nil {
-			return fail(err)
-		}
-		forward, err := client.RemoteForward(tunnelCtx, bAddr, dAddr, ssh.WithForwardErrorHandler(func(err error) {
-			group.stderr.message(logger.Red(fmt.Sprintf("ssh remote forward connection failed: %v", err)) + "\n")
-		}))
-		if err != nil {
-			return fail(fmt.Errorf("setup remote forward failed: %w", err))
-		}
-		group.Add(forward)
-	}
-	if o.DynamicForward != "" {
-		listenAddr, err := parseDynamicForwardArg(o.DynamicForward)
-		if err != nil {
-			return fail(err)
-		}
-		forward, err := client.Socks5Forward(tunnelCtx, listenAddr, ssh.WithForwardErrorHandler(func(err error) {
-			group.stderr.message(logger.Red(fmt.Sprintf("ssh SOCKS5 forward connection failed: %v", err)) + "\n")
-		}))
-		if err != nil {
-			return fail(fmt.Errorf("setup SOCKS5 proxy failed: %w", err))
-		}
-		group.Add(forward)
+	isChild := o.isBackgroundChild()
+	reportAllocPort := !o.diagnostic.quiet && !isChild && !o.isParentValidation
+	if err := startConfiguredForwards(tunnelCtx, group, client, fwdCfg, reportAllocPort); err != nil {
+		return fail(err)
 	}
 	return group, nil
-}
-
-func parseDynamicForwardArg(arg string) (string, error) {
-	// If only a port is specified (e.g. "1080")
-	if _, err := strconv.Atoi(arg); err == nil {
-		return net.JoinHostPort("127.0.0.1", arg), nil
-	}
-
-	host, port, err := net.SplitHostPort(arg)
-	if err != nil {
-		if strings.HasPrefix(arg, ":") {
-			return net.JoinHostPort("127.0.0.1", arg[1:]), nil
-		}
-		return "", fmt.Errorf("invalid dynamic forward format '%s', expected [bind_address:]port", arg)
-	}
-
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port), nil
-}
-
-func updateNodeFields(node *models.Node, nodeID string, o *SshOptions, provider config.ConfigProvider) (bool, error) {
-	nodeUpdated := false
-	if o.JumpHost != "" {
-		jumpHost, err := provider.ResolveProxyJumpChain(o.JumpHost)
-		if err != nil {
-			return false, fmt.Errorf("resolve SSH proxy jump %q failed: %w", o.JumpHost, err)
-		}
-		if jumpHost != "" && jumpHost != node.ProxyJump {
-			node.ProxyJump = jumpHost
-			nodeUpdated = true
-		}
-	}
-
-	if o.Alias != "" {
-		// 检查别名是否已被其他节点使用
-		if existingNode := provider.FindAlias(o.Alias); existingNode != "" && existingNode != nodeID {
-			// 别名已存在，跳过
-		} else {
-			node.Alias = append(node.Alias, o.Alias)
-			nodeUpdated = true
-		}
-	}
-	if len(o.Tags) > 0 {
-		tagMap := make(map[string]bool)
-		for _, t := range node.Tags {
-			tagMap[t] = true
-		}
-		for _, t := range o.Tags {
-			if !tagMap[t] {
-				node.Tags = append(node.Tags, t)
-				nodeUpdated = true
-			}
-		}
-	}
-	return nodeUpdated, nil
-}
-
-func updateIdentityFields(identity *models.Identity, o *SshOptions) bool {
-	identityUpdated := false
-	if o.Password != "" {
-		if identity.AuthType != "password" {
-			identity.AuthType = "password"
-			identityUpdated = true
-		}
-	} else if o.IdentityFile != "" {
-		identity.KeyPath = utils.ToAbsolutePath(o.IdentityFile)
-		identity.AuthType = "key"
-		identityUpdated = true
-	}
-	return identityUpdated
-}
-
-func update(ctx context.Context, nodeID string, o *SshOptions, provider *config.Repository, shouldRemember bool) (bool, error) {
-	if strings.HasPrefix(nodeID, config.OpenSSHNodePrefix) {
-		if o.JumpHost != "" {
-			if _, err := provider.ResolveProxyJumpChain(o.JumpHost); err != nil {
-				return false, fmt.Errorf("resolve SSH proxy jump %q failed: %w", o.JumpHost, err)
-			}
-		}
-		return false, nil
-	}
-	if o.Password == "" && o.IdentityFile == "" && o.JumpHost == "" && !o.Sudo && o.Alias == "" && len(o.Tags) == 0 {
-		return false, nil
-	}
-	ref, ok := provider.View().NodeRefs[nodeID]
-	if !ok {
-		return false, fmt.Errorf("resolve SSH node %q reference: %w", nodeID, config.ErrNodeNotFound)
-	}
-	node, host, identity, err := provider.Resolve(nodeID)
-	if err != nil {
-		return false, fmt.Errorf("resolve SSH node %q for update failed: %w", nodeID, err)
-	}
-
-	nodeUpdated, err := updateNodeFields(&node, nodeID, o, provider)
-	if err != nil {
-		return false, err
-	}
-	identityUpdated := false
-	if shouldRemember {
-		identityUpdated = updateIdentityFields(&identity, o)
-	}
-
-	if nodeUpdated || identityUpdated {
-		if err := provider.ReplaceNodeAtRefContext(ctx, ref, nodeID, node, host, identity); err != nil {
-			return false, fmt.Errorf("update SSH node %q failed: %w", nodeID, err)
-		}
-	}
-	return nodeUpdated || identityUpdated, nil
 }
 
 // Legacy launchers may still request this pause. The current TUI uses owned
@@ -1727,31 +3523,119 @@ func (o *SshOptions) runCommand(ctx context.Context, client *ssh.Client, command
 	return o.runCommandWithStreams(ctx, client, command, os.Stdin, os.Stdout, os.Stderr)
 }
 
+func (o *SshOptions) commandPlanForPTY(client *ssh.Client, command string) (ssh.CommandPlan, error) {
+	if o.commandPlan != nil {
+		if o.commandPlan.Command() != command {
+			return ssh.CommandPlan{}, fmt.Errorf("command changed after execution planning")
+		}
+		return *o.commandPlan, nil
+	}
+	var execCfg *ssh.ExecutionConfig
+	if client != nil {
+		execCfg = client.Execution()
+	}
+	if o.execution.enabled() || o.execution.noLoginSet {
+		return o.resolveCommandPlan(command, execCfg)
+	}
+	plan, err := ssh.PlanCommand(command, execCfg.CommandOptions())
+	if err != nil {
+		return ssh.CommandPlan{}, fmt.Errorf("plan command: %w", err)
+	}
+	return plan, nil
+}
+
+func (o *SshOptions) runPTYCommandIfRequested(ctx context.Context, client *ssh.Client, command string, reqTTY ssh.RequestTTYMode, stdin io.Reader, stdout, stderr io.Writer) (bool, error) {
+	if o.Sudo || command == "" || (reqTTY != ssh.RequestTTYYes && reqTTY != ssh.RequestTTYForce) {
+		return false, nil
+	}
+	plan, err := o.commandPlanForPTY(client, command)
+	if err != nil {
+		return true, err
+	}
+	if stdinFile, isTerm := isLocalTerminal(stdin); isTerm {
+		return true, client.RunInteractivePlanWithIO(ctx, plan, ssh.InteractiveIO{
+			Stdin:  stdinFile,
+			Stdout: stdout,
+			Stderr: stderr,
+		})
+	}
+	if reqTTY == ssh.RequestTTYForce {
+		if o.execution.enabled() || o.execution.noLoginSet {
+			return true, client.RunCommandPlanWithRemotePTY(ctx, plan, stdin, stdout, stderr)
+		}
+		strict, err := streamOutputSupported(ctx, stdout, stderr)
+		if err != nil {
+			return true, err
+		}
+		if strict {
+			return true, client.RunCommandPlanWithRemotePTY(ctx, plan, stdin, stdout, stderr)
+		}
+		return true, client.RunCommandWithRemotePTY(ctx, command, stdin, stdout, stderr)
+	}
+	if !o.diagnostic.quiet && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, "Pseudo-terminal will not be allocated because stdin is not a terminal.")
+	}
+	return false, nil
+}
+
+func (o *SshOptions) runPipedScriptIfRequested(ctx context.Context, client *ssh.Client, reqTTY ssh.RequestTTYMode, stdin io.Reader, stdout, stderr io.Writer) (bool, error) {
+	if o.Sudo || o.Command != "" || !o.stdinScript {
+		return false, nil
+	}
+	if o.effectiveInterpreter(client) != ssh.InterpreterServer {
+		switch reqTTY {
+		case ssh.RequestTTYForce:
+			return true, client.RunCommandWithRemotePTY(ctx, "", stdin, stdout, stderr)
+		case ssh.RequestTTYYes:
+			if !o.diagnostic.quiet && stderr != nil {
+				_, _ = fmt.Fprintln(stderr, "Pseudo-terminal will not be allocated because stdin is not a terminal.")
+			}
+			return true, client.RunCommandWithIO(ctx, "", false, stdin, stdout, stderr)
+		default:
+			return false, nil
+		}
+	}
+	if reqTTY == ssh.RequestTTYForce {
+		if o.execution.enabled() {
+			strict, err := streamOutputSupported(ctx, stdout, stderr)
+			if err != nil {
+				return true, err
+			}
+			if !strict {
+				return true, fmt.Errorf("unsupported shell output: provide a ContextWriter, terminal, pipe, or regular file")
+			}
+		}
+		return true, client.RunShellWithRemotePTY(ctx, stdin, stdout, stderr)
+	}
+	if reqTTY == ssh.RequestTTYYes && !o.diagnostic.quiet && stderr != nil {
+		_, _ = fmt.Fprintln(stderr, "Pseudo-terminal will not be allocated because stdin is not a terminal.")
+	}
+	return true, o.runPipedShellWithStreams(ctx, client, stdin, stdout, stderr)
+}
+
 func (o *SshOptions) runCommandWithStreams(ctx context.Context, client *ssh.Client, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	reqTTY := o.effectiveRequestTTY()
+	if handled, err := o.runPTYCommandIfRequested(ctx, client, command, reqTTY, stdin, stdout, stderr); handled {
+		return err
+	}
 	if o.commandPlan != nil {
 		return client.RunCommandPlanWithIO(ctx, *o.commandPlan, stdin, stdout, stderr)
 	}
+	var execCfg *ssh.ExecutionConfig
+	if client != nil {
+		execCfg = client.Execution()
+	}
 	if (o.execution.enabled() || o.execution.noLoginSet) && !o.Sudo && command != "" {
-		var execCfg *ssh.ExecutionConfig
-		if client != nil {
-			execCfg = client.Execution()
-		}
 		plan, err := o.resolveCommandPlan(command, execCfg)
 		if err != nil {
 			return err
 		}
 		return client.RunCommandPlanWithIO(ctx, plan, stdin, stdout, stderr)
 	}
-	if !o.Sudo && o.Command == "" && o.stdinScript {
-		if o.effectiveInterpreter(client) == ssh.InterpreterServer {
-			return o.runPipedShellWithStreams(ctx, client, stdin, stdout, stderr)
-		}
+	if handled, err := o.runPipedScriptIfRequested(ctx, client, reqTTY, stdin, stdout, stderr); handled {
+		return err
 	}
 	if !o.Sudo && command != "" {
-		var execCfg *ssh.ExecutionConfig
-		if client != nil {
-			execCfg = client.Execution()
-		}
 		plan, err := ssh.PlanCommand(command, execCfg.CommandOptions())
 		if err != nil {
 			return fmt.Errorf("plan command: %w", err)

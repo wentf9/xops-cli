@@ -192,12 +192,25 @@ type InspectRequest struct {
 	Overwrite bool
 }
 
+// PathInspectRequest describes a read-only SFTP path canonicalization query.
+type PathInspectRequest struct {
+	Path string
+}
+
+// PathInspector is an optional read-only SFTP metadata capability. It accepts
+// an Inspect (or Execute) permit and performs only RealPath/Lstat/Stat/ReadLink
+// queries without reading or mutating remote file data.
+type PathInspector interface {
+	InspectPath(context.Context, Permit, string, PathInspectRequest) (remotefile.PathInspection, error)
+}
+
 // FileSession uses the existing SFTP API while carrying a connection lease and
 // permit lifetime. It deliberately does not expose the shared SSH transport.
 type FileSession interface {
 	Do(context.Context, func(*pkgsftp.Client) error) error
 	Upload(context.Context, string, string, sftp.ProgressCallback) error
-	Download(context.Context, string, string, sftp.ProgressCallback) error
+	UploadExact(context.Context, string, string, sftp.ProgressCallback) error
+	Download(context.Context, sftp.RemotePath, sftp.LocalDest, sftp.DownloadOptions) error
 	CreatePrivateExclusive(context.Context, string, func(io.Writer) error) (bool, bool, error)
 	RemoveAll(context.Context, string) error
 	RemoteCopy(context.Context, string, string) error

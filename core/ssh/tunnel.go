@@ -8,7 +8,53 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/fsx"
 )
+
+type streamLocalListener struct {
+	slot *fsx.SocketSlot
+}
+
+func (l *streamLocalListener) Accept() (net.Conn, error) {
+	if l == nil || l.slot == nil {
+		return nil, net.ErrClosed
+	}
+	ln := l.slot.Listener()
+	if ln == nil {
+		return nil, net.ErrClosed
+	}
+	return ln.Accept()
+}
+
+func (l *streamLocalListener) Addr() net.Addr {
+	if l == nil || l.slot == nil {
+		return &net.UnixAddr{Net: "unix"}
+	}
+	return &net.UnixAddr{Name: l.slot.Path(), Net: "unix"}
+}
+
+func (l *streamLocalListener) Close() error {
+	if l == nil || l.slot == nil {
+		return nil
+	}
+	return l.slot.Release()
+}
+
+type forwardTCPAddr struct {
+	addr string
+}
+
+func (a forwardTCPAddr) Network() string { return "tcp" }
+func (a forwardTCPAddr) String() string  { return a.addr }
+
+type staticAddrListener struct {
+	addr net.Addr
+}
+
+func (s staticAddrListener) Addr() net.Addr            { return s.addr }
+func (s staticAddrListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (s staticAddrListener) Close() error              { return nil }
 
 // Forward represents one running SSH port forward. Callers must either wait
 // for it or cancel the context passed to its constructor.
@@ -31,9 +77,25 @@ func (f *Forward) Done() <-chan struct{} { return f.done }
 type ForwardOption func(*forwardOptions)
 
 type forwardOptions struct {
-	onConnectionError func(error)
-	maxConnections    int
-	observe           func(string) // Optional lifecycle callback; no I/O in core.
+	onConnectionError     func(error)
+	maxConnections        int
+	observe               func(string) // Optional lifecycle callback; no I/O in core.
+	streamLocalBindMask   uint32
+	streamLocalBindUnlink bool
+}
+
+// WithStreamLocalBindMask configures the file mode mask for local StreamLocal socket binding.
+func WithStreamLocalBindMask(mask uint32) ForwardOption {
+	return func(options *forwardOptions) {
+		options.streamLocalBindMask = mask
+	}
+}
+
+// WithStreamLocalBindUnlink configures whether an existing Unix socket file is unlinked before binding.
+func WithStreamLocalBindUnlink(unlink bool) ForwardOption {
+	return func(options *forwardOptions) {
+		options.streamLocalBindUnlink = unlink
+	}
 }
 
 // WithForwardConnectionLimit bounds concurrent accepted connections. Excess
@@ -64,13 +126,30 @@ func (f *Forward) Wait() error {
 	return f.err
 }
 
+func (c *Client) dialNetwork() string {
+	if c == nil {
+		return "tcp"
+	}
+	return c.ConnectionConfig().Options.DialNetwork()
+}
+
+func (c *Client) gatewayPortsMode() string {
+	if c == nil {
+		return ""
+	}
+	return c.ConnectionConfig().Options.GatewayPortsMode()
+}
+
 // LocalForward starts local port forwarding.
 // Listens on localAddr, forwards connections to remoteAddr via SSH.
 func (c *Client) LocalForward(ctx context.Context, localAddr, remoteAddr string, opts ...ForwardOption) (*Forward, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("local forward context is nil")
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", localAddr)
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, c.dialNetwork(), localAddr)
 	if err != nil {
 		c.observeForward("local", "listen failed", localAddr, remoteAddr)
 		return nil, fmt.Errorf("listen on local address %s failed: %w", localAddr, err)
@@ -82,9 +161,50 @@ func (c *Client) LocalForward(ctx context.Context, localAddr, remoteAddr string,
 
 func (c *Client) handleLocalForward(ctx context.Context, localConn net.Conn, remoteAddr string) (retErr error) {
 	defer joinResourceCloseError(&retErr, localConn, "local forwarding client connection")
-	remoteConn, err := c.dialSSH(ctx, "tcp", remoteAddr)
+	remoteConn, err := c.dialSSH(ctx, c.dialNetwork(), remoteAddr)
 	if err != nil {
 		return fmt.Errorf("dial local forwarding destination %s failed: %w", remoteAddr, err)
+	}
+	defer joinResourceCloseError(&retErr, remoteConn, "local forwarding remote connection")
+	return c.copyStream(ctx, localConn, remoteConn)
+}
+
+// LocalForwardEndpoint starts local port forwarding using parsed ForwardEndpoints.
+// Supports all 4 combinations (TCP->TCP, TCP->Unix, Unix->TCP, Unix->Unix).
+func (c *Client) LocalForwardEndpoint(ctx context.Context, bind ForwardEndpoint, dest ForwardEndpoint, gatewayPorts bool, opts ...ForwardOption) (*Forward, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("local forward context is nil")
+	}
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	fopts := c.forwardOptions(opts...)
+	dialNet := c.dialNetwork()
+	listenNet, listenAddr := bind.LocalListenAddressWithNetwork(gatewayPorts, dialNet)
+	var listener net.Listener
+	var err error
+	if listenNet == "unix" {
+		listener, err = listenLocalStreamLocal(ctx, listenAddr, fopts.streamLocalBindMask, fopts.streamLocalBindUnlink)
+	} else {
+		listener, err = (&net.ListenConfig{}).Listen(ctx, listenNet, listenAddr)
+	}
+	if err != nil {
+		c.observeForward("local", "listen failed", listenAddr, dest.String())
+		return nil, fmt.Errorf("listen on local address %s failed: %w", listenAddr, err)
+	}
+	connectNet, connectAddr := dest.ConnectAddressWithNetwork(dialNet)
+	return runForwardListener(ctx, listener, c.forwardDiagnostics(fopts, "local", listener, dest.String()), func(runCtx context.Context, conn net.Conn) error {
+		return c.observedForwardHandler("local", listener.Addr().String(), dest.String(), func() error {
+			return c.handleLocalForwardEndpoint(runCtx, conn, connectNet, connectAddr)
+		})
+	}), nil
+}
+
+func (c *Client) handleLocalForwardEndpoint(ctx context.Context, localConn net.Conn, connectNet, connectAddr string) (retErr error) {
+	defer joinResourceCloseError(&retErr, localConn, "local forwarding client connection")
+	remoteConn, err := c.dialSSH(ctx, connectNet, connectAddr)
+	if err != nil {
+		return fmt.Errorf("dial local forwarding destination %s failed: %w", connectAddr, err)
 	}
 	defer joinResourceCloseError(&retErr, remoteConn, "local forwarding remote connection")
 	return c.copyStream(ctx, localConn, remoteConn)
@@ -95,6 +215,32 @@ func (c *Client) handleLocalForward(ctx context.Context, localConn net.Conn, rem
 // Startup and listener shutdown have independent, bounded request lifetimes.
 // Canceling startup or timing out a request interrupts the shared SSH transport.
 func (c *Client) RemoteForward(ctx context.Context, remoteAddr, localAddr string, opts ...ForwardOption) (*Forward, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("remote forward context is nil")
+	}
+	if c == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	if c.muxSocketPath != "" {
+		bindEp, err := parseBindEndpoint(remoteAddr)
+		if err != nil {
+			return nil, fmt.Errorf("parse remote forward bind endpoint %q failed: %w", remoteAddr, err)
+		}
+		destEp, err := parseDestEndpoint(localAddr)
+		if err != nil {
+			return nil, fmt.Errorf("parse remote forward dest endpoint %q failed: %w", localAddr, err)
+		}
+		spec := ForwardSpec{
+			Bind:     bindEp,
+			Dest:     destEp,
+			BindAddr: remoteAddr,
+			DestAddr: localAddr,
+		}
+		return c.remoteForwardViaMux(ctx, spec, opts...)
+	}
+	if c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
 	return c.remoteForward(ctx, remoteAddr, localAddr, remoteForwardRequestTimeout, opts...)
 }
 
@@ -102,7 +248,10 @@ func (c *Client) remoteForward(ctx context.Context, remoteAddr, localAddr string
 	if ctx == nil {
 		return nil, fmt.Errorf("remote forward context is nil")
 	}
-	listener, err := c.listenRemoteContext(ctx, remoteAddr, timeout)
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	listener, err := c.listenRemoteContext(ctx, c.dialNetwork(), remoteAddr, timeout)
 	if err != nil {
 		c.observeForward("remote", "listen failed", remoteAddr, localAddr)
 		return nil, fmt.Errorf("listen on remote address %s failed: %w", remoteAddr, err)
@@ -115,7 +264,7 @@ func (c *Client) remoteForward(ctx context.Context, remoteAddr, localAddr string
 func (c *Client) handleRemoteForward(ctx context.Context, remoteConn net.Conn, localAddr string) (retErr error) {
 	defer joinResourceCloseError(&retErr, remoteConn, "remote forwarding client connection")
 	dialer := net.Dialer{Timeout: 5 * time.Second}
-	localConn, err := dialer.DialContext(ctx, "tcp", localAddr)
+	localConn, err := dialer.DialContext(ctx, c.dialNetwork(), localAddr)
 	if err != nil {
 		return fmt.Errorf("dial remote forwarding destination %s failed: %w", localAddr, err)
 	}
@@ -123,10 +272,183 @@ func (c *Client) handleRemoteForward(ctx context.Context, remoteConn net.Conn, l
 	return c.copyStream(ctx, remoteConn, localConn)
 }
 
+// RemoteForwardEndpoint starts remote port forwarding using a normalized ForwardSpec.
+func (c *Client) RemoteForwardEndpoint(ctx context.Context, spec ForwardSpec, opts ...ForwardOption) (*Forward, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("remote forward context is nil")
+	}
+	if c == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	if c.muxSocketPath != "" {
+		return c.remoteForwardViaMux(ctx, spec, opts...)
+	}
+	if c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
+	dialNet := c.dialNetwork()
+	listenNet, listenAddr := spec.Bind.RemoteListenAddressForMode(c.gatewayPortsMode(), dialNet)
+	listener, err := c.listenRemoteContext(ctx, listenNet, listenAddr, remoteForwardRequestTimeout)
+	if err != nil {
+		c.observeForward("remote", "listen failed", listenAddr, spec.Dest.String())
+		return nil, fmt.Errorf("listen on remote address %s failed: %w", listenAddr, err)
+	}
+	fopts := c.forwardOptions(opts...)
+	if spec.IsDynamic {
+		return runForwardListener(ctx, listener, c.forwardDiagnostics(fopts, "remote", listener, "dynamic"), func(runCtx context.Context, conn net.Conn) error {
+			return c.observedForwardHandler("remote", listener.Addr().String(), "dynamic", func() error {
+				return serveSocksConn(runCtx, conn, func(dCtx context.Context, destAddr string) (net.Conn, error) {
+					dialer := net.Dialer{Timeout: 5 * time.Second}
+					return dialer.DialContext(dCtx, dialNet, destAddr)
+				}, c.copyStream)
+			})
+		}), nil
+	}
+	connectNet, connectAddr := spec.Dest.ConnectAddressWithNetwork(dialNet)
+	return runForwardListener(ctx, listener, c.forwardDiagnostics(fopts, "remote", listener, spec.Dest.String()), func(runCtx context.Context, conn net.Conn) error {
+		return c.observedForwardHandler("remote", listener.Addr().String(), spec.Dest.String(), func() error {
+			return c.handleRemoteForwardEndpoint(runCtx, conn, connectNet, connectAddr)
+		})
+	}), nil
+}
+
+func (c *Client) handleRemoteForwardEndpoint(ctx context.Context, remoteConn net.Conn, connectNet, connectAddr string) (retErr error) {
+	defer joinResourceCloseError(&retErr, remoteConn, "remote forwarding client connection")
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	localConn, err := dialer.DialContext(ctx, connectNet, connectAddr)
+	if err != nil {
+		return fmt.Errorf("dial remote forwarding destination %s failed: %w", connectAddr, err)
+	}
+	defer joinResourceCloseError(&retErr, localConn, "remote forwarding local connection")
+	return c.copyStream(ctx, remoteConn, localConn)
+}
+
+func (c *Client) openMuxRemoteForwardWithMeta(ctx context.Context, spec ForwardSpec, req ForwardRequest) (gwMode, dialNet string, allocPort uint32, err error) {
+	muxCli, err := DialMuxClient(ctx, c.muxSocketPath, WithExpectedPeerUID(c.muxExpectedUID))
+	if err != nil {
+		c.observeForward("remote", "listen failed", spec.Bind.String(), spec.Dest.String())
+		return "", "", 0, fmt.Errorf("dial mux master %q failed: %w", c.muxSocketPath, err)
+	}
+	defer func() { _ = muxCli.Close() }()
+
+	gwMode = c.gatewayPortsMode()
+	if v, ok := muxCli.Extension(muxExtGatewayPorts); ok && v != "" {
+		gwMode = v
+	}
+	dialNet = c.dialNetwork()
+	if v, ok := muxCli.Extension(muxExtDialNetwork); ok && v != "" {
+		dialNet = v
+	}
+	allocPort, err = muxCli.OpenForward(ctx, req)
+	if err != nil {
+		c.observeForward("remote", "listen failed", spec.Bind.String(), spec.Dest.String())
+		return "", "", 0, fmt.Errorf("mux open remote forward failed: %w", err)
+	}
+	if !spec.Bind.IsUnix() && spec.Bind.Port == 0 && (allocPort == 0 || allocPort > 65535) {
+		if allocPort > 0 {
+			cleanupReq := req
+			cleanupReq.ListenPort = allocPort
+			_ = muxCli.CloseForward(ctx, cleanupReq)
+		}
+		c.observeForward("remote", "listen failed", spec.Bind.String(), spec.Dest.String())
+		return "", "", 0, fmt.Errorf("mux open remote forward returned out-of-range dynamic port %d", allocPort)
+	}
+	return gwMode, dialNet, allocPort, nil
+}
+
+func resolveMuxRemoteForwardAddr(spec ForwardSpec, allocPort uint32, gwMode, dialNet string) net.Addr {
+	if spec.Bind.IsUnix() {
+		return &net.UnixAddr{Name: spec.Bind.SocketPath, Net: "unix"}
+	}
+	effPort := spec.Bind.Port
+	if spec.Bind.Port == 0 {
+		effPort = uint16(allocPort)
+	}
+	epCopy := spec.Bind
+	epCopy.Port = effPort
+	_, resolvedAddr := epCopy.RemoteListenAddressForMode(gwMode, dialNet)
+	return forwardTCPAddr{addr: resolvedAddr}
+}
+
+func (c *Client) remoteForwardViaMux(ctx context.Context, spec ForwardSpec, opts ...ForwardOption) (*Forward, error) {
+	parsedOpts := c.forwardOptions(opts...)
+	if parsedOpts.maxConnections > 0 {
+		c.observeForward("remote", "listen failed", spec.Bind.String(), spec.Dest.String())
+		return nil, errors.New("connection limit ForwardOption is not supported over a multiplexed connection")
+	}
+
+	req := ForwardRequest{Type: ForwardRemote}
+	req.ListenHost, req.ListenPort = spec.Bind.MuxListenEndpoint()
+	if !spec.IsDynamic {
+		req.ConnectHost, req.ConnectPort = spec.Dest.MuxConnectEndpoint()
+	}
+
+	gwMode, dialNet, allocPort, err := c.openMuxRemoteForwardWithMeta(ctx, spec, req)
+	if err != nil {
+		return nil, err
+	}
+
+	addr := resolveMuxRemoteForwardAddr(spec, allocPort, gwMode, dialNet)
+
+	closeReq := req
+	if spec.Bind.Port == 0 {
+		closeReq.ListenPort = allocPort
+	}
+
+	fopts := c.forwardDiagnostics(parsedOpts, "remote", staticAddrListener{addr: addr}, spec.Dest.String())
+	forward := &Forward{done: make(chan struct{}), addr: addr}
+	if fopts.observe != nil {
+		fopts.observe("listening")
+	}
+
+	transportDone := c.watchTransport()
+
+	go func() {
+		defer close(forward.done)
+		defer func() {
+			if fopts.observe != nil {
+				outcome := "closed"
+				if forward.err != nil {
+					outcome = "failed"
+				}
+				fopts.observe(outcome)
+			}
+		}()
+
+		select {
+		case <-ctx.Done():
+		case <-transportDone:
+			if ctx.Err() == nil {
+				waitErr := c.transportErr
+				if waitErr == nil {
+					waitErr = io.EOF
+				}
+				forward.err = fmt.Errorf("SSH connection lost: %w", waitErr)
+			}
+		}
+
+		// Best-effort cleanup on the master whenever the passenger forward stops,
+		// including when the passenger Client is closed directly without canceling
+		// ctx first. If the master itself exited, DialMuxClient fails immediately.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		closeCli, dialErr := DialMuxClient(closeCtx, c.muxSocketPath, WithExpectedPeerUID(c.muxExpectedUID))
+		if dialErr == nil {
+			_ = closeCli.CloseForward(closeCtx, closeReq)
+			_ = closeCli.Close()
+		}
+	}()
+
+	return forward, nil
+}
+
 func (c *Client) forwardOptions(opts ...ForwardOption) forwardOptions {
-	options := forwardOptions{onConnectionError: func(err error) {
-		c.getLogger().Debugf("ssh forwarding connection failed: %v", err)
-	}}
+	options := forwardOptions{
+		onConnectionError: func(err error) {
+			c.getLogger().Debugf("ssh forwarding connection failed: %v", err)
+		},
+		streamLocalBindMask: DefaultStreamLocalBindMask,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&options)
@@ -223,6 +545,9 @@ func handleForwardConnection(ctx context.Context, conn net.Conn, handle func(con
 }
 
 func (c *Client) dialSSH(ctx context.Context, network, addr string) (net.Conn, error) {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil, fmt.Errorf("SSH client is not connected")
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	conn, err := c.sshClient.DialContext(dialCtx, network, addr)

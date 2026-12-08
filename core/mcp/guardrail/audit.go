@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/fsx"
 )
 
 // AuditEntry is a single line in the audit log.
@@ -60,12 +62,16 @@ func NewAuditLogger(path string) *AuditLogger {
 	return &AuditLogger{path: path}
 }
 
+func isUnexpandedHomeShorthand(p string) bool {
+	return p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`)
+}
+
 // Log appends an audit entry to the log file and returns any error encountered.
 func (a *AuditLogger) Log(entry AuditEntry) (err error) {
 	if a == nil || a.path == "" {
 		return nil
 	}
-	if strings.HasPrefix(a.path, "~/") {
+	if isUnexpandedHomeShorthand(a.path) {
 		return fmt.Errorf("audit path must be expanded by the host")
 	}
 	entry.Timestamp = time.Now().UTC()
@@ -84,7 +90,7 @@ func (a *AuditLogger) Log(entry AuditEntry) (err error) {
 		return fmt.Errorf("create audit directory %q failed: %w", dir, err)
 	}
 
-	f, openErr := os.OpenFile(a.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	f, openErr := fsx.OpenAppendRegular(a.path, fsx.OwnerOnlyPerm)
 	if openErr != nil {
 		return fmt.Errorf("open audit file %q failed: %w", a.path, openErr)
 	}

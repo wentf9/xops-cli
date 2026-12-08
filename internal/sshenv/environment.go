@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	core "github.com/wentf9/xops-cli/core/ssh"
@@ -33,7 +34,7 @@ func Discover() core.Environment {
 
 	environment := core.Environment{
 		InitializationError: err,
-		AgentSocket:         os.Getenv("SSH_AUTH_SOCK"),
+		AgentSocket:         defaultAgentSocket(),
 		InteractiveIO:       core.InteractiveIO{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr},
 		InputBridge:         platformInputBridge(),
 		HomeDir:             userDirectory,
@@ -41,12 +42,25 @@ func Discover() core.Environment {
 		LocalHost:           hostname,
 		LocalUID:            localUID,
 		LookupEnv:           os.LookupEnv,
+		Environ:             os.Environ,
+		SuspendProcess:      platformSuspendProcess(),
+		DialAgent:           platformDialAgent(),
+		// Global files are read-only verification sources; missing files are skipped.
+		GlobalKnownHostsFiles: defaultGlobalKnownHostsFiles(),
+		// Only consulted when VerifyHostKeyDNS=yes|ask.
+		LookupSSHFP: newSystemSSHFPLookup(),
 	}
 	if userDirectory != "" {
 		environment.KnownHostsFile = filepath.Join(userDirectory, ".ssh", "known_hosts")
 		environment.ResolveKeyPath = func(path string) string {
-			if strings.HasPrefix(path, "~") {
-				return filepath.Join(userDirectory, path[1:])
+			if path == "~" {
+				return userDirectory
+			}
+			if strings.HasPrefix(path, "~/") {
+				return filepath.Join(userDirectory, path[2:])
+			}
+			if runtime.GOOS == "windows" && strings.HasPrefix(path, `~\`) {
+				return filepath.Join(userDirectory, path[2:])
 			}
 			return path
 		}

@@ -20,6 +20,8 @@ import (
 type muxProxySSHConn struct {
 	cryptoSSH.Conn
 	rawConn    net.Conn
+	physRoot   *physicalSSHConn
+	activity   *sshActivityConn
 	target     TargetContext
 	remoteAddr net.Addr
 	localAddr  net.Addr
@@ -38,21 +40,32 @@ func (a *targetTCPAddr) Network() string { return a.network }
 func (a *targetTCPAddr) String() string  { return a.address }
 
 func newMuxProxySSHConn(underlying cryptoSSH.Conn, raw net.Conn, target TargetContext) *muxProxySSHConn {
+	return newMuxProxySSHConnWithActivity(underlying, raw, nil, target)
+}
+
+func newMuxProxySSHConnWithActivity(underlying cryptoSSH.Conn, raw net.Conn, activity *sshActivityConn, target TargetContext) *muxProxySSHConn {
 	port := target.Port
 	if port <= 0 {
 		port = 22
 	}
-	remoteStr := fmt.Sprintf("%s:%d", target.Host, port)
+	remoteStr := joinHostPort(target.Host, port)
 	remoteAddr := &targetTCPAddr{network: "tcp", address: remoteStr}
 
-	localAddr := raw.LocalAddr()
+	var localAddr net.Addr
+	if raw != nil {
+		localAddr = raw.LocalAddr()
+	}
 	if localAddr == nil {
 		localAddr = &targetTCPAddr{network: "unix", address: "local-controlmaster"}
 	}
 
+	physRoot, _ := raw.(*physicalSSHConn)
+
 	return &muxProxySSHConn{
 		Conn:       underlying,
 		rawConn:    raw,
+		physRoot:   physRoot,
+		activity:   activity,
 		target:     target,
 		remoteAddr: remoteAddr,
 		localAddr:  localAddr,
@@ -199,9 +212,13 @@ func (c *muxHandshakeInspectorConn) inspectBufferedPackets() {
 				}
 			}
 		case 2:
-			if msgType == MUX_S_PERMISSION_DENIED || msgType == MUX_S_FAILURE {
+			switch msgType {
+			case MUX_S_PERMISSION_DENIED:
 				_, reason, _ := DecodeMuxError(payload)
 				c.rejectedErr = fmt.Errorf("control proxy handshake failed on %q: %w: %s (0x%08x)", c.socketPath, ErrControlProxyRejected, reason, msgType)
+			case MUX_S_FAILURE:
+				_, reason, _ := DecodeMuxError(payload)
+				c.rejectedErr = fmt.Errorf("control proxy handshake failed on %q: %w: %s (0x%08x)", c.socketPath, ErrControlMasterUnavailable, reason, msgType)
 			}
 			c.inspecting.Store(false)
 		}
@@ -226,16 +243,18 @@ func DialControlProxy(ctx context.Context, socketPath string, target TargetConte
 		return nil, nil, fmt.Errorf("dial control socket %q: %w", socketPath, err)
 	}
 
-	unbind := bindConnContext(ctx, rawConn, DefaultInteractionTimeout)
+	physRoot := &physicalSSHConn{Conn: rawConn}
+	unbind := bindConnContext(ctx, physRoot, DefaultInteractionTimeout)
 	defer unbind()
 
 	if err := checkPeerUID(rawConn, options.expectedUID); err != nil {
-		_ = rawConn.Close()
+		_ = physRoot.Close()
 		return nil, nil, fmt.Errorf("control socket %q rejected: %w", socketPath, err)
 	}
 
+	activity := newSSHActivityConn(physRoot)
 	inspector := &muxHandshakeInspectorConn{
-		Conn:       rawConn,
+		Conn:       activity,
 		socketPath: socketPath,
 		target:     target,
 	}
@@ -245,8 +264,9 @@ func DialControlProxy(ctx context.Context, socketPath string, target TargetConte
 	sshConn, chans, reqs, err := cryptoSSH.NewControlClientConn(inspector)
 	inspector.inspecting.Store(false)
 	inspector.readBuf.Reset()
+	unbind()
 	if err != nil {
-		_ = rawConn.Close()
+		_ = physRoot.Close()
 		if inspector.mismatchErr != nil {
 			return nil, nil, inspector.mismatchErr
 		}
@@ -254,22 +274,56 @@ func DialControlProxy(ctx context.Context, socketPath string, target TargetConte
 			return nil, nil, inspector.rejectedErr
 		}
 		errMsg := err.Error()
-		if strings.Contains(errMsg, "2147483650") || strings.Contains(errMsg, "2147483651") ||
+		if strings.Contains(errMsg, "2147483650") ||
 			strings.Contains(strings.ToLower(errMsg), "permission denied") {
 			return nil, nil, fmt.Errorf("control proxy handshake failed on %q: %w: %w", socketPath, ErrControlProxyRejected, err)
+		}
+		if strings.Contains(errMsg, "2147483651") {
+			return nil, nil, fmt.Errorf("control proxy handshake failed on %q: %w: %w", socketPath, ErrControlMasterUnavailable, err)
+		}
+		if ctxErr := contextErrForConnIO(ctx, err); ctxErr != nil {
+			return nil, nil, fmt.Errorf("control proxy handshake failed on %q: %w", socketPath, ctxErr)
 		}
 		return nil, nil, fmt.Errorf("control proxy handshake failed on %q: %w", socketPath, err)
 	}
 	if inspector.mismatchErr != nil {
-		_ = sshConn.Close()
-		_ = rawConn.Close()
+		_ = abortUnclaimedSSHConn(sshConn, chans, reqs)
+		_ = physRoot.Close()
 		return nil, nil, inspector.mismatchErr
 	}
+	if err := ctx.Err(); err != nil {
+		_ = abortUnclaimedSSHConn(sshConn, chans, reqs)
+		_ = physRoot.Close()
+		return nil, nil, fmt.Errorf("control proxy handshake failed on %q: %w", socketPath, err)
+	}
 
-	proxyConn := newMuxProxySSHConn(sshConn, rawConn, target)
+	proxyConn := newMuxProxySSHConnWithActivity(sshConn, physRoot, activity, target)
 	sshClient := cryptoSSH.NewClient(proxyConn, chans, reqs)
 
 	return sshClient, proxyConn, nil
+}
+
+// abortUnclaimedSSHConn closes an already-handshaked ssh.Conn that has not been
+// handed to cryptoSSH.NewClient while draining incoming global requests and
+// rejecting incoming channel-open requests concurrently. Without draining chans
+// and reqs, x/crypto/ssh mux.loop blocks permanently if the peer pipelined >= 17
+// frames right after authentication or MUX_S_PROXY. Both drain goroutines exit
+// once conn.Close() causes mux.loop to close chans and reqs.
+func abortUnclaimedSSHConn(conn cryptoSSH.Conn, chans <-chan cryptoSSH.NewChannel, reqs <-chan *cryptoSSH.Request) error {
+	if reqs != nil {
+		go cryptoSSH.DiscardRequests(reqs)
+	}
+	if chans != nil {
+		go func() {
+			for ch := range chans {
+				_ = ch.Reject(cryptoSSH.Prohibited, "connection aborted")
+			}
+		}()
+	}
+	if conn == nil {
+		return nil
+	}
+	return conn.Close()
 }
 
 // DialControlProxyClient connects to an OpenSSH ControlMaster socket in
@@ -277,6 +331,61 @@ func DialControlProxy(ctx context.Context, socketPath string, target TargetConte
 // returns a wrapped *Client ready to execute SSH sessions over the multiplexed
 // connection without falling back to direct TCP. The caller owns the returned
 // *Client and must Close it when done.
+func controlProxyConfigNeedsClone(cfg *ClientConfig, target TargetContext, normJump string) bool {
+	return cfg.Port <= 0 ||
+		(cfg.User == "" && target.User != "") ||
+		(cfg.Address == "" && target.Host != "") ||
+		(cfg.OriginalHost == "" && target.OriginalHost != "") ||
+		(cfg.CanonicalHost == "" && target.CanonicalHost != "") ||
+		cfg.ProxyJump != normJump
+}
+
+func effectiveControlProxyConfig(cfg *ClientConfig, target TargetContext) *ClientConfig {
+	normTargetJump := NormalizeProxyJump(target.JumpHost)
+	if cfg == nil {
+		port := target.Port
+		if port <= 0 {
+			port = 22
+		}
+		return NewClientConfig(ClientConfig{
+			OriginalHost:  target.OriginalHost,
+			CanonicalHost: target.CanonicalHost,
+			Address:       target.Host,
+			Port:          port,
+			User:          target.User,
+			ProxyJump:     normTargetJump,
+		})
+	}
+	normJump := NormalizeProxyJump(cfg.ProxyJump)
+	if cfg.ProxyJump == "" && normTargetJump != "" {
+		normJump = normTargetJump
+	}
+	if !controlProxyConfigNeedsClone(cfg, target, normJump) {
+		return NewClientConfig(*cfg)
+	}
+	cloned := *cfg
+	if cloned.Port <= 0 {
+		cloned.Port = target.Port
+		if cloned.Port <= 0 {
+			cloned.Port = 22
+		}
+	}
+	if cloned.User == "" {
+		cloned.User = target.User
+	}
+	if cloned.Address == "" {
+		cloned.Address = target.Host
+	}
+	if cloned.OriginalHost == "" {
+		cloned.OriginalHost = target.OriginalHost
+	}
+	if cloned.CanonicalHost == "" {
+		cloned.CanonicalHost = target.CanonicalHost
+	}
+	cloned.ProxyJump = normJump
+	return NewClientConfig(cloned)
+}
+
 func DialControlProxyClient(
 	ctx context.Context,
 	socketPath string,
@@ -299,31 +408,7 @@ func DialControlProxyClient(
 		return nil, err
 	}
 
-	effectiveCfg := cfg
-	if effectiveCfg == nil {
-		port := target.Port
-		if port <= 0 {
-			port = 22
-		}
-		effectiveCfg = &ClientConfig{
-			Address: target.Host,
-			Port:    port,
-			User:    target.User,
-		}
-	} else if effectiveCfg.Port <= 0 || effectiveCfg.User == "" {
-		cloned := *effectiveCfg
-		if cloned.Port <= 0 {
-			if target.Port > 0 {
-				cloned.Port = target.Port
-			} else {
-				cloned.Port = 22
-			}
-		}
-		if cloned.User == "" {
-			cloned.User = target.User
-		}
-		effectiveCfg = &cloned
-	}
+	effectiveCfg := effectiveControlProxyConfig(cfg, target)
 
 	client := newClientWithComponents(
 		rawClient,
@@ -338,6 +423,13 @@ func DialControlProxyClient(
 		0,
 		l,
 	)
-	client.environment = env
+	client.environment = sanitizeEnvironment(env)
+	client.muxSocketPath = socketPath
+	client.muxExpectedUID = options.expectedUID
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
+		_ = proxyConn.Close()
+		return nil, fmt.Errorf("control proxy handshake failed on %q: %w", socketPath, err)
+	}
 	return client, nil
 }

@@ -9,15 +9,19 @@ import (
 	"fmt"
 	"net"
 	"path"
+	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/wentf9/xops-cli/core/mcp/guardrail"
 	"github.com/wentf9/xops-cli/core/mcp/ports"
 	"github.com/wentf9/xops-cli/core/mcp/remotefile"
 	"github.com/wentf9/xops-cli/core/mcp/transfer"
+	"github.com/wentf9/xops-cli/core/sftp"
 )
 
 // TransferFileInput is the Stdio transfer tool input (direct local <-> remote SFTP).
@@ -33,39 +37,417 @@ type TransferFileOutput struct {
 	Status    string `json:"status" jsonschema:"Operation status"`
 }
 
-func (r *Runtime) stdioTransferHandler(ctx context.Context, _ *mcp.CallToolRequest, input TransferFileInput) (_ *mcp.CallToolResult, _ TransferFileOutput, handlerErr error) {
+func hasControlOrLineSep(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsupportedWindowsLocalPath(raw string) bool {
+	if goruntime.GOOS != "windows" {
+		return false
+	}
+	if strings.HasPrefix(raw, `\`) {
+		return true
+	}
+	return len(raw) >= 2 && (raw[0] == '/' || raw[0] == '\\') && (raw[1] == '/' || raw[1] == '\\')
+}
+
+func riskLocalPath(raw string) string {
+	if hasControlOrLineSep(raw) || isUnsupportedWindowsLocalPath(raw) || !filepath.IsAbs(raw) || remotefile.ValidateWindowsDrivePath(raw) != nil {
+		return raw
+	}
+	cleaned := filepath.Clean(raw)
+	if isUnsupportedWindowsLocalPath(cleaned) || remotefile.ValidateWindowsDrivePath(cleaned) != nil {
+		return raw
+	}
+	return cleaned
+}
+
+func riskRemotePath(raw string) string {
+	if _, err := sftp.ParseRemotePath(raw); err != nil {
+		return raw
+	}
+	if remotefile.ValidateWindowsDrivePath(raw) != nil {
+		return raw
+	}
+	norm := remotefile.NormalizeSFTPPath(raw)
+	if !strings.HasPrefix(norm, "/") || remotefile.ValidateWindowsDrivePath(norm) != nil {
+		return raw
+	}
+	return norm
+}
+
+func validateStdioLocalPath(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) == "" {
+		return "", errors.New("localPath must be an absolute non-root file path")
+	}
+	if hasControlOrLineSep(raw) {
+		return "", errors.New("localPath must not contain NUL or control characters")
+	}
+	if isUnsupportedWindowsLocalPath(raw) {
+		return "", fmt.Errorf("invalid localPath: %w: Win32 device, extended, or UNC path %q is not permitted", sftp.ErrInvalidRemotePath, raw)
+	}
+	if err := remotefile.ValidateWindowsDrivePath(raw); err != nil {
+		return "", fmt.Errorf("invalid localPath: %w", err)
+	}
+	if !filepath.IsAbs(raw) {
+		return "", errors.New("localPath must be an absolute non-root file path")
+	}
+	cleaned := filepath.Clean(raw)
+	if isUnsupportedWindowsLocalPath(cleaned) {
+		return "", fmt.Errorf("invalid localPath: %w: Win32 device, extended, or UNC path %q is not permitted", sftp.ErrInvalidRemotePath, raw)
+	}
+	if err := remotefile.ValidateWindowsDrivePath(cleaned); err != nil {
+		return "", fmt.Errorf("invalid localPath: %w", err)
+	}
+	if cleaned == filepath.Dir(cleaned) || remotefile.IsRootPath(raw) || remotefile.IsRootPath(cleaned) {
+		return "", errors.New("localPath must be an absolute non-root file path")
+	}
+	return cleaned, nil
+}
+
+type boundStdioTransferInput struct {
+	Input          TransferFileInput
+	ResolvedPaths  []string
+	RecursivePaths []string
+}
+
+func stdioTransferLexicalPaths(in TransferFileInput) []string {
+	normRemote := riskRemotePath(in.RemotePath)
+	if in.LocalPath != "" {
+		return []string{riskLocalPath(in.LocalPath), normRemote}
+	}
+	return []string{normRemote}
+}
+
+func (r *Runtime) expandPushPaths(
+	ctx context.Context,
+	view ports.OperationSnapshot,
+	binding ports.Binding,
+	canonicalNodeID string,
+	validLocal, validRemote string,
+	localInfo localPathInspection,
+	remoteInfo remotefile.PathInspection,
+) ([]string, []string, error) {
+	if localInfo.isDir {
+		recursive := []string{localInfo.canonicalPath, validLocal, remoteInfo.CanonicalPath, validRemote}
+		nestedTargets, err := collectLocalPushSymlinkTargets(localInfo.canonicalPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nestedTargets, recursive, nil
+	}
+	if !remoteInfo.IsDir {
+		return nil, nil, nil
+	}
+	var extra []string
+	for _, base := range mergeUniquePaths([]string{filepath.Base(validLocal), filepath.Base(localInfo.canonicalPath)}) {
+		expandedRemote := path.Join(remoteInfo.CanonicalPath, base)
+		extra = append(extra, expandedRemote)
+		expInfo, expErr := r.inspectRemotePath(ctx, view, binding, canonicalNodeID, expandedRemote)
+		if expErr != nil {
+			return nil, nil, expErr
+		}
+		extra = append(extra, expInfo.CanonicalPath)
+		extra = append(extra, expInfo.ExtraPaths...)
+	}
+	return extra, nil, nil
+}
+
+func expandPullPaths(
+	validLocal, validRemote string,
+	localInfo localPathInspection,
+	remoteInfo remotefile.PathInspection,
+) ([]string, []string, error) {
+	if remoteInfo.IsDir {
+		return nil, []string{remoteInfo.CanonicalPath, validRemote, localInfo.canonicalPath, validLocal}, nil
+	}
+	if !localInfo.isDir {
+		return nil, nil, nil
+	}
+	var extra []string
+	for _, base := range mergeUniquePaths([]string{path.Base(validRemote), path.Base(remoteInfo.CanonicalPath)}) {
+		if base == "" || base == "." || base == "/" {
+			continue
+		}
+		expandedLocal := filepath.Clean(filepath.Join(localInfo.canonicalPath, base))
+		extra = append(extra, expandedLocal)
+		expLocal, expErr := canonicalizeLocalPath(expandedLocal)
+		if expErr != nil {
+			return nil, nil, expErr
+		}
+		extra = append(extra, expLocal.canonicalPath)
+		extra = append(extra, expLocal.extraPaths...)
+	}
+	return extra, nil, nil
+}
+
+func (r *Runtime) inspectStdioTransferScope(
+	ctx context.Context,
+	view ports.OperationSnapshot,
+	binding ports.Binding,
+	canonicalNodeID string,
+	input TransferFileInput,
+	lexicalPaths []string,
+	validLocal, validRemote string,
+) (localPathInspection, remotefile.PathInspection, guardrail.RiskInput, boundStdioTransferInput, error) {
+	localInfo, err := canonicalizeLocalPath(validLocal)
+	if err != nil {
+		return localPathInspection{}, remotefile.PathInspection{}, guardrail.RiskInput{}, boundStdioTransferInput{}, err
+	}
+	remoteInfo, err := r.inspectRemotePath(ctx, view, binding, canonicalNodeID, validRemote)
+	if err != nil {
+		return localPathInspection{}, remotefile.PathInspection{}, guardrail.RiskInput{}, boundStdioTransferInput{}, err
+	}
+
+	var extraPaths, recursivePaths []string
+	if remoteInfo.ParentPath != "" && !remotefile.IsRootPath(validRemote) {
+		extraPaths = append(extraPaths, path.Join(remoteInfo.ParentPath, path.Base(validRemote)))
+	}
+	var dirExtra, dirRecursive []string
+	if input.Direction == "push" {
+		dirExtra, dirRecursive, err = r.expandPushPaths(ctx, view, binding, canonicalNodeID, validLocal, validRemote, localInfo, remoteInfo)
+	} else {
+		dirExtra, dirRecursive, err = expandPullPaths(validLocal, validRemote, localInfo, remoteInfo)
+	}
+	if err != nil {
+		return localPathInspection{}, remotefile.PathInspection{}, guardrail.RiskInput{}, boundStdioTransferInput{}, err
+	}
+	extraPaths = append(extraPaths, dirExtra...)
+	recursivePaths = mergeUniquePaths(dirRecursive)
+
+	resolvedPaths := mergeUniquePaths(
+		lexicalPaths,
+		[]string{validLocal, localInfo.canonicalPath},
+		localInfo.extraPaths,
+		[]string{validRemote, remoteInfo.CanonicalPath},
+		remoteInfo.ExtraPaths,
+		extraPaths,
+	)
+	effectiveRI := guardrail.RiskInput{
+		ToolName:       "transfer",
+		Action:         input.Direction,
+		NodeID:         canonicalNodeID,
+		Paths:          resolvedPaths,
+		RecursivePaths: recursivePaths,
+	}
+	boundEff := boundStdioTransferInput{
+		Input:          input,
+		ResolvedPaths:  resolvedPaths,
+		RecursivePaths: recursivePaths,
+	}
+	return localInfo, remoteInfo, effectiveRI, boundEff, nil
+}
+
+func validateStdioTransferDirection(direction string) error {
+	if direction != "push" && direction != "pull" {
+		return fmt.Errorf("unsupported transfer direction %q (expected push or pull)", direction)
+	}
+	return nil
+}
+
+func validateStdioTransferPaths(input TransferFileInput) (string, string, error) {
+	if err := validateStdioTransferDirection(input.Direction); err != nil {
+		return "", "", err
+	}
+	validLocal, err := validateStdioLocalPath(input.LocalPath)
+	if err != nil {
+		return "", "", err
+	}
+	validRemote, err := validateRemoteFilePath(input.RemotePath)
+	if err != nil || remotefile.IsRootPath(validRemote) {
+		return "", "", errors.New("remotePath must be an absolute non-root file path")
+	}
+	return validLocal, validRemote, nil
+}
+
+func (r *Runtime) stdioTransferHandler(parent context.Context, req *mcp.CallToolRequest, input TransferFileInput) (_ *mcp.CallToolResult, _ TransferFileOutput, handlerErr error) {
+	ctx, cancel := r.toolContext(parent)
+	defer cancel()
 	if input.NodeID == "" || input.LocalPath == "" || input.RemotePath == "" || input.Direction == "" {
 		return nil, TransferFileOutput{}, fmt.Errorf("nodeID, direction, localPath, and remotePath are required")
 	}
-	if input.Direction != "push" && input.Direction != "pull" {
-		return nil, TransferFileOutput{}, fmt.Errorf("unsupported transfer direction %q (expected push or pull)", input.Direction)
+	if err := validateStdioTransferDirection(input.Direction); err != nil {
+		return nil, TransferFileOutput{}, err
 	}
-	input.RemotePath = remotefile.NormalizeSFTPPath(input.RemotePath)
-	if !path.IsAbs(input.RemotePath) || remotefile.IsRootPath(input.RemotePath) || strings.ContainsRune(input.RemotePath, '\x00') {
-		return nil, TransferFileOutput{}, errors.New("remotePath must be an absolute non-root file path")
-	}
-
-	sftpClient, err := r.getMCPSFTPClient(ctx, input.NodeID)
+	view, err := r.resolve(ctx, []string{input.NodeID})
 	if err != nil {
 		return nil, TransferFileOutput{}, err
 	}
-	defer joinCloseError(&handlerErr, sftpClient, "sftp client")
-
-	switch input.Direction {
-	case "push":
-		if err := sftpClient.Upload(ctx, input.LocalPath, input.RemotePath, nil); err != nil {
-			return nil, TransferFileOutput{}, fmt.Errorf("push failed: %w", err)
-		}
-	case "pull":
-		if err := sftpClient.Download(ctx, input.RemotePath, input.LocalPath, nil); err != nil {
-			return nil, TransferFileOutput{}, fmt.Errorf("pull failed: %w", err)
-		}
+	canonicalNodeID, _, err := view.Resolve(input.NodeID)
+	if err != nil {
+		return nil, TransferFileOutput{}, err
 	}
 
-	return nil, TransferFileOutput{
+	lexicalPaths := stdioTransferLexicalPaths(input)
+	lexicalRI := guardrail.RiskInput{
+		ToolName: "transfer",
+		Action:   input.Direction,
+		NodeID:   canonicalNodeID,
+		Paths:    lexicalPaths,
+	}
+	boundLex := boundStdioTransferInput{Input: input, ResolvedPaths: lexicalPaths}
+	env, err := r.twoPhaseEnvelope(ctx, view, input)
+	if err != nil {
+		return nil, TransferFileOutput{}, err
+	}
+	pre, pending, err := r.authorizeLexicalPrecheck(ctx, req, view, "transfer", env, lexicalRI, boundLex)
+	if err != nil || pending != nil {
+		return pending, TransferFileOutput{}, err
+	}
+
+	validLocal, validRemote, err := validateStdioTransferPaths(input)
+	if err != nil {
+		return nil, TransferFileOutput{}, r.abortPreInspection(pre, req, lexicalRI, err)
+	}
+	localInfo, remoteInfo, effectiveRI, boundEff, err := r.inspectStdioTransferScope(
+		ctx, view, pre.op.binding, canonicalNodeID, input, lexicalPaths, validLocal, validRemote,
+	)
+	if err != nil {
+		return nil, TransferFileOutput{}, r.abortPreInspection(pre, req, lexicalRI, err)
+	}
+
+	opCtx, op, opID, pending, err := r.authorizeCanonicalScope(
+		ctx, req, view, "transfer", env, lexicalRI, boundLex, pre, effectiveRI, boundEff,
+	)
+	if err != nil || pending != nil {
+		return pending, TransferFileOutput{}, err
+	}
+
+	permission, err := r.enter(opCtx, op.snapshot, op.binding, ports.Execute, opID)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, TransferFileOutput{}, outErr
+	}
+	defer func() { handlerErr = errors.Join(handlerErr, permission.Close()) }()
+	admitted, stop, err := ports.WorkContext(opCtx, permission, ports.Execute)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, TransferFileOutput{}, outErr
+	}
+	defer stop()
+
+	sftpClient, err := r.backend.OpenFiles(admitted, permission, canonicalNodeID)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, TransferFileOutput{}, outErr
+	}
+	defer joinCloseError(&handlerErr, sftpClient, "sftp client")
+
+	execErr := executeStdioTransfer(admitted, sftpClient, input.Direction, validLocal, validRemote, localInfo, remoteInfo)
+	res, finalErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, execErr)
+	if finalErr != nil {
+		return res, TransferFileOutput{}, finalErr
+	}
+	return res, TransferFileOutput{
 		Direction: input.Direction,
 		Status:    "success",
 	}, nil
+}
+
+func resolveExactPushTarget(validLocal, validRemote string, curLocal localPathInspection, curRemote remotefile.PathInspection) (string, error) {
+	remoteTarget := curRemote.CanonicalPath
+	if remoteTarget == "" {
+		if curRemote.ParentPath != "" && !remotefile.IsRootPath(validRemote) {
+			remoteTarget = path.Join(curRemote.ParentPath, path.Base(validRemote))
+		} else {
+			remoteTarget = validRemote
+		}
+	}
+	if !curLocal.isDir && curRemote.IsDir {
+		parsedDst, err := sftp.ParseRemoteUploadTarget(remoteTarget, validLocal, true)
+		if err != nil {
+			return "", err
+		}
+		return parsedDst.String(), nil
+	}
+	return remoteTarget, nil
+}
+
+func resolveExactPullLocalDest(validRemote string, curLocal localPathInspection, curRemote remotefile.PathInspection) (sftp.LocalDest, error) {
+	if !curRemote.IsDir && curLocal.isDir {
+		reqRemote, err := sftp.ParseRemotePath(validRemote)
+		if err != nil {
+			return sftp.LocalDest{}, err
+		}
+		baseName := reqRemote.Base()
+		if !baseName.IsValid() {
+			return sftp.LocalDest{}, fmt.Errorf("%w: remote path %q has no valid entry name", sftp.ErrInvalidRemoteName, validRemote)
+		}
+		target, err := sftp.ResolveLocalTarget(curLocal.canonicalPath, baseName)
+		if err != nil {
+			return sftp.LocalDest{}, err
+		}
+		return sftp.LocalDestFromTarget(target)
+	}
+	target, err := sftp.ResolveLocalTarget(curLocal.canonicalPath)
+	if err != nil {
+		return sftp.LocalDest{}, err
+	}
+	return sftp.LocalDestFromTarget(target)
+}
+
+func executeStdioTransfer(
+	ctx context.Context,
+	sftpClient ports.FileSession,
+	direction string,
+	validLocal string,
+	validRemote string,
+	expectedLocal localPathInspection,
+	expectedRemote remotefile.PathInspection,
+) error {
+	curLocal, err := canonicalizeLocalPath(validLocal)
+	if err != nil {
+		return err
+	}
+	if curLocal.canonicalPath != expectedLocal.canonicalPath || curLocal.isDir != expectedLocal.isDir {
+		return errors.New("local transfer path resolution changed since authorization")
+	}
+	curRemote, err := remotefile.InspectPath(ctx, sftpClient, validRemote)
+	if err != nil {
+		return err
+	}
+	if curRemote.CanonicalPath != expectedRemote.CanonicalPath || curRemote.ParentPath != expectedRemote.ParentPath || curRemote.IsDir != expectedRemote.IsDir {
+		return errors.New("remote transfer path resolution changed since authorization")
+	}
+
+	switch direction {
+	case "push":
+		localSrc := curLocal.canonicalPath
+		exactRemoteDst, dstErr := resolveExactPushTarget(validLocal, validRemote, curLocal, curRemote)
+		if dstErr != nil {
+			return fmt.Errorf("push failed: %w", dstErr)
+		}
+		if err := sftpClient.UploadExact(ctx, localSrc, exactRemoteDst, nil); err != nil {
+			return fmt.Errorf("push failed: %w", err)
+		}
+	case "pull":
+		remoteSrc := curRemote.CanonicalPath
+		if remoteSrc == "" {
+			remoteSrc = validRemote
+		}
+		remotePath, parseErr := sftp.ParseRemotePath(remoteSrc)
+		if parseErr != nil {
+			return fmt.Errorf("pull failed: %w", parseErr)
+		}
+		localDest, destErr := resolveExactPullLocalDest(validRemote, curLocal, curRemote)
+		if destErr != nil {
+			return fmt.Errorf("pull failed: %w", destErr)
+		}
+		if err := sftpClient.Download(ctx, remotePath, localDest, sftp.DownloadOptions{}); err != nil {
+			return fmt.Errorf("pull failed: %w", err)
+		}
+	}
+	return nil
 }
 
 // HTTPTransferInput is the polymorphic HTTP out-of-band transfer tool input.
@@ -157,10 +539,16 @@ func (r *Runtime) httpTransferHandler(ctx context.Context, req *mcp.CallToolRequ
 		})
 	case "status":
 		res, st, err := r.transferStatus(ctx, req, TransferTaskInput{TransferID: input.TransferID})
-		return res, PreparedTransferOutput{Task: st}, err
+		if err != nil || res != nil {
+			return res, PreparedTransferOutput{}, err
+		}
+		return nil, PreparedTransferOutput{Task: st}, nil
 	case "cancel":
 		res, st, err := r.transferCancel(ctx, req, TransferTaskInput{TransferID: input.TransferID})
-		return res, PreparedTransferOutput{Task: st}, err
+		if err != nil || res != nil {
+			return res, PreparedTransferOutput{}, err
+		}
+		return nil, PreparedTransferOutput{Task: st}, nil
 	default:
 		return nil, PreparedTransferOutput{}, fmt.Errorf("unsupported transfer action %q (expected prepare_push, prepare_pull, status, or cancel)", input.Action)
 	}
@@ -168,6 +556,9 @@ func (r *Runtime) httpTransferHandler(ctx context.Context, req *mcp.CallToolRequ
 
 func (r *Runtime) prepareUpload(ctx context.Context, req *mcp.CallToolRequest, input PrepareUploadInput) (*mcp.CallToolResult, PreparedTransferOutput, error) {
 	input.Action = ""
+	if hasControlOrLineSep(input.RemotePath) || remotefile.ValidateWindowsDrivePath(input.RemotePath) != nil {
+		return nil, PreparedTransferOutput{}, errors.New("an absolute remote file path is required")
+	}
 	input.RemotePath = remotefile.NormalizeSFTPPath(input.RemotePath)
 	if input.Size < 0 || input.Size > r.http.Transfers.MaxFileBytes {
 		return nil, PreparedTransferOutput{}, errors.New("upload size exceeds the permitted range")
@@ -183,6 +574,9 @@ func (r *Runtime) prepareUpload(ctx context.Context, req *mcp.CallToolRequest, i
 
 func (r *Runtime) prepareDownload(ctx context.Context, req *mcp.CallToolRequest, input PrepareDownloadInput) (*mcp.CallToolResult, PreparedTransferOutput, error) {
 	input.Action = ""
+	if hasControlOrLineSep(input.RemotePath) || remotefile.ValidateWindowsDrivePath(input.RemotePath) != nil {
+		return nil, PreparedTransferOutput{}, errors.New("an absolute remote file path is required")
+	}
 	input.RemotePath = remotefile.NormalizeSFTPPath(input.RemotePath)
 	spec := transfer.Spec{RequestID: input.RequestID, NodeID: input.NodeID, RequestedPath: input.RemotePath,
 		RemotePath: input.RemotePath, Direction: transfer.Download}
@@ -193,7 +587,9 @@ func validateTransferRequest(spec transfer.Spec) error {
 	if spec.RequestID == "" || len(spec.RequestID) > 128 || spec.NodeID == "" || len(spec.NodeID) > 1024 {
 		return errors.New("bounded requestID and nodeID are required")
 	}
-	if !path.IsAbs(spec.RemotePath) || remotefile.IsRootPath(spec.RemotePath) || len(spec.RemotePath) > 4096 || strings.ContainsRune(spec.RemotePath, '\x00') {
+	if !path.IsAbs(spec.RemotePath) || remotefile.IsRootPath(spec.RemotePath) || len(spec.RemotePath) > 4096 ||
+		hasControlOrLineSep(spec.RemotePath) || hasControlOrLineSep(spec.RequestedPath) ||
+		remotefile.ValidateWindowsDrivePath(spec.RemotePath) != nil || remotefile.ValidateWindowsDrivePath(spec.RequestedPath) != nil {
 		return errors.New("an absolute remote file path is required")
 	}
 	return nil
@@ -210,11 +606,8 @@ func (r *Runtime) prepareTransfer(ctx context.Context, req *mcp.CallToolRequest,
 		return nil, PreparedTransferOutput{}, err
 	}
 	spec.Scope, spec.RequestDigest = r.scope(ctx), requestDigest
-	if existing, found, err := r.retryTransfer(ctx, spec); err != nil || found {
-		if err != nil {
-			return nil, PreparedTransferOutput{}, err
-		}
-		return nil, r.preparedTransfer(existing), nil
+	if pending, out, handled, err := r.tryRetryTransfer(ctx, req, spec); handled {
+		return pending, out, err
 	}
 	view, err := r.resolve(ctx, []string{spec.NodeID})
 	if err != nil {
@@ -341,13 +734,126 @@ func transferRisk(spec transfer.Spec) guardrail.RiskInput {
 	return input
 }
 
-func (r *Runtime) transferStatus(ctx context.Context, _ *mcp.CallToolRequest, input TransferTaskInput) (*mcp.CallToolResult, transfer.Status, error) {
-	status, err := r.transfers.Lookup(r.scope(ctx), input.TransferID)
+func hasApprovalRoundTripParams(req *mcp.CallToolRequest) bool {
+	return req != nil && req.Params != nil && (req.Params.RequestState != "" || len(req.Params.InputResponses) > 0)
+}
+
+func (r *Runtime) tryRetryTransfer(ctx context.Context, req *mcp.CallToolRequest, spec transfer.Spec) (*mcp.CallToolResult, PreparedTransferOutput, bool, error) {
+	if hasApprovalRoundTripParams(req) {
+		record, found, err := r.transfers.FindRequest(spec.Scope, spec.RequestID, spec.RequestDigest)
+		if err != nil || !found {
+			return nil, PreparedTransferOutput{}, false, nil
+		}
+		res, out, authErr := r.retryTransferWithApprovalParams(ctx, req, spec, record)
+		return res, out, true, authErr
+	}
+	existing, found, err := r.retryTransfer(ctx, spec)
+	if err != nil {
+		return nil, PreparedTransferOutput{}, true, err
+	}
+	if !found {
+		return nil, PreparedTransferOutput{}, false, nil
+	}
+	return nil, r.preparedTransfer(existing), true, nil
+}
+
+func (r *Runtime) retryTransferWithApprovalParams(ctx context.Context, req *mcp.CallToolRequest, spec transfer.Spec, record transfer.Record) (*mcp.CallToolResult, PreparedTransferOutput, error) {
+	var selectors []string
+	if record.State == transfer.Ready {
+		selectors = []string{spec.NodeID}
+	}
+	view, err := r.resolve(ctx, selectors)
+	if err != nil {
+		return nil, PreparedTransferOutput{}, err
+	}
+	ctx, _, err = r.operationContext(ctx, view, "transfer", record.Spec)
+	if err != nil {
+		return nil, PreparedTransferOutput{}, err
+	}
+	_, pending, err := r.guardrail.Authorize(ctx, req, transferRisk(record.Spec), record.Spec)
+	if err != nil || pending != nil {
+		return pending, PreparedTransferOutput{}, err
+	}
+	existing, found, err := r.retryTransfer(ctx, spec)
+	if err != nil {
+		return nil, PreparedTransferOutput{}, err
+	}
+	if !found {
+		return nil, PreparedTransferOutput{}, transfer.ErrNotFound
+	}
+	return nil, r.preparedTransfer(existing), nil
+}
+
+func (r *Runtime) authorizeTransferTask(ctx context.Context, req *mcp.CallToolRequest, action string, input TransferTaskInput, phase ports.Phase) (string, ports.Permit, error, *mcp.CallToolResult, error) {
+	if r.transfers == nil {
+		return "", nil, nil, nil, errors.New("HTTP file transfer tools are available only over HTTP")
+	}
+	input.Action = action
+	scope := r.scope(ctx)
+	existing, lookupErr := r.transfers.Lookup(scope, input.TransferID)
+	var nodeID string
+	if lookupErr == nil {
+		nodeID = existing.NodeID
+	}
+	view, err := r.resolve(ctx, nil)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	risk := guardrail.RiskInput{
+		ToolName: "transfer",
+		Action:   action,
+		NodeID:   nodeID,
+		Details:  "transferID=" + input.TransferID,
+	}
+	boundInput := struct {
+		Input  TransferTaskInput
+		NodeID string
+	}{input, nodeID}
+	ctx, op, err := r.operationContext(ctx, view, "transfer", boundInput)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	opID, pending, err := r.guardrail.Authorize(ctx, req, risk, boundInput)
+	if err != nil || pending != nil {
+		return "", nil, nil, pending, err
+	}
+	permit, err := r.enter(ctx, op.snapshot, op.binding, phase, opID)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	if err := permit.Context().Err(); err != nil {
+		return "", nil, nil, nil, errors.Join(err, permit.Close())
+	}
+	return scope, permit, lookupErr, nil, nil
+}
+
+func (r *Runtime) transferStatus(ctx context.Context, req *mcp.CallToolRequest, input TransferTaskInput) (_ *mcp.CallToolResult, _ transfer.Status, retErr error) {
+	ctx, cancel := r.toolContext(ctx)
+	defer cancel()
+	scope, permit, lookupErr, pending, err := r.authorizeTransferTask(ctx, req, "status", input, ports.Inspect)
+	if err != nil || pending != nil {
+		return pending, transfer.Status{}, err
+	}
+	defer func() { retErr = errors.Join(retErr, permit.Close()) }()
+	if lookupErr != nil {
+		return nil, transfer.Status{}, lookupErr
+	}
+	status, err := r.transfers.Lookup(scope, input.TransferID)
 	return nil, status, err
 }
 
-func (r *Runtime) transferCancel(ctx context.Context, _ *mcp.CallToolRequest, input TransferTaskInput) (*mcp.CallToolResult, transfer.Status, error) {
-	status, err := r.transfers.Cancel(r.scope(ctx), input.TransferID)
+func (r *Runtime) transferCancel(ctx context.Context, req *mcp.CallToolRequest, input TransferTaskInput) (_ *mcp.CallToolResult, _ transfer.Status, retErr error) {
+	ctx, cancel := r.toolContext(ctx)
+	defer cancel()
+	scope, permit, lookupErr, pending, err := r.authorizeTransferTask(ctx, req, "cancel", input, ports.Execute)
+	if err != nil || pending != nil {
+		return pending, transfer.Status{}, err
+	}
+	defer func() { retErr = errors.Join(retErr, permit.Close()) }()
+	if lookupErr != nil {
+		return nil, transfer.Status{}, lookupErr
+	}
+	status, err := r.transfers.Cancel(scope, input.TransferID)
 	if errors.Is(err, transfer.ErrInvalidState) {
 		status.Warning = "commit has started or its outcome is unknown; cancellation is not confirmed"
 		return nil, status, nil
@@ -393,21 +899,7 @@ func (r *Runtime) registerTransfer(server *mcp.Server, g *guardrail.Guardrail) {
 			Description: "Transfer files or directories between the local MCP host and a managed remote SSH node via SFTP. Directions: 'push' (local to remote) or 'pull' (remote to local).",
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
 		},
-		withOperation(r, g, "transfer",
-			func(in TransferFileInput) guardrail.RiskInput {
-				normRemote := remotefile.NormalizeSFTPPath(in.RemotePath)
-				paths := []string{normRemote}
-				if in.Direction == "push" && in.LocalPath != "" {
-					paths = []string{in.LocalPath, normRemote}
-				}
-				return guardrail.RiskInput{
-					Action: in.Direction,
-					NodeID: in.NodeID,
-					Paths:  paths,
-				}
-			},
-			r.stdioTransferHandler,
-		),
+		r.stdioTransferHandler,
 	)
 }
 

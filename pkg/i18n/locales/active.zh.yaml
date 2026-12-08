@@ -54,15 +54,15 @@ flag_alias:
 flag_tag:
   other: "为节点添加标签(分组)"
 flag_dynamic_forward:
-  other: "动态端口转发（SOCKS5 代理）在本地监听 [bind_address:]port"
+  other: "动态端口转发（SOCKS4/SOCKS4a/SOCKS5 代理），监听本地 [bind_address:]port 或本地 Unix 套接字"
 flag_login:
   other: "SSH 登录用户名"
 flag_identity:
   other: "SSH 身份(私钥)文件路径"
 flag_local_forward:
-  other: "本地端口转发 [bind_address:]port:host:hostport"
+  other: "本地端口或 Unix 域套接字转发 ([bind_address:]port:host:hostport 或 local_socket:remote_socket)"
 flag_remote_forward:
-  other: "远程端口转发 [bind_address:]port:host:hostport"
+  other: "远程端口、Unix 域套接字或反向动态转发 ([bind_address:]port[:host:hostport] 或 remote_socket[:local_socket])"
 flag_no_cmd:
   other: "不执行远程命令 (通常与端口转发配合使用)"
 flag_background:
@@ -77,8 +77,52 @@ flag_ssh_option:
   other: "以配置文件格式传递配置选项 (Key=Value)"
 flag_ssh_control_command:
   other: "向运行中的主进程发送控制命令：check, exit, stop, forward, cancel, proxy, proxy-stream, conninfo, channels"
+flag_ssh_config_file:
+  other: "指定替代的 OpenSSH 配置文件路径，或指定 'none' 跳过 ~/.ssh/config"
+flag_ssh_cipher:
+  other: "指定用于加密会话的密码算法规范"
+flag_ipv4:
+  other: "强制仅使用 IPv4 地址"
+flag_ipv6:
+  other: "强制仅使用 IPv6 地址"
+flag_ssh_subsystem:
+  other: "请求在远程系统上调用指定的子系统 (subsystem)"
+flag_ssh_escape_char:
+  other: "设置 PTY 会话的转义字符（默认 '~'，或 'none' 禁用）"
+ssh_err_subsystem_requires_name:
+  other: "子系统模式 (-s) 必须指定子系统名称"
+ssh_err_subsystem_with_nocmd:
+  other: "子系统模式 (-s) 不能与 -N 同时使用"
+ssh_err_subsystem_with_stdio_forward:
+  other: "子系统模式 (-s) 不能与 -W 同时使用"
+ssh_err_subsystem_with_sudo:
+  other: "子系统模式 (-s) 不能与 --sudo 同时使用"
+ssh_err_subsystem_with_stdin_script:
+  other: "子系统模式 (-s) 不能与标准输入脚本模式同时使用"
+ssh_err_subsystem_with_exec_flags:
+  other: "子系统模式 (-s) 不能与 --interpreter、--login-shell 或 --no-login 同时使用"
 ssh_err_background_requires_nocmd:
-  other: "后台执行 (-f) 必须与 -N (不执行远程命令) 选项配合使用"
+  other: "后台运行 (-f) 需要指定要执行的远程命令或配合 -N 使用"
+ssh_flag_stdio_forward:
+  other: "将标准输入输出通过安全通道转发至 host:port"
+ssh_flag_tunnel_device:
+  other: "请求三层 tun 隧道设备转发 (local_tun[:remote_tun])"
+ssh_flag_disable_tty:
+  other: "禁止分配伪终端 (PTY)"
+ssh_flag_force_tty:
+  other: "强制分配伪终端 (指定 -tt 时即使本地标准输入非终端也强制分配)"
+ssh_flag_gateway_ports:
+  other: "允许远程主机连接到本地转发的端口"
+ssh_err_nocmd_with_command:
+  other: "指定 -N (或 SessionType=none) 时不能同时提供远程命令"
+ssh_err_stdio_forward_with_cmd:
+  other: "使用 -W 标准输入输出转发时不能同时指定远程命令"
+ssh_err_stdio_forward_with_bg:
+  other: "使用 -W 标准输入输出转发时不能使用 -f 后台模式"
+ssh_err_stdio_forward_with_sudo:
+  other: "使用 -W 标准输入输出转发时不能同时启用 --sudo"
+ssh_err_stdio_forward_with_mux_cmd:
+  other: "使用 -W 标准输入输出转发时不能同时指定多路复用控制命令 (-O)"
 prompt_enter_passphrase:
   other: "请输入密钥 {{.Path}} 的密码: "
 prompt_enter_password:
@@ -1015,3 +1059,37 @@ flag_cred_target_node:
   other: "强制将目标解析为主机节点"
 flag_cred_target_identity:
   other: "强制将目标解析为认证模板"
+flag_ssh_forward_agent:
+  other: "启用 SSH 认证代理转发 (覆盖 -a 和 ForwardAgent)"
+flag_ssh_no_forward_agent:
+  other: "禁用 SSH 认证代理转发 (覆盖 -A 和 ForwardAgent)"
+prompt_host_key_sshfp_matched_verified:
+  other: "在 DNS 中找到匹配的主机密钥指纹 (已通过 DNSSEC 验证)。"
+prompt_host_key_sshfp_matched_unverified:
+  other: "在 DNS 中找到匹配的主机密钥指纹 (未经 DNSSEC 验证)。"
+prompt_host_key_sshfp_mismatch:
+  other: "警告：DNS SSHFP 记录与远端主机提供的密钥不匹配！"
+
+# ---- config ----
+config_short:
+  other: "检查并修复 XOps 配置文件"
+config_long:
+  other: "检查并显式修复 XOps 配置不变量（Schema、严格别名规则、TargetRef 前缀一致性与 ProxyJump 跳板图无环约束）。"
+config_doctor_short:
+  other: "诊断并可选修复配置不变量违规项"
+config_doctor_long:
+  other: "默认以只读模式检查 xops_config.yaml 中的 Schema、严格别名、TargetRef 前缀以及 ProxyJump 自引用/环路问题。指定 --fix 时通过全图校验显式修复并持久化配置。"
+flag_config_doctor_fix:
+  other: "显式修复可自动修复的配置问题，并通过全图校验保存"
+config_doctor_healthy:
+  other: "配置已通过全部 Schema 与全图不变量检查"
+config_doctor_not_found:
+  other: "配置文件 {{.Path}} 尚未创建（无异常）"
+config_doctor_issues_found:
+  other: "配置诊断发现 {{.Count}} 项问题"
+config_doctor_fix_hint:
+  other: "可运行 'xops config doctor --fix' 修复可自动修复的问题。"
+config_doctor_fixed:
+  other: "已应用 {{.Count}} 项修复；配置通过全图校验并已保存"
+config_doctor_unfixable:
+  other: "仍存在无法自动修复的配置问题；原配置文件未被修改。"

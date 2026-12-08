@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/wentf9/xops-cli/core/ssh"
 )
 
 func TestParseOpenSSHHosts(t *testing.T) {
@@ -171,6 +173,9 @@ Host imported-node
     ControlPath ~/.ssh/cm-%C
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
+    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts
+    HashKnownHosts yes
+    VerifyHostKeyDNS yes
     PasswordAuthentication no
     BatchMode yes
 `
@@ -195,5 +200,114 @@ Host imported-node
 	}
 	if opts.Get("password_authentication") != "" || opts.Get("batch_mode") != "" {
 		t.Fatalf("expected auth options to be stripped on import, got %+v", opts)
+	}
+}
+
+func TestParseOpenSSHHosts_Gate3StripsNonMuxTransportClasses(t *testing.T) {
+	t.Parallel()
+
+	const input = `
+Host gate3-node
+    HostName 10.0.0.51
+    User deploy
+    AddressFamily inet6
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts
+    HashKnownHosts yes
+    VerifyHostKeyDNS yes
+    GatewayPorts clientspecified
+    RequestTTY force
+    BatchMode yes
+    IdentityFile ~/.ssh/id_gate3
+    SendEnv LANG LC_*
+    SetEnv FOO=bar
+    RemoteCommand top -b
+    EscapeChar none
+    CertificateFile ~/.ssh/id_gate3-cert.pub
+    IdentityAgent /tmp/gate3-agent.sock
+    ForwardAgent yes
+`
+	hosts, err := ParseOpenSSHHosts(strings.NewReader(input), "local-user")
+	if err != nil {
+		t.Fatalf("ParseOpenSSHHosts() error = %v", err)
+	}
+	if len(hosts) != 1 {
+		t.Fatalf("expected 1 host, got %d", len(hosts))
+	}
+	opts := hosts[0].Node.SSHOptions
+	if opts == nil {
+		t.Fatal("expected imported SSHOptions to be non-nil")
+	}
+	if opts.AddressFamily() != "inet6" || opts.ControlMaster() != "auto" {
+		t.Fatalf("expected transport and mux options preserved, got %+v", opts)
+	}
+	for _, spec := range ssh.RegisteredOptionSpecs() {
+		switch spec.Class {
+		case ssh.OptionClassLocalExec, ssh.OptionClassTrust, ssh.OptionClassForward, ssh.OptionClassSession, ssh.OptionClassAuth:
+			if v := opts.Get(spec.CanonicalKey); v != "" {
+				t.Fatalf("Gate 3 violation: class %s key %s (%q) leaked into imported config.yaml", spec.Class, spec.CanonicalKey, v)
+			}
+		}
+	}
+}
+
+func TestOpenSSHConfig_SendEnvSetEnvHostBlockPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// Matches native OpenSSH_10.6p2 (ssh -G) top-to-bottom evaluation:
+	// - SendEnv applies top-to-bottom across matching Host blocks, so -LC_* clears earlier patterns.
+	// - SetEnv uses first-directive-wins across directives and first-key-wins within a directive.
+	const input = `
+Host app-prod
+    HostName 10.0.0.60
+    SendEnv LANG LC_*
+    SendEnv -LC_*
+    SetEnv APP_ENV=prod DUP=first DUP=second
+
+Host *
+    SendEnv EXTRA_*
+    SetEnv APP_ENV=dev OTHER=fallback
+`
+	parser, err := NewOpenSSHParserFromReader(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("NewOpenSSHParserFromReader() error = %v", err)
+	}
+	opts, err := parser.GetSSHOptions("app-prod")
+	if err != nil {
+		t.Fatalf("GetSSHOptions(app-prod) error = %v", err)
+	}
+	envVars, err := ssh.ResolveSessionEnv(opts, func() []string {
+		return []string{"LANG=en_US.UTF-8", "LC_ALL=C", "LC_CTYPE=UTF-8", "EXTRA_FOO=bar"}
+	})
+	if err != nil {
+		t.Fatalf("ResolveSessionEnv() error = %v", err)
+	}
+	got := make(map[string]string, len(envVars))
+	for _, ev := range envVars {
+		got[ev.Name] = ev.Value
+	}
+	if got["LANG"] != "en_US.UTF-8" {
+		t.Fatalf("expected LANG=en_US.UTF-8 preserved, got %q", got["LANG"])
+	}
+	if _, ok := got["LC_ALL"]; ok {
+		t.Fatalf("expected LC_ALL excluded by later SendEnv -LC_*, got %+v", got)
+	}
+	if _, ok := got["LC_CTYPE"]; ok {
+		t.Fatalf("expected LC_CTYPE excluded by later SendEnv -LC_*, got %+v", got)
+	}
+	if got["EXTRA_FOO"] != "bar" {
+		t.Fatalf("expected EXTRA_FOO=bar preserved from later Host * SendEnv, got %+v", got)
+	}
+	if got["APP_ENV"] != "prod" {
+		t.Fatalf("expected first SetEnv APP_ENV=prod to win over Host * APP_ENV=dev, got %q", got["APP_ENV"])
+	}
+	if got["DUP"] != "first" {
+		t.Fatalf("expected first occurrence DUP=first within SetEnv directive, got %q", got["DUP"])
+	}
+	if _, ok := got["OTHER"]; ok {
+		t.Fatalf("expected subsequent SetEnv directive in Host * (OTHER=fallback) ignored after first SetEnv directive, got %+v", got)
 	}
 }

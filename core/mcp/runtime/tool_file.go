@@ -22,6 +22,7 @@ import (
 	"github.com/wentf9/xops-cli/core/mcp/patch"
 	"github.com/wentf9/xops-cli/core/mcp/ports"
 	"github.com/wentf9/xops-cli/core/mcp/remotefile"
+	"github.com/wentf9/xops-cli/core/sftp"
 )
 
 const (
@@ -74,48 +75,240 @@ type fileSnapshot struct {
 }
 
 type replacePreset struct {
-	mode      os.FileMode
-	existed   bool
-	canAtomic bool
-	hasOwner  bool
-	uid       uint32
-	gid       uint32
+	mode         os.FileMode
+	existed      bool
+	canAtomic    bool
+	hasOwner     bool
+	uid          uint32
+	gid          uint32
+	resolvedName string
+	resolvedDir  string
+}
+
+type boundFileInput struct {
+	Input          FileInput
+	ResolvedPaths  []string
+	RecursivePaths []string
 }
 
 var errPreserveOwnerFallback = errors.New("cannot preserve original file ownership on temporary file")
 
-func (r *Runtime) fileHandler(ctx context.Context, _ *mcp.CallToolRequest, input FileInput) (_ *mcp.CallToolResult, _ FileOutput, handlerErr error) {
-	if input.NodeID == "" || input.Path == "" || input.Action == "" {
-		return nil, FileOutput{}, errors.New("nodeID, action, and path are required")
+func validateRemoteFilePath(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) == "" {
+		return "", errors.New("file path must be absolute")
 	}
-	input.Path = remotefile.NormalizeSFTPPath(input.Path)
+	// Check raw input before path cleaning so control characters or Win32
+	// ADS / trailing dot/space anomalies inside segments collapsed by ".."
+	// (e.g. "/tmp/bad\n/../good" or "C:\foo.\..\bar") cannot slip through.
+	if _, err := sftp.ParseRemotePath(raw); err != nil {
+		return "", fmt.Errorf("invalid file path: %w", err)
+	}
+	if err := remotefile.ValidateWindowsDrivePath(raw); err != nil {
+		return "", fmt.Errorf("invalid file path: %w", err)
+	}
+	norm := remotefile.NormalizeSFTPPath(raw)
+	if !strings.HasPrefix(norm, "/") {
+		return "", errors.New("file path must be absolute")
+	}
+	parsed, err := sftp.ParseRemotePath(norm)
+	if err != nil {
+		return "", fmt.Errorf("invalid file path: %w", err)
+	}
+	if !parsed.IsAbs() {
+		return "", errors.New("file path must be absolute")
+	}
+	if err := remotefile.ValidateWindowsDrivePath(parsed.String()); err != nil {
+		return "", fmt.Errorf("invalid file path: %w", err)
+	}
+	return parsed.String(), nil
+}
+
+func validateFileActionStructure(input FileInput) error {
 	switch input.Action {
 	case "read", "write", "patch", "stat":
 	default:
-		return nil, FileOutput{}, fmt.Errorf("unsupported file action %q (expected read, write, patch, or stat)", input.Action)
+		return fmt.Errorf("unsupported file action %q (expected read, write, patch, or stat)", input.Action)
 	}
+	if input.Action == "read" {
+		if len(input.Range) != 0 && len(input.Range) != 2 {
+			return errors.New("range must be [start_line, end_line]")
+		}
+		if len(input.Range) == 2 && (input.Range[0] < 1 || input.Range[1] < input.Range[0]) {
+			return fmt.Errorf("invalid line range [%d, %d]: lines are 1-based and end_line >= start_line", input.Range[0], input.Range[1])
+		}
+	}
+	if input.Action == "patch" && input.Content == "" {
+		return errors.New("patch action requires non-empty content with <<<< ==== >>>> blocks")
+	}
+	return nil
+}
 
-	files, err := r.getMCPSFTPClient(ctx, input.NodeID)
+func validateFileActionPath(input FileInput) (string, error) {
+	validPath, err := validateRemoteFilePath(input.Path)
+	if err != nil {
+		return "", err
+	}
+	if input.Action != "stat" && remotefile.IsRootPath(validPath) {
+		if input.Action == "read" {
+			return "", errors.New("cannot read root directory as a file")
+		}
+		return "", errors.New("cannot replace root directory")
+	}
+	return validPath, nil
+}
+
+func buildFileEffectiveScope(
+	canonicalNodeID string,
+	input FileInput,
+	lexicalPaths []string,
+	validPath string,
+	inspectRes remotefile.PathInspection,
+) (guardrail.RiskInput, boundFileInput, string) {
+	var parentJoined string
+	if inspectRes.ParentPath != "" && !remotefile.IsRootPath(validPath) {
+		parentJoined = path.Join(inspectRes.ParentPath, path.Base(validPath))
+	}
+	resolvedPaths := mergeUniquePaths(
+		lexicalPaths,
+		[]string{validPath, inspectRes.CanonicalPath, parentJoined},
+		inspectRes.ExtraPaths,
+	)
+	var recursivePaths []string
+	if input.Action == "stat" && inspectRes.IsDir {
+		recursivePaths = mergeUniquePaths([]string{inspectRes.CanonicalPath, validPath})
+	}
+	effectiveRI := guardrail.RiskInput{
+		ToolName:       "file",
+		Action:         input.Action,
+		NodeID:         canonicalNodeID,
+		Paths:          resolvedPaths,
+		RecursivePaths: recursivePaths,
+	}
+	boundEff := boundFileInput{
+		Input:          input,
+		ResolvedPaths:  resolvedPaths,
+		RecursivePaths: recursivePaths,
+	}
+	return effectiveRI, boundEff, parentJoined
+}
+
+func (r *Runtime) fileHandler(parent context.Context, req *mcp.CallToolRequest, input FileInput) (_ *mcp.CallToolResult, _ FileOutput, handlerErr error) {
+	ctx, cancel := r.toolContext(parent)
+	defer cancel()
+	if input.NodeID == "" || input.Path == "" || input.Action == "" {
+		return nil, FileOutput{}, errors.New("nodeID, action, and path are required")
+	}
+	if err := validateFileActionStructure(input); err != nil {
+		return nil, FileOutput{}, err
+	}
+	view, err := r.resolve(ctx, []string{input.NodeID})
 	if err != nil {
 		return nil, FileOutput{}, err
+	}
+	canonicalNodeID, _, err := view.Resolve(input.NodeID)
+	if err != nil {
+		return nil, FileOutput{}, err
+	}
+
+	lexicalPaths := []string{riskRemotePath(input.Path)}
+	lexicalRI := guardrail.RiskInput{
+		ToolName: "file",
+		Action:   input.Action,
+		NodeID:   canonicalNodeID,
+		Paths:    lexicalPaths,
+	}
+	boundLex := boundFileInput{Input: input, ResolvedPaths: lexicalPaths}
+	env, err := r.twoPhaseEnvelope(ctx, view, input)
+	if err != nil {
+		return nil, FileOutput{}, err
+	}
+	pre, pending, err := r.authorizeLexicalPrecheck(ctx, req, view, "file", env, lexicalRI, boundLex)
+	if err != nil || pending != nil {
+		return pending, FileOutput{}, err
+	}
+
+	validPath, err := validateFileActionPath(input)
+	if err != nil {
+		return nil, FileOutput{}, r.abortPreInspection(pre, req, lexicalRI, err)
+	}
+	inspectRes, err := r.inspectRemotePath(ctx, view, pre.op.binding, canonicalNodeID, validPath)
+	if err != nil {
+		return nil, FileOutput{}, r.abortPreInspection(pre, req, lexicalRI, err)
+	}
+	effectiveRI, boundEff, parentJoined := buildFileEffectiveScope(canonicalNodeID, input, lexicalPaths, validPath, inspectRes)
+
+	opCtx, op, opID, pending, err := r.authorizeCanonicalScope(
+		ctx, req, view, "file", env, lexicalRI, boundLex, pre, effectiveRI, boundEff,
+	)
+	if err != nil || pending != nil {
+		return pending, FileOutput{}, err
+	}
+
+	permission, err := r.enter(opCtx, op.snapshot, op.binding, ports.Execute, opID)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, FileOutput{}, outErr
+	}
+	defer func() { handlerErr = errors.Join(handlerErr, permission.Close()) }()
+	admitted, stop, err := ports.WorkContext(opCtx, permission, ports.Execute)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, FileOutput{}, outErr
+	}
+	defer stop()
+
+	files, err := r.backend.OpenFiles(admitted, permission, canonicalNodeID)
+	if err != nil {
+		res, outErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, err)
+		return res, FileOutput{}, outErr
 	}
 	defer joinCloseError(&handlerErr, files, "sftp client")
 
-	var out FileOutput
+	execInput := input
+	execInput.NodeID = canonicalNodeID
+	execInput.Path = validPath
+
+	out, execErr := executeFileAction(admitted, files, execInput, inspectRes, parentJoined)
+	res, finalErr := r.recordTwoPhaseOutcome(opCtx, opID, effectiveRI, nil, execErr)
+	if finalErr != nil {
+		return res, FileOutput{}, finalErr
+	}
+	return res, out, nil
+}
+
+func executeFileAction(
+	ctx context.Context,
+	files ports.FileSession,
+	input FileInput,
+	expected remotefile.PathInspection,
+	expectedParentJoined string,
+) (FileOutput, error) {
+	current, err := remotefile.InspectPath(ctx, files, input.Path)
+	if err != nil {
+		return FileOutput{}, err
+	}
+	if current.CanonicalPath != expected.CanonicalPath || current.ParentPath != expected.ParentPath || current.IsDir != expected.IsDir {
+		return FileOutput{}, errors.New("remote file path resolution changed since authorization")
+	}
+
 	switch input.Action {
 	case "read":
-		out, err = fileRead(ctx, files, input)
+		if current.CanonicalPath != "" {
+			input.Path = current.CanonicalPath
+		}
+		return fileRead(ctx, files, input)
 	case "write":
-		out, err = fileWrite(ctx, files, input)
+		return fileWriteResolved(ctx, files, input, expectedParentJoined)
 	case "patch":
-		out, err = filePatch(ctx, files, input)
+		return filePatchResolved(ctx, files, input, expectedParentJoined)
 	case "stat":
-		out, err = fileStat(ctx, files, input)
+		if current.CanonicalPath != "" {
+			input.Path = current.CanonicalPath
+		}
+		return fileStat(ctx, files, input)
+	default:
+		return FileOutput{}, fmt.Errorf("unsupported file action %q (expected read, write, patch, or stat)", input.Action)
 	}
-	if err != nil {
-		return nil, FileOutput{}, err
-	}
-	return nil, out, nil
 }
 
 // readBounded reads at most maxFileReadBytes from name and reports whether
@@ -137,6 +330,12 @@ func readBounded(ctx context.Context, files ports.FileSession, name string) (dat
 		if info.IsDir() {
 			return fmt.Errorf("%s is a directory; use action=stat", name)
 		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file (mode %s)", name, info.Mode().String())
+		}
+		if info.Size() < 0 {
+			return fmt.Errorf("%w: remote file %q has negative size %d", sftp.ErrInvalidRemoteSize, name, info.Size())
+		}
 		data, err = io.ReadAll(io.LimitReader(f, maxFileReadBytes+1))
 		if err != nil {
 			return fmt.Errorf("read remote file: %w", err)
@@ -150,10 +349,11 @@ func readBounded(ctx context.Context, files ports.FileSession, name string) (dat
 }
 
 func validateReadInput(input FileInput) (FileInput, error) {
-	input.Path = remotefile.NormalizeSFTPPath(input.Path)
-	if !path.IsAbs(input.Path) || strings.ContainsRune(input.Path, '\x00') {
-		return FileInput{}, errors.New("file path must be absolute")
+	validPath, err := validateRemoteFilePath(input.Path)
+	if err != nil {
+		return FileInput{}, err
 	}
+	input.Path = validPath
 	if remotefile.IsRootPath(input.Path) {
 		return FileInput{}, errors.New("cannot read root directory as a file")
 	}
@@ -229,8 +429,8 @@ func formatLineNumberedContent(raw string, lineRange []int) (string, int) {
 	return b.String(), total
 }
 
-func fileWrite(ctx context.Context, files ports.FileSession, input FileInput) (FileOutput, error) {
-	inPlace, err := replaceFile(ctx, files, input.Path, []byte(input.Content), nil)
+func fileWriteResolved(ctx context.Context, files ports.FileSession, input FileInput, expectedResolved string) (FileOutput, error) {
+	inPlace, err := replaceFileResolved(ctx, files, input.Path, expectedResolved, []byte(input.Content), nil)
 	if err != nil {
 		return FileOutput{}, err
 	}
@@ -243,10 +443,26 @@ func fileWrite(ctx context.Context, files ports.FileSession, input FileInput) (F
 }
 
 func filePatch(ctx context.Context, files ports.FileSession, input FileInput) (FileOutput, error) {
+	return filePatchResolved(ctx, files, input, "")
+}
+
+func filePatchResolved(ctx context.Context, files ports.FileSession, input FileInput, expectedResolved string) (FileOutput, error) {
+	validPath, err := validateRemoteFilePath(input.Path)
+	if err != nil {
+		return FileOutput{}, err
+	}
+	if remotefile.IsRootPath(validPath) {
+		return FileOutput{}, errors.New("cannot replace root directory")
+	}
+	input.Path = validPath
 	if input.Content == "" {
 		return FileOutput{}, errors.New("patch action requires non-empty content with <<<< ==== >>>> blocks")
 	}
-	data, info, truncated, err := readBounded(ctx, files, input.Path)
+	readPath := input.Path
+	if expectedResolved != "" {
+		readPath = expectedResolved
+	}
+	data, info, truncated, err := readBounded(ctx, files, readPath)
 	if err != nil {
 		return FileOutput{}, err
 	}
@@ -265,7 +481,7 @@ func filePatch(ctx context.Context, files ports.FileSession, input FileInput) (F
 		modTime: info.ModTime(),
 		sha256:  sha256.Sum256(data),
 	}
-	inPlace, err := replaceFile(ctx, files, input.Path, []byte(result.Content), snap)
+	inPlace, err := replaceFileResolved(ctx, files, input.Path, expectedResolved, []byte(result.Content), snap)
 	if err != nil {
 		return FileOutput{}, err
 	}
@@ -290,52 +506,108 @@ func filePatch(ctx context.Context, files ports.FileSession, input FileInput) (F
 // content hash must still match so concurrent edits are never overwritten.
 // Symbolic links and special files are always refused.
 func replaceFile(ctx context.Context, files ports.FileSession, name string, content []byte, expected *fileSnapshot) (bool, error) {
-	name = remotefile.NormalizeSFTPPath(name)
-	if !path.IsAbs(name) || strings.ContainsRune(name, '\x00') {
-		return false, errors.New("file path must be absolute")
-	}
-	if remotefile.IsRootPath(name) {
-		return false, errors.New("cannot replace root directory")
-	}
-	name = path.Clean(name)
-	dir := path.Dir(name)
+	return replaceFileResolved(ctx, files, name, "", content, expected)
+}
 
-	preset, err := prepareReplace(ctx, files, name, dir, expected)
+func replaceFileResolved(ctx context.Context, files ports.FileSession, name, expectedResolved string, content []byte, expected *fileSnapshot) (bool, error) {
+	validName, err := validateRemoteFilePath(name)
 	if err != nil {
 		return false, err
 	}
+	if remotefile.IsRootPath(validName) {
+		return false, errors.New("cannot replace root directory")
+	}
+	name = validName
+	dir := path.Dir(name)
+
+	preset, err := prepareReplace(ctx, files, name, dir, expectedResolved, expected)
+	if err != nil {
+		return false, err
+	}
+	targetName := preset.resolvedName
+	targetDir := preset.resolvedDir
 	if preset.existed && !preset.canAtomic {
-		return true, writeInPlace(ctx, files, name, content, expected)
+		return true, writeInPlace(ctx, files, targetName, content, expected)
 	}
 
-	err = atomicCommit(ctx, files, name, dir, content, preset, expected)
+	err = atomicCommit(ctx, files, targetName, targetDir, content, preset, expected)
 	if err != nil && preset.existed && (remotefile.IsPermissionDenied(err) || errors.Is(err, errPreserveOwnerFallback)) {
-		return true, writeInPlace(ctx, files, name, content, expected)
+		return true, writeInPlace(ctx, files, targetName, content, expected)
 	}
 	return false, err
 }
 
-func prepareReplace(ctx context.Context, files ports.FileSession, name, dir string, expected *fileSnapshot) (preset replacePreset, err error) {
+func resolveAndPrepareReplaceTarget(c *pkgsftp.Client, name, dir, expectedResolved string, expected *fileSnapshot) (string, string, error) {
+	resolvedDir, dirErr := remotefile.ResolveCanonicalParent(c, dir)
+	if dirErr != nil {
+		return "", "", fmt.Errorf("resolve parent directory %s: %w", dir, dirErr)
+	}
+	validatedName, valErr := validateRemoteFilePath(path.Join(resolvedDir, path.Base(name)))
+	if valErr != nil {
+		return "", "", fmt.Errorf("resolve target path %s: %w", name, valErr)
+	}
+	if remotefile.IsRootPath(validatedName) {
+		return "", "", errors.New("cannot replace root directory")
+	}
+	resolvedName := validatedName
+	resolvedDir = path.Dir(resolvedName)
+	if expectedResolved != "" && resolvedName != expectedResolved {
+		return "", "", fmt.Errorf("%s resolution changed since authorization", name)
+	}
+	_, dirStatErr := c.Stat(resolvedDir)
+	if errors.Is(dirStatErr, os.ErrNotExist) || errors.Is(dirStatErr, pkgsftp.ErrSSHFxNoSuchFile) {
+		if expected != nil {
+			return "", "", fmt.Errorf("%s was removed since it was read", name)
+		}
+		if mkErr := c.MkdirAll(resolvedDir); mkErr != nil {
+			return "", "", fmt.Errorf("create parent directory %s: %w", resolvedDir, mkErr)
+		}
+		finalDirRaw, rpErr := c.RealPath(resolvedDir)
+		if rpErr != nil {
+			return "", "", fmt.Errorf("resolve parent directory %s: %w", resolvedDir, rpErr)
+		}
+		finalDir, rpValErr := remotefile.ValidateResolvedRealPath(finalDirRaw)
+		if rpValErr != nil {
+			return "", "", fmt.Errorf("resolve parent directory %s: %w", resolvedDir, rpValErr)
+		}
+		resolvedDir = finalDir
+		resolvedName = path.Join(resolvedDir, path.Base(name))
+		if expectedResolved != "" && resolvedName != expectedResolved {
+			return "", "", fmt.Errorf("%s resolution changed since authorization", name)
+		}
+	} else if dirStatErr != nil {
+		return "", "", fmt.Errorf("inspect parent directory %s: %w", resolvedDir, dirStatErr)
+	}
+	return resolvedName, resolvedDir, nil
+}
+
+func prepareReplace(ctx context.Context, files ports.FileSession, name, dir, expectedResolved string, expected *fileSnapshot) (preset replacePreset, err error) {
 	preset.mode = defaultNewFileMode
 	err = files.Do(ctx, func(c *pkgsftp.Client) error {
 		_, preset.canAtomic = c.HasExtension(posixRenameExt)
-		info, lstatErr := c.Lstat(name)
+		resolvedName, resolvedDir, resolveErr := resolveAndPrepareReplaceTarget(c, name, dir, expectedResolved, expected)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		preset.resolvedDir = resolvedDir
+		preset.resolvedName = resolvedName
+
+		info, lstatErr := c.Lstat(resolvedName)
 		switch {
 		case errors.Is(lstatErr, os.ErrNotExist):
 			if expected != nil {
-				return fmt.Errorf("%s was removed since it was read", name)
-			}
-			if mkErr := c.MkdirAll(dir); mkErr != nil {
-				return fmt.Errorf("create parent directory %s: %w", dir, mkErr)
+				return fmt.Errorf("%s was removed since it was read", resolvedName)
 			}
 			return nil
 		case lstatErr != nil:
-			return fmt.Errorf("inspect %s: %w", name, lstatErr)
+			return fmt.Errorf("inspect %s: %w", resolvedName, lstatErr)
 		case !info.Mode().IsRegular():
-			return fmt.Errorf("%s is not a regular file (symbolic links and special files are not replaced)", name)
+			return fmt.Errorf("%s is not a regular file (symbolic links and special files are not replaced)", resolvedName)
+		case info.Size() < 0:
+			return fmt.Errorf("%w: remote file %q has negative size %d", sftp.ErrInvalidRemoteSize, resolvedName, info.Size())
 		}
 		if expected != nil && (info.Size() != expected.size || !info.ModTime().Equal(expected.modTime)) {
-			return fmt.Errorf("%s changed since it was read; re-read and retry", name)
+			return fmt.Errorf("%s changed since it was read; re-read and retry", resolvedName)
 		}
 		preset.existed = true
 		preset.mode = info.Mode().Perm()
@@ -464,6 +736,9 @@ func writeInPlace(ctx context.Context, files ports.FileSession, name string, con
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("%s is not a regular file (symbolic links and special files are not replaced)", name)
 		}
+		if info.Size() < 0 {
+			return fmt.Errorf("%w: remote file %q has negative size %d", sftp.ErrInvalidRemoteSize, name, info.Size())
+		}
 		if err := verifyUnchanged(c, name, info, expected); err != nil {
 			return err
 		}
@@ -501,14 +776,23 @@ func randomHex(n int) (string, error) {
 }
 
 func fileStat(ctx context.Context, files ports.FileSession, input FileInput) (FileOutput, error) {
+	validPath, err := validateRemoteFilePath(input.Path)
+	if err != nil {
+		return FileOutput{}, err
+	}
+	input.Path = validPath
+
 	var info os.FileInfo
 	var treeContent string
 
-	err := files.Do(ctx, func(c *pkgsftp.Client) error {
+	err = files.Do(ctx, func(c *pkgsftp.Client) error {
 		var statErr error
 		info, statErr = c.Stat(input.Path)
 		if statErr != nil {
 			return fmt.Errorf("stat failed: %w", statErr)
+		}
+		if info.Size() < 0 {
+			return fmt.Errorf("%w: remote path %q has negative size %d", sftp.ErrInvalidRemoteSize, input.Path, info.Size())
 		}
 		if !info.IsDir() {
 			treeContent = fmt.Sprintf("%s (%s, %d bytes, modified %s)",
@@ -523,7 +807,9 @@ func fileStat(ctx context.Context, files ports.FileSession, input FileInput) (Fi
 		}
 		b.WriteByte('\n')
 		count := 0
-		buildDirTree(c, input.Path, "", 1, &b, &count)
+		if err := buildDirTree(c, input.Path, "", 1, &b, &count); err != nil {
+			return err
+		}
 		treeContent = strings.TrimSuffix(b.String(), "\n")
 		return nil
 	})
@@ -540,17 +826,23 @@ func fileStat(ctx context.Context, files ports.FileSession, input FileInput) (Fi
 	}, nil
 }
 
-func buildDirTree(c *pkgsftp.Client, dirPath, prefix string, depth int, b *strings.Builder, count *int) {
+func buildDirTree(c *pkgsftp.Client, dirPath, prefix string, depth int, b *strings.Builder, count *int) error {
 	if depth > maxStatTreeDepth || *count >= maxStatTreeEntries {
-		return
+		return nil
 	}
-	entries, err := c.ReadDir(dirPath)
+	entries, err := sftp.ReadValidatedDir(c, dirPath)
 	if err != nil {
+		if errors.Is(err, sftp.ErrUnsafeRemoteDirEntry) || errors.Is(err, sftp.ErrInvalidRemotePath) || errors.Is(err, sftp.ErrInvalidRemoteSize) {
+			return err
+		}
 		fmt.Fprintf(b, "%s└── [unreadable: %v]\n", prefix, err)
-		return
+		return nil
 	}
 	var filtered []os.FileInfo
 	for _, entry := range entries {
+		if entry.Size() < 0 {
+			return fmt.Errorf("%w: remote entry %q has negative size %d", sftp.ErrInvalidRemoteSize, path.Join(dirPath, entry.Name()), entry.Size())
+		}
 		if entry.IsDir() && ignoredStatDirs[entry.Name()] {
 			continue
 		}
@@ -569,7 +861,7 @@ func buildDirTree(c *pkgsftp.Client, dirPath, prefix string, depth int, b *strin
 	for i, entry := range filtered {
 		if *count >= maxStatTreeEntries {
 			fmt.Fprintf(b, "%s└── [... truncated after %d entries ...]\n", prefix, maxStatTreeEntries)
-			return
+			return nil
 		}
 		*count++
 		connector := "├── "
@@ -581,12 +873,15 @@ func buildDirTree(c *pkgsftp.Client, dirPath, prefix string, depth int, b *strin
 		if entry.IsDir() {
 			fmt.Fprintf(b, "%s%s%s/\n", prefix, connector, entry.Name())
 			if depth < maxStatTreeDepth {
-				buildDirTree(c, path.Join(dirPath, entry.Name()), childPrefix, depth+1, b, count)
+				if err := buildDirTree(c, path.Join(dirPath, entry.Name()), childPrefix, depth+1, b, count); err != nil {
+					return err
+				}
 			}
 		} else {
 			fmt.Fprintf(b, "%s%s%s (%d B)\n", prefix, connector, entry.Name(), entry.Size())
 		}
 	}
+	return nil
 }
 
 // lintContent performs a local syntax check for formats that can be validated
@@ -602,7 +897,7 @@ func lintContent(remotePath, content string) string {
 	return ""
 }
 
-func (r *Runtime) registerFile(server *mcp.Server, g *guardrail.Guardrail) {
+func (r *Runtime) registerFile(server *mcp.Server, _ *guardrail.Guardrail) {
 	destructive := true
 	mcp.AddTool(server,
 		&mcp.Tool{
@@ -610,15 +905,6 @@ func (r *Runtime) registerFile(server *mcp.Server, g *guardrail.Guardrail) {
 			Description: "Unified remote file and directory operator over SFTP on a managed SSH node. Prefer this tool over terminal shell commands for reading, writing, patching, or listing remote files. Actions: 'read' (line-numbered with optional [start, end] range, first 512 KiB), 'write' (atomic replace; creates parent dirs), 'patch' (applies <<<< ==== >>>> search/replace blocks atomically; files up to 512 KiB), 'stat' (file metadata or noise-filtered 2-level directory tree). Atomic replacement creates a new inode (use terminal when hard links or extended ACLs must be preserved).",
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive},
 		},
-		withOperation(r, g, "file",
-			func(in FileInput) guardrail.RiskInput {
-				return guardrail.RiskInput{
-					Action: in.Action,
-					NodeID: in.NodeID,
-					Paths:  []string{remotefile.NormalizeSFTPPath(in.Path)},
-				}
-			},
-			r.fileHandler,
-		),
+		r.fileHandler,
 	)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -105,7 +106,6 @@ type Repository struct {
 	provider          *Provider
 	store             Store
 	revision          atomic.Uint64
-	openSSHErr        error
 	hasUndurableWrite atomic.Bool
 }
 
@@ -119,17 +119,12 @@ type outcomeStore interface {
 }
 
 // NewRepository creates a durable repository with an optional local OpenSSH
-// fallback. OpenSSH parse failures are retained and reported only if a caller
-// actually needs the fallback; local xops configuration stays usable.
+// fallback. OpenSSH parse failures are retained inside OpenSSHParser and
+// reported if a caller falls back to OpenSSH; local xops configuration stays usable.
 func NewRepository(cfg *Configuration, store Store) (*Repository, error) {
 	parser, err := NewOpenSSHParser()
 	if err != nil {
-		repository, repositoryErr := newRepository(cfg, store, &OpenSSHParser{cfg: nil})
-		if repositoryErr != nil {
-			return nil, repositoryErr
-		}
-		repository.openSSHErr = fmt.Errorf("load openssh config: %w", err)
-		return repository, nil
+		return newRepository(cfg, store, NewBrokenOpenSSHParser(fmt.Errorf("load openssh config: %w", err)))
 	}
 	return newRepository(cfg, store, parser)
 }
@@ -153,20 +148,24 @@ func newRepository(cfg *Configuration, store Store, parser *OpenSSHParser) (*Rep
 	if store == nil {
 		return nil, fmt.Errorf("configuration store is nil")
 	}
-	cloned := cloneConfiguration(cfg)
+	cloned, origins := cloneConfigurationExtractingMetadata(cfg)
 	lookup, aliases, err := buildIndexes(cloned, true)
 	if err != nil {
-		return nil, fmt.Errorf("validate configuration indexes: %w", err)
+		return nil, wrapConfigDoctorHint(fmt.Errorf("%w: validate configuration indexes: %w", ErrSchemaValidation, err))
 	}
-	if err := validateConfiguration(cloned); err != nil {
-		return nil, err
+	if err := validateRepositoryConfiguration(cloned); err != nil {
+		return nil, wrapConfigDoctorHint(err)
+	}
+	if err := validateProxyJumpGraph(cloned, lookup, aliases); err != nil {
+		return nil, wrapConfigDoctorHint(err)
 	}
 	return &Repository{
 		provider: &Provider{
-			cfg:         cloned,
-			lookupIndex: lookup,
-			aliasIndex:  aliases,
-			openSSH:     parser,
+			cfg:            cloned,
+			lookupIndex:    lookup,
+			aliasIndex:     aliases,
+			openSSH:        parser,
+			openSSHOrigins: origins,
 		},
 		store: store,
 	}, nil
@@ -190,6 +189,14 @@ func (r *Repository) View() ConfigView {
 }
 
 func (r *Repository) lockCommit(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("wait for in-process configuration transaction: %w", err)
+		}
+	}
+	if r.commitMu.TryLock() {
+		return nil
+	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -331,8 +338,12 @@ func (r *Repository) ResolveConnection(nodeID string) (ConnectionSnapshot, error
 		return ConnectionSnapshot{}, fmt.Errorf("configuration repository is nil")
 	}
 
-	provider := r.connectionProvider(nodeID)
-	configuration := provider.Snapshot()
+	provider, pendingProv := r.connectionProviderWithProvenance(nodeID)
+	return resolveConnectionFromProvider(provider, pendingProv, nodeID)
+}
+
+func resolveConnectionFromProvider(provider *Provider, pendingProv NodeProvenance, nodeID string) (ConnectionSnapshot, error) {
+	configuration, origin := provider.snapshotWithNodeOrigin(nodeID)
 	if node, exists := configuration.Nodes.Get(nodeID); exists {
 		host, hostExists := configuration.Hosts.Get(node.HostRef)
 		if !hostExists {
@@ -351,34 +362,112 @@ func (r *Repository) ResolveConnection(nodeID string) (ConnectionSnapshot, error
 			return ConnectionSnapshot{}, fmt.Errorf("resolve sudo version for node %q: %w", nodeID, err)
 		}
 		clonedNode := cloneNode(node)
-		if clonedNode.OpenSSHAlias == "" && r.provider != nil {
-			clonedNode.OpenSSHAlias = r.provider.NodeOpenSSHAlias(nodeID)
+		if clonedNode.OpenSSHAlias == "" && clonedNode.CanonicalHost == "" {
+			clonedNode.OpenSSHAlias = origin.Alias
+			clonedNode.CanonicalHost = origin.CanonicalHost
 		}
-		return ConnectionSnapshot{
-			Node:     clonedNode,
-			Host:     cloneHost(host),
-			Identity: cloneIdentity(identity),
-			UpdateRef: &ConnectionUpdateRef{
+		var updateRef *ConnectionUpdateRef
+		if !IsOpenSSHNodeID(nodeID) {
+			updateRef = &ConnectionUpdateRef{
 				AuthVersion: authVersion,
 				SudoVersion: sudoVersion,
-			},
+			}
+		}
+		prov := pendingProv
+		if prov == ProvenanceUnknown {
+			prov = ProvenanceSavedManaged
+		}
+		return ConnectionSnapshot{
+			Node:       clonedNode,
+			Host:       cloneHost(host),
+			Identity:   cloneIdentity(identity),
+			UpdateRef:  updateRef,
+			Provenance: prov,
 		}, nil
 	}
 
-	node, host, identity, err := provider.Resolve(nodeID)
-	if err != nil {
-		return ConnectionSnapshot{}, err
+	return provider.ResolveConnection(nodeID)
+}
+
+// ResolveConnectionWithOrigin resolves nodeID using an explicit originalHost for
+// OpenSSH virtual targets without consulting or mutating shared alias side maps.
+func (r *Repository) ResolveConnectionWithOrigin(nodeID, originalHost string) (ConnectionSnapshot, error) {
+	if r == nil {
+		return ConnectionSnapshot{}, fmt.Errorf("configuration repository is nil")
 	}
-	if node.OpenSSHAlias == "" && r.provider != nil {
-		node.OpenSSHAlias = r.provider.NodeOpenSSHAlias(nodeID)
+	if !IsOpenSSHNodeID(nodeID) {
+		return r.ResolveConnection(nodeID)
 	}
-	return ConnectionSnapshot{Node: node, Host: host, Identity: identity}, nil
+	_, prov := r.connectionProviderWithProvenance(nodeID)
+	if prov != ProvenanceUnknown && prov != ProvenanceOpenSSHVirtual {
+		return r.ResolveConnection(nodeID)
+	}
+	if r.provider == nil {
+		return ConnectionSnapshot{}, fmt.Errorf("configuration provider is nil")
+	}
+	return r.provider.ResolveConnectionWithOrigin(nodeID, originalHost)
+}
+
+func (r *Repository) snapshotWithOrigins() (*Configuration, map[string]OpenSSHOrigin) {
+	if r == nil || r.provider == nil {
+		return cloneConfiguration(nil), nil
+	}
+	return r.provider.snapshotWithOrigins()
+}
+
+// NodeOpenSSHOrigin returns the atomic session-recorded OpenSSH origin pair for nodeID.
+func (r *Repository) NodeOpenSSHOrigin(nodeID string) OpenSSHOrigin {
+	if r == nil {
+		return OpenSSHOrigin{}
+	}
+	provider, _ := r.connectionProviderWithProvenance(nodeID)
+	if provider == nil {
+		return OpenSSHOrigin{}
+	}
+	return provider.NodeOpenSSHOrigin(nodeID)
+}
+
+// SetNodeOpenSSHOrigin atomically replaces the session-recorded OpenSSH origin
+// for nodeID without modifying persisted state. When nodeID is an active pending
+// node, the update is isolated to pending.provider so unsaved metadata never
+// leaks into r.provider.openSSHOrigins.
+func (r *Repository) SetNodeOpenSSHOrigin(nodeID string, origin OpenSSHOrigin) {
+	if r == nil || r.provider == nil {
+		return
+	}
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	if pending := r.pending[nodeID]; pending != nil && pending.provider != nil {
+		pending.provider.SetNodeOpenSSHOrigin(nodeID, origin)
+		return
+	}
+	r.provider.SetNodeOpenSSHOrigin(nodeID, origin)
+}
+
+// ClearNodeOpenSSHOrigin removes the session-recorded OpenSSH origin for nodeID.
+func (r *Repository) ClearNodeOpenSSHOrigin(nodeID string) {
+	if r == nil || r.provider == nil {
+		return
+	}
+	r.pendingMu.RLock()
+	if pending := r.pending[nodeID]; pending != nil && pending.provider != nil {
+		pending.provider.ClearNodeOpenSSHOrigin(nodeID)
+	}
+	r.provider.ClearNodeOpenSSHOrigin(nodeID)
+	r.pendingMu.RUnlock()
 }
 
 // SetNodeOpenSSHAlias records the concrete OpenSSH Host alias from which nodeID
 // was derived during the current session without modifying persisted state.
+// When nodeID is an active pending node, the update is isolated to pending.provider.
 func (r *Repository) SetNodeOpenSSHAlias(nodeID, alias string) {
 	if r == nil || r.provider == nil {
+		return
+	}
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	if pending := r.pending[nodeID]; pending != nil && pending.provider != nil {
+		pending.provider.SetNodeOpenSSHAlias(nodeID, alias)
 		return
 	}
 	r.provider.SetNodeOpenSSHAlias(nodeID, alias)
@@ -386,10 +475,28 @@ func (r *Repository) SetNodeOpenSSHAlias(nodeID, alias string) {
 
 // NodeOpenSSHAlias returns the session-recorded OpenSSH Host alias for nodeID.
 func (r *Repository) NodeOpenSSHAlias(nodeID string) string {
+	return r.NodeOpenSSHOrigin(nodeID).Alias
+}
+
+// SetNodeCanonicalHost records the canonicalized host for nodeID without modifying
+// persisted state. When nodeID is an active pending node, the update is isolated
+// to pending.provider.
+func (r *Repository) SetNodeCanonicalHost(nodeID, canonicalHost string) {
 	if r == nil || r.provider == nil {
-		return ""
+		return
 	}
-	return r.provider.NodeOpenSSHAlias(nodeID)
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	if pending := r.pending[nodeID]; pending != nil && pending.provider != nil {
+		pending.provider.SetNodeCanonicalHost(nodeID, canonicalHost)
+		return
+	}
+	r.provider.SetNodeCanonicalHost(nodeID, canonicalHost)
+}
+
+// NodeCanonicalHost returns the session-recorded canonicalized host for nodeID.
+func (r *Repository) NodeCanonicalHost(nodeID string) string {
+	return r.NodeOpenSSHOrigin(nodeID).CanonicalHost
 }
 
 func versionFromString(value string) (Version, error) {
@@ -429,6 +536,29 @@ func nodeEntityVersion(cfg *Configuration, nodeID string) (Version, error) {
 	return sha256.Sum256(data), nil
 }
 
+// ComputeNodeRef computes the exact CAS NodeRef for a persisted (nodeID, node, host, identity)
+// bundle without reading live repository state, preventing TOCTOU windows when building
+// follow-up CAS preconditions after a known local mutation.
+func ComputeNodeRef(nodeID string, node models.Node, host models.Host, identity models.Identity) (NodeRef, error) {
+	if nodeID == "" {
+		return NodeRef{}, fmt.Errorf("node ID is empty")
+	}
+	storedNode := cloneNode(node)
+	storedNode.OpenSSHAlias = ""
+	storedNode.CanonicalHost = ""
+	clonedHost := cloneHost(host)
+	clonedIdentity := cloneIdentity(identity)
+	data, err := yaml.Marshal(struct {
+		Node     models.Node      `yaml:"node"`
+		Host     *models.Host     `yaml:"host"`
+		Identity *models.Identity `yaml:"identity"`
+	}{Node: storedNode, Host: &clonedHost, Identity: &clonedIdentity})
+	if err != nil {
+		return NodeRef{}, fmt.Errorf("serialize node %q version: %w", nodeID, err)
+	}
+	return NodeRef{ID: nodeID, Version: sha256.Sum256(data)}, nil
+}
+
 func ensureNodeRefs(cfg *Configuration, refs []NodeRef) error {
 	seen := make(map[string]Version, len(refs))
 	for _, ref := range refs {
@@ -462,7 +592,22 @@ func (r *Repository) commitContext(ctx context.Context, expectedRevision uint64,
 	return err
 }
 
+type publishAction struct {
+	beforeProviderLocked func()
+	applyProviderLocked  func(p *Provider, updated *Configuration)
+	afterProviderLocked  func()
+}
+
 func (r *Repository) commitResultContext(ctx context.Context, expectedRevision uint64, fn func(*Configuration) error) (CommitResult, error) {
+	return r.commitResultWithPublishAction(ctx, expectedRevision, fn, nil)
+}
+
+func (r *Repository) commitResultWithPublishAction(
+	ctx context.Context,
+	expectedRevision uint64,
+	fn func(*Configuration) error,
+	action *publishAction,
+) (CommitResult, error) {
 	if r == nil {
 		return CommitResult{}, fmt.Errorf("configuration repository is nil")
 	}
@@ -486,7 +631,7 @@ func (r *Repository) commitResultContext(ctx context.Context, expectedRevision u
 	}
 
 	if store, ok := r.store.(TransactionStore); ok {
-		return r.commitTransactionResult(ctx, store, fn)
+		return r.commitTransactionResultWithPublishAction(ctx, store, fn, action)
 	}
 
 	updated, lookup, aliases, err := prepareConfiguration(r.provider.Snapshot(), fn)
@@ -502,7 +647,7 @@ func (r *Repository) commitResultContext(ctx context.Context, expectedRevision u
 		return CommitResult{}, fmt.Errorf("configuration store reported success without applying the update")
 	}
 
-	r.publish(updated, lookup, aliases)
+	r.publishWithAction(updated, lookup, aliases, action)
 	commitResult := CommitResult{
 		Snapshot: Snapshot{Configuration: cloneConfiguration(updated)},
 		Applied:  true,
@@ -521,7 +666,12 @@ func (r *Repository) commitResultContext(ctx context.Context, expectedRevision u
 	return commitResult, nil
 }
 
-func (r *Repository) commitTransactionResult(ctx context.Context, store TransactionStore, fn func(*Configuration) error) (CommitResult, error) {
+func (r *Repository) commitTransactionResultWithPublishAction(
+	ctx context.Context,
+	store TransactionStore,
+	fn func(*Configuration) error,
+	action *publishAction,
+) (CommitResult, error) {
 	result, err := store.Transact(ctx, func(snapshot Snapshot) (*Configuration, error) {
 		updated, _, _, prepareErr := prepareConfiguration(snapshot.Configuration, fn)
 		return updated, prepareErr
@@ -536,7 +686,7 @@ func (r *Repository) commitTransactionResult(ctx context.Context, store Transact
 	if prepareErr != nil {
 		return CommitResult{}, fmt.Errorf("validate applied configuration transaction result: %w", prepareErr)
 	}
-	r.publish(updated, lookup, aliases)
+	r.publishWithAction(updated, lookup, aliases, action)
 	result.Snapshot.Configuration = cloneConfiguration(updated)
 	if err != nil {
 		r.hasUndurableWrite.Store(true)
@@ -555,22 +705,62 @@ func prepareConfiguration(base *Configuration, fn func(*Configuration) error) (*
 	if err := fn(updated); err != nil {
 		return nil, nil, nil, err
 	}
+	stripTransientNodeMetadata(updated)
 	lookup, aliases, err := buildIndexes(updated, true)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("validate configuration indexes: %w", err)
+		return nil, nil, nil, fmt.Errorf("%w: validate configuration indexes: %w", ErrSchemaValidation, err)
 	}
-	if err := validateConfiguration(updated); err != nil {
+	if err := validateRepositoryConfiguration(updated); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := validateProxyJumpGraph(updated, lookup, aliases); err != nil {
 		return nil, nil, nil, err
 	}
 	return updated, lookup, aliases, nil
 }
 
 func (r *Repository) publish(updated *Configuration, lookup map[string][]string, aliases map[string]string) {
+	r.publishWithAction(updated, lookup, aliases, nil)
+}
+
+func (r *Repository) publishWithAction(
+	updated *Configuration,
+	lookup map[string][]string,
+	aliases map[string]string,
+	action *publishAction,
+) {
+	stripTransientNodeMetadata(updated)
+
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if action != nil && action.beforeProviderLocked != nil {
+		action.beforeProviderLocked()
+	}
+
 	r.provider.mu.Lock()
+	oldCfg := r.provider.cfg
 	r.provider.cfg = updated
 	r.provider.lookupIndex = lookup
 	r.provider.aliasIndex = aliases
+	r.provider.pruneStaleOpenSSHMetadataLocked(oldCfg, updated)
+	if action != nil && action.applyProviderLocked != nil {
+		action.applyProviderLocked(r.provider, updated)
+	}
 	r.provider.mu.Unlock()
+
+	if action != nil && action.afterProviderLocked != nil {
+		action.afterProviderLocked()
+	}
+	if updated != nil && updated.Nodes != nil {
+		for pendingID, entry := range r.pending {
+			if entry != nil && entry.isUpdate {
+				continue
+			}
+			if _, saved := updated.Nodes.Get(pendingID); saved {
+				delete(r.pending, pendingID)
+			}
+		}
+	}
 	r.revision.Add(1)
 }
 
@@ -594,7 +784,7 @@ func (r *Repository) CreateIdentityContext(ctx context.Context, identityID strin
 		if _, exists := cfg.Identities.Get(identityID); exists {
 			return fmt.Errorf("create identity %q: %w", identityID, ErrConfigConflict)
 		}
-		cfg.Identities.Set(identityID, identity)
+		cfg.Identities.Set(identityID, cloneIdentity(identity))
 		return nil
 	})
 	return MutationOutcome{Applied: result.Applied, Durable: result.Durable}, err
@@ -607,10 +797,26 @@ func (r *Repository) ReplaceIdentityAtRefContext(ctx context.Context, ref Identi
 		if err := ensureIdentityRef(cfg, ref); err != nil {
 			return err
 		}
-		cfg.Identities.Set(ref.ID, identity)
-		return nil
+		oldIdentity, _ := cfg.Identities.Get(ref.ID)
+		cfg.Identities.Set(ref.ID, cloneIdentity(identity))
+		return r.validateIdentityUserChangeJumpCycle(cfg, ref.ID, oldIdentity, identity)
 	})
 	return MutationOutcome{Applied: result.Applied, Durable: result.Durable}, err
+}
+
+func (r *Repository) validateIdentityUserChangeJumpCycle(cfg *Configuration, identityID string, oldIdentity, newIdentity models.Identity) error {
+	if strings.TrimSpace(oldIdentity.User) == strings.TrimSpace(newIdentity.User) {
+		return nil
+	}
+	openSSH := r.openSSHParserOrNil()
+	for _, nid := range cfg.Nodes.Keys() {
+		if n, ok := cfg.Nodes.Get(nid); ok && n.IdentityRef == identityID {
+			if err := ValidateSavedNodeJumpCycleWithOpenSSH(cfg, openSSH, nid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // DeleteIdentityAtRefContext removes an unreferenced identity only when it
@@ -632,34 +838,84 @@ func (r *Repository) DeleteIdentityAtRefContext(ctx context.Context, ref Identit
 	return MutationOutcome{Applied: result.Applied, Durable: result.Durable}, err
 }
 
+func validateCreateNodeInputs(nodeID string, node models.Node, host models.Host) error {
+	if nodeID == "" {
+		return fmt.Errorf("node ID is empty")
+	}
+	if err := ValidateNodeID(nodeID); err != nil {
+		return err
+	}
+	if err := ValidateNodeAliases(node.Alias); err != nil {
+		return err
+	}
+	if err := ValidateNodeAliases(host.Alias); err != nil {
+		return err
+	}
+	return ValidateConcreteHostAddress(host.Address)
+}
+
+func (r *Repository) applyCreateNodeInTransaction(
+	cfg *Configuration,
+	nodeID string,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+	initAlias, initCanon string,
+) error {
+	if _, exists := cfg.Nodes.Get(nodeID); exists {
+		return fmt.Errorf("create node %q: %w", nodeID, ErrConfigConflict)
+	}
+	if existing, exists := cfg.Hosts.Get(node.HostRef); exists {
+		if !reflect.DeepEqual(existing, host) {
+			return fmt.Errorf("create node %q host ref %q: %w", nodeID, node.HostRef, ErrConfigConflict)
+		}
+	} else {
+		cfg.Hosts.Set(node.HostRef, cloneHost(host))
+	}
+	if existing, exists := cfg.Identities.Get(node.IdentityRef); exists {
+		if !reflect.DeepEqual(existing, identity) {
+			return fmt.Errorf("create node %q identity ref %q: %w", nodeID, node.IdentityRef, ErrConfigConflict)
+		}
+	} else {
+		cfg.Identities.Set(node.IdentityRef, cloneIdentity(identity))
+	}
+	storedNode := cloneNode(node)
+	storedNode.OpenSSHAlias = ""
+	storedNode.CanonicalHost = ""
+	cfg.Nodes.Set(nodeID, storedNode)
+	if (initAlias != "" || initCanon != "") && strings.TrimSpace(storedNode.ProxyJump) != "" {
+		if err := r.validateSavedNodeJumpWithOrigin(cfg, nodeID, storedNode, host, identity, initAlias, initCanon, nodeID); err != nil {
+			return err
+		}
+	}
+	return ValidateSavedNodeJumpCycleWithOpenSSH(cfg, r.openSSHParserOrNil(), nodeID)
+}
+
 // CreateNodeContext creates one complete node bundle. Existing referenced
 // records may be reused only when their values are exactly equal; creation can
 // therefore never overwrite another process's host or identity.
 func (r *Repository) CreateNodeContext(ctx context.Context, nodeID string, node models.Node, host models.Host, identity models.Identity) (mutation NodeMutation, retErr error) {
-	if nodeID == "" {
-		return NodeMutation{}, fmt.Errorf("node ID is empty")
+	if err := validateCreateNodeInputs(nodeID, node, host); err != nil {
+		return NodeMutation{}, err
 	}
-	result, err := r.commitResultContext(ctx, anyRevision, func(cfg *Configuration) error {
-		if _, exists := cfg.Nodes.Get(nodeID); exists {
-			return fmt.Errorf("create node %q: %w", nodeID, ErrConfigConflict)
+	initAlias := strings.TrimSpace(node.OpenSSHAlias)
+	initCanon := strings.TrimSpace(node.CanonicalHost)
+	var action *publishAction
+	if initAlias != "" || initCanon != "" {
+		action = &publishAction{
+			applyProviderLocked: func(p *Provider, updated *Configuration) {
+				if p == nil || updated == nil || updated.Nodes == nil {
+					return
+				}
+				if _, exists := updated.Nodes.Get(nodeID); exists {
+					p.setOpenSSHMetadataLocked(nodeID, initAlias, initCanon)
+				}
+			},
 		}
-		if existing, exists := cfg.Hosts.Get(node.HostRef); exists {
-			if !reflect.DeepEqual(existing, host) {
-				return fmt.Errorf("create node %q host ref %q: %w", nodeID, node.HostRef, ErrConfigConflict)
-			}
-		} else {
-			cfg.Hosts.Set(node.HostRef, cloneHost(host))
-		}
-		if existing, exists := cfg.Identities.Get(node.IdentityRef); exists {
-			if !reflect.DeepEqual(existing, identity) {
-				return fmt.Errorf("create node %q identity ref %q: %w", nodeID, node.IdentityRef, ErrConfigConflict)
-			}
-		} else {
-			cfg.Identities.Set(node.IdentityRef, identity)
-		}
-		cfg.Nodes.Set(nodeID, cloneNode(node))
-		return nil
-	})
+	}
+	result, err := r.commitResultWithPublishAction(ctx, anyRevision, func(cfg *Configuration) error {
+		return r.applyCreateNodeInTransaction(cfg, nodeID, node, host, identity, initAlias, initCanon)
+	}, action)
 	mutation.Outcome = MutationOutcome{Applied: result.Applied, Durable: result.Durable}
 	if !result.Applied {
 		return mutation, err
@@ -715,6 +971,75 @@ func privateIdentityReference(cfg *Configuration, nodeID string) string {
 	}, nodeID, "identity")
 }
 
+// IsHybridAuthType reports whether authType can combine multiple authentication
+// mechanisms (e.g. login password and private key with optional MFA) and should
+// be preserved rather than coerced to pure "password" or "key".
+func IsHybridAuthType(authType string) bool {
+	switch authType {
+	case "auto", "otp", "keyboard-interactive":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatCanonicalIdentityID(user, address string) string {
+	cleanAddr := StripHostBrackets(address)
+	if strings.Contains(cleanAddr, ":") {
+		return fmt.Sprintf("%s@[%s]", user, cleanAddr)
+	}
+	return fmt.Sprintf("%s@%s", user, cleanAddr)
+}
+
+// AllocateNodeIdentityRef returns the canonical "<user>@<address>" identity ref
+// when unused, or a fresh private identity ref for nodeID so creating a second
+// node for the same user/address (e.g. on a different port) never collides with
+// or overwrites an existing identity.
+func AllocateNodeIdentityRef(cfg *Configuration, nodeID, user, address string) string {
+	canonicalIdentityID := formatCanonicalIdentityID(user, address)
+	if cfg == nil || cfg.Identities == nil {
+		return canonicalIdentityID
+	}
+	if _, exists := cfg.Identities.Get(canonicalIdentityID); !exists {
+		return canonicalIdentityID
+	}
+	return privateIdentityReference(cfg, nodeID)
+}
+
+// AllocateNodeHostRef reuses an existing unaliased Host matching (address, port)
+// when available, or allocates a fresh non-colliding HostRef so aliased hosts
+// retain unique alias ownership.
+func AllocateNodeHostRef(cfg *Configuration, nodeID, address string, port uint16) (string, models.Host) {
+	port = normalizedHostPort(port)
+	canonicalHostID := FormatHostPort(address, port)
+	fresh := models.Host{Address: address, Port: port}
+	if cfg == nil || cfg.Hosts == nil {
+		return canonicalHostID, fresh
+	}
+	targetEp, tErr := ssh.NewEndpoint(address, int(port))
+	matchesUnaliased := func(h models.Host) bool {
+		if len(h.Alias) > 0 {
+			return false
+		}
+		hostEp, hErr := ssh.NewEndpoint(h.Address, int(normalizedHostPort(h.Port)))
+		return tErr == nil && hErr == nil && hostEp.Equal(targetEp)
+	}
+	if existing, exists := cfg.Hosts.Get(canonicalHostID); exists && matchesUnaliased(existing) {
+		return canonicalHostID, cloneHost(existing)
+	}
+	keys := cfg.Hosts.Keys()
+	slices.Sort(keys)
+	for _, href := range keys {
+		if existing, exists := cfg.Hosts.Get(href); exists && matchesUnaliased(existing) {
+			return href, cloneHost(existing)
+		}
+	}
+	if _, exists := cfg.Hosts.Get(canonicalHostID); !exists {
+		return canonicalHostID, fresh
+	}
+	return privateHostReference(cfg, nodeID), fresh
+}
+
 // ReplaceNodeAtRefContext replaces a node bundle only if the original bundle
 // still equals the one the caller displayed.
 func (r *Repository) ReplaceNodeAtRefContext(ctx context.Context, ref NodeRef, nodeID string, node models.Node, host models.Host, identity models.Identity) error {
@@ -738,8 +1063,14 @@ func (r *Repository) replaceNodeAtRefWithOutcome(ctx context.Context, ref NodeRe
 	}
 	var authVersion string
 	result, err := r.commitResultContext(ctx, anyRevision, func(cfg *Configuration) error {
-		if err := replaceNodeAtRef(cfg, ref, nodeID, node, host, identity); err != nil {
+		routingChanged, err := replaceNodeAtRefWithRoutingCheck(cfg, ref, nodeID, node, host, identity)
+		if err != nil {
 			return err
+		}
+		if routingChanged {
+			if err := ValidateSavedNodeJumpCycleWithOpenSSH(cfg, r.openSSHParserOrNil(), nodeID); err != nil {
+				return err
+			}
 		}
 		version, versionErr := nodeAuthVersion(cfg, nodeID)
 		if versionErr != nil {
@@ -754,54 +1085,92 @@ func (r *Repository) replaceNodeAtRefWithOutcome(ctx context.Context, ref NodeRe
 // replaceNodeAtRef mutates a transaction-local snapshot. Both ordinary edits
 // and credential transactions use the same conflict and shared-reference rules.
 func replaceNodeAtRef(cfg *Configuration, ref NodeRef, nodeID string, node models.Node, host models.Host, identity models.Identity) error {
+	_, err := replaceNodeAtRefWithRoutingCheck(cfg, ref, nodeID, node, host, identity)
+	return err
+}
+
+func replaceNodeAtRefWithRoutingCheck(cfg *Configuration, ref NodeRef, nodeID string, node models.Node, host models.Host, identity models.Identity) (bool, error) {
+	if err := ValidateNodeID(nodeID); err != nil {
+		return false, err
+	}
+	if err := ValidateNodeAliases(node.Alias); err != nil {
+		return false, err
+	}
+	if err := ValidateNodeAliases(host.Alias); err != nil {
+		return false, err
+	}
+	if err := ValidateConcreteHostAddress(host.Address); err != nil {
+		return false, err
+	}
 	oldNodeID := ref.ID
-	var oldNode models.Node
+	var (
+		oldNode     models.Node
+		oldHost     models.Host
+		oldIdentity models.Identity
+		hadOldNode  bool
+	)
 	if oldNodeID != "" {
 		if err := ensureNodeRefs(cfg, []NodeRef{ref}); err != nil {
-			return err
+			return false, err
 		}
-		var exists bool
-		oldNode, exists = cfg.Nodes.Get(oldNodeID)
-		if !exists {
-			return fmt.Errorf("resolve node %q for replacement: %w", oldNodeID, ErrNodeNotFound)
+		var err error
+		oldNode, err = detachSharedNodeRefs(cfg, ref, nodeID, &node, &host, identity)
+		if err != nil {
+			return false, err
 		}
-		if existingHost, exists := cfg.Hosts.Get(node.HostRef); exists && !reflect.DeepEqual(existingHost, host) {
-			hostReferences := countNodeReferences(cfg, func(candidate models.Node) bool {
-				return candidate.HostRef == node.HostRef
-			})
-			if oldNode.HostRef == node.HostRef {
-				hostReferences--
-			}
-			if hostReferences > 0 {
-				node.HostRef = privateHostReference(cfg, nodeID)
-			}
-		}
-		if existingIdentity, exists := cfg.Identities.Get(node.IdentityRef); exists && !reflect.DeepEqual(existingIdentity, identity) {
-			identityReferences := countNodeReferences(cfg, func(candidate models.Node) bool {
-				return candidate.IdentityRef == node.IdentityRef
-			})
-			if oldNode.IdentityRef == node.IdentityRef {
-				identityReferences--
-			}
-			if identityReferences > 0 {
-				node.IdentityRef = privateIdentityReference(cfg, nodeID)
-			}
-		}
-	}
-	if oldNodeID != "" && oldNodeID != nodeID {
-		if _, exists := cfg.Nodes.Get(nodeID); exists {
-			return fmt.Errorf("rename node %q to %q: destination already exists", oldNodeID, nodeID)
-		}
+		hadOldNode = true
+		oldHost, _ = cfg.Hosts.Get(oldNode.HostRef)
+		oldIdentity, _ = cfg.Identities.Get(oldNode.IdentityRef)
 	}
 	cfg.Hosts.Set(node.HostRef, cloneHost(host))
-	cfg.Identities.Set(node.IdentityRef, identity)
+	cfg.Identities.Set(node.IdentityRef, cloneIdentity(identity))
 	cfg.Nodes.Set(nodeID, cloneNode(node))
 	if oldNodeID != "" && oldNodeID != nodeID {
 		removeNodeAndUnusedRefs(cfg, oldNodeID)
 	} else if oldNodeID != "" {
 		removeUnusedRefs(cfg, oldNode.HostRef, oldNode.IdentityRef)
 	}
-	return nil
+	if !hadOldNode {
+		return true, nil
+	}
+	return NodeJumpRoutingChanged(oldNodeID, oldNode, oldHost, oldIdentity, nodeID, node, host, identity), nil
+}
+
+func detachSharedNodeRefs(cfg *Configuration, ref NodeRef, nodeID string, node *models.Node, host *models.Host, identity models.Identity) (models.Node, error) {
+	oldNodeID := ref.ID
+	oldNode, exists := cfg.Nodes.Get(oldNodeID)
+	if !exists {
+		return models.Node{}, fmt.Errorf("resolve node %q for replacement: %w", oldNodeID, ErrNodeNotFound)
+	}
+	if existingHost, ok := cfg.Hosts.Get(node.HostRef); ok && !reflect.DeepEqual(existingHost, *host) {
+		hostRefs := countNodeReferences(cfg, func(candidate models.Node) bool {
+			return candidate.HostRef == node.HostRef
+		})
+		if oldNode.HostRef == node.HostRef {
+			hostRefs--
+		}
+		if hostRefs > 0 {
+			node.HostRef = privateHostReference(cfg, nodeID)
+			host.Alias = nil
+		}
+	}
+	if existingIdentity, ok := cfg.Identities.Get(node.IdentityRef); ok && !reflect.DeepEqual(existingIdentity, identity) {
+		idRefs := countNodeReferences(cfg, func(candidate models.Node) bool {
+			return candidate.IdentityRef == node.IdentityRef
+		})
+		if oldNode.IdentityRef == node.IdentityRef {
+			idRefs--
+		}
+		if idRefs > 0 {
+			node.IdentityRef = privateIdentityReference(cfg, nodeID)
+		}
+	}
+	if oldNodeID != nodeID {
+		if _, destExists := cfg.Nodes.Get(nodeID); destExists {
+			return models.Node{}, fmt.Errorf("rename node %q to %q: destination already exists", oldNodeID, nodeID)
+		}
+	}
+	return oldNode, nil
 }
 
 // DeleteNodeAtRefContext removes one node only if its complete bundle still
@@ -938,8 +1307,24 @@ func (r *Repository) ImportOpenSSHHostsContext(ctx context.Context, hosts []Open
 				result.Issues = append(result.Issues, ImportIssue{Name: item.Name, Err: fmt.Errorf("openssh host name is empty")})
 				continue
 			}
+			if err := ValidateNodeID(item.Name); err != nil {
+				result.Skipped++
+				result.Issues = append(result.Issues, ImportIssue{Name: item.Name, Err: err})
+				continue
+			}
+			if err := ValidateConcreteHostAddress(item.Host.Address); err != nil {
+				result.Skipped++
+				result.Issues = append(result.Issues, ImportIssue{Name: item.Name, Err: err})
+				continue
+			}
 			if _, exists := cfg.Nodes.Get(item.Name); exists {
 				result.Skipped++
+				continue
+			}
+			sanitizedOpts, optErr := sanitizeAndValidateImportedSSHOptions(item.Node.SSHOptions, cfg.SSHOptions)
+			if optErr != nil {
+				result.Skipped++
+				result.Issues = append(result.Issues, ImportIssue{Name: item.Name, Err: optErr})
 				continue
 			}
 			if importErr := reserveOpenSSHAliases(aliases, item); importErr != nil {
@@ -947,13 +1332,21 @@ func (r *Repository) ImportOpenSSHHostsContext(ctx context.Context, hosts []Open
 				result.Issues = append(result.Issues, ImportIssue{Name: item.Name, Err: importErr})
 				continue
 			}
-			hostRef := "openssh-host:" + item.Name
-			identityRef := "openssh-identity:" + item.Name
-			item.Node.HostRef = hostRef
-			item.Node.IdentityRef = identityRef
+			hostRef := allocateUnusedRef(func(candidate string) bool {
+				_, exists := cfg.Hosts.Get(candidate)
+				return exists
+			}, "openssh-host:"+item.Name)
+			identityRef := allocateUnusedRef(func(candidate string) bool {
+				_, exists := cfg.Identities.Get(candidate)
+				return exists
+			}, "openssh-identity:"+item.Name)
+			storedNode := cloneNode(item.Node)
+			storedNode.SSHOptions = sanitizedOpts
+			storedNode.HostRef = hostRef
+			storedNode.IdentityRef = identityRef
 			cfg.Hosts.Set(hostRef, cloneHost(item.Host))
-			cfg.Identities.Set(identityRef, item.Identity)
-			cfg.Nodes.Set(item.Name, cloneNode(item.Node))
+			cfg.Identities.Set(identityRef, cloneIdentity(item.Identity))
+			cfg.Nodes.Set(item.Name, storedNode)
 			importedNodeIDs = append(importedNodeIDs, item.Name)
 			result.Imported++
 		}
@@ -964,6 +1357,12 @@ func (r *Repository) ImportOpenSSHHostsContext(ctx context.Context, hosts []Open
 			}
 			node.ProxyJump = resolveImportedProxyJump(cfg, node.ProxyJump)
 			cfg.Nodes.Set(nodeID, node)
+		}
+		openSSH := r.openSSHParserOrNil()
+		for _, nodeID := range importedNodeIDs {
+			if err := ValidateSavedNodeJumpCycleWithOpenSSH(cfg, openSSH, nodeID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -977,16 +1376,80 @@ func (r *Repository) ImportOpenSSHHostsContext(ctx context.Context, hosts []Open
 	return result, nil
 }
 
-func reserveOpenSSHAliases(aliases map[string]string, item OpenSSHHost) error {
-	for _, alias := range item.Node.Alias {
-		if alias == "" {
-			continue
-		}
-		if existingNodeID, exists := aliases[alias]; exists && existingNodeID != item.Name {
-			return fmt.Errorf("alias %q is already assigned to node %q", alias, existingNodeID)
+func allocateUnusedRef(inUse func(string) bool, base string) string {
+	if !inUse(base) {
+		return base
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s:%d", base, suffix)
+		if !inUse(candidate) {
+			return candidate
 		}
 	}
+}
+
+func sanitizeAndValidateImportedSSHOptions(nodeOpts, globalOpts *ssh.Options) (*ssh.Options, error) {
+	if nodeOpts == nil || nodeOpts.IsEmpty() {
+		if globalOpts != nil {
+			if err := ValidateEffectiveSSHOptions(globalOpts); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	cloned := nodeOpts.Clone()
+	if cloned.ControlMaster() == ssh.ControlMasterNo && globalOpts != nil && !ssh.IsNoneValue(cloned.ControlPath()) {
+		if gPersist, gErr := globalOpts.PersistSetting(); gErr == nil && gPersist.Enabled() {
+			if nPersist, nErr := cloned.PersistSetting(); nErr != nil || !nPersist.Explicit() || nPersist.Enabled() {
+				_ = cloned.Set(ssh.OptionControlPersist, "no")
+			}
+		}
+	}
+	if err := ValidateSSHOptions(cloned); err != nil {
+		return nil, err
+	}
+	effectiveOpts, err := ssh.ResolveOptions(cloned, globalOpts)
+	if err != nil {
+		return nil, err
+	}
+	if effectiveOpts != nil {
+		if err := ValidateEffectiveSSHOptions(effectiveOpts); err != nil {
+			return nil, err
+		}
+	}
+	return cloned, nil
+}
+
+func reserveOpenSSHAliases(aliases map[string]string, item OpenSSHHost) error {
+	if err := ValidateNodeAliases(item.Host.Alias); err != nil {
+		return err
+	}
+	checkList := func(list []string) error {
+		for _, alias := range list {
+			if alias == "" {
+				continue
+			}
+			if err := ValidateNodeAlias(alias); err != nil {
+				return err
+			}
+			if existingNodeID, exists := aliases[alias]; exists && existingNodeID != item.Name {
+				return fmt.Errorf("alias %q is already assigned to node %q", alias, existingNodeID)
+			}
+		}
+		return nil
+	}
+	if err := checkList(item.Node.Alias); err != nil {
+		return err
+	}
+	if err := checkList(item.Host.Alias); err != nil {
+		return err
+	}
 	for _, alias := range item.Node.Alias {
+		if alias != "" {
+			aliases[alias] = item.Name
+		}
+	}
+	for _, alias := range item.Host.Alias {
 		if alias != "" {
 			aliases[alias] = item.Name
 		}
@@ -1029,6 +1492,10 @@ func findImportedProxyByConnection(cfg *Configuration, hop string) (string, bool
 	if err != nil {
 		return "", false
 	}
+	targetEp, epErr := ssh.NewEndpoint(hostName, int(port))
+	if epErr != nil {
+		return "", false
+	}
 	candidates := make([]string, 0)
 	for _, nodeID := range cfg.Nodes.Keys() {
 		node, exists := cfg.Nodes.Get(nodeID)
@@ -1037,10 +1504,18 @@ func findImportedProxyByConnection(cfg *Configuration, hop string) (string, bool
 		}
 		host, hostExists := cfg.Hosts.Get(node.HostRef)
 		identity, identityExists := cfg.Identities.Get(node.IdentityRef)
-		if !hostExists || !identityExists || host.Address != hostName {
+		if !hostExists || !identityExists {
 			continue
 		}
-		if port != 0 && normalizedHostPort(host.Port) != normalizedHostPort(port) {
+		hostEp, hErr := ssh.NewEndpoint(host.Address, int(host.Port))
+		if hErr != nil {
+			continue
+		}
+		if port != 0 {
+			if !hostEp.Equal(targetEp) {
+				continue
+			}
+		} else if !hostEp.HostEqual(targetEp) {
 			continue
 		}
 		if userName != "" && normalizedIdentityUser(identity.User) != userName {
@@ -1084,6 +1559,7 @@ func (r *Repository) UpdateAuthAtVersionContext(ctx context.Context, nodeID, aut
 		if !ok {
 			return fmt.Errorf("resolve node %q for auth update: %w", nodeID, ErrIdentityNotFound)
 		}
+		identity = cloneIdentity(identity)
 		changed := false
 		if password != "" && identity.Password != password {
 			identity.Password = password
@@ -1103,6 +1579,7 @@ func (r *Repository) UpdateAuthAtVersionContext(ctx context.Context, nodeID, aut
 		if countNodeReferences(cfg, func(candidate models.Node) bool {
 			return candidate.IdentityRef == node.IdentityRef
 		}) > 1 {
+			node = cloneNode(node)
 			node.IdentityRef = privateIdentityReference(cfg, nodeID)
 			cfg.Nodes.Set(nodeID, node)
 		}
@@ -1137,6 +1614,7 @@ func (r *Repository) UpdateSudoAtVersionContext(ctx context.Context, nodeID, sud
 		if !ok {
 			return fmt.Errorf("resolve node %q for sudo update: %w", nodeID, ErrNodeNotFound)
 		}
+		node = cloneNode(node)
 		changed := false
 		if mode != "" && node.SudoMode != mode {
 			node.SudoMode = mode
@@ -1165,7 +1643,8 @@ func (r *Repository) UpdateSudoAtVersionContext(ctx context.Context, nodeID, sud
 }
 
 func (r *Repository) Resolve(nodeID string) (models.Node, models.Host, models.Identity, error) {
-	return r.connectionProvider(nodeID).Resolve(nodeID)
+	provider, _ := r.connectionProviderWithProvenance(nodeID)
+	return provider.Resolve(nodeID)
 }
 
 func (r *Repository) GetNode(nodeID string) (models.Node, bool) {
@@ -1197,11 +1676,10 @@ func (r *Repository) Find(input string) string {
 }
 
 func (r *Repository) ResolveSelector(input string) (string, error) {
-	nodeID, err := r.provider.ResolveSelector(input)
-	if err != nil || nodeID != "" || r.openSSHErr == nil {
-		return nodeID, err
+	if r == nil || r.provider == nil {
+		return "", nil
 	}
-	return "", fmt.Errorf("resolve openssh selector %q: %w", input, r.openSSHErr)
+	return r.provider.ResolveSelector(input)
 }
 
 func (r *Repository) FindAlias(alias string) string {
@@ -1233,36 +1711,462 @@ func (r *Repository) GetOpenSSHParser() *OpenSSHParser {
 	return r.provider.GetOpenSSHParser()
 }
 
-// Frozen exposes an immutable read-only view, retaining OpenSSH diagnostics
-// without exposing Repository's durable mutation interfaces to the caller.
+// Frozen exposes an immutable read-only view, retaining OpenSSH parser/alias
+// inspection without exposing Repository's durable mutation interfaces to the caller.
 func (r *Repository) Frozen() ConfigProvider {
-	return &frozenRepository{ConfigProvider: r.provider.Frozen(), openSSHErr: r.openSSHErr}
+	return &frozenRepository{ConfigProvider: r.provider.Frozen()}
 }
 
 type frozenRepository struct {
 	ConfigProvider
-	openSSHErr error
 }
 
-func (r *frozenRepository) ResolveSelector(input string) (string, error) {
-	nodeID, err := r.ConfigProvider.ResolveSelector(input)
-	if err != nil || nodeID != "" || r.openSSHErr == nil {
-		return nodeID, err
+func (r *frozenRepository) GetOpenSSHParser() *OpenSSHParser {
+	if r == nil || r.ConfigProvider == nil {
+		return nil
 	}
-	return "", fmt.Errorf("resolve openssh selector %q: %w", input, r.openSSHErr)
+	if src, ok := r.ConfigProvider.(openSSHParserSource); ok {
+		return src.GetOpenSSHParser()
+	}
+	return nil
+}
+
+func (r *frozenRepository) snapshotWithOrigins() (*Configuration, map[string]OpenSSHOrigin) {
+	if r == nil || r.ConfigProvider == nil {
+		return cloneConfiguration(nil), nil
+	}
+	if src, ok := r.ConfigProvider.(interface {
+		snapshotWithOrigins() (*Configuration, map[string]OpenSSHOrigin)
+	}); ok {
+		return src.snapshotWithOrigins()
+	}
+	return r.Snapshot(), nil
+}
+
+func (r *frozenRepository) NodeOpenSSHOrigin(nodeID string) OpenSSHOrigin {
+	if r == nil || r.ConfigProvider == nil {
+		return OpenSSHOrigin{}
+	}
+	if store, ok := r.ConfigProvider.(interface{ NodeOpenSSHOrigin(string) OpenSSHOrigin }); ok {
+		return store.NodeOpenSSHOrigin(nodeID)
+	}
+	return OpenSSHOrigin{
+		Alias:         r.NodeOpenSSHAlias(nodeID),
+		CanonicalHost: r.NodeCanonicalHost(nodeID),
+	}
+}
+
+func (r *frozenRepository) NodeOpenSSHAlias(nodeID string) string {
+	if r == nil || r.ConfigProvider == nil {
+		return ""
+	}
+	if store, ok := r.ConfigProvider.(interface{ NodeOpenSSHAlias(string) string }); ok {
+		return store.NodeOpenSSHAlias(nodeID)
+	}
+	return ""
+}
+
+func (r *frozenRepository) ResolveConnectionWithOrigin(nodeID, originalHost string) (ConnectionSnapshot, error) {
+	if r == nil || r.ConfigProvider == nil {
+		return ConnectionSnapshot{}, fmt.Errorf("configuration repository is nil")
+	}
+	if src, ok := r.ConfigProvider.(interface {
+		ResolveConnectionWithOrigin(string, string) (ConnectionSnapshot, error)
+	}); ok {
+		return src.ResolveConnectionWithOrigin(nodeID, originalHost)
+	}
+	return r.ResolveConnection(nodeID)
+}
+
+func (r *frozenRepository) NodeCanonicalHost(nodeID string) string {
+	if r == nil || r.ConfigProvider == nil {
+		return ""
+	}
+	if store, ok := r.ConfigProvider.(interface{ NodeCanonicalHost(string) string }); ok {
+		return store.NodeCanonicalHost(nodeID)
+	}
+	return ""
+}
+
+func (r *frozenRepository) GetOpenSSHOptions(alias string) (*ssh.Options, error) {
+	if r == nil || r.ConfigProvider == nil {
+		return nil, nil
+	}
+	if src, ok := r.ConfigProvider.(interface {
+		GetOpenSSHOptions(string) (*ssh.Options, error)
+	}); ok {
+		return src.GetOpenSSHOptions(alias)
+	}
+	return nil, nil
+}
+
+func (r *frozenRepository) GetOpenSSHControl(alias string) (*ssh.ControlConfig, error) {
+	if r == nil || r.ConfigProvider == nil {
+		return nil, nil
+	}
+	if src, ok := r.ConfigProvider.(interface {
+		GetOpenSSHControl(string) (*ssh.ControlConfig, error)
+	}); ok {
+		return src.GetOpenSSHControl(alias)
+	}
+	return nil, nil
+}
+
+func validateRepositoryConfiguration(cfg *Configuration) error {
+	if err := validateConfiguration(cfg); err != nil {
+		return err
+	}
+	if cfg.Nodes != nil {
+		nodeIDs := cfg.Nodes.Keys()
+		slices.Sort(nodeIDs)
+		for _, nodeID := range nodeIDs {
+			node, ok := cfg.Nodes.Get(nodeID)
+			if !ok {
+				continue
+			}
+			if _, err := ssh.ResolveExecution(node.Execution, cfg.Execution); err != nil {
+				return fmt.Errorf("%w: node %q effective execution invalid: %w", ErrSchemaValidation, nodeID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func validateConfiguration(cfg *Configuration) error {
-	for _, nodeID := range cfg.Nodes.Keys() {
+	if cfg == nil {
+		return fmt.Errorf("%w: configuration is nil", ErrSchemaValidation)
+	}
+	if cfg.Execution != nil {
+		if err := cfg.Execution.Validate(); err != nil {
+			return fmt.Errorf("%w: global execution invalid: %w", ErrSchemaValidation, err)
+		}
+	}
+	if cfg.SSHOptions != nil {
+		if err := ValidateSSHOptions(cfg.SSHOptions); err != nil {
+			return fmt.Errorf("%w: global ssh_options invalid: %w", ErrSchemaValidation, err)
+		}
+	}
+	stores, err := validateRepositoryCredentialConfig(cfg)
+	if err != nil {
+		return err
+	}
+	requireConfiguredStore := cfg.SchemaVersion >= 2 || (cfg.Credential != nil && len(cfg.Credential.Stores) > 0)
+	if err := validateConfigurationHosts(cfg); err != nil {
+		return err
+	}
+	if err := validateConfigurationIdentities(cfg, stores, requireConfiguredStore); err != nil {
+		return err
+	}
+	return validateConfigurationNodes(cfg, stores, requireConfiguredStore)
+}
+
+func validateRepositoryCredentialConfig(cfg *Configuration) (map[string]StoreConfig, error) {
+	if cfg.Credential == nil {
+		return nil, nil
+	}
+	if cfg.SchemaVersion >= 2 {
+		if err := validateCredentialConfig(cfg.Credential); err != nil {
+			return nil, err
+		}
+		return cfg.Credential.Stores, nil
+	}
+	switch cfg.Credential.RememberPrompted {
+	case "", "ask", "always", "never":
+	default:
+		return nil, fmt.Errorf("%w: invalid remember_prompted value %q (must be ask, always, or never)",
+			ErrSchemaValidation, cfg.Credential.RememberPrompted)
+	}
+	for storeID, storeCfg := range cfg.Credential.Stores {
+		if strings.TrimSpace(storeID) == "" {
+			return nil, fmt.Errorf("%w: storeID cannot be empty", ErrSchemaValidation)
+		}
+		if strings.ContainsAny(storeID, "/\\ \t\r\n\x00") {
+			return nil, fmt.Errorf("%w: storeID %q contains invalid characters", ErrSchemaValidation, storeID)
+		}
+		if storeCfg.Type == StoreTypeEncryptedFile {
+			if err := validateFileStoreIdentity(storeID, storeCfg); err != nil {
+				return nil, err
+			}
+		}
+		if storeCfg.Type == StoreTypeHelper && storeCfg.Command != "" {
+			if strings.ContainsAny(storeCfg.Command, ";|&`$\n") {
+				return nil, fmt.Errorf("%w: helper store %q command contains forbidden shell characters",
+					ErrSchemaValidation, storeID)
+			}
+		}
+		if storeCfg.Timeout < 0 {
+			return nil, fmt.Errorf("%w: store %q timeout cannot be negative", ErrSchemaValidation, storeID)
+		}
+		if storeCfg.CacheTTL < 0 {
+			return nil, fmt.Errorf("%w: store %q cache_ttl cannot be negative", ErrSchemaValidation, storeID)
+		}
+	}
+	return cfg.Credential.Stores, nil
+}
+
+func validateConfigurationHosts(cfg *Configuration) error {
+	if cfg.Hosts == nil {
+		return nil
+	}
+	hostNames := cfg.Hosts.Keys()
+	slices.Sort(hostNames)
+	for _, hostName := range hostNames {
+		host, ok := cfg.Hosts.Get(hostName)
+		if !ok {
+			continue
+		}
+		if err := ValidateConcreteHostAddress(host.Address); err != nil {
+			return fmt.Errorf("%w: host %q address invalid: %w", ErrSchemaValidation, hostName, err)
+		}
+		if err := ValidateNodeAliases(host.Alias); err != nil {
+			return fmt.Errorf("%w: host %q alias invalid: %w", ErrSchemaValidation, hostName, err)
+		}
+	}
+	return nil
+}
+
+func validateConfigurationIdentities(cfg *Configuration, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	if cfg.Identities == nil {
+		return nil
+	}
+	idNames := cfg.Identities.Keys()
+	slices.Sort(idNames)
+	for _, idName := range idNames {
+		id, ok := cfg.Identities.Get(idName)
+		if !ok {
+			continue
+		}
+		if err := validateConfigurationIdentity(cfg.SchemaVersion, idName, id, stores, requireConfiguredStore); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateConfigurationIdentity(schemaVersion int, idName string, id models.Identity, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	if id.LoginPasswordRef != nil {
+		if err := validateConfiguredRef(*id.LoginPasswordRef, stores); err != nil {
+			return fmt.Errorf("%w: identity %q login_password_ref invalid: %w", ErrSchemaValidation, idName, err)
+		}
+		if requireConfiguredStore && !id.LoginPasswordRef.IsEmpty() {
+			if _, ok := stores[id.LoginPasswordRef.StoreID]; !ok {
+				return fmt.Errorf("%w: identity %q login_password_ref store %q not configured", ErrSchemaValidation, idName, id.LoginPasswordRef.StoreID)
+			}
+		}
+	}
+	if id.PassphraseRef != nil {
+		if err := validateConfiguredRef(*id.PassphraseRef, stores); err != nil {
+			return fmt.Errorf("%w: identity %q passphrase_ref invalid: %w", ErrSchemaValidation, idName, err)
+		}
+		if !id.PassphraseRef.IsEmpty() {
+			if requireConfiguredStore {
+				if _, ok := stores[id.PassphraseRef.StoreID]; !ok {
+					return fmt.Errorf("%w: identity %q passphrase_ref store %q not configured", ErrSchemaValidation, idName, id.PassphraseRef.StoreID)
+				}
+			}
+			if schemaVersion >= 2 && strings.TrimSpace(id.KeyFingerprint) == "" {
+				return fmt.Errorf("%w: identity %q with passphrase_ref must specify key_fingerprint", ErrSchemaValidation, idName)
+			}
+		}
+	}
+	if id.KeyFingerprint != "" && hasInvalidKeyFingerprintChars(id.KeyFingerprint) {
+		return fmt.Errorf("%w: identity %q has invalid key_fingerprint %q", ErrSchemaValidation, idName, id.KeyFingerprint)
+	}
+	if id.OTP != nil {
+		if err := validateConfigurationOTP(idName, id.OTP, stores, requireConfiguredStore); err != nil {
+			return err
+		}
+	}
+	if id.KeyboardInteractive != nil {
+		if err := validateConfigurationKeyboardInteractive(idName, id.KeyboardInteractive, stores, requireConfiguredStore); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateConfigurationOTP(idName string, otp *models.OTPConfig, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	hasRef := otp.TOTPSecretRef != nil && !otp.TOTPSecretRef.IsEmpty()
+	hasCmd := strings.TrimSpace(otp.Command) != ""
+	if hasRef && hasCmd {
+		return fmt.Errorf("%w: identity %q otp cannot specify both totp_secret_ref and command (mutually exclusive)", ErrSchemaValidation, idName)
+	}
+	if !hasRef && !hasCmd {
+		return fmt.Errorf("%w: identity %q otp must specify either totp_secret_ref or command", ErrSchemaValidation, idName)
+	}
+	if hasRef {
+		if err := validateConfiguredRef(*otp.TOTPSecretRef, stores); err != nil {
+			return fmt.Errorf("%w: identity %q otp totp_secret_ref invalid: %w", ErrSchemaValidation, idName, err)
+		}
+		if requireConfiguredStore {
+			if _, ok := stores[otp.TOTPSecretRef.StoreID]; !ok {
+				return fmt.Errorf("%w: identity %q otp totp_secret_ref store %q not configured", ErrSchemaValidation, idName, otp.TOTPSecretRef.StoreID)
+			}
+		}
+	}
+	if hasCmd && strings.ContainsAny(otp.Command, ";|&`$\n") {
+		return fmt.Errorf("%w: identity %q otp command contains forbidden shell characters", ErrSchemaValidation, idName)
+	}
+	if strings.TrimSpace(otp.PromptPattern) != "" {
+		if _, err := regexp.Compile(otp.PromptPattern); err != nil {
+			return fmt.Errorf("%w: identity %q otp prompt_pattern %q invalid regex: %w", ErrSchemaValidation, idName, otp.PromptPattern, err)
+		}
+	}
+	if otp.Timeout < 0 {
+		return fmt.Errorf("%w: identity %q otp timeout cannot be negative", ErrSchemaValidation, idName)
+	}
+	return nil
+}
+
+func validateConfigurationKeyboardInteractive(idName string, ki *models.KeyboardInteractiveConfig, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	seenNames := make(map[string]int)
+	for idx, rule := range ki.Rules {
+		ruleDesc := fmt.Sprintf("rule %d", idx+1)
+		if rule.Name != "" {
+			ruleDesc = fmt.Sprintf("rule %d (%q)", idx+1, rule.Name)
+			if prevIdx, exists := seenNames[rule.Name]; exists {
+				return fmt.Errorf("%w: identity %q keyboard_interactive has duplicate rule name %q in rules %d and %d", ErrSchemaValidation, idName, rule.Name, prevIdx, idx+1)
+			}
+			seenNames[rule.Name] = idx + 1
+		}
+		if strings.TrimSpace(rule.PromptPattern) == "" {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s prompt_pattern cannot be empty", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if _, err := regexp.Compile(rule.PromptPattern); err != nil {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s prompt_pattern %q invalid regex: %w", ErrSchemaValidation, idName, ruleDesc, rule.PromptPattern, err)
+		}
+		if strings.TrimSpace(rule.InstructionPattern) != "" {
+			if _, err := regexp.Compile(rule.InstructionPattern); err != nil {
+				return fmt.Errorf("%w: identity %q keyboard_interactive %s instruction_pattern %q invalid regex: %w", ErrSchemaValidation, idName, ruleDesc, rule.InstructionPattern, err)
+			}
+		}
+		if rule.Timeout < 0 {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s timeout cannot be negative", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if err := validateConfigurationChallengeRuleSource(idName, ruleDesc, rule, stores, requireConfiguredStore); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateConfigurationChallengeRuleSource(idName, ruleDesc string, rule models.ChallengeRule, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	switch rule.Source {
+	case models.ChallengeSourceOTP, models.ChallengeSourceLoginPassword:
+		return validateNoSecretRefOrCommand(idName, ruleDesc, string(rule.Source), rule)
+	case models.ChallengeSourceSecret:
+		if strings.TrimSpace(rule.Name) == "" {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s with source \"secret\" must specify non-empty name", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if rule.SecretRef == nil || rule.SecretRef.IsEmpty() {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s with source \"secret\" must specify secret_ref", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if strings.TrimSpace(rule.Command) != "" {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s with source \"secret\" cannot specify command", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if err := validateConfiguredRef(*rule.SecretRef, stores); err != nil {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s secret_ref invalid: %w", ErrSchemaValidation, idName, ruleDesc, err)
+		}
+		if requireConfiguredStore {
+			if _, ok := stores[rule.SecretRef.StoreID]; !ok {
+				return fmt.Errorf("%w: identity %q keyboard_interactive %s secret_ref store %q not configured", ErrSchemaValidation, idName, ruleDesc, rule.SecretRef.StoreID)
+			}
+		}
+	case models.ChallengeSourceCommand:
+		if rule.SecretRef != nil && !rule.SecretRef.IsEmpty() {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s with source \"command\" cannot specify secret_ref", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if strings.TrimSpace(rule.Command) == "" {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s with source \"command\" must specify non-empty command", ErrSchemaValidation, idName, ruleDesc)
+		}
+		if strings.ContainsAny(rule.Command, ";|&`$\n") {
+			return fmt.Errorf("%w: identity %q keyboard_interactive %s command contains forbidden shell characters", ErrSchemaValidation, idName, ruleDesc)
+		}
+	default:
+		return fmt.Errorf("%w: identity %q keyboard_interactive %s has unknown source %q", ErrSchemaValidation, idName, ruleDesc, rule.Source)
+	}
+	return nil
+}
+
+func validateConfigurationNodes(cfg *Configuration, stores map[string]StoreConfig, requireConfiguredStore bool) error {
+	if cfg.Nodes == nil {
+		return nil
+	}
+	nodeIDs := cfg.Nodes.Keys()
+	slices.Sort(nodeIDs)
+	for _, nodeID := range nodeIDs {
 		node, ok := cfg.Nodes.Get(nodeID)
 		if !ok {
 			continue
 		}
-		if _, ok := cfg.Hosts.Get(node.HostRef); !ok {
-			return fmt.Errorf("node %q host ref %q: %w", nodeID, node.HostRef, ErrHostNotFound)
+		if err := validateConfigurationNode(cfg, stores, requireConfiguredStore, nodeID, node); err != nil {
+			return err
 		}
-		if _, ok := cfg.Identities.Get(node.IdentityRef); !ok {
-			return fmt.Errorf("node %q identity ref %q: %w", nodeID, node.IdentityRef, ErrIdentityNotFound)
+	}
+	return nil
+}
+
+func validateConfigurationNode(cfg *Configuration, stores map[string]StoreConfig, requireConfiguredStore bool, nodeID string, node models.Node) error {
+	if err := ValidateNodeID(nodeID); err != nil {
+		return fmt.Errorf("%w: node %q name invalid: %w", ErrSchemaValidation, nodeID, err)
+	}
+	if err := ValidateNodeAliases(node.Alias); err != nil {
+		return fmt.Errorf("%w: node %q alias invalid: %w", ErrSchemaValidation, nodeID, err)
+	}
+	if err := validateConfigurationNodeRefs(cfg, stores, requireConfiguredStore, nodeID, node); err != nil {
+		return err
+	}
+	return validateConfigurationNodeOptions(cfg, nodeID, node)
+}
+
+func validateConfigurationNodeRefs(cfg *Configuration, stores map[string]StoreConfig, requireConfiguredStore bool, nodeID string, node models.Node) error {
+	if strings.TrimSpace(node.HostRef) == "" {
+		return fmt.Errorf("%w: node %q host_ref cannot be empty: %w", ErrSchemaValidation, nodeID, ErrHostNotFound)
+	}
+	if cfg.Hosts == nil {
+		return fmt.Errorf("%w: node %q host ref %q: %w", ErrSchemaValidation, nodeID, node.HostRef, ErrHostNotFound)
+	}
+	if _, ok := cfg.Hosts.Get(node.HostRef); !ok {
+		return fmt.Errorf("%w: node %q host ref %q: %w", ErrSchemaValidation, nodeID, node.HostRef, ErrHostNotFound)
+	}
+	if strings.TrimSpace(node.IdentityRef) == "" {
+		return fmt.Errorf("%w: node %q identity_ref cannot be empty: %w", ErrSchemaValidation, nodeID, ErrIdentityNotFound)
+	}
+	if cfg.Identities == nil {
+		return fmt.Errorf("%w: node %q identity ref %q: %w", ErrSchemaValidation, nodeID, node.IdentityRef, ErrIdentityNotFound)
+	}
+	if _, ok := cfg.Identities.Get(node.IdentityRef); !ok {
+		return fmt.Errorf("%w: node %q identity ref %q: %w", ErrSchemaValidation, nodeID, node.IdentityRef, ErrIdentityNotFound)
+	}
+	if node.PrivilegePasswordRef != nil {
+		if err := validateConfiguredRef(*node.PrivilegePasswordRef, stores); err != nil {
+			return fmt.Errorf("%w: node %q privilege_password_ref invalid: %w", ErrSchemaValidation, nodeID, err)
+		}
+		if requireConfiguredStore && !node.PrivilegePasswordRef.IsEmpty() {
+			if _, ok := stores[node.PrivilegePasswordRef.StoreID]; !ok {
+				return fmt.Errorf("%w: node %q privilege_password_ref store %q not configured", ErrSchemaValidation, nodeID, node.PrivilegePasswordRef.StoreID)
+			}
+		}
+	}
+	return nil
+}
+
+func validateConfigurationNodeOptions(cfg *Configuration, nodeID string, node models.Node) error {
+	if node.Execution != nil {
+		if err := node.Execution.Validate(); err != nil {
+			return fmt.Errorf("%w: node %q execution invalid: %w", ErrSchemaValidation, nodeID, err)
+		}
+	}
+	if node.SSHOptions != nil {
+		if err := ValidateSSHOptions(node.SSHOptions); err != nil {
+			return fmt.Errorf("%w: node %q ssh_options invalid: %w", ErrSchemaValidation, nodeID, err)
+		}
+	}
+	if effectiveOpts, err := ssh.ResolveOptions(node.SSHOptions, cfg.SSHOptions); err != nil {
+		return fmt.Errorf("%w: node %q effective ssh_options invalid: %w", ErrSchemaValidation, nodeID, err)
+	} else if effectiveOpts != nil {
+		if err := ValidateEffectiveSSHOptions(effectiveOpts); err != nil {
+			return fmt.Errorf("%w: node %q effective ssh_options invalid: %w", ErrSchemaValidation, nodeID, err)
 		}
 	}
 	return nil
@@ -1393,11 +2297,13 @@ func updateNodeAuthCredentialRef(
 	if !ok {
 		return "", fmt.Errorf("resolve identity %q for node %q: %w", node.IdentityRef, nodeID, ErrIdentityNotFound)
 	}
+	identity = cloneIdentity(identity)
 
 	// 检查是否共享：若有多个节点引用该 Identity，分裂出私有副本
 	if countNodeReferences(cfg, func(candidate models.Node) bool {
 		return candidate.IdentityRef == node.IdentityRef
 	}) > 1 {
+		node = cloneNode(node)
 		node.IdentityRef = privateIdentityReference(cfg, nodeID)
 		cfg.Nodes.Set(nodeID, node)
 	}
@@ -1441,6 +2347,7 @@ func updateNodeSudoCredentialRef(
 		}
 	}
 
+	node = cloneNode(node)
 	node.PrivilegePasswordRef = newRef.Clone()
 	node.SuPwd = ""
 	cfg.Nodes.Set(nodeID, node)
@@ -1485,6 +2392,7 @@ func (r *Repository) updateIdentityCredentialRefAtVersionContext(ctx context.Con
 		if !ok {
 			return fmt.Errorf("resolve identity %q for credential update: %w", identityID, ErrIdentityNotFound)
 		}
+		identity = cloneIdentity(identity)
 
 		currentVer, verErr := identityEntityVersion(cfg, identityID)
 		if verErr != nil {
@@ -1606,11 +2514,16 @@ func (r *Repository) CheckRefUnreferenced(ctx context.Context, ref credential.Re
 	if ref.IsEmpty() {
 		return true, nil
 	}
+	if ctx == nil {
+		return false, fmt.Errorf("configuration ref check context is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
-	r.commitMu.Lock()
+	if err := r.lockCommit(ctx); err != nil {
+		return false, err
+	}
 	defer r.commitMu.Unlock()
 
 	// 1. 从持久化存储重新加载最新权威配置
@@ -1703,14 +2616,22 @@ func applyIdentityCredentialRefKind(identity *models.Identity, kind credential.K
 	case credential.KindLoginPassword:
 		identity.LoginPasswordRef = newRef.Clone()
 		identity.Password = ""
-		if newRef != nil && !newRef.IsEmpty() && identity.AuthType != "keyboard-interactive" && identity.AuthType != "otp" {
+		if newRef != nil && !newRef.IsEmpty() && !IsHybridAuthType(identity.AuthType) {
 			identity.AuthType = "password"
+			identity.KeyPath = ""
+			identity.KeyFingerprint = ""
+			identity.Passphrase = ""
+			identity.PassphraseRef = nil
 		}
 	case credential.KindPassphrase:
 		identity.PassphraseRef = newRef.Clone()
 		identity.Passphrase = ""
-		if newRef != nil && !newRef.IsEmpty() && identity.AuthType != "keyboard-interactive" && identity.AuthType != "otp" {
+		if newRef == nil || newRef.IsEmpty() {
+			identity.KeyFingerprint = ""
+		} else if !IsHybridAuthType(identity.AuthType) {
 			identity.AuthType = "key"
+			identity.Password = ""
+			identity.LoginPasswordRef = nil
 		}
 	case credential.KindTOTPSecret:
 		return applyIdentityTOTPSecretRef(identity, newRef)
@@ -1773,8 +2694,15 @@ func applyIdentityAuthModifications(identity *models.Identity, keyPath, authType
 	if authType != "" {
 		identity.AuthType = authType
 	}
-	if clearKeyPath {
+	if clearKeyPath || authType == "password" {
 		identity.KeyPath = ""
+		identity.KeyFingerprint = ""
+		identity.Passphrase = ""
+		identity.PassphraseRef = nil
+	}
+	if authType == "key" {
+		identity.Password = ""
+		identity.LoginPasswordRef = nil
 	}
 	if clearLegacyLoginPassword {
 		identity.Password = ""
@@ -1869,10 +2797,15 @@ func confirmIdentityRefDurable(diskCfg *Configuration, target credential.Target,
 
 // ConfirmRefDurable 从底层权威持久化存储重新检查指定 target 的凭据引用是否已持久化生效（Durable）。
 func (r *Repository) ConfirmRefDurable(ctx context.Context, target credential.Target, ref *credential.Ref) (bool, error) {
+	if ctx == nil {
+		return false, fmt.Errorf("configuration durability check context is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	r.commitMu.Lock()
+	if err := r.lockCommit(ctx); err != nil {
+		return false, err
+	}
 	defer r.commitMu.Unlock()
 
 	// 1. 先从底层权威存储读取最新配置并比对引用
@@ -1967,8 +2900,15 @@ func applyIdentityCredentialMetadata(identity *models.Identity, target credentia
 	if target.AuthType != "" {
 		identity.AuthType = target.AuthType
 	}
-	if target.ClearKeyPath {
+	if target.ClearKeyPath || target.AuthType == "password" {
 		identity.KeyPath = ""
+		identity.KeyFingerprint = ""
+		identity.Passphrase = ""
+		identity.PassphraseRef = nil
+	}
+	if target.AuthType == "key" {
+		identity.Password = ""
+		identity.LoginPasswordRef = nil
 	}
 	if target.ClearLegacyLoginPassword {
 		identity.Password = ""
@@ -1980,11 +2920,12 @@ func applyIdentityCredentialMetadata(identity *models.Identity, target credentia
 
 func updateNodeAuthCredentialTarget(cfg *Configuration, target credential.Target, expectedVersion string, newRef *credential.Ref) (string, error) {
 	version, err := updateNodeAuthCredentialRef(cfg, target.NodeID, expectedVersion, target.Kind, newRef, target.KeyPath, target.AuthType, target.ClearKeyPath, target.ClearLegacyLoginPassword, target.ClearLegacyPassphrase, target.RuleName)
-	if err != nil || target.KeyFingerprint == "" {
+	if err != nil || target.KeyFingerprint == "" || target.ClearKeyPath || target.AuthType == "password" {
 		return version, err
 	}
 	node, _ := cfg.Nodes.Get(target.NodeID)
 	identity, _ := cfg.Identities.Get(node.IdentityRef)
+	identity = cloneIdentity(identity)
 	identity.KeyFingerprint = target.KeyFingerprint
 	cfg.Identities.Set(node.IdentityRef, identity)
 	next, err := nodeAuthVersion(cfg, target.NodeID)

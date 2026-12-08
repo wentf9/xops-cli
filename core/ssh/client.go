@@ -19,25 +19,38 @@ import (
 )
 
 type Client struct {
-	environment        Environment
-	sshClient          *ssh.Client
-	rootConn           net.Conn
-	cfgMu              sync.RWMutex
-	probeMu            sync.Mutex
-	probeCache         *executionProbeCache
-	sudoMu             sync.Mutex
-	connCfg            ConnectionConfig
-	provider           ConnectionProvider
-	resolver           SecretResolver
-	prompter           SecretPrompter
-	recorder           CredentialRecorder
-	connectorPattern   string         // Connector 全局级密码提示正则，当节点级为空时回落到此字段
-	promptRegex        *regexp.Regexp // 缓存预编译好的正则
-	sudoPromptFallback *regexp.Regexp // Immutable, valid explicit node/global pattern only; never the implicit default.
-	logger             logger.DebugLogger
-	diagnostics        logger.DiagnosticObserver // Immutable; connector owns its lifetime.
-	handshakeTimeout   time.Duration
-	interactionTimeout time.Duration
+	environment            Environment
+	sshClient              *ssh.Client
+	rootConn               net.Conn
+	pooled                 *PooledClient
+	cfgMu                  sync.RWMutex
+	probeMu                sync.Mutex
+	probeCache             *executionProbeCache
+	sudoMu                 sync.Mutex
+	connCfg                ConnectionConfig
+	provider               ConnectionProvider
+	controlProvider        ControlProvider
+	resolver               SecretResolver
+	prompter               SecretPrompter
+	recorder               CredentialRecorder
+	connectorPattern       string         // Connector 全局级密码提示正则，当节点级为空时回落到此字段
+	promptRegex            *regexp.Regexp // 缓存预编译好的正则
+	sudoPromptFallback     *regexp.Regexp // Immutable, valid explicit node/global pattern only; never the implicit default.
+	logger                 logger.DebugLogger
+	diagnostics            logger.DiagnosticObserver // Immutable; connector owns its lifetime.
+	handshakeTimeout       time.Duration
+	interactionTimeout     time.Duration
+	muxSocketPath          string
+	muxExpectedUID         uint32
+	activeMu               sync.Mutex
+	activeSeq              uint64
+	activeSessions         map[uint64]string
+	activeAgentLeases      map[*agentForwardLease]struct{}
+	activeForwardListeners map[string]struct{}
+	activeForwardConns     map[string]int
+	transportOnce          sync.Once
+	transportDone          chan struct{}
+	transportErr           error
 }
 
 type compatSecretResolver struct {
@@ -186,7 +199,40 @@ func (c *Client) Interrupt() error {
 	if c == nil {
 		return nil
 	}
-	return interruptSSHTransport(c.rootConn, c.sshClient)
+	var batch *evictionBatch
+	if c.pooled != nil && c.pooled.pool != nil {
+		batch = c.pooled.pool.detachActiveForInterrupt(c.pooled, c.rootConn)
+	} else if c.pooled != nil {
+		c.pooled.triggerEvictHook()
+	}
+	if batch != nil {
+		defer batch.release()
+	}
+	var sshClient *ssh.Client
+	if c.sshClient != nil && c.sshClient.Conn != nil {
+		sshClient = c.sshClient
+	}
+	// Abort the physical root transport FIRST so a write-wedged bastion
+	// unblocks before closing multiplexed child channels.
+	err := interruptSSHTransport(c.rootConn, sshClient)
+	if batch != nil {
+		if batch.dead != nil && batch.dead != c.pooled {
+			_ = batch.dead.closeSelf()
+		}
+		for _, child := range batch.descendants {
+			if child == nil || child == c.pooled {
+				continue
+			}
+			_ = child.closeSelf()
+		}
+		for _, child := range batch.retiredDescendants {
+			if child == nil || child == c.pooled {
+				continue
+			}
+			_ = child.closeSelf()
+		}
+	}
+	return err
 }
 
 func interruptSSHTransport(root net.Conn, client *ssh.Client) error {
@@ -206,7 +252,29 @@ func interruptSSHTransport(root net.Conn, client *ssh.Client) error {
 }
 
 func (c *Client) Close() error {
-	return closeResource(c.sshClient, "SSH transport")
+	if c == nil {
+		return nil
+	}
+	var batch *evictionBatch
+	if c.pooled != nil && c.pooled.pool != nil {
+		batch = c.pooled.pool.detachActiveForEvict(c.pooled)
+	} else if c.pooled != nil {
+		c.pooled.triggerEvictHook()
+	}
+	if batch != nil {
+		defer batch.release()
+	}
+	var closeErr error
+	if c.sshClient != nil && c.sshClient.Conn != nil {
+		closeErr = closeResource(c.sshClient, "SSH transport")
+	} else if c.pooled != nil {
+		closeErr = c.pooled.closeHopTransport()
+	}
+	if batch != nil {
+		batch.closeDescendants()
+	}
+	c.releaseAllAgentLeases()
+	return closeErr
 }
 
 // Config returns a snapshot of the node configuration. Mutating the returned
@@ -220,31 +288,19 @@ func (c *Client) Config() *ClientConfig {
 	return &cfg
 }
 
+// IsMultiplexed reports whether the client operates over a multiplexed control proxy socket.
+func (c *Client) IsMultiplexed() bool {
+	return c != nil && c.muxSocketPath != ""
+}
+
 func (c *Client) configSnapshot() (ClientConfig, bool) {
 	if c == nil {
 		return ClientConfig{}, false
 	}
 	c.cfgMu.RLock()
-	defer c.cfgMu.RUnlock()
-	return ClientConfig{
-		KeyRef:                c.connCfg.KeyRef,
-		TrustVersion:          c.connCfg.TrustVersion,
-		NodeID:                c.connCfg.NodeID,
-		Address:               c.connCfg.Address,
-		Port:                  c.connCfg.Port,
-		User:                  c.connCfg.User,
-		AuthType:              c.connCfg.AuthType,
-		KeyPath:               c.connCfg.KeyPath,
-		AuthUpdateToken:       c.connCfg.AuthUpdateToken,
-		SudoMode:              c.connCfg.SudoMode,
-		SudoUpdateToken:       c.connCfg.SudoUpdateToken,
-		ProxyJump:             c.connCfg.ProxyJump,
-		OriginalProxyJump:     c.connCfg.OriginalProxyJump,
-		HasOriginalProxyJump:  c.connCfg.HasOriginalProxyJump,
-		PasswordPromptPattern: c.connCfg.PasswordPromptPattern,
-		Execution:             c.connCfg.Execution.Clone(),
-		Options:               c.connCfg.Options.Clone(),
-	}, true
+	connCfg := c.connCfg
+	c.cfgMu.RUnlock()
+	return *connCfg.toClientConfig(), true
 }
 
 // ConnectionConfig returns a copy of the live connection configuration.
@@ -271,6 +327,104 @@ func (c *Client) Execution() *ExecutionConfig {
 	c.cfgMu.RLock()
 	defer c.cfgMu.RUnlock()
 	return c.connCfg.Execution.Clone()
+}
+
+// SetExecution updates the client's effective execution configuration (and its
+// pooled snapshot, if pooled) after caller-side enrollment probing confirms a node.
+func (c *Client) SetExecution(exec *ExecutionConfig) {
+	if c == nil {
+		return
+	}
+	cloned := exec.Clone()
+	c.cfgMu.Lock()
+	c.connCfg.Execution = cloned
+	c.cfgMu.Unlock()
+	if c.pooled != nil {
+		c.pooled.updateSnapshot(func(snap *ConnectionConfig, pub *ClientConfig) {
+			if snap != nil {
+				snap.Execution = cloned.Clone()
+			}
+			if pub != nil {
+				pub.Execution = cloned.Clone()
+			}
+		})
+	}
+}
+
+// TransportError reports any already-observed fatal transport I/O error on this
+// client without issuing a network probe.
+func (c *Client) TransportError() error {
+	return c.transportError()
+}
+
+// ApplyRecordedAuth synchronizes the client (and its pooled snapshot, if pooled)
+// with newly committed authentication metadata after caller-side confirmation.
+func (c *Client) ApplyRecordedAuth(authToken, keyPath string, keyPaths []string) {
+	if c == nil {
+		return
+	}
+	paths := slices.Clone(keyPaths)
+	c.cfgMu.Lock()
+	if authToken != "" {
+		c.connCfg.AuthUpdateToken = authToken
+	}
+	if keyPath != "" {
+		c.connCfg.KeyPath = keyPath
+	}
+	if len(paths) > 0 {
+		c.connCfg.KeyPaths = slices.Clone(paths)
+	}
+	c.cfgMu.Unlock()
+	if c.pooled != nil {
+		c.pooled.updateSnapshot(func(snap *ConnectionConfig, pub *ClientConfig) {
+			if snap != nil {
+				if authToken != "" {
+					snap.AuthUpdateToken = authToken
+				}
+				if keyPath != "" {
+					snap.KeyPath = keyPath
+				}
+				if len(paths) > 0 {
+					snap.KeyPaths = slices.Clone(paths)
+				}
+			}
+			if pub != nil {
+				if authToken != "" {
+					pub.AuthUpdateToken = authToken
+				}
+				if keyPath != "" {
+					pub.KeyPath = keyPath
+				}
+				if len(paths) > 0 {
+					pub.KeyPaths = slices.Clone(paths)
+				}
+			}
+		})
+	}
+}
+
+// ClearUpdateTokens clears the client's auth/sudo optimistic-concurrency tokens
+// after an uncertain credential persistence write.
+func (c *Client) ClearUpdateTokens() {
+	if c == nil {
+		return
+	}
+	c.cfgMu.Lock()
+	c.connCfg.AuthUpdateToken = ""
+	c.connCfg.SudoUpdateToken = ""
+	c.cfgMu.Unlock()
+	if c.pooled != nil {
+		c.pooled.updateSnapshot(func(snap *ConnectionConfig, pub *ClientConfig) {
+			if snap != nil {
+				snap.AuthUpdateToken = ""
+				snap.SudoUpdateToken = ""
+			}
+			if pub != nil {
+				pub.AuthUpdateToken = ""
+				pub.SudoUpdateToken = ""
+			}
+		})
+	}
 }
 
 // NewTestClient creates a Client for unit testing with the provided connection config.
@@ -463,7 +617,7 @@ func (c *Client) Run(ctx context.Context, cmd string, opts ...RunOption) (string
 		if err != nil {
 			return "", fmt.Errorf("plan Unix execution: %w", err)
 		}
-		return c.runRaw(ctx, plan.Payload(), config)
+		return c.runRaw(ctx, plan.Payload(), config, true)
 	}
 	switch config.Interpreter {
 	case "", InterpreterServer:
@@ -475,28 +629,46 @@ func (c *Client) Run(ctx context.Context, cmd string, opts ...RunOption) (string
 	default:
 		return "", fmt.Errorf("%w: unsupported interpreter %q for Run (only server, bash, sh and configured zsh/fish are supported)", ErrExecutionValidation, config.Interpreter)
 	}
-	return c.runRaw(ctx, payload, config)
+	return c.runRaw(ctx, payload, config, true)
 }
 
 // RunWithoutLogin 执行命令并在非登录 Shell 中运行，避免加载 profile 脚本产生干扰输出
 func (c *Client) RunWithoutLogin(ctx context.Context, cmd string) (string, error) {
-	return c.runWithoutLoginWithConfig(ctx, cmd, c.defaultRunConfig())
+	return c.runWithoutLoginWithConfig(ctx, cmd, c.defaultRunConfig(), true)
 }
 
-func (c *Client) runWithoutLoginWithConfig(ctx context.Context, cmd string, config *RunConfig) (string, error) {
+// RunProbeWithoutLogin executes a background probe or inspection command in a
+// non-login shell without forwarding ssh-agent or sending user session env vars.
+func (c *Client) RunProbeWithoutLogin(ctx context.Context, cmd string) (string, error) {
+	return c.runWithoutLoginWithConfig(ctx, cmd, c.defaultRunConfig(), false)
+}
+
+func (c *Client) runWithoutLoginWithConfig(ctx context.Context, cmd string, config *RunConfig, sendSessionEnv bool) (string, error) {
 	probeCfg := c.probeRunConfig(config)
 	if usesPortableShellAdapter(probeCfg) || probeCfg.Interpreter == InterpreterSh {
-		return c.runRaw(ctx, unixCommandPayload(InterpreterSh, cmd, false, probeCfg.LaunchDialect), probeCfg)
+		return c.runRaw(ctx, unixCommandPayload(InterpreterSh, cmd, false, probeCfg.LaunchDialect), probeCfg, sendSessionEnv)
 	}
-	return c.runRaw(ctx, bashCommandPayload(cmd, false), DefaultRunConfig())
+	return c.runRaw(ctx, bashCommandPayload(cmd, false), DefaultRunConfig(), sendSessionEnv)
 }
 
-func (c *Client) runRaw(ctx context.Context, wrappedCmd string, config *RunConfig) (output string, retErr error) {
+func (c *Client) runRaw(ctx context.Context, wrappedCmd string, config *RunConfig, sendSessionEnv bool) (output string, retErr error) {
 	session, err := c.newSessionContext(ctx)
 	if err != nil {
 		return "", err
 	}
+	releaseAgent := func() {}
+	defer func() { releaseAgent() }()
 	defer func() { retErr = errors.Join(retErr, c.closeSessionBounded(session)) }()
+
+	if sendSessionEnv {
+		releaseAgent, err = c.enableSessionAgentForward(ctx, session)
+		if err != nil {
+			return "", err
+		}
+		if err := c.applySessionEnv(ctx, session); err != nil {
+			return "", err
+		}
+	}
 
 	return c.startWithTimeout(ctx, session, wrappedCmd, config)
 }
@@ -520,7 +692,17 @@ func (c *Client) RunScript(ctx context.Context, scriptContent string, opts ...Ru
 	if err != nil {
 		return "", err
 	}
+	releaseAgent := func() {}
+	defer func() { releaseAgent() }()
 	defer func() { retErr = errors.Join(retErr, c.closeSessionBounded(session)) }()
+
+	releaseAgent, err = c.enableSessionAgentForward(ctx, session)
+	if err != nil {
+		return "", err
+	}
+	if err := c.applySessionEnv(ctx, session); err != nil {
+		return "", err
+	}
 
 	session.Stdin = strings.NewReader(scriptContent)
 
@@ -573,29 +755,69 @@ func (s *streamReader) Close() error {
 
 // RunStream 执行命令并返回流式输出
 func (c *Client) RunStream(ctx context.Context, cmd string) (io.ReadCloser, error) {
+	return c.runStream(ctx, cmd, true)
+}
+
+// RunProbeStream executes an internal monitoring or log inspection command and
+// returns its streaming stdout without forwarding ssh-agent or sending user
+// session environment variables.
+func (c *Client) RunProbeStream(ctx context.Context, cmd string) (io.ReadCloser, error) {
+	return c.runStream(ctx, cmd, false)
+}
+
+func (c *Client) runStream(ctx context.Context, cmd string, sendSessionEnv bool) (io.ReadCloser, error) {
 	session, err := c.newSessionContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	derivedCtx, cancel := context.WithCancel(ctx)
+	releaseAgent := func() {}
+	abortSetup := func(setupErr error) (io.ReadCloser, error) {
+		cancel()
+		closeErr := c.closeSessionBounded(session)
+		releaseAgent()
+		return nil, errors.Join(setupErr, closeErr)
+	}
+
+	if sendSessionEnv {
+		releaseAgent, err = c.enableSessionAgentForward(derivedCtx, session)
+		if err != nil {
+			return abortSetup(err)
+		}
+		if err := c.applySessionEnv(ctx, session); err != nil {
+			return abortSetup(err)
+		}
+	}
+
 	stdout, err := session.StdoutPipe()
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to create stdout pipe: %w", err), c.closeSessionBounded(session))
+		return abortSetup(fmt.Errorf("failed to create stdout pipe: %w", err))
 	}
 
-	wrappedCmd := bashCommandPayload(cmd, false)
+	var wrappedCmd string
+	if !sendSessionEnv {
+		probeCfg := c.probeRunConfig(c.defaultRunConfig())
+		if usesPortableShellAdapter(probeCfg) || probeCfg.Interpreter == InterpreterSh {
+			wrappedCmd = unixCommandPayload(InterpreterSh, cmd, false, probeCfg.LaunchDialect)
+		} else {
+			wrappedCmd = bashCommandPayload(cmd, false)
+		}
+	} else {
+		wrappedCmd = bashCommandPayload(cmd, false)
+	}
 
 	if err := c.sessionRequest(ctx, session, "stream exec", func() error { return session.Start(wrappedCmd) }); err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to start command: %w", err), c.closeSessionBounded(session))
+		return abortSetup(fmt.Errorf("failed to start command: %w", err))
 	}
-
-	derivedCtx, cancel := context.WithCancel(ctx)
 
 	closed := make(chan error, 1)
 	// Close or caller cancellation ends this watcher and unblocks stream reads.
 	go func() {
 		<-derivedCtx.Done()
-		closed <- c.closeSessionBounded(session)
+		closeErr := c.closeSessionBounded(session)
+		releaseAgent()
+		closed <- closeErr
 	}()
 	return &streamReader{ReadCloser: io.NopCloser(stdout), cancel: cancel, close: sync.OnceValue(func() error { return <-closed })}, nil
 }
@@ -690,6 +912,7 @@ func (c *Client) resolvePrivilegeMaterial(ctx context.Context, kind SecretKind, 
 		NodeID:       connCfg.NodeID,
 		User:         connCfg.User,
 		Host:         connCfg.Address,
+		BaseHost:     connCfg.BaseHost,
 		Port:         connCfg.Port,
 		KeyPath:      connCfg.KeyPath,
 		VersionToken: versionToken,
@@ -793,7 +1016,7 @@ func (c *Client) detectRootOrSudoer(ctx context.Context, config *RunConfig) (boo
 	// 1. 探测是否已经是 root
 	// 使用 runWithoutLoginWithConfig 避免 MOTD 干扰输出
 	c.observePrivilege(SudoModeAuto, "root_probe", 2, 0)
-	if out, err := c.runWithoutLoginWithConfig(ctx, "id -u", probeCfg); err == nil {
+	if out, err := c.runWithoutLoginWithConfig(ctx, "id -u", probeCfg, false); err == nil {
 		// 稳健检查：只要最后一行输出是 0，即认为是 root
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "0" {
@@ -807,7 +1030,7 @@ func (c *Client) detectRootOrSudoer(ctx context.Context, config *RunConfig) (boo
 	c.observePrivilege(SudoModeAuto, "root_probe_unconfirmed", 2, 0)
 	// 2. 探测是否有免密 sudo 权限
 	c.observePrivilege(SudoModeAuto, "passwordless_probe", 2, 0)
-	if _, err := c.runWithoutLoginWithConfig(ctx, "sudo -n true", probeCfg); err == nil {
+	if _, err := c.runWithoutLoginWithConfig(ctx, "sudo -n true", probeCfg, false); err == nil {
 		c.observePrivilege(SudoModeSudoer, "passwordless_available", 1, 0)
 		return true, c.updateSudoMode(ctx, SudoModeSudoer)
 	} else if err := ctx.Err(); err != nil {
@@ -851,7 +1074,7 @@ func (c *Client) maybeDetectSudoMode(ctx context.Context, configs ...*RunConfig)
 		c.observePrivilege(SudoModeAuto, "detection_unsupported", 1, 0)
 		return nil
 	}
-	if c.sshClient == nil {
+	if c.sshClient == nil || c.sshClient.Conn == nil {
 		return fmt.Errorf("ssh client is not connected")
 	}
 
@@ -872,7 +1095,7 @@ func (c *Client) maybeDetectSudoMode(ctx context.Context, configs ...*RunConfig)
 	if err == nil {
 		defer priv.Zero()
 		priv.deferSave = true
-		if _, testErr := c.runWithSudo(ctx, "true", priv.Password, nil, probeCfg, priv); testErr == nil {
+		if _, testErr := c.runWithSudo(ctx, "true", priv.Password, nil, probeCfg, false, priv); testErr == nil {
 			return c.confirmDetectedSudo(ctx, priv)
 		} else if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -932,6 +1155,72 @@ func (c *Client) updateSudoMode(ctx context.Context, mode SudoMode) error {
 	return nil
 }
 
+func validateCommittedTokenRefresh(kind tokenRefreshKind, nodeID, committedToken string, newCfg *ClientConfig) error {
+	if committedToken == "" {
+		return nil
+	}
+	switch kind {
+	case tokenRefreshKindAuth:
+		if newCfg.AuthUpdateToken != committedToken {
+			return fmt.Errorf("%w: auth version mismatch after update for node %q (expected %q, got %q)",
+				ErrSnapshotMismatch, nodeID, committedToken, newCfg.AuthUpdateToken)
+		}
+	case tokenRefreshKindSudo:
+		if newCfg.SudoUpdateToken != committedToken {
+			return fmt.Errorf("%w: sudo version mismatch after update for node %q (expected %q, got %q)",
+				ErrSnapshotMismatch, nodeID, committedToken, newCfg.SudoUpdateToken)
+		}
+	}
+	return nil
+}
+
+func applyOriginalProxyJump(orig *string, hasOrig *bool, nextOrig string, nextHasOrig bool) {
+	if nextHasOrig {
+		*orig = nextOrig
+		*hasOrig = true
+	} else if nextOrig != "" {
+		*orig = nextOrig
+	}
+}
+
+func applyRefreshedTokensToPooled(
+	pooled *PooledClient,
+	kind tokenRefreshKind,
+	refreshSudoMode bool,
+	pubAuthType string,
+	snap ConnectionConfig,
+) {
+	if pooled == nil {
+		return
+	}
+	pooled.updateSnapshot(func(dstSnap *ConnectionConfig, pub *ClientConfig) {
+		if dstSnap != nil {
+			dstSnap.SudoMode = snap.SudoMode
+			dstSnap.SudoUpdateToken = snap.SudoUpdateToken
+			dstSnap.AuthUpdateToken = snap.AuthUpdateToken
+			dstSnap.AuthType = snap.AuthType
+			dstSnap.KeyRef = snap.KeyRef
+			dstSnap.TrustVersion = snap.TrustVersion
+			applyOriginalProxyJump(&dstSnap.OriginalProxyJump, &dstSnap.HasOriginalProxyJump, snap.OriginalProxyJump, snap.HasOriginalProxyJump)
+		}
+		if pub != nil {
+			switch kind {
+			case tokenRefreshKindAuth:
+				pub.AuthUpdateToken = snap.AuthUpdateToken
+			case tokenRefreshKindSudo:
+				pub.SudoUpdateToken = snap.SudoUpdateToken
+				if refreshSudoMode {
+					pub.SudoMode = snap.SudoMode
+				}
+			}
+			pub.AuthType = pubAuthType
+			pub.KeyRef = snap.KeyRef
+			pub.TrustVersion = snap.TrustVersion
+			applyOriginalProxyJump(&pub.OriginalProxyJump, &pub.HasOriginalProxyJump, snap.OriginalProxyJump, snap.HasOriginalProxyJump)
+		}
+	})
+}
+
 // refreshConnectionTokens 从底层 ConnectionProvider 刷新最新的版本令牌并校验目标与版本兼容性
 func (c *Client) refreshConnectionTokens(kind tokenRefreshKind, committedToken string) error {
 	if c == nil || c.provider == nil {
@@ -952,25 +1241,24 @@ func (c *Client) refreshConnectionTokens(kind tokenRefreshKind, committedToken s
 	if newCfg == nil {
 		return fmt.Errorf("%w: config not found for node %q", ErrSnapshotMismatch, nodeID)
 	}
+	newCfg = NewClientConfig(*newCfg)
+	newCfg.Control = normalizeControlConfig(resolveControlConfig(c.controlProvider, c.provider, nodeID, newCfg, c.getLogger()))
 
-	// [P1] 校验完整连接目标（Address, Port, User, KeyPath, ProxyJump）是否仍然与当前已建立的连接一致
-	if err := validateTargetCompatibility(curCfg, newCfg); err != nil {
+	// [P1] 校验完整连接目标是否仍然与当前已建立的连接一致。
+	// AuthUpdateToken 的刷新语义由下方校验按 kind 精确处理（auth 必须等于本次 committedToken，
+	// sudo 刷新期间忽略无关并发 auth 令牌推进并严格保留原快照）。
+	expected := curCfg
+	expected.AuthUpdateToken = newCfg.AuthUpdateToken
+	if err := checkTargetDigestCompatibility(expected, newCfg); err != nil {
 		return fmt.Errorf("incompatible target update for node %q: %w", nodeID, err)
 	}
 
 	// [P1] 校验刷新版本与本次写回的对应关系：必须严格等于本次事务实际提交的版本，拒绝采纳后续无关更新，且允许幂等未变
-	switch kind {
-	case tokenRefreshKindAuth:
-		if committedToken != "" && newCfg.AuthUpdateToken != committedToken {
-			return fmt.Errorf("%w: auth version mismatch after update for node %q (expected %q, got %q)",
-				ErrSnapshotMismatch, nodeID, committedToken, newCfg.AuthUpdateToken)
-		}
-	case tokenRefreshKindSudo:
-		if committedToken != "" && newCfg.SudoUpdateToken != committedToken {
-			return fmt.Errorf("%w: sudo version mismatch after update for node %q (expected %q, got %q)",
-				ErrSnapshotMismatch, nodeID, committedToken, newCfg.SudoUpdateToken)
-		}
+	if err := validateCommittedTokenRefresh(kind, nodeID, committedToken, newCfg); err != nil {
+		return err
 	}
+
+	refreshSudoMode := kind == tokenRefreshKindSudo && shouldRefreshSudoMode(curCfg, newCfg)
 
 	c.cfgMu.Lock()
 	switch kind {
@@ -980,17 +1268,17 @@ func (c *Client) refreshConnectionTokens(kind tokenRefreshKind, committedToken s
 		c.connCfg.SudoUpdateToken = newCfg.SudoUpdateToken
 		// A no-save recorder returns the unchanged token. Do not overwrite
 		// verified session-local discovery with the repository's old mode.
-		if shouldRefreshSudoMode(curCfg, newCfg) {
+		if refreshSudoMode {
 			c.connCfg.SudoMode = newCfg.SudoMode
 		}
 	}
-	if newCfg.HasOriginalProxyJump {
-		c.connCfg.OriginalProxyJump = newCfg.OriginalProxyJump
-		c.connCfg.HasOriginalProxyJump = true
-	} else if newCfg.OriginalProxyJump != "" {
-		c.connCfg.OriginalProxyJump = newCfg.OriginalProxyJump
-	}
+	c.connCfg.KeyRef = newCfg.KeyRef
+	c.connCfg.TrustVersion = newCfg.TrustVersion
+	applyOriginalProxyJump(&c.connCfg.OriginalProxyJump, &c.connCfg.HasOriginalProxyJump, newCfg.OriginalProxyJump, newCfg.HasOriginalProxyJump)
+	snap := c.connCfg
 	c.cfgMu.Unlock()
+
+	applyRefreshedTokensToPooled(c.pooled, kind, refreshSudoMode, newCfg.AuthType, snap)
 	return nil
 }
 
@@ -1074,6 +1362,20 @@ func (c *Client) passwordPromptRegex() *regexp.Regexp {
 
 func (c *Client) SSHClient() *ssh.Client {
 	return c.sshClient
+}
+
+func (c *Client) watchTransport() <-chan struct{} {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
+		return nil
+	}
+	c.transportOnce.Do(func() {
+		c.transportDone = make(chan struct{})
+		go func() {
+			defer close(c.transportDone)
+			c.transportErr = c.sshClient.Wait()
+		}()
+	})
+	return c.transportDone
 }
 
 // Keep verified session-local discovery when a recorder intentionally does not

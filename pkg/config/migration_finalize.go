@@ -10,6 +10,7 @@ import (
 	"time"
 
 	coreauth "github.com/wentf9/xops-cli/core/auth"
+	"github.com/wentf9/xops-cli/core/fsx"
 	"github.com/wentf9/xops-cli/pkg/credential"
 )
 
@@ -78,16 +79,11 @@ func (m *CredentialMigrator) finishVerification(ctx context.Context, state *migr
 		return report, err
 	}
 	err = m.withConfigLock(ctx, func() error {
-		current, err := readMigrationFile(m.path)
+		current, err := readAndSyncMigrationConfiguration(ctx, m.path, state.CandidateHash, "configuration changed during verification")
 		if err != nil {
 			return err
 		}
-		if migrationDigest(current) != state.CandidateHash {
-			return fmt.Errorf("%w: configuration changed during verification", ErrConfigConflict)
-		}
-		if err := syncMigrationConfiguration(m.path); err != nil {
-			return err
-		}
+		clear(current)
 		state.Phase = "verified"
 		return m.saveState(state)
 	})
@@ -211,16 +207,11 @@ func (m *CredentialMigrator) Finalize(ctx context.Context) (report MigrationRepo
 		return report, err
 	}
 	err = m.withConfigLock(ctx, func() error {
-		current, err := readMigrationFile(m.path)
+		current, err := readAndSyncMigrationConfiguration(ctx, m.path, migrationDigest(raw), "configuration changed during finalization")
 		if err != nil {
 			return err
 		}
-		if migrationDigest(current) != migrationDigest(raw) {
-			return fmt.Errorf("%w: configuration changed during finalization", ErrConfigConflict)
-		}
-		if err := syncMigrationConfiguration(m.path); err != nil {
-			return err
-		}
+		defer clear(current)
 		if err := m.protectFinalizationKeys(current); err != nil {
 			return err
 		}
@@ -254,10 +245,10 @@ func (m *CredentialMigrator) finalizeFiles(state *migrationState) error {
 		if file.hash == "" {
 			continue
 		}
-		if err := os.Remove(file.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(file.path); err != nil && !errors.Is(err, os.ErrNotExist) { //nolint:forbidigo // remove digest-verified legacy key/backup material during explicit finalize
 			return fmt.Errorf("remove legacy material %q: %w", file.path, err)
 		}
-		if err := syncParentDirectory(filepath.Dir(file.path)); err != nil {
+		if err := fsx.SyncDir(filepath.Dir(file.path)); err != nil {
 			return err
 		}
 		if err := m.step(file.step); err != nil {

@@ -3,6 +3,8 @@ package sftpshell
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -10,9 +12,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wentf9/xops-cli/core/fsx"
 )
 
-const commandHistoryLimit = 500
+const (
+	commandHistoryLimit    = 500
+	maxCommandHistoryBytes = 16 << 20
+)
 
 type commandHistory struct {
 	mu      sync.Mutex
@@ -99,7 +106,7 @@ func readCommandHistory(path string) (lines []string, retErr error) {
 	if path == "" {
 		return nil, nil
 	}
-	file, err := os.Open(path)
+	file, err := fsx.OpenRegular(path, fsx.Limits{MaxBytes: maxCommandHistoryBytes})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -120,44 +127,64 @@ func readCommandHistory(path string) (lines []string, retErr error) {
 func (h *commandHistory) withFileLock(ctx context.Context, operation func() error) (retErr error) {
 	// Lock a stable sidecar: replacing the history file must not change the
 	// inode/handle on which concurrent sessions synchronize.
-	lock, err := os.OpenFile(h.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := fsx.OpenLockedContext(ctx, h.path+".lock", fsx.LockExclusive, true, fsx.OwnerOnlyPerm)
 	if err != nil {
-		return fmt.Errorf("open history lock failed: %w", err)
+		return fmt.Errorf("lock history failed: %w", err)
 	}
 	defer func() { retErr = errors.Join(retErr, lock.Close()) }()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		acquired, err := tryHistoryLock(lock)
-		if err != nil {
-			return fmt.Errorf("lock history failed: %w", err)
-		}
-		if acquired {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("wait for history lock failed: %w", ctx.Err())
-		case <-ticker.C:
-		}
-	}
-	defer func() { retErr = errors.Join(retErr, unlockHistory(lock)) }()
 	return operation()
 }
+
+const historyStagingRetries = 16
+
+func createHistoryStagingFile(dir string) (*os.File, string, error) {
+	var lastErr error
+	for range historyStagingRetries {
+		var token [8]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return nil, "", fmt.Errorf("generate history staging filename: %w", err)
+		}
+		tempPath := filepath.Join(dir, ".xops-history-"+hex.EncodeToString(token[:]))
+		file, err := fsx.CreateExclusive(tempPath, fsx.OwnerOnlyPerm)
+		if err == nil {
+			return file, tempPath, nil
+		}
+		lastErr = err
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", lastErr
+}
+
 func writeCommandHistory(ctx context.Context, path string, lines []string) (retErr error) {
-	file, err := os.CreateTemp(filepath.Dir(path), ".xops-history-*")
+	// Create the staging file handle-first with fsx.CreateExclusive so Unix gets
+	// 0600 O_NOFOLLOW|O_EXCL|O_CLOEXEC and Windows applies an explicit
+	// SE_DACL_PROTECTED owner-only SECURITY_DESCRIPTOR at creation time rather
+	// than inheriting parent directory ACEs via os.CreateTemp.
+	file, tempPath, err := createHistoryStagingFile(filepath.Dir(path))
 	if err != nil {
 		return fmt.Errorf("create history temporary file failed: %w", err)
 	}
+	stagingInfo, statErr := file.Stat()
+	committed := false
 	closed := false
 	defer func() {
 		if !closed {
 			retErr = errors.Join(retErr, file.Close())
 		}
-		if err := os.Remove(file.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			retErr = errors.Join(retErr, err)
+		if !committed && stagingInfo != nil {
+			currInfo, lstatErr := os.Lstat(tempPath)
+			if lstatErr == nil && os.SameFile(stagingInfo, currInfo) {
+				if rmErr := os.Remove(tempPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) { //nolint:forbidigo // cleanup own handle-verified staging file if write or Windows-retryable rename fails
+					retErr = errors.Join(retErr, rmErr)
+				}
+			}
 		}
 	}()
+	if statErr != nil {
+		return fmt.Errorf("stat history temporary file failed: %w", statErr)
+	}
 	if _, err = file.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
 		return fmt.Errorf("write history failed: %w", err)
 	}
@@ -166,9 +193,10 @@ func writeCommandHistory(ctx context.Context, path string, lines []string) (retE
 		return fmt.Errorf("close history failed: %w", err)
 	}
 	closed = true
-	if err = renameCommandHistory(ctx, file.Name(), path); err != nil {
+	if err = renameCommandHistory(ctx, tempPath, path); err != nil {
 		return fmt.Errorf("replace history failed: %w", err)
 	}
+	committed = true
 	return nil
 }
 

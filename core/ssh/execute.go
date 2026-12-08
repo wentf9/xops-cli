@@ -53,23 +53,27 @@ func (c *Client) configuredSudoOptions(ctx context.Context, command string, exec
 	if execution == nil {
 		return nil, nil
 	}
+	if !isExecutionConfigured(execution) {
+		if err := c.maybeDetectSudoMode(ctx, c.defaultPrivilegeRunConfig()); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
 	opts, err := execution.SudoRunOptions(command)
 	if err != nil {
 		return nil, err
 	}
-	if isExecutionConfigured(execution) {
-		// Legacy su cannot enforce a configured interpreter/login contract.
-		// The portable adapter pins /bin/sh for control and starts user code separately.
-		config := c.defaultPrivilegeRunConfig()
-		for _, opt := range opts {
-			opt(config)
-		}
-		if err := c.maybeDetectSudoMode(ctx, config); err != nil {
-			return nil, err
-		}
-		if c.ConnectionConfig().SudoMode == SudoModeSu && !usesPortableShellAdapter(config) && config.Interpreter != InterpreterSh {
-			return nil, fmt.Errorf("%w: configured su execution is not supported", ErrExecutionValidation)
-		}
+	// Legacy su cannot enforce a configured interpreter/login contract.
+	// The portable adapter pins /bin/sh for control and starts user code separately.
+	config := c.defaultPrivilegeRunConfig()
+	for _, opt := range opts {
+		opt(config)
+	}
+	if err := c.maybeDetectSudoMode(ctx, config); err != nil {
+		return nil, err
+	}
+	if c.ConnectionConfig().SudoMode == SudoModeSu && !usesPortableShellAdapter(config) && config.Interpreter != InterpreterSh {
+		return nil, fmt.Errorf("%w: configured su execution is not supported", ErrExecutionValidation)
 	}
 	return opts, nil
 }
@@ -203,7 +207,7 @@ func (c *Client) RunWithSudo(ctx context.Context, command string, opts ...RunOpt
 	case SudoModeRoot:
 		return c.Run(ctx, command, func(target *RunConfig) { *target = *config })
 	case SudoModeSudoer:
-		return c.runWithSudo(ctx, wrappedCmd, nil, nil, config)
+		return c.runWithSudo(ctx, wrappedCmd, nil, nil, config, true)
 	case SudoModeSudo:
 		return c.runPrivilegeWithConfig(ctx, connCfg.SudoMode, wrappedCmd, nil, config, mat)
 	case SudoModeSu:
@@ -252,7 +256,7 @@ func (c *Client) RunScriptWithSudo(ctx context.Context, scriptContent string, op
 	case SudoModeRoot:
 		return c.RunScript(ctx, scriptContent, func(target *RunConfig) { *target = *config })
 	case SudoModeSudoer:
-		return c.runWithSudo(ctx, bashArgs, nil, strings.NewReader(scriptContent), config)
+		return c.runWithSudo(ctx, bashArgs, nil, strings.NewReader(scriptContent), config, true)
 	case SudoModeSudo:
 		return c.runPrivilegeWithConfig(ctx, connCfg.SudoMode, bashArgs, strings.NewReader(scriptContent), config, mat)
 	case SudoModeSu:
@@ -293,7 +297,7 @@ func (c *Client) RunInteractiveWithSudoExecution(ctx context.Context, command st
 // RunInteractiveWithSudoExecutionIO applies a per-operation execution configuration
 // using caller-provided streams without mutating the shared client's defaults.
 func (c *Client) RunInteractiveWithSudoExecutionIO(ctx context.Context, command string, execution *ExecutionConfig, streams InteractiveIO) (retErr error) {
-	if execution == nil {
+	if !isExecutionConfigured(execution) {
 		return c.RunInteractiveWithSudoIO(ctx, command, streams)
 	}
 	opts, err := c.configuredSudoOptions(ctx, command, execution)
@@ -304,9 +308,11 @@ func (c *Client) RunInteractiveWithSudoExecutionIO(ctx context.Context, command 
 	for _, opt := range opts {
 		opt(config)
 	}
-	work, cancelOutput := context.WithCancel(ctx)
+	work, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+	outCtx, cancelOutput := context.WithCancel(work)
 	defer cancelOutput()
-	stdout, stderr, closeOutput, err := bindStrictOutputs(work, streams.Stdout, streams.Stderr)
+	stdout, stderr, closeOutput, err := bindStrictOutputs(outCtx, streams.Stdout, streams.Stderr)
 	if err != nil {
 		return err
 	}
@@ -364,7 +370,7 @@ func interactivePrivilegeCommand(mode SudoMode, command string) (string, error) 
 	}
 }
 
-func (c *Client) runWithSudo(ctx context.Context, command string, password []byte, extraStdin io.Reader, config *RunConfig, material ...*PrivilegeMaterial) (output string, retErr error) {
+func (c *Client) runWithSudo(ctx context.Context, command string, password []byte, extraStdin io.Reader, config *RunConfig, sendSessionEnv bool, material ...*PrivilegeMaterial) (output string, retErr error) {
 	connCfg := c.ConnectionConfig()
 	mode := SudoModeSudoer
 	if len(password) > 0 || connCfg.SudoMode == SudoModeSudo {
@@ -376,18 +382,35 @@ func (c *Client) runWithSudo(ctx context.Context, command string, password []byt
 		return "", fmt.Errorf("sudo password is required but not provided")
 	}
 
+	var pwdBuf []byte
+	defer func() { clear(pwdBuf) }()
+
 	session, err := c.newSessionContext(ctx)
 	if err != nil {
 		return "", err
 	}
+	releaseAgent := func() {}
+	defer func() { releaseAgent() }()
 	defer func() { retErr = errors.Join(retErr, c.closeSessionBounded(session)) }()
 
+	if sendSessionEnv {
+		releaseAgent, err = c.enableSessionAgentForward(ctx, session)
+		if err != nil {
+			return "", err
+		}
+		if err := c.applySessionEnv(ctx, session); err != nil {
+			return "", err
+		}
+	}
+
 	if len(password) > 0 {
-		pwdStr := string(password) + "\n"
+		pwdBuf = make([]byte, 0, len(password)+1)
+		pwdBuf = append(pwdBuf, password...)
+		pwdBuf = append(pwdBuf, '\n')
 		if extraStdin != nil {
-			session.Stdin = io.MultiReader(strings.NewReader(pwdStr), extraStdin)
+			session.Stdin = io.MultiReader(bytes.NewReader(pwdBuf), extraStdin)
 		} else {
-			session.Stdin = strings.NewReader(pwdStr)
+			session.Stdin = bytes.NewReader(pwdBuf)
 		}
 	} else if extraStdin != nil {
 		session.Stdin = extraStdin
@@ -843,6 +866,9 @@ func combineOutputCancels(cancel context.CancelFunc, cancelOutput []context.Canc
 
 func resolveSessionErrors(workErr, waitErr, outputFailedErr, closeErr, inputErr, outputErr error) error {
 	if outputFailedErr != nil {
+		if outputErr != nil && errors.Is(outputErr, outputFailedErr) {
+			return errors.Join(outputErr, waitErr, closeErr, inputErr)
+		}
 		return errors.Join(outputFailedErr, waitErr, closeErr, inputErr, outputErr)
 	}
 	if workErr != nil && waitErr != nil && (errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded)) {
@@ -854,27 +880,38 @@ func resolveSessionErrors(workErr, waitErr, outputFailedErr, closeErr, inputErr,
 	return errors.Join(closeErr, inputErr, outputErr)
 }
 
-// runSessionWithInput owns one non-PTY SSH session. request names the protocol
-// request ("exec" or "shell") for deadline and error reporting; start sends it.
+// runSessionWithInput owns one SSH session. request names the protocol request
+// ("exec", "shell", or "subsystem") for deadline and error reporting; start sends it.
 // cancelOutput registers cancellation callbacks for the output-binding contexts
 // so drain timeouts and session aborts interrupt blocked output writes.
 func (c *Client) runSessionWithInput(ctx context.Context, request string, start func(*ssh.Session) error, initialPayload string, stdin io.Reader, stdout, stderr io.Writer, cancelOutput ...context.CancelFunc) (retErr error) {
-	if c == nil || c.sshClient == nil {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
 		return fmt.Errorf("ssh client is not connected")
 	}
 	session, err := c.newSessionContext(ctx)
 	if err != nil {
 		return err
 	}
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	releaseAgent := func() {}
+	defer func() { releaseAgent() }()
 	defer func() { retErr = errors.Join(retErr, c.closeSessionBounded(session)) }()
+	untrackSession := c.trackActiveSession("client-session (" + request + ")")
+	defer untrackSession()
+
+	releaseAgent, err = c.enableSessionAgentForward(work, session)
+	if err != nil {
+		return err
+	}
+	if err := c.applySessionEnv(ctx, session); err != nil {
+		return err
+	}
 
 	stdinPipe, stdoutPipe, stderrPipe, pipeErr := openSessionPipes(session)
 	if pipeErr != nil {
 		return pipeErr
 	}
-
-	work, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	finishStdin, setupErr := startCommandWithStdinPipeline(
 		func() error {
@@ -1023,7 +1060,7 @@ func (c *Client) newSessionContext(ctx context.Context) (_ *ssh.Session, retErr 
 	if ctx == nil {
 		return nil, fmt.Errorf("create SSH session context is nil")
 	}
-	if c == nil || c.sshClient == nil {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
 		return nil, fmt.Errorf("ssh client is not connected")
 	}
 	c.observeSession(logger.SessionRequest, 2, "open", "sending")

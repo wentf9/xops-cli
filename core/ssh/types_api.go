@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // SudoMode 定义了 SSH 连接执行命令时的提权方式
@@ -18,34 +20,122 @@ const (
 	SudoModeAuto   SudoMode = "auto"
 )
 
+// AdmittedCertificate binds an admitted user certificate path to its expected
+// SHA-256 digest and optional pre-read raw bytes captured at ConnectionPlan admission.
+// RawBytes is excluded from JSON serialization so ConnectionKey hashes only
+// deterministic metadata (Path/SHA256/Missing/NonRegular).
+type AdmittedCertificate struct {
+	Path       string `json:",omitempty" digest:"include"`
+	SHA256     string `json:",omitempty" digest:"include"`
+	Missing    bool   `json:",omitempty" digest:"include"`
+	NonRegular bool   `json:",omitempty" digest:"include"`
+	RawBytes   []byte `json:"-" digest:"exclude,reason=pre-read certificate bytes already bound by SHA256 metadata"`
+}
+
+// AdmittedKeyDigest binds an admitted key file path to its expected SHA-256
+// digest captured at ConnectionPlan admission. Private key bytes are never stored.
+type AdmittedKeyDigest struct {
+	Path       string `json:",omitempty" digest:"include"`
+	SHA256     string `json:",omitempty" digest:"include"`
+	Missing    bool   `json:",omitempty" digest:"include"`
+	NonRegular bool   `json:",omitempty" digest:"include"`
+}
+
+func cloneAdmittedCertificates(src []AdmittedCertificate) []AdmittedCertificate {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]AdmittedCertificate, len(src))
+	for i, c := range src {
+		c.RawBytes = slices.Clone(c.RawBytes)
+		out[i] = c
+	}
+	return out
+}
+
+func cloneAdmittedKeyDigests(src []AdmittedKeyDigest) []AdmittedKeyDigest {
+	if len(src) == 0 {
+		return nil
+	}
+	return slices.Clone(src)
+}
+
+func equalAdmittedCertificateMeta(a, b AdmittedCertificate) bool {
+	return a.Path == b.Path && a.SHA256 == b.SHA256 && a.Missing == b.Missing && a.NonRegular == b.NonRegular
+}
+
 // ClientConfig 定义建立 SSH 连接所需的各种参数，代替原有的 models.Node/Host/Identity。
 type ClientConfig struct {
-	KeyRef       string
-	TrustVersion string
-	NodeID       string // 逻辑标识
-	Address      string
-	Port         int
-	User         string
-	AuthType     string // "password", "key", "agent", "auto"
-	Password     string
-	KeyPath      string
-	Passphrase   string
+	KeyRef       string `digest:"include"`
+	TrustVersion string `digest:"include"`
+	NodeID       string `digest:"include"` // 逻辑标识
+	// OriginalHost is the user's original command-line host or alias (%n).
+	// Empty falls back to NodeID. It differs from Address (%h) after
+	// CanonicalizeHostname rewrites the target.
+	OriginalHost  string `digest:"include"`
+	CanonicalHost string `digest:"include"`
+	Address       string `digest:"include"`
+	// BaseHost records the underlying saved host address when a session-level
+	// HostName override rewrites Address, allowing SecretResolver snapshot checks
+	// to verify both the dialed override host and the underlying saved address
+	// without mutable adapter-wide state.
+	BaseHost   string   `digest:"include"`
+	Port       int      `digest:"include"`
+	User       string   `digest:"include"`
+	AuthType   string   `digest:"include"` // "password", "key", "agent", "auto"
+	Password   string   `digest:"exclude,reason=plaintext secret must never enter cache digest; credential versioning uses KeyRef and AuthUpdateToken"`
+	KeyPath    string   `digest:"include"`
+	KeyPaths   []string `digest:"include"`
+	Passphrase string   `digest:"exclude,reason=plaintext secret must never enter cache digest; credential versioning uses KeyRef and AuthUpdateToken"`
 	// AuthUpdateToken conditionally authorizes persistence of discovered
 	// authentication values. An empty token makes discovery session-local.
-	AuthUpdateToken string
-	SudoMode        SudoMode // "root", "sudo", "sudoer", "su", "none", "auto"
-	SuPwd           string
+	AuthUpdateToken string   `digest:"include"`
+	SudoMode        SudoMode `digest:"include"` // "root", "sudo", "sudoer", "su", "none", "auto"
+	SuPwd           string   `digest:"exclude,reason=plaintext secret must never enter cache digest; credential versioning uses SudoUpdateToken"`
 	// SudoUpdateToken conditionally authorizes persistence of discovered sudo
 	// values. An empty token makes discovery session-local.
-	SudoUpdateToken      string
-	ProxyJump            string // 跳板机的 NodeID
-	OriginalProxyJump    string // 来自 Provider 的原始 ProxyJump 配置（用于目标一致性变更检查）
-	HasOriginalProxyJump bool   // 是否显式保留了配置态 ProxyJump 快照（区分显式空字符串与未设置）
+	SudoUpdateToken      string `digest:"include"`
+	ProxyJump            string `digest:"include"` // 跳板机的 NodeID
+	OriginalProxyJump    string `digest:"include"` // 来自 Provider 的原始 ProxyJump 配置（用于目标一致性变更检查）
+	HasOriginalProxyJump bool   `digest:"include"` // 是否显式保留了配置态 ProxyJump 快照（区分显式空字符串与未设置）
 	// PasswordPromptPattern 自定义密码提示正则（节点级，可选）。
 	// 为空时回落到 Connector 的全局配置，再为空则使用内置的多语言默认模式。
-	PasswordPromptPattern string
-	Execution             *ExecutionConfig
-	Options               *Options
+	PasswordPromptPattern       string                `digest:"include"`
+	EnforceAdmittedCertificates bool                  `json:",omitempty" digest:"include"`
+	AdmittedCertificates        []AdmittedCertificate `json:",omitempty" digest:"include"`
+	EnforceAdmittedKeyDigests   bool                  `json:",omitempty" digest:"include"`
+	AdmittedKeyDigests          []AdmittedKeyDigest   `json:",omitempty" digest:"include"`
+	Execution                   *ExecutionConfig      `digest:"include"`
+	Options                     *Options              `digest:"include"`
+	Control                     *ControlConfig        `json:",omitempty" digest:"include"`
+}
+
+// NewClientConfig returns a deep-cloned, canonically normalized ClientConfig.
+// It normalizes Address and BaseHost (trimming whitespace and stripping IPv6
+// brackets), defaults non-positive Port to DefaultSSHPort (22), trims
+// OriginalHost and CanonicalHost, normalizes AuthType, and clones all mutable
+// slice/pointer fields. NewClientConfig is idempotent.
+func NewClientConfig(raw ClientConfig) *ClientConfig {
+	out := raw
+	out.Address = normalizeHostAddress(raw.Address)
+	out.BaseHost = normalizeHostAddress(raw.BaseHost)
+	if out.Port <= 0 {
+		out.Port = int(DefaultSSHPort)
+	}
+	out.OriginalHost = strings.TrimSpace(raw.OriginalHost)
+	out.CanonicalHost = strings.TrimSpace(raw.CanonicalHost)
+	out.AuthType = normalizeAuthType(raw.AuthType)
+	if !out.HasOriginalProxyJump {
+		out.OriginalProxyJump = out.ProxyJump
+		out.HasOriginalProxyJump = true
+	}
+	out.KeyPaths = slices.Clone(raw.KeyPaths)
+	out.AdmittedCertificates = cloneAdmittedCertificates(raw.AdmittedCertificates)
+	out.AdmittedKeyDigests = cloneAdmittedKeyDigests(raw.AdmittedKeyDigests)
+	out.Execution = raw.Execution.Clone()
+	out.Options = raw.Options.Clone()
+	out.Control = normalizeControlConfig(raw.Control)
+	return &out
 }
 
 // ToConnectionConfig 将 ClientConfig 转换为仅含网络与连接参数的 ConnectionConfig，剥离所有明文密码。
@@ -53,58 +143,115 @@ func (c *ClientConfig) ToConnectionConfig() ConnectionConfig {
 	if c == nil {
 		return ConnectionConfig{}
 	}
-	origJump := c.OriginalProxyJump
-	hasOriginal := c.HasOriginalProxyJump
+	norm := NewClientConfig(*c)
+	origJump := norm.OriginalProxyJump
+	hasOriginal := norm.HasOriginalProxyJump
 	if !hasOriginal && origJump == "" {
-		origJump = c.ProxyJump
+		origJump = norm.ProxyJump
 	}
 	return ConnectionConfig{
-		KeyRef:                c.KeyRef,
-		TrustVersion:          c.TrustVersion,
-		NodeID:                c.NodeID,
-		Address:               c.Address,
-		Port:                  c.Port,
-		User:                  c.User,
-		AuthType:              c.AuthType,
-		KeyPath:               c.KeyPath,
-		AuthUpdateToken:       c.AuthUpdateToken,
-		SudoMode:              c.SudoMode,
-		SudoUpdateToken:       c.SudoUpdateToken,
-		ProxyJump:             c.ProxyJump,
-		OriginalProxyJump:     origJump,
-		HasOriginalProxyJump:  hasOriginal,
-		PasswordPromptPattern: c.PasswordPromptPattern,
-		Execution:             c.Execution.Clone(),
-		Options:               c.Options.Clone(),
+		KeyRef:                      norm.KeyRef,
+		TrustVersion:                norm.TrustVersion,
+		NodeID:                      norm.NodeID,
+		OriginalHost:                norm.OriginalHost,
+		CanonicalHost:               norm.CanonicalHost,
+		Address:                     norm.Address,
+		BaseHost:                    norm.BaseHost,
+		Port:                        norm.Port,
+		User:                        norm.User,
+		AuthType:                    norm.AuthType,
+		configuredAuthType:          norm.AuthType,
+		KeyPath:                     norm.KeyPath,
+		KeyPaths:                    norm.KeyPaths,
+		AuthUpdateToken:             norm.AuthUpdateToken,
+		SudoMode:                    norm.SudoMode,
+		SudoUpdateToken:             norm.SudoUpdateToken,
+		ProxyJump:                   norm.ProxyJump,
+		OriginalProxyJump:           origJump,
+		HasOriginalProxyJump:        hasOriginal,
+		PasswordPromptPattern:       norm.PasswordPromptPattern,
+		EnforceAdmittedCertificates: norm.EnforceAdmittedCertificates,
+		AdmittedCertificates:        norm.AdmittedCertificates,
+		EnforceAdmittedKeyDigests:   norm.EnforceAdmittedKeyDigests,
+		AdmittedKeyDigests:          norm.AdmittedKeyDigests,
+		Execution:                   norm.Execution,
+		Options:                     norm.Options,
+		Control:                     norm.Control,
 	}
+}
+
+// toClientConfig converts ConnectionConfig back into a normalized, secret-free ClientConfig.
+func (c ConnectionConfig) toClientConfig() *ClientConfig {
+	return NewClientConfig(ClientConfig{
+		KeyRef:                      c.KeyRef,
+		TrustVersion:                c.TrustVersion,
+		NodeID:                      c.NodeID,
+		OriginalHost:                c.OriginalHost,
+		CanonicalHost:               c.CanonicalHost,
+		Address:                     c.Address,
+		BaseHost:                    c.BaseHost,
+		Port:                        c.Port,
+		User:                        c.User,
+		AuthType:                    c.AuthType,
+		KeyPath:                     c.KeyPath,
+		KeyPaths:                    c.KeyPaths,
+		AuthUpdateToken:             c.AuthUpdateToken,
+		SudoMode:                    c.SudoMode,
+		SudoUpdateToken:             c.SudoUpdateToken,
+		ProxyJump:                   c.ProxyJump,
+		OriginalProxyJump:           c.OriginalProxyJump,
+		HasOriginalProxyJump:        c.HasOriginalProxyJump,
+		PasswordPromptPattern:       c.PasswordPromptPattern,
+		EnforceAdmittedCertificates: c.EnforceAdmittedCertificates,
+		AdmittedCertificates:        c.AdmittedCertificates,
+		EnforceAdmittedKeyDigests:   c.EnforceAdmittedKeyDigests,
+		AdmittedKeyDigests:          c.AdmittedKeyDigests,
+		Execution:                   c.Execution,
+		Options:                     c.Options,
+		Control:                     c.Control,
+	})
 }
 
 // ConnectionConfig 包含建立连接所需的目标与网络参数，不包含登录或提权明文机密。
 type ConnectionConfig struct {
-	KeyRef                string
-	TrustVersion          string
-	NodeID                string
-	Address               string
-	Port                  int
-	User                  string
-	AuthType              string
-	KeyPath               string
-	AuthUpdateToken       string
-	SudoMode              SudoMode
-	SudoUpdateToken       string
-	ProxyJump             string
-	OriginalProxyJump     string
-	HasOriginalProxyJump  bool
-	PasswordPromptPattern string
-	Execution             *ExecutionConfig
-	Options               *Options
+	KeyRef                      string                `digest:"include"`
+	TrustVersion                string                `digest:"include"`
+	NodeID                      string                `digest:"include"`
+	OriginalHost                string                `digest:"include"`
+	CanonicalHost               string                `digest:"include"`
+	Address                     string                `digest:"include"`
+	BaseHost                    string                `json:"base_host,omitempty" digest:"include"`
+	Port                        int                   `digest:"include"`
+	User                        string                `digest:"include"`
+	AuthType                    string                `digest:"include"`
+	configuredAuthType          string                `digest:"exclude,reason=handshake baseline copy of AuthType retained only for legacy auto-auth compatibility"`
+	KeyPath                     string                `digest:"include"`
+	KeyPaths                    []string              `digest:"include"`
+	AuthUpdateToken             string                `digest:"include"`
+	SudoMode                    SudoMode              `digest:"include"`
+	SudoUpdateToken             string                `digest:"include"`
+	ProxyJump                   string                `digest:"include"`
+	OriginalProxyJump           string                `digest:"include"`
+	HasOriginalProxyJump        bool                  `digest:"include"`
+	PasswordPromptPattern       string                `digest:"include"`
+	EnforceAdmittedCertificates bool                  `json:",omitempty" digest:"include"`
+	AdmittedCertificates        []AdmittedCertificate `json:",omitempty" digest:"include"`
+	EnforceAdmittedKeyDigests   bool                  `json:",omitempty" digest:"include"`
+	AdmittedKeyDigests          []AdmittedKeyDigest   `json:",omitempty" digest:"include"`
+	Execution                   *ExecutionConfig      `digest:"include"`
+	Options                     *Options              `digest:"include"`
+	Control                     *ControlConfig        `json:",omitempty" digest:"include"`
 }
 
-// Clone returns a deep copy of ConnectionConfig, isolating mutable Execution and Options pointers.
+// Clone returns a deep copy of ConnectionConfig, isolating mutable Execution, Options, and Control pointers.
 func (c ConnectionConfig) Clone() ConnectionConfig {
 	out := c
+	out.KeyPaths = slices.Clone(c.KeyPaths)
+	out.AdmittedCertificates = cloneAdmittedCertificates(c.AdmittedCertificates)
+	out.AdmittedKeyDigests = cloneAdmittedKeyDigests(c.AdmittedKeyDigests)
 	out.Execution = c.Execution.Clone()
 	out.Options = c.Options.Clone()
+	out.Control = normalizeControlConfig(c.Control)
 	return out
 }
 
@@ -148,22 +295,6 @@ func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
-}
-
-// ConnectionConfirmer is an optional provider capability invoked immediately
-// after SSH authentication, before recording credentials or dispatching user work.
-type ConnectionConfirmer interface {
-	ConfirmConnection(context.Context, string) error
-}
-
-// AuthenticatedConnectionConfirmer optionally inspects an authenticated client
-// before enrollment and credential recording. It may run bounded read-only
-// probes but must not retain/close the client or execute user commands.
-// Implementations own confirmation and may return newly persisted execution
-// defaults for this client; nil preserves its frozen defaults.
-// ConnectionConfirmer is the fallback.
-type AuthenticatedConnectionConfirmer interface {
-	ConfirmAuthenticatedConnection(context.Context, string, *Client) (*ExecutionConfig, error)
 }
 
 // ConnectionProvider 提供指定节点的底层连接配置。
@@ -216,6 +347,7 @@ type SecretRequest struct {
 	NodeID       string
 	User         string
 	Host         string
+	BaseHost     string
 	Port         int
 	KeyPath      string
 	VersionToken string
@@ -226,12 +358,28 @@ type SecretRequest struct {
 	NumPrompts   int
 }
 
+// SSHFPVerifyStatus summarizes how DNS SSHFP records relate to a presented host key.
+type SSHFPVerifyStatus string
+
+const (
+	// SSHFPStatusNone means DNS verification was disabled, unavailable, or found no usable SHA-256 record.
+	SSHFPStatusNone SSHFPVerifyStatus = ""
+	// SSHFPStatusMatchedVerified means a SHA-256 record matched and the resolver set AD=1.
+	SSHFPStatusMatchedVerified SSHFPVerifyStatus = "matched_verified"
+	// SSHFPStatusMatchedUnverified means a SHA-256 record matched but the answer was not DNSSEC-authenticated.
+	SSHFPStatusMatchedUnverified SSHFPVerifyStatus = "matched_unverified"
+	// SSHFPStatusMismatch means SHA-256 records exist for the key algorithm but none match.
+	SSHFPStatusMismatch SSHFPVerifyStatus = "mismatch"
+)
+
 // HostKeyConfirmation 描述主机密钥指纹确认请求
 type HostKeyConfirmation struct {
 	Hostname      string
 	RemoteAddress string
 	Algorithm     string
 	Fingerprint   string
+	// SSHFPStatus reports the DNS SSHFP evaluation when VerifyHostKeyDNS is enabled.
+	SSHFPStatus SSHFPVerifyStatus
 }
 
 // SecretPrompter 负责提示用户输入敏感凭据（如密码、私钥密码短语等）
@@ -257,57 +405,128 @@ const (
 	tokenRefreshKindSudo
 )
 
-// validateTargetCompatibility 校验新配置的目标属性是否与已建立的连接快照完全一致
-func validateTargetCompatibility(cur ConnectionConfig, newCfg *ClientConfig) error {
+func normalizeAuthType(authType string) string {
+	return strings.ToLower(strings.TrimSpace(authType))
+}
+
+func stripProxyCommandForDigestMatch(cfg *ClientConfig) {
+	if cfg == nil || cfg.Options == nil {
+		return
+	}
+	cfg.Options.Delete(OptionProxyCommand)
+	if cfg.Options.IsEmpty() {
+		cfg.Options = nil
+	}
+}
+
+// checkTargetDigestCompatibility compares cur against newCfg by computing
+// canonical HopDigests via DigestClientConfig. Only documented fields that
+// legitimately advance after handshake (resolved auth method for configured
+// "auto", planned vs raw intermediate-hop ProxyJump, inactive ProxyCommand when
+// ProxyJump is active, and runtime sudo/execution/prompt metadata) are aligned
+// before hashing; every other behavioral field of ClientConfig and Options
+// (including Control*) is enforced automatically by DigestClientConfig.
+func checkTargetDigestCompatibility(cur ConnectionConfig, newCfg *ClientConfig) error {
 	if newCfg == nil {
 		return fmt.Errorf("%w: target configuration is nil", ErrSnapshotMismatch)
 	}
-	if newCfg.Address != cur.Address {
-		return fmt.Errorf("%w: host address changed (expected %q, got %q)",
-			ErrSnapshotMismatch, cur.Address, newCfg.Address)
+	expected := cur.toClientConfig()
+	actual := NewClientConfig(*newCfg)
+
+	expected.OriginalHost = effectiveOriginalHost(expected.OriginalHost, expected.NodeID)
+	actual.OriginalHost = effectiveOriginalHost(actual.OriginalHost, actual.NodeID)
+
+	expected.ProxyJump = NormalizeProxyJump(expected.ProxyJump)
+	actual.ProxyJump = NormalizeProxyJump(actual.ProxyJump)
+	if !expected.HasOriginalProxyJump && expected.OriginalProxyJump == "" {
+		expected.OriginalProxyJump = expected.ProxyJump
+	} else {
+		expected.OriginalProxyJump = NormalizeProxyJump(expected.OriginalProxyJump)
 	}
-	curPort := cur.Port
-	if curPort <= 0 {
-		curPort = 22
+	expected.HasOriginalProxyJump = true
+	if !actual.HasOriginalProxyJump && actual.OriginalProxyJump == "" {
+		actual.OriginalProxyJump = actual.ProxyJump
+	} else {
+		actual.OriginalProxyJump = NormalizeProxyJump(actual.OriginalProxyJump)
 	}
-	newPort := newCfg.Port
-	if newPort <= 0 {
-		newPort = 22
+	actual.HasOriginalProxyJump = true
+	if actual.OriginalProxyJump == expected.OriginalProxyJump {
+		actual.ProxyJump = expected.ProxyJump
 	}
-	if newPort != curPort {
-		return fmt.Errorf("%w: host port changed (expected %d, got %d)",
-			ErrSnapshotMismatch, curPort, newPort)
+
+	if expected.ProxyJump != "" {
+		stripProxyCommandForDigestMatch(expected)
+		stripProxyCommandForDigestMatch(actual)
 	}
-	if newCfg.User != cur.User {
-		return fmt.Errorf("%w: user changed (expected %q, got %q)",
-			ErrSnapshotMismatch, cur.User, newCfg.User)
+
+	if normalizeAuthType(cur.configuredAuthType) == "auto" && normalizeAuthType(actual.AuthType) == "auto" {
+		expected.AuthType = actual.AuthType
 	}
-	if newCfg.KeyRef != cur.KeyRef || newCfg.TrustVersion != cur.TrustVersion {
-		return fmt.Errorf("%w: key reference or host trust version changed", ErrSnapshotMismatch)
-	}
-	if cur.Options.StrictHostKeyChecking() != newCfg.Options.StrictHostKeyChecking() ||
-		cur.Options.UserKnownHostsFile() != newCfg.Options.UserKnownHostsFile() {
-		return fmt.Errorf("%w: host trust options changed", ErrSnapshotMismatch)
-	}
-	if newCfg.KeyPath != cur.KeyPath {
-		return fmt.Errorf("%w: key path changed (expected %q, got %q)",
-			ErrSnapshotMismatch, cur.KeyPath, newCfg.KeyPath)
-	}
-	expectedJump := cur.ProxyJump
-	if cur.HasOriginalProxyJump {
-		expectedJump = cur.OriginalProxyJump
-	} else if cur.OriginalProxyJump != "" {
-		expectedJump = cur.OriginalProxyJump
-	}
-	actualJump := newCfg.ProxyJump
-	if newCfg.HasOriginalProxyJump {
-		actualJump = newCfg.OriginalProxyJump
-	} else if newCfg.OriginalProxyJump != "" {
-		actualJump = newCfg.OriginalProxyJump
-	}
-	if actualJump != expectedJump {
-		return fmt.Errorf("%w: proxy jump changed (expected %q, got %q)",
-			ErrSnapshotMismatch, expectedJump, actualJump)
+
+	expected.SudoMode = actual.SudoMode
+	expected.SudoUpdateToken = actual.SudoUpdateToken
+	expected.Execution = actual.Execution.Clone()
+	expected.PasswordPromptPattern = actual.PasswordPromptPattern
+
+	if !DigestClientConfig(expected, ZeroHopDigest).Equal(DigestClientConfig(actual, ZeroHopDigest)) {
+		return fmt.Errorf("%w: target configuration digest changed", ErrSnapshotMismatch)
 	}
 	return nil
+}
+
+// effectiveOriginalHost returns the %n value: an explicit OriginalHost, else nodeID.
+func effectiveOriginalHost(originalHost, nodeID string) string {
+	if trimmed := strings.TrimSpace(originalHost); trimmed != "" {
+		return trimmed
+	}
+	return nodeID
+}
+
+// NormalizeTargetContext returns a canonicalized copy of raw using env for
+// local-user fallback.
+func NormalizeTargetContext(raw TargetContext, env Environment) TargetContext {
+	port := raw.Port
+	if port <= 0 {
+		port = 22
+	}
+	user := raw.User
+	if user == "" {
+		user = env.LocalUser
+	}
+	return TargetContext{
+		Host:          cleanHostLiteral(raw.Host),
+		Port:          port,
+		User:          user,
+		OriginalHost:  strings.TrimSpace(raw.OriginalHost),
+		CanonicalHost: strings.TrimSpace(raw.CanonicalHost),
+		JumpHost:      NormalizeProxyJump(raw.JumpHost),
+		KeyPath:       raw.KeyPath,
+		Control:       raw.Control,
+	}
+}
+
+// BuildClientTargetContext builds a canonical TargetContext from nodeName,
+// cfg, env, and ctrl. A nil cfg safely falls back to nodeName, default port,
+// env.LocalUser, and ctrl.
+func BuildClientTargetContext(nodeName string, cfg *ClientConfig, env Environment, ctrl *ControlConfig) TargetContext {
+	if cfg == nil {
+		return NormalizeTargetContext(TargetContext{
+			OriginalHost: nodeName,
+			Control:      ctrl,
+		}, env)
+	}
+	originalHost := effectiveOriginalHost(cfg.OriginalHost, cfg.NodeID)
+	if strings.TrimSpace(originalHost) == "" {
+		originalHost = nodeName
+	}
+	return NormalizeTargetContext(TargetContext{
+		Host:          cfg.Address,
+		Port:          cfg.Port,
+		User:          cfg.User,
+		OriginalHost:  originalHost,
+		CanonicalHost: cfg.CanonicalHost,
+		JumpHost:      cfg.ProxyJump,
+		KeyPath:       cfg.KeyPath,
+		Control:       ctrl,
+	}, env)
 }

@@ -12,6 +12,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type Direction string
@@ -70,11 +71,25 @@ type Spec struct {
 	SourceModTime int64     `json:"sourceModTime,omitempty"`
 }
 
+func hasControlOrLineSep(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 func (s Spec) validateIdentity() error {
 	if s.RequestDigest != "" && !validHex(s.RequestDigest, sha256.Size) {
 		return errors.New("invalid transfer request digest")
 	}
-	if len(s.RequestedPath) > 4096 || strings.ContainsRune(s.RequestedPath, '\x00') {
+	if len(s.RequestedPath) > 4096 || hasControlOrLineSep(s.RequestedPath) {
 		return errors.New("invalid requested transfer path")
 	}
 	if s.RequestID == "" || len(s.RequestID) > 128 || s.Scope == "" || len(s.Scope) > 256 {
@@ -86,8 +101,48 @@ func (s Spec) validateIdentity() error {
 	return nil
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
 func isDriveRoot(p string) bool {
-	return len(p) == 3 && p[0] == '/' && p[2] == ':' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z'))
+	return len(p) == 3 && p[0] == '/' && p[2] == ':' && isASCIIAlpha(p[1])
+}
+
+func canonicalTransferDrivePath(p string) (string, bool) {
+	raw := p
+	if strings.HasPrefix(raw, "/") {
+		raw = strings.TrimLeft(raw, "/")
+	}
+	if len(raw) < 2 || !isASCIIAlpha(raw[0]) || raw[1] != ':' {
+		return "", false
+	}
+	if len(raw) > 2 && raw[2] != '/' && raw[2] != '\\' {
+		return "", false
+	}
+	drive := strings.ToUpper(raw[:1])
+	rest := strings.ReplaceAll(raw[2:], `\`, "/")
+	cleanRest := path.Clean("/" + rest)
+	if cleanRest == "/" {
+		return "/" + drive + ":", true
+	}
+	return "/" + drive + ":" + cleanRest, true
+}
+
+// sameTransferRemotePath reports whether two normalized remote transfer paths
+// target the same destination. Canonical Windows drive paths (/X:... or X:\...)
+// are compared case-insensitively because NTFS paths are case-insensitive; POSIX
+// paths preserve exact case sensitivity.
+func sameTransferRemotePath(a, b string) bool {
+	ca, okA := canonicalTransferDrivePath(a)
+	cb, okB := canonicalTransferDrivePath(b)
+	if okA && okB {
+		return strings.EqualFold(ca, cb)
+	}
+	if okA || okB {
+		return false
+	}
+	return a == b
 }
 
 func (s Spec) validate() error {
@@ -95,7 +150,7 @@ func (s Spec) validate() error {
 		return err
 	}
 	if !path.IsAbs(s.RemotePath) || path.Clean(s.RemotePath) != s.RemotePath || s.RemotePath == "/" || isDriveRoot(s.RemotePath) ||
-		len(s.RemotePath) > 4096 || strings.ContainsRune(s.RemotePath, '\x00') {
+		len(s.RemotePath) > 4096 || hasControlOrLineSep(s.RemotePath) {
 		return errors.New("transfer requires a normalized absolute remote file path")
 	}
 	if s.Size < 0 {

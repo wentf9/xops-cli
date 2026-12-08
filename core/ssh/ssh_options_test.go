@@ -65,6 +65,12 @@ func TestOptionRegistry_LookupAndNormalization(t *testing.T) {
 		{"MACs", "hmac-sha2-256", OptionMACs, "hmac-sha2-256"},
 		{"kex_algorithms", "curve25519-sha256", OptionKexAlgorithms, "curve25519-sha256"},
 		{"KexAlgorithms", "+diffie-hellman-group14-sha256", OptionKexAlgorithms, "+diffie-hellman-group14-sha256"},
+		{"certificate_file", "~/.ssh/id_ed25519-cert.pub", OptionCertificateFile, "~/.ssh/id_ed25519-cert.pub"},
+		{"CertificateFile", "NONE", OptionCertificateFile, "none"},
+		{"identity_agent", "NONE", OptionIdentityAgent, "none"},
+		{"IdentityAgent", "SSH_AUTH_SOCK", OptionIdentityAgent, "SSH_AUTH_SOCK"},
+		{"forward_agent", "True", OptionForwardAgent, "yes"},
+		{"ForwardAgent", "SSH_AUTH_SOCK", OptionForwardAgent, "SSH_AUTH_SOCK"},
 	}
 
 	opts := &Options{}
@@ -84,7 +90,7 @@ func TestOptionRegistry_LookupAndNormalization(t *testing.T) {
 		}
 	}
 
-	for _, removed := range []string{"compression", "Compression", "forward_agent", "ForwardAgent"} {
+	for _, removed := range []string{"compression", "Compression"} {
 		if _, ok := LookupOptionSpec(removed); ok {
 			t.Fatalf("expected %q to be removed from optionRegistry", removed)
 		}
@@ -197,9 +203,9 @@ func TestOptions_InheritanceAndControlBridge(t *testing.T) {
 		OptionConnectTimeout, "5s",
 	)
 
-	eff, err := EffectiveOptions(cli, node, global)
+	eff, err := MergeEffectiveOptions(cli, node, global)
 	if err != nil {
-		t.Fatalf("EffectiveOptions failed: %v", err)
+		t.Fatalf("MergeEffectiveOptions failed: %v", err)
 	}
 	if err := eff.ValidateEffective(); err != nil {
 		t.Fatalf("ValidateEffective failed: %v", err)
@@ -262,9 +268,9 @@ func TestOptions_ControlPathNoneNormalization(t *testing.T) {
 	// M4 (Root Cause 2): Higher tier overriding ControlPath over a middle tier's ControlPath=none
 	// must preserve the lower tier's ControlMaster=auto instead of prematurely zeroing it out.
 	tier1PathOverride := MustOptions(OptionControlPath, "/tmp/override.sock")
-	effMultiLayer, err := EffectiveOptions(tier1PathOverride, disableMux, global)
+	effMultiLayer, err := MergeEffectiveOptions(tier1PathOverride, disableMux, global)
 	if err != nil {
-		t.Fatalf("EffectiveOptions multi-layer failed: %v", err)
+		t.Fatalf("MergeEffectiveOptions multi-layer failed: %v", err)
 	}
 	if effMultiLayer.ControlMaster() != ControlMasterAuto || effMultiLayer.ControlPath() != "/tmp/override.sock" || effMultiLayer.ControlPersist() != "10m" {
 		t.Fatalf("expected Tier 1 path override to preserve Tier 3 ControlMaster=auto and ControlPersist=10m, got %+v", effMultiLayer.ControlConfig())
@@ -662,9 +668,9 @@ func verifyKeyPartialSuccessMismatch(
 	if err := sshCfgKey.HostKeyCallback("10.0.0.1:22", remoteAddr, mismatchedServerKey); err != nil {
 		t.Fatalf("HostKeyCallback(key) failed: %v", err)
 	}
-	// Stage 0 (publickey): allowed (returns nil, nil so ClientConfig.Auth[0] runs)
-	if m, err := sshCfgKey.AuthCallback(&cryptoSSH.ClientAuthContext{AllowedMethods: []string{"publickey"}}); err != nil || m != nil {
-		t.Fatalf("expected stage 0 publickey to proceed, got method=%v err=%v", m, err)
+	// Stage 0 (publickey): allowed (either returns candidate method or delegates to ClientConfig.Auth[0])
+	if m, err := sshCfgKey.AuthCallback(&cryptoSSH.ClientAuthContext{AllowedMethods: []string{"publickey"}}); err != nil || (m == nil && len(sshCfgKey.Auth) == 0) {
+		t.Fatalf("expected stage 0 publickey to proceed, got method=%v authLen=%d err=%v", m, len(sshCfgKey.Auth), err)
 	}
 	// Stage 1 (after publickey PartialSuccess, server asks for keyboard-interactive): must fail closed with ErrHostKeyMismatch
 	if _, err := sshCfgKey.AuthCallback(&cryptoSSH.ClientAuthContext{
@@ -832,16 +838,16 @@ func TestEdgeCases_KnownHostsDir_AgentIdentitiesOnly_AlgoDefaults_PlanNormalizat
 		t.Fatal("expected removing all default secure ciphers to fail normalization")
 	}
 
-	// 4. MergeOptionLayers keeps ImplicitTier4=false when a higher layer sets ControlPersist
+	// 4. MergeOptions keeps ImplicitTier4=false when a higher layer sets ControlPersist
 	t2 := MustOptions(OptionControlPersist, "10m")
 	t4 := MustOptions(OptionControlMaster, "auto", OptionControlPath, "/tmp/cm-%C")
 	t4.ImplicitTier4 = true
-	merged := MergeOptionLayers(t2, t4)
+	merged := MergeOptions(t2, t4)
 	if merged == nil || merged.ImplicitTier4 {
 		t.Fatalf("expected ImplicitTier4=false when Tier 2 explicitly sets ControlPersist, got %+v", merged)
 	}
 	t2NoPersist := MustOptions(OptionConnectTimeout, "5s")
-	mergedImplicit := MergeOptionLayers(t2NoPersist, t4)
+	mergedImplicit := MergeOptions(t2NoPersist, t4)
 	if mergedImplicit == nil || !mergedImplicit.ImplicitTier4 {
 		t.Fatalf("expected ImplicitTier4=true when only Tier 4 provides mux options, got %+v", mergedImplicit)
 	}
@@ -944,11 +950,19 @@ func TestBatchModeBlocksCredentialRecoveryAndResolveSecretHonorsConnectTimeout(t
 	)
 	defer func() { _ = conn.CloseAll() }()
 
-	// 1. Explicit AuthType: "key" with encrypted key and BatchMode=yes must not enter recoverableKeyAuth or prompt
+	// 1. Explicit AuthType: "key" with encrypted key and BatchMode=yes must not prompt or enter credential recovery
 	pemData, _ := generateTestEncryptedKey(t, "correct-passphrase")
 	encKeyPath := filepath.Join(t.TempDir(), "id_enc")
 	if err := os.WriteFile(encKeyPath, pemData, 0600); err != nil {
 		t.Fatalf("write encrypted key failed: %v", err)
+	}
+	_, hostPriv, genErr := ed25519.GenerateKey(rand.Reader)
+	if genErr != nil {
+		t.Fatalf("generate host key: %v", genErr)
+	}
+	hostKey, signerErr := cryptoSSH.NewSignerFromKey(hostPriv)
+	if signerErr != nil {
+		t.Fatalf("new host signer: %v", signerErr)
 	}
 	keyCfg := &ClientConfig{
 		NodeID:   "n-key-batch",
@@ -959,13 +973,55 @@ func TestBatchModeBlocksCredentialRecoveryAndResolveSecretHonorsConnectTimeout(t
 		KeyPath:  encKeyPath,
 		Options:  MustOptions(OptionBatchMode, "yes"),
 	}
-	// Clear resolver temporarily so resolveKeyAuth gets ErrInteractionRequired
-	conn.secretResolver = rejectSecretResolver{}
-	if _, _, err := conn.keyAuth(ctx, keyCfg, conn.getNodeSecretPrompter(keyCfg), nil); err == nil {
-		t.Fatal("expected keyAuth with encrypted key and BatchMode=yes to fail without passphrase")
+	// Clear resolver temporarily so key decryption receives ErrInteractionRequired.
+	batchConn := NewConnector(
+		nil,
+		WithSecretPrompter(prompter),
+		WithSecretResolver(rejectSecretResolver{}),
+		WithCredentialRecorder(failingCredentialRecorder{}),
+		WithHostKeyVerifier(&fixtureTrust{}),
+	)
+	defer func() { _ = batchConn.CloseAll() }()
+	sshCfg, release, err := batchConn.buildSSHConfig(ctx, keyCfg, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildSSHConfig unexpected error: %v", err)
 	}
+	if release != nil {
+		defer func() { _ = release() }()
+	}
+	srvCfg := &cryptoSSH.ServerConfig{
+		PublicKeyCallback: func(cryptoSSH.ConnMetadata, cryptoSSH.PublicKey) (*cryptoSSH.Permissions, error) {
+			return nil, errors.New("rejected")
+		},
+	}
+	srvCfg.AddHostKey(hostKey)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		if sc, acceptErr := ln.Accept(); acceptErr == nil {
+			defer func() { _ = sc.Close() }()
+			_ = sc.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _, _, _ = cryptoSSH.NewServerConn(sc, srvCfg)
+		}
+	}()
+	cc, dialErr := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if dialErr != nil {
+		t.Fatalf("dial loopback: %v", dialErr)
+	}
+	_ = cc.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, _, _, hsErr := cryptoSSH.NewClientConn(cc, ln.Addr().String(), sshCfg); hsErr == nil {
+		_ = cc.Close()
+		t.Fatal("expected BatchMode=yes handshake with encrypted key and no passphrase to fail")
+	}
+	_ = cc.Close()
+	<-srvDone
 	if prompter.promptCalled || prompter.reportCalled {
-		t.Fatalf("expected BatchMode=yes to block prompt and recovery report in keyAuth, got prompt=%v report=%v", prompter.promptCalled, prompter.reportCalled)
+		t.Fatalf("expected BatchMode=yes to block prompt and recovery report, got prompt=%v report=%v", prompter.promptCalled, prompter.reportCalled)
 	}
 
 	// 2. recordAuthUpdate with BatchMode=yes must not invoke ReportCredentialFailure
@@ -1050,10 +1106,10 @@ func TestClientBatchModeAndSnapshotCloningAndTargetTrustValidation(t *testing.T)
 		t.Fatal("expected mutating Client.ConnectionConfig().Options not to affect live client")
 	}
 
-	// Verify validateTargetCompatibility detects trust option drift
+	// Verify checkTargetDigestCompatibility detects trust option drift
 	newCfg := *cfg
 	newCfg.Options = MustOptions(OptionStrictHostKeyChecking, "no")
-	if err := validateTargetCompatibility(client.ConnectionConfig(), &newCfg); !errors.Is(err, ErrSnapshotMismatch) {
+	if err := checkTargetDigestCompatibility(client.ConnectionConfig(), &newCfg); !errors.Is(err, ErrSnapshotMismatch) {
 		t.Fatalf("expected ErrSnapshotMismatch when StrictHostKeyChecking changed, got %v", err)
 	}
 }

@@ -96,22 +96,27 @@ func (h *cliInteractionHandler) rememberOptions(policy string, cfg *config.Confi
 	return enabled, opts
 }
 
-// newCLIConnectorWithAdapterOptions builds the interactive CLI connector. The
-// explicit handler is required: WithInteractionHandler only installs secret and
-// host-key prompts, so the master connection-sharing confirmer must be wired to
-// the same handler (and prompt gate) as the rest of the session.
-func newCLIConnectorWithAdapterOptions(provider config.ConfigProvider, interaction *cliInteractionHandler, adpOpts []adapter.Option, opts ...ssh.Option) *ssh.Connector {
+// newCLIConnectorAndAdapter builds the interactive CLI connector and adapter.
+// The explicit handler is required: WithInteractionHandler only installs secret
+// and host-key prompts, so the master connection-sharing confirmer must be
+// wired to the same handler (and prompt gate) as the rest of the session.
+func newCLIConnectorAndAdapter(provider config.ConfigProvider, interaction *cliInteractionHandler, adpOpts []adapter.Option, opts ...ssh.Option) (*ssh.Connector, *adapter.SSHAdapter) {
 	if interaction == nil {
 		interaction = newCLIInteractionHandler()
 	}
 	opts = append([]ssh.Option{ssh.WithInteractionHandler(interaction), ssh.WithSessionConfirmer(interaction)}, opts...)
-	return adapter.NewConnectorWithAdapterOptions(provider, adpOpts, opts...)
+	return adapter.NewConnectorAndAdapter(provider, adpOpts, opts...)
 }
 
 // newNonInteractiveConnector 创建不安装任何交互提示器的非交互式连接器，
 // 适用于 Playbook、MCP 等批处理场景，确保缺少凭据时立即 fail-closed 而非等待终端输入。
 func newNonInteractiveConnector(provider config.ConfigProvider, adpOpts []adapter.Option, opts ...ssh.Option) *ssh.Connector {
-	return adapter.NewConnectorWithAdapterOptions(provider, adpOpts, opts...)
+	connector, _ := newNonInteractiveConnectorAndAdapter(provider, adpOpts, opts...)
+	return connector
+}
+
+func newNonInteractiveConnectorAndAdapter(provider config.ConfigProvider, adpOpts []adapter.Option, opts ...ssh.Option) (*ssh.Connector, *adapter.SSHAdapter) {
+	return adapter.NewConnectorAndAdapter(provider, adpOpts, opts...)
 }
 
 func (h *cliInteractionHandler) acquireGate(ctx context.Context) (func(), error) {
@@ -228,15 +233,23 @@ func resolveAskpassProgram() string {
 }
 
 func askpassCommandEnv(base []string) []string {
-	const prefix = "SSH_ASKPASS_PROMPT="
+	const (
+		promptPrefix = "SSH_ASKPASS_PROMPT="
+		muxPrefix    = sshMuxDaemonEnv + "="
+		bgPrefix     = sshBackgroundChildEnv + "="
+	)
 	env := make([]string, 0, len(base)+1)
 	for _, kv := range base {
-		if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+		if hasEnvPrefixFold(kv, promptPrefix) || hasEnvPrefixFold(kv, muxPrefix) || hasEnvPrefixFold(kv, bgPrefix) {
 			continue
 		}
 		env = append(env, kv)
 	}
-	return append(env, prefix+"confirm")
+	return append(env, promptPrefix+"confirm")
+}
+
+func hasEnvPrefixFold(kv, prefix string) bool {
+	return len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix)
 }
 
 func isAskpassApproved(out []byte) bool {
@@ -365,15 +378,34 @@ func formatHostKeyPrompt(req ssh.HostKeyConfirmation) string {
 	if algo != "" {
 		algo = algo + " "
 	}
+	var sshfpLine string
+	switch req.SSHFPStatus {
+	case ssh.SSHFPStatusMatchedVerified:
+		sshfpLine = translateWithFallback("prompt_host_key_sshfp_matched_verified", "Matching host key fingerprint found in DNS (DNSSEC verified).")
+	case ssh.SSHFPStatusMatchedUnverified:
+		sshfpLine = translateWithFallback("prompt_host_key_sshfp_matched_unverified", "Matching host key fingerprint found in DNS (NOT DNSSEC verified).")
+	case ssh.SSHFPStatusMismatch:
+		sshfpLine = translateWithFallback("prompt_host_key_sshfp_mismatch", "WARNING: DNS SSHFP record DOES NOT MATCH the presented host key!")
+	}
 	text := i18n.Tf("prompt_host_key_confirm", map[string]any{
 		"Hostname":    req.Hostname,
 		"Algorithm":   algo,
 		"Fingerprint": req.Fingerprint,
 	})
 	if text == "prompt_host_key_confirm" {
-		return fmt.Sprintf("The authenticity of host '%s' can't be established.\n%skey fingerprint is %s.\nAre you sure you want to continue connecting (yes/no)? ", req.Hostname, algo, req.Fingerprint)
+		text = fmt.Sprintf("The authenticity of host '%s' can't be established.\n%skey fingerprint is %s.\nAre you sure you want to continue connecting (yes/no)? ", req.Hostname, algo, req.Fingerprint)
 	}
-	return text
+	if sshfpLine == "" {
+		return text
+	}
+	return sshfpLine + "\n" + text
+}
+
+func translateWithFallback(key, fallback string) string {
+	if s := i18n.T(key); s != "" && s != key {
+		return s
+	}
+	return fallback
 }
 
 // confirmRemember shares the cancellable terminal prompt gate with SSH prompts.

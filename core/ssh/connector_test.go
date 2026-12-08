@@ -101,7 +101,10 @@ func TestConnector_Connect_ConcurrentStaleProbeRunsOnce(t *testing.T) {
 		requestSeen: make(chan struct{}),
 		release:     make(chan struct{}),
 	}
-	connector.clients.Set("node-1", &PooledClient{SSHClient: &ssh.Client{Conn: deadConn}})
+	nodeKey := DigestClientConfig(NewClientConfig(*store.cfg), ZeroHopDigest)
+	if _, err := connector.pool.Publish(nodeKey, &PooledClient{SSHClient: &ssh.Client{Conn: deadConn}}, nil, nil); err != nil {
+		t.Fatalf("publish dead client failed: %v", err)
+	}
 
 	firstDone := make(chan error, 1)
 	secondDone := make(chan error, 1)
@@ -131,7 +134,7 @@ func TestConnector_Connect_ConcurrentStaleProbeRunsOnce(t *testing.T) {
 	if got := deadConn.requestCount.Load(); got != 1 {
 		t.Errorf("expected one serialized stale probe, got %d", got)
 	}
-	if _, ok := connector.clients.Get("node-1"); ok {
+	if _, ok := connector.pool.Get(nodeKey); ok {
 		t.Error("stale client remained in pool")
 	}
 }
@@ -156,7 +159,10 @@ func TestConnector_Connect_CallerCancellationDoesNotCloseSharedClient(t *testing
 		requestSeen: make(chan struct{}),
 		release:     make(chan struct{}),
 	}
-	connector.clients.Set("node-1", &PooledClient{SSHClient: &ssh.Client{Conn: healthyConn}})
+	nodeKey := DigestClientConfig(NewClientConfig(*store.cfg), ZeroHopDigest)
+	if _, err := connector.pool.Publish(nodeKey, &PooledClient{SSHClient: &ssh.Client{Conn: healthyConn}}, nil, nil); err != nil {
+		t.Fatalf("publish healthy client failed: %v", err)
+	}
 
 	firstCtx, cancelFirst := context.WithCancel(context.Background())
 	firstDone := make(chan error, 1)
@@ -272,8 +278,8 @@ func TestConnector_CloseAllCancelsInFlightHandshake(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("in-flight Connect did not return after CloseAll")
 	}
-	if connector.clients.Count() != 0 {
-		t.Errorf("expected empty client pool after CloseAll, got %d", connector.clients.Count())
+	if connector.pool.Count() != 0 {
+		t.Errorf("expected empty client pool after CloseAll, got %d", connector.pool.Count())
 	}
 	if _, connectErr := connector.Connect(context.Background(), "node-1"); !errors.Is(connectErr, ErrConnectorClosed) {
 		t.Errorf("expected ErrConnectorClosed after CloseAll, got %v", connectErr)
@@ -355,7 +361,10 @@ func TestConnector_Connect_Cached(t *testing.T) {
 
 	// 模拟已存在缓存连接
 	dummyClient := &ssh.Client{}
-	connector.clients.Set("node-1", &PooledClient{SSHClient: dummyClient})
+	nodeKey := DigestClientConfig(NewClientConfig(*store.cfg), ZeroHopDigest)
+	if _, err := connector.pool.Publish(nodeKey, &PooledClient{SSHClient: dummyClient}, nil, nil); err != nil {
+		t.Fatalf("publish cached client failed: %v", err)
+	}
 
 	ctx := context.Background()
 	client, err := connector.Connect(ctx, "node-1")
@@ -411,7 +420,10 @@ func TestConnector_Connect_Reconnection(t *testing.T) {
 	dummyClient := &ssh.Client{
 		Conn: mc,
 	}
-	connector.clients.Set("node-1", &PooledClient{SSHClient: dummyClient})
+	nodeKey := DigestClientConfig(NewClientConfig(*store.cfg), ZeroHopDigest)
+	if _, err := connector.pool.Publish(nodeKey, &PooledClient{SSHClient: dummyClient}, nil, nil); err != nil {
+		t.Fatalf("publish stale client failed: %v", err)
+	}
 
 	ctx := context.Background()
 	_, err := connector.Connect(ctx, "node-1")
@@ -420,7 +432,7 @@ func TestConnector_Connect_Reconnection(t *testing.T) {
 	}
 
 	// 验证连接是否已从缓存中移除
-	if _, ok := connector.clients.Get("node-1"); ok {
+	if _, ok := connector.pool.Get(nodeKey); ok {
 		t.Error("expected node-1 to be evicted from clients cache")
 	}
 
@@ -487,8 +499,18 @@ func TestConnector_Connect_ResolvedProxyChainUsesRootClient(t *testing.T) {
 	}}
 	connector := newTestConnector(store, WithInteractionHandler(&mockUI{}))
 	// nil Conn 的客户端仅用于验证计划顺序和包装结果，不执行网络探测。
-	connector.clients.Set("target", &PooledClient{SSHClient: &ssh.Client{}})
-	connector.clients.Set("jump", &PooledClient{SSHClient: &ssh.Client{}})
+	plan, err := connector.resolveConnectionPlan(context.Background(), "target")
+	if err != nil {
+		t.Fatalf("resolveConnectionPlan failed: %v", err)
+	}
+	jumpPooled := &PooledClient{SSHClient: &ssh.Client{}}
+	if _, err := connector.pool.Publish(plan[1].hopDigest(), jumpPooled, nil, nil); err != nil {
+		t.Fatalf("publish jump failed: %v", err)
+	}
+	targetPooled := &PooledClient{SSHClient: &ssh.Client{}, parentKey: plan[0].parentDigest}
+	if _, err := connector.pool.Publish(plan[0].hopDigest(), targetPooled, jumpPooled, nil); err != nil {
+		t.Fatalf("publish target failed: %v", err)
+	}
 
 	client, err := connector.Connect(context.Background(), "target")
 	if err != nil {
@@ -499,7 +521,7 @@ func TestConnector_Connect_ResolvedProxyChainUsesRootClient(t *testing.T) {
 	}
 
 	// 测试客户端没有底层 Conn，清空后再关闭 Connector，避免对无效 mock 执行 Close。
-	connector.clients.Clear()
+	connector.pool.Clear()
 	if err := connector.CloseAll(); err != nil {
 		t.Logf("CloseAll failed: %v", err)
 	}
@@ -557,8 +579,9 @@ type mockProxyJumpStore struct {
 func TestConnector_ResolveConnectionPlan_MultiHopProxyJump(t *testing.T) {
 	store := &mockProxyJumpStore{cfgs: map[string]*ClientConfig{
 		"target":         {NodeID: "target", ProxyJump: "openssh:first, openssh:second"},
-		"openssh:first":  {NodeID: "openssh:first", ProxyJump: "ignored"},
+		"openssh:first":  {NodeID: "openssh:first", ProxyJump: "openssh:outer"},
 		"openssh:second": {NodeID: "openssh:second", ProxyJump: "ignored"},
+		"openssh:outer":  {NodeID: "openssh:outer"},
 	}}
 	connector := newTestConnector(store)
 	t.Cleanup(func() {
@@ -571,34 +594,44 @@ func TestConnector_ResolveConnectionPlan_MultiHopProxyJump(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveConnectionPlan failed: %v", err)
 	}
-	if len(plan) != 3 {
-		t.Fatalf("got %d plan nodes, want 3", len(plan))
+	if len(plan) != 4 {
+		t.Fatalf("got %d plan nodes, want 4", len(plan))
 	}
-	if plan[0].name != "target" || plan[1].name != "openssh:second" || plan[2].name != "openssh:first" {
-		t.Fatalf("unexpected plan order: %q, %q, %q", plan[0].name, plan[1].name, plan[2].name)
+	if plan[0].name != "target" || plan[1].name != "openssh:second" || plan[2].name != "openssh:first" || plan[3].name != "openssh:outer" {
+		t.Fatalf("unexpected plan order: %q, %q, %q, %q", plan[0].name, plan[1].name, plan[2].name, plan[3].name)
 	}
 	if plan[1].cfg.ProxyJump != "openssh:first" {
 		t.Fatalf("second hop proxy is %q, want openssh:first", plan[1].cfg.ProxyJump)
 	}
-	if plan[2].cfg.ProxyJump != "" {
-		t.Fatalf("first hop proxy is %q, want direct connection", plan[2].cfg.ProxyJump)
+	if plan[2].cfg.ProxyJump != "openssh:outer" {
+		t.Fatalf("first hop proxy is %q, want openssh:outer", plan[2].cfg.ProxyJump)
+	}
+	if plan[3].cfg.ProxyJump != "" {
+		t.Fatalf("outer hop proxy is %q, want direct connection", plan[3].cfg.ProxyJump)
 	}
 }
 
 func TestConnector_ResolveConnectionPlan_MultiHopProxyJump_CompatibilityCheck(t *testing.T) {
+	outerJumpCfg := &ClientConfig{
+		NodeID:    "openssh:outer",
+		Address:   "192.168.1.0",
+		Port:      22,
+		User:      "outeruser",
+		ProxyJump: "",
+	}
 	firstJumpCfg := &ClientConfig{
 		NodeID:    "openssh:first",
 		Address:   "192.168.1.1",
 		Port:      22,
 		User:      "jumpuser",
-		ProxyJump: "ignored", // 配置库中首跳配置了 ignored
+		ProxyJump: "openssh:outer", // 首跳自身 ProxyJump 必须递归展开而非被静默清空
 	}
 	secondJumpCfg := &ClientConfig{
 		NodeID:    "openssh:second",
 		Address:   "192.168.1.2",
 		Port:      22,
 		User:      "jumpuser",
-		ProxyJump: "",
+		ProxyJump: "ignored", // 中间跳自身配置被显式链前缀 openssh:first 覆盖，但 OriginalProxyJump 保留 "ignored"
 	}
 	targetCfg := &ClientConfig{
 		NodeID:    "target",
@@ -610,6 +643,7 @@ func TestConnector_ResolveConnectionPlan_MultiHopProxyJump_CompatibilityCheck(t 
 
 	store := &mockProxyJumpStore{cfgs: map[string]*ClientConfig{
 		"target":         targetCfg,
+		"openssh:outer":  outerJumpCfg,
 		"openssh:first":  firstJumpCfg,
 		"openssh:second": secondJumpCfg,
 	}}
@@ -622,45 +656,49 @@ func TestConnector_ResolveConnectionPlan_MultiHopProxyJump_CompatibilityCheck(t 
 	if err != nil {
 		t.Fatalf("resolveConnectionPlan failed: %v", err)
 	}
-
-	// 验证计划节点与校验
-	// plan[2] 是首跳 openssh:first，执行态 ProxyJump 被重写为 ""，但原始快照保留为 "ignored"
-	if plan[2].name != "openssh:first" {
-		t.Fatalf("plan[2] name = %q, want openssh:first", plan[2].name)
-	}
-	if plan[2].cfg.ProxyJump != "" {
-		t.Fatalf("plan[2] runtime ProxyJump = %q, want empty", plan[2].cfg.ProxyJump)
-	}
-	if plan[2].cfg.OriginalProxyJump != "ignored" {
-		t.Fatalf("plan[2] OriginalProxyJump = %q, want ignored", plan[2].cfg.OriginalProxyJump)
+	if len(plan) != 4 {
+		t.Fatalf("len(plan) = %d, want 4 ([target, openssh:second, openssh:first, openssh:outer])", len(plan))
 	}
 
-	// [P2] 核心断言：配置完全未变时，首跳执行态快照与 store 中原始配置校验必须成功，绝不误报 "expected \"\", got \"ignored\""
-	freshFirstCfg, err := store.GetConfig("openssh:first")
-	if err != nil {
-		t.Fatalf("GetConfig openssh:first failed: %v", err)
+	// plan = [target, openssh:second, openssh:first, openssh:outer]
+	if plan[1].name != "openssh:second" || plan[1].cfg.ProxyJump != "openssh:first" || plan[1].cfg.OriginalProxyJump != "ignored" {
+		t.Fatalf("plan[1] = (name=%q ProxyJump=%q OriginalProxyJump=%q), want (openssh:second, openssh:first, ignored)",
+			plan[1].name, plan[1].cfg.ProxyJump, plan[1].cfg.OriginalProxyJump)
 	}
-	if err := validateTargetCompatibility(plan[2].cfg.ToConnectionConfig(), freshFirstCfg); err != nil {
-		t.Fatalf("validateTargetCompatibility unexpectedly failed for first hop: %v", err)
+	if plan[2].name != "openssh:first" || plan[2].cfg.ProxyJump != "openssh:outer" || plan[2].cfg.OriginalProxyJump != "openssh:outer" {
+		t.Fatalf("plan[2] = (name=%q ProxyJump=%q OriginalProxyJump=%q), want (openssh:first, openssh:outer, openssh:outer)",
+			plan[2].name, plan[2].cfg.ProxyJump, plan[2].cfg.OriginalProxyJump)
+	}
+	if plan[3].name != "openssh:outer" || plan[3].cfg.ProxyJump != "" {
+		t.Fatalf("plan[3] = (name=%q ProxyJump=%q), want (openssh:outer, empty)", plan[3].name, plan[3].cfg.ProxyJump)
 	}
 
-	// 同样验证第二跳
+	// [P2] 核心断言：配置完全未变时，运行时重写过 ProxyJump 的中间跳与 store 中原始配置校验必须成功
 	freshSecondCfg, err := store.GetConfig("openssh:second")
 	if err != nil {
 		t.Fatalf("GetConfig openssh:second failed: %v", err)
 	}
-	if err := validateTargetCompatibility(plan[1].cfg.ToConnectionConfig(), freshSecondCfg); err != nil {
-		t.Fatalf("validateTargetCompatibility unexpectedly failed for second hop: %v", err)
+	if err := checkTargetDigestCompatibility(plan[1].cfg.ToConnectionConfig(), freshSecondCfg); err != nil {
+		t.Fatalf("checkTargetDigestCompatibility unexpectedly failed for second hop: %v", err)
+	}
+
+	// 同样验证首跳与最外层跳
+	freshFirstCfg, err := store.GetConfig("openssh:first")
+	if err != nil {
+		t.Fatalf("GetConfig openssh:first failed: %v", err)
+	}
+	if err := checkTargetDigestCompatibility(plan[2].cfg.ToConnectionConfig(), freshFirstCfg); err != nil {
+		t.Fatalf("checkTargetDigestCompatibility unexpectedly failed for first hop: %v", err)
 	}
 
 	// 验证真正被外部篡改时会被拦截
-	tamperedFirstCfg := *freshFirstCfg
-	tamperedFirstCfg.ProxyJump = "tampered-jump"
-	tamperedFirstCfg.OriginalProxyJump = "tampered-jump"
-	tamperedFirstCfg.HasOriginalProxyJump = true
-	tamperedErr := validateTargetCompatibility(plan[2].cfg.ToConnectionConfig(), &tamperedFirstCfg)
+	tamperedSecondCfg := *freshSecondCfg
+	tamperedSecondCfg.ProxyJump = "tampered-jump"
+	tamperedSecondCfg.OriginalProxyJump = "tampered-jump"
+	tamperedSecondCfg.HasOriginalProxyJump = true
+	tamperedErr := checkTargetDigestCompatibility(plan[1].cfg.ToConnectionConfig(), &tamperedSecondCfg)
 	if tamperedErr == nil {
-		t.Fatal("expected validateTargetCompatibility to fail when proxy jump tampered, got nil")
+		t.Fatal("expected checkTargetDigestCompatibility to fail when proxy jump tampered, got nil")
 	}
 	if !errors.Is(tamperedErr, ErrSnapshotMismatch) {
 		t.Fatalf("expected ErrSnapshotMismatch when proxy jump tampered, got: %v", tamperedErr)
@@ -674,8 +712,21 @@ func TestConnector_Connect_MultiHopProxyJump(t *testing.T) {
 		"openssh:second": {NodeID: "openssh:second"},
 	}}
 	connector := newTestConnector(store, WithInteractionHandler(&mockUI{}))
-	for nodeID := range store.cfgs {
-		connector.clients.Set(nodeID, &PooledClient{SSHClient: &ssh.Client{}})
+	plan, err := connector.resolveConnectionPlan(t.Context(), "target")
+	if err != nil {
+		t.Fatalf("resolveConnectionPlan failed: %v", err)
+	}
+	firstPooled := &PooledClient{SSHClient: &ssh.Client{}}
+	if _, err := connector.pool.Publish(plan[2].hopDigest(), firstPooled, nil, nil); err != nil {
+		t.Fatalf("publish first failed: %v", err)
+	}
+	secondPooled := &PooledClient{SSHClient: &ssh.Client{}, parentKey: plan[1].parentDigest}
+	if _, err := connector.pool.Publish(plan[1].hopDigest(), secondPooled, firstPooled, nil); err != nil {
+		t.Fatalf("publish second failed: %v", err)
+	}
+	targetPooled := &PooledClient{SSHClient: &ssh.Client{}, parentKey: plan[0].parentDigest}
+	if _, err := connector.pool.Publish(plan[0].hopDigest(), targetPooled, secondPooled, nil); err != nil {
+		t.Fatalf("publish target failed: %v", err)
 	}
 
 	client, err := connector.Connect(t.Context(), "target")
@@ -685,7 +736,7 @@ func TestConnector_Connect_MultiHopProxyJump(t *testing.T) {
 	if client.Config().NodeID != "target" {
 		t.Fatalf("got final node %q, want target", client.Config().NodeID)
 	}
-	connector.clients.Clear()
+	connector.pool.Clear()
 	if err := connector.CloseAll(); err != nil {
 		t.Errorf("close connector: %v", err)
 	}
@@ -758,7 +809,7 @@ func TestConnector_DefaultFailClosed_RejectsHostKey(t *testing.T) {
 
 	_, sshPub := generateTestEncryptedKey(t, "unused")
 
-	promptErr := connector.promptHostKeyVerification(context.Background(), "unknown-host", nil, sshPub)
+	promptErr := connector.promptHostKeyVerification(context.Background(), "unknown-host", nil, sshPub, SSHFPStatusNone)
 	if promptErr == nil {
 		t.Fatal("expected error, got nil")
 	}

@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/user"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
+	"github.com/wentf9/xops-cli/core/ssh"
+	"github.com/wentf9/xops-cli/core/verdict"
 	"github.com/wentf9/xops-cli/pkg/i18n"
 	"github.com/wentf9/xops-cli/pkg/models"
 	fileutils "github.com/wentf9/xops-cli/pkg/utils/file"
@@ -19,6 +24,7 @@ import (
 type ConnectionTarget struct {
 	Selector     string
 	RawSelector  string
+	OriginalHost string
 	User         string
 	HasUser      bool
 	Port         uint16
@@ -27,17 +33,35 @@ type ConnectionTarget struct {
 	HasProxyJump bool
 }
 
-// EnsureNodeOptions carries connection intent and optional creation attributes.
-type EnsureNodeOptions struct {
-	Target       ConnectionTarget
-	DefaultUser  string
-	Password     string
-	IdentityFile string
-	Passphrase   string
+// PendingNodeUpdate describes optional CLI mutations to stage against an
+// existing saved node during WithPendingNode. Staged updates are validated
+// against the full configuration graph before dialing, are visible through
+// Resolve and ResolveConnection for the scoped session, and are persisted to
+// disk only when PendingLease.Confirm succeeds.
+type PendingNodeUpdate struct {
+	Enabled      bool
+	JumpHost     string
 	Alias        string
 	Tags         []string
 	SudoMode     models.SudoMode
-	SuPwd        string
+	RememberAuth bool
+	HasPassword  bool
+	IdentityFile string
+}
+
+// EnsureNodeOptions carries connection intent and optional creation or staged
+// saved-node update attributes.
+type EnsureNodeOptions struct {
+	Target         ConnectionTarget
+	DefaultUser    string
+	Password       string
+	IdentityFile   string
+	Passphrase     string
+	Alias          string
+	Tags           []string
+	SudoMode       models.SudoMode
+	SuPwd          string
+	ExistingUpdate PendingNodeUpdate
 }
 
 // EnsureNodeResult contains the resolved or created node ID and mutation details.
@@ -58,14 +82,16 @@ type ResolvedTarget struct {
 	MatchedNodeID string
 	// BaseNodeID is the saved or OpenSSH virtual node ID matched by Selector
 	// before applying user/port overrides, if any.
-	BaseNodeID   string
-	Host         string
-	Port         uint16
-	User         string
-	ProxyJump    string
-	KeyPath      string
-	OpenSSHAlias string
-	Created      bool
+	BaseNodeID    string
+	Host          string
+	Port          uint16
+	User          string
+	ProxyJump     string
+	KeyPath       string
+	OpenSSHAlias  string
+	CanonicalHost string
+	Provenance    NodeProvenance
+	Created       bool
 }
 
 type canonicalTargetInfo struct {
@@ -76,17 +102,15 @@ type canonicalTargetInfo struct {
 	ProxyJump            string
 	DefaultUser          string
 	OpenSSHAlias         string
+	CanonicalHost        string
 	AmbiguousDefaultUser bool
 	AmbiguousCandidates  []string
 }
 
 // FormatHostPort formats host and port, enclosing IPv6 addresses in brackets.
 func FormatHostPort(address string, port uint16) string {
-	cleaned := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(address), "]"), "[")
-	if strings.Contains(cleaned, ":") {
-		return fmt.Sprintf("[%s]:%d", cleaned, port)
-	}
-	return fmt.Sprintf("%s:%d", cleaned, port)
+	cleaned := StripHostBrackets(address)
+	return net.JoinHostPort(cleaned, strconv.Itoa(int(port)))
 }
 
 // FormatNodeID formats node ID using user@host:port (with IPv6 bracketed if necessary).
@@ -94,13 +118,144 @@ func FormatNodeID(user, address string, port uint16) string {
 	return fmt.Sprintf("%s@%s", user, FormatHostPort(address, port))
 }
 
+// ValidatePersistableIdentityPath verifies that raw is a concrete identity key
+// path suitable for persisting into Identity.KeyPath (excluding "none", OpenSSH
+// % tokens, ${ENV} placeholders, invalid control/token syntax, and unresolved
+// ~user prefixes).
+func ValidatePersistableIdentityPath(raw string) error {
+	setting, err := ssh.ParseIdentityPathSetting(raw, true)
+	if err != nil {
+		return err
+	}
+	if !setting.Persistable() {
+		return fmt.Errorf("identity path %q is not persistable", raw)
+	}
+	expanded := fileutils.ToAbsolutePath(setting.Raw)
+	if expanded == "" || strings.HasPrefix(expanded, "~") {
+		return fmt.Errorf("identity path %q cannot be resolved to an absolute local path", raw)
+	}
+	return nil
+}
+
+// NormalizePersistableIdentityPath converts a persistable identity key path into an
+// absolute path, returning "" for non-persistable syntaxes ("none", %tokens, ${ENV},
+// or unresolved ~user).
+func NormalizePersistableIdentityPath(raw string) string {
+	if err := ValidatePersistableIdentityPath(raw); err != nil {
+		return ""
+	}
+	return fileutils.ToAbsolutePath(strings.TrimSpace(raw))
+}
+
+// ValidateNodeID ensures a persisted node identifier is non-empty, free of
+// control or line-separator characters, and does not collide with the reserved
+// "openssh" virtual namespace (case-insensitive).
+func ValidateNodeID(nodeID string) error {
+	if hasControlOrLineSepChar(nodeID) {
+		return fmt.Errorf("invalid node ID %q: contains invalid control character", nodeID)
+	}
+	trimmed := strings.TrimSpace(nodeID)
+	if trimmed == "" {
+		return fmt.Errorf("node ID cannot be empty")
+	}
+	if strings.EqualFold(trimmed, "openssh") || hasOpenSSHPrefix(trimmed) {
+		return fmt.Errorf("node ID %q is reserved for OpenSSH virtual targets", trimmed)
+	}
+	return nil
+}
+
+// ValidateNodeAlias enforces the single strict node/host alias rule across CLI,
+// TUI, and configuration persistence: rejects control/line-separator characters,
+// whitespace-only values, '@' and ':' delimiters, the reserved "openssh" virtual
+// namespace (case-insensitive), and values that cannot round-trip as a TargetRef.
+func ValidateNodeAlias(alias string) error {
+	if alias == "" {
+		return nil
+	}
+	if hasControlOrLineSepChar(alias) {
+		return fmt.Errorf("invalid alias %q: contains invalid control character", alias)
+	}
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" {
+		return fmt.Errorf("invalid alias %q: cannot be whitespace-only", alias)
+	}
+	if strings.ContainsAny(trimmed, "@:") {
+		return fmt.Errorf("invalid alias %q: cannot contain '@' or ':'", trimmed)
+	}
+	if strings.EqualFold(trimmed, "openssh") || hasOpenSSHPrefix(trimmed) {
+		return fmt.Errorf("alias %q is reserved for OpenSSH virtual targets", trimmed)
+	}
+	ref, err := ParseTargetRef(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid alias %q: %w", trimmed, err)
+	}
+	if ref.OpenSSH {
+		return fmt.Errorf("alias %q is reserved for OpenSSH virtual targets", trimmed)
+	}
+	if err := ref.Validate(); err != nil {
+		return fmt.Errorf("invalid alias %q: %w", trimmed, err)
+	}
+	return nil
+}
+
+// ValidateNodeAliases ensures every custom alias in aliases satisfies ValidateNodeAlias.
+func ValidateNodeAliases(aliases []string) error {
+	for _, alias := range aliases {
+		if err := ValidateNodeAlias(alias); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateConcreteHostAddress ensures raw is a concrete host address or hostname
+// suitable for persisted inventory host records, rejecting empty values, control
+// or line-separator characters, internal whitespace, malformed brackets, ','
+// separators, '@' user delimiters, non-IPv6 ':' delimiters, and the reserved
+// "openssh" / "openssh:" virtual namespace (case-insensitive).
+func ValidateConcreteHostAddress(raw string) error {
+	if hasControlOrLineSepChar(raw) {
+		return fmt.Errorf("%w: invalid host address %q: contains invalid control character", ssh.ErrSSHOptionsValidation, raw)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%w: host address cannot be empty", ssh.ErrSSHOptionsValidation)
+	}
+	if strings.EqualFold(trimmed, "openssh") || hasOpenSSHPrefix(trimmed) {
+		return fmt.Errorf("%w: invalid host address %q: openssh selector cannot be used as a concrete host address", ssh.ErrSSHOptionsValidation, raw)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("%w: invalid host address %q: contains whitespace", ssh.ErrSSHOptionsValidation, raw)
+		}
+	}
+	if strings.ContainsRune(trimmed, ',') {
+		return fmt.Errorf("%w: invalid host address %q: cannot contain ','", ssh.ErrSSHOptionsValidation, raw)
+	}
+	if strings.ContainsRune(trimmed, '@') {
+		return fmt.Errorf("%w: invalid host address %q: cannot contain '@'", ssh.ErrSSHOptionsValidation, raw)
+	}
+	if strings.ContainsAny(trimmed, "[]") && StripHostBrackets(trimmed) == trimmed {
+		return fmt.Errorf("%w: invalid host address %q: malformed brackets", ssh.ErrSSHOptionsValidation, raw)
+	}
+	if strings.ContainsRune(trimmed, ':') && !isBareOrBracketedIPv6Literal(trimmed) {
+		return fmt.Errorf("%w: invalid host address %q: contains ':' outside a valid IPv6 literal", ssh.ErrSSHOptionsValidation, raw)
+	}
+	return nil
+}
+
 type openSSHParserSource interface {
 	GetOpenSSHParser() *OpenSSHParser
 }
 
-type openSSHAliasStore interface {
-	SetNodeOpenSSHAlias(nodeID, alias string)
-	NodeOpenSSHAlias(nodeID string) string
+// HasOpenSSHConfig reports whether provider has an active loaded OpenSSH config
+// (false when provider is nil, -F none was specified, or ~/.ssh/config is absent).
+func HasOpenSSHConfig(provider ConfigProvider) bool {
+	if provider == nil {
+		return false
+	}
+	r, _ := resolveTargetHelper(provider)
+	return r != nil && r.provider != nil && r.provider.openSSH != nil && r.provider.openSSH.cfg != nil
 }
 
 func resolveTargetHelper(provider ConfigProvider) (*Repository, *Configuration) {
@@ -113,11 +268,23 @@ func resolveTargetHelper(provider ConfigProvider) (*Repository, *Configuration) 
 	if p, ok := provider.(*Provider); ok && p != nil {
 		return &Repository{provider: p}, p.Snapshot()
 	}
+	if ov, ok := provider.(*openSSHOverrideProvider); ok && ov != nil && ov.repo != nil {
+		return ov.repo, ov.repo.Snapshot()
+	}
 	if fr, ok := provider.(*frozenRepository); ok && fr != nil {
 		return resolveTargetHelper(fr.ConfigProvider)
 	}
-	snap := provider.Snapshot()
-	lookup, aliases, _ := buildIndexes(snap, false)
+	var (
+		snap    *Configuration
+		origins map[string]OpenSSHOrigin
+	)
+	if src, ok := provider.(interface {
+		snapshotWithOrigins() (*Configuration, map[string]OpenSSHOrigin)
+	}); ok {
+		snap, origins = src.snapshotWithOrigins()
+	} else {
+		snap = provider.Snapshot()
+	}
 	var parser *OpenSSHParser
 	if src, ok := provider.(openSSHParserSource); ok {
 		parser = src.GetOpenSSHParser()
@@ -125,25 +292,82 @@ func resolveTargetHelper(provider ConfigProvider) (*Repository, *Configuration) 
 	if parser == nil {
 		parser = &OpenSSHParser{cfg: nil}
 	}
-	p := &Provider{
-		cfg:         snap,
-		lookupIndex: lookup,
-		aliasIndex:  aliases,
-		openSSH:     parser,
-	}
+	p := newProvider(snap, parser)
+	populateProviderOriginsFromBase(p, snap, provider, origins)
 	return &Repository{provider: p}, snap
 }
 
-func recordResolvedOpenSSHAlias(r *Repository, provider ConfigProvider, nodeID, alias string) {
-	if nodeID == "" || alias == "" {
+func populateProviderOriginsFromBase(p *Provider, snap *Configuration, provider ConfigProvider, origins map[string]OpenSSHOrigin) {
+	if p == nil || snap == nil || snap.Nodes == nil {
 		return
 	}
-	if r != nil {
-		r.SetNodeOpenSSHAlias(nodeID, alias)
+	if origins != nil {
+		for nodeID, origin := range origins {
+			if _, exists := snap.Nodes.Get(nodeID); exists && !origin.IsZero() {
+				p.SetNodeOpenSSHOrigin(nodeID, origin)
+			}
+		}
+		return
 	}
-	if store, ok := provider.(openSSHAliasStore); ok {
-		store.SetNodeOpenSSHAlias(nodeID, alias)
+	if origSrc, ok := provider.(interface{ NodeOpenSSHOrigin(string) OpenSSHOrigin }); ok {
+		for _, nodeID := range snap.Nodes.Keys() {
+			if origin := origSrc.NodeOpenSSHOrigin(nodeID); !origin.IsZero() {
+				p.SetNodeOpenSSHOrigin(nodeID, origin)
+			}
+		}
+		return
 	}
+	for _, nodeID := range snap.Nodes.Keys() {
+		if n, ok := provider.GetNode(nodeID); ok && (n.OpenSSHAlias != "" || n.CanonicalHost != "") {
+			p.SetNodeOpenSSHOrigin(nodeID, OpenSSHOrigin{Alias: n.OpenSSHAlias, CanonicalHost: n.CanonicalHost})
+		}
+	}
+}
+
+func normalizeOriginalHost(raw string) string {
+	orig := strings.TrimSpace(UnwrapOpenSSHSelector(raw))
+	if orig == "" {
+		return ""
+	}
+	if parsedHost, _, _, err := parseOpenSSHHostSpec(orig); err == nil && parsedHost != "" {
+		orig = parsedHost
+	}
+	return StripHostBrackets(orig)
+}
+
+func canonicalOriginalAlias(parser *OpenSSHParser, rawOrig, lookupHost string) string {
+	orig := normalizeOriginalHost(rawOrig)
+	cleanLookup := StripHostBrackets(lookupHost)
+	if orig != "" && !strings.EqualFold(orig, cleanLookup) {
+		return orig
+	}
+	return resolveOpenSSHAliasName(parser, lookupHost)
+}
+
+func backfillCanonicalTargetMetadata(target ConnectionTarget, candidateHost string, openSSHAlias, canonicalHost *string) {
+	canon := canonicalTargetHost(target, candidateHost)
+	if canonicalHost != nil && *canonicalHost == "" && canon != "" {
+		*canonicalHost = canon
+	}
+	if openSSHAlias != nil && *openSSHAlias == "" && canon != "" {
+		if orig := normalizeOriginalHost(target.OriginalHost); orig != "" {
+			*openSSHAlias = orig
+		}
+	}
+}
+
+func resolveVirtualNodeForTarget(parser *OpenSSHParser, lookupHost string, target ConnectionTarget) (models.Node, models.Host, models.Identity, error) {
+	if parser == nil {
+		parser = &OpenSSHParser{}
+	}
+	cleanHost, inlineUser, inlinePort, err := parseOpenSSHHostSpec(lookupHost)
+	if err != nil {
+		cleanHost = lookupHost
+	}
+	if orig := normalizeOriginalHost(target.OriginalHost); orig != "" && !strings.EqualFold(orig, cleanHost) {
+		return parser.getVirtualNodeWithCanonical(orig, cleanHost, inlineUser, inlinePort, lookupHost)
+	}
+	return parser.GetVirtualNode(lookupHost)
 }
 
 func normalizeTargetSelector(cfg *Configuration, lookup map[string][]string, aliases map[string]string, target ConnectionTarget) (ConnectionTarget, string) {
@@ -155,7 +379,7 @@ func normalizeTargetSelector(cfg *Configuration, lookup map[string][]string, ali
 	if err != nil || parsedHost == "" {
 		return target, selector
 	}
-	cleanHost := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(parsedHost), "]"), "[")
+	cleanHost := StripHostBrackets(parsedHost)
 	if cleanHost == "" || isAlreadySplitCompositeTarget(target, selector, parsedUser, parsedPort) {
 		return target, selector
 	}
@@ -178,7 +402,7 @@ func normalizeTargetSelector(cfg *Configuration, lookup map[string][]string, ali
 }
 
 func isDirectOrIndexedSelector(cfg *Configuration, lookup map[string][]string, aliases map[string]string, selector string) bool {
-	if selector == "" || strings.HasPrefix(selector, OpenSSHNodePrefix) {
+	if selector == "" || hasOpenSSHPrefix(selector) {
 		return true
 	}
 	if cfg != nil && cfg.Nodes != nil {
@@ -189,7 +413,7 @@ func isDirectOrIndexedSelector(cfg *Configuration, lookup map[string][]string, a
 	if nid, ok := aliases[selector]; ok && nid != "" {
 		return true
 	}
-	return len(lookup[selector]) > 0
+	return len(lookupBySelector(lookup, selector)) > 0
 }
 
 func isAlreadySplitCompositeTarget(target ConnectionTarget, selector, parsedUser string, parsedPort uint16) bool {
@@ -208,6 +432,7 @@ type targetDecision struct {
 	MatchedNodeID    string
 	BaseNodeID       string
 	OpenSSHAlias     string
+	CanonicalHost    string
 	Canonical        canonicalTargetInfo
 	EffectiveUser    string
 	EffectivePort    uint16
@@ -215,9 +440,13 @@ type targetDecision struct {
 }
 
 // ResolveTarget resolves a ConnectionTarget against a read-only ConfigProvider
-// using the exact same resolution rules as PrepareNodeContext / EnsureNodeContext,
+// using the exact same resolution rules as WithPendingNode / EnsureNodeContext,
 // without mutating persisted state or creating pending nodes.
 func ResolveTarget(provider ConfigProvider, target ConnectionTarget) (ResolvedTarget, error) {
+	return resolveTargetWithDefaultUser(provider, target, "")
+}
+
+func resolveTargetWithDefaultUser(provider ConfigProvider, target ConnectionTarget, explicitDefaultUser string) (ResolvedTarget, error) {
 	if provider == nil {
 		return ResolvedTarget{}, fmt.Errorf("configuration provider is nil")
 	}
@@ -229,12 +458,13 @@ func ResolveTarget(provider ConfigProvider, target ConnectionTarget) (ResolvedTa
 	if err != nil {
 		return ResolvedTarget{}, fmt.Errorf("build configuration indexes failed: %w", err)
 	}
-	decision, err := r.evaluateTargetDecision(cfg, lookup, aliases, target, "")
+	defaultUser := strings.TrimSpace(explicitDefaultUser)
+	decision, err := r.evaluateTargetDecision(cfg, lookup, aliases, target, defaultUser)
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
 	if !decision.NeedsCreation {
-		return r.buildMatchedResolvedTarget(provider, decision.MatchedNodeID, decision.BaseNodeID, decision.OpenSSHAlias, decision.NormalizedTarget)
+		return r.buildMatchedResolvedTarget(provider, decision.MatchedNodeID, decision.BaseNodeID, decision.OpenSSHAlias, decision.CanonicalHost, decision.NormalizedTarget, defaultUser)
 	}
 	return r.buildCreatedResolvedTargetWithUserPort(provider, cfg, decision.Canonical, decision.EffectiveUser, decision.EffectivePort, decision.NormalizedTarget)
 }
@@ -262,6 +492,9 @@ func (r *Repository) evaluateTargetDecision(
 	target ConnectionTarget,
 	explicitDefaultUser string,
 ) (targetDecision, error) {
+	if hasControlOrLineSepChar(target.Selector) {
+		return targetDecision{}, fmt.Errorf("%w: invalid target selector %q: contains invalid control character", ssh.ErrSSHOptionsValidation, target.Selector)
+	}
 	normTarget, selector := normalizeTargetSelector(cfg, lookup, aliases, target)
 	if selector == "" {
 		return targetDecision{}, fmt.Errorf("target selector is empty")
@@ -277,16 +510,147 @@ func (r *Repository) evaluateTargetDecision(
 		return targetDecision{}, err
 	}
 	if decision.NeedsCreation {
-		targetNodeID := FormatNodeID(decision.EffectiveUser, decision.Canonical.Address, decision.EffectivePort)
-		if _, exists := cfg.Nodes.Get(targetNodeID); exists {
+		matches := narrowMatchingNodesBySelector(
+			findMatchingNodes(cfg, decision.EffectiveUser, decision.Canonical.Address, decision.EffectivePort),
+			aliases,
+			decision.Selector,
+			strings.TrimSpace(decision.NormalizedTarget.RawSelector),
+		)
+		switch len(matches) {
+		case 1:
+			matchedID := matches[0]
+			node, _ := cfg.Nodes.Get(matchedID)
 			if decision.BaseNodeID == "" {
-				decision.BaseNodeID = targetNodeID
+				decision.BaseNodeID = matchedID
 			}
-			decision.MatchedNodeID = targetNodeID
+			decision.OpenSSHAlias, decision.CanonicalHost = r.resolveSavedNodeDecisionMetadata(
+				matchedID, node, decision.NormalizedTarget, decision.Selector, decision.OpenSSHAlias, decision.CanonicalHost,
+			)
+			decision.MatchedNodeID = matchedID
 			decision.NeedsCreation = false
+		case 0:
+			// Keep NeedsCreation = true when no saved node matches the semantic
+			// endpoint even if FormatNodeID(...) is held by an unrelated node.
+		default:
+			return targetDecision{}, &AmbiguousNodeError{Selector: decision.Selector, Candidates: matches}
 		}
 	}
 	return decision, nil
+}
+
+func validateExplicitOpenSSHTargetSelector(selector string, target ConnectionTarget) (clean, lookupHost, inlineUser string, inlinePort uint16, err error) {
+	rawSelector := target.Selector
+	if rawSelector == "" {
+		rawSelector = selector
+	}
+	if !hasOpenSSHPrefix(rawSelector) || hasControlOrLineSepChar(rawSelector) || hasAnyWhitespace(rawSelector) {
+		return "", "", "", 0, fmt.Errorf("parse openssh host %q failed: invalid openssh selector", rawSelector)
+	}
+	return parseExplicitOpenSSHSelector(rawSelector)
+}
+
+func (r *Repository) resolveExplicitOpenSSHVirtualTarget(
+	selector string,
+	target ConnectionTarget,
+	explicitDefaultUser string,
+) (targetDecision, bool, error) {
+	if _, ok := cutOpenSSHPrefix(selector); !ok {
+		return targetDecision{}, false, nil
+	}
+	clean, lookupHost, inlineUser, inlinePort, err := validateExplicitOpenSSHTargetSelector(selector, target)
+	if err != nil {
+		return targetDecision{}, true, err
+	}
+	parser := r.openSSHParserOrEmpty()
+	vnode, vhost, vident, err := resolveVirtualNodeForTarget(parser, lookupHost, target)
+	if err != nil {
+		return targetDecision{}, true, fmt.Errorf("resolve openssh host %q: %w", clean, err)
+	}
+	basePort := normalizedHostPort(vhost.Port)
+	baseUser := strings.TrimSpace(vident.User)
+
+	effectiveUser := inlineUser
+	if target.HasUser && strings.TrimSpace(target.User) != "" {
+		effectiveUser = strings.TrimSpace(target.User)
+	}
+	if effectiveUser == "" {
+		effectiveUser, err = resolveEffectiveUser(target, explicitDefaultUser, baseUser)
+		if err != nil {
+			return targetDecision{}, true, err
+		}
+	}
+
+	effectivePort := basePort
+	if inlinePort != 0 {
+		effectivePort = inlinePort
+	}
+	if target.HasPort && target.Port != 0 {
+		effectivePort = target.Port
+	}
+
+	matchedID := OpenSSHNodePrefix + FormatNodeID(effectiveUser, lookupHost, effectivePort)
+	if !target.HasUser && !target.HasPort {
+		matchedID = OpenSSHNodePrefix + clean
+	} else if inlineUser == "" && inlinePort == 0 && effectiveUser == baseUser && effectivePort == basePort {
+		matchedID = OpenSSHNodePrefix + lookupHost
+	}
+
+	openSSHAlias := canonicalOriginalAlias(parser, target.OriginalHost, lookupHost)
+	canonicalHost := canonicalTargetHost(target, lookupHost)
+	canonicalInfo := canonicalTargetInfo{
+		BaseNodeID:    OpenSSHNodePrefix + lookupHost,
+		Address:       StripHostBrackets(vhost.Address),
+		Port:          basePort,
+		IdentityFile:  vident.KeyPath,
+		ProxyJump:     vnode.ProxyJump,
+		DefaultUser:   baseUser,
+		OpenSSHAlias:  openSSHAlias,
+		CanonicalHost: canonicalHost,
+	}
+	return targetDecision{
+		NormalizedTarget: target,
+		Selector:         selector,
+		MatchedNodeID:    matchedID,
+		BaseNodeID:       canonicalInfo.BaseNodeID,
+		OpenSSHAlias:     canonicalInfo.OpenSSHAlias,
+		CanonicalHost:    canonicalInfo.CanonicalHost,
+		Canonical:        canonicalInfo,
+		EffectiveUser:    effectiveUser,
+		EffectivePort:    effectivePort,
+	}, true, nil
+}
+
+func (r *Repository) resolveSavedNodeDecisionMetadata(
+	matchedID string,
+	node models.Node,
+	target ConnectionTarget,
+	selector, openSSHAlias, canonHost string,
+) (string, string) {
+	backfillCanonicalTargetMetadata(target, selector, &openSSHAlias, &canonHost)
+	if openSSHAlias == "" && canonHost == "" {
+		openSSHAlias, canonHost = r.effectiveNodeMetadata(matchedID, node)
+	}
+	return openSSHAlias, canonHost
+}
+
+func (r *Repository) savedNodeDecision(
+	cfg *Configuration,
+	target ConnectionTarget,
+	selector, matchedID, baseID, openSSHAlias, canonHost string,
+) targetDecision {
+	node, _ := cfg.Nodes.Get(matchedID)
+	openSSHAlias, canonHost = r.resolveSavedNodeDecisionMetadata(matchedID, node, target, selector, openSSHAlias, canonHost)
+	if baseID == "" {
+		baseID = matchedID
+	}
+	return targetDecision{
+		NormalizedTarget: target,
+		Selector:         selector,
+		MatchedNodeID:    matchedID,
+		BaseNodeID:       baseID,
+		OpenSSHAlias:     openSSHAlias,
+		CanonicalHost:    canonHost,
+	}
 }
 
 func (r *Repository) evaluateBareTargetDecision(
@@ -297,39 +661,34 @@ func (r *Repository) evaluateBareTargetDecision(
 	target ConnectionTarget,
 	explicitDefaultUser string,
 ) (targetDecision, error) {
+	if decision, handled, err := r.resolveExplicitOpenSSHVirtualTarget(selector, target, explicitDefaultUser); handled {
+		return decision, err
+	}
 	if _, exists := cfg.Nodes.Get(selector); exists {
-		return targetDecision{
-			NormalizedTarget: target,
-			Selector:         selector,
-			MatchedNodeID:    selector,
-			BaseNodeID:       selector,
-		}, nil
+		return r.savedNodeDecision(cfg, target, selector, selector, selector, "", ""), nil
 	}
 	if nid, ok := aliases[selector]; ok && nid != "" {
-		return targetDecision{
-			NormalizedTarget: target,
-			Selector:         selector,
-			MatchedNodeID:    nid,
-			BaseNodeID:       nid,
-		}, nil
+		return r.savedNodeDecision(cfg, target, selector, nid, nid, "", ""), nil
 	}
-	candidates := lookup[selector]
+	candidates := lookupBySelector(lookup, selector)
 	switch len(candidates) {
 	case 1:
-		return targetDecision{
-			NormalizedTarget: target,
-			Selector:         selector,
-			MatchedNodeID:    candidates[0],
-			BaseNodeID:       candidates[0],
-		}, nil
+		return r.savedNodeDecision(cfg, target, selector, candidates[0], candidates[0], "", ""), nil
 	case 0:
-		if nid, alias, ok := r.matchBareOpenSSHSelector(selector); ok {
+		nid, alias, vErr := r.matchBareOpenSSHSelector(selector, target)
+		if vErr != nil {
+			return targetDecision{}, vErr
+		}
+		if nid != "" {
+			canonHost := canonicalTargetHost(target, selector)
+			backfillCanonicalTargetMetadata(target, selector, &alias, &canonHost)
 			return targetDecision{
 				NormalizedTarget: target,
 				Selector:         selector,
 				MatchedNodeID:    nid,
 				BaseNodeID:       nid,
 				OpenSSHAlias:     alias,
+				CanonicalHost:    canonHost,
 			}, nil
 		}
 		canonicalInfo, err := r.resolveCanonicalTargetInfo(cfg, lookup, aliases, selector, target)
@@ -349,6 +708,7 @@ func (r *Repository) evaluateBareTargetDecision(
 			Selector:         selector,
 			BaseNodeID:       canonicalInfo.BaseNodeID,
 			OpenSSHAlias:     canonicalInfo.OpenSSHAlias,
+			CanonicalHost:    canonicalInfo.CanonicalHost,
 			Canonical:        canonicalInfo,
 			EffectiveUser:    effectiveUser,
 			EffectivePort:    effectivePort,
@@ -367,6 +727,9 @@ func (r *Repository) evaluateExplicitTargetDecision(
 	target ConnectionTarget,
 	explicitDefaultUser string,
 ) (targetDecision, error) {
+	if decision, handled, err := r.resolveExplicitOpenSSHVirtualTarget(selector, target, explicitDefaultUser); handled {
+		return decision, err
+	}
 	canonicalInfo, err := r.resolveCanonicalTargetInfo(cfg, lookup, aliases, selector, target)
 	if err != nil {
 		return targetDecision{}, err
@@ -399,34 +762,39 @@ func (r *Repository) evaluateExplicitTargetDecision(
 		if baseID == "" {
 			baseID = matches[0]
 		}
-		return targetDecision{
-			NormalizedTarget: target,
-			Selector:         selector,
-			MatchedNodeID:    matches[0],
-			BaseNodeID:       baseID,
-			OpenSSHAlias:     canonicalInfo.OpenSSHAlias,
-			Canonical:        canonicalInfo,
-			EffectiveUser:    effectiveUser,
-			EffectivePort:    effectivePort,
-		}, nil
+		decision := r.savedNodeDecision(cfg, target, selector, matches[0], baseID, canonicalInfo.OpenSSHAlias, canonicalInfo.CanonicalHost)
+		decision.Canonical = canonicalInfo
+		decision.EffectiveUser = effectiveUser
+		decision.EffectivePort = effectivePort
+		return decision, nil
 	case 0:
-		if nid, alias := r.matchOpenSSHVirtualNode(selector, effectiveUser, effectivePort); nid != "" {
-			return targetDecision{
-				NormalizedTarget: target,
-				Selector:         selector,
-				MatchedNodeID:    nid,
-				BaseNodeID:       nid,
-				OpenSSHAlias:     alias,
-				Canonical:        canonicalInfo,
-				EffectiveUser:    effectiveUser,
-				EffectivePort:    effectivePort,
-			}, nil
+		if canonicalInfo.BaseNodeID == "" || IsOpenSSHNodeID(canonicalInfo.BaseNodeID) {
+			nid, alias, vErr := r.matchOpenSSHVirtualNode(selector, effectiveUser, effectivePort, canonicalInfo.Address, target)
+			if vErr != nil {
+				return targetDecision{}, vErr
+			}
+			if nid != "" {
+				canonHost := canonicalTargetHost(target, selector)
+				backfillCanonicalTargetMetadata(target, selector, &alias, &canonHost)
+				return targetDecision{
+					NormalizedTarget: target,
+					Selector:         selector,
+					MatchedNodeID:    nid,
+					BaseNodeID:       nid,
+					OpenSSHAlias:     alias,
+					CanonicalHost:    canonHost,
+					Canonical:        canonicalInfo,
+					EffectiveUser:    effectiveUser,
+					EffectivePort:    effectivePort,
+				}, nil
+			}
 		}
 		return targetDecision{
 			NormalizedTarget: target,
 			Selector:         selector,
 			BaseNodeID:       canonicalInfo.BaseNodeID,
 			OpenSSHAlias:     canonicalInfo.OpenSSHAlias,
+			CanonicalHost:    canonicalInfo.CanonicalHost,
 			Canonical:        canonicalInfo,
 			EffectiveUser:    effectiveUser,
 			EffectivePort:    effectivePort,
@@ -439,44 +807,33 @@ func (r *Repository) evaluateExplicitTargetDecision(
 
 func (r *Repository) buildMatchedResolvedTarget(
 	provider ConfigProvider,
-	matchedID, baseID, openSSHAlias string,
+	matchedID, baseID, openSSHAlias, canonicalHost string,
 	target ConnectionTarget,
+	explicitDefaultUser string,
 ) (ResolvedTarget, error) {
-	if openSSHAlias != "" {
-		recordResolvedOpenSSHAlias(r, provider, matchedID, openSSHAlias)
+	if IsOpenSSHNodeID(matchedID) {
+		return r.buildMatchedOpenSSHResolvedTarget(provider, matchedID, baseID, openSSHAlias, canonicalHost, target, explicitDefaultUser)
 	}
 	node, host, ident, err := provider.Resolve(matchedID)
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
-	cleanAddr := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host.Address), "]"), "[")
+	cleanAddr := StripHostBrackets(host.Address)
 	port := host.Port
 	if port == 0 {
 		port = 22
 	}
 	user := ident.User
 	if user == "" {
-		if defUser, uErr := resolveEffectiveUser(target, "", ""); uErr == nil {
+		if defUser, uErr := resolveEffectiveUser(target, explicitDefaultUser, ""); uErr == nil {
 			user = defUser
 		}
 	}
-	jump := node.ProxyJump
-	if target.HasProxyJump {
-		jump = strings.TrimSpace(target.ProxyJump)
-		if jump != "" {
-			if resolvedJump, jErr := provider.ResolveProxyJumpChain(jump); jErr == nil {
-				jump = resolvedJump
-			}
-		}
-	}
-	alias := openSSHAlias
-	if alias == "" {
-		alias = r.effectiveNodeOpenSSHAlias(matchedID, node)
-	}
-	if alias == "" && strings.HasPrefix(matchedID, OpenSSHNodePrefix) {
-		if r.provider != nil && r.provider.openSSH != nil {
-			alias = resolveOpenSSHAliasName(r.provider.openSSH, matchedID)
-		}
+	alias, canon := r.resolveSavedNodeDecisionMetadata(matchedID, node, target, target.Selector, openSSHAlias, canonicalHost)
+	destTarget := buildProxyJumpTargetFromSavedNode(matchedID, alias, canon, target.Selector, host, ident)
+	jump, err := normalizeTargetJumpForTarget(provider, destTarget, node.ProxyJump, target)
+	if err != nil {
+		return ResolvedTarget{}, err
 	}
 	return ResolvedTarget{
 		NodeID:        matchedID,
@@ -488,8 +845,400 @@ func (r *Repository) buildMatchedResolvedTarget(
 		ProxyJump:     jump,
 		KeyPath:       ident.KeyPath,
 		OpenSSHAlias:  alias,
+		CanonicalHost: canon,
+		Provenance:    ProvenanceSavedManaged,
 		Created:       false,
 	}, nil
+}
+
+func (r *Repository) buildMatchedOpenSSHResolvedTarget(
+	provider ConfigProvider,
+	matchedID, baseID, openSSHAlias, canonicalHost string,
+	target ConnectionTarget,
+	explicitDefaultUser string,
+) (ResolvedTarget, error) {
+	cleanMatched, _ := cutOpenSSHPrefix(matchedID)
+	lookupHost, inlineUser, inlinePort, parseErr := parseOpenSSHHostSpec(cleanMatched)
+	if parseErr != nil {
+		return ResolvedTarget{}, fmt.Errorf("parse openssh host %q failed: %w", cleanMatched, parseErr)
+	}
+	parser := r.openSSHParserOrEmpty()
+	node, host, ident, err := resolveVirtualNodeForTarget(parser, lookupHost, target)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	cleanAddr := StripHostBrackets(host.Address)
+	port := host.Port
+	if target.HasPort && target.Port > 0 {
+		port = target.Port
+	} else if inlinePort != 0 {
+		port = inlinePort
+	}
+	if port == 0 {
+		port = 22
+	}
+	user := ident.User
+	if target.HasUser && strings.TrimSpace(target.User) != "" {
+		user = strings.TrimSpace(target.User)
+	} else if inlineUser != "" {
+		user = inlineUser
+	}
+	if user == "" {
+		if defUser, uErr := resolveEffectiveUser(target, explicitDefaultUser, ""); uErr == nil {
+			user = defUser
+		}
+	}
+	alias := openSSHAlias
+	if alias == "" {
+		alias = canonicalOriginalAlias(parser, target.OriginalHost, lookupHost)
+	}
+	backfillCanonicalTargetMetadata(target, lookupHost, &alias, &canonicalHost)
+	destTarget := ProxyJumpTarget{
+		NodeID:        matchedID,
+		Selector:      target.Selector,
+		OpenSSHAlias:  alias,
+		CanonicalHost: canonicalHost,
+		Host:          cleanAddr,
+		Port:          port,
+		User:          user,
+	}
+	jump, err := normalizeTargetJumpForTarget(provider, destTarget, node.ProxyJump, target)
+	if err != nil {
+		return ResolvedTarget{}, err
+	}
+	return ResolvedTarget{
+		NodeID:        matchedID,
+		MatchedNodeID: matchedID,
+		BaseNodeID:    baseID,
+		Host:          cleanAddr,
+		Port:          port,
+		User:          user,
+		ProxyJump:     jump,
+		KeyPath:       ident.KeyPath,
+		OpenSSHAlias:  alias,
+		CanonicalHost: canonicalHost,
+		Provenance:    ProvenanceOpenSSHVirtual,
+		Created:       false,
+	}, nil
+}
+
+func parseOptionalNodeProxyJump(raw string) (ssh.ProxySetting, error) {
+	if err := ValidateRawProxyJumpTokens(raw); err != nil {
+		return ssh.UnsetProxySetting(), fmt.Errorf("invalid node ProxyJump %q: %w", raw, err)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return ssh.UnsetProxySetting(), nil
+	}
+	ps, err := ssh.ParseProxyJump(raw)
+	if err != nil {
+		return ssh.UnsetProxySetting(), fmt.Errorf("invalid node ProxyJump %q: %w", raw, err)
+	}
+	return ps, nil
+}
+
+func validateJumpTargetsSyntax(targets []string) ([]string, error) {
+	out := make([]string, 0, len(targets))
+	for _, rawHop := range targets {
+		hop := strings.TrimSpace(rawHop)
+		if hop == "" {
+			return nil, fmt.Errorf("%w: empty ProxyJump hop", ssh.ErrSSHOptionsValidation)
+		}
+		ref, err := ParseTargetRef(hop)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid jump host %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
+		}
+		if err := ref.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: invalid jump host %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
+		}
+		if ref.OpenSSH {
+			out = append(out, ref.NormalizedString())
+		} else {
+			out = append(out, hop)
+		}
+	}
+	return out, nil
+}
+
+func normalizeTargetJump(provider ConfigProvider, baseJump string, target ConnectionTarget) (string, error) {
+	return normalizeTargetJumpForTarget(provider, ProxyJumpTarget{}, baseJump, target)
+}
+
+func normalizeTargetJumpForTarget(provider ConfigProvider, dest ProxyJumpTarget, baseJump string, target ConnectionTarget) (string, error) {
+	var (
+		cfg     *Configuration
+		openSSH *OpenSSHParser
+	)
+	if provider != nil {
+		var r *Repository
+		r, cfg = resolveTargetHelper(provider)
+		if r != nil && r.provider != nil {
+			openSSH = r.provider.openSSH
+		}
+	}
+	return normalizeTargetJumpForTargetWithConfig(cfg, openSSH, dest, baseJump, target)
+}
+
+func tier3ShadowsTier4ProxyJump(cfg *Configuration) bool {
+	if cfg == nil || cfg.SSHOptions == nil {
+		return false
+	}
+	ps := cfg.SSHOptions.ProxyCommandSetting()
+	return ps.Kind() == ssh.ProxyCommand || ps.Kind() == ssh.ProxyDisabled
+}
+
+func normalizeTargetJumpForTargetWithConfig(cfg *Configuration, openSSH *OpenSSHParser, dest ProxyJumpTarget, baseJump string, target ConnectionTarget) (string, error) {
+	basePS, err := parseOptionalNodeProxyJump(baseJump)
+	if err != nil {
+		return "", err
+	}
+	if baseTargets, ok := basePS.JumpTargets(); ok {
+		if _, vErr := validateJumpTargetsSyntax(baseTargets); vErr != nil {
+			return "", vErr
+		}
+	}
+	if target.HasProxyJump || target.ProxyJump != "" {
+		return resolveExplicitTargetJumpWithConfig(cfg, openSSH, dest, target.ProxyJump)
+	}
+	if basePS.Kind() != ssh.ProxyJump {
+		return "", nil
+	}
+	if IsOpenSSHNodeID(dest.NodeID) && tier3ShadowsTier4ProxyJump(cfg) {
+		return "", nil
+	}
+	targets, _ := basePS.JumpTargets()
+	resolvedJump, err := resolveBaseTargetJumpWithConfig(cfg, openSSH, dest, targets)
+	if err != nil {
+		return "", err
+	}
+	if cErr := validateProxyJumpChainCycleWithConfig(cfg, openSSH, dest, resolvedJump, baseJump); cErr != nil {
+		return "", cErr
+	}
+	return resolvedJump, nil
+}
+
+func resolveExplicitTargetJumpWithConfig(cfg *Configuration, openSSH *OpenSSHParser, dest ProxyJumpTarget, rawJump string) (string, error) {
+	if err := ValidateRawProxyJumpTokens(rawJump); err != nil {
+		return "", fmt.Errorf("invalid target ProxyJump %q: %w", rawJump, err)
+	}
+	ps, pErr := ssh.ParseProxyJump(rawJump)
+	if pErr != nil {
+		return "", fmt.Errorf("invalid target ProxyJump %q: %w", rawJump, pErr)
+	}
+	if ps.Kind() != ssh.ProxyJump {
+		return "", nil
+	}
+	jump := strings.TrimSpace(rawJump)
+	var resolvedJump string
+	if cfg != nil {
+		var jErr error
+		resolvedJump, jErr = ResolveProxyJumpChainWithConfig(cfg, openSSH, rawJump)
+		if jErr != nil {
+			return "", jErr
+		}
+	} else {
+		targets, _ := ps.JumpTargets()
+		validated, vErr := validateJumpTargetsSyntax(targets)
+		if vErr != nil {
+			return "", vErr
+		}
+		resolvedJump = strings.Join(validated, ",")
+	}
+	if cErr := validateProxyJumpChainCycleWithConfig(cfg, openSSH, dest, resolvedJump, jump); cErr != nil {
+		return "", cErr
+	}
+	return resolvedJump, nil
+}
+
+func resolveBaseTargetJumpWithConfig(cfg *Configuration, openSSH *OpenSSHParser, dest ProxyJumpTarget, targets []string) (string, error) {
+	if cfg == nil {
+		validated, err := validateJumpTargetsSyntax(targets)
+		if err != nil {
+			return "", err
+		}
+		return strings.Join(validated, ","), nil
+	}
+	if IsOpenSSHNodeID(dest.NodeID) {
+		return validateVirtualJumpTargetsWithConfig(cfg, openSSH, targets)
+	}
+	validated, err := validateJumpTargetsSyntax(targets)
+	if err != nil {
+		return "", err
+	}
+	return ResolveProxyJumpChainWithConfig(cfg, openSSH, strings.Join(validated, ","))
+}
+
+func (r *Repository) openSSHParserOrNil() *OpenSSHParser {
+	if r != nil && r.provider != nil {
+		return r.provider.openSSH
+	}
+	return nil
+}
+
+func (r *Repository) validateMatchedDecisionJump(cfg *Configuration, decision targetDecision, explicitDefaultUser string) error {
+	_, err := r.validateMatchedDecisionJumpReturningDest(cfg, decision, explicitDefaultUser)
+	return err
+}
+
+func (r *Repository) validateMatchedDecisionJumpReturningDest(cfg *Configuration, decision targetDecision, explicitDefaultUser string) (ProxyJumpTarget, error) {
+	dest, baseJump, err := r.matchedDecisionJumpTarget(cfg, decision.MatchedNodeID, decision.OpenSSHAlias, decision.CanonicalHost, decision.NormalizedTarget, explicitDefaultUser)
+	if err != nil {
+		return ProxyJumpTarget{}, err
+	}
+	if _, err := normalizeTargetJumpForTargetWithConfig(cfg, r.openSSHParserOrNil(), dest, baseJump, decision.NormalizedTarget); err != nil {
+		return ProxyJumpTarget{}, err
+	}
+	return dest, nil
+}
+
+func (r *Repository) matchedDecisionJumpTarget(
+	cfg *Configuration,
+	matchedID, openSSHAlias, canonicalHost string,
+	target ConnectionTarget,
+	explicitDefaultUser string,
+) (ProxyJumpTarget, string, error) {
+	if IsOpenSSHNodeID(matchedID) {
+		cleanMatched, _ := cutOpenSSHPrefix(matchedID)
+		lookupHost, inlineUser, inlinePort, parseErr := parseOpenSSHHostSpec(cleanMatched)
+		if parseErr != nil {
+			return ProxyJumpTarget{}, "", fmt.Errorf("parse openssh host %q failed: %w", cleanMatched, parseErr)
+		}
+		parser := r.openSSHParserOrEmpty()
+		node, host, ident, err := resolveVirtualNodeForTarget(parser, lookupHost, target)
+		if err != nil {
+			return ProxyJumpTarget{}, "", err
+		}
+		cleanAddr := StripHostBrackets(host.Address)
+		port := host.Port
+		if target.HasPort && target.Port > 0 {
+			port = target.Port
+		} else if inlinePort != 0 {
+			port = inlinePort
+		}
+		if port == 0 {
+			port = 22
+		}
+		user := ident.User
+		if target.HasUser && strings.TrimSpace(target.User) != "" {
+			user = strings.TrimSpace(target.User)
+		} else if inlineUser != "" {
+			user = inlineUser
+		}
+		if user == "" {
+			if defUser, uErr := resolveEffectiveUser(target, explicitDefaultUser, ""); uErr == nil {
+				user = defUser
+			}
+		}
+		alias := openSSHAlias
+		if alias == "" {
+			alias = canonicalOriginalAlias(parser, target.OriginalHost, lookupHost)
+		}
+		backfillCanonicalTargetMetadata(target, lookupHost, &alias, &canonicalHost)
+		return ProxyJumpTarget{
+			NodeID:        matchedID,
+			Selector:      target.Selector,
+			OpenSSHAlias:  alias,
+			CanonicalHost: canonicalHost,
+			Host:          cleanAddr,
+			Port:          port,
+			User:          user,
+		}, node.ProxyJump, nil
+	}
+	if cfg == nil || cfg.Nodes == nil {
+		return ProxyJumpTarget{}, "", fmt.Errorf("node %q: %w", matchedID, ErrNodeNotFound)
+	}
+	node, ok := cfg.Nodes.Get(matchedID)
+	if !ok {
+		return ProxyJumpTarget{}, "", fmt.Errorf("node %q: %w", matchedID, ErrNodeNotFound)
+	}
+	host, hOK := cfg.Hosts.Get(node.HostRef)
+	if !hOK {
+		return ProxyJumpTarget{}, "", fmt.Errorf("host %q for node %q: %w", node.HostRef, matchedID, ErrHostNotFound)
+	}
+	ident, iOK := cfg.Identities.Get(node.IdentityRef)
+	if !iOK {
+		return ProxyJumpTarget{}, "", fmt.Errorf("identity %q for node %q: %w", node.IdentityRef, matchedID, ErrIdentityNotFound)
+	}
+	alias, canon := r.resolveSavedNodeDecisionMetadata(matchedID, node, target, target.Selector, openSSHAlias, canonicalHost)
+	return buildProxyJumpTargetFromSavedNode(matchedID, alias, canon, target.Selector, host, ident), node.ProxyJump, nil
+}
+
+func (r *Repository) resolveCreatedTargetJump(
+	cfg *Configuration,
+	targetNodeID string,
+	canonicalInfo canonicalTargetInfo,
+	effectiveUser string,
+	effectivePort uint16,
+	target ConnectionTarget,
+) (string, error) {
+	jump, err := r.resolveJumpForNode(cfg, EnsureNodeOptions{Target: target}, canonicalInfo, canonicalInfo.Address, effectivePort)
+	if err != nil {
+		return "", err
+	}
+	if jump == "" {
+		return "", nil
+	}
+	ps, pErr := parseOptionalNodeProxyJump(jump)
+	if pErr != nil {
+		return "", pErr
+	}
+	targets, ok := ps.JumpTargets()
+	if !ok {
+		return "", nil
+	}
+	validated, vErr := validateJumpTargetsSyntax(targets)
+	if vErr != nil {
+		return "", vErr
+	}
+	joined := strings.Join(validated, ",")
+	dest := ProxyJumpTarget{
+		NodeID:        targetNodeID,
+		Selector:      target.Selector,
+		OpenSSHAlias:  canonicalInfo.OpenSSHAlias,
+		CanonicalHost: canonicalInfo.CanonicalHost,
+		Host:          canonicalInfo.Address,
+		Port:          effectivePort,
+		User:          effectiveUser,
+		IsAdHoc:       true,
+	}
+	if cErr := validateProxyJumpChainCycleWithConfig(cfg, r.openSSHParserOrNil(), dest, joined, jump); cErr != nil {
+		return "", cErr
+	}
+	return joined, nil
+}
+
+func createdTargetProvenance(baseNodeID, openSSHAlias string, nodeOpts *ssh.Options) NodeProvenance {
+	if IsOpenSSHNodeID(baseNodeID) && strings.TrimSpace(openSSHAlias) != "" && nodeOpts == nil {
+		return ProvenanceOpenSSHDerived
+	}
+	return ProvenanceAdHocPending
+}
+
+func (r *Repository) applyPendingCreatedTargetMetadata(
+	targetNodeID string,
+	target ConnectionTarget,
+	jump, keyPath, openSSHAlias, canonHost *string,
+) (NodeProvenance, error) {
+	pNode, _, pIdent, pProv, ok := r.resolvePendingNodeWithProvenance(targetNodeID)
+	if !ok {
+		return ProvenanceUnknown, nil
+	}
+	if !target.HasProxyJump && target.ProxyJump == "" && *jump == "" && pNode.ProxyJump != "" {
+		ps, pErr := parseOptionalNodeProxyJump(pNode.ProxyJump)
+		if pErr != nil {
+			return ProvenanceUnknown, pErr
+		}
+		if targets, ok := ps.JumpTargets(); ok {
+			*jump = strings.Join(targets, ",")
+		}
+	}
+	if *keyPath == "" && pIdent.KeyPath != "" {
+		*keyPath = pIdent.KeyPath
+	}
+	if *openSSHAlias == "" && *canonHost == "" {
+		*openSSHAlias = pNode.OpenSSHAlias
+		*canonHost = pNode.CanonicalHost
+	}
+	return pProv, nil
 }
 
 func (r *Repository) buildCreatedResolvedTargetWithUserPort(
@@ -500,43 +1249,50 @@ func (r *Repository) buildCreatedResolvedTargetWithUserPort(
 	effectivePort uint16,
 	target ConnectionTarget,
 ) (ResolvedTarget, error) {
-	targetNodeID := FormatNodeID(effectiveUser, canonicalInfo.Address, effectivePort)
-	if _, exists := cfg.Nodes.Get(targetNodeID); exists {
+	if err := ValidateConcreteHostAddress(canonicalInfo.Address); err != nil {
+		return ResolvedTarget{}, err
+	}
+	if matches := findMatchingNodes(cfg, effectiveUser, canonicalInfo.Address, effectivePort); len(matches) == 1 {
+		matchedID := matches[0]
 		baseID := canonicalInfo.BaseNodeID
 		if baseID == "" {
-			baseID = targetNodeID
+			baseID = matchedID
 		}
-		return r.buildMatchedResolvedTarget(provider, targetNodeID, baseID, canonicalInfo.OpenSSHAlias, target)
+		return r.buildMatchedResolvedTarget(provider, matchedID, baseID, canonicalInfo.OpenSSHAlias, canonicalInfo.CanonicalHost, target, effectiveUser)
+	} else if len(matches) > 1 {
+		return ResolvedTarget{}, &AmbiguousNodeError{Selector: target.Selector, Candidates: matches}
 	}
-	jump, err := r.resolveJumpForNode(cfg, EnsureNodeOptions{Target: target}, canonicalInfo, canonicalInfo.Address, effectivePort)
+	targetNodeID := allocateAvailableNodeID(cfg, FormatNodeID(effectiveUser, canonicalInfo.Address, effectivePort))
+	jump, err := r.resolveCreatedTargetJump(cfg, targetNodeID, canonicalInfo, effectiveUser, effectivePort, target)
 	if err != nil {
-		if target.HasProxyJump {
-			jump = strings.TrimSpace(target.ProxyJump)
-			if strings.EqualFold(jump, "none") {
-				jump = ""
-			}
-		} else {
-			jump = ""
-		}
+		return ResolvedTarget{}, err
 	}
 	openSSHAlias := canonicalInfo.OpenSSHAlias
-	keyPath := ""
-	if canonicalInfo.IdentityFile != "" {
-		keyPath = fileutils.ToAbsolutePath(canonicalInfo.IdentityFile)
+	canonHost := canonicalInfo.CanonicalHost
+	keyPath := NormalizePersistableIdentityPath(canonicalInfo.IdentityFile)
+	prevJump := jump
+	pendingProv, err := r.applyPendingCreatedTargetMetadata(targetNodeID, target, &jump, &keyPath, &openSSHAlias, &canonHost)
+	if err != nil {
+		return ResolvedTarget{}, err
 	}
-	if pNode, _, pIdent, ok := r.resolvePendingNode(targetNodeID); ok {
-		if !target.HasProxyJump && jump == "" && pNode.ProxyJump != "" {
-			jump = pNode.ProxyJump
+	if jump != "" && jump != prevJump {
+		dest := ProxyJumpTarget{
+			NodeID:        targetNodeID,
+			Selector:      target.Selector,
+			OpenSSHAlias:  openSSHAlias,
+			CanonicalHost: canonHost,
+			Host:          canonicalInfo.Address,
+			Port:          effectivePort,
+			User:          effectiveUser,
+			IsAdHoc:       true,
 		}
-		if keyPath == "" && pIdent.KeyPath != "" {
-			keyPath = pIdent.KeyPath
-		}
-		if openSSHAlias == "" && pNode.OpenSSHAlias != "" {
-			openSSHAlias = pNode.OpenSSHAlias
+		if cErr := validateProxyJumpChainCycleWithConfig(cfg, r.openSSHParserOrNil(), dest, jump, jump); cErr != nil {
+			return ResolvedTarget{}, cErr
 		}
 	}
-	if openSSHAlias != "" {
-		recordResolvedOpenSSHAlias(r, provider, targetNodeID, openSSHAlias)
+	prov := createdTargetProvenance(canonicalInfo.BaseNodeID, openSSHAlias, nil)
+	if canonicalInfo.BaseNodeID == "" && pendingProv == ProvenanceOpenSSHDerived && strings.TrimSpace(openSSHAlias) != "" {
+		prov = ProvenanceOpenSSHDerived
 	}
 	return ResolvedTarget{
 		NodeID:        targetNodeID,
@@ -548,8 +1304,19 @@ func (r *Repository) buildCreatedResolvedTargetWithUserPort(
 		ProxyJump:     jump,
 		KeyPath:       keyPath,
 		OpenSSHAlias:  openSSHAlias,
+		CanonicalHost: canonHost,
+		Provenance:    prov,
 		Created:       true,
 	}, nil
+}
+
+type ensureTransactionOutcome struct {
+	nodeID        string
+	created       bool
+	baseNodeID    string
+	openSSHAlias  string
+	canonicalHost string
+	provenance    NodeProvenance
 }
 
 // EnsureNodeContext ensures a node matching the target intent exists. If not, it
@@ -569,22 +1336,45 @@ func (r *Repository) EnsureNodeContext(ctx context.Context, opts EnsureNodeOptio
 
 	explicitDefaultUser := strings.TrimSpace(opts.DefaultUser)
 
-	// 1. Read-only fast-path check
-	if existingID, isAmbiguous, err := r.findExistingNodeFast(target, explicitDefaultUser); err != nil {
-		return EnsureNodeResult{}, err
-	} else if isAmbiguous {
-		return EnsureNodeResult{}, err
-	} else if existingID != "" {
-		return EnsureNodeResult{NodeID: existingID, Created: false}, nil
+	// 1. Fast-path check: inspect read-only first, then validate matched ProxyJump
+	// invariants and sync session metadata under pendingMu.
+	r.pendingMu.Lock()
+	snapshot := r.provider.Snapshot()
+	decision, fastErr := r.findExistingNodeDecisionWithSnapshot(snapshot, target, explicitDefaultUser)
+	if fastErr != nil {
+		r.pendingMu.Unlock()
+		return EnsureNodeResult{}, fastErr
 	}
+	if !decision.NeedsCreation && decision.MatchedNodeID != "" {
+		if jErr := r.validateMatchedDecisionJump(snapshot, decision, explicitDefaultUser); jErr != nil {
+			r.pendingMu.Unlock()
+			return EnsureNodeResult{}, jErr
+		}
+		r.syncPreparedExistingMetadataLocked(decision)
+		r.pendingMu.Unlock()
+		return EnsureNodeResult{NodeID: decision.MatchedNodeID, Created: false}, nil
+	}
+	r.pendingMu.Unlock()
 
 	// 2. Perform atomic ensure in mutation transaction.
-	var finalNodeID string
-	var createdNode bool
+	var outcome ensureTransactionOutcome
+	action := &publishAction{
+		applyProviderLocked: func(p *Provider, updated *Configuration) {
+			if p == nil || updated == nil || updated.Nodes == nil {
+				return
+			}
+			if _, exists := updated.Nodes.Get(outcome.nodeID); !exists {
+				return
+			}
+			p.setOpenSSHMetadataLocked(outcome.nodeID, outcome.openSSHAlias, outcome.canonicalHost)
+		},
+	}
 
-	result, commitErr := r.commitResultContext(ctx, anyRevision, func(cfg *Configuration) error {
-		return r.ensureTargetInTransaction(cfg, opts, explicitDefaultUser, &finalNodeID, &createdNode)
-	})
+	result, commitErr := r.commitResultWithPublishAction(ctx, anyRevision, func(cfg *Configuration) error {
+		return r.ensureTargetInTransaction(cfg, opts, explicitDefaultUser, &outcome)
+	}, action)
+	finalNodeID := outcome.nodeID
+	createdNode := outcome.created
 
 	mutation := NodeMutation{
 		Outcome: MutationOutcome{Applied: result.Applied, Durable: result.Durable},
@@ -616,8 +1406,7 @@ func (r *Repository) ensureTargetInTransaction(
 	cfg *Configuration,
 	opts EnsureNodeOptions,
 	explicitDefaultUser string,
-	finalNodeID *string,
-	createdNode *bool,
+	outcome *ensureTransactionOutcome,
 ) error {
 	lookup, aliases, err := buildIndexes(cfg, false)
 	if err != nil {
@@ -628,16 +1417,20 @@ func (r *Repository) ensureTargetInTransaction(
 		return err
 	}
 	if !decision.NeedsCreation {
-		if decision.OpenSSHAlias != "" {
-			r.SetNodeOpenSSHAlias(decision.MatchedNodeID, decision.OpenSSHAlias)
+		if jErr := r.validateMatchedDecisionJump(cfg, decision, explicitDefaultUser); jErr != nil {
+			return jErr
 		}
-		*finalNodeID = decision.MatchedNodeID
-		*createdNode = false
+		*outcome = ensureTransactionOutcome{
+			nodeID:        decision.MatchedNodeID,
+			created:       false,
+			openSSHAlias:  decision.OpenSSHAlias,
+			canonicalHost: decision.CanonicalHost,
+		}
 		return nil
 	}
 	txOpts := opts
 	txOpts.Target = decision.NormalizedTarget
-	return r.createNodeInTransaction(cfg, txOpts, decision.Canonical, decision.EffectiveUser, decision.EffectivePort, finalNodeID, createdNode)
+	return r.createNodeInTransaction(cfg, txOpts, decision.Canonical, decision.EffectiveUser, decision.EffectivePort, outcome)
 }
 
 func narrowMatchingNodesBySelector(matches []string, aliases map[string]string, selectors ...string) []string {
@@ -669,7 +1462,8 @@ func resolveOpenSSHAliasName(parser *OpenSSHParser, spec string) string {
 	if parser == nil || parser.cfg == nil {
 		return ""
 	}
-	clean := strings.TrimSpace(strings.TrimPrefix(spec, OpenSSHNodePrefix))
+	clean, _ := cutOpenSSHPrefix(spec)
+	clean = strings.TrimSpace(clean)
 	if clean == "" {
 		return ""
 	}
@@ -683,67 +1477,103 @@ func resolveOpenSSHAliasName(parser *OpenSSHParser, spec string) string {
 	return ""
 }
 
-func (r *Repository) matchBareOpenSSHSelector(selector string) (string, string, bool) {
-	if strings.HasPrefix(selector, OpenSSHNodePrefix) {
-		clean := strings.TrimSpace(strings.TrimPrefix(selector, OpenSSHNodePrefix))
-		if clean == "" {
-			return "", "", false
-		}
-		parser := r.openSSHParserOrEmpty()
-		if _, _, _, err := parser.GetVirtualNode(clean); err != nil {
-			return "", "", false
-		}
-		return OpenSSHNodePrefix + clean, resolveOpenSSHAliasName(parser, clean), true
+func (r *Repository) matchBareOpenSSHSelector(selector string, target ConnectionTarget) (string, string, error) {
+	parser := r.openSSHParserOrEmpty()
+	if err := parser.Err(); err != nil {
+		return "", "", fmt.Errorf("resolve openssh host %q: %w", selector, err)
 	}
-	if r != nil && r.provider != nil && r.provider.openSSH != nil && r.provider.openSSH.cfg != nil {
-		if nid, ok := r.provider.openSSH.Find(selector); ok {
-			return nid, resolveOpenSSHAliasName(r.provider.openSSH, nid), true
+	if hasOpenSSHPrefix(selector) {
+		clean, lookupHost, _, _, err := parseExplicitOpenSSHSelector(selector)
+		if err != nil {
+			return "", "", nil
+		}
+		if _, _, _, err := resolveVirtualNodeForTarget(parser, clean, target); err != nil {
+			return "", "", nil
+		}
+		alias := resolveOpenSSHAliasName(parser, clean)
+		if orig := normalizeOriginalHost(target.OriginalHost); orig != "" && !strings.EqualFold(orig, lookupHost) {
+			alias = orig
+		}
+		return OpenSSHNodePrefix + clean, alias, nil
+	}
+	orig := normalizeOriginalHost(target.OriginalHost)
+	hasCanonicalAlias := orig != "" && !strings.EqualFold(orig, selector)
+	if hasCanonicalAlias {
+		if !canonicalVirtualMatchesSinglePass(parser, orig, selector) {
+			return "", "", nil
 		}
 	}
-	return "", "", false
+	if parser != nil && parser.cfg != nil {
+		if nid, ok := parser.Find(selector); ok {
+			alias := resolveOpenSSHAliasName(parser, nid)
+			if hasCanonicalAlias {
+				alias = orig
+			}
+			return nid, alias, nil
+		}
+	}
+	return "", "", nil
 }
 
-func (r *Repository) matchOpenSSHVirtualNode(selector, effectiveUser string, effectivePort uint16) (string, string) {
-	if strings.HasPrefix(selector, OpenSSHNodePrefix) {
-		clean := strings.TrimSpace(strings.TrimPrefix(selector, OpenSSHNodePrefix))
-		if clean == "" {
-			return "", ""
-		}
-		parser := r.openSSHParserOrEmpty()
-		_, vhost, vident, err := parser.GetVirtualNode(clean)
-		if err != nil {
-			return "", ""
-		}
-		vport := vhost.Port
-		if vport == 0 {
-			vport = 22
-		}
-		if vident.User == effectiveUser && vport == effectivePort {
-			return OpenSSHNodePrefix + clean, resolveOpenSSHAliasName(parser, clean)
-		}
-		return "", ""
+func (r *Repository) matchOpenSSHVirtualNode(selector, effectiveUser string, effectivePort uint16, expectedAddr string, target ConnectionTarget) (string, string, error) {
+	parser := r.openSSHParserOrEmpty()
+	if err := parser.Err(); err != nil {
+		return "", "", fmt.Errorf("resolve openssh host %q: %w", selector, err)
 	}
-	if r == nil || r.provider == nil || r.provider.openSSH == nil || r.provider.openSSH.cfg == nil {
-		return "", ""
+	if hasOpenSSHPrefix(selector) {
+		return matchExplicitOpenSSHVirtualNode(parser, selector, effectiveUser, effectivePort, target)
 	}
-	if selector == "" || strings.Contains(selector, "@") || strings.Contains(selector, ":") {
-		return "", ""
+	orig := normalizeOriginalHost(target.OriginalHost)
+	hasCanonicalAlias := orig != "" && !strings.EqualFold(orig, selector)
+	if hasCanonicalAlias {
+		if !canonicalVirtualMatchesSinglePass(parser, orig, selector) {
+			return "", "", nil
+		}
 	}
-	if !r.provider.openSSH.HasHost(selector) {
-		return "", ""
+	if parser == nil || parser.cfg == nil {
+		return "", "", nil
 	}
-	_, vhost, vident, err := r.provider.openSSH.GetVirtualNode(selector)
+	if !IsPlainOpenSSHHostSelector(selector) || !parser.HasHost(selector) {
+		return "", "", nil
+	}
+	cleanSelector := StripHostBrackets(selector)
+	_, vhost, vident, err := parser.GetVirtualNode(cleanSelector)
 	if err != nil {
-		return "", ""
+		return "", "", nil
 	}
-	vport := vhost.Port
-	if vport == 0 {
-		vport = 22
+	vhostEp, vErr := ssh.NewEndpoint(vhost.Address, int(vhost.Port))
+	if cleanExpected := StripHostBrackets(expectedAddr); cleanExpected != "" {
+		expEp, eErr := ssh.NewEndpoint(cleanExpected, int(effectivePort))
+		if vErr != nil || eErr != nil || !expEp.Equal(vhostEp) {
+			return "", "", nil
+		}
+	} else if normalizedHostPort(vhost.Port) != effectivePort {
+		return "", "", nil
 	}
-	if vident.User == effectiveUser && vport == effectivePort {
-		return OpenSSHNodePrefix + selector, selector
+	if vident.User == effectiveUser {
+		alias := cleanSelector
+		if hasCanonicalAlias {
+			alias = orig
+		}
+		return OpenSSHNodePrefix + cleanSelector, alias, nil
 	}
-	return "", ""
+	return "", "", nil
+}
+
+func matchExplicitOpenSSHVirtualNode(parser *OpenSSHParser, selector, effectiveUser string, effectivePort uint16, target ConnectionTarget) (string, string, error) {
+	clean, _, _, _, err := parseExplicitOpenSSHSelector(selector)
+	if err != nil {
+		return "", "", nil
+	}
+	_, vhost, vident, err := resolveVirtualNodeForTarget(parser, clean, target)
+	if err != nil {
+		return "", "", nil
+	}
+	if vident.User != effectiveUser || normalizedHostPort(vhost.Port) != effectivePort {
+		return "", "", nil
+	}
+	alias := canonicalOriginalAlias(parser, target.OriginalHost, clean)
+	return OpenSSHNodePrefix + clean, alias, nil
 }
 
 func resolveEffectiveUser(target ConnectionTarget, explicitDefaultUser, canonicalDefaultUser string) (string, error) {
@@ -763,24 +1593,23 @@ func resolveEffectiveUser(target ConnectionTarget, explicitDefaultUser, canonica
 	return curr.Username, nil
 }
 
-// findExistingNodeFast checks in the current snapshot if the node already exists.
-func (r *Repository) findExistingNodeFast(target ConnectionTarget, explicitDefaultUser string) (string, bool, error) {
-	snapshot := r.provider.Snapshot()
+func (r *Repository) findExistingNodeDecisionWithSnapshot(snapshot *Configuration, target ConnectionTarget, explicitDefaultUser string) (targetDecision, error) {
 	lookup, aliases, err := buildIndexes(snapshot, false)
 	if err != nil {
-		return "", false, err
+		return targetDecision{}, err
 	}
-	decision, err := r.evaluateTargetDecision(snapshot, lookup, aliases, target, explicitDefaultUser)
-	if err != nil {
-		return "", true, err
+	return r.evaluateTargetDecision(snapshot, lookup, aliases, target, explicitDefaultUser)
+}
+
+// syncPreparedExistingMetadataLocked synchronizes per-node session metadata under r.pendingMu.Lock().
+func (r *Repository) syncPreparedExistingMetadataLocked(decision targetDecision) {
+	id := decision.MatchedNodeID
+	if id == "" || decision.NeedsCreation || IsOpenSSHNodeID(id) {
+		return
 	}
-	if !decision.NeedsCreation {
-		if decision.OpenSSHAlias != "" {
-			r.SetNodeOpenSSHAlias(decision.MatchedNodeID, decision.OpenSSHAlias)
-		}
-		return decision.MatchedNodeID, false, nil
+	if r.provider != nil {
+		r.provider.setSavedNodeOpenSSHMetadataIfPresent(id, decision.OpenSSHAlias, decision.CanonicalHost)
 	}
-	return "", false, nil
 }
 
 func normalizedHostPort(port uint16) uint16 {
@@ -788,6 +1617,23 @@ func normalizedHostPort(port uint16) uint16 {
 		return 22
 	}
 	return port
+}
+
+func canonicalVirtualMatchesSinglePass(parser *OpenSSHParser, orig, selector string) bool {
+	if parser == nil || parser.cfg == nil {
+		return false
+	}
+	v1, h1, i1, err1 := parser.GetVirtualNodeWithCanonical(orig, selector)
+	v2, h2, i2, err2 := parser.GetVirtualNode(selector)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return h1.Address == h2.Address &&
+		normalizedHostPort(h1.Port) == normalizedHostPort(h2.Port) &&
+		i1.User == i2.User &&
+		i1.KeyPath == i2.KeyPath &&
+		v1.ProxyJump == v2.ProxyJump &&
+		v1.SSHOptions.Equal(v2.SSHOptions)
 }
 
 func normalizedIdentityUser(rawUser string) string {
@@ -798,9 +1644,47 @@ func normalizedIdentityUser(rawUser string) string {
 	return fallbackUser
 }
 
+func nodeMatchesEndpoint(cfg *Configuration, nodeID, user, addr string, port uint16) bool {
+	if cfg == nil || cfg.Nodes == nil || cfg.Hosts == nil || cfg.Identities == nil || nodeID == "" {
+		return false
+	}
+	node, ok := cfg.Nodes.Get(nodeID)
+	if !ok {
+		return false
+	}
+	host, hok := cfg.Hosts.Get(node.HostRef)
+	ident, iok := cfg.Identities.Get(node.IdentityRef)
+	if !hok || !iok {
+		return false
+	}
+	hostEp, hErr := ssh.NewEndpoint(host.Address, int(host.Port))
+	targetEp, tErr := ssh.NewEndpoint(addr, int(port))
+	return hErr == nil && tErr == nil &&
+		hostEp.Equal(targetEp) &&
+		normalizedIdentityUser(ident.User) == user
+}
+
+func allocateAvailableNodeID(cfg *Configuration, baseID string) string {
+	if cfg == nil || cfg.Nodes == nil || baseID == "" {
+		return baseID
+	}
+	if _, exists := cfg.Nodes.Get(baseID); !exists {
+		return baseID
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s-%d", baseID, suffix)
+		if _, exists := cfg.Nodes.Get(candidate); !exists {
+			return candidate
+		}
+	}
+}
+
 func findMatchingNodes(snapshot *Configuration, user, addr string, port uint16) []string {
 	var matches []string
-	targetPort := normalizedHostPort(port)
+	targetEp, tErr := ssh.NewEndpoint(addr, int(port))
+	if tErr != nil {
+		return nil
+	}
 	for _, nid := range snapshot.Nodes.Keys() {
 		n, ok := snapshot.Nodes.Get(nid)
 		if !ok {
@@ -809,9 +1693,9 @@ func findMatchingNodes(snapshot *Configuration, user, addr string, port uint16) 
 		h, hok := snapshot.Hosts.Get(n.HostRef)
 		ident, iok := snapshot.Identities.Get(n.IdentityRef)
 		if hok && iok {
-			cleanHostAddr := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h.Address), "]"), "[")
 			nodeUser := normalizedIdentityUser(ident.User)
-			if cleanHostAddr == addr && normalizedHostPort(h.Port) == targetPort && nodeUser == user {
+			hostEp, hErr := ssh.NewEndpoint(h.Address, int(h.Port))
+			if hErr == nil && hostEp.Equal(targetEp) && nodeUser == user {
 				matches = append(matches, nid)
 			}
 		}
@@ -824,64 +1708,129 @@ func findMatchingNodes(snapshot *Configuration, user, addr string, port uint16) 
 //
 //nolint:gocyclo // canonical target resolution sequentially evaluates direct, alias, lookup, OpenSSH, and raw fallback tiers
 func (r *Repository) resolveCanonicalTargetInfo(cfg *Configuration, lookup map[string][]string, aliases map[string]string, selector string, target ConnectionTarget) (canonicalTargetInfo, error) {
+	if hasOpenSSHPrefix(selector) {
+		clean, lookupHost, _, _, err := parseExplicitOpenSSHSelector(selector)
+		if err != nil {
+			return canonicalTargetInfo{}, err
+		}
+		parser := r.openSSHParserOrEmpty()
+		vnode, vhost, vident, err := resolveVirtualNodeForTarget(parser, clean, target)
+		if err != nil {
+			return canonicalTargetInfo{}, fmt.Errorf("resolve openssh host %q: %w", clean, err)
+		}
+		alias := canonicalOriginalAlias(parser, target.OriginalHost, lookupHost)
+		canonicalHost := canonicalTargetHost(target, lookupHost)
+		backfillCanonicalTargetMetadata(target, lookupHost, &alias, &canonicalHost)
+		return canonicalTargetInfo{
+			BaseNodeID:    OpenSSHNodePrefix + lookupHost,
+			Address:       NormalizeHostAddress(vhost.Address),
+			Port:          normalizedHostPort(vhost.Port),
+			IdentityFile:  vident.KeyPath,
+			ProxyJump:     vnode.ProxyJump,
+			DefaultUser:   vident.User,
+			OpenSSHAlias:  alias,
+			CanonicalHost: canonicalHost,
+		}, nil
+	}
+
 	// 1 & 2. Direct Node ID or Alias match (checking RawSelector first when split from user@host:port)
 	if info, ok := r.resolveDirectOrAliasTargetInfo(cfg, aliases, strings.TrimSpace(target.RawSelector), selector); ok {
+		backfillCanonicalTargetMetadata(target, selector, &info.OpenSSHAlias, &info.CanonicalHost)
 		return info, nil
 	}
 
 	// 3. Lookup match
-	if candidates := lookup[selector]; len(candidates) > 0 {
+	if candidates := lookupBySelector(lookup, selector); len(candidates) > 0 {
 		return r.resolveLookupCandidates(cfg, selector, candidates, target)
 	}
 	if raw := strings.TrimSpace(target.RawSelector); raw != "" && raw != selector {
-		if candidates := lookup[raw]; len(candidates) > 0 {
+		if candidates := lookupBySelector(lookup, raw); len(candidates) > 0 {
 			return r.resolveLookupCandidates(cfg, raw, candidates, target)
 		}
 	}
 	if strings.TrimSpace(target.RawSelector) == "" && target.HasUser && target.HasPort && strings.TrimSpace(target.User) != "" && target.Port > 0 {
-		composite := FormatNodeID(strings.TrimSpace(target.User), selector, target.Port)
-		if info, ok := r.resolveDirectOrAliasTargetInfo(cfg, aliases, composite); ok {
-			return info, nil
+		targetUser := strings.TrimSpace(target.User)
+		composite := FormatNodeID(targetUser, selector, target.Port)
+		if nodeMatchesEndpoint(cfg, composite, targetUser, selector, target.Port) {
+			if info, ok := r.resolveDirectOrAliasTargetInfo(cfg, aliases, composite); ok {
+				backfillCanonicalTargetMetadata(target, selector, &info.OpenSSHAlias, &info.CanonicalHost)
+				return info, nil
+			}
+		}
+		if matches := findMatchingNodes(cfg, targetUser, selector, target.Port); len(matches) == 1 {
+			if info, ok := r.resolveDirectOrAliasTargetInfo(cfg, aliases, matches[0]); ok {
+				backfillCanonicalTargetMetadata(target, selector, &info.OpenSSHAlias, &info.CanonicalHost)
+				return info, nil
+			}
 		}
 	}
 
 	// 4. OpenSSH configuration match
-	if r != nil && r.provider != nil && r.provider.openSSH != nil && r.provider.openSSH.cfg != nil {
-		clean := strings.TrimSpace(strings.TrimPrefix(selector, OpenSSHNodePrefix))
-		allowSpec := strings.HasPrefix(selector, OpenSSHNodePrefix) || (!strings.Contains(clean, "@") && !strings.Contains(clean, ":"))
-		if clean != "" && allowSpec && r.provider.openSSH.HasHost(clean) {
-			vnode, vhost, vident, err := r.provider.openSSH.GetVirtualNode(clean)
+	parser := r.openSSHParserOrEmpty()
+	if err := parser.Err(); err != nil {
+		return canonicalTargetInfo{}, fmt.Errorf("resolve openssh host %q: %w", selector, err)
+	}
+	if parser.cfg != nil {
+		clean, isPrefixed := cutOpenSSHPrefix(selector)
+		clean = strings.TrimSpace(clean)
+		allowSpec := isPrefixed || IsPlainOpenSSHHostSelector(clean)
+		orig := normalizeOriginalHost(target.OriginalHost)
+		if clean != "" && allowSpec && ((orig != "" && !strings.EqualFold(orig, clean)) || parser.HasHost(clean)) {
+			vnode, vhost, vident, err := resolveVirtualNodeForTarget(parser, clean, target)
 			if err != nil {
 				return canonicalTargetInfo{}, fmt.Errorf("resolve openssh host %q: %w", clean, err)
 			}
+			cleanHost := StripHostBrackets(clean)
+			alias := resolveOpenSSHAliasName(parser, clean)
+			if orig != "" && !strings.EqualFold(orig, cleanHost) {
+				alias = orig
+			}
+			canonHost := canonicalTargetHost(target, cleanHost)
+			backfillCanonicalTargetMetadata(target, cleanHost, &alias, &canonHost)
 			return canonicalTargetInfo{
-				BaseNodeID:   OpenSSHNodePrefix + clean,
-				Address:      strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(vhost.Address), "]"), "["),
-				Port:         vhost.Port,
-				IdentityFile: vident.KeyPath,
-				ProxyJump:    vnode.ProxyJump,
-				DefaultUser:  vident.User,
-				OpenSSHAlias: resolveOpenSSHAliasName(r.provider.openSSH, clean),
+				BaseNodeID:    OpenSSHNodePrefix + cleanHost,
+				Address:       NormalizeHostAddress(vhost.Address),
+				Port:          vhost.Port,
+				IdentityFile:  vident.KeyPath,
+				ProxyJump:     vnode.ProxyJump,
+				DefaultUser:   vident.User,
+				OpenSSHAlias:  alias,
+				CanonicalHost: canonHost,
 			}, nil
 		}
 	}
 
-	// 5. Raw address/hostname fallback (including openssh: virtual selectors or
-	// unconfirmed user@host:port node IDs passed across process boundaries).
-	clean := strings.TrimPrefix(strings.TrimSpace(selector), OpenSSHNodePrefix)
-	if parsedHost, parsedUser, parsedPort, err := parseOpenSSHHostSpec(clean); err == nil && parsedHost != "" {
-		port := parsedPort
-		if port == 0 {
-			port = 22
-		}
-		return canonicalTargetInfo{
-			Address:     strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(parsedHost), "]"), "["),
-			Port:        port,
-			DefaultUser: parsedUser,
-		}, nil
+	// 5. Raw address/hostname fallback (including unconfirmed user@host:port
+	// node IDs passed across process boundaries). Malformed plain selectors fail closed.
+	if hasControlOrLineSepChar(selector) {
+		return canonicalTargetInfo{}, fmt.Errorf("%w: invalid target selector %q: contains invalid control character", ssh.ErrSSHOptionsValidation, selector)
 	}
-	clean = strings.TrimPrefix(strings.TrimSuffix(clean, "]"), "[")
-	return canonicalTargetInfo{Address: clean, Port: 22}, nil
+	clean, _ := cutOpenSSHPrefix(strings.TrimSpace(selector))
+	parsedHost, parsedUser, parsedPort, parseErr := parseOpenSSHHostSpec(clean)
+	if parseErr != nil || parsedHost == "" {
+		if parseErr != nil {
+			return canonicalTargetInfo{}, fmt.Errorf("%w: invalid target selector %q: %w", ssh.ErrSSHOptionsValidation, selector, parseErr)
+		}
+		return canonicalTargetInfo{}, fmt.Errorf("%w: invalid target selector %q: host is empty", ssh.ErrSSHOptionsValidation, selector)
+	}
+	cleanHost := NormalizeHostAddress(parsedHost)
+	if err := ValidateConcreteHostAddress(cleanHost); err != nil {
+		return canonicalTargetInfo{}, err
+	}
+	port := parsedPort
+	if port == 0 {
+		port = 22
+	}
+	var rawAlias string
+	canonHost := canonicalTargetHost(target, cleanHost)
+	backfillCanonicalTargetMetadata(target, cleanHost, &rawAlias, &canonHost)
+	return canonicalTargetInfo{
+		Address:       cleanHost,
+		Port:          port,
+		DefaultUser:   parsedUser,
+		OpenSSHAlias:  rawAlias,
+		CanonicalHost: canonHost,
+	}, nil
 }
 
 func (r *Repository) resolveDirectOrAliasTargetInfo(cfg *Configuration, aliases map[string]string, keys ...string) (canonicalTargetInfo, bool) {
@@ -901,11 +1850,35 @@ func (r *Repository) resolveDirectOrAliasTargetInfo(cfg *Configuration, aliases 
 	return canonicalTargetInfo{}, false
 }
 
-func (r *Repository) effectiveNodeOpenSSHAlias(nodeID string, node models.Node) string {
-	if node.OpenSSHAlias != "" {
-		return node.OpenSSHAlias
+func (r *Repository) effectiveNodeOpenSSHOrigin(nodeID string, node models.Node) OpenSSHOrigin {
+	origin := normalizeOpenSSHOrigin(OpenSSHOrigin{
+		Alias:         node.OpenSSHAlias,
+		CanonicalHost: node.CanonicalHost,
+	})
+	if !origin.IsZero() {
+		return origin
 	}
-	return r.NodeOpenSSHAlias(nodeID)
+	if r != nil && r.provider != nil {
+		return r.provider.NodeOpenSSHOrigin(nodeID)
+	}
+	return OpenSSHOrigin{}
+}
+
+func (r *Repository) effectiveNodeMetadata(nodeID string, node models.Node) (alias, canon string) {
+	origin := r.effectiveNodeOpenSSHOrigin(nodeID, node)
+	return origin.Alias, origin.CanonicalHost
+}
+
+func canonicalTargetHost(target ConnectionTarget, candidateHost string) string {
+	cleanOrig := normalizeOriginalHost(target.OriginalHost)
+	if cleanOrig == "" {
+		return ""
+	}
+	cleanCandidate := normalizeOriginalHost(candidateHost)
+	if cleanCandidate == "" || strings.EqualFold(cleanOrig, cleanCandidate) {
+		return ""
+	}
+	return cleanCandidate
 }
 
 func filterCandidatesByExplicitTarget(cfg *Configuration, candidates []string, target ConnectionTarget) []string {
@@ -946,44 +1919,47 @@ func (r *Repository) resolveCandidateNodeInfo(cfg *Configuration, candidateID st
 	if !hostExists {
 		return canonicalTargetInfo{}, false
 	}
-	clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host.Address), "]"), "[")
+	clean := NormalizeHostAddress(host.Address)
 	var defUser string
 	var keyPath string
 	if ident, identExists := cfg.Identities.Get(node.IdentityRef); identExists {
 		defUser = normalizedIdentityUser(ident.User)
 		keyPath = ident.KeyPath
 	}
+	origin := r.effectiveNodeOpenSSHOrigin(candidateID, node)
 	return canonicalTargetInfo{
-		BaseNodeID:   candidateID,
-		Address:      clean,
-		Port:         normalizedHostPort(host.Port),
-		IdentityFile: keyPath,
-		DefaultUser:  defUser,
-		OpenSSHAlias: r.effectiveNodeOpenSSHAlias(candidateID, node),
+		BaseNodeID:    candidateID,
+		Address:       clean,
+		Port:          normalizedHostPort(host.Port),
+		IdentityFile:  keyPath,
+		DefaultUser:   defUser,
+		OpenSSHAlias:  origin.Alias,
+		CanonicalHost: origin.CanonicalHost,
 	}, true
 }
 
-func (r *Repository) consistentCandidateOpenSSHAlias(cfg *Configuration, candidates []string) string {
-	var alias string
+func (r *Repository) consistentCandidateOpenSSHOrigin(cfg *Configuration, candidates []string) OpenSSHOrigin {
+	var first OpenSSHOrigin
 	for _, cid := range candidates {
 		node, ok := cfg.Nodes.Get(cid)
 		if !ok {
 			continue
 		}
-		nodeAlias := r.effectiveNodeOpenSSHAlias(cid, node)
-		if nodeAlias == "" {
+		origin := r.effectiveNodeOpenSSHOrigin(cid, node)
+		if origin.IsZero() {
 			continue
 		}
-		if alias == "" {
-			alias = nodeAlias
-		} else if alias != nodeAlias {
-			return ""
+		if first.IsZero() {
+			first = origin
+		} else if !first.Equal(origin) {
+			return OpenSSHOrigin{}
 		}
 	}
-	return alias
+	return first
 }
 
 func (r *Repository) resolveConsistentCandidates(cfg *Configuration, selector string, candidates []string) (canonicalTargetInfo, error) {
+	var firstBaseID string
 	var firstAddr string
 	var firstPort uint16
 	var firstUser string
@@ -1004,15 +1980,18 @@ func (r *Repository) resolveConsistentCandidates(cfg *Configuration, selector st
 		if ident, identExists := cfg.Identities.Get(node.IdentityRef); identExists {
 			user = normalizedIdentityUser(ident.User)
 		}
-		clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host.Address), "]"), "[")
+		clean := NormalizeHostAddress(host.Address)
 		port := normalizedHostPort(host.Port)
 		if !initialized {
+			firstBaseID = cid
 			firstAddr = clean
 			firstPort = port
 			firstUser = user
 			initialized = true
 		} else {
-			if firstAddr != clean || firstPort != port {
+			firstEp, fErr := ssh.NewEndpoint(firstAddr, int(firstPort))
+			curEp, cErr := ssh.NewEndpoint(clean, int(port))
+			if fErr != nil || cErr != nil || !firstEp.Equal(curEp) {
 				addrPortConsistent = false
 				break
 			}
@@ -1026,11 +2005,17 @@ func (r *Repository) resolveConsistentCandidates(cfg *Configuration, selector st
 		if userConsistent {
 			defUser = firstUser
 		}
+		if firstBaseID == "" && len(candidates) > 0 {
+			firstBaseID = candidates[0]
+		}
+		origin := r.consistentCandidateOpenSSHOrigin(cfg, candidates)
 		return canonicalTargetInfo{
+			BaseNodeID:           firstBaseID,
 			Address:              firstAddr,
 			Port:                 firstPort,
 			DefaultUser:          defUser,
-			OpenSSHAlias:         r.consistentCandidateOpenSSHAlias(cfg, candidates),
+			OpenSSHAlias:         origin.Alias,
+			CanonicalHost:        origin.CanonicalHost,
 			AmbiguousDefaultUser: !userConsistent,
 			AmbiguousCandidates:  slices.Clone(candidates),
 		}, nil
@@ -1039,6 +2024,7 @@ func (r *Repository) resolveConsistentCandidates(cfg *Configuration, selector st
 }
 
 func (r *Repository) resolveCandidateAddressFallback(cfg *Configuration, selector string, candidates []string, target ConnectionTarget) (canonicalTargetInfo, error) {
+	var firstBaseID string
 	var firstAddr string
 	var firstPort uint16
 	var firstUser string
@@ -1060,15 +2046,16 @@ func (r *Repository) resolveCandidateAddressFallback(cfg *Configuration, selecto
 		if ident, identExists := cfg.Identities.Get(node.IdentityRef); identExists {
 			user = normalizedIdentityUser(ident.User)
 		}
-		clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host.Address), "]"), "[")
+		clean := NormalizeHostAddress(host.Address)
 		port := normalizedHostPort(host.Port)
 		if !initialized {
+			firstBaseID = cid
 			firstAddr = clean
 			firstPort = port
 			firstUser = user
 			initialized = true
 		} else {
-			if firstAddr != clean {
+			if !endpointHostsMatch(firstAddr, firstPort, clean, port) {
 				addrConsistent = false
 				break
 			}
@@ -1102,28 +2089,52 @@ func (r *Repository) resolveCandidateAddressFallback(cfg *Configuration, selecto
 	} else if userConsistent {
 		defUser = firstUser
 	}
+	if firstBaseID == "" && len(candidates) > 0 {
+		firstBaseID = candidates[0]
+	}
+	origin := r.consistentCandidateOpenSSHOrigin(cfg, candidates)
 
 	return canonicalTargetInfo{
+		BaseNodeID:           firstBaseID,
 		Address:              firstAddr,
 		Port:                 effectivePort,
 		DefaultUser:          defUser,
-		OpenSSHAlias:         r.consistentCandidateOpenSSHAlias(cfg, candidates),
+		OpenSSHAlias:         origin.Alias,
+		CanonicalHost:        origin.CanonicalHost,
 		AmbiguousDefaultUser: !target.HasUser && !userConsistent,
 		AmbiguousCandidates:  slices.Clone(candidates),
 	}, nil
 }
 
+func endpointHostsMatch(addrA string, portA uint16, addrB string, portB uint16) bool {
+	epA, errA := ssh.NewEndpoint(addrA, int(portA))
+	epB, errB := ssh.NewEndpoint(addrB, int(portB))
+	return errA == nil && errB == nil && epA.HostEqual(epB)
+}
+
 func (r *Repository) resolveLookupCandidates(cfg *Configuration, selector string, candidates []string, target ConnectionTarget) (canonicalTargetInfo, error) {
+	var (
+		info canonicalTargetInfo
+		err  error
+	)
 	filtered := filterCandidatesByExplicitTarget(cfg, candidates, target)
 	if len(filtered) == 1 {
-		if info, ok := r.resolveCandidateNodeInfo(cfg, filtered[0]); ok {
-			return info, nil
+		if resolvedInfo, ok := r.resolveCandidateNodeInfo(cfg, filtered[0]); ok {
+			info = resolvedInfo
+			goto backfill
 		}
 	}
 	if len(filtered) > 1 {
-		return r.resolveConsistentCandidates(cfg, selector, filtered)
+		info, err = r.resolveConsistentCandidates(cfg, selector, filtered)
+	} else {
+		info, err = r.resolveCandidateAddressFallback(cfg, selector, candidates, target)
 	}
-	return r.resolveCandidateAddressFallback(cfg, selector, candidates, target)
+	if err != nil {
+		return canonicalTargetInfo{}, err
+	}
+backfill:
+	backfillCanonicalTargetMetadata(target, selector, &info.OpenSSHAlias, &info.CanonicalHost)
+	return info, nil
 }
 
 // createNodeInTransaction performs the atomic creation of Host, Identity, and Node.
@@ -1133,19 +2144,38 @@ func (r *Repository) createNodeInTransaction(
 	canonicalInfo canonicalTargetInfo,
 	effectiveUser string,
 	effectivePort uint16,
-	finalNodeID *string,
-	createdNode *bool,
+	outcome *ensureTransactionOutcome,
 ) error {
 	canonicalAddr := canonicalInfo.Address
-	targetNodeID := FormatNodeID(effectiveUser, canonicalAddr, effectivePort)
-	if _, exists := cfg.Nodes.Get(targetNodeID); exists {
-		if canonicalInfo.OpenSSHAlias != "" {
-			r.SetNodeOpenSSHAlias(targetNodeID, canonicalInfo.OpenSSHAlias)
-		}
-		*finalNodeID = targetNodeID
-		*createdNode = false
-		return nil
+	if err := ValidateConcreteHostAddress(canonicalAddr); err != nil {
+		return err
 	}
+	defaultNodeID := FormatNodeID(effectiveUser, canonicalAddr, effectivePort)
+	if matches := findMatchingNodes(cfg, effectiveUser, canonicalAddr, effectivePort); len(matches) == 1 {
+		matchedDecision := targetDecision{
+			NormalizedTarget: opts.Target,
+			Selector:         opts.Target.Selector,
+			MatchedNodeID:    matches[0],
+			BaseNodeID:       matches[0],
+			OpenSSHAlias:     canonicalInfo.OpenSSHAlias,
+			CanonicalHost:    canonicalInfo.CanonicalHost,
+			EffectiveUser:    effectiveUser,
+			EffectivePort:    effectivePort,
+		}
+		if jErr := r.validateMatchedDecisionJump(cfg, matchedDecision, opts.DefaultUser); jErr != nil {
+			return jErr
+		}
+		*outcome = ensureTransactionOutcome{
+			nodeID:        matches[0],
+			created:       false,
+			openSSHAlias:  canonicalInfo.OpenSSHAlias,
+			canonicalHost: canonicalInfo.CanonicalHost,
+		}
+		return nil
+	} else if len(matches) > 1 {
+		return &AmbiguousNodeError{Selector: opts.Target.Selector, Candidates: matches}
+	}
+	targetNodeID := allocateAvailableNodeID(cfg, defaultNodeID)
 
 	// 1. Host resolution / reuse
 	hostRef, hostErr := ensureMatchingHost(cfg, canonicalAddr, effectivePort, targetNodeID)
@@ -1168,15 +2198,17 @@ func (r *Repository) createNodeInTransaction(
 		sudoMode = opts.SudoMode
 	}
 	newNode := models.Node{
-		HostRef:      hostRef,
-		IdentityRef:  identityRef,
-		ProxyJump:    finalJump,
-		SudoMode:     sudoMode,
-		SuPwd:        opts.SuPwd,
-		OpenSSHAlias: canonicalInfo.OpenSSHAlias,
+		HostRef:     hostRef,
+		IdentityRef: identityRef,
+		ProxyJump:   finalJump,
+		SudoMode:    sudoMode,
+		SuPwd:       opts.SuPwd,
 	}
 	if opts.Alias != "" {
 		trimmedAlias := strings.TrimSpace(opts.Alias)
+		if err := ValidateNodeAlias(trimmedAlias); err != nil {
+			return err
+		}
 		if existingNode := findAliasInConfig(cfg, trimmedAlias); existingNode != "" && existingNode != targetNodeID {
 			return fmt.Errorf("%s", i18n.Tf("alias_err_exists", map[string]any{"Alias": trimmedAlias, "Node": existingNode}))
 		}
@@ -1187,29 +2219,58 @@ func (r *Repository) createNodeInTransaction(
 	}
 
 	cfg.Nodes.Set(targetNodeID, newNode)
-	if canonicalInfo.OpenSSHAlias != "" {
-		r.SetNodeOpenSSHAlias(targetNodeID, canonicalInfo.OpenSSHAlias)
+	if opts.Alias != "" && (opts.Target.HasProxyJump || opts.Target.ProxyJump != "") {
+		reResolved, rErr := r.resolveProxyJumpChain(cfg, opts.Target.ProxyJump)
+		if rErr != nil {
+			return rErr
+		}
+		finalJump = reResolved
+		newNode.ProxyJump = finalJump
+		cfg.Nodes.Set(targetNodeID, newNode)
 	}
-	*finalNodeID = targetNodeID
-	*createdNode = true
+	openSSH := r.openSSHParserOrNil()
+	if strings.TrimSpace(finalJump) != "" {
+		dest := ProxyJumpTarget{
+			NodeID:        targetNodeID,
+			Selector:      opts.Target.Selector,
+			OpenSSHAlias:  canonicalInfo.OpenSSHAlias,
+			CanonicalHost: canonicalInfo.CanonicalHost,
+			Host:          canonicalAddr,
+			Port:          effectivePort,
+			User:          effectiveUser,
+		}
+		if cErr := validateProxyJumpChainCycleWithConfig(cfg, openSSH, dest, finalJump, finalJump); cErr != nil {
+			return cErr
+		}
+	}
+	if cErr := ValidateSavedNodeJumpCycleWithOpenSSH(cfg, openSSH, targetNodeID); cErr != nil {
+		return cErr
+	}
+	*outcome = ensureTransactionOutcome{
+		nodeID:        targetNodeID,
+		created:       true,
+		baseNodeID:    canonicalInfo.BaseNodeID,
+		openSSHAlias:  canonicalInfo.OpenSSHAlias,
+		canonicalHost: canonicalInfo.CanonicalHost,
+		provenance:    createdTargetProvenance(canonicalInfo.BaseNodeID, canonicalInfo.OpenSSHAlias, newNode.SSHOptions),
+	}
 	return nil
 }
 
 func ensureMatchingHost(cfg *Configuration, canonicalAddr string, port uint16, targetNodeID string) (string, error) {
-	var matchingHostRefs []string
-	var unaliasedHostRef string
+	var unaliasedHostRefs []string
 	targetPort := normalizedHostPort(port)
-	for _, href := range cfg.Hosts.Keys() {
+	targetEp, tErr := ssh.NewEndpoint(canonicalAddr, int(targetPort))
+	keys := cfg.Hosts.Keys()
+	slices.Sort(keys)
+	for _, href := range keys {
 		h, ok := cfg.Hosts.Get(href)
-		if !ok {
+		if !ok || len(h.Alias) > 0 {
 			continue
 		}
-		clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h.Address), "]"), "[")
-		if clean == canonicalAddr && normalizedHostPort(h.Port) == targetPort {
-			matchingHostRefs = append(matchingHostRefs, href)
-			if len(h.Alias) == 0 && unaliasedHostRef == "" {
-				unaliasedHostRef = href
-			}
+		hostEp, hErr := ssh.NewEndpoint(h.Address, int(normalizedHostPort(h.Port)))
+		if tErr == nil && hErr == nil && hostEp.Equal(targetEp) {
+			unaliasedHostRefs = append(unaliasedHostRefs, href)
 		}
 	}
 
@@ -1217,8 +2278,8 @@ func ensureMatchingHost(cfg *Configuration, canonicalAddr string, port uint16, t
 		candidateRef := FormatHostPort(canonicalAddr, targetPort)
 		hostRef := candidateRef
 		if existing, exists := cfg.Hosts.Get(candidateRef); exists {
-			clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(existing.Address), "]"), "[")
-			if clean != canonicalAddr || normalizedHostPort(existing.Port) != targetPort || len(existing.Alias) > 0 {
+			existEp, eErr := ssh.NewEndpoint(existing.Address, int(normalizedHostPort(existing.Port)))
+			if tErr != nil || eErr != nil || !existEp.Equal(targetEp) || len(existing.Alias) > 0 {
 				hostRef = privateHostReference(cfg, targetNodeID)
 			}
 		}
@@ -1229,24 +2290,14 @@ func ensureMatchingHost(cfg *Configuration, canonicalAddr string, port uint16, t
 		return hostRef
 	}
 
-	switch len(matchingHostRefs) {
+	switch len(unaliasedHostRefs) {
 	case 0:
 		return createHost(), nil
 	case 1:
-		if existing, ok := cfg.Hosts.Get(matchingHostRefs[0]); ok && len(existing.Alias) > 0 {
-			if countNodeReferences(cfg, func(candidate models.Node) bool {
-				return candidate.HostRef == matchingHostRefs[0] && candidate.HostRef != ""
-			}) > 0 {
-				return createHost(), nil
-			}
-		}
-		return matchingHostRefs[0], nil
+		return unaliasedHostRefs[0], nil
 	default:
-		if unaliasedHostRef != "" {
-			return unaliasedHostRef, nil
-		}
 		return "", fmt.Errorf("ambiguous host configuration: multiple host references found for %s: %v",
-			FormatHostPort(canonicalAddr, targetPort), matchingHostRefs)
+			FormatHostPort(canonicalAddr, targetPort), unaliasedHostRefs)
 	}
 }
 
@@ -1257,15 +2308,18 @@ func (r *Repository) resolveJumpForNode(
 	canonicalAddr string,
 	port uint16,
 ) (string, error) {
-	if opts.Target.HasProxyJump {
-		finalJump := opts.Target.ProxyJump
-		if finalJump != "" {
-			return r.resolveProxyJumpChain(cfg, finalJump)
+	if opts.Target.HasProxyJump || opts.Target.ProxyJump != "" {
+		if err := ValidateRawProxyJumpTokens(opts.Target.ProxyJump); err != nil {
+			return "", fmt.Errorf("invalid target ProxyJump %q: %w", opts.Target.ProxyJump, err)
 		}
-		return "", nil
+		if _, err := ssh.ParseProxyJump(opts.Target.ProxyJump); err != nil {
+			return "", fmt.Errorf("invalid target ProxyJump %q: %w", opts.Target.ProxyJump, err)
+		}
+		return r.resolveProxyJumpChain(cfg, opts.Target.ProxyJump)
 	}
 
 	targetPort := normalizedHostPort(port)
+	targetEp, tErr := ssh.NewEndpoint(canonicalAddr, int(targetPort))
 	jumpSet := make(map[string]struct{})
 	for _, nid := range cfg.Nodes.Keys() {
 		n, ok := cfg.Nodes.Get(nid)
@@ -1276,28 +2330,57 @@ func (r *Repository) resolveJumpForNode(
 		if !hok {
 			continue
 		}
-		clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h.Address), "]"), "[")
-		if clean == canonicalAddr && normalizedHostPort(h.Port) == targetPort {
-			trimmedJump := strings.TrimSpace(n.ProxyJump)
+		hostEp, hErr := ssh.NewEndpoint(h.Address, int(h.Port))
+		if tErr == nil && hErr == nil && hostEp.Equal(targetEp) {
+			ps, pErr := parseOptionalNodeProxyJump(n.ProxyJump)
+			if pErr != nil {
+				return "", pErr
+			}
+			var trimmedJump string
+			if targets, ok := ps.JumpTargets(); ok {
+				validated, vErr := validateJumpTargetsSyntax(targets)
+				if vErr != nil {
+					return "", vErr
+				}
+				trimmedJump = strings.Join(validated, ",")
+			}
 			jumpSet[trimmedJump] = struct{}{}
 		}
 	}
 
 	switch len(jumpSet) {
 	case 0:
-		if canonicalInfo.ProxyJump != "" {
-			return r.resolveProxyJumpChain(cfg, canonicalInfo.ProxyJump)
-		}
-		return "", nil
+		return r.resolveCanonicalTier4JumpForNode(cfg, canonicalInfo.ProxyJump)
 	case 1:
 		for j := range jumpSet {
-			return j, nil
+			if j == "" {
+				return "", nil
+			}
+			return r.resolveProxyJumpChain(cfg, j)
 		}
 		return "", nil
 	default:
 		return "", fmt.Errorf("ambiguous proxy jump: multiple nodes for host %s have conflicting proxy jumps",
 			FormatHostPort(canonicalAddr, targetPort))
 	}
+}
+
+func (r *Repository) resolveCanonicalTier4JumpForNode(cfg *Configuration, rawJump string) (string, error) {
+	ps, pErr := parseOptionalNodeProxyJump(rawJump)
+	if pErr != nil {
+		return "", pErr
+	}
+	targets, ok := ps.JumpTargets()
+	if !ok {
+		return "", nil
+	}
+	if _, vErr := validateJumpTargetsSyntax(targets); vErr != nil {
+		return "", vErr
+	}
+	if tier3ShadowsTier4ProxyJump(cfg) {
+		return "", nil
+	}
+	return r.resolveProxyJumpChain(cfg, strings.Join(targets, ","))
 }
 
 func (r *Repository) createIdentityForNode(
@@ -1309,20 +2392,23 @@ func (r *Repository) createIdentityForNode(
 	identity := models.Identity{
 		User: effectiveUser,
 	}
-	effectiveKeyPath := opts.IdentityFile
-	if effectiveKeyPath == "" && canonicalInfo.IdentityFile != "" {
-		effectiveKeyPath = canonicalInfo.IdentityFile
-	}
+	cliKeyPath := NormalizePersistableIdentityPath(opts.IdentityFile)
+	configKeyPath := NormalizePersistableIdentityPath(canonicalInfo.IdentityFile)
 
-	if opts.Password == "" && effectiveKeyPath == "" {
-		identity.AuthType = "auto"
-	} else if opts.Password != "" {
+	switch {
+	case opts.Password != "":
 		identity.Password = opts.Password
 		identity.AuthType = "password"
-	} else if effectiveKeyPath != "" {
-		identity.KeyPath = fileutils.ToAbsolutePath(effectiveKeyPath)
+	case cliKeyPath != "":
+		identity.KeyPath = cliKeyPath
 		identity.Passphrase = opts.Passphrase
 		identity.AuthType = "key"
+	case configKeyPath != "":
+		identity.KeyPath = configKeyPath
+		identity.Passphrase = opts.Passphrase
+		identity.AuthType = "auto"
+	default:
+		identity.AuthType = "auto"
 	}
 
 	preferredIdentRef := fmt.Sprintf("%s@%s", effectiveUser, canonicalAddr)
@@ -1355,17 +2441,22 @@ func (r *Repository) resolveProxyJumpChain(cfg *Configuration, jumpChain string)
 
 // ResolveProxyJumpChainWithConfig validates and normalizes a comma-separated jump host chain.
 func ResolveProxyJumpChainWithConfig(cfg *Configuration, openSSH *OpenSSHParser, jumpChain string) (string, error) {
-	trimmed := strings.TrimSpace(jumpChain)
-	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+	if err := ValidateRawProxyJumpTokens(jumpChain); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(jumpChain) == "" {
 		return "", nil
 	}
-	rawHops := strings.Split(trimmed, ",")
-	resolvedHops := make([]string, 0, len(rawHops))
-	for _, rawHop := range rawHops {
-		hop := strings.TrimSpace(rawHop)
-		if hop == "" || strings.EqualFold(hop, "none") {
-			continue
-		}
+	ps, err := ssh.ParseProxyJump(jumpChain)
+	if err != nil {
+		return "", err
+	}
+	targets, ok := ps.JumpTargets()
+	if !ok {
+		return "", nil
+	}
+	resolvedHops := make([]string, 0, len(targets))
+	for _, hop := range targets {
 		resolved, err := resolveSingleJumpHopWithConfig(cfg, openSSH, hop)
 		if err != nil {
 			return "", err
@@ -1383,7 +2474,7 @@ func resolveHopExactNodeMatch(cfg *Configuration, lookup map[string][]string, al
 	if nid, ok := aliases[hop]; ok && nid != "" {
 		return nid, true, nil
 	}
-	if candidates := lookup[hop]; len(candidates) == 1 {
+	if candidates := lookupBySelector(lookup, hop); len(candidates) == 1 {
 		return candidates[0], true, nil
 	} else if len(candidates) > 1 {
 		return "", true, &AmbiguousNodeError{Selector: hop, Candidates: slices.Clone(candidates)}
@@ -1395,7 +2486,7 @@ func collectHostCandidates(cfg *Configuration, lookup map[string][]string, alias
 	if nid, ok := aliases[host]; ok && nid != "" {
 		return []string{nid}
 	}
-	if cands := lookup[host]; len(cands) > 0 {
+	if cands := lookupBySelector(lookup, host); len(cands) > 0 {
 		return slices.Clone(cands)
 	}
 	if _, ok := cfg.Nodes.Get(host); ok {
@@ -1429,6 +2520,7 @@ func filterHostCandidates(cfg *Configuration, candidates []string, hopUser strin
 
 func resolveHopAddressFromCandidates(cfg *Configuration, hostCandidates []string) (string, bool) {
 	var firstAddr string
+	var firstEp ssh.Endpoint
 	for _, cid := range hostCandidates {
 		node, ok := cfg.Nodes.Get(cid)
 		if !ok {
@@ -1438,10 +2530,15 @@ func resolveHopAddressFromCandidates(cfg *Configuration, hostCandidates []string
 		if !hok {
 			continue
 		}
-		clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h.Address), "]"), "[")
+		clean := StripHostBrackets(h.Address)
+		curEp, err := ssh.NewEndpoint(clean, int(h.Port))
+		if err != nil {
+			return "", false
+		}
 		if firstAddr == "" {
 			firstAddr = clean
-		} else if firstAddr != clean {
+			firstEp = curEp
+		} else if !firstEp.HostEqual(curEp) {
 			return "", false
 		}
 	}
@@ -1469,13 +2566,23 @@ func resolveHopPortFromCandidates(cfg *Configuration, hostCandidates []string) (
 	return firstPort, true
 }
 
+type unresolvedSavedJumpError struct {
+	msg string
+}
+
+func (e unresolvedSavedJumpError) Error() string { return e.msg }
+
+func newUnresolvedSavedJumpError(host string) error {
+	return unresolvedSavedJumpError{msg: i18n.Tf("ssh_err_jump_not_found", map[string]any{"Host": host})}
+}
+
 func resolveHopAddressFallback(cfg *Configuration, hop, hopUser string, hopPort uint16, hostCandidates []string) (string, error) {
 	firstAddr, consistent := resolveHopAddressFromCandidates(cfg, hostCandidates)
 	if !consistent {
 		return "", &AmbiguousNodeError{Selector: hop, Candidates: slices.Clone(hostCandidates)}
 	}
 	if firstAddr == "" {
-		return "", errors.New(i18n.Tf("ssh_err_jump_not_found", map[string]any{"Host": hop}))
+		return "", newUnresolvedSavedJumpError(hop)
 	}
 	effectivePort := hopPort
 	if effectivePort == 0 {
@@ -1489,6 +2596,7 @@ func resolveHopAddressFallback(cfg *Configuration, hop, hopUser string, hopPort 
 			effectivePort = 22
 		}
 	}
+	targetEp, tErr := ssh.NewEndpoint(firstAddr, int(effectivePort))
 	var matchingNodes []string
 	for _, nid := range cfg.Nodes.Keys() {
 		n, ok := cfg.Nodes.Get(nid)
@@ -1498,8 +2606,8 @@ func resolveHopAddressFallback(cfg *Configuration, hop, hopUser string, hopPort 
 		h, hok := cfg.Hosts.Get(n.HostRef)
 		ident, iok := cfg.Identities.Get(n.IdentityRef)
 		if hok && iok {
-			cleanHostAddr := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h.Address), "]"), "[")
-			if cleanHostAddr == firstAddr && normalizedHostPort(h.Port) == normalizedHostPort(effectivePort) {
+			hostEp, hErr := ssh.NewEndpoint(h.Address, int(h.Port))
+			if tErr == nil && hErr == nil && hostEp.Equal(targetEp) {
 				if hopUser == "" || normalizedIdentityUser(ident.User) == hopUser {
 					matchingNodes = append(matchingNodes, nid)
 				}
@@ -1511,16 +2619,20 @@ func resolveHopAddressFallback(cfg *Configuration, hop, hopUser string, hopPort 
 	case 1:
 		return matchingNodes[0], nil
 	case 0:
-		var resolvedSpec string
-		if hopUser != "" {
-			resolvedSpec = FormatNodeID(hopUser, firstAddr, effectivePort)
-		} else {
-			resolvedSpec = FormatHostPort(firstAddr, effectivePort)
+		candidateRef := TargetRef{
+			OpenSSH: true,
+			User:    hopUser,
+			Host:    firstAddr,
+			Port:    effectivePort,
+			HasPort: effectivePort > 0,
 		}
-		if isDirectJumpTarget(resolvedSpec) {
-			return OpenSSHNodePrefix + resolvedSpec, nil
+		if err := candidateRef.Validate(); err != nil {
+			return "", fmt.Errorf("%w: invalid jump host %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
 		}
-		return "", errors.New(i18n.Tf("ssh_err_jump_not_found", map[string]any{"Host": hop}))
+		if isDirectJumpTargetRef(candidateRef) {
+			return candidateRef.NormalizedString(), nil
+		}
+		return "", newUnresolvedSavedJumpError(hop)
 	default:
 		return "", &AmbiguousNodeError{Selector: hop, Candidates: matchingNodes}
 	}
@@ -1538,24 +2650,65 @@ func resolveHopFromHostCandidates(cfg *Configuration, hop, hopUser string, hopPo
 	}
 }
 
-// resolveOpenSSHJumpHop handles jump targets that are explicitly prefixed with OpenSSHNodePrefix.
-func resolveOpenSSHJumpHop(openSSH *OpenSSHParser, hop string) (string, error) {
-	cleanHop := strings.TrimPrefix(hop, OpenSSHNodePrefix)
-	if openSSH != nil && openSSH.cfg != nil && openSSH.HasHost(cleanHop) {
+func isResolvedOpenSSHJumpHost(openSSH *OpenSSHParser, hop string) (bool, error) {
+	if openSSH == nil || openSSH.cfg == nil {
+		return false, nil
+	}
+	if openSSH.HasHost(hop) {
+		return true, nil
+	}
+	cleanHop, _ := cutOpenSSHPrefix(hop)
+	cleanHop = strings.TrimSpace(cleanHop)
+	if cleanHop == "" {
+		return false, nil
+	}
+	lookupAlias, _, _, parseErr := parseOpenSSHHostSpec(cleanHop)
+	if parseErr != nil || lookupAlias == "" {
+		return false, nil
+	}
+	hostName, explicit, err := openSSH.ResolveExplicitHostName(lookupAlias)
+	if err != nil {
+		return false, err
+	}
+	if !explicit || ValidateConcreteHostAddress(hostName) != nil {
+		return false, nil
+	}
+	if v, vErr := isDirectJumpTarget(hostName); vErr == nil && v.Allowed() {
+		return true, nil
+	}
+	return !strings.EqualFold(StripHostBrackets(hostName), StripHostBrackets(lookupAlias)), nil
+}
+
+// resolveOpenSSHJumpHop handles jump targets that are explicitly prefixed with
+// the reserved "openssh:" namespace. It requires a pre-validated TargetRef so
+// double-prefixed or non-round-trippable selectors cannot enter this path.
+func resolveOpenSSHJumpHop(openSSH *OpenSSHParser, ref TargetRef) (string, error) {
+	if !ref.OpenSSH {
+		return "", fmt.Errorf("resolve openssh jump %q: missing openssh prefix", ref.NormalizedString())
+	}
+	if err := ref.Validate(); err != nil {
+		return "", fmt.Errorf("%w: invalid openssh jump %q: %w", ssh.ErrSSHOptionsValidation, ref.NormalizedString(), err)
+	}
+	cleanHop := ref.formatNormalizedBody()
+	if err := openSSH.Err(); err != nil {
+		return "", fmt.Errorf("resolve openssh jump %q: %w", cleanHop, err)
+	}
+	matched, matchErr := isResolvedOpenSSHJumpHost(openSSH, cleanHop)
+	if matchErr != nil {
+		return "", fmt.Errorf("resolve openssh jump %q: %w", cleanHop, matchErr)
+	}
+	if matched {
 		if _, _, _, vErr := openSSH.GetVirtualNode(cleanHop); vErr != nil {
 			return "", fmt.Errorf("resolve openssh jump %q: %w", cleanHop, vErr)
 		}
-		return OpenSSHNodePrefix + cleanHop, nil
+		return ref.NormalizedString(), nil
 	}
 
-	if isDirectJumpTarget(cleanHop) {
-		if _, _, _, parseErr := parseOpenSSHHostSpec(cleanHop); parseErr != nil {
-			return "", fmt.Errorf("invalid jump host address %q: %w", cleanHop, parseErr)
-		}
-		return OpenSSHNodePrefix + cleanHop, nil
+	if isDirectJumpTargetRef(ref) {
+		return ref.NormalizedString(), nil
 	}
 
-	return "", errors.New(i18n.Tf("ssh_err_jump_not_found", map[string]any{"Host": hop}))
+	return "", newUnresolvedSavedJumpError(ref.NormalizedString())
 }
 
 // resolveLocalOrDirectJumpHop handles jump targets with unspecified origin (local first, then OpenSSH, then direct).
@@ -1576,26 +2729,48 @@ func resolveLocalOrDirectJumpHop(cfg *Configuration, openSSH *OpenSSHParser, hop
 		}
 	}
 
-	if openSSH != nil && openSSH.cfg != nil && openSSH.HasHost(hop) {
-		if _, _, _, vErr := openSSH.GetVirtualNode(hop); vErr != nil {
+	if err := openSSH.Err(); err != nil {
+		return "", fmt.Errorf("resolve openssh jump %q: %w", hop, err)
+	}
+	matched, matchErr := isResolvedOpenSSHJumpHost(openSSH, hop)
+	if matchErr != nil {
+		return "", fmt.Errorf("resolve openssh jump %q: %w", hop, matchErr)
+	}
+	if matched {
+		ref, refErr := ParseTargetRef(hop)
+		if refErr != nil {
+			return "", fmt.Errorf("%w: invalid jump host address %q: %w", ssh.ErrSSHOptionsValidation, hop, refErr)
+		}
+		outRef := ref
+		outRef.OpenSSH = true
+		if err := outRef.Validate(); err != nil {
+			return "", fmt.Errorf("%w: invalid jump host address %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
+		}
+		if _, _, _, vErr := openSSH.GetVirtualNode(outRef.formatNormalizedBody()); vErr != nil {
 			return "", fmt.Errorf("resolve openssh jump %q: %w", hop, vErr)
 		}
-		return OpenSSHNodePrefix + hop, nil
+		return outRef.NormalizedString(), nil
 	}
 
-	if isDirectJumpTarget(hop) {
-		if parseErr != nil {
-			return "", fmt.Errorf("invalid jump host address %q: %w", hop, parseErr)
+	ref, refErr := ParseTargetRef(hop)
+	if refErr != nil {
+		return "", fmt.Errorf("%w: invalid jump host address %q: %w", ssh.ErrSSHOptionsValidation, hop, refErr)
+	}
+	if isDirectJumpTargetRef(ref) {
+		outRef := ref
+		outRef.OpenSSH = true
+		if err := outRef.Validate(); err != nil {
+			return "", fmt.Errorf("%w: invalid jump host address %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
 		}
-		return OpenSSHNodePrefix + hop, nil
+		return outRef.NormalizedString(), nil
 	}
 
-	return "", errors.New(i18n.Tf("ssh_err_jump_not_found", map[string]any{"Host": hop}))
+	return "", newUnresolvedSavedJumpError(hop)
 }
 
 // resolveSingleJumpHopWithConfig resolves a single jump hop selector to a canonical node ID or OpenSSH node.
 // Resolution strategy:
-//  1. Explicit OpenSSH targets (prefixed with OpenSSHNodePrefix): OpenSSH config host or direct jump target only.
+//  1. Explicit OpenSSH targets (prefixed with case-insensitive "openssh:"): OpenSSH config host or direct jump target only.
 //  2. Unspecified origin:
 //     a. Existing Node ID
 //     b. Existing Alias
@@ -1605,34 +2780,52 @@ func resolveLocalOrDirectJumpHop(cfg *Configuration, openSSH *OpenSSHParser, hop
 //
 // Single-label hostnames without port/user cannot be used as direct jumps to avoid silent misconnections on alias typos.
 func resolveSingleJumpHopWithConfig(cfg *Configuration, openSSH *OpenSSHParser, hop string) (string, error) {
-	if strings.HasPrefix(hop, OpenSSHNodePrefix) {
-		return resolveOpenSSHJumpHop(openSSH, hop)
+	if hasOpenSSHPrefix(hop) {
+		ref, err := ParseTargetRef(hop)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid jump host %q: %w", ssh.ErrSSHOptionsValidation, hop, err)
+		}
+		return resolveOpenSSHJumpHop(openSSH, ref)
 	}
 	return resolveLocalOrDirectJumpHop(cfg, openSSH, hop)
 }
 
-func isDirectJumpTarget(cleanHop string) bool {
-	lookupAlias, _, _, err := parseOpenSSHHostSpec(cleanHop)
-	if err != nil {
+func isDirectJumpTargetRef(ref TargetRef) bool {
+	if ref.Host == "" {
 		return false
 	}
-	if strings.Contains(cleanHop, "@") || strings.Contains(cleanHop, ":") {
+	if ref.User != "" || ref.HasPort {
 		return true
+	}
+	if _, err := netip.ParseAddr(ref.Host); err == nil {
+		return true
+	}
+	return isDNSHostname(ref.Host)
+}
+
+func isDirectJumpTarget(cleanHop string) (verdict.Verdict, error) {
+	lookupAlias, _, _, err := parseOpenSSHHostSpec(cleanHop)
+	if err != nil {
+		return verdict.Deny, err
+	}
+	if strings.Contains(cleanHop, "@") || strings.Contains(cleanHop, ":") {
+		return verdict.Allow, nil
 	}
 	if net.ParseIP(lookupAlias) != nil {
-		return true
+		return verdict.Allow, nil
 	}
 	if isDNSHostname(lookupAlias) {
-		return true
+		return verdict.Allow, nil
 	}
-	return false
+	return verdict.Deny, nil
 }
 
 func isDNSHostname(host string) bool {
-	if !strings.Contains(host, ".") {
+	if strings.HasPrefix(host, ".") {
 		return false
 	}
-	if len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+	host = strings.TrimSuffix(host, ".")
+	if !strings.Contains(host, ".") || len(host) > 253 || strings.HasSuffix(host, ".") {
 		return false
 	}
 	parts := strings.Split(host, ".")

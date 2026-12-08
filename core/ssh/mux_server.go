@@ -8,14 +8,14 @@ import (
 	"io"
 	"net"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/fsx"
+	logger "github.com/wentf9/xops-cli/core/log"
 	cryptoSSH "golang.org/x/crypto/ssh"
 )
 
@@ -26,66 +26,80 @@ var (
 	ErrServerClosed = errors.New("mux server closed")
 	// ErrUnauthorizedPeer indicates the peer UID check failed.
 	ErrUnauthorizedPeer = errors.New("unauthorized peer UID")
+	// ErrUnsupportedMuxPlatform indicates multiplex control sockets lack verified peer credentials on this OS.
+	ErrUnsupportedMuxPlatform = errors.New("multiplex control socket peer credentials are not supported on this platform")
 )
 
-// RFC 4254 Connection Protocol packet type opcodes.
+func unsupportedUnixBindControlSocket(targetPath, goos string) (net.Listener, error) {
+	if strings.TrimSpace(targetPath) == "" {
+		return nil, fmt.Errorf("control path cannot be empty")
+	}
+	return nil, fmt.Errorf("%w: refusing to bind unauthenticated Unix control socket %q on %s", ErrUnsupportedMuxPlatform, targetPath, goos)
+}
+
+func unsupportedUnixCheckPeerUID(goos string) error {
+	return fmt.Errorf("%w: %w on %s", ErrUnauthorizedPeer, ErrUnsupportedMuxPlatform, goos)
+}
+
+type muxPhase uint8
+
 const (
-	msgGlobalRequest           byte = 80
-	msgRequestSuccess          byte = 81
-	msgRequestFailure          byte = 82
-	msgChannelOpen             byte = 90
-	msgChannelOpenConfirmation byte = 91
-	msgChannelOpenFailure      byte = 92
-	msgChannelWindowAdjust     byte = 93
-	msgChannelData             byte = 94
-	msgChannelExtendedData     byte = 95
-	msgChannelEOF              byte = 96
-	msgChannelClose            byte = 97
-	msgChannelRequest          byte = 98
-	msgChannelSuccess          byte = 99
-	msgChannelFailure          byte = 100
-	msgPing                    byte = 192
-	msgPong                    byte = 193
+	muxPhaseRunning muxPhase = iota
+	muxPhaseHandoffReserved
+	muxPhaseStoppingListen
+	muxPhaseShuttingDown
+	muxPhaseClosed
 )
 
-// extendedDataStderr is RFC 4254 section 5.2 SSH_EXTENDED_DATA_STDERR.
-const extendedDataStderr uint32 = 1
+// PeerCheckMode controls OS peer credential verification on accepted multiplex
+// control connections. Its zero value (PeerCheckEnforce) enforces peer UID/SID
+// checks on every accepted connection so callers cannot silently omit verification.
+type PeerCheckMode uint8
 
 const (
-	// proxyAdvertisedWindow is the per-channel receive window this master offers
-	// a proxy client. Credit is returned only after data reached the remote
-	// channel, so unrelayed client input stays bounded by this window.
-	proxyAdvertisedWindow uint32 = 2 * 1024 * 1024
-	// proxyAdvertisedMaxPacket bounds one client-to-master data chunk.
-	proxyAdvertisedMaxPacket uint32 = 32 * 1024
-	// maxProxyQueuedInput bounds client input that was accepted but not yet
-	// forwarded. The window above normally caps it; this limit stops a peer that
-	// ignores the window from growing the relay queue without bound.
-	maxProxyQueuedInput = int64(2) * int64(proxyAdvertisedWindow)
-	// minProxyChannelPacket is the smallest maximum packet size a peer may
-	// advertise (4-byte length, 1-byte padding length, message type).
-	minProxyChannelPacket uint32 = 9
-	// maxFlowWindow is the largest representable SSH channel window (2^31).
-	maxFlowWindow = int64(1) << 31
+	// PeerCheckEnforce enforces OS peer credential verification on every accepted
+	// control connection (zero-value safe default).
+	PeerCheckEnforce PeerCheckMode = iota
+	// PeerCheckDisabledForTesting explicitly disables peer credential checks.
+	// Use ONLY for synthetic in-memory tests (e.g. net.Pipe) that bypass OS sockets.
+	PeerCheckDisabledForTesting
 )
 
 // MuxServerOptions configures the multiplex master server.
 type MuxServerOptions struct {
 	ControlPath       string
 	ExpectedUID       uint32
-	CheckPeerUID      bool
+	HasExpectedUID    bool
+	PeerCheck         PeerCheckMode
+	CheckPeerUID      bool // Retained for API compatibility; PeerCheck controls enforcement (zero-value enforces).
 	PersistEnabled    bool
 	PersistDuration   time.Duration
 	PersistIndefinite bool
 	// ConfirmSession authorizes a proxy session, passenger session, or forwarding
 	// request on an ask/autoask master. Nil rejects every such request.
-	ConfirmSession        func(action string) bool
-	AskConfirmation       bool
-	SSHClient             *cryptoSSH.Client
-	RootConn              net.Conn      // Optional underlying conn to close on Shutdown
-	InitialActiveSessions int32         // Initial active session count (e.g. 1 for foreground master)
-	Target                TargetContext // Optional target identity advertised via target@xops hello extension
+	ConfirmSession         func(action string) bool
+	AskConfirmation        bool
+	SSHClient              *cryptoSSH.Client
+	RootConn               net.Conn      // Optional underlying conn to close on Shutdown
+	PhysicalRootConn       net.Conn      // Optional outermost physical transport fallback for ProxyJump masters
+	InitialActiveSessions  int32         // Initial active session count (e.g. 1 for foreground master)
+	Target                 TargetContext // Optional target identity advertised via target@xops hello extension
+	GatewayPorts           bool
+	GatewayPortsMode       string
+	DialNetwork            string
+	StreamLocalBindUnlink  bool
+	StreamLocalBindMask    uint32
+	HasStreamLocalBindMask bool
+	AllowAgentForward      bool
+	AgentSocket            string
+	DialAgent              func(ctx context.Context, socket string) (net.Conn, error)
+	Logger                 logger.DebugLogger
 }
+
+const (
+	muxExtGatewayPorts = "gateway-ports@xops-cli"
+	muxExtDialNetwork  = "dial-network@xops-cli"
+)
 
 // MuxServer implements the OpenSSH PROTOCOL.mux v4 server engine.
 type MuxServer struct {
@@ -97,83 +111,179 @@ type MuxServer struct {
 	persistIndefinite bool
 	sshClient         *cryptoSSH.Client
 	rootConn          net.Conn
+	physicalRoot      net.Conn
 
-	listener             net.Listener
-	activeSessions       atomic.Int32
-	activeForwardStreams atomic.Int32
-	idleTimer            *time.Timer
-	idleGen              uint64        // generation counter for idle timer, protected by idleMu
-	shuttingDown         bool          // true when server committed to shutdown, protected by idleMu
-	idleNotify           chan struct{} // closed and replaced under idleMu when session/forward/stop state changes
-	idleMu               sync.Mutex
-	target               TargetContext
+	gatewayPorts          bool
+	gatewayPortsMode      string
+	dialNetwork           string
+	streamLocalBindUnlink bool
+	streamLocalBindMask   uint32
+	allowAgentForward     bool
+	agentSocket           string
+	dialAgent             func(ctx context.Context, socket string) (net.Conn, error)
+	requestTimeout        time.Duration
+	logger                logger.DebugLogger
 
-	closed                   atomic.Bool
-	stoppedListening         atomic.Bool
-	releaseForegroundOnStop  atomic.Bool
-	foregroundReleasedOnStop atomic.Bool
-	shutdownOnce             sync.Once
-	shutdownChan             chan struct{}
-	origFi                   os.FileInfo
-	askConfirmation          bool
-	confirmSession           func(action string) bool
+	listener net.Listener
+	target   TargetContext
 
-	forwards sync.Map // string -> io.Closer
-	// liveStreams holds every accepted connection the master is currently piping:
-	// proxy sockets and forwarded client connections. Shutdown closes them so
-	// idle readers unblock instead of outliving the master.
-	liveStreams sync.Map // net.Conn -> struct{}
+	// All mutable server lifecycle, work counters, foreground ownership state,
+	// idle timer state, and forwarding tables are serialized by idleMu.
+	idleMu                        sync.Mutex
+	phase                         muxPhase
+	stoppedListening              bool
+	foregroundHeld                int32
+	extraForegroundHeld           int32
+	foregroundStopArmed           bool
+	stopReleasedInitialForeground bool
+	stopConsumedForeground        int32
+	hadActiveSession              bool
+	activeSessions                int32
+	activeForwardStreams          int32
+	stopRepliesInFlight           int
+	sessionOpensInFlight          int
+	openFwdsInFlight              int
+	closeFwdsInFlight             int
+	idleTimer                     *time.Timer
+	idleGen                       uint64
+	idleNotify                    chan struct{}
+	forwardTable                  muxForwardTable
+
+	shutdownOnce         sync.Once
+	shutdownChan         chan struct{}
+	beforeTransportClose func() func()
+	transportCloseOnce   sync.Once
+	transportCloseErr    error
+	slot                 *fsx.SocketSlot
+	slotReleaseOnce      sync.Once
+	askConfirmation      bool
+	confirmSession       func(action string) bool
+
+	serverCtx    context.Context
+	serverCancel context.CancelFunc
+
+	// streamsMu serializes liveLocalStreams, liveRemoteStreams, and streamsClosed.
+	// It is a strict leaf lock (never held across I/O or idleMu).
+	// liveLocalStreams tracks local accepted/dialed sockets (mux control/proxy/
+	// passenger sockets, -L/-D client sockets, and -R local destination sockets).
+	// liveRemoteStreams tracks raw SSH channel streams opened on s.sshClient
+	// (-L/-D direct-* and -R forwarded-* channels). Shutdown closes the SSH
+	// transport via closeTransportBounded() BEFORE draining and closing either
+	// set so neither remote.Close() nor pipeBidirectional -> remote.CloseWrite()
+	// can block on a write-wedged direct or ProxyJump SSH transport.
+	streamsMu         sync.Mutex
+	streamsClosed     bool
+	liveLocalStreams  map[net.Conn]struct{}
+	liveRemoteStreams map[net.Conn]struct{}
 }
 
 // NewMuxServer creates and binds a new OpenSSH multiplex master server.
 func NewMuxServer(opts MuxServerOptions) (*MuxServer, error) {
-	if strings.TrimSpace(opts.ControlPath) == "" {
-		return nil, fmt.Errorf("control path cannot be empty")
+	return newMuxServer(opts, nil)
+}
+
+func newMuxServer(opts MuxServerOptions, beforeTransportClose func() func()) (*MuxServer, error) {
+	if strings.TrimSpace(opts.ControlPath) == "" || IsNoneValue(opts.ControlPath) {
+		return nil, fmt.Errorf("control path cannot be empty or none")
 	}
 	if opts.SSHClient == nil {
 		return nil, fmt.Errorf("ssh client cannot be nil")
 	}
 
-	listener, err := bindAndLinkSocket(opts.ControlPath)
+	var checkPeer bool
+	switch opts.PeerCheck {
+	case PeerCheckEnforce:
+		checkPeer = true
+	case PeerCheckDisabledForTesting:
+		checkPeer = false
+	default:
+		return nil, fmt.Errorf("invalid peer check mode: %d", opts.PeerCheck)
+	}
+
+	expectedUID := opts.ExpectedUID
+	if checkPeer && !opts.HasExpectedUID && opts.ExpectedUID == 0 {
+		expectedUID = localPeerUID()
+	}
+
+	slot, err := bindAndLinkSocket(opts.ControlPath)
 	if err != nil {
 		return nil, err
 	}
 
-	origFi, _ := os.Lstat(opts.ControlPath)
+	mask := DefaultStreamLocalBindMask
+	if opts.HasStreamLocalBindMask {
+		mask = opts.StreamLocalBindMask
+	}
+
+	var normAgentSocket string
+	if rawAgentSock := strings.TrimSpace(opts.AgentSocket); rawAgentSock != "" {
+		normAgentSocket = normalizeExpandedAgentSocketPath(rawAgentSock, Environment{})
+	}
+
+	serverCtx, serverCancel := context.WithCancel(context.Background())
 
 	server := &MuxServer{
-		controlPath:       opts.ControlPath,
-		expectedUID:       opts.ExpectedUID,
-		checkPeerUID:      opts.CheckPeerUID,
-		persistEnabled:    opts.PersistEnabled,
-		persistDuration:   opts.PersistDuration,
-		persistIndefinite: opts.PersistIndefinite,
-		sshClient:         opts.SSHClient,
-		rootConn:          opts.RootConn,
-		listener:          listener,
-		shutdownChan:      make(chan struct{}),
-		idleNotify:        make(chan struct{}),
-		origFi:            origFi,
-		askConfirmation:   opts.AskConfirmation,
-		confirmSession:    opts.ConfirmSession,
-		target:            opts.Target,
+		serverCtx:             serverCtx,
+		serverCancel:          serverCancel,
+		controlPath:           opts.ControlPath,
+		expectedUID:           expectedUID,
+		checkPeerUID:          checkPeer,
+		persistEnabled:        opts.PersistEnabled,
+		persistDuration:       opts.PersistDuration,
+		persistIndefinite:     opts.PersistIndefinite,
+		sshClient:             opts.SSHClient,
+		rootConn:              opts.RootConn,
+		physicalRoot:          opts.PhysicalRootConn,
+		listener:              slot.Listener(),
+		slot:                  slot,
+		shutdownChan:          make(chan struct{}),
+		beforeTransportClose:  beforeTransportClose,
+		idleNotify:            make(chan struct{}),
+		askConfirmation:       opts.AskConfirmation,
+		confirmSession:        opts.ConfirmSession,
+		target:                opts.Target,
+		gatewayPorts:          opts.GatewayPorts,
+		gatewayPortsMode:      opts.GatewayPortsMode,
+		dialNetwork:           normalizeTCPDialNetwork(opts.DialNetwork),
+		streamLocalBindUnlink: opts.StreamLocalBindUnlink,
+		streamLocalBindMask:   mask,
+		allowAgentForward:     opts.AllowAgentForward,
+		agentSocket:           normAgentSocket,
+		dialAgent:             opts.DialAgent,
+		logger:                opts.Logger,
 	}
 
 	if opts.InitialActiveSessions > 0 {
-		server.activeSessions.Store(opts.InitialActiveSessions)
-	}
-
-	if server.persistEnabled && !server.persistIndefinite && server.persistDuration > 0 && server.activeSessions.Load() == 0 {
+		server.activeSessions = opts.InitialActiveSessions
+		server.foregroundHeld = opts.InitialActiveSessions
+		server.hadActiveSession = true
+	} else {
 		server.idleMu.Lock()
-		server.idleGen++
-		gen := server.idleGen
-		server.idleTimer = time.AfterFunc(server.persistDuration, func() {
-			server.onIdleTimeout(gen)
-		})
+		server.onWorkCountChangedLocked()
 		server.idleMu.Unlock()
 	}
 
+	if server.sshClient != nil && server.sshClient.Conn != nil {
+		go server.monitorSSHTransport()
+	}
+
 	return server, nil
+}
+
+func (s *MuxServer) monitorSSHTransport() {
+	if s == nil || s.sshClient == nil || s.sshClient.Conn == nil {
+		return
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = s.sshClient.Wait()
+	}()
+	select {
+	case <-waitDone:
+		_ = s.Shutdown()
+	case <-s.shutdownChan:
+	}
 }
 
 var activeMuxServers sync.Map // string (controlPath) -> *MuxServer
@@ -189,10 +299,11 @@ func GetActiveMuxServer(controlPath string) *MuxServer {
 // MuxMasterOptions carries the master configuration a Connector applies for one
 // resolved control path.
 type MuxMasterOptions struct {
-	Path        string
-	Target      TargetContext
-	Environment Environment
-	RootConn    net.Conn
+	Path             string
+	Target           TargetContext
+	Environment      Environment
+	RootConn         net.Conn
+	PhysicalRootConn net.Conn
 	// InitialActiveSessions is the number of sessions the caller already holds
 	// on the new master. A connector passes 1 for its own transport: the master
 	// exists to serve it, so an idle timer must not tear it down while the
@@ -200,27 +311,39 @@ type MuxMasterOptions struct {
 	InitialActiveSessions int32
 	// ConfirmSession authorizes proxy sessions, passenger sessions, and
 	// forwarding requests on an ask/autoask master. Nil rejects them.
-	ConfirmSession func(action string) bool
+	ConfirmSession         func(action string) bool
+	GatewayPorts           bool
+	GatewayPortsMode       string
+	DialNetwork            string
+	StreamLocalBindUnlink  bool
+	StreamLocalBindMask    uint32
+	HasStreamLocalBindMask bool
+	AllowAgentForward      bool
+	AgentSocket            string
+	DialAgent              func(ctx context.Context, socket string) (net.Conn, error)
+	Logger                 logger.DebugLogger
 }
 
 // StartMuxServer starts the master for opts.Path and returns it. The caller owns
 // the returned server and must shut it down; nothing else releases the control
 // socket or the SSH transport it references.
 func StartMuxServer(ctx context.Context, sshClient *cryptoSSH.Client, opts MuxMasterOptions) (*MuxServer, error) {
+	return startMuxServer(ctx, sshClient, opts, nil)
+}
+
+func startMuxServer(ctx context.Context, sshClient *cryptoSSH.Client, opts MuxMasterOptions, beforeTransportClose func() func()) (*MuxServer, error) {
 	target := opts.Target
 	env := opts.Environment
 
 	expectedUID := expectedPeerUIDFromEnvironment(env)
-	checkUID := true
 
 	var persistEnabled, persistIndefinite bool
 	var persistDuration time.Duration
 	if target.Control != nil && target.Control.Persist != "" {
-		en, ind, dur, err := ParseControlPersist(target.Control.Persist)
-		if err == nil {
-			persistEnabled = en
-			persistIndefinite = ind
-			persistDuration = dur
+		if setting, err := ParsePersistSetting(target.Control.Persist); err == nil {
+			persistEnabled = setting.Enabled()
+			persistIndefinite = setting.Indefinite()
+			persistDuration = setting.Duration
 		}
 	}
 
@@ -230,19 +353,54 @@ func StartMuxServer(ctx context.Context, sshClient *cryptoSSH.Client, opts MuxMa
 	}
 	askConfirmation := masterMode == ControlMasterAsk || masterMode == ControlMasterAutoAsk
 
-	server, err := NewMuxServer(MuxServerOptions{
-		ControlPath:           opts.Path,
-		ExpectedUID:           expectedUID,
-		CheckPeerUID:          checkUID,
-		PersistEnabled:        persistEnabled,
-		PersistDuration:       persistDuration,
-		PersistIndefinite:     persistIndefinite,
-		SSHClient:             sshClient,
-		RootConn:              opts.RootConn,
-		InitialActiveSessions: opts.InitialActiveSessions,
-		AskConfirmation:       askConfirmation,
-		ConfirmSession:        opts.ConfirmSession,
-	})
+	dialAgent := opts.DialAgent
+	if dialAgent == nil {
+		dialAgent = env.DialAgent
+	}
+	var agentSocket string
+	expandAgentTilde := false
+	if opts.AgentSocket != "" {
+		if hasControlOrLineSepChar(opts.AgentSocket) {
+			return nil, fmt.Errorf("invalid AgentSocket %q: contains invalid control character", opts.AgentSocket)
+		}
+		agentSocket = strings.TrimSpace(opts.AgentSocket)
+	}
+	if agentSocket == "" && opts.AllowAgentForward && env.AgentSocket != "" {
+		if hasControlOrLineSepChar(env.AgentSocket) {
+			return nil, fmt.Errorf("invalid AgentSocket %q: contains invalid control character", env.AgentSocket)
+		}
+		agentSocket = strings.TrimSpace(env.AgentSocket)
+		expandAgentTilde = true
+	}
+	if agentSocket != "" {
+		agentSocket = normalizeExpandedAgentSocketPathWithTilde(agentSocket, env, expandAgentTilde)
+	}
+
+	server, err := newMuxServer(MuxServerOptions{
+		ControlPath:            opts.Path,
+		ExpectedUID:            expectedUID,
+		HasExpectedUID:         true,
+		PeerCheck:              PeerCheckEnforce,
+		PersistEnabled:         persistEnabled,
+		PersistDuration:        persistDuration,
+		PersistIndefinite:      persistIndefinite,
+		SSHClient:              sshClient,
+		RootConn:               opts.RootConn,
+		PhysicalRootConn:       opts.PhysicalRootConn,
+		InitialActiveSessions:  opts.InitialActiveSessions,
+		AskConfirmation:        askConfirmation,
+		ConfirmSession:         opts.ConfirmSession,
+		GatewayPorts:           opts.GatewayPorts,
+		GatewayPortsMode:       opts.GatewayPortsMode,
+		DialNetwork:            opts.DialNetwork,
+		StreamLocalBindUnlink:  opts.StreamLocalBindUnlink,
+		StreamLocalBindMask:    opts.StreamLocalBindMask,
+		HasStreamLocalBindMask: opts.HasStreamLocalBindMask,
+		AllowAgentForward:      opts.AllowAgentForward,
+		AgentSocket:            agentSocket,
+		DialAgent:              dialAgent,
+		Logger:                 opts.Logger,
+	}, beforeTransportClose)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +447,46 @@ func expectedPeerUIDFromEnvironment(env Environment) uint32 {
 	return expectedUID
 }
 
+func (s *MuxServer) getLogger() logger.DebugLogger {
+	if s == nil || s.logger == nil {
+		return logger.NopLogger
+	}
+	return s.logger
+}
+
+func (s *MuxServer) baseContext() context.Context {
+	if s != nil && s.serverCtx != nil {
+		return s.serverCtx
+	}
+	return context.Background()
+}
+
+func (s *MuxServer) effectiveDialNetwork() string {
+	if s == nil {
+		return "tcp"
+	}
+	return normalizeTCPDialNetwork(s.dialNetwork)
+}
+
+func (s *MuxServer) effectiveGatewayPortsMode() string {
+	if s == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(s.gatewayPortsMode)) {
+	case GatewayPortsYes:
+		return GatewayPortsYes
+	case GatewayPortsClientSpecified:
+		return GatewayPortsClientSpecified
+	case GatewayPortsNo:
+		return GatewayPortsNo
+	default:
+		if s.gatewayPorts {
+			return GatewayPortsYes
+		}
+		return ""
+	}
+}
+
 // PersistEnabled reports whether this master survives the end of the foreground
 // session (`ControlPersist` other than "no").
 func (s *MuxServer) PersistEnabled() bool {
@@ -307,14 +505,69 @@ func (s *MuxServer) PersistIndefinite() bool {
 	return s.persistIndefinite
 }
 
-// isShuttingDown reports whether this master already committed to shutting down.
+func (s *MuxServer) currentPhase() muxPhase {
+	if s == nil {
+		return muxPhaseClosed
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.phase
+}
+
+func (s *MuxServer) isShuttingDownLocked() bool {
+	return s.phase == muxPhaseHandoffReserved || s.phase == muxPhaseShuttingDown || s.phase == muxPhaseClosed
+}
+
+// isShuttingDown reports whether this master already committed to shutting down
+// (or is currently held in a handoff reservation).
 func (s *MuxServer) isShuttingDown() bool {
 	if s == nil {
 		return true
 	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
-	return s.shuttingDown
+	return s.isShuttingDownLocked()
+}
+
+func (s *MuxServer) isClosedOrStoppedListening() bool {
+	if s == nil {
+		return true
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.phase == muxPhaseClosed || s.stoppedListening
+}
+
+func (s *MuxServer) disarmIdleTimerLocked() {
+	s.idleGen++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *MuxServer) markStoppedListeningLocked() bool {
+	if s.stoppedListening {
+		return false
+	}
+	s.stoppedListening = true
+	if s.phase == muxPhaseRunning {
+		s.phase = muxPhaseStoppingListen
+	}
+	s.notifyIdleLocked()
+	return true
+}
+
+func (s *MuxServer) canAdmitNewWorkLocked() bool {
+	return s.phase == muxPhaseRunning && !s.stoppedListening
+}
+
+func (s *MuxServer) hasInFlightControlOrForwardLocked() bool {
+	return s.stopRepliesInFlight > 0 ||
+		s.sessionOpensInFlight > 0 ||
+		s.openFwdsInFlight > 0 ||
+		s.closeFwdsInFlight > 0 ||
+		s.forwardTable.hasInFlightEndpointsLocked()
 }
 
 // PrepareHandoff reserves the master for a ControlPersist handoff. It succeeds
@@ -323,24 +576,43 @@ func (s *MuxServer) isShuttingDown() bool {
 // marked as shutting down so no new session or forward is admitted before the
 // caller releases it.
 func (s *MuxServer) PrepareHandoff() bool {
+	return s.PrepareHandoffWithSessions(0)
+}
+
+// PrepareHandoffWithSessions atomically reserves the master for handoff when
+// activeSessions is at most maxSessions and no forwards or in-flight endpoint
+// operations remain. Callers keeping a single foreground reference (maxSessions=1)
+// still prevent concurrent mux clients from being admitted until ReleaseMaster
+// + Shutdown or CancelHandoff runs.
+func (s *MuxServer) PrepareHandoffWithSessions(maxSessions int32) bool {
+	if s == nil {
+		return false
+	}
+	if maxSessions < 0 {
+		maxSessions = 0
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.phase != muxPhaseRunning || s.stoppedListening || s.hasInFlightControlOrForwardLocked() || s.activeSessions > maxSessions {
+		return false
+	}
+	if s.forwardTable.entryCountLocked() > 0 || s.forwardTable.endpointCountLocked() > 0 || s.activeForwardStreams > 0 {
+		return false
+	}
+	s.phase = muxPhaseHandoffReserved
+	s.disarmIdleTimerLocked()
+	return true
+}
+
+// CommitHandoffReady reports whether a reservation created by PrepareHandoff*
+// is still intact and has not been invalidated by -O stop, -O exit, or shutdown.
+func (s *MuxServer) CommitHandoffReady() bool {
 	if s == nil {
 		return false
 	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
-	if s.shuttingDown || s.closed.Load() || s.stoppedListening.Load() || s.activeSessions.Load() > 0 {
-		return false
-	}
-	if s.forwardCount() > 0 || s.activeForwardStreams.Load() > 0 {
-		return false
-	}
-	s.shuttingDown = true
-	s.idleGen++
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
-	return true
+	return s.phase == muxPhaseHandoffReserved && !s.stoppedListening
 }
 
 // CancelHandoff releases a reservation made by PrepareHandoff when a multi-hop
@@ -351,11 +623,15 @@ func (s *MuxServer) CancelHandoff() {
 	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
-	if s.closed.Load() || s.stoppedListening.Load() {
+	if s.phase != muxPhaseHandoffReserved {
 		return
 	}
-	s.shuttingDown = false
-	s.notifyIdleLocked()
+	if s.stoppedListening {
+		s.phase = muxPhaseStoppingListen
+	} else {
+		s.phase = muxPhaseRunning
+	}
+	s.onWorkCountChangedLocked()
 }
 
 // StoppedListening reports whether -O stop has unlinked the control socket.
@@ -363,7 +639,9 @@ func (s *MuxServer) StoppedListening() bool {
 	if s == nil {
 		return false
 	}
-	return s.stoppedListening.Load()
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.stoppedListening
 }
 
 // Target returns the resolved connection target metadata for this master.
@@ -383,8 +661,12 @@ func (s *MuxServer) WaitForDrain(ctx context.Context, maxSessions int32) error {
 	}
 	for {
 		s.idleMu.Lock()
-		ready := s.shuttingDown || s.closed.Load() || s.stoppedListening.Load() ||
-			(s.activeSessions.Load() <= maxSessions && s.forwardCount() == 0 && s.activeForwardStreams.Load() == 0)
+		ready := s.phase != muxPhaseRunning || s.stoppedListening ||
+			(s.activeSessions <= maxSessions &&
+				!s.hasInFlightControlOrForwardLocked() &&
+				s.forwardTable.entryCountLocked() == 0 &&
+				s.forwardTable.endpointCountLocked() == 0 &&
+				s.activeForwardStreams == 0)
 		notify := s.idleNotify
 		s.idleMu.Unlock()
 		if ready {
@@ -407,15 +689,6 @@ func (s *MuxServer) notifyIdleLocked() {
 	}
 }
 
-func (s *MuxServer) forwardCount() int {
-	count := 0
-	s.forwards.Range(func(_, _ any) bool {
-		count++
-		return true
-	})
-	return count
-}
-
 // Serve enters the client connection accept loop.
 func (s *MuxServer) Serve() error {
 	type deadliner interface {
@@ -424,13 +697,13 @@ func (s *MuxServer) Serve() error {
 	dl, hasDeadline := s.listener.(deadliner)
 
 	for {
-		if hasDeadline && !s.closed.Load() && !s.stoppedListening.Load() {
+		if hasDeadline && !s.isClosedOrStoppedListening() {
 			_ = dl.SetDeadline(time.Now().Add(50 * time.Millisecond))
 		}
 
 		conn, err := s.listener.Accept()
 		if err != nil {
-			if s.closed.Load() || s.stoppedListening.Load() {
+			if s.isClosedOrStoppedListening() {
 				return nil
 			}
 			var netErr net.Error
@@ -445,7 +718,7 @@ func (s *MuxServer) Serve() error {
 						s.retireUnlinkedOrReplacedListener()
 						return nil
 					}
-				} else if s.origFi != nil && !os.SameFile(s.origFi, currFi) {
+				} else if origFi := s.socketFileInfo(); origFi != nil && !os.SameFile(origFi, currFi) {
 					// Control socket was replaced on disk
 					s.retireUnlinkedOrReplacedListener()
 					return nil
@@ -463,26 +736,20 @@ func (s *MuxServer) Serve() error {
 // control socket entry on disk was unlinked or replaced externally, while
 // letting any active foreground or proxy sessions drain cleanly before Shutdown.
 func (s *MuxServer) retireUnlinkedOrReplacedListener() {
-	if s.stoppedListening.CompareAndSwap(false, true) {
-		_ = s.listener.Close()
+	firstStop, releaseStop := s.admitStopListening()
+	defer releaseStop()
+
+	s.releaseControlSocketSlot()
+	if firstStop {
 		activeMuxServers.CompareAndDelete(s.controlPath, s)
-		s.idleMu.Lock()
-		s.notifyIdleLocked()
-		s.idleMu.Unlock()
 	}
-	if s.releaseForegroundOnStop.Swap(false) {
-		s.foregroundReleasedOnStop.Store(true)
-		s.removeActiveSession()
-		return
-	}
-	s.shutdownWhenIdle()
 }
 
 func (s *MuxServer) handleClient(conn net.Conn) {
-	s.trackStream(conn)
+	s.trackLocalStream(conn)
 	defer func() {
 		_ = conn.Close()
-		s.untrackStream(conn)
+		s.untrackLocalStream(conn)
 	}()
 
 	if s.checkPeerUID {
@@ -526,6 +793,12 @@ func (s *MuxServer) handshakeHello(conn net.Conn) error {
 	exts := []MuxExtension{{Name: "info", Value: "1"}}
 	if targetID := s.target.CanonicalTargetIdentity(); targetID != "" {
 		exts = append(exts, MuxExtension{Name: muxTargetExtensionName, Value: targetID})
+	}
+	if gwMode := s.effectiveGatewayPortsMode(); gwMode != "" {
+		exts = append(exts, MuxExtension{Name: muxExtGatewayPorts, Value: gwMode})
+	}
+	if dialNet := s.effectiveDialNetwork(); dialNet != "" {
+		exts = append(exts, MuxExtension{Name: muxExtDialNetwork, Value: dialNet})
 	}
 	return WriteMuxPacket(conn, MUX_MSG_HELLO, EncodeMuxHello(MuxProtoVersion, exts))
 }
@@ -622,6 +895,9 @@ func (s *MuxServer) dispatchRequest(conn net.Conn, msgType uint32, reqPayload []
 }
 
 func (s *MuxServer) handleAliveCheck(conn net.Conn, reqID uint32) error {
+	if s.currentPhase() != muxPhaseRunning || s.StoppedListening() || isRootConnClosed(s.rootConn) || isRootConnClosed(s.physicalRoot) {
+		return sendFailure(conn, reqID, "mux master is not running")
+	}
 	pid := uint32(os.Getpid())
 	return sendAlive(conn, reqID, pid)
 }
@@ -635,17 +911,18 @@ func (s *MuxServer) handleExtInfo(conn net.Conn, reqID uint32, name string) erro
 			targetLine = fmt.Sprintf("Target: %s\n", FormatTargetIdentity(targetID))
 		}
 		msg = fmt.Sprintf("OpenSSH multiplexing control connection\nSocket: %s\n%sControlMaster PID: %d\nActive sessions: %d\n",
-			s.controlPath, targetLine, os.Getpid(), s.activeSessions.Load())
+			s.controlPath, targetLine, os.Getpid(), s.ActiveSessions())
 	case "channels":
+		s.idleMu.Lock()
+		keys := s.forwardTable.listForwardKeysLocked()
+		s.idleMu.Unlock()
+
 		var b strings.Builder
 		b.WriteString("Active Forwardings:\n")
-		count := 0
-		s.forwards.Range(func(key, value any) bool {
-			fmt.Fprintf(&b, "- %v\n", key)
-			count++
-			return true
-		})
-		if count == 0 {
+		for _, k := range keys {
+			fmt.Fprintf(&b, "- %s\n", k)
+		}
+		if len(keys) == 0 {
 			b.WriteString("(none)\n")
 		}
 		msg = b.String()
@@ -660,13 +937,18 @@ func (s *MuxServer) handleExtInfo(conn net.Conn, reqID uint32, name string) erro
 // socket's owner: a master configured without a confirmer must stay stoppable,
 // and the 0600 socket plus the peer-UID check already bound who may send one.
 func (s *MuxServer) handleTerminate(conn net.Conn, reqID uint32) error {
-	if s.stoppedListening.CompareAndSwap(false, true) {
-		_ = s.listener.Close()
-		s.unlinkControlSocketFileIfOurs()
-		s.idleMu.Lock()
-		s.notifyIdleLocked()
-		s.idleMu.Unlock()
+	s.idleMu.Lock()
+	_ = s.markStoppedListeningLocked()
+	if s.phase != muxPhaseClosed {
+		s.phase = muxPhaseShuttingDown
 	}
+	s.disarmIdleTimerLocked()
+	s.notifyIdleLocked()
+	s.idleMu.Unlock()
+
+	// Unconditionally synchronize on slot release so every concurrent -O exit
+	// observes the control socket unlinked before receiving MUX_S_OK.
+	s.releaseControlSocketSlot()
 	_ = sendOk(conn, reqID)
 	go func() {
 		time.Sleep(10 * time.Millisecond) // Allow response packet to flush
@@ -681,60 +963,37 @@ func (s *MuxServer) handleTerminate(conn net.Conn, reqID uint32) error {
 // stoppedListening only run when the last active session is released, and there
 // is no such session to release.
 func (s *MuxServer) handleStopListening(conn net.Conn, reqID uint32) error {
-	if s.stoppedListening.CompareAndSwap(false, true) {
-		_ = s.listener.Close()
-		s.unlinkControlSocketFileIfOurs()
-		s.idleMu.Lock()
-		s.notifyIdleLocked()
-		s.idleMu.Unlock()
-	}
-	if err := sendOk(conn, reqID); err != nil {
-		return err
-	}
-	if s.releaseForegroundOnStop.Swap(false) {
-		s.foregroundReleasedOnStop.Store(true)
-		s.removeActiveSession()
-		return nil
-	}
-	s.shutdownWhenIdle()
-	return nil
-}
+	_, releaseStop := s.admitStopListening()
+	defer releaseStop()
 
-// shutdownWhenIdle commits a stopped master to shutdown unless a session is
-// still draining. idleMu makes the admission decision atomic against
-// addActiveSession, which refuses to start sessions on a shutting-down master.
-func (s *MuxServer) shutdownWhenIdle() {
-	s.idleMu.Lock()
-	if s.shuttingDown || s.closed.Load() || s.activeSessions.Load() > 0 || s.activeForwardStreams.Load() > 0 {
-		s.idleMu.Unlock()
-		return
-	}
-	s.shuttingDown = true
-	s.idleGen++
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
-	s.idleMu.Unlock()
-
-	go func() { _ = s.Shutdown() }()
+	// Unconditionally synchronize on slot release so every concurrent -O stop
+	// observes the control socket unlinked before receiving MUX_S_OK.
+	s.releaseControlSocketSlot()
+	return sendOk(conn, reqID)
 }
 
 func (s *MuxServer) handleProxy(conn net.Conn, reqID uint32) error {
+	ticket, ok := s.admitSessionOpen()
+	if !ok {
+		return sendFailure(conn, reqID, "mux master is shutting down")
+	}
+	defer ticket.Abort()
+
 	if err := s.authorize("proxy session"); err != nil {
 		return sendPermissionDenied(conn, reqID, err.Error())
 	}
-	if !s.addActiveSession() {
+	releaseSession, ok := ticket.Promote()
+	if !ok {
 		return sendFailure(conn, reqID, "mux master is shutting down")
 	}
-	defer s.removeActiveSession()
+	defer releaseSession()
 
 	if err := sendProxy(conn, reqID); err != nil {
 		return err
 	}
 
-	s.trackStream(conn)
-	defer s.untrackStream(conn)
+	s.trackLocalStream(conn)
+	defer s.untrackLocalStream(conn)
 
 	return s.serveProxyConn(conn)
 }
@@ -758,1436 +1017,459 @@ func (s *MuxServer) authorize(action string) error {
 	return nil
 }
 
-func normalizeForwardListenHost(listenHost string) string {
-	trimmed := strings.TrimSpace(listenHost)
-	if trimmed == "" {
-		return "127.0.0.1"
+func (s *MuxServer) canAdmitNewSession() bool {
+	if s == nil {
+		return false
 	}
-	if trimmed == "*" {
-		return "0.0.0.0"
-	}
-	return listenHost
-}
-
-func forwardKey(fwdType uint32, listenHost string, listenPort uint32, connectHost string, connectPort uint32) string {
-	return fmt.Sprintf("%d:%s:%d:%s:%d", fwdType, normalizeForwardListenHost(listenHost), listenPort, connectHost, connectPort)
-}
-
-func (s *MuxServer) handleOpenFwd(conn net.Conn, req MuxFwdRequest) error {
-	if s.isShuttingDown() {
-		// Shutdown already took its listener snapshot; accepting a forward now would
-		// leave a listener that outlives the master it belongs to.
-		return sendFailure(conn, req.RequestID, "mux master is shutting down")
-	}
-	req.ListenHost = normalizeForwardListenHost(req.ListenHost)
-	key := forwardKey(req.FwdType, req.ListenHost, req.ListenPort, req.ConnectHost, req.ConnectPort)
-	if req.FwdType != MUX_FWD_REMOTE || req.ListenPort != 0 {
-		if _, exists := s.forwards.Load(key); exists {
-			if err := s.authorize("forward"); err != nil {
-				return sendPermissionDenied(conn, req.RequestID, err.Error())
-			}
-			return sendOk(conn, req.RequestID)
-		}
-	}
-	if err := s.authorize("forward"); err != nil {
-		return sendPermissionDenied(conn, req.RequestID, err.Error())
-	}
-
-	switch req.FwdType {
-	case MUX_FWD_LOCAL:
-		addr := net.JoinHostPort(req.ListenHost, strconv.Itoa(int(req.ListenPort)))
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			return sendFailure(conn, req.RequestID, fmt.Sprintf("bind local port %s failed: %v", addr, err))
-		}
-		if reason := s.publishForwardOrReason(key, ln); reason != "" {
-			return sendFailure(conn, req.RequestID, reason)
-		}
-		go func(k string, l net.Listener) {
-			defer s.retireForward(k, l)
-			s.serveLocalForward(l, net.JoinHostPort(req.ConnectHost, strconv.Itoa(int(req.ConnectPort))))
-		}(key, ln)
-		return sendOk(conn, req.RequestID)
-
-	case MUX_FWD_REMOTE:
-		return s.openRemoteForward(conn, req, key)
-
-	case MUX_FWD_DYNAMIC:
-		addr := net.JoinHostPort(req.ListenHost, strconv.Itoa(int(req.ListenPort)))
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			return sendFailure(conn, req.RequestID, fmt.Sprintf("bind dynamic port %s failed: %v", addr, err))
-		}
-		if reason := s.publishForwardOrReason(key, ln); reason != "" {
-			return sendFailure(conn, req.RequestID, reason)
-		}
-		go func(k string, l net.Listener) {
-			defer s.retireForward(k, l)
-			s.serveDynamicForward(l)
-		}(key, ln)
-		return sendOk(conn, req.RequestID)
-
-	default:
-		return sendFailure(conn, req.RequestID, fmt.Sprintf("unsupported forward type %d", req.FwdType))
-	}
-}
-
-func (s *MuxServer) openRemoteForward(conn net.Conn, req MuxFwdRequest, key string) error {
-	addr := net.JoinHostPort(req.ListenHost, strconv.Itoa(int(req.ListenPort)))
-	ln, err := s.sshClient.Listen("tcp", addr)
-	if err != nil {
-		return sendFailure(conn, req.RequestID, fmt.Sprintf("remote listen %s failed: %v", addr, err))
-	}
-	var allocatedPort uint32
-	if req.ListenPort == 0 {
-		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
-			allocatedPort = uint32(tcpAddr.Port)
-			key = forwardKey(req.FwdType, req.ListenHost, allocatedPort, req.ConnectHost, req.ConnectPort)
-		}
-	}
-	if reason := s.publishForwardOrReason(key, ln); reason != "" {
-		return sendFailure(conn, req.RequestID, reason)
-	}
-	go func(k string, l net.Listener) {
-		defer s.retireForward(k, l)
-		s.serveRemoteForward(l, net.JoinHostPort(req.ConnectHost, strconv.Itoa(int(req.ConnectPort))))
-	}(key, ln)
-
-	if req.ListenPort == 0 && allocatedPort > 0 {
-		return sendRemotePort(conn, req.RequestID, allocatedPort)
-	}
-	return sendOk(conn, req.RequestID)
-}
-
-func (s *MuxServer) publishForwardOrReason(key string, listener io.Closer) string {
-	accepted, duplicate := s.publishForward(key, listener)
-	if accepted {
-		return ""
-	}
-	if duplicate {
-		return "forwarding already exists"
-	}
-	return "mux master is shutting down"
-}
-
-// publishForward registers a listener this master now owns. Shutdown and
-// PrepareHandoff synchronize on idleMu, so a forward never slips in after the
-// master committed to handoff or shutdown, and LoadOrStore prevents concurrent
-// identical requests from overwriting and leaking an existing listener.
-func (s *MuxServer) publishForward(key string, listener io.Closer) (accepted bool, duplicate bool) {
 	s.idleMu.Lock()
-	if s.shuttingDown || s.closed.Load() {
-		s.idleMu.Unlock()
-		_ = listener.Close()
+	defer s.idleMu.Unlock()
+	return s.canAdmitNewWorkLocked()
+}
+
+type muxWorkKind uint8
+
+const (
+	muxWorkSessionOpen muxWorkKind = iota + 1
+	muxWorkOpenForward
+	muxWorkCloseForward
+	muxWorkStopReply
+)
+
+func (s *MuxServer) enterMuxWorkLocked(kind muxWorkKind) (firstStop bool, ok bool) {
+	switch kind {
+	case muxWorkSessionOpen:
+		if !s.canAdmitNewWorkLocked() {
+			return false, false
+		}
+		s.sessionOpensInFlight++
+		s.disarmIdleTimerLocked()
+		return false, true
+	case muxWorkOpenForward:
+		if !s.canAdmitNewWorkLocked() {
+			return false, false
+		}
+		s.openFwdsInFlight++
+		s.disarmIdleTimerLocked()
+		return false, true
+	case muxWorkCloseForward:
+		if s.isShuttingDownLocked() {
+			return false, false
+		}
+		s.closeFwdsInFlight++
+		s.disarmIdleTimerLocked()
+		return false, true
+	case muxWorkStopReply:
+		s.stopRepliesInFlight++
+		firstStop = s.markStoppedListeningLocked()
+		s.disarmIdleTimerLocked()
+		return firstStop, true
+	default:
 		return false, false
 	}
-	if _, loaded := s.forwards.LoadOrStore(key, listener); loaded {
-		s.idleMu.Unlock()
-		_ = listener.Close()
-		return false, true
+}
+
+func (s *MuxServer) releaseMuxWorkLocked(kind muxWorkKind) {
+	switch kind {
+	case muxWorkSessionOpen:
+		if s.sessionOpensInFlight > 0 {
+			s.sessionOpensInFlight--
+		}
+	case muxWorkOpenForward:
+		if s.openFwdsInFlight > 0 {
+			s.openFwdsInFlight--
+		}
+	case muxWorkCloseForward:
+		if s.closeFwdsInFlight > 0 {
+			s.closeFwdsInFlight--
+		}
+	case muxWorkStopReply:
+		if s.stopRepliesInFlight > 0 {
+			s.stopRepliesInFlight--
+		}
+		s.releaseForegroundOnStopIfArmedLocked()
+	default:
+		return
 	}
+	s.onWorkCountChangedLocked()
+}
+
+// admitMuxWork atomically checks lifecycle phase admission for kind, increments
+// its in-flight counter, disarms any armed idle timer, and returns an idempotent
+// release callback that decrements the counter and advances the lifecycle FSM.
+func (s *MuxServer) admitMuxWork(kind muxWorkKind) (release func(), ok bool) {
+	if s == nil {
+		return func() {}, false
+	}
+	s.idleMu.Lock()
+	_, ok = s.enterMuxWorkLocked(kind)
 	s.idleMu.Unlock()
-	return true, false
-}
-
-func (s *MuxServer) retireForward(key string, listener io.Closer) {
-	if s.forwards.CompareAndDelete(key, listener) {
+	if !ok {
+		return func() {}, false
+	}
+	return sync.OnceFunc(func() {
 		s.idleMu.Lock()
-		s.notifyIdleLocked()
-		s.idleMu.Unlock()
-	}
+		defer s.idleMu.Unlock()
+		s.releaseMuxWorkLocked(kind)
+	}), true
 }
 
-// trackStream registers an accepted connection for shutdown-driven teardown.
-func (s *MuxServer) trackStream(conn net.Conn) {
-	if conn == nil {
-		return
+// admitStopListening records an in-flight -O stop (or listener retirement),
+// transitions Running -> StoppingListen on the first caller, and returns an
+// idempotent release callback that drops stopRepliesInFlight, consumes any
+// armed foreground stop release, and triggers idle/drain evaluation.
+func (s *MuxServer) admitStopListening() (firstStop bool, release func()) {
+	if s == nil {
+		return false, func() {}
 	}
-	s.liveStreams.Store(conn, struct{}{})
-	if s.closed.Load() {
-		// Shutdown may have already taken its snapshot; close immediately.
-		_ = conn.Close()
-	}
-}
-
-func (s *MuxServer) untrackStream(conn net.Conn) {
-	if conn == nil {
-		return
-	}
-	s.liveStreams.Delete(conn)
-}
-
-func (s *MuxServer) serveLocalForward(ln net.Listener, targetAddr string) {
-	defer func() { _ = ln.Close() }()
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func(local net.Conn) {
-			if !s.addActiveForwardStream() {
-				_ = local.Close()
-				return
-			}
-			s.trackStream(local)
-			defer func() {
-				_ = local.Close()
-				s.untrackStream(local)
-				s.removeActiveForwardStream()
-			}()
-			remote, err := s.sshClient.Dial("tcp", targetAddr)
-			if err != nil {
-				return
-			}
-			s.trackStream(remote)
-			defer func() {
-				_ = remote.Close()
-				s.untrackStream(remote)
-			}()
-			pipeBidirectional(local, remote)
-		}(c)
-	}
-}
-
-func (s *MuxServer) serveRemoteForward(ln net.Listener, localAddr string) {
-	defer func() { _ = ln.Close() }()
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func(remote net.Conn) {
-			if !s.addActiveForwardStream() {
-				_ = remote.Close()
-				return
-			}
-			s.trackStream(remote)
-			defer func() {
-				_ = remote.Close()
-				s.untrackStream(remote)
-				s.removeActiveForwardStream()
-			}()
-			local, err := net.Dial("tcp", localAddr)
-			if err != nil {
-				return
-			}
-			s.trackStream(local)
-			defer func() {
-				_ = local.Close()
-				s.untrackStream(local)
-			}()
-			pipeBidirectional(local, remote)
-		}(c)
-	}
-}
-
-func (s *MuxServer) serveDynamicForward(ln net.Listener) {
-	defer func() { _ = ln.Close() }()
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go s.serveDynamicConn(c)
-	}
-}
-
-// serveDynamicConn terminates one SOCKS5 CONNECT on the master's SSH transport.
-// It reuses the shared SOCKS5 negotiation used by Client.Socks5Forward so the
-// master advertises the same protocol subset and error replies.
-func (s *MuxServer) serveDynamicConn(conn net.Conn) {
-	if !s.addActiveForwardStream() {
-		_ = conn.Close()
-		return
-	}
-	s.trackStream(conn)
-	defer func() {
-		_ = conn.Close()
-		s.untrackStream(conn)
-		s.removeActiveForwardStream()
-	}()
-
-	destAddr, err := handshakeAndParseRequest(conn)
-	if err != nil {
-		return
-	}
-
-	remoteConn, err := s.sshClient.Dial("tcp", destAddr)
-	if err != nil {
-		// 0x03 == host unreachable; matches Client.handleSocks5.
-		_ = writeSocks5Reply(conn, []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	s.trackStream(remoteConn)
-	defer func() {
-		_ = remoteConn.Close()
-		s.untrackStream(remoteConn)
-	}()
-
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return
-	}
-	if err := writeSocks5Reply(conn, []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return
-	}
-
-	pipeBidirectional(conn, remoteConn)
-}
-
-// pipeBidirectional copies both directions to completion. A one-way EOF only
-// half-closes the peer so in-flight bytes in the other direction are not
-// truncated, and the function does not return before both copies have exited.
-func pipeBidirectional(c1, c2 io.ReadWriteCloser) {
-	var copies sync.WaitGroup
-	pipe := func(dst, src io.ReadWriteCloser) {
-		defer copies.Done()
-		_, _ = io.Copy(dst, src)
-		if halfCloser, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = halfCloser.CloseWrite()
-			return
-		}
-		_ = dst.Close()
-	}
-	copies.Add(2)
-	go pipe(c1, c2)
-	go pipe(c2, c1)
-	copies.Wait()
-}
-
-func (s *MuxServer) handleCloseFwd(conn net.Conn, req MuxFwdRequest) error {
-	req.ListenHost = normalizeForwardListenHost(req.ListenHost)
-	key := forwardKey(req.FwdType, req.ListenHost, req.ListenPort, req.ConnectHost, req.ConnectPort)
-	val, ok := s.forwards.LoadAndDelete(key)
-	if !ok && req.FwdType == MUX_FWD_REMOTE && req.ListenPort == 0 {
-		prefix := fmt.Sprintf("%d:%s:", req.FwdType, req.ListenHost)
-		suffix := fmt.Sprintf(":%s:%d", req.ConnectHost, req.ConnectPort)
-		var matchedKey string
-		s.forwards.Range(func(k, _ any) bool {
-			ks, isStr := k.(string)
-			if isStr && strings.HasPrefix(ks, prefix) && strings.HasSuffix(ks, suffix) {
-				matchedKey = ks
-				return false
-			}
-			return true
-		})
-		if matchedKey != "" {
-			val, ok = s.forwards.LoadAndDelete(matchedKey)
-		}
-	}
-	if ok {
-		if closer, ok := val.(io.Closer); ok {
-			_ = closer.Close()
-		}
+	s.idleMu.Lock()
+	firstStop, _ = s.enterMuxWorkLocked(muxWorkStopReply)
+	s.idleMu.Unlock()
+	return firstStop, sync.OnceFunc(func() {
 		s.idleMu.Lock()
-		s.notifyIdleLocked()
-		s.idleMu.Unlock()
-		return sendOk(conn, req.RequestID)
-	}
-	return sendFailure(conn, req.RequestID, "forwarding not found")
-}
-
-type proxyChan struct {
-	remoteCh cryptoSSH.Channel
-	clientCh uint32
-	serverCh uint32
-	// clientWindow tracks the proxy client's receive window for the
-	// master-to-client direction, and clientMaxPacket bounds one data packet.
-	// Both come from the client's channel open; ignoring them makes the client's
-	// SSH mux abort the whole multiplexed connection once its window overruns.
-	clientWindow    *clientFlowWindow
-	clientMaxPacket int
-	// reqsDone closes when the remote side stops sending channel requests.
-	reqsDone chan struct{}
-	// requests serializes client-to-server channel requests. RFC 4254 channel
-	// responses carry no request ID, so requests and their replies must stay in
-	// wire order instead of running one goroutine per request.
-	requests *orderedQueue[proxyChannelRequest]
-	// requestsDone closes once the request worker has drained every queued
-	// request and written its reply.
-	requestsDone chan struct{}
-	// input relays client-to-master data in wire order. Writing it inline would
-	// let one channel whose remote window is exhausted stall the shared proxy
-	// read loop, and with it every other channel on the session.
-	input    *orderedQueue[proxyChannelInput]
-	queuedIn atomic.Int64
-	// pendingRemoteReqs holds remote-initiated channel requests that asked for a
-	// reply and are waiting for the proxy client's answer. RFC 4254 pairs replies
-	// positionally, so they are answered in arrival order.
-	pendingRemoteReqs *remoteRequestQueue
-	// closeSent is guarded by proxySessionState.writeMu. It records that the one
-	// SSH_MSG_CHANNEL_CLOSE for this channel has been written, so no later packet
-	// can follow it.
-	closeSent bool
-}
-
-// proxyChannelInput is one ordered client-to-master channel event.
-type proxyChannelInput struct {
-	kind         byte
-	extendedType uint32
-	payload      []byte
-}
-
-// clientFlowWindow tracks the credit granted by the proxy client for data this
-// master writes to it. Credit starts at the window advertised in the client's
-// channel open and is replenished by SSH_MSG_CHANNEL_WINDOW_ADJUST.
-type clientFlowWindow struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	credit int64
-	closed bool
-}
-
-func newClientFlowWindow(size uint32) *clientFlowWindow {
-	window := &clientFlowWindow{credit: int64(size)}
-	window.cond = sync.NewCond(&window.mu)
-	return window
-}
-
-// add applies a window-adjust delta. RFC 4254 forbids growing a channel window
-// beyond 2^31, so an overflow is treated as a protocol violation.
-func (w *clientFlowWindow) add(delta uint32) error {
-	if delta == 0 {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return net.ErrClosed
-	}
-	if w.credit+int64(delta) > maxFlowWindow {
-		return fmt.Errorf("channel window overflow: %d + %d", w.credit, delta)
-	}
-	w.credit += int64(delta)
-	w.cond.Broadcast()
-	return nil
-}
-
-// reserve blocks until the client has granted exactly n bytes and consumes that
-// credit. n must not exceed the client's advertised maximum packet size, so the
-// reservation is always written by one data packet and never over-reserves the
-// window shared with the other remote stream. io.EOF reports that the channel
-// ended while waiting for credit.
-func (w *clientFlowWindow) reserve(n int) error {
-	if n == 0 {
-		return nil
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for int64(n) > w.credit {
-		if w.closed {
-			return io.EOF
-		}
-		w.cond.Wait()
-	}
-	w.credit -= int64(n)
-	return nil
-}
-
-// close releases every sender blocked in reserve.
-func (w *clientFlowWindow) close() {
-	w.mu.Lock()
-	w.closed = true
-	w.cond.Broadcast()
-	w.mu.Unlock()
-}
-
-// remoteRequestQueue is a FIFO of remote-initiated want-reply channel requests.
-// The proxy client answers them in order, and unanswered requests are rejected
-// when the channel ends so the remote side never blocks.
-type remoteRequestQueue struct {
-	mu    sync.Mutex
-	items []*cryptoSSH.Request
-}
-
-func newRemoteRequestQueue() *remoteRequestQueue {
-	return &remoteRequestQueue{}
-}
-
-func (q *remoteRequestQueue) push(req *cryptoSSH.Request) {
-	q.mu.Lock()
-	q.items = append(q.items, req)
-	q.mu.Unlock()
-}
-
-func (q *remoteRequestQueue) pop() (*cryptoSSH.Request, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return nil, false
-	}
-	req := q.items[0]
-	q.items[0] = nil
-	q.items = q.items[1:]
-	return req, true
-}
-
-// drain replies false to every request still waiting, releasing the remote side.
-func (q *remoteRequestQueue) drain() {
-	for {
-		req, ok := q.pop()
-		if !ok {
-			return
-		}
-		_ = req.Reply(false, nil)
-	}
-}
-
-// proxyChannelRequest is one client-to-server channel request awaiting ordered
-// forwarding to the master's SSH transport.
-type proxyChannelRequest struct {
-	requestType string
-	wantReply   bool
-	payload     []byte
-}
-
-// proxyGlobalRequest is one client-to-server global request awaiting ordered
-// forwarding to the master's SSH transport.
-type proxyGlobalRequest struct {
-	requestType string
-	wantReply   bool
-	payload     []byte
-}
-
-// orderedQueue is an unbounded FIFO drained by a single worker. Push never
-// blocks the proxy read loop, so data needed by the remote side of an in-flight
-// request is still forwarded, while the worker keeps wire order for messages
-// whose replies carry no request identifier.
-type orderedQueue[T any] struct {
-	mu     sync.Mutex
-	items  []T
-	closed bool
-	wake   chan struct{}
-}
-
-func newOrderedQueue[T any]() *orderedQueue[T] {
-	return &orderedQueue[T]{wake: make(chan struct{}, 1)}
-}
-
-func (q *orderedQueue[T]) push(item T) {
-	q.mu.Lock()
-	if q.closed {
-		q.mu.Unlock()
-		return
-	}
-	q.items = append(q.items, item)
-	q.mu.Unlock()
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
-}
-
-// close stops accepting new items; the worker drains queued items first.
-func (q *orderedQueue[T]) close() {
-	q.mu.Lock()
-	q.closed = true
-	q.mu.Unlock()
-	select {
-	case q.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (q *orderedQueue[T]) pop() (T, bool) {
-	var zero T
-	for {
-		q.mu.Lock()
-		if len(q.items) > 0 {
-			item := q.items[0]
-			q.items[0] = zero
-			q.items = q.items[1:]
-			q.mu.Unlock()
-			return item, true
-		}
-		closed := q.closed
-		q.mu.Unlock()
-		if closed {
-			return zero, false
-		}
-		<-q.wake
-	}
-}
-
-type proxySessionState struct {
-	server   *MuxServer
-	conn     net.Conn
-	writeMu  sync.Mutex
-	channels sync.Map // serverChID (uint32) -> *proxyChan
-	// byClientCh indexes the same records by the proxy client's channel ID, which
-	// is what channel responses carry back.
-	byClientCh sync.Map // clientChID (uint32) -> *proxyChan
-	nextChID   atomic.Uint32
-	// global serializes client-to-server global requests. RFC 4254 global
-	// replies carry no request ID, so they can only be answered in wire order.
-	global *orderedQueue[proxyGlobalRequest]
-	closed atomic.Bool
-}
-
-func (ps *proxySessionState) closeAll() {
-	if ps.closed.Swap(true) {
-		return
-	}
-	if ps.global != nil {
-		ps.global.close()
-	}
-	ps.channels.Range(func(key, val any) bool {
-		if pc, ok := val.(*proxyChan); ok {
-			ps.byClientCh.CompareAndDelete(pc.clientCh, pc)
-			pc.clientWindow.close()
-			pc.input.close()
-			pc.requests.close()
-			pc.pendingRemoteReqs.drain()
-			_ = pc.remoteCh.Close()
-		}
-		return true
+		defer s.idleMu.Unlock()
+		s.releaseMuxWorkLocked(muxWorkStopReply)
 	})
 }
 
-// writeChannelPacket writes one channel-scoped packet unless the session ended or
-// this channel's close was already written. The client's SSH mux fails the whole
-// multiplexed connection on any packet for a channel it has closed, and RFC 4254
-// forbids sending anything after SSH_MSG_CHANNEL_CLOSE, so io.EOF reports
-// "closed".
-func (ps *proxySessionState) writeChannelPacket(pc *proxyChan, payload []byte) error {
-	ps.writeMu.Lock()
-	defer ps.writeMu.Unlock()
-	if ps.closed.Load() || pc == nil || pc.closeSent {
-		return io.EOF
-	}
-	return writeUnpaddedPacket(ps.conn, payload)
+type muxSessionTicketState uint8
+
+const (
+	muxTicketOpen muxSessionTicketState = iota
+	muxTicketPromoted
+	muxTicketAborted
+)
+
+// muxSessionTicket tracks an admitted in-flight session open (proxy, passenger
+// session, or passenger stdio forward). Callers defer ticket.Abort() and call
+// ticket.Promote() once authorization and FD/request setup succeed; both
+// transitions are serialized under server.idleMu and idempotent.
+type muxSessionTicket struct {
+	server *MuxServer
+	state  muxSessionTicketState
 }
 
-// closeChannel writes the single SSH_MSG_CHANNEL_CLOSE for pc. RFC 4254 requires
-// answering a close this side did not initiate, and the client only releases its
-// channel (unblocking its readers) after receiving that answer. The closeSent
-// gate also makes every later channel packet a no-op.
-func (ps *proxySessionState) closeChannel(pc *proxyChan) {
-	ps.writeMu.Lock()
-	defer ps.writeMu.Unlock()
-	if ps.closed.Load() || pc == nil || pc.closeSent {
-		return
+// admitSessionOpen atomically verifies that the master accepts new sessions,
+// tracks the admission in sessionOpensInFlight, and disarms the ControlPersist
+// idle timer so authorize / recvFiles cannot race with onIdleTimeout.
+func (s *MuxServer) admitSessionOpen() (*muxSessionTicket, bool) {
+	if s == nil {
+		return nil, false
 	}
-	pc.closeSent = true
-	w := newMuxWriter()
-	w.buf = append(w.buf, msgChannelClose)
-	w.WriteUint32(pc.clientCh)
-	_ = writeUnpaddedPacket(ps.conn, w.Bytes())
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if _, ok := s.enterMuxWorkLocked(muxWorkSessionOpen); !ok {
+		return nil, false
+	}
+	return &muxSessionTicket{server: s, state: muxTicketOpen}, true
 }
 
-func (ps *proxySessionState) writePacket(payload []byte) error {
-	ps.writeMu.Lock()
-	defer ps.writeMu.Unlock()
-	if ps.closed.Load() {
-		return net.ErrClosed
+// Promote atomically converts an in-flight session admission into an active
+// session under idleMu and returns an idempotent release function. When
+// admission is rejected (e.g. -O stop, handoff, or shutdown raced with
+// authorize/recvFiles), the ticket remains open so the caller's deferred Abort
+// releases the in-flight slot only after the rejection reply is written.
+func (t *muxSessionTicket) Promote() (releaseSession func(), ok bool) {
+	if t == nil || t.server == nil {
+		return func() {}, false
 	}
-	return writeUnpaddedPacket(ps.conn, payload)
+	s := t.server
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if t.state != muxTicketOpen || !s.canAdmitNewWorkLocked() {
+		return func() {}, false
+	}
+	t.state = muxTicketPromoted
+	if s.sessionOpensInFlight > 0 {
+		s.sessionOpensInFlight--
+	}
+	s.activeSessions++
+	s.hadActiveSession = true
+	s.disarmIdleTimerLocked()
+	return sync.OnceFunc(s.removeActiveSession), true
 }
 
-// serveProxyConn routes unpadded SSH transport packets between proxy client and sshClient.
-func (s *MuxServer) serveProxyConn(conn net.Conn) error {
-	ps := &proxySessionState{
-		server: s,
-		conn:   conn,
-		global: newOrderedQueue[proxyGlobalRequest](),
-	}
-	defer ps.closeAll()
-
-	// Send an initial want-reply=false SSH_MSG_GLOBAL_REQUEST ("hostkeys-00@openssh.com")
-	// on entering proxy mode, matching OpenSSH mux_InitialProxyPacket behavior so that
-	// `-O proxy` callers immediately observe the server's initial connection-protocol
-	// packet while golang.org/x/crypto/ssh's NewControlClientConn discards it cleanly.
-	initPkt := newMuxWriter()
-	initPkt.buf = append(initPkt.buf, msgGlobalRequest)
-	initPkt.WriteString("hostkeys-00@openssh.com")
-	initPkt.buf = append(initPkt.buf, 0) // want_reply = false
-	if err := ps.writePacket(initPkt.Bytes()); err != nil {
-		return err
-	}
-
-	go ps.serveGlobalRequests()
-
-	for {
-		packet, err := readUnpaddedPacket(conn)
-		if err != nil {
-			return err
-		}
-		if len(packet) == 0 {
-			continue
-		}
-
-		ps.dispatch(packet)
-	}
-}
-
-func (ps *proxySessionState) dispatch(packet []byte) {
-	switch packet[0] {
-	case msgChannelOpen:
-		ps.handleOpen(packet[1:])
-	case msgChannelData:
-		ps.handleData(packet[1:])
-	case msgChannelEOF:
-		ps.handleEOF(packet[1:])
-	case msgChannelClose:
-		ps.handleClose(packet[1:])
-	case msgChannelExtendedData:
-		ps.handleExtendedData(packet[1:])
-	case msgChannelRequest:
-		ps.handleRequest(packet[1:])
-	case msgGlobalRequest:
-		ps.handleGlobalRequest(packet[1:])
-	case msgChannelWindowAdjust:
-		ps.handleWindowAdjust(packet[1:])
-	case msgChannelSuccess:
-		ps.handleRemoteRequestReply(packet[1:], true)
-	case msgChannelFailure:
-		ps.handleRemoteRequestReply(packet[1:], false)
-	case msgPing:
-		pong := make([]byte, len(packet))
-		pong[0] = msgPong
-		copy(pong[1:], packet[1:])
-		_ = ps.writePacket(pong)
-	}
-}
-
-// handleRemoteRequestReply relays the proxy client's answer to a remote-initiated
-// channel request. Without it a server waiting on a want-reply request (for
-// example exit-status handling or a forwarding confirmation) blocks forever.
-func (ps *proxySessionState) handleRemoteRequestReply(payload []byte, accepted bool) {
-	r := newMuxReader(payload)
-	clientChID, err := r.ReadUint32()
-	if err != nil {
+// Abort idempotently releases an unpromoted session admission ticket. Once
+// Promote has succeeded (or Abort has already run), Abort is a safe no-op.
+func (t *muxSessionTicket) Abort() {
+	if t == nil || t.server == nil {
 		return
 	}
-	pcVal, ok := ps.byClientCh.Load(clientChID)
-	if !ok {
+	s := t.server
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if t.state != muxTicketOpen {
 		return
 	}
-	pc := pcVal.(*proxyChan)
-	req, ok := pc.pendingRemoteReqs.pop()
-	if !ok {
-		return
-	}
-	var replyPayload []byte
-	if accepted && r.Remaining() > 0 {
-		replyPayload = slices.Clone(r.data[r.off:])
-	}
-	_ = req.Reply(accepted, replyPayload)
-}
-
-func (ps *proxySessionState) handleOpen(payload []byte) {
-	r := newMuxReader(payload)
-	chType, err := r.ReadString()
-	if err != nil {
-		return
-	}
-	clientChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	clientWindow, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	clientMaxPacket, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	var extra []byte
-	if r.Remaining() > 0 {
-		extra = r.data[r.off:]
-	}
-
-	// The client's window and maximum packet size bound every packet this master
-	// sends it. Reject values SSH cannot represent instead of trusting them.
-	if clientMaxPacket < minProxyChannelPacket || int64(clientMaxPacket) > maxFlowWindow || int64(clientWindow) > maxFlowWindow {
-		w := newMuxWriter()
-		w.buf = append(w.buf, msgChannelOpenFailure)
-		w.WriteUint32(clientChID)
-		w.WriteUint32(2) // SSH_OPEN_CONNECT_FAILED
-		w.WriteString("invalid channel window or maximum packet size")
-		w.WriteString("en")
-		_ = ps.writePacket(w.Bytes())
-		return
-	}
-
-	pc := &proxyChan{
-		clientCh:          clientChID,
-		clientWindow:      newClientFlowWindow(clientWindow),
-		clientMaxPacket:   int(clientMaxPacket),
-		reqsDone:          make(chan struct{}),
-		requests:          newOrderedQueue[proxyChannelRequest](),
-		requestsDone:      make(chan struct{}),
-		input:             newOrderedQueue[proxyChannelInput](),
-		pendingRemoteReqs: newRemoteRequestQueue(),
-	}
-
-	go ps.openRemoteChannel(pc, chType, extra)
-}
-
-func (ps *proxySessionState) openRemoteChannel(pc *proxyChan, chType string, extra []byte) {
-	remoteCh, reqs, err := ps.server.sshClient.OpenChannel(chType, extra)
-	if err != nil {
-		pc.clientWindow.close()
-		reason := uint32(2) // SSH_OPEN_CONNECT_FAILED
-		msg := err.Error()
-		var openErr *cryptoSSH.OpenChannelError
-		if errors.As(err, &openErr) {
-			reason = uint32(openErr.Reason)
-			msg = openErr.Message
-		}
-		if chType == "session" && strings.TrimSpace(msg) == "open failed" {
-			msg = "open failed (remote sshd MaxSessions limit may be reached)"
-		}
-		w := newMuxWriter()
-		w.buf = append(w.buf, msgChannelOpenFailure)
-		w.WriteUint32(pc.clientCh)
-		w.WriteUint32(reason)
-		w.WriteString(msg)
-		w.WriteString("en")
-		_ = ps.writePacket(w.Bytes())
-		return
-	}
-
-	pc.remoteCh = remoteCh
-	pc.serverCh = ps.nextChID.Add(1)
-	ps.channels.Store(pc.serverCh, pc)
-	ps.byClientCh.Store(pc.clientCh, pc)
-	if ps.closed.Load() {
-		// Shutdown may have taken its snapshot before this channel was published.
-		ps.channels.CompareAndDelete(pc.serverCh, pc)
-		ps.byClientCh.CompareAndDelete(pc.clientCh, pc)
-		pc.clientWindow.close()
-		pc.input.close()
-		_ = remoteCh.Close()
-		return
-	}
-
-	w := newMuxWriter()
-	w.buf = append(w.buf, msgChannelOpenConfirmation)
-	w.WriteUint32(pc.clientCh)
-	w.WriteUint32(pc.serverCh)
-	w.WriteUint32(proxyAdvertisedWindow)
-	w.WriteUint32(proxyAdvertisedMaxPacket)
-	_ = ps.writePacket(w.Bytes())
-
-	go ps.forwardRequests(pc, reqs)
-	go ps.serveChannelRequests(pc)
-	go ps.relayChannelInput(pc)
-	go ps.streamChannelData(pc)
-}
-
-func (ps *proxySessionState) forwardRequests(pc *proxyChan, reqs <-chan *cryptoSSH.Request) {
-	defer close(pc.reqsDone)
-	writeFailed := false
-	for req := range reqs {
-		if writeFailed {
-			if req.WantReply {
-				_ = req.Reply(false, nil)
-			}
-			continue
-		}
-		if req.WantReply {
-			pc.pendingRemoteReqs.push(req)
-		}
-		rw := newMuxWriter()
-		rw.buf = append(rw.buf, msgChannelRequest)
-		rw.WriteUint32(pc.clientCh)
-		rw.WriteString(req.Type)
-		rw.WriteBool(req.WantReply)
-		rw.buf = append(rw.buf, req.Payload...)
-		if err := ps.writeChannelPacket(pc, rw.Bytes()); err != nil {
-			writeFailed = true
-			pc.pendingRemoteReqs.drain()
-		}
-	}
-	// The remote request stream ended (or the client closed the channel). Any
-	// request still awaiting an answer can no longer be satisfied, so release the
-	// remote side instead of leaving it blocked on a reply that will never arrive.
-	pc.pendingRemoteReqs.drain()
-}
-
-// streamRemoteStdout forwards SSH channel data (stdout) to the proxy client.
-func (ps *proxySessionState) streamRemoteStdout(pc *proxyChan) {
-	buf := make([]byte, proxyAdvertisedMaxPacket)
-	for {
-		n, err := pc.remoteCh.Read(buf)
-		if n > 0 {
-			if werr := ps.sendChannelData(pc, false, buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// streamRemoteStderr forwards SSH extended channel data (stderr) to the proxy
-// client. Dropping it would lose all remote stderr and, once the remote process
-// fills the channel window, block it permanently.
-func (ps *proxySessionState) streamRemoteStderr(pc *proxyChan) {
-	stderr := pc.remoteCh.Stderr()
-	if stderr == nil {
-		return
-	}
-	buf := make([]byte, proxyAdvertisedMaxPacket)
-	for {
-		n, err := stderr.Read(buf)
-		if n > 0 {
-			if werr := ps.sendChannelData(pc, true, buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// sendChannelData writes data to the proxy client within the credit it granted.
-// Every packet reserves its exact size from the client's window first and stays
-// within the client's maximum packet size; a larger packet makes the client's
-// SSH mux abort the whole multiplexed connection.
-func (ps *proxySessionState) sendChannelData(pc *proxyChan, extended bool, data []byte) error {
-	for len(data) > 0 {
-		chunk := min(len(data), pc.clientMaxPacket)
-		if err := pc.clientWindow.reserve(chunk); err != nil {
-			return err
-		}
-
-		w := newMuxWriter()
-		if extended {
-			w.buf = append(w.buf, msgChannelExtendedData)
-			w.WriteUint32(pc.clientCh)
-			w.WriteUint32(extendedDataStderr)
-		} else {
-			w.buf = append(w.buf, msgChannelData)
-			w.WriteUint32(pc.clientCh)
-		}
-		w.WriteBytes(data[:chunk])
-		if err := ps.writeChannelPacket(pc, w.Bytes()); err != nil {
-			if errors.Is(err, io.EOF) {
-				// The channel closed while data was in flight; nothing may follow its
-				// close packet.
-				return err
-			}
-			// The client will not drain any more data; end the session so the read
-			// loop and every relay worker stop instead of waiting for a dead peer.
-			_ = ps.conn.Close()
-			return err
-		}
-		data = data[chunk:]
-	}
-	return nil
-}
-
-// streamChannelData drains both remote streams, then reports EOF and close to
-// the proxy client once pending replies have settled.
-func (ps *proxySessionState) streamChannelData(pc *proxyChan) {
-	var streams sync.WaitGroup
-	streams.Add(2)
-	go func() {
-		defer streams.Done()
-		ps.streamRemoteStdout(pc)
-	}()
-	go func() {
-		defer streams.Done()
-		ps.streamRemoteStderr(pc)
-	}()
-	streams.Wait()
-
-	if ps.closed.Load() {
-		// The session is gone: the peer will never answer and no packet may be
-		// written, so report nothing and skip the drain waits below.
-		return
-	}
-
-	// Report EOF to the proxy client once remote stdout and stderr reach EOF.
-	// Do NOT close the channel on a 1s timer here: the remote process may have
-	// closed its stdout/stderr while still reading large stdin from the client
-	// (e.g. `cat > file 2>/dev/null < big`). Wait until the remote channel itself
-	// closes (which closes reqs and therefore pc.reqsDone) before sending
-	// SSH_MSG_CHANNEL_CLOSE.
-	ew := newMuxWriter()
-	ew.buf = append(ew.buf, msgChannelEOF)
-	ew.WriteUint32(pc.clientCh)
-	_ = ps.writeChannelPacket(pc, ew.Bytes())
-
-	// Wait for the remote channel to close (or the proxy session to tear down),
-	// which closes reqs and finishes forwarding exit-status / exit-signal.
-	<-pc.reqsDone
-
-	// Drain every queued client-to-server request before reporting close. A
-	// close sent while a want-reply request (exec/shell) is still in flight
-	// makes the proxy client fail that request with io.EOF.
-	pc.requests.close()
-	select {
-	case <-pc.requestsDone:
-	case <-time.After(5 * time.Second):
-	}
-
-	ps.closeChannel(pc)
-	ps.channels.CompareAndDelete(pc.serverCh, pc)
-	ps.byClientCh.CompareAndDelete(pc.clientCh, pc)
-	pc.clientWindow.close()
-	pc.input.close()
-	_ = pc.remoteCh.Close()
-}
-
-func (ps *proxySessionState) handleData(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	data, err := r.ReadBytes()
-	if err != nil || len(data) == 0 {
-		return
-	}
-	ps.enqueueInput(serverChID, proxyChannelInput{kind: msgChannelData, payload: data})
-}
-
-func (ps *proxySessionState) handleExtendedData(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	extendedType, err := r.ReadUint32()
-	if err != nil || extendedType != extendedDataStderr {
-		return
-	}
-	data, err := r.ReadBytes()
-	if err != nil || len(data) == 0 {
-		return
-	}
-	ps.enqueueInput(serverChID, proxyChannelInput{kind: msgChannelExtendedData, extendedType: extendedType, payload: data})
-}
-
-// enqueueInput hands client data to the channel's ordered relay worker. The
-// read loop must never wait for a remote channel's window: one channel nobody
-// reads would otherwise stall every other channel on the shared session.
-func (ps *proxySessionState) enqueueInput(serverChID uint32, item proxyChannelInput) {
-	pcVal, ok := ps.channels.Load(serverChID)
-	if !ok {
-		return
-	}
-	pc := pcVal.(*proxyChan)
-	if pc.input == nil {
-		return
-	}
-	if pc.queuedIn.Add(int64(len(item.payload))) > maxProxyQueuedInput {
-		// The peer ignored the window it was given; fail the session instead of
-		// buffering its input without bound.
-		_ = ps.conn.Close()
-		return
-	}
-	pc.input.push(item)
-}
-
-// relayChannelInput forwards queued client data in wire order and credits the
-// client's window only afterwards, so accepted-but-unforwarded input stays
-// bounded by the window this master advertised.
-func (ps *proxySessionState) relayChannelInput(pc *proxyChan) {
-	for {
-		item, ok := pc.input.pop()
-		if !ok {
-			return
-		}
-		pc.queuedIn.Add(-int64(len(item.payload)))
-
-		switch item.kind {
-		case msgChannelData:
-			_, _ = pc.remoteCh.Write(item.payload)
-		case msgChannelExtendedData:
-			if stderr := pc.remoteCh.Stderr(); stderr != nil {
-				_, _ = stderr.Write(item.payload)
-			}
-		case msgChannelEOF:
-			_ = pc.remoteCh.CloseWrite()
-			continue
-		default:
-			continue
-		}
-
-		if len(item.payload) == 0 {
-			continue
-		}
-		w := newMuxWriter()
-		w.buf = append(w.buf, msgChannelWindowAdjust)
-		w.WriteUint32(pc.clientCh)
-		w.WriteUint32(uint32(len(item.payload)))
-		_ = ps.writeChannelPacket(pc, w.Bytes())
-	}
-}
-
-// handleWindowAdjust credits data this master may send to the proxy client.
-func (ps *proxySessionState) handleWindowAdjust(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	delta, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	pcVal, ok := ps.channels.Load(serverChID)
-	if !ok {
-		return
-	}
-	_ = pcVal.(*proxyChan).clientWindow.add(delta)
-}
-
-func (ps *proxySessionState) handleEOF(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	if pcVal, ok := ps.channels.Load(serverChID); ok {
-		// The relay worker preserves order, so EOF reaches the remote channel only
-		// after the data the client sent before it.
-		pc := pcVal.(*proxyChan)
-		if pc.input != nil {
-			pc.input.push(proxyChannelInput{kind: msgChannelEOF})
-		}
-	}
-}
-
-func (ps *proxySessionState) handleClose(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	if pcVal, ok := ps.channels.LoadAndDelete(serverChID); ok {
-		pc := pcVal.(*proxyChan)
-		ps.byClientCh.CompareAndDelete(pc.clientCh, pc)
-		pc.clientWindow.close()
-		pc.input.close()
-		pc.requests.close()
-		pc.pendingRemoteReqs.drain()
-		_ = pc.remoteCh.Close()
-		// RFC 4254 requires answering a close this side did not initiate, and the
-		// client only frees its channel (and unblocks its readers) after receiving
-		// that answer. closeChannel also blocks every later packet for the channel.
-		ps.closeChannel(pc)
-	}
-}
-
-// handleRequest queues a client-to-server channel request. The queue preserves
-// wire order for both requests and their replies.
-func (ps *proxySessionState) handleRequest(payload []byte) {
-	r := newMuxReader(payload)
-	serverChID, err := r.ReadUint32()
-	if err != nil {
-		return
-	}
-	reqType, err := r.ReadString()
-	if err != nil {
-		return
-	}
-	wantReply, err := r.ReadBool()
-	if err != nil {
-		return
-	}
-	var reqPayload []byte
-	if r.Remaining() > 0 {
-		reqPayload = r.data[r.off:]
-	}
-
-	pcVal, ok := ps.channels.Load(serverChID)
-	if !ok {
-		return
-	}
-	pc := pcVal.(*proxyChan)
-	if pc.requests == nil {
-		return
-	}
-	pc.requests.push(proxyChannelRequest{requestType: reqType, wantReply: wantReply, payload: reqPayload})
-}
-
-// serveChannelRequests forwards queued channel requests in wire order and
-// answers want-reply requests in the same order.
-func (ps *proxySessionState) serveChannelRequests(pc *proxyChan) {
-	if pc.requests == nil {
-		return
-	}
-	defer close(pc.requestsDone)
-	for {
-		req, ok := pc.requests.pop()
-		if !ok {
-			return
-		}
-		accepted, err := pc.remoteCh.SendRequest(req.requestType, req.wantReply, req.payload)
-		if !req.wantReply {
-			continue
-		}
-		w := newMuxWriter()
-		if err == nil && accepted {
-			w.buf = append(w.buf, msgChannelSuccess)
-		} else {
-			w.buf = append(w.buf, msgChannelFailure)
-		}
-		w.WriteUint32(pc.clientCh)
-		if err := ps.writeChannelPacket(pc, w.Bytes()); err != nil {
-			return
-		}
-	}
-}
-
-// handleGlobalRequest queues a client-to-server global request instead of
-// answering it from a free-running goroutine. RFC 4254 global replies carry no
-// request ID, so one ordered worker is required to keep request/reply pairing
-// intact; concurrent goroutines would pair replies with the wrong request.
-func (ps *proxySessionState) handleGlobalRequest(payload []byte) {
-	r := newMuxReader(payload)
-	reqType, err := r.ReadString()
-	if err != nil {
-		return
-	}
-	wantReply, err := r.ReadBool()
-	if err != nil {
-		return
-	}
-	var reqPayload []byte
-	if r.Remaining() > 0 {
-		reqPayload = slices.Clone(r.data[r.off:])
-	}
-
-	if ps.server.sshClient == nil || ps.global == nil {
-		return
-	}
-	ps.global.push(proxyGlobalRequest{requestType: reqType, wantReply: wantReply, payload: reqPayload})
-}
-
-// isAllowedProxyGlobalRequest restricts which global requests a proxy client
-// may forward to the shared SSH transport. Session-mutating global requests
-// such as no-more-sessions@openssh.com or cancel-tcpip-forward would affect
-// other users of the master.
-func isAllowedProxyGlobalRequest(reqType string) bool {
-	switch reqType {
-	case "keepalive@openssh.com", "hostkeys-prove-00@openssh.com":
-		return true
-	default:
-		return false
-	}
-}
-
-// serveGlobalRequests forwards allowed queued global requests in wire order.
-func (ps *proxySessionState) serveGlobalRequests() {
-	for {
-		req, ok := ps.global.pop()
-		if !ok {
-			return
-		}
-		var (
-			accepted     bool
-			replyPayload []byte
-			err          error
-		)
-		if isAllowedProxyGlobalRequest(req.requestType) {
-			accepted, replyPayload, err = ps.server.sshClient.SendRequest(req.requestType, req.wantReply, req.payload)
-		}
-		if !req.wantReply {
-			continue
-		}
-		w := newMuxWriter()
-		if err != nil || !accepted {
-			w.buf = append(w.buf, msgRequestFailure)
-		} else {
-			w.buf = append(w.buf, msgRequestSuccess)
-			if len(replyPayload) > 0 {
-				w.buf = append(w.buf, replyPayload...)
-			}
-		}
-		if werr := ps.writePacket(w.Bytes()); werr != nil {
-			return
-		}
-	}
-}
-
-func readUnpaddedPacket(r io.Reader) ([]byte, error) {
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return nil, err
-	}
-	pktLen := binary.BigEndian.Uint32(lenBuf[:])
-	if pktLen == 0 || pktLen > MaxMuxPacketLength {
-		return nil, fmt.Errorf("invalid unpadded packet length: %d", pktLen)
-	}
-
-	buf := make([]byte, pktLen)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
-	}
-	// buf[0] is padding length (must be 0)
-	if buf[0] != 0 {
-		return nil, fmt.Errorf("unexpected padding length %d in unpadded packet", buf[0])
-	}
-	return buf[1:], nil
-}
-
-func writeUnpaddedPacket(w io.Writer, payload []byte) error {
-	totalLen := uint32(1 + len(payload))
-	buf := make([]byte, 4+totalLen)
-	binary.BigEndian.PutUint32(buf[0:4], totalLen)
-	buf[4] = 0 // padding length = 0
-	copy(buf[5:], payload)
-	_, err := w.Write(buf)
-	return err
+	t.state = muxTicketAborted
+	s.releaseMuxWorkLocked(muxWorkSessionOpen)
 }
 
 func (s *MuxServer) addActiveSession() bool {
+	if s == nil {
+		return false
+	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
 
-	if s.shuttingDown || s.closed.Load() {
+	if !s.canAdmitNewWorkLocked() {
 		return false
 	}
 
-	s.activeSessions.Add(1)
-	s.idleGen++
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
+	s.activeSessions++
+	s.hadActiveSession = true
+	s.disarmIdleTimerLocked()
 	return true
 }
 
 func (s *MuxServer) addActiveForwardStream() bool {
+	if s == nil {
+		return false
+	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
 
-	if s.shuttingDown || s.closed.Load() {
+	if s.isShuttingDownLocked() {
 		return false
 	}
-	s.activeForwardStreams.Add(1)
-	s.idleGen++
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
+	s.activeForwardStreams++
+	s.disarmIdleTimerLocked()
 	return true
 }
 
 func (s *MuxServer) removeActiveForwardStream() {
+	if s == nil {
+		return
+	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
 
-	newStreams := s.activeForwardStreams.Add(-1)
-	s.notifyIdleLocked()
-	if newStreams <= 0 && s.activeSessions.Load() <= 0 {
-		s.scheduleIdleOrShutdownLocked()
-	}
+	s.activeForwardStreams--
+	s.onWorkCountChangedLocked()
 }
 
 func (s *MuxServer) removeActiveSession() {
+	if s == nil {
+		return
+	}
 	s.idleMu.Lock()
 	defer s.idleMu.Unlock()
 
-	newCount := s.activeSessions.Add(-1)
-	s.notifyIdleLocked()
-	if newCount <= 0 && s.activeForwardStreams.Load() <= 0 {
-		s.scheduleIdleOrShutdownLocked()
-	}
+	s.activeSessions--
+	s.onWorkCountChangedLocked()
 }
 
-func (s *MuxServer) scheduleIdleOrShutdownLocked() {
-	if s.shuttingDown || s.closed.Load() {
+// onWorkCountChangedLocked is the single lifecycle transition exit after any
+// session, forward stream, handoff release, or in-flight control operation changes.
+func (s *MuxServer) onWorkCountChangedLocked() {
+	s.notifyIdleLocked()
+	if s.phase == muxPhaseHandoffReserved || s.phase == muxPhaseShuttingDown || s.phase == muxPhaseClosed {
+		return
+	}
+	if s.activeSessions > 0 || s.activeForwardStreams > 0 || s.hasInFlightControlOrForwardLocked() {
 		return
 	}
 
-	if s.stoppedListening.Load() {
-		s.shuttingDown = true
+	if s.phase == muxPhaseStoppingListen {
+		s.phase = muxPhaseShuttingDown
+		s.disarmIdleTimerLocked()
 		go func() { _ = s.Shutdown() }()
 		return
 	}
 
 	if s.persistEnabled && !s.persistIndefinite && s.persistDuration > 0 {
-		if s.idleTimer != nil {
-			s.idleTimer.Stop()
-		}
-		s.idleGen++
+		s.disarmIdleTimerLocked()
 		gen := s.idleGen
 		s.idleTimer = time.AfterFunc(s.persistDuration, func() {
 			s.onIdleTimeout(gen)
 		})
-	} else if !s.persistEnabled {
-		s.shuttingDown = true
+	} else if !s.persistEnabled && s.hadActiveSession {
+		s.phase = muxPhaseShuttingDown
+		s.disarmIdleTimerLocked()
 		go func() { _ = s.Shutdown() }()
 	}
 }
 
 func (s *MuxServer) onIdleTimeout(gen uint64) {
 	s.idleMu.Lock()
-	if s.idleGen != gen {
+	if s.idleGen != gen || s.phase != muxPhaseRunning {
 		s.idleMu.Unlock()
 		return
 	}
 
-	if s.activeSessions.Load() > 0 || s.activeForwardStreams.Load() > 0 {
+	if s.activeSessions > 0 || s.activeForwardStreams > 0 || s.hasInFlightControlOrForwardLocked() {
 		s.idleMu.Unlock()
 		return
 	}
 
-	if s.shuttingDown || s.closed.Load() {
-		s.idleMu.Unlock()
-		return
-	}
-
-	s.shuttingDown = true
-	if s.idleTimer != nil {
-		s.idleTimer.Stop()
-		s.idleTimer = nil
-	}
+	s.phase = muxPhaseShuttingDown
+	s.disarmIdleTimerLocked()
+	s.notifyIdleLocked()
 	s.idleMu.Unlock()
 
 	_ = s.Shutdown()
 }
 
+func closeShutdownForwardItem(item shutdownForwardItem) {
+	if item.entry != nil && item.entry.closer != nil {
+		_ = item.entry.closer.Close()
+	}
+	for _, sc := range item.shadows {
+		if sc != nil {
+			_ = sc.Close()
+		}
+	}
+}
+
+// beginShutdown stops accepting new mux connections, unlinks the control
+// socket, cancels serverCtx, and removes the server from activeMuxServers
+// without performing any blocking SSH transport I/O. Safe to call before
+// Shutdown() so Connector.CloseAll can abort physical root transports first.
+func (s *MuxServer) beginShutdown() {
+	if s == nil {
+		return
+	}
+	if s.serverCancel != nil {
+		s.serverCancel()
+	}
+	s.idleMu.Lock()
+	if s.phase != muxPhaseClosed {
+		s.phase = muxPhaseShuttingDown
+	}
+	s.disarmIdleTimerLocked()
+	s.notifyIdleLocked()
+	s.idleMu.Unlock()
+
+	s.releaseControlSocketSlot()
+	activeMuxServers.CompareAndDelete(s.controlPath, s)
+}
+
+// evictFromPool is the reverse PooledClient -> MuxServer teardown hook invoked
+// synchronously upon pool detachment. It unlinks the control socket and closes
+// the Unix listener without blocking on SSH transport I/O, then triggers full
+// Shutdown asynchronously if Shutdown has not already started.
+func (s *MuxServer) evictFromPool() {
+	if s == nil {
+		return
+	}
+	s.beginShutdown()
+	if s.currentPhase() != muxPhaseClosed {
+		go func() { _ = s.Shutdown() }()
+	}
+}
+
+// closeTransportBounded closes this master's SSH transport exactly once:
+// closing s.rootConn before s.sshClient and bounding any multiplexed jump hop
+// behind a grace timeout that escalates to s.physicalRoot if the upstream
+// bastion is write-wedged or blackholed (while preserving healthy bastions).
+func (s *MuxServer) closeTransportBounded() error {
+	if s == nil {
+		return nil
+	}
+	s.transportCloseOnce.Do(func() {
+		var afterClose func()
+		if s.beforeTransportClose != nil {
+			afterClose = s.beforeTransportClose()
+		}
+		if afterClose != nil {
+			defer afterClose()
+		}
+
+		var sshCli *cryptoSSH.Client
+		if s.sshClient != nil && s.sshClient.Conn != nil {
+			sshCli = s.sshClient
+		}
+		if s.rootConn == nil && sshCli == nil {
+			if s.physicalRoot != nil {
+				s.transportCloseErr = closeResource(s.physicalRoot, "physical root SSH transport")
+			}
+			return
+		}
+
+		hasFallback := s.physicalRoot != nil && s.physicalRoot != s.rootConn
+		proxyChan, isProxyChan := s.rootConn.(*proxyChanConn)
+		if !hasFallback && !isProxyChan {
+			s.transportCloseErr = interruptSSHTransport(s.rootConn, sshCli)
+			return
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- interruptSSHTransport(s.rootConn, sshCli)
+		}()
+
+		grace := proxyChanCloseGrace
+		if grace <= 0 {
+			grace = 90 * time.Millisecond
+		}
+		if isProxyChan {
+			// Let proxyChanConn's own grace timer fire first so its upstream
+			// abort hook can cleanly detach/evict a dead pooled bastion before
+			// falling back to raw physicalRoot.Close().
+			grace *= 2
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+
+		select {
+		case err := <-done:
+			s.transportCloseErr = err
+		case <-timer.C:
+			var fallbackErr error
+			if isProxyChan && proxyChan.abortUpstream != nil {
+				fallbackErr = proxyChan.abortUpstream(proxyChan)
+			}
+			if hasFallback {
+				fallbackErr = errors.Join(fallbackErr, closeResource(s.physicalRoot, "physical root SSH transport"))
+			}
+			s.transportCloseErr = errors.Join(fallbackErr, <-done)
+		}
+	})
+	return s.transportCloseErr
+}
+
 // Shutdown gracefully closes the server, listeners, active forwards, and SSH connections.
 func (s *MuxServer) Shutdown() error {
+	if s == nil {
+		return nil
+	}
 	s.shutdownOnce.Do(func() {
-		s.closed.Store(true)
-
 		s.idleMu.Lock()
-		s.shuttingDown = true
-		s.idleGen++
-		if s.idleTimer != nil {
-			s.idleTimer.Stop()
-			s.idleTimer = nil
-		}
+		s.phase = muxPhaseClosed
+		s.disarmIdleTimerLocked()
+		s.notifyIdleLocked()
+		localItems, remoteItems := s.forwardTable.snapshotAndDrainForShutdownLocked()
 		s.idleMu.Unlock()
 
-		if s.listener != nil {
-			_ = s.listener.Close()
+		s.beginShutdown()
+
+		for _, item := range localItems {
+			closeShutdownForwardItem(item)
 		}
-		s.unlinkControlSocketIfOurs()
 
-		s.forwards.Range(func(key, val any) bool {
-			if closer, ok := val.(io.Closer); ok {
-				_ = closer.Close()
-			}
-			return true
-		})
+		// Close/abort the underlying SSH transport BEFORE closing tracked remote
+		// or local streams. Once closeTransportBounded() returns, s.sshClient's
+		// mux is dead/EOF (even when s.rootConn or a ProxyJump upstream
+		// s.physicalRoot is write-wedged), so neither remote.Close() nor
+		// pipeBidirectional -> remote.CloseWrite() triggered by closing
+		// liveLocalStreams can block on SSH packet writes.
+		_ = s.closeTransportBounded()
 
-		s.liveStreams.Range(func(key, _ any) bool {
-			if conn, ok := key.(net.Conn); ok {
+		localStreams, remoteStreams := s.drainTrackedStreams()
+		for _, conn := range remoteStreams {
+			if rc, ok := conn.(interface{ closeRaw() error }); ok {
+				_ = rc.closeRaw()
+			} else {
 				_ = conn.Close()
 			}
-			return true
-		})
-
-		if s.sshClient != nil && s.sshClient.Conn != nil {
-			_ = s.sshClient.Close()
 		}
-		if s.rootConn != nil {
-			_ = s.rootConn.Close()
+		for _, conn := range localStreams {
+			_ = conn.Close()
 		}
 
-		activeMuxServers.CompareAndDelete(s.controlPath, s)
+		for _, item := range remoteItems {
+			closeShutdownForwardItem(item)
+		}
+
 		if s.shutdownChan != nil {
 			close(s.shutdownChan)
 		}
@@ -2195,37 +1477,283 @@ func (s *MuxServer) Shutdown() error {
 	return nil
 }
 
-// unlinkControlSocketIfOurs removes the control socket only when the path still
-// refers to the socket this server created. After -O stop or a replacement, a
-// newer master may own the same path and must not lose its listener entry.
-func (s *MuxServer) unlinkControlSocketIfOurs() {
-	if s.stoppedListening.Load() {
-		return
+func (s *MuxServer) socketFileInfo() os.FileInfo {
+	if s == nil || s.slot == nil {
+		return nil
 	}
-	s.unlinkControlSocketFileIfOurs()
+	return s.slot.FileInfo()
 }
 
-func (s *MuxServer) unlinkControlSocketFileIfOurs() {
-	if s.origFi != nil {
-		if current, err := os.Lstat(s.controlPath); err != nil || !os.SameFile(s.origFi, current) {
-			return
+// releaseControlSocketSlot releases the owned fsx.SocketSlot (which acquires
+// the directory lock, verifies os.SameFile, unlinks the socket, releases the
+// directory lock, and closes its listener) before closing any wrapped listener.
+func (s *MuxServer) releaseControlSocketSlot() {
+	if s == nil {
+		return
+	}
+	s.slotReleaseOnce.Do(func() {
+		if s.slot != nil {
+			_ = s.slot.Release()
+		}
+		if s.listener != nil {
+			_ = s.listener.Close()
+		}
+	})
+}
+
+func (s *MuxServer) interruptTransportAndShutdown() error {
+	if s == nil {
+		return nil
+	}
+	interruptErr := s.closeTransportBounded()
+	_ = s.Shutdown()
+	return interruptErr
+}
+
+// openBoundedMuxChannel opens an SSH channel on the master transport under a bounded
+// request timeout and tears down the stalled transport if cancellation races an unresponsive peer.
+func (s *MuxServer) openBoundedMuxChannel(ctx context.Context, channelType string, payload []byte) (cryptoSSH.Channel, <-chan *cryptoSSH.Request, error) {
+	if s == nil || s.sshClient == nil || s.sshClient.Conn == nil {
+		return nil, nil, net.ErrClosed
+	}
+	if ctx == nil {
+		ctx = s.baseContext()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	work, cancel := withTimeoutOrDefault(ctx, s.requestTimeout, defaultSSHHandshakeTimeout)
+	defer cancel()
+
+	result := make(chan openChannelResult, 1)
+	go func() {
+		ch, reqs, err := s.sshClient.OpenChannel(channelType, payload)
+		result <- openChannelResult{channel: ch, requests: reqs, err: err}
+	}()
+
+	select {
+	case opened := <-result:
+		if opened.err != nil {
+			return nil, nil, opened.err
+		}
+		if ctxErr := work.Err(); ctxErr != nil {
+			go s.discardAbortedChannelRequests(s.baseContext(), opened.requests)
+			_ = s.closeMuxChannelBounded(opened.channel, nil)
+			return nil, nil, ctxErr
+		}
+		return opened.channel, opened.requests, nil
+	case <-work.Done():
+		select {
+		case opened := <-result:
+			if opened.channel != nil {
+				go s.discardAbortedChannelRequests(s.baseContext(), opened.requests)
+				_ = s.closeMuxChannelBounded(opened.channel, nil)
+			}
+			return nil, nil, errors.Join(work.Err(), opened.err)
+		default:
+		}
+		interruptErr := s.interruptTransportAndShutdown()
+		opened := <-result
+		if opened.channel != nil {
+			go s.discardAbortedChannelRequests(s.baseContext(), opened.requests)
+			_ = closeResource(opened.channel, "late SSH mux channel")
+		}
+		return nil, nil, errors.Join(work.Err(), interruptErr, opened.err)
+	}
+}
+
+func (s *MuxServer) channelCloseTimeout() time.Duration {
+	if s != nil && s.requestTimeout > 0 && s.requestTimeout < sessionShutdownTimeout {
+		return s.requestTimeout
+	}
+	return sessionShutdownTimeout
+}
+
+// closeMuxChannelBounded closes a mux channel (and optionally joins its worker drain signal)
+// within channelCloseTimeout, escalating to transport interruption if the peer stalls.
+func (s *MuxServer) closeMuxChannelBounded(ch io.Closer, workersDone <-chan struct{}) error {
+	if ch == nil && workersDone == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		var closeErr error
+		if ch != nil {
+			closeErr = closeSSHChannel(ch)
+		}
+		if workersDone != nil {
+			<-workersDone
+		}
+		done <- closeErr
+	}()
+	timeout := s.channelCloseTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		if s == nil {
+			return fmt.Errorf("mux channel shutdown exceeded %s", timeout)
+		}
+		interruptErr := s.interruptTransportAndShutdown()
+		closeErr := <-done
+		return errors.Join(fmt.Errorf("mux channel shutdown exceeded %s", timeout), interruptErr, closeErr)
+	}
+}
+
+// closeMuxChannelWriteBounded half-closes a mux SSH channel within
+// channelCloseTimeout, escalating to transport interruption and shutdown if
+// sending SSH_MSG_CHANNEL_EOF stalls over a write-wedged transport.
+func (s *MuxServer) closeMuxChannelWriteBounded(hc interface{ CloseWrite() error }) error {
+	if hc == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := hc.CloseWrite()
+		if err != nil && (errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed)) {
+			err = nil
+		}
+		done <- err
+	}()
+	timeout := s.channelCloseTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		if s == nil {
+			return fmt.Errorf("mux channel CloseWrite exceeded %s", timeout)
+		}
+		interruptErr := s.interruptTransportAndShutdown()
+		closeErr := <-done
+		return errors.Join(fmt.Errorf("mux channel CloseWrite exceeded %s", timeout), interruptErr, closeErr)
+	}
+}
+
+// replyMuxChannelRequestBounded answers an incoming SSH channel request within
+// channelCloseTimeout, escalating to transport interruption and shutdown if
+// writing the reply stalls over a write-wedged transport.
+func (s *MuxServer) replyMuxChannelRequestBounded(req *cryptoSSH.Request, ok bool, payload []byte) error {
+	if req == nil || !req.WantReply {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := req.Reply(ok, payload)
+		if err != nil && (errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, net.ErrClosed)) {
+			err = nil
+		}
+		done <- err
+	}()
+	timeout := s.channelCloseTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		if s == nil {
+			return fmt.Errorf("mux channel request reply exceeded %s", timeout)
+		}
+		interruptErr := s.interruptTransportAndShutdown()
+		replyErr := <-done
+		return errors.Join(fmt.Errorf("mux channel request reply exceeded %s", timeout), interruptErr, replyErr)
+	}
+}
+
+// discardMuxChannelRequests drains incoming channel requests on a mux forward
+// or stdio channel, bounding any WantReply rejection via
+// replyMuxChannelRequestBounded so a write-wedged transport cannot leak the
+// request-drain goroutine.
+func (s *MuxServer) discardMuxChannelRequests(reqs <-chan *cryptoSSH.Request) {
+	if reqs == nil {
+		return
+	}
+	for req := range reqs {
+		if req != nil && req.WantReply {
+			_ = s.replyMuxChannelRequestBounded(req, false, nil)
 		}
 	}
-	_ = os.Remove(s.controlPath)
 }
 
 // AddForegroundSession adds an active in-process foreground session to prevent idle timeout.
 func (s *MuxServer) AddForegroundSession() bool {
-	return s.addActiveSession()
+	if s == nil {
+		return false
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.phase != muxPhaseRunning || s.stoppedListening {
+		return false
+	}
+	s.activeSessions++
+	s.foregroundHeld++
+	s.hadActiveSession = true
+	s.disarmIdleTimerLocked()
+	s.notifyIdleLocked()
+	return true
 }
 
 // RemoveForegroundSession removes an in-process foreground session and arms the idle timer if sessions reach 0.
 func (s *MuxServer) RemoveForegroundSession() {
-	s.releaseForegroundOnStop.Store(false)
-	if s.foregroundReleasedOnStop.Swap(false) {
+	if s == nil {
 		return
 	}
-	s.removeActiveSession()
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.foregroundHeld > 0 {
+		s.foregroundHeld--
+		if s.foregroundHeld == 0 {
+			s.foregroundStopArmed = false
+		}
+		s.activeSessions--
+		s.onWorkCountChangedLocked()
+		return
+	}
+	if s.stopConsumedForeground > 0 {
+		s.stopConsumedForeground--
+		s.notifyIdleLocked()
+		return
+	}
+	s.notifyIdleLocked()
+}
+
+// AcquireForegroundSession acquires an independent, token-scoped in-process
+// foreground session lease. Releasing the returned function decrements only its
+// own lease and cannot collide with an initial -N foreground reference consumed
+// by -O stop.
+func (s *MuxServer) AcquireForegroundSession() (func(), bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.phase != muxPhaseRunning || s.stoppedListening {
+		return nil, false
+	}
+	s.extraForegroundHeld++
+	s.activeSessions++
+	s.hadActiveSession = true
+	s.disarmIdleTimerLocked()
+	s.notifyIdleLocked()
+	return sync.OnceFunc(s.releaseExtraForegroundSession), true
+}
+
+func (s *MuxServer) releaseExtraForegroundSession() {
+	if s == nil {
+		return
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.extraForegroundHeld <= 0 {
+		return
+	}
+	s.extraForegroundHeld--
+	s.activeSessions--
+	s.onWorkCountChangedLocked()
 }
 
 // ReleaseForegroundOnStop marks the master's initial foreground session
@@ -2235,12 +1763,45 @@ func (s *MuxServer) ReleaseForegroundOnStop() {
 	if s == nil {
 		return
 	}
-	s.releaseForegroundOnStop.Store(true)
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.foregroundStopArmed || s.stopReleasedInitialForeground || s.foregroundHeld <= 0 {
+		return
+	}
+	if s.stoppedListening {
+		s.stopReleasedInitialForeground = true
+		s.foregroundHeld--
+		s.stopConsumedForeground++
+		s.activeSessions--
+		s.onWorkCountChangedLocked()
+		return
+	}
+	s.foregroundStopArmed = true
+}
+
+func (s *MuxServer) releaseForegroundOnStopIfArmedLocked() bool {
+	if s == nil || !s.foregroundStopArmed || s.stopReleasedInitialForeground || s.foregroundHeld <= 0 {
+		if s != nil {
+			s.foregroundStopArmed = false
+		}
+		return false
+	}
+	s.foregroundStopArmed = false
+	s.stopReleasedInitialForeground = true
+	s.foregroundHeld--
+	s.stopConsumedForeground++
+	s.activeSessions--
+	return true
 }
 
 // ActiveSessions returns the current number of active multiplex sessions.
 func (s *MuxServer) ActiveSessions() int32 {
-	return s.activeSessions.Load()
+	if s == nil {
+		return 0
+	}
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	return s.activeSessions
 }
 
 // Wait returns a channel that is closed when the server shuts down.
@@ -2277,16 +1838,4 @@ func sendProxy(conn io.Writer, reqID uint32) error {
 
 func sendRemotePort(conn io.Writer, reqID uint32, port uint32) error {
 	return WriteMuxPacket(conn, MUX_S_REMOTE_PORT, EncodeMuxRemotePort(reqID, port))
-}
-
-func sendSessionOpened(conn io.Writer, reqID uint32, sessionID uint32) error {
-	return WriteMuxPacket(conn, MUX_S_SESSION_OPENED, EncodeMuxSessionOpened(reqID, sessionID))
-}
-
-func sendExitMessage(conn io.Writer, sessionID uint32, exitValue uint32) error {
-	return WriteMuxPacket(conn, MUX_S_EXIT_MESSAGE, EncodeMuxExitMessage(sessionID, exitValue))
-}
-
-func sendTTYAllocFail(conn io.Writer, sessionID uint32) error {
-	return WriteMuxPacket(conn, MUX_S_TTY_ALLOC_FAIL, EncodeMuxTTYAllocFail(sessionID))
 }

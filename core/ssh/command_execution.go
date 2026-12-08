@@ -78,13 +78,26 @@ func (o *commandObservation) snapshot() CommandResult {
 // PTY, perform privilege escalation, probe the server, or retry execution.
 // All workers are joined; closing a stuck channel may interrupt the shared
 // transport, including other operations using the same ProxyJump connection.
-func (c *Client) ExecuteCommand(ctx context.Context, plan CommandPlan) (result CommandResult) {
+func (c *Client) ExecuteCommand(ctx context.Context, plan CommandPlan) CommandResult {
+	return c.executeCommand(ctx, plan, true)
+}
+
+func (c *Client) executeCommand(ctx context.Context, plan CommandPlan, sendSessionEnv bool) (result CommandResult) {
 	observation := &commandObservation{result: CommandResult{
 		PlanDigest: plan.digest, Phase: "validate", Outcome: ExecutionNotStarted,
 	}}
 	if err := validateCommandExecution(ctx, c, plan); err != nil {
 		observation.result.ExecutionErr = err
 		return observation.snapshot()
+	}
+	var envVars []EnvVar
+	if sendSessionEnv {
+		var err error
+		envVars, err = c.resolveClientSessionEnv()
+		if err != nil {
+			observation.result.ExecutionErr = err
+			return observation.snapshot()
+		}
 	}
 	defer func() { c.observeCommandResult(result) }()
 	work, cancel := context.WithTimeout(ctx, plan.timeout)
@@ -95,10 +108,19 @@ func (c *Client) ExecuteCommand(ctx context.Context, plan CommandPlan) (result C
 		observation.result.ExecutionErr = err
 		return observation.snapshot()
 	}
+	untrackSession := c.trackActiveSession("client-session (exec)")
+	defer untrackSession()
+	wantAgent := false
+	releaseAgent := func() {}
+	if sendSessionEnv {
+		wantAgent, releaseAgent = c.prepareChannelAgentForward(work)
+	}
+	defer releaseAgent()
 	output := newOutputWriter(&RunConfig{OutMode: OutputModeRingBuffer, RingMaxBytes: plan.outputLimit})
-	workersDone, startDone := c.startCommandWorkers(work, channel, requests, plan, output, observation)
+	workersDone, startDone := c.startCommandWorkers(work, channel, requests, plan, envVars, wantAgent, releaseAgent, output, observation)
 	waitErr := c.waitCommandWorkers(work, workersDone, startDone)
 	cleanupErr := c.closeCommandChannel(channel, workersDone)
+	releaseAgent()
 	result = observation.snapshot()
 	result.Output, result.Truncated = output.String(), output.truncated
 	result.CleanupErr = cleanupErr
@@ -121,7 +143,7 @@ func validateCommandExecution(ctx context.Context, c *Client, plan CommandPlan) 
 	if plan.digest == "" {
 		return fmt.Errorf("command execution plan is invalid")
 	}
-	if c == nil || c.sshClient == nil {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
 		return fmt.Errorf("SSH client is not connected")
 	}
 	return nil
@@ -167,7 +189,7 @@ type commandStartResult struct {
 }
 
 func (c *Client) startCommandWorkers(ctx context.Context, channel cryptoSSH.Channel, requests <-chan *cryptoSSH.Request,
-	plan CommandPlan, output *outputWriter, observation *commandObservation,
+	plan CommandPlan, envVars []EnvVar, wantAgent bool, releaseAgent func(), output *outputWriter, observation *commandObservation,
 ) (<-chan struct{}, <-chan commandStartResult) {
 	var workers sync.WaitGroup
 	// Readers and request handling exit when the server closes the channel, or
@@ -183,17 +205,70 @@ func (c *Client) startCommandWorkers(ctx context.Context, channel cryptoSSH.Chan
 		})
 	}
 	startDone := make(chan commandStartResult, 1)
-	workers.Go(func() { c.sendCommandInput(ctx, channel, plan, observation, startDone) })
+	workers.Go(func() {
+		c.sendCommandInput(ctx, channel, plan, envVars, wantAgent, releaseAgent, observation, startDone)
+	})
 	done := make(chan struct{})
 	// Every worker is unblocked by the supervisor's channel/transport closure.
 	go func() { workers.Wait(); close(done) }()
 	return done, startDone
 }
 
-func (c *Client) sendCommandInput(ctx context.Context, channel cryptoSSH.Channel, plan CommandPlan, observation *commandObservation, startDone chan<- commandStartResult) {
+func (c *Client) requestCommandAgentForward(channel cryptoSSH.Channel, releaseAgent func(), observation *commandObservation, startDone chan<- commandStartResult) bool {
+	c.observeSession(logger.SessionRequest, 2, agentForwardRequestType, "sending")
+	accepted, err := channel.SendRequest(agentForwardRequestType, true, nil)
+	if err != nil {
+		releaseAgent()
+		c.observeSession(logger.SessionRequest, 2, agentForwardRequestType, "failed or interrupted")
+		observation.update(func(r *CommandResult) {
+			r.Phase, r.Outcome = "request", ExecutionNotStarted
+			r.ExecutionErr = fmt.Errorf("send SSH %s request: %w", agentForwardRequestType, err)
+		})
+		startDone <- commandStartResult{accepted: false, err: err}
+		return false
+	}
+	if accepted {
+		c.observeSession(logger.SessionRequest, 2, agentForwardRequestType, "accepted")
+	} else {
+		releaseAgent()
+		c.observeSession(logger.SessionRequest, 2, agentForwardRequestType, "rejected")
+		c.getLogger().Debugf("SSH server rejected %s; continuing without agent forwarding", agentForwardRequestType)
+	}
+	return true
+}
+
+func (c *Client) sendCommandInput(ctx context.Context, channel cryptoSSH.Channel, plan CommandPlan, envVars []EnvVar, wantAgent bool, releaseAgent func(), observation *commandObservation, startDone chan<- commandStartResult) {
 	if err := ctx.Err(); err != nil {
 		startDone <- commandStartResult{err: err}
 		return
+	}
+	if wantAgent {
+		if !c.requestCommandAgentForward(channel, releaseAgent, observation, startDone) {
+			return
+		}
+	}
+	for _, ev := range envVars {
+		if err := ctx.Err(); err != nil {
+			startDone <- commandStartResult{err: err}
+			return
+		}
+		c.observeSession(logger.SessionRequest, 2, "env", "sending")
+		accepted, err := channel.SendRequest("env", true, cryptoSSH.Marshal(struct{ Name, Value string }{ev.Name, ev.Value}))
+		if err != nil {
+			c.observeSession(logger.SessionRequest, 2, "env", "failed or interrupted")
+			observation.update(func(r *CommandResult) {
+				r.Phase, r.Outcome = "request", ExecutionNotStarted
+				r.ExecutionErr = fmt.Errorf("send SSH env request: %w", err)
+			})
+			startDone <- commandStartResult{accepted: false, err: err}
+			return
+		}
+		if accepted {
+			c.observeSession(logger.SessionRequest, 2, "env", "accepted")
+		} else {
+			c.observeSession(logger.SessionRequest, 2, "env", "rejected")
+			c.getLogger().Debugf("SSH server rejected env variable %q", ev.Name)
+		}
 	}
 	observation.update(func(r *CommandResult) { r.Phase, r.Outcome = "request", ExecutionUnknown })
 	c.observeSession(logger.SessionRequest, 2, "exec", "sending")

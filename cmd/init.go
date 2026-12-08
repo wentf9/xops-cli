@@ -1,17 +1,22 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/spf13/cobra"
 	"github.com/wentf9/xops-cli/cmd/utils"
+	"github.com/wentf9/xops-cli/core/fsx"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/i18n"
 )
+
+const maxInitOpenSSHConfigBytes int64 = 16 * 1024 * 1024 // 16 MiB
 
 // InitOptions contains the filesystem-only settings for xops init.
 type InitOptions struct {
@@ -88,31 +93,41 @@ func (o *InitOptions) RunContext(ctx context.Context) (initResult, error) {
 	if err != nil {
 		return initResult{}, fmt.Errorf("load xops configuration: %w", err)
 	}
-	repository, repositoryErr := config.NewRepositoryWithoutOpenSSH(cfg, store)
-	if repositoryErr != nil {
-		return initResult{}, fmt.Errorf("create configuration repository: %w", repositoryErr)
-	}
-
-	result := initResult{configCreated: configCreated}
+	var (
+		hosts         []config.OpenSSHHost
+		openSSHParser *config.OpenSSHParser
+		shouldImport  bool
+	)
 	if !o.SkipSSHImport && o.SSHConfigPath != "" {
 		currUser, userErr := utils.GetCurrentUser()
 		if userErr != nil {
 			return initResult{}, fmt.Errorf("get current user failed: %w", userErr)
 		}
-		hosts, loadErr := loadOpenSSHHosts(o.SSHConfigPath, currUser)
+		var loadErr error
+		hosts, openSSHParser, loadErr = loadOpenSSHHostsAndParser(o.SSHConfigPath, currUser)
 		if loadErr != nil {
 			if !errors.Is(loadErr, os.ErrNotExist) || o.SSHConfigChanged {
 				return initResult{}, loadErr
 			}
 		} else {
-			importResult, importErr := repository.ImportOpenSSHHostsContext(ctx, hosts)
-			if importErr != nil {
-				return initResult{}, fmt.Errorf("import openssh hosts: %w", importErr)
-			}
-			result.imported = importResult.Imported
-			result.skipped = importResult.Skipped
-			result.issues = importResult.Issues
+			shouldImport = true
 		}
+	}
+
+	repository, repositoryErr := config.NewRepositoryWithOpenSSHParser(cfg, store, openSSHParser)
+	if repositoryErr != nil {
+		return initResult{}, fmt.Errorf("create configuration repository: %w", repositoryErr)
+	}
+
+	result := initResult{configCreated: configCreated}
+	if shouldImport {
+		importResult, importErr := repository.ImportOpenSSHHostsContext(ctx, hosts)
+		if importErr != nil {
+			return initResult{}, fmt.Errorf("import openssh hosts: %w", importErr)
+		}
+		result.imported = importResult.Imported
+		result.skipped = importResult.Skipped
+		result.issues = importResult.Issues
 	}
 	if result.configCreated && result.imported == 0 {
 		if err := repository.InitializeContext(ctx); err != nil {
@@ -169,22 +184,72 @@ func configurationNeedsCreation(path string) (bool, error) {
 	return false, fmt.Errorf("inspect xops configuration %q: %w", path, err)
 }
 
-func loadOpenSSHHosts(path, defaultUser string) (hosts []config.OpenSSHHost, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open openssh configuration %q: %w", path, err)
+type namedOpenSSHReader struct {
+	io.Reader
+	name string
+}
+
+func (r namedOpenSSHReader) Name() string { return r.name }
+
+func loadOpenSSHHosts(path, defaultUser string) ([]config.OpenSSHHost, error) {
+	return loadOpenSSHHostsWithLimit(path, defaultUser, maxInitOpenSSHConfigBytes)
+}
+
+func loadOpenSSHHostsWithLimit(path, defaultUser string, maxBytes int64) ([]config.OpenSSHHost, error) {
+	hosts, _, err := loadOpenSSHHostsAndParserWithLimit(path, defaultUser, maxBytes)
+	return hosts, err
+}
+
+func loadOpenSSHHostsAndParser(path, defaultUser string) ([]config.OpenSSHHost, *config.OpenSSHParser, error) {
+	return loadOpenSSHHostsAndParserWithLimit(path, defaultUser, maxInitOpenSSHConfigBytes)
+}
+
+func loadOpenSSHHostsAndParserWithLimit(path, defaultUser string, maxBytes int64) (hosts []config.OpenSSHHost, parser *config.OpenSSHParser, err error) {
+	// OpenSSH follows symlinks for ~/.ssh/config and allows /dev/null as an
+	// empty config; fsx.OpenRegular opens handle-first without Stat-then-Open.
+	rf, openErr := fsx.OpenRegular(path, fsx.Limits{MaxBytes: maxBytes}, fsx.AllowDevNull(), fsx.FollowSymlinks())
+	if openErr != nil {
+		return nil, nil, formatInitOpenSSHOpenError(path, maxBytes, openErr)
 	}
 	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
+		if closeErr := rf.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close openssh configuration %q: %w", path, closeErr))
 		}
 	}()
-
-	hosts, err = config.ParseOpenSSHHosts(f, defaultUser)
-	if err != nil {
-		return nil, fmt.Errorf("load openssh configuration %q: %w", path, err)
+	if rf.IsDevNull() {
+		return nil, nil, nil
 	}
-	return hosts, nil
+	data, readErr := rf.ReadAll()
+	if readErr != nil {
+		if errors.Is(readErr, fsx.ErrTooLarge) {
+			return nil, nil, fmt.Errorf("openssh configuration %q exceeds maximum size of %d bytes: %w", path, maxBytes, readErr)
+		}
+		return nil, nil, fmt.Errorf("read openssh configuration %q: %w", path, readErr)
+	}
+
+	hosts, err = config.ParseOpenSSHHosts(namedOpenSSHReader{Reader: bytes.NewReader(data), name: rf.Name()}, defaultUser)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load openssh configuration %q: %w", path, err)
+	}
+	parser, err = config.NewOpenSSHParserFromReader(namedOpenSSHReader{Reader: bytes.NewReader(data), name: rf.Name()})
+	if err != nil {
+		return nil, nil, fmt.Errorf("load openssh configuration %q: %w", path, err)
+	}
+	return hosts, parser, nil
+}
+
+func formatInitOpenSSHOpenError(path string, maxBytes int64, err error) error {
+	if errors.Is(err, fsx.ErrTooLarge) {
+		return fmt.Errorf("openssh configuration %q exceeds maximum size of %d bytes: %w", path, maxBytes, err)
+	}
+	if errors.Is(err, fsx.ErrNonRegular) {
+		// Post-rejection diagnostic only (handle open already failed closed).
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return fmt.Errorf("openssh configuration %q is a directory, expected a regular file: %w", path, err)
+		}
+		return fmt.Errorf("openssh configuration %q must be a regular file: %w", path, err)
+	}
+	return fmt.Errorf("open openssh configuration %q: %w", path, err)
 }
 
 func defaultSSHConfigPath() string {

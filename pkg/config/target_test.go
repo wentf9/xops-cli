@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +22,12 @@ func TestEnsureNodeContext_ExplicitUserReusesHostCreatesIdentityAndNode(t *testi
 	cfg := cloneConfiguration(nil)
 
 	cfg.Hosts.Set("10.238.221.181:22", models.Host{Address: "10.238.221.181", Port: 22})
+	cfg.Hosts.Set("10.238.221.254:22", models.Host{Address: "10.238.221.254", Port: 22})
 	cfg.Identities.Set("iaas@10.238.221.181", models.Identity{User: "iaas", AuthType: "auto", Password: "secretPassword"})
+	cfg.Nodes.Set("jump-01", models.Node{
+		HostRef:     "10.238.221.254:22",
+		IdentityRef: "iaas@10.238.221.181",
+	})
 	cfg.Nodes.Set("iaas@10.238.221.181:22", models.Node{
 		HostRef:     "10.238.221.181:22",
 		IdentityRef: "iaas@10.238.221.181",
@@ -59,9 +66,9 @@ func TestEnsureNodeContext_ExplicitUserReusesHostCreatesIdentityAndNode(t *testi
 	}
 
 	snap := repo.Snapshot()
-	// Host must be reused (still 1 host)
-	if len(snap.Hosts.Keys()) != 1 {
-		t.Errorf("expected 1 host, got %d", len(snap.Hosts.Keys()))
+	// Host must be reused (still 2 hosts: target + jump-01)
+	if len(snap.Hosts.Keys()) != 2 {
+		t.Errorf("expected 2 hosts (target reused + jump-01), got %d", len(snap.Hosts.Keys()))
 	}
 	node, ok := snap.Nodes.Get(expectedNodeID)
 	if !ok {
@@ -358,7 +365,12 @@ func TestEnsureNodeContext_ProxyJumpInheritance(t *testing.T) {
 	t.Run("inherits unique proxy jump", func(t *testing.T) {
 		cfg := cloneConfiguration(nil)
 		cfg.Hosts.Set("10.0.0.1:22", models.Host{Address: "10.0.0.1", Port: 22})
+		cfg.Hosts.Set("10.0.0.254:22", models.Host{Address: "10.0.0.254", Port: 22})
 		cfg.Identities.Set("user1@10.0.0.1", models.Identity{User: "user1", AuthType: "auto"})
+		cfg.Nodes.Set("bastion", models.Node{
+			HostRef:     "10.0.0.254:22",
+			IdentityRef: "user1@10.0.0.1",
+		})
 		cfg.Nodes.Set("user1@10.0.0.1:22", models.Node{
 			HostRef:     "10.0.0.1:22",
 			IdentityRef: "user1@10.0.0.1",
@@ -387,8 +399,13 @@ func TestEnsureNodeContext_ProxyJumpInheritance(t *testing.T) {
 	t.Run("inherits when multiple nodes have same proxy jump", func(t *testing.T) {
 		cfg := cloneConfiguration(nil)
 		cfg.Hosts.Set("10.0.0.1:22", models.Host{Address: "10.0.0.1", Port: 22})
+		cfg.Hosts.Set("10.0.0.254:22", models.Host{Address: "10.0.0.254", Port: 22})
 		cfg.Identities.Set("user1@10.0.0.1", models.Identity{User: "user1", AuthType: "auto"})
 		cfg.Identities.Set("user2@10.0.0.1", models.Identity{User: "user2", AuthType: "auto"})
+		cfg.Nodes.Set("bastion", models.Node{
+			HostRef:     "10.0.0.254:22",
+			IdentityRef: "user1@10.0.0.1",
+		})
 		cfg.Nodes.Set("user1@10.0.0.1:22", models.Node{
 			HostRef:     "10.0.0.1:22",
 			IdentityRef: "user1@10.0.0.1",
@@ -1586,7 +1603,12 @@ func TestEnsureNodeContext_ChangeUserPreservesPortAndProxyJump(t *testing.T) {
 	ctx := context.Background()
 	cfg := cloneConfiguration(nil)
 	cfg.Hosts.Set("10.0.0.5:2222", models.Host{Address: "10.0.0.5", Port: 2222})
+	cfg.Hosts.Set("10.0.0.254:22", models.Host{Address: "10.0.0.254", Port: 22})
 	cfg.Identities.Set("root@10.0.0.5:2222", models.Identity{User: "root", AuthType: "auto"})
+	cfg.Nodes.Set("upstream", models.Node{
+		HostRef:     "10.0.0.254:22",
+		IdentityRef: "root@10.0.0.5:2222",
+	})
 	cfg.Nodes.Set("root@10.0.0.5:2222", models.Node{
 		HostRef:     "10.0.0.5:2222",
 		IdentityRef: "root@10.0.0.5:2222",
@@ -1678,8 +1700,13 @@ func TestEnsureNodeContext_ChangeUserMultiNodeSamePort(t *testing.T) {
 	ctx := context.Background()
 	cfg := cloneConfiguration(nil)
 	cfg.Hosts.Set("10.0.0.5:2222", models.Host{Address: "10.0.0.5", Port: 2222})
+	cfg.Hosts.Set("10.0.0.254:22", models.Host{Address: "10.0.0.254", Port: 22})
 	cfg.Identities.Set("root@10.0.0.5:2222", models.Identity{User: "root", AuthType: "auto"})
 	cfg.Identities.Set("admin@10.0.0.5:2222", models.Identity{User: "admin", AuthType: "auto"})
+	cfg.Nodes.Set("upstream", models.Node{
+		HostRef:     "10.0.0.254:22",
+		IdentityRef: "root@10.0.0.5:2222",
+	})
 	cfg.Nodes.Set("root@10.0.0.5:2222", models.Node{
 		HostRef:     "10.0.0.5:2222",
 		IdentityRef: "root@10.0.0.5:2222",
@@ -1989,6 +2016,11 @@ Host gw-box
 	}
 
 	// 2. Explicit port override on openssh:jumpuser@jump-box must still resolve via OpenSSHParser Step 4.
+	verifyOpenSSHCompositePortOverride(t, ctx, repo)
+}
+
+func verifyOpenSSHCompositePortOverride(t *testing.T, ctx context.Context, repo *Repository) {
+	t.Helper()
 	overrideTarget := ConnectionTarget{
 		Selector: "openssh:jumpuser@jump-box",
 		Port:     2222,
@@ -2009,12 +2041,21 @@ Host gw-box
 	if err != nil {
 		t.Fatalf("EnsureNodeContext(openssh composite + port override) failed: %v", err)
 	}
-	ensuredNode, ok := repo.Snapshot().Nodes.Get(ensured.NodeID)
-	if !ok {
-		t.Fatalf("expected node %q to exist in snapshot", ensured.NodeID)
+	if ensured.Created {
+		t.Fatalf("expected explicit openssh composite + port override not to create persisted node, got %+v", ensured)
 	}
-	if gotAlias := repo.effectiveNodeOpenSSHAlias(ensured.NodeID, ensuredNode); gotAlias != "jump-box" {
-		t.Fatalf("expected effectiveNodeOpenSSHAlias(%q) = 'jump-box', got %q", ensured.NodeID, gotAlias)
+	if !strings.HasPrefix(ensured.NodeID, OpenSSHNodePrefix) {
+		t.Fatalf("expected virtual openssh NodeID prefix, got %q", ensured.NodeID)
+	}
+	if _, exists := repo.Snapshot().Nodes.Get(ensured.NodeID); exists {
+		t.Fatalf("expected virtual node %q not to exist in persisted snapshot", ensured.NodeID)
+	}
+	snap, err := repo.ResolveConnection(ensured.NodeID)
+	if err != nil {
+		t.Fatalf("ResolveConnection(%q) failed: %v", ensured.NodeID, err)
+	}
+	if snap.Host.Address != "10.20.30.40" || snap.Host.Port != 2222 || snap.Identity.User != "jumpuser" || snap.Node.ProxyJump != "openssh:gw-box" {
+		t.Fatalf("unexpected resolved snapshot for %q: %+v", ensured.NodeID, snap)
 	}
 }
 
@@ -2110,5 +2151,239 @@ func TestTargetResolution_ZeroPortAndEmptyUserInvariants(t *testing.T) {
 	}
 	if got, err := repoIdx.ResolveSelector("idxuser@zero-alias:22"); err != nil || got != "indexed-zero-port" {
 		t.Fatalf("expected ResolveSelector('idxuser@zero-alias:22') = 'indexed-zero-port', got %q (err=%v)", got, err)
+	}
+}
+
+func TestBrokenOpenSSHConfig_SavedWorksAndFallbacksFailClosed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte("Match exec true\n  User bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := cloneConfiguration(nil)
+	cfg.Hosts.Set("h1", models.Host{Address: "10.0.0.10", Port: 22})
+	cfg.Hosts.Set("hb", models.Host{Address: "10.0.0.254", Port: 22})
+	cfg.Identities.Set("id1", models.Identity{User: "ops", AuthType: "auto"})
+	cfg.Nodes.Set("saved-jump", models.Node{HostRef: "hb", IdentityRef: "id1"})
+	cfg.Nodes.Set("saved-node", models.Node{HostRef: "h1", IdentityRef: "id1", Alias: []string{"web"}})
+
+	store := NewDefaultStore(filepath.Join(t.TempDir(), "config.yaml"), filepath.Join(t.TempDir(), "key"))
+	repo, err := NewRepository(cfg, store)
+	if err != nil {
+		t.Fatalf("NewRepository should stay usable for saved nodes when ~/.ssh/config is broken: %v", err)
+	}
+
+	// Saved inventory operations succeed.
+	if got, err := repo.ResolveSelector("web"); err != nil || got != "saved-node" {
+		t.Fatalf("ResolveSelector(saved alias) = (%q, %v), want (saved-node, nil)", got, err)
+	}
+	if res, err := repo.ResolveTarget(ConnectionTarget{Selector: "web"}); err != nil || res.MatchedNodeID != "saved-node" {
+		t.Fatalf("ResolveTarget(saved alias) = (%+v, %v)", res, err)
+	}
+	if got, err := repo.ResolveProxyJumpChain("saved-jump"); err != nil || got != "saved-jump" {
+		t.Fatalf("ResolveProxyJumpChain(saved-jump) = (%q, %v)", got, err)
+	}
+
+	// OpenSSH-backed / unmatched fallbacks fail closed across Repo, Provider, and Frozen().
+	frozen := repo.Frozen()
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"Repo.ResolveSelector", func() error { _, err := repo.ResolveSelector("missing"); return err }},
+		{"Frozen.ResolveSelector", func() error { _, err := frozen.ResolveSelector("missing"); return err }},
+		{"Repo.Resolve(openssh:)", func() error { _, _, _, err := repo.Resolve("openssh:app"); return err }},
+		{"ResolveTarget(openssh:)", func() error { _, err := ResolveTarget(repo, ConnectionTarget{Selector: "openssh:app"}); return err }},
+		{"ResolveTarget(unmatched)", func() error { _, err := ResolveTarget(repo, ConnectionTarget{Selector: "10.0.0.99"}); return err }},
+		{"ResolveTarget(frozen unmatched)", func() error { _, err := ResolveTarget(frozen, ConnectionTarget{Selector: "10.0.0.99"}); return err }},
+		{"WithPendingNode(unmatched)", func() error {
+			return repo.WithPendingNode(t.Context(), EnsureNodeOptions{Target: ConnectionTarget{Selector: "10.0.0.99"}}, func(PendingLease) error {
+				return nil
+			})
+		}},
+		{"ResolveProxyJumpChain(openssh:)", func() error { _, err := repo.ResolveProxyJumpChain("openssh:jump"); return err }},
+		{"ResolveProxyJumpChain(missing)", func() error { _, err := repo.ResolveProxyJumpChain("jump.example.com"); return err }},
+	} {
+		if gotErr := tc.fn(); gotErr == nil {
+			t.Errorf("%s: expected fail-closed OpenSSH parse error, got nil", tc.name)
+		}
+	}
+}
+
+func TestCanonicalizedTarget_TwoPassVirtualAndReadOnlyResolveNoAliasMutation(t *testing.T) {
+	sshCfg := strings.Join([]string{
+		"Host bastion",
+		"  HostName 10.0.0.254",
+		"  User ops",
+		"",
+		"Host short",
+		"  User alice",
+		"  Port 2201",
+		"  IdentityFile /tmp/id_pass1",
+		"",
+		"Host *.corp.example.com",
+		"  User bob",
+		"  ProxyJump bastion",
+	}, "\n") + "\n"
+	parser, err := NewOpenSSHParserFromReader(strings.NewReader(sshCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewDefaultStore(filepath.Join(t.TempDir(), "config.yaml"), filepath.Join(t.TempDir(), "key"))
+	repo, err := NewRepositoryWithOpenSSHParser(cloneConfiguration(nil), store, parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only ResolveTarget must not write into shared NodeOpenSSHAlias.
+	res, err := ResolveTarget(repo, ConnectionTarget{
+		Selector:     "short.corp.example.com",
+		OriginalHost: "short",
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(canonicalized): %v", err)
+	}
+	if res.Host != "short.corp.example.com" || res.User != "alice" || res.Port != 2201 || res.OpenSSHAlias != "short" || res.ProxyJump != "openssh:bastion" {
+		t.Fatalf("ResolveTarget(canonicalized) = %+v", res)
+	}
+	if res.Provenance != ProvenanceOpenSSHDerived {
+		t.Fatalf("Provenance = %v, want %v", res.Provenance, ProvenanceOpenSSHDerived)
+	}
+	if alias := repo.NodeOpenSSHAlias(res.NodeID); alias != "" {
+		t.Fatalf("read-only ResolveTarget mutated NodeOpenSSHAlias(%q) = %q", res.NodeID, alias)
+	}
+}
+
+func TestTarget_SavedNodeOverrideNotHijackedByOpenSSH_AndCanonicalPortPreserved(t *testing.T) {
+	t.Run("saved node override skips openSSH fallback even with malformed config or colliding alias", assertSavedNodeOverrideNotHijackedByOpenSSH)
+	t.Run("canonicalized explicit openssh user/port and -p override not overwritten by vhost", assertCanonicalOpenSSHPortAndUserPreserved)
+}
+
+func assertSavedNodeOverrideNotHijackedByOpenSSH(t *testing.T) {
+	cfg := cloneConfiguration(nil)
+	cfg.Hosts.Set("10.0.0.10:22", models.Host{Address: "10.0.0.10", Port: 22})
+	cfg.Identities.Set("ops@10.0.0.10", models.Identity{User: "ops", AuthType: "auto"})
+	cfg.Nodes.Set("saved-web", models.Node{
+		HostRef:     "10.0.0.10:22",
+		IdentityRef: "ops@10.0.0.10",
+		Alias:       []string{"web"},
+	})
+
+	badParser := &OpenSSHParser{err: errors.New("syntax error in ssh_config")}
+	store := &repositoryTestStore{result: PersistResult{Applied: true, Durable: true}}
+	repoBad, err := NewRepositoryWithOpenSSHParser(cloneConfiguration(cfg), store, badParser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBad, err := ResolveTarget(repoBad, ConnectionTarget{
+		Selector: "web",
+		User:     "root",
+		HasUser:  true,
+		Port:     2222,
+		HasPort:  true,
+	})
+	if err != nil {
+		t.Fatalf("saved node override failed under malformed ssh_config: %v", err)
+	}
+	if resBad.Host != "10.0.0.10" || resBad.User != "root" || resBad.Port != 2222 || resBad.NodeID != "root@10.0.0.10:2222" {
+		t.Fatalf("unexpected resolved saved override under bad ssh_config: %+v", resBad)
+	}
+
+	// Valid ssh_config defining colliding Host web -> 192.168.99.99 must NOT hijack saved-web.
+	parser, pErr := NewOpenSSHParserFromReader(strings.NewReader(strings.Join([]string{
+		"Host web",
+		"  HostName 192.168.99.99",
+		"  User root",
+		"  Port 2222",
+	}, "\n") + "\n"))
+	if pErr != nil {
+		t.Fatal(pErr)
+	}
+	repoHijack, err := NewRepositoryWithOpenSSHParser(cloneConfiguration(cfg), store, parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ResolveTarget(repoHijack, ConnectionTarget{
+		Selector: "web",
+		User:     "root",
+		HasUser:  true,
+		Port:     2222,
+		HasPort:  true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget saved override failed: %v", err)
+	}
+	if res.Host != "10.0.0.10" || res.MatchedNodeID != "" || res.NodeID != "root@10.0.0.10:2222" {
+		t.Fatalf("saved node -l/-p override was hijacked by OpenSSH Host web: %+v", res)
+	}
+}
+
+func assertCanonicalOpenSSHPortAndUserPreserved(t *testing.T) {
+	parser, err := NewOpenSSHParserFromReader(strings.NewReader(strings.Join([]string{
+		"Host short",
+		"  User alice",
+		"  Port 2201",
+		"  HostName %h.corp.example.com",
+	}, "\n") + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &repositoryTestStore{result: PersistResult{Applied: true, Durable: true}}
+	repo, err := NewRepositoryWithOpenSSHParser(cloneConfiguration(nil), store, parser)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resInline, err := ResolveTarget(repo, ConnectionTarget{
+		Selector:     OpenSSHNodePrefix + "bob@short.corp.example.com:2222",
+		OriginalHost: "short",
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(inline): %v", err)
+	}
+	if resInline.User != "bob" || resInline.Port != 2222 || resInline.CanonicalHost != "short.corp.example.com" {
+		t.Fatalf("inline user/port overwritten: %+v", resInline)
+	}
+
+	resFlag, err := ResolveTarget(repo, ConnectionTarget{
+		Selector:     OpenSSHNodePrefix + "short.corp.example.com",
+		OriginalHost: "short",
+		Port:         2222,
+		HasPort:      true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(-p): %v", err)
+	}
+	if resFlag.User != "alice" || resFlag.Port != 2222 || resFlag.CanonicalHost != "short.corp.example.com" {
+		t.Fatalf("-p override overwritten: %+v", resFlag)
+	}
+	if gotCanon := repo.NodeCanonicalHost(resFlag.NodeID); gotCanon != "" {
+		t.Fatalf("read-only ResolveTarget mutated NodeCanonicalHost = %q", gotCanon)
+	}
+
+	if err := repo.WithPendingNode(t.Context(), EnsureNodeOptions{
+		Target: ConnectionTarget{
+			Selector:     "short.corp.example.com",
+			OriginalHost: "short",
+			Port:         2222,
+			HasPort:      true,
+		},
+	}, func(lease PendingLease) error {
+		snap, err := repo.ResolveConnection(lease.NodeID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Node.CanonicalHost != "short.corp.example.com" {
+			t.Fatalf("ResolveConnection CanonicalHost = %q, want short.corp.example.com", snap.Node.CanonicalHost)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(canonical): %v", err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/kevinburke/ssh_config"
 	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/pkg/models"
 )
@@ -21,33 +20,31 @@ type OpenSSHHost struct {
 	Node     models.Node
 }
 
-// ParseOpenSSHHosts parses concrete Host entries from an OpenSSH configuration.
-// It does not connect to any remote host or modify the source configuration.
+// ParseOpenSSHHosts parses concrete Host entries from an OpenSSH configuration
+// (including Include directives). It does not connect to any remote host or
+// modify the source configuration.
 func ParseOpenSSHHosts(r io.Reader, defaultUser string) ([]OpenSSHHost, error) {
-	cfg, err := ssh_config.Decode(r)
+	if r == nil {
+		return nil, nil
+	}
+	cfg, err := decodeOpenSSHReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("parse openssh configuration: %w", err)
 	}
 
 	hosts := make([]OpenSSHHost, 0)
-	seen := make(map[string]struct{})
-	for _, block := range cfg.Hosts {
-		for _, pattern := range block.Patterns {
-			name := pattern.String()
-			if !isConcreteSSHHost(name) {
-				continue
-			}
-			if _, ok := seen[name]; ok {
-				continue
-			}
-
-			host, err := openSSHHostFromConfig(cfg, name, defaultUser)
-			if err != nil {
-				return nil, err
-			}
-			hosts = append(hosts, host)
-			seen[name] = struct{}{}
+	var walkErr error
+	walkConcreteSSHHostNames(cfg, func(name string) bool {
+		host, hErr := openSSHHostFromConfig(cfg, name, defaultUser)
+		if hErr != nil {
+			walkErr = hErr
+			return false
 		}
+		hosts = append(hosts, host)
+		return true
+	})
+	if walkErr != nil {
+		return nil, walkErr
 	}
 
 	return hosts, nil
@@ -59,41 +56,33 @@ func isConcreteSSHHost(pattern string) bool {
 		!strings.ContainsAny(pattern, "*?")
 }
 
-func openSSHHostFromConfig(cfg *ssh_config.Config, name, defaultUser string) (OpenSSHHost, error) {
-	address, err := openSSHValue(cfg, name, "HostName", name)
+func openSSHHostFromConfig(doc *sshConfigDoc, name, defaultUser string) (OpenSSHHost, error) {
+	address, err := resolveOpenSSHHostName(doc, name)
 	if err != nil {
-		return OpenSSHHost{}, err
+		return OpenSSHHost{}, fmt.Errorf("resolve openssh HostName for host %q: %w", name, err)
 	}
-	user, err := openSSHValue(cfg, name, "User", defaultUser)
-	if err != nil {
-		return OpenSSHHost{}, err
-	}
-	portValue, err := openSSHValue(cfg, name, "Port", "22")
-	if err != nil {
-		return OpenSSHHost{}, err
-	}
+	user := openSSHValue(doc, name, "User", defaultUser)
+	portValue := openSSHValue(doc, name, "Port", "22")
 	port, err := strconv.ParseUint(strings.TrimSpace(portValue), 10, 16)
 	if err != nil || port == 0 {
 		return OpenSSHHost{}, fmt.Errorf("parse openssh port for host %q: %q", name, portValue)
 	}
-	keyPath, err := openSSHValue(cfg, name, "IdentityFile", "")
+	keyPath := openSSHValue(doc, name, "IdentityFile", "")
+	proxySetting, err := resolveOpenSSHProxySettingPasses(doc, []string{name})
 	if err != nil {
-		return OpenSSHHost{}, err
+		return OpenSSHHost{}, fmt.Errorf("parse openssh proxy settings for host %q: %w", name, err)
 	}
-	proxyJump, err := openSSHValue(cfg, name, "ProxyJump", "")
-	if err != nil {
-		return OpenSSHHost{}, err
-	}
-	if strings.EqualFold(proxyJump, "none") {
-		proxyJump = ""
+	var proxyJump string
+	if targets, ok := proxySetting.JumpTargets(); ok {
+		proxyJump = strings.Join(targets, ",")
 	}
 
-	expandedKeyPath, err := expandHomeDir(keyPath)
+	expandedKeyPath, err := normalizeConfigIdentityKeyPath(keyPath)
 	if err != nil {
 		return OpenSSHHost{}, err
 	}
 
-	sshOpts, err := parseOpenSSHOptions(cfg, name)
+	sshOpts, err := parseOpenSSHOptions(doc, name)
 	if err != nil {
 		return OpenSSHHost{}, err
 	}
@@ -132,27 +121,36 @@ func normalizeImportedSSHOptions(opts *ssh.Options) *ssh.Options {
 	// Only import mux and transport options into persisted node configurations;
 	// never persist trust or auth-policy options from ~/.ssh/config into nodes.
 	cloned := opts.FilterByClasses(ssh.OptionClassMux, ssh.OptionClassTransport)
-	if cloned == nil || cloned.IsEmpty() {
+	if cloned == nil {
 		return nil
 	}
-	pathVal := cloned.ControlPath()
+	// Drop unpersisted AlgoOpDefault markers so in-memory imported Tier-2 nodes
+	// never shadow Tier-3 globals and always match YAML reload identically.
+	cloned.DropDefaultAlgoPolicies()
+	if cloned.IsEmpty() {
+		return nil
+	}
+	pathSetting, pathErr := cloned.ControlPathSetting()
 	masterMode := cloned.ControlMaster()
-	persistVal := cloned.ControlPersist()
+	persistSetting, persistErr := cloned.PersistSetting()
 
-	if pathVal == "" {
+	if pathErr != nil || pathSetting.Unset() {
+		if pathErr != nil {
+			cloned.Delete(ssh.OptionControlPath)
+		}
 		// An OpenSSH host with ControlMaster or ControlPersist but no ControlPath
 		// cannot form a standalone node multiplexing config without failing schema
 		// validation when no global ControlPath is set.
 		cloned.Delete(ssh.OptionControlMaster)
 		cloned.Delete(ssh.OptionControlPersist)
 	} else {
-		if masterMode == ssh.ControlMasterNo && persistVal != "" {
-			enabled, _, _, err := ssh.ParseControlPersist(persistVal)
-			if err != nil || enabled {
+		if masterMode == ssh.ControlMasterNo && persistSetting.Explicit() {
+			if persistErr != nil || persistSetting.Enabled() {
 				cloned.Delete(ssh.OptionControlPersist)
 			}
 		}
-		if pathVal == "none" {
+		if pathSetting.Disabled() {
+			_ = cloned.Set(ssh.OptionControlPath, "none")
 			_ = cloned.Set(ssh.OptionControlMaster, string(ssh.ControlMasterNo))
 			cloned.Delete(ssh.OptionControlPersist)
 		}
@@ -163,14 +161,10 @@ func normalizeImportedSSHOptions(opts *ssh.Options) *ssh.Options {
 	return cloned
 }
 
-func openSSHValue(cfg *ssh_config.Config, host, key, fallback string) (string, error) {
-	value, err := cfg.Get(host, key)
-	if err != nil {
-		return "", fmt.Errorf("read openssh %s for host %q: %w", key, host, err)
-	}
-	value = strings.TrimSpace(value)
+func openSSHValue(doc *sshConfigDoc, host, key, fallback string) string {
+	value := firstSSHConfigKeyValue(doc, host, key)
 	if value == "" {
-		return fallback, nil
+		return fallback
 	}
-	return value, nil
+	return value
 }

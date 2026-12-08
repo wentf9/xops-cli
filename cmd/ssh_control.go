@@ -5,16 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"math"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/wentf9/xops-cli/cmd/utils"
 	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/internal/sshenv"
+	"github.com/wentf9/xops-cli/internal/terminal"
 	"github.com/wentf9/xops-cli/pkg/adapter"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/i18n"
@@ -31,6 +31,7 @@ type ExitCoder interface {
 type ControlExitError struct {
 	Code    int
 	Message string
+	Err     error
 	// Reported marks a message already written to stderr in its final
 	// OpenSSH-compatible form, so the top-level handler must not print it again.
 	// Usage failures raised while parsing flags are not reported yet.
@@ -43,6 +44,13 @@ func (e *ControlExitError) Error() string {
 
 func (e *ControlExitError) ExitCode() int {
 	return e.Code
+}
+
+func (e *ControlExitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // ExitCodeFromError extracts the exit code if err implements ExitCoder,
@@ -73,6 +81,10 @@ func ErrorAlreadyReported(err error) bool {
 	var control *ControlExitError
 	if errors.As(err, &control) {
 		return control.Reported
+	}
+	var reported interface{ AlreadyReported() bool }
+	if errors.As(err, &reported) {
+		return reported.AlreadyReported()
 	}
 	return false
 }
@@ -148,9 +160,16 @@ func executeControlCommandWithStreams(ctx context.Context, o *SshOptions, stream
 	if err := o.control.Validate(); err != nil {
 		return controlError(streams.Stderr, err.Error())
 	}
+	if _, err := o.toSessionControlOptions(); err != nil {
+		return controlError(streams.Stderr, err.Error())
+	}
 	// -o Port/User/IdentityFile/ProxyJump are applied by the command's Complete
 	// step, where the parsed flag set is available to keep primary flags winning.
 	if err := o.ensureArgsParsed(); err != nil {
+		return controlError(streams.Stderr, err.Error())
+	}
+	cmdName := strings.ToLower(strings.TrimSpace(o.control.CtlCmd))
+	if err := validateControlCommandBackground(o, cmdName); err != nil {
 		return controlError(streams.Stderr, err.Error())
 	}
 
@@ -159,7 +178,6 @@ func executeControlCommandWithStreams(ctx context.Context, o *SshOptions, stream
 		return err
 	}
 
-	cmdName := strings.ToLower(strings.TrimSpace(o.control.CtlCmd))
 	switch cmdName {
 	case "check":
 		return executeCheck(ctx, expandedPath, streams)
@@ -168,9 +186,9 @@ func executeControlCommandWithStreams(ctx context.Context, o *SshOptions, stream
 	case "stop":
 		return executeStop(ctx, expandedPath, streams)
 	case "forward":
-		return executeForward(ctx, expandedPath, o, streams)
+		return executeForward(ctx, expandedPath, target, o, streams)
 	case "cancel":
-		return executeCancel(ctx, expandedPath, o, streams)
+		return executeCancel(ctx, expandedPath, target, o, streams)
 	case "proxy":
 		return executeProxy(ctx, expandedPath, target, provider, nodeID, o, streams)
 	case "proxy-stream":
@@ -184,6 +202,26 @@ func executeControlCommandWithStreams(ctx context.Context, o *SshOptions, stream
 	}
 }
 
+func validateControlCommandBackground(o *SshOptions, cmdName string) error {
+	if cmdName == "" || cmdName == "proxy" {
+		return nil
+	}
+	if o.BgRun {
+		return fmt.Errorf("control command (-O %s) cannot be combined with background mode (-f)", cmdName)
+	}
+	sessionOpts, err := o.toSessionControlOptions()
+	if err != nil {
+		return err
+	}
+	eff := ssh.MergeOptions(sessionOpts.ToSSHOptions())
+	if eff != nil {
+		if fork, ok := eff.ForkAfterAuthentication(); ok && fork {
+			return fmt.Errorf("control command (-O %s) cannot be combined with ForkAfterAuthentication=yes", cmdName)
+		}
+	}
+	return nil
+}
+
 // resolveControlSocketPath resolves the control socket for a -O request without
 // mutating configuration. A -O request is a query against an existing master, so
 // it must never create, prepare, or persist a node as a side effect.
@@ -192,10 +230,41 @@ func resolveControlSocketPath(ctx context.Context, o *SshOptions, stderr io.Writ
 	return expandedPath, err
 }
 
+func canonicalizeControlOptions(ctx context.Context, o *SshOptions, provider config.ConfigProvider, stderr io.Writer) error {
+	if o == nil || provider == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := o.applyHostnameCanonicalization(ctx, provider, nil); err != nil {
+		return controlError(stderr, err.Error())
+	}
+	return nil
+}
+
+func prepareControlOptionsForContext(ctx context.Context, o *SshOptions, provider config.ConfigProvider, stderr io.Writer) error {
+	if err := canonicalizeControlOptions(ctx, o, provider, stderr); err != nil {
+		return err
+	}
+	if o == nil {
+		return nil
+	}
+	if provider != nil {
+		o.syncResolvedTargetHosts(provider)
+	}
+	if o.cliHostName != "" {
+		if _, err := o.effectiveHostName(); err != nil {
+			return controlError(stderr, err.Error())
+		}
+	}
+	return nil
+}
+
 func resolveControlContext(ctx context.Context, o *SshOptions, stderr io.Writer) (string, ssh.TargetContext, config.ConfigProvider, string, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return "", ssh.TargetContext{}, nil, "", err
+			return "", ssh.TargetContext{}, nil, "", &ControlExitError{Code: 255, Message: err.Error(), Err: err}
 		}
 	}
 	if o != nil {
@@ -204,7 +273,13 @@ func resolveControlContext(ctx context.Context, o *SshOptions, stderr io.Writer)
 		}
 	}
 
-	provider, providerErr := loadReadOnlyControlProvider()
+	provider, providerErr := loadControlProviderWithOverride(o)
+	if providerErr != nil && o != nil && o.control.ConfigFile != "" {
+		return "", ssh.TargetContext{}, nil, "", controlError(stderr, fmt.Sprintf("%s: %v", i18n.T("ssh_err_load_config"), providerErr))
+	}
+	if err := prepareControlOptionsForContext(ctx, o, provider, stderr); err != nil {
+		return "", ssh.TargetContext{}, nil, "", err
+	}
 	nodeID := ""
 	connTarget := effectiveConnectionTarget(o, "")
 	if provider != nil && strings.TrimSpace(connTarget.Selector) != "" {
@@ -219,30 +294,59 @@ func resolveControlContext(ctx context.Context, o *SshOptions, stderr io.Writer)
 		return "", ssh.TargetContext{}, nil, "", controlError(stderr, fmt.Sprintf("%s: %v", i18n.T("ssh_err_load_config"), providerErr))
 	}
 
-	rawPath := strings.TrimSpace(o.control.ControlPath)
-	if rawPath == "none" {
-		return "", ssh.TargetContext{}, nil, "", controlError(stderr, "ControlPath must be specified when using -O")
+	target, err := controlTarget(o, provider, nodeID)
+	if err != nil {
+		return "", ssh.TargetContext{}, nil, "", controlError(stderr, err.Error())
 	}
+	expanded, err := expandControlSocketPath(o, provider, nodeID, target, stderr)
+	if err != nil {
+		return "", ssh.TargetContext{}, nil, "", err
+	}
+	return expanded, target, provider, nodeID, nil
+}
 
-	target := controlTarget(o, provider, nodeID)
+func expandControlSocketPath(o *SshOptions, provider config.ConfigProvider, nodeID string, target ssh.TargetContext, stderr io.Writer) (string, error) {
+	if o.control.controlPathLiteral {
+		rawLiteral := o.control.ControlPath
+		if ssh.IsNoneValue(rawLiteral) {
+			return "", controlError(stderr, "ControlPath must be specified when using -O")
+		}
+		if rawLiteral != "" {
+			expanded, err := (&ssh.ControlConfig{Path: rawLiteral, LiteralPath: true}).ResolvePath(sshenv.Discover(), target)
+			if err != nil {
+				return "", controlError(stderr, fmt.Sprintf("expand ControlPath %q failed: %v", rawLiteral, err))
+			}
+			if strings.TrimSpace(expanded) == "" || ssh.IsNoneValue(expanded) {
+				return "", controlError(stderr, "ControlPath must be specified when using -O")
+			}
+			return expanded, nil
+		}
+	}
+	rawPath := strings.TrimSpace(o.control.ControlPath)
+	if ssh.IsNoneValue(rawPath) {
+		return "", controlError(stderr, "ControlPath must be specified when using -O")
+	}
 	if rawPath != "" {
 		expanded, err := ssh.ExpandControlPath(rawPath, sshenv.Discover(), target)
 		if err != nil {
-			return "", ssh.TargetContext{}, nil, "", controlError(stderr, fmt.Sprintf("expand ControlPath %q failed: %v", rawPath, err))
+			return "", controlError(stderr, fmt.Sprintf("expand ControlPath %q failed: %v", rawPath, err))
 		}
-		return expanded, target, provider, nodeID, nil
+		if strings.TrimSpace(expanded) == "" || ssh.IsNoneValue(expanded) {
+			return "", controlError(stderr, "ControlPath must be specified when using -O")
+		}
+		return expanded, nil
 	}
 
 	// No -S: resolve from session (-o) / node / global / OpenSSH layers. An empty
 	// nodeID still honours -o ControlPath and the global default for ad-hoc hosts.
 	expanded, err := controlSocketPath(o, provider, nodeID)
 	if err != nil {
-		return "", ssh.TargetContext{}, nil, "", controlError(stderr, fmt.Sprintf("resolve control path failed: %v", err))
+		return "", controlError(stderr, fmt.Sprintf("resolve control path failed: %v", err))
 	}
-	if expanded == "" || expanded == "none" {
-		return "", ssh.TargetContext{}, nil, "", controlError(stderr, "ControlPath must be specified when using -O")
+	if strings.TrimSpace(expanded) == "" || ssh.IsNoneValue(expanded) {
+		return "", controlError(stderr, "ControlPath must be specified when using -O")
 	}
-	return expanded, target, provider, nodeID, nil
+	return expanded, nil
 }
 
 // resolveControlNodeID resolves a ConnectionTarget against a read-only
@@ -261,10 +365,39 @@ func resolveControlNodeID(provider config.ConfigProvider, target config.Connecti
 	return resolved.MatchedNodeID, nil
 }
 
-func setProviderOpenSSHAlias(provider config.ConfigProvider, nodeID, alias string) {
-	if p, ok := provider.(interface{ SetNodeOpenSSHAlias(string, string) }); ok {
-		p.SetNodeOpenSSHAlias(nodeID, alias)
+func canonicalControlOriginAndHost(o *SshOptions) (origHost, canonHost string) {
+	if o == nil || !o.canonicalized {
+		return "", ""
 	}
+	origHost = strings.TrimSpace(config.UnwrapOpenSSHSelector(o.originalHost))
+	if _, h, _, err := utils.ParseAddr(origHost); err == nil && h != "" {
+		origHost = h
+	}
+	origHost = strings.TrimPrefix(strings.TrimSuffix(origHost, "]"), "[")
+	canonHost = strings.TrimSpace(config.UnwrapOpenSSHSelector(o.Target.Selector))
+	if canonHost == "" {
+		canonHost = strings.TrimSpace(config.UnwrapOpenSSHSelector(o.Host))
+	}
+	if _, h, _, err := utils.ParseAddr(canonHost); err == nil && h != "" {
+		canonHost = h
+	}
+	canonHost = strings.TrimPrefix(strings.TrimSuffix(canonHost, "]"), "[")
+	if origHost == "" || canonHost == "" || strings.EqualFold(origHost, canonHost) {
+		return "", ""
+	}
+	return origHost, canonHost
+}
+
+func loadControlProviderWithOverride(o *SshOptions) (config.ConfigProvider, error) {
+	provider, err := loadReadOnlyControlProvider()
+	if provider != nil && o != nil && o.control.ConfigFile != "" {
+		overrideProvider, overrideErr := config.WithOpenSSHConfigOverride(provider, o.control.ConfigFile)
+		if overrideErr != nil {
+			return nil, overrideErr
+		}
+		return overrideProvider, nil
+	}
+	return provider, err
 }
 
 // loadReadOnlyControlProvider loads the local configuration as a read-only view.
@@ -282,8 +415,8 @@ func loadReadOnlyControlProvider() (config.ConfigProvider, error) {
 	}
 	provider, err := config.NewProvider(cfg)
 	if err != nil {
-		logger.DefaultLogger().Debugf("mux: load OpenSSH config failed (%v); falling back to local config", err)
-		return config.NewProviderWithoutOpenSSH(cfg), nil
+		logger.DefaultLogger().Debugf("mux: load OpenSSH config failed (%v); preserving saved-node control only", err)
+		return config.NewProviderWithOpenSSHParser(cfg, config.NewBrokenOpenSSHParser(fmt.Errorf("load openssh config: %w", err))), nil
 	}
 	return provider, nil
 }
@@ -334,8 +467,14 @@ func executeStop(ctx context.Context, socketPath string, streams controlStreams)
 	return nil
 }
 
-func executeForward(ctx context.Context, socketPath string, o *SshOptions, streams controlStreams) error {
-	reqs, err := parseForwardRequestsFromOptions(o)
+func executeForward(
+	ctx context.Context,
+	socketPath string,
+	target ssh.TargetContext,
+	o *SshOptions,
+	streams controlStreams,
+) error {
+	reqs, err := parseForwardRequestsFromOptionsWithTarget(o, target)
 	if err != nil {
 		return controlError(streams.Stderr, err.Error())
 	}
@@ -359,16 +498,24 @@ func executeForward(ctx context.Context, socketPath string, o *SshOptions, strea
 			return controlError(streams.Stderr, msg)
 		}
 		if allocPort > 0 {
-			_, _ = fmt.Fprintf(streams.Stderr, "Allocated port %d for remote forward\n", allocPort)
+			_, _ = fmt.Fprintf(streams.Stdout, "%d\n", allocPort)
 		}
 	}
 
-	_, _ = fmt.Fprintln(streams.Stderr, "Forwarding request sent.")
+	if !o.diagnostic.quiet {
+		_, _ = fmt.Fprintln(streams.Stderr, "Forwarding request sent.")
+	}
 	return nil
 }
 
-func executeCancel(ctx context.Context, socketPath string, o *SshOptions, streams controlStreams) error {
-	reqs, err := parseForwardRequestsFromOptions(o)
+func executeCancel(
+	ctx context.Context,
+	socketPath string,
+	target ssh.TargetContext,
+	o *SshOptions,
+	streams controlStreams,
+) error {
+	reqs, err := parseForwardRequestsFromOptionsWithTarget(o, target)
 	if err != nil {
 		return controlError(streams.Stderr, err.Error())
 	}
@@ -392,7 +539,47 @@ func executeCancel(ctx context.Context, socketPath string, o *SshOptions, stream
 		}
 	}
 
-	_, _ = fmt.Fprintln(streams.Stderr, "Forwarding cancel request sent.")
+	if !o.diagnostic.quiet {
+		_, _ = fmt.Fprintln(streams.Stderr, "Forwarding cancel request sent.")
+	}
+	return nil
+}
+
+func dialControlProxyClient(ctx context.Context, socketPath string, target ssh.TargetContext, cfg *ssh.ClientConfig, muxOpts []ssh.MuxClientOption, stderr io.Writer) (*ssh.Client, error) {
+	client, err := ssh.DialControlProxyClient(ctx, socketPath, target, sshenv.Discover(), cfg, logger.DefaultLogger(), muxOpts...)
+	if err != nil {
+		if errors.Is(err, ssh.ErrUnauthorizedPeer) ||
+			errors.Is(err, ssh.ErrControlProxyRejected) ||
+			errors.Is(err, ssh.ErrControlTargetMismatch) {
+			return nil, controlError(stderr, fmt.Sprintf("Control socket connect(%s): %v", socketPath, err))
+		}
+		return nil, controlConnectError(stderr, socketPath, err)
+	}
+	return client, nil
+}
+
+func (o *SshOptions) runControlProxySessionOrTunnels(runCtx context.Context, client *ssh.Client, tunnels *sshTunnelGroup, streams controlStreams) error {
+	var sessionErr error
+	switch {
+	case o.StdioForward != "":
+		destHost, destPort, fwdErr := ssh.ParseStdioForward(o.StdioForward)
+		if fwdErr != nil {
+			_ = tunnels.Close()
+			return controlError(streams.Stderr, fwdErr.Error())
+		}
+		sessionErr = client.ForwardStdio(runCtx, destHost, destPort, streams.Stdin, streams.Stdout)
+	case o.effectiveNoCmd():
+		<-runCtx.Done()
+	default:
+		sessionErr = o.runControlProxySession(runCtx, client, streams)
+	}
+	closeErr := tunnels.Close()
+	if sessionErr != nil {
+		return mapControlProxySessionError(streams.Stderr, sessionErr)
+	}
+	if closeErr != nil {
+		return mapControlProxySessionError(streams.Stderr, fmt.Errorf("stop SSH tunnels failed: %w", closeErr))
+	}
 	return nil
 }
 
@@ -405,13 +592,23 @@ func executeProxy(
 	o *SshOptions,
 	streams controlStreams,
 ) error {
+	if err := o.validateForwardAndSessionFlags(); err != nil {
+		return controlError(streams.Stderr, err.Error())
+	}
 	if o.commandPlan == nil {
 		if err := o.prepareCommandPlan(); err != nil {
 			return controlError(streams.Stderr, err.Error())
 		}
 	}
-	if o.StdinRedirect {
-		devNull, err := os.Open(os.DevNull)
+
+	cfg, muxOpts := buildControlProxyClientConfig(target, provider, nodeID, o)
+	o.effectiveSSHOptions = cfg.Options
+	o.resolvedTarget = &target
+	if err := o.validatePostResolutionSessionInvariants(); err != nil {
+		return controlError(streams.Stderr, err.Error())
+	}
+	if o.effectiveStdinNull() && streams.Stdin != nil {
+		devNull, err := os.Open(os.DevNull) //nolint:forbidigo // open os.DevNull for SSH -n control proxy stdin redirection
 		if err != nil {
 			return controlError(streams.Stderr, fmt.Sprintf("open %s for SSH stdin failed: %v", os.DevNull, err))
 		}
@@ -419,34 +616,73 @@ func executeProxy(
 		streams.Stdin = devNull
 	}
 
-	cfg, muxOpts := buildControlProxyClientConfig(target, provider, nodeID, o)
 	if err := o.prepareControlProxyCommandPlan(cfg.Execution); err != nil {
 		return controlError(streams.Stderr, err.Error())
 	}
 
-	client, err := ssh.DialControlProxyClient(ctx, socketPath, target, sshenv.Discover(), cfg, logger.DefaultLogger(), muxOpts...)
+	isChild := o.isBackgroundChild()
+	if !isChild && !o.isMuxDaemon() && o.effectiveBgRun() {
+		return o.runControlProxyParentDaemon(ctx, socketPath, target, cfg, muxOpts, streams.Stderr)
+	}
+
+	client, err := dialControlProxyClient(ctx, socketPath, target, cfg, muxOpts, streams.Stderr)
 	if err != nil {
-		if errors.Is(err, ssh.ErrUnauthorizedPeer) ||
-			errors.Is(err, ssh.ErrControlProxyRejected) ||
-			errors.Is(err, ssh.ErrControlTargetMismatch) {
-			return controlError(streams.Stderr, fmt.Sprintf("Control socket connect(%s): %v", socketPath, err))
-		}
-		return controlConnectError(streams.Stderr, socketPath, err)
+		return err
 	}
 	defer func() { _ = client.Close() }()
 
-	if o.NoCmd {
-		if waitErr := client.Wait(ctx); waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-			return mapControlProxySessionError(streams.Stderr, waitErr)
-		}
-		return nil
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	tunnels, tunnelErr := o.startTunnelsWithStderr(ctx, runCancel, client, streams.Stderr)
+	if tunnelErr != nil {
+		return controlError(streams.Stderr, tunnelErr.Error())
 	}
 
-	return mapControlProxySessionError(streams.Stderr, o.runControlProxySession(ctx, client, streams))
+	return o.runControlProxySessionOrTunnels(runCtx, client, tunnels, streams)
+}
+
+func (o *SshOptions) runControlProxyParentDaemon(
+	ctx context.Context,
+	socketPath string,
+	target ssh.TargetContext,
+	cfg *ssh.ClientConfig,
+	muxOpts []ssh.MuxClientOption,
+	stderr io.Writer,
+) error {
+	client, err := dialControlProxyClient(ctx, socketPath, target, cfg, muxOpts, stderr)
+	if err != nil {
+		return err
+	}
+	var clientClosed bool
+	defer func() {
+		if !clientClosed {
+			_ = client.Close()
+		}
+	}()
+
+	o.isParentValidation = true
+	defer func() { o.isParentValidation = false }()
+	tunnels, tunnelErr := o.startTunnelsWithStderr(ctx, nil, client, stderr)
+	if tunnelErr != nil {
+		return controlError(stderr, tunnelErr.Error())
+	}
+	if closeErr := tunnels.Close(); closeErr != nil {
+		return controlError(stderr, fmt.Sprintf("stop SSH daemon validation tunnels failed: %v", closeErr))
+	}
+	if closeErr := client.Close(); closeErr != nil {
+		return controlError(stderr, fmt.Sprintf("close SSH daemon validation client failed: %v", closeErr))
+	}
+	clientClosed = true
+
+	if spawnErr := spawnBackgroundSSHChild(); spawnErr != nil {
+		return controlError(stderr, spawnErr.Error())
+	}
+	return nil
 }
 
 func (o *SshOptions) prepareControlProxyCommandPlan(nodeExec *ssh.ExecutionConfig) error {
-	if o.NoCmd || o.Sudo || o.Command == "" || o.commandPlan != nil || (!o.execution.enabled() && !o.execution.noLoginSet) {
+	if o.effectiveNoCmd() || o.StdioForward != "" || o.Sudo || o.Command == "" || o.commandPlan != nil || (!o.execution.enabled() && !o.execution.noLoginSet) {
 		return nil
 	}
 	plan, err := o.resolveCommandPlan(o.Command, nodeExec)
@@ -458,8 +694,32 @@ func (o *SshOptions) prepareControlProxyCommandPlan(nodeExec *ssh.ExecutionConfi
 }
 
 func (o *SshOptions) runControlProxySession(ctx context.Context, client *ssh.Client, streams controlStreams) error {
+	if o.Subsystem {
+		return client.RunSubsystemWithIO(ctx, strings.TrimSpace(o.Command), streams.Stdin, streams.Stdout, streams.Stderr, o.subsystemAllocatePTY(streams.Stdin))
+	}
 	if o.Command != "" || o.stdinScript {
 		return o.runCommandWithStreams(ctx, client, o.Command, streams.Stdin, streams.Stdout, streams.Stderr)
+	}
+	var target ssh.TargetContext
+	if o.resolvedTarget != nil {
+		target = *o.resolvedTarget
+	}
+	rc, rcErr := o.resolveEffectiveRemoteCommand(target)
+	if rcErr != nil {
+		return rcErr
+	}
+	if rc != "" {
+		return o.runCommandWithStreams(ctx, client, rc, streams.Stdin, streams.Stdout, streams.Stderr)
+	}
+	if !o.Sudo {
+		switch o.effectiveRequestTTY() {
+		case ssh.RequestTTYNo:
+			return o.runPipedShellWithStreams(ctx, client, streams.Stdin, streams.Stdout, streams.Stderr)
+		case ssh.RequestTTYForce:
+			if _, isTerm := isLocalTerminal(streams.Stdin); !isTerm {
+				return client.RunShellWithRemotePTY(ctx, streams.Stdin, streams.Stdout, streams.Stderr)
+			}
+		}
 	}
 	stdinFile, _ := streams.Stdin.(*os.File)
 	ioStreams := ssh.InteractiveIO{
@@ -471,6 +731,16 @@ func (o *SshOptions) runControlProxySession(ctx context.Context, client *ssh.Cli
 		return client.ShellWithSudoIO(ctx, ioStreams)
 	}
 	return client.ShellWithIO(ctx, ioStreams)
+}
+
+func enrichControlProxyLookupAuth(lookupAuth adapter.SessionAuth, target ssh.TargetContext) adapter.SessionAuth {
+	if strings.TrimSpace(lookupAuth.User) == "" && strings.TrimSpace(target.User) != "" {
+		lookupAuth.User = strings.TrimSpace(target.User)
+	}
+	if lookupAuth.Port == 0 && target.Port > 0 && target.Port <= math.MaxUint16 {
+		lookupAuth.Port = uint16(target.Port)
+	}
+	return lookupAuth
 }
 
 func buildControlProxyClientConfig(
@@ -486,10 +756,19 @@ func buildControlProxyClientConfig(
 		muxOpts  []ssh.MuxClientOption
 	)
 	if provider != nil {
+		if o != nil {
+			o.syncResolvedTargetHosts(provider)
+		}
 		snapshot = provider.Snapshot()
-		adp = adapter.NewSSHAdapter(provider, buildControlProxyAdapterOptions(snapshot, nodeID, o)...)
+		lookupKey, lookupAuth := resolveControlSessionLookup(o, provider, nodeID, effectiveConnectionTarget(o, nodeID), target)
+		lookupAuth = enrichControlProxyLookupAuth(lookupAuth, target)
+		adp = adapter.NewSSHAdapter(provider, buildControlProxyAdapterOptionsWithLookup(snapshot, nodeID, lookupKey, lookupAuth, o)...)
 		if nodeID != "" {
-			if resolvedCfg, err := adp.GetConfig(nodeID); err == nil && resolvedCfg != nil {
+			resolvedCfg, err := adp.GetConfig(firstNonEmptyControlValue(lookupKey, nodeID))
+			if (err != nil || resolvedCfg == nil) && lookupKey != "" && lookupKey != nodeID {
+				resolvedCfg, err = adp.GetConfig(nodeID)
+			}
+			if err == nil && resolvedCfg != nil {
 				normalizeControlProxyResolvedConfig(resolvedCfg, target)
 				cfg = resolvedCfg
 				muxOpts = append(muxOpts, ssh.WithMuxConnectionProvider(adp), ssh.WithMuxSecretResolver(adp))
@@ -498,32 +777,11 @@ func buildControlProxyClientConfig(
 	}
 
 	if cfg == nil {
-		port := target.Port
-		if port <= 0 {
-			port = 22
-		}
-		var globalExec *ssh.ExecutionConfig
-		var globalPattern string
-		if snapshot != nil {
-			globalExec = snapshot.Execution
-			globalPattern = snapshot.PasswordPromptPattern
-		}
-		resolvedExec, _ := ssh.ResolveExecution(nil, globalExec)
-		cfg = &ssh.ClientConfig{
-			Address:               target.Host,
-			Port:                  port,
-			User:                  target.User,
-			Password:              o.Password,
-			SudoMode:              ssh.SudoModeAuto,
-			ProxyJump:             target.JumpHost,
-			Execution:             resolvedExec,
-			Options:               resolveControlProxyFallbackOptions(adp, target.Host, o),
-			PasswordPromptPattern: globalPattern,
-		}
+		cfg = newControlProxyFallbackConfig(target, provider, adp, snapshot, o)
 	}
 
 	prompter := o.interaction
-	if prompter == nil && !o.StdinRedirect && !o.stdinScript {
+	if prompter == nil && !isControlProxyStdinNull(o, cfg.Options) && !o.stdinScript {
 		if cliHandler := newCLIInteractionHandler(); cliHandler.canRemember {
 			prompter = cliHandler
 		}
@@ -537,51 +795,281 @@ func buildControlProxyClientConfig(
 	return cfg, muxOpts
 }
 
+func firstNonEmptyControlValue(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func newControlProxyFallbackConfig(
+	target ssh.TargetContext,
+	provider config.ConfigProvider,
+	adp *adapter.SSHAdapter,
+	snapshot *config.Configuration,
+	o *SshOptions,
+) *ssh.ClientConfig {
+	port := target.Port
+	if port <= 0 {
+		port = 22
+	}
+	var globalExec *ssh.ExecutionConfig
+	var globalPattern string
+	if snapshot != nil {
+		globalExec = snapshot.Execution
+		globalPattern = snapshot.PasswordPromptPattern
+	}
+	resolvedExec, _ := ssh.ResolveExecution(nil, globalExec)
+	fallbackLookup := resolveControlProxyFallbackLookup(target, provider, o)
+	var pw string
+	if o != nil {
+		pw = o.Password
+	}
+	return ssh.NewClientConfig(ssh.ClientConfig{
+		Address:               target.Host,
+		Port:                  port,
+		User:                  target.User,
+		OriginalHost:          target.OriginalHost,
+		CanonicalHost:         target.CanonicalHost,
+		Password:              pw,
+		SudoMode:              ssh.SudoModeAuto,
+		ProxyJump:             target.JumpHost,
+		Execution:             resolvedExec,
+		Options:               resolveControlProxyFallbackOptions(adp, fallbackLookup, o),
+		PasswordPromptPattern: globalPattern,
+	})
+}
+
+// resolvedControlLookupNodeID selects the read-only adapter lookup key for a
+// config.ResolvedTarget so overridden OpenSSH aliases retain their OpenSSH
+// virtual identity (Tier-4 options) while overridden saved managed nodes use
+// their ad-hoc derived NodeID without leaking the base node's Tier-2 options.
+func resolvedControlLookupNodeID(resolved config.ResolvedTarget) string {
+	if resolved.MatchedNodeID != "" {
+		return resolved.MatchedNodeID
+	}
+	if resolved.Provenance == config.ProvenanceOpenSSHDerived ||
+		(resolved.Provenance == config.ProvenanceUnknown && config.IsOpenSSHNodeID(resolved.BaseNodeID)) {
+		if canon := strings.TrimSpace(resolved.CanonicalHost); canon != "" {
+			return config.OpenSSHNodePrefix + canon
+		}
+		if config.IsOpenSSHNodeID(resolved.BaseNodeID) {
+			return resolved.BaseNodeID
+		}
+		if alias := strings.TrimSpace(resolved.OpenSSHAlias); alias != "" {
+			return config.OpenSSHNodePrefix + alias
+		}
+	}
+	return resolved.NodeID
+}
+
+func resolveControlProxyExplicitOrTargetLookup(provider config.ConfigProvider, o *SshOptions) string {
+	if provider == nil || o == nil {
+		return ""
+	}
+	explicit := firstNonEmptyControlValue(o.Target.Selector, o.Host)
+	if config.IsOpenSSHNodeID(explicit) {
+		if resolvedID, err := provider.ResolveSelector(explicit); err == nil && resolvedID != "" {
+			return resolvedID
+		}
+		return explicit
+	}
+	connTarget := effectiveConnectionTarget(o, "")
+	if expandedHost, hostErr := o.effectiveHostName(); hostErr == nil && strings.TrimSpace(expandedHost) != "" {
+		connTarget.ProxyJump = "none"
+		connTarget.HasProxyJump = true
+	}
+	resolved, err := config.ResolveTarget(provider, connTarget)
+	if err != nil {
+		return ""
+	}
+	if id := resolvedControlLookupNodeID(resolved); id != "" {
+		return id
+	}
+	return resolved.BaseNodeID
+}
+
+func resolveControlProxyFallbackLookup(target ssh.TargetContext, provider config.ConfigProvider, o *SshOptions) string {
+	if id := resolveControlProxyExplicitOrTargetLookup(provider, o); id != "" {
+		return id
+	}
+
+	candidates := make([]string, 0, 6)
+	if o != nil {
+		candidates = append(candidates,
+			strings.TrimSpace(o.Target.Selector),
+			strings.TrimSpace(o.Host),
+			strings.TrimSpace(o.originalHost),
+		)
+	}
+	candidates = append(candidates, target.OriginalHost)
+	if o != nil {
+		candidates = append(candidates, strings.TrimSpace(o.Target.OriginalHost))
+	}
+	candidates = append(candidates, target.Host)
+
+	if provider != nil {
+		for _, candidate := range candidates {
+			if candidate == "" {
+				continue
+			}
+			if resolvedID, err := provider.ResolveSelector(candidate); err == nil && resolvedID != "" {
+				return resolvedID
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate != "" {
+			return candidate
+		}
+	}
+	return target.Host
+}
+
+func isControlProxyStdinNull(o *SshOptions, opts *ssh.Options) bool {
+	if o != nil && (o.StdinRedirect || o.BgRun) {
+		return true
+	}
+	if opts == nil {
+		return false
+	}
+	if sn, ok := opts.StdinNull(); ok && sn {
+		return true
+	}
+	if fork, ok := opts.ForkAfterAuthentication(); ok && fork {
+		return true
+	}
+	return false
+}
+
 func resolveControlProxyFallbackOptions(adp *adapter.SSHAdapter, host string, o *SshOptions) *ssh.Options {
 	var sessionCtrlOpts adapter.SessionControlOptions
 	if o != nil {
-		if parsed, err := o.control.ToSessionControlOptions(); err == nil {
+		if parsed, err := o.toSessionControlOptions(); err == nil {
 			sessionCtrlOpts = parsed
 		}
 	}
 	if adp != nil {
-		if opts, err := adp.ResolveSSHOptions(host, sessionCtrlOpts); err == nil {
-			return opts
+		if pol, err := adp.Resolve(context.Background(), adapter.ResolveRequest{
+			NodeID:         host,
+			SessionControl: &sessionCtrlOpts,
+		}); err == nil {
+			return pol.Options()
 		}
 	}
-	if opts, err := ssh.EffectiveOptions(sessionCtrlOpts.ToSSHOptions()); err == nil && !opts.IsEmpty() {
+	if opts := ssh.MergeOptions(sessionCtrlOpts.ToSSHOptions()); !opts.IsEmpty() {
 		return opts
 	}
 	return nil
 }
 
 func buildControlProxyAdapterOptions(snapshot *config.Configuration, nodeID string, o *SshOptions) []adapter.Option {
-	var sessionAuth adapter.SessionAuth
-	var sessionCtrlOpts adapter.SessionControlOptions
-	if o != nil {
-		sessionAuth = adapter.SessionAuth{
-			Password:   o.Password,
-			Passphrase: o.Passphrase,
-			KeyPath:    utils.ToAbsolutePath(o.IdentityFile),
-			Remember:   false,
-			OTP:        o.OTP,
-			ProxyJump:  o.JumpHost,
-		}
-		if parsed, ctrlErr := o.control.ToSessionControlOptions(); ctrlErr == nil {
-			sessionCtrlOpts = parsed
-		}
+	return buildControlProxyAdapterOptionsWithLookup(snapshot, nodeID, "", adapter.SessionAuth{}, o)
+}
+
+func resolveControlProxySessionUserPort(lookupAuth adapter.SessionAuth, o *SshOptions) (string, uint16) {
+	sessUser := strings.TrimSpace(lookupAuth.User)
+	sessPort := lookupAuth.Port
+	if o == nil {
+		return sessUser, sessPort
 	}
+	if u := firstNonEmptyControlValue(o.User, o.Target.User); u != "" {
+		sessUser = strings.TrimSpace(u)
+	}
+	if o.Port > 0 {
+		sessPort = o.Port
+	} else if o.Target.HasPort && o.Target.Port > 0 {
+		sessPort = o.Target.Port
+	}
+	return sessUser, sessPort
+}
+
+func resolveControlProxySessionOrigin(lookupAuth adapter.SessionAuth, o *SshOptions) (origHost, canonHost string) {
+	origHost = o.originalHost
+	if stripped, ok := config.OpenSSHOriginalHost(origHost); ok {
+		origHost = stripped
+	}
+	canonOrig, canon := canonicalControlOriginAndHost(o)
+	canonHost = canon
+	if origHost == "" {
+		if lookupAuth.OriginalHost != "" {
+			return lookupAuth.OriginalHost, lookupAuth.CanonicalHost
+		}
+		return canonOrig, canonHost
+	}
+	if origHost == lookupAuth.OriginalHost && canonHost == "" {
+		canonHost = lookupAuth.CanonicalHost
+	}
+	return origHost, canonHost
+}
+
+func buildControlProxySessionAuth(lookupAuth adapter.SessionAuth, o *SshOptions) (adapter.SessionAuth, adapter.SessionControlOptions) {
+	sessUser, sessPort := resolveControlProxySessionUserPort(lookupAuth, o)
+	if o == nil {
+		if sessUser == "" && sessPort == 0 {
+			return adapter.SessionAuth{}, adapter.SessionControlOptions{}
+		}
+		return adapter.SessionAuth{User: sessUser, Port: sessPort}, adapter.SessionControlOptions{}
+	}
+	origHost, canonHost := resolveControlProxySessionOrigin(lookupAuth, o)
+	absKeys := o.absIdentityFiles()
+	firstKey := normalizeCLIIdentityPath(o.IdentityFile)
+	if firstKey == "" && len(absKeys) > 0 {
+		firstKey = absKeys[0]
+	}
+	hostNameOverride, _ := o.effectiveHostName()
+	sessionAuth := adapter.SessionAuth{
+		Password:      o.Password,
+		Passphrase:    o.Passphrase,
+		KeyPath:       firstKey,
+		KeyPaths:      absKeys,
+		HostName:      hostNameOverride,
+		User:          sessUser,
+		Port:          sessPort,
+		OriginalHost:  origHost,
+		CanonicalHost: canonHost,
+		Remember:      false,
+		OTP:           o.OTP,
+		ProxyJump:     firstNonEmptyControlValue(o.JumpHost, lookupAuth.ProxyJump),
+	}
+	var sessionCtrlOpts adapter.SessionControlOptions
+	if parsed, ctrlErr := o.toSessionControlOptions(); ctrlErr == nil {
+		sessionCtrlOpts = parsed
+	}
+	return sessionAuth, sessionCtrlOpts
+}
+
+func buildControlProxyAdapterOptionsWithLookup(
+	snapshot *config.Configuration,
+	nodeID, lookupKey string,
+	lookupAuth adapter.SessionAuth,
+	o *SshOptions,
+) []adapter.Option {
+	sessionAuth, sessionCtrlOpts := buildControlProxySessionAuth(lookupAuth, o)
 	adpOpts := []adapter.Option{
 		adapter.WithCredentialRecording(false),
+		adapter.WithControlProxyMode(true),
 		adapter.WithGlobalSessionAuth(sessionAuth),
 	}
 	if nodeID != "" {
-		adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(nodeID, sessionAuth))
+		overrideKey := firstNonEmptyControlValue(lookupKey, nodeID)
+		adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(overrideKey, sessionAuth))
+		if overrideKey != nodeID {
+			adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(nodeID, sessionAuth))
+		}
 	}
 	if !sessionCtrlOpts.IsEmpty() {
-		adpOpts = append(adpOpts, adapter.WithGlobalSessionControl(sessionCtrlOpts))
+		if globalCtrl := sessionCtrlOpts.ConnectionWideOptions(); !globalCtrl.IsEmpty() {
+			adpOpts = append(adpOpts, adapter.WithGlobalSessionControl(globalCtrl))
+		}
 		if nodeID != "" {
-			adpOpts = append(adpOpts, adapter.WithSessionControlOverride(nodeID, sessionCtrlOpts))
+			overrideKey := firstNonEmptyControlValue(lookupKey, nodeID)
+			adpOpts = append(adpOpts, adapter.WithSessionControlOverride(overrideKey, sessionCtrlOpts))
+			if overrideKey != nodeID {
+				adpOpts = append(adpOpts, adapter.WithSessionControlOverride(nodeID, sessionCtrlOpts))
+			}
 		}
 	}
 	if reg, regErr := utils.GetCredentialRegistry(snapshot); regErr == nil && reg != nil {
@@ -612,11 +1100,22 @@ func mapControlProxySessionError(stderr io.Writer, err error) error {
 		if code == 0 {
 			code = 255
 		}
-		return &ControlExitError{Code: code, Message: exitErr.Error(), Reported: true}
+		return &ControlExitError{Code: code, Message: exitErr.Error(), Err: err, Reported: true}
 	}
 	var cmdExitErr *ssh.CommandExitError
 	if errors.As(err, &cmdExitErr) && cmdExitErr.ExitCode != nil {
-		return &ControlExitError{Code: int(*cmdExitErr.ExitCode), Message: cmdExitErr.Error(), Reported: true}
+		return &ControlExitError{Code: int(*cmdExitErr.ExitCode), Message: cmdExitErr.Error(), Err: err, Reported: true}
+	}
+	var reportedErr interface {
+		ExitCode() int
+		AlreadyReported() bool
+	}
+	if errors.As(err, &reportedErr) && reportedErr.AlreadyReported() {
+		code := reportedErr.ExitCode()
+		if code == 0 {
+			code = 255
+		}
+		return &ControlExitError{Code: code, Message: err.Error(), Err: err, Reported: true}
 	}
 	return controlError(stderr, err.Error())
 }
@@ -642,22 +1141,47 @@ func executeProxyStream(ctx context.Context, socketPath string, streams controlS
 	// because half-closing the Unix control socket causes the Master's readUnpaddedPacket loop
 	// to observe EOF and tear down the proxy session before buffered server packets are read.
 	stdoutDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(conn, streams.Stdin)
-	}()
+	stdinDone := make(chan struct{})
+	var dupIn terminal.PromptInput
+	if stdinFile, ok := streams.Stdin.(*os.File); ok && stdinFile != nil {
+		if dup, dupErr := terminal.DuplicatePromptInput(stdinFile); dupErr == nil {
+			dupIn = dup
+		}
+	}
+	if dupIn != nil {
+		go func() {
+			defer close(stdinDone)
+			_, _ = io.Copy(conn, dupIn)
+		}()
+	} else if streams.Stdin != nil {
+		go func() {
+			defer close(stdinDone)
+			_, _ = io.Copy(conn, streams.Stdin)
+		}()
+	} else {
+		close(stdinDone)
+	}
 	go func() {
 		_, _ = io.Copy(streams.Stdout, conn)
 		close(stdoutDone)
 	}()
 
+	var streamErr error
 	select {
 	case <-ctx.Done():
 		_ = conn.Close()
 		<-stdoutDone
-		return ctx.Err()
+		ctxErr := ctx.Err()
+		streamErr = &ControlExitError{Code: 255, Message: ctxErr.Error(), Err: ctxErr}
 	case <-stdoutDone:
-		return nil
+		_ = conn.Close()
 	}
+	if dupIn != nil {
+		_ = dupIn.Interrupt()
+		<-stdinDone
+		_ = dupIn.Close()
+	}
+	return streamErr
 }
 
 func executeInfo(ctx context.Context, socketPath string, infoType string, streams controlStreams) error {
@@ -677,89 +1201,106 @@ func executeInfo(ctx context.Context, socketPath string, infoType string, stream
 }
 
 func parseForwardRequestsFromOptions(o *SshOptions) ([]ssh.ForwardRequest, error) {
-	var reqs []ssh.ForwardRequest
-
-	for _, lArg := range o.LocalForwards {
-		req, err := parseSingleForward(lArg, ssh.ForwardLocal)
-		if err != nil {
-			return nil, err
-		}
-		reqs = append(reqs, req)
+	target, err := controlTarget(o, nil, "")
+	if err != nil {
+		return nil, err
 	}
-
-	for _, rArg := range o.RemoteForwards {
-		req, err := parseSingleForward(rArg, ssh.ForwardRemote)
-		if err != nil {
-			return nil, err
-		}
-		reqs = append(reqs, req)
-	}
-
-	if o.DynamicForward != "" {
-		req, err := parseSingleDynamicForward(o.DynamicForward)
-		if err != nil {
-			return nil, err
-		}
-		reqs = append(reqs, req)
-	}
-
-	return reqs, nil
+	return parseForwardRequestsFromOptionsWithTarget(o, target)
 }
 
-func parseSingleForward(arg string, fwdType ssh.ForwardType) (ssh.ForwardRequest, error) {
-	var req ssh.ForwardRequest
-	req.Type = fwdType
-
-	bAddr, dAddr, err := parseForwardArg(arg)
-	if err != nil {
-		return req, err
+func buildForwardRequestsFromSpecs(
+	localSpecs []ssh.ForwardSpec,
+	remoteSpecs []ssh.ForwardSpec,
+	dynamicEndpoints []ssh.ForwardEndpoint,
+	gwOverride *bool,
+) []ssh.ForwardRequest {
+	reqs := make([]ssh.ForwardRequest, 0, len(localSpecs)+len(remoteSpecs)+len(dynamicEndpoints))
+	for _, lSpec := range localSpecs {
+		var req ssh.ForwardRequest
+		req.Type = ssh.ForwardLocal
+		req.ListenHost, req.ListenPort = lSpec.Bind.MuxListenEndpoint()
+		if gwOverride != nil && !lSpec.Bind.IsUnix() && !lSpec.Bind.HasHost {
+			if *gwOverride {
+				req.ListenHost = "*"
+			} else {
+				req.ListenHost = "127.0.0.1"
+			}
+		}
+		req.ConnectHost, req.ConnectPort = lSpec.Dest.MuxConnectEndpoint()
+		reqs = append(reqs, req)
 	}
 
-	bHost, bPortStr, err := net.SplitHostPort(bAddr)
-	if err != nil {
-		return req, fmt.Errorf("split bind addr failed: %w", err)
-	}
-	bPort, err := strconv.ParseUint(bPortStr, 10, 16)
-	if err != nil {
-		return req, fmt.Errorf("parse bind port failed: %w", err)
-	}
-
-	dHost, dPortStr, err := net.SplitHostPort(dAddr)
-	if err != nil {
-		return req, fmt.Errorf("split dest addr failed: %w", err)
-	}
-	dPort, err := strconv.ParseUint(dPortStr, 10, 16)
-	if err != nil {
-		return req, fmt.Errorf("parse dest port failed: %w", err)
+	for _, rSpec := range remoteSpecs {
+		var req ssh.ForwardRequest
+		req.Type = ssh.ForwardRemote
+		req.ListenHost, req.ListenPort = rSpec.Bind.MuxListenEndpoint()
+		if !rSpec.IsDynamic {
+			req.ConnectHost, req.ConnectPort = rSpec.Dest.MuxConnectEndpoint()
+		}
+		reqs = append(reqs, req)
 	}
 
-	req.ListenHost = bHost
-	req.ListenPort = uint32(bPort)
-	req.ConnectHost = dHost
-	req.ConnectPort = uint32(dPort)
+	for _, dEp := range dynamicEndpoints {
+		var req ssh.ForwardRequest
+		req.Type = ssh.ForwardDynamic
+		req.ListenHost, req.ListenPort = dEp.MuxListenEndpoint()
+		if gwOverride != nil && !dEp.IsUnix() && !dEp.HasHost {
+			if *gwOverride {
+				req.ListenHost = "*"
+			} else {
+				req.ListenHost = "127.0.0.1"
+			}
+		}
+		reqs = append(reqs, req)
+	}
 
-	return req, nil
+	return reqs
 }
 
-func parseSingleDynamicForward(arg string) (ssh.ForwardRequest, error) {
-	var req ssh.ForwardRequest
-	req.Type = ssh.ForwardDynamic
-
-	listenAddr, err := parseDynamicForwardArg(arg)
+func parseForwardRequestsFromOptionsWithTarget(o *SshOptions, target ssh.TargetContext) ([]ssh.ForwardRequest, error) {
+	sessionOpts, err := o.toSessionControlOptions()
 	if err != nil {
-		return req, err
+		return nil, err
+	}
+	cliEffOpts := ssh.MergeOptions(sessionOpts.ToSSHOptions())
+
+	if err := o.validateCLIForwardArgs(); err != nil {
+		return nil, err
 	}
 
-	host, portStr, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return req, fmt.Errorf("split dynamic forward addr failed: %w", err)
-	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return req, fmt.Errorf("parse dynamic forward port failed: %w", err)
+	if clearAll, ok := cliEffOpts.ClearAllForwardings(); ok && clearAll {
+		return nil, nil
 	}
 
-	req.ListenHost = host
-	req.ListenPort = uint32(port)
-	return req, nil
+	localSpecs, err := collectUniqueForwardSpecs(o.LocalForwards, cliEffOpts.LocalForwards())
+	if err != nil {
+		return nil, err
+	}
+	remoteSpecs, err := collectUniqueRemoteForwardSpecs(o.RemoteForwards, cliEffOpts.RemoteForwards())
+	if err != nil {
+		return nil, err
+	}
+	dynamicEndpoints, err := collectUniqueDynamicEndpoints(o.cliDynamicForwards(), cliEffOpts.DynamicForwards())
+	if err != nil {
+		return nil, err
+	}
+
+	dummyCfg := sessionForwardConfig{
+		localForwards:   localSpecs,
+		remoteForwards:  remoteSpecs,
+		dynamicForwards: dynamicEndpoints,
+	}
+	if err := expandForwardSpecs(&dummyCfg, sshenv.Discover(), target); err != nil {
+		return nil, err
+	}
+
+	var gwOverride *bool
+	if o.GatewayPorts {
+		t := true
+		gwOverride = &t
+	} else if gwVal, ok := cliEffOpts.GatewayPorts(); ok {
+		gwOverride = &gwVal
+	}
+
+	return buildForwardRequestsFromSpecs(dummyCfg.localForwards, dummyCfg.remoteForwards, dummyCfg.dynamicForwards, gwOverride), nil
 }

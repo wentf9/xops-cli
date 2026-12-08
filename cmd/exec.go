@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/wentf9/xops-cli/cmd/utils"
+	"github.com/wentf9/xops-cli/core/fsx"
 	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/pkg/adapter"
 	"github.com/wentf9/xops-cli/pkg/config"
@@ -21,6 +24,8 @@ import (
 	"github.com/wentf9/xops-cli/pkg/models"
 	pkgutils "github.com/wentf9/xops-cli/pkg/utils"
 )
+
+const maxBatchTaskCount = 1024
 
 type ExecOptions struct {
 	interaction *cliInteractionHandler
@@ -44,8 +49,10 @@ type ExecOptions struct {
 }
 
 func NewExecOptions() *ExecOptions {
+	sshOpts := *NewSshOptions()
+	sshOpts.nonHostArgs = true
 	return &ExecOptions{
-		SshOptions: *NewSshOptions(),
+		SshOptions: sshOpts,
 		TaskCount:  1,
 	}
 }
@@ -76,12 +83,12 @@ func newCmdExecWithOptions(o *ExecOptions) *cobra.Command {
 	// OpenSSH-compatible flags
 	cmd.Flags().Uint16VarP(&o.Port, "port", "p", 0, i18n.T("flag_port"))
 	cmd.Flags().StringVarP(&o.User, "login", "l", "", i18n.T("flag_login"))
-	cmd.Flags().StringVarP(&o.IdentityFile, "identity", "i", "", i18n.T("flag_identity"))
+	cmd.Flags().StringArrayVarP(&o.IdentityFiles, "identity", "i", nil, i18n.T("flag_identity"))
 	cmd.Flags().StringVarP(&o.JumpHost, "jump", "J", "", i18n.T("flag_jump"))
 	o.control.RegisterCommonFlags(cmd)
 
 	// xops-enhanced flags (long-form only, no short flags to avoid OpenSSH conflicts)
-	cmd.Flags().StringVar(&o.Host, "host", "", i18n.T("flag_hosts"))
+	registerCommaSelectorFlag(cmd.Flags(), &o.Host, "host", "", i18n.T("flag_hosts"))
 	cmd.Flags().BoolVar(&o.PasswordStdin, "password-stdin", false, i18n.T("flag_password_stdin"))
 	cmd.Flags().BoolVar(&o.PassphraseStdin, "passphrase-stdin", false, i18n.T("flag_passphrase_stdin"))
 	cmd.Flags().StringVar(&o.OTP, "otp", "", i18n.T("flag_otp"))
@@ -92,9 +99,9 @@ func newCmdExecWithOptions(o *ExecOptions) *cobra.Command {
 
 	// exec-specific flags
 	cmd.Flags().StringVarP(&o.Command, "cmd", "c", "", i18n.T("flag_exec_cmd"))
-	cmd.Flags().StringVarP(&o.HostFile, "ifile", "I", "", i18n.T("flag_exec_ifile"))
-	cmd.Flags().StringVar(&o.Tag, "tag", "", i18n.T("flag_exec_tag"))
-	cmd.Flags().StringSliceVar(&o.Exclude, "exclude", nil, i18n.T("flag_exclude"))
+	registerSelectorFlag(cmd.Flags(), &o.HostFile, "ifile", "I", i18n.T("flag_exec_ifile"))
+	registerSelectorFlag(cmd.Flags(), &o.Tag, "tag", "", i18n.T("flag_exec_tag"))
+	utils.RegisterExcludeFlag(cmd.Flags(), &o.Exclude, i18n.T("flag_exclude"))
 	cmd.Flags().StringVar(&o.ShellFile, "shell", "", i18n.T("flag_exec_shell"))
 	cmd.Flags().IntVar(&o.TaskCount, "task", 3, i18n.T("flag_exec_task"))
 	cmd.Flags().BoolVarP(&o.Interactive, "interactive", "x", false, i18n.T("flag_exec_interactive"))
@@ -247,6 +254,7 @@ func (o *ExecOptions) completeNonDashArgs(cmd *cobra.Command, args []string) err
 
 func (o *ExecOptions) Complete(cmd *cobra.Command, args []string) error {
 	o.args = args
+	o.nonHostArgs = true
 	o.appliedGeneralOpts = false
 	var flags *pflag.FlagSet
 	if cmd != nil {
@@ -255,10 +263,16 @@ func (o *ExecOptions) Complete(cmd *cobra.Command, args []string) error {
 	if err := ApplyGeneralOptions(&o.SshOptions, o.control.Options, flags); err != nil {
 		return err
 	}
-	if _, err := o.control.ToSessionControlOptions(); err != nil {
+	if err := validateExplicitZeroPort(flags); err != nil {
+		return err
+	}
+	if _, err := o.toSessionControlOptions(); err != nil {
 		return err
 	}
 	o.execution.capturePresence(cmd)
+	if _, err := o.validatedExcludes(); err != nil {
+		return err
+	}
 	if cmd != nil && cmd.Flags().Changed("cmd") && o.Command == "" {
 		return fmt.Errorf("explicit command must not be empty")
 	}
@@ -315,6 +329,17 @@ func (o *ExecOptions) readStdinIfRequired(ctx context.Context) error {
 	return nil
 }
 
+func (o *ExecOptions) hasExcludeFlags() bool {
+	return len(o.Exclude) > 0
+}
+
+func (o *ExecOptions) validatedExcludes() ([]string, error) {
+	if !o.hasExcludeFlags() {
+		return nil, nil
+	}
+	return utils.ValidateExcludeFlagValues(o.Exclude)
+}
+
 func (o *ExecOptions) Validate() error {
 	if err := o.ensureGeneralOptionsApplied(); err != nil {
 		return err
@@ -322,13 +347,16 @@ func (o *ExecOptions) Validate() error {
 	if err := o.control.Validate(); err != nil {
 		return err
 	}
-	if o.OTP != "" && o.OTPStdin {
-		return errors.New(i18n.T("err_otp_mutually_exclusive"))
-	}
-	if err := o.prepareCommandPlan(); err != nil {
+	if err := validateCommonSSHBaseOptions(&o.SshOptions); err != nil {
 		return err
 	}
-	if err := utils.ValidateRememberPolicy(o.Remember); err != nil {
+	if _, err := o.validatedExcludes(); err != nil {
+		return err
+	}
+	if o.TaskCount < 1 || o.TaskCount > maxBatchTaskCount {
+		return fmt.Errorf("invalid --task value %d: must be between 1 and %d", o.TaskCount, maxBatchTaskCount)
+	}
+	if err := o.prepareCommandPlan(); err != nil {
 		return err
 	}
 	if o.Command == "" && o.ShellFile == "" {
@@ -336,6 +364,13 @@ func (o *ExecOptions) Validate() error {
 	}
 	if o.Command != "" && o.ShellFile != "" {
 		return fmt.Errorf("cannot specify both command and --shell script")
+	}
+	if err := validateProgrammaticSelectors(
+		selectorField{name: "host", val: o.Host},
+		selectorField{name: "tag", val: o.Tag},
+		selectorField{name: "ifile", val: o.HostFile},
+	); err != nil {
+		return err
 	}
 	if o.Host == "" && o.HostFile == "" && o.Tag == "" {
 		return fmt.Errorf("%s", i18n.T("err_no_host"))
@@ -369,13 +404,25 @@ func (o *ExecOptions) validateInteractiveOptions() error {
 }
 
 type execHostTask struct {
-	nodeID     string
-	host       string
-	port       uint16
-	user       string
-	pass       string
-	passphrase string
-	keyPath    string
+	nodeID        string
+	matchedNodeID string
+	baseNodeID    string
+	openSSHAlias  string
+	canonicalHost string
+	resolvedHost  string
+	rawHost       string
+	host          string
+	originalHost  string
+	expandHost    string
+	port          uint16
+	user          string
+	pass          string
+	passphrase    string
+	keyPath       string
+	pendingTarget *config.ConnectionTarget
+	pendingAddr   *utils.HostInfo
+	isTaggedTask  bool
+	outLogName    string
 }
 
 func (o *ExecOptions) Run() error {
@@ -383,8 +430,6 @@ func (o *ExecOptions) Run() error {
 }
 
 // RunContext executes the command on all selected hosts and propagates caller cancellation.
-//
-//nolint:gocyclo
 func (o *ExecOptions) RunContext(ctx context.Context) (retErr error) {
 	if err := o.ensureGeneralOptionsApplied(); err != nil {
 		return err
@@ -398,10 +443,26 @@ func (o *ExecOptions) RunContext(ctx context.Context) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("%s: %w", i18n.T("config_load_error"), err)
 	}
-	provider, err := config.NewRepository(cfg, configStore)
+	repo, err := config.NewRepository(cfg, configStore)
 	if err != nil {
 		return fmt.Errorf("create configuration repository: %w", err)
 	}
+	provider, err := config.WithOpenSSHConfigOverride(repo, o.control.ConfigFile)
+	if err != nil {
+		return err
+	}
+	return o.runWithProvider(ctx, cfg, provider)
+}
+
+func (o *ExecOptions) isExecNodeConfirmationSuppressed(cfg *config.Configuration, provider config.ConfigProvider) bool {
+	if _, isRepo := provider.(*config.Repository); !isRepo {
+		return true
+	}
+	return !o.Interactive || utils.EffectiveRememberPolicy(o.Remember, cfg) == utils.RememberPolicyNever
+}
+
+//nolint:gocyclo
+func (o *ExecOptions) runWithProvider(ctx context.Context, cfg *config.Configuration, provider config.ConfigProvider) (retErr error) {
 	// 准备执行内容
 	var execCmd string
 	var isScript bool
@@ -429,6 +490,13 @@ func (o *ExecOptions) RunContext(ctx context.Context) (retErr error) {
 		}
 	}
 
+	if err := o.ensureGeneralOptionsApplied(); err != nil {
+		return err
+	}
+	if err := validateCLIProxyJumpSyntax(o.JumpHost); err != nil {
+		return err
+	}
+
 	var (
 		tasks    []execHostTask
 		hostErrs []error
@@ -436,45 +504,43 @@ func (o *ExecOptions) RunContext(ctx context.Context) (retErr error) {
 	)
 
 	if o.Tag != "" {
-		tasks, errTask = o.buildTasksFromTags(provider)
+		tasks, errTask = o.planTasksFromTags(ctx, provider)
 	} else {
-		tasks, hostErrs, errTask = o.buildTasksFromHosts(ctx, provider)
+		tasks, hostErrs, errTask = o.planTasksFromHosts(ctx, provider)
 	}
 
 	if errTask != nil {
 		return errTask
 	}
 
-	adpOpts, optErr := o.buildAdapterOptions(tasks, cfg, provider)
-	if optErr != nil {
-		return optErr
-	}
-	var connector *ssh.Connector
-	if o.Interactive {
-		connector = newCLIConnectorWithAdapterOptions(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()))
-	} else {
-		connector = newNonInteractiveConnector(provider, adpOpts, ssh.WithLogger(logger.DefaultLogger()))
-	}
-	defer func() {
-		if handoffErr := o.handoffConnectorMasters(ctx, connector); handoffErr != nil {
-			logger.DefaultLogger().Debugf("mux: master handoff failed: %v", handoffErr)
+	// 应用 --exclude 排除规则（在只读规划阶段完成过滤，避免被排除节点触碰磁盘或待定状态）
+	if o.hasExcludeFlags() {
+		parsedExcludes, err := o.validatedExcludes()
+		if err != nil {
+			return fmt.Errorf("%s: %w", i18n.T("exec_err_exclude"), err)
 		}
-		joinConnectorCloseError(&retErr, connector)
-	}()
-
-	// 应用 --exclude 排除规则
-	if len(o.Exclude) > 0 {
-		excludes, err := utils.ResolveExcludes(provider, utils.ParseExcludeFlag(o.Exclude))
+		candidates := make([]utils.ExcludeTargetInfo, 0, len(tasks))
+		for _, t := range tasks {
+			candidates = append(candidates, o.execTaskExcludeInfo(t))
+		}
+		excludes, err := utils.ResolveExcludesForTargetsWithOptions(provider, parsedExcludes, candidates, o.control.Options, o.effectiveCLIJumpHost())
 		if err != nil {
 			return fmt.Errorf("%s: %w", i18n.T("exec_err_exclude"), err)
 		}
 		filtered := tasks[:0]
-		for _, t := range tasks {
-			if _, excluded := excludes[t.nodeID]; !excluded {
+		for i, t := range tasks {
+			if !utils.IsTargetExcluded(excludes, candidates[i]) {
 				filtered = append(filtered, t)
 			}
 		}
 		tasks = filtered
+		var postHostErrs []error
+		var postErr error
+		tasks, postHostErrs, postErr = o.validateSurvivingExecTasksJump(provider, tasks)
+		if postErr != nil {
+			return postErr
+		}
+		hostErrs = append(hostErrs, postHostErrs...)
 	}
 
 	if len(tasks) == 0 {
@@ -484,40 +550,74 @@ func (o *ExecOptions) RunContext(ctx context.Context) (retErr error) {
 		return fmt.Errorf("%s", i18n.T("err_no_nodes_found"))
 	}
 
-	// 交互模式：单主机 PTY 执行
-	if o.Interactive {
-		return o.runInteractive(ctx, connector, tasks[0], execCmd)
-	}
-
-	// 落盘模式：在 Worker Pool 启动前一次性创建目录
-	if o.OutDir != "" {
-		if err := os.MkdirAll(o.OutDir, 0750); err != nil {
-			return fmt.Errorf("failed to create output directory %s: %w", o.OutDir, err)
-		}
-	}
-
-	// 流式模式下多个 goroutine 共享 os.Stdout，需要用 lockedWriter 保证写入原子性
-	var stdoutMu sync.Mutex
-	var errMu sync.Mutex
-	var taskErrs []error
-
-	// 批量模式：原有逻辑
-	wp := pkgutils.NewWorkerPool(uint(o.TaskCount))
-	for _, task := range tasks {
-		t := task // capture range variable
-		wp.Execute(func() {
-			if taskErr := o.executeTask(ctx, connector, t, execCmd, isScript, len(tasks), &stdoutMu); taskErr != nil {
-				errMu.Lock()
-				taskErrs = append(taskErrs, taskErr)
-				errMu.Unlock()
+	return o.withPendingExecTasks(ctx, provider, tasks, func(tasks []execHostTask, leases []config.PendingLease, matErrs []error) (innerErr error) {
+		hostErrs = append(hostErrs, matErrs...)
+		if len(tasks) == 0 {
+			if len(hostErrs) > 0 {
+				return errors.Join(hostErrs...)
 			}
-		})
-	}
+			return fmt.Errorf("%s", i18n.T("err_no_nodes_found"))
+		}
 
-	wp.Wait()
+		adpOpts, optErr := o.buildAdapterOptions(tasks, cfg, provider)
+		if optErr != nil {
+			return optErr
+		}
+		var (
+			connector *ssh.Connector
+			adp       *adapter.SSHAdapter
+		)
+		if o.Interactive {
+			connector, adp = newCLIConnectorAndAdapter(provider, o.interaction, adpOpts, ssh.WithLogger(logger.DefaultLogger()))
+		} else {
+			connector, adp = newNonInteractiveConnectorAndAdapter(provider, adpOpts, ssh.WithLogger(logger.DefaultLogger()))
+		}
+		defer func() {
+			if handoffErr := o.handoffConnectorMasters(ctx, provider, connector); handoffErr != nil {
+				logger.DefaultLogger().Debugf("mux: master handoff failed: %v", handoffErr)
+			}
+			joinConnectorCloseError(&innerErr, connector)
+		}()
 
-	allErrs := append(taskErrs, hostErrs...)
-	return errors.Join(allErrs...)
+		// 交互模式：单主机 PTY 执行
+		if o.Interactive {
+			return o.runInteractiveWithLease(ctx, connector, adp, tasks[0], leases[0], execCmd)
+		}
+
+		// 落盘模式：在 Worker Pool 启动前一次性创建目录并分配无冲突日志文件名
+		if o.OutDir != "" {
+			if err := os.MkdirAll(o.OutDir, 0750); err != nil {
+				return fmt.Errorf("failed to create output directory %s: %w", o.OutDir, err)
+			}
+			assignExecTaskLogNames(tasks)
+		}
+
+		// 流式模式下多个 goroutine 共享 os.Stdout，需要用 lockedWriter 保证写入原子性
+		var stdoutMu sync.Mutex
+		var errMu sync.Mutex
+		var taskErrs []error
+
+		// 批量模式：原有逻辑
+		if o.TaskCount < 0 || o.TaskCount > maxBatchTaskCount {
+			return fmt.Errorf("invalid --task value %d: must be between 1 and %d", o.TaskCount, maxBatchTaskCount)
+		}
+		wp := pkgutils.NewWorkerPool(uint(o.TaskCount))
+		for _, task := range tasks {
+			t := task // capture range variable
+			wp.Execute(func() {
+				if taskErr := o.executeTask(ctx, connector, t, execCmd, isScript, len(tasks), &stdoutMu); taskErr != nil {
+					errMu.Lock()
+					taskErrs = append(taskErrs, taskErr)
+					errMu.Unlock()
+				}
+			})
+		}
+
+		wp.Wait()
+
+		allErrs := append(taskErrs, hostErrs...)
+		return errors.Join(allErrs...)
+	})
 }
 
 func (o *ExecOptions) runInteractive(
@@ -526,12 +626,29 @@ func (o *ExecOptions) runInteractive(
 	task execHostTask,
 	cmd string,
 ) (retErr error) {
+	return o.runInteractiveWithLease(ctx, connector, nil, task, nil, cmd)
+}
+
+func (o *ExecOptions) runInteractiveWithLease(
+	ctx context.Context,
+	connector *ssh.Connector,
+	adp *adapter.SSHAdapter,
+	task execHostTask,
+	lease config.PendingLease,
+	cmd string,
+) (retErr error) {
 	if o.commandPlan != nil && o.commandPlan.Command() != cmd {
 		return fmt.Errorf("[%s] command changed after execution planning", task.host)
 	}
 	client, err := connector.Connect(ctx, task.nodeID)
 	if err != nil {
 		return fmt.Errorf("[%s] %s: %w", task.host, i18n.T("fw_connect_failed"), err)
+	}
+	if adp != nil && lease != nil {
+		if finalizeErr := adp.FinalizePendingConnection(ctx, lease, client); finalizeErr != nil {
+			_ = connector.EvictClient(client)
+			return fmt.Errorf("[%s] %s: %w", task.host, i18n.T("fw_connect_failed"), finalizeErr)
+		}
 	}
 	defer func() {
 		if closeErr := client.Close(); closeErr != nil {
@@ -577,34 +694,51 @@ func (o *ExecOptions) runInteractive(
 	return execErr
 }
 
-func (o *ExecOptions) buildAdapterOptions(tasks []execHostTask, cfg *config.Configuration, repository *config.Repository) ([]adapter.Option, error) {
+func (o *ExecOptions) buildAdapterOptions(tasks []execHostTask, cfg *config.Configuration, repository config.ConfigProvider) ([]adapter.Option, error) {
 	if o.interaction == nil {
 		o.interaction = newCLIInteractionHandler()
 	}
-	remember, adpOpts := o.interaction.rememberOptions(utils.EffectiveRememberPolicy(o.Remember, cfg), cfg)
+	policy := utils.EffectiveRememberPolicy(o.Remember, cfg)
+	remember, adpOpts := o.interaction.rememberOptions(policy, cfg)
 	if !o.Interactive {
 		remember = false
 		// Batch execution must fail closed instead of waiting for a terminal
 		// prompt, and must never record automatically discovered credentials.
 		adpOpts = append(adpOpts, adapter.WithNonInteractive(true))
 	}
+	suppressConfirm := policy == utils.RememberPolicyNever || !o.Interactive
+	if suppressConfirm {
+		adpOpts = append(adpOpts, adapter.WithSuppressNodeConfirmation(true))
+	}
 	// A global policy applies to proxy-jump nodes, which do not have a task
 	// specific override. Explicit task credentials remain scoped to their target.
-	adpOpts = append(adpOpts, adapter.WithGlobalSessionAuth(adapter.SessionAuth{Remember: remember}))
+	adpOpts = append(adpOpts, adapter.WithForwardOptions(false), adapter.WithGlobalSessionAuth(adapter.SessionAuth{
+		Remember:                 remember,
+		SuppressNodeConfirmation: suppressConfirm,
+	}))
+	cliAbsKeys := o.absIdentityFiles()
+	if err := o.validateMultiHostStaticHostName(tasks); err != nil {
+		return nil, err
+	}
 	o.targetNodeIDs = make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		o.targetNodeIDs = append(o.targetNodeIDs, task.nodeID)
-		adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(task.nodeID, adapter.SessionAuth{
-			Password: task.pass, Passphrase: task.passphrase, KeyPath: task.keyPath, Remember: remember, OTP: o.OTP, ProxyJump: o.JumpHost,
-		}))
+		auth, err := o.buildTaskSessionAuth(task, cliAbsKeys, remember, suppressConfirm)
+		if err != nil {
+			return nil, err
+		}
+		adpOpts = append(adpOpts, adapter.WithSessionAuthOverride(task.nodeID, auth))
 	}
 
 	// Session Control Overrides (Tier 1)
-	sessionCtrlOpts, err := o.control.ToSessionControlOptions()
+	sessionCtrlOpts, err := o.toSessionControlOptions()
 	if err != nil {
 		return nil, err
 	}
 	if !sessionCtrlOpts.IsEmpty() {
+		if globalCtrl := sessionCtrlOpts.ConnectionWideOptions(); !globalCtrl.IsEmpty() {
+			adpOpts = append(adpOpts, adapter.WithGlobalSessionControl(globalCtrl))
+		}
 		for _, task := range tasks {
 			adpOpts = append(adpOpts, adapter.WithSessionControlOverride(task.nodeID, sessionCtrlOpts))
 		}
@@ -614,20 +748,85 @@ func (o *ExecOptions) buildAdapterOptions(tasks []execHostTask, cfg *config.Conf
 	} else if reg != nil {
 		adpOpts = append(adpOpts, adapter.WithCredentialSource(reg))
 	}
-	if remember {
+	if repo, isRepo := repository.(*config.Repository); !isRepo {
+		adpOpts = append(adpOpts, adapter.WithCredentialRecording(false), adapter.WithSuppressNodeConfirmation(true))
+	} else if remember {
 		adpOpts = append(adpOpts, enrollmentProbeOption())
 		if o.execution.enabled() || o.execution.noLoginSet {
 			for _, task := range tasks {
 				adpOpts = append(adpOpts, adapter.WithEnrollmentProbeExclusions(task.nodeID))
 			}
 		}
-		persistence, err := o.interaction.automaticPersistenceOptions(repository, cfg)
+		persistence, err := o.interaction.automaticPersistenceOptions(repo, cfg)
 		if err != nil {
 			return nil, err
 		}
 		adpOpts = append(adpOpts, persistence...)
 	}
 	return adpOpts, nil
+}
+
+func (o *ExecOptions) validateMultiHostStaticHostName(tasks []execHostTask) error {
+	if len(tasks) <= 1 {
+		return nil
+	}
+	staticHostName := o.staticHostNameOverride()
+	if staticHostName == "" {
+		return nil
+	}
+	distinctHosts := make(map[string]struct{}, len(tasks))
+	for _, task := range tasks {
+		h := strings.TrimSpace(task.originalHost)
+		if h == "" {
+			h = strings.TrimSpace(task.expandHost)
+		}
+		if h == "" {
+			h = strings.TrimSpace(task.host)
+		}
+		if h == "" {
+			h = strings.TrimSpace(task.nodeID)
+		}
+		distinctHosts[h] = struct{}{}
+	}
+	if len(distinctHosts) > 1 {
+		return fmt.Errorf("static HostName %q cannot be used with multiple distinct remote hosts; use %%h or omit -o HostName", staticHostName)
+	}
+	return nil
+}
+
+func (o *ExecOptions) buildTaskSessionAuth(task execHostTask, cliAbsKeys []string, remember, suppressConfirm bool) (adapter.SessionAuth, error) {
+	hostForExpansion := task.expandHost
+	if hostForExpansion == "" {
+		hostForExpansion = task.originalHost
+	}
+	if hostForExpansion == "" {
+		hostForExpansion = task.host
+	}
+	hostNameOverride, hostErr := o.effectiveHostNameForHost(hostForExpansion)
+	if hostErr != nil {
+		return adapter.SessionAuth{}, hostErr
+	}
+	taskKeys := cliAbsKeys
+	if task.keyPath != "" && (len(taskKeys) == 0 || taskKeys[0] != task.keyPath) {
+		taskKeys = append([]string{task.keyPath}, taskKeys...)
+	}
+	keyPath := task.keyPath
+	if keyPath == "" && len(taskKeys) > 0 {
+		keyPath = taskKeys[0]
+	}
+	return adapter.SessionAuth{
+		Password:                 task.pass,
+		Passphrase:               task.passphrase,
+		KeyPath:                  keyPath,
+		KeyPaths:                 taskKeys,
+		HostName:                 hostNameOverride,
+		OriginalHost:             task.originalHost,
+		CanonicalHost:            task.canonicalHost,
+		Remember:                 remember,
+		SuppressNodeConfirmation: suppressConfirm,
+		OTP:                      o.OTP,
+		ProxyJump:                o.JumpHost,
+	}, nil
 }
 
 func (o *ExecOptions) shouldRememberCredential(target string, cfg *config.Configuration) bool {
@@ -637,7 +836,8 @@ func (o *ExecOptions) shouldRememberCredential(target string, cfg *config.Config
 	return utils.ShouldRememberConfiguredCredential(utils.EffectiveRememberPolicy(o.Remember, cfg), target, cfg)
 }
 
-func (o *ExecOptions) getOrCreateNode(ctx context.Context, repository *config.Repository, target config.ConnectionTarget, addr utils.HostInfo) (string, bool, error) {
+func (o *ExecOptions) buildExecEnsureOptions(provider config.ConfigProvider, target config.ConnectionTarget, addr utils.HostInfo) config.EnsureNodeOptions {
+	o.syncIdentityFiles()
 	identityFile := addr.KeyPath
 	if identityFile == "" {
 		identityFile = o.IdentityFile
@@ -646,12 +846,19 @@ func (o *ExecOptions) getOrCreateNode(ctx context.Context, repository *config.Re
 	if alias == "" {
 		alias = o.Alias
 	}
-
 	sudoMode := models.SudoModeAuto
+	updateSudoMode := models.SudoModeNone
 	if o.Sudo {
 		sudoMode = models.SudoModeSudo
+		updateSudoMode = models.SudoModeSudo
 	}
-	res, err := repository.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	var snap *config.Configuration
+	if provider != nil {
+		snap = provider.Snapshot()
+	}
+	suppressConfirm := o.isExecNodeConfirmationSuppressed(snap, provider)
+	shouldRemember := o.Interactive && utils.EffectiveRememberPolicy(o.Remember, snap) == utils.RememberPolicyAlways
+	return config.EnsureNodeOptions{
 		Target:       target,
 		Password:     "",
 		IdentityFile: identityFile,
@@ -659,20 +866,16 @@ func (o *ExecOptions) getOrCreateNode(ctx context.Context, repository *config.Re
 		Alias:        alias,
 		SudoMode:     sudoMode,
 		SuPwd:        "",
-	})
-	if err != nil {
-		return "", false, err
+		ExistingUpdate: config.PendingNodeUpdate{
+			Enabled:      !suppressConfirm,
+			JumpHost:     o.JumpHost,
+			Alias:        alias,
+			SudoMode:     updateSudoMode,
+			RememberAuth: shouldRemember,
+			HasPassword:  addr.Password != "",
+			IdentityFile: identityFile,
+		},
 	}
-
-	if res.Created {
-		return res.NodeID, true, nil
-	}
-
-	updated, updateErr := o.updateNodeFromHostInfo(ctx, res.NodeID, repository, addr)
-	if updateErr != nil {
-		return "", false, updateErr
-	}
-	return res.NodeID, updated, nil
 }
 
 func (o *ExecOptions) isPlannedCommandMismatch(execCmd string, isScript bool) bool {
@@ -704,10 +907,8 @@ func (o *ExecOptions) executeTask(ctx context.Context, connector *ssh.Connector,
 	var outputOpts []ssh.RunOption
 
 	if o.OutDir != "" {
-		// 清洗主机名，防止路径穿越
-		safeHost := sanitizeHostForFilename(t.host)
-		logFile := filepath.Join(o.OutDir, safeHost+".log")
-		f, openErr := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		logFile := resolveTaskLogPath(o.OutDir, t)
+		f, openErr := fsx.OpenAppendRegular(logFile, 0o600)
 		if openErr != nil {
 			return fmt.Errorf("[%s] open log file %s failed: %w", t.host, logFile, openErr)
 		}
@@ -880,11 +1081,11 @@ func (o *ExecOptions) printTaskResult(ctx context.Context, t execHostTask, outpu
 		return writeExecResult(ctx, stdoutMu, o.stdoutWriter(), "%s\n", i18n.Tf("exec_result_success", map[string]any{"Host": t.host, "Output": output}))
 	}
 	if o.OutDir != "" {
-		safeHost := sanitizeHostForFilename(t.host)
-		message := fmt.Sprintf("[%s] Executed successfully (output saved to %s)", t.host, filepath.Join(o.OutDir, safeHost+".log"))
+		logFile := resolveTaskLogPath(o.OutDir, t)
+		message := fmt.Sprintf("[%s] Executed successfully (output saved to %s)", t.host, logFile)
 		if logger.ColorEnabled() {
 			hostPart := logger.Cyan(fmt.Sprintf("[%s] ", t.host))
-			successPart := logger.Green(fmt.Sprintf("Executed successfully (output saved to %s)", filepath.Join(o.OutDir, safeHost+".log")))
+			successPart := logger.Green(fmt.Sprintf("Executed successfully (output saved to %s)", logFile))
 			message = hostPart + successPart
 		}
 		return writeExecResult(ctx, stdoutMu, o.stdoutWriter(), "%s\n", message)
@@ -898,57 +1099,526 @@ func (o *ExecOptions) printTaskResult(ctx context.Context, t execHostTask, outpu
 	return writeExecResult(ctx, stdoutMu, o.stdoutWriter(), "%s\n", message)
 }
 
-// sanitizeHostForFilename 清洗主机名，防止路径穿越攻击。
-// 移除目录分隔符和 ".." 等危险字符，仅保留文件名安全字符。
+// sanitizeHostForFilename 清洗主机名，防止路径穿越、非法文件名与 Windows 保留设备名/NTFS ADS 问题。
 func sanitizeHostForFilename(host string) string {
-	// 取 base 防止含路径分隔符
-	host = filepath.Base(host)
-	// 替换不安全字符
-	host = strings.ReplaceAll(host, "..", "_")
-	if host == "." || host == "" {
-		host = "unknown_host"
+	safe := ssh.SanitizeFilenameComponent(host)
+	if strings.Trim(safe, "_") == "" {
+		return "unknown_host"
 	}
-	return host
+	return safe
 }
 
-func (o *ExecOptions) buildTasksFromTags(provider config.ConfigProvider) ([]execHostTask, error) {
+func resolveTaskLogPath(outDir string, t execHostTask) string {
+	name := t.outLogName
+	if name == "" {
+		name = sanitizeHostForFilename(t.host) + ".log"
+	}
+	return filepath.Join(outDir, name)
+}
+
+func disambiguatedTaskLogBase(base string, t execHostTask) string {
+	var candidate string
+	switch {
+	case t.nodeID != "":
+		candidate = sanitizeHostForFilename(t.nodeID)
+	case t.user != "" && t.port != 0:
+		candidate = sanitizeHostForFilename(fmt.Sprintf("%s@%s:%d", t.user, t.host, t.port))
+	case t.user != "":
+		candidate = sanitizeHostForFilename(fmt.Sprintf("%s@%s", t.user, t.host))
+	case t.port != 0:
+		candidate = sanitizeHostForFilename(fmt.Sprintf("%s:%d", t.host, t.port))
+	default:
+		candidate = base
+	}
+	if candidate == "" {
+		return base
+	}
+	return candidate
+}
+
+func assignExecTaskLogNames(tasks []execHostTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	baseNames := make([]string, len(tasks))
+	baseCounts := make(map[string]int, len(tasks))
+	for i, t := range tasks {
+		base := sanitizeHostForFilename(t.host)
+		baseNames[i] = base
+		baseCounts[strings.ToLower(base)]++
+	}
+
+	used := make(map[string]struct{}, len(tasks))
+	for i, base := range baseNames {
+		key := strings.ToLower(base)
+		if baseCounts[key] == 1 {
+			tasks[i].outLogName = base + ".log"
+			used[key] = struct{}{}
+		}
+	}
+
+	for i, t := range tasks {
+		if tasks[i].outLogName != "" {
+			continue
+		}
+		candidate := disambiguatedTaskLogBase(baseNames[i], t)
+		finalBase := candidate
+		if _, exists := used[strings.ToLower(finalBase)]; exists {
+			for n := 2; ; n++ {
+				numbered := fmt.Sprintf("%s_%d", candidate, n)
+				if _, taken := used[strings.ToLower(numbered)]; !taken {
+					finalBase = numbered
+					break
+				}
+			}
+		}
+		used[strings.ToLower(finalBase)] = struct{}{}
+		tasks[i].outLogName = finalBase + ".log"
+	}
+}
+
+func validateCLIProxyJumpSyntax(rawJump string) error {
+	if rawJump == "" {
+		return nil
+	}
+	if err := config.ValidateRawProxyJumpTokens(rawJump); err != nil {
+		return fmt.Errorf("invalid --jump (-J): %w", err)
+	}
+	if _, err := ssh.ParseOption(ssh.OptionProxyJump, rawJump, ssh.OptionSourceCLI); err != nil {
+		return fmt.Errorf("invalid --jump (-J): %w", err)
+	}
+	return nil
+}
+
+func (o *ExecOptions) validateSurvivingExecTasksJump(provider config.ConfigProvider, tasks []execHostTask) ([]execHostTask, []error, error) {
+	if provider == nil || !o.hasExcludeFlags() {
+		return tasks, nil, nil
+	}
+	proxyJump, hasProxyJump := o.effectiveTargetProxyJump()
+	if !hasProxyJump || ssh.IsDisabledProxyJump(proxyJump) {
+		return tasks, nil, nil
+	}
+	surviving := make([]execHostTask, 0, len(tasks))
+	var hostErrs []error
+	for _, t := range tasks {
+		if t.pendingTarget != nil {
+			if _, err := config.ResolveTarget(provider, *t.pendingTarget); err != nil {
+				if t.isTaggedTask {
+					return nil, nil, fmt.Errorf("prepare tagged node %q failed: %w", t.rawHost, err)
+				}
+				hostErrs = append(hostErrs, fmt.Errorf("[%s] %w", t.host, err))
+				continue
+			}
+		}
+		surviving = append(surviving, t)
+	}
+	return surviving, hostErrs, nil
+}
+
+func (o *ExecOptions) planTasksFromTags(ctx context.Context, provider config.ConfigProvider) ([]execHostTask, error) {
 	if err := o.ensureGeneralOptionsApplied(); err != nil {
 		return nil, err
 	}
-	var tasks []execHostTask
+	if err := validateCLIProxyJumpSyntax(o.JumpHost); err != nil {
+		return nil, err
+	}
+	o.syncIdentityFiles()
 	nodes := provider.GetNodesByTag(o.Tag)
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("%s", i18n.Tf("err_tag_empty", map[string]any{"Tag": o.Tag}))
 	}
-	for nodeID := range nodes {
-		_, hostObj, identity, resolveErr := provider.Resolve(nodeID)
-		if resolveErr != nil {
-			return nil, fmt.Errorf("resolve tagged node %q failed: %w", nodeID, resolveErr)
+	tasks := make([]execHostTask, 0, len(nodes))
+	userOverride := strings.TrimSpace(o.User)
+	keyPath := ""
+	if o.IdentityFile != "" {
+		keyPath = normalizeCLIIdentityPath(o.IdentityFile)
+	}
+	for _, nodeID := range slices.Sorted(maps.Keys(nodes)) {
+		task, err := o.planTaggedHostTask(ctx, provider, nodeID, userOverride, keyPath)
+		if err != nil {
+			return nil, err
 		}
-		password := identity.Password
-		if o.Password != "" {
-			password = o.Password
-		}
-		passphrase := o.Passphrase
-		keyPath := ""
-		if o.IdentityFile != "" {
-			keyPath = utils.ToAbsolutePath(o.IdentityFile)
-		}
-		tasks = append(tasks, execHostTask{
-			nodeID:     nodeID,
-			host:       hostObj.Address,
-			port:       hostObj.Port,
-			user:       identity.User,
-			pass:       password,
-			passphrase: passphrase,
-			keyPath:    keyPath,
-		})
+		tasks = append(tasks, task)
 	}
 	return tasks, nil
 }
 
-func (o *ExecOptions) buildTasksFromHosts(ctx context.Context, repository *config.Repository) ([]execHostTask, []error, error) {
+func (o *ExecOptions) resolveTaggedCredentials(
+	userOverride string,
+	identity models.Identity,
+	resolved config.ResolvedTarget,
+	hasResolved bool,
+) (effectiveUser, password string) {
+	effectiveUser = userOverride
+	if effectiveUser == "" {
+		if hasResolved && resolved.User != "" {
+			effectiveUser = resolved.User
+		} else {
+			effectiveUser = identity.User
+		}
+	}
+	if o.Password != "" {
+		password = o.Password
+	} else if effectiveUser == "" || effectiveUser == identity.User {
+		password = identity.Password
+	}
+	return effectiveUser, password
+}
+
+func resolveTaggedHostAndPort(
+	portOverride uint16,
+	nodeID, targetSelector string,
+	hostObj models.Host,
+	resolved config.ResolvedTarget,
+	hasResolved bool,
+) (taskHost string, taskPort uint16) {
+	taskPort = portOverride
+	if taskPort == 0 {
+		if hasResolved && resolved.Port > 0 {
+			taskPort = resolved.Port
+		} else {
+			taskPort = hostObj.Port
+		}
+	}
+	if taskPort == 0 {
+		taskPort = 22
+	}
+	taskHost = hostObj.Address
+	if targetSelector != nodeID {
+		taskHost = targetSelector
+	} else if hasResolved && strings.TrimSpace(resolved.Host) != "" {
+		taskHost = strings.TrimSpace(resolved.Host)
+	}
+	return taskHost, taskPort
+}
+
+func (o *ExecOptions) planTaggedHostTask(
+	ctx context.Context,
+	provider config.ConfigProvider,
+	nodeID, userOverride, keyPath string,
+) (execHostTask, error) {
+	_, hostObj, identity, resolveErr := provider.Resolve(nodeID)
+	if resolveErr != nil {
+		return execHostTask{}, fmt.Errorf("resolve tagged node %q failed: %w", nodeID, resolveErr)
+	}
+	proxyJump, hasProxyJump := o.effectiveTargetProxyJump()
+	target := config.ConnectionTarget{
+		Selector:     nodeID,
+		User:         userOverride,
+		HasUser:      o.User != "",
+		Port:         o.Port,
+		HasPort:      o.Port != 0,
+		ProxyJump:    proxyJump,
+		HasProxyJump: hasProxyJump,
+	}
+	probeTarget := target
+	if o.hasExcludeFlags() && hasProxyJump {
+		probeTarget.ProxyJump = "none"
+		probeTarget.HasProxyJump = true
+	}
+	target, resolved, hasResolved, originalHost, expandHost, cErr := o.resolveExecHostTargetWithHint(ctx, provider, probeTarget, true)
+	if cErr != nil {
+		return execHostTask{}, fmt.Errorf("canonicalize tagged host %q: %w", nodeID, cErr)
+	}
+	target.ProxyJump = proxyJump
+	target.HasProxyJump = hasProxyJump
+	effectiveUser, password := o.resolveTaggedCredentials(userOverride, identity, resolved, hasResolved)
+	hasOverrides := o.User != "" || o.Port != 0 || o.JumpHost != "" || target.Selector != nodeID
+	taskNodeID := nodeID
+	var pendingTarget *config.ConnectionTarget
+	var pendingAddr *utils.HostInfo
+	if hasOverrides {
+		if hasResolved {
+			if resolved.MatchedNodeID != "" {
+				taskNodeID = resolved.MatchedNodeID
+			} else if resolved.NodeID != "" {
+				taskNodeID = resolved.NodeID
+			}
+		}
+		targetCopy := target
+		addrCopy := utils.HostInfo{
+			Host:       target.Selector,
+			Port:       o.Port,
+			User:       userOverride,
+			Password:   password,
+			Alias:      o.Alias,
+			KeyPath:    o.IdentityFile,
+			Passphrase: o.Passphrase,
+		}
+		pendingTarget = &targetCopy
+		pendingAddr = &addrCopy
+	}
+	taskHost, taskPort := resolveTaggedHostAndPort(o.Port, nodeID, target.Selector, hostObj, resolved, hasResolved)
+	matchedNodeID, baseNodeID := resolved.MatchedNodeID, resolved.BaseNodeID
+	resolvedHost := resolved.Host
+	if !hasResolved {
+		baseNodeID = nodeID
+		if !hasOverrides {
+			matchedNodeID = nodeID
+		}
+		if resolvedHost == "" {
+			resolvedHost = config.StripHostBrackets(hostObj.Address)
+		}
+	}
+	return execHostTask{
+		nodeID:        taskNodeID,
+		matchedNodeID: matchedNodeID,
+		baseNodeID:    baseNodeID,
+		openSSHAlias:  resolved.OpenSSHAlias,
+		canonicalHost: resolved.CanonicalHost,
+		resolvedHost:  resolvedHost,
+		rawHost:       nodeID,
+		host:          taskHost,
+		originalHost:  originalHost,
+		expandHost:    expandHost,
+		port:          taskPort,
+		user:          effectiveUser,
+		pass:          password,
+		passphrase:    o.Passphrase,
+		keyPath:       keyPath,
+		pendingTarget: pendingTarget,
+		pendingAddr:   pendingAddr,
+		isTaggedTask:  true,
+	}, nil
+}
+
+func (o *ExecOptions) execTaskExcludeInfo(t execHostTask) utils.ExcludeTargetInfo {
+	hostForExpansion := t.expandHost
+	if hostForExpansion == "" {
+		hostForExpansion = t.originalHost
+	}
+	if hostForExpansion == "" {
+		hostForExpansion = t.host
+	}
+	var hostNameOverride string
+	if o != nil {
+		if v, err := o.effectiveHostNameForHost(hostForExpansion); err == nil {
+			hostNameOverride = v
+		}
+	}
+	return utils.BuildExcludeTargetInfo(utils.ExcludeTargetBuildInput{
+		NodeID:           t.nodeID,
+		MatchedNodeID:    t.matchedNodeID,
+		BaseNodeID:       t.baseNodeID,
+		OpenSSHAlias:     t.openSSHAlias,
+		CanonicalHost:    t.canonicalHost,
+		ResolvedHost:     t.resolvedHost,
+		User:             t.user,
+		Port:             t.port,
+		UnmanagedHosts:   []string{t.rawHost, t.host, t.originalHost},
+		HostNameOverride: hostNameOverride,
+	})
+}
+
+func isResolvedSavedNode(r config.ResolvedTarget) bool {
+	if strings.TrimSpace(r.Host) == "" {
+		return false
+	}
+	return (r.MatchedNodeID != "" && !config.IsOpenSSHNodeID(r.MatchedNodeID)) ||
+		(r.BaseNodeID != "" && !config.IsOpenSSHNodeID(r.BaseNodeID))
+}
+
+func resolveTargetOriginalAndExpandHosts(canonicalized bool, canonOriginalHost, selector string, resolved config.ResolvedTarget, hasResolved bool) (originalHost, expandHost string) {
+	if canonicalized {
+		return canonOriginalHost, canonOriginalHost
+	}
+	if hasResolved && isResolvedSavedNode(resolved) {
+		return "", strings.TrimSpace(resolved.Host)
+	}
+	originalHost = config.UnwrapOpenSSHSelector(selector)
+	if originalHost == "" && hasResolved && resolved.OpenSSHAlias != "" {
+		originalHost = resolved.OpenSSHAlias
+	}
+	return originalHost, originalHost
+}
+
+func (o *ExecOptions) resolveExecHostTarget(ctx context.Context, repository config.ConfigProvider, target config.ConnectionTarget) (config.ConnectionTarget, config.ResolvedTarget, bool, string, string, error) {
+	return o.resolveExecHostTargetWithHint(ctx, repository, target, false)
+}
+
+func (o *ExecOptions) resolveExecHostTargetWithHint(ctx context.Context, repository config.ConfigProvider, target config.ConnectionTarget, knownSavedNode bool) (config.ConnectionTarget, config.ResolvedTarget, bool, string, string, error) {
+	var (
+		matchedSavedNode  = knownSavedNode
+		canonicalized     bool
+		canonOriginalHost string
+		resolved          config.ResolvedTarget
+		hasResolved       bool
+	)
+	if repository != nil && strings.TrimSpace(target.Selector) != "" {
+		r, rErr := config.ResolveTarget(repository, target)
+		if rErr != nil {
+			if !errors.Is(rErr, config.ErrNodeNotFound) {
+				return target, resolved, hasResolved, "", "", rErr
+			}
+		} else {
+			resolved = r
+			hasResolved = true
+			matchedSavedNode = matchedSavedNode || isResolvedSavedNode(r)
+		}
+	}
+	if target.Selector != "" && !config.IsOpenSSHNodeID(target.Selector) {
+		canonRes, cErr := config.CanonicalizeHost(ctx, config.CanonicalizeInput{
+			Provider:         repository,
+			Host:             target.Selector,
+			RawCLIOptions:    o.control.Options,
+			CLIProxyJump:     o.effectiveCLIJumpHost(),
+			MatchedSavedNode: matchedSavedNode,
+			Resolver:         o.canonicalResolver,
+		})
+		if cErr != nil {
+			return target, resolved, hasResolved, "", "", cErr
+		}
+		if canonRes.Canonicalized {
+			canonicalized = true
+			canonOriginalHost = canonRes.OriginalHost
+			target.Selector = canonRes.CanonicalHost
+			target.OriginalHost = canonRes.OriginalHost
+			if repository != nil {
+				r, rErr := config.ResolveTarget(repository, target)
+				if rErr != nil {
+					if !errors.Is(rErr, config.ErrNodeNotFound) {
+						return target, resolved, hasResolved, "", "", rErr
+					}
+				} else {
+					resolved = r
+					hasResolved = true
+				}
+			}
+		}
+	}
+	originalHost, expandHost := resolveTargetOriginalAndExpandHosts(canonicalized, canonOriginalHost, target.Selector, resolved, hasResolved)
+	return target, resolved, hasResolved, originalHost, expandHost, nil
+}
+
+func (o *ExecOptions) resolveExecEntryCredentials(h utils.HostInfo, isBatchHosts bool) (user string, hasUser bool, port uint16, hasPort bool, password string) {
+	hasUser = o.User != "" || h.User != ""
+	hasPort = o.Port != 0 || h.Port != 0
+	if isBatchHosts {
+		user = h.User
+		if user == "" {
+			user = o.User
+		}
+		port = h.Port
+		if port == 0 {
+			port = o.Port
+		}
+	} else {
+		user = o.User
+		if user == "" {
+			user = h.User
+		}
+		port = o.Port
+		if port == 0 {
+			port = h.Port
+		}
+	}
+	if !isBatchHosts && o.User != "" && h.User != "" && strings.TrimSpace(o.User) != strings.TrimSpace(h.User) {
+		password = o.Password
+	} else {
+		password = h.Password
+		if password == "" {
+			password = o.Password
+		}
+	}
+	return user, hasUser, port, hasPort, password
+}
+
+func (o *ExecOptions) planSingleHostTask(ctx context.Context, repository config.ConfigProvider, h utils.HostInfo, isBatchHosts bool) (execHostTask, error) {
+	user, hasUser, port, hasPort, password := o.resolveExecEntryCredentials(h, isBatchHosts)
+	passphrase := h.Passphrase
+	if passphrase == "" {
+		passphrase = o.Passphrase
+	}
+	keyPath := h.KeyPath
+	if keyPath == "" {
+		keyPath = o.IdentityFile
+	}
+	alias := h.Alias
+	if alias == "" {
+		alias = o.Alias
+	}
+
+	rawHost := strings.TrimSpace(h.Host)
+	proxyJump, hasProxyJump := o.effectiveTargetProxyJump()
+	target := config.ConnectionTarget{
+		Selector:     rawHost,
+		User:         strings.TrimSpace(user),
+		HasUser:      hasUser,
+		Port:         port,
+		HasPort:      hasPort,
+		ProxyJump:    proxyJump,
+		HasProxyJump: hasProxyJump,
+	}
+	probeTarget := target
+	if o.hasExcludeFlags() && hasProxyJump {
+		probeTarget.ProxyJump = "none"
+		probeTarget.HasProxyJump = true
+	}
+	target, resolved, hasResolved, originalHost, expandHost, cErr := o.resolveExecHostTarget(ctx, repository, probeTarget)
+	if cErr != nil {
+		return execHostTask{}, cErr
+	}
+	target.ProxyJump = proxyJump
+	target.HasProxyJump = hasProxyJump
+	h.Host = target.Selector
+
+	targetCopy := target
+	addrCopy := utils.HostInfo{
+		Host:       h.Host,
+		Port:       port,
+		User:       user,
+		Password:   password,
+		Alias:      alias,
+		KeyPath:    keyPath,
+		Passphrase: passphrase,
+	}
+	taskUser := user
+	if taskUser == "" && hasResolved {
+		taskUser = resolved.User
+	}
+	taskPort := port
+	if taskPort == 0 && hasResolved {
+		taskPort = resolved.Port
+	}
+	if taskPort == 0 {
+		taskPort = 22
+	}
+	nodeID := ""
+	if hasResolved {
+		if resolved.MatchedNodeID != "" {
+			nodeID = resolved.MatchedNodeID
+		} else {
+			nodeID = resolved.NodeID
+		}
+	} else if taskUser != "" {
+		nodeID = config.FormatNodeID(taskUser, h.Host, taskPort)
+	}
+	return execHostTask{
+		nodeID:        nodeID,
+		matchedNodeID: resolved.MatchedNodeID,
+		baseNodeID:    resolved.BaseNodeID,
+		openSSHAlias:  resolved.OpenSSHAlias,
+		canonicalHost: resolved.CanonicalHost,
+		resolvedHost:  resolved.Host,
+		rawHost:       rawHost,
+		host:          h.Host,
+		originalHost:  originalHost,
+		expandHost:    expandHost,
+		port:          taskPort,
+		user:          taskUser,
+		pass:          password,
+		passphrase:    passphrase,
+		keyPath:       normalizeCLIIdentityPath(keyPath),
+		pendingTarget: &targetCopy,
+		pendingAddr:   &addrCopy,
+	}, nil
+}
+
+func (o *ExecOptions) planTasksFromHosts(ctx context.Context, repository config.ConfigProvider) ([]execHostTask, []error, error) {
 	if err := o.ensureGeneralOptionsApplied(); err != nil {
+		return nil, nil, err
+	}
+	if err := validateCLIProxyJumpSyntax(o.JumpHost); err != nil {
 		return nil, nil, err
 	}
 	var tasks []execHostTask
@@ -957,200 +1627,51 @@ func (o *ExecOptions) buildTasksFromHosts(ctx context.Context, repository *confi
 	if err != nil {
 		return nil, nil, err
 	}
+	isBatchHosts := o.HostFile != "" || len(hosts) > 1 || strings.Contains(o.Host, ",")
 	for _, h := range hosts {
-		hasUser := o.User != "" || h.User != ""
-		user := o.User
-		if user == "" {
-			user = h.User
-		}
-
-		hasPort := o.Port != 0 || h.Port != 0
-		port := o.Port
-		if port == 0 {
-			port = h.Port
-		}
-
-		password := h.Password
-		if password == "" {
-			password = o.Password
-		}
-		passphrase := h.Passphrase
-		if passphrase == "" {
-			passphrase = o.Passphrase
-		}
-		keyPath := h.KeyPath
-		if keyPath == "" {
-			keyPath = o.IdentityFile
-		}
-		alias := h.Alias
-		if alias == "" {
-			alias = o.Alias
-		}
-
-		target := config.ConnectionTarget{
-			Selector:     strings.TrimSpace(h.Host),
-			User:         strings.TrimSpace(user),
-			HasUser:      hasUser,
-			Port:         port,
-			HasPort:      hasPort,
-			ProxyJump:    o.JumpHost,
-			HasProxyJump: o.JumpHost != "",
-		}
-
-		addr := utils.HostInfo{
-			Host:       h.Host,
-			Port:       port,
-			User:       user,
-			Password:   password,
-			Alias:      alias,
-			KeyPath:    keyPath,
-			Passphrase: passphrase,
-		}
-		nodeID, _, err := o.getOrCreateNode(ctx, repository, target, addr)
-		if err != nil {
-			hostErrs = append(hostErrs, fmt.Errorf("[%s] %w", h.Host, err))
+		task, taskErr := o.planSingleHostTask(ctx, repository, h, isBatchHosts)
+		if taskErr != nil {
+			hostErrs = append(hostErrs, fmt.Errorf("[%s] %w", h.Host, taskErr))
 			continue
 		}
-		tasks = append(tasks, execHostTask{
-			nodeID:     nodeID,
-			host:       h.Host,
-			port:       port,
-			user:       user,
-			pass:       password,
-			passphrase: passphrase,
-			keyPath:    utils.ToAbsolutePath(keyPath),
-		})
+		tasks = append(tasks, task)
 	}
 	return tasks, hostErrs, nil
 }
 
-func appendExecAlias(slice []string, val string) ([]string, bool) {
-	if val == "" {
-		return slice, false
-	}
-	for _, item := range slice {
-		if item == val {
-			return slice, false
+func (o *ExecOptions) withPendingExecTasks(
+	ctx context.Context,
+	provider config.ConfigProvider,
+	tasks []execHostTask,
+	fn func(materialized []execHostTask, leases []config.PendingLease, hostErrs []error) error,
+) error {
+	var step func(idx int, accTasks []execHostTask, accLeases []config.PendingLease, accErrs []error) error
+	step = func(idx int, accTasks []execHostTask, accLeases []config.PendingLease, accErrs []error) error {
+		if idx >= len(tasks) {
+			return fn(accTasks, accLeases, accErrs)
 		}
-	}
-	return append(slice, val), true
-}
-
-func (o *ExecOptions) updateNodeFromHostInfo(ctx context.Context, nodeID string, repository *config.Repository, addr utils.HostInfo) (bool, error) {
-	if strings.HasPrefix(nodeID, config.OpenSSHNodePrefix) {
-		if o.JumpHost != "" {
-			if _, err := repository.ResolveProxyJumpChain(o.JumpHost); err != nil {
-				return false, fmt.Errorf("resolve exec proxy jump %q failed: %w", o.JumpHost, err)
-			}
+		t := tasks[idx]
+		if t.pendingTarget == nil || t.pendingAddr == nil {
+			return step(idx+1, append(accTasks, t), append(accLeases, nil), accErrs)
 		}
-		return false, nil
-	}
-	view := repository.View()
-	ref, ok := view.NodeRefs[nodeID]
-	if !ok {
-		return false, fmt.Errorf("resolve exec node %q reference: %w", nodeID, config.ErrNodeNotFound)
-	}
-	node, host, identity, err := repository.Resolve(nodeID)
-	if err != nil {
-		return false, fmt.Errorf("resolve exec node %q for update failed: %w", nodeID, err)
-	}
-	updated := false
-	shouldRemember := o.Interactive && utils.EffectiveRememberPolicy(o.Remember, repository.Snapshot()) == utils.RememberPolicyAlways
-	if shouldRemember {
-		updated = o.updateIdentity(&identity, addr) || updated
-		updated = o.updateNodeSudo(&node) || updated
-	}
-	updated = o.updateNodeAlias(nodeID, &node, addr.Alias, repository) || updated
-
-	if o.JumpHost != "" {
-		jumpHost, jumpErr := repository.ResolveProxyJumpChain(o.JumpHost)
-		if jumpErr != nil {
-			return false, fmt.Errorf("resolve exec proxy jump %q failed: %w", o.JumpHost, jumpErr)
+		req := o.buildExecEnsureOptions(provider, *t.pendingTarget, *t.pendingAddr)
+		entered := false
+		prepErr := config.WithPendingNode(ctx, provider, req, func(lease config.PendingLease) error {
+			entered = true
+			t.nodeID = lease.NodeID()
+			t.pendingTarget = nil
+			t.pendingAddr = nil
+			return step(idx+1, append(accTasks, t), append(accLeases, lease), accErrs)
+		})
+		if entered {
+			return prepErr
 		}
-		if jumpHost != "" && jumpHost != node.ProxyJump {
-			node.ProxyJump = jumpHost
-			updated = true
+		if t.isTaggedTask {
+			return fmt.Errorf("prepare tagged node %q failed: %w", t.rawHost, prepErr)
 		}
+		return step(idx+1, accTasks, accLeases, append(accErrs, fmt.Errorf("[%s] %w", t.host, prepErr)))
 	}
-
-	if updated {
-		if err := repository.ReplaceNodeAtRefContext(ctx, ref, nodeID, node, host, identity); err != nil {
-			return false, fmt.Errorf("update exec node %q failed: %w", nodeID, err)
-		}
-	}
-
-	return updated, nil
-}
-
-// updateIdentity updates identity credentials and returns true if changed
-func (o *ExecOptions) updateIdentity(identity *models.Identity, addr utils.HostInfo) bool {
-	updated := false
-
-	if addr.Password != "" {
-		// Secret persistence is handled by adapter + credential.Service after
-		// store write/readback/CAS. Do not copy it into the configuration.
-		if identity.AuthType != "password" {
-			identity.AuthType = "password"
-			updated = true
-		}
-	} else if addr.KeyPath != "" {
-		absKeyPath := utils.ToAbsolutePath(addr.KeyPath)
-		if identity.KeyPath != absKeyPath || identity.AuthType != "key" {
-			identity.KeyPath = absKeyPath
-			identity.AuthType = "key"
-			updated = true
-		}
-	}
-
-	return updated
-}
-
-// updateNodeAlias updates node alias and returns true if changed
-func (o *ExecOptions) updateNodeAlias(nodeID string, node *models.Node, alias string, provider config.ConfigProvider) bool {
-	if alias == "" {
-		return false
-	}
-	// 检查别名是否已被其他节点使用
-	if existingNode := provider.FindAlias(alias); existingNode != "" && existingNode != nodeID {
-		return false
-	}
-	aliases, changed := appendExecAlias(node.Alias, alias)
-	if changed {
-		node.Alias = aliases
-	}
-	return changed
-}
-
-// updateNodeSudo updates sudo settings and returns true if changed
-func (o *ExecOptions) updateNodeSudo(node *models.Node) bool {
-	updated := false
-
-	sudoMode := models.SudoModeNone
-	if o.Sudo {
-		sudoMode = models.SudoModeSudo
-	}
-
-	if sudoMode != models.SudoModeNone && node.SudoMode != sudoMode {
-		node.SudoMode = sudoMode
-		updated = true
-	}
-
-	return updated
-}
-
-// putConfiguredNodeContext is retained for SCP's shared node preparation
-// path. It accepts only Repository and chooses a create-only or exact-ref
-// replacement transaction; there is deliberately no Provider fallback.
-func putConfiguredNodeContext(ctx context.Context, provider config.ConfigProvider, nodeID string, node models.Node, host models.Host, identity models.Identity) error {
-	repository, ok := provider.(*config.Repository)
-	if !ok {
-		return fmt.Errorf("configuration mutation requires repository")
-	}
-	if ref, exists := repository.View().NodeRefs[nodeID]; exists {
-		return repository.ReplaceNodeAtRefContext(ctx, ref, nodeID, node, host, identity)
-	}
-	_, err := repository.CreateNodeContext(ctx, nodeID, node, host, identity)
-	return err
+	return step(0, make([]execHostTask, 0, len(tasks)), make([]config.PendingLease, 0, len(tasks)), nil)
 }
 
 type connectorCloser interface {

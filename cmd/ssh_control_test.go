@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/wentf9/xops-cli/cmd/utils"
 	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/core/testutil/sshfixture"
 	"github.com/wentf9/xops-cli/pkg/adapter"
@@ -838,6 +840,164 @@ func TestControl_Proxy_DeferredInterpreterValidationBeforeDial(t *testing.T) {
 	}
 }
 
+func TestControl_Proxy_StdioForward(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockPath, targetAddr := setupControlProxySessionFixture(ctx, t)
+
+	bannerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen for bannerLn failed: %v", err)
+	}
+	defer func() { _ = bannerLn.Close() }()
+	bannerAddr := bannerLn.Addr().String()
+
+	go func() {
+		for {
+			conn, bErr := bannerLn.Accept()
+			if bErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.WriteString(c, "BANNER_FROM_DEST\n")
+			}(conn)
+		}
+	}()
+
+	stdout, stderr, err := runControlProxyTestCommandWithStdin(
+		ctx, t,
+		[]string{"-O", "proxy", "-S", sockPath, "-W", bannerAddr, targetAddr},
+		strings.NewReader(""),
+		false,
+	)
+	if err != nil {
+		t.Fatalf("-O proxy -W failed: %v, stderr: %q", err, stderr)
+	}
+	if !strings.Contains(stdout, "BANNER_FROM_DEST\n") {
+		t.Fatalf("expected banner in stdout, got: %q", stdout)
+	}
+}
+
+func TestControl_Proxy_LocalForwardLifecycleAndTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sockPath, targetAddr := setupControlProxySessionFixture(ctx, t)
+
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen for backend failed: %v", err)
+	}
+	defer func() { _ = backendLn.Close() }()
+	backendAddr := backendLn.Addr().String()
+
+	go func() {
+		for {
+			conn, acceptErr := backendLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+
+	// 1. Verify -O proxy with -L <fwdAddr>:<backend> -N starts local forward listener
+	// over control proxy session, successfully proxies traffic, and tears down cleanly when ctx is canceled.
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen for free port failed: %v", err)
+	}
+	fwdPort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+	localFwdSpec := fmt.Sprintf("127.0.0.1:%d:%s", fwdPort, backendAddr)
+	localFwdAddr := fmt.Sprintf("127.0.0.1:%d", fwdPort)
+
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	defer proxyCancel()
+
+	type proxyResult struct {
+		stdout string
+		stderr string
+		err    error
+	}
+	resCh := make(chan proxyResult, 1)
+	go func() {
+		out, serr, pErr := runControlProxyTestCommand(
+			proxyCtx, t,
+			[]string{"-O", "proxy", "-S", sockPath, "-L", localFwdSpec, "-N", targetAddr},
+		)
+		resCh <- proxyResult{stdout: out, stderr: serr, err: pErr}
+	}()
+
+	var fwdConn net.Conn
+	dialDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dialDeadline) {
+		c, dErr := net.DialTimeout("tcp", localFwdAddr, 100*time.Millisecond)
+		if dErr == nil {
+			fwdConn = c
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fwdConn == nil {
+		t.Fatalf("failed to connect to local forward listener at %s", localFwdAddr)
+	}
+	defer func() { _ = fwdConn.Close() }()
+
+	payload := []byte("ping local forward over proxy\n")
+	if _, err := fwdConn.Write(payload); err != nil {
+		t.Fatalf("write to fwdConn failed: %v", err)
+	}
+	reply := make([]byte, len(payload))
+	if _, err := io.ReadFull(fwdConn, reply); err != nil {
+		t.Fatalf("read from fwdConn failed: %v", err)
+	}
+	if string(reply) != string(payload) {
+		t.Fatalf("got reply %q, want %q", string(reply), string(payload))
+	}
+	_ = fwdConn.Close()
+
+	// Cancel proxyCtx and ensure clean teardown.
+	proxyCancel()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("expected nil error on clean teardown, got: %v (stderr: %q)", res.err, res.stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for proxy tunnel session to tear down after ctx cancel")
+	}
+
+	// 2. Verify -O proxy with -L 127.0.0.1:0:<backend> -N starts ephemeral listener and tears down cleanly.
+	proxyCtx0, proxyCancel0 := context.WithCancel(ctx)
+	resCh0 := make(chan proxyResult, 1)
+	go func() {
+		out, serr, pErr := runControlProxyTestCommand(
+			proxyCtx0, t,
+			[]string{"-O", "proxy", "-S", sockPath, "-L", "127.0.0.1:0:" + backendAddr, "-N", targetAddr},
+		)
+		resCh0 <- proxyResult{stdout: out, stderr: serr, err: pErr}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	proxyCancel0()
+
+	select {
+	case res := <-resCh0:
+		if res.err != nil {
+			t.Fatalf("expected nil error on clean teardown of :0 forward, got: %v (stderr: %q)", res.err, res.stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for proxy :0 tunnel session to tear down after ctx cancel")
+	}
+}
+
 func TestProgrammaticGeneralOptions_AppliedWithoutComplete(t *testing.T) {
 	// 1. Programmatic SshOptions (without Complete) applies -o Port/User/IdentityFile/ProxyJump,
 	// while explicit struct fields take precedence over -o options.
@@ -1030,4 +1190,520 @@ func TestDisableSessionControlForParentPreservesNonMuxOptions(t *testing.T) {
 	if parentClientCfg.Options.ControlPath() != "none" || parentClientCfg.Options.ControlMaster() != ssh.ControlMasterNo {
 		t.Fatalf("expected ControlPath=none and ControlMaster=no in -f parent Options, got %+v", parentClientCfg.Options.ControlConfig())
 	}
+}
+
+func TestSshCompleteSkipsStdinSecretsForBgChildAndNonProxyControlCommands(t *testing.T) {
+	runCompleteWithOpenPipeStdin := func(t *testing.T, args []string, configure func(*SshOptions)) (*SshOptions, error) {
+		t.Helper()
+		origStdin := os.Stdin
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		os.Stdin = r
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = r.Close()
+			_ = w.Close()
+		})
+
+		opts := NewSshOptions()
+		if configure != nil {
+			configure(opts)
+		}
+		sshCmd := newCmdSshWithOptions(opts)
+		if err := sshCmd.Flags().Parse(args); err != nil {
+			t.Fatalf("Parse(%v): %v", args, err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- opts.Complete(sshCmd, sshCmd.Flags().Args())
+		}()
+
+		select {
+		case err := <-done:
+			return opts, err
+		case <-time.After(1 * time.Second):
+			_ = w.Close()
+			t.Fatalf("Complete(%v) blocked trying to read open stdin pipe", args)
+			return nil, nil
+		}
+	}
+
+	t.Run("bg child skips stdin secret flags", func(t *testing.T) {
+		opts, err := runCompleteWithOpenPipeStdin(t, []string{"--password-stdin", "--passphrase-stdin", "--otp-stdin", "example.com"}, func(o *SshOptions) {
+			o.bgChildMode = true
+		})
+		if err != nil {
+			t.Fatalf("Complete(bg child) failed: %v", err)
+		}
+		if opts.PasswordStdin || opts.PassphraseStdin || opts.OTPStdin {
+			t.Fatalf("expected stdin secret flags cleared in bg child, got pwd=%v pp=%v otp=%v",
+				opts.PasswordStdin, opts.PassphraseStdin, opts.OTPStdin)
+		}
+	})
+
+	t.Run("-O proxy-stream skips stdin secret flags", func(t *testing.T) {
+		opts, err := runCompleteWithOpenPipeStdin(t, []string{"-O", "proxy-stream", "-S", "/tmp/test.sock", "--password-stdin", "example.com"}, nil)
+		if err != nil {
+			t.Fatalf("Complete(-O proxy-stream) failed: %v", err)
+		}
+		if opts.PasswordStdin {
+			t.Fatal("expected PasswordStdin cleared for -O proxy-stream")
+		}
+	})
+
+	t.Run("-O check skips stdin secret flags", func(t *testing.T) {
+		opts, err := runCompleteWithOpenPipeStdin(t, []string{"-O", "check", "-S", "/tmp/test.sock", "--passphrase-stdin", "example.com"}, nil)
+		if err != nil {
+			t.Fatalf("Complete(-O check) failed: %v", err)
+		}
+		if opts.PassphraseStdin {
+			t.Fatal("expected PassphraseStdin cleared for -O check")
+		}
+	})
+}
+
+func TestControlCommandsWrapValidationAndCompleteErrorsWithExit255AndUnwrap(t *testing.T) {
+	assertControlExit255Unwraps := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected non-nil error")
+		}
+		var ctlErr *ControlExitError
+		if !errors.As(err, &ctlErr) {
+			t.Fatalf("expected *ControlExitError, got %T (%v)", err, err)
+		}
+		if ctlErr.ExitCode() != 255 {
+			t.Fatalf("expected ExitCode 255, got %d (%v)", ctlErr.ExitCode(), err)
+		}
+		underlying := ctlErr.Unwrap()
+		if underlying == nil {
+			t.Fatalf("expected non-nil Unwrap() on ControlExitError: %+v", ctlErr)
+		}
+		if !errors.Is(err, underlying) {
+			t.Fatalf("expected errors.Is(err, err.Unwrap()) to be true for %v", err)
+		}
+	}
+
+	t.Run("-O check ApplyGeneralOptions in Complete wraps 255", func(t *testing.T) {
+		opts := NewSshOptions()
+		c := newCmdSshWithOptions(opts)
+		if err := c.Flags().Parse([]string{"-O", "check", "-S", "/tmp/test.sock", "-o", "InvalidOptionWithoutEquals", "example.com"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		assertControlExit255Unwraps(t, opts.Complete(c, c.Flags().Args()))
+	})
+
+	t.Run("-O check validateCommonSSHBaseOptions wraps 255", func(t *testing.T) {
+		opts := NewSshOptions()
+		c := newCmdSshWithOptions(opts)
+		if err := c.Flags().Parse([]string{"-O", "check", "-S", "/tmp/test.sock", "--remember", "invalid", "example.com"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if err := opts.Complete(c, c.Flags().Args()); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		assertControlExit255Unwraps(t, opts.Validate())
+	})
+
+	t.Run("-O proxy validateCommonSSHBaseOptions wraps 255", func(t *testing.T) {
+		opts := NewSshOptions()
+		c := newCmdSshWithOptions(opts)
+		if err := c.Flags().Parse([]string{"-O", "proxy", "-S", "/tmp/test.sock", "--remember", "invalid", "example.com"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if err := opts.Complete(c, c.Flags().Args()); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		assertControlExit255Unwraps(t, opts.Validate())
+	})
+
+	t.Run("-O proxy prepareCommandPlan wraps 255", func(t *testing.T) {
+		opts := NewSshOptions()
+		c := newCmdSshWithOptions(opts)
+		if err := c.Flags().Parse([]string{"-O", "proxy", "-S", "/tmp/test.sock", "--interpreter", "invalid-shell", "example.com", "id"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if err := opts.Complete(c, c.Flags().Args()); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+		assertControlExit255Unwraps(t, opts.Validate())
+	})
+
+	t.Run("-O proxy readSecretsFromStdin wraps 255", func(t *testing.T) {
+		origStdin := os.Stdin
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		_ = w.Close()
+		os.Stdin = r
+		t.Cleanup(func() {
+			os.Stdin = origStdin
+			_ = r.Close()
+		})
+
+		opts := NewSshOptions()
+		c := newCmdSshWithOptions(opts)
+		if err := c.Flags().Parse([]string{"-O", "proxy", "-S", "/tmp/test.sock", "--password-stdin", "example.com"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		assertControlExit255Unwraps(t, opts.Complete(c, c.Flags().Args()))
+	})
+}
+
+func TestBuildControlProxyClientConfigStripsProxyCommandPreservesRemoteCommandAndSetEnv(t *testing.T) {
+	cfg := config.NewProviderWithoutOpenSSH(nil).Snapshot()
+	cfg.Hosts.Set("h-1", models.Host{Address: "10.55.66.77", Port: 22})
+	cfg.Identities.Set("id-1", models.Identity{User: "cfguser", AuthType: "password", Password: "pw"})
+	cfg.Nodes.Set("node-1", models.Node{HostRef: "h-1", IdentityRef: "id-1"})
+	provider := config.NewProviderWithoutOpenSSH(cfg)
+
+	targetCtx := ssh.TargetContext{
+		Host: "10.55.66.77",
+		Port: 22,
+		User: "cfguser",
+	}
+
+	t.Run("saved node strips ProxyCommand and keeps RemoteCommand and SetEnv", func(t *testing.T) {
+		proxyOpts := &SshOptions{
+			control: SSHControlFlags{
+				Options: []string{"ProxyCommand=nc %h %p", "RemoteCommand=uptime", "SetEnv=FOO=bar"},
+			},
+		}
+		clientCfg, _ := buildControlProxyClientConfig(targetCtx, provider, "node-1", proxyOpts)
+		if clientCfg == nil || clientCfg.Options == nil {
+			t.Fatalf("expected non-nil clientCfg and Options, got %+v", clientCfg)
+		}
+		if active := clientCfg.Options.ActiveProxyCommand(); active != "" {
+			t.Fatalf("expected ProxyCommand stripped for proxy mode, got ActiveProxyCommand=%q", active)
+		}
+		if gotRC := clientCfg.Options.RemoteCommand(); gotRC != "uptime" {
+			t.Fatalf("expected RemoteCommand=%q, got %q", "uptime", gotRC)
+		}
+		if gotEnv := clientCfg.Options.SetEnvDirectives(); !slices.Equal(gotEnv, []string{"FOO=bar"}) {
+			t.Fatalf("expected SetEnvDirectives=[FOO=bar], got %v", gotEnv)
+		}
+	})
+
+	t.Run("ad-hoc target with -l override strips Tier 3 ProxyCommand, keeps Tier 3 RemoteCommand/SetEnv, and blocks Tier 2 leak", func(t *testing.T) {
+		cfgTier3 := config.NewProviderWithoutOpenSSH(nil).Snapshot()
+		cfgTier3.SSHOptions = ssh.MustOptions("ProxyCommand", "nc %h %p", "RemoteCommand", "whoami", "SetEnv", "BAZ=qux")
+		cfgTier3.Hosts.Set("h-1", models.Host{Address: "10.55.66.77", Port: 22})
+		cfgTier3.Identities.Set("id-1", models.Identity{User: "cfguser", AuthType: "password", Password: "pw"})
+		cfgTier3.Nodes.Set("node-1", models.Node{
+			HostRef:     "h-1",
+			IdentityRef: "id-1",
+			SSHOptions:  ssh.MustOptions("RemoteCommand", "node1-only", "SessionType", "none", "ForwardAgent", "yes"),
+		})
+		provTier3 := config.NewProviderWithoutOpenSSH(cfgTier3)
+
+		targetCtxOverride := ssh.TargetContext{
+			Host:         "10.55.66.77",
+			Port:         22,
+			User:         "overrideuser",
+			OriginalHost: "node-1",
+		}
+		proxyOpts := &SshOptions{
+			Host: "node-1",
+			User: "overrideuser",
+			Target: config.ConnectionTarget{
+				Selector: "node-1",
+				User:     "overrideuser",
+				HasUser:  true,
+			},
+		}
+		clientCfg, _ := buildControlProxyClientConfig(targetCtxOverride, provTier3, "", proxyOpts)
+		if clientCfg == nil || clientCfg.Options == nil {
+			t.Fatalf("expected non-nil clientCfg and Options, got %+v", clientCfg)
+		}
+		if clientCfg.User != "overrideuser" {
+			t.Fatalf("expected -l overrideuser preserved, got %q", clientCfg.User)
+		}
+		if active := clientCfg.Options.ActiveProxyCommand(); active != "" {
+			t.Fatalf("expected Tier 3 ProxyCommand stripped for ad-hoc proxy mode, got ActiveProxyCommand=%q", active)
+		}
+		if gotRC := clientCfg.Options.RemoteCommand(); gotRC != "whoami" {
+			t.Fatalf("expected Tier 3 RemoteCommand=%q (no node-1 Tier 2 leak), got %q", "whoami", gotRC)
+		}
+		if gotEnv := clientCfg.Options.SetEnvDirectives(); !slices.Equal(gotEnv, []string{"BAZ=qux"}) {
+			t.Fatalf("expected SetEnvDirectives=[BAZ=qux], got %v", gotEnv)
+		}
+		if clientCfg.Options.SessionType() == ssh.SessionTypeNone {
+			t.Fatal("leaked node-1 Tier 2 SessionType=none onto -l overrideuser target")
+		}
+		if fa := clientCfg.Options.ForwardAgent(); fa != "" {
+			t.Fatalf("leaked node-1 Tier 2 ForwardAgent=%q onto -l overrideuser target", fa)
+		}
+	})
+}
+
+func TestExecuteProxyStreamOpenPipeStdinStdoutDone(t *testing.T) {
+	sockPath, ln := createTestMuxMasterServer(t)
+	const greeting = "hello-from-mux-master\n"
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				pktType, _, err := ssh.ReadMuxPacket(c)
+				if err != nil || pktType != ssh.MUX_MSG_HELLO {
+					return
+				}
+				_ = ssh.WriteMuxPacket(c, ssh.MUX_MSG_HELLO, ssh.EncodeMuxHello(ssh.MuxProtoVersion, nil))
+				msgType, payload, err := ssh.ReadMuxPacket(c)
+				if err != nil || msgType != ssh.MUX_C_PROXY {
+					return
+				}
+				reqID, _ := ssh.DecodeMuxRequestID(payload)
+				_ = ssh.WriteMuxPacket(c, ssh.MUX_S_PROXY, ssh.EncodeMuxClientRequestID(reqID))
+				_, _ = io.WriteString(c, greeting)
+			}(conn)
+		}
+	}()
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+	}()
+
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- executeProxyStream(ctx, sockPath, controlStreams{
+			Stdin:  stdinR,
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("executeProxyStream(stdoutDone) unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("executeProxyStream(stdoutDone) hung with open pipe stdin")
+	}
+	if stdout.String() != greeting {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), greeting)
+	}
+
+	// Verify caller's pipe FD is still open and no leaked goroutine steals bytes from stdinR.
+	if _, err := stdinW.Write([]byte("X")); err != nil {
+		t.Fatalf("caller stdinW closed unexpectedly: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(stdinR, buf); err != nil || buf[0] != 'X' {
+		t.Fatalf("caller stdinR damaged or stolen by leaked goroutine: buf=%q err=%v", buf, err)
+	}
+}
+
+func TestExecuteProxyStreamOpenPipeStdinCancel(t *testing.T) {
+	sockPath, ln := createTestMuxMasterServer(t)
+	serverRelease := make(chan struct{})
+	defer close(serverRelease)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				pktType, _, err := ssh.ReadMuxPacket(c)
+				if err != nil || pktType != ssh.MUX_MSG_HELLO {
+					return
+				}
+				_ = ssh.WriteMuxPacket(c, ssh.MUX_MSG_HELLO, ssh.EncodeMuxHello(ssh.MuxProtoVersion, nil))
+				msgType, payload, err := ssh.ReadMuxPacket(c)
+				if err != nil || msgType != ssh.MUX_C_PROXY {
+					return
+				}
+				reqID, _ := ssh.DecodeMuxRequestID(payload)
+				_ = ssh.WriteMuxPacket(c, ssh.MUX_S_PROXY, ssh.EncodeMuxClientRequestID(reqID))
+				<-serverRelease
+			}(conn)
+		}
+	}()
+
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+
+	var stdout, stderr bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- executeProxyStream(ctx, sockPath, controlStreams{
+			Stdin:  stdinR,
+			Stdout: &stdout,
+			Stderr: &stderr,
+		})
+	}()
+
+	var streamErr error
+	select {
+	case streamErr = <-errCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executeProxyStream(cancel) hung with open pipe stdin")
+	}
+	if streamErr == nil {
+		t.Fatal("expected error on ctx cancellation")
+	}
+	var ctlErr *ControlExitError
+	if !errors.As(streamErr, &ctlErr) || ctlErr.ExitCode() != 255 {
+		t.Fatalf("expected *ControlExitError(255), got %T (%v)", streamErr, streamErr)
+	}
+	if !errors.Is(streamErr, context.Canceled) {
+		t.Fatalf("expected errors.Is(err, context.Canceled), got %v", streamErr)
+	}
+
+	if _, err := stdinW.Write([]byte("Y")); err != nil {
+		t.Fatalf("caller stdinW closed unexpectedly after cancel: %v", err)
+	}
+	buf := make([]byte, 1)
+	if _, err := io.ReadFull(stdinR, buf); err != nil || buf[0] != 'Y' {
+		t.Fatalf("caller stdinR damaged or stolen after cancel: buf=%q err=%v", buf, err)
+	}
+}
+
+func TestLoadReadOnlyControlProviderBrokenOpenSSHConfigPreservesSavedAndFailsClosedOnOpenSSH(t *testing.T) {
+	home := setupTestEnvironment(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(.ssh): %v", err)
+	}
+	// Empty Host directive fails strict OpenSSH parsing.
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte("Host\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(.ssh/config): %v", err)
+	}
+
+	cfg := config.NewProviderWithoutOpenSSH(nil).Snapshot()
+	cfg.SchemaVersion = 2
+	cfg.Hosts.Set("h-saved", models.Host{Address: "10.99.0.10", Port: 22})
+	cfg.Identities.Set("id-saved", models.Identity{User: "ops", AuthType: "auto"})
+	cfg.Nodes.Set("saved-node", models.Node{HostRef: "h-saved", IdentityRef: "id-saved"})
+
+	path, key, err := utils.GetConfigFilePath()
+	if err != nil {
+		t.Fatalf("GetConfigFilePath: %v", err)
+	}
+	if err := config.NewDefaultStore(path, key).Save(cfg); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	provider, err := loadReadOnlyControlProvider()
+	if err != nil {
+		t.Fatalf("loadReadOnlyControlProvider unexpected error: %v", err)
+	}
+	if _, _, _, err := provider.Resolve("saved-node"); err != nil {
+		t.Fatalf("expected saved node lookup to keep working when ~/.ssh/config is broken, got: %v", err)
+	}
+	if _, err := config.ResolveTarget(provider, config.ConnectionTarget{Selector: "unmatched-host"}); err == nil {
+		t.Fatal("expected unmatched target resolution to fail closed on broken ~/.ssh/config")
+	}
+}
+
+func TestControlContextCanceledExits255_AndProxyFallbackLookupViaRealControlTarget(t *testing.T) {
+	t.Run("resolveControlContext canceled ctx returns ControlExitError 255", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		o := NewSshOptions()
+		o.control.CtlCmd = "check"
+		_, _, _, _, err := resolveControlContext(ctx, o, &bytes.Buffer{})
+		var ctlErr *ControlExitError
+		if !errors.As(err, &ctlErr) || ctlErr.Code != 255 {
+			t.Fatalf("canceled resolveControlContext err = %v, want *ControlExitError{Code: 255}", err)
+		}
+	})
+
+	t.Run("resolveControlProxyFallbackLookup isolates overridden saved node and preserves openssh namespace", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		sshCfgPath := filepath.Join(home, "ssh_config")
+		if err := os.WriteFile(sshCfgPath, []byte(strings.Join([]string{
+			"Host web",
+			"  HostName 10.55.66.77",
+			"  User other",
+		}, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parser, err := config.NewOpenSSHParserFromPath(sshCfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.NewProviderWithoutOpenSSH(nil).Snapshot()
+		cfg.Hosts.Set("10.55.66.77:22", models.Host{Address: "10.55.66.77", Port: 22})
+		cfg.Identities.Set("ops@10.55.66.77", models.Identity{User: "ops", AuthType: "auto"})
+		cfg.Nodes.Set("node-1", models.Node{HostRef: "10.55.66.77:22", IdentityRef: "ops@10.55.66.77"})
+		provider := config.NewProviderWithOpenSSHParser(cfg, parser)
+
+		// 1. Saved node with -l overrideuser uses its ad-hoc derived NodeID (matching dial-plane
+		// WithPendingNode) instead of collapsing back to saved node-1 (which would leak Tier-2 options)
+		// or into the openssh: virtual namespace.
+		oSaved := NewSshOptions()
+		oSaved.User = "overrideuser"
+		oSaved.Host = "node-1"
+		oSaved.Target = config.ConnectionTarget{
+			Selector: "node-1",
+			User:     "overrideuser",
+			HasUser:  true,
+		}
+		tSaved, err := controlTarget(oSaved, provider, "")
+		if err != nil {
+			t.Fatalf("controlTarget(saved): %v", err)
+		}
+		if got := resolveControlProxyFallbackLookup(tSaved, provider, oSaved); got != "overrideuser@10.55.66.77:22" {
+			t.Fatalf("saved node -l override fallbackLookup = %q, want %q (target=%+v)", got, "overrideuser@10.55.66.77:22", tSaved)
+		}
+
+		// 1b. Un-overridden saved node still resolves to its saved node ID.
+		oExact := NewSshOptions()
+		oExact.Host = "node-1"
+		oExact.Target = config.ConnectionTarget{Selector: "node-1"}
+		tExact, err := controlTarget(oExact, provider, "node-1")
+		if err != nil {
+			t.Fatalf("controlTarget(exact): %v", err)
+		}
+		if got := resolveControlProxyFallbackLookup(tExact, provider, oExact); got != "node-1" {
+			t.Fatalf("un-overridden saved node fallbackLookup = %q, want %q", got, "node-1")
+		}
+
+		// 2. Explicit openssh:other@web sharing the same IP must remain in openssh: namespace.
+		oVirtual := NewSshOptions()
+		oVirtual.Host = "openssh:other@web"
+		oVirtual.Target = config.ConnectionTarget{Selector: "openssh:other@web"}
+		tVirtual, err := controlTarget(oVirtual, provider, "")
+		if err != nil {
+			t.Fatalf("controlTarget(virtual): %v", err)
+		}
+		if got := resolveControlProxyFallbackLookup(tVirtual, provider, oVirtual); !config.IsOpenSSHNodeID(got) {
+			t.Fatalf("explicit openssh: target collapsed to non-OpenSSH ID %q", got)
+		}
+	})
 }

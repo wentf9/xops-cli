@@ -37,15 +37,16 @@ func credentialRecoveryPrompter(prompter SecretPrompter) SecretPrompter {
 	return nil
 }
 
-func (c *Connector) recoverablePasswordAuth(ctx context.Context, cfg *ClientConfig, prompter SecretPrompter, discovered func()) cryptoSSH.AuthMethod {
+func (c *Connector) recoverablePasswordAuth(ctx context.Context, policy dialPolicy, attempt *handshakeAttempt, prompter SecretPrompter) cryptoSSH.AuthMethod {
+	roCfg := policy.readOnlyConfig()
 	provider := &autoSecretProvider{
-		lifecycleCtx: ctx, nodeID: cfg.NodeID, user: cfg.User,
-		host: cfg.Address, port: cfg.Port, versionToken: cfg.AuthUpdateToken,
-		resolver: c.secretResolver, prompter: prompter, recoveryPrompter: credentialRecoveryPrompter(c.getNodeSecretPrompter(cfg)),
-		handshakeTimeout: c.getNodeHandshakeTimeout(cfg), interactionTimeout: c.interactionTimeout,
+		lifecycleCtx: ctx, nodeID: policy.nodeID, user: policy.user,
+		host: policy.address, baseHost: policy.baseHost, port: policy.port, versionToken: policy.authUpdateToken,
+		resolver: c.secretResolver, prompter: prompter, recoveryPrompter: credentialRecoveryPrompter(c.getNodeSecretPrompter(roCfg)),
+		handshakeTimeout: c.getNodeHandshakeTimeout(roCfg), interactionTimeout: c.interactionTimeout,
 	}
 	attempts := 0
-	initial := cfg.Password
+	initial := attempt.consumeInitialPassword()
 	return cryptoSSH.RetryableAuthMethod(cryptoSSH.PasswordCallback(func() (string, error) {
 		retry := attempts > 0
 		attempts++
@@ -58,41 +59,9 @@ func (c *Connector) recoverablePasswordAuth(ctx context.Context, cfg *ClientConf
 				return "", err
 			}
 		}
-		cfg.Password = password
-		cfg.Passphrase = ""
-		if discovered != nil {
-			discovered()
-		}
+		attempt.recordPassword(password, true)
 		return password, nil
 	}), 3)
-}
-
-func (c *Connector) recoverableKeyAuth(ctx context.Context, cfg *ClientConfig, prompter SecretPrompter, discovered func()) (cryptoSSH.AuthMethod, func(), error) {
-	resolver := &initialKeySecretResolver{value: []byte(cfg.Passphrase), next: c.secretResolver}
-	cfg.Passphrase = ""
-	provider := &autoSecretProvider{
-		lifecycleCtx: ctx, nodeID: cfg.NodeID, user: cfg.User,
-		host: cfg.Address, port: cfg.Port, versionToken: cfg.AuthUpdateToken,
-		resolver: resolver, prompter: prompter, recoveryPrompter: credentialRecoveryPrompter(c.getNodeSecretPrompter(cfg)),
-		handshakeTimeout: c.getNodeHandshakeTimeout(cfg), interactionTimeout: c.interactionTimeout,
-	}
-	method, err := resolveKeyAuthMethod(resolveKeyPath(cfg.KeyPath, c.environment.ResolveKeyPath), provider, func(_ string, passphrase string) {
-		cfg.Passphrase, cfg.Password = passphrase, ""
-		if discovered != nil {
-			discovered()
-		}
-	}, c.getLogger())
-	cleanup := func() {
-		resolver.mu.Lock()
-		defer resolver.mu.Unlock()
-		zeroBytes(resolver.value)
-		resolver.value = nil
-	}
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	return method, cleanup, nil
 }
 
 type initialKeySecretResolver struct {
@@ -106,7 +75,7 @@ func (r *initialKeySecretResolver) ResolveSecret(ctx context.Context, req Secret
 		return nil, err
 	}
 	r.mu.Lock()
-	if len(r.value) != 0 {
+	if req.Kind == SecretKindPrivateKeyPassphrase && len(r.value) != 0 {
 		value := r.value
 		r.value = nil
 		r.mu.Unlock()

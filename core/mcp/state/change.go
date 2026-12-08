@@ -46,7 +46,7 @@ func validateSnapshot(view ports.OperationSnapshot) error {
 	for id, target := range view.Targets {
 		for _, hop := range target.Plan.Hops {
 			identity := endpoint(hop)
-			if previous, ok := seen[hop.NodeID]; ok && previous != identity {
+			if previous, ok := seen[hop.NodeID]; ok && !reflect.DeepEqual(previous, identity) {
 				return fmt.Errorf("node %q contains an inconsistent snapshot of shared hop %q", id, hop.NodeID)
 			}
 			seen[hop.NodeID] = identity
@@ -124,20 +124,33 @@ func calculateChange(old, next ports.OperationSnapshot) (Change, error) {
 }
 
 func authenticationChanged(old, next ssh.ConnectionPlan) bool {
-	previous := make(map[string]ssh.ConnectionConfig)
-	for _, hop := range old.Hops {
-		previous[hop.NodeID] = hop
+	if len(old.Hops) != len(next.Hops) {
+		return true
 	}
-	for _, hop := range next.Hops {
-		before, ok := previous[hop.NodeID]
-		if !ok {
-			continue
-		}
-		if before.AuthType != hop.AuthType || before.AuthUpdateToken != hop.AuthUpdateToken || before.SudoUpdateToken != hop.SudoUpdateToken || before.KeyRef != hop.KeyRef || before.KeyPath != hop.KeyPath || before.TrustVersion != hop.TrustVersion {
+	for i, hop := range next.Hops {
+		before := old.Hops[i]
+		if before.NodeID != hop.NodeID ||
+			before.User != hop.User ||
+			before.SudoMode != hop.SudoMode ||
+			before.OriginalHost != hop.OriginalHost ||
+			before.AuthType != hop.AuthType ||
+			before.AuthUpdateToken != hop.AuthUpdateToken ||
+			before.SudoUpdateToken != hop.SudoUpdateToken ||
+			before.KeyRef != hop.KeyRef ||
+			before.KeyPath != hop.KeyPath ||
+			!slices.Equal(before.KeyPaths, hop.KeyPaths) ||
+			!authOptionsEqual(before.Options, hop.Options) ||
+			before.TrustVersion != hop.TrustVersion {
 			return true
 		}
 	}
 	return false
+}
+
+func authOptionsEqual(a, b *ssh.Options) bool {
+	return a.FilterByClasses(ssh.OptionClassAuth, ssh.OptionClassTrust).Equal(
+		b.FilterByClasses(ssh.OptionClassAuth, ssh.OptionClassTrust),
+	)
 }
 
 func expandAffected(view ports.OperationSnapshot, set map[string]struct{}) {

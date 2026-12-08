@@ -115,6 +115,8 @@ func normalizePlan(plan ConnectionPlan) (ConnectionPlan, error) {
 		if hop.NodeID == "" || len(hop.NodeID) > 1024 || strings.ContainsAny(hop.NodeID, ",\x00\r\n") || seen[hop.NodeID] {
 			return ConnectionPlan{}, errors.New("connection plan contains an invalid or duplicate node ID")
 		}
+		hop.Address = normalizeHostAddress(hop.Address)
+		hop.BaseHost = normalizeHostAddress(hop.BaseHost)
 		if hop.Address == "" || hop.User == "" || hop.Port < 0 || hop.Port > 65535 {
 			return ConnectionPlan{}, errors.New("connection plan contains an invalid SSH endpoint")
 		}
@@ -128,16 +130,32 @@ func normalizePlan(plan ConnectionPlan) (ConnectionPlan, error) {
 		if !hop.HasOriginalProxyJump {
 			hop.OriginalProxyJump, hop.HasOriginalProxyJump = hop.ProxyJump, true
 		}
+		hop.KeyPaths = slices.Clone(hop.KeyPaths)
+		hop.AdmittedCertificates = cloneAdmittedCertificates(hop.AdmittedCertificates)
+		hop.AdmittedKeyDigests = cloneAdmittedKeyDigests(hop.AdmittedKeyDigests)
 		hop.Execution = hop.Execution.Clone()
 		hop.Options = hop.Options.Clone()
-		hop.Options.StripClasses(OptionClassMux)
+		// Plans never spawn local processes. An active ProxyCommand defines the
+		// routing path to this hop (bastion, egress policy, audit); silently
+		// stripping it would dial the endpoint directly, so fail closed instead.
+		// Passive local-exec options (LocalCommand/PermitLocalCommand and an
+		// explicit ProxyCommand=none) are still stripped below.
+		if hasUnroutablePlanProxyCommand(hop) {
+			return ConnectionPlan{}, fmt.Errorf("connection plan hop %q: %w", hop.NodeID, ErrProxyCommandUnavailable)
+		}
+		hop.Options.StripClasses(OptionClassMux, OptionClassForward, OptionClassSession, OptionClassLocalExec)
 		if hop.Options.IsEmpty() {
 			hop.Options = nil
 		}
+		hop.Control = nil
 		seen[hop.NodeID] = true
 		plan.Hops[index], previous = hop, hop.NodeID
 	}
 	return plan, nil
+}
+
+func hasUnroutablePlanProxyCommand(hop ConnectionConfig) bool {
+	return hop.ProxyJump == "" && hop.Options.ActiveProxyCommand() != ""
 }
 
 // ConnectPlan never reads the connector's mutable ConnectionProvider. The
@@ -221,20 +239,15 @@ func (c *Connector) acquirePlan(key string, plan ConnectionPlan) (*planEntry, er
 }
 
 func clientConfigFromPlan(cfg ConnectionConfig) ClientConfig {
-	opts := cfg.Options.Clone()
-	opts.StripClasses(OptionClassMux)
-	if opts.IsEmpty() {
-		opts = nil
+	norm := cfg.toClientConfig()
+	if norm.Options != nil {
+		norm.Options.StripClasses(OptionClassMux, OptionClassForward, OptionClassSession, OptionClassLocalExec)
+		if norm.Options.IsEmpty() {
+			norm.Options = nil
+		}
 	}
-	return ClientConfig{
-		NodeID: cfg.NodeID, Address: cfg.Address, Port: cfg.Port, User: cfg.User, AuthType: cfg.AuthType,
-		KeyPath: cfg.KeyPath, KeyRef: cfg.KeyRef, TrustVersion: cfg.TrustVersion,
-		AuthUpdateToken: cfg.AuthUpdateToken, SudoUpdateToken: cfg.SudoUpdateToken, SudoMode: cfg.SudoMode,
-		ProxyJump: cfg.ProxyJump, OriginalProxyJump: cfg.OriginalProxyJump, HasOriginalProxyJump: cfg.HasOriginalProxyJump,
-		PasswordPromptPattern: cfg.PasswordPromptPattern,
-		Execution:             cfg.Execution.Clone(),
-		Options:               opts,
-	}
+	norm.Control = nil
+	return *norm
 }
 
 // RetirePlan stops new reuse of this cached generation and drains its existing

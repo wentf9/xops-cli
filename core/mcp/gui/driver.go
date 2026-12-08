@@ -13,6 +13,8 @@ import (
 	_ "image/png" // Register PNG decoder
 	"regexp"
 	"strings"
+
+	"github.com/wentf9/xops-cli/core/ssh"
 )
 
 const (
@@ -31,6 +33,9 @@ const (
 	// CaptureOutputLimit bounds the base64 screenshot captured from the
 	// remote script. It covers an uncompressed-ish 4K PNG (~25 MiB encoded).
 	CaptureOutputLimit = 48 << 20
+
+	maxDecodeImageDimension = 16384
+	maxDecodeImagePixels    = 64_000_000
 
 	imageBeginMarker = "___MCP_GUI_IMG_BEGIN___"
 	imageEndMarker   = "___MCP_GUI_IMG_END___"
@@ -111,7 +116,7 @@ func BuildScript(req Request) (string, error) {
 	b.WriteString("  fi\n")
 	b.WriteString("fi\n")
 	if req.Display != "" {
-		fmt.Fprintf(&b, "export DISPLAY=%s\n", shellQuote(req.Display))
+		fmt.Fprintf(&b, "export DISPLAY=%s\n", ssh.ShellQuote(req.Display))
 	} else {
 		b.WriteString("if [ -z \"${WAYLAND_DISPLAY:-}\" ] && [ -n \"${XDG_RUNTIME_DIR:-}\" ]; then\n")
 		b.WriteString("  if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ]; then\n")
@@ -260,7 +265,7 @@ func buildActionSnippet(req Request) string {
 			"  exit 127\n" +
 			"fi\n"
 	case ActionType:
-		quoted := shellQuote(req.Text)
+		quoted := ssh.ShellQuote(req.Text)
 		return fmt.Sprintf("if [ -n \"${WAYLAND_DISPLAY:-}\" ] && command -v ydotool >/dev/null 2>&1; then\n"+
 			"  ydotool type -- %s\n"+
 			"elif command -v xdotool >/dev/null 2>&1; then\n"+
@@ -270,11 +275,11 @@ func buildActionSnippet(req Request) string {
 			"  exit 127\n"+
 			"fi\n", quoted, quoted)
 	case ActionKey:
-		quoted := shellQuote(req.Text)
+		quoted := ssh.ShellQuote(req.Text)
 		return fmt.Sprintf("if [ -n \"${WAYLAND_DISPLAY:-}\" ] && command -v ydotool >/dev/null 2>&1; then\n"+
-			"  ydotool key %s\n"+
+			"  ydotool key -- %s\n"+
 			"elif command -v xdotool >/dev/null 2>&1; then\n"+
-			"  xdotool key --clearmodifiers %s\n"+
+			"  xdotool key --clearmodifiers -- %s\n"+
 			"else\n"+
 			"  echo 'no supported input utility found (ydotool, xdotool)' >&2\n"+
 			"  exit 127\n"+
@@ -315,10 +320,6 @@ func buildActionSnippet(req Request) string {
 	}
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
-}
-
 // ExtractAndProcessImage extracts the base64 screenshot payload from script
 // output and downscales/compresses it via ProcessImage.
 func ExtractAndProcessImage(output string) ([]byte, string, error) {
@@ -341,6 +342,17 @@ func ExtractAndProcessImage(output string) ([]byte, string, error) {
 func ProcessImage(raw []byte) ([]byte, string, error) {
 	if isWebP(raw) {
 		return raw, "image/webp", nil
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", fmt.Errorf("decode image config: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, "", errors.New("decoded image has empty dimensions")
+	}
+	if cfg.Width > maxDecodeImageDimension || cfg.Height > maxDecodeImageDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxDecodeImagePixels {
+		return nil, "", fmt.Errorf("image dimensions %dx%d exceed maximum allowed limits", cfg.Width, cfg.Height)
 	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {

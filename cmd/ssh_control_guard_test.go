@@ -95,7 +95,7 @@ func TestParentDaemonDisablesNodeControlSharing(t *testing.T) {
 	// parent would bind the socket without the dedicated disable.
 	sessionOnly, err := adapter.NewSSHAdapter(provider, adpOpts...).GetControlConfig("web-01")
 	if err != nil {
-		t.Fatalf("ResolveControl failed: %v", err)
+		t.Fatalf("GetControlConfig failed: %v", err)
 	}
 	if sessionOnly == nil || sessionOnly.Master != ssh.ControlMasterYes || sessionOnly.Path != "/tmp/node.sock" {
 		t.Fatalf("expected the session -M master on the node path, got %+v", sessionOnly)
@@ -104,7 +104,7 @@ func TestParentDaemonDisablesNodeControlSharing(t *testing.T) {
 	adpOpts = append(adpOpts, disableSessionControlForParent("web-01"))
 	disabled, err := adapter.NewSSHAdapter(provider, adpOpts...).GetControlConfig("web-01")
 	if err != nil {
-		t.Fatalf("ResolveControl with the parent disable failed: %v", err)
+		t.Fatalf("GetControlConfig with the parent disable failed: %v", err)
 	}
 	if disabled == nil || disabled.Path != "none" || disabled.Master != ssh.ControlMasterNo || disabled.Persist != "" {
 		t.Fatalf("expected the -f parent to disable connection sharing, got %+v", disabled)
@@ -118,7 +118,7 @@ func TestParentDaemonDisablesNodeControlSharing(t *testing.T) {
 	})
 	jumpDisabled, err := adapter.NewSSHAdapter(provider, adpOpts...).GetControlConfig("jump-01")
 	if err != nil {
-		t.Fatalf("ResolveControl for jump hop with parent disable failed: %v", err)
+		t.Fatalf("GetControlConfig for jump hop with parent disable failed: %v", err)
 	}
 	if jumpDisabled == nil || jumpDisabled.Path != "none" || jumpDisabled.Master != ssh.ControlMasterNo || jumpDisabled.Persist != "" {
 		t.Fatalf("expected the -f parent to disable jump hop connection sharing, got %+v", jumpDisabled)
@@ -153,8 +153,9 @@ func TestSftpExecScpValidateControlAndExtraArgs(t *testing.T) {
 }
 
 // TestMuxDaemonArgsBuildsSSHCommandForNonSSHInvocations verifies that when a
-// persistent master is started by scp/sftp/exec, muxDaemonArgs constructs an
-// `ssh -N` command line rather than re-running the transfer/batch subcommand.
+// persistent master is started by scp/sftp/exec, buildMuxDaemonSpec +
+// applyMuxDaemonSpec restores a detached `ssh -N` session configuration rather
+// than re-running the transfer/batch subcommand.
 func TestMuxDaemonArgsBuildsSSHCommandForNonSSHInvocations(t *testing.T) {
 	opts := NewSshOptions()
 	opts.Port = 2222
@@ -164,20 +165,18 @@ func TestMuxDaemonArgsBuildsSSHCommandForNonSSHInvocations(t *testing.T) {
 	opts.Remember = "never"
 	opts.control.Options = []string{"ControlPersist=10m"}
 
-	args := opts.muxDaemonArgs("web-01", "/tmp/cm.sock", nil)
-	joined := strings.Join(args, " ")
-	for _, want := range []string{
-		"ssh -N --host web-01 -S /tmp/cm.sock",
-		"-p 2222",
-		"-l deploy",
-		"-i /tmp/id_ed25519",
-		"-J bastion",
-		"--remember never",
-		"-o ControlPersist=10m",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("muxDaemonArgs = %q, missing %q", joined, want)
-		}
+	spec := opts.buildMuxDaemonSpec("web-01", "/tmp/cm.sock", nil)
+	if spec.TargetHost != "web-01" || spec.ControlPath != "/tmp/cm.sock" || spec.Port != 2222 || spec.User != "deploy" ||
+		spec.JumpHost != "bastion" || spec.ControlPersist != "10m" || spec.ControlMaster != ssh.ControlMasterYes ||
+		!slices.Equal(spec.IdentityFiles, []string{"/tmp/id_ed25519"}) {
+		t.Fatalf("buildMuxDaemonSpec = %+v, unexpected fields", spec)
+	}
+	child := NewSshOptions()
+	if err := child.applyMuxDaemonSpec(spec); err != nil {
+		t.Fatalf("applyMuxDaemonSpec: %v", err)
+	}
+	if !child.NoCmd || child.Remember != "never" || !slices.Contains(child.control.Options, "ControlPersist=10m") {
+		t.Fatalf("child after applyMuxDaemonSpec = (NoCmd=%v, Remember=%q, Options=%v)", child.NoCmd, child.Remember, child.control.Options)
 	}
 }
 
@@ -371,9 +370,7 @@ func TestReleaseMastersForHandoffRestoresSessionOnFailure(t *testing.T) {
 	default:
 	}
 
-	if err := muxCli.CloseForward(ctx, fwd); err != nil {
-		t.Fatalf("CloseForward failed: %v", err)
-	}
+	closeForwardAndSyncMux(t, ctx, muxCli, fwd)
 	ready, err = releaseMastersForHandoff(connector, master, sockPath)
 	if err != nil || !ready {
 		t.Fatalf("expected releaseMastersForHandoff to succeed after forward closed, got ready=%v, err=%v", ready, err)
@@ -551,7 +548,7 @@ func TestMultiHostHandoff_PreservesAllTargetMasters(t *testing.T) {
 
 // TestHandoffSkipsImplicitTier4Control verifies Decision 1.A: when multiplexing
 // configuration comes solely from Tier 4 (~/.ssh/config) without explicit CLI
-// flags or xops config, ResolveControl marks ImplicitTier4=true and
+// flags or xops config, Resolve marks ImplicitTier4=true and
 // handoffMasterInstance does NOT spawn a background daemon on command exit
 // (releasing the in-process master cleanly instead).
 func TestHandoffSkipsImplicitTier4Control(t *testing.T) {
@@ -569,6 +566,8 @@ func TestHandoffSkipsImplicitTier4Control(t *testing.T) {
 	sockPath := filepath.Join(shortControlTempDir(t), "tier4.sock")
 
 	openSSHContent := "Host web-tier4\n" +
+		"    HostName " + host + "\n" +
+		"    Port " + portStr + "\n" +
 		"    ControlMaster auto\n" +
 		"    ControlPath " + sockPath + "\n" +
 		"    ControlPersist 10m\n"
@@ -644,9 +643,9 @@ func TestHandoffSkipsImplicitTier4Control(t *testing.T) {
 }
 
 // TestMuxDaemonArgsAndTargetResolutionForVirtualAndPendingNodes verifies R2-1:
-// muxDaemonArgs strips "openssh:" and falls back to master.Target() for port/user,
-// and PrepareNodeContext resolves "openssh:<ip>" and unconfirmed "user@ip:port"
-// selectors without wrapping them as IPv6 literals.
+// buildMuxDaemonSpec preserves OpenSSH namespace separately from TargetHost and falls back
+// to master.Target() for port/user, and PrepareNodeContext resolves "openssh:<ip>" and
+// unconfirmed "user@ip:port" selectors without wrapping them as IPv6 literals.
 func TestMuxDaemonArgsAndTargetResolutionForVirtualAndPendingNodes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -692,14 +691,12 @@ func TestMuxDaemonArgsAndTargetResolutionForVirtualAndPendingNodes(t *testing.T)
 
 	// Simulate scp/exec where o.Port == 0 and o.User == "" on SshOptions.
 	opts := NewSshOptions()
-	args := opts.muxDaemonArgs("openssh:"+host, sockPath, master)
-	joined := strings.Join(args, " ")
-	wantPrefix := "ssh -N --host " + host + " -S " + sockPath
-	if !strings.Contains(joined, wantPrefix) {
-		t.Fatalf("muxDaemonArgs = %q, expected %q (with openssh: stripped)", joined, wantPrefix)
+	spec := opts.buildMuxDaemonSpec("openssh:"+host, sockPath, master)
+	if spec.TargetHost != host || !spec.OpenSSHNamespace || spec.ControlPath != sockPath {
+		t.Fatalf("buildMuxDaemonSpec = %+v, expected TargetHost=%q OpenSSHNamespace=true ControlPath=%q", spec, host, sockPath)
 	}
-	if !strings.Contains(joined, "-p "+strconv.Itoa(port)) || !strings.Contains(joined, "-l fixture") {
-		t.Fatalf("muxDaemonArgs = %q, expected fallback -p %d and -l fixture from master.Target()", joined, port)
+	if spec.Port != uint16(port) || spec.User != "fixture" {
+		t.Fatalf("buildMuxDaemonSpec = %+v, expected fallback port=%d user=fixture from master.Target()", spec, port)
 	}
 
 	// Verify PrepareNodeContext resolves unconfirmed "user@host:port" and "openssh:host"
@@ -716,7 +713,7 @@ func TestMuxDaemonArgsAndTargetResolutionForVirtualAndPendingNodes(t *testing.T)
 	}
 
 	for _, sel := range []string{"openssh:" + host, "fixture@" + host + ":" + strconv.Itoa(port)} {
-		res, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+		if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 			Target: config.ConnectionTarget{
 				Selector: sel,
 				User:     "fixture",
@@ -724,27 +721,28 @@ func TestMuxDaemonArgsAndTargetResolutionForVirtualAndPendingNodes(t *testing.T)
 				Port:     uint16(port),
 				HasPort:  true,
 			},
-		})
-		if err != nil {
-			t.Fatalf("PrepareNodeContext(%q) failed: %v", sel, err)
-		}
-		_, hostCfg, _, err := repo.Resolve(res.NodeID)
-		if err != nil {
-			t.Fatalf("Resolve(%q) failed: %v", res.NodeID, err)
-		}
-		if hostCfg.Address != host {
-			t.Fatalf("Selector %q resolved to Address %q, want %q", sel, hostCfg.Address, host)
+		}, func(lease config.PendingLease) error {
+			_, hostCfg, _, err := repo.Resolve(lease.NodeID())
+			if err != nil {
+				t.Fatalf("Resolve(%q) failed: %v", lease.NodeID(), err)
+			}
+			if hostCfg.Address != host {
+				t.Fatalf("Selector %q resolved to Address %q, want %q", sel, hostCfg.Address, host)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithPendingNode(%q) failed: %v", sel, err)
 		}
 	}
 }
 
 // TestMuxDaemonArgsIsolationAndRememberSuppression verifies R3-1:
-//   - muxDaemonArgs always appends "--remember never".
-//   - When master != nil, muxDaemonArgs prefers master.Target().Port, User, and
+//   - Detached mux daemon spec application enforces Remember="never".
+//   - When master != nil, buildMuxDaemonSpec prefers master.Target().Port, User, and
 //     JumpHost over SshOptions fields and drops target-specific -o options
 //     (Port, User, ProxyJump) so jump-master or multi-host handoffs never inherit
 //     the foreground target's flags.
-//   - When isMuxDaemonChild() is true (XOPS_CLI_SSH_MUX_DAEMON=true), resolveNode
+//   - When muxDaemonMode is true (from validated --mux-daemon-spec-fd), resolveNode
 //     does not persist or mutate nodes even if Remember was set to "always".
 func TestMuxDaemonArgsIsolationAndRememberSuppression(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -807,36 +805,42 @@ func TestMuxDaemonArgsIsolationAndRememberSuppression(t *testing.T) {
 		"UserKnownHostsFile=/tmp/target_kh",
 	}
 
-	args := opts.muxDaemonArgs("bastion", sockPath, jumpMaster)
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--remember never") {
-		t.Fatalf("expected --remember never in muxDaemonArgs, got %q", joined)
+	spec := opts.buildMuxDaemonSpec("bastion", sockPath, jumpMaster)
+	child := NewSshOptions()
+	if err := child.applyMuxDaemonSpec(spec); err != nil {
+		t.Fatalf("applyMuxDaemonSpec: %v", err)
 	}
-	if !strings.Contains(joined, "-p "+strconv.Itoa(port)) || !strings.Contains(joined, "-l jumpuser") {
-		t.Fatalf("expected jumpMaster's port %d and user jumpuser, got %q", port, joined)
+	if child.Remember != "never" {
+		t.Fatalf("expected Remember=never on daemon child, got %q", child.Remember)
 	}
+	if spec.Port != uint16(port) || spec.User != "jumpuser" || spec.JumpHost != "" || len(spec.IdentityFiles) > 0 {
+		t.Fatalf("expected jumpMaster's port %d, user jumpuser, empty jump/keys; got %+v", port, spec)
+	}
+	joinedOpts := strings.Join(child.control.Options, " ")
 	for _, forbidden := range []string{
-		"-J ",
 		"ProxyJump=",
 		"2222",
 		"targetuser",
 		"target-only-id",
-		"-i ",
-		"StrictHostKeyChecking=no",
 		"PubkeyAuthentication=no",
-		"UserKnownHostsFile=",
 		"ControlMaster=auto",
 	} {
-		if strings.Contains(joined, forbidden) {
-			t.Fatalf("expected target-scoped option %q to be stripped for jumpMaster, got %q", forbidden, joined)
+		if strings.Contains(joinedOpts, forbidden) {
+			t.Fatalf("expected target-scoped option %q to be stripped for jumpMaster, got %q", forbidden, joinedOpts)
 		}
 	}
-	if !strings.Contains(joined, "-o ControlPersist=5m") || !strings.Contains(joined, "-o ControlMaster=yes") {
-		t.Fatalf("expected jumpMaster's own ControlPersist=5m and ControlMaster=yes, got %q", joined)
+	for _, wantOpt := range []string{
+		"StrictHostKeyChecking=no",
+		"UserKnownHostsFile=/tmp/target_kh",
+		"ControlPersist=5m",
+		"ControlMaster=yes",
+	} {
+		if !slices.Contains(child.control.Options, wantOpt) {
+			t.Fatalf("expected %q on jumpMaster options, got %v", wantOpt, child.control.Options)
+		}
 	}
 
 	// Verify resolveNode in mux daemon child mode never persists an unconfirmed target.
-	t.Setenv(sshMuxDaemonEnv, "true")
 	cfg := &config.Configuration{
 		Nodes:      concurrent.NewMap[string, models.Node](concurrent.HashString),
 		Hosts:      concurrent.NewMap[string, models.Host](concurrent.HashString),
@@ -848,6 +852,7 @@ func TestMuxDaemonArgsIsolationAndRememberSuppression(t *testing.T) {
 		t.Fatalf("NewRepositoryWithoutOpenSSH failed: %v", err)
 	}
 	daemonOpts := NewSshOptions()
+	daemonOpts.muxDaemonMode = true
 	daemonOpts.Host = host
 	daemonOpts.Port = uint16(port)
 	daemonOpts.User = "fixture"
@@ -861,26 +866,25 @@ func TestMuxDaemonArgsIsolationAndRememberSuppression(t *testing.T) {
 		HasPort:  true,
 	}
 
-	nodeID, _, err := daemonOpts.resolveNode(ctx, repo)
-	if err != nil {
-		t.Fatalf("resolveNode in daemon mode failed: %v", err)
-	}
-	adpOpts, err := daemonOpts.buildAdapterOptions(nodeID, repo.Snapshot(), repo)
-	if err != nil {
-		t.Fatalf("buildAdapterOptions in daemon mode failed: %v", err)
-	}
-	adp := adapter.NewSSHAdapter(repo, adpOpts...)
-	if _, err := adp.UpdateAuth(ctx, nodeID, "tok", "secret", "", ""); err != nil {
-		t.Fatalf("UpdateAuth in daemon mode failed: %v", err)
-	}
-	if cfg.Nodes.Count() != 0 {
-		t.Fatalf("expected 0 persisted nodes in mux daemon child mode, got %d", cfg.Nodes.Count())
+	if err := daemonOpts.withTestPendingNode(ctx, repo, func(lease config.PendingLease) error {
+		nodeID := lease.NodeID()
+		adpOpts, err := daemonOpts.buildAdapterOptions(nodeID, repo.Snapshot(), repo)
+		if err != nil {
+			t.Fatalf("buildAdapterOptions in daemon mode failed: %v", err)
+		}
+		adp := adapter.NewSSHAdapter(repo, adpOpts...)
+		if _, err := adp.UpdateAuth(ctx, nodeID, "tok", "secret", "", ""); err != nil {
+			t.Fatalf("UpdateAuth in daemon mode failed: %v", err)
+		}
+		if cfg.Nodes.Count() != 0 {
+			t.Fatalf("expected 0 persisted nodes in mux daemon child mode, got %d", cfg.Nodes.Count())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("withTestPendingNode in daemon mode failed: %v", err)
 	}
 }
 
-// TestOpenSSHVirtualNodeOverridesDoNotFailOrPersist verifies R3-2:
-// OpenSSH virtual nodes ("openssh:<alias>") work with CLI overrides (-i, -J) in
-// ssh, scp, and exec without failing with ErrNodeNotFound or writing bogus
 // TestOpenSSHVirtualNodeOverridesDoNotFailOrPersist verifies R3-2 and R4-1:
 // When connecting to an OpenSSH virtual node with CLI overrides (-i, -J, etc.),
 // ssh/scp/exec must not attempt to persist or mutate the read-only
@@ -905,31 +909,32 @@ func TestOpenSSHVirtualNodeOverridesDoNotFailOrPersist(t *testing.T) {
 		t.Fatalf("NewRepositoryWithOpenSSHParser failed: %v", err)
 	}
 
-	// 1. ssh resolveNode + buildAdapterOptions with -i and -J on an OpenSSH virtual node.
+	// 1. ssh withTestPendingNode + buildAdapterOptions with -i and -J on an OpenSSH virtual node.
 	verifyOpenSSHVirtualNodeSSHOverride(t, ctx, repo, cfg)
 
-	// 2. scp getOrCreateNodeForPath + credentialConnectorWithInteraction with -i and -J.
+	// 2. scp withTestPendingPath + credentialConnectorWithInteraction with -i and -J.
 	scpOpts := NewScpOptions()
 	scpOpts.Source = "demo-alias:/tmp/file.txt"
 	scpOpts.Dest = "/tmp/local.txt"
 	scpOpts.IdentityFile = "/tmp/override_id_ed25519"
 	scpOpts.JumpHost = "bastion"
-	scpNodeID, _, err := scpOpts.getOrCreateNodeForPath(ctx, repo, PathInfo{Host: "demo-alias", Path: "/tmp/file.txt", IsRemote: true}, "")
-	if err != nil {
-		t.Fatalf("ScpOptions.getOrCreateNodeForPath for OpenSSH alias failed: %v", err)
-	}
-	if scpNodeID != "openssh:demo-alias" {
-		t.Fatalf("expected scpNodeID %q, got %q", "openssh:demo-alias", scpNodeID)
-	}
-	if cfg.Nodes.Count() != 0 {
-		t.Fatalf("expected 0 persisted nodes after ScpOptions.getOrCreateNodeForPath, got %d", cfg.Nodes.Count())
-	}
-	conn, err := scpOpts.credentialConnectorWithInteraction(repo, cfg, newCLIInteractionHandler())
-	if err != nil || conn == nil {
-		t.Fatalf("expected non-nil connector from ScpOptions.credentialConnectorWithInteraction, err=%v", err)
+	if err := scpOpts.withTestPendingPath(ctx, repo, PathInfo{Host: "demo-alias", Path: "/tmp/file.txt", IsRemote: true}, "", func(lease config.PendingLease) error {
+		if lease.NodeID() != "openssh:demo-alias" {
+			t.Fatalf("expected scpNodeID %q, got %q", "openssh:demo-alias", lease.NodeID())
+		}
+		if cfg.Nodes.Count() != 0 {
+			t.Fatalf("expected 0 persisted nodes after ScpOptions.withTestPendingPath, got %d", cfg.Nodes.Count())
+		}
+		conn, err := scpOpts.credentialConnectorWithInteraction(repo, cfg, newCLIInteractionHandler())
+		if err != nil || conn == nil {
+			t.Fatalf("expected non-nil connector from ScpOptions.credentialConnectorWithInteraction, err=%v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ScpOptions.withTestPendingPath for OpenSSH alias failed: %v", err)
 	}
 
-	// 3. exec getOrCreateNode + buildAdapterOptions on an OpenSSH virtual node.
+	// 3. exec withTestPendingHostTasks + buildAdapterOptions on an OpenSSH virtual node.
 	verifyOpenSSHVirtualNodeExecOverride(t, ctx, repo, cfg)
 }
 
@@ -944,45 +949,48 @@ func verifyOpenSSHVirtualNodeSSHOverride(t *testing.T, ctx context.Context, repo
 		ProxyJump:    "bastion",
 		HasProxyJump: true,
 	}
-	nodeID, _, err := sshOpts.resolveNode(ctx, repo)
-	if err != nil {
-		t.Fatalf("SshOptions.resolveNode for OpenSSH alias with overrides failed: %v", err)
-	}
-	if nodeID != "openssh:demo-alias" {
-		t.Fatalf("expected nodeID %q, got %q", "openssh:demo-alias", nodeID)
-	}
-	if cfg.Nodes.Count() != 0 {
-		t.Fatalf("expected 0 persisted nodes after SshOptions.resolveNode, got %d", cfg.Nodes.Count())
-	}
-	sshAdpOpts, err := sshOpts.buildAdapterOptions(nodeID, cfg, repo)
-	if err != nil {
-		t.Fatalf("SshOptions.buildAdapterOptions failed: %v", err)
-	}
-	sshAdp := adapter.NewSSHAdapter(repo, sshAdpOpts...)
-	sshClientCfg, err := sshAdp.GetConfig(nodeID)
-	if err != nil {
-		t.Fatalf("sshAdp.GetConfig(%q) failed: %v", nodeID, err)
-	}
-	if sshClientCfg.ProxyJump != "openssh:bastion" {
-		t.Fatalf("expected sshClientCfg.ProxyJump == %q, got %q", "openssh:bastion", sshClientCfg.ProxyJump)
+	if err := sshOpts.withTestPendingNode(ctx, repo, func(lease config.PendingLease) error {
+		nodeID := lease.NodeID()
+		if nodeID != "openssh:demo-alias" {
+			t.Fatalf("expected nodeID %q, got %q", "openssh:demo-alias", nodeID)
+		}
+		if cfg.Nodes.Count() != 0 {
+			t.Fatalf("expected 0 persisted nodes after SshOptions.withTestPendingNode, got %d", cfg.Nodes.Count())
+		}
+		sshAdpOpts, err := sshOpts.buildAdapterOptions(nodeID, cfg, repo)
+		if err != nil {
+			t.Fatalf("SshOptions.buildAdapterOptions failed: %v", err)
+		}
+		sshAdp := adapter.NewSSHAdapter(repo, sshAdpOpts...)
+		sshClientCfg, err := sshAdp.GetConfig(nodeID)
+		if err != nil {
+			t.Fatalf("sshAdp.GetConfig(%q) failed: %v", nodeID, err)
+		}
+		if sshClientCfg.ProxyJump != "openssh:bastion" {
+			t.Fatalf("expected sshClientCfg.ProxyJump == %q, got %q", "openssh:bastion", sshClientCfg.ProxyJump)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SshOptions.withTestPendingNode for OpenSSH alias with overrides failed: %v", err)
 	}
 
-	// Invalid -J on OpenSSH virtual node must fail validation in update.
+	// Invalid -J on OpenSSH virtual node must fail validation before dialing.
 	sshBadJump := NewSshOptions()
 	sshBadJump.Host = "demo-alias"
 	sshBadJump.JumpHost = "nonexistent-jump-alias"
 	sshBadJump.Target = config.ConnectionTarget{Selector: "demo-alias", ProxyJump: "nonexistent-jump-alias", HasProxyJump: true}
-	if _, _, err := sshBadJump.resolveNode(ctx, repo); err == nil {
-		t.Fatal("expected SshOptions.resolveNode to fail on nonexistent ProxyJump override")
+	if err := sshBadJump.withTestPendingNode(ctx, repo, func(config.PendingLease) error { return nil }); err == nil {
+		t.Fatal("expected SshOptions.withTestPendingNode to fail on nonexistent ProxyJump override")
 	}
 }
 
 func verifyOpenSSHVirtualNodeExecOverride(t *testing.T, ctx context.Context, repo *config.Repository, cfg *config.Configuration) {
 	t.Helper()
 	execOpts := NewExecOptions()
+	execOpts.Host = "demo-alias"
 	execOpts.IdentityFile = "/tmp/override_id_ed25519"
 	execOpts.JumpHost = "bastion"
-	execNodeID, _, err := execOpts.getOrCreateNode(ctx, repo, config.ConnectionTarget{
+	req := execOpts.buildExecEnsureOptions(repo, config.ConnectionTarget{
 		Selector:     "demo-alias",
 		ProxyJump:    "bastion",
 		HasProxyJump: true,
@@ -990,30 +998,33 @@ func verifyOpenSSHVirtualNodeExecOverride(t *testing.T, ctx context.Context, rep
 		Host:    "demo-alias",
 		KeyPath: "/tmp/override_id_ed25519",
 	})
-	if err != nil {
-		t.Fatalf("ExecOptions.getOrCreateNode for OpenSSH alias failed: %v", err)
-	}
-	if execNodeID != "openssh:demo-alias" {
-		t.Fatalf("expected execNodeID %q, got %q", "openssh:demo-alias", execNodeID)
-	}
-	if cfg.Nodes.Count() != 0 {
-		t.Fatalf("expected 0 persisted nodes after ExecOptions.getOrCreateNode, got %d", cfg.Nodes.Count())
-	}
-	execAdpOpts, err := execOpts.buildAdapterOptions([]execHostTask{{
-		nodeID:  execNodeID,
-		host:    "demo-alias",
-		keyPath: "/tmp/override_id_ed25519",
-	}}, cfg, repo)
-	if err != nil {
-		t.Fatalf("ExecOptions.buildAdapterOptions failed: %v", err)
-	}
-	execAdp := adapter.NewSSHAdapter(repo, execAdpOpts...)
-	execClientCfg, err := execAdp.GetConfig(execNodeID)
-	if err != nil {
-		t.Fatalf("execAdp.GetConfig(%q) failed: %v", execNodeID, err)
-	}
-	if execClientCfg.ProxyJump != "openssh:bastion" {
-		t.Fatalf("expected execClientCfg.ProxyJump == %q, got %q", "openssh:bastion", execClientCfg.ProxyJump)
+	if err := config.WithPendingNode(ctx, repo, req, func(lease config.PendingLease) error {
+		execNodeID := lease.NodeID()
+		if execNodeID != "openssh:demo-alias" {
+			t.Fatalf("expected execNodeID %q, got %q", "openssh:demo-alias", execNodeID)
+		}
+		if cfg.Nodes.Count() != 0 {
+			t.Fatalf("expected 0 persisted nodes after ExecOptions WithPendingNode, got %d", cfg.Nodes.Count())
+		}
+		execAdpOpts, err := execOpts.buildAdapterOptions([]execHostTask{{
+			nodeID:  execNodeID,
+			host:    "demo-alias",
+			keyPath: "/tmp/override_id_ed25519",
+		}}, cfg, repo)
+		if err != nil {
+			t.Fatalf("ExecOptions.buildAdapterOptions failed: %v", err)
+		}
+		execAdp := adapter.NewSSHAdapter(repo, execAdpOpts...)
+		execClientCfg, err := execAdp.GetConfig(execNodeID)
+		if err != nil {
+			t.Fatalf("execAdp.GetConfig(%q) failed: %v", execNodeID, err)
+		}
+		if execClientCfg.ProxyJump != "openssh:bastion" {
+			t.Fatalf("expected execClientCfg.ProxyJump == %q, got %q", "openssh:bastion", execClientCfg.ProxyJump)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ExecOptions WithPendingNode for OpenSSH alias failed: %v", err)
 	}
 }
 
@@ -1246,7 +1257,7 @@ func TestPrepareNodeContextDisambiguatesSelectorAndOpenSSHVirtualNode(t *testing
 	}
 
 	// 1a. Selector is exact node ID "node-a" with explicit -p 22 -l root.
-	res, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{
 			Selector: "node-a",
 			User:     "root",
@@ -1254,32 +1265,34 @@ func TestPrepareNodeContextDisambiguatesSelectorAndOpenSSHVirtualNode(t *testing
 			Port:     22,
 			HasPort:  true,
 		},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(node-a, root, 22) failed: %v", err)
-	}
-	if res.NodeID != "node-a" || res.Created {
-		t.Fatalf("expected existing node-a, got NodeID=%q Created=%v", res.NodeID, res.Created)
+	}, func(lease config.PendingLease) error {
+		if lease.NodeID() != "node-a" || repo.IsPendingNode(lease.NodeID()) {
+			t.Fatalf("expected existing node-a, got NodeID=%q pending=%v", lease.NodeID(), repo.IsPendingNode(lease.NodeID()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(node-a, root, 22) failed: %v", err)
 	}
 
 	// 1b. Selector is exact alias "alias-b" with explicit -p 22.
-	resAlias, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{
 			Selector: "alias-b",
 			Port:     22,
 			HasPort:  true,
 		},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(alias-b, 22) failed: %v", err)
-	}
-	if resAlias.NodeID != "node-b" || resAlias.Created {
-		t.Fatalf("expected existing node-b, got NodeID=%q Created=%v", resAlias.NodeID, resAlias.Created)
+	}, func(lease config.PendingLease) error {
+		if lease.NodeID() != "node-b" || repo.IsPendingNode(lease.NodeID()) {
+			t.Fatalf("expected existing node-b, got NodeID=%q pending=%v", lease.NodeID(), repo.IsPendingNode(lease.NodeID()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(alias-b, 22) failed: %v", err)
 	}
 
 	// 2. OpenSSH virtual node with matching explicit user and port resolves to
 	// "openssh:demo-alias" without creating a pending/persisted node.
-	resOpenSSH, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{
 			Selector: "demo-alias",
 			User:     "demo",
@@ -1287,12 +1300,13 @@ func TestPrepareNodeContextDisambiguatesSelectorAndOpenSSHVirtualNode(t *testing
 			Port:     2222,
 			HasPort:  true,
 		},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(demo-alias, demo, 2222) failed: %v", err)
-	}
-	if resOpenSSH.NodeID != "openssh:demo-alias" || resOpenSSH.Created {
-		t.Fatalf("expected existing openssh:demo-alias, got NodeID=%q Created=%v", resOpenSSH.NodeID, resOpenSSH.Created)
+	}, func(lease config.PendingLease) error {
+		if lease.NodeID() != "openssh:demo-alias" || repo.IsPendingNode(lease.NodeID()) {
+			t.Fatalf("expected existing openssh:demo-alias, got NodeID=%q pending=%v", lease.NodeID(), repo.IsPendingNode(lease.NodeID()))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(demo-alias, demo, 2222) failed: %v", err)
 	}
 }
 
@@ -1322,7 +1336,10 @@ func TestControlTargetNormalizesProxyJump(t *testing.T) {
 		HasProxyJump: true,
 	}
 
-	target := controlTarget(opts, provider, "openssh:demo-target")
+	target, err := controlTarget(opts, provider, "openssh:demo-target")
+	if err != nil {
+		t.Fatalf("controlTarget(openssh:demo-target): %v", err)
+	}
 	if target.JumpHost != "openssh:bastion" {
 		t.Fatalf("expected normalized JumpHost %q, got %q", "openssh:bastion", target.JumpHost)
 	}
@@ -1446,44 +1463,47 @@ func TestDerivedNodeFromOpenSSHAliasInheritsTier4Control(t *testing.T) {
 		User:     "ops",
 		HasUser:  true,
 	}
-	res, err := repo.PrepareNodeContext(context.Background(), config.EnsureNodeOptions{Target: target})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext failed: %v", err)
-	}
-	if res.NodeID != "ops@10.0.0.20:2200" {
-		t.Fatalf("expected derived node ops@10.0.0.20:2200, got %q", res.NodeID)
-	}
+	if err := repo.WithPendingNode(context.Background(), config.EnsureNodeOptions{Target: target}, func(lease config.PendingLease) error {
+		nodeID := lease.NodeID()
+		if nodeID != "ops@10.0.0.20:2200" {
+			t.Fatalf("expected derived node ops@10.0.0.20:2200, got %q", nodeID)
+		}
 
-	adp := adapter.NewSSHAdapter(repo)
-	ctrl, err := adp.ResolveControl(res.NodeID, adapter.SessionControlOptions{})
-	if err != nil {
-		t.Fatalf("ResolveControl(%q) failed: %v", res.NodeID, err)
-	}
-	if ctrl == nil || ctrl.Master != ssh.ControlMasterAuto || ctrl.Path != "/tmp/cm-%n-%r@%h:%p" || ctrl.Persist != "60s" {
-		t.Fatalf("expected Tier 4 ControlConfig from demo-alias, got %+v", ctrl)
-	}
+		adp := adapter.NewSSHAdapter(repo)
+		pol, err := adp.Resolve(t.Context(), adapter.ResolveRequest{NodeID: nodeID})
+		if err != nil {
+			t.Fatalf("Resolve(%q) failed: %v", nodeID, err)
+		}
+		ctrl := pol.Control()
+		if ctrl == nil || ctrl.Master != ssh.ControlMasterAuto || ctrl.Path != "/tmp/cm-%n-%r@%h:%p" || ctrl.Persist != "60s" {
+			t.Fatalf("expected Tier 4 ControlConfig from demo-alias, got %+v", ctrl)
+		}
 
-	sshOpts := NewSshOptions()
-	sshOpts.Host = "demo-alias"
-	sshOpts.User = "ops"
-	sshOpts.Target = target
-	connectSock, err := controlSocketPath(sshOpts, repo, res.NodeID)
-	if err != nil {
-		t.Fatalf("controlSocketPath(connect) failed: %v", err)
-	}
+		sshOpts := NewSshOptions()
+		sshOpts.Host = "demo-alias"
+		sshOpts.User = "ops"
+		sshOpts.Target = target
+		connectSock, err := controlSocketPath(sshOpts, repo, nodeID)
+		if err != nil {
+			t.Fatalf("controlSocketPath(connect) failed: %v", err)
+		}
 
-	// Simulate read-only -O check before derived node is persisted to disk.
-	readOnlyProvider := config.NewProviderWithOpenSSHParser(cfg, parser)
-	ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
-	if err != nil {
-		t.Fatalf("resolveControlNodeID failed: %v", err)
-	}
-	ctlSock, err := controlSocketPath(sshOpts, readOnlyProvider, ctlNodeID)
-	if err != nil {
-		t.Fatalf("controlSocketPath(-O) failed: %v", err)
-	}
-	if connectSock != ctlSock {
-		t.Fatalf("expected connect socket %q to equal -O socket %q", connectSock, ctlSock)
+		// Simulate read-only -O check before derived node is persisted to disk.
+		readOnlyProvider := config.NewProviderWithOpenSSHParser(cfg, parser)
+		ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
+		if err != nil {
+			t.Fatalf("resolveControlNodeID failed: %v", err)
+		}
+		ctlSock, err := controlSocketPath(sshOpts, readOnlyProvider, ctlNodeID)
+		if err != nil {
+			t.Fatalf("controlSocketPath(-O) failed: %v", err)
+		}
+		if connectSock != ctlSock {
+			t.Fatalf("expected connect socket %q to equal -O socket %q", connectSock, ctlSock)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode failed: %v", err)
 	}
 }
 
@@ -1501,8 +1521,10 @@ func TestControlCandidateFallbackAndPortOverrideJumpAlignment(t *testing.T) {
 	}
 	cfg.Hosts.Set("h-22", models.Host{Address: "10.0.0.5", Port: 22})
 	cfg.Hosts.Set("h-2222", models.Host{Address: "10.0.0.5", Port: 2222})
+	cfg.Hosts.Set("h-upstream", models.Host{Address: "10.0.0.254", Port: 22})
 	cfg.Identities.Set("id-root", models.Identity{User: "root", AuthType: "password"})
 	cfg.Identities.Set("id-admin", models.Identity{User: "admin", AuthType: "password"})
+	cfg.Nodes.Set("upstream", models.Node{HostRef: "h-upstream", IdentityRef: "id-root"})
 
 	// Case 1a: Same IP, different ports -> -l test without -p must return AmbiguousNodeError.
 	cfg.Nodes.Set("root@10.0.0.5:22", models.Node{HostRef: "h-22", IdentityRef: "id-root"})
@@ -1534,7 +1556,10 @@ func TestControlCandidateFallbackAndPortOverrideJumpAlignment(t *testing.T) {
 	optsSamePort.Host = "10.0.0.5"
 	optsSamePort.User = "test"
 	optsSamePort.Target = targetSamePort
-	ctxSamePort := controlTarget(optsSamePort, providerConsistent, nodeID)
+	ctxSamePort, err := controlTarget(optsSamePort, providerConsistent, nodeID)
+	if err != nil {
+		t.Fatalf("controlTarget(same port): %v", err)
+	}
 	if ctxSamePort.Port != 2222 || ctxSamePort.JumpHost != "upstream" || ctxSamePort.OriginalHost != "test@10.0.0.5:2222" {
 		t.Fatalf("unexpected controlTarget for consistent candidates: %+v", ctxSamePort)
 	}
@@ -1556,7 +1581,10 @@ func TestControlCandidateFallbackAndPortOverrideJumpAlignment(t *testing.T) {
 	optsDiffPort.User = "test"
 	optsDiffPort.Port = 2223
 	optsDiffPort.Target = targetDiffPort
-	ctxDiffPort := controlTarget(optsDiffPort, providerConsistent, nodeIDDiffPort)
+	ctxDiffPort, err := controlTarget(optsDiffPort, providerConsistent, nodeIDDiffPort)
+	if err != nil {
+		t.Fatalf("controlTarget(diff port): %v", err)
+	}
 	if ctxDiffPort.JumpHost != "" {
 		t.Fatalf("expected empty JumpHost when local node port is overridden to 2223, got %q", ctxDiffPort.JumpHost)
 	}
@@ -1605,27 +1633,30 @@ func TestControlCandidateFallbackAndPortOverrideJumpAlignment(t *testing.T) {
 	adp := adapter.NewSSHAdapter(repo)
 
 	// Node on 10.0.0.40:22 must fall back to Host *, not Host alias-2222 (Port 2222).
-	ctrl40, err := adp.ResolveControl("root@10.0.0.40:22", adapter.SessionControlOptions{})
+	pol40, err := adp.Resolve(t.Context(), adapter.ResolveRequest{NodeID: "root@10.0.0.40:22"})
 	if err != nil {
-		t.Fatalf("ResolveControl(root@10.0.0.40:22) failed: %v", err)
+		t.Fatalf("Resolve(root@10.0.0.40:22) failed: %v", err)
 	}
+	ctrl40 := pol40.Control()
 	if ctrl40 == nil || ctrl40.Path != "/tmp/cm-star-%C" {
 		t.Fatalf("expected Host * ControlPath /tmp/cm-star-%%C for port 22 node, got %+v", ctrl40)
 	}
 
 	// Derived node from alias-b must resolve alias-b's ControlPath (/tmp/cm-b-%C), not alias-a's.
-	resB, err := repo.PrepareNodeContext(context.Background(), config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(context.Background(), config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{Selector: "alias-b", User: "ops", HasUser: true},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(alias-b) failed: %v", err)
-	}
-	ctrlB, err := adp.ResolveControl(resB.NodeID, adapter.SessionControlOptions{})
-	if err != nil {
-		t.Fatalf("ResolveControl(%q) failed: %v", resB.NodeID, err)
-	}
-	if ctrlB == nil || ctrlB.Path != "/tmp/cm-b-%C" || ctrlB.Persist != "20s" {
-		t.Fatalf("expected alias-b ControlConfig (/tmp/cm-b-%%C, 20s), got %+v", ctrlB)
+	}, func(lease config.PendingLease) error {
+		polB, err := adp.Resolve(t.Context(), adapter.ResolveRequest{NodeID: lease.NodeID()})
+		if err != nil {
+			t.Fatalf("Resolve(%q) failed: %v", lease.NodeID(), err)
+		}
+		ctrlB := polB.Control()
+		if ctrlB == nil || ctrlB.Path != "/tmp/cm-b-%C" || ctrlB.Persist != "20s" {
+			t.Fatalf("expected alias-b ControlConfig (/tmp/cm-b-%%C, 20s), got %+v", ctrlB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(alias-b) failed: %v", err)
 	}
 }
 
@@ -1669,42 +1700,44 @@ func TestAdHocOverrideWithWildcardOpenSSHAndSameIPJumpIdentityIsolation(t *testi
 		User:     "ops",
 		HasUser:  true,
 	}
-	res, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{Target: target})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext failed: %v", err)
-	}
-	if res.NodeID != "ops@10.0.0.88:22" {
-		t.Fatalf("expected PrepareNodeContext nodeID ops@10.0.0.88:22, got %q", res.NodeID)
-	}
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{Target: target}, func(lease config.PendingLease) error {
+		nodeID := lease.NodeID()
+		if nodeID != "ops@10.0.0.88:22" {
+			t.Fatalf("expected WithPendingNode nodeID ops@10.0.0.88:22, got %q", nodeID)
+		}
 
-	sshOpts := NewSshOptions()
-	sshOpts.Host = "10.0.0.88"
-	sshOpts.User = "ops"
-	sshOpts.Target = target
-	connectSock, err := controlSocketPath(sshOpts, repo, res.NodeID)
-	if err != nil {
-		t.Fatalf("controlSocketPath(connect) failed: %v", err)
-	}
+		sshOpts := NewSshOptions()
+		sshOpts.Host = "10.0.0.88"
+		sshOpts.User = "ops"
+		sshOpts.Target = target
+		connectSock, err := controlSocketPath(sshOpts, repo, nodeID)
+		if err != nil {
+			t.Fatalf("controlSocketPath(connect) failed: %v", err)
+		}
 
-	ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
-	if err != nil {
-		t.Fatalf("resolveControlNodeID failed: %v", err)
-	}
-	ctlSock, err := controlSocketPath(sshOpts, readOnlyProvider, ctlNodeID)
-	if err != nil {
-		t.Fatalf("controlSocketPath(-O) failed: %v", err)
-	}
-	if connectSock != ctlSock {
-		t.Fatalf("expected connect socket %q to equal -O socket %q", connectSock, ctlSock)
-	}
+		ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
+		if err != nil {
+			t.Fatalf("resolveControlNodeID failed: %v", err)
+		}
+		ctlSock, err := controlSocketPath(sshOpts, readOnlyProvider, ctlNodeID)
+		if err != nil {
+			t.Fatalf("controlSocketPath(-O) failed: %v", err)
+		}
+		if connectSock != ctlSock {
+			t.Fatalf("expected connect socket %q to equal -O socket %q", connectSock, ctlSock)
+		}
 
-	scpOpts := NewScpOptions()
-	scpOpts.User = "ops"
-	scpOpts.Source = "10.0.0.88:/tmp/a"
-	scpOpts.Dest = "/tmp/b"
-	scpIDs := scpOpts.resolvedTargetNodeIDs(repo)
-	if !slices.Contains(scpIDs, "ops@10.0.0.88:22") {
-		t.Fatalf("expected scp resolvedTargetNodeIDs to contain ops@10.0.0.88:22, got %v", scpIDs)
+		scpOpts := NewScpOptions()
+		scpOpts.User = "ops"
+		scpOpts.Source = "10.0.0.88:/tmp/a"
+		scpOpts.Dest = "/tmp/b"
+		scpIDs := scpOpts.resolvedTargetNodeIDs(repo)
+		if !slices.Contains(scpIDs, "ops@10.0.0.88:22") {
+			t.Fatalf("expected scp resolvedTargetNodeIDs to contain ops@10.0.0.88:22, got %v", scpIDs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode failed: %v", err)
 	}
 
 	// Verify R8-2: same IP (127.0.0.1), different ports for jump (2201) and target (2200).
@@ -1765,18 +1798,18 @@ func TestAdHocOverrideWithWildcardOpenSSHAndSameIPJumpIdentityIsolation(t *testi
 	sameIPOpts.IdentityFile = "/tmp/target-key"
 	sameIPOpts.targetNodeIDs = []string{"root@" + host + ":" + strconv.Itoa(port)}
 
-	jumpArgs := strings.Join(sameIPOpts.muxDaemonArgs(jumpMaster.Target().OriginalHost, jumpMaster.ControlPath(), jumpMaster), " ")
-	if strings.Contains(jumpArgs, "-i ") || strings.Contains(jumpArgs, "target-key") {
-		t.Fatalf("expected jumpMaster on same IP different port to strip -i, got %q", jumpArgs)
+	jumpSpec := sameIPOpts.buildMuxDaemonSpec(jumpMaster.Target().OriginalHost, jumpMaster.ControlPath(), jumpMaster)
+	if len(jumpSpec.IdentityFiles) > 0 {
+		t.Fatalf("expected jumpMaster on same IP different port to strip IdentityFiles, got %v", jumpSpec.IdentityFiles)
 	}
-	targetArgs := strings.Join(sameIPOpts.muxDaemonArgs(targetMaster.Target().OriginalHost, targetMaster.ControlPath(), targetMaster), " ")
-	if !strings.Contains(targetArgs, "-i /tmp/target-key") {
-		t.Fatalf("expected targetMaster on same IP to keep -i /tmp/target-key, got %q", targetArgs)
+	targetSpec := sameIPOpts.buildMuxDaemonSpec(targetMaster.Target().OriginalHost, targetMaster.ControlPath(), targetMaster)
+	if !slices.Equal(targetSpec.IdentityFiles, []string{"/tmp/target-key"}) {
+		t.Fatalf("expected targetMaster on same IP to keep /tmp/target-key, got %v", targetSpec.IdentityFiles)
 	}
 }
 
 // TestMuxDaemonKeyPathAndScpIsolationAndHostFlagAndLookupOpenSSHAlias verifies R9-1 through R9-4:
-//   - R9-1: muxDaemonArgs forwards master.Target().KeyPath when o.IdentityFile is empty or when
+//   - R9-1: buildMuxDaemonSpec forwards master.Target().KeyPath when o.IdentityFile is empty or when
 //     a jump master has its own configured KeyPath distinct from the target's CLI -i.
 //   - R9-2: ScpOptions.resolvedTargetNodeIDs excludes the un-overridden base node when user/port
 //     is overridden (preventing ProxyJump self-loops) and ignores colons in o.Source/o.Dest when
@@ -1789,7 +1822,7 @@ func TestMuxDaemonKeyPathAndScpIsolationAndHostFlagAndLookupOpenSSHAlias(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// 1. Verify R9-1: master.Target().KeyPath is passed to muxDaemonArgs.
+	// 1. Verify R9-1: master.Target().KeyPath is forwarded in MuxDaemonSpec.
 	fix, err := sshfixture.New(ctx)
 	if err != nil {
 		t.Fatalf("sshfixture.New failed: %v", err)
@@ -1825,11 +1858,11 @@ func TestMuxDaemonKeyPathAndScpIsolationAndHostFlagAndLookupOpenSSHAlias(t *test
 	}
 	defer func() { _ = derivedMaster.Shutdown() }()
 
-	// Even when o.IdentityFile is empty, muxDaemonArgs passes -i master.Target().KeyPath.
+	// Even when o.IdentityFile is empty, buildMuxDaemonSpec passes master.Target().KeyPath.
 	noFlagOpts := NewSshOptions()
-	derivedArgs := strings.Join(noFlagOpts.muxDaemonArgs(derivedMaster.Target().OriginalHost, derivedMaster.ControlPath(), derivedMaster), " ")
-	if !strings.Contains(derivedArgs, "-i /tmp/ssh-config-derived-key") {
-		t.Fatalf("expected muxDaemonArgs to include -i /tmp/ssh-config-derived-key from master.Target().KeyPath, got %q", derivedArgs)
+	derivedSpec := noFlagOpts.buildMuxDaemonSpec(derivedMaster.Target().OriginalHost, derivedMaster.ControlPath(), derivedMaster)
+	if !slices.Equal(derivedSpec.IdentityFiles, []string{"/tmp/ssh-config-derived-key"}) {
+		t.Fatalf("expected buildMuxDaemonSpec to include /tmp/ssh-config-derived-key from master.Target().KeyPath, got %v", derivedSpec.IdentityFiles)
 	}
 
 	// Jump master with its own KeyPath keeps its own KeyPath instead of inheriting target's CLI -i.
@@ -1852,17 +1885,18 @@ func TestMuxDaemonKeyPathAndScpIsolationAndHostFlagAndLookupOpenSSHAlias(t *test
 	withTargetFlagOpts := NewSshOptions()
 	withTargetFlagOpts.IdentityFile = "/tmp/target-cli-key"
 	withTargetFlagOpts.targetNodeIDs = []string{"ops@" + host + ":" + strconv.Itoa(port)}
-	jumpWithKeyArgs := strings.Join(withTargetFlagOpts.muxDaemonArgs(jumpWithKey.Target().OriginalHost, jumpWithKey.ControlPath(), jumpWithKey), " ")
-	if !strings.Contains(jumpWithKeyArgs, "-i /tmp/jump-own-key") || strings.Contains(jumpWithKeyArgs, "target-cli-key") {
-		t.Fatalf("expected jumpWithKey muxDaemonArgs to use -i /tmp/jump-own-key and strip target-cli-key, got %q", jumpWithKeyArgs)
+	jumpWithKeySpec := withTargetFlagOpts.buildMuxDaemonSpec(jumpWithKey.Target().OriginalHost, jumpWithKey.ControlPath(), jumpWithKey)
+	if !slices.Equal(jumpWithKeySpec.IdentityFiles, []string{"/tmp/jump-own-key"}) || strings.Contains(strings.Join(jumpWithKeySpec.Options, " "), "target-cli-key") {
+		t.Fatalf("expected jumpWithKey spec to use /tmp/jump-own-key and strip target-cli-key, got %+v", jumpWithKeySpec)
 	}
 
-	// R10-4: when jump master's own configured KeyPath equals target's CLI -i, jump master keeps -i.
+	// R10-4: when jump master's own configured KeyPath equals target's CLI -i, jump master keeps KeyPath.
 	withSharedKeyOpts := NewSshOptions()
 	withSharedKeyOpts.IdentityFile = "/tmp/jump-own-key"
 	withSharedKeyOpts.targetNodeIDs = []string{"ops@" + host + ":" + strconv.Itoa(port)}
-	if gotKey := withSharedKeyOpts.resolveMuxDaemonIdentityFile(jumpWithKey.Target().OriginalHost, jumpWithKey); gotKey != "/tmp/jump-own-key" {
-		t.Fatalf("expected jump master to keep its configured KeyPath when equal to target -i, got %q", gotKey)
+	sharedKeySpec := withSharedKeyOpts.buildMuxDaemonSpec(jumpWithKey.Target().OriginalHost, jumpWithKey.ControlPath(), jumpWithKey)
+	if !slices.Equal(sharedKeySpec.IdentityFiles, []string{"/tmp/jump-own-key"}) {
+		t.Fatalf("expected jump master to keep its configured KeyPath when equal to target -i, got %v", sharedKeySpec.IdentityFiles)
 	}
 
 	// 2. Verify R9-2, R9-3, and R9-4.
@@ -1915,19 +1949,20 @@ func verifyScpIsolationAndHostFlagAndLookupAlias(t *testing.T, ctx context.Conte
 	// never base node openssh:gw or root@10.0.0.10:22, and -H mode ignores colons in local Source.
 	verifyScpIsolationAndHostFlag(t, repo)
 
-	// R9-4a: PrepareNodeContext via lookup["10.0.0.10"] with -l ops -p 22 preserves OpenSSHAlias "gw".
-	resLookup, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	// R9-4a: WithPendingNode via lookup["10.0.0.10"] with -l ops -p 22 preserves OpenSSHAlias "gw".
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{Selector: "10.0.0.10", User: "ops", HasUser: true, Port: 22, HasPort: true},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(10.0.0.10, -l ops -p 22) failed: %v", err)
-	}
-	nodeLookup, _, _, err := repo.Resolve(resLookup.NodeID)
-	if err != nil {
-		t.Fatalf("Resolve(%q) failed: %v", resLookup.NodeID, err)
-	}
-	if nodeLookup.OpenSSHAlias != "gw" {
-		t.Fatalf("expected derived node from 10.0.0.10 lookup to preserve OpenSSHAlias %q, got %q", "gw", nodeLookup.OpenSSHAlias)
+	}, func(lease config.PendingLease) error {
+		nodeLookup, _, _, err := repo.Resolve(lease.NodeID())
+		if err != nil {
+			t.Fatalf("Resolve(%q) failed: %v", lease.NodeID(), err)
+		}
+		if nodeLookup.OpenSSHAlias != "gw" {
+			t.Fatalf("expected derived node from 10.0.0.10 lookup to preserve OpenSSHAlias %q, got %q", "gw", nodeLookup.OpenSSHAlias)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(10.0.0.10, -l ops -p 22) failed: %v", err)
 	}
 
 	// R9-4b: controlTarget for `gw -p 2222` (where base node is openssh:gw) inherits
@@ -1945,7 +1980,10 @@ func verifyScpIsolationAndHostFlagAndLookupAlias(t *testing.T, ctx context.Conte
 	ctlOpts.Host = "gw"
 	ctlOpts.Port = 2222
 	ctlOpts.Target = targetPortOverride
-	ctlCtx := controlTarget(ctlOpts, provider, "openssh:gw")
+	ctlCtx, err := controlTarget(ctlOpts, provider, "openssh:gw")
+	if err != nil {
+		t.Fatalf("controlTarget(openssh:gw): %v", err)
+	}
 	if ctlCtx.JumpHost != "openssh:gw" {
 		t.Fatalf("expected controlTarget(openssh:gw, -p 2222) to inherit JumpHost %q from 10.0.0.10:2222, got %q", "openssh:gw", ctlCtx.JumpHost)
 	}
@@ -2044,9 +2082,13 @@ Host 10.0.0.10
 	if err := opts.parseTarget(false); err != nil {
 		t.Fatalf("parseTarget: %v", err)
 	}
-	res, err := repo.PrepareNodeContext(context.Background(), config.EnsureNodeOptions{Target: opts.Target})
-	if err != nil || res.NodeID != "root@10.0.0.10:22" {
-		t.Fatalf("expected PrepareNodeContext(root@10.0.0.10:22) to resolve root@10.0.0.10:22, got %q (err=%v)", res.NodeID, err)
+	if err := repo.WithPendingNode(context.Background(), config.EnsureNodeOptions{Target: opts.Target}, func(lease config.PendingLease) error {
+		if lease.NodeID() != "root@10.0.0.10:22" {
+			t.Fatalf("expected WithPendingNode(root@10.0.0.10:22) to resolve root@10.0.0.10:22, got %q", lease.NodeID())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(root@10.0.0.10:22): %v", err)
 	}
 	ctlID, err := resolveControlNodeID(repo, opts.Target)
 	if err != nil || ctlID != "root@10.0.0.10:22" {
@@ -2054,7 +2096,7 @@ Host 10.0.0.10
 	}
 
 	// R10-1 Step 4: composite user@host:port selector does not match Host 10.0.0.10 block.
-	daemonRes, err := repo.PrepareNodeContext(context.Background(), config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(context.Background(), config.EnsureNodeOptions{
 		Target: config.ConnectionTarget{
 			Selector:    "ops@10.0.0.10:2200",
 			RawSelector: "ops@10.0.0.10:2200",
@@ -2063,16 +2105,17 @@ Host 10.0.0.10
 			Port:        2200,
 			HasPort:     true,
 		},
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(ops@10.0.0.10:2200): %v", err)
-	}
-	snap, err := repo.ResolveConnection(daemonRes.NodeID)
-	if err != nil {
-		t.Fatalf("ResolveConnection(%q): %v", daemonRes.NodeID, err)
-	}
-	if snap.Node.ProxyJump != "" || snap.Identity.KeyPath != "" {
-		t.Fatalf("expected composite selector ops@10.0.0.10:2200 not to inherit Host 10.0.0.10 ProxyJump/KeyPath, got jump=%q key=%q", snap.Node.ProxyJump, snap.Identity.KeyPath)
+	}, func(lease config.PendingLease) error {
+		snap, err := repo.ResolveConnection(lease.NodeID())
+		if err != nil {
+			t.Fatalf("ResolveConnection(%q): %v", lease.NodeID(), err)
+		}
+		if snap.Node.ProxyJump != "" || snap.Identity.KeyPath != "" {
+			t.Fatalf("expected composite selector ops@10.0.0.10:2200 not to inherit Host 10.0.0.10 ProxyJump/KeyPath, got jump=%q key=%q", snap.Node.ProxyJump, snap.Identity.KeyPath)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(ops@10.0.0.10:2200): %v", err)
 	}
 }
 
@@ -2130,9 +2173,16 @@ Host app
 		t.Fatalf("expected unremembered override on prod to use global Tier 3 path, got %q", sockPath)
 	}
 
-	// R10-2 (Part 2): saved node ubuntu@10.0.0.20:2222 retains OpenSSHAlias="app" when resolved via selector "app".
+	// R10-2 (Part 2) + H4 Endpoint scoping: saved node ubuntu@10.0.0.20:2222 must NOT
+	// inherit Tier-4 ControlPath from Port-2200 Host app, while a saved node matching
+	// both host and port (10.0.0.20:2200) inherits Host app's ControlPath.
 	cfgNoGlobal := repo.Snapshot()
 	cfgNoGlobal.SSHOptions = nil
+	cfgNoGlobal.Hosts.Set("10.0.0.20:2200", models.Host{Address: "10.0.0.20", Port: 2200})
+	cfgNoGlobal.Nodes.Set("ubuntu@10.0.0.20:2200", models.Node{
+		HostRef:     "10.0.0.20:2200",
+		IdentityRef: "ubuntu@10.0.0.20",
+	})
 	store2 := config.NewDefaultStore(filepath.Join(t.TempDir(), "config2.yaml"), filepath.Join(t.TempDir(), "key2"))
 	repoTier4, err := config.NewRepositoryWithOpenSSHParser(cfgNoGlobal, store2, parser)
 	if err != nil {
@@ -2142,13 +2192,25 @@ Host app
 	appOpts.Host = "app"
 	appOpts.Port = 2222
 	appOpts.Target = config.ConnectionTarget{Selector: "app", Port: 2222, HasPort: true}
-	res, err := repoTier4.PrepareNodeContext(context.Background(), config.EnsureNodeOptions{Target: appOpts.Target})
-	if err != nil || res.NodeID != "ubuntu@10.0.0.20:2222" {
-		t.Fatalf("PrepareNodeContext(-p 2222 app) = %q, err=%v", res.NodeID, err)
-	}
-	appSock, err := controlSocketPath(appOpts, repoTier4, res.NodeID)
-	if err != nil || appSock != "/tmp/app-ubuntu@10.0.0.20:2222-ubuntu@10.0.0.20:2222" {
-		t.Fatalf("expected Tier 4 OpenSSH ControlPath for saved override node, got %q (err=%v)", appSock, err)
+	if err := repoTier4.WithPendingNode(context.Background(), config.EnsureNodeOptions{Target: appOpts.Target}, func(lease config.PendingLease) error {
+		if lease.NodeID() != "ubuntu@10.0.0.20:2222" {
+			t.Fatalf("WithPendingNode(-p 2222 app) = %q", lease.NodeID())
+		}
+		appSock, err := controlSocketPath(appOpts, repoTier4, lease.NodeID())
+		if err != nil || appSock != "" {
+			t.Fatalf("H4: Port-2200 Host app must not leak Tier-4 ControlPath onto saved :2222 node, got %q (err=%v)", appSock, err)
+		}
+		appMatchOpts := NewSshOptions()
+		appMatchOpts.Host = "app"
+		appMatchOpts.Port = 2200
+		appMatchOpts.Target = config.ConnectionTarget{Selector: "app", Port: 2200, HasPort: true}
+		matchSock, err := controlSocketPath(appMatchOpts, repoTier4, "ubuntu@10.0.0.20:2200")
+		if err != nil || matchSock != "/tmp/app-ubuntu@10.0.0.20:2200-ubuntu@10.0.0.20:2200" {
+			t.Fatalf("expected matching-endpoint saved node to inherit Host app ControlPath, got %q (err=%v)", matchSock, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(-p 2222 app): %v", err)
 	}
 }
 
@@ -2205,33 +2267,39 @@ Host app
 	// 1. Prepare via raw IP first (OpenSSHAlias == ""), then re-prepare via OpenSSH alias "app"
 	// (OpenSSHAlias == "app"). Must not fail with ErrConfigConflict and must preserve "app".
 	rawTarget := config.ConnectionTarget{Selector: "10.0.0.10", User: "root", HasUser: true, Port: 2200, HasPort: true}
-	res1, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{Target: rawTarget})
-	if err != nil || res1.NodeID != "root@10.0.0.10:2200" {
-		t.Fatalf("PrepareNodeContext(10.0.0.10): got %q, err=%v", res1.NodeID, err)
-	}
-	aliasTarget := config.ConnectionTarget{Selector: "app", User: "root", HasUser: true}
-	res2, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{Target: aliasTarget})
-	if err != nil || res2.NodeID != "root@10.0.0.10:2200" {
-		t.Fatalf("PrepareNodeContext(app) after raw IP failed with conflict: got %q, err=%v", res2.NodeID, err)
-	}
-	snap, err := repo.ResolveConnection(res2.NodeID)
-	if err != nil || snap.Node.OpenSSHAlias != "app" {
-		t.Fatalf("expected pending connection to retain OpenSSHAlias='app', got %q (err=%v)", snap.Node.OpenSSHAlias, err)
-	}
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{Target: rawTarget}, func(lease1 config.PendingLease) error {
+		if lease1.NodeID() != "root@10.0.0.10:2200" {
+			t.Fatalf("WithPendingNode(10.0.0.10): got %q", lease1.NodeID())
+		}
+		aliasTarget := config.ConnectionTarget{Selector: "app", User: "root", HasUser: true}
+		return repo.WithPendingNode(ctx, config.EnsureNodeOptions{Target: aliasTarget}, func(lease2 config.PendingLease) error {
+			nodeID := lease2.NodeID()
+			if nodeID != "root@10.0.0.10:2200" {
+				t.Fatalf("WithPendingNode(app) after raw IP got %q", nodeID)
+			}
+			snap, err := repo.ResolveConnection(nodeID)
+			if err != nil || snap.Node.OpenSSHAlias != "app" {
+				t.Fatalf("expected pending connection to retain OpenSSHAlias='app', got %q (err=%v)", snap.Node.OpenSSHAlias, err)
+			}
 
-	// 2. ConfirmNodeContext must succeed even if another writer already saved root@10.0.0.10:2200
-	// without OpenSSHAlias, and must keep OpenSSHAlias in session memory + Frozen().
-	if err := repo.ConfirmNodeContext(ctx, res2.NodeID); err != nil {
-		t.Fatalf("ConfirmNodeContext(%q) failed: %v", res2.NodeID, err)
-	}
-	snapAfter, err := repo.ResolveConnection(res2.NodeID)
-	if err != nil || snapAfter.Node.OpenSSHAlias != "app" {
-		t.Fatalf("expected confirmed node to retain session OpenSSHAlias='app', got %q (err=%v)", snapAfter.Node.OpenSSHAlias, err)
-	}
-	frozen := repo.Frozen()
-	frozenSnap, err := frozen.ResolveConnection(res2.NodeID)
-	if err != nil || frozenSnap.Node.OpenSSHAlias != "app" {
-		t.Fatalf("expected Frozen() provider to retain OpenSSHAlias='app', got %q (err=%v)", frozenSnap.Node.OpenSSHAlias, err)
+			// 2. Confirm must succeed even if another writer already saved root@10.0.0.10:2200
+			// without OpenSSHAlias, and must keep OpenSSHAlias in session memory + Frozen().
+			if err := lease2.Confirm(ctx); err != nil {
+				t.Fatalf("lease2.Confirm(%q) failed: %v", nodeID, err)
+			}
+			snapAfter, err := repo.ResolveConnection(nodeID)
+			if err != nil || snapAfter.Node.OpenSSHAlias != "app" {
+				t.Fatalf("expected confirmed node to retain session OpenSSHAlias='app', got %q (err=%v)", snapAfter.Node.OpenSSHAlias, err)
+			}
+			frozen := repo.Frozen()
+			frozenSnap, err := frozen.ResolveConnection(nodeID)
+			if err != nil || frozenSnap.Node.OpenSSHAlias != "app" {
+				t.Fatalf("expected Frozen() provider to retain OpenSSHAlias='app', got %q (err=%v)", frozenSnap.Node.OpenSSHAlias, err)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("WithPendingNode(raw/alias): %v", err)
 	}
 }
 
@@ -2315,8 +2383,9 @@ Host single-addr-host
 		t.Fatalf("expected Tier 4 lookup for local node 'prod' (Alias: web-alias) to pick /tmp/specific-web-alias-*, got %q", sockProd)
 	}
 
-	// 2. Saved node root@10.0.0.55:2222 accessed via OpenSSH alias "single-addr-host" with -p 2222
-	// records OpenSSHAlias="single-addr-host" and resolves its ControlPath (/tmp/single-addr-host-%C).
+	// 2. H4 Endpoint scoping: saved node root@10.0.0.55:2222 accessed via Port-2200
+	// OpenSSH alias "single-addr-host" with -p 2222 must NOT inherit the :2200 stanza,
+	// while a saved node at matching endpoint 10.0.0.55:2200 inherits /tmp/single-addr-host-*.
 	opts55 := NewSshOptions()
 	opts55.Host = "single-addr-host"
 	opts55.Port = 2222
@@ -2325,8 +2394,22 @@ Host single-addr-host
 	if err != nil {
 		t.Fatalf("controlSocketPath(single-addr-host -p 2222): %v", err)
 	}
-	if !strings.HasPrefix(sock55, "/tmp/single-addr-host-") {
-		t.Fatalf("expected OpenSSH alias with -p 2222 on saved node to use /tmp/single-addr-host-*, got %q", sock55)
+	if sock55 != "" {
+		t.Fatalf("H4: Port-2200 Host single-addr-host must not leak onto saved :2222 node, got %q", sock55)
+	}
+	cfg.Hosts.Set("h-55-2200", models.Host{Address: "10.0.0.55", Port: 2200})
+	cfg.Nodes.Set("root@10.0.0.55:2200", models.Node{HostRef: "h-55-2200", IdentityRef: "id-root"})
+	providerMatch := config.NewProviderWithOpenSSHParser(cfg, parser)
+	opts55Match := NewSshOptions()
+	opts55Match.Host = "single-addr-host"
+	opts55Match.Port = 2200
+	opts55Match.Target = config.ConnectionTarget{Selector: "single-addr-host", Port: 2200, HasPort: true}
+	sock55Match, err := controlSocketPath(opts55Match, providerMatch, "root@10.0.0.55:2200")
+	if err != nil {
+		t.Fatalf("controlSocketPath(single-addr-host -p 2200): %v", err)
+	}
+	if !strings.HasPrefix(sock55Match, "/tmp/single-addr-host-") {
+		t.Fatalf("expected matching-endpoint saved node on :2200 to use /tmp/single-addr-host-*, got %q", sock55Match)
 	}
 }
 
@@ -2344,7 +2427,12 @@ Host demo
 	}
 	cfg := newEmptyTestConfig()
 	cfg.Hosts.Set("10.0.0.70:2200", models.Host{Address: "10.0.0.70", Port: 2200})
+	cfg.Hosts.Set("10.0.0.254:22", models.Host{Address: "10.0.0.254", Port: 22})
 	cfg.Identities.Set("ubuntu@10.0.0.70", models.Identity{User: "ubuntu", AuthType: "auto"})
+	cfg.Nodes.Set("saved-jump", models.Node{
+		HostRef:     "10.0.0.254:22",
+		IdentityRef: "ubuntu@10.0.0.70",
+	})
 	cfg.Nodes.Set("saved-demo", models.Node{
 		HostRef:     "10.0.0.70:2200",
 		IdentityRef: "ubuntu@10.0.0.70",
@@ -2379,6 +2467,15 @@ Host demo
 	if resOverride.MatchedNodeID != "" || resOverride.NodeID != "ubuntu@10.0.0.70:2222" {
 		t.Fatalf("expected unremembered override on OpenSSH alias to have MatchedNodeID='', NodeID='ubuntu@10.0.0.70:2222', got %+v", resOverride)
 	}
+}
+
+func mustControlTarget(t *testing.T, opts *SshOptions, provider config.ConfigProvider, nodeID string) ssh.TargetContext {
+	t.Helper()
+	got, err := controlTarget(opts, provider, nodeID)
+	if err != nil {
+		t.Fatalf("controlTarget(%q): %v", nodeID, err)
+	}
+	return got
 }
 
 func verifyRound11UnifiedInvariantMatrix(t *testing.T) {
@@ -2456,42 +2553,46 @@ Host jump-alias
 		}
 		readOnlyProvider := config.NewProviderWithOpenSSHParser(baseCfg.Snapshot(), parser)
 
-		prepRes, prepErr := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{Target: target})
 		ensureRes, ensureErr := ensureRepo.EnsureNodeContext(ctx, config.EnsureNodeOptions{Target: target})
 		resTarget, resErr := config.ResolveTarget(readOnlyProvider, target)
+		prepErr := repo.WithPendingNode(ctx, config.EnsureNodeOptions{Target: target}, func(lease config.PendingLease) error {
+			prepNodeID := lease.NodeID()
+			prepCreated := repo.IsPendingNode(prepNodeID)
+			if resErr != nil || ensureErr != nil {
+				t.Fatalf("target %+v: WithPendingNode succeeded while Ensure err=%v ResolveTarget err=%v", target, ensureErr, resErr)
+			}
+			if prepNodeID != resTarget.NodeID || prepCreated != resTarget.Created ||
+				ensureRes.NodeID != resTarget.NodeID || ensureRes.Created != resTarget.Created {
+				t.Fatalf("target %+v: Prepare=(%q,%v) Ensure=(%q,%v) ResolveTarget=(%q,%v)",
+					target, prepNodeID, prepCreated, ensureRes.NodeID, ensureRes.Created, resTarget.NodeID, resTarget.Created)
+			}
+
+			opts := NewSshOptions()
+			opts.Host = target.Selector
+			opts.User = target.User
+			opts.Port = target.Port
+			opts.JumpHost = target.ProxyJump
+			opts.Target = target
+
+			connectCtx := mustControlTarget(t, opts, repo, prepNodeID)
+			ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
+			if err != nil {
+				t.Fatalf("target %+v: resolveControlNodeID failed: %v", target, err)
+			}
+			ctlCtx := mustControlTarget(t, opts, readOnlyProvider, ctlNodeID)
+			if connectCtx.CanonicalTargetIdentity() != ctlCtx.CanonicalTargetIdentity() {
+				t.Fatalf("target %+v: connect TargetContext %+v != control TargetContext %+v", target, connectCtx, ctlCtx)
+			}
+
+			connectSock, err1 := controlSocketPath(opts, repo, prepNodeID)
+			ctlSock, err2 := controlSocketPath(opts, readOnlyProvider, ctlNodeID)
+			if err1 != nil || err2 != nil || connectSock != ctlSock {
+				t.Fatalf("target %+v: connect socket (%q, %v) != control socket (%q, %v)", target, connectSock, err1, ctlSock, err2)
+			}
+			return nil
+		})
 		if (prepErr != nil) != (resErr != nil) || (prepErr != nil) != (ensureErr != nil) {
 			t.Fatalf("target %+v: Prepare err=%v vs Ensure err=%v vs ResolveTarget err=%v", target, prepErr, ensureErr, resErr)
-		}
-		if prepErr != nil {
-			continue
-		}
-		if prepRes.NodeID != resTarget.NodeID || prepRes.Created != resTarget.Created ||
-			ensureRes.NodeID != resTarget.NodeID || ensureRes.Created != resTarget.Created {
-			t.Fatalf("target %+v: Prepare=(%q,%v) Ensure=(%q,%v) ResolveTarget=(%q,%v)",
-				target, prepRes.NodeID, prepRes.Created, ensureRes.NodeID, ensureRes.Created, resTarget.NodeID, resTarget.Created)
-		}
-
-		opts := NewSshOptions()
-		opts.Host = target.Selector
-		opts.User = target.User
-		opts.Port = target.Port
-		opts.JumpHost = target.ProxyJump
-		opts.Target = target
-
-		connectCtx := controlTarget(opts, repo, prepRes.NodeID)
-		ctlNodeID, err := resolveControlNodeID(readOnlyProvider, target)
-		if err != nil {
-			t.Fatalf("target %+v: resolveControlNodeID failed: %v", target, err)
-		}
-		ctlCtx := controlTarget(opts, readOnlyProvider, ctlNodeID)
-		if connectCtx.CanonicalTargetIdentity() != ctlCtx.CanonicalTargetIdentity() {
-			t.Fatalf("target %+v: connect TargetContext %+v != control TargetContext %+v", target, connectCtx, ctlCtx)
-		}
-
-		connectSock, err1 := controlSocketPath(opts, repo, prepRes.NodeID)
-		ctlSock, err2 := controlSocketPath(opts, readOnlyProvider, ctlNodeID)
-		if err1 != nil || err2 != nil || connectSock != ctlSock {
-			t.Fatalf("target %+v: connect socket (%q, %v) != control socket (%q, %v)", target, connectSock, err1, ctlSock, err2)
 		}
 	}
 
@@ -2567,35 +2668,36 @@ Host jump-alias
 	}
 
 	// R13-1a: controlSocketPath and controlTarget with empty opts.Host and nodeID="openssh:app-alias"
-	// must keep OriginalHost="openssh:app-alias" (not strip "openssh:" into "dev@10.0.0.20:2200").
+	// must strip internal "openssh:" prefix to OriginalHost="app-alias" (not rewrite into "dev@10.0.0.20:2200").
 	emptyHostOpts := NewSshOptions()
-	tCtx := controlTarget(emptyHostOpts, repo, "openssh:app-alias")
-	if tCtx.OriginalHost != "openssh:app-alias" {
-		t.Fatalf("expected OriginalHost='openssh:app-alias' when opts.Host is empty, got %q", tCtx.OriginalHost)
+	tCtx := mustControlTarget(t, emptyHostOpts, repo, "openssh:app-alias")
+	if tCtx.OriginalHost != "app-alias" {
+		t.Fatalf("expected OriginalHost='app-alias' when opts.Host is empty, got %q", tCtx.OriginalHost)
 	}
 	sock, err := controlSocketPath(emptyHostOpts, repo, "openssh:app-alias")
-	if err != nil || sock != "/tmp/tier4-app-openssh:app-alias-openssh:jump-alias" {
+	if err != nil || sock != "/tmp/tier4-app-app-alias-openssh:jump-alias" {
 		t.Fatalf("unexpected socket path for openssh:app-alias with empty opts.Host: %q (err=%v)", sock, err)
 	}
 
 	// R13-1b: pending node with custom IdentityFile preserves KeyPath in ResolveTarget when queried by nodeID.
 	customKeyPath := filepath.Join(t.TempDir(), "pending-custom-key")
-	prep, err := repo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	if err := repo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target:       config.ConnectionTarget{Selector: "10.0.0.88", User: "ops", HasUser: true, Port: 2222, HasPort: true},
 		IdentityFile: customKeyPath,
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(10.0.0.88): %v", err)
-	}
-	pendingCtx := controlTarget(NewSshOptions(), repo, prep.NodeID)
-	if pendingCtx.KeyPath != customKeyPath {
-		t.Fatalf("expected controlTarget on pending node %q to retain KeyPath %q, got %q", prep.NodeID, customKeyPath, pendingCtx.KeyPath)
+	}, func(lease config.PendingLease) error {
+		pendingCtx := mustControlTarget(t, NewSshOptions(), repo, lease.NodeID())
+		if pendingCtx.KeyPath != customKeyPath {
+			t.Fatalf("expected controlTarget on pending node %q to retain KeyPath %q, got %q", lease.NodeID(), customKeyPath, pendingCtx.KeyPath)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithPendingNode(10.0.0.88): %v", err)
 	}
 
 	// R13-2: controlTarget with provider == nil matches provider != nil for composite and explicit targets.
 	compOpts := NewSshOptions()
 	compOpts.Host = "ops@10.0.0.10:2222"
-	nilCtx1 := controlTarget(compOpts, nil, "")
+	nilCtx1 := mustControlTarget(t, compOpts, nil, "")
 	if nilCtx1.Host != "10.0.0.10" || nilCtx1.User != "ops" || nilCtx1.Port != 2222 || nilCtx1.OriginalHost != "ops@10.0.0.10:2222" {
 		t.Fatalf("unexpected nil-provider controlTarget for composite Host: %+v", nilCtx1)
 	}
@@ -2604,7 +2706,7 @@ Host jump-alias
 	expOpts.User = "ops"
 	expOpts.Port = 2222
 	expOpts.JumpHost = "none"
-	nilCtx2 := controlTarget(expOpts, nil, "")
+	nilCtx2 := mustControlTarget(t, expOpts, nil, "")
 	if nilCtx2.OriginalHost != "ops@10.0.0.10:2222" || nilCtx2.JumpHost != "" {
 		t.Fatalf("unexpected nil-provider controlTarget for explicit flags: %+v", nilCtx2)
 	}
@@ -2614,7 +2716,7 @@ Host jump-alias
 	noneOpts.Host = "app-alias"
 	noneOpts.JumpHost = "none"
 	noneSock, err := controlSocketPath(noneOpts, repo, "openssh:app-alias")
-	if err != nil || noneSock != "/tmp/tier4-app-openssh:app-alias-" {
+	if err != nil || noneSock != "/tmp/tier4-app-app-alias-" {
 		t.Fatalf("expected -J none to clear %s in ControlPath, got %q (err=%v)", "%j", noneSock, err)
 	}
 	adp := adapter.NewSSHAdapter(repo, adapter.WithSessionAuthOverride("openssh:app-alias", adapter.SessionAuth{ProxyJump: "none"}))
@@ -2682,7 +2784,10 @@ func verifyRound15ControlProxySudoAndScpTagParity(t *testing.T) {
 	scpOpts.Source = "local.txt"
 	scpOpts.Dest = ":/tmp/remote.txt"
 
-	paths := scpOpts.collectTargetPaths(tagRepo)
+	paths, err := scpOpts.collectTargetPaths(tagRepo)
+	if err != nil {
+		t.Fatalf("collectTargetPaths(tagRepo) failed: %v", err)
+	}
 	if len(paths) != 1 {
 		t.Fatalf("expected 1 target path from collectTargetPaths, got %d", len(paths))
 	}
@@ -2694,24 +2799,24 @@ func verifyRound15ControlProxySudoAndScpTagParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveTargetForPath(collectTargetPaths) failed: %v", err)
 	}
-	prepCollect, err := tagRepo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
+	if err := tagRepo.WithPendingNode(ctx, config.EnsureNodeOptions{
 		Target: collectTarget,
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(collectTargetPaths) failed: %v", err)
-	}
-	batchTarget, err := scpOpts.resolveTargetForPath(batchAddr)
-	if err != nil {
-		t.Fatalf("resolveTargetForPath(runBatch) failed: %v", err)
-	}
-	prepBatch, err := tagRepo.PrepareNodeContext(ctx, config.EnsureNodeOptions{
-		Target: batchTarget,
-	})
-	if err != nil {
-		t.Fatalf("PrepareNodeContext(runBatch) failed: %v", err)
-	}
-	if prepCollect.NodeID != "tagged-node" || prepBatch.NodeID != "tagged-node" || prepCollect.Created || prepBatch.Created {
-		t.Fatalf("expected both collectTargetPaths and runBatch to match existing 'tagged-node' without creating a new node, got collect=%+v batch=%+v", prepCollect, prepBatch)
+	}, func(collectLease config.PendingLease) error {
+		batchTarget, err := scpOpts.resolveTargetForPath(batchAddr)
+		if err != nil {
+			t.Fatalf("resolveTargetForPath(runBatch) failed: %v", err)
+		}
+		return tagRepo.WithPendingNode(ctx, config.EnsureNodeOptions{
+			Target: batchTarget,
+		}, func(batchLease config.PendingLease) error {
+			if collectLease.NodeID() != "tagged-node" || batchLease.NodeID() != "tagged-node" ||
+				tagRepo.IsPendingNode(collectLease.NodeID()) || tagRepo.IsPendingNode(batchLease.NodeID()) {
+				t.Fatalf("expected both collectTargetPaths and runBatch to match existing 'tagged-node' without creating a new node, got collect=%q batch=%q", collectLease.NodeID(), batchLease.NodeID())
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("WithPendingNode(collect/batch) failed: %v", err)
 	}
 }
 
@@ -2720,15 +2825,18 @@ func verifyRound16ControlEdgeCases(t *testing.T) {
 	ctx := context.Background()
 	target := ssh.TargetContext{Host: "10.0.0.50", User: "ops", Port: 22, OriginalHost: "web-50"}
 
-	// 1. Round 16: resolveEffectiveControlNodeID strips user@ and :port from openssh: composite nodeID.
+	// 1. Round 16 (updated R5 P2-13): resolveControlSessionLookup strips user@ and :port from openssh: composite nodeID without mutating provider.
 	aliasCfg := newEmptyTestConfig()
 	aliasProvider := config.NewProviderWithoutOpenSSH(aliasCfg)
-	effNodeID := resolveEffectiveControlNodeID(aliasProvider, "openssh:ops@my-jump-alias:2222", "ops@10.0.0.77:2222")
-	if effNodeID != "ops@10.0.0.77:2222" {
-		t.Fatalf("expected effective node ID 'ops@10.0.0.77:2222', got %q", effNodeID)
+	lookupKey, sessionAuth := resolveControlSessionLookup(nil, aliasProvider, "openssh:ops@my-jump-alias:2222", config.ConnectionTarget{}, ssh.TargetContext{OriginalHost: "ops@10.0.0.77:2222"})
+	if lookupKey != "ops@10.0.0.77:2222" {
+		t.Fatalf("expected lookupKey 'ops@10.0.0.77:2222', got %q", lookupKey)
 	}
-	if gotAlias := aliasProvider.NodeOpenSSHAlias("ops@10.0.0.77:2222"); gotAlias != "my-jump-alias" {
-		t.Fatalf("expected clean OpenSSH alias 'my-jump-alias', got %q", gotAlias)
+	if sessionAuth.OriginalHost != "my-jump-alias" {
+		t.Fatalf("expected clean OpenSSH alias 'my-jump-alias', got %q", sessionAuth.OriginalHost)
+	}
+	if gotAlias := aliasProvider.NodeOpenSSHAlias("ops@10.0.0.77:2222"); gotAlias != "" {
+		t.Fatalf("expected zero provider side-map mutation, got %q", gotAlias)
 	}
 
 	// 2. Round 16: Validate skips prepareCommandPlan for non-proxy -O commands, and ExecuteControlCommand validates control options.
@@ -2808,9 +2916,16 @@ func TestControlMasterAsk_HandoffAskpassAndControlPathReuse(t *testing.T) {
 	if !canHandoffMaster(liveAskMaster) {
 		t.Fatal("expected canHandoffMaster(liveAskMaster) == true for ControlMaster=ask with ControlPersist=10m")
 	}
-	daemonArgs := sshOpts.muxDaemonArgs("ask-node", sockPath, liveAskMaster)
-	if !containsOptionArg(daemonArgs, "ControlMaster=ask") {
-		t.Fatalf("expected muxDaemonArgs to include '-o ControlMaster=ask', got %v", daemonArgs)
+	spec := sshOpts.buildMuxDaemonSpec("ask-node", sockPath, liveAskMaster)
+	if spec.ControlMaster != ssh.ControlMasterAsk {
+		t.Fatalf("expected ControlMaster=ask in mux daemon spec, got %+v", spec)
+	}
+	childAsk := NewSshOptions()
+	if err := childAsk.applyMuxDaemonSpec(spec); err != nil {
+		t.Fatalf("applyMuxDaemonSpec: %v", err)
+	}
+	if !slices.Contains(childAsk.control.Options, "ControlMaster=ask") {
+		t.Fatalf("expected applied daemon options to include ControlMaster=ask, got %v", childAsk.control.Options)
 	}
 
 	assertDetachedAskpassConfirmSession(t, ctx)
@@ -2838,15 +2953,6 @@ func assertAllowReuseControlFlags(t *testing.T) {
 	if err != nil || optsOptMasterAndS.AllowReuse {
 		t.Fatalf("expected AllowReuse=false when -o ControlMaster=ask and -S are both specified, got opts=%+v err=%v", optsOptMasterAndS, err)
 	}
-}
-
-func containsOptionArg(args []string, want string) bool {
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "-o" && args[i+1] == want {
-			return true
-		}
-	}
-	return false
 }
 
 func assertDetachedAskpassConfirmSession(t *testing.T, ctx context.Context) {

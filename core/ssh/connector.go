@@ -4,20 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
-	"path/filepath"
-	"slices"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/wentf9/xops-cli/core/concurrent"
+	"github.com/wentf9/xops-cli/core/fsx"
 	logger "github.com/wentf9/xops-cli/core/log"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/agent"
-	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -44,9 +43,10 @@ type Connector struct {
 	interactionTimeout time.Duration
 	handshakeTimeout   time.Duration
 	baseDialer         Dialer
-	// 连接池：缓存 nodeName -> *ssh.Client
-	clients *concurrent.Map[string, *PooledClient]
-	// singleflight 组，用来控制并发和去重
+	// pool stores live and retired *PooledClient instances keyed solely by Merkle
+	// HopDigest, owning CAS parent-generation checks and per-client keepalives.
+	pool *connPool
+	// singleflight group keyed by HopDigest.String() to coalesce identical hops.
 	sf singleflight.Group
 	// 自动接受新的主机密钥
 	AcceptNewHostKey atomic.Bool
@@ -64,13 +64,12 @@ type Connector struct {
 	closeErr        error
 	connectWG       sync.WaitGroup
 
-	// kaMu 保护 keepAliveCfg 的启用/关闭（keepAlives 自带分片锁，无需 kaMu）
+	// kaMu protects keepAliveCfg (connector-wide keepalive enable/disable).
+	// Lock ordering: connPool.mu -> kaMu -> PooledClient.kaMu; lifecycleMu -> kaMu.
 	kaMu sync.Mutex
 	// keepAliveCfg 为 nil 表示未启用周期心跳（CLI 短生命周期命令默认不启用）
 	keepAliveCfg *keepAliveConfig
-	// keepAlives 心跳注册表：nodeName -> 运行中的心跳条目
-	keepAlives *concurrent.Map[string, *keepAliveEntry]
-	// keepAliveWG 覆盖配置 watcher 及已从注册表驱逐、但尚未完全返回的心跳 goroutine。
+	// keepAliveWG covers the config watcher and all PooledClient-owned keepalive goroutines.
 	keepAliveWG sync.WaitGroup
 	logger      logger.DebugLogger
 	diagnostics logger.DiagnosticObserver
@@ -78,20 +77,10 @@ type Connector struct {
 
 // keepAliveConfig 描述 Connector 级心跳配置（见 EnableKeepAlive）
 type keepAliveConfig struct {
-	ctx               context.Context // 根心跳 ctx，取消后级联终止所有 per-node 心跳
+	ctx               context.Context // 根心跳 ctx，取消后级联终止所有非节点级心跳
 	cancel            context.CancelFunc
 	interval, timeout time.Duration
 }
-
-// keepAliveEntry 单个连接的心跳注册条目
-type keepAliveEntry struct {
-	cancel     context.CancelFunc // per-node ctx 的取消函数
-	client     *PooledClient      // 心跳目标，用于驱逐时指针比对防止误删新连接
-	done       <-chan struct{}    // 心跳 goroutine 的退出通知
-	nodeScoped bool               // 是否由节点自身的 ServerAliveInterval 驱动（独立于全局 keepAliveCfg 生命周期）
-}
-
-var knownHostsFileMutex sync.Mutex
 
 // ErrConnectorClosed 表示 Connector 已执行 CloseAll，不能再建立或返回连接。
 var ErrConnectorClosed = errors.New("ssh connector is closed")
@@ -159,11 +148,10 @@ func NewConnector(provider ConnectionProvider, opts ...Option) *Connector {
 		secretPrompter:     rejectInteraction{},
 		hostKeyConfirmer:   rejectInteraction{},
 		interactionTimeout: DefaultInteractionTimeout,
-		clients:            concurrent.NewMap[string, *PooledClient](concurrent.HashString),
+		pool:               newConnPool(),
 		lifecycleCtx:       lifecycleCtx,
 		lifecycleCancel:    lifecycleCancel,
 		closeDone:          make(chan struct{}),
-		keepAlives:         concurrent.NewMap[string, *keepAliveEntry](concurrent.HashString),
 		logger:             logger.NopLogger,
 	}
 	if resolver, ok := provider.(SecretResolver); ok {
@@ -223,9 +211,27 @@ func WithSessionConfirmer(confirmer SessionConfirmer) Option {
 }
 
 type connectionPlanNode struct {
-	name    string
-	cfg     *ClientConfig
-	control *ControlConfig
+	name         string
+	digest       HopDigest
+	parentDigest HopDigest
+	cfg          *ClientConfig
+	control      *ControlConfig
+}
+
+func assignPlanDigests(plan []connectionPlanNode) {
+	parent := ZeroHopDigest
+	for i := len(plan) - 1; i >= 0; i-- {
+		plan[i].parentDigest = parent
+		plan[i].digest = DigestClientConfig(plan[i].cfg, parent)
+		parent = plan[i].digest
+	}
+}
+
+func (n connectionPlanNode) hopDigest() HopDigest {
+	if !n.digest.IsZero() {
+		return n.digest
+	}
+	return DigestClientConfig(n.cfg, n.parentDigest)
 }
 
 var errProxyTransportClosed = errors.New("proxy transport generation is closed")
@@ -250,9 +256,9 @@ func (c *Connector) Connect(ctx context.Context, nodeName string) (*Client, erro
 		return nil, err
 	}
 
-	// A downstream probe can invalidate the jump clients already visited in
-	// this plan. Restart outside singleflight, so no node task waits recursively
-	// for another node task. Bound restarts even under repeated concurrent loss.
+	// A downstream probe or stale parent generation can invalidate a hop already
+	// visited in this plan. Restart outside singleflight, so no node task waits
+	// recursively for another node task. Bound restarts even under repeated loss.
 	rebuildLimit := len(plan) - 1
 	for rebuilds := 0; ; rebuilds++ {
 		client, err := c.connectPlan(ctx, plan)
@@ -268,94 +274,177 @@ func (c *Connector) Connect(ctx context.Context, nodeName string) (*Client, erro
 	}
 }
 
-// reuseJumpChainedTarget reuses the final target without rebuilding its jump
-// chain. Cached intermediate hops are still validated first: a bastion that
-// stops answering while it keeps forwarding would otherwise go unnoticed,
-// because the target's own probe only exercises the outermost session. A hop
-// without a cached transport contributes nothing to check, which is exactly the
-// case where the target's control master must be used without dialing the
-// bastion. Hops go through the node's shared task so the probe runs on the
-// connector lifecycle: one caller's cancellation must not interrupt a transport
-// other callers still use. The validated hops are returned so the chain build
-// can reuse them instead of probing the same transports a second time.
-func (c *Connector) reuseJumpChainedTarget(ctx context.Context, plan []connectionPlanNode) (*Client, map[string]*Client, error) {
-	validated := make(map[string]*Client, len(plan)-1)
+func isClientTransportClosed(client *Client) bool {
+	if client == nil {
+		return true
+	}
+	return isRootConnClosed(client.rootConn)
+}
+
+// probeCachedIntermediateHops probes any cached intermediate hops (index > 0)
+// in reuse-only mode so dead cached bastions are evicted before attempting to
+// reuse or attach to plan[0]'s ControlMaster. A dead intermediate hop returns
+// errJumpChainRequired after eviction and does NOT abort the fast-path; only
+// fatal/cancellation/security errors abort immediately.
+func (c *Connector) probeCachedIntermediateHops(ctx context.Context, plan []connectionPlanNode, snapshot []*PooledClient) error {
 	for index := len(plan) - 1; index > 0; index-- {
-		planNode := plan[index]
-		cached, ok := c.clients.Get(planNode.name)
-		if !ok || cached.SSHClient.Conn == nil {
+		if snapshot[index] == nil {
 			continue
 		}
-		hopClient, err := c.connectPlannedNode(ctx, planNode, nil, true)
-		if err != nil {
-			// Only "not reusable" falls back to building the chain; a canceled caller
-			// or a closed connector must surface as itself so the caller stops here and
-			// the failure keeps the hop it happened on.
-			c.getLogger().Debugf("mux: cached jump hop %s is not reusable (%v)", planNode.name, err)
+		if _, err := c.connectPlannedNode(ctx, plan[index], nil, nil, true); err != nil {
 			if errors.Is(err, errJumpChainRequired) {
-				// The cached hop was stale and evicted; evict any in-process cached
-				// target that rode on it, but still let plan[0] attach to an external
-				// control master socket if one exists on disk.
-				if staleTarget, ok := c.clients.Get(plan[0].name); ok {
-					c.evictCachedClient(plan[0].name, staleTarget)
-					_ = staleTarget.interrupt()
-				}
-				validated = nil
-				break
+				continue
 			}
-			return nil, nil, err
+			return err
 		}
-		// This transport was validated a moment ago on the connector lifecycle;
-		// probing it again while the chain is rebuilt would repeat a network
-		// round trip per cached hop.
-		validated[planNode.name] = hopClient
 	}
-	client, err := c.connectPlannedNode(ctx, plan[0], nil, true)
-	return client, validated, err
+	return nil
+}
+
+// validateCachedChain probes every hop of a cached chain approved by
+// canReuseCachedChain, verifying that parent/child RootConn generations remain
+// consistent across probes.
+func (c *Connector) validateCachedChain(ctx context.Context, plan []connectionPlanNode, snapshot []*PooledClient) (*Client, error) {
+	if snapshot[0] != nil && snapshot[0].ControlSocketPath != "" {
+		// ControlMaster-attached target: still probe any cached intermediate hops
+		// so a dead bastion is evicted, then validate or re-attach the target proxy.
+		if err := c.probeCachedIntermediateHops(ctx, plan, snapshot); err != nil {
+			return nil, err
+		}
+		return c.connectPlannedNode(ctx, plan[0], nil, nil, true)
+	}
+
+	var prevClient *Client
+	for index := len(plan) - 1; index >= 0; index-- {
+		var expectParent *PooledClient
+		if prevClient != nil {
+			expectParent = prevClient.pooled
+		}
+		hopClient, err := c.connectPlannedNode(ctx, plan[index], nil, expectParent, true)
+		if err != nil {
+			return nil, err
+		}
+		if expectParent != nil && !isConsistentParentChildTransport(expectParent, hopClient.pooled) {
+			if hopClient.pooled != nil {
+				c.pool.Retire(plan[index].hopDigest(), hopClient.pooled)
+			}
+			return nil, errJumpChainRequired
+		}
+		prevClient = hopClient
+	}
+	return prevClient, nil
+}
+
+// tryAttachTargetControlMaster attempts to attach a jump-chained target to an
+// already-running ControlMaster socket on disk without dialing or
+// re-authenticating to its bastion.
+func (c *Connector) tryAttachTargetControlMaster(ctx context.Context, plan []connectionPlanNode, snapshot []*PooledClient) (*Client, error) {
+	if err := c.probeCachedIntermediateHops(ctx, plan, snapshot); err != nil {
+		return nil, err
+	}
+	return c.connectPlannedNode(ctx, plan[0], nil, nil, true)
+}
+
+func (c *Connector) reanchorPlanNodeParent(planNode *connectionPlanNode, expectParent *PooledClient) {
+	if expectParent == nil {
+		return
+	}
+	parentDigest := c.pool.DigestOf(expectParent)
+	if parentDigest.IsZero() || parentDigest == planNode.parentDigest {
+		return
+	}
+	planNode.parentDigest = parentDigest
+	planNode.digest = DigestClientConfig(planNode.cfg, planNode.parentDigest)
+}
+
+func isPooledTargetUnusable(target *PooledClient) bool {
+	return target == nil || target.SSHClient == nil || isRootConnClosed(target.RootConn)
+}
+
+func (c *Connector) tryReuseMultiHopPlan(ctx context.Context, plan []connectionPlanNode) (*Client, bool, error) {
+	snapshot := c.pool.SnapshotChain(plan)
+	if canReuseCachedChain(plan, snapshot) {
+		alreadyTriedTargetMux := snapshot[0] != nil && snapshot[0].ControlSocketPath != ""
+		reused, err := c.validateCachedChain(ctx, plan, snapshot)
+		if err == nil {
+			return reused, true, nil
+		}
+		if !errors.Is(err, errJumpChainRequired) {
+			return nil, true, err
+		}
+		if alreadyTriedTargetMux {
+			return nil, false, nil
+		}
+		// A cached in-memory jump chain was evicted/retired during validation;
+		// refresh the snapshot and fall through to check for an independent
+		// live ControlMaster on plan[0] before dialing the jump chain.
+		snapshot = c.pool.SnapshotChain(plan)
+	}
+	if !isPooledTargetUnusable(snapshot[0]) {
+		return nil, false, nil
+	}
+	hasSocket, sockErr := c.hasControlSocket(plan[0])
+	if sockErr != nil {
+		c.getLogger().Debugf("mux: skip target control master probe for node %s: %v", plan[0].name, sockErr)
+		return nil, false, nil
+	}
+	if !hasSocket {
+		return nil, false, nil
+	}
+	reused, err := c.tryAttachTargetControlMaster(ctx, plan, snapshot)
+	if err == nil && reused != nil {
+		return reused, true, nil
+	}
+	if err != nil && !errors.Is(err, errJumpChainRequired) {
+		return nil, true, err
+	}
+	return nil, false, nil
 }
 
 func (c *Connector) connectPlan(ctx context.Context, plan []connectionPlanNode) (*Client, error) {
-	var connected *Client
-	// A cached target transport or an active control master already carries the
-	// whole jump chain, so reusing it must not dial (and re-authenticate to) the
-	// bastion first. Probe the final target alone before building the chain; an
-	// unreusable target reports errJumpChainRequired and falls through below.
-	var validatedHops map[string]*Client
+	// For multi-hop plans, reuse a fully cached chain (or attach to an active
+	// target ControlMaster) before dialing intermediate hops. The reuse predicate
+	// is pure: every hop's Merkle HopDigest must hit and parent/child RootConn
+	// generations must match.
 	if len(plan) > 1 {
-		reused, validated, err := c.reuseJumpChainedTarget(ctx, plan)
-		if err == nil {
-			return reused, nil
+		if reused, handled, err := c.tryReuseMultiHopPlan(ctx, plan); handled {
+			return reused, err
 		}
-		if !errors.Is(err, errJumpChainRequired) {
-			return nil, err
-		}
-		validatedHops = validated
 	}
+
+	var connected *Client
 	for index := len(plan) - 1; index >= 0; index-- {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("connect node '%s' canceled: %w", plan[0].name, err)
 		}
 
 		planNode := plan[index]
-		if validated, ok := validatedHops[planNode.name]; ok && validated != nil {
-			// Already validated in this call; reuse it instead of dialing the hop
-			// again. It still carries the whole chain for the next hop below.
-			connected = validated
-			continue
-		}
-		dialer := c.baseDialer
-		if dialer == nil {
-			dialer = c.directDialerFor(planNode.cfg)
-		}
-		if planNode.cfg.ProxyJump != "" {
+		var (
+			dialer       Dialer
+			expectParent *PooledClient
+		)
+		switch {
+		case planNode.cfg.ProxyJump != "":
 			if connected == nil {
 				return nil, fmt.Errorf("resolved proxy jump '%s' for node '%s' has no client", planNode.cfg.ProxyJump, planNode.name)
 			}
-			dialer = &SSHProxyDialer{Client: connected.sshClient, RootConn: connected.rootConn}
+			dialer = &SSHProxyDialer{
+				Client:        connected.sshClient,
+				RootConn:      connected.rootConn,
+				abortUpstream: c.upstreamAbortFunc(connected.pooled, connected.rootConn),
+			}
+			expectParent = connected.pooled
+			c.reanchorPlanNodeParent(&planNode, expectParent)
+		case planNode.cfg.Options.ActiveProxyCommand() != "":
+			dialer = &proxyCommandDialer{connector: c, planNode: planNode}
+		case c.baseDialer != nil:
+			dialer = c.baseDialer
+		default:
+			dialer = c.directDialerFor(planNode.cfg)
 		}
 
 		var err error
-		connected, err = c.connectPlannedNode(ctx, planNode, dialer, false)
+		connected, err = c.connectPlannedNode(ctx, planNode, dialer, expectParent, false)
 		if err != nil {
 			return nil, err
 		}
@@ -412,6 +501,7 @@ func (c *Connector) resolveConnectionPlan(ctx context.Context, nodeName string) 
 	plan := make([]connectionPlanNode, 0, 2)
 	positions := make(map[string]int)
 	current := nodeName
+	var remainingJumps []string
 	for current != "" {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("resolve proxy jump chain for node '%s' canceled: %w", nodeName, err)
@@ -432,54 +522,33 @@ func (c *Connector) resolveConnectionPlan(ctx context.Context, nodeName string) 
 		if cfg == nil {
 			return nil, fmt.Errorf("config for node '%s' is nil", current)
 		}
-		nodeCfg := *cfg
-		if nodeCfg.Port <= 0 {
-			nodeCfg.Port = 22
-		}
+		nodeCfg := NewClientConfig(*cfg)
 		if !nodeCfg.HasOriginalProxyJump {
 			nodeCfg.OriginalProxyJump = nodeCfg.ProxyJump
 			nodeCfg.HasOriginalProxyJump = true
 		}
-		positions[current] = len(plan)
-		plan = append(plan, connectionPlanNode{name: current, cfg: &nodeCfg, control: c.resolveControl(current, &nodeCfg)})
 
-		jumps := splitProxyJumpChain(nodeCfg.ProxyJump)
-		if len(jumps) > 1 {
-			for index := len(jumps) - 1; index >= 0; index-- {
-				jumpName := jumps[index]
-				if cycleStart, ok := positions[jumpName]; ok {
-					path := make([]string, 0, len(plan)-cycleStart+1)
-					for _, item := range plan[cycleStart:] {
-						path = append(path, item.name)
-					}
-					path = append(path, jumpName)
-					return nil, &ProxyCycleError{NodeID: jumpName, Path: path}
-				}
-				jumpCfg, jumpErr := c.provider.GetConfig(jumpName)
-				if jumpErr != nil {
-					return nil, fmt.Errorf("fetch config for proxy jump %q failed: %w", jumpName, jumpErr)
-				}
-				if jumpCfg == nil {
-					return nil, fmt.Errorf("config for proxy jump %q is nil", jumpName)
-				}
-				cloned := *jumpCfg
-				if cloned.Port <= 0 {
-					cloned.Port = 22
-				}
-				cloned.OriginalProxyJump = jumpCfg.ProxyJump
-				cloned.HasOriginalProxyJump = true
-				if index > 0 {
-					cloned.ProxyJump = strings.Join(jumps[:index], ",")
-				} else {
-					cloned.ProxyJump = ""
-				}
-				positions[jumpName] = len(plan)
-				plan = append(plan, connectionPlanNode{name: jumpName, cfg: &cloned, control: c.resolveControl(jumpName, &cloned)})
-			}
-			return plan, nil
+		var activeJumps []string
+		if len(remainingJumps) > 0 {
+			activeJumps = remainingJumps
+		} else {
+			activeJumps = splitProxyJumpChain(nodeCfg.ProxyJump)
 		}
-		current = cfg.ProxyJump
+		nodeCfg.ProxyJump = strings.Join(activeJumps, ",")
+		ctrl := c.resolveControl(current, nodeCfg)
+		nodeCfg.Control = normalizeControlConfig(ctrl)
+		positions[current] = len(plan)
+		plan = append(plan, connectionPlanNode{name: current, cfg: nodeCfg, control: ctrl})
+
+		if len(activeJumps) > 0 {
+			current = activeJumps[len(activeJumps)-1]
+			remainingJumps = activeJumps[:len(activeJumps)-1]
+		} else {
+			current = ""
+			remainingJumps = nil
+		}
 	}
+	assignPlanDigests(plan)
 	return plan, nil
 }
 
@@ -491,23 +560,36 @@ func (c *Connector) expectedPeerUID() uint32 {
 }
 
 func (c *Connector) resolveControl(nodeName string, cfg *ClientConfig) *ControlConfig {
-	if c.controlProvider != nil {
-		if ctrl, err := c.controlProvider.GetControlConfig(nodeName); err == nil && ctrl != nil {
+	return resolveControlConfig(c.controlProvider, c.provider, nodeName, cfg, c.getLogger())
+}
+
+func resolveControlConfig(
+	controlProvider ControlProvider,
+	provider ConnectionProvider,
+	nodeName string,
+	cfg *ClientConfig,
+	l logger.DebugLogger,
+) *ControlConfig {
+	if controlProvider != nil {
+		if ctrl, err := controlProvider.GetControlConfig(nodeName); err == nil && ctrl != nil {
 			return ctrl
 		}
 		return nil
 	}
-	if cp, ok := c.provider.(ControlProvider); ok {
+	if cp, ok := provider.(ControlProvider); ok {
 		if ctrl, err := cp.GetControlConfig(nodeName); err == nil && ctrl != nil {
 			return ctrl
 		}
 		return nil
 	}
+	if cfg != nil && cfg.Control != nil {
+		return cfg.Control.Clone()
+	}
 	if cfg != nil && cfg.Options != nil {
-		if err := cfg.Options.ValidateEffective(); err == nil {
-			return cfg.Options.ControlConfig()
-		} else {
-			c.getLogger().Debugf("ssh: ignoring invalid effective control options for %q: %v", nodeName, err)
+		if ctrl, err := cfg.Options.ValidatedControlConfig(); err == nil {
+			return ctrl
+		} else if l != nil {
+			l.Debugf("ssh: ignoring invalid effective control options for %q: %v", nodeName, err)
 		}
 	}
 	return nil
@@ -517,7 +599,7 @@ func splitProxyJumpChain(proxyJump string) []string {
 	var jumps []string
 	for jump := range strings.SplitSeq(proxyJump, ",") {
 		jump = strings.TrimSpace(jump)
-		if jump != "" {
+		if jump != "" && !strings.EqualFold(jump, "none") {
 			jumps = append(jumps, jump)
 		}
 	}
@@ -525,29 +607,27 @@ func splitProxyJumpChain(proxyJump string) []string {
 }
 
 // connectPlannedNode runs the cache/multiplex/connect decision for one node in a
-// shared task. reuseOnly stops before dialing so a jump-chained target can be
-// reused without its bastion; a caller that finds errJumpChainRequired retries
-// with the full chain once the reuse-only task has finished.
-func (c *Connector) connectPlannedNode(ctx context.Context, planNode connectionPlanNode, dialer Dialer, reuseOnly bool) (*Client, error) {
+// shared task keyed by its Merkle HopDigest. reuseOnly stops before dialing so a
+// cached hop or control master can be validated without dialing.
+func (c *Connector) connectPlannedNode(ctx context.Context, planNode connectionPlanNode, dialer Dialer, expectParent *PooledClient, reuseOnly bool) (*Client, error) {
+	sfKey := planNode.hopDigest().String()
 	for {
 		// 缓存复检、失效驱逐和重建位于同一个共享任务内。任务仅绑定 Connector 生命周期，
 		// 单个调用者取消只停止等待，不会关闭连接池中由其他调用者共享的连接。
-		resultCh := c.sf.DoChan(planNode.name, func() (any, error) {
+		resultCh := c.sf.DoChan(sfKey, func() (any, error) {
 			sharedCtx, finish, err := c.beginSharedConnect()
 			if err != nil {
 				return nil, err
 			}
 			defer finish()
-			return c.connectNode(sharedCtx, planNode, dialer, reuseOnly)
+			return c.connectNode(sharedCtx, planNode, dialer, expectParent, reuseOnly)
 		})
 
 		client, err := c.awaitPlannedNode(ctx, planNode.name, resultCh)
 		if err != nil && !reuseOnly && errors.Is(err, errJumpChainRequired) {
 			// This call joined another caller's reuse-only task, so the target was
 			// reported as not reusable. The task is finished; asking again runs the
-			// full chain. Each repeat needs another caller to start a fresh probe and
-			// the wait stays bounded by ctx, so a full-mode call never surfaces the
-			// internal sentinel.
+			// full chain.
 			continue
 		}
 		return client, err
@@ -585,23 +665,29 @@ func (c *Connector) beginSharedConnect() (context.Context, func(), error) {
 	return c.lifecycleCtx, c.connectWG.Done, nil
 }
 
-func (c *Connector) connectNode(ctx context.Context, planNode connectionPlanNode, dialer Dialer, reuseOnly bool) (*Client, error) {
+func (c *Connector) connectNode(ctx context.Context, planNode connectionPlanNode, dialer Dialer, expectParent *PooledClient, reuseOnly bool) (*Client, error) {
 	nodeName := planNode.name
+	hopKey := planNode.hopDigest()
 	var probeErr error
-	if cachedClient, ok := c.clients.Get(nodeName); ok {
-		if cachedClient.SSHClient.Conn == nil {
+	if cachedClient, ok := c.pool.Get(hopKey); ok {
+		switch {
+		case expectParent != nil && !isConsistentParentChildTransport(expectParent, cachedClient):
+			c.pool.Retire(hopKey, cachedClient)
+		case cachedClient.SSHClient == nil || isRootConnClosed(cachedClient.RootConn):
+			c.pool.Evict(hopKey, cachedClient, true)
+		case cachedClient.SSHClient.Conn == nil:
 			logger.EmitDiagnostic(c.diagnostics, logger.Diagnostic{Kind: logger.ConnectionReused, NodeID: nodeName})
 			return c.wrapCachedClient(planNode.cfg, cachedClient), nil
-		}
-
-		if err := c.probeCachedClient(ctx, cachedClient); err == nil {
-			logger.EmitDiagnostic(c.diagnostics, logger.Diagnostic{Kind: logger.ConnectionReused, NodeID: nodeName})
-			return c.wrapCachedClient(planNode.cfg, cachedClient), nil
-		} else {
-			probeErr = err
-			c.evictCachedClient(nodeName, cachedClient)
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("probe cached SSH connection for node '%s' failed: %w", nodeName, ctx.Err())
+		default:
+			if err := c.probeCachedClient(ctx, cachedClient); err == nil {
+				logger.EmitDiagnostic(c.diagnostics, logger.Diagnostic{Kind: logger.ConnectionReused, NodeID: nodeName})
+				return c.wrapCachedClient(planNode.cfg, cachedClient), nil
+			} else {
+				probeErr = err
+				c.pool.Evict(hopKey, cachedClient, true)
+				if ctx.Err() != nil {
+					return nil, fmt.Errorf("probe cached SSH connection for node '%s' failed: %w", nodeName, ctx.Err())
+				}
 			}
 		}
 	}
@@ -621,21 +707,42 @@ func (c *Connector) connectNode(ctx context.Context, planNode connectionPlanNode
 		return nil, errJumpChainRequired
 	}
 
-	client, err := c.initializeConnection(ctx, planNode, dialer)
+	client, err := c.initializeConnection(ctx, planNode, dialer, expectParent)
 	// Another caller can invalidate the same root after the check above.
-	if proxy, ok := dialer.(*SSHProxyDialer); err != nil && ok && proxy.transportClosed() && ctx.Err() == nil {
+	// When this dialer's own proxyChanConn escalated to abort a wedged/blackholed
+	// upstream bastion during handshake or post-handshake cleanup, surface the
+	// failure directly instead of silently doubling ConnectTimeout.
+	if proxy, ok := dialer.(*SSHProxyDialer); err != nil && ok && proxy.transportClosed() && !proxy.abortedBySelf() && ctx.Err() == nil {
 		return nil, fmt.Errorf("rebuild proxy chain for '%s': %w", nodeName, errors.Join(errProxyTransportClosed, err))
 	}
 	return client, err
 }
 
 func (c *Connector) wrapCachedClient(cfg *ClientConfig, cachedClient *PooledClient) *Client {
+	return c.wrapPoolClientWithResolver(cfg, cachedClient, c.secretResolver)
+}
+
+func (c *Connector) wrapAuthenticatedClient(policy dialPolicy, attempt *handshakeAttempt, pooled *PooledClient) *Client {
+	roCfg := policy.readOnlyConfig()
+	resolver := c.secretResolver
+	if resolver == nil {
+		if pwd, suPwd := attempt.effectiveCompatPassword(), attempt.compatSuPwd(); pwd != "" || suPwd != "" {
+			resolver = &compatSecretResolver{
+				password: pwd,
+				suPwd:    suPwd,
+			}
+		}
+	}
+	return c.wrapPoolClientWithResolver(roCfg, pooled, resolver)
+}
+
+func (c *Connector) wrapPoolClientWithResolver(cfg *ClientConfig, cachedClient *PooledClient, resolver SecretResolver) *Client {
 	client := c.configureClient(newClientWithComponents(
 		cachedClient.SSHClient,
 		cachedClient.RootConn,
 		cfg,
 		c.provider,
-		c.secretResolver,
+		resolver,
 		c.getNodeSecretPrompter(cfg),
 		c.credentialRecorder,
 		c.PasswordPromptPattern,
@@ -643,12 +750,16 @@ func (c *Connector) wrapCachedClient(cfg *ClientConfig, cachedClient *PooledClie
 		c.getInteractionTimeout(),
 		c.getLogger(),
 	))
+	client.pooled = cachedClient
+	client.controlProvider = c.controlProvider
 	cachedClient.probeMu.Lock()
 	if cachedClient.probeCache == nil {
 		cachedClient.probeCache = &executionProbeCache{}
 	}
 	client.probeCache = cachedClient.probeCache
 	cachedClient.probeMu.Unlock()
+	client.muxSocketPath = cachedClient.ControlSocketPath
+	client.muxExpectedUID = cachedClient.ControlExpectedUID
 	return client
 }
 
@@ -660,7 +771,36 @@ func (c *Connector) probeCachedClient(ctx context.Context, client *PooledClient)
 	timeout := c.keepAliveProbeTimeout()
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return probeWithTimeoutAndInterrupt(probeCtx, client.SSHClient, timeout, client.interrupt)
+	var beforeClose func() func()
+	if c.pool != nil {
+		beforeClose = func() func() {
+			batch := c.pool.detachForEvict(ZeroHopDigest, client, true)
+			return batch.closeDescendantsAndRelease
+		}
+	}
+	hopScopedClose := client.isJumpChild()
+	var fallbackInterrupt func() error
+	if hopScopedClose {
+		fallbackInterrupt = func() error {
+			var batch *evictionBatch
+			if c.pool != nil {
+				root := client
+				for root.parent != nil {
+					root = root.parent
+				}
+				batch = c.pool.detachForEvict(ZeroHopDigest, root, true)
+			}
+			// Abort RootConn BEFORE closing multiplexed child channels so a
+			// write-wedged bastion cannot deadlock descendant teardown.
+			err := client.interrupt()
+			if batch != nil {
+				_ = batch.dead.closeSelf()
+				batch.closeDescendantsAndRelease()
+			}
+			return err
+		}
+	}
+	return probeWithContexts(probeCtx, probeCtx, client.SSHClient, timeout, client.closeHopTransport, fallbackInterrupt, beforeClose, hopScopedClose, nil)
 }
 
 func (c *Connector) keepAliveProbeTimeout() time.Duration {
@@ -672,9 +812,20 @@ func (c *Connector) keepAliveProbeTimeout() time.Duration {
 	return DefaultKeepAliveTimeout
 }
 
-func (c *Connector) evictCachedClient(nodeName string, stale *PooledClient) {
-	concurrent.RemoveIfMatch(c.clients, nodeName, stale)
-	c.removeKeepAliveFor(nodeName, stale)
+// EvictClient removes client's underlying pooled entry from the active pool and
+// closes its own transport (plus any evicted same-generation descendants)
+// without tearing down healthy upstream ancestors. Callers invoke this when
+// post-connect confirmation or enrollment validation rejects a newly returned
+// client.
+func (c *Connector) EvictClient(client *Client) error {
+	if c == nil || client == nil {
+		return nil
+	}
+	if client.pooled != nil && c.pool != nil {
+		c.pool.EvictByClient(client.pooled)
+		return nil
+	}
+	return client.Interrupt()
 }
 
 func (c *Connector) resolveSecret(cfg *ClientConfig, req SecretRequest) ([]byte, error) {
@@ -691,154 +842,8 @@ func (c *Connector) resolveSecret(cfg *ClientConfig, req SecretRequest) ([]byte,
 	return c.secretResolver.ResolveSecret(ctx, req)
 }
 
-func (c *Connector) recordAuthUpdate(ctx context.Context, nodeName string, cfg *ClientConfig, rootConn net.Conn) (string, error) {
-	if (cfg.Password == "" && cfg.Passphrase == "") || cfg.AuthUpdateToken == "" {
-		return cfg.AuthUpdateToken, nil
-	}
-	committedToken, err := c.credentialRecorder.UpdateAuth(ctx, nodeName, cfg.AuthUpdateToken, cfg.Password, cfg.KeyPath, cfg.Passphrase)
-	if err != nil {
-		if reportCredentialFailure(ctx, c.getNodeSecretPrompter(cfg), "save", err) {
-			return "", errCredentialNotSaved
-		}
-		if closeErr := rootConn.Close(); closeErr != nil {
-			return "", fmt.Errorf("failed to update authentication for node '%s': %w; close unpublished SSH client failed: %w", nodeName, err, closeErr)
-		}
-		return "", fmt.Errorf("failed to update authentication for node '%s': %w", nodeName, err)
-	}
-	return committedToken, nil
-}
-
-func shouldRecordDiscoveredAuth(discoveredAuth bool, oldAuthToken string, cfg *ClientConfig) bool {
-	if !discoveredAuth || oldAuthToken == "" || cfg == nil {
-		return false
-	}
-	return cfg.Password != "" || cfg.Passphrase != ""
-}
-
-func (c *Connector) initializeConnection(ctx context.Context, planNode connectionPlanNode, dialer Dialer) (_ *Client, retErr error) {
-	nodeName := planNode.name
-	cfg := planNode.cfg
-	originalKeyPath := cfg.KeyPath
-
-	coordinator := newHandshakeCoordinator(ctx, c.getNodeHandshakeTimeout(cfg))
-	defer coordinator.Close()
-
-	var discoveredAuth bool
-	authentication := newAuthenticationTrace(c.diagnostics, nodeName)
-	sshConfig, cleanup, err := c.buildSSHConfig(ctx, cfg, coordinator, func() {
-		discoveredAuth = true
-	}, authentication)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build ssh config for '%s': %w", nodeName, err)
-	}
-	if cleanup != nil {
-		cleanup = sync.OnceValue(cleanup)
-		defer func() { retErr = errors.Join(retErr, cleanup()) }()
-	}
-
-	// 共享任务不继承任一调用者的 deadline，由 coordinator 统一施加有界超时并在交互时暂停；
-	// 这同时约束直连和 ProxyJump 的通道建立，避免共享任务无限占用 singleflight。
-	rawClient, rootConn, err := c.dialAndHandshake(coordinator.Context(), nodeName, cfg, dialer, sshConfig, coordinator, authentication)
-	if err != nil {
-		return nil, fmt.Errorf("failed to dial and handshake: %w", err)
-	}
-	if cleanup != nil {
-		if err := cleanup(); err != nil {
-			return nil, errors.Join(fmt.Errorf("release SSH authentication material: %w", err), closeResource(rawClient, "SSH client after authentication cleanup"), closeResource(rootConn, "SSH transport after authentication cleanup"))
-		}
-	}
-	transportRoot := rootConn
-	if proxy, ok := dialer.(*SSHProxyDialer); ok && proxy.RootConn != nil {
-		transportRoot = proxy.RootConn
-	}
-	client := c.wrapCachedClient(cfg, &PooledClient{SSHClient: rawClient, RootConn: transportRoot})
-	if err := c.confirmAuthenticatedConnection(ctx, nodeName, rootConn, client, cfg); err != nil {
-		return nil, err
-	}
-	if err := checkInitializedTransport(nodeName, cfg, client); err != nil {
-		return nil, err
-	}
-
-	// 认证并连接成功后，检查我们是否通过 "auto" 下的终端交互获取到了新凭证（密码或密钥密码）。
-	oldAuthToken := cfg.AuthUpdateToken
-	hasAuthUpdate := shouldRecordDiscoveredAuth(discoveredAuth, oldAuthToken, cfg)
-	var committedAuthToken string
-	recordingFailed := false
-	if hasAuthUpdate {
-		var err error
-		committedAuthToken, err = c.recordAuthUpdate(ctx, nodeName, cfg, rootConn)
-		if errors.Is(err, errCredentialNotSaved) {
-			recordingFailed = true
-			hasAuthUpdate = false
-		} else if err != nil {
-			return nil, err
-		}
-	}
-
-	// [P1] 认证写回可能更新了 Repository 的认证版本（如 auto 认证交互记录了新密码/私钥密码），
-	// 必须从底层 provider 重新刷新 cfg 中的最新版本令牌并校验目标与版本推进兼容性。
-	if err := c.syncConnectionAfterRecording(nodeName, cfg, committedAuthToken, hasAuthUpdate, recordingFailed, originalKeyPath, rootConn); err != nil {
-		return nil, err
-	}
-
-	if recordingFailed {
-		// The write may have applied without durable confirmation. Keep the
-		// authenticated connection, but never authorize subsequent writes using
-		// either stale tokens or an unrelated refreshed configuration version.
-		cfg.AuthUpdateToken = ""
-		cfg.SudoUpdateToken = ""
-	}
-
-	// 连接与凭证记录完成后，立即抹除单次握手使用的明文机密，防止敏感材料残留在池化 Client 中
-	cfg.Password = ""
-	cfg.Passphrase = ""
-	cfg.SuPwd = ""
-
-	if err := checkInitializedTransport(nodeName, cfg, client); err != nil {
-		return nil, err
-	}
-	pooled := &PooledClient{SSHClient: rawClient, RootConn: transportRoot, probeCache: client.executionProbeCache()}
-	if err := c.publishClient(nodeName, pooled); err != nil {
-		if closeErr := rootConn.Close(); closeErr != nil {
-			return nil, fmt.Errorf("%w; close unpublished SSH client failed: %w", err, closeErr)
-		}
-		return nil, err
-	}
-	c.startKeepAliveFor(nodeName, pooled, cfg)
-	// Start multiplexing master if configured. Pass rootConn (this hop's own
-	// connection, not the bastion's transportRoot) so shutting down a jump-target
-	// master never closes the underlying bastion TCP connection.
-	c.maybeStartMasterListener(planNode, rawClient, rootConn)
-	// 返回封装的 Client，注入组件，且 Client 不持有 AuthMaterial
-	client.cfgMu.Lock()
-	client.connCfg = cfg.ToConnectionConfig()
-	client.cfgMu.Unlock()
-	return client, nil
-}
-
 func (c *Connector) buildTargetContext(planNode connectionPlanNode) TargetContext {
-	cfg := planNode.cfg
-	port := cfg.Port
-	if port <= 0 {
-		port = 22
-	}
-	user := cfg.User
-	if user == "" {
-		user = c.environment.LocalUser
-	}
-	originalHost := cfg.NodeID
-	if originalHost == "" {
-		originalHost = planNode.name
-	}
-	return TargetContext{
-		Host:         cfg.Address,
-		Port:         port,
-		User:         user,
-		OriginalHost: originalHost,
-		JumpHost:     cfg.ProxyJump,
-		KeyPath:      cfg.KeyPath,
-		Control:      planNode.control,
-	}
+	return BuildClientTargetContext(planNode.name, planNode.cfg, c.environment, planNode.control)
 }
 
 func isFatalMultiplexSecurityError(err error) bool {
@@ -852,7 +857,7 @@ func (c *Connector) verifyMuxMasterTarget(muxClient *MuxClient, expandedPath str
 		return nil
 	}
 	masterTarget, ok := muxClient.Extension(muxTargetExtensionName)
-	if !ok || target.MatchesMasterTarget(masterTarget) {
+	if !ok || (masterTarget != "" && target.MatchesMasterTarget(masterTarget)) {
 		return nil
 	}
 	return fmt.Errorf("%w: control socket %q is connected to %s, cannot reuse for %s",
@@ -878,19 +883,30 @@ func (c *Connector) warnOrDebugf(warn bool, format string, args ...any) {
 	l.Debugf(format, args...)
 }
 
+func isMultiplexControlEnabled(target TargetContext) bool {
+	return target.Control.IsEnabled() && target.Host != ""
+}
+
+func isMasterListenerMode(mode ControlMasterMode) bool {
+	return mode == ControlMasterYes || mode == ControlMasterAuto || mode == ControlMasterAsk || mode == ControlMasterAutoAsk
+}
+
 func (c *Connector) tryConnectMultiplex(ctx context.Context, planNode connectionPlanNode) (*Client, error) {
 	target := c.buildTargetContext(planNode)
-	ctrl := target.Control
-	if ctrl == nil || ctrl.Path == "" || ctrl.Path == "none" {
+	if !isMultiplexControlEnabled(target) {
 		return nil, nil // Multiplexing disabled
 	}
+	ctrl := target.Control
 
 	explicitMaster := (ctrl.Master == ControlMasterYes || ctrl.Master == ControlMasterAsk) && !ctrl.AllowReuse
 
-	// 1. Expand ControlPath tokens
-	expandedPath, err := ExpandControlPath(ctrl.Path, c.environment, target)
+	// 1. Expand ControlPath tokens (or validate literal pre-expanded path)
+	expandedPath, err := ctrl.ResolvePath(c.environment, target)
 	if err != nil {
 		c.warnOrDebugf(explicitMaster, "mux: expand control path %q failed: %v; continuing without connection sharing", ctrl.Path, err)
+		return nil, nil
+	}
+	if strings.TrimSpace(expandedPath) == "" || IsNoneValue(expandedPath) {
 		return nil, nil
 	}
 	if err := ValidateControlPath(expandedPath); err != nil {
@@ -996,16 +1012,28 @@ func (c *Connector) tryDialAndPublishProxy(ctx context.Context, planNode connect
 		return nil, proxyErr
 	}
 
-	pooled := &PooledClient{
-		SSHClient: rawClient,
-		RootConn:  proxyConn.RawConn(),
+	rootConn := proxyConn.RawConn()
+	var publishedCfg *ClientConfig
+	if planNode.cfg != nil {
+		publishedCfg = NewClientConfig(*planNode.cfg)
 	}
-	if err := c.publishClient(planNode.name, pooled); err != nil {
-		_ = rawClient.Close()
+	pooled := &PooledClient{
+		SSHClient:          rawClient,
+		RootConn:           rootConn,
+		hopConn:            rootConn,
+		parentKey:          planNode.parentDigest,
+		pool:               c.pool,
+		publishedCfg:       publishedCfg,
+		ControlSocketPath:  expandedPath,
+		ControlExpectedUID: c.expectedPeerUID(),
+		Snapshot:           planNode.cfg.ToConnectionConfig(),
+		hasSnapshot:        true,
+	}
+	hopKey := planNode.hopDigest()
+	if _, err := c.publishPooled(hopKey, pooled, nil, planNode.cfg); err != nil {
 		_ = proxyConn.Close()
 		return nil, err
 	}
-	c.startKeepAliveFor(planNode.name, pooled, planNode.cfg)
 	logger.EmitDiagnostic(c.diagnostics, logger.Diagnostic{
 		Kind:   logger.ConnectionReused,
 		NodeID: planNode.name,
@@ -1017,31 +1045,29 @@ func (c *Connector) tryDialAndPublishProxy(ctx context.Context, planNode connect
 }
 
 func (c *Connector) handleStaleControlSocket(ctx context.Context, planNode connectionPlanNode, expandedPath string, target TargetContext, origFi os.FileInfo) (*Client, error) {
-	currFi, err := os.Lstat(expandedPath)
-	if err != nil || !isControlSocketFileInfo(currFi) {
-		c.getLogger().Debugf("mux: stale socket %q already unlinked by another process", expandedPath)
-		return nil, nil
-	}
-
 	ctrl := target.Control
 	explicitMaster := ctrl != nil && (ctrl.Master == ControlMasterYes || ctrl.Master == ControlMasterAsk) && !ctrl.AllowReuse
 
-	// 1. If file identity changed, another process replaced the socket
-	if !os.SameFile(origFi, currFi) {
+	outcome, pruneErr := fsx.PruneStaleSocket(expandedPath, origFi, func() bool {
+		return fsx.ProbeStaleUnixSocket(expandedPath, 100*time.Millisecond)
+	})
+	if pruneErr != nil {
+		c.getLogger().Debugf("mux: prune stale control socket %q failed: %v", expandedPath, pruneErr)
+		return nil, nil
+	}
+
+	switch outcome {
+	case fsx.StaleSocketReplaced:
 		return c.probeLiveSocketBeforeUnlink(ctx, planNode, expandedPath, target, explicitMaster, 2*time.Second)
+	case fsx.StaleSocketLive:
+		if client, err, handled := c.tryAttachReactivatedSocket(ctx, planNode, expandedPath, target, explicitMaster); handled {
+			return client, err
+		}
+	case fsx.StaleSocketRemoved:
+		c.getLogger().Debugf("mux: unlinked verified stale control socket %q", expandedPath)
+	case fsx.StaleSocketAlreadyGone:
+		c.getLogger().Debugf("mux: stale socket %q already unlinked by another process", expandedPath)
 	}
-
-	// 2. File identity is unchanged. Perform a brief probe dial to ensure the socket didn't just activate
-	if client, err, handled := c.tryAttachReactivatedSocket(ctx, planNode, expandedPath, target, explicitMaster); handled {
-		return client, err
-	}
-
-	// 3. Atomically confirm file identity directly before unlinking to close TOCTOU window
-	if finalFi, finalErr := os.Lstat(expandedPath); finalErr == nil && isControlSocketFileInfo(finalFi) && os.SameFile(origFi, finalFi) {
-		c.getLogger().Debugf("mux: unlinking verified stale control socket %q", expandedPath)
-		_ = os.Remove(expandedPath)
-	}
-
 	return nil, nil
 }
 
@@ -1117,29 +1143,113 @@ func (c *Connector) tryAttachReactivatedSocket(
 	return nil, nil, false
 }
 
-func (c *Connector) maybeStartMasterListener(planNode connectionPlanNode, rawClient *ssh.Client, rootConn net.Conn) {
+func (c *Connector) upstreamAbortFunc(parentPooled *PooledClient, rootConn net.Conn) func(self net.Conn) error {
+	return func(self net.Conn) error {
+		var skipHop *proxyChanConn
+		if pc, ok := self.(*proxyChanConn); ok {
+			skipHop = pc
+		}
+		return c.pool.detachAndAbortRoot(parentPooled, rootConn, nil, skipHop)
+	}
+}
+
+func (c *Connector) hasControlSocket(planNode connectionPlanNode) (bool, error) {
 	target := c.buildTargetContext(planNode)
-	ctrl := target.Control
-	if ctrl == nil || ctrl.Path == "" || ctrl.Path == "none" {
-		return
+	if !isMultiplexControlEnabled(target) {
+		return false, nil
 	}
-	if ctrl.Master != ControlMasterYes && ctrl.Master != ControlMasterAuto && ctrl.Master != ControlMasterAsk && ctrl.Master != ControlMasterAutoAsk {
-		return
+	expandedPath, err := target.Control.ResolvePath(c.environment, target)
+	if err != nil {
+		return false, err
 	}
+	if strings.TrimSpace(expandedPath) == "" || IsNoneValue(expandedPath) {
+		return false, nil
+	}
+	if err := ValidateControlPath(expandedPath); err != nil {
+		return false, err
+	}
+	fi, err := os.Lstat(expandedPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return isControlSocketFileInfo(fi), nil
+}
 
-	expandedPath, err := ExpandControlPath(ctrl.Path, c.environment, target)
-	if err != nil || ValidateControlPath(expandedPath) != nil {
-		return
-	}
-
-	server, err := StartMuxServer(context.Background(), rawClient, MuxMasterOptions{
+func (c *Connector) buildMuxMasterOptions(planNode connectionPlanNode, target TargetContext, expandedPath string, rootConn, physicalRoot net.Conn) MuxMasterOptions {
+	opts := MuxMasterOptions{
 		Path:                  expandedPath,
 		Target:                target,
 		Environment:           c.environment,
 		RootConn:              rootConn,
+		PhysicalRootConn:      physicalRoot,
 		InitialActiveSessions: 1,
 		ConfirmSession:        c.confirmSessionCallback(planNode.name, planNode.cfg),
-	})
+		DialAgent:             c.environment.DialAgent,
+		Logger:                c.getLogger(),
+	}
+	if planNode.cfg == nil || planNode.cfg.Options == nil {
+		return opts
+	}
+	cfgOpts := planNode.cfg.Options
+	opts.GatewayPorts = cfgOpts.EffectiveGatewayPorts()
+	opts.GatewayPortsMode = cfgOpts.GatewayPortsMode()
+	opts.DialNetwork = cfgOpts.DialNetwork()
+	opts.StreamLocalBindUnlink = cfgOpts.EffectiveStreamLocalBindUnlink()
+	if mask, ok := cfgOpts.StreamLocalBindMask(); ok {
+		opts.StreamLocalBindMask = mask
+		opts.HasStreamLocalBindMask = true
+	}
+	if sock, enabled, fwdErr := ResolveForwardAgent(
+		cfgOpts.ForwardAgent(),
+		cfgOpts.IdentityAgent(),
+		c.environment,
+		target,
+	); fwdErr == nil && enabled && sock != "" && c.environment.DialAgent != nil {
+		opts.AllowAgentForward = true
+		opts.AgentSocket = sock
+	}
+	return opts
+}
+
+func (c *Connector) masterBeforeTransportClose(pooled *PooledClient, evicted *atomic.Bool) func() func() {
+	if c.pool == nil || pooled == nil {
+		return nil
+	}
+	return func() func() {
+		evicted.Store(true)
+		batch := c.pool.detachForEvict(ZeroHopDigest, pooled, true)
+		return batch.closeDescendantsAndRelease
+	}
+}
+
+func (c *Connector) maybeStartMasterListener(planNode connectionPlanNode, resolvedKeyPath string, rawClient *ssh.Client, rootConn, transportRoot net.Conn, pooled *PooledClient) {
+	physicalRoot := transportRoot
+	if physicalRoot == nil {
+		physicalRoot = rootConn
+	}
+	target := c.buildTargetContext(planNode)
+	if resolvedKeyPath != "" {
+		target.KeyPath = resolvedKeyPath
+	}
+	if !isMultiplexControlEnabled(target) {
+		return
+	}
+	ctrl := target.Control
+	if !isMasterListenerMode(ctrl.Master) {
+		return
+	}
+
+	expandedPath, err := ctrl.ResolvePath(c.environment, target)
+	if err != nil || strings.TrimSpace(expandedPath) == "" || IsNoneValue(expandedPath) || ValidateControlPath(expandedPath) != nil {
+		return
+	}
+
+	var evicted atomic.Bool
+	masterOpts := c.buildMuxMasterOptions(planNode, target, expandedPath, rootConn, physicalRoot)
+	server, err := startMuxServer(context.Background(), rawClient, masterOpts, c.masterBeforeTransportClose(pooled, &evicted))
 	if err != nil {
 		// A concurrent master already owns this path (or the bind was rejected).
 		// OpenSSH reports the conflict and continues without sharing.
@@ -1147,7 +1257,7 @@ func (c *Connector) maybeStartMasterListener(planNode connectionPlanNode, rawCli
 		c.warnOrDebugf(explicitMaster, "mux: start master server on %q failed: %v; continuing without connection sharing", expandedPath, err)
 		return
 	}
-	c.trackMaster(server)
+	c.trackMasterWithPooled(server, planNode.name, pooled, &evicted)
 }
 
 // masterOwnership records this connector's hold on a master it started.
@@ -1155,12 +1265,91 @@ func (c *Connector) maybeStartMasterListener(planNode connectionPlanNode, rawCli
 // without the reference a bounded ControlPersist idle timer, or another client
 // disconnecting, would tear down a transport still in use by this process.
 type masterOwnership struct {
+	nodeID            string
 	foregroundSession bool
+	releaseExtra      func()
+}
+
+func isMuxServerClosed(srv *MuxServer) bool {
+	if srv == nil {
+		return true
+	}
+	waitCh := srv.Wait()
+	if waitCh == nil {
+		return false
+	}
+	select {
+	case <-waitCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Connector) pruneClosedMastersLocked() {
+	if len(c.masterOrder) == 0 && len(c.masters) == 0 {
+		return
+	}
+	for srv := range c.masters {
+		if isMuxServerClosed(srv) {
+			delete(c.masters, srv)
+		}
+	}
+	n := 0
+	for _, srv := range c.masterOrder {
+		if srv == nil {
+			continue
+		}
+		if _, ok := c.masters[srv]; ok && !isMuxServerClosed(srv) {
+			c.masterOrder[n] = srv
+			n++
+		}
+	}
+	clear(c.masterOrder[n:])
+	c.masterOrder = c.masterOrder[:n]
+}
+
+func (c *Connector) watchMasterShutdown(lifecycleCtx context.Context, waitCh <-chan struct{}, pooled *PooledClient, evicted *atomic.Bool) {
+	if waitCh == nil {
+		return
+	}
+	go func() {
+		if lifecycleCtx != nil {
+			select {
+			case <-waitCh:
+			case <-lifecycleCtx.Done():
+				return
+			}
+		} else {
+			<-waitCh
+		}
+		c.lifecycleMu.Lock()
+		closed := c.closed
+		if !closed {
+			c.pruneClosedMastersLocked()
+		}
+		c.lifecycleMu.Unlock()
+		// Never hold lifecycleMu across connPool.mu or transport teardown.
+		// Normally beforeTransportClose already evicted pooled synchronously
+		// inside closeTransportBounded(); this fallback covers masters whose
+		// Wait() channel closed without running closeTransportBounded().
+		if !closed && c.pool != nil && pooled != nil && (evicted == nil || !evicted.Swap(true)) {
+			c.pool.EvictByClient(pooled)
+		}
+	}()
 }
 
 // trackMaster records an owned master so CloseAll can release it. A connector
 // that is already closed shuts the master down immediately.
-func (c *Connector) trackMaster(server *MuxServer) {
+func (c *Connector) trackMaster(server *MuxServer, nodeIDs ...string) {
+	var nodeID string
+	if len(nodeIDs) > 0 {
+		nodeID = nodeIDs[0]
+	}
+	c.trackMasterWithPooled(server, nodeID, nil, nil)
+}
+
+func (c *Connector) trackMasterWithPooled(server *MuxServer, nodeID string, pooled *PooledClient, evicted *atomic.Bool) {
 	if server == nil {
 		return
 	}
@@ -1170,14 +1359,34 @@ func (c *Connector) trackMaster(server *MuxServer) {
 		_ = server.Shutdown()
 		return
 	}
+	c.pruneClosedMastersLocked()
+	if isMuxServerClosed(server) {
+		c.lifecycleMu.Unlock()
+		if c.pool != nil && pooled != nil && (evicted == nil || !evicted.Swap(true)) {
+			c.pool.EvictByClient(pooled)
+		}
+		return
+	}
 	if c.masters == nil {
 		c.masters = make(map[*MuxServer]*masterOwnership)
 	}
-	if _, exists := c.masters[server]; !exists {
+	_, exists := c.masters[server]
+	if !exists {
 		c.masterOrder = append(c.masterOrder, server)
 	}
-	c.masters[server] = &masterOwnership{foregroundSession: true}
+	c.masters[server] = &masterOwnership{
+		nodeID:            nodeID,
+		foregroundSession: true,
+	}
+	lifecycleCtx := c.lifecycleCtx
 	c.lifecycleMu.Unlock()
+
+	if pooled != nil {
+		pooled.setEvictHook(server.evictFromPool)
+	}
+	if !exists {
+		c.watchMasterShutdown(lifecycleCtx, server.Wait(), pooled, evicted)
+	}
 }
 
 // ReleaseMaster drops this connector's active-session reference to a master it
@@ -1191,14 +1400,22 @@ func (c *Connector) ReleaseMaster(server *MuxServer) bool {
 		return false
 	}
 	c.lifecycleMu.Lock()
+	c.pruneClosedMastersLocked()
 	ownership := c.masters[server]
 	release := ownership != nil && ownership.foregroundSession
+	var relFn func()
 	if release {
 		ownership.foregroundSession = false
+		relFn = ownership.releaseExtra
+		ownership.releaseExtra = nil
 	}
 	c.lifecycleMu.Unlock()
 	if release {
-		server.RemoveForegroundSession()
+		if relFn != nil {
+			relFn()
+		} else {
+			server.RemoveForegroundSession()
+		}
 	}
 	return ownership != nil
 }
@@ -1214,6 +1431,7 @@ func (c *Connector) AcquireMaster(server *MuxServer) bool {
 		c.lifecycleMu.Unlock()
 		return false
 	}
+	c.pruneClosedMastersLocked()
 	ownership := c.masters[server]
 	if ownership == nil {
 		c.lifecycleMu.Unlock()
@@ -1225,18 +1443,22 @@ func (c *Connector) AcquireMaster(server *MuxServer) bool {
 	}
 	c.lifecycleMu.Unlock()
 
-	if !server.AddForegroundSession() {
+	rel, ok := server.AcquireForegroundSession()
+	if !ok {
 		return false
 	}
 
 	c.lifecycleMu.Lock()
+	c.pruneClosedMastersLocked()
 	ownership = c.masters[server]
 	if c.closed || ownership == nil || ownership.foregroundSession {
+		alreadyHeld := !c.closed && ownership != nil && ownership.foregroundSession
 		c.lifecycleMu.Unlock()
-		server.RemoveForegroundSession()
-		return ownership != nil && ownership.foregroundSession
+		rel()
+		return alreadyHeld
 	}
 	ownership.foregroundSession = true
+	ownership.releaseExtra = rel
 	c.lifecycleMu.Unlock()
 	return true
 }
@@ -1248,6 +1470,7 @@ func (c *Connector) OwnsMaster(server *MuxServer) bool {
 	}
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	c.pruneClosedMastersLocked()
 	_, ok := c.masters[server]
 	return ok
 }
@@ -1260,8 +1483,25 @@ func (c *Connector) HasMasterSession(server *MuxServer) bool {
 	}
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	c.pruneClosedMastersLocked()
 	ownership := c.masters[server]
 	return ownership != nil && ownership.foregroundSession
+}
+
+// MasterNodeID returns the logical node identifier recorded when this connector
+// started server, or "" if server is nil or not owned by this connector.
+func (c *Connector) MasterNodeID(server *MuxServer) string {
+	if c == nil || server == nil {
+		return ""
+	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	c.pruneClosedMastersLocked()
+	ownership := c.masters[server]
+	if ownership == nil {
+		return ""
+	}
+	return ownership.nodeID
 }
 
 // Masters returns a snapshot of the multiplexing masters this connector started
@@ -1272,6 +1512,7 @@ func (c *Connector) Masters() []*MuxServer {
 	}
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	c.pruneClosedMastersLocked()
 	masters := make([]*MuxServer, 0, len(c.masterOrder))
 	for _, master := range c.masterOrder {
 		if _, ok := c.masters[master]; ok {
@@ -1300,72 +1541,57 @@ func (c *Connector) confirmSessionCallback(nodeName string, cfg *ClientConfig) f
 	}
 }
 
-func (c *Connector) publishClient(nodeName string, client *PooledClient) error {
-	c.lifecycleMu.Lock()
-	defer c.lifecycleMu.Unlock()
-	if c.closed {
-		return ErrConnectorClosed
-	}
-	c.clients.Set(nodeName, client)
-	return nil
+// publishPooled publishes client into the Merkle-keyed CAS pool and atomically
+// starts its owned keepalive (if configured) under the pool lock.
+func (c *Connector) publishPooled(key HopDigest, client *PooledClient, expectParent *PooledClient, clientCfg *ClientConfig) (*PooledClient, error) {
+	return c.pool.Publish(key, client, expectParent, func(published *PooledClient) {
+		c.attachKeepAliveLocked(published, clientCfg)
+	})
 }
 
-func checkInitializedTransport(nodeID string, cfg *ClientConfig, client *Client) error {
-	if err := client.transportError(); err != nil {
-		connectionErr := &ConnectionError{NodeID: nodeID, Address: cfg.Address, Port: cfg.Port, AuthType: cfg.AuthType,
-			Err: fmt.Errorf("SSH transport closed during initialization: %w", err)}
-		return errors.Join(connectionErr, client.Interrupt())
+func (c *Connector) resolveKeepAliveParams(clientCfg *ClientConfig) (parentCtx context.Context, interval, timeout time.Duration, nodeScoped bool) {
+	c.kaMu.Lock()
+	if cfg := c.keepAliveCfg; cfg != nil && cfg.ctx.Err() == nil {
+		parentCtx = cfg.ctx
+		interval = cfg.interval
+		timeout = cfg.timeout
 	}
-	return nil
+	c.kaMu.Unlock()
+
+	if clientCfg != nil && clientCfg.Options != nil {
+		countMax := clientCfg.Options.ServerAliveCountMax()
+		if nodeInterval := clientCfg.Options.ServerAliveInterval(); nodeInterval > 0 {
+			nodeScoped = true
+			parentCtx = c.lifecycleCtx
+			interval = nodeInterval
+			if countMax <= 0 {
+				countMax = 3
+			}
+			timeout = multiplyDurationSaturated(nodeInterval, countMax)
+		} else if interval > 0 && countMax > 0 {
+			timeout = multiplyDurationSaturated(interval, countMax)
+		}
+	}
+	return parentCtx, interval, timeout, nodeScoped
 }
 
-func (c *Connector) syncAuthTokensAfterConnection(nodeName string, cfg *ClientConfig, committedAuthToken string, hasAuthUpdate bool, rootConn net.Conn, originalKeyPaths ...string) error {
-	if c.provider == nil {
-		return nil
+// attachKeepAliveLocked starts client's owned keepalive while connPool.mu is held.
+// Lock ordering: connPool.mu -> Connector.kaMu -> PooledClient.kaMu.
+func (c *Connector) attachKeepAliveLocked(client *PooledClient, clientCfg *ClientConfig) {
+	parentCtx, interval, timeout, nodeScoped := c.resolveKeepAliveParams(clientCfg)
+	if parentCtx == nil || parentCtx.Err() != nil || interval <= 0 {
+		return
 	}
-	newCfg, err := c.provider.GetConfig(nodeName)
-	if err != nil {
-		if hasAuthUpdate {
-			if closeErr := rootConn.Close(); closeErr != nil {
-				return fmt.Errorf("reload config for node %q after auth update failed: %w; close unpublished SSH client failed: %w", nodeName, err, closeErr)
-			}
-			return fmt.Errorf("reload config for node %q after auth update failed: %w", nodeName, err)
+	hopScopedClose := client.isJumpChildLocked()
+	client.startKeepAlive(parentCtx, c.lifecycleCtx, interval, timeout, nodeScoped, func(err error) {
+		if errors.Is(err, errKeepaliveTimeout) {
+			// Timeout termination already detached and closed client (and its
+			// descendants) via beforeClose/interrupt/afterClose; avoid issuing
+			// a duplicate synchronous child.closeSelf() on a wedged bastion.
+			return
 		}
-		return nil
-	}
-	if newCfg == nil {
-		return nil
-	}
-
-	reconcileFailedWriteKeyPath(cfg, newCfg, originalKeyPaths)
-
-	// [P1] 校验完整连接目标（Address, Port, User, KeyPath, ProxyJump）是否仍然与当前已建立的连接一致
-	if err := validateTargetCompatibility(cfg.ToConnectionConfig(), newCfg); err != nil {
-		if closeErr := rootConn.Close(); closeErr != nil {
-			return fmt.Errorf("incompatible target update for node %q during connection setup: %w; close unpublished SSH client failed: %w", nodeName, err, closeErr)
-		}
-		return fmt.Errorf("incompatible target update for node %q during connection setup: %w", nodeName, err)
-	}
-
-	// [P1] 校验刷新版本与本次写回的对应关系：必须严格等于本次事务实际提交的版本，拒绝采纳后续无关更新，且允许幂等未变
-	if hasAuthUpdate {
-		if committedAuthToken != "" && newCfg.AuthUpdateToken != committedAuthToken {
-			if closeErr := rootConn.Close(); closeErr != nil {
-				return fmt.Errorf("%w: auth version mismatch after update for node %q (expected %q, got %q); close unpublished SSH client failed: %w",
-					ErrSnapshotMismatch, nodeName, committedAuthToken, newCfg.AuthUpdateToken, closeErr)
-			}
-			return fmt.Errorf("%w: auth version mismatch after update for node %q (expected %q, got %q)",
-				ErrSnapshotMismatch, nodeName, committedAuthToken, newCfg.AuthUpdateToken)
-		}
-		cfg.AuthUpdateToken = newCfg.AuthUpdateToken
-		if newCfg.HasOriginalProxyJump {
-			cfg.OriginalProxyJump = newCfg.OriginalProxyJump
-			cfg.HasOriginalProxyJump = true
-		} else if newCfg.OriginalProxyJump != "" {
-			cfg.OriginalProxyJump = newCfg.OriginalProxyJump
-		}
-	}
-	return nil
+		c.pool.Evict(ZeroHopDigest, client, !hopScopedClose)
+	}, &c.keepAliveWG)
 }
 
 // EnableKeepAlive 启用连接池周期心跳（opt-in，幂等）。
@@ -1422,277 +1648,32 @@ func (c *Connector) watchKeepAliveConfig(cfg *keepAliveConfig) {
 	<-cfg.ctx.Done()
 
 	c.kaMu.Lock()
-	defer c.kaMu.Unlock()
 	if c.keepAliveCfg != cfg {
+		c.kaMu.Unlock()
 		return
 	}
 	c.keepAliveCfg = nil
-	var globalNodes []string
-	c.keepAlives.IterCb(func(nodeName string, entry *keepAliveEntry) bool {
-		if !entry.nodeScoped {
-			entry.cancel()
-			globalNodes = append(globalNodes, nodeName)
-		}
-		return true
-	})
-	for _, nodeName := range globalNodes {
-		c.keepAlives.Remove(nodeName)
-	}
+	c.kaMu.Unlock()
+
+	c.pool.StopGlobalKeepAlives()
 }
 
-// startKeepAliveFor 为入池连接挂载心跳；未启用心跳时为 no-op。
-// 全程持有 kaMu：与 CloseAll（cancel 根 ctx + 清空注册表）完全互斥，
-// 杜绝"读到 cfg 后、写入注册表前"窗口内 CloseAll 先行清空导致的孤儿注册条目。
-// 同节点重连时先取消旧心跳，避免同一节点存在多个心跳 goroutine。
-// 锁序恒为 kaMu -> keepAlives 分片锁，evictDeadClient 不取 kaMu，无死锁风险
-func (c *Connector) startKeepAliveFor(nodeName string, client *PooledClient, clientCfgs ...*ClientConfig) {
-	c.kaMu.Lock()
-	defer c.kaMu.Unlock()
-
-	var clientCfg *ClientConfig
-	if len(clientCfgs) > 0 {
-		clientCfg = clientCfgs[0]
+func multiplyDurationSaturated(d time.Duration, count int) time.Duration {
+	if d <= 0 || count <= 0 {
+		return 0
 	}
-
-	var parentCtx context.Context
-	var interval, timeout time.Duration
-	var nodeScoped bool
-	if cfg := c.keepAliveCfg; cfg != nil && cfg.ctx.Err() == nil {
-		parentCtx = cfg.ctx
-		interval = cfg.interval
-		timeout = cfg.timeout
+	if int64(d) > math.MaxInt64/int64(count) {
+		return time.Duration(math.MaxInt64)
 	}
-	if clientCfg != nil && clientCfg.Options != nil {
-		countMax := clientCfg.Options.ServerAliveCountMax()
-		if nodeInterval := clientCfg.Options.ServerAliveInterval(); nodeInterval > 0 {
-			nodeScoped = true
-			parentCtx = c.lifecycleCtx
-			interval = nodeInterval
-			if countMax <= 0 {
-				countMax = 3
-			}
-			timeout = nodeInterval * time.Duration(countMax)
-		} else if interval > 0 && countMax > 0 {
-			timeout = interval * time.Duration(countMax)
-		}
-	}
-	if parentCtx == nil || parentCtx.Err() != nil || interval <= 0 {
-		return
-	}
-
-	// 终止同节点旧心跳（入池点在 singleflight 保护内，无并发冲突）
-	if old, ok := c.keepAlives.Pop(nodeName); ok {
-		old.cancel()
-	}
-
-	nodeCtx, cancel := context.WithCancel(parentCtx)
-	entry := &keepAliveEntry{
-		cancel:     cancel,
-		client:     client,
-		nodeScoped: nodeScoped,
-	}
-	c.keepAlives.Set(nodeName, entry)
-	c.keepAliveWG.Add(1)
-	entry.done = startKeepAlive(nodeCtx, client.SSHClient, interval, timeout, func(error) {
-		c.evictDeadClient(nodeName, client, entry)
-	}, client.interrupt)
-	go func() {
-		<-entry.done
-		c.keepAliveWG.Done()
-	}()
+	return d * time.Duration(count)
 }
 
-func (c *Connector) removeKeepAliveFor(nodeName string, client *PooledClient) {
-	c.kaMu.Lock()
-	defer c.kaMu.Unlock()
-	entry, ok := c.keepAlives.Get(nodeName)
-	if !ok || entry.client != client {
-		return
-	}
-	if concurrent.RemoveIfMatch(c.keepAlives, nodeName, entry) {
-		entry.cancel()
-	}
+func normalizeHostAddress(host string) string {
+	return cleanHostLiteral(host)
 }
 
-// evictDeadClient 心跳失败后的池驱逐（StartKeepAlive 已 Close 该连接）。
-// 使用 RemoveIfMatch 原子"比对并删除"：仅当池/注册表中仍是失败连接本人时才驱逐，
-// 防止"读取-比对-删除"间隙内并发重连写入新连接后被旧心跳误删
-func (c *Connector) evictDeadClient(nodeName string, dead *PooledClient, entry *keepAliveEntry) {
-	concurrent.RemoveIfMatch(c.clients, nodeName, dead)
-	concurrent.RemoveIfMatch(c.keepAlives, nodeName, entry)
-	entry.cancel()
-}
-
-func (c *Connector) initHandshakeDeadline(ctx context.Context, conn net.Conn, nodeName string, timeout time.Duration, coordinator *handshakeCoordinator) error {
-	if coordinator != nil {
-		if err := coordinator.SetConn(conn); err != nil {
-			if closeErr := conn.Close(); closeErr != nil {
-				return fmt.Errorf("%w; close connection after deadline setup failed: %w", err, closeErr)
-			}
-			return err
-		}
-		return nil
-	}
-	return setInitialHandshakeDeadline(ctx, conn, nodeName, timeout)
-}
-
-func handshakeCancelError(ctx context.Context, coordinator *handshakeCoordinator, nodeName string) error {
-	if coordinator != nil && (coordinator.Context().Err() != nil || coordinator.Err() != nil) {
-		cause := coordinator.Err()
-		if cause == nil {
-			cause = coordinator.Context().Err()
-		}
-		return fmt.Errorf("ssh handshake canceled for '%s': %w", nodeName, cause)
-	}
-	if ctx.Err() != nil {
-		return fmt.Errorf("ssh handshake canceled for '%s': %w", nodeName, ctx.Err())
-	}
-	return nil
-}
-
-func isHandshakeTimeoutError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	return strings.Contains(err.Error(), "i/o timeout")
-}
-
-func (c *Connector) handleHandshakeFailure(ctx context.Context, coordinator *handshakeCoordinator, nodeName string, conn net.Conn, handshakeErr error) error {
-	closeErr := conn.Close()
-	if isHandshakeTimeoutError(handshakeErr) && coordinator != nil {
-		coordinator.FailClosed(context.DeadlineExceeded)
-	}
-	if cancelErr := handshakeCancelError(ctx, coordinator, nodeName); cancelErr != nil {
-		return combineSSHOperationErrors(cancelErr, wrapCloseError(closeErr, "close canceled SSH handshake connection"))
-	}
-	if isHandshakeTimeoutError(handshakeErr) {
-		timeoutErr := fmt.Errorf("ssh handshake timeout for '%s': %w", nodeName, errors.Join(&HandshakeError{NodeID: nodeName, Err: handshakeErr}, context.DeadlineExceeded))
-		if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			return fmt.Errorf("%w; close failed SSH handshake connection: %w", timeoutErr, closeErr)
-		}
-		return timeoutErr
-	}
-	if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-		return fmt.Errorf(
-			"ssh handshake failed for '%s': %w; close failed SSH handshake connection: %w",
-			nodeName,
-			&HandshakeError{NodeID: nodeName, Err: handshakeErr},
-			closeErr,
-		)
-	}
-	return &HandshakeError{NodeID: nodeName, Err: handshakeErr}
-}
-
-func (c *Connector) dialAndHandshake(ctx context.Context, nodeName string, cfg *ClientConfig, dialer Dialer, sshConfig *ssh.ClientConfig, coordinator *handshakeCoordinator, authentication *authenticationTrace) (*ssh.Client, net.Conn, error) {
-	if dialer == nil {
-		dialer = c.baseDialer
-	}
-	if dialer == nil {
-		dialer = c.directDialerFor(cfg)
-	}
-	if cfg.Port == 0 {
-		cfg.Port = 22
-	}
-	targetAddr := fmt.Sprintf("%s:%d", cfg.Address, cfg.Port)
-	_, proxied := dialer.(*SSHProxyDialer)
-	event := logger.Diagnostic{Kind: logger.Connecting, NodeID: nodeName, Host: cfg.Address, User: cfg.User, Port: cfg.Port, Proxied: proxied}
-	logger.EmitDiagnostic(c.diagnostics, event)
-	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
-	if err != nil {
-		event.Kind = logger.HandshakeFailed
-		logger.EmitDiagnostic(c.diagnostics, event)
-		if isHandshakeTimeoutError(err) && coordinator != nil {
-			coordinator.FailClosed(context.DeadlineExceeded)
-		}
-		dialErr := err
-		if cancelErr := handshakeCancelError(ctx, coordinator, nodeName); cancelErr != nil {
-			dialErr = fmt.Errorf("%w: %w", cancelErr, err)
-		} else if isHandshakeTimeoutError(err) {
-			dialErr = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
-		}
-		return nil, nil, &ConnectionError{
-			NodeID:   nodeName,
-			Address:  cfg.Address,
-			Port:     cfg.Port,
-			AuthType: cfg.AuthType,
-			Err:      dialErr,
-		}
-	}
-	event.Kind = logger.Connected
-	logger.EmitDiagnostic(c.diagnostics, event)
-	if _, proxied := dialer.(*SSHProxyDialer); !proxied {
-		conn = &physicalSSHConn{Conn: conn}
-	}
-	if err := c.initHandshakeDeadline(ctx, conn, nodeName, c.getNodeHandshakeTimeout(cfg), coordinator); err != nil {
-		return nil, nil, err
-	}
-	stopCancelClose := context.AfterFunc(ctx, func() {
-		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
-			c.getLogger().Debugf("close SSH handshake connection after cancellation failed: %v", closeErr)
-		}
-	})
-
-	// 建立 SSH 会话
-	// 使用 NewClientConn 接管底层的 conn
-	activity := &sshActivityConn{Conn: conn, startedAt: time.Now()}
-	ncc, chans, reqs, err := ssh.NewClientConn(activity, targetAddr, sshConfig)
-	if err != nil {
-		stopCancelClose()
-		event.Kind = logger.HandshakeFailed
-		logger.EmitDiagnostic(c.diagnostics, event)
-		return nil, nil, c.handleHandshakeFailure(ctx, coordinator, nodeName, conn, err)
-	}
-	stoppedCancelClose := stopCancelClose()
-	if ctx.Err() != nil || !stoppedCancelClose {
-		closeErr := ncc.Close()
-		cancelErr := handshakeCancelError(ctx, coordinator, nodeName)
-		if cancelErr == nil {
-			cancelErr = fmt.Errorf("ssh handshake canceled for '%s': %w", nodeName, context.Canceled)
-		}
-		return nil, nil, combineSSHOperationErrors(cancelErr, wrapCloseError(closeErr, "close canceled SSH connection"))
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		if !strings.Contains(err.Error(), "deadline not supported") {
-			if closeErr := ncc.Close(); closeErr != nil {
-				return nil, nil, fmt.Errorf(
-					"clear SSH connection deadline for '%s' failed: %w; close SSH connection after clearing deadline failed: %w",
-					nodeName,
-					err,
-					closeErr,
-				)
-			}
-			return nil, nil, fmt.Errorf("clear SSH connection deadline for '%s' failed: %w", nodeName, err)
-		}
-	}
-
-	c.observeAuthenticated(ncc, event, authentication)
-	return ssh.NewClient(&activitySSHConn{Conn: ncc, activity: activity}, chans, reqs), conn, nil
-}
-
-func (c *Connector) observeAuthenticated(ncc ssh.Conn, event logger.Diagnostic, authentication *authenticationTrace) {
-	if c.diagnostics == nil {
-		return
-	}
-	event.Kind = logger.Authenticated
-	event.Methods = authentication.successfulMethods()
-	if len(event.Methods) > 0 {
-		event.Method = event.Methods[len(event.Methods)-1]
-	}
-	event.ClientVersion, event.ServerVersion = string(ncc.ClientVersion()), string(ncc.ServerVersion())
-	if metadata, ok := ncc.(ssh.AlgorithmsConnMetadata); ok {
-		algorithms := metadata.Algorithms()
-		event.KeyExchange, event.HostKey = algorithms.KeyExchange, algorithms.HostKey
-		event.ReadCipher, event.WriteCipher = algorithms.Read.Cipher, algorithms.Write.Cipher
-		event.ReadMAC, event.WriteMAC = algorithms.Read.MAC, algorithms.Write.MAC
-	}
-	logger.EmitDiagnostic(c.diagnostics, event)
+func joinHostPort(host string, port int) string {
+	return net.JoinHostPort(normalizeHostAddress(host), strconv.Itoa(port))
 }
 
 func setInitialHandshakeDeadline(ctx context.Context, conn net.Conn, nodeName string, timeout time.Duration) error {
@@ -1747,8 +1728,7 @@ func (c *Connector) CloseAll() error {
 		planConnectors = append(planConnectors, plan)
 	}
 	ownedMasters := make([]*MuxServer, 0, len(c.masterOrder))
-	for i := len(c.masterOrder) - 1; i >= 0; i-- {
-		master := c.masterOrder[i]
+	for _, master := range c.masterOrder {
 		if _, ok := c.masters[master]; ok {
 			ownedMasters = append(ownedMasters, master)
 		}
@@ -1761,48 +1741,46 @@ func (c *Connector) CloseAll() error {
 
 	var closeErrs []error
 
-	// Masters own the control socket, its registry entry, and the SSH transport
-	// they serve. Closing the connector without them would leave a dead socket
-	// file that later commands must detect and unlink.
+	// 1. Immediately stop listening and unlink control sockets on all owned
+	// masters without performing any blocking SSH channel I/O so no new clients
+	// attach during teardown.
+	for _, master := range ownedMasters {
+		master.beginShutdown()
+	}
+
+	// 2. Close the pool to forbid new publication, stop all per-client
+	// keepalives, and drain active, retired, and closing transports ordered
+	// root-first before shutting down masters or joining connect workers.
+	var pooledClients []*PooledClient
+	if c.pool != nil {
+		pooledClients = c.pool.Close()
+	}
+
+	// 3. Abort physical root transports FIRST so any write-wedged or blackholed
+	// upstream bastion unblocks immediately before child masters or multiplexed
+	// child channels shut down.
+	closedRoots, rootErrs := abortPhysicalRootConns(pooledClients, ownedMasters)
+	closeErrs = append(closeErrs, rootErrs...)
+
+	// 4. Finish shutting down owned masters (root-first) and plan connectors.
 	for _, master := range ownedMasters {
 		if err := master.Shutdown(); err != nil {
 			closeErrs = append(closeErrs, err)
 		}
 	}
-
-	// Closing forbids new publication. Snapshot the existing clients without
-	// holding map locks during network cleanup, then interrupt their physical
-	// transports BEFORE joining connection workers. A downstream handshake can
-	// otherwise remain blocked in a ProxyJump channel after context cancellation.
-	var pooledClients []*PooledClient
-	c.clients.IterCb(func(_ string, client *PooledClient) bool {
-		pooledClients = append(pooledClients, client)
-		return true
-	})
 	for _, plan := range planConnectors {
 		if err := c.closePlan(plan); err != nil {
 			closeErrs = append(closeErrs, err)
 		}
 	}
-	for _, client := range pooledClients {
-		if err := client.interrupt(); err != nil {
-			closeErrs = append(closeErrs, err)
-		}
-	}
+	closeErrs = append(closeErrs, interruptUniquePooledClients(closedRoots, pooledClients)...)
 	c.connectWG.Wait()
-	c.clients.Clear()
 
-	// startKeepAliveFor 只可能由已结束的 Connect 调用，此处可完整取得并清空注册表。
 	c.kaMu.Lock()
 	if c.keepAliveCfg != nil {
 		c.keepAliveCfg.cancel()
 		c.keepAliveCfg = nil
 	}
-	c.keepAlives.IterCb(func(_ string, entry *keepAliveEntry) bool {
-		entry.cancel()
-		return true
-	})
-	c.keepAlives.Clear()
 	c.kaMu.Unlock()
 
 	c.keepAliveWG.Wait()
@@ -1814,784 +1792,82 @@ func (c *Connector) CloseAll() error {
 	return c.closeErr
 }
 
-func (c *Connector) resolvePasswordAuth(cfg *ClientConfig) (ssh.AuthMethod, error) {
-	if cfg.Password == "" {
-		secret, err := c.resolveSecret(cfg, SecretRequest{
-			Kind:         SecretKindLoginPassword,
-			NodeID:       cfg.NodeID,
-			User:         cfg.User,
-			Host:         cfg.Address,
-			Port:         cfg.Port,
-			VersionToken: cfg.AuthUpdateToken,
-		})
-		if len(secret) > 0 {
-			defer zeroBytes(secret)
-		}
-		if err == nil && len(secret) > 0 {
-			cfg.Password = string(secret)
-		} else if err != nil && !errors.Is(err, ErrInteractionRequired) {
-			return nil, fmt.Errorf("resolve login password failed: %w", err)
-		}
+func isComparableConn(conn net.Conn) bool {
+	if conn == nil {
+		return false
 	}
-	if cfg.Password == "" {
-		return nil, ErrPasswordRequired
-	}
-	return ssh.Password(cfg.Password), nil
+	t := reflect.TypeOf(conn)
+	return t != nil && t.Comparable()
 }
 
-func (c *Connector) resolveKeyAuth(cfg *ClientConfig) (ssh.AuthMethod, error) {
-	var secret []byte
-	if cfg.Passphrase == "" {
-		var err error
-		secret, err = c.resolveSecret(cfg, SecretRequest{
-			Kind:         SecretKindPrivateKeyPassphrase,
-			NodeID:       cfg.NodeID,
-			User:         cfg.User,
-			Host:         cfg.Address,
-			Port:         cfg.Port,
-			KeyPath:      cfg.KeyPath,
-			VersionToken: cfg.AuthUpdateToken,
-		})
-		if len(secret) > 0 {
-			defer zeroBytes(secret)
+func abortPhysicalRootConns(pooled []*PooledClient, masters []*MuxServer) (map[net.Conn]struct{}, []error) {
+	closedRoots := make(map[net.Conn]struct{})
+	var errs []error
+	closeConn := func(conn net.Conn) {
+		if conn == nil {
+			return
 		}
-		if err != nil && !errors.Is(err, ErrInteractionRequired) {
-			return nil, fmt.Errorf("resolve private key passphrase failed: %w", err)
+		if _, isProxyChan := conn.(*proxyChanConn); isProxyChan {
+			return
 		}
-	}
-	return buildKeyAuthMethod(cfg, secret, c.environment.ResolveKeyPath)
-}
-
-func (c *Connector) resolveAgentAuth(ctx context.Context) (ssh.AuthMethod, func(), error) {
-	socket := c.environment.AgentSocket
-	if socket == "" {
-		return nil, nil, ErrAgentNotAvailable
-	}
-	conn, err := dialSSHAgent(ctx, socket)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to connect to ssh-agent: %w", err)
-	}
-	agentClient := agent.NewClient(conn)
-	cleanup := func() { debugCloseResource(c.getLogger(), conn, "ssh agent connection") }
-	return ssh.PublicKeysCallback(agentClient.Signers), cleanup, nil
-}
-
-// buildSSHConfig 根据 Identity 模型构建 ssh.ClientConfig
-//
-//nolint:gocyclo // buildSSHConfig coordinates multiple authentication strategies, host key verification, and diagnostics.
-func (c *Connector) buildSSHConfig(ctx context.Context, cfg *ClientConfig, coordinator *handshakeCoordinator, onAuthDiscovered func(), authentication *authenticationTrace) (*ssh.ClientConfig, func() error, error) {
-	observer := c.diagnostics
-	if authentication != nil {
-		observer = authentication
-	}
-	var cleanup func() error
-	var authCallback ssh.ClientAuthCallback
-	authMethods := []ssh.AuthMethod{}
-
-	basePrompter := c.getNodeSecretPrompter(cfg)
-	prompter := basePrompter
-	authCtx := c.lifecycleCtx
-	if coordinator != nil {
-		authCtx = coordinator.Context()
-		prompter = &coordinatingPrompter{
-			prompter:    basePrompter,
-			coordinator: coordinator,
-		}
-	}
-
-	hostKeyChanged := &atomic.Bool{}
-	policy := newAuthPolicy(cfg.Options, hostKeyChanged)
-	pubkeyAllowed, passwordAllowed, kbAllowed := policy.pubkeyAllowed, policy.passwordAllowed, policy.kbAllowed
-
-	// 根据 AuthType 处理不同的认证方式
-	switch cfg.AuthType {
-	case "auto":
-		var failClosed func(error)
-		if coordinator != nil {
-			failClosed = coordinator.FailClosed
-		}
-		originalAuthType := cfg.AuthType
-		originalKeyPath := cfg.KeyPath
-		plan, release, err := c.buildOwnedAutoAuth(ctx, cfg, AutoAuthOptions{
-			AgentSocket:        c.environment.AgentSocket,
-			DefaultKeyPaths:    c.environment.DefaultKeyPaths,
-			ResolveKeyPath:     c.environment.ResolveKeyPath,
-			LifecycleCtx:       authCtx,
-			NodeID:             cfg.NodeID,
-			User:               cfg.User,
-			Host:               cfg.Address,
-			Port:               cfg.Port,
-			VersionToken:       cfg.AuthUpdateToken,
-			Resolver:           c.secretResolver,
-			Prompter:           prompter,
-			HandshakeTimeout:   c.getNodeHandshakeTimeout(cfg),
-			InteractionTimeout: c.interactionTimeout,
-			FailClosed:         failClosed,
-			RecoveryPrompter:   credentialRecoveryPrompter(basePrompter),
-			KeyPath:            cfg.KeyPath,
-			SSHOptions:         cfg.Options,
-			HostKeyChanged:     hostKeyChanged,
-			PasswordCallback: func(s string) {
-				if s != "" {
-					// Rejected earlier key candidates are cleared by
-					// CandidateRejectedCallback; preserve cfg.Passphrase if an
-					// earlier key stage achieved PartialSuccess in MFA.
-					cfg.Password = s
-					if cfg.Passphrase == "" {
-						cfg.AuthType = "password"
-					}
-					if onAuthDiscovered != nil {
-						onAuthDiscovered()
-					}
-				}
-			},
-			PassphraseCallback: func(keyPath, passphrase string) {
-				if passphrase != "" {
-					// This key candidate precedes password fallback. Clear an
-					// untried session password so a successful key login cannot
-					// persist credentials that were never authenticated.
-					cfg.Password = ""
-					cfg.KeyPath = keyPath
-					cfg.Passphrase = passphrase
-					cfg.AuthType = "key"
-					if onAuthDiscovered != nil {
-						onAuthDiscovered()
-					}
-				}
-			},
-			CandidateRejectedCallback: func(protocol string) {
-				switch protocol {
-				case autoAuthProtocolPublicKey:
-					cfg.Passphrase = ""
-					cfg.KeyPath = originalKeyPath
-					if cfg.Password == "" {
-						cfg.AuthType = originalAuthType
-					}
-				case autoAuthProtocolPassword:
-					cfg.Password = ""
-					if cfg.Passphrase == "" {
-						cfg.AuthType = originalAuthType
-					}
-				}
-			},
-			Logger:      c.getLogger(),
-			Diagnostics: observer,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		authCallback = plan.authCallback
-		cleanup = release
-
-	case "keyboard-interactive", "otp":
-		if !kbAllowed {
-			return nil, nil, errors.New("keyboard-interactive authentication disabled by SSH options")
-		}
-		authCallback = c.buildKeyboardInteractiveAuth(authCtx, cfg, policy, prompter, coordinator, observer)
-
-	case "password":
-		if !passwordAllowed {
-			return nil, nil, errors.New("password authentication disabled by SSH options")
-		}
-		if credentialRecoveryPrompter(basePrompter) != nil {
-			authMethods = append(authMethods, c.recoverablePasswordAuth(authCtx, cfg, prompter, onAuthDiscovered))
-			break
-		}
-		method, err := c.resolvePasswordAuth(cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		authMethods = append(authMethods, method)
-
-	case "key":
-		if !pubkeyAllowed {
-			return nil, nil, errors.New("publickey authentication disabled by SSH options")
-		}
-		method, release, err := c.keyAuth(authCtx, cfg, prompter, onAuthDiscovered)
-		if err != nil {
-			return nil, nil, err
-		}
-		authMethods = append(authMethods, method)
-		cleanup = release
-
-	case "agent":
-		if !pubkeyAllowed {
-			return nil, nil, errors.New("publickey authentication disabled by SSH options")
-		}
-		if policy.identitiesOnly {
-			return nil, nil, errors.New("ssh-agent authentication disabled by IdentitiesOnly=yes")
-		}
-		method, agentCleanup, err := c.resolveAgentAuth(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		authMethods = append(authMethods, method)
-		cleanup = legacyAuthCleanup(agentCleanup)
-
-	default:
-		return nil, nil, fmt.Errorf("unsupported auth type: %s", cfg.AuthType)
-	}
-
-	if authCallback == nil && len(authMethods) == 1 {
-		authCallback = c.buildSingleMethodTransitionCallback(authCtx, cfg, policy, prompter, coordinator, observer)
-	}
-
-	hostKeyCallback, hostKeyAlgorithms, err := c.getHostKeyOptions(ctx, coordinator, cfg, hostKeyChanged)
-	if err != nil {
-		if cleanup != nil {
-			err = errors.Join(err, cleanup())
-		}
-		return nil, nil, err
-	}
-
-	cryptoCfg, err := buildTransportCryptoConfig(cfg.Options)
-	if err != nil {
-		if cleanup != nil {
-			err = errors.Join(err, cleanup())
-		}
-		return nil, nil, err
-	}
-
-	var clientTimeout time.Duration
-	if coordinator == nil {
-		clientTimeout = 15 * time.Second
-	}
-
-	clientConfig := &ssh.ClientConfig{
-		Config:            cryptoCfg,
-		User:              cfg.User,
-		Auth:              authMethods,
-		AuthCallback:      authCallback,
-		HostKeyCallback:   hostKeyCallback,
-		HostKeyAlgorithms: hostKeyAlgorithms,
-		Timeout:           clientTimeout,
-	}
-	c.observeSSHConfig(cfg, clientConfig, observer)
-	clientConfig.AuthCallback = authentication.wrap(clientConfig.AuthCallback)
-	return clientConfig, cleanup, nil
-}
-
-func buildTransportCryptoConfig(opts *Options) (ssh.Config, error) {
-	var cryptoCfg ssh.Config
-	if opts == nil {
-		return cryptoCfg, nil
-	}
-	if ciphers := opts.Ciphers(); ciphers != "" {
-		list, err := ResolveAlgorithmList(ciphers, ssh.SupportedAlgorithms().Ciphers)
-		if err != nil {
-			return cryptoCfg, fmt.Errorf("resolve Ciphers option: %w", err)
-		}
-		cryptoCfg.Ciphers = list
-	}
-	if macs := opts.MACs(); macs != "" {
-		list, err := ResolveAlgorithmList(macs, ssh.SupportedAlgorithms().MACs)
-		if err != nil {
-			return cryptoCfg, fmt.Errorf("resolve MACs option: %w", err)
-		}
-		cryptoCfg.MACs = list
-	}
-	if kex := opts.KexAlgorithms(); kex != "" {
-		list, err := ResolveAlgorithmList(kex, ssh.SupportedAlgorithms().KeyExchanges)
-		if err != nil {
-			return cryptoCfg, fmt.Errorf("resolve KexAlgorithms option: %w", err)
-		}
-		cryptoCfg.KeyExchanges = list
-	}
-	return cryptoCfg, nil
-}
-
-// observeSSHConfig adds diagnostics without changing fallback selection or trust results.
-func (c *Connector) observeSSHConfig(cfg *ClientConfig, clientConfig *ssh.ClientConfig, observer logger.DiagnosticObserver) {
-	if observer == nil {
-		return
-	}
-	verify := clientConfig.HostKeyCallback
-	clientConfig.HostKeyCallback = func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		err := verify(hostname, remote, key)
-		logger.EmitDiagnostic(observer, logger.Diagnostic{Kind: logger.HostKeyChecked, NodeID: cfg.NodeID, HostKey: key.Type(), Fingerprint: ssh.FingerprintSHA256(key), Accepted: err == nil})
-		return err
-	}
-}
-
-func (c *Connector) newAutoSecretProvider(authCtx context.Context, cfg *ClientConfig, prompter SecretPrompter, coordinator *handshakeCoordinator) *autoSecretProvider {
-	var failClosed func(error)
-	if coordinator != nil {
-		failClosed = coordinator.FailClosed
-	}
-	basePrompter := c.getNodeSecretPrompter(cfg)
-	return &autoSecretProvider{
-		lifecycleCtx:       authCtx,
-		nodeID:             cfg.NodeID,
-		user:               cfg.User,
-		host:               cfg.Address,
-		port:               cfg.Port,
-		versionToken:       cfg.AuthUpdateToken,
-		resolver:           c.secretResolver,
-		prompter:           prompter,
-		handshakeTimeout:   c.getNodeHandshakeTimeout(cfg),
-		interactionTimeout: c.interactionTimeout,
-		failClosed:         failClosed,
-		recoveryPrompter:   credentialRecoveryPrompter(basePrompter),
-	}
-}
-
-func (c *Connector) buildKeyboardInteractiveAuth(authCtx context.Context, cfg *ClientConfig, policy authPolicy, prompter SecretPrompter, coordinator *handshakeCoordinator, observer logger.DiagnosticObserver) ssh.ClientAuthCallback {
-	secProvider := c.newAutoSecretProvider(authCtx, cfg, prompter, coordinator)
-	kbMethod := buildKeyboardInteractiveAuthMethod(secProvider)
-	candidates := []autoAuthCandidate{
-		{
-			protocol: autoAuthProtocolKeyboardInteractive,
-			label:    cfg.AuthType,
-			method:   kbMethod,
-		},
-	}
-	if policy.passwordAllowed {
-		passwordAttempts := 0
-		initialPassword := cfg.Password
-		passwordMethod := ssh.RetryableAuthMethod(ssh.PasswordCallback(func() (string, error) {
-			retry := passwordAttempts > 0
-			if retry && secProvider.recoveryPrompter == nil {
-				return "", ErrInteractionRequired
+		if isComparableConn(conn) {
+			if _, seen := closedRoots[conn]; seen {
+				return
 			}
-			passwordAttempts++
-			if !retry && initialPassword != "" {
-				pwd := initialPassword
-				initialPassword = ""
-				return pwd, nil
-			}
-			password, err := secProvider.resolveOrPromptAttempt(SecretRequest{
-				Kind: SecretKindLoginPassword,
-			}, retry)
-			if err != nil {
-				return "", fmt.Errorf("failed to read password: %w", err)
-			}
-			return password, nil
-		}), 3)
-		candidates = append(candidates, autoAuthCandidate{
-			protocol: autoAuthProtocolPassword,
-			label:    "password",
-			method:   passwordMethod,
-			allow: func(ctx *ssh.ClientAuthContext) bool {
-				// Only coordinate with password in explicit keyboard-interactive/otp mode
-				// when multi-stage MFA is in progress or when the initial stage did not
-				// offer keyboard-interactive (e.g., password -> keyboard-interactive MFA).
-				return len(ctx.PartialSuccessMethods) > 0 || !slices.Contains(ctx.TriedMethods, autoAuthProtocolKeyboardInteractive)
-			},
-		})
-	}
-	return newSequentialAuthCallbackWithPolicy(candidates, policy, secProvider, c.getLogger(), observer)
-}
-
-func (c *Connector) buildSingleMethodTransitionCallback(authCtx context.Context, cfg *ClientConfig, policy authPolicy, prompter SecretPrompter, coordinator *handshakeCoordinator, observer logger.DiagnosticObserver) ssh.ClientAuthCallback {
-	secProvider := c.newAutoSecretProvider(authCtx, cfg, prompter, coordinator)
-	var kbMethod ssh.AuthMethod
-	if policy.kbAllowed {
-		kbMethod = buildKeyboardInteractiveAuthMethod(secProvider)
-	}
-	protocol := "publickey"
-	if cfg.AuthType == "password" {
-		protocol = "password"
-	}
-	negotiated := false
-	lastStage := 0
-	kbTriedInStage := false
-	return func(ctx *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
-		if observer != nil {
-			observeAuthNegotiation(observer, ctx, &negotiated)
-			event := authenticationDiagnostic(ctx)
-			logger.EmitDiagnostic(observer, event)
+			closedRoots[conn] = struct{}{}
 		}
-		if secProvider != nil {
-			if err := secProvider.terminalError(); err != nil {
-				return nil, err
-			}
-		}
-		stage := len(ctx.PartialSuccessMethods)
-		if stage > lastStage {
-			lastStage = stage
-			kbTriedInStage = false
-		}
-		// When single-method auth achieves partial success, transition to keyboard-interactive once per stage if allowed by server and policy
-		if stage > 0 && policy.kbAllowed && !kbTriedInStage && slices.Contains(ctx.AllowedMethods, autoAuthProtocolKeyboardInteractive) {
-			if err := policy.checkProtocolRuntime(autoAuthProtocolKeyboardInteractive); err != nil {
-				return nil, err
-			}
-			kbTriedInStage = true
-			if observer != nil {
-				event := authenticationDiagnostic(ctx)
-				event.Kind, event.Method, event.Methods = logger.AuthenticationAttempt, autoAuthProtocolKeyboardInteractive, nil
-				logger.EmitDiagnostic(observer, event)
-			}
-			c.getLogger().Debugf("Transitioning to keyboard-interactive after partial success: %v", ctx.PartialSuccessMethods)
-			return kbMethod, nil
-		}
-		if stage == 0 {
-			if err := policy.checkProtocolRuntime(protocol); err != nil {
-				return nil, err
-			}
-			if observer != nil && slices.Contains(ctx.AllowedMethods, protocol) && !slices.Contains(ctx.TriedMethods, protocol) {
-				event := authenticationDiagnostic(ctx)
-				event.Kind, event.Method, event.Methods = logger.AuthenticationAttempt, protocol, nil
-				logger.EmitDiagnostic(observer, event)
-			}
-		}
-		return nil, nil
-	}
-}
-
-func buildKeyAuthMethod(cfg *ClientConfig, extraPassphrase []byte, resolver ...func(string) string) (ssh.AuthMethod, error) {
-	var resolve func(string) string
-	if len(resolver) != 0 {
-		resolve = resolver[0]
-	}
-	// [P2] 在函数最入口处接管 passphrase 并注册所有出口（包括失败路径）的清零清理
-	var passBytes []byte
-	if len(extraPassphrase) > 0 {
-		passBytes = extraPassphrase
-	} else if cfg != nil && cfg.Passphrase != "" {
-		passBytes = []byte(cfg.Passphrase)
-		cfg.Passphrase = ""
-	}
-	if len(passBytes) > 0 {
-		defer zeroBytes(passBytes)
-	}
-
-	if cfg == nil || cfg.KeyPath == "" {
-		return nil, ErrKeyPathRequired
-	}
-	keyBytes, err := os.ReadFile(resolveKeyPath(cfg.KeyPath, resolve))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read key file: %w", err)
-	}
-
-	var signer ssh.Signer
-	if len(passBytes) > 0 {
-		signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, passBytes)
-	} else {
-		signer, err = ssh.ParsePrivateKey(keyBytes)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse private key: %w", err)
-	}
-	return ssh.PublicKeys(signer), nil
-}
-
-func (c *Connector) getHostKeyCallback(ctx context.Context, coordinator *handshakeCoordinator, cfg *ClientConfig, hostKeyChangedFlags ...*atomic.Bool) (ssh.HostKeyCallback, error) {
-	if c.hostKeyVerifier != nil {
-		return c.verifierHostKeyCallback(ctx, coordinator, cfg), nil
-	}
-
-	var hostKeyChanged *atomic.Bool
-	if len(hostKeyChangedFlags) > 0 {
-		hostKeyChanged = hostKeyChangedFlags[0]
-	}
-
-	strictMode, userKH, batchMode := extractHostKeyPolicy(cfg)
-	knownHostsFile, noKnownHostsFile, hostKeyCallback, err := c.openKnownHostsCallback(userKH, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	return func(hostname string, remote net.Addr, key ssh.PublicKey) (retErr error) {
-		err := hostKeyCallback(hostname, remote, key)
-		if err == nil {
-			return nil
-		}
-
-		if keyErr, ok := errors.AsType[*knownhosts.KeyError](err); ok {
-			return c.handleKnownHostsKeyError(ctx, coordinator, keyErr, strictMode, batchMode, noKnownHostsFile, knownHostsFile, hostname, remote, key, hostKeyChanged)
-		}
-		return err
-	}, nil
-}
-
-func (c *Connector) verifierHostKeyCallback(ctx context.Context, coordinator *handshakeCoordinator, cfg *ClientConfig) ssh.HostKeyCallback {
-	verificationParent := ctx
-	if coordinator != nil {
-		verificationParent = coordinator.Context()
-	}
-	request := HostKeyRequest{NodeID: cfg.NodeID, Host: cfg.Address, Port: cfg.Port, User: cfg.User, VersionToken: cfg.TrustVersion}
-	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		verification, cancel := context.WithTimeout(verificationParent, c.getNodeHandshakeTimeout(cfg))
-		defer cancel()
-		if err := verification.Err(); err != nil {
-			return err
-		}
-		requestCopy := request
-		requestCopy.Hostname, requestCopy.Remote = hostname, remote
-		return c.hostKeyVerifier.Verify(verification, requestCopy, key)
-	}
-}
-
-func extractHostKeyPolicy(cfg *ClientConfig) (strictMode string, userKH string, batchMode bool) {
-	strictMode = StrictHostKeyCheckingAsk
-	if cfg != nil && cfg.Options != nil {
-		if m := cfg.Options.StrictHostKeyChecking(); m != "" {
-			strictMode = m
-		}
-		userKH = strings.TrimSpace(cfg.Options.UserKnownHostsFile())
-		batchMode = cfg.Options.BatchMode()
-	}
-	return strictMode, userKH, batchMode
-}
-
-func (c *Connector) openKnownHostsCallback(userKH string, cfg *ClientConfig) (string, bool, ssh.HostKeyCallback, error) {
-	emptyCallback := func(string, net.Addr, ssh.PublicKey) error {
-		return &knownhosts.KeyError{}
-	}
-	if strings.EqualFold(userKH, "none") || userKH == "/dev/null" {
-		return "", true, emptyCallback, nil
-	}
-
-	if userKH != "" {
-		return c.openCustomKnownHostsFiles(userKH, cfg, emptyCallback)
-	}
-
-	if err := validateEnvironment(c.environment); err != nil {
-		return "", false, nil, err
-	}
-	knownHostsFile := c.environment.KnownHostsFile
-	if _, err := os.Stat(knownHostsFile); os.IsNotExist(err) {
-		if mkdirErr := os.MkdirAll(filepath.Dir(knownHostsFile), 0700); mkdirErr != nil {
-			return "", false, nil, fmt.Errorf("create .ssh directory failed: %w", mkdirErr)
-		}
-		if writeErr := os.WriteFile(knownHostsFile, []byte(""), 0600); writeErr != nil {
-			return "", false, nil, fmt.Errorf("create known_hosts file failed: %w", writeErr)
+		if err := closeResource(conn, "root SSH transport"); err != nil {
+			errs = append(errs, err)
 		}
 	}
-
-	hostKeyCallback, err := knownhosts.New(knownHostsFile)
-	if err != nil {
-		return "", false, nil, fmt.Errorf("parse known_hosts file failed: %w", err)
-	}
-	return knownHostsFile, false, hostKeyCallback, nil
-}
-
-func (c *Connector) openCustomKnownHostsFiles(userKH string, cfg *ClientConfig, emptyCallback ssh.HostKeyCallback) (string, bool, ssh.HostKeyCallback, error) {
-	fields := strings.Fields(userKH)
-	var existingFiles []string
-	var primaryWriteFile string
-	target := TargetContext{}
-	if cfg != nil {
-		target = TargetContext{
-			Host:         cfg.Address,
-			Port:         cfg.Port,
-			User:         cfg.User,
-			OriginalHost: cfg.NodeID,
-			JumpHost:     cfg.ProxyJump,
+	for _, client := range pooled {
+		if client != nil {
+			closeConn(client.RootConn)
 		}
 	}
-	for _, tokenPath := range fields {
-		if strings.EqualFold(tokenPath, "none") || tokenPath == "/dev/null" {
+	for _, master := range masters {
+		if master == nil {
 			continue
 		}
-		expanded, expErr := expandKnownHostsPath(tokenPath, c.environment, target)
-		if expErr != nil {
-			return "", false, nil, fmt.Errorf("expand UserKnownHostsFile %q failed: %w", tokenPath, expErr)
+		if master.physicalRoot != nil {
+			closeConn(master.physicalRoot)
+		} else {
+			closeConn(master.rootConn)
 		}
-		if primaryWriteFile == "" {
-			primaryWriteFile = expanded
-		}
-		st, err := os.Stat(expanded)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return "", false, nil, fmt.Errorf("stat UserKnownHostsFile %q failed: %w", expanded, err)
-			}
-			continue
-		}
-		if st.IsDir() {
-			return "", false, nil, fmt.Errorf("UserKnownHostsFile %q is a directory", expanded)
-		}
-		existingFiles = append(existingFiles, expanded)
 	}
-	if len(existingFiles) == 0 {
-		return primaryWriteFile, primaryWriteFile == "", emptyCallback, nil
-	}
-	hostKeyCallback, err := knownhosts.New(existingFiles...)
-	if err != nil {
-		return "", false, nil, fmt.Errorf("parse known_hosts file failed: %w", err)
-	}
-	return primaryWriteFile, primaryWriteFile == "", hostKeyCallback, nil
+	return closedRoots, errs
 }
 
-func expandKnownHostsPath(pattern string, env Environment, target TargetContext) (string, error) {
-	expanded, err := ExpandControlPath(pattern, env, target)
-	if err != nil || expanded == "" || strings.EqualFold(expanded, "none") || expanded == "/dev/null" {
-		return expanded, err
+func interruptUniquePooledClients(closedRoots map[net.Conn]struct{}, groups ...[]*PooledClient) []error {
+	total := 0
+	for _, group := range groups {
+		total += len(group)
 	}
-	return filepath.Clean(filepath.FromSlash(expanded)), nil
-}
-
-func (c *Connector) handleKnownHostsKeyError(
-	ctx context.Context,
-	coordinator *handshakeCoordinator,
-	keyErr *knownhosts.KeyError,
-	strictMode string,
-	batchMode bool,
-	noKnownHostsFile bool,
-	knownHostsFile string,
-	hostname string,
-	remote net.Addr,
-	key ssh.PublicKey,
-	hostKeyChanged *atomic.Bool,
-) (retErr error) {
-	if len(keyErr.Want) > 0 {
-		if strictMode == StrictHostKeyCheckingNo {
-			if hostKeyChanged != nil {
-				hostKeyChanged.Store(true)
+	seen := make(map[*PooledClient]struct{}, total)
+	var errs []error
+	for _, group := range groups {
+		for _, client := range group {
+			if client == nil {
+				continue
 			}
-			c.getLogger().Debugf("host key verification: remote host identification changed for %s; continuing due to StrictHostKeyChecking=no with password and keyboard-interactive authentication disabled", hostname)
-			return nil
-		}
-		return fmt.Errorf("%w: remote host identification has changed for %s: %w", ErrHostKeyMismatch, hostname, keyErr)
-	}
-
-	switch strictMode {
-	case StrictHostKeyCheckingYes:
-		return fmt.Errorf("%w: no host key is known for %s and StrictHostKeyChecking=yes", ErrHostKeyMismatch, hostname)
-	case StrictHostKeyCheckingNo:
-		if !noKnownHostsFile && knownHostsFile != "" {
-			_ = appendKnownHost(knownHostsFile, hostname, key)
-		}
-		return nil
-	case StrictHostKeyCheckingAcceptNew:
-		if noKnownHostsFile || knownHostsFile == "" {
-			return nil
-		}
-		return appendKnownHost(knownHostsFile, hostname, key)
-	default:
-		if batchMode && !c.AcceptNewHostKey.Load() {
-			return ErrInteractionRequired
-		}
-		if coordinator != nil {
-			if pauseErr := coordinator.Pause(); pauseErr != nil {
-				return pauseErr
+			if _, ok := seen[client]; ok {
+				continue
 			}
-			defer func() {
-				if resumeErr := coordinator.Resume(); resumeErr != nil {
-					retErr = errors.Join(retErr, resumeErr)
+			seen[client] = struct{}{}
+			rootConn := client.RootConn
+			if rootConn != nil && closedRoots != nil && isComparableConn(rootConn) {
+				if _, alreadyClosed := closedRoots[rootConn]; alreadyClosed {
+					rootConn = nil
 				}
-			}()
-		}
-
-		if promptErr := c.promptHostKeyVerification(ctx, hostname, remote, key); promptErr != nil {
-			return promptErr
-		}
-
-		if noKnownHostsFile || knownHostsFile == "" {
-			return nil
-		}
-		return appendKnownHost(knownHostsFile, hostname, key)
-	}
-}
-
-func (c *Connector) promptHostKeyVerification(ctx context.Context, hostname string, remote net.Addr, key ssh.PublicKey) error {
-	if c.AcceptNewHostKey.Load() {
-		return nil
-	}
-
-	var remoteAddr string
-	if remote != nil {
-		remoteAddr = remote.String()
-	}
-	fingerprint := ssh.FingerprintSHA256(key)
-
-	promptCtx, cancel := c.interactionContext(ctx)
-	defer cancel()
-
-	agreed, err := c.hostKeyConfirmer.ConfirmHostKey(promptCtx, HostKeyConfirmation{
-		Hostname:      hostname,
-		RemoteAddress: remoteAddr,
-		Algorithm:     key.Type(),
-		Fingerprint:   fingerprint,
-	})
-	if err != nil {
-		return fmt.Errorf("read response failed: %w", err)
-	}
-
-	if agreed {
-		return nil
-	}
-	return ErrHostKeyMismatch
-}
-
-func appendKnownHost(knownHostsFile, hostname string, key ssh.PublicKey) (err error) {
-	knownHostsFileMutex.Lock()
-	defer knownHostsFileMutex.Unlock()
-
-	if mkdirErr := os.MkdirAll(filepath.Dir(knownHostsFile), 0700); mkdirErr != nil {
-		return fmt.Errorf("create known_hosts directory failed: %w", mkdirErr)
-	}
-
-	f, openErr := os.OpenFile(knownHostsFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if openErr != nil {
-		return fmt.Errorf("open known_hosts file failed: %w", openErr)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("close known_hosts file failed: %w", closeErr)
-		}
-	}()
-
-	line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
-	if _, writeErr := f.WriteString(line + "\n"); writeErr != nil {
-		return fmt.Errorf("write known_hosts file failed: %w", writeErr)
-	}
-	return nil
-}
-
-// PooledClient retains the outermost transport, including for ProxyJump clients.
-// Interrupting it also terminates other clients sharing that transport.
-type PooledClient struct {
-	SSHClient  *ssh.Client
-	RootConn   net.Conn
-	probeMu    sync.Mutex
-	probeCache *executionProbeCache
-}
-
-func (c *PooledClient) interrupt() error {
-	return interruptSSHTransport(c.RootConn, c.SSHClient)
-}
-
-// A confirmation failure must close the authenticated but unpublished client.
-func (c *Connector) confirmAuthenticatedConnection(ctx context.Context, nodeID string, root net.Conn, client *Client, cfg *ClientConfig) (err error) {
-	defer func() {
-		if err != nil {
-			if closeErr := root.Close(); closeErr != nil {
-				err = errors.Join(err, fmt.Errorf("close unpublished SSH connection: %w", closeErr))
+			}
+			var sshClient *ssh.Client
+			if client.SSHClient != nil && client.SSHClient.Conn != nil {
+				sshClient = client.SSHClient
+			}
+			if err := interruptSSHTransport(rootConn, sshClient); err != nil {
+				errs = append(errs, err)
 			}
 		}
-	}()
-	if confirmer, ok := c.provider.(AuthenticatedConnectionConfirmer); ok {
-		execution, err := confirmer.ConfirmAuthenticatedConnection(ctx, nodeID, client)
-		if err != nil {
-			return fmt.Errorf("confirm authenticated node %q: %w", nodeID, err)
-		}
-		if err := execution.Validate(); err != nil {
-			return fmt.Errorf("validate authenticated execution: %w", err)
-		}
-		if execution != nil {
-			cfg.Execution = execution.Clone()
-		}
-	} else if confirmer, ok := c.provider.(ConnectionConfirmer); ok {
-		if err := confirmer.ConfirmConnection(ctx, nodeID); err != nil {
-			return fmt.Errorf("confirm authenticated node %q: %w", nodeID, err)
-		}
 	}
-	return nil
-}
-
-func (c *Connector) syncConnectionAfterRecording(node string, cfg *ClientConfig, token string, updated, failed bool, originalKeyPath string, root net.Conn) error {
-	if failed {
-		return c.syncAuthTokensAfterConnection(node, cfg, token, updated, root, originalKeyPath)
-	}
-	return c.syncAuthTokensAfterConnection(node, cfg, token, updated, root)
-}
-
-func reconcileFailedWriteKeyPath(cfg, latest *ClientConfig, original []string) {
-	// A failed write may retain the original path or publish the discovered one.
-	// An unrelated path must still fail normal target compatibility checks.
-	if len(original) == 1 && latest.KeyPath == original[0] {
-		cfg.KeyPath = latest.KeyPath
-	}
+	return errs
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/wentf9/xops-cli/core/concurrent"
 	corepolicy "github.com/wentf9/xops-cli/core/mcp/policy"
@@ -215,18 +216,96 @@ func ValidateV2(cfg *ConfigurationV2) error {
 		return err
 	}
 
+	for hostName, host := range cfg.Hosts {
+		if err := ValidateConcreteHostAddress(host.Address); err != nil {
+			return fmt.Errorf("%w: host %q address invalid: %w", ErrSchemaValidation, hostName, err)
+		}
+		if err := ValidateNodeAliases(host.Alias); err != nil {
+			return fmt.Errorf("%w: host %q alias invalid: %w", ErrSchemaValidation, hostName, err)
+		}
+	}
+
 	for idName, id := range cfg.Identities {
 		if err := validateIdentityRefs(idName, id, cfg.Credential.Stores); err != nil {
 			return err
 		}
 	}
 
-	for nodeName, node := range cfg.Nodes {
+	return validateV2Nodes(cfg)
+}
+
+func validateV2Nodes(cfg *ConfigurationV2) error {
+	nodeNames := make([]string, 0, len(cfg.Nodes))
+	for nodeName := range cfg.Nodes {
+		nodeNames = append(nodeNames, nodeName)
+	}
+	slices.Sort(nodeNames)
+	nodeAliasOwners := make(map[string]string)
+
+	for _, nodeName := range nodeNames {
+		node := cfg.Nodes[nodeName]
+		if err := ValidateNodeID(nodeName); err != nil {
+			return fmt.Errorf("%w: node %q name invalid: %w", ErrSchemaValidation, nodeName, err)
+		}
+		if err := ValidateNodeAliases(node.Alias); err != nil {
+			return fmt.Errorf("%w: node %q alias invalid: %w", ErrSchemaValidation, nodeName, err)
+		}
 		if err := validateNodeRefs(nodeName, node, cfg); err != nil {
 			return err
 		}
+		if err := recordV2NodeAliases(nodeAliasOwners, nodeName, node.Alias); err != nil {
+			return err
+		}
 	}
+	if err := validateV2HostAliasConflicts(cfg, nodeNames, nodeAliasOwners); err != nil {
+		return err
+	}
+	graphCfg := configurationFromV2Unchecked(cfg)
+	lookup, aliases, err := buildIndexes(graphCfg, true)
+	if err != nil {
+		return fmt.Errorf("%w: validate configuration indexes: %w", ErrSchemaValidation, err)
+	}
+	return validateProxyJumpGraph(graphCfg, lookup, aliases)
+}
 
+func recordV2NodeAliases(nodeAliasOwners map[string]string, nodeName string, aliases []string) error {
+	for _, alias := range aliases {
+		if alias == "" {
+			continue
+		}
+		if existing, ok := nodeAliasOwners[alias]; ok && existing != nodeName {
+			return fmt.Errorf("%w: alias %q is already assigned to node %q", ErrSchemaValidation, alias, existing)
+		}
+		nodeAliasOwners[alias] = nodeName
+	}
+	return nil
+}
+
+func validateV2HostAliasConflicts(cfg *ConfigurationV2, nodeNames []string, nodeAliasOwners map[string]string) error {
+	hostAliasHostRef := make(map[string]string)
+	hostAliasNode := make(map[string]string)
+	for _, nodeName := range nodeNames {
+		node := cfg.Nodes[nodeName]
+		host, ok := cfg.Hosts[node.HostRef]
+		if !ok {
+			continue
+		}
+		for _, alias := range host.Alias {
+			if alias == "" {
+				continue
+			}
+			if ownerNode, exists := nodeAliasOwners[alias]; exists && cfg.Nodes[ownerNode].HostRef != node.HostRef {
+				return fmt.Errorf("%w: alias %q is already assigned to node %q", ErrSchemaValidation, alias, ownerNode)
+			}
+			if existingHostRef, exists := hostAliasHostRef[alias]; exists && existingHostRef != node.HostRef {
+				return fmt.Errorf("%w: alias %q is already assigned to node %q", ErrSchemaValidation, alias, hostAliasNode[alias])
+			}
+			if _, exists := hostAliasHostRef[alias]; !exists {
+				hostAliasHostRef[alias] = node.HostRef
+				hostAliasNode[alias] = nodeName
+			}
+		}
+	}
 	return nil
 }
 
@@ -289,6 +368,15 @@ func validateStoreConfig(storeID string, storeCfg StoreConfig) error {
 	return nil
 }
 
+func hasInvalidKeyFingerprintChars(fp string) bool {
+	for _, r := range fp {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 func validateIdentityRefs(idName string, id IdentityV2, stores map[string]StoreConfig) error {
 	if id.LoginPasswordRef != nil {
 		if err := validateConfiguredRef(*id.LoginPasswordRef, stores); err != nil {
@@ -315,11 +403,11 @@ func validateIdentityRefs(idName string, id IdentityV2, stores map[string]StoreC
 				return fmt.Errorf("%w: identity %q with passphrase_ref must specify key_fingerprint",
 					ErrSchemaValidation, idName)
 			}
-			if strings.ContainsAny(id.KeyFingerprint, " \t\r\n\x00") {
-				return fmt.Errorf("%w: identity %q has invalid key_fingerprint %q",
-					ErrSchemaValidation, idName, id.KeyFingerprint)
-			}
 		}
+	}
+	if id.KeyFingerprint != "" && hasInvalidKeyFingerprintChars(id.KeyFingerprint) {
+		return fmt.Errorf("%w: identity %q has invalid key_fingerprint %q",
+			ErrSchemaValidation, idName, id.KeyFingerprint)
 	}
 
 	if id.OTP != nil {
@@ -465,15 +553,17 @@ func validateNoSecretRefOrCommand(idName, ruleDesc, source string, rule models.C
 }
 
 func validateNodeRefs(nodeName string, node NodeV2, cfg *ConfigurationV2) error {
-	if node.HostRef != "" {
-		if _, exists := cfg.Hosts[node.HostRef]; !exists {
-			return fmt.Errorf("%w: node %q references non-existent host %q", ErrSchemaValidation, nodeName, node.HostRef)
-		}
+	if strings.TrimSpace(node.HostRef) == "" {
+		return fmt.Errorf("%w: node %q host_ref cannot be empty", ErrSchemaValidation, nodeName)
 	}
-	if node.IdentityRef != "" {
-		if _, exists := cfg.Identities[node.IdentityRef]; !exists {
-			return fmt.Errorf("%w: node %q references non-existent identity %q", ErrSchemaValidation, nodeName, node.IdentityRef)
-		}
+	if _, exists := cfg.Hosts[node.HostRef]; !exists {
+		return fmt.Errorf("%w: node %q references non-existent host %q", ErrSchemaValidation, nodeName, node.HostRef)
+	}
+	if strings.TrimSpace(node.IdentityRef) == "" {
+		return fmt.Errorf("%w: node %q identity_ref cannot be empty", ErrSchemaValidation, nodeName)
+	}
+	if _, exists := cfg.Identities[node.IdentityRef]; !exists {
+		return fmt.Errorf("%w: node %q references non-existent identity %q", ErrSchemaValidation, nodeName, node.IdentityRef)
 	}
 
 	if node.PrivilegePasswordRef != nil {
@@ -731,7 +821,10 @@ func FromV2(v2 *ConfigurationV2) (*Configuration, error) {
 	if err := ValidateV2(v2); err != nil {
 		return nil, err
 	}
+	return configurationFromV2Unchecked(v2), nil
+}
 
+func configurationFromV2Unchecked(v2 *ConfigurationV2) *Configuration {
 	cfg := &Configuration{
 		SchemaVersion:         2,
 		Credential:            v2.Credential.Clone(),
@@ -777,5 +870,5 @@ func FromV2(v2 *ConfigurationV2) (*Configuration, error) {
 		})
 	}
 
-	return cfg, nil
+	return cfg
 }

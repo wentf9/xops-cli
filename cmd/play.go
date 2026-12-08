@@ -83,10 +83,22 @@ func NewCmdPlay() *cobra.Command {
 	cmd.Flags().StringArrayVar(&o.Vars, "var", nil, i18n.T("flag_play_var"))
 	cmd.Flags().UintVarP(&o.Concurrency, "concurrency", "j", 0, i18n.T("flag_play_concurrency"))
 	cmd.Flags().BoolVar(&o.DryRun, "dry-run", false, i18n.T("flag_play_dry_run"))
-	cmd.Flags().StringVar(&o.Limit, "limit", "", i18n.T("flag_play_limit"))
+	registerCommaSelectorFlag(cmd.Flags(), &o.Limit, "limit", "", i18n.T("flag_play_limit"))
 	cmd.Flags().BoolVar(&o.Sudo, "sudo", false, i18n.T("flag_play_sudo"))
 
 	return cmd
+}
+
+func parsePlayLimit(raw string) ([]string, error) {
+	if err := validateSelectorValue("limit", raw, true); err != nil {
+		return nil, err
+	}
+	parts := strings.Split(raw, ",")
+	nodes := make([]string, 0, len(parts))
+	for _, part := range parts {
+		nodes = append(nodes, strings.TrimSpace(part))
+	}
+	return nodes, nil
 }
 
 // Run 执行 Playbook。
@@ -103,6 +115,13 @@ func (o *PlayOptions) RunContext(ctx context.Context) (retErr error) {
 	if err != nil {
 		return err
 	}
+	var limitNodes []string
+	if o.Limit != "" {
+		limitNodes, err = parsePlayLimit(o.Limit)
+		if err != nil {
+			return err
+		}
+	}
 
 	// 加载 Playbook
 	pb, err := playbook.Load(o.FilePath, extraVars)
@@ -117,9 +136,9 @@ func (o *PlayOptions) RunContext(ctx context.Context) (retErr error) {
 	if o.Sudo {
 		pb.Settings.Sudo = true
 	}
-	if o.Limit != "" {
+	if len(limitNodes) > 0 {
 		pb.Targets = playbook.Targets{
-			Nodes: strings.Split(o.Limit, ","),
+			Nodes: limitNodes,
 		}
 	}
 
@@ -134,7 +153,7 @@ func (o *PlayOptions) RunContext(ctx context.Context) (retErr error) {
 		return fmt.Errorf("%s: %w", i18n.T("config_load_error"), err)
 	}
 
-	adpOpts := []adapter.Option{adapter.WithNonInteractive(true)}
+	adpOpts := []adapter.Option{adapter.WithNonInteractive(true), adapter.WithForwardOptions(false)}
 	if reg, regErr := utils.GetCredentialRegistry(cfg); regErr != nil {
 		return fmt.Errorf("initialize credential resolver: %w", regErr)
 	} else if reg != nil {

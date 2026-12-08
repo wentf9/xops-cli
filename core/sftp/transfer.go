@@ -14,20 +14,77 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/pkg/sftp"
+	"github.com/wentf9/xops-cli/core/fsx"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/text/unicode/norm"
 )
 
+// stagingFilePerm is the mandatory owner-only permission mode enforced on all
+// local and remote temporary staging files before writing or resuming bytes.
+const stagingFilePerm os.FileMode = fsx.OwnerOnlyPerm
+
+// sanitizeTransferFilePerm masks a file mode to standard rwx permission bits
+// (0o777), unconditionally stripping special bits (setuid, setgid, sticky) and
+// file-type bits.
+func sanitizeTransferFilePerm(mode os.FileMode) os.FileMode {
+	return mode.Perm()
+}
+
+// sanitizeTransferDirPerm masks a directory mode to standard rwx permission
+// bits (0o777), unconditionally stripping special bits (setuid, setgid, sticky)
+// and file-type bits.
+func sanitizeTransferDirPerm(mode os.FileMode) os.FileMode {
+	return mode.Perm()
+}
+
 // Upload 上传入口：支持文件或目录（顶层路径使用 os.Stat 解引用符号链接，与 OpenSSH scp 单路径行为一致；
-// 目录递归遍历内部则通过 UploadLink 保留子项符号链接）。
+// 目录递归遍历内部则通过 UploadLink 保留子项符号链接）。单文件上传在远程目标为已有目录时会按 Auto
+// 模式拼接 LocalBaseName(localPath)。
 func (c *Client) Upload(ctx context.Context, localPath, remotePath string, progress ProgressCallback) error {
 	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
-		return c.upload(ctx, localPath, remotePath, progress)
+		return c.upload(ctx, localPath, remotePath, progress, false)
 	})
 }
 
-func (c *Client) upload(ctx context.Context, localPath, remotePath string, progress ProgressCallback) error {
+// UploadExact uploads a local file or directory directly to exactRemotePath
+// without performing container directory expansion (never appending
+// LocalBaseName(localPath) when exactRemotePath is an existing remote
+// directory). When localPath is a non-directory and exactRemotePath already
+// exists as a directory (or symbolic link resolving to a directory),
+// UploadExact fails closed before writing any temporary staging file.
+func (c *Client) UploadExact(ctx context.Context, localPath, exactRemotePath string, progress ProgressCallback) error {
+	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
+		return c.upload(ctx, localPath, exactRemotePath, progress, true)
+	})
+}
+
+func (c *Client) ensureRemoteFileTargetNotDir(remotePath string) error {
+	dstLstat, err := c.SFTPClient().Lstat(remotePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lstat remote destination %q failed: %w", remotePath, err)
+	}
+	if dstLstat.IsDir() {
+		return fmt.Errorf("cannot overwrite remote directory %q with non-directory", remotePath)
+	}
+	if dstLstat.Mode()&os.ModeSymlink != 0 {
+		dstStat, statErr := c.SFTPClient().Stat(remotePath)
+		if statErr == nil && dstStat.IsDir() {
+			return fmt.Errorf("cannot overwrite remote directory symbolic link %q with non-directory", remotePath)
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat remote destination %q failed: %w", remotePath, statErr)
+		}
+	}
+	return nil
+}
+
+func (c *Client) upload(ctx context.Context, localPath, remotePath string, progress ProgressCallback, exactTarget bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -43,54 +100,30 @@ func (c *Client) upload(ctx context.Context, localPath, remotePath string, progr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// 检查远程路径是否是目录
-	remoteStat, err := c.SFTPClient().Stat(remotePath)
-	if err == nil && remoteStat.IsDir() {
-		// 如果是目录，拼接文件名
-		remotePath = c.JoinPath(remotePath, filepath.Base(localPath))
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat remote destination failed: %w", err)
+	if exactTarget {
+		parsedRemote, parseErr := ParseRemotePath(remotePath)
+		if parseErr != nil {
+			return fmt.Errorf("upload %q to %q: %w", localPath, remotePath, parseErr)
+		}
+		remotePath = parsedRemote.String()
+	} else {
+		// 检查远程路径是否是目录
+		remoteStat, statErr := c.SFTPClient().Stat(remotePath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("stat remote destination failed: %w", statErr)
+		}
+		remoteTarget, parseErr := ParseRemoteUploadTarget(remotePath, localPath, statErr == nil && remoteStat.IsDir())
+		if parseErr != nil {
+			return fmt.Errorf("upload %q to %q: %w", localPath, remotePath, parseErr)
+		}
+		remotePath = remoteTarget.String()
 	}
-
-	if err := c.uploadFile(ctx, localPath, remotePath, info.Size(), info.Mode(), progress); err != nil {
+	if err := c.ensureRemoteFileTargetNotDir(remotePath); err != nil {
 		return fmt.Errorf("upload %q to %q: %w", localPath, remotePath, err)
 	}
-	return nil
-}
 
-// Download 下载入口：支持文件或目录（顶层路径使用 Stat 解引用符号链接，与 OpenSSH scp 单路径行为一致；
-// 目录递归遍历内部则通过 DownloadLink 保留子项符号链接）。
-func (c *Client) Download(ctx context.Context, remotePath, localPath string, progress ProgressCallback) error {
-	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
-		return c.download(ctx, remotePath, localPath, progress)
-	})
-}
-
-func (c *Client) download(ctx context.Context, remotePath, localPath string, progress ProgressCallback) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	info, err := c.SFTPClient().Stat(remotePath)
-	if err != nil {
-		return fmt.Errorf("stat remote path failed: %w", err)
-	}
-
-	if info.IsDir() {
-		return c.downloadDirectory(ctx, remotePath, localPath, progress)
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	stat, err := os.Stat(localPath)
-	if err == nil && stat.IsDir() {
-		localPath = filepath.Join(localPath, info.Name())
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat local destination failed: %w", err)
-	}
-
-	if err := c.downloadFile(ctx, remotePath, localPath, info.Size(), info.Mode(), progress); err != nil {
-		return fmt.Errorf("download %q to %q: %w", remotePath, localPath, err)
+	if err := c.uploadFile(ctx, localPath, remotePath, info.Size(), info.Mode(), progress, fsx.FollowSymlinks()); err != nil {
+		return fmt.Errorf("upload %q to %q: %w", localPath, remotePath, err)
 	}
 	return nil
 }
@@ -107,13 +140,13 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remotePath string, s
 }
 
 //nolint:gocyclo
-func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, size int64, mode os.FileMode, progress ProgressCallback) (retErr error) {
+func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, size int64, mode os.FileMode, progress ProgressCallback, openOpts ...fsx.OpenOption) (retErr error) {
 	finishDiagnostic := c.observeFileTransfer("upload", localPath, remotePath, size)
 	defer func() { finishDiagnostic(retErr) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	srcFile, err := os.Open(localPath)
+	srcFile, srcStat, err := fsx.OpenRegularUnbounded(localPath, openOpts...)
 	if err != nil {
 		return fmt.Errorf("open local source file failed: %w", err)
 	}
@@ -121,10 +154,6 @@ func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, s
 		retErr = errors.Join(retErr, closeTransferResource(srcFile, "local source file"))
 	}()
 
-	srcStat, err := srcFile.Stat()
-	if err != nil {
-		return fmt.Errorf("stat local source file failed: %w", err)
-	}
 	if srcStat.Size() != size {
 		return fmt.Errorf("local source size changed: expected %d bytes, got %d", size, srcStat.Size())
 	}
@@ -185,7 +214,7 @@ func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, s
 		return err
 	}
 	tempPath := remotePath + c.config.TempSuffix
-	startOffset, dstFile, err := c.prepareUploadFile(tempPath, size, srcFile)
+	startOffset, dstFile, err := c.prepareUploadFile(ctx, tempPath, size, srcFile)
 	if err != nil {
 		return c.wrapUploadStorageError(ctx, "prepare remote temporary file", tempPath, size, err)
 	}
@@ -198,10 +227,6 @@ func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, s
 		}()
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		tempMode := mode | 0o600
-		if err := dstFile.Chmod(tempMode); err != nil {
-			return fmt.Errorf("set remote temporary file mode failed: %w", err)
 		}
 
 		fileCb := progress
@@ -240,21 +265,21 @@ func (c *Client) uploadFile(ctx context.Context, localPath, remotePath string, s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.finalizeUpload(ctx, tempPath, remotePath, srcStat, mode)
+	return c.finalizeRemoteTempFile(ctx, tempPath, remotePath, srcStat.ModTime(), sanitizeTransferFilePerm(mode))
 }
 
-func (c *Client) finalizeUpload(ctx context.Context, tempPath, remotePath string, srcStat os.FileInfo, targetMode os.FileMode) error {
+func (c *Client) finalizeRemoteTempFile(ctx context.Context, tempPath, remotePath string, modTime time.Time, targetMode os.FileMode) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := c.verifyRemoteTemporaryFile(tempPath); err != nil {
 		return err
 	}
-	if err := c.SFTPClient().Chtimes(tempPath, srcStat.ModTime(), srcStat.ModTime()); err != nil {
+	if err := c.SFTPClient().Chtimes(tempPath, modTime, modTime); err != nil {
 		return fmt.Errorf("set remote temporary file timestamps failed: %w", err)
 	}
-	if targetMode != 0 && targetMode != (targetMode|0o600) {
-		if err := c.SFTPClient().Chmod(tempPath, targetMode); err != nil {
+	if targetPerm := sanitizeTransferFilePerm(targetMode); targetPerm != 0 {
+		if err := c.SFTPClient().Chmod(tempPath, targetPerm); err != nil {
 			return fmt.Errorf("set remote temporary file mode failed: %w", err)
 		}
 	}
@@ -334,7 +359,10 @@ func (c *Client) shouldSkipUpload(remotePath string, srcStat os.FileInfo) (bool,
 	return false, nil
 }
 
-func (c *Client) prepareUploadFile(tempPath string, size int64, srcFile *os.File) (int64, *sftp.File, error) {
+func (c *Client) prepareUploadFile(ctx context.Context, tempPath string, size int64, srcFile io.ReaderAt) (int64, *sftp.File, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	tempInfo, exists, err := c.inspectRemoteTemporaryFile(tempPath)
 	if err != nil {
 		return 0, nil, err
@@ -356,8 +384,11 @@ func (c *Client) prepareUploadFile(tempPath string, size int64, srcFile *os.File
 	if err := c.verifyRemoteTemporaryFile(tempPath); err != nil {
 		return 0, nil, errors.Join(err, closeTransferResource(dstFile, "remote temporary file after validation failure"))
 	}
+	if err := dstFile.Chmod(stagingFilePerm); err != nil {
+		return 0, nil, errors.Join(fmt.Errorf("set remote temporary file mode failed: %w", err), closeTransferResource(dstFile, "remote temporary file"))
+	}
 	if exists && startOffset > 0 {
-		if err := c.validateResumePrefixUpload(dstFile, srcFile, startOffset); err != nil {
+		if err := c.validateResumePrefixUpload(ctx, dstFile, srcFile, startOffset); err != nil {
 			if !errors.Is(err, errPrefixMismatch) {
 				return 0, nil, errors.Join(fmt.Errorf("validate prefix failed: %w", err), closeTransferResource(dstFile, "remote temporary file"))
 			}
@@ -402,7 +433,10 @@ func (c *Client) doUpload(ctx context.Context, srcFile *os.File, dstFile *sftp.F
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if (size - startOffset) <= 0 {
+	if size < 0 || startOffset < 0 || startOffset > size {
+		return fmt.Errorf("invalid upload range: startOffset=%d size=%d", startOffset, size)
+	}
+	if startOffset == size {
 		return nil
 	}
 	if (size-startOffset) < c.config.ChunkSize || c.config.ThreadsPerFile <= 1 {
@@ -523,20 +557,14 @@ func FormatByteSize(bytes uint64) string {
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
-func (c *Client) DownloadFile(ctx context.Context, remotePath, localPath string, size int64, mode os.FileMode, progress ProgressCallback) (retErr error) {
-	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
-		if err := c.downloadFile(ctx, remotePath, localPath, size, mode, progress); err != nil {
-			return fmt.Errorf("download %q to %q: %w", remotePath, localPath, err)
-		}
-		return nil
-	})
-}
-
 //nolint:gocyclo
 func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string, size int64, mode os.FileMode, progress ProgressCallback) (retErr error) {
 	finishDiagnostic := c.observeFileTransfer("download", remotePath, localPath, size)
 	defer func() { finishDiagnostic(retErr) }()
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateRemoteFileSize(remotePath, size); err != nil {
 		return err
 	}
 	srcFile, err := c.SFTPClient().Open(remotePath)
@@ -551,9 +579,16 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 	if err != nil {
 		return fmt.Errorf("stat remote source file failed: %w", err)
 	}
+	if !srcStat.Mode().IsRegular() {
+		return fmt.Errorf("remote source %q is not a regular file (mode %s)", remotePath, srcStat.Mode())
+	}
+	if err := validateRemoteFileSize(remotePath, srcStat.Size()); err != nil {
+		return err
+	}
 	if srcStat.Size() != size {
 		return fmt.Errorf("remote source size changed: expected %d bytes, got %d", size, srcStat.Size())
 	}
+	targetPerm := sanitizeTransferFilePerm(mode)
 
 	var fileTransferred atomic.Int64
 	var completedEmitted bool
@@ -611,9 +646,16 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 		return err
 	}
 	tempPath := localPath + c.config.TempSuffix
-	startOffset, dstFile, err := c.prepareDownloadFile(tempPath, size, mode, srcFile)
+	startOffset, dstFile, dstStat, err := c.prepareDownloadFile(ctx, tempPath, size, targetPerm, srcFile)
 	if err != nil {
 		return fmt.Errorf("prepare local temporary file failed: %w", err)
+	}
+	if dstFile != nil {
+		defer func() {
+			if dstFile != nil {
+				retErr = errors.Join(retErr, closeTransferResource(dstFile, "local temporary file"))
+			}
+		}()
 	}
 
 	fileCb := progress
@@ -632,14 +674,10 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 		}
 	}
 
-	var dstStat os.FileInfo
 	if dstFile != nil {
-		var statErr error
-		dstStat, statErr = dstFile.Stat()
-		if statErr != nil {
-			return fmt.Errorf("stat local temporary file failed: %w", statErr)
-		}
-		if err := c.writeDownloadTemporaryFile(ctx, srcFile, dstFile, startOffset, size, mode, fileCb); err != nil {
+		f := dstFile
+		dstFile = nil // ownership transferred to writeDownloadTemporaryFile
+		if err := c.writeDownloadTemporaryFile(ctx, srcFile, f, startOffset, size, fileCb); err != nil {
 			return err
 		}
 	}
@@ -658,17 +696,17 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 		return fmt.Errorf("rename to final temporary path failed: %w", err)
 	}
 	defer func() {
-		if rmErr := os.Remove(finalTempPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		if rmErr := os.Remove(finalTempPath); rmErr != nil && !os.IsNotExist(rmErr) { //nolint:forbidigo // deferred cleanup of randomly-suffixed download temp file created by this transfer
 			_ = os.Chmod(finalTempPath, 0o600)
-			if retryErr := os.Remove(finalTempPath); retryErr != nil && !os.IsNotExist(retryErr) {
+			if retryErr := os.Remove(finalTempPath); retryErr != nil && !os.IsNotExist(retryErr) { //nolint:forbidigo // retry cleanup after chmod on read-only download temp file
 				retErr = errors.Join(retErr, fmt.Errorf("remove final temporary path failed: %w", rmErr))
 			}
 		}
 	}()
 
 	if dstStat != nil {
-		stat, err := os.Stat(finalTempPath)
-		if err != nil || !os.SameFile(dstStat, stat) {
+		stat, err := os.Lstat(finalTempPath)
+		if err != nil || !stat.Mode().IsRegular() || !os.SameFile(dstStat, stat) {
 			return fmt.Errorf("local temporary file was replaced during finalization")
 		}
 	} else if err := verifyLocalTemporaryFile(finalTempPath); err != nil {
@@ -677,8 +715,8 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 	if err := os.Chtimes(finalTempPath, srcStat.ModTime(), srcStat.ModTime()); err != nil {
 		return fmt.Errorf("set local temporary file timestamps failed: %w", err)
 	}
-	if mode != 0 && mode != (mode|0o600) {
-		if err := os.Chmod(finalTempPath, mode); err != nil {
+	if targetPerm != 0 {
+		if err := os.Chmod(finalTempPath, targetPerm); err != nil {
 			return fmt.Errorf("set local temporary file mode failed: %w", err)
 		}
 	}
@@ -688,7 +726,7 @@ func (c *Client) downloadFile(ctx context.Context, remotePath, localPath string,
 	return replaceLocalFile(finalTempPath, localPath, os.Rename)
 }
 
-func (c *Client) writeDownloadTemporaryFile(ctx context.Context, srcFile *sftp.File, dstFile *os.File, startOffset, size int64, mode os.FileMode, progress ProgressCallback) (retErr error) {
+func (c *Client) writeDownloadTemporaryFile(ctx context.Context, srcFile *sftp.File, dstFile *os.File, startOffset, size int64, progress ProgressCallback) (retErr error) {
 	defer func() {
 		if dstFile != nil {
 			retErr = errors.Join(retErr, closeTransferResource(dstFile, "local temporary file"))
@@ -696,10 +734,6 @@ func (c *Client) writeDownloadTemporaryFile(ctx context.Context, srcFile *sftp.F
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	tempMode := mode | 0o600
-	if err := dstFile.Chmod(tempMode); err != nil {
-		return fmt.Errorf("set local temporary file mode failed: %w", err)
 	}
 	if progress != nil && startOffset > 0 {
 		progress(startOffset)
@@ -727,57 +761,42 @@ func (c *Client) shouldSkipDownload(localPath string, srcStat os.FileInfo) (bool
 	return false, nil
 }
 
-func (c *Client) prepareDownloadFile(tempPath string, size int64, mode os.FileMode, srcFile *sftp.File) (int64, *os.File, error) {
-	tempInfo, exists, err := inspectLocalTemporaryFile(tempPath)
+func (c *Client) prepareDownloadFile(ctx context.Context, tempPath string, size int64, _ os.FileMode, srcFile *sftp.File) (int64, *os.File, os.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, nil, err
+	}
+	if err := validateRemoteFileSize(tempPath, size); err != nil {
+		return 0, nil, nil, err
+	}
+	dstFile, openedInfo, created, err := fsx.OpenStagingFile(tempPath, stagingFilePerm)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
+	}
+	if err := dstFile.Chmod(stagingFilePerm); err != nil {
+		return 0, nil, nil, errors.Join(fmt.Errorf("set local temporary file mode failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
 	}
 
 	startOffset := int64(0)
-	flags := os.O_RDWR | os.O_TRUNC
-	perm := os.FileMode(0o600)
-	if !exists {
-		flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
-	} else {
-		perm = mode.Perm()
-		if c.config.EnableResume && tempInfo.Size() <= size && tempInfo.Size() >= c.config.ResumeMinSize {
-			startOffset = tempInfo.Size()
-			flags = os.O_RDWR
-		}
-	}
-
-	dstFile, err := os.OpenFile(tempPath, flags, perm)
-	if err != nil {
-		return 0, nil, err
-	}
-	openedInfo, statErr := dstFile.Stat()
-	if statErr != nil {
-		return 0, nil, errors.Join(
-			fmt.Errorf("stat opened local temporary file failed: %w", statErr),
-			closeTransferResource(dstFile, "local temporary file after stat failure"),
-		)
-	}
-	if !openedInfo.Mode().IsRegular() || (exists && !os.SameFile(tempInfo, openedInfo)) {
-		return 0, nil, errors.Join(
-			fmt.Errorf("local temporary path %q changed during open", tempPath),
-			closeTransferResource(dstFile, "unsafe local temporary file"),
-		)
-	}
-	if exists && startOffset > 0 {
-		if err := c.validateResumePrefixDownload(dstFile, srcFile, startOffset); err != nil {
+	resuming := !created && c.config.EnableResume && openedInfo.Size() <= size && openedInfo.Size() >= c.config.ResumeMinSize
+	if resuming {
+		startOffset = openedInfo.Size()
+		if err := c.validateResumePrefixDownload(ctx, dstFile, srcFile, startOffset); err != nil {
 			if !errors.Is(err, errPrefixMismatch) {
-				return 0, nil, errors.Join(fmt.Errorf("validate prefix failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
+				return 0, nil, nil, errors.Join(fmt.Errorf("validate prefix failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
 			}
 			startOffset = 0
-			if _, err := dstFile.Seek(0, 0); err != nil {
-				return 0, nil, errors.Join(fmt.Errorf("seek failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
-			}
-			if err := dstFile.Truncate(0); err != nil {
-				return 0, nil, errors.Join(fmt.Errorf("truncate failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
-			}
+			resuming = false
 		}
 	}
-	return startOffset, dstFile, nil
+	if !created && !resuming {
+		if _, err := dstFile.Seek(0, io.SeekStart); err != nil {
+			return 0, nil, nil, errors.Join(fmt.Errorf("seek failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
+		}
+		if err := dstFile.Truncate(0); err != nil {
+			return 0, nil, nil, errors.Join(fmt.Errorf("truncate failed: %w", err), closeTransferResource(dstFile, "local temporary file"))
+		}
+	}
+	return startOffset, dstFile, openedInfo, nil
 }
 
 func inspectLocalTemporaryFile(tempPath string) (os.FileInfo, bool, error) {
@@ -809,7 +828,10 @@ func (c *Client) doDownload(ctx context.Context, srcFile *sftp.File, dstFile *os
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if (size - startOffset) <= 0 {
+	if size < 0 || startOffset < 0 || startOffset > size {
+		return fmt.Errorf("%w: invalid download range startOffset=%d size=%d", ErrInvalidRemoteSize, startOffset, size)
+	}
+	if startOffset == size {
 		return nil
 	}
 	if (size-startOffset) < c.config.ChunkSize || c.config.ThreadsPerFile <= 1 {
@@ -908,6 +930,231 @@ func (c *Client) StreamTransfer(ctx context.Context, source *Client, r io.Reader
 	return nil
 }
 
+// RelayFileFrom relays one regular remote file from srcClient:srcPath to
+// c:dstPath using c's Lstat-verified staging flow: exclusive creation
+// (O_CREATE|O_EXCL) for new temporary files, fail-closed rejection of
+// non-regular or symbolic-link temporary paths, owner-only 0600 permissions
+// while staging, resume prefix verification, and restoration of source file
+// permissions and timestamps prior to atomic replacement.
+//
+// srcInfo is optional; when provided, RelayFileFrom verifies the opened source
+// handle is a regular file matching srcInfo.Size(). Cancellation interrupts
+// both srcClient and c's SFTP subsystems, so neither client should be reused
+// afterwards.
+func (c *Client) RelayFileFrom(
+	ctx context.Context,
+	srcClient *Client,
+	srcPath RemotePath,
+	dstPath RemotePath,
+	srcInfo os.FileInfo,
+	progress ProgressCallback,
+) error {
+	if c == nil || c.SFTPClient() == nil {
+		return fmt.Errorf("destination sftp client is nil")
+	}
+	if srcClient == nil || srcClient.SFTPClient() == nil {
+		return fmt.Errorf("source sftp client is nil")
+	}
+	if !srcPath.IsValid() {
+		return fmt.Errorf("%w: remote source path is invalid", ErrInvalidRemotePath)
+	}
+	if !dstPath.IsValid() {
+		return fmt.Errorf("%w: remote destination path is invalid", ErrInvalidRemotePath)
+	}
+	if srcInfo != nil {
+		if srcInfo.IsDir() {
+			return fmt.Errorf("remote-to-remote directory transfer is not supported for %q: download locally and upload instead", srcPath.String())
+		}
+		if !srcInfo.Mode().IsRegular() {
+			return fmt.Errorf("remote source %q is not a regular file (mode %s)", srcPath.String(), srcInfo.Mode())
+		}
+		if err := validateRemoteFileSize(srcPath.String(), srcInfo.Size()); err != nil {
+			return err
+		}
+	}
+	interrupt := func() error {
+		return errors.Join(srcClient.interruptTransfers(), c.interruptTransfers())
+	}
+	return runInterruptibleOperation(ctx, interrupt, func() error {
+		return c.relayFileFrom(ctx, srcClient, srcPath, dstPath, srcInfo, progress)
+	})
+}
+
+func (c *Client) relayFileFrom(
+	ctx context.Context,
+	srcClient *Client,
+	srcPath RemotePath,
+	dstPath RemotePath,
+	srcInfo os.FileInfo,
+	progress ProgressCallback,
+) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if srcInfo == nil {
+		preStat, statErr := srcClient.SFTPClient().Stat(srcPath.String())
+		if statErr != nil {
+			return fmt.Errorf("stat remote source %q failed: %w", srcPath.String(), statErr)
+		}
+		if preStat.IsDir() {
+			return fmt.Errorf("remote-to-remote directory transfer is not supported for %q: download locally and upload instead", srcPath.String())
+		}
+		if !preStat.Mode().IsRegular() {
+			return fmt.Errorf("remote source %q is not a regular file (mode %s)", srcPath.String(), preStat.Mode())
+		}
+		if err := validateRemoteFileSize(srcPath.String(), preStat.Size()); err != nil {
+			return err
+		}
+	}
+	srcFile, err := srcClient.SFTPClient().Open(srcPath.String())
+	if err != nil {
+		return fmt.Errorf("open remote source %q failed: %w", srcPath.String(), err)
+	}
+	defer func() {
+		retErr = errors.Join(retErr, closeTransferResource(srcFile, "remote source file"))
+	}()
+
+	srcStat, err := srcFile.Stat()
+	if err != nil {
+		return fmt.Errorf("stat remote source %q failed: %w", srcPath.String(), err)
+	}
+	if srcStat.IsDir() {
+		return fmt.Errorf("remote-to-remote directory transfer is not supported for %q: download locally and upload instead", srcPath.String())
+	}
+	if !srcStat.Mode().IsRegular() {
+		return fmt.Errorf("remote source %q is not a regular file", srcPath.String())
+	}
+	if err := validateRemoteFileSize(srcPath.String(), srcStat.Size()); err != nil {
+		return err
+	}
+	if srcInfo != nil && srcStat.Size() != srcInfo.Size() {
+		return fmt.Errorf("remote source size changed: expected %d bytes, got %d", srcInfo.Size(), srcStat.Size())
+	}
+
+	size := srcStat.Size()
+	finishDiagnostic := c.observeFileTransfer("relay", srcPath.String(), dstPath.String(), size)
+	defer func() { finishDiagnostic(retErr) }()
+
+	targetPerm := sanitizeTransferFilePerm(srcStat.Mode())
+	if targetPerm == 0 && srcInfo != nil {
+		targetPerm = sanitizeTransferFilePerm(srcInfo.Mode())
+	}
+
+	tempPath := dstPath.String() + c.config.TempSuffix
+	if srcClient.state == c.state && tempPath == srcPath.String() {
+		return fmt.Errorf("remote relay temporary path conflicts with source: %q", tempPath)
+	}
+	if err := c.ensureRemoteFileTargetNotDir(dstPath.String()); err != nil {
+		return fmt.Errorf("relay %q to %q: %w", srcPath.String(), dstPath.String(), err)
+	}
+
+	if err := c.stageRelayFile(ctx, srcPath.String(), tempPath, srcFile, size, progress); err != nil {
+		return err
+	}
+	return c.finalizeRemoteTempFile(ctx, tempPath, dstPath.String(), srcStat.ModTime(), targetPerm)
+}
+
+func (c *Client) stageRelayFile(
+	ctx context.Context,
+	srcLabel, tempPath string,
+	srcFile *sftp.File,
+	size int64,
+	progress ProgressCallback,
+) (retErr error) {
+	if err := validateRemoteFileSize(srcLabel, size); err != nil {
+		return err
+	}
+	var fileTransferred atomic.Int64
+	if c.fileProgress != nil {
+		if size > 0 {
+			c.fileProgress(FileTransferProgress{Path: srcLabel, Size: size})
+		}
+		defer func() {
+			if retErr == nil && (fileTransferred.Load() < size || size == 0) {
+				c.fileProgress(FileTransferProgress{Path: srcLabel, Size: size, Transferred: size})
+			}
+		}()
+	}
+
+	startOffset, dstFile, err := c.prepareUploadFile(ctx, tempPath, size, srcFile)
+	if err != nil {
+		return c.wrapUploadStorageError(ctx, "prepare remote temporary file", tempPath, size, err)
+	}
+	if dstFile == nil {
+		return nil
+	}
+	defer func() {
+		if dstFile != nil {
+			retErr = errors.Join(retErr, closeTransferResource(dstFile, "remote temporary file"))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	fileCb := c.wrapRelayProgress(srcLabel, size, &fileTransferred, progress)
+	if startOffset > 0 && fileCb != nil {
+		fileCb(startOffset)
+	}
+	if err := c.copyRelayContent(ctx, tempPath, srcFile, dstFile, startOffset, size, &fileTransferred, fileCb); err != nil {
+		return err
+	}
+	if err := dstFile.Close(); err != nil {
+		dstFile = nil
+		return fmt.Errorf("close remote temporary file failed: %w", err)
+	}
+	dstFile = nil
+	return nil
+}
+
+func (c *Client) wrapRelayProgress(srcLabel string, size int64, transferred *atomic.Int64, progress ProgressCallback) ProgressCallback {
+	if c.fileProgress == nil {
+		return progress
+	}
+	return func(n int64) {
+		curr := transferred.Add(n)
+		c.fileProgress(FileTransferProgress{
+			Path:        srcLabel,
+			Size:        size,
+			Transferred: curr,
+			Increment:   n,
+		})
+		if progress != nil {
+			progress(n)
+		}
+	}
+}
+
+func (c *Client) copyRelayContent(
+	ctx context.Context,
+	tempPath string,
+	srcFile, dstFile *sftp.File,
+	startOffset, size int64,
+	transferred *atomic.Int64,
+	progress ProgressCallback,
+) error {
+	if size < 0 || startOffset < 0 || startOffset > size {
+		return fmt.Errorf("%w: invalid relay range startOffset=%d size=%d", ErrInvalidRemoteSize, startOffset, size)
+	}
+	if startOffset == size {
+		return nil
+	}
+	if startOffset > 0 {
+		if _, seekErr := srcFile.Seek(startOffset, io.SeekStart); seekErr != nil {
+			return fmt.Errorf("seek remote source failed: %w", seekErr)
+		}
+		if _, seekErr := dstFile.Seek(startOffset, io.SeekStart); seekErr != nil {
+			return fmt.Errorf("seek remote temporary file failed: %w", seekErr)
+		}
+	}
+	if err := copyExactContext(ctx, dstFile, srcFile, size-startOffset, progress); err != nil {
+		remainingNeeded := size - transferred.Load()
+		return c.wrapUploadStorageError(ctx, "relay file content", tempPath, remainingNeeded, err)
+	}
+	return nil
+}
+
 // RemoteCopy copies a remote file, directory, or symbolic link through SFTP.
 // Symbolic links are copied as links and are never followed during traversal.
 func (c *Client) RemoteCopy(ctx context.Context, src, dst string) (retErr error) {
@@ -946,8 +1193,12 @@ func (c *Client) RemoteCopy(ctx context.Context, src, dst string) (retErr error)
 // SFTP. Symbolic links are removed as links and are never followed.
 func (c *Client) RemoveAll(ctx context.Context, remotePath string) error {
 	cleanPath := cleanRemotePathForRemoval(remotePath)
+	root, err := ParseRemotePath(cleanPath)
+	if err != nil {
+		return fmt.Errorf("remove remote entry %q failed: %w", remotePath, err)
+	}
 	return c.Do(ctx, func(client *sftp.Client) error {
-		return removeRemoteEntry(ctx, client, cleanPath)
+		return removeRemoteEntry(ctx, client, root, root)
 	})
 }
 
@@ -962,36 +1213,42 @@ func cleanRemotePathForRemoval(remotePath string) string {
 	return trimmed
 }
 
-func removeRemoteEntry(ctx context.Context, client *sftp.Client, remotePath string) error {
+func removeRemoteEntry(ctx context.Context, client *sftp.Client, root, current RemotePath) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := client.Lstat(remotePath)
+	if _, relErr := current.RelativeTo(root); relErr != nil {
+		return fmt.Errorf("remove remote entry %q escapes root %q: %w", current.String(), root.String(), relErr)
+	}
+	curPath := current.String()
+	info, err := client.Lstat(curPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("lstat remote entry %q failed: %w", remotePath, err)
+		return fmt.Errorf("lstat remote entry %q failed: %w", curPath, err)
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		if err := client.Remove(remotePath); err != nil {
-			return fmt.Errorf("remove remote entry %q failed: %w", remotePath, err)
+	if info.Mode()&os.ModeType != os.ModeDir {
+		if err := client.Remove(curPath); err != nil {
+			return fmt.Errorf("remove remote entry %q failed: %w", curPath, err)
 		}
 		return nil
 	}
 
-	entries, err := client.ReadDir(remotePath)
+	entries, err := readValidatedRemoteDir(ctx, client, current, "remove")
 	if err != nil {
-		return fmt.Errorf("read remote directory %q failed: %w", remotePath, err)
+		return err
 	}
-	for _, entry := range entries {
-		child := client.Join(remotePath, entry.Name())
-		if err := removeRemoteEntry(ctx, client, child); err != nil {
+	for _, item := range entries {
+		if _, relErr := item.child.RelativeTo(root); relErr != nil {
+			return fmt.Errorf("remove %q: entry %q escapes root %q: %w", curPath, item.child.String(), root.String(), relErr)
+		}
+		if err := removeRemoteEntry(ctx, client, root, item.child); err != nil {
 			return err
 		}
 	}
-	if err := client.RemoveDirectory(remotePath); err != nil {
-		return fmt.Errorf("remove remote directory %q failed: %w", remotePath, err)
+	if err := client.RemoveDirectory(curPath); err != nil {
+		return fmt.Errorf("remove remote directory %q failed: %w", curPath, err)
 	}
 	return nil
 }
@@ -1020,7 +1277,7 @@ func (c *Client) remoteCopy(ctx context.Context, src, dst string, srcStat os.Fil
 	if srcStat.Mode()&os.ModeSymlink != 0 {
 		return c.remoteCopyLink(ctx, src, dst)
 	}
-	if srcStat.IsDir() {
+	if srcStat.Mode()&os.ModeType == os.ModeDir {
 		return c.remoteCopyDirectory(ctx, src, dst, srcStat)
 	}
 	return c.remoteCopyFile(ctx, src, dst, srcStat)
@@ -1049,7 +1306,7 @@ func (c *Client) prepareRemoteDestinationDirectory(src, dst string, srcStat os.F
 		return false, fmt.Errorf("mkdir remote directory failed: %w", err)
 	}
 	if !dstExisted && srcStat != nil {
-		initialMode := srcStat.Mode().Perm() | 0700
+		initialMode := sanitizeTransferDirPerm(srcStat.Mode()) | 0o700
 		if err := c.SFTPClient().Chmod(dst, initialMode); err != nil {
 			return false, fmt.Errorf("set remote directory initial mode failed: %w", err)
 		}
@@ -1058,35 +1315,48 @@ func (c *Client) prepareRemoteDestinationDirectory(src, dst string, srcStat os.F
 }
 
 func (c *Client) remoteCopyDirectory(ctx context.Context, src, dst string, srcStat os.FileInfo) error {
-	dstExisted, err := c.prepareRemoteDestinationDirectory(src, dst, srcStat)
-	if err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entries, err := c.SFTPClient().ReadDir(src)
+	srcRoot, err := ParseRemotePath(src)
 	if err != nil {
-		return fmt.Errorf("read remote directory failed: %w", err)
+		return fmt.Errorf("invalid remote copy source directory %q: %w", src, err)
 	}
-	for _, entry := range entries {
+	dstRoot, err := ParseRemotePath(dst)
+	if err != nil {
+		return fmt.Errorf("invalid remote copy destination directory %q: %w", dst, err)
+	}
+	entries, err := readValidatedRemoteDir(ctx, c.SFTPClient(), srcRoot, "copy")
+	if err != nil {
+		return err
+	}
+	dstExisted, err := c.prepareRemoteDestinationDirectory(srcRoot.String(), dstRoot.String(), srcStat)
+	if err != nil {
+		return err
+	}
+	for _, item := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		subSrc := c.JoinPath(src, entry.Name())
-		subDst := c.JoinPath(dst, entry.Name())
+		subDst := dstRoot.Join(item.name)
+		rels, relErr := subDst.RelativeTo(dstRoot)
+		if relErr != nil || len(rels) != 1 || !rels[0].Equal(item.name) {
+			return fmt.Errorf("copy %q: destination %q escapes parent directory %q", srcRoot.String(), subDst.String(), dstRoot.String())
+		}
 		// Lstat in remoteCopy preserves symbolic links instead of traversing
 		// their targets.
-		if err := c.remoteCopy(ctx, subSrc, subDst, nil); err != nil {
-			return fmt.Errorf("copy remote entry %q to %q failed: %w", subSrc, subDst, err)
+		if err := c.remoteCopy(ctx, item.child.String(), subDst.String(), nil); err != nil {
+			return fmt.Errorf("copy remote entry %q to %q failed: %w", item.child.String(), subDst.String(), err)
 		}
 	}
 	if !dstExisted && srcStat != nil {
-		if err := c.SFTPClient().Chtimes(dst, srcStat.ModTime(), srcStat.ModTime()); err != nil {
+		if err := c.SFTPClient().Chtimes(dstRoot.String(), srcStat.ModTime(), srcStat.ModTime()); err != nil {
 			return fmt.Errorf("set remote directory timestamps failed: %w", err)
 		}
-		if err := c.SFTPClient().Chmod(dst, srcStat.Mode()); err != nil {
-			return fmt.Errorf("set remote directory final mode failed: %w", err)
+		if finalDirMode := sanitizeTransferDirPerm(srcStat.Mode()); finalDirMode != 0 {
+			if err := c.SFTPClient().Chmod(dstRoot.String(), finalDirMode); err != nil {
+				return fmt.Errorf("set remote directory final mode failed: %w", err)
+			}
 		}
 	}
 	return nil
@@ -1182,22 +1452,68 @@ func (c *Client) resolveRemoteCopyFileDestination(src, dst string) (string, os.F
 	return dst, info.Mode(), true, nil
 }
 
+func (c *Client) openVerifiedRemoteCopySource(src string, srcStat os.FileInfo) (*sftp.File, os.FileInfo, error) {
+	if err := validateRemoteFileSize(src, srcStat.Size()); err != nil {
+		return nil, nil, err
+	}
+	srcFile, err := c.SFTPClient().Open(src)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open remote source file failed: %w", err)
+	}
+	openedStat, err := srcFile.Stat()
+	if err != nil {
+		return nil, nil, errors.Join(
+			fmt.Errorf("stat remote source file failed: %w", err),
+			closeTransferResource(srcFile, "remote source file"),
+		)
+	}
+	if !openedStat.Mode().IsRegular() {
+		return nil, nil, errors.Join(
+			fmt.Errorf("remote source %q is not a regular file (mode %s)", src, openedStat.Mode()),
+			closeTransferResource(srcFile, "remote source file"),
+		)
+	}
+	if err := validateRemoteFileSize(src, openedStat.Size()); err != nil {
+		return nil, nil, errors.Join(
+			err,
+			closeTransferResource(srcFile, "remote source file"),
+		)
+	}
+	if openedStat.Size() != srcStat.Size() {
+		return nil, nil, errors.Join(
+			fmt.Errorf("remote source size changed: expected %d bytes, got %d", srcStat.Size(), openedStat.Size()),
+			closeTransferResource(srcFile, "remote source file"),
+		)
+	}
+	return srcFile, openedStat, nil
+}
+
 func (c *Client) remoteCopyFile(ctx context.Context, src, dst string, srcStat os.FileInfo) (retErr error) {
+	if !srcStat.Mode().IsRegular() {
+		return fmt.Errorf("remote source %q is not a regular file (mode %s)", src, srcStat.Mode())
+	}
+	if err := validateRemoteFileSize(src, srcStat.Size()); err != nil {
+		return err
+	}
 	dst, existingMode, dstExisted, err := c.resolveRemoteCopyFileDestination(src, dst)
 	if err != nil {
 		return err
 	}
-	finalMode := srcStat.Mode()
-	if dstExisted {
-		finalMode = existingMode
-	}
-	srcFile, err := c.SFTPClient().Open(src)
+	srcFile, openedStat, err := c.openVerifiedRemoteCopySource(src, srcStat)
 	if err != nil {
-		return fmt.Errorf("open remote source file failed: %w", err)
+		return err
 	}
 	defer func() {
 		retErr = errors.Join(retErr, closeTransferResource(srcFile, "remote source file"))
 	}()
+
+	finalMode := sanitizeTransferFilePerm(openedStat.Mode())
+	if finalMode == 0 {
+		finalMode = sanitizeTransferFilePerm(srcStat.Mode())
+	}
+	if dstExisted {
+		finalMode = sanitizeTransferFilePerm(existingMode)
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1226,8 +1542,11 @@ func (c *Client) remoteCopyFile(ctx context.Context, src, dst string, srcStat os
 			retErr = errors.Join(retErr, closeTransferResource(dstFile, "remote temporary destination file"))
 		}
 	}()
+	if err := dstFile.Chmod(stagingFilePerm); err != nil {
+		return fmt.Errorf("set remote temporary destination mode failed: %w", err)
+	}
 
-	if err := copyExactContext(ctx, dstFile, srcFile, srcStat.Size(), nil); err != nil {
+	if err := copyExactContext(ctx, dstFile, srcFile, openedStat.Size(), nil); err != nil {
 		return fmt.Errorf("copy remote source %q to %q failed: %w", src, dst, err)
 	}
 	if err := dstFile.Close(); err != nil {
@@ -1235,19 +1554,7 @@ func (c *Client) remoteCopyFile(ctx context.Context, src, dst string, srcStat os
 		return fmt.Errorf("close remote temporary destination file failed: %w", err)
 	}
 	dstFile = nil
-	if err := c.verifyRemoteTemporaryFile(tempPath); err != nil {
-		return err
-	}
-	if err := c.SFTPClient().Chtimes(tempPath, srcStat.ModTime(), srcStat.ModTime()); err != nil {
-		return fmt.Errorf("set remote temporary destination timestamps failed: %w", err)
-	}
-	if err := c.SFTPClient().Chmod(tempPath, finalMode); err != nil {
-		return fmt.Errorf("set remote temporary destination mode failed: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return c.replaceRemoteFile(tempPath, dst)
+	return c.finalizeRemoteTempFile(ctx, tempPath, dst, openedStat.ModTime(), finalMode)
 }
 
 func (c *Client) canonicalRemotePath(remotePath string) (string, error) {
@@ -1310,7 +1617,11 @@ func (c *Client) absoluteRemotePath(remotePath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("get remote working directory failed: %w", err)
 	}
-	return path.Join(cwd, cleanPath), nil
+	parsedCwd, err := ParseRemotePath(cwd)
+	if err != nil || !parsedCwd.IsAbs() {
+		return "", fmt.Errorf("invalid remote working directory %q: %w", cwd, ErrInvalidRemotePath)
+	}
+	return path.Join(parsedCwd.String(), cleanPath), nil
 }
 
 // canonicalRemoteEntryPath resolves the parent directory while preserving the
@@ -1458,20 +1769,83 @@ func (c *Client) ensureRemoteUploadDirectory(src, dst string) error {
 	return c.SFTPClient().MkdirAll(dst)
 }
 
-func ensureLocalDownloadDirectory(src, dst string, perm os.FileMode) error {
+func ensureLocalDownloadDirectory(src, dst string, perm os.FileMode) (bool, error) {
 	dst = filepath.Clean(dst)
 	dstLstat, err := os.Lstat(dst)
 	if err == nil {
 		if dstLstat.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("cannot overwrite local symbolic link %q with directory %q", dst, src)
+			return false, fmt.Errorf("cannot overwrite local symbolic link %q with directory %q", dst, src)
 		}
-		if !dstLstat.IsDir() {
-			return fmt.Errorf("cannot overwrite non-directory local destination %q with directory %q", dst, src)
+		if dstLstat.Mode()&os.ModeType != os.ModeDir {
+			return false, fmt.Errorf("cannot overwrite non-directory local destination %q with directory %q", dst, src)
 		}
+		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) && !os.IsNotExist(err) {
-		return fmt.Errorf("lstat local destination %q failed: %w", dst, err)
+		return false, fmt.Errorf("lstat local destination %q failed: %w", dst, err)
 	}
-	return os.MkdirAll(dst, perm)
+	dirPerm := sanitizeTransferDirPerm(perm)
+	if dirPerm == 0 {
+		dirPerm = 0o700
+	}
+	if mkErr := os.MkdirAll(dst, dirPerm); mkErr != nil {
+		return false, mkErr
+	}
+	return true, nil
+}
+
+// ResolveLocalUploadRootDir resolves a top-level local upload directory
+// (dereferencing top-level symlinks or irregular reparse points) and verifies
+// via os.Lstat that the resolved walk root itself is a real directory
+// (os.ModeDir) before any remote directory is created.
+func ResolveLocalUploadRootDir(localDir string) (string, error) {
+	return resolveLocalUploadRootDirWith(localDir, os.Lstat, filepath.EvalSymlinks, os.Stat)
+}
+
+func resolveLocalUploadRootDirWith(
+	localDir string,
+	lstatFn func(string) (os.FileInfo, error),
+	evalSymlinksFn func(string) (string, error),
+	statFn func(string) (os.FileInfo, error),
+) (string, error) {
+	if localDir == "" {
+		return "", fmt.Errorf("stat local directory %q failed: %w", localDir, os.ErrNotExist)
+	}
+	cleanLocal := filepath.Clean(localDir)
+	linfo, err := lstatFn(cleanLocal)
+	if err != nil {
+		return "", fmt.Errorf("lstat local directory %q failed: %w", localDir, err)
+	}
+	walkRoot := cleanLocal
+	lstatWalk := linfo
+	if linfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		resolved, evalErr := evalSymlinksFn(cleanLocal)
+		if evalErr != nil {
+			return "", fmt.Errorf("resolve local directory symlink %q failed: %w", localDir, evalErr)
+		}
+		walkRoot = resolved
+		lstatWalk, err = lstatFn(walkRoot)
+		if err != nil {
+			return "", fmt.Errorf("lstat resolved local directory %q failed: %w", localDir, err)
+		}
+	}
+	if lstatWalk.Mode()&os.ModeType != os.ModeDir {
+		return "", fmt.Errorf("resolved local upload root %q is not a directory (mode %s)", walkRoot, lstatWalk.Mode())
+	}
+	info, err := statFn(walkRoot)
+	if err != nil {
+		return "", fmt.Errorf("stat local directory %q failed: %w", localDir, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("local upload path %q is not a directory", localDir)
+	}
+	return walkRoot, nil
+}
+
+func (c *Client) resolveLocalUploadRoot(localDir string) (string, error) {
+	if c != nil && c.resolveUploadRoot != nil {
+		return c.resolveUploadRoot(localDir)
+	}
+	return ResolveLocalUploadRootDir(localDir)
 }
 
 func (c *Client) emitLinkProgress(path string, linkSize int64, progress ProgressCallback) {
@@ -1492,8 +1866,16 @@ func (c *Client) uploadDirectory(ctx context.Context, localDir, remoteDir string
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	remoteRoot, err := ParseRemotePath(remoteDir)
+	if err != nil {
+		return fmt.Errorf("invalid remote upload directory %q: %w", remoteDir, err)
+	}
+	walkRoot, err := c.resolveLocalUploadRoot(localDir)
+	if err != nil {
+		return err
+	}
 	// 1. 确保远程根目录存在且不是符号链接/非目录条目
-	if err := c.ensureRemoteUploadDirectory(localDir, remoteDir); err != nil {
+	if err := c.ensureRemoteUploadDirectory(walkRoot, remoteRoot.String()); err != nil {
 		return fmt.Errorf("create remote destination directory failed: %w", err)
 	}
 
@@ -1503,30 +1885,39 @@ func (c *Client) uploadDirectory(ctx context.Context, localDir, remoteDir string
 	g, groupCtx := errgroup.WithContext(transferCtx)
 	sem := make(chan struct{}, c.config.ConcurrentFiles)
 
-	err := filepath.Walk(localDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
+	err = filepath.Walk(walkRoot, func(localPath string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if groupCtx.Err() != nil {
 			return groupCtx.Err()
 		}
 
-		relPath, err := filepath.Rel(localDir, path)
-		if err != nil {
-			return err
+		relPath, relErr := filepath.Rel(walkRoot, localPath)
+		if relErr != nil {
+			return relErr
 		}
-
-		remoteDest := c.JoinPath(remoteDir, filepath.ToSlash(relPath))
-
-		if info.IsDir() {
-			if mkdirErr := c.ensureRemoteUploadDirectory(path, remoteDest); mkdirErr != nil {
-				return fmt.Errorf("create remote directory %q: %w", remoteDest, mkdirErr)
+		if relPath == "." {
+			if info.Mode()&os.ModeType != os.ModeDir {
+				return fmt.Errorf("local upload root %q is no longer a directory", localDir)
 			}
 			return nil
 		}
 
-		loopPath := path
-		loopDest := remoteDest
+		remoteDest, destErr := joinUploadRemoteRel(remoteRoot, relPath)
+		if destErr != nil {
+			return fmt.Errorf("resolve remote destination for %q: %w", localPath, destErr)
+		}
+
+		if info.IsDir() {
+			if mkdirErr := c.ensureRemoteUploadDirectory(localPath, remoteDest.String()); mkdirErr != nil {
+				return fmt.Errorf("create remote directory %q: %w", remoteDest.String(), mkdirErr)
+			}
+			return nil
+		}
+
+		loopPath := localPath
+		loopDest := remoteDest.String()
 		loopInfo := info
 
 		select {
@@ -1552,6 +1943,22 @@ func (c *Client) uploadDirectory(ctx context.Context, localDir, remoteDir string
 	})
 
 	return finishTransferGroup(ctx, cancel, g, err)
+}
+
+func joinUploadRemoteRel(remoteRoot RemotePath, localRel string) (RemotePath, error) {
+	if localRel == "." {
+		return remoteRoot, nil
+	}
+	parts := strings.Split(filepath.ToSlash(localRel), "/")
+	names := make([]RemoteName, 0, len(parts))
+	for _, seg := range parts {
+		name, err := ParseRemoteName(seg)
+		if err != nil {
+			return RemotePath{}, err
+		}
+		names = append(names, name)
+	}
+	return remoteRoot.JoinNames(names...)
 }
 
 func (c *Client) UploadLink(ctx context.Context, localPath, remotePath string, progress ProgressCallback) error {
@@ -1650,98 +2057,304 @@ func (c *Client) uploadLink(ctx context.Context, localPath, remotePath string, p
 	return nil
 }
 
-func (c *Client) DownloadDirectory(ctx context.Context, remoteDir, localDir string, progress ProgressCallback) error {
-	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
-		return c.downloadDirectory(ctx, remoteDir, localDir, progress)
-	})
+type stagedDownloadSymlink struct {
+	remotePath string
+	localPath  string
+	relPath    string
+	target     string
 }
 
-func (c *Client) downloadDirectory(ctx context.Context, remoteDir, localDir string, progress ProgressCallback) error {
+type downloadDirWalkState struct {
+	client          *Client
+	remoteRoot      RemotePath
+	groupCtx        context.Context
+	group           *errgroup.Group
+	sem             chan struct{}
+	progress        ProgressCallback
+	caseInsensitive bool
+
+	symlinks   []stagedDownloadSymlink
+	symlinkMap map[string]string
+}
+
+func (c *Client) isCaseInsensitiveDir(dir string) bool {
+	if c != nil && c.caseInsensitiveDirProbe != nil {
+		return c.caseInsensitiveDirProbe(dir)
+	}
+	return probeCaseInsensitiveDir(dir)
+}
+
+func (c *Client) downloadDirectory(ctx context.Context, remoteRoot RemotePath, localRoot LocalTarget, progress ProgressCallback) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := ensureLocalDownloadDirectory(remoteDir, localDir, 0755); err != nil {
-		return fmt.Errorf("create local download directory failed: %w", err)
+	if !remoteRoot.IsValid() {
+		return fmt.Errorf("%w: remote directory root is invalid", ErrInvalidRemotePath)
 	}
+	if !localRoot.IsValid() {
+		return fmt.Errorf("%w: local download root is invalid", ErrInvalidLocalTarget)
+	}
+	rootInfo, statErr := c.SFTPClient().Stat(remoteRoot.String())
+	if statErr != nil {
+		return fmt.Errorf("stat remote directory %q failed: %w", remoteRoot.String(), statErr)
+	}
+	if rootInfo.Mode()&os.ModeType != os.ModeDir {
+		return fmt.Errorf("download %q: unsafe remote filename %q: root is not a directory", remoteRoot.String(), rootInfo.Name())
+	}
+	rootFinalPerm := sanitizeTransferDirPerm(rootInfo.Mode())
+	rootCreatePerm := rootFinalPerm | 0o700
+	rootCreated, mkdirErr := ensureLocalDownloadDirectory(remoteRoot.String(), localRoot.Path(), rootCreatePerm)
+	if mkdirErr != nil {
+		return fmt.Errorf("create local download directory failed: %w", mkdirErr)
+	}
+	caseInsensitive := c.isCaseInsensitiveDir(localRoot.Path())
 
 	transferCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	g, groupCtx := errgroup.WithContext(transferCtx)
-	sem := make(chan struct{}, c.config.ConcurrentFiles)
-
-	walker := c.SFTPClient().Walk(remoteDir)
-	var traversalErr error
-	for walker.Step() {
-		if err := walker.Err(); err != nil {
-			traversalErr = err
-			break
-		}
-		if groupCtx.Err() != nil {
-			traversalErr = groupCtx.Err()
-			break
-		}
-
-		path := walker.Path()
-		info := walker.Stat()
-
-		relPath, err := remoteRelativePath(remoteDir, path)
-		if err != nil {
-			traversalErr = err
-			break
-		}
-
-		localDest := filepath.Join(localDir, filepath.FromSlash(relPath))
-
-		if info.IsDir() {
-			if err := ensureLocalDownloadDirectory(path, localDest, info.Mode()|0700); err != nil {
-				traversalErr = fmt.Errorf("create local directory %q failed: %w", localDest, err)
-				break
-			}
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(localDest), 0755); err != nil {
-			traversalErr = fmt.Errorf("create local parent directory for %q failed: %w", localDest, err)
-			break
-		}
-
-		loopPath := path
-		loopDest := localDest
-		loopInfo := info
-
-		select {
-		case sem <- struct{}{}:
-		case <-groupCtx.Done():
-		}
-		if groupCtx.Err() != nil {
-			traversalErr = groupCtx.Err()
-			break
-		}
-		g.Go(func() error {
-			defer func() { <-sem }()
-			if loopInfo.Mode()&os.ModeSymlink != 0 {
-				if err := c.downloadLink(groupCtx, loopPath, loopDest, progress); err != nil {
-					return fmt.Errorf("download %q to %q: %w", loopPath, loopDest, err)
-				}
-				return nil
-			}
-			if err := c.downloadFile(groupCtx, loopPath, loopDest, loopInfo.Size(), loopInfo.Mode(), progress); err != nil {
-				return fmt.Errorf("download %q to %q: %w", loopPath, loopDest, err)
-			}
-			return nil
-		})
+	walker := &downloadDirWalkState{
+		client:          c,
+		remoteRoot:      remoteRoot,
+		groupCtx:        groupCtx,
+		group:           g,
+		sem:             make(chan struct{}, c.config.ConcurrentFiles),
+		progress:        progress,
+		caseInsensitive: caseInsensitive,
+		symlinkMap:      make(map[string]string),
 	}
 
-	if traversalErr == nil {
-		traversalErr = walker.Err()
+	// Phase 1: walk directories, create local directories, download regular
+	// files, and stage all symlinks with their ReadLink targets without
+	// creating any local symlinks yet.
+	traversalErr := walker.walkDir(remoteRoot, localRoot)
+	if err := finishTransferGroup(ctx, cancel, g, traversalErr); err != nil {
+		return err
 	}
-	return finishTransferGroup(ctx, cancel, g, traversalErr)
+
+	// Phase 2: validate EVERY staged symlink against the complete in-tree
+	// symlink map and local disk state before creating any symlink on disk.
+	if err := c.applyStagedDownloadSymlinks(ctx, localRoot.Path(), walker.symlinks, walker.symlinkMap, progress); err != nil {
+		return err
+	}
+	if rootCreated && rootFinalPerm != 0 && rootFinalPerm != rootCreatePerm {
+		linfo, lstatErr := os.Lstat(localRoot.Path())
+		if lstatErr != nil {
+			return fmt.Errorf("lstat local download directory %q failed: %w", localRoot.Path(), lstatErr)
+		}
+		if linfo.Mode()&os.ModeType != os.ModeDir {
+			return fmt.Errorf("local download directory %q is no longer a directory", localRoot.Path())
+		}
+		if chmodErr := os.Chmod(localRoot.Path(), rootFinalPerm); chmodErr != nil {
+			return fmt.Errorf("set local download directory mode failed: %w", chmodErr)
+		}
+	}
+	return nil
 }
 
-func (c *Client) DownloadLink(ctx context.Context, remotePath, localPath string, progress ProgressCallback) error {
-	return runInterruptibleOperation(ctx, c.interruptTransfers, func() error {
-		return c.downloadLink(ctx, remotePath, localPath, progress)
+type validatedWalkEntry struct {
+	entry       os.FileInfo
+	childRemote RemotePath
+	childLocal  LocalTarget
+}
+
+func (w *downloadDirWalkState) walkDir(curRemote RemotePath, curLocal LocalTarget) error {
+	if err := w.groupCtx.Err(); err != nil {
+		return err
+	}
+	validatedDir, readErr := readValidatedRemoteDir(w.groupCtx, w.client.SFTPClient(), curRemote, "download")
+	if readErr != nil {
+		return readErr
+	}
+	validated, err := w.validateValidatedDirEntries(curRemote, curLocal, validatedDir)
+	if err != nil {
+		return err
+	}
+	for _, item := range validated {
+		if err := w.applyValidatedEntry(curRemote, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateDirEntries pre-validates every sibling entry in curRemote (non-nil
+// metadata, safe remote name, exact duplicate, Unicode NFD/case-folded
+// collision, local target containment, and supported entry type) BEFORE
+// creating any child directories, reading symlinks, or enqueueing download
+// workers.
+func (w *downloadDirWalkState) validateDirEntries(curRemote RemotePath, curLocal LocalTarget, entries []os.FileInfo) ([]validatedWalkEntry, error) {
+	validatedDir, err := validateRemoteDirEntries(w.groupCtx, curRemote, entries, "download")
+	if err != nil {
+		return nil, err
+	}
+	return w.validateValidatedDirEntries(curRemote, curLocal, validatedDir)
+}
+
+func (w *downloadDirWalkState) validateValidatedDirEntries(curRemote RemotePath, curLocal LocalTarget, entries []validatedRemoteDirEntry) ([]validatedWalkEntry, error) {
+	var seenFold map[string]string
+	var seenNorm map[string]string
+	if w.caseInsensitive {
+		seenFold = make(map[string]string, len(entries))
+	} else {
+		seenNorm = make(map[string]string, len(entries))
+	}
+	validated := make([]validatedWalkEntry, 0, len(entries))
+	for _, item := range entries {
+		if err := w.groupCtx.Err(); err != nil {
+			return nil, err
+		}
+		entry := item.info
+		entryName := item.name
+		rawName := entryName.String()
+		if seenFold != nil {
+			folded := foldDownloadSegment(rawName)
+			if prev, dup := seenFold[folded]; dup {
+				return nil, fmt.Errorf("download %q: case-colliding remote directory entries %q and %q on case-insensitive filesystem", curRemote.String(), prev, rawName)
+			}
+			seenFold[folded] = rawName
+		} else {
+			decomposed := norm.NFD.String(rawName)
+			if prev, dup := seenNorm[decomposed]; dup {
+				return nil, fmt.Errorf("download %q: canonically-equivalent remote directory entries %q and %q", curRemote.String(), prev, rawName)
+			}
+			seenNorm[decomposed] = rawName
+		}
+
+		childRemote := item.child
+		if _, relErr := childRemote.RelativeTo(w.remoteRoot); relErr != nil {
+			return nil, fmt.Errorf("download %q: %w", childRemote.String(), relErr)
+		}
+		childLocal, targetErr := curLocal.Join(entryName)
+		if targetErr != nil {
+			return nil, fmt.Errorf("download %q: unsafe remote filename %q: %w", childRemote.String(), rawName, targetErr)
+		}
+		if modeErr := validateRemoteDownloadMode(childRemote.String(), entry.Mode(), true); modeErr != nil {
+			return nil, modeErr
+		}
+		if entry.Mode().IsRegular() {
+			if sizeErr := validateRemoteFileSize(childRemote.String(), entry.Size()); sizeErr != nil {
+				return nil, fmt.Errorf("download %q: %w", childRemote.String(), sizeErr)
+			}
+		}
+		validated = append(validated, validatedWalkEntry{
+			entry:       entry,
+			childRemote: childRemote,
+			childLocal:  childLocal,
+		})
+	}
+	return validated, nil
+}
+
+func (w *downloadDirWalkState) applyValidatedEntry(curRemote RemotePath, item validatedWalkEntry) error {
+	if err := w.groupCtx.Err(); err != nil {
+		return err
+	}
+	entry := item.entry
+	childRemote := item.childRemote
+	childLocal := item.childLocal
+
+	if entry.Mode()&os.ModeSymlink != 0 {
+		target, readErr := w.client.SFTPClient().ReadLink(childRemote.String())
+		if readErr != nil {
+			return fmt.Errorf("download %q to %q: read remote symbolic link %q failed: %w", childRemote.String(), childLocal.Path(), childRemote.String(), readErr)
+		}
+		relPath := childLocal.RelSlash()
+		if _, dup := w.symlinkMap[relPath]; dup {
+			return fmt.Errorf("download %q: duplicate remote symbolic link %q", curRemote.String(), relPath)
+		}
+		w.symlinkMap[relPath] = target
+		w.symlinks = append(w.symlinks, stagedDownloadSymlink{
+			remotePath: childRemote.String(),
+			localPath:  childLocal.Path(),
+			relPath:    relPath,
+			target:     target,
+		})
+		return nil
+	}
+	if entry.IsDir() {
+		if _, err := ensureLocalDownloadDirectory(childRemote.String(), childLocal.Path(), sanitizeTransferDirPerm(entry.Mode())|0o700); err != nil {
+			return fmt.Errorf("create local directory %q failed: %w", childLocal.Path(), err)
+		}
+		return w.walkDir(childRemote, childLocal)
+	}
+	return w.enqueueTask(func() error {
+		if err := w.client.downloadFile(w.groupCtx, childRemote.String(), childLocal.Path(), entry.Size(), sanitizeTransferFilePerm(entry.Mode()), w.progress); err != nil {
+			return fmt.Errorf("download %q to %q: %w", childRemote.String(), childLocal.Path(), err)
+		}
+		return nil
 	})
+}
+
+func (c *Client) applyStagedDownloadSymlinks(
+	ctx context.Context,
+	localRoot string,
+	symlinks []stagedDownloadSymlink,
+	symlinkMap map[string]string,
+	progress ProgressCallback,
+) error {
+	if len(symlinks) == 0 {
+		return nil
+	}
+	idx, idxErr := buildDownloadSymlinkIndex(symlinkMap)
+	if idxErr != nil {
+		return fmt.Errorf("download to %q: %w", localRoot, idxErr)
+	}
+	inspector := defaultDownloadDiskInspector()
+	for _, sym := range symlinks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateDownloadSymlinkInTreeWithIndex(localRoot, sym.relPath, sym.target, idx, inspector); err != nil {
+			return fmt.Errorf("download %q to %q: reject remote symbolic link %q -> %q: %w", sym.remotePath, sym.localPath, sym.remotePath, sym.target, err)
+		}
+	}
+	ordered, orderErr := orderStagedDownloadSymlinks(symlinks)
+	if orderErr != nil {
+		return orderErr
+	}
+	for _, sym := range ordered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.createDownloadLink(ctx, sym.remotePath, sym.localPath, sym.target, progress); err != nil {
+			return fmt.Errorf("download %q to %q: %w", sym.remotePath, sym.localPath, err)
+		}
+	}
+	return nil
+}
+
+// orderStagedDownloadSymlinks places symlinks that overwrite pre-existing local
+// entries ahead of newly-created symlinks so a partial failure during
+// replacement cannot leave a newly created symlink pointing through an
+// unreplaced on-disk symlink.
+func orderStagedDownloadSymlinks(symlinks []stagedDownloadSymlink) ([]stagedDownloadSymlink, error) {
+	replaceExisting := make([]stagedDownloadSymlink, 0, len(symlinks))
+	createNew := make([]stagedDownloadSymlink, 0, len(symlinks))
+	for _, sym := range symlinks {
+		_, err := os.Lstat(sym.localPath)
+		switch {
+		case err == nil:
+			replaceExisting = append(replaceExisting, sym)
+		case errors.Is(err, os.ErrNotExist):
+			createNew = append(createNew, sym)
+		default:
+			return nil, fmt.Errorf("download %q to %q: lstat local symbolic link destination failed: %w", sym.remotePath, sym.localPath, err)
+		}
+	}
+	return append(replaceExisting, createNew...), nil
+}
+
+func (w *downloadDirWalkState) enqueueTask(fn func() error) error {
+	select {
+	case w.sem <- struct{}{}:
+	case <-w.groupCtx.Done():
+		return w.groupCtx.Err()
+	}
+	w.group.Go(func() error {
+		defer func() { <-w.sem }()
+		return fn()
+	})
+	return nil
 }
 
 func (c *Client) shouldSkipDownloadLink(localPath, target string) (bool, error) {
@@ -1763,15 +2376,11 @@ func (c *Client) shouldSkipDownloadLink(localPath, target string) (bool, error) 
 	return false, nil
 }
 
-func (c *Client) downloadLink(ctx context.Context, remotePath, localPath string, progress ProgressCallback) (retErr error) {
+func (c *Client) createDownloadLink(ctx context.Context, remotePath, localPath, target string, progress ProgressCallback) (retErr error) {
 	finishDiagnostic := c.observeFileTransfer("download", remotePath, localPath, 0)
 	defer func() { finishDiagnostic(retErr) }()
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	target, err := c.SFTPClient().ReadLink(remotePath)
-	if err != nil {
-		return fmt.Errorf("read remote symbolic link %q failed: %w", remotePath, err)
 	}
 	linkSize := int64(len(target))
 
@@ -1797,7 +2406,7 @@ func (c *Client) downloadLink(ctx context.Context, remotePath, localPath string,
 		if promoted {
 			return
 		}
-		if rmErr := os.Remove(tempPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		if rmErr := os.Remove(tempPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) { //nolint:forbidigo // deferred cleanup of randomly-suffixed temporary symlink created by this call
 			retErr = errors.Join(retErr, fmt.Errorf("remove local temporary symbolic link failed: %w", rmErr))
 		}
 	}()
@@ -1812,21 +2421,29 @@ func (c *Client) downloadLink(ctx context.Context, remotePath, localPath string,
 	return nil
 }
 
-func remoteRelativePath(base, target string) (string, error) {
-	base = path.Clean(base)
-	target = path.Clean(target)
-	if target == base {
-		return ".", nil
+func ensureLocalDestWithinDir(baseDir, destPath string, allowEqual bool) error {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return fmt.Errorf("resolve local download root %q failed: %w", baseDir, err)
 	}
-
-	prefix := base
-	if prefix != "/" {
-		prefix += "/"
+	absDest, err := filepath.Abs(destPath)
+	if err != nil {
+		return fmt.Errorf("resolve local download destination %q failed: %w", destPath, err)
 	}
-	if !strings.HasPrefix(target, prefix) {
-		return "", fmt.Errorf("remote path %q is outside download root %q", target, base)
+	rel, err := filepath.Rel(absBase, absDest)
+	if err != nil {
+		return fmt.Errorf("local destination %q escapes download root %q: %w", destPath, baseDir, err)
 	}
-	return strings.TrimPrefix(target, prefix), nil
+	if rel == "." {
+		if !allowEqual {
+			return fmt.Errorf("local destination %q must be inside download root %q", destPath, baseDir)
+		}
+		return nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("local destination %q escapes download root %q", destPath, baseDir)
+	}
+	return nil
 }
 
 func finishTransferGroup(ctx context.Context, cancel context.CancelFunc, group *errgroup.Group, operationErr error) error {
@@ -1844,21 +2461,26 @@ func finishTransferGroup(ctx context.Context, cancel context.CancelFunc, group *
 	return errors.Join(operationErr, groupErr)
 }
 
-func (c *Client) validateResumePrefixUpload(dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
-	return validatePrefix(dstFile, srcFile, startOffset)
+func (c *Client) validateResumePrefixUpload(ctx context.Context, dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
+	return validatePrefix(ctx, dstFile, srcFile, startOffset)
 }
 
-func (c *Client) validateResumePrefixDownload(dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
-	return validatePrefix(dstFile, srcFile, startOffset)
+func (c *Client) validateResumePrefixDownload(ctx context.Context, dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
+	return validatePrefix(ctx, dstFile, srcFile, startOffset)
 }
 
-func validatePrefix(dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
+func validatePrefix(ctx context.Context, dstFile io.ReaderAt, srcFile io.ReaderAt, startOffset int64) error {
 	const chunkSize = 32 * 1024
 	buf1 := make([]byte, chunkSize)
 	buf2 := make([]byte, chunkSize)
 
 	var offset int64
 	for offset < startOffset {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		readSize := int64(chunkSize)
 		if startOffset-offset < readSize {
 			readSize = startOffset - offset

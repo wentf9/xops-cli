@@ -105,7 +105,7 @@ func (c *Client) ProbeExecutionConfig(ctx context.Context) (*ProbeResult, error)
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrExecutionProbe, err)
 	}
-	if c == nil || c.sshClient == nil {
+	if c == nil || c.sshClient == nil || c.sshClient.Conn == nil {
 		return nil, fmt.Errorf("%w: SSH client is not connected", ErrExecutionProbe)
 	}
 	cache := c.executionProbeCache()
@@ -189,7 +189,7 @@ func (c *Client) executeProbeCommand(ctx context.Context, command string) (strin
 	if err != nil {
 		return "", fmt.Errorf("plan probe command: %w", err)
 	}
-	result := c.ExecuteCommand(ctx, plan)
+	result := c.executeCommand(ctx, plan, false)
 	if err := result.Err(); err != nil {
 		return "", fmt.Errorf("execute probe command: %w", err)
 	}
