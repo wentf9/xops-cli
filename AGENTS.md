@@ -1,61 +1,105 @@
-# AI 助手开发协作指南 (AGENTS.md)
+# XOps v2 AI 协作与工程宪法（AGENTS.md）
 
-## 0. 优先级与工作模式
+> **当前任务模式**：XOps v2 架构彻底重构（Clean-Room Rewrite）。  
+> **唯一权威设计源**：[docs/development/v2-architecture-rfc.md](docs/development/v2-architecture-rfc.md)（ADR-001 – ADR-012）与 [docs/development/v2-implementation-plan.md](docs/development/v2-implementation-plan.md)（Phase 0–5，Gate G0–G5）。
 
-- 接受任何开发任务前，先说明：用户目标、相关模块、已定位的源文件、预计更改范围、验证方法、仍需确认的事实。
-- **调查 / 文档生成**：默认只读，不修改源码/配置，不运行可能创建凭据、执行远程命令或修改主机的操作。
-- **开发**：先提交简短影响分析；跨越两个以上子系统（`core/ssh`, `core/mcp`, `pkg/config`, `pkg/credential`, `internal/mcphost`, `pkg/playbook`, `cmd`）或触及持久化/授权/协议/兼容性时，先给方案并明确验收门槛。
-- 禁止凭名称猜测模块职责、编造函数、编造测试结果；重要事实附 `路径:符号`，必要时附准确行号。无法确认时写「待验证」。
-- 先阅读 `docs/development/governance/architecture-map.md` 的导航、相关架构不变量 `docs/development/governance/invariants.md` 与任务有关的已有设计，再精确阅读被修改代码；不强制每次通读全部文档。
+---
 
-## 1. 不可破坏的包边界
+## 0. 最高工作准则
 
-- `cmd/`：Cobra 命令注册、参数解析、表现层与 CLI 组合根；不在此创建第二套 SSH/SFTP、配置持久化或 MCP 策略引擎。
-- `pkg/config/`：配置 `Repository` 是持久变更边界，`Provider` 提供版本一致的读取视图；已有事务/冲突/持久性语义不可绕过。
-- `pkg/credential/` 与 `internal/credentialfile/`：凭据服务、引用和离线凭据持久化；禁止将明文写回遗留字段、日志或错误。
-- `pkg/adapter/`、`internal/sshenv/`、`internal/mcphost/`：将应用配置、认证、运行环境和策略装配到 `core/`；不得在 core 中重新引入 CLI 依赖。
-- `core/ssh/`、`core/sftp/`：唯一共享 SSH/SFTP 执行与传输能力；新能力优先在现有入口中扩展。
-- `core/mcp/{ports,sshexec,state,guardrail,runtime,transfer,tunnel}`：协议契约、执行后端、状态准入、护栏、运行时与任务生命周期各有边界；不可因为“调用更简单”绕开 permit、binding、policy 或 snapshot。
-- `pkg/playbook/`：编排、步骤结果、重试政策；不能自行再实现一套 SSH 远程执行器。
-- `core/**` 的所有代码、测试与 fixture 不得 import `cmd/**`、`pkg/**` 或根 `internal/**`；不得依赖外部 `xops-mcp` 消费者。参见 `core/README.md` 和 `docs/development/shared-core-decoupling.md`。
+- **零历史兼容、严禁打补丁**：严禁在新架构中引入任何 v1 兼容垫片、旧 Schema 迁移代码、旧 API facade 或新旧双轨桥接。仓库中尚未清场的旧实现（或 `git show <base-sha>:<path>`）仅可作客观领域规则参考，**禁止直接拷贝旧代码结构**。
+- **显式大于隐式、类型即证明**：严禁依赖注释、命名习惯或调用方自律维持安全/并发不变量；一切核心约束必须编码进 **Go 模块边界、私有构造器、封闭和类型、能力证明令牌或自建编译器护栏 `tools/xopsvet`**。
+- **事实核验铁律**：禁止凭名称猜测模块职责、编造符号、或宣称未执行的命令通过；关键引用须附 `路径:符号`（必要时附行号），无法确认时写「待验证」。
+- **只读与编码边界**：调查、审查或文档任务默认只读，不修改源码/配置；启动任何编码任务前，先声明对应的实施计划任务 ID（`P?-T?`）、目标模块/包、预期门禁与验证命令，严格按 **Phase 0 → Phase 5** 顺序过闸推进（未过当前 Gate 不得开启下一阶段）。
 
-## 2. 开发底线
+---
 
-- Go 1.26+；保留 Go 缩写规范（ID、URL、SSH、CLI、SFTP、TCP）；遵守 gofmt 与仓库 golangci-lint v2。
-- 任何连接、文件、租约、会话、goroutine 和取消函数必须标明**谁拥有、何时释放**；优先用 `defer`，但借用资源不应随意 `Close`。不要关闭调用方持有的输入输出流。
-- 网络与并发操作必须有有界生命周期；取消需要使等待/子协程最终终止。需要同步的共享状态明确采用何种锁/通道/不可变快照策略，禁止数据竞争和锁反转。
-- 错误用 `%w` / `errors.Is` / `errors.As` 保留语义；远程命令执行区分 `not_started`、`completed`、`unknown`；未知结果不自动重试。
-- 禁止隐式放宽 SSH 主机信任、鉴权、MCP 风险分级、HTTP Token/Origin/Host 校验、路径保护、审批、审计或传输任务授权绑定。
-- 不为解决局部问题新增与既有实现平行的管理器、wrapper 或类型别名。确需新抽象时，说明替代什么、消除什么复杂性、何处调用、如何验证。
-- 不顺带做无关格式化/重命名/大范围移动。历史文档与协议 fixture 不得因“看起来旧”而直接覆盖。
+## 1. 三模块物理隔离与单向依赖法则（ADR-001 – ADR-003）
 
-## 3. 每次变更的固定交付
+仓库采用 **Go Multi-Module Workspace**（`go.work` 仅用于本地协同，所有验收与 CI 必须以 `GOWORK=off` 独立通过）：
 
-- **变更前**：目标与非目标；具体源码/符号；拥有职责的包；受影响调用方；兼容与安全风险；拟执行的测试。
-- **变更后**：修改摘要；行为对照；实际运行的测试及结果；未运行项目及理由；剩余风险。只有当变更影响 CLI/MCP 对外契约或实际设计时更新相关文档（中英文公开文档均需同步）。
-- 修复 bug 原则上添加能复现旧问题的回归测试；修改高风险路径需要边界情况与取消/错误路径测试。若确不能测，明确记录原因及替代证据。
-- 不将 `go build ./...`、`go test ./...`、lint、交叉编译、native 平台执行等同。构建≠原生平台测试，lint≠回归测试。不要宣称未执行的步骤通过。
+1. **`tools/xopsvet/`**（`tools/xopsvet/go.mod`）：独立自建静态分析器模块，隔离 `golang.org/x/tools` 依赖。
+2. **`core/`**（`core/go.mod`）：完全无宿主假设的六边形核心（供 `xops-cli` 与外部 `xops-mcp` 共同复用）。
+   - **仅允许公开 5 个极简契约包**：`core/domain/...`、`core/ports`（含 `core/ports/tck`）、`core/events`、`core/osfs`、`core/engine`。
+   - **100% 物理封锁于 `core/internal/`**：`foundation/{conc,trace}`、`pool`、`gate`、`usecase/*`、`mcpruntime`、`sshnet/*`、`sim`。外部宿主与 CLI 均不得可见。
+3. **根 CLI 模块**（根 `go.mod`）：
+   - `internal/host/{store,openssh,vault,sys,audit}`：本机出站基础设施适配器，实现 `core/ports`。
+   - `internal/entry/{cli,tui,sftpshell,mcpcmd,muxdaemon}`：极薄入站驱动适配器，零业务逻辑。
+   - `cmd/xops`：全仓唯一组合根，零 `init()`、零全局单例，退出时按 `Entry -> Engine/UseCases -> Pool -> Vault -> Store -> Audit -> Sys/Relay` 严格逆序关闭。
 
-## 4. 仓库现有验证入口
+### 绝对禁止的依赖方向（由 Go 模块与 `xopsvet/archbound` 机器强制）
+
+- `core/domain/**`：**100% 纯函数数学核**，严禁导入 `context`、`os`、`net`、`os/exec`、`syscall`、`sync`、`reflect`、`time.Now`、`math/rand`、`core/ports`、`core/events`、`core/osfs`、`core/internal`。
+- `core/ports/**`：仅可依赖 `core/domain/**`；严禁依赖 `core/internal/**`、`core/osfs` 或具体实现库（如 `golang.org/x/crypto/ssh`、`github.com/pkg/sftp`）。
+- `core/internal/usecase/**`：仅可经 `core/internal/{pool,gate}`、`core/events`、`core/ports` 工作；**严禁绕过连接池直连 `core/internal/sshnet`**。
+- `internal/host/**`：仅可依赖 `core/{domain,ports,osfs}`；严禁依赖 `core/engine` 或 `internal/entry/**`。
+- `internal/entry/**`：仅可依赖 `core/{domain,events,engine}`；**严禁导入 `internal/host/**` 与 `core/osfs`**。
+
+---
+
+## 2. 封装不变式、函数式代数与 Rust 式所有权纪律
+
+- **Go 1.26+ 与体量硬红线**：遵守 `gofmt` 与 Go 缩写规范（ID、URL、SSH、CLI、SFTP、TCP）；**单包生产代码上限 3,000 LOC、单文件上限 500 LOC、圈复杂度 `gocyclo <= 15`**。
+- **封闭代数数据类型（Sealed Sum Types）**：所有多态业务概念（`AuthMethod`、`ChallengeRule`、`NodeOrigin`、`ProxyRoute`、`ExecutionOutcome`、`ExitStatus`、`GuardrailDecision`、`StepAction`、`TransferState`、`Event`）必须定义为含私有 `sealed*()` 标记方法的封闭接口，并在全部 `type switch` 中穷尽处理（安全决策必具 fail-closed `default`）。禁止使用“布尔标志 + 可空互斥字段袋”或结构体嵌入共享状态（杜绝巨型 Option 继承）。
+- **零值最严与不透明值类型**：所有核心域与安全类型（`Endpoint`、`RemotePath`、`LocalRootedDest`、`SealedConnectionPlan`、`CommandPlan`、`OptionLayer`、`Verdict`、`Decision`、`Authorized[C]`、`SecretBox`、`ManagedHandle`）**全字段私有**、只能经校验构造器生成，且零值恒为 `Deny` / `Invalid` / `Unset` / `Disabled`。
+- **代数结构统一求解**：
+  - OpenSSH 四层策略（`CLI > Node > Global > OpenSSH`）统一经 `core/domain/option` 幺半群（`OptionLayer` 结合律、单位元与吸收律）与单一纯函数 `ResolveEffectivePolicy` 求解，覆盖拨号、`-f`、`-O`、`ControlPersist`、`exec`、`scp`、`play`、`mcp` 全平面。
+  - 安全判定（`Verdict` 交半格）、风险与决策（`RiskLevel`/`Decision` 并半格、`NodeOverrides` 与多路径聚合）采用交换/结合/幂等格折叠，彻底消除 `map` 顺序依赖。
+- **类型即能力证明（Typestate）**：所有执行与变更类用例签名必须要求 `security.Authorized[C Capability]`（全仓仅 `core/internal/gate` 可签发），按显式 `PolicyProfile` 区分 MCP 严格模式与 CLI 直通/可选护栏模式。严禁任何逃生口（禁 `nil` guardrail 静默放行、禁 `Do(*pkgsftp.Client)` 等裸句柄外泄）。
+- **双模式零裸指针连接所有权与结构化并发**：
+  - 单次请求统一经作用域借用闭包 `Pool.WithLease(ctx, sealedPlan, func(ctx, BorrowedSession) error)`，`BorrowedSession` 不暴露 `Close()` 且禁止逃逸闭包。
+  - 跨请求长会话（MCP 持久 PTY、Tunnel、HTTP 分阶段大文件传输、ControlMaster）由池内 Single-Owner Actor 托管，对外仅发放不可伪造的世代句柄 `ManagedHandle[K](id, gen, binding)`。
+  - 池与核心状态协调采用单所有权 Actor（CSP 通道，消灭嵌套锁层级）；全部后台协程必须由 `conc.Nursery` 派生并在作用域退出前强制 `Cancel + Wait`；可取消锁采用通道原语（禁止 `Ticker + TryLock` 忙轮询）。
+- **机密零化与纯状态机**：明文机密仅允许存在于 `core/domain/secret.SecretBox`（仅经 `Use(func([]byte) error)` 借用，销毁 `clear()` 零化），严禁流入配置、事件、审计、日志、错误、计划或摘要。多步高风险协议（`VaultSagaFSM`、`ApprovalFSM`、`TransferFSM`、`EnsureFSM`、`PendingEnrollFSM`）必须写成纯函数 Mealy 状态机 `Transition(S, I) -> (S', []Effect, []Event)`。
+- **作用域化双层事件流**：每次用例调用绑定独立隔离的 `OperationStream`（随调用结束确定性 EOF；输出/步骤走 `BlockWithContext`，进度/指标走 `CoalesceLatest`）；审计走同步 Fail-Closed `AuditSink`（`gate.WithAuthorized` Bracket 保证零孤儿审计）；池与诊断事件走有界非阻塞 `SystemBus`（`DropAndCount`）。
+- **不可妥协的领域安全底线**：
+  - 远程命令执行严格区分 `OutcomeNotStarted` / `OutcomeCompleted` / `OutcomeUnknown`，`OutcomeUnknown` 严禁自动重试。
+  - 持久化严格区分 `Applied && !Durable`（`DurabilityError`），不确定持久态严禁重试或删除任一新旧凭据。
+  - SFTP 传输与本地文件操作严格执行句柄优先 `core/osfs`、符号链接策略 `(b)`、NFC/NFD 大小写折叠防碰撞、`Lstat` 悬空软链检查与单次展开 `UploadExact`。
+
+---
+
+## 3. 自建编译器护栏（`tools/xopsvet`）与白名单铁律（ADR-011）
+
+全仓生产与测试代码均须 0 违例通过 `tools/xopsvet` 全部 8 大分析器：`archbound`、`sumexhaust`、`linearlease`、`failclosed`、`secrettaint`、`osboundary`、`noimplicit`（全仓禁 `func init()`、禁可变包级 `var`、禁匿名接口断言 `x.(interface{...})`）、`digestcover`（编译期字段完整性检查，零 `reflect`）。
+
+### 包级能力白名单（白名单外 **100% 禁止行内 `//nolint`**）
+
+| 特权能力 | 唯一合法白名单包 | 违规处理 |
+| :--- | :--- | :--- |
+| 裸 OS 文件 / 锁 / ACL / `SocketSlot` API | `core/osfs` | 封装为安全句柄原语并过 `tck` |
+| 裸 `go` 语句 | `core/internal/foundation/conc` | 改用 `conc.Nursery` 或 `conc.Actor` |
+| `context.WithValue` / `ctx.Value` | `core/internal/foundation/trace` | 改用显式强类型函数参数 |
+| `os.Getenv` / `exec.Command` / PTY / Console Relay | `internal/host/sys` | 通过 `core/ports` 接口注入 |
+| 明文机密 `[]byte` 消费 | `core/domain/secret`、`internal/host/vault`、`core/internal/sshnet/dial` | 其余全部代码仅传递 `SecretRef` 或 `*SecretBox` |
+
+---
+
+## 4. 验证门禁与测试体系
+
+- **契约与确定性优先**：每个 `core/ports` 实现必须通过 `core/ports/tck`；代数类型必须配结合/交换/幂等/零值属性与 Fuzz 测试；核心运行时与用例必须通过单种子可复现的确定性仿真测试（DST，断言 0 孤儿审计、0 悬空引用、0 `goleak`、0 未零化 `SecretBox`、0 残余池租约）；OpenSSH 求解对接 `ssh -G` 差分验证。
+- **平台诚实原则**：交叉编译与 lint 不等于原生平台测试通过；Windows（ConPTY、Handle DACL、`\\?\` 长路径、`AF_UNIX` 对端令牌）与 macOS（`kqueue`、Keychain、Unix 套接字）行为以原生 Runner / VM 执行结果为准。
+- **标准验证入口（各阶段对应执行）**：
 
 ```sh
-go build ./...
-go test ./...
-golangci-lint run ./...
-# 修改 core 架构/依赖/公共接口：
-python3 -m unittest discover -s scripts -p test_check_core.py
-python3 scripts/check_core.py --race
-# 修改 MCP schema/协议：
-go test ./internal/clicontract ./internal/mcphost
-# 修改跨平台文档：
+# 1. 构建并自测编译器护栏
+(cd tools/xopsvet && GOWORK=off go test -race -count=1 ./... && GOWORK=off go build -o ../../bin/xopsvet ./cmd/xopsvet)
+
+# 2. 独立模块 GOWORK=off 验证 core/
+(cd core && GOWORK=off go build ./... && GOWORK=off go vet -vettool=../bin/xopsvet ./... && GOWORK=off golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && GOWORK=off go test -race -shuffle=on -count=1 ./...)
+
+# 3. 独立模块 GOWORK=off 验证 CLI 宿主
+GOWORK=off go build ./... && GOWORK=off go vet -vettool=./bin/xopsvet ./... && GOWORK=off golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && GOWORK=off go test -race -shuffle=on -count=1 ./...
+
+# 4. 确定性仿真门禁 (DST) 与双语文档校验
+(cd core && GOWORK=off XOPS_DST_SEEDS=10000 go test -race -count=1 -run '^TestDST_' ./...)
 npm run docs:check
 ```
 
-修改并发相关模块应执行受影响包的 `go test -race -shuffle=on -count=1`；跨平台相关变更由 CI 原生 Linux/Windows/macOS 作最终验证。按 `docs/development/governance/validation-matrix.md` 选择增量测试，提交/PR 前遵守仓库现有完整 build/test/lint 要求。不要用 `make ci` 在只读调查中运行：其中的 `go mod tidy` 会修改文件。
+---
 
-## 5. Git、操作安全和人类控制
+## 5. 交付规范、Git 与操作安全
 
-- 提交信息遵循现有 `feat:`, `fix:`, `chore:`, `ci:`, `docs:`, `test:` 惯例。
-- 禁止擅自直接推送、合并、强推、修改 CI 权限、使用管理员 bypass；除非用户明确授权。
-- **架构调查或代码维护任务，不代表授权连接或操作用户机器/服务器。** 禁止未经授权调用项目本身的 SSH/SCP/Playbook/MCP 工具执行真实远端操作；安全护栏测试应使用 fake backend、fixture、沙盒环境。
-- 目录限定指令位于多个子目录的 `AGENTS.md`；工作时同时遵守根目录与作用域内规范。
+- **每次变更固定汇报**：修改摘要、对应任务 ID（`P?-T?`）与勾选状态更新、实际运行的命令及真实结果、未运行项及原因、剩余风险；凡影响对外契约或架构设计的变更，必须同步更新中英文 `docs/` 与 `docs/en/` 文档。
+- **Git 纪律**：提交遵循 `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`, `ci:`；严禁未经明确授权执行 `git push`、合并主分支、强推、修改 CI 权限或绕过门禁。
+- **远端安全红线**：代码重构与架构维护任务**不代表授权连接或操作任何真实用户主机/服务器**；所有 SSH/SFTP/Playbook/MCP 协议与护栏测试必须使用 `core/internal/sim`、TCK 或本地沙盒测试桩。
