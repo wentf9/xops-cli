@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/wentf9/xops-cli/cmd/utils"
@@ -160,16 +161,90 @@ func groupImportRows(repo *config.Repository, hosts []utils.HostInfo, results []
 	return groups
 }
 
+type allocatedImportHost struct {
+	ref  string
+	host models.Host
+}
+
+// importRefAllocator coordinates host and identity ref allocation across
+// concurrent CSV import groups so rows targeting the same (host, port) cleanly
+// share an unaliased Host record and rows sharing (user, host) on different
+// ports never collide on a canonical IdentityRef.
+type importRefAllocator struct {
+	mu                 sync.Mutex
+	allocatedHosts     map[string]allocatedImportHost
+	reservedIdentities map[string]string
+}
+
+func newImportRefAllocator() *importRefAllocator {
+	return &importRefAllocator{
+		allocatedHosts:     make(map[string]allocatedImportHost),
+		reservedIdentities: make(map[string]string),
+	}
+}
+
+func (a *importRefAllocator) allocateHostRef(cfg *config.Configuration, nodeID, address string, port uint16) (string, models.Host) {
+	if a == nil {
+		return config.AllocateNodeHostRef(cfg, nodeID, address, port)
+	}
+	effectivePort := port
+	if effectivePort == 0 {
+		effectivePort = 22
+	}
+	epKey := config.FormatHostPort(address, effectivePort)
+	if ep, err := ssh.NewEndpoint(address, int(effectivePort)); err == nil {
+		epKey = ep.String()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if prev, ok := a.allocatedHosts[epKey]; ok {
+		return prev.ref, prev.host
+	}
+	hostRef, hostObj := config.AllocateNodeHostRef(cfg, nodeID, address, effectivePort)
+	a.allocatedHosts[epKey] = allocatedImportHost{ref: hostRef, host: hostObj}
+	return hostRef, hostObj
+}
+
+func (a *importRefAllocator) allocateIdentityRef(cfg *config.Configuration, nodeID, user, address string) string {
+	if a == nil {
+		return config.AllocateNodeIdentityRef(cfg, nodeID, user, address)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	inUse := func(ref string) bool {
+		if owner, ok := a.reservedIdentities[ref]; ok && owner != nodeID {
+			return true
+		}
+		if cfg != nil && cfg.Identities != nil {
+			if _, exists := cfg.Identities.Get(ref); exists {
+				return true
+			}
+		}
+		return false
+	}
+	candidate := config.AllocateNodeIdentityRef(cfg, nodeID, user, address)
+	if inUse(candidate) {
+		base := fmt.Sprintf("node:%s:identity", nodeID)
+		candidate = base
+		for suffix := 2; inUse(candidate); suffix++ {
+			candidate = fmt.Sprintf("%s:%d", base, suffix)
+		}
+	}
+	a.reservedIdentities[candidate] = nodeID
+	return candidate
+}
+
 func executeImport(ctx context.Context, repo *config.Repository, hosts []utils.HostInfo, opts ImportOptions, verify inventoryVerifier) error {
 	results := make([]importResult, len(hosts))
 	groups := groupImportRows(repo, hosts, results)
+	alloc := newImportRefAllocator()
 	wp := pkgutils.NewWorkerPool(uint(min(len(groups), 16)))
 	for _, rows := range groups {
 		wp.Execute(func() {
 			for _, row := range rows {
 				// Prepare only after the preceding row has finished verifying
 				// and saving, so its aliases and current version are visible.
-				results[row.index] = importOne(ctx, repo, row.addr, opts, verify)
+				results[row.index] = importOne(ctx, repo, row.addr, opts, verify, alloc)
 			}
 		})
 	}
@@ -196,9 +271,9 @@ func executeImport(ctx context.Context, repo *config.Repository, hosts []utils.H
 	return errors.Join(errs...)
 }
 
-func importOne(ctx context.Context, repo *config.Repository, addr utils.HostInfo, opts ImportOptions, verify inventoryVerifier) importResult {
+func importOne(ctx context.Context, repo *config.Repository, addr utils.HostInfo, opts ImportOptions, verify inventoryVerifier, alloc *importRefAllocator) importResult {
 	result := importResult{nodeID: addr.Host, status: "inventory_not_saved"}
-	draft, err := prepareImport(repo, addr, opts.Tag)
+	draft, err := prepareImportWithAllocator(repo, addr, opts.Tag, alloc)
 	if err != nil {
 		result.err = err
 		return result
@@ -244,6 +319,20 @@ func normalizeImportAddress(addr utils.HostInfo) (utils.HostInfo, error) {
 	if addr.Host == "" {
 		return utils.HostInfo{}, fmt.Errorf("import host is empty")
 	}
+	if err := config.ValidateConcreteHostAddress(addr.Host); err != nil {
+		return utils.HostInfo{}, err
+	}
+	if strings.Contains(addr.Host, "@") {
+		return utils.HostInfo{}, fmt.Errorf("invalid import host %q: must not include user specifier", addr.Host)
+	}
+	parsedHost, _, hasPort, err := config.ParseHostPort(addr.Host)
+	if err != nil {
+		return utils.HostInfo{}, fmt.Errorf("invalid import host %q: %w", addr.Host, err)
+	}
+	if hasPort {
+		return utils.HostInfo{}, fmt.Errorf("invalid import host %q: must not include embedded port", addr.Host)
+	}
+	addr.Host = parsedHost
 	if addr.User == "" {
 		var err error
 		addr.User, err = utils.GetCurrentUser()
@@ -273,6 +362,10 @@ func resolveImportNode(repo *config.Repository, addr utils.HostInfo) (string, er
 }
 
 func prepareImport(repo *config.Repository, addr utils.HostInfo, tag string) (*importDraft, error) {
+	return prepareImportWithAllocator(repo, addr, tag, nil)
+}
+
+func prepareImportWithAllocator(repo *config.Repository, addr utils.HostInfo, tag string, alloc *importRefAllocator) (*importDraft, error) {
 	addr, err := normalizeImportAddress(addr)
 	if err != nil {
 		return nil, err
@@ -283,8 +376,8 @@ func prepareImport(repo *config.Repository, addr utils.HostInfo, tag string) (*i
 		return nil, fmt.Errorf("resolve imported endpoint: %w", err)
 	}
 	draft := &importDraft{nodeID: nodeID, addr: addr}
+	view := repo.View()
 	if nodeID != "" {
-		view := repo.View()
 		draft.ref = view.NodeRefs[nodeID]
 		if draft.ref.ID == "" {
 			return nil, fmt.Errorf("import target %q is not a saved node", nodeID)
@@ -295,14 +388,24 @@ func prepareImport(repo *config.Repository, addr utils.HostInfo, tag string) (*i
 		draft.bundle = config.ConnectionSnapshot{Node: node, Host: host, Identity: identity}
 	} else {
 		draft.nodeID = canonicalID
+		hostRef, hostObj := alloc.allocateHostRef(view.Configuration, canonicalID, addr.Host, addr.Port)
+		identityRef := alloc.allocateIdentityRef(view.Configuration, canonicalID, addr.User, addr.Host)
+		authType := "auto"
+		switch {
+		case addr.Password != "" && addr.KeyPath == "" && addr.Passphrase == "":
+			authType = "password"
+		case addr.KeyPath != "" && addr.Password == "":
+			authType = "key"
+		}
 		draft.bundle = config.ConnectionSnapshot{
-			Node: models.Node{HostRef: config.FormatHostPort(addr.Host, addr.Port), IdentityRef: "node:" + canonicalID + ":identity", SudoMode: models.SudoModeAuto},
-			Host: models.Host{Address: addr.Host, Port: addr.Port}, Identity: models.Identity{User: addr.User, AuthType: "auto"},
+			Node:     models.Node{HostRef: hostRef, IdentityRef: identityRef, SudoMode: models.SudoModeAuto},
+			Host:     hostObj,
+			Identity: models.Identity{User: addr.User, AuthType: authType},
 		}
 	}
 	if addr.Alias != "" {
-		if existing := repo.FindAlias(addr.Alias); existing != "" && existing != draft.nodeID {
-			return nil, fmt.Errorf("%s", i18n.Tf("alias_err_exists", map[string]any{"Alias": addr.Alias, "Node": existing}))
+		if err := validateHostNodeAliases(repo, draft.nodeID, []string{addr.Alias}); err != nil {
+			return nil, err
 		}
 		draft.bundle.Node.Alias, _ = appendUnique(draft.bundle.Node.Alias, addr.Alias)
 	}
@@ -313,13 +416,19 @@ func prepareImport(repo *config.Repository, addr utils.HostInfo, tag string) (*i
 func (d *importDraft) verificationBundle() config.ConnectionSnapshot {
 	bundle := d.bundle
 	if d.addr.Password != "" {
-		bundle.Identity.Password, bundle.Identity.AuthType = d.addr.Password, "password"
+		bundle.Identity.Password = d.addr.Password
+		if !config.IsHybridAuthType(bundle.Identity.AuthType) {
+			bundle.Identity.AuthType = "password"
+		}
 		bundle.Identity.LoginPasswordRef = nil
 	} else if d.addr.KeyPath != "" || d.addr.Passphrase != "" {
 		if d.addr.KeyPath != "" {
-			bundle.Identity.KeyPath = utils.ToAbsolutePath(d.addr.KeyPath)
+			bundle.Identity.KeyPath = utils.NormalizeIdentityKeyPath(d.addr.KeyPath)
 		}
-		bundle.Identity.Passphrase, bundle.Identity.AuthType = d.addr.Passphrase, "key"
+		bundle.Identity.Passphrase = d.addr.Passphrase
+		if !config.IsHybridAuthType(bundle.Identity.AuthType) {
+			bundle.Identity.AuthType = "key"
+		}
 		bundle.Identity.PassphraseRef = nil
 	}
 	return bundle
@@ -328,7 +437,7 @@ func (d *importDraft) verificationBundle() config.ConnectionSnapshot {
 func (d *importDraft) save(ctx context.Context, repo *config.Repository) error {
 	node, host, identity := d.bundle.Node, d.bundle.Host, d.bundle.Identity
 	if repo.Snapshot().SchemaVersion == 2 && d.ref.ID == "" && d.addr.KeyPath != "" && d.addr.Passphrase == "" && d.addr.Password == "" {
-		identity.KeyPath, identity.AuthType = utils.ToAbsolutePath(d.addr.KeyPath), "key"
+		identity.KeyPath, identity.AuthType = utils.NormalizeIdentityKeyPath(d.addr.KeyPath), "key"
 		write, err := utils.PrepareInventoryCredential(repo, credential.Target{NodeID: d.nodeID}, identity, "", "", d.addr.KeyPath, nil)
 		if err != nil {
 			return err
@@ -372,7 +481,7 @@ func updateLegacyImportAuth(identity *models.Identity, addr utils.HostInfo) bool
 		return changed
 	}
 	if addr.KeyPath != "" {
-		path := utils.ToAbsolutePath(addr.KeyPath)
+		path := utils.NormalizeIdentityKeyPath(addr.KeyPath)
 		changed := identity.KeyPath != path || identity.Passphrase != addr.Passphrase || identity.AuthType != "key"
 		identity.KeyPath, identity.Passphrase, identity.AuthType = path, addr.Passphrase, "key"
 		return changed

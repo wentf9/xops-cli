@@ -11,12 +11,13 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
+	coreauth "github.com/wentf9/xops-cli/core/auth"
+	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/pkg/adapter"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/credential"
 	"github.com/wentf9/xops-cli/pkg/i18n"
 	"github.com/wentf9/xops-cli/pkg/models"
-	fileutil "github.com/wentf9/xops-cli/pkg/utils/file"
 )
 
 type nodeFormState struct {
@@ -38,6 +39,7 @@ type nodeFormState struct {
 	skipVerify bool
 
 	// 凭据状态与操作
+	keyPathLoaded           bool
 	passwordAction          string // "keep", "replace", "delete"
 	passwordStoreStatus     string // "stored in <StoreID>", "legacy plaintext", "not set"
 	passphraseAction        string // "keep", "replace", "delete"
@@ -121,16 +123,14 @@ func (m *Model) initForm(nodeID string) (Model, tea.Cmd) {
 				if strings.TrimSpace(s) == "" {
 					return errors.New(i18n.T("tui_validation_address_required"))
 				}
-				return nil
+				return config.ValidateConcreteHostAddress(s)
 			}),
 		huh.NewInput().
 			Title(i18n.T("tui_form_port")).
 			Value(&state.port).
 			Validate(func(s string) error {
-				if _, err := strconv.Atoi(s); err != nil {
-					return errors.New(i18n.T("tui_validation_port_invalid"))
-				}
-				return nil
+				_, err := parseFormPort(s)
+				return err
 			}),
 		// 认证信息
 		huh.NewSelect[string]().
@@ -140,6 +140,7 @@ func (m *Model) initForm(nodeID string) (Model, tea.Cmd) {
 				huh.NewOption("Key File", "key"),
 				huh.NewOption("OTP / 2FA", "otp"),
 				huh.NewOption("Keyboard-Interactive", "keyboard-interactive"),
+				huh.NewOption("Auto", "auto"),
 			).
 			Value(&state.authType).
 			Inline(true),
@@ -310,6 +311,7 @@ func (m *Model) newNodeFormState(nodeID string) (*nodeFormState, error) {
 
 	state.password = ""
 	state.keyPath = identity.KeyPath
+	state.keyPathLoaded = true
 	state.passphrase = ""
 	state.sudoMode = string(node.SudoMode)
 	if state.sudoMode == "" {
@@ -317,6 +319,22 @@ func (m *Model) newNodeFormState(nodeID string) (*nodeFormState, error) {
 	}
 	state.tags = strings.Join(node.Tags, ",")
 	return state, nil
+}
+
+func parseFormPort(raw string) (uint16, error) {
+	port64, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 16)
+	if err != nil || port64 == 0 {
+		return 0, errors.New(i18n.T("tui_validation_port_invalid"))
+	}
+	return uint16(port64), nil
+}
+
+func formatFormIdentityID(user, address string) string {
+	cleanAddr := config.StripHostBrackets(address)
+	if strings.Contains(cleanAddr, ":") {
+		return fmt.Sprintf("%s@[%s]", user, cleanAddr)
+	}
+	return fmt.Sprintf("%s@%s", user, cleanAddr)
 }
 
 func (m *Model) validateAliases(s string) error {
@@ -329,16 +347,21 @@ func (m *Model) validateAliases(s string) error {
 		if a == "" {
 			continue
 		}
+		if err := config.ValidateNodeAlias(a); err != nil {
+			return err
+		}
 		if seen[a] {
 			return errors.New(i18n.Tf("alias_err_duplicate_input", map[string]any{"Alias": a}))
 		}
 		seen[a] = true
 
-		if existingNode := m.repository.FindAlias(a); existingNode != "" {
-			if m.formState.isEdit && existingNode == m.formState.originalID {
-				continue
+		if m.repository != nil {
+			if existingNode := m.repository.FindAlias(a); existingNode != "" {
+				if m.formState != nil && m.formState.isEdit && existingNode == m.formState.originalID {
+					continue
+				}
+				return errors.New(i18n.Tf("alias_err_exists", map[string]any{"Alias": a, "Node": existingNode}))
 			}
-			return errors.New(i18n.Tf("alias_err_exists", map[string]any{"Alias": a, "Node": existingNode}))
 		}
 	}
 	return nil
@@ -362,6 +385,49 @@ func (m *Model) validateTags(s string) error {
 	return nil
 }
 
+// normalizeFormIdentityKeyPath expands concrete literal key paths (~/ and
+// relative paths) via config.NormalizePersistableIdentityPath while preserving
+// OpenSSH templates (%tokens, ${VAR}), the "none" sentinel, and unresolved
+// ~user prefixes without CWD mangling.
+func normalizeFormIdentityKeyPath(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if abs := config.NormalizePersistableIdentityPath(raw); abs != "" {
+		return abs, nil
+	}
+	setting, err := ssh.ParseIdentityPathSetting(raw, true)
+	if err != nil {
+		return "", err
+	}
+	if setting.Unset() {
+		return "", nil
+	}
+	return setting.Raw, nil
+}
+
+func authTypeSupportsPassword(authType string) bool {
+	return authType != "key"
+}
+
+func authTypeSupportsKey(authType string) bool {
+	switch authType {
+	case "key", "otp", "keyboard-interactive", "auto":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveFormKeyPath normalizes keyPath when the selected authentication mode
+// supports private-key material ("key", "otp", "keyboard-interactive", "auto").
+func resolveFormKeyPath(authType, keyPath string) (string, error) {
+	if !authTypeSupportsKey(authType) || keyPath == "" {
+		return "", nil
+	}
+	return normalizeFormIdentityKeyPath(keyPath)
+}
+
 func (m *Model) validateFormState() error {
 	s := m.formState
 	if err := m.validateAliases(s.alias); err != nil {
@@ -373,8 +439,14 @@ func (m *Model) validateFormState() error {
 	if strings.TrimSpace(s.address) == "" {
 		return errors.New(i18n.T("tui_validation_address_required"))
 	}
-	if _, err := strconv.Atoi(s.port); err != nil {
-		return errors.New(i18n.T("tui_validation_port_invalid"))
+	if err := config.ValidateConcreteHostAddress(s.address); err != nil {
+		return err
+	}
+	if _, err := parseFormPort(s.port); err != nil {
+		return err
+	}
+	if _, err := resolveFormKeyPath(s.authType, s.keyPath); err != nil {
+		return err
 	}
 	if err := m.validateTags(s.tags); err != nil {
 		return err
@@ -431,6 +503,26 @@ func (m *Model) updateForm(msg tea.Msg) (Model, tea.Cmd) {
 	return *m, cmd
 }
 
+func normalizeSubmittedFormEndpoint(s *nodeFormState) (port uint16, identityID, hostID, nodeID string, err error) {
+	s.user = strings.TrimSpace(s.user)
+	rawAddr := strings.TrimSpace(s.address)
+	if s.user == "" {
+		return 0, "", "", "", errors.New(i18n.T("tui_validation_user_required"))
+	}
+	if rawAddr == "" {
+		return 0, "", "", "", errors.New(i18n.T("tui_validation_address_required"))
+	}
+	if err := config.ValidateConcreteHostAddress(s.address); err != nil {
+		return 0, "", "", "", err
+	}
+	port, err = parseFormPort(s.port)
+	if err != nil {
+		return 0, "", "", "", err
+	}
+	s.address = config.StripHostBrackets(rawAddr)
+	return port, formatFormIdentityID(s.user, s.address), config.FormatHostPort(s.address, port), config.FormatNodeID(s.user, s.address, port), nil
+}
+
 func (m *Model) saveFormCmd() tea.Cmd {
 	// Huh may write bound values while processing layout updates. Background
 	// verification and persistence own a snapshot of exactly what was submitted.
@@ -438,55 +530,96 @@ func (m *Model) saveFormCmd() tea.Cmd {
 	s.existingPasswordRef = s.existingPasswordRef.Clone()
 	s.existingPassphraseRef = s.existingPassphraseRef.Clone()
 
-	port, _ := strconv.Atoi(s.port)
-
-	// Prepare IDs
-	identityID := fmt.Sprintf("%s@%s", s.user, s.address)
-	hostID := fmt.Sprintf("%s:%d", s.address, port)
-	nodeID := fmt.Sprintf("%s@%s:%d", s.user, s.address, port)
+	port, identityID, hostID, nodeID, err := normalizeSubmittedFormEndpoint(&s)
+	if err != nil {
+		m.status = errorStyle.Render(err.Error())
+		return nil
+	}
 
 	view := m.repository.View()
 	// The read and conditional write are tied to the same revision. This keeps
 	// fields which the form does not own intact without overwriting a concurrent
 	// edit made after the form was opened.
-	var node models.Node
-	if s.isEdit {
-		var ok bool
-		node, ok = view.Configuration.Nodes.Get(s.originalID)
-		if !ok {
-			m.status = errorStyle.Render(fmt.Sprintf("resolve node %q before saving: %v", s.originalID, config.ErrNodeNotFound))
-			return nil
-		}
+	nodeID, node, host, identity, err := resolveSubmittedFormAssets(&s, view, identityID, hostID, nodeID, port)
+	if err != nil {
+		m.status = errorStyle.Render(err.Error())
+		return nil
 	}
 
-	// Standardize key path
-	absKeyPath := ""
-	if s.authType == "key" && s.keyPath != "" {
-		absKeyPath = fileutil.ToAbsolutePath(s.keyPath)
+	// Standardize key path without mangling OpenSSH templates (%tokens, ${VAR}) or "none".
+	rawKeyPath := s.keyPath
+	if s.isEdit && !s.keyPathLoaded && rawKeyPath == "" && authTypeSupportsKey(s.authType) {
+		rawKeyPath = identity.KeyPath
+	}
+	absKeyPath, err := resolveFormKeyPath(s.authType, rawKeyPath)
+	if err != nil {
+		m.status = errorStyle.Render(err.Error())
+		return nil
 	}
 
-	// Preserve the actual identity referenced by an edited node. The canonical
-	// ID is only suitable for a new node or a deliberate rename.
-	identity, ok := view.Configuration.Identities.Get(identityID)
-	if s.isEdit && node.IdentityRef != "" {
-		identity, ok = view.Configuration.Identities.Get(node.IdentityRef)
-	}
-	if !ok {
-		identity = models.Identity{}
-	}
 	actions := s.applyIdentityCredentials(&identity, absKeyPath)
-
-	// Try to get existing host to preserve any extra fields (like Host.Alias).
-	host, _ := view.Configuration.Hosts.Get(hostID)
-	host.Address = s.address
-	host.Port = uint16(port)
-	node.HostRef = hostID
-	node.IdentityRef = identityID
 	node.SudoMode = models.SudoMode(s.sudoMode)
 	node.Alias = splitComma(s.alias)
 	node.Tags = splitComma(s.tags)
 
-	var run func(context.Context) error
+	run := m.buildFormSaveRunner(view, s, nodeID, node, host, identity, actions)
+	if !s.isEdit && !s.skipVerify {
+		return m.beginFormVerification(run, s, nodeID, node, host, identity, absKeyPath)
+	}
+	return m.beginConfigurationMutation(configurationMutationForm, nodeID, 0, run)
+}
+
+func resolveSubmittedFormAssets(
+	s *nodeFormState,
+	view config.ConfigView,
+	identityID, hostID, canonicalNodeID string,
+	port uint16,
+) (string, models.Node, models.Host, models.Identity, error) {
+	if !s.isEdit {
+		node := models.Node{
+			IdentityRef: allocateFormIdentityRef(view.Configuration, identityID, canonicalNodeID),
+		}
+		var host models.Host
+		node.HostRef, host = allocateFormHostRef(view.Configuration, hostID, canonicalNodeID, s.address, port)
+		return canonicalNodeID, node, host, models.Identity{}, nil
+	}
+
+	node, ok := view.Configuration.Nodes.Get(s.originalID)
+	if !ok {
+		return "", models.Node{}, models.Host{}, models.Identity{}, fmt.Errorf("resolve node %q before saving: %w", s.originalID, config.ErrNodeNotFound)
+	}
+	oldHost, oldHostOK := view.Configuration.Hosts.Get(node.HostRef)
+	oldIdent, oldIdentOK := view.Configuration.Identities.Get(node.IdentityRef)
+	nodeID := resolveSubmittedFormNodeID(*s, canonicalNodeID, oldHost, oldHostOK, oldIdent, oldIdentOK)
+
+	var identity models.Identity
+	if node.IdentityRef != "" && oldIdentOK {
+		identity = oldIdent
+	} else {
+		node.IdentityRef = allocateFormIdentityRef(view.Configuration, identityID, nodeID)
+	}
+	populateEditedFormExistingSecrets(s, identity)
+
+	var host models.Host
+	if node.HostRef != "" && oldHostOK {
+		host = oldHost
+		host.Address = s.address
+		host.Port = port
+	} else {
+		node.HostRef, host = allocateFormHostRef(view.Configuration, hostID, nodeID, s.address, port)
+	}
+	return nodeID, node, host, identity, nil
+}
+
+func (m *Model) buildFormSaveRunner(
+	view config.ConfigView,
+	s nodeFormState,
+	nodeID string,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+	actions formCredentialActions,
+) func(context.Context) error {
 	repository := m.repository
 	credentialService := m.credentialService
 	if s.isEdit {
@@ -497,51 +630,240 @@ func (m *Model) saveFormCmd() tea.Cmd {
 			// the form opens; this fallback preserves that internal construction path.
 			ref = view.NodeRefs[s.originalID]
 		}
-		run = func(ctx context.Context) error {
+		return func(ctx context.Context) error {
+			keyFingerprint, err := validateFormSecretsBeforeCommit(repository.Snapshot(), credentialService, s, actions)
+			if err != nil {
+				return err
+			}
 			authVersion, err := repository.ReplaceNodeAtRefWithAuthVersionContext(ctx, ref, nodeID, node, host, identity)
 			if err != nil {
 				return err
 			}
-			return syncCredentialsToStore(ctx, repository, credentialService, nodeID, authVersion, s, actions)
-		}
-	} else {
-		run = func(ctx context.Context) error {
-			mutation, err := repository.CreateNodeContext(ctx, nodeID, node, host, identity)
-			if err != nil {
-				return err
-			}
-			return syncCredentialsToStore(ctx, repository, credentialService, nodeID, mutation.AuthVersion, s, actions)
+			_, err = syncCredentialsToStoreWithFingerprint(ctx, repository, credentialService, nodeID, authVersion, keyFingerprint, s, actions)
+			return err
 		}
 	}
-	if !s.isEdit && !s.skipVerify {
-		checkIdentity := identity
-		checkIdentity.AuthType = s.authType
-		if s.authType != "key" && s.password != "" {
-			checkIdentity.Password = s.password
-			checkIdentity.LoginPasswordRef = nil
+	return func(ctx context.Context) error {
+		keyFingerprint, err := validateFormSecretsBeforeCommit(repository.Snapshot(), credentialService, s, actions)
+		if err != nil {
+			return err
 		}
-		if s.authType == "key" {
-			checkIdentity.KeyPath, checkIdentity.Passphrase = absKeyPath, s.passphrase
+		mutation, err := repository.CreateNodeContext(ctx, nodeID, node, host, identity)
+		if err != nil {
+			return err
+		}
+		committedLoginRef, syncErr := syncCredentialsToStoreWithFingerprint(ctx, repository, credentialService, nodeID, mutation.AuthVersion, keyFingerprint, s, actions)
+		if syncErr != nil {
+			rollbackFailedCreateNode(ctx, repository, credentialService, nodeID, node, host, identity, mutation.Ref, committedLoginRef, s.authType, syncErr)
+			return syncErr
+		}
+		return nil
+	}
+}
+
+func rollbackFailedCreateNode(
+	ctx context.Context,
+	repository *config.Repository,
+	credSvc *credential.Service,
+	nodeID string,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+	createdRef config.NodeRef,
+	committedLoginRef *credential.Ref,
+	authType string,
+	syncErr error,
+) {
+	var durabilityErr *config.DurabilityError
+	var cleanupErr *credential.CleanupError
+	if errors.As(syncErr, &durabilityErr) || errors.As(syncErr, &cleanupErr) ||
+		errors.Is(syncErr, coreauth.ErrConfigConflict) || errors.Is(syncErr, config.ErrConfigConflict) {
+		return
+	}
+	cleanupCtx := context.WithoutCancel(ctx)
+	if committedLoginRef == nil || committedLoginRef.IsEmpty() {
+		_, _ = repository.DeleteNodeAtRefContext(cleanupCtx, createdRef)
+		return
+	}
+	expectedIdentity := identity
+	expectedIdentity.LoginPasswordRef = committedLoginRef.Clone()
+	expectedIdentity.Password = ""
+	if authType != "" {
+		expectedIdentity.AuthType = authType
+	}
+	expectedRef, err := config.ComputeNodeRef(nodeID, node, host, expectedIdentity)
+	if err != nil {
+		return
+	}
+	_ = repository.DeleteNodesWithCredentialsContext(cleanupCtx, []config.NodeRef{expectedRef}, credSvc)
+}
+
+func validateFormSecretsBeforeCommit(cfg *config.Configuration, credSvc *credential.Service, s nodeFormState, actions formCredentialActions) (string, error) {
+	needsPasswordSync := needsFormCredentialAction(authTypeSupportsPassword(s.authType), actions.password, s.password, s.existingPasswordRef)
+	needsPassphraseSync := needsFormCredentialAction(authTypeSupportsKey(s.authType), actions.passphrase, s.passphrase, s.existingPassphraseRef)
+	if !needsPasswordSync && !needsPassphraseSync && actions.cleanupRef == nil {
+		return "", nil
+	}
+	if credSvc == nil {
+		if cfg != nil && cfg.Credential != nil {
+			return "", errors.New("credential service is unavailable")
+		}
+		return "", nil
+	}
+	writingSecret := (needsPasswordSync && actions.password == "replace" && s.password != "") ||
+		(needsPassphraseSync && actions.passphrase == "replace" && s.passphrase != "")
+	if writingSecret {
+		if err := validateFormWritableStore(cfg); err != nil {
+			return "", err
+		}
+	}
+	if needsPassphraseSync && actions.passphrase == "replace" && s.passphrase != "" {
+		return validateFormPassphraseBinding(cfg, actions.keyPath, s.passphrase)
+	}
+	return "", nil
+}
+
+func validateFormWritableStore(cfg *config.Configuration) error {
+	if cfg == nil || cfg.Credential == nil {
+		return nil
+	}
+	storeID := defaultFormTargetStore(cfg)
+	if storeID == "" || storeID == "none" {
+		return fmt.Errorf("%w: configure a writable credential store before saving a secret", credential.ErrCredentialStoreReadOnly)
+	}
+	if storeCfg, ok := cfg.Credential.Stores[storeID]; ok {
+		if storeCfg.Type == config.StoreTypeNone || storeCfg.ReadOnly {
+			return fmt.Errorf("%w: configure a writable credential store before saving a secret", credential.ErrCredentialStoreReadOnly)
+		}
+		return nil
+	}
+	if cfg.SchemaVersion == 2 {
+		return fmt.Errorf("%w: configure a default credential store first", coreauth.ErrCredentialStoreUnavailable)
+	}
+	return nil
+}
+
+func validateFormPassphraseBinding(cfg *config.Configuration, keyPath, passphrase string) (string, error) {
+	if keyPath == "" {
+		return "", fmt.Errorf("private-key path is required for a passphrase")
+	}
+	setting, err := ssh.ParseIdentityPathSetting(keyPath, true)
+	if err != nil {
+		return "", fmt.Errorf("invalid private-key path: %w", err)
+	}
+	if setting.Disabled() || setting.IsTemplate() {
+		return "", fmt.Errorf("private-key passphrase cannot be bound to non-concrete key path %q", keyPath)
+	}
+	target, err := config.BindPrivateKeyFingerprint(cfg, credential.Target{Kind: credential.KindPassphrase, KeyPath: keyPath}, []byte(passphrase))
+	if err != nil {
+		return "", err
+	}
+	return target.KeyFingerprint, nil
+}
+
+func (m *Model) beginFormVerification(
+	run func(context.Context) error,
+	s nodeFormState,
+	nodeID string,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+	absKeyPath string,
+) tea.Cmd {
+	checkIdentity := buildFormVerificationIdentity(s, identity, absKeyPath)
+	preview, err := m.repository.PreviewConnection(nodeID, node, host, checkIdentity)
+	if err != nil {
+		m.status = errorStyle.Render(err.Error())
+		return nil
+	}
+	verify := m.connectionConfig.verifyConnection
+	if verify == nil {
+		verify = adapter.VerifyConnection
+	}
+	m.formVerifiedSave, m.formVerifyNodeID = run, nodeID
+	registry := m.connectionConfig.credentialRegistry
+	cmd := m.beginConfigurationMutation(configurationMutationVerify, nodeID, 0, func(ctx context.Context) error {
+		return verify(ctx, preview, nodeID, registry)
+	})
+	m.status = i18n.T("tui_status_verifying")
+	return cmd
+}
+
+func buildFormVerificationIdentity(s nodeFormState, base models.Identity, absKeyPath string) models.Identity {
+	checkIdentity := base
+	checkIdentity.AuthType = s.authType
+	if authTypeSupportsPassword(s.authType) && s.password != "" {
+		checkIdentity.Password = s.password
+		checkIdentity.LoginPasswordRef = nil
+	}
+	if authTypeSupportsKey(s.authType) {
+		if absKeyPath != "" {
+			checkIdentity.KeyPath = absKeyPath
+		}
+		if s.passphrase != "" {
+			checkIdentity.Passphrase = s.passphrase
 			checkIdentity.PassphraseRef = nil
 		}
-		preview, err := repository.PreviewConnection(nodeID, node, host, checkIdentity)
-		if err != nil {
-			m.status = errorStyle.Render(err.Error())
-			return nil
-		}
-		verify := m.connectionConfig.verifyConnection
-		if verify == nil {
-			verify = adapter.VerifyConnection
-		}
-		m.formVerifiedSave, m.formVerifyNodeID = run, nodeID
-		registry := m.connectionConfig.credentialRegistry
-		cmd := m.beginConfigurationMutation(configurationMutationVerify, nodeID, 0, func(ctx context.Context) error {
-			return verify(ctx, preview, nodeID, registry)
-		})
-		m.status = i18n.T("tui_status_verifying")
-		return cmd
 	}
-	return m.beginConfigurationMutation(configurationMutationForm, nodeID, 0, run)
+	return checkIdentity
+}
+
+func resolveSubmittedFormNodeID(
+	s nodeFormState,
+	canonicalNodeID string,
+	oldHost models.Host,
+	oldHostOK bool,
+	oldIdentity models.Identity,
+	oldIdentityOK bool,
+) string {
+	if !s.isEdit || s.originalID == "" {
+		return canonicalNodeID
+	}
+	if !oldHostOK || !oldIdentityOK {
+		return s.originalID
+	}
+	oldPort := oldHost.Port
+	if oldPort == 0 {
+		oldPort = 22
+	}
+	if s.originalID != config.FormatNodeID(oldIdentity.User, oldHost.Address, oldPort) {
+		// Preserve non-canonical custom or OpenSSH-imported node IDs across edits.
+		return s.originalID
+	}
+	return canonicalNodeID
+}
+
+func populateEditedFormExistingSecrets(s *nodeFormState, identity models.Identity) {
+	if s.existingPasswordRef == nil && identity.LoginPasswordRef != nil {
+		s.existingPasswordRef = identity.LoginPasswordRef.Clone()
+	}
+	if s.existingPlainPassword == "" && identity.Password != "" {
+		s.existingPlainPassword = identity.Password
+	}
+	if s.existingPassphraseRef == nil && identity.PassphraseRef != nil {
+		s.existingPassphraseRef = identity.PassphraseRef.Clone()
+	}
+	if s.existingPlainPassphrase == "" && identity.Passphrase != "" {
+		s.existingPlainPassphrase = identity.Passphrase
+	}
+}
+
+func allocateFormIdentityRef(cfg *config.Configuration, canonicalIdentityID, nodeID string) string {
+	user, addr, ok := strings.Cut(canonicalIdentityID, "@")
+	if ok {
+		return config.AllocateNodeIdentityRef(cfg, nodeID, user, addr)
+	}
+	if cfg == nil || cfg.Identities == nil {
+		return canonicalIdentityID
+	}
+	if _, exists := cfg.Identities.Get(canonicalIdentityID); !exists {
+		return canonicalIdentityID
+	}
+	return config.AllocateNodeIdentityRef(cfg, nodeID, canonicalIdentityID, "")
+}
+
+func allocateFormHostRef(cfg *config.Configuration, _ string, nodeID, address string, port uint16) (string, models.Host) {
+	return config.AllocateNodeHostRef(cfg, nodeID, address, port)
 }
 
 //nolint:gocyclo // credential actions and cross-authentication transitions must stay in one atomic state calculation
@@ -568,168 +890,235 @@ func (s *nodeFormState) applyIdentityCredentials(identity *models.Identity, absK
 		}
 	}
 
+	prevSupportsPassword := previousAuthType != "" && authTypeSupportsPassword(previousAuthType)
+	prevSupportsKey := authTypeSupportsKey(previousAuthType) ||
+		(previousAuthType == "" && (identity.KeyPath != "" || identity.PassphraseRef != nil || identity.Passphrase != ""))
+	supportsPassword := authTypeSupportsPassword(s.authType)
+	supportsKey := authTypeSupportsKey(s.authType)
+
+	droppingPassword := !supportsPassword && (prevSupportsPassword || identity.LoginPasswordRef != nil || identity.Password != "")
+	droppingKey := !supportsKey && (prevSupportsKey || identity.KeyPath != "" || identity.PassphraseRef != nil || identity.Passphrase != "")
+
+	existingNormKeyPath, _ := normalizeFormIdentityKeyPath(identity.KeyPath)
+	keySetting, _ := ssh.ParseIdentityPathSetting(absKeyPath, true)
+	isClearedKey := absKeyPath == "" || keySetting.Disabled()
+	keyPathChanged := s.isEdit && absKeyPath != existingNormKeyPath
+
+	passwordReplacement := supportsPassword && actions.password == "replace" && s.password != ""
+	passphraseReplacement := supportsKey && actions.passphrase == "replace" && s.passphrase != ""
+
+	hasExistingKeyBinding := identity.PassphraseRef != nil || identity.KeyFingerprint != "" || identity.Passphrase != ""
+	invalidatingExistingKeyBinding := supportsKey && !passphraseReplacement && (isClearedKey || keyPathChanged) && hasExistingKeyBinding
+	if invalidatingExistingKeyBinding {
+		actions.passphrase = "delete"
+		actions.clearLegacyPassphrase = true
+		if absKeyPath == "" {
+			actions.clearKeyPath = true
+		}
+	}
+
 	// A credential store write occurs after this metadata mutation. Keep the
 	// previous authentication usable until that write atomically installs the
 	// new reference and key path.
-	previousUsesKey := previousAuthType == "key"
-	currentUsesKey := s.authType == "key"
-	credentialReplacement := (!currentUsesKey && actions.password == "replace" && s.password != "") ||
-		(currentUsesKey && actions.passphrase == "replace" && s.passphrase != "")
-	previousRef := (*credential.Ref)(nil)
-	if previousUsesKey {
-		previousRef = identity.PassphraseRef
-	} else if previousAuthType != "" {
-		previousRef = identity.LoginPasswordRef
-	}
-	deferSwitch := previousUsesKey != currentUsesKey && (credentialReplacement || previousRef != nil)
-	deferKeyPath := previousUsesKey && currentUsesKey && credentialReplacement
-	deferCredentialMetadata := deferSwitch || deferKeyPath
+	deferSwitch := (droppingPassword && (passphraseReplacement || identity.LoginPasswordRef != nil)) ||
+		(droppingKey && (passwordReplacement || identity.PassphraseRef != nil))
+	deferKeyPath := s.isEdit && supportsKey && (passphraseReplacement || (invalidatingExistingKeyBinding && identity.PassphraseRef != nil))
+
 	identity.AuthType = s.authType
 	if deferSwitch {
 		identity.AuthType = previousAuthType
-		if !previousUsesKey {
+	}
+	if droppingPassword {
+		if identity.LoginPasswordRef != nil {
 			actions.cleanupKind = credential.KindLoginPassword
 			actions.cleanupRef = identity.LoginPasswordRef.Clone()
-		} else {
+		}
+		if deferSwitch && identity.Password != "" {
+			actions.clearLegacyLoginPassword = true
+		}
+	}
+	if droppingKey {
+		if identity.PassphraseRef != nil {
 			actions.cleanupKind = credential.KindPassphrase
 			actions.cleanupRef = identity.PassphraseRef.Clone()
 		}
-	}
-	if deferSwitch && previousUsesKey && !currentUsesKey {
-		actions.clearKeyPath = true
-	}
-	if previousUsesKey != currentUsesKey {
-		if !previousUsesKey && previousAuthType != "" {
-			actions.cleanupKind = credential.KindLoginPassword
-			actions.cleanupRef = identity.LoginPasswordRef.Clone()
-			if deferSwitch && identity.Password != "" {
-				actions.clearLegacyLoginPassword = true
-			}
-		} else if previousUsesKey {
-			actions.cleanupKind = credential.KindPassphrase
-			actions.cleanupRef = identity.PassphraseRef.Clone()
-			if deferSwitch && identity.Passphrase != "" {
+		if deferSwitch {
+			actions.clearKeyPath = true
+			if identity.Passphrase != "" {
 				actions.clearLegacyPassphrase = true
 			}
 		}
 	}
 
-	if !currentUsesKey {
-		if !deferCredentialMetadata {
-			identity.KeyPath = ""
-			identity.Passphrase = ""
-			identity.PassphraseRef = nil
-		}
+	if supportsPassword {
+		applyPasswordFormAction(identity, s, actions.password)
+	} else if !deferSwitch {
+		identity.Password = ""
+		identity.LoginPasswordRef = nil
+	}
 
-		switch actions.password {
-		case "keep":
-			identity.Password = s.existingPlainPassword
-			identity.LoginPasswordRef = s.existingPasswordRef
-		case "delete":
-			if s.existingPasswordRef != nil {
-				// Keep the reference until credential.Service completes its
-				// transactional delete. This preserves a usable configuration if
-				// the store operation fails.
-				identity.Password = s.existingPlainPassword
-				identity.LoginPasswordRef = s.existingPasswordRef.Clone()
-			} else {
-				identity.Password = ""
-				identity.LoginPasswordRef = nil
-			}
-		case "replace":
-			// The secret is committed by credential.Service after this metadata
-			// update. Keep the previous ref until that transaction succeeds, so a
-			// store failure leaves a usable, secret-free configuration.
-			identity.Password = s.existingPlainPassword
-			identity.LoginPasswordRef = s.existingPasswordRef.Clone()
-		}
-	} else {
-		if !deferCredentialMetadata {
+	if supportsKey {
+		if !deferSwitch && !deferKeyPath {
 			identity.KeyPath = absKeyPath
-			identity.Password = ""
-			identity.LoginPasswordRef = nil
-		}
-
-		switch actions.passphrase {
-		case "keep":
-			identity.Passphrase = s.existingPlainPassphrase
-			identity.PassphraseRef = s.existingPassphraseRef
-		case "delete":
-			if s.existingPassphraseRef != nil {
-				identity.Passphrase = s.existingPlainPassphrase
-				identity.PassphraseRef = s.existingPassphraseRef.Clone()
-			} else {
-				identity.Passphrase = ""
-				identity.PassphraseRef = nil
+			if invalidatingExistingKeyBinding {
+				identity.KeyFingerprint = ""
 			}
-		case "replace":
-			identity.Passphrase = s.existingPlainPassphrase
-			identity.PassphraseRef = s.existingPassphraseRef.Clone()
 		}
+		applyPassphraseFormAction(identity, s, actions.passphrase)
+	} else if !deferSwitch {
+		identity.KeyPath = ""
+		identity.KeyFingerprint = ""
+		identity.Passphrase = ""
+		identity.PassphraseRef = nil
 	}
 	return actions
 }
 
-func syncCredentialsToStore(ctx context.Context, repository *config.Repository, credSvc *credential.Service, nodeID, authVersion string, s nodeFormState, actions formCredentialActions) error {
-	if credSvc == nil {
-		if repository.Snapshot().Credential != nil && ((s.authType != "key" && (actions.password == "replace" || actions.password == "delete")) ||
-			(s.authType == "key" && (actions.passphrase == "replace" || actions.passphrase == "delete"))) {
-			return errors.New("credential service is unavailable")
+func applyPasswordFormAction(identity *models.Identity, s *nodeFormState, action string) {
+	switch action {
+	case "keep":
+		identity.Password = s.existingPlainPassword
+		identity.LoginPasswordRef = s.existingPasswordRef.Clone()
+	case "delete":
+		if s.existingPasswordRef != nil {
+			// Keep the reference until credential.Service completes its
+			// transactional delete. This preserves a usable configuration if
+			// the store operation fails.
+			identity.Password = s.existingPlainPassword
+			identity.LoginPasswordRef = s.existingPasswordRef.Clone()
+		} else {
+			identity.Password = ""
+			identity.LoginPasswordRef = nil
 		}
-		return nil
+	case "replace":
+		// The secret is committed by credential.Service after this metadata
+		// update. Keep the previous ref until that transaction succeeds, so a
+		// store failure leaves a usable, secret-free configuration.
+		identity.Password = s.existingPlainPassword
+		identity.LoginPasswordRef = s.existingPasswordRef.Clone()
+	}
+}
+
+func applyPassphraseFormAction(identity *models.Identity, s *nodeFormState, action string) {
+	switch action {
+	case "keep":
+		identity.Passphrase = s.existingPlainPassphrase
+		identity.PassphraseRef = s.existingPassphraseRef.Clone()
+	case "delete":
+		if s.existingPassphraseRef != nil {
+			identity.Passphrase = s.existingPlainPassphrase
+			identity.PassphraseRef = s.existingPassphraseRef.Clone()
+		} else {
+			identity.Passphrase = ""
+			identity.PassphraseRef = nil
+			identity.KeyFingerprint = ""
+		}
+	case "replace":
+		identity.Passphrase = s.existingPlainPassphrase
+		identity.PassphraseRef = s.existingPassphraseRef.Clone()
+	}
+}
+
+func needsFormCredentialAction(supported bool, action, secret string, existingRef *credential.Ref) bool {
+	if !supported {
+		return false
+	}
+	return (action == "replace" && secret != "") || (action == "delete" && existingRef != nil)
+}
+
+func syncCredentialsToStoreWithFingerprint(ctx context.Context, repository *config.Repository, credSvc *credential.Service, nodeID, authVersion, preboundFingerprint string, s nodeFormState, actions formCredentialActions) (*credential.Ref, error) {
+	needsPasswordSync := needsFormCredentialAction(authTypeSupportsPassword(s.authType), actions.password, s.password, s.existingPasswordRef)
+	needsPassphraseSync := needsFormCredentialAction(authTypeSupportsKey(s.authType), actions.passphrase, s.passphrase, s.existingPassphraseRef)
+
+	if credSvc == nil {
+		if repository.Snapshot().Credential != nil && (needsPasswordSync || needsPassphraseSync || actions.cleanupRef != nil) {
+			return nil, errors.New("credential service is unavailable")
+		}
+		return nil, nil
 	}
 	cfg := repository.Snapshot()
-	targetStore := "none"
-	if cfg != nil && cfg.Credential != nil {
-		targetStore = cfg.Credential.DefaultStore
-	}
+	targetStore := defaultFormTargetStore(cfg)
 
-	keyFingerprint := ""
-	if s.authType == "key" && actions.passphrase == "replace" {
+	version := authVersion
+	var committedLoginRef *credential.Ref
+	if needsPasswordSync {
+		var err error
+		version, committedLoginRef, err = syncFormCredential(ctx, credSvc, nodeID, credential.KindLoginPassword, version, actions.password, s.existingPasswordRef, targetStore, s.password, "", s.authType, "", actions.clearKeyPath, actions.clearLegacyLoginPassword, actions.clearLegacyPassphrase)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if needsPassphraseSync {
+		var err error
+		version, err = syncFormPassphraseCredential(ctx, cfg, credSvc, nodeID, version, targetStore, preboundFingerprint, s, actions)
+		if err != nil {
+			return committedLoginRef, err
+		}
+	}
+	return committedLoginRef, cleanupReplacedFormCredential(ctx, credSvc, nodeID, version, s, actions)
+}
+
+func defaultFormTargetStore(cfg *config.Configuration) string {
+	if cfg != nil && cfg.Credential != nil {
+		return cfg.Credential.DefaultStore
+	}
+	return "none"
+}
+
+func syncFormPassphraseCredential(ctx context.Context, cfg *config.Configuration, credSvc *credential.Service, nodeID, version, targetStore, preboundFingerprint string, s nodeFormState, actions formCredentialActions) (string, error) {
+	keyFingerprint := preboundFingerprint
+	if actions.passphrase == "replace" && s.passphrase != "" && keyFingerprint == "" {
 		target, err := config.BindPrivateKeyFingerprint(cfg, credential.Target{Kind: credential.KindPassphrase, KeyPath: actions.keyPath}, []byte(s.passphrase))
 		if err != nil {
-			return err
+			return "", err
 		}
 		keyFingerprint = target.KeyFingerprint
 	}
-	var (
-		version string
-		err     error
-	)
-	if s.authType == "key" {
-		version, err = syncFormCredential(ctx, credSvc, nodeID, credential.KindPassphrase, authVersion, actions.passphrase, s.existingPassphraseRef, targetStore, s.passphrase, actions.keyPath, s.authType, keyFingerprint, actions.clearKeyPath, actions.clearLegacyLoginPassword, actions.clearLegacyPassphrase)
-	} else {
-		version, err = syncFormCredential(ctx, credSvc, nodeID, credential.KindLoginPassword, authVersion, actions.password, s.existingPasswordRef, targetStore, s.password, "", s.authType, keyFingerprint, actions.clearKeyPath, actions.clearLegacyLoginPassword, actions.clearLegacyPassphrase)
+	clearKeyPath := actions.passphrase == "delete" && actions.clearKeyPath
+	nextVersion, _, err := syncFormCredential(ctx, credSvc, nodeID, credential.KindPassphrase, version, actions.passphrase, s.existingPassphraseRef, targetStore, s.passphrase, actions.keyPath, s.authType, keyFingerprint, clearKeyPath, actions.clearLegacyLoginPassword, actions.clearLegacyPassphrase)
+	return nextVersion, err
+}
+
+func cleanupReplacedFormCredential(ctx context.Context, credSvc *credential.Service, nodeID, version string, s nodeFormState, actions formCredentialActions) error {
+	if actions.cleanupRef == nil {
+		return nil
 	}
-	if err != nil {
-		return err
+	cleanupKeyPath := ""
+	if authTypeSupportsKey(s.authType) {
+		cleanupKeyPath = actions.keyPath
 	}
-	if actions.cleanupRef != nil {
-		target := credential.Target{NodeID: nodeID, Kind: actions.cleanupKind, KeyPath: actions.keyPath, AuthType: s.authType, ClearKeyPath: actions.clearKeyPath, ClearLegacyLoginPassword: actions.clearLegacyLoginPassword, ClearLegacyPassphrase: actions.clearLegacyPassphrase}
-		if _, err := credSvc.Delete(ctx, target, version, *actions.cleanupRef); err != nil {
-			return fmt.Errorf("remove replaced %s from credential store: %w", actions.cleanupKind, err)
-		}
+	target := credential.Target{
+		NodeID:                   nodeID,
+		Kind:                     actions.cleanupKind,
+		KeyPath:                  cleanupKeyPath,
+		AuthType:                 s.authType,
+		ClearKeyPath:             actions.clearKeyPath,
+		ClearLegacyLoginPassword: actions.clearLegacyLoginPassword,
+		ClearLegacyPassphrase:    actions.clearLegacyPassphrase,
+	}
+	if _, err := credSvc.Delete(ctx, target, version, *actions.cleanupRef); err != nil {
+		return fmt.Errorf("remove replaced %s from credential store: %w", actions.cleanupKind, err)
 	}
 	return nil
 }
 
-func syncFormCredential(ctx context.Context, service *credential.Service, nodeID string, kind credential.Kind, version, action string, oldRef *credential.Ref, storeID, value, keyPath, authType, keyFingerprint string, clearKeyPath, clearLegacyLoginPassword, clearLegacyPassphrase bool) (string, error) {
+func syncFormCredential(ctx context.Context, service *credential.Service, nodeID string, kind credential.Kind, version, action string, oldRef *credential.Ref, storeID, value, keyPath, authType, keyFingerprint string, clearKeyPath, clearLegacyLoginPassword, clearLegacyPassphrase bool) (string, *credential.Ref, error) {
 	target := credential.Target{NodeID: nodeID, Kind: kind, KeyPath: keyPath, KeyFingerprint: keyFingerprint, AuthType: authType, ClearKeyPath: clearKeyPath, ClearLegacyLoginPassword: clearLegacyLoginPassword, ClearLegacyPassphrase: clearLegacyPassphrase}
 	if action == "replace" && value != "" {
-		_, nextVersion, err := service.Rotate(ctx, target, version, oldRef, storeID, credential.Secret{Value: []byte(value)})
+		newRef, nextVersion, err := service.Rotate(ctx, target, version, oldRef, storeID, credential.Secret{Value: []byte(value)})
 		if err != nil {
-			return "", fmt.Errorf("save %s to credential store: %w", kind, err)
+			return "", nil, fmt.Errorf("save %s to credential store: %w", kind, err)
 		}
-		return nextVersion, nil
+		return nextVersion, newRef.Clone(), nil
 	}
 	if action == "delete" && oldRef != nil {
 		nextVersion, err := service.Delete(ctx, target, version, *oldRef)
 		if err != nil {
-			return "", fmt.Errorf("delete %s from credential store: %w", kind, err)
+			return "", nil, fmt.Errorf("delete %s from credential store: %w", kind, err)
 		}
-		return nextVersion, nil
+		return nextVersion, nil, nil
 	}
-	return version, nil
+	return version, nil, nil
 }
 
 // splitComma parses a comma-separated string into a slice of trimmed strings

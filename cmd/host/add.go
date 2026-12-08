@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"github.com/wentf9/xops-cli/cmd/utils"
+	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/credential"
 	"github.com/wentf9/xops-cli/pkg/i18n"
@@ -57,11 +59,16 @@ func newCmdInventoryAdd(verify inventoryVerifier) *cobra.Command {
 	registerEnrollmentProbeFlags(cmd)
 
 	secretInput.RegisterFlags(cmd)
+	cmd.MarkFlagsMutuallyExclusive("identity", "user")
+	cmd.MarkFlagsMutuallyExclusive("identity", "key")
 	cmd.MarkFlagsMutuallyExclusive("identity", "password-stdin", "passphrase-stdin", "ask-pass", "ask-passphrase")
 	return cmd
 }
 
 func runInventoryAdd(cmd *cobra.Command, args []string, flags *addFlags, secretInput *utils.InventorySecretInput, verify inventoryVerifier) error {
+	if err := validateIdentityAliasFlag(cmd, &flags.identityAlias); err != nil {
+		return err
+	}
 	probe, execution, err := enrollmentProbeOptions(cmd)
 	if err != nil {
 		return err
@@ -72,8 +79,19 @@ func runInventoryAdd(cmd *cobra.Command, args []string, flags *addFlags, secretI
 	}
 
 	portChanged := cmd.Flags().Changed("port")
+	if err := validateAddPreFlags(cmd, flags, portChanged); err != nil {
+		return err
+	}
 	if err := resolveAddTargetAndAlias(args, flags, secretInput.UsesStdin(), portChanged); err != nil {
 		return err
+	}
+	if cmd.Flags().Changed("identity") || flags.identityAlias != "" {
+		if flags.user != "" {
+			return fmt.Errorf("cannot specify user %q in target address when --identity (-I) is set", flags.user)
+		}
+		if flags.keyPath != "" {
+			return fmt.Errorf("cannot specify --key when --identity (-I) is set")
+		}
 	}
 
 	_, repository, cfg, err := utils.GetConfigStore()
@@ -83,17 +101,7 @@ func runInventoryAdd(cmd *cobra.Command, args []string, flags *addFlags, secretI
 	if flags.port == 0 {
 		flags.port = 22
 	}
-	if keyPass != "" && flags.keyPath == "" {
-		return fmt.Errorf("private-key path is required for a passphrase (--key)")
-	}
-	if flags.keyPath != "" && keyPass == "" && password == "" && !secretInput.UsesStdin() {
-		keyPass, err = utils.PromptPassphraseIfEncryptedKey(flags.keyPath, keyPass)
-		if err != nil {
-			return err
-		}
-	}
-
-	identity, identityRef, password, err := resolveAddedIdentity(cfg, flags, password)
+	identity, identityRef, password, keyPass, err := resolveValidatedAddedIdentity(cfg, flags, password, keyPass, secretInput.UsesStdin())
 	if err != nil {
 		return err
 	}
@@ -102,23 +110,34 @@ func runInventoryAdd(cmd *cobra.Command, args []string, flags *addFlags, secretI
 	if _, ok := repository.GetNode(name); ok {
 		return fmt.Errorf("节点 %s 已存在", name)
 	}
-	if err := validateNewNodeAliases(repository, flags.alias); err != nil {
+	if err := validateHostNodeAliases(repository, "", flags.alias); err != nil {
 		return err
 	}
 
-	hostObj := models.Host{Address: flags.address, Port: flags.port}
-	resolvedJump, err := repository.ResolveProxyJumpChain(flags.jump)
-	if err != nil {
-		return fmt.Errorf("resolve jump host for new node: %w", err)
-	}
+	hostRef, hostObj := config.AllocateNodeHostRef(cfg, name, flags.address, flags.port)
 	node := models.Node{
-		HostRef:     config.FormatHostPort(flags.address, flags.port),
+		HostRef:     hostRef,
 		IdentityRef: identityRef,
 		Alias:       flags.alias,
 		Tags:        normalizeTagList(flags.tags),
-		ProxyJump:   resolvedJump,
 		SudoMode:    models.SudoModeAuto,
 		Execution:   execution,
+	}
+	draft := repository.Snapshot()
+	draft.Execution = nil
+	draftNode := node
+	draftNode.Execution = nil
+	draft.Hosts.Set(draftNode.HostRef, hostObj)
+	draft.Identities.Set(draftNode.IdentityRef, identity)
+	draft.Nodes.Set(name, draftNode)
+	if err := applyAddedNodeProxyJump(cmd, repository, draft, name, &node, &draftNode, flags.jump); err != nil {
+		return err
+	}
+	if err := config.ValidateGraph(draft); err != nil {
+		return fmt.Errorf("validate node %q failed: %w", name, err)
+	}
+	if err := config.ValidateSavedNodeJumpCycleWithOpenSSH(draft, repository.GetOpenSSHParser(), name); err != nil {
+		return fmt.Errorf("validate node %q failed: %w", name, err)
 	}
 
 	if !flags.skipVerify {
@@ -129,11 +148,106 @@ func runInventoryAdd(cmd *cobra.Command, args []string, flags *addFlags, secretI
 			return err
 		}
 	}
-	return commitAddedNode(cmd, repository, name, node, hostObj, identity, password, keyPass, flags.keyPath)
+	return commitAddedNode(cmd, repository, name, node, hostObj, identity, password, keyPass, flags.keyPath, flags.identityAlias != "")
 }
 
-func commitAddedNode(cmd *cobra.Command, repository *config.Repository, name string, node models.Node, hostObj models.Host, identity models.Identity, password, keyPass, keyPath string) error {
-	write, err := utils.PrepareInventoryCredential(repository, credential.Target{NodeID: name}, identity, password, keyPass, keyPath, nil)
+func validateIdentityAliasFlag(cmd *cobra.Command, identityAlias *string) error {
+	if identityAlias == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*identityAlias)
+	if cmd != nil && cmd.Flags().Changed("identity") && trimmed == "" {
+		return fmt.Errorf("flag --identity (-I) must not be empty")
+	}
+	*identityAlias = trimmed
+	return nil
+}
+
+func validateAddPreFlags(cmd *cobra.Command, flags *addFlags, portChanged bool) error {
+	if err := validateIdentityAliasFlag(cmd, &flags.identityAlias); err != nil {
+		return err
+	}
+	if portChanged && flags.port == 0 {
+		return fmt.Errorf("%s", i18n.T("scp_err_port_zero"))
+	}
+	if cmd.Flags().Changed("jump") || flags.jump != "" {
+		if err := config.ValidateRawProxyJumpTokens(flags.jump); err != nil {
+			return fmt.Errorf("invalid jump host: %w", err)
+		}
+		if _, pErr := ssh.ParseProxyJump(flags.jump); pErr != nil {
+			return fmt.Errorf("invalid jump host: %w", pErr)
+		}
+	}
+	return nil
+}
+
+func applyAddedNodeProxyJump(
+	cmd *cobra.Command,
+	repository *config.Repository,
+	draft *config.Configuration,
+	name string,
+	node, draftNode *models.Node,
+	rawJump string,
+) error {
+	if !cmd.Flags().Changed("jump") && rawJump == "" {
+		return nil
+	}
+	ps, pErr := ssh.ParseProxyJump(rawJump)
+	if pErr != nil {
+		return fmt.Errorf("invalid jump host for node %q: %w", name, pErr)
+	}
+	if ps.Kind() == ssh.ProxyJump {
+		resolvedJump, jErr := config.ResolveProxyJumpChainWithConfig(draft, repository.GetOpenSSHParser(), rawJump)
+		if jErr != nil {
+			return fmt.Errorf("resolve jump host for node %q: %w", name, jErr)
+		}
+		node.ProxyJump = resolvedJump
+		draftNode.ProxyJump = resolvedJump
+		draft.Nodes.Set(name, *draftNode)
+	}
+	return nil
+}
+
+func resolveValidatedAddedIdentity(cfg *config.Configuration, flags *addFlags, password, keyPass string, stdinUsed bool) (models.Identity, string, string, string, error) {
+	if keyPass != "" && flags.keyPath == "" {
+		return models.Identity{}, "", "", "", fmt.Errorf("private-key path is required for a passphrase (--key)")
+	}
+	if flags.keyPath != "" && keyPass == "" && password == "" && !stdinUsed {
+		var err error
+		keyPass, err = utils.PromptPassphraseIfEncryptedKey(flags.keyPath, keyPass)
+		if err != nil {
+			return models.Identity{}, "", "", "", err
+		}
+	}
+	identity, identityRef, password, err := resolveAddedIdentity(cfg, flags, password)
+	if err != nil {
+		return models.Identity{}, "", "", "", err
+	}
+	return identity, identityRef, password, keyPass, nil
+}
+
+func commitAddedNode(cmd *cobra.Command, repository *config.Repository, name string, node models.Node, hostObj models.Host, identity models.Identity, password, keyPass, keyPath string, reuseIdentityTemplate bool) error {
+	if reuseIdentityTemplate {
+		if _, err := repository.CreateNodeContext(cmd.Context(), name, node, hostObj, identity); err != nil {
+			return fmt.Errorf("create node %q failed: %w", name, err)
+		}
+		logger.PrintSuccess(i18n.Tf("node_add_success", map[string]any{"Name": name}))
+		return nil
+	}
+	if password != "" || keyPass != "" {
+		updater := repository.NodeCredentialCreate(name, node, hostObj, identity)
+		write, err := utils.PrepareInventoryCredential(repository, credential.Target{NodeID: name}, identity, password, keyPass, keyPath, updater)
+		if err != nil {
+			return err
+		}
+		defer write.Clear()
+		if err := write.Save(cmd.Context(), ""); err != nil {
+			return err
+		}
+		logger.PrintSuccess(i18n.Tf("node_add_success", map[string]any{"Name": name}))
+		return nil
+	}
+	write, err := utils.PrepareInventoryCredential(repository, credential.Target{NodeID: name}, identity, "", "", keyPath, nil)
 	if err != nil {
 		return err
 	}
@@ -198,11 +312,12 @@ func resolveAddedIdentity(cfg *config.Configuration, flags *addFlags, password s
 	if err != nil {
 		return models.Identity{}, "", "", err
 	}
-	return identity, fmt.Sprintf("%s@%s", identity.User, flags.address), newPassword, nil
+	nodeID := config.FormatNodeID(identity.User, flags.address, flags.port)
+	return identity, config.AllocateNodeIdentityRef(cfg, nodeID, identity.User, flags.address), newPassword, nil
 }
 
 func applyAddTargetArgs(args []string, alias *[]string, address, user *string, port *uint16, portChanged bool) error {
-	if *address != "" && (strings.Contains(*address, "@") || strings.Contains(*address, ":")) {
+	if *address != "" {
 		raw := *address
 		*address = ""
 		if err := mergeTargetAddressSpec(raw, address, user, port, &portChanged); err != nil {
@@ -215,8 +330,11 @@ func applyAddTargetArgs(args []string, alias *[]string, address, user *string, p
 	targetArg := args[0]
 	if len(args) == 2 {
 		posAlias := strings.TrimSpace(args[0])
-		if posAlias == "" || strings.ContainsAny(posAlias, "@:") {
+		if posAlias == "" {
 			return fmt.Errorf("%s", i18n.T("ssh_err_alias_invalid"))
+		}
+		if err := config.ValidateNodeAlias(posAlias); err != nil {
+			return err
 		}
 		if !slices.Contains(*alias, posAlias) {
 			*alias = append(*alias, posAlias)
@@ -226,10 +344,38 @@ func applyAddTargetArgs(args []string, alias *[]string, address, user *string, p
 	return mergeTargetAddressSpec(targetArg, address, user, port, &portChanged)
 }
 
+func validateRawTargetAddressSpec(spec string) (string, error) {
+	for _, r := range spec {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", fmt.Errorf("invalid host address %q: contains invalid control character", spec)
+		}
+	}
+	trimmed := strings.TrimSpace(spec)
+	if trimmed == "" {
+		return "", fmt.Errorf("host address cannot be empty")
+	}
+	if len(trimmed) >= len(config.OpenSSHNodePrefix) && strings.EqualFold(trimmed[:len(config.OpenSSHNodePrefix)], config.OpenSSHNodePrefix) {
+		return "", fmt.Errorf("invalid host address %q: openssh selector cannot be used as a concrete host address", spec)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid host address %q: contains whitespace", spec)
+		}
+	}
+	return trimmed, nil
+}
+
 func mergeTargetAddressSpec(spec string, address, user *string, port *uint16, portChanged *bool) error {
-	posUser, posHost, posPort, err := utils.ParseAddr(spec)
+	trimmed, err := validateRawTargetAddressSpec(spec)
 	if err != nil {
 		return err
+	}
+	posUser, posHost, posPort, err := utils.ParseAddr(trimmed)
+	if err != nil {
+		return err
+	}
+	if err := config.ValidateConcreteHostAddress(posHost); err != nil {
+		return fmt.Errorf("invalid host address %q: %w", spec, err)
 	}
 	if *address != "" && *address != posHost {
 		return fmt.Errorf("conflicting host addresses %q and %q", *address, posHost)
@@ -251,15 +397,6 @@ func mergeTargetAddressSpec(spec string, address, user *string, port *uint16, po
 	return nil
 }
 
-func validateNewNodeAliases(repo *config.Repository, aliases []string) error {
-	for _, alias := range aliases {
-		if existing := repo.FindAlias(alias); existing != "" {
-			return fmt.Errorf("%s", i18n.Tf("alias_err_exists", map[string]any{"Alias": alias, "Node": existing}))
-		}
-	}
-	return nil
-}
-
 // newInventoryIdentity keeps prompted and stdin credentials outside the model.
 func newInventoryIdentity(user, password, keyPath string, skipVerify bool) (models.Identity, string, error) {
 	if user == "" {
@@ -272,7 +409,7 @@ func newInventoryIdentity(user, password, keyPath string, skipVerify bool) (mode
 	identity := models.Identity{User: user}
 	switch {
 	case keyPath != "":
-		identity.KeyPath, identity.AuthType = utils.ToAbsolutePath(keyPath), "key"
+		identity.KeyPath, identity.AuthType = utils.NormalizeIdentityKeyPath(keyPath), "key"
 	case password != "":
 		identity.AuthType = "password"
 	case skipVerify:

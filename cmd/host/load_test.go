@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/wentf9/xops-cli/cmd/utils"
+	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/i18n"
 )
 
@@ -76,5 +78,69 @@ func TestRunInventoryLoad_TemplateExport(t *testing.T) {
 	expectedEn := "host,port,alias,user,password,key,keypass\n"
 	if string(contentEn) != expectedEn {
 		t.Errorf("expected header %q, got %q", expectedEn, string(contentEn))
+	}
+}
+
+func TestPass10_M1_LoadRejectsReservedOpenSSHAliases(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := config.NewRepositoryWithoutOpenSSH(
+		config.NewProviderWithoutOpenSSH(nil).Snapshot(),
+		config.NewDefaultStore(filepath.Join(dir, "xops_config.yaml"), filepath.Join(dir, "xops.key")),
+	)
+	if err != nil {
+		t.Fatalf("NewRepositoryWithoutOpenSSH: %v", err)
+	}
+	for _, badAlias := range []string{"openssh", "OPENSSH", "openssh:prod"} {
+		_, err := prepareImport(repo, utils.HostInfo{
+			Host:  "10.0.0.50",
+			Port:  22,
+			User:  "ops",
+			Alias: badAlias,
+		}, "imported")
+		if err == nil {
+			t.Errorf("prepareImport allowed reserved alias %q", badAlias)
+		}
+	}
+}
+
+func TestRound7_P2_9_HostCommandsRejectOpenSSHSelectorsWhileCSVPreserves(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{"openssh:web", "OPENSSH:prod", "openssh:user@web", "  openssh:web  "} {
+		if _, err := normalizeImportAddress(utils.HostInfo{Host: bad, Port: 22, User: "ops"}); err == nil {
+			t.Errorf("normalizeImportAddress(%q) unexpectedly succeeded", bad)
+		}
+		var addAliases []string
+		addAddr, addUser, addPort := bad, "", uint16(22)
+		if err := applyAddTargetArgs(nil, &addAliases, &addAddr, &addUser, &addPort, false); err == nil {
+			t.Errorf("applyAddTargetArgs(--address %q) unexpectedly succeeded", bad)
+		}
+		addAliases, addAddr, addUser, addPort = nil, "", "", 22
+		if err := applyAddTargetArgs([]string{bad}, &addAliases, &addAddr, &addUser, &addPort, false); err == nil {
+			t.Errorf("applyAddTargetArgs(arg %q) unexpectedly succeeded", bad)
+		}
+		editFlagsVal := &editFlags{address: bad, port: 22}
+		if err := applyEditTargetArgs(nil, editFlagsVal, false); err == nil {
+			t.Errorf("applyEditTargetArgs(--address %q) unexpectedly succeeded", bad)
+		}
+		editFlagsPos := &editFlags{port: 22}
+		if err := applyEditTargetArgs([]string{bad}, editFlagsPos, false); err == nil {
+			t.Errorf("applyEditTargetArgs(arg %q) unexpectedly succeeded", bad)
+		}
+	}
+	var addAliases []string
+	addAddr, addUser, addPort := "", "", uint16(22)
+	if err := applyAddTargetArgs([]string{"user@openssh:web"}, &addAliases, &addAddr, &addUser, &addPort, false); err == nil {
+		t.Errorf("applyAddTargetArgs(user@openssh:web) unexpectedly succeeded")
+	}
+
+	// Ensure utils.ReadCSVFile still permits openssh: rows for exec/scp batch inventory.
+	csvPath := filepath.Join(t.TempDir(), "hosts.csv")
+	if err := os.WriteFile(csvPath, []byte("host,port,alias,user\nopenssh:web,22,,ops\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	rows, err := utils.ReadCSVFile(csvPath)
+	if err != nil || len(rows) != 1 || rows[0].Host != "openssh:web" {
+		t.Fatalf("utils.ReadCSVFile(openssh:web) = (%+v, %v), want preserved openssh:web row", rows, err)
 	}
 }

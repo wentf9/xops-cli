@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/wentf9/xops-cli/cmd/utils"
+	"github.com/wentf9/xops-cli/core/ssh"
 	"github.com/wentf9/xops-cli/pkg/config"
 	"github.com/wentf9/xops-cli/pkg/credential"
 	"github.com/wentf9/xops-cli/pkg/i18n"
@@ -53,13 +54,23 @@ func NewCmdInventoryEdit() *cobra.Command {
 	return cmd
 }
 
-func runInventoryEdit(cmd *cobra.Command, args []string, flags *editFlags, secretInput *utils.InventorySecretInput) error {
+func prepareEditInputs(cmd *cobra.Command, args []string, flags *editFlags, secretInput *utils.InventorySecretInput) error {
+	if err := validateIdentityAliasFlag(cmd, &flags.identityAlias); err != nil {
+		return err
+	}
 	var err error
 	flags.password, flags.keyPass, err = secretInput.Read(cmd)
 	if err != nil {
 		return err
 	}
-	if err := applyEditTargetArgs(args[1:], flags, cmd.Flags().Changed("port")); err != nil {
+	portChanged := cmd.Flags().Changed("port")
+	if err := validateEditPreFlags(cmd, flags, portChanged); err != nil {
+		return err
+	}
+	if err := applyEditTargetArgs(args[1:], flags, portChanged); err != nil {
+		return err
+	}
+	if err := validateEditIdentityTargetUser(cmd, flags); err != nil {
 		return err
 	}
 	if flags.keyPath != "" && flags.keyPass == "" && flags.password == "" && !secretInput.UsesStdin() {
@@ -67,6 +78,13 @@ func runInventoryEdit(cmd *cobra.Command, args []string, flags *editFlags, secre
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func runInventoryEdit(cmd *cobra.Command, args []string, flags *editFlags, secretInput *utils.InventorySecretInput) error {
+	if err := prepareEditInputs(cmd, args, flags, secretInput); err != nil {
+		return err
 	}
 
 	_, repository, _, err := utils.GetConfigStore()
@@ -78,28 +96,172 @@ func runInventoryEdit(cmd *cobra.Command, args []string, flags *editFlags, secre
 	if err != nil {
 		return err
 	}
+	if cmd.Flags().Changed("alias") {
+		if err := validateHostNodeAliases(repository, oldName, flags.alias); err != nil {
+			return err
+		}
+	}
 
-	updated, nameChanged := applyNodeUpdates(cmd, repository, oldName, &host, &identity, &node, flags)
-	if flags.identityAlias != "" {
-		tpl, ok := view.Configuration.Identities.Get(flags.identityAlias)
-		if !ok {
-			return fmt.Errorf("认证模板 %s 不存在", flags.identityAlias)
-		}
-		if node.IdentityRef != flags.identityAlias {
-			if identity.User != tpl.User {
-				nameChanged = true
-			}
-			node.IdentityRef = flags.identityAlias
-			identity = tpl
-			updated = true
-		}
+	origNode, origHost, origIdentity := node, host, identity
+	updated, nameChanged := applyNodeUpdates(cmd, &host, &identity, &node, flags)
+	if err := applyEditedIdentityTemplate(view, flags.identityAlias, &node, &identity, &updated, &nameChanged); err != nil {
+		return err
 	}
 
 	newName, err := validateEditedNodeName(repository, oldName, nameChanged, identity.User, host.Address, host.Port)
 	if err != nil {
 		return err
 	}
+	if cmd.Flags().Changed("jump") {
+		if err := applyEditedProxyJump(repository, oldName, newName, &node, host, identity, flags.jump); err != nil {
+			return err
+		}
+	}
+	if err := validateEditedNodeJumpCycles(repository, oldName, newName, origNode, origHost, origIdentity, node, host, identity, updated || nameChanged); err != nil {
+		return err
+	}
 	return commitEditedNode(cmd, repository, view.NodeRefs[oldName], oldName, newName, node, host, identity, flags, updated)
+}
+
+func validateEditedNodeJumpCycles(
+	repository *config.Repository,
+	oldName, newName string,
+	origNode models.Node,
+	origHost models.Host,
+	origIdentity models.Identity,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+	changed bool,
+) error {
+	if !changed || !config.NodeJumpRoutingChanged(oldName, origNode, origHost, origIdentity, newName, node, host, identity) {
+		return nil
+	}
+	draft := buildEditedNodeDraft(repository, oldName, newName, node, host, identity)
+	if err := config.ValidateSavedNodeJumpCycleWithOpenSSH(draft, repository.GetOpenSSHParser(), newName); err != nil {
+		return fmt.Errorf("validate node %q failed: %w", newName, err)
+	}
+	return nil
+}
+
+func validateEditPreFlags(cmd *cobra.Command, flags *editFlags, portChanged bool) error {
+	if err := validateIdentityAliasFlag(cmd, &flags.identityAlias); err != nil {
+		return err
+	}
+	if portChanged && flags.port == 0 {
+		return fmt.Errorf("%s", i18n.T("scp_err_port_zero"))
+	}
+	if cmd.Flags().Changed("jump") && flags.jump != "" {
+		if err := config.ValidateRawProxyJumpTokens(flags.jump); err != nil {
+			return fmt.Errorf("invalid jump host: %w", err)
+		}
+		if _, pErr := ssh.ParseProxyJump(flags.jump); pErr != nil {
+			return fmt.Errorf("invalid jump host: %w", pErr)
+		}
+	}
+	return nil
+}
+
+func isEditedRefSharedWithOtherNode(cfg *config.Configuration, excludeNodeID string, getRef func(models.Node) string, ref string) bool {
+	if cfg == nil || cfg.Nodes == nil || ref == "" {
+		return false
+	}
+	for _, nid := range cfg.Nodes.Keys() {
+		if nid == excludeNodeID {
+			continue
+		}
+		if n, ok := cfg.Nodes.Get(nid); ok && getRef(n) == ref {
+			return true
+		}
+	}
+	return false
+}
+
+func buildEditedNodeDraft(
+	repository *config.Repository,
+	oldName, newName string,
+	node models.Node,
+	host models.Host,
+	identity models.Identity,
+) *config.Configuration {
+	draft := repository.Snapshot()
+	draftNode := node
+	draftHost := host
+	hostRef := draftNode.HostRef
+	if hostRef == "" || isEditedRefSharedWithOtherNode(draft, oldName, func(n models.Node) string { return n.HostRef }, hostRef) {
+		hostRef = "__edit_host__" + newName
+		draftNode.HostRef = hostRef
+		draftHost.Alias = nil
+	}
+	identRef := draftNode.IdentityRef
+	if identRef == "" || isEditedRefSharedWithOtherNode(draft, oldName, func(n models.Node) string { return n.IdentityRef }, identRef) {
+		identRef = "__edit_ident__" + newName
+		draftNode.IdentityRef = identRef
+	}
+	draft.Hosts.Set(hostRef, draftHost)
+	draft.Identities.Set(identRef, identity)
+	if oldName != newName {
+		draft.Nodes.Remove(oldName)
+	}
+	draft.Nodes.Set(newName, draftNode)
+	return draft
+}
+
+func applyEditedProxyJump(
+	repository *config.Repository,
+	oldName, newName string,
+	node *models.Node,
+	host models.Host,
+	identity models.Identity,
+	rawJump string,
+) error {
+	if rawJump == "" {
+		node.ProxyJump = ""
+		return nil
+	}
+	if err := config.ValidateRawProxyJumpTokens(rawJump); err != nil {
+		return fmt.Errorf("invalid jump host for node %q: %w", newName, err)
+	}
+	ps, pErr := ssh.ParseProxyJump(rawJump)
+	if pErr != nil {
+		return fmt.Errorf("invalid jump host for node %q: %w", newName, pErr)
+	}
+	if ps.Kind() != ssh.ProxyJump {
+		node.ProxyJump = ""
+		return nil
+	}
+	draft := buildEditedNodeDraft(repository, oldName, newName, *node, host, identity)
+	resolvedJump, err := config.ResolveProxyJumpChainWithConfig(draft, repository.GetOpenSSHParser(), rawJump)
+	if err != nil {
+		return fmt.Errorf("resolve jump host for node %q: %w", newName, err)
+	}
+	node.ProxyJump = resolvedJump
+	return nil
+}
+
+func applyEditedIdentityTemplate(
+	view config.ConfigView,
+	identityAlias string,
+	node *models.Node,
+	identity *models.Identity,
+	updated, nameChanged *bool,
+) error {
+	if identityAlias == "" {
+		return nil
+	}
+	tpl, ok := view.Configuration.Identities.Get(identityAlias)
+	if !ok {
+		return fmt.Errorf("认证模板 %s 不存在", identityAlias)
+	}
+	if node.IdentityRef != identityAlias {
+		if identity.User != tpl.User {
+			*nameChanged = true
+		}
+		node.IdentityRef = identityAlias
+		*identity = tpl
+		*updated = true
+	}
+	return nil
 }
 
 func resolveNodeForEdit(repository *config.Repository, view config.ConfigView, query string) (string, models.Node, models.Host, models.Identity, error) {
@@ -160,8 +322,15 @@ func commitEditedNode(cmd *cobra.Command, repository *config.Repository, ref con
 	return nil
 }
 
+func validateEditIdentityTargetUser(cmd *cobra.Command, flags *editFlags) error {
+	if (cmd.Flags().Changed("identity") || flags.identityAlias != "") && flags.user != "" {
+		return fmt.Errorf("cannot specify user %q in target address when --identity (-I) is set", flags.user)
+	}
+	return nil
+}
+
 func applyEditTargetArgs(extraArgs []string, flags *editFlags, portChanged bool) error {
-	if flags.address != "" && (strings.Contains(flags.address, "@") || strings.Contains(flags.address, ":")) {
+	if flags.address != "" {
 		raw := flags.address
 		flags.address = ""
 		if err := mergeTargetAddressSpec(raw, &flags.address, &flags.user, &flags.port, &portChanged); err != nil {
@@ -178,7 +347,19 @@ type aliasResolver interface {
 	FindAlias(string) string
 }
 
-func applyNodeUpdates(cmd *cobra.Command, provider aliasResolver, oldName string, host *models.Host, identity *models.Identity, node *models.Node, flags *editFlags) (updated, nameChanged bool) {
+func validateHostNodeAliases(provider aliasResolver, selfNodeID string, aliases []string) error {
+	for _, a := range aliases {
+		if err := config.ValidateNodeAlias(a); err != nil {
+			return err
+		}
+		if existingNode := provider.FindAlias(a); existingNode != "" && existingNode != selfNodeID {
+			return fmt.Errorf("%s", i18n.Tf("alias_err_exists", map[string]any{"Alias": a, "Node": existingNode}))
+		}
+	}
+	return nil
+}
+
+func applyNodeUpdates(cmd *cobra.Command, host *models.Host, identity *models.Identity, node *models.Node, flags *editFlags) (updated, nameChanged bool) {
 	if flags.address != "" {
 		host.Address, updated, nameChanged = flags.address, true, true
 	}
@@ -190,16 +371,15 @@ func applyNodeUpdates(cmd *cobra.Command, provider aliasResolver, oldName string
 	}
 	// Secret replacements commit authentication metadata with the new ref.
 	if flags.keyPath != "" && flags.keyPass == "" && flags.password == "" {
-		identity.KeyPath, identity.AuthType, updated = utils.ToAbsolutePath(flags.keyPath), "key", true
+		identity.KeyPath = utils.NormalizeIdentityKeyPath(flags.keyPath)
+		if !config.IsHybridAuthType(identity.AuthType) {
+			identity.AuthType = "key"
+		}
+		updated = true
 	}
 
 	if cmd.Flags().Changed("alias") {
-		for _, a := range flags.alias {
-			if existingNode := provider.FindAlias(a); existingNode != "" && existingNode != oldName {
-				continue
-			}
-		}
-		node.Alias, updated = flags.alias, true
+		node.Alias, updated = slices.Clone(flags.alias), true
 	}
 	if cmd.Flags().Changed("jump") {
 		node.ProxyJump, updated = flags.jump, true
