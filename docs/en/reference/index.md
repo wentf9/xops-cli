@@ -262,7 +262,7 @@ xops self-update ...   # Alias for upgrade; accepts only --lang/--color/--json/-
   - `--force`: Re-install even when already at the target version, allow upgrading a `dev` / `-dirty` build without `--version`, or confirm replacement of an unmanaged `unknown`-channel binary; **still strictly refuses package-manager-managed binaries**.
 - **Channel Guardrail & Atomic Replacement**:
   - In-place replacement upgrades the main `xops` binary only and applies by default to script installations (determined from `~/.xops/install-receipt.json`, the resolved physical executable path, and `/usr/share/xops/install-channel`; an unmanaged `unknown`-channel binary requires explicit `--force` confirmation).
-  - When **Homebrew, Scoop, Chocolatey, APT, RPM, APK, AUR, Winget, Nix, or FreeBSD `pkg`** is detected, non-`--check` upgrades refuse to overwrite (exit code `1`) and print the package-manager upgrade command.
+  - When **Homebrew, Scoop, Chocolatey, APT, RPM, APK, Winget, Nix, or FreeBSD `pkg`** is detected, non-`--check` upgrades refuse to overwrite (exit code `1`) and print the package-manager upgrade command.
   - Requests enforce HTTPS (TLS >= 1.2, stripping `Authorization` on cross-host redirects; supports `GITHUB_TOKEN`/`GH_TOKEN`) with mandatory SHA-256 and single-entry archive verification.
   - The archive is staged in the same directory, pre-checked with `<staged> version --json`, guarded by a non-blocking lock (`~/.xops/run/upgrade.lock`), and swapped atomically (atomic `rename` on Unix; rename-aside `.xops.exe.<rand>.old` with automatic rollback on Windows).
   - Normal commands never check the network; `upgrade` is never exposed over MCP.
@@ -271,7 +271,7 @@ xops self-update ...   # Alias for upgrade; accepts only --lang/--color/--json/-
 | Field | Type | Description |
 | --- | --- | --- |
 | `action` | `string` | Outcome action: `check` \| `up_to_date` \| `upgraded` \| `managed_externally` |
-| `channel` | `string` | Detected install channel: `script` \| `homebrew` \| `scoop` \| `chocolatey` \| `apt` \| `rpm` \| `apk` \| `aur` \| `winget` \| `nix` \| `pkg` \| `unknown` |
+| `channel` | `string` | Detected install channel: `script` \| `homebrew` \| `scoop` \| `chocolatey` \| `apt` \| `rpm` \| `apk` \| `winget` \| `nix` \| `pkg` \| `unknown` |
 | `current_version` | `string` | Version of the running `xops` binary |
 | `target_version` | `string` | Resolved target release tag |
 | `update_available` | `bool` | Whether a newer release is available |

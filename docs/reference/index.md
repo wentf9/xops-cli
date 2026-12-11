@@ -262,7 +262,7 @@ xops self-update ...   # upgrade 别名；仅接受 --lang/--color/--json/-h/--h
   - `--force`：在已是目标版本时强制重装、允许 `dev` / `-dirty` 开发构建在不传 `--version` 时升级，或确认替换非包管理器托管的 `unknown` 渠道二进制；**仍严格拒绝覆盖包管理器托管的二进制**。
 - **安装渠道护栏与安全替换**：
   - 仅原地升级主程序 `xops`，默认仅对安装脚本安装的二进制执行原地替换（依据 `~/.xops/install-receipt.json`、运行时物理路径与 `/usr/share/xops/install-channel` 判定；非包管理器托管的 `unknown` 渠道需显式传 `--force` 确认）。
-  - 检测到 **Homebrew / Scoop / Chocolatey / APT / RPM / APK / AUR / Winget / Nix / FreeBSD `pkg`** 时，非 `--check` 升级拒绝覆盖（退出码 `1`）并输出对应的包管理器升级命令。
+  - 检测到 **Homebrew / Scoop / Chocolatey / APT / RPM / APK / Winget / Nix / FreeBSD `pkg`** 时，非 `--check` 升级拒绝覆盖（退出码 `1`）并输出对应的包管理器升级命令。
   - 全程强制 HTTPS（TLS >= 1.2，跨主机重定向自动剥离 `Authorization`，支持 `GITHUB_TOKEN`/`GH_TOKEN`），强制校验 SHA-256 与单条目归档完整性。
   - 在同目录写入临时文件并预检 `<staged> version --json`，经 `~/.xops/run/upgrade.lock` 防并发重入后执行原子替换（Unix 原子 `rename`；Windows 将运行中映像改名为 `.xops.exe.<rand>.old` 并在失败时自动回滚）。
   - 常规命令不联网；`upgrade` 不暴露给 MCP 服务端。
@@ -271,7 +271,7 @@ xops self-update ...   # upgrade 别名；仅接受 --lang/--color/--json/-h/--h
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `action` | `string` | 本次结果动作：`check` \| `up_to_date` \| `upgraded` \| `managed_externally` |
-| `channel` | `string` | 识别出的安装渠道：`script` \| `homebrew` \| `scoop` \| `chocolatey` \| `apt` \| `rpm` \| `apk` \| `aur` \| `winget` \| `nix` \| `pkg` \| `unknown` |
+| `channel` | `string` | 识别出的安装渠道：`script` \| `homebrew` \| `scoop` \| `chocolatey` \| `apt` \| `rpm` \| `apk` \| `winget` \| `nix` \| `pkg` \| `unknown` |
 | `current_version` | `string` | 当前可执行文件版本 |
 | `target_version` | `string` | 解析后的目标 Release 版本标签 |
 | `update_available` | `bool` | 是否存在更新版本 |

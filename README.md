@@ -50,14 +50,11 @@ irm https://raw.githubusercontent.com/wentf9/xops-cli/master/install.ps1 | iex
 ```
 
 <details>
-<summary>其他安装方式（APT / DNF / APK / AUR / Scoop）、升级与源码编译</summary>
+<summary>其他安装方式（APT / DNF / APK / Scoop）、升级与源码编译</summary>
 
 #### 系统包管理器
 
 ```bash
-# Arch Linux (AUR)
-yay -S xops-bin   # 或 paru -S xops-bin
-
 # Debian / Ubuntu (APT)
 sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL https://wentf9.github.io/xops-packages/gpg.key | sudo gpg --yes --dearmor -o /etc/apt/keyrings/xops-archive-keyring.gpg
@@ -88,7 +85,7 @@ xops upgrade --check   # 只读检查新版本（所有安装渠道可用）
 xops upgrade           # 脚本安装可执行 SHA-256 校验与原子原地升级
 ```
 
-若二进制由 Homebrew / Scoop / APT / RPM / APK / AUR / Winget / Nix / `pkg` 等包管理器安装，`xops upgrade` 会拒绝覆盖并提示对应包管理器的升级命令。常规命令不联网。更多下载方式见 [安装与快速开始](docs/guide/getting-started.md) 和 [GitHub Releases](https://github.com/wentf9/xops-cli/releases)。
+若二进制由 Homebrew / Scoop / APT / RPM / APK / Winget / Nix / `pkg` 等包管理器安装，`xops upgrade` 会拒绝覆盖并提示对应包管理器的升级命令。常规命令不联网。更多下载方式见 [安装与快速开始](docs/guide/getting-started.md) 和 [GitHub Releases](https://github.com/wentf9/xops-cli/releases)。
 
 #### 源码编译（需要 Go 1.27+）
 
