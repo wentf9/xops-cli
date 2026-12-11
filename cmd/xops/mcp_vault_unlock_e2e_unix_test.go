@@ -239,7 +239,7 @@ func assertMCPStdioControllingTTYUnlockE2E(t *testing.T, binPath, python3Bin str
 	writeMCPPassphraseSSHConfig(t, iso.homeDir, iso.xopsHome, srv, "")
 
 	const pyScript = `
-import fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+import fcntl, json, os, pty, select, struct, subprocess, sys, termios, threading, time
 
 master_pass = sys.argv[1]
 rpc_payload = sys.argv[2]
@@ -262,26 +262,38 @@ proc = subprocess.Popen(
 )
 
 tty_buf = bytearray()
-sent = False
+prompt_sent = threading.Event()
+stop_drain = threading.Event()
+
+# Keep draining PTY master while proc.communicate runs: BSD kernels (macOS/FreeBSD)
+# block in TIOCSETAW (ttydrain) when restoring termios until master reads the trailing newline.
+def drain_master():
+    sent = False
+    while not stop_drain.is_set():
+        r, _, _ = select.select([master], [], [], 0.05)
+        if master in r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            tty_buf.extend(chunk)
+            if not sent and "Enter master passphrase for vault offline:" in tty_buf.decode("utf-8", errors="replace"):
+                os.write(master, (master_pass + "\n").encode("utf-8"))
+                sent = True
+                prompt_sent.set()
+
+drainer = threading.Thread(target=drain_master, daemon=True)
+drainer.start()
+
 deadline = time.monotonic() + 20.0
-while not sent and time.monotonic() < deadline:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if master in r:
-        try:
-            chunk = os.read(master, 4096)
-        except OSError:
-            time.sleep(0.02)
-            continue
-        if not chunk:
-            break
-        tty_buf.extend(chunk)
-        if "Enter master passphrase for vault offline:" in tty_buf.decode("utf-8", errors="replace"):
-            os.write(master, (master_pass + "\n").encode("utf-8"))
-            sent = True
-    if proc.poll() is not None:
-        break
+while not prompt_sent.is_set() and proc.poll() is None and time.monotonic() < deadline:
+    prompt_sent.wait(0.05)
 
 out_bytes, err_bytes = proc.communicate(input=rpc_payload.encode("utf-8"), timeout=20)
+stop_drain.set()
+drainer.join(timeout=2.0)
 os.close(slave)
 os.close(master)
 res = {

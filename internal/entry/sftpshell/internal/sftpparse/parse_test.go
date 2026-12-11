@@ -311,15 +311,21 @@ func assertWriteShortClustersAndLocalPathFlavor(t *testing.T, errSyntax error) {
 	if err != nil {
 		t.Fatalf("ParseLocalDir(.): %v", err)
 	}
-	rebuilt, err := sftpparse.RebuildLocalDir(dotDir, []string{"a:b", "sub"})
-	if err != nil || rebuilt.String() != "./a:b/sub" || !slices.Equal(sftpparse.LocalDirSegments(rebuilt), []string{"a:b", "sub"}) {
-		t.Fatalf("RebuildLocalDir/LocalDirSegments(./a:b/sub) 失配: rebuilt=%v segs=%v err=%v", rebuilt, sftpparse.LocalDirSegments(rebuilt), err)
+	rebuiltCommon, err := sftpparse.RebuildLocalDir(dotDir, []string{"alpha", "sub"})
+	if err != nil || rebuiltCommon.String() != "alpha/sub" || !slices.Equal(sftpparse.LocalDirSegments(rebuiltCommon), []string{"alpha", "sub"}) {
+		t.Fatalf("RebuildLocalDir/LocalDirSegments(alpha/sub) 失配: rebuilt=%v segs=%v err=%v", rebuiltCommon, sftpparse.LocalDirSegments(rebuiltCommon), err)
 	}
 
 	if runtime.GOOS != "windows" {
+		rebuilt, rErr := sftpparse.RebuildLocalDir(dotDir, []string{"a:b", "sub"})
+		if rErr != nil || rebuilt.String() != "./a:b/sub" || !slices.Equal(sftpparse.LocalDirSegments(rebuilt), []string{"a:b", "sub"}) {
+			t.Fatalf("RebuildLocalDir/LocalDirSegments(./a:b/sub) 失配: rebuilt=%v segs=%v err=%v", rebuilt, sftpparse.LocalDirSegments(rebuilt), rErr)
+		}
 		segs, wErr := sftpparse.WalkContainedRelSegments(nil, "sub/sddm-:0-geZqbR/CON", errSyntax)
 		if wErr != nil || !slices.Equal(segs, []string{"sub", "sddm-:0-geZqbR", "CON"}) {
 			t.Fatalf("Unix WalkContainedRelSegments(POSIX names) = (%v, %v)", segs, wErr)
 		}
+	} else if _, rErr := sftpparse.RebuildLocalDir(dotDir, []string{"a:b", "sub"}); !errors.Is(rErr, pathalg.ErrInvalidLocalDir) {
+		t.Fatalf("Windows RebuildLocalDir(./a:b/sub) 期望 ErrInvalidLocalDir，实际=%v", rErr)
 	}
 }
