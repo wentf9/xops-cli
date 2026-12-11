@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,8 +32,9 @@ import (
 )
 
 type rotatableHostSigner struct {
-	mu     sync.Mutex
-	signer ssh.Signer
+	mu        sync.Mutex
+	signer    ssh.Signer
+	signCalls atomic.Int64
 }
 
 func (r *rotatableHostSigner) current() ssh.Signer {
@@ -47,11 +49,15 @@ func (r *rotatableHostSigner) swap(next ssh.Signer) {
 	r.mu.Unlock()
 }
 
+func (r *rotatableHostSigner) signCount() int64 { return r.signCalls.Load() }
+
 func (r *rotatableHostSigner) PublicKey() ssh.PublicKey { return r.current().PublicKey() }
 func (r *rotatableHostSigner) Sign(rnd io.Reader, data []byte) (*ssh.Signature, error) {
+	r.signCalls.Add(1)
 	return r.current().Sign(rnd, data)
 }
 func (r *rotatableHostSigner) SignWithAlgorithm(rnd io.Reader, data []byte, algo string) (*ssh.Signature, error) {
+	r.signCalls.Add(1)
 	cur := r.current()
 	if as, ok := cur.(ssh.AlgorithmSigner); ok && algo != "" {
 		return as.SignWithAlgorithm(rnd, data, algo)
@@ -132,6 +138,8 @@ func runRekeySuccessCase(t *testing.T, ctx context.Context, ep netaddr.Endpoint,
 	t.Helper()
 	db, _ := newRealKnownHostsDB(t)
 	srv, srvPub := newLoopbackSSHSpec(t)
+	rot := &rotatableHostSigner{signer: srv.hostSigner}
+	srv.hostSigner = rot
 	srv.rekeyThreshold = 1024
 	srv.authorizedPubs = []ssh.PublicKey{clientSigner.PublicKey()}
 	srv.echoTargets["10.0.0.1:8080"] = true
@@ -150,14 +158,14 @@ func runRekeySuccessCase(t *testing.T, ctx context.Context, ep netaddr.Endpoint,
 	}
 	defer func() { _ = tc.Close() }()
 
-	assertEchoAcrossRekey(t, ctx, tc, spy)
+	assertEchoAcrossRekey(t, ctx, tc, rot)
 	if !tc.IsAlive() {
 		t.Fatal("正常密钥重协商后 TransportConn 必须保持存活")
 	}
-	assertSpySawValidRekey(t, spy)
+	assertSpySawValidRekey(t, spy, rot)
 }
 
-func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.TransportConn, spy *spyHostTrust) {
+func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.TransportConn, rot *rotatableHostSigner) {
 	t.Helper()
 	targetHP, _ := netaddr.ParseHostPort("10.0.0.1:8080")
 	conn, err := tc.DialTCP(ctx, targetHP)
@@ -180,7 +188,7 @@ func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.Transport
 		if !bytes.Equal(reply, chunk) {
 			t.Fatalf("echo mismatch at round %d", i)
 		}
-		if spy.callCount() >= 2 {
+		if rot.signCount() >= 2 {
 			postRekeyEchoes++
 			if postRekeyEchoes >= 2 {
 				return
@@ -189,14 +197,17 @@ func assertEchoAcrossRekey(t *testing.T, ctx context.Context, tc ports.Transport
 	}
 }
 
-func assertSpySawValidRekey(t *testing.T, spy *spyHostTrust) {
+func assertSpySawValidRekey(t *testing.T, spy *spyHostTrust, rot *rotatableHostSigner) {
 	t.Helper()
-	if spy.callCount() < 2 {
-		t.Fatalf("应已触发至少 1 次重协商主机密钥核验（总计 >=2 次），实际 %d 次", spy.callCount())
+	if rot.signCount() < 2 {
+		t.Fatalf("应已触发至少 1 次真实 KEXINIT 密钥重协商（服务端签名 >=2 次），实际 %d 次", rot.signCount())
+	}
+	if spy.callCount() < 1 {
+		t.Fatalf("初始握手必须触发 VerifyHostKey，实际 %d 次", spy.callCount())
 	}
 	spy.mu.Lock()
 	sawCanceled := spy.sawCanceledPost
-	postHadDL := len(spy.hadDeadline) >= 2 && spy.hadDeadline[1]
+	postHadDL := len(spy.hadDeadline) < 2 || spy.hadDeadline[1]
 	spy.mu.Unlock()
 	if sawCanceled {
 		t.Fatal("重协商阶段 VerifyHostKey 收到已取消上下文（仍残留绑定握手 hsCtx）")

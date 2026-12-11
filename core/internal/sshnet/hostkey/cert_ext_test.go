@@ -110,10 +110,13 @@ func TestKnownHostsDB_HostCertificatesAndRevokedTriCheck(t *testing.T) {
 	if chk := verifyKey(t, db, "app.ca.example.test", pubInfoFromSSHKey(t, validCert)); !chk.IsTrusted() {
 		t.Fatalf("合法 @cert-authority 主机证书应受信任，实际 %s (%s)", chk.Status(), chk.Reason())
 	}
-	wildcardPrincipalCert := signTestCert(t, ca, hostKey.PublicKey(), ssh.HostCert, nil, after, before, nil)
-	if chk := verifyKey(t, db, "db.ca.example.test", pubInfoFromSSHKey(t, wildcardPrincipalCert)); !chk.IsTrusted() {
-		t.Fatalf("空 ValidPrincipals 主机证书由 @cert-authority 模式授权应受信任，实际 %s (%s)", chk.Status(), chk.Reason())
+	multiPrincipalCert := signTestCert(t, ca, hostKey.PublicKey(), ssh.HostCert, []string{"db.ca.example.test", "cache.ca.example.test"}, after, before, nil)
+	if chk := verifyKey(t, db, "db.ca.example.test", pubInfoFromSSHKey(t, multiPrincipalCert)); !chk.IsTrusted() {
+		t.Fatalf("多 principal @cert-authority 主机证书应受信任，实际 %s (%s)", chk.Status(), chk.Reason())
 	}
+	emptyPrincipalCert := *validCert
+	emptyPrincipalCert.ValidPrincipals = nil
+	assertCertNotTrusted(t, db, "db.ca.example.test", &emptyPrincipalCert, ports.HostTrustMismatch)
 	algos, err := db.PreferredAlgorithms(context.Background(), tck.MustEndpoint(t, "app.ca.example.test", 22), option.UnsetKnownHostsList())
 	if err != nil || !slices.Contains(algos, ssh.CertAlgoED25519v01) {
 		t.Fatalf("PreferredAlgorithms 应包含主机证书算法，实际 %v err=%v", algos, err)
