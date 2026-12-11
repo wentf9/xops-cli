@@ -1,0 +1,181 @@
+package sumexhaust
+
+import (
+	"go/types"
+
+	"github.com/wentf9/xops-cli/tools/xopsvet/internal/vetutil"
+)
+
+func instantiateVariant(candNamed, ifaceNamed *types.Named) types.Type {
+	tp := candNamed.TypeParams()
+	if tp == nil || tp.Len() == 0 || ifaceNamed == nil || ifaceNamed.TypeArgs() == nil || ifaceNamed.TypeArgs().Len() != tp.Len() {
+		return candNamed
+	}
+	args := make([]types.Type, tp.Len())
+	for i := range args {
+		args[i] = ifaceNamed.TypeArgs().At(i)
+	}
+	if inst, err := types.Instantiate(nil, candNamed, args, true); err == nil {
+		return inst
+	}
+	return nil
+}
+
+func checkVariantImplements(cand types.Type, iface *types.Interface) (bool, bool) {
+	if candNamed, isUninst := isUninstantiatedGenericNamed(cand); isUninst {
+		if methodSetImplementsGeneric(types.NewMethodSet(candNamed), iface) {
+			return true, true
+		}
+		return false, methodSetImplementsGeneric(types.NewMethodSet(types.NewPointer(candNamed)), iface)
+	}
+	return types.Implements(cand, iface), types.Implements(types.NewPointer(cand), iface)
+}
+
+func isUninstantiatedGenericNamed(t types.Type) (*types.Named, bool) {
+	named, ok := t.(*types.Named)
+	if !ok || named == nil {
+		return nil, false
+	}
+	tp, ta := named.TypeParams(), named.TypeArgs()
+	return named, tp != nil && tp.Len() > 0 && (ta == nil || ta.Len() == 0)
+}
+
+func methodSetImplementsGeneric(ms *types.MethodSet, iface *types.Interface) bool {
+	if ms == nil || iface == nil {
+		return false
+	}
+	for i := range iface.NumMethods() {
+		im := iface.Method(i)
+		sel := ms.Lookup(im.Pkg(), im.Name())
+		if sel == nil {
+			return false
+		}
+		if fn, ok := sel.Obj().(*types.Func); !ok || !compatibleSignatureTypes(fn.Signature(), im.Signature(), make(map[typePair]bool)) {
+			return false
+		}
+	}
+	return true
+}
+
+type typePair struct{ a, b types.Type }
+
+func compatibleSignatureTypes(fnSig, imSig *types.Signature, seen map[typePair]bool) bool {
+	return fnSig != nil && imSig != nil && fnSig.Variadic() == imSig.Variadic() &&
+		compatibleTupleTypesSeen(fnSig.Params(), imSig.Params(), seen) &&
+		compatibleTupleTypesSeen(fnSig.Results(), imSig.Results(), seen)
+}
+
+func compatibleTupleTypesSeen(fnTup, imTup *types.Tuple, seen map[typePair]bool) bool {
+	if fnTup.Len() != imTup.Len() {
+		return false
+	}
+	for i := range fnTup.Len() {
+		if !compatibleSingleTypeSeen(fnTup.At(i).Type(), imTup.At(i).Type(), seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func compatibleSingleTypeSeen(fnType, imType types.Type, seen map[typePair]bool) bool {
+	fnU, imU := types.Unalias(fnType), types.Unalias(imType)
+	if pair := (typePair{fnU, imU}); seen[pair] {
+		return true
+	} else {
+		seen[pair] = true
+	}
+	if !vetutil.HasTypeParam(fnU) && !vetutil.HasTypeParam(imU) {
+		return types.Identical(fnU, imU)
+	}
+	if tp, ok := fnU.(*types.TypeParam); ok {
+		if vetutil.HasTypeParam(imU) || imU == types.Typ[types.Invalid] {
+			return true
+		}
+		constraint, isIface := tp.Constraint().Underlying().(*types.Interface)
+		return !isIface || types.Satisfies(imU, constraint)
+	}
+	if _, ok := imU.(*types.TypeParam); ok {
+		return true
+	}
+	return compatibleCompoundType(fnU, imU, seen)
+}
+
+func compatibleCompoundType(fnU, imU types.Type, seen map[typePair]bool) bool {
+	switch fv := fnU.(type) {
+	case *types.Slice:
+		iv, ok := imU.(*types.Slice)
+		return ok && compatibleSingleTypeSeen(fv.Elem(), iv.Elem(), seen)
+	case *types.Pointer:
+		iv, ok := imU.(*types.Pointer)
+		return ok && compatibleSingleTypeSeen(fv.Elem(), iv.Elem(), seen)
+	case *types.Array:
+		iv, ok := imU.(*types.Array)
+		return ok && fv.Len() == iv.Len() && compatibleSingleTypeSeen(fv.Elem(), iv.Elem(), seen)
+	case *types.Chan:
+		iv, ok := imU.(*types.Chan)
+		return ok && fv.Dir() == iv.Dir() && compatibleSingleTypeSeen(fv.Elem(), iv.Elem(), seen)
+	case *types.Map:
+		iv, ok := imU.(*types.Map)
+		return ok && compatibleSingleTypeSeen(fv.Key(), iv.Key(), seen) && compatibleSingleTypeSeen(fv.Elem(), iv.Elem(), seen)
+	case *types.Named:
+		iv, ok := imU.(*types.Named)
+		return ok && compatibleNamedTypeArgs(fv, iv, seen)
+	case *types.Signature:
+		iv, ok := imU.(*types.Signature)
+		return ok && compatibleSignatureTypes(fv, iv, seen)
+	case *types.Struct:
+		iv, ok := imU.(*types.Struct)
+		return ok && compatibleStructTypes(fv, iv, seen)
+	case *types.Interface:
+		iv, ok := imU.(*types.Interface)
+		return ok && compatibleInterfaceTypes(fv, iv, seen)
+	default:
+		return false
+	}
+}
+
+func compatibleStructTypes(fnSt, imSt *types.Struct, seen map[typePair]bool) bool {
+	if fnSt == nil || imSt == nil || fnSt.NumFields() != imSt.NumFields() {
+		return false
+	}
+	for i := range fnSt.NumFields() {
+		ff, imf := fnSt.Field(i), imSt.Field(i)
+		if ff.Name() != imf.Name() || ff.Embedded() != imf.Embedded() || fnSt.Tag(i) != imSt.Tag(i) ||
+			!compatibleSingleTypeSeen(ff.Type(), imf.Type(), seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func compatibleInterfaceTypes(fnIface, imIface *types.Interface, seen map[typePair]bool) bool {
+	if fnIface == nil || imIface == nil || fnIface.IsComparable() != imIface.IsComparable() || fnIface.NumMethods() != imIface.NumMethods() {
+		return false
+	}
+	for i := range fnIface.NumMethods() {
+		fm, imm := fnIface.Method(i), imIface.Method(i)
+		if fm == nil || imm == nil || fm.Id() != imm.Id() || !compatibleSignatureTypes(fm.Signature(), imm.Signature(), seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func compatibleNamedTypeArgs(fnNamed, imNamed *types.Named, seen map[typePair]bool) bool {
+	if fnNamed.Origin() == nil || fnNamed.Origin() != imNamed.Origin() {
+		return false
+	}
+	fnArgs, imArgs := fnNamed.TypeArgs(), imNamed.TypeArgs()
+	if fnArgs == nil && imArgs == nil {
+		return true
+	}
+	if fnArgs == nil || imArgs == nil || fnArgs.Len() != imArgs.Len() {
+		return false
+	}
+	for i := range fnArgs.Len() {
+		if !compatibleSingleTypeSeen(fnArgs.At(i), imArgs.At(i), seen) {
+			return false
+		}
+	}
+	return true
+}
