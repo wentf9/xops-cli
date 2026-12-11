@@ -1,0 +1,17 @@
+# Synthetic legacy Schema v1 fixture (zero real secrets; intentionally omits schema_version)
+hosts:
+  legacy-v1-host:
+    address: 192.0.2.10
+    port: 22
+
+identities:
+  legacy-v1-id:
+    user: deploy
+    auth_type: key
+    key_path: ~/.ssh/id_ed25519
+
+nodes:
+  legacy-v1-node:
+    host_ref: legacy-v1-host
+    identity_ref: legacy-v1-id
+    sudo_mode: sudo

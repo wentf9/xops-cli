@@ -1,0 +1,73 @@
+# Synthetic legacy Schema v2 fixture for offline key-file vault migration E2E.
+# Zero real secrets; paired with synthetic 32-byte credentials.key and binary credentials/.
+schema_version: 2
+
+credential:
+  default_store: offline
+  remember_prompted: ask
+  stores:
+    offline:
+      type: encrypted-file
+      path: credentials
+      unlock: key-file
+      key_file: credentials.key
+      unlock_idle_ttl: 10m
+      prompt_timeout: 30s
+      unlock_timeout: 15s
+
+hosts:
+  web_host:
+    alias:
+      - web-a
+      - web-primary
+    address: 192.0.2.10
+    port: 2222
+  bastion_host:
+    address: 192.0.2.1
+    port: 22
+
+identities:
+  ops_login:
+    user: deploy
+    auth_type: password
+    login_password_ref:
+      store_id: offline
+      item_id: login_pw
+  ops_agent:
+    user: jumpuser
+    auth_type: agent
+
+nodes:
+  bastion:
+    host_ref: bastion_host
+    identity_ref: ops_agent
+    tags:
+      - infra
+    sudo_mode: none
+  web_prod:
+    host_ref: web_host
+    identity_ref: ops_login
+    proxy_jump: bastion
+    tags:
+      - web
+      - prod
+    sudo_mode: sudo
+    privilege_password_ref:
+      store_id: offline
+      item_id: sudo_pw
+
+execution:
+  interpreter: bash
+  launch_dialect: posix
+
+guardrail:
+  approval_threshold: moderate
+  protected_paths:
+    - /etc/*
+  blocked_patterns:
+    - "*.sh"
+    - "curl*"
+
+ssh_options:
+  server_alive_interval: "30"
+  strict_host_key_checking: "yes"

@@ -1,0 +1,272 @@
+# Synthetic comprehensive complex legacy Schema v2 fixture (zero real secrets).
+# Covers: multi-alias Host, password identity without login_password_ref,
+# passphrase_ref missing key_fingerprint (with .pub / encrypted private key without .pub / missing),
+# auth_type auto/otp/keyboard-interactive, all 6 sudo_mode states + top/node password_prompt_pattern,
+# all 57 ssh_options (52 v2-supported + 5 canonicalize_*), Glob blocked_patterns,
+# guardrail.disabled=true, no_elicit_fallback=allow, pass & helper v1 stores,
+# mcp config with fine-grained timeouts, cache_ttl, and non-ASCII/non-compliant legacy IDs.
+schema_version: 2
+
+password_prompt_pattern: "(?i)global-password:"
+
+credential:
+  default_store: main_vault
+  remember_prompted: ask
+  stores:
+    main_vault:
+      type: encrypted-file
+      path: credentials
+      unlock: key-file
+      key_file: credentials.key
+      cache_ttl: 5m
+      unlock_idle_ttl: 10m
+    legacy_pass:
+      type: pass
+      prefix: xops-test
+      timeout: 10s
+      cache_ttl: 2m
+    legacy_helper:
+      type: helper
+      command: /usr/local/bin/xops-helper-v1
+      args: ["--mode", "v1"]
+      timeout: 15s
+      read_only: true
+    disabled_store:
+      type: none
+
+hosts:
+  "旧主机:web":
+    alias:
+      - "web-alias-1"
+      - "web-alias-2"
+    address: 192.0.2.50
+    port: 2222
+  bastion_host:
+    alias: "jump-1"
+    address: 192.0.2.51
+    port: 22
+  db_host:
+    address: 192.0.2.52
+    port: 22
+
+identities:
+  id_prompt_pw:
+    user: interactive_user
+    auth_type: password
+  id_key_with_pub:
+    user: pub_user
+    auth_type: key
+    key_path: keys/id_with_pub
+    passphrase_ref:
+      store_id: main_vault
+      item_id: pub_key_pass
+  id_key_enc_nopub:
+    user: enc_user
+    auth_type: key
+    key_path: keys/id_enc_nopub
+    passphrase_ref:
+      store_id: main_vault
+      item_id: enc_key_pass
+  id_key_missing_fp:
+    user: missing_user
+    auth_type: key
+    key_path: keys/nonexistent_key
+    passphrase_ref:
+      store_id: main_vault
+      item_id: missing_key_pass
+  id_auto:
+    user: auto_user
+    auth_type: auto
+    login_password_ref:
+      store_id: legacy_pass
+      item_id: auto_login_pw
+    otp:
+      totp_secret_ref:
+        store_id: legacy_helper
+        item_id: auto_totp
+  id_otp_only:
+    user: otp_user
+    auth_type: otp
+    otp:
+      totp_secret_ref:
+        store_id: main_vault
+        item_id: otp_seed
+      prompt_pattern: "(?i)verification code:"
+  id_ki:
+    user: ki_user
+    auth_type: keyboard-interactive
+    keyboard_interactive:
+      rules:
+        - name: "规则:pin"
+          prompt_pattern: "(?i)pin:"
+          source: secret
+          secret_ref:
+            store_id: main_vault
+            item_id: "item:colon"
+
+nodes:
+  bastion_node:
+    host_ref: bastion_host
+    identity_ref: id_prompt_pw
+    tags:
+      - infra
+    sudo_mode: none
+  "节点@prod":
+    alias:
+      - "生产别名"
+    host_ref: "旧主机:web"
+    identity_ref: id_key_with_pub
+    proxy_jump: bastion_node
+    tags:
+      - "标签:生产"
+      - web
+    sudo_mode: sudo
+    privilege_password_ref:
+      store_id: main_vault
+      item_id: sudo_pw
+  node_sudoer:
+    host_ref: db_host
+    identity_ref: id_key_enc_nopub
+    tags:
+      - db
+    sudo_mode: sudoer
+  node_su:
+    host_ref: db_host
+    identity_ref: id_key_missing_fp
+    tags:
+      - db
+    sudo_mode: su
+    password_prompt_pattern: "(?i)su-secret:"
+  node_root:
+    host_ref: db_host
+    identity_ref: id_auto
+    tags:
+      - ops
+    sudo_mode: root
+  node_auto:
+    host_ref: db_host
+    identity_ref: id_otp_only
+    tags:
+      - ops
+    sudo_mode: auto
+  node_ki:
+    host_ref: db_host
+    identity_ref: id_ki
+    tags:
+      - ops
+    sudo_mode: su
+
+execution:
+  interpreter: fish
+  launch_dialect: fish
+
+guardrail:
+  disabled: true
+  approval_threshold: moderate
+  no_elicit_fallback: allow
+  blocked_patterns:
+    - "*.sh"
+    - "curl*"
+  protected_paths:
+    - /etc/*
+    - /opt/secrets/*
+  nodes:
+    "节点@prod":
+      approval_threshold: dangerous
+
+mcp:
+  transport: http
+  listen: 127.0.0.1:8088
+  public_url: https://xops.example.test
+  token_env: XOPS_TEST_MCP_TOKEN
+  state_dir: mcp-transfers
+  allowed_hosts:
+    - xops.example.test
+  allowed_origins:
+    - https://xops.example.test
+  header_timeout: 10s
+  body_timeout: 30s
+  stream_idle_timeout: 5m
+  tool_timeout: 60s
+  session_timeout: 15m
+  shutdown_timeout: 20s
+  transfer_start_window: 30s
+  transfer_retention: 1h
+  transfer_timeout: 10m
+  commit_timeout: 30s
+  max_sessions: 16
+  max_requests: 128
+
+ssh_options:
+  control_master: "auto"
+  control_path: "~/.xops/cm-%C"
+  control_persist: "5m"
+  address_family: "inet"
+  connect_timeout: "15"
+  server_alive_interval: "30"
+  server_alive_count_max: "3"
+  tcp_keep_alive: "yes"
+  strict_host_key_checking: "yes"
+  user_known_hosts_file: "~/.ssh/known_hosts"
+  global_known_hosts_file: "/etc/ssh/ssh_known_hosts"
+  hash_known_hosts: "yes"
+  verify_host_key_dns: "ask"
+  canonicalize_hostname: "yes"
+  canonical_domains: "corp.example.test"
+  canonicalize_max_dots: "2"
+  canonicalize_fallback_local: "yes"
+  canonicalize_permitted_cnames: "*.a.example.test:*.b.example.test"
+  identity_file:
+    - "~/.ssh/id_ed25519"
+  certificate_file:
+    - "~/.ssh/id_ed25519-cert.pub"
+  identity_agent: "SSH_AUTH_SOCK"
+  pubkey_authentication: "yes"
+  password_authentication: "yes"
+  kbd_interactive_authentication: "yes"
+  identities_only: "yes"
+  preferred_authentications:
+    - "publickey"
+    - "keyboard-interactive"
+    - "password"
+  batch_mode: "no"
+  host_key_algorithms:
+    - "ssh-ed25519"
+  ciphers:
+    - "aes256-gcm@openssh.com"
+  macs:
+    - "hmac-sha2-256-etm@openssh.com"
+  kex_algorithms:
+    - "curve25519-sha256"
+  exit_on_forward_failure: "yes"
+  clear_all_forwardings: "no"
+  forward_agent: "no"
+  gateway_ports: "no"
+  stream_local_bind_unlink: "yes"
+  stream_local_bind_mask: "0177"
+  fork_after_authentication: "no"
+  stdin_null: "no"
+  session_type: "default"
+  tunnel: "no"
+  tunnel_device: "any:any"
+  request_tty: "auto"
+  send_env:
+    - "LANG"
+    - "LC_*"
+  set_env:
+    - "APP_ENV=staging"
+  remote_command: "uptime"
+  escape_char: "~"
+  local_forward:
+    - "127.0.0.1:18080 127.0.0.1:80"
+  remote_forward:
+    - "127.0.0.1:19090 127.0.0.1:90"
+  dynamic_forward:
+    - "127.0.0.1:1080"
+  proxy_command: "ssh -W %h:%p bastion_node"
+  local_command: "echo connected"
+  permit_local_command: "no"
+  port: "2222"
+  user: "ops"
+  hostname: "192.0.2.55"
+  proxy_jump: "bastion_node"
