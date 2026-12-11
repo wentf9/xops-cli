@@ -35,7 +35,7 @@ xops init && xops ssh user@host
 所有官方系统包均仅安装主程序 **`xops`**，后续升级由对应包管理器负责：
 
 <details>
-<summary>Windows (Scoop) / Debian & Ubuntu (APT) / Fedora & RHEL (DNF) / Alpine (APK) / Arch (AUR)</summary>
+<summary>Windows (Scoop) / Debian & Ubuntu (APT) / Fedora & RHEL (DNF) / Alpine (APK)</summary>
 
 **Windows（Scoop）**：
 
@@ -70,14 +70,6 @@ grep -qxF 'https://wentf9.github.io/xops-packages/apk' /etc/apk/repositories || 
 apk update && apk add xops
 ```
 
-**Arch Linux（AUR）**：
-
-```bash
-yay -S xops-bin
-# 或使用 paru：
-# paru -S xops-bin
-```
-
 | 渠道 | 适用系统 | 升级命令 |
 | --- | --- | --- |
 | Homebrew | macOS / Linux | `brew upgrade wentf9/tap/xops` |
@@ -85,7 +77,6 @@ yay -S xops-bin
 | APT | Debian / Ubuntu (`amd64`/`arm64`) | `sudo apt update && sudo apt upgrade xops` |
 | DNF / YUM | Fedora / RHEL / Rocky / Alma / CentOS (`x86_64`/`aarch64`) | `sudo dnf upgrade xops` |
 | APK | Alpine Linux (`x86_64`/`aarch64`) | `apk upgrade xops`（以 root 或按需前置 `doas`/`sudo`） |
-| AUR | Arch Linux (`x86_64`/`aarch64`) | `yay -S xops-bin`（或 `paru -S xops-bin`） |
 
 </details>
 
@@ -141,7 +132,7 @@ xops upgrade
 xops upgrade --version v0.17.0
 ```
 
-- **包管理器托管保护**：`xops upgrade` 结合 `~/.xops/install-receipt.json`、当前二进制真实物理路径以及 Linux 系统包写入的 `/usr/share/xops/install-channel` 判断安装渠道。检测到 Homebrew、Scoop、APT、RPM、APK、AUR、Winget、Nix 或 FreeBSD `pkg` 等包管理器托管时，非 `--check` 升级会**严格拒绝原地覆盖**（即使传入 `--force` 也不绕过），并打印对应的包管理器升级命令。
+- **包管理器托管保护**：`xops upgrade` 结合 `~/.xops/install-receipt.json`、当前二进制真实物理路径以及 Linux 系统包写入的 `/usr/share/xops/install-channel` 判断安装渠道。检测到 Homebrew、Scoop、APT、RPM、APK、Winget、Nix 或 FreeBSD `pkg` 等包管理器托管时，非 `--check` 升级会**严格拒绝原地覆盖**（即使传入 `--force` 也不绕过），并打印对应的包管理器升级命令。
 - **校验、预检与原子回滚**：下载强制使用 HTTPS（TLS >= 1.2），并校验资产的 SHA-256 与归档单条目完整性。新二进制写入目标目录临时文件后，先运行 `<staged> version --json` 预检，通过后再执行原子替换（Unix 使用原子 `rename`；Windows 先将旧映像改名为 `.xops.exe.<rand>.old`，替换失败时自动回滚）。
 - **离线边界与 MCP 隔离**：常规命令不联网检查更新；`xops upgrade` 不读写 `config.yaml`、不初始化 SSH 引擎，也不会暴露给 MCP 服务端。完整标志与 `--json` 输出字段见 [CLI 命令参考](../reference/#upgrade)。
 

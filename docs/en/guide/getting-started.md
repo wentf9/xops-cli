@@ -35,7 +35,7 @@ xops init && xops ssh user@host
 Every official system package installs only the main **`xops`** binary and leaves upgrades to your package manager:
 
 <details>
-<summary>Windows (Scoop), Debian & Ubuntu (APT), Fedora & RHEL (DNF), Alpine (APK), and Arch (AUR)</summary>
+<summary>Windows (Scoop), Debian & Ubuntu (APT), Fedora & RHEL (DNF), and Alpine (APK)</summary>
 
 **Windows (Scoop)**:
 
@@ -70,14 +70,6 @@ grep -qxF 'https://wentf9.github.io/xops-packages/apk' /etc/apk/repositories || 
 apk update && apk add xops
 ```
 
-**Arch Linux (AUR)**:
-
-```bash
-yay -S xops-bin
-# Or with paru:
-# paru -S xops-bin
-```
-
 | Channel | Platforms | Upgrade Command |
 | --- | --- | --- |
 | Homebrew | macOS / Linux | `brew upgrade wentf9/tap/xops` |
@@ -85,7 +77,6 @@ yay -S xops-bin
 | APT | Debian / Ubuntu (`amd64`/`arm64`) | `sudo apt update && sudo apt upgrade xops` |
 | DNF / YUM | Fedora / RHEL / Rocky / Alma / CentOS (`x86_64`/`aarch64`) | `sudo dnf upgrade xops` |
 | APK | Alpine Linux (`x86_64`/`aarch64`) | `apk upgrade xops` (as root, or with `doas`/`sudo`) |
-| AUR | Arch Linux (`x86_64`/`aarch64`) | `yay -S xops-bin` (or `paru -S xops-bin`) |
 
 </details>
 
@@ -141,7 +132,7 @@ xops upgrade
 xops upgrade --version v0.17.0
 ```
 
-- **Package-manager guardrail**: `xops upgrade` identifies the install channel from `~/.xops/install-receipt.json`, the resolved physical binary path, and `/usr/share/xops/install-channel` (written by Linux packages). If Homebrew, Scoop, APT, RPM, APK, AUR, Winget, Nix, or FreeBSD `pkg` manages the binary, non-`--check` upgrades **strictly refuse to overwrite in place** (even with `--force`) and print the corresponding package-manager upgrade command.
+- **Package-manager guardrail**: `xops upgrade` identifies the install channel from `~/.xops/install-receipt.json`, the resolved physical binary path, and `/usr/share/xops/install-channel` (written by Linux packages). If Homebrew, Scoop, APT, RPM, APK, Winget, Nix, or FreeBSD `pkg` manages the binary, non-`--check` upgrades **strictly refuse to overwrite in place** (even with `--force`) and print the corresponding package-manager upgrade command.
 - **Verification, pre-check, and atomic rollback**: Downloads require HTTPS (`TLS >= 1.2`) and enforce SHA-256 verification and single-entry archive validation. The staged binary in the target directory is tested with `<staged> version --json` before swapping (atomic `rename` on Unix; rename-aside `.xops.exe.<rand>.old` with automatic rollback on failure on Windows).
 - **Network and MCP boundaries**: Normal commands never contact the network for update checks. `xops upgrade` does not touch `config.yaml`, does not initialize the SSH engine, and is never exposed via MCP. See [CLI Command Reference](../reference/#upgrade) for all flags and `--json` fields.
 

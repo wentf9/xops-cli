@@ -50,14 +50,11 @@ irm https://raw.githubusercontent.com/wentf9/xops-cli/master/install.ps1 | iex
 ```
 
 <details>
-<summary>More install methods (APT / DNF / APK / AUR / Scoop), self-upgrade, and building from source</summary>
+<summary>More install methods (APT / DNF / APK / Scoop), self-upgrade, and building from source</summary>
 
 #### Package Managers
 
 ```bash
-# Arch Linux (AUR)
-yay -S xops-bin   # or paru -S xops-bin
-
 # Debian / Ubuntu (APT)
 sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL https://wentf9.github.io/xops-packages/gpg.key | sudo gpg --yes --dearmor -o /etc/apt/keyrings/xops-archive-keyring.gpg
@@ -88,7 +85,7 @@ xops upgrade --check   # Read-only version check on any install method
 xops upgrade           # SHA-256 verified atomic in-place upgrade for script installs
 ```
 
-If `xops` was installed through Homebrew, Scoop, APT, RPM, APK, AUR, Winget, Nix, or `pkg`, `xops upgrade` refuses to overwrite the binary and prints the package manager upgrade command instead. Normal commands never check the network. See [Installation and Quick Start](docs/en/guide/getting-started.md) and [GitHub Releases](https://github.com/wentf9/xops-cli/releases) for manual downloads.
+If `xops` was installed through Homebrew, Scoop, APT, RPM, APK, Winget, Nix, or `pkg`, `xops upgrade` refuses to overwrite the binary and prints the package manager upgrade command instead. Normal commands never check the network. See [Installation and Quick Start](docs/en/guide/getting-started.md) and [GitHub Releases](https://github.com/wentf9/xops-cli/releases) for manual downloads.
 
 #### Build from Source (Go 1.27+)
 
