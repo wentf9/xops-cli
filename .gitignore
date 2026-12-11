@@ -1,5 +1,6 @@
 .vscode/
 bin/
+/dist/
 GEMINI.md
 skills-lock.json
 .agent/
@@ -10,7 +11,6 @@ coverage.out
 CLAUDE.md
 .claude/
 ROADMAP.md
-deploy/macos-vm/id_ed25519*
 # Documentation toolchain and generated pages
 node_modules/
 docs/.vitepress/cache/
@@ -20,3 +20,10 @@ docs/en/reference/commands/
 
 # Python helper/test bytecode
 __pycache__/
+
+# Go workspace checksums generated locally when go.work is active
+go.work.sum
+
+# Local CI workflow and runner scripts
+.forgejo/
+scripts/local-ci/
