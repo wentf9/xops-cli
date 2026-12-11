@@ -1,0 +1,40 @@
+package i18n
+
+import domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+
+const (
+	KeyInteractNilFileHandles   domi18n.MessageID = "interact.err.nil_file_handles"
+	KeyInteractNilStreamHandles domi18n.MessageID = "interact.err.nil_stream_handles"
+	KeyInteractInvalidRequest   domi18n.MessageID = "interact.err.invalid_request"
+	KeyInteractEmptyText        domi18n.MessageID = "interact.err.empty_text"
+	KeyInteractEmptySecret      domi18n.MessageID = "interact.err.empty_secret"
+	KeyInteractLineTooLong      domi18n.MessageID = "interact.err.line_too_long"
+	KeyInteractUnixReadTermios  domi18n.MessageID = "interact.err.unix_read_termios"
+	KeyInteractUnixDisableEcho  domi18n.MessageID = "interact.err.unix_disable_echo"
+	KeyInteractUnixWakePipe     domi18n.MessageID = "interact.err.unix_wake_pipe"
+	KeyInteractWinReadConsole   domi18n.MessageID = "interact.err.win_read_console"
+	KeyInteractWinDisableEcho   domi18n.MessageID = "interact.err.win_disable_echo"
+	KeyInteractWinCancelEvent   domi18n.MessageID = "interact.err.win_cancel_event"
+
+	KeyInteractVaultInitTitle        domi18n.MessageID = "interact.vault.init.title"
+	KeyInteractVaultUnlockTitle      domi18n.MessageID = "interact.vault.unlock.title"
+	KeyInteractVaultMasterPrompt     domi18n.MessageID = "interact.vault.master.prompt"
+	KeyInteractVaultConfirmTitle     domi18n.MessageID = "interact.vault.confirm.title"
+	KeyInteractVaultConfirmPrompt    domi18n.MessageID = "interact.vault.confirm.prompt"
+	KeyInteractVaultEnrollPassTitle  domi18n.MessageID = "interact.vault.enroll_password.title"
+	KeyInteractVaultEnrollPassPrompt domi18n.MessageID = "interact.vault.enroll_password.prompt"
+	KeyInteractVaultNodePrivTitle    domi18n.MessageID = "interact.vault.node_privilege.title"
+	KeyInteractVaultNodePrivPrompt   domi18n.MessageID = "interact.vault.node_privilege.prompt"
+	KeyInteractVaultRotateTitle      domi18n.MessageID = "interact.vault.rotate.title"
+	KeyInteractVaultRotatePrompt     domi18n.MessageID = "interact.vault.rotate.prompt"
+	KeyInteractVaultEnrollKeyTitle   domi18n.MessageID = "interact.vault.enroll_key.title"
+	KeyInteractVaultEnrollKeyPrompt  domi18n.MessageID = "interact.vault.enroll_key.prompt"
+
+	KeyInteractRiskUnknown         domi18n.MessageID = "interact.risk.unknown"
+	KeyInteractRiskSafe            domi18n.MessageID = "interact.risk.safe"
+	KeyInteractRiskModerate        domi18n.MessageID = "interact.risk.moderate"
+	KeyInteractRiskDangerous       domi18n.MessageID = "interact.risk.dangerous"
+	KeyInteractApprovalBanner      domi18n.MessageID = "interact.approval.banner"
+	KeyInteractApprovalEscalated   domi18n.MessageID = "interact.approval.escalated"
+	KeyInteractApprovalDigestLabel domi18n.MessageID = "interact.approval.digest_label"
+)

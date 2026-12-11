@@ -1,0 +1,219 @@
+# XOps 简体中文国际化词库（migrate）
+# 与 locales/en/migrate.yaml 保持 100% 键双射与占位符集合一致。
+
+# ---- 旧版 Schema 解码与 Schema v1 拒载 ----
+migrate.schema.v1_unsupported: "不支持直接迁移旧版 Schema v1 配置（v0.12.0 之前最早配置格式）；请先使用 v0.12.0–v0.16.0（如 v0.16.0）运行 xops credential migrate 升级至上一版配置（schema_version: 2），再运行 xops-migrate"
+migrate.schema.v1_artifact_detected: "在目录 {dir} 中检测到旧版 Schema v1（v0.12.0 之前）残留文件 {artifact}；请先使用 v0.12.0–v0.16.0 升级至上一版配置（schema_version: 2）并清理残留文件，再运行 xops-migrate"
+migrate.schema.v1_missing_version: "配置文件缺少 schema_version 字段（视为 v0.12.0 之前旧版 Schema v1）；请先使用 v0.12.0–v0.16.0 升级至上一版配置（schema_version: 2），再运行 xops-migrate"
+migrate.schema.unsupported_version: "不支持的旧版配置 Schema 版本"
+migrate.schema.unsupported_version_detail: "不支持的旧版 schema_version {version}；xops-migrate 仅支持迁移上一版配置（v0.12.0–v0.16.0，schema_version: 2）"
+migrate.schema.invalid_config: "旧版配置文件无效"
+migrate.schema.invalid_playbook: "旧版 Playbook 文件无效"
+migrate.schema.empty_input: "旧版 YAML 输入为空"
+migrate.schema.yaml_decode_failed: "解析旧版 YAML 文档失败"
+migrate.schema.multiple_docs: "旧版 YAML 输入仅允许包含单个文档"
+migrate.schema.root_must_be_mapping: "旧版 YAML 根节点必须为映射对象"
+migrate.schema.duplicate_key: "分节 {section} 中存在重复的 YAML 键 {key}"
+migrate.schema.alias_forbidden: "分节 {section} 中禁止使用 YAML 锚点或别名"
+migrate.schema.plaintext_forbidden: "分节 {section} 包含禁止的明文机密字段 {field}；请先使用旧版 xops 将凭据迁移至 Schema v2"
+migrate.schema.unknown_field: "分节 {section} 包含未知字段 {field}"
+migrate.schema.invalid_field: "分节 {section} 中的字段 {field} 取值非法"
+migrate.schema.invalid_field_value: "分节 {section} 中的字段 {field} 取值 {value} 非法"
+migrate.schema.invalid_duration: "分节 {section} 中的字段 {field} 时长 {value} 非法"
+migrate.schema.invalid_ssh_option: "分节 {section} 中的 ssh_options 项 {option} 非法"
+migrate.schema.duplicate_ssh_option: "分节 {section} 中存在重复的 ssh_options 键 {option}"
+migrate.schema.invalid_port: "主机 {host} 的端口 {port} 非法"
+migrate.schema.invalid_playbook_version: "Playbook 声明了不支持的版本 {version}；仅接受未声明版本或 v1 旧版 Playbook"
+migrate.schema.playbook_no_steps: "旧版 Playbook 至少须包含一个步骤"
+migrate.schema.playbook_no_targets: "旧版 Playbook 的 targets 至少须指定 tags、nodes 或 hosts 之一"
+migrate.schema.playbook_step_action: "旧版 Playbook 第 {index} 步（{step}）必须恰好指定 shell、script、copy、ensure 或 template 之一"
+migrate.schema.detect_failed: "检查目录 {dir} 中的旧版 Schema v1 残留文件失败"
+migrate.schema.symlink_rejected: "拒绝目录 {dir} 中的符号链接或非常规旧版文件 {artifact}"
+migrate.schema.nil_context: "迁移上下文不能为空"
+migrate.schema.nil_fs: "受限文件系统依赖不能为空"
+
+# ---- 旧版凭据库解密、过期跳过与系统钥匙串诊断 ----
+migrate.vault.corrupt: "旧版凭据库已损坏或不可读"
+migrate.vault.magic_mismatch: "旧版凭据库文件 {file} 的魔数头不匹配"
+migrate.vault.meta_hash_mismatch: "旧版凭据库 CURRENT 中的 MetaHash 与 vault.meta 摘要不匹配"
+migrate.vault.store_id_mismatch: "旧版凭据库 StoreID {got} 与预期存储 {want} 不匹配"
+migrate.vault.unsupported_wrap: "不支持的旧版凭据库密钥包装模式 {mode}"
+migrate.vault.decrypt_failed: "解密旧版凭据库存储 {store} 失败"
+migrate.vault.item_decrypt_failed: "解密旧版凭据库条目 {store}/{item} 失败"
+migrate.vault.item_not_found: "未找到旧版凭据条目 {store}/{item}"
+migrate.vault.expired_skipped: "已跳过过期旧版凭据 {store}/{item}（过期时间 {expired_at}；可传 --include-expired 强制迁移）"
+migrate.vault.passphrase_required: "解锁旧版离线凭据库存储 {store} 需要主口令"
+migrate.vault.key_file_failed: "校验并读取存储 {store} 的旧版密钥文件失败"
+migrate.vault.keychain_read_failed: "读取旧版系统钥匙串条目 {store}/{item} 失败"
+migrate.vault.macos_cdhash_denied: "macOS 钥匙串拒绝了非交互访问 {store}/{item}（OSStatus {status}，通常由二进制签名/CDHash ACL 变更触发）；请在钥匙串访问中授权新版 xops 或改迁至 offline_aead 离线库"
+migrate.vault.external_denied: "读取旧版外部凭据存储 {store}（{kind}）需要显式授权"
+migrate.vault.external_read_failed: "从旧版 {kind} 存储读取凭据 {store}/{item} 失败"
+migrate.vault.key_fingerprint_failed: "为身份 {identity} 推导 SSH 公钥指纹失败"
+migrate.vault.symlink_rejected: "拒绝旧版凭据库中的符号链接或非预期文件类型 {path}"
+
+# ---- 纯转换引擎、残余不兼容项与标识符重映射 ----
+migrate.transform.failed: "旧版配置转换失败"
+migrate.transform.blocking_issues: "迁移被 {count} 项未解决的不兼容问题阻断"
+migrate.transform.guardrail_disabled: "v2 已移除 guardrail.disabled=true，将安全收紧为启用护栏"
+migrate.transform.guardrail_fallback: "v2 已移除 guardrail.no_elicit_fallback={value}，将安全收紧为无条件失败关闭拒绝"
+migrate.transform.legacy_store_rehome: "旧版存储 {store}（类型 {kind}）在 v2 中不再原生支持；请将凭据迁入其他 v2 存储或转换为 external_helper v2"
+migrate.transform.missing_fingerprint: "身份 {identity} 配置了 passphrase_ref 但缺少 key_fingerprint 且本地推导失败；请手工提供指纹或剥离 passphrase_ref"
+migrate.transform.id_remapped: "{kind} 标识符 {old_id} 不符合 v2 严格 ASCII 规范，将确定性重映射为 {new_id}"
+migrate.transform.secret_ref_remapped: "凭据引用 {old_ref} 将确定性重映射为 {new_ref}"
+migrate.transform.playbook_template: "Playbook 第 {index} 步（{step}）的字段 {field} 包含旧版模板语法；v2 仅渲染 template 步骤的源文件内容"
+migrate.transform.playbook_sudo_copy: "Playbook 第 {index} 步（{step}）对 {kind} 启用了 sudo；v2 纯 SFTP copy/template 不支持提权"
+migrate.transform.playbook_hosts_need_config: "Playbook 使用了 targets.hosts，需要通过 --config 提供配置上下文以展开为 v2 节点 ID"
+migrate.transform.playbook_host_unmatched: "Playbook 的 targets.hosts 条目 {host} 未在配置中匹配到任何受管节点"
+migrate.transform.ignored_cache_ttl: "存储 {store} 的 cache_ttl={value} 在 v2 中将被忽略，以坚守零常驻明文安全边界"
+migrate.transform.ignored_mcp_field: "旧版 mcp 配置项 {field} 在 v2 中将被忽略"
+migrate.transform.ignored_unknown_field: "分节 {section} 中的未知旧版字段 {field} 不会带入 v2"
+migrate.transform.ignored_audit_log: "旧版 guardrail.audit_log={path} 将原位保留且不带入 v2，以确保新版审计日志哈希链独立完整"
+migrate.transform.ignored_canonicalize: "分节 {section} 中的旧版 ssh_options 选项 {option} 在 v2 中将被忽略；请改用顶层 dns.search_domains 配置"
+migrate.transform.fingerprint_derived: "已从 {source} 为身份 {identity} 补算公钥指纹 {fingerprint}"
+migrate.transform.invalid_ref: "实体 {entity} 引用了未定义的 {kind} {target}"
+migrate.transform.ambiguous_ref: "实体 {entity} 引用的 {kind} {target} 在旧配置中被多个定义共享且存在歧义"
+
+# ---- 两阶段原子落盘与 Dry-Load 自检 ----
+migrate.apply.failed: "迁移落盘执行失败"
+migrate.apply.target_exists: "目标路径 {path} 已存在；请传入 --overwrite 或指定 --target-dir 以防覆盖现有 v2 配置与凭据"
+migrate.apply.phase1_failed: "阶段 1 迁移凭据 {store}/{item} 失败；未写出目标 config.yaml"
+migrate.apply.verify_mismatch: "写入凭据 {store}/{item} 后常量时间回读校验不一致"
+migrate.apply.phase2_failed: "阶段 2 原子写出配置文件 {path} 失败"
+migrate.apply.key_file_gen_failed: "生成新版 v2 凭据库密钥文件 {path} 失败"
+migrate.apply.known_hosts_failed: "只读复制旧版 known_hosts 至 {path} 失败"
+migrate.apply.dry_load_failed: "落盘后引擎级 Dry-Load 自检失败"
+migrate.apply.dry_load_secret_missing: "落盘后 Dry-Load 自检未能验证凭据 {store}/{item} 的存在性"
+migrate.apply.macos_verify_only: "macOS 钥匙串槽位 {store}/{item} 与 v2 共用；已执行只读核验且未原地覆盖"
+migrate.apply.rollback_failed: "迁移失败后自动回滚未完全成功，请检查目标目录 {path} 中可能残留的配置文件或 .xops-migrate-bak-* 备份"
+
+# ---- 交互向导、非交互 CI 阻断与旧环境变量提示 ----
+migrate.wizard.non_interactive_blocked: "非交互模式因存在未解决的不兼容项已阻断迁移；请在交互式终端重新运行或显式传入参数（--allow-lossy、--rehome-legacy-stores、--keep-helpers-as-v2）"
+migrate.wizard.canceled: "用户已取消迁移"
+migrate.wizard.legacy_env_hint: "检测到旧版环境变量 {env}；XOps 已统一切换为 XOPS_HOME"
+migrate.wizard.invalid_choice: "无效选项 {value}；请从 {allowed} 中选择"
+migrate.wizard.prompt_passphrase: "请输入解锁旧版离线凭据库存储 {store} 的主口令："
+migrate.wizard.prompt_new_passphrase: "请为新版 v2 离线凭据库存储 {store} 设置主口令："
+migrate.wizard.confirm_new_passphrase: "请再次输入新版 v2 离线凭据库存储 {store} 的主口令以确认："
+migrate.wizard.passphrase_mismatch: "两次输入的新版离线凭据库主口令不一致"
+
+# ---- CLI 错误 ----
+migrate.cli.err.usage: "xops-migrate：命令行参数无效"
+migrate.cli.err.unknown_command: "未知命令 {cmd}（请运行 'xops-migrate --help' 查看用法）"
+migrate.cli.err.unknown_flag: "未知选项 {flag}"
+migrate.cli.err.missing_flag_value: "选项 {flag} 缺少参数值"
+migrate.cli.err.missing_input: "命令 {cmd} 缺少必需的输入路径"
+migrate.cli.err.source_not_found: "在 {path} 未找到旧版配置文件"
+migrate.cli.err.invalid_flag_value: "选项 {flag} 的取值 {value} 非法"
+migrate.cli.err.mutually_exclusive: "选项 {flag_a} 与 {flag_b} 不能同时指定"
+migrate.cli.err.io_too_large: "输入文件 {path} 超出最大允许大小 {max} 字节"
+
+# ---- 向导询问、进度与报告汇总（纯展示） ----
+migrate.wizard.banner: "XOps 配置迁移助手（源={source} -> 目标={target}）"
+migrate.wizard.overwrite_warn: "警告：已启用 --overwrite，将覆盖目标目录 {target} 中已存在的 v2 状态（覆盖前会暂存既有 config.yaml、known_hosts 及独立离线 vault/ 与 vault.key 以便失败回滚；已写入的系统钥匙串条目、与目标目录同路径的离线库或进程异常强杀无法自动回滚，建议先备份或改用 --target-dir）。"
+migrate.wizard.confirm_prompt: "确认开始执行迁移？[y/N]："
+migrate.wizard.confirm_lossy: "确认接受以上安全收紧与忽略项？[y/N]："
+migrate.wizard.confirm_remap: "确认接受以上确定性标识符重映射？[y/N]："
+migrate.wizard.remap_header: "标识符重映射对照表（共 {count} 项）："
+migrate.wizard.remap_row: "  [{kind}] {old_id} -> {new_id}"
+migrate.wizard.prompt_store_action: "旧版存储 {store}（{kind}）：请按上方编号输入选项序号："
+migrate.wizard.prompt_fingerprint: "身份 {identity} 缺少 key_fingerprint；请输入 SHA256:... 指纹、输入 'strip' 剥离 passphrase_ref 或输入 'abort' 中止："
+migrate.wizard.prompt_playbook_vars: "是否为 {count} 处旧版 Playbook 模板语法执行静态变量预展开？[y/N]："
+migrate.wizard.progress_phase1: "[阶段 1/3] 正在跨 {stores} 个存储迁移 {count} 条凭据..."
+migrate.wizard.progress_phase2: "[阶段 2/3] 正在原子写出 v2 配置文件 {path}..."
+migrate.wizard.progress_dry_load: "[阶段 3/3] 正在执行落盘后引擎级 Dry-Load 自检..."
+migrate.wizard.summary_plan: "迁移计划已就绪：主机={hosts} 身份={identities} 节点={nodes} 凭据={secrets} 阻断项={blocking} 警告={warnings}"
+migrate.wizard.summary_apply: "迁移已完成：配置={config} 已迁移凭据={migrated} 已跳过凭据={skipped} 警告={warnings}"
+migrate.wizard.summary_playbook: "Playbook 转换完成：{source} -> {dest} 步骤数={steps} 阻断项={blocking} 警告={warnings}"
+migrate.wizard.finding_line: "  [{severity}] {code}：{message}"
+migrate.wizard.sev.blocking: "阻断"
+migrate.wizard.sev.warning: "警告"
+migrate.wizard.sev.info: "提示"
+
+# ---- CLI 帮助与版本输出（纯展示） ----
+migrate.cli.help.root: |
+  用法：
+    xops-migrate [全局选项] <子命令> [选项] [参数...]
+
+  全局选项：
+    --lang <zh|en>               界面语言：zh | en（覆盖 XOPS_LANG 与系统区域设置）
+    --color <auto|always|never>  彩色输出模式：auto | always | never（auto 按终端与 NO_COLOR 判定；always/never 覆盖环境变量）
+    --json                       在标准输出上输出规范 JSON/v2 结构化结果
+    -h, --help                   显示帮助信息
+    -V, --version                输出 xops-migrate 构建版本元数据
+
+  子命令：
+    plan               只读检查旧版 xops_config.yaml 并预览 v2 迁移计划（不写盘）
+    apply              执行两阶段原子迁移，将旧版配置与凭据迁入新格式
+    playbook           将旧版 Playbook YAML 文件转换为 version: 2 格式
+    version            输出 xops-migrate 版本、提交、构建时间与 Go 工具链信息
+    help               显示指定子命令的帮助文档
+
+  运行 'xops-migrate <子命令> --help' 或 'xops-migrate help <子命令>' 查看详情。
+
+migrate.cli.help.plan: |
+  用法：
+    xops-migrate plan [选项]
+
+  选项：
+    --source <path>                   旧版 xops_config.yaml 路径（默认依次探测 XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml）
+    --target-dir <dir>                目标 v2 状态目录（默认 XOPS_HOME 或 ~/.xops）
+    --allow-lossy                     允许安全收紧及 ASCII 标识符重映射
+    --rehome-legacy-stores <store>    将旧版 pass/helper 存储中的凭据迁入指定 v2 存储
+    --keep-helpers-as-v2              将旧版 helper v1 存储声明转换为 v2 external_helper
+    --include-expired                 在迁移计划中包含旧版离线库中已过期的条目
+    --lang <zh|en>                    界面语言：zh | en
+    --color <auto|always|never>       彩色输出模式：auto | always | never
+    --json                            输出规范 JSON/v2 迁移报告
+    -h, --help                        显示此帮助信息
+
+migrate.cli.help.apply: |
+  用法：
+    xops-migrate apply [选项]
+
+  选项：
+    --source <path>                   旧版 xops_config.yaml 路径（默认依次探测 XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml）
+    --target-dir <dir>                目标 v2 状态目录（默认 XOPS_HOME 或 ~/.xops）
+    --overwrite                       覆盖目标目录中已存在的 v2 config.yaml、vault/ 与 vault.key（失败时自动恢复暂存的既有文件与独立离线库；已写入的系统钥匙串条目、与目标目录同路径的离线库或强杀中断无法自动回滚，建议先备份或使用 --target-dir）
+    --copy-known-hosts                若目标目录缺失 known_hosts，则只读复制旧版 known_hosts
+    --allow-lossy                     允许安全收紧及 ASCII 标识符重映射
+    --rehome-legacy-stores <store>    将旧版 pass/helper 存储中的凭据迁入指定 v2 存储
+    --keep-helpers-as-v2              将旧版 helper v1 存储声明转换为 v2 external_helper
+    --include-expired                 迁移而非跳过旧版离线库中已过期的条目
+    --non-interactive                 禁用 TTY 交互询问，遇到未解决不兼容项立即失败关闭
+    --lang <zh|en>                    界面语言：zh | en
+    --color <auto|always|never>       彩色输出模式：auto | always | never
+    --json                            输出规范 JSON/v2 迁移报告
+    -h, --help                        显示此帮助信息
+
+migrate.cli.help.playbook: |
+  用法：
+    xops-migrate playbook [选项] <旧版_playbook.yaml>
+
+  选项：
+    --config <path>                   用于将 targets.hosts 展开为 v2 节点 ID 的旧版或 v2 配置文件
+    --output <path>                   转换后 v2 Playbook YAML 输出路径（默认输出到标准输出）
+    --overwrite                       允许覆盖已存在的输出文件
+    --allow-lossy                     在无歧义时允许预展开静态 vars 变量
+    --non-interactive                 禁用 TTY 交互询问，遇到模板/sudo 不兼容项立即失败关闭
+    --lang <zh|en>                    界面语言：zh | en
+    --color <auto|always|never>       彩色输出模式：auto | always | never
+    --json                            输出规范 JSON/v2 转换报告
+    -h, --help                        显示此帮助信息
+
+migrate.cli.help.version: |
+  用法：
+    xops-migrate version [--json] [--lang <zh|en>] [--color <auto|always|never>]
+
+  输出 xops-migrate 版本、提交哈希、构建时间与 Go 工具链信息。
+
+  选项：
+    --json[=bool]                以规范 JSON/v2 输出
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    -h, --help                   显示此帮助信息
+
+migrate.cli.version.output: |
+  xops-migrate 版本 {version}
+  提交：  {commit}
+  构建：  {built}
+  Go：    {go}

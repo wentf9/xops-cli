@@ -1,0 +1,817 @@
+# XOps 简体中文国际化词库（cli）
+# 与 locales/en/cli.yaml 保持 100% 键双射与占位符集合一致。
+
+# ---- 版本与 CLI 展示摘要 ----
+cli.version.output: |
+  xops 版本 {version}
+  提交：  {commit}
+  构建：  {built}
+  Go：    {go}
+
+cli.msg.shutdown_failed: "停机清理失败：{err}"
+cli.msg.marshal_json_failed: "JSON 序列化失败：{err}"
+cli.msg.cleanup_failed: "资源清理失败：{err}"
+cli.msg.command_failed: "命令执行失败"
+cli.msg.ref_asset: "  被资产引用：{location} 节点={node} 目标={target}"
+cli.msg.ref_secret: "  凭据引用位置：{location} 属主={owner} 引用={ref}"
+cli.msg.legacy_config_hint: "检测到旧版配置文件（{path}）；请运行随附的独立命令 'xops-migrate' 迁移至 v2 config.yaml"
+cli.exit.join_diag: "{a}；{b}"
+
+cli.ssh.master_active: "多路复用主控已就绪：{socket}"
+cli.ssh.forward_listening: "转发 [{direction}] 正在监听 {bind} -> {target}"
+cli.ssh.forward_failed: "转发 [{direction}] {bind} 启动失败：{err}"
+cli.ssh.escape_help: |-
+  {esc}?
+  支持的转义序列：
+   {esc}.   - 立即断开当前连接
+   {esc}^Z  - 挂起 SSH 会话到后台
+   {esc}#   - 列出当前活跃的转发与通道连接
+   {esc}?   - 显示此帮助信息
+   {esc}{esc}   - 连续输入两次以发送字面转义字符
+  （注意：转义序列仅在换行符之后立即生效。）
+cli.ssh.local_command_warn: "LocalCommand 以非零状态退出：{status}"
+cli.ssh.background_started: "后台多路复用守护进程已启动（pid={pid}）socket={socket}"
+cli.ssh.background_forwards: "后台会话已启动（pid={pid}，转发数={count}）"
+cli.exec.batch_summary: "汇总：成功={succeeded} 失败={failed} 未知={unknown} 未启动={not_started} 耗时={duration}"
+cli.exec.batch_node_header: "== {node} [{status}] ({duration}) =="
+cli.exec.status.ok: "成功"
+cli.exec.status.failed: "失败"
+cli.exec.status.not_started: "未启动"
+cli.exec.status.completed: "已完成"
+cli.exec.status.unknown: "未知"
+cli.scp.uploaded: "已上传 {files} 个文件，共 {bytes} -> {target}:{path}"
+cli.scp.downloaded: "已下载 {files} 个文件，共 {bytes} -> {root}/{dest}"
+cli.sftp.stat: |-
+  路径：{path}
+  类型：{type}
+  大小：{size}
+  权限：{mode}
+  修改时间：{mtime}
+cli.sftp.wrote: "已写入 {bytes} -> {target}:{path} ({digest})"
+cli.sftp.patched: "已修补 {path}（替换 {replacements} 处，写入 {bytes}）"
+cli.sftp.action_ok: "{action} 完成：{path}"
+cli.sftp.renamed: "已重命名 {old} -> {new}"
+cli.sftp.chmod_ok: "已修改权限 {mode}：{path}"
+cli.sftp.recovered_one: "已恢复传输 {id}（世代={generation} 提交不确定={uncertain}）"
+cli.sftp.recover_uncertain_inspect: "传输 {id} 提交状态不确定；重试前请先核验远端目标状态"
+cli.sftp.recovered_all: "已恢复 {count} 条传输日志（失败={failed} 提交不确定={uncertain}）"
+cli.sftp.recover_entry: "  传输={id} 世代={generation} 提交不确定={uncertain}"
+cli.sftp.recover_error: "传输 {id} 恢复出错：{err}"
+cli.sftp.recover_uncertain_no_retry: "传输 {id} 提交状态不确定；严禁盲目重试"
+cli.config.no_formats: "当前没有已注册的导入格式"
+cli.config.import_summary: "{label} ({format}) 版本={revision} 已应用={applied} 新增={add} 更新={update} 裁剪={prune} 未变更={unchanged} 冲突={conflict} 警告={warnings}"
+cli.config.import_label.plan: "预检计划"
+cli.config.import_label.import: "导入"
+cli.config.import_label.sync: "同步"
+cli.config.import_warn_line: "  [警告] {code}（{subject}）：{message}"
+cli.hosts.resolved: "节点={node} 来源={origin} 端点={endpoint} 跳数={hops} 摘要={digest}"
+cli.hosts.dag_valid: "DAG 拓扑有效：最大深度={max_depth} 节点数={nodes} 环路数={cycles}"
+cli.hosts.found_refs: "共找到 {count} 处凭据引用"
+cli.hosts.mutation_ok: "{action} 成功：版本={revision} 持久性={durability}"
+cli.hosts.all_summary: "版本={revision} 主机={hosts} 身份={identities} 复用模板={profiles} 节点={nodes} 默认身份={default_identity}"
+cli.hosts.profiles_empty: "当前未配置任何复用模板"
+cli.hosts.profile_row: "复用模板={id} 身份={identity} 代理={proxy} 提权={privilege} 标签={tags}"
+cli.hosts.profile_detail: |-
+  复用模板：{id}
+  身份：{identity}
+  代理：{proxy}
+  执行配置：{execution}
+  提权策略：{privilege}
+  标签：{tags}
+  描述：{description}
+  版本：{revision}
+cli.hosts.profile_created: "已创建复用模板 {id}（版本 {revision}）"
+cli.hosts.profile_updated: "已更新复用模板 {id}（版本 {revision}）"
+cli.hosts.profile_deleted: "已删除复用模板 {id}（版本 {revision}）"
+cli.hosts.default_identity_set: "已将默认身份设为 {identity}（版本 {revision}）"
+cli.hosts.default_identity_cleared: "已清空默认身份（版本 {revision}）"
+cli.hosts.quick_added: "已添加节点 {node}（主机 {host}，身份 {identity}，版本 {revision}）"
+cli.hosts.sync_source_line: "同步来源={format}:{source_key}（外部ID={external_id}）"
+cli.hosts.identity_inherited: "（继承）"
+cli.vault.status: "凭据库 状态={state} 存储={stores}"
+cli.vault.status_detail: "凭据库 状态={state} 存储={stores} 详情={detail}"
+cli.vault.store_status: "凭据库 存储={store} 状态={state} 可用存储={stores}"
+cli.vault.store_status_detail: "凭据库 存储={store} 状态={state} 可用存储={stores} 详情={detail}"
+cli.vault.action_ok: "凭据库 {action} 成功"
+cli.vault.action_store_ok: "凭据库存储 {store} 执行 {action} 成功"
+cli.vault.locked: "凭据库已锁定"
+cli.vault.locked_store: "凭据库存储 {store} 已锁定"
+cli.vault.doctor_summary: "凭据库诊断 健康={healthy} 引用数={refs} 发现项={findings}"
+cli.vault.saga_result: "{action} 状态={state} 新引用={new_ref} 旧凭据已删={old_deleted} 已补偿={compensated}"
+cli.vault.saga_uncertain: "{action}：执行终态或持久性不确定（严禁重试或删除凭据）"
+cli.vault.refs_summary: "引用={ref} 被引用次数={count}"
+cli.vault.deleted: "已删除凭据 {ref}"
+cli.vault.gc_complete: "安全回收完成：已删除={deleted} 已保留={retained} 缺失={missing}"
+cli.vault.enrolled: "已录入身份={identity} 指纹={fingerprint} 引用={ref} 版本={revision}"
+cli.audit.reconcile_summary: "审计崩溃对账：扫描锁={scanned} 活跃跳过={live} 回收死锁={dead_claimed} 补写中止={aborted}"
+cli.audit.entries_summary: "审计记录：匹配={matched} 展示={shown} 已截断={truncated}"
+cli.doctor.vault_no_cap: "当前运行器未提供凭据库诊断能力"
+cli.doctor.vault_not_configured: "未配置凭据库"
+cli.doctor.summary: "系统诊断（范围：{scope}）：[{healthy}]"
+cli.doctor.inventory: "  资产清单：[{healthy}] | 主机={hosts} 身份={identities} 复用模板={profiles} 节点={nodes} 跳板深度={dag_depth} 错误={errors} 警告={warns}"
+cli.doctor.vault: "  凭据库：[{healthy}] | 引用={refs} 去重={distinct} 发现项={findings}"
+cli.doctor.vault_note: "  凭据库：{note}"
+cli.doctor.store_line: "    存储 {store}：状态={state}"
+cli.doctor.store_line_detail: "    存储 {store}：状态={state} 详情={detail}"
+cli.doctor.sev.info: "提示"
+cli.doctor.sev.warn: "警告"
+cli.doctor.sev.error: "错误"
+cli.doctor.finding_line: "    [{severity}] {code}：{message}"
+cli.doctor.finding_line_subject: "    [{severity}] {code}（{subject}）：{message}"
+cli.playbook.valid: "Playbook 校验通过：标识={id} 名称={name} 版本={version} 步骤数={steps} 摘要={digest}"
+cli.playbook.summary: "Playbook {id} 状态={status} 耗时={duration}（成功={succeeded} 变更={changed} 跳过={skipped} 失败={failed} 未知={unknown} 中止={aborted}）"
+cli.playbook.unknown_warning: "Playbook 包含 OutcomeUnknown 未知终态步骤；重试前请先核验远端状态"
+
+# ---- CLI 哨兵、参数与运行期错误 ----
+cli.err.invalid_config: "CLI 配置无效"
+cli.err.app_not_initialized: "CLI 应用尚未初始化"
+cli.err.usage: "命令行参数无效"
+cli.err.not_configured: "宿主未注入所需的能力回调"
+cli.err.unsupported_runner: "当前引擎运行器不支持该命令能力"
+cli.err.nil_context: "CLI 上下文不能为空"
+cli.err.nil_engine_factory: "EngineFactory 不能为空"
+cli.err.nil_std_streams: "Stdout 与 Stderr 均不能为空"
+cli.err.shutdown_timeout_positive: "ShutdownTimeout 必须为正时长"
+cli.err.nil_session_runner: "EngineFactory 返回了空的 SessionRunner"
+cli.err.capability_required: "需要 {capability} 能力接口"
+cli.err.hook_not_configured: "宿主回调 {hook} 尚未注入"
+cli.err.input_too_large: "输入大小超出允许上限 {max} 字节"
+cli.err.unknown_command: "未知命令 {cmd}（请运行 'xops --help' 查看用法）"
+cli.err.unknown_subcommand: "未知 {cmd} 子命令 {sub}"
+cli.err.help_too_many_topics: "help 最多接受一个主题参数，实际收到 {args}"
+cli.err.unknown_help_topic: "未知帮助主题 {topic}"
+cli.err.version_invalid_arg: "version 仅接受 --json、--lang 或 --help，实际收到 {arg}"
+cli.err.missing_short_value: "短选项 -{flag} 缺少参数值"
+cli.err.missing_long_value: "选项 --{flag} 缺少参数值"
+cli.err.help_no_value: "--help 不接受参数值"
+cli.err.short_help_no_cluster: "-h 不能与其他短标志混写于 {flag}"
+cli.err.unknown_short_flag: "未知短选项 -{flag}"
+cli.err.unknown_long_flag: "未知选项 {flag}"
+cli.err.unexpected_arg: "多余的位置参数 {arg}"
+cli.err.invalid_bool_flag: "布尔选项 --{flag} 的取值 {value} 非法"
+cli.err.invalid_positive_int: "{flag} 需要正整数，实际为 {value}"
+cli.err.invalid_nonneg_int: "{flag} 需要非负整数，实际为 {value}"
+cli.err.invalid_duration: "{flag} 需要正时长（如 30s、5m），实际为 {value}"
+cli.err.empty_perm: "{flag} 权限不能为空"
+cli.err.invalid_octal_perm: "{flag} 需要合法八进制权限位（0001..0777），实际为 {value}"
+cli.err.invalid_key_value: "{flag} 需要 KEY=VALUE 格式，实际为 {value}"
+cli.err.invalid_flag_value: "选项 {flag} 的取值 {value} 非法"
+cli.err.invalid_flag_value_enum: "{flag} 必须为 {allowed} 之一，实际为 {value}"
+cli.err.invalid_field: "{field} 取值 {value} 非法"
+cli.err.invalid_launch_profile: "启动配置组合非法"
+cli.err.invalid_option_layer: "CLI 选项层校验失败"
+cli.err.missing_required_flag: "{cmd} 必须指定 {flag}"
+cli.err.mutually_exclusive_flags: "{flag_a} 与 {flag_b} 不能同时指定"
+cli.err.exactly_one_flag_required: "必须二选一指定 {flag_a} 或 {flag_b}"
+cli.err.arg_count_exact: "{cmd} 需要恰好 {count} 个位置参数：{usage}"
+cli.err.arg_count_at_least: "{cmd} 至少需要 {count} 个位置参数：{usage}"
+cli.err.interactive_no_json: "交互式 {mode} 不支持 --json 输出"
+
+# ---- CLI 退出码与远端执行终态诊断 ----
+cli.exit.invalid_outcome: "SSH 执行失败：无效的执行终态"
+cli.exit.unexpected_outcome: "非预期的执行终态类型 {type}"
+cli.exit.invalid_status: "SSH 执行结束但退出状态无效"
+cli.exit.unreadable_code: "SSH 执行结束但无法读取退出码"
+cli.exit.unexpected_status: "非预期的退出状态类型 {type}"
+cli.exit.signal: "远端进程因信号 {signal} 终止"
+cli.exit.signal_core: "远端进程因信号 {signal} 终止（已生成核心转储）"
+cli.exit.signal_msg: "远端进程因信号 {signal} 终止：{message}"
+cli.exit.signal_core_msg: "远端进程因信号 {signal} 终止（已生成核心转储）：{message}"
+cli.exit.unknown_status: "远端进程已退出但未返回退出状态"
+cli.exit.unknown_status_reason: "远端进程已退出但未返回退出状态：{reason}"
+cli.exit.not_started: "SSH 在启动前失败（阶段：{phase}）"
+cli.exit.not_started_reason: "SSH 在启动前失败（阶段：{phase}）：{reason}"
+cli.exit.outcome_unknown: "SSH 执行终态未知（阶段：{phase}；严禁盲目重试）"
+cli.exit.outcome_unknown_reason: "SSH 执行终态未知（阶段：{phase}；严禁盲目重试）：{reason}"
+
+# ---- CLI 命令族专属错误 ----
+cli.err.forward_empty: "转发规格不能为空"
+cli.err.forward_invalid_dir: "不支持的转发方向 {dir}"
+cli.err.forward_invalid_spec: "转发规格 {spec} 非法"
+cli.err.forward_invalid_port: "端口 {port} 非法"
+cli.err.tun_empty: "-w TUN 设备规格不能为空"
+cli.err.tun_invalid_unit: "TUN 设备编号 {value} 必须为 any 或非负整数"
+cli.err.ssh_missing_target: "缺少目标主机 [user@]host"
+cli.err.ssh_flag_conflict_cmd: "{flag} 模式下不得同时提供远端命令参数"
+cli.err.ssh_control_conflict_bg: "-O 控制模式不能与 -f 后台模式同时使用"
+cli.err.ssh_bg_requires_forward: "-f 后台模式至少需要配合 -N、-M 或一条转发规则（-L/-R/-D/-w）"
+cli.err.ssh_nocmd_requires_forward: "-N 模式至少需要 -M 或一条转发规则（-L/-R/-D/-w）"
+cli.err.ssh_stdio_fwd_unsupported: "-W host:port 标准输入输出转发暂未开放，请改用 -J ProxyJump 或 -O proxy"
+cli.err.ssh_stdio_empty_target: "-W 标准输入输出转发目标模板不能为空"
+cli.err.mux_requires_single_forward: "mux {action} 需要恰好一条转发规则（-L/-R/-D/-w）"
+cli.err.mux_requires_forwards: "mux {action} 至少需要一条转发规则（-L/-R/-D/-w）"
+cli.err.mux_detached_handshake_conflict: "--detached-handshake 仅适用于 'mux daemon' 子命令"
+cli.err.mux_detached_handshake_empty: "--detached-handshake 握手套接字路径不能为空"
+cli.err.diag_writer_invalid: "诊断输出器需要非空的输出流"
+cli.err.tunnel_requires_forward: "tunnel 至少需要一条转发规则（-L/-R/-D/-w）"
+cli.err.exec_missing_target: "exec 缺少目标主机或节点选择器（--all/--nodes/--tags）"
+cli.err.exec_missing_command: "exec 缺少待执行的远端命令"
+cli.err.exec_batch_priv_unsupported: "批量 exec 不支持交互式 --sudo/--su/--doas 提权，请使用单目标或 Playbook"
+cli.err.exec_privilege_conflict: "--privilege 不能与 --sudo/--su/--doas 同时指定"
+cli.err.exec_plan_failed: "构造命令执行计划失败"
+cli.err.exec_selector_invalid: "目标选择器非法"
+cli.err.exec.script_args_require_dash: "使用 --shell 传递脚本参数时必须置于 '--' 之后"
+cli.err.exec.pos_target_conflict_selector: "位置目标参数不能与 --all/--nodes/--tags/--targets 同时使用"
+cli.err.exec.symlink_policy_requires_file: "--symlink-policy 仅可与 --shell <file> 本地脚本文件配合使用"
+cli.err.scp_endpoint_mismatch: "scp 源与目标必须一端为本地路径、另一端为 [user@]host:<remote_path>"
+cli.err.scp_download_symlink_policy: "scp 下载仅允许 --symlink-policy=reject、skip、follow 或 contained_relative"
+cli.err.scp_upload_symlink_policy: "scp 上传不支持 --symlink-policy=follow，请改用 skip 或 follow_operator_source"
+cli.err.scp_recursive_symlink_policy: "递归目录上传（-r）仅允许 --symlink-policy=reject 或 skip"
+cli.err.scp_local_root_relative: "指定 --local-root 时，本地源必须为沙箱相对路径"
+cli.err.scp_recursive_dot_abs: "递归上传当前目录 '.' 需要绝对工作目录或显式指定 --local-root"
+cli.err.scp_no_remote_base: "远端路径 {path} 不含文件名组件，无法推导本地目标名"
+cli.err.sftp_recover_usage: "sftp recover 需要 0 个参数（全量恢复）或 <target> <transfer_id>"
+cli.err.vault_identity_exists: "身份 {id} 已存在（可传 --replace 覆盖）"
+cli.err.vault_node_not_found: "节点 {id} 不存在"
+cli.err.playbook_decode_failed: "解析 Playbook {source} 失败"
+cli.err.playbook_empty: "Playbook 输入为空"
+cli.err.playbook_must_be_object: "Playbook 顶层文档必须为对象而非数组"
+cli.err.playbook_yaml_failed: "Playbook YAML 解码失败"
+cli.err.playbook_yaml_dup_key: "Playbook YAML 存在重复键 {key}"
+cli.err.playbook_yaml_no_alias: "Playbook YAML 禁止使用别名引用"
+cli.err.mcp_token_sources_exclusive: "--token-ref、--token-file 与 --token-env 互斥，最多只能指定一项"
+cli.err.mcp.unlock_sources_exclusive: "--unlock-passphrase-stdin 与 --unlock-passphrase-env 互斥，不能同时指定"
+cli.err.mcp.unlock_stdin_forbids_stdio: "--unlock-passphrase-stdin 不能与 --transport stdio 同时使用（stdin 专用于 JSON-RPC 通信）；请改用 --unlock-passphrase-env 或 --transport http"
+cli.err.config.prune_requires_sync: "--prune 必须与 --sync 同时使用"
+cli.err.config.follow_includes_requires_file: "--follow-includes 必须指定本地 --file 路径（不支持 --stdin）"
+cli.err.config.sync_source_required: "配合 --stdin 使用 --sync 时必须指定 --sync-source 或 --source-name"
+cli.err.hosts.default_identity_usage: "hosts default-identity 必须二选一指定 <identity_id> 或 --clear（不可同时指定）"
+cli.err.hosts.quick_add_missing_target: "hosts add 缺少目标参数 [名称] [user@]host[:port]"
+cli.err.hosts.quick_add_invalid_target: "添加目标 {target} 格式非法（期望 [user@]host[:port]）"
+cli.err.hosts.quick_add_identity_conflict: "--identity 不能与内联用户名或认证参数同时指定"
+
+# ---- cmd/xops 组合根装配与宿主钩子错误 ----
+cmd.err.config_decode_failed: "解码配置字段 {field} 失败"
+cmd.err.config_invalid_value: "配置字段 {field} 的取值 {value} 非法"
+cmd.err.audit_log_in_home_dir: "policy.guardrail.audit_log {path} 禁止将审计根目录直接置于用户家目录，请改用状态目录子路径或专用私有目录"
+cmd.err.env_not_initialized: "环境包装器 homeAwareEnv 尚未初始化"
+cmd.err.resolve_dir_failed: "解析 {target} 失败"
+cmd.err.invalid_dir_path: "{target} 路径 {path} 非法"
+cmd.err.takeover_invalid_outcome: "交互式 SSH 接管返回无效终态"
+cmd.err.takeover_not_started: "交互式 SSH 接管启动前失败（{phase}/{code}）：{reason}"
+cmd.err.takeover_outcome_unknown: "交互式 SSH 接管终态未知（{phase}/{code}）：{reason}"
+cmd.err.audit_read_failed: "读取本地审计日志失败"
+cmd.err.audit_line_invalid: "审计日志第 {line} 行格式非法"
+cmd.err.file_too_large: "文件 {path} 超出最大允许大小 {max} 字节"
+cmd.err.file_size_exceeds_limit: "文件 {path} 大小 {size} 字节超过上限 {max} 字节"
+cmd.err.shutdown_stage_failed: "停机阶段 {stage} 关闭失败"
+cmd.err.vault_unknown_default: "vault.default_store {store} 不是已知的默认存储"
+cmd.err.vault_unsupported_kind: "不支持的凭据库存储 {name} 类型 {kind}"
+cmd.err.init_component_failed: "初始化组件 {component} 失败"
+cmd.err.load_config_failed: "加载 config.yaml 失败"
+cmd.err.reconcile_failed: "启动期崩溃审计对账失败"
+cmd.err.mcp_secret_in_sandbox: "MCP 敏感文件 {kind}（{path}）禁止位于 {sandbox}（{root}）沙箱目录内"
+cmd.err.mcp_token_file_read_failed: "读取 MCP Bearer 令牌文件 {path} 失败"
+cmd.err.mcp_token_empty: "来自 {source} 的 MCP Bearer 令牌不能为空"
+cmd.err.mcp_token_invalid_syntax: "来自 {source} 的 MCP Bearer 令牌包含非法空白或控制字符"
+cmd.err.mcp_token_verifier_init_failed: "初始化 MCP Bearer 令牌核验器失败"
+cmd.err.detached_mux_spawn_failed: "拉起后台多路复用守护进程失败"
+cmd.err.detached_mux_handshake_failed: "后台多路复用守护进程握手失败"
+cmd.err.detached_mux_remote_error: "后台多路复用守护进程启动失败：{msg}"
+cmd.config.not_initialized: "未找到配置文件 {path}；请先运行 'xops init'（或 'xops config init'）完成初始化"
+cmd.config.not_initialized_legacy: "未找到配置文件 {path}（检测到旧版 ≤ v0.16.0 配置 {legacy}）；请运行 'xops init' 全新初始化，或运行 'xops-migrate' 迁移旧配置"
+cmd.init.offline_fallback_banner: "当前环境未检测到可用系统钥匙串，将回退至本地加密离线凭据库（offline_aead）。"
+cmd.init.unlock_mode_risk_guide: |
+  请选择本地加密离线凭据库（offline_aead）的解锁方式：
+
+    [1] passphrase（主口令模式，推荐用于交互终端与高安全要求主机）
+        - 通过 Argon2id KDF 派生密钥，主密钥绝不落盘，静态安全性高。
+        - 解锁后的 DEK 由同用户本地安全代理在内存中按空闲超时缓存（默认 15m）供跨命令复用；
+          持久化 MCP 服务可在启动期一次性解锁（HTTP 交互终端或 --unlock-passphrase-env）。
+        - 风险提示：遗忘主口令将永久无法恢复已保存的密文。
+
+    [2] key_file（密钥文件自动解锁模式，适用于无头服务器、定时任务与无人值守 MCP）
+        - 自动生成仅属主可读（0600 / 当前用户 ACL）的 32 字节密钥文件（~/.xops/vault.key），
+          CLI / 自动化 / MCP 按需自动解锁，无需手动输入口令。
+        - 安全风险：明文密钥直接保存在本机磁盘，安全性完全依赖操作系统账户隔离与磁盘加密；
+          一旦本机账户被攻破或备份泄露，离线库中的全部密文将直接暴露。
+cmd.init.unlock_mode_title: "离线凭据库解锁模式"
+cmd.init.unlock_mode_prompt: "请选择解锁模式 [1=passphrase, 2=key_file]"
+cmd.init.unlock_mode_invalid: "无效选择；请输入 1（passphrase）或 2（key_file）"
+cmd.init.offline_noninteractive_need_flag: "非交互终端或 --json 模式下无法交互选择离线凭据库解锁方式；请显式传入 '--unlock key_file'"
+cmd.init.vault_mode_conflict: "已有离线凭据库采用 {existing} 解锁模式，与请求的 {requested} 冲突；请沿用原模式，或运行 'xops creds rewrap' 在不丢失已有密文的前提下无损切换"
+cmd.mcp.unlock_store_not_found: "未找到配置中的 MCP 解锁凭据库 {store}"
+cmd.mcp.unlock_store_not_passphrase: "MCP 解锁凭据库 {store} 未采用 passphrase 解锁模式（当前：{mode}）"
+cmd.mcp.unlock_multi_store_need_flag: "检测到多个已锁定的 passphrase 离线凭据库（{stores}）；非交互单口令源下请使用 --unlock-store 显式指定单个目标库"
+cmd.mcp.unlock_no_passphrase_stores: "当前配置中没有需要解锁的已锁定 passphrase 离线凭据库"
+cmd.mcp.unlock_env_empty: "MCP 凭据库解锁口令环境变量 {env} 未设置或为空"
+cmd.mcp.unlock_stdin_empty: "从标准输入读取的 MCP 凭据库解锁口令不能为空"
+cmd.mcp.unlock_stdin_too_large: "从标准输入读取的 MCP 凭据库解锁口令超过最大长度限制 {max} 字节"
+cmd.mcp.unlock_tty_unavailable: "无法在 MCP 启动期交互解锁 passphrase 离线凭据库：当前无可用交互终端；请改用 --unlock-passphrase-env <VAR>、--unlock-passphrase-stdin（仅 --transport http），或通过 'xops creds rewrap --mode key_file' 切换解锁模式"
+cmd.mcp.unlock_warn_locked: "xops-mcp: 警告：passphrase 离线凭据库 [{stores}] 仍处于锁定状态，其中的凭据在运行期将不可用（可在交互终端启动 'xops mcp --transport http' 自动解锁、传入 --unlock-passphrase-env <VAR>，或执行 'xops creds rewrap --mode key_file' 切换为密钥文件模式）"
+cmd.mcp.unlock_success: "xops-mcp: 已在启动期解锁离线凭据库 store={store}（仅本进程内存、只读）"
+
+# ---- CLI 参数字段嵌套标签 ----
+cli.field.local_file_path: "本地文件路径"
+cli.field.control_socket_path: "控制套接字路径"
+cli.field.remote_dest_path: "远端目标路径"
+cli.field.remote_source_path: "远端源路径"
+cli.field.local_source_path: "本地源路径"
+cli.field.local_rel_path: "本地相对路径"
+cli.field.local_dir_name: "本地目录名"
+cli.field.local_dest_path: "本地目标路径"
+cli.field.local_dest_filename: "本地目标文件名"
+cli.field.local_dest_rel_path: "本地目标相对路径"
+cli.field.remote_path: "远端路径"
+cli.field.old_path: "旧路径"
+cli.field.new_path: "新路径"
+cli.field.transfer_id: "传输 ID"
+cli.field.tag: "标签"
+cli.field.alias: "别名"
+cli.field.secret_ref: "凭据引用"
+cli.field.profile_id: "复用模板 ID"
+cli.field.sync_source: "同步来源"
+
+# ---- cmd/xops 目标目录与配置路径嵌套标签 ----
+cmd.target.audit_log_dir: "policy.guardrail.audit_log 目录"
+cmd.target.audit_log_file: "policy.guardrail.audit_log 文件"
+cmd.target.local_identity: "本机身份"
+cmd.target.home_dir: "用户主目录"
+cmd.target.default_state_dir: "默认状态目录"
+cmd.target.initial_remote_dir: "初始远端目录"
+cmd.target.working_dir: "工作目录"
+cmd.target.default_vault_dir: "默认凭据库目录"
+cmd.target.vault_store: "凭据库存储 {name}"
+cmd.target.vault_key_file: "凭据库存储 {name} 的 key_file"
+cmd.target.mcp_token_file: "MCP 令牌文件"
+cmd.target.mcp_transfer_root: "MCP 传输根目录"
+cmd.target.mcp_artifact_root: "MCP 产物根目录"
+
+# ---- cmd/xops 宿主组件嵌套标签 ----
+cmd.comp.inventory_store: "资产存储"
+cmd.comp.wal_journal_store: "WAL 日志存储"
+cmd.comp.terminal_adapter: "终端适配器"
+cmd.comp.interaction_adapter: "交互适配器"
+cmd.comp.sshfp_lookup_adapter: "SSHFP 查询适配器"
+cmd.comp.openssh_importer: "OpenSSH 导入器"
+cmd.comp.csv_importer: "CSV 导入器"
+cmd.comp.process_instance_id: "进程实例 ID"
+cmd.comp.audit_sink: "审计落盘器"
+cmd.comp.audit_reconciler: "审计对账器"
+cmd.comp.default_offline_vault: "默认离线凭据库"
+cmd.comp.platform_keychain_vault: "平台 os_keychain 凭据库"
+cmd.comp.router_vault: "路由凭据库"
+cmd.comp.configured_router_vault: "已配置路由凭据库"
+cmd.comp.vault_control_router: "多库凭据控制路由器"
+cmd.comp.offline_aead_vault: "offline_aead 凭据库 {name}"
+cmd.comp.os_keychain_vault: "os_keychain 凭据库 {name}"
+cmd.comp.external_helper_vault: "external_helper 凭据库 {name}"
+cmd.comp.detached_mux_spawner: "后台多路复用派生器"
+
+# ---- ADR-020 Phase P3-T2 CLI 提权 / 脚本 / 批量 SCP ----
+cli.exec.batch_prompt_seq_note: "批量目标使用交互式 --prompt-password 时将自动按顺序执行；如需并发请改用 --password-ref"
+cli.scp.batch_summary: "批量 SCP 完成：成功={succeeded} 失败={failed} 耗时={duration}"
+cli.scp.batch_node_ok: "  [成功] {node}：已上传 {files} 个文件（{bytes}）-> {path}"
+cli.scp.batch_node_fail: "  [失败] {node}：{err}"
+cli.scp.relayed: "已从 {src} 直转 {files} 个文件（{bytes}）至 {dst}"
+cli.err.exec.shell_conflict_cmd: "--shell 不能与位置命令参数同时使用"
+cli.err.exec.script_empty: "脚本输入为空"
+cli.err.exec.script_no_pty: "脚本模式不支持分配伪终端 PTY（-t/-tt）"
+cli.err.scp.ifile_forbidden: "不支持 -I/--ifile；请改用 --nodes、--tags 或 --all 选择器"
+cli.err.scp.batch_remote_conflict: "批量 SCP 选择器（--all/--nodes/--tags）要求使用不带 host: 前缀的 <本地源> <远端目标>"
+cli.err.scp.relay_flag_conflict: "{flag} 仅支持远端到远端 SCP 直转模式"
+cli.err.scp.sftp_server_requires_priv: "--sftp-server 必须搭配已启用的提权模式（--sudo/--doas/--privilege）"
+cli.err.ssh.privilege_conflict: "提权选项不能与 {flag} 同时使用"
+
+# ---- ADR-020 Phase P3-T3 CLI 资产探测 / Vault 运维 / MFA / Doctor Fix / 首连记忆 ----
+cli.remember.saved: "已记忆入库：节点={node} 主机={host} 身份={identity} 版本={rev}"
+cli.hosts.probe_summary: "探测汇总：总计={total} 成功={succeeded} 失败={failed} 已保存={saved}"
+cli.hosts.probe_ok: "  [成功] {target}：方言={dialect} 解释器={interpreter} 系统={os} 已保存={saved}"
+cli.hosts.probe_ok_priv: "  [成功] {target}：方言={dialect} 解释器={interpreter} 系统={os} 提权={privilege} 已保存={saved}"
+cli.hosts.probe_fail: "  [失败] {target}：{err}"
+cli.hosts.verify_enrolled: "已验证并入库节点={node} 主机密钥指纹={fingerprint} 版本={rev}"
+cli.hosts.rename_ok: "已重命名节点 {old} -> {new}（版本={rev} 级联更新跳板={jumps} 级联更新父引用={parents} 保留旧别名={kept_alias}）"
+cli.hosts.sync_rename_line: "  已同步派生节点 ID：{old} -> {new}（级联更新跳板={jumps} 级联更新父引用={parents}）"
+cli.hosts.policy_drift_warn: "警告：将节点 {old} 重命名为 {new} 会削弱安全护栏 node_overrides 保护"
+cli.hosts.stale_id_warn: "警告：节点 {node} 的 ID 与当前目标 {endpoint} 不符；可执行 'xops hosts node rename {node} {suggested}' 或传入 --sync-node-ids"
+cli.vault.inspect_summary: "凭据库体检：格式版本={version} 解锁模式={mode} 代际={generation} 条目={items} 损坏={corrupt} 孤儿暂存={orphans} 残余目录={stale_dirs}"
+cli.vault.inspect_kdf: "  KDF={kdf} 轮次={time} 内存KiB={memory} 并行度={threads} 隔离级别={isolation}"
+cli.vault.rewrap_ok: "凭据库密钥重包完成：{from} -> {to} 代际={generation} 配置已同步={config_synced}"
+cli.vault.reencrypt_ok: "凭据库全量重加密完成：代际 {from} -> {to} 条目={items} 演练={dry_run}"
+cli.vault.clone_ok: "凭据库已克隆至 {dest}：代际={generation} 条目={items} 已校验文件={verified}"
+cli.vault.restore_ok: "凭据库已从 {src} 恢复：代际={generation} 条目={items} 已校验文件={verified}"
+cli.vault.prune_ok: "凭据库清理（演练={dry_run}）：暂存文件={temp_files} 重加密残余目录={reencrypt_dirs} 跳过活跃锁={active_locks} 回收空间={bytes}"
+cli.vault.enroll_totp_ok: "已为身份 {identity} 登记 TOTP 规则：凭据引用={ref} 版本={rev}"
+cli.vault.enroll_challenge_ok: "已为身份 {identity} 登记质询规则（{kind}）：版本={rev}"
+cli.doctor.fix_summary: "安全修复汇总（{dry_run}）：计划={planned} 已应用={applied} 无变更={noop} 已跳过={skipped} 失败={failed}"
+cli.doctor.fix_action_line: "  [{status}] {class}（{subject}）：{message}"
+cli.doctor.fix_action_line_nosub: "  [{status}] {class}：{message}"
+cli.err.remember.alias_requires_remember: "--alias 必须与 --remember 同时使用"
+cli.err.remember.conflict_flag: "--remember 不能与 {flag} 同时使用"
+cli.err.remember.scp_mode_conflict: "--remember 仅支持单目标 SCP 上传或下载"
+cli.err.hosts.probe_target_conflict: "hosts probe 不能将位置目标与批量选择器（--all/--nodes/--tags）混用"
+cli.err.hosts.probe_missing_target: "hosts probe 需要指定至少一个目标或批量选择器（--all/--nodes/--tags）"
+cli.err.hosts.probe_save_priv_profile_conflict: "无法为节点 {node} 保存探测到的提权方式 {probed}：与复用模板 {profile} 继承的提权方式 {inherited}（口令引用 {ref}）冲突；请更新该模板，或为节点显式配置提权方式与口令引用"
+cli.err.hosts.verify_update_conflict: "--verify 仅支持在添加节点时使用（hosts add / hosts node add）"
+cli.err.hosts.bundle_incomplete: "内联三实体包建档必须同时提供 --address 与 --user"
+cli.err.hosts.update_shared_ref_conflict: "无法通过内联模式覆盖被其他节点共享的 {kind} {id}；请显式指定 --host/--identity 或改用 'xops hosts {kind} update'"
+cli.err.hosts.new_id_sync_conflict: "--new-id 与 --sync-id 互斥，不能同时指定"
+cli.err.hosts.rename_flag_update_only: "{flag} 仅支持在 hosts node update 中使用"
+cli.err.vault.rewrap_kdf_incomplete: "--kdf-time、--kdf-memory 与 --kdf-threads 必须同时指定"
+cli.err.vault.rewrap_kdf_mode_conflict: "--kdf-* 参数仅适用于 --mode passphrase"
+cli.err.vault.rewrap_keyfile_mode_conflict: "--key-file 仅适用于 --mode key_file"
+cli.err.vault.identity_arg_conflict: "不能同时指定位置身份参数与 --id/--identity-id"
+cli.err.doctor.fix_flag_requires_fix: "{flag} 必须与 --fix 同时使用"
+cli.err.doctor.fix_requires_confirm: "doctor --fix 会修改本地状态；请传入 --yes 确认执行，或传入 --dry-run 预览计划"
+cli.err.exec.batch_priv_timeout_unsupported: "批量 exec 模式不支持 --privilege-timeout；请改用 --timeout"
+cli.scp.symlinks_skipped: "按 --symlink-policy=skip 跳过 {count} 个软链接"
+cli.scp.files_skipped: "已跳过 {count} 个已存在文件"
+cli.hint.symlink_policy_download: "提示：如需处理软链接，请使用 --symlink-policy skip（跳过软链接）、follow（跟随下载实体）或 contained_relative 重试"
+cli.hint.symlink_policy_upload: "提示：如需处理软链接，请使用 --symlink-policy skip（跳过软链接）或 follow_operator_source（单文件）重试"
+
+# --- transfer-ux ---
+cli.hint.unknown_flag_help: "提示：运行 'xops {cmd} --help' 查看可用选项"
+cli.hint.unknown_flag_root_help: "提示：运行 'xops --help' 查看可用选项"
+cli.hint.did_you_mean: "提示：你是不是想输入 {suggestions}？"
+cli.hint.cmd_synonym_ls: "提示：查看已配置节点请用 'xops hosts list'，查看远端文件请用 'xops sftp ls <目标> <路径>'"
+cli.hint.cmd_synonym_migrate: "提示：迁移工具是随附的独立二进制文件 'xops-migrate'（并非 xops 子命令），请直接运行 'xops-migrate plan' 或 'xops-migrate --help'"
+cli.hint.cmd_synonym_single: "提示：请使用 '{command}'"
+cli.hint.scp_overwrite: "提示：如需覆盖已有目标，请使用 -f/--force 重试；如需明确禁止覆盖，请使用 -n/--no-clobber"
+
+# --- hosts-asset ---
+cli.hosts.col.alias: "别名"
+cli.hosts.col.aliases: "别名"
+cli.hosts.col.node_id: "节点 ID"
+cli.hosts.col.host_id: "主机 ID"
+cli.hosts.col.identity_id: "身份 ID"
+cli.hosts.col.profile_id: "复用模板 ID"
+cli.hosts.col.endpoint: "地址"
+cli.hosts.col.user: "用户"
+cli.hosts.col.auth: "认证方式"
+cli.hosts.col.dialect: "环境"
+cli.hosts.col.privilege: "提权"
+cli.hosts.col.tags: "标签"
+cli.hosts.col.profiles: "复用模板"
+cli.hosts.col.origin: "来源"
+cli.hosts.col.sync: "同步来源"
+cli.hosts.col.proxy: "跳板代理"
+cli.hosts.col.identity: "身份"
+cli.hosts.col.desc: "描述"
+cli.hosts.col.target: "目标"
+cli.hosts.col.status: "状态"
+cli.hosts.col.os: "系统"
+cli.hosts.col.interpreter: "解释器"
+cli.hosts.col.duration: "耗时"
+cli.hosts.col.saved: "已保存"
+cli.hosts.empty_onboarding: |
+  当前尚未配置任何节点。
+
+  快速开始：
+    xops hosts add user@192.0.2.10 --alias web-01   快速添加一台主机
+    xops config import ~/.ssh/config --plan         预览并导入现有 SSH 配置
+    xops tui                                        打开交互式终端工作台
+cli.hosts.section.nodes: "节点 ({count})"
+cli.hosts.section.profiles: "复用模板 ({count})"
+cli.hosts.section.hosts: "主机 ({count})"
+cli.hosts.section.identities: "身份 ({count})"
+cli.hosts.val.none: "无"
+cli.hosts.val.direct: "直连"
+cli.hosts.val.disabled: "已禁用"
+cli.hosts.val.yes: "是"
+cli.hosts.val.no: "否"
+cli.hosts.auth.private_key: "私钥认证"
+cli.hosts.auth.password: "密码认证"
+cli.hosts.auth.password_prompt: "密码（交互输入）"
+cli.hosts.auth.agent: "SSH Agent"
+cli.hosts.auth.keyboard_interactive: "交互质询"
+cli.hosts.auth.composite: "组合认证"
+cli.hosts.card.node: "节点："
+cli.hosts.card.host: "主机："
+cli.hosts.card.identity: "身份："
+cli.hosts.card.profile: "复用模板："
+cli.hosts.card.endpoint: "连接地址："
+cli.hosts.card.login_identity: "登录身份："
+cli.hosts.card.user: "用户名："
+cli.hosts.card.auth: "认证方式："
+cli.hosts.card.execution: "执行环境："
+cli.hosts.card.privilege: "提权策略："
+cli.hosts.card.proxy: "跳板代理："
+cli.hosts.card.profiles: "复用模板："
+cli.hosts.card.aliases: "别名："
+cli.hosts.card.tags: "标签："
+cli.hosts.card.description: "描述："
+cli.hosts.card.sync_source: "同步来源："
+cli.hosts.card.revision: "配置版本："
+cli.hosts.card.aliases_paren: "{id}（别名：{aliases}）"
+cli.hosts.card.endpoint_host: "{endpoint}（主机 ID：{host_id}）"
+cli.hosts.card.identity_detail: "{user}（{auth} · 身份 ID：{id}）"
+cli.hosts.card.identity_inherited_detail: "{user}（{auth} · 继承自 {id}）"
+cli.hosts.card.exec_detail: "{dialect} / {interpreter}（登录模式：{login}）"
+cli.hosts.card.priv_optin_note: "{method}（需显式加 --priv / --sudo 启用）"
+cli.hosts.card.priv_optin_ref: "{method}（凭据：{ref} · 需显式加 --priv 启用）"
+cli.hosts.probe.status_ok: "成功"
+cli.hosts.probe.status_fail: "失败"
+cli.hosts.probe.single_ok: "[{status}] {target}  系统={os}  方言={dialect}  解释器={interpreter}"
+cli.hosts.probe.single_ok_priv: "[{status}] {target}  系统={os}  方言={dialect}  解释器={interpreter}  提权={privilege}"
+cli.hosts.probe.saved_note: "（已保存到配置）"
+cli.hosts.probe.batch_done: "探测完成：{succeeded} 台成功，{failed} 台失败（耗时 {duration}）"
+cli.hosts.probe.batch_done_saved: "探测完成：{succeeded} 台成功，{failed} 台失败，已保存 {saved} 台（耗时 {duration}）"
+cli.hosts.resolve_trace: "  解析路径：{trace}"
+cli.hosts.resolve_probe_err: "探测错误={err}"
+cli.hosts.mut.host_created: "已创建主机 {id}（版本 {rev}）"
+cli.hosts.mut.host_updated: "已更新主机 {id}（版本 {rev}）"
+cli.hosts.mut.host_deleted: "已删除主机 {id}（版本 {rev}）"
+cli.hosts.mut.identity_created: "已创建身份 {id}（版本 {rev}）"
+cli.hosts.mut.identity_updated: "已更新身份 {id}（版本 {rev}）"
+cli.hosts.mut.identity_deleted: "已删除身份 {id}（版本 {rev}）"
+cli.hosts.mut.node_created: "已添加节点 {id}（版本 {rev}）"
+cli.hosts.mut.node_updated: "已更新节点 {id}（版本 {rev}）"
+cli.hosts.mut.node_deleted: "已删除节点 {id}（版本 {rev}）"
+cli.hosts.mut.durability_warn: "警告：配置写入持久性状态为 {status}，请核验配置文件"
+cli.hosts.rename_kept_alias_note: "（已保留旧别名）"
+cli.hosts.rename_ok_clean: "已重命名节点 {old} -> {new}（版本 {rev}，更新跳板 {jumps}，更新父引用 {parents}）"
+cli.config.import_plan_summary: "预检计划（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
+cli.config.import_apply_summary: "{label}完成（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
+cli.config.import_dryrun_summary: "{label}试运行（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
+cli.config.schema.csv: |
+  XOps CSV 主机清单导入规范（format: csv）
+
+  必填列（表头不区分大小写，列顺序任意）：
+    name          别名：alias, id, node, node_id          节点唯一标识 / 主别名
+    host          别名：address, hostname                 主机名、IPv4 或 IPv6 地址
+    user          别名：username                          SSH 登录用户名
+
+  可选列：
+    port          默认值：22                              SSH 端口（1..65535）
+    key_path      别名：key_paths, identity_file          私钥路径（分号 ';' 分隔；留空使用 SSH Agent）
+    cert_path     别名：cert_paths, certificate_file      SSH 证书路径（分号 ';' 分隔；需配合 key_path）
+    proxy_jump    别名：jump                              逗号分隔跳板链路（如 bastion 或 hop1,hop2）
+    aliases                                               附加节点别名（分号 ';' 分隔）
+    tags                                                  节点标签（分号 ';' 分隔）
+    description   别名：desc                              节点描述信息
+
+  解析规则：
+    - 多值分隔符：key_path、cert_path、aliases、tags 均使用分号 ';' 分隔。
+    - '#' 开头为注释行；自动忽略空行与 UTF-8 BOM。
+    - 无表头 4 列紧凑格式：alias,address,port,user
+    - 禁止包含任何明文机密列（触发失败关闭拒绝）：
+      password, passwd, pass, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password
+
+  最小示例：
+    name,host,port,user,key_path,tags,aliases
+    web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,prod;web,web;app1
+    db-01,192.0.2.20,2222,ops,,prod;db,primary-db
+cli.config.schema.openssh: |
+  XOps OpenSSH 配置导入规范（format: openssh）
+
+  核心支持指令：
+    Host              非通配主机别名 -> 节点 ID（裸 IP 自动重映射为 ssh-<8hex>）
+    HostName          目标主机名或 IP（省略时尝试按 Host 解析）
+    User              SSH 登录用户名（省略时回退本机当前用户）
+    Port              SSH 端口 1..65535（默认 22）
+    IdentityFile      私钥路径（可重复；留空使用 SSH Agent）
+    CertificateFile   SSH 证书路径（需配合 IdentityFile）
+    ProxyJump         跳板链路（同源重映射后的裸 IP 别名会自动级联改写）
+    ProxyCommand      自定义代理命令
+    Include           导入本地文件且指定 --follow-includes 时自动递归展开
+
+  说明：
+    - 通配块（如 Host *）仅提供继承默认值，不会生成独立节点。
+    - 建议先执行 'xops config import ~/.ssh/config --plan --follow-includes' 预览变更。
+    - 明文密码严禁写入配置，请通过 'xops creds' 安全录入凭据库。
+
+  最小示例：
+    Host web-01
+      HostName 192.0.2.10
+      User deploy
+      Port 22
+      IdentityFile ~/.ssh/id_ed25519
+cli.vault.state.ready_keyfile: "待机（使用密钥文件按需自动解锁）"
+cli.vault.state.locked: "已锁定"
+cli.vault.state.unlocked: "已解锁"
+cli.vault.state.uninitialized: "未初始化"
+cli.vault.mode_suffix: " 解锁模式={mode}"
+cli.vault.init_ok: "凭据库初始化完成"
+cli.vault.init_store_ok: "凭据库存储 {store} 初始化完成"
+cli.vault.unlock_ok: "凭据库已解锁"
+cli.vault.unlock_store_ok: "凭据库存储 {store} 已解锁"
+cli.vault.unlock_session_hint: "已通过同用户本地安全代理缓存解锁会话（空闲超时或执行 'xops creds lock' 后自动锁定）。"
+cli.vault.health.ok: "正常"
+cli.vault.health.bad: "异常"
+cli.vault.action.enroll_password: "录入登录密码"
+cli.vault.action.set_node_privilege: "设置节点提权密码"
+cli.vault.action.rotate_secret: "轮换凭据机密"
+cli.vault.migrate.none: "存储 {from} 中未找到被引用的凭据；无需迁移至 {to}。"
+cli.vault.migrate.plan_summary: "迁移计划（{from} -> {to}）：{secrets} 条凭据，共 {refs} 处引用（试运行）。"
+cli.vault.migrate.plan_item: "  {ref}（{refs} 处引用）"
+cli.vault.migrate.plan_delete_note: "提示：正式执行时，--delete-source 将在提交后安全删除已无引用的源凭据。"
+cli.vault.migrate.plan_default_note: "提示：正式执行时，--set-default 将更新默认凭据库 vault.default_store 为 {to}。"
+cli.vault.migrate.ok: "已将 {migrated} 条凭据（{refs} 处引用）从 {from} 迁移至 {to}（版本={rev}，已删源条目={deleted}，已同步默认库={synced}）。"
+cli.vault.migrate.default_synced: "已更新默认凭据库 vault.default_store 为 {store}。"
+cli.vault.migrate.source_retained: "保留了 {count} 条仍被资产配置或活跃暂存租约引用的源凭据。"
+cli.vault.migrate.rolled_back: "迁移（{from} -> {to}）已安全回滚，并清理了目标库暂存凭据。"
+cli.vault.migrate.uncertain: "迁移（{from} -> {to}）处于不确定状态；严禁重试或删除凭据，请核对配置并运行 'xops creds doctor'。"
+cli.err.config.format_undetected: "无法自动识别配置文件格式，请使用 --format 指定（支持：openssh、csv）"
+cli.err.hosts.id_arg_conflict: "不能同时指定位置 ID 参数与 --id"
+cli.err.vault.migrate_same_store: "--from 与 --to 必须指定不同的凭据存储：{store}"
+cli.hint.hosts_add_identity: "提示：请使用 'xops hosts add <名称> user@host' 或 --user <用户> 指定登录用户，或传 --identity <身份 ID>，亦可先通过 'xops hosts default-identity <身份 ID>' 设置全局默认身份"
+cli.hint.vault_locked: "提示：离线凭据库处于锁定状态。可运行 'xops creds unlock' 解锁本地会话，或在无头/自动化环境运行 'xops creds rewrap --mode key_file --key-file ~/.xops/vault.key' 切换为密钥文件自动解锁。"
+
+# --- ops-playbook ---
+cli.err.playbook.yaml_at_line: "第 {line} 行第 {col} 列（{path}）"
+cli.err.playbook.expected_object: "第 {line} 行第 {col} 列（{path}）：期望对象格式（例如 {example}），但收到了 {got}"
+cli.err.playbook.expected_array: "第 {line} 行第 {col} 列（{path}）：期望非空列表，但收到了 {got}"
+cli.err.playbook.missing_fields: "缺少必填字段：{fields}"
+cli.err.playbook.missing_fields_at: "第 {line} 行第 {col} 列（{path}）：缺少必填字段：{fields}"
+cli.err.playbook.unknown_field: "第 {line} 行第 {col} 列（{path}）：未知字段（允许的字段：{allowed}）"
+cli.err.playbook.disallowed_field: "第 {line} 行第 {col} 列（{path}）：动作类型 {kind} 不支持该字段（允许的字段：{allowed}）"
+cli.err.playbook.invalid_enum: "第 {line} 行第 {col} 列（{path}）：不支持的值 {value}（可选值：{allowed}）"
+cli.err.playbook.invalid_version: "第 {line} 行第 {col} 列（version）：不支持的 Playbook 版本 {value}（仅支持 version: 2）"
+cli.err.playbook.target_empty: "第 {line} 行第 {col} 列（target）：必须至少指定一种目标选择条件（all: true、nodes 或 tags）"
+cli.err.playbook.nested_ensure: "第 {line} 行第 {col} 列（{path}）：不允许嵌套 ensure 动作"
+cli.err.playbook.ensure_check_kind: "第 {line} 行第 {col} 列（{path}）：ensure.check 仅支持 shell 或 script，但收到了 {value}"
+cli.err.playbook.yaml_dup_key_at: "第 {line} 行第 {col} 列：YAML 存在重复键 {key}"
+cli.err.playbook.yaml_no_alias_at: "第 {line} 行第 {col} 列：禁止使用 YAML 别名"
+cli.err.playbook.path_err: "字段 {path}"
+cli.err.playbook.type_mismatch: "第 {line} 行第 {col} 列（{path}）：字段值类型无效，收到了 {got}"
+cli.err.audit.prefix_too_short: "操作 ID 前缀 {value} 过短（请至少提供 8 位十六进制字符或完整操作 ID）"
+cli.err.audit.op_not_found: "未找到匹配操作 ID {value} 的审计记录"
+cli.err.audit.op_ambiguous: "操作 ID 前缀 {value} 匹配到 {count} 条记录；请提供更长前缀或完整操作 ID"
+cli.playbook.init_written: "已生成 Playbook 模板：{path}\n提示：运行 'xops playbook validate {path}' 校验语法。"
+cli.playbook.schema_text: |
+  XOps Playbook v2 结构速查表
+
+  顶层字段：
+    version        （必填）Schema 版本号，必须为 2
+    id             （必填）Playbook 唯一标识（ASCII 标识符，如 deploy-app）
+    name           （必填）可读名称
+    description    （可选）简短说明
+    on_error       （必填）默认错误策略：fail_fast | continue | abort
+    target         （必填）目标选择器：all: true | nodes: [...] | tags: [...]
+                          可选排除项：exclude_nodes: [...]、exclude_tags: [...]
+    settings       （可选）默认设置：concurrency (1..64)、timeout (如 5m)、execution、privilege
+    vars           （可选）模板与步骤变量（键值字符串映射）
+    steps          （必填）非空步骤列表
+
+  步骤字段（steps[]）：
+    id             （必填）步骤唯一标识
+    name           （可选）步骤显示名称
+    action         （必填）步骤动作对象（详见下方 action.kind 类型）
+    on_error       （可选）单步错误策略覆盖：fail_fast | continue | abort
+    when_tags      （可选）仅在包含任一指定标签的节点执行
+    retries        （可选）失败重试次数（0..10；不可与 ensure 同用）
+    retry_delay    （可选）重试间隔时长（如 5s；需 retries > 0）
+
+  动作类型（action.kind）：
+    shell      必填：command
+               可选：profile, work_dir, env, timeout, privilege
+    script     必填：source
+               可选：symlink_policy, args, profile, work_dir, env, timeout, privilege
+    copy       必填：source, dest
+               可选：symlink_policy, mode (八进制如 "0644"), overwrite, atomic
+    template   必填：source, dest
+               可选：symlink_policy, vars, mode, overwrite, atomic
+    ensure     必填：check (shell|script), action (shell|script|copy|template)
+               可选：max_retries (0..10)
+
+  提示：运行 'xops playbook schema --json' 获取标准 JSON Schema；运行 'xops playbook init' 生成最小模板。
+cli.playbook.run_header: "Playbook {id} [{status}] ({duration})"
+cli.playbook.node_header: "  {node} [{status}] ({duration})"
+cli.playbook.run_footer: "汇总：{nodes_ok} 节点成功 · {nodes_fail} 节点失败（步骤：{steps_detail} · 耗时 {duration}）"
+cli.playbook.status.succeeded: "成功"
+cli.playbook.status.changed: "变更"
+cli.playbook.status.skipped: "跳过"
+cli.playbook.status.failed: "失败"
+cli.playbook.status.aborted: "已中止"
+cli.playbook.status.unknown: "终态未知"
+cli.playbook.hint.local_root: "提示：本地源文件路径相对当前目录或 --local-root 解析，如文件位于其他目录请传入 --local-root <目录>。"
+cli.playbook.hint.overwrite: "提示：如需覆盖已有远端文件，请在 copy/template 步骤中设置 overwrite: true；查看完整详情可加 --json。"
+cli.playbook.count.succeeded: "{count} 成功"
+cli.playbook.count.changed: "{count} 变更"
+cli.playbook.count.skipped: "{count} 跳过"
+cli.playbook.count.failed: "{count} 失败"
+cli.playbook.count.unknown: "{count} 未知"
+cli.playbook.count.aborted: "{count} 中止"
+cli.playbook.abort.fail_fast: "因 on_error=fail_fast 跳过后续步骤"
+cli.playbook.abort.policy: "因 on_error=abort 中止后续步骤"
+cli.playbook.step.exit_code: "退出码={code}"
+cli.playbook.step.signal: "信号={signal}"
+cli.audit.summary_ops: "审计操作记录：共 {shown} 条"
+cli.audit.summary_ops_trunc: "审计操作记录：显示 {shown} / 共 {matched} 条"
+cli.audit.summary_raw: "审计原始事件：共 {shown} 条"
+cli.audit.summary_raw_trunc: "审计原始事件：显示 {shown} / 共 {matched} 条"
+cli.audit.summary_empty: "暂无匹配的审计记录。"
+cli.audit.col.time: "时间"
+cli.audit.col.op_id: "操作 ID"
+cli.audit.col.phase: "阶段"
+cli.audit.col.action: "动作"
+cli.audit.col.node: "目标节点"
+cli.audit.col.status: "结果"
+cli.audit.col.risk: "风险"
+cli.audit.col.duration: "耗时"
+cli.audit.col.detail: "命令/摘要"
+cli.audit.inspect.op_id: "操作 ID"
+cli.audit.inspect.trace_id: "追踪 ID"
+cli.audit.inspect.action: "动作"
+cli.audit.inspect.playbook: "编排剧本"
+cli.audit.inspect.node: "目标节点"
+cli.audit.inspect.endpoint: "远端端点"
+cli.audit.inspect.summary: "操作摘要"
+cli.audit.inspect.command: "执行命令"
+cli.audit.inspect.command_digest: "命令摘要"
+cli.audit.inspect.paths: "目标路径"
+cli.audit.inspect.params: "绑定参数"
+cli.audit.inspect.decision: "审批决策"
+cli.audit.inspect.timeline: "时间线"
+cli.audit.inspect.outcome: "最终结果"
+cli.audit.inspect.reason: "原因详情"
+cli.audit.inspect.capability: "{action}（能力：{capability}）"
+cli.audit.inspect.risk: "{decision}（风险等级：{risk}）"
+cli.audit.inspect.duration: "{timeline}（耗时 {duration}）"
+cli.audit.inspect.err_code: "{outcome}（错误码：{code}）"
+cli.audit.candidates_header: "匹配到的候选操作 ID："
+cli.audit.outcome.pending: "进行中"
+cli.audit.outcome.denied: "已拒绝"
+cli.audit.outcome.succeeded: "成功"
+cli.audit.outcome.failed: "失败"
+cli.audit.outcome.canceled: "已取消"
+cli.audit.outcome.escalated: "已升级"
+cli.audit.outcome.aborted_by_crash: "崩溃中止"
+cli.audit.outcome.outcome_unknown: "终态未知"
+cli.audit.risk.safe: "安全"
+cli.audit.risk.moderate: "中等"
+cli.audit.risk.dangerous: "高危"
+cli.doctor.health.ok: "正常"
+cli.doctor.health.fail: "存在异常"
+cli.doctor.scope.all: "全部"
+cli.doctor.scope.inventory: "资产"
+cli.doctor.scope.vault: "凭据库"
+cli.doctor.hint.vault_init: "    提示：运行 'xops creds init --store offline' 初始化离线凭据库"
+cli.doctor.legacy_standalone: "检测到旧版配置文件；请运行随附的独立命令 'xops-migrate' 迁移至 v2 格式"
+cli.doctor.state.unlocked: "已解锁"
+cli.doctor.state.locked: "已锁定"
+cli.doctor.state.auto_unlock: "待机（使用密钥文件按需自动解锁）"
+cli.doctor.state.uninitialized: "未初始化"
+cli.doctor.unlock_mode_suffix: "（解锁方式：{mode}）"
+cli.doctor.fix.mode_dry_run: "预览演练"
+cli.doctor.fix.mode_apply: "实际执行"
+cli.doctor.fix.status.planned: "计划"
+cli.doctor.fix.status.applied: "已应用"
+cli.doctor.fix.status.noop: "无变更"
+cli.doctor.fix.status.skipped: "已跳过"
+cli.doctor.fix.status.failed: "失败"
+cli.doctor.fix.fingerprint_noop: "所有私钥身份均已包含指纹，无需补算"
+cli.doctor.fix.fingerprint_backfill: "为身份 {identity} 补算并写回私钥指纹"
+cli.doctor.fix.permissions_noop: "{path} 已满足仅所有者访问权限"
+cli.doctor.fix.permissions_none: "没有需要调整权限的受管路径"
+
+# --- win-exec ---
+cli.exec.status.exit_fail: "失败 exit={code}"
+cli.exec.status.killed: "信号终止 {signal}"
+cli.exec.status.unknown_warn: "终态未知 - 严禁重试"
+cli.ssh.forward_listening_dynamic: "转发 [{direction}] 正在监听 {bind}（SOCKS5）"
+cli.hint.exec_cmd_script: |-
+  错误：目标 {target} 默认使用 Windows cmd.exe，不支持 stdin 脚本模式（--shell）
+    提示：请显式指定 PowerShell 方言：xops exec --dialect powershell --shell {shell} {target}
+cli.hint.exec_priv_non_interactive: |-
+  错误：非交互提权认证失败（目标账户需要密码）
+    提示：--privilege-non-interactive 仅适用于免密 NOPASSWD；移除该选项可自动复用凭据库密码或触发交互输入
+cli.hint.mux_control_path_missing: |-
+  错误：目标 {target} 未配置多路复用套接字路径（ControlPath）
+    提示：请传入 -S /tmp/xops-{hint_target}.sock，或在 ~/.ssh/config 中配置 ControlPath
+cli.hint.mux_socket_too_long: |-
+  错误：多路复用套接字路径过长（{length} 字节，Unix 套接字上限 {max} 字节）
+    提示：请改用更短路径，例如 -S /tmp/xops-{hint_target}.sock
+cli.mux.status.running: "多路复用主控运行中（PID {pid}）"
+cli.mux.status.running_detail: "多路复用主控运行中（PID {pid}）：{detail}"
+cli.mux.status.not_running: "多路复用主控未运行"
+cli.mux.status.ok: "多路复用 {action}：成功"
+cli.mux.status.ok_detail: "多路复用 {action}：成功（{detail}）"
+cli.mux.info.pid: "主控进程：{pid}"
+cli.mux.info.endpoint: "目标端点：{endpoint}"
+cli.mux.info.user: "登录用户：{user}"
+cli.mux.info.hops: "跳板跳数：{hops}"
+cli.mux.info.digest: "连接摘要：{digest}"
+cli.mux.info.uptime: "运行时长：{duration}"
+cli.mux.info.idle: "空闲时长：{duration}"
+cli.mux.info.persist: "保活策略：{persist}"
+cli.mux.info.persist_remaining: "剩余保活：{duration}"
+cli.mux.channels.sessions: "活跃会话数：{count}"
+cli.mux.channels.forwards: "活跃转发数：{count}（连接数={conns}）"
+cli.mux.channels.forward_row: "  [{direction}] {bind} -> {target}（连接数={conns}）"
+cli.err.exec.comma_pos_target: "不能将逗号分隔的多目标 {targets} 作为位置参数传入；请改用 --nodes {targets}"
+cli.err.mux.socket_too_long: "控制套接字路径超出 Unix 套接字长度上限（{length} 字节 > {max} 字节）"
+cli.err.scp.relay_dest_parent_missing: "目标父目录不存在（请先执行 'xops sftp mkdir {dst} {parent}'）"
+cli.config.init.written: "已初始化配置文件：{path}（默认凭据库：{store}，类型：{kind}）"
+cli.config.init.overwritten: "已覆盖初始化配置文件：{path}（默认凭据库：{store}，类型：{kind}）"
+cli.config.init.fallback_note: "说明：当前环境系统钥匙串不可用，已自动回退为离线加密凭据库；存入凭据前请先运行 'xops creds init'。"
+cli.config.init.offline_hint: "提示：使用离线凭据库存入凭据前，请先运行 'xops creds init'。"
+cli.config.init.keychain_warn: "警告：当前环境暂未探测到可用的系统钥匙串会话；读写凭据前请确保系统钥匙串已解锁，或改用 offline_aead。"
+cli.config.init.vault_ready: "已初始化离线加密凭据库（解锁模式：{mode}）。"
+cli.config.init.vault_preserved: "已保留现有离线加密凭据库及全部密文（解锁模式：{mode}）。"
+cli.config.init.keyfile_created: "已生成密钥文件：{path}（仅属主可读；请妥善保护本机账户及备份安全）。"
+cli.config.init.keyfile_reused: "已复用现有密钥文件：{path}。"
+cli.config.init.session_unlocked: "凭据库会话已在本地代理中解锁（空闲超时后自动锁定，也可随时运行 'xops creds lock' 立即清零）。"
+cli.config.init.next_step: "下一步：可直接运行 'xops ssh user@host' 连接主机，或通过 'xops config import' 导入主机清单。"
+cli.config.init.flag_conflict: "{flag} 不能与 {other} 同时使用"
+cli.exec.canceled_unknown: "操作已取消（远端命令可能仍在运行，终态未知；请勿盲目重试）"
+cli.upgrade.check_available: "发现新版本：{current} -> {target}（安装渠道：{channel}，仓库：{repo}）"
+cli.upgrade.up_to_date: "xops 已是最新版本（{current}，安装渠道：{channel}）"
+cli.upgrade.done: "已完成 xops 升级：{current} -> {target}（{path}）"
+cli.upgrade.sha256: "SHA-256（{asset}）：{sha256}"
+cli.upgrade.release_url: "发布页：{url}"
+cli.upgrade.managed_notice: "由 {channel} 托管。请运行：{command}"
+cli.upgrade.managed_no_cmd: "由 {channel} 托管，请通过对应包管理器升级。"
+cli.upgrade.check_hint: "运行 'xops upgrade' 以安装 {target}。"
+cli.upgrade.check_hint_cmd: "运行 '{command}' 以安装 {target}。"
+cli.upgrade.check_unknown_hint: "安装渠道未知；若由包管理器托管请使用对应包管理器升级，或通过 install.sh / install.ps1 重装，确认自托管时可显式传入 --force。"

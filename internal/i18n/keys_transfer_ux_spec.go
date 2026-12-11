@@ -1,0 +1,31 @@
+package i18n
+
+import domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+
+const (
+	KeyCLIHintUnknownFlagHelp     domi18n.MessageID = "cli.hint.unknown_flag_help"
+	KeyCLIHintUnknownFlagRootHelp domi18n.MessageID = "cli.hint.unknown_flag_root_help"
+	KeyCLIHintDidYouMean          domi18n.MessageID = "cli.hint.did_you_mean"
+	KeyCLIHintCmdSynonymLS        domi18n.MessageID = "cli.hint.cmd_synonym_ls"
+	KeyCLIHintCmdSynonymMigrate   domi18n.MessageID = "cli.hint.cmd_synonym_migrate"
+	KeyCLIHintCmdSynonymSingle    domi18n.MessageID = "cli.hint.cmd_synonym_single"
+	KeyCLIHintSCPOverwrite        domi18n.MessageID = "cli.hint.scp_overwrite"
+	KeyInteractPrivilegePrompt    domi18n.MessageID = "interact.privilege.prompt"
+	KeyInteractPromptColon        domi18n.MessageID = "interact.prompt.colon"
+	KeySFTPMsgRemoteNotFound      domi18n.MessageID = "sftpshell.msg.remote_not_found"
+	KeyCLIHelpSFTPLS              domi18n.MessageID = "cli.help.sftp.ls"
+	KeyCLIHelpSFTPStat            domi18n.MessageID = "cli.help.sftp.stat"
+	KeyCLIHelpSFTPCat             domi18n.MessageID = "cli.help.sftp.cat"
+	KeyCLIHelpSFTPGet             domi18n.MessageID = "cli.help.sftp.get"
+	KeyCLIHelpSFTPPut             domi18n.MessageID = "cli.help.sftp.put"
+	KeyCLIHelpSFTPWrite           domi18n.MessageID = "cli.help.sftp.write"
+	KeyCLIHelpSFTPPatch           domi18n.MessageID = "cli.help.sftp.patch"
+	KeyCLIHelpSFTPMkdir           domi18n.MessageID = "cli.help.sftp.mkdir"
+	KeyCLIHelpSFTPMV              domi18n.MessageID = "cli.help.sftp.mv"
+	KeyCLIHelpSFTPRM              domi18n.MessageID = "cli.help.sftp.rm"
+	KeyCLIHelpSFTPRmdir           domi18n.MessageID = "cli.help.sftp.rmdir"
+	KeyCLIHelpSFTPChmod           domi18n.MessageID = "cli.help.sftp.chmod"
+	KeyCLIHelpSFTPRealpath        domi18n.MessageID = "cli.help.sftp.realpath"
+	KeyCLIHelpSFTPReadlink        domi18n.MessageID = "cli.help.sftp.readlink"
+	KeyCLIHelpSFTPRecover         domi18n.MessageID = "cli.help.sftp.recover"
+)

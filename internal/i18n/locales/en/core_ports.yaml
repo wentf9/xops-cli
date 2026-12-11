@@ -1,0 +1,65 @@
+# XOps v2 Canonical English Message Catalog (core_ports)
+# All CoreKeys() entries in this file must match core/domain/i18n/internal/corecatalog verbatim.
+
+# ---- Outbound Ports Contracts (core/ports) ----
+ports.nil_context: "ports: context must not be nil"
+ports.invalid_argument: "ports: invalid port argument"
+ports.unsupported: "ports: operation is not supported by adapter"
+ports.closed: "ports: port or session is closed"
+ports.not_found: "ports: target resource not found"
+ports.already_exists: "ports: target resource already exists"
+ports.permission_denied: "ports: permission denied or rejected by policy"
+ports.limit_exceeded: "ports: data exceeds safety size or count limit"
+ports.revision_conflict: "ports: inventory revision CAS conflict"
+ports.corrupt_data: "ports: persisted data is corrupt or failed integrity check"
+ports.invalid_revision: "ports: invalid Revision"
+ports.invalid_durability: "ports: invalid DurabilityOutcome"
+ports.invalid_lock_mode: "ports: invalid LockMode"
+ports.invalid_read_limits: "ports: invalid ReadLimits"
+ports.lock_busy: "ports: file lock is held by another owner"
+ports.not_regular_file: "ports: target path is not a regular file"
+ports.symlink_rejected: "ports: symbolic link rejected by security policy"
+ports.handle_expired: "ports: scoped handle has expired"
+ports.vault_locked: "ports: secret vault is locked"
+ports.secret_not_found: "ports: secret entry not found"
+ports.secret_verify_failed: "ports: constant-time read-back verification failed after secret write"
+ports.host_key_mismatch: "ports: remote host key fingerprint mismatches trust store"
+ports.host_key_unknown: "ports: unknown remote host key rejected by policy"
+ports.host_key_revoked: "ports: remote host key has been revoked"
+ports.signer_unavailable: "ports: key signer or SSH agent is unavailable"
+ports.dial_failed: "ports: failed to establish remote transport connection"
+ports.auth_failed: "ports: remote authentication failed"
+ports.mux_unavailable: "ports: multiplex control socket is unavailable"
+ports.remote_anchor_mismatch: "ports: remote file FSTAT type or (dev,ino) anchor mismatch"
+ports.remote_is_dir: "ports: remote target is a directory"
+ports.audit_write_failed: "ports: audit log write failed"
+ports.audit_post_write: "ports: audit post-write terminal record failed"
+ports.audit_halted: "ports: audit gate entered Halted state"
+ports.invalid_audit_entry: "ports: invalid AuditEntry"
+ports.invalid_process_instance_id: "ports: invalid ProcessInstanceID"
+ports.interaction_unavailable: "ports: user interaction is unavailable in current environment"
+ports.interaction_canceled: "ports: user canceled or rejected interaction request"
+ports.entropy_short_read: "ports: entropy source short read"
+ports.invalid_tty_size: "ports: invalid TerminalSize"
+ports.audit_post_write_op: "ports: audit post-write failed (op={op})"
+ports.prompt_msg_invalid: "structured prompt message is invalid or exceeds safety bounds"
+ports.mod_time_out_of_range: "modification time is outside RFC 3339 year bounds"
+ports.durability_spec: "invalid durability outcome fields for status {status}"
+ports.tun_spec_conflict: "ForwardTUN specification conflicts with bind_addr or target_addr"
+
+# ---- Event Streams & Audit Dispatcher (core/events) ----
+events.audit_halted: "events: AuditDispatcher entered Halted state"
+events.audit_halted_write_failed: "events: AuditDispatcher entered Halted state: synchronous audit write failed"
+events.audit_halted_reason: "events: AuditDispatcher entered Halted state ({reason})"
+
+# ---- Secure OS Filesystem & Sockets (core/osfs) ----
+osfs.not_directory: "{path} is not a directory"
+osfs.root_access_denied: "insecure permissions or access denied on root directory {path}"
+
+# ---- ADR-020 Phase P1 Ports & OSFS PermissionTightener ----
+ports.sftp_path_unsafe_chars: "sftp_server_path contains forbidden whitespace or shell metacharacters"
+
+# ---- ADR-023 Dedicated ApprovalPort & Prompt Request ----
+ports.approval_channel_unavailable: "ports: trusted human approval channel is unavailable in current environment"
+ports.approval_digest_mismatch: "approval prompt envelope_digest does not match envelope digest"
+ports.approval_escalation_conflict: "approval prompt escalation_reasons conflicts with escalated flag"

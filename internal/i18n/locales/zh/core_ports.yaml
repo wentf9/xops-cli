@@ -1,0 +1,65 @@
+# XOps v2 简体中文国际化词库（core_ports）
+# 与 locales/en/core_ports.yaml 保持 100% 键双射与占位符集合一致。
+
+# ---- 出站端口契约（core/ports） ----
+ports.nil_context: "端口调用上下文不能为空"
+ports.invalid_argument: "端口调用参数无效"
+ports.unsupported: "当前适配器不支持该操作"
+ports.closed: "端口或会话已关闭"
+ports.not_found: "目标资源不存在"
+ports.already_exists: "目标资源已存在"
+ports.permission_denied: "权限不足或被安全策略拒绝"
+ports.limit_exceeded: "数据超出安全大小或数量上限"
+ports.revision_conflict: "资产配置修订号 CAS 冲突"
+ports.corrupt_data: "持久化数据损坏或完整性校验失败"
+ports.invalid_revision: "无效的配置修订号（Revision）"
+ports.invalid_durability: "无效的持久性结果（DurabilityOutcome）"
+ports.invalid_lock_mode: "无效的文件锁模式（LockMode）"
+ports.invalid_read_limits: "无效的读取限制（ReadLimits）"
+ports.lock_busy: "文件锁正被其他持有者占用"
+ports.not_regular_file: "目标路径不是常规文件"
+ports.symlink_rejected: "安全策略拒绝符号链接"
+ports.handle_expired: "作用域句柄已失效"
+ports.vault_locked: "凭据库处于锁定状态"
+ports.secret_not_found: "未找到指定凭据条目"
+ports.secret_verify_failed: "凭据写入后的恒定时间回读校验失败"
+ports.host_key_mismatch: "远端主机密钥指纹与信任库不匹配"
+ports.host_key_unknown: "未知远端主机密钥被策略拒绝"
+ports.host_key_revoked: "远端主机密钥已被吊销"
+ports.signer_unavailable: "密钥签名器或 SSH Agent 不可用"
+ports.dial_failed: "建立远端传输连接失败"
+ports.auth_failed: "远端身份认证失败"
+ports.mux_unavailable: "多路复用控制套接字不可用"
+ports.remote_anchor_mismatch: "远端文件 FSTAT 类型或 (dev,ino) 锚点不匹配"
+ports.remote_is_dir: "远端目标是目录"
+ports.audit_write_failed: "审计日志写入失败"
+ports.audit_post_write: "审计终态回写记录失败"
+ports.audit_halted: "审计门控已进入熔断态（Halted）"
+ports.invalid_audit_entry: "无效的审计条目（AuditEntry）"
+ports.invalid_process_instance_id: "无效的进程实例标识（ProcessInstanceID）"
+ports.interaction_unavailable: "当前环境不支持用户交互"
+ports.interaction_canceled: "用户取消或拒绝了交互请求"
+ports.entropy_short_read: "熵源读取字节数不足"
+ports.invalid_tty_size: "无效的终端窗口尺寸（TerminalSize）"
+ports.audit_post_write_op: "审计终态回写失败（操作={op}）"
+ports.prompt_msg_invalid: "结构化交互提示消息无效或超出安全边界"
+ports.mod_time_out_of_range: "修改时间超出 RFC 3339 年份范围"
+ports.durability_spec: "状态 {status} 的持久性结果字段组合无效"
+ports.tun_spec_conflict: "ForwardTUN 规格与 bind_addr 或 target_addr 冲突"
+
+# ---- 事件流与审计分发器（core/events） ----
+events.audit_halted: "审计分发器（AuditDispatcher）已进入熔断态（Halted）"
+events.audit_halted_write_failed: "审计分发器（AuditDispatcher）已进入熔断态（Halted）：同步审计落盘写入失败"
+events.audit_halted_reason: "审计分发器（AuditDispatcher）已进入熔断态（Halted）（原因：{reason}）"
+
+# ---- 安全操作系统文件系统与本地套接字（core/osfs） ----
+osfs.not_directory: "{path} 不是目录"
+osfs.root_access_denied: "根目录 {path} 权限不安全或访问被拒绝"
+
+# ---- ADR-020 Phase P1 端口与 OSFS 最小权限收敛 ----
+ports.sftp_path_unsafe_chars: "sftp_server_path 包含禁止的空白字符或 Shell 元字符"
+
+# ---- ADR-023 独立人工审批端口与审批请求值对象 ----
+ports.approval_channel_unavailable: "当前环境缺少受信任的人工审批通道"
+ports.approval_digest_mismatch: "审批请求中的信封摘要（envelope_digest）与审批信封计算摘要不匹配"
+ports.approval_escalation_conflict: "审批请求中的作用域升级原因列表与 escalated 标志冲突"

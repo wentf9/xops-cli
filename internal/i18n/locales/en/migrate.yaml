@@ -1,0 +1,219 @@
+# XOps Canonical English Message Catalog (migrate)
+# Canonical English source for RootKeys() entries in this file (loaded via embedded localeFiles).
+
+# ---- Legacy Schema Decoding & Schema v1 Rejection ----
+migrate.schema.v1_unsupported: "legacy schema v1 configuration (< v0.12.0 earliest format) is not supported for direct migration; upgrade to the previous v0.12.0-v0.16.0 format (schema_version: 2) using e.g. v0.16.0 (xops credential migrate) before running xops-migrate"
+migrate.schema.v1_artifact_detected: "detected legacy schema v1 (< v0.12.0) artifact {artifact} in {dir}; upgrade to the previous v0.12.0-v0.16.0 format (schema_version: 2) and finalize legacy files before running xops-migrate"
+migrate.schema.v1_missing_version: "configuration omits schema_version (treated as < v0.12.0 legacy schema v1); upgrade to the previous v0.12.0-v0.16.0 format (schema_version: 2) before running xops-migrate"
+migrate.schema.unsupported_version: "unsupported legacy configuration schema version"
+migrate.schema.unsupported_version_detail: "unsupported legacy schema_version {version}; only legacy schema_version 2 (v0.12.0-v0.16.0) is supported by xops-migrate"
+migrate.schema.invalid_config: "legacy configuration is invalid"
+migrate.schema.invalid_playbook: "legacy playbook is invalid"
+migrate.schema.empty_input: "legacy YAML input is empty"
+migrate.schema.yaml_decode_failed: "failed to decode legacy YAML document"
+migrate.schema.multiple_docs: "legacy YAML input must contain a single document"
+migrate.schema.root_must_be_mapping: "legacy YAML root node must be a mapping"
+migrate.schema.duplicate_key: "duplicate YAML key {key} in {section}"
+migrate.schema.alias_forbidden: "YAML anchors and aliases are not permitted in {section}"
+migrate.schema.plaintext_forbidden: "forbidden plaintext secret field {field} in {section}; migrate credentials to legacy schema v2 first"
+migrate.schema.unknown_field: "unknown field {field} in {section}"
+migrate.schema.invalid_field: "invalid value for field {field} in {section}"
+migrate.schema.invalid_field_value: "invalid value {value} for field {field} in {section}"
+migrate.schema.invalid_duration: "invalid duration {value} for field {field} in {section}"
+migrate.schema.invalid_ssh_option: "invalid ssh_options entry {option} in {section}"
+migrate.schema.duplicate_ssh_option: "duplicate ssh_options key {option} in {section}"
+migrate.schema.invalid_port: "invalid port {port} for host {host}"
+migrate.schema.invalid_playbook_version: "playbook declares unsupported version {version}; only unversioned or v1 legacy playbooks are accepted"
+migrate.schema.playbook_no_steps: "legacy playbook must contain at least one step"
+migrate.schema.playbook_no_targets: "legacy playbook targets must specify at least one of tags, nodes, or hosts"
+migrate.schema.playbook_step_action: "legacy playbook step {index} ({step}) must specify exactly one of shell, script, copy, ensure, or template"
+migrate.schema.detect_failed: "failed to inspect directory {dir} for legacy schema v1 artifacts"
+migrate.schema.symlink_rejected: "refused symlink or non-regular legacy artifact {artifact} in {dir}"
+migrate.schema.nil_context: "migration context must not be nil"
+migrate.schema.nil_fs: "scoped filesystem dependency must not be nil"
+
+# ---- Legacy Vault Decryption, Expiry & OS Keychain Diagnostics ----
+migrate.vault.corrupt: "legacy credential vault is corrupt or unreadable"
+migrate.vault.magic_mismatch: "legacy vault file {file} has unexpected header magic"
+migrate.vault.meta_hash_mismatch: "legacy vault CURRENT MetaHash does not match vault.meta digest"
+migrate.vault.store_id_mismatch: "legacy vault StoreID {got} does not match expected store {want}"
+migrate.vault.unsupported_wrap: "unsupported legacy vault key wrap mode {mode}"
+migrate.vault.decrypt_failed: "failed to decrypt legacy vault store {store}"
+migrate.vault.item_decrypt_failed: "failed to decrypt legacy vault item {store}/{item}"
+migrate.vault.item_not_found: "legacy credential item {store}/{item} was not found"
+migrate.vault.expired_skipped: "skipped expired legacy credential {store}/{item} (expired at {expired_at}; pass --include-expired to migrate)"
+migrate.vault.passphrase_required: "master passphrase is required to unlock legacy offline vault store {store}"
+migrate.vault.key_file_failed: "failed to read verified legacy key file for store {store}"
+migrate.vault.keychain_read_failed: "failed to read legacy OS keychain item {store}/{item}"
+migrate.vault.macos_cdhash_denied: "macOS Keychain denied non-interactive access to {store}/{item} (OSStatus {status}, likely binary signature/CDHash ACL mismatch); authorize xops in Keychain Access or migrate to offline_aead"
+migrate.vault.external_denied: "reading legacy external store {store} ({kind}) requires explicit opt-in"
+migrate.vault.external_read_failed: "failed to read secret {store}/{item} from legacy {kind} store"
+migrate.vault.key_fingerprint_failed: "failed to derive SSH public key fingerprint for identity {identity}"
+migrate.vault.symlink_rejected: "refused symlink or unexpected file type at {path} inside legacy vault"
+
+# ---- Transform Engine, Residual Incompatibilities & ID Remapping ----
+migrate.transform.failed: "legacy configuration transformation failed"
+migrate.transform.blocking_issues: "migration blocked by {count} unresolved incompatibility issue(s)"
+migrate.transform.guardrail_disabled: "guardrail.disabled=true is removed in v2 and will be tightened to enabled"
+migrate.transform.guardrail_fallback: "guardrail.no_elicit_fallback={value} is removed in v2 and will be tightened to unconditional fail-closed deny"
+migrate.transform.legacy_store_rehome: "legacy store {store} (type {kind}) is not natively supported in v2; rehome secrets or convert to external_helper v2"
+migrate.transform.missing_fingerprint: "identity {identity} has passphrase_ref without key_fingerprint and local derivation failed; provide fingerprint or strip passphrase_ref"
+migrate.transform.id_remapped: "{kind} identifier {old_id} is not valid in v2 ASCII charset and will be remapped to {new_id}"
+migrate.transform.secret_ref_remapped: "credential reference {old_ref} will be remapped to {new_ref}"
+migrate.transform.playbook_template: "playbook step {index} ({step}) field {field} contains legacy template syntax; v2 only renders template step source files"
+migrate.transform.playbook_sudo_copy: "playbook step {index} ({step}) uses sudo with {kind}; v2 SFTP copy/template does not support sudo"
+migrate.transform.playbook_hosts_need_config: "playbook uses targets.hosts which requires --config to expand into v2 node IDs"
+migrate.transform.playbook_host_unmatched: "playbook targets.hosts entry {host} matched no managed nodes in config"
+migrate.transform.ignored_cache_ttl: "store {store} cache_ttl={value} is ignored in v2 to preserve zero-resident-plaintext security"
+migrate.transform.ignored_mcp_field: "legacy mcp setting {field} is ignored in v2"
+migrate.transform.ignored_unknown_field: "unknown legacy field {field} in {section} will not be carried over to v2"
+migrate.transform.ignored_audit_log: "legacy guardrail.audit_log={path} is kept in place and omitted in v2 to keep the new audit hash chain isolated"
+migrate.transform.ignored_canonicalize: "legacy ssh_options {option} in {section} is ignored in v2; configure top-level dns.search_domains instead"
+migrate.transform.fingerprint_derived: "derived key_fingerprint {fingerprint} for identity {identity} from {source}"
+migrate.transform.invalid_ref: "entity {entity} references undefined {kind} {target}"
+migrate.transform.ambiguous_ref: "entity {entity} references ambiguous {kind} {target} shared by multiple legacy definitions"
+
+# ---- Two-Phase Atomic Apply & Post-Write Dry-Load Self-Check ----
+migrate.apply.failed: "migration apply failed"
+migrate.apply.target_exists: "target {path} already exists; pass --overwrite or specify --target-dir to avoid overwriting existing v2 state"
+migrate.apply.phase1_failed: "phase 1 credential migration failed for {store}/{item}; target config.yaml was not written"
+migrate.apply.verify_mismatch: "read-back verification mismatch after writing credential {store}/{item}"
+migrate.apply.phase2_failed: "phase 2 configuration write failed for {path}"
+migrate.apply.key_file_gen_failed: "failed to generate new v2 vault key file {path}"
+migrate.apply.known_hosts_failed: "failed to copy legacy known_hosts to {path}"
+migrate.apply.dry_load_failed: "post-write engine dry-load self-check failed"
+migrate.apply.dry_load_secret_missing: "post-write dry-load self-check could not verify secret {store}/{item}"
+migrate.apply.macos_verify_only: "macOS Keychain slot {store}/{item} is shared with v2; verified read-only without overwriting"
+migrate.apply.rollback_failed: "automatic rollback after migration failure was incomplete; inspect {path} for remaining config files or .xops-migrate-bak-* backups"
+
+# ---- Interactive Wizard, Non-Interactive CI & Legacy Env Hints ----
+migrate.wizard.non_interactive_blocked: "non-interactive migration blocked by unresolved incompatibilities; re-run interactively in a TTY or pass explicit flags (--allow-lossy, --rehome-legacy-stores, --keep-helpers-as-v2)"
+migrate.wizard.canceled: "migration canceled by user"
+migrate.wizard.legacy_env_hint: "detected legacy environment variable {env}; XOps uses XOPS_HOME instead"
+migrate.wizard.invalid_choice: "invalid selection {value}; please choose one of {allowed}"
+migrate.wizard.prompt_passphrase: "Enter master passphrase to unlock legacy offline vault store {store}: "
+migrate.wizard.prompt_new_passphrase: "Enter master passphrase for new v2 offline vault store {store}: "
+migrate.wizard.confirm_new_passphrase: "Confirm master passphrase for new v2 offline vault store {store}: "
+migrate.wizard.passphrase_mismatch: "master passphrase confirmation does not match"
+
+# ---- CLI Errors ----
+migrate.cli.err.usage: "xops-migrate: invalid command-line arguments"
+migrate.cli.err.unknown_command: "unknown command {cmd} (run 'xops-migrate --help' for usage)"
+migrate.cli.err.unknown_flag: "unknown flag {flag}"
+migrate.cli.err.missing_flag_value: "flag {flag} requires a value"
+migrate.cli.err.missing_input: "missing required input path for {cmd}"
+migrate.cli.err.source_not_found: "legacy configuration file not found at {path}"
+migrate.cli.err.invalid_flag_value: "invalid value {value} for flag {flag}"
+migrate.cli.err.mutually_exclusive: "flags {flag_a} and {flag_b} cannot be specified together"
+migrate.cli.err.io_too_large: "input file {path} exceeds maximum allowed size of {max} bytes"
+
+# ---- Wizard Prompts, Progress & Report Summaries (UI-only) ----
+migrate.wizard.banner: "XOps Migration Assistant (source={source} -> target={target})"
+migrate.wizard.overwrite_warn: "WARNING: --overwrite is enabled and will replace existing v2 state in {target} (existing config.yaml, known_hosts, and isolated offline vault/ + vault.key are stashed for rollback on failure; OS keychain writes, in-place vaults sharing target dir, or hard process crashes cannot be rolled back automatically — back up first or use --target-dir)."
+migrate.wizard.confirm_prompt: "Proceed with migration? [y/N]: "
+migrate.wizard.confirm_lossy: "Accept security tightening and omitted legacy options above? [y/N]: "
+migrate.wizard.confirm_remap: "Approve deterministic identifier remappings above? [y/N]: "
+migrate.wizard.remap_header: "Identifier remappings ({count}):"
+migrate.wizard.remap_row: "  [{kind}] {old_id} -> {new_id}"
+migrate.wizard.prompt_store_action: "Legacy store {store} ({kind}): select an option by number from the list above: "
+migrate.wizard.prompt_fingerprint: "Identity {identity} is missing key_fingerprint; enter SHA256:... fingerprint, 'strip' to drop passphrase_ref, or 'abort': "
+migrate.wizard.prompt_playbook_vars: "Pre-expand static playbook vars for {count} legacy template occurrence(s)? [y/N]: "
+migrate.wizard.progress_phase1: "[phase 1/3] migrating {count} credential(s) across {stores} store(s)..."
+migrate.wizard.progress_phase2: "[phase 2/3] writing v2 config.yaml to {path}..."
+migrate.wizard.progress_dry_load: "[phase 3/3] running post-write engine dry-load self-check..."
+migrate.wizard.summary_plan: "migration plan ready: hosts={hosts} identities={identities} nodes={nodes} secrets={secrets} blocking={blocking} warnings={warnings}"
+migrate.wizard.summary_apply: "migration applied: config={config} secrets_migrated={migrated} secrets_skipped={skipped} warnings={warnings}"
+migrate.wizard.summary_playbook: "playbook migrated: {source} -> {dest} steps={steps} blocking={blocking} warnings={warnings}"
+migrate.wizard.finding_line: "  [{severity}] {code}: {message}"
+migrate.wizard.sev.blocking: "blocking"
+migrate.wizard.sev.warning: "warning"
+migrate.wizard.sev.info: "info"
+
+# ---- CLI Help & Version Output (UI-only) ----
+migrate.cli.help.root: |
+  Usage:
+    xops-migrate [global flags] <command> [flags] [args...]
+
+  Global Flags:
+    --lang <zh|en>               Display language: zh | en (overrides XOPS_LANG / locale env)
+    --color <auto|always|never>  Color output mode: auto | always | never (auto detects TTY & NO_COLOR; always/never override env)
+    --json                       Emit canonical JSON/v2 output on stdout
+    -h, --help                   Show help information
+    -V, --version                Print xops-migrate build version metadata
+
+  Commands:
+    plan               Inspect legacy xops_config.yaml and preview the v2 migration plan without writing
+    apply              Execute two-phase atomic migration of legacy config and credentials to the new format
+    playbook           Convert a legacy playbook YAML file to version: 2 playbook format
+    version            Print xops-migrate version, commit, build time, and Go toolchain metadata
+    help               Show help for a specific subcommand
+
+  Run 'xops-migrate <command> --help' or 'xops-migrate help <command>' for details.
+
+migrate.cli.help.plan: |
+  Usage:
+    xops-migrate plan [flags]
+
+  Flags:
+    --source <path>                   Path to legacy xops_config.yaml (defaults to XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml)
+    --target-dir <dir>                Target v2 state directory (defaults to XOPS_HOME or ~/.xops)
+    --allow-lossy                     Allow security tightening and ASCII ID remapping
+    --rehome-legacy-stores <store>    Rehome secrets from legacy pass/helper stores into target v2 store
+    --keep-helpers-as-v2              Convert legacy helper v1 stores to v2 external_helper declarations
+    --include-expired                 Include expired legacy offline vault items in the plan
+    --lang <zh|en>                    Display language: zh | en
+    --color <auto|always|never>       Color output mode: auto | always | never
+    --json                            Emit canonical JSON/v2 migration report
+    -h, --help                        Show this help message
+
+migrate.cli.help.apply: |
+  Usage:
+    xops-migrate apply [flags]
+
+  Flags:
+    --source <path>                   Path to legacy xops_config.yaml (defaults to XOPS_CONFIG_DIR/XOPS_HOME/~/.xops/xops_config.yaml)
+    --target-dir <dir>                Target v2 state directory (defaults to XOPS_HOME or ~/.xops)
+    --overwrite                       Replace existing v2 config.yaml, vault/, and vault.key (stashes isolated offline files for failure rollback; OS keychain writes, in-place vaults sharing target dir, or hard crashes cannot auto-rollback — back up or use --target-dir first)
+    --copy-known-hosts                Copy legacy known_hosts read-only into target directory if absent
+    --allow-lossy                     Allow security tightening and ASCII ID remapping
+    --rehome-legacy-stores <store>    Rehome secrets from legacy pass/helper stores into target v2 store
+    --keep-helpers-as-v2              Convert legacy helper v1 stores to v2 external_helper declarations
+    --include-expired                 Migrate expired legacy offline vault items instead of skipping them
+    --non-interactive                 Disable TTY prompts and fail closed on unresolved incompatibilities
+    --lang <zh|en>                    Display language: zh | en
+    --color <auto|always|never>       Color output mode: auto | always | never
+    --json                            Emit canonical JSON/v2 migration report
+    -h, --help                        Show this help message
+
+migrate.cli.help.playbook: |
+  Usage:
+    xops-migrate playbook [flags] <legacy_playbook.yaml>
+
+  Flags:
+    --config <path>                   Legacy or v2 config file used to expand targets.hosts into v2 node IDs
+    --output <path>                   Output path for converted v2 playbook YAML (defaults to stdout)
+    --overwrite                       Allow overwriting an existing output file
+    --allow-lossy                     Allow pre-expanding static vars where unambiguous
+    --non-interactive                 Disable TTY prompts and fail closed on template/sudo incompatibilities
+    --lang <zh|en>                    Display language: zh | en
+    --color <auto|always|never>       Color output mode: auto | always | never
+    --json                            Emit canonical JSON/v2 conversion report
+    -h, --help                        Show this help message
+
+migrate.cli.help.version: |
+  Usage:
+    xops-migrate version [--json] [--lang <zh|en>] [--color <auto|always|never>]
+
+  Print xops-migrate version, commit, build time, and Go toolchain metadata.
+
+  Flags:
+    --json[=bool]                Emit canonical JSON/v2 output
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    -h, --help                   Show this help message
+
+migrate.cli.version.output: |
+  xops-migrate version {version}
+  commit: {commit}
+  built:  {built}
+  go:     {go}

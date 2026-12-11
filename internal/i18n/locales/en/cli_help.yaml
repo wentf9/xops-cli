@@ -1,0 +1,1337 @@
+# XOps v2 Canonical English Message Catalog (cli_help)
+# Full help documentation for all 18 v2 CLI commands, including --lang <zh|en> and --color <auto|always|never>.
+
+cli.help.root: |
+  XOps — Cross-platform SSH operations, file transfer, and safe automation CLI
+
+  Usage:
+    xops [global flags] <command> [flags] [args...]
+
+  Daily Remote Ops:
+    ssh           Interactive login, remote command execution, or OpenSSH forwards/mux
+    exec          Run a command or script across one or more target nodes in parallel
+    scp           Parallel resumable file and directory transfer (batch upload & dual-remote relay)
+    sftp          Launch interactive SFTP shell or run single-step remote file read/write/patch
+    tui           Launch interactive real-time terminal workbench
+
+  Tunnels & Multiplexing:
+    tunnel        Start local (-L), remote (-R), dynamic SOCKS5 (-D), or TUN (-w) forwards (alias: forward)
+    mux           Manage persistent SSH ControlMaster multiplexers (start, check, channels, exit)
+
+  Inventory & Credentials:
+    init          One-step initialize config.yaml and default credential store (shortcut for 'config init')
+    hosts         Manage host nodes, profiles, environment probing, and connectivity (aliases: host, inventory)
+    creds         Manage encrypted credential vault and key/password/MFA enrollment (aliases: cred, vault)
+    config        Initialize config.yaml and import or sync OpenSSH/CSV host inventories
+
+  Automation & Diagnostics:
+    playbook      Validate or run declarative automation playbooks (alias: play)
+    doctor        Check inventory and vault health and apply safe fixes
+    audit         Inspect local audit logs and reconcile interrupted audit locks
+    mcp           Start sandboxed MCP server for AI clients
+
+  Utilities:
+    help          Show detailed help for any command or subcommand (e.g. 'xops help sftp patch')
+    version       Print version and build metadata (offline)
+    upgrade       Check for or install script-managed XOps updates (alias: self-update)
+
+  Global Flags:
+    --lang <zh|en>               Set display language (overrides environment locale)
+    --color <auto|always|never>  Set ANSI color output mode (auto detects TTY & NO_COLOR; always/never override env)
+    --json[=bool]                Emit deterministic JSON output (for scripts & automation)
+    --policy <profile>           Security policy profile: direct_operator | strict_operator | strict_agent (see 'xops help policy')
+    --dns-server <spec,...>      Override custom DNS servers for resolution
+    -h, --help                   Show help information
+    -V, --version                Show version information
+
+  Quick Start:
+    xops init                                  Initialize config.yaml and default credential store
+    xops hosts list                            List configured nodes
+    xops ssh web-01                            Start an interactive SSH session
+    xops exec --nodes ubuntu,bsd -- uptime     Run a command across multiple nodes
+    xops help policy                           Policy profiles, approvals, exit codes & retry safety
+    xops help <command> [subcommand]           Show detailed usage and examples
+
+  Tip: Use '--' to end option parsing; ssh and exec accept local flags before or after <target>.
+  Exit codes: 0 ok, 1 error, 2 usage, 128+N signal, 255 SSH/policy/unknown; in --json never blindly retry do_not_retry: true (see 'xops help policy').
+
+cli.help.policy: |
+  Usage:
+    xops help policy [--lang <zh|en>]
+
+  Security Policy Profiles (--policy <direct_operator | strict_operator | strict_agent>):
+    direct_operator          CLI default. Auto-allows safe, moderate, and dangerous actions unless explicitly denied by blocked_patterns or node_overrides.
+    strict_operator          (alias: strict) Auto-allows actions below approval_threshold (default: moderate, i.e. safe read-only ops); requires interactive TTY approval for moderate/dangerous actions or protected_paths (/etc/**, C:/Windows/**). Fails closed when --json or no TTY approval channel is available.
+    strict_agent             MCP default. Enforces strict_operator thresholds and protected paths for AI/automated callers; under CLI fails closed immediately with approval_required (exit 255) whenever --json is set or stdin is not a TTY (never opens /dev/tty).
+
+  Risk Tiers (default approval_threshold: moderate):
+    safe                     Structured read-only ops: sftp ls/stat/read/realpath/readlink, scp download (non-protected paths), hosts list/get/resolve/probe, mux check/info/channels, creds status/inspect/refs, doctor (read-only), and audit queries.
+    moderate                 Arbitrary shell/command execution (exec/ssh/playbook — even read-only shell commands like hostname/uptime require approval under strict_agent), remote file writes/patches/deletes/uploads, loopback tunnels, inventory/vault mutations, and doctor --fix.
+    dangerous                Privilege escalation (--priv/--sudo/--su/--doas), any operation touching protected_paths (/etc/**, C:/Windows/**), ssh -A agent forwarding, non-loopback/TUN forwards, recursive remote delete, and vault delete/rewrap/reencrypt/restore.
+
+  Guardrails & Halt Recovery:
+    blocked_patterns         Glob patterns in config.yaml (policy.guardrail.blocked_patterns) are unconditionally denied (authorization_denied) under all profiles, including direct_operator, and cannot be approved.
+    engine_halted            If audit persistence fails or an interrupted lock remains, the engine halts fail-closed (error_code: "engine_halted"). Recover with 'xops audit reconcile' and verify via 'xops audit tail'.
+
+  Exit Codes:
+    0                        Command succeeded
+    1                        General runtime error, unhealthy doctor check, or cleanup failure
+    2                        CLI usage or argument validation error (usage_error)
+    128+N                    Remote process terminated by signal N (e.g. 130 SIGINT, 137 SIGKILL, 143 SIGTERM)
+    255                      SSH dial/auth error, policy/approval denial, pre-start failure, or unknown outcome
+    1..254                   Remote command exit code on ssh/exec
+
+  JSON Execution Retry Safety (outcome_kind & do_not_retry):
+    completed                Remote process exited; inspect exit_code or signal.
+    not_started              Failed before remote start (validate / authorize / dial). Safe to retry after fixing the cause.
+    unknown                  Sets do_not_retry: true. Remote side effects may have occurred — NEVER blindly retry; verify via read-only query or 'xops audit tail' / 'xops audit inspect <operation_id>'.
+
+cli.help.version: |
+  Usage:
+    xops version [--json] [--lang <zh|en>] [--color <auto|always|never>]
+
+  Print XOps version, Git commit, build time, and Go toolchain info (offline; does not load local state).
+
+  Flags:
+    --json[=bool]                Emit deterministic JSON output
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    -h, --help                   Show this help message
+
+cli.help.upgrade: |
+  Usage:
+    xops upgrade [flags]
+    xops self-update [flags]
+
+  Check for or install official GitHub Releases updates for a script-installed xops binary.
+  Does not require config.yaml and never contacts the network during normal commands.
+
+  Flags:
+    --check                      Check for a newer release without modifying any binary
+    --version <tag>              Install or pin a specific release tag (e.g. v0.17.0)
+    --repo <owner/repo>          Override GitHub release repository (default: wentf9/xops-cli)
+    --force                      Force reinstall, bypass dev/dirty guard, or confirm unknown channel
+    --json[=bool]                Emit deterministic JSON output
+    --lang <zh|en>               Set display language
+    --color <auto|always|never>  Color output mode: auto | always | never
+    -h, --help                   Show help information
+
+  Package Manager Safety:
+    If XOps was installed via Homebrew, Scoop, Chocolatey, APT, RPM/DNF, APK, AUR, Winget, Nix, or pkg,
+    'xops upgrade' refuses in-place overwrites (even with --force) and prints the package manager
+    upgrade command instead. '--check' works on all installation channels.
+
+  Examples:
+    xops upgrade --check
+    xops upgrade
+    xops upgrade --version v0.17.0
+    xops self-update --json
+
+  Note: To migrate legacy (<= v0.16.0) configs/credentials, run the standalone 'xops-migrate' binary.
+
+cli.help.ssh: |
+  Usage:
+    xops ssh [flags] [user@]host [local-flags] [--] [command [args...]]
+
+  Flags:
+    -p, --port <port>                Port to connect to on the remote host
+    -l, --user <user>                Login name on the remote machine
+    -i, --identity, --identity-file <file>  Private key file for public key authentication (repeatable)
+    -J, --jump, --proxy-jump <hops>  Jump host destination chain (e.g. jump1,jump2)
+    -c, --cipher <cipher_spec>       Cipher specification override (Ciphers)
+    -4, --ipv4                       Force IPv4 addresses only (AddressFamily=inet; rejects =value)
+    -6, --ipv6                       Force IPv6 addresses only (AddressFamily=inet6; rejects =value)
+    -A                               Enable SSH agent forwarding (ForwardAgent=yes)
+    -a                               Disable SSH agent forwarding (ForwardAgent=no)
+    -g                               Allow remote hosts to connect to local forwarded ports (GatewayPorts=yes)
+    -n                               Redirect stdin from null (StdinNull=yes)
+    -e <char|none>                   Set escape character for interactive PTY sessions (default '~')
+    -s                               Invoke remote command as an SSH subsystem (SessionType=subsystem)
+    -G                               Print effective expanded SSH configuration (52 keys) and exit without dialing
+    -L <[bind:]port:host:port | unix:...>  Local port or StreamLocal forwarding (repeatable)
+    -R <[bind:]port[:host:port] | unix:...>  Remote port, reverse dynamic SOCKS5, or StreamLocal forwarding (repeatable)
+    -D <[bind:]port | /unix.sock>    Dynamic SOCKS5 forwarding over TCP or Unix socket (repeatable)
+    -w <local[:remote]>              TUN/TAP device forwarding (repeatable)
+    -W <host:port>                   Standard input/output forwarding target (supports %h:%p)
+    -o, --option <Key=Value>         OpenSSH option override (repeatable)
+    -M                               Place connection in ControlMaster mode (-MM for ask)
+    -S, --control-path, --socket <path>  Location of ControlMaster control socket ("none" to disable)
+    -O <ctl_cmd>                     Control active ControlMaster (check|forward|cancel|exit|stop|proxy|conninfo|channels)
+    -N                               Do not execute a remote command (useful with -L/-R/-D/-w/-M)
+    -f                               Background / detach after authentication (supports forwards, -N, -M, or remote command)
+    -t                               Force pseudo-terminal allocation (-tt forces even without local TTY)
+    -T                               Disable pseudo-terminal allocation
+    -v, --verbose                    Increase diagnostic verbosity on stderr (-vv / -vvv; --verbose=false resets; overrides earlier -q)
+    -q, --quiet                      Quiet mode (suppresses diagnostic output; --quiet=false clears; overrides earlier -v)
+    --tun-mode <mode>                TUN forwarding mode: point_to_point (default) | ethernet
+    --priv / --sudo / --su / --doas  Explicitly elevate privileges (--priv uses node/profile privilege or auto; or --privilege <auto|sudo|su|doas|none>; optional --privilege-user, --privilege-prompt-pattern)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or passwordless-only NOPASSWD fail-fast
+    --remember [--alias <name>] / --no-remember  Save verified target & credentials (overrides auto-remember setting; --no-remember skips prompt)
+    --policy <profile>               Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>                   Display language: zh | en
+    --color <auto|always|never>      Color output mode: auto | always | never
+    --json                           Emit canonical JSON/v2 output (non-interactive commands, -G & mux control)
+    -h, --help                       Show this help message (standalone -h cannot be combined in short clusters)
+
+  Notes:
+    Known local flags are accepted before or after [user@]host (e.g. 'xops ssh node1 -vvv'); unknown flags before the remote command fail closed.
+    Option parsing stops at the first remote command token or '--', passing all subsequent arguments through untouched.
+
+cli.help.exec: |
+  Usage:
+    xops exec [flags] <target> [local-flags] [--] <command [args...]>
+    xops exec [flags] --shell <file|-> <target> [local-flags] [-- <args...>]
+    xops exec [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--] <command [args...]>
+    xops exec [flags] --shell <file|-> (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <args...>]
+
+  Flags:
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH connection options
+    -S/--control-path/--socket, -t/-T  ControlMaster socket and PTY allocation flags
+    -v/--verbose, -q/--quiet     Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
+    --all                        Target all managed inventory nodes (batch mode)
+    --nodes <id,...>             Select managed nodes by ID (repeatable, batch mode)
+    --tags <tag,...>             Select managed nodes by tag (repeatable, batch mode)
+    --target <spec,...>          Explicit target specs (repeatable; alias --targets)
+    --exclude-nodes <id,...>     Exclude node IDs in batch mode
+    --exclude-tags <tag,...>     Exclude tags in batch mode
+    --concurrency <n>            Maximum concurrent nodes in batch mode
+    --fail-fast                  Cancel remaining nodes on first batch failure
+    --stream                     Stream live prefixed output lines in batch mode
+    --out-dir <dir>              Write per-node stdout/stderr logs into local directory
+    --max-output-bytes <n>       Maximum captured output bytes per node
+    --timeout <duration>         Per-command execution timeout (e.g. 30s, 5m)
+    --encoding <mode>            Output text decoding: auto (default: UTF-8 / Windows GBK) | utf8 | raw (passthrough)
+    --shell <file|->             Execute local script file or stdin ('-') via remote shell; pass script args after '-- <args...>' (--shell <file> uses remote stdin exclusively for the script body and does not forward host stdin; mutually exclusive with positional command and PTY)
+    --symlink-policy <policy>    Symlink policy for --shell <file>: reject (default) | follow_operator_source
+    --dialect <dialect>          Launch dialect override: posix | fish | csh | powershell | cmd | raw (omitted in --shell inherits Node > Profiles > Global outer dialect while preserving #! shebang)
+    --interpreter <interp>       Interpreter: server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+    --login <mode>               Login mode: disabled | login | inherit
+    --workdir <remote_path>      Remote working directory
+    --env <KEY=VALUE>            Remote environment variable override (repeatable)
+    --priv | --sudo | --su | --doas  Explicitly execute single-target or batch command with privilege escalation (--priv uses node/profile privilege or auto; node privilege is not implicitly inherited)
+    --privilege <method>         Privilege policy method: none | sudo | su | doas | auto
+    --privilege-non-interactive  Require passwordless privilege escalation (NOPASSWD); disables prompts and vault password injection, failing fast if a password is required
+    --privilege-prompt-pattern <regex>  Custom prompt regex for su/doas (<= 256 bytes)
+    --privilege-user <user>      Target escalation user (e.g. root)
+    --privilege-timeout <dur>    Single-target privilege escalation timeout (e.g. 30s)
+    --password-ref <s/i>         Vault secret reference for privilege password
+    --prompt-password            Force interactive privilege password prompt (overrides node privilege_password_ref and login-password reuse)
+    --remember [--alias <name>] / --no-remember  Save verified single-target & credentials, or skip the auto-remember prompt
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 output
+    -h, --help                   Show this help message (standalone -h cannot be combined in short clusters)
+
+  Notes:
+    Known local flags (including --shell) are accepted before or after <target> until the remote command or '--'.
+    A positional <target> cannot be combined with --all/--nodes/--tags/--target(s); to stream host stdin to a remote command, omit --shell.
+    Positional command tokens are space-joined for the remote shell (like OpenSSH); pass multi-word shell logic (e.g. "sh -c '...'" or 'cmd1 && cmd2') as a single quoted string or via --shell -.
+
+cli.help.tunnel: |
+  Usage:
+    xops tunnel [ssh-flags] [start] [ssh-flags] (-L|-R|-D|-w <spec>)... <target>
+    xops tunnel [ssh-flags] local   [ssh-flags] <target> <[bind:]port:host:port>
+    xops tunnel [ssh-flags] remote  [ssh-flags] <target> <[bind:]port:host:port>
+    xops tunnel [ssh-flags] dynamic [ssh-flags] <target> <[bind:]port>
+    xops tunnel [ssh-flags] tun     [ssh-flags] [--tun-mode point_to_point|ethernet] <target> <local[:remote]>
+
+  Aliases:
+    forward
+
+  Flags:
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH connection options
+    -L / -R / -D / -w            OpenSSH forwarding specifications (repeatable; supports -D /unix.sock and reverse dynamic -R)
+    -v/--verbose, -q/--quiet     Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
+    --tun-mode <mode>            TUN mode: point_to_point | ethernet
+    --remember [--alias <name>] / --no-remember  Save verified target & credentials, or skip the auto-remember prompt
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 summary
+    -h, --help                   Show this help message (standalone -h cannot be combined in short clusters)
+
+cli.help.mux: |
+  Usage:
+    xops mux start        [ssh-flags] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <target>
+    xops mux check|status [ssh-flags] [-S <socket>] <target>
+    xops mux info|conninfo [ssh-flags] [-S <socket>] <target>
+    xops mux channels     [ssh-flags] [-S <socket>] <target>
+    xops mux forward      [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>)... <target>
+    xops mux cancel       [ssh-flags] [-S <socket>] (-L|-R|-D|-w <spec>)... <target>
+    xops mux exit         [ssh-flags] [-S <socket>] <target>
+    xops mux stop         [ssh-flags] [-S <socket>] <target>
+    xops mux proxy        [ssh-flags] [-S <socket>] <target>
+
+  Flags:
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH connection options
+    -L / -R / -D / -w            OpenSSH forwarding specifications (repeatable)
+    -v/--verbose, -q/--quiet     Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode
+    --tun-mode <mode>            TUN forwarding mode: point_to_point (default) | ethernet
+    -S, --control-path, --socket <path>  ControlMaster socket path override
+    -f, --daemon                 Start ControlMaster in the background
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 output
+    -h, --help                   Show this help message (standalone -h cannot be combined in short clusters)
+
+cli.help.scp: |
+  Usage:
+    xops scp [flags] <local_src> [user@]host:<remote_dest>
+    xops scp [flags] [user@]host:<remote_src> <local_dest>
+    xops scp [flags] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <local_src> <remote_dest>
+    xops scp [flags] [user@]host1:<src_path> [user@]host2:<dst_path>
+
+  Flags:
+    -P, --port <port>            Port to connect to on the remote host
+    -p, --preserve               Preserve modification times and file modes
+    -r, --recursive              Recursively copy entire directories
+    -l, --user <user>            Login name on the remote machine
+    -i, --identity, --identity-file <file>  Private key file for authentication (repeatable)
+    -J, --jump, --proxy-jump <hops>  Jump host destination chain
+    -c, --cipher <cipher_spec>   Cipher specification override (Ciphers)
+    -4, --ipv4 / -6, --ipv6      Force IPv4 or IPv6 addresses only (rejects =value)
+    -v, --verbose / -q, --quiet  Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode (silences diagnostics & progress bar)
+    -o, --option <Key=Value>     OpenSSH option override (repeatable)
+    --all / --nodes / --tags / --target  Batch upload target selectors (--exclude-nodes / --exclude-tags / --fail-fast)
+    --resume                     Resume interrupted transfer with digest verification
+    -f, --force                  Overwrite existing destination without confirmation (mutually exclusive with -n/--no-clobber)
+    -n, --no-clobber             Refuse to overwrite existing destination (mutually exclusive with -f/--force; interactive TTY prompts by default, non-interactive fails closed)
+    --no-progress                Disable interactive stderr progress bar rendering
+    --expand-into-dir[=bool]     Expand uploaded file into existing remote directory (default true)
+    --symlink-policy <policy>    Symlink policy: reject (default) | skip | follow (download) | contained_relative | follow_operator_source (upload)
+    --local-root <dir>           Explicit local root directory for local file I/O
+    --perm <octal>               Override remote file permissions (e.g. 0644)
+    --chunk-size <bytes>         Chunk size in bytes for parallel transfer
+    --concurrency <n>            Maximum parallel chunk workers
+    --max-files <n>              Maximum files for recursive transfer
+    --max-bytes <n>              Maximum total bytes for transfer
+    --expected-digest <sha256>   Verify content SHA-256 digest
+    --priv / --sudo / --doas / --privilege <mode>  Transfer via privileged sftp-server (--priv uses node/profile privilege or auto; optional --sftp-server <path>, --privilege-user)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or fail-fast
+    --src-privilege <mode> / --dst-privilege <mode>  Per-side privilege mode for remote-to-remote relay
+    --remember [--alias <name>] / --no-remember  Save verified target & credentials, or skip the auto-remember prompt
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 transfer report
+    -h, --help                   Show this help message (standalone -h cannot be combined in short clusters)
+
+  Notes:
+    Windows remote paths must use forward slashes (e.g. win:/C:/Users/admin/file.txt or win:C:/Users/admin/file.txt; never '\').
+    Remote destination parent directories must already exist (create them first via 'xops sftp mkdir <target> <dir>'; unlike 'xops sftp write --create-parents').
+
+cli.help.sftp: |
+  Usage:
+    xops sftp [ssh-flags] [--dir <remote_dir>] [-f|-n] [-r] [--preserve] [--resume] [--symlink-policy <mode>] [--concurrency N] [--chunk-size B] [--no-history] [--no-progress] <target>
+    xops sftp [ssh-flags] ls       [ssh-flags] <target> <remote_path>
+    xops sftp [ssh-flags] stat     [ssh-flags] [--follow-symlinks] <target> <remote_path>
+    xops sftp [ssh-flags] read|cat [ssh-flags] [--max-bytes N] <target> <remote_path>
+    xops sftp [ssh-flags] get      [ssh-flags] [-r] [--resume] [-f|-n] [--symlink-policy <mode>] [--no-progress] <target> <remote_src> [local_dest]
+    xops sftp [ssh-flags] put      [ssh-flags] [-r] [--resume] [-f|-n] [--symlink-policy <mode>] [--no-progress] <target> <local_src> <remote_dest>
+    xops sftp [ssh-flags] write    [ssh-flags] [--file <local>|-] [--symlink-policy <policy>] [--perm 0644] [-f|-n] [--create-parents] <target> <remote_path>
+    xops sftp [ssh-flags] patch    [ssh-flags] --old <text> --new <text> [--all] <target> <remote_path>
+    xops sftp [ssh-flags] mkdir    [ssh-flags] [--perm 0755] <target> <remote_path>
+    xops sftp [ssh-flags] mv|rename [ssh-flags] [-f|-n] <target> <old_path> <new_path>
+    xops sftp [ssh-flags] rm       [ssh-flags] <target> <remote_path>
+    xops sftp [ssh-flags] rmdir    [ssh-flags] <target> <remote_path>
+    xops sftp [ssh-flags] chmod    [ssh-flags] <target> <mode> <remote_path>
+    xops sftp [ssh-flags] realpath [ssh-flags] <target> <remote_path>
+    xops sftp [ssh-flags] readlink [ssh-flags] <target> <remote_path>
+    xops sftp [ssh-flags] recover  [ssh-flags] [--local-root <dir>] [--prune] [<target> <transfer_id>]
+
+  Flags:
+    -P/-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH connection options
+    -v/--verbose, -q/--quiet     Increase diagnostic verbosity (-vv/-vvv) on stderr or quiet mode (silences diagnostics & progress bar)
+    --dir <remote_dir>           Initial remote working directory for interactive SFTP shell
+    -f, --force                  Overwrite existing destination without confirmation (get/put/write/mv and interactive SFTP shell session default; mutually exclusive with -n/--no-clobber)
+    -n, --no-clobber             Refuse to overwrite existing destination (mutually exclusive with -f/--force; session default in interactive shell)
+    -r, --recursive              Recursively transfer directories (get/put and interactive shell session default)
+    --preserve                   Preserve file modes and modification times (get/put and interactive shell session default; -p is port)
+    --resume                     Resume interrupted transfers with digest verification (get/put and interactive shell session default)
+    --concurrency <n>            Maximum parallel transfer workers (get/put and interactive shell session default)
+    --chunk-size <bytes>         Chunk size in bytes for parallel transfer (get/put and interactive shell session default)
+    --max-files <n>              Maximum file count for recursive get/put
+    --expected-digest <sha256>   Expected SHA-256 digest verified on get/put
+    --no-history                 Disable interactive SFTP shell history persistence
+    --no-progress                Disable interactive stderr progress bar rendering for get/put and interactive shell
+    --symlink-policy <policy>    Symlink policy (get/put, write --file & interactive shell default): reject (default) | skip | follow | contained_relative | follow_operator_source
+    --priv / --sudo / --doas / --privilege <mode>  Run via privileged sftp-server (except recover; --priv uses node/profile privilege or auto; optional --sftp-server <path>, --privilege-user)
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  Privilege Vault ref, forced interactive prompt (overrides node ref/login reuse), or fail-fast (except recover)
+    --remember [--alias <name>] / --no-remember  Save verified target & credentials, or skip the auto-remember prompt (except recover)
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 output
+    -h, --help                   Show this help message (standalone -h cannot be combined in short clusters)
+
+  Notes:
+    SSH/diagnostic flags may precede optional subcommands (e.g. 'xops sftp --port 2222 ls web-01 /etc'); '--' disables subcommand matching (e.g. 'xops sftp -- ls' connects to host 'ls').
+    Windows remote paths must use forward slashes (e.g. /C:/Users/admin/file.txt or C:/Users/admin/file.txt; never '\'). Run 'xops sftp <subcommand> --help' for subcommand details.
+
+cli.help.sftp.ls: |
+  List directory entries on a remote host.
+
+  Usage:
+    xops sftp [ssh-flags] ls <target> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas / --privilege <mode>  Run via privileged sftp-server
+    --json                     Emit JSON list of directory entries
+
+  Examples:
+    xops sftp ls ubuntu /etc
+    xops sftp ls win /C:/Users/admin --json
+
+cli.help.sftp.stat: |
+  Fetch metadata (type, size, permissions, mtime, anchor) for a remote path.
+
+  Usage:
+    xops sftp [ssh-flags] stat [--follow-symlinks] <target> <remote_path> [--json]
+
+  Flags:
+    --follow-symlinks          Follow symlink target (default uses lstat)
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON metadata object
+
+  Examples:
+    xops sftp stat ubuntu /etc/hosts --json
+    xops sftp stat --follow-symlinks ubuntu /etc/localtime
+
+cli.help.sftp.cat: |
+  Read a remote file to stdout (alias: read).
+
+  Usage:
+    xops sftp [ssh-flags] cat|read [--max-bytes N] <target> <remote_path> [--json]
+
+  Flags:
+    --max-bytes <n>            Maximum bytes to read
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with utf-8 content or base64 + SHA-256 digest
+
+  Examples:
+    xops sftp cat ubuntu /etc/hostname
+    xops sftp read --max-bytes 65536 ubuntu /var/log/app.log --json
+
+cli.help.sftp.get: |
+  Download a remote file or directory to local storage (parallel & resumable).
+
+  Usage:
+    xops sftp [ssh-flags] get [flags] <target> <remote_src> [local_dest]
+
+  Flags:
+    -r, --recursive            Recursively download a directory
+    --resume                   Resume interrupted transfer with digest check
+    -f, --force / -n, --no-clobber  Overwrite or refuse existing local destination
+    --preserve                 Preserve remote modification times
+    --symlink-policy <policy>  reject (default) | skip | follow | contained_relative
+    --local-root <dir>         Restrict local writes to an explicit root directory
+    --concurrency <n> / --chunk-size <bytes> / --max-files <n> / --max-bytes <n>
+    --expected-digest <sha256> Verify downloaded content SHA-256 digest
+    --no-progress / --json     Disable progress bar or emit JSON report
+
+  Examples:
+    xops sftp get ubuntu /var/log/app.log ./app.log
+    xops sftp get -r --resume ubuntu /srv/backups ./backups
+
+cli.help.sftp.put: |
+  Upload a local file or directory to a remote host (parallel & resumable).
+
+  Usage:
+    xops sftp [ssh-flags] put [flags] <target> <local_src> <remote_dest>
+
+  Flags:
+    -r, --recursive            Recursively upload a directory
+    --resume                   Resume interrupted transfer with digest check
+    -f, --force / -n, --no-clobber  Overwrite or refuse existing remote destination
+    --preserve / --perm <oct>  Preserve modes/mtimes or set explicit octal permission
+    --symlink-policy <policy>  reject (default) | skip | follow_operator_source (recursive: reject | skip)
+    --local-root <dir>         Restrict local reads to an explicit root directory
+    --concurrency <n> / --chunk-size <bytes> / --max-files <n> / --max-bytes <n>
+    --expected-digest <sha256> Verify uploaded content SHA-256 digest
+    --no-progress / --json     Disable progress bar or emit JSON report
+
+  Examples:
+    xops sftp put ubuntu ./release.tar.gz /tmp/release.tar.gz
+    xops sftp put -r --force ubuntu ./dist /srv/app/dist
+
+cli.help.sftp.write: |
+  Atomically write a remote file from a local file or stdin.
+
+  Usage:
+    xops sftp [ssh-flags] write [flags] <target> <remote_path>
+
+  Flags:
+    --file <path|->            Local source file or '-' for stdin (default: stdin)
+    --symlink-policy <policy>  For --file: reject (default) | follow_operator_source
+    --perm <octal>             Remote file mode (e.g. 0644)
+    -f, --force / -n, --no-clobber  Overwrite or refuse existing remote file
+    --create-parents           Create missing parent directories before writing
+    --max-bytes <n>            Maximum input bytes (default 16 MiB)
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with stat, bytes_written, and SHA-256 digest
+
+  Examples:
+    printf 'ok\n' | xops sftp write -f ubuntu /tmp/health.txt
+    xops sftp write --file ./app.conf --perm 0644 --create-parents -f ubuntu /etc/app/app.conf
+
+cli.help.sftp.patch: |
+  Atomically patch a remote text file by exact search-and-replace.
+
+  Usage:
+    xops sftp [ssh-flags] patch --old <text> --new <text> [--all] <target> <remote_path> [--json]
+
+  Behavior:
+    Reads the remote file, applies exact replacement, and commits atomically via temp stage + rename.
+    Fails closed if --old matches 0 times or more than 1 time (pass --all to replace every match).
+    In --json mode returns replacements, bytes_written, before_digest, and after_digest.
+
+  Flags:
+    --old <text>               Exact text to match (required, non-empty)
+    --new <text>               Replacement text (may be empty to delete)
+    --all                      Replace all occurrences instead of requiring a unique match
+    --max-bytes <n>            Maximum file size to patch
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with before_digest and after_digest
+
+  Examples:
+    xops sftp patch --old 'debug=true' --new 'debug=false' ubuntu /etc/app.conf --json
+    xops sftp patch --old 'http://' --new 'https://' --all ubuntu /srv/app/urls.txt
+
+cli.help.sftp.mkdir: |
+  Create a remote directory and any missing parent directories (mkdir -p).
+
+  Usage:
+    xops sftp [ssh-flags] mkdir [--perm 0755] <target> <remote_path> [--json]
+
+  Flags:
+    --perm <octal>             Directory permission mode (e.g. 0755)
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON status envelope
+
+  Examples:
+    xops sftp mkdir ubuntu /srv/app/releases
+    xops sftp mkdir --perm 0750 --sudo ubuntu /etc/app/conf.d
+
+cli.help.sftp.mv: |
+  Atomically rename or move a remote file or directory (alias: rename).
+
+  Usage:
+    xops sftp [ssh-flags] mv|rename [-f|-n] <target> <old_path> <new_path> [--json]
+
+  Flags:
+    -f, --force                Overwrite existing destination without confirmation
+    -n, --no-clobber           Refuse if destination already exists
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON status envelope
+
+  Examples:
+    xops sftp mv -f ubuntu /tmp/app.new /srv/app/app.conf
+    xops sftp rename -n ubuntu /tmp/a.txt /tmp/b.txt
+
+cli.help.sftp.rm: |
+  Remove a single remote file (refuses directories; use rmdir for empty directories).
+
+  Usage:
+    xops sftp [ssh-flags] rm <target> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON status envelope
+
+  Examples:
+    xops sftp rm ubuntu /tmp/stale.tmp
+
+cli.help.sftp.rmdir: |
+  Remove an empty remote directory.
+
+  Usage:
+    xops sftp [ssh-flags] rmdir <target> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON status envelope
+
+  Examples:
+    xops sftp rmdir ubuntu /tmp/empty-dir
+
+cli.help.sftp.chmod: |
+  Change permissions on a remote file or directory using an octal mode.
+
+  Usage:
+    xops sftp [ssh-flags] chmod <target> <mode> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with path and normalized octal mode
+
+  Examples:
+    xops sftp chmod ubuntu 0600 /home/deploy/.env
+
+cli.help.sftp.realpath: |
+  Resolve canonical absolute remote path on the remote host.
+
+  Usage:
+    xops sftp [ssh-flags] realpath <target> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with canonical resolved path in result
+
+  Examples:
+    xops sftp realpath ubuntu .
+    xops sftp realpath win C:/Users/admin --json
+
+cli.help.sftp.readlink: |
+  Read the immediate target of a remote symbolic link.
+
+  Usage:
+    xops sftp [ssh-flags] readlink <target> <remote_path> [--json]
+
+  Flags:
+    --priv / --sudo / --doas   Run via privileged sftp-server
+    --json                     Emit JSON with link target in result
+
+  Examples:
+    xops sftp readlink ubuntu /etc/localtime
+
+cli.help.sftp.recover: |
+  Inspect and recover or prune interrupted resumable transfer journals.
+
+  Usage:
+    xops sftp recover [--local-root <dir>] [--prune] [<target> <transfer_id>] [--json]
+
+  Flags:
+    --local-root <dir>         Explicit local root for download recovery
+    --prune                    Clean up safe temporary staging artifacts
+    --json                     Emit JSON recovery report (check uncertain_commit / do_not_retry)
+
+  Examples:
+    xops sftp recover --json
+    xops sftp recover --prune ubuntu <transfer_id>
+
+cli.help.hosts: |
+  Manage SSH host inventory, reusable profiles, probing, and target resolution.
+
+  Usage:
+    xops hosts <subcommand> [flags] [args...]
+
+  Daily Commands:
+    list, ls              List nodes or assets (--kind all|nodes|hosts|identities|profiles)
+    get, show             Show a detailed multi-line card for a node or asset
+    add                   Quick-add a host ('add user@host' or 'add [name] user@host')
+    resolve               Resolve target endpoint, jump hops, and lookup trace
+    probe                 Probe OS, shell dialect, and privilege on one or more hosts
+
+  Resource Groups (plural aliases supported):
+    node     <list|get|add|update|rename|delete>  Manage nodes (partial update)
+    host     <list|get|add|update|delete>         Manage host endpoints
+    identity <list|get|add|update|delete>         Manage login identities & auth
+    profile  <list|get|add|update|delete>         Manage reusable profiles
+
+  Diagnostics & Defaults:
+    validate-dag          Verify jump-host DAG is acyclic and references are valid
+    check-secret-refs     Scan inventory references to a secret or vault store
+    default-identity      Set or clear the global default login identity
+
+  Aliases:
+    host, inventory
+
+  Common Flags:
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit deterministic JSON output
+    -h, --help                   Show help information
+
+  Examples:
+    xops hosts list --wide
+    xops hosts list --kind all --json
+    xops hosts add web1 deploy@192.0.2.10:2222 --tag prod
+    xops hosts probe ubuntu bsd win
+    xops hosts node update ubuntu --privilege sudo
+
+  Run 'xops hosts <subcommand> --help' for details on a specific subcommand.
+
+cli.help.vault: |
+  Manage encrypted credential vaults, secret enrollment, and offline maintenance.
+
+  Usage:
+    xops creds <subcommand> [flags] [args...]
+
+  Daily Status:
+    status                Show vault state, known stores, and unlock mode
+    init                  Initialize a custom offline vault (first-time setup: 'xops init')
+    unlock                Unlock a vault interactively
+    lock                  Lock an unlocked vault
+    doctor                Verify vault health and secret reference consistency
+
+  Enroll & Rotate:
+    enroll-key            Enroll an encrypted private key with fingerprint check
+    enroll-password       Interactively enroll a login password for an identity
+    set-node-privilege    Interactively bind a privilege password to a node
+    rotate                Rotate a secret and update all inventory references
+    migrate               Migrate referenced secrets from one store to another
+    enroll-totp           Enroll a TOTP seed for an identity
+    enroll-challenge      Attach a keyboard-interactive challenge rule
+
+  Maintenance:
+    refs                  List inventory items referencing a secret
+    delete, rm            Delete an unreferenced secret entry
+    gc                    Safely garbage-collect unreferenced secrets
+    inspect               Inspect offline vault format, generation, and integrity
+    rewrap                Change unlock mode (passphrase / key_file) or KDF params
+    reencrypt             Rotate data encryption key for all items (--dry-run)
+    clone                 Clone a verified vault snapshot to a directory
+    restore               Restore a vault from a backup directory
+    prune                 Remove orphan temp files and stale reencrypt dirs
+
+  Aliases:
+    cred, vault
+
+  Common Flags:
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit deterministic JSON output
+    -h, --help                   Show help information
+
+  Run 'xops creds <subcommand> --help' for details on a specific subcommand.
+
+cli.help.config: |
+  Initialize ~/.xops/config.yaml, inspect import formats/schemas, or import host inventories.
+
+  Usage:
+    xops config init    [--store <mode>] [--unlock <mode>] [--key-file <path>] [--force]
+    xops config import  [<file>] [flags]
+    xops config schema  [--format csv|openssh] [--json]
+    xops config formats [--json]
+
+  Commands:
+    init                  Initialize config.yaml and default vault (shortcut: 'xops init')
+    import                Import or sync hosts from OpenSSH config or CSV file
+    schema                Show supported CSV/OpenSSH schema, columns, and examples (offline)
+    formats               List supported configuration import formats (offline)
+
+  Key Flags (config import):
+    --format <format>     Import format (openssh | csv; auto-detected when omitted)
+    --file <path>         Input file path (or pass positionally; '-' for stdin)
+    --stdin               Read configuration payload from stdin
+    --plan                Preview changes and conflicts without writing to disk
+    --sync                Idempotent sync (updates same-source assets, keeps manual edits)
+    --prune               With --sync, safely prune vanished same-source assets
+    --follow-includes     Expand OpenSSH Include directives from a local file
+    --sync-source <key>   Override canonical sync scope key
+    --dry-run             Run import without persisting changes
+    --expected-revision <rev>  Expected revision for conflict-safe save
+    --symlink-policy <policy>  reject | contained_relative | follow_operator_source
+
+  Common Flags:
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit deterministic JSON output
+    -h, --help                   Show help information
+
+  Examples:
+    xops config schema --format csv
+    xops config import ~/.ssh/config --plan
+    xops config import hosts.csv --sync
+    xops config import --format openssh --stdin --plan < ssh_config
+
+  Run 'xops config import --help' or 'xops config schema' for column and format details.
+
+cli.help.playbook: |
+  Usage:
+    xops playbook init     [file] [--json]
+    xops playbook schema   [--json]
+    xops playbook validate (<file> | --file <file> | --stdin) [--json]
+    xops playbook run      [flags] (<file> | --file <file> | --stdin)
+
+  Aliases:
+    play
+
+  Minimal Example (version: 2 YAML):
+    version: 2
+    id: health-check
+    name: Basic Health Check
+    on_error: fail_fast        # fail_fast | continue | abort
+    target:
+      nodes: [ubuntu, bsd]     # or: all: true | tags: [prod]
+    steps:
+      - id: check-uptime
+        name: Check uptime
+        action:                # kind: shell | script | copy | template | ensure
+          kind: shell
+          command: uname -a
+
+  Run 'xops playbook init' to generate a starter file, or 'xops playbook schema' for full field docs.
+
+  Flags:
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH connection options
+    --file <path>                Playbook v2 YAML or JSON file ("-" for stdin)
+    --stdin                      Read Playbook document from stdin
+    --target <spec,...>          Explicit target specs overriding selector (repeatable)
+    --concurrency <n>            Maximum concurrent target nodes
+    --timeout <duration>         Overall playbook timeout (e.g. 5m)
+    --var <KEY=VALUE>            Extra template/step variable override (repeatable)
+    --local-root <dir>           Local source root directory for copy/template/script steps
+    --symlink-policy <policy>    reject | contained_relative | follow_operator_source
+    --dialect <dialect>          Default launch dialect: posix | fish | csh | powershell | cmd | raw
+    --interpreter <interp>       Default interpreter: server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+    --login <mode>               Default login mode: disabled | login | inherit
+    --priv                       Opt into node/profile persisted privilege (precedence: Step > Settings > Node/auto)
+    --sudo | --su | --doas       Explicit privilege method shortcuts (precedence: CLI > Step > Settings > None)
+    --privilege <method>         Default privilege method: none | sudo | su | doas | auto
+    --privilege-non-interactive  Require passwordless escalation (sudo -n / doas -n); do not use stored password or prompt
+    --privilege-prompt-pattern <regex>  Custom prompt regex for su/doas (<= 256 bytes)
+    --privilege-user <user>      Target privilege escalation user (e.g. root)
+    --password-ref <store/item>  Vault secret reference for privilege password
+    --prompt-password            Force interactive privilege password prompt
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 report
+    -h, --help                   Show this help message
+
+cli.help.doctor: |
+  Usage:
+    xops doctor [flags]
+
+  Flags:
+    --scope <scope>              Diagnostic scope: all (default) | inventory | vault
+    --check-vault                Verify referenced secrets exist in unlocked vault
+    --check-keys                 Verify local private key fingerprints
+    --skip-vault-probe           Skip probing individual secrets during vault doctor
+    --fix                        Run safe whitelist repairs (4 default non-destructive classes + opt-in --class orphan_prune; read-only without --fix)
+    --dry-run                    Preview --fix actions without modifying disk (requires --fix)
+    -y, --yes                    Confirm applying --fix actions (requires --fix)
+    --store <store>              Target specific vault store during --fix (requires --fix)
+    --class <cls,...>            Restrict --fix classes: permissions | audit_reconcile | vault_prune | key_fingerprint | orphan_prune
+    --expected-revision <rev>    Expected config revision before writing (used with --fix --class orphan_prune)
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 diagnostic report
+    -h, --help                   Show this help message
+
+cli.help.audit: |
+  Usage:
+    xops audit list      [--limit N] [--all-phases] [--phase <p>] [--outcome <o>] [--node <id>] [--op-id <id>] [--trace-id <id>] [--search <text>] [--json]
+    xops audit tail      [--limit N] [--all-phases] [--phase <p>] [--outcome <o>] [--node <id>] [--search <text>] [--json]
+    xops audit inspect   <operation_id|prefix> [--json]
+    xops audit reconcile [--json]
+
+  Flags:
+    --limit <n>                  Maximum number of operations/records to return (default 50)
+    --all-phases                 Show raw per-phase rows (authorized/finalized) instead of aggregated operations
+    --phase <phase>              Filter by phase: denied | authorized | finalized
+    --outcome <outcome>          Filter by outcome: pending | denied | succeeded | failed | canceled | escalated | aborted_by_crash | outcome_unknown
+    --node <id>                  Filter by target node ID
+    --op-id <id>                 Filter by OperationID
+    --trace-id <id>              Filter by TraceID
+    --search <text>              Filter by case-insensitive substring across command, summary, paths, parameters, node, action, or reason
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never
+    --json                       Emit canonical JSON/v2 output
+    -h, --help                   Show this help message
+
+cli.help.mcp: |
+  Usage:
+    xops mcp [serve] [flags]
+
+  Flags (precedence: CLI flags > config.yaml mcp > defaults):
+    --transport <mode>             Transport mode: stdio (default) | http
+    --listen <addr>                HTTP listen address (default 127.0.0.1:8080 when --transport=http)
+    --public-url <url>             External public base URL (http:// or https://) for Streamable HTTP
+    --tools <list>                 Enabled MCP tools/presets (default core: 6 headless tools, gui off; supports core|all|comma-separated tool names)
+    --token-ref <store/item>       Bearer token from SecretVault reference (mutually exclusive with --token-file/--token-env)
+    --token-file <path>            Bearer token from local file path (mutually exclusive with --token-ref/--token-env)
+    --token-env <var>              Bearer token from environment variable (mutually exclusive with --token-ref/--token-file)
+    --unlock-vault                 Require startup unlock of locked passphrase offline vaults (process-scoped, read-only)
+    --unlock-store <store>         Limit startup vault unlock to specific store name(s) (repeatable or comma-separated)
+    --unlock-passphrase-stdin      Read vault unlock passphrase from stdin on startup (HTTP only; excludes env)
+    --unlock-passphrase-env <var>  Read vault unlock passphrase from environment variable (excludes stdin)
+    --transfer-root <dir>          Sandboxed local root directory for MCP file transfers (default $XOPS_HOME/transfers)
+    --artifact-root <dir>          Sandboxed local root directory for MCP GUI/output artifacts (default $XOPS_HOME/artifacts)
+    --allow-non-loopback           Allow binding HTTP listener on non-loopback interfaces
+    --allowed-origin <origin>      Allowed HTTP Origin header (repeatable)
+    --allowed-host <host>          Allowed HTTP Host header (repeatable)
+    --header-timeout <dur>         HTTP read header timeout (e.g. 10s)
+    --shutdown-timeout <dur>       HTTP graceful shutdown timeout (e.g. 15s)
+    --max-sessions <n>             Maximum concurrent HTTP sessions
+    --max-tracked-handles <n>      Maximum tracked managed handles
+    --max-message-bytes <n>        Maximum inbound JSON-RPC message bytes
+    --http-chunk-size <n>          HTTP transfer chunk size in bytes
+    --max-auth-concurrency <n>     Maximum concurrent bearer token verifications
+    --prune-superseded-journals    Prune superseded transfer WAL journals on startup (default true; pass =false to disable)
+    --fail-on-corrupt-journal      Fail MCP startup when corrupt WAL journals are detected
+    --policy <profile>             Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>                 Display language: zh | en
+    --color <auto|always|never>    Color output mode: auto | always | never (CLI stderr only; MCP protocol stays uncolored)
+    -h, --help                     Show this help message
+
+cli.help.tui: |
+  Usage:
+    xops tui [flags]
+
+  Flags:
+    --node <id>                  Initial focused node ID
+    --refresh <duration>         Metrics/projection refresh interval (e.g. 2s)
+    --no-alt-screen              Disable alternate screen buffer
+    --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               Display language: zh | en
+    --color <auto|always|never>  Color output mode: auto | always | never (never enables monochrome theme)
+    -h, --help                   Show this help message
+
+# --- hosts-asset ---
+cli.help.hosts.list: |
+  List configured nodes, hosts, identities, or profiles in an aligned table.
+
+  Usage:
+    xops hosts list [--wide] [--tag <tag>] [--kind <kind>]
+
+  Flags:
+    --kind <kind>         nodes (default) | hosts | identities | profiles | all
+    --tag <tag>           Filter assets by exact tag
+    --wide                Show host ID, identity ID, profiles, origin, and sync columns
+    --json                Emit deterministic JSON output
+
+  Examples:
+    xops hosts list
+    xops hosts list --wide --tag prod
+    xops hosts list --kind all
+
+cli.help.hosts.get: |
+  Display a rich multi-line detail card for a node or inventory asset.
+
+  Usage:
+    xops hosts get [--kind node|host|identity|profile] <alias|id>
+
+  Flags:
+    --kind <kind>         Asset kind: node (default) | host | identity | profile
+    --json                Emit deterministic JSON output
+
+  Examples:
+    xops hosts get ubuntu
+    xops hosts get --kind profile prod
+
+cli.help.hosts.add: |
+  Quick-add a managed SSH host in one command (creates host & identity bundle).
+
+  Usage:
+    xops hosts add [name] [user@]host[:port] [flags]
+
+  Flags:
+    --id, --name <id>     Explicit node ID (defaults to positional [name] or derived from address)
+    --alias <a,...>       Additional node aliases (repeatable)
+    --user <name>         Login username (alternative to user@host)
+    --identity <id>       Reuse existing identity (mutually exclusive with user@/--user/auth)
+    --profile <id,...>    Attach reusable profiles (repeatable, max 8)
+    --tag <t,...>         Attach tags (repeatable)
+    --desc <text>         Description
+    --auth-kind <kind>    Inline auth: agent (default) | password | private_key
+    --key-path <path>     Private key path (required for --auth-kind private_key)
+    --password-ref <s/i>  Vault password ref (optional for --auth-kind password)
+    --verify              Connect and verify host key fingerprint before saving
+
+  Examples:
+    xops hosts add web1 deploy@192.0.2.10
+    xops hosts add web1 192.0.2.10 --user deploy --tag prod
+    xops hosts add deploy@192.0.2.10:2222 --alias web1 --verify
+
+cli.help.hosts.resolve: |
+  Resolve effective endpoint, jump hops, and lookup trace without connecting.
+
+  Usage:
+    xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
+
+  Flags:
+    -p/--port, -l/--user, -i/--identity-file, -J/--jump, -o/--option  SSH overrides
+    --resolve-dns         Allow DNS lookup and probe (default)
+    --no-dns              Disable DNS lookup; resolve local inventory & rules only
+    --json                Emit deterministic JSON output
+
+  Examples:
+    xops hosts resolve ubuntu
+    xops hosts resolve --no-dns -p 2222 web-01
+
+cli.help.hosts.probe: |
+  Probe OS family, shell dialect, interpreter, and optional privilege on hosts.
+
+  Usage:
+    xops hosts probe [ssh-flags] <target...> [flags]
+    xops hosts probe [ssh-flags] (--all | --nodes <id,...> | --tags <t,...>) [flags]
+
+  Flags:
+    --all                 Probe all managed nodes
+    --nodes <id,...>      Select nodes by ID or alias (repeatable)
+    --tags <t,...>        Select nodes by tag (repeatable)
+    --exclude-nodes <id>  Exclude specific nodes
+    --exclude-tags <t>    Exclude specific tags
+    --privilege           Also probe POSIX escalation tools (sudo/su/doas; Windows reports
+                          unsupported privilege and succeeds without --privilege)
+    --save                Persist probed execution/privilege metadata to managed nodes
+    --concurrency <n>     Max concurrent probes (default 5, max 32)
+    --timeout <dur>       Per-target probe timeout (e.g. 15s)
+
+  Examples:
+    xops hosts probe ubuntu
+    xops hosts probe ubuntu bsd win
+    xops hosts probe --tags prod --privilege --save
+
+cli.help.hosts.validate_dag: |
+  Verify the jump-host dependency graph has no cycles and all references exist.
+
+  Usage:
+    xops hosts validate-dag [--json]
+
+cli.help.hosts.check_secret_refs: |
+  Scan inventory assets for references to a secret entry or vault store.
+
+  Usage:
+    xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
+
+  Examples:
+    xops hosts check-secret-refs --ref offline/sudo-pw
+    xops hosts check-secret-refs --store offline
+
+cli.help.hosts.default_identity: |
+  Set or clear the global default login identity for inventory nodes.
+
+  Usage:
+    xops hosts default-identity (<identity_id> | --clear) [--expected-revision <rev>]
+
+  Examples:
+    xops hosts default-identity ops-ed25519
+    xops hosts default-identity --clear
+
+cli.help.hosts.node: |
+  Manage inventory nodes (alias: nodes).
+
+  Usage:
+    xops hosts node list   [--wide] [--tag <tag>]
+    xops hosts node get    <alias|id>
+    xops hosts node add    [<id>] --host <host_id> [flags]
+    xops hosts node update [<alias|id>] [flags]
+    xops hosts node rename [--keep-alias] [--cascade-refs=true|false] <old-id> <new-id>
+    xops hosts node delete [--delete-unused-secrets] [--require-unreferenced] <alias|id>
+
+  Examples:
+    xops hosts node list --wide
+    xops hosts node update ubuntu --privilege sudo
+    xops hosts node rename old-web new-web --keep-alias
+    xops hosts node delete old-web
+
+  Run 'xops hosts node add --help' or 'xops hosts node update --help' for all flags.
+
+cli.help.hosts.node_upsert: |
+  Create or partially update a managed node (update preserves unspecified fields).
+
+  Usage:
+    xops hosts node add    [<id>] --host <host_id> [flags]
+    xops hosts node add    [<id>] --address <host:port> [--user <u>] [flags]
+    xops hosts node update [<alias|id>] [flags]
+
+  Key Flags:
+    --id <id>                 Node ID or alias (or pass as first positional arg)
+    --host <host_id>          Host endpoint ID (required on add without --address)
+    --identity <id>           Login identity ID (optional when inherited)
+    --profile <id,...>        Reusable profiles (repeatable; pass "" on update to clear)
+    --alias <a,...>           Node aliases (pass "" on update to clear)
+    --tag <t,...>             Node tags (pass "" on update to clear)
+    --jump <hops>             ProxyJump chain (mutually exclusive with --proxy-command)
+    --dialect <dialect>       Launch dialect: posix | fish | csh | powershell | cmd | raw
+    --interpreter <interp>    Interpreter: server | sh | bash | zsh | powershell | cmd
+    --login <mode>            Login mode: disabled | login | inherit
+    --privilege <method>      Privilege policy: none | sudo | su | doas | auto
+    --priv-password-ref <s/i> Node privilege password vault reference
+    --desc <text>             Description
+    --verify                  add only: connect and verify host key before saving
+    --new-id <id> / --sync-id update only: rename or sync derived node ID
+
+  Examples:
+    xops hosts node add web-01 --host h-web-01 --identity ops --tag prod
+    xops hosts node update ubuntu --privilege sudo
+    xops hosts node update ubuntu --tag prod,linux --desc "Production app server"
+
+cli.help.hosts.host: |
+  Manage host endpoint records (alias: hosts; update supports partial patching).
+
+  Usage:
+    xops hosts host list   [--wide] [--tag <tag>]
+    xops hosts host get    <alias|id>
+    xops hosts host add    [<id>] --address <host:port> [--alias <a>...] [--tag <t>...]
+    xops hosts host update [<alias|id>] [--address <host:port>] [--alias <a>...] [--tag <t>...]
+    xops hosts host delete [--expected-revision <rev>] <alias|id>
+
+  Key Flags:
+    --id <id>             Host ID or alias (or pass positionally)
+    --address <host:port> Host endpoint (alias --endpoint; required on add)
+    --alias <a,...>       Host aliases (pass "" on update to clear)
+    --tag <t,...>         Tags (pass "" on update to clear)
+    --desc <text>         Description
+    --sync-node-ids       update only: sync derived node IDs referencing this host
+
+  Examples:
+    xops hosts host add h1 --address 10.0.0.10:22 --tag prod
+    xops hosts host update h1 --tag prod,edge
+    xops hosts host delete h1
+
+cli.help.hosts.identity: |
+  Manage SSH login identities (alias: identities; update supports partial patching).
+
+  Usage:
+    xops hosts identity list   [--wide] [--tag <tag>]
+    xops hosts identity get    <id>
+    xops hosts identity add    [<id>] --user <u> [--auth-kind <kind>] [auth-flags]
+    xops hosts identity update [<id>] [--user <u>] [--auth-kind <kind>] [auth-flags]
+    xops hosts identity delete [--delete-unused-secrets] [--require-unreferenced] <id>
+
+  Key Flags:
+    --id <id>               Identity ID (or pass positionally)
+    --user <u>              SSH login username (required on add)
+    --auth-kind <kind>      agent (default) | password | private_key
+    --key-path <path>       Private key file path (required for private_key)
+    --cert-path <path>      SSH certificate path (optional, repeatable)
+    --password-ref <s/i>    Vault password reference (optional for password)
+    --passphrase-ref <s/i>  Key passphrase reference (pairs with --key-fingerprint)
+    --tag <t,...>           Tags (pass "" on update to clear)
+    --desc <text>           Description
+
+  Examples:
+    xops hosts identity add ops --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+    xops hosts identity update ops --tag prod
+
+cli.help.hosts.profile: |
+  Manage reusable connection & privilege profiles (alias: profiles; partial update).
+
+  Usage:
+    xops hosts profile list   [--wide] [--tag <tag>]
+    xops hosts profile get    <id>
+    xops hosts profile add    [<id>] [flags]
+    xops hosts profile update [<id>] [flags]
+    xops hosts profile delete [--delete-unused-secrets] [--require-unreferenced] <id>
+
+  Key Flags:
+    --id <id>                 Profile ID (or pass positionally)
+    --identity <id>           Default login identity ID
+    --jump <hops>             ProxyJump chain (mutually exclusive with --proxy-command)
+    --dialect <dialect>       Launch dialect: posix | fish | csh | powershell | cmd | raw
+    --interpreter <interp>    Default interpreter
+    --login <mode>            Login mode: disabled | login | inherit
+    --privilege <method>      Privilege policy: none | sudo | su | doas | auto
+    --priv-password-ref <s/i> Privilege password vault reference
+    --tag <t,...>             Tags (pass "" on update to clear)
+    --desc <text>             Description
+
+  Examples:
+    xops hosts profile add prod --identity ops --privilege sudo --tag prod
+    xops hosts profile update prod --jump bastion
+
+cli.help.config.import: |
+  Import or declaratively sync hosts from an OpenSSH config or CSV inventory.
+
+  Usage:
+    xops config import [<file>] [flags]
+
+  Flags:
+    --format <format>         openssh | csv (auto-detected from name/content if omitted)
+    --file <path>             Input file path (same as positional <file>; '-' for stdin)
+    --stdin                   Read import payload from stdin
+    --plan                    Preview changes and conflicts without writing to disk
+    --dry-run                 Simulate import without persisting changes
+    --sync                    Idempotent sync (updates same-source items, keeps edits)
+    --prune                   With --sync, safely prune vanished same-source assets
+    --follow-includes         Expand OpenSSH Include directives from local file
+    --sync-source <key>       Override canonical sync scope key
+    --source-name <name>      Override logical source label in reports
+    --expected-revision <rev> Expected revision for conflict-safe save
+    --symlink-policy <policy> reject (default) | contained_relative | follow_operator_source
+
+  CSV Columns (case-insensitive header, any order; see 'xops config schema'):
+    Required:    name (alias|id|node|node_id), host (address|hostname), user (username)
+    Optional:    port (22), key_path, cert_path, proxy_jump (jump), aliases, tags, desc
+    Multi-value: ';' separates key_path/cert_path/aliases/tags; 4-col: alias,addr,port,user
+    Forbidden:   plaintext secret columns (password, passphrase, secret, token, etc.) fail.
+
+  Examples:
+    xops config import ~/.ssh/config --plan
+    xops config import ~/.ssh/config --sync --follow-includes
+    xops config import inventory.csv --sync --prune
+
+cli.help.config.init: |
+  Initialize ~/.xops/config.yaml and the default credential store in one step.
+  Default (--store auto) probes the native OS keychain (macOS / Windows / Linux Secret Service)
+  and selects os_keychain when available, falling back to offline (offline_aead) otherwise.
+  When using offline_aead, interactive mode explains the security trade-offs between passphrase
+  and key_file unlock modes and initializes the offline vault immediately.
+
+  Usage:
+    xops init        [--store auto|os_keychain|offline] [--unlock passphrase|key_file] [flags]
+    xops config init [--store auto|os_keychain|offline] [--unlock passphrase|key_file] [flags]
+
+  Flags:
+    --store <mode>        Store: auto (default) | os_keychain | offline
+    --unlock <mode>       Offline unlock: passphrase | key_file (required for --json/non-TTY)
+    --key-file <path>     Key file path (implies --unlock key_file; default ~/.xops/vault.key)
+    --force               Overwrite config.yaml (never destroys an existing vault.meta.json)
+    --json                Emit structured JSON result
+
+  Examples:
+    xops init
+    xops init --store os_keychain
+    xops init --store offline --unlock passphrase
+    xops init --store offline --unlock key_file --json
+    xops config init --store offline --key-file ~/.xops/vault.key --force
+
+cli.help.config.formats: |
+  List supported external configuration import formats (offline).
+
+  Usage:
+    xops config formats [--json]
+
+cli.help.config.schema: |
+  Show supported columns, aliases, rules, and minimal examples for 'xops config import' (offline).
+
+  Usage:
+    xops config schema [--format csv|openssh] [--json]
+
+  Flags:
+    --format <format>     Format to inspect: csv (default) | openssh
+    --json                Emit structured machine-readable schema descriptor
+
+  Examples:
+    xops config schema
+    xops config schema --format csv --json
+    xops config schema --format openssh
+
+cli.help.vault.lifecycle: |
+  Check status, initialize extra custom offline stores, unlock, lock, or diagnose vaults.
+  For first-time setup of config.yaml and the default credential store, run 'xops init'.
+
+  Usage:
+    xops creds status [--store <store>]
+    xops creds init   [--store <store>]
+    xops creds unlock [--store <store>]
+    xops creds lock   [--store <store>]
+    xops creds doctor [--skip-probe]
+
+  Examples:
+    xops creds status
+    xops creds init --store corp_offline
+    xops creds doctor
+
+cli.help.vault.enroll_key: |
+  Enroll an encrypted SSH private key and securely store its passphrase.
+
+  Usage:
+    xops creds enroll-key --id <identity_id> --user <u> --key-path <path> [flags]
+
+  Flags:
+    --id, --identity-id <id>  Target identity ID (required)
+    --user <u>                SSH login username (required)
+    --key, --key-path <path>  Local encrypted private key path (required)
+    --store <store>           Target vault store (defaults to active default_store)
+    --cert, --cert-path <p>   Associated SSH certificate path (optional, repeatable)
+    --fingerprint <fp>        Expected public key fingerprint (optional)
+    --replace                 Replace existing identity with the same ID
+    --desc <text> / --tag <t> Description and tags
+
+  Examples:
+    xops creds enroll-key --id ops-key --user deploy --key-path ~/.ssh/id_ed25519
+
+cli.help.vault.enroll_password: |
+  Interactively enroll an SSH login password (no plaintext flags) for an identity.
+
+  Usage:
+    xops creds enroll-password --id <identity_id> --user <u> [--store <s> | --ref <s/i>]
+
+  Flags:
+    --id, --identity-id <id>  Target identity ID (required)
+    --user <u>                SSH login username (required)
+    --store <store>           Store under auto-generated ref (defaults to active default_store; exclusive with --ref)
+    --ref <store/item>        Explicit vault secret reference (exclusive with --store)
+    --replace                 Replace existing identity with the same ID
+
+  Examples:
+    xops creds enroll-password --id ops-pw --user deploy
+    xops creds enroll-password --id ops-pw --user deploy --store os_keychain
+
+cli.help.vault.set_node_privilege: |
+  Interactively store a privilege password (sudo/su/doas) and bind it to a node.
+
+  Usage:
+    xops creds set-node-privilege --node <node_id|alias> [--store <s> | --ref <s/i>]
+
+  Examples:
+    xops creds set-node-privilege --node ubuntu
+    xops creds set-node-privilege --node ubuntu --store os_keychain
+
+cli.help.vault.rotate: |
+  Interactively store a new secret and atomically update all inventory references.
+
+  Usage:
+    xops creds rotate <old_store/item> (--store <s> | --new-ref <store/item>)
+
+  Examples:
+    xops creds rotate offline/old-pw --store offline
+
+cli.help.vault.migrate: |
+  Migrate referenced secrets between configured vault stores without re-entering them.
+
+  Usage:
+    xops creds migrate --from <src> --to <dst> [flags]
+
+  Flags:
+    --from <store>             Source vault store name (required)
+    --to <store>               Target vault store name (required)
+    --delete-source            Delete unreferenced source secrets after commit
+    --set-default              Update vault.default_store to target store after commit
+    --dry-run                  Preview migration plan without modifying vaults or config
+    --expected-revision <rev>  Expected revision for conflict-safe save
+
+  Examples:
+    xops creds migrate --from offline --to os_keychain --dry-run
+    xops creds migrate --from offline --to os_keychain --delete-source --set-default
+
+cli.help.vault.mfa: |
+  Enroll TOTP secrets or keyboard-interactive challenge rules on an identity.
+
+  Usage:
+    xops creds enroll-totp      <identity> [--store <s> | --ref <s/i>] [flags]
+    xops creds enroll-challenge <identity> --rule-kind <kind> --pattern <regex> [flags]
+
+  Examples:
+    xops creds enroll-totp ops --issuer corp
+    xops creds enroll-challenge ops --rule-kind login_password --pattern "Password:"
+
+cli.help.vault.secrets: |
+  Inspect references, delete an unreferenced secret, or garbage-collect secrets.
+
+  Usage:
+    xops creds refs   <store>/<item>
+    xops creds delete <store>/<item>
+    xops creds gc     <store>/<item> [<store>/<item>...]
+
+  Examples:
+    xops creds refs offline/sudo-pw
+    xops creds delete offline/unused-item
+
+cli.help.vault.maint: |
+  Inspect, rewrap, reencrypt, clone, restore, or prune offline vaults.
+
+  Usage:
+    xops creds inspect   [--store <s>]
+    xops creds rewrap    [--store <s>] [--mode passphrase|key_file] [--key-file <path>]
+    xops creds reencrypt [--store <s>] [--dry-run] [--expected-generation N]
+    xops creds clone     --dest <dir> [--store <s>] [--overwrite]
+    xops creds restore   --src <dir>  [--store <s>] [--force]
+    xops creds prune     [--store <s>] [--dry-run]
+
+  Examples:
+    xops creds inspect
+    xops creds rewrap --mode key_file --key-file ~/.xops/vault.key
+    xops creds clone --dest /tmp/vault-backup

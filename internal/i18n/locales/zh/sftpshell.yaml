@@ -1,0 +1,231 @@
+# XOps v2 简体中文国际化词库（sftpshell / mcpcmd / muxdaemon）
+# 与 locales/en/sftpshell.yaml 保持 100% 键双射与占位符集合一致。
+
+# ---- SFTP Shell 哨兵、配置与语法错误 ----
+sftpshell.err.nil_context: "SFTP Shell 上下文不能为空"
+sftpshell.err.invalid_config: "SFTP Shell 配置无效"
+sftpshell.err.not_initialized: "SFTP Shell 尚未初始化"
+sftpshell.err.command_canceled: "当前 SFTP 命令已取消"
+sftpshell.err.syntax: "SFTP 命令语法无效"
+sftpshell.err.config_nil_engine: "Engine 不能为空"
+sftpshell.err.config_nil_std_streams: "Stdout 与 Stderr 均不能为空"
+sftpshell.err.config_target_xor: "Target 与 TargetSpec 必须二选一"
+sftpshell.err.config_target_conflict: "预解析 Target 无效或禁止同时指定 CLIOptions"
+sftpshell.err.config_invalid_field: "{field} 无效"
+sftpshell.err.config_scoped_symlink: "ScopedLocalOnly 沙箱模式下禁止使用 SymlinkFollowOperatorSource"
+sftpshell.err.config_timeout_positive: "CommandTimeout 必须为正时长"
+sftpshell.err.config_stream_buf_neg: "StreamBuffer 不能为负"
+sftpshell.err.config_default_local_dir: "初始化默认本地目录失败"
+sftpshell.err.initial_remote_not_dir: "初始远端路径 {path} 不是目录（{type}）"
+sftpshell.err.unclosed_quote: "存在未闭合引号或悬空转义符"
+sftpshell.err.empty_remote_path: "远端路径不能为空"
+sftpshell.err.empty_local_path: "本地路径不能为空"
+sftpshell.err.disallowed_local_prefix: "本地路径 {path} 使用了禁止的 UNC、设备命名空间或根相对反斜杠前缀"
+sftpshell.err.disallowed_drive_rel: "本地路径 {path} 为禁止的盘符相对路径"
+sftpshell.err.disallowed_posix_backslash: "POSIX 绝对路径 {path} 禁止混用反斜杠"
+sftpshell.err.local_rel_escape: "无法在相对本地目录 {dir} 中向上穿越 '..'"
+sftpshell.err.scoped_abs_forbidden: "ScopedLocalOnly 沙箱模式下禁止使用绝对本地路径 {path}"
+sftpshell.err.scoped_escape: "本地路径禁止通过 '..' 越出沙箱根目录"
+sftpshell.err.invalid_local_component: "非法本地路径分量 {component}"
+sftpshell.err.scoped_upload_root: "ScopedLocalOnly 上传源路径不能为沙箱根目录 '.'"
+sftpshell.err.invalid_download_dest: "下载目标路径无效"
+sftpshell.err.cannot_infer_local_name: "无法从远端路径 {path} 推导本地文件名，请显式指定目标路径"
+sftpshell.err.empty_perm: "权限值不能为空"
+sftpshell.err.invalid_perm: "无效八进制权限 {value}（须落在 0001..0777）"
+sftpshell.err.empty_timestamp: "时间戳不能为空"
+sftpshell.err.invalid_timestamp: "无法解析时间 {value}（支持 RFC3339、YYYY-MM-DDTHH:MM:SS 或 Unix 秒）"
+sftpshell.err.timestamp_out_of_range: "时间 {value} 超出 RFC3339 年份范围 [1,9999]"
+sftpshell.err.line_too_long: "单行命令超过最大长度 {max} 字节（已丢弃该行并返回提示符）"
+sftpshell.err.unknown_command: "未知命令 {cmd}（输入 'help' 查看支持命令）"
+sftpshell.err.no_args_allowed: "{cmd} 不接受参数"
+sftpshell.err.usage: "用法：{usage}"
+sftpshell.err.remote_not_dir: "远端路径 {path} 不是目录（{type}）"
+sftpshell.err.local_not_dir: "本地路径 {path} 不是目录或不存在"
+sftpshell.err.localfs_unavailable: "当前环境未注入 LocalFS，无法列举本地目录"
+sftpshell.err.unknown_option: "{cmd}：未知选项 {option}"
+sftpshell.err.unknown_help_topic: "未知帮助主题 {topic}"
+sftpshell.err.mkdir_missing_mode: "mkdir -m 缺少权限参数"
+sftpshell.err.paste_too_large: "括号粘贴内容超过最大长度 {max} 字节"
+sftpshell.err.glob_limit_exceeded: "通配模式 {pattern} 命中条目数超过上限 {max}"
+sftpshell.err.glob_no_match: "通配模式 {pattern} 未匹配任何条目"
+sftpshell.err.glob_invalid_pattern: "无效的通配模式 {pattern}"
+sftpshell.err.overwrite_aborted: "已取消覆写 {path}"
+sftpshell.err.overwrite_non_interactive: "目标 {path} 已存在；非交互模式下请使用 -f 强制覆写"
+sftpshell.err.local_exec_empty: "本地命令不能为空"
+sftpshell.err.remote_exec_empty: "远端命令不能为空"
+sftpshell.err.remote_exec_not_started: "远端命令未启动（{phase}：{code}）"
+sftpshell.err.remote_exec_exit_code: "远端命令以退出码 {code} 退出"
+sftpshell.err.remote_exec_signal: "远端命令被信号 {signal} 终止"
+sftpshell.err.local_exec_exit_code: "本地命令以退出码 {code} 退出"
+sftpshell.err.local_exec_signal: "本地命令被信号 {signal} 终止"
+sftpshell.err.conflicting_flags: "{cmd}：-f/--force 与 -n/--no-clobber 选项冲突"
+sftpshell.err.glob_depth_exceeded: "通配模式 {pattern} 展开深度超过上限 {max}"
+sftpshell.err.glob_dir_limit_exceeded: "通配模式 {pattern} 目录列举次数超过上限 {max}"
+sftpshell.err.glob_multiple_cd: "通配模式 {pattern} 匹配到 {count} 个路径；cd/lcd 要求唯一匹配"
+sftpshell.err.multi_source_dest_not_dir: "多源操作的目标 {path} 必须是已存在的目录"
+sftpshell.err.remove_dir_requires_r: "远端路径 {path} 是目录（请使用 'rm -r' 或 'rmdir'）"
+sftpshell.err.remove_non_interactive: "非交互模式下未指定 -f，拒绝删除 {path}"
+sftpshell.err.local_shell_requires_tty: "lshell 仅支持在交互式终端（TTY）中运行"
+sftpshell.err.local_shell_forbidden_scoped: "ScopedLocalOnly 沙箱模式下禁止使用 lshell"
+sftpshell.err.local_not_found: "本地路径 {path} 不存在"
+sftpshell.err.disconnected: "远端 SFTP 会话已断开"
+sftpshell.err.scoped_localfs_required: "当前 LocalFS 未实现 ScopedLocalOnly 沙箱模式所需的根锚定只读接口"
+sftpshell.err.local_remove_dir_requires_r: "本地路径 {path} 是目录（请使用 'lrm -r'）"
+sftpshell.err.unknown_set_option: "set：未知会话选项 {option}（支持：symlink-policy）"
+sftpshell.err.invalid_symlink_policy: "{cmd}：软链接策略无效 {value}（可选：{allowed}）"
+sftpshell.err.missing_option_value: "{cmd}：选项 {option} 缺少参数值"
+
+# ---- SFTP Shell 交互消息、输出与帮助 ----
+sftpshell.msg.canceled: "当前命令已取消（已返回提示符）"
+sftpshell.msg.timeout: "当前命令已超时（已返回提示符）"
+sftpshell.msg.low_remote_space: "警告：远端文件系统 {path} 可用空间 {avail} 小于待上传体积 {needed}，将继续传输"
+sftpshell.msg.remote_is_dir_hint: "{err}（提示：删除目录请使用 'rm -r' 或 'rmdir'）"
+sftpshell.msg.symlink_rejected_hint: "{err}（提示：可通过 'get --symlink-policy <skip|follow|contained_relative>'、'put --symlink-policy <skip|follow_operator_source>' 或 'set symlink-policy <mode>' 调整软链接策略）"
+sftpshell.msg.outcome_unknown: "严重：执行终态未知（OutcomeUnknown）— 严禁盲目重试：{err}"
+sftpshell.msg.history_load_warn: "警告：加载命令历史失败：{err}"
+sftpshell.msg.history_save_warn: "警告：保存命令历史失败：{err}"
+sftpshell.prompt.confirm_overwrite: "覆盖 {path}？[y/N]："
+sftpshell.prompt.confirm_overwrite_multi: "覆盖 {path}？[y]覆盖 / [n]跳过 / [a]全部覆盖 / [s]全部跳过 / [q]中止："
+sftpshell.prompt.confirm_remove: "删除 {path}？[y/N]："
+sftpshell.prompt.confirm_remove_local: "删除本地 {path}？[y/N]："
+sftpshell.lineedit.completing: "补全中…"
+sftpshell.lineedit.no_completions: "无补全候选"
+sftpshell.lineedit.complete_failed: "补全失败：{reason}"
+sftpshell.lineedit.page_footer: "第 {page}/{totalPages} 页，共 {count} 项"
+sftpshell.lineedit.page_footer_compact: "{page}/{totalPages} · {count}"
+sftpshell.lineedit.history_search: "历史搜索：{query}"
+sftpshell.lineedit.history_no_match: "（无匹配）"
+sftpshell.lineedit.history_match_count: "（{selected}/{total}）"
+sftpshell.lineedit.history_empty: "（暂无历史记录）"
+sftpshell.lineedit.history_footer: "第 {page}/{totalPages} 页，共 {count} 条 · ↑/↓/Ctrl+R 选择 · Enter 编辑 · Ctrl+G 取消"
+sftpshell.output.stat: |-
+  路径：{path}
+  类型：{type}
+  权限：{mode} ({perm})
+  大小：{size}
+  修改时间：{mtime}
+  文件锚点：{anchor}
+sftpshell.output.uploaded: "已上传 {src} -> {dest}（{files} 个文件，{bytes}）"
+sftpshell.output.downloaded: "已下载 {src} -> {dest}（{files} 个文件，{bytes}）"
+sftpshell.output.copied: "已复制 {src} -> {dest}（{bytes}）"
+sftpshell.output.copied_tree: "已复制 {src} -> {dest}（{files} 个文件，{bytes}）"
+sftpshell.output.removed_tree: "已删除 {path}（{count} 项）"
+sftpshell.output.skipped: "已跳过 {path}"
+sftpshell.output.skipped_exists: "已跳过 {path}（目标已存在）"
+sftpshell.output.symlinks_skipped: "已跳过 {count} 个软链接"
+sftpshell.output.set_option: "{key} = {value}"
+sftpshell.output.local_mkdir: "已创建本地目录 {path}"
+sftpshell.output.local_removed: "已删除本地 {path}（{count} 项）"
+sftpshell.output.local_copied: "已复制本地 {src} -> {dest}（{count} 项）"
+sftpshell.output.local_moved: "已移动本地 {src} -> {dest}"
+sftpshell.output.wrote: "已写入 {path}（{bytes}）"
+sftpshell.output.progress: "sftp: 进度 [{stage}] {transferred}/{total}"
+
+sftpshell.help.summary: |
+  SFTP Shell 交互命令：
+    目录导航：
+      pwd                                      显示当前远端工作目录
+      cd [远端路径|glob]                       切换远端工作目录（默认返回初始远端目录）
+      ls [-l] [-a] [-h] [-1] [远端|glob]...    列举远端文件或目录内容
+      ll [-a] [-h] [远端|glob]...              长格式列举远端内容（等价于 ls -la）
+      glob <通配模式>...                       展开远端多级通配符路径（上限 1000 条）
+      lpwd                                     显示当前本地工作目录
+      lcd <本地路径|glob>                      切换本地工作目录
+      lls [-l] [-a] [-h] [-1] [本地|glob]...   列举本地文件或目录内容
+      lll [-a] [-h] [本地|glob]...             长格式列举本地内容（等价于 lls -la）
+
+    文件传输与原子操作：
+      put [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <策略>] <本地|glob>... [远端路径]   上传本地文件或目录至远端
+      get [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <策略>] <远端|glob>... [本地路径]   从远端下载文件或目录至本地
+      cp [-r] [-f|-n] [-p] <源|glob>... <目标>                     远端文件或目录复制
+      cat <远端路径>                                               读取远端文件内容
+      write [-f|-n] [-p] <远端路径> <文本内容>                     原子写入文本至远端文件
+      mv [-f|-n] <旧|glob>... <新路径>                             原子重命名或移动远端路径（别名：rename）
+      mkdir [-p] [-m <八进制权限>] <远端路径>                      递归创建远端目录
+      rm [-r] [-f] <远端路径|glob>...                              删除远端文件或目录（未传 -f 时逐项确认）
+      rmdir <远端路径>                                             删除远端空目录
+
+    本地文件操作与命令执行：
+      lmkdir [-p] [-m <八进制权限>] <目录>                         创建本地目录
+      lrm [-r] [-f] <路径|glob>...                                 删除本地文件或目录（未传 -f 时逐项确认）
+      lcp [-r] [-f|-n] <源|glob>... <目标>                         复制本地文件或目录
+      lmv [-f|-n] <源|glob>... <目标>                              移动本地文件或目录
+      lshell                                                       打开受门控的交互式本机 Shell（仅限 TTY）
+      ! <命令> / lexec <命令>                                      实时流式执行受门控的本机 Shell 命令
+      shell                                                        打开受监督的交互式远端 SSH Shell
+      exec <命令>                                                  在当前 cd 目录执行远端命令（交互态自动分配 PTY）
+
+    元数据与探测：
+      chmod <八进制权限> <远端路径>                                修改远端文件权限（0001..0777）
+      chtimes <mtime> <远端路径>                                   更新远端访问/修改时间（或 <atime> <mtime> <路径>）
+      stat [-L] <远端路径>                                         查看远端文件元信息与一致性标识（默认跟随软链）
+      lstat <远端路径>                                             查看远端元数据（不跟随软链）
+      realpath <远端路径>                                          解析远端规范绝对路径
+      readlink <远端路径>                                          读取远端符号链接目标
+
+    控制：
+      set [symlink-policy <策略>]              查看或修改会话选项（reject|skip|follow|contained_relative|follow_operator_source）
+      help [命令]                              显示帮助信息
+      exit / quit / bye                        退出 SFTP Shell
+
+sftpshell.help.put: "put [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] [-L|--symlink-policy <策略>] <本地路径|glob>... [远端路径]：上传文件或目录（自动识别目录，自动拼接已存在目标目录，含 StatVFS 空间预检与进度；-L 单文件等同 follow_operator_source）"
+sftpshell.help.get: "get [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] [-L|--symlink-policy <策略>] <远端路径|glob>... [本地路径]：下载远端文件或目录至本地（自动识别目录，-L 等同 follow）"
+sftpshell.help.set: "set [symlink-policy <reject|skip|follow|contained_relative|follow_operator_source>]：查看或修改当前会话选项"
+sftpshell.help.cp: "cp [-r|--recursive] [-f|--force] [-n|--no-clobber] [-p|--preserve] <源|glob>... <目标>：远端文件或目录复制（自动识别目录，自动拼接已存在目标目录）"
+sftpshell.help.ll: "ll [-a] [-h] [远端路径|glob]...：长格式列举远端内容（等价于 ls -la）"
+sftpshell.help.lll: "lll [-a] [-h] [本地路径|glob]...：长格式列举本地内容（等价于 lls -la）"
+sftpshell.help.rm: "rm [-r|-R|--recursive] [-f|--force] <远端路径|glob>...：删除远端文件或目录（未传 -f 时逐项确认）"
+sftpshell.help.glob: "glob <通配模式>...：展开远端多级通配符路径（上限 1000 条、深度 16、256 次目录列举）"
+sftpshell.help.local_ops: "lmkdir [-p] [-m <八进制权限>] <目录> | lrm [-r] [-f] <路径|glob>... | lcp [-r] [-f|-n] <源|glob>... <目标> | lmv [-f|-n] <源|glob>... <目标>：受门控的本地文件系统操作（lcp 自动识别目录，lcp/lmv 自动拼接已存在目标目录）"
+sftpshell.help.local_exec: "! <命令> | lexec <命令>：在当前本地工作目录实时流式执行受门控的本机 Shell 命令"
+sftpshell.help.lshell: "lshell：在当前本地工作目录打开受门控的交互式本机 Shell（仅限 TTY）"
+sftpshell.help.shell: "shell：在当前目标主机上打开受监督的交互式远端 SSH Shell"
+sftpshell.help.exec: "exec <命令>：在当前远端目录执行单条远端命令（继承当前提权配置；交互态分配 PTY）"
+sftpshell.help.mv: "mv [-n|--no-clobber] [-f|--force] <旧路径|glob>... <新路径>：执行 SFTP v3 posix-rename@openssh.com 原子重命名（自动拼接已存在目标目录）"
+sftpshell.help.chmod: "chmod <八进制权限> <远端路径>：设置 POSIX 权限位（0001..0777）"
+sftpshell.help.chtimes: "chtimes <mtime> <远端路径> | chtimes <atime> <mtime> <远端路径>：设置 RFC3339 或 Unix 秒级时间戳"
+sftpshell.help.write: "write [-f|--force] [-n|--no-clobber] [-p|--parents] <远端路径> <文本>：原子写入 UTF-8 文本至远端文件"
+sftpshell.help.stat: "stat [-L|--follow] <远端路径>：查看远端文件元信息与一致性标识（默认跟随软链）"
+sftpshell.help.lstat: "lstat <远端路径>：查看远端文件元信息与一致性标识（不跟随软链，传 -L 可跟随）"
+sftpshell.help.generic: "命令 {cmd}：输入 'help' 查看完整命令列表"
+
+# ---- MCP 守护入口错误 ----
+mcpcmd.err.nil_context: "MCP 入口上下文不能为空"
+mcpcmd.err.invalid_config: "MCP 入口配置无效"
+mcpcmd.err.invalid_transport: "不支持的 MCP 传输模式"
+mcpcmd.err.invalid_transport_value: "不支持的传输模式 {value}（仅支持 stdio 或 http）"
+mcpcmd.err.create_server_failed: "创建 MCP 服务失败"
+mcpcmd.err.nil_server: "ServerFactory 返回了空的 MCPServerContract"
+mcpcmd.err.prepare_failed: "MCP 服务启动预检失败"
+mcpcmd.err.no_engine_or_factory: "Engine 与 ServerFactory 不能同时为空"
+mcpcmd.err.shutdown_timeout_positive: "ShutdownTimeout 必须为正时长"
+mcpcmd.err.stdio_nil_streams: "stdio 传输必须提供非空的 Stdin 与 Stdout"
+mcpcmd.err.stdio_forbids_listener: "stdio 传输不允许同时传入 HTTP Listener"
+mcpcmd.err.http_missing_endpoint: "http 传输必须提供 ListenAddr 或 Listener"
+mcpcmd.err.token_sources_exclusive: "MCP Bearer Token 来源（token_ref、token_file、token_env）互斥，最多只能配置一项"
+mcpcmd.err.invalid_field: "MCP 配置字段 {field} 无效"
+
+# ---- ControlMaster 守护入口错误 ----
+muxdaemon.err.nil_context: "muxdaemon 上下文不能为空"
+muxdaemon.err.invalid_config: "muxdaemon 配置无效"
+muxdaemon.err.nil_client: "Client 不能为空"
+muxdaemon.err.nil_backend: "backend 不能为空"
+muxdaemon.err.missing_target: "TargetSpec 与 Target 至少须指定一项"
+muxdaemon.err.invalid_forward: "Forwards[{index}] 无效"
+muxdaemon.err.shutdown_timeout_positive: "ShutdownTimeout 必须为正时长"
+muxdaemon.err.invalid_socket_path: "SocketPath 无效"
+muxdaemon.err.invalid_control_path: "ControlPath 非法"
+muxdaemon.err.invalid_cli_opts: "CLIOptions 校验失败"
+muxdaemon.err.nil_done_chan: "{source}.Done() 返回了空通道"
+muxdaemon.err.stop_forward_failed: "停止转发 {addr} 失败"
+muxdaemon.err.stop_master_failed: "停止 ControlMaster {socket} 失败"
+muxdaemon.err.handshake_failed: "后台多路复用脱离握手失败"
+muxdaemon.err.handshake_version: "不支持的后台多路复用握手协议版本 {version}"
+muxdaemon.err.handshake_decode: "解码后台多路复用握手载荷失败"
+muxdaemon.err.handshake_encode: "编码后台多路复用握手载荷失败"
+muxdaemon.err.handshake_payload_limit: "后台多路复用握手载荷超出上限 {max} 字节"
+muxdaemon.err.detach_failed: "后台多路复用守护进程脱离控制终端失败"
+muxdaemon.err.no_work: "后台守护进程缺少活跃主控、端口转发或远端命令"
+
+# --- transfer-ux ---
+sftpshell.msg.remote_not_found: "{path}: 远端路径不存在"
