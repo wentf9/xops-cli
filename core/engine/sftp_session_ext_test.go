@@ -366,8 +366,9 @@ func assertSessionExecShellAndLocalOps(t *testing.T, ctx context.Context, rig *s
 		ExplicitCLI: true, WorkDir: algebraic.Some(rig.localRoot),
 		Stdin: strings.NewReader("exit\n"), Stdout: &lshOut,
 	})
-	if err != nil || stShell == nil || !stShell.IsSuccess() || !strings.Contains(lshOut.String(), "stdout:/bin/zsh") {
-		t.Fatalf("sess.RunInteractiveLocalShell 失配: st=%+v out=%q err=%v", stShell, lshOut.String(), err)
+	wantShell := expectedDefaultInteractiveLocalShell()
+	if err != nil || stShell == nil || !stShell.IsSuccess() || !strings.Contains(lshOut.String(), "stdout:"+wantShell) {
+		t.Fatalf("sess.RunInteractiveLocalShell 失配: st=%+v out=%q want=%q err=%v", stShell, lshOut.String(), wantShell, err)
 	}
 }
 
@@ -817,8 +818,9 @@ func TestEngine_LocalShellExecution_StreamingBatchBlockedExplicitScoped(t *testi
 		ExplicitCLI: true, WorkDir: algebraic.Some(rig.localRoot),
 		Stdin: strings.NewReader("ls\n"), Stdout: &lshOut,
 	})
-	if err != nil || stSh == nil || !stSh.IsSuccess() || !strings.Contains(lshOut.String(), "stdout:/bin/zsh") {
-		t.Fatalf("RunInteractiveLocalShell 失配: st=%+v out=%q err=%v", stSh, lshOut.String(), err)
+	wantShell := expectedDefaultInteractiveLocalShell()
+	if err != nil || stSh == nil || !stSh.IsSuccess() || !strings.Contains(lshOut.String(), "stdout:"+wantShell) {
+		t.Fatalf("RunInteractiveLocalShell 失配: st=%+v out=%q want=%q err=%v", stSh, lshOut.String(), wantShell, err)
 	}
 }
 
