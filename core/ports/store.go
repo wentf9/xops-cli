@@ -1,0 +1,275 @@
+package ports
+
+import (
+	"cmp"
+	"context"
+	"io"
+	"slices"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/fsm"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
+)
+
+//xops:opaque
+//xops:failclosed
+type Revision struct{ value string }
+
+func ParseRevision(raw string) (Revision, error) {
+	if !isValidASCIIToken(raw, maxPortTokenLen) {
+		return Revision{}, domi18n.EF(ErrInvalidRevision, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "revision"), domi18n.BoundStr("value", raw))
+	}
+	return Revision{value: raw}, nil
+}
+func (r Revision) IsValid() bool          { return r.value != "" }
+func (r Revision) IsZero() bool           { return r.value == "" }
+func (r Revision) String() string         { return r.value }
+func (r Revision) Equal(o Revision) bool  { return r.IsValid() && o.IsValid() && r.value == o.value }
+func (r Revision) Compare(o Revision) int { return cmp.Compare(r.value, o.value) }
+func (r Revision) AppendText(b []byte) ([]byte, error) {
+	return appendValidText(b, r.IsValid(), r.value, ErrInvalidRevision)
+}
+func (r Revision) MarshalText() ([]byte, error) { return r.AppendText(nil) }
+func (r *Revision) UnmarshalText(t []byte) error {
+	return unmarshalTextWithReset(r, Revision{}, t, ErrNilReceiver, ParseRevision)
+}
+
+//xops:opaque
+//xops:failclosed
+type InventorySnapshot struct {
+	revision Revision
+	graph    inventory.Graph
+	valid    bool
+}
+
+func NewInventorySnapshot(revision Revision, graph inventory.Graph) (InventorySnapshot, error) {
+	if !revision.IsValid() {
+		return InventorySnapshot{}, domi18n.EF(ErrInvalidRevision, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "revision"))
+	}
+	if !graph.IsValid() {
+		return InventorySnapshot{}, domi18n.WrapSentinel(ErrInvalidArgument, inventory.ErrInvalidGraph)
+	}
+	return InventorySnapshot{revision: revision, graph: graph, valid: true}, nil
+}
+func (s InventorySnapshot) IsValid() bool {
+	return s.valid && s.revision.IsValid() && s.graph.IsValid()
+}
+func (s InventorySnapshot) IsZero() bool           { return !s.IsValid() }
+func (s InventorySnapshot) Revision() Revision     { return s.revision }
+func (s InventorySnapshot) Graph() inventory.Graph { return s.graph }
+
+// 严分 Committed、NotApplied、AppliedNotDurable（Applied && !Durable）与 OutcomeUnknown 四态。
+//
+//xops:opaque
+//xops:failclosed
+type DurabilityOutcome struct {
+	status   fsm.DurabilityStatus
+	revision algebraic.Option[Revision]
+	detail   string
+	valid    bool
+}
+
+func NewDurabilityCommitted(revision Revision) (DurabilityOutcome, error) {
+	if !revision.IsValid() {
+		return DurabilityOutcome{}, domi18n.EF(ErrInvalidDurability, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "revision"))
+	}
+	return DurabilityOutcome{status: fsm.DurabilityCommitted, revision: algebraic.Some(revision), valid: true}, nil
+}
+
+func NewDurabilityNotApplied(detail string) (DurabilityOutcome, error) {
+	return newDurDetail(fsm.DurabilityNotApplied, algebraic.None[Revision](), detail, true)
+}
+
+func NewDurabilityAppliedNotDurable(revision algebraic.Option[Revision], detail string) (DurabilityOutcome, error) {
+	if rev, ok := revision.Get(); ok && !rev.IsValid() {
+		return DurabilityOutcome{}, fieldErr(ErrInvalidDurability, "revision")
+	}
+	return newDurDetail(fsm.DurabilityAppliedNotDurable, revision, detail, false)
+}
+
+func NewDurabilityOutcomeUnknown(detail string) (DurabilityOutcome, error) {
+	return newDurDetail(fsm.DurabilityOutcomeUnknown, algebraic.None[Revision](), detail, false)
+}
+func newDurDetail(st fsm.DurabilityStatus, rev algebraic.Option[Revision], detail string, allowEmpty bool) (DurabilityOutcome, error) {
+	clean, err := sanitizeBoundedText(detail, maxPortDetailBytes, allowEmpty, ErrInvalidDurability)
+	if err != nil {
+		return DurabilityOutcome{}, err
+	}
+	return DurabilityOutcome{status: st, revision: rev, detail: clean, valid: true}, nil
+}
+func (d DurabilityOutcome) IsValid() bool {
+	rev, ok := d.revision.Get()
+	return isValidDurabilityState(d.valid, d.status, ok, rev.IsValid(), d.detail)
+}
+func (d DurabilityOutcome) IsZero() bool { return !d.IsValid() }
+func (d DurabilityOutcome) Status() fsm.DurabilityStatus {
+	return algebraic.OrZero(d.IsValid(), d.status)
+}
+func (d DurabilityOutcome) Applied() bool                        { return d.IsValid() && d.status.Applied() }
+func (d DurabilityOutcome) Durable() bool                        { return d.IsValid() && d.status.Durable() }
+func (d DurabilityOutcome) Revision() algebraic.Option[Revision] { return d.revision }
+func (d DurabilityOutcome) Detail() string                       { return d.detail }
+func (d DurabilityOutcome) Equal(o DurabilityOutcome) bool {
+	return d.IsValid() && o.IsValid() && d.status == o.status && d.detail == o.detail && optEqualFunc(d.revision, o.revision, Revision.Equal)
+}
+func (d DurabilityOutcome) MarshalJSONTo(e jEnc) error {
+	return encE(e, d.IsValid(), ErrInvalidDurability, durWire{Status: d.status, Revision: d.revision, Detail: d.detail})
+}
+func (d *DurabilityOutcome) UnmarshalJSONFrom(c jDec) error {
+	return decE(d, c, ErrInvalidDurability, decodeDurabilityWire)
+}
+
+//xops:opaque
+//xops:failclosed
+type JournalGenerationSnapshot struct {
+	generation uint64
+	records    []fsm.TransferJournalRecord
+	corrupt    bool
+	err        error
+	valid      bool
+}
+
+func NewJournalGenerationSnapshot(generation uint64, records []fsm.TransferJournalRecord) (JournalGenerationSnapshot, error) {
+	cloned, err := validateJournalRecords(generation, records, true, "journal_generation_snapshot")
+	if err != nil {
+		return JournalGenerationSnapshot{}, err
+	}
+	return JournalGenerationSnapshot{generation: generation, records: cloned, valid: true}, nil
+}
+
+func NewCorruptJournalGenerationSnapshot(generation uint64, cause error, partialPrefix ...fsm.TransferJournalRecord) (JournalGenerationSnapshot, error) {
+	if cause == nil {
+		return JournalGenerationSnapshot{}, fieldErr(ErrInvalidArgument, "corrupt_journal_generation_snapshot")
+	}
+	cloned, err := validateJournalRecords(generation, partialPrefix, false, "corrupt_journal_generation_snapshot")
+	if err != nil {
+		return JournalGenerationSnapshot{}, err
+	}
+	return JournalGenerationSnapshot{generation: generation, records: cloned, corrupt: true, err: cause, valid: true}, nil
+}
+func (s JournalGenerationSnapshot) IsValid() bool {
+	return s.valid && s.generation > 0 && ((s.corrupt && s.err != nil) || (!s.corrupt && s.err == nil && len(s.records) > 0))
+}
+func (s JournalGenerationSnapshot) IsZero() bool { return !s.IsValid() }
+func (s JournalGenerationSnapshot) Generation() uint64 {
+	return algebraic.OrZero(s.IsValid(), s.generation)
+}
+func (s JournalGenerationSnapshot) Records() []fsm.TransferJournalRecord {
+	if s.IsValid() && !s.corrupt {
+		return slices.Clone(s.records)
+	}
+	return nil
+}
+
+func (s JournalGenerationSnapshot) PartialRecords() []fsm.TransferJournalRecord {
+	if s.IsValid() && s.corrupt && len(s.records) > 0 {
+		return slices.Clone(s.records)
+	}
+	return nil
+}
+func (s JournalGenerationSnapshot) Corrupt() bool { return !s.IsValid() || s.corrupt }
+func (s JournalGenerationSnapshot) Err() error {
+	if !s.IsValid() {
+		return ErrCorruptData
+	}
+	return s.err
+}
+func (s JournalGenerationSnapshot) Equal(o JournalGenerationSnapshot) bool {
+	return s.IsValid() && o.IsValid() && s.generation == o.generation && s.corrupt == o.corrupt &&
+		slices.EqualFunc(s.records, o.records, fsm.TransferJournalRecord.Equal) &&
+		((s.err == nil && o.err == nil) || (s.err != nil && o.err != nil && s.err.Error() == o.err.Error()))
+}
+
+type FileImportOptionsSpec struct {
+	FollowIncludes bool                  `json:"follow_includes,omitzero"`
+	SyncSourceKey  string                `json:"sync_source_key,omitzero"`
+	SymlinkPolicy  pathalg.SymlinkPolicy `json:"symlink_policy,omitzero"`
+}
+
+//xops:opaque
+//xops:failclosed
+type FileImportOptions struct {
+	s     FileImportOptionsSpec
+	valid bool
+}
+
+func DefaultFileImportOptions() FileImportOptions {
+	return FileImportOptions{valid: true}
+}
+
+func NewFileImportOptions(spec FileImportOptionsSpec) (FileImportOptions, error) {
+	if !spec.SymlinkPolicy.AllowsOperatorRead() {
+		return FileImportOptions{}, fieldErr(ErrInvalidArgument, "symlink_policy")
+	}
+	key, err := validateOptionalSyncSourceKey(spec.SyncSourceKey, ErrInvalidArgument)
+	if err != nil {
+		return FileImportOptions{}, err
+	}
+	spec.SyncSourceKey = key
+	return FileImportOptions{s: spec, valid: true}, nil
+}
+func (o FileImportOptions) IsValid() bool        { return o.valid && o.s.SymlinkPolicy.AllowsOperatorRead() }
+func (o FileImportOptions) IsZero() bool         { return !o.IsValid() }
+func (o FileImportOptions) FollowIncludes() bool { return o.IsValid() && o.s.FollowIncludes }
+func (o FileImportOptions) SyncSourceKey() string {
+	return algebraic.OrZero(o.IsValid(), o.s.SyncSourceKey)
+}
+func (o FileImportOptions) SymlinkPolicy() pathalg.SymlinkPolicy {
+	return algebraic.OrZero(o.IsValid(), o.s.SymlinkPolicy)
+}
+func (o FileImportOptions) Equal(other FileImportOptions) bool {
+	return o.IsValid() && other.IsValid() && o.s == other.s
+}
+func (o FileImportOptions) MarshalJSONTo(e jEnc) error      { return enc(e, o.IsValid(), o.s) }
+func (o *FileImportOptions) UnmarshalJSONFrom(c jDec) error { return dec(o, c, NewFileImportOptions) }
+
+type InventoryStore interface {
+	Load(ctx context.Context) (InventorySnapshot, error)
+	CommitCAS(ctx context.Context, expected Revision, next inventory.Graph) (DurabilityOutcome, error)
+}
+
+type JournalStore interface {
+	Append(ctx context.Context, record fsm.TransferJournalRecord) error
+	Load(ctx context.Context, transferID security.OperationID) ([]fsm.TransferJournalRecord, error)
+	LoadGenerations(ctx context.Context, transferID security.OperationID) ([]JournalGenerationSnapshot, error)
+	PruneGeneration(ctx context.Context, transferID security.OperationID, generation uint64) error
+	ListActive(ctx context.Context) ([]security.OperationID, error)
+	Delete(ctx context.Context, transferID security.OperationID) error
+}
+
+type FormatImporter interface {
+	Format() string
+	Import(ctx context.Context, sourceName string, r io.Reader) (inventory.ImportBundle, error)
+}
+
+type FileFormatImporter interface {
+	FormatImporter
+	ImportFile(ctx context.Context, path pathalg.LocalSourcePath, opts FileImportOptions) (inventory.ImportBundle, error)
+}
+
+func ImportFromFile(
+	ctx context.Context,
+	imp FormatImporter,
+	path pathalg.LocalSourcePath,
+	opts FileImportOptions,
+) (inventory.ImportBundle, error) {
+	if ctx == nil {
+		return algebraic.Zero[inventory.ImportBundle](), ErrNilContext
+	}
+	if imp == nil {
+		return algebraic.Zero[inventory.ImportBundle](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "format_importer"))
+	}
+	if !path.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "path")
+	}
+	if !opts.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "file_import_options")
+	}
+	if fi, ok := imp.(FileFormatImporter); ok {
+		return fi.ImportFile(ctx, path, opts)
+	}
+	return algebraic.Zero[inventory.ImportBundle](), ErrUnsupported
+}

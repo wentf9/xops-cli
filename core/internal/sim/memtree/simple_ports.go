@@ -1,0 +1,152 @@
+package memtree
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"sync"
+
+	"github.com/wentf9/xops-cli/core/ports"
+)
+
+type simpleBase struct {
+	mu          sync.Mutex
+	initialized bool
+	notInitErr  error
+	faults      *FaultInjector
+}
+
+func newSimpleBase(notInitErr error) simpleBase {
+	return simpleBase{initialized: true, notInitErr: notInitErr, faults: NewFaultInjector(nil)}
+}
+func (b *simpleBase) ok() bool { return b != nil && b.initialized }
+func (b *simpleBase) Faults() *FaultInjector {
+	if b.ok() {
+		return b.faults
+	}
+	return nil
+}
+func (b *simpleBase) withLock(fn func()) {
+	if b.ok() {
+		b.mu.Lock()
+		fn()
+		b.mu.Unlock()
+	}
+}
+func (b *simpleBase) check(ctx context.Context, op string, valid ...bool) error {
+	if !b.ok() {
+		return b.notInitErr
+	}
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if slices.Contains(valid, false) {
+		return ports.ErrInvalidArgument
+	}
+	if op != "" {
+		return b.faults.Check(op)
+	}
+	return nil
+}
+
+//xops:opaque
+//xops:failclosed
+type EnvPort struct {
+	simpleBase
+	env  map[string]string
+	id   ports.LocalIdentityInfo
+	hasI bool
+}
+
+func NewEnvPort(notInitErr error, env map[string]string, id ports.LocalIdentityInfo) *EnvPort {
+	p := &EnvPort{simpleBase: newSimpleBase(notInitErr), env: maps.Clone(env)}
+	if p.env == nil {
+		p.env = make(map[string]string)
+	}
+	if id.IsValid() {
+		p.id, p.hasI = id, true
+	}
+	return p
+}
+func (e *EnvPort) SetEnv(key, val string) {
+	if key != "" {
+		e.withLock(func() { e.env[key] = val })
+	}
+}
+func (e *EnvPort) SetIdentity(id ports.LocalIdentityInfo) {
+	e.withLock(func() { e.id, e.hasI = id, id.IsValid() })
+}
+func (e *EnvPort) LookupEnv(key string) (val string, ok bool) {
+	if !e.ok() || key == "" {
+		return "", false
+	}
+	e.withLock(func() { val, ok = e.env[key] })
+	return val, ok
+}
+func (e *EnvPort) Environ() map[string]string {
+	if !e.ok() {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return maps.Clone(e.env)
+}
+func (e *EnvPort) LookupLocalIdentity() (out ports.LocalIdentityInfo, err error) {
+	if !e.ok() {
+		return out, e.notInitErr
+	}
+	if fErr := e.faults.Check("env.identity"); fErr != nil {
+		return out, fErr
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.hasI {
+		return out, ports.ErrNotFound
+	}
+	return e.id, nil
+}
+
+//xops:opaque
+//xops:failclosed
+type TUNDevicePort struct {
+	simpleBase
+	available bool
+	nextUnit  uint32
+}
+
+func NewTUNDevicePort(notInitErr error) *TUNDevicePort {
+	return &TUNDevicePort{simpleBase: newSimpleBase(notInitErr), available: true}
+}
+func (t *TUNDevicePort) SetAvailable(en bool) { t.withLock(func() { t.available = en }) }
+func (t *TUNDevicePort) OpenLocalTUN(ctx context.Context, spec ports.TUNSpec) (io.ReadWriteCloser, string, error) {
+	if err := t.check(ctx, "tun.open", spec.IsValid()); err != nil {
+		return nil, "", err
+	}
+	var iface string
+	var avail bool
+	t.withLock(func() {
+		avail = t.available
+		if !avail {
+			return
+		}
+		unit := spec.LocalUnit()
+		if unit == ports.TUNUnitAny {
+			unit = t.nextUnit
+			t.nextUnit++
+		}
+		prefix := "tun"
+		if spec.Mode() == ports.TUNModeEthernet {
+			prefix = "tap"
+		}
+		iface = fmt.Sprintf("%s%d", prefix, unit)
+	})
+	if !avail {
+		return nil, "", ports.ErrPermissionDenied
+	}
+	return NewBlockingTUNConn("local:" + iface), iface, nil
+}
