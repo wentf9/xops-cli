@@ -1,0 +1,41 @@
+# Synthetic legacy Schema v2 fixture for offline Argon2id prompt vault migration E2E.
+# Synthetic test passphrase: xops-test-legacy-passphrase (zero real secrets).
+schema_version: 2
+
+credential:
+  default_store: offline
+  remember_prompted: never
+  stores:
+    offline:
+      type: encrypted-file
+      path: credentials
+      unlock: prompt
+      unlock_idle_ttl: 5m
+
+hosts:
+  db_host:
+    alias:
+      - db-primary
+    address: 192.0.2.20
+    port: 22
+
+identities:
+  dba:
+    user: postgres
+    auth_type: password
+    login_password_ref:
+      store_id: offline
+      item_id: db_login_pw
+
+nodes:
+  db_prod:
+    host_ref: db_host
+    identity_ref: dba
+    tags:
+      - database
+      - prod
+    sudo_mode: su
+    privilege_password_ref:
+      store_id: offline
+      item_id: db_su_pw
+    password_prompt_pattern: "(?i)password:"

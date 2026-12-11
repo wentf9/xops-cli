@@ -1,0 +1,42 @@
+# Synthetic clean legacy v1 Playbook fixture (zero blocking items; direct v2 AST conversion).
+version: 1
+name: clean-maintenance
+description: "Synthetic clean v1 playbook for lossless v2 conversion"
+
+targets:
+  nodes:
+    - web_prod
+  tags:
+    - prod
+
+settings:
+  concurrency: 2
+  sudo: false
+  on_error: abort_all
+  timeout: 120s
+  execution:
+    interpreter: fish
+    launch_dialect: fish
+
+vars:
+  env_name: "staging"
+
+steps:
+  - name: "check uptime"
+    shell: "uptime"
+    ignore_error: true
+    retries: 2
+    retry_delay: 3s
+
+  - name: "ensure marker"
+    ensure:
+      check: "test -f /tmp/xops-marker"
+      action: "touch /tmp/xops-marker"
+    sudo: true
+    retries: 2
+
+  - name: "render config template"
+    template:
+      src: "/srv/xops/templates/config.tmpl"
+      dest: "/tmp/app-config.yaml"
+      mode: "0644"
