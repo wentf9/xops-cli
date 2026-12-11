@@ -1,0 +1,339 @@
+package inventory
+
+import (
+	"encoding/json/jsontext"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/secret"
+)
+
+type (
+	challengeRuleWire struct {
+		Kind               ChallengeRuleKind                    `json:"kind"`
+		Name               string                               `json:"name,omitzero"`
+		PromptPattern      string                               `json:"prompt_pattern"`
+		InstructionPattern string                               `json:"instruction_pattern,omitzero"`
+		TOTPSecretRef      algebraic.Option[secret.Ref]         `json:"totp_secret_ref,omitzero"`
+		SecretRef          algebraic.Option[secret.Ref]         `json:"secret_ref,omitzero"`
+		Command            string                               `json:"command,omitzero"`
+		Args               []string                             `json:"args,omitzero"`
+		Timeout            algebraic.Option[algebraic.Duration] `json:"timeout,omitzero"`
+	}
+	authMethodWire struct {
+		Kind                AuthMethodKind                         `json:"kind"`
+		PasswordRef         algebraic.Option[secret.Ref]           `json:"password_ref,omitzero"`
+		KeyPaths            []KeyPathSpec                          `json:"key_paths,omitzero"`
+		Passphrase          algebraic.Option[KeyPassphraseBinding] `json:"passphrase,omitzero"`
+		CertPaths           []CertPathSpec                         `json:"cert_paths,omitzero"`
+		AgentSpec           algebraic.Option[AgentSpec]            `json:"agent_spec,omitzero"`
+		AllowedFingerprints []KeyFingerprint                       `json:"allowed_fingerprints,omitzero"`
+		IdentitiesOnly      bool                                   `json:"identities_only,omitzero"`
+		Rules               []challengeRuleWire                    `json:"rules,omitzero"`
+		Methods             []authMethodWire                       `json:"methods,omitzero"`
+	}
+	nodeOriginWire struct {
+		Kind       option.OriginKind        `json:"kind"`
+		ParentNode algebraic.Option[NodeID] `json:"parent_node,omitzero"`
+	}
+	hostWire struct {
+		ID          HostID                       `json:"id"`
+		Endpoint    netaddr.Endpoint             `json:"endpoint"`
+		Aliases     []Alias                      `json:"aliases,omitzero"`
+		Description string                       `json:"description,omitzero"`
+		Tags        []Tag                        `json:"tags,omitzero"`
+		SyncSource  algebraic.Option[SyncSource] `json:"sync_source,omitzero"`
+	}
+	identityWire struct {
+		ID          IdentityID                   `json:"id"`
+		User        option.Username              `json:"user"`
+		Auth        authMethodWire               `json:"auth"`
+		Description string                       `json:"description,omitzero"`
+		Tags        []Tag                        `json:"tags,omitzero"`
+		SyncSource  algebraic.Option[SyncSource] `json:"sync_source,omitzero"`
+	}
+	nodeWire struct {
+		ID                   NodeID                                    `json:"id"`
+		HostRef              HostID                                    `json:"host"`
+		IdentityRef          algebraic.Option[IdentityID]              `json:"identity,omitzero"`
+		Profiles             []ProfileID                               `json:"profiles,omitzero"`
+		Aliases              []Alias                                   `json:"aliases,omitzero"`
+		Tags                 []Tag                                     `json:"tags,omitzero"`
+		Proxy                proxyRouteField                           `json:"proxy,omitzero"`
+		Execution            algebraic.Option[execution.LaunchProfile] `json:"execution,omitzero"`
+		Options              option.OptionLayer                        `json:"options,omitzero"`
+		Privilege            algebraic.Option[PrivilegePolicy]         `json:"privilege,omitzero"`
+		PrivilegePasswordRef algebraic.Option[secret.Ref]              `json:"privilege_password_ref,omitzero"`
+		Origin               nodeOriginWire                            `json:"origin"`
+		SyncSource           algebraic.Option[SyncSource]              `json:"sync_source,omitzero"`
+		Description          string                                    `json:"description,omitzero"`
+	}
+	importBundleWire struct {
+		SourceFormat string          `json:"source_format"`
+		Hosts        []Host          `json:"hosts,omitzero"`
+		Identities   []Identity      `json:"identities,omitzero"`
+		Nodes        []Node          `json:"nodes,omitzero"`
+		Warnings     []ImportWarning `json:"warnings,omitzero"`
+	}
+	proxyRouteField struct{ route option.ProxyRoute }
+)
+
+func (p proxyRouteField) IsZero() bool {
+	return p.route == nil || option.EqualProxyRoute(p.route, option.NewProxyUnset())
+}
+func (p proxyRouteField) MarshalJSONTo(e *jsontext.Encoder) error {
+	return option.MarshalProxyRouteTo(e, p.route)
+}
+func (p *proxyRouteField) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	r, err := option.UnmarshalProxyRouteFrom(d)
+	if err != nil {
+		p.route = nil
+		return err
+	}
+	p.route = r
+	return nil
+}
+
+func MarshalChallengeRuleTo(e *jsontext.Encoder, r ChallengeRule) error {
+	return marshalWire(e, r, ErrNilWriter, encodeChallengeRuleWire)
+}
+func UnmarshalChallengeRuleFrom(d *jsontext.Decoder) (ChallengeRule, error) {
+	return unmarshalJSONVal(d, ErrInvalidChallengeRule, decodeChallengeRuleWire)
+}
+func MarshalAuthMethodTo(e *jsontext.Encoder, a AuthMethod) error {
+	return marshalWire(e, a, ErrNilWriter, func(m AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(m, 1) })
+}
+func UnmarshalAuthMethodFrom(d *jsontext.Decoder) (AuthMethod, error) {
+	return unmarshalJSONVal(d, ErrInvalidAuthMethod, func(w authMethodWire) (AuthMethod, error) { return decodeAuthMethodWire(w, 1) })
+}
+func MarshalNodeOriginTo(e *jsontext.Encoder, o NodeOrigin) error {
+	return marshalWire(e, o, ErrNilWriter, encodeNodeOriginWire)
+}
+func UnmarshalNodeOriginFrom(d *jsontext.Decoder) (NodeOrigin, error) {
+	var out NodeOrigin
+	return out, unmarshalJSONStrict(&out, d, ErrInvalidNodeOrigin, decodeNodeOriginWire)
+}
+
+func (r RuleTOTP) MarshalJSONTo(e *jsontext.Encoder) error      { return MarshalChallengeRuleTo(e, &r) }
+func (r RuleSecretRef) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalChallengeRuleTo(e, &r) }
+func (r RuleCommand) MarshalJSONTo(e *jsontext.Encoder) error   { return MarshalChallengeRuleTo(e, &r) }
+func (r RuleLoginPassword) MarshalJSONTo(e *jsontext.Encoder) error {
+	return MarshalChallengeRuleTo(e, &r)
+}
+func (a AuthPassword) MarshalJSONTo(e *jsontext.Encoder) error   { return MarshalAuthMethodTo(e, &a) }
+func (a AuthPrivateKey) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalAuthMethodTo(e, &a) }
+func (a AuthAgent) MarshalJSONTo(e *jsontext.Encoder) error      { return MarshalAuthMethodTo(e, &a) }
+func (a AuthKeyboardInteractive) MarshalJSONTo(e *jsontext.Encoder) error {
+	return MarshalAuthMethodTo(e, &a)
+}
+func (a AuthComposite) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalAuthMethodTo(e, &a) }
+func (o OriginManaged) MarshalJSONTo(e *jsontext.Encoder) error { return MarshalNodeOriginTo(e, &o) }
+func (o OriginAdHoc) MarshalJSONTo(e *jsontext.Encoder) error   { return MarshalNodeOriginTo(e, &o) }
+
+func encodeChallengeRuleWire(r ChallengeRule) (challengeRuleWire, error) {
+	if r == nil || !r.IsValid() {
+		return challengeRuleWire{}, ErrInvalidChallengeRule
+	}
+	w := challengeRuleWire{Kind: r.Kind(), Name: r.Name(), PromptPattern: r.PromptPattern(), InstructionPattern: r.InstructionPattern()}
+	switch v := r.(type) {
+	case *RuleTOTP:
+		w.TOTPSecretRef = algebraic.Some(v.totpSecretRef)
+	case *RuleSecretRef:
+		w.SecretRef = algebraic.Some(v.secretRef)
+	case *RuleCommand:
+		w.Command, w.Args, w.Timeout = v.command, v.args, v.timeout
+	case *RuleLoginPassword:
+	default:
+		return challengeRuleWire{}, ErrInvalidChallengeRule
+	}
+	return w, nil
+}
+func decodeChallengeRuleWire(w challengeRuleWire) (ChallengeRule, error) {
+	meta := ChallengeRuleMeta{w.Name, w.PromptPattern, w.InstructionPattern}
+	mask := maskFlags(w.TOTPSecretRef.IsSome(), w.SecretRef.IsSome(), w.Command != "" || len(w.Args) > 0 || w.Timeout.IsSome())
+	switch w.Kind {
+	case ChallengeRuleKindTOTP:
+		if ref, ok := w.TOTPSecretRef.Get(); ok && mask == 1 {
+			return NewRuleTOTP(meta, ref)
+		}
+	case ChallengeRuleKindSecretRef:
+		if ref, ok := w.SecretRef.Get(); ok && mask == 2 {
+			return NewRuleSecretRef(meta, ref)
+		}
+	case ChallengeRuleKindCommand:
+		if mask == 4 && w.Command != "" {
+			return NewRuleCommand(meta, w.Command, w.Args, w.Timeout)
+		}
+	case ChallengeRuleKindLoginPassword:
+		if mask == 0 {
+			return NewRuleLoginPassword(meta)
+		}
+	}
+	return nil, domi18n.EF(ErrInvalidChallengeRule, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+}
+func encodeAuthMethodWire(m AuthMethod, depth int) (authMethodWire, error) {
+	if m == nil || !m.IsValid() {
+		return authMethodWire{}, ErrInvalidAuthMethod
+	}
+	if depth > maxAuthCompositeDepth+1 {
+		return authMethodWire{}, ErrAuthCompositeTooDeep
+	}
+	switch v := m.(type) {
+	case *AuthPassword:
+		return authMethodWire{Kind: AuthMethodKindPassword, PasswordRef: v.passwordRef}, nil
+	case *AuthPrivateKey:
+		return authMethodWire{Kind: AuthMethodKindPrivateKey, KeyPaths: v.keyPaths.Slice(), Passphrase: v.passphrase, CertPaths: v.certPaths}, nil
+	case *AuthAgent:
+		return authMethodWire{
+			Kind:                AuthMethodKindAgent,
+			AgentSpec:           v.spec,
+			AllowedFingerprints: v.allowedFingerprints,
+			IdentitiesOnly:      v.identitiesOnly,
+		}, nil
+	case *AuthKeyboardInteractive:
+		rules, err := mapSliceErr(v.rules.Slice(), encodeChallengeRuleWire)
+		return authMethodWire{Kind: AuthMethodKindKeyboardInteractive, Rules: rules}, err
+	case *AuthComposite:
+		ms, err := mapSliceErr(v.methods.Slice(), func(sub AuthMethod) (authMethodWire, error) { return encodeAuthMethodWire(sub, depth+1) })
+		return authMethodWire{Kind: AuthMethodKindComposite, Methods: ms}, err
+	default:
+		return authMethodWire{}, ErrInvalidAuthMethod
+	}
+}
+func decodeAuthMethodWire(w authMethodWire, depth int) (AuthMethod, error) {
+	if depth > maxAuthCompositeDepth+1 {
+		return nil, ErrAuthCompositeTooDeep
+	}
+	mask := maskFlags(
+		w.PasswordRef.IsSome(),
+		len(w.KeyPaths) > 0 || w.Passphrase.IsSome() || len(w.CertPaths) > 0,
+		w.AgentSpec.IsSome() || len(w.AllowedFingerprints) > 0 || w.IdentitiesOnly,
+		len(w.Rules) > 0,
+		len(w.Methods) > 0,
+	)
+	switch w.Kind {
+	case AuthMethodKindPassword:
+		return decodePasswordWire(w, mask)
+	case AuthMethodKindPrivateKey:
+		if ne, err := algebraic.NonEmptyFromSlice(w.KeyPaths); err == nil && mask == 2 {
+			return NewAuthPrivateKey(ne, w.Passphrase, w.CertPaths)
+		}
+	case AuthMethodKindAgent:
+		if mask&^4 == 0 {
+			return NewAuthAgentWithFilter(w.AgentSpec, w.AllowedFingerprints, w.IdentitiesOnly)
+		}
+	case AuthMethodKindKeyboardInteractive:
+		return decodeAuthList(mask == 8, w.Rules, decodeChallengeRuleWire, NewAuthKeyboardInteractive)
+	case AuthMethodKindComposite:
+		if depth > maxAuthCompositeDepth {
+			return nil, ErrAuthCompositeTooDeep
+		}
+		return decodeAuthList(mask == 16, w.Methods, func(sub authMethodWire) (AuthMethod, error) { return decodeAuthMethodWire(sub, depth+1) }, NewAuthComposite)
+	}
+	return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+}
+func decodePasswordWire(w authMethodWire, mask uint8) (AuthMethod, error) {
+	if mask&^1 != 0 {
+		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+	}
+	if ref, ok := w.PasswordRef.Get(); ok {
+		return NewAuthPassword(ref)
+	}
+	return NewAuthPasswordPrompt(), nil
+}
+func decodeAuthList[W, T any, R AuthMethod](maskOK bool, raw []W, decFn func(W) (T, error), build func(algebraic.NonEmpty[T]) (R, error)) (AuthMethod, error) {
+	if !maskOK {
+		return nil, domi18n.EF(ErrInvalidAuthMethod, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", "composite"))
+	}
+	items, err := mapSliceErr(raw, decFn)
+	if err != nil {
+		return nil, err
+	}
+	ne, err := algebraic.NonEmptyFromSlice(items)
+	if err != nil {
+		return nil, domi18n.WrapSentinel(ErrInvalidAuthMethod, err)
+	}
+	return build(ne)
+}
+func encodeNodeOriginWire(origin NodeOrigin) (nodeOriginWire, error) {
+	if origin == nil || !origin.IsValid() {
+		return nodeOriginWire{}, ErrInvalidNodeOrigin
+	}
+	switch v := origin.(type) {
+	case *OriginManaged:
+		return nodeOriginWire{Kind: option.OriginManaged}, nil
+	case *OriginAdHoc:
+		return nodeOriginWire{Kind: option.OriginAdHoc, ParentNode: v.parentNode}, nil
+	default:
+		return nodeOriginWire{}, ErrInvalidNodeOrigin
+	}
+}
+func decodeNodeOriginWire(w nodeOriginWire) (NodeOrigin, error) {
+	switch w.Kind {
+	case option.OriginManaged:
+		if w.ParentNode.IsNone() {
+			return NewOriginManaged(), nil
+		}
+	case option.OriginAdHoc:
+		return NewOriginAdHoc(w.ParentNode)
+	}
+	return nil, domi18n.EF(ErrInvalidNodeOrigin, domi18n.KeyCommonJSONVariantInvalid, domi18n.Str("variant", w.Kind.String()))
+}
+
+func (h Host) MarshalJSONTo(e *jsontext.Encoder) error {
+	return marshalValidWire(e, h.IsValid(), ErrInvalidHost, hostWire{
+		ID: h.id, Endpoint: h.endpoint, Aliases: h.aliases, Description: h.description, Tags: h.tags, SyncSource: h.syncSource,
+	})
+}
+func (h *Host) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unmarshalJSON(h, d, ErrInvalidHost, func(w hostWire) (Host, error) { return NewHost(HostSpec(w)) })
+}
+func (id Identity) MarshalJSONTo(e *jsontext.Encoder) error {
+	if !id.IsValid() {
+		return ErrInvalidIdentity
+	}
+	aw, err := encodeAuthMethodWire(id.auth, 1)
+	return marshalValidWire(e, err == nil, err, identityWire{id.id, id.user, aw, id.description, id.tags, id.syncSource})
+}
+func (id *Identity) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unmarshalJSON(id, d, ErrInvalidIdentity, func(w identityWire) (Identity, error) {
+		auth, err := decodeAuthMethodWire(w.Auth, 1)
+		if err != nil {
+			return Identity{}, domi18n.WrapSentinel(ErrInvalidIdentity, err)
+		}
+		return NewIdentity(IdentitySpec{w.ID, w.User, auth, w.Description, w.Tags, w.SyncSource})
+	})
+}
+func (n Node) MarshalJSONTo(e *jsontext.Encoder) error {
+	if !n.IsValid() {
+		return ErrInvalidNode
+	}
+	ow, err := encodeNodeOriginWire(n.origin)
+	return marshalValidWire(e, err == nil, err, nodeWire{
+		ID: n.id, HostRef: n.hostRef, IdentityRef: n.identityRef, Profiles: n.profiles, Aliases: n.aliases, Tags: n.tags,
+		Proxy: proxyRouteField{n.proxy}, Execution: n.execution, Options: n.options,
+		Privilege: n.privilege, PrivilegePasswordRef: n.privilegePasswordRef, Origin: ow, SyncSource: n.syncSource, Description: n.description,
+	})
+}
+func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unmarshalJSONStrict(n, d, ErrInvalidNode, func(w nodeWire) (Node, error) {
+		origin, err := decodeNodeOriginWire(w.Origin)
+		if err != nil {
+			return Node{}, domi18n.WrapSentinel(ErrInvalidNode, err)
+		}
+		return NewNode(NodeSpec{
+			ID: w.ID, HostRef: w.HostRef, IdentityRef: w.IdentityRef, Profiles: w.Profiles, Aliases: w.Aliases, Tags: w.Tags,
+			Proxy: w.Proxy.route, Execution: w.Execution, Options: w.Options,
+			Privilege: w.Privilege, PrivilegePasswordRef: w.PrivilegePasswordRef, Origin: origin, SyncSource: w.SyncSource, Description: w.Description,
+		})
+	})
+}
+func (b ImportBundle) MarshalJSONTo(e *jsontext.Encoder) error {
+	return marshalValidWire(e, b.IsValid(), ErrInvalidImportBundle, importBundleWire{b.sourceFormat, b.hosts, b.identities, b.nodes, b.warnings})
+}
+func (b *ImportBundle) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	return unmarshalJSON(b, d, ErrInvalidImportBundle, func(w importBundleWire) (ImportBundle, error) { return NewImportBundle(ImportBundleSpec(w)) })
+}

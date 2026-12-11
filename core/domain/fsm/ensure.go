@@ -1,0 +1,264 @@
+package fsm
+
+import (
+	"fmt"
+
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/security"
+)
+
+type (
+	//xops:opaque
+	//xops:failclosed
+	EnsurePhase uint8
+	//xops:opaque
+	//xops:failclosed
+	EnsureEffectKind uint8
+	//xops:opaque
+	//xops:failclosed
+	EnsureEventKind uint8
+)
+
+const (
+	EnsurePhaseUnknown EnsurePhase = iota
+	EnsurePhasePending
+	EnsurePhaseChecking
+	EnsurePhaseApplying
+	EnsurePhasePostChecking
+	EnsurePhaseConvergedUnchanged
+	EnsurePhaseConvergedChanged
+	EnsurePhaseFailed
+	EnsurePhaseUncertainOutcome
+)
+const (
+	ensureInInvalid uint8 = iota
+	ensureInStart
+	ensureInOutcome
+)
+const (
+	EnsureEffectInvalid EnsureEffectKind = iota
+	EnsureEffectRunCheck
+	EnsureEffectRunApply
+	EnsureEffectRunPostCheck
+)
+const (
+	EnsureEventInvalid EnsureEventKind = iota
+	EnsureEventCheckStarted
+	EnsureEventRetryingNotStarted
+	EnsureEventApplyStarted
+	EnsureEventPostCheckStarted
+	EnsureEventConvergedUnchanged
+	EnsureEventConvergedChanged
+	EnsureEventFailed
+	EnsureEventUncertainOutcome
+)
+
+type (
+	//xops:opaque
+	//xops:failclosed
+	EnsureContext struct {
+		operationID security.OperationID
+		stepLabel   string
+		maxRetries  uint8
+		valid       bool
+	}
+	//xops:opaque
+	//xops:failclosed
+	EnsureState struct {
+		phase          EnsurePhase
+		ctx            EnsureContext
+		retries        uint8
+		at             EnsurePhase
+		unknownOutcome algebraic.Option[*execution.OutcomeUnknown]
+		reason         string
+		valid          bool
+	}
+	//xops:opaque
+	//xops:failclosed
+	EnsureInput struct {
+		kind    uint8
+		outcome execution.ExecutionOutcome
+		valid   bool
+	}
+	//xops:opaque
+	//xops:failclosed
+	EnsureEffect struct {
+		kind    EnsureEffectKind
+		attempt uint8
+		valid   bool
+	}
+	//xops:opaque
+	//xops:failclosed
+	EnsureEvent struct {
+		kind   EnsureEventKind
+		phase  EnsurePhase
+		detail string
+		valid  bool
+	}
+)
+
+func NewEnsureContext(opID security.OperationID, stepLabel string, maxRetries uint8) (EnsureContext, error) {
+	if !opID.IsValid() || stepLabel == "" || len(stepLabel) > maxLabelLen || hasForbiddenStrictText(stepLabel) || maxRetries > MaxEnsureRetries {
+		return EnsureContext{}, fmt.Errorf("%w: operation_id/step_label/max_retries is invalid", ErrInvalidEnsureStep)
+	}
+	return EnsureContext{opID, stepLabel, maxRetries, true}, nil
+}
+
+func NewEnsureState(ctx EnsureContext) (EnsureState, error) {
+	if !ctx.IsValid() {
+		return EnsureState{}, ErrInvalidEnsureStep
+	}
+	return EnsureState{phase: EnsurePhasePending, ctx: ctx, valid: true}, nil
+}
+
+func (c EnsureContext) IsValid() bool {
+	return c.valid && c.operationID.IsValid() && c.stepLabel != "" && c.maxRetries <= MaxEnsureRetries
+}
+func (c EnsureContext) OperationID() security.OperationID { return c.operationID }
+func (c EnsureContext) StepLabel() string                 { return c.stepLabel }
+func (c EnsureContext) MaxRetries() uint8                 { return c.maxRetries }
+func (s EnsureState) IsValid() bool {
+	return s.valid && s.phase.IsValid() && s.ctx.IsValid() && s.retries <= s.ctx.maxRetries
+}
+func (s EnsureState) IsTerminal() bool {
+	return s.IsValid() && s.phase >= EnsurePhaseConvergedUnchanged && s.phase <= EnsurePhaseUncertainOutcome
+}
+func (s EnsureState) Phase() EnsurePhase     { return s.phase }
+func (s EnsureState) Context() EnsureContext { return s.ctx }
+func (s EnsureState) Retries() uint8         { return s.retries }
+func (s EnsureState) AtPhase() EnsurePhase   { return s.at }
+func (s EnsureState) UnknownOutcome() algebraic.Option[*execution.OutcomeUnknown] {
+	return s.unknownOutcome
+}
+func (s EnsureState) Reason() string { return s.reason }
+func (i EnsureInput) IsValid() bool {
+	return i.valid && (i.kind == ensureInStart || (i.kind == ensureInOutcome && i.outcome != nil && i.outcome.IsValid()))
+}
+func (e EnsureEffect) IsValid() bool          { return e.valid && e.kind.IsValid() }
+func (e EnsureEffect) Kind() EnsureEffectKind { return e.kind }
+func (e EnsureEffect) Attempt() uint8         { return e.attempt }
+func (e EnsureEvent) IsValid() bool           { return e.valid && e.kind.IsValid() && e.phase.IsValid() }
+func (e EnsureEvent) IsZero() bool            { return !e.IsValid() }
+func (e EnsureEvent) Kind() EnsureEventKind   { return e.kind }
+func (e EnsureEvent) Phase() EnsurePhase      { return e.phase }
+func (e EnsureEvent) Detail() string          { return e.detail }
+func (e EnsureEvent) Equal(o EnsureEvent) bool {
+	return e.IsValid() && o.IsValid() && e.kind == o.kind && e.phase == o.phase && e.detail == o.detail
+}
+
+func EnsureInputStart() EnsureInput { return EnsureInput{kind: ensureInStart, valid: true} }
+func EnsureInputOutcome(outcome execution.ExecutionOutcome) (EnsureInput, error) {
+	if outcome == nil || !outcome.IsValid() {
+		return EnsureInput{}, fmt.Errorf("%w: execution_outcome is invalid", ErrInvalidInput)
+	}
+	return EnsureInput{kind: ensureInOutcome, outcome: outcome, valid: true}, nil
+}
+
+func TransitionEnsure(state EnsureState, input EnsureInput) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	if !state.IsValid() {
+		return state, nil, nil, ErrInvalidState
+	}
+	if !input.IsValid() {
+		return state, nil, nil, ErrInvalidInput
+	}
+	switch state.phase {
+	case EnsurePhasePending:
+		if input.kind != ensureInStart {
+			return state, nil, nil, fmt.Errorf("%w: state %s only accepts Start", ErrIllegalTransition, state.phase.String())
+		}
+		return ensureRun(EnsurePhaseChecking, state.ctx, 0, EnsureEffectRunCheck, EnsureEventCheckStarted, state.ctx.stepLabel)
+	case EnsurePhaseChecking, EnsurePhaseApplying, EnsurePhasePostChecking:
+		return stepEnsurePhaseOutcome(state, input)
+	case EnsurePhaseConvergedUnchanged, EnsurePhaseConvergedChanged, EnsurePhaseFailed, EnsurePhaseUncertainOutcome:
+		return state, nil, nil, fmt.Errorf("%w: terminal state %s accepts no input", ErrIllegalTransition, state.phase.String())
+	default:
+		return state, nil, nil, ErrInvalidState
+	}
+}
+func stepEnsurePhaseOutcome(s EnsureState, in EnsureInput) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	if in.kind != ensureInOutcome {
+		return s, nil, nil, fmt.Errorf("%w: state %s only accepts Outcome", ErrIllegalTransition, s.phase.String())
+	}
+	switch v := in.outcome.(type) {
+	case *execution.OutcomeUnknown:
+		return EnsureState{
+			phase:          EnsurePhaseUncertainOutcome,
+			ctx:            s.ctx,
+			at:             s.phase,
+			unknownOutcome: algebraic.Some(v),
+			reason:         v.Reason(),
+			valid:          true,
+		}, nil, []EnsureEvent{ensureEvent(EnsureEventUncertainOutcome, s.phase, v.Reason())}, nil
+	case *execution.OutcomeNotStarted:
+		if !v.CanRetry() || s.retries >= s.ctx.maxRetries {
+			reason := v.Reason()
+			if reason == "" {
+				reason = "not_started retry budget exhausted"
+			}
+			return ensureFailed(s.ctx, s.phase, reason, "retry_exhausted")
+		}
+		effKind := EnsureEffectRunPostCheck
+		switch s.phase {
+		case EnsurePhaseChecking:
+			effKind = EnsureEffectRunCheck
+		case EnsurePhaseApplying:
+			effKind = EnsureEffectRunApply
+		}
+		return ensureRun(s.phase, s.ctx, s.retries+1, effKind, EnsureEventRetryingNotStarted, v.Reason())
+	case *execution.OutcomeCompleted:
+		return handleEnsureCompleted(s, v)
+	default:
+		return s, nil, nil, ErrInvalidInput
+	}
+}
+func handleEnsureCompleted(s EnsureState, v *execution.OutcomeCompleted) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	switch s.phase {
+	case EnsurePhaseChecking:
+		return handleEnsureCheckCompleted(s.ctx, v)
+	case EnsurePhaseApplying:
+		if v.Succeeded() {
+			return ensureRun(EnsurePhasePostChecking, s.ctx, 0, EnsureEffectRunPostCheck, EnsureEventPostCheckStarted, s.ctx.stepLabel)
+		}
+		return ensureFailed(s.ctx, EnsurePhaseApplying, "apply exited non-zero or abnormally", "apply_failed")
+	case EnsurePhasePostChecking:
+		if v.Succeeded() {
+			return EnsureState{
+				phase: EnsurePhaseConvergedChanged,
+				ctx:   s.ctx,
+				valid: true,
+			}, nil, []EnsureEvent{ensureEvent(EnsureEventConvergedChanged, EnsurePhaseConvergedChanged, s.ctx.stepLabel)}, nil
+		}
+		return ensureFailed(s.ctx, EnsurePhasePostChecking, "post_check unsatisfied after apply", "post_check_failed")
+	default:
+		return s, nil, nil, ErrInvalidState
+	}
+}
+func handleEnsureCheckCompleted(ctx EnsureContext, v *execution.OutcomeCompleted) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	switch st := v.Status().(type) {
+	case *execution.ExitCode:
+		if st.IsSuccess() {
+			return EnsureState{
+				phase: EnsurePhaseConvergedUnchanged,
+				ctx:   ctx,
+				valid: true,
+			}, nil, []EnsureEvent{ensureEvent(EnsureEventConvergedUnchanged, EnsurePhaseConvergedUnchanged, ctx.stepLabel)}, nil
+		}
+		return ensureRun(EnsurePhaseApplying, ctx, 0, EnsureEffectRunApply, EnsureEventApplyStarted, ctx.stepLabel)
+	case *execution.ExitSignal:
+		return ensureFailed(ctx, EnsurePhaseChecking, "check probe terminated by signal "+st.Signal(), "check_signal")
+	case *execution.ExitUnknown:
+		return ensureFailed(ctx, EnsurePhaseChecking, "check probe missing exit status", "check_exit_unknown")
+	default:
+		return ensureFailed(ctx, EnsurePhaseChecking, "invalid check exit status", "check_invalid_status")
+	}
+}
+func ensureRun(phase EnsurePhase, ctx EnsureContext, retries uint8, eff EnsureEffectKind, ev EnsureEventKind, detail string) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	return EnsureState{phase: phase, ctx: ctx, retries: retries, valid: true}, []EnsureEffect{{kind: eff, attempt: retries + 1, valid: true}}, []EnsureEvent{ensureEvent(ev, phase, detail)}, nil
+}
+func ensureFailed(ctx EnsureContext, at EnsurePhase, reason, detail string) (EnsureState, []EnsureEffect, []EnsureEvent, error) {
+	return EnsureState{phase: EnsurePhaseFailed, ctx: ctx, at: at, reason: sanitizeReason(reason), valid: true}, nil, []EnsureEvent{ensureEvent(EnsureEventFailed, at, detail)}, nil
+}
+func ensureEvent(k EnsureEventKind, p EnsurePhase, d string) EnsureEvent {
+	return EnsureEvent{k, p, sanitizeReason(d), true}
+}
