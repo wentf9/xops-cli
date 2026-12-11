@@ -1,214 +1,270 @@
-# 主机与身份
+# 主机资产、复用模板与配置同步
 
-XOps 将网络地址（**Host**）、认证身份（**Identity**）和连接节点（**Node**）分开保存。同一台服务器地址可以关联多个不同账号（如 `deploy` 和 `audit`），互不混淆凭据。
+XOps 将 SSH 资产划分为四类实体（**Host、Identity、Profile、Node**）和可选的 `default_identity`，统一保存在 `~/.xops/config.yaml`（`version: 2`）中。配置写入通过乐观并发检查（`--expected-revision`）、旁路文件锁（`config.yaml.lock`）和跳板环路校验保证一致性。
 
-## 快速上手
+## 1. 资产模型与目标解析
+
+| 实体 | 职责 | 关键字段 |
+| --- | --- | --- |
+| **Host** | 网络地址、端口与标签 | `address`、`port`（默认 `22`）、`aliases`（多别名列表）、`tags`、`sync_source`、`description` |
+| **Identity** | 登录用户与认证方式 | `user`、`auth`（`agent` / `password` / `private_key` / `keyboard_interactive` / `composite`；`password` 可省略 `password_ref`，在连接时交互输入）、`tags`、`sync_source`、`description` |
+| **Profile** | 命名复用模板（不可嵌套，不会成环） | `identity`、`proxy`、`execution`、`options`（不含 `hostname`/`port`/`user`/`proxy`）、`privilege` + `privilege_password_ref`、`tags`、`description` |
+| **Node** | 绑定单个 Host 的可连接节点（最多挂载 8 个有序去重 `profiles`） | `host`、`identity`（可选，按 `Node > Profiles > default_identity` 解析）、`profiles`、`aliases`、`tags`、`proxy`、`execution`、`privilege` + `privilege_password_ref`、`options`、`origin`、`sync_source`、`description` |
+
+同一台主机（Host）可以绑定多个不同账号的 Node，而跳板链、认证身份、提权方式和 OpenSSH 选项可以抽成 **Profile** 供多台节点共用。
+
+### 节点来源与 3 级目标解析
+
+XOps 运行期不隐式读取 `~/.ssh/config`（已移除 `-F`/`--ssh-config`），目标来源分为两种：
+
+1. **托管节点（`managed`）**：保存在 `~/.xops/config.yaml` 中的节点，包括通过 `xops config import` 离线导入或同步的节点。
+2. **临时目标（`ad_hoc`）**：命令行直接输入的 `[user@]host[:port]`，未匹配到任何已保存节点。
+
+连接任意目标时，解析按 **3 级优先级**依次查找：
+
+```text
+1. 本地托管资产（Node > Profiles[0..k-1] > default_identity > 全局配置）
+   > 2. CLI 末跳临时路由规则（顶层只读 adhoc_rules：按 CIDR / 域名后缀匹配 Profile）
+      > 3. 统一 DNS 解析（自定义 DNS UDP/TCP/DoT/DoH 与分流路由 -> 系统 DNS）
+```
+
+- **自动匹配已保存节点**：除节点 ID 或别名外，传入 `user@host:port`（含 `-l`/`-p`、IPv6 或 Host 别名）也会按精确 `(host, port)` 和用户匹配唯一的已保存托管节点。端口或用户不一致时不会错用既有凭据；命中多个节点时列出候选 ID 并拒绝连接。
+- **标签合并与排除优先**：批量命令（`exec`、`scp`、`playbook`、`hosts probe`、MCP）会自动合并节点自身、挂载的 Profiles 与底层 Host 的标签。`--exclude-nodes`（支持 `user@host` 形式）与 `--exclude-tags` 拥有最高排除优先级且不触发 DNS 查询。
+- **拨号期多 IP 容错**：实际建连时动态执行统一 DNS 查询（含 `dns.search_domains` 展开与多 IP/双栈回退）；`xops hosts resolve` 的 DNS 输出仅用于只读排障预览。
+
+## 2. 查询、解析与诊断资产
+
+主命令为 `xops hosts`（别名 `host`、`inventory`）：
 
 ```bash
-# 手动添加单台主机（支持 [别名] [user@]host[:port] 位置参数简写，默认自动验证 SSH 连接并探测远端 Shell）
-xops host add web-01 deploy@192.0.2.10 -k ~/.ssh/id_ed25519 -t web
-# 完整参数写法（等价）
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --alias web-01 --tags web
+# 列出托管节点、主机、身份、模板或全部资产
+xops hosts list
+xops hosts list --wide
+xops hosts list --tag web
+xops hosts list --kind hosts
+xops hosts list --kind identities
+xops hosts list --kind profiles
+xops hosts list --kind all --json
 
-# 从 CSV 批量导入主机并打上 web 标签
-xops host import hosts.csv --tag web
+# 查看单个实体详情与当前版本号（用于乐观锁更新）
+xops hosts get web-01
+xops hosts host get h-web1 --json
+xops hosts identity get id-deploy
+xops hosts profile get prod-bastion
 
-# 查看主机列表与标签汇总（可使用缩写 xops h ls）
-xops host list
-xops host tags
+# 解析最终连接计划与来源追踪
+xops hosts resolve web-01
+xops hosts resolve --no-dns web-01
+xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
+xops hosts resolve --proxy-jump bastion --port 2222 deploy@192.0.2.10 --json
 
-# 快捷管理节点标签与模板绑定
-xops host tag prod web-01 web-02
-xops host tag -d prod web-02
-xops host edit web-01 --add-tag frontend --rm-tag legacy -I deploy-id
+# 探测远端 Shell / 解释器与可选提权工具（默认只读，--save 写回节点元数据）
+xops hosts probe web-01
+xops hosts probe web-01 web-02 web-03
+xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
 
-# 导出 CSV 导入模板（仅生成空白表头模板，非导出已有主机）
-xops host import --template
+# 校验跳板链环路与最大跳板深度（覆盖独立 Profile 代理）
+xops hosts validate-dag
+
+# 查找引用指定凭据或存储的全部位置（身份、节点提权、Profile 提权）
+xops hosts check-secret-refs --ref offline/web-pass
+xops hosts check-secret-refs --store offline
 ```
 
-常用命令均提供简短别名：`host`（`h`、`inventory`、`inv`）、`identity`（`id`、`auth`）、`credential`（`cred`、`cr`），以及子命令 `list`（`ls`）、`edit`（`ed`）、`delete`（`rm`、`del`）、`probe`（`pr`）、`import`（`imp`、`load`）。
+- `hosts list` 默认输出对齐表格，`--wide` 展开更多列；资产为空时在交互终端显示引导提示，在管道或 `--json` 下保持干净输出。`--json` 会保留原始 `host`/`identity` ID，同时附带解析后的 `endpoint`/`user`/`auth_kind` 及生效的 `execution`/`privilege`/`tags`。
+- `hosts resolve` 默认执行只读 DNS 探测，加 `--no-dns` 可纯离线解析，并支持 `--dns-server` 及 OpenSSH 长别名（如 `--proxy-jump`、`--port`）。
 
-以不同用户名直接连接同一台主机时，XOps 会自动复用同一个 `Host`，并创建独立的 `Identity` 和 `Node`：
+## 3. 复用模板（`profile`）、默认身份与快捷添加（`hosts add`）
+
+可以先定义默认身份与按环境拆分的复用模板，再用 `hosts add` 添加主机（支持 `<name> [user@]host[:port]` 两参简写）：
 
 ```bash
-xops ssh deploy@web-01
-xops ssh audit@192.0.2.10
+# 1. 创建认证身份并设为默认兜底身份（取消：xops hosts default-identity --clear）
+xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+xops hosts default-identity id-deploy
+
+# 2. 管理复用模板（profile|profiles：list | get | add|create | update | delete）
+xops hosts profile add --id prod-bastion \
+  --jump bastion \
+  --dialect posix --interpreter bash --login disabled \
+  --privilege sudo --priv-password-ref offline/prod-sudo \
+  --tag prod --desc "Production bastion profile"
+
+xops hosts profile list
+xops hosts profile get prod-bastion --json
+
+# 局部更新模板（未传入的字段如 options 和 priv-password-ref 保持不变）
+xops hosts profile update prod-bastion --tag prod,managed --gc-old-secrets
+xops hosts profile delete --delete-unused-secrets --require-unreferenced prod-bastion
+
+# 3. 快捷添加节点（自动派生 Host 与 Node；--verify 先测连通再落盘）
+xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
+xops hosts add web-02 192.0.2.12 --user deploy --tag web
+xops hosts add --profile prod-bastion --verify deploy@192.0.2.11:2222
 ```
 
-更多身份管理操作可通过 `xops identity --help` 查看，或运行 `xops tui` 在[终端管理界面](./tui)中可视化编辑。
+使用 `hosts add` 时，若省略 `--identity`，会自动继承 `--profile` 或 `default_identity`。
 
-## 添加与导入时的验证策略
+### 多模板继承与提权配对规则
 
-### 1. 添加单台节点（`host add`）
+当节点挂载多个模板 `profiles: [p1, p2]`（最多 8 个有序去重，**左侧优先于右侧**）时，各字段按以下规则合并：
 
-`host add` 默认先发起 SSH 连接验证身份：
-- **验证成功**：自动保存节点、凭据与探针推荐的执行配置。
-- **验证失败**：显示失败原因并询问 `是否仍然保存此节点？[y/N]`。只有明确输入 `y` 或 `yes` 才会保存；直接按回车、输入 `n` 或无法读取输入时均不保存。
-- **离线添加（`--skip-verify`）**：自动化脚本或不具备网络连通条件时，可显式跳过连接检查（配置合法性与凭据库检查仍会执行），未提供密码或私钥时也可先保存节点骨架：
+| 字段 | 合并优先级与说明 |
+| --- | --- |
+| **Identity** | `Node > p1 > p2 > ... > inventory.default_identity` |
+| **Proxy（跳板/代理）** | 按 `Node > p1 > p2 > ...` 合并；`disabled` 清除全部代理，`jump_disabled` 仅清除跳板 |
+| **OpenSSH 选项** | 按 `Node > p1 > p2 > ... > 全局 options > 内置默认` 逐项取首个设置值 |
+| **Execution（Shell/解释器）** | `Node > p1 > p2 > ...` 首个声明者进入 7 级执行链（`CLI > Playbook step > Playbook settings > Node > Profiles > Global > server`） |
+| **Privilege + 提权密码引用** | **成对选取**：从 `[Node, p1, p2, ...]` 中取首个声明 `privilege` 的层，同时沿用该层的 `privilege_password_ref`，不跨层混用密码 |
+| **Tags** | 合并 Node、所有挂载 Profiles 与 Host 的标签并去重 |
+
+### 顶层只读 `adhoc_rules`（临时主机自动路由）
+
+如需对未入库的内网网段或域名实现类似 OpenSSH `Host 10.20.*` 的自动跳板或选项路由，可在 `~/.xops/config.yaml` 顶层配置 `adhoc_rules`（详见 [配置参考](../reference/config)）：
+
+- 仅对 CLI 末跳临时目标且未指定 `-o HostName` 时生效；**所有托管节点与中间跳不受影响，MCP 模式物理禁用 `adhoc_rules`**。
+- CIDR 仅匹配字面 IP（IPv4/IPv6 严格隔离，最长前缀优先）；域名仅匹配完整标签后缀（不触发反向 DNS 查询，最长后缀优先）。
+- 安全边界：若命中的 Profile 带有 Vault 凭据引用或 `privilege_password_ref`，命令行覆盖 `-o HostName`/`-l`/`-p`/`--dns-server` 时会自动剥离这些凭据，防止误发至其他目标；若 Profile 未设置 `identity`，不会隐式回落到 `default_identity`。
+- 对命中 `adhoc_rules` 的目标使用 `xops ssh --remember` 时，会自动记录 `profiles: [<matched>]` 以保留其路由与认证配置。
+
+## 4. 层级化资产 CRUD、局部更新与乐观锁
+
+`xops hosts` 提供 4 组正交资源子命令：`node|nodes`、`host|hosts`、`identity|identities`、`profile|profiles`，均支持 `list|get|add|update|[rename]|delete`。所有 `update` 命令均执行**局部更新**（可传位置 `<id|alias>` 或 `--id`，仅修改传入字段，其余字段保持不变），并支持 `--expected-revision <rev>` 防止并发覆盖（版本不一致时返回 `revision_conflict`）。
+
+### 创建与局部更新
 
 ```bash
-xops host add --address 192.0.2.10 --user deploy --skip-verify
+# Host（--alias / --aliases 支持逗号分隔多别名）
+xops hosts host add --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --desc "Primary web"
+xops hosts host update h-web1 --address 192.0.2.11:22 --expected-revision <rev>
+
+# Identity（--auth-kind：agent | password | private_key，默认 agent）
+xops hosts identity add --id id-agent --user deploy --auth-kind agent
+xops hosts identity add --id id-key --user deploy --auth-kind private_key \
+  --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
+xops hosts identity add --id id-pass --user app --auth-kind password --password-ref offline/app-login
+xops hosts identity add --id id-pass-prompt --user app --auth-kind password
+
+# 带口令私钥：--passphrase-ref 与 --key-fingerprint 须成对提供（推荐用 xops creds enroll-key）
+xops hosts identity update id-key --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
+
+# Node（可从 --profile 或 default_identity 继承时可省略 --identity）
+xops hosts node add --id web-01 --host h-web1 --profile prod-bastion --profile base-corp \
+  --alias prod-web --tag web \
+  --dialect posix --interpreter bash --login disabled \
+  --privilege auto --priv-password-ref offline/web01-sudo
+
+xops hosts node update web-01 --identity id-key --profiles prod-bastion,base-corp \
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
+
+# 内联创建/更新三实体（--verify 先测 SSH 连通；内联改地址自动清理原独占孤儿）
+xops hosts node add --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
+xops hosts node update edge-01 --address 192.0.2.55:22 --user deploy --auth-kind agent --gc-old-secrets
 ```
 
-### 2. 批量导入（`host import`）
+- 省略 `--password-ref` 创建 `password` 身份时，仅在交互建连时按需提示输入密码。
+- 使用 `--address` 内联更新节点时，若原独占 Host 或 Identity 变为孤儿会自动级联清理，并可搭配 `--gc-old-secrets` 回收未引用凭据。
 
-默认按行验证 SSH 身份认证，仅保存验证通过的节点；验证失败的行会输出节点 ID、原因并标记“验证失败，未保存”（若该行指向已有节点，失败时不会修改原配置或凭据）。
+### 自动记忆、重命名与删除清理
 
 ```bash
-# 默认：仅保存验证通过的节点
-xops host import hosts.csv
+# 在 ssh / exec / scp / sftp / tunnel 交互认证成功后记忆节点与凭据
+xops ssh --remember --alias edge-02 deploy@192.0.2.51
 
-# 离线导入：不建立 SSH 连接，直接保存所有有效记录
-xops host import hosts.csv --skip-verify
+# 原子重命名节点并级联更新下游跳板引用（保留 user@ 与 :port）
+xops hosts node rename bastion gw-01 --keep-alias --cascade-refs=true
 
-# 强制保留：仍执行连接验证，但验证失败的节点也保存并在结果中标记
-xops host import hosts.csv --save-on-verify-failure
+# 更新 Host IP/端口并同步派生节点 ID 与下游跳板引用
+xops hosts host update 10.0.0.1-10039 --address 10.0.0.2:20022 --sync-node-ids
+
+# 删除资产（自动清理独占孤儿并校验引用完整性）
+xops hosts node delete web-01 --delete-unused-secrets
+xops hosts identity delete id-key --require-unreferenced
+xops hosts host delete h-web1
+
+# 清理历史残留的无引用孤儿 Host/Identity/Profile（保护 adhoc_rules 引用的模板）
+xops doctor --fix --dry-run --class orphan_prune
+xops doctor --fix --yes --class orphan_prune
 ```
 
-- `--skip-verify` 与 `--save-on-verify-failure` 互斥；只要存在验证失败的行，命令均返回非零退出码（取消操作不会强制保存）。
-- **并发与顺序**：不同节点并行验证；同一节点的重复行严格按 CSV 顺序串行验证与保存，别名累积保留，后出现的成功行可更新凭据，最终结果始终按 CSV 行顺序输出。
-- **IPv6 兼容**：导入时自动兼容旧版本不带方括号的节点 ID（如 `root@2001:db8::1:22`），匹配后就地更新；新建 IPv6 节点统一使用带方括号格式（如 `root@[2001:db8::1]:22`）。
+- **交互记忆控制**：`vault.remember_prompted` 在 CLI 交互模式下默认为 `ask`，可在 `ssh`/`exec`/`scp`/`sftp`/`tunnel` 中通过 `--remember [--alias <name>]` 强制保存或 `--no-remember` 禁用本次保存；MCP、`strict_agent` 与 `BatchMode` 下恒禁用。
+- **修改 Host 地址**：`hosts host update` 修改 IP/端口时默认不静默改名并返回提示；加 `--sync-node-ids` 可原子同步派生节点 ID 与下游跳板引用。
+- **删除保护**：若资产仍被其他 Node、Profile、`default_identity` 或 `adhoc_rules` 引用，删除操作会拒绝执行。
 
-## 节点执行环境配置（`execution`）
+> **提示**：录入密码身份或加密私钥口令时，推荐使用交互式 [`xops creds enroll-password`](./credentials) 与 [`xops creds enroll-key`](./credentials)，可在单次操作中采集口令、写入凭据库、自动绑定密钥指纹并更新资产。
 
-### 1. 自动探测与 `host probe` 诊断
+## 5. 离线配置导入与幂等同步（`xops config import`）
 
-新节点在 `host add`、`host import` 或**启用凭据记忆的首次交互式 `ssh`/`exec` 连接**通过认证后，会直接复用已认证连接探测远端启动方言与可用解释器（最多约 9 秒，无需二次握手），并将推荐的 `execution` 随节点一同保存。
+XOps 内置 **`openssh`** 与 **`csv`** 两种离线导入与幂等同步格式（从旧版 `xops_config.yaml` 升级请使用独立的 [`xops-migrate`](./migration)）：
 
 ```bash
-# 添加或导入时验证连接，但跳过执行环境探针（也可写 --probe=false）
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --no-probe
-xops host import hosts.csv --no-probe
+# 查看可用格式与 CSV / OpenSSH 列规范
+xops config formats
+xops config schema --format csv
+xops config schema --format csv --json
 
-# 显式指定解释器或方言（显式字段优先于探针推荐；导入时仅作用于新节点）
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --interpreter sh --launch-dialect posix
+# OpenSSH 离线递归导入与幂等同步（先 --plan 预览，确认后再落盘）
+xops config import ~/.ssh/config --follow-includes --sync --plan
+xops config import ~/.ssh/config --follow-includes --sync
 
-# 诊断单个已保存节点（默认只输出表格，不改配置；加 --save 写回该节点 execution）
-xops host probe web-01
-xops host probe web-01 --save
+# 同步并裁剪源文件中已移除的同源托管资产（保护带 Vault 凭据的实体与人工资产）
+xops config import ~/.ssh/config --follow-includes --sync --prune --plan
+xops config import ~/.ssh/config --follow-includes --sync --prune
 
-# 批量探测所有已保存节点（不含 OpenSSH 虚拟节点），加 --save 保存成功节点的推荐配置
-xops host probe --all
-xops host probe --all --save
+# 显式指定格式、同步作用域键与软链策略（默认 --symlink-policy reject）
+xops config import --format openssh ~/.ssh/config --follow-includes --sync \
+  --sync-source corp-ssh-config --symlink-policy follow_operator_source
+
+# 从 CSV 文件或 stdin 导入（省略 --format 时自动识别）
+xops config import ./hosts.csv --plan
+cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
 ```
 
-**探测规则与边界**：
-- **失败不阻断入库**：`host add`/`import` 或首次连接时，若探针超时或失败，仅输出警告，认证成功的节点照常按未配置状态保存（TUI 添加节点、仅会话级凭据、非交互批处理、已有节点导入不触发自动重探）。
-- **显式参数隔离**：添加节点时 `--skip-verify` 会同时跳过探针；显式指定的 `--interpreter` / `--launch-dialect` 始终优先保留（探测连接自身固定使用独立的 `server/unknown` 视图，因此即使全局配置为 `bash/posix`，新节点也可仅指定 `--interpreter powershell` 并由探针自动补齐 Windows 启动方言）。在 `xops ssh` / `xops exec` 中传入 `--interpreter`、`--launch-dialect`、`--login-shell` 或 `--no-login` 时，参数仅用于当次会话并跳过该节点的首次连接入库探测。
-- **推荐优先级**：
-  - **Unix / Linux（`posix` 或 `fish` 方言）**：优先选用远端 `$SHELL` 报告且在 `PATH` 中可用的默认 Shell（支持 `bash`、`sh`、`zsh`、`fish`；`ash`/`dash` 映射为 `sh`），默认 `login: false`。若外层探针确认为原生 `fish` 则优先推荐 `fish`（不受过期 `$SHELL` 影响）；若默认 Shell 未知或不可用，按 `bash` → `sh` → `zsh` → `fish` 顺序回退。
-  - **Windows**：CMD 外层同时存在 Windows PowerShell 时推荐 `server/cmd`（兼顾基础命令直通与受限操作按需切换），仅 CMD 时推荐 `cmd/cmd`；PowerShell 外层优先推荐 `powershell`（仅安装 Core 时推荐 `pwsh`）。
-- **各 Shell 支持范围**：
-  - **`fish`（`launch_dialect: fish`）**：支持命令、Playbook 脚本（含 `#!/usr/bin/env fish`）、`ensure` 检查及免密/密码 `sudo` 与 `su`（提权握手固定使用 `/bin/sh`，见[SSH 与提权](./ssh)）。
-  - **`zsh`（`launch_dialect: posix`）**：支持命令、工作目录、登录模式、`#!/usr/bin/env zsh` 脚本、`ensure` 检查及 `sudo`/`su`（注意 zsh 与 Bash 并非完全兼容，见 [zsh 兼容性说明](https://zsh.sourceforge.io/Doc/Release/Invocation.html#Compatibility)）。
-- **运行时按需探测**：Playbook 无 shebang 的 `script`、`ensure` 以及 SFTP 带非空工作目录的 `exec` 在节点未配置执行环境时会按需探测，结果仅缓存在当前连接内存中，不写回磁盘。
+`--stdin` 与文件路径互斥；`--follow-includes` 仅支持本地文件。
 
-### 2. 手动配置 `execution`
+### OpenSSH 导入与同步规则（`--format openssh`）
 
-你也可以在 `~/.xops/xops_config.yaml` 中为全局或单个节点手动设置 `execution`：
+- **离线解析与递归 `Include`**：默认只解析单文件。CLI 下传入本地文件（位置参数 `<file>` 或 `--file <path>`）并加 `--follow-includes` 时，会离线展开 `Include`（支持 glob 通配符，并内置环路、深度与体积限制）。遇到旧版 `Canonicalize*`、`Match canonical` 或 `Match exec` 时仅输出告警不中断。`--follow-includes` 在 MCP 中禁用。
+- **软链策略（`--symlink-policy`）**：默认为 `reject`（拒绝根文件或子 `Include` 软链）；仅在明确信任本地符号链接源时传入 `follow_operator_source`。
+- **幂等 `--sync` 与两阶段 `--prune` 保护**：
+  - 导入实体生成标准 `managed` 节点并记录 `sync_source` 元数据；同一 `Host` 在多个 `Include` 文件间移动时仍能稳定更新，不产生重复节点。
+  - `--sync` 仅更新同源导入的托管资产，**完整保留手工维护的 `tags`、`aliases`、`profiles`、`execution`、`privilege`、`privilege_password_ref`、`description` 与手工改绑的 `identity`**；手工资产或被手工节点共享引用的实体会标记冲突防止误改。
+  - `--prune`（须配合 `--sync`）分两阶段先裁剪节点，再裁剪无引用主机与身份。**凡绑定了 Vault 凭据引用的实体都会标记 `entity_has_vault_secrets` 冲突，绝不静默删除**；空源文件直接报错，防止误清空资产库。
 
-```yaml
-schema_version: 2
-# 全局默认执行配置（可选，缺省即为 server）
-execution:
-  interpreter: server
+### CSV 导入与同步规则（`--format csv`）
 
-nodes:
-  # 场景 1：精简容器 / Alpine Linux（无 Bash，原样直通或指定 sh）
-  alpine-01:
-    host_ref: h_alpine
-    identity_ref: id_root
-    execution:
-      interpreter: sh
-      launch_dialect: posix
+- **无表头紧凑 4 列格式**：`alias,address,port,user`（默认使用 `agent` 认证）。
+- **带表头格式**（列名大小写无关，支持 `#` 注释行与 `;` 分隔多值字段）：
+  - 必填列：`name`/`alias`/`id`/`node`/`node_id`、`host`/`address`/`hostname`、`user`/`username`
+  - 可选列：`port`（默认 `22`）、`key_path`/`key_paths`/`identity_file`、`cert_path`/`cert_paths`/`certificate_file`、`proxy_jump`/`jump`、`aliases`、`tags`、`description`/`desc`
+- 同样支持 `--sync [--prune]` 与 `--sync-source`（CSV 同步会同步更新源表中自带的 `tags`/`aliases`/`description` 列）。
+- **零明文拦截**：若表头出现 `password`、`passwd`、`pass`、`passphrase`、`secret`、`token`、`private_key`、`key_content`、`totp_secret`、`sudo_password`、`privilege_password` 任意一列，将**立即拒绝导入**。
 
-  # 场景 2：依赖个人登录环境变量的传统 Linux 节点
-  web-prod-01:
-    host_ref: h_web
-    identity_ref: id_deploy
-    execution:
-      interpreter: bash
-      launch_dialect: posix
-      login: true
-
-  # 场景 3：Windows Server（使用 PowerShell 执行命令）
-  win-ad-01:
-    host_ref: h_win
-    identity_ref: id_admin
-    execution:
-      interpreter: powershell
-      launch_dialect: powershell
+```csv
+name,address,port,user,key_path,proxy_jump,tags,description
+bastion,bastion.example.com,22,deploy,~/.ssh/id_ed25519,,infra,Jump bastion
+web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
+web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 ```
 
-**生效优先级**：CLI 命令行参数 > Playbook 步骤 `execution` > Playbook 全局 `settings.execution` > 节点配置 (`node.execution`) > 全局配置 (`cfg.execution`) > 系统默认 (`server`)。
+## 6. OpenSSH 52 项选项优先级模型
 
-## OpenSSH 客户端选项与连接共享（`ssh_options`）
+在 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 与 `hosts resolve` 中，全部 **52 项** OpenSSH 选项按统一的 **4 层优先级**自高向低取首个设定值（完整键名与语义见 [配置参考](../reference/config)）：
 
-你可以在 `~/.xops/xops_config.yaml` 的全局或节点层级配置 `ssh_options`，或在 `xops ssh|scp|sftp|exec` 中通过 `-o Key=Value` 临时覆盖。落盘配置统一使用 `snake_case`，同时也支持手动编辑时直接书写 OpenSSH 标准 `PascalCase` 键名（如 `ControlMaster`、`ConnectTimeout`）：
-
-```yaml
-schema_version: 2
-ssh_options:
-  control_master: auto
-  control_path: ~/.ssh/cm-%C
-  control_persist: 10m
-  connect_timeout: 15s
-  server_alive_interval: 30s
-
-nodes:
-  web-prod-01:
-    host_ref: h_web
-    identity_ref: id_deploy
-    ssh_options:
-      control_persist: 30m
-      strict_host_key_checking: accept-new
+```text
+1. CLI 命令行参数（-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W）
+   > 2. 托管节点自身 options（inventory.nodes.<id>.options；临时目标为空）
+      > 3. 复用模板 options（托管节点按 profiles 顺序合并；CLI 临时目标命中 adhoc_rules 时使用对应模板；MCP 下为空）
+         > 4. 全局 options（config.yaml 顶层 options）
+            > 内置安全默认（ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no）
 ```
 
-**生效优先级**：CLI `-M`/`-S`/`-o` > 节点配置 (`node.ssh_options`) > 全局配置 (`cfg.ssh_options`) > `~/.ssh/config`（其中 `StrictHostKeyChecking` 与 `UserKnownHostsFile` 等主机信任选项仅从 CLI `-o` 或 `xops_config.yaml` 显式配置中读取，不从 `~/.ssh/config` 隐式继承；对于 `HashKnownHosts`，当 xops `hash_known_hosts` 未设置时才会从 `~/.ssh/config` 继承 `HashKnownHosts yes`，显式配置 `hash_known_hosts: false` 会按优先级覆盖 `~/.ssh/config`；xops 中显式启用的 `hash_known_hosts: true` 不会被 `~/.ssh/config` 的 `HashKnownHosts no` 降级，除非通过 CLI `-o HashKnownHosts=no` 显式覆盖）。
+- 短主机名补全与内网域名分流请配置在 `config.yaml` 顶层 **`dns:`**（`servers` / `routes` / `search_domains`）或运行期 `--dns-server` / `XOPS_DNS_SERVERS`，不再使用 OpenSSH `Canonicalize*`。
+- 运行期不读取 `~/.ssh/config`；如需保持与 `~/.ssh/config` 同步，可随时执行 `xops config import ~/.ssh/config --follow-includes --sync`。
 
-### 常用选项与端口转发/隧道选项
+## 相关文档
 
-| 选项名 (`snake_case`) | OpenSSH 名称 (`PascalCase`) | 适用值与格式 | 说明 |
-| --- | --- | --- | --- |
-| `control_master` | `ControlMaster` | `auto` / `yes` / `no` / `ask` / `autoask` | 连接多路复用主连接模式 |
-| `control_path` | `ControlPath` | 路径字符串（如 `~/.ssh/cm-%C`）或 `none` | 多路复用控制套接字路径 |
-| `control_persist` | `ControlPersist` | `no` / `yes` / 时间跨度（如 `10m`、`1h`） | 主连接空闲保活与后台驻留时间 |
-| `connect_timeout` | `ConnectTimeout` | 时间跨度（如 `15s`） | 连接与握手超时时间 |
-| `server_alive_interval` | `ServerAliveInterval` | 时间跨度（如 `30s`） | 客户端向服务器发送保活心跳的间隔 |
-| `strict_host_key_checking` | `StrictHostKeyChecking` | `yes` / `no` / `ask` / `accept-new` / `off` | 远端主机公钥严格检查策略 |
-| `exit_on_forward_failure` | `ExitOnForwardFailure` | `yes` / `no` | 端口转发或隧道建立失败时是否立即退出会话 |
-| `clear_all_forwardings` | `ClearAllForwardings` | `yes` / `no` | 是否清除所有配置文件或命令行中此前声明的转发规则 |
-| `gateway_ports` | `GatewayPorts` | `yes` / `no` / `clientspecified` | 允许外部主机连接本地转发的端口（默认为 `no`；`clientspecified` 按转发指定的绑定地址决定） |
-| `stream_local_bind_unlink` | `StreamLocalBindUnlink` | `yes` / `no` | 绑定 Unix 域套接字前自动删除已存在的旧套接字文件（默认为 `no`） |
-| `stream_local_bind_mask` | `StreamLocalBindMask` | 八进制掩码（如 `0177`、`0117`） | 创建 Unix 域套接字文件时的权限掩码（umask，默认 `0177`） |
-| `fork_after_authentication` | `ForkAfterAuthentication` | `yes` / `no` | 认证及转发建立完成后进入后台运行（对应 `-f`，隐含 `stdin_null`；不可与 `--password-stdin`、`--passphrase-stdin`、`--otp`、`--otp-stdin` 组合使用） |
-| `stdin_null` | `StdinNull` | `yes` / `no` | 将标准输入重定向至 `/dev/null`（对应 `-n`） |
-| `session_type` | `SessionType` | `default` / `none` | 会话模式；`none` 表示仅转发端口或隧道，不打开远端会话（对应 `-N`） |
-| `tunnel` | `Tunnel` | `yes` / `point-to-point` / `no`（`ethernet` 仅兼容配置解析，启动时不支持） | 请求三层虚拟网卡隧道转发（`yes` 等价于 `point-to-point`） |
-| `tunnel_device` | `TunnelDevice` | `local_tun[:remote_tun]`（如 `0:0`, `any:any`） | 指定本地与远程三层 `tun` 设备单元号 |
-| `request_tty` | `RequestTTY` | `no` / `yes` / `force` / `auto` | 伪终端 (PTY) 分配策略 |
-| `local_forward` | `LocalForward` | 字符串或字符串数组 | 本地端口或 Unix 域套接字转发；支持 `"[bind_address:]port host:hostport"` 或 `"local_socket:remote_socket"` |
-| `remote_forward` | `RemoteForward` | 字符串或字符串数组 | 远程端口、Unix 域套接字或反向动态转发；支持 `"[bind_address:]port[:host:hostport]"` 或 `"remote_socket[:local_socket]"` |
-| `dynamic_forward` | `DynamicForward` | 字符串或字符串数组 | 动态应用级 SOCKS4/SOCKS4a/SOCKS5 转发；支持 `"[bind_address:]port"` 或本地 Unix 域套接字路径 |
-
-## 已删除的凭据参数
-
-`host add|edit` 和 `identity add|edit` 已移除明文参数 `--password`、`--key-pass` 及其短参数，避免密码泄露在命令行参数和 Shell 历史中；旧命令 `loadHost` 也已移除（请改用 `xops host import`）。
-
-请使用交互式密码提示（`--ask-pass` / `--ask-passphrase`）、`xops cred set <节点或身份>`（或 `xops host set-secret` / `xops id set`），或通过可信管道/重定向传入 `--password-stdin`（登录密码）与 `--passphrase-stdin`（私钥口令）：
-
-```bash
-# 在终端交互式输入新密码或直接为节点/身份设置凭据
-xops host edit web-01 --ask-pass
-xops cred set web-01 --password
-xops cred set web-01 --sudo
-
-# 从标准输入更新身份密码
-xops identity edit admin --password-stdin
-
-# 从标准输入更新节点私钥与口令
-xops host edit web-01 --key ~/.ssh/id_ed25519 --passphrase-stdin
-```
-
-- `--password-stdin`、`--passphrase-stdin`、`--ask-pass` 与 `--ask-passphrase` 互斥，`--password-stdin`/`--ask-pass` 不能与 `--key` 同用，`host add|edit` 中均不能与 `--identity` 同用。
-- 空输入会在保存前被拒绝；编辑节点或身份时若省略这些选项，将保留原有凭据（切换认证方式或更换私钥路径时会同步更新凭据引用）。
+- [配置参考](../reference/config)
+- [凭据路由与密钥管理](./credentials)
+- [SSH、隧道与多路复用](./ssh)
+- [命令执行与批量并发](./exec)

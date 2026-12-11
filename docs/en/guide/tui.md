@@ -1,60 +1,105 @@
-# Terminal interface (TUI)
+# Terminal Workbench (TUI)
 
-Run `xops tui` to manage nodes interactively—filter hosts, open SSH sessions, view live system metrics, search remote logs, and add or edit nodes from a single terminal window.
+`xops tui` is XOps's built-in interactive terminal workbench with automatic light/dark theme detection. It combines host inventory management, batch tagging, Vault lock/unlock, live host metrics, remote file and Docker container log streaming, operation tracking, and interactive SSH session takeover in one interface.
+
+## 1. Launching the Workbench
 
 ```bash
+# Start with defaults (alternate screen buffer enabled)
 xops tui
+
+# Focus a specific node, customize metrics refresh interval, or disable AltScreen
+xops tui --node web-01 --refresh 2s
+xops tui --no-alt-screen
+
+# Set policy profile, initial language, or monochrome theme
+xops tui --policy strict_operator --lang en
+xops tui --color never
 ```
 
-## Keyboard shortcuts
-
-| Key | Action |
+| Flag | Description |
 | --- | --- |
-| `Enter` | Open an SSH session to the selected node |
-| `/` | Filter / search the node list |
-| `Space` | Check or uncheck a node (for batch tag operations) |
-| `n` / `e` | Add a new node / edit the selected node |
-| `g` | Manage tags for checked nodes |
-| `m` / `l` | Open live monitoring / open remote log selection |
-| `Ctrl+S` / `Esc` (in forms) | Save form / cancel and return to the list |
-| `Ctrl+U` / `Ctrl+L` | Unlock the default offline credential store / lock stores opened by this process |
-| `Ctrl+Left/Right` | Move cursor by word in filters, forms, log paths, and log searches (including Windows consoles) |
+| `--node <id>` | Initial focused node ID on startup |
+| `--refresh <duration>` | Metrics streaming refresh interval (e.g. `2s`, `5s`) |
+| `--no-alt-screen` | Disable the alternate screen buffer |
+| `--policy <profile>` | Policy profile: `direct_operator` (default) \| `strict_operator` (alias `strict`) \| `strict_agent` |
+| `--dns-server <spec,...>` | Override custom DNS servers |
+| `--lang <en\|zh>` | Initial display language (auto-detected if omitted; toggle live with uppercase `L`) |
+| `--color <auto\|always\|never>` | Controls the terminal color profile (also honors `XOPS_COLOR`, `NO_COLOR`, `FORCE_COLOR`, and terminal capability detection), driving Bubble Tea v2 downsampling (TrueColor / 256 / 16-color). When resolved to colorless (e.g. `--color never` or `NO_COLOR=1`), switches to the accessible monochrome theme (preserving bold, reverse, and border contrast) and skips the `OSC 11` background light/dark probe |
 
-Returning from an SSH session, monitoring view, or log viewer preserves your active filter, checked nodes, and cursor position.
+> `xops tui` is strictly interactive and rejects `--json`.
 
-## Common tasks
+### Typical Operator Workflow
 
-### 1. Adding and editing nodes
+1. Launch `xops tui` (press `Ctrl+U` if you need to unlock an offline vault).
+2. In **`1:Hosts`**, press `/` to filter nodes and hit `Enter` to jump into an interactive SSH session (exiting SSH returns you cleanly to the workbench).
+3. Press `m` on any node for live CPU/memory/disk and top-process metrics, or press `l` / `c` to tail remote log files or Docker container logs.
 
-Press `n` to add a node or `e` to edit the current node (`Ctrl+S` saves, `Esc` returns to the list):
-- **Verify before saving (default)**: Submitting a new node verifies SSH authentication first. If verification succeeds, the node is saved; if it fails, the failure reason is shown with a `[y/N]` prompt—press `y` to save anyway, or press Enter, `n`, or `Esc` to return to the form without saving (`Ctrl+C` during verification cancels the check).
-- **Offline addition**: When adding a host that is not yet reachable, change **Verify before saving** to **Skip verification and save** (this skips only the network check; configuration and credential-store validation still run). Editing an existing node keeps its normal save behavior.
-- **Validation feedback**: Duplicate alias errors and field validation messages appear at the bottom of the form, wrapping to the terminal width and scrolling to keep the active input field visible without losing your typed values.
+## 2. Five Workbench Views
 
-### 2. Managing tags
+The header displays all 5 view tabs alongside live event counters (`events`, `dropped`, `streams`):
 
-Check one or more nodes with `Space`, then press `g`:
-- **Existing tags**: When your configuration already has tags (including a single tag), press `Tab` to focus **Select existing tags**, use the arrow keys and `Space` to toggle tags, and press `Enter` to move to the new-tag input (if no tags exist yet, focus starts directly in the new-tag input).
+1. **`1:Hosts`** (Inventory Management):
+   - Lists all managed nodes and standalone hosts with ID, endpoint, user, `origin`, bound `profiles`, read-only `sync_source`, effective `[tags]`, current config revision `rev`, and `default_identity`.
+   - Press `n`/`e` to create or edit nodes: bind comma-separated `Profiles`, leave SSH user blank to inherit from `Profiles` or `default_identity`, preserve `sync_source` losslessly, clean up replaced unreferenced Vault secrets on save, and press `Ctrl+T` inside the form to probe the remote shell.
+   - Press `d` for confirmed deletion: deleting a managed node prunes exclusively owned orphan hosts/identities and unused secrets. **Standalone `Host` rows (`origin=host`)** can be deleted directly with `d` or bound into a full Node with `e` (pre-filling endpoint and description while keeping existing aliases and tags).
+   - Supports multi-select batch tagging (`Space`/`a`/`v`/`g`), live filtering (`/`), and `Enter` interactive SSH takeover.
+2. **`2:Metrics`** (Live Host Metrics): Displays color progress bars and IEC byte units (`KiB`, `MiB`, `GiB`) for CPU, memory, and disk usage alongside 1/5/15m load averages and top processes. Supports `p`/`Space` pause/resume, `s` CPU/Mem/PID sort cycling, and `o` ascending/descending toggling.
+3. **`3:Logs`** (File and Docker Container Logs): Streams remote logs (default `/var/log/syslog`). Press `l` in Logs view to open the manual remote path modal, or `c` to open the Docker container picker (**automatic `/var/log/*.log` scanning is never performed**). Supports `/` search, `f` matching-lines-only toggle, `h` highlight toggle, `n`/`N` match navigation, and `[truncated]` markers on oversized lines.
+4. **`4:Operations`** (Operations and Connection Pool): Aggregates live operation statuses (`RUNNING`, `OK`, `FAILED`, `UNKNOWN`), connection pool lease activity, and system diagnostics.
+5. **`?:Help`** (Keybinding Reference): Toggle on or off with `?` (or close with `Esc`), wrapping cleanly at 100 columns.
 
-### 3. SSH, monitoring, and logs
+## 3. Complete Keybindings
 
-- Before entering SSH (`Enter`), monitoring (`m`), or logs (`l`), if authentication or vault unlocking is needed, the TUI pauses its own key reader and shows a hidden password prompt, resuming automatically afterward.
-- **No background popups**: Live monitoring and log streaming never pop up password or vault-unlock prompts or write credentials back in the background. If credentials fail or the vault is locked, return to the list, press `Ctrl+U` to unlock (or `e` to update credentials), and open the view again.
+### Main Workbench Keys
 
-## Credential saving policy
+| Key | Scope | Action |
+| --- | --- | --- |
+| `1` / `2` / `3` / `4` / `?` | Global | Jump to Hosts / Metrics / Logs / Operations; `?` toggles Help on/off (`Esc` also closes Help) |
+| `Tab` / `Shift+Tab` | Global | Cycle forward / backward through views |
+| `j` / `k` or `Down` / `Up`, `PgUp` / `PgDn` | Hosts / Logs | Move selection cursor or scroll logs |
+| `Home` / `G` / `End` (plus `g` in Logs) | Hosts / Logs | Jump to top or bottom |
+| `/` | Global | Enter search/filter mode (`Enter` apply, `Esc` clear, `Backspace` delete) |
+| `r` | Global | Refresh latest inventory snapshot |
+| `Ctrl+U` / `Ctrl+L` | Global | Open Vault unlock modal (`Tab` switches passphrase/`key_file`, clears buffer on close) / lock Vault |
+| `m` | Global | Switch to Metrics view and start live metrics for the selected host |
+| `l` (lowercase) | Global / Logs | Start log stream from other views; open manual log-path modal when already in Logs view |
+| `x` | Global | Stop all active metrics and log streams |
+| `s` | Global | Cycle top-process sort field (`CPU` / `Mem` / `PID`) |
+| `L` (uppercase) | Global | **Live language toggle** (English / Simplified Chinese): immediately re-renders all views/modals and syncs subsequent `Enter` SSH takeover prompts |
+| `n` / `e` / `d` / `Ctrl+T` | Hosts | Create node / edit node (or bind standalone `Host` as Node) / delete node or standalone `Host` / probe selected host |
+| `Space` / `a` / `v` / `g` / `Esc` | Hosts | Toggle selection / select or deselect all visible / invert selection / open batch tag modal / clear selection |
+| `Enter` | Hosts | **Interactive SSH takeover**: suspends TUI, hands terminal to SSH, and restores TUI automatically on exit |
+| `p` / `Space` / `o` | Metrics | Pause or resume sampling / toggle ascending or descending order (`s` is global) |
+| `c` / `f` / `h` / `n` / `N` | Logs | Open Docker container picker / filter matching lines only / toggle keyword highlight / next or previous match |
+| `q` / `Ctrl+C` | Global | Quit cleanly and restore terminal state |
 
-By default, the TUI uses `credential.remember_prompted` from your configuration (`always` on new installations, saving verified passwords to the offline vault and `credentials.key`). You can override the policy for a single TUI session without modifying your global config:
+### Modals & Text Input Controls
 
-```bash
-xops tui --remember never
-xops tui --remember ask
-```
+| Modal / Input | Shortcuts | Notes |
+| --- | --- | --- |
+| **Plain-text inputs** (9 Node form text fields, BatchTag, Log path, Filter bar) | `Left`/`Right`/`Home`/`End`/`Ctrl+A`/`Ctrl+E`, `Backspace`/`Delete`/`Ctrl+U`/`Ctrl+K`/`Ctrl+W`, native clipboard paste | Real hardware cursor, full mid-line editing, horizontal viewport scrolling, and clipboard paste |
+| **Node Create / Edit Form (`n` / `e`)** | `Tab`/`Down` & `Shift+Tab`/`Up` move fields; `Left`/`Right` or `Space` cycles Auth & Privilege enums; `Ctrl+T` probe; `Ctrl+S`/`Enter` save; `Esc` cancel | Labels align cleanly across English and Chinese |
+| **Vault Unlock Modal (`Ctrl+U`)** | `Tab` toggles passphrase/`key_file`; supports `Left`/`Right`/`Home`/`End`/`Ctrl+A`/`Ctrl+E`/`Backspace`/`Delete`/`Ctrl+U`/`Ctrl+K` (masked input intentionally omits `Ctrl+W`); `Enter` submit, `Esc` cancel | Masked input that clears sensitive bytes immediately |
+| **Log Source / Docker Picker (`l` / `c`)** | `Tab`/`Shift+Tab` switches between `[Remote File]` and `[Docker Container]`; `j`/`k` selects container, `r` reloads Docker list, `Enter` starts stream, `Esc` cancels | Manual path or container selection |
+| **Delete Confirmation (`d`)** | `y` / `Enter` confirm; `n` / `Esc` cancel | Prevents accidental deletion |
 
-- **Save warnings**: If SSH authentication succeeds but saving the credential fails, your connection still proceeds and a persistence warning is shown when you return to the TUI. If the credential persistence service cannot initialize at startup, connections still work with a warning that newly entered secrets cannot be saved (fix directory permissions and restart the TUI; note that read-only `credential doctor` checks do not verify write permissions).
-- **Schema version**: Schema v1 compatibility has ended; convert legacy configurations first using the [migration guide](./migration). Submitting a credential form is an explicit management action, and existing saved passwords are never echoed back into form fields.
+### Live Language Toggle (`L`) Behavior
 
-## Terminal display and resizing
+- **Case-sensitive**: Uppercase **`L`** switches between English and Simplified Chinese; lowercase **`l`** opens/starts log streaming.
+- **Filter-safe**: While typing a `/` filter, uppercase `L` appends to the search query rather than toggling language.
+- **Session-only**: Changes apply in-memory for the current TUI session (including `Enter` SSH takeover prompts) and never modify `~/.xops/config.yaml`.
 
-- **Alternate screen**: The TUI runs in the terminal's alternate screen and restores your original terminal buffer and input mode on exit or `Ctrl+C`.
-- **Automatic light/dark palette**: At startup, the TUI queries the terminal background color and adapts lists and forms to a matching light or dark palette (falling back to the dark palette if the terminal does not reply; checked tags stay highlighted in green while unselected items adjust for contrast).
-- **Resizing and paste**: Filters, forms, log paths, and search inputs all accept terminal paste. Resizing the terminal window (including on Windows) reflows layouts, error messages, and scroll positions immediately without altering credentials while a save is in progress.
+## 4. Real-Time Safety Banners
+
+Two status banners appear above the active view when high-priority safety events occur:
+
+- **Red Circuit-Break Banner (`SECURITY GATE HALTED`)**: Appears immediately if the engine halts irreversibly (e.g. an audit write failure under `strict_agent`), surfacing the exact reason so you can check local audit storage and permissions.
+- **Amber Warning Banner (`WARNING: OutcomeUnknown detected — DO NOT auto-retry`)**: Stays visible whenever an operation records an uncertain outcome so you verify remote state before retrying.
+
+## Related Documentation
+
+- [Hosts, Profiles, and Offline Sync](./hosts)
+- [Credential Routing and Vault](./credentials)
+- [SSH, Tunnels, and Multiplexing](./ssh)
+- [Playbooks, Guardrails, and Audit](./automation)

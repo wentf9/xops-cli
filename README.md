@@ -2,221 +2,315 @@
 
 <div align="center">
   <img src="docs/public/logo.svg" width="88" alt="XOps CLI Logo" />
-  <h3>单二进制、零远端依赖的现代终端运维与 AI 自动化工具箱</h3>
-  <p><b>SSH / SFTP · 终端 TUI · 离线加密凭据库 · 批量并行执行 · YAML Playbook · 受控 MCP 服务与 Agent Skill</b></p>
+  <p><b>单二进制、零远端依赖的跨平台 SSH 运维工具与沙箱 MCP 服务端</b></p>
 
   <p>
-    <img alt="Go Version" src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go" />
-    <img alt="Platform" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-4c8bf5?style=flat-square" />
-    <img alt="MCP Ready" src="https://img.shields.io/badge/AI-MCP%20%26%20Agent%20Skill-8A2BE2?style=flat-square" />
+    <img alt="Go Version" src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go" />
+    <img alt="Platform" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20FreeBSD-4c8bf5?style=flat-square" />
+    <img alt="MCP Server" src="https://img.shields.io/badge/MCP-Sandboxed%20Server-8A2BE2?style=flat-square" />
     <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-MIT-2ea44f?style=flat-square" /></a>
   </p>
 
   <p>
-    <a href="https://wentf9.github.io/xops-cli/"><b>📖 在线文档</b></a> ·
-    <a href="https://wentf9.github.io/xops-cli/guide/getting-started"><b>🚀 快速开始</b></a> ·
-    <a href="https://wentf9.github.io/xops-cli/reference/"><b>⌨️ 命令参考</b></a> ·
-    <a href="docs/troubleshooting/index.md"><b>🔧 故障排查</b></a> ·
-    <a href="README_en.md"><b>English</b></a>
+    <a href="https://wentf9.github.io/xops-cli/">在线文档</a> ·
+    <a href="docs/guide/getting-started.md">快速开始</a> ·
+    <a href="docs/reference/index.md">CLI 参考</a> ·
+    <a href="docs/guide/mcp-http.md">MCP 配置</a> ·
+    <a href="docs/guide/migration.md">旧版升级</a> ·
+    <a href="README_en.md">English</a>
   </p>
 </div>
 
 ---
 
-日常运维和基础设施管理中，你是否经常在这些工具之间来回切换：
-- 手写 `~/.ssh/config`，或者为了免输密码冒险使用 `sshpass` 把明文密码留在 Shell 历史里？
-- 面对几十台机器时，觉得搭一套 Ansible / Python 环境太重，只想要一个单文件二进制并行跑命令、传文件、做状态收敛？
-- 连上 Alpine 容器（无 Bash）、Windows OpenSSH（CMD / PowerShell）或 fish/zsh 节点时，脚本总是因为 Shell 方言不兼容而报错？
-- 想让 Claude、Codex、Cursor 等 AI 助手帮你排查和运维服务器，又担心放开权限后 AI 误执行高危命令？
+**XOps** 是纯 Go 构建的单二进制 SSH/SFTP 运维工具，支持 Linux、macOS、Windows 和 FreeBSD，不需要在远端服务器安装任何 Agent。
 
-**XOps CLI** 将这些能力收敛进**一个跨平台 Go 二进制文件**中：零远端依赖、凭据默认本机加密存储、自动探测目标 Shell 环境，同时原生提供带风险护栏与审批审计的 **MCP 服务端**和 **AI Agent Skill**。
+- 兼容常用 OpenSSH 参数（`-p`、`-i`、`-J`、`-o` 等 52 项选项）和 ControlMaster 连接复用，支持从 `~/.ssh/config` 或 CSV 离线同步主机列表。
+- 包含交互式 SSH、批量并发执行（支持 Linux / macOS / Windows PowerShell）、并行断点续传 SCP、交互式 SFTP Shell、端口/SOCKS5/TUN 隧道、Playbook 编排和终端工作台（`xops tui`）。
+- 配置文件与命令行禁止明文密码；桌面默认使用系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service），无头环境回退内置离线 AEAD 加密库，并支持外部凭据助手。
+- 内置沙箱化 MCP 服务端（`stdio` / Streamable HTTP），默认在目录沙箱、只读凭据库、人工审批（无审批通道直接拒绝）和本地审计约束下运行。
 
 ---
 
-## ⚡ 30 秒极速上手
+## 快速开始
+
+### 安装
 
 ```bash
-# 1. 一键安装（Linux / macOS）
+# macOS / Linux (Homebrew)
+brew install wentf9/tap/xops
+
+# Linux / macOS / FreeBSD（安装脚本，含 SHA-256 校验）
 curl -fsSL https://raw.githubusercontent.com/wentf9/xops-cli/master/install.sh | bash
 ```
+
 ```powershell
-# Windows 在 PowerShell 5.1+ 中安装（支持 x64 / ARM64，无需管理员权限）：
+# Windows (PowerShell 5.1+，无需管理员权限)
 irm https://raw.githubusercontent.com/wentf9/xops-cli/master/install.ps1 | iex
 ```
+
+<details>
+<summary>其他安装方式（APT / DNF / APK / AUR / Scoop）、升级与源码编译</summary>
+
+#### 系统包管理器
+
 ```bash
-# 2. 导入现有的 ~/.ssh/config（纯本地读取，不连远端，不覆盖已有节点）
-xops init
+# Arch Linux (AUR)
+yay -S xops-bin   # 或 paru -S xops-bin
 
-# 3. 直接连接任意主机 —— 首次验证成功后自动保存节点，并将密码/口令加密存入本机凭据库
-xops ssh root@192.0.2.10
+# Debian / Ubuntu (APT)
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://wentf9.github.io/xops-packages/gpg.key | sudo gpg --yes --dearmor -o /etc/apt/keyrings/xops-archive-keyring.gpg
+sudo chmod 0644 /etc/apt/keyrings/xops-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/xops-archive-keyring.gpg] https://wentf9.github.io/xops-packages/apt stable main" | sudo tee /etc/apt/sources.list.d/xops.list >/dev/null
+sudo apt-get update && sudo apt-get install -y xops
 
-# 4. 打开交互式终端管理面板（SSH 会话、实时系统监控、远端日志搜索、标签管理）
+# Fedora / RHEL / Rocky / Alma / CentOS (DNF / YUM)
+sudo curl -fsSL https://wentf9.github.io/xops-packages/rpm/xops.repo -o /etc/yum.repos.d/xops.repo
+sudo dnf install xops
+
+# Alpine Linux (APK，以 root 或按需前置 doas/sudo 执行)
+wget -qO /etc/apk/keys/xops-release.rsa.pub https://wentf9.github.io/xops-packages/xops-release.rsa.pub
+grep -qxF 'https://wentf9.github.io/xops-packages/apk' /etc/apk/repositories || echo 'https://wentf9.github.io/xops-packages/apk' >> /etc/apk/repositories
+apk update && apk add xops
+```
+
+```powershell
+# Windows (Scoop)
+scoop bucket add wentf9 https://github.com/wentf9/scoop-bucket
+scoop install xops
+```
+
+#### 检查更新与自升级
+
+```bash
+xops upgrade --check   # 只读检查新版本（所有安装渠道可用）
+xops upgrade           # 脚本安装可执行 SHA-256 校验与原子原地升级
+```
+
+若二进制由 Homebrew / Scoop / APT / RPM / APK / AUR / Winget / Nix / `pkg` 等包管理器安装，`xops upgrade` 会拒绝覆盖并提示对应包管理器的升级命令。常规命令不联网。更多下载方式见 [安装与快速开始](docs/guide/getting-started.md) 和 [GitHub Releases](https://github.com/wentf9/xops-cli/releases)。
+
+#### 源码编译（需要 Go 1.27+）
+
+```bash
+git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
+./bin/xops version
+```
+
+</details>
+
+### 初始化与基本使用
+
+首次使用前需运行 `xops init` 创建 `~/.xops/config.yaml` 和默认凭据库（桌面环境优先使用系统钥匙串，无头服务器回退至离线加密库）：
+
+```bash
+# 初始化并连接任意主机
+xops init && xops ssh user@host
+
+# 预览并导入现有 ~/.ssh/config（不改动原文件，支持 --follow-includes）
+xops config import ~/.ssh/config --follow-includes --sync --plan
+xops config import ~/.ssh/config --follow-includes --sync
+
+# 列出托管节点、按别名登录、按标签并发执行
+xops hosts list
+xops ssh web-01
+xops exec --tags web --concurrency 5 --stream -- uptime
+
+# 启动交互式终端工作台
 xops tui
 ```
 
-> **从源码编译**（需 Go 1.26+，Makefile 原生支持 Linux、macOS 与 Windows）：
-> ```bash
-> git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
-> # Windows 下自动生成 bin/xops.exe；任意平台均可执行 make windows 交叉编译
-> ```
-
 ---
 
-## ✨ 为什么选择 XOps CLI？
+## 常用功能
 
-| 痛点场景 | XOps CLI 的解决方案 |
-| --- | --- |
-| **密码管理繁琐且不安全** | **验证一次，加密记住**：首次连接认证通过后，登录密码、私钥口令和 `sudo`/`su` 密码自动加密保存在本机 `~/.xops/credentials/`（亦支持系统原生 Keychain、`pass` 或自定义 helper），YAML 配置中绝不出现明文密码。 |
-| **异构环境与无 Bash 容器报错** | **零远端依赖 + 自动 Shell 探针**：默认 `server` 直通模式不依赖远端预装 Bash；首次添加/连接节点时复用同一 SSH 连接自动探测外层方言（`posix`/`fish`/`cmd`/`powershell`）与可用解释器（`bash`/`sh`/`zsh`/`fish`/`powershell`/`pwsh`/`cmd`），Alpine 与 Windows OpenSSH 开箱即用。 |
-| **交互式与批量运维割裂** | **从 1 台无缝扩展到 100 台**：同一套主机与凭据资产，既能用 `xops ssh`、`xops tui`、`xops sftp` 交互操作，也能用 `xops exec --tag web`、`xops scp --tag web` 并行批处理。 |
-| **轻量级部署无需重型编排** | **声明式 YAML Playbook**：内置 `shell`、`script`、`copy`、`template` 和幂等收敛步骤 `ensure`（`check` → `action` → 复查）；严格区分远程执行结果三态（`not_started` / `completed` / `unknown`），断连结果未知时绝不盲目重试。 |
-| **AI 自动化缺乏安全护栏** | **双模 AI 接入（MCP + Agent Skill）**：内置 MCP 服务端（支持 `stdio` 与局域网 Streamable `HTTP`），自带命令风险分析、交互式审批（Elicitation）、路径保护与操作审计；或直接安装 `xops-agent` Skill 让 AI 操作 CLI。 |
+### 终端工作台（`xops tui`）
 
----
+在一个终端界面中集中管理主机、查看监控与日志，无需远端 Agent：
 
-## 🛠️ 核心功能一览
+- **`1:主机`**：搜索过滤（`/`）、增改删节点、多选批量打标，按 `Enter` 直接进入交互式 SSH，退出后回到工作台。
+- **`2:指标`**：实时展示远端 CPU、内存、磁盘、负载与 Top 进程（支持按 CPU / 内存 / PID 排序与暂停）。
+- **`3:日志`**：按 `l` 追踪远端日志文件，或按 `c` 选择远端 Docker 容器查看日志流，支持搜索过滤和高亮。
+- 常用键位：`Ctrl+U` 解锁离线凭据库，大写 `L` 实时切换中英文界面，`?` 查看完整快捷键。
 
-### 1. 主机资产、自动探针与加密凭据
+详见 [终端工作台 (TUI)](docs/guide/tui.md)。
 
-XOps 将网络地址（**Host**）、认证身份（**Identity**）与连接节点（**Node**）解耦管理，同一 IP 可关联多个不同权限的账户：
+### SSH、隧道与文件传输
 
-```bash
-# 从 CSV 批量导入主机并打上 web 标签（默认验证 SSH 连接并自动探测保存远端 Shell 配置）
-xops host import hosts.csv --tag web
-
-# 手动添加单台主机
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --alias web-01 --tags web
-
-# 查看主机列表、标签，或诊断节点的远端 OS 与可用解释器
-xops host list
-xops host probe web-01
-xops host probe --all --save
-
-# 检查凭据存储健康状态
-xops credential store list
-xops credential doctor
-```
-
-- **先验证后入库**：`ssh`、`sftp`、`scp`、`exec` 首次连接新主机时，仅在 SSH 握手与认证成功后才保存节点；连接超时或密码错误不会留下垃圾记录。
-- **灵活的保存策略**：单次连接可加 `--remember never` 禁止记住密码，或在配置中设置 `credential.remember_prompted: ask | never`。离线添加或导入可使用 `--skip-verify`（或 `--no-probe` 跳过 Shell 探针）。
-- 详见：[主机与身份](docs/guide/hosts.md) · [凭据存储](docs/guide/credentials.md) · [离线凭据库](docs/guide/offline-store.md) · [凭据迁移](docs/guide/migration.md)
-
-### 2. 增强型 SSH、提权与交互式 SFTP
+支持 OpenSSH 常用短参数与可读长别名（如 `--port`、`--jump`、`--identity`）。提权必须显式传入 `--priv` / `--sudo` / `--su` / `--doas`，不会隐式触发：
 
 ```bash
-# 通过别名快速登录，或以其他用户连接同一台主机（自动复用 Host 并隔离凭据）
-xops ssh web-01
-xops ssh audit@web-01
+# 显式提权与 Windows PowerShell 执行
+xops exec --sudo web-01 -- systemctl status nginx
+xops exec --dialect powershell --interpreter pwsh win-01 -- 'Get-Process | Select-Object -First 5'
 
-# 跳板机穿透（支持多级 ProxyJump、直连 IP/FQDN 或已保存的节点别名）
-xops ssh -J bastion.example.com -i ~/.ssh/id_rsa root@192.0.2.13
+# 本地端口转发、动态 SOCKS5 代理与后台 ControlMaster 复用
+xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel dynamic web-01 127.0.0.1:1080
+xops mux start -f -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
+xops mux check -S /tmp/xops-mux-web01.sock web-01
 
-# 免开放 root SSH 登录：普通用户连接后自动完成 sudo / sudo-rs / su 提权握手
-xops ssh --sudo web-01
-xops exec -x --sudo web-01 id
-
-# 端口转发与 SOCKS5 动态代理（内置智能心跳保活与断线自动清理）
-xops ssh -L 8080:127.0.0.1:80 -D 1080 -N web-01
-
-# 交互式 SFTP 终端（支持 Tab 跨页路径补全、Ctrl+R 历史搜索、当前远端目录下 exec 命令）
+# 并行断点续传 SCP、远端文件原子修补与交互式 SFTP Shell
+xops scp -r --resume --concurrency 4 ./dist web-01:/srv/app/
+xops sftp patch --old "debug=true" --new "debug=false" web-01 /srv/app/app.ini
 xops sftp web-01
 ```
 
-- 详见：[SSH 与提权](docs/guide/ssh.md) · [SFTP 与文件传输](docs/guide/sftp.md) · [终端管理界面 (TUI)](docs/guide/tui.md)
+详见 [SSH、隧道与多路复用](docs/guide/ssh.md) · [命令执行与批量并发](docs/guide/exec.md) · [SFTP 与 SCP 文件传输](docs/guide/sftp.md)。
 
-### 3. 并行批量执行与 YAML Playbook
+### 主机资产与凭据管理
 
-```bash
-# 对 web 标签组的所有主机并行执行命令（排除维护节点）
-xops exec --tag web --exclude web-maint-01 -c "uptime"
-
-# 并发分发并执行本地脚本（并发度 5）
-xops exec --tag web --shell ./setup.sh --task 5
-
-# 批量分发配置文件到目标服务器群
-xops scp --tag web ./config.conf /etc/app/
-```
-
-使用 YAML 编写声明式 Playbook（`deploy.yaml`），实现幂等部署：
-
-```yaml
-name: deploy-web
-targets:
-  tags: [web]
-settings:
-  concurrency: 2
-  on_error: stop # 可选 stop | abort_all | continue
-vars:
-  app_port: "8080"
-steps:
-  - name: "确保 nginx 已安装"
-    ensure:
-      check: "nginx -v"
-      action: "apt-get update && apt-get install -y nginx"
-    sudo: true
-
-  - name: "渲染并分发配置"
-    template:
-      src: "./nginx.conf.tmpl"
-      dest: "/etc/nginx/nginx.conf"
-    sudo: true
-
-  - name: "启动 nginx 服务"
-    shell: "systemctl restart nginx"
-    sudo: true
-```
+资产按 Host、Identity、Profile、Node 拆分，跳板链、标签和提权方式可抽成 Profile 复用；密码和私钥口令统一存入凭据库，不写入 YAML 或命令行参数：
 
 ```bash
-# 预览执行计划（Dry Run）与正式运行
-xops play deploy.yaml --dry-run
-xops play deploy.yaml --var app_port=8081 --limit web-01
+# 交互录入凭据并设为默认身份
+xops creds enroll-key --id id-deploy --user deploy --key-path ~/.ssh/id_ed25519
+xops hosts default-identity id-deploy
+
+# 定义复用模板并添加节点
+xops hosts profile add --id prod-bastion --jump bastion --privilege sudo --tag prod
+xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
+
+# 并发探测连通性与运行只读健康检查
+xops hosts probe web-01 web-02
+xops doctor && xops creds doctor
 ```
 
-- 详见：[命令执行](docs/guide/exec.md) · [Playbook 与自动化](docs/guide/automation.md)
+无头服务器或容器环境可直接执行 `xops init --store offline` 一步初始化配置与离线加密库。详见 [主机资产与配置同步](docs/guide/hosts.md) · [凭据路由与密钥管理](docs/guide/credentials.md) · [离线加密凭据库](docs/guide/offline-store.md) · [极简配置示例](config.minimal.yaml)。
 
-### 4. AI 接入：MCP 服务端 & Agent Skill
+### Playbook、安全策略与审计
 
-XOps 提供两种互补的 AI 接入方式，适配不同客户端：
-
-#### 方式 A：内置 MCP 服务端（Claude Desktop / Cursor / Codex / Antigravity）
+支持以 YAML 编写声明式部署与巡检流程（`ensure` / `template` / `copy` / `shell` / `script`），提供离线校验、分级策略档与本地 `audit.jsonl` 审计日志：
 
 ```bash
-# 本地 stdio 模式启动（提供节点查询、命令执行、SFTP 文件读写与 -L/-R SSH 隧道工具）
-xops mcp serve
+# 生成模板、离线校验并并发运行
+xops playbook init deploy.yaml
+xops playbook validate deploy.yaml
+xops playbook run deploy.yaml --var app_port=8081 --concurrency 2
 
-# 局域网 Streamable HTTP 模式启动（支持 Bearer Token 认证与 10 GiB 级流式文件上下传）
-xops mcp serve --transport http --listen 0.0.0.0:8080 \
-  --public-url http://192.168.1.10:8080 --token-file ~/.xops/mcp.token
+# 查看安全策略档、审计日志与预览白名单修复
+xops help policy
+xops audit tail --limit 20
+xops doctor --fix --dry-run
 ```
 
-在 `claude_desktop_config.json` 中接入：
+详见 [Playbook、护栏与审计](docs/guide/automation.md) · [示例 Playbook](examples/playbooks/deploy-web.yaml)。
+
+---
+
+## MCP 服务端
+
+`xops mcp serve` 提供内置 MCP 服务端，可接入 Claude Desktop、Cursor、Codex、Antigravity 等客户端。
+
+### 客户端配置（`stdio`）
+
+默认使用 `~/.xops/transfers` 与 `~/.xops/artifacts` 作为本地沙箱目录：
 
 ```json
 {
   "mcpServers": {
     "xops": {
-      "command": "/usr/local/bin/xops",
+      "command": "xops",
       "args": ["mcp", "serve"]
     }
   }
 }
 ```
 
-- **内置安全护栏（Guardrail）**：自动评估命令与路径风险，高风险操作触发客户端交互式审批表单，审批期间若目标配置被篡改则自动废止许可，并完整记录审计日志。
-- 详见：[MCP HTTP 与文件传输](docs/guide/mcp-http.md) · [MCP SSH 隧道](docs/guide/mcp-tunnels.md)
+<details>
+<summary>Codex 配置、Streamable HTTP 模式与自定义工具集</summary>
 
-#### 方式 B：`xops-agent` Skill（让 AI 直接在终端操作 CLI）
+**Codex（`~/.codex/config.toml`）**：
 
-无需启动 MCP 服务，一行命令为支持 Skill 的 Agent 安装 [`xops-agent`](skills/xops-agent/SKILL.md) 操作规范：
-
-```bash
-npx skills add https://github.com/wentf9/xops-cli --skill xops-agent
+```toml
+[mcp_servers.xops]
+command = "xops"
+args = ["mcp", "serve"]
 ```
 
-手工安装可直接复制 `skills/xops-agent/` 目录（保留 `SKILL.md` 与 `references/`）。详见 [Agent Skill 指南](docs/guide/agent-skill.md)。
+**Streamable HTTP（默认监听 `127.0.0.1:8080`，支持 Bearer 鉴权与最高 10 GiB 流式传输）**：
+
+```bash
+xops mcp serve --transport http --listen 127.0.0.1:8080 \
+  --token-ref offline/mcp-token \
+  --transfer-root ~/.xops/transfers
+```
+
+**调整启用的工具**：
+
+```bash
+# 默认仅启用 6 个无头核心工具（core）；需要 gui 时传 --tools all
+xops mcp serve --tools all
+
+# 或仅暴露最小子集（也可在 config.yaml 中通过 mcp.enabled_tools 持久化）
+xops mcp serve --tools nodes,terminal_exec,file
+```
+
+</details>
+
+### 内置工具
+
+共提供 7 个工具。为减少无头运维场景的上下文开销，默认启用 `core` 预设（前 6 个），`gui` 按需开启：
+
+| 工具 | 默认启用 | 说明 |
+| --- | :---: | --- |
+| `nodes` | 是 | 查询与管理主机/身份/模板/节点、解析连接计划、只读诊断与内联导入 |
+| `terminal_exec` | 是 | 单机/批量并发执行、显式提权、Shell 探测与折叠输出回读 |
+| `terminal_session` | 是 | 跨请求持久 PTY 会话（打开、读写、缩放、发信号、列表、关闭） |
+| `file` | 是 | 远端 SFTP 原子读写、行切片查看、锚定补丁（`patch`）与目录操作 |
+| `transfer` | 是 | 沙箱内一次性上传/下载，以及最高 10 GiB 可断点续传流式传输 |
+| `tunnel` | 是 | SSH 端口/Unix/TUN 隧道转发与 ControlMaster 复用（支持 TTL 自动清理） |
+| `gui` | 否 | 远端 POSIX GUI 操作、截图与受管 X11/VNC 会话（`--tools all` 或 `--tools core,gui` 开启） |
+
+### 安全边界
+
+- 本地文件读写限制在 `--transfer-root` 与 `--artifact-root` 沙箱目录内，禁止跟随符号链接。
+- 凭据库强制只读；`config.yaml` 中配置的 SSH 私钥在启动时冻结为只读白名单并校验属主权限，运行期新增私钥需重启生效。
+- 默认启用 `strict_agent` 策略，高危操作经 MCP `elicitation/create` 交由人工确认；客户端不支持审批时直接拒绝，无模型可自签的审批参数。
+- 所有操作同步写入 `~/.xops/audit.jsonl`，审计写入失败即熔断停止。
+
+<details>
+<summary>终端型 AI 直接调用 CLI</summary>
+
+具备终端能力的助手可通过 `xops <command> --help`（不读写磁盘）查询参数，并配合 `--policy strict_agent --json` 执行只读命令：
+
+```bash
+xops version --json
+xops hosts list --policy strict_agent --json
+xops sftp stat --policy strict_agent --json web-01 /etc/hostname
+```
+
+在 `--policy strict_agent --json` 下，只读查询直接返回英文 JSON；涉及远端执行或写入的操作因无法打开终端审批，会失败关闭并返回 `error_code: "approval_required"`（退出码 `255`）。详见 [AI 集成与安全边界概览](docs/guide/agent-skill.md)。
+
+</details>
 
 ---
 
-## 📄 开源协议
+## 常用选项
 
-本项目基于 [MIT License](LICENSE) 开源。如果 XOps CLI 帮到了你的日常运维或 AI 工作流，欢迎点亮一颗 **Star ⭐** 支持项目发展！
+- **语言与色彩**：`--lang zh|en`（或 `XOPS_LANG`）与 `--color auto|always|never`（兼容 `NO_COLOR`/`FORCE_COLOR`）均仅当次生效，不写入配置；TUI 内按大写 `L` 可实时切换中英文。
+- **结构化输出**：非交互命令普遍支持 `--json`。无论界面语言为何，`--json` 字段名、`error_code`、MCP 与审计日志始终为规范英文且不含 ANSI 转义码。
+- **离线帮助**：`xops <command> --help` 与 `xops help policy` 不触盘、不联网。
+
+---
+
+## 文档
+
+| 主题 | 文档 |
+| --- | --- |
+| 安装与初始化 | [安装与快速开始](docs/guide/getting-started.md) · [极简配置示例](config.minimal.yaml) · [完整配置示例](config.example.yaml) |
+| 主机资产与导入 | [主机资产、复用模板与配置同步](docs/guide/hosts.md) · [配置参考](docs/reference/config.md) |
+| 凭据与密钥 | [凭据路由与密钥管理](docs/guide/credentials.md) · [离线加密凭据库 (AEAD)](docs/guide/offline-store.md) |
+| SSH、执行与传输 | [SSH、隧道与多路复用](docs/guide/ssh.md) · [命令执行与批量并发](docs/guide/exec.md) · [SFTP 与 SCP 传输](docs/guide/sftp.md) |
+| 终端工作台 | [终端工作台 (TUI)](docs/guide/tui.md) |
+| 编排与审计 | [Playbook、护栏与审计](docs/guide/automation.md) · [示例 Playbook](examples/playbooks/deploy-web.yaml) |
+| MCP 与 AI 接入 | [MCP 服务与 HTTP 流式传输](docs/guide/mcp-http.md) · [MCP 隧道工具](docs/guide/mcp-tunnels.md) · [MCP 协议参考](docs/reference/mcp.md) · [AI 集成概览](docs/guide/agent-skill.md) |
+| 命令参考与排障 | [CLI 命令参考](docs/reference/index.md) · [故障排查手册](docs/troubleshooting/index.md) |
+
+---
+
+## 升级与开源协议
+
+- **从 `v0.16.0` 及更早版本升级至 `v0.17.0+`**：见 [旧版升级迁移指南](docs/guide/migration.md)（含 `xops-migrate` 迁移步骤，各版本变更见 [GitHub Releases](https://github.com/wentf9/xops-cli/releases)）。
+- **清理旧版 Agent Skill**：`v0.17.0` 已移除仓库内置的 `skills/xops-agent/`，若此前安装过旧版 `xops-agent` Skill，升级后请卸载或删除（详见 [AI 集成与安全边界概览](docs/guide/agent-skill.md)）。
+- **开源协议**：[MIT License](LICENSE)。

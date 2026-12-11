@@ -1,74 +1,72 @@
-# Agent Skill 与功能概览
+# AI 集成与安全边界概览
 
-`xops-agent` 将 XOps CLI 的操作规范提供给支持 Skill 的 AI 助手（如 Claude Code、Codex、Cursor 等）。助手读取技能说明后，直接在自身的命令执行环境中运行 `xops` 命令并检查输出。
+XOps 为 AI 助手提供两种自描述的接入方式。所有工具契约由运行时 JSON Schema、CLI `--help` 和失败关闭安全门控直接强制，无需维护易过期的离线提示词文件。
 
-它与 MCP 服务是两套独立体系，使用 Skill 时无需启动 `xops mcp serve` 或注册 MCP 工具。
+> **旧版 Agent Skill（`xops-agent`）已移除：升级后请删除已安装的 Skill 文件**
+>
+> 自 **`v0.17.0`** 起，XOps 已移除仓库内置的 `skills/xops-agent/` 文件（`SKILL.md` 与 `references/`）。如果你曾在 `v0.16.0` 及更早版本中通过 `npx skills add https://github.com/wentf9/xops-cli --skill xops-agent` 安装过旧版 Skill，或手工将 `skills/xops-agent/` 复制到 AI 客户端（Claude Code、Codex、Cursor、Antigravity 等）的全局或项目技能目录，升级后请卸载或彻底删除这些旧文件（例如执行 `npx skills remove xops-agent`，并删除手工复制的 `xops-agent/` 目录），避免过时的命令说明误导 AI 助手。更多升级清理步骤见 [从旧版升级迁移](./migration)。
 
-## 快速安装与使用
+1. **内置 MCP 服务端（`xops mcp serve`）**：适用于 Claude Desktop、Cursor、Codex、Antigravity 等原生 MCP 客户端。通过 `tools/list` 暴露工具的 JSON Schema：服务端共提供 7 个工具，默认启用 6 个无头核心工具（`core`），`gui` 通过 `--tools` 或 `mcp.enabled_tools` 按需启用。默认运行在 `strict_agent` 策略档与本地目录沙箱下。
+2. **自描述 CLI（`xops <command> --help` + `--json` + `--policy`）**：适用于具备终端能力的 AI 助手。通过零触盘的 `--help` 查询实时参数，并解析结构化 JSON 输出（`ok`、`exit_code`、`error_code`、`do_not_retry`、`reference_conflict`）。
 
-先在 AI 助手所在的命令环境中[安装 XOps](./getting-started)，准备好 SSH 配置、可信主机密钥与可访问的凭据，然后安装 Skill：
+## 1. 快速接入示例
 
-```bash
-npx skills add https://github.com/wentf9/xops-cli --skill xops-agent
+### 方式 A：接入 MCP 客户端（`stdio`）
+
+```json
+{
+  "mcpServers": {
+    "xops": {
+      "command": "xops",
+      "args": ["mcp", "serve", "--transfer-root", "/path/to/xops-transfers"]
+    }
+  }
+}
 ```
 
-若手动安装，将仓库中完整的 [`skills/xops-agent/`](https://github.com/wentf9/xops-cli/tree/master/skills/xops-agent) 目录复制到客户端的技能目录（保留 `SKILL.md` 和 `references/` 子目录；更新仓库源码不会自动同步其他位置已安装的副本）。
+> 更多客户端配置（含 Codex TOML 与 Streamable HTTP 模式）详见 [MCP 服务与 HTTP 流式传输](./mcp-http)。
 
-安装后可直接用自然语言向助手下达任务，例如：
-- “用 xops-agent 检查 `web` 标签所有主机的磁盘占用，列出失败节点。”
-- “读取 `web-01` 的应用配置，修改端口并验证文件内容。”
-- “将本地 `assets` 目录分发到 `web` 标签主机，已有文件不要覆盖。”
-- “通过 `web-01` 转发远端 3000 端口，验证网页后关闭隧道。”
-- “把这组部署步骤整理成 Playbook，先用 `--dry-run` 预览目标和执行顺序。”
+### 方式 B：终端类 AI 助手直接调用 CLI
 
-**Skill 内部参考文件（按需加载）**：
+```bash
+# 查看可用命令与策略边界（不写磁盘）
+xops exec --help
+xops help policy
 
-| 文件 | 内容 |
-| --- | --- |
-| `references/inventory.md` | 主机、身份、标签、凭据和离线加密库维护 |
-| `references/execution.md` | 单机/批量执行、脚本、Playbook与交互终端 |
-| `references/files.md` | 读写文件、目录操作、SCP/SFTP 与传输校验 |
-| `references/networking.md` | 隧道进程管理与网络连接 |
+# 在 strict_agent + --json 下执行只读查询
+xops hosts list --policy strict_agent --json
+xops sftp stat --policy strict_agent --json web-01 /etc/hostname
+```
 
-## CLI 功能总览
+> 在 `--policy strict_agent --json` 下，只读查询直接返回 JSON 结果；涉及远端命令执行或文件写入的操作因无法打开终端审批，会失败关闭并返回 `error_code: "approval_required"`（退出码 `255`）。
 
-| 功能领域 | CLI 入口 | Skill 中的常用操作 |
+## 2. MCP 服务与直接 CLI 对比
+
+| 维度 | 内置 MCP 服务端（`xops mcp`） | 直接调用 CLI（`xops --json`） |
 | --- | --- | --- |
-| 初始化与 OpenSSH 导入 | `init` | 检查现有配置，按需初始化或导入 `~/.ssh/config` |
-| 主机、身份、别名与标签 | `host`、`identity` | 查询节点、CSV 批量导入、增删改资产、维护标签 |
-| 凭据与离线加密库 | `credential`、`identity credential` | 检查存储状态、配置凭据，按需执行迁移、轮换、恢复和清理 |
-| SSH 连接与提权 | `ssh`、`exec --sudo` | 指定身份、端口、ProxyJump；按需申请终端或 `sudo`/`su` 提权 |
-| 单机与批量命令 | `exec` | 按主机/标签/列表文件选择目标，控制并发数，检查逐主机输出 |
-| 文件读写与目录操作 | `exec`、批处理 `sftp` | 有界读取、写入/追加、列目录、创建、复制、移动和删除 |
-| 文件与目录传输 | `scp`、`sftp` | 上传、下载、远端中转、按标签分发，选择覆盖策略并校验结果 |
-| SSH 隧道与代理 | `ssh -L/-R/-D -N` | 管理转发进程或会话、检查监听与目标服务、停止并验证端口释放 |
-| 声明式任务编排 | `play` | 组合 `shell`、`script`、`copy`、`ensure`、`template`，先预览再执行 |
-| 终端管理界面 | `tui` | 终端可视化管理、SSH 会话与实时系统监控 |
-| 服务管理与命令发现 | `mcp serve/recover`、`version`、`help`、`completion` | 按明确任务管理 MCP 服务或查看命令帮助 |
+| 契约发现 | 原生 MCP `tools/list` JSON Schema（共 7 个工具，默认启用 6 个 `core` 无头工具，`gui` 通过 `--tools` / `mcp.enabled_tools` 按需开启） | `xops <command> --help`（零磁盘读写） |
+| 默认安全策略档 | `strict_agent`（风险审批 + `audit.jsonl` 终态写失败即不可逆熔断） | 默认 `direct_operator`；自动化可显式传 `--policy strict_agent` 或 `--policy strict_operator` |
+| 本地文件沙箱 | 禁止任意读取宿主机文件；常规本地读写仅限 `--transfer-root` 与 `--artifact-root`；强校验 `key_file`、已配置 SSH 私钥与 `token_file` 均位于沙箱外 | 继承当前用户 CLI 文件权限（下载与递归上传仍受本地沙箱与软链策略约束） |
+| 人工审批通道 | 不访问宿主机终端；高危审批仅经受信任 MCP `elicitation/create` 双向通道交由人类确认，客户端不支持时直接拒绝 | `--policy strict_operator` / `strict_agent` 审批需要真实控制终端 TTY，非 TTY 或开启 `--json` 时直接拒绝 |
+| 私钥与凭据 | 启动前已在 `config.yaml` 中配置的私钥进入**启动期冻结的只读白名单**，校验仅属主可读与非软链后读取无密私钥、Vault 绑定加密私钥与证书；未绑定口令的加密私钥可配合 `ssh-agent`；全部 Vault 强制 `read_only: true` 且不连接 CLI 解锁代理，支持 `offline_aead`（`key_file` 默认 `5m` 空闲自动锁，或启动期一次性 `passphrase` 只读解锁且进程级 `UnlockIdleTTL=0`）、`os_keychain` 与 `external_helper`；HTTP 支持内置 Bearer Token（含从口令库读取 `--token-ref`） | 可直接读取本地私钥文件，或使用 `ssh-agent` / Vault |
+| 持久化长会话 | 托管 PTY（`terminal_session`）、10 GiB 可断点续传流式传输（`transfer`）、隧道/复用（`tunnel`）与按需启用的 GUI（`gui`） | 单次 `exec`/`scp`/`sftp`/`playbook` 及独立进程运行的 `tunnel`/`mux` |
+| 审计日志 | 同步写入 `~/.xops/audit.jsonl`，支持启动期崩溃对账 | 同源安全门控同步写入 `~/.xops/audit.jsonl` |
 
-> 注意：`host import --template` 仅导出空白 CSV 模板，而非导出已有主机清单。完整选项以[命令参考](../reference/)和 `xops <command> --help` 为准。
+## 3. AI 自动化核心安全契约
 
-## 执行语义与操作边界
+以下规则由 XOps 运行时直接强制执行：
 
-- **普通命令默认直通（`server`）**：命令直接发给远端默认 SSH Shell，不再隐式包装 `bash -l -c`。请按远端实际 Shell 编写语法（Windows 节点无需为了默认命令额外安装 Bash）。
-- **显式解释器与配置继承**：全局、节点、Playbook `settings.execution` 和步骤均可配置 `execution`。显式使用 `bash`、`sh`、`zsh`、`fish`、`powershell`、`pwsh` 或 `cmd` 时，需搭配描述**远端外层 Shell** 的 `launch_dialect`；`--no-login` 仅保留非登录 Bash 兼容语义。
-- **脚本与按需探测**：本地脚本需要明确的解释器与已知启动方言（白名单 `sh`/`bash`/`zsh`/`fish` shebang 仅选择解释器，不能单独证明外层方言为 POSIX；无可靠解释器或含 UTF-8 BOM 的脚本会在执行前拒绝）。Playbook 无 shebang 的 `script`/`ensure` 以及 SFTP 带非空 `cwd` 的 `exec` 会对未指定的执行环境按需探测并缓存于连接内存；显式解释器（含 `server`）不会被替换（已知 `server/cmd` 的 SFTP `exec` 使用临时 CMD 适配器继承 `cwd`，其余显式 `server` 配置拒绝非空 `cwd`）。
-- **入口组合与参数支持**：`exec` 的命令行显式解释器参数（`--interpreter`、`--launch-dialect`、`--login-shell`）可与 `--shell`（脚本）、`--sudo`、`--stream` 或 `--out-dir` 组合（脚本与提权支持 `bash`/`sh`/`zsh`/`fish`）；`ssh` 的命令行显式执行参数跨 Linux、macOS 与 Windows 统一按宿主 I/O 能力检查并执行。`host add` 与 `host import` 支持录入阶段的 `--interpreter`、`--launch-dialect` 及 `--probe`/`--no-probe`。
-- **本地环境与路径注意**：本地文件路径和监听端口均位于**运行 `xops` 的机器**（若 Agent 运行在容器或远程沙箱中，不等同于用户桌面）。交互与批处理 SFTP 均支持单双引号及反斜杠转义，含空格的路径可直接使用引号包裹或 `\ ` 转义。
+1. **稳定的规范英文机器契约**：使用 `--json` 解析确定性字段（`error_code`、`do_not_retry`、`reference_conflict`）。无论界面语言（`--lang` / `XOPS_LANG`）如何设置，`--json` 字段名、`error_code`、`doctor --json` 与 `config import --json` 诊断字段，以及全部 7 个 MCP 工具定义、`elicitation/create` 审批提示与 JSON-RPC 响应恒为**规范英文**。
+2. **显式策略档、零自签审批与防误操作护栏**：
+   - 高风险或无人值守场景应使用 `--policy strict_agent` 或 `--policy strict_operator`。审批只信任真实终端 TTY（CLI）或服务端发起的 `elicitation/create`（MCP），不存在任何模型可自签的审批参数。
+   - `policy.guardrail.blocked_patterns` 是基于原始命令字符串的 UTF-8 Glob **防误操作护栏**（全策略档命中即拒绝且不可审批），并非不可绕过的 Shell 语义沙箱（引号拼接、脚本编码或子进程间接执行均可绕过纯文本匹配）。实际安全边界由 `strict_agent` 人工审批、审计熔断与远端 OS 最小权限共同保证。
+3. **显式提权与显式覆写**：CLI 不会隐式继承节点的 `privilege` 配置，必须显式传入 `--priv`、`--sudo`、`--su` 或 `--doas`。非交互 CLI（`--json`、非 TTY、批量执行）与 MCP 默认拒绝覆盖已有文件（返回 `already_exists`），须显式传入 `-f`/`--force`、`overwrite: true` 或乐观锁 `expected_anchor`。
+4. **严禁盲目重试不确定结果**：遇到 `outcome_unknown`（`do_not_retry: true`）或 Vault `uncertain_durability` 时，先通过只读查询与 `xops audit tail --json`、`xops creds doctor --json` 核验实际状态，不要盲目重放写操作或删除凭据。
+5. **响应熔断停机并先预览后修改**：收到 `engine_halted` 时立即停止后续操作，检查审计日志磁盘空间与权限并执行 `xops audit reconcile --json`。执行配置修复或版本迁移前，先运行 `xops doctor --fix --dry-run --json` 或 `xops-migrate plan --json` 预览变更。
 
-## MCP 工具与 CLI 命令对照
+## 相关文档
 
-Skill 实际执行右侧的 CLI 命令，不经过 MCP 服务端：
-
-| MCP 工具 | 对应 CLI 工作流 |
-| --- | --- |
-| `nodes` | `xops host list`（可加 `--tag`） |
-| `terminal`（`session: "once"`） | `xops exec --host NODE -c COMMAND`（可加 `--sudo`）；目录操作同样通过 `exec` 调用目标系统命令 |
-| `terminal`（命名持久会话） | 无直接对应；CLI 每次 `exec` 都是独立会话，需要时用 `xops ssh` 交互终端 |
-| `file`（`read`/`write`/`patch`/`stat`） | 通过 `exec` 调用目标系统读取/写入命令，或批处理 `sftp`；大文件或二进制文件用 `scp` |
-| `gui` | 无 CLI 对应 |
-| stdio `transfer`（`push`/`pull`） | `xops scp` 上传/下载文件与目录，或使用批处理 `sftp` |
-| HTTP `transfer`（`prepare_push`/`prepare_pull`/`status`/`cancel`） | 直接运行 `xops scp`，检查进程退出码与目标文件；取消时终止当前进程 |
-| stdio `tunnel`（`create`/`list`/`status`/`stop`） | `xops ssh -L/-R -N`（CLI 另支持 `-D` SOCKS5；通过进程/会话管理启停） |
-
-> **生命周期与授权差异**：CLI 不生成 MCP 传输任务 ID、隧道 ID 或 TTL，也没有 `xops tunnel list` 命令；终止 CLI 传输进程不会回滚已写入的数据。Skill 调用 CLI 时遵循 Agent 自身的命令执行授权机制，当目标、覆盖范围或端口暴露范围不明确时应先向用户确认。
+- [MCP 服务与 HTTP 流式传输](./mcp-http)
+- [MCP 隧道与多路复用工具](./mcp-tunnels)
+- [MCP 协议参考](../reference/mcp)
+- [CLI 命令参考](../reference/)

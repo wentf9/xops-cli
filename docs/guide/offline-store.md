@@ -1,85 +1,171 @@
-# 离线凭据库
+# 离线加密凭据库（`offline_aead`）
 
-内置离线凭据库（`encrypted-file`）将凭据加密保存在本机，支持 Linux、Windows 和 macOS 的 amd64/arm64 平台。新安装默认使用名为 `file` 的离线库，并通过独立密钥文件（`credentials.key`）解锁。默认保存策略见[凭据存储](./credentials)。
+XOps 内置的离线加密凭据库（`kind: offline_aead`）适用于无桌面钥匙串的 Linux 服务器、容器、FreeBSD、便携工作站与高审计合规环境。它采用版本化 **v2 存储格式（`format_version: 2`）**，所有读写均在受限目录内配合旁路文件锁原子完成。
 
-## 初始化与日常检查
+## 加密架构与解锁模式
 
-默认 `key-file` 模式在首次保存凭据时自动初始化。你也可以对已配置但尚未创建的离线库手动执行探测与初始化：
+### 主密钥派生（KEK）解锁模式
 
-```bash
-# 检查目标目录是否支持文件锁、原子替换与同步（不读写凭据）
-xops credential store probe file
+- **`unlock: passphrase`（默认）**：使用 **Argon2id**（生产默认参数：`time = 3`、`memory = 64 MiB`、`threads = 1`，16 字节随机盐，派生 32 字节 KEK）。生产二进制通过独立自重入子进程 **`--kdf-helper`** 隔离执行 Argon2id，避免大块 KDF 工作内存滞留在主进程堆中。CLI 交互模式通过同 UID 本地解锁代理跨命令复用会话，持久运行的 MCP 支持启动期一次性只读解锁。
+- **`unlock: key_file`（无头密钥文件模式）**：校验 32 字节密钥文件（如 `~/.xops/vault.key`）为普通文件（非软链）且仅属主可读（Unix `0600`，Windows 仅当前用户 ACL），使用 **HKDF-SHA-256**（32 字节盐，元数据记录 `kdf: "hkdf-sha256"`）派生 32 字节 KEK，适用于无 TTY 脚本与只读 MCP 服务。密钥文件严禁存放在 MCP 沙箱（`transfer_root` / `artifact_root`）内。
 
-# 手动初始化离线库（父目录须已存在）
-xops credential store init file
+### 信封加密与条目保护
 
-# 查看离线库元数据，或使用密钥/主口令验证元数据完整性
-xops credential store inspect file
-xops credential store inspect file --verify
+- **DEK 包装**：初始化时生成 32 字节随机数据加密密钥（DEK），使用 KEK 经 **XChaCha20-Poly1305 AEAD**（24 字节随机 Nonce + AAD `xops-vault-v2:dek`）封装并写入 `vault.meta.json`。
+- **条目级 AEAD 与写后回读校验**：每条密文使用独立 24 字节随机 Nonce 与域分离 AAD 加密，防止跨条目或跨世代密文替换：
+  - 初始世代（`generation == 0`）：`xops-vault-v2:item:<store>/<item>`
+  - `reencrypt` 轮换后（`generation >= 1`）：`xops-vault-v2:item:gen-<N>:<store>/<item>`
+
+  每次写入后立即从磁盘回读解密并以常量时间比对，校验失败即回滚。
+
+## 目录结构
+
+默认位于 `~/.xops/vault/`（可通过 `vault.stores.<name>.path` 自定义），目录权限为 `0700`，文件权限为 `0600`（Windows 为仅当前用户 ACL）：
+
+```text
+~/.xops/
+├── vault.key                   # 可选：unlock: key_file 的 32 字节仅属主可读密钥文件（须位于 MCP 沙箱外）
+├── run/
+│   └── va.sock                 # 运行期：CLI passphrase 同 UID 本地解锁代理套接字（锁定/空闲后自动清理；MCP 不连接）
+└── vault/
+    ├── vault.meta.json         # 元数据：format_version、kdf、kdf_time、kdf_memory_kib、kdf_threads、salt_b64、wrap_nonce_b64、wrapped_dek_b64、stores、generation、dek_key_id
+    ├── vault.meta.json.lock    # 旁路文件锁（兼容 Windows 文件锁语义）
+    └── items/                  # generation == 0 条目目录（reencrypt 后切换至 items-gen-<N>/）
+        ├── <sha256>.enc        # 单条密文 JSON：format_version、ref、nonce_b64、ciphertext_b64
+        └── <sha256>.enc.lock   # 条目级可复用旁路锁
 ```
 
-- **`probe` 说明**：使用临时目录检验文件系统能力，不读写任何凭据；通过探测不代表发生物理断电时一定不丢数据，请使用可靠存储介质并定期备份。
-- **密钥文件规则**：`init` 在密钥文件不存在时会生成 32 字节随机密钥（权限 `0600`），若已有合规密钥文件则直接复用。密钥文件必须位于离线库目录之外，不能使用符号链接；Unix 下须归属当前用户或 `root`，权限为 `0400` 或 `0600`。
-- **只读安全保证**：`inspect`（含 `--verify`）、普通读取和解锁均不会初始化新库，也不会为已有库生成替代密钥。
+条目文件名采用 `hex(SHA-256(store + "\x00" + item)) + ".enc"`，避免 Windows NTFS 与 macOS APFS 大小写不敏感碰撞及路径过长问题；密文内部载荷与 AEAD AAD 仍严格绑定区分大小写的 `store/item` 引用。
 
-## 使用主口令模式（`unlock: prompt`）
+## 配置、初始化与日常使用
 
-如果希望每次使用前手动输入主口令解锁，可在 `credential.stores` 中配置 `unlock: prompt`：
+### 配置示例（`~/.xops/config.yaml`）
 
 ```yaml
-credential:
+vault:
   default_store: offline
   stores:
     offline:
-      type: encrypted-file
-      path: credentials-offline
-      unlock: prompt
-      unlock_idle_ttl: 5m
+      kind: offline_aead
+      path: ~/.xops/vault
+      unlock: key_file          # passphrase（默认）| key_file
+      key_file: ~/.xops/vault.key
+      unlock_idle_ttl: 10m      # 空闲自动锁库 TTL（默认 15m；MCP 下 passphrase 为 0，key_file 默认 5m）
+      read_only: false
+      non_interactive: false
+      prompt_timeout: 2m        # 交互口令超时（默认 2m）
+      unlock_timeout: 30s       # 解锁超时（默认 30s）
 ```
 
-然后初始化该库并按隐藏提示输入两次主口令（至少 12 个字符，切勿将主口令写入命令行参数或环境变量）：
+**`key_file` 模式准备方式**：
+
+- **首次初始化默认离线库**：运行 `xops init --store offline --unlock key_file`（或在交互式 `xops init` 中选择 `[2] key_file`），XOps 会自动生成 32 字节仅属主可读的 `~/.xops/vault.key`、完成建库并写入 `config.yaml`。
+- **在已有 `config.yaml` 中新增自定义 `key_file` 库**：运行 `xops creds init --store <custom>` 前需先手工生成密钥文件（Linux/macOS 示例）：
+
+  ```bash
+  umask 077 && head -c 32 /dev/urandom > ~/.xops/custom-vault.key && chmod 600 ~/.xops/custom-vault.key
+  ```
+
+- **将已有 `passphrase` 库切换为 `key_file`**：直接运行 `xops creds rewrap --mode key_file`，不要提前创建同名密钥文件。`rewrap` 会自动生成新密钥文件，若目标路径已存在则报错退出。
+
+### 初始化与状态管理
+
+- 首次建立 `config.yaml` 与默认离线库请直接运行 `xops init`（或 `xops init --store offline`），无需再单独运行 `creds init`。
+- `xops creds init --store <custom>` 仅用于初始化已有 `config.yaml` 中额外声明的自定义离线库。
+- 桌面环境下若 `vault.default_store` 为 `os_keychain`，管理离线库生命周期（`status`、`init`、`unlock`、`lock`）须显式传入 `--store <name>`。
 
 ```bash
-xops credential store init offline
+# 首次初始化配置与默认离线库（交互选择 passphrase / key_file，或传 --unlock key_file）
+xops init --store offline
+
+# 初始化已有 config.yaml 中额外声明的离线库（passphrase 交互输入；key_file 无头读取密钥文件）
+xops creds init --store corp_offline
+
+# 查看单个离线库状态（JSON state 为小写 uninitialized | locked | unlocked；key_file 锁态在人类输出中显示待机自动解锁）
+xops creds status --store offline --json
+
+# 手动解锁（写入本地解锁代理）或立即锁定（清零本地内存并驱逐代理缓存）
+xops creds unlock --store offline
+xops creds lock --store offline
+
+# 只读健康检查（--json 包含所有已配置存储的 store_statuses）
+xops creds doctor
+xops doctor --check-vault --json
 ```
 
-- 仅执行 `init` 不会搬迁已有凭据；如需将现有 `file` 库中的凭据迁入 `offline` 库，请按[凭据迁移](./migration)操作。
-- **解锁范围**：在 TUI 中可按 `Ctrl+U` 解锁默认离线库、按 `Ctrl+L` 锁定当前进程已打开的离线库（解锁状态仅限当前进程，不跨进程共享）。MCP、Playbook 和非交互批处理不会提示输入主口令，无人值守任务请使用 `key-file` 模式。
+### 解锁会话模型
 
-## 密钥轮换与旧版本清理
+解密后的 DEK 始终仅驻留于内存，不以明文落盘。不同运行模式采用各自的生命周期与隔离规则：
+
+#### 1. 同 UID 本地解锁代理（仅 CLI `passphrase` 模式，`~/.xops/run/va.sock`）
+
+- 仅在 CLI 模式且存储满足 `unlock: passphrase` 与 `non_interactive: false` 时启用。MCP、`non_interactive: true` 存储与 `key_file` 存储不会连接代理。
+- 代理作为独立脱离的同用户守护进程运行，监听仅属主可访问的 `AF_UNIX` 套接字（`<XOPS_HOME>/run/va.sock`），每次连接校验同 UID/SID 对端凭证，采用二进制帧协议，零落盘，并在 Linux 设置 `PR_SET_DUMPABLE=0`、Unix 设置 `RLIMIT_CORE=0` 禁用 core dump。
+- 普通 CLI 命令退出时仅清零自身进程内存（`Close()`）并保留代理缓存，后续 CLI 命令在 `unlock_idle_ttl`（默认 `15m`）内免重复输口令。当全部条目到期或被驱逐后，代理自动清零内存并退出，不留空进程。
+- 运行 `xops creds lock [--store <store>]` 会立即清零本进程内存并从代理驱逐对应 DEK。`restore`、`reencrypt` 及切向 `key_file` 的 `rewrap` 也会同步驱逐旧 DEK。
+
+#### 2. 交互式 CLI 按需自动解锁
+
+- 在交互终端运行 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux start`、`playbook run`、`hosts probe` 以及 `creds enroll-*`/`rotate`/`migrate`/`delete`/`gc` 时，若引用的 `passphrase` 离线库处于锁定态，XOps 会在拨号、并发派发或采密前串行提示输入主口令并写入本地代理。
+- 命中活跃可复用的 `ControlMaster` 连接时，XOps 跳过跳点登录凭据的预解锁，仅按需解锁显式提权密码引用。
+- 在 MCP、`--policy strict_agent`、`--json`、`BatchMode=yes`、`non_interactive: true` 存储、TUI Alt-Screen（请在 TUI 内按 `Ctrl+U`）以及只读 `doctor` 下，XOps 不会弹窗提示，直接失败关闭并返回 `vault_locked`。
+
+#### 3. 持久化 MCP 启动期一次性解锁（不依赖 CLI 代理）
+
+- 持久运行的 `xops mcp` 不会连接或拉起 CLI 本地解锁代理（不启用会话缓存，`SessionCache = nil`），运行期全程保持 `ReadOnly = true`、`NonInteractive = true` 且无运行期 TTY。
+- 在绑定监听与加载 `--token-ref` 之前的启动引导阶段，支持对锁定的 `passphrase` 离线库执行一次性进程内只读解锁：
+  - `--transport http` 交互终端自动提示（或显式传入 `--unlock-vault`）
+  - `--unlock-passphrase-stdin`（仅 HTTP）
+  - `--unlock-passphrase-env <VAR>`（支持 HTTP 与 `stdio`）
+  - `--unlock-store <store>`（指定待解锁存储）
+- MCP 中经启动期解锁的 `passphrase` 库采用进程级生命周期 `UnlockIdleTTL = 0`（随 MCP 进程存活，退出时清零，避免长驻服务空闲 15 分钟后自锁）；MCP 中的 `key_file` 库仍保持默认 `5m` 空闲自动锁 TTL，需要时自动无头重解。详见 [MCP 服务与 HTTP 流式传输](./mcp-http)。
+
+## 运维维护命令（`inspect` / `rewrap` / `reencrypt` / `clone` / `restore` / `prune`）
+
+全部维护命令均支持 `--store <name>` 与 `--json`。写操作持有独占锁；只读 `inspect` 与 `--dry-run` 持有共享锁且不修改磁盘：
 
 ```bash
-# 更换解锁方式或生成新密钥文件（目标密钥的父目录须已存在）
-xops credential store rewrap file --unlock key-file --key-file /secure/xops-new.key
+# 只读查看元数据、KDF 参数、当前 DEK 世代（generation）、条目数与残留文件
+xops creds inspect --store offline --json
 
-# 使用新的数据加密密钥重新加密库内所有凭据
-xops credential store reencrypt file
+# 修改主口令、调整 Argon2id 参数，或切换 passphrase <-> key_file（自动同步更新 config.yaml）
+xops creds rewrap --store offline
+xops creds rewrap --store offline --mode passphrase --kdf-time 4 --kdf-memory 131072 --kdf-threads 2
+xops creds rewrap --store offline --mode key_file --key-file ~/.xops/vault.key
 
-# 预览可清理的历史版本，确认后加 --apply 执行清理
-xops credential store prune file
-xops credential store prune file --apply
+# 轮换 DEK 并原子重加密全部条目（从 generation 0 升至 generation 1+）
+xops creds reencrypt --store offline --dry-run
+xops creds reencrypt --store offline --expected-generation 0
+
+# 原子克隆备份与校验恢复
+xops creds clone --store offline --dest ./vault-backup --overwrite
+xops creds restore --store offline --src ./vault-backup --force
+
+# 清理中断维护残留的临时或旧世代文件（保留活跃 .lock；人类输出用 IEC 单位，--json 为整型字节）
+xops creds prune --store offline --dry-run
+xops creds prune --store offline
 ```
 
-- **`rewrap` 与 `reencrypt`**：`rewrap` 仅更换外层解锁材料；`reencrypt` 重新生成内部数据加密密钥并重加密全部条目。更换解锁方式或密钥路径后，请按命令输出提示更新 `xops_config.yaml`，并在确认新材料可用前保留原密钥与备份。
-- **超时与中断恢复**：维护命令默认超时为 30 分钟（可用 `--maintenance-timeout 45m` 调整）。若维护中途中断，请勿手动删除库内临时文件，直接运行 `xops credential store resume file` 继续（若已切换解锁材料但尚未更新配置文件，可显式加上 `--unlock` 与 `--key-file`）。
+**`rewrap` 与迁移说明**：
 
-## 备份与恢复
+- `--mode key_file --key-file <path>` 会生成全新的 32 字节随机密钥文件。若 `<path>` 已存在，`rewrap` 会返回 `already_exists` 以避免覆盖已有密钥，请指定尚未存在的新路径。
+- 自定义 Argon2id 参数时，必须同时传入三个标志：`--kdf-time`（`1..64`）、`--kdf-memory`（单位为 **KiB**，范围 `64..1048576`，例如 `131072` = 128 MiB）与 `--kdf-threads`（`1..16`）。
+- 如需在 `offline_aead` 与 `os_keychain`（或其他已配置存储）间无明文迁移凭据，请使用 `xops creds migrate --from <src> --to <dst>`，详见 [凭据路由与密钥管理](./credentials)。
 
-- **备份要求**：备份前先停止对源库的写入，同时备份**配置文件**、**整个离线库目录**和**解锁密钥文件**，并将密钥备份与库目录备份分开存放。
-- **从备份恢复**：恢复前先把备份复制到一个可写工作目录，保留原始备份不动。当前配置中的目标库（如 `file`）应指向一个新的、尚未初始化的目录，并配好目标解锁材料（源目录与目标目录不能相同或互相包含）：
+### 运维与灾备注意事项
 
-```bash
-xops credential store restore file --from /backup/work/credentials \
-  --source-unlock key-file --source-key-file /backup/work/credentials.key \
-  --backup-config /backup/work/xops_config.yaml
-```
+- **向前兼容 `generation == 0`**：早期 v2 初始化的离线库可直接运行 `xops creds reencrypt` 升级至 `generation == 1`（条目目录切换为 `items-gen-1/`），支持中断恢复并用 `prune` 清理旧世代。
+- **不要在已有密文目录上重新初始化**：删除 `vault.meta.json` 后重跑 `xops creds init` 会生成新的随机 DEK，原有密文将无法解密。
+- **主口令遗失不可恢复**：`offline_aead` 没有任何后门。若遗失主口令，只能轮换远端主机密码并重新录入凭据。
 
-- `--backup-config` 必须是可信的 Schema v2 备份配置文件，用于校验待恢复的凭据引用（`restore` 不会自动替换你当前的节点配置）。若源库使用主口令，将源参数改为 `--source-unlock prompt` 并去掉 `--source-key-file`。
-- 若跨目录恢复中途中断，使用相同的源参数继续恢复：
+## 安全边界
 
-```bash
-xops credential store resume file --from /backup/work/credentials \
-  --source-unlock key-file --source-key-file /backup/work/credentials.key
-```
+- **保障范围**：明文机密不会写入配置文件、审计日志、结构化事件、CLI 报错、Playbook 摘要或标准输出。XOps 自有敏感内存缓冲（派生密钥、KDF 帧与临时明文缓冲）在离开作用域时显式清零。预留的 Go 1.27 `GOEXPERIMENT=runtimesecret` 寄存器/栈清理钩子**仅作为实验性 opt-in 保留，默认源码构建与正式发布二进制均不启用**。
+- **已知限制**：同机高权限进程的内存转储，以及上游第三方库（如 `golang.org/x/crypto/ssh`）内部缓冲，不在进程内完全清零承诺范围内。请配合操作系统用户隔离、全盘加密与最小权限原则部署。
 
-若原密钥丢失且没有任何备份，新生成的密钥无法解密旧库——此时请勿覆盖原库；若确实无法找回解锁材料，只能重新录入凭据。完整命令参数与 `clone` 操作见[离线库命令参考](../reference/commands/xops-credential-store)。
+## 相关文档
+
+- [凭据路由与密钥管理](./credentials)
+- [从旧版升级迁移](./migration)
+- [配置参考](../reference/config)
+- [故障排查](../troubleshooting/)
