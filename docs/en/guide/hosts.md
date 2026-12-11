@@ -1,214 +1,270 @@
-# Hosts and identities
+# Hosts, Profiles, and Offline Sync
 
-XOps manages network addresses (**Host**), authentication profiles (**Identity**), and connection targets (**Node**) as separate records. Multiple user accounts (such as `deploy` and `audit`) can share the same server address without mixing up credentials.
+XOps organizes SSH inventory into four entities (**Host**, **Identity**, **Profile**, and **Node**) plus an optional `default_identity`, stored in `~/.xops/config.yaml` (`version: 2`). Writes use optimistic concurrency checks (`--expected-revision`), a sidecar lock file (`config.yaml.lock`), and jump-chain cycle validation to keep configuration consistent.
 
-## Quick start
+## 1. Inventory Model and Target Resolution
+
+| Entity | Responsibility | Key Fields |
+| --- | --- | --- |
+| **Host** | Network endpoint, port, and tags | `address`, `port` (default `22`), `aliases` (multi-alias list), `tags`, `sync_source`, `description` |
+| **Identity** | Login user and authentication method | `user`, `auth` (`agent` / `password` / `private_key` / `keyboard_interactive` / `composite`; omitting `password_ref` on `password` prompts on connect), `tags`, `sync_source`, `description` |
+| **Profile** | Named reusable template (cannot nest, so profiles are acyclic) | `identity`, `proxy`, `execution`, `options` (excludes `hostname`/`port`/`user`/`proxy`), `privilege` + `privilege_password_ref`, `tags`, `description` |
+| **Node** | Connection target binding one Host (up to 8 ordered deduplicated `profiles`) | `host`, `identity` (optional; resolved via `Node > Profiles > default_identity`), `profiles`, `aliases`, `tags`, `proxy`, `execution`, `privilege` + `privilege_password_ref`, `options`, `origin`, `sync_source`, `description` |
+
+One Host can be bound to multiple Nodes with different accounts, while shared jump chains, credentials, privilege policies, and OpenSSH options live in reusable **Profiles**.
+
+### Node Origins and 3-Tier Target Resolution
+
+XOps does not implicitly read `~/.ssh/config` at runtime (`-F`/`--ssh-config` has been removed). Every connection target has one of two origins:
+
+1. **Managed (`managed`)**: Nodes persisted in `~/.xops/config.yaml`, including nodes imported or synced offline via `xops config import`.
+2. **Ad-hoc (`ad_hoc`)**: Ephemeral CLI `[user@]host[:port]` destinations that do not match any saved managed node.
+
+All target and hostname lookups follow a **3-tier precedence**:
+
+```text
+1. Local Managed Inventory (Node > Profiles[0..k-1] > default_identity > Global config)
+   > 2. CLI Leaf-Hop Ad-Hoc Rules (top-level read-only adhoc_rules: CIDR / domain suffix -> Profile)
+      > 3. Unified DNS (Custom DNS UDP/TCP/DoT/DoH & split-horizon routes -> System DNS)
+```
+
+- **Automatic matching of saved nodes**: Beyond node IDs and aliases, passing `user@host:port` (including `-l`/`-p`, IPv6, or Host aliases) matches a unique saved managed node by exact `(host, port)` and user. Mismatched ports or users never reuse saved credentials; multiple matches fail closed and list candidate IDs.
+- **Merged tags and exclusion priority**: Batch selectors (`exec`, `scp`, `playbook`, `hosts probe`, MCP) automatically combine tags from the Node, its Profiles, and its Host. `--exclude-nodes` (including `user@host`) and `--exclude-tags` always win with zero DNS lookups.
+- **Dial-time multi-IP failover**: Actual dials resolve DNS dynamically (including `dns.search_domains` and multi-IP/dual-stack fallback); `xops hosts resolve` performs read-only diagnostic probing only.
+
+## 2. Inspect, Resolve, and Validate
+
+The primary command is `xops hosts` (aliases: `host`, `inventory`):
 
 ```bash
-# Add a single host (supports positional [alias] [user@]host[:port] shorthand; verifies SSH and probes the remote shell by default)
-xops host add web-01 deploy@192.0.2.10 -k ~/.ssh/id_ed25519 -t web
-# Equivalent explicit-flag form
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --alias web-01 --tags web
+# List managed nodes, hosts, identities, profiles, or all assets
+xops hosts list
+xops hosts list --wide
+xops hosts list --tag web
+xops hosts list --kind hosts
+xops hosts list --kind identities
+xops hosts list --kind profiles
+xops hosts list --kind all --json
 
-# Bulk-import hosts from CSV and assign the 'web' tag
-xops host import hosts.csv --tag web
+# Inspect an entity detail card and current revision (for CAS updates)
+xops hosts get web-01
+xops hosts host get h-web1 --json
+xops hosts identity get id-deploy
+xops hosts profile get prod-bastion
 
-# List hosts or tags (short alias: xops h ls)
-xops host list
-xops host tags
+# Resolve effective connection plan and provenance
+xops hosts resolve web-01
+xops hosts resolve --no-dns web-01
+xops hosts resolve --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-short
+xops hosts resolve --proxy-jump bastion --port 2222 deploy@192.0.2.10 --json
 
-# Manage node tags and identity templates directly
-xops host tag prod web-01 web-02
-xops host tag -d prod web-02
-xops host edit web-01 --add-tag frontend --rm-tag legacy -I deploy-id
+# Probe remote shell/interpreter and optional privilege tools (read-only by default; --save updates metadata)
+xops hosts probe web-01
+xops hosts probe web-01 web-02 web-03
+xops hosts probe --tags web --exclude-nodes web-maint-01 --privilege --save --concurrency 5 --json
 
-# Export a blank CSV import template (does not export your existing inventory)
-xops host import --template
+# Validate jump chains for cycles and max depth (including standalone Profile proxies)
+xops hosts validate-dag
+
+# Find all references to a secret or vault store (identities, node privilege, and profile privilege)
+xops hosts check-secret-refs --ref offline/web-pass
+xops hosts check-secret-refs --store offline
 ```
 
-Concise aliases are available across commands: `host` (`h`, `inventory`, `inv`), `identity` (`id`, `auth`), `credential` (`cred`, `cr`), and subcommands `list` (`ls`), `edit` (`ed`), `delete` (`rm`, `del`), `probe` (`pr`), and `import` (`imp`, `load`).
+- `hosts list` outputs an aligned table by default (`--wide` adds extra columns). When empty, it shows onboarding hints on a TTY and stays clean on pipes or `--json`. With `--json`, raw `host`/`identity` IDs are preserved while nodes also include resolved `endpoint`/`user`/`auth_kind` and effective `execution`/`privilege`/`tags`.
+- `hosts resolve` runs a read-only DNS probe by default; pass `--no-dns` for offline resolution. It supports `--dns-server` and OpenSSH long aliases such as `--proxy-jump` and `--port`.
 
-Connecting to an existing host with an explicit different username automatically reuses the `Host` record while creating a separate `Identity` and `Node`:
+## 3. Reusable Profiles (`profile`), Default Identity, and `hosts add`
+
+Define a default identity and per-environment profiles first, then add hosts with `hosts add` (supporting `<name> [user@]host[:port]` shorthand):
 
 ```bash
-xops ssh deploy@web-01
-xops ssh audit@192.0.2.10
+# 1. Create an identity and set it as default_identity (unset with: xops hosts default-identity --clear)
+xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+xops hosts default-identity id-deploy
+
+# 2. Manage named reusable profiles (profile|profiles: list | get | add|create | update | delete)
+xops hosts profile add --id prod-bastion \
+  --jump bastion \
+  --dialect posix --interpreter bash --login disabled \
+  --privilege sudo --priv-password-ref offline/prod-sudo \
+  --tag prod --desc "Production bastion profile"
+
+xops hosts profile list
+xops hosts profile get prod-bastion --json
+
+# Partial updates preserve unspecified fields (including options and priv-password-ref)
+xops hosts profile update prod-bastion --tag prod,managed --gc-old-secrets
+xops hosts profile delete --delete-unused-secrets --require-unreferenced prod-bastion
+
+# 3. Quick add (derives Host & Node automatically; --verify tests SSH before saving)
+xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
+xops hosts add web-02 192.0.2.12 --user deploy --tag web
+xops hosts add --profile prod-bastion --verify deploy@192.0.2.11:2222
 ```
 
-Run `xops identity --help` for identity management commands, or `xops tui` to manage nodes visually in the [terminal interface](./tui).
+When `--identity` is omitted in `hosts add`, the node inherits its identity from `--profile` or `default_identity`.
 
-## Verification policies for add and import
+### Multi-Profile Composition and Paired Privilege Selection
 
-### 1. Adding a single node (`host add`)
+When a node lists `profiles: [p1, p2]` (up to 8 ordered deduplicated IDs, **leftmost wins**), fields merge deterministically:
 
-By default, `host add` verifies the SSH connection before saving:
-- **Verification succeeds**: Saves the node, credentials, and recommended execution profile.
-- **Verification fails**: Prints the failure reason and asks `Save this node even though verification failed? [y/N]`. Only an explicit `y` or `yes` saves the node; pressing Enter, `n`, or closing input leaves it unsaved.
-- **Offline addition (`--skip-verify`)**: In automated scripts or when the host is not yet reachable, pass `--skip-verify` to skip the connection check (configuration and credential-store validation still run). With `--skip-verify`, you can also save a node skeleton before configuring credentials:
+| Field | Precedence & Rules |
+| --- | --- |
+| **Identity** | `Node > p1 > p2 > ... > inventory.default_identity` |
+| **Proxy (jump / command)** | Merged via `Node > p1 > p2 > ...`; `disabled` suppresses all proxies, `jump_disabled` clears jump hops only |
+| **OpenSSH Options** | First explicit setting wins across `Node > p1 > p2 > ... > Global options > Defaults` |
+| **Execution (Shell / Interpreter)** | First declared layer across `Node > p1 > p2 > ...` feeds the 7-level chain (`CLI > Playbook step > Playbook settings > Node > Profiles > Global > server`) |
+| **Privilege + Password Ref** | **Paired selection**: the first layer declaring `privilege` across `[Node, p1, p2, ...]` supplies both `privilege` and `privilege_password_ref` together; refs are never mixed across layers |
+| **Tags** | Union of tags from the Node, all attached Profiles, and the Host |
+
+### Top-Level Read-Only `adhoc_rules` (Automatic Ad-Hoc Routing)
+
+For OpenSSH-style `Host 10.20.*` routing on uncatalogued hosts, configure `adhoc_rules` at the top level of `~/.xops/config.yaml` (see [Config Reference](../reference/config)):
+
+- Applies **only** to explicit CLI leaf-hop ad-hoc targets when `-o HostName` is unset; **all managed nodes and intermediate jump hops are unaffected, and MCP physically disables `adhoc_rules`**.
+- CIDRs match literal IPs only (IPv4/IPv6 strictly isolated, longest prefix wins); domains match label-boundary suffixes only (no reverse DNS lookups, longest suffix wins).
+- Safety boundary: if a matched profile carries Vault credentials or `privilege_password_ref`, overriding `-o HostName`/`-l`/`-p`/`--dns-server` strips those credentials to prevent sending them to the wrong endpoint, and an ad-hoc profile without `identity` never falls back to `default_identity`.
+- Using `xops ssh --remember` on an `adhoc_rules`-matched target automatically records `profiles: [<matched>]` so auth and proxy behavior carry over.
+
+## 4. Hierarchical CRUD, Partial Updates, and Optimistic Concurrency
+
+`xops hosts` provides 4 orthogonal resource groups (`node|nodes`, `host|hosts`, `identity|identities`, `profile|profiles`), each with `list|get|add|update|[rename]|delete`. All `update` commands perform **partial updates** (accepting positional `<id|alias>` or `--id` and keeping untouched fields intact) and accept `--expected-revision <rev>` to prevent concurrent overwrites (returning `revision_conflict` on mismatch).
+
+### Create and Partially Update Assets
 
 ```bash
-xops host add --address 192.0.2.10 --user deploy --skip-verify
+# Host (--alias / --aliases accept comma-separated aliases)
+xops hosts host add --id h-web1 --address 192.0.2.10:22 --aliases web1-ep,web1-vip --tag prod,web --desc "Primary web"
+xops hosts host update h-web1 --address 192.0.2.11:22 --expected-revision <rev>
+
+# Identity (--auth-kind: agent | password | private_key; default: agent)
+xops hosts identity add --id id-agent --user deploy --auth-kind agent
+xops hosts identity add --id id-key --user deploy --auth-kind private_key \
+  --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
+xops hosts identity add --id id-pass --user app --auth-kind password --password-ref offline/app-login
+xops hosts identity add --id id-pass-prompt --user app --auth-kind password
+
+# Encrypted keys require paired --passphrase-ref and --key-fingerprint (prefer 'xops creds enroll-key')
+xops hosts identity update id-key --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
+
+# Node (--identity is optional when inherited via --profile or default_identity)
+xops hosts node add --id web-01 --host h-web1 --profile prod-bastion --profile base-corp \
+  --alias prod-web --tag web \
+  --dialect posix --interpreter bash --login disabled \
+  --privilege auto --priv-password-ref offline/web01-sudo
+
+xops hosts node update web-01 --identity id-key --profiles prod-bastion,base-corp \
+  --privilege su --privilege-prompt-pattern '(?i)password[:：]?' --gc-old-secrets
+
+# Inline 3-entity create/update (--verify tests SSH first; inline address update prunes owned orphans)
+xops hosts node add --id edge-01 --address 192.0.2.50:22 --user deploy --auth-kind agent --tag edge --verify
+xops hosts node update edge-01 --address 192.0.2.55:22 --user deploy --auth-kind agent --gc-old-secrets
 ```
 
-### 2. Bulk import (`host import`)
+- Omitting `--password-ref` creates an interactive password identity that prompts only when connecting.
+- Inline node updates passing `--address` automatically prune exclusively-owned orphan Host/Identity entities and support `--gc-old-secrets` to reclaim unreferenced secrets.
 
-By default, each CSV row is verified over SSH and only rows that pass authentication are saved; failed rows report the node ID, reason, and `not saved` (if a failed row targets an existing node, its existing configuration and credentials remain untouched).
+### Remember, Rename, and Delete Assets
 
 ```bash
-# Default: save only nodes that pass SSH verification
-xops host import hosts.csv
+# Save verified targets and credentials across ssh / exec / scp / sftp / tunnel
+xops ssh --remember --alias edge-02 deploy@192.0.2.51
 
-# Offline import: make no SSH connections and save all valid rows directly
-xops host import hosts.csv --skip-verify
+# Atomically rename a node and cascade-rewrite downstream jump references (preserving user@ and :port)
+xops hosts node rename bastion gw-01 --keep-alias --cascade-refs=true
 
-# Keep failed rows: verify each row, but save failed nodes as well and mark them in the output
-xops host import hosts.csv --save-on-verify-failure
+# Update Host IP/port and sync derived node IDs and downstream jumps atomically
+xops hosts host update 10.0.0.1-10039 --address 10.0.0.2:20022 --sync-node-ids
+
+# Delete assets (prunes exclusively-owned orphans and enforces referential integrity)
+xops hosts node delete web-01 --delete-unused-secrets
+xops hosts identity delete id-key --require-unreferenced
+xops hosts host delete h-web1
+
+# Clean up pre-existing unreferenced orphan Host/Identity/Profile entities (protects adhoc_rules profiles)
+xops doctor --fix --dry-run --class orphan_prune
+xops doctor --fix --yes --class orphan_prune
 ```
 
-- `--skip-verify` and `--save-on-verify-failure` are mutually exclusive. Any verification failure returns a nonzero exit status (including with `--save-on-verify-failure`); cancellation never forces a save.
-- **Concurrency and ordering**: Different nodes are verified in parallel. Repeated rows for the same node run serially in CSV order—aliases accumulate, later successful rows can update credentials, and output is always printed in CSV row order.
-- **IPv6 compatibility**: Imports match unbracketed IPv6 node IDs from older versions (such as `root@2001:db8::1:22`) and update them in place; newly created IPv6 nodes use brackets (such as `root@[2001:db8::1]:22`).
+- **Interactive remembering**: `vault.remember_prompted` defaults to `ask` in interactive CLI mode across `ssh`, `exec`, `scp`, `sftp`, and `tunnel`. Override per call with `--remember [--alias <name>]` or `--no-remember`; remembering is always disabled in MCP, `strict_agent`, and `BatchMode`.
+- **Updating Host endpoints**: Changing a Host IP/port warns about stale derived node IDs by default; pass `--sync-node-ids` to rewrite derived node IDs and downstream jumps atomically.
+- **Referential integrity**: Deleting an entity fails closed if it is still referenced by Nodes, Profiles, `default_identity`, or `adhoc_rules`.
 
-## Node execution configuration (`execution`)
+> **Tip**: For password-based identities or encrypted private keys, prefer the interactive [`xops creds enroll-password`](./credentials) and [`xops creds enroll-key`](./credentials) commands, which capture secrets, write to the vault, bind key fingerprints automatically, and update the inventory in one step.
 
-### 1. Automatic probing and `host probe` diagnostics
+## 5. Offline Config Import and Idempotent Sync (`xops config import`)
 
-When a new node passes authentication during `host add`, `host import`, or **an interactive first `ssh`/`exec` connection with credential remembering enabled**, XOps reuses that authenticated connection to detect the remote launch dialect and available interpreters (bounded within ~9 seconds, no second handshake) and saves the recommended `execution` settings with the node.
+XOps includes built-in offline **`openssh`** and **`csv`** importers with idempotent sync (to upgrade legacy `xops_config.yaml`, use standalone [`xops-migrate`](./migration)):
 
 ```bash
-# Verify authentication while skipping the shell probe (--probe=false also works)
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --no-probe
-xops host import hosts.csv --no-probe
+# List available formats and inspect CSV / OpenSSH column schemas offline
+xops config formats
+xops config schema --format csv
+xops config schema --format csv --json
 
-# Set explicit interpreter or dialect (explicit flags override probe recommendations; applies only to new nodes on import)
-xops host add --address 192.0.2.10 --user deploy --key ~/.ssh/id_ed25519 --interpreter sh --launch-dialect posix
+# OpenSSH offline recursive import & idempotent sync (preview with --plan before writing)
+xops config import ~/.ssh/config --follow-includes --sync --plan
+xops config import ~/.ssh/config --follow-includes --sync
 
-# Diagnose a saved node (prints table only by default; add --save to update the node's execution settings)
-xops host probe web-01
-xops host probe web-01 --save
+# Sync and prune vanished same-source managed assets (protects Vault-backed and manual entities)
+xops config import ~/.ssh/config --follow-includes --sync --prune --plan
+xops config import ~/.ssh/config --follow-includes --sync --prune
 
-# Probe all saved nodes (excluding OpenSSH virtual nodes); add --save to persist each successful recommendation
-xops host probe --all
-xops host probe --all --save
+# Explicit format, sync scope key, and symlink policy (default --symlink-policy is reject)
+xops config import --format openssh ~/.ssh/config --follow-includes --sync \
+  --sync-source corp-ssh-config --symlink-policy follow_operator_source
+
+# Import from CSV file or stdin (format auto-detected when omitted)
+xops config import ./hosts.csv --plan
+cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
 ```
 
-**Probing rules and boundaries**:
-- **Non-blocking on failure**: During `host add`/`import` or first-connection enrollment, a failed or timed-out probe emits a warning while still saving the authenticated node with `execution` left unspecified (TUI node additions, session-only credentials, non-interactive batch runs, and existing nodes during import do not auto-probe).
-- **Explicit flag isolation**: `--skip-verify` also skips probing. Explicit `--interpreter` / `--launch-dialect` flags always take precedence (the probe connection itself uses an isolated `server/unknown` view, so even if global config defaults to `bash/posix`, a new node can specify `--interpreter powershell` and let probing fill in the Windows launch dialect). Passing `--interpreter`, `--launch-dialect`, `--login-shell`, or `--no-login` to `xops ssh` / `xops exec` applies to that session only and skips enrollment probing for the target node.
-- **Recommendation order**:
-  - **Unix / Linux (`posix` or `fish` dialect)**: Prefers the remote default shell reported in `$SHELL` if supported and available on `PATH` (`bash`, `sh`, `zsh`, or `fish`; `ash`/`dash` map to `sh`), with `login: false`. A native `fish` outer dialect probe takes priority over a stale inherited `$SHELL`; if the default shell is unknown or unavailable, XOps falls back in order: `bash` → `sh` → `zsh` → `fish`.
-  - **Windows**: A CMD outer shell recommends `server/cmd` when Windows PowerShell is also installed (or `cmd/cmd` when only CMD is present); a PowerShell outer shell recommends `powershell` (or `pwsh` if only PowerShell Core is installed).
-- **Shell support highlights**:
-  - **`fish` (`launch_dialect: fish`)**: Supports commands, Playbook scripts (including `#!/usr/bin/env fish`), `ensure` checks, and passwordless/password `sudo` and `su` (using `/bin/sh` for the authentication handshake; see [SSH and privilege escalation](./ssh)).
-  - **`zsh` (`launch_dialect: posix`)**: Supports commands, working directories, login mode, `#!/usr/bin/env zsh` scripts, `ensure` checks, and `sudo`/`su` (note that zsh is not 100% Bash-compatible; see [zsh compatibility](https://zsh.sourceforge.io/Doc/Release/Invocation.html#Compatibility)).
-- **On-demand runtime probing**: Playbook scripts without a shebang, `ensure` checks, and SFTP `exec` with a nonempty `cwd` probe unspecified execution settings on demand and cache the result in connection memory without writing to disk.
+`--stdin` and file path arguments are mutually exclusive; `--follow-includes` requires a local file.
 
-### 2. Manual `execution` configuration
+### OpenSSH Import and Sync Rules (`--format openssh`)
 
-You can also configure `execution` globally or per node in `~/.xops/xops_config.yaml`:
+- **Offline parsing and recursive `Include`**: Single-file by default. In the CLI, passing a local file (positional `<file>` or `--file <path>`) with `--follow-includes` expands `Include` directives offline with glob, cycle, depth, and size guards. Legacy `Canonicalize*`, `Match canonical`, and `Match exec` directives emit non-fatal warnings. `--follow-includes` is forbidden in MCP.
+- **Symlink policy (`--symlink-policy`)**: Defaults to `reject` (rejects symlinks on root and included files); pass `follow_operator_source` only when you trust symlinked local sources.
+- **Idempotent `--sync` and two-phase `--prune` safety**:
+  - Imported assets become standard `managed` nodes tagged with `sync_source` metadata. Moving a `Host` between included files keeps its sync identity stable without creating duplicates.
+  - `--sync` updates only same-source managed assets and **always preserves manually edited `tags`, `aliases`, `profiles`, `execution`, `privilege`, `privilege_password_ref`, `description`, and manually rebound `identity` references**. Manual entities and shared records report conflicts instead of being overwritten.
+  - `--prune` (requires `--sync`) prunes vanished `Nodes` first and then orphaned `Hosts`/`Identities`. **Any entity referencing a Vault secret reports an `entity_has_vault_secrets` conflict and is never silently deleted**; empty sources always fail closed.
 
-```yaml
-schema_version: 2
-# Optional global execution default (defaults to server when omitted)
-execution:
-  interpreter: server
+### CSV Import and Sync Rules (`--format csv`)
 
-nodes:
-  # Scenario 1: Minimal container / Alpine Linux (no Bash; use sh or server passthrough)
-  alpine-01:
-    host_ref: h_alpine
-    identity_ref: id_root
-    execution:
-      interpreter: sh
-      launch_dialect: posix
+- **Headerless 4-column format**: `alias,address,port,user` (defaults to `agent` auth).
+- **Header-driven CSV** (case-insensitive headers, `#` comments, `;`-delimited multi-value cells):
+  - Required columns: `name`/`alias`/`id`/`node`/`node_id`, `host`/`address`/`hostname`, `user`/`username`
+  - Optional columns: `port` (default `22`), `key_path`/`key_paths`/`identity_file`, `cert_path`/`cert_paths`/`certificate_file`, `proxy_jump`/`jump`, `aliases`, `tags`, `description`/`desc`
+- Also supports `--sync [--prune]` and `--sync-source` (CSV sync keeps native `tags`/`aliases`/`description` columns updated).
+- **Zero-Plaintext Guard**: Any header named `password`, `passwd`, `pass`, `passphrase`, `secret`, `token`, `private_key`, `key_content`, `totp_secret`, `sudo_password`, or `privilege_password` fails closed immediately.
 
-  # Scenario 2: Traditional Linux host that needs login profile variables
-  web-prod-01:
-    host_ref: h_web
-    identity_ref: id_deploy
-    execution:
-      interpreter: bash
-      launch_dialect: posix
-      login: true
-
-  # Scenario 3: Windows Server running commands via PowerShell
-  win-ad-01:
-    host_ref: h_win
-    identity_ref: id_admin
-    execution:
-      interpreter: powershell
-      launch_dialect: powershell
+```csv
+name,address,port,user,key_path,proxy_jump,tags,description
+bastion,bastion.example.com,22,deploy,~/.ssh/id_ed25519,,infra,Jump bastion
+web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
+web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 ```
 
-**Configuration precedence**: CLI flags > Playbook step `execution` > Playbook `settings.execution` > Node configuration (`node.execution`) > Global configuration (`cfg.execution`) > System default (`server`).
+## 6. Precedence for All 52 OpenSSH Options
 
-## OpenSSH client options and multiplexing (`ssh_options`)
+Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, all **52 OpenSSH options** resolve via a unified **4-layer precedence** (first explicit value wins; see [Config Reference](../reference/config) for every option):
 
-You can configure `ssh_options` globally or per node in `~/.xops/xops_config.yaml`, or override them per session on `xops ssh|scp|sftp|exec` via `-o Key=Value`. Persisted files emit canonical `snake_case` keys while also accepting OpenSSH `PascalCase` option names (such as `ControlMaster` and `ConnectTimeout`) when edited by hand:
-
-```yaml
-schema_version: 2
-ssh_options:
-  control_master: auto
-  control_path: ~/.ssh/cm-%C
-  control_persist: 10m
-  connect_timeout: 15s
-  server_alive_interval: 30s
-
-nodes:
-  web-prod-01:
-    host_ref: h_web
-    identity_ref: id_deploy
-    ssh_options:
-      control_persist: 30m
-      strict_host_key_checking: accept-new
+```text
+1. CLI flags (-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W)
+   > 2. Managed node options (inventory.nodes.<id>.options; empty for ad_hoc)
+      > 3. Profile options (ordered Node profiles; matched adhoc_rules profile for CLI leaf-hop ad_hoc; empty in MCP)
+         > 4. Global options (top-level options in config.yaml)
+            > Built-in secure defaults (ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no)
 ```
 
-**Configuration precedence**: CLI `-M`/`-S`/`-o` > Node configuration (`node.ssh_options`) > Global configuration (`cfg.ssh_options`) > `~/.ssh/config` (host-trust options such as `StrictHostKeyChecking` and `UserKnownHostsFile` are read only from explicit CLI `-o` flags or `xops_config.yaml`, never implicitly inherited from `~/.ssh/config`; for `HashKnownHosts`, `HashKnownHosts yes` from `~/.ssh/config` is inherited only when xops `hash_known_hosts` is unset—explicit `hash_known_hosts: false` overrides `~/.ssh/config` by normal precedence, while xops `hash_known_hosts: true` is not downgraded by `HashKnownHosts no` from `~/.ssh/config` unless explicitly overridden via CLI `-o HashKnownHosts=no`).
+- Short hostname expansion and split-horizon DNS live under top-level **`dns:`** (`servers`, `routes`, `search_domains`) or `--dns-server` / `XOPS_DNS_SERVERS` instead of OpenSSH `Canonicalize*`.
+- XOps never reads `~/.ssh/config` at runtime; keep external configs in sync via `xops config import ~/.ssh/config --follow-includes --sync`.
 
-### Supported options and forwarding/tunnel options
+## Related Documentation
 
-| Option (`snake_case`) | OpenSSH Name (`PascalCase`) | Accepted values and format | Description |
-| --- | --- | --- | --- |
-| `control_master` | `ControlMaster` | `auto` / `yes` / `no` / `ask` / `autoask` | Multiplexing master connection mode |
-| `control_path` | `ControlPath` | Path string (e.g. `~/.ssh/cm-%C`) or `none` | Control socket path for connection sharing |
-| `control_persist` | `ControlPersist` | `no` / `yes` / duration (e.g. `10m`, `1h`) | Master connection idle persistence and background daemon lifetime |
-| `connect_timeout` | `ConnectTimeout` | Duration (e.g. `15s`) | Connection and handshake timeout |
-| `server_alive_interval` | `ServerAliveInterval` | Duration (e.g. `30s`) | Keepalive heartbeat interval sent to the server |
-| `strict_host_key_checking` | `StrictHostKeyChecking` | `yes` / `no` / `ask` / `accept-new` / `off` | Remote host key verification policy |
-| `exit_on_forward_failure` | `ExitOnForwardFailure` | `yes` / `no` | Whether to terminate the session immediately if any port forwarding or tunnel setup fails |
-| `clear_all_forwardings` | `ClearAllForwardings` | `yes` / `no` | Whether to clear all port and tunnel device forwardings previously declared in config files or command lines |
-| `gateway_ports` | `GatewayPorts` | `yes` / `no` / `clientspecified` | Allows external hosts to connect to local forwarded ports (defaults to `no`; `clientspecified` honors the client-specified bind address) |
-| `stream_local_bind_unlink` | `StreamLocalBindUnlink` | `yes` / `no` | Whether to remove an existing Unix domain socket file before binding (defaults to `no`) |
-| `stream_local_bind_mask` | `StreamLocalBindMask` | Octal mask (e.g. `0177`, `0117`) | File mode creation mask (umask) for Unix domain socket files (defaults to `0177`) |
-| `fork_after_authentication` | `ForkAfterAuthentication` | `yes` / `no` | Run in background after authentication and forwardings are established (corresponds to `-f`, implies `stdin_null`; cannot be combined with `--password-stdin`, `--passphrase-stdin`, `--otp`, or `--otp-stdin`) |
-| `stdin_null` | `StdinNull` | `yes` / `no` | Redirects stdin from `/dev/null` (corresponds to `-n`) |
-| `session_type` | `SessionType` | `default` / `none` | Session mode; `none` establishes forwards without a remote shell/command (corresponds to `-N`) |
-| `tunnel` | `Tunnel` | `yes` / `point-to-point` / `no` (`ethernet` is parsed for config compatibility only and rejected at startup) | Request Layer 3 tun device forwarding (`yes` maps to `point-to-point`) |
-| `tunnel_device` | `TunnelDevice` | `local_tun[:remote_tun]` (e.g. `0:0`, `any:any`) | Specifies local and remote Layer 3 `tun` interface unit numbers |
-| `request_tty` | `RequestTTY` | `no` / `yes` / `force` / `auto` | Pseudo-terminal (PTY) allocation policy |
-| `local_forward` | `LocalForward` | String or array of strings | Local port or Unix domain socket forwarding; supports `"[bind_address:]port host:hostport"` or `"local_socket:remote_socket"` |
-| `remote_forward` | `RemoteForward` | String or array of strings | Remote port, Unix socket, or reverse dynamic forwarding; supports `"[bind_address:]port[:host:hostport]"` or `"remote_socket[:local_socket]"` |
-| `dynamic_forward` | `DynamicForward` | String or array of strings | Dynamic application-level SOCKS4/SOCKS4a/SOCKS5 forwarding; supports `"[bind_address:]port"` or local Unix socket path |
-
-## Removed credential arguments
-
-Plaintext flags `--password` and `--key-pass` (and their short forms) have been removed from `host add|edit` and `identity add|edit` to keep secrets out of command arguments and shell history; the legacy `loadHost` command has also been removed (use `xops host import`).
-
-Use interactive prompts (`--ask-pass` / `--ask-passphrase`), `xops cred set <node-or-identity>` (or `xops host set-secret` / `xops id set`), or pipe secrets through `--password-stdin` (login password) and `--passphrase-stdin` (private-key passphrase):
-
-```bash
-# Prompt for a new password interactively or set node/identity secrets directly
-xops host edit web-01 --ask-pass
-xops cred set web-01 --password
-xops cred set web-01 --sudo
-
-# Update an identity's login password from stdin
-xops identity edit admin --password-stdin
-
-# Update a node's private key and key passphrase from stdin
-xops host edit web-01 --key ~/.ssh/id_ed25519 --passphrase-stdin
-```
-
-- `--password-stdin`, `--passphrase-stdin`, `--ask-pass`, and `--ask-passphrase` are mutually exclusive; `--password-stdin`/`--ask-pass` cannot be combined with `--key`; on `host add|edit`, none of them can be combined with `--identity`.
-- Empty input is rejected before changes are saved. Omitting these flags when editing preserves existing credentials (unless you change the authentication method or private-key path).
+- [Config Reference](../reference/config)
+- [Credential Routing and Vault](./credentials)
+- [SSH, Tunnels, and Multiplexing](./ssh)
+- [Command Execution](./exec)

@@ -1,333 +1,234 @@
-# MCP HTTP and file transfers
+# MCP Server and HTTP Streaming
 
-HTTP mode lets Codex or Antigravity CLI connect to XOps over a LAN to query and operate configured servers. Connected clients share the same nodes, SSH credentials and access token.
+XOps includes a built-in MCP server supporting **`stdio`** and **Streamable HTTP** transports, along with a resumable streaming file-transfer endpoint up to **10 GiB**.
 
-## Start the service
+The server negotiates MCP **`2025-11-25`** with fallback to `2025-06-18`, `2025-03-26`, and `2024-11-05`, supporting bidirectional `notifications/cancelled` and server-initiated `elicitation/create` human approvals. Seven tools are available in total: the 6 headless core tools (`core`) are enabled by default and `gui` is off by default. Use `--tools` or `mcp.enabled_tools` to opt into `gui` or restrict the server to a smaller tool subset to reduce context token usage.
 
-First configure [hosts and identities](hosts) and confirm that the account running XOps can connect to the target servers. Prepare SSH credentials, credential-store access and trusted host keys in advance; MCP does not display password or unlock prompts.
+## 1. Starting the MCP Server (`xops mcp`) and Client Configs
 
-Generate a token and start the service on the XOps server:
+All MCP settings can be persisted under top-level `mcp:` in `~/.xops/config.yaml` with precedence **`CLI flags > config.yaml mcp: > defaults`** (`serve` is optional; see [Config Reference](../reference/config)).
+
+### Command-Line Startup
 
 ```bash
-umask 077
-openssl rand -hex 32 > "$HOME/.xops/mcp.token"
+# 1. Local stdio transport (uses ~/.xops/transfers and ~/.xops/artifacts sandboxes; enables 6 headless core tools, gui off)
+xops mcp serve
+
+# 1b. Opt into all 7 tools (including gui) or select a smaller subset to reduce context overhead
+xops mcp serve --tools all
+xops mcp serve --tools nodes,terminal_exec,file
+
+# 2. Loopback Streamable HTTP transport (defaults to 127.0.0.1:8080; Bearer auth optional)
+xops mcp serve --transport http --listen 127.0.0.1:8080 \
+  --token-ref offline/mcp-bearer-token \
+  --transfer-root ~/.xops/transfers --artifact-root ~/.xops/artifacts
+
+# 3. Non-loopback bind (requires --allow-non-loopback and a Bearer token; place a TLS reverse proxy in front)
+#    --public-url auto-adds its Host/Origin to allowlists; use --allowed-host / --allowed-origin for extra entries
 xops mcp serve --transport http --listen 0.0.0.0:8080 \
-  --public-url http://192.168.1.10:8080 \
-  --token-file "$HOME/.xops/mcp.token"
+  --allow-non-loopback \
+  --token-file ~/.xops/mcp.token \
+  --public-url https://mcp.internal.example \
+  --allowed-origin https://agent.internal.example \
+  --transfer-root ~/.xops/transfers
+
+# 4. Persistent MCP with passphrase offline vaults (startup-only in-process read-only unlock; also enables --token-ref from passphrase vaults)
+#    a) HTTP interactive TTY prompts automatically (or --unlock-vault to require)
+#    b) HTTP piped stdin (HTTP only)
+#    c) Environment variable name (HTTP and stdio)
+printf '%s\n' "$VAULT_PASS" | xops mcp serve --transport http --listen 127.0.0.1:8080 \
+  --token-ref offline/mcp-bearer-token --unlock-passphrase-stdin
+XOPS_VAULT_PASS="$VAULT_PASS" xops mcp serve --transport stdio --unlock-passphrase-env XOPS_VAULT_PASS --unlock-store offline
 ```
 
-Replace `192.168.1.10` with an address reachable from the clients. `--public-url` contains only the scheme, host and port, without `/mcp`. The default listener is `127.0.0.1:8080`; configure both `--listen` and `--public-url` for LAN access.
-
-Alternatively, use `--token-env XOPS_MCP_TOKEN` to read the token from the server environment instead of `--token-file`. Tokens must contain 32–4096 bytes without whitespace; a token file may end with a newline. Keep the token private and share it only with clients that need access.
-
-### Save startup settings
-
-Add an `mcp` section to the XOps configuration file to start with just `xops mcp serve`:
+### Persistent Config Example (`~/.xops/config.yaml`)
 
 ```yaml
 mcp:
   transport: http
-  listen: 0.0.0.0:8080
-  public_url: http://192.168.1.10:8080
-  token_file: /home/operator/.xops/mcp.token
-  state_dir: /home/operator/.xops/mcp-transfers
-  stream_idle_timeout: 1m
-  transfer_timeout: 2h
-  max_file_bytes: 10737418240
-  max_active_transfers: 4
-  max_transfers_per_target: 2
+  listen: 127.0.0.1:8080
+  enabled_tools: [core]          # default 6 headless core tools; use [all], [core, gui], or a custom subset
+  transfer_root: ~/.xops/transfers
+  artifact_root: ~/.xops/artifacts
+  auth:
+    token_ref:
+      store: offline
+      item: mcp-bearer-token
 ```
 
-Replace the example addresses and paths. Command-line flags override configuration settings. Restart the service after changing its configuration.
+### Client Configuration Examples
 
-`state_dir` stores transfer records. It defaults to `mcp-transfers` beside the configuration file. Use a local directory accessible only to the service account. Do not share it between running services or delete it while tasks need attention.
-
-`max_requests` limits concurrent ordinary HTTP requests, including SSE connections and file transfers. Initialization-complete notifications, approval replies and cancellation notifications use a separate control channel with the same concurrency limit, so an initialization request that is still finishing or a long-lived connection cannot block these messages. Either channel returns HTTP 429 when its own capacity is exhausted.
-
-## Connect an AI client
-
-Select **Streamable HTTP** and use `http://192.168.1.10:8080/mcp`. The legacy HTTP+SSE `/sse` address is not supported.
-
-### Codex
-
-Set `XOPS_MCP_TOKEN` in the client environment used to launch Codex, using the same token as the server, then add this configuration:
-
-```toml
-[mcp_servers.xops]
-url = "http://192.168.1.10:8080/mcp"
-bearer_token_env_var = "XOPS_MCP_TOKEN"
-startup_timeout_sec = 10
-```
-
-### Antigravity CLI
-
-Merge this entry into `mcpServers` in `~/.gemini/config/mcp_config.json`, replacing the address and token:
+**Claude Desktop / Cursor / Antigravity (`stdio`, JSON)**:
 
 ```json
 {
   "mcpServers": {
     "xops": {
-      "serverUrl": "http://192.168.1.10:8080/mcp",
-      "headers": {"Authorization": "Bearer REPLACE_WITH_SHARED_TOKEN"}
+      "command": "xops",
+      "args": ["mcp", "serve"],
+      "env": {
+        "XOPS_HOME": "/path/to/.xops"
+      }
     }
   }
 }
 ```
 
-Restrict access to the configuration file. Reopen the CLI or refresh through `/mcp` and check the connection.
+> If your MCP client does not inherit your shell `PATH`, set `"command"` to the absolute binary path from `which xops` (or `where.exe xops` on Windows). To customize sandboxes, append `"--transfer-root"`, `"..."` to `args`.
 
-Antigravity CLI 1.2.11 may automatically cancel XOps approval forms, preventing operations that require approval. If this happens, use a client that can complete the approval for that operation.
+**Codex (`~/.codex/config.toml`, `stdio`)**:
 
-### Allow file and network access
-
-File transfers also require the AI client to run local commands. That command environment needs access to the XOps HTTP address, local source files and download directories. Allow the necessary file and network access when prompted by the client.
-
-If the client runs in a remote sandbox, local paths refer to files inside that sandbox. Copy desktop files into that environment first.
-
-## Upload and download files
-
-The AI client can prepare a task, run the transfer and check the result. For example: “Upload my local `report.zip` to `/srv/uploads/report.zip` on node `web-1`, without overwriting an existing file.”
-
-HTTP transfers have two steps: prepare a task through MCP, then run a transfer command on the client. Preparation tools do not directly read or save local files.
-
-| Action | MCP tool |
-| --- | --- |
-| Prepare an upload | `transfer` with `action: "prepare_push"` |
-| Prepare a download | `transfer` with `action: "prepare_pull"` |
-| Check task status | `transfer` with `action: "status"` |
-| Cancel a task | `transfer` with `action: "cancel"` |
-
-Have the client calculate the file size and SHA-256 when preparing an upload, and use an absolute path on the target server. Save the complete task content returned by the preparation tool as `upload-task.json` or `download-task.json`. It contains the transfer address and a short-lived credential; do not edit it manually, publish it or commit it to version control.
-
-### Use the transfer helper
-
-Install Python 3 on the client and obtain `scripts/mcp/transfer.py` from the project. Run these examples from the project directory, using task JSON created in the previous step:
-
-```bash
-chmod 600 upload-task.json
-python3 scripts/mcp/transfer.py upload --server http://192.168.1.10:8080 \
-  --task upload-task.json --file './client file.bin'
-
-chmod 600 download-task.json
-python3 scripts/mcp/transfer.py download --server http://192.168.1.10:8080 \
-  --task download-task.json --file './downloaded file.bin'
+```toml
+[mcp_servers.xops]
+command = "xops"
+args = ["mcp", "serve"]
 ```
 
-PowerShell examples:
-
-```powershell
-py -3 scripts/mcp/transfer.py upload --server http://192.168.1.10:8080 --task upload-task.json --file '.\client file.bin'
-py -3 scripts/mcp/transfer.py download --server http://192.168.1.10:8080 --task download-task.json --file '.\downloaded file.bin'
-```
-
-`--server` is the server address without `/mcp`; `--file` is always a client-local path. On Windows, keep task JSON in a directory accessible only to the current user. Delete task JSON after the transfer.
-
-The helper checks file size and SHA-256. Successful uploads report `completed`; successful downloads report `localSaved: true`. Downloads refuse existing destinations by default; add `--overwrite-local` when replacement is intended. Use `--ca-file` to specify a trusted CA file for private HTTPS certificates.
-
-### File requirements
-
-- Only ordinary single files are supported. Archive directories on the client first; the target does not extract them automatically.
-- Symbolic links, special files and resumable transfers are not supported. Do not modify the source file during a transfer.
-- Uploads refuse overwrite by default. Request replacement explicitly when preparing the task; the target SFTP service must support atomic replacement.
-- Uploaded files have mode `0600` (readable and writable only by their owner). Original ownership, ACLs and other metadata are not preserved.
-- The helper's default download mode requires local hard-link support. If it reports that this is unavailable, choose another download directory and prepare a new task.
-
-### Check status or cancel
-
-Ask the client to call the status tool, or query with an existing task file:
-
-```bash
-python3 scripts/mcp/transfer.py status --server http://192.168.1.10:8080 \
-  --task upload-task.json
-```
-
-| Status | What to do |
-| --- | --- |
-| `ready` | Run the transfer command before the task expires |
-| `transferring`, `verifying`, `committing` | Wait or check status again; do not resend the file |
-| `completed` | The upload is complete |
-| `streamed` | Download data has been sent; still check that the client reports `localSaved: true` |
-| `failed`, `cancelled`, `expired` | Read the error, address its cause and prepare a new task |
-| `unknown` | The upload outcome is uncertain; verify it as described below before retrying |
-
-To cancel, ask the client to call `transfer` (`action: "cancel"`) with the task ID. An upload that has started committing may no longer be stoppable; check its final status. Closing the client or disconnecting the network does not confirm cancellation.
-
-If a preparation response is lost, have the client retry preparation with the same request ID and arguments, then use the newly returned task content. Do not automatically replay file transfers. Check status after an upload timeout to avoid overwriting twice.
-
-## Adjust limits
-
-Configure these common settings in the YAML `mcp` section:
-
-| Setting | Default | Configuration key |
-| --- | --- | --- |
-| File size | 10 GiB | `max_file_bytes` (bytes) |
-| Simultaneous transfers | 4 | `max_active_transfers` |
-| Simultaneous transfers per target | 2 | `max_transfers_per_target` |
-| Time allowed to start a task | 5 minutes | `transfer_start_window` |
-| Wait without progress | 1 minute | `stream_idle_timeout` |
-| Maximum transfer duration | 2 hours | `transfer_timeout` |
-| Maximum ordinary tool duration | 5 minutes | `tool_timeout` |
-| Upload commit wait | 30 seconds | `commit_timeout` |
-| Task record retention | 24 hours | `transfer_retention` |
-| Pending tasks / retained records | 256 / 4096 | `max_ready_transfers` / `max_transfer_records` |
-
-Limits must be positive. Record retention must exceed the combined start window, maximum transfer duration and commit wait.
-
-If the service reports that it is busy, wait for active tasks to finish before retrying preparation or starting the transfer. Node aliases for the same host, port and account share transfer limits; uploads to the same path cannot run simultaneously. When different hostnames point to the same server, avoid uploading to the same file in parallel.
-
-The helper's `--idle-timeout` and `--timeout` options adjust client waiting times. Timeouts do not trigger automatic retransmission; checking an upload outcome may take up to another 45 seconds.
-
-After the complete upload body has been read, the HTTP read-idle deadline no longer cancels verification or commit preparation. Verification remains bounded by the transfer timeout; committing uses the separate `commit_timeout`. Read-idle protection still applies while the request body is incomplete.
-
-## Handle uncertain or interrupted tasks
-
-After a service restart, prepare new tasks for transfers that had not started. Interrupted transfers do not resume automatically. An `unknown` task blocks further uploads to that destination until its outcome is checked.
-
-New tasks use private v2 records containing original authorization and connection versions. Target, credential, jump, trust or policy changes prevent old ready tasks from receiving usable data credentials; verification and cleanup also reject stale bindings and retain evidence for manual handling. Uploads with a completed commit reservation retain their original connection and independent deadline. Task/request cancellation before that reservation prevents commit; safe cancellation is no longer promised afterward.
-
-Task records, including authorization metadata, are limited to 64 KiB, with preparation reserving room for later state and diagnostic fields. An oversized preparation is rejected without disabling later preparations that fit the limit; this input limit does not require restarting the service. Historical full records still restore their status view while preserving the original file; a warning identifies in-memory recovery, and unknown destination locks remain active. Operator reasons allow 4096 bytes of JSON content, including escape expansion. Actual persistence failures still stop new tasks to preserve protection when write outcomes may be uncertain.
-
-Legacy v1 records remain readable and preserve unknown destination locks. Without a binding, `--verify` and `--cleanup` cannot contact the current node. Independently verify the original target before manual handling; `--resolve-unknown --reason` records an operator conclusion without remote execution. Unknown future versions are rejected without overwriting records.
-
-Stop the XOps MCP service, then list its transfer records:
-
-```bash
-xops mcp recover --state-dir /home/operator/.xops/mcp-transfers
-```
-
-Replace `TASK_ID` with the task to inspect and verify the target file:
-
-```bash
-xops mcp recover --state-dir /home/operator/.xops/mcp-transfers --id TASK_ID --verify
-```
-
-Verification uses the current `mcp.max_file_bytes` limit and compares the target's size and digest without modifying it. After confirming the target content and deciding how to proceed, record an explanation and permit future uploads:
-
-```bash
-xops mcp recover --state-dir /home/operator/.xops/mcp-transfers --id TASK_ID \
-  --resolve-unknown --reason 'Target content checked; allow a future new upload'
-```
-
-This does not retransmit or delete the destination. The original task retains its `unknown` status and the operator's explanation. If the report also lists a temporary file pending cleanup, run:
-
-```bash
-xops mcp recover --state-dir /home/operator/.xops/mcp-transfers --id TASK_ID --cleanup
-```
-
-If temporary-file ownership is unconfirmed, inspect the remote file first, then use `--reason` to record the basis for confirming ownership. Do not delete an unverified file solely because its name looks familiar.
-
-## HTTPS and connection troubleshooting
-
-Plain HTTP does not encrypt the token or file content. To use HTTPS, place the service behind a reverse proxy and set `public_url` to the HTTPS address clients actually use.
-
-The proxy should preserve the correct Host, disable request and response buffering for `/mcp` and transfer endpoints, and allow long transfers. Do not configure automatic retries for uploads.
-
-### Nginx reverse proxy example
-
-This example terminates HTTPS at Nginx, with XOps and Nginx running on the same host. Configure DNS and a TLS certificate trusted by the clients for `mcp.example.com`, then bind XOps to loopback and reuse the existing token:
-
-```bash
-xops mcp serve --transport http --listen 127.0.0.1:8080 \
-  --public-url https://mcp.example.com \
-  --token-file "$HOME/.xops/mcp.token"
-```
-
-`public_url` must be the HTTPS origin clients actually use, without `/mcp` or another path prefix. XOps uses it to generate transfer URLs and configure the default allowed Host and Origin. `X-Forwarded-Proto` does not replace this setting.
-
-Save this `server` block in a file loaded within Nginx's `http` context, such as `/etc/nginx/conf.d/xops-mcp.conf`. Replace the domain and certificate paths:
-
-```nginx
-server {
-    listen 443 ssl;
-    server_name mcp.example.com;
-
-    ssl_certificate     /etc/nginx/certs/mcp.example.com.fullchain.pem;
-    ssl_certificate_key /etc/nginx/certs/mcp.example.com.key;
-    ssl_protocols TLSv1.2 TLSv1.3;
-
-    # Match XOps's default 10 GiB limit per file.
-    client_max_body_size 10g;
-    client_body_timeout 75s;
-    send_timeout 75s;
-
-    proxy_http_version 1.1;
-    proxy_set_header Host $http_host;
-    proxy_set_header Connection "";
-    proxy_set_header Authorization $http_authorization;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_pass_request_headers on;
-
-    # Forward MCP streaming responses and file content immediately.
-    proxy_buffering off;
-    proxy_request_buffering off;
-    proxy_cache off;
-    gzip off;
-    proxy_next_upstream off;
-
-    proxy_connect_timeout 5s;
-    proxy_send_timeout 75s;
-    # Uploads may not respond until complete; allow the default 2-hour limit.
-    proxy_read_timeout 7500s;
-
-    location = /mcp {
-        proxy_pass http://127.0.0.1:8080;
-    }
-
-    location ^~ /v1/transfers/ {
-        proxy_pass http://127.0.0.1:8080;
-    }
-
-    location / {
-        return 404;
-    }
-}
-```
-
-Both `proxy_pass` directives omit a URI component to preserve the original path. Do not proxy only `/mcp`, add a path prefix, or redirect `/mcp` to `/mcp/`. If Nginx and XOps run in separate containers or hosts, use an upstream address reachable from Nginx and adjust the XOps listener accordingly.
-
-Forward each request's original `Authorization` value: `/mcp` uses the shared token, while transfer endpoints use the short-lived credential returned when preparing a task. Do not replace both with a fixed token at the proxy. Request headers such as `Origin`, `Mcp-Session-Id` and `MCP-Protocol-Version`, and session headers in responses, are preserved by default; do not remove or rewrite them. Streamable HTTP does not require WebSocket `Upgrade` settings. This example uses one XOps instance; MCP sessions and subsequent file-transfer requests should reach the same instance.
-
-`proxy_read_timeout` measures the wait between reads from the upstream, not total transfer duration. The example allows 7500 seconds to cover a default two-hour upload plus commit time. The other 75-second timeouts provide some margin over XOps's default one-minute idle limit. XOps and client timeouts still apply. When changing file-size or timeout limits, check the settings in Nginx, XOps and the client together.
-
-Check and reload the configuration:
-
-```bash
-sudo nginx -t && sudo systemctl reload nginx
-curl --max-time 10 --include https://mcp.example.com/mcp
-```
-
-The check request without a token should return `401`, confirming TLS and proxy routing. Then change the MCP client URL to `https://mcp.example.com/mcp` and the transfer helper's `--server` to `https://mcp.example.com`, reconnect the client and prepare new transfer tasks. For a non-default HTTPS port such as `8443`, update `listen`, `public_url` and the client URLs together; `$http_host` preserves that port.
-
-### Connection troubleshooting
-
-| Problem | What to check |
-| --- | --- |
-| `401` or authentication failure | Client and server tokens match; configuration or environment changes have taken effect |
-| `host_or_origin_denied` | `public_url` is correct; configure `--allowed-hosts` and `--allowed-origins` for additional domains or origins |
-| MCP works, but the transfer command cannot connect | The local command environment can reach the LAN address and has network permission |
-| Nginx returns `413` | `client_max_body_size` allows the upload; also check XOps's `max_file_bytes` |
-| Nginx returns `502` / `504`, or streaming output is delayed | Upstream address, service availability, proxy timeouts and buffering; check task status before retrying an interrupted upload |
-| Task expired | Prepare a new task and run the transfer command within its start window |
-| Credential or host-key error | Run `xops credential doctor` on the server, restore credential access and confirm the host key |
-
-See the [MCP command reference](../reference/commands/xops-mcp) for details.
-
-## Command interpreters and discovery
-
-`terminal` (`session: "once"`) resolves execution settings in order: request `execution` > node configuration > global configuration, supporting `bash`, `sh`, `zsh`, `fish`, `powershell`, `pwsh`, `cmd`, and `server` (`launch_dialect` is accepted as an alias for `launchDialect`, and `sudo: true` uses the same execution settings):
+**Streamable HTTP Client Example**:
 
 ```json
 {
-  "nodeID": "web-01",
-  "command": "set -l values first second; printf '%s' $values[2]",
-  "execution": { "interpreter": "fish", "launchDialect": "fish", "login": false }
+  "mcpServers": {
+    "xops": {
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-token>"
+      }
+    }
+  }
 }
 ```
 
-- **On-demand probing and caching**: When neither an interpreter nor a dialect is specified at any level, the built-in MCP backend runs a bounded read-only SSH probe before execution and selects the remote default shell (cached per SSH connection without writing to disk; canceled or timed-out probes can be retried by later calls, while non-context errors stay cached per connection; probe failure prevents running the user command). Explicit settings (including `execution.interpreter: server`) are never overridden. Commands blocked outright by policy fail before probing starts; SFTP file tools do not run shell probes.
-- **Snapshot binding and connection isolation**: Discovery first acquires an `Inspect` permit bound to the current configuration snapshot, then evaluates risk and requests approval for the resolved interpreter and command plan. If node configuration changes during approval, the execution permit is invalidated so an approved operation can never be redirected to a modified endpoint. Ordinary and elevated commands share the same connection generation and release their leases on completion (embedded hosts can implement `ports.ExecutionProber` for the same preparation workflow).
-- **Conservative risk classification**:
-  - `fish` commands always use conservative `fish` risk evaluation, even when launched through a `posix` outer shell.
-  - Commands containing command/process substitutions, variable expansions, newlines, background operators, quoting/escaping/globs, or environment assignments (even starting with `echo`) are classified as at least `moderate` risk.
-  - Read-only safe classification is limited to exact whole-word matches of pure query forms: `hostname` (no arguments or listed query flags), `date` (no arguments or a single `+format`), `ip` (`addr`/`route` and their `show` queries without extra arguments), and `systemctl` (the full `status` subcommand with known display flags). Utilities with write or exec modes—such as `find` (`-delete`, `-exec`, file output), `sed`, `awk`, `file`, `ss`, `journalctl`, and pagers—are always classified as at least `moderate` risk.
+### `xops mcp` Launch Flags
+
+| Flag | Description |
+| --- | --- |
+| `--transport <mode>` | Transport mode: `stdio` (default) \| `http` |
+| `--listen <addr>` | HTTP listen address (default `127.0.0.1:8080`) |
+| `--public-url <url>` | Public origin advertised behind a reverse proxy (strict `http(s)://host[:port]` only, no path/credentials/query; automatically adds its Host and Origin to allowlists) |
+| `--tools <list>` | Enabled MCP tools or presets (default `core`: 6 headless tools with `gui` off; accepts `core`, `all`, `core,gui`, or comma-separated subsets such as `nodes,terminal_exec,file`; repeatable, fails closed on unknown or empty values) |
+| `--token-ref <store/item>` | HTTP Bearer token from Vault (mutually exclusive with `--token-file` and `--token-env`; supports `passphrase` offline vaults unlocked at startup) |
+| `--token-file <path>` | HTTP Bearer token from an owner-only file (must sit outside sandboxes) |
+| `--token-env <VAR>` | HTTP Bearer token env var name (converted to a zero-plaintext HMAC verifier at startup and original buffer zeroed) |
+| `--unlock-vault` | Require startup unlock of locked `passphrase` offline vaults (process-scoped, read-only; fails fast if no unlock channel exists; on `stdio` prompts via `/dev/tty` without touching JSON-RPC `stdin`/`stdout`) |
+| `--unlock-store <store>` | Limit startup unlock to named `passphrase` offline store(s) (repeatable or comma-separated; required for single-secret sources when multiple locked `passphrase` stores exist) |
+| `--unlock-passphrase-stdin` | Read a single-line passphrase from `stdin` on startup (max `1024 B`, trailing `\r\n` stripped, zeroed immediately; **`--transport http` only**, mutually exclusive with `stdio` and `--unlock-passphrase-env`) |
+| `--unlock-passphrase-env <VAR>` | Read vault passphrase from the named environment variable on startup (works on both `http` and `stdio`, mutually exclusive with `--unlock-passphrase-stdin`; no plaintext passphrase flag exists) |
+| `--transfer-root <dir>` | Sandbox root for MCP file transfers (expands `~/` and relative paths; defaults lazily to `$XOPS_HOME/transfers`) |
+| `--artifact-root <dir>` | Sandbox root for spilled command outputs (`16 MiB` disk cap) and GUI screenshots (defaults lazily to `$XOPS_HOME/artifacts`; if unset in embedded mode, only `gui` screenshots fall back to `transfer_root`, `local_artifact` degrades to `truncate_only`, and `read_artifact` returns `sandbox_unconfigured`) |
+| `--allow-non-loopback` | Allow non-loopback HTTP bind (denied by default; **requires** a Bearer token when enabled) |
+| `--allowed-origin <origin>` | Additional allowed non-loopback HTTP `Origin` (repeatable, CSV supported) |
+| `--allowed-host <host>` | Additional allowed non-loopback HTTP `Host` (repeatable, CSV supported) |
+| `--header-timeout` / `--shutdown-timeout` | Read-header timeout (default `10s`) / graceful shutdown timeout (default `5s`) |
+| `--max-sessions` / `--max-tracked-handles` | Max concurrent HTTP sessions (default `64`) / max tracked handles (default `256`) |
+| `--max-message-bytes` / `--http-chunk-size` | Max JSON-RPC message (default `4 MiB`, cap `32 MiB`) / HTTP streaming chunk (default `1 MiB`, range `4 KiB..64 MiB`) |
+| `--max-auth-concurrency <n>` | Max concurrent HTTP Bearer verifications (default `64`, cap `4096`) |
+| `--prune-superseded-journals` / `--fail-on-corrupt-journal` | Prune superseded WAL journals on startup (default `true`; pass `=false` to disable) / fail startup on corrupt journal (default `false`) |
+| `--policy <profile>` | Policy profile (MCP defaults to **`strict_agent`**) |
+| `--lang <en\|zh>` | Applies only to CLI help and startup errors; MCP wire tool schemas and responses always stay **canonical English** |
+
+## 2. Security Isolation, Key Allowlist, and Read-Only Vaults
+
+MCP mode enforces least-privilege isolation by default:
+
+### Directory Sandboxing and Secret Exclusion
+
+- MCP cannot read arbitrary host files or prompt on a host TTY. General local I/O is confined to `--transfer-root` and `--artifact-root`, with symlinks locked to `reject`.
+- The following features are permanently disabled in MCP mode: top-level `adhoc_rules`, default `~/.ssh/id_*` probing, `vault.remember_prompted` (forced `never`), file-based imports (`file_path`, `follow_includes`, `prune`), and edits to profiles referenced by `adhoc_rules`.
+- Startup strictly verifies that **`vault.stores.<name>.key_file`, configured SSH private keys, and `mcp.auth.token_file` reside outside `transfer_root` and `artifact_root`**, preventing sandboxed file tools from reading secrets.
+
+### Private-Key Allowlist, `ssh-agent`, and Read-Only Vaults
+
+- **Startup-frozen private-key allowlist**: Private keys configured in `config.yaml` before startup (unencrypted keys, Vault-bound encrypted keys with `passphrase_ref` + `key_fingerprint`, and certificates) form an immutable allowlist. Keys are read only during authorized SSH dials after checking that each file is a regular non-symlink file, at most `1 MiB`, with owner-only permissions (Unix owner match with zero group/other bits such as `0600` or `0400`, or Windows current-user ACL).
+- **Restart required for new keys**: Private-key paths added at runtime via MCP `nodes` calls are rejected without touching disk. Add new keys to `config.yaml` and restart MCP to load them.
+- **`ssh-agent` support**: Preload unbound encrypted keys or hardware keys into `ssh-agent` (`SSH_AUTH_SOCK` on Unix or `\\.\pipe\openssh-ssh-agent` on Windows).
+- **Read-only vaults (no CLI unlock agent dependency)**: MCP forces all Vault stores to `read_only: true`, `non_interactive: true`, and `SessionCache = nil` (never connects to or spawns the CLI local unlock agent `run/va.sock`). Read-only access is supported for `offline_aead` (`key_file` or startup-unlocked `passphrase`), `os_keychain`, and `external_helper`.
+- **Startup-only passphrase unlock**: Runs during CLI bootstrap strictly **before** binding HTTP/`stdio` listeners and loading `--token-ref`, so `--token-ref` secrets stored in a `passphrase` offline vault work directly:
+  - `--transport http`: On an interactive TTY, prompts automatically on `stderr`/TTY (no echo, askpass disabled, zero `stdout` output); also accepts `--unlock-vault`, `--unlock-passphrase-stdin` (HTTP only), or `--unlock-passphrase-env <VAR>`.
+  - `--transport stdio`: Never touches JSON-RPC `stdin`/`stdout`. Supports `--unlock-passphrase-env <VAR>`, or `/dev/tty` when `--unlock-vault` is explicitly passed. When started headless without unlock flags while locked `passphrase` stores exist, MCP prints a non-blocking warning on `stderr`. Wrong passphrases always fail fast before binding.
+  - Once startup unlock finishes, the temporary bootstrap interaction adapter is discarded immediately; MCP runtime keeps `Interaction = nil`, `OperatorReadFS = nil`, and zero runtime TTY access.
+- **Idle TTL policy**: Startup-unlocked MCP `passphrase` stores run with process-lifetime **`UnlockIdleTTL = 0`** (staying unlocked until MCP exits and zeroing memory on shutdown, avoiding silent re-locking after 15 minutes idle). MCP `key_file` stores retain their **`5m` default idle auto-lock TTL** and re-unlock headlessly on demand.
+
+### Default `strict_agent` Circuit Breaking and Human Approvals (`elicitation/create`)
+
+- MCP defaults to `strict_agent`: any final audit post-write failure triggers an irreversible halt (`503` / `-32001 gate_halted`), revoking active handles and cancelling in-flight client approval dialogs.
+- None of the 7 tools accept an `approval` argument (passing `"approval"` fails closed with `-32602`). Legacy `policy.guardrail.no_elicit_fallback` keys are rejected at startup.
+- Gated operations request human confirmation via MCP `elicitation/create` (Form mode). If the client does not support MCP `2025-06-18`/`2025-11-25` Form Elicitation or the HTTP request lacks an SSE-capable channel, XOps fails closed (`-32002 elicitation_unsupported`).
+- In trusted dev or lab setups where unprompted `moderate`-risk calls (such as `exec`) are desired, explicitly configure `policy.guardrail.approval_threshold: dangerous` or per-host `policy.guardrail.node_overrides` (e.g., `"dev-*": dangerous`). Privilege escalation, `protected_paths`, and `blocked_patterns` remain enforced.
+
+### Automatic Startup Reconciliation
+
+Before accepting traffic, the server reconciles audit crash locks and recovers dual-generation transfer WAL journals, safely quarantining uncertain commits.
+
+## 3. Streamable HTTP Endpoints and Built-In Bearer Auth
+
+Under `--transport http`, three endpoints are served behind Host/Origin protection (DNS rebinding and CSRF), Bearer auth, and halt checks:
+
+| Endpoint | Methods | Purpose |
+| --- | --- | --- |
+| `/mcp` | `POST` / `GET` / `DELETE` | Streamable HTTP JSON-RPC 2.0 endpoint for session initialization, tool calls, SSE approval streaming, and session teardown |
+| `/transfers/{transfer_id}/stream` | `PUT` / `POST` / `GET` | Constant-memory (default 1 MiB chunk) streaming upload/download up to **10 GiB**, enforcing Bearer auth and cross-session `Mcp-Session-Id` ownership; deprecated `X-Xops-Approval` returns `400 invalid_header` |
+| `/healthz` | `GET` | Minimal health probe (exempt from Bearer auth) returning `{"ready":true,"halted":false}`, or HTTP `503` when unprepared, closed, or halted |
+
+### `/mcp` Session and Header Rules
+
+- **Session initialization (`POST initialize`)**: Negotiates and freezes the protocol version and Elicitation capabilities, then mints `Mcp-Session-Id`. Defaults to at most 64 concurrent sessions; evicts idle sessions first when full and returns `503 server_busy` if all are busy. Repeated `initialize` on an active session returns `400`.
+- **Session and protocol headers**: Subsequent calls require `Mcp-Session-Id` and validate optional `MCP-Protocol-Version` headers (unsupported versions return `400 invalid_protocol_version`).
+  - On `POST /mcp`: missing `Mcp-Session-Id` returns **`400 Bad Request`** (`invalid_session`), while unknown or closed `Mcp-Session-Id` returns **`404 Not Found`** (`invalid_session`).
+  - On `GET` / `DELETE /mcp`: both missing and unknown sessions return `404`.
+- **Approval streams and lazy SSE upgrade**: Approval-capable `POST /mcp` calls must send explicit `Accept: application/json, text/event-stream` (`*/*` and `q=0` do not count as SSE support). Non-gated calls return JSON immediately; gated calls lazily upgrade to SSE with `15s` `: keepalive` heartbeats.
+- **Approval responses and cancellations**: Clients deliver approval responses or cancellations via parallel `POST /mcp` and receive **`202 Accepted`**. Unknown, expired, or duplicate elicitation IDs on a valid session return **`400 Bad Request`** (`unknown_elicitation_response`).
+- **Standalone SSE and teardown**: `GET /mcp` (with `Accept: text/event-stream`) opens an SSE channel; `DELETE /mcp` closes the session and drains in-flight calls.
+
+### Bearer Token Rules
+
+- **1-of-3 mutual exclusion**: Configure one of `token_ref` (Vault-backed, constant-time verified), `token_file` (owner-only file), or `token_env` (env var, converted to a zero-plaintext HMAC verifier at startup and original buffer zeroed).
+- **Mandatory for non-loopback**: Optional on `127.0.0.1`/`::1`; required whenever `--allow-non-loopback` is enabled.
+- **TLS guidance**: The HTTP server does not terminate HTTPS TLS directly. Place a TLS reverse proxy in front on untrusted networks and set `--public-url`, `--allowed-host`, and `--allowed-origin`.
+
+## 4. 10 GiB Streaming and One-Shot Sandboxed Transfers
+
+### Streaming Upload (`transfer` tool + `PUT /transfers/{id}/stream`)
+
+1. Call `transfer` over `/mcp` (`action: "start"`, `direction: "upload"`, `target`, `remote_path`, `total_bytes`, optional `expected_digest`, `perm`/`perm_octal`) to obtain `transfer_id`, a managed handle, and `http_stream_path` (HTTP transport only).
+2. Stream raw bytes to `PUT /transfers/{transfer_id}/stream?commit=true` with `Mcp-Session-Id` (resume with `X-Xops-Start-Offset: <bytes>`).
+3. Chunks write directly to the remote host with dual-generation CRC32 WAL persistence. When `?commit=true` reaches `total_bytes`, XOps verifies and commits atomically, returning the SHA-256 digest.
+
+### Streaming Download (`transfer` tool + `GET /transfers/{id}/stream`)
+
+1. Call `transfer` over `/mcp` (`action: "start"`, `direction: "download"`, `target`, `remote_path`, `local_dest` or alias `local_path`). Chunks stage into `--transfer-root` rather than inline Base64 (use `file read` for small inline files).
+2. Request `GET /transfers/{transfer_id}/stream` with `Mcp-Session-Id`. XOps pulls and commits inside `--transfer-root`, then streams `application/octet-stream` with `X-Xops-Transfer-Id`, `X-Xops-Transfer-State`, and `X-Xops-Transfer-Digest` headers.
+
+### Approval Scope, One-Shot Transfers, and Overwrite Rules
+
+- **Single approval and session isolation**: Under default policy, streaming uploads require approval once at `start(direction="upload")` or `resume`. Subsequent handle-bound chunks and commits run at `safe` risk within the owning session while rejecting foreign sessions (`403 session_mismatch` / JSON-RPC `-32003 authorization_denied`).
+- **One-shot sandboxed `upload` / `download`**: Operates strictly inside `--transfer-root`, supporting `recursive`, `max_files`, `max_bytes`, `resume`, `overwrite` (default `false`, failing with `already_exists`), and `no_clobber`, with symlinks locked to `reject`.
+- **CAS `expected_anchor` overwrite scope**: `expected_anchor` unlocks overwrites **only on `file` (`write`/`rename`) and upload-direction streaming `transfer` (`start(direction="upload")` and upload `resume`)**. Downloads and one-shot `upload`/`download` require explicit `overwrite: true`.
+
+### `/transfers/{id}/stream` HTTP Status Mapping
+
+| HTTP Status | Codes and Meaning |
+| --- | --- |
+| `400 Bad Request` | Removed `X-Xops-Approval` (`invalid_header`), or invalid parameters, direction, or offset (`invalid_params`, `direction_mismatch`, `invalid_offset`) |
+| `401 Unauthorized` | Bearer auth failure (`unauthorized`) or invalid session header (`invalid_session`) |
+| `403 Forbidden` | Unlisted Host/Origin (`forbidden_origin_or_host`), cross-session access (`session_mismatch`), or policy denial (`authorization_denied`) |
+| `404 Not Found` | Invalid path (`not_found`) or unknown/finalized transfer binding (`transfer_not_found`) |
+| `405 Method Not Allowed` | Method other than `GET`/`PUT`/`POST` (`method_not_allowed`) |
+| `409 Conflict` | Missing/expired handle, unconfigured sandbox, anchor mismatch, existing destination, or invalid state (`handle_not_found`, `sandbox_unconfigured`, `anchor_mismatch`, `already_exists`, `not_found`, `invalid_state`) |
+| `413 Request Entity Too Large` | Upload stream exceeded declared `total_bytes` (`transfer_size_exceeded`) |
+| `428 Precondition Required` | Extreme policy demanded re-approval on the binary stream endpoint (`elicitation_unsupported`; use `/mcp` `transfer` tool instead) |
+| `503 Service Unavailable` | Server halted or uncertain commit (`gate_halted`, `uncertain_outcome`) |
+
+## 5. Bidirectional Elicitation and Concurrency
+
+- **Negotiation**: Clients negotiate MCP `2025-06-18` or `2025-11-25` and declare Form Elicitation (`capabilities.elicitation: {}` or `{"form": {}}`). The server sends a sanitized English summary and a restricted form (`confirm: boolean` + optional audit `comment <= 256 B`); only `action: "accept"` with `confirm: true` proceeds after Round-2 verification.
+- **Concurrency and queue limits**:
+  - `stdio` separates reader and worker execution (default `32` slots, cap `256`, returning `-32006 server_busy` when full).
+  - Per-session approval queuing defaults to `8` (cap `32`, returning `-32003 approval_queue_full` on overflow).
+  - HTTP returns JSON directly when no approval is needed and upgrades lazily to POST SSE with heartbeats otherwise. Client cancellations, approval expiry, and engine halts proactively send `notifications/cancelled` to dismiss stale dialogs.
+
+## Related Documentation
+
+- [MCP Protocol Reference](../reference/mcp): Complete action lists, parameter details, output spilling, and error codes
+- [MCP Tunnel and Mux Tools](./mcp-tunnels): Managing SSH forwards and ControlMaster handles via MCP
+- [Config Reference](../reference/config): Top-level `mcp:` and `policy.guardrail` schema details

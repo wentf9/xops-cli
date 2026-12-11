@@ -1,109 +1,166 @@
-# MCP stdio SSH 隧道
+# MCP 隧道与多路复用工具
 
-通过 `xops mcp serve` 启动的 stdio MCP 提供 SSH 本地转发（`-L`）和远程转发（`-R`），用于浏览器访问远端 Web 服务、本地测试连接远端数据库，以及远端程序访问本地开发服务。HTTP MCP 不注册隧道工具，MCP 不提供动态 SOCKS5 转发（`-D`）。
+`tunnel` 是 XOps MCP 服务端默认启用的核心工具之一，在 **`stdio`** 与 **Streamable HTTP** 传输下均可用。它用于在护栏与审计约束下创建、查询和关闭 SSH 端口转发、动态 SOCKS5 代理、StreamLocal Unix 套接字、L3 TUN 隧道以及 ControlMaster 连接复用。
 
-## 运行位置与准备
+## 1. 支持的 9 个操作（`action`）
 
-“本地”始终指 **XOps MCP 进程所在机器**。客户端把 stdio 服务运行在容器或远程开发环境中时，本地监听和目标访问也发生在该环境。
-
-| 模式 | 监听位置 | 目标地址的解析与连接位置 |
+| 类别 | `action` | 功能 |
 | --- | --- | --- |
-| `local`（`-L`） | MCP 进程所在机器 | SSH 节点 |
-| `remote`（`-R`） | SSH 节点 | MCP 进程所在机器 |
+| **转发管理** | `start_forward` | 建立受管转发并返回带世代校验的 `handle` / `handle_token`（支持 `request_id` 幂等与 `ttl_seconds` 自动回收） |
+| | `inspect_forward` | 查询受管转发的实时绑定地址与状态 |
+| | `stop_forward` | 停止并释放指定转发句柄 |
+| **ControlMaster 复用** | `start_mux` | 启动受管 ControlMaster 多路复用主控（支持 `request_id` 幂等与 `ttl_seconds` 自动回收） |
+| | `inspect_mux` | 查询受管 ControlMaster 会话状态 |
+| | `stop_mux` | 停止并释放受管 ControlMaster 会话 |
+| | `probe_mux` | 探测指定 `socket_path` / 目标的既有 ControlMaster 存活状态 |
+| | `control_mux` | 向活跃 ControlMaster 发送控制命令（`mux_action`：`check` \| `conninfo` \| `channels` \| `forward` \| `cancel` \| `exit` \| `stop`；拒绝 `proxy`） |
+| **全局列表** | `list` | 列出当前 MCP 服务端全部活跃的转发与 ControlMaster 句柄（含 `request_id`、`created_at` 与 `expires_at`） |
 
-提前配置节点、凭据和可信主机密钥；隧道使用已配置的 ProxyJump，运行期间不会询问密码或确认未知主机密钥。每条隧道使用本次准入校验的节点和跳板配置视图，之后的普通配置变更不会将它重定向到其他目标。CLI 配置文件的外部修改仍需重启 MCP 加载。
+## 2. 转发类型与调用示例
 
-`nodeID` 接受已保存的节点 ID、别名及 `openssh:web` 形式的 OpenSSH 节点 ID。使用 OpenSSH 别名 `web` 创建后，返回的规范 ID `openssh:web` 可直接用于创建重试、新建隧道和列表筛选。未带前缀的同名别名优先匹配已保存节点；`openssh:` 前缀保留 OpenSSH 命名空间。
+`start_forward` 支持 4 种 `direction`（`local`、`remote`、`dynamic`、`tun`）以及 `tcp` 和 `unix`（StreamLocal）端点类型：
 
-OpenSSH 标识及别名解析出的 OpenSSH ID 不得包含空白或控制字符。包含这些字符的请求会在策略检查前报错，保证节点策略使用的名字与实际连接一致。
-
-## 工具与示例
-
-| 工具 | 输入 | 用途 |
-| --- | --- | --- |
-| `tunnel`，`action: "create"` | `requestID`、`nodeID`、`mode`、`listenPort`、`targetHost`、`targetPort`，可选 `listenHost`、`ttlSeconds` | 创建隧道并返回状态 |
-| `tunnel`，`action: "list"` | 可选 `nodeID`、`state` | 列出当前进程持有的隧道和保留的终态记录 |
-| `tunnel`，`action: "status"` | `tunnelID` | 查询单条隧道 |
-| `tunnel`，`action: "stop"` | `tunnelID` | 停止监听，并关闭已有转发连接 |
-
-节点停用或删除后，仍可用保留记录中的规范 `nodeID` 筛选历史隧道，并继续使用 `state` 过滤。历史规范 ID 优先于当前同名别名；其他别名按当前节点配置解析。历史查询仍执行当前全局和节点策略，不能绕过审批。列表请求取消或到期会取消节点解析及本次查询，不改变后台隧道的 TTL。
-
-将 SSH 节点 `web-1` 的回环 Web 服务转发到本地自动分配的端口：
+### 本地端口转发（`-L`）
 
 ```json
 {
-  "requestID": "web-preview-001",
-  "nodeID": "web-1",
-  "mode": "local",
-  "listenHost": "127.0.0.1",
-  "listenPort": 0,
-  "targetHost": "127.0.0.1",
-  "targetPort": 3000,
-  "ttlSeconds": 3600
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "local",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:18080",
+  "target_kind": "tcp",
+  "target_addr": "127.0.0.1:80"
 }
 ```
 
-创建结果的 `tunnel.listenAddress` 是可使用的监听地址，包含实际分配的端口。浏览器须能访问该机器的监听地址；在同一机器运行时，可打开 `http://<listenAddress>`。
-
-让 SSH 节点 `worker-1` 通过其回环端口访问本地开发服务：
+### 远端端口转发（`-R`）
 
 ```json
 {
-  "requestID": "worker-callback-001",
-  "nodeID": "worker-1",
-  "mode": "remote",
-  "listenHost": "127.0.0.1",
-  "listenPort": 18080,
-  "targetHost": "127.0.0.1",
-  "targetPort": 8080,
-  "ttlSeconds": 1800
+  "action": "start_forward",
+  "target": "worker-01",
+  "direction": "remote",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:9000",
+  "target_kind": "tcp",
+  "target_addr": "127.0.0.1:3000"
 }
 ```
 
-此例的目标 `127.0.0.1:8080` 位于 MCP 进程所在机器。远端须允许 SSH TCP 转发；`GatewayPorts` 决定实际绑定范围，返回的请求地址不能证明远端只监听回环接口。
+### 动态 SOCKS5 代理（`-D`）、StreamLocal（`unix`）与 L3 TUN（`tun`）
 
-`listenHost` 默认 `127.0.0.1`，接受 IP 字面量或 `localhost`；IPv6 使用不带方括号的地址，例如 `::1`。`listenPort` 为 `0–65535`，`0` 请求自动分配；目标端口为 `1–65535`。每次新建使用新的 `requestID`，查询和停止使用返回的 `tunnelID`。
+```json
+{
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "dynamic",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:1080"
+}
+```
 
-## 生命周期与限制
+> 本地 Unix 套接字 `bind_addr` 支持相对路径，会自动锚定在 `--transfer-root`（或 `--artifact-root`）沙箱目录内：
 
-`running` 表示监听建立，不表示目标服务已验证可达。目标服务不可达等单次连接错误写入 `lastConnectionError`，隧道仍可接受后续连接。启动或 SSH 连接失败进入 `failed`，原因保存在 `error`。
+```json
+{
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "local",
+  "bind_kind": "unix",
+  "bind_addr": "xops-local.sock",
+  "target_kind": "unix",
+  "target_addr": "/var/run/docker.sock"
+}
+```
 
-| 状态 | 含义 |
-| --- | --- |
-| `starting` | 正在建立连接和监听 |
-| `running` | 监听已建立 |
-| `stopping` | 已请求停止，正在回收资源 |
-| `stopped` | 当前进程持有的隧道资源已回收 |
-| `expired` | 有效期结束，资源已回收 |
-| `failed` | 启动、连接或清理失败，查看错误信息 |
+```json
+{
+  "action": "start_forward",
+  "target": "gateway-01",
+  "direction": "tun",
+  "tun_mode": "point_to_point",
+  "tun_local_unit": 0,
+  "tun_remote_unit": 0
+}
+```
 
-创建发布前取消请求会终止启动；发布成功后，工具调用结束不会关闭隧道。同一 `requestID` 与规范化参数的重试返回原记录，不延长有效期；参数改变会报冲突。终态记录不会重新启动，处理失败原因后需使用新请求 ID。
+### 列举、检查、幂等、TTL 与关闭转发
 
-隧道在主动停止、到期、SSH 断线或 MCP 进程退出时清理；不会自动重连或跨进程恢复。停止超时后清理仍继续，应查询状态。远程转发停止后返回 `remoteRelease: "unconfirmed"`：本地资源回收不等于已经确认远端端口释放，特别是网络中断时，远端 SSH 服务可能稍后才回收监听。
+在 `start_forward` 或 `start_mux` 中传入可选的 `request_id`（`1..128` 字符，维护 256 条有界幂等表并检测参数漂移），可防止重试时重复建链。传入 `ttl_seconds`（`1..86400`）可在到期后自动回收句柄并记入审计日志：
 
-正常停止过程中由关闭监听产生的 EOF 按取消处理，不会将任务标为 `failed`。未请求停止时的监听中断，以及非预期的监听关闭错误仍会报告失败。
+```json
+{
+  "action": "start_forward",
+  "target": "web-01",
+  "direction": "local",
+  "bind_kind": "tcp",
+  "bind_addr": "127.0.0.1:18080",
+  "target_kind": "tcp",
+  "target_addr": "127.0.0.1:80",
+  "request_id": "web01-http-preview-1",
+  "ttl_seconds": 600
+}
+```
 
-ProxyJump 建连中途取消、超时或关闭 MCP 时，会回收已经建立的跳板连接，即使下游 SSH 握手尚未完成或网络已无响应。
+```json
+{ "action": "list" }
+```
 
-远程监听的建立和关闭请求各有独立的 10 秒上限，建立阶段也响应任务取消。请求超时或建立阶段被取消时，会中断该隧道独占的 SSH/ProxyJump 传输并回收本地资源；远端端口释放仍报告为 `unconfirmed`。
+```json
+{ "action": "inspect_forward", "handle_token": "<token-from-start_forward>" }
+```
 
-| 限制 | 当前值 |
-| --- | --- |
-| 默认有效期 / 最大有效期 | 1 小时 / 24 小时，由 `ttlSeconds` 设置 |
-| 启动超时 | 30 秒，不含审批等待 |
-| 活跃隧道数量 | 每个 MCP 进程最多 16 条，启动和清理中的任务计入限额 |
-| 每条隧道并发连接 | 64 个，超额连接立即关闭 |
-| 终态记录保留 | 24 小时，进程退出时清空 |
-| 总记录数 | 1024 条；达到上限时拒绝新建，等待记录过期或重启服务 |
+```json
+{ "action": "stop_forward", "handle_token": "<token-from-start_forward>" }
+```
 
-每条隧道持有独立 SSH 连接和跳板链，停止单条隧道不关闭普通 MCP SSH/SFTP 连接或其他隧道。读写沿用 SSH 转发的有界等待；空闲读超过 5 分钟或写操作超过 1 分钟会关闭相应转发连接。
+## 3. ControlMaster 多路复用示例
 
-## 审批与审计
+`start_mux` 会展开 `~` 与 `%C` 等 OpenSSH 路径令牌，并在结果中返回展开后的具体 `socket_path`。由于 MCP 下没有交互终端，`control_master` 请使用 `"yes"` 或 `"auto"`（不要使用 `"ask"` 或 `"autoask"`）：
 
-回环本地转发和停止操作为 `moderate`；远程转发及非回环本地监听为 `dangerous`；列表和状态查询为 `safe`。是否需要审批取决于 `guardrail` 阈值和节点策略。审批展示方向、监听地址、目标地址和有效期，并绑定完整规范化参数；拒绝、取消和审批错误不会创建任务。
+```json
+{
+  "action": "start_mux",
+  "target": "web-01",
+  "socket_path": "~/.xops/mcp-mux-%C",
+  "control_master": "yes",
+  "control_persist": "10m"
+}
+```
 
-未指定 `nodeID` 的列表查询会检查全局策略及结果涉及的每个节点策略；任一策略要求审批，就需要对完整节点集合统一审批。拒绝、取消或按配置禁止无审批执行时，不返回部分列表。状态筛选只纳入匹配记录的节点；审批和审计记录完整节点集合。列表返回策略检查对应的快照，审批等待期间不会额外加入未经检查的节点；新版协议的审批续传若发现节点集合变化，会拒绝旧审批，需要重新查询。
+后续调用 `probe_mux` 或 `control_mux` 时，**显式传入的 `socket_path` 按字面路径使用，不展开 `~` 或 `%C`**。请直接传入 `start_mux` 返回的展开路径；若已在 `config.yaml` 中配置 `options.control.path`，也可省略 `socket_path`：
 
-全局阈值独立检查，`"*"` 等节点覆盖规则不能降低未指定 `nodeID` 时的审批要求，空结果也适用。指定节点的查询继续采用该节点的覆盖规则。
+```json
+{
+  "action": "control_mux",
+  "target": "web-01",
+  "socket_path": "<expanded-socket_path-returned-by-start_mux>",
+  "mux_action": "check"
+}
+```
 
-创建、运行和终态记录使用同一操作 ID 关联审计。创建前的审计失败会阻止启动；已经运行后的审计失败通过 `auditError` 返回，不自动重新创建隧道。查询状态不会为服务流量增加应用层认证，目标服务仍使用自身的认证机制。
+```json
+{
+  "action": "stop_mux",
+  "handle_token": "<token-from-start_mux>"
+}
+```
+
+## 4. 句柄生命周期与 MCP 安全限制
+
+- **世代防串扰与自动清理**：每个活跃句柄都带有世代令牌，防止句柄复用时误关其他会话。MCP 服务正常关闭或进入 `strict_agent` 熔断态时，会自动关闭并吊销全部活跃受管句柄，不遗留孤儿监听端口。
+- **`tunnel` 专属安全加固**：
+  - **本地 Unix 套接字沙箱（`-L` / `-D`）**：严格限定在 `--transfer-root` 或 `--artifact-root` 沙箱目录内，强制不自动删除已有套接字（`StreamLocalBindUnlink=no`），并阻断目录穿越与软链逃逸。
+  - **本地 TCP 仅限回环**：`tunnel` 的本地 TCP `bind_addr` 仅允许显式回环地址（如 `127.0.0.1:<port>`、`[::1]:<port>`），拒绝空主机、`*`、`0.0.0.0`、`::` 与非回环网卡。如需转发远程 X11/VNC 显示端口，可通过 `--tools all`、`--tools core,gui` 或 `mcp.enabled_tools` 开启 `gui` 工具后使用其 `open_session`。
+  - **拒绝 `-R` 反向动态 SOCKS5**：仅允许指定目标地址的 `-R` 远端转发，拒绝省略目标地址的反向动态 SOCKS5。
+  - **禁止经 `control_mux` 追加本地 Unix 转发**：本地 Unix 转发必须走受沙箱约束的 `start_forward`。
+  - **禁用 Agent 转发与外部原生 Mux 入站**：MCP 隧道会话强制禁用 SSH Agent 转发与外部 `/usr/bin/ssh` 入站复用。
+  - **TUN 限制**：仅支持 Linux 和 macOS 上的 L3 `point_to_point`；L2 `ethernet` 返回 `invalid_params`（`-32602`）。
+- **认证前置提醒**：启动前已在 `config.yaml` 中配置的私钥节点可直接通过启动期冻结密钥白名单认证，未绑定 Vault 口令的加密私钥可配合本机 `ssh-agent` 使用（详见 [MCP 服务与 HTTP 流式传输](./mcp-http)）。
+
+## 相关参考
+
+- [MCP 服务与 HTTP 流式传输](./mcp-http)
+- [MCP 协议参考](../reference/mcp)
+- [SSH、隧道与多路复用](./ssh)

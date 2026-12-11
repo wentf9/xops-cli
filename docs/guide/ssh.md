@@ -1,284 +1,206 @@
-# SSH 与提权
+# SSH、隧道与多路复用
 
-`xops ssh` 用于交互式登录主机、执行单条远程命令或建立端口转发隧道。
+XOps 沿用 OpenSSH `ssh(1)` 的命令行用法，支持 52 项 OpenSSH 选项的 4 层配置解析、统一连接池以及跨平台 ControlMaster 连接复用，覆盖交互式登录、单条远端命令与端口/SOCKS5/TUN 隧道转发。
+
+### 命令选择
+
+| 需求 | 推荐命令 |
+| --- | --- |
+| 交互式登录、单条命令、查看生效配置（`-G`）或一次性 OpenSSH 转发 | `xops ssh` |
+| 长期运行的本地/远端/SOCKS5/TUN 隧道，需要清晰子命令与 `--json` 就绪摘要 | `xops tunnel`（别名 `forward`） |
+| 启动、检查、动态增删转发或关闭后台 ControlMaster 连接复用主控 | `xops mux`（或 `xops ssh -O`） |
+
+## 1. 交互式 SSH 与单次命令（`xops ssh`）
 
 ```bash
-# 通过节点别名快速登录
+# 使用托管节点 ID 或别名登录
 xops ssh web-01
 
-# 指定私钥与用户名登录
-xops ssh -i ~/.ssh/id_ed25519 deploy@192.0.2.10
+# 临时直连并覆写端口、用户、私钥与跳板链
+xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
+xops ssh web-01 -vvv
+xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# 通过跳板机（ProxyJump）登录
-xops ssh -J bastion.example.com deploy@192.0.2.10
+# 覆盖 OpenSSH 选项（52 项）与自定义 DNS
+xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
+xops ssh --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-01
+
+# 预览最终生效的 52 项配置（不建连）或作 ProxyCommand stdio 转发
+xops ssh web-01 -G --json
+xops ssh -W %h:%p bastion
+
+# 控制 PTY 分配
+xops ssh -t web-01 top
+xops ssh -tt web-01 htop
+xops ssh web-01 -T uname -a
+
+# 非交互单命令输出 JSON（交互登录与 -t/-tt PTY 拒绝 --json）
+xops ssh web-01 --json uname -a
 ```
 
-直连跳板支持 IP、FQDN 或 `host:port`；不带域名后缀的单标签跳板名称（如 `-J jumphost`）需预先保存为节点、配置别名，或在 `~/.ssh/config` 中存在对应 `Host` 块（不支持通配符别名）。以显式用户名连接同一台主机时，凭据保持独立隔离。
+已知本地标志（短参数及可读长别名）可写在目标主机之前或之后，持续识别至首个远端命令词或 `--`，其后参数原样透传。
 
-- **用户名与端口参数优先级**（遵循 OpenSSH 原生语义）：
-  - `xops ssh` 与单目标 `xops exec`：显式 `-l`/`-p` 以及 `-o User`/`-o Port` 覆盖目标地址中的 `user@` 与 `:port`。
-  - `xops sftp`（对齐原生 `sftp(1)`）：显式 `-P`（`--port`）以及 `-o User`/`-o Port` 覆盖目标地址中的 `user@` 与 `:port`（同时支持 `-c`/`--cipher`；不注册 `-l` 与 `-p`）。
-  - `xops scp`（对齐原生 `scp(1)`）：单个端点内联的 `user@`/`:port` 优先于全局标志（支持 `-P`/`--port`、`-c`/`--cipher`、`-o User`/`-o Port`；不注册 `-l` 与 `-p`）；未写内联用户名或端口的端点再回退使用全局选项。批量 `xops exec`（`--ifile` 或多 `--host`）：单个端点内联 `user@`/`:port` 优先于全局 `-l`/`-p`；未写内联用户名或端口的端点再回退使用全局标志。
+### 常用选项速查
 
-## 连接诊断
+| 选项 | 说明 |
+| --- | --- |
+| `-p` / `--port <port>`、`-l` / `--user <user>` | 覆写远端端口 / 登录用户名 |
+| `-i` / `--identity` / `--identity-file <file>` | 指定私钥文件（可重复；自动发现 `<key>-cert.pub`；未入库加密私钥交互提示口令） |
+| `-J` / `--jump` / `--proxy-jump <hops>` | 单级或多级跳板链（逗号分隔，如 `jump1,jump2`） |
+| `-o` / `--option <Key=Value>` | OpenSSH 选项覆盖（可重复，支持全部 52 项选项） |
+| `-A` / `-a` | 启用 / 显式禁用 SSH Agent 转发（也可用 `-o ForwardAgent=<path>` 指定自定义 Agent 套接字） |
+| `-g` / `-n` / `-c` / `--cipher <ciphers>` | 允许非回环端口转发 / 将 stdin 重定向到空设备 / 指定加密算法列表 |
+| `-4` / `--ipv4`、`-6` / `--ipv6` | 强制仅使用 IPv4 或 IPv6（长别名不可带 `=value`） |
+| `-t` / `-tt` / `-T` | 请求 PTY / 即使本地无 TTY 也强制分配 PTY / 禁用 PTY |
+| `-e <char\|none>` | 设置或关闭交互式本地转义前缀（默认 `~`，见下表） |
+| `-s` | 将远端参数作为 SSH Subsystem 启动（如 `xops ssh -s web-01 sftp`） |
+| `-L` / `-R` / `-D` / `-w` | 本地、远端（含 `-R [bind:]port` 反向动态 SOCKS5）、动态 SOCKS5（含 Unix 套接字）、L3 TUN 转发（可重复） |
+| `-W <host:port>` | Stdio 转发（支持 `%h`/`%p` 展开与半关闭，可直接作 `ProxyCommand`） |
+| `-M` / `-MM` | 启用 ControlMaster（`-M` = `yes`，`-MM` = `ask`） |
+| `-S` / `--control-path` / `--socket <ctl_path>` | 指定 ControlMaster 套接字路径（传 `none` 禁用；控制命令按字面路径直连，不展开 `~`/`%C`） |
+| `-O <ctl_cmd>` | 控制活跃主控：`check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` |
+| `-N` / `-f` | 不执行远端命令 / 认证后跨进程脱离后台运行（四平台通用） |
+| `-G` | 打印目标生效的 52 项配置并退出（不建连，支持 `--json`） |
+| `-v` / `--verbose`（`-vv`/`-vvv`）、`-q` / `--quiet` | 向 `stderr` 输出分级脱敏诊断日志 / 静默模式（不污染 `stdout` 或 `--json`） |
+| `--tun-mode <mode>` | `-w` 隧道模式：L3 `point_to_point`（默认）；L2 `ethernet` 当前返回 `unsupported` |
+| `--priv` / `--sudo` / `--su` / `--doas` / `--privilege <method>` | 显式启用提权（见下文；另支持 `--privilege-user`、`--privilege-non-interactive`、`--privilege-prompt-pattern`、`--privilege-timeout`、`--password-ref`、`--prompt-password`） |
+| `--remember [--alias <name>]` / `--no-remember` | 单次覆盖 `vault.remember_prompted` 自动记忆策略（不可与 `-G`/`-O`/`-f`/`-N`/`-W` 或 `ForkAfterAuthentication=yes` 同用） |
+| `--policy <profile>`、`--dns-server <spec,...>`、`--lang <en\|zh>`、`--json` | 全局策略档、自定义 DNS、显示语言与结构化输出（纯交互会话拒绝 `--json`） |
+
+### 交互式本地转义序列（默认前缀 `~`）
+
+在交互式 PTY 会话行首（回车后）输入以下序列可控制本地会话（传 `-e none` 可禁用）：
+
+| 序列 | 作用 |
+| --- | --- |
+| `~.` | 立即断开当前 SSH 会话（退出后自动恢复终端光标可见性） |
+| `~^Z` | 挂起当前 SSH 客户端到后台（仅在支持进程组挂起的终端环境生效） |
+| `~#` | 列出当前活跃的转发与会话通道 |
+| `~?` | 显示转义序列帮助 |
+| `~~` | 向远端发送字面 `~` 字符 |
+
+### 交互式提权（显式启用）与自动记忆
+
+XOps 不会隐式继承节点或模板中保存的提权策略，需要提权时必须显式传入标志：
 
 ```bash
-xops ssh -v web-01
-xops ssh -vv web-01 uptime
-xops ssh -vvv -N -L 8080:127.0.0.1:80 web-01
-xops ssh -v web-01 uptime >output.log 2>ssh.log
-```
-
-- `-v` 显示连接、主机密钥验证、最终成功的认证方式、协商算法和会话结果；`-vv` 增加请求确认、提权交互及转发连接信息；`-vvv` 再增加终端交接与会话清理信息。诊断采用 OpenSSH 风格的 `debug1/2/3:` 前缀，写入 stderr，不改变远程 stdout。
-- 认证成功行中的 `using "publickey"`、`using "password"` 或 `using "none"` 表示实际完成握手的方法；多阶段认证还显示成功链。`MAC: <implicit>` 表示 AES-GCM 或 ChaCha20-Poly1305 自带完整性保护，无需独立 MAC，并非没有校验；非 AEAD 算法显示实际 HMAC 名称，无法确认的值显示 `<unknown>`。
-- `-q` 隐藏诊断及隧道就绪提示，不隐藏远程输出、失败报错或安全确认。与 OpenSSH 一样，顺序有影响：`-qv` 启用诊断，`-vq` 关闭诊断，`-vqv` 不立即恢复 DEBUG1。
-- `--debug` / `--log-level` 控制另一套内部日志，不受 `-v/-q` 改写。远程命令自己的 `-v` 放在命令名称之后，例如 `xops ssh -v web-01 curl -v https://example.com`。
-- 诊断不打印用户命令、脚本、密码或私钥正文；提权调用使用脱敏载荷，但包含主机、用户名、指纹、密码提示词及转发地址，分享日志前仍需检查。`-vvv` 不提供完整的 SSH 内部报文跟踪。
-- 若某类管道不支持诊断输出，请将 stderr 重定向到普通日志文件。诊断输出失败会使本次操作报错，不代表远程命令未执行，请勿因此直接重试。`-f -N` 只显示前台验证阶段的诊断，不保留后台持续日志。
-
-## 执行远程命令与管道脚本
-
-除进入交互式终端外，`xops ssh` 也可以直接在远端执行命令或通过管道运行脚本：
-
-```bash
-# 原生执行单条远程命令（默认 server 模式，原样转发给远端默认 Shell）
-xops ssh web-01 uptime
-xops ssh --host web-01 --interpreter server uname -a
-
-# 使用 Bash 执行命令，不加载登录环境
-xops ssh --host linux-01 --interpreter bash --launch-dialect posix --login-shell=false id
-```
-
-- **解释器选择**：默认使用远端 Shell；需要指定时，可选择 `server`、`bash`、`sh`、`zsh`、`fish`、`powershell`、`pwsh` 或 `cmd`。参数搭配见[命令执行](./exec#解释器选择与跨平台执行)。Windows、macOS 和 Linux 均可在终端中运行。
-- **登录环境控制**：使用 `bash`、`zsh` 或 `fish` 时可通过 `--login-shell` 控制是否加载登录环境；`--no-login` 为 Bash 兼容参数（等效于非登录 `bash -c`）；`server` 模式不接受登录选项。
-- **伪终端控制（PTY）**：
-  - `-T`（`--disable-tty`）：禁止为会话分配伪终端（对应 `-o RequestTTY=no`）。
-  - `-t`（`--force-tty`）：在本地输入为终端时强制为远程命令分配 PTY；多次指定（`-tt`）即使本地标准输入被重定向或非终端也强制请求远端分配 PTY（对应 `-o RequestTTY=no|yes|force|auto`）。命令行出现多个 `-T` 与 `-t` 时按最后出现的选项生效，显式 Flag 优先于 `-o RequestTTY` 选项。
-- **输入流与 Shell 路由**：
-  - **终端无命令**：标准输入为终端且未传命令时，打开交互式 PTY 登录 Shell。
-  - **管道脚本（如 `cat script.sh | xops ssh web-01`）**：默认由远端 Shell 读取并执行；若节点配置了 `bash`、`sh`、`zsh` 或 `fish`，则使用该解释器和节点的登录设置。
-  - **空命令保护**：显式传入空字符串（如 `xops ssh web-01 ""`）会直接报错拒绝，不会误打开交互式 Shell。
-- **中断与输出**：可按 `Ctrl+C` 中断操作。若通过管道输出时提示不支持，可改为直接在终端运行，或用 `xops exec` 执行非交互命令并将结果保存到文件。
-
-## 首次连接自动保存节点
-
-通过 `ssh`、`sftp`、`scp` 或 `exec` 首次连接新主机时，XOps **仅在连接和身份认证成功后**才保存节点、主机和身份信息：
-- 连接超时、拒绝连接、认证失败或认证前取消不会留下垃圾节点。
-- 节点保存在打开 Shell 或执行命令之前完成，后续命令失败不会删除已认证节点；已有节点连接失败也不会被删除。
-- `--remember never` 既不保存密码/口令机密，也不会自动保存新的节点地址条目（已预先保存的节点保持不变）。
-
-例如，首次执行 `xops ssh root@192.0.2.10`（默认 22 端口）连接失败不会创建 `:22` 节点；随后执行 `xops ssh root@192.0.2.10:2222` 认证成功后仅保存 `:2222` 节点，下次省略端口即可直接匹配它（若同一主机保存了多个不同端口，仍需指定端口或使用别名）。
-
-若保存节点失败，本次连接会报错。若提示配置可能已经保存，请先用 `xops host list` 检查，再决定是否重试。
-
-## SSH 认证方式与多因素认证 (MFA)
-
-XOps 支持标准 SSHv2 的多种身份认证机制，以及由服务器端发起的任意多阶段多因素认证（MFA / 2FA）流程。
-
-### 支持的认证方式
-
-| 认证方式 | 协议方法名 | 说明与特性 |
-| --- | --- | --- |
-| **公钥认证** | `publickey` | 支持 RSA、Ed25519、ECDSA、PKCS#8、PEM 等密钥格式；支持口令保护的私钥文件，支持交互式提示或 `--passphrase-stdin` 管道传入口令。 |
-| **密码认证** | `password` | 传统静态口令认证；支持安全凭据库安全加密存储（zero-plaintext），支持交互式安全提示或 `--password-stdin` 管道传入。 |
-| **键盘交互质询** | `keyboard-interactive` (RFC 4256) | 服务器发起的交互式问答（如 PAM 动态质询、静态安全问题等）。支持**人工交互输入**（自动根据提示属性开启/关闭回显）、**正则自动化匹配规则**（`keyboard_interactive.rules`），答案来源支持复用登录密码（`login_password`）、复用动态口令（`otp`）、凭据库托管机密（`secret`）以及外部命令提供者（`command`）。 |
-| **一次性动态口令** | `otp` (RFC 6238 / RFC 4226) | 基于时间的动态口令（TOTP）。内置纯 Go 标准库实现的 RFC 6238 算法（支持标准 Base32 密钥及 `otpauth://` URI 格式，支持 SHA1/SHA256/SHA512、6/8 位及自定义步长）。支持凭据库托管密钥（`totp_secret_ref`）、外部命令提供者（`command`）以及命令行单次会话覆盖参数（`--otp` / `--otp-stdin`）。 |
-| **多阶段多因素认证** | `PartialSuccessMethods` 编排 | 自动识别服务器的多阶段认证要求（例如：公钥 + 密码、密码 + TOTP、公钥 + TOTP、密码 + 静态安全问题等），按阶段自动流转至全部认证通过。 |
-
-### 配置与使用示例
-
-#### 1. 配置文件（`~/.xops/xops_config.yaml`）
-
-XOps 严格遵守 Schema v2 架构规范与零明文安全策略：
-- `hosts` 定义网络主机与端口；
-- `identities` 维护认证身份，私钥口令、登录密码、TOTP 密钥和质询答案一律由凭据库托管，配置文件中仅保存 `*_ref` 引用；
-- `nodes` 聚合 `host_ref` 与 `identity_ref`，形成可直接连接的节点条目。
-
-```yaml
-hosts:
-  bastion-host:
-    address: 198.51.100.1
-    port: 22
-
-identities:
-  opsadmin-mfa:
-    user: opsadmin
-    auth_type: auto             # 可选：auto、key、password、agent、otp、keyboard-interactive
-    key_path: ~/.ssh/id_ed25519 # 公钥认证密钥路径
-    
-    # 方式 A：TOTP (OTP) 自动化配置
-    otp:
-      totp_secret_ref:          # 凭据库托管的 TOTP 种子引用（通过 xops identity credential set 录入生成）
-        store_id: file
-        item_id: totp-seed
-      prompt_pattern: '(?i)verification code|otp' # 可选：当质询提示词匹配该正则时自动提供 OTP
-      # 也可通过外部命令动态获取 OTP（与 totp_secret_ref 二选一，禁止使用 Shell 特殊元字符）：
-      # command: "/usr/local/bin/get-totp"
-      # args: ["--account", "opsadmin"]
-      # timeout: 5s
-
-    # 方式 B：键盘交互质询 (Keyboard-Interactive) 自动化规则
-    keyboard_interactive:
-      rules:
-        # 规则 1：静态安全问题，答案由安全凭据库托管（source: secret）
-        - name: security_question
-          prompt_pattern: '(?i)favorite city'          # 正则匹配服务器 Prompt 文本（必填）
-          instruction_pattern: '(?i)answer carefully' # 可选：正则匹配服务器说明文本
-          source: secret                              # 来源类型：secret、command、login_password、otp
-          secret_ref:                                 # 凭据引用（通过 xops identity credential set 录入生成）
-            store_id: file
-            item_id: city-answer
-
-        # 规则 2：外部命令提供者（source: command），从外部密码管理器动态读取答案
-        - name: corporate_sso_token
-          prompt_pattern: '(?i)one-time passcode'
-          source: command
-          command: "op"
-          args: ["read", "op://Employee/bastion/passcode"]
-          timeout: 5s
-
-        # 规则 3：服务器通过质询提问密码时，自动复用当前身份的登录密码
-        - name: pam_password
-          prompt_pattern: '(?i)password'
-          source: login_password
-
-        # 规则 4：服务器通过质询提问动态口令时，自动复用当前身份配置的 OTP
-        - name: pam_otp
-          prompt_pattern: '(?i)authenticator code'
-          source: otp
-
-nodes:
-  bastion-mfa:
-    host_ref: bastion-host
-    identity_ref: opsadmin-mfa
-    sudo_mode: none
-```
-
-#### 2. 通过 CLI 安全录入凭据
-
-机密无需（且不允许）在 YAML 文件中手写明文，使用 `xops identity credential set` 配合 `--password-stdin` 即可安全录入对应机密：
-
-```bash
-# 录入登录密码与私钥解密口令
-xops identity credential set opsadmin-mfa --kind login_password --password-stdin
-xops identity credential set opsadmin-mfa --kind passphrase --password-stdin
-
-# 录入 TOTP 共享密钥（支持 Base32 密钥或 otpauth:// URI，自动在身份中配置 totp_secret_ref）
-printf '%s\n' 'JBSWY3DPEHPK3PXP' | xops identity credential set opsadmin-mfa --kind totp_secret --password-stdin
-
-# 录入特定质询规则的静态回答（需在 keyboard_interactive.rules 中已声明该规则 name）
-printf '%s\n' 'Beijing' | xops identity credential set opsadmin-mfa --kind challenge_answer --rule security_question --password-stdin
-```
-
-#### 3. 命令行临时覆盖与人工交互回退
-
-- **临时传入当前动态口令（会话单次覆盖）**：
-  在终端中临时连接开启了 2FA/OTP 的服务器时，可直接通过命令行参数传入当前的动态口令，单次优先使用，不改动身份的持久化配置：
-  ```bash
-  # 通过 --otp 传入当前动态口令
-  xops ssh --otp 839201 bastion-mfa
-
-  # 通过管道安全传入动态口令（避免暴露在进程列表）
-  printf '%s\n' '839201' | xops ssh --otp-stdin bastion-mfa
-  ```
-
-- **无配置时的交互式提示**：
-  若服务器启用了 `keyboard-interactive` 挑战，而当前配置中未指定匹配规则，XOps 不会凭关键字猜测问题类型，而是直接在终端安全展示服务器发起的原始挑战问题，由用户人工输入答案：
-  - 若服务器标记该问题不需要回显（如密码/PIN），终端将关闭回显以保护隐私；
-  - 若服务器标记该问题允许回显（如确认信息/普通文本），终端将正常显示用户键入的字符。
-
-## Sudo / Su 提权
-
-```bash
-# 打开提权后的交互式 Shell
+# --priv 沿用节点/模板配置；未配置或为 none（含临时主机）时回落 auto 探测
+xops ssh --priv web-01
 xops ssh --sudo web-01
+xops ssh --sudo --password-ref offline/web01-sudo web-01
+xops ssh --doas --privilege-user postgres web-01
+xops ssh --su --prompt-password web-01
 
-# 排查提权：显示模式选择、密码交互与远端就绪阶段
-xops ssh -vv --sudo web-01
+# 交互式全屏提权命令（-t/-tt、-o RequestTTY=yes 或 request_tty: yes）
+xops ssh -t --sudo web-01 top
+xops ssh -o RequestTTY=yes --sudo web-01 less /var/log/syslog
 
-# 在 PTY 下以提权身份执行单条命令
-xops exec -x --sudo web-01 id
+# 临时主机默认按 vault.remember_prompted: ask 询问保存，可按次覆写
+xops ssh --remember --alias web-edge deploy@192.0.2.50
+xops ssh --no-remember deploy@192.0.2.50
 ```
 
-提权诊断中，`-v` 显示模式选择、提权调用、尝试/重试、远端提权 Shell 就绪及结束结果；`-vv` 补充 root/免密探测、凭据查找、密码提示匹配规则及实际识别到的提示词/响应阶段；`-vvv` 还显示终端交接与恢复。sudo/su 的选项、目标用户和控制 Shell 可见；用户命令/脚本显示为 `<privileged payload>`，随机提示标记显示为 `<password-prompt>`（例如 `[sudo: <password-prompt>] Password:`）。密码等凭据响应内容及控制帧不会写入诊断。模式被选中不代表已提权成功；提权 Shell 就绪也不代表后续用户命令成功。root 或免密路径不会虚构密码交互。
+- **提权口令优先级与诊断**：
+  - 求解顺序为 `显式 --password-ref > 显式 --prompt-password > 节点/模板 privilege_password_ref > 目标节点 Vault 登录密码复用`（仅限 `sudo`/`doas`，`su` 禁止复用登录密码）。
+  - 无可用凭据时先尝试免密提权，仅在交互终端下按需提示输入；非 TTY、`BatchMode=yes` 与 MCP 模式下不弹窗并直接失败关闭。
+  - 远端缺少 `doas`/`sudo`/`su`、不在 `sudoers` 或缺少控制终端（`requiretty`）时会立即返回对应错误，不会误报密码错误或重复弹窗。
+- **Raw-TTY 提权与光标恢复**：
+  - 交互式提权及带 PTY 的提权命令（`-t`/`-tt`、`-o RequestTTY=yes` 或节点持久化 `request_tty: yes`）支持实时键盘输入、`csh`/`tcsh` 登录壳、窗口尺寸同步与 `~.` 断连，退出或断连后自动恢复终端光标可见性。
+  - 若目标配置了原生 OpenSSH `ControlMaster`，`ControlMaster=auto`/`autoask` 会自动回退直连，显式 `-S` 或 `ControlMaster=yes` 返回 `unsupported`。
+- **自动记忆（`vault.remember_prompted`）**：
+  - 支持 `always`、`ask`（交互 CLI 默认）和 `never`。MCP、`--policy strict_agent` 与 `BatchMode=yes` 下强制为 `never`；普通非 TTY CLI 默认不隐式保存，但显式传入 `--remember` 时仍允许保存。
+  - 仅在认证或提权成功后保存临时节点、登录密码、加密私钥口令（含指纹绑定）、单轮静态键盘交互密码与提权配置，不保存失败凭据或 OTP/TOTP。
+  - 拒绝保存或 Vault 报错仅输出非致命警告，不会中断已建立的 SSH 会话。
 
-提权方式由节点的 `sudo_mode` 配置决定（支持 `auto`、`root`、`sudoer` 免密、`sudo` 密码、`su` 密码）：
-- **禁止 root 直接登录的主机**：可配置为 `su` 模式，使用普通用户建立 SSH 连接后再通过 `su` 和 root 密码切换身份，无需开放 `PermitRootLogin`。
-- **传统 `sudo` 与 `sudo-rs` 兼容**：缺少凭据或密码被拒时，会提示重新输入。`exec -x --sudo` 仅显示命令结果，不显示多余的 root 提示符。
-- **sudo/PAM 忽略 `-p` 时**：可在节点或全局配置中显式设置 `password_prompt_pattern`，例如 `password_prompt_pattern: '(?m)^Password:[ \t]*$'`。sudo 优先识别随机标记，未匹配时才使用该配置回退；节点配置优先于全局配置。未配置、正则无效或可匹配空字符串时不会自动启用内置默认正则作为 sudo 回退；`sudoer` 免密模式不回退。`-vv` 显示回退规则和命中情况。请按真实密码提示精确配置，避免匹配 banner 或其他输入；此功能不支持 OTP/多因素认证，也不会重新执行用户命令。
-- **多 Shell 提权支持（`bash` / `sh` / `zsh` / `fish`）**：
-  - 节点配置 `launch_dialect: fish` + `interpreter: fish`（或 `bash`/`sh`/`zsh`），或配置 `launch_dialect: posix` + `interpreter: zsh` 后，均可使用 `xops ssh --sudo`、`xops exec --sudo` 和 Playbook `sudo: true`。
-  - 目标系统需提供 `/bin/sh`；使用 `su` 时还需支持 `-s` 选项，见 [su 手册](https://man7.org/linux/man-pages/man1/su.1.html)。
-  - CLI 显式 `--interpreter` 参数暂不支持与 `--sudo` 同时传入，请在节点或 Playbook 的 `execution` 中配置。
+### 关键运行时边界
 
-## 端口转发与隧道
+完整 52 项 OpenSSH 选项与 4 层优先级（`CLI > Node > Profiles > Global > 默认`）见 [配置参考](../reference/config)。以下边界值得留意：
+
+- **默认超时与保活**：`ConnectTimeout` 默认 `15s`（交互提示期间暂停计时；CLI 可传 `-o ConnectTimeout=0` 或 `none` 关闭，YAML 中用 `0s`）。`ServerAliveInterval` 默认 `30s`、`ServerAliveCountMax` 默认 `3`（90 秒死链探测，`-o ServerAliveInterval=0` 可关闭）。
+- **后台脱离（`-f` / `ForkAfterAuthentication` / `ControlPersist`）**：Linux、macOS、Windows 和 FreeBSD 均支持认证后独立进程后台运行。若离线凭据库处于锁定状态，会先保持交互完成解锁后再脱离后台。
+- **`LocalCommand` 与 `ProxyCommand`**：均直接执行目标程序，不经 Shell 解析（如需管道或重定向，请显式包裹 `sh -c '...'`）。`LocalCommand` 在认证后执行并受 `blocked_patterns` 校验，在 MCP 与中间跳下禁用。
+- **`SSH_ASKPASS`**：仅用于 SSH 登录认证与主机密钥确认。**Vault 解锁与安全护栏审批仅接受真实控制终端 TTY，拒绝 `SSH_ASKPASS`。**
+- **TUN 隧道（`-w`）**：Linux（`/dev/net/tun`）与 macOS（`utun`）支持 L3 `point_to_point`（OpenSSH 4 字节 AF 帧头）；L2 `ethernet` 与 Windows/FreeBSD 返回 `unsupported`。
+- **Windows `StreamLocalBindMask`**：默认 `"0177"`（仅属主权限）；显式开放组或其他用户权限位时直接返回 `unsupported`。
+
+## 2. SSH 隧道与转发（`xops tunnel` / `xops forward`）
+
+`xops tunnel`（别名 `forward`）用于管理长期运行的隧道转发，支持 `start`、`local`、`remote`、`dynamic` 和 `tun` 子命令，提供 `--json` 就绪摘要与信号退出清理。OpenSSH、诊断与自动记忆标志（`--port`、`--user`、`--identity`/`--identity-file`、`--jump`/`--proxy-jump`、`--option`、`--cipher`、`--ipv4`/`--ipv6`、`--verbose`/`--quiet`、`--remember`/`--no-remember`）可写在子命令之前或之后：
 
 ```bash
-# 本地端口转发（-L）：将本机 127.0.0.1:8080 转发至远端看到的 127.0.0.1:80
-xops ssh -L 8080:127.0.0.1:80 -N web-01
+# 本地端口转发（-L）：标志可写在子命令前或后
+xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel --port 2222 local web-01 127.0.0.1:18080:127.0.0.1:80
 
-# 本地 Unix 域套接字（StreamLocal）转发：
-xops ssh -L /tmp/local.sock:/var/run/docker.sock -N web-01
+# 远端端口转发（-R）：远端 127.0.0.1:9000 -> 本地 127.0.0.1:3000
+xops tunnel remote worker-01 127.0.0.1:9000:127.0.0.1:3000
 
-# 动态 SOCKS 代理（-D）：在本机 127.0.0.1:1080 开启 SOCKS4/SOCKS4a/SOCKS5 代理（也支持本地 Unix 套接字）
-xops ssh -D 1080 -N web-01
-xops ssh -D /tmp/socks.sock -N web-01
+# 反向动态 SOCKS5（-R [bind:]port，省略目标地址；默认拒绝访问本机回环与链路本地地址防 SSRF）
+xops ssh -N -R 127.0.0.1:1088 worker-01
 
-# 远程端口转发（-R）：将远端 127.0.0.1:9000 转发至本机 127.0.0.1:3000
-xops ssh -R 9000:127.0.0.1:3000 -N web-01
+# 动态 SOCKS5 代理（-D，支持 TCP 与本地 Unix 套接字）
+xops tunnel dynamic web-01 127.0.0.1:1080
+xops tunnel dynamic web-01 /tmp/xops-socks5.sock
 
-# 远程动态分配端口（-R 0:...）：远端动态分配空闲端口并在 stderr 输出分配提示
-xops ssh -R 0:127.0.0.1:8080 -N web-01
+# 同会话组合多条转发（StreamLocal Unix 路径以 /、./、../ 或 ~/ 开头）
+xops tunnel start -L 127.0.0.1:5432:127.0.0.1:5432 -L /tmp/app.sock:/run/app.sock -D 127.0.0.1:1080 web-01
 
-# 远程反向动态 SOCKS 代理（-R）：在远端开放 SOCKS 代理并回传本地
-xops ssh -R 1080 -N web-01
-
-# 远程 Unix 域套接字转发：
-xops ssh -R /run/user/1000/gnupg/S.gpg-agent:/run/user/1000/gnupg/S.gpg-agent.extra -N web-01
-
-# 开启网关端口（-g）：允许外部网络主机连接本地转发的端口
-xops ssh -g -L 8080:127.0.0.1:80 -N web-01
-
-# 后台静默运行转发（-f -N 或执行单条远程命令）：
-xops ssh -f -N -L 8080:127.0.0.1:80 web-01
-xops ssh -f web-01 "sleep 10"
-
-# 多路复用控制指令动态添加转发并捕获动态分配端口：
-PORT=$(xops ssh -O forward -R 0:127.0.0.1:8080 web-01)
-
-# 标准输入输出转发（-W）：将 stdin/stdout 通过安全通道转发至目标 host:port（常用作 ProxyCommand 跳板）
-xops ssh -W 192.0.2.20:22 bastion
-
-# 隧道设备转发（-w）：建立点对点 (tun) 虚拟网卡隧道（需服务端开启 PermitTunnel）
-xops ssh -w 0:0 -N gw
+# L3 TUN 隧道（Linux / macOS）
+xops tunnel tun --tun-mode point_to_point gateway-01 0:0
 ```
 
-- **本地端口转发 (`-L [bind_address:]port:host:hostport` 或 `-L local_socket:remote_socket`)**：
-  - 将本地监听端口或 Unix 域套接字（StreamLocal）请求通过加密隧道转发至远端目标。
-  - 省略 `bind_address` 时默认仅监听本地 `127.0.0.1`；配合 `-g` (`--gateway-ports`) 或 `-o GatewayPorts=yes` 可允许外部网络主机连接本地转发端口。
-- **远程端口转发 (`-R [bind_address:]port[:host:hostport]` 或 `-R remote_socket[:local_socket]`)**：
-  - 将远程服务端监听的端口或 Unix 域套接字请求反向转发至本地目标。
-  - **动态端口分配 (`-R 0:...`)**：当远程端口指定为 `0` 时（如 `-R 0:127.0.0.1:8080`），服务器动态分配可用端口。普通连接会话在标准错误 (`stderr`) 输出 `Allocated port <port> for remote forward to ...`（避免污染远程命令的 `stdout` 数据流）；使用多路复用控制命令 `-O forward -R 0:...` 时则将纯端口号输出至标准输出 (`stdout`)，便于脚本直接捕获（例如 `PORT=$(xops ssh -O forward -R 0:127.0.0.1:8080 host)`），状态与确认信息写入 `stderr`。注意，因 `-f` 后台运行会在分离子进程中重建连接并将标准输入输出重定向至 `/dev/null`，直接将 `-f` 与 `-R 0:...` 连用不会输出后台进程分配的端口号；若脚本需要捕获后台隧道的动态分配端口，可先启动后台 Master（`-M -f -N`）再执行 `PORT=$(xops ssh -O forward -R 0:... <host>)`。
-  - **反向动态代理**：省略目标 `host:hostport` 时（如 `-R 1080` 或 `-R remote_socket`），在远端开启反向 SOCKS 代理通道。
-- **动态应用级转发 (`-D [bind_address:]port` 或 `-D local_socket`)**：
-  - 在本地开启 SOCKS 代理服务器，支持 SOCKS4、SOCKS4a 与 SOCKS5 协议，亦支持绑定到本地 Unix 域套接字。
-- **网关端口 (`-g` / `--gateway-ports`)**：
-  - 允许外部网络主机连接本地转发的端口（对应 `-o GatewayPorts=yes`）。
-- **会话控制与后台运行 (`-f`, `-N`, `-n`)**：
-  - `-N`（`--no-cmd`）：不执行远程命令也不分配 Shell，专用于端口转发与隧道（对应 `-o SessionType=none`）。与显式远程命令互斥。
-  - `-f`（`--background`，或通过 `-o` / 配置启用 `ForkAfterAuthentication yes`）：在身份验证和端口转发建立后转入后台运行。支持 `xops ssh -f host <cmd>`（后台执行远程命令）、`xops ssh -f -N ...`（后台运行转发隧道）或配合 `-o RemoteCommand=...` / `-o SessionType=none`，后台模式自动隐含 `-n`（标准输入重定向至 `/dev/null`）。若未指定有效远程命令且未开启无命令模式（`-N` / `SessionType=none`），或与 `--password-stdin`、`--passphrase-stdin`、`--otp`、`--otp-stdin`、`ProxyCommand`、`-s` 组合使用，均会直接报错拒绝；对于 `-O` 多路复用控制命令，非 `proxy` 的 `-O` 子命令仅拒绝 CLI 显式 `-f` / `-o ForkAfterAuthentication=yes`（允许主机/SSH 配置文件中的 `ForkAfterAuthentication yes`），而 `-O proxy` 会同时遵循 CLI 与配置文件中的 `ForkAfterAuthentication yes` 并校验无命令/非交互凭据不变量。需要后台运行请预先配置公钥代理或持久化凭据存储。
-  - `-n`（`--stdin-redirect`）：将标准输入重定向到 `/dev/null`，防止后台读取终端输入（对应 `-o StdinNull=yes`）。
-- **多路复用动态转发 (`-O forward`)**：
-  - 向活动 Master 发送控制命令动态增减转发。建立 `-R 0:...` 动态分配端口转发时，动态分配的端口号输出到 `stdout`，而 `Forwarding request sent.` 提示写入 `stderr`。
-- **绑定与校验时机**：`-L` 和 `-D` 在本地端口收到连接时才按需打开 SSH 通道；`-R` 在启动时立即向服务器申请远端监听（建立与关闭各有 10 秒超时上限），若被服务器拒绝则立即报错退出。
-- **标准输入输出转发 (`-W host:port` / `--stdio-forward`)**：
-  - 将客户端 `stdin`/`stdout` 通过 SSH `direct-tcpip` 安全通道转发至远端可访问的 `host:port`（如配合原生 `ssh -o ProxyCommand="xops ssh -W %h:%p bastion" target` 作为跳板通道）。
-  - 默认隐含 `-N`（不执行远程命令）、`-T`（禁止分配 PTY）、`ExitOnForwardFailure=yes` 与 `ClearAllForwardings=yes`（可通过配置文件或 `-o` 显式覆盖，例如 `-o ClearAllForwardings=no`、`-o ExitOnForwardFailure=no`）。
-  - `-W` 转发为专用纯净二进制流通道，不可与远程命令、`-f` 后台运行、`--sudo` 或 `-O` 多路复用控制命令（`-O proxy` 除外）同时使用。
-- **隧道设备转发 (`-w local_tun[:remote_tun]` / `--tunnel-device`)**：
-  - 建立客户端与服务端（需 `sshd` 开启 `PermitTunnel`）之间的三层（`point-to-point`）虚拟网卡隧道。
-  - 单元号可为非负整数或 `any`（由系统自动分配空闲设备），省略 `:remote_tun` 时默认为 `any`（例如 `-w 0` 等价于 `-w 0:any`）。
-  - **模式与兼容性说明**：默认采用 `point-to-point`（三层）模式；`ethernet`（二层 `tap`）模式目前**不支持**（因底层 Go `x/crypto/ssh` 通道为字节流抽象，无法保留 OpenSSH `tun@openssh.com` 二层数据报边界），配置解析阶段为兼容既有 `~/.ssh/config` 仍接受 `Tunnel ethernet`，但实际启用隧道时会显式返回不支持错误。
-  - **平台支持说明**：Linux 原生支持 `tun` (`point-to-point`)；macOS 原生支持 `utun` (`point-to-point`)；Windows 暂不支持本地内核虚拟网卡创建（配置项与 `-o` 解析仍全平台可用）。
-- **单连接故障隔离**：单次转发连接失败（如 `administratively prohibited` 或目标端口未监听）通过受控队列提示到 `stderr`，但不会中断主 SSH 会话或转发监听器。`-N` 就绪提示仍写 stdout。堵塞输出不会卡住转发回调，输出失败在结束时作为错误返回；不支持的管道可能略过辅助提示，可将对应输出流重定向到普通文件。
-- **连接保活与断开退出**：使用 `-L`、`-R`、`-D`、`-w` 或 `-N` 时自动启用连接监测——连续 15 秒无远端数据时发送 SSH 心跳，等待期间若连续 10 秒既无心跳回复也无数据进展则判定断线，自动关闭本地监听端口并以非零状态退出。后台运行可组合 `-f -N`。
+- **平台支持**：TCP `-L`/`-R`/`-D` 与 StreamLocal Unix 套接字支持 Linux、macOS、Windows 和 FreeBSD；L3 TUN 仅支持 Linux 与 macOS（`point_to_point`）。
+- **信号退出清理**：收到 `SIGINT`（`Ctrl-C`）或 `SIGTERM` 时按逆序关闭全部监听端口与通道并退出（退出码 `0`）。默认建议绑定 `127.0.0.1`。
+
+## 3. ControlMaster 连接复用（`xops mux`）
+
+XOps 支持跨平台连接复用，并在 Unix 上与系统原生 `/usr/bin/ssh` ControlMaster 双向互通。所有 `mux` 子命令均支持 `-S`/`--control-path`/`--socket` 及常用 OpenSSH 与诊断长别名：
+
+```bash
+# 1. 启动 ControlMaster（-f / --daemon 后台脱离；省略则前台运行，适合 systemd/容器）
+xops ssh -M -f -N -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
+xops mux start -f -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
+xops mux start -S /tmp/xops-mux-web01.sock web-01
+
+# 在 config.yaml 配置 options.control.master: auto 与 persist 后，普通 xops ssh 自动拉起后台主控
+xops ssh web-01 uptime
+
+# 2. 检查主控存活、连接信息与活跃通道（配置 options.control.path 后可省略 -S）
+xops mux check -S /tmp/xops-mux-web01.sock web-01 --json
+xops mux info -S /tmp/xops-mux-web01.sock web-01 --json
+xops mux channels -S /tmp/xops-mux-web01.sock web-01 --json
+xops ssh -O check -S /tmp/xops-mux-web01.sock web-01
+
+# 3. 动态增删转发（配合 ExitOnForwardFailure=yes 失败自动回滚）
+xops mux forward -S /tmp/xops-mux-web01.sock -L 127.0.0.1:18080:127.0.0.1:80 -D 127.0.0.1:1080 web-01
+xops mux cancel  -S /tmp/xops-mux-web01.sock -L 127.0.0.1:18080:127.0.0.1:80 -D 127.0.0.1:1080 web-01
+
+# 4. Stdio 代理、停止接收新会话（stop）与立即退出（exit）
+xops mux proxy -S /tmp/xops-mux-web01.sock web-01
+xops mux stop -S /tmp/xops-mux-web01.sock web-01
+xops mux exit -S /tmp/xops-mux-web01.sock web-01
+```
+
+### ControlMaster 使用要点
+
+- **后台与前台运行**：`xops mux start -f` 与 `xops mux start --daemon` 等价，均在认证完成后脱离到后台运行。若由 systemd 或容器进程管理器前台托管，直接运行 `xops mux start <target>`（不带 `-f`/`--daemon`）。
+- **套接字安全与路径长度上限**：控制套接字强制仅属主权限（Unix `0600` + 对端进程凭证校验；Windows 原生 `AF_UNIX` + 仅当前用户 ACL），并自动探测清理异常崩溃残留的死套接字。路径长度受系统上限约束：Linux 与 Windows 为 **107 字节**，macOS 与 FreeBSD 为 **103 字节**。
+- **与原生 `/usr/bin/ssh` 双向互操作（Unix）**：
+  - **出站（`xops` 复用原生 OpenSSH Master）**：可直接复用 `/usr/bin/ssh -M` 套接字执行命令、PTY（含窗口缩放）、`-W` 转发、SFTP 及 `-O check/forward/cancel/stop/exit`。XOps 扩展的 `conninfo`/`channels` 及自定义路径 `ForwardAgent` 对原生 Master 返回 `unsupported`。
+  - **入站（原生 `/usr/bin/ssh` 复用 `xops` Master）**：在 CLI `direct_operator` 策略下可复用执行会话与 `-W` 转发，每条入站会话均经过 `blocked_patterns` 校验与审计记录。X11 转发被拒绝；`strict_*` 与 MCP 模式下禁用入站复用。
+- **`ForwardAgent` 复用隔离**：未开启 Agent 转发的主控拒绝转发请求；开启默认 `-A` 的主控拒绝自定义 Agent 路径；绑定自定义路径的主控仅接受 `-a` 或完全相同的路径。在 `ControlMaster=auto`/`autoask` 下，不兼容的请求会自动回退直连。
+- **字面 `-S` 与配置模板路径**：控制命令显式传入 `-S` 时按字面路径连接，不展开 `~` 或 `%C`。如需自动展开 `~` 与 `%C`/`%h`/`%p`/`%r`，请在 `config.yaml` 的 `options.control.path` 中配置模板（如 `"~/.xops/mux-%C"`）并在控制命令中省略 `-S`。
+- **OpenSSH 规范英文与双语输出**：`xops ssh -O` 始终输出 OpenSSH 兼容的规范英文回执，便于现有脚本解析；`xops mux` 子命令支持 `--lang zh|en` 双语输出与 `--json`。
+
+## 4. 主机密钥校验（`known_hosts` & SSHFP）
+
+- 默认使用 `StrictHostKeyChecking=ask`（交互终端核对指纹确认；非交互模式或设为 `yes` 时遇未知主机密钥返回 `host_key_unknown`）。
+- 指纹不匹配或密钥已吊销分别返回 `host_key_mismatch` 与 `host_key_revoked`，直接失败关闭，不会静默忽略。
+- 本地 `known_hosts` 读写通过旁路锁与原子替换保护，避免并发损坏。
+
+## 相关文档
+
+- [主机资产、复用模板与配置同步](./hosts)
+- [命令执行与批量并发](./exec)
+- [凭据路由与密钥管理](./credentials)
+- [配置参考](../reference/config)

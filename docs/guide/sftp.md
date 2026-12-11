@@ -1,155 +1,199 @@
-# SFTP 与文件传输
+# SFTP 与 SCP 文件传输
 
-XOps 提供交互式 SFTP 终端（`xops sftp`）和命令行文件分发工具（`xops scp`）。
+XOps 提供三套互补的文件传输工具，本机侧统一启用目录沙箱与防路径穿越保护，远端侧严格遵循 SFTP v3 原子替换语义：
 
-## 快速上手
+| 场景 | 推荐命令 | 特点 |
+| --- | --- | --- |
+| 上传/下载文件或目录、批量多目标分发、双远端直转 | `xops scp` | 并行分片、断点续传、写前覆盖确认、IEC 尺寸与进度条 |
+| 脚本与自动化中的单步原子远端文件操作 | `xops sftp <子命令>` | 15 项单步原子操作（含 `patch` 文本修补与 `--json` 输出），无需远端 Shell |
+| 交互式浏览、批量传输与探索远端文件 | `xops sftp <target>` | 常驻会话纯 Go 交互式 Shell，支持 Tab 补全、类 Zsh 历史搜索与多级 Glob |
 
-### 1. 使用 SCP 上传、下载与批量分发
+## 1. 并行可续传传输（`xops scp`）
 
-```bash
-# 上传文件或目录到远端用户家目录
-xops scp ./test.tar 'web-01:~/tmp/'
-
-# 从远端下载到本地
-xops scp 'web-01:~/tmp/test.tar' ../
-
-# 在两台远端主机之间直接中转文件（经由本机转发）
-xops scp 'web-01:~/config.conf' 'web-02:~/config.conf'
-
-# 用 --host 上传到单台或多台主机
-xops scp --host web-01 ./config.conf ./
-xops scp --host web-01,web-02 ./config.conf /etc/app/
-
-# 按标签批量分发到多台服务器（含 ~ 的远端路径请加引号，避免被本地 Shell 展开）
-xops scp --tag web ./config.conf '~/tmp/'
-```
-
-基本格式为 `xops scp [选项] <源路径> <目标路径>`，源路径和目标路径都必须提供：
-
-- **单机与跨机传输**：不带 `--host`、`--tag`、`-I/--ifile` 时，源和目标都支持 `[[user@]host:]file` 写法（冒号前可填节点名、别名或主机地址）。本地到远端为上传，远端到本地为下载，两端都是远端时经由本机中转（不支持两端都是本地路径）。
-- **指定端口与特殊路径**：
-  - 与系统 `scp(1)` 一致，用 `-P 122`（或 `--port 122`）指定 SSH 端口，支持 `-c`/`--cipher` 指定加密套件，用户名通过 `user@host:` 或 `-o User=...` 指定（不提供 `-l` 与 `-p`）。
-  - 地址冒号后面的内容全部作为文件路径，不支持 `host:端口:文件` 写法——例如 `user@host:22:file` 表示远端文件名为 `22:file`。IPv6 地址请加方括号，如 `user@[::1]:file`。
-  - 不传 `-P` 时自动使用匹配节点的配置端口；如果同一主机匹配到多个端口会提示歧义，请用 `-P` 或唯一别名区分。若两端远端主机端口不同，可分别为它们设置别名。
-  - Windows 远端路径支持 `vm:C:/Users/example/file.txt`；如果本地文件名本身包含冒号，请加上 `./` 前缀（如 `./22:file`）。
-- **批量或指定主机上传（`--host` / `--tag` / `-I`）**：传入 `--host`、`--tag` 或 `-I/--ifile` 时，固定从本地上传到选中主机（三个选项互斥，可配合 `--exclude` 排除部分主机）。此时两个路径都按纯路径处理，路径里的 `:`、`@`、`[` 等均视为普通文件名字符，不再解析为远程地址。
-- **`--src` 与 `--dest` 兼容写法**：可以用 `--src <源> --dest <目标>` 代替两个位置参数，但两者必须成对出现，且不能与位置路径混用。
-- **提权传输（`--sudo`）**：
-  - 传入 `--sudo` 启用提权传输，在上传、下载以及跨主机中转中均生效（经由本机中转时两端均使用提权会话）。
-  - 底层机制：通过提权通道在远端启动 `sftp-server` 二进制，建立 root 权限的 SFTPv3 流；若远端登录用户本身为 root 则直接请求标准 SFTP subsystem。
-  - 示例：`xops scp --sudo ./app.service web-01:/etc/systemd/system/`、`xops scp --sudo 'web-01:/etc/shadow' ./`、`xops scp --sudo web-01:/root/data.tar web-02:/root/data.tar`。
+`xops scp` 支持单目标上传、单目标下载、批量多目标上传以及双远端零本地落盘流式直转。人类输出使用 IEC 字节单位（`B`/`KiB`/`MiB`/`GiB`），`--json` 保留精确字节整型与可选的 `files_skipped` 字段。动态宽度进度条仅输出到 `stderr`（着色受 `--color`、`XOPS_COLOR`、`NO_COLOR` 独立控制，遇 `--json`、`-q`/`--quiet`、`--no-progress`、`TERM=dumb` 或非 TTY 自动关闭）：
 
 ```bash
-# 连接 122 端口，上传为远端文件 22:file
-xops scp -P 122 ./config.conf user@host:22:file
+# 上传本地文件（交互终端遇已存在目标先确认；-f 覆盖，-n 跳过/拒绝）
+xops scp ./release.tar.gz web-01:/srv/releases/
+xops scp -f ./release.tar.gz web-01:/srv/releases/release.tar.gz
+xops scp -n --perm 0644 ./app.conf web-01:/etc/app/app.conf
 
-# 使用 --host 时，路径中的 @ 和 : 均作为普通文件名字符处理
-xops scp --host web-01 ./config.conf 'user@name:backup'
+# 递归上传目录（并行分片、断点续传、保留权限与时间，或跳过软链）
+xops scp -r -p --resume --concurrency 4 --chunk-size 1048576 ./dist web-01:/srv/app/
+xops scp -r --symlink-policy skip ./dist web-01:/srv/app/
 
-# 使用 --src 和 --dest 兼容选项
-xops scp --src ./config.conf --dest web-01:~/config.conf
-xops scp --tag web --src ./config.conf --dest /etc/app/
+# 批量多目标上传（默认拒绝覆盖，需覆盖请显式加 -f）
+xops scp -f --tags web --exclude-nodes web-maint-01 --concurrency 5 --fail-fast ./app.conf /etc/app/app.conf
+
+# 远端到远端零本地落盘流式直转（可选 --src-privilege / --dst-privilege 分别提权）
+xops scp web-01:/srv/backup.tar.gz web-02:/srv/restore/backup.tar.gz
+xops scp --src-privilege sudo --dst-privilege sudo --password-ref offline/fleet-sudo web-01:/etc/app.conf web-02:/etc/app.conf
+
+# 提权 sftp-server 写入受限目录（显式启用；--priv 沿用节点/模板配置或回落 auto）
+xops scp --priv ./nginx.conf web-01:/etc/nginx/nginx.conf
+xops scp --sudo --password-ref offline/web01-sudo ./nginx.conf web-01:/etc/nginx/nginx.conf
+
+# 下载远端文件或目录（默认拒绝软链；可选 skip、follow 或 contained_relative）
+xops scp web-01:/var/log/app.log ./app.log
+xops scp -r --symlink-policy follow --local-root ./downloads --max-files 500 --max-bytes 1073741824 web-01:/srv/artifacts ./artifacts
+
+# 单目标自动记忆覆写，或校验 SHA-256 摘要并输出 JSON
+xops scp --remember --alias edge-01 ./probe.txt deploy@192.0.2.50:/tmp/probe.txt
+xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release.bin
 ```
 
-- **进度条与连接诊断**：
-  - 在终端运行时默认显示传输进度条（输出到 `stderr`），管道或重定向时自动隐藏。
-  - `-q` / `--quiet`：隐藏进度条、SSH 告警与诊断输出（失败报错和安全确认提示仍会保留）。
-  - `-v` / `--verbose`：输出 SSH/SFTP 连接与传输诊断（与项目级 `--debug` 日志独立）：
-    - `-v`：查看连接、认证和传输过程。
-    - `-vv`：查看更多文件操作详情。
-    - `-vvv`：输出最详细的故障排查日志。
-  - `-q` 与 `-v` 组合时按出现顺序生效（同 OpenSSH）：`-qv` 隐藏进度条但输出 SSH/SFTP 诊断；`-vq` 隐藏进度条和 SSH 诊断，仅保留 SCP 传输状态与 SFTP 初始化诊断。
-  - 若当前输出环境不支持进度或诊断，会省略这些辅助信息，文件传输仍会继续。需要保存诊断时，可在命令末尾加上 `2>scp.log`。
+> **前置提示**：`xops scp` 要求远端目标父目录已存在；若缺失请先执行 `xops sftp mkdir <target> <dir>`（如需自动创建父目录，也可使用单步 `xops sftp write --create-parents`）。Windows 远端路径请统一使用正斜杠（如 `win:/C:/Users/admin/file.txt`）。
+
+### `xops scp` 常用标志
+
+| 标志 | 说明 |
+| --- | --- |
+| `-P`/`--port`、`-l`/`--user`、`-i`/`--identity`、`-J`/`--proxy-jump`、`-c`/`--cipher`、`-4`/`--ipv4`、`-6`/`--ipv6`、`-v`/`--verbose`、`-q`/`--quiet`、`-o`/`--option` | OpenSSH 连接与诊断选项（注意端口短标为大写 `-P`；`-q`/`--quiet` 同时静音进度条） |
+| `-p` / `--preserve` | 保留修改时间（上传与双远端直转同时保留文件权限位；下载保留修改时间） |
+| `-r` / `--recursive` | 递归传输目录（双远端直转拒绝自拷贝与目录子树重叠） |
+| `-f` / `--force`、`-n` / `--no-clobber` | 强制覆盖 / 拒绝或跳过已有目标（互斥）。未传二者时：交互终端写前提示 `[y/N]`（单文件）或 `[y]覆盖 / [n]跳过 / [a]全部覆盖 / [s]全部跳过 / [q]中止`（多文件/递归，`q` 零写入中止）；非 TTY、`--json`、`BatchMode=yes` 与批量模式默认拒绝覆盖（`already_exists`） |
+| `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | 批量多目标上传选择器（位置参数为 `<local_src> <remote_dest>`；不支持 `-I`/`--ifile`） |
+| `--resume` / `--no-progress` | 开启断点续传（带摘要校验） / 关闭进度条 |
+| `--expand-into-dir[=bool]` | 目标为已存在远端目录时是否自动拼接源文件名（默认 `true`） |
+| `--symlink-policy <policy>` | 符号链接安全策略（默认 `reject`，详见下方矩阵） |
+| `--local-root <dir>` / `--perm <octal>` | 显式指定本地沙箱根目录 / 远端文件八进制权限（`0001..0777`） |
+| `--chunk-size` / `--concurrency` / `--max-files` / `--max-bytes` | 分片大小、并发度、递归最大文件数与总字节上限 |
+| `--expected-digest <sha256>` | 校验传输内容 SHA-256 摘要，不匹配即失败 |
+| `--priv` / `--sudo` / `--doas` / `--privilege*` / `--sftp-server <abs_path>` | 显式启用非 PTY 提权 `sftp-server`（不隐式继承节点配置；支持 `--sudo` 与免密 `--doas --privilege-non-interactive`，不支持 `--su`；直转另支持 `--src-privilege` / `--dst-privilege`） |
+| `--remember [--alias <name>]` / `--no-remember` | 单目标传输认证成功后保存节点与凭据，或禁用本次保存 |
+
+### 符号链接策略矩阵（`--symlink-policy`）
+
+默认全部方向均采用最严格的 **`reject`**（报错时人类 `stderr` 会附带可用策略提示，不污染 `--json`）：
+
+| 策略值 | 适用场景 | 行为说明 |
+| --- | --- | --- |
+| `reject`（默认） | 全部模式（双远端直转与 MCP 强制锁定） | 遇到任何符号链接立即拒绝（`symlink_rejected`） |
+| `skip` | 单文件/递归上传与下载 | 安全跳过符号链接并统计跳过数 |
+| `follow` | **仅下载侧**（`scp` 下载、`sftp get`、Shell `get`） | 受 40 跳上限、环路/越界检查与数量/体积上限保护，在本地始终落盘为常规文件/目录（不创建本地软链）；悬空软链或特殊设备对象会明确报错 |
+| `contained_relative` | **仅下载侧**（`scp` 下载、`sftp get`、Shell `get`） | 仅保留解析后严格留在目标沙箱根目录内的相对符号链接（越界链接拒绝；上传侧不跟随软链，Shell `put` 显式拒绝） |
+| `follow_operator_source` | **仅单文件上传与本地只读输入**（单文件 `scp`/`sftp put`/`sftp write --file`） | 允许跟随操作员指定的单个本地软链源文件（递归上传仅支持 `reject` \| `skip`） |
+
+### 提权与批量传输补充规则
+
+- **统一口令优先序**：与 `xops exec` 一致（`显式 --password-ref > 显式 --prompt-password > 节点/模板 privilege_password_ref > 目标节点 Vault 登录密码复用`，无凭据时先试免密再按需交互提示）。非 PTY SFTP 不支持 `su`，`--doas` 须配合 `--privilege-non-interactive` 免密使用。
+- **批量并发提权**：传 `--password-ref`、持久化 `privilege_password_ref` 或免密时，按完整的 `--concurrency N` 并发执行。显式 `--prompt-password` 提示一次后顺序上传；并发批量中个别需输入口令的节点会延迟到并发任务结束后，在主协程单次提示并顺序重试。
+- **双远端直转顺序**：任一端启用提权时，严格按 **`源端 (src) → 目标端 (dst)`** 顺序解析并验证凭据，进入数据流后不再重试。
+
+## 2. 单步远端 SFTP 子命令（`xops sftp <子命令>`）
+
+`xops sftp <子命令>` 提供 15 项单步原子远端文件操作（含别名 `cat`、`rename` 共 17 个入口：`ls`、`stat`、`read`/`cat`、`get`、`put`、`write`、`patch`、`mkdir`、`mv`/`rename`、`rm`、`rmdir`、`chmod`、`realpath`、`readlink`、`recover`），不依赖远端 Shell。
+
+所有子命令均支持 OpenSSH 与诊断长别名（端口用 `-P`/`-p`/`--port`，保留属性用 `--preserve`）、`--json` 与显式提权标志（`recover` 除外）。SSH 与通用标志可写在子命令前（如 `xops sftp --port 2222 ls web-01 /srv/app`）；越过 `--` 后不再匹配子命令（`xops sftp -- ls` 会连接名为 `ls` 的主机）：
 
 ```bash
-# 静默传输（不显示进度条）
-xops scp -q ./file web-01:~/file
+# 列举目录、查看元数据（stat 默认不跟随软链，加 --follow-symlinks 跟随）与软链目标
+xops sftp ls web-01 /srv/app --json
+xops sftp stat web-01 /srv/app/app.ini
+xops sftp stat --follow-symlinks web-01 /srv/app/current
+xops sftp realpath web-01 /srv/app/current
+xops sftp readlink web-01 /srv/app/current
 
-# 隐藏进度条，查看 SSH/SFTP 诊断信息
-xops scp -qv ./file web-01:~/file
+# 有界读取（read / cat，默认上限 16 MiB）与单步下载/上传（get / put）
+xops sftp cat --max-bytes 65536 web-01 /srv/app/app.ini
+xops sftp get --resume web-01 /srv/app/release.tar.gz ./release.tar.gz
+xops sftp put --sudo --password-ref offline/web01-sudo web-01 ./nginx.conf /etc/nginx/nginx.conf
 
-# 查看更详细的故障排查日志
-xops scp -qvv ./file web-01:~/file
+# 原子写入（省略 --file 或传 --file - 从 stdin 读取，默认上限 16 MiB；--file 支持 --symlink-policy）
+xops sftp write --file ./app.ini --perm 0644 --create-parents web-01 /srv/app/app.ini
+printf 'mode=prod\n' | xops sftp write --no-clobber web-01 /srv/app/mode.env
+
+# 锚定文本补丁（若读后文件被并发修改，返回 remote_anchor_mismatch / patch_conflict）
+xops sftp patch --old "debug=true" --new "debug=false" web-01 /srv/app/app.ini
+xops sftp patch --old "v1" --new "v2" --all web-01 /srv/app/app.ini
+
+# 目录与元数据维护（get / put / write / mv / rename 均支持互斥的 -f / -n 覆盖策略）
+xops sftp mkdir --perm 0755 web-01 /srv/app/releases/v2
+xops sftp mv --no-clobber web-01 /srv/app/app.ini.new /srv/app/app.ini
+xops sftp chmod web-01 0640 /srv/app/app.ini
+xops sftp rm web-01 /srv/app/tmp.bak
+xops sftp rmdir web-01 /srv/app/empty-dir
+
+# 恢复中断的大文件流式传输日志（不传参数扫描全部日志，--prune 清理旧世代）
+xops sftp recover --json
+xops sftp recover --prune web-01 <transfer_id>
 ```
 
-- **远端 `~` 路径**：远端路径支持 `~` 和 `~/...`，相对于远端 SFTP 登录目录（通常是用户家目录）解析；不支持 `~其他用户`，跨目录请使用绝对路径。
-- **同名文件覆盖**：遇到同名文件时，交互式回答 `y` 或传入 `-f`/`--force` 会直接覆盖（即使文件大小和修改时间相同）；传入 `-n`/`--no-clobber` 则自动跳过。
-- **本地下载保护**：覆盖下载失败时会尝试恢复原文件；若提示需要手动恢复，请按错误信息中给出的备份路径处理。同名目录不会被普通文件覆盖。
+> 每个单步子命令均可查看专属离线帮助（如 `xops help sftp patch` 或 `xops sftp write --help`）。
 
-### 2. 使用交互式 SFTP Shell
+## 3. 交互式 SFTP Shell（`xops sftp <target>`）
+
+直接传入目标主机即可进入常驻交互式 SFTP Shell（拒绝 `--json`，退出码 `2`；支持 `<target>:<remote_dir>` 或 `--dir <remote_dir>` 指定初始目录）：
 
 ```bash
 xops sftp web-01
+xops sftp --dir /srv/app -p 2222 --concurrency 8 --preserve --resume web-01
+xops sftp -f --chunk-size 1048576 --sudo web-01:/etc/nginx
+xops sftp -n --no-history --no-progress --sudo --prompt-password web-01:/etc/nginx
+xops sftp web-01 | tee sftp-session.log
 ```
 
-- **连接标志**（对齐 OpenSSH `sftp(1)`）：支持 `-P`/`--port` 指定端口、`-c`/`--cipher` 指定加密套件、`-i`（私钥）、`-J`（跳板）、`-F`（配置文件）与 `-o`（SSH 选项）；用户名通过 `user@host` 或 `-o User=...` 指定（不提供 `-l`/`-p`）。
+- **启动参数透传**：启动时传入的 `-r`/`--recursive`、`--preserve`、`--resume`、`--symlink-policy`、`--concurrency` 和 `--chunk-size` 会成为对应传输/复制命令的会话默认值（不会让 `rm`/`lrm` 自动递归）。`-f`/`-n`（互斥）控制默认覆写与删除确认策略，单条命令中可再次传 `-f`/`-n` 按次覆盖。
+- **常驻会话与保活**：
+  - 整个会话复用同一 SSH 连接与常驻 `sftp-server` 子系统（默认开启 30s × 3 SSH KeepAlive），无需每条命令重复握手。
+  - 非提权或免密提权会话的子系统异常中断且底层 SSH 仍存活时会自动重建；交互式口令提权会话在握手后即清零内存口令，不再弹窗，子系统断开时直接退出会话。
+- **信号、管道与历史**：
+  - 交互期间按 `Ctrl+C` 仅取消当前慢传输或确认提示并返回 `sftp>` 提示符（进入 `shell`/`lshell`/`exec`/`!` 时正常交给子进程）。
+  - `stdout` 重定向到管道时（如 `| tee`）自动抑制 `stdout` ANSI 控制符。
+  - 历史记录（上限 500 行，忽略空行与前导空格行）通过旁路锁合并写入 `~/.xops_sftp_history`（`0600`，`--no-history` 可禁用）。
+- **色彩输出与 `TERM=dumb` 降级（`--color`）**：
+  - 支持 `--color <auto|always|never>` 及 `XOPS_COLOR`、`NO_COLOR`、`FORCE_COLOR` 对 `stdout`/`stderr` 独立裁决，覆盖 `ls`/`ll` 文件类型着色（目录、符号链接、可执行与特殊文件）、`sftp>` 提示符、Tab 补全面板、`Ctrl+R` 历史搜索高亮以及 `stderr` 进度条着色。
+  - 在 `TERM=dumb` 下自动禁用 ANSI 色彩与覆写式动态进度条并回退纯文本；`cat` 输出的远端文件原始字节始终保持原样。
 
-进入 SFTP 提示符后可输入 `help` 查看全部命令。常用操作：
+### 交互式行编辑与历史搜索快捷键
 
-```text
-pwd
-ls
-cd /var/tmp
-put ./report.txt
-get report.txt
-exec date
-exit
-```
+| 快捷键 | 场景 | 作用 |
+| --- | --- | --- |
+| `Tab` / `Shift+Tab` | 编辑态 / 补全面板 | 触发异步远端/本地补全（最多 6 行/页）并循环选中候选；`PageUp`/`PageDown` 翻页，`Enter` 接受回编辑态，`Esc` 关闭 |
+| `↑` / `↓`（`Ctrl+P` / `Ctrl+N`） | 编辑态 | 类 Zsh 前缀历史回溯：空行按时间翻阅，已输入前缀时仅检索同前缀历史 |
+| `Ctrl+R` / `Ctrl+S` | 全局 | 打开类 Zsh 交互式历史搜索面板：空查询显示倒序完整历史列表（带序号），输入关键词实时按智能大小写与多词子串过滤，显示匹配计数 `(当前/总数)` 并高亮匹配（每页 6 行，自适应分页） |
+| `↓`/`Ctrl+R`/`Ctrl+N`、`↑`/`Ctrl+S`/`Ctrl+P`、`Tab`/`Shift+Tab`、`PageUp`/`PageDown` | 历史搜索 | 在候选列表中向更早/更新移动、循环选中或翻页 |
+| `Enter` / `Esc` / `←` / `→` / `Home` / `End` | 历史搜索 | 接受当前选中历史回到编辑态（不直接执行；方向键接受后立即移动光标） |
+| `Ctrl+G` / `Ctrl+C` | 历史搜索 | 取消搜索并还原原有草稿 |
+| `Backspace` / `Ctrl+W` / `Alt+Backspace` / `Ctrl+U` / `Ctrl+L` | 编辑态 / 历史搜索 | 删字 / 删词 / 清空行或搜索词 / 清屏重绘 |
 
-- `exec <命令>`：在当前远端目录执行命令（交互模式下分配 PTY 以支持终端程序），结束后返回 SFTP 提示符。若连接时使用了 `--sudo`，则命令默认继承提权执行。
-- `shell` / `lshell`：进入远端或本地交互式 Shell（若连接时使用了 `--sudo`，远端 Shell 同样继承提权）；`lexec`：执行本地命令。退出子程序后恢复 SFTP 提示符。
-- **提权会话（`--sudo`）**：
-  - 连接时传入 `--sudo` 启动提权 SFTP 会话：`xops sftp --sudo web-01`。
-  - 通过提权通道启动远端 `sftp-server`（root 登录直接请求 subsystem），使 SFTP 文件读写、查看等操作拥有 root 权限。
-  - 交互式 `shell` 与内置 `exec` 命令默认同样继承 `--sudo` 提权执行。
-- 连接中断或命令输出失败时，会话会结束并返回非零状态。需要继续操作时，请重新连接。
-- **连接诊断**：`-v` / `--verbose` 将 SSH/SFTP 诊断信息写入 `stderr`（独立于 `--debug`），采用与 `xops ssh -v` 相同的 `debug1/2/3:` 格式：
-  - `-v`：显示连接、主机密钥验证、认证、协商算法及 SFTP 初始化信息。
-  - `-vv`：增加 SFTP 扩展、路径请求及 `get`/`put` 文件操作。
-  - `-vvv`：再增加 SFTP 数据包类型、请求 ID、长度及状态码。不会输出文件内容和凭据。
-  - 与 `xops scp` 不同，`xops sftp` 没有 `-q`。Tab 补全或命令执行期间产生的诊断可能与正在编辑的输入行交错；需要保持提示符整洁时，可保存到文件，例如 `xops sftp -vv web-01 2>sftp.log`。
+- 支持括号粘贴（64 KiB 上限；粘贴换行不会自动执行，历史搜索态粘贴会自动清洗换行并追加为搜索词）、UTF-8/CJK/Emoji 宽字符水平视口与 `SIGWINCH` 无残影重排。
+- Linux/macOS 支持含 `:` 等字符的本机 POSIX 文件名；Windows 保留 `C:\Users\demo`、末尾 `C:\` 以及引号路径 `"C:\test\"`。
 
-## 交互输入与快捷键
+### 交互式 Shell 内置命令
 
-SFTP 提示符支持行编辑、命令历史（默认保存在 `~/.xops_sftp_history`）以及本地/远端路径补全：
+导航、列举、传输与批量变更命令支持多级 Glob（上限 1,000 条命中 / 深度 16 / 256 次目录列举；引号或转义保持字面量）。目录上传/下载自动递归并渲染双行并发进度条；`put` 传输前还会经 `statvfs@openssh.com` 检查远端剩余空间，不足时给出提醒。
 
-| 按键 | 行为 |
-| --- | --- |
-| `Tab` / `Shift+Tab` | 请求路径补全，并在多个候选中正向/反向循环切换（跨页自动翻页） |
-| `PageUp` / `PageDown` | 在补全候选面板中整页翻动（首尾页不循环） |
-| `Enter` / `Esc`（补全中） | `Enter` 确认候选并返回编辑（不直接执行命令）；`Esc` 关闭候选面板 |
-| `↑` / `↓`、`Ctrl+P` / `N` | 浏览历史记录；回到最新位置时恢复当前输入草稿 |
-| `Ctrl+R` | 反向搜索历史；再次按下查找更早的匹配 |
-| `Enter` / `Esc` / `Ctrl+G`（搜索中） | `Enter`/`Esc` 接受匹配并返回编辑；`Ctrl+G` 取消搜索并恢复草稿 |
-| `Home` / `End`、`Ctrl+A` / `E` | 移动到行首 / 行尾 |
-| `Ctrl+U` / `K` / `W` | 删除光标前内容 / 光标后内容 / 前一个单词 |
-| `Delete` / `Ctrl+D` | `Delete` 删除光标后字符；`Ctrl+D` 在空行退出，非空行删除光标后字符 |
-| `Ctrl+C` | 取消当前输入；在覆盖/删除确认提示中停止本条命令的剩余文件处理（回答 `n` 仅跳过当前文件） |
+#### 导航与查看
+- `pwd`、`cd [remote|glob]`、`ls [-l] [-a] [-h] [-1] [remote|glob]...`、`ll [-a] [-h] [remote|glob]...`、`glob <pattern>...`
+- `lpwd`、`lcd <local|glob>`、`lls [-l] [-a] [-h] [-1] [local|glob]...`、`lll [-a] [-h] [local|glob]...`
 
-**编辑器与历史细节**：
-- **补全面板**：唯一候选直接上屏；补全目录后可继续按 `Tab` 补全子项。多候选面板按终端宽度分列，最多显示 6 行并附带页码与总数，选中项带 `>` 标记。后台补全最长等待 2 秒，继续打字或退出提示符会自动取消过期查询。
-- **长行与粘贴**：长命令水平滚动，提交后完整回显到终端滚动区；支持中文、组合字符、emoji 和跨提示符的括号粘贴（粘贴中的换行与制表符转为空格，不会自动执行命令）。即使 `stdout` 被管道传给 `tee`，只要 `stdin` 是终端，提示符和尺寸自适应依然正常工作。
-- **历史记录**：最多保留最近 500 条非空且非连续重复的交互命令，确认回答与批处理命令不记录。历史文件不可用时会提示，并暂时只保留本次会话历史；保存失败不会清空旧记录，恢复后会自动保存。
+#### 传输与远端操作
+- `put [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <local|glob>... [remote]`（自动识别目录、拼接已有目标目录，多文件提示 `[y]覆盖 / [n]跳过 / [a]全部覆盖 / [s]全部跳过 / [q]中止`；`put -L` 等价 `follow_operator_source`）
+- `get [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <remote|glob>... [local]`（`get -L` 等价 `follow`）
+- `cp [-r] [-f|-n] [-p] <src|glob>... <dst>`、`mv|rename [-f|-n] <old|glob>... <new>`
+- `cat <remote>`、`write [-f|-n] [-p] <remote> <text>`、`mkdir [-p] [-m <octal>] <remote>`、`rm [-r] [-f] <remote|glob>...`、`rmdir <remote>`
 
-## 批处理模式
+#### 元数据与检查
+- `chmod <octal-mode> <remote>`、`chtimes [atime] <mtime> <remote>`（RFC3339 或 Unix 时间戳）
+- `stat [-L] <remote>`（**注意**：Shell 中 `stat` 默认跟随软链，`lstat <remote>` 不跟随；与单步 `xops sftp stat` 默认不跟随区分）、`realpath <remote>`、`readlink <remote>`
 
-当标准输入来自管道或文件重定向（如 `xops sftp web-01 < batch.txt`）时，自动进入批处理模式：
-- 任一命令失败立即停止并返回非零退出码，不再执行后续命令，也不写交互历史。
-- 批处理中的 `lls`/`lll` 和远端 `ls`/`ll` 遇到路径不存在或目录读取失败会立即失败；通配符匹配中任一路径列出失败也会停止剩余匹配和后续命令。
-- 批处理 `exec` 不申请 PTY，`exec` 和 `lexec` 的标准输入直接为 `EOF`（不会吞掉后续 SFTP 命令）。
-- `shell`/`lshell` 需要交互终端，不能在批处理中使用；涉及覆盖或删除确认的操作必须显式配合 force/no-clobber 选项，否则直接报错。单行命令长度上限为 1 MiB。
+#### 受安全门控的本机与远端 Shell 扩展
+- `lmkdir [-p] [-m <octal>] <local>`、`lrm [-r] [-f] <local|glob>...`、`lcp [-r] [-f|-n] <src|glob>... <dst>`、`lmv [-f|-n] <src|glob>... <dst>`
+- `lshell`（在当前 `lpwd` 启动交互式本机 Shell）、`!<cmd>` / `lexec <cmd>`（在当前 `lpwd` 执行本机命令）、`shell`（远端交互式 SSH Shell）、`exec <cmd>`（继承当前远端 `cd` 目录与提权）
+- 以上全部操作均严格经过 XOps 安全策略与 `blocked_patterns` 校验（MCP 模式不开放交互式 SFTP Shell 与本机命令执行）。
 
-## `exec` 工作目录继承与自动探测
+#### 会话控制
+- `set [symlink-policy <mode>]`（查看或修改会话默认软链策略）、`help [command]`（或 `?`）、`exit` / `quit` / `bye`
 
-`exec` 在当前远端目录执行命令。先用 `cd` 切换目录，再运行 `exec`；若无法进入该目录，命令不会执行。
+## 4. 安全与原子性边界
 
-Windows 主机可使用 `/C:/...` 路径，例如：
+- **本地侧**：下载与递归目录上传全程锁定在不可越界的目录沙箱内，通过临时文件写入、刷盘与旁路锁原子替换，防止路径穿越与软链逃逸。
+- **远端侧**：原子写入与 `patch` 先以非截断方式校验远端文件类型与身份锚点，再通过同目录临时文件 + OpenSSH `posix-rename@openssh.com` 原子发布；若远端服务不支持或并发修改导致锚点变化，会明确报错而不静默覆盖。
 
-```text
-cd /C:/Windows
-exec dir
-```
+## 相关文档
 
-使用 `cd /C:` 可进入 C 盘根目录。
-
-未配置解释器时，XOps 会尝试自动识别远端环境。若提示不支持当前执行环境，请检查节点的 `execution` 设置，选择主机已安装的解释器，见[主机与身份](./hosts#节点执行环境配置-execution)。已配置的 `server` 模式只有在启动方言为 `cmd` 时支持 SFTP 的当前目录；其他环境需指定解释器。识别失败时命令不会执行。
+- [SSH、隧道与多路复用](./ssh)
+- [命令执行与批量并发](./exec)
+- [MCP 服务与 HTTP 流式传输](./mcp-http)
+- [故障排查](../troubleshooting/)

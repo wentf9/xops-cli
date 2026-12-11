@@ -1,291 +1,206 @@
-# SSH and privilege escalation
+# SSH, Tunnels, and Multiplexing
 
-Use `xops ssh` to open interactive shell sessions, run one-off remote commands, or set up port-forwarding tunnels.
+XOps follows OpenSSH `ssh(1)` CLI conventions with 4-layer resolution across all 52 OpenSSH options, connection pooling, and cross-platform ControlMaster multiplexing for interactive logins, single remote commands, and port/SOCKS5/TUN forwarding.
+
+### Choosing a Command
+
+| Goal | Recommended Command |
+| --- | --- |
+| Interactive login, single command, config preview (`-G`), or one-off OpenSSH forwards | `xops ssh` |
+| Dedicated local/remote/SOCKS5/TUN forwards with clear subcommands and `--json` readiness output | `xops tunnel` (alias `forward`) |
+| Start, inspect, dynamically update forwards on, or stop a ControlMaster multiplexer | `xops mux` (or `xops ssh -O`) |
+
+## 1. Interactive SSH and Single Commands (`xops ssh`)
 
 ```bash
-# Connect via node alias
+# Connect via a managed node ID or alias
 xops ssh web-01
 
-# Connect with an explicit private key and username
-xops ssh -i ~/.ssh/id_ed25519 deploy@192.0.2.10
+# Ad-hoc connection overriding port, user, key, and jump chain
+xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
+xops ssh web-01 -vvv
+xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# Connect through a jump host (ProxyJump)
-xops ssh -J bastion.example.com deploy@192.0.2.10
+# Override OpenSSH options (all 52) and DNS servers
+xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
+xops ssh --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-01
+
+# Preview resolved 52-option config without connecting (-G) or forward stdio (-W)
+xops ssh web-01 -G --json
+xops ssh -W %h:%p bastion
+
+# Control PTY allocation
+xops ssh -t web-01 top
+xops ssh -tt web-01 htop
+xops ssh web-01 -T uname -a
+
+# Non-interactive single command with JSON output (rejected for interactive login and -t/-tt)
+xops ssh web-01 --json uname -a
 ```
 
-Direct jump hosts accept an IP, FQDN, or `host:port`; a single-label jump name (such as `-J jumphost`) must already exist as a saved node, alias, or concrete `Host` block in `~/.ssh/config`. Connecting to the same host as a different user keeps credentials isolated per user.
+Known local flags (short flags and long aliases) can appear before or after `<target>` until the first remote command token or `--`; remaining arguments pass through untouched.
 
-- **Username and port flag precedence** (OpenSSH native semantics):
-  - `xops ssh` and single-target `xops exec`: explicit `-l`/`-p` and `-o User`/`-o Port` override inline `user@` and `:port` in the destination.
-  - `xops sftp` (aligned with OpenSSH `sftp(1)`): explicit `-P` (`--port`) and `-o User`/`-o Port` override inline `user@` and `:port` (also supports `-c`/`--cipher`; `-l` and `-p` are not registered).
-  - `xops scp` (aligned with OpenSSH `scp(1)`): inline per-endpoint `user@`/`:port` takes precedence over global options (`-P`/`--port`, `-c`/`--cipher`, `-o User`/`-o Port`; `-l` and `-p` are not registered), while endpoints that omit inline `user@`/`:port` fall back to global options. Batch `xops exec` (`--ifile` or multiple `--host`): inline per-endpoint `user@`/`:port` takes precedence over global `-l`/`-p`, while endpoints that omit them fall back to global flags.
+### Common Flags & Long Aliases
 
-## Connection diagnostics
+| Flag | Description |
+| --- | --- |
+| `-p` / `--port <port>`, `-l` / `--user <user>` | Override remote port / login username |
+| `-i` / `--identity` / `--identity-file <file>` | Private key file (repeatable; auto-discovers `<key>-cert.pub`; prompts lazily for unenrolled encrypted keys) |
+| `-J` / `--jump` / `--proxy-jump <hops>` | Single or multi-hop jump chain (comma-separated, e.g. `jump1,jump2`) |
+| `-o` / `--option <Key=Value>` | OpenSSH option override (repeatable across all 52 options) |
+| `-A` / `-a` | Enable / disable SSH Agent forwarding (or `-o ForwardAgent=<path>` for a custom agent socket) |
+| `-g` / `-n` / `-c` / `--cipher <ciphers>` | Allow non-loopback forwards / redirect stdin from null / override ciphers |
+| `-4` / `--ipv4`, `-6` / `--ipv6` | Force IPv4 or IPv6 (long aliases reject `=value`) |
+| `-t` / `-tt` / `-T` | Request PTY / force PTY even without local TTY / disable PTY |
+| `-e <char\|none>` | Set or disable interactive escape prefix (default `~`, see table below) |
+| `-s` | Invoke the remote argument as an SSH subsystem (e.g. `xops ssh -s web-01 sftp`) |
+| `-L` / `-R` / `-D` / `-w` | Local, remote (including `-R [bind:]port` reverse dynamic SOCKS5), dynamic SOCKS5 (TCP or Unix socket), and L3 TUN forwarding (repeatable) |
+| `-W <host:port>` | Stdio forwarding (supports `%h`/`%p` expansion and half-close; usable as `ProxyCommand`) |
+| `-M` / `-MM` | Enable ControlMaster (`-M` = `yes`, `-MM` = `ask`) |
+| `-S` / `--control-path` / `--socket <ctl_path>` | ControlMaster socket path (`none` disables; control commands use explicit `-S` literally without expanding `~`/`%C`) |
+| `-O <ctl_cmd>` | Control an active master: `check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` |
+| `-N` / `-f` | Do not execute a remote command / detach into the background after authentication (all 4 OSes) |
+| `-G` | Print resolved 52-option config and exit without connecting (supports `--json`) |
+| `-v` / `--verbose` (`-vv`/`-vvv`), `-q` / `--quiet` | Verbose sanitized diagnostics to `stderr` / quiet mode (never pollutes `stdout` or `--json`) |
+| `--tun-mode <mode>` | `-w` tunnel mode: L3 `point_to_point` (default); L2 `ethernet` returns `unsupported` |
+| `--priv` / `--sudo` / `--su` / `--doas` / `--privilege <method>` | Explicit opt-in privilege escalation (also accepts `--privilege-user`, `--privilege-non-interactive`, `--privilege-prompt-pattern`, `--privilege-timeout`, `--password-ref`, `--prompt-password`) |
+| `--remember [--alias <name>]` / `--no-remember` | Override `vault.remember_prompted` per call (cannot combine with `-G`, `-O`, `-f`, `-N`, `-W`, or `ForkAfterAuthentication=yes`) |
+| `--policy <profile>`, `--dns-server <spec,...>`, `--lang <en\|zh>`, `--json` | Security policy profile, custom DNS, display language, and JSON output (interactive sessions reject `--json`) |
+
+### Interactive Escape Sequences (Default Prefix `~`)
+
+Type these sequences immediately after a newline in an interactive PTY session (disable with `-e none`):
+
+| Sequence | Action |
+| --- | --- |
+| `~.` | Terminate the SSH session immediately (automatically restores cursor visibility) |
+| `~^Z` | Suspend the SSH client to the background (when supported by the controlling shell) |
+| `~#` | List currently active forwarded connections and channels |
+| `~?` | Print escape-sequence help |
+| `~~` | Send a literal `~` character to the remote host |
+
+### Interactive Privilege Escalation (Opt-In) & Auto-Remember
+
+XOps never inherits a node's or profile's saved `privilege` setting implicitly. Pass a privilege flag explicitly when needed:
 
 ```bash
-xops ssh -v web-01
-xops ssh -vv web-01 uptime
-xops ssh -vvv -N -L 8080:127.0.0.1:80 web-01
-xops ssh -v web-01 uptime >output.log 2>ssh.log
-```
-
-- `-v` shows connections, host-key verification, the final successful authentication method, negotiated algorithms and session results; `-vv` adds request confirmations, privilege interactions and forwarding connections; `-vvv` also shows terminal handoff and session cleanup. Diagnostics use OpenSSH-style `debug1/2/3:` prefixes on stderr without changing remote stdout.
-- The authenticated line's `using "publickey"`, `using "password"` or `using "none"` identifies the method that actually completed the handshake; multi-stage authentication also shows the successful chain. `MAC: <implicit>` means AES-GCM or ChaCha20-Poly1305 provides integrity protection without a separate MAC, not that integrity checking is disabled. Non-AEAD algorithms display the actual HMAC name; unconfirmed values display `<unknown>`.
-- `-q` hides diagnostics and tunnel-ready status, not remote output, failures or security confirmations. Like OpenSSH, order matters: `-qv` enables diagnostics, `-vq` disables them, and `-vqv` does not immediately restore DEBUG1.
-- `--debug` / `--log-level` control separate internal logs and are not changed by `-v/-q`. Put a remote command's own `-v` after its command name, for example `xops ssh -v web-01 curl -v https://example.com`.
-- Diagnostics omit user-command, script, password and private-key bodies. Escalation invocations redact their payloads, but logs include hosts, usernames, fingerprints, password prompt text and forwarding addresses. Review logs before sharing. `-vvv` is not a complete internal SSH packet trace.
-- If a pipe does not support diagnostic output, redirect stderr to a regular log file. Diagnostic output failure makes the operation fail, but does not prove that the remote command never ran; do not blindly retry. With `-f -N`, only foreground validation diagnostics are visible; background logs are not retained.
-
-## Running remote commands and piped scripts
-
-In addition to interactive logins, `xops ssh` can execute a single command or stream a local script over stdin:
-
-```bash
-# Run a remote command natively (defaults to server passthrough mode)
-xops ssh web-01 uptime
-xops ssh --host web-01 --interpreter server uname -a
-
-# Run with Bash without loading the login environment
-xops ssh --host linux-01 --interpreter bash --launch-dialect posix --login-shell=false id
-```
-
-- **Interpreter selection**: Uses the remote shell by default. To choose an interpreter, use `server`, `bash`, `sh`, `zsh`, `fish`, `powershell`, `pwsh`, or `cmd`. See [Command execution](./exec#interpreters-and-cross-platform-execution) for flag combinations. Terminal use is supported on Windows, macOS, and Linux.
-- **Login environment**: `bash`, `zsh`, and `fish` support `--login-shell`; `--no-login` remains a Bash compatibility flag (non-login `bash -c`); `server` mode rejects login flags.
-- **Pseudo-terminal (PTY) control**:
-  - `-T` (`--disable-tty`): Disables pseudo-terminal allocation for the session (equivalent to `-o RequestTTY=no`).
-  - `-t` (`--force-tty`): Forces PTY allocation for remote commands when local input is a terminal; specifying multiple times (`-tt`) forces remote PTY allocation even if local stdin is redirected or not a terminal (equivalent to `-o RequestTTY=no|yes|force|auto`). When multiple `-T` and `-t` flags appear on the command line, the last flag takes precedence, and explicit flags override `-o RequestTTY`.
-- **Input and shell routing**:
-  - **Terminal with no command**: Opens an interactive PTY login shell.
-  - **Piped script with no command (e.g. `cat script.sh | xops ssh web-01`)**: The remote shell reads and runs the script by default. If the node specifies `bash`, `sh`, `zsh`, or `fish`, that interpreter and the node's login settings are used instead.
-  - **Empty-command guard**: Passing an explicit empty command (e.g. `xops ssh web-01 ""`) fails immediately instead of opening an interactive shell.
-- **Interrupting and saving output**: Press `Ctrl+C` to interrupt an operation. If piped output is reported as unsupported, run directly in the terminal or use a non-interactive `xops exec` command and save its output to a file.
-
-## Automatic node saving on first connection
-
-When `ssh`, `sftp`, `scp`, or `exec` connects to a new host for the first time, XOps **saves the node, host, and identity only after the connection and authentication succeed**:
-- Timeouts, refused connections, authentication failures, or cancellations before authentication leave no stale entries behind.
-- Saving occurs before opening a shell or running a command, so a subsequent command failure does not delete an authenticated node (nor do connection failures remove existing saved nodes).
-- `--remember never` neither saves password/passphrase secrets nor auto-saves new node address entries (pre-existing saved nodes remain untouched).
-
-For example, if `xops ssh root@192.0.2.10` fails on default port 22, no `:22` node is created. If `xops ssh root@192.0.2.10:2222` then authenticates, only the `:2222` node is saved, and future commands that omit the port will match it automatically (if multiple ports are saved for the same host, specify the port or use a unique alias).
-
-If saving the node fails, the connection reports an error. If the message says the configuration may already have been saved, check `xops host list` before retrying.
-
-## SSH authentication methods and multi-factor authentication (MFA)
-
-XOps supports various standard SSHv2 authentication mechanisms as well as server-orchestrated multi-stage multi-factor authentication (MFA / 2FA) flows.
-
-### Supported authentication methods
-
-| Method | Protocol name | Description and capabilities |
-| --- | --- | --- |
-| **Public key** | `publickey` | Supports RSA, Ed25519, ECDSA, PKCS#8, and PEM private keys; supports passphrase-protected key files via interactive terminal prompt or piped `--passphrase-stdin`. |
-| **Password** | `password` | Traditional static password authentication; saved in secure vaults with zero plaintext storage, supplied via secure interactive prompt or piped `--password-stdin`. |
-| **Keyboard interactive** | `keyboard-interactive` (RFC 4256) | Server-initiated challenge/response questions (e.g., dynamic PAM prompts, static security questions). Supports **manual interactive replies** (with automatic echo suppression for passwords), **regex automated challenge rules** (`keyboard_interactive.rules`), reusing login passwords (`login_password`), reusing dynamic tokens (`otp`), vault-managed secrets (`secret`), and external command providers (`command`). |
-| **One-time password** | `otp` (RFC 6238 / RFC 4226) | Time-based One-Time Passwords (TOTP). Built-in pure Go standard library RFC 6238 implementation (supports standard Base32 seeds and `otpauth://` URIs, SHA1/SHA256/SHA512, 6/8 digits, and custom steps). Supports vault-managed secrets (`totp_secret_ref`), external command providers (`command`), and per-session CLI overrides (`--otp` / `--otp-stdin`). |
-| **Multi-stage MFA** | `PartialSuccessMethods` | Automatically tracks and progresses through multi-stage authentication requirements (e.g., public key + password, password + TOTP, public key + TOTP, password + security question) until full authentication is granted. |
-
-### Configuration and examples
-
-#### 1. Configuration file (`~/.xops/xops_config.yaml`)
-
-XOps strictly adheres to the Schema v2 architecture and zero-plaintext security policy:
-- `hosts` defines network hosts and ports;
-- `identities` manages authentication credentials—passphrases, passwords, TOTP secrets, and challenge answers are stored in vaults, leaving only `*_ref` references in the configuration;
-- `nodes` aggregates `host_ref` and `identity_ref` into directly connectable node definitions.
-
-```yaml
-hosts:
-  bastion-host:
-    address: 198.51.100.1
-    port: 22
-
-identities:
-  opsadmin-mfa:
-    user: opsadmin
-    auth_type: auto             # Optional: auto, key, password, agent, otp, keyboard-interactive
-    key_path: ~/.ssh/id_ed25519 # Private key for public key auth
-    
-    # Option A: TOTP (OTP) automated authentication
-    otp:
-      totp_secret_ref:          # Vault-managed TOTP seed reference (recorded via xops identity credential set)
-        store_id: file
-        item_id: totp-seed
-      prompt_pattern: '(?i)verification code|otp' # Optional: automatically supplies OTP when prompt matches
-      # Or obtain OTP via an external command (mutually exclusive with totp_secret_ref; shell metacharacters forbidden):
-      # command: "/usr/local/bin/get-totp"
-      # args: ["--account", "opsadmin"]
-      # timeout: 5s
-
-    # Option B: Keyboard-interactive automated challenge rules
-    keyboard_interactive:
-      rules:
-        # Rule 1: Static security question answer managed by credential store (source: secret)
-        - name: security_question
-          prompt_pattern: '(?i)favorite city'          # Regex matching server prompt (required)
-          instruction_pattern: '(?i)answer carefully' # Optional: regex matching server instruction
-          source: secret                              # Source type: secret, command, login_password, otp
-          secret_ref:                                 # Credential reference (recorded via xops identity credential set)
-            store_id: file
-            item_id: city-answer
-
-        # Rule 2: External command provider (source: command) querying an external password manager
-        - name: corporate_sso_token
-          prompt_pattern: '(?i)one-time passcode'
-          source: command
-          command: "op"
-          args: ["read", "op://Employee/bastion/passcode"]
-          timeout: 5s
-
-        # Rule 3: Automatically reuse login password when challenged
-        - name: pam_password
-          prompt_pattern: '(?i)password'
-          source: login_password
-
-        # Rule 4: Automatically reuse configured OTP when challenged
-        - name: pam_otp
-          prompt_pattern: '(?i)authenticator code'
-          source: otp
-
-nodes:
-  bastion-mfa:
-    host_ref: bastion-host
-    identity_ref: opsadmin-mfa
-    sudo_mode: none
-```
-
-#### 2. Storing credentials securely via CLI
-
-Secrets do not (and cannot) be written in plaintext in the YAML file. Use `xops identity credential set` with `--password-stdin` to safely record secrets into the vault:
-
-```bash
-# Store login password and private-key passphrase
-xops identity credential set opsadmin-mfa --kind login_password --password-stdin
-xops identity credential set opsadmin-mfa --kind passphrase --password-stdin
-
-# Store TOTP shared secret (supports Base32 string or otpauth:// URI; automatically binds totp_secret_ref)
-printf '%s\n' 'JBSWY3DPEHPK3PXP' | xops identity credential set opsadmin-mfa --kind totp_secret --password-stdin
-
-# Store challenge answer for a specific rule (rule name must already be declared in keyboard_interactive.rules)
-printf '%s\n' 'Beijing' | xops identity credential set opsadmin-mfa --kind challenge_answer --rule security_question --password-stdin
-```
-
-#### 3. Ephemeral session overrides and manual fallback
-
-- **Passing ephemeral one-time passwords (session overrides)**:
-  When connecting to an MFA/2FA-enabled host from the terminal, supply the current OTP token directly via the command line without modifying persistent identity configurations:
-  ```bash
-  # Pass token via --otp
-  xops ssh --otp 839201 bastion-mfa
-
-  # Pass token safely via stdin pipeline (avoids process table exposure)
-  printf '%s\n' '839201' | xops ssh --otp-stdin bastion-mfa
-  ```
-
-- **Interactive fallback when unconfigured**:
-  If a server issues a `keyboard-interactive` challenge for which no rule matches, XOps will never make heuristic assumptions about the prompt type. Instead, it presents the server prompt directly to the terminal for manual user input:
-  - If the server flags the challenge as secret (e.g. passwords or PINs), echo is suppressed to protect confidential input;
-  - If the server flags the challenge as visible text, typed characters echo normally.
-
-## Sudo / Su privilege escalation
-
-```bash
-# Open an elevated interactive shell
+# --priv uses node/profile config, falling back to auto probing if unset, none, or ad-hoc
+xops ssh --priv web-01
 xops ssh --sudo web-01
+xops ssh --sudo --password-ref offline/web01-sudo web-01
+xops ssh --doas --privilege-user postgres web-01
+xops ssh --su --prompt-password web-01
 
-# Diagnose escalation: mode selection, password interactions and remote readiness
-xops ssh -vv --sudo web-01
+# Interactive Raw-TTY privileged command (-t/-tt, -o RequestTTY=yes, or request_tty: yes)
+xops ssh -t --sudo web-01 top
+xops ssh -o RequestTTY=yes --sudo web-01 less /var/log/syslog
 
-# Run a single command with a PTY and privilege escalation
-xops exec -x --sudo web-01 id
+# Ad-hoc host: defaults to vault.remember_prompted: ask; override per call
+xops ssh --remember --alias web-edge deploy@192.0.2.50
+xops ssh --no-remember deploy@192.0.2.50
 ```
 
-For escalation, `-v` shows mode selection, escalation invocations, attempts/retries, remote elevated-shell readiness and termination; `-vv` adds root/passwordless probes, credential lookup, password-matching patterns, actual recognized prompt text and response phases; `-vvv` also shows terminal handoff and restoration. sudo/su options, target users and control shells are visible. User command/script bodies appear as `<privileged payload>` and random prompt markers as `<password-prompt>` (for example, `[sudo: <password-prompt>] Password:`). Credential response values and control frames never enter diagnostics. Selecting a mode does not prove successful escalation, and elevated-shell readiness does not prove that the subsequent user command succeeds. Root and passwordless paths do not invent password interactions.
+- **Privilege password precedence and diagnostics**:
+  - Resolution order: `explicit --password-ref > explicit --prompt-password > node/profile privilege_password_ref > target node's Vault login password reuse` (`sudo`/`doas` only; never `su`).
+  - When no password source applies, passwordless escalation is tried first, and interactive terminals prompt only when needed. Non-TTY, `BatchMode=yes`, and MCP sessions fail closed without prompting.
+  - Missing `doas`/`sudo`/`su` binaries, `sudoers` denials, and missing controlling TTY (`requiretty`) fail immediately with specific diagnostics instead of misleading password prompts.
+- **Raw-TTY escalation and cursor recovery**:
+  - Interactive escalated shells and privileged TTY commands (`-t`/`-tt`, `-o RequestTTY=yes`, or persisted `request_tty: yes`) support full keyboard input, `csh`/`tcsh` login shells, window resize, and `~.` disconnect, restoring cursor visibility on exit.
+  - Against a native OpenSSH `ControlMaster`, `ControlMaster=auto`/`autoask` falls back to a direct connection, while explicit `-S` or `ControlMaster=yes` returns `unsupported`.
+- **Auto-remember (`vault.remember_prompted`)**:
+  - Accepts `always`, `ask` (interactive CLI default), or `never`. Forced to `never` in MCP, `--policy strict_agent`, and `BatchMode=yes`. Plain non-TTY CLI sessions disable implicit saving while still honoring explicit `--remember`.
+  - Saves ad-hoc nodes, login passwords, encrypted key passphrases (bound by key fingerprint), single-round static keyboard-interactive passwords, and privilege settings only after verified authentication or escalation. Failed credentials and OTP/TOTP values are never saved.
+  - Declining to save or encountering a Vault error emits a non-fatal warning and leaves the live SSH session intact.
 
-The node's `sudo_mode` controls how privileges are escalated (`auto`, `root`, passwordless `sudoer`, password `sudo`, or `su`):
-- **Servers that disallow direct root SSH login**: Use `su` mode to log in over SSH as an ordinary user and switch to `root` inside the session without enabling `PermitRootLogin`.
-- **Traditional `sudo` and `sudo-rs` compatibility**: XOps prompts again if credentials are missing or rejected. `exec -x --sudo` shows only the command output without extra root shell prompts.
-- **sudo/PAM ignoring `-p`**: Explicitly set node-level or global `password_prompt_pattern`, for example `password_prompt_pattern: '(?m)^Password:[ \t]*$'`. sudo prefers its random marker and only falls back to this configured pattern when no marker matches; node settings take precedence. Missing/invalid patterns and patterns matching the empty string never enable the built-in default as a sudo fallback; passwordless `sudoer` mode does not fall back. `-vv` reports fallback rules and matches. Match the actual password prompt precisely, not banners or other input requests. This does not support OTP/multi-factor authentication or replay user commands.
-- **Multi-shell escalation (`bash` / `sh` / `zsh` / `fish`)**:
-  - Nodes configured with `launch_dialect: fish` + `interpreter: fish` (or `bash`/`sh`/`zsh`), or `launch_dialect: posix` + `interpreter: zsh`, support `xops ssh --sudo`, `xops exec --sudo`, and Playbook `sudo: true`.
-  - The target must provide `/bin/sh`; using `su` also requires support for its `-s` option. See the [su manual](https://man7.org/linux/man-pages/man1/su.1.html).
-  - CLI explicit `--interpreter` flags cannot currently be combined with `--sudo`; configure `execution` on the node or Playbook instead.
+### Key Runtime Boundaries
 
-## Port forwarding and tunnels
+See [Config Reference](../reference/config) for all 52 OpenSSH options and 4-layer precedence (`CLI > Node > Profiles > Global > Defaults`). Notable defaults and boundaries:
+
+- **Default timeouts and keepalive**: `ConnectTimeout` defaults to `15s` (paused during interactive prompts; disable with `-o ConnectTimeout=0` or `none` on CLI, or `0s` in YAML). `ServerAliveInterval` defaults to `30s` with `ServerAliveCountMax=3` (90s dead-peer detection; disable with `-o ServerAliveInterval=0`).
+- **Background detach (`-f`, `ForkAfterAuthentication`, `ControlPersist`)**: Supported across Linux, macOS, Windows, and FreeBSD. If the offline vault is locked, XOps stays interactive to unlock it before detaching.
+- **`LocalCommand` and `ProxyCommand`**: Executed directly without invoking a shell (wrap pipelines or redirects in `sh -c '...'`). `LocalCommand` runs post-auth under `blocked_patterns` enforcement and is disabled in MCP and intermediate jump hops.
+- **`SSH_ASKPASS`**: Used only for SSH login auth and host-key confirmation. **Vault unlock and guardrail approvals require a real controlling TTY and reject `SSH_ASKPASS`.**
+- **TUN tunnels (`-w`)**: Linux (`/dev/net/tun`) and macOS (`utun`) support L3 `point_to_point` (OpenSSH 4-byte AF framing); L2 `ethernet`, Windows, and FreeBSD return `unsupported`.
+- **Windows `StreamLocalBindMask`**: Defaults to `"0177"` (owner-only ACL); configuring group or other permission bits fails closed with `unsupported`.
+
+## 2. SSH Tunnels and Port Forwarding (`xops tunnel` / `xops forward`)
+
+`xops tunnel` (alias `forward`) manages long-lived forwards via `start`, `local`, `remote`, `dynamic`, and `tun` subcommands, with `--json` readiness summaries and clean signal shutdown. OpenSSH, diagnostic, and auto-remember flags (`--port`, `--user`, `--identity`/`--identity-file`, `--jump`/`--proxy-jump`, `--option`, `--cipher`, `--ipv4`/`--ipv6`, `--verbose`/`--quiet`, `--remember`/`--no-remember`) can appear before or after the subcommand:
 
 ```bash
-# Local port forwarding (-L): forward local 127.0.0.1:8080 to 127.0.0.1:80 from the remote server's perspective
-xops ssh -L 8080:127.0.0.1:80 -N web-01
+# Local port forward (-L): flags may appear before or after the subcommand
+xops tunnel local web-01 127.0.0.1:18080:127.0.0.1:80
+xops tunnel --port 2222 local web-01 127.0.0.1:18080:127.0.0.1:80
 
-# Local Unix domain socket (StreamLocal) forwarding:
-xops ssh -L /tmp/local.sock:/var/run/docker.sock -N web-01
+# Remote port forward (-R): remote 127.0.0.1:9000 -> local 127.0.0.1:3000
+xops tunnel remote worker-01 127.0.0.1:9000:127.0.0.1:3000
 
-# Dynamic SOCKS proxy (-D): open a SOCKS4/SOCKS4a/SOCKS5 proxy on local 127.0.0.1:1080 (also supports local Unix socket)
-xops ssh -D 1080 -N web-01
-xops ssh -D /tmp/socks.sock -N web-01
+# Reverse dynamic SOCKS5 (-R [bind:]port, targetless; denies loopback/link-local by default against SSRF)
+xops ssh -N -R 127.0.0.1:1088 worker-01
 
-# Remote port forwarding (-R): forward remote 127.0.0.1:9000 to local 127.0.0.1:3000
-xops ssh -R 9000:127.0.0.1:3000 -N web-01
+# Dynamic SOCKS5 proxy (-D, TCP or local Unix socket)
+xops tunnel dynamic web-01 127.0.0.1:1080
+xops tunnel dynamic web-01 /tmp/xops-socks5.sock
 
-# Dynamic remote port allocation (-R 0:...): remote server dynamically allocates an available port and reports it on stderr
-xops ssh -R 0:127.0.0.1:8080 -N web-01
+# Multiple forwards in one session (StreamLocal Unix paths begin with /, ./, ../, or ~/)
+xops tunnel start -L 127.0.0.1:5432:127.0.0.1:5432 -L /tmp/app.sock:/run/app.sock -D 127.0.0.1:1080 web-01
 
-# Remote reverse dynamic SOCKS proxy (-R): open a SOCKS proxy on the remote server routed back locally
-xops ssh -R 1080 -N web-01
-
-# Remote Unix domain socket forwarding:
-xops ssh -R /run/user/1000/gnupg/S.gpg-agent:/run/user/1000/gnupg/S.gpg-agent.extra -N web-01
-
-# Gateway ports (-g): allow external network hosts to connect to local forwarded ports
-xops ssh -g -L 8080:127.0.0.1:80 -N web-01
-
-# Background execution (-f -N or single remote command):
-xops ssh -f -N -L 8080:127.0.0.1:80 web-01
-xops ssh -f web-01 "sleep 10"
-
-# Dynamically add forwarding via multiplexing control command and capture allocated port:
-PORT=$(xops ssh -O forward -R 0:127.0.0.1:8080 web-01)
-
-# Standard I/O forward (-W): forward stdin/stdout over a secure channel to host:port (commonly used with ProxyCommand)
-xops ssh -W 192.0.2.20:22 bastion
-
-# Tunnel device forward (-w): create a point-to-point (tun) virtual network interface tunnel (requires PermitTunnel on the server)
-xops ssh -w 0:0 -N gw
+# L3 TUN tunnel (Linux / macOS)
+xops tunnel tun --tun-mode point_to_point gateway-01 0:0
 ```
 
-- **Local port forwarding (`-L [bind_address:]port:host:hostport` or `-L local_socket:remote_socket`)**:
-  - Forwards connections from a local listening port or Unix domain socket (StreamLocal) through the encrypted tunnel to the specified target reachable from the remote server.
-  - Omitting `bind_address` defaults to binding to the local loopback interface `127.0.0.1`; combine with `-g` (`--gateway-ports`) or `-o GatewayPorts=yes` to permit external or remote hosts to connect to local forwarded ports.
-- **Remote port forwarding (`-R [bind_address:]port[:host:hostport]` or `-R remote_socket[:local_socket]`)**:
-  - Forwards connections from a remote server listening port or Unix domain socket back to a local destination.
-  - **Dynamic remote port allocation (`-R 0:...`)**: When the remote port is specified as `0` (e.g. `-R 0:127.0.0.1:8080`), the server allocates an available ephemeral port dynamically. Normal sessions report `Allocated port <port> for remote forward to ...` on `stderr` (keeping remote command `stdout` clean), whereas the multiplexing control command `-O forward -R 0:...` prints the bare port number to standard output (`stdout`) for script capture (e.g. `PORT=$(xops ssh -O forward -R 0:127.0.0.1:8080 host)`), while confirmation messages go to `stderr`. Note that because `-f` reconnects in a detached background process with stdio redirected to `/dev/null`, `-f` combined directly with `-R 0:...` does not print the background process's allocated port; to capture a dynamically allocated port for a background tunnel in scripts, start a background master (`-M -f -N`) and run `PORT=$(xops ssh -O forward -R 0:... <host>)`.
-  - **Reverse dynamic forwarding**: Omitting the destination `host:hostport` (e.g. `-R 1080` or `-R remote_socket`) opens a reverse SOCKS proxy on the remote server.
-- **Dynamic application forwarding (`-D [bind_address:]port` or `-D local_socket`)**:
-  - Starts a local SOCKS proxy server supporting SOCKS4, SOCKS4a, and SOCKS5 protocols, or listening on a local Unix domain socket path.
-- **Gateway ports (`-g` / `--gateway-ports`)**:
-  - Allows remote and external hosts to connect to locally forwarded ports (corresponds to `-o GatewayPorts=yes`).
-- **Session control and background execution flags (`-f`, `-N`, `-n`)**:
-  - `-N` (`--no-cmd`): Do not execute a remote command or open a shell, useful for just forwarding ports and tunnels (corresponds to `-o SessionType=none`). Mutually exclusive with specifying a remote command.
-  - `-f` (`--background`, or `ForkAfterAuthentication yes` via `-o` / config): Puts `xops ssh` into the background after authentication and forwardings are established. Supports `xops ssh -f host <cmd>`, `xops ssh -f -N ...`, or `-o RemoteCommand=...` / `-o SessionType=none`; background mode automatically implies `-n` (redirecting stdin from `/dev/null`). Combining `-f` / `ForkAfterAuthentication yes` with no remote command and no no-command mode (`-N` / `SessionType=none`), or with `--password-stdin`, `--passphrase-stdin`, `--otp`, `--otp-stdin`, `ProxyCommand`, or `-s` is rejected; for `-O` multiplexing control commands, non-`proxy` `-O` subcommands only reject explicit CLI `-f` or `-o ForkAfterAuthentication=yes` (while permitting `ForkAfterAuthentication yes` from host/SSH config files), whereas `-O proxy` honors `ForkAfterAuthentication yes` from both CLI and config files and enforces the no-command and non-interactive-credential invariants (configure key/agent auth or persistent credential storage instead).
-  - `-n` (`--stdin-redirect`): Redirects standard input from `/dev/null` to prevent background processes from blocking on terminal reads (corresponds to `-o StdinNull=yes`).
-- **Multiplexing dynamic forwarding (`-O forward`)**:
-  - Sends a control command to an active master process to add port forwarding on the fly. When establishing a `-R 0:...` dynamic port allocation, the assigned port number is printed to `stdout`, while `Forwarding request sent.` is printed to `stderr`.
-- **Binding and verification timing**: `-L` and `-D` open SSH channels on demand when local connections arrive; `-R` requests remote listening immediately at startup (with independent 10-second setup and teardown deadlines) and exits with an error if the server refuses.
-- **Standard I/O forwarding (`-W host:port` / `--stdio-forward`)**:
-  - Forwards the client's `stdin`/`stdout` over a secure SSH `direct-tcpip` channel to `host:port` reachable from the remote server. Commonly used as a jump proxy command with native OpenSSH in `~/.ssh/config`:
-    ```sshconfig
-    Host internal-host
-        ProxyCommand xops ssh -W %h:%p bastion
-    ```
-  - Implicitly enables `-N` (no remote command), `-T` (no PTY), `ExitOnForwardFailure=yes`, and `ClearAllForwardings=yes` by default (can be explicitly overridden in configuration files or via `-o`, such as `-o ClearAllForwardings=no` or `-o ExitOnForwardFailure=no`).
-  - `-W` provides a clean binary data stream channel and cannot be combined with a remote command, background mode (`-f`), `--sudo`, or multiplexing control commands (`-O`, except `-O proxy`).
-- **Tunnel device forwarding (`-w local_tun[:remote_tun]` / `--tunnel-device`)**:
-  - Creates a Layer 3 (`point-to-point`) virtual network interface tunnel between client and server (requires `PermitTunnel yes` or `point-to-point` in the server's `sshd_config`).
-  - Device unit numbers can be non-negative integers or `any` (system-assigned unused device). Omitting `:remote_tun` defaults to `any` (e.g. `-w 0` is equivalent to `-w 0:any`).
-  - **Mode and compatibility notes**: Defaults to `point-to-point` (Layer 3) mode. `ethernet` (Layer 2 `tap`) mode is **not supported** because Go's `x/crypto/ssh` channel transport is byte-stream oriented and does not preserve OpenSSH `tun@openssh.com` L2 datagram boundaries; `Tunnel ethernet` remains accepted during config parsing for `~/.ssh/config` compatibility, but establishing an ethernet tunnel fails explicitly with an unsupported error.
-  - **Platform support notes**:
-    - **Linux**: Natively supports `tun` (`point-to-point`).
-    - **macOS**: Natively supports `utun` (`point-to-point`).
-    - **Windows**: Local kernel virtual network interface creation is currently not supported (configuration items and `-o` parsing remain available and cross-platform compatible).
-- **Per-connection error isolation**: Individual forwarding errors (such as `administratively prohibited` or an unreachable target port) are queued to controlled stderr output without tearing down the main SSH session or listener. `-N` ready status remains on stdout. Blocked output does not hold up forwarding callbacks; output failures are returned at shutdown. Unsupported pipes may omit auxiliary messages; redirect the affected stream to a regular file instead.
-- **Keepalive and disconnect handling**: Sessions with `-L`, `-R`, `-D`, `-w`, or `-N` actively monitor the connection—sending an SSH heartbeat after 15 seconds of idle traffic and declaring a timeout only after 10 consecutive seconds with neither a reply nor data progress. When the connection drops, XOps closes local listeners and exits with a nonzero status. Combine `-f -N` to run tunnels in the background.
+- **Platform support**: TCP `-L`/`-R`/`-D` and StreamLocal Unix sockets work on Linux, macOS, Windows, and FreeBSD; L3 TUN works on Linux and macOS (`point_to_point`).
+- **Clean shutdown**: On `SIGINT` (`Ctrl-C`) or `SIGTERM`, listeners and channels close in reverse order and exit with code `0`. Bind to `127.0.0.1` by default unless broader exposure is needed.
+
+## 3. ControlMaster Multiplexing (`xops mux`)
+
+XOps supports cross-platform multiplexing and bidirectional Unix interop with native `/usr/bin/ssh` ControlMaster sockets. All `mux` subcommands accept `-S`/`--control-path`/`--socket` and standard OpenSSH/diagnostic long aliases:
+
+```bash
+# 1. Start a ControlMaster (-f / --daemon detaches to background; omit for foreground under systemd/containers)
+xops ssh -M -f -N -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
+xops mux start -f -S /tmp/xops-mux-web01.sock -o ControlPersist=10m web-01
+xops mux start -S /tmp/xops-mux-web01.sock web-01
+
+# With options.control.master: auto + persist in config.yaml, plain xops ssh starts a background master automatically
+xops ssh web-01 uptime
+
+# 2. Inspect master liveness, metadata, and active channels (omit -S when options.control.path is set)
+xops mux check -S /tmp/xops-mux-web01.sock web-01 --json
+xops mux info -S /tmp/xops-mux-web01.sock web-01 --json
+xops mux channels -S /tmp/xops-mux-web01.sock web-01 --json
+xops ssh -O check -S /tmp/xops-mux-web01.sock web-01
+
+# 3. Dynamically add or cancel forwards (auto-rolls back on failure with ExitOnForwardFailure=yes)
+xops mux forward -S /tmp/xops-mux-web01.sock -L 127.0.0.1:18080:127.0.0.1:80 -D 127.0.0.1:1080 web-01
+xops mux cancel  -S /tmp/xops-mux-web01.sock -L 127.0.0.1:18080:127.0.0.1:80 -D 127.0.0.1:1080 web-01
+
+# 4. Stdio proxy, stop accepting new sessions (stop), and immediate exit (exit)
+xops mux proxy -S /tmp/xops-mux-web01.sock web-01
+xops mux stop -S /tmp/xops-mux-web01.sock web-01
+xops mux exit -S /tmp/xops-mux-web01.sock web-01
+```
+
+### ControlMaster Notes
+
+- **Background vs. foreground**: `xops mux start -f` and `xops mux start --daemon` are aliases that detach into the background after auth. For foreground supervision under systemd or containers, run `xops mux start <target>` without `-f`/`--daemon`.
+- **Socket security and path length limits**: Control sockets enforce owner-only permissions (Unix `0600` + peer credentials; Windows native `AF_UNIX` + current-user ACL) and automatically detect and clean up stale sockets left by crashed masters. OS socket path limits apply: **107 bytes** on Linux and Windows, **103 bytes** on macOS and FreeBSD.
+- **Bidirectional `/usr/bin/ssh` interop (Unix)**:
+  - **Outbound (`xops` → OpenSSH master)**: `xops` reuses `/usr/bin/ssh -M` sockets for exec, PTY (with resize), `-W` forwarding, SFTP, and `-O check/forward/cancel/stop/exit`. XOps-specific `conninfo`/`channels` and custom-path `ForwardAgent` return `unsupported` against native OpenSSH masters.
+  - **Inbound (`/usr/bin/ssh` → `xops` master)**: Under CLI `direct_operator`, `/usr/bin/ssh` can reuse an `xops` master for sessions and `-W` forwarding; every inbound session still passes through `blocked_patterns` and audit logging. X11 is rejected, and inbound reuse is disabled in `strict_*` and MCP modes.
+- **`ForwardAgent` isolation**: Masters without `-A` reject agent forwarding; default `-A` masters reject custom agent paths; custom-path masters accept only `-a` or the exact same path. Under `ControlMaster=auto`/`autoask`, incompatible requests fall back to a direct connection.
+- **Literal `-S` vs. config path templates**: Control commands treat an explicit `-S` path verbatim without expanding `~` or `%C`. To use `~` and `%C`/`%h`/`%p`/`%r` expansion, set `options.control.path` (e.g. `"~/.xops/mux-%C"`) in `config.yaml` and omit `-S`.
+- **Canonical English `-O` vs. bilingual `xops mux`**: `xops ssh -O` always prints OpenSSH-compatible English receipts for script compatibility; `xops mux` supports bilingual `--lang zh|en` output and `--json`.
+
+## 4. Host Key Trust (`known_hosts` & SSHFP)
+
+- Defaults to `StrictHostKeyChecking=ask` (interactive confirmation; fails closed with `host_key_unknown` in non-interactive mode or when set to `yes`).
+- Key mismatches and revoked keys fail closed with `host_key_mismatch` and `host_key_revoked` without silently ignoring errors.
+- Local `known_hosts` updates use sidecar locking and atomic replacement to prevent concurrent corruption.
+
+## Related Documentation
+
+- [Hosts, Profiles, and Offline Sync](./hosts)
+- [Command Execution and Batch Runs](./exec)
+- [Credential Routing and Vault](./credentials)
+- [Config Reference](../reference/config)

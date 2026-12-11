@@ -1,155 +1,199 @@
-# SFTP and file transfer
+# SFTP and SCP File Transfers
 
-XOps provides both an interactive SFTP shell (`xops sftp`) and a command-line file transfer tool (`xops scp`).
+XOps offers three complementary file-transfer interfaces with strict local sandbox confinement and remote SFTP v3 atomic publish semantics:
 
-## Quick start
+| Use Case | Recommended Command | Highlights |
+| --- | --- | --- |
+| Upload/download files or directories, batch fleet distribution, or remote-to-remote relay | `xops scp` | Parallel chunks, resume, pre-write overwrite prompts, IEC units & progress bar |
+| Scriptable single-shot atomic remote file operations | `xops sftp <subcmd>` | 15 atomic operations (including anchored `patch` and `--json`), no remote shell needed |
+| Interactive browsing, multi-file transfers, and exploration | `xops sftp <target>` | Persistent-session pure-Go shell with Tab completion, Zsh-style history search & multi-level globs |
 
-### 1. Upload, download, and distribute files with SCP
+## 1. Parallel Resumable Transfers (`xops scp`)
 
-```bash
-# Upload a file or directory relative to the remote login home directory
-xops scp ./test.tar 'web-01:~/tmp/'
-
-# Download from a remote host to a local directory
-xops scp 'web-01:~/tmp/test.tar' ../
-
-# Relay a file directly between two remote hosts (routed through your machine)
-xops scp 'web-01:~/config.conf' 'web-02:~/config.conf'
-
-# Upload to one or more hosts with --host
-xops scp --host web-01 ./config.conf ./
-xops scp --host web-01,web-02 ./config.conf /etc/app/
-
-# Distribute a file to all hosts matching a tag (quote ~ paths so the local shell does not expand them)
-xops scp --tag web ./config.conf '~/tmp/'
-```
-
-Basic syntax: `xops scp [options] <source> <destination>`. Both source and destination paths are required:
-
-- **Single-host and relay transfers**: Without `--host`, `--tag`, or `-I/--ifile`, either path can use `[[user@]host:]file` (where the host part is a node name, alias, or host address). Local-to-remote uploads, remote-to-local downloads, and remote-to-remote relays through the local client are all supported (local-to-local is not).
-- **Ports and special paths**:
-  - Like OpenSSH `scp(1)`, use `-P 122` (or `--port 122`) to set the SSH port and `-c`/`--cipher` to select ciphers; specify usernames via `user@host:` or `-o User=...` (`-l` and `-p` are not provided).
-  - Everything after the host colon is treated as the file path, not a port—for example, `user@host:22:file` refers to a remote file named `22:file`. Enclose IPv6 addresses in brackets, such as `user@[::1]:file`.
-  - When `-P` is omitted, XOps uses the matched node's configured port. If a host matches multiple saved ports, XOps reports the ambiguity rather than guessing port 22—specify `-P` or use a unique alias. To relay between two hosts on different ports, assign each host an alias.
-  - Windows remote paths accept `vm:C:/Users/example/file.txt`. Prefix local filenames containing colons with `./` (e.g., `./22:file`).
-- **Batch or targeted uploads (`--host` / `--tag` / `-I`)**: Passing `--host`, `--tag`, or `-I/--ifile` always uploads from the local machine to the selected hosts (the three flags are mutually exclusive; use `--exclude` to filter out hosts). In this mode, both paths are treated as literal file paths—characters like `:`, `@`, and `[` are treated as ordinary filename characters rather than remote address syntax.
-- **`--src` and `--dest` compatibility flags**: You can pass `--src <source> --dest <dest>` instead of two positional paths, but both flags must be used together and cannot be mixed with positional arguments.
-- **Privilege escalation (`--sudo`)**:
-  - Pass `--sudo` to enable elevated transfers for uploads, downloads, and remote-to-remote relays (when relaying between two remote hosts, privilege escalation is enabled on both sides).
-  - Under the hood, XOps starts the remote `sftp-server` binary via an escalation channel to establish a root SFTPv3 stream; if the login user is already root, it directly requests the standard SFTP subsystem.
-  - Examples: `xops scp --sudo ./app.service web-01:/etc/systemd/system/`, `xops scp --sudo 'web-01:/etc/shadow' ./`, `xops scp --sudo web-01:/root/data.tar web-02:/root/data.tar`.
+`xops scp` supports single uploads, single downloads, batch multi-target uploads, and remote-to-remote streaming relay without local temporary files. Human output formats sizes in IEC units (`B`, `KiB`, `MiB`, `GiB`), while `--json` keeps exact integer byte fields and optional `files_skipped`. A dynamic-width progress bar renders only on `stderr` (colored via `--color`, `XOPS_COLOR`, and `NO_COLOR`, and disabled automatically on `--json`, `-q`/`--quiet`, `--no-progress`, `TERM=dumb`, or non-TTY):
 
 ```bash
-# Connect on port 122 and upload to a remote file named 22:file
-xops scp -P 122 ./config.conf user@host:22:file
+# Upload a local file (interactive TTY confirms overwrites; -f overwrites, -n refuses/skips)
+xops scp ./release.tar.gz web-01:/srv/releases/
+xops scp -f ./release.tar.gz web-01:/srv/releases/release.tar.gz
+xops scp -n --perm 0644 ./app.conf web-01:/etc/app/app.conf
 
-# With --host, @ and : in paths are treated as literal filename characters
-xops scp --host web-01 ./config.conf 'user@name:backup'
+# Recursive directory upload (parallel chunks, resume, preserve mode/times, or skip symlinks)
+xops scp -r -p --resume --concurrency 4 --chunk-size 1048576 ./dist web-01:/srv/app/
+xops scp -r --symlink-policy skip ./dist web-01:/srv/app/
 
-# Using --src and --dest compatibility flags
-xops scp --src ./config.conf --dest web-01:~/config.conf
-xops scp --tag web --src ./config.conf --dest /etc/app/
+# Batch multi-target upload (refuses overwrites by default; pass -f to overwrite)
+xops scp -f --tags web --exclude-nodes web-maint-01 --concurrency 5 --fail-fast ./app.conf /etc/app/app.conf
+
+# Remote-to-remote streaming relay without local temp files (optional per-side privilege flags)
+xops scp web-01:/srv/backup.tar.gz web-02:/srv/restore/backup.tar.gz
+xops scp --src-privilege sudo --dst-privilege sudo --password-ref offline/fleet-sudo web-01:/etc/app.conf web-02:/etc/app.conf
+
+# Privileged sftp-server for restricted paths (opt-in; --priv uses node/profile config or falls back to auto)
+xops scp --priv ./nginx.conf web-01:/etc/nginx/nginx.conf
+xops scp --sudo --password-ref offline/web01-sudo ./nginx.conf web-01:/etc/nginx/nginx.conf
+
+# Download a remote file or directory (symlinks rejected by default; supports skip, follow, or contained_relative)
+xops scp web-01:/var/log/app.log ./app.log
+xops scp -r --symlink-policy follow --local-root ./downloads --max-files 500 --max-bytes 1073741824 web-01:/srv/artifacts ./artifacts
+
+# Per-call auto-remember override, or verify SHA-256 digest with JSON output
+xops scp --remember --alias edge-01 ./probe.txt deploy@192.0.2.50:/tmp/probe.txt
+xops scp --expected-digest sha256:<hex> --json web-01:/srv/release.bin ./release.bin
 ```
 
-- **Progress bar and connection diagnostics**:
-  - A progress bar is shown on `stderr` by default in interactive terminals and hidden automatically when output is piped or redirected.
-  - `-q` / `--quiet`: Hides the progress bar and SSH warnings/diagnostics (errors and security prompts are still shown).
-  - `-v` / `--verbose`: Prints SSH/SFTP connection and transfer diagnostics (independent of project-level `--debug` logs):
-    - `-v`: Shows connection, authentication, and transfer information.
-    - `-vv`: Adds more detail about file operations.
-    - `-vvv`: Produces the most detailed troubleshooting log.
-  - Combining `-q` and `-v` follows OpenSSH flag order: `-qv` hides the progress bar while keeping SSH/SFTP diagnostics; `-vq` hides both the progress bar and SSH diagnostics, keeping only SCP transfer and SFTP init messages.
-  - If the output environment does not support progress or diagnostics, these extra messages are omitted while file transfers continue. To save diagnostics, append `2>scp.log` to the command.
+> **Prerequisites**: `xops scp` expects the remote destination parent directory to already exist. Create it first with `xops sftp mkdir <target> <dir>` (or use `xops sftp write --create-parents`). Windows remote paths must use forward slashes (for example, `win:/C:/Users/admin/file.txt`).
+
+### Common `xops scp` Flags
+
+| Flag | Description |
+| --- | --- |
+| `-P`/`--port`, `-l`/`--user`, `-i`/`--identity`, `-J`/`--proxy-jump`, `-c`/`--cipher`, `-4`/`--ipv4`, `-6`/`--ipv6`, `-v`/`--verbose`, `-q`/`--quiet`, `-o`/`--option` | OpenSSH connection and diagnostic flags (note uppercase `-P` for port; `-q`/`--quiet` also silences the progress bar) |
+| `-p` / `--preserve` | Preserve modification times (upload and remote-to-remote relay also preserve file permissions; download preserves modification times) |
+| `-r` / `--recursive` | Recursive directory transfer (remote relay rejects self-copy and overlapping subtrees) |
+| `-f` / `--force`, `-n` / `--no-clobber` | Force overwrite / refuse or skip existing destinations (mutually exclusive). When neither is set: interactive TTY prompts `[y/N]` (single file) or `[y]overwrite / [n]skip / [a]overwrite all / [s]skip all / [q]abort` (multi-file/recursive, `q` aborts with zero writes); non-TTY, `--json`, `BatchMode=yes`, and batch uploads fail closed (`already_exists`) |
+| `--all` / `--nodes` / `--tags` / `--target` / `--exclude-*` / `--fail-fast` | Batch multi-target upload selectors (positional args: `<local_src> <remote_dest>`; `-I`/`--ifile` unsupported) |
+| `--resume` / `--no-progress` | Resume interrupted transfer with digest check / disable progress bar |
+| `--expand-into-dir[=bool]` | Append source filename when uploading into an existing remote directory (default `true`) |
+| `--symlink-policy <policy>` | Symlink handling policy (default `reject`; see matrix below) |
+| `--local-root <dir>` / `--perm <octal>` | Explicit local sandbox root / remote file octal mode (`0001..0777`) |
+| `--chunk-size` / `--concurrency` / `--max-files` / `--max-bytes` | Chunk size, parallel workers, recursive file-count cap, and total-byte cap |
+| `--expected-digest <sha256>` | Fail closed unless transferred content matches the expected SHA-256 digest |
+| `--priv` / `--sudo` / `--doas` / `--privilege*` / `--sftp-server <abs_path>` | Explicit opt-in non-PTY privileged `sftp-server` (never inherits node privilege implicitly; supports `--sudo` and passwordless `--doas --privilege-non-interactive`; `--su` unsupported; relay also supports `--src-privilege` / `--dst-privilege`) |
+| `--remember [--alias <name>]` / `--no-remember` | Save verified target/credentials after single-target transfer, or skip saving |
+
+### Symlink Policy Matrix (`--symlink-policy`)
+
+All transfer modes default to the strictest **`reject`** policy (human `stderr` prints an actionable hint with allowed options without polluting `--json`):
+
+| Policy | Supported Modes | Behavior |
+| --- | --- | --- |
+| `reject` (default) | All modes (locked in remote relay & MCP) | Immediately rejects any symlink (`symlink_rejected`) |
+| `skip` | Single & recursive upload and download | Safely skips symlinks and reports the skipped count |
+| `follow` | **Downloads only** (`scp` download, `sftp get`, shell `get`) | Dereferences symlinks under a 40-hop limit, cycle checks, path-containment verification, and file/byte caps, always writing regular local files/directories (never creates local symlinks); dangling links or special device files error out |
+| `contained_relative` | **Downloads only** (`scp` download, `sftp get`, shell `get`) | Preserves relative symlinks whose resolved targets stay strictly inside the local destination root (escaping links are rejected; uploads never follow `contained_relative`, and shell `put` rejects it explicitly) |
+| `follow_operator_source` | **Single-file uploads & local file inputs only** (single-file `scp`, `sftp put`, `sftp write --file`) | Allows following a single operator-specified local symlink source (recursive uploads accept only `reject` \| `skip`) |
+
+### Escalation & Batch Transfer Rules
+
+- **Credential precedence**: Matches `xops exec` (`explicit --password-ref > explicit --prompt-password > node/profile privilege_password_ref > target node's Vault login password reuse`, trying passwordless first before interactive prompt). Non-PTY SFTP does not support `su`, and `--doas` requires `--privilege-non-interactive`.
+- **Batch concurrency**: Runs at full `--concurrency N` with `--password-ref`, persisted `privilege_password_ref`, or passwordless auth. Explicit `--prompt-password` prompts once and uploads sequentially. In concurrent batches without `--prompt-password`, nodes requiring a password are retried sequentially after concurrent workers finish.
+- **Deterministic relay ordering**: When escalating either or both sides of a remote-to-remote relay, credentials are resolved and verified in strict **`src → dst`** order before streaming begins, with no retry once streaming starts.
+
+## 2. Single-Shot Remote SFTP Operations (`xops sftp <subcmd>`)
+
+`xops sftp <subcmd>` provides 15 scriptable atomic remote file operations (17 names including aliases `cat` and `rename`: `ls`, `stat`, `read`/`cat`, `get`, `put`, `write`, `patch`, `mkdir`, `mv`/`rename`, `rm`, `rmdir`, `chmod`, `realpath`, `readlink`, `recover`) with no remote shell requirement.
+
+All subcommands accept OpenSSH and diagnostic long aliases (port uses `-P`/`-p`/`--port`, preserve uses `--preserve`), `--json`, and explicit opt-in privilege flags (except `recover`). SSH and common flags may precede the subcommand (e.g. `xops sftp --port 2222 ls web-01 /srv/app`); subcommand matching stops after `--` (`xops sftp -- ls` connects to a host named `ls`):
 
 ```bash
-# Quiet mode (no progress bar)
-xops scp -q ./file web-01:~/file
+# List directory, inspect stat (default no-follow; pass --follow-symlinks to follow) and symlinks
+xops sftp ls web-01 /srv/app --json
+xops sftp stat web-01 /srv/app/app.ini
+xops sftp stat --follow-symlinks web-01 /srv/app/current
+xops sftp realpath web-01 /srv/app/current
+xops sftp readlink web-01 /srv/app/current
 
-# Hide progress bar while showing SSH/SFTP diagnostics
-xops scp -qv ./file web-01:~/file
+# Bounded read (read / cat, default 16 MiB cap) and single-shot get / put
+xops sftp cat --max-bytes 65536 web-01 /srv/app/app.ini
+xops sftp get --resume web-01 /srv/app/release.tar.gz ./release.tar.gz
+xops sftp put --sudo --password-ref offline/web01-sudo web-01 ./nginx.conf /etc/nginx/nginx.conf
 
-# Get a more detailed troubleshooting log
-xops scp -qvv ./file web-01:~/file
+# Atomic write (omitting --file or passing --file - reads stdin, default 16 MiB cap; --file supports --symlink-policy)
+xops sftp write --file ./app.ini --perm 0644 --create-parents web-01 /srv/app/app.ini
+printf 'mode=prod\n' | xops sftp write --no-clobber web-01 /srv/app/mode.env
+
+# Anchored text patch (concurrent remote edits fail closed with remote_anchor_mismatch / patch_conflict)
+xops sftp patch --old "debug=true" --new "debug=false" web-01 /srv/app/app.ini
+xops sftp patch --old "v1" --new "v2" --all web-01 /srv/app/app.ini
+
+# Directory and metadata operations (get / put / write / mv / rename accept mutually exclusive -f / -n)
+xops sftp mkdir --perm 0755 web-01 /srv/app/releases/v2
+xops sftp mv --no-clobber web-01 /srv/app/app.ini.new /srv/app/app.ini
+xops sftp chmod web-01 0640 /srv/app/app.ini
+xops sftp rm web-01 /srv/app/tmp.bak
+xops sftp rmdir web-01 /srv/app/empty-dir
+
+# Recover interrupted streaming transfer journals (omit target/id to scan all; --prune cleans old generations)
+xops sftp recover --json
+xops sftp recover --prune web-01 <transfer_id>
 ```
 
-- **Remote `~` paths**: Remote paths support `~` and `~/...`, resolved relative to the remote SFTP login directory (typically the user's home directory). `~otheruser` is not supported; use an absolute path instead.
-- **Overwrite behavior**: Answering `y` at a prompt or passing `-f`/`--force` overwrites existing files (even when size and modification time match); passing `-n`/`--no-clobber` skips existing files.
-- **Local download protection**: If an overwrite fails, XOps attempts to restore the original file. If manual recovery is needed, follow the backup path in the error message. An existing directory is never replaced by a regular file.
+> Every single-shot subcommand has dedicated offline help (e.g. `xops help sftp patch` or `xops sftp write --help`).
 
-### 2. Interactive SFTP shell
+## 3. Interactive SFTP Shell (`xops sftp <target>`)
+
+Pass a target host to start a persistent interactive SFTP shell (explicitly rejects `--json` with exit code `2`; supports `<target>:<remote_dir>` or `--dir <remote_dir>`):
 
 ```bash
 xops sftp web-01
+xops sftp --dir /srv/app -p 2222 --concurrency 8 --preserve --resume web-01
+xops sftp -f --chunk-size 1048576 --sudo web-01:/etc/nginx
+xops sftp -n --no-history --no-progress --sudo --prompt-password web-01:/etc/nginx
+xops sftp web-01 | tee sftp-session.log
 ```
 
-- **Connection flags** (aligned with OpenSSH `sftp(1)`): supports `-P`/`--port` for port, `-c`/`--cipher` for ciphers, `-i` (identity), `-J` (ProxyJump), `-F` (config file), and `-o` (SSH options); specify username via `user@host` or `-o User=...` (`-l` and `-p` are not provided).
+- **Session-default flags**: Startup flags `-r`/`--recursive`, `--preserve`, `--resume`, `--symlink-policy`, `--concurrency`, and `--chunk-size` set defaults for matching transfer and copy commands (never making `rm`/`lrm` recursive automatically). `-f`/`-n` (mutually exclusive) control default overwrite/delete behavior and can be overridden per command.
+- **Persistent subsystem and keepalive**:
+  - Reuses one SSH connection and persistent `sftp-server` for the entire session (default 30s × 3 SSH KeepAlive) without re-handshaking per command.
+  - If the subsystem drops on an unprivileged or passwordless-escalated session while SSH stays alive, XOps rebuilds it automatically; password-escalated sessions clear their secret right after handshake and exit cleanly if the subsystem drops rather than re-prompting.
+- **Signals, piping, and history**:
+  - `Ctrl+C` cancels only the active transfer or prompt and returns to `sftp>` (forwarding normally to child processes during `shell`/`lshell`/`exec`/`!`).
+  - Piping `stdout` (e.g. `| tee`) suppresses `stdout` ANSI control codes.
+  - History (500-line cap, ignoring blank and leading-space lines) merges safely into `~/.xops_sftp_history` (`0600`; disable with `--no-history`).
+- **Color output and `TERM=dumb` fallback (`--color`)**:
+  - Supports `--color <auto|always|never>` alongside `XOPS_COLOR`, `NO_COLOR`, and `FORCE_COLOR` with independent `stdout`/`stderr` resolution, styling `ls`/`ll` file-kind colors (directories, symlinks, executables, special files), the `sftp>` prompt, the Tab completion menu, `Ctrl+R` history search highlights, and the `stderr` progress bar.
+  - Under `TERM=dumb`, ANSI colors and animated overwrite progress bars fall back to plain text; remote file bytes from `cat` always pass through untouched.
 
-Type `help` at the SFTP prompt to list all commands. Common operations:
+### Interactive Editor & History Search Keybindings
 
-```text
-pwd
-ls
-cd /var/tmp
-put ./report.txt
-get report.txt
-exec date
-exit
-```
+| Shortcut | Mode | Action |
+| --- | --- | --- |
+| `Tab` / `Shift+Tab` | Edit / Completion | Trigger async remote/local completion (up to 6 rows/page) and cycle candidates; `PageUp`/`PageDown` pages, `Enter` accepts into edit buffer, `Esc` closes |
+| `Up` / `Down` (`Ctrl+P` / `Ctrl+N`) | Edit | Zsh-style prefix history browsing: steps chronologically on empty buffer, or filters by typed prefix |
+| `Ctrl+R` / `Ctrl+S` | Global | Open Zsh-style interactive history search: empty query shows the reverse-chronological history list (with 1-based numbers); typing filters live with smart-case & multi-token substring matching, match count `(selected/total)`, and highlighted matches (6 rows/page, responsive pagination) |
+| `Down`/`Ctrl+R`/`Ctrl+N`, `Up`/`Ctrl+S`/`Ctrl+P`, `Tab`/`Shift+Tab`, `PageUp`/`PageDown` | History search | Move to older/newer candidate, cycle with wrap-around, or page |
+| `Enter` / `Esc` / `Left` / `Right` / `Home` / `End` | History search | Accept the selected entry back into edit mode without executing (cursor keys also move immediately) |
+| `Ctrl+G` / `Ctrl+C` | History search | Cancel search and restore the prior draft |
+| `Backspace` / `Ctrl+W` / `Alt+Backspace` / `Ctrl+U` / `Ctrl+L` | Edit / Search | Delete char / word / clear line or query / redraw screen |
 
-- `exec <command>`: Runs a command in the current remote directory (allocating a PTY in interactive mode for terminal programs) and returns to the SFTP prompt. When connected with `--sudo`, commands inherit elevated execution by default.
-- `shell` / `lshell`: Opens a remote or local interactive shell (remote shell inherits elevated privileges when connected with `--sudo`); `lexec`: runs a local command. The SFTP prompt resumes when the child program exits.
-- **Privilege escalation (`--sudo`)**:
-  - Pass `--sudo` when connecting to start an elevated SFTP session: `xops sftp --sudo web-01`.
-  - It launches the remote `sftp-server` binary via an escalation channel (or requests the subsystem directly if logged in as root), granting root privileges for all file operations.
-  - Interactive `shell` and built-in `exec` commands also inherit elevated privileges by default.
-- If the connection drops or command output fails, the session ends with a nonzero status. Reconnect to continue working.
-- **Connection diagnostics**: `-v` / `--verbose` prints SSH/SFTP diagnostics to `stderr` (independent of `--debug`). It uses the same `debug1/2/3:` format as `xops ssh -v`:
-  - `-v`: Shows connection, host key verification, authentication, negotiated algorithms, and SFTP initialization.
-  - `-vv`: Adds SFTP extensions, path requests, and `get`/`put` file operations.
-  - `-vvv`: Adds SFTP packet types, request IDs, lengths, and status codes. File contents and credentials are never printed.
-  - Unlike `xops scp`, `xops sftp` has no `-q`. Diagnostics from tab completion or a running command may interleave with the line being edited; to keep the prompt clean, save them to a file, for example `xops sftp -vv web-01 2>sftp.log`.
+- Supports bracketed paste (64 KiB cap; pasted newlines never auto-execute, and pastes in search mode sanitize newlines into the query), UTF-8/CJK/Emoji horizontal viewport scrolling, and clean `SIGWINCH` reflow.
+- POSIX hosts accept local filenames with `:` and similar characters; Windows preserves drive paths like `C:\Users\demo`, trailing `C:\`, and quoted `"C:\test\"`.
 
-## Interactive input and keyboard shortcuts
+### Interactive Shell Commands
 
-The SFTP prompt supports line editing, command history (saved in `~/.xops_sftp_history`), and local/remote path completion:
+Navigation, listing, transfer, and batch commands support multi-level globs (capped at 1,000 matches / depth 16 / 256 directory listings; quoted or escaped wildcards stay literal). Directory transfers recurse automatically with a dual-line concurrent progress bar, and `put` checks remote free space via `statvfs@openssh.com` before uploading, warning if space is low.
 
-| Key | Behavior |
-| --- | --- |
-| `Tab` / `Shift+Tab` | Request path completion and cycle forward/backward through candidates (turning pages automatically) |
-| `PageUp` / `PageDown` | Move by a full page in the completion menu (stops at first/last page) |
-| `Enter` / `Esc` (completion menu) | `Enter` inserts the selected candidate without running the command; `Esc` closes the menu |
-| `↑` / `↓`, `Ctrl+P` / `N` | Browse history; returning to the newest line restores your current draft |
-| `Ctrl+R` | Reverse-search history; press again for an earlier match |
-| `Enter` / `Esc` / `Ctrl+G` (search) | `Enter`/`Esc` accepts the match and returns to editing; `Ctrl+G` cancels search and restores the draft |
-| `Home` / `End`, `Ctrl+A` / `E` | Jump to the start / end of the line |
-| `Ctrl+U` / `K` / `W` | Delete before cursor / after cursor / previous word |
-| `Delete` / `Ctrl+D` | `Delete` removes the character under the cursor; `Ctrl+D` exits on an empty line or deletes under the cursor |
-| `Ctrl+C` | Cancel current input; at an overwrite/delete prompt, abort remaining files in the current command (`n` skips only the current item) |
+#### Navigation & Listing
+- `pwd`, `cd [remote|glob]`, `ls [-l] [-a] [-h] [-1] [remote|glob]...`, `ll [-a] [-h] [remote|glob]...`, `glob <pattern>...`
+- `lpwd`, `lcd <local|glob>`, `lls [-l] [-a] [-h] [-1] [local|glob]...`, `lll [-a] [-h] [local|glob]...`
 
-**Editor and history behavior**:
-- **Completion menu**: A single match is inserted immediately; after completing a directory, press `Tab` again to complete inside it. Multiple matches display in a multi-column grid (up to 6 rows with page and total counts) highlighted with `>`. Remote completion queries time out after 2 seconds and cancel automatically if you keep typing.
-- **Scrolling and paste**: Long lines scroll horizontally while editing and echo in full on submission. Wide characters, combining marks, emoji, and bracketed pastes split across reads are preserved (newlines and tabs in pasted text become spaces without submitting the command). When `stdin` is a terminal and `stdout` is piped (e.g. to `tee`), prompts and terminal resize handling continue to work via the input terminal.
-- **History**: Up to 500 recent non-empty interactive commands are saved, excluding consecutive duplicates, confirmation answers, and batch commands. If the history file is unavailable, XOps warns and temporarily keeps session-only history. A failed save does not erase old entries; saving resumes when the file becomes available.
+#### Transfers & Remote Operations
+- `put [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <local|glob>... [remote]` (auto-recurses directories, appends filename into existing destination dirs, prompts `[y]overwrite / [n]skip / [a]all / [s]skip all / [q]abort` on multi-file conflicts; `put -L` = `follow_operator_source`)
+- `get [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <remote|glob>... [local]` (`get -L` = `follow`)
+- `cp [-r] [-f|-n] [-p] <src|glob>... <dst>`, `mv|rename [-f|-n] <old|glob>... <new>`
+- `cat <remote>`, `write [-f|-n] [-p] <remote> <text>`, `mkdir [-p] [-m <octal>] <remote>`, `rm [-r] [-f] <remote|glob>...`, `rmdir <remote>`
 
-## Batch mode
+#### Metadata & Inspection
+- `chmod <octal-mode> <remote>`, `chtimes [atime] <mtime> <remote>` (RFC3339 or Unix epoch)
+- `stat [-L] <remote>` (**Note**: follows symlinks by default in the shell, unlike single-shot `xops sftp stat`; use `lstat <remote>` for no-follow), `realpath <remote>`, `readlink <remote>`
 
-Piping or redirecting input into `xops sftp` (e.g. `xops sftp web-01 < batch.txt`) automatically enables batch mode:
-- The first command failure stops execution immediately with a nonzero exit status, without running later commands or writing interactive history.
-- Local `lls`/`lll` and remote `ls`/`ll` fail immediately on missing paths or read errors; a failure on any wildcard match stops the remaining matches and subsequent commands.
-- Batch `exec` allocates no PTY, and `exec` / `lexec` receive `EOF` on stdin so they cannot consume subsequent SFTP commands.
-- `shell`/`lshell` require an interactive terminal; operations that would prompt for overwrite or removal fail unless resolved with force/no-clobber options. Each command line is capped at 1 MiB.
+#### Guardrailed Local & Remote Shell Extensions
+- `lmkdir [-p] [-m <octal>] <local>`, `lrm [-r] [-f] <local|glob>...`, `lcp [-r] [-f|-n] <src|glob>... <dst>`, `lmv [-f|-n] <src|glob>... <dst>`
+- `lshell` (interactive local shell in `lpwd`), `!<cmd>` / `lexec <cmd>` (run local command in `lpwd`), `shell` (interactive remote SSH shell), `exec <cmd>` (inherits current remote `cd` dir and privilege)
+- Every extension routes through XOps policy guardrails and `blocked_patterns` (interactive SFTP shell and local shell execution are permanently disabled in MCP mode).
 
-## Working directory inheritance and probing for `exec`
+#### Session Control
+- `set [symlink-policy <mode>]` (view or update session symlink policy), `help [command]` (`?`), `exit` / `quit` / `bye`
 
-`exec` runs commands in the current remote directory. Use `cd` to change directories first. If the directory cannot be entered, the command will not run.
+## 4. Security and Atomicity Boundaries
 
-For Windows hosts, use paths such as `/C:/...`:
+- **Local side**: Downloads and recursive uploads run strictly inside a non-escaping directory sandbox using temp-file staging, fsync, and sidecar-locked atomic replacement to prevent path traversal and symlink escapes.
+- **Remote side**: Atomic writes and `patch` verify the target file type and identity anchor before staging a sibling temp file and publishing via OpenSSH `posix-rename@openssh.com`; concurrent remote edits or unsupported server extensions fail closed cleanly.
 
-```text
-cd /C:/Windows
-exec dir
-```
+## Related Documentation
 
-Use `cd /C:` to enter the root of the C: drive.
-
-When no interpreter is configured, XOps attempts to detect the remote environment. If execution is reported as unsupported, check the node's `execution` settings and select an interpreter installed on that host—see [Hosts and identities](./hosts#node-execution-configuration-execution). A configured `server` interpreter supports the SFTP working directory only with the `cmd` launch dialect; other environments need an explicit interpreter. If detection fails, the command does not run.
+- [SSH, Tunnels, and Multiplexing](./ssh)
+- [Command Execution and Batch Runs](./exec)
+- [MCP Server and HTTP Streaming](./mcp-http)
+- [Troubleshooting](../troubleshooting/)
