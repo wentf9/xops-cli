@@ -1,0 +1,97 @@
+package clispec
+
+import "github.com/wentf9/xops-cli/internal/cliflag"
+
+func SCP() cliflag.CommandSpec {
+	return cliflag.CommandSpec{
+		Name:        "scp",
+		StopPolicy:  cliflag.StopAtDash,
+		CommonFlags: cliflag.CommonFlagsFull,
+		Flags: cliflag.ConcatFlags(
+			cliflag.CommonSSHFlagDefs('P'),
+			cliflag.DiagFlagDefs(),
+			cliflag.SelectorFlagDefs(true),
+			cliflag.PrivilegeFlagDefs(true),
+			cliflag.RememberFlagDefs(),
+			[]cliflag.FlagDef{
+				{ID: "ifile", Long: "ifile", Shorts: []byte{'I'}, Kind: cliflag.FlagValue},
+				{ID: "recursive", Long: "recursive", Shorts: []byte{'r'}, Kind: cliflag.FlagBool},
+				{ID: "preserve", Long: "preserve", Shorts: []byte{'p'}, Kind: cliflag.FlagBool},
+				{ID: "force", Long: "force", Shorts: []byte{'f'}, Kind: cliflag.FlagBool},
+				boolFlag("resume"),
+				{ID: "no-clobber", Long: "no-clobber", Shorts: []byte{'n'}, Kind: cliflag.FlagBool},
+				boolFlag("expand-into-dir"),
+				boolFlag("fail-fast"),
+				boolFlag("no-progress"),
+				valFlag("src-privilege"),
+				valFlag("dst-privilege"),
+				valFlag("symlink-policy"),
+				valFlag("local-root"),
+				valFlag("perm"),
+				valFlag("chunk-size"),
+				valFlag("concurrency"),
+				valFlag("max-files"),
+				valFlag("max-bytes"),
+				valFlag("expected-digest"),
+			},
+		),
+	}
+}
+
+func SFTP() cliflag.CommandSpec {
+	return cliflag.CommandSpec{
+		Name:               "sftp",
+		StopPolicy:         cliflag.StopAtDash,
+		CommonFlags:        cliflag.CommonFlagsFull,
+		OptionalSubcommand: true,
+		Flags: cliflag.ConcatFlags(
+			cliflag.CommonSSHFlagDefs('P', 'p'),
+			cliflag.DiagFlagDefs(),
+			cliflag.PrivilegeFlagDefs(true),
+			cliflag.RememberFlagDefs(),
+			[]cliflag.FlagDef{
+				{ID: "recursive", Long: "recursive", Shorts: []byte{'r'}, Kind: cliflag.FlagBool},
+				{ID: "force", Long: "force", Shorts: []byte{'f'}, Kind: cliflag.FlagBool},
+				boolFlag("follow-symlinks"),
+				{ID: "no-clobber", Long: "no-clobber", Shorts: []byte{'n'}, Kind: cliflag.FlagBool},
+				boolFlag("create-parents"),
+				boolFlag("all"),
+				boolFlag("prune"),
+				boolFlag("preserve"),
+				boolFlag("resume"),
+				boolFlag("no-progress"),
+				boolFlag("no-history"),
+				valFlag("dir"),
+				valFlag("max-bytes"),
+				valFlag("perm"),
+				valFlag("local-root"),
+				valFlag("file"),
+				valFlag("symlink-policy"),
+				valFlag("old"),
+				valFlag("new"),
+				valFlag("chunk-size"),
+				valFlag("concurrency"),
+				valFlag("max-files"),
+				valFlag("expected-digest"),
+			},
+		),
+		Subcommands: []cliflag.CommandSpec{
+			{Name: "ls", StopPolicy: cliflag.StopAtDash},
+			{Name: "stat", StopPolicy: cliflag.StopAtDash},
+			{Name: "cat", Aliases: []string{"read"}, StopPolicy: cliflag.StopAtDash},
+			{Name: "write", StopPolicy: cliflag.StopAtDash},
+			{Name: "patch", StopPolicy: cliflag.StopAtDash},
+			{Name: "mkdir", StopPolicy: cliflag.StopAtDash},
+			{Name: "mv", Aliases: []string{"rename"}, StopPolicy: cliflag.StopAtDash},
+			{Name: "rm", StopPolicy: cliflag.StopAtDash},
+			{Name: "rmdir", StopPolicy: cliflag.StopAtDash},
+			{Name: "chmod", StopPolicy: cliflag.StopAtDash},
+			{Name: "realpath", StopPolicy: cliflag.StopAtDash},
+			{Name: "readlink", StopPolicy: cliflag.StopAtDash},
+			{Name: "recover", StopPolicy: cliflag.StopAtDash},
+			{Name: "get", StopPolicy: cliflag.StopAtDash},
+			{Name: "put", StopPolicy: cliflag.StopAtDash},
+			{Name: "help", StopPolicy: cliflag.StopAtDash, DisableHelpShort: true},
+		},
+	}
+}
