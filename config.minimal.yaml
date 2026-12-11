@@ -1,0 +1,18 @@
+# XOps 极简入门配置（Schema version: 2） / Minimal Starter Config (~/.xops/config.yaml)
+# 完整企业级配置选项请参考 config.example.yaml 与 docs/reference/config.md (ZH) | docs/en/reference/config.md (EN)
+version: 2
+vault:
+  default_store: os_keychain      # 桌面优先系统钥匙串；无头/容器环境改为 offline
+inventory:
+  hosts:
+    h-web1:
+      address: 192.0.2.10
+  identities:
+    id-deploy:
+      user: deploy
+      auth:
+        kind: agent
+  nodes:
+    web-01:
+      host: h-web1
+      identity: id-deploy

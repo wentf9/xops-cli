@@ -1,0 +1,1337 @@
+# XOps v2 简体中文国际化词库（cli_help）
+# 全部 18 个 v2 CLI 命令的完整简体中文帮助文档（含 --lang <zh|en> 与 --color <auto|always|never>）。
+
+cli.help.root: |
+  XOps — 跨平台 SSH 运维、文件传输与安全自动化命令行工具
+
+  用法：
+    xops [全局选项] <命令> [选项] [参数...]
+
+  日常远程操作：
+    ssh           交互登录远端主机、执行单条命令或建立 OpenSSH 转发/复用
+    exec          在单台或多台节点上并发执行命令或脚本
+    scp           并行断点续传文件与目录（支持批量上传与双远端直转）
+    sftp          启动交互式 SFTP Shell 或执行单步远端文件读写/修补
+    tui           启动交互式实时终端工作台
+
+  隧道与复用：
+    tunnel        创建本地 (-L)、远端 (-R)、动态 SOCKS5 (-D) 或 TUN (-w) 转发（别名：forward）
+    mux           管理持久 SSH 连接复用主控（启动、检查、查看通道、关闭）
+
+  资产与凭据：
+    init          一站式初始化 config.yaml 与默认凭据库（'config init' 快捷入口）
+    hosts         管理主机节点、复用模板、探测环境与连通性（别名：host, inventory）
+    creds         管理加密凭据库与密钥/密码/MFA 录入（别名：cred, vault）
+    config        初始化 config.yaml，导入或同步 OpenSSH 配置与 CSV 主机清单
+
+  自动化与运维：
+    playbook      校验或运行声明式自动化编排剧本（别名：play）
+    doctor        检查资产配置与凭据库健康状态并执行安全修复
+    audit         查询本地操作审计记录与崩溃对账
+    mcp           启动面向 AI 客户端的沙箱 MCP 服务
+
+  辅助命令：
+    help          查看任意命令或子命令的详细用法（如 'xops help sftp patch'）
+    version       显示版本与构建信息（离线执行）
+    upgrade       检查或安装脚本安装版 XOps 更新（别名：self-update）
+
+  全局选项：
+    --lang <zh|en>               指定界面显示语言（优先级高于环境变量）
+    --color <auto|always|never>  指定 ANSI 彩色输出模式（auto 按终端与 NO_COLOR 判定；always/never 覆盖环境变量）
+    --json[=bool]                以确定性 JSON 输出结果（适用于脚本与自动化）
+    --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent（详见 'xops help policy'）
+    --dns-server <spec,...>      自定义解析用 DNS 服务器
+    -h, --help                   显示帮助信息
+    -V, --version                显示版本信息
+
+  快速开始：
+    xops init                                  首次一站式初始化配置与默认凭据库
+    xops hosts list                            查看已配置节点
+    xops ssh web-01                            交互式 SSH 登录
+    xops exec --nodes ubuntu,bsd -- uptime     并发检查多台节点
+    xops help policy                           查看安全策略档、审批、退出码与重试安全规则
+    xops help <命令> [子命令]                  查看具体用法与示例
+
+  提示：使用 '--' 终止选项解析；ssh 与 exec 支持在目标主机前后书写本地选项。
+  退出码：0 成功，1 运行错误，2 参数错误，128+N 信号终止，255 SSH/策略/未知终态；--json 返回 do_not_retry: true 时切勿盲目重试（详见 'xops help policy'）。
+
+cli.help.policy: |
+  用法：
+    xops help policy [--lang <zh|en>]
+
+  安全策略配置档（--policy <direct_operator | strict_operator | strict_agent>）：
+    direct_operator          CLI 默认档位。除命中 blocked_patterns 或节点覆写显式拒绝外，自动放行 safe/moderate/dangerous 操作。
+    strict_operator          （别名：strict）自动放行低于 approval_threshold（默认 moderate，即 safe 只读操作）的请求；命中 moderate/dangerous 或受保护路径（默认 /etc/**、C:/Windows/**）时须经交互式 TTY 审批。处于 --json 或无可用 TTY 审批通道时立即失败关闭。
+    strict_agent             MCP 默认档位，面向 AI 与自动化调用。采用与 strict_operator 相同的风险阈值与受保护路径规则；在 CLI 下只要启用 --json 或标准输入非 TTY，即刻失败关闭并返回 approval_required（退出码 255），绝不打开 /dev/tty 阻塞等待。
+
+  风险分级（默认 approval_threshold: moderate）：
+    safe                     结构化只读操作：sftp ls/stat/read/realpath/readlink、scp 下载（非受保护路径）、hosts list/get/resolve/probe、mux check/info/channels、creds status/inspect/refs、只读 doctor 与 audit 查询。
+    moderate                 任意远端命令/Shell 执行（exec/ssh/playbook——即使 hostname/uptime 等只读 Shell 命令也归为 moderate，在 strict_agent 下须审批）、远端文件写入/修补/删除/上传、回环隧道、资产/凭据库变更及 doctor --fix。
+    dangerous                提权操作（--priv/--sudo/--su/--doas）、触及受保护路径（/etc/**、C:/Windows/**）、ssh -A Agent 转发、非回环/TUN 转发、远端递归删除及凭据库 delete/rewrap/reencrypt/restore 等维护操作。
+
+  安全护栏与停机恢复：
+    blocked_patterns         在 config.yaml（policy.guardrail.blocked_patterns）中配置的命令黑名单 Glob 模式在所有策略档（含 direct_operator）下无条件拒绝（authorization_denied），不可通过审批放行。
+    engine_halted            若审计持久化失败或残留未对账的中断锁，引擎会失败关闭停机（error_code: "engine_halted"）。请运行 'xops audit reconcile' 恢复，并通过 'xops audit tail' 核验状态。
+
+  进程退出码：
+    0                        命令执行成功
+    1                        通用运行期错误、doctor 检查不健康或退出清理失败
+    2                        命令行用法或参数校验错误（usage_error）
+    128+N                    远端进程被信号 N 终止（如 130 SIGINT、137 SIGKILL、143 SIGTERM）
+    255                      SSH 建连/认证失败、策略/审批拒绝、启动前失败或未知执行终态
+    1..254                   ssh/exec 场景下远端命令自身的退出码
+
+  JSON 执行结果重试安全（outcome_kind 与 do_not_retry）：
+    completed                远端进程已明确退出，可依据 exit_code 或 signal 判断结果。
+    not_started              远端启动前即已失败（validate / authorize / dial），修复原因后可安全重试。
+    unknown                  自动标记 do_not_retry: true。远端可能已启动或产生副作用——切勿盲目重试，请先通过只读查询或 'xops audit tail' / 'xops audit inspect <operation_id>' 核验现场。
+
+cli.help.version: |
+  用法：
+    xops version [--json] [--lang <zh|en>] [--color <auto|always|never>]
+
+  打印 XOps 版本号、Git 提交、构建时间及 Go 工具链信息（离线执行，不读取本地配置）。
+
+  选项：
+    --json[=bool]                以确定性 JSON 输出
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    -h, --help                   显示此帮助信息
+
+cli.help.upgrade: |
+  用法：
+    xops upgrade [选项]
+    xops self-update [选项]
+
+  检查或安装脚本安装版 xops 的官方 GitHub Releases 更新。
+  不依赖 config.yaml，普通命令执行期间绝不会自动联网。
+
+  选项：
+    --check                      仅检查是否有新版本，不修改本地二进制文件
+    --version <tag>              安装或固定到指定发布版本标签（如 v0.17.0）
+    --repo <owner/repo>          指定 GitHub 发布仓库（默认：wentf9/xops-cli）
+    --force                      强制重新安装、绕过开发版/脏构建护栏或确认未知渠道
+    --json[=bool]                以确定性 JSON 输出结果
+    --lang <zh|en>               指定界面显示语言
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    -h, --help                   显示帮助信息
+
+  包管理器安全护栏：
+    若当前 XOps 通过 Homebrew、Scoop、Chocolatey、APT、RPM/DNF、APK、AUR、Winget、Nix 或 pkg 安装，
+    'xops upgrade' 会严格拒绝原地覆盖（即使传入 --force），并输出对应的包管理器升级命令；
+    '--check' 在所有安装渠道下均可使用。
+
+  示例：
+    xops upgrade --check
+    xops upgrade
+    xops upgrade --version v0.17.0
+    xops self-update --json
+
+  提示：若需迁移旧版（≤ v0.16.0）配置或凭据，请运行独立工具 'xops-migrate'。
+
+cli.help.ssh: |
+  用法：
+    xops ssh [选项] [user@]host [本地选项] [--] [命令 [参数...]]
+
+  选项：
+    -p, --port <port>                远端主机连接端口
+    -l, --user <user>                远端登录用户名
+    -i, --identity, --identity-file <file>  公钥认证所用的私钥文件路径（可重复指定）
+    -J, --jump, --proxy-jump <hops>  跳板机链路（如 jump1,jump2）
+    -c, --cipher <cipher_spec>       加密算法列表覆盖（Ciphers）
+    -4, --ipv4                       强制仅使用 IPv4（AddressFamily=inet；拒绝 =value）
+    -6, --ipv6                       强制仅使用 IPv6（AddressFamily=inet6；拒绝 =value）
+    -A                               启用 SSH Agent 转发（ForwardAgent=yes）
+    -a                               禁用 SSH Agent 转发（ForwardAgent=no）
+    -g                               允许远端主机连接本地转发端口（GatewayPorts=yes）
+    -n                               重定向标准输入为空（StdinNull=yes）
+    -e <char|none>                   设置交互式 PTY 会话转义字符（默认 '~'）
+    -s                               以 SSH 子系统方式启动远端命令（SessionType=subsystem）
+    -G                               展开并打印生效的 52 项 SSH 配置且零拨号退出
+    -L <[bind:]port:host:port | unix:...>  本地端口或 StreamLocal 转发（可重复指定）
+    -R <[bind:]port[:host:port] | unix:...>  远端端口、反向动态 SOCKS5 或 StreamLocal 转发（可重复指定）
+    -D <[bind:]port | /unix.sock>    TCP 或 Unix 套接字动态 SOCKS5 转发（可重复指定）
+    -w <local[:remote]>              TUN/TAP 虚拟网卡隧道转发（可重复指定）
+    -W <host:port>                   标准输入/输出转发目标（支持 %h:%p 模板）
+    -o, --option <Key=Value>         OpenSSH 选项覆盖（可重复指定）
+    -M                               将连接置于 ControlMaster 主控模式（-MM 为确认模式）
+    -S, --control-path, --socket <path>  ControlMaster 控制套接字路径（传 "none" 禁用）
+    -O <ctl_cmd>                     控制活跃主控（check|forward|cancel|exit|stop|proxy|conninfo|channels）
+    -N                               不执行远端命令（常与 -L/-R/-D/-w/-M 配合使用）
+    -f                               认证后转入后台脱离运行（支持转发、-N、-M 或远端命令）
+    -t                               强制分配伪终端（-tt 在本地无 TTY 时仍强制分配）
+    -T                               禁用伪终端分配
+    -v, --verbose                    在 stderr 输出详细诊断日志（-vv / -vvv；--verbose=false 归零；覆盖先前的 -q）
+    -q, --quiet                      静默模式（抑制诊断输出；--quiet=false 清除；覆盖先前的 -v）
+    --tun-mode <mode>                TUN 转发封装模式：point_to_point（默认）| ethernet
+    --priv / --sudo / --su / --doas  显式启用远端提权（--priv 按节点/模板配置提权或回落 auto；或 --privilege <auto|sudo|su|doas|none>；可选 --privilege-user、--privilege-prompt-pattern）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用），或仅允许免密 NOPASSWD 快速失败
+    --remember [--alias <name>] / --no-remember  连接认证成功后保存已验目标与凭据（覆盖默认自动记忆设置；--no-remember 跳过本次记忆提示）
+    --policy <profile>               安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>                   界面语言：zh | en
+    --color <auto|always|never>      彩色输出模式：auto | always | never
+    --json                           以规范 JSON/v2 输出（仅适用于非交互命令、-G 与多路复用控制）
+    -h, --help                       显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    支持在 [user@]host 前后书写已知本地选项（如 'xops ssh node1 -vvv'）；远端命令起点前的未知标志严格报错。
+    遇到首个远端命令词或 '--' 后停止选项解析，后续参数原样透传给远端。
+
+cli.help.exec: |
+  用法：
+    xops exec [选项] <目标> [本地选项] [--] <命令 [参数...]>
+    xops exec [选项] --shell <file|-> <目标> [本地选项] [-- <args...>]
+    xops exec [选项] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [--] <命令 [参数...]>
+    xops exec [选项] --shell <file|-> (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) [-- <args...>]
+
+  选项：
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -S/--control-path/--socket, -t/-T  主控套接字与伪终端选项
+    -v/--verbose, -q/--quiet     在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    --all                        选中全部受管资产节点（批量模式）
+    --nodes <id,...>             按节点 ID 选择受管节点（可重复指定，批量模式）
+    --tags <tag,...>             按标签选择受管节点（可重复指定，批量模式）
+    --target <spec,...>          显式指定目标连接规格（可重复指定；别名 --targets）
+    --exclude-nodes <id,...>     批量模式下排除指定节点 ID
+    --exclude-tags <tag,...>     批量模式下排除指定标签
+    --concurrency <n>            批量模式最大并发节点数
+    --fail-fast                  首个节点失败时立即取消其余待执行节点
+    --stream                     批量模式下实时流式输出带节点前缀的日志行
+    --out-dir <dir>              将各节点 stdout/stderr 写入指定本地目录
+    --max-output-bytes <n>       单节点最大捕获输出字节数
+    --timeout <duration>         单命令执行超时时长（如 30s、5m）
+    --encoding <mode>            输出文本解码：auto（默认：UTF-8 / Windows GBK 自动转码）| utf8 | raw（原始字节直通）
+    --shell <file|->             通过远端 Shell 执行本地脚本文件或 stdin（'-'）；脚本参数须经 '-- <args...>' 传递（--shell <file> 独占远端标准输入传输脚本正文且不转发本机标准输入；与位置命令及 PTY 互斥）
+    --symlink-policy <policy>    本地 --shell <file> 软链策略：reject（默认）| follow_operator_source
+    --dialect <dialect>          外层启动方言覆盖：posix | fish | csh | powershell | cmd | raw（--shell 省略时保留 #! 解释器并自动继承 Node > Profiles > Global 外层方言）
+    --interpreter <interp>       解释器：server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+    --login <mode>               登录模式：disabled | login | inherit
+    --workdir <remote_path>      远端工作目录
+    --env <KEY=VALUE>            远端环境变量覆盖（可重复指定）
+    --priv | --sudo | --su | --doas  显式以提权方式执行单目标或批量命令（--priv 按节点/模板配置提权或回落 auto；默认不隐式继承节点 privilege）
+    --privilege <method>         提权策略方式：none | sudo | su | doas | auto
+    --privilege-non-interactive  仅允许免密提权（NOPASSWD）；禁用交互提示与凭据库密码注入，需要密码时快速失败
+    --privilege-prompt-pattern <regex>  su/doas 自定义密码提示正则（<= 256 字节）
+    --privilege-user <user>      提权目标用户（如 root）
+    --privilege-timeout <dur>    单目标提权执行超时时长（如 30s）
+    --password-ref <s/i>         提权密码的凭据库引用
+    --prompt-password            强制交互式提示输入提权密码（覆盖节点 privilege_password_ref 与登录密码自动复用）
+    --remember [--alias <name>] / --no-remember  单目标认证成功后保存已验目标与凭据，或禁用本次记忆提示
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出
+    -h, --help                   显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    支持在 <目标> 前后书写已知本地选项（含 --shell），直至首个远端命令词或 '--'。
+    位置目标与 --all/--nodes/--tags/--target(s) 严格互斥；如需向远端命令透传本机标准输入，请省略 --shell。
+    位置命令词会以空格拼接后交由远端 Shell 执行（与 OpenSSH 一致）；含嵌套引号或复合逻辑（如 "sh -c '...'"、'cmd1 && cmd2'）请以单个带引号字符串传入，或改用 --shell -。
+
+cli.help.tunnel: |
+  用法：
+    xops tunnel [ssh选项] [start] [ssh选项] (-L|-R|-D|-w <规格>)... <目标>
+    xops tunnel [ssh选项] local   [ssh选项] <目标> <[bind:]port:host:port>
+    xops tunnel [ssh选项] remote  [ssh选项] <目标> <[bind:]port:host:port>
+    xops tunnel [ssh选项] dynamic [ssh选项] <目标> <[bind:]port>
+    xops tunnel [ssh选项] tun     [ssh选项] [--tun-mode point_to_point|ethernet] <目标> <local[:remote]>
+
+  别名：
+    forward
+
+  选项：
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -L / -R / -D / -w            OpenSSH 转发规格（可重复指定；支持 -D /unix.sock 与反向动态 -R）
+    -v/--verbose, -q/--quiet     在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    --tun-mode <mode>            TUN 模式：point_to_point | ethernet
+    --remember [--alias <name>] / --no-remember  连接认证成功后保存已验目标与凭据，或禁用本次记忆提示
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出摘要
+    -h, --help                   显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+cli.help.mux: |
+  用法：
+    xops mux start        [ssh选项] [-S <socket>] [-f|--daemon] [-L/-R/-D/-w ...] <目标>
+    xops mux check|status [ssh选项] [-S <socket>] <目标>
+    xops mux info|conninfo [ssh选项] [-S <socket>] <目标>
+    xops mux channels     [ssh选项] [-S <socket>] <目标>
+    xops mux forward      [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>)... <目标>
+    xops mux cancel       [ssh选项] [-S <socket>] (-L|-R|-D|-w <规格>)... <目标>
+    xops mux exit         [ssh选项] [-S <socket>] <目标>
+    xops mux stop         [ssh选项] [-S <socket>] <目标>
+    xops mux proxy        [ssh选项] [-S <socket>] <目标>
+
+  选项：
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -L / -R / -D / -w            OpenSSH 转发规格（可重复指定）
+    -v/--verbose, -q/--quiet     在 stderr 输出详细诊断（-vv/-vvv）或静默模式
+    --tun-mode <mode>            TUN 转发封装模式：point_to_point（默认）| ethernet
+    -S, --control-path, --socket <path>  覆盖 ControlMaster 控制套接字路径
+    -f, --daemon                 在后台启动多路复用主控守护进程
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出
+    -h, --help                   显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+cli.help.scp: |
+  用法：
+    xops scp [选项] <本地源路径> [user@]host:<远端目标路径>
+    xops scp [选项] [user@]host:<远端源路径> <本地目标路径>
+    xops scp [选项] (--all | --nodes <id,...> | --tags <tag,...> | --target <t>...) <本地源路径> <远端目标路径>
+    xops scp [选项] [user@]host1:<源路径> [user@]host2:<目标路径>
+
+  选项：
+    -P, --port <port>            远端主机连接端口
+    -p, --preserve               保留文件修改时间与权限位
+    -r, --recursive              递归复制整个目录树
+    -l, --user <user>            远端登录用户名
+    -i, --identity, --identity-file <file>  认证所用私钥文件路径（可重复指定）
+    -J, --jump, --proxy-jump <hops>  跳板机链路
+    -c, --cipher <cipher_spec>   加密算法列表覆盖（Ciphers）
+    -4, --ipv4 / -6, --ipv6      强制仅使用 IPv4 或 IPv6（拒绝 =value）
+    -v, --verbose / -q, --quiet  在 stderr 输出详细诊断（-vv/-vvv）或静默模式（同时静音诊断与进度条）
+    -o, --option <Key=Value>     OpenSSH 选项覆盖（可重复指定）
+    --all / --nodes / --tags / --target  批量上传目标选择器（支持 --exclude-nodes / --exclude-tags / --fail-fast）
+    --resume                     校验摘要后断点续传未完成传输
+    -f, --force                  强制覆盖已存在的目标且跳过交互确认（与 -n/--no-clobber 互斥）
+    -n, --no-clobber             拒绝覆盖已存在的目标（与 -f/--force 互斥；交互式 TTY 默认冲突前确认，非交互默认失败关闭）
+    --no-progress                禁用 stderr 交互式传输进度条渲染
+    --expand-into-dir[=bool]     将上传文件展开写入已有远端目录（默认 true）
+    --symlink-policy <policy>    软链策略：reject（默认）| skip | follow（下载）| contained_relative | follow_operator_source（上传）
+    --local-root <dir>           显式指定本地文件根目录（用于限定本地读写范围）
+    --perm <octal>               覆盖远端文件权限位（如 0644）
+    --chunk-size <bytes>         并行传输分片大小（字节）
+    --concurrency <n>            最大并行分片工作协程数
+    --max-files <n>              递归传输允许的最大文件数
+    --max-bytes <n>              传输允许的最大总字节数
+    --expected-digest <sha256>   校验内容 SHA-256 摘要
+    --priv / --sudo / --doas / --privilege <mode>  经提权 sftp-server 传输（--priv 按节点/模板配置提权或回落 auto；可选 --sftp-server <path>、--privilege-user）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用）或非交互快速失败
+    --src-privilege <mode> / --dst-privilege <mode>  双远端直转中继源/目标端独立提权模式
+    --remember [--alias <name>] / --no-remember  单目标认证成功后保存已验目标与凭据，或禁用本次记忆提示
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出传输报告
+    -h, --help                   显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    Windows 远端路径须使用正斜杠（如 win:/C:/Users/admin/file.txt 或 win:C:/Users/admin/file.txt，切勿使用 '\'）。
+    远端目标父目录必须已存在（请先经 'xops sftp mkdir <目标> <目录>' 创建；scp 不像 'xops sftp write --create-parents' 自动建父目录）。
+
+cli.help.sftp: |
+  用法：
+    xops sftp [ssh选项] [--dir <远端目录>] [-f|-n] [-r] [--preserve] [--resume] [--symlink-policy <策略>] [--concurrency N] [--chunk-size B] [--no-history] [--no-progress] <目标>
+    xops sftp [ssh选项] ls       [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] stat     [ssh选项] [--follow-symlinks] <目标> <远端路径>
+    xops sftp [ssh选项] read|cat [ssh选项] [--max-bytes N] <目标> <远端路径>
+    xops sftp [ssh选项] get      [ssh选项] [-r] [--resume] [-f|-n] [--symlink-policy <策略>] [--no-progress] <目标> <远端源> [本地目标]
+    xops sftp [ssh选项] put      [ssh选项] [-r] [--resume] [-f|-n] [--symlink-policy <策略>] [--no-progress] <目标> <本地源> <远端目标>
+    xops sftp [ssh选项] write    [ssh选项] [--file <本地路径>|-] [--symlink-policy <策略>] [--perm 0644] [-f|-n] [--create-parents] <目标> <远端路径>
+    xops sftp [ssh选项] patch    [ssh选项] --old <旧文本> --new <新文本> [--all] <目标> <远端路径>
+    xops sftp [ssh选项] mkdir    [ssh选项] [--perm 0755] <目标> <远端路径>
+    xops sftp [ssh选项] mv|rename [ssh选项] [-f|-n] <目标> <旧路径> <新路径>
+    xops sftp [ssh选项] rm       [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] rmdir    [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] chmod    [ssh选项] <目标> <八进制权限> <远端路径>
+    xops sftp [ssh选项] realpath [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] readlink [ssh选项] <目标> <远端路径>
+    xops sftp [ssh选项] recover  [ssh选项] [--local-root <目录>] [--prune] [<目标> <传输ID>]
+
+  选项：
+    -P/-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    -v/--verbose, -q/--quiet     在 stderr 输出详细诊断（-vv/-vvv）或静默模式（同时静音诊断与进度条）
+    --dir <远端目录>             交互式 SFTP Shell 的初始远端工作目录
+    -f, --force                  强制覆盖已存在的目标并跳过确认（适用于 get/put/write/mv 及交互式 SFTP Shell 会话默认策略；与 -n/--no-clobber 互斥）
+    -n, --no-clobber             拒绝覆盖已存在的目标（与 -f/--force 互斥；同时作为交互式 Shell 会话默认策略）
+    -r, --recursive              递归传输目录（适用于 get/put 及交互式 Shell 会话默认策略）
+    --preserve                   保留文件权限位与修改时间（适用于 get/put 及交互式 Shell 会话默认策略；-p 为端口）
+    --resume                     校验摘要后断点续传（适用于 get/put 及交互式 Shell 会话默认策略）
+    --concurrency <n>            最大并行传输工作协程数（适用于 get/put 及交互式 Shell 会话默认策略）
+    --chunk-size <bytes>         并行传输分片大小字节数（适用于 get/put 及交互式 Shell 会话默认策略）
+    --max-files <n>              递归 get/put 文件数量上限
+    --expected-digest <sha256>   校验传输内容的期望 SHA-256 摘要
+    --no-history                 禁用交互式 SFTP Shell 命令历史持久化
+    --no-progress                禁用 get/put 与交互式 Shell 的 stderr 传输进度条渲染
+    --symlink-policy <policy>    软链策略（适用于 get/put、write --file 及交互式 Shell 默认）：reject（默认）| skip | follow | contained_relative | follow_operator_source
+    --priv / --sudo / --doas / --privilege <mode>  经提权 sftp-server 运行（recover 除外；--priv 按节点/模板配置提权或回落 auto；可选 --sftp-server <path>、--privilege-user）
+    --password-ref <s/i> / --prompt-password / --privilege-non-interactive  提权密码凭据库引用、强制交互式提示（覆盖节点引用与登录复用）或非交互快速失败（recover 除外）
+    --remember [--alias <name>] / --no-remember  认证成功后保存已验目标与凭据，或禁用本次记忆提示（recover 除外）
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出
+    -h, --help                   显示此帮助信息（独立 -h 不得与其他短标志混写）
+
+  说明：
+    SSH 与诊断选项可置于可选子命令之前（如 'xops sftp --port 2222 ls web-01 /etc'）；'--' 之后不匹配子命令（如 'xops sftp -- ls' 连接主机 'ls'）。
+    Windows 远端路径须使用正斜杠（如 /C:/Users/admin/file.txt 或 C:/Users/admin/file.txt，切勿使用 '\'）。运行 'xops sftp <子命令> --help' 查看各子命令详情。
+
+cli.help.sftp.ls: |
+  列出远端目录中的文件与子目录。
+
+  用法：
+    xops sftp [ssh选项] ls <目标> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas / --privilege <mode>  经提权 sftp-server 运行
+    --json                     以 JSON 输出目录条目列表
+
+  示例：
+    xops sftp ls ubuntu /etc
+    xops sftp ls win /C:/Users/admin --json
+
+cli.help.sftp.stat: |
+  查询远端路径的元数据（类型、大小、权限、修改时间与锚点）。
+
+  用法：
+    xops sftp [ssh选项] stat [--follow-symlinks] <目标> <远端路径> [--json]
+
+  选项：
+    --follow-symlinks          跟随符号链接目标（默认使用 lstat）
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出元数据对象
+
+  示例：
+    xops sftp stat ubuntu /etc/hosts --json
+    xops sftp stat --follow-symlinks ubuntu /etc/localtime
+
+cli.help.sftp.cat: |
+  读取远端文件内容到标准输出（别名：read）。
+
+  用法：
+    xops sftp [ssh选项] cat|read [--max-bytes N] <目标> <远端路径> [--json]
+
+  选项：
+    --max-bytes <n>            允许读取的最大字节数
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出 utf-8 或 base64 正文及 SHA-256 摘要
+
+  示例：
+    xops sftp cat ubuntu /etc/hostname
+    xops sftp read --max-bytes 65536 ubuntu /var/log/app.log --json
+
+cli.help.sftp.get: |
+  从远端下载单个文件或目录到本地（支持并行与断点续传）。
+
+  用法：
+    xops sftp [ssh选项] get [选项] <目标> <远端源路径> [本地目标路径]
+
+  选项：
+    -r, --recursive            递归下载整个目录树
+    --resume                   校验摘要后断点续传
+    -f, --force / -n, --no-clobber  强制覆盖或拒绝覆盖已有本地目标
+    --preserve                 保留远端文件修改时间
+    --symlink-policy <策略>    reject（默认）| skip | follow | contained_relative
+    --local-root <目录>        限定本地写入根目录
+    --concurrency <n> / --chunk-size <字节> / --max-files <n> / --max-bytes <n>
+    --expected-digest <sha256> 校验下载内容 SHA-256 摘要
+    --no-progress / --json     关闭进度条或输出 JSON 报告
+
+  示例：
+    xops sftp get ubuntu /var/log/app.log ./app.log
+    xops sftp get -r --resume ubuntu /srv/backups ./backups
+
+cli.help.sftp.put: |
+  将本地文件或目录上传到远端主机（支持并行与断点续传）。
+
+  用法：
+    xops sftp [ssh选项] put [选项] <目标> <本地源路径> <远端目标路径>
+
+  选项：
+    -r, --recursive            递归上传整个目录树
+    --resume                   校验摘要后断点续传
+    -f, --force / -n, --no-clobber  强制覆盖或拒绝覆盖已有远端目标
+    --preserve / --perm <八进制>  保留权限/时间或指定远端文件权限
+    --symlink-policy <策略>    reject（默认）| skip | follow_operator_source（递归仅 reject | skip）
+    --local-root <目录>        限定本地读取根目录
+    --concurrency <n> / --chunk-size <字节> / --max-files <n> / --max-bytes <n>
+    --expected-digest <sha256> 校验上传内容 SHA-256 摘要
+    --no-progress / --json     关闭进度条或输出 JSON 报告
+
+  示例：
+    xops sftp put ubuntu ./release.tar.gz /tmp/release.tar.gz
+    xops sftp put -r --force ubuntu ./dist /srv/app/dist
+
+cli.help.sftp.write: |
+  从本地文件或标准输入原子写入远端文件。
+
+  用法：
+    xops sftp [ssh选项] write [选项] <目标> <远端路径>
+
+  选项：
+    --file <路径|->            本地源文件或 '-' 表示标准输入（默认读 stdin）
+    --symlink-policy <策略>    配合 --file：reject（默认）| follow_operator_source
+    --perm <八进制>            设置远端文件权限（如 0644）
+    -f, --force / -n, --no-clobber  强制覆盖或拒绝覆盖已有远端文件
+    --create-parents           写入前自动创建缺失的父目录
+    --max-bytes <n>            最大输入字节数（默认 16 MiB）
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出元数据、bytes_written 与 SHA-256 摘要
+
+  示例：
+    printf 'ok\n' | xops sftp write -f ubuntu /tmp/health.txt
+    xops sftp write --file ./app.conf --perm 0644 --create-parents -f ubuntu /etc/app/app.conf
+
+cli.help.sftp.patch: |
+  通过精确文本查找替换，原子修补远端文本文件。
+
+  用法：
+    xops sftp [ssh选项] patch --old <旧文本> --new <新文本> [--all] <目标> <远端路径> [--json]
+
+  行为说明：
+    读取远端文件并执行精确替换，经临时文件原子重命名落位。
+    --old 命中 0 处或命中多处时均默认失败关闭（传入 --all 可替换全部匹配项）。
+    在 --json 模式下返回 replacements、bytes_written、before_digest 与 after_digest。
+
+  选项：
+    --old <旧文本>             待精确匹配的原文（必填，不可为空）
+    --new <新文本>             替换后的新文本（允许为空串以删除匹配项）
+    --all                      替换全部匹配项，而非要求唯一命中
+    --max-bytes <n>            允许修补的最大文件字节数
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出含 before_digest 与 after_digest 的结果
+
+  示例：
+    xops sftp patch --old 'debug=true' --new 'debug=false' ubuntu /etc/app.conf --json
+    xops sftp patch --old 'http://' --new 'https://' --all ubuntu /srv/app/urls.txt
+
+cli.help.sftp.mkdir: |
+  在远端创建目录并自动补齐缺失的父目录（mkdir -p）。
+
+  用法：
+    xops sftp [ssh选项] mkdir [--perm 0755] <目标> <远端路径> [--json]
+
+  选项：
+    --perm <八进制>            目录权限模式（如 0755）
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出操作结果
+
+  示例：
+    xops sftp mkdir ubuntu /srv/app/releases
+    xops sftp mkdir --perm 0750 --sudo ubuntu /etc/app/conf.d
+
+cli.help.sftp.mv: |
+  原子重命名或移动远端文件与目录（别名：rename）。
+
+  用法：
+    xops sftp [ssh选项] mv|rename [-f|-n] <目标> <旧路径> <新路径> [--json]
+
+  选项：
+    -f, --force                强制覆盖已存在的目标路径
+    -n, --no-clobber           目标路径已存在时拒绝覆盖
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出操作结果
+
+  示例：
+    xops sftp mv -f ubuntu /tmp/app.new /srv/app/app.conf
+    xops sftp rename -n ubuntu /tmp/a.txt /tmp/b.txt
+
+cli.help.sftp.rm: |
+  删除单个远端文件（拒绝删除目录；空目录请使用 rmdir）。
+
+  用法：
+    xops sftp [ssh选项] rm <目标> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出操作结果
+
+  示例：
+    xops sftp rm ubuntu /tmp/stale.tmp
+
+cli.help.sftp.rmdir: |
+  删除远端空目录。
+
+  用法：
+    xops sftp [ssh选项] rmdir <目标> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出操作结果
+
+  示例：
+    xops sftp rmdir ubuntu /tmp/empty-dir
+
+cli.help.sftp.chmod: |
+  按八进制模式修改远端文件或目录权限。
+
+  用法：
+    xops sftp [ssh选项] chmod <目标> <八进制权限> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出路径与归一化权限
+
+  示例：
+    xops sftp chmod ubuntu 0600 /home/deploy/.env
+
+cli.help.sftp.realpath: |
+  解析远端路径对应的规范绝对路径。
+
+  用法：
+    xops sftp [ssh选项] realpath <目标> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出规范路径（result 字段）
+
+  示例：
+    xops sftp realpath ubuntu .
+    xops sftp realpath win C:/Users/admin --json
+
+cli.help.sftp.readlink: |
+  读取远端符号链接的直接指向目标。
+
+  用法：
+    xops sftp [ssh选项] readlink <目标> <远端路径> [--json]
+
+  选项：
+    --priv / --sudo / --doas   经提权 sftp-server 运行
+    --json                     以 JSON 输出链接目标（result 字段）
+
+  示例：
+    xops sftp readlink ubuntu /etc/localtime
+
+cli.help.sftp.recover: |
+  查询、恢复或清理中断的可续传传输日志。
+
+  用法：
+    xops sftp recover [--local-root <目录>] [--prune] [<目标> <传输ID>] [--json]
+
+  选项：
+    --local-root <目录>        下载恢复时显式指定的本地根目录
+    --prune                    安全清理可回收的临时暂存残留
+    --json                     以 JSON 输出恢复报告（留意 uncertain_commit / do_not_retry）
+
+  示例：
+    xops sftp recover --json
+    xops sftp recover --prune ubuntu <transfer_id>
+
+cli.help.hosts: |
+  管理 SSH 主机资产、复用模板、环境探测与连接解析。
+
+  用法：
+    xops hosts <子命令> [选项] [参数...]
+
+  日常操作：
+    list, ls              列出节点或资产（支持 --kind all、--wide、--tag）
+    get, show             查看单个节点的完整详情卡片（支持别名或 ID）
+    add                   一键添加主机（支持 'add user@host' 与 'add [名称] user@host'）
+    resolve               解析目标主机连接方案与解析路径
+    probe                 探测单台或多台主机的系统、Shell 环境与提权方式
+
+  资产管理（资源子命令，支持复数别名）：
+    node    <list|get|add|update|rename|delete>  管理节点（update 支持局部修改）
+    host    <list|get|add|update|delete>         管理底层主机地址端点
+    identity <list|get|add|update|delete>        管理登录身份与认证方式
+    profile <list|get|add|update|delete>         管理可复用连接与提权模板
+
+  诊断与默认设置：
+    validate-dag          校验跳板机拓扑无环与引用完整性
+    check-secret-refs     扫描资产中对凭据库机密的引用
+    default-identity      设置或清空全局默认登录身份
+
+  别名：
+    host, inventory
+
+  通用选项：
+    --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面显示语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以确定性 JSON 输出
+    -h, --help                   显示帮助信息
+
+  示例：
+    xops hosts list --wide
+    xops hosts list --kind all --json
+    xops hosts add web1 deploy@192.0.2.10:2222 --tag prod
+    xops hosts probe ubuntu bsd win
+    xops hosts node update ubuntu --privilege sudo
+
+  运行 'xops hosts <子命令> --help' 查看具体子命令用法。
+
+cli.help.vault: |
+  管理加密凭据库生命周期、密钥/密码/MFA 录入与离线维护。
+
+  用法：
+    xops creds <子命令> [选项] [参数...]
+
+  日常状态：
+    status                查看凭据库状态、可用存储与解锁模式
+    init                  初始化自定义离线凭据库（首次初始化请用 'xops init'）
+    unlock                交互式解锁凭据库
+    lock                  锁定当前已解锁凭据库
+    doctor                检查凭据库健康状态与引用一致性
+
+  凭据录入与轮换：
+    enroll-key            录入加密私钥并验证指纹与口令
+    enroll-password       交互式录入登录密码并绑定身份
+    set-node-privilege    交互式录入并绑定节点提权密码
+    rotate                安全轮换现有凭据并同步更新全部资产引用
+    migrate               将已引用凭据从源存储批量迁移至目标存储
+    enroll-totp           为身份登记 TOTP 一次性口令密钥
+    enroll-challenge      为身份配置交互质询自动应答规则
+
+  清理与维护：
+    refs                  查询引用指定凭据的所有资产
+    delete, rm            删除未被资产引用的凭据条目
+    gc                    安全回收孤儿凭据条目
+    inspect               查看离线凭据库格式、世代与完整性信息
+    rewrap                变更解锁模式（passphrase / key_file）或 KDF 参数
+    reencrypt             全量轮换数据加密密钥（支持 --dry-run）
+    clone                 克隆凭据库快照到目标目录
+    restore               从备份目录恢复凭据库
+    prune                 清理残留临时文件与中断的重加密目录
+
+  别名：
+    cred, vault
+
+  通用选项：
+    --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面显示语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以确定性 JSON 输出
+    -h, --help                   显示帮助信息
+
+  运行 'xops creds <子命令> --help' 查看具体子命令用法。
+
+cli.help.config: |
+  初始化 ~/.xops/config.yaml、查看导入格式与字段规范，或导入同步外部主机清单。
+
+  用法：
+    xops config init    [--store <模式>] [--unlock <模式>] [--key-file <路径>] [--force]
+    xops config import  [<文件>] [选项]
+    xops config schema  [--format csv|openssh] [--json]
+    xops config formats [--json]
+
+  子命令：
+    init                  一站式初始化 config.yaml 与默认凭据库（快捷入口：'xops init'）
+    import                从 OpenSSH 配置或 CSV 表格导入/同步主机资产
+    schema                离线查看 CSV/OpenSSH 导入列规范、别名与最小示例
+    formats               离线列出当前支持的配置文件导入格式
+
+  常用选项（config import）：
+    --format <格式>       导入格式（openssh | csv；省略时自动按文件名与内容识别）
+    --file <路径>         输入文件路径（也可直接作为位置参数传入；'-' 表示 stdin）
+    --stdin               从标准输入读取配置内容
+    --plan                仅预览变更计划与冲突，不写入配置
+    --sync                声明式幂等同步（更新同源资产并保留人工维护字段）
+    --prune               配合 --sync 安全裁剪源中已移除的同源资产
+    --follow-includes     展开本地 OpenSSH 配置中的 Include 指令
+    --sync-source <键>    显式指定同步作用域标识键
+    --dry-run             试运行导入流程但不落盘
+    --expected-revision <rev>  并发冲突检测（乐观锁）预期版本
+    --symlink-policy <策略>    软链策略：reject | contained_relative | follow_operator_source
+
+  通用选项：
+    --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面显示语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以确定性 JSON 输出
+    -h, --help                   显示帮助信息
+
+  示例：
+    xops config schema --format csv
+    xops config import ~/.ssh/config --plan
+    xops config import hosts.csv --sync
+    xops config import --format openssh --stdin --plan < ssh_config
+
+  运行 'xops config import --help' 或 'xops config schema' 查看完整列说明与格式细节。
+
+cli.help.playbook: |
+  用法：
+    xops playbook init     [文件] [--json]
+    xops playbook schema   [--json]
+    xops playbook validate (<文件> | --file <文件> | --stdin) [--json]
+    xops playbook run      [选项] (<文件> | --file <文件> | --stdin)
+
+  别名：
+    play
+
+  最小可用示例（version: 2 YAML）：
+    version: 2
+    id: health-check
+    name: 基础巡检
+    on_error: fail_fast        # fail_fast | continue | abort
+    target:
+      nodes: [ubuntu, bsd]     # 或 all: true | tags: [prod]
+    steps:
+      - id: check-uptime
+        name: 检查系统信息
+        action:                # kind: shell | script | copy | template | ensure
+          kind: shell
+          command: uname -a
+
+  提示：运行 'xops playbook init' 生成起步模板；运行 'xops playbook schema' 查看完整字段速查表。
+
+  选项：
+    -p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -c/--cipher, -4/--ipv4, -6/--ipv6, -o/--option  OpenSSH 连接选项
+    --file <path>                Playbook v2 YAML 或 JSON 文件（"-" 表示标准输入）
+    --stdin                      从标准输入读取 Playbook 文档
+    --target <spec,...>          显式覆盖目标节点列表（可重复指定）
+    --concurrency <n>            最大并发目标节点数
+    --timeout <duration>         Playbook 整体超时时长（如 5m）
+    --var <KEY=VALUE>            附加模板/步骤变量覆盖（可重复指定）
+    --local-root <dir>           本地源根目录（供 copy/template/script 步骤解析相对路径）
+    --symlink-policy <policy>    软链策略：reject | contained_relative | follow_operator_source
+    --dialect <dialect>          默认启动方言：posix | fish | csh | powershell | cmd | raw
+    --interpreter <interp>       默认解释器：server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+    --login <mode>               默认登录模式：disabled | login | inherit
+    --priv                       显式启用节点/模板持久化提权（优先级：Step > Settings > Node/auto）
+    --sudo | --su | --doas       显式提权方式快捷标志（优先级：CLI > Step > Settings > None）
+    --privilege <method>         默认提权方式：none | sudo | su | doas | auto
+    --privilege-non-interactive  仅允许远端免密提权（sudo -n / doas -n），不使用已保存密码且不提示
+    --privilege-prompt-pattern <regex>  su/doas 自定义密码提示正则（<= 256 字节）
+    --privilege-user <user>      提权目标用户（如 root）
+    --password-ref <store/item>  提权密码凭据库引用
+    --prompt-password            强制交互式提示输入提权密码
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出执行报告
+    -h, --help                   显示此帮助信息
+
+cli.help.doctor: |
+  用法：
+    xops doctor [选项]
+
+  选项：
+    --scope <scope>              诊断范围：all（默认）| inventory | vault
+    --check-vault                校验已解锁凭据库中引用的机密是否存在
+    --check-keys                 校验本地私钥文件指纹
+    --skip-vault-probe           凭据库诊断期间跳过逐条机密探测
+    --fix                        执行确定性安全白名单修复（默认 4 类无损修复 + 显式 --class orphan_prune；不带 --fix 时恒严格只读）
+    --dry-run                    仅预览 --fix 计划而不写盘（需搭配 --fix）
+    -y, --yes                    确认应用 --fix 修复动作（需搭配 --fix）
+    --store <store>              在 --fix 期间限定目标凭据库存储名（需搭配 --fix）
+    --class <cls,...>            限定 --fix 类别：permissions | audit_reconcile | vault_prune | key_fingerprint | orphan_prune
+    --expected-revision <rev>    配置写盘前校验的预期配置版本（搭配 --fix --class orphan_prune）
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出诊断报告
+    -h, --help                   显示此帮助信息
+
+cli.help.audit: |
+  用法：
+    xops audit list      [--limit N] [--all-phases] [--phase <阶段>] [--outcome <终态>] [--node <id>] [--op-id <id>] [--trace-id <id>] [--search <关键字>] [--json]
+    xops audit tail      [--limit N] [--all-phases] [--phase <阶段>] [--outcome <终态>] [--node <id>] [--search <关键字>] [--json]
+    xops audit inspect   <operation_id|前缀> [--json]
+    xops audit reconcile [--json]
+
+  选项：
+    --limit <n>                  返回最大操作/记录条数（默认 50）
+    --all-phases                 展开原始分阶段事件（authorized/finalized），默认按操作聚合为单行终态
+    --phase <phase>              按阶段过滤：denied | authorized | finalized
+    --outcome <outcome>          按终态过滤：pending | denied | succeeded | failed | canceled | escalated | aborted_by_crash | outcome_unknown
+    --node <id>                  按目标节点 ID 过滤
+    --op-id <id>                 按 OperationID 过滤
+    --trace-id <id>              按 TraceID 过滤
+    --search <text>              按关键字不区分大小写检索执行命令、操作摘要、路径、参数、节点、动作或原因
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never
+    --json                       以规范 JSON/v2 输出
+    -h, --help                   显示此帮助信息
+
+cli.help.mcp: |
+  用法：
+    xops mcp [serve] [选项]
+
+  选项（优先级：CLI 选项 > config.yaml mcp 段 > 默认值）：
+    --transport <mode>             传输模式：stdio（默认）| http
+    --listen <addr>                HTTP 监听地址（--transport=http 时默认 127.0.0.1:8080）
+    --public-url <url>             Streamable HTTP 对外公开访问基址（http:// 或 https://）
+    --tools <list>                 启用的 MCP 工具/预设（默认 core：6 个无头核心工具，gui 默认关闭；支持 core|all|逗号分隔工具名）
+    --token-ref <store/item>       从凭据库引用读取 Bearer 令牌（与 --token-file/--token-env 互斥）
+    --token-file <path>            从本地受控文件读取 Bearer 令牌（与 --token-ref/--token-env 互斥）
+    --token-env <var>              从环境变量读取 Bearer 令牌（与 --token-ref/--token-file 互斥）
+    --unlock-vault                 要求启动期解锁已锁定的 passphrase 离线凭据库（仅本进程内存、只读）
+    --unlock-store <store>         限定启动期解锁的离线凭据库名称（可重复指定或逗号分隔）
+    --unlock-passphrase-stdin      启动期从 stdin 读取离线凭据库主口令（仅限 HTTP，与 env 互斥）
+    --unlock-passphrase-env <var>  启动期从指定环境变量读取离线凭据库主口令（与 stdin 互斥）
+    --transfer-root <dir>          MCP 文件传输的本地沙箱根目录（默认 $XOPS_HOME/transfers）
+    --artifact-root <dir>          MCP 产物输出的本地沙箱根目录（默认 $XOPS_HOME/artifacts）
+    --allow-non-loopback           允许在非回环网卡上绑定 HTTP 监听
+    --allowed-origin <origin>      允许的 HTTP Origin 请求头（可重复指定）
+    --allowed-host <host>          允许的 HTTP Host 请求头（可重复指定）
+    --header-timeout <dur>         HTTP 读取请求头超时时长（如 10s）
+    --shutdown-timeout <dur>       HTTP 优雅停机超时时长（如 15s）
+    --max-sessions <n>             最大并发 HTTP 会话数
+    --max-tracked-handles <n>      最大托管句柄追踪上限
+    --max-message-bytes <n>        入站 JSON-RPC 单消息最大字节数
+    --http-chunk-size <n>          HTTP 传输分片大小（字节）
+    --max-auth-concurrency <n>     Bearer 令牌最大并发校验数
+    --prune-superseded-journals    启动期清理已被新世代取代的传输 WAL 日志（默认开启，可传 =false 关闭）
+    --fail-on-corrupt-journal      启动期检测到损坏传输 WAL 日志时失败关闭
+    --policy <profile>             安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>                 界面语言：zh | en
+    --color <auto|always|never>    彩色输出模式：auto | always | never（仅作用于 CLI 诊断，MCP 协议保持纯文本）
+    -h, --help                     显示此帮助信息
+
+cli.help.tui: |
+  用法：
+    xops tui [选项]
+
+  选项：
+    --node <id>                  初始聚焦的目标节点 ID
+    --refresh <duration>         指标与投影刷新周期（如 2s）
+    --no-alt-screen              禁用交替屏幕缓冲区
+    --policy <profile>           安全策略配置档：direct_operator | strict_operator | strict_agent
+    --lang <zh|en>               界面语言：zh | en
+    --color <auto|always|never>  彩色输出模式：auto | always | never（never 启用无障碍单色主题）
+    -h, --help                   显示此帮助信息
+
+# --- hosts-asset ---
+cli.help.hosts.list: |
+  以对齐表格列出已配置的节点、主机、身份或复用模板。
+
+  用法：
+    xops hosts list [--wide] [--tag <标签>] [--kind <类型>]
+
+  选项：
+    --kind <类型>         nodes（默认）| hosts | identities | profiles | all
+    --tag <标签>          按精确标签过滤资产
+    --wide                展开主机 ID、身份 ID、复用模板、来源与同步来源列
+    --json                以确定性 JSON 输出
+
+  示例：
+    xops hosts list
+    xops hosts list --wide --tag prod
+    xops hosts list --kind all
+
+cli.help.hosts.get: |
+  以多行详情卡片展示单个节点或其他资产的完整配置。
+
+  用法：
+    xops hosts get [--kind node|host|identity|profile] <别名|id>
+
+  选项：
+    --kind <类型>         资产类型：node（默认）| host | identity | profile
+    --json                以确定性 JSON 输出
+
+  示例：
+    xops hosts get ubuntu
+    xops hosts get --kind profile prod
+
+cli.help.hosts.add: |
+  一行快捷添加受管主机节点（自动生成配套主机与身份记录）。
+
+  用法：
+    xops hosts add [名称] [user@]host[:port] [选项]
+
+  选项：
+    --id, --name <id>     显式指定节点 ID（省略时默认取位置 [名称] 或按地址生成）
+    --alias <a,...>       附加节点别名（可重复）
+    --user <用户名>       远端登录用户名（与 user@host 二选一）
+    --identity <id>       复用已有登录身份（与 user@/--user 或认证选项互斥）
+    --profile <id,...>    绑定复用模板（可重复，最多 8 个）
+    --tag <t,...>         绑定标签（可重复）
+    --desc <描述>         备注说明
+    --auth-kind <类型>    内联认证方式：agent（默认）| password | private_key
+    --key-path <路径>     私钥路径（--auth-kind private_key 时必填）
+    --password-ref <s/i>  凭据库密码引用（--auth-kind password 时可选）
+    --verify              入库前先建立 SSH 连接并核验主机密钥指纹
+
+  示例：
+    xops hosts add web1 deploy@192.0.2.10
+    xops hosts add web1 192.0.2.10 --user deploy --tag prod
+    xops hosts add deploy@192.0.2.10:2222 --alias web1 --verify
+
+cli.help.hosts.resolve: |
+  解析目标主机的最终端点、跳板链路与三级解析轨迹（零实际连接）。
+
+  用法：
+    xops hosts resolve [ssh选项] [--no-dns | --resolve-dns] <目标>
+
+  选项：
+    -p/--port, -l/--user, -i/--identity-file, -J/--jump, -o/--option  SSH 覆盖选项
+    --resolve-dns         允许 DNS 解析与探针（默认开启）
+    --no-dns              禁用 DNS 解析，仅按本地资产与规则解析
+    --json                以确定性 JSON 输出
+
+  示例：
+    xops hosts resolve ubuntu
+    xops hosts resolve --no-dns -p 2222 web-01
+
+cli.help.hosts.probe: |
+  探测一台或多台目标主机的操作系统、Shell 环境及可选提权方式。
+
+  用法：
+    xops hosts probe [ssh选项] <目标...> [选项]
+    xops hosts probe [ssh选项] (--all | --nodes <id,...> | --tags <t,...>) [选项]
+
+  选项：
+    --all                 探测全部受管节点
+    --nodes <id,...>      按节点 ID 或别名选择目标（可重复）
+    --tags <t,...>        按标签选择目标（可重复）
+    --exclude-nodes <id>  排除指定节点
+    --exclude-tags <t>    排除指定标签
+    --privilege           同时探测 POSIX 提权工具（sudo/su/doas；Windows 节点会报告
+                          不支持提权，不加 --privilege 即可正常探测成功）
+    --save                将探测结果写回受管节点持久化配置
+    --concurrency <n>     最大并发探测数（默认 5，上限 32）
+    --timeout <时长>      单目标探测超时时长（如 15s）
+
+  示例：
+    xops hosts probe ubuntu
+    xops hosts probe ubuntu bsd win
+    xops hosts probe --tags prod --privilege --save
+
+cli.help.hosts.validate_dag: |
+  校验全部节点的跳板机依赖拓扑无环及引用完整性。
+
+  用法：
+    xops hosts validate-dag [--json]
+
+cli.help.hosts.check_secret_refs: |
+  扫描资产配置中对指定凭据条目或凭据库存储的全部引用。
+
+  用法：
+    xops hosts check-secret-refs (--ref <store/item> | --store <store_id>)
+
+  示例：
+    xops hosts check-secret-refs --ref offline/sudo-pw
+    xops hosts check-secret-refs --store offline
+
+cli.help.hosts.default_identity: |
+  设置或清空资产目录的全局默认登录身份。
+
+  用法：
+    xops hosts default-identity (<identity_id> | --clear) [--expected-revision <rev>]
+
+  示例：
+    xops hosts default-identity ops-ed25519
+    xops hosts default-identity --clear
+
+cli.help.hosts.node: |
+  管理托管节点资产（别名：nodes）。
+
+  用法：
+    xops hosts node list   [--wide] [--tag <标签>]
+    xops hosts node get    <别名|id>
+    xops hosts node add    [<id>] --host <host_id> [选项]
+    xops hosts node update [<别名|id>] [选项]
+    xops hosts node rename [--keep-alias] [--cascade-refs=true|false] <旧ID> <新ID>
+    xops hosts node delete [--delete-unused-secrets] [--require-unreferenced] <别名|id>
+
+  示例：
+    xops hosts node list --wide
+    xops hosts node update ubuntu --privilege sudo
+    xops hosts node rename old-web new-web --keep-alias
+    xops hosts node delete old-web
+
+  运行 'xops hosts node add --help' 或 'xops hosts node update --help' 查看完整选项。
+
+cli.help.hosts.node_upsert: |
+  创建或局部更新托管节点（update 仅修改显式传入的字段，其余字段自动保留）。
+
+  用法：
+    xops hosts node add    [<id>] --host <host_id> [选项]
+    xops hosts node add    [<id>] --address <host:port> [--user <u>] [选项]
+    xops hosts node update [<别名|id>] [选项]
+
+  常用选项：
+    --id <id>                 节点 ID 或别名（也可直接作为首个位置参数传入）
+    --host <host_id>          关联底层主机 ID（add 未传 --address 时必填）
+    --identity <id>           关联登录身份（可由 --profile 或默认身份继承）
+    --profile <id,...>        绑定复用模板（可重复；update 传空字符串清空）
+    --alias <a,...>           节点别名列表（update 传空字符串清空）
+    --tag <t,...>             节点标签列表（update 传空字符串清空）
+    --jump <跳板链>           ProxyJump 跳板链路（与 --proxy-command 互斥）
+    --dialect <方言>          外层方言：posix | fish | csh | powershell | cmd | raw
+    --interpreter <解释器>    默认解释器：server | sh | bash | zsh | powershell | cmd 等
+    --login <模式>            登录模式：disabled | login | inherit
+    --privilege <方式>        提权策略：none | sudo | su | doas | auto
+    --priv-password-ref <s/i> 节点专属提权密码凭据引用
+    --desc <描述>             备注描述
+    --verify                  仅 add：入库前连接核验主机密钥指纹
+    --new-id <id> / --sync-id 仅 update：更新同时重命名或同步派生节点 ID
+
+  示例：
+    xops hosts node add web-01 --host h-web-01 --identity ops --tag prod
+    xops hosts node update ubuntu --privilege sudo
+    xops hosts node update ubuntu --tag prod,linux --desc "生产应用机"
+
+cli.help.hosts.host: |
+  管理底层主机地址端点资产（别名：hosts；update 支持局部修改）。
+
+  用法：
+    xops hosts host list   [--wide] [--tag <标签>]
+    xops hosts host get    <别名|id>
+    xops hosts host add    [<id>] --address <host:port> [--alias <a>...] [--tag <t>...]
+    xops hosts host update [<别名|id>] [--address <host:port>] [--alias <a>...] [--tag <t>...]
+    xops hosts host delete [--expected-revision <rev>] <别名|id>
+
+  常用选项：
+    --id <id>             主机 ID 或别名（也可作为位置参数传入）
+    --address <host:port> 主机地址与端口（别名 --endpoint；add 时必填）
+    --alias <a,...>       主机别名（update 传空字符串清空）
+    --tag <t,...>         标签列表（update 传空字符串清空）
+    --desc <描述>         备注说明
+    --sync-node-ids       仅 update：同步更新关联派生节点 ID
+
+  示例：
+    xops hosts host add h1 --address 10.0.0.10:22 --tag prod
+    xops hosts host update h1 --tag prod,edge
+    xops hosts host delete h1
+
+cli.help.hosts.identity: |
+  管理 SSH 登录身份与认证方式（别名：identities；update 支持局部修改）。
+
+  用法：
+    xops hosts identity list   [--wide] [--tag <标签>]
+    xops hosts identity get    <id>
+    xops hosts identity add    [<id>] --user <u> [--auth-kind <类型>] [认证选项]
+    xops hosts identity update [<id>] [--user <u>] [--auth-kind <类型>] [认证选项]
+    xops hosts identity delete [--delete-unused-secrets] [--require-unreferenced] <id>
+
+  常用选项：
+    --id <id>               身份 ID（也可作为位置参数传入）
+    --user <u>              SSH 登录用户名（add 时必填）
+    --auth-kind <类型>      agent（默认）| password | private_key
+    --key-path <路径>       私钥文件路径（private_key 时必填，可重复）
+    --cert-path <路径>      SSH 证书路径（可选，可重复）
+    --password-ref <s/i>    凭据库登录密码引用（password 时可选）
+    --passphrase-ref <s/i>  私钥口令引用（需配合 --key-fingerprint）
+    --tag <t,...>           标签列表（update 传空字符串清空）
+    --desc <描述>           备注说明
+
+  示例：
+    xops hosts identity add ops --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+    xops hosts identity update ops --tag prod
+
+cli.help.hosts.profile: |
+  管理可复用的连接、执行与提权模板（别名：profiles；update 支持局部修改）。
+
+  用法：
+    xops hosts profile list   [--wide] [--tag <标签>]
+    xops hosts profile get    <id>
+    xops hosts profile add    [<id>] [选项]
+    xops hosts profile update [<id>] [选项]
+    xops hosts profile delete [--delete-unused-secrets] [--require-unreferenced] <id>
+
+  常用选项：
+    --id <id>                 模板 ID（也可作为位置参数传入）
+    --identity <id>           默认登录身份 ID
+    --jump <跳板链>           ProxyJump 跳板链路（与 --proxy-command 互斥）
+    --dialect <方言>          外层方言：posix | fish | csh | powershell | cmd | raw
+    --interpreter <解释器>    默认解释器
+    --login <模式>            登录模式：disabled | login | inherit
+    --privilege <方式>        提权策略：none | sudo | su | doas | auto
+    --priv-password-ref <s/i> 提权密码凭据引用
+    --tag <t,...>             标签列表（update 传空字符串清空）
+    --desc <描述>             备注说明
+
+  示例：
+    xops hosts profile add prod --identity ops --privilege sudo --tag prod
+    xops hosts profile update prod --jump bastion
+
+cli.help.config.import: |
+  将 OpenSSH 配置文件或 CSV 主机清单导入或声明式同步到资产目录。
+
+  用法：
+    xops config import [<文件>] [选项]
+
+  选项：
+    --format <格式>           openssh | csv（省略时按文件名与内容自动识别）
+    --file <路径>             输入文件路径（与位置 <文件> 等价；'-' 表示标准输入）
+    --stdin                   从标准输入读取导入内容
+    --plan                    只读预览变更计划与冲突，不写入磁盘
+    --dry-run                 试运行导入流程但不落盘
+    --sync                    声明式幂等同步（更新同源受管资产，保留手工修改）
+    --prune                   配合 --sync 安全清理源中已移除的同源资产
+    --follow-includes         展开本地 OpenSSH 配置中的 Include 指令
+    --sync-source <键>        覆盖同步作用域标识键
+    --source-name <名称>      覆盖报告中的逻辑来源名称
+    --expected-revision <rev> 预期配置版本（并发冲突检测）
+    --symlink-policy <策略>   reject（默认）| contained_relative | follow_operator_source
+
+  CSV 列说明（表头不区分大小写且顺序任意；详见 'xops config schema'）：
+    必填列：name (alias|id|node|node_id)、host (address|hostname)、user (username)
+    可选列：port (22)、key_path、cert_path、proxy_jump (jump)、aliases、tags、desc
+    多值项：key_path/cert_path/aliases/tags 用 ';' 分隔；无表头 4 列: alias,addr,port,user
+    禁止列：拒绝 password/passphrase/secret/token/private_key 等明文机密列。
+
+  示例：
+    xops config import ~/.ssh/config --plan
+    xops config import ~/.ssh/config --sync --follow-includes
+    xops config import inventory.csv --sync --prune
+
+cli.help.config.init: |
+  一步初始化 ~/.xops/config.yaml 与默认凭据库。
+  默认模式（--store auto）只读探测系统钥匙串（macOS / Windows / Linux Secret Service），
+  可用时优先使用 os_keychain，无桌面或不受支持环境自动回退为 offline（offline_aead）。
+  使用 offline_aead 时，交互模式会展示 passphrase 与 key_file 两种解锁方式的安全风险对比，
+  引导选择并直接完成离线凭据库初始化。
+
+  用法：
+    xops init        [--store auto|os_keychain|offline] [--unlock passphrase|key_file] [选项]
+    xops config init [--store auto|os_keychain|offline] [--unlock passphrase|key_file] [选项]
+
+  选项：
+    --store <模式>        默认凭据库：auto（默认）| os_keychain | offline
+    --unlock <模式>       离线解锁：passphrase | key_file（--json/非交互须指定 key_file）
+    --key-file <路径>     密钥文件路径（隐含 --unlock key_file；默认 ~/.xops/vault.key）
+    --force               覆盖已有 config.yaml（绝不破坏已有 vault.meta.json）
+    --json                以结构化 JSON 输出结果
+
+  示例：
+    xops init
+    xops init --store os_keychain
+    xops init --store offline --unlock passphrase
+    xops init --store offline --unlock key_file --json
+    xops config init --store offline --key-file ~/.xops/vault.key --force
+
+cli.help.config.formats: |
+  离线列出当前支持导入的外部配置文件格式。
+
+  用法：
+    xops config formats [--json]
+
+cli.help.config.schema: |
+  离线查看 'xops config import' 支持的字段名、别名、分隔规则与最小示例。
+
+  用法：
+    xops config schema [--format csv|openssh] [--json]
+
+  选项：
+    --format <格式>       待查看格式：csv（默认）| openssh
+    --json                以结构化机器可读 JSON 描述符输出
+
+  示例：
+    xops config schema
+    xops config schema --format csv --json
+    xops config schema --format openssh
+
+cli.help.vault.lifecycle: |
+  查看、初始化额外自定义的离线凭据库、加解锁或体检加密凭据库。
+  首次初始化 config.yaml 与默认凭据库请直接运行 'xops init'。
+
+  用法：
+    xops creds status [--store <store>]
+    xops creds init   [--store <store>]
+    xops creds unlock [--store <store>]
+    xops creds lock   [--store <store>]
+    xops creds doctor [--skip-probe]
+
+  示例：
+    xops creds status
+    xops creds init --store corp_offline
+    xops creds doctor
+
+cli.help.vault.enroll_key: |
+  录入加密 SSH 私钥并交互式安全存入其解密口令。
+
+  用法：
+    xops creds enroll-key --id <identity_id> --user <u> --key-path <路径> [选项]
+
+  选项：
+    --id, --identity-id <id>  目标身份 ID（必填）
+    --user <u>                SSH 登录用户名（必填）
+    --key, --key-path <路径>  本地加密私钥文件路径（必填）
+    --store <store>           目标凭据库存储名（默认使用当前生效的 default_store）
+    --cert, --cert-path <p>   关联 SSH 证书路径（可选，可重复）
+    --fingerprint <fp>        预期公钥指纹校验（可选）
+    --replace                 允许覆盖已有同名身份
+    --desc <描述> / --tag <t> 备注与标签
+
+  示例：
+    xops creds enroll-key --id ops-key --user deploy --key-path ~/.ssh/id_ed25519
+
+cli.help.vault.enroll_password: |
+  交互式录入 SSH 登录密码（零明文命令行参数）并绑定到身份。
+
+  用法：
+    xops creds enroll-password --id <identity_id> --user <u> [--store <s> | --ref <s/i>]
+
+  选项：
+    --id, --identity-id <id>  目标身份 ID（必填）
+    --user <u>                SSH 登录用户名（必填）
+    --store <store>           自动生成引用并存入指定存储（省略时使用当前默认凭据库；与 --ref 互斥）
+    --ref <store/item>        显式指定凭据引用路径（与 --store 互斥）
+    --replace                 允许覆盖已有同名身份
+
+  示例：
+    xops creds enroll-password --id ops-pw --user deploy
+    xops creds enroll-password --id ops-pw --user deploy --store os_keychain
+
+cli.help.vault.set_node_privilege: |
+  交互式录入提权密码（sudo/su/doas）并原子绑定到目标节点。
+
+  用法：
+    xops creds set-node-privilege --node <节点ID|别名> [--store <s> | --ref <s/i>]
+
+  示例：
+    xops creds set-node-privilege --node ubuntu
+    xops creds set-node-privilege --node ubuntu --store os_keychain
+
+cli.help.vault.rotate: |
+  交互式录入新机密值并原子轮换资产配置中对旧凭据的全部引用。
+
+  用法：
+    xops creds rotate <旧store/item> (--store <s> | --new-ref <store/item>)
+
+  示例：
+    xops creds rotate offline/old-pw --store offline
+
+cli.help.vault.migrate: |
+  在已配置的凭据存储间批量迁移资产引用的凭据，无需重新输入明文密码。
+
+  用法：
+    xops creds migrate --from <源存储> --to <目标存储> [选项]
+
+  选项：
+    --from <存储名>            源凭据存储名（必填）
+    --to <存储名>              目标凭据存储名（必填）
+    --delete-source            提交后经零引用核验安全删除源存储旧条目
+    --set-default              提交后将 vault.default_store 更新为目标存储
+    --dry-run                  仅预览迁移计划，不解锁凭据库也不修改配置
+    --expected-revision <rev>  并发冲突检测（乐观锁）预期版本
+
+  示例：
+    xops creds migrate --from offline --to os_keychain --dry-run
+    xops creds migrate --from offline --to os_keychain --delete-source --set-default
+
+cli.help.vault.mfa: |
+  为 SSH 登录身份登记 TOTP 密钥或交互质询自动应答规则。
+
+  用法：
+    xops creds enroll-totp      <identity> [--store <s> | --ref <s/i>] [选项]
+    xops creds enroll-challenge <identity> --rule-kind <类型> --pattern <正则> [选项]
+
+  示例：
+    xops creds enroll-totp ops --issuer corp
+    xops creds enroll-challenge ops --rule-kind login_password --pattern "Password:"
+
+cli.help.vault.secrets: |
+  查询凭据引用、删除孤儿凭据或批量安全回收未引用凭据。
+
+  用法：
+    xops creds refs   <store>/<item>
+    xops creds delete <store>/<item>
+    xops creds gc     <store>/<item> [<store>/<item>...]
+
+  示例：
+    xops creds refs offline/sudo-pw
+    xops creds delete offline/unused-item
+
+cli.help.vault.maint: |
+  离线凭据库体检、密钥重包、全量重加密、克隆备份、恢复与清理。
+
+  用法：
+    xops creds inspect   [--store <s>]
+    xops creds rewrap    [--store <s>] [--mode passphrase|key_file] [--key-file <路径>]
+    xops creds reencrypt [--store <s>] [--dry-run] [--expected-generation N]
+    xops creds clone     --dest <目录> [--store <s>] [--overwrite]
+    xops creds restore   --src <目录>  [--store <s>] [--force]
+    xops creds prune     [--store <s>] [--dry-run]
+
+  示例：
+    xops creds inspect
+    xops creds rewrap --mode key_file --key-file ~/.xops/vault.key
+    xops creds clone --dest /tmp/vault-backup

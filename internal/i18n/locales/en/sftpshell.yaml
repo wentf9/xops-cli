@@ -1,0 +1,231 @@
+# XOps v2 Canonical English Message Catalog (sftpshell, mcpcmd, muxdaemon)
+# Canonical English source for RootKeys() entries in this file (loaded via embedded localeFiles).
+
+# ---- SFTP Shell Sentinels, Config & Syntax Errors ----
+sftpshell.err.nil_context: "sftpshell: context must not be nil"
+sftpshell.err.invalid_config: "sftpshell: invalid SFTP Shell configuration"
+sftpshell.err.not_initialized: "sftpshell: Shell is not initialized"
+sftpshell.err.command_canceled: "sftpshell: current command was canceled"
+sftpshell.err.syntax: "sftpshell: invalid command syntax"
+sftpshell.err.config_nil_engine: "Engine must not be nil"
+sftpshell.err.config_nil_std_streams: "Stdout and Stderr must not be nil"
+sftpshell.err.config_target_xor: "Target and TargetSpec are mutually exclusive and one is required"
+sftpshell.err.config_target_conflict: "pre-resolved Target is invalid or cannot be combined with CLIOptions"
+sftpshell.err.config_invalid_field: "invalid {field}"
+sftpshell.err.config_scoped_symlink: "SymlinkFollowOperatorSource is forbidden in ScopedLocalOnly mode"
+sftpshell.err.config_timeout_positive: "CommandTimeout must be positive"
+sftpshell.err.config_stream_buf_neg: "StreamBuffer must not be negative"
+sftpshell.err.config_default_local_dir: "failed to initialize default local directory"
+sftpshell.err.initial_remote_not_dir: "initial remote path {path} is not a directory ({type})"
+sftpshell.err.unclosed_quote: "unclosed quote or dangling escape"
+sftpshell.err.empty_remote_path: "remote path must not be empty"
+sftpshell.err.empty_local_path: "local path must not be empty"
+sftpshell.err.disallowed_local_prefix: "local path {path} uses a forbidden UNC, device namespace, or root-relative backslash prefix"
+sftpshell.err.disallowed_drive_rel: "local path {path} is a forbidden drive-relative path"
+sftpshell.err.disallowed_posix_backslash: "POSIX absolute path {path} must not contain backslashes"
+sftpshell.err.local_rel_escape: "cannot traverse '..' above relative local directory {dir}"
+sftpshell.err.scoped_abs_forbidden: "absolute local path {path} is forbidden in ScopedLocalOnly mode"
+sftpshell.err.scoped_escape: "local path cannot traverse '..' outside sandbox root"
+sftpshell.err.invalid_local_component: "invalid local path component {component}"
+sftpshell.err.scoped_upload_root: "ScopedLocalOnly upload source cannot be sandbox root '.'"
+sftpshell.err.invalid_download_dest: "invalid download destination path"
+sftpshell.err.cannot_infer_local_name: "cannot infer local filename from remote path {path}; specify destination explicitly"
+sftpshell.err.empty_perm: "permission must not be empty"
+sftpshell.err.invalid_perm: "invalid octal permission {value} (must be in 0001..0777)"
+sftpshell.err.empty_timestamp: "timestamp must not be empty"
+sftpshell.err.invalid_timestamp: "cannot parse timestamp {value} (supports RFC3339, YYYY-MM-DDTHH:MM:SS, or Unix seconds)"
+sftpshell.err.timestamp_out_of_range: "timestamp {value} is outside RFC3339 year range [1,9999]"
+sftpshell.err.line_too_long: "command line exceeds maximum length of {max} bytes (line discarded)"
+sftpshell.err.unknown_command: "unknown command {cmd} (type 'help' for available commands)"
+sftpshell.err.no_args_allowed: "{cmd} accepts no arguments"
+sftpshell.err.usage: "usage: {usage}"
+sftpshell.err.remote_not_dir: "remote path {path} is not a directory ({type})"
+sftpshell.err.local_not_dir: "local path {path} is not a directory or does not exist"
+sftpshell.err.localfs_unavailable: "LocalFS is not configured; cannot list local directory"
+sftpshell.err.unknown_option: "{cmd}: unknown option {option}"
+sftpshell.err.unknown_help_topic: "unknown help topic {topic}"
+sftpshell.err.mkdir_missing_mode: "mkdir -m requires a permission argument"
+sftpshell.err.paste_too_large: "bracketed paste exceeds maximum length ({max} bytes)"
+sftpshell.err.glob_limit_exceeded: "glob pattern {pattern} matched more than {max} entries"
+sftpshell.err.glob_no_match: "glob pattern {pattern} matched no entries"
+sftpshell.err.glob_invalid_pattern: "invalid glob pattern {pattern}"
+sftpshell.err.overwrite_aborted: "overwrite of {path} canceled"
+sftpshell.err.overwrite_non_interactive: "destination {path} already exists; use -f to overwrite in non-interactive mode"
+sftpshell.err.local_exec_empty: "local command cannot be empty"
+sftpshell.err.remote_exec_empty: "remote command cannot be empty"
+sftpshell.err.remote_exec_not_started: "remote command did not start ({phase}: {code})"
+sftpshell.err.remote_exec_exit_code: "remote command exited with status {code}"
+sftpshell.err.remote_exec_signal: "remote command terminated by signal {signal}"
+sftpshell.err.local_exec_exit_code: "local command exited with status {code}"
+sftpshell.err.local_exec_signal: "local command terminated by signal {signal}"
+sftpshell.err.conflicting_flags: "{cmd}: conflicting flags -f/--force and -n/--no-clobber"
+sftpshell.err.glob_depth_exceeded: "glob pattern {pattern} exceeds maximum depth ({max})"
+sftpshell.err.glob_dir_limit_exceeded: "glob pattern {pattern} exceeded maximum directory listing limit ({max})"
+sftpshell.err.glob_multiple_cd: "glob pattern {pattern} matched {count} paths; cd/lcd requires a single match"
+sftpshell.err.multi_source_dest_not_dir: "destination {path} must be an existing directory for multiple sources"
+sftpshell.err.remove_dir_requires_r: "remote path {path} is a directory (use 'rm -r' or 'rmdir')"
+sftpshell.err.remove_non_interactive: "refusing to remove {path} without -f in non-interactive mode"
+sftpshell.err.local_shell_requires_tty: "lshell requires an interactive TTY"
+sftpshell.err.local_shell_forbidden_scoped: "lshell is forbidden in ScopedLocalOnly mode"
+sftpshell.err.local_not_found: "local path {path} does not exist"
+sftpshell.err.disconnected: "remote SFTP session disconnected"
+sftpshell.err.scoped_localfs_required: "LocalFS does not support root-anchored sandbox operations required by ScopedLocalOnly mode"
+sftpshell.err.local_remove_dir_requires_r: "local path {path} is a directory (use 'lrm -r')"
+sftpshell.err.unknown_set_option: "set: unknown option {option} (supported: symlink-policy)"
+sftpshell.err.invalid_symlink_policy: "{cmd}: invalid symlink policy {value} (expected: {allowed})"
+sftpshell.err.missing_option_value: "{cmd}: option {option} requires a value"
+
+# ---- SFTP Shell Interactive Messages, Output & Help (UI-only) ----
+sftpshell.msg.canceled: "command canceled (returned to prompt)"
+sftpshell.msg.timeout: "command timed out (returned to prompt)"
+sftpshell.msg.low_remote_space: "warning: remote filesystem at {path} has {avail} available, less than upload size {needed}; continuing"
+sftpshell.msg.remote_is_dir_hint: "{err} (hint: use 'rm -r' or 'rmdir' for directories)"
+sftpshell.msg.symlink_rejected_hint: "{err} (hint: adjust policy via 'get --symlink-policy <skip|follow|contained_relative>', 'put --symlink-policy <skip|follow_operator_source>', or 'set symlink-policy <mode>')"
+sftpshell.msg.outcome_unknown: "CRITICAL OutcomeUnknown — DO NOT retry blindly: {err}"
+sftpshell.msg.history_load_warn: "warning: could not load command history: {err}"
+sftpshell.msg.history_save_warn: "warning: could not save command history: {err}"
+sftpshell.prompt.confirm_overwrite: "Overwrite {path}? [y/N]: "
+sftpshell.prompt.confirm_overwrite_multi: "Overwrite {path}? [y]overwrite / [n]skip / [a]all / [s]skip all / [q]abort: "
+sftpshell.prompt.confirm_remove: "Remove {path}? [y/N]: "
+sftpshell.prompt.confirm_remove_local: "Remove local {path}? [y/N]: "
+sftpshell.lineedit.completing: "completing…"
+sftpshell.lineedit.no_completions: "no completions"
+sftpshell.lineedit.complete_failed: "completion failed: {reason}"
+sftpshell.lineedit.page_footer: "Page {page}/{totalPages} ({count} items)"
+sftpshell.lineedit.page_footer_compact: "{page}/{totalPages} · {count}"
+sftpshell.lineedit.history_search: "history search: {query}"
+sftpshell.lineedit.history_no_match: "(no match)"
+sftpshell.lineedit.history_match_count: "({selected}/{total})"
+sftpshell.lineedit.history_empty: "(no history)"
+sftpshell.lineedit.history_footer: "Page {page}/{totalPages} ({count} items) · ↑/↓/Ctrl+R select · Enter edit · Ctrl+G cancel"
+sftpshell.output.stat: |-
+  Path: {path}
+  Type: {type}
+  Mode: {mode} ({perm})
+  Size: {size}
+  ModTime: {mtime}
+  Anchor: {anchor}
+sftpshell.output.uploaded: "uploaded {src} -> {dest} ({files} files, {bytes})"
+sftpshell.output.downloaded: "downloaded {src} -> {dest} ({files} files, {bytes})"
+sftpshell.output.copied: "copied {src} -> {dest} ({bytes})"
+sftpshell.output.copied_tree: "copied {src} -> {dest} ({files} files, {bytes})"
+sftpshell.output.removed_tree: "removed {path} ({count} items)"
+sftpshell.output.skipped: "skipped {path}"
+sftpshell.output.skipped_exists: "skipped {path} (already exists)"
+sftpshell.output.symlinks_skipped: "skipped {count} symlink(s)"
+sftpshell.output.set_option: "{key} = {value}"
+sftpshell.output.local_mkdir: "created local directory {path}"
+sftpshell.output.local_removed: "removed local {path} ({count} items)"
+sftpshell.output.local_copied: "copied local {src} -> {dest} ({count} items)"
+sftpshell.output.local_moved: "moved local {src} -> {dest}"
+sftpshell.output.wrote: "wrote {path} ({bytes})"
+sftpshell.output.progress: "sftp: progress [{stage}] {transferred}/{total}"
+
+sftpshell.help.summary: |
+  SFTP Shell Commands:
+    Navigation:
+      pwd                                      Print remote working directory
+      cd [remote-path|glob]                    Change remote working directory (default: initial remote dir)
+      ls [-l] [-a] [-h] [-1] [remote|glob]...  List remote file(s) or directory contents
+      ll [-a] [-h] [remote|glob]...            Long-format remote listing (alias for ls -la)
+      glob <pattern>...                        Expand remote multi-level wildcard patterns (max 1000 matches)
+      lpwd                                     Print local working directory
+      lcd <local-path|glob>                    Change local working directory
+      lls [-l] [-a] [-h] [-1] [local|glob]...  List local file(s) or directory contents
+      lll [-a] [-h] [local|glob]...            Long-format local listing (alias for lls -la)
+
+    Transfer & Atomic File Operations:
+      put [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <local|glob>... [remote-path]   Upload local file(s)/dir(s) to remote
+      get [-r] [-f|-n] [--resume] [-p] [-L|--symlink-policy <mode>] <remote|glob>... [local-path]   Download remote file(s)/dir(s) to local
+      cp [-r] [-f|-n] [-p] <src|glob>... <dst>                         Copy remote file(s)/dir(s)
+      cat <remote-path>                                                Read remote file contents
+      write [-f|-n] [-p] <remote-path> <content>                       Atomically write text to remote file
+      mv [-f|-n] <old|glob>... <new-path>                              Atomically rename/move remote path(s) (alias: rename)
+      mkdir [-p] [-m <octal>] <remote-path>                            Create remote directory (and parents)
+      rm [-r] [-f] <remote-path|glob>...                               Remove remote file(s)/dir(s) ([y/N] unless -f)
+      rmdir <remote-path>                                              Remove empty remote directory
+
+    Local File Operations & Shell Execution:
+      lmkdir [-p] [-m <octal>] <dir>                                   Create local directory
+      lrm [-r] [-f] <path|glob>...                                     Remove local file(s)/dir(s) ([y/N] unless -f)
+      lcp [-r] [-f|-n] <src|glob>... <dst>                             Copy local file(s)/dir(s)
+      lmv [-f|-n] <src|glob>... <dst>                                  Move local file(s)/dir(s)
+      lshell                                                           Open gated interactive local shell (TTY only)
+      ! <cmd> / lexec <cmd>                                            Execute gated streaming local shell command
+      shell                                                            Open supervised interactive remote SSH shell
+      exec <cmd>                                                       Run remote command in current cd dir (TTY in interactive mode)
+
+    Metadata & Inspection:
+      chmod <octal-mode> <remote-path>                                 Change remote file permissions (0001..0777)
+      chtimes <mtime> <remote-path>                                    Update remote atime/mtime (or <atime> <mtime> <path>)
+      stat [-L] <remote-path>                                          Inspect remote file metadata & consistency identity (follows symlinks)
+      lstat <remote-path>                                              Inspect remote metadata without following symlinks
+      realpath <remote-path>                                           Resolve canonical remote path
+      readlink <remote-path>                                           Read remote symlink target
+
+    Control:
+      set [symlink-policy <mode>]              Inspect or update session options (reject|skip|follow|contained_relative|follow_operator_source)
+      help [command]                           Show help
+      exit / quit / bye                        Close SFTP shell
+
+sftpshell.help.put: "put [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] [-L|--symlink-policy <mode>] <local-path|glob>... [remote-path]: upload file(s)/dir(s) (auto-detects directories; auto-joins existing target dir; includes StatVFS space check and progress; -L sets follow_operator_source for single files)"
+sftpshell.help.get: "get [-r] [-n|--no-clobber] [-f|--force] [--resume] [-p|--preserve] [-L|--symlink-policy <mode>] <remote-path|glob>... [local-path]: download file(s)/dir(s) into local destination (auto-detects directories; -L follows remote symlinks)"
+sftpshell.help.set: "set [symlink-policy <reject|skip|follow|contained_relative|follow_operator_source>]: inspect or update session options"
+sftpshell.help.cp: "cp [-r|--recursive] [-f|--force] [-n|--no-clobber] [-p|--preserve] <src|glob>... <dst>: copy remote file(s) or directories (auto-detects directories; auto-joins existing target dir)"
+sftpshell.help.ll: "ll [-a] [-h] [remote-path|glob]...: long-format remote listing (alias for ls -la)"
+sftpshell.help.lll: "lll [-a] [-h] [local-path|glob]...: long-format local listing (alias for lls -la)"
+sftpshell.help.rm: "rm [-r|-R|--recursive] [-f|--force] <remote-path|glob>...: remove remote files or directories (prompts [y/N] unless -f)"
+sftpshell.help.glob: "glob <pattern>...: expand multi-level remote wildcard pattern(s) (max 1000 matches, depth 16, 256 dirs)"
+sftpshell.help.local_ops: "lmkdir [-p] [-m <octal>] <dir> | lrm [-r] [-f] <path|glob>... | lcp [-r] [-f|-n] <src|glob>... <dst> | lmv [-f|-n] <src|glob>... <dst>: gated local filesystem operations (lcp auto-detects directories; lcp/lmv auto-join existing target dir)"
+sftpshell.help.local_exec: "! <command> | lexec <command>: execute a gated real-time streaming local shell command in the current local working directory"
+sftpshell.help.lshell: "lshell: open a gated interactive local shell in the current local working directory (TTY only)"
+sftpshell.help.shell: "shell: open a supervised interactive remote SSH shell on the current target"
+sftpshell.help.exec: "exec <command>: run a remote command in the current remote directory (inherits privilege; allocates PTY in interactive mode)"
+sftpshell.help.mv: "mv [-n|--no-clobber] [-f|--force] <old-path|glob>... <new-path>: atomic SFTP v3 posix-rename@openssh.com (auto-joins existing target dir)"
+sftpshell.help.chmod: "chmod <octal-mode> <remote-path>: set POSIX permission bits in 0001..0777"
+sftpshell.help.chtimes: "chtimes <mtime> <remote-path> | chtimes <atime> <mtime> <remote-path>: set RFC3339 or Unix epoch timestamps"
+sftpshell.help.write: "write [-f|--force] [-n|--no-clobber] [-p|--parents] <remote-path> <text>: atomically write UTF-8 text to remote file"
+sftpshell.help.stat: "stat [-L|--follow] <remote-path>: inspect remote file metadata & consistency identity (follows symlinks by default)"
+sftpshell.help.lstat: "lstat <remote-path>: inspect remote file metadata & consistency identity without following symlinks (pass -L to follow)"
+sftpshell.help.generic: "command {cmd}: run 'help' to see full command reference"
+
+# ---- MCP Daemon Entry Errors ----
+mcpcmd.err.nil_context: "mcpcmd: context must not be nil"
+mcpcmd.err.invalid_config: "mcpcmd: invalid MCP entry configuration"
+mcpcmd.err.invalid_transport: "mcpcmd: unsupported MCP transport mode"
+mcpcmd.err.invalid_transport_value: "unsupported transport {value} (only stdio or http is supported)"
+mcpcmd.err.create_server_failed: "create mcp server failed"
+mcpcmd.err.nil_server: "ServerFactory returned nil MCPServerContract"
+mcpcmd.err.prepare_failed: "mcp server prepare failed"
+mcpcmd.err.no_engine_or_factory: "Engine and ServerFactory cannot both be nil"
+mcpcmd.err.shutdown_timeout_positive: "ShutdownTimeout must be positive"
+mcpcmd.err.stdio_nil_streams: "stdio transport requires non-nil Stdin and Stdout"
+mcpcmd.err.stdio_forbids_listener: "stdio transport does not allow an HTTP Listener"
+mcpcmd.err.http_missing_endpoint: "http transport requires ListenAddr or Listener"
+mcpcmd.err.token_sources_exclusive: "MCP bearer token sources (token_ref, token_file, token_env) are mutually exclusive"
+mcpcmd.err.invalid_field: "invalid MCP configuration field {field}"
+
+# ---- ControlMaster Mux Daemon Entry Errors ----
+muxdaemon.err.nil_context: "muxdaemon: context must not be nil"
+muxdaemon.err.invalid_config: "muxdaemon: invalid muxdaemon configuration"
+muxdaemon.err.nil_client: "Client must not be nil"
+muxdaemon.err.nil_backend: "backend must not be nil"
+muxdaemon.err.missing_target: "TargetSpec or Target must be specified"
+muxdaemon.err.invalid_forward: "Forwards[{index}] is invalid"
+muxdaemon.err.shutdown_timeout_positive: "ShutdownTimeout must be positive"
+muxdaemon.err.invalid_socket_path: "invalid SocketPath"
+muxdaemon.err.invalid_control_path: "invalid ControlPath"
+muxdaemon.err.invalid_cli_opts: "CLIOptions validation failed"
+muxdaemon.err.nil_done_chan: "{source}.Done() returned nil"
+muxdaemon.err.stop_forward_failed: "stop forward {addr} failed"
+muxdaemon.err.stop_master_failed: "stop control master {socket} failed"
+muxdaemon.err.handshake_failed: "detached mux handshake failed"
+muxdaemon.err.handshake_version: "unsupported detached mux handshake version {version}"
+muxdaemon.err.handshake_decode: "failed to decode detached mux handshake payload"
+muxdaemon.err.handshake_encode: "failed to encode detached mux handshake payload"
+muxdaemon.err.handshake_payload_limit: "detached mux handshake payload exceeds limit of {max} bytes"
+muxdaemon.err.detach_failed: "failed to detach mux daemon from controlling terminal"
+muxdaemon.err.no_work: "detached mux daemon has no active control master, forwards, or remote command"
+
+# --- transfer-ux ---
+sftpshell.msg.remote_not_found: "{path}: remote path does not exist"

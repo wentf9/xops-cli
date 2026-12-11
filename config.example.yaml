@@ -1,0 +1,342 @@
+# =============================================================================
+# XOps 示例配置文件（Schema version: 2） / Example Configuration (Schema version: 2)
+# 默认路径: ~/.xops/config.yaml（可通过环境变量 XOPS_HOME 覆写根目录）
+# 严格校验未知字段，仅保存 { store, item } 凭据引用，禁止明文密码。
+# 极简入门模板: config.minimal.yaml
+# 完整字段参考: docs/reference/config.md (ZH) | docs/en/reference/config.md (EN)
+# =============================================================================
+version: 2
+revision: 1
+
+# =============================================================================
+# vault — 多后端凭据路由
+# 支持 os_keychain | offline_aead | external_helper | none
+# 未配置 vault.stores 时，运行期自动挂载 os_keychain + offline（系统钥匙串可用时默认 os_keychain，无头/锁态/不支持平台自动回退 offline）。
+# 首次使用前须先运行 `xops init` 显式初始化配置与默认凭据库（缺失 config.yaml 时业务命令默认以 not_configured 失败关闭；桌面优先 os_keychain，无头自动回退 offline）。
+# 通过 `xops creds enroll-password` / `xops creds enroll-key`（或使用自定义离线库时 `xops creds init`）管理机密。
+# =============================================================================
+vault:
+  default_store: os_keychain
+  remember_prompted: ask          # always | ask（CLI 默认）| never（MCP/非 TTY/BatchMode 强制）
+  stores:
+    os_keychain:
+      kind: os_keychain
+    offline:
+      kind: offline_aead
+      path: ~/.xops/vault
+      unlock: passphrase          # passphrase（默认）| key_file
+      unlock_idle_ttl: 15m        # 空闲自动锁库 TTL（默认 15m；MCP key_file 默认 5m；须为正时长）
+      prompt_timeout: 2m          # 交互口令输入超时（默认 2m）
+      unlock_timeout: 30s         # 解锁操作超时（默认 30s）
+    offline_ci:
+      kind: offline_aead
+      path: ~/.xops/vault-ci
+      unlock: key_file            # 无头/自动化密钥文件解锁（HKDF-SHA-256）
+      key_file: ~/.xops/vault.key # 仅 unlock: key_file 时允许且必填（禁落入 MCP 沙箱目录内）
+      read_only: true             # 只读保护：阻断写入与删除操作
+      non_interactive: true
+      unlock_idle_ttl: 5m
+    corp_helper:
+      kind: external_helper
+      command: /usr/local/bin/xops-secret-helper
+      args: ["--env", "prod"]
+      timeout: 15s
+      read_only: false
+    # none:
+    #   kind: none
+
+# =============================================================================
+# policy — 安全策略配置档与 Fail-Closed 护栏
+# =============================================================================
+policy:
+  cli_default: direct_operator    # direct_operator（CLI 默认）| strict | strict_operator | strict_agent
+  mcp_default: strict_agent       # strict_agent（MCP 默认）
+  guardrail:
+    approval_threshold: moderate  # safe | moderate（默认）| dangerous
+    audit_log: ~/.xops/audit.jsonl
+    audit_command_mode: redacted  # redacted（默认，脱敏内联凭据）| full（完整命令，仍隔离 Vault/提权口令）| off（仅存 command_digest）
+    approval_ttl: 5m              # 有效范围 (0, 24h]（默认 5m）
+    protected_paths:              # 省略时默认 ["/etc/**", "C:/Windows/**"]；显式写 [] 可清空默认受保护路径
+      - "/etc/**"
+      - "C:/Windows/**"
+    blocked_patterns:             # OS 无关 UTF-8 Glob 命令黑名单（默认空；全配置档命中即不可审批拒绝）
+      - "rm -rf /*"
+      - "*mkfs.*"
+      - "curl* | sh"
+    node_overrides:
+      "prod-*":
+        approval_threshold: safe
+        decision_floor: need_approval # allow | need_approval | deny
+      "staging-*": moderate           # 标量简写，等价于仅设置 approval_threshold
+
+# =============================================================================
+# execution — 顶层全局默认执行环境（7 级继承链 Global 槽位）
+# 优先级: CLI > Playbook step > Playbook settings > Node > Profiles > Global > server
+# 强烈建议顶层保持 server + inherit（跨 Linux/macOS/Windows/Alpine/网络设备通用），
+# 仅在特定节点或 Profile 上按需覆盖为 posix + bash/sh。
+# =============================================================================
+execution:
+  interpreter: server             # server（内置默认）| sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+  login: inherit                  # inherit（server 必填）| disabled | login
+  # launch_dialect: posix         # 显式指定解释器时配置: posix | fish | csh | powershell | cmd | raw
+
+# =============================================================================
+# mcp — 持久化 MCP Server 运行与 HTTP Bearer Token 鉴权配置
+# 优先级: CLI flags > config.yaml mcp > 内置默认值
+# 严禁明文 token 字段；auth 仅允许 token_ref / token_file / token_env 严格三选一。
+# =============================================================================
+mcp:
+  transport: http                 # stdio（内置默认）| http（下例展示 Streamable HTTP 配置）
+  listen: 127.0.0.1:8080          # --transport=http 默认回环监听地址
+  # public_url: https://mcp.example.com
+  enabled_tools:                  # 默认 core（6 个无头核心工具，gui 默认关闭）；可填 core | all | 单工具名（如 [core, gui] 或 [nodes, terminal_exec, file]）
+    - core
+  transfer_root: ~/.xops/transfers  # 内置默认 $XOPS_HOME/transfers（沙箱隔离且禁止跟随符号链接）
+  artifact_root: ~/.xops/artifacts  # 内置默认 $XOPS_HOME/artifacts
+  allow_non_loopback: false
+  allowed_origins:
+    - "http://127.0.0.1:8080"
+  allowed_hosts:
+    - "127.0.0.1:8080"
+  header_timeout: 10s
+  shutdown_timeout: 5s
+  max_sessions: 64
+  max_tracked_handles: 256
+  max_auth_concurrency: 64
+  max_message_bytes: 4194304
+  http_chunk_size: 1048576
+  prune_superseded_journals: true # 内置默认 true（启动恢复时自动清理已被新世代取代的旧 WAL）
+  fail_on_corrupt_journal: false
+  auth:
+    token_ref:                    # 推荐：引用 Vault 条目（与 token_file / token_env 严格互斥）
+      store: offline
+      item: mcp-bearer-token
+    # token_file: ~/.xops/mcp.token   # 备选：句柄级 Owner-Only 权限校验文件（禁落 transfer_root/artifact_root 内）
+    # token_env: XOPS_MCP_TOKEN       # 备选：从进程环境变量读取
+
+# =============================================================================
+# dns — 顶层统一 DNS 解析配置
+# 优先级: CLI --dns-server > XOPS_DNS_SERVERS > config.yaml dns > 系统 DNS
+# =============================================================================
+dns:
+  servers:                        # 支持 UDP（默认 :53）、tcp://、tls://（DoT，可附 #sni）、https://（DoH）
+    - "10.0.0.53"
+    - "tls://1.1.1.1:853#cloudflare-dns.com"
+  routes:                         # 按域名后缀精准分流（最长标签后缀匹配，命中即权威失败关闭）
+    - domains:
+        - "corp.internal"
+      servers:
+        - "10.10.0.53:53"
+  search_domains:                 # 仅作用于单标签主机名的 A/AAAA 拨号解析
+    - corp.internal
+  timeout: 3s                     # 单次 DNS 查询超时，范围 [100ms, 30s]（内置默认 3s）
+  fallback_to_system: true        # 全局 servers 均未命中时是否回退系统 DNS（内置默认 true）
+  trust_ad: false                 # 是否采信 AD=1 用于 SSHFP（内置默认 false；仅限 tls:///https:// 或回环）
+
+# =============================================================================
+# adhoc_rules — 顶层只读临时主机自动路由规则
+# 仅对 CLI 临时目标生效；托管节点不受影响；MCP 模式物理禁用。
+# =============================================================================
+adhoc_rules:
+  - name: corp-vpc-net
+    cidrs:
+      - "10.20.0.0/16"
+      - "fd00:20::/48"
+    domains:
+      - "prod.internal"
+    profile: prod-bastion
+
+# =============================================================================
+# options — 顶层全局 OpenSSH 选项层（支持完整 52 项 OpenSSH 选项）
+# 选项合并优先级: CLI > 节点 > Profiles（按顺序）> 全局 > 内置默认
+# 注: ~/.ssh/config 仅经 `xops config import` 离线导入，运行期零隐式读取。
+# =============================================================================
+options:
+  address_family: any             # any（默认）| inet | inet6
+  connect_timeout: 15s            # 内置默认 15s（交互提示期间自动暂停计时；设 0s 可关闭）
+  server_alive_interval: 30s      # 内置默认 30s（设 0s 可关闭应用层保活）
+  server_alive_count_max: 3       # 内置默认 3（30s × 3 = 90s 死链探测）
+  tcp_keep_alive: true
+  strict_host_key_checking: ask   # yes | ask（默认）| accept-new | no
+  hash_known_hosts: false
+  verify_host_key_dns: no         # no（默认）| yes | ask
+  pubkey_authentication: true
+  password_authentication: true
+  kbd_interactive_authentication: true
+  identities_only: false
+  preferred_authentications:
+    - publickey
+    - keyboard-interactive
+    - password
+  forward_agent: false
+  gateway_ports: no               # no（默认）| yes | clientspecified
+  exit_on_forward_failure: false
+  clear_all_forwardings: false
+  stream_local_bind_unlink: false
+  stream_local_bind_mask: "0177"
+  request_tty: auto               # no | yes | force | auto（默认）
+  escape_char: "~"
+  session_type: default           # default（默认）| none | subsystem
+  stdin_null: false
+  fork_after_authentication: false
+  set_env:
+    - name: XOPS_ENV
+      value: production
+  control:                        # 内置默认 master: no；按需开启 auto 复用后台控制通道
+    master: auto                  # no（默认）| yes | auto | ask | autoask
+    path: "~/.xops/mux-%C"
+    persist: "10m"
+  # global_known_hosts_files:
+  #   state: set
+  #   items: ["/etc/ssh/ssh_known_hosts"]
+  # identity_agent: SSH_AUTH_SOCK # none | SSH_AUTH_SOCK | $ENV | /path/to/agent.sock
+  # local_forwards: ["127.0.0.1:8080 127.0.0.1:80"]
+  # remote_forwards: ["127.0.0.1:9000 127.0.0.1:9000"]
+  # dynamic_forwards: ["127.0.0.1:1080"]
+  # tunnel: no                    # no | point-to-point | ethernet | yes
+  # tunnel_device: "any:any"
+  # remote_command: "none"
+
+# =============================================================================
+# inventory — 结构化资产图（Host / Identity / Profile / Node）
+# =============================================================================
+inventory:
+  default_identity: id-agent      # 可选：节点与 profiles 均未指定 identity 时的静态兜底身份
+  known_stores:
+    - os_keychain
+    - offline
+    - offline_ci
+    - corp_helper
+
+  profiles:                       # 命名复用模板（Profile 间禁嵌套，物理无环）
+    base-corp:
+      identity: id-agent
+      execution:
+        launch_dialect: posix
+        interpreter: bash
+        login: disabled
+      options:
+        server_alive_interval: 20s
+      tags: [corp]
+      description: "Corporate baseline defaults"
+    prod-bastion:
+      proxy:
+        kind: jump
+        hops: [bastion]
+      tags: [prod]
+      description: "Production bastion routing profile"
+
+  hosts:
+    h-bastion:
+      address: bastion.example.com
+      port: 22
+      tags: [infra, bastion]
+      description: "Jump host for internal fleet"
+
+    h-web1:
+      address: 192.0.2.10
+      port: 22
+      aliases: [web1-ip, web1-primary]
+      tags: [prod, web]
+      description: "Production web 1"
+
+    h-db-primary:
+      address: 198.51.100.20
+      port: 2222
+      tags: [prod, database]
+      description: "Primary database host"
+
+  identities:
+    # 1. SSH Agent 认证（推荐用于 MCP 沙箱模式）
+    id-agent:
+      user: deploy
+      auth:
+        kind: agent
+
+    # 2. 私钥认证（若带口令，passphrase_ref 与 key_fingerprint 必须成对提供以校验密钥指纹）
+    id-key:
+      user: deploy
+      auth:
+        kind: private_key
+        key_paths: ["~/.ssh/id_ed25519"]
+        cert_paths: ["~/.ssh/id_ed25519-cert.pub"]
+        passphrase_ref:
+          store: offline
+          item: deploy-key-pass
+        key_fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+
+    # 3. 密码认证（引用 Vault 条目，零明文密码）
+    id-pass:
+      user: app
+      auth:
+        kind: password
+        password_ref:
+          store: offline
+          item: app-login-pass
+
+    # 4. 交互式密码认证（省略 password_ref，仅在交互终端惰性触发口令输入）
+    id-pass-prompt:
+      user: operator
+      auth:
+        kind: password
+
+    # 5. 组合多因素认证（Agent + Keyboard-Interactive TOTP）
+    id-mfa:
+      user: ops
+      auth:
+        kind: composite
+        methods:
+          - kind: agent
+          - kind: keyboard_interactive
+            rules:
+              - kind: totp
+                name: "authenticator-otp"
+                prompt_pattern: "(?i)verification code|otp"
+                totp_secret_ref:
+                  store: offline
+                  item: ops-totp
+
+  nodes:
+    bastion:
+      host: h-bastion
+      identity: id-agent
+      tags: [infra, bastion]
+      description: "Production bastion"
+
+    web-01:
+      host: h-web1
+      identity: id-key
+      profiles: [prod-bastion, base-corp] # 有序去重（上限 8），左侧优先级高于右侧
+      aliases: [prod-web-1]
+      tags: [prod, web]
+      proxy:
+        kind: jump
+        hops: [bastion]
+      execution:
+        launch_dialect: posix     # posix | fish | csh | powershell | cmd | raw
+        interpreter: bash         # server | sh | bash | zsh | fish | csh | tcsh | powershell | pwsh | cmd
+        login: disabled           # disabled | login | inherit
+      privilege:
+        method: sudo              # none | sudo | su | doas | auto
+        non_interactive: false
+      privilege_password_ref:
+        store: offline
+        item: web01-sudo
+      description: "Primary web server"
+
+    db-primary:
+      host: h-db-primary
+      identity: id-pass
+      tags: [prod, database]
+      proxy:
+        kind: jump
+        hops: [bastion]
+      execution:
+        launch_dialect: posix
+        interpreter: sh
+        login: disabled
+      privilege:
+        method: su
+        non_interactive: false
+        prompt_pattern: "(?i)password:" # 仅 su / doas 允许配置自定义提示正则
+      description: "Primary database node"
