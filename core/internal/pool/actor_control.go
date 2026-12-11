@@ -167,7 +167,7 @@ func (p *Pool) publishDialedInstance(inf *dialInflight, conn ports.TransportConn
 }
 func (p *Pool) grantDialWaiters(inf *dialInflight, inst *hopInstance) {
 	for _, w := range inf.waiters {
-		if w.tryGrant(inst, nil) {
+		if w.claimGrant() {
 			inst.activeLeases++
 			p.activeLeases.Add(1)
 			p.emitPoolEvent(poolEventInput{
@@ -175,6 +175,7 @@ func (p *Pool) grantDialWaiters(inf *dialInflight, inst *hopInstance) {
 				planDigest: inf.planDigest, hopDigest: algebraic.Some(inst.digest),
 				endpoint: algebraic.Some(inst.hopSpec.Endpoint()), generation: inst.epoch, activeLeases: inst.activeLeases,
 			})
+			w.deliverGrant(inst, nil)
 		}
 	}
 }

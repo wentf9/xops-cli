@@ -157,7 +157,7 @@ func (p *Pool) isReusableInstance(inst *hopInstance, parent *hopInstance, parent
 	return inst.parent == parent && inst.parentEpoch == parentEpoch
 }
 func (p *Pool) grantCachedInstance(w *acquireWaiter, inst *hopInstance, pdOpt algebraic.Option[plan.PlanDigest]) {
-	if !w.tryGrant(inst, nil) {
+	if !w.claimGrant() {
 		return
 	}
 	inst.activeLeases++
@@ -169,6 +169,7 @@ func (p *Pool) grantCachedInstance(w *acquireWaiter, inst *hopInstance, pdOpt al
 		planDigest: pdOpt, hopDigest: algebraic.Some(inst.digest),
 		endpoint: algebraic.Some(inst.hopSpec.Endpoint()), generation: inst.epoch, activeLeases: inst.activeLeases,
 	})
+	w.deliverGrant(inst, nil)
 }
 func (p *Pool) joinOrStartDial(req acquireMsg) {
 	if inf, exists := p.dialing[req.hopDigest]; exists {

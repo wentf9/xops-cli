@@ -112,11 +112,17 @@ type acquireWaiter struct {
 func newAcquireWaiter(tid security.TraceID, oid algebraic.Option[security.OperationID]) *acquireWaiter {
 	return &acquireWaiter{replyCh: make(chan acquireReply, 1), traceID: tid, opID: oid}
 }
+func (w *acquireWaiter) claimGrant() bool {
+	return w.state.CompareAndSwap(waiterWaiting, waiterGranted)
+}
+func (w *acquireWaiter) deliverGrant(inst *hopInstance, err error) {
+	w.replyCh <- acquireReply{inst: inst, err: err}
+}
 func (w *acquireWaiter) tryGrant(inst *hopInstance, err error) bool {
-	if !w.state.CompareAndSwap(waiterWaiting, waiterGranted) {
+	if !w.claimGrant() {
 		return false
 	}
-	w.replyCh <- acquireReply{inst: inst, err: err}
+	w.deliverGrant(inst, err)
 	return true
 }
 func (w *acquireWaiter) isWaiting() bool {

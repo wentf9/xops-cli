@@ -435,7 +435,9 @@ func TestActorDoneLateReplyConservesActiveLeases(t *testing.T) {
 func assertLateReplyDrainConservesLease(t *testing.T, haltBeforeClose, closePool bool, wantErr error) {
 	t.Helper()
 	p, _, _ := newTestPool(t, PoolConfig{})
-	if !closePool {
+	if closePool {
+		defer func() { _ = p.Close() }()
+	} else {
 		defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
 	}
 

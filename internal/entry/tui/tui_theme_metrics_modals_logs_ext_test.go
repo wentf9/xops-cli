@@ -26,27 +26,29 @@ import (
 type fullP4FakeEngine struct {
 	*fakeEngineClient
 
-	opMu             sync.Mutex
-	lockCalls        int
-	unlockKeyCalls   int
-	unlockPassSeen   [][]byte
-	unlockRawSlices  [][]byte
-	upsertReqs       []engine.UpsertManagedNodeBundleRequest
-	upsertErr        error
-	updateNodeReqs   []engine.NodeMutationRequest
-	deleteReqs       []engine.DeleteAssetRequest
-	probeTargets     []string
-	probeAllowAdHoc  bool
-	dockerTargets    []string
-	dockerAllowAdHoc bool
-	lastLogTarget    engine.LogTarget
-	vaultDoneCh      chan string
-	upsertDoneCh     chan string
-	deleteDoneCh     chan string
-	probeDoneCh      chan string
-	batchTagDoneCh   chan string
-	dockerListDoneCh chan string
-	logTargetCh      chan engine.LogTarget
+	opMu              sync.Mutex
+	lockCalls         int
+	unlockKeyCalls    int
+	unlockPassSeen    [][]byte
+	unlockRawSlices   [][]byte
+	upsertReqs        []engine.UpsertManagedNodeBundleRequest
+	upsertErr         error
+	updateNodeReqs    []engine.NodeMutationRequest
+	deleteReqs        []engine.DeleteAssetRequest
+	probeTargets      []string
+	probeAllowAdHoc   bool
+	dockerTargets     []string
+	dockerAllowAdHoc  bool
+	lastLogTarget     engine.LogTarget
+	vaultDoneCh       chan string
+	upsertDoneCh      chan string
+	deleteDoneCh      chan string
+	probeDoneCh       chan string
+	batchTagDoneCh    chan string
+	dockerListDoneCh  chan string
+	dockerReleaseCh   chan struct{}
+	dockerReleaseOnce sync.Once
+	logTargetCh       chan engine.LogTarget
 }
 
 var (
@@ -81,6 +83,7 @@ func newFullP4FakeEngine(t *testing.T) *fullP4FakeEngine {
 		probeDoneCh:      make(chan string, 8),
 		batchTagDoneCh:   make(chan string, 8),
 		dockerListDoneCh: make(chan string, 8),
+		dockerReleaseCh:  make(chan struct{}),
 		logTargetCh:      make(chan engine.LogTarget, 8),
 	}
 	base.onLogs = func(_ context.Context, req engine.LogStreamRequest) (engine.LogStreamResult, error) {
@@ -153,12 +156,20 @@ func (f *fullP4FakeEngine) ProbeShell(_ context.Context, req engine.ProbeShellRe
 	return algebraic.Zero[engine.ShellProbeResult](), nil
 }
 
-func (f *fullP4FakeEngine) ListDockerContainers(_ context.Context, req engine.ListDockerContainersRequest) (engine.ListDockerContainersResult, error) {
+func (f *fullP4FakeEngine) releaseDockerList() {
+	f.dockerReleaseOnce.Do(func() { close(f.dockerReleaseCh) })
+}
+
+func (f *fullP4FakeEngine) ListDockerContainers(ctx context.Context, req engine.ListDockerContainersRequest) (engine.ListDockerContainersResult, error) {
 	f.opMu.Lock()
 	f.dockerTargets = append(f.dockerTargets, req.TargetSpec)
 	f.dockerAllowAdHoc = req.AllowAdHocRules
 	f.opMu.Unlock()
 	f.dockerListDoneCh <- req.TargetSpec
+	select {
+	case <-f.dockerReleaseCh:
+	case <-ctx.Done():
+	}
 	return algebraic.Zero[engine.ListDockerContainersResult](), nil
 }
 
@@ -415,6 +426,7 @@ func driveP4CRUDTagAndLogsFlow(t *testing.T, eng *fullP4FakeEngine, extMsgs chan
 	}
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeyEnter}
 	lt := <-eng.logTargetCh
+	eng.releaseDockerList()
 	if lt.Kind() != engine.LogTargetDocker || lt.Container() != "api-gw" {
 		t.Errorf("Docker 日志目标失配: kind=%v container=%q", lt.Kind(), lt.Container())
 	}
@@ -451,6 +463,7 @@ func TestRun_Controller_VaultCRUDProbeDeleteBatchTagAndDockerLogs_ZeroLeaks(t *t
 	defer goleak.VerifyNone(t)
 
 	eng := newFullP4FakeEngine(t)
+	defer eng.releaseDockerList()
 	defer eng.bus.Close()
 
 	extMsgs := make(chan tea.Msg, 64)
