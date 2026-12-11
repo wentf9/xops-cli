@@ -289,6 +289,11 @@ func TestRunUpgrade_CheckHintsForScriptPinnedAndUnknownChannels(t *testing.T) {
 		{"script_dev_en", domi18n.LocaleEn, "script", "dev", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
 		{"script_dev_zh", domi18n.LocaleZh, "script", "dev", []string{"--check"}, "运行 'xops upgrade --force' 以安装 v2.1.0。", "运行 'xops upgrade'"},
 		{"script_dirty_en", domi18n.LocaleEn, "script", "v2.0.0-dirty", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
+		{"script_plus_dirty_en", domi18n.LocaleEn, "script", "v2.0.0+dirty", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
+		{"script_git_describe_en", domi18n.LocaleEn, "script", "v0.17.0-4-g81f2dcb9", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
+		{"script_git_describe_zh", domi18n.LocaleZh, "script", "v0.17.0-4-g81f2dcb9", []string{"--check"}, "运行 'xops upgrade --force' 以安装 v2.1.0。", "运行 'xops upgrade'"},
+		{"script_go_pseudo_en", domi18n.LocaleEn, "script", "v0.17.1-0.20261211075303-81f2dcb91234", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
+		{"script_bare_hash_en", domi18n.LocaleEn, "script", "81f2dcb9", []string{"--check"}, "Run 'xops upgrade --force' to install v2.1.0.", "Run 'xops upgrade'"},
 		{"script_dev_repo_en", domi18n.LocaleEn, "script", "dev", []string{"--check", "--repo", "org/xops"}, "Run 'xops upgrade --force --repo org/xops' to install v2.1.0.", ""},
 		{"script_dirty_pinned_en", domi18n.LocaleEn, "script", "v2.0.0-dirty", []string{"--check", "--version", "2.3.0"}, "Run 'xops upgrade --version v2.3.0' to install v2.3.0.", "--force"},
 	}

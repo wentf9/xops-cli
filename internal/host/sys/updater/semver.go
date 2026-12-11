@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wentf9/xops-cli/internal/buildinfo"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -96,32 +97,7 @@ func IsNewer(target, current string) (bool, error) {
 }
 
 func IsDevVersion(v string) bool {
-	trimmed := strings.TrimSpace(v)
-	if trimmed == "" {
-		return true
-	}
-	lower := strings.ToLower(trimmed)
-	if lower == "dev" || lower == "(devel)" || lower == "unknown" || strings.Contains(lower, "-dirty") {
-		return true
-	}
-	return !hasValidSemVerSyntax(trimmed)
-}
-
-func hasValidSemVerSyntax(raw string) bool {
-	body := strings.TrimPrefix(raw, "v")
-	if body == "" {
-		return false
-	}
-	coreAndPre, build, hasBuild := strings.Cut(body, "+")
-	if hasBuild && !isValidDotIdentifiers(build, false) {
-		return false
-	}
-	corePart, prePart, hasPre := strings.Cut(coreAndPre, "-")
-	if hasPre && !isValidDotIdentifiers(prePart, true) {
-		return false
-	}
-	_, _, _, ok := parseSemVerCore(corePart)
-	return ok
+	return buildinfo.IsDevVersion(v)
 }
 
 func parseSemVerCore(core string) (uint64, uint64, uint64, bool) {

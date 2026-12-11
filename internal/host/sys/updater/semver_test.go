@@ -79,13 +79,25 @@ func TestCompareSemVerPrecedence(t *testing.T) {
 }
 
 func TestIsDevVersion(t *testing.T) {
-	devCases := []string{"", "  ", "dev", "DEV", "(devel)", "unknown", "v2.0.0-dirty", "v2.0.0-rc.1-dirty", "not-a-semver"}
+	devCases := []string{
+		"", "  ", "dev", "DEV", "(devel)", "unknown",
+		"v2.0.0-dirty", "v2.0.0+dirty", "v2.0.0-rc.1-dirty",
+		"v0.17.0-4-g81f2dcb9", "v0.17.0-4-g81f2dcb9-dirty",
+		"v0.17.0-0-g81f2dcb9", "v0.17.0-rc.1-4-g81f2dcb9",
+		"v0.0.0-20261211075303-81f2dcb91234",
+		"v0.17.1-0.20261211075303-81f2dcb91234",
+		"v0.17.0-rc.1.0.20261211075303-81f2dcb91234",
+		"81f2dcb9", "81f2dcb9-dirty", "not-a-semver",
+	}
 	for _, v := range devCases {
 		if !IsDevVersion(v) {
 			t.Fatalf("IsDevVersion(%q) = false, want true", v)
 		}
 	}
-	releaseCases := []string{"v2.0.0", "2.0.0", "v2.1.0-rc.1", "v2.1.0+abc"}
+	releaseCases := []string{
+		"v2.0.0", "2.0.0", "v2.1.0-rc.1", "v2.1.0+abc",
+		"v2.1.0-alpha-1", "v2.1.0-1-g123", "v2.1.0-1-gzzzz",
+	}
 	for _, v := range releaseCases {
 		if IsDevVersion(v) {
 			t.Fatalf("IsDevVersion(%q) = true, want false", v)

@@ -259,7 +259,7 @@ xops self-update ...   # Alias for upgrade; accepts only --lang/--color/--json/-
   - `--check`: Read-only update check across all install channels (including package-manager installs); never downloads or modifies binaries, exits `0`.
   - `--version <tag>`: Upgrade, downgrade, or pin to a specific release tag (e.g. `v0.17.0` or `0.17.0`, including prereleases; invalid tag syntax exits `2`).
   - `--repo <owner/repo>`: Override the release repository (defaults to `repo` in `~/.xops/install-receipt.json` or `wentf9/xops-cli`; invalid repository syntax exits `2`).
-  - `--force`: Re-install even when already at the target version, allow upgrading a `dev` / `-dirty` build without `--version`, or confirm replacement of an unmanaged `unknown`-channel binary; **still strictly refuses package-manager-managed binaries**.
+  - `--force`: Re-install even when already at the target version, allow upgrading a `dev` / `git describe` (e.g. `v0.17.0-4-g81f2dcb9`) / `-dirty` development build without `--version`, or confirm replacement of an unmanaged `unknown`-channel binary; **still strictly refuses package-manager-managed binaries**.
 - **Channel Guardrail & Atomic Replacement**:
   - In-place replacement upgrades the main `xops` binary only and applies by default to script installations (determined from `~/.xops/install-receipt.json`, the resolved physical executable path, and `/usr/share/xops/install-channel`; an unmanaged `unknown`-channel binary requires explicit `--force` confirmation).
   - When **Homebrew, Scoop, Chocolatey, APT, RPM, APK, Winget, Nix, or FreeBSD `pkg`** is detected, non-`--check` upgrades refuse to overwrite (exit code `1`) and print the package-manager upgrade command.

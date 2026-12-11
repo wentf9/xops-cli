@@ -259,7 +259,7 @@ xops self-update ...   # upgrade 别名；仅接受 --lang/--color/--json/-h/--h
   - `--check`：只读检查最新版本（适用于全部安装渠道，含包管理器安装；不下载不替换二进制，退出码 `0`）。
   - `--version <tag>`：升级、降级或固定至指定 Release 标签（如 `v0.17.0` 或 `0.17.0`，支持预发布版本；非法标签语法返回退出码 `2`）。
   - `--repo <owner/repo>`：指定 Release 仓库（默认取自 `~/.xops/install-receipt.json` 或 `wentf9/xops-cli`；非法仓库语法返回退出码 `2`）。
-  - `--force`：在已是目标版本时强制重装、允许 `dev` / `-dirty` 开发构建在不传 `--version` 时升级，或确认替换非包管理器托管的 `unknown` 渠道二进制；**仍严格拒绝覆盖包管理器托管的二进制**。
+  - `--force`：在已是目标版本时强制重装、允许 `dev` / `git describe`（如 `v0.17.0-4-g81f2dcb9`）/ `-dirty` 开发构建在不传 `--version` 时升级，或确认替换非包管理器托管的 `unknown` 渠道二进制；**仍严格拒绝覆盖包管理器托管的二进制**。
 - **安装渠道护栏与安全替换**：
   - 仅原地升级主程序 `xops`，默认仅对安装脚本安装的二进制执行原地替换（依据 `~/.xops/install-receipt.json`、运行时物理路径与 `/usr/share/xops/install-channel` 判定；非包管理器托管的 `unknown` 渠道需显式传 `--force` 确认）。
   - 检测到 **Homebrew / Scoop / Chocolatey / APT / RPM / APK / Winget / Nix / FreeBSD `pkg`** 时，非 `--check` 升级拒绝覆盖（退出码 `1`）并输出对应的包管理器升级命令。

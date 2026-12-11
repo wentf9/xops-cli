@@ -1150,3 +1150,103 @@ func assertBuildMetadataStagedVerifier(t *testing.T, ctx context.Context) {
 		t.Fatalf("staged binary v2.0.0+build.1 vs want v2.0.0+build.1 failed: %v", err)
 	}
 }
+
+func TestUpgrader_GitDescribeAndDevVersionComparisonAndGuard(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	assertDevVersionCheckMatrix(t, ctx)
+	assertGitDescribeDevGuardAndOverrides(t, ctx)
+}
+
+func assertDevVersionCheckMatrix(t *testing.T, ctx context.Context) {
+	t.Helper()
+	cases := []struct {
+		name        string
+		curVer      string
+		curCommit   string
+		latestTag   string
+		explicit    string
+		wantAvail   bool
+		wantGuarded bool
+	}{
+		{"git_describe_ahead_same_release", "v0.17.0-4-g81f2dcb9", "81f2dcb9", "v0.17.0", "", false, true},
+		{"git_describe_ahead_older_release", "v0.17.0-4-g81f2dcb9", "81f2dcb9", "v0.16.9", "", false, true},
+		{"git_describe_ahead_newer_release", "v0.17.0-4-g81f2dcb9", "81f2dcb9", "v0.17.1", "", true, true},
+		{"git_describe_explicit_pin_base", "v0.17.0-4-g81f2dcb9", "81f2dcb9", "v0.17.0", "v0.17.0", true, false},
+		{"git_describe_dirty_same_release", "v0.17.0-4-g81f2dcb9-dirty", "81f2dcb9", "v0.17.0", "", false, true},
+		{"git_describe_dirty_newer_release", "v0.17.0-4-g81f2dcb9-dirty", "81f2dcb9", "v0.17.1", "", true, true},
+		{"git_describe_prerelease_same_rc", "v0.17.0-rc.1-4-g81f2dcb9", "81f2dcb9", "v0.17.0-rc.1", "", false, true},
+		{"git_describe_prerelease_to_final", "v0.17.0-rc.1-4-g81f2dcb9", "81f2dcb9", "v0.17.0", "", true, true},
+		{"tag_dirty_same_release", "v0.17.0-dirty", "81f2dcb9", "v0.17.0", "", false, true},
+		{"tag_dirty_newer_release", "v0.17.0-dirty", "81f2dcb9", "v0.17.1", "", true, true},
+		{"tag_plus_dirty_same_release", "v0.17.0+dirty", "81f2dcb9", "v0.17.0", "", false, true},
+		{"clean_tag_dirty_commit_same", "v0.17.0", "81f2dcb9-dirty", "v0.17.0", "", false, true},
+		{"clean_tag_dirty_commit_newer", "v0.17.0", "81f2dcb9-dirty", "v0.17.1", "", true, true},
+		{"go_pseudo_after_tag_same", "v0.17.1-0.20261211075303-81f2dcb91234", "81f2dcb9", "v0.17.0", "", false, true},
+		{"go_pseudo_after_tag_newer", "v0.17.1-0.20261211075303-81f2dcb91234", "81f2dcb9", "v0.17.1", "", true, true},
+		{"unversioned_dev_check_available", "dev", "unknown", "v0.17.0", "", true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startMockGitHubServer(t, runtime.GOOS, runtime.GOARCH, mockReleaseSpec{
+				tag:        tc.latestTag,
+				cliPayload: []byte("release-" + tc.latestTag),
+			})
+			defer srv.srv.Close()
+
+			u, _, _ := newTestHarness(t, tc.curVer, srv, "", nil)
+			u.currentCommit = tc.curCommit
+
+			chkRes, err := u.Run(ctx, Request{CheckOnly: true, Version: tc.explicit})
+			if err != nil {
+				t.Fatalf("CheckOnly failed: %v", err)
+			}
+			if chkRes.Action != ActionCheck || chkRes.UpdateAvailable != tc.wantAvail {
+				t.Fatalf("CheckOnly(%s -> %s, explicit=%q): got action=%q update_available=%v, want %v",
+					tc.curVer, tc.latestTag, tc.explicit, chkRes.Action, chkRes.UpdateAvailable, tc.wantAvail)
+			}
+			if tc.wantGuarded {
+				before := srv.requests.Load()
+				if _, err := u.Run(ctx, Request{}); !errors.Is(err, ErrDevBuildGuard) {
+					t.Fatalf("expected ErrDevBuildGuard for %s (commit=%s), got %v", tc.curVer, tc.curCommit, err)
+				}
+				if srv.requests.Load() != before {
+					t.Fatalf("expected 0 HTTP requests on ErrDevBuildGuard, got %d", srv.requests.Load()-before)
+				}
+			}
+		})
+	}
+}
+
+func assertGitDescribeDevGuardAndOverrides(t *testing.T, ctx context.Context) {
+	t.Helper()
+	srv := startMockGitHubServer(t, runtime.GOOS, runtime.GOARCH, mockReleaseSpec{
+		tag:        "v0.17.0",
+		cliPayload: []byte("official-v0.17.0"),
+	})
+	defer srv.srv.Close()
+
+	t.Run("explicit_version_switches_git_describe_to_base_release", func(t *testing.T) {
+		u, exePath, _ := newTestHarness(t, "v0.17.0-4-g81f2dcb9", srv, "", nil)
+		res, err := u.Run(ctx, Request{Version: "v0.17.0"})
+		if err != nil || res.Action != ActionUpgraded || res.TargetVersion != "v0.17.0" {
+			t.Fatalf("explicit --version v0.17.0 from git-describe failed: res=%+v err=%v", res, err)
+		}
+		if raw, _ := os.ReadFile(exePath); string(raw) != "official-v0.17.0" {
+			t.Fatalf("expected official-v0.17.0 payload, got %q", string(raw))
+		}
+	})
+
+	t.Run("force_reinstalls_release_from_git_describe", func(t *testing.T) {
+		u, exePath, _ := newTestHarness(t, "v0.17.0-4-g81f2dcb9", srv, "", nil)
+		res, err := u.Run(ctx, Request{Force: true})
+		if err != nil || res.Action != ActionUpgraded || res.TargetVersion != "v0.17.0" || res.UpdateAvailable {
+			t.Fatalf("--force from git-describe failed: res=%+v err=%v", res, err)
+		}
+		if raw, _ := os.ReadFile(exePath); string(raw) != "official-v0.17.0" {
+			t.Fatalf("expected official-v0.17.0 payload, got %q", string(raw))
+		}
+	})
+}

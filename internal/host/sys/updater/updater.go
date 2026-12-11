@@ -11,6 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/buildinfo"
 	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -276,19 +277,24 @@ func (u *Upgrader) isDevBuild() bool {
 	if IsDevVersion(u.currentVersion) {
 		return true
 	}
-	return strings.Contains(strings.ToLower(u.currentCommit), "-dirty")
+	return buildinfo.HasDirtyMarker(u.currentCommit)
 }
 
 func (u *Upgrader) isUpdateAvailable(targetTag, explicitTag string) (bool, error) {
-	if u.isDevBuild() {
+	devBuild := u.isDevBuild()
+	if explicitTag != "" {
+		if devBuild {
+			return true, nil
+		}
+		return !exactSemVerMatches(u.currentVersion, explicitTag), nil
+	}
+	baseline, _, hasBaseline := buildinfo.ClassifyVersion(u.currentVersion)
+	if !hasBaseline {
 		return true, nil
 	}
-	cmpVal, err := CompareStrings(targetTag, u.currentVersion)
+	cmpVal, err := CompareStrings(targetTag, baseline)
 	if err != nil {
 		return false, err
-	}
-	if explicitTag != "" {
-		return !exactSemVerMatches(u.currentVersion, explicitTag), nil
 	}
 	return cmpVal > 0, nil
 }

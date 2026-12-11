@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/wentf9/xops-cli/internal/buildinfo"
 	"github.com/wentf9/xops-cli/internal/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clispec"
@@ -180,7 +181,7 @@ func formatUpgradeHintCmd(req clikit.UpgradeRequest, res clikit.UpgradeResult) s
 	cmd := "xops upgrade"
 	if req.Version != "" {
 		cmd += " --version " + cmp.Or(res.TargetVersion, req.Version)
-	} else if cur := strings.ToLower(strings.TrimSpace(res.CurrentVersion)); cur == "dev" || cur == "(devel)" || cur == "unknown" || strings.Contains(cur, "-dirty") {
+	} else if buildinfo.IsDevVersion(res.CurrentVersion) {
 		cmd += " --force"
 	}
 	if req.Repo != "" {
