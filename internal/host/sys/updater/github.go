@@ -289,6 +289,9 @@ func (u *Upgrader) doBoundedGET(
 	if err != nil {
 		return nil, mapHTTPRequestError(err, parsed)
 	}
+	if ctxErr := reqCtx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if int64(len(data)) > maxBytes {
 		return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterResponseTooLarge, i18n.BoundStr("url", sanitizeURLForError(parsed)), i18n.Int64("max", maxBytes))
 	}

@@ -1016,6 +1016,7 @@ func TestUpgrader_HTTPTransferTimeoutAndUserinfoRedirectBlocked(t *testing.T) {
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/stalled":
+			w.Header().Set("Content-Length", "512")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("partial-chunk"))
 			if f, ok := w.(http.Flusher); ok {
