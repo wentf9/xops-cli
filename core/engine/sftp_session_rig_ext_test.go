@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -491,6 +492,26 @@ func (p *spyLocalProcessPort) RunInteractive(ctx context.Context, spec ports.Pro
 
 func (p *spyLocalProcessPort) DialStdio(ctx context.Context, spec ports.ProcessSpec) (net.Conn, error) {
 	return p.inner.DialStdio(ctx, spec)
+}
+
+func (p *spyLocalProcessPort) LookPath(file string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(file)) {
+	case "powershell.exe":
+		return `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, nil
+	case "zsh":
+		return "/usr/bin/zsh", nil
+	case "sh":
+		return "/bin/sh", nil
+	default:
+		return "", ports.ErrNotFound
+	}
+}
+
+func expectedDefaultInteractiveLocalShell() string {
+	if runtime.GOOS == "windows" {
+		return "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+	}
+	return "/bin/zsh"
 }
 
 func (p *spyLocalProcessPort) totalCalls() int64 {

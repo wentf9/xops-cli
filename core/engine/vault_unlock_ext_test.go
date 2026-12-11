@@ -674,6 +674,9 @@ func assertActiveReusableMuxSkipsHopAuthUnlock(t *testing.T, ctx context.Context
 		if hasHandle && h.IsValid() {
 			_ = rig.eng.Session().StopControlMaster(context.Background(), h)
 		}
+		if done := cm.Done(); done != nil {
+			<-done
+		}
 	}()
 
 	reuseOpts := option.UnsetOptionLayer().WithControlPolicy(option.UnsetControlPolicy().WithPath(cpSpec))
@@ -683,6 +686,9 @@ func assertActiveReusableMuxSkipsHopAuthUnlock(t *testing.T, ctx context.Context
 		if err := rig.eng.Session().StopControlMaster(ctx, h); err != nil {
 			t.Fatalf("StopControlMaster: %v", err)
 		}
+	}
+	if done := cm.Done(); done != nil {
+		<-done
 	}
 	rig.lockAll(t)
 	rig.ui.resetCounts()
@@ -1116,6 +1122,9 @@ func TestEngine_MuxPreUnlockEdgeCases_MultiHopFallbackRelayAndAutoAsk(t *testing
 		if h, ok := cm.Handle().Get(); ok && h.IsValid() {
 			_ = rig.eng.Session().StopControlMaster(context.Background(), h)
 		}
+		if done := cm.Done(); done != nil {
+			<-done
+		}
 	}()
 	reuseOpts := option.UnsetOptionLayer().WithControlPolicy(option.UnsetControlPolicy().WithPath(cpSpec))
 
@@ -1143,6 +1152,9 @@ func assertMultiHopActiveLeafMuxUnlock(t *testing.T, ctx context.Context, rig *v
 	defer func() {
 		if h, ok := cm.Handle().Get(); ok && h.IsValid() {
 			_ = rig.eng.Session().StopControlMaster(context.Background(), h)
+		}
+		if done := cm.Done(); done != nil {
+			<-done
 		}
 	}()
 	reuseOpts := option.UnsetOptionLayer().WithControlPolicy(option.UnsetControlPolicy().WithPath(cpJumped))

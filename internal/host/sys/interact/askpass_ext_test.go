@@ -72,7 +72,9 @@ func TestHelperAskpass(t *testing.T) {
 		_, _ = os.Stdout.Write(bytes.Repeat([]byte("X"), 65*1024))
 		os.Exit(0)
 	case "hang":
-		select {}
+		// Use a live timer instead of select{} so compiled test binaries without -test.timeout or cgo do not trigger runtime deadlock detection before context cancellation.
+		time.Sleep(30 * time.Second)
+		os.Exit(2)
 	default:
 		os.Exit(2)
 	}

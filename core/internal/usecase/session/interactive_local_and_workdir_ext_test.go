@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -164,9 +165,17 @@ func TestSession_RunLocalShellCommand_SecurityModesAndBatchStdin(t *testing.T) {
 	assertRunLocalShellCommandInteractiveAndBatch(t, ctx, tmpDir)
 }
 
+const (
+	testWinPowerShellRaw   = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	testWinPowerShellCanon = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+)
+
 func assertRunLocalShellCommandGuards(t *testing.T, ctx context.Context, tmpDir pathalg.LocalDir) {
 	t.Helper()
-	proc := &spyInteractiveProcessPort{lookPathMap: map[string]string{"sh": "/usr/bin/sh"}}
+	proc := &spyInteractiveProcessPort{lookPathMap: map[string]string{
+		"sh":             "/usr/bin/sh",
+		"powershell.exe": testWinPowerShellRaw,
+	}}
 	rig := newLocalShellTestRig(t, gate.PolicyProfileStrictOperator, []string{"*rm -rf*"}, proc, nil)
 	defer rig.close()
 
@@ -211,10 +220,13 @@ func assertRunLocalShellCommandGuards(t *testing.T, ctx context.Context, tmpDir 
 func assertRunLocalShellCommandInteractiveAndBatch(t *testing.T, ctx context.Context, tmpDir pathalg.LocalDir) {
 	t.Helper()
 	proc := &spyInteractiveProcessPort{
-		lookPathMap: map[string]string{"sh": "/usr/bin/sh"},
-		stdoutOut:   []byte("stream-out\n"),
-		stderrOut:   []byte("stream-err\n"),
-		exitStatus:  execution.NewExitCode(7),
+		lookPathMap: map[string]string{
+			"sh":             "/usr/bin/sh",
+			"powershell.exe": testWinPowerShellRaw,
+		},
+		stdoutOut:  []byte("stream-out\n"),
+		stderrOut:  []byte("stream-err\n"),
+		exitStatus: execution.NewExitCode(7),
 	}
 	rig := newLocalShellTestRig(t, gate.PolicyProfileStrictOperator, nil, proc, nil)
 	defer rig.close()
@@ -285,8 +297,11 @@ func TestSession_RunInteractiveLocalShell_SecurityAndResolution(t *testing.T) {
 	tmpDir, _ := pathalg.ParseLocalDir("/tmp")
 
 	proc := &spyInteractiveProcessPort{
-		lookPathMap: map[string]string{"zsh": "/usr/bin/zsh"},
-		stdoutOut:   []byte("lshell-ready\n"),
+		lookPathMap: map[string]string{
+			"zsh":            "/usr/bin/zsh",
+			"powershell.exe": testWinPowerShellRaw,
+		},
+		stdoutOut: []byte("lshell-ready\n"),
 	}
 	assertInteractiveLocalShellGuards(t, ctx, proc, tmpDir)
 	assertInteractiveLocalShellApprovalAndPriority(t, ctx, proc, tmpDir)
@@ -348,20 +363,25 @@ func assertInteractiveLocalShellApprovalAndPriority(t *testing.T, ctx context.Co
 		t.Fatalf("ShellOverride 执行失配: cmd=%q out=%q", proc.lastSpec.Command(), out1.String())
 	}
 
+	wantEnvShell, wantDefaultShell := "/bin/bash", "/bin/sh"
+	if runtime.GOOS == "windows" {
+		wantEnvShell, wantDefaultShell = testWinPowerShellCanon, testWinPowerShellCanon
+	}
+
 	rigEnv := newLocalShellTestRig(t, gate.PolicyProfileDirectOperator, nil, proc, map[string]string{"SHELL": "/bin/bash"})
 	defer rigEnv.close()
 	if _, err := rigEnv.svc.RunInteractiveLocalShell(ctx, ucsess.InteractiveLocalShellRequest{
 		ExplicitCLI: true, WorkDir: algebraic.Some(tmpDir), Stdin: strings.NewReader("exit\n"), Stdout: &bytes.Buffer{},
-	}); err != nil || proc.lastSpec.Command() != "/bin/bash" {
-		t.Fatalf("Env SHELL 执行失配: cmd=%q err=%v", proc.lastSpec.Command(), err)
+	}); err != nil || proc.lastSpec.Command() != wantEnvShell {
+		t.Fatalf("Env SHELL 执行失配: cmd=%q want=%q err=%v", proc.lastSpec.Command(), wantEnvShell, err)
 	}
 
 	rigDefault := newLocalShellTestRig(t, gate.PolicyProfileDirectOperator, nil, proc, map[string]string{})
 	defer rigDefault.close()
 	if _, err := rigDefault.svc.RunInteractiveLocalShell(ctx, ucsess.InteractiveLocalShellRequest{
 		ExplicitCLI: true, WorkDir: algebraic.Some(tmpDir), Stdin: strings.NewReader("exit\n"), Stdout: &bytes.Buffer{},
-	}); err != nil || proc.lastSpec.Command() != "/bin/sh" {
-		t.Fatalf("Default /bin/sh 执行失配: cmd=%q err=%v", proc.lastSpec.Command(), err)
+	}); err != nil || proc.lastSpec.Command() != wantDefaultShell {
+		t.Fatalf("Default shell 执行失配: cmd=%q want=%q err=%v", proc.lastSpec.Command(), wantDefaultShell, err)
 	}
 }
 
