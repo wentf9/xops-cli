@@ -4,42 +4,1370 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        description: 'Existing Git SemVer tag to release or republish (e.g. v0.17.0)'
+        required: true
+      channels:
+        type: string
+        description: 'Comma-separated channels: all,github,homebrew,scoop,aur,linux-repos'
+        required: false
+        default: 'all'
+      dry_run:
+        type: boolean
+        description: 'Build, render, and smoke-test without publishing externally'
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+env:
+  NFPM_VERSION: v2.49.0
 
 jobs:
-  build:
+  build-release:
+    name: Build Core Release Archives
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      is_manual: ${{ steps.meta.outputs.is_manual }}
+      run_github: ${{ steps.meta.outputs.run_github }}
+      run_homebrew: ${{ steps.meta.outputs.run_homebrew }}
+      run_scoop: ${{ steps.meta.outputs.run_scoop }}
+      run_aur: ${{ steps.meta.outputs.run_aur }}
+      run_linux_repos: ${{ steps.meta.outputs.run_linux_repos }}
+      explicit_homebrew: ${{ steps.meta.outputs.explicit_homebrew }}
+      explicit_scoop: ${{ steps.meta.outputs.explicit_scoop }}
+      explicit_aur: ${{ steps.meta.outputs.explicit_aur }}
+      explicit_linux_repos: ${{ steps.meta.outputs.explicit_linux_repos }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CHANNELS: ${{ inputs.channels }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+            IS_MANUAL="true"
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              DRY_RUN="true"
+            else
+              DRY_RUN="false"
+            fi
+          else
+            TAG="$REF_NAME"
+            IS_MANUAL="false"
+            DRY_RUN="false"
+          fi
+
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Release tag '$TAG' does not match strict SemVer (vX.Y.Z or vX.Y.Z-prerelease)" >&2
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Git tag '${TAG}' does not exist in repository" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            git checkout --detach "refs/tags/${TAG}"
+          fi
+
+          VERSION="${TAG#v}"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          run_github="false"
+          run_homebrew="false"
+          run_scoop="false"
+          run_aur="false"
+          run_linux_repos="false"
+          explicit_homebrew="false"
+          explicit_scoop="false"
+          explicit_aur="false"
+          explicit_linux_repos="false"
+
+          if [ "$IS_MANUAL" = "false" ]; then
+            run_github="true"
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              run_homebrew="true"
+              run_scoop="true"
+              run_aur="true"
+              run_linux_repos="true"
+            else
+              echo "::notice::Prerelease tag ${TAG} detected — external stable package channels will be skipped by default."
+            fi
+          else
+            CHANNELS_RAW="$(printf '%s' "${INPUT_CHANNELS:-all}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+            if [ -z "$CHANNELS_RAW" ] || [ "$CHANNELS_RAW" = "all" ]; then
+              run_github="true"
+              if [ "$IS_PRERELEASE" = "false" ] || [ "$DRY_RUN" = "true" ]; then
+                run_homebrew="true"
+                run_scoop="true"
+                run_aur="true"
+                run_linux_repos="true"
+              else
+                echo "::notice::Prerelease tag ${TAG} with channels=all and dry_run=false — skipping stable package channels unless explicitly named."
+              fi
+            else
+              IFS=',' read -r -a ch_list <<< "$CHANNELS_RAW"
+              for ch in "${ch_list[@]}"; do
+                case "$ch" in
+                  all)
+                    run_github="true"
+                    if [ "$IS_PRERELEASE" = "false" ] || [ "$DRY_RUN" = "true" ]; then
+                      run_homebrew="true"
+                      run_scoop="true"
+                      run_aur="true"
+                      run_linux_repos="true"
+                    fi
+                    ;;
+                  github)
+                    run_github="true"
+                    ;;
+                  homebrew)
+                    run_homebrew="true"
+                    explicit_homebrew="true"
+                    ;;
+                  scoop)
+                    run_scoop="true"
+                    explicit_scoop="true"
+                    ;;
+                  aur)
+                    run_aur="true"
+                    explicit_aur="true"
+                    ;;
+                  linux-repos)
+                    run_linux_repos="true"
+                    explicit_linux_repos="true"
+                    ;;
+                  "") ;;
+                  *)
+                    echo "::error::Unknown release channel '${ch}' (allowed: all,github,homebrew,scoop,aur,linux-repos)" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            fi
+          fi
+
+          if [ "$run_github" != "true" ] && \
+             [ "$run_homebrew" != "true" ] && \
+             [ "$run_scoop" != "true" ] && \
+             [ "$run_aur" != "true" ] && \
+             [ "$run_linux_repos" != "true" ]; then
+            echo "::error::No release channels enabled for channels='${INPUT_CHANNELS:-}'" >&2
+            exit 1
+          fi
+
+          {
+            printf 'tag=%s\n' "$TAG"
+            printf 'version=%s\n' "$VERSION"
+            printf 'is_prerelease=%s\n' "$IS_PRERELEASE"
+            printf 'dry_run=%s\n' "$DRY_RUN"
+            printf 'is_manual=%s\n' "$IS_MANUAL"
+            printf 'run_github=%s\n' "$run_github"
+            printf 'run_homebrew=%s\n' "$run_homebrew"
+            printf 'run_scoop=%s\n' "$run_scoop"
+            printf 'run_aur=%s\n' "$run_aur"
+            printf 'run_linux_repos=%s\n' "$run_linux_repos"
+            printf 'explicit_homebrew=%s\n' "$explicit_homebrew"
+            printf 'explicit_scoop=%s\n' "$explicit_scoop"
+            printf 'explicit_aur=%s\n' "$explicit_aur"
+            printf 'explicit_linux_repos=%s\n' "$explicit_linux_repos"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
-          cache-dependency-path: go.sum
+          cache-dependency-path: '**/go.sum'
+
+      - name: Self-test release packager and distgen
+        run: |
+          go run ./scripts/release/package.go self-test
+          go run ./scripts/release/distgen.go self-test
 
       - name: Build all platforms
-        run: make release
+        if: steps.meta.outputs.run_github == 'true' || steps.meta.outputs.dry_run == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse --short "${TAG}^{commit}")"
+          DATE="$(git log -1 --format=%cI "${TAG}^{commit}")"
+          make clean release VERSION="$TAG" COMMIT="$COMMIT" DATE="$DATE"
+
+      - name: Verify core release artifacts
+        if: steps.meta.outputs.run_github == 'true' || steps.meta.outputs.dry_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(find dist -maxdepth 1 -name '*xopsvet*' -print -quit)" ]; then
+            echo "ERROR: unexpected xopsvet artifact found in dist/" >&2
+            exit 1
+          fi
+          expected=(
+            xops-darwin-amd64.tar.gz
+            xops-darwin-arm64.tar.gz
+            xops-freebsd-amd64.tar.gz
+            xops-freebsd-arm64.tar.gz
+            xops-linux-aarch64.tar.gz
+            xops-linux-amd64.tar.gz
+            xops-windows-amd64.zip
+            xops-windows-arm64.zip
+            xops-migrate-darwin-amd64.tar.gz
+            xops-migrate-darwin-arm64.tar.gz
+            xops-migrate-freebsd-amd64.tar.gz
+            xops-migrate-freebsd-arm64.tar.gz
+            xops-migrate-linux-aarch64.tar.gz
+            xops-migrate-linux-amd64.tar.gz
+            xops-migrate-windows-amd64.zip
+            xops-migrate-windows-arm64.zip
+            checksums.txt
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -f "dist/$f" ] || [ ! -s "dist/$f" ]; then
+              echo "ERROR: missing or empty release artifact: dist/$f" >&2
+              exit 1
+            fi
+          done
+          actual_count=$(find dist -maxdepth 1 -mindepth 1 | wc -l | tr -d '[:space:]')
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "ERROR: unexpected file count in dist/ (got $actual_count, want ${#expected[@]})" >&2
+            ls -la dist
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            case "$f" in
+              xops-migrate-*.tar.gz) want="xops-migrate" ;;
+              xops-*.tar.gz)         want="xops" ;;
+              xops-migrate-*.zip)    want="xops-migrate.exe" ;;
+              xops-*.zip)            want="xops.exe" ;;
+              *) continue ;;
+            esac
+            case "$f" in
+              *.tar.gz)
+                entries=$(tar -tzf "dist/$f")
+                ;;
+              *.zip)
+                entries=$(python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); print("\n".join(z.namelist()))' "dist/$f")
+                ;;
+            esac
+            if [ "$entries" != "$want" ]; then
+              echo "ERROR: unexpected archive entries in dist/$f (got '$entries', want '$want')" >&2
+              exit 1
+            fi
+          done
+          checksum_lines=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
+          if [ "$checksum_lines" -ne 16 ]; then
+            echo "ERROR: unexpected checksums.txt line count (got $checksum_lines, want 16)" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Download authoritative checksums.txt from published GitHub Release
+        if: steps.meta.outputs.run_github == 'false' && steps.meta.outputs.dry_run == 'false'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern checksums.txt \
+            --dir dist \
+            --clobber
+          if [ ! -s dist/checksums.txt ]; then
+            echo "::error::Published checksums.txt for ${TAG} is missing or empty" >&2
+            exit 1
+          fi
+          tr -d '\r' < dist/checksums.txt > dist/checksums.txt.clean
+          mv dist/checksums.txt.clean dist/checksums.txt
+          if [ ! -s dist/checksums.txt ]; then
+            echo "::error::Published checksums.txt for ${TAG} is empty after normalization" >&2
+            exit 1
+          fi
+          # 校验已发布的 checksums.txt 覆盖全部 16 个核心归档、格式合法且无重复或 xopsvet 条目
+          go run ./scripts/release/distgen.go render \
+            --version="$VERSION" \
+            --checksums=dist/checksums.txt \
+            --out="$RUNNER_TEMP/checksums-validate" \
+            --target=homebrew
+          rm -rf "$RUNNER_TEMP/checksums-validate"
+          echo "::notice::Using authoritative published checksums.txt for ${TAG} ($(wc -l < dist/checksums.txt | tr -d '[:space:]') entries)."
+
+      - name: Upload core release archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-core-archives
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-packages:
+    name: Build & Smoke-Test Linux Packages (deb/rpm/apk)
+    needs: build-release
+    if: >-
+      needs.build-release.outputs.run_github == 'true' ||
+      needs.build-release.outputs.run_linux_repos == 'true' ||
+      needs.build-release.outputs.dry_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code at release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Download core release archives
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Download and verify published Linux archives
+        if: >-
+          needs.build-release.outputs.run_github == 'false' &&
+          needs.build-release.outputs.dry_run == 'false' &&
+          needs.build-release.outputs.run_linux_repos == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "xops-linux-amd64.tar.gz" \
+            --pattern "xops-linux-aarch64.tar.gz" \
+            --dir dist \
+            --clobber
+          for archive in xops-linux-amd64.tar.gz xops-linux-aarch64.tar.gz; do
+            if [ ! -s "dist/${archive}" ]; then
+              echo "::error::Published archive ${archive} for ${TAG} is missing or empty" >&2
+              exit 1
+            fi
+            entries="$(tar -tzf "dist/${archive}")"
+            if [ "$entries" != "xops" ]; then
+              echo "::error::Unexpected entries in published ${archive} (got '${entries}', want 'xops')" >&2
+              exit 1
+            fi
+          done
+          awk '{
+            name = $2
+            sub(/^\*/, "", name)
+            if (name == "xops-linux-amd64.tar.gz" || name == "xops-linux-aarch64.tar.gz") {
+              print $1 "  " name
+            }
+          }' dist/checksums.txt > "$RUNNER_TEMP/published-linux.sha256"
+          if [ "$(wc -l < "$RUNNER_TEMP/published-linux.sha256" | tr -d '[:space:]')" -ne 2 ]; then
+            echo "::error::Published checksums.txt for ${TAG} must contain exactly 2 Linux archive entries" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum -c "$RUNNER_TEMP/published-linux.sha256")
+          rm -f "$RUNNER_TEMP/published-linux.sha256"
+
+      - name: Install pinned nFPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd /tmp && go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}")
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          "$(go env GOPATH)/bin/nfpm" --version
+
+      - name: Stage Linux binaries and build deb/rpm/apk packages
+        id: pack
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-release.outputs.version }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          APK_SIGNING_PRIVATE_KEY: ${{ secrets.APK_SIGNING_PRIVATE_KEY }}
+          APK_SIGNING_PUBLIC_KEY: ${{ secrets.APK_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-stage/amd64 dist-stage/arm64 dist-pkg
+
+          tar -xzf dist/xops-linux-amd64.tar.gz -C dist-stage/amd64
+          tar -xzf dist/xops-linux-aarch64.tar.gz -C dist-stage/arm64
+
+          KEY_STAGE="$RUNNER_TEMP/nfpm-keys"
+          mkdir -p "$KEY_STAGE"
+          chmod 700 "$KEY_STAGE"
+
+          RENDER_ARGS=(
+            "--version=${VERSION}"
+            "--checksums=dist/checksums.txt"
+            "--out=dist-manifests"
+            "--target=nfpm"
+            "--bin-root=dist-stage"
+            "--license=LICENSE"
+          )
+
+          has_rpm_key="false"
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | tr -d '\r' > "$KEY_STAGE/rpm.gpg"
+            chmod 600 "$KEY_STAGE/rpm.gpg"
+            RENDER_ARGS+=("--rpm-sign-key=${KEY_STAGE}/rpm.gpg")
+            export NFPM_RPM_PASSPHRASE="${GPG_PASSPHRASE:-}"
+            has_rpm_key="true"
+
+            GNUPGHOME="$KEY_STAGE/gnupg"
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            GPG_OPTS=(--batch --yes --pinentry-mode loopback)
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              printf '%s' "$GPG_PASSPHRASE" > "$KEY_STAGE/gpg.pass"
+              chmod 600 "$KEY_STAGE/gpg.pass"
+              GPG_OPTS+=(--passphrase-file "$KEY_STAGE/gpg.pass")
+            else
+              GPG_OPTS+=(--passphrase "")
+            fi
+            GNUPGHOME="$GNUPGHOME" gpg "${GPG_OPTS[@]}" --import "$KEY_STAGE/rpm.gpg" >/dev/null 2>&1
+            GNUPGHOME="$GNUPGHOME" gpg --batch --yes --armor --export > "$KEY_STAGE/gpg.pub"
+            rm -rf "$GNUPGHOME" "$KEY_STAGE/gpg.pass"
+          else
+            echo "::notice::GPG_PRIVATE_KEY not set — RPM packages will be built unsigned."
+          fi
+
+          has_apk_key="false"
+          if [ -n "${APK_SIGNING_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$APK_SIGNING_PRIVATE_KEY" | tr -d '\r' > "$KEY_STAGE/xops-release.rsa"
+            chmod 600 "$KEY_STAGE/xops-release.rsa"
+            RENDER_ARGS+=("--apk-sign-key=${KEY_STAGE}/xops-release.rsa" "--apk-sign-key-name=xops-release")
+            if [ -n "${APK_SIGNING_PUBLIC_KEY:-}" ]; then
+              printf '%s\n' "$APK_SIGNING_PUBLIC_KEY" | tr -d '\r' > "$KEY_STAGE/xops-release.rsa.pub"
+            else
+              openssl rsa -in "$KEY_STAGE/xops-release.rsa" -pubout -out "$KEY_STAGE/xops-release.rsa.pub" 2>/dev/null
+            fi
+            chmod 644 "$KEY_STAGE/xops-release.rsa.pub"
+            has_apk_key="true"
+          else
+            echo "::notice::APK_SIGNING_PRIVATE_KEY not set — APK packages will be built unsigned."
+          fi
+
+          go run ./scripts/release/distgen.go render "${RENDER_ARGS[@]}"
+
+          for arch in amd64 arm64; do
+            cfg="dist-manifests/nfpm/nfpm-${arch}.yaml"
+            apk_cfg="dist-manifests/nfpm/nfpm-apk-${arch}.yaml"
+            nfpm package --packager deb --config "$cfg" --target dist-pkg/
+            nfpm package --packager rpm --config "$cfg" --target dist-pkg/
+            nfpm package --packager apk --config "$apk_cfg" --target dist-pkg/
+          done
+
+          # 立即清除私钥文件，仅保留用于容器冒烟验签的公钥
+          rm -f "$KEY_STAGE/rpm.gpg" "$KEY_STAGE/xops-release.rsa"
+          unset NFPM_RPM_PASSPHRASE
+
+          pkg_count=$(find dist-pkg -maxdepth 1 -type f | wc -l | tr -d '[:space:]')
+          if [ "$pkg_count" -ne 6 ]; then
+            echo "ERROR: expected 6 Linux packages in dist-pkg/, got $pkg_count" >&2
+            ls -la dist-pkg
+            exit 1
+          fi
+          ls -la dist-pkg
+
+          {
+            printf 'has_rpm_key=%s\n' "$has_rpm_key"
+            printf 'has_apk_key=%s\n' "$has_apk_key"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test packages in Debian, Rocky Linux, and Alpine containers
+        shell: bash
+        env:
+          HAS_RPM_KEY: ${{ steps.pack.outputs.has_rpm_key }}
+          HAS_APK_KEY: ${{ steps.pack.outputs.has_apk_key }}
+        run: |
+          set -euo pipefail
+          PKG_ABS="$(pwd)/dist-pkg"
+          KEY_STAGE="$RUNNER_TEMP/nfpm-keys"
+
+          echo "=== Smoke test: debian:bookworm-slim (.deb) ==="
+          docker run --rm -v "${PKG_ABS}:/pkg:ro" debian:bookworm-slim sh -eu -c '
+            dpkg -i /pkg/xops_*_amd64.deb
+            test "$(cat /usr/share/xops/install-channel)" = "apt"
+            test -s /usr/share/doc/xops/copyright
+            xops version --json | grep -q "\"version\""
+            test ! -e /usr/bin/xops-migrate
+            if command -v xops-migrate >/dev/null 2>&1; then echo "ERROR: unexpected xops-migrate binary" >&2; exit 1; fi
+          '
+
+          echo "=== Smoke test: rockylinux:9 (.rpm) ==="
+          if [ "$HAS_RPM_KEY" = "true" ] && [ -s "$KEY_STAGE/gpg.pub" ]; then
+            docker run --rm \
+              -v "${PKG_ABS}:/pkg:ro" \
+              -v "${KEY_STAGE}/gpg.pub:/keys/gpg.key:ro" \
+              rockylinux:9 sh -eu -c '
+                rpm --import /keys/gpg.key
+                rpm --checksig /pkg/xops-*.x86_64.rpm | grep -q "signatures OK"
+                rpm -ivh /pkg/xops-*.x86_64.rpm
+                test "$(cat /usr/share/xops/install-channel)" = "rpm"
+                test -s /usr/share/licenses/xops/LICENSE
+                rpm -qL xops | grep -qx "/usr/share/licenses/xops/LICENSE"
+                xops version --json | grep -q "\"version\""
+                test ! -e /usr/bin/xops-migrate
+                if command -v xops-migrate >/dev/null 2>&1; then echo "ERROR: unexpected xops-migrate binary" >&2; exit 1; fi
+              '
+          else
+            docker run --rm -v "${PKG_ABS}:/pkg:ro" rockylinux:9 sh -eu -c '
+              rpm -ivh --nosignature /pkg/xops-*.x86_64.rpm
+              test "$(cat /usr/share/xops/install-channel)" = "rpm"
+              test -s /usr/share/licenses/xops/LICENSE
+              rpm -qL xops | grep -qx "/usr/share/licenses/xops/LICENSE"
+              xops version --json | grep -q "\"version\""
+              test ! -e /usr/bin/xops-migrate
+              if command -v xops-migrate >/dev/null 2>&1; then echo "ERROR: unexpected xops-migrate binary" >&2; exit 1; fi
+            '
+          fi
+
+          echo "=== Smoke test: alpine:3.21 (.apk) ==="
+          if [ "$HAS_APK_KEY" = "true" ] && [ -s "$KEY_STAGE/xops-release.rsa.pub" ]; then
+            docker run --rm \
+              -v "${PKG_ABS}:/pkg:ro" \
+              -v "${KEY_STAGE}/xops-release.rsa.pub:/etc/apk/keys/xops-release.rsa.pub:ro" \
+              alpine:3.21 sh -eu -c '
+                apk add --no-network /pkg/xops_*_x86_64.apk
+                test "$(cat /usr/share/xops/install-channel)" = "apk"
+                test -s /usr/share/licenses/xops/LICENSE
+                apk list -I xops | grep -qE "^xops-[^[:space:]]+-r0 "
+                xops version --json | grep -q "\"version\""
+                test ! -e /usr/bin/xops-migrate
+                if command -v xops-migrate >/dev/null 2>&1; then echo "ERROR: unexpected xops-migrate binary" >&2; exit 1; fi
+              '
+          else
+            docker run --rm -v "${PKG_ABS}:/pkg:ro" alpine:3.21 sh -eu -c '
+              apk add --no-network --allow-untrusted /pkg/xops_*_x86_64.apk
+              test "$(cat /usr/share/xops/install-channel)" = "apk"
+              test -s /usr/share/licenses/xops/LICENSE
+              apk list -I xops | grep -qE "^xops-[^[:space:]]+-r0 "
+              xops version --json | grep -q "\"version\""
+              test ! -e /usr/bin/xops-migrate
+              if command -v xops-migrate >/dev/null 2>&1; then echo "ERROR: unexpected xops-migrate binary" >&2; exit 1; fi
+            '
+          fi
+
+      - name: Clean up staged signing key material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/nfpm-keys"
+
+      - name: Merge unified 22-artifact checksums.txt
+        if: needs.build-release.outputs.run_github == 'true' || needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 保留 dist-pkg/ 原始文件名供 APT/RPM 仓库池使用；GitHub Release 会将 '~' 重写为 '.'，
+          # 因此先在临时目录中将预发布包文件名 '~' 规整为 '.' 再执行 merge-checksums。
+          rm -rf dist-pkg-gh
+          mkdir -p dist-pkg-gh
+          for f in dist-pkg/*.deb dist-pkg/*.rpm dist-pkg/*.apk; do
+            base="$(basename "$f")"
+            norm="${base//\~/.}"
+            if [ -e "dist-pkg-gh/${norm}" ]; then
+              echo "ERROR: normalized package filename collision in dist-pkg-gh/: ${norm}" >&2
+              exit 1
+            fi
+            cp "$f" "dist-pkg-gh/${norm}"
+          done
+          go run ./scripts/release/distgen.go merge-checksums \
+            --dist=dist \
+            --pkg-dir=dist-pkg-gh \
+            --out=dist-pkg/checksums.txt
+          rm -rf dist-pkg-gh
+          lines=$(wc -l < dist-pkg/checksums.txt | tr -d '[:space:]')
+          if [ "$lines" -ne 22 ]; then
+            echo "ERROR: expected 22 lines in merged checksums.txt, got $lines" >&2
+            exit 1
+          fi
+          if grep -q '~' dist-pkg/checksums.txt; then
+            echo "ERROR: merged checksums.txt must not contain '~'" >&2
+            exit 1
+          fi
+
+      - name: Upload Linux packages and merged checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-packages
+          path: dist-pkg/*
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub Release & Build Attestation
+    needs: [build-release, build-linux-packages]
+    if: needs.build-release.outputs.run_github == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout code at release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Download core archives
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Download Linux packages and merged checksums
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-packages
+          path: dist-pkg
+
+      - name: Assemble and verify 22 release artifacts + checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for f in dist/*.tar.gz dist/*.zip; do
+            cp "$f" release-assets/
+          done
+          for f in dist-pkg/*.deb dist-pkg/*.rpm dist-pkg/*.apk; do
+            base="$(basename "$f")"
+            norm="${base//\~/.}"
+            if [ -e "release-assets/${norm}" ]; then
+              echo "ERROR: normalized release asset filename collision: ${norm}" >&2
+              exit 1
+            fi
+            cp "$f" "release-assets/${norm}"
+          done
+          cp dist-pkg/checksums.txt release-assets/checksums.txt
+
+          total=$(find release-assets -maxdepth 1 -type f | wc -l | tr -d '[:space:]')
+          if [ "$total" -ne 23 ]; then
+            echo "ERROR: expected 23 files in release-assets/ (22 artifacts + checksums.txt), got $total" >&2
+            ls -la release-assets
+            exit 1
+          fi
+          if find release-assets -maxdepth 1 -name '*~*' -print -quit | grep -q .; then
+            echo "ERROR: unexpected '~' filename remaining in release-assets/" >&2
+            ls -la release-assets
+            exit 1
+          fi
+          (cd release-assets && sha256sum -c checksums.txt)
 
       - name: Extract Release Notes
         id: extract_notes
-        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
         run: |
-          EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
-          echo "notes<<$EOF" >> "$GITHUB_OUTPUT"
-          git tag -l --format='%(contents)' ${{ github.ref_name }} >> "$GITHUB_OUTPUT"
-          echo "$EOF" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          NOTES_SUBJECT="$(git tag -l --format='%(contents:subject)' "$TAG")"
+          NOTES_BODY="$(git tag -l --format='%(contents:body)' "$TAG")"
+          NOTES_BODY="$(printf '%s' "$NOTES_BODY" | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}')"
+          NOTES=""
+          if [ -n "$NOTES_SUBJECT" ] && [ -n "$NOTES_BODY" ]; then
+            NOTES="$(printf '%s\n\n%s' "$NOTES_SUBJECT" "$NOTES_BODY")"
+          elif [ -n "$NOTES_SUBJECT" ]; then
+            NOTES="$NOTES_SUBJECT"
+          elif [ -n "$NOTES_BODY" ]; then
+            NOTES="$NOTES_BODY"
+          fi
+          EOF="$(dd if=/dev/urandom bs=15 count=1 status=none | base64)"
+          {
+            echo "notes<<${EOF}"
+            if [ -n "$NOTES" ]; then
+              printf '%s\n' "$NOTES"
+            fi
+            echo "${EOF}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Release
+      - name: Publish GitHub Release
+        if: needs.build-release.outputs.dry_run != 'true'
         uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: bin/*
+          tag_name: ${{ needs.build-release.outputs.tag }}
+          files: release-assets/*
           body: ${{ steps.extract_notes.outputs.notes }}
           generate_release_notes: true
+          prerelease: ${{ needs.build-release.outputs.is_prerelease == 'true' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest Build Provenance
+        if: needs.build-release.outputs.dry_run != 'true'
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Dry-run notice
+        if: needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: echo "::notice::Dry run enabled — verified 22 release artifacts + checksums.txt without publishing GitHub Release."
+
+  publish-homebrew:
+    name: Publish Homebrew Tap (wentf9/homebrew-tap)
+    needs: [build-release, build-linux-packages, github-release]
+    if: >-
+      ${{ !cancelled() &&
+      needs.build-release.result == 'success' &&
+      (needs.build-linux-packages.result == 'success' || needs.build-linux-packages.result == 'skipped') &&
+      (needs.github-release.result == 'success' || needs.github-release.result == 'skipped') &&
+      needs.build-release.outputs.run_homebrew == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check credentials
+        id: creds
+        shell: bash
+        env:
+          DRY_RUN: ${{ needs.build-release.outputs.dry_run }}
+          EXPLICIT: ${{ needs.build-release.outputs.explicit_homebrew }}
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${DIST_REPO_TOKEN:-}" ]; then
+            if [ "$EXPLICIT" = "true" ]; then
+              echo "::error::Missing required secret DIST_REPO_TOKEN for manually dispatched channel 'homebrew'" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping Homebrew tap publish because DIST_REPO_TOKEN is not configured."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "can_push=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main repository at release tag
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+
+      - name: Set up Go
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Download core release archives
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Render Homebrew Formula
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/release/distgen.go render \
+            --version="$VERSION" \
+            --checksums=dist/checksums.txt \
+            --out=dist-manifests \
+            --target=homebrew
+          if ! command -v ruby >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ruby
+          fi
+          ruby -c dist-manifests/homebrew/Formula/xops.rb
+
+      - name: Checkout wentf9/homebrew-tap
+        if: steps.creds.outputs.can_push == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: wentf9/homebrew-tap
+          token: ${{ secrets.DIST_REPO_TOKEN }}
+          path: tap-repo
+
+      - name: Commit and push Formula/xops.rb
+        if: steps.creds.outputs.can_push == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p tap-repo/Formula
+          cp dist-manifests/homebrew/Formula/xops.rb tap-repo/Formula/xops.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/xops.rb
+          if git diff --cached --quiet; then
+            echo "::notice::Homebrew Formula/xops.rb already up to date for ${TAG}."
+          else
+            git commit -m "chore(xops): release ${TAG}"
+            git push
+          fi
+
+      - name: Dry-run notice
+        if: needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: echo "::notice::Dry run enabled — rendered and validated Formula/xops.rb without pushing to wentf9/homebrew-tap."
+
+  publish-scoop:
+    name: Publish Scoop Bucket (wentf9/scoop-bucket)
+    needs: [build-release, build-linux-packages, github-release]
+    if: >-
+      ${{ !cancelled() &&
+      needs.build-release.result == 'success' &&
+      (needs.build-linux-packages.result == 'success' || needs.build-linux-packages.result == 'skipped') &&
+      (needs.github-release.result == 'success' || needs.github-release.result == 'skipped') &&
+      needs.build-release.outputs.run_scoop == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check credentials
+        id: creds
+        shell: bash
+        env:
+          DRY_RUN: ${{ needs.build-release.outputs.dry_run }}
+          EXPLICIT: ${{ needs.build-release.outputs.explicit_scoop }}
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${DIST_REPO_TOKEN:-}" ]; then
+            if [ "$EXPLICIT" = "true" ]; then
+              echo "::error::Missing required secret DIST_REPO_TOKEN for manually dispatched channel 'scoop'" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping Scoop bucket publish because DIST_REPO_TOKEN is not configured."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "can_push=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main repository at release tag
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+
+      - name: Set up Go
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Download core release archives
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Render Scoop Manifest
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/release/distgen.go render \
+            --version="$VERSION" \
+            --checksums=dist/checksums.txt \
+            --out=dist-manifests \
+            --target=scoop
+          python3 -m json.tool dist-manifests/scoop/bucket/xops.json >/dev/null
+
+      - name: Checkout wentf9/scoop-bucket
+        if: steps.creds.outputs.can_push == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: wentf9/scoop-bucket
+          token: ${{ secrets.DIST_REPO_TOKEN }}
+          path: bucket-repo
+
+      - name: Commit and push bucket/xops.json
+        if: steps.creds.outputs.can_push == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p bucket-repo/bucket
+          cp dist-manifests/scoop/bucket/xops.json bucket-repo/bucket/xops.json
+          cd bucket-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/xops.json
+          if git diff --cached --quiet; then
+            echo "::notice::Scoop bucket/xops.json already up to date for ${TAG}."
+          else
+            git commit -m "chore(xops): release ${TAG}"
+            git push
+          fi
+
+      - name: Dry-run notice
+        if: needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: echo "::notice::Dry run enabled — rendered and validated bucket/xops.json without pushing to wentf9/scoop-bucket."
+
+  publish-aur:
+    name: Publish AUR Package (xops-bin)
+    needs: [build-release, build-linux-packages, github-release]
+    if: >-
+      ${{ !cancelled() &&
+      needs.build-release.result == 'success' &&
+      (needs.build-linux-packages.result == 'success' || needs.build-linux-packages.result == 'skipped') &&
+      (needs.github-release.result == 'success' || needs.github-release.result == 'skipped') &&
+      needs.build-release.outputs.run_aur == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check credentials
+        id: creds
+        shell: bash
+        env:
+          DRY_RUN: ${{ needs.build-release.outputs.dry_run }}
+          EXPLICIT: ${{ needs.build-release.outputs.explicit_aur }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            if [ "$EXPLICIT" = "true" ]; then
+              echo "::error::Missing required secret AUR_SSH_PRIVATE_KEY for manually dispatched channel 'aur'" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping AUR publish because AUR_SSH_PRIVATE_KEY is not configured."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "can_push=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main repository at release tag
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+
+      - name: Set up Go
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Download core release archives
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Render and validate PKGBUILD & .SRCINFO
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/release/distgen.go render \
+            --version="$VERSION" \
+            --checksums=dist/checksums.txt \
+            --license=LICENSE \
+            --out=dist-manifests \
+            --target=aur
+          bash -n dist-manifests/aur/PKGBUILD
+
+          # 在官方 Arch Linux 容器中以非 root 用户校验 makepkg --printsrcinfo 零漂移与 namcap 零错误
+          AUR_ABS="$(pwd)/dist-manifests/aur"
+          docker run --rm -v "${AUR_ABS}:/aur:ro" archlinux:latest bash -euo pipefail -c '
+            pacman -Sy --noconfirm --needed namcap diffutils >/dev/null
+            useradd -m builder
+            install -d -o builder -g builder /work
+            cp /aur/PKGBUILD /aur/.SRCINFO /work/
+            chown -R builder:builder /work
+
+            su - builder -c "cd /work && makepkg --printsrcinfo > /work/.SRCINFO.generated"
+            diff -u /work/.SRCINFO /work/.SRCINFO.generated
+
+            namcap_rc=0
+            namcap_out="$(namcap /work/PKGBUILD 2>&1)" || namcap_rc=$?
+            if [ -n "$namcap_out" ]; then
+              printf "%s\n" "$namcap_out"
+            fi
+            if [ "$namcap_rc" -ne 0 ]; then
+              echo "ERROR: namcap exited with status ${namcap_rc}" >&2
+              exit "$namcap_rc"
+            fi
+            if printf "%s\n" "$namcap_out" | grep -qE "(^|[[:space:]])E:"; then
+              echo "ERROR: namcap reported PKGBUILD error(s)" >&2
+              exit 1
+            fi
+          '
+
+      - name: Push PKGBUILD and .SRCINFO to AUR
+        if: steps.creds.outputs.can_push == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          SSH_DIR="$RUNNER_TEMP/aur-ssh"
+          mkdir -p "$SSH_DIR"
+          chmod 700 "$SSH_DIR"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+
+          # 严格校验并锁定 aur.archlinux.org 官方 Ed25519 主机密钥指纹
+          ssh-keyscan -t ed25519 aur.archlinux.org > "$SSH_DIR/known_hosts" 2>/dev/null
+          GOT_FPR="$(ssh-keygen -lf "$SSH_DIR/known_hosts" | awk '{print $2; exit}')"
+          WANT_FPR="SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4"
+          if [ "$GOT_FPR" != "$WANT_FPR" ]; then
+            echo "::error::aur.archlinux.org SSH host key fingerprint mismatch (got '${GOT_FPR}', want '${WANT_FPR}')" >&2
+            exit 1
+          fi
+
+          export GIT_SSH_COMMAND="ssh -i ${SSH_DIR}/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=${SSH_DIR}/known_hosts -o StrictHostKeyChecking=yes"
+          git clone ssh://aur@aur.archlinux.org/xops-bin.git aur-repo
+          cp dist-manifests/aur/PKGBUILD aur-repo/PKGBUILD
+          cp dist-manifests/aur/.SRCINFO aur-repo/.SRCINFO
+          cd aur-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "::notice::AUR xops-bin already up to date for ${TAG}."
+          else
+            git commit -m "chore(xops-bin): release ${TAG}"
+            git push origin HEAD:master
+          fi
+
+      - name: Clean up AUR SSH key material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/aur-ssh"
+
+      - name: Dry-run notice
+        if: needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: echo "::notice::Dry run enabled — rendered and validated PKGBUILD/.SRCINFO without pushing to AUR."
+
+  publish-linux-repos:
+    name: Publish Linux APT/RPM/APK Repos (wentf9/xops-packages)
+    needs: [build-release, build-linux-packages, github-release]
+    if: >-
+      ${{ !cancelled() &&
+      needs.build-release.result == 'success' &&
+      needs.build-linux-packages.result == 'success' &&
+      (needs.github-release.result == 'success' || needs.github-release.result == 'skipped') &&
+      needs.build-release.outputs.run_linux_repos == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check credentials
+        id: creds
+        shell: bash
+        env:
+          DRY_RUN: ${{ needs.build-release.outputs.dry_run }}
+          EXPLICIT: ${{ needs.build-release.outputs.explicit_linux_repos }}
+          DIST_REPO_TOKEN: ${{ secrets.DIST_REPO_TOKEN }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          APK_SIGNING_PRIVATE_KEY: ${{ secrets.APK_SIGNING_PRIVATE_KEY }}
+          APK_SIGNING_PUBLIC_KEY: ${{ secrets.APK_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          missing_signing=()
+          [ -z "${GPG_PRIVATE_KEY:-}" ] && missing_signing+=("GPG_PRIVATE_KEY")
+          [ -z "${APK_SIGNING_PRIVATE_KEY:-}" ] && missing_signing+=("APK_SIGNING_PRIVATE_KEY")
+          [ -z "${APK_SIGNING_PUBLIC_KEY:-}" ] && missing_signing+=("APK_SIGNING_PUBLIC_KEY")
+
+          if [ "$DRY_RUN" = "true" ]; then
+            if [ "${#missing_signing[@]}" -gt 0 ]; then
+              echo "::notice::Dry run enabled — skipping signed APT/RPM/APK repo build because signing secrets are not configured: ${missing_signing[*]}"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              echo "can_push=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing_all=("${missing_signing[@]}")
+          [ -z "${DIST_REPO_TOKEN:-}" ] && missing_all+=("DIST_REPO_TOKEN")
+          if [ "${#missing_all[@]}" -gt 0 ]; then
+            if [ "$EXPLICIT" = "true" ]; then
+              echo "::error::Missing required secret(s) for manually dispatched channel 'linux-repos': ${missing_all[*]}" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping Linux APT/RPM/APK repository publish because required secret(s) are not configured: ${missing_all[*]}"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          echo "can_push=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout main repository at release tag
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-release.outputs.tag }}
+
+      - name: Set up Go
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Download core archives and Linux packages
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-core-archives
+          path: dist
+
+      - name: Download Linux packages
+        if: steps.creds.outputs.proceed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-packages
+          path: dist-pkg
+
+      - name: Install Linux repository indexing tools
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils createrepo-c rpm gnupg
+
+      - name: Render Linux repository metadata
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          go run ./scripts/release/distgen.go render \
+            --version="$VERSION" \
+            --checksums=dist/checksums.txt \
+            --out=dist-manifests \
+            --target=linux-repo-meta
+
+      - name: Checkout wentf9/xops-packages (gh-pages)
+        if: steps.creds.outputs.can_push == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: wentf9/xops-packages
+          ref: gh-pages
+          token: ${{ secrets.DIST_REPO_TOKEN }}
+          path: pages-repo
+
+      - name: Prepare dry-run pages directory
+        if: steps.creds.outputs.proceed == 'true' && steps.creds.outputs.can_push != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git clone --branch gh-pages --depth 1 https://github.com/wentf9/xops-packages.git pages-repo 2>/dev/null; then
+            mkdir -p pages-repo
+          fi
+
+      - name: Build and sign APT, RPM, and APK repositories
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          APK_SIGNING_PRIVATE_KEY: ${{ secrets.APK_SIGNING_PRIVATE_KEY }}
+          APK_SIGNING_PUBLIC_KEY: ${{ secrets.APK_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_STAGE="$RUNNER_TEMP/linux-repo-keys"
+          mkdir -p "$KEY_STAGE"
+          chmod 700 "$KEY_STAGE"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | tr -d '\r' > "$KEY_STAGE/gpg.priv"
+          printf '%s\n' "$APK_SIGNING_PRIVATE_KEY" | tr -d '\r' > "$KEY_STAGE/xops-release.rsa"
+          printf '%s\n' "$APK_SIGNING_PUBLIC_KEY" | tr -d '\r' > "$KEY_STAGE/xops-release.rsa.pub"
+          chmod 600 "$KEY_STAGE/gpg.priv" "$KEY_STAGE/xops-release.rsa"
+          chmod 644 "$KEY_STAGE/xops-release.rsa.pub"
+
+          REPO_ARGS=(
+            "--repo-dir=pages-repo"
+            "--pkg-dir=dist-pkg"
+            "--meta-dir=dist-manifests/linux-repo-meta"
+            "--gpg-key-file=${KEY_STAGE}/gpg.priv"
+            "--apk-key-file=${KEY_STAGE}/xops-release.rsa"
+            "--apk-pub-file=${KEY_STAGE}/xops-release.rsa.pub"
+            "--retain=5"
+          )
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            printf '%s' "$GPG_PASSPHRASE" > "$KEY_STAGE/gpg.pass"
+            chmod 600 "$KEY_STAGE/gpg.pass"
+            REPO_ARGS+=("--gpg-passphrase-file=${KEY_STAGE}/gpg.pass")
+          fi
+
+          bash scripts/release/build-linux-repos.sh "${REPO_ARGS[@]}"
+          rm -rf "$KEY_STAGE"
+
+      - name: Clean up signing keys on exit
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/linux-repo-keys"
+
+      - name: End-to-end verify signed APT, RPM, and APK repos in containers
+        if: steps.creds.outputs.proceed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERIFY_TMP="$(mktemp -d)"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ]; then
+              kill "$SERVER_PID" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$VERIFY_TMP"
+          }
+          trap cleanup EXIT
+
+          PORT=18432
+          python3 -m http.server "$PORT" --bind 127.0.0.1 --directory pages-repo >/dev/null 2>&1 &
+          SERVER_PID=$!
+          server_ready="false"
+          for _ in $(seq 1 20); do
+            if curl -fsS "http://127.0.0.1:${PORT}/gpg.key" >/dev/null 2>&1; then
+              server_ready="true"
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$server_ready" != "true" ]; then
+            echo "::error::Local HTTP verification server failed to become ready on 127.0.0.1:${PORT}" >&2
+            exit 1
+          fi
+
+          gpg --dearmor < pages-repo/gpg.key > "$VERIFY_TMP/xops-archive-keyring.gpg"
+          chmod 644 "$VERIFY_TMP/xops-archive-keyring.gpg"
+
+          echo "=== E2E verify APT repo in debian:bookworm-slim ==="
+          docker run --rm --network=host \
+            -v "${VERIFY_TMP}/xops-archive-keyring.gpg:/etc/apt/keyrings/xops-archive-keyring.gpg:ro" \
+            debian:bookworm-slim sh -eu -c "
+              printf 'deb [arch=%s signed-by=/etc/apt/keyrings/xops-archive-keyring.gpg] http://127.0.0.1:${PORT}/apt stable main\n' \"\$(dpkg --print-architecture)\" > /etc/apt/sources.list.d/xops.list
+              apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/xops.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+              apt-get install -y --no-install-recommends xops
+              test \"\$(cat /usr/share/xops/install-channel)\" = \"apt\"
+              test -s /usr/share/doc/xops/copyright
+              xops version --json | grep -q '\"version\"'
+              test ! -e /usr/bin/xops-migrate
+              if command -v xops-migrate >/dev/null 2>&1; then echo 'ERROR: unexpected xops-migrate binary' >&2; exit 1; fi
+            "
+
+          echo "=== E2E verify RPM repo in rockylinux:9 ==="
+          docker run --rm --network=host rockylinux:9 sh -eu -c "
+            printf '[xops-local]\nname=XOps Local Verify\nbaseurl=http://127.0.0.1:${PORT}/rpm/\$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=http://127.0.0.1:${PORT}/gpg.key\n' > /etc/yum.repos.d/xops-local.repo
+            dnf --disablerepo='*' --enablerepo='xops-local' install -y xops
+            test \"\$(cat /usr/share/xops/install-channel)\" = \"rpm\"
+            xops version --json | grep -q '\"version\"'
+            test ! -e /usr/bin/xops-migrate
+            if command -v xops-migrate >/dev/null 2>&1; then echo 'ERROR: unexpected xops-migrate binary' >&2; exit 1; fi
+          "
+
+          echo "=== E2E verify APK repo in alpine:3.21 ==="
+          docker run --rm --network=host alpine:3.21 sh -eu -c "
+            wget -qO /etc/apk/keys/xops-release.rsa.pub http://127.0.0.1:${PORT}/xops-release.rsa.pub
+            printf 'http://127.0.0.1:${PORT}/apk\n' > /etc/apk/repositories
+            apk update
+            apk add xops
+            test \"\$(cat /usr/share/xops/install-channel)\" = \"apk\"
+            xops version --json | grep -q '\"version\"'
+            test ! -e /usr/bin/xops-migrate
+            if command -v xops-migrate >/dev/null 2>&1; then echo 'ERROR: unexpected xops-migrate binary' >&2; exit 1; fi
+          "
+
+      - name: Commit and push updated Linux repositories to gh-pages
+        if: steps.creds.outputs.can_push == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.build-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd pages-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::Linux package repositories already up to date for ${TAG}."
+          else
+            # 仅在产物树实际变化时以单一 orphan 快照提交重建 gh-pages，避免已修剪的历史二进制对象累积突破 GitHub Pages 1 GB 上限
+            git checkout --orphan gh-pages-publish
+            git add -A
+            git commit -m "chore(packages): publish ${TAG}"
+            git push --force origin gh-pages-publish:gh-pages
+          fi
+
+      - name: Dry-run notice
+        if: needs.build-release.outputs.dry_run == 'true'
+        shell: bash
+        run: echo "::notice::Dry run enabled — skipped push to wentf9/xops-packages."
