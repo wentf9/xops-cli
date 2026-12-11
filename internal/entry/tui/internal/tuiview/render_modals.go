@@ -1,0 +1,332 @@
+package tuiview
+
+import (
+	"fmt"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/internal/entry/internal/termkit"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
+	"github.com/wentf9/xops-cli/internal/i18n"
+)
+
+const nodeFormLabelCols = 26
+
+type modalFrame struct {
+	startRow int
+	top      int
+	left     int
+	right    int
+}
+
+func computeModalFrame(style lipgloss.Style, startRow int) modalFrame {
+	return modalFrame{
+		startRow: startRow,
+		top:      style.GetMarginTop() + style.GetBorderTopSize() + style.GetPaddingTop(),
+		left:     style.GetMarginLeft() + style.GetBorderLeftSize() + style.GetPaddingLeft(),
+		right:    style.GetMarginRight() + style.GetBorderRightSize() + style.GetPaddingRight(),
+	}
+}
+
+func (f modalFrame) availInputCols(totalWidth, prefixCols int) int {
+	if totalWidth <= 0 {
+		return 0
+	}
+	return max(totalWidth-f.left-f.right-prefixCols, 1)
+}
+
+func (f modalFrame) cursorAt(prefixCols, cursorCol, innerY int) cursorHint {
+	return cursorHint{
+		x:     f.left + prefixCols + cursorCol,
+		y:     f.startRow + f.top + innerY,
+		valid: true,
+	}
+}
+
+func renderActiveModal(loc *i18n.Localizer, snap Snapshot, startRow int) (string, cursorHint, bool) {
+	frame := computeModalFrame(snap.Theme.ModalBorder, startRow)
+	switch {
+	case snap.VaultModal != nil && snap.VaultModal.Active():
+		text, cur := renderVaultUnlockModal(loc, snap, frame)
+		return text, cur, true
+	case snap.NodeForm != nil && snap.NodeForm.Active():
+		text, cur := renderNodeFormModal(loc, snap, frame)
+		return text, cur, true
+	case snap.ConfirmModal != nil && snap.ConfirmModal.Active():
+		return renderConfirmDeleteModal(loc, snap), cursorHint{}, true
+	case snap.BatchTagModal != nil && snap.BatchTagModal.Active():
+		text, cur := renderBatchTagModal(loc, snap, frame)
+		return text, cur, true
+	case snap.LogSourceModal != nil && snap.LogSourceModal.Active():
+		text, cur := renderLogSourceModal(loc, snap, frame)
+		return text, cur, true
+	default:
+		return "", cursorHint{}, false
+	}
+}
+
+func renderVaultUnlockModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
+	vm := snap.VaultModal
+	var b strings.Builder
+	var hint cursorHint
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(i18n.KeyTUIModalVaultTitle)))
+	b.WriteByte('\n')
+	if vm.UseKeyFile() {
+		b.WriteString(snap.Theme.FieldActive.Render(loc.T(i18n.KeyTUIModalVaultModeKeyFile)))
+	} else {
+		b.WriteString(snap.Theme.FieldIdle.Render(loc.T(i18n.KeyTUIModalVaultModePass)))
+		b.WriteByte('\n')
+		passPrefix := loc.T(i18n.KeyTUIModalVaultPassLabel) + ": "
+		prefixCols := termkit.StringWidth(passPrefix)
+		visibleMask, cursorCol := vm.Viewport(frame.availInputCols(snap.Width, prefixCols))
+		hint = frame.cursorAt(prefixCols, cursorCol, strings.Count(b.String(), "\n"))
+		b.WriteString(snap.Theme.FieldActive.Render(passPrefix + visibleMask))
+	}
+	if vm.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(vm.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalVaultHint)))
+	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
+	nf := snap.NodeForm
+	var b strings.Builder
+	var hint cursorHint
+	title := loc.T(i18n.KeyTUIModalNodeNewTitle)
+	switch {
+	case nf.IsEdit():
+		title = loc.T(i18n.KeyTUIModalNodeEditTitle, i18n.BoundStr("target", nf.Value(tuiform.NodeFieldID)))
+	case nf.IsBindHost():
+		title = loc.T(i18n.KeyTUIModalNodeBindTitle, i18n.BoundStr("target", PickStr(nf.OrigHostID(), nf.Value(tuiform.NodeFieldID))))
+	}
+	b.WriteString(snap.Theme.ModalTitle.Render(title))
+	for i := range tuiform.NodeFormFieldCount {
+		b.WriteByte('\n')
+		innerY := strings.Count(b.String(), "\n")
+		rowText, rowCursor := renderNodeFormRow(loc, snap, nf, tuiform.NodeFormField(i), frame, innerY)
+		b.WriteString(rowText)
+		if rowCursor.valid {
+			hint = rowCursor
+		}
+	}
+	if syncLabel := nf.SyncSourceLabel(); syncLabel != "" {
+		b.WriteByte('\n')
+		syncPrefix := "  " + termkit.PadRightCols(loc.T(i18n.KeyTUIModalNodeFieldSyncSource), nodeFormLabelCols) + ": "
+		b.WriteString(snap.Theme.Muted.Render(syncPrefix + SanitizeLogLine(syncLabel)))
+	}
+	if fb := nf.ProbeFeedback(); fb.IsValid() {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.Success.Render(loc.Render(fb)))
+	}
+	if nf.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(nf.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeOptionalIdentityHint)))
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeHint)))
+	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderNodeFormRow(
+	loc *i18n.Localizer,
+	snap Snapshot,
+	nf *tuiform.NodeForm,
+	field tuiform.NodeFormField,
+	frame modalFrame,
+	innerY int,
+) (string, cursorHint) {
+	label := loc.T(nodeFormFieldLabelKey(field))
+	prefix := "  "
+	style := snap.Theme.FieldIdle
+	focused := nf.Focus() == field
+	if focused {
+		prefix = "> "
+		style = snap.Theme.FieldActive
+	}
+	fieldPrefix := prefix + termkit.PadRightCols(label, nodeFormLabelCols) + ": "
+	if focused && !field.IsEnumField() {
+		prefixCols := termkit.StringWidth(fieldPrefix)
+		val, cursorCol := nf.FieldViewport(field, frame.availInputCols(snap.Width, prefixCols))
+		return style.Render(fieldPrefix + val), frame.cursorAt(prefixCols, cursorCol, innerY)
+	}
+	return style.Render(fieldPrefix + nf.Value(field)), cursorHint{}
+}
+
+func nodeFormFieldLabelKey(f tuiform.NodeFormField) domi18n.MessageID {
+	switch f {
+	case tuiform.NodeFieldID:
+		return i18n.KeyTUIModalNodeFieldID
+	case tuiform.NodeFieldEndpoint:
+		return i18n.KeyTUIModalNodeFieldEndpoint
+	case tuiform.NodeFieldUser:
+		return i18n.KeyTUIModalNodeFieldUser
+	case tuiform.NodeFieldAuthMode:
+		return i18n.KeyTUIModalNodeFieldAuth
+	case tuiform.NodeFieldCredential:
+		return i18n.KeyTUIModalNodeFieldCredential
+	case tuiform.NodeFieldAliases:
+		return i18n.KeyTUIModalNodeFieldAliases
+	case tuiform.NodeFieldTags:
+		return i18n.KeyTUIModalNodeFieldTags
+	case tuiform.NodeFieldGroup:
+		return i18n.KeyTUIModalNodeFieldGroup
+	case tuiform.NodeFieldPrivilege:
+		return i18n.KeyTUIModalNodeFieldPrivilege
+	case tuiform.NodeFieldProfiles:
+		return i18n.KeyTUIModalNodeFieldProfiles
+	default:
+		return i18n.KeyTUIModalNodeFieldDesc
+	}
+}
+
+func renderConfirmDeleteModal(loc *i18n.Localizer, snap Snapshot) string {
+	cm := snap.ConfirmModal
+	titleKey := i18n.KeyTUIModalDeleteTitle
+	bodyKey := i18n.KeyTUIModalDeleteBody
+	if cm.IsHost() {
+		titleKey = i18n.KeyTUIModalDeleteHostTitle
+		bodyKey = i18n.KeyTUIModalDeleteHostBody
+	}
+	var b strings.Builder
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(titleKey)))
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.BannerWrn.Render(loc.T(bodyKey, i18n.BoundStr("target", cm.NodeID()))))
+	if cm.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(cm.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalDeleteHint)))
+	return snap.Theme.ModalBorder.Render(b.String())
+}
+
+func renderBatchTagModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
+	bm := snap.BatchTagModal
+	var b strings.Builder
+	var hint cursorHint
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
+		i18n.KeyTUIModalBatchTagTitle,
+		i18n.Int("count", len(bm.NodeIDs())),
+	)))
+	b.WriteByte('\n')
+	addRow, addCur := renderModalInputRow(snap, loc.T(i18n.KeyTUIModalBatchTagAdd), bm.Focus() == tuiform.BatchTagFocusAdd, bm.AddText(), bm.AddViewport, frame, strings.Count(b.String(), "\n"))
+	b.WriteString(addRow)
+	if addCur.valid {
+		hint = addCur
+	}
+	b.WriteByte('\n')
+	remRow, remCur := renderModalInputRow(
+		snap,
+		loc.T(i18n.KeyTUIModalBatchTagRemove),
+		bm.Focus() == tuiform.BatchTagFocusRemove,
+		bm.RemoveText(),
+		bm.RemoveViewport,
+		frame,
+		strings.Count(b.String(), "\n"),
+	)
+	b.WriteString(remRow)
+	if remCur.valid {
+		hint = remCur
+	}
+	if bm.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(bm.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalBatchTagHint)))
+	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderLogSourceModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
+	lm := snap.LogSourceModal
+	var b strings.Builder
+	var hint cursorHint
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
+		i18n.KeyTUIModalLogsTitle,
+		i18n.BoundStr("target", PickStr(lm.Target(), "-")),
+	)))
+	b.WriteByte('\n')
+	fileTab := snap.Theme.TabIdle.Render(loc.T(i18n.KeyTUIModalLogsTabFile))
+	dockerTab := snap.Theme.TabIdle.Render(loc.T(i18n.KeyTUIModalLogsTabDocker))
+	if lm.Mode() == tuiform.LogSourceManualPath {
+		fileTab = snap.Theme.TabActive.Render(loc.T(i18n.KeyTUIModalLogsTabFile))
+	} else {
+		dockerTab = snap.Theme.TabActive.Render(loc.T(i18n.KeyTUIModalLogsTabDocker))
+	}
+	b.WriteString(fileTab + " " + dockerTab)
+	b.WriteByte('\n')
+	if lm.Mode() == tuiform.LogSourceManualPath {
+		row, rowCur := renderModalInputRow(snap, loc.T(i18n.KeyTUIModalLogsPathLabel), true, lm.PathInput(), lm.Viewport, frame, strings.Count(b.String(), "\n"))
+		b.WriteString(row)
+		hint = rowCur
+	} else {
+		renderDockerPickerBody(loc, snap, lm, &b)
+	}
+	if lm.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(lm.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalLogsHint)))
+	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderModalInputRow(
+	snap Snapshot,
+	label string,
+	focused bool,
+	fullText string,
+	viewport func(int) (string, int),
+	frame modalFrame,
+	innerY int,
+) (string, cursorHint) {
+	prefix := "  "
+	style := snap.Theme.FieldIdle
+	if focused {
+		prefix = "> "
+		style = snap.Theme.FieldActive
+	}
+	fieldPrefix := prefix + label + ": "
+	if !focused {
+		return style.Render(fieldPrefix + fullText), cursorHint{}
+	}
+	prefixCols := termkit.StringWidth(fieldPrefix)
+	val, cursorCol := viewport(frame.availInputCols(snap.Width, prefixCols))
+	return style.Render(fieldPrefix + val), frame.cursorAt(prefixCols, cursorCol, innerY)
+}
+
+func renderDockerPickerBody(loc *i18n.Localizer, snap Snapshot, lm *tuiform.LogSourceModal, b *strings.Builder) {
+	if lm.DockerLoading() {
+		b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalLogsDockerLoading)))
+		return
+	}
+	containers := lm.Containers()
+	if len(containers) == 0 {
+		b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalLogsDockerEmpty)))
+		return
+	}
+	maxRows := max(snap.Height-14, 5)
+	start, end := tuiform.VisibleWindow(lm.SelectedIdx(), len(containers), maxRows)
+	for i := start; i < end; i++ {
+		c := containers[i]
+		prefix := "  "
+		if i == lm.SelectedIdx() {
+			prefix = "> "
+		}
+		line := fmt.Sprintf("%s%-20s %-12s %-24s %s", prefix, c.Name, ShortID(c.ID), c.Image, c.Status)
+		if i == lm.SelectedIdx() {
+			b.WriteString(snap.Theme.Selected.Render(line))
+		} else {
+			b.WriteString(line)
+		}
+		if i+1 < end {
+			b.WriteByte('\n')
+		}
+	}
+}

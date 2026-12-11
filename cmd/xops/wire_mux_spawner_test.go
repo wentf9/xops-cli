@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"go.uber.org/goleak"
+
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/engine"
+	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/entry/cli"
+	"github.com/wentf9/xops-cli/internal/entry/muxdaemon"
+)
+
+type muxSpawnerStubVaultControl struct {
+	status ports.VaultStatus
+	err    error
+}
+
+func (s *muxSpawnerStubVaultControl) Init(ctx context.Context, pass *secret.SecretBox) error {
+	return nil
+}
+
+func (s *muxSpawnerStubVaultControl) Unlock(ctx context.Context, pass *secret.SecretBox) error {
+	return nil
+}
+
+func (s *muxSpawnerStubVaultControl) Lock(ctx context.Context) error {
+	return nil
+}
+
+func (s *muxSpawnerStubVaultControl) Status(ctx context.Context) (ports.VaultStatus, error) {
+	return s.status, s.err
+}
+
+type stubVaultRouter struct {
+	stores map[string]ports.VaultControlPort
+}
+
+func (r *stubVaultRouter) ControlFor(store string) (ports.VaultControlPort, error) {
+	if ctrl, ok := r.stores[store]; ok {
+		return ctrl, nil
+	}
+	return nil, ports.ErrNotFound
+}
+
+func (r *stubVaultRouter) ControlledStores() []string {
+	res := make([]string, 0, len(r.stores))
+	for k := range r.stores {
+		res = append(res, k)
+	}
+	return res
+}
+
+func TestIsAnyOfflineVaultLocked_PassphraseStoreAndExternalHelper(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	ctx := context.Background()
+
+	passLockedStatus, err := ports.NewVaultStatus(ports.VaultStatusSpec{
+		State:          ports.VaultStateLocked,
+		NonInteractive: false,
+	})
+	if err != nil {
+		t.Fatalf("NewVaultStatus(passLocked): %v", err)
+	}
+	ctrlLocked := &muxSpawnerStubVaultControl{status: passLockedStatus}
+
+	locked, err := isAnyOfflineVaultLocked(ctx, ctrlLocked, nil)
+	if err != nil || !locked {
+		t.Fatalf("口令模式锁定状态期望 (true, nil)，实际: (%v, %v)", locked, err)
+	}
+
+	helperLockedStatus, err := ports.NewVaultStatus(ports.VaultStatusSpec{
+		State:          ports.VaultStateLocked,
+		NonInteractive: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVaultStatus(helperLocked): %v", err)
+	}
+	ctrlHelper := &muxSpawnerStubVaultControl{status: helperLockedStatus}
+
+	locked, err = isAnyOfflineVaultLocked(ctx, ctrlHelper, nil)
+	if err != nil || locked {
+		t.Fatalf("external_helper 锁定状态期望 (false, nil)，实际: (%v, %v)", locked, err)
+	}
+
+	unlockedStatus, err := ports.NewVaultStatus(ports.VaultStatusSpec{
+		State: ports.VaultStateUnlocked,
+	})
+	if err != nil {
+		t.Fatalf("NewVaultStatus(unlocked): %v", err)
+	}
+	ctrlUnlocked := &muxSpawnerStubVaultControl{status: unlockedStatus}
+
+	router := &stubVaultRouter{
+		stores: map[string]ports.VaultControlPort{
+			"ext":   ctrlHelper,
+			"extra": ctrlLocked,
+		},
+	}
+
+	locked, err = isAnyOfflineVaultLocked(ctx, ctrlUnlocked, router)
+	if err != nil || !locked {
+		t.Fatalf("路由中包含口令锁定库时期望 (true, nil)，实际: (%v, %v)", locked, err)
+	}
+}
+
+func TestDecodeDetachedMuxReceipt_ErrorCodeAndReadyMapping(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	assertReadyReceiptDecoded(t)
+	assertErrorReceiptCodeMapping(t)
+
+	runDir, err := pathalg.ParseLocalDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("ParseLocalDir: %v", err)
+	}
+	mgr := newDetachedProcessSpawnerManager(runDir, nil)
+	defer mgr.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, cErr := mgr.Spawn(ctx, cli.DetachedMuxSpawnRequest{TargetSpec: "test-host"}); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("已取消 ctx 期望 context.Canceled，实际=%v", cErr)
+	}
+}
+
+func assertReadyReceiptDecoded(t *testing.T) {
+	t.Helper()
+	readyBytes, err := muxdaemon.MarshalHandshakeReceipt(muxdaemon.HandshakeReceipt{
+		Version:        muxdaemon.HandshakeVersion,
+		Ready:          true,
+		PID:            4321,
+		SocketPath:     "/tmp/xops-mux.sock",
+		ReusedExisting: true,
+		Forwards: []muxdaemon.HandshakeForwardReceipt{
+			{Direction: engine.ForwardLocal, BindAddr: "127.0.0.1:8080", TargetAddr: "10.0.0.2:80"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MarshalHandshakeReceipt(ready): %v", err)
+	}
+	res, err := decodeDetachedMuxReceipt(readyBytes)
+	if err != nil {
+		t.Fatalf("decodeDetachedMuxReceipt(ready) 失败: %v", err)
+	}
+	if res.PID != 4321 || res.SocketPath != "/tmp/xops-mux.sock" || !res.ReusedExisting || len(res.Forwards) != 1 {
+		t.Fatalf("Ready 回执投影失真: %+v", res)
+	}
+}
+
+func assertErrorReceiptCodeMapping(t *testing.T) {
+	t.Helper()
+	invBytes, err := muxdaemon.MarshalHandshakeReceipt(muxdaemon.HandshakeReceipt{
+		Version:   muxdaemon.HandshakeVersion,
+		Ready:     false,
+		ErrorCode: "invalid_request",
+		Error:     "requires at least one forward or command",
+	})
+	if err != nil {
+		t.Fatalf("MarshalHandshakeReceipt(invalid_request): %v", err)
+	}
+	if _, invErr := decodeDetachedMuxReceipt(invBytes); !errors.Is(invErr, engine.ErrInvalidRequest) {
+		t.Fatalf("ErrorCode=invalid_request 期望 errors.Is(err, engine.ErrInvalidRequest)==true，实际=%v", invErr)
+	}
+
+	for _, code := range []string{"auth_failed", "dial_failed", ""} {
+		otherBytes, mErr := muxdaemon.MarshalHandshakeReceipt(muxdaemon.HandshakeReceipt{
+			Version:   muxdaemon.HandshakeVersion,
+			Ready:     false,
+			ErrorCode: code,
+			Error:     "authentication rejected",
+		})
+		if mErr != nil {
+			t.Fatalf("MarshalHandshakeReceipt(%q): %v", code, mErr)
+		}
+		if _, otherErr := decodeDetachedMuxReceipt(otherBytes); otherErr == nil || errors.Is(otherErr, engine.ErrInvalidRequest) {
+			t.Fatalf("ErrorCode=%q 期望非 ErrInvalidRequest 错误，实际=%v", code, otherErr)
+		}
+	}
+
+	if _, emptyErr := decodeDetachedMuxReceipt([]byte(`{"version":1,"ready":false}`)); emptyErr == nil || errors.Is(emptyErr, engine.ErrInvalidRequest) {
+		t.Fatalf("空错误未就绪回执期望普通握手失败，实际=%v", emptyErr)
+	}
+	if _, badJSONErr := decodeDetachedMuxReceipt([]byte("{not-json")); badJSONErr == nil || errors.Is(badJSONErr, engine.ErrInvalidRequest) {
+		t.Fatalf("损坏 JSON 回执期望普通握手失败，实际=%v", badJSONErr)
+	}
+}
