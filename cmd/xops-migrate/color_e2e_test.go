@@ -156,6 +156,8 @@ func TestCLI_ApplyColorProgressOverwriteAndJSONIsolation(t *testing.T) {
 	wd := mustParseLocalDir(t, workDir)
 	dstColor := filepath.Join(workDir, "v2-color")
 	dstPlain := filepath.Join(workDir, "v2-plain")
+	dstColorCanon := mustParseLocalDir(t, dstColor).String()
+	dstPlainCanon := mustParseLocalDir(t, dstPlain).String()
 
 	var alwaysOut, alwaysErr bytes.Buffer
 	code := runCLI(context.Background(), []string{"apply", "--color=always", "--source", cfgPath, "--target-dir", dstColor, "--yes"}, cliDeps{
@@ -166,7 +168,7 @@ func TestCLI_ApplyColorProgressOverwriteAndJSONIsolation(t *testing.T) {
 	}
 	assertMigrateBalancedSGR(t, alwaysOut.String())
 	assertMigrateBalancedSGR(t, alwaysErr.String())
-	if !strings.Contains(alwaysOut.String(), "\x1b[32mmigration applied:\x1b[0m") || !strings.Contains(alwaysOut.String(), "\x1b[36m"+filepath.Join(dstColor, "config.yaml")+"\x1b[0m") {
+	if !strings.Contains(alwaysOut.String(), "\x1b[32mmigration applied:\x1b[0m") || !strings.Contains(alwaysOut.String(), "\x1b[36m"+dstColorCanon+"/config.yaml\x1b[0m") {
 		t.Fatalf("apply stdout 缺少语义着色: %q", alwaysOut.String())
 	}
 	if !strings.Contains(alwaysErr.String(), "\x1b[34m[phase 2/3]\x1b[0m") || !strings.Contains(alwaysErr.String(), "\x1b[34m[phase 3/3]\x1b[0m") {
@@ -181,13 +183,17 @@ func TestCLI_ApplyColorProgressOverwriteAndJSONIsolation(t *testing.T) {
 	if code != exitOK || strings.Contains(plainOut.String(), "\x1b") || strings.Contains(plainErr.String(), "\x1b") {
 		t.Fatalf("apply --color=never 必须零 ANSI: code=%d out=%q err=%q", code, plainOut.String(), plainErr.String())
 	}
-	normAlwaysOut := strings.ReplaceAll(stripMigrateSGR(alwaysOut.String()), dstColor, "<DST>")
-	normPlainOut := strings.ReplaceAll(plainOut.String(), dstPlain, "<DST>")
+	normDst := func(s, raw, canon string) string {
+		s = strings.ReplaceAll(s, canon, "<DST>")
+		return strings.ReplaceAll(s, raw, "<DST>")
+	}
+	normAlwaysOut := normDst(stripMigrateSGR(alwaysOut.String()), dstColor, dstColorCanon)
+	normPlainOut := normDst(plainOut.String(), dstPlain, dstPlainCanon)
 	if normAlwaysOut != normPlainOut {
 		t.Fatalf("apply stdout Strip-SGR 不一致:\nalways=%q\nplain=%q", normAlwaysOut, normPlainOut)
 	}
-	normAlwaysErr := strings.ReplaceAll(stripMigrateSGR(alwaysErr.String()), dstColor, "<DST>")
-	normPlainErr := strings.ReplaceAll(plainErr.String(), dstPlain, "<DST>")
+	normAlwaysErr := normDst(stripMigrateSGR(alwaysErr.String()), dstColor, dstColorCanon)
+	normPlainErr := normDst(plainErr.String(), dstPlain, dstPlainCanon)
 	if normAlwaysErr != normPlainErr {
 		t.Fatalf("apply stderr Strip-SGR 不一致:\nalways=%q\nplain=%q", normAlwaysErr, normPlainErr)
 	}
