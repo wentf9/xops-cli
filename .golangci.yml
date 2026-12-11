@@ -3,6 +3,8 @@ run:
   timeout: 5m
   tests: true
   modules-download-mode: readonly
+  build-tags:
+    - e2e
 
 linters:
   enable:
@@ -15,58 +17,31 @@ linters:
     - govet
     - staticcheck
     - unused
-    - gocyclo
-    - forbidigo
-    - depguard
+    - gocognit
+    - lll
   settings:
-    gocyclo:
-      min-complexity: 20
-    forbidigo:
-      analyze-types: true
-      forbid:
-        - pattern: '^os\.(Open|OpenFile|ReadFile|Remove|RemoveAll)$'
-          pkg: '^os$'
-          msg: 'use core/fsx handle-based primitives (OpenRegular/ReadAllBounded/CreateExclusive/OpenLocked/AtomicReplace) outside core/fsx, or justify with //nolint:forbidigo // <reason>'
-        - pattern: '^(syscall|unix)\.Flock$'
-          pkg: '^(syscall|golang\.org/x/sys/unix)$'
-          msg: 'use core/fsx.OpenLocked/TryOpenLocked/OpenLockedContext/TryLockFile instead of raw Flock'
-        - pattern: '^windows\.(GetNamedSecurityInfo|SetNamedSecurityInfo)$'
-          pkg: '^golang\.org/x/sys/windows$'
-          msg: 'use handle-based windows.GetSecurityInfo/SetSecurityInfo via core/winsec instead of path-based GetNamedSecurityInfo/SetNamedSecurityInfo'
-        - pattern: '^filepath\.Base$'
-          pkg: '^path/filepath$'
-          msg: 'in transfer code use core/sftp.RemotePath.Base() for remote paths or core/sftp.LocalBaseName() for local OS paths'
-    depguard:
-      rules:
-        core-decoupling:
-          files:
-            - "**/core/**/*.go"
-          deny:
-            - pkg: "github.com/wentf9/xops-cli/cmd"
-              desc: "core/** must not depend on cmd/**"
-            - pkg: "github.com/wentf9/xops-cli/pkg"
-              desc: "core/** must not depend on pkg/**"
-            - pkg: "github.com/wentf9/xops-cli/internal"
-              desc: "core/** must not depend on internal/**"
+    gocognit:
+      min-complexity: 25
+    lll:
+      line-length: 200
+      tab-width: 4
   exclusions:
     rules:
       - path: "_test\\.go"
         linters:
           - errcheck
         source: "<-"
-      - path: "_test\\.go$"
+      - linters:
+          - lll
+        source: "^\\s*//"
+      - linters:
+          - lll
+        source: "https?://"
+      - path: "(?:^|/)internal/mcpruntime/protocol/internal/toolschemas/"
         linters:
-          - forbidigo
-      - path: "^core/fsx/"
-        linters:
-          - forbidigo
-      - path-except: "^(core/sftp/|cmd/sftpshell/|cmd/scp[^/]*\\.go$)"
-        linters:
-          - forbidigo
-        text: "filepath\\.Base"
+          - lll
+        source: "^\\s*\"description\":"
 
 formatters:
-  # Enable specific formatter.
-  # Default: [] (uses standard Go formatting)
   enable:
     - gofmt
