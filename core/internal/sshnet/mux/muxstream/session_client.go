@@ -142,7 +142,7 @@ func (s *RemoteSession) Start(ctx context.Context, cmd execution.CommandPlan, st
 	if !cmd.IsValid() {
 		return ports.ErrInvalidArgument
 	}
-	if err := s.checkForwardAgentCap(streams); err != nil {
+	if err := s.checkSessionForwardCaps(streams); err != nil {
 		return err
 	}
 	cmdJSON, err := EncodeCommandPlan(cmd)
@@ -158,7 +158,7 @@ func (s *RemoteSession) StartShell(ctx context.Context, streams ports.ExecStream
 	if err := checkSessionCtxAndPTY(ctx, streams); err != nil {
 		return err
 	}
-	if err := s.checkForwardAgentCap(streams); err != nil {
+	if err := s.checkSessionForwardCaps(streams); err != nil {
 		return err
 	}
 	body := s.appendSessionAttrs(nil, streams)
@@ -170,6 +170,9 @@ func (s *RemoteSession) StartSubsystem(ctx context.Context, subsystem string, st
 	if err := checkSessionCtxAndPTY(ctx, streams); err != nil {
 		return err
 	}
+	if streams.ForwardX11.IsSome() {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem_forward_x11"))
+	}
 	if !IsValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
@@ -179,7 +182,7 @@ func (s *RemoteSession) StartSubsystem(ctx context.Context, subsystem string, st
 	if !s.caps.Has(CapXOpsSubsystem) {
 		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "subsystem"))
 	}
-	if err := s.checkForwardAgentCap(streams); err != nil {
+	if err := s.checkSessionForwardCaps(streams); err != nil {
 		return err
 	}
 	body := s.appendSessionAttrs(AppendStr(nil, subsystem), streams)
@@ -187,20 +190,27 @@ func (s *RemoteSession) StartSubsystem(ctx context.Context, subsystem string, st
 	return s.launch(ctx, SessMsgStartSubsystem, body, noCmd, streams, 0, streams.Stdin, true)
 }
 
-func (s *RemoteSession) checkForwardAgentCap(streams ports.ExecStreams) error {
+func (s *RemoteSession) checkSessionForwardCaps(streams ports.ExecStreams) error {
 	if s == nil || !s.valid {
 		return ports.ErrClosed
 	}
 	if streams.ForwardAgent.IsSome() && !s.caps.Has(CapXOpsForwardAgent) {
 		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_agent"))
 	}
+	if streams.ForwardX11.IsSome() && !s.caps.Has(CapXOpsForwardX11) {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_x11"))
+	}
 	return nil
 }
 
 func (s *RemoteSession) appendSessionAttrs(dst []byte, streams ports.ExecStreams) []byte {
 	dst = EncodePTYAndEnv(dst, streams.PTY, streams.Env)
-	if s.caps.Has(CapXOpsForwardAgent) {
+	// 若协商了 CapXOpsForwardX11，即使未协商 CapXOpsForwardAgent 亦须先写出 ForwardAgentOpt(0) 以保帧位置对齐。
+	if s.caps.Has(CapXOpsForwardAgent) || s.caps.Has(CapXOpsForwardX11) {
 		dst = EncodeForwardAgentOpt(dst, streams.ForwardAgent)
+	}
+	if s.caps.Has(CapXOpsForwardX11) {
+		dst = EncodeForwardX11Opt(dst, streams.ForwardX11)
 	}
 	return dst
 }
@@ -216,6 +226,9 @@ func checkSessionCtxAndPTY(ctx context.Context, streams ports.ExecStreams) error
 		return ports.ErrInvalidArgument
 	}
 	if ag, ok := streams.ForwardAgent.Get(); ok && (!ag.IsValid() || IsDisabledAgentSpec(ag)) {
+		return ports.ErrInvalidArgument
+	}
+	if fx11, ok := streams.ForwardX11.Get(); ok && !fx11.IsValid() {
 		return ports.ErrInvalidArgument
 	}
 	if esc, ok := streams.EscapeChar.Get(); ok && !esc.IsValid() {

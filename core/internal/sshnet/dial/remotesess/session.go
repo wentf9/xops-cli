@@ -18,6 +18,7 @@ import (
 
 type SessionHooks struct {
 	ActivateAgentForward func(ctx context.Context, spec inventory.AgentSpec) (revoke func(), allowed bool, err error)
+	ActivateX11Forward   func(ctx context.Context, spec ports.X11ForwardSpec) (act chanconn.X11Activation, allowed bool, err error)
 	OnClose              func()
 	OnDiag               func(ctx context.Context, level uint8, msg string)
 }
@@ -53,6 +54,7 @@ type Session struct {
 	starting        bool
 	subsystemLegacy bool
 	agentRevoke     func()
+	x11Revoke       func()
 	outBridgeW      *io.PipeWriter
 	errBridgeW      *io.PipeWriter
 	bridgesDone     chan struct{}
@@ -249,6 +251,9 @@ func (s *Session) StartSubsystem(ctx context.Context, subsystem string, streams 
 	if err := checkSessionStartArgs(ctx, streams); err != nil {
 		return err
 	}
+	if streams.ForwardX11.IsSome() {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem_forward_x11"))
+	}
 	if !execution.IsValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
@@ -269,6 +274,9 @@ func checkSessionStartArgs(ctx context.Context, streams ports.ExecStreams) error
 		return ports.ErrInvalidArgument
 	}
 	if fa, ok := streams.ForwardAgent.Get(); ok && !fa.IsValid() {
+		return ports.ErrInvalidArgument
+	}
+	if fx11, ok := streams.ForwardX11.Get(); ok && !fx11.IsValid() {
 		return ports.ErrInvalidArgument
 	}
 	if esc, ok := streams.EscapeChar.Get(); ok && !esc.IsValid() {
@@ -293,15 +301,18 @@ func (s *Session) launchSession(
 	_, startErr := chanconn.RunMultiplexedOp(ctx, s.lifeNursery, func() (struct{}, error) {
 		if eErr := s.applyForwardAgentEnvAndPTY(ctx, streams); eErr != nil {
 			s.revokeAgentEpoch()
+			s.revokeX11Epoch()
 			return struct{}{}, eErr
 		}
 		if opErr := startOp(); opErr != nil {
 			s.revokeAgentEpoch()
+			s.revokeX11Epoch()
 			return struct{}{}, opErr
 		}
 		return struct{}{}, nil
 	}, func(struct{}) {
 		s.revokeAgentEpoch()
+		s.revokeX11Epoch()
 		s.closeUnderlying()
 	})
 	if startErr != nil {

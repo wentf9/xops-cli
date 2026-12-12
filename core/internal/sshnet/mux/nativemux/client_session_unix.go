@@ -155,6 +155,9 @@ func (s *RemoteSession) StartSubsystem(ctx context.Context, subsystem string, st
 	if err := validateStartArgs(ctx, streams); err != nil {
 		return err
 	}
+	if streams.ForwardX11.IsSome() {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem_forward_x11"))
+	}
 	if !muxstream.IsValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
@@ -179,6 +182,15 @@ func validateStartArgs(ctx context.Context, streams ports.ExecStreams) error {
 		if !muxstream.IsDefaultAgentSpec(ag) {
 			// 原生 PROTOCOL.mux v4 仅支持布尔 want_agent_forwarding，无法传自定义路径，失败关闭。
 			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_agent"))
+		}
+	}
+	if fx11, ok := streams.ForwardX11.Get(); ok {
+		if !fx11.IsValid() {
+			return ports.ErrInvalidArgument
+		}
+		if fx11.XAuthLocation().IsSome() {
+			// 原生 PROTOCOL.mux v4 仅支持布尔 want_x11_forwarding，无法传递自定义 XAuthLocation，失败关闭。
+			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_x11"))
 		}
 	}
 	if esc, ok := streams.EscapeChar.Get(); ok && !esc.IsValid() {
@@ -300,7 +312,7 @@ func (s *RemoteSession) launchWithNativeTTY(ctx context.Context, cmdStr string, 
 		return err
 	}
 	wire := NewSessionWire{
-		ReqID: 1, WantTTY: true, WantAgent: streams.ForwardAgent.IsSome(),
+		ReqID: 1, WantTTY: true, WantX11: streams.ForwardX11.IsSome(), WantAgent: streams.ForwardAgent.IsSome(),
 		Subsystem: subsystem, EscapeChar: resolveNativeEscapeChar(true, streams), Term: pty.Term(), Cmd: cmdStr, Env: streams.Env,
 	}
 	err = chanconn.RunWithAbortWatchdog(ctx, func() { _ = conn.Close() }, func() error {
@@ -353,7 +365,7 @@ func (s *RemoteSession) launchWithPipes(ctx context.Context, cmdStr string, subs
 		return err
 	}
 	wire := NewSessionWire{
-		ReqID: 1, WantAgent: streams.ForwardAgent.IsSome(),
+		ReqID: 1, WantX11: streams.ForwardX11.IsSome(), WantAgent: streams.ForwardAgent.IsSome(),
 		Subsystem: subsystem, EscapeChar: resolveNativeEscapeChar(false, streams), Cmd: cmdStr, Env: streams.Env,
 	}
 	err = chanconn.RunWithAbortWatchdog(ctx, func() { _ = conn.Close() }, func() error {

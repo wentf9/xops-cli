@@ -34,6 +34,7 @@ type muxServerState struct {
 	planDigest         algebraic.Option[plan.PlanDigest]
 	masterMeta         MasterMeta
 	forwardAgentPolicy ForwardAgentPolicy
+	forwardX11Policy   ForwardX11Policy
 	disallowNativeMux  bool
 	forwardBindOpts    ports.ForwardBindOptions
 	startedAt          time.Time
@@ -131,6 +132,7 @@ func (m *MuxSocket) serveResolved(
 		planDigest:         cfg.planDigest,
 		masterMeta:         cfg.masterMeta,
 		forwardAgentPolicy: cfg.forwardAgentPolicy,
+		forwardX11Policy:   cfg.forwardX11Policy,
 		disallowNativeMux:  cfg.disallowNativeMux,
 		forwardBindOpts:    cfg.forwardBindOpts,
 		startedAt:          now,
@@ -255,7 +257,7 @@ func (st *muxServerState) spawnClientHandler(n *conc.Nursery, conn net.Conn) err
 
 func (st *muxServerState) handleClientConn(ctx context.Context, conn net.Conn) {
 	_ = conn.SetDeadline(st.owner.handshakeDeadline(ctx))
-	if err := muxstream.WriteHelloEx(conn, true, muxstream.AllXOpsCaps, encodeMasterHelloExts(st.forwardAgentPolicy)); err != nil {
+	if err := muxstream.WriteHelloEx(conn, true, muxstream.AllXOpsCaps, encodeMasterHelloExts(st.forwardAgentPolicy, st.forwardX11Policy)); err != nil {
 		return
 	}
 	if _, err := muxstream.ReadHello(conn); err != nil {

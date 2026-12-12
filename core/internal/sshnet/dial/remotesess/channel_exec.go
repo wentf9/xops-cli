@@ -3,6 +3,7 @@ package remotesess
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"slices"
 
@@ -31,10 +32,19 @@ type (
 		Height   uint32
 		Modelist string
 	}
+	x11ReqPayload struct {
+		SingleConnection bool
+		AuthProtocol     string
+		AuthCookie       string
+		ScreenNumber     uint32
+	}
 )
 
 func (s *Session) applyForwardAgentEnvAndPTY(ctx context.Context, streams ports.ExecStreams) error {
 	if err := s.applyForwardAgent(ctx, streams); err != nil {
+		return err
+	}
+	if err := s.applyForwardX11(ctx, streams); err != nil {
 		return err
 	}
 	if len(streams.Env) > 0 {
@@ -85,6 +95,62 @@ func (s *Session) applyForwardAgent(ctx context.Context, streams ports.ExecStrea
 		return nil
 	}
 	s.emitDiag(ctx, 2, "remote server accepted auth-agent-req@openssh.com")
+	return nil
+}
+
+func (s *Session) applyForwardX11(ctx context.Context, streams ports.ExecStreams) error {
+	fx11Spec, hasX11 := streams.ForwardX11.Get()
+	if !hasX11 {
+		return nil
+	}
+	if s.hooks.ActivateX11Forward == nil {
+		if fx11Spec.Strict() {
+			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "forward_x11"))
+		}
+		s.emitDiag(ctx, 1, "X11 forwarding requested but no X11 router is attached; continuing session without X11 forwarding")
+		return nil
+	}
+	act, allowed, err := s.hooks.ActivateX11Forward(ctx, fx11Spec)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, ports.ErrNilContext) || errors.Is(err, ports.ErrInvalidArgument) || errors.Is(err, ports.ErrClosed) || fx11Spec.Strict() {
+			return err
+		}
+		s.emitDiag(ctx, 1, "X11 forwarding setup failed or disallowed; continuing session without X11 forwarding")
+		return nil
+	}
+	if !allowed {
+		if act.Revoke != nil {
+			act.Revoke()
+		}
+		if fx11Spec.Strict() {
+			return domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyUCSessForwardX11Disallowed)
+		}
+		s.emitDiag(ctx, 1, "X11 forwarding skipped: disallowed by policy or unavailable")
+		return nil
+	}
+	if !s.setX11Revoke(act.Revoke) {
+		return ports.ErrClosed
+	}
+	payload := x11ReqPayload{
+		SingleConnection: false,
+		AuthProtocol:     act.AuthProtocol,
+		AuthCookie:       act.FakeCookieHex,
+		ScreenNumber:     act.ScreenNumber,
+	}
+	ok, err := s.sendChannelRequest("x11-req", true, ssh.Marshal(&payload))
+	if err != nil {
+		s.revokeX11Epoch()
+		return err
+	}
+	if !ok {
+		s.revokeX11Epoch()
+		if fx11Spec.Strict() {
+			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyDialX11Rejected)
+		}
+		s.emitDiag(ctx, 1, "remote server rejected x11-req; continuing session without X11 forwarding")
+		return nil
+	}
+	s.emitDiag(ctx, 2, "remote server accepted x11-req")
 	return nil
 }
 
@@ -195,6 +261,35 @@ func (s *Session) revokeAgentEpoch() {
 	s.mu.Lock()
 	fn := s.agentRevoke
 	s.agentRevoke = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Session) setX11Revoke(fn func()) bool {
+	if fn == nil {
+		return true
+	}
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		fn()
+		return false
+	}
+	prev := s.x11Revoke
+	s.x11Revoke = fn
+	s.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	return true
+}
+
+func (s *Session) revokeX11Epoch() {
+	s.mu.Lock()
+	fn := s.x11Revoke
+	s.x11Revoke = nil
 	s.mu.Unlock()
 	if fn != nil {
 		fn()

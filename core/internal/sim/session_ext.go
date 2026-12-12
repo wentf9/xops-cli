@@ -19,6 +19,7 @@ type (
 	SimTUNDevicePort = memtree.TUNDevicePort
 	SimForwardHandle = memtree.ForwardHandle
 	SimSSHAgent      = simports.SSHAgent
+	SimX11Forward    = simports.X11Forward
 	SimShellProbe    = simports.ShellProbe
 	SimForwarder     = simports.Forwarder
 )
@@ -30,6 +31,10 @@ func NewSimEnvPort(env map[string]string, id ports.LocalIdentityInfo) *SimEnvPor
 func NewSimTUNDevicePort() *SimTUNDevicePort { return memtree.NewTUNDevicePort(ErrSimNotInitialized) }
 
 func NewSimSSHAgent(keys ...ports.PublicKeyInfo) *SimSSHAgent { return simports.NewSSHAgent(keys...) }
+
+func NewSimX11Forward(entropy ports.Entropy) *SimX11Forward {
+	return simports.NewX11Forward(entropy)
+}
 
 func NewSimShellProbe(result ports.ShellProbeResult) *SimShellProbe {
 	return simports.NewShellProbe(result)

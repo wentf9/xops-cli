@@ -32,10 +32,20 @@ func (ioSet startedSessionIO) closeStdin() {
 }
 
 func ServeSessionBridge(ctx context.Context, conn net.Conn, sess ports.RemoteSession) {
-	ServeSessionBridgeWithPolicy(ctx, conn, sess, nil)
+	ServeSessionBridgeWithPolicies(ctx, conn, sess, nil, nil)
 }
 
 func ServeSessionBridgeWithPolicy(ctx context.Context, conn net.Conn, sess ports.RemoteSession, resolveAgent SessionAgentResolver) {
+	ServeSessionBridgeWithPolicies(ctx, conn, sess, resolveAgent, nil)
+}
+
+func ServeSessionBridgeWithPolicies(
+	ctx context.Context,
+	conn net.Conn,
+	sess ports.RemoteSession,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) {
 	fw := NewSyncFrameWriter(conn)
 	var (
 		msgType uint32
@@ -51,7 +61,7 @@ func ServeSessionBridgeWithPolicy(ctx context.Context, conn net.Conn, sess ports
 	}); err != nil {
 		return
 	}
-	ioSet, err := claimAndStartRemoteSession(ctx, sess, msgType, body, resolveAgent)
+	ioSet, err := claimAndStartRemoteSession(ctx, sess, msgType, body, resolveAgent, resolveX11)
 	if err != nil {
 		failBody := AppendU32(AppendStr(AppendU32(nil, 0), err.Error()), encodeSessionStartErrCode(err))
 		_ = fw.Write(SessMsgStarted, failBody)
@@ -65,7 +75,14 @@ func ServeSessionBridgeWithPolicy(ctx context.Context, conn net.Conn, sess ports
 	runSessionPumps(ctx, conn, fw, sess, ioSet)
 }
 
-func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, msgType uint32, body []byte, resolveAgent SessionAgentResolver) (startedSessionIO, error) {
+func claimAndStartRemoteSession(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	msgType uint32,
+	body []byte,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) (startedSessionIO, error) {
 	stdoutR, e1 := sess.StdoutPipe()
 	stderrR, e2 := sess.StderrPipe()
 	if err := cmp.Or(e1, e2); err != nil {
@@ -79,13 +96,13 @@ func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, m
 	)
 	switch msgType {
 	case SessMsgStartExec:
-		inR, inW, startErr = startExecOnUpstream(ctx, sess, &rd, resolveAgent)
+		inR, inW, startErr = startExecOnUpstream(ctx, sess, &rd, resolveAgent, resolveX11)
 	case SessMsgStartShell:
 		inR, inW = io.Pipe()
-		startErr = startShellOnUpstream(ctx, sess, &rd, inR, resolveAgent)
+		startErr = startShellOnUpstream(ctx, sess, &rd, inR, resolveAgent, resolveX11)
 	case SessMsgStartSubsystem:
 		inR, inW = io.Pipe()
-		startErr = startSubsystemOnUpstream(ctx, sess, &rd, inR, resolveAgent)
+		startErr = startSubsystemOnUpstream(ctx, sess, &rd, inR, resolveAgent, resolveX11)
 	default:
 		startErr = domi18n.EF(ports.ErrCorruptData, domi18n.KeyMuxUnexpectedFrame, domi18n.Str("actual", fmt.Sprintf("%#x", msgType)), domi18n.Str("expected", "SessMsgStart"))
 	}
@@ -97,12 +114,21 @@ func claimAndStartRemoteSession(ctx context.Context, sess ports.RemoteSession, m
 	return ioSet, nil
 }
 
-func decodeUpstreamStreams(rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) (ports.ExecStreams, error) {
+func decodeUpstreamStreams(
+	rd *Reader,
+	inR io.Reader,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) (ports.ExecStreams, error) {
 	ptyOpt, env, err := DecodePTYAndEnv(rd)
 	if err != nil {
 		return ports.ExecStreams{}, err
 	}
 	reqAgent, err := DecodeForwardAgentOpt(rd)
+	if err != nil {
+		return ports.ExecStreams{}, err
+	}
+	reqX11, err := DecodeForwardX11Opt(rd)
 	if err != nil {
 		return ports.ExecStreams{}, err
 	}
@@ -113,10 +139,23 @@ func decodeUpstreamStreams(rd *Reader, inR io.Reader, resolveAgent SessionAgentR
 			return ports.ExecStreams{}, err
 		}
 	}
-	return ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env, ForwardAgent: effAgent}, nil
+	effX11 := reqX11
+	if resolveX11 != nil {
+		effX11, err = resolveX11(reqX11)
+		if err != nil {
+			return ports.ExecStreams{}, err
+		}
+	}
+	return ports.ExecStreams{Stdin: inR, PTY: ptyOpt, Env: env, ForwardAgent: effAgent, ForwardX11: effX11}, nil
 }
 
-func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, resolveAgent SessionAgentResolver) (*io.PipeReader, *io.PipeWriter, error) {
+func startExecOnUpstream(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	rd *Reader,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) (*io.PipeReader, *io.PipeWriter, error) {
 	rawCmd, err := rd.ReadBytes()
 	if err != nil {
 		return nil, nil, err
@@ -135,22 +174,36 @@ func startExecOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Read
 		inR, inW = io.Pipe()
 		streamIn = inR
 	}
-	streams, err := decodeUpstreamStreams(rd, streamIn, resolveAgent)
+	streams, err := decodeUpstreamStreams(rd, streamIn, resolveAgent, resolveX11)
 	if err != nil {
 		return inR, inW, err
 	}
 	return inR, inW, sess.Start(ctx, cmd, streams)
 }
 
-func startShellOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
-	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
+func startShellOnUpstream(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	rd *Reader,
+	inR io.Reader,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) error {
+	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent, resolveX11)
 	if err != nil {
 		return err
 	}
 	return sess.StartShell(ctx, streams)
 }
 
-func startSubsystemOnUpstream(ctx context.Context, sess ports.RemoteSession, rd *Reader, inR io.Reader, resolveAgent SessionAgentResolver) error {
+func startSubsystemOnUpstream(
+	ctx context.Context,
+	sess ports.RemoteSession,
+	rd *Reader,
+	inR io.Reader,
+	resolveAgent SessionAgentResolver,
+	resolveX11 SessionX11Resolver,
+) error {
 	subsystem, err := rd.ReadString()
 	if err != nil {
 		return err
@@ -158,9 +211,12 @@ func startSubsystemOnUpstream(ctx context.Context, sess ports.RemoteSession, rd 
 	if !IsValidSubsystemName(subsystem) {
 		return ports.ErrInvalidArgument
 	}
-	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent)
+	streams, err := decodeUpstreamStreams(rd, inR, resolveAgent, resolveX11)
 	if err != nil {
 		return err
+	}
+	if streams.ForwardX11.IsSome() {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyCommonNotSupported, domi18n.Str("feature", "subsystem_forward_x11"))
 	}
 	subSess, ok := sess.(ports.SubsystemRemoteSession)
 	if !ok {

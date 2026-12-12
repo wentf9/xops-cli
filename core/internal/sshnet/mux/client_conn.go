@@ -3,6 +3,7 @@ package mux
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -38,6 +39,9 @@ type MuxTransportConn struct {
 	masterPID            uint32
 	masterAgentPolicy    ForwardAgentPolicy
 	hasMasterAgentPolicy bool
+	masterX11Policy      ForwardX11Policy
+	hasMasterX11Policy   bool
+	masterX11PolicyErr   error
 	peerDetail           string
 	lifeNursery          *conc.Nursery
 
@@ -57,6 +61,9 @@ func newMuxTransportConn(
 	masterPID uint32,
 	agentPolicy ForwardAgentPolicy,
 	hasAgentPolicy bool,
+	x11Policy ForwardX11Policy,
+	hasX11Policy bool,
+	x11PolicyErr error,
 	peerDetail string,
 ) (*MuxTransportConn, error) {
 	lifeN, err := conc.NewNursery(context.Background())
@@ -73,6 +80,9 @@ func newMuxTransportConn(
 		masterPID:            masterPID,
 		masterAgentPolicy:    agentPolicy,
 		hasMasterAgentPolicy: hasAgentPolicy,
+		masterX11Policy:      x11Policy,
+		hasMasterX11Policy:   hasX11Policy,
+		masterX11PolicyErr:   x11PolicyErr,
 		peerDetail:           peerDetail,
 		lifeNursery:          lifeN,
 		valid:                true,
@@ -137,6 +147,41 @@ func (c *MuxTransportConn) CheckForwardAgentCompat(requested algebraic.Option[in
 		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_agent"))
 	}
 	_, err := c.masterAgentPolicy.CheckPassenger(requested)
+	return err
+}
+
+func (c *MuxTransportConn) MasterForwardX11Policy() (ForwardX11Policy, bool) {
+	if c == nil || !c.valid {
+		return ForwardX11Policy{}, false
+	}
+	return c.masterX11Policy, c.hasMasterX11Policy
+}
+
+func (c *MuxTransportConn) CheckForwardX11Compat(requested algebraic.Option[ports.X11ForwardSpec]) error {
+	if c == nil || !c.valid {
+		return ports.ErrClosed
+	}
+	reqSpec, wantsX11 := requested.Get()
+	if !wantsX11 {
+		return nil
+	}
+	if !reqSpec.IsValid() {
+		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "forward_x11"))
+	}
+	if !c.supportsXOps {
+		// 原生 OpenSSH ControlMaster 仅支持布尔 want_x11_forwarding，无法传递自定义 XAuthLocation。
+		if reqSpec.XAuthLocation().IsSome() {
+			return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_x11"))
+		}
+		return nil
+	}
+	if errors.Is(c.masterX11PolicyErr, ports.ErrCorruptData) {
+		return c.masterX11PolicyErr
+	}
+	if !c.caps.Has(muxstream.CapXOpsForwardX11) || !c.hasMasterX11Policy {
+		return domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_x11"))
+	}
+	_, err := c.masterX11Policy.CheckPassenger(requested)
 	return err
 }
 

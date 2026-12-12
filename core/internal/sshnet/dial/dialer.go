@@ -61,11 +61,15 @@ func (d *Dialer) DialHop(ctx context.Context, hop plan.HopSpec, hopDigest plan.H
 		HopDigest:            hopDigest,
 		Endpoint:             hop.Endpoint(),
 		Clock:                d.clock,
+		Entropy:              d.entropy,
 		OpenRemoteFS:         d.openRemoteFS,
 		Agent:                d.agent,
 		DisallowForwardAgent: d.disallowForwardAgent || !hop.Transport().ForwardAgent(),
 		DefaultAgentSpec:     defaultAgent,
 		IdentityAgentDisable: agentDisabled,
+		X11:                  d.x11,
+		DisallowForwardX11:   d.disallowForwardX11 || !hop.Transport().ForwardX11(),
+		AllowTrustedX11:      !d.disallowForwardX11 && hop.Transport().ForwardX11() && hop.Transport().ForwardX11Trusted(),
 		OnDiag:               d.diagEmitter(),
 	})
 	if err != nil {

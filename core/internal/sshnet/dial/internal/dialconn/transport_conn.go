@@ -35,11 +35,15 @@ type Config struct {
 	HopDigest            plan.HopDigest
 	Endpoint             netaddr.Endpoint
 	Clock                ports.Clock
+	Entropy              ports.Entropy
 	OpenRemoteFS         RemoteFSFactory
 	Agent                ports.SSHAgentPort
 	DisallowForwardAgent bool
 	DefaultAgentSpec     algebraic.Option[inventory.AgentSpec]
 	IdentityAgentDisable bool
+	X11                  ports.X11ForwardPort
+	DisallowForwardX11   bool
+	AllowTrustedX11      bool
 	OnDiag               DiagEmitFunc
 }
 
@@ -60,6 +64,7 @@ type TransportConn struct {
 	openRemoteFS RemoteFSFactory
 	onDiag       DiagEmitFunc
 	agentRouter  *chanconn.AgentForwardRouter
+	x11Router    *chanconn.X11ForwardRouter
 	lifeNursery  *conc.Nursery
 	waitDone     chan struct{}
 
@@ -103,6 +108,17 @@ func New(cfg Config) (*TransportConn, error) {
 			emitDiag(cfg.OnDiag, dCtx, level, "sshnet.dial.agent", hostLabel, msg)
 		},
 	})
+	x11Router := chanconn.NewX11ForwardRouter(chanconn.X11ForwardRouterConfig{
+		LifeNursery:  lifeN,
+		X11:          cfg.X11,
+		Clock:        cfg.Clock,
+		Entropy:      cfg.Entropy,
+		Disallow:     cfg.DisallowForwardX11,
+		AllowTrusted: cfg.AllowTrustedX11,
+		OnDiag: func(dCtx context.Context, level uint8, msg string) {
+			emitDiag(cfg.OnDiag, dCtx, level, "sshnet.dial.x11", hostLabel, msg)
+		},
+	})
 	tc := &TransportConn{
 		client:         client,
 		rawConn:        cfg.RawConn,
@@ -112,15 +128,23 @@ func New(cfg Config) (*TransportConn, error) {
 		openRemoteFS:   cfg.OpenRemoteFS,
 		onDiag:         cfg.OnDiag,
 		agentRouter:    router,
+		x11Router:      x11Router,
 		lifeNursery:    lifeN,
 		waitDone:       make(chan struct{}),
 		activeForwards: make(map[uint64]*trackedForward),
 		valid:          true,
 	}
 	tc.alive.Store(true)
-	// 常驻排空 auth-agent@openssh.com，防止未消费入站通道阻塞 -R 等其他通道。
+	// 常驻排空 auth-agent@openssh.com 与 x11，防止未消费入站通道阻塞 -R 等其他通道。
 	incomingAgent := client.HandleChannelOpen(chanconn.AgentForwardChannelType)
 	if err := router.StartDrain(incomingAgent); err != nil {
+		close(tc.waitDone)
+		_ = tc.Close()
+		return nil, err
+	}
+	incomingX11 := client.HandleChannelOpen(chanconn.X11ChannelType)
+	if err := x11Router.StartDrain(incomingX11); err != nil {
+		close(tc.waitDone)
 		_ = tc.Close()
 		return nil, err
 	}
@@ -130,6 +154,7 @@ func New(cfg Config) (*TransportConn, error) {
 		_ = tc.client.Wait()
 		return nil
 	}); err != nil {
+		close(tc.waitDone)
 		_ = tc.Close()
 		return nil, err
 	}
@@ -205,7 +230,11 @@ func (c *TransportConn) Close() error {
 		}
 		<-c.waitDone
 		nErr := c.lifeNursery.Close()
-		c.closeErr = errors.Join(cErr, rErr, nErr)
+		var x11Err error
+		if c.x11Router != nil {
+			x11Err = c.x11Router.Close()
+		}
+		c.closeErr = errors.Join(cErr, rErr, nErr, x11Err)
 	})
 	return c.closeErr
 }
@@ -265,6 +294,12 @@ func (c *TransportConn) OpenSession(ctx context.Context) (ports.RemoteSession, e
 				return nil, false, nil
 			}
 			return c.agentRouter.ActivateSession(aCtx, spec)
+		},
+		ActivateX11Forward: func(xCtx context.Context, spec ports.X11ForwardSpec) (chanconn.X11Activation, bool, error) {
+			if c.x11Router == nil {
+				return chanconn.X11Activation{}, false, ports.ErrClosed
+			}
+			return c.x11Router.ActivateSession(xCtx, spec)
 		},
 		OnClose: func() {
 			closedOnce.Do(func() { c.activeSessions.Add(-1) })
