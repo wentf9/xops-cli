@@ -77,20 +77,6 @@ func (d Display) DisplayNumberString() string {
 	return strconv.FormatUint(uint64(d.displayNum), 10)
 }
 
-func (d Display) unixSocketPath() string {
-	if !d.IsValid() {
-		return ""
-	}
-	switch d.kind {
-	case DisplayKindUnixLocal:
-		return fmt.Sprintf("/tmp/.X11-unix/X%d", d.displayNum)
-	case DisplayKindUnixPath:
-		return d.socketPath
-	default:
-		return ""
-	}
-}
-
 // ParseDisplay parses and validates an X11 $DISPLAY string.
 // Supported formats:
 //   - Local Unix display: ":N", ":N.S", "unix:N", "unix:N.S"

@@ -387,14 +387,16 @@ func parseSSHConfigDump(raw string) map[string]string {
 	return m
 }
 
-func assertSSHConfigDump52Options(t *testing.T, refMap, gotMap map[string]string) {
+func assertSSHConfigDump56Options(t *testing.T, refMap, gotMap map[string]string) {
 	t.Helper()
-	if len(gotMap) != 52 {
-		t.Fatalf("ADR-021 xops ssh -G 期望精确输出 52 项选项，实际=%d", len(gotMap))
+	if len(gotMap) != 56 {
+		t.Fatalf("ADR-021 xops ssh -G 期望精确输出 56 项选项，实际=%d", len(gotMap))
 	}
 	for _, key := range []string{
-		"hostname", "port", "user", "forwardagent", "identitiesonly",
-		"stricthostkeychecking", "serveraliveinterval", "serveralivecountmax",
+		"hostname", "port", "user", "forwardagent",
+		"forwardx11", "forwardx11trusted", "forwardx11timeout",
+		"identitiesonly", "stricthostkeychecking",
+		"serveraliveinterval", "serveralivecountmax",
 	} {
 		wantVal := normalizeSSHGDumpVal(key, refMap[key])
 		gotVal := normalizeSSHGDumpVal(key, gotMap[key])
@@ -402,6 +404,9 @@ func assertSSHConfigDump52Options(t *testing.T, refMap, gotMap map[string]string
 			t.Fatalf("ssh -G 字段 %q 与真实 OpenSSH 失配: got=%q want=%q (raw got=%q ref=%q)",
 				key, gotVal, wantVal, gotMap[key], refMap[key])
 		}
+	}
+	if _, exists := gotMap["xauthlocation"]; !exists {
+		t.Fatalf("ssh -G 缺少 xauthlocation 字段")
 	}
 	for _, dropped := range []string{
 		"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots",
@@ -413,7 +418,7 @@ func assertSSHConfigDump52Options(t *testing.T, refMap, gotMap map[string]string
 	}
 }
 
-func assertSSHConfigDumpJSON52(t *testing.T, raw string) {
+func assertSSHConfigDumpJSON56(t *testing.T, raw string) {
 	t.Helper()
 	var parsed struct {
 		OK          bool                `json:"ok"`
@@ -425,9 +430,14 @@ func assertSSHConfigDumpJSON52(t *testing.T, raw string) {
 	if err := jsonv2.Unmarshal([]byte(raw), &parsed); err != nil {
 		t.Fatalf("Unmarshal ssh -G --json 失败: %v raw=%q", err, raw)
 	}
-	if !parsed.OK || parsed.Origin != "ad_hoc" || parsed.OptionCount != 52 || len(parsed.Entries) != 52 || len(parsed.Options) != 52 {
-		t.Fatalf("ssh -G --json 52 项契约失配: ok=%v origin=%q count=%d entries=%d options=%d",
+	if !parsed.OK || parsed.Origin != "ad_hoc" || parsed.OptionCount != 56 || len(parsed.Entries) != 56 || len(parsed.Options) != 56 {
+		t.Fatalf("ssh -G --json 56 项契约失配: ok=%v origin=%q count=%d entries=%d options=%d",
 			parsed.OK, parsed.Origin, parsed.OptionCount, len(parsed.Entries), len(parsed.Options))
+	}
+	for _, reqKey := range []string{"forwardx11", "forwardx11trusted", "forwardx11timeout", "xauthlocation"} {
+		if _, exists := parsed.Options[reqKey]; !exists {
+			t.Fatalf("ssh -G --json 缺少 X11 字段 %q", reqKey)
+		}
 	}
 	for _, dropped := range []string{
 		"canonicalizehostname", "canonicaldomains", "canonicalizemaxdots",

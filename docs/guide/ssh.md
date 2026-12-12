@@ -126,7 +126,7 @@ xops ssh --no-remember deploy@192.0.2.50
   - **非信任模式（`-X`）严格不降级**：默认 `ForwardX11Trusted=no` 必须经本机 `xauth generate ... untrusted` 生成受限 Cookie。若本机缺少 `xauth` 或 X Server 不支持 `SECURITY` 扩展（如部分 Xwayland/Windows 环境），绝不静默降级为 trusted，而是明确报错并提示信任远端时改用 `-Y` / `ForwardX11Trusted=yes`。
   - **信任模式（`-Y`）风险提升**：启用 `ForwardX11Trusted=yes` 会将操作风险提升至 `dangerous`（自动归一 `ForwardX11Timeout` 为不限时），审计日志中对 `$DISPLAY` 以 `sha256:` 哈希脱敏记录。
   - **显式请求严格失败关闭**：CLI 显式指定 `-X`、`-Y` 或 `-o ForwardX11=yes` 时，若 `$DISPLAY` 缺失/非法、`xauth` 准备失败或远端 `sshd` 拒绝 `x11-req`，立即中止会话并返回非零退出码；仅配置文件继承 `forward_x11: true` 时按告警降级/继续会话处理。
-  - **安全隔离边界**：中间跳（`ProxyJump`）与子系统（`-s`）强制剥离 X11；`--policy strict_agent`、MCP 服务端（独立于按需开启的 MCP `gui` 工具）与 Playbook v2 / 批量自动化中物理禁止并自动裁剪继承配置；连接池摘要严格隔离 `disabled / untrusted / trusted` 三档。
+  - **安全隔离边界**：中间跳（`ProxyJump`）与子系统（`-s`）强制剥离 X11；`--policy strict_agent`、MCP 服务端（独立于按需开启的 MCP `gui` 工具）与 Playbook v2（`RunPlaybook`）始终拒绝显式 X11 并自动裁剪继承配置；批量执行（`BatchExec`）不会请求 X11 转发，并在 `strict_agent`/MCP 策略下同样拒绝显式请求并裁剪继承配置；连接池摘要严格隔离 `disabled / untrusted / trusted` 三档。
 
 - **默认超时与保活**：`ConnectTimeout` 默认 `15s`（交互提示期间暂停计时；CLI 可传 `-o ConnectTimeout=0` 或 `none` 关闭，YAML 中用 `0s`）。`ServerAliveInterval` 默认 `30s`、`ServerAliveCountMax` 默认 `3`（90 秒死链探测，`-o ServerAliveInterval=0` 可关闭）。
 - **后台脱离（`-f` / `ForkAfterAuthentication` / `ControlPersist`）**：Linux、macOS、Windows 和 FreeBSD 均支持认证后独立进程后台运行。若离线凭据库处于锁定状态，会先保持交互完成解锁后再脱离后台。

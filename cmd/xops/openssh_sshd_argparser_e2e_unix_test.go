@@ -84,7 +84,7 @@ func assertRealSSHPostTargetFlagsAndAliases(t *testing.T, sb *realSSHDSandbox, b
 	if err != nil || code != 0 {
 		t.Fatalf("ssh node1 -G --json 失败: code=%d err=%v stdout=%q stderr=%q", code, err, stdout, stderr)
 	}
-	assertManagedSSHConfigDumpJSON52(t, stdout, "node1", sb.port, sb.tools.username)
+	assertManagedSSHConfigDumpJSON56(t, stdout, "node1", sb.port, sb.tools.username)
 
 	stdout, stderr, code, err = runCompiledXops(binPath, iso.env, nil,
 		"ssh", "node1", "--port", "2299", "--user", "overrideuser", "-G", "--json",
@@ -93,7 +93,7 @@ func assertRealSSHPostTargetFlagsAndAliases(t *testing.T, sb *realSSHDSandbox, b
 		t.Fatalf("ssh node1 --port 2299 --user overrideuser -G --json 失败: code=%d err=%v stdout=%q stderr=%q",
 			code, err, stdout, stderr)
 	}
-	assertManagedSSHConfigDumpJSON52(t, stdout, "node1", "2299", "overrideuser")
+	assertManagedSSHConfigDumpJSON56(t, stdout, "node1", "2299", "overrideuser")
 }
 
 func assertRealSSHAdHocPostTargetAliases(t *testing.T, sb *realSSHDSandbox, binPath string) {
@@ -121,7 +121,7 @@ func assertRealSSHAdHocPostTargetAliases(t *testing.T, sb *realSSHDSandbox, binP
 	}
 }
 
-func assertManagedSSHConfigDumpJSON52(t *testing.T, raw, wantTarget, wantPort, wantUser string) {
+func assertManagedSSHConfigDumpJSON56(t *testing.T, raw, wantTarget, wantPort, wantUser string) {
 	t.Helper()
 	var parsed struct {
 		OK          bool                `json:"ok"`
@@ -135,15 +135,21 @@ func assertManagedSSHConfigDumpJSON52(t *testing.T, raw, wantTarget, wantPort, w
 		t.Fatalf("Unmarshal ssh node1 -G --json 失败: %v raw=%q", err, raw)
 	}
 	if !parsed.OK || parsed.Target != wantTarget || parsed.Origin != "managed" ||
-		parsed.OptionCount != 52 || len(parsed.Entries) != 52 || len(parsed.Options) != 52 {
+		parsed.OptionCount != 56 || len(parsed.Entries) != 56 || len(parsed.Options) != 56 {
 		t.Fatalf("ssh node1 -G --json 契约失配: ok=%v target=%q origin=%q count=%d entries=%d options=%d",
 			parsed.OK, parsed.Target, parsed.Origin, parsed.OptionCount, len(parsed.Entries), len(parsed.Options))
 	}
 	if !slices.Equal(parsed.Options["hostname"], []string{"127.0.0.1"}) ||
 		!slices.Equal(parsed.Options["port"], []string{wantPort}) ||
-		!slices.Equal(parsed.Options["user"], []string{wantUser}) {
-		t.Fatalf("ssh node1 -G --json 关键字段失配: hostname=%v port=%v user=%v",
-			parsed.Options["hostname"], parsed.Options["port"], parsed.Options["user"])
+		!slices.Equal(parsed.Options["user"], []string{wantUser}) ||
+		!slices.Equal(parsed.Options["forwardx11"], []string{"no"}) ||
+		!slices.Equal(parsed.Options["forwardx11trusted"], []string{"no"}) ||
+		!slices.Equal(parsed.Options["forwardx11timeout"], []string{"1200"}) ||
+		!slices.Equal(parsed.Options["xauthlocation"], []string{"none"}) {
+		t.Fatalf("ssh node1 -G --json 关键字段失配: hostname=%v port=%v user=%v fx11=%v fx11t=%v fx11to=%v xauth=%v",
+			parsed.Options["hostname"], parsed.Options["port"], parsed.Options["user"],
+			parsed.Options["forwardx11"], parsed.Options["forwardx11trusted"],
+			parsed.Options["forwardx11timeout"], parsed.Options["xauthlocation"])
 	}
 }
 
