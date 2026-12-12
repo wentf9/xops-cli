@@ -66,15 +66,17 @@ func EmitForwardAgentClippedDiag(ctx context.Context, sink ports.DiagnosticSink,
 
 type SandboxResolutionPolicy struct {
 	DisallowForwardAgent bool
+	DisallowForwardX11   bool
 	DisallowDNSResolve   bool
 	DisallowAdHocRules   bool
 }
 
-func NewSandboxResolutionPolicy(sandbox bool) SandboxResolutionPolicy {
+func NewSandboxResolutionPolicy(disallowFA, disallowX11 bool) SandboxResolutionPolicy {
 	return SandboxResolutionPolicy{
-		DisallowForwardAgent: sandbox,
-		DisallowDNSResolve:   sandbox,
-		DisallowAdHocRules:   sandbox,
+		DisallowForwardAgent: disallowFA,
+		DisallowForwardX11:   disallowX11,
+		DisallowDNSResolve:   disallowFA,
+		DisallowAdHocRules:   disallowFA,
 	}
 }
 

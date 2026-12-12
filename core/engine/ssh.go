@@ -61,6 +61,7 @@ func (f *SessionFacade) Exec(ctx context.Context, req ExecRequest) (res executio
 	defer closeStreamIfNonNil(req.OperationStream)
 	e := f.engine()
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
+	cliOpts = engineutil.MirrorForwardX11IntoCLI(!req.Target.IsZero(), cliOpts, req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx,
 		req.RequestTTY,
 		req.Target,
@@ -86,12 +87,14 @@ func (f *SessionFacade) Exec(ctx context.Context, req ExecRequest) (res executio
 		nodeExec = resolved.NodeExecution()
 	}
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	fx11Opt, fx11TrOpt, fx11ToOpt, xauthOpt := engineutil.ResolveSessionX11Overrides(resolved.Policy(), req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	escOpt, escHelp := resolveSessionEscapeChar(resolved, req.EscapeChar, req.EscapeHelpText)
 	return mapRes(e.session.Exec(runCtx, ucsess.ExecRequest{
 		Plan: resolved.Plan(), Command: cmdPlan, CommandIntent: cmdIntent, WorkDir: req.WorkDir, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
 		NodeID: resolved.NodeID(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode, Term: req.Term,
 		EscapeChar: escOpt, EscapeHelpText: escHelp,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardX11: fx11Opt, ForwardX11Trusted: fx11TrOpt, ForwardX11Timeout: fx11ToOpt, XAuthLocation: xauthOpt, ExplicitForwardX11: req.ExplicitForwardX11,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 	}))
 }
@@ -100,6 +103,7 @@ func (f *SessionFacade) ExecWithSpill(ctx context.Context, req ExecRequest, spil
 	defer closeStreamIfNonNil(req.OperationStream)
 	e := f.engine()
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
+	cliOpts = engineutil.MirrorForwardX11IntoCLI(!req.Target.IsZero(), cliOpts, req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx,
 		req.RequestTTY,
 		req.Target,
@@ -125,12 +129,14 @@ func (f *SessionFacade) ExecWithSpill(ctx context.Context, req ExecRequest, spil
 		nodeExec = resolved.NodeExecution()
 	}
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	fx11Opt, fx11TrOpt, fx11ToOpt, xauthOpt := engineutil.ResolveSessionX11Overrides(resolved.Policy(), req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	escOpt, escHelp := resolveSessionEscapeChar(resolved, req.EscapeChar, req.EscapeHelpText)
 	return mapRes(e.session.ExecWithSpill(runCtx, ucsess.ExecRequest{
 		Plan: resolved.Plan(), Command: cmdPlan, CommandIntent: cmdIntent, WorkDir: req.WorkDir, NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride,
 		NodeID: resolved.NodeID(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode, Term: req.Term,
 		EscapeChar: escOpt, EscapeHelpText: escHelp,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardX11: fx11Opt, ForwardX11Trusted: fx11TrOpt, ForwardX11Timeout: fx11ToOpt, XAuthLocation: xauthOpt, ExplicitForwardX11: req.ExplicitForwardX11,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 	}, spill))
 }
@@ -187,7 +193,7 @@ func (f *SessionFacade) RunExplicitSSHSession(ctx context.Context, req ExplicitS
 		ExplicitCLI: req.ExplicitCLI, Plan: resolved.Plan(), Policy: pol, ExplicitCommand: explicitCmd, Subsystem: req.Subsystem,
 		NodeExecution: nodeExec, ExecutionOverride: req.ExecutionOverride, NodeID: resolved.NodeID(), Term: req.Term,
 		Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: ttyMode,
-		EscapeHelpText: req.EscapeHelpText, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		EscapeHelpText: req.EscapeHelpText, ExplicitForwardAgent: req.ExplicitForwardAgent, ExplicitForwardX11: req.ExplicitForwardX11,
 		ExecutePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
 		OnStarted:                   req.OnStarted,
 		PrivilegePolicy:             effPrivPol, PrivilegeTargetUser: req.PrivilegeTargetUser,
@@ -200,6 +206,7 @@ func (f *SessionFacade) InteractiveSSH(ctx context.Context, req InteractiveSSHRe
 	defer closeStreamIfNonNil(req.OperationStream)
 	e := f.engine()
 	cliOpts := engineutil.MirrorForwardAgentIntoCLI(!req.Target.IsZero(), req.CLIOptions, req.ForwardAgent)
+	cliOpts = engineutil.MirrorForwardX11IntoCLI(!req.Target.IsZero(), cliOpts, req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	runCtx, cleanup, ttyMode, resolved, out, err := e.prepareSSHSession(ctx,
 		req.RequestTTY,
 		req.Target,
@@ -218,6 +225,7 @@ func (f *SessionFacade) InteractiveSSH(ctx context.Context, req InteractiveSSHRe
 	}
 	defer func() { cleanup(err == nil) }()
 	faOpt, iaOpt := engineutil.ResolveSessionAgentOverrides(resolved.Policy(), req.ForwardAgent, req.IdentityAgent)
+	fx11Opt, fx11TrOpt, fx11ToOpt, xauthOpt := engineutil.ResolveSessionX11Overrides(resolved.Policy(), req.ForwardX11, req.ForwardX11Trusted, req.ForwardX11Timeout, req.XAuthLocation)
 	effPrivPol := inventory.ResolveNodeOrAutoPrivilegePolicy(req.PrivilegePolicy, req.UseNodePrivilegeDefault, resolved.Privilege())
 	passRef := req.PasswordRef
 	if isActivePrivilegePolicy(effPrivPol) {
@@ -228,6 +236,7 @@ func (f *SessionFacade) InteractiveSSH(ctx context.Context, req InteractiveSSHRe
 		Plan: resolved.Plan(), NodeID: resolved.NodeID(), NodeExecution: resolved.NodeExecution(), Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr,
 		RequestTTY: ttyMode, Term: req.Term, EscapeChar: escOpt, EscapeHelpText: escHelp,
 		ForwardAgent: faOpt, IdentityAgent: iaOpt, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardX11: fx11Opt, ForwardX11Trusted: fx11TrOpt, ForwardX11Timeout: fx11ToOpt, XAuthLocation: xauthOpt, ExplicitForwardX11: req.ExplicitForwardX11,
 		PrivilegePolicy: effPrivPol, PrivilegeTargetUser: req.PrivilegeTargetUser,
 		PasswordRef: passRef, PromptMode: req.PromptMode, PrivilegeTimeout: req.PrivilegeTimeout,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
@@ -419,6 +428,8 @@ func (f *SessionFacade) RunSSH(ctx context.Context, req RunSSHRequest) (executio
 		Stdin: req.Stdin, Stdout: req.Stdout, Stderr: req.Stderr, RequestTTY: req.RequestTTY, Term: req.Term,
 		EscapeChar: req.EscapeChar, EscapeHelpText: req.EscapeHelpText,
 		ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardX11: req.ForwardX11, ForwardX11Trusted: req.ForwardX11Trusted,
+		ForwardX11Timeout: req.ForwardX11Timeout, XAuthLocation: req.XAuthLocation, ExplicitForwardX11: req.ExplicitForwardX11,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 		RememberMode: req.RememberMode, RememberAllowNonInteractive: req.RememberAllowNonInteractive, RememberAlias: req.RememberAlias,
 	})

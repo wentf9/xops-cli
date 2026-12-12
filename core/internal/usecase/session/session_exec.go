@@ -36,6 +36,11 @@ type sessionRunSpec struct {
 	forwardAgent                algebraic.Option[option.ForwardAgentSpec]
 	identityAgent               algebraic.Option[option.IdentityAgentSpec]
 	explicitForwardAgent        bool
+	forwardX11                  algebraic.Option[bool]
+	forwardX11Trusted           algebraic.Option[bool]
+	forwardX11Timeout           algebraic.Option[algebraic.Duration]
+	xauthLocation               algebraic.Option[option.XAuthLocationSpec]
+	explicitForwardX11          bool
 	explicitCLI                 bool
 	policy                      option.EffectivePolicy
 	executePostAuthLocalCommand bool
@@ -63,13 +68,17 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_agent_rejected", err), err
 	}
+	fx11Res, err := s.resolveSessionForwardX11(ctx, spec, targetHop, nodeID)
+	if err != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_x11_rejected", err), err
+	}
 	postLC, err := s.preparePostAuthLocalCommand(ctx, spec)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
 	}
 	gateReq, timeoutOpt, err := sesspriv.BuildSessionGateReq(sesspriv.SessionGateInput{
 		Pool: s.cfg.Pool, Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary,
-		Command: spec.command, Subsystem: spec.subsystem, ForwardAgent: faRes, StrictPaths: s.enforceStrictPaths(), SpillEnabled: spec.spillPlan.Enabled,
+		Command: spec.command, Subsystem: spec.subsystem, ForwardAgent: faRes, ForwardX11: fx11Res, StrictPaths: s.enforceStrictPaths(), SpillEnabled: spec.spillPlan.Enabled,
 		Risk: spec.risk, Approver: spec.approver, OperationStream: spec.operationStream,
 	})
 	if err != nil {
@@ -80,9 +89,9 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 			runCtx, cancel := sessplan.ApplyOptionalTimeout(authCtx, timeoutOpt)
 			defer cancel()
 			if postLC.active {
-				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, binding, emitter, postLC)
+				return s.runLeasedSessionWithPostAuthLocalCommand(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, fx11Res.Spec, binding, emitter, postLC)
 			}
-			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, binding, emitter, nil)
+			return s.runLeasedSession(runCtx, spec, targetHop, nodeID, faRes.AgentSpec, fx11Res.Spec, binding, emitter, nil)
 		})
 	if !entered {
 		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr), gateErr
@@ -103,29 +112,54 @@ func (s *Service) resolveSessionForwardAgent(ctx context.Context, spec sessionRu
 	return res, err
 }
 
+func (s *Service) resolveSessionForwardX11(ctx context.Context, spec sessionRunSpec, targetHop plan.HopSpec, nodeID string) (sessplan.ForwardX11Resolution, error) {
+	if spec.subsystem != "" {
+		return sessplan.ForwardX11Resolution{}, nil
+	}
+	enabled := spec.forwardX11.OrElse(targetHop.Transport().ForwardX11())
+	trusted := false
+	if enabled {
+		trusted = spec.forwardX11Trusted.OrElse(targetHop.Transport().ForwardX11Trusted())
+	}
+	res, err := sessplan.ResolveForwardX11(sessplan.ForwardX11PolicyInput{
+		Enabled:            enabled,
+		Trusted:            trusted,
+		Timeout:            spec.forwardX11Timeout,
+		XAuthLocation:      spec.xauthLocation,
+		DisallowForwardX11: s.cfg.DisallowForwardX11,
+		ExplicitRequest:    spec.explicitForwardX11,
+		Env:                s.cfg.Env,
+	})
+	if res.DiagnosticMsg != "" {
+		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, res.DiagnosticMsg)
+	}
+	return res, err
+}
+
 func (s *Service) runLeasedSession(
 	ctx context.Context,
 	spec sessionRunSpec,
 	targetHop plan.HopSpec,
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	authBinding security.OperationBinding,
 	emitter *sessplan.OperationEmitter,
 	onConnected func() error,
 ) (execution.ExecutionOutcome, error) {
-	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, spec.plan, targetHop, forwardAgent)
+	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, spec.plan, targetHop, forwardAgent, forwardX11)
 	if prepErr != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), prepErr
 	}
 	if muxConn != nil {
-		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, authBinding, emitter, onConnected)
+		return s.runSessionOnMuxConn(ctx, muxConn, spec, targetHop, hostLabel, forwardAgent, forwardX11, authBinding, emitter, onConnected)
 	}
 	var outcome execution.ExecutionOutcome
 	var enteredLease bool
 	leaseErr := s.cfg.Pool.WithLease(ctx, leasePlan, func(leaseCtx context.Context, lease *pool.Lease) error {
 		enteredLease = true
 		var err error
-		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, lease, spec, targetHop, hostLabel, forwardAgent, authBinding, emitter, onConnected)
+		outcome, err = s.runSessionWithOpener(leaseCtx, lease, lease, lease, spec, targetHop, hostLabel, forwardAgent, forwardX11, authBinding, emitter, onConnected)
 		if spec.spillPlan.Enabled && spec.spillResult != nil {
 			*spec.spillResult = sesspriv.PerformPostExecRemoteSpill(leaseCtx, lease, authBinding, s.enforceStrictPaths(), spec.spillPlan, spec.spillCap)
 		}
@@ -148,6 +182,7 @@ func (s *Service) runSessionWithOpener(
 	targetHop plan.HopSpec,
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	authBinding security.OperationBinding,
 	emitter *sessplan.OperationEmitter,
 	onConnected func() error,
@@ -185,11 +220,11 @@ func (s *Service) runSessionWithOpener(
 	if decision.UseRawTerminal {
 		return sessrt.RunRawTerminalSession(ctx, channels, sess, s.cfg.Terminal, starter, sessrt.RawSessionConfig{
 			TermName: termName, SendEnv: sendEnv, StderrDst: spec.stderr, Emitter: emitter, WantPTY: decision.RequestPTY,
-			ForwardAgent: forwardAgent, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
+			ForwardAgent: forwardAgent, ForwardX11: forwardX11, EscapeChar: escSpec, EscapeHelpText: spec.escapeHelpText, HostLabel: hostLabel,
 			OnStarted: spec.onStarted,
 		})
 	}
-	return s.runStreamSessionWithCancelableStdin(ctx, sess, starter, termName, sendEnv, forwardAgent, spec, emitter, decision.RequestPTY)
+	return s.runStreamSessionWithCancelableStdin(ctx, sess, starter, termName, sendEnv, forwardAgent, forwardX11, spec, emitter, decision.RequestPTY)
 }
 
 func (s *Service) runStreamSessionWithCancelableStdin(
@@ -199,12 +234,13 @@ func (s *Service) runStreamSessionWithCancelableStdin(
 	termName string,
 	sendEnv map[string]string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	spec sessionRunSpec,
 	emitter *sessplan.OperationEmitter,
 	wantPTY bool,
 ) (execution.ExecutionOutcome, error) {
 	if s.cfg.Terminal == nil || spec.stdin == nil {
-		return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, spec.stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
+		return sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, forwardX11, spec.stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
 	}
 	var (
 		outcome execution.ExecutionOutcome
@@ -213,7 +249,7 @@ func (s *Service) runStreamSessionWithCancelableStdin(
 	wrapErr := s.cfg.Terminal.WrapCancelableStdin(ctx, spec.stdin, func(stdin io.Reader) error {
 		entered = true
 		var runErr error
-		outcome, runErr = sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
+		outcome, runErr = sessrt.RunStreamSession(ctx, sess, starter, termName, sendEnv, forwardAgent, forwardX11, stdin, spec.stdout, spec.stderr, emitter, wantPTY, spec.onStarted)
 		return runErr
 	})
 	if !entered {

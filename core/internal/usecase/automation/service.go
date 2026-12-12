@@ -76,7 +76,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		env: cfg.Env, scopedFS: cfg.ScopedFS, operatorReadFS: cfg.OperatorReadFS,
 		inventory: cfg.Inventory, shellProbe: cfg.ShellProbe, escalator: cfg.Escalator, vault: cfg.Vault,
 		interaction: cfg.Interaction, ensureStoresUnlocked: cfg.EnsureStoresUnlocked, bus: cfg.SystemBus, diagSink: cfg.DiagnosticSink,
-		sandbox:            autoplan.NewSandboxResolutionPolicy(cfg.DisallowForwardAgent),
+		sandbox:            autoplan.NewSandboxResolutionPolicy(cfg.DisallowForwardAgent, cfg.DisallowForwardX11),
 		defaultExecution:   cfg.DefaultExecution,
 		defaultConcurrency: conc, maxScriptBytes: maxScript,
 		maxTemplateBytes: maxTmpl, maxCopyBytes: maxCopy, valid: true,
@@ -144,6 +144,7 @@ func toTargetMetas(targets []TargetNode) []autoplan.TargetMeta {
 
 type targetResolveOpts struct {
 	clipFA          bool
+	clipX11         bool
 	allowDNS        bool
 	allowAdHocRules bool
 	scopeAction     string
@@ -161,7 +162,7 @@ type unifiedSelectionMergeInput struct {
 
 func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookRequest) ([]TargetNode, error) {
 	opts := targetResolveOpts{
-		clipFA: true, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "playbook execution",
+		clipFA: true, clipX11: true, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "playbook execution",
 	}
 	if selReq, ok := req.Selection.Get(); ok {
 		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
@@ -174,7 +175,7 @@ func (s *Service) resolvePlaybookTargets(ctx context.Context, req PlaybookReques
 
 func (s *Service) resolveBatchTargets(ctx context.Context, req BatchExecRequest) ([]TargetNode, error) {
 	opts := targetResolveOpts{
-		clipFA: s.sandbox.DisallowForwardAgent, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "batch_exec",
+		clipFA: s.sandbox.DisallowForwardAgent, clipX11: s.sandbox.DisallowForwardX11, allowDNS: req.AllowDNSResolve, allowAdHocRules: req.AllowAdHocRules, scopeAction: "batch_exec",
 	}
 	if selReq, ok := req.Selection.Get(); ok {
 		return s.resolveTargetsViaMergedSelection(ctx, unifiedSelectionMergeInput{
@@ -189,7 +190,7 @@ func (s *Service) resolveTargetsViaMergedSelection(ctx context.Context, in unifi
 	merged, err := autoplan.MergeUnifiedSelectionRequest(autoplan.SelectionMergeSpec{
 		Selection: in.selection, Selector: in.selector, CLIOptions: in.cliOptions,
 		ExcludeNodes: in.excludeNodes, ExcludeTags: in.excludeTags,
-		ClipForwardAgent: in.opts.clipFA, DisallowForwardAgent: s.sandbox.DisallowForwardAgent,
+		ClipForwardAgent: in.opts.clipFA, ClipForwardX11: in.opts.clipX11, DisallowForwardAgent: s.sandbox.DisallowForwardAgent,
 		AllowDNSResolve: in.opts.allowDNS, AllowAdHocRules: in.opts.allowAdHocRules,
 	})
 	if err != nil {
@@ -260,6 +261,14 @@ func (s *Service) validateAndClipExplicitTargets(ctx context.Context, explicit [
 			}
 			t.plan = clippedPlan
 		}
+		if opts.clipX11 && autoplan.PlanHasForwardX11(t.plan) {
+			autoplan.EmitForwardX11ClippedDiag(ctx, s.diagSink, t.nodeID.String(), opts.scopeAction)
+			clippedPlan, cErr := t.plan.WithoutForwardX11()
+			if cErr != nil {
+				return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
+			}
+			t.plan = clippedPlan
+		}
 		out[i] = t
 	}
 	return out, nil
@@ -302,6 +311,14 @@ func (s *Service) selectionItemsToTargetNodes(ctx context.Context, items []resol
 			}
 			connPlan = clipped
 		}
+		if opts.clipX11 && targetHasForwardX11(rt) {
+			autoplan.EmitForwardX11ClippedDiag(ctx, s.diagSink, it.NodeID.String(), opts.scopeAction)
+			clipped, cErr := connPlan.WithoutForwardX11()
+			if cErr != nil {
+				return nil, domi18n.WrapSentinel(ErrInvalidRequest, cErr)
+			}
+			connPlan = clipped
+		}
 		tn, err := NewTargetNode(TargetNodeSpec{
 			NodeID:               it.NodeID,
 			DisplayTarget:        resolveDisplayTarget(it.Summary.RawInput, rt.Aliases(), rt.HostAliases()),
@@ -338,6 +355,11 @@ func (s *Service) resolveTargetsWithPolicy(
 	}
 	if opts.clipFA {
 		if err := autoplan.RejectExplicitForwardAgent(cliOpts); err != nil {
+			return nil, err
+		}
+	}
+	if opts.clipX11 {
+		if err := autoplan.RejectExplicitForwardX11(cliOpts); err != nil {
 			return nil, err
 		}
 	}
@@ -386,6 +408,13 @@ func targetHasForwardAgent(resolved ucinv.ResolvedTarget) bool {
 		return true
 	}
 	return autoplan.PlanHasForwardAgent(resolved.Plan())
+}
+
+func targetHasForwardX11(resolved ucinv.ResolvedTarget) bool {
+	if resolved.Policy().ForwardX11() || resolved.Policy().ForwardX11Trusted() {
+		return true
+	}
+	return autoplan.PlanHasForwardX11(resolved.Plan())
 }
 
 func autoCanonSentinels() remotecanon.Sentinels {

@@ -72,26 +72,26 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	if err != nil {
 		return zero, err
 	}
-	serveOpts, faRes, err := sessrt.BuildMuxServeOptions(sessrt.MuxServeOptionsInput{
+	serveRes, err := sessrt.BuildMuxServeOptions(sessrt.MuxServeOptionsInput{
 		Plan: req.Plan, TargetHop: targetHop, NodeID: nodeID, Policy: req.Policy,
 		ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ForwardX11: req.ForwardX11, ForwardX11Trusted: req.ForwardX11Trusted, ExplicitForwardX11: req.ExplicitForwardX11,
 		ForwardBindOptions: req.ForwardBindOptions, ForcedMuxForwardBindOptions: s.cfg.ForcedMuxForwardBindOptions,
-		DisallowForwardAgent: s.cfg.DisallowForwardAgent, DisallowNativeMux: s.cfg.DisallowNativeMux,
-		EffPersist: effPersist, Env: s.cfg.Env,
+		DisallowForwardAgent: s.cfg.DisallowForwardAgent, DisallowForwardX11: s.cfg.DisallowForwardX11,
+		DisallowNativeMux: s.cfg.DisallowNativeMux,
+		EffPersist:        effPersist, Env: s.cfg.Env,
 	})
-	if faRes.DiagnosticMsg != "" {
-		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, faRes.DiagnosticMsg)
+	if serveRes.ForwardAgent.DiagnosticMsg != "" {
+		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, serveRes.ForwardAgent.DiagnosticMsg)
+	}
+	if serveRes.ForwardX11.DiagnosticMsg != "" {
+		sessplan.EmitDiagnostic(ctx, s.cfg.DiagnosticSink, 1, "session", nodeID, serveRes.ForwardX11.DiagnosticMsg)
 	}
 	if err != nil {
 		return zero, err
 	}
 	baseRisk := security.RiskModerate.Join(req.Risk.OrElse(security.RiskSafe))
-	var extra map[string]string
-	if faRes.ElevateDangerous {
-		baseRisk = baseRisk.Join(security.RiskDangerous)
-		extra = map[string]string{"forward_agent": "enabled"}
-		sessplan.AppendForwardAgentParams(extra, faRes.AgentSpec)
-	}
+	extra := buildMuxStartExtraParams(&baseRisk, serveRes.ForwardAgent, serveRes.ForwardX11)
 	gateReq, err := sessplan.BuildMuxGateReq[security.CapTunnel](req.Plan, targetHop, nodeID, "mux_master_start", sockPath, effMaster, baseRisk, extra, req.Approver, req.OperationStream)
 	if err != nil {
 		return zero, err
@@ -99,7 +99,7 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 	var info ControlMasterInfo
 	if _, _, gateErr := runAuthorized[security.CapTunnel](ctx, s, req.Plan.PlanDigest(), nodeID, "mux_master_start", gateReq, req.OperationStream, false,
 		func(authCtx context.Context, binding security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			return nil, s.execStartControlMaster(authCtx, req.Plan, nodeID, binding, sockPath, effMaster, effPersist, serveOpts, &info)
+			return nil, s.execStartControlMaster(authCtx, req.Plan, nodeID, binding, sockPath, effMaster, effPersist, serveRes.Options, &info)
 		}); gateErr != nil {
 		if h, ok := info.Handle().Get(); ok && h.IsValid() {
 			_ = pool.ReleaseHandle[plan.KindMux](s.cfg.Pool, h)
@@ -107,6 +107,32 @@ func (s *Service) StartControlMaster(ctx context.Context, req ControlMasterReque
 		return zero, gateErr
 	}
 	return info, nil
+}
+
+func buildMuxStartExtraParams(
+	baseRisk *security.RiskLevel,
+	faRes sessplan.ForwardAgentResolution,
+	fx11Res sessplan.ForwardX11Resolution,
+) map[string]string {
+	if !faRes.Enabled && !fx11Res.Enabled {
+		return nil
+	}
+	extra := make(map[string]string, 4)
+	if faRes.ElevateDangerous {
+		*baseRisk = baseRisk.Join(security.RiskDangerous)
+	}
+	if faRes.Enabled {
+		extra["forward_agent"] = "enabled"
+		sessplan.AppendForwardAgentParams(extra, faRes.AgentSpec)
+	}
+	if fx11Res.ElevateDangerous {
+		*baseRisk = baseRisk.Join(security.RiskDangerous)
+	}
+	sessplan.AppendForwardX11Params(extra, fx11Res)
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
 }
 
 func (s *Service) execStartControlMaster(

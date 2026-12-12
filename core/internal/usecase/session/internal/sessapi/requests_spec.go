@@ -49,6 +49,7 @@ type ServiceConfig struct {
 	DiagnosticSink              ports.DiagnosticSink
 	VerifiedPrivilegeHook       VerifiedPrivilegeHook
 	DisallowForwardAgent        bool
+	DisallowForwardX11          bool
 	DisallowNativeMux           bool
 	ForcedMuxForwardBindOptions algebraic.Option[ports.ForwardBindOptions]
 }
@@ -69,6 +70,11 @@ type ExecRequest struct {
 	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 	ExplicitForwardAgent bool
+	ForwardX11           algebraic.Option[bool]
+	ForwardX11Trusted    algebraic.Option[bool]
+	ForwardX11Timeout    algebraic.Option[algebraic.Duration]
+	XAuthLocation        algebraic.Option[option.XAuthLocationSpec]
+	ExplicitForwardX11   bool
 	Risk                 algebraic.Option[security.RiskLevel]
 	Approver             ports.ApprovalPort
 	OperationStream      *events.OperationStream
@@ -85,6 +91,11 @@ type InteractiveRequest struct {
 	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 	ExplicitForwardAgent bool
+	ForwardX11           algebraic.Option[bool]
+	ForwardX11Trusted    algebraic.Option[bool]
+	ForwardX11Timeout    algebraic.Option[algebraic.Duration]
+	XAuthLocation        algebraic.Option[option.XAuthLocationSpec]
+	ExplicitForwardX11   bool
 	NodeExecution        algebraic.Option[execution.LaunchProfile]
 	PrivilegePolicy      algebraic.Option[inventory.PrivilegePolicy]
 	PrivilegeTargetUser  algebraic.Option[option.Username]
@@ -117,6 +128,7 @@ type PrivilegeExecRequest struct {
 	Stdout, Stderr        io.Writer
 	ExtraEnv              map[string]string
 	ForwardAgent          algebraic.Option[inventory.AgentSpec]
+	ForwardX11            algebraic.Option[ports.X11ForwardSpec]
 	OnStarted             func() error
 	RequestTTY            RequestTTYMode
 	EscapeChar            algebraic.Option[option.EscapeCharSpec]
@@ -168,6 +180,9 @@ type ControlMasterRequest struct {
 	ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 	IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 	ExplicitForwardAgent bool
+	ForwardX11           algebraic.Option[bool]
+	ForwardX11Trusted    algebraic.Option[bool]
+	ExplicitForwardX11   bool
 	ForwardBindOptions   algebraic.Option[ports.ForwardBindOptions]
 	Risk                 algebraic.Option[security.RiskLevel]
 	Approver             ports.ApprovalPort
@@ -179,6 +194,7 @@ type MuxRequest struct {
 	NodeID          string
 	SocketPath      algebraic.Option[pathalg.LocalSourcePath]
 	ForwardAgent    algebraic.Option[inventory.AgentSpec]
+	ForwardX11      algebraic.Option[ports.X11ForwardSpec]
 	Risk            algebraic.Option[security.RiskLevel]
 	Approver        ports.ApprovalPort
 	OperationStream *events.OperationStream
@@ -215,6 +231,7 @@ type ExplicitSSHSessionRequest struct {
 	RequestTTY                  RequestTTYMode
 	EscapeHelpText              string
 	ExplicitForwardAgent        bool
+	ExplicitForwardX11          bool
 	ExecutePostAuthLocalCommand bool
 	OnStarted                   func() error
 	PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]

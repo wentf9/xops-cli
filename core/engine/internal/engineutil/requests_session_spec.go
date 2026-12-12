@@ -110,6 +110,9 @@ type (
 		ForwardAgent         algebraic.Option[option.ForwardAgentSpec]
 		IdentityAgent        algebraic.Option[option.IdentityAgentSpec]
 		ExplicitForwardAgent bool
+		ForwardX11           algebraic.Option[bool]
+		ForwardX11Trusted    algebraic.Option[bool]
+		ExplicitForwardX11   bool
 		ForwardBindOptions   algebraic.Option[ports.ForwardBindOptions]
 	}
 	MuxControlRequest struct {
@@ -176,6 +179,11 @@ type (
 		ForwardAgent                algebraic.Option[option.ForwardAgentSpec]
 		IdentityAgent               algebraic.Option[option.IdentityAgentSpec]
 		ExplicitForwardAgent        bool
+		ForwardX11                  algebraic.Option[bool]
+		ForwardX11Trusted           algebraic.Option[bool]
+		ForwardX11Timeout           algebraic.Option[algebraic.Duration]
+		XAuthLocation               algebraic.Option[option.XAuthLocationSpec]
+		ExplicitForwardX11          bool
 		Risk                        algebraic.Option[security.RiskLevel]
 		Approver                    ports.ApprovalPort
 		OperationStream             *events.OperationStream
@@ -199,6 +207,11 @@ type (
 		ForwardAgent                algebraic.Option[option.ForwardAgentSpec]
 		IdentityAgent               algebraic.Option[option.IdentityAgentSpec]
 		ExplicitForwardAgent        bool
+		ForwardX11                  algebraic.Option[bool]
+		ForwardX11Trusted           algebraic.Option[bool]
+		ForwardX11Timeout           algebraic.Option[algebraic.Duration]
+		XAuthLocation               algebraic.Option[option.XAuthLocationSpec]
+		ExplicitForwardX11          bool
 		PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
 		UseNodePrivilegeDefault     bool
 		PrivilegeTargetUser         algebraic.Option[option.Username]
@@ -233,6 +246,7 @@ type (
 		RequestTTY                  RequestTTYMode
 		EscapeHelpText              string
 		ExplicitForwardAgent        bool
+		ExplicitForwardX11          bool
 		ExecutePostAuthLocalCommand bool
 		OnStarted                   func() error
 		PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]

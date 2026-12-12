@@ -119,11 +119,13 @@ func BuildPrivilegedInteractiveGateReq(
 	approver ports.ApprovalPort,
 	stream *events.OperationStream,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 sessplan.ForwardX11Resolution,
 	resolved ResolvedInteractivePrivilege,
 ) (gate.GateRequest[security.CapExecute], error) {
 	effRisk := security.EnforceMinRisk(security.RiskDangerous, risk)
 	params := map[string]string{"user": targetHop.Username().String()}
 	sessplan.AppendForwardAgentParams(params, forwardAgent)
+	sessplan.AppendForwardX11Params(params, forwardX11)
 	AppendInteractivePrivilegeParams(params, resolved)
 	return sessplan.BuildGateReq[security.CapExecute](sessplan.GateReqInput{
 		Plan: connPlan, TargetHop: targetHop, NodeID: nodeID, Action: "shell_privileged",

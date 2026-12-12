@@ -219,12 +219,17 @@ func assertMCPCLIOptionsReject(t *testing.T) {
 	if err := toolutil.ValidateMCPCLIOptions(option.UnsetOptionLayer().WithForwardAgentSpec(option.DisabledForwardAgent())); err != nil {
 		t.Fatalf("显式禁用 ForwardAgent 应放行，实际=%v", err)
 	}
+	if err := toolutil.ValidateMCPCLIOptions(option.UnsetOptionLayer().WithForwardX11(false)); err != nil {
+		t.Fatalf("显式禁用 ForwardX11 应放行，实际=%v", err)
+	}
 	lc, err := option.NewLocalSanitizedCmd("/usr/bin/true")
 	if err != nil {
 		t.Fatalf("NewLocalSanitizedCmd: %v", err)
 	}
 	rejected := []option.OptionLayer{
 		option.UnsetOptionLayer().WithForwardAgent(true),
+		option.UnsetOptionLayer().WithForwardX11(true),
+		option.UnsetOptionLayer().WithForwardX11(true).WithForwardX11Trusted(true),
 		option.UnsetOptionLayer().WithForkAfterAuthentication(true),
 		option.UnsetOptionLayer().WithPermitLocalCommand(true),
 		option.UnsetOptionLayer().WithLocalCommand(lc),

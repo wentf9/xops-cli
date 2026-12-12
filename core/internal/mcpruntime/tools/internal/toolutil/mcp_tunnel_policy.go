@@ -104,6 +104,9 @@ func ValidateMCPCLIOptions(cliOpts option.OptionLayer) error {
 	if fa, ok := cliOpts.ForwardAgentSpec().Get(); ok && fa.IsEnabled() {
 		return fmt.Errorf("%w: agent forwarding is disallowed by policy: %w", gate.ErrAuthorizationDenied, ports.ErrUnsupported)
 	}
+	if cliOpts.ForwardX11().OrElse(false) {
+		return fmt.Errorf("%w: X11 forwarding is disallowed by policy: %w", gate.ErrAuthorizationDenied, ports.ErrUnsupported)
+	}
 	if cliOpts.ForkAfterAuthentication().OrElse(false) {
 		return fmt.Errorf("%w: feature fork_after_authentication is forbidden in MCP runtime: %w", gate.ErrAuthorizationDenied, ports.ErrUnsupported)
 	}
@@ -138,6 +141,33 @@ func EmitMCPForwardAgentClippedDiag(ctx context.Context, sink ports.DiagnosticSi
 	}
 	ports.EmitDiagnostic(ctx, sink, ports.DiagnosticLevelMin, "mcp", tidOpt, hostLabel,
 		"inherited ForwardAgent clipped to disabled by MCP isolation policy")
+}
+
+func PlanOrPolicyHasForwardX11(connPlan plan.SealedConnectionPlan, pol option.EffectivePolicy) bool {
+	if pol.IsValid() && pol.ForwardX11() {
+		return true
+	}
+	if !connPlan.IsValid() {
+		return false
+	}
+	for _, hop := range connPlan.Hops().Slice() {
+		if hop.Transport().ForwardX11() || hop.Transport().ForwardX11Trusted() {
+			return true
+		}
+	}
+	return false
+}
+
+func EmitMCPForwardX11ClippedDiag(ctx context.Context, sink ports.DiagnosticSink, hostLabel string) {
+	if sink == nil || ctx == nil {
+		return
+	}
+	var tidOpt algebraic.Option[security.TraceID]
+	if tid, ok := trace.TraceIDFromContext(ctx); ok && tid.IsValid() {
+		tidOpt = algebraic.Some(tid)
+	}
+	ports.EmitDiagnostic(ctx, sink, ports.DiagnosticLevelMin, "mcp", tidOpt, hostLabel,
+		"inherited ForwardX11 clipped to disabled by MCP isolation policy")
 }
 
 func validateLoopbackMCPBindAddr(raw string) error {

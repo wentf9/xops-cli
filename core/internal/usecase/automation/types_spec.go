@@ -77,6 +77,7 @@ type ServiceConfig struct {
 	SystemBus            *events.SystemBus
 	DiagnosticSink       ports.DiagnosticSink
 	DisallowForwardAgent bool
+	DisallowForwardX11   bool
 	DefaultExecution     algebraic.Option[execution.LaunchProfile]
 	DefaultConcurrency   int
 	MaxScriptBytes       int64

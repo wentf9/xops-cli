@@ -208,9 +208,12 @@ func assertWiredCLIConfig(t *testing.T, rt *wiredRuntime) {
 	}
 	if rt.engineCfg.Runtime.OperatorReadFS == nil || rt.engineCfg.Vault.Vault == nil || rt.engineCfg.Vault.Control == nil ||
 		rt.engineCfg.Storage.InventoryStore == nil || rt.engineCfg.Storage.JournalStore == nil || len(rt.engineCfg.Storage.Importers) != 2 ||
-		rt.engineCfg.Vault.Agent == nil || rt.engineCfg.Network.TUNDevice == nil || rt.engineCfg.Network.DNSResolver == nil ||
+		rt.engineCfg.Vault.Agent == nil || rt.engineCfg.Network.TUNDevice == nil || rt.engineCfg.Network.X11Forward == nil || rt.engineCfg.Network.DNSResolver == nil ||
 		rt.engineCfg.Runtime.Interaction == nil || rt.engineCfg.Security.Approver == nil {
 		t.Fatalf("CLI 模式缺少 Phase 4 真实宿主适配器或审批通道装配: %+v", rt.engineCfg)
+	}
+	if rt.engineCfg.Security.DisallowForwardX11 {
+		t.Fatal("CLI 模式不应默认设置 DisallowForwardX11 == true")
 	}
 	if rt.engineCfg.Security.Guardrail.ApprovalThreshold != security.RiskDangerous ||
 		rt.engineCfg.Security.Guardrail.NodeOverrides.IsNone() ||
@@ -265,6 +268,10 @@ func assertWiredMCPIsolation(t *testing.T, ctx context.Context, rt *wiredRuntime
 	}
 	if !rt.engineCfg.Security.DisallowForwardAgent {
 		t.Fatal("MCP 模式必须强制 DisallowForwardAgent == true")
+	}
+	if !rt.engineCfg.Security.DisallowForwardX11 || rt.engineCfg.Network.X11Forward != nil {
+		t.Fatalf("MCP 模式必须强制 DisallowForwardX11 == true 且严禁注入 X11Forward: disallow=%v x11=%v",
+			rt.engineCfg.Security.DisallowForwardX11, rt.engineCfg.Network.X11Forward != nil)
 	}
 	if rt.engineCfg.Runtime.Interaction != nil || rt.engineCfg.Security.Approver != nil || rt.engineCfg.Runtime.Terminal != nil {
 		t.Fatal("MCP 模式严禁注入本地交互终端、审批通道或 OperatorReadFS 派生适配器")

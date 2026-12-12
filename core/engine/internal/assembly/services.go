@@ -39,6 +39,7 @@ type ServicesWireInput struct {
 	Network               NetworkConfig
 	Limits                LimitsConfig
 	DisallowForwardAgent  bool
+	DisallowForwardX11    bool
 	Ports                 ResolvedPorts
 	VerifiedPrivilegeHook ucsess.VerifiedPrivilegeHook
 	EnsureStoresUnlocked  func(ctx context.Context, stores []string, approver ports.ApprovalPort) error
@@ -104,6 +105,7 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 		TUNDevice: in.Network.TUNDevice, MuxSocket: in.Ports.MuxSocket, DiagnosticSink: in.Runtime.DiagnosticSink,
 		VerifiedPrivilegeHook: in.VerifiedPrivilegeHook,
 		DisallowForwardAgent:  in.DisallowForwardAgent,
+		DisallowForwardX11:    in.DisallowForwardX11,
 	}
 	if out.Session, err = ucsess.NewService(sCfg); err != nil {
 		return AssembledServices{}, engineutil.WrapInitErr("session service", err)
@@ -117,6 +119,7 @@ func AssembleServices(in ServicesWireInput) (AssembledServices, error) {
 	}
 	mcpSessCfg := sCfg
 	mcpSessCfg.DisallowForwardAgent = true
+	mcpSessCfg.DisallowForwardX11 = true
 	mcpSessCfg.DisallowNativeMux = true
 	mcpSessCfg.ForcedMuxForwardBindOptions = algebraic.Some(mcpBindOpts)
 	mcpSessCfg.Terminal = nil
@@ -150,7 +153,7 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 		Gate: in.Gate, Pool: in.Pool, Clock: in.Runtime.Clock, Entropy: in.Runtime.Entropy, Env: in.Runtime.Env, ScopedFS: in.Runtime.ScopedFS,
 		OperatorReadFS: in.Runtime.OperatorReadFS, Inventory: out.Inventory, ShellProbe: in.Ports.ShellProbe, Escalator: in.Ports.Escalator,
 		Vault: in.Vault.Vault, Interaction: in.Runtime.Interaction, EnsureStoresUnlocked: in.EnsureStoresUnlocked, SystemBus: in.Bus, DiagnosticSink: in.Runtime.DiagnosticSink,
-		DisallowForwardAgent: in.DisallowForwardAgent, DefaultExecution: in.Storage.DefaultExecution,
+		DisallowForwardAgent: in.DisallowForwardAgent, DisallowForwardX11: in.DisallowForwardX11, DefaultExecution: in.Storage.DefaultExecution,
 		DefaultConcurrency: in.Limits.AutomationDefaultConcurrency, MaxScriptBytes: in.Limits.AutomationMaxScriptBytes,
 		MaxTemplateBytes: in.Limits.AutomationMaxTemplateBytes, MaxCopyBytes: in.Limits.AutomationMaxCopyBytes,
 	}
@@ -160,6 +163,7 @@ func assembleTransferAutoObs(in ServicesWireInput, out *AssembledServices) (err 
 	mcpACfg := aCfg
 	mcpACfg.Inventory = out.MCPInventory
 	mcpACfg.DisallowForwardAgent = true
+	mcpACfg.DisallowForwardX11 = true
 	mcpACfg.OperatorReadFS = nil
 	mcpACfg.Interaction = nil
 	mcpACfg.EnsureStoresUnlocked = nil

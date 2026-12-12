@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine/internal/assembly"
@@ -253,6 +254,10 @@ func (f *SessionFacade) StartControlMaster(ctx context.Context, req ControlMaste
 	e := f.engine()
 	rc := req.RemoteCall
 	rc.CLIOptions = engineutil.MirrorForwardAgentIntoCLI(!rc.Target.IsZero(), rc.CLIOptions, req.ForwardAgent)
+	rc.CLIOptions = engineutil.MirrorForwardX11IntoCLI(
+		!rc.Target.IsZero(), rc.CLIOptions, req.ForwardX11, req.ForwardX11Trusted,
+		algebraic.None[algebraic.Duration](), algebraic.None[option.XAuthLocationSpec](),
+	)
 	return runTargetOp(e, ctx, rc, func(c context.Context, r ResolvedTarget) (ControlMasterInfo, error) {
 		polOpt := req.Policy
 		if polOpt.IsNone() {
@@ -261,6 +266,7 @@ func (f *SessionFacade) StartControlMaster(ctx context.Context, req ControlMaste
 		info, err := e.session.StartControlMaster(c, ucsess.ControlMasterRequest{
 			Plan: r.Plan(), NodeID: r.NodeID(), Policy: polOpt,
 			ForwardAgent: req.ForwardAgent, IdentityAgent: req.IdentityAgent, ExplicitForwardAgent: req.ExplicitForwardAgent,
+			ForwardX11: req.ForwardX11, ForwardX11Trusted: req.ForwardX11Trusted, ExplicitForwardX11: req.ExplicitForwardX11,
 			ForwardBindOptions: req.ForwardBindOptions,
 			Risk:               req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 		})

@@ -260,10 +260,12 @@ func TestWireRuntime_ADR020EngineConfigFieldsAndMCPProcessIsolation(t *testing.T
 	defer func() { _ = mcpRT.Close(ctx) }()
 
 	if mcpRT.engineCfg.Runtime.OperatorReadFS != nil || mcpRT.engineCfg.Runtime.Interaction != nil ||
-		mcpRT.engineCfg.Runtime.Terminal != nil || !mcpRT.engineCfg.Security.DisallowForwardAgent || mcpRT.engineCfg.Runtime.Process == nil {
-		t.Fatalf("MCP 模式装配不变量失守: readFS=%v interact=%v term=%v disallowFA=%v proc=%v",
+		mcpRT.engineCfg.Runtime.Terminal != nil || !mcpRT.engineCfg.Security.DisallowForwardAgent ||
+		!mcpRT.engineCfg.Security.DisallowForwardX11 || mcpRT.engineCfg.Network.X11Forward != nil || mcpRT.engineCfg.Runtime.Process == nil {
+		t.Fatalf("MCP 模式装配不变量失守: readFS=%v interact=%v term=%v disallowFA=%v disallowX11=%v x11=%v proc=%v",
 			mcpRT.engineCfg.Runtime.OperatorReadFS != nil, mcpRT.engineCfg.Runtime.Interaction != nil,
-			mcpRT.engineCfg.Runtime.Terminal != nil, mcpRT.engineCfg.Security.DisallowForwardAgent, mcpRT.engineCfg.Runtime.Process != nil)
+			mcpRT.engineCfg.Runtime.Terminal != nil, mcpRT.engineCfg.Security.DisallowForwardAgent,
+			mcpRT.engineCfg.Security.DisallowForwardX11, mcpRT.engineCfg.Network.X11Forward != nil, mcpRT.engineCfg.Runtime.Process != nil)
 	}
 }
 

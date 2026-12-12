@@ -42,6 +42,7 @@ type PortsWireInput struct {
 	Vault                        VaultConfig
 	Network                      NetworkConfig
 	DisallowForwardAgent         bool
+	DisallowForwardX11           bool
 	AllowNativeUncheckedSessions bool
 	NativeMuxAuth                *NativeMuxAuthHub
 	OnMuxSocketActivity          func(context.Context, string, mux.SocketActivityKind)
@@ -128,6 +129,7 @@ func resolveMuxSocketPort(in PortsWireInput) ports.MuxSocketPort {
 		DiagnosticSink:     in.Runtime.DiagnosticSink,
 		Terminal:           in.Runtime.Terminal,
 		ForwardAgentPolicy: mux.ForwardAgentPolicy{DisallowForwardAgent: in.DisallowForwardAgent},
+		ForwardX11Policy:   mux.ForwardX11Policy{DisallowForwardX11: in.DisallowForwardX11},
 	}
 	if in.NativeMuxAuth != nil {
 		muxCfg.WithAuthorizedNativeSession = in.NativeMuxAuth.WithAuthorizedSession
@@ -152,6 +154,7 @@ func BuildDialerPort(in PortsWireInput, rp ResolvedPorts) (ports.DialerPort, *Ho
 		base = &muxClientDialer{
 			inner: base, mux: rp.MuxSocket, env: in.Runtime.Env, interaction: in.Runtime.Interaction,
 			disallowForwardAgent: in.DisallowForwardAgent,
+			disallowForwardX11:   in.DisallowForwardX11,
 		}
 	}
 	if in.Network.RemoteFS != nil {
@@ -183,12 +186,16 @@ func buildHostTrustPort(in PortsWireInput) (*HostTrustObserver, error) {
 }
 
 func buildRealDialer(in PortsWireInput, hostTrust ports.HostTrustPort, keySigner ports.KeySignerPort) (*dial.Dialer, error) {
+	var x11Port ports.X11ForwardPort
+	if !in.DisallowForwardX11 {
+		x11Port = in.Network.X11Forward
+	}
 	d, err := dial.NewDialer(dial.Config{
 		HostTrust: hostTrust, DNSResolver: in.Network.DNSResolver, Vault: in.Vault.Vault, KeySigner: keySigner, Agent: in.Vault.Agent,
-		ReadFS: in.Runtime.OperatorReadFS, Process: in.Runtime.Process, Interaction: in.Runtime.Interaction,
+		X11: x11Port, ReadFS: in.Runtime.OperatorReadFS, Process: in.Runtime.Process, Interaction: in.Runtime.Interaction,
 		Clock: in.Runtime.Clock, Entropy: in.Runtime.Entropy, Env: in.Runtime.Env, DialContext: dial.DialContextFunc(in.Network.DialContext),
 		OpenRemoteFS: sftp.Open, ClientVersion: in.Network.ClientVersion,
-		DisallowForwardAgent: in.DisallowForwardAgent, DiagnosticSink: in.Runtime.DiagnosticSink,
+		DisallowForwardAgent: in.DisallowForwardAgent, DisallowForwardX11: in.DisallowForwardX11, DiagnosticSink: in.Runtime.DiagnosticSink,
 		VerifiedHook: in.VerifiedHook,
 	})
 	return d, engineutil.WrapInitErr("sshnet/dial", err)
@@ -201,6 +208,7 @@ type (
 		env                  ports.EnvPort
 		interaction          ports.InteractionPort
 		disallowForwardAgent bool
+		disallowForwardX11   bool
 	}
 	remoteFSDialer struct {
 		inner  ports.DialerPort
@@ -214,17 +222,16 @@ type (
 	forwardAgentCompatChecker interface {
 		CheckForwardAgentCompat(requested algebraic.Option[inventory.AgentSpec]) error
 	}
+	forwardX11CompatChecker interface {
+		CheckForwardX11Compat(requested algebraic.Option[ports.X11ForwardSpec]) error
+	}
 	subsystemStreamOpener interface {
 		OpenSubsystemStream(ctx context.Context, subsystem string) (io.ReadWriteCloser, error)
 	}
 )
 
 func (d *muxClientDialer) DialHop(ctx context.Context, hop plan.HopSpec, dig plan.HopDigest, parent ports.TransportConn) (ports.TransportConn, error) {
-	if d.disallowForwardAgent {
-		if conn, used, err := ucsess.TryDialMuxClientWithForwardAgent(ctx, d.mux, d.env, d.interaction, hop, dig, algebraic.None[inventory.AgentSpec]()); err != nil || used {
-			return conn, err
-		}
-	} else if conn, used, err := ucsess.TryDialMuxClient(ctx, d.mux, d.env, d.interaction, hop, dig); err != nil || used {
+	if conn, used, err := ucsess.TryDialMuxClientForPolicy(ctx, d.mux, d.env, d.interaction, hop, dig, d.disallowForwardAgent, d.disallowForwardX11); err != nil || used {
 		return conn, err
 	}
 	return d.inner.DialHop(ctx, hop, dig, parent)
@@ -259,6 +266,13 @@ func (c *remoteFSConn) ActiveChannels(ctx context.Context) (ports.ActiveChannelS
 func (c *remoteFSConn) CheckForwardAgentCompat(requested algebraic.Option[inventory.AgentSpec]) error {
 	if checker, ok := c.TransportConn.(forwardAgentCompatChecker); ok {
 		return checker.CheckForwardAgentCompat(requested)
+	}
+	return nil
+}
+
+func (c *remoteFSConn) CheckForwardX11Compat(requested algebraic.Option[ports.X11ForwardSpec]) error {
+	if checker, ok := c.TransportConn.(forwardX11CompatChecker); ok {
+		return checker.CheckForwardX11Compat(requested)
 	}
 	return nil
 }

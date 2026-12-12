@@ -31,6 +31,8 @@ type PrivilegePlanInput struct {
 	LexicalScope         algebraic.Option[security.ScopeSnapshot]
 	ForwardAgent         algebraic.Option[inventory.AgentSpec]
 	DisallowForwardAgent bool
+	ForwardX11           algebraic.Option[ports.X11ForwardSpec]
+	DisallowForwardX11   bool
 	RequestTTY           option.RequestTTYMode
 	HasStdin             bool
 	HasVault             bool
@@ -85,6 +87,9 @@ func (r ResolvedPrivilegePlan) AllowsLoginFallback() bool {
 
 func ResolvePrivilegePlan(in PrivilegePlanInput) (ResolvedPrivilegePlan, error) {
 	if err := validatePrivilegeForwardAgent(in.ForwardAgent, in.DisallowForwardAgent); err != nil {
+		return ResolvedPrivilegePlan{}, err
+	}
+	if err := validatePrivilegeForwardX11(in.ForwardX11, in.DisallowForwardX11); err != nil {
 		return ResolvedPrivilegePlan{}, err
 	}
 	resolved, err := buildResolvedPrivilegePlan(in)
@@ -237,6 +242,20 @@ func validatePrivilegeForwardAgent(faOpt algebraic.Option[inventory.AgentSpec], 
 	}
 	if disallow {
 		return domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessForwardAgentDisallowed)
+	}
+	return nil
+}
+
+func validatePrivilegeForwardX11(fx11Opt algebraic.Option[ports.X11ForwardSpec], disallow bool) error {
+	fx11, ok := fx11Opt.Get()
+	if !ok {
+		return nil
+	}
+	if !fx11.IsValid() {
+		return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardX11"))
+	}
+	if disallow {
+		return domi18n.WrapS(sessplan.ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessForwardX11Disallowed)
 	}
 	return nil
 }
