@@ -109,6 +109,7 @@ func (s *Session) waitChannelSession(ctx context.Context) (execution.ExecutionOu
 		return s.buildWaitOutcome(ctx, ctx.Err(), nil)
 	}
 	s.revokeAgentEpoch()
+	s.revokeX11Epoch()
 	select {
 	case <-s.currentPumpsDone():
 	case <-ctx.Done():
@@ -131,6 +132,7 @@ func (s *Session) waitLegacySession(ctx context.Context) (execution.ExecutionOut
 			return s.buildWaitOutcome(ctx, ctx.Err(), nil)
 		}
 		s.revokeAgentEpoch()
+		s.revokeX11Epoch()
 		s.cancelAndDrainStdin()
 		return s.buildWaitOutcome(ctx, nil, s.firstIOErr())
 	}
@@ -138,6 +140,7 @@ func (s *Session) waitLegacySession(ctx context.Context) (execution.ExecutionOut
 		return struct{}{}, s.sshSess.Wait()
 	}, nil)
 	s.revokeAgentEpoch()
+	s.revokeX11Epoch()
 	if ctx.Err() != nil {
 		s.abortWaitOnCancel()
 		return s.buildWaitOutcome(ctx, ctx.Err(), nil)
@@ -154,6 +157,7 @@ func (s *Session) waitLegacySession(ctx context.Context) (execution.ExecutionOut
 
 func (s *Session) abortWaitOnCancel() {
 	s.revokeAgentEpoch()
+	s.revokeX11Epoch()
 	s.markDiscardOutput()
 	s.closeBridgeWriters()
 	s.cancelStdin()
@@ -294,9 +298,14 @@ func (s *Session) Close() error {
 		s.closed.Store(true)
 		revokeFn := s.agentRevoke
 		s.agentRevoke = nil
+		x11RevokeFn := s.x11Revoke
+		s.x11Revoke = nil
 		s.mu.Unlock()
 		if revokeFn != nil {
 			revokeFn()
+		}
+		if x11RevokeFn != nil {
+			x11RevokeFn()
 		}
 		s.markDiscardOutput()
 		s.closeBridgeWriters()

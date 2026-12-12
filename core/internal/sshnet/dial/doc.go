@@ -62,6 +62,7 @@ type Config struct {
 	Vault                ports.SecretVault
 	KeySigner            ports.KeySignerPort
 	Agent                ports.SSHAgentPort
+	X11                  ports.X11ForwardPort
 	ReadFS               ports.OperatorReadFS
 	Process              ports.ProcessPort
 	Interaction          ports.InteractionPort
@@ -73,6 +74,7 @@ type Config struct {
 	OpenRemoteFS         RemoteFSFactory
 	ClientVersion        string
 	DisallowForwardAgent bool
+	DisallowForwardX11   bool
 	DiagnosticSink       ports.DiagnosticSink
 }
 
@@ -84,6 +86,7 @@ type Dialer struct {
 	vault                ports.SecretVault
 	keySigner            ports.KeySignerPort
 	agent                ports.SSHAgentPort
+	x11                  ports.X11ForwardPort
 	readFS               ports.OperatorReadFS
 	process              ports.ProcessPort
 	interaction          ports.InteractionPort
@@ -96,6 +99,7 @@ type Dialer struct {
 	openRemoteFS         RemoteFSFactory
 	clientVersion        string
 	disallowForwardAgent bool
+	disallowForwardX11   bool
 	diagSink             ports.DiagnosticSink
 	valid                bool
 }
@@ -117,6 +121,7 @@ func NewDialer(cfg Config) (*Dialer, error) {
 		vault:                cfg.Vault,
 		keySigner:            cfg.KeySigner,
 		agent:                cfg.Agent,
+		x11:                  cfg.X11,
 		readFS:               cfg.ReadFS,
 		process:              cfg.Process,
 		interaction:          cfg.Interaction,
@@ -129,6 +134,7 @@ func NewDialer(cfg Config) (*Dialer, error) {
 		openRemoteFS:         cfg.OpenRemoteFS,
 		clientVersion:        clientVer,
 		disallowForwardAgent: cfg.DisallowForwardAgent,
+		disallowForwardX11:   cfg.DisallowForwardX11,
 		diagSink:             cfg.DiagnosticSink,
 		valid:                true,
 	}, nil

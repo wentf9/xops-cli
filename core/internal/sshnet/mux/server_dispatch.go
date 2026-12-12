@@ -210,7 +210,7 @@ func (st *muxServerState) handleOpenSession(ctx context.Context, conn net.Conn, 
 	if err := st.writeBoundedStatusReply(ctx, conn, muxstream.SOK, reqID, ""); err != nil {
 		return
 	}
-	muxstream.ServeSessionBridgeWithPolicy(ctx, conn, sess, st.resolvePassengerAgent(ctx))
+	muxstream.ServeSessionBridgeWithPolicies(ctx, conn, sess, st.resolvePassengerAgent(ctx), st.resolvePassengerX11(ctx))
 }
 
 func (st *muxServerState) resolvePassengerAgent(ctx context.Context) muxstream.SessionAgentResolver {
@@ -222,6 +222,20 @@ func (st *muxServerState) resolvePassengerAgent(ctx context.Context) muxstream.S
 		}
 		if !requested.IsSome() && st.forwardAgentPolicy.EffectiveEnabled() {
 			st.owner.emitDiag(ctx, 3, "mux", st.effectiveEndpoint().String(), "withheld ForwardAgent for passenger session requesting disabled agent")
+		}
+		return eff, nil
+	}
+}
+
+func (st *muxServerState) resolvePassengerX11(ctx context.Context) muxstream.SessionX11Resolver {
+	return func(requested algebraic.Option[ports.X11ForwardSpec]) (algebraic.Option[ports.X11ForwardSpec], error) {
+		eff, err := st.forwardX11Policy.CheckPassenger(requested)
+		if err != nil {
+			st.owner.emitDiag(ctx, 2, "mux", st.effectiveEndpoint().String(), "rejected passenger ForwardX11 due to ControlMaster policy")
+			return algebraic.None[ports.X11ForwardSpec](), err
+		}
+		if !requested.IsSome() && st.forwardX11Policy.EffectiveEnabled() {
+			st.owner.emitDiag(ctx, 3, "mux", st.effectiveEndpoint().String(), "withheld ForwardX11 for passenger session not requesting X11")
 		}
 		return eff, nil
 	}

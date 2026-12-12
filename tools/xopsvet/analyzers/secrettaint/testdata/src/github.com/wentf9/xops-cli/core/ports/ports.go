@@ -3,12 +3,20 @@ package ports
 import (
 	"context"
 	"io"
+	"net"
 
 	"github.com/wentf9/xops-cli/core/domain/secret"
 )
 
 type RemoteSession interface {
 	StdinPipe() (io.WriteCloser, error)
+}
+
+type X11SessionBinding interface {
+	//xops:syncclosure
+	//xops:borrowed
+	WithRealAuthData(fn func(box *secret.SecretBox) error) error
+	DialDisplay(ctx context.Context) (net.Conn, error)
 }
 
 type SecretVault interface {

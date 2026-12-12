@@ -60,6 +60,7 @@ type resolvedServeState struct {
 	planDigest         algebraic.Option[plan.PlanDigest]
 	masterMeta         MasterMeta
 	forwardAgentPolicy ForwardAgentPolicy
+	forwardX11Policy   ForwardX11Policy
 	disallowNativeMux  bool
 	forwardBindOpts    ports.ForwardBindOptions
 }
@@ -91,6 +92,7 @@ func (m *MuxSocket) defaultServeState() resolvedServeState {
 	return resolvedServeState{
 		masterMeta:         m.masterMeta,
 		forwardAgentPolicy: m.forwardAgentPolicy,
+		forwardX11Policy:   m.forwardX11Policy,
 		forwardBindOpts:    ports.DefaultForwardBindOptions(),
 	}
 }
@@ -107,6 +109,7 @@ func (m *MuxSocket) resolveServeState(opts ports.MuxServeOptions) resolvedServeS
 			Persist:  opts.Persist(),
 		},
 		forwardAgentPolicy: resolveListenerForwardAgentPolicy(m.forwardAgentPolicy, opts),
+		forwardX11Policy:   resolveListenerForwardX11Policy(m.forwardX11Policy, opts),
 		disallowNativeMux:  opts.DisallowNativeMux(),
 		forwardBindOpts:    opts.ForwardBindOptions().OrElse(ports.DefaultForwardBindOptions()),
 	}
@@ -129,6 +132,19 @@ func resolveListenerForwardAgentPolicy(engineCeiling ForwardAgentPolicy, opts po
 	return ForwardAgentPolicy{
 		Enabled:    true,
 		BoundAgent: opts.ForwardAgentBound(),
+	}
+}
+
+func resolveListenerForwardX11Policy(engineCeiling ForwardX11Policy, opts ports.MuxServeOptions) ForwardX11Policy {
+	if engineCeiling.DisallowForwardX11 {
+		return ForwardX11Policy{DisallowForwardX11: true}
+	}
+	if !opts.ForwardX11Enabled() {
+		return ForwardX11Policy{}
+	}
+	return ForwardX11Policy{
+		Enabled:      true,
+		AllowTrusted: opts.ForwardX11Trusted(),
 	}
 }
 

@@ -68,16 +68,70 @@ func (p ForwardAgentPolicy) CheckPassenger(requested algebraic.Option[inventory.
 	return algebraic.Some(defSpec), nil
 }
 
-func encodeMasterHelloExts(p ForwardAgentPolicy) map[string]string {
-	val := "disabled"
-	if p.EffectiveEnabled() {
-		if bound, hasBound := p.EffectiveBoundAgent().Get(); hasBound {
-			val = "bound:" + bound.String()
+func (p ForwardX11Policy) EffectiveEnabled() bool {
+	return p.Enabled && !p.DisallowForwardX11
+}
+
+func (p ForwardX11Policy) EffectiveAllowTrusted() bool {
+	return p.EffectiveEnabled() && p.AllowTrusted
+}
+
+func (p ForwardX11Policy) CheckPassenger(requested algebraic.Option[ports.X11ForwardSpec]) (algebraic.Option[ports.X11ForwardSpec], error) {
+	reqSpec, wantsX11 := requested.Get()
+	if !wantsX11 {
+		return algebraic.None[ports.X11ForwardSpec](), nil
+	}
+	if !reqSpec.IsValid() {
+		return algebraic.None[ports.X11ForwardSpec](), domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "forward_x11"))
+	}
+	if !p.EffectiveEnabled() {
+		return algebraic.None[ports.X11ForwardSpec](), domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyMuxForwardX11Disallowed)
+	}
+	if reqSpec.Trusted() && !p.EffectiveAllowTrusted() {
+		return algebraic.None[ports.X11ForwardSpec](), domi18n.EF(ports.ErrPermissionDenied, domi18n.KeyMuxForwardX11Mismatch)
+	}
+	return algebraic.Some(reqSpec), nil
+}
+
+func encodeMasterHelloExts(agentPol ForwardAgentPolicy, x11Pol ForwardX11Policy) map[string]string {
+	agentVal := "disabled"
+	if agentPol.EffectiveEnabled() {
+		if bound, hasBound := agentPol.EffectiveBoundAgent().Get(); hasBound {
+			agentVal = "bound:" + bound.String()
 		} else {
-			val = "enabled"
+			agentVal = "enabled"
 		}
 	}
-	return map[string]string{muxstream.ExtXOpsForwardAgent: val}
+	x11Val := "disabled"
+	if x11Pol.EffectiveEnabled() {
+		if x11Pol.EffectiveAllowTrusted() {
+			x11Val = "trusted"
+		} else {
+			x11Val = "untrusted"
+		}
+	}
+	return map[string]string{
+		muxstream.ExtXOpsForwardAgent: agentVal,
+		muxstream.ExtXOpsForwardX11:   x11Val,
+	}
+}
+
+func parseMasterForwardX11(exts map[string]string) (ForwardX11Policy, error) {
+	raw, ok := exts[muxstream.ExtXOpsForwardX11]
+	if !ok {
+		return ForwardX11Policy{}, domi18n.EF(ports.ErrUnsupported, domi18n.KeyMuxCapNotNegotiated, domi18n.Str("feature", "forward_x11"))
+	}
+	switch raw {
+	case "disabled":
+		return ForwardX11Policy{}, nil
+	case "untrusted":
+		return ForwardX11Policy{Enabled: true}, nil
+	case "trusted":
+		return ForwardX11Policy{Enabled: true, AllowTrusted: true}, nil
+	default:
+		return ForwardX11Policy{}, domi18n.EF(ports.ErrCorruptData, domi18n.KeyCommonFieldInvalid,
+			domi18n.Str("field", "forward_x11"), domi18n.BoundStr("value", raw))
+	}
 }
 
 func parseMasterForwardAgent(exts map[string]string) (ForwardAgentPolicy, error) {
@@ -183,6 +237,29 @@ func (m *MuxSocket) QueryForwardAgentPolicy(ctx context.Context, socketPath path
 	})
 	if err != nil {
 		return ForwardAgentPolicy{}, err
+	}
+	return pol, nil
+}
+
+func (m *MuxSocket) QueryForwardX11Policy(ctx context.Context, socketPath pathalg.LocalSourcePath) (ForwardX11Policy, error) {
+	if err := m.checkReady(ctx); err != nil {
+		return ForwardX11Policy{}, err
+	}
+	ctrlPath, err := toControlSocketPath(socketPath)
+	if err != nil {
+		return ForwardX11Policy{}, err
+	}
+	var pol ForwardX11Policy
+	_, _, err = m.withClientHello(ctx, ctrlPath, func(_ *net.UnixConn, exts map[string]string) error {
+		parsed, pErr := parseMasterForwardX11(exts)
+		if pErr != nil {
+			return pErr
+		}
+		pol = parsed
+		return nil
+	})
+	if err != nil {
+		return ForwardX11Policy{}, err
 	}
 	return pol, nil
 }

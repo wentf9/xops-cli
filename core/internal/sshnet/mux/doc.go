@@ -50,6 +50,12 @@ type ForwardAgentPolicy struct {
 	BoundAgent           algebraic.Option[inventory.AgentSpec]
 }
 
+type ForwardX11Policy struct {
+	Enabled            bool
+	AllowTrusted       bool
+	DisallowForwardX11 bool
+}
+
 type Config struct {
 	KeepStaleSocket  bool
 	HandshakeTimeout time.Duration
@@ -63,6 +69,7 @@ type Config struct {
 	Terminal                     ports.TerminalPort
 	MasterMeta                   MasterMeta
 	ForwardAgentPolicy           ForwardAgentPolicy
+	ForwardX11Policy             ForwardX11Policy
 	AllowNativeUncheckedSessions bool
 	WithAuthorizedNativeSession  NativeSessionScopeFunc
 	WithAuthorizedNativeStdioFwd NativeStdioFwdScopeFunc
@@ -82,6 +89,7 @@ type MuxSocket struct {
 	terminal                  ports.TerminalPort
 	masterMeta                MasterMeta
 	forwardAgentPolicy        ForwardAgentPolicy
+	forwardX11Policy          ForwardX11Policy
 	allowNativeUnchecked      bool
 	withAuthorizedNativeSess  NativeSessionScopeFunc
 	withAuthorizedNativeStdio NativeStdioFwdScopeFunc
@@ -111,6 +119,7 @@ func NewMuxSocket(cfg Config) *MuxSocket {
 		terminal:                  cfg.Terminal,
 		masterMeta:                cfg.MasterMeta,
 		forwardAgentPolicy:        cfg.ForwardAgentPolicy,
+		forwardX11Policy:          cfg.ForwardX11Policy,
 		allowNativeUnchecked:      cfg.AllowNativeUncheckedSessions,
 		withAuthorizedNativeSess:  cfg.WithAuthorizedNativeSession,
 		withAuthorizedNativeStdio: cfg.WithAuthorizedNativeStdioFwd,
@@ -371,12 +380,14 @@ func (m *MuxSocket) DialMux(ctx context.Context, socketPath pathalg.LocalSourceP
 	caps := muxstream.ParseXOpsCaps(exts)
 	agentPol, agentPolErr := parseMasterForwardAgent(exts)
 	hasAgentPol := agentPolErr == nil
+	x11Pol, x11PolErr := parseMasterForwardX11(exts)
+	hasX11Pol := x11PolErr == nil
 	if caps.Has(muxstream.CapXOpsStreamMux) {
 		m.emitDiag(ctx, 1, "mux", endpoint.String(), "attached to xops-stream-mux ControlMaster")
 	} else {
 		m.emitDiag(ctx, 1, "mux", endpoint.String(), "attached to native OpenSSH PROTOCOL.mux v4 ControlMaster")
 	}
-	return newMuxTransportConn(m, ctrlPath, hopDigest, endpoint, caps, masterPID, agentPol, hasAgentPol, formatPeerDetail(cred))
+	return newMuxTransportConn(m, ctrlPath, hopDigest, endpoint, caps, masterPID, agentPol, hasAgentPol, x11Pol, hasX11Pol, x11PolErr, formatPeerDetail(cred))
 }
 
 func (m *MuxSocket) dialVerified(ctx context.Context, ctrlPath osfs.ControlSocketPath) (*net.UnixConn, osfs.PeerCred, error) {

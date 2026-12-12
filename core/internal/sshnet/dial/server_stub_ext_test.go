@@ -33,6 +33,7 @@ type loopbackSSHSpec struct {
 	pubKeyAlgos       []string
 	onPublicKey       func(ssh.PublicKey)
 	allowAuthAgentReq bool
+	allowX11Req       bool
 	serverConnCh      chan *ssh.ServerConn
 	kiInstruction     string
 	kiQuestions       []string
@@ -55,8 +56,17 @@ type loopbackSSHSpec struct {
 	seenResizeRows    uint32
 	seenSignals       []string
 	seenAuthAgentReqs int
+	seenX11Reqs       []seenX11Req
+	seenReqOrder      []string
 	seenDirectTCPIP   []string
 	activeServerCon   []net.Conn
+}
+
+type seenX11Req struct {
+	SingleConnection bool
+	AuthProtocol     string
+	AuthCookie       string
+	ScreenNumber     uint32
 }
 
 type kiRoundSpec struct {
@@ -394,6 +404,9 @@ func (s *loopbackSSHSpec) handleSessionChannel(ch ssh.Channel, reqs <-chan *ssh.
 }
 
 func (s *loopbackSSHSpec) dispatchSessionRequest(n *conc.Nursery, ch ssh.Channel, req *ssh.Request, sigCh chan string, reqsClosed <-chan struct{}) {
+	s.mu.Lock()
+	s.seenReqOrder = append(s.seenReqOrder, req.Type)
+	s.mu.Unlock()
 	switch req.Type {
 	case "env":
 		if s.hangEnv {
@@ -423,6 +436,14 @@ func (s *loopbackSSHSpec) dispatchSessionRequest(n *conc.Nursery, ch ssh.Channel
 		s.seenAuthAgentReqs++
 		s.mu.Unlock()
 		replyOK(req, s.allowAuthAgentReq)
+	case "x11-req":
+		var p seenX11Req
+		if ssh.Unmarshal(req.Payload, &p) == nil {
+			s.mu.Lock()
+			s.seenX11Reqs = append(s.seenX11Reqs, p)
+			s.mu.Unlock()
+		}
+		replyOK(req, s.allowX11Req)
 	case "subsystem":
 		var p struct{ Name string }
 		_ = ssh.Unmarshal(req.Payload, &p)
