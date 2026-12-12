@@ -12,7 +12,7 @@ func dialDisplayPlatform(ctx context.Context, disp Display) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: x11DialTimeout}
 	switch disp.Kind() {
 	case DisplayKindUnixLocal:
-		return dialNetDisplay(ctx, dialer, "unix", disp.unixSocketPath())
+		return dialNetDisplay(ctx, dialer, "unix", disp.SocketPath())
 	case DisplayKindUnixPath:
 		return dialNetDisplay(ctx, dialer, "unix", disp.SocketPath())
 	case DisplayKindTCP:

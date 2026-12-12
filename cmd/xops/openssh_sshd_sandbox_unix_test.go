@@ -28,27 +28,29 @@ type realOpenSSHTools struct {
 	keygenBin  string
 	agentBin   string
 	addBin     string
+	xauthBin   string
 	python3Bin string
 	username   string
 }
 
 type realSSHDSandbox struct {
-	tools      realOpenSSHTools
-	rootDir    string
-	port       string
-	addr       string
-	hostKeyPub string
-	userKey    string
-	encKey     string
-	encPass    string
-	certKey    string
-	caPub      string
-	authKeys   string
-	sftpDir    string
-	cmd        *exec.Cmd
-	logFile    *os.File
-	logPath    string
-	closeOnce  sync.Once
+	tools            realOpenSSHTools
+	rootDir          string
+	port             string
+	addr             string
+	hostKeyPub       string
+	userKey          string
+	encKey           string
+	encPass          string
+	certKey          string
+	caPub            string
+	authKeys         string
+	sftpDir          string
+	remoteXAuthority string
+	cmd              *exec.Cmd
+	logFile          *os.File
+	logPath          string
+	closeOnce        sync.Once
 }
 
 func (sb *realSSHDSandbox) Close() {
@@ -103,6 +105,7 @@ func requireRealOpenSSHTools(t *testing.T) realOpenSSHTools {
 		keygenBin:  keygenBin,
 		agentBin:   agentBin,
 		addBin:     addBin,
+		xauthBin:   lookupBinary("xauth", "/usr/bin/xauth", "/usr/local/bin/xauth", "/opt/X11/bin/xauth"),
 		python3Bin: lookupBinary("python3", "/usr/bin/python3"),
 		username:   u.Username,
 	}
@@ -121,6 +124,11 @@ func lookupBinary(name string, fallbacks ...string) string {
 }
 
 func startRealSSHDSandbox(t *testing.T, tools realOpenSSHTools) *realSSHDSandbox {
+	t.Helper()
+	return startRealSSHDSandboxWithX11(t, tools, true)
+}
+
+func startRealSSHDSandboxWithX11(t *testing.T, tools realOpenSSHTools, enableX11 bool) *realSSHDSandbox {
 	t.Helper()
 	rootDir := t.TempDir()
 	sftpDir := filepath.Join(rootDir, "sftp-data")
@@ -157,6 +165,17 @@ func startRealSSHDSandbox(t *testing.T, tools realOpenSSHTools) *realSSHDSandbox
 	}
 	cfgPath := filepath.Join(rootDir, "sshd_config")
 	pidPath := filepath.Join(rootDir, "sshd.pid")
+	remoteXAuthority := filepath.Join(rootDir, "remote.Xauthority")
+	x11Block := "X11Forwarding no\n"
+	if enableX11 {
+		var x11Lines strings.Builder
+		x11Lines.WriteString("X11Forwarding yes\nX11UseLocalhost yes\n")
+		if tools.xauthBin != "" {
+			fmt.Fprintf(&x11Lines, "XAuthLocation %s\n", tools.xauthBin)
+			fmt.Fprintf(&x11Lines, "SetEnv XAUTHORITY=%s\n", remoteXAuthority)
+		}
+		x11Block = x11Lines.String()
+	}
 	cfgContent := fmt.Sprintf(`Port %s
 ListenAddress 127.0.0.1
 HostKey %s
@@ -174,9 +193,9 @@ AllowAgentForwarding yes
 AllowStreamLocalForwarding yes
 GatewayPorts no
 StreamLocalBindUnlink yes
-Subsystem sftp internal-sftp
+%sSubsystem sftp internal-sftp
 LogLevel INFO
-`, port, hostKey, authKeys, caKey+".pub", pidPath)
+`, port, hostKey, authKeys, caKey+".pub", pidPath, x11Block)
 	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
 		t.Fatalf("写入 sshd_config 失败: %v", err)
 	}
@@ -194,21 +213,22 @@ LogLevel INFO
 		t.Fatalf("启动临时 sshd 失败: %v", err)
 	}
 	sb := &realSSHDSandbox{
-		tools:      tools,
-		rootDir:    rootDir,
-		port:       port,
-		addr:       addr,
-		hostKeyPub: hostKeyPub,
-		userKey:    userKey,
-		encKey:     encKey,
-		encPass:    encPass,
-		certKey:    certKey,
-		caPub:      caKey + ".pub",
-		authKeys:   authKeys,
-		sftpDir:    sftpDir,
-		cmd:        cmd,
-		logFile:    logFile,
-		logPath:    logPath,
+		tools:            tools,
+		rootDir:          rootDir,
+		port:             port,
+		addr:             addr,
+		hostKeyPub:       hostKeyPub,
+		userKey:          userKey,
+		encKey:           encKey,
+		encPass:          encPass,
+		certKey:          certKey,
+		caPub:            caKey + ".pub",
+		authKeys:         authKeys,
+		sftpDir:          sftpDir,
+		remoteXAuthority: remoteXAuthority,
+		cmd:              cmd,
+		logFile:          logFile,
+		logPath:          logPath,
 	}
 	t.Cleanup(func() {
 		if t.Failed() {

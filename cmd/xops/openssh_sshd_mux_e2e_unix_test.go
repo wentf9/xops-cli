@@ -34,6 +34,7 @@ func TestRealOpenSSH(t *testing.T) {
 		{"Detach_ForkControlPersistAndLockedVault", func(t *testing.T) { testRealOpenSSHDetachAndVault(t, sb, binPath) }},
 		{"TUN_PrivilegeCheck", func(t *testing.T) { testRealOpenSSHTUNPrivilegeHonesty(t, binPath) }},
 		{"ArgParser_PostTargetScriptSymlinkAndMux", func(t *testing.T) { testRealOpenSSHArgParserAndScript(t, sb, binPath) }},
+		{"X11_ForwardingAndMux", func(t *testing.T) { testRealOpenSSHX11(t, sb, binPath) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, tc.fn)

@@ -328,13 +328,13 @@ inventory:
 	if err != nil || gotCode != 0 {
 		t.Fatalf("xops ssh -G 失败: code=%d err=%v stderr=%q", gotCode, err, gotErr)
 	}
-	assertSSHConfigDump52Options(t, parseSSHConfigDump(refOut), parseSSHConfigDump(gotOut))
+	assertSSHConfigDump56Options(t, parseSSHConfigDump(refOut), parseSSHConfigDump(gotOut))
 
 	jsonOut, jsonErr, jsonCode, err := runCompiledXops(binPath, iso.env, nil, "ssh", "-p", "2222", "-G", "--json", "10.0.0.42")
 	if err != nil || jsonCode != 0 {
 		t.Fatalf("xops ssh -G --json 失败: code=%d err=%v stderr=%q", jsonCode, err, jsonErr)
 	}
-	assertSSHConfigDumpJSON52(t, jsonOut)
+	assertSSHConfigDumpJSON56(t, jsonOut)
 
 	for _, badArgs := range [][]string{
 		{"ssh", "-F", cfgPath, "-G", "10.0.0.42"},
