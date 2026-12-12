@@ -241,6 +241,22 @@ func (p SealedConnectionPlan) WithoutForwardAgent() (SealedConnectionPlan, error
 	return NewSealedConnectionPlan(neHops)
 }
 
+// WithoutForwardX11 disables ForwardX11 and ForwardX11Trusted on all hops, for deterministic Playbook/MCP plan trimming.
+func (p SealedConnectionPlan) WithoutForwardX11() (SealedConnectionPlan, error) {
+	if !p.IsValid() {
+		return SealedConnectionPlan{}, ErrInvalidConnectionPlan
+	}
+	hops := p.hops.Slice()
+	for i := range hops {
+		hops[i] = hops[i].withoutForwardX11()
+	}
+	neHops, err := algebraic.NonEmptyFromSlice(hops)
+	if err != nil {
+		return SealedConnectionPlan{}, fmt.Errorf("%w: %w", ErrInvalidConnectionPlan, err)
+	}
+	return NewSealedConnectionPlan(neHops)
+}
+
 func (p SealedConnectionPlan) Equal(o SealedConnectionPlan) bool {
 	return p.IsValid() && o.IsValid() &&
 		p.planDigest.Equal(o.planDigest) &&

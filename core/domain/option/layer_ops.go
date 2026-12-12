@@ -65,7 +65,9 @@ func (l OptionLayer) hasInvalidConnScalar() bool {
 		(l.sai.IsSet() && l.sai.OrElse(algebraic.ZeroDuration()).IsNegative())
 }
 func (s sessionFwdLayer) hasInvalidScalar() bool {
-	return badFW(s.fa) || badEnumFW(s.gp) || badFW(s.slbm) || badEnumFW(s.tun) || badFW(s.tdev) ||
+	return badFW(s.fa) ||
+		(s.fx11To.IsSet() && !IsValidForwardX11Timeout(s.fx11To.OrElse(algebraic.ZeroDuration()))) ||
+		badFW(s.xauthLoc) || badEnumFW(s.gp) || badFW(s.slbm) || badEnumFW(s.tun) || badFW(s.tdev) ||
 		badEnumFW(s.tty) || badFW(s.rcmd) || badFW(s.esc) || badEnumFW(s.st)
 }
 func (s sessionFwdLayer) hasValidContainers() bool {
@@ -91,7 +93,9 @@ func (l OptionLayer) Compose(lo OptionLayer) OptionLayer {
 }
 func (s sessionFwdLayer) compose(lo sessionFwdLayer) sessionFwdLayer {
 	return sessionFwdLayer{
-		s.fa.Combine(lo.fa), s.lf.Compose(lo.lf), s.rf.Compose(lo.rf), s.df.Compose(lo.df),
+		s.fa.Combine(lo.fa), s.fx11.Combine(lo.fx11), s.fx11Tr.Combine(lo.fx11Tr),
+		s.fx11To.Combine(lo.fx11To), s.xauthLoc.Combine(lo.xauthLoc),
+		s.lf.Compose(lo.lf), s.rf.Compose(lo.rf), s.df.Compose(lo.df),
 		s.gp.Combine(lo.gp), s.eoff.Combine(lo.eoff), s.caf.Combine(lo.caf),
 		s.slbu.Combine(lo.slbu), s.slbm.Combine(lo.slbm), s.tun.Combine(lo.tun), s.tdev.Combine(lo.tdev),
 		s.tty.Combine(lo.tty), s.send.Compose(lo.send), s.set.Compose(lo.set),
@@ -164,7 +168,10 @@ func (l OptionLayer) eqAT(o OptionLayer) bool {
 		algebraic.EqualFirstWins(l.hkh, o.hkh) && algebraic.EqualFirstWins(l.dns, o.dns)
 }
 func (s sessionFwdLayer) equal(o sessionFwdLayer) bool {
-	return algebraic.EqualFirstWins(s.fa, o.fa) && s.lf.Equal(o.lf) && s.rf.Equal(o.rf) &&
+	return algebraic.EqualFirstWins(s.fa, o.fa) &&
+		algebraic.EqualFirstWins(s.fx11, o.fx11) && algebraic.EqualFirstWins(s.fx11Tr, o.fx11Tr) &&
+		algebraic.EqualFirstWins(s.fx11To, o.fx11To) && algebraic.EqualFirstWins(s.xauthLoc, o.xauthLoc) &&
+		s.lf.Equal(o.lf) && s.rf.Equal(o.rf) &&
 		s.df.Equal(o.df) && algebraic.EqualFirstWins(s.gp, o.gp) && algebraic.EqualFirstWins(s.eoff, o.eoff) &&
 		algebraic.EqualFirstWins(s.caf, o.caf) && algebraic.EqualFirstWins(s.slbu, o.slbu) &&
 		algebraic.EqualFirstWins(s.slbm, o.slbm) && algebraic.EqualFirstWins(s.tun, o.tun) &&

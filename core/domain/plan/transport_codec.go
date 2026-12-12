@@ -88,6 +88,8 @@ type transportPolicyWire struct {
 	PreferredAuthentications     algebraic.Option[option.PreferredAuthList]         `json:"preferred_authentications,omitzero"`
 	BatchMode                    bool                                               `json:"batch_mode,omitzero"`
 	ForwardAgent                 bool                                               `json:"forward_agent,omitzero"`
+	ForwardX11                   bool                                               `json:"forward_x11,omitzero"`
+	ForwardX11Trusted            bool                                               `json:"forward_x11_trusted,omitzero"`
 	ConnectTimeout               algebraic.Option[algebraic.Duration]               `json:"connect_timeout,omitzero"`
 	ServerAliveInterval          algebraic.Option[algebraic.Duration]               `json:"server_alive_interval"`
 	ServerAliveCountMax          algebraic.Option[uint32]                           `json:"server_alive_count_max"`
@@ -121,6 +123,8 @@ func (t TransportPolicySpec) MarshalJSONTo(enc *jsontext.Encoder) error {
 		PreferredAuthentications:     t.preferredAuthentications,
 		BatchMode:                    t.batchMode,
 		ForwardAgent:                 t.forwardAgent,
+		ForwardX11:                   t.forwardX11,
+		ForwardX11Trusted:            t.forwardX11Trusted,
 		ConnectTimeout:               t.connectTimeout,
 		ServerAliveInterval:          algebraic.Some(t.serverAliveInterval),
 		ServerAliveCountMax:          algebraic.Some(t.serverAliveCountMax),
@@ -159,6 +163,7 @@ func decodeTransportPolicyWire(w transportPolicyWire) (TransportPolicySpec, erro
 		passwordAuthentication: req.pwAuth, kbdInteractiveAuthentication: req.kbdAuth,
 		identitiesOnly: w.IdentitiesOnly, preferredAuthentications: w.PreferredAuthentications,
 		batchMode: w.BatchMode, forwardAgent: w.ForwardAgent,
+		forwardX11: w.ForwardX11, forwardX11Trusted: w.ForwardX11Trusted,
 		connectTimeout: w.ConnectTimeout, serverAliveInterval: req.sal, serverAliveCountMax: req.sacm,
 		proxyRoute: option.ComposeProxyRoute(w.ProxyRoute.route, nil), controlPolicy: w.ControlPolicy,
 		sendEnv: w.SendEnv, permitLocalCommand: w.PermitLocalCommand, localCommand: lc, valid: true,
@@ -207,6 +212,9 @@ func validateTransportWireConstraints(w transportPolicyWire, sal algebraic.Durat
 	}
 	if pa, ok := w.PreferredAuthentications.Get(); ok && !pa.IsValid() {
 		return fmt.Errorf("%w: preferred_authentications is invalid", ErrInvalidTransportPolicy)
+	}
+	if !w.ForwardX11 && w.ForwardX11Trusted {
+		return fmt.Errorf("%w: forward_x11_trusted requires forward_x11", ErrInvalidTransportPolicy)
 	}
 	if err := option.ValidateProxyRoute(w.ProxyRoute.route); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidTransportPolicy, err)

@@ -370,7 +370,8 @@ func TestIntermediateHopINV_D2StrippingAndTransportPolicyCodecs(t *testing.T) {
 		t.Fatalf("ParseOptionLayer(transportTrustAuth) 失败: %v", err)
 	}
 	fwdSessionExec, err := option.ParseOptionLayer(
-		"ForwardAgent yes", "LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward 1080",
+		"ForwardAgent yes", "ForwardX11 yes", "ForwardX11Trusted yes", "ForwardX11Timeout 15m", "XAuthLocation /usr/bin/xauth",
+		"LocalForward 8080 127.0.0.1:80", "RemoteForward 9000", "DynamicForward 1080",
 		"GatewayPorts yes", "ExitOnForwardFailure yes", "StreamLocalBindUnlink yes", "StreamLocalBindMask 0077",
 		"Tunnel ethernet", "TunnelDevice 1:2", "RequestTTY force", "SendEnv LANG LC_*", "SetEnv FOO=1",
 		"RemoteCommand uptime", "EscapeChar none", "SessionType subsystem", "StdinNull yes",
@@ -406,8 +407,8 @@ func TestIntermediateHopINV_D2StrippingAndTransportPolicyCodecs(t *testing.T) {
 
 func assertStrippedIntermediateAndIntactTarget(t *testing.T, inter, target TransportPolicySpec) {
 	t.Helper()
-	if inter.ForwardAgent() || !inter.SendEnv().IsUnset() || inter.PermitLocalCommand() || inter.LocalCommand().IsSome() {
-		t.Fatalf("中间跳未剥离 ForwardAgent/SendEnv/LocalCommand")
+	if inter.ForwardAgent() || inter.ForwardX11() || inter.ForwardX11Trusted() || !inter.SendEnv().IsUnset() || inter.PermitLocalCommand() || inter.LocalCommand().IsSome() {
+		t.Fatalf("中间跳未剥离 ForwardAgent/ForwardX11/SendEnv/LocalCommand")
 	}
 	if inter.AddressFamily() != option.AddressFamilyInet6 || inter.TCPKeepAlive() ||
 		inter.GlobalKnownHostsFiles().IsUnset() || !inter.HashKnownHosts() ||
@@ -416,8 +417,8 @@ func assertStrippedIntermediateAndIntactTarget(t *testing.T, inter, target Trans
 		!inter.PreferredAuthentications().IsSome() {
 		t.Fatalf("中间跳不得丢失全部 10 项 Transport/Trust/Auth 策略字段")
 	}
-	if !target.ForwardAgent() || target.SendEnv().IsUnset() || !target.PermitLocalCommand() || !target.LocalCommand().IsSome() {
-		t.Fatalf("末跳应保留 ForwardAgent/SendEnv/LocalCommand")
+	if !target.ForwardAgent() || !target.ForwardX11() || !target.ForwardX11Trusted() || target.SendEnv().IsUnset() || !target.PermitLocalCommand() || !target.LocalCommand().IsSome() {
+		t.Fatalf("末跳应保留 ForwardAgent/ForwardX11/SendEnv/LocalCommand")
 	}
 }
 

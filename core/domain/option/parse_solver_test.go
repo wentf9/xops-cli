@@ -74,6 +74,13 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{"ForwardAgent $MY_AGENT_SOCK", KeyForwardAgent},
 		{"ForwardAgent /tmp/custom-agent.sock", KeyForwardAgent},
 		{"ForwardAgent ~/.1password/agent.sock", KeyForwardAgent},
+		{"ForwardX11 yes", KeyForwardX11},
+		{"ForwardX11 no", KeyForwardX11},
+		{"ForwardX11Trusted yes", KeyForwardX11Trusted},
+		{"ForwardX11Timeout 20m", KeyForwardX11Timeout},
+		{"ForwardX11Timeout none", KeyForwardX11Timeout},
+		{"XAuthLocation /usr/bin/xauth", KeyXAuthLocation},
+		{`XAuthLocation "/opt/X11/bin/xauth"`, KeyXAuthLocation},
 		{"AddressFamily inet6", KeyAddressFamily},
 		{"TCPKeepAlive no", KeyTCPKeepAlive},
 		{"GlobalKnownHostsFile /etc/ssh/ssh_known_hosts /etc/ssh/kh2", KeyGlobalKnownHostsFile},
@@ -121,8 +128,8 @@ func TestParseOptionValidDirectives(t *testing.T) {
 		{`ProxyCommand echo \"hi\"`, KeyProxyCommand},
 		{`ProxyCommand "a b"c %h`, KeyProxyCommand},
 	}
-	if specs := RegisteredOptionSpecs(); len(specs) != 52 {
-		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
+	if specs := RegisteredOptionSpecs(); len(specs) != 56 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 56 项，实际 %d", len(specs))
 	}
 	for _, canonDir := range []string{"CanonicalizeHostname yes", "CanonicalDomains corp.local", "CanonicalizeFallbackLocal yes", "CanonicalizeMaxDots 1", "CanonicalizePermittedCNAMEs *.a:*.b"} {
 		if _, err := ParseOption(canonDir); !errors.Is(err, ErrUnknownOption) {

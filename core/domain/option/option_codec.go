@@ -224,6 +224,10 @@ type optionLayerJSON struct {
 	HashKnownHosts               algebraic.FirstWins[bool]                      `json:"hash_known_hosts,omitzero"`
 	VerifyHostKeyDNS             algebraic.FirstWins[VerifyHostKeyDNSMode]      `json:"verify_host_key_dns,omitzero"`
 	ForwardAgent                 algebraic.FirstWins[ForwardAgentSpec]          `json:"forward_agent,omitzero"`
+	ForwardX11                   algebraic.FirstWins[bool]                      `json:"forward_x11,omitzero"`
+	ForwardX11Trusted            algebraic.FirstWins[bool]                      `json:"forward_x11_trusted,omitzero"`
+	ForwardX11Timeout            algebraic.FirstWins[algebraic.Duration]        `json:"forward_x11_timeout,omitzero"`
+	XAuthLocation                algebraic.FirstWins[XAuthLocationSpec]         `json:"xauth_location,omitzero"`
 	LocalForwards                ForwardList                                    `json:"local_forwards,omitzero"`
 	RemoteForwards               ForwardList                                    `json:"remote_forwards,omitzero"`
 	DynamicForwards              DynamicForwardList                             `json:"dynamic_forwards,omitzero"`
@@ -254,7 +258,8 @@ func (l OptionLayer) MarshalJSONTo(enc *jsontext.Encoder) error {
 		l.host, l.port, l.user, proxyRouteField{l.proxy}, l.ctrl, l.af, l.ct, l.sai, l.sacm, l.ka,
 		l.ciph, l.macs, l.kex, l.hka, l.ids, l.certs, l.ag, l.pk, l.pw, l.ki, l.idOnly, l.pref, l.batch,
 		l.shk, l.ukh, l.gkh, l.hkh, l.dns,
-		l.sf.fa, l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
+		l.sf.fa, l.sf.fx11, l.sf.fx11Tr, l.sf.fx11To, l.sf.xauthLoc,
+		l.sf.lf, l.sf.rf, l.sf.df, l.sf.gp, l.sf.eoff, l.sf.caf,
 		l.sf.slbu, l.sf.slbm, l.sf.tun, l.sf.tdev, l.sf.tty, l.sf.send, l.sf.set, l.sf.rcmd, l.sf.esc,
 		l.sf.st, l.sf.sn, l.sf.faa, l.sf.plc, localCmdField{l.sf.lcmd},
 	})
@@ -268,7 +273,8 @@ func (l *OptionLayer) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			w.IdentitiesOnly, w.PreferredAuthentications, w.BatchMode, w.StrictHostKeyChecking, w.UserKnownHostsFiles, w.GlobalKnownHostsFiles,
 			w.HashKnownHosts, w.VerifyHostKeyDNS,
 			sessionFwdLayer{
-				w.ForwardAgent, w.LocalForwards, w.RemoteForwards, w.DynamicForwards, w.GatewayPorts,
+				w.ForwardAgent, w.ForwardX11, w.ForwardX11Trusted, w.ForwardX11Timeout, w.XAuthLocation,
+				w.LocalForwards, w.RemoteForwards, w.DynamicForwards, w.GatewayPorts,
 				w.ExitOnForwardFailure, w.ClearAllForwardings, w.StreamLocalBindUnlink, w.StreamLocalBindMask,
 				w.Tunnel, w.TunnelDevice, w.RequestTTY, w.SendEnv, w.SetEnv, w.RemoteCommand, w.EscapeChar,
 				w.SessionType, w.StdinNull, w.ForkAfterAuthentication, w.PermitLocalCommand, w.LocalCommand.cmd,

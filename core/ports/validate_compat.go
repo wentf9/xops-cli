@@ -161,6 +161,7 @@ func validateMuxServeOptions(
 	persist option.ControlPersistSpec,
 	faEnabled bool,
 	faBound algebraic.Option[inventory.AgentSpec],
+	fx11Enabled, fx11Trusted bool,
 	hasFwdBind, fwdBindValid bool,
 ) (nodeID string, normHops uint32, err error) {
 	nodeID, err = sanitizeBoundedText(rawNodeID, maxPortTokenLen, true, ErrInvalidArgument)
@@ -187,6 +188,9 @@ func validateMuxServeOptions(
 	if err := validateMuxServeForwardAgent(faEnabled, faBound); err != nil {
 		return "", 0, err
 	}
+	if !fx11Enabled && fx11Trusted {
+		return "", 0, fieldErr(ErrInvalidArgument, "forward_x11_trusted")
+	}
 	if hasFwdBind && !fwdBindValid {
 		return "", 0, fieldErr(ErrInvalidArgument, "forward_bind_options")
 	}
@@ -212,9 +216,13 @@ func isValidMuxServeOptions(
 	persist option.ControlPersistSpec,
 	faEnabled bool,
 	faBound algebraic.Option[inventory.AgentSpec],
+	fx11Enabled, fx11Trusted bool,
 	hasFwdBind, fwdBindValid bool,
 ) bool {
 	if !valid || hopCount == 0 || hopCount > maxMuxHopCount || !isValidMuxPersist(persist, algebraic.None[algebraic.Duration]()) {
+		return false
+	}
+	if !fx11Enabled && fx11Trusted {
 		return false
 	}
 	if pd, ok := planDigest.Get(); ok && !pd.IsValid() {

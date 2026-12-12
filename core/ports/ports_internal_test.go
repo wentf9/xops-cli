@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
@@ -98,5 +99,27 @@ func TestValidateExecStreamsForPlan(t *testing.T) {
 	}
 	if err := ValidateExecStreamsForPlan(scriptCmd, ExecStreams{}, true); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("script plan + stdinPipeTaken = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestForgedX11AndMuxServeOptionsFailClosed(t *testing.T) {
+	forgedSpec := X11ForwardSpec{
+		trusted: true,
+		timeout: algebraic.FromStdDuration(10 * time.Second),
+		valid:   true,
+	}
+	if forgedSpec.IsValid() || forgedSpec.Trusted() || forgedSpec.Timeout().Std() != 0 {
+		t.Fatalf("forged trusted X11ForwardSpec with non-zero timeout must fail closed: %+v", forgedSpec)
+	}
+	forgedMux := MuxServeOptions{
+		s: MuxServeOptionsSpec{
+			HopCount:          1,
+			ForwardX11Enabled: false,
+			ForwardX11Trusted: true,
+		},
+		valid: true,
+	}
+	if forgedMux.IsValid() || forgedMux.ForwardX11Enabled() || forgedMux.ForwardX11Trusted() {
+		t.Fatalf("forged MuxServeOptions with !ForwardX11Enabled && ForwardX11Trusted must fail closed: %+v", forgedMux)
 	}
 }

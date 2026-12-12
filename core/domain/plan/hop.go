@@ -138,6 +138,15 @@ func (h HopSpec) withoutForwardAgent() HopSpec {
 	return out
 }
 
+func (h HopSpec) withoutForwardX11() HopSpec {
+	if !h.IsValid() {
+		return HopSpec{}
+	}
+	out := h
+	out.transport = h.transport.withoutForwardX11()
+	return out
+}
+
 func validateHopSpecInput(in HopSpecInput) error {
 	switch {
 	case !isValidNodeLabel(in.NodeID):

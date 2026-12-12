@@ -8,7 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/plan"
 )
 
-// 零值安全默认：HopCount==0 归一为 1；ForwardAgentEnabled/DisallowNativeMux 默认 false；ForwardBindOptions 为 None 继承最严默认。
+// 零值安全默认：HopCount==0 归一为 1；ForwardAgentEnabled/ForwardX11Enabled/ForwardX11Trusted/DisallowNativeMux 默认 false；ForwardBindOptions 为 None 继承最严默认。
 type MuxServeOptionsSpec struct {
 	NodeID              string
 	TargetBinding       algebraic.Option[plan.TargetPolicyBinding]
@@ -19,6 +19,8 @@ type MuxServeOptionsSpec struct {
 	Persist             option.ControlPersistSpec
 	ForwardAgentEnabled bool
 	ForwardAgentBound   algebraic.Option[inventory.AgentSpec]
+	ForwardX11Enabled   bool
+	ForwardX11Trusted   bool
 	DisallowNativeMux   bool
 	ForwardBindOptions  algebraic.Option[ForwardBindOptions]
 }
@@ -41,7 +43,9 @@ func NewMuxServeOptions(spec MuxServeOptionsSpec) (MuxServeOptions, error) {
 	fb, hasFB := spec.ForwardBindOptions.Get()
 	nodeID, normHops, err := validateMuxServeOptions(
 		spec.NodeID, spec.PlanDigest, spec.User, spec.HopCount, spec.Persist,
-		spec.ForwardAgentEnabled, spec.ForwardAgentBound, hasFB, fb.IsValid(),
+		spec.ForwardAgentEnabled, spec.ForwardAgentBound,
+		spec.ForwardX11Enabled, spec.ForwardX11Trusted,
+		hasFB, fb.IsValid(),
 	)
 	if err != nil {
 		return MuxServeOptions{}, err
@@ -66,7 +70,9 @@ func (o MuxServeOptions) IsValid() bool {
 	fb, hasFB := o.s.ForwardBindOptions.Get()
 	return isValidMuxServeOptions(
 		o.valid, o.s.PlanDigest, o.s.User, o.s.HopCount, o.s.Persist,
-		o.s.ForwardAgentEnabled, o.s.ForwardAgentBound, hasFB, fb.IsValid(),
+		o.s.ForwardAgentEnabled, o.s.ForwardAgentBound,
+		o.s.ForwardX11Enabled, o.s.ForwardX11Trusted,
+		hasFB, fb.IsValid(),
 	)
 }
 func (o MuxServeOptions) IsZero() bool { return !o.IsValid() }
@@ -98,6 +104,12 @@ func (o MuxServeOptions) ForwardAgentEnabled() bool {
 func (o MuxServeOptions) ForwardAgentBound() algebraic.Option[inventory.AgentSpec] {
 	return algebraic.OrZero(o.IsValid(), o.s.ForwardAgentBound)
 }
+func (o MuxServeOptions) ForwardX11Enabled() bool {
+	return o.IsValid() && o.s.ForwardX11Enabled
+}
+func (o MuxServeOptions) ForwardX11Trusted() bool {
+	return o.IsValid() && o.s.ForwardX11Enabled && o.s.ForwardX11Trusted
+}
 func (o MuxServeOptions) DisallowNativeMux() bool {
 	return o.IsValid() && o.s.DisallowNativeMux
 }
@@ -115,6 +127,8 @@ func (o MuxServeOptions) Equal(other MuxServeOptions) bool {
 		o.s.Persist.Equal(other.s.Persist) &&
 		o.s.ForwardAgentEnabled == other.s.ForwardAgentEnabled &&
 		optEqualFunc(o.s.ForwardAgentBound, other.s.ForwardAgentBound, inventory.AgentSpec.Equal) &&
+		o.s.ForwardX11Enabled == other.s.ForwardX11Enabled &&
+		o.s.ForwardX11Trusted == other.s.ForwardX11Trusted &&
 		o.s.DisallowNativeMux == other.s.DisallowNativeMux &&
 		optEqualFunc(o.s.ForwardBindOptions, other.s.ForwardBindOptions, ForwardBindOptions.Equal)
 }

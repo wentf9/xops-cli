@@ -53,7 +53,8 @@ func (s *optsMuxStub) ServeWithOptions(_ context.Context, _ net.Listener, _ port
 
 func TestMuxServeOptionsAndServeHelper(t *testing.T) {
 	var zero ports.MuxServeOptions
-	if zero.IsValid() || !zero.IsZero() || zero.HopCount() != 0 || zero.ForwardAgentEnabled() || zero.DisallowNativeMux() || zero.Equal(zero) {
+	if zero.IsValid() || !zero.IsZero() || zero.HopCount() != 0 || zero.ForwardAgentEnabled() ||
+		zero.ForwardX11Enabled() || zero.ForwardX11Trusted() || zero.DisallowNativeMux() || zero.Equal(zero) {
 		t.Fatalf("零值 MuxServeOptions 须 fail-closed 无效: %+v", zero)
 	}
 	def := ports.DefaultMuxServeOptions()
@@ -85,11 +86,21 @@ func buildFullMuxServeOptions(t *testing.T, def ports.MuxServeOptions, fb ports.
 		Persist:             persist,
 		ForwardAgentEnabled: true,
 		ForwardAgentBound:   algebraic.Some(ag),
+		ForwardX11Enabled:   true,
+		ForwardX11Trusted:   true,
 		DisallowNativeMux:   true,
 		ForwardBindOptions:  algebraic.Some(fb),
 	})
-	if err != nil || !full.IsValid() || full.NodeID() != "prod-web-01" || !full.Endpoint().Equal(ep) || full.HopCount() != 3 || !full.ForwardAgentEnabled() || !full.DisallowNativeMux() {
+	if err != nil || !full.IsValid() || full.NodeID() != "prod-web-01" || !full.Endpoint().Equal(ep) || full.HopCount() != 3 ||
+		!full.ForwardAgentEnabled() || !full.ForwardX11Enabled() || !full.ForwardX11Trusted() || !full.DisallowNativeMux() {
 		t.Fatalf("完整 MuxServeOptions 构造失败: (%+v, %v)", full, err)
+	}
+	untrustedX11, uErr := ports.NewMuxServeOptions(ports.MuxServeOptionsSpec{
+		ForwardX11Enabled: true,
+		ForwardX11Trusted: false,
+	})
+	if uErr != nil || !untrustedX11.IsValid() || !untrustedX11.ForwardX11Enabled() || untrustedX11.ForwardX11Trusted() || untrustedX11.Equal(def) {
+		t.Fatalf("untrusted X11 MuxServeOptions 构造失败: (%+v, %v)", untrustedX11, uErr)
 	}
 	if !full.Equal(full) || full.Equal(def) {
 		t.Fatal("MuxServeOptions.Equal 语义异常")
@@ -124,6 +135,7 @@ func verifyMuxServeOptionsInvalidSpecs(t *testing.T) {
 		{ForwardAgentEnabled: false, ForwardAgentBound: algebraic.Some(ag)},
 		{ForwardAgentEnabled: true, ForwardAgentBound: algebraic.Some(agNone)},
 		{ForwardAgentEnabled: true, ForwardAgentBound: algebraic.Some(zeroAg)},
+		{ForwardX11Enabled: false, ForwardX11Trusted: true},
 		{HopCount: 65},
 		{NodeID: "bad node id"},
 		{TargetBinding: algebraic.Some(zeroTB)},
