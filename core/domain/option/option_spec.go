@@ -127,6 +127,10 @@ const (
 	KeyHashKnownHosts               OptionKey = "hash_known_hosts"
 	KeyVerifyHostKeyDNS             OptionKey = "verify_host_key_dns"
 	KeyForwardAgent                 OptionKey = "forward_agent"
+	KeyForwardX11                   OptionKey = "forward_x11"
+	KeyForwardX11Trusted            OptionKey = "forward_x11_trusted"
+	KeyForwardX11Timeout            OptionKey = "forward_x11_timeout"
+	KeyXAuthLocation                OptionKey = "xauth_location"
 	KeyLocalForward                 OptionKey = "local_forward"
 	KeyRemoteForward                OptionKey = "remote_forward"
 	KeyDynamicForward               OptionKey = "dynamic_forward"
@@ -156,8 +160,8 @@ type OptionSpec struct {
 	WholeLineCommand bool
 }
 
-func registeredOptionSpecsArray() [52]OptionSpec {
-	return [52]OptionSpec{
+func registeredOptionSpecsArray() [56]OptionSpec {
+	return [56]OptionSpec{
 		{KeyHostName, "HostName", OptionClassTarget, false},
 		{KeyPort, "Port", OptionClassTarget, false},
 		{KeyUser, "User", OptionClassTarget, false},
@@ -190,6 +194,10 @@ func registeredOptionSpecsArray() [52]OptionSpec {
 		{KeyHashKnownHosts, "HashKnownHosts", OptionClassTrust, false},
 		{KeyVerifyHostKeyDNS, "VerifyHostKeyDNS", OptionClassTrust, false},
 		{KeyForwardAgent, "ForwardAgent", OptionClassForward, false},
+		{KeyForwardX11, "ForwardX11", OptionClassForward, false},
+		{KeyForwardX11Trusted, "ForwardX11Trusted", OptionClassForward, false},
+		{KeyForwardX11Timeout, "ForwardX11Timeout", OptionClassForward, false},
+		{KeyXAuthLocation, "XAuthLocation", OptionClassForward, false},
 		{KeyLocalForward, "LocalForward", OptionClassForward, false},
 		{KeyRemoteForward, "RemoteForward", OptionClassForward, false},
 		{KeyDynamicForward, "DynamicForward", OptionClassForward, false},

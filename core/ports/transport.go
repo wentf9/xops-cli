@@ -124,6 +124,7 @@ type ExecStreams struct {
 	PTY              algebraic.Option[PTYRequest]
 	Env              map[string]string
 	ForwardAgent     algebraic.Option[inventory.AgentSpec]
+	ForwardX11       algebraic.Option[X11ForwardSpec]
 	EscapeChar       algebraic.Option[option.EscapeCharSpec]
 	OnPrivilegeReady func(secretSubmitted bool)
 }

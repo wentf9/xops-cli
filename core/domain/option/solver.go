@@ -55,7 +55,9 @@ func DefaultOptionLayer() OptionLayer {
 		WithPubkeyAuthentication(true).WithPasswordAuthentication(true).WithKbdInteractiveAuthentication(true).
 		WithIdentitiesOnly(false).WithBatchMode(false).
 		WithStrictHostKeyChecking(StrictHostKeyCheckingAsk).WithHashKnownHosts(false).WithVerifyHostKeyDNS(VerifyHostKeyDNSNo).
-		WithForwardAgent(false).WithGatewayPorts(GatewayPortsNo).WithExitOnForwardFailure(false).
+		WithForwardAgent(false).WithForwardX11(false).WithForwardX11Trusted(false).
+		WithForwardX11Timeout(algebraic.FromStdDuration(DefaultForwardX11Timeout)).
+		WithGatewayPorts(GatewayPortsNo).WithExitOnForwardFailure(false).
 		WithClearAllForwardings(false).WithStreamLocalBindUnlink(false).WithStreamLocalBindMask(defaultBindMask()).
 		WithTunnel(TunnelNo).WithTunnelDevice(DefaultTunnelDeviceSpec()).
 		WithRequestTTY(RequestTTYAuto).WithEscapeChar(DefaultEscapeCharSpec()).WithSessionType(SessionTypeDefault).
@@ -219,6 +221,18 @@ func (p EffectivePolicy) ForwardAgent() bool {
 }
 func (p EffectivePolicy) ForwardAgentSpec() ForwardAgentSpec {
 	return vo(p.v, p.o.sf.fa, DisabledForwardAgent())
+}
+func (p EffectivePolicy) ForwardX11() bool {
+	return p.v && p.o.sf.fx11.OrElse(false)
+}
+func (p EffectivePolicy) ForwardX11Trusted() bool {
+	return p.v && p.o.sf.fx11Tr.OrElse(false)
+}
+func (p EffectivePolicy) ForwardX11Timeout() algebraic.Duration {
+	return vo(p.v, p.o.sf.fx11To, algebraic.FromStdDuration(DefaultForwardX11Timeout))
+}
+func (p EffectivePolicy) XAuthLocation() algebraic.Option[XAuthLocationSpec] {
+	return algebraic.OrZero(p.v, p.o.sf.xauthLoc.ToOption())
 }
 func (p EffectivePolicy) LocalForwards() ForwardList {
 	if p.v && !p.ClearAllForwardings() {

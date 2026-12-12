@@ -38,6 +38,8 @@ type TransportPolicySpec struct {
 	preferredAuthentications     algebraic.Option[option.PreferredAuthList]
 	batchMode                    bool
 	forwardAgent                 bool
+	forwardX11                   bool
+	forwardX11Trusted            bool
 	connectTimeout               algebraic.Option[algebraic.Duration]
 	serverAliveInterval          algebraic.Duration
 	serverAliveCountMax          uint32
@@ -63,6 +65,8 @@ func TransportPolicyFromEffective(ep option.EffectivePolicy) (TransportPolicySpe
 	if err := option.ValidateProxyRoute(ep.Proxy()); err != nil {
 		return TransportPolicySpec{}, fmt.Errorf("%w: %w", ErrInvalidTransportPolicy, err)
 	}
+	forwardX11 := ep.ForwardX11()
+	forwardX11Trusted := forwardX11 && ep.ForwardX11Trusted()
 	return TransportPolicySpec{
 		ciphers: ciphers, macs: macs, kexAlgorithms: kex, hostKeyAlgorithms: hk,
 		addressFamily:                ep.AddressFamily(),
@@ -82,6 +86,8 @@ func TransportPolicyFromEffective(ep option.EffectivePolicy) (TransportPolicySpe
 		preferredAuthentications:     ep.PreferredAuthentications(),
 		batchMode:                    ep.BatchMode(),
 		forwardAgent:                 ep.ForwardAgent(),
+		forwardX11:                   forwardX11,
+		forwardX11Trusted:            forwardX11Trusted,
 		connectTimeout:               ep.ConnectTimeout(),
 		serverAliveInterval:          ep.ServerAliveInterval(),
 		serverAliveCountMax:          ep.ServerAliveCountMax(),
@@ -100,6 +106,8 @@ func (t TransportPolicySpec) StripForIntermediateHop() TransportPolicySpec {
 	}
 	out := t.cloneImmutable()
 	out.forwardAgent = false
+	out.forwardX11 = false
+	out.forwardX11Trusted = false
 	out.sendEnv = option.UnsetEnvFilter()
 	out.permitLocalCommand = false
 	out.localCommand = algebraic.None[option.SanitizedCmd]()
@@ -134,6 +142,16 @@ func (t TransportPolicySpec) withoutForwardAgent() TransportPolicySpec {
 	return out
 }
 
+func (t TransportPolicySpec) withoutForwardX11() TransportPolicySpec {
+	if !t.IsValid() {
+		return TransportPolicySpec{}
+	}
+	out := t.cloneImmutable()
+	out.forwardX11 = false
+	out.forwardX11Trusted = false
+	return out
+}
+
 func (t TransportPolicySpec) IsValid() bool {
 	if !t.valid || len(t.ciphers) == 0 || len(t.macs) == 0 || len(t.kexAlgorithms) == 0 || len(t.hostKeyAlgorithms) == 0 {
 		return false
@@ -145,6 +163,9 @@ func (t TransportPolicySpec) IsValid() bool {
 		return false
 	}
 	if pa, ok := t.preferredAuthentications.Get(); ok && !pa.IsValid() {
+		return false
+	}
+	if !t.forwardX11 && t.forwardX11Trusted {
 		return false
 	}
 	return true
@@ -195,6 +216,10 @@ func (t TransportPolicySpec) PreferredAuthentications() algebraic.Option[option.
 }
 func (t TransportPolicySpec) BatchMode() bool    { return t.valid && t.batchMode }
 func (t TransportPolicySpec) ForwardAgent() bool { return t.valid && t.forwardAgent }
+func (t TransportPolicySpec) ForwardX11() bool   { return t.valid && t.forwardX11 }
+func (t TransportPolicySpec) ForwardX11Trusted() bool {
+	return t.valid && t.forwardX11 && t.forwardX11Trusted
+}
 func (t TransportPolicySpec) ConnectTimeout() algebraic.Option[algebraic.Duration] {
 	return t.connectTimeout
 }
@@ -249,6 +274,7 @@ func (t TransportPolicySpec) equalAuthSession(o TransportPolicySpec) bool {
 		t.identitiesOnly == o.identitiesOnly &&
 		okPA == okPB && (!okPA || paA.Equal(paB)) &&
 		t.batchMode == o.batchMode && t.forwardAgent == o.forwardAgent &&
+		t.forwardX11 == o.forwardX11 && t.forwardX11Trusted == o.forwardX11Trusted &&
 		option.EqualProxyRoute(t.proxyRoute, o.proxyRoute) &&
 		t.controlPolicy.Equal(o.controlPolicy) && t.sendEnv.Equal(o.sendEnv) &&
 		t.permitLocalCommand == o.permitLocalCommand &&
@@ -285,6 +311,8 @@ func (t TransportPolicySpec) WriteCanonical(w io.Writer) error {
 	writeOptPreferredAuthCanonical(enc, t.preferredAuthentications)
 	enc.writeBool(t.batchMode)
 	enc.writeBool(t.forwardAgent)
+	enc.writeBool(t.forwardX11)
+	enc.writeBool(t.forwardX11Trusted)
 	writeOptDurationCanonical(enc, t.connectTimeout)
 	enc.writeInt64(int64(t.serverAliveInterval.Std()))
 	enc.writeUint32(t.serverAliveCountMax)

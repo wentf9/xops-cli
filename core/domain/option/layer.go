@@ -4,6 +4,10 @@ import "github.com/wentf9/xops-cli/core/domain/algebraic"
 
 type sessionFwdLayer struct {
 	fa        algebraic.FirstWins[ForwardAgentSpec]
+	fx11      algebraic.FirstWins[bool]
+	fx11Tr    algebraic.FirstWins[bool]
+	fx11To    algebraic.FirstWins[algebraic.Duration]
+	xauthLoc  algebraic.FirstWins[XAuthLocationSpec]
 	lf, rf    ForwardList
 	df        DynamicForwardList
 	gp        algebraic.FirstWins[GatewayPortsMode]
@@ -119,8 +123,16 @@ func (l OptionLayer) WithForwardAgent(v bool) OptionLayer {
 	return fb(&l, &l.sf.fa, forwardAgentFromBool(v))
 }
 func (l OptionLayer) WithForwardAgentSpec(f ForwardAgentSpec) OptionLayer { return fv(&l, &l.sf.fa, f) }
-func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer         { return scC(&l, &l.sf.lf, f) }
-func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer        { return scC(&l, &l.sf.rf, f) }
+func (l OptionLayer) WithForwardX11(v bool) OptionLayer                   { return fb(&l, &l.sf.fx11, v) }
+func (l OptionLayer) WithForwardX11Trusted(v bool) OptionLayer            { return fb(&l, &l.sf.fx11Tr, v) }
+func (l OptionLayer) WithForwardX11Timeout(d algebraic.Duration) OptionLayer {
+	return fw(&l, &l.sf.fx11To, d, IsValidForwardX11Timeout(d))
+}
+func (l OptionLayer) WithXAuthLocation(x XAuthLocationSpec) OptionLayer {
+	return fv(&l, &l.sf.xauthLoc, x)
+}
+func (l OptionLayer) WithLocalForwards(f ForwardList) OptionLayer  { return scC(&l, &l.sf.lf, f) }
+func (l OptionLayer) WithRemoteForwards(f ForwardList) OptionLayer { return scC(&l, &l.sf.rf, f) }
 func (l OptionLayer) WithDynamicForwards(f DynamicForwardList) OptionLayer {
 	return scC(&l, &l.sf.df, f)
 }
@@ -183,13 +195,21 @@ func (l OptionLayer) ForwardAgent() algebraic.Option[bool] {
 	return algebraic.None[bool]()
 }
 func (l OptionLayer) ForwardAgentSpec() algebraic.Option[ForwardAgentSpec] { return l.sf.fa.ToOption() }
-func (l OptionLayer) LocalForwards() ForwardList                           { return l.sf.lf.Clone() }
-func (l OptionLayer) RemoteForwards() ForwardList                          { return l.sf.rf.Clone() }
-func (l OptionLayer) DynamicForwards() DynamicForwardList                  { return l.sf.df.Clone() }
-func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode]     { return l.sf.gp.ToOption() }
-func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]         { return l.sf.eoff.ToOption() }
-func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]          { return l.sf.caf.ToOption() }
-func (l OptionLayer) StreamLocalBindUnlink() algebraic.Option[bool]        { return l.sf.slbu.ToOption() }
+func (l OptionLayer) ForwardX11() algebraic.Option[bool]                   { return l.sf.fx11.ToOption() }
+func (l OptionLayer) ForwardX11Trusted() algebraic.Option[bool]            { return l.sf.fx11Tr.ToOption() }
+func (l OptionLayer) ForwardX11Timeout() algebraic.Option[algebraic.Duration] {
+	return l.sf.fx11To.ToOption()
+}
+func (l OptionLayer) XAuthLocation() algebraic.Option[XAuthLocationSpec] {
+	return l.sf.xauthLoc.ToOption()
+}
+func (l OptionLayer) LocalForwards() ForwardList                       { return l.sf.lf.Clone() }
+func (l OptionLayer) RemoteForwards() ForwardList                      { return l.sf.rf.Clone() }
+func (l OptionLayer) DynamicForwards() DynamicForwardList              { return l.sf.df.Clone() }
+func (l OptionLayer) GatewayPorts() algebraic.Option[GatewayPortsMode] { return l.sf.gp.ToOption() }
+func (l OptionLayer) ExitOnForwardFailure() algebraic.Option[bool]     { return l.sf.eoff.ToOption() }
+func (l OptionLayer) ClearAllForwardings() algebraic.Option[bool]      { return l.sf.caf.ToOption() }
+func (l OptionLayer) StreamLocalBindUnlink() algebraic.Option[bool]    { return l.sf.slbu.ToOption() }
 func (l OptionLayer) StreamLocalBindMask() algebraic.Option[StreamLocalBindMask] {
 	return l.sf.slbm.ToOption()
 }

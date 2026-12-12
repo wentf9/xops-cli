@@ -143,8 +143,8 @@ func assertAdHocFourSlotResult(t *testing.T, pol option.EffectivePolicy) {
 func assertWithoutEntityTargetAndProxyFieldsPreserves47Keys(t *testing.T) {
 	t.Helper()
 	specs := option.RegisteredOptionSpecs()
-	if len(specs) != 52 {
-		t.Fatalf("RegisteredOptionSpecs() 期望 52 项，实际 %d", len(specs))
+	if len(specs) != 56 {
+		t.Fatalf("RegisteredOptionSpecs() 期望 56 项，实际 %d", len(specs))
 	}
 	strippedKeys := map[option.OptionKey]bool{
 		option.KeyHostName:     true,
@@ -159,8 +159,8 @@ func assertWithoutEntityTargetAndProxyFieldsPreserves47Keys(t *testing.T) {
 			preservedCount++
 		}
 	}
-	if preservedCount != 47 {
-		t.Fatalf("剥离 4 项主字段（5 键）后应保留 47 项选项键，实际 %d", preservedCount)
+	if preservedCount != 51 {
+		t.Fatalf("剥离 4 项主字段（5 键）后应保留 51 项选项键，实际 %d", preservedCount)
 	}
 	layer, err := option.ParseOptionLayer(
 		"HostName 10.0.0.1", "Port 2222", "User alice", "ProxyJump bastion.internal",
