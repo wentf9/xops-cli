@@ -64,17 +64,21 @@ func (s *Service) runPrivilegedInteractiveSession(
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_agent_rejected", err), err
 	}
+	fx11Res, err := s.resolveSessionForwardX11(ctx, spec, targetHop, nodeID)
+	if err != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_x11_rejected", err), err
+	}
 	postLC, err := s.preparePostAuthLocalCommand(ctx, spec)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
 	}
-	gateReq, err := sesspriv.BuildPrivilegedInteractiveGateReq(spec.plan, targetHop, nodeID, spec.risk, spec.approver, spec.operationStream, faRes.AgentSpec, resolved)
+	gateReq, err := sesspriv.BuildPrivilegedInteractiveGateReq(spec.plan, targetHop, nodeID, spec.risk, spec.approver, spec.operationStream, faRes.AgentSpec, fx11Res, resolved)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_binding", err), err
 	}
 	out, entered, gateErr := runAuthorized[security.CapExecute](ctx, s, spec.plan.PlanDigest(), nodeID, "shell_privileged", gateReq, spec.operationStream, true,
 		func(authCtx context.Context, _ security.OperationBinding, emitter *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			return s.runAuthorizedPrivilegedInteractive(authCtx, spec, targetHop, nodeID, faRes.AgentSpec, resolved, streamPort, emitter, postLC)
+			return s.runAuthorizedPrivilegedInteractive(authCtx, spec, targetHop, nodeID, faRes.AgentSpec, fx11Res.Spec, resolved, streamPort, emitter, postLC)
 		})
 	if !entered {
 		return sessplan.NotStartedOutcome(execution.StartPhaseAuthorize, "authorization_failed", gateErr), gateErr
@@ -91,6 +95,7 @@ type privInteractiveCtx struct {
 	targetHop        plan.HopSpec
 	nodeID           string
 	forwardAgent     algebraic.Option[inventory.AgentSpec]
+	forwardX11       algebraic.Option[ports.X11ForwardSpec]
 	resolved         sesspriv.ResolvedInteractivePrivilege
 	streamPort       ports.PrivilegedStreamPort
 	emitter          *sessplan.OperationEmitter
@@ -106,11 +111,12 @@ func interactiveAttemptErr(out execution.ExecutionOutcome, probed ports.Privileg
 
 func (s *Service) runAuthorizedPrivilegedInteractive(
 	ctx context.Context, spec sessionRunSpec, targetHop plan.HopSpec, nodeID string,
-	forwardAgent algebraic.Option[inventory.AgentSpec], resolved sesspriv.ResolvedInteractivePrivilege,
+	forwardAgent algebraic.Option[inventory.AgentSpec], forwardX11 algebraic.Option[ports.X11ForwardSpec],
+	resolved sesspriv.ResolvedInteractivePrivilege,
 	streamPort ports.PrivilegedStreamPort, emitter *sessplan.OperationEmitter, postLC postAuthLocalCmd,
 ) (execution.ExecutionOutcome, error) {
 	ic := &privInteractiveCtx{
-		spec: spec, targetHop: targetHop, nodeID: nodeID, forwardAgent: forwardAgent,
+		spec: spec, targetHop: targetHop, nodeID: nodeID, forwardAgent: forwardAgent, forwardX11: forwardX11,
 		resolved: resolved, streamPort: streamPort, emitter: emitter,
 	}
 	if !postLC.active {
@@ -160,7 +166,9 @@ func (s *Service) dispatchPrivilegedInteractiveTransport(
 ) privpass.AttemptResult[privInteractiveAttempt] {
 	localInteractive := s.cfg.Terminal != nil && s.cfg.Terminal.IsInteractive()
 	decision := sessplan.ResolveTTYDecision(ic.spec.requestTTY, true, false, localInteractive)
-	muxConn, leasePlan, prepErr := sessrt.PreparePrivilegedStreamTransport(ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, ic.spec.plan, ic.targetHop, ic.forwardAgent, decision.RequestPTY)
+	muxConn, leasePlan, prepErr := sessrt.PreparePrivilegedStreamTransport(
+		ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, ic.spec.plan, ic.targetHop, ic.forwardAgent, ic.forwardX11, decision.RequestPTY,
+	)
 	if prepErr != nil {
 		return interactiveAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), ports.PrivilegeMethodInvalid, prepErr)
 	}
@@ -221,12 +229,12 @@ func (s *Service) runPrivilegedInteractiveOnOpener(
 	sendEnv := sessplan.MergeSessionEnv(sessplan.FilterSendEnv(ic.targetHop, s.cfg.Env), ic.spec.extraEnv)
 	rawCfg := sessrt.RawSessionConfig{
 		TermName: termName, SendEnv: sendEnv, StderrDst: ic.spec.stderr, Emitter: ic.emitter, WantPTY: decision.RequestPTY,
-		ForwardAgent: ic.forwardAgent, EscapeChar: ic.spec.escapeChar.OrElse(option.DefaultEscapeCharSpec()),
+		ForwardAgent: ic.forwardAgent, ForwardX11: ic.forwardX11, EscapeChar: ic.spec.escapeChar.OrElse(option.DefaultEscapeCharSpec()),
 		EscapeHelpText: ic.spec.escapeHelpText, HostLabel: ic.nodeID, OnStarted: ic.spec.onStarted,
 	}
 	out, unretryable, runErr := s.runPrivilegedStreamOnOpener(
 		ctx, opener, channels, ic.streamPort, privStreamReq, passBox, in.LoginFallbackOnly,
-		ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: ic.forwardAgent, OnPrivilegeReady: privpass.BindOnReady(in, probedMethod)},
+		ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: ic.forwardAgent, ForwardX11: ic.forwardX11, OnPrivilegeReady: privpass.BindOnReady(in, probedMethod)},
 		decision.UseRawTerminal, rawCfg, ic.spec, ic.emitter,
 	)
 	return privpass.AttemptResult[privInteractiveAttempt]{

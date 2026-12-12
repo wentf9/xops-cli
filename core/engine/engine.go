@@ -88,9 +88,10 @@ func New(cfg Config) (eng *Engine, err error) {
 	remember, verifiedConnHook, verifiedPrivHook := initRememberHooks(cfg, profile, &engPtr)
 	muxActivity := assembly.NewMuxActivityHub()
 	effectiveDisallowFA := cfg.Security.DisallowForwardAgent || profile == gate.PolicyProfileStrictAgent
+	effectiveDisallowX11 := cfg.Security.DisallowForwardX11 || profile == gate.PolicyProfileStrictAgent
 	allowNative := profile == gate.PolicyProfileDirectOperator
 	nativeMuxAuth := assembly.NewNativeMuxAuthHub(allowNative)
-	portsIn := assembly.ToPortsWireInput(cfg, muxActivity, effectiveDisallowFA, allowNative, nativeMuxAuth, verifiedConnHook)
+	portsIn := assembly.ToPortsWireInput(cfg, muxActivity, effectiveDisallowFA, effectiveDisallowX11, allowNative, nativeMuxAuth, verifiedConnHook)
 	rp, err := assembly.ResolveDefaultPorts(portsIn)
 	if err != nil {
 		return nil, err
@@ -142,7 +143,7 @@ func New(cfg Config) (eng *Engine, err error) {
 		mcpServers: map[*MCPServer]struct{}{}, projections: map[*Projection]struct{}{}, sftpSessions: map[*SFTPSession]struct{}{},
 	}
 	engPtr.Store(eng)
-	svcsIn := assembly.ToServicesWireInput(cfg, eng.gate, eng.pool, eng.bus, rp, effectiveDisallowFA, verifiedPrivHook)
+	svcsIn := assembly.ToServicesWireInput(cfg, eng.gate, eng.pool, eng.bus, rp, effectiveDisallowFA, effectiveDisallowX11, verifiedPrivHook)
 	svcsIn.EnsureStoresUnlocked = eng.ensureStoresUnlockedInteractive
 	svcs, err := assembly.AssembleServices(svcsIn)
 	if err != nil {

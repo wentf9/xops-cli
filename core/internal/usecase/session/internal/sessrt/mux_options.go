@@ -18,17 +18,28 @@ type MuxServeOptionsInput struct {
 	ForwardAgent                algebraic.Option[option.ForwardAgentSpec]
 	IdentityAgent               algebraic.Option[option.IdentityAgentSpec]
 	ExplicitForwardAgent        bool
+	ForwardX11                  algebraic.Option[bool]
+	ForwardX11Trusted           algebraic.Option[bool]
+	ExplicitForwardX11          bool
 	ForwardBindOptions          algebraic.Option[ports.ForwardBindOptions]
 	ForcedMuxForwardBindOptions algebraic.Option[ports.ForwardBindOptions]
 	DisallowForwardAgent        bool
+	DisallowForwardX11          bool
 	DisallowNativeMux           bool
 	EffPersist                  option.ControlPersistSpec
 	Env                         ports.EnvPort
 }
 
-func BuildMuxServeOptions(in MuxServeOptionsInput) (ports.MuxServeOptions, sessplan.ForwardAgentResolution, error) {
+type MuxServeOptionsResult struct {
+	Options      ports.MuxServeOptions
+	ForwardAgent sessplan.ForwardAgentResolution
+	ForwardX11   sessplan.ForwardX11Resolution
+}
+
+func BuildMuxServeOptions(in MuxServeOptionsInput) (MuxServeOptionsResult, error) {
+	var res MuxServeOptionsResult
 	if pol, hasPol := in.Policy.Get(); hasPol && !pol.IsValid() {
-		return algebraic.Zero[ports.MuxServeOptions](), sessplan.ForwardAgentResolution{}, domi18n.EF(
+		return res, domi18n.EF(
 			sessplan.ErrInvalidRequest,
 			domi18n.KeyCommonFieldValueInvalid,
 			domi18n.Str("field", "EffectivePolicy"),
@@ -36,12 +47,19 @@ func BuildMuxServeOptions(in MuxServeOptionsInput) (ports.MuxServeOptions, sessp
 	}
 	faSpec, iaSpec := resolveMuxAgentInputs(in.Policy, in.ForwardAgent, in.IdentityAgent, in.TargetHop)
 	faRes, err := sessplan.ResolveForwardAgent(faSpec, iaSpec, in.DisallowForwardAgent, in.ExplicitForwardAgent, false, in.TargetHop, in.Env)
+	res.ForwardAgent = faRes
 	if err != nil {
-		return algebraic.Zero[ports.MuxServeOptions](), faRes, err
+		return res, err
+	}
+	x11Enabled, x11Trusted := resolveMuxX11Inputs(in.Policy, in.ForwardX11, in.ForwardX11Trusted, in.TargetHop)
+	fx11Res, err := sessplan.ResolveMuxMasterForwardX11(x11Enabled, x11Trusted, in.DisallowForwardX11, in.ExplicitForwardX11)
+	res.ForwardX11 = fx11Res
+	if err != nil {
+		return res, err
 	}
 	bindOpts, err := resolveMuxForwardBindOptions(in.ForcedMuxForwardBindOptions, in.ForwardBindOptions)
 	if err != nil {
-		return algebraic.Zero[ports.MuxServeOptions](), faRes, err
+		return res, err
 	}
 	var userOpt algebraic.Option[option.Username]
 	if u := in.TargetHop.Username(); u.IsValid() {
@@ -49,7 +67,7 @@ func BuildMuxServeOptions(in MuxServeOptionsInput) (ports.MuxServeOptions, sessp
 	}
 	targetBinding, err := plan.DeriveTargetPolicyBinding(in.NodeID, in.Plan)
 	if err != nil {
-		return algebraic.Zero[ports.MuxServeOptions](), faRes, domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
+		return res, domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
 	}
 	opts, err := ports.NewMuxServeOptions(ports.MuxServeOptionsSpec{
 		NodeID:              targetBinding.SlotID(),
@@ -61,13 +79,42 @@ func BuildMuxServeOptions(in MuxServeOptionsInput) (ports.MuxServeOptions, sessp
 		Persist:             in.EffPersist,
 		ForwardAgentEnabled: faRes.Enabled,
 		ForwardAgentBound:   normalizeMuxBoundAgent(faRes),
+		ForwardX11Enabled:   fx11Res.Enabled,
+		ForwardX11Trusted:   fx11Res.Trusted,
 		DisallowNativeMux:   in.DisallowNativeMux,
 		ForwardBindOptions:  bindOpts,
 	})
 	if err != nil {
-		return algebraic.Zero[ports.MuxServeOptions](), faRes, domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
+		return res, domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
 	}
-	return opts, faRes, nil
+	res.Options = opts
+	return res, nil
+}
+
+func resolveMuxX11Inputs(
+	polOpt algebraic.Option[option.EffectivePolicy],
+	reqFX11 algebraic.Option[bool],
+	reqFX11Trusted algebraic.Option[bool],
+	targetHop plan.HopSpec,
+) (enabled, trusted bool) {
+	if v, ok := reqFX11.Get(); ok {
+		enabled = v
+	} else if pol, ok := polOpt.Get(); ok && pol.IsValid() {
+		enabled = pol.ForwardX11()
+	} else {
+		enabled = targetHop.Transport().ForwardX11()
+	}
+	if !enabled {
+		return false, false
+	}
+	if v, ok := reqFX11Trusted.Get(); ok {
+		trusted = v
+	} else if pol, ok := polOpt.Get(); ok && pol.IsValid() {
+		trusted = pol.ForwardX11Trusted()
+	} else {
+		trusted = targetHop.Transport().ForwardX11Trusted()
+	}
+	return enabled, trusted
 }
 
 func resolveMuxAgentInputs(

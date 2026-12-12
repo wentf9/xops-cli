@@ -56,7 +56,10 @@ func (s *Service) ExecWithSpill(ctx context.Context, req ExecRequest, spill Remo
 		stdin: req.Stdin, stdout: sesspriv.NewSpillTeeWriter(req.Stdout, capBuf), stderr: sesspriv.NewSpillTeeWriter(req.Stderr, capBuf),
 		requestTTY: req.RequestTTY, escapeChar: req.EscapeChar, escapeHelpText: req.EscapeHelpText,
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent,
-		explicitForwardAgent: req.ExplicitForwardAgent, risk: req.Risk, approver: req.Approver,
+		explicitForwardAgent: req.ExplicitForwardAgent,
+		forwardX11:           req.ForwardX11, forwardX11Trusted: req.ForwardX11Trusted,
+		forwardX11Timeout: req.ForwardX11Timeout, xauthLocation: req.XAuthLocation, explicitForwardX11: req.ExplicitForwardX11,
+		risk: req.Risk, approver: req.Approver,
 		operationStream: req.OperationStream, summary: resCmd.RedactedSummary(),
 		spillPlan: spillPlan, spillCap: capBuf, spillResult: &spillRes,
 	})

@@ -68,12 +68,14 @@ func TestMCPElicitationE2E_CompositionRootIsolation(t *testing.T) {
 	}
 	if mcpRT.engineCfg.Security.Approver != nil || mcpRT.engineCfg.Runtime.Interaction != nil ||
 		mcpRT.engineCfg.Runtime.OperatorReadFS != nil || mcpRT.engineCfg.Runtime.Terminal != nil ||
-		mcpRT.engineCfg.Storage.AllowAdHocRules || !mcpRT.engineCfg.Security.DisallowForwardAgent {
+		mcpRT.engineCfg.Storage.AllowAdHocRules || !mcpRT.engineCfg.Security.DisallowForwardAgent ||
+		!mcpRT.engineCfg.Security.DisallowForwardX11 || mcpRT.engineCfg.Network.X11Forward != nil {
 		_ = mcpRT.Close(ctx)
-		t.Fatalf("runtimeModeMCP 沙箱装配违例: approver=%v interaction=%v opFS=%v term=%v adhoc=%v disallowFA=%v",
+		t.Fatalf("runtimeModeMCP 沙箱装配违例: approver=%v interaction=%v opFS=%v term=%v adhoc=%v disallowFA=%v disallowX11=%v x11=%v",
 			mcpRT.engineCfg.Security.Approver != nil, mcpRT.engineCfg.Runtime.Interaction != nil,
 			mcpRT.engineCfg.Runtime.OperatorReadFS != nil, mcpRT.engineCfg.Runtime.Terminal != nil,
-			mcpRT.engineCfg.Storage.AllowAdHocRules, mcpRT.engineCfg.Security.DisallowForwardAgent)
+			mcpRT.engineCfg.Storage.AllowAdHocRules, mcpRT.engineCfg.Security.DisallowForwardAgent,
+			mcpRT.engineCfg.Security.DisallowForwardX11, mcpRT.engineCfg.Network.X11Forward != nil)
 	}
 	if err := mcpRT.Close(ctx); err != nil {
 		t.Fatalf("mcpRT.Close: %v", err)
@@ -84,11 +86,11 @@ func TestMCPElicitationE2E_CompositionRootIsolation(t *testing.T) {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
 	if cliRT.engineCfg.Security.Approver == nil || cliRT.engineCfg.Runtime.Interaction == nil ||
-		cliRT.engineCfg.Runtime.OperatorReadFS == nil || !cliRT.engineCfg.Storage.AllowAdHocRules {
+		cliRT.engineCfg.Runtime.OperatorReadFS == nil || cliRT.engineCfg.Network.X11Forward == nil || !cliRT.engineCfg.Storage.AllowAdHocRules {
 		_ = cliRT.Close(ctx)
-		t.Fatalf("runtimeModeCLI 必须显式装配 Approver/Interaction/OperatorReadFS/AllowAdHocRules: approver=%v interaction=%v opFS=%v adhoc=%v",
+		t.Fatalf("runtimeModeCLI 必须显式装配 Approver/Interaction/OperatorReadFS/X11Forward/AllowAdHocRules: approver=%v interaction=%v opFS=%v x11=%v adhoc=%v",
 			cliRT.engineCfg.Security.Approver != nil, cliRT.engineCfg.Runtime.Interaction != nil,
-			cliRT.engineCfg.Runtime.OperatorReadFS != nil, cliRT.engineCfg.Storage.AllowAdHocRules)
+			cliRT.engineCfg.Runtime.OperatorReadFS != nil, cliRT.engineCfg.Network.X11Forward != nil, cliRT.engineCfg.Storage.AllowAdHocRules)
 	}
 	if cliRT.engineCfg.Security.Profile != engine.PolicyProfileDirectOperator {
 		_ = cliRT.Close(ctx)

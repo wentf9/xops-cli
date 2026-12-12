@@ -86,6 +86,7 @@ func (s *Service) resolvePrivilegeCall(ctx context.Context, req PrivilegeExecReq
 		NodeExecution: req.NodeExecution, ExecutionOverride: req.ExecutionOverride, DefaultExecution: s.cfg.DefaultExecution,
 		PasswordRef: req.PasswordRef, PromptMode: req.PromptMode, LexicalScope: req.LexicalScope,
 		ForwardAgent: req.ForwardAgent, DisallowForwardAgent: s.cfg.DisallowForwardAgent,
+		ForwardX11: req.ForwardX11, DisallowForwardX11: s.cfg.DisallowForwardX11,
 		RequestTTY: req.RequestTTY, HasStdin: req.Stdin != nil,
 		HasVault: s.cfg.Vault != nil, CanInteract: s.cfg.Interaction != nil && s.cfg.Interaction.CanInteract(),
 		HasShellProbe: s.cfg.ShellProbe != nil,
@@ -153,7 +154,9 @@ func (s *Service) runPrivilegedRawCommandAttempt(
 	//xops:borrowed
 	passBox *secret.SecretBox, in privpass.AttemptInput,
 ) privpass.AttemptResult[privExecAttempt] {
-	muxConn, leasePlan, prepErr := sessrt.PreparePrivilegedStreamTransport(ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, ec.req.Plan, ec.targetHop, ec.req.ForwardAgent, ec.decision.RequestPTY)
+	muxConn, leasePlan, prepErr := sessrt.PreparePrivilegedStreamTransport(
+		ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, ec.req.Plan, ec.targetHop, ec.req.ForwardAgent, ec.req.ForwardX11, ec.decision.RequestPTY,
+	)
 	if prepErr != nil {
 		return rawAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), true, false, prepErr)
 	}
@@ -227,14 +230,14 @@ func (s *Service) runPrivilegedRawCommandOnOpener(
 	}
 	rawCfg := sessrt.RawSessionConfig{
 		TermName: termName, SendEnv: sendEnv, StderrDst: ec.req.Stderr, Emitter: ec.emitter, WantPTY: ec.decision.RequestPTY,
-		ForwardAgent: ec.req.ForwardAgent, EscapeChar: ec.req.EscapeChar.OrElse(option.DefaultEscapeCharSpec()),
+		ForwardAgent: ec.req.ForwardAgent, ForwardX11: ec.req.ForwardX11, EscapeChar: ec.req.EscapeChar.OrElse(option.DefaultEscapeCharSpec()),
 		EscapeHelpText: ec.req.EscapeHelpText, HostLabel: ec.nodeID, OnStarted: onStarted,
 	}
 	runCtx, cancel := sessplan.ApplyOptionalTimeout(ctx, sesspriv.ResolvePrivilegeTimeout(privReq))
 	defer cancel()
 	out, unretryable, runErr := s.runPrivilegedStreamOnOpener(
 		runCtx, opener, channels, ec.streamPort, privStreamReq, passBox, in.LoginFallbackOnly,
-		ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: ec.req.ForwardAgent, OnPrivilegeReady: privpass.BindOnReady(in, probedMethod)},
+		ports.ExecStreams{PTY: ptyOpt, Env: sendEnv, ForwardAgent: ec.req.ForwardAgent, ForwardX11: ec.req.ForwardX11, OnPrivilegeReady: privpass.BindOnReady(in, probedMethod)},
 		true, rawCfg, sessionRunSpec{}, ec.emitter,
 	)
 	return privpass.AttemptResult[privExecAttempt]{
@@ -248,7 +251,7 @@ func (s *Service) attemptPrivilegedExecInPool(
 	//xops:borrowed
 	passBox *secret.SecretBox, in privpass.AttemptInput,
 ) privpass.AttemptResult[privExecAttempt] {
-	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, ec.req.Plan, ec.targetHop, ec.req.ForwardAgent)
+	muxConn, leasePlan, prepErr := s.prepareSessionTransport(ctx, ec.req.Plan, ec.targetHop, ec.req.ForwardAgent, ec.req.ForwardX11)
 	if prepErr != nil {
 		return rawAttemptErr(sessplan.NotStartedOutcome(execution.StartPhaseDial, "mux_dial_failed", prepErr), true, false, prepErr)
 	}
@@ -360,7 +363,7 @@ func (s *Service) execPrivilegedWithStdin(
 		attempt.outcome = sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_pty", err)
 		return err
 	}
-	streams.Env, streams.ForwardAgent, streams.OnPrivilegeReady = sessplan.MergeSessionEnv(streams.Env, ec.req.ExtraEnv), ec.req.ForwardAgent, onReady
+	streams.Env, streams.ForwardAgent, streams.ForwardX11, streams.OnPrivilegeReady = sessplan.MergeSessionEnv(streams.Env, ec.req.ExtraEnv), ec.req.ForwardAgent, ec.req.ForwardX11, onReady
 	if err := sesspriv.RunOptionalHookOnce(ec.req.OnStarted, &ec.onStartedRan); err != nil {
 		*unretryable = true
 		attempt.outcome = sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "on_started_failed", err)

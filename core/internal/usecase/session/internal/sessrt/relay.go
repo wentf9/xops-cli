@@ -27,6 +27,7 @@ type RawSessionConfig struct {
 	Emitter        *sessplan.OperationEmitter
 	WantPTY        bool
 	ForwardAgent   algebraic.Option[inventory.AgentSpec]
+	ForwardX11     algebraic.Option[ports.X11ForwardSpec]
 	EscapeChar     option.EscapeCharSpec
 	EscapeHelpText string
 	HostLabel      string
@@ -73,7 +74,7 @@ func runPtyEmulatedSession(
 			startPhase, startCode = execution.StartPhaseValidate, "invalid_pty"
 			return ptyErr
 		}
-		if sErr := starter(ctx, ports.ExecStreams{PTY: ptyOpt, Env: cfg.SendEnv, ForwardAgent: cfg.ForwardAgent}); sErr != nil {
+		if sErr := starter(ctx, ports.ExecStreams{PTY: ptyOpt, Env: cfg.SendEnv, ForwardAgent: cfg.ForwardAgent, ForwardX11: cfg.ForwardX11}); sErr != nil {
 			startPhase, startCode = execution.StartPhaseRequestRejected, "session_start_failed"
 			return sErr
 		}
@@ -132,6 +133,7 @@ func runDirectNativeTTYSession(
 		PTY:          ptyOpt,
 		Env:          cfg.SendEnv,
 		ForwardAgent: cfg.ForwardAgent,
+		ForwardX11:   cfg.ForwardX11,
 		EscapeChar:   escOpt,
 	}
 	if sErr := starter(ctx, streams); sErr != nil {
@@ -200,6 +202,7 @@ func RunStreamSession(
 	termName string,
 	sendEnv map[string]string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	stdin io.Reader,
 	stdout, stderr io.Writer,
 	emitter *sessplan.OperationEmitter,
@@ -221,6 +224,7 @@ func RunStreamSession(
 		PTY:          ptyOpt,
 		Env:          sendEnv,
 		ForwardAgent: forwardAgent,
+		ForwardX11:   forwardX11,
 	}
 	if err := starter(ctx, streams); err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseRequestRejected, "session_start_failed", err), err
@@ -246,6 +250,7 @@ func BuildSessionStarter(
 		}
 		subName := subsystem
 		return func(c context.Context, streams ports.ExecStreams) error {
+			streams.ForwardX11 = algebraic.None[ports.X11ForwardSpec]()
 			return subSess.StartSubsystem(c, subName, streams)
 		}, false, false, nil
 	}

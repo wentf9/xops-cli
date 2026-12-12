@@ -74,6 +74,8 @@ type fullRigOptions struct {
 	disableTUN           bool
 	diagSink             ports.DiagnosticSink
 	disallowForwardAgent bool
+	disallowForwardX11   bool
+	customEscalator      ports.PrivilegeEscalationPort
 }
 
 func newFullSessionRig(t *testing.T, opt fullRigOptions) *fullSessionRig {
@@ -167,7 +169,11 @@ func buildRigServiceConfig(r *fullSessionRig, opt fullRigOptions) ucsess.Service
 		Gate: r.gate, Pool: r.pool, Clock: r.clk, Env: r.env, Terminal: r.term,
 		Escalator: r.escalator, Vault: r.vault, Interaction: r.interaction,
 		ShellProbe: r.shellProbe, Forwarder: r.forwarder, TUNDevice: r.tunDevice, MuxSocket: r.muxSocket,
-		Process: opt.customProcess, DiagnosticSink: opt.diagSink, DisallowForwardAgent: opt.disallowForwardAgent,
+		Process: opt.customProcess, DiagnosticSink: opt.diagSink,
+		DisallowForwardAgent: opt.disallowForwardAgent, DisallowForwardX11: opt.disallowForwardX11,
+	}
+	if opt.customEscalator != nil {
+		cfg.Escalator = opt.customEscalator
 	}
 	if opt.disableEnv {
 		cfg.Env = nil

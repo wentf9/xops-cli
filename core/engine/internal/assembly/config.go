@@ -30,6 +30,7 @@ type SecurityConfig struct {
 	Reconciler           ports.AuditReconciler
 	Approver             ports.ApprovalPort
 	DisallowForwardAgent bool
+	DisallowForwardX11   bool
 	OnHalt               OnHaltFunc
 }
 
@@ -94,6 +95,7 @@ type NetworkConfig struct {
 	ShellProbe               ports.ShellProbePort
 	Forwarder                ports.ForwarderPort
 	TUNDevice                ports.TUNDevicePort
+	X11Forward               ports.X11ForwardPort
 	MuxSocket                ports.MuxSocketPort
 	Dialer                   ports.DialerPort
 	RemoteFS                 RemoteFSFunc
@@ -149,7 +151,7 @@ func ValidateBaseConfig(cfg Config) (gate.PolicyProfileKind, gate.GuardrailPolic
 func ToPortsWireInput(
 	cfg Config,
 	activity *MuxActivityHub,
-	disallowFA, allowNative bool,
+	disallowFA, disallowX11, allowNative bool,
 	nativeAuth *NativeMuxAuthHub,
 	verifiedHook ports.VerifiedConnectionHook,
 ) PortsWireInput {
@@ -158,6 +160,7 @@ func ToPortsWireInput(
 		Vault:                        cfg.Vault,
 		Network:                      cfg.Network,
 		DisallowForwardAgent:         disallowFA,
+		DisallowForwardX11:           disallowX11,
 		AllowNativeUncheckedSessions: allowNative,
 		NativeMuxAuth:                nativeAuth,
 		OnMuxSocketActivity:          activity.Notify,
@@ -181,7 +184,7 @@ func ToServicesWireInput(
 	p *pool.Pool,
 	bus *events.SystemBus,
 	rp ResolvedPorts,
-	disallowFA bool,
+	disallowFA, disallowX11 bool,
 	verifiedPrivHook ucsess.VerifiedPrivilegeHook,
 ) ServicesWireInput {
 	return ServicesWireInput{
@@ -194,6 +197,7 @@ func ToServicesWireInput(
 		Network:               cfg.Network,
 		Limits:                cfg.Limits,
 		DisallowForwardAgent:  disallowFA,
+		DisallowForwardX11:    disallowX11,
 		Ports:                 rp,
 		VerifiedPrivilegeHook: verifiedPrivHook,
 	}

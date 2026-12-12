@@ -36,17 +36,31 @@ func (r *Registry) resolveTarget(ctx context.Context, target string, cliOpts opt
 	if err != nil {
 		return resolved, err
 	}
-	if toolutil.PlanOrPolicyHasForwardAgent(resolved.Plan(), resolved.Policy()) {
+	hasFA := toolutil.PlanOrPolicyHasForwardAgent(resolved.Plan(), resolved.Policy())
+	hasX11 := toolutil.PlanOrPolicyHasForwardX11(resolved.Plan(), resolved.Policy())
+	if hasFA || hasX11 {
+		clippedOpts := cliOpts
+		if hasFA {
+			clippedOpts = clippedOpts.WithForwardAgentSpec(option.DisabledForwardAgent())
+		}
+		if hasX11 {
+			clippedOpts = clippedOpts.WithForwardX11(false).WithForwardX11Trusted(false)
+		}
 		clipped, cErr := r.inventory.ResolveTarget(ctx, ucinv.ResolveTargetRequest{
 			Target:          target,
-			CLIOptions:      cliOpts.WithForwardAgentSpec(option.DisabledForwardAgent()),
+			CLIOptions:      clippedOpts,
 			AllowDNSResolve: false,
 			AllowAdHocRules: false,
 		})
 		if cErr != nil {
 			return algebraic.Zero[ucinv.ResolvedTarget](), cErr
 		}
-		toolutil.EmitMCPForwardAgentClippedDiag(ctx, r.diagSink, clipped.NodeID())
+		if hasFA {
+			toolutil.EmitMCPForwardAgentClippedDiag(ctx, r.diagSink, clipped.NodeID())
+		}
+		if hasX11 {
+			toolutil.EmitMCPForwardX11ClippedDiag(ctx, r.diagSink, clipped.NodeID())
+		}
 		return clipped, nil
 	}
 	return resolved, nil

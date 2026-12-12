@@ -40,6 +40,7 @@ type PrivilegeGateInput struct {
 	PasswordRef    algebraic.Option[secret.Ref]
 	PromptMode     ports.PrivilegePromptMode
 	ForwardAgent   algebraic.Option[inventory.AgentSpec]
+	ForwardX11     sessplan.ForwardX11Resolution
 	TargetHop      plan.HopSpec
 	NodeID         string
 	Paths          []string
@@ -64,6 +65,9 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 	eval, err := EvaluatePrivilegeEscalationScope(in.Policy, in.Risk, in.LexicalScope, in.TargetHop, in.NodeID, paths, recPaths)
 	if err != nil {
 		return algebraic.Zero[gate.GateRequest[security.CapExecute]](), err
+	}
+	if in.ForwardX11.ElevateDangerous {
+		eval.Risk = eval.Risk.Join(security.RiskDangerous)
 	}
 	params := buildPrivilegeGateParams(in, eval.Escalated)
 	gateIn := sessplan.GateReqInput{
@@ -111,6 +115,7 @@ func buildPrivilegeGateParams(in PrivilegeGateInput, escalated bool) map[string]
 	}
 	maps.Copy(params, in.ExtraParams)
 	sessplan.AppendForwardAgentParams(params, in.ForwardAgent)
+	sessplan.AppendForwardX11Params(params, in.ForwardX11)
 	return params
 }
 
@@ -244,6 +249,7 @@ type SessionGateInput struct {
 	Command         algebraic.Option[cmdbind.Target]
 	Subsystem       string
 	ForwardAgent    sessplan.ForwardAgentResolution
+	ForwardX11      sessplan.ForwardX11Resolution
 	StrictPaths     bool
 	SpillEnabled    bool
 	Risk            algebraic.Option[security.RiskLevel]
@@ -269,7 +275,7 @@ func BuildSessionGateReq(in SessionGateInput) (gate.GateRequest[security.CapExec
 		auditCmd = "subsystem:" + in.Subsystem
 	}
 	effRisk := security.RiskModerate.Join(in.Risk.OrElse(security.RiskSafe))
-	if in.ForwardAgent.ElevateDangerous {
+	if in.ForwardAgent.ElevateDangerous || in.ForwardX11.ElevateDangerous {
 		effRisk = effRisk.Join(security.RiskDangerous)
 	}
 	params := buildSessionGateParams(in)
@@ -304,6 +310,7 @@ func buildSessionGateParams(in SessionGateInput) map[string]string {
 		params["forward_agent"] = "enabled"
 		sessplan.AppendForwardAgentParams(params, in.ForwardAgent.AgentSpec)
 	}
+	sessplan.AppendForwardX11Params(params, in.ForwardX11)
 	if in.SpillEnabled {
 		params["spill_mode"] = "remote_cache"
 	}
@@ -322,7 +329,8 @@ func BuildPrivilegedGateReq(
 	return BuildPrivilegeGateRequest(PrivilegeGateInput{
 		Policy: pol, Pool: p, Plan: req.Plan, Resolved: resolved,
 		PasswordRef: req.PasswordRef, PromptMode: req.PromptMode,
-		ForwardAgent: req.ForwardAgent, TargetHop: targetHop, NodeID: nodeID,
+		ForwardAgent: req.ForwardAgent, ForwardX11: sessplan.ForwardX11ResolutionFromSpec(req.ForwardX11),
+		TargetHop: targetHop, NodeID: nodeID,
 		Paths: req.Paths, RecursivePaths: req.RecursivePaths,
 		LexicalScope: req.LexicalScope, Risk: req.Risk,
 		StrictPaths: strictPaths, SpillEnabled: spillEnabled,

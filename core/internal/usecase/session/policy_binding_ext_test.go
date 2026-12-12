@@ -145,7 +145,7 @@ func TestSession_PolicyBinding_AdHocDenyAndMuxServeTargetBinding(t *testing.T) {
 	}
 
 	hop, _ := adHocPlan.Target()
-	opts, _, err := sessrt.BuildMuxServeOptions(sessrt.MuxServeOptionsInput{
+	serveRes, err := sessrt.BuildMuxServeOptions(sessrt.MuxServeOptionsInput{
 		Plan:       adHocPlan,
 		TargetHop:  hop,
 		NodeID:     "adhoc-slot-2222",
@@ -154,7 +154,7 @@ func TestSession_PolicyBinding_AdHocDenyAndMuxServeTargetBinding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildMuxServeOptions: %v", err)
 	}
-	tb, ok := opts.TargetBinding().Get()
+	tb, ok := serveRes.Options.TargetBinding().Get()
 	if !ok || !tb.IsValid() || tb.SlotID() != "adhoc-slot-2222" || !slices.Contains(tb.PolicySubjects(), "prod.example.com") {
 		t.Fatalf("MuxServeOptions.TargetBinding 未携带完整 AdHoc PolicySubjects: ok=%v tb=%+v", ok, tb)
 	}

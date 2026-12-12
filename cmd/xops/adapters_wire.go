@@ -22,6 +22,7 @@ import (
 	sysdns "github.com/wentf9/xops-cli/internal/host/sys/dns"
 	"github.com/wentf9/xops-cli/internal/host/sys/interact"
 	"github.com/wentf9/xops-cli/internal/host/sys/tun"
+	"github.com/wentf9/xops-cli/internal/host/sys/x11"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -270,6 +271,7 @@ func initModeSpecificAdapters(
 	if mode == runtimeModeMCP {
 		cfg.Storage.AllowAdHocRules = false
 		cfg.Security.DisallowForwardAgent = true
+		cfg.Security.DisallowForwardX11 = true
 		cfg.Storage.RememberPrompted = engine.RememberNever
 		return nil
 	}
@@ -279,6 +281,16 @@ func initModeSpecificAdapters(
 	cfg.Storage.AllowAdHocRules = true
 	cfg.Runtime.OperatorReadFS = osfs.NewOperatorReadFS()
 	var err error
+	if cfg.Network.X11Forward, err = x11.NewSystemX11Forward(x11.Spec{
+		Env:      cfg.Runtime.Env,
+		Process:  cfg.Runtime.Process,
+		ReadFS:   cfg.Runtime.OperatorReadFS,
+		ScopedFS: cfg.Runtime.ScopedFS,
+		StateDir: algebraic.Some(extras.stateDir),
+		Entropy:  cfg.Runtime.Entropy,
+	}); err != nil {
+		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Str("component", "x11_forward"))
+	}
 	if cfg.Runtime.Terminal, err = buildTerminalAdapter(stdin, stdout); err != nil {
 		return i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompTerminalAdapter)))
 	}

@@ -93,6 +93,8 @@ func (s *Service) Exec(ctx context.Context, req ExecRequest) (execution.Executio
 		stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY,
 		escapeChar: req.EscapeChar, escapeHelpText: req.EscapeHelpText,
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent, explicitForwardAgent: req.ExplicitForwardAgent,
+		forwardX11: req.ForwardX11, forwardX11Trusted: req.ForwardX11Trusted,
+		forwardX11Timeout: req.ForwardX11Timeout, xauthLocation: req.XAuthLocation, explicitForwardX11: req.ExplicitForwardX11,
 		risk: req.Risk, approver: req.Approver, operationStream: req.OperationStream, summary: resCmd.RedactedSummary(),
 	})
 }
@@ -107,6 +109,8 @@ func (s *Service) Interactive(ctx context.Context, req InteractiveRequest) (exec
 		stdin: req.Stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: req.RequestTTY,
 		escapeChar: req.EscapeChar, escapeHelpText: req.EscapeHelpText,
 		forwardAgent: req.ForwardAgent, identityAgent: req.IdentityAgent, explicitForwardAgent: req.ExplicitForwardAgent,
+		forwardX11: req.ForwardX11, forwardX11Trusted: req.ForwardX11Trusted,
+		forwardX11Timeout: req.ForwardX11Timeout, xauthLocation: req.XAuthLocation, explicitForwardX11: req.ExplicitForwardX11,
 		privilegePolicy: req.PrivilegePolicy, privilegeTargetUser: req.PrivilegeTargetUser,
 		privilegePasswordRef: req.PasswordRef, promptMode: req.PromptMode, privilegeTimeout: req.PrivilegeTimeout,
 		nodeExecution: req.NodeExecution,

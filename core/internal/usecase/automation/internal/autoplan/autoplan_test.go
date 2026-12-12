@@ -422,3 +422,25 @@ func TestMergeUnifiedSelectionRequest_ClampsDNSAndAdHocUnderDisallowForwardAgent
 		t.Fatalf("SelectionRequestFromSelector 零值未失败关闭: dns=%v adhoc=%v", srZero.AllowDNSResolve, srZero.AllowAdHocRules)
 	}
 }
+
+func TestAutoplan_ForwardX11Helpers(t *testing.T) {
+	if err := autoplan.RejectExplicitForwardX11(option.UnsetOptionLayer()); err != nil {
+		t.Fatalf("unset layer expected nil, got %v", err)
+	}
+	if err := autoplan.RejectExplicitForwardX11(option.UnsetOptionLayer().WithForwardX11(false)); err != nil {
+		t.Fatalf("explicit disabled ForwardX11 expected nil, got %v", err)
+	}
+	if err := autoplan.RejectExplicitForwardX11(option.UnsetOptionLayer().WithForwardX11(true)); !errors.Is(err, autoplan.ErrInvalidRequest) || !errors.Is(err, ports.ErrUnsupported) {
+		t.Fatalf("explicit ForwardX11=true expected ErrInvalidRequest+ErrUnsupported, got %v", err)
+	}
+	clipped := autoplan.ClipInheritedForwardX11Option(option.UnsetOptionLayer())
+	if fx11, ok := clipped.ForwardX11().Get(); !ok || fx11 {
+		t.Fatalf("ClipInheritedForwardX11Option expected ForwardX11=false, got (%v,%v)", fx11, ok)
+	}
+	if fx11Tr, ok := clipped.ForwardX11Trusted().Get(); !ok || fx11Tr {
+		t.Fatalf("ClipInheritedForwardX11Option expected ForwardX11Trusted=false, got (%v,%v)", fx11Tr, ok)
+	}
+	if autoplan.PlanHasForwardX11(algebraic.Zero[plan.SealedConnectionPlan]()) {
+		t.Fatal("zero plan must report PlanHasForwardX11=false")
+	}
+}

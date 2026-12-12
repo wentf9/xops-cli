@@ -44,7 +44,11 @@ func (s *Service) WithMuxConn(ctx context.Context, req MuxRequest, fn func(ctx c
 		if aErr != nil {
 			return aErr
 		}
-		conn, err := sessrt.DialVerifiedMuxConn(authCtx, s.cfg.MuxSocket, s.cfg.Interaction, nodeID, sockPath, targetHop, leafDigest, effMaster, reqAgent)
+		reqX11, xErr := resolveMuxRequestX11(req.ForwardX11, targetHop, s.cfg.Env, s.cfg.DisallowForwardX11)
+		if xErr != nil {
+			return xErr
+		}
+		conn, err := sessrt.DialVerifiedMuxConn(authCtx, s.cfg.MuxSocket, s.cfg.Interaction, nodeID, sockPath, targetHop, leafDigest, effMaster, reqAgent, reqX11)
 		if err != nil {
 			return err
 		}
@@ -60,6 +64,27 @@ func resolveMuxRequestAgent(explicit algebraic.Option[inventory.AgentSpec], hop 
 	return sessplan.ResolveHopDefaultForwardAgent(hop, env)
 }
 
+func resolveMuxRequestX11(
+	explicit algebraic.Option[ports.X11ForwardSpec],
+	hop plan.HopSpec,
+	env ports.EnvPort,
+	disallowForwardX11 bool,
+) (algebraic.Option[ports.X11ForwardSpec], error) {
+	if spec, hasExplicit := explicit.Get(); hasExplicit {
+		if !spec.IsValid() {
+			return algebraic.None[ports.X11ForwardSpec](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ForwardX11"))
+		}
+		if disallowForwardX11 {
+			return algebraic.None[ports.X11ForwardSpec](), domi18n.WrapS(ErrInvalidRequest, ports.ErrUnsupported, domi18n.KeyUCSessForwardX11Disallowed)
+		}
+		return algebraic.Some(spec), nil
+	}
+	if disallowForwardX11 {
+		return algebraic.None[ports.X11ForwardSpec](), nil
+	}
+	return sessplan.ResolveHopDefaultForwardX11(hop, env)
+}
+
 func TryDialMuxClient(
 	ctx context.Context,
 	muxPort ports.MuxSocketPort,
@@ -68,11 +93,34 @@ func TryDialMuxClient(
 	hop plan.HopSpec,
 	dig plan.HopDigest,
 ) (ports.TransportConn, bool, error) {
-	reqAgent, err := sessplan.ResolveHopDefaultForwardAgent(hop, env)
-	if err != nil {
-		return nil, false, err
+	return TryDialMuxClientForPolicy(ctx, muxPort, env, interaction, hop, dig, false, false)
+}
+
+func TryDialMuxClientForPolicy(
+	ctx context.Context,
+	muxPort ports.MuxSocketPort,
+	env ports.EnvPort,
+	interaction ports.InteractionPort,
+	hop plan.HopSpec,
+	dig plan.HopDigest,
+	disallowForwardAgent, disallowForwardX11 bool,
+) (ports.TransportConn, bool, error) {
+	var reqAgent algebraic.Option[inventory.AgentSpec]
+	var err error
+	if !disallowForwardAgent {
+		reqAgent, err = sessplan.ResolveHopDefaultForwardAgent(hop, env)
+		if err != nil {
+			return nil, false, err
+		}
 	}
-	return TryDialMuxClientWithForwardAgent(ctx, muxPort, env, interaction, hop, dig, reqAgent)
+	var reqX11 algebraic.Option[ports.X11ForwardSpec]
+	if !disallowForwardX11 {
+		reqX11, err = sessplan.ResolveHopDefaultForwardX11(hop, env)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return TryDialMuxClientWithForwards(ctx, muxPort, env, interaction, hop, dig, reqAgent, reqX11)
 }
 
 func TryDialMuxClientWithForwardAgent(
@@ -84,7 +132,20 @@ func TryDialMuxClientWithForwardAgent(
 	dig plan.HopDigest,
 	requestedAgent algebraic.Option[inventory.AgentSpec],
 ) (ports.TransportConn, bool, error) {
-	conn, outcome, err := sessrt.TryDialMuxClientDetailed(ctx, muxPort, env, interaction, hop, dig, requestedAgent)
+	return TryDialMuxClientWithForwards(ctx, muxPort, env, interaction, hop, dig, requestedAgent, algebraic.None[ports.X11ForwardSpec]())
+}
+
+func TryDialMuxClientWithForwards(
+	ctx context.Context,
+	muxPort ports.MuxSocketPort,
+	env ports.EnvPort,
+	interaction ports.InteractionPort,
+	hop plan.HopSpec,
+	dig plan.HopDigest,
+	requestedAgent algebraic.Option[inventory.AgentSpec],
+	requestedX11 algebraic.Option[ports.X11ForwardSpec],
+) (ports.TransportConn, bool, error) {
+	conn, outcome, err := sessrt.TryDialMuxClientDetailed(ctx, muxPort, env, interaction, hop, dig, requestedAgent, requestedX11)
 	return conn, outcome == sessrt.MuxDialAttached, err
 }
 
@@ -93,8 +154,9 @@ func (s *Service) prepareSessionTransport(
 	connPlan plan.SealedConnectionPlan,
 	targetHop plan.HopSpec,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 ) (ports.TransportConn, plan.SealedConnectionPlan, error) {
-	return sessrt.PrepareSessionMuxOrPlan(ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, connPlan, targetHop, forwardAgent)
+	return sessrt.PrepareSessionMuxOrPlan(ctx, s.cfg.MuxSocket, s.cfg.Env, s.cfg.Interaction, connPlan, targetHop, forwardAgent, forwardX11)
 }
 
 func (s *Service) runSessionOnMuxConn(
@@ -104,6 +166,7 @@ func (s *Service) runSessionOnMuxConn(
 	targetHop plan.HopSpec,
 	hostLabel string,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	authBinding security.OperationBinding,
 	emitter *sessplan.OperationEmitter,
 	onConnected func() error,
@@ -119,7 +182,7 @@ func (s *Service) runSessionOnMuxConn(
 	if prov, ok := muxConn.(ports.ActiveChannelSnapshotProvider); ok {
 		channels = prov
 	}
-	out, err := s.runSessionWithOpener(ctx, muxConn, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, authBinding, emitter, onConnected)
+	out, err := s.runSessionWithOpener(ctx, muxConn, muxConn, channels, spec, targetHop, hostLabel, forwardAgent, forwardX11, authBinding, emitter, onConnected)
 	if spec.spillPlan.Enabled && spec.spillResult != nil {
 		*spec.spillResult = sesspriv.PerformPostExecRemoteSpill(ctx, muxConn, authBinding, s.enforceStrictPaths(), spec.spillPlan, spec.spillCap)
 	}

@@ -36,6 +36,7 @@ func TryDialMuxClientDetailed(
 	hop plan.HopSpec,
 	dig plan.HopDigest,
 	requestedAgent algebraic.Option[inventory.AgentSpec],
+	requestedX11 algebraic.Option[ports.X11ForwardSpec],
 ) (ports.TransportConn, MuxDialOutcome, error) {
 	if muxPort == nil || !hop.IsValid() || !dig.IsValid() {
 		return nil, MuxDialSkipped, nil
@@ -65,7 +66,7 @@ func TryDialMuxClientDetailed(
 	if err != nil {
 		return nil, MuxDialSkipped, err
 	}
-	return verifyMuxClientConnDetailed(conn, dig, hop.Endpoint(), eff, requestedAgent)
+	return verifyMuxClientConnDetailed(conn, dig, hop.Endpoint(), eff, requestedAgent, requestedX11)
 }
 
 func verifyMuxClientConnDetailed(
@@ -74,20 +75,32 @@ func verifyMuxClientConnDetailed(
 	ep netaddr.Endpoint,
 	eff option.ControlMasterMode,
 	requestedAgent algebraic.Option[inventory.AgentSpec],
+	requestedX11 algebraic.Option[ports.X11ForwardSpec],
 ) (ports.TransportConn, MuxDialOutcome, error) {
 	verified, ok, vErr := sessplan.VerifyDialedMuxConn(conn, dig, ep)
 	if vErr != nil || !ok {
 		return nil, MuxDialSkipped, vErr
 	}
-	if faErr := sessplan.CheckMuxForwardAgentCompat(verified, requestedAgent); faErr != nil {
+	if compatErr := checkMuxForwardCompat(verified, requestedAgent, requestedX11); compatErr != nil {
 		_ = sessplan.CloseClosers(verified)
 		if (eff == option.ControlMasterAuto || eff == option.ControlMasterAutoAsk) &&
-			(errors.Is(faErr, ports.ErrPermissionDenied) || errors.Is(faErr, ports.ErrUnsupported)) {
+			(errors.Is(compatErr, ports.ErrPermissionDenied) || errors.Is(compatErr, ports.ErrUnsupported)) {
 			return nil, MuxDialIncompatibleFallback, nil
 		}
-		return nil, MuxDialSkipped, faErr
+		return nil, MuxDialSkipped, compatErr
 	}
 	return verified, MuxDialAttached, nil
+}
+
+func checkMuxForwardCompat(
+	conn ports.TransportConn,
+	requestedAgent algebraic.Option[inventory.AgentSpec],
+	requestedX11 algebraic.Option[ports.X11ForwardSpec],
+) error {
+	if err := sessplan.CheckMuxForwardAgentCompat(conn, requestedAgent); err != nil {
+		return err
+	}
+	return sessplan.CheckMuxForwardX11Compat(conn, requestedX11)
 }
 
 func PrepareSessionMuxOrPlan(
@@ -98,6 +111,7 @@ func PrepareSessionMuxOrPlan(
 	connPlan plan.SealedConnectionPlan,
 	targetHop plan.HopSpec,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 ) (ports.TransportConn, plan.SealedConnectionPlan, error) {
 	cp := targetHop.Transport().ControlPolicy()
 	if muxPort == nil || !cp.IsEnabled() || !IsPassiveClientMuxMode(cp.EffectiveMaster()) {
@@ -107,14 +121,15 @@ func PrepareSessionMuxOrPlan(
 	if !ok || !leafDig.IsValid() {
 		return nil, connPlan, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "leaf_hop_digest"))
 	}
-	muxConn, out, err := TryDialMuxClientDetailed(ctx, muxPort, env, interaction, targetHop, leafDig, forwardAgent)
+	muxConn, out, err := TryDialMuxClientDetailed(ctx, muxPort, env, interaction, targetHop, leafDig, forwardAgent, forwardX11)
 	if err != nil {
 		return nil, connPlan, err
 	}
 	if out == MuxDialAttached {
 		return muxConn, connPlan, nil
 	}
-	if out == MuxDialIncompatibleFallback || (out == MuxDialNoMaster && sessplan.IsCustomAgentSpec(forwardAgent)) {
+	if out == MuxDialIncompatibleFallback ||
+		(out == MuxDialNoMaster && (sessplan.IsCustomAgentSpec(forwardAgent) || sessplan.NeedsDirectMuxFallbackOnNoMaster(targetHop, forwardX11))) {
 		directPlan, pErr := connPlan.WithoutLeafControlPolicy()
 		if pErr != nil {
 			return nil, connPlan, pErr
@@ -133,9 +148,10 @@ func PreparePrivilegedStreamTransport(
 	connPlan plan.SealedConnectionPlan,
 	targetHop plan.HopSpec,
 	forwardAgent algebraic.Option[inventory.AgentSpec],
+	forwardX11 algebraic.Option[ports.X11ForwardSpec],
 	wantPTY bool,
 ) (ports.TransportConn, plan.SealedConnectionPlan, error) {
-	muxConn, leasePlan, err := PrepareSessionMuxOrPlan(ctx, muxPort, env, interaction, connPlan, targetHop, forwardAgent)
+	muxConn, leasePlan, err := PrepareSessionMuxOrPlan(ctx, muxPort, env, interaction, connPlan, targetHop, forwardAgent, forwardX11)
 	if err != nil || muxConn == nil || !wantPTY {
 		return muxConn, leasePlan, err
 	}
@@ -171,6 +187,7 @@ func DialVerifiedMuxConn(
 	leafDigest plan.HopDigest,
 	effMaster option.ControlMasterMode,
 	requestedAgent algebraic.Option[inventory.AgentSpec],
+	requestedX11 algebraic.Option[ports.X11ForwardSpec],
 ) (ports.TransportConn, error) {
 	if effMaster == option.ControlMasterAsk || effMaster == option.ControlMasterAutoAsk {
 		if err := sessplan.ConfirmMuxMaster(ctx, interaction, nodeID, domi18n.NewMessage(domi18n.KeyInteractMuxAttachBody)); err != nil {
@@ -185,9 +202,9 @@ func DialVerifiedMuxConn(
 	if vErr != nil {
 		return nil, vErr
 	}
-	if faErr := sessplan.CheckMuxForwardAgentCompat(verified, requestedAgent); faErr != nil {
+	if compatErr := checkMuxForwardCompat(verified, requestedAgent, requestedX11); compatErr != nil {
 		_ = sessplan.CloseClosers(verified)
-		return nil, faErr
+		return nil, compatErr
 	}
 	return verified, nil
 }

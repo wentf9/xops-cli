@@ -119,6 +119,10 @@ func (s *Service) runPrivilegedExplicitCommand(ctx context.Context, req Explicit
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_agent_rejected", err), err
 	}
+	fx11Res, err := s.resolveSessionForwardX11(ctx, spec, targetHop, nodeID)
+	if err != nil {
+		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "forward_x11_rejected", err), err
+	}
 	postLC, err := s.preparePostAuthLocalCommand(ctx, spec)
 	if err != nil {
 		return sessplan.NotStartedOutcome(execution.StartPhaseValidate, "local_command_invalid", err), err
@@ -128,7 +132,7 @@ func (s *Service) runPrivilegedExplicitCommand(ctx context.Context, req Explicit
 		TargetUser: req.PrivilegeTargetUser, Timeout: req.PrivilegeTimeout, NodeExecution: req.NodeExecution,
 		ExecutionOverride: req.ExecutionOverride, NodeID: req.NodeID, Term: req.Term,
 		PasswordRef: req.PasswordRef, PromptMode: req.PromptMode, ExtraEnv: spec.extraEnv,
-		ForwardAgent: faRes.AgentSpec, OnStarted: spec.onStarted, Stdin: spec.stdin, Stdout: req.Stdout,
+		ForwardAgent: faRes.AgentSpec, ForwardX11: fx11Res.Spec, OnStarted: spec.onStarted, Stdin: spec.stdin, Stdout: req.Stdout,
 		Stderr: req.Stderr, RequestTTY: spec.requestTTY, EscapeChar: spec.escapeChar, EscapeHelpText: spec.escapeHelpText,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 	}
@@ -203,8 +207,15 @@ func (s *Service) prepareExplicitSSHSession(ctx context.Context, req ExplicitSSH
 		plan: req.Plan, command: cmdTargetOpt, subsystem: subsystem, action: action, nodeID: req.NodeID, term: req.Term, summary: summary,
 		extraEnv: data.SetEnv, stdin: stdin, stdout: req.Stdout, stderr: req.Stderr, requestTTY: ttyMode,
 		escapeChar: algebraic.Some(data.EscapeChar), escapeHelpText: req.EscapeHelpText,
-		forwardAgent: algebraic.Some(req.Policy.ForwardAgentSpec()), identityAgent: req.Policy.IdentityAgent(),
-		explicitForwardAgent: req.ExplicitForwardAgent, explicitCLI: true,
+		forwardAgent:                algebraic.Some(req.Policy.ForwardAgentSpec()),
+		identityAgent:               req.Policy.IdentityAgent(),
+		explicitForwardAgent:        req.ExplicitForwardAgent,
+		forwardX11:                  algebraic.Some(req.Policy.ForwardX11()),
+		forwardX11Trusted:           algebraic.Some(req.Policy.ForwardX11Trusted()),
+		forwardX11Timeout:           algebraic.Some(req.Policy.ForwardX11Timeout()),
+		xauthLocation:               req.Policy.XAuthLocation(),
+		explicitForwardX11:          req.ExplicitForwardX11,
+		explicitCLI:                 true,
 		policy:                      req.Policy,
 		executePostAuthLocalCommand: req.ExecutePostAuthLocalCommand,
 		onStarted:                   req.OnStarted,

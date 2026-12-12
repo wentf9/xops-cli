@@ -18,6 +18,7 @@ type SelectionMergeSpec struct {
 	ExcludeNodes         []inventory.NodeID
 	ExcludeTags          []inventory.Tag
 	ClipForwardAgent     bool
+	ClipForwardX11       bool
 	DisallowForwardAgent bool
 	AllowDNSResolve      bool
 	AllowAdHocRules      bool
@@ -32,7 +33,7 @@ func HasCallerSelectionInclusion(req resolver.SelectionRequest) bool {
 }
 
 func MergeUnifiedSelectionRequest(in SelectionMergeSpec) (resolver.SelectionRequest, error) {
-	if err := validateUnifiedCLIOptions(in.Selection.CLIOptions, in.CLIOptions, in.ClipForwardAgent); err != nil {
+	if err := validateUnifiedCLIOptions(in.Selection.CLIOptions, in.CLIOptions, in.ClipForwardAgent, in.ClipForwardX11); err != nil {
 		return resolver.SelectionRequest{}, err
 	}
 	exNodes, err := CanonicalizeNodeIDs(in.ExcludeNodes)
@@ -101,13 +102,18 @@ func applyMergedPlaybookSelector(out resolver.SelectionRequest, sel playbook.Tar
 	return out
 }
 
-func validateUnifiedCLIOptions(selCLI, reqCLI option.OptionLayer, clipFA bool) error {
+func validateUnifiedCLIOptions(selCLI, reqCLI option.OptionLayer, clipFA, clipX11 bool) error {
 	for _, layer := range [2]option.OptionLayer{selCLI, reqCLI} {
 		if err := layer.Validate(); err != nil {
 			return domi18n.WrapS(ErrInvalidRequest, err, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "CLIOptions"))
 		}
 		if clipFA {
 			if err := RejectExplicitForwardAgent(layer); err != nil {
+				return err
+			}
+		}
+		if clipX11 {
+			if err := RejectExplicitForwardX11(layer); err != nil {
 				return err
 			}
 		}
