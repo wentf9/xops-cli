@@ -8,55 +8,59 @@ import (
 
 //xops:dto
 type OptionLayerDTO struct {
-	HostName                     string              `yaml:"hostname,omitempty"`
-	Port                         *uint16             `yaml:"port,omitempty"`
-	User                         string              `yaml:"user,omitempty"`
-	Proxy                        *ProxyRouteDTO      `yaml:"proxy,omitempty"`
-	Control                      *ControlPolicyDTO   `yaml:"control,omitempty"`
-	AddressFamily                string              `yaml:"address_family,omitempty"`
-	ConnectTimeout               *algebraic.Duration `yaml:"connect_timeout,omitempty"`
-	ServerAliveInterval          *algebraic.Duration `yaml:"server_alive_interval,omitempty"`
-	ServerAliveCountMax          *uint32             `yaml:"server_alive_count_max,omitempty"`
-	TCPKeepAlive                 *bool               `yaml:"tcp_keep_alive,omitempty"`
-	Ciphers                      *AlgoPolicyDTO      `yaml:"ciphers,omitempty"`
-	MACs                         *AlgoPolicyDTO      `yaml:"macs,omitempty"`
-	KexAlgorithms                *AlgoPolicyDTO      `yaml:"kex_algorithms,omitempty"`
-	HostKeyAlgorithms            *AlgoPolicyDTO      `yaml:"host_key_algorithms,omitempty"`
-	IdentityFiles                *PathListDTO        `yaml:"identity_files,omitempty"`
-	CertificateFiles             *PathListDTO        `yaml:"certificate_files,omitempty"`
-	IdentityAgent                string              `yaml:"identity_agent,omitempty"`
-	PubkeyAuthentication         *bool               `yaml:"pubkey_authentication,omitempty"`
-	PasswordAuthentication       *bool               `yaml:"password_authentication,omitempty"`
-	KbdInteractiveAuthentication *bool               `yaml:"kbd_interactive_authentication,omitempty"`
-	IdentitiesOnly               *bool               `yaml:"identities_only,omitempty"`
-	PreferredAuthentications     []string            `yaml:"preferred_authentications,omitempty"`
-	BatchMode                    *bool               `yaml:"batch_mode,omitempty"`
-	StrictHostKeyChecking        string              `yaml:"strict_host_key_checking,omitempty"`
-	UserKnownHostsFiles          *KnownHostsListDTO  `yaml:"user_known_hosts_files,omitempty"`
-	GlobalKnownHostsFiles        *KnownHostsListDTO  `yaml:"global_known_hosts_files,omitempty"`
-	HashKnownHosts               *bool               `yaml:"hash_known_hosts,omitempty"`
-	VerifyHostKeyDNS             string              `yaml:"verify_host_key_dns,omitempty"`
-	ForwardAgent                 *ForwardAgentYAML   `yaml:"forward_agent,omitempty"`
-	LocalForwards                []string            `yaml:"local_forwards,omitempty"`
-	RemoteForwards               []string            `yaml:"remote_forwards,omitempty"`
-	DynamicForwards              []string            `yaml:"dynamic_forwards,omitempty"`
-	GatewayPorts                 string              `yaml:"gateway_ports,omitempty"`
-	ExitOnForwardFailure         *bool               `yaml:"exit_on_forward_failure,omitempty"`
-	ClearAllForwardings          *bool               `yaml:"clear_all_forwardings,omitempty"`
-	StreamLocalBindUnlink        *bool               `yaml:"stream_local_bind_unlink,omitempty"`
-	StreamLocalBindMask          string              `yaml:"stream_local_bind_mask,omitempty"`
-	Tunnel                       string              `yaml:"tunnel,omitempty"`
-	TunnelDevice                 string              `yaml:"tunnel_device,omitempty"`
-	RequestTTY                   string              `yaml:"request_tty,omitempty"`
-	SendEnv                      *EnvFilterDTO       `yaml:"send_env,omitempty"`
-	SetEnv                       []EnvAssignmentDTO  `yaml:"set_env,omitempty"`
-	RemoteCommand                string              `yaml:"remote_command,omitempty"`
-	EscapeChar                   string              `yaml:"escape_char,omitempty"`
-	SessionType                  string              `yaml:"session_type,omitempty"`
-	StdinNull                    *bool               `yaml:"stdin_null,omitempty"`
-	ForkAfterAuthentication      *bool               `yaml:"fork_after_authentication,omitempty"`
-	PermitLocalCommand           *bool               `yaml:"permit_local_command,omitempty"`
-	LocalCommand                 string              `yaml:"local_command,omitempty"`
+	HostName                     string                 `yaml:"hostname,omitempty"`
+	Port                         *uint16                `yaml:"port,omitempty"`
+	User                         string                 `yaml:"user,omitempty"`
+	Proxy                        *ProxyRouteDTO         `yaml:"proxy,omitempty"`
+	Control                      *ControlPolicyDTO      `yaml:"control,omitempty"`
+	AddressFamily                string                 `yaml:"address_family,omitempty"`
+	ConnectTimeout               *algebraic.Duration    `yaml:"connect_timeout,omitempty"`
+	ServerAliveInterval          *algebraic.Duration    `yaml:"server_alive_interval,omitempty"`
+	ServerAliveCountMax          *uint32                `yaml:"server_alive_count_max,omitempty"`
+	TCPKeepAlive                 *bool                  `yaml:"tcp_keep_alive,omitempty"`
+	Ciphers                      *AlgoPolicyDTO         `yaml:"ciphers,omitempty"`
+	MACs                         *AlgoPolicyDTO         `yaml:"macs,omitempty"`
+	KexAlgorithms                *AlgoPolicyDTO         `yaml:"kex_algorithms,omitempty"`
+	HostKeyAlgorithms            *AlgoPolicyDTO         `yaml:"host_key_algorithms,omitempty"`
+	IdentityFiles                *PathListDTO           `yaml:"identity_files,omitempty"`
+	CertificateFiles             *PathListDTO           `yaml:"certificate_files,omitempty"`
+	IdentityAgent                string                 `yaml:"identity_agent,omitempty"`
+	PubkeyAuthentication         *bool                  `yaml:"pubkey_authentication,omitempty"`
+	PasswordAuthentication       *bool                  `yaml:"password_authentication,omitempty"`
+	KbdInteractiveAuthentication *bool                  `yaml:"kbd_interactive_authentication,omitempty"`
+	IdentitiesOnly               *bool                  `yaml:"identities_only,omitempty"`
+	PreferredAuthentications     []string               `yaml:"preferred_authentications,omitempty"`
+	BatchMode                    *bool                  `yaml:"batch_mode,omitempty"`
+	StrictHostKeyChecking        string                 `yaml:"strict_host_key_checking,omitempty"`
+	UserKnownHostsFiles          *KnownHostsListDTO     `yaml:"user_known_hosts_files,omitempty"`
+	GlobalKnownHostsFiles        *KnownHostsListDTO     `yaml:"global_known_hosts_files,omitempty"`
+	HashKnownHosts               *bool                  `yaml:"hash_known_hosts,omitempty"`
+	VerifyHostKeyDNS             string                 `yaml:"verify_host_key_dns,omitempty"`
+	ForwardAgent                 *ForwardAgentYAML      `yaml:"forward_agent,omitempty"`
+	ForwardX11                   *bool                  `yaml:"forward_x11,omitempty"`
+	ForwardX11Trusted            *bool                  `yaml:"forward_x11_trusted,omitempty"`
+	ForwardX11Timeout            *ForwardX11TimeoutYAML `yaml:"forward_x11_timeout,omitempty"`
+	XAuthLocation                string                 `yaml:"xauth_location,omitempty"`
+	LocalForwards                []string               `yaml:"local_forwards,omitempty"`
+	RemoteForwards               []string               `yaml:"remote_forwards,omitempty"`
+	DynamicForwards              []string               `yaml:"dynamic_forwards,omitempty"`
+	GatewayPorts                 string                 `yaml:"gateway_ports,omitempty"`
+	ExitOnForwardFailure         *bool                  `yaml:"exit_on_forward_failure,omitempty"`
+	ClearAllForwardings          *bool                  `yaml:"clear_all_forwardings,omitempty"`
+	StreamLocalBindUnlink        *bool                  `yaml:"stream_local_bind_unlink,omitempty"`
+	StreamLocalBindMask          string                 `yaml:"stream_local_bind_mask,omitempty"`
+	Tunnel                       string                 `yaml:"tunnel,omitempty"`
+	TunnelDevice                 string                 `yaml:"tunnel_device,omitempty"`
+	RequestTTY                   string                 `yaml:"request_tty,omitempty"`
+	SendEnv                      *EnvFilterDTO          `yaml:"send_env,omitempty"`
+	SetEnv                       []EnvAssignmentDTO     `yaml:"set_env,omitempty"`
+	RemoteCommand                string                 `yaml:"remote_command,omitempty"`
+	EscapeChar                   string                 `yaml:"escape_char,omitempty"`
+	SessionType                  string                 `yaml:"session_type,omitempty"`
+	StdinNull                    *bool                  `yaml:"stdin_null,omitempty"`
+	ForkAfterAuthentication      *bool                  `yaml:"fork_after_authentication,omitempty"`
+	PermitLocalCommand           *bool                  `yaml:"permit_local_command,omitempty"`
+	LocalCommand                 string                 `yaml:"local_command,omitempty"`
 }
 
 func EncodeOptionLayerDTO(layer option.OptionLayer) (*OptionLayerDTO, error) {
@@ -100,6 +104,10 @@ func EncodeOptionLayerDTO(layer option.OptionLayer) (*OptionLayerDTO, error) {
 		HashKnownHosts:               optPtr(layer.HashKnownHosts()),
 		VerifyHostKeyDNS:             optStr(layer.VerifyHostKeyDNS()),
 		ForwardAgent:                 encodeForwardAgentYAML(layer.ForwardAgentSpec()),
+		ForwardX11:                   optPtr(layer.ForwardX11()),
+		ForwardX11Trusted:            optPtr(layer.ForwardX11Trusted()),
+		ForwardX11Timeout:            encodeForwardX11TimeoutYAML(layer.ForwardX11Timeout()),
+		XAuthLocation:                optStr(layer.XAuthLocation()),
 		LocalForwards:                layer.LocalForwards().RawItems(),
 		RemoteForwards:               layer.RemoteForwards().RawItems(),
 		DynamicForwards:              layer.DynamicForwards().RawItems(),
@@ -205,7 +213,16 @@ func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (op
 		}
 		l = l.WithForwardAgentSpec(dto.ForwardAgent.Spec())
 	}
+	if dto.ForwardX11Timeout != nil {
+		if !dto.ForwardX11Timeout.IsValid() {
+			return option.UnsetOptionLayer(), i18n.EF(option.ErrInvalidOption, i18n.KeyHostInvalidField, i18n.Str("field", "options.forward_x11_timeout"))
+		}
+		l = l.WithForwardX11Timeout(dto.ForwardX11Timeout.Duration())
+	}
 	var err error
+	if l, err = applyOptStr(l, dto.XAuthLocation, option.ParseXAuthLocation, option.OptionLayer.WithXAuthLocation); err != nil {
+		return option.UnsetOptionLayer(), err
+	}
 	if l, err = applyOptStr(l, dto.GatewayPorts, option.ParseGatewayPorts, option.OptionLayer.WithGatewayPorts); err != nil {
 		return option.UnsetOptionLayer(), err
 	}
@@ -234,6 +251,8 @@ func applyOptionFwdSessionScalars(l option.OptionLayer, dto *OptionLayerDTO) (op
 }
 
 func applyOptionFwdSessionBools(l option.OptionLayer, dto *OptionLayerDTO) option.OptionLayer {
+	l = applyOptVal(l, dto.ForwardX11, option.OptionLayer.WithForwardX11)
+	l = applyOptVal(l, dto.ForwardX11Trusted, option.OptionLayer.WithForwardX11Trusted)
 	l = applyOptVal(l, dto.ExitOnForwardFailure, option.OptionLayer.WithExitOnForwardFailure)
 	l = applyOptVal(l, dto.ClearAllForwardings, option.OptionLayer.WithClearAllForwardings)
 	l = applyOptVal(l, dto.StreamLocalBindUnlink, option.OptionLayer.WithStreamLocalBindUnlink)
