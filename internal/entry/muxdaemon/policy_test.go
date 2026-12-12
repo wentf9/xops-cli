@@ -401,6 +401,7 @@ func TestRunWithBackend_ParityWithDetachedForAgentBindOptsPolicyForwardsAndLocal
 			runErr = runWithBackend(runCtx, Config{
 				TargetSpec:           "deploy@parity.internal",
 				ExplicitForwardAgent: true,
+				ExplicitForwardX11:   true,
 				OnReady:              func(info ReadyInfo) { readyCh <- info },
 			}, backend)
 			return nil
@@ -418,8 +419,8 @@ func TestRunWithBackend_ParityWithDetachedForAgentBindOptsPolicyForwardsAndLocal
 		t.Fatalf("muxdaemon.Run 统一启动失败: outer=%v run=%v", outerErr, runErr)
 	}
 	bo, hasBO := backend.seenMasterReq.ForwardBindOptions.Get()
-	if !backend.seenMasterReq.ExplicitForwardAgent || !hasBO || bo.GatewayPorts() != option.GatewayPortsYes {
-		t.Fatalf("ControlMasterRequest 未完整透传 ExplicitForwardAgent/ForwardBindOptions: req=%+v", backend.seenMasterReq)
+	if !backend.seenMasterReq.ExplicitForwardAgent || !backend.seenMasterReq.ExplicitForwardX11 || !hasBO || bo.GatewayPorts() != option.GatewayPortsYes {
+		t.Fatalf("ControlMasterRequest 未完整透传 ExplicitForwardAgent/ExplicitForwardX11/ForwardBindOptions: req=%+v", backend.seenMasterReq)
 	}
 	if backend.policyFwdCalls != 1 || backend.localCmdCalls != 1 || !backend.localCmdSawReady {
 		t.Fatalf("策略转发或 LocalCommand 未按预期执行: policyFwd=%d localCmd=%d sawReady=%v",

@@ -143,11 +143,14 @@ cli.help.ssh: |
     -6, --ipv6                       强制仅使用 IPv6（AddressFamily=inet6；拒绝 =value）
     -A                               启用 SSH Agent 转发（ForwardAgent=yes）
     -a                               禁用 SSH Agent 转发（ForwardAgent=no）
+    -X                               启用 X11 转发（ForwardX11=yes；默认非信任模式）
+    -Y                               启用信任 X11 转发（ForwardX11=yes，ForwardX11Trusted=yes）
+    -x                               禁用 X11 转发（ForwardX11=no）
     -g                               允许远端主机连接本地转发端口（GatewayPorts=yes）
     -n                               重定向标准输入为空（StdinNull=yes）
     -e <char|none>                   设置交互式 PTY 会话转义字符（默认 '~'）
     -s                               以 SSH 子系统方式启动远端命令（SessionType=subsystem）
-    -G                               展开并打印生效的 52 项 SSH 配置且零拨号退出
+    -G                               展开并打印生效的 56 项 SSH 配置且零拨号退出
     -L <[bind:]port:host:port | unix:...>  本地端口或 StreamLocal 转发（可重复指定）
     -R <[bind:]port[:host:port] | unix:...>  远端端口、反向动态 SOCKS5 或 StreamLocal 转发（可重复指定）
     -D <[bind:]port | /unix.sock>    TCP 或 Unix 套接字动态 SOCKS5 转发（可重复指定）

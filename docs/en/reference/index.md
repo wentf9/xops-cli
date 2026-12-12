@@ -54,10 +54,10 @@ Accepted before or inside subcommand arguments:
 xops ssh [flags] [user@]host [local-flags] [--] [command [args...]]
   -p|--port <port>  -l|--user <user>  -i|--identity|--identity-file <key> (repeatable)
   -J|--jump|--proxy-jump <jumps>  -o|--option <K=V> (repeatable)  -c|--cipher <ciphers>  -4|--ipv4 / -6|--ipv6
-  -A / -a  -g  -n  -e <char|none>  -s  -W <host:port>
+  -A / -a  -X / -Y / -x  -g  -n  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (repeatable)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S|--control-path|--socket <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
+  -N  -f  -G (print resolved 56 options)  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
   --priv | --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
@@ -339,6 +339,7 @@ Standard `error_code` values: `usage_error`, `not_configured`, `engine_halted`, 
 | `COLORTERM` / `WT_SESSION` / `TERM_PROGRAM` | Terminal TrueColor capability hints (e.g. `COLORTERM=truecolor`\|`24bit`, Windows Terminal `WT_SESSION`, or `iTerm.app`/`WezTerm`/`ghostty`/`vscode`), used for auto-detection and TUI downsampling |
 | `HOME` / `USERPROFILE` | User home directory (determines default `~/.xops` and `~/` expansion) |
 | `SSH_AUTH_SOCK` | Unix `ssh-agent` socket path (Windows automatically uses ACL-verified `\\.\pipe\openssh-ssh-agent`) |
+| `DISPLAY` / `XAUTHORITY` | Local X11 display address (Unix / Linux abstract / macOS XQuartz launchd / TCP) and optional `.Xauthority` path used by `xops ssh -X/-Y` X11 forwarding |
 | `DBUS_SESSION_BUS_ADDRESS` | D-Bus session bus address for Linux `os_keychain` (Secret Service) |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Optional GitHub API token for `xops upgrade` and installer scripts (higher rate limits or private release repos; stripped on cross-host redirects) |
 

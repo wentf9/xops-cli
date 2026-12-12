@@ -34,7 +34,7 @@ func runSSHBackground(ctx context.Context, rt *clikit.Runtime, parsed SSHCommand
 			InitOptions: initOpts, Locale: rt.EffectiveLocale(), TargetSpec: parsed.TargetSpec,
 			CLIOptions: parsed.CLIOptions, Forwards: parsed.Forwards, SocketPath: sockOpt,
 			CommandArgs: cmdArgs, Subsystem: subsystem, NoCommand: parsed.NoCommand,
-			ExplicitForwardAgent: parsed.ExplicitForwardAgent, BatchMode: batchMode,
+			ExplicitForwardAgent: parsed.ExplicitForwardAgent, ExplicitForwardX11: parsed.ExplicitForwardX11, BatchMode: batchMode,
 			VerboseLevel: parsed.Diag.Verbosity, Stdin: rt.Stdin, Stdout: rt.Stdout, Stderr: rt.Stderr,
 		})
 		if spawnErr != nil {
@@ -52,7 +52,7 @@ func runSSHBackground(ctx context.Context, rt *clikit.Runtime, parsed SSHCommand
 		InitOptions: initOpts, Locale: rt.EffectiveLocale(), TargetSpec: parsed.TargetSpec,
 		CLIOptions: parsed.CLIOptions, Forwards: parsed.Forwards, SocketPath: sockOpt,
 		CommandArgs: cmdArgs, Subsystem: subsystem, NoCommand: parsed.NoCommand,
-		ExplicitForwardAgent: parsed.ExplicitForwardAgent, Stdin: rt.Stdin, Stdout: rt.Stdout, Stderr: rt.Stderr,
+		ExplicitForwardAgent: parsed.ExplicitForwardAgent, ExplicitForwardX11: parsed.ExplicitForwardX11, Stdin: rt.Stdin, Stdout: rt.Stdout, Stderr: rt.Stderr,
 	}); err != nil {
 		if errors.Is(err, engine.ErrInvalidRequest) {
 			return rt.Fail(clikit.ExitUsage, jsonOut, err)

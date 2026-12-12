@@ -322,6 +322,26 @@ func assertSSHExecMuxTransferFlags(t *testing.T) {
 	assertFlagContract(t, sshSpec, "ipv4", cliflag.FlagBool, true, cliflag.FlagRoleNone)
 	assertFlagContract(t, sshSpec, "ipv6", cliflag.FlagBool, true, cliflag.FlagRoleNone)
 	assertFlagContract(t, sshSpec, "control-path", cliflag.FlagValue, false, cliflag.FlagRoleNone)
+	fx11Def := assertFlagContract(t, sshSpec, "forward-x11", cliflag.FlagBool, false, cliflag.FlagRoleNone)
+	if !slices.Equal(fx11Def.Shorts, []byte{'X'}) {
+		t.Fatalf("ssh forward-x11 必须绑定短标 'X': %+v", fx11Def)
+	}
+	fx11TrDef := assertFlagContract(t, sshSpec, "forward-x11-trusted", cliflag.FlagBool, false, cliflag.FlagRoleNone)
+	if !slices.Equal(fx11TrDef.Shorts, []byte{'Y'}) {
+		t.Fatalf("ssh forward-x11-trusted 必须绑定短标 'Y': %+v", fx11TrDef)
+	}
+	noFX11Def := assertFlagContract(t, sshSpec, "no-forward-x11", cliflag.FlagBool, false, cliflag.FlagRoleNone)
+	if !slices.Equal(noFX11Def.Shorts, []byte{'x'}) {
+		t.Fatalf("ssh no-forward-x11 必须绑定短标 'x': %+v", noFX11Def)
+	}
+	for _, other := range []cliflag.CommandSpec{clispec.Exec(), clispec.Tunnel(), clispec.Mux(), clispec.SCP(), clispec.SFTP()} {
+		for _, f := range cliflag.EffectiveFlags(other) {
+			if f.ID == "forward-x11" || f.ID == "forward-x11-trusted" || f.ID == "no-forward-x11" ||
+				slices.Contains(f.Shorts, 'X') || slices.Contains(f.Shorts, 'Y') || slices.Contains(f.Shorts, 'x') {
+				t.Fatalf("%s 不得注册 -X/-Y/-x X11 专用短标志: %+v", other.Name, f)
+			}
+		}
+	}
 
 	execSpec := clispec.Exec()
 	if execSpec.StopPolicy != cliflag.StopExecAware {

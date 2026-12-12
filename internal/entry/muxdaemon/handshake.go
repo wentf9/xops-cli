@@ -204,6 +204,7 @@ func mergeHandshakeSpecConfig(base Config, spec HandshakeSpec) (Config, error) {
 	out.NoCommand = spec.NoCommand
 	out.MasterOnly = spec.MasterOnly
 	out.ExplicitForwardAgent = spec.ExplicitForwardAgent
+	out.ExplicitForwardX11 = spec.ExplicitForwardX11
 	if strings.TrimSpace(spec.SocketPath) != "" {
 		p, err := pathalg.ParseLocalSourcePath(strings.TrimSpace(spec.SocketPath))
 		if err != nil {
@@ -303,6 +304,7 @@ func startDaemonMaster(ctx context.Context, backend daemonBackend, cfg Config, p
 		master, err = optBackend.StartMasterWithOptions(ctx, engine.ControlMasterRequest{
 			RemoteCall:           plan.rc,
 			ExplicitForwardAgent: cfg.ExplicitForwardAgent,
+			ExplicitForwardX11:   cfg.ExplicitForwardX11,
 			ForwardBindOptions:   plan.bindOpts,
 		})
 	} else {
@@ -379,6 +381,7 @@ func runPostDetachCommand(
 		Stdout:                      io.Discard,
 		Stderr:                      io.Discard,
 		ExplicitForwardAgent:        cfg.ExplicitForwardAgent,
+		ExplicitForwardX11:          cfg.ExplicitForwardX11,
 		ExecutePostAuthLocalCommand: runLocalCmdPostAuth,
 		OnStarted:                   completeDetach,
 	})

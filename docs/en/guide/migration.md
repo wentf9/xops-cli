@@ -124,7 +124,7 @@ xops playbook validate ./deploy.v2.yaml
 
 ## 4. Handling the 6 Residual Incompatibilities
 
-Current XOps natively supports all **52** OpenSSH options (including custom-path `ForwardAgent`, migrated as-is). The 5 legacy `canonicalize_*` options are replaced by top-level `dns.search_domains` and emit non-blocking warnings. The **6** residual incompatibility classes are handled as follows:
+Current XOps natively supports all **56** OpenSSH options (all 52 mappable legacy options, including custom-path `ForwardAgent`, migrate as-is). The 5 legacy `canonicalize_*` options are replaced by top-level `dns.search_domains` and emit non-blocking warnings. The **6** residual incompatibility classes are handled as follows:
 
 | # | Residual Incompatibility | Interactive TTY Wizard | Non-Interactive / CI Mode |
 | :---: | --- | --- | --- |
@@ -143,7 +143,7 @@ Current XOps natively supports all **52** OpenSSH options (including custom-path
 2. **Fresh independent 32-byte `~/.xops/vault.key`**:
    - When migrating an `unlock: key-file` legacy offline store to `offline_aead` (`unlock: key_file`), `xops-migrate` generates a new independent 32-byte random `~/.xops/vault.key` (owner-only permissions) instead of reusing legacy `credentials.key`.
 3. **Pre-write validation + automatic rollback on failure**:
-   - Before writing anything, both `plan` and `apply` validate the entire resulting `version: 2` config (jump-chain cycles, all 52 options, guardrail patterns, MCP sandbox exclusion, and private-key permissions).
+   - Before writing anything, both `plan` and `apply` validate the entire resulting `version: 2` config (jump-chain cycles, all 56 options, guardrail patterns, MCP sandbox exclusion, and private-key permissions).
    - Migration runs in ordered phases: write and read-back verify secrets → atomically write `config.yaml` (`0600`) → reload and self-check the newly written config and vaults from disk. Any failure automatically restores stashed backups (or cleans up newly created files so you can re-run without `--overwrite`).
 4. **Environment variables consolidated into `XOPS_HOME`**:
    - Legacy `XOPS_CONFIG_DIR`, `XOPS_CONFIG_PATH`, `XOPS_CREDENTIAL_DIR`, `XOPS_KEY_PATH`, and `XOPS_JOURNAL_DIR` are consolidated into **`XOPS_HOME`**. Migration reports flag active legacy variables to clean up.

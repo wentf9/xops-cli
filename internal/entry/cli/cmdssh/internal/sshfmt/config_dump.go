@@ -29,7 +29,7 @@ type sshConfigDumpView struct {
 }
 
 func BuildSSHConfigDumpEntries(pol option.EffectivePolicy) []ConfigDumpEntry {
-	entries := make([]ConfigDumpEntry, 0, 52)
+	entries := make([]ConfigDumpEntry, 0, 56)
 	entries = appendTargetDumpEntries(entries, pol)
 	entries = appendMuxDumpEntries(entries, pol)
 	entries = appendTransportDumpEntries(entries, pol)
@@ -162,8 +162,17 @@ func appendTrustDumpEntries(entries []ConfigDumpEntry, pol option.EffectivePolic
 }
 
 func appendForwardDumpEntries(entries []ConfigDumpEntry, pol option.EffectivePolicy) []ConfigDumpEntry {
+	fx11To := strconv.FormatInt(int64(pol.ForwardX11Timeout().Std()/time.Second), 10)
+	xauthLoc := "none"
+	if loc, ok := pol.XAuthLocation().Get(); ok {
+		xauthLoc = nonEmptyOr(loc.String(), "none")
+	}
 	return append(entries,
 		scalarEntry("forwardagent", nonEmptyOr(pol.ForwardAgentSpec().String(), "no")),
+		scalarEntry("forwardx11", yesNo(pol.ForwardX11())),
+		scalarEntry("forwardx11trusted", yesNo(pol.ForwardX11Trusted())),
+		scalarEntry("forwardx11timeout", fx11To),
+		scalarEntry("xauthlocation", xauthLoc),
 		multiEntry("localforward", pol.LocalForwards().RawItems()),
 		multiEntry("remoteforward", pol.RemoteForwards().RawItems()),
 		multiEntry("dynamicforward", pol.DynamicForwards().RawItems()),

@@ -12,17 +12,18 @@ import (
 )
 
 type MuxArgs struct {
-	Sub               string
-	Common            clikit.CommonFlags
-	Diag              clikit.DiagnosticFlags
-	CLIOpts           option.OptionLayer
-	Target            string
-	SocketPath        string
-	Daemon            bool
-	DetachedHandshake string
-	Forwards          []engine.ForwardSpec
-	RawTUNs           []string
-	TUNMode           engine.TUNMode
+	Sub                string
+	Common             clikit.CommonFlags
+	Diag               clikit.DiagnosticFlags
+	CLIOpts            option.OptionLayer
+	Target             string
+	SocketPath         string
+	Daemon             bool
+	DetachedHandshake  string
+	Forwards           []engine.ForwardSpec
+	RawTUNs            []string
+	TUNMode            engine.TUNMode
+	ExplicitForwardX11 bool
 }
 
 func MuxSubcommandToAction(sub string) (engine.MuxControlAction, error) {
@@ -137,6 +138,7 @@ func finalizeMuxArgs(pos []string, out MuxArgs) (MuxArgs, error) {
 	if err := out.CLIOpts.Validate(); err != nil {
 		return MuxArgs{}, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidOptionLayer)
 	}
+	out.ExplicitForwardX11 = out.CLIOpts.ForwardX11().OrElse(false)
 	return out, nil
 }
 

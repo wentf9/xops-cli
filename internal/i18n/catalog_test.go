@@ -394,8 +394,8 @@ func assertCLIHelpFlagCoverage(t *testing.T, locale string, loc *Localizer) {
 		"--concurrency", "--chunk-size", "--sftp-server", "--remember")
 	assertHelpTokensPresent(t, locale, "sftpshell.help.summary", loc.T(KeySFTPHelpSummary),
 		"lll ", "lshell", "rm [-r] [-f]", "lrm [-r] [-f]", "[-h]", "! <", "exec <")
-	assertHelpTokensPresent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "52", "--port", "--user", "--proxy-jump", "--control-path", "--verbose", "--quiet")
-	assertHelpTokensAbsent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "--ssh-config", "57")
+	assertHelpTokensPresent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "56", "-X", "-Y", "-x", "--port", "--user", "--proxy-jump", "--control-path", "--verbose", "--quiet")
+	assertHelpTokensAbsent(t, locale, "cli.help.ssh", loc.T(KeyCLIHelpSSH), "--ssh-config", "52", "57")
 	assertHelpTokensPresent(t, locale, "cli.help.exec", loc.T(KeyCLIHelpExec), "--port", "--symlink-policy <policy>", "follow_operator_source", "-- <args...>")
 	assertExecHelpStdinContract(t, locale, loc.T(KeyCLIHelpExec))
 	assertHelpTokensPresent(t, locale, "cli.help.tunnel", loc.T(KeyCLIHelpTunnel), "--port", "--proxy-jump")

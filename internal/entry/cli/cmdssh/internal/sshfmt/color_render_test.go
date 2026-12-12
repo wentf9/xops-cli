@@ -659,7 +659,7 @@ func TestSSHConfigDump_StrictlyZeroANSIEvenWhenColorAlways(t *testing.T) {
 	if code := renderSSHConfigDumpPolicy(rtJSON, "web-1", pol, true); code != clikit.ExitOK {
 		t.Fatalf("renderSSHConfigDumpPolicy(json) code=%d", code)
 	}
-	if strings.Contains(outJSON.String(), "\x1b") || !strings.Contains(outJSON.String(), `"option_count":52`) {
+	if strings.Contains(outJSON.String(), "\x1b") || !strings.Contains(outJSON.String(), `"option_count":56`) {
 		t.Fatalf("ssh -G JSON 输出严禁含 ANSI: %q", outJSON.String())
 	}
 

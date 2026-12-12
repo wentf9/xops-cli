@@ -51,6 +51,7 @@ func (p *sshFlagParser) finish(pos []string) (SSHCommandArgs, error) {
 	if fa, ok := p.layer.ForwardAgentSpec().Get(); ok && fa.IsEnabled() {
 		explicitFA = true
 	}
+	explicitFX11 := p.layer.ForwardX11().OrElse(false)
 	return SSHCommandArgs{
 		Common:               p.common,
 		TargetSpec:           target,
@@ -70,6 +71,7 @@ func (p *sshFlagParser) finish(pos []string) (SSHCommandArgs, error) {
 		Background:           p.background,
 		StdioForward:         p.stdioFwd,
 		ExplicitForwardAgent: explicitFA,
+		ExplicitForwardX11:   explicitFX11,
 		Subsystem:            p.subsystem,
 		DumpConfig:           p.dumpConfig,
 		Privilege:            priv,

@@ -63,7 +63,7 @@ func TestLocalizeBatchNodeStatus_Bilingual(t *testing.T) {
 	}
 }
 
-func TestSSHConfigDump_Exactly52KeysWithoutCanonicalize(t *testing.T) {
+func TestSSHConfigDump_Exactly56KeysWithoutCanonicalize(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	ep, err := netaddr.ParseEndpoint("10.0.0.10:2222")
@@ -76,8 +76,8 @@ func TestSSHConfigDump_Exactly52KeysWithoutCanonicalize(t *testing.T) {
 		t.Fatalf("ResolveEffectivePolicy: %v", err)
 	}
 	entries := sshfmt.BuildSSHConfigDumpEntries(pol)
-	if len(entries) != 52 {
-		t.Fatalf("ssh -G 展开配置条目数期望 52 项（ADR-021 移除 5 项 Canonicalize*），实际=%d", len(entries))
+	if len(entries) != 56 {
+		t.Fatalf("ssh -G 展开配置条目数期望 56 项，实际=%d", len(entries))
 	}
 	forbidden := map[string]bool{
 		"canonicaldomains":            true,
@@ -102,7 +102,12 @@ func TestSSHConfigDump_Exactly52KeysWithoutCanonicalize(t *testing.T) {
 	assertDumpScalar(t, seen, "connecttimeout", "15")
 	assertDumpScalar(t, seen, "serveraliveinterval", "30")
 	assertDumpScalar(t, seen, "serveralivecountmax", "3")
+	assertDumpScalar(t, seen, "forwardx11", "no")
+	assertDumpScalar(t, seen, "forwardx11trusted", "no")
+	assertDumpScalar(t, seen, "forwardx11timeout", "1200")
+	assertDumpScalar(t, seen, "xauthlocation", "none")
 	assertDisabledTransportConfigDump(t, ep)
+	assertForwardX11ConfigDumpCases(t, ep)
 }
 
 func assertDumpScalar(t *testing.T, gotMap map[string][]string, key, want string) {
@@ -122,12 +127,54 @@ func assertDisabledTransportConfigDump(t *testing.T, ep netaddr.Endpoint) {
 	if err != nil {
 		t.Fatalf("ResolveEffectivePolicy(disable): %v", err)
 	}
-	disabledMap := make(map[string][]string, 52)
+	disabledMap := make(map[string][]string, 56)
 	for _, entry := range sshfmt.BuildSSHConfigDumpEntries(polDisabled) {
 		disabledMap[entry.Key] = entry.Values
 	}
 	assertDumpScalar(t, disabledMap, "connecttimeout", "none")
 	assertDumpScalar(t, disabledMap, "serveraliveinterval", "0")
+}
+
+func assertForwardX11ConfigDumpCases(t *testing.T, ep netaddr.Endpoint) {
+	t.Helper()
+	unset := option.UnsetOptionLayer()
+
+	polUntrusted, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, unset.WithForwardX11(true), unset, unset, unset)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(untrusted x11): %v", err)
+	}
+	untrustedMap := dumpEntriesMap(sshfmt.BuildSSHConfigDumpEntries(polUntrusted))
+	assertDumpScalar(t, untrustedMap, "forwardx11", "yes")
+	assertDumpScalar(t, untrustedMap, "forwardx11trusted", "no")
+	assertDumpScalar(t, untrustedMap, "forwardx11timeout", "1200")
+	assertDumpScalar(t, untrustedMap, "xauthlocation", "none")
+
+	xauthLoc, err := option.ParseXAuthLocation("/opt/X11/bin/xauth")
+	if err != nil {
+		t.Fatalf("ParseXAuthLocation: %v", err)
+	}
+	cliTrusted := unset.
+		WithForwardX11(true).
+		WithForwardX11Trusted(true).
+		WithForwardX11Timeout(algebraic.ZeroDuration()).
+		WithXAuthLocation(xauthLoc)
+	polTrusted, err := option.ResolveEffectivePolicy(option.OriginManaged, ep, cliTrusted, unset, unset, unset)
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy(trusted x11): %v", err)
+	}
+	trustedMap := dumpEntriesMap(sshfmt.BuildSSHConfigDumpEntries(polTrusted))
+	assertDumpScalar(t, trustedMap, "forwardx11", "yes")
+	assertDumpScalar(t, trustedMap, "forwardx11trusted", "yes")
+	assertDumpScalar(t, trustedMap, "forwardx11timeout", "0")
+	assertDumpScalar(t, trustedMap, "xauthlocation", "/opt/X11/bin/xauth")
+}
+
+func dumpEntriesMap(entries []sshfmt.ConfigDumpEntry) map[string][]string {
+	out := make(map[string][]string, len(entries))
+	for _, entry := range entries {
+		out[entry.Key] = entry.Values
+	}
+	return out
 }
 
 func TestRenderBatchExecResult_InvalidReportExitCodeMapping(t *testing.T) {

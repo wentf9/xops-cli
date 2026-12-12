@@ -25,7 +25,7 @@
 
 **XOps** 是纯 Go 构建的单二进制 SSH/SFTP 运维工具，支持 Linux、macOS、Windows 和 FreeBSD，不需要在远端服务器安装任何 Agent。
 
-- 兼容常用 OpenSSH 参数（`-p`、`-i`、`-J`、`-o` 等 52 项选项）和 ControlMaster 连接复用，支持从 `~/.ssh/config` 或 CSV 离线同步主机列表。
+- 兼容常用 OpenSSH 参数（`-p`、`-i`、`-J`、`-X`/`-Y`、`-o` 等 56 项选项）和 ControlMaster 连接复用，支持从 `~/.ssh/config` 或 CSV 离线同步主机列表。
 - 包含交互式 SSH、批量并发执行（支持 Linux / macOS / Windows PowerShell）、并行断点续传 SCP、交互式 SFTP Shell、端口/SOCKS5/TUN 隧道、Playbook 编排和终端工作台（`xops tui`）。
 - 配置文件与命令行禁止明文密码；桌面默认使用系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service），无头环境回退内置离线 AEAD 加密库，并支持外部凭据助手。
 - 内置沙箱化 MCP 服务端（`stdio` / Streamable HTTP），默认在目录沙箱、只读凭据库、人工审批（无审批通道直接拒绝）和本地审计约束下运行。

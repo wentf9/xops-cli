@@ -155,3 +155,34 @@ func TestBuildCLIForwardBindOptions_NoneWhenUnset(t *testing.T) {
 	}
 	_ = algebraic.None[option.EffectivePolicy]()
 }
+
+func TestRunExplicitSession_ThreadsExplicitForwardX11(t *testing.T) {
+	rc := engine.RemoteCall{
+		TargetInput: engine.TargetInput{
+			TargetSpec: "web",
+			CLIOptions: option.UnsetOptionLayer().WithForwardX11(true).WithForwardX11Trusted(true),
+		},
+	}
+
+	explicitStub := &stubExplicitAndInteractive{}
+	if _, err := sshlaunch.RunExplicitSession(context.Background(), explicitStub, sshlaunch.ExplicitSessionInput{
+		RemoteCall:         rc,
+		ExplicitForwardX11: true,
+	}); err != nil {
+		t.Fatalf("RunExplicitSession(ExplicitSessionClient): %v", err)
+	}
+	if !explicitStub.lastExplicit.ExplicitForwardX11 || !explicitStub.lastExplicit.CLIOptions.ForwardX11().OrElse(false) || !explicitStub.lastExplicit.CLIOptions.ForwardX11Trusted().OrElse(false) {
+		t.Fatalf("ExplicitSSHSessionRequest 未透传 ExplicitForwardX11/CLIOptions: %+v", explicitStub.lastExplicit)
+	}
+
+	runSSHStub := &stubRunSSHOnly{}
+	if _, err := sshlaunch.RunExplicitSession(context.Background(), runSSHStub, sshlaunch.ExplicitSessionInput{
+		RemoteCall:         rc,
+		ExplicitForwardX11: true,
+	}); err != nil {
+		t.Fatalf("RunExplicitSession(RunSSHClient): %v", err)
+	}
+	if !runSSHStub.lastRunSSH.ExplicitForwardX11 || !runSSHStub.lastRunSSH.CLIOptions.ForwardX11().OrElse(false) {
+		t.Fatalf("RunSSHRequest 未透传 ExplicitForwardX11/CLIOptions: %+v", runSSHStub.lastRunSSH)
+	}
+}

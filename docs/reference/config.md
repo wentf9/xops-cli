@@ -8,7 +8,7 @@ XOps（自 `v0.17.0` 起）采用严格校验的 **`version: 2`** YAML 配置文
 
 ### 顶层配置段快速导航
 
-[`version` / `revision`](#version-与-revision) · [`vault`](#vault) · [`policy`](#policy) · [`execution`](#execution-顶层全局默认执行配置) · [`mcp`](#mcp-持久化-mcp-server-配置) · [`dns`](#dns-顶层统一自定义-dns-配置) · [`adhoc_rules`](#adhoc-rules-顶层只读临时主机自动路由规则) · [`options`](#options-全局-profile-节点-52-项-openssh-选项) · [`inventory`](#inventory-资产图关键字段)
+[`version` / `revision`](#version-与-revision) · [`vault`](#vault) · [`policy`](#policy) · [`execution`](#execution-顶层全局默认执行配置) · [`mcp`](#mcp-持久化-mcp-server-配置) · [`dns`](#dns-顶层统一自定义-dns-配置) · [`adhoc_rules`](#adhoc-rules-顶层只读临时主机自动路由规则) · [`options`](#options-全局-profile-节点-56-项-openssh-选项) · [`inventory`](#inventory-资产图关键字段)
 
 ## 1. 极简配置（约 15 行）
 
@@ -153,7 +153,7 @@ adhoc_rules:
       - "prod.internal"
     profile: prod-bastion
 
-# 顶层全局 OpenSSH 选项层（支持全部 52 项选项）
+# 顶层全局 OpenSSH 选项层（支持全部 56 项选项）
 options:
   address_family: any             # any | inet | inet6
   connect_timeout: 15s            # 内置默认 15s；设 0s 关闭（YAML 中不接受 none）
@@ -172,6 +172,10 @@ options:
     - keyboard-interactive
     - password
   forward_agent: false            # bool (false|true) 或 string ("no"|"yes"|"$SSH_AUTH_SOCK"|"/path/to/agent.sock")
+  forward_x11: false              # bool；默认关闭（CLI 可用 -X/-Y/-x 覆盖）
+  forward_x11_trusted: false      # bool；默认 false（启用后提升风险至 dangerous 且不限时）
+  forward_x11_timeout: 20m        # 整秒时长（默认 20m，上限 596h；设 0s 或 none 禁用）
+  # xauth_location: /usr/bin/xauth # 可选：自定义本机 xauth 路径（留空自动探测）
   gateway_ports: no               # no | yes | clientspecified
   exit_on_forward_failure: false
   clear_all_forwardings: false
@@ -404,7 +408,7 @@ inventory:
 - 仅对 CLI 末跳临时目标且未设 `-o HostName` 时生效；托管节点与中间跳不受影响，MCP 物理禁用且禁止 `allow_mcp` 字段。
 - `strict_agent` 与 MCP 禁止修改被引用的模板；CLI `xops hosts profile delete <id>`（及 MCP `nodes` `delete_profile`）拒绝删除仍被 `adhoc_rules` 引用的模板。
 
-### `options`（全局 / Profile / 节点，52 项 OpenSSH 选项）
+### `options`（全局 / Profile / 节点，56 项 OpenSSH 选项）
 
 > 旧版 5 项 `canonicalize_*` 选项已移除并由顶层 `dns:` 取代；含废弃键的配置会在加载时直接报错。
 
@@ -412,10 +416,10 @@ inventory:
 - **代理与复用（5）**：`proxy`（`{ kind: unset|disabled|jump|command, hops?, command?, scope?: all|jump_only }`，对应 `ProxyJump`/`ProxyCommand`）、`control`（`master`、`path`、`literal_path`、`persist`，对应 `ControlMaster`/`ControlPath`/`ControlPersist`）
 - **加密算法策略（4）**：`ciphers`、`macs`、`kex_algorithms`、`host_key_algorithms`（`{ op: exact|append|remove|prepend|unset, tokens: [...] }`）
 - **认证与主机信任（15）**：`identity_files`、`certificate_files`（`{ state: set|disabled|unset, items: [...], terminated?: bool }`）、`identity_agent`、`pubkey_authentication`、`password_authentication`、`kbd_interactive_authentication`、`identities_only`、`preferred_authentications`、`batch_mode`、`strict_host_key_checking`、`user_known_hosts_files`、`global_known_hosts_files`（`{ state, items }`）、`hash_known_hosts`、`verify_host_key_dns`（`no|yes|ask`）、`forward_agent`（`bool | string`：`false`/`true` 或自定义 Agent 套接字路径）
-- **转发与隧道（10）**：`local_forwards`、`remote_forwards`、`dynamic_forwards`、`gateway_ports`（`no|yes|clientspecified`）、`exit_on_forward_failure`、`clear_all_forwardings`、`stream_local_bind_unlink`、`stream_local_bind_mask`（如 `"0177"`）、`tunnel`（`no|point-to-point|ethernet|yes`）、`tunnel_device`（如 `"any:any"`）
+- **转发与隧道（14）**：`forward_x11`（默认 `false`）、`forward_x11_trusted`（默认 `false`，启用时提升至 `dangerous` 风险）、`forward_x11_timeout`（默认 `20m`，整秒时长字符串，上限 `596h`，设 `0s` 或 `none` 禁用）、`xauth_location`（可选自定义 `xauth` 绝对路径、`~/...` 或命令名，留空自动探测）、`local_forwards`、`remote_forwards`、`dynamic_forwards`、`gateway_ports`（`no|yes|clientspecified`）、`exit_on_forward_failure`、`clear_all_forwardings`、`stream_local_bind_unlink`、`stream_local_bind_mask`（如 `"0177"`）、`tunnel`（`no|point-to-point|ethernet|yes`）、`tunnel_device`（如 `"any:any"`）
 - **会话与终端（10）**：`request_tty`（`no|yes|force|auto`）、`send_env`（`{ clear: [...], added: [...] }`）、`set_env`（`[{ name, value }]`）、`remote_command`、`escape_char`、`session_type`（`default|none|subsystem`）、`stdin_null`、`fork_after_authentication`、`permit_local_command`、`local_command`
 
-> **范围与平台边界**：4 层优先级为 `CLI > 节点 options > Profiles options > 全局 options > 内置默认`；`nodes.<id>.options` 与 `profiles.<id>.options` 禁设 `hostname`/`port`/`user`/`proxy`（允许其余 47 项）。`tunnel: ethernet` 与 Windows 下含组/其他权限位的 `stream_local_bind_mask` 返回 `unsupported`。
+> **范围与平台边界**：4 层优先级为 `CLI > 节点 options > Profiles options > 全局 options > 内置默认`；`nodes.<id>.options` 与 `profiles.<id>.options` 禁设 `hostname`/`port`/`user`/`proxy`（允许其余 51 项）。`tunnel: ethernet` 与 Windows 下含组/其他权限位的 `stream_local_bind_mask` 返回 `unsupported`。
 
 ### `inventory`（资产图关键字段）
 

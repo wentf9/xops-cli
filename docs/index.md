@@ -22,7 +22,7 @@ hero:
       link: /guide/migration
 features:
   - title: OpenSSH 兼容、隧道与复用
-    details: 支持常用 OpenSSH 短参数、可读长别名、52 项选项与自定义 DNS；提供本地/远端/SOCKS5/Unix/TUN 隧道、后台 ControlMaster 复用和原生 /usr/bin/ssh 互操作；提权始终显式开启，不隐式触发。
+    details: 支持常用 OpenSSH 短参数、可读长别名、56 项选项（含 X11 转发）与自定义 DNS；提供本地/远端/SOCKS5/Unix/TUN 隧道、后台 ControlMaster 复用和原生 /usr/bin/ssh 互操作；提权始终显式开启，不隐式触发。
   - title: 零明文多后端凭据库
     details: 配置文件与命令行禁止明文密码；桌面默认使用系统原生钥匙串，无头服务器回退内置离线 AEAD 加密库（支持口令或密钥文件解锁），也可对接外部凭据助手。
   - title: 批量执行、文件传输、Playbook 与 TUI

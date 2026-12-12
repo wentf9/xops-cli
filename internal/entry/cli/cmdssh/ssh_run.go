@@ -209,6 +209,7 @@ func runLaunchedSSHSession(
 		Stderr:                      stderr,
 		RequestTTY:                  parsed.RequestTTY,
 		ExplicitForwardAgent:        parsed.ExplicitForwardAgent,
+		ExplicitForwardX11:          parsed.ExplicitForwardX11,
 		ExecutePostAuthLocalCommand: needsLocalCommand(launch) && !ranLocalCmd,
 		PrivilegePolicy:             priv.Policy,
 		UseNodePrivilegeDefault:     priv.UseNodeDefault,

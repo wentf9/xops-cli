@@ -147,7 +147,7 @@ adhoc_rules:
     profile: prod-bastion
 
 # =============================================================================
-# options — 顶层全局 OpenSSH 选项层（支持完整 52 项 OpenSSH 选项）
+# options — 顶层全局 OpenSSH 选项层（支持完整 56 项 OpenSSH 选项）
 # 选项合并优先级: CLI > 节点 > Profiles（按顺序）> 全局 > 内置默认
 # 注: ~/.ssh/config 仅经 `xops config import` 离线导入，运行期零隐式读取。
 # =============================================================================
@@ -169,6 +169,10 @@ options:
     - keyboard-interactive
     - password
   forward_agent: false
+  forward_x11: false              # 默认关闭；CLI 可用 -X（非信任，严格不降级）/-Y（信任）/-x（禁用）覆盖
+  forward_x11_trusted: false      # 仅在信任远端主机时启用（启用后提升风险至 dangerous 且不限时）
+  forward_x11_timeout: 20m        # 非信任模式超时（默认 20m，整秒，上限 596h；设 0s 或 none 禁用）
+  # xauth_location: /usr/bin/xauth # 可选：自定义本机 xauth 路径（留空自动探测 PATH 及平台默认路径）
   gateway_ports: no               # no（默认）| yes | clientspecified
   exit_on_forward_failure: false
   clear_all_forwardings: false

@@ -143,11 +143,14 @@ cli.help.ssh: |
     -6, --ipv6                       Force IPv6 addresses only (AddressFamily=inet6; rejects =value)
     -A                               Enable SSH agent forwarding (ForwardAgent=yes)
     -a                               Disable SSH agent forwarding (ForwardAgent=no)
+    -X                               Enable X11 forwarding (ForwardX11=yes; untrusted by default)
+    -Y                               Enable trusted X11 forwarding (ForwardX11=yes, ForwardX11Trusted=yes)
+    -x                               Disable X11 forwarding (ForwardX11=no)
     -g                               Allow remote hosts to connect to local forwarded ports (GatewayPorts=yes)
     -n                               Redirect stdin from null (StdinNull=yes)
     -e <char|none>                   Set escape character for interactive PTY sessions (default '~')
     -s                               Invoke remote command as an SSH subsystem (SessionType=subsystem)
-    -G                               Print effective expanded SSH configuration (52 keys) and exit without dialing
+    -G                               Print effective expanded SSH configuration (56 keys) and exit without dialing
     -L <[bind:]port:host:port | unix:...>  Local port or StreamLocal forwarding (repeatable)
     -R <[bind:]port[:host:port] | unix:...>  Remote port, reverse dynamic SOCKS5, or StreamLocal forwarding (repeatable)
     -D <[bind:]port | /unix.sock>    Dynamic SOCKS5 forwarding over TCP or Unix socket (repeatable)

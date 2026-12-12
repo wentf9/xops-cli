@@ -247,16 +247,16 @@ web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
 web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 ```
 
-## 6. OpenSSH 52 项选项优先级模型
+## 6. OpenSSH 56 项选项优先级模型
 
-在 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 与 `hosts resolve` 中，全部 **52 项** OpenSSH 选项按统一的 **4 层优先级**自高向低取首个设定值（完整键名与语义见 [配置参考](../reference/config)）：
+在 `ssh`、`exec`、`scp`、`sftp`、`tunnel`、`mux` 与 `hosts resolve` 中，全部 **56 项** OpenSSH 选项按统一的 **4 层优先级**自高向低取首个设定值（完整键名与语义见 [配置参考](../reference/config)）：
 
 ```text
-1. CLI 命令行参数（-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W）
+1. CLI 命令行参数（-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -X, -Y, -x, -g, -n, -e, -s, -W）
    > 2. 托管节点自身 options（inventory.nodes.<id>.options；临时目标为空）
       > 3. 复用模板 options（托管节点按 profiles 顺序合并；CLI 临时目标命中 adhoc_rules 时使用对应模板；MCP 下为空）
          > 4. 全局 options（config.yaml 顶层 options）
-            > 内置安全默认（ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no）
+            > 内置安全默认（ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, ForwardX11=no, PermitLocalCommand=no）
 ```
 
 - 短主机名补全与内网域名分流请配置在 `config.yaml` 顶层 **`dns:`**（`servers` / `routes` / `search_domains`）或运行期 `--dns-server` / `XOPS_DNS_SERVERS`，不再使用 OpenSSH `Canonicalize*`。
