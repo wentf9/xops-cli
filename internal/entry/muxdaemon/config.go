@@ -53,4 +53,5 @@ type Config struct {
 	NoCommand            bool
 	MasterOnly           bool
 	ExplicitForwardAgent bool
+	ExplicitForwardX11   bool
 }

@@ -54,10 +54,10 @@
 xops ssh [flags] [user@]host [local-flags] [--] [command [args...]]
   -p|--port <port>  -l|--user <user>  -i|--identity|--identity-file <key> (可重复)
   -J|--jump|--proxy-jump <jumps>  -o|--option <K=V> (可重复)  -c|--cipher <ciphers>  -4|--ipv4 / -6|--ipv6
-  -A / -a  -g  -n  -e <char|none>  -s  -W <host:port>
+  -A / -a  -X / -Y / -x  -g  -n  -e <char|none>  -s  -W <host:port>
   -L/-R/-D/-w <spec> (可重复)  --tun-mode point_to_point|ethernet
   -M (-MM)  -S|--control-path|--socket <ctl_path>  -O check|forward|cancel|exit|stop|proxy|conninfo|channels
-  -N  -f  -G  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
+  -N  -f  -G（打印生效的 56 项配置）  -v|--verbose (-vv/-vvv)  -q|--quiet  -t (-tt)  -T
   --priv | --sudo | --su | --doas | --privilege none|sudo|su|doas|auto
   --privilege-user <user>  --privilege-non-interactive  --privilege-prompt-pattern <regex>
   --privilege-timeout <dur>  --password-ref <s/i>  --prompt-password
@@ -339,6 +339,7 @@ xops self-update ...   # upgrade 别名；仅接受 --lang/--color/--json/-h/--h
 | `COLORTERM` / `WT_SESSION` / `TERM_PROGRAM` | 终端 TrueColor 能力提示（如 `COLORTERM=truecolor`\|`24bit`、Windows Terminal `WT_SESSION`，或 `iTerm.app`/`WezTerm`/`ghostty`/`vscode` 等），供自动探测与 TUI 降采样使用 |
 | `HOME` / `USERPROFILE` | 用户主目录（决定默认 `~/.xops` 位置与 `~/` 路径展开） |
 | `SSH_AUTH_SOCK` | Unix 下 `ssh-agent` 套接字路径（Windows 自动连接受验 `\\.\pipe\openssh-ssh-agent`） |
+| `DISPLAY` / `XAUTHORITY` | 本地 X11 显示地址（支持 Unix / Abstract / macOS XQuartz launchd / TCP）与自定义 `.Xauthority` 文件路径（供 `xops ssh -X/-Y` X11 转发使用） |
 | `DBUS_SESSION_BUS_ADDRESS` | Linux `os_keychain`（Secret Service）连接 D-Bus 会话总线地址 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | 可选 GitHub API 鉴权令牌，供 `xops upgrade` 与安装脚本提升限额或访问私有 Release（跨主机跳转时自动剥离） |
 

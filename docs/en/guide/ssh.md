@@ -1,6 +1,6 @@
 # SSH, Tunnels, and Multiplexing
 
-XOps follows OpenSSH `ssh(1)` CLI conventions with 4-layer resolution across all 52 OpenSSH options, connection pooling, and cross-platform ControlMaster multiplexing for interactive logins, single remote commands, and port/SOCKS5/TUN forwarding.
+XOps follows OpenSSH `ssh(1)` CLI conventions with 4-layer resolution across all 56 OpenSSH options, connection pooling, and cross-platform ControlMaster multiplexing for interactive logins, single remote commands, and port/SOCKS5/TUN forwarding.
 
 ### Choosing a Command
 
@@ -21,11 +21,15 @@ xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
 xops ssh web-01 -vvv
 xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# Override OpenSSH options (all 52) and DNS servers
+# Override OpenSSH options (all 56) and DNS servers
 xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
 xops ssh --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-01
 
-# Preview resolved 52-option config without connecting (-G) or forward stdio (-W)
+# X11 forwarding (-X untrusted with strict non-downgrade, -Y trusted, -x disable)
+xops ssh -X web-01 xclock
+xops ssh -Y web-01 xeyes
+
+# Preview resolved 56-option config without connecting (-G) or forward stdio (-W)
 xops ssh web-01 -G --json
 xops ssh -W %h:%p bastion
 
@@ -47,8 +51,9 @@ Known local flags (short flags and long aliases) can appear before or after `<ta
 | `-p` / `--port <port>`, `-l` / `--user <user>` | Override remote port / login username |
 | `-i` / `--identity` / `--identity-file <file>` | Private key file (repeatable; auto-discovers `<key>-cert.pub`; prompts lazily for unenrolled encrypted keys) |
 | `-J` / `--jump` / `--proxy-jump <hops>` | Single or multi-hop jump chain (comma-separated, e.g. `jump1,jump2`) |
-| `-o` / `--option <Key=Value>` | OpenSSH option override (repeatable across all 52 options) |
+| `-o` / `--option <Key=Value>` | OpenSSH option override (repeatable across all 56 options) |
 | `-A` / `-a` | Enable / disable SSH Agent forwarding (or `-o ForwardAgent=<path>` for a custom agent socket) |
+| `-X` / `-Y` / `-x` | Enable X11 forwarding (untrusted by default via `xauth generate ... untrusted`, strict non-downgrade) / enable trusted X11 forwarding (`ForwardX11Trusted=yes`) / disable X11 forwarding |
 | `-g` / `-n` / `-c` / `--cipher <ciphers>` | Allow non-loopback forwards / redirect stdin from null / override ciphers |
 | `-4` / `--ipv4`, `-6` / `--ipv6` | Force IPv4 or IPv6 (long aliases reject `=value`) |
 | `-t` / `-tt` / `-T` | Request PTY / force PTY even without local TTY / disable PTY |
@@ -60,7 +65,7 @@ Known local flags (short flags and long aliases) can appear before or after `<ta
 | `-S` / `--control-path` / `--socket <ctl_path>` | ControlMaster socket path (`none` disables; control commands use explicit `-S` literally without expanding `~`/`%C`) |
 | `-O <ctl_cmd>` | Control an active master: `check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` |
 | `-N` / `-f` | Do not execute a remote command / detach into the background after authentication (all 4 OSes) |
-| `-G` | Print resolved 52-option config and exit without connecting (supports `--json`) |
+| `-G` | Print resolved 56-option config and exit without connecting (supports `--json`) |
 | `-v` / `--verbose` (`-vv`/`-vvv`), `-q` / `--quiet` | Verbose sanitized diagnostics to `stderr` / quiet mode (never pollutes `stdout` or `--json`) |
 | `--tun-mode <mode>` | `-w` tunnel mode: L3 `point_to_point` (default); L2 `ethernet` returns `unsupported` |
 | `--priv` / `--sudo` / `--su` / `--doas` / `--privilege <method>` | Explicit opt-in privilege escalation (also accepts `--privilege-user`, `--privilege-non-interactive`, `--privilege-prompt-pattern`, `--privilege-timeout`, `--password-ref`, `--prompt-password`) |
@@ -114,7 +119,14 @@ xops ssh --no-remember deploy@192.0.2.50
 
 ### Key Runtime Boundaries
 
-See [Config Reference](../reference/config) for all 52 OpenSSH options and 4-layer precedence (`CLI > Node > Profiles > Global > Defaults`). Notable defaults and boundaries:
+See [Config Reference](../reference/config) for all 56 OpenSSH options and 4-layer precedence (`CLI > Node > Profiles > Global > Defaults`). Notable defaults and boundaries:
+
+- **X11 forwarding (`-X` / `-Y` / `-x`, RFC 4254 §6.3)**:
+  - **Cookie spoofing protection**: Each session sends a fresh CSPRNG 16-byte fake cookie in `x11-req` (never exposing the real local cookie). Inbound `x11` channels validate the fake cookie in constant time and check `ForwardX11Timeout` (default `20m`, max `596h`) before substituting the protected real cookie (wiped immediately after use) to the local X Server.
+  - **Strict non-downgrade for untrusted mode (`-X`)**: By default (`ForwardX11Trusted=no`), XOps runs `xauth generate ... untrusted` to request a restricted cookie. If `xauth` is missing or the local X Server lacks the `SECURITY` extension (e.g. some Xwayland or Windows setups), XOps never silently downgrades to trusted—it fails closed and advises using `-Y` / `ForwardX11Trusted=yes` if you trust the remote host.
+  - **Trusted mode (`-Y`) risk elevation**: `ForwardX11Trusted=yes` elevates session risk to `dangerous`, normalizes `ForwardX11Timeout` to disabled (`0`), and records a hashed `$DISPLAY` (`sha256:...`) in audit logs.
+  - **Fail-closed on explicit CLI requests**: Explicit `-X`, `-Y`, or `-o ForwardX11=yes` aborts the session with a non-zero exit code if `$DISPLAY` is missing/invalid, `xauth` preparation fails, or the remote `sshd` rejects `x11-req`; config-inherited `forward_x11: true` logs a diagnostic and continues (or clips when disallowed).
+  - **Isolation boundaries**: Intermediate `ProxyJump` hops and subsystems (`-s`) strip X11 unconditionally; `--policy strict_agent`, MCP mode (distinct from the opt-in MCP `gui` tool), and Playbook v2 / batch automation reject explicit X11 and clip inherited config; connection pool `HopDigest` isolates `disabled / untrusted / trusted`.
 
 - **Default timeouts and keepalive**: `ConnectTimeout` defaults to `15s` (paused during interactive prompts; disable with `-o ConnectTimeout=0` or `none` on CLI, or `0s` in YAML). `ServerAliveInterval` defaults to `30s` with `ServerAliveCountMax=3` (90s dead-peer detection; disable with `-o ServerAliveInterval=0`).
 - **Background detach (`-f`, `ForkAfterAuthentication`, `ControlPersist`)**: Supported across Linux, macOS, Windows, and FreeBSD. If the offline vault is locked, XOps stays interactive to unlock it before detaching.
@@ -186,9 +198,12 @@ xops mux exit -S /tmp/xops-mux-web01.sock web-01
 - **Background vs. foreground**: `xops mux start -f` and `xops mux start --daemon` are aliases that detach into the background after auth. For foreground supervision under systemd or containers, run `xops mux start <target>` without `-f`/`--daemon`.
 - **Socket security and path length limits**: Control sockets enforce owner-only permissions (Unix `0600` + peer credentials; Windows native `AF_UNIX` + current-user ACL) and automatically detect and clean up stale sockets left by crashed masters. OS socket path limits apply: **107 bytes** on Linux and Windows, **103 bytes** on macOS and FreeBSD.
 - **Bidirectional `/usr/bin/ssh` interop (Unix)**:
-  - **Outbound (`xops` → OpenSSH master)**: `xops` reuses `/usr/bin/ssh -M` sockets for exec, PTY (with resize), `-W` forwarding, SFTP, and `-O check/forward/cancel/stop/exit`. XOps-specific `conninfo`/`channels` and custom-path `ForwardAgent` return `unsupported` against native OpenSSH masters.
-  - **Inbound (`/usr/bin/ssh` → `xops` master)**: Under CLI `direct_operator`, `/usr/bin/ssh` can reuse an `xops` master for sessions and `-W` forwarding; every inbound session still passes through `blocked_patterns` and audit logging. X11 is rejected, and inbound reuse is disabled in `strict_*` and MCP modes.
-- **`ForwardAgent` isolation**: Masters without `-A` reject agent forwarding; default `-A` masters reject custom agent paths; custom-path masters accept only `-a` or the exact same path. Under `ControlMaster=auto`/`autoask`, incompatible requests fall back to a direct connection.
+  - **Outbound (`xops` → OpenSSH master)**: `xops` reuses `/usr/bin/ssh -M` sockets for exec, PTY (with resize), X11 forwarding (passes `WantX11` for default `XAuthLocation`; custom `XAuthLocation` returns `unsupported` and falls back to direct under `auto`/`autoask`), `-W` forwarding, SFTP, and `-O check/forward/cancel/stop/exit`. XOps-specific `conninfo`/`channels` and custom-path `ForwardAgent` return `unsupported` against native OpenSSH masters.
+  - **Inbound (`/usr/bin/ssh` → `xops` master)**: Under CLI `direct_operator`, `/usr/bin/ssh` can reuse an `xops` master for sessions and `-W` forwarding; every inbound session still passes through `blocked_patterns` and audit logging. Inbound native `/usr/bin/ssh -X` X11 forwarding remains rejected, and inbound reuse is disabled in `strict_*` and MCP modes.
+- **`ForwardAgent` and `ForwardX11` isolation**:
+  - Masters without `-A` reject agent forwarding; default `-A` masters reject custom agent paths; custom-path masters accept only `-a` or the exact same path.
+  - `xops` masters negotiate an X11 trust ceiling (`disabled` / `untrusted` / `trusted`): disabled masters reject X11 passengers, untrusted masters reject `-Y` trusted passengers, and trusted masters accept both `-X` and `-Y` passengers (each preparing cookies against its own `$DISPLAY`).
+  - Under `ControlMaster=auto`/`autoask`, incompatible `ForwardAgent` or `ForwardX11` requests fall back to a direct connection; explicit `-S` or `ControlMaster=yes` fails closed.
 - **Literal `-S` vs. config path templates**: Control commands treat an explicit `-S` path verbatim without expanding `~` or `%C`. To use `~` and `%C`/`%h`/`%p`/`%r` expansion, set `options.control.path` (e.g. `"~/.xops/mux-%C"`) in `config.yaml` and omit `-S`.
 - **Canonical English `-O` vs. bilingual `xops mux`**: `xops ssh -O` always prints OpenSSH-compatible English receipts for script compatibility; `xops mux` supports bilingual `--lang zh|en` output and `--json`.
 

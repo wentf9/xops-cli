@@ -363,3 +363,89 @@ func assertMuxHelpClosureCases(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSSHAndMuxArgs_ForwardX11Matrix(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		wantSetX11   bool
+		wantX11      bool
+		wantSetTrust bool
+		wantTrust    bool
+		wantExplicit bool
+	}{
+		{name: "default_unset", args: []string{"node1"}},
+		{name: "short_X", args: []string{"-X", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "short_Y", args: []string{"-Y", "node1"}, wantSetX11: true, wantX11: true, wantSetTrust: true, wantTrust: true, wantExplicit: true},
+		{name: "short_x", args: []string{"-x", "node1"}, wantSetX11: true, wantX11: false, wantExplicit: false},
+		{name: "X_then_x", args: []string{"-X", "-x", "node1"}, wantSetX11: true, wantX11: false, wantExplicit: false},
+		{name: "x_then_X", args: []string{"-x", "-X", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "x_then_Y", args: []string{"-x", "-Y", "node1"}, wantSetX11: true, wantX11: true, wantSetTrust: true, wantTrust: true, wantExplicit: true},
+		{name: "Y_then_x", args: []string{"-Y", "-x", "node1"}, wantSetX11: true, wantX11: false, wantSetTrust: true, wantTrust: true, wantExplicit: false},
+		{name: "cluster_AX", args: []string{"-AX", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "opt_yes", args: []string{"-o", "ForwardX11=yes", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "opt_no", args: []string{"-o", "ForwardX11=no", "node1"}, wantSetX11: true, wantX11: false, wantExplicit: false},
+		{name: "opt_yes_then_opt_no_first_wins", args: []string{"-o", "ForwardX11=yes", "-o", "ForwardX11=no", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "opt_no_then_X_short_overrides", args: []string{"-o", "ForwardX11=no", "-X", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "X_then_opt_no_first_wins", args: []string{"-X", "-o", "ForwardX11=no", "node1"}, wantSetX11: true, wantX11: true, wantExplicit: true},
+		{name: "post_target_Y", args: []string{"node1", "-Y", "xclock"}, wantSetX11: true, wantX11: true, wantSetTrust: true, wantTrust: true, wantExplicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := sshfmt.ParseSSHArgs(tc.args)
+			if err != nil {
+				t.Fatalf("ParseSSHArgs(%v) 失败: %v", tc.args, err)
+			}
+			fx, hasFX := got.CLIOptions.ForwardX11().Get()
+			tr, hasTr := got.CLIOptions.ForwardX11Trusted().Get()
+			if hasFX != tc.wantSetX11 || fx != tc.wantX11 || hasTr != tc.wantSetTrust || tr != tc.wantTrust || got.ExplicitForwardX11 != tc.wantExplicit {
+				t.Fatalf("ParseSSHArgs(%v) X11 失配: fx=(%v,%v) want=(%v,%v) tr=(%v,%v) want=(%v,%v) explicit=%v want=%v",
+					tc.args, fx, hasFX, tc.wantX11, tc.wantSetX11, tr, hasTr, tc.wantTrust, tc.wantSetTrust, got.ExplicitForwardX11, tc.wantExplicit)
+			}
+		})
+	}
+
+	pOpts, err := sshfmt.ParseSSHArgs([]string{
+		"-o", "ForwardX11=yes",
+		"-o", "ForwardX11Trusted=yes",
+		"-o", "ForwardX11Timeout=10m",
+		"-o", "XAuthLocation=/opt/X11/bin/xauth",
+		"node1",
+	})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs(4 X11 -o options) 失败: %v", err)
+	}
+	to, hasTo := pOpts.CLIOptions.ForwardX11Timeout().Get()
+	loc, hasLoc := pOpts.CLIOptions.XAuthLocation().Get()
+	if !pOpts.ExplicitForwardX11 || !hasTo || to.Std() != 10*time.Minute || !hasLoc || loc.String() != "/opt/X11/bin/xauth" {
+		t.Fatalf("4 项 X11 -o 选项解析失配: explicit=%v to=(%v,%v) loc=(%v,%v)", pOpts.ExplicitForwardX11, to, hasTo, loc, hasLoc)
+	}
+
+	pZero, err := sshfmt.ParseSSHArgs([]string{"-o", "ForwardX11Timeout=none", "node1"})
+	if err != nil {
+		t.Fatalf("ParseSSHArgs(ForwardX11Timeout=none) 失败: %v", err)
+	}
+	if zto, ok := pZero.CLIOptions.ForwardX11Timeout().Get(); !ok || zto.Std() != 0 {
+		t.Fatalf("ForwardX11Timeout=none 期望 0s，实际=(%v,%v)", zto, ok)
+	}
+
+	for _, bad := range [][]string{
+		{"-o", "ForwardX11Timeout=999h", "node1"},
+		{"-o", "ForwardX11Timeout=500ms", "node1"},
+		{"-o", "XAuthLocation=", "node1"},
+	} {
+		if _, err := sshfmt.ParseSSHArgs(bad); !errors.Is(err, clikit.ErrUsage) {
+			t.Fatalf("ParseSSHArgs(%v) 非法 X11 选项应报 ErrUsage，实际=%v", bad, err)
+		}
+	}
+
+	muxOn, err := sshfmt.ParseMuxArgs("start", []string{"-o", "ForwardX11=yes", "-o", "ForwardX11Trusted=yes", "web"})
+	if err != nil || !muxOn.ExplicitForwardX11 || !muxOn.CLIOpts.ForwardX11().OrElse(false) || !muxOn.CLIOpts.ForwardX11Trusted().OrElse(false) {
+		t.Fatalf("mux start -o ForwardX11=yes 解析失配: %+v err=%v", muxOn, err)
+	}
+	muxOff, err := sshfmt.ParseMuxArgs("start", []string{"-o", "ForwardX11=no", "web"})
+	if err != nil || muxOff.ExplicitForwardX11 {
+		t.Fatalf("mux start -o ForwardX11=no 不得标记 ExplicitForwardX11: %+v err=%v", muxOff, err)
+	}
+}

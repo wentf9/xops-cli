@@ -100,6 +100,7 @@ type MuxDaemonStartRequest struct {
 	Subsystem               string
 	NoCommand               bool
 	ExplicitForwardAgent    bool
+	ExplicitForwardX11      bool
 }
 
 type MuxDaemonRunner func(ctx context.Context, req MuxDaemonStartRequest) error
@@ -116,6 +117,7 @@ type DetachedMuxSpawnRequest struct {
 	NoCommand            bool
 	MasterOnly           bool
 	ExplicitForwardAgent bool
+	ExplicitForwardX11   bool
 	BatchMode            bool
 	VerboseLevel         uint8
 	Stdin                io.Reader

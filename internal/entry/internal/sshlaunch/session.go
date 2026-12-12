@@ -25,6 +25,7 @@ type ExplicitSessionInput struct {
 	Stderr                      io.Writer
 	RequestTTY                  engine.RequestTTYMode
 	ExplicitForwardAgent        bool
+	ExplicitForwardX11          bool
 	ExecutePostAuthLocalCommand bool
 	OnStarted                   func() error
 	PrivilegePolicy             algebraic.Option[inventory.PrivilegePolicy]
@@ -121,6 +122,7 @@ func RunExplicitSession(ctx context.Context, runner any, in ExplicitSessionInput
 		EscapeChar:                  in.RemoteCall.CLIOptions.EscapeChar(),
 		EscapeHelpText:              escHelp,
 		ExplicitForwardAgent:        in.ExplicitForwardAgent,
+		ExplicitForwardX11:          in.ExplicitForwardX11,
 		RememberMode:                in.RemoteCall.RememberMode,
 		RememberAllowNonInteractive: in.RemoteCall.RememberAllowNonInteractive,
 		RememberAlias:               in.RemoteCall.RememberAlias,
@@ -144,6 +146,7 @@ func buildExplicitSessionRequest(in ExplicitSessionInput, escHelp string) engine
 		RequestTTY:                  in.RequestTTY,
 		EscapeHelpText:              escHelp,
 		ExplicitForwardAgent:        in.ExplicitForwardAgent,
+		ExplicitForwardX11:          in.ExplicitForwardX11,
 		ExecutePostAuthLocalCommand: in.ExecutePostAuthLocalCommand,
 		OnStarted:                   in.OnStarted,
 		PrivilegePolicy:             in.PrivilegePolicy,

@@ -1,6 +1,6 @@
 # SSH、隧道与多路复用
 
-XOps 沿用 OpenSSH `ssh(1)` 的命令行用法，支持 52 项 OpenSSH 选项的 4 层配置解析、统一连接池以及跨平台 ControlMaster 连接复用，覆盖交互式登录、单条远端命令与端口/SOCKS5/TUN 隧道转发。
+XOps 沿用 OpenSSH `ssh(1)` 的命令行用法，支持 56 项 OpenSSH 选项的 4 层配置解析、统一连接池以及跨平台 ControlMaster 连接复用，覆盖交互式登录、单条远端命令与端口/SOCKS5/TUN 隧道转发。
 
 ### 命令选择
 
@@ -21,11 +21,15 @@ xops ssh -p 2222 -l deploy -i ~/.ssh/id_ed25519 192.0.2.10
 xops ssh web-01 -vvv
 xops ssh --proxy-jump bastion1,bastion2 --port 2222 deploy@192.0.2.10
 
-# 覆盖 OpenSSH 选项（52 项）与自定义 DNS
+# 覆盖 OpenSSH 选项（56 项）与自定义 DNS
 xops ssh -o ConnectTimeout=10 --option ServerAliveInterval=30 web-01
 xops ssh --dns-server tls://1.1.1.1:853#cloudflare-dns.com web-01
 
-# 预览最终生效的 52 项配置（不建连）或作 ProxyCommand stdio 转发
+# X11 转发（-X 非信任严格不降级，-Y 信任模式，-x 显式禁用）
+xops ssh -X web-01 xclock
+xops ssh -Y web-01 xeyes
+
+# 预览最终生效的 56 项配置（不建连）或作 ProxyCommand stdio 转发
 xops ssh web-01 -G --json
 xops ssh -W %h:%p bastion
 
@@ -47,8 +51,9 @@ xops ssh web-01 --json uname -a
 | `-p` / `--port <port>`、`-l` / `--user <user>` | 覆写远端端口 / 登录用户名 |
 | `-i` / `--identity` / `--identity-file <file>` | 指定私钥文件（可重复；自动发现 `<key>-cert.pub`；未入库加密私钥交互提示口令） |
 | `-J` / `--jump` / `--proxy-jump <hops>` | 单级或多级跳板链（逗号分隔，如 `jump1,jump2`） |
-| `-o` / `--option <Key=Value>` | OpenSSH 选项覆盖（可重复，支持全部 52 项选项） |
+| `-o` / `--option <Key=Value>` | OpenSSH 选项覆盖（可重复，支持全部 56 项选项） |
 | `-A` / `-a` | 启用 / 显式禁用 SSH Agent 转发（也可用 `-o ForwardAgent=<path>` 指定自定义 Agent 套接字） |
+| `-X` / `-Y` / `-x` | 启用 X11 转发（默认非信任，经 `xauth generate ... untrusted` 且严格不降级）/ 启用信任 X11 转发（`ForwardX11Trusted=yes`）/ 显式禁用 X11 转发 |
 | `-g` / `-n` / `-c` / `--cipher <ciphers>` | 允许非回环端口转发 / 将 stdin 重定向到空设备 / 指定加密算法列表 |
 | `-4` / `--ipv4`、`-6` / `--ipv6` | 强制仅使用 IPv4 或 IPv6（长别名不可带 `=value`） |
 | `-t` / `-tt` / `-T` | 请求 PTY / 即使本地无 TTY 也强制分配 PTY / 禁用 PTY |
@@ -60,7 +65,7 @@ xops ssh web-01 --json uname -a
 | `-S` / `--control-path` / `--socket <ctl_path>` | 指定 ControlMaster 套接字路径（传 `none` 禁用；控制命令按字面路径直连，不展开 `~`/`%C`） |
 | `-O <ctl_cmd>` | 控制活跃主控：`check` \| `forward` \| `cancel` \| `exit` \| `stop` \| `proxy` \| `conninfo` \| `channels` |
 | `-N` / `-f` | 不执行远端命令 / 认证后跨进程脱离后台运行（四平台通用） |
-| `-G` | 打印目标生效的 52 项配置并退出（不建连，支持 `--json`） |
+| `-G` | 打印目标生效的 56 项配置并退出（不建连，支持 `--json`） |
 | `-v` / `--verbose`（`-vv`/`-vvv`）、`-q` / `--quiet` | 向 `stderr` 输出分级脱敏诊断日志 / 静默模式（不污染 `stdout` 或 `--json`） |
 | `--tun-mode <mode>` | `-w` 隧道模式：L3 `point_to_point`（默认）；L2 `ethernet` 当前返回 `unsupported` |
 | `--priv` / `--sudo` / `--su` / `--doas` / `--privilege <method>` | 显式启用提权（见下文；另支持 `--privilege-user`、`--privilege-non-interactive`、`--privilege-prompt-pattern`、`--privilege-timeout`、`--password-ref`、`--prompt-password`） |
@@ -114,7 +119,14 @@ xops ssh --no-remember deploy@192.0.2.50
 
 ### 关键运行时边界
 
-完整 52 项 OpenSSH 选项与 4 层优先级（`CLI > Node > Profiles > Global > 默认`）见 [配置参考](../reference/config)。以下边界值得留意：
+完整 56 项 OpenSSH 选项与 4 层优先级（`CLI > Node > Profiles > Global > 默认`）见 [配置参考](../reference/config)。以下边界值得留意：
+
+- **X11 转发（`-X` / `-Y` / `-x`，RFC 4254 §6.3）**：
+  - **伪 Cookie 欺骗保护**：每个会话都会生成独立的随机 16 字节伪 Cookie 发给远端 `sshd`（绝不暴露本机真实 Cookie）；入站 `x11` 通道经常数时间校验并核对 `ForwardX11Timeout`（默认 `20m`，上限 `596h`）后，才在转发至本地 X Server 时替换为受内存保护并即用即擦的真实 Cookie。
+  - **非信任模式（`-X`）严格不降级**：默认 `ForwardX11Trusted=no` 必须经本机 `xauth generate ... untrusted` 生成受限 Cookie。若本机缺少 `xauth` 或 X Server 不支持 `SECURITY` 扩展（如部分 Xwayland/Windows 环境），绝不静默降级为 trusted，而是明确报错并提示信任远端时改用 `-Y` / `ForwardX11Trusted=yes`。
+  - **信任模式（`-Y`）风险提升**：启用 `ForwardX11Trusted=yes` 会将操作风险提升至 `dangerous`（自动归一 `ForwardX11Timeout` 为不限时），审计日志中对 `$DISPLAY` 以 `sha256:` 哈希脱敏记录。
+  - **显式请求严格失败关闭**：CLI 显式指定 `-X`、`-Y` 或 `-o ForwardX11=yes` 时，若 `$DISPLAY` 缺失/非法、`xauth` 准备失败或远端 `sshd` 拒绝 `x11-req`，立即中止会话并返回非零退出码；仅配置文件继承 `forward_x11: true` 时按告警降级/继续会话处理。
+  - **安全隔离边界**：中间跳（`ProxyJump`）与子系统（`-s`）强制剥离 X11；`--policy strict_agent`、MCP 服务端（独立于按需开启的 MCP `gui` 工具）与 Playbook v2 / 批量自动化中物理禁止并自动裁剪继承配置；连接池摘要严格隔离 `disabled / untrusted / trusted` 三档。
 
 - **默认超时与保活**：`ConnectTimeout` 默认 `15s`（交互提示期间暂停计时；CLI 可传 `-o ConnectTimeout=0` 或 `none` 关闭，YAML 中用 `0s`）。`ServerAliveInterval` 默认 `30s`、`ServerAliveCountMax` 默认 `3`（90 秒死链探测，`-o ServerAliveInterval=0` 可关闭）。
 - **后台脱离（`-f` / `ForkAfterAuthentication` / `ControlPersist`）**：Linux、macOS、Windows 和 FreeBSD 均支持认证后独立进程后台运行。若离线凭据库处于锁定状态，会先保持交互完成解锁后再脱离后台。
@@ -186,9 +198,12 @@ xops mux exit -S /tmp/xops-mux-web01.sock web-01
 - **后台与前台运行**：`xops mux start -f` 与 `xops mux start --daemon` 等价，均在认证完成后脱离到后台运行。若由 systemd 或容器进程管理器前台托管，直接运行 `xops mux start <target>`（不带 `-f`/`--daemon`）。
 - **套接字安全与路径长度上限**：控制套接字强制仅属主权限（Unix `0600` + 对端进程凭证校验；Windows 原生 `AF_UNIX` + 仅当前用户 ACL），并自动探测清理异常崩溃残留的死套接字。路径长度受系统上限约束：Linux 与 Windows 为 **107 字节**，macOS 与 FreeBSD 为 **103 字节**。
 - **与原生 `/usr/bin/ssh` 双向互操作（Unix）**：
-  - **出站（`xops` 复用原生 OpenSSH Master）**：可直接复用 `/usr/bin/ssh -M` 套接字执行命令、PTY（含窗口缩放）、`-W` 转发、SFTP 及 `-O check/forward/cancel/stop/exit`。XOps 扩展的 `conninfo`/`channels` 及自定义路径 `ForwardAgent` 对原生 Master 返回 `unsupported`。
-  - **入站（原生 `/usr/bin/ssh` 复用 `xops` Master）**：在 CLI `direct_operator` 策略下可复用执行会话与 `-W` 转发，每条入站会话均经过 `blocked_patterns` 校验与审计记录。X11 转发被拒绝；`strict_*` 与 MCP 模式下禁用入站复用。
-- **`ForwardAgent` 复用隔离**：未开启 Agent 转发的主控拒绝转发请求；开启默认 `-A` 的主控拒绝自定义 Agent 路径；绑定自定义路径的主控仅接受 `-a` 或完全相同的路径。在 `ControlMaster=auto`/`autoask` 下，不兼容的请求会自动回退直连。
+  - **出站（`xops` 复用原生 OpenSSH Master）**：可直接复用 `/usr/bin/ssh -M` 套接字执行命令、PTY（含窗口缩放）、X11 转发（默认 `XAuthLocation` 透传 `WantX11`；自定义 `XAuthLocation` 返回 `unsupported` 并在 `auto`/`autoask` 下自动回落直连）、`-W` 转发、SFTP 及 `-O check/forward/cancel/stop/exit`。XOps 扩展的 `conninfo`/`channels` 及自定义路径 `ForwardAgent` 对原生 Master 返回 `unsupported`。
+  - **入站（原生 `/usr/bin/ssh` 复用 `xops` Master）**：在 CLI `direct_operator` 策略下可复用执行会话与 `-W` 转发，每条入站会话均经过 `blocked_patterns` 校验与审计记录。入站原生 `/usr/bin/ssh -X` 的 X11 转发保持拒绝；`strict_*` 与 MCP 模式下禁用入站复用。
+- **`ForwardAgent` 与 `ForwardX11` 复用隔离**：
+  - 未开启 Agent 转发的主控拒绝转发请求；开启默认 `-A` 的主控拒绝自定义 Agent 路径；绑定自定义路径的主控仅接受 `-a` 或完全相同的路径。
+  - `xops` 主控通过能力协商声明 X11 信任上限（`disabled` / `untrusted` / `trusted`）：未开启 X11 的主控拒绝 X11 请求，非信任主控拒绝 `-Y` 信任乘客，仅开启信任的主控可同时承接 `-X` 与 `-Y` 乘客（由各乘客按自身 `$DISPLAY` 独立准备 Cookie）。
+  - 在 `ControlMaster=auto`/`autoask` 下，不兼容的 `ForwardAgent` 或 `ForwardX11` 请求均会自动回退直连；显式 `-S` 或 `ControlMaster=yes` 直接失败关闭。
 - **字面 `-S` 与配置模板路径**：控制命令显式传入 `-S` 时按字面路径连接，不展开 `~` 或 `%C`。如需自动展开 `~` 与 `%C`/`%h`/`%p`/`%r`，请在 `config.yaml` 的 `options.control.path` 中配置模板（如 `"~/.xops/mux-%C"`）并在控制命令中省略 `-S`。
 - **OpenSSH 规范英文与双语输出**：`xops ssh -O` 始终输出 OpenSSH 兼容的规范英文回执，便于现有脚本解析；`xops mux` 子命令支持 `--lang zh|en` 双语输出与 `--json`。
 

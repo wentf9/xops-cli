@@ -22,7 +22,7 @@ hero:
       link: /en/guide/migration
 features:
   - title: OpenSSH Compatibility, Tunnels & Multiplexing
-    details: Supports familiar OpenSSH flags, readable long aliases, all 52 options, and custom DNS; includes local/remote/SOCKS5/Unix/TUN tunnels, background ControlMaster multiplexing, and native /usr/bin/ssh interop. Privilege escalation is always explicit.
+    details: Supports familiar OpenSSH flags, readable long aliases, all 56 options (including X11 forwarding), and custom DNS; includes local/remote/SOCKS5/Unix/TUN tunnels, background ControlMaster multiplexing, and native /usr/bin/ssh interop. Privilege escalation is always explicit.
   - title: Zero-Plaintext Multi-Backend Vault
     details: Plaintext passwords are disallowed in configs and CLI flags. Uses the native OS keychain on desktops, falls back to the built-in offline AEAD vault (passphrase or key-file unlock) on headless hosts, and supports external credential helpers.
   - title: Fleet Execution, Transfers, Playbooks & TUI

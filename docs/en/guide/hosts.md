@@ -247,16 +247,16 @@ web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
 web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
 ```
 
-## 6. Precedence for All 52 OpenSSH Options
+## 6. Precedence for All 56 OpenSSH Options
 
-Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, all **52 OpenSSH options** resolve via a unified **4-layer precedence** (first explicit value wins; see [Config Reference](../reference/config) for every option):
+Across `ssh`, `exec`, `scp`, `sftp`, `tunnel`, `mux`, and `hosts resolve`, all **56 OpenSSH options** resolve via a unified **4-layer precedence** (first explicit value wins; see [Config Reference](../reference/config) for every option):
 
 ```text
-1. CLI flags (-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -g, -n, -e, -s, -W)
+1. CLI flags (-p/--port, -l/--user, -i/--identity/--identity-file, -J/--jump/--proxy-jump, -o/--option, -c/--cipher, -4/--ipv4, -6/--ipv6, -S/--control-path/--socket, -M, -A, -a, -X, -Y, -x, -g, -n, -e, -s, -W)
    > 2. Managed node options (inventory.nodes.<id>.options; empty for ad_hoc)
       > 3. Profile options (ordered Node profiles; matched adhoc_rules profile for CLI leaf-hop ad_hoc; empty in MCP)
          > 4. Global options (top-level options in config.yaml)
-            > Built-in secure defaults (ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, PermitLocalCommand=no)
+            > Built-in secure defaults (ControlMaster=no, StrictHostKeyChecking=ask, ForwardAgent=no, ForwardX11=no, PermitLocalCommand=no)
 ```
 
 - Short hostname expansion and split-horizon DNS live under top-level **`dns:`** (`servers`, `routes`, `search_domains`) or `--dns-server` / `XOPS_DNS_SERVERS` instead of OpenSSH `Canonicalize*`.

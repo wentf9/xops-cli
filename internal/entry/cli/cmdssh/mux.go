@@ -64,18 +64,19 @@ func runMuxStartBackground(ctx context.Context, rt *clikit.Runtime, parsed muxAr
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.Common)
 	initOpts.Quiet = parsed.Diag.Quiet
 	res, err := rt.Hooks.SpawnDetachedMux(ctx, clikit.DetachedMuxSpawnRequest{
-		InitOptions:  initOpts,
-		Locale:       rt.EffectiveLocale(),
-		TargetSpec:   parsed.Target,
-		CLIOptions:   parsed.CLIOpts,
-		Forwards:     parsed.Forwards,
-		SocketPath:   sockOpt,
-		NoCommand:    true,
-		BatchMode:    parsed.CLIOpts.BatchMode().OrElse(false),
-		VerboseLevel: parsed.Diag.Verbosity,
-		Stdin:        rt.Stdin,
-		Stdout:       rt.Stdout,
-		Stderr:       rt.Stderr,
+		InitOptions:        initOpts,
+		Locale:             rt.EffectiveLocale(),
+		TargetSpec:         parsed.Target,
+		CLIOptions:         parsed.CLIOpts,
+		Forwards:           parsed.Forwards,
+		SocketPath:         sockOpt,
+		NoCommand:          true,
+		ExplicitForwardX11: parsed.ExplicitForwardX11,
+		BatchMode:          parsed.CLIOpts.BatchMode().OrElse(false),
+		VerboseLevel:       parsed.Diag.Verbosity,
+		Stdin:              rt.Stdin,
+		Stdout:             rt.Stdout,
+		Stderr:             rt.Stderr,
 	})
 	if err != nil {
 		return sshfmt.FailMuxError(rt, jsonOut, parsed.Target, err)
@@ -107,6 +108,7 @@ func runMuxDaemon(ctx context.Context, rt *clikit.Runtime, parsed muxArgs, jsonO
 		SocketPath:              sockOpt,
 		DetachedHandshakeSocket: parsed.DetachedHandshake,
 		NoCommand:               true,
+		ExplicitForwardX11:      parsed.ExplicitForwardX11,
 		Stdin:                   rt.Stdin,
 		Stdout:                  rt.Stdout,
 		Stderr:                  rt.Stderr,
@@ -171,6 +173,7 @@ func runMuxStartForeground(ctx context.Context, rt *clikit.Runtime, clients clik
 	launchRC := sshlaunch.BuildPreResolvedRemoteCall(resolved, parsed.Target, parsed.CLIOpts, rc.CallOptions)
 	cm, err := sshlaunch.StartControlMaster(ctx, client, engine.ControlMasterRequest{
 		RemoteCall:         launchRC,
+		ExplicitForwardX11: parsed.ExplicitForwardX11,
 		ForwardBindOptions: bindOpts,
 	})
 	if err != nil {

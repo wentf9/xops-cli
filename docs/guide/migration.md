@@ -124,7 +124,7 @@ xops playbook validate ./deploy.v2.yaml
 
 ## 4. 6 类残余不兼容项处理规则
 
-当前版本的 XOps 原生支持全部 **52 项** OpenSSH 选项（含自定义路径 `ForwardAgent`，按原样直接迁移）；旧版 5 项 `canonicalize_*` 选项已收敛至顶层 `dns.search_domains`，迁移时仅作为非阻断告警提示。对于无法 1:1 映射的 **6 类**残余不兼容项，`xops-migrate` 按如下规则处理：
+当前版本的 XOps 原生支持全部 **56 项** OpenSSH 选项（旧版可映射的 52 项含自定义路径 `ForwardAgent` 均按原样直接迁移）；旧版 5 项 `canonicalize_*` 选项已收敛至顶层 `dns.search_domains`，迁移时仅作为非阻断告警提示。对于无法 1:1 映射的 **6 类**残余不兼容项，`xops-migrate` 按如下规则处理：
 
 | # | 不兼容项 | 交互式终端向导 | 非交互 / CI 模式 |
 | :---: | --- | --- | --- |
@@ -143,7 +143,7 @@ xops playbook validate ./deploy.v2.yaml
 2. **独立生成新的 `vault.key`**：
    - 当旧离线库使用 `unlock: key-file` 时，迁移后的 `offline_aead` 库（`unlock: key_file`）会生成独立的新 32 字节随机 `~/.xops/vault.key`（仅属主可读），绝不复用旧 `credentials.key`。
 3. **写盘前全量校验 + 失败自动回滚**：
-   - `plan` 与 `apply` 在写入前都会完整校验目标 `version: 2` 配置与拓扑（跳板环路、52 项选项、安全护栏、MCP 沙箱隔离与私钥权限），任一校验失败直接零写入退出。
+   - `plan` 与 `apply` 在写入前都会完整校验目标 `version: 2` 配置与拓扑（跳板环路、56 项选项、安全护栏、MCP 沙箱隔离与私钥权限），任一校验失败直接零写入退出。
    - 迁移按“凭据写入并回读核验 → 原子写出 `config.yaml`（`0600`）→ 从磁盘重新加载新配置并自检凭据库”依次执行；任一步失败均自动恢复暂存备份（或清理新建文件以便无需 `--overwrite` 直接重试），不会留下半成品配置。
 4. **环境变量统一为 `XOPS_HOME`**：
    - 旧版 `XOPS_CONFIG_DIR`、`XOPS_CONFIG_PATH`、`XOPS_CREDENTIAL_DIR`、`XOPS_KEY_PATH`、`XOPS_JOURNAL_DIR` 在新版中统一收敛为 **`XOPS_HOME`**。迁移报告会检测当前环境中的旧变量并提示清理。

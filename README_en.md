@@ -25,7 +25,7 @@
 
 **XOps** is a pure-Go, single-binary SSH/SFTP tool for Linux, macOS, Windows, and FreeBSD. Nothing needs to be installed on remote hosts.
 
-- Compatible with common OpenSSH flags (`-p`, `-i`, `-J`, `-o`, and all 52 OpenSSH options) and ControlMaster multiplexing; imports and syncs existing `~/.ssh/config` or CSV inventories offline.
+- Compatible with common OpenSSH flags (`-p`, `-i`, `-J`, `-X`/`-Y`, `-o`, and all 56 OpenSSH options) and ControlMaster multiplexing; imports and syncs existing `~/.ssh/config` or CSV inventories offline.
 - Covers interactive SSH, concurrent batch execution (including Windows PowerShell), parallel resumable SCP, an interactive SFTP shell, port/SOCKS5/TUN tunnels, declarative Playbooks, and a terminal workbench (`xops tui`).
 - Disallows plaintext passwords in config files and CLI flags; uses your OS keychain on desktops (macOS Keychain, Windows Credential Manager, Linux Secret Service), falls back to a built-in offline AEAD vault on headless hosts, and supports external credential helpers.
 - Includes a sandboxed MCP server (`stdio` and Streamable HTTP) with directory confinement, read-only vault access, human approval for risky actions (fail-closed when unsupported), and local audit logging.

@@ -8,7 +8,7 @@ Starting with `v0.17.0`, XOps uses a strictly validated **`version: 2`** YAML co
 
 ### Quick Section Jump
 
-[`version` & `revision`](#version-and-revision) · [`vault`](#vault) · [`policy`](#policy) · [`execution`](#execution-top-level-global-default-execution-profile) · [`mcp`](#mcp-persistent-mcp-server-configuration) · [`dns`](#dns-top-level-unified-custom-dns-configuration) · [`adhoc_rules`](#adhoc-rules-top-level-read-only-ad-hoc-auto-routing-rules) · [`options`](#options-global-profile-node-—-52-openssh-options) · [`inventory`](#inventory-graph-entity-highlights)
+[`version` & `revision`](#version-and-revision) · [`vault`](#vault) · [`policy`](#policy) · [`execution`](#execution-top-level-global-default-execution-profile) · [`mcp`](#mcp-persistent-mcp-server-configuration) · [`dns`](#dns-top-level-unified-custom-dns-configuration) · [`adhoc_rules`](#adhoc-rules-top-level-read-only-ad-hoc-auto-routing-rules) · [`options`](#options-global-profile-node-—-56-openssh-options) · [`inventory`](#inventory-graph-entity-highlights)
 
 ## 1. Minimal Configuration (~15 lines)
 
@@ -153,7 +153,7 @@ adhoc_rules:
       - "prod.internal"
     profile: prod-bastion
 
-# Top-level Global OpenSSH option layer (all 52 supported options)
+# Top-level Global OpenSSH option layer (all 56 supported options)
 options:
   address_family: any             # any | inet | inet6
   connect_timeout: 15s            # Default 15s; set 0s to disable (none is CLI-only)
@@ -172,6 +172,10 @@ options:
     - keyboard-interactive
     - password
   forward_agent: false            # bool (false|true) or string ("no"|"yes"|"$SSH_AUTH_SOCK"|"/path/to/agent.sock")
+  forward_x11: false              # bool; disabled by default (CLI: -X/-Y/-x)
+  forward_x11_trusted: false      # bool; default false (enabling elevates risk to dangerous and disables timeout)
+  forward_x11_timeout: 20m        # whole-second duration (default 20m, max 596h; set 0s or none to disable)
+  # xauth_location: /usr/bin/xauth # optional custom xauth binary path (auto-detected when omitted)
   gateway_ports: no               # no | yes | clientspecified
   exit_on_forward_failure: false
   clear_all_forwardings: false
@@ -404,7 +408,7 @@ Runtime precedence: `--dns-server > XOPS_DNS_SERVERS > config.yaml dns > system 
 - Applies only to explicit CLI leaf-hop ad-hoc targets when `-o HostName` is unset; managed nodes and intermediate jump hops are immune, and MCP permanently disables `adhoc_rules` (forbidding `allow_mcp`).
 - `strict_agent` and MCP forbid editing referenced profiles; CLI `xops hosts profile delete <id>` (and MCP `nodes` `delete_profile`) refuses to delete referenced profiles.
 
-### `options` (Global / Profile / Node — 52 OpenSSH Options)
+### `options` (Global / Profile / Node — 56 OpenSSH Options)
 
 > The 5 legacy `canonicalize_*` keys have been removed in favor of top-level `dns:` and fail validation on load.
 
@@ -412,10 +416,10 @@ Runtime precedence: `--dns-server > XOPS_DNS_SERVERS > config.yaml dns > system 
 - **Proxy & mux (5)**: `proxy` (`{ kind: unset|disabled|jump|command, hops?, command?, scope?: all|jump_only }` for `ProxyJump`/`ProxyCommand`), `control` (`master`, `path`, `literal_path`, `persist` for `ControlMaster`/`ControlPath`/`ControlPersist`)
 - **Algorithms (4)**: `ciphers`, `macs`, `kex_algorithms`, `host_key_algorithms` (`{ op: exact|append|remove|prepend|unset, tokens: [...] }`)
 - **Auth & host trust (15)**: `identity_files`, `certificate_files` (`{ state: set|disabled|unset, items: [...], terminated?: bool }`), `identity_agent`, `pubkey_authentication`, `password_authentication`, `kbd_interactive_authentication`, `identities_only`, `preferred_authentications`, `batch_mode`, `strict_host_key_checking`, `user_known_hosts_files`, `global_known_hosts_files` (`{ state, items }`), `hash_known_hosts`, `verify_host_key_dns` (`no|yes|ask`), `forward_agent` (`bool | string`: `false`/`true` or custom agent socket path)
-- **Forwards & tunnels (10)**: `local_forwards`, `remote_forwards`, `dynamic_forwards`, `gateway_ports` (`no|yes|clientspecified`), `exit_on_forward_failure`, `clear_all_forwardings`, `stream_local_bind_unlink`, `stream_local_bind_mask` (e.g. `"0177"`), `tunnel` (`no|point-to-point|ethernet|yes`), `tunnel_device` (e.g. `"any:any"`)
+- **Forwards & tunnels (14)**: `forward_x11` (default `false`), `forward_x11_trusted` (default `false`; elevates session risk to `dangerous`), `forward_x11_timeout` (default `20m`, whole-second duration string up to `596h`; set `0s` or `none` to disable), `xauth_location` (optional absolute path, `~/...`, or command name; auto-detected when omitted), `local_forwards`, `remote_forwards`, `dynamic_forwards`, `gateway_ports` (`no|yes|clientspecified`), `exit_on_forward_failure`, `clear_all_forwardings`, `stream_local_bind_unlink`, `stream_local_bind_mask` (e.g. `"0177"`), `tunnel` (`no|point-to-point|ethernet|yes`), `tunnel_device` (e.g. `"any:any"`)
 - **Session & terminal (10)**: `request_tty` (`no|yes|force|auto`), `send_env` (`{ clear: [...], added: [...] }`), `set_env` (`[{ name, value }]`), `remote_command`, `escape_char`, `session_type` (`default|none|subsystem`), `stdin_null`, `fork_after_authentication`, `permit_local_command`, `local_command`
 
-> **Scope & Platform Notes**: 4-layer precedence is `CLI > Node options > Profile options > Global options > Built-in defaults`. `nodes.<id>.options` and `profiles.<id>.options` forbid `hostname`/`port`/`user`/`proxy` (47 options allowed at node/profile level). `tunnel: ethernet` and non-owner Windows `stream_local_bind_mask` values return `unsupported`.
+> **Scope & Platform Notes**: 4-layer precedence is `CLI > Node options > Profile options > Global options > Built-in defaults`. `nodes.<id>.options` and `profiles.<id>.options` forbid `hostname`/`port`/`user`/`proxy` (51 options allowed at node/profile level). `tunnel: ethernet` and non-owner Windows `stream_local_bind_mask` values return `unsupported`.
 
 ### `inventory` (Graph Entity Highlights)
 

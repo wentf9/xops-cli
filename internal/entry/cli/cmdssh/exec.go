@@ -143,6 +143,7 @@ func runPlainSingleExec(
 		Stdout:                      ec.stdout,
 		Stderr:                      ec.stderr,
 		RequestTTY:                  ec.parsed.RequestTTY,
+		ExplicitForwardX11:          ec.parsed.CLIOpts.ForwardX11().OrElse(false),
 		RememberMode:                remCall.Mode,
 		RememberAllowNonInteractive: remCall.AllowNonInteractive,
 		RememberAlias:               remCall.Alias,

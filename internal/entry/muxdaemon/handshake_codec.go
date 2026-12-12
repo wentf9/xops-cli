@@ -34,6 +34,7 @@ type HandshakeSpec struct {
 	NoCommand            bool                 `json:"no_command,omitzero"`
 	MasterOnly           bool                 `json:"master_only,omitzero"`
 	ExplicitForwardAgent bool                 `json:"explicit_forward_agent,omitzero"`
+	ExplicitForwardX11   bool                 `json:"explicit_forward_x11,omitzero"`
 	InteractiveDetach    bool                 `json:"interactive_detach,omitzero"`
 	VerboseLevel         uint8                `json:"verbose_level,omitzero"`
 	Quiet                bool                 `json:"quiet,omitzero"`

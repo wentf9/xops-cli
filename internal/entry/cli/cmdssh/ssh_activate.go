@@ -104,7 +104,7 @@ func maybeAutoSpawnControlMaster(
 	if _, err := rt.Hooks.SpawnDetachedMux(ctx, clikit.DetachedMuxSpawnRequest{
 		InitOptions: initOpts, Locale: rt.EffectiveLocale(), TargetSpec: parsed.TargetSpec,
 		CLIOptions: parsed.CLIOptions, SocketPath: sockOpt, NoCommand: true, MasterOnly: true,
-		ExplicitForwardAgent: parsed.ExplicitForwardAgent, BatchMode: launch.policy.BatchMode(),
+		ExplicitForwardAgent: parsed.ExplicitForwardAgent, ExplicitForwardX11: parsed.ExplicitForwardX11, BatchMode: launch.policy.BatchMode(),
 		VerboseLevel: parsed.Diag.Verbosity, Stdin: rt.Stdin, Stdout: rt.Stdout, Stderr: rt.Stderr,
 	}); err != nil {
 		return false, err
@@ -125,6 +125,7 @@ func startSSHMasterAndForwards(
 		cm, err := sshlaunch.StartControlMaster(ctx, mux, engine.ControlMasterRequest{
 			RemoteCall:           launch.rc,
 			ExplicitForwardAgent: parsed.ExplicitForwardAgent,
+			ExplicitForwardX11:   parsed.ExplicitForwardX11,
 			ForwardBindOptions:   launch.bindOpts,
 		})
 		if err != nil {

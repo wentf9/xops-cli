@@ -23,14 +23,16 @@ func TestHandshakeCodec_RoundTripAndLimits(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	spec := muxdaemon.HandshakeSpec{
-		Version:           muxdaemon.HandshakeVersion,
-		TargetSpec:        "user@example.com:22",
-		PolicyProfile:     "strict_agent",
-		Locale:            "zh",
-		CommandArgs:       []string{"uname", "-a"},
-		NoCommand:         false,
-		InteractiveDetach: true,
-		VerboseLevel:      2,
+		Version:              muxdaemon.HandshakeVersion,
+		TargetSpec:           "user@example.com:22",
+		PolicyProfile:        "strict_agent",
+		Locale:               "zh",
+		CommandArgs:          []string{"uname", "-a"},
+		NoCommand:            false,
+		ExplicitForwardAgent: true,
+		ExplicitForwardX11:   true,
+		InteractiveDetach:    true,
+		VerboseLevel:         2,
 	}
 
 	payload, err := muxdaemon.MarshalHandshakeSpec(spec)
@@ -43,7 +45,8 @@ func TestHandshakeCodec_RoundTripAndLimits(t *testing.T) {
 		t.Fatalf("UnmarshalHandshakeSpec 失败: %v", err)
 	}
 	if decoded.Version != spec.Version || decoded.TargetSpec != spec.TargetSpec ||
-		!slices.Equal(decoded.CommandArgs, spec.CommandArgs) || decoded.VerboseLevel != 2 {
+		!slices.Equal(decoded.CommandArgs, spec.CommandArgs) || decoded.VerboseLevel != 2 ||
+		!decoded.ExplicitForwardAgent || !decoded.ExplicitForwardX11 {
 		t.Fatalf("HandshakeSpec 往返失真: %+v", decoded)
 	}
 

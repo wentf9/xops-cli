@@ -61,6 +61,7 @@ func buildDetachedMuxPayload(req cli.DetachedMuxSpawnRequest, vaultLocked bool) 
 		NoCommand:            req.NoCommand,
 		MasterOnly:           req.MasterOnly,
 		ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ExplicitForwardX11:   req.ExplicitForwardX11,
 		InteractiveDetach:    interactive,
 		VerboseLevel:         req.VerboseLevel,
 		Quiet:                req.InitOptions.Quiet,

@@ -31,6 +31,7 @@ type SSHCommandArgs struct {
 	Background           bool
 	StdioForward         string
 	ExplicitForwardAgent bool
+	ExplicitForwardX11   bool
 	Subsystem            bool
 	DumpConfig           bool
 	Privilege            clikit.PrivilegeFlags
@@ -133,6 +134,15 @@ func (p *sshFlagParser) applySSHPolicyOccurrence(occ cliflag.Occurrence) (bool, 
 		return true, nil
 	case "no-forward-agent":
 		p.layer = p.layer.WithForwardAgent(false)
+		return true, nil
+	case "forward-x11":
+		p.layer = p.layer.WithForwardX11(true)
+		return true, nil
+	case "forward-x11-trusted":
+		p.layer = p.layer.WithForwardX11(true).WithForwardX11Trusted(true)
+		return true, nil
+	case "no-forward-x11":
+		p.layer = p.layer.WithForwardX11(false)
 		return true, nil
 	case "gateway-ports":
 		return true, clikit.ApplyOptionKV(&p.layer, "GatewayPorts", "yes", "-g")

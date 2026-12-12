@@ -38,6 +38,7 @@ func runMuxDaemonSubEntry(ctx context.Context, req cli.MuxDaemonStartRequest, ca
 		Subsystem:            req.Subsystem,
 		NoCommand:            req.NoCommand,
 		ExplicitForwardAgent: req.ExplicitForwardAgent,
+		ExplicitForwardX11:   req.ExplicitForwardX11,
 		Stdout:               req.Stdout,
 		Stderr:               req.Stderr,
 	})
