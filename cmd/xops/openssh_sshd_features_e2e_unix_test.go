@@ -289,6 +289,9 @@ Host 10.0.0.*
   User netops
   Port 2222
   ForwardAgent yes
+  ForwardX11 yes
+  ForwardX11Trusted no
+  ForwardX11Timeout 600
   IdentitiesOnly yes
   StrictHostKeyChecking yes
   ServerAliveInterval 15
@@ -312,6 +315,9 @@ inventory:
       identity: id-netops
       options:
         forward_agent: true
+        forward_x11: true
+        forward_x11_trusted: false
+        forward_x11_timeout: 600s
         identities_only: true
         strict_host_key_checking: "yes"
         server_alive_interval: 15s

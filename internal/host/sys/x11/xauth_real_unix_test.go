@@ -35,8 +35,13 @@ func TestUntrustedRealTempScriptProcessAndUnixSocketDial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Listen on a real Unix socket formatted like macOS XQuartz launchd path.
-	sockPath := filepath.Join(tmp, "org.xquartz:0")
+	// Use a short /tmp dir for the AF_UNIX listener to stay well under macOS/BSD 104-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "x11-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "org.xquartz:0")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("net.Listen(unix, %q): %v", sockPath, err)
