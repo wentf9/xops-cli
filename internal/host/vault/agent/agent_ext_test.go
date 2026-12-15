@@ -21,13 +21,22 @@ import (
 )
 
 type detClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	timers []*detTimer
+	mu       sync.Mutex
+	now      time.Time
+	timers   []*detTimer
+	resets   int
+	signalCh chan struct{}
 }
 
 func newDetClock(start time.Time) *detClock {
-	return &detClock{now: start}
+	return &detClock{now: start, signalCh: make(chan struct{}, 1)}
+}
+
+func (c *detClock) notifyLocked() {
+	select {
+	case c.signalCh <- struct{}{}:
+	default:
+	}
 }
 
 func (c *detClock) Now() time.Time {
@@ -56,6 +65,7 @@ func (c *detClock) NewTimer(d time.Duration) ports.Timer {
 		t.ch <- c.now
 	}
 	c.timers = append(c.timers, t)
+	c.notifyLocked()
 	return t
 }
 
@@ -119,6 +129,8 @@ func (t *detTimer) Reset(d time.Duration) bool {
 		default:
 		}
 	}
+	t.clk.resets++
+	t.clk.notifyLocked()
 	return was
 }
 
@@ -657,15 +669,18 @@ func testStartupGraceAutoShutdown(t *testing.T) {
 
 	waitUntilTimerRegistered(t, clk, 1)
 	clk.Advance(4 * time.Second)
+	waitUntilTimerResets(t, clk, 1)
 	select {
 	case <-emptyCh:
 		t.Fatal("启动宽限期内不应触发 OnEmpty")
 	default:
 	}
 	clk.Advance(time.Second)
+	graceTimer := time.NewTimer(5 * time.Second)
+	defer graceTimer.Stop()
 	select {
 	case <-emptyCh:
-	case <-time.After(time.Second):
+	case <-graceTimer.C:
 		t.Fatal("超过启动宽限期无条目时应触发 OnEmpty")
 	}
 	if err := n.Wait(); err != nil {
@@ -717,13 +732,16 @@ func testSweeperEvictsExpiredEntry(t *testing.T) {
 	waitUntilTimerRegistered(t, clk, 1)
 
 	clk.Advance(20 * time.Second)
+	waitUntilTimerResets(t, clk, 1)
 	if srv.EntryCount() != 1 {
 		t.Fatalf("未超期前不应清扫条目，实际=%d", srv.EntryCount())
 	}
 	clk.Advance(10 * time.Second)
+	expireTimer := time.NewTimer(5 * time.Second)
+	defer expireTimer.Stop()
 	select {
 	case <-emptyCh:
-	case <-time.After(time.Second):
+	case <-expireTimer.C:
 		t.Fatal("TTL 到期清扫后应触发 OnEmpty")
 	}
 	if srv.EntryCount() != 0 {
@@ -742,17 +760,35 @@ func testSweeperEvictsExpiredEntry(t *testing.T) {
 
 func waitUntilTimerRegistered(t *testing.T, clk *detClock, want int) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	waitUntilClockState(t, clk, 5*time.Second, func() bool {
+		return len(clk.timers) >= want
+	}, "等待 sweeper 注册定时器超时")
+}
+
+func waitUntilTimerResets(t *testing.T, clk *detClock, want int) {
+	t.Helper()
+	waitUntilClockState(t, clk, 5*time.Second, func() bool {
+		return clk.resets >= want
+	}, "等待 sweeper 完成首轮清扫并重置定时器超时")
+}
+
+func waitUntilClockState(t *testing.T, clk *detClock, timeout time.Duration, pred func() bool, msg string) {
+	t.Helper()
+	tm := time.NewTimer(timeout)
+	defer tm.Stop()
+	for {
 		clk.mu.Lock()
-		n := len(clk.timers)
+		ok := pred()
 		clk.mu.Unlock()
-		if n >= want {
+		if ok {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		select {
+		case <-clk.signalCh:
+		case <-tm.C:
+			t.Fatal(msg)
+		}
 	}
-	t.Fatalf("等待 sweeper 注册定时器超时")
 }
 
 func TestAgent_StoreRetryOnTransientNotFoundAndConcurrentAccess(t *testing.T) {
