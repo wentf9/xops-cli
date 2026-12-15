@@ -144,6 +144,11 @@ func (s *MCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Writer)
 	return runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeStdio(ctx, in, out) })
 }
 
+func (s *MCPServer) ListenHTTP(ctx context.Context, addr string) (net.Listener, error) {
+	ln, err := runChildVal(s != nil && s.valid, ErrMCPServerNotInitialized, func() (net.Listener, error) { return s.inner.ListenHTTP(ctx, addr) })
+	return ln, engineutil.MapMCPError(err)
+}
+
 func (s *MCPServer) ServeHTTPListener(ctx context.Context, ln net.Listener) error {
 	return engineutil.MapMCPError(runChildErr(s != nil && s.valid, ErrMCPServerNotInitialized, func() error { return s.inner.ServeHTTPListener(ctx, ln) }))
 }

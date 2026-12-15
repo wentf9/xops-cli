@@ -184,6 +184,25 @@ func assertPublicURLAllowlistAndNonLoopbackListener(t *testing.T, ctx context.Co
 		if err := loopSrv.ListenAndServeHTTP(ctx, addr); !errors.Is(err, mcpruntime.ErrNonLoopbackAddress) {
 			t.Fatalf("ListenAndServeHTTP(%s) 无 TokenVerifier 期望 ErrNonLoopbackAddress，实际=%v", addr, err)
 		}
+		if ln, err := loopSrv.ListenHTTP(ctx, addr); !errors.Is(err, mcpruntime.ErrNonLoopbackAddress) || ln != nil {
+			if ln != nil {
+				_ = ln.Close()
+			}
+			t.Fatalf("ListenHTTP(%s) 无 TokenVerifier 期望 ErrNonLoopbackAddress，实际 ln=%v err=%v", addr, ln, err)
+		}
+	}
+	boundLn, err := loopSrv.ListenHTTP(ctx, "127.0.0.1:0")
+	requireNoErr(t, err, "ListenHTTP loopback")
+	if boundLn == nil || strings.HasSuffix(boundLn.Addr().String(), ":0") {
+		if boundLn != nil {
+			_ = boundLn.Close()
+		}
+		t.Fatalf("ListenHTTP(127.0.0.1:0) 应返回已分配端口的监听器，实际=%v", boundLn)
+	}
+	_ = boundLn.Close()
+	var nilSrv *mcpruntime.Server
+	if _, err := nilSrv.ListenHTTP(ctx, "127.0.0.1:0"); !errors.Is(err, mcpruntime.ErrServerNotInitialized) {
+		t.Fatalf("nil Server.ListenHTTP 期望 ErrServerNotInitialized，实际=%v", err)
 	}
 }
 

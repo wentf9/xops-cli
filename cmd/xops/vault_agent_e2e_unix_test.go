@@ -287,11 +287,10 @@ func assertMCPWireRuntimeIsolated(t *testing.T, iso vaultAgentTestEnv, refRaw st
 
 func assertMCPHTTPBinaryTokenRefIsolated(t *testing.T, binPath string, iso vaultAgentTestEnv, refRaw, enrolledSecret string) {
 	t.Helper()
-	listenAddr := reserveVaultAgentLoopbackAddr(t)
 	mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer mcpCancel()
 	cmd := exec.CommandContext(mcpCtx, binPath,
-		"mcp", "--transport", "http", "--listen", listenAddr, "--token-ref", refRaw,
+		"mcp", "--transport", "http", "--listen", "127.0.0.1:0", "--token-ref", refRaw,
 	)
 	cmd.Env = iso.env
 	errPipe, err := cmd.StderrPipe()
@@ -308,13 +307,17 @@ func assertMCPHTTPBinaryTokenRefIsolated(t *testing.T, binPath string, iso vault
 
 	errReader := bufio.NewReader(errPipe)
 	var stderrLines strings.Builder
-	ready := false
+	var listenAddr string
 	for {
 		line, readErr := errReader.ReadString('\n')
 		if line != "" {
 			stderrLines.WriteString(line)
-			if strings.Contains(line, "xops-mcp: ready transport=http") {
-				ready = true
+			addr, parseErr := parseMCPHTTPReadyAddr(line)
+			if parseErr != nil {
+				t.Fatalf("解析 xops mcp http 就绪地址失败: %v (stderr=%q)", parseErr, stderrLines.String())
+			}
+			if addr != "" {
+				listenAddr = addr
 				break
 			}
 		}
@@ -322,8 +325,8 @@ func assertMCPHTTPBinaryTokenRefIsolated(t *testing.T, binPath string, iso vault
 			break
 		}
 	}
-	if !ready {
-		t.Fatalf("xops mcp http 未就绪: stderr=%q", stderrLines.String())
+	if listenAddr == "" {
+		t.Fatalf("xops mcp http 未就绪或未报告真实监听端口: stderr=%q", stderrLines.String())
 	}
 
 	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"va-e2e","version":"1.0"}}}`
@@ -339,13 +342,33 @@ func assertMCPHTTPBinaryTokenRefIsolated(t *testing.T, binPath string, iso vault
 	defer httpClient.CloseIdleConnections()
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		t.Fatalf("POST /mcp 请求失败: %v", err)
+		t.Fatalf("POST /mcp 请求失败: %v (stderr=%q)", err, stderrLines.String())
 	}
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(bodyBytes), "auth_unavailable") {
 		t.Fatalf("CLI 代理已解锁时 MCP --token-ref 必须因离线库锁定返回 503 auth_unavailable，实际 status=%d body=%q", resp.StatusCode, string(bodyBytes))
 	}
+}
+
+func parseMCPHTTPReadyAddr(line string) (string, error) {
+	const prefix = "xops-mcp: ready transport=http ("
+	_, rest, ok := strings.Cut(line, prefix)
+	if !ok {
+		return "", nil
+	}
+	addr, _, ok := strings.Cut(rest, ")")
+	if !ok {
+		return "", fmt.Errorf("ready line missing closing paren: %q", line)
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return "", fmt.Errorf("invalid bound address %q: %w", addr, err)
+	}
+	if host == "" || port == "" || port == "0" {
+		return "", fmt.Errorf("expected non-zero bound host:port, got %q", addr)
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func buildVaultAgentTestBinary(t *testing.T) string {

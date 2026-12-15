@@ -19,10 +19,17 @@ import (
 
 const defaultShutdownTimeout = 5 * time.Second
 
+type httpListenerBinder interface {
+	ListenHTTP(ctx context.Context, addr string) (net.Listener, error)
+}
+
+var _ httpListenerBinder = (*engine.MCPServer)(nil)
+
 func Run(ctx context.Context, cfg Config) (retErr error) {
+	activeListener := cfg.Listener
 	defer func() {
-		if cfg.Listener != nil {
-			if lErr := cfg.Listener.Close(); lErr != nil && !errors.Is(lErr, net.ErrClosed) {
+		if activeListener != nil {
+			if lErr := activeListener.Close(); lErr != nil && !errors.Is(lErr, net.ErrClosed) {
 				retErr = errors.Join(retErr, lErr)
 			}
 		}
@@ -63,13 +70,28 @@ func Run(ctx context.Context, cfg Config) (retErr error) {
 	if err != nil {
 		return i18n.Wrap(err, i18n.KeyMCPPrepareFailed)
 	}
-	writePreparedSummary(cfg.Stderr, cfg.Transport, cfg.ListenAddr, cfg.Listener, cfg.ServerConfig.PublicURL, report)
+	activeListener, err = prepareActiveHTTPListener(ctx, cfg, srv)
+	if err != nil {
+		return normalizeServeError(ctx, err)
+	}
+	writePreparedSummary(cfg.Stderr, cfg.Transport, cfg.ListenAddr, activeListener, cfg.ServerConfig.PublicURL, report)
 	if cfg.OnPrepared != nil {
 		cfg.OnPrepared(report)
 	}
 
-	serveErr := serveSupervised(ctx, cfg, srv, closeServer)
+	serveErr := serveSupervised(ctx, cfg, activeListener, srv, closeServer)
 	return normalizeServeError(ctx, serveErr)
+}
+
+func prepareActiveHTTPListener(ctx context.Context, cfg Config, srv MCPServerContract) (net.Listener, error) {
+	if cfg.Transport != TransportHTTP || cfg.Listener != nil {
+		return cfg.Listener, nil
+	}
+	binder, ok := srv.(httpListenerBinder)
+	if !ok {
+		return nil, nil
+	}
+	return binder.ListenHTTP(ctx, strings.TrimSpace(cfg.ListenAddr))
 }
 
 func validateConfig(cfg Config) (ServerFactory, time.Duration, error) {
@@ -116,7 +138,7 @@ func validateTransportConfig(cfg Config) error {
 	}
 }
 
-func serveSupervised(ctx context.Context, cfg Config, srv MCPServerContract, closeServer func() error) error {
+func serveSupervised(ctx context.Context, cfg Config, activeListener net.Listener, srv MCPServerContract, closeServer func() error) error {
 	return conc.RunScoped(ctx, func(sCtx context.Context, n *conc.Nursery) error {
 		serveDone := make(chan struct{})
 		defer close(serveDone)
@@ -139,17 +161,17 @@ func serveSupervised(ctx context.Context, cfg Config, srv MCPServerContract, clo
 			return err
 		}
 
-		return runTransportLoop(sCtx, cfg, srv)
+		return runTransportLoop(sCtx, cfg, activeListener, srv)
 	})
 }
 
-func runTransportLoop(ctx context.Context, cfg Config, srv MCPServerContract) error {
+func runTransportLoop(ctx context.Context, cfg Config, activeListener net.Listener, srv MCPServerContract) error {
 	switch cfg.Transport {
 	case TransportStdio:
 		return srv.ServeStdio(ctx, cfg.Stdin, cfg.Stdout)
 	case TransportHTTP:
-		if cfg.Listener != nil {
-			return srv.ServeHTTPListener(ctx, cfg.Listener)
+		if activeListener != nil {
+			return srv.ServeHTTPListener(ctx, activeListener)
 		}
 		return srv.ListenAndServeHTTP(ctx, strings.TrimSpace(cfg.ListenAddr))
 	default:

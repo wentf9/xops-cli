@@ -48,17 +48,30 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func (s *Server) ListenAndServeHTTP(ctx context.Context, addr string) error {
-	if s == nil || !s.valid {
-		return ErrServerNotInitialized
+// ListenHTTP 校验绑定策略并预绑定 HTTP 监听套接字，确保就绪摘要仅在内核进入 LISTEN 状态后发出。
+func (s *Server) ListenHTTP(ctx context.Context, addr string) (net.Listener, error) {
+	if err := s.checkReady(ctx); err != nil {
+		return nil, err
 	}
 	if err := validateHTTPBindPolicy(addr, s.allowNonLoopbackHTTP, s.tokenVerifier != nil); err != nil {
-		return err
+		return nil, err
 	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("failed to listen on MCP HTTP address %s: %w", addr, err)
+		return nil, fmt.Errorf("failed to listen on MCP HTTP address %s: %w", addr, err)
+	}
+	if err := validateHTTPListenerPolicy(ln, s.allowNonLoopbackHTTP, s.tokenVerifier != nil); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return ln, nil
+}
+
+func (s *Server) ListenAndServeHTTP(ctx context.Context, addr string) error {
+	ln, err := s.ListenHTTP(ctx, addr)
+	if err != nil {
+		return err
 	}
 	return s.ServeHTTPListener(ctx, ln)
 }

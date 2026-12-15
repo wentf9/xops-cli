@@ -374,6 +374,139 @@ func TestRun_HTTPLoopbackAndListenAddrGracefulCancel(t *testing.T) {
 	}
 }
 
+type fakeBindingMCPServer struct {
+	*fakeMCPServer
+	bindCalls atomic.Int32
+	bindErr   error
+	boundAddr string
+}
+
+func (f *fakeBindingMCPServer) ListenHTTP(ctx context.Context, addr string) (net.Listener, error) {
+	f.bindCalls.Add(1)
+	if f.bindErr != nil {
+		return nil, f.bindErr
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.boundAddr = ln.Addr().String()
+	f.mu.Unlock()
+	return ln, nil
+}
+
+func TestRun_HTTPPrebindsListenerBeforeReadySummary(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Run("binds_before_ready_and_serves_first_request_without_retry", testHTTPPrebindsBeforeReady)
+	t.Run("bind_failure_suppresses_ready_summary_and_onprepared", testHTTPBindFailureSuppressesReady)
+}
+
+func testHTTPPrebindsBeforeReady(t *testing.T) {
+	srv := &fakeBindingMCPServer{fakeMCPServer: newFakeMCPServer()}
+	var stderrMu sync.Mutex
+	var stderr bytes.Buffer
+	ready := make(chan string, 1)
+	runCtx, cancel := context.WithCancel(context.Background())
+	var runErr error
+
+	err := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			runErr = mcpcmd.Run(runCtx, mcpcmd.Config{
+				ServerFactory: func(engine.MCPConfig) (mcpcmd.MCPServerContract, error) { return srv, nil },
+				Transport:     mcpcmd.TransportHTTP,
+				ListenAddr:    "127.0.0.1:0",
+				Stderr:        lockedWriter{mu: &stderrMu, buf: &stderr},
+				OnPrepared: func(engine.MCPStartupReport) {
+					stderrMu.Lock()
+					snapshot := stderr.String()
+					stderrMu.Unlock()
+					ready <- snapshot
+				},
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+
+		defer cancel()
+		return verifyPreboundHTTPReadyAndFirstRequest(srv, <-ready)
+	})
+	if err != nil || runErr != nil {
+		t.Fatalf("HTTP 预绑定就绪回归失败: outer=%v run=%v", err, runErr)
+	}
+	if srv.bindCalls.Load() != 1 || srv.httpLnCalls.Load() != 1 || srv.listenCalls.Load() != 0 || srv.closeCalls.Load() != 1 {
+		t.Fatalf("调用计数异常: bind=%d httpLn=%d listen=%d close=%d",
+			srv.bindCalls.Load(), srv.httpLnCalls.Load(), srv.listenCalls.Load(), srv.closeCalls.Load())
+	}
+}
+
+func verifyPreboundHTTPReadyAndFirstRequest(srv *fakeBindingMCPServer, readyOut string) error {
+	srv.mu.Lock()
+	addr := srv.boundAddr
+	srv.mu.Unlock()
+	if addr == "" || strings.HasSuffix(addr, ":0") {
+		return errors.New("ListenHTTP did not bind an ephemeral port before OnPrepared")
+	}
+	wantMarker := "xops-mcp: ready transport=http (" + addr + ")"
+	if !strings.Contains(readyOut, wantMarker) {
+		return errors.New("ready summary missing actual bound address: " + readyOut)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+addr+"/mcp", nil)
+	if reqErr != nil {
+		return reqErr
+	}
+	resp, doErr := client.Do(req)
+	if doErr != nil {
+		return doErr
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil || !strings.Contains(string(body), `"ok":true`) {
+		return errors.New("unexpected http response: " + string(body))
+	}
+	return nil
+}
+
+func testHTTPBindFailureSuppressesReady(t *testing.T) {
+	wantBindErr := errors.New("bind rejected")
+	srv := &fakeBindingMCPServer{fakeMCPServer: newFakeMCPServer(), bindErr: wantBindErr}
+	var stderr bytes.Buffer
+	onPreparedCalled := false
+	err := mcpcmd.Run(context.Background(), mcpcmd.Config{
+		ServerFactory: func(engine.MCPConfig) (mcpcmd.MCPServerContract, error) { return srv, nil },
+		Transport:     mcpcmd.TransportHTTP,
+		ListenAddr:    "0.0.0.0:18080",
+		Stderr:        &stderr,
+		OnPrepared:    func(engine.MCPStartupReport) { onPreparedCalled = true },
+	})
+	if !errors.Is(err, wantBindErr) {
+		t.Fatalf("ListenHTTP 失败应透传错误，实际=%v", err)
+	}
+	if onPreparedCalled || strings.Contains(stderr.String(), "xops-mcp: ready") {
+		t.Fatalf("绑定失败后严禁输出就绪摘要或触发 OnPrepared: prepared=%v stderr=%q", onPreparedCalled, stderr.String())
+	}
+	if srv.httpLnCalls.Load() != 0 || srv.listenCalls.Load() != 0 || srv.closeCalls.Load() != 1 {
+		t.Fatalf("绑定失败后不应提供服务且必须关闭一次: httpLn=%d listen=%d close=%d",
+			srv.httpLnCalls.Load(), srv.listenCalls.Load(), srv.closeCalls.Load())
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
 func TestRun_ClosesPreboundListenerOnEarlyFailure(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	newLoopbackLn := func(t *testing.T) net.Listener {

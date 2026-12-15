@@ -520,6 +520,9 @@ func assertEntryM1T4Contracts(t *testing.T) {
 	if nilMCP.PublicURL() != "" {
 		t.Fatalf("nil MCPServer.PublicURL 必须返回空串")
 	}
+	if _, err := nilMCP.ListenHTTP(context.Background(), "127.0.0.1:0"); !errors.Is(err, engine.ErrMCPServerNotInitialized) {
+		t.Fatalf("nil MCPServer.ListenHTTP 期望 ErrMCPServerNotInitialized，实际=%v", err)
+	}
 	var zeroPol option.EffectivePolicy
 	if _, err := engine.PlanSSHPolicyActivation(zeroPol, false); !errors.Is(err, engine.ErrInvalidRequest) {
 		t.Fatalf("零值 EffectivePolicy PlanSSHPolicyActivation 期望 ErrInvalidRequest，实际=%v", err)
